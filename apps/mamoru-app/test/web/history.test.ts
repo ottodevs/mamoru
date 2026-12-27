@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import type { OpView } from '@mamoru/domain'
-import { historyRows } from '../../src/web/lib/history.ts'
+import { strategyOps } from '../../src/web/fixtures/money.ts'
+import { changeStepLine, historyRows } from '../../src/web/lib/history.ts'
 import { opLine } from '../../src/web/lib/ops.ts'
 import { progressLine } from '../../src/web/lib/positions.ts'
 
@@ -117,5 +118,39 @@ describe('the account and what stays hidden', () => {
       ['account', 'Mamoru started', null, TX(12)],
       ['account', 'Added 120.00 USDC from 0x7a7a…7a7a', 'Base', TX(13)],
     ])
+  })
+})
+
+describe('a change of strategy (otto/mamoru#617, spec 019 S-09)', () => {
+  const NOW = Date.parse(at(60))
+  const of = (stage: 'running' | 'done') => historyRows(strategyOps(stage, NOW), { chainName: 'Base', now: NOW })
+
+  test('one new entry with its steps, none of them alone; a deposit made during the move, and what came after it, are', () => {
+    const r = of('done')
+    expect(r.map((x) => [x.bucket, x.text, x.detail, x.tone])).toEqual([
+      ['stable', 'Deposited 25.00 USDC into Morpho vault', 'USDC vault · Morpho · Base', 'done'],
+      ['account', 'Changed strategy to 100% vault', '3 steps', 'done'],
+      ['account', 'Added 50.00 USDC from 0x5a7e…003f', 'Base', 'done'],
+    ])
+    expect(r[1]).toMatchObject({ id: 'strategy-7', usdc: null, txHash: TX(33), at: at(49) })
+    expect(r[1]!.steps).toEqual(['1 of 3 · Took capital out of USDC/WETH', '2 of 3 · Swapped 0.0115 WETH to 41.19 USDC', '3 of 3 · Deposited 132.40 USDC into Morpho vault'])
+  })
+
+  test('while it runs it says so, and never how many steps are left; it keeps its id', () => {
+    const [r, ...rest] = of('running')
+    expect(rest).toEqual([])
+    expect(r).toMatchObject({ id: 'strategy-7', text: 'Changing strategy to 100% vault', detail: '2 steps so far', tone: 'pending', txHash: TX(31) })
+    expect(r!.steps).toEqual(['1 · Took capital out of USDC/WETH', '2 · Swapping 0.0115 WETH to about 41.20 USDC'])
+  })
+
+  test('one step reads as one, and the other strategy by its name', () => {
+    const one = op({ opId: 'eng-1-1-op-9-vault_deposit', kind: 'enter', step: 'vault_deposit', pool: VAULT, amountIn: '1000000', choice: { id: 8, strategy: 'policy' } })
+    expect(rows([one])[0]).toMatchObject({ text: 'Changed strategy to 70 / 30', detail: '1 step' })
+  })
+
+  test('a step without its amounts still says what it did', () => {
+    const swap = op({ opId: 'eng-1-1-op-9-enter_swap', kind: 'enter', step: 'enter_swap', pool: 'pool:USDC/cbBTC/500', tokenIn: 'cbBTC', tokenOut: 'USDC', amountIn: '1000000' })
+    expect(changeStepLine(swap)).toBe('Swapped 0.01 cbBTC to USDC')
+    expect(changeStepLine(op({ opId: 'eng-1-1-op-9-reduce', kind: 'reduce', step: 'reduce', state: 'submitted', pool: 'pool:USDC/cbBTC/500' }))).toBe('Taking capital out of USDC/cbBTC')
   })
 })

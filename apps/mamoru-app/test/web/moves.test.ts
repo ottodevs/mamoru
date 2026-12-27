@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import type { OpView } from '@mamoru/domain'
-import { feesOf, gasLabel, gasOf, historyEntries, moveLine, moveReason, moveState, rangeLabel, stepLine, stepOf, type Move } from '../../src/web/lib/moves.ts'
+import { costOf, feesOf, gasLabel, gasOf, historyEntries, moveLine, moveReason, moveState, rangeLabel, stepLine, stepOf, type Move } from '../../src/web/lib/moves.ts'
+import { activePlan } from '../../src/web/lib/plan.ts'
 
 const POOL = 'pool:USDC/USDT/100'
 const eng = (id: string, step: OpView['step'], at: string, patch: Partial<OpView> = {}): OpView => ({
@@ -22,7 +23,7 @@ const owner: OpView = { opId: 'own-3-transfer', kind: 'transfer', state: 'confir
 describe('historyEntries (#219)', () => {
   test('close, swap and open in one pool fold into one move; other pools and owner ops stay rows', () => {
     const entries = historyEntries([mint, owner, swap, harvest, close])
-    expect(entries.map((e) => (e.type === 'op' ? e.op.opId : `move:${e.move.ops.length}`))).toEqual(['move:3', harvest.opId, owner.opId])
+    expect(entries.map((e) => (e.type === 'op' ? e.op.opId : e.type === 'move' ? `move:${e.move.ops.length}` : e.change.id))).toEqual(['move:3', harvest.opId, owner.opId])
     const m = (entries[0] as { type: 'move'; move: Move }).move
     expect(m.ops.map((o) => stepOf(o))).toEqual(['rerange', 'enter_swap', 'enter_mint'])
     expect(m.open).toBe(mint)
@@ -168,5 +169,50 @@ describe('move detail (#219)', () => {
     expect(rangeLabel(POOL, 11, 52)).toBe('0.9948 – 0.9989 USDC per USDT')
     expect(rangeLabel(POOL, -20, 20)).toBe('0.9980 – 1.0020 USDC per USDT')
     expect(rangeLabel(POOL, undefined, 52)).toBeNull()
+  })
+})
+
+describe('a change of strategy (#617, spec 019 ST-15)', () => {
+  const choice = { id: 7, strategy: 'vault' as const }
+  const min = (n: number) => new Date(Date.parse(close.updatedAt) + n * 60_000).toISOString()
+  const took = eng('f', 'reduce', min(5), { choice, pool: 'pool:USDC/cbBTC/500' })
+  const sold = eng('g', 'enter_swap', min(6), { choice, tokenIn: 'USDT', tokenOut: 'USDC', amountIn: '5756781', amountOut: '5750000' })
+
+  test('every step of one choice is one entry, oldest first; a second choice is another', () => {
+    const next = eng('h', 'vault_deposit', min(90), { choice: { ...choice, id: 9, running: true } })
+    const entries = historyEntries([next, sold, took, harvest])
+    expect(entries.map((e) => (e.type === 'strategy' ? [e.change.id, e.change.running, e.change.updatedAt, e.change.ops.map(stepOf)] : e.type))).toEqual([
+      ['strategy-9', true, min(90), ['vault_deposit']],
+      'op',
+      ['strategy-7', false, min(6), ['reduce', 'enter_swap']],
+    ])
+  })
+
+  test('a range move still open when the owner chose takes none of its steps and is not under way any more', () => {
+    const now = Date.parse(min(7))
+    const [change, move] = historyEntries([close, sold], now)
+    expect(change).toMatchObject({ type: 'strategy', change: { ops: [sold] } })
+    const m = (move as { type: 'move'; move: Move }).move
+    expect([m.ops, moveState(m)]).toEqual([[close], 'stalled'])
+    expect(activePlan([close, sold], undefined, now)).toBeNull()
+    // One that ended before the choice stays done.
+    const after = { ...sold, updatedAt: min(20) }
+    expect(historyEntries([close, swap, mint, after], Date.parse(min(21))).map((e) => (e.type === 'move' ? moveState(e.move) : e.type))).toEqual(['strategy', 'done'])
+  })
+
+  test('what it cost: gas, the pool fee of each swap and what a swap fell short of its quote', () => {
+    const facts = (gasUsdc?: string, usdc?: string) => ({ at: 'x', gasWei: '1', fees: [], ...(gasUsdc ? { gasUsdc } : {}), ...(usdc ? { swap: { token: 'USDC', quoted: '1', executed: '1', usdc } } : {}) })
+    const gas = { ...took, facts: facts('30000') }
+    expect(costOf([gas])).toBe(30_000n)
+    // 0.01 % of what went in: 5.75 USDC is what was left of it.
+    expect(costOf([gas, { ...sold, facts: facts('8000') }])).toBe(38_575n)
+    expect(costOf([gas, { ...sold, facts: facts('8000', '2000') }])).toBe(40_575n)
+    expect(costOf([gas, { ...sold, facts: facts('8000', '-2000') }])).toBe(36_575n)
+    expect(costOf([{ ...sold, facts: facts('8000', '-900000') }])).toBe(0n)
+    expect(costOf([{ ...sold, tokenIn: 'USDC', tokenOut: 'cbBTC', amountIn: '10000000', pool: 'pool:USDC/cbBTC/500', facts: facts('1') }])).toBe(5_001n)
+    // A step not on chain yet cost nothing; one not read, not priced or not in USDC leaves the whole unknown.
+    expect(costOf([gas, { ...sold, state: 'submitted' }])).toBe(30_000n)
+    for (const p of [{}, { facts: facts() }, { facts: facts('1'), tokenOut: 'cbBTC' }, { facts: facts('1'), amountOut: undefined }, { facts: facts('1'), pool: undefined }]) expect(costOf([gas, { ...sold, ...p }])).toBeNull()
+    expect([costOf([]), costOf([{ ...sold, state: 'submitted' }])]).toEqual([null, null])
   })
 })

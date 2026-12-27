@@ -29,7 +29,7 @@ import { decimalsOf, formatUnits, shortHex } from '../lib/format.ts'
 import { belowMinimumOf, cbbtcPrice, ceilCents, DUST_USDC, humanMessage, MIN_ENTRY_USDC, moneyTotal, overCapOf, wholeMoney, split, usd, usdExactInput, usdInput, usdPlain, type Split } from '../lib/money.ts'
 import { activationLive, everStarted, needsRetry, TERMINAL } from '../lib/ops.ts'
 import { BUCKET_LABEL, HISTORY_BUCKETS, historyRows, type HistoryBucket, type HistoryRow } from '../lib/history.ts'
-import { detailHead, MoveDetail, OpDetail, Sheet } from '../components/activity-detail.tsx'
+import { detailHead, EntryDetail, Sheet } from '../components/activity-detail.tsx'
 import { ActionPlan } from '../components/action-plan.tsx'
 import { useMaskText } from '../lib/mask.ts'
 import { activePlan, recentMovePool, type Plan } from '../lib/plan.ts'
@@ -1089,7 +1089,7 @@ export function History({ ops, onRetry, loaded = true, pending = false, live = n
             return (
               <li
                 key={r.id}
-                data-testid={e.type === 'op' ? 'op' : 'move'}
+                data-testid={e.type}
                 data-tone={r.tone}
                 data-bucket={r.bucket}
                 style={{ ['--i' as string]: Math.min(i, 8) }}
@@ -1162,7 +1162,7 @@ export function History({ ops, onRetry, loaded = true, pending = false, live = n
         </div>
       </section>
       <Sheet open={!!opened} onClose={() => setOpenId(null)} kicker={head?.kicker ?? ''} title={maskText(head?.title ?? '')}>
-        {opened ? opened.type === 'move' ? <MoveDetail move={opened.move} /> : <OpDetail op={opened.op} /> : null}
+        {opened ? <EntryDetail entry={opened} /> : null}
       </Sheet>
     </>
   )

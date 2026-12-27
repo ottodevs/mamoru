@@ -1,7 +1,7 @@
 import type { FundingView, OtherChainsView, WhatsNew } from '@mamoru/domain'
 import { useState } from 'react'
 import { ActionPlan, PlanSteps } from '../components/action-plan.tsx'
-import { MoveDetail, OpDetail, Sheet } from '../components/activity-detail.tsx'
+import { detailHead, EntryDetail, MoveDetail, OpDetail, Sheet } from '../components/activity-detail.tsx'
 import { ApprovalBody, ApprovalDialog } from '../components/approval-dialog.tsx'
 import { AssetPicker } from '../components/asset-picker.tsx'
 import { InfoTip } from '../components/info-tip.tsx'
@@ -28,7 +28,7 @@ import { TransferRow, TransferSteps } from '../components/transfer-row.tsx'
 import { WithdrawReview } from '../components/withdraw-review.tsx'
 import { fixtureDivergence, fixtureFunding, vsIdleFixture } from '../fixtures/client.ts'
 import { FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from '../fixtures/empty-account.ts'
-import { dashboardV23, v23Ops, v23PlanOps, V23_POOLS, V23_SAVINGS_USD, withStuckTransfer } from '../fixtures/money.ts'
+import { dashboardV23, strategyOps, v23Ops, v23PlanOps, V23_POOLS, V23_SAVINGS_USD, withStuckTransfer } from '../fixtures/money.ts'
 import { fixtureStats } from '../fixtures/stats.ts'
 import { rowanFlight } from '../fixtures/transfer.ts'
 import { wholeMoney } from '../lib/money.ts'
@@ -238,6 +238,8 @@ function Dialogs() {
   const p = f.positions.find((x) => x.vault) ?? f.positions[0]!
   const info = { p, bucket: 'Stable', desc: 'USDC vault', chain: { chainId: 8453 } as never, chainName: 'Base', known: true, address: null, sharePct: 48, earn: { pool: 'x', earnedUsd: 4.12, aprPct: 5.6 }, savingsUsd: 6.38 }
   const move = (historyEntries(v23PlanOps('done', NOW))[0] as { type: 'move'; move: Move } | undefined)?.move
+  const [change, setChange] = useState<'running' | 'done' | null>(null)
+  const changed = change ? historyEntries(strategyOps(change, NOW)).find((e) => e.type === 'strategy') : undefined
   const ops = v23Ops(NOW)
   return (
     <Section id="dialogs" title="Dialogs, drawers, sheets" note="Native <dialog> modals and side sheets. Opened by the buttons; each also shows its content inline where it is a card.">
@@ -247,6 +249,16 @@ function Dialogs() {
         </div>
         <Sheet open={sheet} onClose={() => setSheet(false)} kicker="Move" title="Moved WETH / USDC">
           {move ? <MoveDetail move={move} /> : <p>No move in the fixture.</p>}
+        </Sheet>
+      </Spec>
+      <Spec name="StrategyDetail (inside Sheet)" file="components/activity-detail.tsx" note="A change of strategy, while it runs and done.">
+        <div className="flex gap-2">
+          {(['running', 'done'] as const).map((s) => (
+            <button key={s} type="button" className="act" data-testid={`change-${s}`} onClick={() => setChange(s)}>{s === 'running' ? 'Open while it runs' : 'Open done'}</button>
+          ))}
+        </div>
+        <Sheet open={!!changed} onClose={() => setChange(null)} {...(changed ? detailHead(changed) : { kicker: '', title: '' })}>
+          {changed ? <EntryDetail entry={changed} /> : null}
         </Sheet>
       </Spec>
       <Spec name="OpDetail (inside Sheet)" file="components/activity-detail.tsx" note="An op's detail, inline.">

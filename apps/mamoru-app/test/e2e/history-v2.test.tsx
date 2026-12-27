@@ -2,7 +2,8 @@ import { describe, expect, test } from 'bun:test'
 import { v23Ops } from '../../src/web/fixtures/money.ts'
 import { historyRows } from '../../src/web/lib/history.ts'
 import { wholeMoney } from '../../src/web/lib/money.ts'
-import { v23OlderOps } from '../../src/web/fixtures/money.ts'
+import { strategyOps, v23OlderOps } from '../../src/web/fixtures/money.ts'
+import { detailHead, EntryDetail } from '../../src/web/components/activity-detail.tsx'
 import { History, historyCsv, HISTORY_PAGE, historyPage, historyUsdc, historyWhen } from '../../src/web/routes/home.tsx'
 import { render } from './render.ts'
 
@@ -112,5 +113,37 @@ describe('Action plan (8.2)', () => {
     // otto/mamoru#510: no 7-day window any more: an older finished move is a row like any other.
     const old = render(<History ops={v23PlanOps('done', Date.now() - 9 * 86_400_000)} />)
     expect(old.text).toContain('Moved WETH / USDC to a new range')
+  })
+})
+
+describe('a change of strategy (otto/mamoru#617, spec 019 ST-15)', () => {
+  const sheet = (stage: 'running' | 'done') => {
+    const { entry } = historyRows(strategyOps(stage, NOW), { now: NOW }).find((r) => r.id === 'strategy-7')!
+    return { head: detailHead(entry), ...render(<EntryDetail entry={entry} />) }
+  }
+  test('one Account row in the table', () => {
+    const { html, text } = render(<History ops={strategyOps('done', NOW)} />)
+    expect(html.match(/data-testid="strategy"/g)?.length).toBe(1)
+    expect(text).toContain('Account Account Changed strategy to 100% vault 3 steps')
+    expect(text).not.toContain('Swapped')
+  })
+  test('its sheet: the steps with their transactions, the cost, the limits and that the choice stays open', () => {
+    const { head, html, text } = sheet('done')
+    expect(head).toEqual({ kicker: 'Strategy', title: 'Changed strategy to 100% vault' })
+    expect(text).toContain('1 of 3 Took capital out of USDC/WETH')
+    expect(text).toContain('Done in 3 steps. Each step has its own transaction.')
+    for (const tx of [31, 32, 33]) expect(html).toContain(`/tx/0x${tx.toString(16).padStart(64, '0')}`)
+    // 0.039 of gas, 0.123 of the pool's 0.30 % and 0.010 short of the quote.
+    expect(text).toContain('Swaps and network fees 0.17 USDC Paid from this account')
+    expect(text).toContain('Limits The ones you signed Mamoru cannot go past them. Swaps pay only to your Safe.')
+    expect(text).toContain('Your choice Stays open Change strategy, stop or withdraw any time.')
+  })
+  test('while it runs: no total of steps, and the cost so far', () => {
+    const { head, text } = sheet('running')
+    expect(head.title).toBe('Changing strategy to 100% vault')
+    expect(text).toContain('Status In progress')
+    expect(text).toContain('0.014 USDC Paid from this account so far')
+    expect(text).toContain('Not on chain yet')
+    expect(text).not.toMatch(/ of \d|Done in/)
   })
 })

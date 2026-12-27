@@ -32,7 +32,20 @@ export type Move = {
   stalled?: boolean
 }
 
-export type Entry = { type: 'op'; op: OpView } | { type: 'move'; move: Move }
+/** otto/mamoru#617 (spec 019 ST-15): a change of strategy: every step the engine ran for one choice of the owner. */
+export type StrategyChange = {
+  /** `strategy-<row id of the choice>`: stable across polls. */
+  id: string
+  strategy: NonNullable<OpView['choice']>['strategy']
+  /** Oldest first. */
+  ops: OpView[]
+  /** The engine is still on it. */
+  running: boolean
+  /** The newest step's time: where the entry sorts. */
+  updatedAt: string
+}
+
+export type Entry = { type: 'op'; op: OpView } | { type: 'move'; move: Move } | { type: 'strategy'; change: StrategyChange }
 
 /** Steps of a move that follow its close: later than this, a swap or an open in the pool is a different decision. */
 export const MOVE_WINDOW_MS = 6 * 60 * 60 * 1000
@@ -61,6 +74,8 @@ function chainOrder(a: OpView, b: OpView): number {
  * Folds every range move into one entry. A move starts at a `rerange` and takes, in the same pool and within
  * MOVE_WINDOW_MS, the swaps that follow it and the open (mint or add) that ends it. Two moves open in one pool take
  * steps oldest first. The ops are one account's on one chain (one sleeve's GET /ops), so the pool name is the key.
+ * otto/mamoru#617: what ran for one choice of strategy is one entry too, and never a step of a range move: a close still
+ * open when the owner chose does not reopen.
  * Input in any order, output newest first like historyOps.
  */
 export function historyEntries(ops: readonly OpView[], now: number = Date.now()): Entry[] {
@@ -68,6 +83,7 @@ export function historyEntries(ops: readonly OpView[], now: number = Date.now())
   const open = new Map<string, Move[]>()
   const taken = new Set<string>()
   const moves: Move[] = []
+  const changes = new Map<number, StrategyChange>()
   const later = (a: string, b: string) => (a.localeCompare(b) >= 0 ? a : b)
   const ms = (o: OpView) => Date.parse(o.updatedAt)
   // A step belongs to a close only if it comes after it: by block when both are on chain; a step not on chain yet
@@ -83,6 +99,17 @@ export function historyEntries(ops: readonly OpView[], now: number = Date.now())
   }
   for (const op of asc) {
     const step = stepOf(op)
+    if (op.choice) {
+      const { id, strategy, running } = op.choice
+      const c = changes.get(id) ?? { id: `strategy-${id}`, strategy, ops: [], running: running === true, updatedAt: op.updatedAt }
+      c.ops.push(op)
+      c.updatedAt = later(c.updatedAt, op.updatedAt)
+      changes.set(id, c)
+      taken.add(op.opId)
+      for (const queue of open.values()) for (const m of queue) m.stalled = true
+      open.clear()
+      continue
+    }
     // Rows stored before pools were tagged (#131) cannot be told apart: they stay single rows.
     if (!op.pool) continue
     const key = op.pool
@@ -116,8 +143,12 @@ export function historyEntries(ops: readonly OpView[], now: number = Date.now())
     }
   }
   for (const queue of open.values()) for (const m of queue) if (!m.open && now - Date.parse(m.close.updatedAt) > MOVE_WINDOW_MS) m.stalled = true
-  const entries: Entry[] = [...ops.filter((o) => !taken.has(o.opId)).map((op): Entry => ({ type: 'op', op })), ...moves.map((move): Entry => ({ type: 'move', move }))]
-  const at = (e: Entry) => (e.type === 'op' ? e.op.updatedAt : e.move.updatedAt)
+  const entries: Entry[] = [
+    ...ops.filter((o) => !taken.has(o.opId)).map((op): Entry => ({ type: 'op', op })),
+    ...moves.map((move): Entry => ({ type: 'move', move })),
+    ...[...changes.values()].map((change): Entry => ({ type: 'strategy', change })),
+  ]
+  const at = (e: Entry) => (e.type === 'op' ? e.op : e.type === 'move' ? e.move : e.change).updatedAt
   return entries.sort((a, b) => at(b).localeCompare(at(a)))
 }
 
@@ -177,6 +208,30 @@ export function gasOf(ops: readonly OpView[]): { usdc: bigint | null; wei: bigin
   const wei = read.reduce((s, o) => s + BigInt(o.facts!.gasWei), 0n)
   const priced = read.every((o) => o.facts!.gasUsdc !== undefined)
   return { usdc: priced ? read.reduce((s, o) => s + BigInt(o.facts!.gasUsdc!), 0n) : null, wei, count: read.length }
+}
+
+/**
+ * otto/mamoru#617 (ST-15): what these ops cost in USDC: gas, the pools' fee on each swap and what a swap fell short of its
+ * quote. Null while a receipt or its price is missing, or for a swap that cannot be told in USDC: never a part of it as
+ * if it were the whole. Ops not on chain yet have cost nothing; null too while none is.
+ */
+export function costOf(ops: readonly OpView[]): bigint | null {
+  const settled = ops.filter((o) => o.state === 'confirmed')
+  if (!settled.length) return null
+  let sum = 0n
+  for (const o of settled) {
+    if (o.facts?.gasUsdc === undefined) return null
+    sum += BigInt(o.facts.gasUsdc)
+    if (stepOf(o) !== 'enter_swap') continue
+    // The fee a pool takes of what goes in, in millionths, from its registry name ("pool:USDC/cbBTC/500").
+    const fee = BigInt(/\/(\d+)$/.exec(o.pool ?? '')?.[1] ?? 0)
+    // A sale pays it before the quote: what the quote gave is worth the rest.
+    const paid = o.tokenOut === 'USDC' && o.amountOut ? (BigInt(o.amountOut) * fee) / (1_000_000n - fee) : o.tokenIn === 'USDC' && o.amountIn ? (BigInt(o.amountIn) * fee) / 1_000_000n : null
+    if (!fee || paid === null) return null
+    sum += paid + BigInt(o.facts.swap?.usdc ?? 0)
+  }
+  // A swap that got more than its quote can outweigh the rest; the change then cost nothing.
+  return sum > 0n ? sum : 0n
 }
 
 /** "0.044 USDC" under a dime (gas is cents: two decimals would hide it), "1.20 USDC" above; the ETH amount when unpriced. */

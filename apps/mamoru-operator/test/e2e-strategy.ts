@@ -219,12 +219,18 @@ try {
   await serve({ versions: [], strategies: chosen })
   const report = () => op.operator.authorizationsSnapshot()[0]!.strategy!
   check(report().runs === 'vault' && !report().choice!.kept && !report().finished, 'S-01: the report says vault, served, not finished')
+  // S-09: what runs for the choice carries it, so History folds it into one entry.
+  const steps9 = async () => (await engineOps()).filter((o) => !before.has(o.opId))
+  for (const until = Date.now() + 300_000; !(await steps9()).length; await Bun.sleep(500)) if (Date.now() > until) throw new Error('E2E FAILED: S-09: no operation after the choice')
+  check((await steps9()).every((o) => o.choice?.id === 1 && o.choice.running === true), 'S-09: the first step carries the choice, and says the engine is on it')
   const inVault = (h: Awaited<ReturnType<typeof held>>) => h.pools.length === 0 && noToken(h) && h.usdc < FLOOR
   const moved = await until_('S-01: no position, no token above dust, the USDC in the vault', inVault)
   check(moved.lent > (invested.lent * 3n) / 2n, `S-01: ${moved.lent} lent, ${invested.lent} before`)
   await until_('S-01: the report says finished', () => report().finished)
   const steps = (await engineOps()).filter((o) => !before.has(o.opId) && o.state === 'confirmed').map(step)
   log(`S-01 steps: ${steps.join(', ')}`)
+  const run = (await engineOps()).filter((o) => o.choice)
+  check(run.length === (await steps9()).length && run.every((o) => o.choice!.id === 1 && !o.choice!.running), 'S-09: every step carries the choice, none before it does, and the engine is done')
   check(!steps.some((s) => ['enter_mint', 'increase_liquidity', 'rerange', 'bridge_out', 'vault_redeem'].includes(s)), 'S-01: only ways out of the pools and into the vault')
 
   // --- S-02 and S-03: nothing the settings or the Worker do takes it back ----------------
@@ -237,6 +243,7 @@ try {
   }
   await serve({ versions: [version(1, VOLATILE_ON, null)], strategies: chosen })
   await stays('S-02 a version for everybody')
+  check((await engineOps()).filter((o) => o.choice).length === run.length && (await steps9()).length > run.length, 'S-09: what a later deposit lends is not a step')
   const both = [version(1, VOLATILE_ON, null), version(2, VOLATILE_ON, [ctx.accountKey])]
   check((await serve({ versions: both, strategies: chosen })).versions.length === 2, 'the canary is in force')
   await stays('S-02 a canary')

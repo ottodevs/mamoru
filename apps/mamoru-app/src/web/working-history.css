@@ -376,6 +376,16 @@
   color: var(--color-stone);
   white-space: nowrap;
 }
+/* On a phone the transaction goes under what the step did: beside it, it ran over the words. */
+@media (max-width: 480px) {
+  .move-steps .drawer-step {
+    grid-template-columns: minmax(3rem, max-content) minmax(0, 1fr);
+    row-gap: 0.2rem;
+  }
+  .move-steps .drawer-step > :nth-child(3) {
+    grid-column: 2;
+  }
+}
 /* The unit stays beside the figure on a phone too (mock v26b): "1,036.76 USDC". */
 .wc-panel.panel-v2 .wc-sum .panel-unit-v2 {
   display: inline;

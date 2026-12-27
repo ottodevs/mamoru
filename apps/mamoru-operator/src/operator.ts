@@ -1211,7 +1211,7 @@ type Prepared = {
 /** otto/mamoru#430: the part of a Stop's builder input its plan chooses. */
 type StopPlan = Pick<StopInput, 'revokes' | 'positions' | 'deadline' | 'vaultExits' | 'swaps'>
 
-type Runner = { engine: Engine; timer: ReturnType<typeof setTimeout> | null; stopped: boolean; /** otto/mamoru#534: a review is running (from its timer or a fleet tick's kick). */ reviewing?: boolean; /** otto/mamoru#502: the last review asked for another at once: the next one is full, whatever the gate knows. */ wantFull?: boolean; /** otto/mamoru#534: starts the review now, in place of the timer. */ kick?: () => void; /** Quick follow-up reviews in a row (see FOLLOW_UP_MS), and how many of the last did nothing. */ followUps?: number; grace?: number; /** An engine op was unsettled when this loop started: the first tick sets the observation floor past the head. */ floorPending?: boolean; /** otto/mamoru#530: when (ms) the restart floor this loop set is past, until a review decides; the quick reviews it took, and the delay of the next one. */ floorAt?: number; floorRetries?: number; floorRetryMs?: number; /** When (ms) the next review is due. */ nextAt?: number; /** otto/mamoru#454: a quick follow-up was given for a transient RPC error since the last review that decided. */ transientRetried?: boolean; /** The provider's head was seen past the account's activation block. */ pastActivation?: boolean; /** When the last review that reached a decision started (ms); absent before the first. */ reviewedAt?: number; /** otto/mamoru#127, #128: buckets of the last decision whose savings wait, with why. */ waiting?: { bucket: string; pool: string | null; code: string; amountUsdc: string }[]; /** otto/mamoru#223: out-of-range positions the last decision does not re-range, with the re-range code. */ rangeHolds?: { tokenId: string; code: string }[]; /** otto/mamoru#549: harvested USDC waiting to reach the savings deposit's floor, from the last review. */ savingsWait?: { pendingUsdc: string; floorUsdc: string } | null; /** The pending amount the last review saw, whatever the floor: only its change is news for /funding. */ savingsPending?: string; /** Since when the journal has had an operation left `included` (ms); absent when it has none. */ includedAt?: number; epoch: number; run: number; seen: Map<string, string>; alias: Map<string, string> }
+type Runner = { engine: Engine; timer: ReturnType<typeof setTimeout> | null; stopped: boolean; /** otto/mamoru#534: a review is running (from its timer or a fleet tick's kick). */ reviewing?: boolean; /** otto/mamoru#502: the last review asked for another at once: the next one is full, whatever the gate knows. */ wantFull?: boolean; /** otto/mamoru#534: starts the review now, in place of the timer. */ kick?: () => void; /** Quick follow-up reviews in a row (see FOLLOW_UP_MS), and how many of the last did nothing. */ followUps?: number; grace?: number; /** An engine op was unsettled when this loop started: the first tick sets the observation floor past the head. */ floorPending?: boolean; /** otto/mamoru#530: when (ms) the restart floor this loop set is past, until a review decides; the quick reviews it took, and the delay of the next one. */ floorAt?: number; floorRetries?: number; floorRetryMs?: number; /** When (ms) the next review is due. */ nextAt?: number; /** otto/mamoru#454: a quick follow-up was given for a transient RPC error since the last review that decided. */ transientRetried?: boolean; /** The provider's head was seen past the account's activation block. */ pastActivation?: boolean; /** When the last review that reached a decision started (ms); absent before the first. */ reviewedAt?: number; /** otto/mamoru#127, #128: buckets of the last decision whose savings wait, with why. */ waiting?: { bucket: string; pool: string | null; code: string; amountUsdc: string }[]; /** otto/mamoru#223: out-of-range positions the last decision does not re-range, with the re-range code. */ rangeHolds?: { tokenId: string; code: string }[]; /** otto/mamoru#549: harvested USDC waiting to reach the savings deposit's floor, from the last review. */ savingsWait?: { pendingUsdc: string; floorUsdc: string } | null; /** The pending amount the last review saw, whatever the floor: only its change is news for /funding. */ savingsPending?: string; /** otto/mamoru#617: the choice the review under way runs for (Operator.strategyMoveOf). */ choice?: { id: number; strategy: 'vault' } | null; /** Since when the journal has had an operation left `included` (ms); absent when it has none. */ includedAt?: number; epoch: number; run: number; seen: Map<string, string>; alias: Map<string, string> }
 
 const ENGINE_STATE: Record<OpRecord['state'], OpView['state'] | null> = {
   proposed: 'proposed',
@@ -1765,6 +1765,16 @@ export class Operator {
       throw e
     }
     console.log(`[strategy] ${acc.accountKey.slice(0, 8)} is on ${choice.strategy} (choice ${choice.id}) since block ${d.observationRef.block}`)
+  }
+
+  /**
+   * otto/mamoru#617 (spec 019 ST-15): the choice this account has not got to yet, whose operations are the steps of one
+   * History entry; null for none. Only `vault`, which has a rule that ends its move (`vaultMoveDone`): under one that never
+   * ends, every later operation of the account would hide in that entry.
+   */
+  private strategyMoveOf(acc: AccountState): { id: number; strategy: 'vault' } | null {
+    const held = this.cfg.strategies?.heldChoiceOf(acc.accountKey)
+    return held?.strategy === 'vault' && acc.strategyDone !== held.id ? { id: held.id, strategy: held.strategy } : null
   }
 
   /** GET /metrics: relayer ETH balance, cached 60s so a metrics poll never adds RPC load. */
@@ -4727,9 +4737,11 @@ export class Operator {
     if (this.store.state.accounts[acc.accountKey] === acc) this.reconcileSoon(acc)
     const kept = collapseFailed(includeFailedEngine ? acc.ops : acc.ops.filter((o) => !(o.opId.startsWith('eng-') && o.state === 'failed')))
     // otto/mamoru#215: a bridge row shows where its burn is now (burned on Base, minted on Monad), from the bridge journal.
+    const moving = acc.active ? this.strategyMoveOf(acc)?.id : undefined
     const all: OpView[] = kept.map((o) => {
       const b = o.bridge && this.cfg.bridgeMonad?.view((o as { userOpHash?: Hex }).userOpHash)
-      return b ? { ...o, bridge: b } : o
+      const op = b ? { ...o, bridge: b } : o
+      return op.choice && op.choice.id === moving ? { ...op, choice: { ...op.choice, running: true } } : op
     })
     // otto/mamoru#340: and every deposit found (watchDeposits), after the ops (the history orders by block and time):
     // the final ones, then those less than DEPOSIT_CONFIRM_SECONDS deep, as arriving.
@@ -11530,6 +11542,9 @@ export class Operator {
             if (runner.stopped || !acc.active) return
           } else this.reviewGate?.forget(acc.accountKey) // Out of scope: back in, it starts from a full review.
           const startedAt = Date.now()
+          // otto/mamoru#617 (ST-15): the choice this review runs for, read with the policy it takes at its start. One that
+          // arrives while it runs is the next review's.
+          runner.choice = this.strategyMoveOf(acc)
           const r = await engine.review()
           this.revokeManage(engine)
           if (r.kind === 'observation-failed') {
@@ -11988,7 +12003,11 @@ export class Operator {
         if (view.state === 'failed' && last && last.opId.startsWith('eng-') && last.state === 'failed' && last.kind === view.kind && last.code === view.code) {
           runner.alias.set(own, last.opId)
           Object.assign(last, { updatedAt: view.updatedAt, count: (last.count ?? 1) + 1 })
-        } else acc.ops.push(this.inScope(acc, 'yield_fee') ? { ...view, feeScoped: true } : view)
+        } else {
+          // otto/mamoru#617 (ST-15): only when the engine decided on that choice's weights, not on what it ran before them.
+          const choice = runner.choice && runner.engine.cfg.policy.strategy === runner.choice.strategy ? runner.choice : null
+          acc.ops.push({ ...view, ...(this.inScope(acc, 'yield_fee') ? { feeScoped: true as const } : {}), ...(choice ? { choice } : {}) })
+        }
       }
       changed = true
     }

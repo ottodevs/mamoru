@@ -666,8 +666,17 @@ export type OpView = {
   tier?: WithdrawTier
   unwind?: { pool: string; tokenId: string; bps: number }[]
   swapBack?: { token: string; pool: string }[]
-  /** What the receipt says this op paid in gas and collected in fees; `usdc` values once a snapshot priced them. */
-  facts?: { at: string; gasWei: string; gasUsdc?: string; fees: { tokenId: string; pool: string; fee0: string; fee1: string; usdc?: string }[] }
+  /**
+   * otto/mamoru#617 (spec 019 ST-15), an engine op run for the strategy its owner chose, until that move is finished: the
+   * choice (its row id), so History shows the change as one entry. `running`: the engine is still on it.
+   */
+  choice?: { id: number; strategy: 'vault' | 'policy'; running?: true }
+  /**
+   * What the receipt says this op paid in gas and collected in fees; `usdc` values once a snapshot priced them. `swap`: what
+   * the quote of an engine swap expected and what the Safe received (raw units of `token`), and the difference in raw USDC
+   * (signed: below zero when it received more).
+   */
+  facts?: { at: string; gasWei: string; gasUsdc?: string; fees: { tokenId: string; pool: string; fee0: string; fee1: string; usdc?: string }[]; swap?: { token: string; quoted: string; executed: string; usdc: string } }
 }
 
 /**

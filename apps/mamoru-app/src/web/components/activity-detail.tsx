@@ -1,7 +1,8 @@
 import type { OpView } from '@mamoru/domain'
 import { useEffect, useId, useRef, type ReactNode } from 'react'
 import { shortHex } from '../lib/format.ts'
-import { feesOf, gasLabel, gasOf, moveLine, moveReason, moveState, rangeLabel, small, stepLine, type Move } from '../lib/moves.ts'
+import { changeLine, changeStepLine } from '../lib/history.ts'
+import { costOf, feesOf, gasLabel, gasOf, moveLine, moveReason, moveState, rangeLabel, small, stepLine, type Entry, type Move, type StrategyChange } from '../lib/moves.ts'
 import { opLine } from '../lib/ops.ts'
 import { isVault, pairLabel, vaultName } from '../lib/positions.ts'
 import { localTime } from '../lib/time.ts'
@@ -90,9 +91,38 @@ function TxLink({ op }: { op: OpView }) {
 
 const STATE: Record<OpView['state'], string> = { proposed: 'Prepared', submitted: 'Sent', confirmed: 'Done', failed: 'Did not go through' }
 
+/** The steps of an entry, oldest first: "1 of 3", what each did, when, its gas and its transaction. `total` null: not known yet. */
+function Steps({ ops, total, line, testid, children }: { ops: readonly OpView[]; total: number | null; line: (op: OpView) => string; testid: string; children?: ReactNode }) {
+  const maskText = useMaskText()
+  const native = useChain().native
+  return (
+    <ol className="m-0 grid list-none gap-0 p-0 move-steps" data-testid={testid}>
+      {ops.map((op, i) => {
+        const g = gasOf([op])
+        return (
+          <li key={op.opId} className="drawer-step">
+            <span className="drawer-step-n">{total === null ? i + 1 : `${i + 1} of ${total}`}</span>
+            <div className="grid gap-[0.15rem]">
+              <span className={op.state === 'confirmed' ? undefined : 'text-stone'}>{maskText(line(op))}</span>
+              <span className="text-[0.8rem] text-muted">
+                <time dateTime={op.updatedAt}>{localTime(op.updatedAt)}</time>
+                {op.state === 'confirmed' ? '' : ` · ${STATE[op.state]}`}
+                {g ? ` · gas ${maskText(gasLabel(g, native))}` : ''}
+              </span>
+            </div>
+            <TxLink op={op} />
+          </li>
+        )
+      })}
+      {children}
+    </ol>
+  )
+}
+
+const stepsFoot = (n: number) => `Done in ${n} step${n === 1 ? '. It has its own transaction.' : 's. Each step has its own transaction.'}`
+
 /** A range move: why, what it cost, what the closed range earned, old → new range, and each transaction. */
 export function MoveDetail({ move }: { move: Move }) {
-  const maskText = useMaskText()
   const native = useChain().native
   const gas = gasOf(move.ops)
   const fees = feesOf(move.close)
@@ -106,26 +136,7 @@ export function MoveDetail({ move }: { move: Move }) {
     <div className="grid gap-5">
       <p className="m-0 text-[1rem] leading-[1.55]">{moveReason(move.why)}</p>
       <section className="grid gap-2" aria-label="Steps">
-        <ol className="m-0 grid list-none gap-0 p-0 move-steps" data-testid="move-steps">
-          {move.ops.map((op, i) => {
-            const g = gasOf([op])
-            return (
-              <li key={op.opId} className="drawer-step">
-                <span className="drawer-step-n">
-                  {i + 1} of {total}
-                </span>
-                <div className="grid gap-[0.15rem]">
-                  <span className={op.state === 'confirmed' ? undefined : 'text-stone'}>{maskText(stepLine(op, move.why))}</span>
-                  <span className="text-[0.8rem] text-muted">
-                    <time dateTime={op.updatedAt}>{localTime(op.updatedAt)}</time>
-                    {op.state === 'confirmed' ? '' : ` · ${STATE[op.state]}`}
-                    {g ? ` · gas ${maskText(gasLabel(g, native))}` : ''}
-                  </span>
-                </div>
-                <TxLink op={op} />
-              </li>
-            )
-          })}
+        <Steps ops={move.ops} total={total} line={(op) => stepLine(op, move.why)} testid="move-steps">
           {move.open ? null : (
             <li className="drawer-step text-stone">
               <span className="drawer-step-n">
@@ -135,8 +146,8 @@ export function MoveDetail({ move }: { move: Move }) {
               <span />
             </li>
           )}
-        </ol>
-        {state === 'done' ? <p className="m-0 text-[0.8rem] text-muted" data-testid="move-steps-foot">{`Done in ${total} steps. Each step has its own transaction.`}</p> : null}
+        </Steps>
+        {state === 'done' ? <p className="m-0 text-[0.8rem] text-muted" data-testid="move-steps-foot">{stepsFoot(total)}</p> : null}
       </section>
       <dl className="drawer-facts">
         <Fact label="Status" value={state === 'done' ? 'Done' : state === 'stalled' ? 'Not reopened yet' : 'In progress'} note={state === 'stalled' ? 'The tokens are back in this account. Mamoru places them again on a later review.' : undefined} />
@@ -147,6 +158,31 @@ export function MoveDetail({ move }: { move: Move }) {
       </dl>
     </div>
   )
+}
+
+/** otto/mamoru#617 (spec 019 ST-15): a change of strategy: its steps, what they cost, the limits they ran in, and that it can change again. */
+export function StrategyDetail({ change }: { change: StrategyChange }) {
+  const cost = costOf(change.ops)
+  const n = change.ops.length
+  return (
+    <div className="grid gap-5">
+      <section className="grid gap-2" aria-label="Steps">
+        <Steps ops={change.ops} total={change.running ? null : n} line={changeStepLine} testid="strategy-steps" />
+        {change.running ? null : <p className="m-0 text-[0.8rem] text-muted">{stepsFoot(n)}</p>}
+      </section>
+      <dl className="drawer-facts">
+        <Fact label="Status" value={change.running ? 'In progress' : 'Done'} />
+        {cost === null ? <Fact label="Swaps and network fees" value="Not read yet" /> : <Fact money label="Swaps and network fees" value={`${small(cost)} USDC`} note={`Paid from this account${change.running ? ' so far' : ''}`} />}
+        <Fact label="Limits" value="The ones you signed" note="Mamoru cannot go past them. Swaps pay only to your Safe." />
+        <Fact label="Your choice" value="Stays open" note="Change strategy, stop or withdraw any time." />
+      </dl>
+    </div>
+  )
+}
+
+/** The sheet's content for an entry. */
+export function EntryDetail({ entry }: { entry: Entry }) {
+  return entry.type === 'move' ? <MoveDetail move={entry.move} /> : entry.type === 'strategy' ? <StrategyDetail change={entry.change} /> : <OpDetail op={entry.op} />
 }
 
 /** Any other entry: what happened, when, its cost and its transaction. */
@@ -194,7 +230,8 @@ export function OpDetail({ op }: { op: OpView }) {
 }
 
 /** Title and kicker of the sheet for an entry. */
-export function detailHead(e: { type: 'op'; op: OpView } | { type: 'move'; move: Move }): { kicker: string; title: string } {
+export function detailHead(e: Entry): { kicker: string; title: string } {
   if (e.type === 'move') return { kicker: 'Range move', title: moveLine(e.move) }
+  if (e.type === 'strategy') return { kicker: 'Strategy', title: changeLine(e.change) }
   return { kicker: 'Activity', title: opLine(e.op) }
 }

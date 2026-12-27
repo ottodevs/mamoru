@@ -303,3 +303,29 @@ export function v23PlanOps(stage: 'running' | 'done', now: number = Date.now()):
   const mint: OpView = { opId: 'eng-9-1-op-23-enter_mint', kind: 'enter', state: 'confirmed', step: 'enter_mint', pool: POOL, tokenId: '6436400', tickLower: -194975, tickUpper: -193945, txHash: TX(23), block: 123, updatedAt: t(0.5) }
   return [mint, { ...swap, state: 'confirmed', txHash: TX(22), block: 122 }, close]
 }
+
+/**
+ * otto/mamoru#617 (spec 019 ST-15): the v23 account after its owner chose `100% vault`, newest first. 'running': out of the
+ * pool, the sale on its way. 'done': all of it in the vault, a deposit that arrived during the move, and the loan of a later
+ * one, which is no step of it.
+ */
+export function strategyOps(stage: 'running' | 'done', now: number = Date.now()): OpView[] {
+  const TX = (n: number) => `0x${n.toString(16).padStart(64, '0')}` as Hex0x
+  const t = (min: number) => new Date(now - min * 60_000).toISOString()
+  const POOL = 'pool:WETH/USDC/3000'
+  const VAULT = 'vault:gtUSDCp'
+  const choice = { id: 7, strategy: 'vault' as const, ...(stage === 'running' ? { running: true as const } : {}) }
+  const step = (n: number, min: number, gasUsdc: string, p: Partial<OpView> & Pick<OpView, 'step' | 'kind'>): OpView => ({
+    opId: `eng-9-1-op-${n}-${p.step}`, state: 'confirmed', choice, txHash: TX(n), block: 100 + n, updatedAt: t(min), facts: { at: t(min), gasWei: '1', gasUsdc, fees: [] }, ...p,
+  })
+  const out = step(31, 14, '14000', { kind: 'reduce', step: 'reduce', pool: POOL, tokenId: '6436365' })
+  const sale = { kind: 'enter', step: 'enter_swap', pool: POOL, tokenIn: 'WETH', tokenOut: 'USDC', amountIn: '11500000000000000', amountOut: '41200000' } as const
+  if (stage === 'running') return [{ ...step(32, 13, '0', sale), state: 'submitted', txHash: undefined, block: undefined, facts: undefined }, out]
+  return [
+    { ...step(35, 2, '9000', { kind: 'enter', step: 'vault_deposit', pool: VAULT, tokenIn: 'USDC', tokenOut: VAULT, amountIn: '25000000' }), choice: undefined },
+    step(33, 11, '9000', { kind: 'enter', step: 'vault_deposit', pool: VAULT, tokenIn: 'USDC', tokenOut: VAULT, amountIn: '132400000' }),
+    { opId: `dep-${TX(34)}-1`, kind: 'deposit', state: 'confirmed', amountUsdc: '50000000', from: `0x5a7e${'0'.repeat(34)}3f` as Hex0x, txHash: TX(34), block: 132, updatedAt: t(12) },
+    { ...step(32, 13, '16000', sale), facts: { at: t(13), gasWei: '1', gasUsdc: '16000', fees: [], swap: { token: 'USDC', quoted: '41200000', executed: '41190000', usdc: '10000' } } },
+    out,
+  ]
+}

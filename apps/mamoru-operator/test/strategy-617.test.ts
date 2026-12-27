@@ -506,3 +506,126 @@ describe('the report per account (ST-08)', () => {
     expect([acc.strategyDone, report(w)[0]!.finished]).toEqual([7, false])
   })
 })
+
+describe('the operations of a move carry the choice (ST-15, S-09)', () => {
+  type Row = { opId: string; state: string; choice?: { id: number; strategy: string; running?: true } }
+  type Choice = { id: number; strategy: 'vault' } | null
+  type Inside = { strategyMoveOf(a: object): Choice; syncEngineOps(a: object, r: object): void; noteStrategyDone(a: object, d: object, o: object): void }
+  const account = (over: object = {}) => ({ accountKey: OWNER, policyId: 'conservador-live-v8', active: true, grants: [], ops: [] as Row[], strategyDone: undefined as number | undefined, ...over })
+
+  /** An engine driven by hand, as the loop runs it: `begin` starts a review, `send` is the operation it sends, `step` both. */
+  function engine(w: ReturnType<typeof world>, acc: ReturnType<typeof account>) {
+    const op = w.op as unknown as Inside
+    const journal = { ops: [] as { opId: string; state: string }[] }
+    const runner = { engine: { journal, carried: () => [], cfg: { policy: w.policy() } }, epoch: 1, run: 1, seen: new Map(), alias: new Map(), choice: null as Choice }
+    const begin = () => {
+      runner.engine.cfg.policy = w.policy()
+      runner.choice = op.strategyMoveOf(acc)
+    }
+    const send = (kind: string, state = 'confirmed', during = () => {}) => {
+      const intent = kind === 'vault_deposit' ? { kind, pool: 'vault:gtUSDCp', vault: 'vault:gtUSDCp', assets: 5n } : { kind, pool: 'pool:USDC/cbBTC/500', tokenId: 1n }
+      const o = { opId: `op-${journal.ops.length + 1}`, kind, intent, state: 'prepared', stateCode: 'X', causeCode: 'X', observationBlock: 1n }
+      journal.ops.push(o)
+      op.syncEngineOps(acc, runner)
+      during()
+      o.state = state
+      op.syncEngineOps(acc, runner)
+    }
+    return { runner, begin, send, step: (...a: Parameters<typeof send>) => (begin(), send(...a)) }
+  }
+  const choices = (acc: { ops: Row[] }) => acc.ops.map((o) => o.choice?.id ?? null)
+  /** GET /ops, on the account as the store has it. */
+  const served = (w: ReturnType<typeof world>, acc: object) => {
+    ;(w.op as unknown as { account(): object }).account = () => ({ acc })
+    return w.op.ops({ accountKey: OWNER } as never, null).ops.map((o) => (o as Row).choice)
+  }
+
+  test('from the choice until the move is finished, and nothing before or after', async () => {
+    const acc = account()
+    const w = world({}, { accounts: { [OWNER]: acc } })
+    await w.source.pull()
+    const e = engine(w, acc)
+    e.step('reduce')
+    await w.serve(chosen)
+    e.step('reduce')
+    e.step('vault_deposit')
+    expect(choices(acc)).toEqual([null, 7, 7])
+    acc.strategyDone = 7
+    // What a later deposit lends is an entry of its own.
+    e.step('vault_deposit')
+    expect(choices(acc)).toEqual([null, 7, 7, null])
+    // Vault again after something else: a move of its own, whose steps never join the first.
+    await w.serve({ strategies: { [OWNER]: row(9) } })
+    e.step('vault_deposit')
+    expect(choices(acc)).toEqual([null, 7, 7, null, 9])
+  })
+
+  test('a choice that arrives during a review is not what that review ran for, and one replaced keeps its steps', async () => {
+    const acc = account()
+    const w = world({}, { accounts: { [OWNER]: acc } })
+    await w.source.pull()
+    const e = engine(w, acc)
+    e.begin()
+    await w.serve(chosen)
+    e.send('harvest')
+    expect(choices(acc)).toEqual([null])
+    e.step('reduce')
+    await w.serve({ strategies: { [OWNER]: row(9) } })
+    e.step('reduce')
+    expect(choices(acc)).toEqual([null, 7, 9])
+    // The engine has not taken the new weights (a retune that failed): what it runs is not for the choice.
+    const before = engine(world({}), acc)
+    before.runner.choice = { id: 9, strategy: 'vault' }
+    ;(w.op as unknown as Inside).syncEngineOps(acc, { ...before.runner, run: 2, engine: { ...before.runner.engine, journal: { ops: [{ opId: 'op-1', kind: 'harvest', state: 'prepared', stateCode: 'X', causeCode: 'X', intent: { kind: 'harvest', pool: 'p', tokenId: 1n } }] }, cfg: { policy: conservadorLiveV8 } } })
+    expect(choices(acc)).toEqual([null, 7, 9, null])
+  })
+
+  test('a row keeps its choice as it moves on, also when the move ends or another choice arrives meanwhile', async () => {
+    const acc = account()
+    const w = world(chosen, { accounts: { [OWNER]: acc } })
+    await w.source.pull()
+    engine(w, acc).step('reduce', 'confirmed', () => { acc.strategyDone = 7 })
+    expect(acc.ops).toMatchObject([{ state: 'confirmed', choice: { id: 7, strategy: 'vault' } }])
+  })
+
+  test('`running` is said while the engine is on it: not once finished, replaced or stopped, and never stored', async () => {
+    const acc = account()
+    const w = world(chosen, { accounts: { [OWNER]: acc } })
+    await w.source.pull()
+    const e = engine(w, acc)
+    e.step('reduce')
+    const own = { id: 7, strategy: 'vault' as const }
+    expect(served(w, acc)).toEqual([{ ...own, running: true }])
+    expect(acc.ops[0]!.choice).toEqual(own)
+    acc.active = false
+    expect(served(w, acc)).toEqual([own])
+    acc.active = true
+    acc.strategyDone = 7
+    expect(served(w, acc)).toEqual([own])
+    acc.strategyDone = undefined
+    await w.serve({ strategies: { [OWNER]: row(9) } })
+    e.step('reduce')
+    expect(served(w, acc)).toEqual([own, { ...own, id: 9, running: true }])
+  })
+
+  test('a choice with no rule that ends its move, one this operator cannot run, and no choices at all: no step', async () => {
+    for (const next of [pools(8), { strategies: { [OWNER]: row(8, 'half') } }, { strategies: { [OWNER]: row(8, 'policy', { policyId: 'conservador-live-v9' }) } }]) {
+      const acc = account()
+      const w = world(next, { accounts: { [OWNER]: acc } })
+      await w.source.pull()
+      engine(w, acc).step('reduce')
+      expect([choices(acc), served(w, acc)]).toEqual([[null], [undefined]])
+    }
+    // Vault on a policy with no vault bucket buys nothing; what it sells is not a move to the vault.
+    const old = account({ policyId: 'conservador-live-v2' })
+    const w = world(chosen, { accounts: { [OWNER]: old } })
+    await w.source.pull()
+    const e = engine(w, old)
+    e.runner.engine.cfg.policy = w.policy(OWNER, 'conservador-live-v2')
+    e.runner.choice = (w.op as unknown as Inside).strategyMoveOf(old)
+    const o = { opId: 'op-1', kind: 'reduce', state: 'prepared', stateCode: 'X', causeCode: 'X', intent: { kind: 'reduce', pool: 'p', tokenId: 1n } }
+    e.runner.engine.journal.ops.push(o)
+    ;(w.op as unknown as Inside).syncEngineOps(old, e.runner)
+    expect(choices(old)).toEqual([null])
+  })
+})

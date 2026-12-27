@@ -1,7 +1,7 @@
 import type { OpView } from '@mamoru/domain'
 import { formatAmount } from './format.ts'
 import { usd } from './money.ts'
-import { feesOf, historyEntries, moveLine, moveState, stepOf, type Entry, type Step } from './moves.ts'
+import { feesOf, historyEntries, moveLine, moveState, stepOf, type Entry, type Step, type StrategyChange } from './moves.ts'
 import { historyOps, opLine, opTone } from './ops.ts'
 import { moveSteps, pair, stepLabels } from './plan.ts'
 import { chainLabel, pairLabel, poolTokens, vaultName, vaultProtocol } from './positions.ts'
@@ -33,7 +33,7 @@ export type HistoryRow = {
   tone: 'done' | 'pending' | 'retry'
   /** The entry the row came from: its detail sheet, and the owner op a retry approves again. */
   entry: Entry
-  /** otto/mamoru#486 (8.2): a finished range move's steps, "1 of 3 · …", listed under its one row. */
+  /** otto/mamoru#486 (8.2): the steps of a finished range move, or of a change of strategy, "1 of 3 · …". */
   steps?: string[]
 }
 
@@ -138,9 +138,30 @@ function opRow(op: OpView, all: readonly OpView[], chainName: string): HistoryRo
   return { ...row, text: opLine(op), detail: null, usdc: null }
 }
 
+const STRATEGY: Record<StrategyChange['strategy'], string> = { vault: '100% vault', policy: '70 / 30' }
+
+/** otto/mamoru#617 (spec 019 ST-15): "Changed strategy to 100% vault". */
+export function changeLine(c: StrategyChange): string {
+  return `${c.running ? 'Changing' : 'Changed'} strategy to ${STRATEGY[c.strategy]}`
+}
+
+/** One step of a change of strategy. The swap names what the Safe received once its receipt was read. */
+export function changeStepLine(op: OpView): string {
+  const done = op.state === 'confirmed'
+  const step = stepOf(op)
+  if (step === 'reduce' && op.pool) return `${done ? 'Took' : 'Taking'} capital out of ${pairOf(op.pool)}`
+  if (step === 'enter_swap' && op.tokenIn && op.tokenOut && op.amountIn && op.amountOut) {
+    const got = op.facts?.swap?.executed
+    const out = got ?? op.amountOut
+    return `${done ? 'Swapped' : 'Swapping'} ${formatAmount(op.amountIn, op.tokenIn)} to ${got ? '' : 'about '}${op.tokenOut === 'USDC' ? `${usd(out)} USDC` : formatAmount(out, op.tokenOut)}`
+  }
+  return opLine(op)
+}
+
 /**
  * The history, newest first: what historyOps shows, range moves folded into one row (historyEntries), the engine's
- * internal steps hidden; one row per operation (otto/mamoru#486: what a vault paid toward a withdrawal is on its line).
+ * internal steps hidden; one row per operation (otto/mamoru#486: what a vault paid toward a withdrawal is on its line). A
+ * change of strategy is one row, with every step in its sheet (otto/mamoru#617).
  * `chainName`: the chain these ops are on (one sleeve's GET /ops).
  */
 export function historyRows(ops: readonly OpView[], opts: { chainName?: string; now?: number; /** otto/mamoru#486: the move Working capital shows as a plan while it runs. */ live?: string | null } = {}): HistoryRow[] {
@@ -160,6 +181,16 @@ export function historyRows(ops: readonly OpView[], opts: { chainName?: string; 
         continue
       }
       rows.push({ id: m.id, at: m.updatedAt, bucket: 'pools', text: moveLine(m), detail: moveDetail(m.why), usdc: null, txHash: last?.txHash ?? null, tone: 'pending', entry: e })
+      continue
+    }
+    if (e.type === 'strategy') {
+      const c = e.change
+      const n = c.ops.length
+      const last = [...c.ops].reverse().find((o) => o.txHash)
+      // How many there will be is not known until the engine is done.
+      const detail = `${n} step${n === 1 ? '' : 's'}${c.running ? ' so far' : ''}`
+      const steps = c.ops.map((o, i) => `${i + 1}${c.running ? '' : ` of ${n}`} · ${changeStepLine(o)}`)
+      rows.push({ id: c.id, at: c.updatedAt, bucket: 'account', text: changeLine(c), detail, usdc: null, txHash: last?.txHash ?? null, tone: c.running ? 'pending' : 'done', entry: e, steps })
       continue
     }
     const op = e.op
