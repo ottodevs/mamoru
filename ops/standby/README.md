@@ -86,7 +86,7 @@ each sha (`bun install --frozen-lockfile`, cached per sha), starts nothing and s
    ```
    Each `secret put` makes a new Worker version with the same code. During the drill of 2026-10-31 (#247) prod was
    left on lady's hostname: it showed the balance read on chain (#238) and could not move funds.
-5. Accounts on `70 / 30`: put their hold books in doubt, then clear them (`docs/hold-book.md`).
+5. Accounts on `70 / 30`: activate left their hold books in doubt, so they buy nothing. Clear them (`docs/hold-book.md`).
 6. Log it on otto/mamoru#83: it is an operator move.
 
 ## Hand back

@@ -72,7 +72,7 @@ withdraws, stops or chooses `100% vault`.
   books apart. A vault that cannot pay today makes the buy wait and changes nothing. If that USDC, at what the vaults hold and not at what they
   can pay today, is below `due`, `due` is lowered to it for good. A balance that cannot be read lowers nothing.
   **It can never be more than 30 % of what the account holds that is not bitcoin**, savings books apart: every rule here keeps it at or
-  under that. It is checked before each buy against the balances on chain and the savings books. Above it (1 % of margin, for rounding) nothing is bought and HB-17
+  under that. It is checked before each buy and each withdrawal against the balances on chain and the savings books. Above it (1 % of margin, for rounding) nothing is bought and HB-17
   applies: the book is wrong, or a vault lost money. Passing it does not show that the book is right.
 - **HB-11** A buy is one swap, no larger than `due`, the pool inside the impact limit, the room in the cap and what is left of both signed
   limits as the contract counts them, behind the price gates of every swap. It waits while an operation of the engine or of the owner is unsettled:
@@ -90,7 +90,7 @@ withdraws, stops or chooses `100% vault`.
 - **HB-13** **A deposit is split 70 / 30 as it arrives; what was there is not touched.** 30 % of each deposit goes to `due` and the rest
   to the vault. Deposits are counted by whole block ranges, 10 minutes deep and with no unsettled operation in them, from the
   mark on; the mark and the sum are written together. A transfer at or below the mark never counts, whenever it is seen.
-  What a withdrawal took from a deposit not counted yet (HB-14) comes off it once, when both are in.
+  What a withdrawal took from a deposit not counted yet (HB-14) comes off it once, when both are in, and never off one that came after it.
   No deposit is counted while an operation of the account is unsettled, a withdrawal and a Stop too. Harvested fees are not deposits.
   With idle USDC above the vault's floor, the review reads the deposits before it places it. What the scan skipped goes to the vault whole.
   A scan that does not answer in ten seconds holds no review back: the money goes to the vault, and the buy is paid from there once the deposit is counted.
@@ -103,7 +103,7 @@ withdraws, stops or chooses `100% vault`.
   What fits in what is left of a deposit not counted yet, after what earlier withdrawals took from it, comes whole from the USDC and the vault, and
   the operation says how much; only what is above it is split. An account that holds bitcoin sees one largest amount, not the two of `savings`.
   The account has one of these at a time: a buy, a sale, a withdrawal or a Stop. While one is unsettled no other is stored, and what
-  is not stored is not sent. If less is left of `due` or of those deposits than a withdrawal takes, or a buy or a sale was stored since it was prepared, or the
+  is not stored is not sent. If less is left of `due`, or of the deposits there were when it was prepared, than a withdrawal takes, or a buy or a sale was stored since it was prepared, or the
   check of HB-17 answers differently, it is not sent: the app prepares it again and the owner signs the new one. A Stop does not depend on the
   deposits. One that only revokes, with nothing to sell, is never held back.
 - **HB-15** No withdrawal sells more cbBTC than it needs. Before `due` is fixed, under `vault` or with the state in doubt (HB-17), it takes
@@ -122,7 +122,8 @@ withdraws, stops or chooses `100% vault`.
   Stop still work. A person clears it with the `due` that was left, 0 when that cannot be shown; the counters and the deposits start again at that
   block. The owner does not have to choose again. An owner operation whose outcome was never read stops counting as unsettled after a day, or
   once the Safe is past its nonce and thirty minutes went by, a signer changed or another operation of the app took that nonce.
-  **Whoever restores a state file marks its books in doubt**, and clears them once no operation sent before can still execute: the engine's
+  One that reverted whole took none, and a change of signers counts once its receipt says it ran.
+  **Whoever restores a state file marks its books in doubt before the operator starts**, and clears them once no operation sent before can still execute: the engine's
   expire; a withdrawal or a Stop is over when its Safe nonce is used, or when the relayer's own record shows that none was sent.
 - **HB-18** When what is left of the approval's total cannot pay `due` or sell the cbBTC, waiting does not help: the app offers the renewal,
   which keeps `due`. The review of a change says so beforehand.

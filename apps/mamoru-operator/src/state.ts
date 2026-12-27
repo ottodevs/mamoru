@@ -105,6 +105,13 @@ export type StoredOp = OpView & {
   holdFrom?: Counters
   nonce?: string
   nonces?: string[]
+  /**
+   * Owner op that failed (otto/mamoru#618): the Safe ran it and counted its nonce, and its calls failed. Without it the whole
+   * transaction reverted and the nonce was left for another. `pastAt`: when (ms) the Safe was first seen past the nonce of
+   * one whose outcome was not read.
+   */
+  nonceSpent?: true
+  pastAt?: number
   /** spec 012 (#305 review): how many times its receipt was not found, and since when (ms); cleared once read (yield-receipts.ts gaveUp). */
   factsMisses?: { txHash: string; count: number; first: number }
   /**

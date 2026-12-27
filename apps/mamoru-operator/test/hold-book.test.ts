@@ -1,5 +1,5 @@
 import { expect, test, describe } from 'bun:test'
-import { clearDoubt, closeBook, countDeposits, cutDue, doubtBook, dueOf, freshDeposits, HOLD_WAIT_SECONDS, holdWaits, unknownOp, unsettledOps, type Counters, type HoldBook, type HoldOpen } from '../src/hold-book.ts'
+import { clearDoubt, closeBook, countDeposits, cutDue, doubtBook, dueOf, freshDeposits, HOLD_WAIT_SECONDS, holdWaits, readableBook, unknownOp, UNREAD_MS, unsettledOps, type Counters, type HoldBook, type HoldOpen } from '../src/hold-book.ts'
 import type { StoredOp } from '../src/state.ts'
 
 const U = 1_000_000n
@@ -57,10 +57,10 @@ describe('unknownOp (HB-17, H-13)', () => {
   const book = { counters: c(0n, 4n, 10n) }
   const eng = (seq: bigint, o: Partial<StoredOp> = {}) => buy(110, 100, { nonce: seq.toString(), ...o })
   const own = (nonce: number, o: Partial<StoredOp> = {}) => out(110, 0, { safeNonce: String(nonce), ...o })
-  const ask = (ops: StoredOp[], now: Counters, b: Pick<HoldBook, 'counters' | 'signerNonces'> = book) => unknownOp(b, ops, now, NOW)
+  const ask = (ops: StoredOp[], now: Counters, b: Pick<HoldBook, 'counters' | 'signers'> = book) => unknownOp(b, ops, now, NOW)
 
   test('one of the owner that ran and failed is known; one another transaction replaced is not', () => {
-    expect(ask([own(10, { state: 'failed', code: 'OWNER_TX_FAILED' })], c(0n, 4n, 11n))).toBeNull()
+    expect(ask([own(10, { state: 'failed', code: 'OWNER_TX_FAILED', nonceSpent: true })], c(0n, 4n, 11n))).toBeNull()
     expect(ask([own(10, { state: 'failed', code: 'RENEWAL_PARTLY_REVOKED' })], c(0n, 4n, 11n))).toBeNull()
     expect(ask([own(10, { state: 'failed', code: 'SAFE_NONCE_MOVED' })], c(0n, 4n, 11n))).toBe('Safe transaction 10')
     expect(ask([own(10, { state: 'failed', code: 'BAD_SIGNATURE', block: undefined })], c(0n, 4n, 11n))).toBe('Safe transaction 10')
@@ -86,8 +86,25 @@ describe('unknownOp (HB-17, H-13)', () => {
     expect(ask([own(10, { state: 'failed', code: 'OWNER_TX_REVERTS', block: undefined })], c(0n, 4n, 11n))).toBe('Safe transaction 10')
     expect(ask([eng(4n, { state: 'failed', block: undefined })], c(0n, 5n, 10n))).toBe('engine operation 4')
   })
-  test('a second signer or a recovery file moves the Safe nonce and no money', () => {
-    expect(ask([], c(0n, 4n, 11n), { ...book, signerNonces: ['10'] })).toBeNull()
+  test('one that reverted whole left its nonce: what took it is known only by its own outcome', () => {
+    // A withdrawal nobody read, and its second copy, that reverted because the first one was in.
+    const first = own(10, { state: 'failed', code: 'OWNER_TX_ERROR', block: undefined })
+    const second = own(10, { state: 'failed', code: 'OWNER_TX_FAILED' })
+    const safe = { nonce: '11', signers: [] }
+    expect(unsettledOps([first, second], NOW, safe)).toEqual([first])
+    const seen = { ...first, pastAt: NOW - UNREAD_MS + 1 }
+    expect(unsettledOps([seen, second], NOW, safe)).toEqual([seen])
+    expect(ask([seen, second], c(0n, 4n, 11n))).toBeNull()
+    const gone = { ...first, pastAt: NOW - UNREAD_MS - 1 }
+    expect(unsettledOps([gone, second], NOW, safe)).toEqual([])
+    expect(ask([gone, second], c(0n, 4n, 11n))).toBe('Safe transaction 10')
+    // The second one ran and failed: the first one never can.
+    expect(unsettledOps([first, { ...second, nonceSpent: true }], NOW, safe)).toEqual([])
+  })
+  test('a second signer or a recovery file moves the Safe nonce and no money, once its receipt says it ran', () => {
+    const sent = { nonce: '10', hash: '0xaa', at: NOW }
+    expect(ask([], c(0n, 4n, 11n), { ...book, signers: [sent] })).toBe('Safe transaction 10')
+    expect(ask([], c(0n, 4n, 11n), { ...book, signers: [{ ...sent, ran: true }] })).toBeNull()
   })
   test('a read of an older block is no alert', () => {
     expect(ask([eng(4n), own(10)], c(0n, 4n, 10n))).toBeNull()
@@ -110,8 +127,9 @@ describe('deposits (HB-13, H-05)', () => {
   })
   test('what a withdrawal took from a deposit not counted yet comes off it once', () => {
     const w = out(108, 0, { holdOut: { due: '0', fresh: usd(1_000) } })
-    expect(freshDeposits(open(), [dep(105, 1_000)], [])).toBe(1_000n * U)
-    expect(freshDeposits(open(), [dep(105, 1_000)], [w])).toBe(0n)
+    expect(freshDeposits(open(), [dep(105, 1_000)], [], 110n)).toBe(1_000n * U)
+    expect(freshDeposits(open(), [dep(105, 1_000)], [], 104n)).toBe(0n)
+    expect(freshDeposits(open(), [dep(105, 1_000)], [w], 110n)).toBe(0n)
     const a = countDeposits(open(), [dep(105, 1_000)], [w], 120n, 3_000, NOW)
     expect(a.added).toEqual([])
     // The next one is whole.
@@ -122,6 +140,16 @@ describe('deposits (HB-13, H-05)', () => {
     const a = countDeposits(open(), [dep(105, 1_000), dep(114, 1_000)], [w], 110n, 3_000, NOW)
     expect(a.added).toEqual([])
     expect(countDeposits(a, [dep(105, 1_000), dep(114, 1_000)], [w], 140n, 3_000, NOW).added).toEqual([{ block: 140, amount: usd(150) }])
+  })
+  test('what no deposit up to its block covers comes off no later one', () => {
+    // Prepared with the logs unread: the 1,000 it took for a deposit had been counted long before.
+    const w = out(108, 0, { holdOut: { due: '0', fresh: usd(1_000) } })
+    expect(freshDeposits(open(), [dep(130, 1_000)], [w], 140n)).toBe(1_000n * U)
+    expect(countDeposits(open(), [dep(130, 1_000)], [w], 140n, 3_000, NOW).added).toEqual([{ block: 140, amount: usd(300) }])
+    // Nor what is left of it after a count that covered part.
+    const a = countDeposits(open(), [dep(105, 400)], [w], 120n, 3_000, NOW)
+    expect([a.added, a.netted]).toEqual([[], undefined])
+    expect(countDeposits(a, [dep(105, 400), dep(130, 1_000)], [w], 140n, 3_000, NOW).added).toEqual([{ block: 140, amount: usd(300) }])
   })
   test('small ones add up', () => {
     let o = open({ due: '0' })
@@ -136,6 +164,12 @@ describe('the wait on the Safe (HB-11)', () => {
     expect(a.reserve).toBe(true)
     expect(holdWaits(a.open, [], 131, 1_000 + HOLD_WAIT_SECONDS - 1)).toEqual({ open: a.open, reserve: true })
     expect(holdWaits(a.open, [], 131, 1_000 + HOLD_WAIT_SECONDS).reserve).toBe(false)
+    // Two deposits in one range, each with less than what waits, start no day; one with as much does.
+    const few = countDeposits(open({ due: usd(300) }), [dep(110, 600), dep(111, 600)], [], 120n, 3_000, NOW)
+    expect(few.added).toEqual([{ block: 120, amount: usd(360) }])
+    expect(holdWaits(few, [], 130, 1_000).open.waits?.after).toBe('open@100')
+    const one = countDeposits(open({ due: usd(300) }), [dep(110, 1_000), dep(111, 1)], [], 120n, 3_000, NOW)
+    expect(holdWaits(one, [], 130, 1_000).open.waits?.after).toBe('added@120')
     // A redeem that funds the next buy starts it again.
     const redeem = at({ opId: 'eng-1-1-r2-vault_redeem', block: 140, hold: true })
     const b = holdWaits(a.open, [redeem], 141, 1_000 + 2 * HOLD_WAIT_SECONDS)
@@ -157,6 +191,14 @@ describe('the book', () => {
     expect(c.doubt).toBeUndefined()
     expect(c.row).toBe(4)
     expect(dueOf(c.open!, [buy(150, 1_000), buy(210, 200)], 220)).toBe(500n * U)
+  })
+  test('a change of signers still on its way outlives the clear; one that is in does not', () => {
+    const signers = [{ nonce: '1', hash: '0xaa', at: NOW, ran: true as const }, { nonce: '2', hash: '0xbb', at: NOW }]
+    expect(clearDoubt({ ...book, signers }, { due: 0n, counters: { owner: '0', engine: '5', safe: '2' }, block: 200, row: 4 }).signers).toEqual([signers[1]!])
+  })
+  test('a stored book with a part that is null or of another shape cannot be read', () => {
+    expect(readableBook(book)).toBe(true)
+    for (const x of [null, { ...book, open: null }, { ...book, signers: ['10'] }, { ...book, signers: {} }, { ...book, signers: [null] }]) expect(readableBook(x)).toBe(false)
   })
   test('what is on its way: an unread owner op until its nonce is taken, an unsent one for a day', () => {
     const lost = out(0, 0, { state: 'failed', code: 'OWNER_TX_ERROR', block: undefined, safeNonce: '4' })

@@ -161,7 +161,7 @@ describe('deposits (HB-13, H-05)', () => {
     const dear = { gas: { maxFeePerGas: 60_000_000n, opGasUnits: 5_100_000n } }
     expect((await w.review({ usdc: 2n, btc: btc(3_000n), vault: 7_000n, ...dear })).hold).toBeUndefined()
     expect(w.chain.reads).toBe(reads)
-    expect(w.acc.holdBook?.open?.added).toEqual([{ block: 130, amount: '600000' }])
+    expect(w.acc.holdBook?.open?.added).toEqual([{ block: 130, amount: '600000', day: true }])
   })
   test('its USDC waits a day, then goes to the vault and what is due stays (HB-11)', async () => {
     const w = await full()
@@ -278,7 +278,7 @@ describe('a book that cannot be believed (HB-10, HB-17, H-13)', () => {
     w.engine({ state: 'failed', usdc: 1_000 })
     w.owner({ kind: 'renew' })
     w.chain.safe++
-    w.acc.holdBook = { ...w.acc.holdBook!, signerNonces: ['11'] }
+    w.acc.holdBook = { ...w.acc.holdBook!, signers: [{ nonce: '11', hash: '0xaa', at: Date.now(), ran: true }] }
     const said = alerts()
     const a = await w.review()
     said.stop()
@@ -338,7 +338,7 @@ describe('a book that cannot be believed (HB-10, HB-17, H-13)', () => {
     w.at(110, 30)
     w.owner({ state: 'failed', code: 'OWNER_TX_ERROR', block: undefined })
     expect((await w.review()).hold?.wait).toBe('DECIDE_SLOT_BUSY')
-    w.acc.holdBook = { ...w.acc.holdBook!, signerNonces: ['10'] }
+    w.acc.holdBook = { ...w.acc.holdBook!, signers: [{ nonce: '10', hash: '0xaa', at: Date.now(), ran: true }] }
     expect((await w.review()).p).toMatchObject({ kind: 'vault_redeem' })
     expect(w.acc.holdBook?.doubt).toBeUndefined()
   })
@@ -370,7 +370,7 @@ describe('a book that cannot be believed (HB-10, HB-17, H-13)', () => {
     w.at(111)
     expect((await w.review(held)).p).toMatchObject({ kind: 'enter_swap', tokenIn: 'cbBTC', hold: true })
   })
-  test('a change of signers is noted when it goes out, and taken back when it reverts', async () => {
+  test('a change of signers is noted when it goes out, and its nonce is known once it ran', async () => {
     const w = world()
     const o = w.op as unknown as { relayer: unknown; sendSigners(tx: object, onSigned?: () => void): Promise<unknown> }
     const relayer = { status: 'success', sends: 0, estimate: true, send: async (_t: unknown, _a: unknown, _b: unknown, onSigned?: (h: string, n: number) => void) => {
@@ -383,26 +383,66 @@ describe('a book that cannot be believed (HB-10, HB-17, H-13)', () => {
     // Its gas estimate failed: nothing went out, so a transaction with that nonce later is not the app's.
     relayer.estimate = false
     await expect(o.sendSigners({ to: SAFE })).rejects.toThrow()
-    expect(w.acc.holdBook?.signerNonces).toBeUndefined()
+    expect(w.acc.holdBook?.signers).toBeUndefined()
     Object.assign(relayer, { estimate: true, status: 'reverted' })
     await o.sendSigners({ to: SAFE })
-    expect(w.acc.holdBook?.signerNonces).toEqual([])
+    expect(w.acc.holdBook?.signers).toEqual([])
     relayer.status = 'success'
     let signed = 0
     await o.sendSigners({ to: SAFE }, () => void signed++)
-    expect([w.acc.holdBook?.signerNonces, signed]).toEqual([['10'], 1])
+    expect([w.acc.holdBook?.signers, signed]).toEqual([[{ nonce: '10', hash: '0xaa', at: expect.any(Number), ran: true }], 1])
     // Another account, or a Safe with no book: sent as always.
     await o.sendSigners({ to: `0x${'1'.repeat(40)}` })
     expect(relayer.sends).toBe(3)
+  })
+  test('a change of signers sent and never read: its receipt says whether it took the nonce, and nothing is bought meanwhile', async () => {
+    for (const outcome of ['success', 'reverted', 'lost'] as const) {
+      const w = world()
+      await w.review()
+      w.at(110, 30)
+      w.chain.safe++
+      const sent = { nonce: '10', hash: '0xaa', at: Date.now() }
+      w.acc.holdBook = { ...w.acc.holdBook!, signers: [sent] }
+      const o = w.op as unknown as { receiptOf: (h: string) => Promise<unknown> }
+      o.receiptOf = async () => null
+      expect((await w.review()).hold?.wait).toBe('DECIDE_SLOT_BUSY')
+      expect(w.acc.holdBook?.doubt).toBeUndefined()
+      if (outcome === 'lost') w.acc.holdBook = { ...w.acc.holdBook!, signers: [{ ...sent, at: Date.now() - 31 * 60_000 }] }
+      else o.receiptOf = async () => ({ status: outcome })
+      const said = alerts()
+      await w.review()
+      const a = await w.review()
+      said.stop()
+      if (outcome === 'success') expect(a.p).toMatchObject({ kind: 'vault_redeem' })
+      else expect([a.p, w.acc.holdBook?.doubt?.why]).toEqual([null, 'Safe transaction 10 is on chain and not in the state file'])
+    }
+  })
+  test('a withdrawal nobody read, and its copy that reverted because it was in: nothing is bought, and then the book is in doubt', async () => {
+    const w = world()
+    await w.review()
+    w.at(110, 30)
+    const first = w.owner({ state: 'failed', code: 'OWNER_TX_ERROR', block: undefined, holdOut: { due: (1_000n * U).toString() } })
+    w.owner({ state: 'failed', code: 'OWNER_TX_FAILED', safeNonce: '10' })
+    w.chain.safe = 11n
+    expect((await w.review()).hold?.wait).toBe('DECIDE_SLOT_BUSY')
+    expect(first.pastAt).toBeNumber()
+    first.pastAt = Date.now() - 31 * 60_000
+    const said = alerts()
+    expect((await w.review()).hold?.wait).toBe(WRONG)
+    said.stop()
+    expect(said.of()[0]).toContain('Safe transaction 10')
   })
   test('one whose nonce nobody can name is looked for half an hour, and then the book is in doubt', async () => {
     const w = world()
     await w.review()
     w.at(110, 30)
     const lost = w.owner({ state: 'failed', code: 'OWNER_TX_ERROR', block: undefined })
-    lost.updatedAt = new Date(Date.now() - 29 * 60_000).toISOString()
+    // Sent two hours ago, and in just now: the half hour is from the first look past its nonce.
+    lost.updatedAt = new Date(Date.now() - 120 * 60_000).toISOString()
     expect((await w.review()).hold?.wait).toBe('DECIDE_SLOT_BUSY')
-    lost.updatedAt = new Date(Date.now() - 31 * 60_000).toISOString()
+    lost.pastAt = Date.now() - 29 * 60_000
+    expect((await w.review()).hold?.wait).toBe('DECIDE_SLOT_BUSY')
+    lost.pastAt = Date.now() - 31 * 60_000
     const said = alerts()
     expect((await w.review()).hold?.wait).toBe(WRONG)
     said.stop()

@@ -148,7 +148,7 @@ describe('a withdrawal (H-06)', () => {
   test('one that fails changes nothing', async () => {
     const w = await after(0)
     await w.withdraw(2_000n)
-    Object.assign(w.land(), { state: 'failed', code: 'OWNER_TX_FAILED' })
+    Object.assign(w.land(), { state: 'failed', code: 'OWNER_TX_FAILED', nonceSpent: true })
     w.at(130, 30)
     expect((await w.review()).hold?.due).toBe(3_000n * U)
   })
@@ -189,6 +189,48 @@ describe('a withdrawal (H-06)', () => {
     w.at(500, 700)
     expect((await w.review({ btc: btc(3_000n), vault: 7_000n })).hold).toBeUndefined()
     expect(w.acc.holdBook?.open?.added).toEqual([])
+  })
+  test('prepared with the logs unread, and read before it is sent: it goes only if that money was a deposit', async () => {
+    for (const real of [true, false]) {
+      const w = await after(3_000)
+      w.op.watchDeposits = (async () => { w.looks.okBlock = 1n }) as never
+      ;(w.op as unknown as { holdDepositWaitMs: number }).holdDepositWaitMs = 20
+      w.has.usdc = 1_000n * U
+      expect((await w.withdraw(1_000n)).signed.held).toMatchObject({ unread: true, block: 120 })
+      w.looks.okBlock = 130n
+      if (real) w.looks.arriving = [{ block: '119', amountUsdc: (1_000n * U).toString(), txHash: '0xd119' }]
+      expect(await w.moved()).toBe(real ? null : 'HOLD_STALE')
+    }
+  })
+  test('its deposit was counted, and another of the same size came: prepared again', async () => {
+    const w = await after(3_000)
+    w.deposit(119, 1_000)
+    w.has.usdc = 1_000n * U
+    expect((await w.withdraw(2_000n)).out?.fresh).toBe((1_000n * U).toString())
+    expect(await w.moved()).toBeNull()
+    w.seen(130)
+    w.at(140, 600)
+    await w.review({ usdc: 1_000n, btc: btc(3_000n), vault: 7_000n })
+    w.looks.arriving = [{ block: '141', amountUsdc: (1_000n * U).toString(), txHash: '0xd141' }]
+    expect(await w.moved()).toBe('HOLD_STALE')
+  })
+  test('a deposit after the block of its balances is not in the split', async () => {
+    const w = await after(3_000)
+    w.looks.arriving = [{ block: '121', amountUsdc: (1_000n * U).toString(), txHash: '0xd121' }]
+    const p = await w.withdraw(2_000n)
+    expect(p.out).toEqual({ due: '0' })
+    expect(p.min).toBeGreaterThanOrEqual(600n * U)
+  })
+  test('more left to buy than the rest of the account allows: the book is in doubt, and USDC and the vaults pay first', async () => {
+    const w = await after(0)
+    // The vault lost most of it.
+    w.has.vault = 5_000n * U
+    const said = alerts()
+    const p = await w.withdraw(2_000n)
+    said.stop()
+    expect([p.sats, p.out, p.signed.held?.mode]).toEqual([0n, undefined, 'last'])
+    expect(w.acc.holdBook?.doubt?.why).toContain('over the 1515.00')
+    expect(await w.moved()).toBeNull()
   })
   test('what waits on the Safe for a buy is no deposit, read or not', async () => {
     const w = await after(1_000)

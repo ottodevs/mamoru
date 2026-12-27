@@ -19,9 +19,9 @@ export type HoldOpen = {
   due: string
   /** Deposits are counted up to this block, each range whole and once. */
   mark: string
-  /** What the deposits added, by the block they are counted at. */
-  added: { block: number; amount: string }[]
-  /** How much of what withdrawals took from deposits not counted yet (`HoldOut.fresh`) came off one already. */
+  /** What the deposits added, by the block they are counted at. `day`: one of them brought as much as was left (HB-11). */
+  added: { block: number; amount: string; day?: true }[]
+  /** What came off deposits already for withdrawals after the mark (`HoldOut.fresh`). */
   netted?: string
   /** Reads with less USDC behind `due` than it says: it stays at that from there on (HB-10). */
   cuts?: { block: number; due: string }[]
@@ -29,13 +29,16 @@ export type HoldOpen = {
   waits?: { from: number; after: string }
 }
 
+/** A transaction that changes signers: it takes a Safe nonce, moves no money and is not stored as an op. `ran`: its receipt says so. */
+export type SignerTx = { nonce: string; hash: string; at: number; ran?: true }
+
 export type HoldBook = {
   /** The newest choice this book has seen (`StrategyRow.id`): only a newer one opens another. 0: none yet. */
   row: number
   /** Where the counters were when the approval of the policy was sent, or when a person cleared a doubt. */
   counters: Counters
-  /** Safe nonces of owner transactions that move no money and are not stored as ops (a second signer, a recovery file). */
-  signerNonces?: string[]
+  /** The changes of signers sent since then (a second signer, a recovery file). */
+  signers?: SignerTx[]
   open?: HoldOpen
   /** HB-17: why this book is not believed. Stays until a person clears it. */
   doubt?: { at: string; why: string }
@@ -56,43 +59,45 @@ const min = (a: bigint, b: bigint) => (a < b ? a : b)
 /** Landed and did its job: an op settled failed first and included later too, unless it reverted there. */
 const done = (o: StoredOp): o is StoredOp & { block: number } => o.block !== undefined && (o.state === 'confirmed' || (o.lateIncluded === true && !o.lateReverted))
 
-/** The Safe as the chain has it, for the owner ops whose outcome was never read. `signerNonces`: the book's. */
-export type SafeAt = { nonce: string; signerNonces?: readonly string[] }
+/** The Safe as the chain has it, for the owner ops whose outcome was never read. `signers`: the nonces changes of signers took. */
+export type SafeAt = { nonce: string; signers: readonly string[] }
+export const safeAtOf = (nonce: string, book: Pick<HoldBook, 'signers'> | undefined): SafeAt => ({ nonce, signers: (book?.signers ?? []).flatMap((s) => (s.ran ? [s.nonce] : [])) })
 
-/** How long a receipt that was not read is looked for (reconcileOwner) once the Safe is past the nonce of its op. */
-const UNREAD_MS = 1_800_000
+/** How long a receipt that was not read is looked for once the Safe is past the nonce of its transaction. */
+export const UNREAD_MS = 1_800_000
 /** Past it, an approval never sent or a transaction nobody found is not on its way. */
 const LOST_MS = 86_400_000
+
+/** An owner op sent whose outcome was never read. */
+export const unreadOwner = (o: StoredOp): boolean => isOwner(o) && o.state === 'failed' && o.code === 'OWNER_TX_ERROR' && !o.lateIncluded
 
 /**
  * The ops that are not settled: on their way, or with an outcome that was never read (an owner op, until another with its
  * Safe nonce is in). The file keeps owner approvals prepared and never sent: one older than a day is not on its way, nor
  * is one sent that nobody found in a day (it still counts if it lands: its block settles it).
  * With `safe`, an unread one is over too when the Safe is past its nonce and a change of signers or an op that failed took
- * it, or nobody found its receipt in UNREAD_MS: it cannot execute any more, and `unknownOp` asks what took the nonce.
+ * it, or nobody found its receipt in UNREAD_MS from then: it cannot execute any more, and `unknownOp` asks what took the nonce.
  */
 export function unsettledOps(ops: readonly StoredOp[], nowMs: number, safe?: SafeAt): StoredOp[] {
   const noncesOf = (is: (o: StoredOp) => boolean) => new Set(ops.flatMap((o) => (isOwner(o) && is(o) && o.safeNonce !== undefined ? [o.safeNonce] : [])))
-  const spent = noncesOf(done)
-  // One that failed may have reverted whole and left its nonce: it took it only once the Safe is past it.
-  const taken = noncesOf(ranAndFailed)
-  for (const n of safe?.signerNonces ?? []) taken.add(n)
+  const spent = noncesOf((o) => done(o) || ranAndFailed(o))
+  for (const n of safe?.signers ?? []) spent.add(n)
   const age = (o: StoredOp) => nowMs - (Date.parse(o.updatedAt) || 0)
   const past = (o: StoredOp) => !!safe && BigInt(o.safeNonce!) < BigInt(safe.nonce)
-  const over = (o: StoredOp) => age(o) > LOST_MS || (o.safeNonce !== undefined && (spent.has(o.safeNonce) || (past(o) && (taken.has(o.safeNonce) || age(o) > UNREAD_MS))))
+  const over = (o: StoredOp) => age(o) > LOST_MS || (o.safeNonce !== undefined && (spent.has(o.safeNonce) || (past(o) && o.pastAt !== undefined && nowMs - o.pastAt > UNREAD_MS)))
   return ops.filter((o) => {
     if (o.lateIncluded || !(isEngine(o) || isOwner(o))) return false
     if (o.state === 'submitted') return true
     if (o.state === 'proposed') return isEngine(o) || age(o) < LOST_MS
-    return isOwner(o) && o.state === 'failed' && o.code === 'OWNER_TX_ERROR' && !over(o)
+    return unreadOwner(o) && !over(o)
   })
 }
 
 /**
- * An owner op the chain has that did not do its job. The Safe counts one whose calls failed and does not count one that
- * reverted whole; the file does not say which, so its nonce is known either way.
+ * An owner op the Safe ran and counted that did not do its job. One that reverted whole left its nonce, and what took it is
+ * another transaction: a withdrawal whose receipt was not read, for one.
  */
-const ranAndFailed = (o: StoredOp): boolean => o.state === 'failed' && o.block !== undefined && (o.code === 'OWNER_TX_FAILED' || o.code === 'RENEWAL_PARTLY_REVOKED')
+const ranAndFailed = (o: StoredOp): boolean => o.state === 'failed' && o.block !== undefined && (o.nonceSpent === true || o.code === 'RENEWAL_PARTLY_REVOKED')
 
 /** USDC a buy spent: the size it was sent with, which can be under the one decided. */
 function spentBy(o: StoredOp): bigint {
@@ -131,10 +136,11 @@ export function cutDue(open: HoldOpen, due: bigint, pays: bigint, block: number)
  * HB-17: the first operation the chain counted that the book does not know, or null when it knows them all. `now`: the
  * counters at a block. An op still on its way is known. A counter behind the book is a read of an older block, no alert.
  */
-export function unknownOp(book: Pick<HoldBook, 'counters' | 'signerNonces'>, ops: readonly StoredOp[], now: Counters, nowMs: number): string | null {
-  const onTheWay = new Set(unsettledOps(ops, nowMs, { nonce: now.safe, ...(book.signerNonces ? { signerNonces: book.signerNonces } : {}) }))
+export function unknownOp(book: Pick<HoldBook, 'counters' | 'signers'>, ops: readonly StoredOp[], now: Counters, nowMs: number): string | null {
+  const at = safeAtOf(now.safe, book)
+  const onTheWay = new Set(unsettledOps(ops, nowMs, at))
   const engine = new Set<string>()
-  const safe = new Set<string>(book.signerNonces ?? [])
+  const safe = new Set<string>(at.signers)
   for (const o of ops) {
     if (isEngine(o)) {
       if ((o.block !== undefined || onTheWay.has(o)) && o.nonce !== undefined) engine.add(o.nonce)
@@ -148,43 +154,64 @@ export function unknownOp(book: Pick<HoldBook, 'counters' | 'signerNonces'>, ops
   return null
 }
 
-/** What withdrawals took from deposits not counted yet, less what came off one already. */
-function freshLeft(open: HoldOpen, ops: readonly StoredOp[]): bigint {
-  const taken = ops.reduce((s, o) => (isOwner(o) && done(o) && o.block > open.block ? s + BigInt(o.holdOut?.fresh ?? '0') : s), 0n)
-  const left = taken - BigInt(open.netted ?? '0')
-  return left > 0n ? left : 0n
-}
+type Found = Pick<DepositRow, 'block' | 'amountUsdc' | 'txHash'>
 
-/** The deposits after the mark, up to `through`: never a transfer of an op of the account's own. */
-function notCounted(open: HoldOpen, found: readonly Pick<DepositRow, 'block' | 'amountUsdc' | 'txHash'>[], ops: readonly StoredOp[], through?: bigint): bigint {
+/**
+ * The deposits after the mark and up to `through`, less what withdrawals took from them (HB-13, HB-14); never a transfer of
+ * an op of the account's own. A withdrawal takes only from what came in up to its own block, the oldest first: what it says
+ * it took and none of those covers comes off no later one. `carry`: what came off for the withdrawals after `through`.
+ */
+function notCounted(open: HoldOpen, found: readonly Found[], ops: readonly StoredOp[], through: bigint): { left: bigint[]; carry: bigint } {
   const own = new Set(ops.flatMap((o) => (o.txHash ? [o.txHash.toLowerCase()] : [])))
   const mark = BigInt(open.mark)
-  return found.reduce((s, d) => (BigInt(d.block) > mark && (through === undefined || BigInt(d.block) <= through) && !own.has(d.txHash.toLowerCase()) ? s + BigInt(d.amountUsdc) : s), 0n)
+  const deposits = found
+    .filter((d) => BigInt(d.block) > mark && BigInt(d.block) <= through && !own.has(d.txHash.toLowerCase()))
+    .map((d) => ({ block: Number(d.block), left: BigInt(d.amountUsdc) }))
+    .sort((a, b) => a.block - b.block)
+  let netted = BigInt(open.netted ?? '0')
+  let carry = 0n
+  const took = ops.filter((o): o is StoredOp & { block: number } => isOwner(o) && done(o) && BigInt(o.block) > mark && !!o.holdOut?.fresh)
+  for (const o of took.sort((a, b) => a.block - b.block)) {
+    let fresh = BigInt(o.holdOut!.fresh!)
+    const before = min(fresh, netted)
+    netted -= before
+    fresh -= before
+    let off = before
+    for (const d of deposits) {
+      if (d.block > o.block) break
+      const part = min(fresh, d.left)
+      d.left -= part
+      fresh -= part
+      off += part
+    }
+    if (BigInt(o.block) > through) carry += off
+  }
+  return { left: deposits.map((d) => d.left), carry }
 }
+const sumOf = (xs: readonly bigint[]) => xs.reduce((s, x) => s + x, 0n)
 
 /**
  * HB-13: `open` with the deposits up to `through` counted; the same one when there is none. Never with an operation of the
  * account unsettled: a transfer of its own cannot be told from a deposit yet, nor what a withdrawal took from one. `shareBps`: the held share.
  */
-export function countDeposits(open: HoldOpen, found: readonly Pick<DepositRow, 'block' | 'amountUsdc' | 'txHash'>[], ops: readonly StoredOp[], through: bigint, shareBps: number, nowMs: number, safe?: SafeAt): HoldOpen {
+export function countDeposits(open: HoldOpen, found: readonly Found[], ops: readonly StoredOp[], through: bigint, shareBps: number, nowMs: number, safe?: SafeAt): HoldOpen {
   if (through <= BigInt(open.mark) || unsettledOps(ops, nowMs, safe).length) return open
-  const sum = notCounted(open, found, ops, through)
-  if (sum === 0n) return open
-  const off = min(sum, freshLeft(open, ops))
-  const add = ((sum - off) * BigInt(shareBps)) / 10_000n
+  const { left, carry } = notCounted(open, found, ops, through)
+  if (!left.length) return open
+  const partOf = (x: bigint) => (x * BigInt(shareBps)) / 10_000n
+  const add = partOf(sumOf(left))
+  const waiting = dueOf(open, ops, Number(through))
+  const { netted: _before, ...rest } = open
   return {
-    ...open,
+    ...rest,
     mark: through.toString(),
-    ...(off > 0n ? { netted: (BigInt(open.netted ?? '0') + off).toString() } : {}),
-    ...(add > 0n ? { added: [...open.added, { block: Number(through), amount: add.toString() }] } : {}),
+    ...(carry > 0n ? { netted: carry.toString() } : {}),
+    ...(add > 0n ? { added: [...open.added, { block: Number(through), amount: add.toString(), ...(left.some((x) => partOf(x) > 0n && partOf(x) >= waiting) ? { day: true as const } : {}) }] } : {}),
   }
 }
 
-/** The deposits not counted yet, final or still arriving, less what withdrawals took from them (HB-13, HB-14). */
-export function freshDeposits(open: HoldOpen, found: readonly Pick<DepositRow, 'block' | 'amountUsdc' | 'txHash'>[], ops: readonly StoredOp[]): bigint {
-  const sum = notCounted(open, found, ops)
-  return sum - min(sum, freshLeft(open, ops))
-}
+/** The deposits up to `through` not counted yet, final or still arriving, less what withdrawals took from them (HB-13, HB-14). */
+export const freshDeposits = (open: HoldOpen, found: readonly Found[], ops: readonly StoredOp[], through: bigint): bigint => sumOf(notCounted(open, found, ops, through).left)
 
 /**
  * HB-11: whether the USDC of `due` still waits on the Safe: a day from the last thing that put it there or took part of it
@@ -199,7 +226,7 @@ export function holdWaits(open: HoldOpen, ops: readonly StoredOp[], atBlock: num
     at = block
     after = name
   }
-  for (const a of open.added) if (BigInt(a.amount) >= dueOf(open, ops, a.block - 1)) later(a.block, `added@${a.block}`)
+  for (const a of open.added) if (a.day) later(a.block, `added@${a.block}`)
   for (const o of ops) if (isEngine(o) && o.hold && done(o) && o.block > open.block && o.block <= atBlock) later(o.block, o.opId)
   if (open.waits?.after === after) return { open, reserve: now - open.waits.from < HOLD_WAIT_SECONDS }
   return { open: { ...open, waits: { from: now, after } }, reserve: true }
@@ -221,9 +248,9 @@ export function readableBook(book: unknown): book is HoldBook {
   if (!b || typeof b !== 'object' || !Number.isSafeInteger(b.row)) return false
   const c = b.counters as Partial<Counters> | undefined
   if (!c || !whole(c.owner) || !whole(c.engine) || !whole(c.safe)) return false
-  if (b.signerNonces !== undefined && !(Array.isArray(b.signerNonces) && b.signerNonces.every(whole))) return false
-  const o = b.open as Partial<HoldOpen> | undefined
-  return o === undefined || (Number.isSafeInteger(o.block) && whole(o.due) && whole(o.mark) && listOf(o.added, 'amount') && (o.netted === undefined || whole(o.netted)) && (o.cuts === undefined || listOf(o.cuts, 'due')))
+  if (b.signers !== undefined && !(Array.isArray(b.signers) && b.signers.every((s) => !!s && typeof s === 'object' && whole(s.nonce) && typeof s.hash === 'string' && Number.isFinite(s.at)))) return false
+  const o = b.open as Partial<HoldOpen> | null | undefined
+  return o === undefined || (!!o && Number.isSafeInteger(o.block) && whole(o.due) && whole(o.mark) && listOf(o.added, 'amount') && (o.netted === undefined || whole(o.netted)) && (o.cuts === undefined || listOf(o.cuts, 'due')))
 }
 
 /** HB-17: the book is not believed from here on. The first reason stays. */
@@ -233,10 +260,12 @@ export function doubtBook(book: HoldBook, why: string, at: string): HoldBook {
 
 /**
  * HB-17: a person clears the doubt with what was left to buy (raw USDC, 0 when that cannot be shown). Counters and deposits
- * start again at `block`. `row`: the choice in force; the owner does not have to choose again.
+ * start again at `block`. `row`: the choice in force; the owner does not have to choose again. A change of signers still on
+ * its way stays.
  */
 export function clearDoubt(book: HoldBook, p: { due: bigint; counters: Counters; block: number; row: number }): HoldBook {
-  return { row: p.row > book.row ? p.row : book.row, counters: p.counters, open: { block: p.block, due: p.due.toString(), mark: p.block.toString(), added: [] } }
+  const signers = (book.signers ?? []).filter((s) => BigInt(s.nonce) >= BigInt(p.counters.safe))
+  return { row: p.row > book.row ? p.row : book.row, counters: p.counters, ...(signers.length ? { signers } : {}), open: { block: p.block, due: p.due.toString(), mark: p.block.toString(), added: [] } }
 }
 
 /**
@@ -261,6 +290,9 @@ export type HoldSeen = {
   mode: 'split' | 'last'
   /** The newest buy, sale or redeem of the hold step there was. */
   after: string | null
+  /** `split`: the block its balances were read at, and the mark of the book then. */
+  block?: number
+  mark?: string
   /** The deposits could not be read up to it: `fresh` is the USDC on the Safe that is not due, whatever brought it. */
   unread?: true
 }
@@ -269,9 +301,12 @@ export type HoldSeen = {
 export const lastHoldOp = (ops: readonly StoredOp[]): string | null => ops.findLast((o) => isEngine(o) && o.hold)?.opId ?? null
 
 /**
- * HB-14: the account has one operation at a time. The ops that are in the way of an owner transaction signed for Safe nonce
- * `nonce`: every unsettled one but the owner's own for that same nonce, which it replaces (only one of the two can execute).
+ * HB-14: the account has one operation at a time. The ops that are in the way of an owner transaction signed for the nonce
+ * of `safe`: every unsettled one but the owner's own for that same nonce, which it replaces (only one of the two can execute).
  */
-export function inTheWay(ops: readonly StoredOp[], nonce: string, nowMs: number, signerNonces?: readonly string[]): StoredOp[] {
-  return unsettledOps(ops, nowMs, { nonce, ...(signerNonces ? { signerNonces } : {}) }).filter((o) => !(isOwner(o) && (o.safeNonce === undefined || o.safeNonce === nonce)))
+export function inTheWay(ops: readonly StoredOp[], safe: SafeAt, nowMs: number): StoredOp[] {
+  return unsettledOps(ops, nowMs, safe).filter((o) => !(isOwner(o) && (o.safeNonce === undefined || o.safeNonce === safe.nonce)))
 }
+
+/** An op of the account landed in a later block than this one: a balance read there is not the account's any more. */
+export const movedSince = (ops: readonly StoredOp[], block: number): boolean => ops.some((o) => (isEngine(o) || isOwner(o)) && o.block !== undefined && o.block > block)

@@ -46,8 +46,9 @@ owner picks another.
   policy, lowered only by a setting (ST-07). No row means the policy the account runs today.
 - **ST-02** A choice is offered and accepted only for an account whose policy has a Stable bucket with vaults (v7, v8 and
   the version of #618). `policy` is accepted only for the version of #618, which is what `70 / 30` means: with an
-  assertion when the account already runs it, with the signed policy transaction when it does not. An account with money on
-  another chain brings it home first (spec 020 HB-03). The strategy already in force is refused; after a Stop none is in force.
+  assertion when the account already runs it, with the signed policy transaction when it does not. For `70 / 30`, an account
+  with money on another chain brings it home first (spec 020 HB-03). The strategy already in force is refused. A stopped account has none; started
+  again, `vault` is in force as before, and `70 / 30` needs its policy signed again (spec 020 HB-16).
   Any other account does not see the notice.
 - **ST-03** A choice needs proof from a signer that can approve for the account (the set spec 018 defines): a passkey
   assertion over a challenge bound to the account, the environment, the strategy and the policy id, or the signed

@@ -77,7 +77,7 @@ import { scoped } from './rpc-scope.ts'
 import { bridgeLeftOf } from './bridge-left.ts'
 import { SpendHold, SPEND_HOLD_PROBE_MS, isSpend, spendDenialOf } from './window-hold.ts'
 import { clampHarvested, harvestedOf } from './harvested.ts'
-import { clearDoubt, closeBook, countDeposits, cutDue, doubtBook, dueOf, freshDeposits, holdWaits, inTheWay, lastHoldOp, readableBook, splitWithdrawal, unknownOp, unsettledOps, type Counters, type HoldBook, type HoldOut, type HoldSeen, type SafeAt } from './hold-book.ts'
+import { clearDoubt, closeBook, countDeposits, cutDue, doubtBook, dueOf, freshDeposits, holdWaits, inTheWay, lastHoldOp, movedSince, readableBook, safeAtOf, splitWithdrawal, unknownOp, unreadOwner, UNREAD_MS, unsettledOps, type Counters, type HoldBook, type HoldOut, type HoldSeen, type SafeAt } from './hold-book.ts'
 import { clampSavings, clipBooks, SAVINGS_ASSET, savingsObs, savingsOf, savingsOutOf, savingsView, type SavingsOut, type VaultRead } from './savings.ts'
 import { DEFAULT_SPONSOR, RESERVE_REFILLS_PER_DAY, SPONSOR_WINDOW_MS, activationRefusal, refillRefusal, monadSponsor, boundedSponsor, recentSponsored, sponsorRefusal, type SponsoredKind, type SponsorEntry, type SponsorPolicy } from './sponsorship.ts'
 import type { AccountState, ArmedActivation, RemoteSafeRecord, StateStore, StoredGrant, StoredOp } from './state.ts'
@@ -1232,9 +1232,6 @@ type Runner = { engine: Engine; timer: ReturnType<typeof setTimeout> | null; sto
 
 /** otto/mamoru#617 (ST-15): whether an engine under `policy` decides for a choice of `strategy`. */
 const decidesOn = (policy: PolicyVersion, strategy: 'vault' | 'policy') => (strategy === 'vault' ? policy.strategy === 'vault' : policy.strategy === undefined && policy.hold !== undefined)
-
-/** otto/mamoru#618: an operation landed in a later block than this one: a balance read there is not the account's any more. */
-const movedSince = (acc: AccountState, block: number): boolean => acc.ops.some((o) => o.block !== undefined && o.block > block)
 
 const ENGINE_STATE: Record<OpRecord['state'], OpView['state'] | null> = {
   proposed: 'proposed',
@@ -4068,23 +4065,48 @@ export class Operator {
 
   /**
    * HB-17: a transaction of the owner that changes signers takes a Safe nonce and moves no money, and is not stored as an
-   * op: for an account with a hold book its nonce is written down right before it goes out, and taken back when it reverts
-   * whole. Nothing is sent when the nonce cannot be read.
+   * op: for an account with a hold book its nonce and hash are written down right before it goes out, and its nonce counts as
+   * known once its receipt says it ran (signersUnread reads the one nobody waited for). Nothing is sent when the nonce cannot be read.
    */
   private async sendSigners(tx: { to: Address; data?: Hex; gas?: bigint }, onSigned?: (hash: Hex, nonce: number) => void): Promise<{ hash: Hex; receipt: TransactionReceipt }> {
     const acc = Object.values(this.store.state.accounts).find((a) => a.holdBook && a.ctx.address.toLowerCase() === tx.to.toLowerCase())
     if (!acc) return this.relayer.send(tx, undefined, undefined, onSigned)
     const nonce = ((await this.client.readContract({ address: tx.to, abi: SAFE_NONCE_ABI, functionName: 'nonce' })) as bigint).toString()
-    let noted = false
     const sent = await this.relayer.send(tx, undefined, undefined, (hash, relayerNonce) => {
-      if (acc.holdBook && !acc.holdBook.signerNonces?.includes(nonce)) {
-        this.setHoldBook(acc, { ...acc.holdBook, signerNonces: [...(acc.holdBook.signerNonces ?? []), nonce] })
-        noted = true
-      }
       onSigned?.(hash, relayerNonce)
+      if (acc.holdBook) this.setHoldBook(acc, { ...acc.holdBook, signers: [...(acc.holdBook.signers ?? []), { nonce, hash, at: Date.now() }] })
     })
-    if (noted && sent.receipt.status === 'reverted' && acc.holdBook) this.setHoldBook(acc, { ...acc.holdBook, signerNonces: (acc.holdBook.signerNonces ?? []).filter((n) => n !== nonce) })
+    this.settleSigner(acc, sent.hash, sent.receipt.status === 'success')
     return sent
+  }
+
+  /** A change of signers of the hold book: its nonce is known from here on, or it took none. */
+  private settleSigner(acc: AccountState, hash: string, ran: boolean): void {
+    const all = acc.holdBook?.signers
+    if (!all?.some((s) => s.hash === hash)) return
+    this.setHoldBook(acc, { ...acc.holdBook!, signers: all.flatMap((s) => (s.hash !== hash ? [s] : ran ? [{ ...s, ran: true as const }] : [])) })
+  }
+
+  /**
+   * HB-17: whether a change of signers whose outcome nobody read may be what took a Safe nonce under `nonce`. Its receipt is
+   * asked by its hash; one not found in UNREAD_MS from when it was sent is let go, and unknownOp asks what took the nonce.
+   */
+  private async signersUnread(acc: AccountState, nonce: string): Promise<boolean> {
+    const open = () => (acc.holdBook?.signers ?? []).filter((s) => !s.ran && BigInt(s.nonce) < BigInt(nonce))
+    for (const s of open()) {
+      const receipt = await this.receiptOf(s.hash as Hex)
+      if (receipt) this.settleSigner(acc, s.hash, receipt.status === 'success')
+      else if (Date.now() - s.at > UNREAD_MS) this.settleSigner(acc, s.hash, false)
+    }
+    return open().length > 0
+  }
+
+  /** The Safe at `nonce` for the hold book's checks; an owner op never read has its time counted from the first look past its nonce. */
+  private safeOf(acc: AccountState, nonce: string): SafeAt {
+    const past = acc.ops.filter((o) => unreadOwner(o) && o.pastAt === undefined && o.safeNonce !== undefined && BigInt(o.safeNonce) < BigInt(nonce))
+    for (const o of past) o.pastAt = Date.now()
+    if (past.length) this.store.save()
+    return safeAtOf(nonce, acc.holdBook)
   }
 
   /**
@@ -4109,8 +4131,7 @@ export class Operator {
       const block = await this.client.getBlockNumber({ cacheTime: 0 })
       const counters = await this.countersOf(acc, block)
       if (!acc.holdBook?.doubt) throw new HttpError(409, 'HOLD_BOOK_BUSY', 'the account moved meanwhile: look again')
-      const safe: SafeAt = { nonce: counters.safe, ...(acc.holdBook.signerNonces ? { signerNonces: acc.holdBook.signerNonces } : {}) }
-      if (unsettledOps(acc.ops, Date.now(), safe).length) throw new HttpError(409, 'HOLD_BOOK_BUSY', 'an operation of this account is on its way: look again when it settles')
+      if ((await this.signersUnread(acc, counters.safe)) || unsettledOps(acc.ops, Date.now(), this.safeOf(acc, counters.safe)).length) throw new HttpError(409, 'HOLD_BOOK_BUSY', 'an operation of this account is on its way: look again when it settles')
       const why = acc.holdBook.doubt.why
       this.setHoldBook(acc, clearDoubt(acc.holdBook, { due, counters, block: Number(block), row: this.choiceRow(acc) }))
       logErr('[alert]', `hold book of ${accountKey.slice(0, 8)} cleared by ops at block ${block} with ${fmtUsdc(due)} USDC left to buy (it was: ${why}; ${p.reason.trim().slice(0, 200)})`)
@@ -4128,9 +4149,9 @@ export class Operator {
    * no read, when there is none.
    */
   private async safeAt(acc: AccountState, block: bigint): Promise<SafeAt | undefined> {
-    if (!unsettledOps(acc.ops, Date.now()).some((o) => o.state === 'failed')) return undefined
+    if (!unsettledOps(acc.ops, Date.now()).some(unreadOwner)) return undefined
     const nonce = (await this.client.readContract({ address: acc.ctx.address as Address, abi: SAFE_NONCE_ABI, functionName: 'nonce', blockNumber: block })) as bigint
-    return { nonce: nonce.toString(), ...(acc.holdBook?.signerNonces ? { signerNonces: acc.holdBook.signerNonces } : {}) }
+    return this.safeOf(acc, nonce.toString())
   }
 
   /** HB-17: the book of this account is not believed from here on; the first time, somebody is told. */
@@ -4191,7 +4212,7 @@ export class Operator {
       // HB-14: no slice beside a withdrawal or a Stop on its way, nor off a balance from before the last operation. No room
       // to sell in the meantime.
       const at = await this.safeAt(acc, obs.block.number)
-      if (unsettledOps(acc.ops, Date.now(), at).length || movedSince(acc, block)) return { left: { window: 0n, total: 0n }, wait: 'DECIDE_SLOT_BUSY' }
+      if (unsettledOps(acc.ops, Date.now(), at).length || movedSince(acc.ops, block)) return { left: { window: 0n, total: 0n }, wait: 'DECIDE_SLOT_BUSY' }
       return { left: await this.holdLeft(acc, policy, obs.block.number) }
     }
     if (acc.holdBook.doubt) return this.doubtHold(acc, acc.holdBook.doubt.why)
@@ -4199,11 +4220,10 @@ export class Operator {
     if (!row || row === 'unknown' || row.strategy !== 'policy' || row.policyId !== acc.policyId) return undefined
     const none = { window: 0n, total: 0n }
     const safe = acc.ctx.address as Address
-    const nowMs = Date.now()
     const at = await this.safeAt(acc, obs.block.number)
-    const unsettled = () => unsettledOps(acc.ops, Date.now(), at).length > 0
-    // An operation in a later block than this observation: its balances are not the account's any more.
-    const moving = !!obs.slot || unsettled() || movedSince(acc, block)
+    // An operation on its way, or in a later block than this observation: its balances are not the account's any more.
+    const unsettled = () => unsettledOps(acc.ops, Date.now(), at).length > 0 || movedSince(acc.ops, block)
+    const moving = !!obs.slot || unsettled()
     const minEntry = policy.minEntry ?? DEFAULT_MIN_ENTRY
 
     if (!acc.holdBook.open) {
@@ -4214,7 +4234,9 @@ export class Operator {
       const read = await this.depositsThrough(acc, safe, obs.block.number)
       const young = (this.depositLooks.get(acc.accountKey)?.arriving ?? []).some((d) => BigInt(d.amountUsdc) >= minEntry)
       if (young || !read) return { left: none, due: null }
-      const unknown = unknownOp(acc.holdBook, acc.ops, await this.countersOf(acc, obs.block.number), nowMs)
+      const counters = await this.countersOf(acc, obs.block.number)
+      if (await this.signersUnread(acc, counters.safe)) return { left: none, due: null }
+      const unknown = unknownOp(acc.holdBook, acc.ops, counters, Date.now())
       if (unknown) return this.doubtHold(acc, `${unknown} is on chain and not in the state file`)
       // Asked again after the reads: an owner op or a newer choice may have come in meanwhile.
       if (unsettled() || this.choiceRow(acc) !== row.id || !acc.holdBook || acc.holdBook.doubt) return { left: none, due: null }
@@ -4231,9 +4253,9 @@ export class Operator {
     if (!open || acc.holdBook.doubt) return undefined
     const through = acc.depositsSeen?.safe === safe.toLowerCase() ? BigInt(acc.depositsSeen.block) : 0n
     // Up to the block of this observation: its balances hold every deposit the book counts.
-    if (!obs.slot) open = countDeposits(open, acc.deposits ?? [], acc.ops, through < obs.block.number ? through : obs.block.number, rule.shareBps, nowMs, at)
+    if (!obs.slot) open = countDeposits(open, acc.deposits ?? [], acc.ops, through < obs.block.number ? through : obs.block.number, rule.shareBps, Date.now(), at)
     const due = dueOf(open, acc.ops, block)
-    const coming = (freshDeposits(open, this.depositsFound(acc), acc.ops) * BigInt(rule.shareBps)) / 10_000n
+    const coming = (freshDeposits(open, this.depositsFound(acc), acc.ops, obs.block.number) * BigInt(rule.shareBps)) / 10_000n
     const keep = (o: NonNullable<HoldBook['open']>) => o !== acc.holdBook!.open && this.setHoldBook(acc, { ...acc.holdBook!, open: o })
     // Under the smallest buy there is nothing to keep aside, to check nor to read: it adds up.
     const floor = holdFloorOf(obs, policy)
@@ -4255,9 +4277,10 @@ export class Operator {
     if (moving) return { left: none, ...book, wait: 'DECIDE_SLOT_BUSY' }
     const read = acc.holdBook
     const [counters, left] = await Promise.all([this.countersOf(acc, obs.block.number), this.holdLeft(acc, policy, obs.block.number)])
-    // Ops, or a change of signers, wrote in the book during those reads: the next review starts from what it says now.
-    if (acc.holdBook !== read) return { left: none, ...book, wait: 'DECIDE_SLOT_BUSY' }
-    const unknown = unknownOp(acc.holdBook, acc.ops, counters, nowMs)
+    // Ops, or a change of signers, wrote in the book during those reads, or an operation moved: the next review starts from
+    // what they say now.
+    if ((await this.signersUnread(acc, counters.safe)) || acc.holdBook !== read || unsettled()) return { left: none, ...book, wait: 'DECIDE_SLOT_BUSY' }
+    const unknown = unknownOp(acc.holdBook, acc.ops, counters, Date.now())
     if (unknown) return this.doubtHold(acc, `${unknown} is on chain and not in the state file`)
     return { left, ...book }
   }
@@ -4843,13 +4866,16 @@ export class Operator {
    */
   private async depositsThrough(acc: AccountState, safe: Address, block: bigint): Promise<boolean> {
     const end = Date.now() + this.holdDepositWaitMs
-    const read = () => {
-      const w = this.depositLooks.get(acc.accountKey)
-      return !!w && w.safe === safe.toLowerCase() && w.okBlock !== undefined && w.okBlock >= block
-    }
+    const read = () => this.depositsReadTo(acc, safe, block)
     // Twice: the look on its way may have started before that block.
     for (let i = 0; i < 2 && !read() && Date.now() < end; i++) await this.waitForDeposits(acc, safe, end - Date.now(), block)
     return read()
+  }
+
+  /** Whether a look for deposits read this Safe up to `block`. */
+  private depositsReadTo(acc: AccountState, safe: Address, block: bigint): boolean {
+    const w = this.depositLooks.get(acc.accountKey)
+    return !!w && w.safe === safe.toLowerCase() && w.okBlock !== undefined && w.okBlock >= block
   }
 
   /** otto/mamoru#340: the last look for a deposit on this Safe read up to the head within DEPOSIT_CURRENT_MS. */
@@ -6927,10 +6953,11 @@ export class Operator {
     if (!rule) return null
     this.checkBook(acc)
     const counters = await this.countersOf(acc, r.block)
-    if (inTheWay(acc.ops, counters.safe, Date.now(), acc.holdBook?.signerNonces).length) throw operationSettling()
+    if ((await this.signersUnread(acc, counters.safe)) || inTheWay(acc.ops, this.safeOf(acc, counters.safe), Date.now()).length) throw operationSettling()
     const raw = r.tokens[rule.token] ?? 0n
     const after = lastHoldOp(acc.ops)
-    if (this.holdMode(acc, counters) === 'last') return { token: rule.token, raw, seen: { mode: 'last', after } }
+    const last = { token: rule.token, raw, seen: { mode: 'last' as const, after } }
+    if (this.holdMode(acc, counters) === 'last') return last
     // What came in up to this read leaves whole (HB-14). A withdrawal never waits for a log provider: with no answer in time,
     // the USDC on the Safe that is not due is taken for a deposit not counted yet.
     const read = await this.depositsThrough(acc, safe, r.block)
@@ -6948,15 +6975,21 @@ export class Operator {
     }, 0n)
     const placed = this.sizingPositions(acc, r).reduce((s, p) => s + positionUsdc(p, r.prices[p.pool]!.sqrtPriceX96, this.cfg.registry), 0n)
     const rest = paying + idle + placed
-    // HB-10: as before a buy, no more than there is to pay it and than its share of the rest (1 % for rounding).
-    const due = [dueOf(open, acc.ops, Number(r.block)), paying, (rest * BigInt(rule.shareBps) * 101n) / 1_000_000n].reduce((a, b) => (b < a ? b : a))
-    const seen = freshDeposits(open, this.depositsFound(acc), acc.ops)
+    // HB-10: as before a buy, never over its share of the rest (1 % for rounding), and no more than there is to pay it.
+    const left = dueOf(open, acc.ops, Number(r.block))
+    const most = (rest * BigInt(rule.shareBps) * 101n) / 1_000_000n
+    if (left > most) {
+      this.doubtHold(acc, `${fmtUsdc(left)} USDC left to buy, over the ${fmtUsdc(most)} the rest of the account allows`)
+      return last
+    }
+    const due = left < paying ? left : paying
+    const seen = freshDeposits(open, this.depositsFound(acc), acc.ops, r.block)
     const loose = !read && r.usdc > due ? r.usdc - due : 0n
     return {
       token: rule.token,
       raw,
       split: { held: value(rule.pool, rule.token, raw), rest, due, fresh: loose > seen ? loose : seen },
-      seen: { mode: 'split', after, ...(loose > seen ? { unread: true as const } : {}) },
+      seen: { mode: 'split', after, block: Number(r.block), mark: open.mark, ...(loose > seen ? { unread: true as const } : {}) },
     }
   }
 
@@ -6981,25 +7014,31 @@ export class Operator {
   /**
    * HB-14: why an owner transaction prepared under a policy that holds a token is not sent, or null: another operation of
    * the account is on its way, the hold step stored one since, or a withdrawal was split on a book that is another now
-   * (opened, closed, in doubt, or with less left of `due` or of a new deposit than it takes). A deposit it did not take
-   * from changes nothing in it, so nobody's dust can hold a withdrawal back. Runs under the account lock.
+   * (opened, closed, in doubt, or with less left of `due`, or of the deposits there were when it was prepared, than it
+   * takes). A deposit after that changes nothing in it, so nobody's dust can hold a withdrawal back. Runs under the account lock.
    */
   private async holdMoved(acc: AccountState, p: Pick<Prepared, 'kind' | 'held' | 'meta' | 'tx'>): Promise<'HOLD_STALE' | 'OWNER_OP_SETTLING' | null> {
     if (!p.held) return null
     this.checkBook(acc)
-    if (inTheWay(acc.ops, p.tx.nonce.toString(), Date.now(), acc.holdBook?.signerNonces).length) return 'OWNER_OP_SETTLING'
+    if (inTheWay(acc.ops, this.safeOf(acc, p.tx.nonce.toString()), Date.now()).length) return 'OWNER_OP_SETTLING'
     if (lastHoldOp(acc.ops) !== p.held.after) return 'HOLD_STALE'
     if (p.kind !== 'transfer') return null
     const counters = await this.countersOf(acc).catch((e: unknown) => {
       logErr(`[owner] ${acc.accountKey} the account's operation counters could not be read, nothing sent:`, e)
       throw safeHttpError(503, 'OWNER_CHECK_UNAVAILABLE')
     })
+    if (await this.signersUnread(acc, counters.safe)) return 'OWNER_OP_SETTLING'
     if (this.holdMode(acc, counters) !== p.held.mode) return 'HOLD_STALE'
     const out = p.meta?.holdOut
     const open = acc.holdBook?.open
     if (!out || !open) return null
-    const short = dueOf(open, acc.ops, Number.MAX_SAFE_INTEGER) < BigInt(out.due) || (!p.held.unread && freshDeposits(open, this.depositsFound(acc), acc.ops) < BigInt(out.fresh ?? '0'))
-    return short ? 'HOLD_STALE' : null
+    if (dueOf(open, acc.ops, Number.MAX_SAFE_INTEGER) < BigInt(out.due)) return 'HOLD_STALE'
+    const fresh = BigInt(out.fresh ?? '0')
+    if (fresh === 0n) return null
+    const block = BigInt(p.held.block ?? 0)
+    // Prepared with the deposits unread, and they still are: only a count since then can have changed what it takes.
+    if (p.held.unread && !this.depositsReadTo(acc, acc.ctx.address as Address, block)) return open.mark === p.held.mark ? null : 'HOLD_STALE'
+    return freshDeposits(open, this.depositsFound(acc), acc.ops, block) < fresh ? 'HOLD_STALE' : null
   }
 
   /**
@@ -7516,7 +7555,11 @@ export class Operator {
     if (!r.deployed) throw new HttpError(409, 'NOT_DEPLOYED', 'the Safe is not deployed yet')
     // Spec 020 HB-14: not with a buy or a sale on its way; the Stop is then the one that only revokes (planStop).
     const seen: HoldSeen | undefined = this.enginePolicyOf(acc).hold ? { mode: 'last', after: lastHoldOp(acc.ops) } : undefined
-    if (seen && inTheWay(acc.ops, (await readSafeNonce(this.client, live.safe)).nonce.toString(), Date.now(), acc.holdBook?.signerNonces).length) throw operationSettling()
+    if (seen) {
+      this.checkBook(acc)
+      const { nonce } = await readSafeNonce(this.client, live.safe)
+      if (inTheWay(acc.ops, this.safeOf(acc, nonce.toString()), Date.now()).length) throw operationSettling()
+    }
     const slip = this.policyOf(acc).execution.slippageBps
     const keep = BigInt(10_000 - slip)
     const admitted = new Set(acc.admittedTokenIds ?? [])
@@ -7951,7 +7994,7 @@ export class Operator {
     }
   }
 
-  private failOwner(acc: AccountState, op: OpView, code: string, detail: Partial<OpView> = {}): void {
+  private failOwner(acc: AccountState, op: OpView, code: string, detail: Partial<StoredOp> = {}): void {
     if (BUDGET_CODES.has(code)) this.noteFailure(acc)
     this.patchOp(acc, op.opId, { state: 'failed', code, ...detail })
   }
@@ -8538,7 +8581,7 @@ export class Operator {
     this.store.save()
   }
 
-  private patchOp(acc: AccountState, opId: string, patch: Partial<OpView>): void {
+  private patchOp(acc: AccountState, opId: string, patch: Partial<StoredOp>): void {
     const op = acc.ops.find((o) => o.opId === opId)
     if (!op) return
     Object.assign(op, patch, { updatedAt: now() })
@@ -8879,7 +8922,7 @@ export class Operator {
       this.reconcileSoon(acc)
       return
     }
-    if (!ok) return this.failOwner(acc, op, 'OWNER_TX_FAILED', { block: Number(receipt.blockNumber) })
+    if (!ok) return this.failOwner(acc, op, 'OWNER_TX_FAILED', { block: Number(receipt.blockNumber), ...(receipt.status === 'success' ? { nonceSpent: true } : {}) })
     if (p.kind === 'renew' && p.grants?.length) {
       // The same check as every other path that applies a renewal (otto/mamoru#140): its grants are read at the head.
       // A head not past the receipt yet cannot show a later removal; the receipt itself proves them enabled then. A
@@ -9084,13 +9127,13 @@ export class Operator {
         this.patchOp(acc, op.opId, { code: OWNER_TX_UNTRACEABLE })
         continue
       }
-      let found: { hash: Hex; block: number; ok: boolean } | null = null
+      let found: { hash: Hex; block: number; ok: boolean; spent?: boolean } | null = null
       const receipt = op.txHash ? await this.receiptOf(op.txHash as Hex) : null
       if (receipt) {
         // The Safe's ExecutionSuccess must carry the Safe tx hash this op was signed for, when one is kept (otto/mamoru#140).
         const own = (op as StoredOp).safeTxHash?.toLowerCase()
         const ok = receipt.status === 'success' && receipt.logs.some((l) => l.address.toLowerCase() === safe && l.topics[0] === EXECUTION_SUCCESS && (!own || l.topics[1]?.toLowerCase() === own))
-        found = { hash: receipt.transactionHash, block: Number(receipt.blockNumber), ok }
+        found = { hash: receipt.transactionHash, block: Number(receipt.blockNumber), ok, spent: receipt.status === 'success' }
       } else if (!(RELAYABLE_KINDS.has(op.kind) && (op as StoredOp).safeNonce !== undefined && (op as StoredOp).safeTxHash)) {
         try {
           found = await this.findOwnerTx(acc, op)
@@ -9122,7 +9165,7 @@ export class Operator {
         if ('close' in s) {
           console.log(`[reconcile] ${op.opId} ${s.close}: ${s.close === RESERVE_SWAP_EXPIRED ? `Safe nonce still ${(op as StoredOp).safeNonce} at final block ${s.block}, past the reserve swap's deadline` : `Safe nonce past ${(op as StoredOp).safeNonce}, not by this Safe tx`}`)
           if (s.spentBy) (op as StoredOp).spentBy = s.spentBy
-          this.patchOp(acc, op.opId, { code: s.close, ...(found ? { txHash: found.hash } : {}), ...(s.block !== undefined ? { block: s.block } : {}) })
+          this.patchOp(acc, op.opId, { code: s.close, ...(found ? { txHash: found.hash } : {}), ...(s.block !== undefined ? { block: s.block } : {}), ...(s.close === 'OWNER_TX_FAILED' ? { nonceSpent: true } : {}) })
           continue
         }
         found = s
@@ -9131,7 +9174,7 @@ export class Operator {
       const { hash, block } = found
       if (!found.ok) {
         console.log(`[reconcile] ${op.opId} tx ${hash} did not execute`)
-        this.patchOp(acc, op.opId, { code: 'OWNER_TX_FAILED', txHash: hash, block })
+        this.patchOp(acc, op.opId, { code: 'OWNER_TX_FAILED', txHash: hash, block, ...(found.spent ? { nonceSpent: true } : {}) })
         continue
       }
       const i = acc.ops.indexOf(op)
@@ -12656,7 +12699,7 @@ export function collapseFailed(ops: StoredOp[]): OpView[] {
   const out: OpView[] = []
   ops.forEach((o, i) => {
     const k = keyOf(o)
-    const { permissionId: _p, calls: _c, ownerGrants: _g, revokes: _r, safeTxHash: _h, safeNonce: _n, sentAt: _s, broadcastAt: _b, lastBroadcastAt: _lb, holdOut: _ho, holdFrom: _hf, nonce: _en, nonces: _ens, ...view } = o
+    const { permissionId: _p, calls: _c, ownerGrants: _g, revokes: _r, safeTxHash: _h, safeNonce: _n, sentAt: _s, broadcastAt: _b, lastBroadcastAt: _lb, holdOut: _ho, holdFrom: _hf, nonce: _en, nonces: _ens, nonceSpent: _ns, pastAt: _pa, ...view } = o
     if (!k) return void out.push(view)
     if (newest.get(k) !== i) return
     const n = counts.get(k)!
