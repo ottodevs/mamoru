@@ -1,17 +1,18 @@
 /*
- * otto/mamoru#617 (spec 019, design approved 23 Dec 2026): Mamoru Strategies, one stage and four scenes.
+ * otto/mamoru#617 (spec 019; the stones, option A of 27 Dec 2026): Mamoru Strategies, one stage and four scenes.
  *
- * `.sg-box` is the stage: x from its centre, y from its top, in px. A scene places three groups and nothing else:
+ * `.sg-box` is the stage: x from its centre, y from its top, in px. A scene places the stones and nothing else:
  *   --ax --ay --as   the stone of `100% vault` (centre, scale)
  *   --px --py --ps   the pair of `70 / 30` (centre, scale of its large stone)
- *   --gx --gy        the grains
  * The stones transition between those places, so the order of the scenes needs no code. They get no `will-change`: it
- * would keep the raster of their first size and blur them as they grow.
- * Three widths (1000 and 700 px) and, on a phone, three heights (784 and 620 px).
+ * would keep the raster of their first size and blur them as they grow. The ring and the grains of a strategy follow from
+ * where its stones stand.
+ * Three widths (1000 and 700 px) and, on a phone, two more heights (700 and 600 px).
  */
 .sg {
   --move: cubic-bezier(0.6, 0.02, 0.16, 1);
   --settle: cubic-bezier(0.22, 1, 0.36, 1);
+  --spring: cubic-bezier(0.34, 1.56, 0.64, 1);
   --lx: 0;
   --ly: 0;
   container: stage / size;
@@ -51,7 +52,9 @@
 .sg-stage {
   --w: min(1120px, 100cqw - 48px);
   --vh: calc(100cqh - env(safe-area-inset-top) - env(safe-area-inset-bottom));
-  --h: clamp(648px, var(--vh), 720px);
+  --h: clamp(648px, var(--vh), 760px);
+  /* What the stage has over its least height, half of it above. */
+  --o: calc((var(--h) - 648px) / 2);
   position: relative;
   box-sizing: border-box;
   display: flex;
@@ -100,7 +103,8 @@
   top: 0;
   pointer-events: none;
   transform: translate(var(--x), var(--y)) scale(var(--s));
-  transition: transform 0.85s var(--move), opacity 0.45s ease;
+  translate: 0 var(--push, 0px);
+  transition: transform 0.85s var(--move), translate 0.55s var(--settle), opacity 0.45s ease;
 }
 .sg-stone.is-large {
   width: 200px;
@@ -142,7 +146,8 @@
 .sg-lift {
   position: absolute;
   inset: 0;
-  transition: transform 0.45s var(--settle);
+  transform-origin: 50% 100%;
+  transition: transform 0.5s var(--spring);
 }
 .sg-lift svg {
   display: block;
@@ -150,22 +155,55 @@
   height: 100%;
   overflow: visible;
   fill: var(--color-ink);
-  transform: translate(calc(var(--lx) * -2px), calc(var(--ly) * -2px));
+  transform: perspective(700px) rotateX(calc(var(--ly) * 6deg)) rotateY(calc(var(--lx) * -8deg));
   transition: transform 0.5s var(--settle);
-  animation: sg-set 0.8s 0.05s var(--settle) backwards;
+  /* Out of the ink: the large stone first, the small one behind it. */
+  animation: sg-ink 1.1s var(--settle) backwards;
 }
 .is-small .sg-lift svg {
-  animation: sg-set 0.7s 0.3s var(--settle) backwards;
+  animation-delay: 0.25s;
 }
 .sg-shade {
   position: absolute;
   inset: auto 4% -5%;
   height: 13%;
   border-radius: 50%;
-  background: radial-gradient(closest-side, rgb(48 38 20 / 0.42), rgb(48 38 20 / 0.16) 55%, transparent);
-  transform: translate(calc(var(--lx) * 9px), calc(4px + var(--ly) * 4px));
+  background: radial-gradient(closest-side, rgb(48 38 20 / 0.36), rgb(48 38 20 / 0.13) 55%, transparent);
+  transform: translate(calc(var(--lx) * 9px), 4px);
   transition: transform 0.5s var(--settle), opacity 0.45s var(--settle);
-  animation: sg-fade 0.7s 0.2s ease backwards;
+  animation: sg-fade 0.9s 0.3s ease backwards;
+}
+
+/* The ring under the strategy that is picked, at the feet of its stones. */
+.sg-ring {
+  position: absolute;
+  z-index: 2;
+  left: 50%;
+  top: 0;
+  box-sizing: border-box;
+  width: var(--rw);
+  height: calc(var(--rw) * 0.145);
+  margin: calc(var(--rw) * -0.0725) 0 0 calc(var(--rw) / -2);
+  border: 1.5px solid var(--color-emerald);
+  border-radius: 50%;
+  opacity: 0;
+  pointer-events: none;
+  translate: 0 var(--push, 0px);
+  transform: translate(var(--x), var(--y)) scale(0.6);
+  transition: transform 0.5s var(--spring), translate 0.55s var(--settle), opacity 0.3s;
+}
+[data-ring="vault"] {
+  --x: var(--ax);
+  --y: calc(var(--ay) + 120px * var(--as) + 3px);
+}
+[data-ring="mix"] {
+  --x: calc(var(--px) + 14px * var(--ps));
+  --y: calc(var(--py) + 120px * var(--ps) + 3px);
+}
+[data-scene="choose"][data-pick="vault"] [data-ring="vault"],
+[data-scene="choose"][data-pick="mix"] [data-ring="mix"] {
+  opacity: 1;
+  transform: translate(var(--x), var(--y));
 }
 
 /* ---------- Pressed paper: the strategies to come ---------- */
@@ -206,50 +244,49 @@
   opacity: 0;
 }
 
-/* ---------- Interest: grains that land one by one ---------- */
+/* ---------- Interest: grains that fall on the stone that is picked ---------- */
 .sg-grains {
   position: absolute;
   z-index: 3;
   left: 50%;
   top: 0;
-  display: flex;
-  gap: 9px;
+  display: none;
   pointer-events: none;
-  opacity: 0;
-  transform: translate(calc(var(--gx) - 50%), var(--gy));
-  transition: transform 0.85s var(--move), opacity 0.3s;
+}
+[data-grains="vault"] {
+  transform: translate(var(--ax), calc(var(--ay) - 120px * var(--as) - 28px));
+}
+[data-grains="mix"] {
+  transform: translate(calc(var(--px) - 71px * var(--ps)), calc(var(--py) - 120px * var(--ps) - 28px));
+}
+[data-scene="choose"][data-pick="vault"] [data-grains="vault"],
+[data-scene="choose"][data-pick="mix"] [data-grains="mix"] {
+  display: block;
 }
 .sg-grains i {
-  width: 6px;
-  height: 6px;
+  position: absolute;
+  left: var(--gx, 0px);
+  width: 5px;
+  height: 5px;
   border-radius: 50%;
   background: var(--color-emerald);
-}
-[data-pick="vault"] [data-grains="vault"],
-[data-pick="mix"] [data-grains="mix"] {
-  opacity: 1;
-}
-[data-pick="vault"] [data-grains="vault"] i,
-[data-pick="mix"] [data-grains="mix"] i {
-  animation: sg-grain 0.5s var(--at, 0.1s) var(--settle) both;
+  animation: sg-fall 1.8s var(--at, 0.35s) var(--move) infinite backwards;
 }
 .sg-grains i:nth-child(2) {
-  --at: 0.42s;
+  --at: 0.8s;
+  --gx: 22px;
 }
 .sg-grains i:nth-child(3) {
-  --at: 0.72s;
+  --at: 1.2s;
+  --gx: -20px;
 }
 .sg-grains i:nth-child(4) {
-  --at: 1s;
+  --at: 1.55s;
+  --gx: 38px;
 }
 .sg-grains i:nth-child(5) {
-  --at: 1.26s;
-}
-.sg-grains i:nth-child(6) {
-  --at: 1.5s;
-}
-.sg-grains i:nth-child(7) {
-  --at: 1.72s;
+  --at: 1.95s;
+  --gx: -36px;
 }
 
 /* ---------- Words ---------- */
@@ -268,7 +305,7 @@
 }
 .sg h2 {
   margin: 0;
-  font-size: 50px;
+  font-size: 56px;
   font-weight: 400;
   line-height: 1.12;
   letter-spacing: -0.015em;
@@ -335,23 +372,15 @@
 /* ---------- Choice ---------- */
 .sg-card {
   position: absolute;
-  z-index: 2;
+  z-index: 4;
   left: 50%;
   top: var(--ct);
-  box-sizing: border-box;
-  display: flex;
-  flex-direction: column;
-  justify-content: flex-end;
   width: var(--cw);
-  height: var(--ch);
   margin-left: calc(var(--cx) - var(--cw) / 2);
-  padding: 0 28px 26px;
-  border: 1.5px solid var(--color-wash);
-  background: color-mix(in srgb, var(--color-paper) 58%, transparent);
-  cursor: pointer;
-  touch-action: manipulation;
-  transition: border-color 0.2s, box-shadow 0.3s var(--settle), transform 0.3s var(--settle), background-color 0.25s;
-  animation: sg-rise 0.6s 0.3s var(--settle) both;
+  text-align: center;
+  transition: translate 0.55s var(--settle), color 0.3s;
+  /* `backwards`, not `both`: a held animation would keep `translate` from its transition. */
+  animation: sg-rise 0.7s 0.3s var(--settle) backwards;
 }
 .sg-card[data-card="vault"] {
   --cx: var(--c1);
@@ -359,70 +388,172 @@
 .sg-card[data-card="mix"] {
   --cx: var(--c2);
   top: var(--ct2, var(--ct));
-  animation-delay: 0.37s;
+  translate: 0 var(--push, 0px);
+  animation-delay: 0.38s;
 }
-.sg-card:active {
-  transform: translate(1px, 1px);
+/* The stones stand on the label: a tap on them picks too. */
+.sg-card label {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  height: var(--ch);
+  padding-top: var(--feet);
+  cursor: pointer;
+  touch-action: manipulation;
 }
-.sg-card[data-on] {
-  border-color: var(--color-ink);
-  background: var(--color-paper);
-  box-shadow: 4px 4px 0 var(--color-ink);
-}
-.sg-card:has(:focus-visible) {
+.sg-card label:has(:focus-visible) {
   outline: 2px solid var(--color-emerald);
-  outline-offset: 5px;
+  outline-offset: 4px;
 }
 .sg-name {
-  font-size: 32px;
-  line-height: 1.15;
+  font-size: 28px;
+  line-height: 1.2;
   letter-spacing: -0.01em;
+  transition: opacity 0.35s;
 }
 .sg-line {
-  min-height: 3em;
-  margin-top: 8px;
-  font-size: 17px;
-  line-height: 1.5;
-  text-wrap: balance;
-}
-.sg-mix {
-  margin-top: 14px;
-  font-family: var(--font-mono);
-  font-size: 12.5px;
+  margin-top: 5px;
+  font-size: 16.5px;
+  line-height: 1.45;
   color: var(--color-muted);
+  transition: opacity 0.35s, color 0.35s;
+}
+/* The one not picked steps back; its words can still be read. */
+.sg-stage:not([data-pick="none"]) .sg-card:not([data-on]) :is(.sg-name, .sg-line) {
+  color: var(--color-ink);
+  opacity: 0.64;
+}
+.sg-sheet {
+  height: 0;
+  overflow: clip;
+  opacity: 0;
+  visibility: hidden;
+  transition: height 0.55s var(--settle), opacity 0.3s, visibility 0s 0.55s;
+}
+.sg-card[data-on] .sg-sheet {
+  height: var(--open);
+  opacity: 1;
+  visibility: visible;
+  transition: height 0.55s var(--settle), opacity 0.4s 0.12s;
+}
+[data-card="vault"] {
+  --open: var(--sheet-vault);
+}
+[data-card="mix"] {
+  --open: var(--sheet-mix);
+}
+.sg-sheet > div {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+.sg-chips {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+}
+.sg-chip {
+  box-sizing: border-box;
+  max-width: 100%;
+  padding: 4px 8px;
+  border: 1px solid #c9c1af;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.35;
+  letter-spacing: 0.02em;
+  color: var(--color-muted);
+}
+.sg-chip.is-lent {
+  border-color: transparent;
+  background: color-mix(in srgb, var(--color-emerald) 13%, transparent);
+  color: color-mix(in srgb, var(--color-emerald) 88%, black);
+}
+.sg-facts {
+  display: flex;
+  gap: 28px;
+}
+.sg-facts > span {
+  display: grid;
+  gap: 1px;
+}
+.sg-facts small,
+.sg-rows dt {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  letter-spacing: 0.02em;
+  color: var(--color-muted);
+}
+.sg-facts b {
+  font-size: 22px;
+  font-weight: 400;
+  line-height: 1.25;
+}
+.sg-trades {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--color-muted);
+}
+.sg-bar {
+  display: flex;
+  width: 220px;
+  max-width: 100%;
+  height: 7px;
+  background: var(--color-wash);
+  forced-color-adjust: none;
+}
+.sg-bar i {
+  flex-basis: 0;
+  background: var(--color-emerald);
+}
+.sg-bar [data-part="bitcoin"] {
+  background: var(--color-ink);
+}
+.sg-bar [data-part="pools"] {
+  background: #b5a274;
+}
+.sg-bar [data-part="idle"] {
+  background: var(--color-wash);
+}
+/* A bar draws itself from its left. */
+.sg-card[data-on] .sg-bar,
+.sg-rows .sg-bar {
+  animation: sg-draw 0.9s 0.3s var(--settle) backwards;
+}
+.sg-rows div:nth-child(2) .sg-bar {
+  animation-delay: 0.65s;
 }
 .sg-soon {
   position: absolute;
   z-index: 2;
   left: 50%;
-  top: var(--ct);
-  box-sizing: border-box;
-  display: flex;
-  align-items: flex-end;
-  justify-content: center;
-  width: 176px;
-  height: var(--ch);
-  margin: 0 0 0 calc(var(--w) / 2 - 176px);
-  padding-bottom: 26px;
+  top: calc(var(--ct) + var(--feet) + 4px);
+  width: 160px;
+  margin: 0 0 0 calc(var(--c3) - 80px);
+  text-align: center;
   font-family: var(--font-mono);
   font-size: 12.5px;
+  line-height: 1.5;
   color: var(--color-muted);
-  animation: sg-rise 0.6s 0.52s var(--settle) both;
+  transition: translate 0.55s var(--settle);
+  animation: sg-rise 0.7s 0.5s var(--settle) backwards;
 }
 .sg-foot {
   position: absolute;
   z-index: 4;
-  left: calc(50% - var(--w) / 2);
-  top: calc(var(--ct) + var(--ch) + 32px);
+  left: 50%;
+  top: var(--ft);
   display: flex;
+  flex-direction: column;
   align-items: center;
-  justify-content: space-between;
-  gap: 20px;
-  width: var(--w);
+  gap: 6px;
+  width: 260px;
+  margin-left: -130px;
 }
 .sg-foot .sign-btn {
-  min-width: 290px;
-  margin-left: auto;
+  min-width: 200px;
 }
 
 /* ---------- Review ---------- */
@@ -430,82 +561,98 @@
   position: absolute;
   z-index: 4;
   left: 50%;
-  top: 160px;
-  width: min(470px, var(--w) / 2 - 44px);
-  margin-left: 44px;
-  transition: translate 0.35s var(--settle);
-}
-.sg-review:has(details[open]) {
-  translate: 0 -88px;
+  top: var(--rt, var(--tt));
+  width: 640px;
+  margin-left: -320px;
 }
 .sg-review h2 {
-  font-size: 44px;
+  text-align: center;
 }
-.sg-review > p {
-  margin: 16px 0 0;
-  font-size: 18px;
-  line-height: 1.55;
+.sg-rows,
+.sg-note {
+  width: 380px;
+  margin: 0 0 0 auto;
 }
-.sg-review > .sg-cost {
+.sg-rows {
+  padding-top: var(--rows);
+}
+.sg-rows > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  min-height: var(--row);
+  border-bottom: 1px solid var(--color-wash);
+}
+.sg-rows dd {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  column-gap: 14px;
-  min-height: 1.55em;
+  justify-content: flex-end;
+  gap: 2px 14px;
+  margin: 0;
+  font-size: 17px;
+  text-align: right;
+}
+.sg-rows .sg-link {
+  margin: -8px 0;
+}
+.sg-rows .sg-bar {
+  width: 190px;
+}
+.sg-mix {
+  width: 100%;
   font-family: var(--font-mono);
-  font-size: 13px;
-  color: var(--color-muted);
+  font-size: 12px;
 }
-.sg-cost .sg-link {
-  margin: -12px 0;
-  color: var(--color-ink);
-}
-.sg-review > .sg-error {
-  font-size: 16px;
-  color: var(--color-alert-ink);
-}
-.sg-more {
-  interpolate-size: allow-keywords;
-  margin-top: 18px;
-  border-top: 1px solid var(--color-wash);
-  border-bottom: 1px solid var(--color-wash);
-}
-.sg-more::details-content {
-  height: 0;
-  overflow: clip;
-  transition: height 0.35s var(--settle), content-visibility 0.35s allow-discrete;
-}
-.sg-more[open]::details-content {
-  height: auto;
-}
-.sg-more summary {
-  display: flex;
-  justify-content: space-between;
-  padding: 13px 0;
-  list-style: none;
-  cursor: pointer;
-  font-family: var(--font-mono);
-  font-size: 13px;
-  letter-spacing: 0.04em;
-}
-.sg-more summary::-webkit-details-marker {
-  display: none;
-}
-.sg-more summary::after {
-  content: "+";
-  transition: transform 0.25s var(--settle);
-}
-.sg-more[open] summary::after {
-  transform: rotate(45deg);
-}
-.sg-more .split {
-  margin: 0 0 12px;
+.sg-note {
+  padding-top: 14px;
+  font-size: 15px;
+  line-height: 1.5;
 }
 .sg-acts {
   display: flex;
+  flex-direction: column;
   align-items: center;
-  gap: 24px;
+  gap: 4px;
   margin-top: 26px;
+}
+.sg-error {
+  margin: 0 0 10px;
+  font-size: 16px;
+  text-align: center;
+  color: var(--color-alert-ink);
+}
+.sg .sg-hold {
+  position: relative;
+  min-width: 270px;
+  height: 52px;
+  overflow: clip;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  touch-action: manipulation;
+}
+.sg-hold > i {
+  position: absolute;
+  inset: 0;
+  background: var(--color-emerald);
+  transform: scaleX(0);
+  transform-origin: 0 50%;
+  transition: transform 0.3s var(--settle);
+}
+.sg-hold[data-hold="holding"] > i {
+  transform: none;
+  transition: transform 0.7s linear;
+}
+.sg-hold[data-hold="full"] > i {
+  transform: none;
+}
+.sg-hold > span {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
 }
 
 /* ---------- Close: the seal ---------- */
@@ -518,10 +665,42 @@
   height: 64px;
   margin: -32px 0 0 -32px;
   transform: translate(var(--sx), var(--sy));
-  animation: sg-stamp 0.34s 0.62s cubic-bezier(0.3, 0, 0.2, 1) both;
+  animation: sg-stamp 0.5s 1.15s var(--spring) both;
+}
+/* The stone is lifted on its way to the middle and set down; the paper answers with two rings. */
+[data-scene="done"] .sg-lift {
+  animation: sg-drop 1.1s var(--move) backwards;
+}
+/* They run past the stage: cut there, they never make it scroll. */
+.sg-water {
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  pointer-events: none;
+}
+.sg-ripples {
+  position: absolute;
+  left: 50%;
+  top: 0;
+  width: 720px;
+  height: 720px;
+  margin: -360px 0 0 -360px;
+  overflow: visible;
+  fill: none;
+  stroke: var(--color-emerald);
+  stroke-width: 1.5px;
+  transform: translate(0, calc(var(--ay) + 60px));
+}
+.sg-ripples circle {
+  vector-effect: non-scaling-stroke;
+  opacity: 0;
+  animation: sg-ripple 1.8s 0.82s var(--settle) backwards;
+}
+.sg-ripples circle + circle {
+  animation-delay: 1.07s;
 }
 
-/* ---------- What the hand feels: a card lifts its stones under the mouse and presses them down ---------- */
+/* ---------- What the hand feels: the stones rise under the mouse, more once picked, and give under the finger ---------- */
 @media (hover: hover) {
   .sg-close:hover {
     color: var(--color-ink);
@@ -530,32 +709,27 @@
   .sg-link:not(:disabled):hover {
     text-underline-offset: 6px;
   }
-  .sg-card:not([data-on]):hover {
-    border-color: var(--color-stone);
-    background: color-mix(in srgb, var(--color-paper) 82%, transparent);
-  }
-  .sg-box:has([data-card="vault"]:hover) [data-stone="vault"] .sg-lift,
-  .sg-box:has([data-card="mix"]:hover) :is([data-stone="mix-large"], [data-stone="mix-small"]) .sg-lift {
-    transform: translateY(-7px);
-  }
-  .sg-box:has([data-card="vault"]:hover) [data-stone="vault"] .sg-shade,
-  .sg-box:has([data-card="mix"]:hover) :is([data-stone="mix-large"], [data-stone="mix-small"]) .sg-shade {
-    opacity: 0.6;
+  .sg-box:has([data-card="vault"] label:hover) [data-stone="vault"] .sg-lift,
+  .sg-box:has([data-card="mix"] label:hover) [data-stone^="mix"] .sg-lift {
+    transform: translateY(-8px);
   }
 }
-.sg-stage[data-pick="vault"] .sg-box [data-stone="vault"] .sg-lift,
-.sg-stage[data-pick="mix"] .sg-box :is([data-stone="mix-large"], [data-stone="mix-small"]) .sg-lift {
-  transform: none;
+[data-scene="choose"][data-pick="vault"] .sg-box [data-stone="vault"] .sg-lift.sg-lift,
+[data-scene="choose"][data-pick="mix"] .sg-box [data-stone^="mix"] .sg-lift.sg-lift {
+  transform: translateY(-16px) scale(1.04);
 }
-.sg-box:has([data-card="vault"]:active) [data-stone="vault"] .sg-lift.sg-lift,
-.sg-box:has([data-card="mix"]:active) :is([data-stone="mix-large"], [data-stone="mix-small"]) .sg-lift.sg-lift {
+.sg-box:has([data-card="vault"] label:active) [data-stone="vault"] .sg-lift.sg-lift.sg-lift,
+.sg-box:has([data-card="mix"] label:active) [data-stone^="mix"] .sg-lift.sg-lift.sg-lift {
   transform: translateY(1px) scale(0.985);
   transition-duration: 0.12s;
 }
-/* The small stone is bitcoin: it grows and shrinks on its base, slowly. */
+[data-scene="choose"][data-pick="vault"] [data-stone="vault"] .sg-shade,
+[data-scene="choose"][data-pick="mix"] [data-stone^="mix"] .sg-shade {
+  opacity: 0.6;
+}
+/* The small stone is bitcoin: it grows and shrinks on its base, slowly. `scale`, so the lift keeps `transform`. */
 :is([data-scene="choose"], [data-scene="review"])[data-pick="mix"] [data-stone="mix-small"] .sg-lift {
-  transform-origin: 50% 100%;
-  animation: sg-tide 6.5s 0.5s ease-in-out infinite;
+  animation: sg-tide 6.5s 0.7s ease-in-out infinite;
 }
 /* What was not picked steps back in the choice and is gone after it. */
 [data-pick="vault"] :is([data-stone="mix-large"], [data-stone="mix-small"]),
@@ -570,108 +744,113 @@
 /* ---------- Places, from 1000 px ---------- */
 /* On the words, not on the scene: the ones on their way out stay where they were. */
 :is([data-words="intro"], [data-words="done"]) .sg-title {
-  --tt: 410px;
+  --tt: calc(396px + var(--o));
+}
+.sg-stage {
+  --tt: calc(40px + var(--o));
+  --ct: calc(118px + var(--o));
+  --cw: 340px;
+  --c1: -310px;
+  --c2: 55px;
+  --c3: 365px;
+  /* Where the stones stand in a card, the whole label, and the sheet under it. */
+  --feet: 188px;
+  --ch: 268px;
+  --sheet-vault: 100px;
+  --sheet-mix: 122px;
+  --ft: calc(var(--ct) + 412px);
+  --rw: 184px;
+  --rt: calc(58px + var(--o));
+  --rows: 34px;
+  --row: 54px;
+}
+:is([data-words="choose"], [data-words="review"]) h2 {
+  font-size: 42px;
 }
 .sg-stage[data-scene="intro"] {
   --ax: -52px;
-  --ay: 214px;
-  --as: 1.12;
-  --gx: 0px;
-  --gy: 390px;
+  --ay: calc(206px + var(--o));
+  --as: 1.1;
 }
 .sg-stage[data-scene="intro"] .sg-relief svg:nth-child(1) {
   --x: calc(var(--w) / -2 + 130px);
-  --y: 180px;
+  --y: calc(180px + var(--o));
   --s: 1.25;
 }
 .sg-stage[data-scene="intro"] .sg-relief svg:nth-child(2) {
   --x: calc(var(--w) / 2 - 108px);
-  --y: 120px;
+  --y: calc(120px + var(--o));
   --s: 0.95;
 }
 .sg-stage[data-scene="intro"] .sg-relief svg:nth-child(3) {
   --x: calc(var(--w) / 2 - 74px);
-  --y: 596px;
+  --y: calc(536px + var(--o));
   --s: 1.3;
-}
-.sg-stage {
-  --tt: 44px;
-  --ct: 136px;
-  --ch: 424px;
-  --cw: calc((var(--w) - 220px) / 2);
-  --c1: calc((var(--cw) - var(--w)) / 2);
-  --c2: calc(var(--c1) + var(--cw) + 20px);
 }
 .sg-stage[data-scene="choose"] {
   --ax: var(--c1);
-  --ay: 256px;
-  --as: 0.86;
-  --px: var(--c2);
-  --py: 272px;
-  --ps: 0.72;
-}
-.sg-stage[data-scene="choose"] .sg-grains {
-  --gx: var(--c1);
-  --gy: 380px;
-}
-.sg-stage[data-scene="choose"] [data-grains="mix"] {
-  --gx: var(--c2);
+  --as: 0.64;
+  --ay: calc(var(--ct) + var(--feet) - 26px - 120px * var(--as));
+  --px: calc(var(--c2) - 8px);
+  --ps: 0.53;
+  --py: calc(var(--ct) + var(--feet) - 26px - 120px * var(--ps));
 }
 .sg-stage[data-scene="choose"] .sg-relief svg:nth-child(1) {
-  --x: calc(var(--w) / 2 - 124px);
-  --y: 236px;
-  --s: 0.62;
+  --x: calc(var(--c3) - 4px);
+  --y: calc(var(--ct) + var(--feet) - 116px);
+  --s: 0.44;
 }
 .sg-stage[data-scene="choose"] .sg-relief svg:nth-child(2) {
-  --x: calc(var(--w) / 2 - 54px);
-  --y: 318px;
-  --s: 0.5;
+  --x: calc(var(--c3) + 6px);
+  --y: calc(var(--ct) + var(--feet) - 42px);
+  --s: 0.36;
 }
 .sg-stage[data-scene="choose"] .sg-relief svg:nth-child(3) {
-  --x: calc(var(--w) / 2 - 114px);
-  --y: 402px;
-  --s: 0.68;
+  --x: calc(var(--c3) + 60px);
+  --y: calc(var(--ct) + var(--feet) - 80px);
+  --s: 0.3;
+  opacity: 0;
 }
 .sg-stage[data-scene="review"] {
-  --ax: calc(var(--w) / -4 + 10px);
-  --ay: 330px;
-  --as: 1.3;
-  --px: var(--ax);
-  --py: 330px;
-  --ps: 1.09;
-  --gx: var(--ax);
-  --gy: 512px;
+  --ax: -200px;
+  --as: 0.84;
+  --ay: calc(258px + var(--o));
+  --px: -224px;
+  --ps: 0.68;
+  --py: calc(276px + var(--o));
 }
 .sg-stage[data-scene="done"] {
   --ax: 0px;
-  --ay: 206px;
-  --as: 1.06;
-  --px: 2px;
-  --py: 206px;
+  --ay: calc(214px + var(--o));
+  --as: 1;
+  --px: -8px;
+  --py: calc(214px + var(--o));
   --ps: 0.9;
-  --gx: 0px;
-  --gy: 362px;
   --sx: 158px;
-  --sy: 92px;
+  --sy: calc(96px + var(--o));
 }
 .sg-stage[data-scene="done"][data-pick="vault"] {
-  --sx: 124px;
-  --sy: 98px;
+  --sx: 122px;
+  --sy: calc(104px + var(--o));
 }
 
-/* ---------- 701 to 999 px: the strategies to come go under the cards ---------- */
+/* ---------- 701 to 999 px: the strategies to come go under the two ---------- */
 @container stage (width < 1000px) {
   .sg-stage {
     --h: clamp(700px, var(--vh), 860px);
-    --ch: 388px;
-    --cw: calc((var(--w) - 20px) / 2);
+    --o: calc((var(--h) - 700px) / 2);
+    --cw: min(340px, (var(--w) - 24px) / 2);
+    --c1: calc(var(--cw) / -2 - 12px);
+    --c2: calc(var(--cw) / 2 + 12px);
+    --c3: 36px;
+    --ry: calc(var(--ct) + 428px);
+    --ft: calc(var(--ct) + 476px);
   }
   .sg h2 {
-    font-size: 42px;
+    font-size: 46px;
   }
   .sg-line {
-    min-height: 4.5em;
-    font-size: 16px;
+    font-size: 15.5px;
   }
   .sg-stage[data-scene="intro"] .sg-relief svg:nth-child(1) {
     --x: calc(var(--w) / -2 + 40px);
@@ -685,89 +864,66 @@
     --x: calc(var(--w) / 2 - 50px);
     --s: 1;
   }
-  .sg-stage[data-scene="choose"] {
-    --ay: 226px;
-    --as: 0.66;
-    --py: 232px;
-    --ps: 0.56;
-    --ry: calc(var(--ct) + var(--ch) + 47px);
-  }
-  .sg-stage[data-scene="choose"] .sg-grains {
-    --gy: 321px;
-  }
   .sg-stage[data-scene="choose"] .sg-relief svg:nth-child(1) {
-    --x: calc(var(--w) / -2 + 40px);
+    --x: -104px;
     --y: var(--ry);
-    --s: 0.44;
+    --s: 0.32;
   }
   .sg-stage[data-scene="choose"] .sg-relief svg:nth-child(2) {
-    --x: calc(var(--w) / -2 + 106px);
+    --x: -56px;
     --y: var(--ry);
-    --s: 0.34;
-  }
-  .sg-stage[data-scene="choose"] .sg-relief svg:nth-child(3) {
-    --x: calc(var(--w) / -2 + 168px);
-    --y: var(--ry);
-    --s: 0.42;
+    --s: 0.26;
   }
   .sg-soon {
-    top: calc(var(--ct) + var(--ch) + 12px);
-    align-items: center;
-    height: 70px;
-    margin-left: calc(var(--w) / -2 + 208px);
-    padding: 0;
-    justify-content: flex-start;
-  }
-  .sg-foot {
-    top: calc(var(--ct) + var(--ch) + 100px);
-  }
-  .sg-review {
-    width: calc(var(--w) / 2 - 20px);
-    margin-left: 20px;
-  }
-  .sg-review h2 {
-    font-size: min(34px, 4.5cqw);
-  }
-  .sg-acts {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 4px;
-    text-align: center;
-  }
-  .sg-stage[data-scene="review"] {
-    --ax: calc(var(--w) / -4 - 6px);
-    --as: 0.95;
-    --ps: 0.78;
-    --gy: 474px;
+    top: calc(var(--ry) - 9px);
   }
 }
 
-/* ---------- Up to 700 px: one column, the actions at the foot ---------- */
+/* ---------- Up to 700 px: one column, the stones beside their words, the actions at the foot ---------- */
 @container stage (width <= 700px) {
   .sg-stage {
-    --w: min(430px, 100cqw - 40px);
+    --w: min(400px, 100cqw - 40px);
     --h: clamp(520px, var(--vh), 844px);
-    --tt: 26px;
-    --ct: 108px;
-    --soon: 72px;
-    --foot: 106px;
-    --ch: clamp(150px, (var(--h) - var(--ct) - 18px - var(--soon) - var(--foot)) / 2, 204px);
+    --o: calc((var(--h) - 664px) / 5);
+    --tt: calc(30px + var(--o));
+    --rt: var(--tt);
+    --ct: calc(84px + var(--o) * 1.7);
+    --ch: calc(96px + var(--o) * 0.6);
+    --col: 110px;
     --cw: var(--w);
     --c1: 0px;
     --c2: 0px;
-    --ct2: calc(var(--ct) + var(--ch) + 14px);
-    /* The column of the stones in a card, and their size. */
-    --col: min(176px, 100cqw - 214px);
-    --fit: 1;
-    --rs: 0.38;
-    --mid: calc(var(--w) / -2 + var(--col) / 2 - 2px);
+    --mid: calc(var(--w) / -2 + 46px);
+    --ct2: calc(var(--ct) + var(--ch) + 6px + var(--o) * 0.3);
+    --feet: 0px;
+    --sheet-vault: 110px;
+    --sheet-mix: 126px;
+    --rw: 92px;
+    --opened: 0px;
+    --ry: calc(var(--ct2) + var(--ch) + 24px);
+    --ft: calc(var(--h) - 112px - var(--o) * 1.4);
+    --rows: calc(166px + var(--o) * 1.4);
+    --row: 48px;
+  }
+  .sg-stage[data-pick="vault"] {
+    --opened: var(--sheet-vault);
+  }
+  .sg-stage[data-pick="mix"] {
+    --opened: var(--sheet-mix);
+  }
+  /* The sheet of the first strategy opens over the second, which moves down with its stones. */
+  [data-scene="choose"][data-pick="vault"] :is([data-card="mix"], [data-stone^="mix"]) {
+    --push: var(--opened);
   }
   .sg-close {
     top: calc(env(safe-area-inset-top) + 10px);
     right: 8px;
   }
   .sg h2 {
-    font-size: min(36px, 9.2cqw);
+    font-size: min(38px, 9.6cqw);
+  }
+  :is([data-words="choose"], [data-words="review"]) h2 {
+    font-size: min(30px, 7.6cqw);
   }
   .sg-title p {
     font-size: min(17px, 4.5cqw);
@@ -780,252 +936,225 @@
   }
   .sg-go {
     position: absolute;
-    top: calc(var(--h) - var(--tt) - 110px);
+    top: calc(var(--ft) - var(--tt));
     left: 0;
     width: 100%;
     margin: 0;
     gap: 4px;
   }
   :is([data-words="intro"], [data-words="done"]) .sg-title {
-    --tt: min(var(--h) * 0.36 + 148px, var(--h) - 256px);
+    --tt: min(var(--h) * 0.36 + 140px, var(--h) - 262px);
   }
   .sg-stage[data-scene="intro"] {
     --ax: -43px;
-    --ay: 262px;
-    --as: 0.98;
+    --ay: calc(var(--h) * 0.36 - 34px);
+    --as: 0.94;
   }
   .sg-stage[data-scene="intro"] .sg-relief svg:nth-child(1) {
     --x: -168px;
-    --y: 120px;
+    --y: calc(var(--h) * 0.14);
     --s: 0.8;
   }
   .sg-stage[data-scene="intro"] .sg-relief svg:nth-child(2) {
     --x: 158px;
-    --y: 150px;
+    --y: calc(var(--h) * 0.19);
     --s: 0.62;
   }
   .sg-stage[data-scene="intro"] .sg-relief svg:nth-child(3) {
-    --x: -150px;
-    --y: 420px;
-    --s: 0.6;
-  }
-  [data-words="choose"] h2 {
-    font-size: min(33px, 8.4cqw);
+    --x: -166px;
+    --y: calc(var(--h) * 0.75);
+    --s: 0.56;
   }
   .sg-card {
+    text-align: left;
+  }
+  .sg-card label {
     justify-content: center;
-    padding: 0 14px 0 var(--col);
+    padding: 0 0 0 var(--col);
   }
   .sg-name {
-    font-size: 26px;
+    font-size: 24px;
   }
   .sg-line {
-    min-height: 0;
-    margin-top: 6px;
+    margin-top: 2px;
     font-size: 15px;
-    line-height: 1.42;
+    line-height: 1.38;
   }
-  .sg-mix {
-    margin-top: 10px;
-    font-size: 11.5px;
-    line-height: 1.5;
+  .sg-sheet > div {
+    align-items: flex-start;
+    gap: 9px;
+    padding: 2px 0 0 var(--col);
+  }
+  .sg-chips {
+    justify-content: flex-start;
+    gap: 5px;
+  }
+  .sg-chip {
+    padding: 3px 7px;
+    font-size: 11px;
+  }
+  .sg-facts b {
+    font-size: 20px;
   }
   .sg-stage[data-scene="choose"] {
     --ax: var(--mid);
-    --ay: calc(var(--ct) + var(--ch) / 2 - 9px);
-    --as: calc(0.5 * var(--fit));
-    --px: calc(var(--mid) - 1px);
-    --py: calc(var(--ct2) + var(--ch) / 2 - 7px);
-    --ps: calc(0.4 * var(--fit));
-    --ry: calc(var(--ct2) + var(--ch) + 5px + var(--soon) / 2);
+    --as: 0.34;
+    --ay: calc(var(--ct) + var(--ch) / 2 - 2px);
+    --px: calc(var(--mid) - 5px);
+    --ps: 0.29;
+    --py: calc(var(--ct2) + var(--ch) / 2 - 2px);
   }
-  .sg-stage[data-scene="choose"] .sg-grains {
-    --gx: var(--mid);
-    --gy: calc(var(--ct) + var(--ch) / 2 + 64px * var(--fit));
+  .sg-stage[data-scene="choose"] .sg-relief svg {
+    translate: 0 var(--opened);
   }
-  .sg-stage[data-scene="choose"] [data-grains="mix"] {
-    --gx: var(--mid);
-    --gy: calc(var(--ct2) + var(--ch) / 2 + 60px * var(--fit));
-  }
-  .sg-grains {
-    gap: 7px;
-  }
-  .sg-grains i {
-    width: 5px;
-    height: 5px;
-  }
-  .sg-soon {
-    top: calc(var(--ct2) + var(--ch) + 4px);
-    height: var(--soon);
-    margin-left: calc(var(--w) / -2 + var(--col) + 10px);
+  .sg-relief svg {
+    transition: transform 0.95s var(--move), translate 0.55s var(--settle), opacity 0.5s ease;
   }
   .sg-stage[data-scene="choose"] .sg-relief svg:nth-child(1) {
-    --x: calc(var(--w) / -2 + 37px);
-    --s: calc(1 * var(--rs));
+    --x: calc(var(--mid) - 14px);
+    --s: 0.28;
   }
   .sg-stage[data-scene="choose"] .sg-relief svg:nth-child(2) {
-    --x: calc(var(--w) / -2 + 90px);
-    --s: calc(0.76 * var(--rs));
+    --x: calc(var(--mid) + 28px);
+    --s: 0.22;
   }
-  .sg-stage[data-scene="choose"] .sg-relief svg:nth-child(3) {
-    --x: calc(var(--w) / -2 + 136px);
-    --s: calc(0.95 * var(--rs));
+  .sg-soon {
+    left: calc(50% - var(--w) / 2 + var(--col));
+    margin: 0;
+    text-align: left;
+    translate: 0 var(--opened);
+  }
+  [data-scene="choose"][data-pick="vault"] [data-stone="vault"] .sg-lift.sg-lift,
+  [data-scene="choose"][data-pick="mix"] .sg-box [data-stone^="mix"] .sg-lift.sg-lift {
+    transform: translateY(-8px) scale(1.04);
+  }
+  .sg-box .sg-grains.sg-grains {
+    display: none;
   }
   .sg-foot {
-    top: calc(var(--h) - var(--foot));
-    flex-direction: column-reverse;
+    width: var(--w);
+    margin-left: calc(var(--w) / -2);
     gap: 4px;
   }
-  .sg-review,
-  .sg-review:has(details[open]) {
-    top: min(356px, var(--h) - 352px);
-    left: calc(50% - var(--w) / 2);
+  .sg-review {
     width: var(--w);
-    margin: 0;
+    margin-left: calc(var(--w) / -2);
     padding-bottom: 12px;
-    translate: none;
   }
-  .sg-review h2 {
-    font-size: min(36px, 9cqw);
+  .sg-rows,
+  .sg-note {
+    width: auto;
   }
-  .sg-review > p {
-    margin-top: 12px;
-    font-size: 16.5px;
+  .sg-rows dd {
+    font-size: 16px;
   }
-  .sg-more {
-    margin-top: 14px;
+  .sg-rows .sg-bar {
+    width: 170px;
+  }
+  .sg-note {
+    padding-top: 10px;
+    font-size: 14.5px;
   }
   .sg-acts {
-    margin-top: 18px;
+    margin-top: 16px;
   }
   .sg-stage[data-scene="review"] {
     --ax: 0px;
-    --ay: 190px;
-    --as: 0.9;
-    --px: 0px;
-    --py: 190px;
-    --ps: 0.75;
-    --gx: 0px;
-    --gy: 322px;
+    --as: 0.6;
+    --ay: calc(var(--tt) + 36px + var(--rows) / 2);
+    --px: -8px;
+    --ps: 0.56;
+    --py: var(--ay);
   }
   .sg-stage[data-scene="done"] {
-    --ay: 262px;
-    --as: 0.98;
-    --px: 0px;
-    --py: 262px;
-    --ps: 0.82;
-    --gy: 404px;
-    --sx: 132px;
-    --sy: 140px;
+    --ay: calc(var(--h) * 0.36 - 34px);
+    --as: 0.94;
+    --px: -6px;
+    --py: var(--ay);
+    --ps: 0.8;
+    --sx: 126px;
+    --sy: calc(var(--ay) - 112px);
   }
   .sg-stage[data-scene="done"][data-pick="vault"] {
-    --sx: 112px;
-    --sy: 152px;
+    --sx: 108px;
+  }
+}
+/* A tall phone. */
+@container stage (width <= 700px) and (height >= 780px) {
+  .sg-stage[data-scene="choose"] {
+    --as: 0.38;
+    --ps: 0.3;
   }
 }
 /* A phone with the browser's bars showing. */
-@container stage (width <= 700px) and (height < 784px) {
+@container stage (width <= 700px) and (height < 700px) {
   .sg-stage {
-    --rs: 0.33;
+    --rows: 146px;
+    --row: 45px;
   }
-  .sg-stage[data-scene="intro"] {
-    --ay: 216px;
-    --as: 0.86;
-  }
-  .sg-stage[data-scene="intro"] .sg-relief svg:nth-child(1) {
-    --y: 96px;
-  }
-  .sg-stage[data-scene="intro"] .sg-relief svg:nth-child(2) {
-    --y: 118px;
-  }
-  .sg-stage[data-scene="intro"] .sg-relief svg:nth-child(3) {
-    --y: 352px;
+  .sg-stage:is([data-scene="intro"], [data-scene="done"]) {
+    --as: 0.8;
+    --ps: 0.7;
   }
   .sg-stage[data-scene="review"] {
-    --ay: 152px;
-    --as: 0.74;
-    --py: 152px;
-    --ps: 0.62;
-    --gy: 262px;
+    --as: 0.52;
+    --ps: 0.48;
   }
   .sg-stage[data-scene="done"] {
-    --ay: 214px;
-    --as: 0.84;
-    --py: 214px;
-    --ps: 0.7;
-    --gy: 340px;
-    --sx: 114px;
-    --sy: 108px;
+    --sx: 112px;
+    --sy: calc(var(--ay) - 96px);
   }
   .sg-stage[data-scene="done"][data-pick="vault"] {
-    --sx: 98px;
-    --sy: 114px;
+    --sx: 96px;
   }
 }
 /* A small phone. */
-@container stage (width <= 700px) and (height < 640px) {
+@container stage (width <= 700px) and (height < 600px) {
   .sg-stage {
-    --h: clamp(540px, var(--vh), 844px);
-    --tt: 17px;
-    --ct: 58px;
-    --soon: 54px;
-    --rs: 0.27;
+    --o: 0px;
+    --tt: 16px;
+    --ct: 60px;
+    --ch: 86px;
+    --rows: 108px;
+    --row: 41px;
+    --ft: calc(var(--h) - 106px);
   }
-  .sg h2 {
-    font-size: min(31px, 8.4cqw);
+  :is([data-words="choose"], [data-words="review"]) h2 {
+    font-size: min(26px, 6.8cqw);
   }
-  [data-words="choose"] .sg-title {
-    padding-right: 40px;
-    box-sizing: border-box;
-    text-align: left;
+  .sg-note {
+    font-size: 14px;
+    line-height: 1.42;
   }
-  [data-words="choose"] h2 {
-    font-size: min(25px, 6.6cqw);
-    white-space: nowrap;
+  .sg-acts {
+    margin-top: 10px;
   }
-  .sg-stage[data-scene="intro"] {
-    --ay: 164px;
+  .sg-stage:is([data-scene="intro"], [data-scene="done"]) {
     --as: 0.64;
-  }
-  .sg-stage[data-scene="intro"] .sg-relief svg:nth-child(3) {
-    --y: 262px;
+    --ps: 0.56;
   }
   .sg-stage[data-scene="review"] {
-    --ay: 104px;
-    --as: 0.5;
-    --py: 104px;
-    --ps: 0.42;
-    --gy: 180px;
+    --as: 0.34;
+    --ps: 0.32;
   }
   .sg-stage[data-scene="done"] {
-    --ay: 160px;
-    --as: 0.62;
-    --py: 160px;
-    --ps: 0.52;
-    --gy: 254px;
-    --sx: 88px;
-    --sy: 80px;
+    --sx: 94px;
+    --sy: calc(var(--ay) - 76px);
   }
   .sg-stage[data-scene="done"][data-pick="vault"] {
-    --sx: 78px;
-    --sy: 86px;
+    --sx: 80px;
   }
 }
+/* A narrow one: the sheet takes the whole width. */
 @container stage (width < 380px) {
   .sg-stage {
-    --fit: 0.84;
+    --col: 100px;
+    --mid: calc(var(--w) / -2 + 42px);
+    --sheet-vault: 94px;
+    --sheet-mix: 130px;
   }
-}
-/* 320 px, or a page zoomed to 400 %: the cards grow with their words and the stage scrolls. */
-@container stage (width < 350px) {
-  .sg-stage {
-    --h: max(720px, var(--vh));
-    --ch: 204px;
-    --fit: 0.72;
-    --col: 128px;
-  }
-  .sg-stage:not([data-scene="choose"]) {
-    --h: max(560px, var(--vh));
+  .sg-sheet > div {
+    padding: 11px 0 0;
   }
 }
 
@@ -1037,39 +1166,77 @@
 @keyframes sg-rise {
   from {
     opacity: 0;
-    translate: 0 12px;
+    translate: 0 14px;
+    filter: blur(6px);
   }
 }
-@keyframes sg-set {
+@keyframes sg-ink {
   from {
     opacity: 0;
-    translate: 0 -16px;
-    scale: 0.97;
+    filter: blur(14px);
+    scale: 0.85;
   }
 }
-@keyframes sg-grain {
+@keyframes sg-draw {
+  from {
+    clip-path: inset(0 100% 0 0);
+  }
+  to {
+    clip-path: inset(0);
+  }
+}
+@keyframes sg-fall {
   from {
     opacity: 0;
-    translate: 0 -14px;
+    transform: translateY(-10px);
+  }
+  20%,
+  78% {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+    transform: translateY(124px) scale(0.4);
+  }
+}
+@keyframes sg-drop {
+  45% {
+    transform: translateY(-46px);
+  }
+  76% {
+    transform: scale(1.04, 0.94);
+  }
+}
+@keyframes sg-ripple {
+  from {
+    opacity: 0;
+    transform: scale(0.05);
+  }
+  12% {
+    opacity: 0.55;
+  }
+  to {
+    opacity: 0;
+    transform: none;
   }
 }
 @keyframes sg-tide {
   0%,
   100% {
-    transform: none;
+    scale: 1;
   }
   28% {
-    transform: scale(1.1);
+    scale: 1.08;
   }
   64% {
-    transform: scale(0.9);
+    scale: 0.92;
   }
 }
 @keyframes sg-stamp {
   from {
     opacity: 0;
-    scale: 1.35;
-    rotate: -5deg;
+    scale: 1.8;
+    rotate: -12deg;
   }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -1079,13 +1246,9 @@
     animation: none !important;
     transition: none !important;
   }
-  /* On its own: a browser that does not know the pseudo-element drops the whole rule it is in. */
-  .sg *::details-content {
-    transition: none !important;
-  }
 }
 @media (forced-colors: active) {
-  .sg-card[data-on] {
+  .sg-card[data-on] label {
     outline: 3px solid Highlight;
   }
 }

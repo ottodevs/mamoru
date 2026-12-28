@@ -99,12 +99,16 @@ owner picks another.
   good when the owner chooses or taps `Keep my pools`. That tap is stored per account on the server, apart from the
   choices, and is not one. Leaving the stage before the approval (ST-11) keeps the notice.
 - **ST-11** The flow is one full-screen stage with four scenes: the introduction (strategies exist, more to come), the
-  choice (two cards, one sentence each, the shapes of the ones to come, and `Keep my pools`), the review (what Mamoru
-  does, the mix now and after folded under `What changes`, the cost, the approval) and the farewell. Every scene can
-  be left without choosing. From `Change` (ST-14) it opens on the choice, and `Keep my pools` is there only while the
-  account has made no choice. Nothing is picked beforehand. The two stones of the mark carry the meaning and stay on
-  stage from the first scene to the last: one for `100% vault`, two for `70 / 30`, where the small one covers 30 % of
-  the ink. With reduced motion the scenes change with no movement. The stage works by keyboard and at 320 px wide.
+  choice, the review and the farewell. The choice shows each strategy with one line, the shapes of the ones to come and
+  `Keep my pools`. The facts of a strategy open only once it is picked: the vault by name, its rate of the last 30 days as the
+  app reads it (left out when it was not read) and its terms; for `70 / 30`, the two parts and that nothing is traded. The
+  review shows the mix now and after, the cost, where to change it later, that the pools close for good when there are
+  any, what can go wrong in one line, and the approval. The approval is held and let go; a keyboard, a screen reader and
+  reduced motion press it once. Every scene can be left without choosing. From `Change` (ST-14) it opens on the choice,
+  and `Keep my pools` is there only while the account has made no choice. Nothing is picked beforehand. The two stones of
+  the mark carry the meaning and stay on stage from the first scene to the last: one for `100% vault`, two for `70 / 30`,
+  where the small one covers 30 % of the ink. With reduced motion the scenes change with no movement. The stage works by
+  keyboard and at 320 px wide.
 - **ST-12** No screen calls a strategy temporary or provisional, promises a date for the next ones, or promises a
   result. The vault is "safer", never "safe" or "without risk". The `70 / 30` review says that the mix moves with the price
   of bitcoin.

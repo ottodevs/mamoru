@@ -1,45 +1,51 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { STONES, Strategies, StrategiesNotice, type StrategiesProps } from '../../src/web/components/strategies.tsx'
-import type { SplitRow } from '../../src/web/components/monad-consent.tsx'
-import { strategyChanges } from '../../src/web/lab/strategies-dev.tsx'
-import { reviewLine, strategiesCopy, type StrategyId } from '../../src/web/lib/strategies.ts'
+import { strategyNow, strategyVault } from '../../src/web/lab/strategies-dev.tsx'
+import { MIX_OF, mixLine, mixParts, reviewNote, STRATEGIES, strategiesCopy, type Mix } from '../../src/web/lib/strategies.ts'
 import { render } from './render.ts'
 
 // otto/mamoru#617, spec 019 ST-11 to ST-13: what each scene says and offers. strategies.pw.ts walks them in a browser.
-const props: StrategiesProps = { onClose: () => {}, onKeep: () => {}, changes: strategyChanges, cost: { state: 'ready', usdc: '1.84' }, onRetryCost: () => {}, onApprove: async () => ({ ok: true }) }
+const props: StrategiesProps = { onClose: () => {}, onKeep: () => {}, now: strategyNow, vault: strategyVault, cost: { state: 'ready', usdc: '1.84' }, onRetryCost: () => {}, onApprove: async () => ({ ok: true }) }
 const at = (over: Partial<StrategiesProps>) => render(<Strategies open {...props} {...over} />)
 
 describe('the scenes', () => {
   test('introduction: what it is, one way in, one way out', () => {
-    expect(at({}).text).toBe('Introducing Mamoru Strategies Now you choose how your money works. Meet the first two Not now')
+    expect(at({}).text).toBe('Introducing Mamoru Strategies Pick one and relax. Meet the first two Not now')
   })
   test('choice: nothing is picked beforehand, and it cannot go on until something is', () => {
     const { html, text } = at({ initial: { scene: 'choose' } })
     expect(html.match(/type="radio"/g)).toHaveLength(2)
     expect(html).not.toContain('checked')
-    expect(html).toMatch(/<button type="submit"[^>]*disabled=""[^>]*>Pick one</)
+    expect(html).toMatch(/<button type="submit"[^>]*disabled=""[^>]*>Continue</)
     for (const words of ['100% vault', '70 / 30', 'More on the way', 'Keep my pools']) expect(text).toContain(words)
   })
   test('choice: with no pools there is nothing to keep', () => {
     expect(at({ initial: { scene: 'choose' }, onKeep: undefined }).text).not.toContain('Keep my pools')
   })
-  test('choice made: the button says which one', () => {
-    const { html, text } = at({ initial: { scene: 'choose', pick: 'mix' } })
+  test('choice made: the facts of the one picked, and only of that one, are read with it', () => {
+    const { html } = at({ initial: { scene: 'choose', pick: 'mix' } })
     expect(html.match(/checked=""/g)).toHaveLength(1)
-    expect(text).toContain('Continue with 70 / 30')
+    const [vault, mix] = [...html.matchAll(/<div class="sg-sheet"(?: id="([^"]+)")? aria-hidden="(\w+)">/g)]
+    expect([vault![1], vault![2], mix![2]]).toEqual([undefined, 'true', 'false'])
+    expect(html).toContain(`aria-describedby="${mix![1]}"`)
   })
-  test('review: what changes, the cost and one approval', () => {
+  test('choice: the vault and its rate are the ones given, and a rate not read is left out', () => {
+    const read = at({ initial: { scene: 'choose', pick: 'vault' }, vault: { label: 'Somewhere · Another Vault', ratePct: 3.25 } }).text
+    for (const words of ['Somewhere · Another Vault Base', 'Rate, 30 days 3.3%', 'Lock-up None', '70% · Another Vault · 3.3%', '30% · cbBTC, held']) expect(read).toContain(words)
+    const unread = at({ initial: { scene: 'choose', pick: 'vault' }, vault: { label: 'Somewhere · Another Vault', ratePct: null } }).text
+    expect(unread).not.toContain('Rate')
+    expect(unread).toContain('70% · Another Vault 30% · cbBTC, held')
+  })
+  test('review: the mix now and after, the cost, what can go wrong and one approval', () => {
     const { text } = at({ initial: { scene: 'review', pick: 'mix' } })
-    expect(text).toContain('From then on, its price moves the mix.')
-    expect(text).toContain('Swaps and network fees: 1.84 USDC')
-    expect(text).toMatch(/cbBTC Held in your Safe — 30%/)
-    expect(text.match(/Approve with passkey/g)).toHaveLength(1)
+    expect(text).toContain('Now 50% vault, 50% pools After 70% vault, 30% bitcoin Swaps and fees ≈ 1.84 USDC Change later In Positions Your pools close for good. Bitcoin can rise or fall, and its price moves the mix.')
+    expect(text.match(/Hold to approve with your passkey/g)).toHaveLength(1)
   })
   test('review: without a cost the approval waits; one that failed can be asked for again', () => {
     for (const state of ['loading', 'unavailable'] as const) {
       const { html, text } = at({ initial: { scene: 'review', pick: 'vault' }, cost: { state } })
-      expect(html).toMatch(/<button type="button"[^>]*disabled=""[^>]*>Approve with passkey</)
+      expect(html).toMatch(/<button type="button"[^>]*disabled=""[^>]*data-testid="strategies-approve"/)
       expect(text.includes('Try again')).toBe(state === 'unavailable')
     }
   })
@@ -49,27 +55,34 @@ describe('the scenes', () => {
 })
 
 describe('the words', () => {
-  const pools = (n: number): SplitRow[] => [{ pool: 'USDC lending', chain: 'Base', fromBps: 5000, toBps: 10_000 }, ...Array.from({ length: n }, (_, i) => ({ pool: `P${i}`, chain: 'Base', fromBps: 1000, toBps: 0 }))]
-  test('the review names only the pools the account leaves', () => {
-    expect(reviewLine('vault', pools(0))).toBe('Mamoru moves everything to the vault.')
-    expect(reviewLine('vault', pools(1))).toBe('Mamoru closes your pool and moves everything to the vault.')
-    expect(reviewLine('vault', pools(2))).toBe('Mamoru closes your two pools and moves everything to the vault.')
-    expect(reviewLine('mix', pools(4))).toBe('Mamoru closes your pools and puts 30% in bitcoin. From then on, its price moves the mix.')
-    // A pool at 0 before and after was not there to close.
-    expect(reviewLine('vault', [...pools(1), { pool: 'gone', chain: 'Base', fromBps: 0, toBps: 0 }])).toContain('your pool and')
+  const none: Mix = { vault: 0, pools: 0, bitcoin: 0, idle: 0 }
+  test('the review says that pools close for good only to an account that has them', () => {
+    expect(reviewNote('vault', strategyNow)).toBe('Your pools close for good. The vault lends your USDC. If borrowers do not repay, you can lose part of it.')
+    expect(reviewNote('vault', MIX_OF.mix)).toBe('The vault lends your USDC. If borrowers do not repay, you can lose part of it.')
+  })
+  test('a mix in whole percents always adds up to 100', () => {
+    expect(mixLine({ vault: 3333, pools: 3333, bitcoin: 3334, idle: 0 })).toBe('33% vault, 33% pools, 34% bitcoin')
+    expect(mixLine({ vault: 4960, pools: 2480, bitcoin: 0, idle: 2560 })).toBe('50% vault, 25% pools, 25% idle')
+    // Shares that do not add up to the whole are read as parts of what is there.
+    expect(mixLine({ vault: 5000, pools: 0, bitcoin: 0, idle: 0 })).toBe('100% vault')
+    expect(mixParts(none)).toEqual([])
+    for (let i = 0; i < 200; i++) {
+      const mix: Mix = { vault: (i * 379) % 997, pools: (i * 211) % 613, bitcoin: (i * 97) % 401, idle: 1 + ((i * 53) % 101) }
+      expect(mixParts(mix).reduce((sum, p) => sum + p.pct, 0)).toBe(100)
+    }
   })
   test('ST-12: no strategy is temporary, dated, safe or without risk', () => {
-    const all = (v: unknown): string => (typeof v === 'string' ? v : typeof v === 'function' ? all(v('vault')) + all(v('mix')) : v && typeof v === 'object' ? Object.values(v).map(all).join(' ') : '')
-    const words = `${all(strategiesCopy)} ${(['vault', 'mix'] as StrategyId[]).map((s) => reviewLine(s, pools(2))).join(' ')}`
+    const all = (v: unknown): string => (typeof v === 'string' ? v : v && typeof v === 'object' ? Object.values(v).map(all).join(' ') : '')
+    const words = `${all(strategiesCopy)} ${strategiesCopy.sheet.lent(strategyVault)} ${STRATEGIES.map((s) => reviewNote(s, strategyNow)).join(' ')}`
     expect(words).not.toMatch(/\b(safe|risk[- ]free|guarantee\w*|temporar\w*|provisional|for now|soon|20\d\d|january|q[1-4])\b/i)
-    expect(words).not.toMatch(/—|agent|rebalanc|harvest|APY/i)
+    expect(words).not.toMatch(/—|agent|rebalanc|harvest|APY|\bwe\b/i)
   })
 })
 
 describe('the notice', () => {
   test('in the signature band, and it asks for no signature', () => {
     const { html, text } = render(<StrategiesNotice onOpen={() => {}} />)
-    expect(text).toBe('Introducing strategies Now you choose how your money works. Two to begin with. Nothing moves until you say so. Take a look')
+    expect(text).toBe('Mamoru Strategies Now you choose how your capital works. Take a look')
     expect(html).not.toContain('<rect')
   })
 })
