@@ -611,6 +611,40 @@
   font-size: 15px;
   line-height: 1.5;
 }
+/* What a transaction does, line by line, for who wants it before signing. */
+.sg-terms {
+  width: 380px;
+  margin: 14px 0 0 auto;
+  font-size: 14px;
+  line-height: 1.5;
+}
+.sg-terms summary {
+  display: inline-block;
+  cursor: pointer;
+  padding: 6px 0;
+  list-style: none;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  letter-spacing: 0.08em;
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+.sg-terms summary::-webkit-details-marker {
+  display: none;
+}
+.sg-terms ul {
+  margin: 6px 0 0;
+  padding: 0 0 0 14px;
+  border-left: 1px solid var(--color-wash);
+  list-style: none;
+  overflow-wrap: anywhere;
+}
+.sg-terms li + li {
+  margin-top: 8px;
+}
+.sg-warn {
+  color: var(--color-alert-ink);
+}
 .sg-acts {
   display: flex;
   flex-direction: column;
@@ -1044,7 +1078,8 @@
     padding-bottom: 12px;
   }
   .sg-rows,
-  .sg-note {
+  .sg-note,
+  .sg-terms {
     width: auto;
   }
   .sg-rows dd {

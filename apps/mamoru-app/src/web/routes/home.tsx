@@ -1,8 +1,8 @@
-import type { ApyView, FundingView, PoolsResponse, WorkedView, Hex0x, MoneyInFlight, OpView, OverCap, PriceDivergenceWarning, TransferPlan, WithdrawAsset, WithdrawTier } from '@mamoru/domain'
+import type { ApyView, FundingView, PoolsResponse, WorkedView, Hex0x, MoneyInFlight, OpView, OverCap, PriceDivergenceWarning, StrategyChoiceView, TransferPlan, WithdrawAsset, WithdrawTier } from '@mamoru/domain'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { Fragment, useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { Fragment, Suspense, useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { ApiRequestError, useApi } from '../api/client.ts'
-import { depositArrived, engineStepMoved, FUNDING_IDLE_MS, fundingInterval, queryKeys, useApy, useEthereumSibling, useFreshFunding, useFunding, useOps, useOtherChains, useBridgeOut, usePools, useSession, usePrefetchStats, useStats, useVsIdle, useWithdrawAssets, useYieldLedger } from '../api/queries.ts'
+import { depositArrived, engineStepMoved, FUNDING_IDLE_MS, fundingInterval, queryKeys, useApy, useEthereumSibling, useFreshFunding, useFunding, useOps, useOtherChains, useStrategy, useBridgeOut, usePools, useSession, usePrefetchStats, useStats, useVsIdle, useWithdrawAssets, useYieldLedger } from '../api/queries.ts'
 import { AssetPicker } from '../components/asset-picker.tsx'
 import { PriceDivergenceNotice } from '../components/price-divergence-notice.tsx'
 import { WithdrawReview } from '../components/withdraw-review.tsx'
@@ -37,6 +37,9 @@ import { parseUsdc, useOwnerAction } from '../lib/owner-flow.ts'
 import { bridgeStuck, chainLabel, pairLabel, poolAddress, poolTokens, positionAmounts, progressLine, vaultAddress } from '../lib/positions.ts'
 import { activateLine, signatureCopy } from '../lib/signature.ts'
 import { SignBanner, signBannerCopy, type BannerPos } from '../components/sign-banner.tsx'
+import { StrategiesNotice, StrategyRow } from '../components/strategies-notice.tsx'
+import { canChoose, strategyNow } from '../lib/strategy-choice.ts'
+import { lazyPreload, whenIdle } from '../lib/lazy.tsx'
 import { DAY_S, idleReason, monthlyRate, MONTH_S, positionRates, sourceName, unratedLabels, workedRate, type AccountRate, type PositionRate } from '../lib/rates.ts'
 import { acceptancePayload, detectLocale, transferConfirmDisabled, waitLabel, withdrawAnywayLabel, type Locale } from '../lib/price-divergence.ts'
 import { localTime } from '../lib/time.ts'
@@ -59,6 +62,9 @@ import { isVaultTarget } from '../lib/policies.ts'
 import { ApprovalBody, ApprovalDialog } from '../components/approval-dialog.tsx'
 import { moneyCopy, StuckNote, totalScopeNote, unreadChains } from '../components/money-map.tsx'
 import { TransferRow } from '../components/transfer-row.tsx'
+
+/** otto/mamoru#617: the stage of the strategies, in a chunk of its own: most visits never open it. */
+const StrategyFlow = lazyPreload(() => import('../components/strategy-flow.tsx').then((m) => m.StrategyFlow))
 
 export const homeCopy = {
   total: 'Total value',
@@ -1087,12 +1093,12 @@ function DownloadMark() {
  * transaction), 10 rows then SHOW OLDER ↓ and "Showing N of M". One line per operation; what each row says is
  * lib/history.ts's (otto/mamoru#472).
  */
-export function History({ ops, onRetry, loaded = true, pending = false, live = null }: { ops: OpView[]; onRetry?: (kind: OpView['kind']) => void; loaded?: boolean; /** otto/mamoru#517 (6): the first read is on its way: the tabs' one loading look. */ pending?: boolean; /** otto/mamoru#486: the move shown as a plan in Working capital, left out here until done. */ live?: string | null }) {
+export function History({ ops, onRetry, loaded = true, pending = false, live = null, choices }: { ops: OpView[]; /** otto/mamoru#617: what the owner chose. */ choices?: readonly StrategyChoiceView[]; onRetry?: (kind: OpView['kind']) => void; loaded?: boolean; /** otto/mamoru#517 (6): the first read is on its way: the tabs' one loading look. */ pending?: boolean; /** otto/mamoru#486: the move shown as a plan in Working capital, left out here until done. */ live?: string | null }) {
   const when = useDayLabel()
   const chain = useChain()
   // otto/mamoru#219: a range move is one entry, and any entry opens its detail (reason, cost, range, transactions).
   // otto/mamoru#472: each row says its bucket, what happened and a detail line; internal steps are hidden.
-  const rows = historyRows(ops, { chainName: chain.name, live })
+  const rows = historyRows(ops, { chainName: chain.name, live, ...(choices ? { choices } : {}) })
   // otto/mamoru#486 (12): the amounts in each row (sentence, detail line, USDC column) follow the masked total.
   const maskText = useMaskText()
   const [openId, setOpenId] = useState<string | null>(null)
@@ -1968,6 +1974,13 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const security = useAccountSecurity(sessionData?.accountSecurity === true ? sessionData.accountKey : undefined, sessionData?.passkeyBackup, sessionData?.address)
   // otto/mamoru#512, behind the /ops flag recovery_alert_banner: recovery requests pending on the owner's Safes (every chain).
   const recoveries = useRecoveryRequests(sessionData?.recoveryAlertBanner === true ? sessionData.accountKey : undefined)
+  // otto/mamoru#617, behind the /ops flags strategies and account_security (the choice needs the account's security read):
+  // what the owner chose, read only while both cover the account. The strategy is the Base account's.
+  const strategiesOn = sessionData?.strategies === true && sessionData.accountSecurity === true && sessionData.accountKey === accountKey
+  const strategy = useStrategy(accountKey, strategiesOn)
+  const strategyView = strategiesOn ? strategy.data : undefined
+  const choices = strategyView?.choices
+  const [stage, setStage] = useState<null | 'portfolio' | 'positions'>(null)
   const [dialog, setDialog] = useState<null | 'add' | 'withdraw' | 'stop' | 'start'>(null)
   const [renewAsked, setRenewAsked] = useState(false)
   // Amount the withdraw form opens with; a new value remounts the dialog.
@@ -1984,7 +1997,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const cached = funding.data
   // Review round 4: a dialog the owner has open (a signed withdraw, stop, start or renewal may be on its way) is never
   // unmounted by an outage; it keeps the cached read until it is closed, and its own request reports what happened.
-  const keepOpen = dialog !== null || renewAsked
+  const keepOpen = dialog !== null || renewAsked || stage !== null
   const f = liveDown && !keepOpen ? undefined : cached
   const multichain = isMultichainTarget(f?.approval?.policyId)
   // otto/mamoru#428 (spec 014): the operator offers to leave Monad (a Safe there with a session or USDC left): one card
@@ -2186,7 +2199,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // The example account, only on request and only while the account is empty: this tab's state, never stored, never
   // sent; money arriving ends it. Its notice sits in the frame on every tab (#510) with the deposit and the way out.
   // History's own pointer only when there is truly nothing in it: rows of any kind are never hidden.
-  const historyNone = empty === 'never' && ops.isSuccess && opList.length === 0
+  const historyNone = empty === 'never' && ops.isSuccess && opList.length === 0 && !choices?.length
   const [exampleAsked, setExampleAsked] = useState(initialExample)
   const example = exampleAsked && !!empty
   // The ask ends with the empty state: money arriving closes the example for good, never to reopen it on its own later.
@@ -2250,10 +2263,28 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // One instance whatever holds the band, so its open screen survives the last step (it then says it is done).
   const leaveCard = f && monadSleeve && baseAddress ? <LeaveMonadCard baseKey={accountKey} monadKey={monadSleeve.accountKey} home={baseAddress} view={leave} pos={signFirst === 'leave' ? signPos : null} /> : null
 
+  // otto/mamoru#617 (spec 019 ST-10, ST-14, ST-17): the notice waits behind any signature, and for a second way back into
+  // the account. Whoever only looks at the account sees its strategy, with nothing to press.
+  const choosable = !!strategyView && !past && canChoose(f)
+  const strategiesNotice =
+    choosable && tab === 'portfolio' && !empty && !cases.length && !strategyView.choice && !strategyView.keptPools && !sessionData?.readOnly && security.sec?.known === true && security.sec.level >= 1 ? <StrategiesNotice onOpen={() => setStage('portfolio')} /> : null
+  const strategyAt = choosable ? strategyNow(strategyView, f, opList) : null
+  // The history is not polled between two steps of a change: each reading of the account asks for it again until it ends.
+  const changing = strategyAt?.state === 'moving'
+  useEffect(() => {
+    if (changing) void qc.invalidateQueries({ queryKey: queryKeys.ops(accountKey) })
+  }, [changing, funding.dataUpdatedAt, qc, accountKey])
+  const strategyRow = strategyAt ? <StrategyRow {...strategyAt} {...(sessionData?.readOnly ? {} : { onChange: () => setStage('positions') })} /> : null
+  const stageOffered = strategiesNotice !== null || (strategyRow !== null && tab === 'positions')
+  useEffect(() => {
+    // Its chunk is here before the tap.
+    if (stageOffered) return whenIdle(() => void StrategyFlow.preload().catch(() => undefined))
+  }, [stageOffered])
+
   // otto/mamoru#510: POSITIONS has a dot while money is moving (a transfer between networks, a move the engine works
   // through, an operation in progress); HISTORY while there are rows newer than this viewer's last visit to History.
   const moving = !!f && (transfers.length > 0 || !!plan || !!f.progress || !!f.engine?.placing)
-  const histRows = historyRows(opList, { chainName: chain.name, live: noPositions ? null : (plan?.id ?? null) })
+  const histRows = historyRows(opList, { chainName: chain.name, live: noPositions ? null : (plan?.id ?? null), ...(choices ? { choices } : {}) })
   const latestAt = ops.isSuccess ? (histRows.reduce<string | null>((a, r) => (a === null || Date.parse(r.at) > Date.parse(a) ? r.at : a), null) ?? null) : null
   const [seenAt, setSeenAt] = useState(() => readHistorySeen(accountKey))
   useEffect(() => {
@@ -2411,6 +2442,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
         {signBanner}
         {startRow}
         {leaveCard}
+        {strategiesNotice}
         {frame}
       </div>
       {head}
@@ -2464,10 +2496,15 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
           <ExampleAccount stats={exampleStats.data} view="positions" />
         ) : empty ? (
           <EmptyPointer line={empty === 'never' ? depositFirstCopy.positionsNever : depositFirstCopy.positionsWithdrawn} testid="positions-empty" />
-        ) : noPositions ? (
-          <IdleNote s={whole!.s} monad={hasMonad} gasWei={f.active ? f.eth : undefined} savingsWait={f.engine?.savingsWait} />
         ) : (
-          <Working plan={plan} rejoin={rejoin} f={whole!.f} poolReads={pools.data} monad={hasMonad} s={whole!.s} apy={apy.data} pools={vsIdle.isError ? null : (vsIdle.data?.pools ?? null)} savingsUsd={vsIdle.isError ? 0 : (vsIdle.data?.savingsUsd ?? 0)} firstDays={!vsIdle.isError && vsIdle.data?.apr.reason === 'first-30-days'} price={price} otherChainsUsdc={otherChainsUsdc} stuckInFrame onStart={null} />
+          <>
+            {strategyRow}
+            {noPositions ? (
+              <IdleNote s={whole!.s} monad={hasMonad} gasWei={f.active ? f.eth : undefined} savingsWait={f.engine?.savingsWait} />
+            ) : (
+              <Working plan={plan} rejoin={rejoin} f={whole!.f} poolReads={pools.data} monad={hasMonad} s={whole!.s} apy={apy.data} pools={vsIdle.isError ? null : (vsIdle.data?.pools ?? null)} savingsUsd={vsIdle.isError ? 0 : (vsIdle.data?.savingsUsd ?? 0)} firstDays={!vsIdle.isError && vsIdle.data?.apr.reason === 'first-30-days'} price={price} otherChainsUsdc={otherChainsUsdc} stuckInFrame onStart={null} />
+            )}
+          </>
         )
       ) : tab === 'stats' ? (
         <div className="sx">
@@ -2478,7 +2515,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
           while it was away (#235's glow) survive a tab switch. */}
       {tab === 'history' && (example || historyNone) ? <EmptyPointer line={example ? exampleCopy.history : depositFirstCopy.historyNever} testid="history-empty" onAdd={example ? () => setExampleAsked(false) : undefined} /> : null}
       <div className="tab-history" hidden={tab !== 'history' || example || historyNone} data-testid="tab-history">
-        <History ops={opList} onRetry={retry} loaded={ops.isSuccess} pending={ops.isPending} live={noPositions ? null : (plan?.id ?? null)} />
+        <History ops={opList} {...(choices ? { choices } : {})} onRetry={retry} loaded={ops.isSuccess && (!strategiesOn || !strategy.isPending)} pending={ops.isPending} live={noPositions ? null : (plan?.id ?? null)} />
       </div>
       <SiteFooter />
 
@@ -2508,6 +2545,11 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
             )
           ) : null}
         </>
+      ) : null}
+      {stage && f && strategyView ? (
+        <Suspense fallback={null}>
+          <StrategyFlow accountKey={accountKey} f={f} ops={ops.data ? opList : null} byPool={apy.data?.byPool} view={strategyView} from={stage} onClose={() => setStage(null)} />
+        </Suspense>
       ) : null}
     </main>
     </>

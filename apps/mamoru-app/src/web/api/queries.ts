@@ -25,9 +25,16 @@ export const queryKeys = {
   withdrawAssets: (accountKey: string) => ['withdraw-assets', accountKey] as const,
   guardianStatus: (accountKey: string) => ['guardian-status', accountKey] as const,
   recoveryRequests: (accountKey: string) => ['recovery-requests', accountKey] as const,
+  strategy: (accountKey: string) => ['strategy', accountKey] as const,
 }
 
 const TERMINAL = new Set(['confirmed', 'failed'])
+
+/** otto/mamoru#617: what the owner chose, read only where the session's `strategies` is on. */
+export function useStrategy(accountKey: string, enabled: boolean) {
+  const api = useApi()
+  return useQuery({ queryKey: queryKeys.strategy(accountKey), queryFn: () => api.strategy(accountKey), enabled, staleTime: 30_000 })
+}
 
 export function useConfig() {
   const api = useApi()

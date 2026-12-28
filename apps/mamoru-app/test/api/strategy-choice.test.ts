@@ -64,11 +64,12 @@ beforeEach(() => open())
 
 describe('a choice (ST-03, ST-04)', () => {
   test('one assertion over the challenge stores it, and the operator is served it', async () => {
-    expect(await view()).toEqual({ choice: null, keptPools: false })
+    expect(await view()).toEqual({ choice: null, keptPools: false, choices: [] })
     const c = await asked()
     expect(c).toMatchObject({ rpId: 'app.mamoru.lol', credentialIds: [K1.credentialId] })
     const r = await send({ ...VAULT, ...signed(K1, c) })
-    expect([r.status, r.body]).toEqual([200, { choice: { id: 1, strategy: 'vault', policyId: null, approvedAt: w.now().toISOString() }, keptPools: false }])
+    const choice = { id: 1, strategy: 'vault', policyId: null, approvedAt: w.now().toISOString() }
+    expect([r.status, r.body]).toEqual([200, { choice, keptPools: false, choices: [choice] }])
     expect(await view()).toEqual(r.body as unknown as StrategyView)
     expect(await accountStrategies(w.h.db)).toEqual({ [w.id.accountKey]: { id: 1, env: 'prod', strategy: 'vault', policyId: null, approvedAt: w.now().toISOString() } })
     // Nothing of a choice goes to an operator: two reads per request, and no write.
@@ -125,7 +126,7 @@ describe('stored and answered in one transaction', () => {
     rename('account_strategies', 'away')
     expect((await w.post('/strategy/keep', {})).status).toBe(500)
     rename('away', 'account_strategies')
-    expect(await view()).toEqual({ choice: null, keptPools: false })
+    expect(await view()).toEqual({ choice: null, keptPools: false, choices: [] })
     expect((await send({ ...VAULT, ...signed(K1, c) })).status).toBe(200)
   })
 })
@@ -422,13 +423,13 @@ describe('the flag and "Keep my pools" (ST-10, ST-16)', () => {
 
   test('S-07: "Keep my pools" is kept for the account, is no choice and can be followed by one', async () => {
     const kept = await w.post('/strategy/keep', {})
-    expect([kept.status, kept.body]).toEqual([200, { choice: null, keptPools: true }])
+    expect([kept.status, kept.body]).toEqual([200, { choice: null, keptPools: true, choices: [] }])
     expect((await w.post('/strategy/keep', {})).status).toBe(200)
     expect(await accountStrategies(w.h.db)).toEqual({})
     expect(w.calls).toEqual([])
     // On another device of the owner.
     const other = await w.signIn(K1)
-    expect(await (await w.h.request(`/api/accounts/${w.id.accountKey}/strategy`, { cookie: other.cookie! })).json()).toEqual({ choice: null, keptPools: true })
+    expect(await (await w.h.request(`/api/accounts/${w.id.accountKey}/strategy`, { cookie: other.cookie! })).json()).toEqual({ choice: null, keptPools: true, choices: [] })
     expect((await send({ ...VAULT, ...signed(K1, await asked()) })).body).toMatchObject({ choice: { strategy: 'vault' }, keptPools: true })
   })
 

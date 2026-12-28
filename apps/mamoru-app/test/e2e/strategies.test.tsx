@@ -1,12 +1,13 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
-import { STONES, Strategies, StrategiesNotice, type StrategiesProps } from '../../src/web/components/strategies.tsx'
+import { StrategiesNotice, StrategyRow } from '../../src/web/components/strategies-notice.tsx'
+import { STONES, Strategies, type StrategiesProps } from '../../src/web/components/strategies.tsx'
 import { strategyNow, strategyVault } from '../../src/web/lab/strategies-dev.tsx'
 import { MIX_OF, mixLine, mixParts, reviewNote, STRATEGIES, strategiesCopy, type Mix } from '../../src/web/lib/strategies.ts'
 import { render } from './render.ts'
 
 // otto/mamoru#617, spec 019 ST-11 to ST-13: what each scene says and offers. strategies.pw.ts walks them in a browser.
-const props: StrategiesProps = { onClose: () => {}, onKeep: () => {}, now: strategyNow, vault: strategyVault, cost: { state: 'ready', usdc: '1.84' }, onRetryCost: () => {}, onApprove: async () => ({ ok: true }) }
+const props: StrategiesProps = { onClose: () => {}, onKeep: () => {}, now: strategyNow, vault: strategyVault, cost: { state: 'ready', usdc: '1.84' }, check: { state: 'ready' }, onRetry: () => {}, onApprove: async () => ({ ok: true }) }
 const at = (over: Partial<StrategiesProps>) => render(<Strategies open {...props} {...over} />)
 
 describe('the scenes', () => {
@@ -49,6 +50,30 @@ describe('the scenes', () => {
       expect(text.includes('Try again')).toBe(state === 'unavailable')
     }
   })
+  test('review: the approval waits until the Worker says that the account may choose', () => {
+    const { html, text } = at({ initial: { scene: 'review', pick: 'vault' }, check: { state: 'loading' } })
+    expect(html).toMatch(/<button type="button"[^>]*disabled=""[^>]*data-testid="strategies-approve"/)
+    expect(text).not.toContain('What you approve')
+    const no = at({ initial: { scene: 'review', pick: 'vault' }, check: { state: 'refused', message: 'USDC is on its way between your networks.' } })
+    expect(no.html).not.toContain('strategies-approve')
+    expect(no.html).toMatch(/<p class="sg-error" role="alert">USDC is on its way between your networks\.<\/p><button type="button" class="sign-btn"[^>]*>Try again</)
+  })
+  test('review: a transaction says what it does, and what it ends before anything else', () => {
+    const check = { state: 'ready', terms: ['It opens no position in any pool', 'It closes your 1 open position'] } as const
+    const { text } = at({ initial: { scene: 'review', pick: 'mix' }, check })
+    expect(text).toContain('What you approve It opens no position in any pool. It closes your 1 open position. Hold to approve')
+    const paused = at({ initial: { scene: 'review', pick: 'mix' }, check: { ...check, warning: 'A guardian key has paused Mamoru' } }).text
+    expect(paused).toContain('A guardian key has paused Mamoru. What you approve')
+  })
+  test('choice: the strategy in force is no change to go on with', () => {
+    const { html } = at({ initial: { scene: 'choose', pick: 'vault' }, current: 'vault' })
+    expect(html).toMatch(/<button type="submit"[^>]*disabled=""[^>]*>Your strategy now</)
+    expect(at({ initial: { scene: 'choose', pick: 'mix' }, current: 'vault' }).html).toMatch(/<button type="submit" class="sign-btn" data-testid="strategies-continue">Continue</)
+  })
+  test('it goes back to where it was opened', () => {
+    expect(at({ initial: { scene: 'done', pick: 'mix' } }).text).toContain('Back to Portfolio')
+    expect(at({ initial: { scene: 'done', pick: 'mix' }, from: 'positions' }).text).toContain('Back to Positions')
+  })
   test('closed, it draws nothing', () => {
     expect(render(<Strategies open={false} {...props} />).text).toBe('')
   })
@@ -84,6 +109,17 @@ describe('the notice', () => {
     const { html, text } = render(<StrategiesNotice onOpen={() => {}} />)
     expect(text).toBe('Mamoru Strategies Now you choose how your capital works. Take a look')
     expect(html).not.toContain('<rect')
+  })
+})
+
+describe('the strategy on Positions (ST-14)', () => {
+  test('its name, what is going on and the way to change it', () => {
+    expect(render(<StrategyRow strategy={null} state="set" onChange={() => {}} />).text).toBe('Strategy Your pools Change')
+    expect(render(<StrategyRow strategy="vault" state="moving" onChange={() => {}} />).text).toBe('Strategy 100% vault Mamoru is making the change Change')
+    expect(render(<StrategyRow strategy="mix" state="signing" onChange={() => {}} />).text).toBe('Strategy 70 / 30 Waiting for your approval to confirm Change')
+  })
+  test('who only looks at the account has nothing to press', () => {
+    expect(render(<StrategyRow strategy="vault" state="set" />).html).not.toContain('<button')
   })
 })
 

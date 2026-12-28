@@ -1,4 +1,4 @@
-import type { OpView } from '@mamoru/domain'
+import type { OpView, StrategyChoiceView } from '@mamoru/domain'
 import { decimalsOf, formatAmount } from './format.ts'
 import { usd } from './money.ts'
 import { pairLabel, poolTokens } from './positions.ts'
@@ -32,15 +32,15 @@ export type Move = {
   stalled?: boolean
 }
 
-/** otto/mamoru#617 (spec 019 ST-15): a change of strategy: every step the engine ran for one choice of the owner. */
+/** otto/mamoru#617 (spec 019 ST-15): a change of strategy: every step the engine ran for one choice of the owner, or the choice alone when nothing had to move. */
 export type StrategyChange = {
   /** `strategy-<row id of the choice>`: stable across polls. */
   id: string
   strategy: NonNullable<OpView['choice']>['strategy']
   /** Oldest first. */
   ops: OpView[]
-  /** `left`: before the end, by a stop or a later choice. A stopped one goes on when Mamoru starts again. */
-  state: 'running' | 'done' | 'left'
+  /** `left`: before the end, by a stop or a later choice. A stopped one goes on when Mamoru starts again. `chosen`: no step of it yet, or none needed. */
+  state: 'running' | 'done' | 'left' | 'chosen'
   /** The newest step's time: where the entry sorts. */
   updatedAt: string
 }
@@ -76,9 +76,10 @@ function chainOrder(a: OpView, b: OpView): number {
  * steps oldest first. The ops are one account's on one chain (one sleeve's GET /ops), so the pool name is the key.
  * otto/mamoru#617: what ran for one choice of strategy is one entry too, and never a step of a range move: a close still
  * open when the owner chose does not reopen.
+ * `choices`: what the owner chose, so one with no operation of its own is an entry too.
  * Input in any order, output newest first like historyOps.
  */
-export function historyEntries(ops: readonly OpView[], now: number = Date.now()): Entry[] {
+export function historyEntries(ops: readonly OpView[], now: number = Date.now(), choices: readonly StrategyChoiceView[] = []): Entry[] {
   const asc = [...ops].sort(chainOrder)
   const open = new Map<string, Move[]>()
   const taken = new Set<string>()
@@ -143,6 +144,7 @@ export function historyEntries(ops: readonly OpView[], now: number = Date.now())
     }
   }
   for (const queue of open.values()) for (const m of queue) if (!m.open && now - Date.parse(m.close.updatedAt) > MOVE_WINDOW_MS) m.stalled = true
+  for (const c of choices) if (!changes.has(c.id)) changes.set(c.id, { id: `strategy-${c.id}`, strategy: c.strategy, ops: [], state: 'chosen', updatedAt: c.approvedAt })
   const entries: Entry[] = [
     ...ops.filter((o) => !taken.has(o.opId)).map((op): Entry => ({ type: 'op', op })),
     ...moves.map((move): Entry => ({ type: 'move', move })),

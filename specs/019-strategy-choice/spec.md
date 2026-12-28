@@ -113,9 +113,18 @@ owner picks another.
   result. The vault is "safer", never "safe" or "without risk". The `70 / 30` review says that the mix moves with the price
   of bitcoin.
 - **ST-13** The review shows the estimated cost in USDC (swaps and network fees). If it cannot be estimated, the screen
-  says so, offers to try again and the approval waits.
+  says so, offers to try again and the approval waits. The app estimates it from what it already reads: the fee of the pool
+  on what has to be sold or bought, and one network fee for each operation, at the mean of the account's last ones. A value
+  that is missing leaves it unknown, never smaller. How far a swap moves the price is not known before and is not in it; the
+  cost paid is in the detail of the change (ST-15). The transaction of the first `70 / 30` is paid by Mamoru.
+- **ST-13a** What the passkey signs is asked for when the review opens, and again before it expires, so nothing is requested
+  between the hold and the prompt. A refusal shows there, with its reason, before anything is signed. After an approval the
+  app shows the strategy the Worker answers when it is read again, never what was signed: also when it came too late, when
+  its answer was lost, and before asking for another one. The review of the first `70 / 30` lists what its transaction does,
+  and says first, in plain sight, when it ends a pause of a guardian.
 - **ST-14** Positions shows the strategy, the move while it runs, and a `Change` control that is always available: the
-  newest choice wins, also in the middle of a move or while a signature waits to confirm.
+  newest choice wins, also in the middle of a move or while a signature waits to confirm. A stopped account has no strategy
+  in force and shows none; started again, `100% vault` is back and `70 / 30` waits for its policy to be signed again.
 - **ST-15** History shows the change as **one** entry in the Account bucket, `Changed strategy to 100% vault`. Its detail
   lists the steps with their transactions, the cost paid, that they ran inside the limits the owner signed and that the
   choice stays open. A step is an engine operation run for that row until the move is finished (ST-08), and first of all the policy

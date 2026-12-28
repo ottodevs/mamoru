@@ -37,6 +37,11 @@ import type {
   SupportSignInRequest,
   SleeveView,
   StatsView,
+  StrategyChallenge,
+  StrategyChoice,
+  StrategyMoveRequest,
+  StrategyRequest,
+  StrategyView,
   TransferPlan,
   TransferRequest,
   WithdrawAsset,
@@ -139,6 +144,13 @@ export type ApiClient = {
   stop(accountKey: string, sig: OwnerSignature): Promise<OpView>
   renewPrepare(accountKey: string): Promise<OwnerTxToSign>
   renew(accountKey: string, sig: OwnerSignature): Promise<OpView>
+  /** otto/mamoru#617: what the owner chose. `Keep`: "Keep my pools". A choice is an assertion over its challenge, or, the first `70 / 30`, a signed transaction (the two `Move`). */
+  strategy(accountKey: string): Promise<StrategyView>
+  strategyKeep(accountKey: string): Promise<StrategyView>
+  strategyChallenge(accountKey: string, choice: StrategyChoice): Promise<StrategyChallenge>
+  strategyChoose(accountKey: string, body: StrategyRequest): Promise<StrategyView>
+  strategyMovePrepare(accountKey: string, body: { policyId: string }): Promise<OwnerTxToSign>
+  strategyMove(accountKey: string, body: StrategyMoveRequest): Promise<OpView>
   /**
    * otto/mamoru#428 (spec 014), on the account's Safe on Monad (`accountKey` is that Safe's): the return home (revoke
    * Mamoru's sessions there and send its USDC to `home`, the owner's Safe on Base) and, where the engine cannot sell
@@ -322,6 +334,12 @@ export const httpClient: ApiClient = {
   stopPrepare: (k) => post<OwnerTxToSign>(acct(k, 'stop/prepare')),
   stop: (k, sig) => post<OpView>(acct(k, 'stop'), sig),
   renewPrepare: (k) => post<OwnerTxToSign>(acct(k, 'renew/prepare')),
+  strategy: (k) => request<StrategyView>(acct(k, 'strategy')),
+  strategyKeep: (k) => post<StrategyView>(acct(k, 'strategy/keep')),
+  strategyChallenge: (k, choice) => post<StrategyChallenge>(acct(k, 'strategy/challenge'), choice),
+  strategyChoose: (k, body) => post<StrategyView>(acct(k, 'strategy'), body),
+  strategyMovePrepare: (k, body) => post<OwnerTxToSign>(acct(k, 'strategy-move/prepare'), body),
+  strategyMove: (k, body) => post<OpView>(acct(k, 'strategy-move'), body),
   renew: (k, sig) => post<OpView>(acct(k, 'renew'), sig),
   returnHomePrepare: (k, home) => post<OwnerTxToSign>(acct(k, 'return-home/prepare'), { home }),
   returnHome: (k, sig) => post<OpView>(acct(k, 'return-home'), sig),

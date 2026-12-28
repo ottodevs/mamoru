@@ -165,6 +165,15 @@ export function StrategyDetail({ change }: { change: StrategyChange }) {
   const cost = costOf(change.ops)
   const n = change.ops.length
   const done = change.state === 'done'
+  // Its own steps show here once there are any; until then the choice is all there is to say.
+  if (change.state === 'chosen')
+    return (
+      <dl className="drawer-facts" data-testid="strategy-chosen">
+        <Fact label="When" value={localTime(change.updatedAt)} />
+        <Fact label="Approval" value="Your passkey" />
+        <Fact label="Your choice" value="Stays open" note="Change strategy, stop or withdraw any time." />
+      </dl>
+    )
   return (
     <div className="grid gap-5">
       <section className="grid gap-2" aria-label="Steps">

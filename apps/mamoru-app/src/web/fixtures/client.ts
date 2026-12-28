@@ -6,6 +6,7 @@ import { poolsResponse } from './pools.ts'
 import { rowanAfterMove } from './rowan-after.ts'
 import { rowanFlight, type FlightStage } from './transfer.ts'
 import { rowanFunding, rowanToday, dashboardV23, dashboardV23TwoVaults, v23OlderOps, v23Ops, v23PlanOps, V23_POOLS, V23_TWO_VAULT_POOLS, V23_SAVINGS_USD, withMonadOnlyPositions, withMonadPosition, withoutMoney, withStaleMonad, withStuckTransfer, withUnreadMonad, type RowanMoment } from './money.ts'
+import { STRATEGY_CASES, strategiesFixture, type StrategyCase } from './strategies.ts'
 import { fixtureStats, gapFixtureStats, shortFixtureStats, staleFixtureStats } from './stats.ts'
 import { benchmarkSeries, type BenchFlow } from '../lib/benchmark.ts'
 import { usd } from '../lib/money.ts'
@@ -212,7 +213,7 @@ const kitCopyOn = param('kitcopy')
 // &configdelay=<ms> (dev only, otto/mamoru#520): /api/config answers that late, to watch the session and config race.
 const configDelayMs = liveGate && typeof location !== 'undefined' ? Number(new URLSearchParams(location.search).get('configdelay') ?? 0) || 0 : 0
 const later = <T>(value: T, ms: number): Promise<T> => (ms > 0 ? new Promise((resolve) => setTimeout(() => resolve(value), ms)).then(() => delay(value)) : delay(value))
-const sessionNow = (): SessionView => ({ ...fixtureSession, ...(withdrawTiers ? { withdrawTiers: true } : {}), ...(kitCopyOn ? { recoveryKitCopy: true } : {}), ...(param('bench') ? { vsBenchmarks: true } : {}), ...(envHint ? { address: FIXTURE_ADDRESS } : {}), recoverySaved: liveState.kitSaved, passkeyBackup: liveState.passkeyBackup, passkeyRef: 'fixture', ...(depositFirst ? { depositFirst: true } : {}), ...(userReport ? { userReport: true } : {}), ...(stoppedBand ? { stoppedInBand: true } : {}), ...(settingsMenu ? { settingsMenu: true } : {}), ...(securityFixture ? { accountSecurity: true, address: FIXTURE_ADDRESS } : {}), ...(recoveryFixture ? { recoveryAlertBanner: true, address: FIXTURE_ADDRESS } : {}), ...(securityFixture && param('offer') ? { guardianRecovery: true, recoveryAlertBanner: true } : {}), ...(sleeveState.sleeves ? { sleeves: sleeveState.sleeves } : {}) })
+const sessionNow = (): SessionView => ({ ...fixtureSession, ...(withdrawTiers ? { withdrawTiers: true } : {}), ...(kitCopyOn ? { recoveryKitCopy: true } : {}), ...(param('bench') ? { vsBenchmarks: true } : {}), ...(envHint ? { address: FIXTURE_ADDRESS } : {}), recoverySaved: liveState.kitSaved, passkeyBackup: liveState.passkeyBackup, passkeyRef: 'fixture', ...(depositFirst ? { depositFirst: true } : {}), ...(userReport ? { userReport: true } : {}), ...(stoppedBand ? { stoppedInBand: true } : {}), ...(strategies ? { strategies: true } : {}), ...(settingsMenu ? { settingsMenu: true } : {}), ...(securityFixture ? { accountSecurity: true, address: FIXTURE_ADDRESS } : {}), ...(recoveryFixture ? { recoveryAlertBanner: true, address: FIXTURE_ADDRESS } : {}), ...(securityFixture && param('offer') ? { guardianRecovery: true, recoveryAlertBanner: true } : {}), ...(sleeveState.sleeves ? { sleeves: sleeveState.sleeves } : {}) })
 const isMonad = (k: string | undefined) => k === MONAD_FIXTURE_KEY
 // &vsidledelay=<ms> (dev only, otto/mamoru#519): GET .../vs-idle answers that late, to see the top row's skeletons;
 // &vsidlefail=<n>: its first n reads of this page fail (503), as the heavy first load after a reload did.
@@ -315,7 +316,11 @@ const settingsMenu = param('settings')
 // Safe's guardian status as the operator reads it: l0 the passkey alone; l1 a wallet added; l2 a wallet and the recovery
 // file (pair with &kitsaved for l3, or use l3); waiting: a recovery started on it; held: one ended with owners Mamoru does
 // not know (otto/mamoru#613); unread / undeployed: no level.
-const securityParam = liveGate && typeof location !== 'undefined' ? new URLSearchParams(location.search).get('security') : null
+// ?strategies=<case> (dev only, otto/mamoru#617): the strategies and account_security flags on, on an account that can choose
+// (fixtures/strategies.ts lists the cases). &security=l0 leaves it with no second way back in.
+const strategiesParam = liveGate && typeof location !== 'undefined' ? new URLSearchParams(location.search).get('strategies') : null
+const strategies = strategiesParam === null ? null : strategiesFixture((STRATEGY_CASES as readonly string[]).includes(strategiesParam) ? (strategiesParam as StrategyCase) : 'offered', delay)
+const securityParam = liveGate && typeof location !== 'undefined' ? (new URLSearchParams(location.search).get('security') ?? (strategies ? 'l2' : null)) : null
 const securityFixture = securityParam && ['l0', 'l1', 'l2', 'l3', 'waiting', 'held', 'unread', 'undeployed'].includes(securityParam) ? securityParam : null
 // ?recovery=base|monad|both (dev only, otto/mamoru#512): the recovery_alert_banner flag on, and a recovery request pending on
 // the Base Safe (cancellable from Home), on the Monad one, or on both, started a day ago.
@@ -634,7 +639,7 @@ export const fixtureClient: ApiClient = {
       ? new Promise((_, reject) => setTimeout(() => reject(new ApiRequestError(503, { error: 'The operator is not reachable. Nothing was sent. Try again.', code: 'OPERATOR_UNAVAILABLE' })), 150))
       : operatorChain || operatorChainIdle
         ? delay(chainView())
-        : delay(isMonad(k) ? monadState.funding : (rowanView() ?? liveState.funding)),
+        : delay(isMonad(k) ? monadState.funding : (strategies?.funding() ?? rowanView() ?? liveState.funding)),
   // ?wrongchain (dev only): 150 USDC was sent on Ethereum to the Base address.
   otherChains: () =>
     delay({
@@ -691,7 +696,8 @@ export const fixtureClient: ApiClient = {
       earnedDaily: Array.from({ length: 14 }, (_, i) => ({ day: new Date(Date.now() - (14 - i) * 86_400_000).toISOString().slice(0, 10), earnedUsd: String(Math.round(2800 * i + (i > 6 && i < 9 ? -1200 : 0) + 300 * Math.sin(i))) })),
       lastBalance: { totalUsd: '24873120', readAt: new Date(Date.now() - (operatorDown ? 3 * 60 : 1) * 60_000).toISOString() },
     }),
-  ops: (k) => delay({ ops: isMonad(k) ? monadState.ops : liveState.ops }),
+  ops: (k) => delay({ ops: isMonad(k) ? monadState.ops : (strategies?.ops() ?? liveState.ops) }),
+  ...(strategies ?? strategiesFixture('kept', delay)).methods,
   activatePrepare: (k) =>
     delay(
       fixtureTx(

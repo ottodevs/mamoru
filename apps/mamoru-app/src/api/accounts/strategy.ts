@@ -64,10 +64,15 @@ const elsewhere = (money: MoneyMap | undefined): boolean =>
 type ChoiceRow = { id: number; strategy: 'vault' | 'policy'; policy_id: string | null; approved_at: string }
 const viewOf = (r: ChoiceRow): StrategyChoiceView => ({ id: r.id, strategy: r.strategy, policyId: r.policy_id, approvedAt: r.approved_at })
 
-/** The choice in force for the account where it is now (ST-04), and whether its owner kept the pools: one statement each. */
-const choiceIn = (db: Db, row: AccountRow) => db.prepare('SELECT id, strategy, policy_id, approved_at FROM account_strategies WHERE account_key = ? AND env = ? ORDER BY id DESC LIMIT 1').bind(keyOf(row), row.env)
+/** How many choices an answer carries: the newest is the one in force, the rest are for History. */
+const CHOICES_SHOWN = 50
+/** The choices of the account where it is now (ST-04), newest first, and whether its owner kept the pools: one statement each. */
+const choicesIn = (db: Db, row: AccountRow, limit = CHOICES_SHOWN) => db.prepare('SELECT id, strategy, policy_id, approved_at FROM account_strategies WHERE account_key = ? AND env = ? ORDER BY id DESC LIMIT ?').bind(keyOf(row), row.env, limit)
 const keptIn = (db: Db, row: AccountRow) => db.prepare('SELECT kept_at FROM account_strategy_kept WHERE account_key = ? AND env = ?').bind(keyOf(row), row.env)
-const viewFrom = ([choice]: unknown[], [kept]: unknown[]): StrategyView => ({ choice: choice ? viewOf(choice as ChoiceRow) : null, keptPools: !!kept })
+const viewFrom = (rows: unknown[], [kept]: unknown[]): StrategyView => {
+  const choices = (rows as ChoiceRow[]).map(viewOf)
+  return { choice: choices[0] ?? null, keptPools: !!kept, choices }
+}
 
 const badRequest = (c: Context) => apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
 export const notOffered = (c: Context) => apiError(c, 409, 'This strategy is not available for your account.', 'STRATEGY_NOT_OFFERED')
@@ -100,7 +105,7 @@ export function strategyGate(operatorFetch: OperatorFetch) {
       operatorGet(c, operatorFetch, row, 'guardian'),
       approvingPasskeys(c, row),
       approvalsOf(c, row, 'owner'),
-      choiceIn(c.env.DB, row).first<ChoiceRow>(),
+      choicesIn(c.env.DB, row, 1).first<ChoiceRow>(),
     ])
     if (!funding) return apiError(c, 503, 'Mamoru could not read your account just now. Nothing changed. Try again.', 'OPERATOR_UNAVAILABLE')
     // Not running, or on a policy with no vault: nothing would carry the choice out.
@@ -162,7 +167,7 @@ export function strategyGate(operatorFetch: OperatorFetch) {
          ON CONFLICT(proof_id) DO NOTHING RETURNING id`,
       )
       .bind(keyOf(row), row.env, choice.strategy, choice.policyId, at.toISOString(), proof.kind, proof.id, JSON.stringify(proof.json), since.toISOString())
-    const [made, inForce, kept] = await db.batch([write, choiceIn(db, row), keptIn(db, row)])
+    const [made, inForce, kept] = await db.batch([write, choicesIn(db, row), keptIn(db, row)])
     if (!made!.results.length) return null
     console.log(`strategy: ${row.account_key} (${row.env}) chose ${choice.policyId ?? choice.strategy} by ${proof.kind}, choice ${(made!.results[0] as { id: number }).id}`)
     return viewFrom(inForce!.results, kept!.results)
@@ -201,7 +206,7 @@ export function strategyRoutes(operatorFetch: OperatorFetch) {
   routes.get('/:accountKey/strategy', async (c) => {
     const row = await ownRow(c)
     if (row instanceof Response) return row
-    const [choice, kept] = await c.env.DB.batch([choiceIn(c.env.DB, row), keptIn(c.env.DB, row)])
+    const [choice, kept] = await c.env.DB.batch([choicesIn(c.env.DB, row), keptIn(c.env.DB, row)])
     return c.json(viewFrom(choice!.results, kept!.results), 200, noStore)
   })
 
@@ -212,7 +217,7 @@ export function strategyRoutes(operatorFetch: OperatorFetch) {
     const db = c.env.DB
     const keep = db.prepare('INSERT INTO account_strategy_kept (account_key, env, kept_at) VALUES (?, ?, ?) ON CONFLICT(account_key, env) DO NOTHING').bind(keyOf(row), row.env, c.var.now().toISOString())
     // One transaction, as below: it is written and answered, or neither.
-    const [, choice, kept] = await db.batch([keep, choiceIn(db, row), keptIn(db, row)])
+    const [, choice, kept] = await db.batch([keep, choicesIn(db, row), keptIn(db, row)])
     return c.json(viewFrom(choice!.results, kept!.results), 200, noStore)
   })
 

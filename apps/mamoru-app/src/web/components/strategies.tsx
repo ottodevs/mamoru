@@ -4,10 +4,9 @@
 // it is picked. Only `data-scene` and `data-pick` change; every place and every movement is in strategies.css.
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { useScrollLock } from '../lib/scroll-lock.ts'
-import { MIX_OF, mixLine, mixParts, reviewNote, STRATEGIES, strategiesCopy as copy, type Mix, type StrategyCost, type StrategyId, type StrategyVault } from '../lib/strategies.ts'
+import { MIX_OF, mixLine, mixParts, reviewNote, STRATEGIES, strategiesCopy as copy, type Mix, type StrategyCheck, type StrategyCost, type StrategyId, type StrategyVault } from '../lib/strategies.ts'
 import { HoldButton } from './hold-button.tsx'
 import { reducedMotion } from './motion.tsx'
-import { SignBanner, type BannerPos } from './sign-banner.tsx'
 import '../strategies.css'
 
 export type StrategyScene = 'intro' | 'choose' | 'review' | 'done'
@@ -142,14 +141,22 @@ export type StrategiesProps = {
   onKeep?: () => void
   /** Where the account's capital is today. */
   now: Mix
+  /** The strategy in force, which is no change to choose again. */
+  current?: StrategyId | null
   vault: StrategyVault
   cost: StrategyCost
-  onRetryCost: () => void
+  check: StrategyCheck
+  /** Reads again what the review is missing: its cost, or whether the account may choose. */
+  onRetry: () => void
+  /** The strategy under review, so what the passkey signs is asked for before the hold; null when none is. */
+  onReview?: (s: StrategyId | null) => void
   /**
    * Asks for the passkey and sends the choice. Resolves once the choice is taken. `message` is what the review says when
    * it was not; null when the owner has already been told (the passkey dialog). `signal` aborts when the stage closes.
    */
   onApprove: (s: StrategyId, signal: AbortSignal) => Promise<{ ok: true } | { ok: false; message: string | null }>
+  /** The tab it was opened from, which is where it goes back to. */
+  from?: 'portfolio' | 'positions'
   /** Where it opens (the catalogue and the tests; an owner always starts at the introduction). */
   initial?: { scene: StrategyScene; pick?: StrategyId }
 }
@@ -172,7 +179,7 @@ export function Strategies({ open, ...props }: StrategiesProps & { open: boolean
   )
 }
 
-function Stage({ dialog, onClose, onKeep, now, vault, cost, onRetryCost, onApprove, initial = { scene: 'intro' } }: StrategiesProps & { dialog: { readonly current: HTMLDialogElement | null } }) {
+function Stage({ dialog, onClose, onKeep, now, current: inForce = null, vault, cost, check, onRetry, onReview, onApprove, from = 'portfolio', initial = { scene: 'intro' } }: StrategiesProps & { dialog: { readonly current: HTMLDialogElement | null } }) {
   const [scene, setScene] = useState<StrategyScene>(initial.scene)
   const [pick, setPick] = useState<StrategyId | null>(initial.pick ?? null)
   /** The scene whose words are on their way out, under the ones coming in. */
@@ -233,13 +240,22 @@ function Stage({ dialog, onClose, onKeep, now, vault, cost, onRetryCost, onAppro
   }, [dialog, leave])
   useEffect(() => () => request.current?.abort(), [])
 
+  const review = useRef(onReview)
+  review.current = onReview
+  const reviewed = scene === 'review' && !closing ? pick : null
+  useEffect(() => {
+    review.current?.(reviewed)
+    return () => review.current?.(null)
+  }, [reviewed])
+
   // The seal is stamped the moment the close shows: its image is fetched during the review.
   useEffect(() => {
     if (scene === 'review') new Image().src = SEAL
   }, [scene])
 
+  const ready = cost.state === 'ready' && check.state === 'ready'
   const approve = async () => {
-    if (!pick || request.current || cost.state !== 'ready') return
+    if (!pick || request.current || !ready) return
     const mine = new AbortController()
     request.current = mine
     setBusy(true)
@@ -278,7 +294,7 @@ function Stage({ dialog, onClose, onKeep, now, vault, cost, onRetryCost, onAppro
       <form
         onSubmit={(e) => {
           e.preventDefault()
-          if (pick) go('review')
+          if (pick && pick !== inForce) go('review')
         }}
       >
         <div className="sg-title">{heading(copy.choose.title, current)}</div>
@@ -299,8 +315,8 @@ function Stage({ dialog, onClose, onKeep, now, vault, cost, onRetryCost, onAppro
         </div>
         <p className="sg-soon">{copy.choose.soon}</p>
         <div className="sg-foot sg-in d2">
-          <button type="submit" className="sign-btn" disabled={!pick} data-testid="strategies-continue">
-            {copy.choose.go}
+          <button type="submit" className="sign-btn" disabled={!pick || pick === inForce} data-testid="strategies-continue">
+            {pick && pick === inForce ? copy.current : copy.choose.go}
           </button>
           {onKeep ? (
             <button
@@ -345,10 +361,10 @@ function Stage({ dialog, onClose, onKeep, now, vault, cost, onRetryCost, onAppro
                     onClick={() => {
                       // The button goes while the cost is read again: the focus stays on the line that will say it.
                       costLine.current?.focus()
-                      onRetryCost()
+                      onRetry()
                     }}
                   >
-                    {copy.review.costRetry}
+                    {copy.review.retry}
                   </button>
                 ) : null}
               </dd>
@@ -359,13 +375,46 @@ function Stage({ dialog, onClose, onKeep, now, vault, cost, onRetryCost, onAppro
             </div>
           </dl>
           <p className="sg-note sg-in d3">{reviewNote(pick, now)}</p>
+          {check.state === 'ready' && check.warning ? (
+            <p className="sg-note sg-warn" role="status" data-testid="strategies-warning">
+              {check.warning}.
+            </p>
+          ) : null}
+          {check.state !== 'refused' && check.terms ? (
+            <details className="sg-terms sg-in d3" data-testid="strategies-terms">
+              <summary>{copy.review.terms}</summary>
+              {check.terms.length ? (
+                <ul>
+                  {check.terms.map((line) => (
+                    <li key={line}>{line}.</li>
+                  ))}
+                </ul>
+              ) : (
+                <p>{copy.review.costLoading}</p>
+              )}
+            </details>
+          ) : null}
           <div className="sg-acts sg-in d3">
-            {error ? (
+            {error || check.state === 'refused' ? (
               <p className="sg-error" role="alert">
-                {error}
+                {error ?? (check.state === 'refused' ? check.message : null)}
               </p>
             ) : null}
-            <HoldButton label={copy.review.approve} more={copy.review.approveWith} letGo={copy.review.letGo} short={copy.review.short} busy={busy ? copy.review.approving : null} disabled={cost.state !== 'ready'} onApprove={() => void approve()} testid="strategies-approve" />
+            {check.state === 'refused' ? (
+              <button
+                type="button"
+                className="sign-btn"
+                onClick={() => {
+                  title.current?.focus()
+                  onRetry()
+                }}
+                data-testid="strategies-recheck"
+              >
+                {copy.review.retry}
+              </button>
+            ) : (
+              <HoldButton label={copy.review.approve} more={copy.review.approveWith} letGo={copy.review.letGo} short={copy.review.short} busy={busy ? copy.review.approving : null} disabled={!ready} onApprove={() => void approve()} testid="strategies-approve" />
+            )}
             <button type="button" className="sg-link" disabled={busy} onClick={() => go('choose')}>
               {copy.review.back}
             </button>
@@ -378,7 +427,7 @@ function Stage({ dialog, onClose, onKeep, now, vault, cost, onRetryCost, onAppro
         <p className="sg-in d2">{copy.done.line}</p>
         <div className="sg-go sg-in d3">
           <button type="button" className="sign-btn" onClick={leave} data-testid="strategies-finish">
-            {copy.done.go}
+            {copy.done.go[from]}
           </button>
         </div>
       </div>
@@ -429,10 +478,4 @@ function Stage({ dialog, onClose, onKeep, now, vault, cost, onRetryCost, onAppro
       </div>
     </div>
   )
-}
-
-/** The notice on Portfolio, in the place and the colour of the signature band. It asks for no signature: no lock. */
-export function StrategiesNotice({ onOpen, pos = null }: { onOpen: () => void; pos?: BannerPos | null }) {
-  const { kicker, sentence, open } = copy.notice
-  return <SignBanner testid="strategies-notice" kicker={kicker} sentence={sentence} label={open} onSign={onOpen} btnTestid="strategies-open" pos={pos} icon={<path d="M11 19v-6M11 13 5 7M11 13l6-6M5 11V7h4M13 7h4v4" />} />
 }

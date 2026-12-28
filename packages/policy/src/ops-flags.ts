@@ -11,7 +11,7 @@ type OpsFlagDef = {
   /** Required, no default: honors an account/environment scope in the `accounts` column (true) or is global only (false). */
   scopable: boolean
   /** App flags carried on the session: the SessionView field set when the flag is on for the account. */
-  sessionField?: 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand' | 'settingsMenu' | 'withdrawTiers' | 'vsBenchmarks' | 'accountSecurity' | 'recoveryKitCopy' | 'recoveryAlertBanner' | 'guardianRecovery'
+  sessionField?: 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand' | 'settingsMenu' | 'withdrawTiers' | 'vsBenchmarks' | 'accountSecurity' | 'recoveryKitCopy' | 'recoveryAlertBanner' | 'guardianRecovery' | 'strategies'
 }
 
 export const OPS_FLAGS = {
@@ -359,7 +359,8 @@ export const OPS_FLAGS = {
   strategies: {
     scopable: true,
     label: 'Strategies: the owner chooses',
-    description: 'The owner can choose the strategy of the account (100% vault, or 70 / 30) with their passkey, or keep the pools (otto/mamoru#617). Off, nobody can make a new choice; accounts that already chose keep their strategy. Scopable to accounts.',
+    description: 'The owner can choose the strategy of the account (100% vault, or 70 / 30) with their passkey, or keep the pools (otto/mamoru#617). The app shows it only where account_security is on too. Off, nobody can make a new choice; accounts that already chose keep their strategy. Scopable to accounts.',
+    sessionField: 'strategies',
   },
 } as const satisfies Record<string, OpsFlagDef>
 
@@ -386,7 +387,7 @@ export const SESSION_FLAG_FIELDS = Object.fromEntries(
     const d: OpsFlagDef = OPS_FLAGS[f]
     return d.sessionField ? [[f, d.sessionField]] : []
   }),
-) as Record<string, 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand' | 'settingsMenu' | 'withdrawTiers' | 'vsBenchmarks' | 'accountSecurity' | 'recoveryKitCopy' | 'recoveryAlertBanner'>
+) as Record<string, 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand' | 'settingsMenu' | 'withdrawTiers' | 'vsBenchmarks' | 'accountSecurity' | 'recoveryKitCopy' | 'recoveryAlertBanner' | 'strategies'>
 
 /** Every flag off: the value of `readOpsFlags` / the engine settings `flags` with no rows. For defaults and tests. */
 export const allFlagsOff = (): Record<OpsFlagName, boolean> => Object.fromEntries(Object.keys(OPS_FLAGS).map((f) => [f, false])) as Record<OpsFlagName, boolean>

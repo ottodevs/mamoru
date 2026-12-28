@@ -155,6 +155,17 @@ describe('a change of strategy (otto/mamoru#617, spec 019 S-09)', () => {
     expect(rows([one])[0]).toMatchObject({ text: 'Changed strategy to 70 / 30', detail: '1 step' })
   })
 
+  test('a choice that moved nothing is an entry of its own; one with steps is only its change', () => {
+    const choice = (id: number, strategy: 'vault' | 'policy', min: number) => ({ id, strategy, policyId: null, approvedAt: at(min) })
+    const all = historyRows(strategyOps('done', NOW), { chainName: 'Base', now: NOW, choices: [choice(9, 'policy', 59), choice(7, 'vault', 45), choice(3, 'vault', 1)] })
+    expect(all.filter((r) => r.entry.type === 'strategy').map((r) => [r.id, r.text, r.detail, r.txHash, r.tone, r.at])).toEqual([
+      ['strategy-9', 'Chose 70 / 30', null, null, 'done', at(59)],
+      ['strategy-7', 'Changed strategy to 100% vault', '3 steps', TX(33), 'done', at(49)],
+      ['strategy-3', 'Chose 100% vault', null, null, 'done', at(1)],
+    ])
+    expect(historyRows([], { choices: [choice(3, 'vault', 1)] })).toHaveLength(1)
+  })
+
   test('a step without its amounts still says what it did', () => {
     const swap = op({ opId: 'eng-1-1-op-9-enter_swap', kind: 'enter', step: 'enter_swap', pool: 'pool:USDC/cbBTC/500', tokenIn: 'cbBTC', tokenOut: 'USDC', amountIn: '1000000' })
     expect(changeStepLine(swap)).toBe('Swapped 0.01 cbBTC to USDC')

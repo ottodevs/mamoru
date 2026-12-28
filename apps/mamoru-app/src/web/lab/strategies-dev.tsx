@@ -1,5 +1,6 @@
 import { useState } from 'react'
-import { Strategies, StrategiesNotice, type StrategyScene } from '../components/strategies.tsx'
+import { StrategiesNotice, StrategyRow } from '../components/strategies-notice.tsx'
+import { Strategies, type StrategyScene } from '../components/strategies.tsx'
 import { STRATEGIES, strategiesCopy, type Mix, type StrategyCost, type StrategyId, type StrategyVault } from '../lib/strategies.ts'
 
 // otto/mamoru#617: the strategies stage with fixture data, in the component catalogue and, with VITE_FIXTURES=1, alone at
@@ -40,6 +41,9 @@ export function StrategiesBench({ start = null }: { start?: Bench | null }) {
           </button>
         ))}
       </div>
+      <StrategyRow strategy={null} state="set" onChange={() => show({ scene: 'choose' })} />
+      <StrategyRow strategy="mix" state="signing" onChange={() => show({ scene: 'choose' })} />
+      <StrategyRow strategy="vault" state="moving" onChange={() => show({ scene: 'choose' })} />
       <Strategies
         open={bench !== null}
         onClose={() => setBench(null)}
@@ -47,7 +51,8 @@ export function StrategiesBench({ start = null }: { start?: Bench | null }) {
         now={strategyNow}
         vault={bench?.vault ?? strategyVault}
         cost={COSTS[cost]}
-        onRetryCost={() => {
+        check={{ state: 'ready' }}
+        onRetry={() => {
           setCost('loading')
           setTimeout(() => setCost('ready'), 900)
         }}

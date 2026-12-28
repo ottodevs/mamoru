@@ -65,6 +65,8 @@ export type SessionView = {
   recoveryAlertBanner?: boolean
   /** otto/mamoru#512: guardian_recovery covers this account: Mamoru can run a recovery with its recovery file. */
   guardianRecovery?: boolean
+  /** otto/mamoru#617: the /ops flag strategies covers this account: the notice of the strategies, their stage and the strategy on Positions. Absent = off. */
+  strategies?: boolean
   /**
    * otto/mamoru#485: an /ops operator's read-only view of this account, not the owner's session. The SPA shows the
    * owner's screens with a banner and every action disabled; the API refuses anything but reads. Absent = the owner.
@@ -414,8 +416,8 @@ export type OverCap = { code: 'DEPOSIT_OVER_CAP'; usdc: string; capUsdc: string;
 export type StrategyChoice = { strategy: 'vault' } | { strategy: 'policy'; policyId: string }
 /** `id` grows with every choice; `policyId`: the signed policy a `policy` choice runs, null for `vault`. */
 export type StrategyChoiceView = { id: number; strategy: 'vault' | 'policy'; policyId: string | null; approvedAt: string }
-/** `choice` null: none made in the environment the account is in. */
-export type StrategyView = { choice: StrategyChoiceView | null; keptPools: boolean }
+/** `choice` null: none made in the environment the account is in. `choices`: the newest ones, that one first, for History. */
+export type StrategyView = { choice: StrategyChoiceView | null; keptPools: boolean; choices: StrategyChoiceView[] }
 /** `challenge` is good for this account and this choice only; `credentialIds`: the passkeys that can approve it, this device's first. */
 export type StrategyChallenge = SignInChallenge & { credentialIds: string[] }
 export type StrategyRequest = StrategyChoice & SignInRequest

@@ -1,0 +1,162 @@
+// otto/mamoru#617 (dev and tests only): the strategies on a fixture account, ?strategies=<case> with VITE_FIXTURE_GATE=live.
+//   offered   half in the vault, 40 % in WETH / USDC, nothing chosen: the notice on Portfolio (add &security=l0 for none)
+//   kept      the same, after `Keep my pools`
+//   vault     on `100% vault`; mix: on `70 / 30`
+//   nocost    offered, with a history that says nothing of what an operation costs
+//   refused   the Worker says no before the approval; expired: it says no to the first approval
+//   unsure    the first approval is taken and its answer is lost; silent: it is lost and nothing was taken
+//   paused    a guardian had paused Mamoru: signing `70 / 30` ends that
+// An approval runs its change in front of you: a few steps, then the new mix.
+import type { FundingView, Hex0x, OpView, OwnerTxToSign, StrategyChoiceView, StrategyMoveInput, StrategyView } from '@mamoru/domain'
+import { ApiRequestError, type ApiClient } from '../api/client.ts'
+import { choiceOf, idOf, MIX_POLICY } from '../lib/strategy-choice.ts'
+import type { StrategyId } from '../lib/strategies.ts'
+import { FIXTURE_ADDRESS } from './empty-account.ts'
+import { dashboardHeld, dashboardV23, heldOps, strategyOps, v23Ops } from './money.ts'
+
+export const STRATEGY_CASES = ['offered', 'kept', 'vault', 'mix', 'nocost', 'refused', 'expired', 'unsure', 'silent', 'paused'] as const
+export type StrategyCase = (typeof STRATEGY_CASES)[number]
+
+const ago = (min: number) => new Date(Date.now() - min * 60_000).toISOString()
+
+/** The account of the v23 dashboard on Base alone, before a choice: a vault, a WETH / USDC position and some USDC. */
+export function strategyFunding(at: 'pools' | StrategyId, now: number = Date.now()): FundingView {
+  const { money: _money, ...pools } = dashboardV23(now)
+  const f = { ...pools, approval: { ...pools.approval!, policyId: 'conservador-live-v8' } }
+  if (at === 'pools') return f
+  const vault = (usdc: string) => ({ ...f.positions[0]!, amountUsdc: usdc, valueUsdc: usdc, amounts: [{ token: 'USDC', amount: usdc, decimals: 6, valueUsdc: usdc }] })
+  if (at === 'vault') return { ...f, positions: [vault('867300000')] }
+  const held = dashboardHeld(now)
+  return {
+    ...f,
+    approval: held.approval!,
+    cbbtc: '260200',
+    idle: [...f.idle!, { token: 'cbBTC', amount: '260200', decimals: 8, valueUsdc: '260200000', held: true }],
+    positions: [vault('606900000')],
+  }
+}
+
+/** Two operations of the last days with what they cost, as the operator reads it from their receipts. */
+const paid = (): OpView[] =>
+  v23Ops().map((o) => (o.opId.includes('op-16') || o.opId.includes('op-18') ? { ...o, facts: { at: o.updatedAt, gasWei: '1', gasUsdc: '14000', fees: [] } } : { ...o, facts: undefined }))
+
+const no = (status: number, code: string, error: string) => Promise.reject(new ApiRequestError(status, { error, code }))
+const lost = () => Promise.reject(new TypeError('Failed to fetch'))
+
+type Methods = Pick<ApiClient, 'strategy' | 'strategyKeep' | 'strategyChallenge' | 'strategyChoose' | 'strategyMovePrepare' | 'strategyMove'>
+
+export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promise<T>): { methods: Methods; funding: () => FundingView; ops: () => OpView[]; calls: string[] } {
+  const row = (id: number, s: StrategyId, min: number): StrategyChoiceView => {
+    const c = choiceOf(s)
+    return { id, strategy: c.strategy, policyId: c.strategy === 'policy' ? c.policyId : null, approvedAt: ago(min) }
+  }
+  let mix: 'pools' | StrategyId = start === 'vault' ? 'vault' : start === 'mix' ? 'mix' : 'pools'
+  let ops: OpView[] = start === 'vault' ? [...strategyOps('done'), ...v23Ops()] : start === 'mix' ? heldOps() : start === 'nocost' ? v23Ops().map((o) => ({ ...o, facts: undefined })) : paid()
+  let choices: StrategyChoiceView[] = start === 'vault' ? [row(7, 'vault', 14)] : start === 'mix' ? [row(11, 'mix', 56), row(9, 'vault', 60 * 24 * 9)] : []
+  let kept = start === 'kept'
+  let first = true
+  /** The owner's transaction for `70 / 30` is on chain; its trades are not. */
+  let signed = false
+  const calls: string[] = []
+  const view = (): StrategyView => ({ choice: choices[0] ?? null, keptPools: kept, choices })
+  const base = ops
+
+  const take = (s: StrategyId) => {
+    const c = { ...row((choices[0]?.id ?? 20) + 1, s, 0), approvedAt: new Date().toISOString() }
+    choices = [c, ...choices]
+    return c
+  }
+  /** The engine's part, step by step, tied to the row of the choice. */
+  const run = (c: StrategyChoiceView, after = 0) => {
+    const s = idOf(c)
+    if (mix === s) return
+    const own = (list: OpView[], state: 'running' | 'done') => list.filter((o) => o.choice).map((o) => ({ ...o, updatedAt: new Date().toISOString(), choice: { id: c.id, strategy: c.strategy, [state]: true as const } }))
+    const steps = s === 'vault' ? strategyOps : () => heldOps()
+    setTimeout(() => {
+      if (choices[0]?.id === c.id) ops = [...own(steps('running'), 'running'), ...base]
+    }, after + 1500)
+    setTimeout(() => {
+      if (choices[0]?.id !== c.id) return
+      ops = [...own(steps('done'), 'done'), ...base]
+      mix = s
+    }, after + 9000)
+  }
+
+  const methods: Methods = {
+    strategy: () => {
+      calls.push('strategy')
+      return delay(view())
+    },
+    strategyKeep: () => {
+      calls.push('keep')
+      kept = true
+      return delay(view())
+    },
+    strategyChallenge: (_k, choice) => {
+      calls.push(`challenge:${choice.strategy}`)
+      if (start === 'refused' && first) {
+        first = false
+        return delay(null).then(() => no(409, 'BRIDGE_IN_FLIGHT', 'USDC is on its way between your networks. Choose once it lands.'))
+      }
+      return delay({ challenge: 'Zml4dHVyZS1jaGFsbGVuZ2UtMzItYnl0ZXMtbG9uZy0wMDk', token: 'fixture', rpId: 'localhost', expiresAt: new Date(Date.now() + 300_000).toISOString(), credentialIds: ['Zml4dHVyZQ'] })
+    },
+    strategyChoose: (_k, body) => {
+      calls.push(`choose:${body.strategy}`)
+      const s: StrategyId = body.strategy === 'vault' ? 'vault' : 'mix'
+      if (first && start === 'expired') {
+        first = false
+        return delay(null).then(() => no(409, 'STRATEGY_CHALLENGE_EXPIRED', 'This approval expired. Nothing changed. Approve it again.'))
+      }
+      if (first && start === 'silent') {
+        first = false
+        return delay(null).then(lost)
+      }
+      const c = take(s)
+      run(c)
+      if (first && start === 'unsure') {
+        first = false
+        return delay(null).then(lost)
+      }
+      return delay(view())
+    },
+    strategyMovePrepare: () => {
+      calls.push('move-prepare')
+      const tx: OwnerTxToSign = {
+        safe: FIXTURE_ADDRESS,
+        chainId: 8453,
+        safeTxHash: `0x${'c'.repeat(64)}` as Hex0x,
+        credentialIds: ['Zml4dHVyZQ'],
+        summary: [
+          ...(start === 'paused' ? ['A guardian key has paused Mamoru on this Safe. This approval ends that pause: approve it only if you know why it was paused'] : []),
+          `Change the strategy of your Safe ${FIXTURE_ADDRESS} to 70 / 30: 70% USDC lent in the vaults, 30% bitcoin, held as cbBTC`,
+          'Engine key 0x5a7e000000000000000000000000000000000001 may act for 365 days, within limits sized for deposits up to 5,000.00 USDC (your cap)',
+          'It may buy and sell cbBTC only within 1.00% of the average market price, at most 3,000.00 USDC a day and 15,000.00 USDC in total',
+          'It opens no position in any pool',
+          'It closes your 1 open position',
+          'The approval it replaces is revoked in the same transaction',
+          'Whatever it takes out, buys or sells stays in your Safe, never with anyone else',
+        ],
+        expiresAt: new Date(Date.now() + 600_000).toISOString(),
+        prepareId: `prep_strategy_${calls.length}`,
+        policyId: MIX_POLICY,
+        strategyMove: { policyId: MIX_POLICY, ...(start === 'paused' ? { pauseEnds: true } : {}) } as StrategyMoveInput,
+      }
+      return delay(tx)
+    },
+    strategyMove: () => {
+      calls.push('move')
+      const c = take('mix')
+      setTimeout(() => {
+        signed = true
+        op.state = 'confirmed'
+        op.txHash = `0x${'d'.repeat(64)}` as Hex0x
+        op.updatedAt = new Date().toISOString()
+      }, 4000)
+      const op: OpView = { opId: `own-${c.id}-renew`, kind: 'renew', state: 'submitted', strategyMove: true, choice: { id: c.id, strategy: 'policy', running: true }, updatedAt: new Date().toISOString() }
+      ops = [op, ...base]
+      run(c, 4000)
+      return delay(op)
+    },
+  }
+  return { methods, funding: () => ({ ...strategyFunding(mix), ...(signed ? { approval: strategyFunding('mix').approval! } : {}) }), ops: () => ops, calls }
+}

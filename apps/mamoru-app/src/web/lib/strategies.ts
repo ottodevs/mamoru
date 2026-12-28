@@ -8,6 +8,13 @@ export const STRATEGIES: readonly StrategyId[] = ['vault', 'mix']
 /** What the change costs (swaps and network fees). Without a figure there is nothing to approve (ST-13). */
 export type StrategyCost = { state: 'loading' } | { state: 'ready'; usdc: string } | { state: 'unavailable' }
 
+/**
+ * Whether the owner can approve now: the Worker answered that the account may choose, and what the passkey signs is here,
+ * so its prompt opens inside the gesture. `terms`: what a transaction does, line by line (the first `70 / 30` is one; empty
+ * while it is read). `warning`: the line of it to read before the rest.
+ */
+export type StrategyCheck = { state: 'loading'; terms?: readonly string[] } | { state: 'ready'; terms?: readonly string[]; warning?: string } | { state: 'refused'; message: string }
+
 /** The vault that would lend this account's USDC, as the app names it ("Morpho · Gauntlet USDC Prime"), and its rate of the last 30 days. */
 export type StrategyVault = { label: string; ratePct: number | null }
 
@@ -58,10 +65,11 @@ export const strategiesCopy = {
     now: 'Now',
     after: 'After',
     cost: 'Swaps and fees',
-    costOf: (usdc: string) => `≈ ${usdc} USDC`,
+    costOf: (usdc: string) => (usdc === '0' ? 'None' : `≈ ${usdc} USDC`),
     costLoading: 'Checking…',
     costUnavailable: 'Not available',
-    costRetry: 'Try again',
+    retry: 'Try again',
+    terms: 'What you approve',
     later: ['Change later', 'In Positions'],
     pools: 'Your pools close for good.',
     risk: {
@@ -75,8 +83,16 @@ export const strategiesCopy = {
     approving: 'Waiting for passkey',
     back: 'Back',
     failed: 'That did not go through. Nothing has moved. Try again.',
+    expired: 'That approval expired. Nothing has moved. Approve it again.',
   },
-  done: { title: 'Done.', line: 'Mamoru takes it from here.', go: 'Back to Portfolio' },
+  /** Positions (ST-14): what is in force, and the way to change it. */
+  row: { label: 'Strategy', pools: 'Your pools', moving: 'Mamoru is making the change', signing: 'Waiting for your approval to confirm', change: 'Change' },
+  /** On the choice, for the one the account already runs. */
+  current: 'Your strategy now',
+  /** After an answer that did not say, or one that says it is too late (ST-03). */
+  unsure: 'Mamoru did not answer, so your choice may have gone through. Look in Positions before you approve again.',
+  unsaved: 'Your approval went through, but your choice is not saved yet. Look in Positions in a minute.',
+  done: { title: 'Done.', line: 'Mamoru takes it from here.', go: { portfolio: 'Back to Portfolio', positions: 'Back to Positions' } },
 }
 
 /** What the owner gives up and risks, once, right above the approval. */

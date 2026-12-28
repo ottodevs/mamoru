@@ -1,4 +1,4 @@
-import type { Hex0x, OwnerSignature, OwnerTxToSign } from '@mamoru/domain'
+import type { Hex0x, OwnerSignature, OwnerTxToSign, SignInRequest } from '@mamoru/domain'
 import { base64url, PasskeyError } from './passkey.ts'
 
 const STORE_PREFIX = 'mamoru.owner.credentialId.'
@@ -126,30 +126,32 @@ export function isPasskeyCancel(e: unknown): boolean {
  * browser has for this site. The WebAuthn challenge is the raw bytes of safeTxHash. Every field returns as base64url.
  * When the prepare named who can approve, the answer names the credential that did (RC-02).
  */
-export function signOwnerTx(tx: OwnerTxToSign, credentialIds: readonly string[]): Promise<OwnerSignature> {
-  return inPrompt(() => assertOwnerTx(tx, credentialIds))
+export async function signOwnerTx(tx: OwnerTxToSign, credentialIds: readonly string[], signal?: AbortSignal): Promise<OwnerSignature> {
+  const { credentialId, ...a } = await assertPasskey(hexToBytes(tx.safeTxHash) as BufferSource, credentialIds, { timeout: 60_000, ...(signal ? { signal } : {}) })
+  return { prepareId: tx.prepareId, ...(tx.credentialIds?.length ? { credentialId } : {}), ...a }
 }
 
-async function assertOwnerTx(tx: OwnerTxToSign, credentialIds: readonly string[]): Promise<OwnerSignature> {
-  if (typeof PublicKeyCredential === 'undefined' || !navigator.credentials) {
-    throw new PasskeyError('This browser does not support passkeys. Open Mamoru in the browser that holds your owner passkey.')
-  }
-  const assertion = (await navigator.credentials.get({
-    publicKey: {
-      challenge: hexToBytes(tx.safeTxHash) as BufferSource,
-      allowCredentials: credentialIds.map((id) => ({ type: 'public-key' as const, id: base64urlDecode(id) as BufferSource })),
-      userVerification: 'required',
-      rpId: location.hostname,
-      timeout: 60_000,
-    },
-  })) as PublicKeyCredential | null
-  if (!assertion) throw new PasskeyError('No passkey signature was returned. Try again.')
-  const r = assertion.response as AuthenticatorAssertionResponse
-  return {
-    prepareId: tx.prepareId,
-    ...(tx.credentialIds?.length ? { credentialId: assertion.id } : {}),
-    authenticatorData: base64url(r.authenticatorData),
-    clientDataJSON: base64url(r.clientDataJSON),
-    signature: base64url(r.signature),
-  }
+/**
+ * One passkey assertion over `challenge` by one of `credentialIds`, everything as base64url. `signal` closes the prompt.
+ * otto/mamoru#617: a choice of strategy is approved with it; nothing is signed for the chain.
+ */
+export function assertPasskey(challenge: BufferSource, credentialIds: readonly string[], opts: { timeout: number; signal?: AbortSignal }): Promise<Omit<SignInRequest, 'token'>> {
+  return inPrompt(async () => {
+    if (typeof PublicKeyCredential === 'undefined' || !navigator.credentials) {
+      throw new PasskeyError('This browser does not support passkeys. Open Mamoru in the browser that holds your owner passkey.')
+    }
+    const assertion = (await navigator.credentials.get({
+      publicKey: {
+        challenge,
+        allowCredentials: credentialIds.map((id) => ({ type: 'public-key' as const, id: base64urlDecode(id) as BufferSource })),
+        userVerification: 'required',
+        rpId: location.hostname,
+        timeout: opts.timeout,
+      },
+      ...(opts.signal ? { signal: opts.signal } : {}),
+    })) as PublicKeyCredential | null
+    if (!assertion) throw new PasskeyError('No passkey signature was returned. Try again.')
+    const r = assertion.response as AuthenticatorAssertionResponse
+    return { credentialId: assertion.id, authenticatorData: base64url(r.authenticatorData), clientDataJSON: base64url(r.clientDataJSON), signature: base64url(r.signature) }
+  })
 }
