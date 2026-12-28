@@ -83,6 +83,7 @@ export function HoldButton({ label, more, letGo, short, busy, disabled = false, 
       data-testid={testid}
       onKeyDown={(e) => {
         // A key kept down clicks again and again: only its first press is one.
+        if (e.key !== 'Enter' && e.key !== ' ') return
         if (e.repeat) e.preventDefault()
         else began.current = { of }
       }}

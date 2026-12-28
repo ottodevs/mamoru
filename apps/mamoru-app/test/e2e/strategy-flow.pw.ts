@@ -135,7 +135,6 @@ test('the first 70 / 30 shows what the transaction does, and ends a pause only a
   // Also once the account runs its policy.
   await expect(row(page)).toContainText('Mamoru is making the change', { timeout: 20_000 })
   expect(await calls(page)).toEqual(all)
-  await expect(row(page)).toContainText(/Waiting for your approval to confirm|Mamoru is making the change/)
 })
 
 test('a closed passkey prompt changes nothing, and the review is ready for another try', async ({ page }) => {
@@ -265,6 +264,7 @@ test('closed while it is sent, and not opened again: the page says how it ended'
   await page.keyboard.press('Escape')
   await expect(page.getByText('Done. Mamoru takes it from here.')).toBeVisible()
   await expect(row(page)).toContainText('100% vault')
+  expect((await calls(page)).filter((c) => c.startsWith('ch'))).toEqual(['challenge:vault', 'choose:vault'])
 })
 
 test('a transaction renewed under a hold lets go of it: only the one on screen is signed', async ({ page }) => {

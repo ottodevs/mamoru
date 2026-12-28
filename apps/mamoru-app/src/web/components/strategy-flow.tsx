@@ -44,8 +44,9 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, from, onClose }
       const back = opener instanceof HTMLElement && opener.isConnected && opener !== document.body ? opener : title
       if (back === title) title?.setAttribute('tabindex', '-1')
       back?.focus({ preventScroll: true })
+      if (pendingApproval.get(accountKey)?.state === 'done') pendingApproval.set(accountKey, null)
     },
-    [opener],
+    [opener, accountKey],
   )
   const move = review !== null && needsMove(review, f)
   /** What is under the passkey now. The review shows this one until it ends, whatever else arrives. */
