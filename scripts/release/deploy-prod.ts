@@ -15,7 +15,7 @@ import { runCheck } from './lib/check.ts'
 import { nextTag, parseProdArgs, prodTarget, REFUSED_BEFORE_DEPLOY, soakVerdict, unreadableProdRecord } from './lib/gate.ts'
 import { withSnapshot } from './lib/snapshot.ts'
 import { currentVersionId, deploy, describeFailure, rollback as rollbackTo, rollbackCommand } from './lib/wrangler.ts'
-import { smokeTest, printSmoke } from './lib/smoke.ts'
+import { smokeTest, printSmoke, shellAsset } from './lib/smoke.ts'
 import { appendReleaseLog, readReleaseLog } from './lib/release-log.ts'
 import { prodHotfixes } from './lib/train.ts'
 
@@ -83,16 +83,18 @@ if (main! !== sha) console.log(`note: origin/main is ahead at ${main!.slice(0, 7
 let output: string
 let versionId: string | null
 let before: string | null
+let asset: string | null
 let deployStarted = false
 try {
-  ;({ output, versionId, before } = await withSnapshot(root, sha, async (dir) => {
+  ;({ output, versionId, before, asset } = await withSnapshot(root, sha, async (dir) => {
     const appDir = `${dir}/apps/mamoru-app`
     await runCheck(dir)
     // Read inside the snapshot: fails closed (throws, aborts before deploying) on any read error.
     const before = await currentVersionId(appDir, '')
+    const asset = shellAsset(await Bun.file(`${appDir}/dist/index.html`).text())
     deployStarted = true
     const result = await deploy(appDir, '')
-    return { ...result, before }
+    return { ...result, before, asset }
   }))
 } catch (err) {
   console.error('deploy:prod failed before or during `wrangler deploy`. Check `bunx wrangler deployments list --env ""` to see whether a new version went live.')
@@ -110,7 +112,7 @@ console.log(`deployed version: ${after}`)
 let smokeOk = false
 try {
   console.log('-> smoke test https://app.mamoru.lol')
-  const smoke = await smokeTest('https://app.mamoru.lol')
+  const smoke = await smokeTest('https://app.mamoru.lol', { expectAsset: asset })
   printSmoke(smoke)
   smokeOk = smoke.ok
 } catch (err) {

@@ -13,7 +13,7 @@ import { withSnapshot } from './lib/snapshot.ts'
 import { fetchRefs, isAncestor, revParse } from './lib/git.ts'
 import { appendReleaseLog } from './lib/release-log.ts'
 import { currentVersionId, deploy, describeFailure, rollbackCommand } from './lib/wrangler.ts'
-import { smokeTest, printSmoke } from './lib/smoke.ts'
+import { smokeTest, printSmoke, shellAsset } from './lib/smoke.ts'
 
 const root = new URL('../../', import.meta.url).pathname
 const stableAppDir = `${root}apps/mamoru-app`
@@ -58,15 +58,17 @@ console.log(`deploying origin/beta at ${sha.slice(0, 7)} from a clean snapshot`)
 let output: string
 let versionId: string | null
 let before: string | null
+let asset: string | null
 try {
-  ;({ output, versionId, before } = await withSnapshot(root, sha, async (dir) => {
+  ;({ output, versionId, before, asset } = await withSnapshot(root, sha, async (dir) => {
   const appDir = `${dir}/apps/mamoru-app`
   await runTypecheckAndTest(dir)
   await buildApp(appDir, { VITE_BETA: '1' })
   // Read inside the snapshot: fails closed (throws, aborts before deploying) on any read error.
   const before = await currentVersionId(appDir, 'beta')
+  const asset = shellAsset(await Bun.file(`${appDir}/dist/index.html`).text())
   const result = await deploy(appDir, 'beta')
-  return { ...result, before }
+  return { ...result, before, asset }
   }))
 } catch (err) {
   console.error('deploy:beta failed before or during `wrangler deploy`. Check `bunx wrangler deployments list --env beta` to see whether a new version went live.')
@@ -81,7 +83,7 @@ console.log(`deployed version: ${after}`)
 let smokeOk = false
 try {
   console.log('-> smoke test https://beta.mamoru.lol')
-  const smoke = await smokeTest('https://beta.mamoru.lol', { expectBetaBadge: true })
+  const smoke = await smokeTest('https://beta.mamoru.lol', { expectBetaBadge: true, expectAsset: asset })
   printSmoke(smoke)
   smokeOk = smoke.ok
 } catch (err) {

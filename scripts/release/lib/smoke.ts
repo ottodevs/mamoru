@@ -8,26 +8,39 @@ type Page = { status: number; headers: { get(name: string): string | null }; tex
 type Get = (url: string) => Promise<Page>
 const httpGet: Get = (url) => fetch(url, { redirect: 'follow' })
 
-type SmokeOptions = { expectBetaBadge?: boolean; get?: Get; waitsMs?: number[] }
+/** `expectAsset`: the script the shell just built names (`shellAsset`), so the version before it never counts as a pass. */
+type SmokeOptions = { expectBetaBadge?: boolean; expectAsset?: string | null; get?: Get; waitsMs?: number[] }
 
-/** Seconds after a deploy some edges still serve the version before it: the shell of one version and the assets of the
- * other, which reads as a broken deploy (beta, 28 Dec) and in production rolls a good one back. */
-const WAITS_MS = [5_000, 10_000, 15_000]
+/** The first built script an index.html names. */
+export const shellAsset = (html: string): string | null => html.match(/\/assets\/[^"']+?\.js/)?.[0] ?? null
 
-/** The smoke checks, all of them again after a wait when one fails or a request does not get through. A deploy that is
- * really broken fails every time, 30 s later than before. */
+/** For some seconds after a deploy an edge can still serve the version before it: the shell of one version and the assets
+ * of the other, which reads as a broken deploy (beta, 28 Dec) and in production rolls a good one back. */
+const WAITS_MS = [5_000, 10_000, 15_000, 15_000]
+
+/**
+ * The smoke checks. When one fails, or a request does not get through, all of them run again after a wait, and then two
+ * clean rounds in a row are needed: a fault that shows on some requests only is not a pass for one good answer. A deploy
+ * that is really broken fails about 45 s later than its first round.
+ */
 export async function smokeTest(baseUrl: string, opts: SmokeOptions = {}): Promise<SmokeResult> {
   const waits = opts.waitsMs ?? WAITS_MS
+  let clean = 0
   for (let i = 0; ; i++) {
     const last = i >= waits.length
+    let seen: string
     try {
       const r = await smokeOnce(baseUrl, opts)
-      if (r.ok || last) return r
-      console.log(`smoke test: ${r.checks.filter((c) => !c.ok).map((c) => `${c.name} (${c.detail})`).join('; ')}. Again in ${waits[i]! / 1000} s`)
+      clean = r.ok ? clean + 1 : 0
+      if (r.ok && (i === 0 || clean >= 2)) return r
+      if (last) return r.ok ? { ok: false, checks: [...r.checks, { name: 'two clean rounds in a row after a failed one', ok: false, detail: 'only the last round was clean' }] } : r
+      seen = r.ok ? 'clean, one more round to confirm it' : r.checks.filter((c) => !c.ok).map((c) => `${c.name} (${c.detail})`).join('; ')
     } catch (e) {
       if (last) throw e
-      console.log(`smoke test: ${e instanceof Error ? e.message : e}. Again in ${waits[i]! / 1000} s`)
+      clean = 0
+      seen = e instanceof Error ? e.message : String(e)
     }
+    console.log(`  smoke round ${i + 1}: ${seen}. Again in ${waits[i]! / 1000} s`)
     await new Promise((resolve) => setTimeout(resolve, waits[i]))
   }
 }
@@ -41,8 +54,9 @@ async function smokeOnce(baseUrl: string, opts: SmokeOptions): Promise<SmokeResu
   const html = await home.text()
   checks.push({ name: 'GET / is 200', ok: home.status === 200, detail: String(home.status) })
 
-  const assetPath = html.match(/\/assets\/[^"']+?\.js/)?.[0]
+  const assetPath = shellAsset(html)
   checks.push({ name: 'index.html references a built JS asset', ok: !!assetPath, detail: assetPath ?? 'none found in HTML' })
+  if (opts.expectAsset) checks.push({ name: 'index.html is the one just built', ok: assetPath === opts.expectAsset, detail: `expected ${opts.expectAsset}` })
   if (assetPath) {
     const asset = await get(`${base}${assetPath}`)
     // The SPA fallback answers a missing asset with 200 and the HTML shell: the content type tells them apart.

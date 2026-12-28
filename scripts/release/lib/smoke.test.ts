@@ -2,7 +2,7 @@
 import { describe, expect, it } from 'bun:test'
 import { smokeTest as smokeTestWithWaits } from './smoke.ts'
 
-const smokeTest: typeof smokeTestWithWaits = (url, opts) => smokeTestWithWaits(url, { waitsMs: [0, 0], ...opts })
+const smokeTest: typeof smokeTestWithWaits = (url, opts) => smokeTestWithWaits(url, { ...opts, waitsMs: opts?.waitsMs ?? [0, 0, 0] })
 
 const html = '<html><script src="/assets/index-abc.js"></script></html>'
 const res = (body: string, type: string) => new Response(body, { status: 200, headers: { 'content-type': type } })
@@ -48,22 +48,42 @@ describe('smokeTest', () => {
     expect(r.ok).toBe(true)
     expect(seen.filter((u) => u.includes('/assets/') && !u.endsWith('index-abc.js'))).toEqual(['https://x/assets/root-xyz.js'])
   })
-  it('asks again when an edge still serves the shell of the version before, or a request does not get through', async () => {
-    // Each round starts with the shell: the old one names an asset the new version does not have.
-    let round = 0
+  // One entry per round: what the site answers in it, the last one for good.
+  type Round = 'new' | 'old' | 'mixed' | 'down'
+  function rounds(...list: Round[]) {
+    let n = 0
+    const page = (name: string) => html.replace('abc', name)
     const get = async (url: string) => {
-      if (url.endsWith('/') && ++round === 1) throw new Error('fetch failed')
-      if (url.endsWith('/')) return res(round === 2 ? html.replace('abc', 'old') : html, 'text/html')
-      return url.endsWith('/assets/index-abc.js') ? res('1', 'text/javascript') : url.endsWith('/api/config') ? res('{}', 'application/json') : res(html, 'text/html')
+      if (url.endsWith('/')) n++
+      const r = list[Math.min(n, list.length) - 1]!
+      if (r === 'down') throw new Error('fetch failed')
+      if (url.endsWith('/')) return res(page(r === 'new' ? 'abc' : 'old'), 'text/html')
+      if (url.endsWith('/api/config')) return res('{}', 'application/json')
+      const served = r === 'old' ? '/assets/index-old.js' : '/assets/index-abc.js'
+      return url.endsWith(served) ? res('1', 'text/javascript') : res(html, 'text/html')
     }
-    expect((await smokeTest('https://x', { get })).ok).toBe(true)
-    expect(round).toBe(3)
+    return { get, asked: () => n }
+  }
+  const expectAsset = '/assets/index-abc.js'
+  it('a deploy still reaching the edges is asked again until two rounds in a row are clean', async () => {
+    const s = rounds('down', 'mixed', 'new', 'new')
+    expect((await smokeTest('https://x', { get: s.get, expectAsset })).ok).toBe(true)
+    expect(s.asked()).toBe(4)
+    const once = rounds('new')
+    expect((await smokeTest('https://x', { get: once.get, expectAsset })).ok).toBe(true)
+    expect(once.asked()).toBe(1)
   })
-  it('gives up after its waits, with the last result or the last error', async () => {
-    let asked = 0
-    const down = async () => { asked++; throw new Error('fetch failed') }
-    await expect(smokeTest('https://x', { get: down })).rejects.toThrow('fetch failed')
-    expect(asked).toBe(3)
+  it('the version before, served whole, never counts as a pass', async () => {
+    const r = await smokeTest('https://x', { get: rounds('old').get, expectAsset })
+    expect(r.checks.filter((c) => !c.ok).map((c) => c.name)).toEqual(['index.html is the one just built'])
+  })
+  it('a fault on some requests is not a pass for one clean round', async () => {
+    expect((await smokeTest('https://x', { get: rounds('mixed', 'new', 'mixed', 'new').get, expectAsset })).ok).toBe(false)
+  })
+  it('gives up after its waits, with the last error', async () => {
+    const s = rounds('down')
+    await expect(smokeTest('https://x', { get: s.get })).rejects.toThrow('fetch failed')
+    expect(s.asked()).toBe(4)
   })
   it('fails when the config route is the HTML fallback', async () => {
     const r = await smokeTest('https://x', { get: site(res('console.log(1)', 'text/javascript'), res(html, 'text/html')) })
