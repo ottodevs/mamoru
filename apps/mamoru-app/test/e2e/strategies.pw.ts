@@ -72,12 +72,20 @@ test('by keyboard: arrows pick, Enter goes on, Escape leaves', async ({ page, is
 
 test('a refused approval stays on the review and can be tried again; a cost that failed is asked for again', async ({ page }) => {
   await open(page, '?scene=review&pick=vault&refuse')
-  await hold(page)
+  // By keyboard here: the button keeps its place while it asks, and after a refusal.
+  await button(page).focus()
+  await page.keyboard.press('Enter')
+  await expect(button(page)).toHaveText('Waiting for passkey')
+  await expect(button(page)).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(page.getByTestId('strategies-bench')).toHaveAttribute('data-approvals', '1')
   await expect(page.getByRole('alert')).toHaveText('That did not go through. Nothing has moved. Try again.')
-  await expect(page.getByTestId('strategies-approve')).toBeEnabled()
+  await expect(button(page)).toBeEnabled()
+  await expect(button(page)).toBeFocused()
   await open(page, '?scene=review&pick=vault&cost=unavailable')
   await expect(page.getByTestId('strategies-approve')).toBeDisabled()
   await page.getByRole('button', { name: 'Try again' }).click()
+  await expect(page.locator('.sg-rows dd[role=status]')).toBeFocused()
   await expect(page.getByTestId('strategies-approve')).toBeEnabled()
 })
 
@@ -227,6 +235,24 @@ test('reduced motion: every scene, and nothing moves', async ({ page }) => {
   await page.getByRole('button', { name: 'Close', exact: true }).click()
   await expect(stage(page)).toHaveCount(0)
 })
+
+for (const [width, height] of [[320, 568], [390, 664], [701, 900], [1280, 648]] as const) {
+  test(`${width}x${height}: a vault with a long name fits its sheet, and the actions stay under it`, async ({ page }) => {
+    await page.setViewportSize({ width, height })
+    for (const pick of ['vault', 'mix']) {
+      for (const query of ['', '&unread']) {
+        await open(page, `?scene=choose&pick=${pick}&vault=${encodeURIComponent('Somewhere Finance · Steakhouse High Yield Instant USDC Reserve')}${query}`)
+        await page.waitForTimeout(900)
+        const box = (q: string) => page.locator(q).evaluate((el) => el.getBoundingClientRect().toJSON() as DOMRect)
+        const [sheet, inner, foot, soon] = [await box('.sg-card[data-on] .sg-sheet'), await box(`[data-sheet="${pick}"]`), await box('.sg-foot'), await box('.sg-soon')]
+        expect(inner.bottom, `${pick}${query}`).toBeLessThanOrEqual(sheet.bottom)
+        expect(sheet.bottom - inner.bottom).toBeLessThan(16)
+        expect(sheet.bottom).toBeLessThanOrEqual(foot.top)
+        expect(soon.bottom).toBeLessThanOrEqual(width < 1000 ? foot.top : Infinity)
+      }
+    }
+  })
+}
 
 for (const [width, height] of [[320, 568], [360, 640], [380, 620], [390, 553], [390, 664], [390, 844], [701, 900], [768, 1024], [1024, 768], [1280, 648], [1440, 900]] as const) {
   test(`${width}x${height}: nothing is cut and the way on is in reach`, async ({ page }) => {

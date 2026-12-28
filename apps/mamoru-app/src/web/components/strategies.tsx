@@ -98,6 +98,22 @@ function Sheet({ of, vault }: { of: StrategyId; vault: StrategyVault }) {
   )
 }
 
+/** A sheet opens to the height of its own words, whatever the vault is called and however they wrap (`--fit-*`). */
+function useSheetFit(ref: { readonly current: HTMLElement | null }, scene: StrategyScene): void {
+  useLayoutEffect(() => {
+    const el = ref.current
+    const sheets = el && scene === 'choose' ? [...el.querySelectorAll<HTMLElement>('[data-sheet]')] : []
+    if (!el || !sheets.length) return
+    const fit = () => {
+      for (const s of sheets) el.style.setProperty(`--fit-${s.dataset.sheet}`, `${s.offsetHeight}px`)
+    }
+    fit()
+    const seen = new ResizeObserver(fit)
+    for (const s of sheets) seen.observe(s)
+    return () => seen.disconnect()
+  }, [ref, scene])
+}
+
 /** The light follows the mouse: the stones lean a little and their shadows fall away from it. Not on touch. */
 function useLight(ref: { readonly current: HTMLElement | null }): void {
   useEffect(() => {
@@ -165,6 +181,8 @@ function Stage({ dialog, onClose, onKeep, now, vault, cost, onRetryCost, onAppro
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const title = useRef<HTMLHeadingElement>(null)
+  const stage = useRef<HTMLDivElement>(null)
+  const costLine = useRef<HTMLElement>(null)
   /** The approval in flight. A ref, not state: a second tap reads it before the first has rendered. */
   const request = useRef<AbortController | null>(null)
   // The caller's newest onClose, so its renders never start the fade out again.
@@ -173,6 +191,7 @@ function Stage({ dialog, onClose, onKeep, now, vault, cost, onRetryCost, onAppro
   const titleId = useId()
   const sheetId = useId()
   useLight(dialog)
+  useSheetFit(stage, scene)
 
   const go = (to: StrategyScene) => {
     setLeaving(reducedMotion() ? null : scene)
@@ -225,7 +244,9 @@ function Stage({ dialog, onClose, onKeep, now, vault, cost, onRetryCost, onAppro
     request.current = mine
     setBusy(true)
     setError(null)
-    const r = await onApprove(pick, mine.signal).catch(() => ({ ok: false as const, message: copy.review.failed }))
+    // Called at once, inside the gesture; an async function also turns a throw into a refusal.
+    const ask = async () => onApprove(pick, mine.signal)
+    const r = await ask().catch(() => ({ ok: false as const, message: copy.review.failed }))
     if (mine.signal.aborted) return
     request.current = null
     setBusy(false)
@@ -269,7 +290,7 @@ function Stage({ dialog, onClose, onKeep, now, vault, cost, onRetryCost, onAppro
                 <span className="sg-name">{copy.of[s].name}</span> <span className="sg-line">{copy.of[s].line}</span>
               </label>
               <div className="sg-sheet" id={pick === s && current ? sheetId : undefined} aria-hidden={pick !== s}>
-                <div>
+                <div data-sheet={s}>
                   <Sheet of={s} vault={vault} />
                 </div>
               </div>
@@ -311,12 +332,20 @@ function Stage({ dialog, onClose, onKeep, now, vault, cost, onRetryCost, onAppro
                 </dd>
               </div>
             ))}
-            <div className="sg-in d3" role="status">
+            <div className="sg-in d3">
               <dt>{copy.review.cost}</dt>
-              <dd>
+              <dd role="status" ref={current ? costLine : undefined} tabIndex={-1}>
                 {cost.state === 'ready' ? copy.review.costOf(cost.usdc) : cost.state === 'loading' ? copy.review.costLoading : copy.review.costUnavailable}
                 {cost.state === 'unavailable' ? (
-                  <button type="button" className="sg-link" onClick={onRetryCost}>
+                  <button
+                    type="button"
+                    className="sg-link"
+                    onClick={() => {
+                      // The button goes while the cost is read again: the focus stays on the line that will say it.
+                      costLine.current?.focus()
+                      onRetryCost()
+                    }}
+                  >
                     {copy.review.costRetry}
                   </button>
                 ) : null}
@@ -355,7 +384,7 @@ function Stage({ dialog, onClose, onKeep, now, vault, cost, onRetryCost, onAppro
   }
 
   return (
-    <div className="sg-stage" data-scene={scene} data-pick={pick ?? 'none'} data-closing={closing || undefined} inert={closing}>
+    <div ref={stage} className="sg-stage" data-scene={scene} data-pick={pick ?? 'none'} data-closing={closing || undefined} inert={closing}>
       <button type="button" className="sg-close" onClick={leave} aria-label={copy.close}>
         <svg width="16" height="16" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" aria-hidden="true">
           <path d="M2 2l10 10M12 2L2 12" />

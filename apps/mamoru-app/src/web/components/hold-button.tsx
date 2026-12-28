@@ -55,7 +55,9 @@ export function HoldButton({ label, more, letGo, short, busy, disabled = false, 
       type="button"
       className="sign-btn sg-hold"
       data-hold={state}
-      disabled={off}
+      disabled={disabled}
+      // Not `disabled` while it works: a keyboard would lose its place, and a refusal gives the button back.
+      aria-disabled={busy !== null || undefined}
       data-testid={testid}
       onPointerDown={(e) => {
         pressed.current = virtual(e)
@@ -78,7 +80,7 @@ export function HoldButton({ label, more, letGo, short, busy, disabled = false, 
       onPointerCancel={drop}
       onContextMenu={(e) => e.preventDefault()}
       // A click from a finger or a mouse was already answered when it was let go.
-      onClick={(e) => (e.detail === 0 || reducedMotion() || pressed.current ? onApprove() : undefined)}
+      onClick={(e) => (!off && (e.detail === 0 || reducedMotion() || pressed.current) ? onApprove() : undefined)}
     >
       <i aria-hidden="true" />
       <span>

@@ -47,6 +47,7 @@ export const strategiesCopy = {
     chain: 'Base',
     rate: 'Rate, 30 days',
     rateOf: rate,
+    /** True of every vault a strategy uses (@mamoru/policy). One short of cash can make a withdrawal wait: the review says what it risks. */
     lock: ['Lock-up', 'None'],
     lent: (v: StrategyVault) => ['70%', v.label.split(' · ').at(-1), v.ratePct === null ? null : rate(v.ratePct)].filter(Boolean).join(' · '),
     held: '30% · cbBTC, held',

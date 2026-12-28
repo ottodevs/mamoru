@@ -5,12 +5,12 @@ import { STRATEGIES, strategiesCopy, type Mix, type StrategyCost, type StrategyI
 // otto/mamoru#617: the strategies stage with fixture data, in the component catalogue and, with VITE_FIXTURES=1, alone at
 // /dev/strategies. There, ?scene=choose&pick=mix opens it on one scene (strategies.pw.ts uses it). Nothing is signed or sent.
 
-/** An account on v8 (50 / 25 / 25), and a vault with made-up figures. */
+/** An account with half in the vault and half in two pools, and a vault with a made-up rate. */
 export const strategyNow: Mix = { vault: 5000, pools: 5000, bitcoin: 0, idle: 0 }
 export const strategyVault: StrategyVault = { label: 'Morpho · Gauntlet USDC Prime', ratePct: 4.61 }
 
 const COSTS: Record<StrategyCost['state'], StrategyCost> = { ready: { state: 'ready', usdc: '1.84' }, loading: { state: 'loading' }, unavailable: { state: 'unavailable' } }
-type Bench = { scene: StrategyScene; pick?: StrategyId; cost: StrategyCost['state']; refuse?: boolean }
+type Bench = { scene: StrategyScene; pick?: StrategyId; cost: StrategyCost['state']; refuse?: boolean; vault?: StrategyVault }
 
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
@@ -45,7 +45,7 @@ export function StrategiesBench({ start = null }: { start?: Bench | null }) {
         onClose={() => setBench(null)}
         onKeep={() => undefined}
         now={strategyNow}
-        vault={strategyVault}
+        vault={bench?.vault ?? strategyVault}
         cost={COSTS[cost]}
         onRetryCost={() => {
           setCost('loading')
@@ -67,7 +67,7 @@ function fromAddress(): Bench | null {
   const q = new URLSearchParams(typeof location === 'undefined' ? '' : location.search)
   const scene = q.get('scene') as StrategyScene | null
   if (!scene) return null
-  return { scene, pick: (q.get('pick') as StrategyId | null) ?? undefined, cost: (q.get('cost') as StrategyCost['state'] | null) ?? 'ready', refuse: q.has('refuse') }
+  return { scene, pick: (q.get('pick') as StrategyId | null) ?? undefined, cost: (q.get('cost') as StrategyCost['state'] | null) ?? 'ready', refuse: q.has('refuse'), ...(q.has('vault') ? { vault: { label: q.get('vault')!, ratePct: q.has('unread') ? null : strategyVault.ratePct } } : {}) }
 }
 
 export function StrategiesDevPage() {

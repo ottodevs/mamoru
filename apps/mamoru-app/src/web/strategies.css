@@ -91,7 +91,7 @@
   outline: 2px solid var(--color-emerald);
   outline-offset: 3px;
 }
-.sg h2:focus {
+.sg :is(h2, dd):focus {
   outline: none;
 }
 
@@ -330,10 +330,10 @@
   margin: 0;
   transition: background-color 0.2s, color 0.2s, border-color 0.2s, transform 0.16s var(--settle);
 }
-.sg .sign-btn:not(:disabled):active {
+.sg .sign-btn:not(:disabled, [aria-disabled]):active {
   transform: scale(0.975);
 }
-.sg .sign-btn:disabled {
+.sg .sign-btn:is(:disabled, [aria-disabled]) {
   opacity: 1;
   background: transparent;
   color: var(--color-muted);
@@ -756,9 +756,9 @@
   /* Where the stones stand in a card, the whole label, and the sheet under it. */
   --feet: 188px;
   --ch: 268px;
-  --sheet-vault: 100px;
-  --sheet-mix: 122px;
-  --ft: calc(var(--ct) + 412px);
+  --sheet-vault: calc(var(--fit-vault, 86px) + 6px);
+  --sheet-mix: calc(var(--fit-mix, 106px) + 6px);
+  --ft: calc(var(--ct) + var(--ch) + max(122px, var(--sheet-vault), var(--sheet-mix)) + 22px);
   --rw: 184px;
   --rt: calc(58px + var(--o));
   --rows: 34px;
@@ -843,8 +843,8 @@
     --c1: calc(var(--cw) / -2 - 12px);
     --c2: calc(var(--cw) / 2 + 12px);
     --c3: 36px;
-    --ry: calc(var(--ct) + 428px);
-    --ft: calc(var(--ct) + 476px);
+    --ry: calc(var(--ct) + var(--ch) + max(122px, var(--sheet-vault), var(--sheet-mix)) + 38px);
+    --ft: calc(var(--ry) + 48px);
   }
   .sg h2 {
     font-size: 46px;
@@ -896,8 +896,8 @@
     --mid: calc(var(--w) / -2 + 46px);
     --ct2: calc(var(--ct) + var(--ch) + 6px + var(--o) * 0.3);
     --feet: 0px;
-    --sheet-vault: 110px;
-    --sheet-mix: 126px;
+    --sheet-vault: calc(var(--fit-vault, 108px) + 4px);
+    --sheet-mix: calc(var(--fit-mix, 112px) + 12px);
     --rw: 92px;
     --opened: 0px;
     --ry: calc(var(--ct2) + var(--ch) + 24px);
@@ -912,7 +912,8 @@
     --opened: var(--sheet-mix);
   }
   /* The sheet of the first strategy opens over the second, which moves down with its stones. */
-  [data-scene="choose"][data-pick="vault"] :is([data-card="mix"], [data-stone^="mix"]) {
+  [data-pick="vault"] [data-card="mix"],
+  [data-scene="choose"][data-pick="vault"] [data-stone^="mix"] {
     --push: var(--opened);
   }
   .sg-close {
@@ -1150,8 +1151,6 @@
   .sg-stage {
     --col: 100px;
     --mid: calc(var(--w) / -2 + 42px);
-    --sheet-vault: 94px;
-    --sheet-mix: 130px;
   }
   .sg-sheet > div {
     padding: 11px 0 0;
@@ -1250,5 +1249,13 @@
 @media (forced-colors: active) {
   .sg-card[data-on] label {
     outline: 3px solid Highlight;
+  }
+  .sg-hold > i {
+    forced-color-adjust: none;
+    background: Highlight;
+  }
+  .sg-hold:is([data-hold="holding"], [data-hold="full"]) > span {
+    forced-color-adjust: none;
+    color: HighlightText;
   }
 }
