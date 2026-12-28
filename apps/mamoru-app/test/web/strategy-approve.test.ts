@@ -128,7 +128,7 @@ describe('the transaction to sign', () => {
     expect(copy.review.pauseEnds).toBe(PAUSE_ENDS_LINE)
   })
   test('is not one when what it built, what it does or what it ends is not said', async () => {
-    for (const tx of [{ strategyMove: undefined }, { summary: [] }, { summary: [' '] }, { summary: [PAUSE_ENDS_LINE], strategyMove: { policyId: MIX_POLICY, pauseEnds: true } }, { strategyMove: { policyId: MIX_POLICY, pauseEnds: true } }, { summary: [PAUSE_ENDS_LINE] }]) await expect(asks(tx)).rejects.toThrow(copy.review.failed)
+    for (const tx of [{ strategyMove: undefined }, { summary: [] }, { summary: [' '] }, { summary: [`${PAUSE_ENDS_LINE} `] }, { summary: [` ${PAUSE_ENDS_LINE}`], strategyMove: { policyId: MIX_POLICY, pauseEnds: true } }, { summary: [PAUSE_ENDS_LINE], strategyMove: { policyId: MIX_POLICY, pauseEnds: true } }, { strategyMove: { policyId: MIX_POLICY, pauseEnds: true } }, { summary: [PAUSE_ENDS_LINE] }]) await expect(asks(tx)).rejects.toThrow(copy.review.failed)
   })
 })
 

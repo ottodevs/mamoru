@@ -45,7 +45,7 @@ export function strategyNow(view: StrategyView | undefined, f: FundingView, ops:
   const steps = ops.filter((o) => o.choice?.id === choice.id)
   // The engine starts on its next review: until its first step, a new choice with something to move is on its way too.
   const mix = mixNow(f)
-  const due = !steps.length && now - Date.parse(choice.approvedAt) < FIRST_STEP_MS && (f.positions.some((p) => leaves(p, DUST_USDC)) || (strategy === 'vault' ? mix.bitcoin > 0 : mix.bitcoin === 0))
+  const due = !steps.length && now - Date.parse(choice.approvedAt) < FIRST_STEP_MS && (f.positions.some((p) => leaves(p, feeOf(ops).floor)) || (strategy === 'vault' ? mix.bitcoin > 0 : mix.bitcoin === 0))
   return { strategy, state: due || steps.some((o) => o.choice!.running) ? 'moving' : 'set' }
 }
 

@@ -18,18 +18,21 @@ export function HoldButton({ label, more, letGo, short, busy, disabled = false, 
   useEffect(() => () => clearTimeout(timer.current), [])
   /** What was on screen when a key or a finger went down: null when neither did (a screen reader just clicks). */
   const began = useRef<{ of: string | undefined } | null>(null)
-  /** Since when this one is there in the place of another: too short to have been read. */
+  /** The one shown last, and since when it is there in the place of another: too short to have been read. */
+  const shown = useRef(of)
   const swapped = useRef(-HOLD_MS)
   // Before the browser can hear the finger leave.
-  useLayoutEffect(
-    () => () => {
-      if (of !== undefined) swapped.current = performance.now()
+  useLayoutEffect(() => {
+    if (of !== undefined) {
+      if (shown.current !== undefined && shown.current !== of) swapped.current = performance.now()
+      shown.current = of
+    }
+    return () => {
       press.current = null
       clearTimeout(timer.current)
       setState('idle')
-    },
-    [of],
-  )
+    }
+  }, [of])
   /** A press that began over another one, or came as this one took its place, approves nothing. */
   const read = () => {
     const from = began.current
@@ -79,7 +82,9 @@ export function HoldButton({ label, more, letGo, short, busy, disabled = false, 
       aria-disabled={off || undefined}
       data-testid={testid}
       onKeyDown={(e) => {
-        if (!e.repeat) began.current = { of }
+        // A key kept down clicks again and again: only its first press is one.
+        if (e.repeat) e.preventDefault()
+        else began.current = { of }
       }}
       onPointerDown={(e) => {
         pressed.current = virtual(e)

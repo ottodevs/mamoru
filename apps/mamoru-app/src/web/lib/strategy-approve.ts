@@ -32,9 +32,10 @@ export async function askToSign(api: ApiClient, accountKey: string, strategy: St
   const { strategyMove, ...tx } = await api.strategyMovePrepare(accountKey, { policyId: MIX_POLICY })
   const line = copy.review.pauseEnds
   const pauseEnds = strategyMove?.pauseEnds === true
-  const terms = tx.summary.filter((l) => l !== line && l.trim())
+  const lines = tx.summary.map((l) => l.trim()).filter(Boolean)
+  const terms = lines.filter((l) => l !== line)
   // One that does not say what it built, what it does, or what it ends, cannot be read before it is signed.
-  if (!strategyMove || !terms.length || pauseEnds !== tx.summary.includes(line)) throw new Error(copy.review.failed)
+  if (!strategyMove || !terms.length || pauseEnds !== lines.includes(line)) throw new Error(copy.review.failed)
   return { strategy, of: tx.safeTxHash, askedAt, tx: { ...tx, strategyMove }, terms, pauseEnds }
 }
 
@@ -95,8 +96,8 @@ export async function approveStrategy(d: { api: ApiClient; accountKey: string; a
   return { ok: false, sent: true, unsure: true, message: answered && no === null ? copy.unsaved : copy.unsure }
 }
 
-/** An approval that left and is not settled: on its way, or with an answer nobody could read. `move`: it was a transaction. */
-export type Pending = { state: 'sending' } | { state: 'unsure'; strategy: StrategyId; before: number; move: boolean; message: string; at: number }
+/** An approval that left: on its way, with an answer nobody could read (`move`: it was a transaction), or done and still on screen. */
+export type Pending = { state: 'sending' } | { state: 'done'; strategy: StrategyId } | { state: 'unsure'; strategy: StrategyId; before: number; move: boolean; message: string; at: number }
 /** A transaction that nobody saw in this long did not leave. Whatever comes after it takes the same place in the Safe. */
 const LEFT_MS = 60_000
 /**

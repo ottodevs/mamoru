@@ -75,6 +75,7 @@ test('100% vault, from the notice to History', async ({ page }) => {
   expect(all.slice(asked!.calls)).toEqual(['choose:vault', 'strategy'])
   await page.getByTestId('strategies-finish').click()
   await expect(stage(page)).toHaveCount(0)
+  expect(await calls(page)).toEqual(all)
   // The notice that opened it is gone for good: the focus goes to the page's title.
   await expect(notice(page)).toHaveCount(0)
   await expect(page.getByRole('heading', { name: 'Portfolio' })).toBeFocused()
@@ -131,6 +132,9 @@ test('the first 70 / 30 shows what the transaction does, and ends a pause only a
   await page.getByTestId('strategies-finish').click()
   await expect(page.getByTestId('strategy-change')).toBeFocused()
   await expect(row(page)).toContainText('70 / 30')
+  // Also once the account runs its policy.
+  await expect(row(page)).toContainText('Mamoru is making the change', { timeout: 20_000 })
+  expect(await calls(page)).toEqual(all)
   await expect(row(page)).toContainText(/Waiting for your approval to confirm|Mamoru is making the change/)
 })
 
@@ -244,10 +248,23 @@ test('closed while it is sent: it goes on, nothing else can be approved meanwhil
   await pick(page, 'vault')
   await expect(approve(page)).toBeDisabled()
   await expect(approve(page)).toContainText('Sending')
+  // Left open, it ends in the same place, and asks for nothing else to sign.
+  await expect(page.getByRole('heading', { name: 'Done.' })).toBeFocused()
+  await page.getByTestId('strategies-finish').click()
+  await expect(row(page)).toContainText('100% vault')
+  expect((await calls(page)).filter((c) => c.startsWith('ch'))).toEqual(['challenge:vault', 'choose:vault'])
+})
+
+test('closed while it is sent, and not opened again: the page says how it ended', async ({ page }) => {
+  await open(page, 'slow')
+  await tab(page, 'Positions')
+  await page.getByTestId('strategy-change').click()
+  await pick(page, 'vault')
+  await hold(page)
+  await expect(approve(page)).toContainText('Sending')
   await page.keyboard.press('Escape')
   await expect(page.getByText('Done. Mamoru takes it from here.')).toBeVisible()
   await expect(row(page)).toContainText('100% vault')
-  expect((await calls(page)).filter((c) => c.startsWith('ch'))).toEqual(['challenge:vault', 'choose:vault'])
 })
 
 test('a transaction renewed under a hold lets go of it: only the one on screen is signed', async ({ page }) => {
@@ -296,9 +313,39 @@ test('a transaction renewed under a key, or a press without a hold, approves not
   await page.mouse.down()
   await renewed(3)
   await page.mouse.up()
-  await page.waitForTimeout(400)
+  await approve(page).focus()
+  await page.clock.fastForward('03:01')
+  await expect.poll(async () => (await calls(page)).filter((c) => c === 'move-prepare').length, { intervals: [20] }).toBe(4)
+  // Down and up as soon as it is there (the fixture answers in 150 ms): not read yet.
+  await page.waitForTimeout(250)
+  await page.keyboard.press('Space')
+  await page.waitForTimeout(1200)
   expect(await prompts(page)).toEqual([])
   await page.keyboard.press('Space')
+  await expect(page.getByRole('heading', { name: 'Done.' })).toBeFocused()
+  expect(await prompts(page)).toHaveLength(1)
+})
+
+test('Enter kept down since before there was anything to approve approves nothing', async ({ page }) => {
+  await page.clock.install()
+  await open(page, 'offered')
+  await tab(page, 'Positions')
+  await page.getByTestId('strategy-change').click()
+  await page.locator('[data-card="mix"] label').click()
+  // Nothing is answered while the clock stands.
+  await page.clock.pauseAt(new Date(Date.now() + 10_000))
+  await page.getByTestId('strategies-continue').click()
+  await expect(approve(page)).toBeDisabled()
+  await approve(page).focus()
+  await page.keyboard.down('Enter')
+  await page.clock.resume()
+  await expect(approve(page)).toBeEnabled()
+  await page.waitForTimeout(1000)
+  for (let i = 0; i < 3; i++) await page.keyboard.down('Enter')
+  await page.keyboard.up('Enter')
+  await page.waitForTimeout(300)
+  expect(await prompts(page)).toEqual([])
+  await page.keyboard.press('Enter')
   await expect(page.getByRole('heading', { name: 'Done.' })).toBeFocused()
   expect(await prompts(page)).toHaveLength(1)
 })

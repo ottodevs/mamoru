@@ -50,16 +50,15 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, from, onClose }
   const move = review !== null && needsMove(review, f)
   /** What is under the passkey now. The review shows this one until it ends, whatever else arrives. */
   const [signing, setSigning] = useState<Asked | null>(null)
-  /** An approval that left and is not settled, from this stage or from one closed before it. */
-  const pending = useSyncExternalStore(pendingApproval.subscribe, () => pendingApproval.get(accountKey), () => null)
-  /** The one that was approved and read back: there is nothing else to sign for it. */
-  const [settled, setSettled] = useState<StrategyId | null>(null)
+  /** An approval that left, from this stage or from one closed before it. One that is done is of no matter to the other strategy. */
+  const left = useSyncExternalStore(pendingApproval.subscribe, () => pendingApproval.get(accountKey), () => null)
+  const pending = left?.state === 'done' && left.strategy !== review ? null : left
   const runs = canChoose(f)
   const checkKey = ['strategy-check', accountKey, review, move] as const
   const check = useQuery({
     queryKey: checkKey,
     queryFn: () => askToSign(api, accountKey, review!, move),
-    enabled: review !== null && signing === null && pending === null && settled !== review && !reading && runs,
+    enabled: review !== null && signing === null && pending === null && !reading && runs,
     staleTime: Infinity,
     gcTime: 0,
     retry: false,
@@ -73,7 +72,7 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, from, onClose }
   const ready = (a: Asked): StrategyCheck => ({ state: 'ready', of: a.of, ...('tx' in a ? { terms: a.terms, ...(a.pauseEnds ? { warning: copy.review.pauseEnds } : {}) } : {}) })
   const shown = ((): StrategyCheck => {
     if (signing) return ready(signing)
-    if (settled !== null && settled === review) return { state: 'taken' }
+    if (pending?.state === 'done') return { state: 'taken' }
     if (pending?.state === 'unsure') return reading ? { state: 'loading' } : { state: 'refused', message: pending.message, unsure: true }
     if (!runs) return { state: 'refused', message: copy.review.unavailable }
     if (check.isError && !check.isFetching) return { state: 'refused', message: errorText(check.error) }
@@ -100,7 +99,7 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, from, onClose }
   }
 
   const retry = async () => {
-    if (pending?.state === 'sending') return
+    if (pending && pending.state !== 'unsure') return
     if (check.isError && !pending) void check.refetch()
     if (!pending && runs && raw !== null) return
     setReading(true)
@@ -109,8 +108,7 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, from, onClose }
       const account = qc.getQueryData<FundingView>(queryKeys.funding(accountKey)) ?? f
       const at = strategyNow(v, account, qc.getQueryData<{ ops: OpView[] }>(queryKeys.ops(accountKey))?.ops ?? [])
       const outcome = outcomeOf(pending, v, at.strategy ?? at.next ?? null)
-      if (outcome === 'done') setSettled(pending.strategy)
-      if (outcome !== 'unsure') pendingApproval.set(accountKey, null)
+      if (outcome !== 'unsure') pendingApproval.set(accountKey, outcome === 'done' ? { state: 'done', strategy: pending.strategy } : null)
     }
     setReading(false)
   }
@@ -127,11 +125,10 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, from, onClose }
     if (done.sent || !stillGood(asked)) await qc.resetQueries({ queryKey: checkKey })
     if (done.sent) {
       for (const queryKey of [queryKeys.funding(accountKey), queryKeys.ops(accountKey)]) void qc.invalidateQueries({ queryKey })
-      pendingApproval.set(accountKey, !done.ok && done.unsure ? { state: 'unsure', strategy: s, before, move: 'tx' in asked, message: done.message, at: Date.now() } : null)
+      pendingApproval.set(accountKey, done.ok ? { state: 'done', strategy: s } : done.unsure ? { state: 'unsure', strategy: s, before, move: 'tx' in asked, message: done.message, at: Date.now() } : null)
       // The stage was closed over it: said where the owner is now.
       if (signal.aborted) showToast({ text: done.ok ? `${copy.done.title} ${copy.done.line}` : done.message }, 8_000)
     }
-    if (done.ok) setSettled(s)
     setSigning(null)
     return done.ok ? { ok: true } : { ok: false, message: done.message }
   }
@@ -161,7 +158,8 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, from, onClose }
       onRetry={() => void retry()}
       onReview={(s) => {
         setReview(s)
-        setSettled(null)
+        // Seen: another review starts from what the Worker says.
+        if (pendingApproval.get(accountKey)?.state === 'done') pendingApproval.set(accountKey, null)
       }}
       onApprove={approve}
       from={from}
