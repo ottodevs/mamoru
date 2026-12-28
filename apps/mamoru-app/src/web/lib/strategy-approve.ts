@@ -32,9 +32,10 @@ export async function askToSign(api: ApiClient, accountKey: string, strategy: St
   const { strategyMove, ...tx } = await api.strategyMovePrepare(accountKey, { policyId: MIX_POLICY })
   const line = copy.review.pauseEnds
   const pauseEnds = strategyMove?.pauseEnds === true
-  // One that does not say what it built, or what it ends, cannot be read before it is signed.
-  if (!strategyMove || !tx.summary.length || pauseEnds !== tx.summary.includes(line)) throw new Error(copy.review.failed)
-  return { strategy, of: tx.safeTxHash, askedAt, tx: { ...tx, strategyMove }, terms: tx.summary.filter((l) => l !== line), pauseEnds }
+  const terms = tx.summary.filter((l) => l !== line && l.trim())
+  // One that does not say what it built, what it does, or what it ends, cannot be read before it is signed.
+  if (!strategyMove || !terms.length || pauseEnds !== tx.summary.includes(line)) throw new Error(copy.review.failed)
+  return { strategy, of: tx.safeTxHash, askedAt, tx: { ...tx, strategyMove }, terms, pauseEnds }
 }
 
 export const signWithPasskey = (accountKey: string, asked: Asked, signal: AbortSignal): Promise<Proof> =>
@@ -94,8 +95,19 @@ export async function approveStrategy(d: { api: ApiClient; accountKey: string; a
   return { ok: false, sent: true, unsure: true, message: answered && no === null ? copy.unsaved : copy.unsure }
 }
 
-/** An approval that left and is not settled: on its way, or with an answer nobody could read. */
-export type Pending = { state: 'sending' } | { state: 'unsure'; strategy: StrategyId; before: number; move: boolean; message: string }
+/** An approval that left and is not settled: on its way, or with an answer nobody could read. `move`: it was a transaction. */
+export type Pending = { state: 'sending' } | { state: 'unsure'; strategy: StrategyId; before: number; move: boolean; message: string; at: number }
+/** A transaction that nobody saw in this long did not leave. Whatever comes after it takes the same place in the Safe. */
+const LEFT_MS = 60_000
+/**
+ * What became of an unsure one, once the strategy, the account and its history were read again. `runs`: what the account
+ * runs, or is on its way to. The choice of a transaction is kept also when nobody could say whether it left, so it takes
+ * the account or its history to call that one done, and a minute without either to call it off.
+ */
+export function outcomeOf(p: Extract<Pending, { state: 'unsure' }>, v: StrategyView, runs: StrategyId | null, now: number = Date.now()): 'done' | 'unsure' | 'none' {
+  if (taken(v, p.strategy, p.before) && (!p.move || runs === p.strategy)) return 'done'
+  return p.move && now - p.at < LEFT_MS ? 'unsure' : 'none'
+}
 const pending = new Map<string, Pending>()
 const listeners = new Set<() => void>()
 /** By account, for as long as the page lives: a stage that is closed and opened again finds it, and signs nothing over it. */

@@ -12,6 +12,8 @@ export const MIX_POLICY = conservadorLiveV9.policyId
 const VAULT_POLICIES = [conservadorLiveV7, conservadorLiveV8, conservadorLiveV9]
 const JUST_MS = 2 * 60_000
 const FIRST_STEP_MS = 60 * 60_000
+/** How far apart the clocks of the Worker and the operator may be. */
+const CLOCKS_MS = 30_000
 const TERMINAL: ReadonlySet<OpView['state']> = new Set(['confirmed', 'failed'])
 
 /** ST-02, ST-14: the account runs now, read from its operator, on a policy a strategy can be chosen on. */
@@ -34,8 +36,10 @@ export function strategyNow(view: StrategyView | undefined, f: FundingView, ops:
   if (!choice || !canChoose(f)) return { strategy: null, state: 'set' }
   const strategy = idOf(choice)
   if (needsMove(strategy, f)) {
+    // The operator names the choice of its transaction once it has pulled it; until then it is the one sent after the choice.
+    const its = (o: OpView) => (o.choice ? o.choice.id === choice.id : Date.parse(o.updatedAt) > Date.parse(choice.approvedAt) - CLOCKS_MS)
     // Confirmed a moment ago counts too: the account's own read can be a poll behind it.
-    const signing = ops.some((o) => o.strategyMove && (o.choice === undefined || o.choice.id === choice.id) && (!TERMINAL.has(o.state) || (o.state === 'confirmed' && now - Date.parse(o.updatedAt) < JUST_MS)))
+    const signing = ops.some((o) => o.strategyMove && its(o) && (!TERMINAL.has(o.state) || (o.state === 'confirmed' && now - Date.parse(o.updatedAt) < JUST_MS)))
     return signing ? { strategy: null, next: strategy, state: 'signing' } : { strategy: null, state: 'set', lapsed: true }
   }
   const steps = ops.filter((o) => o.choice?.id === choice.id)
@@ -75,11 +79,12 @@ export function mixNow(f: FundingView): Mix {
 }
 
 /**
- * Where it will be. A USDC/USDT position stays (ST-08), and bitcoin above its part is not sold (spec 020 HB-09), so the
- * vault has what they leave.
+ * Where it will be. A USDC/USDT position stays (ST-08), as one not worth its exit does, and bitcoin above its part is not
+ * sold (spec 020 HB-09), so the vault has what they leave.
  */
-export function mixAfter(s: StrategyId, f: FundingView): Mix {
-  const pools = partOf(sum(f.positions.filter(stays).map(worth)), valueOf(f).total)
+export function mixAfter(s: StrategyId, f: FundingView, ops: readonly OpView[] = []): Mix {
+  const { floor } = feeOf(ops)
+  const pools = partOf(sum(f.positions.filter((p) => !p.vault && !leaves(p, floor)).map(worth)), valueOf(f).total)
   const bitcoin = s === 'vault' ? 0 : Math.min(Math.max(HELD.shareBps, mixNow(f).bitcoin), 10_000 - pools)
   return { vault: 10_000 - pools - bitcoin, pools, bitcoin, idle: 0 }
 }
@@ -100,6 +105,17 @@ const FEES_READ = 12
 /** The engine leaves alone what is worth less than three times its operation (`harvest.costFactorBps`). */
 const WORTH_ITS_OP = 3n
 
+/** What one operation of the account costs, null without a history, and what is worth one. */
+function feeOf(ops: readonly OpView[]): { gas: bigint | null; floor: bigint } {
+  const paid = ops
+    .filter((o) => o.state === 'confirmed' && stepOf(o) !== null && o.facts?.gasUsdc !== undefined)
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    .slice(0, FEES_READ)
+    .map((o) => big(o.facts!.gasUsdc))
+  const gas = paid.length ? paid.reduce((a, b) => a + b, 0n) / BigInt(paid.length) + 1n : null
+  return { gas, floor: gas === null ? DUST_USDC : gas * WORTH_ITS_OP }
+}
+
 /**
  * ST-13: about what the change costs, in raw USDC: the pools' fee on what has to be swapped, and the network fee of each
  * operation, at the mean of what this account's last ones paid. Null when a value, a fee or the history is missing: never
@@ -107,13 +123,7 @@ const WORTH_ITS_OP = 3n
  * price is not in it: it is not known before.
  */
 export function strategyCost(s: StrategyId, f: FundingView, ops: readonly OpView[]): bigint | null {
-  const paid = ops
-    .filter((o) => o.state === 'confirmed' && stepOf(o) !== null && o.facts?.gasUsdc !== undefined)
-    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-    .slice(0, FEES_READ)
-    .map((o) => big(o.facts!.gasUsdc))
-  const gas = paid.length ? paid.reduce((a, b) => a + b, 0n) / BigInt(paid.length) + 1n : null
-  const floor = gas === null ? DUST_USDC : gas * WORTH_ITS_OP
+  const { gas, floor } = feeOf(ops)
   // One without a value could be worth its exit, or not.
   if (f.positions.some((p) => !p.vault && !stays(p) && p.valueUsdc === undefined)) return null
   const leaving = f.positions.filter((p) => leaves(p, floor))

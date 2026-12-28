@@ -11,7 +11,7 @@ import { usd } from '../lib/money.ts'
 import { errorText } from '../lib/owner-flow.ts'
 import { usePasskeyReporter } from '../lib/passkey-problem.ts'
 import { strategiesCopy as copy, type StrategyCheck, type StrategyCost, type StrategyId } from '../lib/strategies.ts'
-import { approveStrategy, askToSign, pendingApproval, RENEW_MS, signWithPasskey, stillGood, taken, type Asked } from '../lib/strategy-approve.ts'
+import { approveStrategy, askToSign, outcomeOf, pendingApproval, RENEW_MS, signWithPasskey, stillGood, type Asked } from '../lib/strategy-approve.ts'
 import { canChoose, mixAfter, mixNow, needsMove, strategyCost, strategyNow, vaultOf } from '../lib/strategy-choice.ts'
 import { Strategies } from './strategies.tsx'
 import { showToast } from './toast.tsx'
@@ -52,14 +52,14 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, from, onClose }
   const [signing, setSigning] = useState<Asked | null>(null)
   /** An approval that left and is not settled, from this stage or from one closed before it. */
   const pending = useSyncExternalStore(pendingApproval.subscribe, () => pendingApproval.get(accountKey), () => null)
-  /** The one an approval nobody answered for turned out to be, once read again. */
+  /** The one that was approved and read back: there is nothing else to sign for it. */
   const [settled, setSettled] = useState<StrategyId | null>(null)
   const runs = canChoose(f)
   const checkKey = ['strategy-check', accountKey, review, move] as const
   const check = useQuery({
     queryKey: checkKey,
     queryFn: () => askToSign(api, accountKey, review!, move),
-    enabled: review !== null && signing === null && pending === null && settled !== review && runs,
+    enabled: review !== null && signing === null && pending === null && settled !== review && !reading && runs,
     staleTime: Infinity,
     gcTime: 0,
     retry: false,
@@ -106,11 +106,11 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, from, onClose }
     setReading(true)
     const [v, read] = await Promise.all([pending ? readAgain() : null, readAccount()])
     if (pending && v && read) {
-      // A transaction is done when the account runs its policy or the history has it on its way: its choice alone does not say that it left.
       const account = qc.getQueryData<FundingView>(queryKeys.funding(accountKey)) ?? f
       const at = strategyNow(v, account, qc.getQueryData<{ ops: OpView[] }>(queryKeys.ops(accountKey))?.ops ?? [])
-      if (taken(v, pending.strategy, pending.before) && (!pending.move || (at.strategy ?? at.next) === pending.strategy)) setSettled(pending.strategy)
-      pendingApproval.set(accountKey, null)
+      const outcome = outcomeOf(pending, v, at.strategy ?? at.next ?? null)
+      if (outcome === 'done') setSettled(pending.strategy)
+      if (outcome !== 'unsure') pendingApproval.set(accountKey, null)
     }
     setReading(false)
   }
@@ -127,10 +127,11 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, from, onClose }
     if (done.sent || !stillGood(asked)) await qc.resetQueries({ queryKey: checkKey })
     if (done.sent) {
       for (const queryKey of [queryKeys.funding(accountKey), queryKeys.ops(accountKey)]) void qc.invalidateQueries({ queryKey })
-      pendingApproval.set(accountKey, !done.ok && done.unsure ? { state: 'unsure', strategy: s, before, move: 'tx' in asked, message: done.message } : null)
+      pendingApproval.set(accountKey, !done.ok && done.unsure ? { state: 'unsure', strategy: s, before, move: 'tx' in asked, message: done.message, at: Date.now() } : null)
       // The stage was closed over it: said where the owner is now.
       if (signal.aborted) showToast({ text: done.ok ? `${copy.done.title} ${copy.done.line}` : done.message }, 8_000)
     }
+    if (done.ok) setSettled(s)
     setSigning(null)
     return done.ok ? { ok: true } : { ok: false, message: done.message }
   }
@@ -150,10 +151,10 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, from, onClose }
       onClose={onClose}
       {...(view.choice ? {} : { onKeep: keep })}
       now={mixNow(f)}
-      after={{ vault: mixAfter('vault', f), mix: mixAfter('mix', f) }}
+      after={{ vault: mixAfter('vault', f, ops ?? []), mix: mixAfter('mix', f, ops ?? []) }}
       current={at.strategy}
       next={at.next ?? null}
-      sending={pending?.state === 'sending' && signing !== null}
+      sending={pending?.state === 'sending'}
       vault={vaultOf(f, byPool)}
       cost={cost}
       check={shown}

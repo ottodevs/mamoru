@@ -72,7 +72,7 @@ test('100% vault, from the notice to History', async ({ page }) => {
   expect(asked).toMatchObject({ ids: 1, gesture: true, over: CHALLENGE })
   const all = await calls(page)
   expect(all[asked!.calls - 1]).toBe('challenge:vault')
-  expect(all.slice(asked!.calls, asked!.calls + 2)).toEqual(['choose:vault', 'strategy'])
+  expect(all.slice(asked!.calls)).toEqual(['choose:vault', 'strategy'])
   await page.getByTestId('strategies-finish').click()
   await expect(stage(page)).toHaveCount(0)
   // The notice that opened it is gone for good: the focus goes to the page's title.
@@ -125,7 +125,7 @@ test('the first 70 / 30 shows what the transaction does, and ends a pause only a
   const [asked, ...more] = await prompts(page)
   expect(more).toEqual([])
   const all = await calls(page)
-  expect(all.slice(asked!.calls - 1, asked!.calls + 2)).toEqual(['move-prepare', 'move', 'strategy'])
+  expect(all.slice(asked!.calls - 1)).toEqual(['move-prepare', 'move', 'strategy'])
   // The hash of the transaction that was read, and no other.
   expect(asked).toMatchObject({ ids: 1, gesture: true, over: hashOf(asked!.calls) })
   await page.getByTestId('strategies-finish').click()
@@ -243,6 +243,7 @@ test('closed while it is sent: it goes on, nothing else can be approved meanwhil
   await page.getByTestId('strategy-change').click()
   await pick(page, 'vault')
   await expect(approve(page)).toBeDisabled()
+  await expect(approve(page)).toContainText('Sending')
   await page.keyboard.press('Escape')
   await expect(page.getByText('Done. Mamoru takes it from here.')).toBeVisible()
   await expect(row(page)).toContainText('100% vault')
@@ -271,6 +272,35 @@ test('a transaction renewed under a hold lets go of it: only the one on screen i
   await expect(page.getByRole('heading', { name: 'Done.' })).toBeFocused()
   const [asked] = await prompts(page)
   expect(asked!.over).toBe(hashOf(asked!.calls))
+})
+
+test('a transaction renewed under a key, or a press without a hold, approves nothing', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await page.clock.install()
+  await open(page, 'offered')
+  await tab(page, 'Positions')
+  await page.getByTestId('strategy-change').click()
+  await pick(page, 'mix')
+  await expect(approve(page)).toBeEnabled()
+  const renewed = async (n: number) => {
+    await page.clock.fastForward('03:01')
+    await expect.poll(async () => (await calls(page)).filter((c) => c === 'move-prepare').length).toBe(n)
+    // Read already: it is not that it just came.
+    await page.waitForTimeout(1200)
+  }
+  await approve(page).focus()
+  await page.keyboard.down('Space')
+  await renewed(2)
+  await page.keyboard.up('Space')
+  await approve(page).hover()
+  await page.mouse.down()
+  await renewed(3)
+  await page.mouse.up()
+  await page.waitForTimeout(400)
+  expect(await prompts(page)).toEqual([])
+  await page.keyboard.press('Space')
+  await expect(page.getByRole('heading', { name: 'Done.' })).toBeFocused()
+  expect(await prompts(page)).toHaveLength(1)
 })
 
 test('without a cost the approval waits', async ({ page }) => {

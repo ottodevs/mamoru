@@ -16,15 +16,26 @@ export function HoldButton({ label, more, letGo, short, busy, disabled = false, 
   /** The last press came from a screen reader or a script, which cannot hold. */
   const pressed = useRef(false)
   useEffect(() => () => clearTimeout(timer.current), [])
+  /** What was on screen when a key or a finger went down: null when neither did (a screen reader just clicks). */
+  const began = useRef<{ of: string | undefined } | null>(null)
+  /** Since when this one is there in the place of another: too short to have been read. */
+  const swapped = useRef(-HOLD_MS)
   // Before the browser can hear the finger leave.
   useLayoutEffect(
     () => () => {
+      if (of !== undefined) swapped.current = performance.now()
       press.current = null
       clearTimeout(timer.current)
       setState('idle')
     },
     [of],
   )
+  /** A press that began over another one, or came as this one took its place, approves nothing. */
+  const read = () => {
+    const from = began.current
+    began.current = null
+    return (!from || from.of === of) && performance.now() - swapped.current >= HOLD_MS
+  }
   const off = disabled || busy !== null
   const held = state === 'holding' || state === 'full'
   // The page scrolls under a press, or the button goes off: that hand is not approving. `scroll` does not bubble, so it is
@@ -67,8 +78,12 @@ export function HoldButton({ label, more, letGo, short, busy, disabled = false, 
       // Not `disabled`, while it waits or works: a keyboard would lose its place, and both end by giving the button back.
       aria-disabled={off || undefined}
       data-testid={testid}
+      onKeyDown={(e) => {
+        if (!e.repeat) began.current = { of }
+      }}
       onPointerDown={(e) => {
         pressed.current = virtual(e)
+        began.current = { of }
         if (off || e.button !== 0 || reducedMotion() || pressed.current) return
         press.current = { id: e.pointerId, since: performance.now() }
         to('holding', { state: 'full', ms: HOLD_MS })
@@ -88,7 +103,7 @@ export function HoldButton({ label, more, letGo, short, busy, disabled = false, 
       onPointerCancel={drop}
       onContextMenu={(e) => e.preventDefault()}
       // A click from a finger or a mouse was already answered when it was let go.
-      onClick={(e) => (!off && (e.detail === 0 || reducedMotion() || pressed.current) ? onApprove() : undefined)}
+      onClick={(e) => (read() && !off && (e.detail === 0 || reducedMotion() || pressed.current) ? onApprove() : undefined)}
     >
       <i aria-hidden="true" />
       <span>

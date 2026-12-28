@@ -3,7 +3,7 @@ import type { StrategyView } from '@mamoru/domain'
 import { ApiRequestError, type ApiClient } from '../../src/web/api/client.ts'
 import { PAUSE_ENDS_LINE } from '@mamoru/account/strategy-move'
 import { inPrompt } from '../../src/web/lib/passkey-sign.ts'
-import { approveStrategy, askToSign, pendingApproval, type Asked } from '../../src/web/lib/strategy-approve.ts'
+import { approveStrategy, askToSign, outcomeOf, pendingApproval, type Asked } from '../../src/web/lib/strategy-approve.ts'
 import { strategiesCopy as copy } from '../../src/web/lib/strategies.ts'
 import { MIX_POLICY } from '../../src/web/lib/strategy-choice.ts'
 
@@ -128,7 +128,19 @@ describe('the transaction to sign', () => {
     expect(copy.review.pauseEnds).toBe(PAUSE_ENDS_LINE)
   })
   test('is not one when what it built, what it does or what it ends is not said', async () => {
-    for (const tx of [{ strategyMove: undefined }, { summary: [] }, { strategyMove: { policyId: MIX_POLICY, pauseEnds: true } }, { summary: [PAUSE_ENDS_LINE] }]) await expect(asks(tx)).rejects.toThrow(copy.review.failed)
+    for (const tx of [{ strategyMove: undefined }, { summary: [] }, { summary: [' '] }, { summary: [PAUSE_ENDS_LINE], strategyMove: { policyId: MIX_POLICY, pauseEnds: true } }, { strategyMove: { policyId: MIX_POLICY, pauseEnds: true } }, { summary: [PAUSE_ENDS_LINE] }]) await expect(asks(tx)).rejects.toThrow(copy.review.failed)
+  })
+})
+
+describe('what became of an approval nobody answered for', () => {
+  const at = Date.now()
+  const p = (strategy: 'vault' | 'mix') => ({ state: 'unsure' as const, strategy, before: 3, move: strategy === 'mix', message: '', at })
+  test('an assertion is done when its choice is there, and never happened when it is not', () => {
+    expect([outcomeOf(p('vault'), seen(4, 'vault'), null, at), outcomeOf(p('vault'), seen(3, 'vault'), 'vault', at), outcomeOf(p('vault'), NONE, null, at)]).toEqual(['done', 'none', 'none'])
+  })
+  test('a transaction is done when the account shows it; its choice alone says nothing until a minute went by', () => {
+    expect(outcomeOf(p('mix'), seen(4, 'policy'), 'mix', at)).toBe('done')
+    for (const v of [seen(4, 'policy'), NONE]) expect([outcomeOf(p('mix'), v, null, at + 59_000), outcomeOf(p('mix'), v, null, at + 60_000)]).toEqual(['unsure', 'none'])
   })
 })
 

@@ -55,6 +55,10 @@ describe('the strategy in force (ST-14)', () => {
     expect(at({ state: 'confirmed', updatedAt: ago(1) })).toBe('signing')
     expect(at({ state: 'confirmed', updatedAt: ago(30) })).toBe('set')
     expect(at({ state: 'failed', updatedAt: ago(1) })).toBe('set')
+    // Not named yet: it is this one's if it was sent after the choice.
+    const { choice: _c, ...unnamed } = sent
+    const now = (min: number) => strategyNow(view(chose('policy', 1)), pools, [{ ...unnamed, state: 'confirmed', updatedAt: ago(min) }], NOW).state
+    expect([now(0.5), now(1.8)]).toEqual(['signing', 'set'])
     // Another choice's transaction is not this one's.
     expect(at({ state: 'submitted', choice: { id: 5, strategy: 'policy' } })).toBe('set')
     // Chosen over it before it confirmed (S-12): the newest choice wins.
@@ -96,6 +100,9 @@ describe('the mix after', () => {
     expect(share).toBeGreaterThan(2000)
     expect(mixAfter('vault', kept)).toEqual({ vault: 10_000 - share, pools: share, bitcoin: 0, idle: 0 })
     expect(mixAfter('mix', kept)).toEqual({ vault: 7000 - share, pools: share, bitcoin: 3000, idle: 0 })
+    // Not worth its exit, on a small account.
+    const small = { ...vault, positions: [{ ...vault.positions[0]!, valueUsdc: '4000000' }, { ...pools.positions[1]!, valueUsdc: '41000' }] }
+    expect([mixAfter('vault', small, [paid('14000')]).pools, mixAfter('vault', small, [paid('9000')]).pools]).toEqual([63, 0])
     const rich = { ...mix, idle: mix.idle!.map((t) => (t.held ? { ...t, valueUsdc: '606900000' } : t)) }
     expect(mixAfter('mix', rich)).toEqual({ vault: 10_000 - mixNow(rich).bitcoin, pools: 0, bitcoin: mixNow(rich).bitcoin, idle: 0 })
     expect(mixNow(rich).bitcoin).toBeGreaterThan(4900)
