@@ -334,8 +334,10 @@ function Stage({ dialog, onClose, onKeep, now, vault, cost, onRetryCost, onAppro
             ))}
             <div className="sg-in d3">
               <dt>{copy.review.cost}</dt>
-              <dd role="status" ref={current ? costLine : undefined} tabIndex={-1}>
-                {cost.state === 'ready' ? copy.review.costOf(cost.usdc) : cost.state === 'loading' ? copy.review.costLoading : copy.review.costUnavailable}
+              <dd>
+                <span role="status" ref={current ? costLine : undefined} tabIndex={-1}>
+                  {cost.state === 'ready' ? copy.review.costOf(cost.usdc) : cost.state === 'loading' ? copy.review.costLoading : copy.review.costUnavailable}
+                </span>
                 {cost.state === 'unavailable' ? (
                   <button
                     type="button"

@@ -85,7 +85,7 @@ test('a refused approval stays on the review and can be tried again; a cost that
   await open(page, '?scene=review&pick=vault&cost=unavailable')
   await expect(page.getByTestId('strategies-approve')).toBeDisabled()
   await page.getByRole('button', { name: 'Try again' }).click()
-  await expect(page.locator('.sg-rows dd[role=status]')).toBeFocused()
+  await expect(page.locator('.sg-rows dd [role=status]')).toBeFocused()
   await expect(page.getByTestId('strategies-approve')).toBeEnabled()
 })
 
@@ -158,6 +158,20 @@ test('with a finger: held, let go, and the browser still counts it as a gesture 
   await touch('touchEnd')
   await expect(bench).toHaveAttribute('data-approvals', '1')
   await expect(bench).toHaveAttribute('data-gesture', 'true')
+})
+
+test('a hold at the very edge of the button counts', async ({ page, isMobile }) => {
+  test.skip(isMobile, 'a mouse')
+  await open(page, '?scene=review&pick=vault')
+  await page.waitForTimeout(700)
+  const b = (await button(page).boundingBox())!
+  await page.mouse.move(b.x + 2, b.y + b.height / 2)
+  await page.mouse.down()
+  await page.waitForTimeout(400)
+  await page.mouse.move(b.x + 2, b.y + b.height / 2 + 1)
+  await page.waitForTimeout(500)
+  await page.mouse.up()
+  await expect(page.getByTestId('strategies-bench')).toHaveAttribute('data-approvals', '1')
 })
 
 test('on a phone the second strategy moves down with its stones when the first one opens', async ({ page, isMobile }) => {
@@ -242,13 +256,15 @@ for (const [width, height] of [[320, 568], [390, 664], [701, 900], [1280, 648]] 
     for (const pick of ['vault', 'mix']) {
       for (const query of ['', '&unread']) {
         await open(page, `?scene=choose&pick=${pick}&vault=${encodeURIComponent('Somewhere Finance · Steakhouse High Yield Instant USDC Reserve')}${query}`)
-        await page.waitForTimeout(900)
         const box = (q: string) => page.locator(q).evaluate((el) => el.getBoundingClientRect().toJSON() as DOMRect)
-        const [sheet, inner, foot, soon] = [await box('.sg-card[data-on] .sg-sheet'), await box(`[data-sheet="${pick}"]`), await box('.sg-foot'), await box('.sg-soon')]
-        expect(inner.bottom, `${pick}${query}`).toBeLessThanOrEqual(sheet.bottom)
-        expect(sheet.bottom - inner.bottom).toBeLessThan(16)
-        expect(sheet.bottom).toBeLessThanOrEqual(foot.top)
-        expect(soon.bottom).toBeLessThanOrEqual(width < 1000 ? foot.top : Infinity)
+        // Once it has opened.
+        await expect(async () => {
+          const [sheet, inner, foot, soon] = [await box('.sg-card[data-on] .sg-sheet'), await box(`[data-sheet="${pick}"]`), await box('.sg-foot'), await box('.sg-soon')]
+          expect(inner.bottom, `${pick}${query}`).toBeLessThanOrEqual(sheet.bottom)
+          expect(sheet.bottom - inner.bottom).toBeLessThan(16)
+          expect(sheet.bottom).toBeLessThanOrEqual(foot.top)
+          expect(soon.bottom).toBeLessThanOrEqual(width < 1000 ? foot.top : Infinity)
+        }).toPass({ timeout: 10_000 })
       }
     }
   })

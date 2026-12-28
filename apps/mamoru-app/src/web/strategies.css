@@ -91,7 +91,7 @@
   outline: 2px solid var(--color-emerald);
   outline-offset: 3px;
 }
-.sg :is(h2, dd):focus {
+.sg :is(h2, dd > span):focus {
   outline: none;
 }
 
@@ -330,7 +330,8 @@
   margin: 0;
   transition: background-color 0.2s, color 0.2s, border-color 0.2s, transform 0.16s var(--settle);
 }
-.sg .sign-btn:not(:disabled, [aria-disabled]):active {
+/* The held one fills instead of shrinking: a finger near its edge stays inside it. */
+.sg .sign-btn:not(:disabled, [aria-disabled], .sg-hold):active {
   transform: scale(0.975);
 }
 .sg .sign-btn:is(:disabled, [aria-disabled]) {
@@ -1250,12 +1251,11 @@
   .sg-card[data-on] label {
     outline: 3px solid Highlight;
   }
+  /* A bar under the words: they stay readable whatever the two colours are. */
   .sg-hold > i {
+    top: auto;
+    height: 5px;
     forced-color-adjust: none;
     background: Highlight;
-  }
-  .sg-hold:is([data-hold="holding"], [data-hold="full"]) > span {
-    forced-color-adjust: none;
-    color: HighlightText;
   }
 }
