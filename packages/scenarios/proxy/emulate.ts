@@ -20,6 +20,8 @@ export type EndpointProfile = {
   getLogs: { maxSpan: number; error: RpcError } | null
   /** A read at a block the node does not have yet. */
   unknownBlock: RpcError | null
+  /** Set when the last refresh could not reach this endpoint and kept its earlier record: the day of that record. */
+  recordedAt?: string
 }
 
 export type ChainProfile = { chain: string; recordedAt: string; endpoints: Record<string, EndpointProfile> }

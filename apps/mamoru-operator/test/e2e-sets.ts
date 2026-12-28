@@ -12,16 +12,18 @@ export const POLICY = ['v4'] as const
 /** Failing on main for a reason outside the pull request; each one has its ticket and leaves this list when the nightly
  * shows it green three nights running. They still run in the full suite. */
 export const QUARANTINE: Record<string, string> = {
-  'rpc-count': 'otto/mamoru#399 (public Base node limits eth_getLogs to 200 blocks)',
-  'two-chain': 'otto/mamoru#374, #399 (anvil deadlock after the first swap)',
-  v5: 'otto/mamoru#424 (anvil 1.7.1 Base fork deadlocks at fork+535-590 blocks)',
+  'rpc-count': 'otto/mamoru#399 (fixed 28 Dec: reads a public node without the 200-block limit on eth_getLogs)',
+  'two-chain': 'otto/mamoru#374, #399 (fixed 28 Dec: it needs ~1000 s on a cold fork, the limit was 900)',
+  v5: 'otto/mamoru#424 (28 Dec: slow on a cold fork, not a deadlock; the limit was 900 s)',
 }
 
 /** Per-script timeout in seconds where the default (E2E_TIMEOUT_S, 900) is known to be short. overcap: its two
  * activation prepares (armed, then Start after the withdraw) each run four eth_simulateV1 of the live v2 policy on a
  * cold public fork, ~3300 slot reads and ~370 s apiece (otto/mamoru#478, 4 Dec); about 750 s in all, so 1200 s leaves
- * room for a slower upstream night without hiding a hang for half an hour. */
-export const TIMEOUT_S: Record<string, number> = { overcap: 1200 }
+ * room for a slower upstream night without hiding a hang for half an hour. The others as of 28 Dec: two-chain (two
+ * forks, five owner transactions) 1007 s; v5 (four owner transactions, a guardian pause and its waits) past 2300 s;
+ * multipool 506 s, and up to two minutes more when a prepare is asked again (e2e-client.ts). */
+export const TIMEOUT_S: Record<string, number> = { overcap: 1200, multipool: 1200, 'two-chain': 2400, v5: 4800 }
 
 export type SetName = 'smoke' | 'smoke+policy'
 

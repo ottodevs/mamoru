@@ -1,10 +1,12 @@
 // otto/mamoru#273: refresh packages/scenarios/proxy/profiles/<chain>.json from the live public endpoints. Read-only:
 // eth_blockNumber, simulations of a harmless call, eth_getLogs ranges, reads past the head. Sends no
-// transaction. Writes nothing when any endpoint cannot be reached.
+// transaction. An endpoint that cannot be reached keeps its last record, dated the day it was made (otto/mamoru#399: one
+// slow node of five stopped every refresh); with no record to keep, or with none reached, nothing is written.
 //   bun run scenarios:probe-profile [monad] [--dry]
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { ChainProfile, EndpointProfile, RpcError } from './emulate.ts'
+import { loadProfile } from './profile.ts'
 
 export const MONAD_ENDPOINTS: Record<string, string> = {
   'rpc.monad.xyz': 'https://rpc.monad.xyz',
@@ -27,7 +29,15 @@ function rpcOf(url: string): Rpc {
   return async (method, params) => {
     for (let attempt = 0; ; attempt++) {
       await Bun.sleep(150)
-      const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', 'user-agent': 'Mozilla/5.0 (mamoru-probe)' }, body: JSON.stringify({ jsonrpc: '2.0', id: ++n, method, params }), signal: AbortSignal.timeout(20_000) })
+      let res: Response
+      try {
+        res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', 'user-agent': 'Mozilla/5.0 (mamoru-probe)' }, body: JSON.stringify({ jsonrpc: '2.0', id: ++n, method, params }), signal: AbortSignal.timeout(20_000) })
+      } catch (e) {
+        // Every request here is a read: a timeout or a dropped connection is asked again.
+        if (attempt >= 3) throw e
+        await Bun.sleep(1000 * (attempt + 1))
+        continue
+      }
       if (res.status === 429 && attempt < 4) {
         await Bun.sleep(1000 * (attempt + 1))
         continue
@@ -76,22 +86,35 @@ export async function probeEndpoint(rpc: Rpc): Promise<EndpointProfile> {
   return ep
 }
 
-export async function probeChain(chain: string, endpoints: Record<string, string>, now = new Date()): Promise<ChainProfile> {
+export async function probeChain(
+  chain: string,
+  endpoints: Record<string, string>,
+  previous: ChainProfile | null,
+  now = new Date(),
+  probe: (url: string) => Promise<EndpointProfile> = (url) => probeEndpoint(rpcOf(url)),
+): Promise<ChainProfile> {
   const out: ChainProfile = { chain, recordedAt: now.toISOString().slice(0, 10), endpoints: {} }
+  let reached = 0
   for (const [name, url] of Object.entries(endpoints)) {
     try {
-      out.endpoints[name] = await probeEndpoint(rpcOf(url))
+      out.endpoints[name] = await probe(url)
+      reached++
     } catch (e) {
-      throw new Error(`probe ${name} failed, profile not written: ${e instanceof Error ? e.message : e}`)
+      const why = e instanceof Error ? e.message : String(e)
+      const kept = previous?.endpoints[name]
+      if (!kept) throw new Error(`probe ${name} failed, profile not written: ${why}`)
+      out.endpoints[name] = { ...kept, recordedAt: kept.recordedAt ?? previous!.recordedAt }
+      console.warn(`probe ${name} failed (${why}): its record of ${out.endpoints[name]!.recordedAt} is kept`)
     }
   }
+  if (reached === 0) throw new Error(`no ${chain} endpoint answered, profile not written`)
   return out
 }
 
 if (import.meta.main) {
   const chain = Bun.argv.slice(2).find((a) => !a.startsWith('--')) ?? 'monad'
   if (chain !== 'monad') throw new Error(`no endpoint list for ${chain}`)
-  const profile = await probeChain(chain, MONAD_ENDPOINTS)
+  const profile = await probeChain(chain, MONAD_ENDPOINTS, loadProfile(chain))
   const json = `${JSON.stringify(profile, null, 2)}\n`
   if (Bun.argv.includes('--dry')) console.log(json)
   else {

@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { assertProfileFresh, createEmulator, type Emulation, type Forward, type RpcMsg } from './emulate.ts'
 import { startEnginePort } from './index.ts'
+import { probeChain } from './probe-profile.ts'
 import { freshEmulation, loadProfile } from './profile.ts'
 
 // otto/mamoru#273: each capability of the emulation layer, against a fake upstream (no anvil).
@@ -170,13 +171,15 @@ describe('#273 recorded profile', () => {
     const p = loadProfile('monad')
     expect(Object.keys(p.endpoints).sort()).toEqual(['drpc', 'monadinfra', 'rpc.monad.xyz', 'rpc1.monad.xyz', 'rpc3.monad.xyz'])
     expect(Date.parse(p.recordedAt)).toBeGreaterThan(0)
-    // Recorded 6 Dec: rpc3.monad.xyz serves eth_simulateV1 again, with validation on only, and caps eth_getLogs at 500
-    // blocks; the other public Monad endpoints do not simulate and cap eth_getLogs at 100 blocks.
-    for (const k of Object.keys(p.endpoints)) {
-      if (k === 'rpc3.monad.xyz') continue
-      expect(p.endpoints[k]!.refusedMethods.eth_simulateV1).toBeDefined()
+    // Recorded 28 Dec: rpc, rpc1 and monadinfra simulate again, count the gas limit as the gas used and cap eth_getLogs at
+    // 100 blocks; drpc still does not simulate. rpc3.monad.xyz did not answer the probe: its record of 6 Dec (validation on
+    // only, 500 blocks) is kept.
+    for (const k of ['rpc.monad.xyz', 'rpc1.monad.xyz', 'monadinfra']) {
+      expect(p.endpoints[k]!.refusedMethods.eth_simulateV1).toBeUndefined()
+      expect(p.endpoints[k]!.simulateGasUsedIsLimit).toBe(true)
       expect(p.endpoints[k]!.getLogs?.maxSpan).toBe(100)
     }
+    expect(p.endpoints.drpc!.refusedMethods.eth_simulateV1).toBeDefined()
     const rpc3 = p.endpoints['rpc3.monad.xyz']!
     expect(rpc3.refusedMethods.eth_simulateV1).toBeUndefined()
     expect(rpc3.refusedParams.some((r) => r.method === 'eth_simulateV1' && r.path.join('.') === '0.validation' && r.equals === false)).toBe(true)
@@ -188,6 +191,32 @@ describe('#273 recorded profile', () => {
     expect(() => assertProfileFresh(p, new Date('2026-11-11T00:00:00Z'))).not.toThrow()
     expect(() => assertProfileFresh(p, new Date('2026-11-12T00:00:00Z'))).toThrow(/PROFILE_STALE.*bun run scenarios:probe-profile monad/)
     expect(() => assertProfileFresh({ chain: 'monad', recordedAt: 'nope' })).toThrow(/PROFILE_STALE/)
+  })
+
+  test('otto/mamoru#399: a refresh keeps the dated record of an endpoint that does not answer, and writes nothing without one', async () => {
+    const quiet = console.warn
+    console.warn = () => {}
+    try {
+      const old = loadProfile('monad')
+      const seen = { ...old.endpoints.drpc!, recordedAt: undefined }
+      const urls = { a: 'https://a.example', b: 'https://b.example' }
+      const now = new Date('2026-12-28T09:00:00Z')
+      const probe = async (url: string) => {
+        if (url.includes('b.')) throw new Error('timed out')
+        return seen
+      }
+      const first = await probeChain('monad', urls, { chain: 'monad', recordedAt: '2026-12-06', endpoints: { b: seen } }, now, probe)
+      expect(first.recordedAt).toBe('2026-12-28')
+      expect(first.endpoints.a!.recordedAt).toBeUndefined()
+      expect(first.endpoints.b!.recordedAt).toBe('2026-12-06')
+      // A second miss keeps the day of the record, not the day of the first miss.
+      const second = await probeChain('monad', urls, first, new Date('2026-12-30T09:00:00Z'), probe)
+      expect(second.endpoints.b!.recordedAt).toBe('2026-12-06')
+      await expect(probeChain('monad', urls, null, now, probe)).rejects.toThrow(/probe b failed, profile not written/)
+      await expect(probeChain('monad', { b: urls.b }, first, now, probe)).rejects.toThrow(/no monad endpoint answered/)
+    } finally {
+      console.warn = quiet
+    }
   })
 
   test('freshEmulation refuses a stale recorded profile and an unknown endpoint', () => {

@@ -289,7 +289,7 @@ each a refusal or a path a session could not take before:
   keep the owner from enabling. The owner is told before signing: while the account is paused the renewal summary
   opens with "A guardian key has paused Mamoru on this Safe. This renewal ends that pause: approve it only if you know
   why it was paused" (read live at the prepare block), and the renew row's title says the account is paused
-  (`FundingView.approval.paused`, read with the chain usage, at most 10 minutes old).
+  (`FundingView.approval.paused`, read with the chain usage, at most an hour old; the signed renewal summary reads it live).
 - The swap deadline `SwapRouter02.multicall(deadline, [])` (#140), accepted only in its exact 100-byte empty encoding,
   after the generation and pause checks. The v4 grants never carried it (V1 refuses it); v5 grants carry it under the
   policy, so a pause stops it too.
