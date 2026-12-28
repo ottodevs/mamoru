@@ -9,25 +9,32 @@ import { strategiesCopy as copy, type StrategyId } from './strategies.ts'
 import { choiceOf, idOf, MIX_POLICY } from './strategy-choice.ts'
 
 type Move = OwnerTxToSign & { strategyMove: NonNullable<OwnerTxToSign['strategyMove']> }
-/** What the passkey signs for `strategy`, and until when it is good. */
-export type Asked = { strategy: StrategyId; expiresAt: string } & ({ challenge: StrategyChallenge } | { tx: Move })
+/**
+ * What the passkey signs for `strategy`. `of` names what the owner reads before it: an approval begun over one never signs
+ * another. `terms`: what the transaction does; `pauseEnds`: also that it ends a guardian's pause, which is said apart.
+ */
+export type Asked = { strategy: StrategyId; of: string; askedAt: number } & ({ challenge: StrategyChallenge } | { tx: Move; terms: readonly string[]; pauseEnds: boolean })
 type Proof = Omit<SignInRequest, 'token'>
 
-/** The prompt and the way back take time: less than this left is expired. */
-const MARGIN_MS = 15_000
+/**
+ * Both kinds are good for five minutes at the server. Counted from when they were asked for, on this device's own clock,
+ * so one that is wrong does not matter: old after four, to leave the prompt its minute, and asked for again after three.
+ */
+const GOOD_MS = 4 * 60_000
+export const RENEW_MS = 3 * 60_000
 const PROMPT_MS = 60_000
-export const stillGood = (a: Asked, now: number = Date.now()): boolean => Date.parse(a.expiresAt) - now > MARGIN_MS
+export const stillGood = (a: Asked, now: number = Date.now()): boolean => now - a.askedAt < GOOD_MS
 
 /** Asks the Worker whether the account may choose `strategy` now, and for what its owner has to sign. `move`: the first `70 / 30`. */
 export async function askToSign(api: ApiClient, accountKey: string, strategy: StrategyId, move: boolean): Promise<Asked> {
-  if (!move) {
-    const challenge = await api.strategyChallenge(accountKey, choiceOf(strategy))
-    return { strategy, expiresAt: challenge.expiresAt, challenge }
-  }
+  const askedAt = Date.now()
+  if (!move) return { strategy, of: strategy, askedAt, challenge: await api.strategyChallenge(accountKey, choiceOf(strategy)) }
   const { strategyMove, ...tx } = await api.strategyMovePrepare(accountKey, { policyId: MIX_POLICY })
-  // An operator that does not say what it built: nothing to check the summary against, so nothing to sign.
-  if (!strategyMove) throw new Error(copy.review.failed)
-  return { strategy, expiresAt: tx.expiresAt, tx: { ...tx, strategyMove } }
+  const line = copy.review.pauseEnds
+  const pauseEnds = strategyMove?.pauseEnds === true
+  // One that does not say what it built, or what it ends, cannot be read before it is signed.
+  if (!strategyMove || !tx.summary.length || pauseEnds !== tx.summary.includes(line)) throw new Error(copy.review.failed)
+  return { strategy, of: tx.safeTxHash, askedAt, tx: { ...tx, strategyMove }, terms: tx.summary.filter((l) => l !== line), pauseEnds }
 }
 
 export const signWithPasskey = (accountKey: string, asked: Asked, signal: AbortSignal): Promise<Proof> =>
@@ -38,16 +45,22 @@ export const signWithPasskey = (accountKey: string, asked: Asked, signal: AbortS
 /** The answer itself says that the choice was not taken. Anything else (none, a proxy's) may have come after it was. */
 const saidNo = (e: unknown): e is ApiRequestError => e instanceof ApiRequestError && !!e.code && e.code !== 'OPERATOR_ERROR' && (e.status < 500 || e.status === 503)
 
-/** `message` null: nothing more to say (the owner closed the stage, or `prompt` tells them). `sent`: a signature left the device. */
-export type Approval = { ok: true; sent: true } | { ok: false; sent: boolean; message: string | null; prompt?: PasskeyProblem }
+/** Whether `v` has this choice, made after `before`, as the newest one. */
+export const taken = (v: StrategyView | null, strategy: StrategyId, before: number): boolean => !!v?.choice && v.choice.id > before && idOf(v.choice) === strategy
+
+/**
+ * `sent`: a signature left the device. `message` null: nothing more to say (the owner closed the stage, or `prompt` tells
+ * them). `unsure`: nobody could say what became of it, so nothing else is signed until that is read.
+ */
+export type Approval = { ok: true; sent: true } | { ok: false; sent: false; message: string | null; prompt?: PasskeyProblem } | { ok: false; sent: true; message: string; unsure?: true }
 
 /**
  * Signs `asked` and sends it. `ok` only when the Worker, read again, has this choice as the newest one: what is shown is
- * what it answers, never what was signed. `before`: the newest choice until now. `sign` runs at once, inside the gesture.
+ * what it answers, never what was signed. `before`: the newest choice until now. `sign` runs at once, inside the gesture;
+ * `onSend` once the signature is on its way, when closing the stage no longer stops it. `read` null: it could not be read.
  */
-export async function approveStrategy(d: { api: ApiClient; accountKey: string; asked: Asked; before: number; signal: AbortSignal; sign: () => Promise<Proof>; read: () => Promise<StrategyView | null> }): Promise<Approval> {
+export async function approveStrategy(d: { api: ApiClient; accountKey: string; asked: Asked; before: number; signal: AbortSignal; sign: () => Promise<Proof>; onSend?: () => void; read: () => Promise<StrategyView | null> }): Promise<Approval> {
   const { api, accountKey, asked } = d
-  const taken = (v: StrategyView | null) => !!v?.choice && v.choice.id > d.before && idOf(v.choice) === asked.strategy
   if (!stillGood(asked)) return { ok: false, sent: false, message: copy.review.expired }
   let proof: Proof
   try {
@@ -59,15 +72,42 @@ export async function approveStrategy(d: { api: ApiClient; accountKey: string; a
   }
   // The stage was closed over the prompt: that is a no.
   if (d.signal.aborted) return { ok: false, sent: false, message: null }
+  d.onSend?.()
+  /** What the answer said when it was a no: a refusal, or a transaction that did not run. */
+  let no: string | null = null
+  let answered = true
   try {
-    if ('tx' in asked) await api.strategyMove(accountKey, { prepareId: asked.tx.prepareId, ...proof, strategyMove: asked.tx.strategyMove })
-    else await api.strategyChoose(accountKey, { ...choiceOf(asked.strategy), token: asked.challenge.token, ...proof })
+    if ('tx' in asked) {
+      const op = await api.strategyMove(accountKey, { prepareId: asked.tx.prepareId, ...proof, strategyMove: asked.tx.strategyMove })
+      if (op.state === 'failed') no = copy.review.failed
+    } else await api.strategyChoose(accountKey, { ...choiceOf(asked.strategy), token: asked.challenge.token, ...proof })
   } catch (e) {
-    // Also when it came too late (STRATEGY_CHALLENGE_EXPIRED): what the account runs is read before anybody is asked to
-    // approve again. An assertion is the whole choice, so a stored one is done; a transaction may not have left.
-    const now = await d.read()
-    if (!('tx' in asked) && taken(now)) return { ok: true, sent: true }
-    return { ok: false, sent: true, message: saidNo(e) ? e.message : copy.unsure }
+    if (saidNo(e)) no = e.message
+    else answered = false
   }
-  return taken(await d.read()) ? { ok: true, sent: true } : { ok: false, sent: true, message: copy.unsaved }
+  // Also when it came too late (STRATEGY_CHALLENGE_EXPIRED): what the account runs is read before anybody is asked to
+  // approve again. An assertion is the whole choice, so a stored one is done whatever was answered; a transaction may not
+  // have left, or not have run.
+  const now = await d.read()
+  if (taken(now, asked.strategy, d.before) && (!('tx' in asked) || (answered && no === null))) return { ok: true, sent: true }
+  if (no !== null && now) return { ok: false, sent: true, message: no }
+  return { ok: false, sent: true, unsure: true, message: answered && no === null ? copy.unsaved : copy.unsure }
+}
+
+/** An approval that left and is not settled: on its way, or with an answer nobody could read. */
+export type Pending = { state: 'sending' } | { state: 'unsure'; strategy: StrategyId; before: number; move: boolean; message: string }
+const pending = new Map<string, Pending>()
+const listeners = new Set<() => void>()
+/** By account, for as long as the page lives: a stage that is closed and opened again finds it, and signs nothing over it. */
+export const pendingApproval = {
+  get: (accountKey: string): Pending | null => pending.get(accountKey) ?? null,
+  set: (accountKey: string, p: Pending | null): void => {
+    if (p) pending.set(accountKey, p)
+    else pending.delete(accountKey)
+    for (const l of listeners) l()
+  },
+  subscribe: (l: () => void): (() => void) => {
+    listeners.add(l)
+    return () => void listeners.delete(l)
+  },
 }

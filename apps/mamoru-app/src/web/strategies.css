@@ -658,6 +658,10 @@
   text-align: center;
   color: var(--color-alert-ink);
 }
+/* Focused only when the button that was there is gone. */
+.sg-error:focus {
+  outline: none;
+}
 .sg .sg-hold {
   position: relative;
   min-width: 270px;

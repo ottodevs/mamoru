@@ -2268,14 +2268,14 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const choosable = !!strategyView && !past && canChoose(f)
   const strategiesNotice =
     choosable && tab === 'portfolio' && !empty && !cases.length && !strategyView.choice && !strategyView.keptPools && !sessionData?.readOnly && security.sec?.known === true && security.sec.level >= 1 ? <StrategiesNotice onOpen={() => setStage('portfolio')} /> : null
-  const strategyAt = choosable ? strategyNow(strategyView, f, opList) : null
+  const strategyAt = choosable && !ops.isPending ? strategyNow(strategyView, f, opList) : null
   // The history is not polled between two steps of a change: each reading of the account asks for it again until it ends.
-  const changing = strategyAt?.state === 'moving'
+  const changing = !!strategyAt && strategyAt.state !== 'set'
   useEffect(() => {
     if (changing) void qc.invalidateQueries({ queryKey: queryKeys.ops(accountKey) })
   }, [changing, funding.dataUpdatedAt, qc, accountKey])
   const strategyRow = strategyAt ? <StrategyRow {...strategyAt} {...(sessionData?.readOnly ? {} : { onChange: () => setStage('positions') })} /> : null
-  const stageOffered = strategiesNotice !== null || (strategyRow !== null && tab === 'positions')
+  const stageOffered = strategiesNotice !== null || (strategyRow !== null && tab === 'positions' && !sessionData?.readOnly)
   useEffect(() => {
     // Its chunk is here before the tap.
     if (stageOffered) return whenIdle(() => void StrategyFlow.preload().catch(() => undefined))
@@ -2515,7 +2515,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
           while it was away (#235's glow) survive a tab switch. */}
       {tab === 'history' && (example || historyNone) ? <EmptyPointer line={example ? exampleCopy.history : depositFirstCopy.historyNever} testid="history-empty" onAdd={example ? () => setExampleAsked(false) : undefined} /> : null}
       <div className="tab-history" hidden={tab !== 'history' || example || historyNone} data-testid="tab-history">
-        <History ops={opList} {...(choices ? { choices } : {})} onRetry={retry} loaded={ops.isSuccess && (!strategiesOn || !strategy.isPending)} pending={ops.isPending} live={noPositions ? null : (plan?.id ?? null)} />
+        <History ops={opList} {...(choices ? { choices } : {})} onRetry={retry} loaded={ops.isSuccess && (!strategiesOn || !strategy.isPending)} pending={ops.isPending || (strategiesOn && strategy.isPending)} live={noPositions ? null : (plan?.id ?? null)} />
       </div>
       <SiteFooter />
 
@@ -2546,7 +2546,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
           ) : null}
         </>
       ) : null}
-      {stage && f && strategyView ? (
+      {stage && f && strategyView && !sessionData?.readOnly ? (
         <Suspense fallback={null}>
           <StrategyFlow accountKey={accountKey} f={f} ops={ops.data ? opList : null} byPool={apy.data?.byPool} view={strategyView} from={stage} onClose={() => setStage(null)} />
         </Suspense>

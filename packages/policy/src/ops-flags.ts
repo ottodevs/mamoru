@@ -387,7 +387,7 @@ export const SESSION_FLAG_FIELDS = Object.fromEntries(
     const d: OpsFlagDef = OPS_FLAGS[f]
     return d.sessionField ? [[f, d.sessionField]] : []
   }),
-) as Record<string, 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand' | 'settingsMenu' | 'withdrawTiers' | 'vsBenchmarks' | 'accountSecurity' | 'recoveryKitCopy' | 'recoveryAlertBanner' | 'strategies'>
+) as Record<string, NonNullable<OpsFlagDef['sessionField']>>
 
 /** Every flag off: the value of `readOpsFlags` / the engine settings `flags` with no rows. For defaults and tests. */
 export const allFlagsOff = (): Record<OpsFlagName, boolean> => Object.fromEntries(Object.keys(OPS_FLAGS).map((f) => [f, false])) as Record<OpsFlagName, boolean>

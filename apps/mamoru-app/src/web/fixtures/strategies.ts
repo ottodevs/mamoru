@@ -5,8 +5,10 @@
 //   nocost    offered, with a history that says nothing of what an operation costs
 //   refused   the Worker says no before the approval; expired: it says no to the first approval
 //   unsure    the first approval is taken and its answer is lost; silent: it is lost and nothing was taken
+//   unread    the first approval is taken, and the strategy cannot be read just after it
+//   slow      an approval takes five seconds to be answered
 //   paused    a guardian had paused Mamoru: signing `70 / 30` ends that
-// An approval runs its change in front of you: a few steps, then the new mix.
+// An approval runs its change in front of you: a few steps, then the new mix. `window.strategyCalls` lists what was asked for.
 import type { FundingView, Hex0x, OpView, OwnerTxToSign, StrategyChoiceView, StrategyMoveInput, StrategyView } from '@mamoru/domain'
 import { ApiRequestError, type ApiClient } from '../api/client.ts'
 import { choiceOf, idOf, MIX_POLICY } from '../lib/strategy-choice.ts'
@@ -14,7 +16,7 @@ import type { StrategyId } from '../lib/strategies.ts'
 import { FIXTURE_ADDRESS } from './empty-account.ts'
 import { dashboardHeld, dashboardV23, heldOps, strategyOps, v23Ops } from './money.ts'
 
-export const STRATEGY_CASES = ['offered', 'kept', 'vault', 'mix', 'nocost', 'refused', 'expired', 'unsure', 'silent', 'paused'] as const
+export const STRATEGY_CASES = ['offered', 'kept', 'vault', 'mix', 'nocost', 'refused', 'expired', 'unsure', 'silent', 'unread', 'slow', 'paused'] as const
 export type StrategyCase = (typeof STRATEGY_CASES)[number]
 
 const ago = (min: number) => new Date(Date.now() - min * 60_000).toISOString()
@@ -45,7 +47,7 @@ const lost = () => Promise.reject(new TypeError('Failed to fetch'))
 
 type Methods = Pick<ApiClient, 'strategy' | 'strategyKeep' | 'strategyChallenge' | 'strategyChoose' | 'strategyMovePrepare' | 'strategyMove'>
 
-export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promise<T>): { methods: Methods; funding: () => FundingView; ops: () => OpView[]; calls: string[] } {
+export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promise<T>): { methods: Methods; funding: () => FundingView; ops: () => OpView[] } {
   const row = (id: number, s: StrategyId, min: number): StrategyChoiceView => {
     const c = choiceOf(s)
     return { id, strategy: c.strategy, policyId: c.strategy === 'policy' ? c.policyId : null, approvedAt: ago(min) }
@@ -58,6 +60,8 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
   /** The owner's transaction for `70 / 30` is on chain; its trades are not. */
   let signed = false
   const calls: string[] = []
+  if (typeof window !== 'undefined') (window as { strategyCalls?: string[] }).strategyCalls = calls
+  let unread = 0
   const view = (): StrategyView => ({ choice: choices[0] ?? null, keptPools: kept, choices })
   const base = ops
 
@@ -85,6 +89,10 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
   const methods: Methods = {
     strategy: () => {
       calls.push('strategy')
+      if (unread > 0) {
+        unread--
+        return delay(null).then(() => no(503, 'UNAVAILABLE', 'Mamoru could not read your strategy just now.'))
+      }
       return delay(view())
     },
     strategyKeep: () => {
@@ -94,6 +102,7 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
     },
     strategyChallenge: (_k, choice) => {
       calls.push(`challenge:${choice.strategy}`)
+      if (choices[0] && choices[0].strategy === choice.strategy) return delay(null).then(() => no(409, 'STRATEGY_IN_FORCE', 'Your account already runs this strategy.'))
       if (start === 'refused' && first) {
         first = false
         return delay(null).then(() => no(409, 'BRIDGE_IN_FLIGHT', 'USDC is on its way between your networks. Choose once it lands.'))
@@ -117,14 +126,19 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
         first = false
         return delay(null).then(lost)
       }
-      return delay(view())
+      if (first && start === 'unread') {
+        first = false
+        unread = 3
+      }
+      return start === 'slow' ? new Promise((r) => setTimeout(() => r(view()), 5_000)) : delay(view())
     },
     strategyMovePrepare: () => {
       calls.push('move-prepare')
       const tx: OwnerTxToSign = {
         safe: FIXTURE_ADDRESS,
         chainId: 8453,
-        safeTxHash: `0x${'c'.repeat(64)}` as Hex0x,
+        // Its salts are new each time, so its hash is too.
+        safeTxHash: `0x${calls.length.toString(16).padStart(64, 'c')}` as Hex0x,
         credentialIds: ['Zml4dHVyZQ'],
         summary: [
           ...(start === 'paused' ? ['A guardian key has paused Mamoru on this Safe. This approval ends that pause: approve it only if you know why it was paused'] : []),
@@ -155,8 +169,13 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
       const op: OpView = { opId: `own-${c.id}-renew`, kind: 'renew', state: 'submitted', strategyMove: true, choice: { id: c.id, strategy: 'policy', running: true }, updatedAt: new Date().toISOString() }
       ops = [op, ...base]
       run(c, 4000)
+      // Lost on its way back: the history has it.
+      if (first && start === 'unsure') {
+        first = false
+        return delay(null).then(lost)
+      }
       return delay(op)
     },
   }
-  return { methods, funding: () => ({ ...strategyFunding(mix), ...(signed ? { approval: strategyFunding('mix').approval! } : {}) }), ops: () => ops, calls }
+  return { methods, funding: () => ({ ...strategyFunding(mix), ...(signed ? { approval: strategyFunding('mix').approval! } : {}) }), ops: () => ops }
 }

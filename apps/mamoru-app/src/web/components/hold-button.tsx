@@ -1,6 +1,6 @@
 // otto/mamoru#617: a button held for a moment and let go. It approves when the finger leaves it, not when it fills: that is
 // the gesture a browser accepts for a passkey prompt on touch. A keyboard, a screen reader and reduced motion just press it.
-import { useEffect, useRef, useState, type PointerEvent } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from 'react'
 import { reducedMotion } from './motion.tsx'
 
 export const HOLD_MS = 700
@@ -8,7 +8,7 @@ export const HOLD_MS = 700
 /** A press made by a screen reader or a script: no size, or a mouse with no weight. */
 const virtual = (e: PointerEvent) => (e.width === 0 && e.height === 0) || (e.width === 1 && e.height === 1 && e.pressure === 0 && e.pointerType === 'mouse')
 
-export function HoldButton({ label, more, letGo, short, busy, disabled = false, onApprove, testid }: { label: string; /** What a screen reader adds to the label. */ more: string; /** Said once it is full. */ letGo: string; /** Said after a tap that was too short. */ short: string; busy: string | null; disabled?: boolean; onApprove: () => void; testid?: string }) {
+export function HoldButton({ label, more, letGo, short, busy, disabled = false, of, onApprove, testid }: { /** What it approves. A press over another one is let go: the owner reads it, and holds again. */ of?: string; label: string; /** What a screen reader adds to the label. */ more: string; /** Said once it is full. */ letGo: string; /** Said after a tap that was too short. */ short: string; busy: string | null; disabled?: boolean; onApprove: () => void; testid?: string }) {
   const [state, setState] = useState<'idle' | 'holding' | 'full' | 'short'>('idle')
   /** The press being held. Gone as soon as it leaves the button: coming back does not take it up again. */
   const press = useRef<{ id: number; since: number } | null>(null)
@@ -16,6 +16,15 @@ export function HoldButton({ label, more, letGo, short, busy, disabled = false, 
   /** The last press came from a screen reader or a script, which cannot hold. */
   const pressed = useRef(false)
   useEffect(() => () => clearTimeout(timer.current), [])
+  // Before the browser can hear the finger leave.
+  useLayoutEffect(
+    () => () => {
+      press.current = null
+      clearTimeout(timer.current)
+      setState('idle')
+    },
+    [of],
+  )
   const off = disabled || busy !== null
   const held = state === 'holding' || state === 'full'
   // The page scrolls under a press, or the button goes off: that hand is not approving. `scroll` does not bubble, so it is
@@ -55,9 +64,8 @@ export function HoldButton({ label, more, letGo, short, busy, disabled = false, 
       type="button"
       className="sign-btn sg-hold"
       data-hold={state}
-      disabled={disabled}
-      // Not `disabled` while it works: a keyboard would lose its place, and a refusal gives the button back.
-      aria-disabled={busy !== null || undefined}
+      // Not `disabled`, while it waits or works: a keyboard would lose its place, and both end by giving the button back.
+      aria-disabled={off || undefined}
       data-testid={testid}
       onPointerDown={(e) => {
         pressed.current = virtual(e)

@@ -30,10 +30,10 @@ export const queryKeys = {
 
 const TERMINAL = new Set(['confirmed', 'failed'])
 
-/** otto/mamoru#617: what the owner chose, read only where the session's `strategies` is on. */
+/** otto/mamoru#617: what the owner chose, here or on another device; read only where the session's `strategies` is on. */
 export function useStrategy(accountKey: string, enabled: boolean) {
   const api = useApi()
-  return useQuery({ queryKey: queryKeys.strategy(accountKey), queryFn: () => api.strategy(accountKey), enabled, staleTime: 30_000 })
+  return useQuery({ queryKey: queryKeys.strategy(accountKey), queryFn: () => api.strategy(accountKey), enabled, staleTime: 30_000, refetchInterval: 60_000, refetchOnWindowFocus: true })
 }
 
 export function useConfig() {

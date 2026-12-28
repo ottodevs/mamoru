@@ -25,46 +25,68 @@ export const needsMove = (s: StrategyId, f: FundingView): boolean => s === 'mix'
 
 /**
  * What the account does for its newest choice (ST-02, ST-14). `strategy` null: none is in force. A stopped account has none
- * until it runs again, and `70 / 30` is in force only while the account runs its policy. `moving`: the engine is on its
- * way there. `signing`: the transaction that puts it on `70 / 30` is not on chain yet.
+ * until it runs again, and `70 / 30` is in force only while the account runs its policy: until then it is `next` while its
+ * transaction is on its way (`signing`), and `lapsed` when there is none. `moving`: the engine is on its way there.
  */
-export function strategyNow(view: StrategyView | undefined, f: FundingView, ops: readonly OpView[], now: number = Date.now()): { strategy: StrategyId | null; state: 'moving' | 'signing' | 'set' } {
+export type StrategyNow = { strategy: StrategyId | null; state: 'moving' | 'signing' | 'set'; next?: StrategyId; lapsed?: true }
+export function strategyNow(view: StrategyView | undefined, f: FundingView, ops: readonly OpView[], now: number = Date.now()): StrategyNow {
   const choice = view?.choice
   if (!choice || !canChoose(f)) return { strategy: null, state: 'set' }
   const strategy = idOf(choice)
   if (needsMove(strategy, f)) {
     // Confirmed a moment ago counts too: the account's own read can be a poll behind it.
     const signing = ops.some((o) => o.strategyMove && (o.choice === undefined || o.choice.id === choice.id) && (!TERMINAL.has(o.state) || (o.state === 'confirmed' && now - Date.parse(o.updatedAt) < JUST_MS)))
-    return signing ? { strategy, state: 'signing' } : { strategy: null, state: 'set' }
+    return signing ? { strategy: null, next: strategy, state: 'signing' } : { strategy: null, state: 'set', lapsed: true }
   }
   const steps = ops.filter((o) => o.choice?.id === choice.id)
   // The engine starts on its next review: until its first step, a new choice with something to move is on its way too.
   const mix = mixNow(f)
-  const due = !steps.length && now - Date.parse(choice.approvedAt) < FIRST_STEP_MS && (mix.pools > 0 || (strategy === 'vault' ? mix.bitcoin > 0 : mix.bitcoin === 0))
+  const due = !steps.length && now - Date.parse(choice.approvedAt) < FIRST_STEP_MS && (f.positions.some((p) => leaves(p, DUST_USDC)) || (strategy === 'vault' ? mix.bitcoin > 0 : mix.bitcoin === 0))
   return { strategy, state: due || steps.some((o) => o.choice!.running) ? 'moving' : 'set' }
 }
 
 const big = (v: string | undefined): bigint => BigInt(v ?? 0)
-const worth = (p: FundingView['positions'][number]): bigint => (p.valueUsdc !== undefined ? big(p.valueUsdc) : big(p.amountUsdc))
+type Position = FundingView['positions'][number]
+const worth = (p: Position): bigint => (p.valueUsdc !== undefined ? big(p.valueUsdc) : big(p.amountUsdc))
+/** USDC/USDT positions stay as they are (ST-08); any other pool is left when it is worth more than `floor`. */
+const stays = (p: Position): boolean => !p.vault && /USDT/.test(p.pool)
+const leaves = (p: Position, floor: bigint): boolean => !p.vault && !stays(p) && worth(p) > floor
 
-/** Where the capital is, in basis points. A part under half a percent is left out: it would read as 0 %. */
-export function mixNow(f: FundingView): Mix {
-  const sum = (xs: bigint[]) => xs.reduce((a, b) => a + b, 0n)
+const sum = (xs: bigint[]): bigint => xs.reduce((a, b) => a + b, 0n)
+/** `v` of `total` in basis points. A part under half a percent is left out: it would read as 0 %. */
+const partOf = (v: bigint, total: bigint): number => {
+  const bps = total > 0n ? Number((v * 10_000n) / total) : 0
+  return bps >= 50 ? bps : 0
+}
+function valueOf(f: FundingView) {
   const parts = {
     vault: sum(f.positions.filter((p) => p.vault).map(worth)),
     pools: sum(f.positions.filter((p) => !p.vault).map(worth)),
     bitcoin: sum((f.idle ?? []).filter((t) => t.held).map((t) => big(t.valueUsdc))),
     idle: f.idle ? sum(f.idle.filter((t) => !t.held).map((t) => big(t.valueUsdc))) : big(f.usdc),
   }
-  const total = sum(Object.values(parts))
-  const bps = (v: bigint) => (total > 0n ? Number((v * 10_000n) / total) : 0)
-  const seen = (v: bigint) => (bps(v) >= 50 ? bps(v) : 0)
-  return total > 0n ? { vault: seen(parts.vault), pools: seen(parts.pools), bitcoin: seen(parts.bitcoin), idle: seen(parts.idle) } : { vault: 0, pools: 0, bitcoin: 0, idle: 10_000 }
+  return { parts, total: sum(Object.values(parts)) }
+}
+
+/** Where the capital is. */
+export function mixNow(f: FundingView): Mix {
+  const { parts, total } = valueOf(f)
+  return total > 0n ? { vault: partOf(parts.vault, total), pools: partOf(parts.pools, total), bitcoin: partOf(parts.bitcoin, total), idle: partOf(parts.idle, total) } : { vault: 0, pools: 0, bitcoin: 0, idle: 10_000 }
+}
+
+/**
+ * Where it will be. A USDC/USDT position stays (ST-08), and bitcoin above its part is not sold (spec 020 HB-09), so the
+ * vault has what they leave.
+ */
+export function mixAfter(s: StrategyId, f: FundingView): Mix {
+  const pools = partOf(sum(f.positions.filter(stays).map(worth)), valueOf(f).total)
+  const bitcoin = s === 'vault' ? 0 : Math.min(Math.max(HELD.shareBps, mixNow(f).bitcoin), 10_000 - pools)
+  return { vault: 10_000 - pools - bitcoin, pools, bitcoin, idle: 0 }
 }
 
 /** The vault that lends the account's USDC (its largest one), or the first the engine would use, and its rate of the last 30 days. */
 export function vaultOf(f: FundingView, byPool: { pool: string; monthlyPct: number | null }[] | undefined): StrategyVault {
-  const largest = f.positions.filter((p) => p.vault).sort((a, b) => (worth(b) > worth(a) ? 1 : -1))[0]?.vault
+  const largest = f.positions.filter((p) => p.vault).sort((a, b) => Number(worth(b) - worth(a)))[0]?.vault
   const policy = VAULT_POLICIES.find((p) => p.policyId === f.approval?.policyId) ?? conservadorLiveV9
   const name = largest?.name ?? policy.buckets.find((b) => b.vaults?.length)!.vaults![0]!
   return { label: largest?.label ?? vaultLabel(name), ratePct: byPool?.find((b) => b.pool === name)?.monthlyPct ?? null }
@@ -92,12 +114,13 @@ export function strategyCost(s: StrategyId, f: FundingView, ops: readonly OpView
     .map((o) => big(o.facts!.gasUsdc))
   const gas = paid.length ? paid.reduce((a, b) => a + b, 0n) / BigInt(paid.length) + 1n : null
   const floor = gas === null ? DUST_USDC : gas * WORTH_ITS_OP
-  // USDC/USDT positions stay as they are (ST-08).
-  const leaving = f.positions.filter((p) => !p.vault && !/USDT/.test(p.pool) && worth(p) > floor)
+  // One without a value could be worth its exit, or not.
+  if (f.positions.some((p) => !p.vault && !stays(p) && p.valueUsdc === undefined)) return null
+  const leaving = f.positions.filter((p) => leaves(p, floor))
   const tokens = new Map<string, bigint>()
   const add = (token: string, value: bigint) => tokens.set(token, (tokens.get(token) ?? 0n) + value)
   for (const p of leaving) {
-    if (!p.amounts || p.amounts.some((a) => a.valueUsdc === undefined)) return null
+    if (!p.amounts?.length || p.amounts.some((a) => a.valueUsdc === undefined)) return null
     for (const a of p.amounts) add(a.token, big(a.valueUsdc))
   }
   if (!f.idle) return null

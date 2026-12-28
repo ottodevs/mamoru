@@ -141,8 +141,14 @@ export type StrategiesProps = {
   onKeep?: () => void
   /** Where the account's capital is today. */
   now: Mix
+  /** Where it will be with each strategy, when it is not the plain mix. */
+  after?: Record<StrategyId, Mix>
   /** The strategy in force, which is no change to choose again. */
   current?: StrategyId | null
+  /** The one whose transaction is not on chain yet. */
+  next?: StrategyId | null
+  /** What was signed is on its way: closing no longer stops it. */
+  sending?: boolean
   vault: StrategyVault
   cost: StrategyCost
   check: StrategyCheck
@@ -179,7 +185,7 @@ export function Strategies({ open, ...props }: StrategiesProps & { open: boolean
   )
 }
 
-function Stage({ dialog, onClose, onKeep, now, current: inForce = null, vault, cost, check, onRetry, onReview, onApprove, from = 'portfolio', initial = { scene: 'intro' } }: StrategiesProps & { dialog: { readonly current: HTMLDialogElement | null } }) {
+function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce = null, next = null, sending = false, vault, cost, check, onRetry, onReview, onApprove, from = 'portfolio', initial = { scene: 'intro' } }: StrategiesProps & { dialog: { readonly current: HTMLDialogElement | null } }) {
   const [scene, setScene] = useState<StrategyScene>(initial.scene)
   const [pick, setPick] = useState<StrategyId | null>(initial.pick ?? null)
   /** The scene whose words are on their way out, under the ones coming in. */
@@ -190,6 +196,7 @@ function Stage({ dialog, onClose, onKeep, now, current: inForce = null, vault, c
   const title = useRef<HTMLHeadingElement>(null)
   const stage = useRef<HTMLDivElement>(null)
   const costLine = useRef<HTMLElement>(null)
+  const alert = useRef<HTMLParagraphElement>(null)
   /** The approval in flight. A ref, not state: a second tap reads it before the first has rendered. */
   const request = useRef<AbortController | null>(null)
   // The caller's newest onClose, so its renders never start the fade out again.
@@ -253,6 +260,19 @@ function Stage({ dialog, onClose, onKeep, now, current: inForce = null, vault, c
     if (scene === 'review') new Image().src = SEAL
   }, [scene])
 
+  // Read again, the approval that nobody answered turned out to be taken.
+  const settled = check.state === 'taken' && scene === 'review'
+  useEffect(() => {
+    if (settled) go('done')
+  }, [settled])
+
+  // The approval gives its place to a refusal: whoever was on it goes to what it says.
+  const refused = check.state === 'refused'
+  useEffect(() => {
+    if (refused && (!document.activeElement || document.activeElement === document.body)) alert.current?.focus()
+  }, [refused])
+
+  const same = pick !== null && (pick === inForce || pick === next)
   const ready = cost.state === 'ready' && check.state === 'ready'
   const approve = async () => {
     if (!pick || request.current || !ready) return
@@ -294,7 +314,7 @@ function Stage({ dialog, onClose, onKeep, now, current: inForce = null, vault, c
       <form
         onSubmit={(e) => {
           e.preventDefault()
-          if (pick && pick !== inForce) go('review')
+          if (pick && !same) go('review')
         }}
       >
         <div className="sg-title">{heading(copy.choose.title, current)}</div>
@@ -315,8 +335,8 @@ function Stage({ dialog, onClose, onKeep, now, current: inForce = null, vault, c
         </div>
         <p className="sg-soon">{copy.choose.soon}</p>
         <div className="sg-foot sg-in d2">
-          <button type="submit" className="sign-btn" disabled={!pick || pick === inForce} data-testid="strategies-continue">
-            {pick && pick === inForce ? copy.current : copy.choose.go}
+          <button type="submit" className="sign-btn" disabled={!pick || same} data-testid="strategies-continue">
+            {!same ? copy.choose.go : pick === inForce ? copy.current : copy.confirming}
           </button>
           {onKeep ? (
             <button
@@ -339,7 +359,7 @@ function Stage({ dialog, onClose, onKeep, now, current: inForce = null, vault, c
         <div className="sg-review">
           {heading(copy.review.title, current)}
           <dl className="sg-rows">
-            {([['now', now], ['after', MIX_OF[pick]]] as const).map(([when, mix]) => (
+            {([['now', now], ['after', after[pick]]] as const).map(([when, mix]) => (
               <div key={when} className="sg-in d2">
                 <dt>{copy.review[when]}</dt>
                 <dd>
@@ -374,19 +394,19 @@ function Stage({ dialog, onClose, onKeep, now, current: inForce = null, vault, c
               <dd>{copy.review.later[1]}</dd>
             </div>
           </dl>
-          <p className="sg-note sg-in d3">{reviewNote(pick, now)}</p>
+          <p className="sg-note sg-in d3">{reviewNote(pick, now, after[pick])}</p>
           {check.state === 'ready' && check.warning ? (
             <p className="sg-note sg-warn" role="status" data-testid="strategies-warning">
               {check.warning}.
             </p>
           ) : null}
-          {check.state !== 'refused' && check.terms ? (
+          {(check.state === 'ready' || check.state === 'loading') && check.terms ? (
             <details className="sg-terms sg-in d3" data-testid="strategies-terms">
               <summary>{copy.review.terms}</summary>
               {check.terms.length ? (
                 <ul>
-                  {check.terms.map((line) => (
-                    <li key={line}>{line}.</li>
+                  {check.terms.map((line, i) => (
+                    <li key={i}>{line}.</li>
                   ))}
                 </ul>
               ) : (
@@ -396,8 +416,8 @@ function Stage({ dialog, onClose, onKeep, now, current: inForce = null, vault, c
           ) : null}
           <div className="sg-acts sg-in d3">
             {error || check.state === 'refused' ? (
-              <p className="sg-error" role="alert">
-                {error ?? (check.state === 'refused' ? check.message : null)}
+              <p className="sg-error" role="alert" ref={current ? alert : undefined} tabIndex={-1}>
+                {check.state === 'refused' ? check.message : error}
               </p>
             ) : null}
             {check.state === 'refused' ? (
@@ -406,14 +426,15 @@ function Stage({ dialog, onClose, onKeep, now, current: inForce = null, vault, c
                 className="sign-btn"
                 onClick={() => {
                   title.current?.focus()
+                  setError(null)
                   onRetry()
                 }}
                 data-testid="strategies-recheck"
               >
-                {copy.review.retry}
+                {check.unsure ? copy.review.recheck : copy.review.retry}
               </button>
             ) : (
-              <HoldButton label={copy.review.approve} more={copy.review.approveWith} letGo={copy.review.letGo} short={copy.review.short} busy={busy ? copy.review.approving : null} disabled={!ready} onApprove={() => void approve()} testid="strategies-approve" />
+              <HoldButton label={copy.review.approve} more={copy.review.approveWith} letGo={copy.review.letGo} short={copy.review.short} busy={sending ? copy.review.sending : busy ? copy.review.approving : null} disabled={!ready} of={check.state === 'ready' ? check.of : undefined} onApprove={() => void approve()} testid="strategies-approve" />
             )}
             <button type="button" className="sg-link" disabled={busy} onClick={() => go('choose')}>
               {copy.review.back}

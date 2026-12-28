@@ -10,10 +10,15 @@ export type StrategyCost = { state: 'loading' } | { state: 'ready'; usdc: string
 
 /**
  * Whether the owner can approve now: the Worker answered that the account may choose, and what the passkey signs is here,
- * so its prompt opens inside the gesture. `terms`: what a transaction does, line by line (the first `70 / 30` is one; empty
- * while it is read). `warning`: the line of it to read before the rest.
+ * so its prompt opens inside the gesture. `of`: which one it is; a hold over another starts again. `terms`: what a
+ * transaction does, line by line (the first `70 / 30` is one; empty while it is read). `warning`: the line of it to read
+ * before the rest. `unsure`: an approval left and nobody could say what became of it. `taken`: it was read, and it is done.
  */
-export type StrategyCheck = { state: 'loading'; terms?: readonly string[] } | { state: 'ready'; terms?: readonly string[]; warning?: string } | { state: 'refused'; message: string }
+export type StrategyCheck =
+  | { state: 'loading'; terms?: readonly string[] }
+  | { state: 'ready'; of?: string; terms?: readonly string[]; warning?: string }
+  | { state: 'refused'; message: string; unsure?: boolean }
+  | { state: 'taken' }
 
 /** The vault that would lend this account's USDC, as the app names it ("Morpho · Gauntlet USDC Prime"), and its rate of the last 30 days. */
 export type StrategyVault = { label: string; ratePct: number | null }
@@ -81,19 +86,27 @@ export const strategiesCopy = {
     letGo: 'Let go to approve',
     short: 'Keep holding',
     approving: 'Waiting for passkey',
+    sending: 'Sending…',
     back: 'Back',
+    /** The line of the transaction that says so, word for word (PAUSE_ENDS_LINE, packages/account/strategy-move). */
+    pauseEnds: 'A guardian key has paused Mamoru on this Safe. This approval ends that pause: approve it only if you know why it was paused',
+    /** The account stopped, or cannot be read, with the stage open. */
+    unavailable: 'Mamoru cannot change your strategy right now. Nothing has moved. Try again in a minute.',
+    recheck: 'Check again',
     failed: 'That did not go through. Nothing has moved. Try again.',
     expired: 'That approval expired. Nothing has moved. Approve it again.',
   },
   /** Positions (ST-14): what is in force, and the way to change it. */
-  row: { label: 'Strategy', pools: 'Your pools', moving: 'Mamoru is making the change', signing: 'Waiting for your approval to confirm', change: 'Change' },
+  row: { label: 'Strategy', pools: 'Your pools', none: 'Not set', moving: 'Mamoru is making the change', signing: 'Waiting for your approval to confirm', change: 'Change' },
   /** On the choice, for the one the account already runs. */
   current: 'Your strategy now',
+  /** And for the one whose transaction is not on chain yet. */
+  confirming: 'Waiting to confirm',
   /** After an answer that did not say, or one that says it is too late (ST-03). */
-  unsure: 'Mamoru did not answer, so your choice may have gone through. Look in Positions before you approve again.',
-  unsaved: 'Your approval went through, but your choice is not saved yet. Look in Positions in a minute.',
+  unsure: 'Mamoru did not answer. Your choice may have gone through.',
+  unsaved: 'Your approval went through, but your choice does not show yet.',
   done: { title: 'Done.', line: 'Mamoru takes it from here.', go: { portfolio: 'Back to Portfolio', positions: 'Back to Positions' } },
 }
 
 /** What the owner gives up and risks, once, right above the approval. */
-export const reviewNote = (s: StrategyId, now: Mix): string => `${now.pools > 0 ? `${strategiesCopy.review.pools} ` : ''}${strategiesCopy.review.risk[s]}`
+export const reviewNote = (s: StrategyId, now: Mix, after: Mix = MIX_OF[s]): string => `${now.pools > after.pools ? `${strategiesCopy.review.pools} ` : ''}${strategiesCopy.review.risk[s]}`

@@ -46,17 +46,17 @@ describe('the scenes', () => {
   test('review: without a cost the approval waits; one that failed can be asked for again', () => {
     for (const state of ['loading', 'unavailable'] as const) {
       const { html, text } = at({ initial: { scene: 'review', pick: 'vault' }, cost: { state } })
-      expect(html).toMatch(/<button type="button"[^>]*disabled=""[^>]*data-testid="strategies-approve"/)
+      expect(html).toMatch(/<button type="button"[^>]*aria-disabled="true"[^>]*data-testid="strategies-approve"/)
       expect(text.includes('Try again')).toBe(state === 'unavailable')
     }
   })
   test('review: the approval waits until the Worker says that the account may choose', () => {
     const { html, text } = at({ initial: { scene: 'review', pick: 'vault' }, check: { state: 'loading' } })
-    expect(html).toMatch(/<button type="button"[^>]*disabled=""[^>]*data-testid="strategies-approve"/)
+    expect(html).toMatch(/<button type="button"[^>]*aria-disabled="true"[^>]*data-testid="strategies-approve"/)
     expect(text).not.toContain('What you approve')
     const no = at({ initial: { scene: 'review', pick: 'vault' }, check: { state: 'refused', message: 'USDC is on its way between your networks.' } })
     expect(no.html).not.toContain('strategies-approve')
-    expect(no.html).toMatch(/<p class="sg-error" role="alert">USDC is on its way between your networks\.<\/p><button type="button" class="sign-btn"[^>]*>Try again</)
+    expect(no.html).toMatch(/<p class="sg-error" role="alert" tabindex="-1">USDC is on its way between your networks\.<\/p><button type="button" class="sign-btn"[^>]*>Try again</)
   })
   test('review: a transaction says what it does, and what it ends before anything else', () => {
     const check = { state: 'ready', terms: ['It opens no position in any pool', 'It closes your 1 open position'] } as const
@@ -65,9 +65,15 @@ describe('the scenes', () => {
     const paused = at({ initial: { scene: 'review', pick: 'mix' }, check: { ...check, warning: 'A guardian key has paused Mamoru' } }).text
     expect(paused).toContain('A guardian key has paused Mamoru. What you approve')
   })
+  test('review: after an approval nobody could answer for, it is read again before another', () => {
+    const { html, text } = at({ initial: { scene: 'review', pick: 'vault' }, check: { state: 'refused', message: strategiesCopy.unsure, unsure: true } })
+    expect(html).not.toContain('strategies-approve')
+    expect(text).toContain('Mamoru did not answer. Your choice may have gone through. Check again')
+  })
   test('choice: the strategy in force is no change to go on with', () => {
     const { html } = at({ initial: { scene: 'choose', pick: 'vault' }, current: 'vault' })
     expect(html).toMatch(/<button type="submit"[^>]*disabled=""[^>]*>Your strategy now</)
+    expect(at({ initial: { scene: 'choose', pick: 'mix' }, next: 'mix' }).html).toMatch(/<button type="submit"[^>]*disabled=""[^>]*>Waiting to confirm</)
     expect(at({ initial: { scene: 'choose', pick: 'mix' }, current: 'vault' }).html).toMatch(/<button type="submit" class="sign-btn" data-testid="strategies-continue">Continue</)
   })
   test('it goes back to where it was opened', () => {
@@ -98,7 +104,8 @@ describe('the words', () => {
   })
   test('ST-12: no strategy is temporary, dated, safe or without risk', () => {
     const all = (v: unknown): string => (typeof v === 'string' ? v : v && typeof v === 'object' ? Object.values(v).map(all).join(' ') : '')
-    const words = `${all(strategiesCopy)} ${strategiesCopy.sheet.lent(strategyVault)} ${STRATEGIES.map((s) => reviewNote(s, strategyNow)).join(' ')}`
+    // "Safe" the account, in the line that is signed word for word.
+    const words = `${all(strategiesCopy).replace(strategiesCopy.review.pauseEnds, '')} ${strategiesCopy.sheet.lent(strategyVault)} ${STRATEGIES.map((s) => reviewNote(s, strategyNow)).join(' ')}`
     expect(words).not.toMatch(/\b(safe|risk[- ]free|guarantee\w*|temporar\w*|provisional|for now|soon|20\d\d|january|q[1-4])\b/i)
     expect(words).not.toMatch(/—|agent|rebalanc|harvest|APY|\bwe\b/i)
   })
@@ -116,7 +123,10 @@ describe('the strategy on Positions (ST-14)', () => {
   test('its name, what is going on and the way to change it', () => {
     expect(render(<StrategyRow strategy={null} state="set" onChange={() => {}} />).text).toBe('Strategy Your pools Change')
     expect(render(<StrategyRow strategy="vault" state="moving" onChange={() => {}} />).text).toBe('Strategy 100% vault Mamoru is making the change Change')
-    expect(render(<StrategyRow strategy="mix" state="signing" onChange={() => {}} />).text).toBe('Strategy 70 / 30 Waiting for your approval to confirm Change')
+    expect(render(<StrategyRow strategy={null} next="mix" state="signing" onChange={() => {}} />).text).toBe('Strategy 70 / 30 Waiting for your approval to confirm Change')
+  })
+  test('a choice that is not in force is not called pools', () => {
+    expect(render(<StrategyRow strategy={null} state="set" lapsed onChange={() => {}} />).text).toBe('Strategy Not set Change')
   })
   test('who only looks at the account has nothing to press', () => {
     expect(render(<StrategyRow strategy="vault" state="set" />).html).not.toContain('<button')

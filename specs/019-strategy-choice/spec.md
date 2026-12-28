@@ -118,10 +118,13 @@ owner picks another.
   that is missing leaves it unknown, never smaller. How far a swap moves the price is not known before and is not in it; the
   cost paid is in the detail of the change (ST-15). The transaction of the first `70 / 30` is paid by Mamoru.
 - **ST-13a** What the passkey signs is asked for when the review opens, and again before it expires, so nothing is requested
-  between the hold and the prompt. A refusal shows there, with its reason, before anything is signed. After an approval the
-  app shows the strategy the Worker answers when it is read again, never what was signed: also when it came too late, when
-  its answer was lost, and before asking for another one. The review of the first `70 / 30` lists what its transaction does,
-  and says first, in plain sight, when it ends a pause of a guardian.
+  between the hold and the prompt. A hold belongs to what is on screen: another transaction, renewed under it, lets go of it.
+  A refusal shows there, with its reason, before anything is signed. After an approval the app shows the strategy the Worker
+  answers when it is read again, never what was signed. When the answer was lost, or that read failed, nothing else can be
+  approved, from this stage or one opened again, until the owner checks and it is read; a transaction also has to show in the
+  history or in the account. Closing the stage over the prompt is a no; once the signature is on its way it no longer stops it,
+  and the app says how it ended. The review of the first `70 / 30` lists what its transaction does, says in plain sight when
+  it ends a pause of a guardian, and offers nothing to sign when the operator did not say either.
 - **ST-14** Positions shows the strategy, the move while it runs, and a `Change` control that is always available: the
   newest choice wins, also in the middle of a move or while a signature waits to confirm. A stopped account has no strategy
   in force and shows none; started again, `100% vault` is back and `70 / 30` waits for its policy to be signed again.
