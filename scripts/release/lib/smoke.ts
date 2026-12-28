@@ -8,7 +8,31 @@ type Page = { status: number; headers: { get(name: string): string | null }; tex
 type Get = (url: string) => Promise<Page>
 const httpGet: Get = (url) => fetch(url, { redirect: 'follow' })
 
-export async function smokeTest(baseUrl: string, opts: { expectBetaBadge?: boolean; get?: Get } = {}): Promise<SmokeResult> {
+type SmokeOptions = { expectBetaBadge?: boolean; get?: Get; waitsMs?: number[] }
+
+/** Seconds after a deploy some edges still serve the version before it: the shell of one version and the assets of the
+ * other, which reads as a broken deploy (beta, 28 Dec) and in production rolls a good one back. */
+const WAITS_MS = [5_000, 10_000, 15_000]
+
+/** The smoke checks, all of them again after a wait when one fails or a request does not get through. A deploy that is
+ * really broken fails every time, 30 s later than before. */
+export async function smokeTest(baseUrl: string, opts: SmokeOptions = {}): Promise<SmokeResult> {
+  const waits = opts.waitsMs ?? WAITS_MS
+  for (let i = 0; ; i++) {
+    const last = i >= waits.length
+    try {
+      const r = await smokeOnce(baseUrl, opts)
+      if (r.ok || last) return r
+      console.log(`smoke test: ${r.checks.filter((c) => !c.ok).map((c) => `${c.name} (${c.detail})`).join('; ')}. Again in ${waits[i]! / 1000} s`)
+    } catch (e) {
+      if (last) throw e
+      console.log(`smoke test: ${e instanceof Error ? e.message : e}. Again in ${waits[i]! / 1000} s`)
+    }
+    await new Promise((resolve) => setTimeout(resolve, waits[i]))
+  }
+}
+
+async function smokeOnce(baseUrl: string, opts: SmokeOptions): Promise<SmokeResult> {
   const get = opts.get ?? httpGet
   const checks: SmokeCheck[] = []
   const base = baseUrl.replace(/\/$/, '')
