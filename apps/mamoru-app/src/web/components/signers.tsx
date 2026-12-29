@@ -178,13 +178,13 @@ export function SignersList({ accountKey, address, status, act, onChanged, guard
   const prepare = (s: Signer) =>
     address &&
     step(signersCopy.preparing, async (live) => {
-      const mod = await ensure()
+      const m = await ensure()
       // The dialog was closed (or the account changed) while the code came: no prepare goes out for it.
       if (!live()) return { kind: 'confirm', typed: '' }
       const ready =
         s.kind === 'recovery-file'
-          ? await mod.prepareFileRemoval(api, accountKey, address, s.address as Address, status.state === 'deployed' ? (status.guardians as Address[]) : [])
-          : await mod.prepareOwnerRemoval(api, accountKey, address, s.address as Address)
+          ? await m.prepareFileRemoval(api, accountKey, address, s.address as Address, status.state === 'deployed' ? (status.guardians as Address[]) : [])
+          : await m.prepareOwnerRemoval(api, accountKey, address, s.address as Address)
       return { kind: 'ready', ready }
     })
   const approve = (ready: ReadyRemoval) =>

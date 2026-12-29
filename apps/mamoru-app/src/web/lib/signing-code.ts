@@ -13,13 +13,13 @@ let guardian: GuardianLib | undefined
 let signers: SignersLib | undefined
 
 /**
- * What a screen says when its code did not arrive (nothing stays off in silence). A browser keeps a failed module for the page's
- * life, so asking again does not help: the way out is a reload.
+ * What a screen says when its code did not arrive (nothing stays off in silence). A browser may keep a failed module for the
+ * page's life, so the way out it offers is a reload, which works in all of them.
  */
 export const signingCodeFailed = 'Could not load this step. Check your connection and reload the page.'
 const asked = <T>(load: () => Promise<T>, keep: (m: T) => T): Promise<T> =>
-  load().then(keep, () => {
-    throw new Error(signingCodeFailed)
+  load().then(keep, (cause: unknown) => {
+    throw new Error(signingCodeFailed, { cause })
   })
 
 // Every screen loads through these, so `loaded()` is filled whichever asked first.
@@ -30,8 +30,11 @@ export const loadSignersLib = (): Promise<SignersLib> => asked(() => import('./s
 /** What has arrived so far, for a first render that already has it. */
 export const loaded = (): { account: AccountSecurityLib | undefined; guardian: GuardianLib | undefined; signers: SignersLib | undefined } => ({ account, guardian, signers })
 
-/** Asks for all of it; never throws (a failed chunk is asked for again by the screen that needs it). */
-export const preloadSigningCode = (): Promise<unknown> => Promise.allSettled([loadAccountSecurityLib(), loadGuardianLib(), loadSignersLib()])
+/**
+ * Asks for what the account's screens run; never throws (the screen that needs a failed one asks again). `panel`: the account has
+ * the Security panel and the signers list; without them only the recovery band is left, which runs the account-security code.
+ */
+export const preloadSigningCode = (panel: boolean): Promise<unknown> => Promise.allSettled(panel ? [loadAccountSecurityLib(), loadGuardianLib(), loadSignersLib()] : [loadAccountSecurityLib()])
 
 /** The signers list's code as that screen composes it, when both modules are here already. */
 export const loadedSignersLib = (): (SignersLib & Pick<AccountSecurityLib, 'nextFollow' | 'approveFollow'>) | null =>

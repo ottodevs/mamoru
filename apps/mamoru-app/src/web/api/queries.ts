@@ -1,6 +1,6 @@
 import type { AppConfig, FundingView, OpView, StatsView } from '@mamoru/domain'
 import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
-import { useCallback, useEffect } from 'react'
+import { useCallback, useEffect, useReducer } from 'react'
 import { ApiRequestError, useApi, type ApiClient } from './client.ts'
 import { whenIdle } from '../lib/lazy.tsx'
 
@@ -274,24 +274,56 @@ export function vsIdleQuery(api: Pick<ApiClient, 'vsIdle'>, accountKey: string |
   }
 }
 
-/** How long the last good vs-idle answer stands when the reads after it fail; past it the figures are n/a. */
+/** How long the last good vs-idle answer stands with no newer one, whatever the reason; past it the figures are n/a. */
 export const VS_IDLE_MAX_OLD_MS = 30 * 60_000
-type VsIdleRead<T> = { data: T | undefined; isError?: boolean; dataUpdatedAt?: number }
+/** Past two polls with no newer answer (a phone offline: its polls pause, they do not fail) the page says how old it is. */
+export const VS_IDLE_SAY_AGE_MS = 10 * 60_000
+type VsIdleRead<T> = { data: T | undefined; isError?: boolean; isPending?: boolean; dataUpdatedAt?: number; fetchStatus?: string }
+/** The age of the answer in hand; null for one that stands in for a read on its way (the benchmarks flag changed), which has none. */
+const vsIdleAge = <T,>(q: VsIdleRead<T>, now: number) => (q.data !== undefined && q.dataUpdatedAt ? now - q.dataUpdatedAt : null)
 /**
  * otto/mamoru#633: what the page shows of a vs-idle query. A read that fails after one that worked (a poll or a return to the
  * tab while the phone's network is still waking, a Worker error) leaves the query in `error` with the last good answer still in
  * `data`: that answer stands, for VS_IDLE_MAX_OLD_MS at most, and the page says how old it is (`vsIdleOldSince`), instead of the
- * pill turning to n/a at the first failure. Only a query that never answered, or whose answer is past the limit, shows n/a.
+ * pill turning to n/a at the first failure. Only a query that never answered, or whose answer is past the limit, shows nothing.
  */
 export function vsIdleShown<T>(q: VsIdleRead<T>, now: number = Date.now()): T | null {
   if (q.data === undefined) return null
-  if (q.isError && q.dataUpdatedAt !== undefined && now - q.dataUpdatedAt > VS_IDLE_MAX_OLD_MS) return null
-  return q.data
+  return (vsIdleAge(q, now) ?? 0) >= VS_IDLE_MAX_OLD_MS ? null : q.data
 }
 
-/** When the answer on screen was read, as an ISO time, only while the latest read failed (then the page names its age). */
+/**
+ * When the answer on screen was read, as an ISO time, for the page to name its age: while the latest read failed, or once it is
+ * VS_IDLE_SAY_AGE_MS old and no read is under way (back on the tab, the new answer is a moment off).
+ */
 export function vsIdleOldSince<T>(q: VsIdleRead<T>, now: number = Date.now()): string | null {
-  return q.isError && q.dataUpdatedAt && vsIdleShown(q, now) !== null ? new Date(q.dataUpdatedAt).toISOString() : null
+  const age = vsIdleAge(q, now)
+  if (age === null || !q.dataUpdatedAt || vsIdleShown(q, now) === null) return null
+  return q.isError || (age >= VS_IDLE_SAY_AGE_MS && q.fetchStatus !== 'fetching') ? new Date(q.dataUpdatedAt).toISOString() : null
+}
+
+/** No figure to show and one on its way: the first read, or the one after an absence longer than the limit. Skeletons, not n/a. */
+export const vsIdleComing = <T,>(q: VsIdleRead<T>, now: number = Date.now()): boolean => q.isPending === true || (vsIdleShown(q, now) === null && !q.isError && q.fetchStatus === 'fetching')
+
+/** How long until what is shown changes by the clock alone (the age appears, goes up a minute, or passes the limit); null: never. */
+export function vsIdleNextChange<T>(q: VsIdleRead<T>, now: number = Date.now()): number | null {
+  const age = vsIdleAge(q, now)
+  if (age === null || age >= VS_IDLE_MAX_OLD_MS) return null
+  if (!q.isError && age < VS_IDLE_SAY_AGE_MS) return VS_IDLE_SAY_AGE_MS - age
+  return Math.min(60_000 - (age % 60_000), VS_IDLE_MAX_OLD_MS - age)
+}
+
+/** The three above, kept true as time passes with no read ending. */
+export function useVsIdleShown<T>(q: VsIdleRead<T>): { view: T | null; oldSince: string | null; coming: boolean } {
+  const [, tick] = useReducer((n: number) => n + 1, 0)
+  const now = Date.now()
+  const next = vsIdleNextChange(q, now)
+  useEffect(() => {
+    if (next === null) return
+    const t = setTimeout(tick, next)
+    return () => clearTimeout(t)
+  })
+  return { view: vsIdleShown(q, now), oldSince: vsIdleOldSince(q, now), coming: vsIdleComing(q, now) }
 }
 
 export function useVsIdle(accountKey: string | undefined, benchmarks = false) {

@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { QueryClient, QueryObserver } from '@tanstack/react-query'
 import { ApiRequestError } from '../../src/web/api/client.ts'
-import { VS_IDLE_MAX_OLD_MS, vsIdleOldSince, vsIdleQuery, vsIdleShown } from '../../src/web/api/queries.ts'
+import { VS_IDLE_MAX_OLD_MS, VS_IDLE_SAY_AGE_MS, vsIdleComing, vsIdleNextChange, vsIdleOldSince, vsIdleQuery, vsIdleShown } from '../../src/web/api/queries.ts'
 import { TopRow } from '../../src/web/components/top-row.tsx'
 import { vsIdleFixture } from '../../src/web/fixtures/client.ts'
 import { render } from './render.ts'
@@ -173,14 +173,41 @@ describe('how long the last good answer stands (#633)', () => {
   test('while the latest read failed: shown with its age, until the limit; past it, n/a', () => {
     expect(vsIdleShown(failed, at + 60_000)).toEqual(v)
     expect(vsIdleOldSince(failed, at + 60_000)).toBe(new Date(at).toISOString())
-    expect(vsIdleShown(failed, at + VS_IDLE_MAX_OLD_MS)).toEqual(v)
-    expect(vsIdleShown(failed, at + VS_IDLE_MAX_OLD_MS + 1)).toBeNull()
-    expect(vsIdleOldSince(failed, at + VS_IDLE_MAX_OLD_MS + 1)).toBeNull()
+    expect(vsIdleShown(failed, at + VS_IDLE_MAX_OLD_MS - 1)).toEqual(v)
+    expect(vsIdleShown(failed, at + VS_IDLE_MAX_OLD_MS)).toBeNull()
+    expect(vsIdleOldSince(failed, at + VS_IDLE_MAX_OLD_MS)).toBeNull()
   })
-  test('a good latest read has no age to say and no limit', () => {
-    const ok = { data: v, isError: false, dataUpdatedAt: at }
-    expect(vsIdleShown(ok, at + 10 * VS_IDLE_MAX_OLD_MS)).toEqual(v)
-    expect(vsIdleOldSince(ok, at + 60_000)).toBeNull()
+  const good = { data: v, isError: false, dataUpdatedAt: at }
+  test('offline: the polls pause and none fails, and the answer still says its age after two of them and goes at the limit', () => {
+    const paused = { ...good, fetchStatus: 'paused' }
+    expect(vsIdleOldSince(paused, at + VS_IDLE_SAY_AGE_MS - 1)).toBeNull()
+    expect(vsIdleOldSince(paused, at + VS_IDLE_SAY_AGE_MS)).toBe(new Date(at).toISOString())
+    expect(vsIdleShown(paused, at + VS_IDLE_MAX_OLD_MS)).toBeNull()
+    expect(vsIdleComing(paused, at + VS_IDLE_MAX_OLD_MS)).toBe(false)
+  })
+  test('back on the tab, the new read under way: no note for a moment, and skeletons (never n/a) when the old answer is past the limit', () => {
+    const back = { ...good, fetchStatus: 'fetching' }
+    expect(vsIdleShown(back, at + VS_IDLE_SAY_AGE_MS)).toEqual(v)
+    expect(vsIdleOldSince(back, at + VS_IDLE_SAY_AGE_MS)).toBeNull()
+    expect(vsIdleComing(back, at + VS_IDLE_SAY_AGE_MS)).toBe(false)
+    expect(vsIdleShown(back, at + 4 * VS_IDLE_MAX_OLD_MS)).toBeNull()
+    expect(vsIdleComing(back, at + 4 * VS_IDLE_MAX_OLD_MS)).toBe(true)
+    // That read failed: n/a, and it stays so through its retries.
+    expect(vsIdleComing({ ...back, isError: true }, at + 4 * VS_IDLE_MAX_OLD_MS)).toBe(false)
+  })
+  test("an answer that stands in for a read on its way has no age: it is shown", () => {
+    const standIn = { data: v, isError: false, dataUpdatedAt: 0, fetchStatus: 'fetching' }
+    expect(vsIdleShown(standIn, at)).toEqual(v)
+    expect(vsIdleOldSince(standIn, at)).toBeNull()
+    expect(vsIdleNextChange(standIn, at)).toBeNull()
+  })
+  test('the page looks again when the clock alone changes what it shows, and not before', () => {
+    expect(vsIdleNextChange(good, at + 60_000)).toBe(VS_IDLE_SAY_AGE_MS - 60_000)
+    expect(vsIdleNextChange(good, at + VS_IDLE_SAY_AGE_MS)).toBe(60_000)
+    expect(vsIdleNextChange(failed, at + 90_000)).toBe(30_000)
+    expect(vsIdleNextChange(failed, at + VS_IDLE_MAX_OLD_MS - 10_000)).toBe(10_000)
+    expect(vsIdleNextChange(failed, at + VS_IDLE_MAX_OLD_MS)).toBeNull()
+    expect(vsIdleNextChange({ data: undefined }, at)).toBeNull()
   })
   test('several failures in a row, then a read that answers: the note goes', async () => {
     let calls = 0

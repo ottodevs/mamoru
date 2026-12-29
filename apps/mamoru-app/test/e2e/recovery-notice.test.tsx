@@ -169,7 +169,7 @@ describe('the cancel button and its code', () => {
     }
   })
   test('the preload asks for every signing module and the screens start from what arrived', async () => {
-    await preloadSigningCode()
+    await preloadSigningCode(true)
     const l = loaded()
     expect(typeof l.account?.prepareCancel).toBe('function')
     expect(l.guardian).toBeDefined()

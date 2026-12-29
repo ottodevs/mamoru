@@ -64,15 +64,15 @@ export function TopNav({ live, dots, onSignIn, inert = false }: { live?: ReactNo
   const address = accountKey ? session.data?.address : undefined
   // otto/mamoru#493, behind the /ops flag account_security: the security panel, mounted once here (every tab has this bar).
   const security = !!accountKey && session.data?.accountSecurity === true
-  // otto/mamoru#632: the signing screens' code (four chunks: account security, guardian, signers, and the panel itself) arrives
-  // while the app is idle, once the first reads have settled, never signed out and never on a saver's or 2g connection, and only
-  // for an account that has a screen that needs it. A screen that opens before it landed loads it itself (use-signing-code.ts).
+  // otto/mamoru#632: the signing screens' code (with the Security panel four chunks: account security, guardian, signers and the
+  // panel; with the recovery band alone, the first) arrives while the app is idle, once the first reads have settled, never signed
+  // out, for an /ops view or on a saver's or 2g connection, and only for an account that has a screen that needs it. A screen that opens before it landed loads it itself (use-signing-code.ts).
   const fetching = useIsFetching()
-  const needsCode = security || session.data?.recoveryAlertBanner === true
+  const needsCode = session.data?.readOnly !== true && (security || session.data?.recoveryAlertBanner === true)
   useEffect(() => {
     if (!shouldPreload({ accountKey, needed: needsCode, fetching, ...connectionNow() })) return
     return whenIdle(() => {
-      void preloadSigningCode()
+      void preloadSigningCode(security)
       if (security) void SecurityPanelHost.preload().catch(() => undefined)
     })
   }, [accountKey, needsCode, security, fetching])

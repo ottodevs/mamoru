@@ -31,7 +31,7 @@ test('the Security panel opened before its code: a loading line, then every butt
 test('a code that fails to load says so and offers a reload that works', async ({ page }) => {
   await credential(page)
   let fail = true
-  await page.route(MODULE('guardian'), (route) => (fail ? route.abort() : route.continue()))
+  await page.route(MODULE('account-security'), (route) => (fail ? route.abort() : route.continue()))
   await page.goto('/?strategies=vault&security=l1&offer')
   await page.getByTestId('security-review').click()
   await expect(page.getByTestId('security-code-failed')).toContainText('Could not load this step')
@@ -40,6 +40,38 @@ test('a code that fails to load says so and offers a reload that works', async (
   await page.getByTestId('security-review').click()
   await expect(page.getByTestId('security-code-failed')).toHaveCount(0)
   await expect(page.getByTestId('security-set-up-file')).toBeEnabled({ timeout: 15_000 })
+})
+
+test('a code that takes too long offers the reload, and the panel still opens when it lands', async ({ page }) => {
+  await credential(page)
+  let land = () => {}
+  const held = new Promise<void>((r) => (land = r))
+  await page.route(MODULE('account-security'), async (route) => {
+    await held
+    await route.continue().catch(() => undefined)
+  })
+  await page.clock.install()
+  await page.goto('/?strategies=vault&security=l1&offer')
+  await page.getByTestId('security-review').click()
+  await expect(page.locator('dialog[open]')).toContainText('Loading')
+  await page.clock.runFor(16_000)
+  await expect(page.getByTestId('security-code-failed')).toBeVisible()
+  land()
+  await expect(page.getByTestId('security-panel')).toBeVisible({ timeout: 15_000 })
+})
+
+test('the guardian code alone fails: the panel opens, and only the step that needs it says so', async ({ page }) => {
+  await credential(page)
+  await page.route(MODULE('guardian'), (route) => route.abort())
+  await page.goto('/?strategies=vault&security=l1&offer')
+  await page.getByTestId('security-review').click()
+  await expect(page.getByTestId('security-panel')).toBeVisible()
+  await expect(page.getByTestId('security-set-up-file')).toBeEnabled()
+  await page.getByTestId('security-use-safe').click()
+  await page.getByTestId('security-safe-input').fill('0x1111111111111111111111111111111111111111')
+  await page.getByTestId('security-safe-check').click()
+  await expect(page.getByTestId('security-panel')).toContainText('Could not load this step')
+  await expect(page.getByTestId('security-code-failed')).toHaveCount(0)
 })
 
 test('signers: Continue tapped before the code, the dialog closed while it comes: no prepare is sent', async ({ page }) => {
@@ -93,14 +125,15 @@ test('signed out: the signing code is never asked for', async ({ page }) => {
   expect(asked).toEqual([])
 })
 
-test('320 px: the header keeps SETTINGS on the screen beside the BETA tag', async ({ browser }) => {
+for (const width of [320, 360, 375, 390, 412])
+ test(`${width} px: the header keeps SETTINGS on the screen beside the BETA tag`, async ({ browser }) => {
   for (const q of ['settings', 'settings&envhint=beta']) {
-    const ctx = await browser.newContext({ viewport: { width: 320, height: 640 }, isMobile: true, hasTouch: true })
+    const ctx = await browser.newContext({ viewport: { width, height: 640 }, isMobile: true, hasTouch: true })
     const page = await ctx.newPage()
     await page.goto(`/?${q}`)
     const settings = (await page.getByTestId('settings-button').boundingBox())!
     expect(settings.x).toBeGreaterThanOrEqual(0)
-    expect(settings.x + settings.width).toBeLessThanOrEqual(320)
+    expect(settings.x + settings.width, q).toBeLessThanOrEqual(width)
     await ctx.close()
   }
 })

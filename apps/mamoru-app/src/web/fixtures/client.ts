@@ -223,11 +223,11 @@ const isMonad = (k: string | undefined) => k === MONAD_FIXTURE_KEY
 // comes back to the page with its network still waking.
 const vsIdleDelayMs = liveGate && typeof location !== 'undefined' ? Number(new URLSearchParams(location.search).get('vsidledelay') ?? 0) || 0 : 0
 let vsIdleFailsLeft = liveGate && typeof location !== 'undefined' ? Number(new URLSearchParams(location.search).get('vsidlefail') ?? 0) || 0 : 0
-/** One vs-idle read: marked (a browser check counts them: switching the benchmark token must make none); true when it is to fail. */
 let vsIdleAnswers = liveGate && typeof location !== 'undefined' ? Number(new URLSearchParams(location.search).get('vsidlefailafter') ?? 0) || 0 : 0
 const vsIdleFailAfter = vsIdleAnswers > 0
 // &vsidlefailfor=<n> (with vsidlefailafter): only n reads fail, then it answers again (the recovery); default: every later one fails.
 let vsIdleFailsFor = liveGate && typeof location !== 'undefined' ? Number(new URLSearchParams(location.search).get('vsidlefailfor') ?? 0) || Infinity : Infinity
+/** One vs-idle read: marked (a browser check counts them: switching the benchmark token must make none); true when it is to fail. */
 const vsIdleReadFails = (): boolean => {
   if (typeof performance !== 'undefined') performance.mark?.('fixture:vs-idle')
   if (vsIdleFailAfter) {

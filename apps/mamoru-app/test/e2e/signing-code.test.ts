@@ -26,6 +26,11 @@ test('the signers list is keyed by account and Safe: a switch never carries a pr
   expect(src).toContain('<SignersList key={`${accountKey}:${address.toLowerCase()}`}')
 })
 
+test('the Security panel is keyed the same way: nothing prepared, asked or open under one account shows under another', () => {
+  const src = readFileSync(new URL('../../src/web/components/account-security.tsx', import.meta.url), 'utf8')
+  expect(src).toContain("<SecurityPanelBody key={`${accountKey}:${address?.toLowerCase() ?? ''}`}")
+})
+
 test('one condition for the ribbon and the phone tag', () => {
   const root = readFileSync(new URL('../../src/web/routes/root.tsx', import.meta.url), 'utf8')
   const ui = readFileSync(new URL('../../src/web/components/ui.tsx', import.meta.url), 'utf8')

@@ -2,7 +2,7 @@ import type { ApyView, FundingView, PoolsResponse, WorkedView, Hex0x, MoneyInFli
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Fragment, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { ApiRequestError, useApi } from '../api/client.ts'
-import { depositArrived, engineStepMoved, FUNDING_IDLE_MS, fundingInterval, queryKeys, useApy, useEthereumSibling, useFreshFunding, useFunding, useOps, useOtherChains, useStrategy, useBridgeOut, usePools, useSession, usePrefetchStats, useStats, useVsIdle, vsIdleOldSince, vsIdleShown, useWithdrawAssets, useYieldLedger } from '../api/queries.ts'
+import { depositArrived, engineStepMoved, FUNDING_IDLE_MS, fundingInterval, queryKeys, useApy, useEthereumSibling, useFreshFunding, useFunding, useOps, useOtherChains, useStrategy, useBridgeOut, usePools, useSession, usePrefetchStats, useStats, useVsIdle, useVsIdleShown, useWithdrawAssets, useYieldLedger } from '../api/queries.ts'
 import { AssetPicker } from '../components/asset-picker.tsx'
 import { PriceDivergenceNotice } from '../components/price-divergence-notice.tsx'
 import { WithdrawReview } from '../components/withdraw-review.tsx'
@@ -1962,6 +1962,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const yieldLedger = useYieldLedger(accountKey)
   // otto/mamoru#519: the benchmarks are asked for only while the /ops flag vs_benchmarks covers the account (session).
   const vsIdle = useVsIdle(accountKey, useSession().data?.vsBenchmarks === true)
+  const vsShown = useVsIdleShown(vsIdle)
   const opList = ops.data?.ops ?? []
   // An owner prepare that was never signed is not in flight; only armed or sent ops are. Keeps funding polling
   // fast (otto/mamoru#135) while one is on its way: an activation, renewal, transfer or stop.
@@ -2516,9 +2517,9 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
           <Balance
             actions={false}
             s={s}
-            vsIdle={past ? null : vsIdleShown(vsIdle)}
-            vsIdleOld={past ? null : vsIdleOldSince(vsIdle)}
-            vsIdleLoading={!past && vsIdle.isPending}
+            vsIdle={past ? null : vsShown.view}
+            vsIdleOld={past ? null : vsShown.oldSince}
+            vsIdleLoading={!past && vsShown.coming}
             mamoruAprPct={apy.data?.monthlyPct ?? null}
             onAdd={addMoney}
             onWithdraw={() => withdraw()}
@@ -2548,7 +2549,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
             {noPositions ? (
               <IdleNote s={whole!.s} monad={hasMonad} gasWei={f.active ? f.eth : undefined} savingsWait={f.engine?.savingsWait} />
             ) : (
-              <Working plan={plan} rejoin={rejoin} f={whole!.f} poolReads={pools.data} monad={hasMonad} s={whole!.s} apy={apy.data} pools={vsIdleShown(vsIdle)?.pools ?? null} savingsUsd={vsIdleShown(vsIdle)?.savingsUsd ?? 0} firstDays={vsIdleShown(vsIdle)?.apr.reason === 'first-30-days'} price={price} otherChainsUsdc={otherChainsUsdc} stuckInFrame onStart={null} />
+              <Working plan={plan} rejoin={rejoin} f={whole!.f} poolReads={pools.data} monad={hasMonad} s={whole!.s} apy={apy.data} pools={vsShown.view?.pools ?? null} savingsUsd={vsShown.view?.savingsUsd ?? 0} firstDays={vsShown.view?.apr.reason === 'first-30-days'} price={price} otherChainsUsdc={otherChainsUsdc} stuckInFrame onStart={null} />
             )}
           </>
         )

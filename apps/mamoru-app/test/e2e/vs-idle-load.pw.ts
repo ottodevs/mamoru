@@ -85,6 +85,24 @@ test('failures in a row: the figure stays with its age; the first read that answ
   await expect(page.getByTestId('vs-idle-toggle')).toBeVisible()
 })
 
+test('offline: no poll fails, and the figure still says its age, then goes, by the clock alone', async ({ page, context }) => {
+  await page.clock.install()
+  await page.goto('/?bench')
+  await expect(page.getByTestId('vs-idle-toggle')).toBeVisible({ timeout: 10_000 })
+  await context.setOffline(true)
+  await page.clock.runFor(9 * 60_000)
+  await expect(page.getByTestId('vs-idle-old')).toHaveCount(0)
+  await page.clock.runFor(3 * 60_000)
+  await expect(page.getByTestId('vs-idle-old')).toContainText(/last read 1[12] min ago/)
+  await expect(page.getByTestId('vs-idle-toggle')).toBeVisible()
+  await page.clock.runFor(20 * 60_000)
+  await expect(page.getByTestId('vs-idle-net')).toHaveText('n/a')
+  await expect(page.getByTestId('vs-idle-old')).toHaveCount(0)
+  await context.setOffline(false)
+  await page.clock.runFor(2_000)
+  await expect(page.getByTestId('vs-idle-toggle')).toBeVisible()
+})
+
 test('failing for good: past 30 minutes the pill is n/a, and no note', async ({ page }) => {
   await page.clock.install()
   await page.goto('/?bench&vsidlefailafter=1')

@@ -5,7 +5,7 @@
 // the request goes on the next read; the band then says so until the owner moves on.
 import type { Address, RecoveryRequestView } from '@mamoru/domain'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useApi } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
 import type { ReadyCancel } from '../lib/account-security.ts'
@@ -106,9 +106,13 @@ export function RecoveryNotice({ requests, off, accountKey, cancelOn, onCancelle
     }
   }, [can])
   useEffect(() => () => void gate.current++, [])
-  // Another request (or account) than the one a step was started for: what it was doing is no longer wanted.
+  // Another request (or account) than the one a step was started for: what it was doing is no longer wanted, nor shown if that
+  // request comes back. Before the paint, so code that lands in between starts nothing.
   const targetId = target ? recoveryIdOf(target) : ''
-  useEffect(() => void gate.current++, [targetId, accountKey])
+  useLayoutEffect(() => {
+    gate.current++
+    setStep((s) => (s.flow.kind === 'idle' ? s : { of: '', flow: { kind: 'idle' } }))
+  }, [targetId, accountKey])
   const credential = storedCredential(accountKey)
 
   const run = async (request: RecoveryRequestView, what: string, fn: (live: () => boolean) => Promise<Flow>) => {

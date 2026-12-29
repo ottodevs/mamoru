@@ -3,7 +3,7 @@
 @theme {
   --color-paper: #f4f0e6;
   --color-rice: #f8f5ef;
---color-ground: #f2eee5; /* the average of the Kami A tile: what the page really shows; theme-color and the manifest use it (#631) */
+  --color-ground: #f2eee5; /* the average of the Kami A tile: what the page really shows; theme-color and the manifest use it (#631) */
   --color-ink: #0f0f0e;
   --color-wash: #d9d2c3;
   --color-emerald: #2f5d50;
