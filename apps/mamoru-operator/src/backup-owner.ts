@@ -149,6 +149,11 @@ export type BackupAccount = {
   /** otto/mamoru#613: the key that approves, when the account may approve with any of its passkeys. Absent: `webauthn`, the creation passkey. */
   approver?: { x: bigint; y: bigint }
   /**
+   * otto/mamoru#615: whether a guardian of the account is one nobody has shown Mamoru whose it is (`foundGuardians` of a status).
+   * It is never the way back that stays, and it can always be taken off. Absent: not said, and none is.
+   */
+  found?: (guardian: string) => boolean
+  /**
    * otto/mamoru#508: runs right before the send, after the simulation: a following Safe's operator reads the home's owners
    * on Base again and throws (a BackupOwnerRefusal) when they are not the set this add ends with. Nothing is sent then.
    */
@@ -269,14 +274,14 @@ export class BackupOwnerRelay {
     if (intended && !sameOwners(rm.expectedOwners, intended)) refuse(409, 'BACKUP_ORDER_MISMATCH', 'this Safe would not end with the same owners, in the same order, as your Safe on Base: nothing was prepared')
     // The account rule on this Safe after the removal: one method can be lost and the rest still sign or recover.
     const left = { ...read, owners: rm.expectedOwners }
-    this.stillRecovers(left)
+    this.stillRecovers(account, left)
     if (!isOwnerChangeOnly(rm.tx, account.safe, { op: 'remove', owner, prev: rm.prev })) throw new Error('backup-owner: the planned transaction is not the removal alone')
     return this.hold(account, { op: 'remove', owner, prev: rm.prev }, rm.tx, rm.safeTxHash, read.owners, rm.expectedOwners, left)
   }
 
   /** Asked at the prepare, at the send and once it is signed, with no read: the guardians on a Safe change only with its nonce, but the team's Safe can stop counting without it. */
-  private stillRecovers(left: Parameters<typeof guardianMethods>[0]): void {
-    if (!guardianMethods(guardiansThatCount(left, this.deps.uncounted)).ok) refuse(409, 'SIGNER_LAST_METHOD', 'removing this signer would leave this Safe with one way to sign and no way to recover: add another signer first')
+  private stillRecovers(account: Pick<BackupAccount, 'found'>, left: Parameters<typeof guardianMethods>[0]): void {
+    if (!guardianMethods(guardiansThatCount(left, (g) => this.deps.uncounted(g) || !!account.found?.(g))).ok) refuse(409, 'SIGNER_LAST_METHOD', 'removing this signer would leave this Safe with one way to sign and no way to recover: add another signer first')
   }
 
   private hold(account: BackupAccount, change: OwnerChange, tx: SafeTx, safeTxHash: Hex, owners: Address[], expectedOwners: Address[], left?: Prepared['left']): BackupOwnerToSign {
@@ -338,7 +343,7 @@ export class BackupOwnerRelay {
     const op = held.change.op === 'remove' ? { op: 'remove' as const } : {}
     if (changeLanded(cur.owners, held.change)) return { state: 'done', chainId: this.deps.chainId, safe: account.safe, backup: held.backup, owners: cur.owners, ...op }
     if (cur.nonce !== held.tx.nonce || !sameOwners(cur.owners, held.owners)) refuse(409, 'BACKUP_STALE', 'your Safe changed since this was prepared, tap again')
-    if (held.left) this.stillRecovers(held.left)
+    if (held.left) this.stillRecovers(account, held.left)
     const exec = execTransactionData(held.tx, signature!)
     await this.simulate(account.safe, exec, create)
     if (account.beforeSend) await account.beforeSend(held.expectedOwners)
@@ -356,7 +361,7 @@ export class BackupOwnerRelay {
       sent = await this.deps.send({ to: account.safe, data: exec }, (hash, nonce) => {
         // Nothing is waited for between this and the broadcast. When it throws nothing is recorded and nothing leaves.
         try {
-          if (held.left) this.stillRecovers(held.left)
+          if (held.left) this.stillRecovers(account, held.left)
         } catch (why) {
           refused = { why }
           throw why

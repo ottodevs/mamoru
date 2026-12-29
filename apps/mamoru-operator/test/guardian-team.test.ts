@@ -862,9 +862,10 @@ describe('the account record with the team on it, operator (#615)', () => {
     test('it can be removed too from an account with a Safe on another network, which a recovery file cannot be yet', async () => {
       const elsewhere = (d: ReturnType<typeof operator>) => Object.assign(d.op, { otherChainSafe: () => true })
       const d = operator({ ...has(FILE, ONE.address), teams: { ...teams, beta: ONE } })
+      d.acc.guardian = { ...proved }
       const file = await d.op.prepareGuardianRemove(ctx, { guardian: FILE })
       elsewhere(d)
-      for (const guardian of [FILE, stranger, undefined]) expect(await codeOf(d.op.prepareGuardianRemove(ctx, { guardian }))).toBe('GUARDIAN_NOT_OFFERED_REMOTE')
+      for (const guardian of [FILE, 'x', undefined]) expect(await codeOf(d.op.prepareGuardianRemove(ctx, { guardian }))).toBe('GUARDIAN_NOT_OFFERED_REMOTE')
       expect([await codeOf(d.op.submitGuardianRemove(ctx, approve(live, file))), d.w.sent]).toEqual(['GUARDIAN_NOT_OFFERED_REMOTE', []])
       const p = await d.op.prepareGuardianRemove(ctx, { guardian: ONE.address })
       expect((await d.op.submitGuardianRemove(ctx, approve(live, p))).state).toBe('done')
@@ -872,6 +873,7 @@ describe('the account record with the team on it, operator (#615)', () => {
       // Any Safe of the team is only ever on the home: the one for everybody and one of before go too, by the account rule as ever.
       const old = teamSafe(TEAM_OWNERS, 9n)
       const more = operator({ ...has(FILE, TEAM, old.address), owners: [SIGNER], teams: { ...teams, former: [old] } })
+      more.acc.guardian = { ...proved }
       elsewhere(more)
       for (const guardian of [old.address, TEAM]) expect((await more.op.submitGuardianRemove(ctx, approve(live, await more.op.prepareGuardianRemove(ctx, { guardian })))).state).toBe('done')
       const last = operator({ ...has(TEAM), owners: [SIGNER] })
@@ -908,6 +910,7 @@ describe('the account record with the team on it, operator (#615)', () => {
       const go = (d: ReturnType<typeof operator>, p: Awaited<ReturnType<typeof d.op.prepareGuardianRemove>>) => codeOf(d.op.submitGuardianRemove(ctx, approve(live, p)))
       for (const wrong of [{ threshold: 1n }, { modules: [stranger] }, { nonce: 1n }]) {
         const d = operator({ ...has(FILE, TEAM), owners: [SIGNER] })
+        d.acc.guardian = { ...proved }
         const held = await d.op.prepareGuardianRemove(ctx, { guardian: FILE })
         Object.assign(d.op, { siblingBackup: {} })
         const relays = d.op as unknown as Record<'backupOwnerRelay' | 'siblingOwnerRelay', () => { deps: { uncounted: (g: string) => boolean } }>
@@ -979,7 +982,8 @@ describe('the account record with the team on it, operator (#615)', () => {
       for (const [how, stops] of Object.entries(ways)) {
         for (const when of ['simulating', 'queued'] as const) {
           const send = async (o: World, action: (d: ReturnType<typeof operator>) => Promise<unknown>) => {
-            const d = operator({ owners: [SIGNER], ...o })
+            // The file is the one of the account's creation: one that nobody knows would not be the way back that stays.
+            const d = operator({ owners: [SIGNER], ...o }, { guardian: FILE })
             await d.w.teams!.read()
             const run = await action(d)
             d.w.set({ [when]: () => stops(d.w) })
@@ -1026,10 +1030,56 @@ describe('the account record with the team on it, operator (#615)', () => {
     })
 
     test('the one that can always go is never the way back that stays', async () => {
-      const removes = (g: Address, guardians: Address[], beta: TeamSafe | null) => codeOf(operator({ ...has(...guardians), owners: [SIGNER], teams: { ...teams, beta } }, {}, onTrial[0]).op.prepareGuardianRemove(ctx, { guardian: g }))
+      const removes = (g: Address, guardians: Address[], beta: TeamSafe | null) => codeOf(operator({ ...has(...guardians), owners: [SIGNER], teams: { ...teams, beta } }, { guardian: FILE }, onTrial[0]).op.prepareGuardianRemove(ctx, { guardian: g }))
       expect(await removes(FILE, [FILE, ONE.address], GROWN)).toBe('GUARDIAN_LAST_METHOD')
       expect(await removes(ONE.address, [FILE, ONE.address], GROWN)).toBe('ok')
       expect(await removes(FILE, [FILE, TEAM], null)).toBe('ok')
+    })
+  })
+
+  describe('a guardian nobody has shown Mamoru whose it is (#613)', () => {
+    const remove = async (d: ReturnType<typeof operator>, guardian: Address) => codeOf(d.op.submitGuardianRemove(ctx, approve(live, await d.op.prepareGuardianRemove(ctx, { guardian }))))
+    const left = (d: ReturnType<typeof operator>) => d.w.chain.held.get(RECOVERY_MODULE)!.guardians
+
+    test('it can always go, alone or beside others, with one passkey and with a Safe on another network', async () => {
+      for (const elsewhere of [false, true]) {
+        for (const beside of [[], [FILE], [TEAM], [contract]]) {
+          const d = operator({ ...has(stranger, ...beside), owners: [SIGNER] })
+          if (elsewhere) Object.assign(d.op, { otherChainSafe: () => true })
+          expect([await remove(d, stranger), left(d)]).toEqual(['ok', beside])
+        }
+      }
+    })
+
+    test('it is never the way back that stays: neither for the file, nor for the team, nor for a signer', async () => {
+      const d = operator({ ...has(stranger, FILE), owners: [SIGNER] })
+      d.acc.guardian = { ...proved }
+      expect(await codeOf(d.op.prepareGuardianRemove(ctx, { guardian: FILE }))).toBe('GUARDIAN_LAST_METHOD')
+      expect(await codeOf(operator({ ...has(stranger, TEAM), owners: [SIGNER] }).op.prepareGuardianRemove(ctx, { guardian: TEAM }))).toBe('GUARDIAN_LAST_METHOD')
+      // With another signer the file goes, held or not when that one was there.
+      const two = operator({ ...has(stranger, FILE), owners: [SIGNER, contract] })
+      two.acc.guardian = { ...proved }
+      expect([await remove(two, FILE), left(two)]).toEqual(['ok', [stranger]])
+      // Both relays of the signers are told which one it is, at the prepare and at the send.
+      const asked: unknown[] = []
+      const tell = async (a: { found: (g: string) => boolean }) => (asked.push([stranger, FILE, TEAM].map((g) => a.found(g))), {})
+      Object.assign(d.op, { backupOwnerGate: async () => null, relayFor: () => ({ prepare: tell, submit: tell }) })
+      await d.op.prepareBackupOwner(ctx, { remove: contract })
+      await d.op.submitBackupOwner(ctx, { prepareId: 'x', namedRemove: contract } as never).catch(() => {})
+      expect(asked).toEqual([[true, false, false], [true, false, false]])
+    })
+
+    test('kept by a module that is off, nothing is turned on over it, and the owner is told why and what to do', async () => {
+      const off = (guardians: Address[]) => ({ on: [], held: { [RECOVERY_MODULE]: { guardians, threshold: 1n } }, owners: [SIGNER] })
+      const why = (p: Promise<unknown>) => p.then(() => null, (e: Error & { code?: string }) => [e.code, e.message])
+      const d = operator(off([stranger]))
+      // Whether it is asked for itself or for another: the module takes none off while it is off.
+      for (const p of [d.op.prepareGuardian(ctx, await setUpBody()), d.op.prepareGuardian(ctx, { team: true }), d.op.prepareGuardianRemove(ctx, { guardian: stranger })]) expect(await why(p)).toEqual(['GUARDIAN_KEPT', expect.stringMatching(/does not know: turned on, that one could start a recovery\. .* Contact support$/)])
+      const known = operator(off([FILE]))
+      known.acc.guardian = { ...proved }
+      expect(await codeOf(known.op.prepareGuardian(ctx, await setUpBody()))).toBe('GUARDIAN_BLOCKED')
+      expect(await why(known.op.prepareGuardianRemove(ctx, { guardian: FILE }))).toEqual(['GUARDIAN_KEPT', expect.not.stringContaining('does not know')])
+      expect([d.w.sent, known.w.sent]).toEqual([[], []])
     })
   })
 
