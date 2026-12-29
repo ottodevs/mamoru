@@ -25,7 +25,7 @@ function prepared(file: Address, prepareId: string, livesMs: number) {
 }
 
 /** `log`: what reached the Worker and the passkey, in order. `refuse`: the code the first send is answered with. `lost`: the send lands and its answer does not arrive. */
-async function open(page: Page, { refuse, lost = false, firstLives = 30 * 60_000 }: { refuse?: string; lost?: boolean; firstLives?: number } = {}) {
+async function open(page: Page, { refuse, times = 1, lost = false, firstLives = 30 * 60_000 }: { refuse?: string; times?: number; lost?: boolean; firstLives?: number } = {}) {
   const log: string[] = []
   await page.exposeFunction('noteAsked', () => void log.push('passkey'))
   await page.addInitScript(() => {
@@ -53,7 +53,7 @@ async function open(page: Page, { refuse, lost = false, firstLives = 30 * 60_000
       return void (await r.fulfill({ json: { state: 'deployed', chainId: 8453, safe: SAFE.toLowerCase(), moduleEnabled: true, module: MODULE.address, guardians: [made] } }))
     }
     log.push(`send ${(r.request().postDataJSON() as { prepareId: string }).prepareId}`)
-    if (refuse && log.filter((l) => l.startsWith('send')).length === 1) return void (await r.fulfill({ status: 410, json: { error: 'that approval expired, tap again', code: refuse } }))
+    if (refuse && log.filter((l) => l.startsWith('send')).length <= times) return void (await r.fulfill({ status: 410, json: { error: 'that approval expired, tap again', code: refuse } }))
     if (lost) return void (await r.abort())
     await r.fulfill({ json: { state: 'done', status: {} } })
   })
@@ -119,9 +119,38 @@ test('a send that landed and whose answer was lost is told as added', async ({ p
 test('an approval that ran out before the tap is prepared again for the same file, and says to tap once more', async ({ page }) => {
   const log = await open(page, { firstLives: 1_000 })
   await page.getByTestId('second-way-approve-button').click()
-  await expect(page.getByTestId('second-way-error')).toContainText('Approve it now')
+  await expect(page.getByTestId('second-way-error')).toContainText('Approve once more')
   expect(log).toEqual(['prepare', 'prepare'])
   await page.getByTestId('second-way-approve-button').click()
   await expect(page.getByTestId('file-not-yet')).toBeVisible()
   expect(log).toEqual(['prepare', 'prepare', 'passkey'])
+})
+
+test('an approval that ran out while the file was saved is not sent: the file takes a new one', async ({ page }) => {
+  await page.clock.install()
+  const log = await open(page, { firstLives: 60_000 })
+  await page.getByTestId('second-way-approve-button').click()
+  await saveAndPick(page)
+  await page.clock.fastForward(120_000)
+  await page.getByTestId('file-check-password').fill(PASSWORD)
+  await page.getByTestId('file-check').click()
+  await page.getByTestId('second-way-approve-button').click()
+  await expect(page.getByTestId('security-item-recovery-file')).toContainText('Recovery file added.')
+  expect(log).toEqual(['prepare', 'passkey', 'prepare', 'passkey', 'send p2'])
+})
+
+test('two approvals refused: the screen says to type the password again, and the third one adds it', async ({ page }) => {
+  const log = await open(page, { refuse: 'PREPARE_NOT_FOUND', times: 2 })
+  await page.getByTestId('second-way-approve-button').click()
+  await saveAndPick(page)
+  await page.getByTestId('file-check-password').fill(PASSWORD)
+  await page.getByTestId('file-check').click()
+  await page.getByTestId('second-way-approve-button').click()
+  await expect(page.getByTestId('second-way-error')).toContainText('Type the password again')
+  await expect(page.getByTestId('second-way-approve-button')).toHaveCount(0)
+  await page.getByTestId('file-check-password').fill(PASSWORD)
+  await page.getByTestId('file-check').click()
+  await page.getByTestId('second-way-approve-button').click()
+  await expect(page.getByTestId('security-item-recovery-file')).toContainText('Recovery file added.')
+  expect(log).toEqual(['prepare', 'passkey', 'send p1', 'prepare', 'passkey', 'send p2', 'prepare', 'passkey', 'send p3'])
 })

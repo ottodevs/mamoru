@@ -850,12 +850,7 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
                         const before = now.current.on.join()
                         await rereads(async () => {
                           stillGood(g, ready)
-                          try {
-                            await g.sendGuardianSetup(accountKey, signature)
-                          } catch (e) {
-                            // An answer that got lost: the account says whether it is on.
-                            if (!(await g.guardianIsOn(accountKey, ready.prepared.module, ready.guardian))) throw e
-                          }
+                          await g.sendAndConfirm(accountKey, ready, signature)
                         })
                         setFileSetup(false)
                         setRun({ item: 'file', flow: addedGuardian(securityCopy.fileAdded, before) })

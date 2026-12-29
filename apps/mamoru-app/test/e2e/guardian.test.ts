@@ -203,3 +203,50 @@ describe('the Security panel sets up the recovery file in two parts (#512)', () 
     }
   })
 })
+
+describe('otto/mamoru#615: a set-up whose answer is lost is told as what the account says', () => {
+  const guardian = getAddress(`0x${'34'.repeat(20)}`)
+  const ready = { guardian, module: RECOVERY_MODULE }
+  const signature = { prepareId: 'p1' } as unknown as Parameters<typeof import('../../src/web/lib/guardian.ts').sendAndConfirm>[2]
+  const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+  const on = (over: object = {}) => ({ state: 'deployed', moduleEnabled: true, module: RECOVERY_MODULE.toLowerCase(), guardians: [guardian.toLowerCase()], ...over })
+
+  /** Runs one send: `send` is its answer, `reads` the account's in order (the last one repeats). Returns the error, and how many reads. */
+  async function run(send: () => Response, reads: (() => Response)[]) {
+    const { sendAndConfirm } = await import('../../src/web/lib/guardian.ts')
+    const real = globalThis.fetch
+    let n = 0
+    try {
+      globalThis.fetch = (async (_: string, init?: RequestInit) => (init?.method === 'POST' ? send() : reads[Math.min(n++, reads.length - 1)]!())) as unknown as typeof fetch
+      const error = await sendAndConfirm('k', ready, signature, 1).then(
+        () => null,
+        (e: Error) => e.message,
+      )
+      return { error, reads: n }
+    } finally {
+      globalThis.fetch = real
+    }
+  }
+  const lost = () => {
+    throw new TypeError('Failed to fetch')
+  }
+
+  test('answered: nothing is read', async () => {
+    expect(await run(() => json({ state: 'done', status: {} }), [lost])).toEqual({ error: null, reads: 0 })
+  })
+  test('no answer: added when the account shows it, at once or some seconds later', async () => {
+    expect(await run(lost, [() => json(on())])).toEqual({ error: null, reads: 1 })
+    expect(await run(lost, [lost, () => json(on({ guardians: [] })), () => json(on())])).toEqual({ error: null, reads: 3 })
+  })
+  test('no answer and never seen: not known, and not told as failed', async () => {
+    for (const read of [lost, () => json(on({ guardians: [] }))]) expect(await run(lost, [read])).toEqual({ error: 'We could not confirm it was added. Look at your account again in a minute.', reads: 5 })
+  })
+  test('the same guardian on another module, on one the answer does not name, or on one that is off does not count', async () => {
+    for (const over of [{ module: `0x${'56'.repeat(20)}` }, { module: undefined }, { moduleEnabled: false }]) expect((await run(lost, [() => json(on(over))])).error).toContain('could not confirm')
+  })
+  test('a refusal with its code is told as it is, after one look', async () => {
+    const refusal = () => json({ error: 'that approval expired, tap again', code: 'PREPARE_EXPIRED' }, 410)
+    expect(await run(refusal, [() => json(on({ guardians: [] }))])).toEqual({ error: 'that approval expired, tap again', reads: 1 })
+    expect(await run(refusal, [() => json(on())])).toEqual({ error: null, reads: 1 })
+  })
+})

@@ -166,10 +166,28 @@ export function signGuardianSetup(safe: Address, ready: Approvable, credentialId
   return passkeyApprove(ready.prepared, credentialId)
 }
 
-/** Whether this very guardian is on the account's Safe now. An account that cannot be read says no. */
-export async function guardianIsOn(accountKey: string, module: Address | undefined, guardian: Address): Promise<boolean> {
+/** Whether this very guardian is on this very module of the account's Safe now. `null`: the account could not be read. */
+async function guardianIsOn(accountKey: string, module: Address, guardian: Address): Promise<boolean | null> {
   const s = await guardianStatus(accountKey).catch(() => null)
-  return s?.state === 'deployed' && s.moduleEnabled && (!module || !s.module || s.module.toLowerCase() === module.toLowerCase()) && s.guardians.some((x) => x.toLowerCase() === guardian.toLowerCase())
+  if (!s) return null
+  return s.state === 'deployed' && s.moduleEnabled && s.module?.toLowerCase() === module.toLowerCase() && s.guardians.some((x) => x.toLowerCase() === guardian.toLowerCase())
+}
+
+/**
+ * Sends the approval. An answer that never came says nothing of what happened: the account is read for some seconds, and its
+ * guardian on the module it was approved for counts as added. Not seen by then is told as not known, never as failed.
+ */
+export async function sendAndConfirm(accountKey: string, ready: Pick<ReadyGuardian, 'guardian' | 'module'>, signature: OwnerSignature, waitMs = 3_000): Promise<void> {
+  try {
+    await sendGuardianSetup(accountKey, signature)
+  } catch (e) {
+    const refused = typeof (e as { code?: unknown } | null)?.code === 'string'
+    for (let i = 0; i < (refused ? 1 : 5); i++) {
+      if (i) await new Promise((r) => setTimeout(r, waitMs))
+      if (await guardianIsOn(accountKey, ready.module, ready.guardian)) return
+    }
+    throw refused ? e : new Error('We could not confirm it was added. Look at your account again in a minute.')
+  }
 }
 
 export const sendGuardianSetup = (accountKey: string, signature: OwnerSignature) => call<{ state: 'done'; status: GuardianStatusJson }>('POST', accountKey, '', signature)
