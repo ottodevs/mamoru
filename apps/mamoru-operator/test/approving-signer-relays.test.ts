@@ -1057,6 +1057,17 @@ describe('RC-40, RC-41: a home that changed its owners, and no Safe on Ethereum 
         await moved(r, again, 0)
         expect([r.name, again.e.s.sent, wei(again.e)]).toEqual([r.name, [], 0n])
       }
+      // It failed after midnight: the bound was the day before's, and the new day is not given what it never spent.
+      const r = row('convert ETH on Ethereum')
+      const b = on(r, [SHARED])
+      let now = Date.now()
+      Object.assign(b.e.bo, { now: () => now })
+      Object.defineProperty(b.e.s, 'unsigned', { get: () => ((now += 24 * 60 * 60_000), true) })
+      Object.assign(b.e.s, { nonceOf: 41, pending: 41 })
+      ;(b.e.bo as unknown as { onEthereum: (k: string, next: () => object) => void }).onEthereum(ctx.accountKey, () => ({ sent: { [RELAYER]: 41 } }))
+      await quiet(() => refusal(b.e.bo.backupPort().spendLost(ctx.accountKey)))
+      expect(b.e.s.sent).toEqual([])
+      expect(wei(b.e)).toBeGreaterThan(0n)
     })
   })
 
