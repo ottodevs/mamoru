@@ -9,6 +9,7 @@ import { account, code, DAY, file, holding, live, LONG, recoverBody, SAFE, setUp
 import { Operator, type OperatorConfig } from '../src/operator.ts'
 import type { Relayer } from '../src/relayer.ts'
 import type { AccountState, StateStore } from '../src/state.ts'
+import { operatorSignature, startServer } from '../src/server.ts'
 import { TeamSafeReads } from '../src/team-safe.ts'
 import { approve } from './recovery-fork-world.ts'
 
@@ -299,6 +300,34 @@ describe('the account record with the team on it, operator (#615)', () => {
     const add = async (body: Parameters<typeof op.prepareGuardian>[1]) => op.submitGuardian(acc.ctx, approve(live, await op.prepareGuardian(acc.ctx, body)))
     return { op, acc, w, add, accounts, disk }
   }
+  /** The two calls of a set-up as the Worker makes them, over HTTP, with nothing but the account's context and the body. */
+  const byRoute = async (d: ReturnType<typeof operator>, body: unknown): Promise<{ status: number; body: { code?: string; state?: string } }> => {
+    const secret = 'operator-secret-for-tests-only-0123456789'
+    const server = startServer(d.op, { secret, hostname: '127.0.0.1', port: 0, rpcMetrics: { snapshot: () => ({}) } as never, gitSha: 'abc', bootedAt: Date.now() })
+    try {
+      const post = async (path: string, json: unknown) => {
+        const [text, ts, header] = [JSON.stringify(json), Math.floor(Date.now() / 1000).toString(), Buffer.from(JSON.stringify(d.acc.ctx)).toString('base64url')]
+        const res = await fetch(`http://127.0.0.1:${server.port}${path}`, { method: 'POST', body: text, headers: { 'x-mamoru-account': header, 'x-mamoru-ts': ts, 'x-mamoru-sig': operatorSignature(secret, 'POST', path, header, text, ts) } })
+        return { status: res.status, body: (await res.json()) as never }
+      }
+      const p = await post('/api/accounts/k/guardian/prepare', body)
+      return p.status === 200 ? await post('/api/accounts/k/guardian', approve(live, p.body)) : p
+    } finally {
+      server.stop(true)
+    }
+  }
+
+  test('by the route: the send knows the file the prepare knew, from the creation or from a set-up on record, and the team goes in beside it', async () => {
+    for (const [what, c, record] of [['at creation', { guardian: FILE }, undefined], ['on record', {}, { address: FILE, at: 'then', proof: { kind: 'file' as const, nonce: '1' } }]] as const) {
+      const d = operator(has(FILE), c)
+      if (record) d.acc.guardian = record
+      expect([what, await byRoute(d, { team: true }), d.w.sent.length]).toMatchObject([what, { status: 200, body: { state: 'done' } }, 1])
+    }
+    // A key that is there and is not on record is nobody's file, on the same route.
+    const d = operator(has(FILE), {})
+    expect([(await byRoute(d, { team: true })).status, d.w.sent]).toEqual([409, []])
+  })
+
   /** On record as a file that signed for the account, by a setup that ran at nonce 1; the Safe is at 3. */
   const proved = { address: FILE, at: 'then', proof: { kind: 'file' as const, nonce: '1' } }
   const codeOf = (p: Promise<unknown>) => p.then(() => 'ok', (e: { code?: string }) => e.code)

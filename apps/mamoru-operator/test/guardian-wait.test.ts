@@ -138,7 +138,7 @@ describe('a recovery on the 14-day module', () => {
     const one = world({ on: [LONG], held: { [LONG]: waiting } })
     const c = await one.guardian.prepareCancel(account)
     one.chain.held.get(LONG)!.request = null
-    expect(await code(one.guardian.prepareRemove(account, { guardian: file.address }))).toBe('RECOVERY_PENDING')
+    expect(await code(one.guardian.prepareRemove(account, { guardian: file.address }))).toBe('GUARDIAN_CANCEL_HELD')
     one.chain.nonce += 1n
     expect(await code(one.guardian.prepareRemove(account, { guardian: file.address }))).toBe('ok')
     expect([await code(one.guardian.submit(account, 'cancel', approve(live, c))), one.guardian.held()]).toEqual(['PREPARE_NOT_FOUND', 1])

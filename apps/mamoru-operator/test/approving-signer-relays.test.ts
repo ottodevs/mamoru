@@ -275,6 +275,7 @@ const ROWS: Row[] = [
   {
     name: 'set up the recovery file',
     on: 'base',
+    resubmits: true,
     plansOwners: true,
     before: ({ w }) => void (w.knobs.onExec = () => (w.knobs.module = { enabled: true, guardians: [FILE.address], request: null })),
     prepare: async ({ w }, c) => w.op.prepareGuardian(c, { guardian: FILE.address, ...(await proof(FILE, 'recovery-file')) } as never),
@@ -284,6 +285,7 @@ const ROWS: Row[] = [
   {
     name: 'remove the recovery file',
     on: 'base',
+    resubmits: true,
     plansOwners: true,
     before: ({ w }) => {
       w.knobs.module = { enabled: true, guardians: [FILE.address], request: null }
@@ -296,6 +298,7 @@ const ROWS: Row[] = [
   {
     name: 'cancel a recovery',
     on: 'base',
+    resubmits: true,
     plansOwners: true,
     second: true,
     before: ({ w }) => {
