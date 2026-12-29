@@ -130,7 +130,7 @@ export const securityCopy = {
   approveSafe: (who: string) => `Approve adding the Safe ${who} as your guardian.`,
   safeAdded: 'Trusted Safe added as your guardian.',
   fileOff: 'Not offered for this account yet.',
-  fileApprove: 'Last step: your passkey approves adding this recovery file to your account. Withdrawals keep working meanwhile.',
+  fileApprove: 'Your passkey approves this file before you download it.',
   fileAdded: 'Recovery file added.',
   backup: 'Passkey backup',
   backupSub: 'Make sure your passkey is saved somewhere that survives losing this device. Mamoru cannot see this, so you tick it.',
@@ -839,14 +839,22 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
                   expiresAt: ready.prepared.expiresAt,
                   // Said before the prompt, as for the team: how long it waits, and what moves with it.
                   notes: [waitNote(ready), ...staysOf(ready)].filter((n): n is string => !!n),
-                  approve: async () => {
-                    const before = now.current.on.join()
-                    await rereads(async () => {
+                  sign: async () => {
+                    const signature = await rereads(async () => {
                       stillGood(g, ready)
-                      await g.approveGuardianSetup(accountKey, safe, ready, credential)
+                      return g.signGuardianSetup(safe, ready, credential)
                     })
-                    setFileSetup(false)
-                    setRun({ item: 'file', flow: addedGuardian(securityCopy.fileAdded, before) })
+                    return {
+                      send: async () => {
+                        const before = now.current.on.join()
+                        await rereads(async () => {
+                          stillGood(g, ready)
+                          await g.sendGuardianSetup(accountKey, signature)
+                        })
+                        setFileSetup(false)
+                        setRun({ item: 'file', flow: addedGuardian(securityCopy.fileAdded, before) })
+                      },
+                    }
                   },
                 }
               },

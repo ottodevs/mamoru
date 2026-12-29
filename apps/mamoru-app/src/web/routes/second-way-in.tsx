@@ -1,8 +1,8 @@
 import { RISKS_URL, TERMS_URL, type OwnerResponse } from '@mamoru/domain'
 import { useRef, useState, type ReactNode } from 'react'
 import { useApi } from '../api/client.ts'
-import { errorText } from '../lib/owner-flow.ts'
-import { createRecoveryFile, MIN_PASSWORD_LENGTH, passwordStrength, RecoveryFileError, saveRecoveryFile, type RecoveryFile } from '../lib/recovery-file.ts'
+import { approvalGone, errorText } from '../lib/owner-flow.ts'
+import { createRecoveryFile, MIN_PASSWORD_LENGTH, passwordStrength, RecoveryFileError, saveRecoveryFile, withDecryptedKey, type RecoveryFile } from '../lib/recovery-file.ts'
 import { completeSecondMethod, fileAddress, prepareWithFile, prepareWithWallet, readyExpired, SecondMethodError, type ReadySecondMethod } from '../lib/second-method.ts'
 import { connectWithWalletConnect, useInjectedWallets, useWalletConnectId, walletChoices, type InjectedWallet } from '../lib/wallets.ts'
 import { CARD_LINK } from './onboarding.tsx'
@@ -32,7 +32,7 @@ export const secondWayCopy = {
   depositAfter: 'Your deposit address shows after this step.',
   back: 'Back',
   // A2
-  fileStep: (n: number) => `Recovery file · ${n} of 3`,
+  fileStep: (n: number, of = 3) => `Recovery file · ${n} of ${of}`,
   pwTitle: 'Choose a password',
   pwBody: 'It locks the file. Mamoru never sees it, so nobody can reset it. Keep it apart from the file: in a password manager or on paper.',
   pwLabel: 'Password',
@@ -64,6 +64,14 @@ export const secondWayCopy = {
   approveBody: 'Last step: your passkey approves this second way in. Then your account and its deposit address are made.',
   approving: 'Waiting for passkey',
   expired: 'That took too long. Do this step again.',
+  // An account that exists: approved first, then downloaded, opened again, and only then added (owner's rule, 29 Dec 2026).
+  signTitle: 'Approve your file',
+  preparing: 'Preparing the approval',
+  notYet: 'It protects your account once you open it in the next step.',
+  checkThenAdd: 'Pick the file you saved and type its password. If both work, it is added to your account.',
+  add: 'Add the file',
+  adding: 'Adding the file',
+  approveAgain: 'Your approval ran out. Approve it once more.',
   otherFile: 'This is a different recovery file. Pick the one you just saved.',
   restart: 'Start again with a new passkey',
   restarting: 'Starting again',
@@ -79,7 +87,7 @@ export const secondWayCopy = {
 }
 
 type Choice = 'file' | 'wallet'
-type Step = { at: 'choose' } | { at: 'password' } | { at: 'save'; file: RecoveryFile } | { at: 'check'; made: RecoveryFile | null } | { at: 'wallet' }
+type Step = { at: 'choose' } | { at: 'password' } | { at: 'sign'; file: RecoveryFile } | { at: 'save'; file: RecoveryFile } | { at: 'check'; made: RecoveryFile | null } | { at: 'wallet' }
 
 const muted = 'text-[color-mix(in_srgb,var(--color-ink)_60%,transparent)]'
 
@@ -114,11 +122,13 @@ const errOf = (e: unknown) => (e instanceof RecoveryFileError || e instanceof Se
 /** The second-way-in step. `credentialId`: the passkey just registered (it binds the choice). `onCreated`: the account exists. */
 /**
  * otto/mamoru#512 (mock B2: "the recovery file steps are the same as for a new account, A2 to A4"): an existing account
- * runs the same file steps. `prepare` checks the picked file and readies what the passkey approves; the returned function
- * is that approval, run from the owner's tap. No step header, no terms (accepted when the account was made).
+ * runs the same file steps, with its approval before the download. `prepare` readies what the passkey approves for the file just
+ * made; `sign` is that approval, run from the owner's tap, and sends nothing; `send` adds the file, once it was picked and
+ * opened again. No step header, no terms (accepted when the account was made).
  */
 /** `notes`: what else the approval does, said before its button. */
-type ReadyExisting = { expiresAt: string; notes?: string[]; approve: () => Promise<void> }
+type ReadyExisting = { expiresAt: string; notes?: string[]; sign: () => Promise<SignedExisting> }
+type SignedExisting = { send: () => Promise<void> }
 export type ExistingFileFlow = { prepare: (file: unknown, password: string) => Promise<ReadyExisting>; onBack: () => void; approveBody: string }
 
 export function SecondWayIn({ credentialId, onCreated, onRestart, existing }: { credentialId: string; onCreated: (o: OwnerResponse) => void; /** The passkey that waits is gone from this device: start again with a new one. */ onRestart?: () => void | Promise<void>; existing?: ExistingFileFlow }) {
@@ -129,6 +139,7 @@ export function SecondWayIn({ credentialId, onCreated, onRestart, existing }: { 
   const [accepted, setAccepted] = useState(false)
   const [step, setStep] = useState<Step>(existing ? { at: 'password' } : { at: 'choose' })
   const [readyExisting, setReadyExisting] = useState<ReadyExisting | null>(null)
+  const [signed, setSigned] = useState<SignedExisting | null>(null)
   const [pw, setPw] = useState('')
   const [again, setAgain] = useState('')
   const [show, setShow] = useState(false)
@@ -155,6 +166,7 @@ export function SecondWayIn({ credentialId, onCreated, onRestart, existing }: { 
     }
   }
   const strength = passwordStrength(pw)
+  const of = existing ? 4 : 3
   const status = (
     <div role="status" aria-live="polite">
       {busy ? <p className="mt-3 mb-0 text-[0.95rem] text-emerald">{busy}…</p> : null}
@@ -188,10 +200,8 @@ export function SecondWayIn({ credentialId, onCreated, onRestart, existing }: { 
     </div>
   )
 
-  // The method is proven: the passkey's tap binds it and creates the account.
-  const approveExisting = existing && readyExisting ? (
+  const approvalStep = existing && readyExisting ? (
     <div className="mt-5 grid gap-3" data-testid="second-way-approve">
-      <p className="m-0 text-[0.95rem] leading-snug">{existing.approveBody}</p>
       {readyExisting.notes?.map((n) => (
         <p key={n} className="m-0 text-[0.95rem] leading-snug">
           {n}
@@ -204,13 +214,23 @@ export function SecondWayIn({ credentialId, onCreated, onRestart, existing }: { 
           disabled={busy !== null}
           data-testid="second-way-approve-button"
           onClick={() => {
+            const file = step.at === 'sign' ? step.file : null
             if (Date.parse(readyExisting.expiresAt) - 15_000 <= Date.now()) {
+              // Before the download the password is still here: the same file, prepared again for the next tap.
+              if (file) return void run(secondWayCopy.preparing, async () => setReadyExisting(await existing.prepare(file.keystore, pw)))
               setReadyExisting(null)
               setError(secondWayCopy.expired)
               return
             }
             // No await before the prompt: it starts from this tap.
-            void run(secondWayCopy.approving, readyExisting.approve)
+            void run(secondWayCopy.approving, async () => {
+              const s = await readyExisting.sign()
+              setReadyExisting(null)
+              if (!file) return void (await s.send())
+              setSigned(s)
+              setPw('')
+              setStep({ at: 'save', file })
+            })
           }}
         >
           {secondWayCopy.approve}
@@ -218,7 +238,8 @@ export function SecondWayIn({ credentialId, onCreated, onRestart, existing }: { 
       </div>
     </div>
   ) : null
-  const approve = existing ? approveExisting : ready ? (
+  // The method is proven: the passkey's tap binds it and creates the account.
+  const approve = existing ? approvalStep : ready ? (
     <div className="mt-5 grid gap-3" data-testid="second-way-approve">
       <p className="m-0 text-[0.95rem] leading-snug">{secondWayCopy.approveBody}</p>
       <div>
@@ -284,7 +305,7 @@ export function SecondWayIn({ credentialId, onCreated, onRestart, existing }: { 
   if (step.at === 'password') {
     const ready = strength.ok && again === pw
     return frame(
-      secondWayCopy.fileStep(1),
+      secondWayCopy.fileStep(1, of),
       secondWayCopy.pwTitle,
       secondWayCopy.pwBody,
       <form
@@ -293,8 +314,10 @@ export function SecondWayIn({ credentialId, onCreated, onRestart, existing }: { 
           e.preventDefault()
           if (ready) void run(secondWayCopy.creating, async () => {
             const file = await createRecoveryFile(pw)
+            const next = existing ? await existing.prepare(file.keystore, pw) : null
             setAgain('')
-            setStep({ at: 'save', file })
+            setReadyExisting(next)
+            setStep({ at: next ? 'sign' : 'save', file })
           })
         }}
       >
@@ -328,10 +351,22 @@ export function SecondWayIn({ credentialId, onCreated, onRestart, existing }: { 
     )
   }
 
+  if (step.at === 'sign') {
+    return frame(
+      secondWayCopy.fileStep(2, of),
+      secondWayCopy.signTitle,
+      existing?.approveBody ?? '',
+      <>
+        {approvalStep}
+        <div className="mt-5">{backTo({ at: 'password' })}</div>
+      </>,
+    )
+  }
+
   if (step.at === 'save') {
     const share = typeof navigator !== 'undefined' && typeof navigator.share === 'function'
     return frame(
-      secondWayCopy.fileStep(2),
+      secondWayCopy.fileStep(of - 1, of),
       secondWayCopy.saveTitle,
       secondWayCopy.saveBody,
       <>
@@ -365,6 +400,11 @@ export function SecondWayIn({ credentialId, onCreated, onRestart, existing }: { 
             {secondWayCopy.saveNot}
           </li>
         </ul>
+        {existing ? (
+          <p className="mt-4 mb-0 text-[0.95rem] leading-snug" data-testid="file-not-yet">
+            {secondWayCopy.notYet}
+          </p>
+        ) : null}
         <div className="mt-5">
           <button type="button" className="ob-btn ghost" onClick={() => (setPicked(null), setCheckPw(''), setStep({ at: 'check', made: step.file }))} data-testid="file-saved">
             {secondWayCopy.saved}
@@ -376,28 +416,44 @@ export function SecondWayIn({ credentialId, onCreated, onRestart, existing }: { 
 
   if (step.at === 'check') {
     return frame(
-      secondWayCopy.fileStep(3),
+      secondWayCopy.fileStep(of, of),
       secondWayCopy.checkTitle,
-      secondWayCopy.checkBody,
+      existing ? secondWayCopy.checkThenAdd : secondWayCopy.checkBody,
       <form
         className="mt-5 grid gap-4"
         onSubmit={(e) => {
           e.preventDefault()
           if (!picked || !checkPw) return
-          void run(secondWayCopy.opening, async () => {
+          void run(existing ? secondWayCopy.adding : secondWayCopy.opening, async () => {
             // Proven from the file picked again, never the copy made a moment ago (#498 audit P2).
             const seq = pickSeq.current
-            let r: ReadySecondMethod | ReadyExisting
             try {
-              r = existing ? await existing.prepare(picked.json, checkPw) : await prepareWithFile(api, picked.json, checkPw)
+              if (existing) {
+                await withDecryptedKey(picked.json, checkPw, () => undefined)
+                if (seq !== pickSeq.current) return
+                if (signed) {
+                  try {
+                    return await signed.send()
+                  } catch (e) {
+                    // One send per approval, whatever it answered.
+                    setSigned(null)
+                    if (!approvalGone(e)) throw e
+                  }
+                }
+                const again = await existing.prepare(picked.json, checkPw)
+                if (seq !== pickSeq.current) return
+                setReadyExisting(again)
+                setError(secondWayCopy.approveAgain)
+              } else {
+                const r = await prepareWithFile(api, picked.json, checkPw)
+                if (seq !== pickSeq.current) return
+                setReady(r)
+              }
             } catch (e) {
               // An error for a file no longer on screen is not shown.
               if (seq !== pickSeq.current) return
               throw e
             }
-            if (seq !== pickSeq.current) return
-            if ('approve' in r) setReadyExisting(r)
-            else setReady(r)
             setCheckPw('')
           })
         }}
@@ -444,7 +500,7 @@ export function SecondWayIn({ credentialId, onCreated, onRestart, existing }: { 
         </label>
         <div className="flex items-center gap-4">
           <button type="submit" className="ob-btn solid" disabled={!picked || !checkPw || busy !== null || ready !== null || readyExisting !== null} data-testid="file-check">
-            {secondWayCopy.continue}
+            {existing ? secondWayCopy.add : secondWayCopy.continue}
           </button>
           {step.made ? backTo({ at: 'save', file: step.made }) : backTo({ at: 'choose' })}
         </div>

@@ -96,8 +96,8 @@ async function call<T>(method: 'GET' | 'POST', accountKey: string, path: string,
     headers: { accept: 'application/json', ...(body !== undefined ? { 'content-type': 'application/json' } : {}), ...passkeyHint(url) },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   })
-  const json = (await res.json().catch(() => null)) as (T & { message?: string; error?: string }) | null
-  if (!res.ok || !json) throw new Error(json?.message ?? json?.error ?? `HTTP ${res.status}`)
+  const json = (await res.json().catch(() => null)) as (T & { message?: string; error?: string; code?: string }) | null
+  if (!res.ok || !json) throw Object.assign(new Error(json?.message ?? json?.error ?? `HTTP ${res.status}`), json?.code ? { code: json.code } : {})
   return json
 }
 
@@ -151,10 +151,22 @@ export async function prepareTeamGuardian(accountKey: string, safe: Address, sho
   return readySetup(safe, [team], await call<GuardianToSign>('POST', accountKey, '/prepare', { team: true }))
 }
 
-export async function approveGuardianSetup(accountKey: string, safe: Address, ready: Pick<ReadyGuardian, 'guardian' | 'prepared'> & Partial<Pick<ReadyGuardian, 'asked'>>, credentialId: string | undefined) {
-  checkPrepared(ready.prepared, safe, ready.asked ?? ready.guardian)
-  return call<{ state: 'done'; status: GuardianStatusJson }>('POST', accountKey, '', await passkeyApprove(ready.prepared, credentialId))
+type Approvable = Pick<ReadyGuardian, 'guardian' | 'prepared'> & Partial<Pick<ReadyGuardian, 'asked'>>
+
+export async function approveGuardianSetup(accountKey: string, safe: Address, ready: Approvable, credentialId: string | undefined) {
+  return sendGuardianSetup(accountKey, await signGuardianSetup(safe, ready, credentialId))
 }
+
+/**
+ * The approval alone, checked here first: nothing leaves the browser. The recovery file is approved before it is downloaded and
+ * sent once it was opened again (owner's rule, 29 Dec 2026), so a file nobody saved never becomes a guardian.
+ */
+export function signGuardianSetup(safe: Address, ready: Approvable, credentialId: string | undefined): Promise<OwnerSignature> {
+  checkPrepared(ready.prepared, safe, ready.asked ?? ready.guardian)
+  return passkeyApprove(ready.prepared, credentialId)
+}
+
+export const sendGuardianSetup = (accountKey: string, signature: OwnerSignature) => call<{ state: 'done'; status: GuardianStatusJson }>('POST', accountKey, '', signature)
 
 /**
  * Security panel round 2: a Safe the owner trusts as guardian (for instance a 2-of-2 of two people). No proof to sign: the

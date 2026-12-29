@@ -234,3 +234,6 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind, 
 
   return { prepared, busy, error, stopped: stopped || error !== null, result, prepare, approve, reset }
 }
+
+/** The operator holds no such approval any more (it ran out, or the operator started again): nothing was sent, and the same file takes a new one. */
+export const approvalGone = (e: unknown): boolean => ['PREPARE_EXPIRED', 'PREPARE_NOT_FOUND'].includes(String((e as { code?: unknown } | null)?.code))
