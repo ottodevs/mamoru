@@ -55,6 +55,10 @@ export type ReadyGuardian = SetupChecked & { guardian: Address; asked: Address[]
 /**
  * Checked again in the browser before the passkey is asked: exactly the setup of the guardians asked for on this Safe (the file,
  * the team's Safe, or both), with the wait of its module and the hash the passkey is about to sign. Throws otherwise. A cancel is checked in account-security.ts.
+ *
+ * What it cannot tell from the transaction alone: a recovery module keeps its guardians while it is off, and they count again once it is
+ * on, with nothing in the transaction that says so. The Worker asks two providers what each module holds and refuses that
+ * (`GuardiansAsked.holds`). Neither can it tell who is on the account already: `alongWith` compares with what the owner was shown.
  */
 export function checkPrepared(p: GuardianToSign, safe: Address, guardian: Address | readonly Address[]): SetupChecked {
   const want = typeof guardian === 'string' ? [guardian] : guardian
