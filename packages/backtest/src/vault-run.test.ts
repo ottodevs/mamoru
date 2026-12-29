@@ -2,10 +2,12 @@
 import { describe, expect, test } from 'bun:test'
 import { conservadorLiveV8, conservadorLiveV9, ENGINE_SETTINGS_TEMPLATES, v7EnginePolicy, withEngineSettings, type PolicyVersion } from '@mamoru/policy'
 import type { Proposal } from '@mamoru/decide'
+import { baseRegistry, entry } from '@mamoru/registry'
+import { bookOp, newBooks } from './books.ts'
 import { syntheticDataset, type Path } from './fixtures.ts'
 import { runBacktest } from './run.ts'
 import type { SimConfig } from './types.ts'
-import { assetsOf, sharesOf, vaultObs, vaultsAt, type VaultMarkets } from './vaults.ts'
+import { assetsOf, readVaultPrices, sharesOf, vaultObs, vaultsAt, VAULT_PRICES_FORMAT, type VaultMarkets } from './vaults.ts'
 import { apply, newWorld } from './world.ts'
 
 const USDC = 1_000_000n
@@ -45,6 +47,36 @@ describe('a vault as the engine reads it', () => {
     expect(at(T0 + 300)).toMatchObject({ maxDeposit: 5n * USDC, maxWithdraw: 7n * USDC })
     expect(at(T0 + 300).maxRedeem).toBeLessThan(7n * USDC)
     expect(at(T0 + 600)).toMatchObject({ maxDeposit: 0n, maxWithdraw: 9n * USDC })
+  })
+
+  test('a limit read later is not known before: there is none until then', () => {
+    const later = { time: T0 + 600, maxDeposit: 0n, liquidity: 0n }
+    const m: VaultMarkets = { 'vault:waBasUSDC': { ...markets()['vault:waBasUSDC']!, limits: [later] } }
+    const at = (t: number) => vaultObs(vaultsAt(m, ['vault:waBasUSDC'], t)[0]!, 1_000n * USDC)
+    const { limits: _none, ...free } = m['vault:waBasUSDC']!
+    expect(at(T0 + 599)).toEqual(vaultObs(vaultsAt({ 'vault:waBasUSDC': free }, ['vault:waBasUSDC'], T0 + 599)[0]!, 1_000n * USDC))
+    expect(at(T0 + 600)).toMatchObject({ maxDeposit: 0n, maxWithdraw: 0n })
+  })
+
+  test('a price file gives its limits too, and one that is not whole is refused by the name of the vault', () => {
+    const limits = [{ time: T0, maxDeposit: '5000000', liquidity: '0' }, { time: T0 + 600, maxDeposit: '0', liquidity: '9000000' }]
+    const read = (more: object) => readVaultPrices(JSON.stringify({ format: VAULT_PRICES_FORMAT, vaults: { 'vault:gtUSDCp': { prices: [{ time: T0, price: 1 }, { time: T0 + 900, price: 1 }], ...more } } }))['vault:gtUSDCp']!
+    expect(read({ limits }).limits).toEqual([{ time: T0, maxDeposit: 5n * USDC, liquidity: 0n }, { time: T0 + 600, maxDeposit: 0n, liquidity: 9n * USDC }])
+    expect(read({})).not.toHaveProperty('limits')
+    for (const bad of [[], {}, null, [limits[1], limits[0]], [limits[0], limits[0]], [{ ...limits[0], maxDeposit: 5 }], [{ ...limits[0], liquidity: '-1' }], [{ time: T0, maxDeposit: '5' }], [{ ...limits[0], time: 1.5 }]]) {
+      expect(() => read({ limits: bad })).toThrow(/vault:gtUSDCp: limits/)
+    }
+  })
+
+  test('a redeem goes as far as the maximum the engine reads, and not one share further', () => {
+    const limited: VaultMarkets = { 'vault:waBasUSDC': { ...markets()['vault:waBasUSDC']!, limits: [{ time: T0, maxDeposit: 0n, liquidity: 7n * USDC }] } }
+    for (const [m, name, held] of [[markets(), 'vault:gtUSDCp', 50n * 10n ** 18n], [markets(), 'vault:waBasUSDC', 50n * USDC], [limited, 'vault:waBasUSDC', 50n * USDC]] as const) {
+      const now = vaultsAt(m, [name], T0)
+      const most = vaultObs(now[0]!, held).maxRedeem!
+      const go = (shares: bigint) => apply({ ...newWorld('USDC', 0n), vaults: { [name]: held } }, { kind: 'vault_redeem', pool: name, vault: name, bucket: 'stables', grant: `vault-redeem:${name}`, shares } as unknown as Proposal, null, T0, 50, now)
+      expect(go(most)).toMatchObject({ ok: true, out: assetsOf(now[0]!, most) })
+      expect(go(most + 1n)).toMatchObject({ ok: false })
+    }
   })
 
   test('a deposit or a redeem past them is refused, and nothing moves', () => {
@@ -121,5 +153,50 @@ describe('v9 in a run', () => {
     const bought = r.ops.filter((o) => o.kind === 'enter_swap' && o.ok).map((o) => [o.i < 600, o.spend![0]!] as const)
     expect(bought.every(([, s]) => s.token === 'USDC')).toBe(true)
     expect(bought.filter(([before]) => !before).reduce((n, [, s]) => n + s.amount, 0n)).toBe((DEPOSIT * 1500n) / 10_000n)
+  })
+})
+
+describe('a live policy in an ordinary run', () => {
+  /** So much liquidity that one position more is nothing: the one thing a replay does otherwise is to take its own as already there. */
+  const deep = (path: Path) => {
+    const ds = syntheticDataset(path)
+    return { ...ds, samples: ds.samples.map((s) => ({ ...s, pools: s.pools.map((p) => ({ ...p!, liquidity: p!.liquidity * 10n ** 12n })) })) }
+  }
+  test('is the replay of an account that starts with the same deposit, to the unit: mints, harvests, remainders of fees', () => {
+    const ds = deep({ samples: 700, growth: [0n, 2n ** 128n / 9_000_000n, 2n ** 128n / 600_000_000_000n] })
+    const reviewAt = new Set(ds.samples.keys())
+    for (const policy of [live(conservadorLiveV8), { ...live(conservadorLiveV8), policyId: 'conservador-live-v8+other' }, live(conservadorLiveV9)]) {
+      const go = (more: Partial<SimConfig>) => {
+        const seen: unknown[] = []
+        const r = runBacktest(ds, policy, { deposit: DEPOSIT, vaults: markets(), onSample: (...x) => void seen.push(x), ...more })
+        return { ops: r.ops, value: r.series.value, seen }
+      }
+      const run = go({})
+      if (!policy.hold) for (const kind of ['enter_mint', 'harvest']) expect(run.ops.filter((o) => o.kind === kind && o.ok).length).toBeGreaterThan(1)
+      expect(run).toEqual(go({ replay: { seed: newWorld('USDC', DEPOSIT), reviewAt } }))
+    }
+  })
+})
+
+describe('a harvest that sells in the same operation', () => {
+  test('books what it sold and what it got: the savings of both, and only the rest as still to sell', () => {
+    const ds = syntheticDataset({ samples: 2 })
+    const name = 'pool:WETH/USDC/3000'
+    const s = ds.samples[0]!.pools[ds.pools.indexOf(name)]!
+    const w = { ...newWorld('USDC', 0n), positions: [{ tokenId: 1n, pool: name, tickLower: s.tick - 600, tickUpper: s.tick + 600, liquidity: 10n ** 12n, owed0: 10n ** 16n, owed1: 30n * USDC, outSince: null }] } as ReturnType<typeof newWorld>
+    const p = { kind: 'harvest', pool: name, bucket: 'eth', grant: `manage:1`, tokenId: 1n, convert: { token: 'WETH', amount: 4n * 10n ** 15n } } as unknown as Proposal
+    const done = apply(w, p, s, T0, 50)
+    if (!done.ok) throw new Error(done.detail)
+    const { USDC: usdc, WETH: weth } = w.balances as Record<string, bigint>
+    expect(done).toMatchObject({ sold: 4n * 10n ** 15n, out: usdc! - 30n * USDC })
+    expect(done.out!).toBeGreaterThan(5n * USDC)
+    const books = newBooks()
+    bookOp(books, p, entry(name, baseRegistry), done, T0, 'USDC')
+    expect(books).toEqual({ harvested: { WETH: { amount: weth!, since: T0 } }, savings: { pending: usdc!, shares: {} } })
+    expect(weth).toBe(6n * 10n ** 15n)
+    // All of it: nothing is left to sell.
+    const all = newBooks()
+    bookOp(all, { ...p, convert: { token: 'WETH', amount: 10n ** 16n } } as Proposal, entry(name, baseRegistry), { ...done, sold: 10n ** 16n }, T0, 'USDC')
+    expect(all.harvested).toEqual({})
   })
 })

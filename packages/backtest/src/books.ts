@@ -19,12 +19,15 @@ export const newBooks = (): Books => ({ harvested: {}, savings: { pending: 0n, s
 /** The account of a policy with a vault bucket keeps them, as the operator's (`savingsBooked`). */
 export const keepsBooks = (policy: PolicyVersion): boolean => policy.buckets.some((b) => (b.vaults?.length ?? 0) > 0)
 
-/** What an executed operation did: fees collected, and what it paid out (a swap's output, a deposit's shares). */
-export type Done = { fees0: bigint; fees1: bigint; out?: bigint }
+/** What an executed operation did: fees collected, what it paid out (a swap's output, a deposit's shares), and what a harvest sold of its fees for it. */
+export type Done = { fees0: bigint; fees1: bigint; out?: bigint; sold?: bigint }
 
 export function bookOp(b: Books, p: Proposal, e: RegistryEntry, done: Done, time: number, savings: RegistryName): void {
   if (p.kind === 'harvest') {
-    for (const [token, fee] of [[e.token0!, done.fees0], [e.token1!, done.fees1]] as const) {
+    // `decide` never sells in the harvest itself (otto/mamoru#140). One that did sold part of its fees, and the rest waits.
+    if (p.convert) b.savings.pending += done.out ?? 0n
+    for (const [token, all] of [[e.token0!, done.fees0], [e.token1!, done.fees1]] as const) {
+      const fee = token === p.convert?.token ? all - (done.sold ?? 0n) : all
       if (fee <= 0n) continue
       if (token === savings) b.savings.pending += fee
       else b.harvested[token] = { amount: (b.harvested[token]?.amount ?? 0n) + fee, since: b.harvested[token]?.since ?? time }

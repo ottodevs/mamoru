@@ -6,6 +6,7 @@ import { baseRegistry, entry, type RegistryEntry, type RegistryName } from '@mam
 import { sqrtRatioAtTick, token0InToken1, token1InToken0 } from '@mamoru/uniswap-v3/quote'
 import { accrueVault, accrueYield, compoundedShare, divertFees, driftStep, harvestReport, heldOutside, keepInKind, labHarvest, newLedger, poolLedger, recordCollect, recordEarned, recordInterval, ruleOf, sinkOf, type HarvestLedger } from './harvest.ts'
 import { bookOp, holdDeposit, holdLimits, holdOp, keepsBooks, newBooks, newHold } from './books.ts'
+import { isLive } from './live.ts'
 import { emaTickOf, ETH_PRICE_POOL, observe, twapTick } from './observe.ts'
 import { priceAt } from './vault4626.ts'
 import type { Dataset, GasModel, Metrics, OpEntry, OpKind, RunResult, Sample, SessionUse, SimConfig } from './types.ts'
@@ -214,6 +215,8 @@ export function runBacktest(ds: Dataset, policy: PolicyVersion, config: SimConfi
   const savings = policy.savingsAsset
   const price = pricer(ds, policy)
   const replay = config.replay
+  // otto/mamoru#623: to the unit, as the pool settles them, for the policies production runs. The others keep the results they have.
+  const exact = replay !== undefined || isLive(policy.policyId)
   const w: World = replay ? structuredClone(replay.seed) : newWorld(savings, config.deposit)
   // otto/mamoru#623: vaults, the operator's books and the held layer, only for a policy that has them.
   const vaultNames = vaultsOf(policy)
@@ -458,7 +461,7 @@ export function runBacktest(ds: Dataset, policy: PolicyVersion, config: SimConfi
         // Lab (#178) compound arm: the compounded share of what a re-range or reduce takes out, booked if it goes through.
         const held = 'tokenId' in p ? w.positions.find((x) => x.tokenId === p.tokenId) : undefined
         const share = (lab?.arm.kind === 'compound' || lab?.arm.kind === 'switch') && held && (p.kind === 'rerange' || p.kind === 'reduce') ? compoundedShare(lab, held, p.kind === 'reduce' ? p.liquidity : held.liquidity, sqrtRatioAtTick(twapTick(ds, ds.pools.indexOf(p.pool), i, policy.execution.twapWindowSeconds)), savings) : null
-        const done = apply(w, p, ps, on.time, policy.execution.slippageBps, on === s ? vaults : vaultsAt(config.vaults, vaultNames, on.time), replay !== undefined)
+        const done = apply(w, p, ps, on.time, policy.execution.slippageBps, on === s ? vaults : vaultsAt(config.vaults, vaultNames, on.time), exact)
         const cost = done.ok ? gasCost(ds, s, p.kind, gas, savings) : 0n
         ops.push({
           i, block: s.block, time: s.time, kind: p.kind, pool: p.pool, grant: p.grant, code: d.code, reason: d.reason, trail: d.trail, ok: done.ok,
@@ -468,7 +471,7 @@ export function runBacktest(ds: Dataset, policy: PolicyVersion, config: SimConfi
         })
         if (done.ok) {
           // otto/mamoru#623: an operation settles the fees of its position, and the pool drops what is under a unit.
-          if (replay && held) Object.assign(held, { rem0: 0n, rem1: 0n })
+          if (exact && held) Object.assign(held, { rem0: 0n, rem1: 0n })
           gasSpent += cost
           count[p.kind] = (count[p.kind] ?? 0) + 1
           if (w.books) bookOp(w.books, p, e, done, on.time, savings)

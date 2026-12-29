@@ -109,7 +109,7 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
 export function policyOf(v: Variant): PolicyVersion {
   const plain = !v.overrides || Object.keys(v.overrides).length === 0
   const live = LIVE_POLICIES[v.policy]
-  if (live) return { ...livePolicy(v.policy, v.engine, plain ? live : applyOverrides(live, v.overrides!)), policyId: v.name === v.policy ? live.policyId : `${live.policyId}+${v.name}` }
+  if (live) return { ...livePolicy(v.policy, v.engine, plain ? live : applyOverrides(live, v.overrides!)), policyId: plain && v.name === v.policy ? live.policyId : `${live.policyId}+${v.name}` }
   const base = POLICIES[v.policy]
   if (!base) throw new Error(`unknown policy ${v.policy}; known: ${[...Object.keys(POLICIES), ...Object.keys(LIVE_POLICIES)].join(', ')}`)
   if (plain && !v.engine) return v.name === v.policy || v.harvest ? base : { ...base, policyId: `${base.policyId}+${v.name}` }

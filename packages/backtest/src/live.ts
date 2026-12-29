@@ -1,12 +1,19 @@
 // otto/mamoru#623: the policies production runs that are not in POLICIES, built for a run the way the operator builds them
 // for an account (`enginePolicyOf`): the policy, its engine constants, then the engine settings in force. The settings are
 // always given by the caller, whole, and kept in its result: a run that filled them in by itself would not say what it ran.
+import { zeroAddress } from 'viem'
 import { conservadorLiveV8, conservadorLiveV9, v7EnginePolicy, validateEngineSettings, withEngineSettings, type EngineSettings, type PolicyVersion } from '@mamoru/policy'
 
+/** The operator gives them the contract that holds their limits. `decide` reads its version and nothing else of it. */
+const underContract3 = (p: PolicyVersion): PolicyVersion => ({ ...v7EnginePolicy(p), actionPolicy: { address: zeroAddress, bandTicksByPool: {}, contractVersion: 3 } })
+
 export const LIVE_POLICIES: Readonly<Record<string, PolicyVersion>> = {
-  [conservadorLiveV8.policyId]: v7EnginePolicy(conservadorLiveV8),
-  [conservadorLiveV9.policyId]: v7EnginePolicy(conservadorLiveV9),
+  [conservadorLiveV8.policyId]: underContract3(conservadorLiveV8),
+  [conservadorLiveV9.policyId]: underContract3(conservadorLiveV9),
 }
+
+/** A policy of `LIVE_POLICIES`, or a variant of one (`<id>+<name>`). */
+export const isLive = (policyId: string): boolean => Object.hasOwn(LIVE_POLICIES, policyId.split('+')[0]!)
 
 /** `given` as the settings of `policyId`, or why not: nothing is defaulted. */
 export function liveSettings(policyId: string, given: unknown): EngineSettings {

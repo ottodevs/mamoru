@@ -146,7 +146,12 @@ describe('the live policies that are not in POLICIES (otto/mamoru#623)', () => {
   const engine = ENGINE_SETTINGS_TEMPLATES['conservador + depth 30/500/5, cap 1000']!
   test('v8 and v9 run as the operator builds them, under the settings given', () => {
     for (const p of [conservadorLiveV8, conservadorLiveV9]) {
-      expect(policyOf({ name: p.policyId, policy: p.policyId, engine })).toEqual(withEngineSettings(v7EnginePolicy(p), engine))
+      const { actionPolicy, ...rest } = policyOf({ name: p.policyId, policy: p.policyId, engine })
+      expect(rest as PolicyVersion).toEqual(withEngineSettings(v7EnginePolicy(p), engine))
+      expect(actionPolicy?.contractVersion).toBe(3)
+      // One with an override never goes by the id of the policy, whatever it is called.
+      expect(policyOf({ name: p.policyId, policy: p.policyId, engine, overrides: { range: { cooldownSeconds: 3600 } } }).policyId).toBe(`${p.policyId}+${p.policyId}`)
+      expect(policyOf({ name: 'other', policy: p.policyId, engine }).policyId).toBe(`${p.policyId}+other`)
       expect(policyOf({ name: 'wide', policy: p.policyId, engine, overrides: { range: { cooldownSeconds: 3600 } } })).toMatchObject({ policyId: `${p.policyId}+wide`, range: { cooldownSeconds: 3600 }, depth: { maxImpactBps: 30 } })
     }
   })

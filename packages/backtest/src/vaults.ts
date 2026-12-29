@@ -8,8 +8,8 @@ import { priceAt, type PricePoint } from './vault4626.ts'
 
 /**
  * One vault over a window. `prices`: assets per share by Unix time, geometric between readings (`priceAt`). `limits`: what
- * the vault takes (`maxDeposit`) and can pay out (`liquidity`), raw assets, each reading in force until the next; absent, the
- * run puts no limit on it.
+ * the vault takes (`maxDeposit`) and can pay out (`liquidity`), raw assets, each reading in force until the next. Before the
+ * first one, and without any, no limit is known and the run puts none.
  */
 export type VaultMarket = { prices: readonly PricePoint[]; limits?: readonly { time: number; maxDeposit: bigint; liquidity: bigint }[] }
 export type VaultMarkets = Partial<Record<RegistryName, VaultMarket>>
@@ -33,7 +33,7 @@ export function vaultsAt(markets: VaultMarkets | undefined, names: readonly Regi
     const e = entry(name, baseRegistry)
     const decimals = e.decimals!
     const asset = entry(e.asset!, baseRegistry).decimals!
-    const l = m.limits?.findLast((x) => x.time <= time) ?? m.limits?.[0]
+    const l = m.limits?.findLast((x) => x.time <= time)
     return {
       name,
       price: BigInt(Math.round(price * 10 ** PRICE_DIGITS)),
@@ -57,19 +57,27 @@ export function vaultPriceGap(markets: VaultMarkets | undefined, names: readonly
   }
 }
 
-/** A price file (cli/vault-prices.ts): `{ format, vaults: { <vault>: { prices: [{ time, price }] } } }`. */
+/** A price file (cli/vault-prices.ts): `{ format, vaults: { <vault>: { prices: [{ time, price }], limits?: [{ time, maxDeposit, liquidity }] } } }`, the limits as strings of raw units. */
 export const VAULT_PRICES_FORMAT = 'mamoru-vault-prices-v1'
 export function readVaultPrices(json: string): VaultMarkets {
-  const f = JSON.parse(json) as { format?: unknown; vaults?: Record<string, { prices?: unknown }> }
+  const f = JSON.parse(json) as { format?: unknown; vaults?: Record<string, { prices?: unknown; limits?: unknown }> }
   if (f.format !== VAULT_PRICES_FORMAT || !f.vaults) throw new Error(`not a ${VAULT_PRICES_FORMAT} file`)
   const out: VaultMarkets = {}
   for (const [name, v] of Object.entries(f.vaults)) {
     if (entry(name, baseRegistry).kind !== 'vault') throw new Error(`${name} is not a vault`)
     const prices = (v.prices ?? []) as PricePoint[]
     if (!Array.isArray(prices) || prices.length === 0 || prices.some((p, i) => !Number.isInteger(p.time) || !(p.price > 0) || (i > 0 && p.time <= prices[i - 1]!.time))) throw new Error(`${name}: prices must be { time, price } in time order`)
-    out[name] = { prices }
+    const limits = v.limits === undefined ? undefined : limitsOf(name, v.limits)
+    out[name] = { prices, ...(limits ? { limits } : {}) }
   }
   return out
+}
+
+function limitsOf(name: string, rows: unknown): NonNullable<VaultMarket['limits']> {
+  const raw = (x: unknown) => typeof x === 'string' && /^\d+$/.test(x)
+  const ok = Array.isArray(rows) && rows.length > 0 && rows.every((r, i) => Number.isInteger(r?.time) && raw(r.maxDeposit) && raw(r.liquidity) && (i === 0 || r.time > rows[i - 1].time))
+  if (!ok) throw new Error(`${name}: limits must be { time, maxDeposit, liquidity } in time order, amounts as strings of raw units`)
+  return (rows as { time: number; maxDeposit: string; liquidity: string }[]).map((r) => ({ time: r.time, maxDeposit: BigInt(r.maxDeposit), liquidity: BigInt(r.liquidity) }))
 }
 
 /** Names a price series in a result. */

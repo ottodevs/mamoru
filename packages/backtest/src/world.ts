@@ -4,7 +4,7 @@ import { baseRegistry, entry, type RegistryEntry, type RegistryName } from '@mam
 import { quoteMint, sqrtRatioAtTick, token0InToken1, token1InToken0 } from '@mamoru/uniswap-v3/quote'
 import type { Books, HoldState } from './books.ts'
 import type { PoolSample } from './types.ts'
-import { assetsOf, sharesOf, type VaultNow } from './vaults.ts'
+import { assetsOf, sharesOf, vaultObs, type VaultNow } from './vaults.ts'
 
 const Q96 = 1n << 96n
 const Q128 = 1n << 128n
@@ -154,10 +154,10 @@ export function swapOut(e: RegistryEntry, s: PoolSample, tokenIn: RegistryName, 
   return ((L << 96n) * (next - sp)) / next / sp
 }
 
-/** `out`: what a swap or a redeem paid, or the shares a deposit minted. */
-export type Applied = { ok: true; fees0: bigint; fees1: bigint; out?: bigint } | { ok: false; detail: string }
+/** `out`: what a swap or a redeem paid, or the shares a deposit minted. `sold`: of the fees, what a harvest swapped for it. */
+export type Applied = { ok: true; fees0: bigint; fees1: bigint; out?: bigint; sold?: bigint } | { ok: false; detail: string }
 
-/** otto/mamoru#623: a deposit or a redeem at the vault's share price now, refused past its limits as the vault would. */
+/** otto/mamoru#623: a deposit or a redeem at the vault's share price now, refused past what the engine reads as its limits. */
 function applyVault(w: World, p: Extract<Proposal, { kind: 'vault_deposit' | 'vault_redeem' }>, v: VaultNow, savings: RegistryName): Applied {
   const held = w.vaults?.[p.vault] ?? 0n
   if (p.kind === 'vault_deposit') {
@@ -168,9 +168,9 @@ function applyVault(w: World, p: Extract<Proposal, { kind: 'vault_deposit' | 'va
     w.vaults = { ...w.vaults, [p.vault]: held + out }
     return { ok: true, fees0: 0n, fees1: 0n, out }
   }
+  const { maxRedeem } = vaultObs(v, held)
+  if (p.shares > maxRedeem!) return { ok: false, detail: `${p.vault} redeems ${maxRedeem} shares of the ${held} held, asked ${p.shares}` }
   const out = assetsOf(v, p.shares)
-  if (p.shares > held) return { ok: false, detail: `${p.vault}: redeems ${p.shares} shares, holds ${held}` }
-  if (out > v.liquidity) return { ok: false, detail: `${p.vault} can pay ${v.liquidity}, asked ${out}` }
   w.vaults = { ...w.vaults, [p.vault]: held - p.shares }
   credit(w, savings, out)
   return { ok: true, fees0: 0n, fees1: 0n, out }
@@ -186,7 +186,7 @@ export function chargedOf(sp: bigint, tickLower: number, tickUpper: number, liqu
 
 /**
  * One proposal of `decide`, executed the way the engine builds its calls. `s`: the proposal's pool; `vaults`: the policy's.
- * `charged`: a mint costs what the pool takes, to the unit (a replay); without it, what its quote says, as every other result.
+ * `charged`: a mint costs what the pool takes, to the unit; without it, what its quote says.
  */
 export function apply(w: World, p: Proposal, s: PoolSample | null, time: number, slippageBps: number, vaults: readonly VaultNow[] = [], charged = false): Applied {
   // otto/mamoru#215: the Lab runs one chain; a bridge to another is not simulated here.
@@ -249,8 +249,10 @@ export function apply(w: World, p: Proposal, s: PoolSample | null, time: number,
       const collected = p.convert.token === e.token0 ? fees.fees0 : fees.fees1
       const amount = p.convert.amount < collected ? p.convert.amount : collected
       const savings = p.convert.token === e.token0 ? e.token1! : e.token0!
+      const out = swapOut(e, s, p.convert.token, amount)
       debit(w, p.convert.token, amount)
-      credit(w, savings, swapOut(e, s, p.convert.token, amount))
+      credit(w, savings, out)
+      return { ok: true, ...fees, out, sold: amount }
     }
     return { ok: true, ...fees }
   }
