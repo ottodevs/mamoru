@@ -11,6 +11,7 @@ import { estimateFees, harvestOf, harvestSaleOf, principalObs } from './harvest/
 import { bucketObs, savingsSweepOf } from './savings/index.ts'
 import { holdEmptied, holdReserved, holdSeen, holdStepOf, outsideHold, type HoldStep } from './hold/index.ts'
 import { exposureOf, weightedPolicy } from './rebalance/weights.ts'
+import { stopUnread } from './rebalance/stop.ts'
 import { releaseOf } from './release/index.ts'
 import { CHAIN_EXIT_IMPACT_BPS, chainExitStep } from './guard/chain-exit.ts'
 import { depthOf } from './depth/index.ts'
@@ -37,6 +38,7 @@ export { allocate, reusablePosition, vaultFloorOf, DEFAULT_INCREASE_TOLERANCE_BP
 export { depthOf, twapFloor, type Depth } from './depth/index.ts'
 export { MAX_FEE_APR_BPS, outOfRangeSinceOf, rerangeWorth, RERANGE_OPS, withOutOfRangeSince, type RerangeWorth } from './rebalance/lazy.ts'
 export { weightTargets } from './rebalance/weights.ts'
+export { stopHighAt, stopShareAt, stopShareOf, stopStep, STOP_STEP_BPS, stopValueOf, upTicksOf, type StopRead, type StopState } from './rebalance/stop.ts'
 export { depegExitOf, depeggedPool, pegDeviationBps, pegStep, PEG_CLEAR, type PegState } from './guard/depeg.ts'
 export { fallFromBps, stageStep, thirdsOut, type StageInput, type StageState } from './rebalance/staged.ts'
 export { amountsOf, bucketValues, mergeOf, MERGES_PER_DAY, positionValue, rerangeOf, reduceOf, vaultRedeemOf, EDGE_BPS, DRIFT_BPS } from './rerange/index.ts'
@@ -154,6 +156,12 @@ export function decide(observed: Observation, given: PolicyVersion): Decision {
     if (given.strategy === 'vault' || (b.preference > 0 && Math.floor((b.preference * exposure) / 10_000) === 0)) emptied.add(b.id)
   }
 
+  // otto/mamoru#553 (spec 021 SP-05): and one the automatic stop leaves with nothing: at the floor the account is in Stable.
+  if (given.stop && weighted) for (const b of weighted.buckets) if (b.id !== 'stables' && b.pools[0] && b.preference === 0 && given.buckets.some((x) => x.id === b.id && x.preference > 0)) emptied.add(b.id)
+  // SP-07: the stop cannot tell where it stands. Nothing is bought into what it cuts (`pausedBuckets`), so nothing is closed
+  // to be bought again either, and what it put in Stable stays there.
+  const blind = stopUnread(obs, given)
+
   // otto/mamoru#618 (HB-05): a policy with `hold` leaves every pool it names, whatever is there.
   for (const id of holdEmptied(given)) emptied.add(id)
 
@@ -189,7 +197,7 @@ export function decide(observed: Observation, given: PolicyVersion): Decision {
         if (!within && !r.proposal && !rangeHold && r.code && RANGE_HOLD_CODES.has(r.code)) rangeHold = r.code
         // otto/mamoru#617: a re-range sells to buy again: none starts while the owner's strategy is not known.
         // otto/mamoru#618 (HB-05): nor in a pool that is only being left.
-        if (r.proposal && policy.strategy !== 'unknown' && !policy.hold) reranges.push(r.proposal)
+        if (r.proposal && policy.strategy !== 'unknown' && !policy.hold && !blind) reranges.push(r.proposal)
         const h = harvestOf(p, pool, policy, est)
         codes.push(h.code)
         if (h.proposal) harvests.push(manageAny ? { ...h.proposal, grant: convertKey(policy, pool.name) } : h.proposal)
@@ -309,11 +317,12 @@ export function decide(observed: Observation, given: PolicyVersion): Decision {
   } else {
     // Lab (#101 round 3): the depeg exit goes before anything else.
     const exit = depegged ? depegExitOf(obs, policy, depegged) : null
-    const lab = depegged || policy.stagedExit || emptied.size > 0 ? { ...(depegged ? { skip: new Set([depegged.name]) } : {}), driftBps: stagedDrift, ...(emptied.size > 0 ? { emptied } : {}) } : undefined
+    const skip = new Set<string>([...(depegged ? [depegged.name] : []), ...(blind ? policy.buckets.filter((b) => b.id === 'stables').flatMap((b) => b.pools) : [])])
+    const lab = depegged || policy.stagedExit || emptied.size > 0 || blind ? { ...(skip.size ? { skip } : {}), driftBps: stagedDrift, ...(emptied.size > 0 ? { emptied } : {}) } : undefined
     // otto/mamoru#220: a second position in a pool is folded into the other before fees or weights are looked at.
     // Never in a pool the guards hold still: depegged, frozen by a fall, or under a staged exit.
     const still = new Set([...(depegged ? [depegged.name] : []), ...policy.buckets.filter((b) => frozen.has(b.id) || stagedDrift[b.id] !== undefined).flatMap((b) => b.pools)])
-    const merge = exit || reranges.length || policy.strategy === 'unknown' ? null : mergeOf(obs, policy, policyPools, still)
+    const merge = exit || reranges.length || policy.strategy === 'unknown' || blind ? null : mergeOf(obs, policy, policyPools, still)
     if (merge) reranges.push(merge)
     // A frozen bucket's idle token waits where it is: the guard never turns a pause into a sell-back.
     const frozenPools = guards.filter((g) => frozen.has(g.bucket)).map((g) => g.pool)
@@ -344,7 +353,8 @@ export function decide(observed: Observation, given: PolicyVersion): Decision {
     // sizing's impact, as the chain exit sells: a whole bucket never goes in one swap. A pool that cannot take its slice
     // now says so on its bucket and is stepped over, so the other bucket's token is not left waiting behind it.
     let idle = idleAt(keep)
-    if (given.hold || (weighted && (given.strategy === 'vault' || given.volatileExposureBps !== undefined))) {
+    // otto/mamoru#553: and under the automatic stop.
+    if (given.hold || (weighted && (given.strategy === 'vault' || given.volatileExposureBps !== undefined || given.stop !== undefined))) {
       const waits = new Set<string>(keep)
       let sale: EnterSwapProposal | null = null
       for (let tries = 0; idle && tries <= obs.pools.length; tries++) {

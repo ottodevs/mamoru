@@ -175,7 +175,11 @@ export type Observation = {
    */
   guard?: {
     pools: Partial<Record<RegistryName, PoolGuardObs>>
-    /** Lab (#101 CPPI): the highest account value seen, in raw savings units. Absent: the current value. */
+    /**
+     * Lab (#101 CPPI): the highest account value seen, in raw savings units. Absent: the current value. Live, under a
+     * policy with `stop` (otto/mamoru#553): the account's high as the operator keeps it (`stopHighAt`). Absent there: not
+     * known, and the stop neither sells nor lets anything be bought.
+     */
     peakValue?: bigint
     /** Lab (#101 round 3 depeg guard): the guard's state as the engine keeps it (`pegStep`). Absent: not tripped. */
     peg?: { tripped: boolean; deviationBps: number | null }

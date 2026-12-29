@@ -579,6 +579,12 @@ export type EngineConfig = {
    * this review and its USDC waits. Absent: nothing is bought.
    */
   hold?: (obs: Observation) => Promise<Observation['hold'] | undefined>
+  /**
+   * otto/mamoru#553 (spec 021): the high the account's automatic stop measures from, for this very observation (its savings
+   * books included). Asked only under a policy with `stop`. Null, a throw or no hook: not known, so the stop sells nothing
+   * and nothing is bought into what it cuts (`stopUnread`).
+   */
+  stop?: (obs: Observation) => Promise<bigint | null>
 
   /**
    * otto/mamoru#215: the account's value on other chains for the policy's `remoteBuckets` (its sleeve there valued at the
@@ -1249,6 +1255,14 @@ export class Engine {
       } catch (e) {
         console.error(`[engine] ${this.cfg.account}: what is left to buy not read, nothing is bought this review: ${thrownSummary(e)}`)
         obs = { ...obs, hold: { left: { window: 0n, total: 0n }, due: null } }
+      }
+    }
+    if (this.cfg.policy.stop && this.cfg.stop) {
+      try {
+        const peakValue = await this.cfg.stop(obs)
+        if (peakValue !== null) obs = { ...obs, guard: { pools: {}, ...obs.guard, peakValue } }
+      } catch (e) {
+        console.error(`[engine] ${this.cfg.account}: the high of the automatic stop not read, it neither sells nor buys this review: ${thrownSummary(e)}`)
       }
     }
     if (this.outOfRangeSeed) {
