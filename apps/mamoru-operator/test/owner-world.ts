@@ -14,6 +14,7 @@ import { webAuthnSigner } from '@mamoru/account/safe'
 import { deployCall, liveAccountFromContext } from '@mamoru/account/live'
 import { RECOVERY_MODULE } from '@mamoru/account/guardian'
 import { passkeyOwner, SIGNER_FACTORY, signerFactoryAbi } from '@mamoru/account/passkey-owner'
+import { recoveryModuleCode } from '../../../packages/scenarios/recovery-module/index.ts'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
 import { Operator, type OperatorConfig } from '../src/operator.ts'
 import type { Relayer } from '../src/relayer.ts'
@@ -208,7 +209,7 @@ export function world(usdc: bigint, cfgExtra: Partial<OperatorConfig> = {}) {
         knobs.lag.set(at, behind - 1)
         return '0x'
       }
-      return knobs.code.get(at) ?? (chain.deployed ? '0x01' : undefined)
+      return knobs.code.get(at) ?? (at && recoveryModuleCode(at as Address)) ?? (chain.deployed ? '0x01' : undefined)
     },
     getBalance: async ({ address: at }: { address: string }) => (at.toLowerCase() === RELAYER.toLowerCase() ? knobs.relayerWei : at.toLowerCase() === SAFE.toLowerCase() ? chain.safeEth : 0n),
     getTransactionCount: async () => 5,
