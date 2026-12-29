@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { decodeFunctionData, getAddress, isAddressEqual, pad, toHex, zeroAddress, type Hex } from 'viem'
+import { concat, decodeFunctionData, encodeAbiParameters, getAddress, isAddressEqual, keccak256, pad, toHex, zeroAddress, type Hex } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { Address } from '@mamoru/domain'
 import { address, baseRegistry, ethereumRegistry, monadRegistry, safeAbi, type Registry } from '@mamoru/registry'
@@ -36,6 +36,7 @@ import {
   type GuardianChange,
   type GuardianRead,
 } from './index.ts'
+import { finalizedToPasskey } from './recovery.ts'
 
 // otto/mamoru#615: the recovery module, and so the wait, is what each account has on chain. Everything here is asked of an
 // account on the 14-day deployment too, and of a move from the 7-day one to it.
@@ -63,6 +64,20 @@ const names = (change: GuardianChange) =>
   })
 
 describe('the deployments and their waits (#615)', () => {
+  test('a finalize is known by the event of the module the recovery waited on, for that Safe, that owner alone, threshold 1 and the request that was signed', () => {
+    const log = (o: { module?: Address; safe?: Address; owners?: Address[]; threshold?: bigint; nonce?: bigint } = {}) => ({
+      address: o.module ?? LONG,
+      // An indexed array is hashed as its elements, one word each. The first topic is the one the deployed code has.
+      topics: ['0x8f02bbdd0d302f6cdd4a448157ae4156c07384b648beae077292ba804d60ad5a', pad(o.safe ?? SAFE), keccak256(concat((o.owners ?? [FILE]).map((a) => pad(a))))] as Hex[],
+      data: encodeAbiParameters([{ type: 'uint256' }, { type: 'uint256' }], [o.threshold ?? 1n, o.nonce ?? 4n]),
+    })
+    const says = (l: ReturnType<typeof log>, module?: Address) => finalizedToPasskey([l], SAFE, FILE, 4n, module)
+    expect([says(log(), LONG), says(log({ module: RECOVERY_MODULE }))]).toEqual([true, true])
+    for (const l of [log({ module: RECOVERY_MODULE }), log({ safe: OTHER }), log({ owners: [OTHER] }), log({ owners: [FILE, OTHER] }), log({ threshold: 2n }), log({ nonce: 3n }), { ...log(), data: '0x' as Hex }]) expect(says(l, LONG)).toBe(false)
+    expect(finalizedToPasskey([], SAFE, FILE, 4n, LONG)).toBe(false)
+    for (const m of [RECOVERY_MODULE, LONG]) expect(recoveryModuleCode(m)).toContain(log().topics[0]!.slice(2))
+  })
+
   test('7 days on every network, 14 on Base and Ethereum only, 7 for new set-ups', () => {
     const waits = (r: Registry) => recoveryModules(r).map((m) => [m.address, m.waitSeconds / DAY, m.setUp === true])
     expect(waits(baseRegistry)).toEqual([[RECOVERY_MODULE, 7, true], [LONG, 14, false]])
