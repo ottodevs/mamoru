@@ -4,7 +4,7 @@
 //
 //   bun specs/004-loss-control/results/stop-2026-12-29/study.ts --out <file.json> [--jobs 5] [--only <variant,...>]
 //     [--cells <part of an id,...>] [--rule 8500x2]
-// The `forced` cells run only when asked for (`--cells forced`): made-up prices that do reach the floor, which the recorded ones do not.
+// The `forced` cells run only when asked for (`--cells forced`): made-up prices, for falls deeper than the recorded ones.
 import { readFileSync, writeFileSync } from 'node:fs'
 import { policyOf, type Variant } from '../../../../packages/backtest/src/sweep.ts'
 import { decodeDataset, type DatasetJson } from '../../../../packages/backtest/src/dataset.ts'
@@ -68,16 +68,25 @@ function volatileOf(ds: Dataset, i: number, ps: readonly { pool: string; liquidi
 }
 
 type Cell = { id: string; file: string; split: 'train' | 'test' | 'whole' | 'forced'; ticks?: (day: number) => number; from?: number; to?: number; fromTime?: string; toTime?: string }
+/** Five days flat, down `fall` ticks in `days`, then to `end` in 40 days, and there. */
+const forced = (id: string, fall: number, days: number, end: number): Cell => ({ id: `forced: ${id}`, file: '', split: 'forced', ticks: (day) => (day <= 5 ? 0 : day <= 5 + days ? (fall * (day - 5)) / days : fall + ((end - fall) * Math.min(40, day - 5 - days)) / 40) })
 const CELLS: Cell[] = [
   ...LAB_WINDOWS.filter((w) => w.id !== 'aug2024').map((w) => ({ id: w.id, file: w.file, split: w.split, from: windowBlocks(w).fromBlock, to: windowBlocks(w).toBlock })),
   ...['13', '20', '27'].map((d) => ({ id: `nov2026 from ${d} Nov`, file: 'base-2026-11-fall-10m.json', split: 'test' as const, fromTime: `2026-11-${d}T00:00:00Z` })),
   ...['2024-10-01', '2024-12-01'].map((d) => ({ id: `hourly ${d} to 2025-03-31`, file: HOURLY, split: 'train' as const, fromTime: `${d}T00:00:00Z`, toTime: '2025-04-01T00:00:00Z' })),
   ...['2025-04-01', '2025-08-01', '2025-12-01'].map((d) => ({ id: `hourly ${d} to the end`, file: HOURLY, split: 'test' as const, fromTime: `${d}T00:00:00Z` })),
   { id: 'hourly, the 16 months', file: HOURLY, split: 'whole' },
-  // Five days flat, then both tokens lose half (6,932 ticks): in 20 days, which the stop follows, or in 12 hours, in which the
-  // spot price is too far from its mean for anything to trade.
-  ...([[20, 'back up in 40 days', (d) => HALF + (-HALF * Math.min(40, d)) / 40], [20, 'then flat', () => HALF], [20, 'then another third in 40 days', (d) => HALF - (4_055 * Math.min(40, d)) / 40], [0.5, 'back up in 40 days', (d) => HALF + (-HALF * Math.min(40, d)) / 40], [0.5, 'then flat', () => HALF]] as [number, string, (daysAfter: number) => number][])
-    .map(([days, id, after]) => ({ id: `forced: half in ${days === 20 ? '20 days' : '12 hours'}, ${id}`, file: '', split: 'forced' as const, ticks: (day: number) => (day <= 5 ? 0 : day <= 5 + days ? (HALF * (day - 5)) / days : after(day - 5 - days)) })),
+  // In 20 days the stop follows the fall, and even three quarters leave it a share over zero. In 12 hours the spot price is too
+  // far from its mean for anything to trade: half leaves a share, three quarters none.
+  forced('half in 20 days, back up in 40 days', HALF, 20, 0),
+  forced('half in 20 days, then flat', HALF, 20, HALF),
+  forced('half in 20 days, then another third in 40 days', HALF, 20, HALF - 4_055),
+  forced('half in 12 hours, back up in 40 days', HALF, 0.5, 0),
+  forced('half in 12 hours, then flat', HALF, 0.5, HALF),
+  forced('three quarters in 20 days, back up in 40 days', 2 * HALF, 20, 0),
+  forced('three quarters in 20 days, then flat', 2 * HALF, 20, 2 * HALF),
+  forced('three quarters in 12 hours, back up in 40 days', 2 * HALF, 0.5, 0),
+  forced('three quarters in 12 hours, then flat', 2 * HALF, 0.5, 2 * HALF),
 ]
 
 /** Both volatile tokens at `ticks(day)` from their start, with a wave of 2 % every three days, hourly for 90 days. No swap fees: only what the rule does. */
