@@ -24,24 +24,38 @@ Set in the operator env file, read at boot. Labels are host-free: the provider's
 | `MAMORU_RPC_QUOTA_RESET_DAY` | 1 | `quiknode.pro=14`: the day of the month (UTC, 1 to 28) a provider's quota resets on, its billing cycle. |
 | `MAMORU_RPC_ROUTERS` | none | Multi-provider routers (a Lasso RPC URL), comma separated, for the operator's own chain only. They carry sends only, after every other provider. Never trusted, never a decision read, never a log range or its witness: one URL picks a node per request, so two answers may come from different nodes. A router named as the upstream refuses the boot. Each must answer the chain id first. Set on the Monad unit (otto/mamoru#590); unset on Base. |
 
-- **Recoveries at once** (otto/mamoru#613). The operator follows one recovery after another, once a minute, and skips the
+- **Recoveries at once** (otto/mamoru#613). Once a minute the operator follows every recovery, eight at a time, and skips the
   pass that is due while one runs. With every provider answering that is well under a second for each. A witness that hangs
-  costs up to 5 s for each recovery whose block or finalize it is asked about, and a finalize is waited for up to three
-  minutes: 12 recoveries that end together with a witness down make a pass of a minute, and above that they are looked at less
-  often, never skipped for good. A skipped pass is a log line with the account the running one is at; one that has run for
-  three minutes is an `[alert]`. Before recoveries can be more than about ten at a time, make the pass follow several at once.
+  costs up to 5 s each time it is asked, twice at most for one recovery: with one down, about 48 that end together fill a
+  minute, and above that they are looked at less often, never skipped for good. What they send goes one after another, and the
+  relayer waits up to three minutes for the receipt of each: a finalize that is not mined holds the other sends, and one of the
+  eight. A skipped pass is a log line with the accounts the running one is at; one that has run for six minutes is an
+  `[alert]`, and again every hour.
+- **A finalize with no outcome** (otto/mamoru#613). The record keeps the hashes, the relayer that signed them and its nonce.
+  While nobody knows them another one is sent at that nonce, by the same relayer key alone. Nothing else ends the recovery before
+  that nonce is spent in a final block, so after an hour it is an `[alert]`. Then: any other transaction of that relayer spends
+  the nonce. With the key gone, anyone can call `finalizeRecovery(safe)` on the recovery module, and the recovery is found done.
 - **What was sent to Ethereum for an account** (otto/mamoru#613). A recovery is complete only once nothing sent there can still
   create a Safe of the lost passkey. `stateDir/bridge-out.json` keeps for that, under `onEthereum`, the highest nonce each
-  relayer address signed for the account and its owner's last userOp, and both only grow: keep the file when the relayer's key
-  changes, and keep the old key until its last nonce is spent, or a transaction it signed stays open for good. An earlier
-  version kept neither. Its accounts are marked `earlier` when this one first reads the file, and all of them again if what is
-  under that key cannot be read. With a Safe on Ethereum its owners say the rest. Without one a recovery stays at home ready,
-  with the lock and a daily `[alert]`, until a person has shown that nothing of it is on its way. The hashes in the account's
-  `routes`, `siblings` and `converts` do not show that: a later attempt wrote over the row of the one before, and a send that
-  failed may have left no hash. What does, from outside the file: for every address that has been the operator's relayer on
-  Ethereum, its transaction count in a final block is above the highest nonce it ever signed (its transactions in an explorer,
-  and the operator's log for those that were never mined). Its owner's userOps need nothing, each was valid for ten minutes.
-  With that shown, take the mark out with the operator stopped. Without it the mark stays, and so does the lock.
+  relayer address signed for the account, and each userOp its owner signed that a later one does not cover. Keep the file when
+  the relayer's key changes, and keep the old key until its last nonce is spent, or a transaction it signed stays open for good
+  (a transfer of 0 from that address to itself spends it).
+- **A transaction to Ethereum that the network lost** (otto/mamoru#613). The operator passes the ones of its present relayer by
+  itself: a recovery at home ready for six hours that still waits for one makes the relayer send itself 0, from the day's
+  budget and with the flag `guardian_recovery` on. One of an earlier key needs a person with that key.
+- **Accounts marked `earlier`** (otto/mamoru#613). An earlier version kept none of the above. Its accounts are marked when this
+  one first reads the file, and all of them again if what is under `onEthereum` cannot be read. With a Safe on Ethereum its
+  owners say the rest. Without one a recovery stays at home ready, with the lock and a daily `[alert]`, until a person has shown
+  that nothing of it is on its way. The hashes in the account's `routes`, `siblings` and `converts` do not show that: a later
+  attempt wrote over the row of the one before, and a send that failed may have left no hash. What does, from outside the file
+  and all in one final block of Ethereum:
+  - for every address that has been the operator's relayer there, its transaction count is above the highest nonce it ever
+    signed (its transactions in an explorer, and the operator's log for those that were never mined);
+  - for its owner's userOps, the nonce of the EntryPoint (`getNonce(safe, 0)`) is above the highest one they signed, or the
+    block's time is past the latest `validUntil` of them all. A userOp is valid for ten minutes after its prepare, by the time
+    of the blocks and not by the clock.
+
+  With both shown, take the mark out with the operator stopped. Without them the mark stays, and so does the lock.
 - **Spent quota.** An answer that says the plan is spent (Alchemy's 429 "Monthly capacity limit exceeded", a 402,
   "insufficient credits", "quota exceeded") parks that provider until its reset: the time the answer gives (a
   `Retry-After` header, a date after "reset" in the message, within 40 days), else the next reset day at 00:00 UTC.

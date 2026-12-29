@@ -13,6 +13,8 @@ const gasPriceOracleAbi = parseAbi(['function getL1Fee(bytes) view returns (uint
 const L1_FEE_FALLBACK_WEI = 100_000_000_000_000n
 /** How long the nonce of the last accepted send overrules a provider count that has not caught up with it. */
 const LAST_SENT_MS = 120_000
+/** How many nonces the relayer remembers what it signed at: far more than can wait at once. */
+const SIGNED_KEPT = 1_000
 /**
  * otto/mamoru#61: the margin over eth_estimateGas on a chain that charges the gas LIMIT (Monad): every unit of margin is
  * paid whether used or not, so 10% instead of 30%. Elsewhere 30%, as always.
@@ -38,6 +40,8 @@ export class Relayer {
   private readonly gas: ReturnType<typeof relayerGasProfile>
   /** Nonce and time of the last transaction a provider accepted from this process. */
   private lastSent: { nonce: number; at: number } | null = null
+  /** What this process signed last at each nonce, for whoever asks to send beside it. */
+  private readonly signed = new Map<number, Hex>()
 
   constructor(
     key: Hex,
@@ -58,6 +62,12 @@ export class Relayer {
 
   get address(): Address {
     return this.account.address
+  }
+
+  private noteSigned(nonce: number, hash: Hex): void {
+    this.signed.delete(nonce)
+    this.signed.set(nonce, hash)
+    if (this.signed.size > SIGNED_KEPT) this.signed.delete(this.signed.keys().next().value!)
   }
 
   /**
@@ -104,8 +114,12 @@ export class Relayer {
     onSending?: (maxFeeWei: bigint, signed: { hash: Hex; nonce: number; maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }) => void,
     /** #180: the hash of the signed transaction, before it is broadcast, so a caller can persist it first. */
     onSigned?: (hash: Hex, nonce: number) => void,
-    /** otto/mamoru#613: this nonce and no other: beside an earlier transaction that has it, one of the two is mined at most. */
-    only?: number,
+    /**
+     * otto/mamoru#613: this nonce and no other, beside the transactions that had it before (`beside`): one of them all is mined
+     * at most. Refused when something else has it, by what this process signed or by what a node has waiting there: it would
+     * take the place of a transaction of another account.
+     */
+    only?: { nonce: number; beside: readonly Hex[] },
   ): Promise<{ hash: Hex; receipt: TransactionReceipt }> {
     if (this.refusal !== null) return Promise.reject(new ReasonError('CHAIN_UNSUPPORTED', this.refusal))
     return this.lock.run(async () => {
@@ -119,10 +133,15 @@ export class Relayer {
       // the one after it; later the count alone decides, so a transaction that was dropped cannot leave a gap for good.
       const counted = await this.client.getTransactionCount({ address: this.account.address, blockTag: 'pending' })
       const last = this.lastSent
-      const nonce = only ?? (last && Date.now() - last.at < LAST_SENT_MS && counted <= last.nonce ? last.nonce + 1 : counted)
+      if (only) {
+        const other = this.signed.get(only.nonce)
+        if (other && !only.beside.includes(other)) throw new Error(`relayer: nonce ${only.nonce} was signed for something else since, ${other}: not sent`)
+        if (counted > only.nonce) throw new Error(`relayer: a node has a transaction with nonce ${only.nonce} already: not sent`)
+      }
+      const nonce = only?.nonce ?? (last && Date.now() - last.at < LAST_SENT_MS && counted <= last.nonce ? last.nonce + 1 : counted)
       const sent = () => {
         // An old nonce sent again says nothing of the ones after it.
-        if (only === undefined || !last || only > last.nonce) this.lastSent = { nonce, at: Date.now() }
+        if (!only || !last || only.nonce >= last.nonce) this.lastSent = { nonce, at: Date.now() }
       }
       // Fees are read and the transaction signed here, so that after onSending the only request left is the send itself.
       const fees = await this.client.estimateFeesPerGas()
@@ -141,11 +160,15 @@ export class Relayer {
       // price moving before inclusion. Only read when someone needs the bound.
       if (onSending) onSending(gas * fees.maxFeePerGas + 2n * (await this.l1Fee(serializedTransaction)), { hash: keccak256(serializedTransaction), nonce, maxFeePerGas: fees.maxFeePerGas, maxPriorityFeePerGas: fees.maxPriorityFeePerGas })
       onSigned?.(keccak256(serializedTransaction), nonce)
+      this.noteSigned(nonce, keccak256(serializedTransaction))
       const hash = await wallet.sendRawTransaction({ serializedTransaction })
       sent()
       onSent?.(hash)
       try {
-        return { hash, receipt: await this.receipt(hash) }
+        const receipt = await this.receipt(hash)
+        // The client follows a transaction that took the place of this one: its receipt says nothing of ours.
+        if (receipt.transactionHash.toLowerCase() !== hash.toLowerCase()) throw new Error(`relayer: ${hash} was replaced at its nonce by ${receipt.transactionHash}`)
+        return { hash, receipt }
       } finally {
         // The window runs from the end of the send, receipt wait included: the next send starts right after it.
         sent()
@@ -168,6 +191,7 @@ export class Relayer {
       let max = bump(stuck.maxFeePerGas) > fees.maxFeePerGas ? bump(stuck.maxFeePerGas) : fees.maxFeePerGas
       if (max < prio) max = prio
       const serializedTransaction = await this.account.signTransaction({ chainId: this.chain.id, type: 'eip1559', to: this.account.address, value: 0n, gas: 21_000n, nonce, maxFeePerGas: max, maxPriorityFeePerGas: prio })
+      this.noteSigned(nonce, keccak256(serializedTransaction))
       const hash = await wallet.sendRawTransaction({ serializedTransaction })
       this.lastSent = { nonce, at: Date.now() }
       return hash

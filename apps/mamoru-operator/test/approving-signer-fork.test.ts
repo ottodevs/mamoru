@@ -166,7 +166,7 @@ describe.skipIf(!RUN)('the approving signer on a Base fork (#613)', () => {
     // The engine is not what is tested here: an active account's reviews would only load the fork.
     ;(o as unknown as { startLoop(): void }).startLoop = () => {}
     // Ethereum, where these accounts have nothing: a recovery is offered only where that can be read.
-    o.siblingBackup = { client: { getBlock: async () => ({ number: 7n, hash: `0x${'e1'.repeat(32)}`, timestamp: 1_800_000_000n }), getCode: async () => undefined } as unknown as PublicClient, relayer: () => f.relayer.address, send: async () => Promise.reject(new Error('unused')), busy: async () => false, forget: () => {}, unsettled: async () => null }
+    o.siblingBackup = { client: { getBlock: async () => ({ number: 7n, hash: `0x${'e1'.repeat(32)}`, timestamp: 1_800_000_000n }), getCode: async () => undefined } as unknown as PublicClient, relayer: () => f.relayer.address, send: async () => Promise.reject(new Error('unused')), busy: async () => false, forget: () => {}, spendLost: async () => {}, unsettled: async () => null }
     return o
   }
   const sends = () => f.pc.getTransactionCount({ address: f.relayer.address })

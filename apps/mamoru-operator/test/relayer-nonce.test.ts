@@ -73,14 +73,65 @@ describe('the relayer does not reuse the nonce of a transaction a provider just 
     expect(nonces).toEqual([7, 12])
   })
 
-  test('otto/mamoru#613: a send that must have the nonce of an earlier one takes it, whatever the count, and the next is after the last of all', async () => {
+  /** A send at that nonce, beside what had it. */
+  const beside = (nonce: number, ...hashes: Hex[]) => ({ nonce, beside: hashes })
+
+  test('otto/mamoru#613: a send that must have the nonce of an earlier one takes it, whatever this process sent after it, and the next is after the last of all', async () => {
     nonces.length = 0
     const r = relayer(() => 41)
-    const signed: number[] = []
-    const send = (only?: number) => r.send({ to: TO, value: 1n }, undefined, undefined, (_, n) => signed.push(n), only)
-    for (const only of [undefined, undefined, 41, undefined, 50, undefined]) await send(only)
+    const signed: { hash: Hex; nonce: number }[] = []
+    const send = (only?: { nonce: number; beside: readonly Hex[] }) => r.send({ to: TO, value: 1n }, undefined, undefined, (hash, nonce) => signed.push({ hash, nonce }), only)
+    await send()
+    await send()
+    for (const only of [beside(41, signed[0]!.hash), undefined, beside(50), undefined]) await send(only)
     expect(nonces).toEqual([41, 42, 41, 43, 50, 51])
-    expect(signed).toEqual(nonces)
+    expect(signed.map((s) => s.nonce)).toEqual(nonces)
+  })
+
+  test('otto/mamoru#613: it does not take the nonce of another transaction: one this process signed there since, or one a node has waiting', async () => {
+    nonces.length = 0
+    let n = 41
+    const r = relayer(() => n)
+    const hashes: Hex[] = []
+    const send = (value: bigint, only?: { nonce: number; beside: readonly Hex[] }) => r.send({ to: TO, value }, undefined, undefined, (hash) => hashes.push(hash), only)
+    const forget = () => ((r as unknown as { lastSent: { at: number } }).lastSent.at -= 121_000)
+    await send(1n)
+    // Lost; two minutes on, another account's transaction is signed with its nonce.
+    forget()
+    await send(2n)
+    await expect(send(1n, beside(41, hashes[0]!))).rejects.toThrow('nonce 41 was signed for something else since')
+    // Beside both it may: they are all of one caller.
+    await send(3n, beside(41, hashes[0]!, hashes[1]!))
+    // This process knows nothing of nonce 60, and a node has one there.
+    n = 61
+    await expect(send(1n, beside(60))).rejects.toThrow('a node has a transaction with nonce 60 already')
+    expect([nonces, hashes.length]).toEqual([[41, 41, 41], 3])
+    // A transaction whose caller refused to write it down never left, and takes no nonce.
+    n = 41
+    const other = relayer(() => n)
+    await expect(other.send({ to: TO, value: 9n }, undefined, undefined, () => { throw new Error('disk full') })).rejects.toThrow('disk full')
+    const own: Hex[] = []
+    await other.send({ to: TO, value: 1n }, undefined, undefined, (hash) => own.push(hash), beside(41))
+    // The one that replaces a stuck transaction has its nonce from then on.
+    await other.cancel(41, { maxFeePerGas: 1n, maxPriorityFeePerGas: 1n })
+    await expect(other.send({ to: TO, value: 1n }, undefined, undefined, undefined, beside(41, ...own))).rejects.toThrow('something else since')
+  })
+
+  test('otto/mamoru#613: the same nonce sent again counts as the last one for two minutes more', async () => {
+    nonces.length = 0
+    const r = relayer(() => 41)
+    const { hash } = await r.send({ to: TO, value: 1n })
+    ;(r as unknown as { lastSent: { at: number } }).lastSent.at -= 121_000
+    ;(r as unknown as { signed: Map<number, Hex> }).signed.set(41, hash)
+    await r.send({ to: TO, value: 1n }, undefined, undefined, undefined, beside(41, hash))
+    await r.send({ to: TO, value: 2n })
+    expect(nonces).toEqual([41, 41, 42])
+  })
+
+  test('otto/mamoru#613: the receipt of a transaction that took the place of ours is not ours', async () => {
+    const r = relayer(() => 41)
+    ;(r as unknown as { client: { waitForTransactionReceipt: () => Promise<unknown> } }).client.waitForTransactionReceipt = async () => ({ transactionHash: `0x${'dd'.repeat(32)}`, status: 'success', blockNumber: 1n, logs: [] })
+    await expect(r.send({ to: TO, value: 1n })).rejects.toThrow('was replaced at its nonce by')
   })
 
   test('otto/mamoru#615: when onSigned throws nothing is broadcast, whoever waits behind it goes on, and takes the nonce it would have had', async () => {

@@ -18,14 +18,21 @@ import { independentOf, rpcOperators, WITNESSES_NEEDED } from '../src/recovery-w
 import { registrableDomain } from '../src/rpc-proxy.ts'
 
 type Checked = { what: string; ok: boolean; why?: string }
-type Chain = { multicall: `0x${string}`; /** Finality in blocks behind the head: less is a provider that calls its head final. */ least: bigint; most: bigint }
+type Chain = {
+  multicall: `0x${string}`
+  /** Finality in blocks behind the head: less is a provider that calls its head final. */
+  least: bigint
+  most: bigint
+  /** The state is read at the final block, and not at the head alone. */
+  stateAtFinal?: true
+}
 
 const blocks = (minutes: number, blockTimeMs: number) => BigInt(Math.ceil((minutes * 60_000) / blockTimeMs))
 export const CHAINS: Readonly<Record<number, Chain>> = {
   // Final once its data is in a final block of Ethereum: 17 to 25 minutes of 200 ms blocks (5,000 to 7,300 seen).
   8453: { multicall: address('Multicall3', baseRegistry), least: blocks(5, BASE_CHAIN.blockTimeMs), most: blocks(30, BASE_CHAIN.blockTimeMs) },
-  143: { multicall: address('Multicall3', monadRegistry), least: 1n, most: blocks(1, MONAD_CHAIN.blockTimeMs) },
-  1: { multicall: address('Multicall3', ethereumRegistry), least: 32n, most: 130n },
+  143: { multicall: address('Multicall3', monadRegistry), least: 2n, most: blocks(1, MONAD_CHAIN.blockTimeMs) },
+  1: { multicall: address('Multicall3', ethereumRegistry), least: 32n, most: 130n, stateAtFinal: true },
 }
 
 /** What went wrong, in words of this file. */
@@ -33,6 +40,8 @@ class Said extends Error {}
 
 /** How nodes say that they have no block of a hash, or not on their chain: go-ethereum, reth, erigon, nethermind, monad. */
 const UNKNOWN_BLOCK = /(header|block|hash)\b[^.]{0,80}(not found|not (currently )?canonical|unknown|does ?n[o']t exist)|unknown block\b|resource not found/i
+/** Monad's node says so with the code of invalid params, for a request it understood. */
+const UNKNOWN_BLOCK_MONAD = /block requested not found/i
 /** What a node says of a request it does not understand, whatever else is in the sentence: it never looked for the block. */
 const NOT_UNDERSTOOD = /param|argument|field|unsupported|not supported|unmarshal|deserializ|method/i
 /** The JSON-RPC codes for that: invalid request, unknown method, invalid params. */
@@ -57,6 +66,7 @@ export function category(e: unknown): string {
     return false
   })
   if (status === 429 || code === 429 || code === -32005 || LIMITED.test(text)) return 'rate limited or out of quota'
+  if (UNKNOWN_BLOCK_MONAD.test(text)) return 'unknown block'
   if (NOT_UNDERSTOOD_CODES.includes(code) || NOT_UNDERSTOOD.test(text)) return code === undefined ? 'a request it does not understand' : `a request it does not understand (JSON-RPC error ${code})`
   if (UNKNOWN_BLOCK.test(text)) return 'unknown block'
   if (name) return name
@@ -90,10 +100,13 @@ export async function checkProvider(client: PublicClient, chainId: number, safe:
   if (!head) return out
   const at = { blockHash: head.hash, requireCanonical: true } as const
   const state = async () => {
-    const [code, owners] = await Promise.all([client.getCode({ address: safe, ...at }), client.readContract({ address: safe, abi: safeAbi, functionName: 'getOwners', ...at })])
-    if (!code || code === '0x' || !(owners as unknown[]).length) throw new Said('no Safe there: name a deployed one')
+    const code = await client.getCode({ address: safe, ...at })
+    if (!code || code === '0x') throw new Said('no Safe there: name a deployed one')
+    if (!((await client.readContract({ address: safe, abi: safeAbi, functionName: 'getOwners', ...at })) as unknown[]).length) throw new Said('no Safe there: name a deployed one')
   }
   await step('state of the head by its hash', state)
+  // The relayer's nonce is asked for in one block, to know what it signed can still be mined.
+  await step('a nonce by the hash of the head', () => client.getTransactionCount({ address: safe, ...at }))
   // A call that says which block it ran in: a provider that ignores the hash runs it in its latest one.
   await step('a call by hash runs in that block', async () => {
     const before = await client.getBlock({ blockNumber: head.number - 3n })
@@ -109,21 +122,32 @@ export async function checkProvider(client: PublicClient, chainId: number, safe:
   }
   await step('code at a hash no block has is refused', () => refuses(client.getCode({ address: safe, blockHash: unknown, requireCanonical: true })))
   await step('a call at a hash no block has is refused', () => refuses(number(unknown)))
-  // Against the head right after it: the one of before the pause is behind the finalized block of a chain that is final in
-  // seconds. A block can come between the two reads, so the least of a few counts.
+  await step('a nonce at a hash no block has is refused', () => refuses(client.getTransactionCount({ address: safe, blockHash: unknown, requireCanonical: true })))
+  // Between two heads. One that calls its head final answers with a block of between them, and an honest one with one `least`
+  // before the second at most: the two are told apart while the chain moves less than that meanwhile. The least of five counts.
   const now = await step('finalized block', async () => {
-    let least: { final: bigint; latest: bigint } | undefined
-    for (let i = 0; i < 5; i++) {
-      const { number: final } = await client.getBlock({ blockTag: 'finalized' })
+    let least: { final: bigint; hash: Hex; latest: bigint } | undefined
+    for (let tries = 0, told = 0; told < 5; tries++) {
+      if (tries === 40) throw new Said('too slow, or behind itself: a block it calls final cannot be told from its head')
+      const { number: before } = await client.getBlock()
+      const { number: final, hash } = await client.getBlock({ blockTag: 'finalized' })
       const { number: latest } = await client.getBlock()
-      if (final === null || latest === null) throw new Said('no number')
-      if (!least || latest - final < least.latest - least.final) least = { final, latest }
+      if (before === null || final === null || latest === null || !hash) throw new Said('no number or hash')
+      if (latest < before || latest - before >= chain.least) continue
+      told++
+      if (!least || latest - final < least.latest - least.final) least = { final, hash, latest }
     }
     return least!
   })
   if (now) {
     const behind = now.latest - now.final
-    out.push({ what: `finality is ${behind} blocks behind the head`, ok: behind >= chain.least && behind <= chain.most, ...(behind < chain.least ? { why: `under ${chain.least}: it calls blocks final that are not` } : behind > chain.most ? { why: `over ${chain.most}` } : {}) })
+    out.push({ what: `finality is ${behind} blocks behind the head`, ok: behind >= chain.least && behind <= chain.most, ...(behind < chain.least ? { why: `under ${chain.least}: it calls blocks final that are not, or its nodes are not at one block` } : behind > chain.most ? { why: `over ${chain.most}` } : {}) })
+    if (chain.stateAtFinal)
+      await step('state and nonces of the final block by its hash', async () => {
+        const final = { blockHash: now.hash, requireCanonical: true } as const
+        const [code] = await Promise.all([client.getCode({ address: safe, ...final }), client.getTransactionCount({ address: safe, ...final })])
+        if (!code || code === '0x') throw new Said('no Safe there: name one deployed before it')
+      })
   }
   await step('header of a block that old, by number', async () => {
     const n = (now?.latest ?? head.number) - chain.most
