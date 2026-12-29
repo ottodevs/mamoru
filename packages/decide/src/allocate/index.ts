@@ -7,7 +7,7 @@ import { reinvestFits } from '../harvest/index.ts'
 import { depthOf } from '../depth/index.ts'
 import { rangeFor, widthFor, widthOf } from '../geometry/index.ts'
 import { purgaIdentity, registryOf } from '../gates/index.ts'
-import type { GateStep, Observation, PoolObs, PositionObs, Proposal } from '../types.ts'
+import type { EnterSwapProposal, GateStep, Observation, PoolObs, PositionObs, Proposal } from '../types.ts'
 import { amountsForLiquidity, bucketVaults, inSavings, opCostInSavings, vaultValue, volatileOf } from '../value.ts'
 import { localTarget, remoteSpill } from '../remote-spill.ts'
 import { pausedBuckets } from '../guard/pause.ts'
@@ -166,6 +166,30 @@ function floorsOf(obs: Observation, policy: PolicyVersion): { entryMin: bigint; 
   const entryMin = byGas > minEntry ? byGas : minEntry
   const vaultMin = policy.vaultMinDeposit !== undefined && policy.vaultMinDeposit > entryMin ? policy.vaultMinDeposit : entryMin
   return { entryMin, vaultMin }
+}
+
+/**
+ * otto/mamoru#626: the idle volatile of a bucket that no mint up to its target can take, as a sale back to savings. An
+ * allocation with the savings to pair that mint proposes the mint first and leaves the rest for the idle sale after it: a
+ * review that may not mint sells the rest without it. Same floor as the idle sale. `skip`: pools left as they are.
+ */
+export function unmintableOf(obs: Observation, policy: PolicyVersion, policyPools: ReadonlySet<string>, skip: ReadonlySet<string>): EnterSwapProposal | null {
+  if (!hasManageAny(policy)) return null
+  const savings = policy.savingsAsset
+  const floor = opCostInSavings(obs, savings) * BigInt(policy.harvest.costFactorBps)
+  for (const b of bucketValues(obs, policy, policyPools).buckets) {
+    const pool = b.pool && !skip.has(b.pool) ? obs.pools.find((x) => x.name === b.pool) : undefined
+    if (!pool || policy.buckets.find((x) => x.id === b.bucket)?.exitOnly) continue
+    const volatile = volatileOf(pool, savings)
+    const held = obs.balances[volatile] ?? 0n
+    const value = inSavings(pool, volatile, held, savings)
+    const gap = b.target > b.value ? b.target - b.value : 0n
+    const fresh = rangeFor(obs, policy, pool)
+    const over = value - (gap * volatileShareBps(pool, policy, reusablePosition(obs, policy, pool, fresh) ?? fresh)) / 10_000n
+    if (over <= 0n || over * 10_000n <= floor) continue
+    return { kind: 'enter_swap', grant: convertKey(policy, pool.name), pool: pool.name, tokenIn: volatile, tokenOut: savings, fee: pool.fee, amountIn: (held * over) / value }
+  }
+  return null
 }
 
 /** otto/mamoru#618 (HB-11): the smallest entry, the one a buy of the held token waits for. */

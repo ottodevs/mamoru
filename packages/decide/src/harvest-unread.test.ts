@@ -1,8 +1,10 @@
 import { describe, expect, test } from 'bun:test'
-import { conservadorLiveV5, conservadorLiveV8, conservadorLiveV9, DEFAULT_ENGINE_SETTINGS, grantKey, v7EnginePolicy, withEngineSettings, withStrategy, type PolicyVersion } from '@mamoru/policy'
+import { conservadorLiveV2, conservadorLiveV5, conservadorLiveV6, conservadorLiveV7, conservadorLiveV8, conservadorLiveV9, DEFAULT_ENGINE_SETTINGS, grantKey, v7EnginePolicy, withEngineSettings, withStrategy, type PolicyVersion } from '@mamoru/policy'
 import { address, baseRegistry, entry } from '@mamoru/registry'
 import { sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
-import { decide, positionValue, type Observation, type PoolObs, type PositionObs, type VaultObs } from './index.ts'
+import { holdSeen, outsideHold } from './hold/index.ts'
+import { bucketValues, decide, positionValue, type Observation, type PoolObs, type PositionObs, type VaultObs } from './index.ts'
+import { weightedPolicy } from './rebalance/weights.ts'
 import { inSavings } from './value.ts'
 
 // otto/mamoru#626: with a harvest nobody could read (Observation.harvestUnread) nothing is placed, and less risk still goes.
@@ -12,6 +14,7 @@ const V9 = at(conservadorLiveV9)
 const VAULT = withStrategy(V8, { strategy: 'vault', policyId: null })
 const USDC = 1_000_000n
 const HOUR = 3_600
+const big = (_k: string, v: unknown) => (typeof v === 'bigint' ? `${v}` : v)
 
 function pool(name: string, tick: number): PoolObs {
   const e = entry(name, baseRegistry)
@@ -78,6 +81,9 @@ describe('less risk never waits for a receipt', () => {
       // Part of it: the rest is what its cut weight still holds.
       expect((decide({ ...o, ...unread }, cut).proposal as { amountIn: bigint }).amountIn).toBeLessThan(weth(300n))
     }
+    // It is the allocation's own step that goes, as it is: in a thin pool too, where a sale of the exposure goes in slices.
+    const thin = { ...WETH, liquidity: 10n ** 13n, twapLiquidity: 10n ** 13n }
+    same({ ...over[0]!, pools: [pool('pool:USDC/USDT/100', 1), BTC, thin] }, cut, 'WETH')
     // The same sale of a bucket at its own weight waits, and so does the entry the rest is for.
     expect(decide(over[0]!, V8).proposal).toMatchObject({ kind: 'enter_swap', tokenIn: 'WETH' })
     expect(decide({ ...over[0]!, ...unread }, V8).proposal).toBeNull()
@@ -103,7 +109,8 @@ describe('less risk never waits for a receipt', () => {
     const sessions = conservadorLiveV5.session.grants.map((g, i) => ({ grant: grantKey(g), permissionId: `0x${(i + 1).toString(16).padStart(2, '0').repeat(32)}` as const, validUntil: 1_000_000, active: true }))
     for (const [o, p, sold, waits] of [[both([BTC, thin(WETH)]), VAULT, 'cbBTC', 'risk'], [both([thin(BTC), WETH], { sessions }), v5, 'WETH', 'btc-usdc']] as const) {
       same(o, p, sold)
-      expect(decide({ ...o, ...unread }, p).buckets).toContainEqual({ bucket: waits, code: 'DECIDE_WAIT_DEPTH' })
+      expect(decide({ ...o, ...unread }, p).buckets).toEqual(decide(o, p).buckets)
+      expect(decide(o, p).buckets).toContainEqual({ bucket: waits, code: 'DECIDE_WAIT_DEPTH' })
     }
   })
   test('the pools emptied for a `70 / 30`: the token it does not hold', () => {
@@ -126,6 +133,103 @@ describe('less risk never waits for a receipt', () => {
     const o = obs({ balances: bal(200n), positions: [], vaults: vaults(800n) })
     expect(decide(o, VAULT).proposal).toMatchObject({ kind: 'vault_deposit' })
     expect(decide({ ...o, ...unread }, VAULT)).toMatchObject({ proposal: null, reason: 'DECIDE_WAIT_HARVEST_READ' })
+  })
+})
+
+describe('a cut bucket with less in its position than its cut weight, and more of its token than that takes', () => {
+  // 665 at 30 % of a quarter is 50, about half of it in WETH: some 25 of the 40 go into the position, and nothing takes the rest.
+  const cut = at(conservadorLiveV8, 3_000)
+  const o = obs({ balances: bal(75n, weth(40n)), positions: [position(BTC, 2n, 50n)], vaults: vaults(500n) })
+  const more = obs({ balances: bal(200n, weth(300n)), positions: [position(WETH, 1n, 50n), position(BTC, 2n, 150n)], vaults: vaults(300n) })
+  const sold = (x: Observation, p: PolicyVersion) => {
+    const d = decide({ ...x, ...unread }, p)
+    expect(d.proposal).toMatchObject({ kind: 'enter_swap', pool: WETH.name, tokenIn: 'WETH', tokenOut: 'USDC' })
+    return Number(inSavings(WETH, 'WETH', (d.proposal as { amountIn: bigint }).amountIn, 'USDC')) / Number(USDC)
+  }
+  test('the allocation mints first; with a harvest unread, what that mint would leave is sold now', () => {
+    expect(decide(o, cut).proposal).toMatchObject({ kind: 'enter_mint', pool: WETH.name })
+    expect(Math.abs(sold(o, cut) - 15)).toBeLessThan(1)
+    // Never for less than its gas is worth.
+    expect(decide({ ...o, gas: { maxFeePerGas: 2_000_000_000n, opGasUnits: 5_100_000n }, ...unread }, cut).proposal).toBeNull()
+    // What is left is what its weight takes: nothing more is sold, and nothing is placed.
+    expect(decide({ ...o, balances: bal(90n, weth(25n)), ...unread }, cut)).toMatchObject({ proposal: null, reason: 'DECIDE_WAIT_HARVEST_READ' })
+  })
+  test('the same where it is the deposit of another bucket that goes first', () => {
+    // 1,000 at 60 % of a quarter is 150: 100 short, about half of it in WETH.
+    expect(decide(more, at(conservadorLiveV8, 6_000)).proposal).toMatchObject({ kind: 'vault_deposit' })
+    expect(Math.abs(sold(more, at(conservadorLiveV8, 6_000)) - 250)).toBeLessThan(2)
+  })
+  test('a bucket at its own weight keeps it; a pool that takes no slice of it now says so', () => {
+    expect(decide({ ...more, ...unread }, V8).proposal).toBeNull()
+    const d = decide({ ...o, pools: [pool('pool:USDC/USDT/100', 1), BTC, { ...WETH, liquidity: 10n ** 3n, twapLiquidity: 10n ** 3n }], ...unread }, cut)
+    expect(d.proposal).toBeNull()
+    expect(d.buckets).toContainEqual({ bucket: 'risk', code: 'DECIDE_WAIT_DEPTH' })
+  })
+  test('a pool the idle sale has stepped over says so once', () => {
+    const pools = [pool('pool:USDC/USDT/100', 1), BTC, { ...WETH, liquidity: 10n ** 3n, twapLiquidity: 10n ** 3n }]
+    const full = { ...o, balances: bal(0n, weth(40n)), pools, positions: [position(WETH, 1n, 50n), ...o.positions] }
+    expect(decide({ ...full, pools: o.pools }, cut).proposal).toMatchObject({ kind: 'enter_swap', tokenIn: 'WETH' })
+    const d = decide({ ...full, ...unread }, cut)
+    expect(d.proposal).toBeNull()
+    expect(d.buckets.filter((b) => b.bucket === 'risk' && b.code === 'DECIDE_WAIT_DEPTH').length).toBe(1)
+  })
+  test('a bucket paused by a fall keeps its token, as it does with every harvest read', () => {
+    const guarded: PolicyVersion = { ...cut, guards: { byBucket: { risk: { fallFreeze: { fallBps: 700, volBps: 8_000 } } } } }
+    const fell = (ticks: number) => ({ guard: { pools: { [WETH.name]: { twap24hAgoTick: WETH.tick + ticks, realizedVol24hBps: 9_000 } } } })
+    expect(Math.abs(sold({ ...o, ...fell(0) }, guarded) - 15)).toBeLessThan(1)
+    expect(decide({ ...o, ...fell(1_000), ...unread }, guarded).proposal).toBeNull()
+  })
+})
+
+test('where nothing goes, no cut bucket has more of its token than its cut weight takes; what goes and would not have is such a sale', () => {
+  const sessions = [conservadorLiveV2, conservadorLiveV5, conservadorLiveV6, conservadorLiveV7, conservadorLiveV8, conservadorLiveV9].flatMap((p) => p.session.grants).map((g, i) => ({ grant: grantKey(g), permissionId: `0x${(i + 1).toString(16).padStart(2, '0').repeat(32)}` as const, validUntil: 1_000_000, active: true }))
+  const settings = (bps: number) => ({ ...DEFAULT_ENGINE_SETTINGS, exposure: { volatileBps: bps } })
+  const policies = [
+    ...[conservadorLiveV2, conservadorLiveV5, conservadorLiveV6].map((p) => withEngineSettings(p, settings(3_000))),
+    at(conservadorLiveV7, 6_000), ...[0, 3_000, 6_000, 9_000].map((bps) => at(conservadorLiveV8, bps)), VAULT, V9,
+  ]
+  const places = [[], [position(WETH, 1n, 50n)], [position(BTC, 2n, 50n)], [position(WETH, 1n, 100n), position(BTC, 2n, 200n)]]
+  const n = { cases: 0, held: 0, sold: 0 }
+  for (const p of policies) for (const usdc of [0n, 75n, 400n]) for (const w of [0n, 40n, 300n]) for (const b of [0n, 40n, 300n]) for (const positions of places) for (const v of [0n, 500n]) {
+    const o = obs({ sessions, balances: bal(usdc, weth(w), btc(b)), positions, vaults: vaults(v), ...(p === V9 ? hold(0n) : {}) })
+    const [read, d] = [decide(o, p).proposal, decide({ ...o, ...unread }, p).proposal]
+    const seen = outsideHold(holdSeen(o, p), p)
+    const policy = weightedPolicy(seen, p) ?? p
+    const cut = policy.buckets.filter((x) => x.preference === 0 || x.preference < p.buckets.find((y) => y.id === x.id)!.preference).map((x) => x.id as string)
+    const idle = bucketValues(seen, policy, new Set(policy.buckets.flatMap((x) => x.pools))).buckets
+      .flatMap((x) => (!cut.includes(x.bucket) || (x.pool !== WETH.name && x.pool !== BTC.name) ? [] : [{ ...x, token: x.pool === WETH.name ? 'WETH' as const : 'cbBTC' as const, at: x.pool === WETH.name ? WETH : BTC }]))
+      .map((x) => ({ ...x, left: inSavings(x.at, x.token, seen.balances[x.token] ?? 0n, 'USDC') - (x.target > x.value ? x.target - x.value : 0n) }))
+    n.cases++
+    // One USDC is far under the smallest sale worth its gas.
+    if (!d) for (const x of idle) expect([p.policyId, x.bucket, x.left > USDC]).toEqual([p.policyId, x.bucket, false])
+    if (!d && read) n.held++
+    if (JSON.stringify(read, big) === JSON.stringify(d, big) || !d) continue
+    n.sold++
+    expect(d).toMatchObject({ kind: 'enter_swap', tokenOut: 'USDC' })
+    const of = idle.find((x) => x.pool === d.pool)!
+    expect((d as { amountIn: bigint }).amountIn).toBeLessThanOrEqual(seen.balances[of.token]!)
+  }
+  expect(n.held).toBeGreaterThan(50)
+  expect(n.sold).toBeGreaterThan(50)
+}, 60_000)
+
+describe('what still goes takes nothing of what the Safe has loose', () => {
+  test('a re-range takes its position out, by its liquidity: the same with nothing on the Safe', () => {
+    const [positions, vs] = [[position(WETH, 1n, 250n, 1_300), position(BTC, 2n, 250n)], vaults(500n)]
+    const d = decide({ ...obs({ positions, vaults: vs, balances: bal(0n) }), ...unread }, V8).proposal
+    expect(d).toMatchObject({ kind: 'rerange', tokenId: 1n, liquidity: positions[0]!.liquidity })
+    expect(Object.keys(d!).filter((k) => !['kind', 'grant', 'pool', 'tokenId', 'liquidity', 'why', 'tickLower', 'tickUpper'].includes(k))).toEqual([])
+    expect(decide({ ...obs({ positions, vaults: vs, balances: bal(300n, weth(90n), btc(90n)) }), ...unread }, V8).proposal).toEqual(d)
+    // The mint that follows it is an entry, and waits.
+    const after = obs({ positions: [positions[1]!], balances: bal(125n, weth(125n)), lastRerangeAt: 99_000n })
+    expect(decide({ ...after, ...unread }, V8).proposal).toBeNull()
+  })
+  test('the deposit of savings moves the savings that are known, whatever else is there', () => {
+    for (const usdc of [5n, 300n]) {
+      const o = obs({ balances: bal(usdc), savings: { pending: 5n * USDC, shares: {} } })
+      expect(decide({ ...o, ...unread }, V8).proposal).toMatchObject({ kind: 'vault_deposit', savings: true, assets: 5n * USDC })
+    }
+    expect(decide({ ...obs({ balances: bal(300n) }), ...unread }, V8).proposal).toBeNull()
   })
 })
 

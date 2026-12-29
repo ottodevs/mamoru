@@ -1,7 +1,7 @@
 import { keccak256, stringToHex, type Hex } from 'viem'
 import type { ReasonCode } from '@mamoru/domain'
 import { grantKeyFor, hasManageAny, policyHash, type PolicyVersion } from '@mamoru/policy'
-import { allocate, DEFAULT_MIN_ENTRY, type Waiting } from './allocate/index.ts'
+import { allocate, DEFAULT_MIN_ENTRY, unmintableOf, type Waiting } from './allocate/index.ts'
 import { enterBucket, safeSavings } from './enter/index.ts'
 import { ehgBridge, ehgPreliminary, purgaIdentity, registryOf } from './gates/index.ts'
 import { fallFreezeOf } from './guard/index.ts'
@@ -345,27 +345,26 @@ export function decide(observed: Observation, given: PolicyVersion): Decision {
     // not wait for a receipt.
     const uncut = new Set(obs.harvestUnread ? policy.buckets.filter((b) => b.preference > 0 && b.preference >= (given.buckets.find((g) => g.id === b.id)?.preference ?? 0)).flatMap((b) => b.pools) : [])
     const idleAt = (kept?: ReadonlySet<string>) => (exit || reranges.length || harvests.length || sold || swept || reduce?.proposal ? null : idleConvertOf(held, policy, policyPools, uncut.size ? new Set([...uncut, ...(kept ?? [])]) : kept))
-    const lessRisk = (p: Proposal | undefined) => p?.kind === 'enter_swap' && p.tokenOut === policy.savingsAsset && !uncut.has(p.pool)
+    const lessRisk = (p: Proposal) => p.kind === 'enter_swap' && p.tokenOut === policy.savingsAsset && !uncut.has(p.pool)
     // otto/mamoru#552: under an exposure setting (or the `vault` strategy, #617) the token of a cut bucket is sold in slices the pool takes at the depth
     // sizing's impact, as the chain exit sells: a whole bucket never goes in one swap. A pool that cannot take its slice
     // now says so on its bucket and is stepped over, so the other bucket's token is not left waiting behind it.
-    let idle = idleAt(keep)
-    if (given.hold || (weighted && (given.strategy === 'vault' || given.volatileExposureBps !== undefined))) {
-      const waits = new Set<string>(keep)
-      let sale: EnterSwapProposal | null = null
-      for (let tries = 0; idle && tries <= obs.pools.length; tries++) {
-        const sliced = exposureSlice(obs, policy, idle)
-        if (!sliced.held) {
-          sale = sliced.sale
-          break
-        }
+    const thin = new Set<string>()
+    const inSlices = (kept: ReadonlySet<string> | undefined, saleAt: (kept?: ReadonlySet<string>) => EnterSwapProposal | null): EnterSwapProposal | null => {
+      const waits = new Set<string>(kept)
+      let sale = saleAt(kept)
+      for (let tries = 0; sale && tries <= obs.pools.length; tries++) {
+        const sliced = exposureSlice(obs, policy, sale)
+        if (!sliced.held) return sliced.sale
         for (const b of policy.buckets) if (b.pools.includes(sliced.held as never)) buckets.push({ bucket: b.id, code: 'DECIDE_WAIT_DEPTH' })
         waits.add(sliced.held)
-        idle = idleAt(waits)
+        thin.add(sliced.held)
+        sale = saleAt(waits)
       }
-      // Only a sale that went through the slice leaves this block: running out of tries sells nothing.
-      idle = sale
+      // Only a sale that went through the slice leaves here: running out of tries sells nothing.
+      return null
     }
+    const idle = given.hold || (weighted && (given.strategy === 'vault' || given.volatileExposureBps !== undefined)) ? inSlices(keep, idleAt) : idleAt(keep)
     // otto/mamoru#278: an open release (the home account wants savings back) is all this Safe does until it is sent.
     // Every pool of a frozen bucket, not only the guard's own, and the depegged one.
     const release = releaseOf(obs, policy, policyPools, new Set([...frozenPools, ...policy.buckets.filter((b) => frozen.has(b.id)).flatMap((b) => b.pools)]))
@@ -385,7 +384,10 @@ export function decide(observed: Observation, given: PolicyVersion): Decision {
       // otto/mamoru#618: the held token goes once the pools have given everything back, and before a vault deposit.
       const first = exit ?? reranges[0] ?? harvests[0] ?? sold ?? swept ?? reduce?.proposal ?? idle ?? null
       if (given.hold && !first) hold = holdStepOf(seen, policy, new Set([...frozenPools, ...still]), paused)
-      proposal = first ?? hold?.proposal ?? (obs.harvestUnread && !lessRisk(entries[0]) ? null : entries[0]) ?? null
+      const step = first ?? hold?.proposal
+      if (step || !obs.harvestUnread) proposal = step ?? entries[0] ?? null
+      // Of the entries only a sale of a cut bucket goes. Where the allocation would mint first, what that mint leaves is sold now.
+      else proposal = entries.find(lessRisk) ?? inSlices(new Set([...uncut, ...frozenPools, ...still, ...thin]), (kept) => unmintableOf(held, policy, policyPools, kept!))
       reason = proposal === sold && sold ? 'DECIDE_HARVEST' : proposal ? PROPOSAL_CODE[proposal.kind] : holdReason()
     }
   }
