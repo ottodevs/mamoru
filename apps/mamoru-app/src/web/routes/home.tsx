@@ -7,9 +7,8 @@ import { AssetPicker } from '../components/asset-picker.tsx'
 import { PriceDivergenceNotice } from '../components/price-divergence-notice.tsx'
 import { WithdrawReview } from '../components/withdraw-review.tsx'
 import { WithdrawProgress } from '../components/withdraw-progress.tsx'
-import { openSecurityPanel, SecurityNotice, useAccountSecurity } from '../components/account-security.tsx'
+import { openSecurityPanel, recoveryOffered, SecurityNotice, useAccountSecurity } from '../components/account-security.tsx'
 import { RecoveryNotice, useRecoveryRequests } from '../components/recovery-notice.tsx'
-import { securityNotice } from '@mamoru/account/security'
 import { maxOptions, pickTier, savingsMax, savingsShortMessage, tierCopy, withdrawInFlight, withdrawRequest, withdrawTiersFor } from '../lib/withdraw-tiers.ts'
 import { TokenMark } from '../components/token-mark.tsx'
 import { PositionSheet, venueLine, type PositionInfo } from '../components/position-sheet.tsx'
@@ -19,7 +18,7 @@ import { AreaChart, dayLabel } from '../components/charts.tsx'
 import { TopNav } from '../components/nav.tsx'
 import { EngineLine, historyDot, readHistorySeen, TabHead, tabCopy, TabSkeleton, writeHistorySeen, type Tab } from '../components/tabs.tsx'
 import { StatsContent, statsDrawnBefore } from './stats.tsx'
-import { SecurityBand, SiteFooter } from '../components/site-footer.tsx'
+import { SiteFooter } from '../components/site-footer.tsx'
 import type { VsIdleView } from '../api/client.ts'
 import { TopActions, TopRow } from '../components/top-row.tsx'
 import { ReportAction } from '../components/report-dialog.tsx'
@@ -27,6 +26,7 @@ import { downloadText } from '../lib/download.ts'
 import { useDestination } from '../lib/ens.ts'
 import { decimalsOf, formatUnits, shortHex } from '../lib/format.ts'
 import { belowMinimumOf, cbbtcPrice, ceilCents, DUST_USDC, humanMessage, MIN_ENTRY_USDC, moneyTotal, overCapOf, wholeMoney, split, usd, usdExactInput, usdInput, usdPlain, type Holding, type Split } from '../lib/money.ts'
+import { homeNotice } from '../lib/notices.ts'
 import { activationLive, everStarted, needsRetry, TERMINAL } from '../lib/ops.ts'
 import { BUCKET_LABEL, HISTORY_BUCKETS, historyRows, type HistoryBucket, type HistoryRow } from '../lib/history.ts'
 import { detailHead, EntryDetail, Sheet } from '../components/activity-detail.tsx'
@@ -2131,9 +2131,6 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   )
   // #255: through the throttle; a refused one reads nothing and says "Up to date".
   const manual = useThrottledRefresh(refreshAll, funding.dataUpdatedAt)
-  // Security panel round 2 (coordinator, 8 Dec): the recovery kit band is gone (the kit holds public data only). In its
-  // place, the same band points to Settings > Security until the owner ticks the passkey backup; only where the panel exists.
-  const securityBand = sessionData?.accountSecurity === true && sessionData.passkeyBackup !== true
 
   // otto/mamoru#521, behind the /ops flag deposit_first_empty: an account with nothing in it opens on the deposit. Money
   // seen at its address on another network, or on its way from there, is money: the read WrongNetwork shows (same query).
@@ -2263,11 +2260,20 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // One instance whatever holds the band, so its open screen survives the last step (it then says it is done).
   const leaveCard = f && monadSleeve && baseAddress ? <LeaveMonadCard baseKey={accountKey} monadKey={monadSleeve.accountKey} home={baseAddress} view={leave} pos={signFirst === 'leave' ? signPos : null} /> : null
 
-  // otto/mamoru#617 (spec 019 ST-10, ST-14, ST-17): the notice waits behind any signature, and for a second way back into
-  // the account. Whoever only looks at the account sees its strategy, with nothing to press.
+  // otto/mamoru#512: only while the flag covers the account: a read cached before it went off shows nothing.
+  const recoveryAsks = sessionData?.accountKey && sessionData.recoveryAlertBanner === true ? (recoveries.data?.requests ?? []) : []
+  // otto/mamoru#617 (spec 019 ST-10, ST-14, ST-17), #616: one notice at a time (lib/notices.ts). The strategy waits behind any
+  // signature and until the account's security is settled. Whoever only looks at the account sees its strategy, with nothing to press.
   const choosable = !!strategyView && !past && canChoose(f)
-  const strategiesNotice =
-    choosable && tab === 'portfolio' && !empty && !cases.length && !strategyView.choice && !strategyView.keptPools && !sessionData?.readOnly && security.sec?.known === true && security.sec.level >= 1 ? <StrategiesNotice onOpen={() => setStage('portfolio')} /> : null
+  const notice = homeNotice({
+    sec: security.sec,
+    recovery: recoveryAsks.length > 0,
+    signature: cases.length > 0,
+    strategies: choosable && !empty && !strategyView.choice && !strategyView.keptPools && !sessionData?.readOnly,
+    recoveryOffered: recoveryOffered(sessionData),
+  })
+  const strategiesNotice = notice === 'strategies' && tab === 'portfolio' ? <StrategiesNotice onOpen={() => setStage('portfolio')} /> : null
+  const securityNote = (notice === 'security' || notice === 'backup') && security.sec?.known ? <SecurityNotice sec={security.sec} onOpen={openSecurityPanel} /> : null
   const strategyAt = choosable && !ops.isPending ? strategyNow(strategyView, f, opList) : null
   // The history is not polled between two steps of a change: each reading of the account asks for it again until it ends.
   const changing = !!strategyAt && strategyAt.state !== 'set'
@@ -2343,14 +2349,9 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   )
   const frameNotes: ReactNode[] = [
     // otto/mamoru#512: a recovery someone started on the account comes before everything else; the Base one has its cancel.
-    // Only while the flag covers the account: a read cached before it went off shows nothing.
-    ...(sessionData?.accountKey && sessionData.recoveryAlertBanner === true
-      ? (recoveries.data?.requests ?? []).map((r) =>
-          note(`recovery:${r.chainId}:${r.safe}:${r.executeAfter}`, <RecoveryNotice request={r} accountKey={sessionData.accountKey!} cancelOn={sessionData.readOnly ? null : ((sessionData.address as Hex0x | undefined) ?? null)} />, 'recovery-frame-note'),
-        )
-      : []),
-    // otto/mamoru#493: first in the frame, at level 0 (urgent) and 1; it opens the security panel.
-    ...(securityNotice(security.sec) ? [note('security', <SecurityNotice sec={security.sec} onOpen={openSecurityPanel} />, 'security-note')] : []),
+    ...recoveryAsks.map((r) =>
+      note(`recovery:${r.chainId}:${r.safe}:${r.executeAfter}`, <RecoveryNotice request={r} accountKey={sessionData!.accountKey!} cancelOn={sessionData!.readOnly ? null : ((sessionData!.address as Hex0x | undefined) ?? null)} />, 'recovery-frame-note'),
+    ),
     ...(noReading ? [note('no-reading', noReading)] : []),
     ...(readingNotes ? [note('reading', readingNotes)] : []),
     ...(capNotes ? [note('cap', capNotes)] : []),
@@ -2426,7 +2427,6 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
 
   return (
     <>
-      {securityBand && !example && !quiet ? <SecurityBand onOpen={openSecurityPanel} /> : null}
     <main className={enters ? 'page home enter' : 'page home'} data-tab={tab}>
       <title>{tab === 'portfolio' ? 'Mamoru' : `Mamoru · ${tabCopy[tab].title}`}</title>
       <PullToRefresh onRefresh={() => manual.run({ note: false })} />
@@ -2442,6 +2442,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
         {signBanner}
         {startRow}
         {leaveCard}
+        {securityNote}
         {strategiesNotice}
         {frame}
       </div>

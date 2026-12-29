@@ -1,11 +1,12 @@
 // otto/mamoru#493, behind the /ops flag account_security: how secure and recoverable the account is, and the way to fix it.
 // The level comes from @mamoru/account/security over the Base Safe's guardian status (read from chain by the operator)
-// and the session's passkeyBackup (the owner's own tick); nothing else is assumed. Three places show it: a frame note at level 0 (urgent) and 1
-// (softer), the security panel (the app's Modal: gauge, checklist, an action per missing item) and Settings > Security.
+// and the session's passkeyBackup (the owner's own tick); nothing else is assumed. Three places show it: the notice above the
+// page (lib/notices.ts says when), the security panel (otto/mamoru#616: an ink sheet, a segment of the stroke per step and one
+// step's actions under it) and Settings > Security.
 // The panel is mounted once, in the top bar; anything opens it with openSecurityPanel().
 import type { SessionView } from '@mamoru/domain'
 import type { Address } from '@mamoru/domain'
-import { accountSecurity, securityNotice, type AccountSecurity, type SecurityReason } from '@mamoru/account/security'
+import { accountSecurity, levelWith, SECURITY_STEPS, securityNotice, type AccountSecurity, type SecurityItem, type SecurityReason } from '@mamoru/account/security'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { ApiRequestError, useApi, type ApiClient } from '../api/client.ts'
@@ -17,6 +18,8 @@ import { errorText } from '../lib/owner-flow.ts'
 import { shortAddress } from '../lib/passkey.ts'
 import { storedCredential } from '../lib/passkey-sign.ts'
 import { connectWithWalletConnect, useInjectedWallets, useWalletConnectId, walletChoices, type InjectedWallet } from '../lib/wallets.ts'
+import { CloseMark, InkHead, preloadInk, type InkStep } from './ink-sheet.tsx'
+import { SignBanner } from './sign-banner.tsx'
 import { Modal, Waiting } from './ui.tsx'
 import { PasskeyProblemDialog, passkeyProblemOf, type PasskeyProblem } from './passkey-problem.tsx'
 import { PasskeyBackupHelp } from './passkey-backup-help.tsx'
@@ -32,7 +35,7 @@ export const securityCopy = {
   title: 'Security',
   kicker: 'Account security',
   levels: ['At risk', 'Basic', 'Protected', 'Fortified'] as const,
-  step: (level: number) => `${level + 1} of 4`,
+  steps: (n: number) => `${n} of 4`,
   why: {
     'recovery-waiting': 'Someone started a recovery of your account. If it was not you, cancel it.',
     'single-method': 'Only your passkey can sign, and nothing can recover the account if it is lost.',
@@ -42,18 +45,27 @@ export const securityCopy = {
     complete: 'Two ways to sign, a recovery method, and your passkey backed up.',
     'held-by-others': 'After a recovery, your account ended with owners Mamoru does not know. Contact support.',
   } satisfies Record<SecurityReason, string>,
-  // The frame note.
-  noteUrgentKicker: 'At risk',
-  noteSoftKicker: 'Security',
+  // The notice above the page.
+  noteKicker: 'Mamoru Security',
   noteUrgent: 'Your account has one way to sign. Add another signer or a recovery method.',
   noteWaiting: 'A recovery of your account is waiting. If you did not start it, cancel it.',
   noteHeld: 'Your account has owners Mamoru does not know. Contact support.',
   noteSoft: 'Add one more method to protect your account.',
+  noteBackup: 'Back up your passkey so losing this device does not lock you out.',
   review: 'Review',
   notNow: 'Not now',
-  // The checklist.
+  done: 'Done',
+  // The steps.
   set: 'Set',
   missing: 'Missing',
+  short: { passkey: 'Passkey', 'second-signer': 'Second signer', 'recovery-file': 'Recovery', 'passkey-backup': 'Backup' } satisfies Record<SecurityItem['id'], string>,
+  lifts: (level: string) => `Takes you to ${level}`,
+  early: (need: string) => `Your level rises once you add ${need}.`,
+  needSigner: 'a second signer',
+  needRecovery: 'a recovery method',
+  needEither: 'a second signer or a recovery method',
+  heldTitle: 'Owners Mamoru does not know',
+  support: 'Contact support',
   passkey: 'Passkey',
   passkeySub: 'Signs in and approves.',
   signer: 'Second signer',
@@ -81,10 +93,11 @@ export const securityCopy = {
   passkeyNotKept: 'The new passkey is on your account. One more step so Mamoru keeps its details: tap below.',
   finishPasskey: 'Finish adding passkey',
   recovery: 'Recovery',
-  recoveryDone: 'A guardian can recover your account after a 7-day wait that your passkey can cancel.',
-  recoveryMissing: 'A way back if you lose every way to sign: a recovery file, or a Safe of people you trust. Either needs a 7-day wait that your passkey can cancel.',
-  setUpFile: 'Recovery file',
-  useSafe: 'Trusted Safe',
+  recoverySub: (days: number) => `Gets you back in if you lose every way to sign. Every recovery waits ${days} days, and any passkey or signer can cancel it.`,
+  file: 'Recovery file',
+  fileSub: 'It recovers the account by itself, without your passkey or Mamoru.',
+  setUpFile: 'Create file',
+  advanced: 'Advanced',
   safeIntro: 'A Safe of people you trust, for example a 2-of-2 of two friends. Together they can start a recovery from their Safe. Paste its address on Base.',
   safeLabel: 'Safe address on Base',
   safeCheck: 'Check and add',
@@ -96,13 +109,12 @@ export const securityCopy = {
   fileAdded: 'Recovery file added.',
   backup: 'Passkey backup',
   backupSub: 'Make sure your passkey is saved somewhere that survives losing this device. Mamoru cannot see this, so you tick it.',
-  backupDone: 'You said your passkey is backed up.',
   backupTick: 'My passkey is backed up',
   backupFailed: 'Could not save that. Try again.',
   backupPasskeyChanged: 'Your account has a different passkey now. Check that it is backed up, then tick again.',
-  help: 'How?',
+  help: 'How are passkeys backed up?',
   waiting: 'Recovery waiting',
-  waitingSub: (when: string) => `It can finish after ${when}. Your passkey can cancel it until then.`,
+  waitingSub: (when: string) => `It can finish after ${when}. Any passkey or signer on your account can cancel it until then.`,
   cancelRecovery: 'Cancel recovery',
   cancelled: 'Recovery cancelled.',
   // Steps.
@@ -170,19 +182,24 @@ export function useAccountSecurity(accountKey: string | undefined, passkeyBackup
 
 // ---- the gauge -------------------------------------------------------------------------------------------------------
 
-export function SecurityGauge({ sec, compact = false }: { sec: Extract<AccountSecurity, { known: true }>; compact?: boolean }) {
+type Known = Extract<AccountSecurity, { known: true }>
+const isDone = (sec: Known, id: SecurityItem['id']) => sec.items.some((i) => i.id === id && i.done)
+
+/** Settings: the level and a segment per step done (otto/mamoru#616: in any order; the name keeps the rule). */
+export function SecurityGauge({ sec }: { sec: Known }) {
   const name = securityCopy.levels[sec.level]
+  const n = sec.items.filter((i) => i.done).length
   return (
-    <div className={`sec-gauge${compact ? ' compact' : ''}`} data-level={sec.level} data-testid="security-gauge">
+    <div className="sec-gauge" data-level={sec.level} data-testid="security-gauge">
       <div className="sec-head">
         <p className="sec-name" data-testid="security-level">
           {name}
         </p>
-        <span className="sec-step">{securityCopy.step(sec.level)}</span>
+        <span className="sec-step">{securityCopy.steps(n)}</span>
       </div>
-      <div className="sec-bar" role="meter" aria-label={securityCopy.kicker} aria-valuemin={1} aria-valuemax={4} aria-valuenow={sec.level + 1} aria-valuetext={name}>
-        {[0, 1, 2, 3].map((i) => (
-          <span key={i} className={`sec-seg${i <= sec.level ? ' on' : ''}`} />
+      <div className="sec-bar" role="meter" aria-label={securityCopy.kicker} aria-valuemin={0} aria-valuemax={4} aria-valuenow={n} aria-valuetext={`${name}, ${securityCopy.steps(n)}`}>
+        {SECURITY_STEPS.map((id) => (
+          <span key={id} className={`sec-seg${isDone(sec, id) ? ' on' : ''}`} />
         ))}
       </div>
       <p className="sec-why">{securityCopy.why[sec.reason]}</p>
@@ -190,23 +207,34 @@ export function SecurityGauge({ sec, compact = false }: { sec: Extract<AccountSe
   )
 }
 
-// ---- the frame note --------------------------------------------------------------------------------------------------
+// ---- the notice ------------------------------------------------------------------------------------------------------
 
-/** What the frame note shows for `sec`, or null when it shows nothing (level 2 and up, or not known). */
-export function SecurityNotice({ sec, onOpen }: { sec: AccountSecurity | undefined; onOpen: () => void }) {
-  const kind = securityNotice(sec)
-  if (!kind || !sec?.known) return null
-  const urgent = kind === 'urgent'
+/** What Mamoru can put on this account as a way back; the Worker and the operator refuse it elsewhere too. */
+export function recoveryOffered(session: Pick<SessionView, 'guardianRecovery' | 'recoveryAlertBanner' | 'sleeves' | 'accountKey'> | null | undefined): boolean {
+  // The operator installs a recovery file (or a Safe as guardian) only on an account whose one Safe is on Base: another
+  // Safe of the account would be left without it (guardianGate, fail closed). Not offered there, so no file is made and
+  // saved that cannot be installed (otto/mamoru#512: on beta the setup failed at its check, 10 Dec).
+  const otherSafe = (session?.sleeves ?? []).some((s) => s.accountKey !== session?.accountKey)
+  return session?.guardianRecovery === true && session.recoveryAlertBanner === true && !otherSafe
+}
+
+/** The words of the notice for `sec`. `backup`: only the passkey backup is left to tick. */
+export const securityNoticeText = (sec: Known): string =>
+  sec.reason === 'held-by-others' ? securityCopy.noteHeld : sec.recoveryWaiting ? securityCopy.noteWaiting : securityNotice(sec) === 'urgent' ? securityCopy.noteUrgent : securityNotice(sec) === 'soft' ? securityCopy.noteSoft : securityCopy.noteBackup
+
+/** The notice above the page, in the one format of that place (otto/mamoru#470's band): it opens the panel. */
+export function SecurityNotice({ sec, onOpen }: { sec: Known; onOpen: () => void }) {
+  useEffect(preloadInk, [])
   return (
-    <>
-      <span className={`wc-note-k${urgent ? ' sec-k-urgent' : ''}`}>{urgent ? securityCopy.noteUrgentKicker : securityCopy.noteSoftKicker}</span>
-      <span className="sec-note" data-notice={kind}>
-        <span className="sec-note-text">{sec.reason === 'held-by-others' ? securityCopy.noteHeld : sec.recoveryWaiting ? securityCopy.noteWaiting : urgent ? securityCopy.noteUrgent : securityCopy.noteSoft}</span>
-        <button type="button" className="chipbtn sec-review" onClick={onOpen} data-testid="security-review">
-          {securityCopy.review}
-        </button>
-      </span>
-    </>
+    <SignBanner
+      testid="security-note"
+      kicker={securityCopy.noteKicker}
+      sentence={securityNoticeText(sec)}
+      label={securityCopy.review}
+      onSign={onOpen}
+      btnTestid="security-review"
+      icon={<path d="M11 3 4.5 5.5v5c0 4 2.7 7 6.5 8.5 3.8-1.5 6.5-4.5 6.5-8.5v-5L11 3Z" />}
+    />
   )
 }
 
@@ -262,31 +290,32 @@ const whenOf = (unixSeconds: string) => {
 /** An operator refusal starts lowercase ("that address is not a Safe…"): shown as a sentence. */
 const sentence = (t: string) => (t ? t.charAt(0).toUpperCase() + t.slice(1) + (/[.!?]$/.test(t) ? '' : '.') : t)
 
-// Drawn marks, one stroke weight, so the step's state reads the same in every font (the ✓ glyph did not).
 const CheckMark = () => (
-  <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-    <path d="M3.5 8.5 6.5 11.5 12.5 4.5" />
-  </svg>
-)
-const AlertMark = () => (
-  <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
-    <path d="M8 3.5v5.5M8 12.25v.25" />
+  <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <path d="M2.5 7.6l3 3 6-7" />
   </svg>
 )
 
-function Item({ id, title, done, sub, alert = false, children }: { id: string; title: string; done: boolean; sub: string; alert?: boolean; children?: ReactNode }) {
+/** One step under the stroke: its name, what it gives the account, its actions. */
+function Step({ id, title, done, lifts, sub, back, children }: { id: SecurityItem['id']; title: string; done: boolean; lifts?: string | undefined; sub: ReactNode; back: boolean; children?: ReactNode }) {
   return (
-    <li className="sec-item" data-done={done} data-alert={alert || undefined} data-testid={`security-item-${id}`}>
-      <span className="sec-mark" aria-hidden="true">
-        {alert ? <AlertMark /> : done ? <CheckMark /> : null}
-      </span>
-      <p className="sec-title">
-        <span>{title}</span>
-        <span className="sec-state">{alert ? '' : done ? securityCopy.set : securityCopy.missing}</span>
-      </p>
-      <p className="sec-sub">{sub}</p>
+    <section className="ink-step" data-back={back || undefined} data-done={done} data-testid={`security-item-${id}`}>
+      <div className="ink-top">
+        <h3 tabIndex={-1} data-step-title="">
+          {title}
+        </h3>
+        {done ? (
+          <span className="ink-to">
+            <CheckMark />
+            {securityCopy.set}
+          </span>
+        ) : lifts ? (
+          <span className="ink-to">{lifts}</span>
+        ) : null}
+      </div>
+      <p className="ink-sub">{sub}</p>
       {children}
-    </li>
+    </section>
   )
 }
 
@@ -295,7 +324,7 @@ function FlowLine({ flow }: { flow: Flow }) {
   if (flow.kind === 'done') return <p className="m-0" role="status">{flow.text}</p>
   if (flow.kind === 'error')
     return (
-      <p className="err" role="alert">
+      <p className="ink-err" role="alert">
         {flow.text}
       </p>
     )
@@ -319,17 +348,25 @@ export async function saveBackupTick(api: Pick<ApiClient, 'setPasskeyBackup'>, a
   return { shown, error: null }
 }
 
-/** The panel's body for a known account. `act` false (an /ops view, no Safe address): every action is off. */
+const stepTitle: Record<SecurityItem['id'], string> = { passkey: securityCopy.passkey, 'second-signer': securityCopy.signer, 'recovery-file': securityCopy.recovery, 'passkey-backup': securityCopy.backup }
+
+/** How long a recovery waits, in days: fixed by the recovery module's contract. */
+const RECOVERY_WAIT_DAYS = 7
+
+/** The first step still open; the last one when none is. */
+const nextStep = (sec: Known): SecurityItem['id'] => SECURITY_STEPS.find((id) => !isDone(sec, id)) ?? 'passkey-backup'
+
 /**
- * `walletConnect`: the WalletConnect project id (otto/mamoru#593). With no injected wallet, "Add a wallet" opens the WalletConnect
- * picker with it (its code loads on that tap only); without it, the button stays off as before.
+ * The panel's body for a known account. `act` false (an /ops view, no Safe address): every action is off. `step`: the one it
+ * opens on (the first still open). `walletConnect`: the WalletConnect project id (otto/mamoru#593). With no injected wallet,
+ * "Add a wallet" opens the WalletConnect picker with it (its code loads on that tap only); without it there is no such button.
  */
-export function SecurityPanelBody({ sec, accountKey, address, act, wallets: injected, walletConnect, onChanged, onClose }: { sec: Extract<AccountSecurity, { known: true }>; accountKey: string; address: Address | undefined; act: boolean; wallets: InjectedWallet[]; walletConnect?: string; onChanged: () => void; onClose?: () => void }) {
+export function SecurityPanelBody({ sec, accountKey, address, act, wallets: injected, walletConnect, onChanged, onClose, step: first }: { sec: Known; accountKey: string; address: Address | undefined; act: boolean; wallets: InjectedWallet[]; walletConnect?: string; onChanged: () => void; onClose?: () => void; step?: SecurityItem['id'] }) {
   const wallets = walletChoices(injected, walletConnect)
   const api = useApi()
   const qc = useQueryClient()
   const [run, setRun] = useState<Run | null>(null)
-  // otto/mamoru#512: the recovery file steps (A2-A4 of the mock, as for a new account), shown in place of the checklist.
+  // otto/mamoru#512: the recovery file steps (A2-A4 of the mock, as for a new account), shown in place of the steps.
   const [fileSetup, setFileSetup] = useState(false)
   // The trusted Safe's address field, open once the owner picks that option.
   const [safeOpen, setSafeOpen] = useState(false)
@@ -344,11 +381,7 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets: inje
   // in another tab changes it there with nothing to see here: a tick stays about this one until the owner was told.
   const shownPasskey = useRef<string | undefined>(undefined)
   shownPasskey.current ??= session?.passkeyRef
-  // The operator installs a recovery file (or a Safe as guardian) only on an account whose one Safe is on Base: another
-  // Safe of the account would be left without it (guardianGate, fail closed). Not offered there, so no file is made and
-  // saved that cannot be installed (otto/mamoru#512: on beta the setup failed at its check, 10 Dec).
-  const otherSafe = (session?.sleeves ?? []).some((s) => s.accountKey !== session?.accountKey)
-  const fileOffered = session?.guardianRecovery === true && session?.recoveryAlertBanner === true && !otherSafe
+  const fileOffered = recoveryOffered(session)
   const gate = useRef(0)
   const [mod, setMod] = useState<Lib | null>(null)
   // The guardian steps' code too, loaded before any tap: no await may sit between a tap and its passkey prompt (WebKit).
@@ -558,261 +591,315 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets: inje
   const safeFlow = flowOf('safe')
   const signerFlow = passkeyAddedFlow(flowOf('signer'), sec)
   const cancelFlow = flowOf('cancel')
-  const item = (id: string) => sec.items.find((i) => i.id === id)?.done === true
   const dialog = <PasskeyProblemDialog problem={problem?.problem ?? null} onClose={() => setProblem(null)} {...(problem?.retry ? { onRetry: problem.retry } : {})} />
+
+  // ---- which step is in view: the first still open, then the next one a moment after a step is done.
+  const [at, setAt] = useState<SecurityItem['id']>(first ?? nextStep(sec))
+  const [back, setBack] = useState(false)
+  const root = useRef<HTMLDivElement>(null)
+  const goTo = (id: SecurityItem['id']) => {
+    leaving.current = false
+    setBack(SECURITY_STEPS.indexOf(id) < SECURITY_STEPS.indexOf(at))
+    setAt(id)
+  }
+  const doneKey = SECURITY_STEPS.map((id) => Number(isDone(sec, id))).join('')
+  const seenDone = useRef(doneKey)
+  // The step just done, until its own work ends (its signer on another network still to approve, a passkey to finish).
+  const leaving = useRef(false)
+  const openWork = run !== null && run.flow.kind !== 'idle' && run.flow.kind !== 'done'
+  useEffect(() => {
+    if (seenDone.current !== doneKey) {
+      const i = SECURITY_STEPS.indexOf(at)
+      leaving.current = seenDone.current[i] === '0' && doneKey[i] === '1'
+      seenDone.current = doneKey
+    }
+    if (!leaving.current || openWork) return
+    // The button that had the focus is gone: the reader's place stays on the step's title.
+    const title = () => root.current?.querySelector<HTMLElement>('[data-step-title]')
+    if (document.activeElement === document.body) title()?.focus({ preventScroll: true })
+    const next = nextStep(sec)
+    if (isDone(sec, next)) return void (leaving.current = false)
+    const t = setTimeout(() => {
+      leaving.current = false
+      setBack(false)
+      setAt(next)
+      requestAnimationFrame(() => title()?.focus({ preventScroll: true }))
+    }, 1100)
+    return () => clearTimeout(t)
+  }, [doneKey, openWork, at])
 
   if (fileSetup && address && credential) {
     const safe = address
     return (
-      <div data-testid="security-file-setup">
-        <SecondWayIn
-          credentialId={credential}
-          onCreated={() => undefined}
-          existing={{
-            approveBody: securityCopy.fileApprove,
-            onBack: () => setFileSetup(false),
-            prepare: async (file, password) => {
-              const g = await import('../lib/guardian.ts')
-              const ready = await g.prepareGuardianSetup(accountKey, safe, file, password)
-              return {
-                expiresAt: ready.prepared.expiresAt,
-                approve: async () => {
-                  await g.approveGuardianSetup(accountKey, safe, ready, credential)
-                  setFileSetup(false)
-                  setRun({ item: 'file', flow: finished(securityCopy.fileAdded) })
-                },
-              }
-            },
-          }}
-        />
+      <div className="ink-sheet" data-ink-sheet="" data-plain="" data-testid="security-file-setup">
+        <header>
+          <h2 className="ink-title" tabIndex={-1} data-title="">
+            {securityCopy.file}
+          </h2>
+          {onClose ? (
+            <button type="button" className="ink-x" onClick={onClose} aria-label="Close">
+              <CloseMark />
+            </button>
+          ) : null}
+        </header>
+        <div className="ink-body">
+          <SecondWayIn
+            credentialId={credential}
+            onCreated={() => undefined}
+            existing={{
+              approveBody: securityCopy.fileApprove,
+              onBack: () => setFileSetup(false),
+              prepare: async (file, password) => {
+                const g = await import('../lib/guardian.ts')
+                const ready = await g.prepareGuardianSetup(accountKey, safe, file, password)
+                return {
+                  expiresAt: ready.prepared.expiresAt,
+                  approve: async () => {
+                    await g.approveGuardianSetup(accountKey, safe, ready, credential)
+                    setFileSetup(false)
+                    setRun({ item: 'file', flow: finished(securityCopy.fileAdded) })
+                  },
+                }
+              },
+            }}
+          />
+        </div>
       </div>
     )
   }
 
-  return (
-    <div className="sec-panel" data-testid="security-panel" data-level={sec.level}>
-      <SecurityGauge sec={sec} />
-      {act && !credential ? (
-        <p className="sec-off mt-3" data-testid="security-no-credential">
-          {securityCopy.noCredential}
+  const held = sec.reason === 'held-by-others'
+  const steps: InkStep[] = SECURITY_STEPS.map((id) => ({ id, name: securityCopy.short[id], label: `${stepTitle[id]}, ${(isDone(sec, id) ? securityCopy.set : securityCopy.missing).toLowerCase()}`, done: isDone(sec, id) }))
+  const complete = steps.every((s) => s.done)
+  const missing = !isDone(sec, at)
+  const then = levelWith(sec, at)
+  const lifts = missing && then > sec.level ? securityCopy.lifts(securityCopy.levels[then]) : undefined
+  // Out of order: the ink fills now, the level's name waits for what the rule asks.
+  const early = at === 'passkey-backup' && !lifts && sec.level < 2 ? securityCopy.early(!sec.secondSigner && !sec.recoveryFile ? securityCopy.needEither : !sec.secondSigner ? securityCopy.needSigner : securityCopy.needRecovery) : null
+  const approveButton = (onClick: () => unknown, testid: string) => (
+    <div className="ink-acts">
+      <button type="button" className="ink-act" disabled={!canSign} onClick={() => void onClick()} data-testid={testid}>
+        {securityCopy.approve}
+      </button>
+    </div>
+  )
+  // The same signer on another network of the account: one approval each, whether it counts already or not.
+  const follow = signerFlow.kind === 'follow-ready' ? (
+    <>
+      <p>{securityCopy.approveFollow(shortAddress(signerFlow.follow.prepared.backup), signerFlow.follow.network)}</p>
+      {approveButton(() => approveTheFollow(signerFlow.follow), 'security-follow-approve')}
+    </>
+  ) : null
+
+  const detail = held ? (
+    <section className="ink-step" data-testid="security-held">
+      <h3 tabIndex={-1} data-step-title="">
+        {securityCopy.heldTitle}
+      </h3>
+      <div className="ink-flow">
+        <a className="ink-lk" href="/help">
+          {securityCopy.support}
+        </a>
+      </div>
+    </section>
+  ) : sec.recoveryWaiting ? (
+    <section className="ink-step" data-testid="security-item-recovery-waiting">
+      <h3 className="ink-err-title" tabIndex={-1} data-step-title="">
+        {securityCopy.waiting}
+      </h3>
+      <p className="ink-sub">{securityCopy.waitingSub(whenOf(sec.recoveryWaiting.executeAfter))}</p>
+      <div className="ink-flow">
+        {cancelFlow.kind === 'cancel-ready' ? (
+          <>
+            <p>{securityCopy.approveCancel}</p>
+            {approveButton(() => approveTheCancel(cancelFlow.prepared), 'security-cancel-approve')}
+          </>
+        ) : cancelFlow.kind === 'done' ? null : (
+          <div className="ink-acts">
+            <button type="button" className="ink-act" data-red="" disabled={!canSign} onClick={() => void cancel()} data-testid="security-cancel">
+              {securityCopy.cancelRecovery}
+            </button>
+          </div>
+        )}
+        <FlowLine flow={cancelFlow} />
+      </div>
+    </section>
+  ) : at === 'passkey' ? (
+    <Step key={at} id={at} back={back} title={securityCopy.passkey} done={!missing} sub={securityCopy.passkeySub} />
+  ) : at === 'second-signer' ? (
+    <Step key={at} id={at} back={back} title={securityCopy.signer} done={sec.secondSigner} lifts={lifts} sub={sec.secondSigner ? securityCopy.signerDone : securityCopy.signerMissing}>
+      {!sec.secondSigner && sec.unusable > 0 ? (
+        <p className="ink-note" data-testid="security-passkey-pending">
+          {securityCopy.passkeyPending}: {passkeyPendingText(sec.partial)}
         </p>
       ) : null}
-      <ul className="sec-list">
-        {sec.recoveryWaiting ? (
-          <Item id="recovery-waiting" title={securityCopy.waiting} done={false} alert sub={securityCopy.waitingSub(whenOf(sec.recoveryWaiting.executeAfter))}>
-            <div className="sec-flow">
-              {cancelFlow.kind === 'cancel-ready' ? (
-                <>
-                  <p className="m-0">{securityCopy.approveCancel}</p>
-                  <div>
-                    <button type="button" className="act" disabled={!canSign} onClick={() => void approveTheCancel(cancelFlow.prepared)} data-testid="security-cancel-approve">
-                      {securityCopy.approve}
-                    </button>
-                  </div>
-                </>
-              ) : cancelFlow.kind === 'done' ? null : (
-                <div>
-                  <button type="button" className="act" disabled={!canSign} onClick={() => void cancel()} data-testid="security-cancel">
-                    {securityCopy.cancelRecovery}
-                  </button>
-                </div>
-              )}
-              <FlowLine flow={cancelFlow} />
+      <div className="ink-flow">
+        {sec.secondSigner ? (
+          (follow ??
+          (signerFlow.kind === 'error' ? (
+            <div className="ink-acts">
+              <button type="button" className="ink-alt" disabled={!canSign} onClick={() => void checkFollow()} data-testid="security-follow-retry">
+                {securityCopy.retry}
+              </button>
             </div>
-          </Item>
-        ) : null}
-        <Item id="passkey" title={securityCopy.passkey} done={item('passkey')} sub={securityCopy.passkeySub} />
-        <Item id="second-signer" title={securityCopy.signer} done={sec.secondSigner} sub={sec.secondSigner ? securityCopy.signerDone : securityCopy.signerMissing}>
-          {!sec.secondSigner && sec.unusable > 0 ? (
-            <p className="sec-off sec-pending" data-testid="security-passkey-pending">
-              {securityCopy.passkeyPending}: {passkeyPendingText(sec.partial)}
-            </p>
-          ) : null}
-          {sec.secondSigner ? (
-            signerFlow.kind === 'follow-ready' || signerFlow.kind === 'error' || signerFlow.kind === 'busy' || signerFlow.kind === 'done' ? (
-              <div className="sec-flow">
-                {signerFlow.kind === 'follow-ready' ? (
-                  <>
-                    <p className="m-0">{securityCopy.approveFollow(shortAddress(signerFlow.follow.prepared.backup), signerFlow.follow.network)}</p>
-                    <div>
-                      <button type="button" className="act" disabled={!canSign} onClick={() => void approveTheFollow(signerFlow.follow)} data-testid="security-follow-approve">
-                        {securityCopy.approve}
-                      </button>
-                    </div>
-                  </>
-                ) : signerFlow.kind === 'error' ? (
-                  <div>
-                    <button type="button" className="chipbtn" disabled={!canSign} onClick={() => void checkFollow()} data-testid="security-follow-retry">
-                      {securityCopy.retry}
-                    </button>
-                  </div>
-                ) : null}
-                <FlowLine flow={signerFlow} />
-              </div>
-            ) : null
-          ) : (
-            <div className="sec-flow">
-              {!oneSignature ? (
-                <p className="sec-off" data-testid="security-threshold-off">
-                  {securityCopy.thresholdOff}
-                </p>
-              ) : signerFlow.kind === 'ready' ? (
-                <>
-                  <p className="m-0">{signerFlow.ready.kind === 'passkey' ? securityCopy.approvePasskey : securityCopy.approveAdd(shortAddress(signerFlow.ready.backup))}</p>
-                  <div>
-                    <button type="button" className="act" disabled={!canSign} onClick={() => void approve(signerFlow.ready)} data-testid="security-approve">
-                      {securityCopy.approve}
-                    </button>
-                  </div>
-                </>
-              ) : signerFlow.kind === 'follow-ready' ? (
-                <>
-                  <p className="m-0">{securityCopy.approveFollow(shortAddress(signerFlow.follow.prepared.backup), signerFlow.follow.network)}</p>
-                  <div>
-                    <button type="button" className="act" disabled={!canSign} onClick={() => void approveTheFollow(signerFlow.follow)} data-testid="security-follow-approve">
-                      {securityCopy.approve}
-                    </button>
-                  </div>
-                </>
-              ) : signerFlow.kind === 'unrecorded' ? (
-                <>
-                  <p className="m-0">{securityCopy.passkeyNotKept}</p>
-                  {signerFlow.error ? (
-                    <p className="err" role="alert">
-                      {signerFlow.error}
-                    </p>
-                  ) : null}
-                  <div>
-                    <button type="button" className="act" disabled={!can || !mod} onClick={() => void record(signerFlow.second)} data-testid="security-record-passkey">
-                      {securityCopy.finishPasskey}
-                    </button>
-                  </div>
-                </>
-              ) : signerFlow.kind === 'created' ? (
-                <>
-                  <p className="m-0">{securityCopy.confirmPasskeyBody}</p>
-                  <div>
-                    <button type="button" className="act" disabled={!canSign} onClick={() => void confirmPasskey(signerFlow.created)} data-testid="security-confirm-passkey">
-                      {securityCopy.confirmPasskey}
-                    </button>
-                  </div>
-                </>
-              ) : signerFlow.kind === 'done' || signerFlow.kind === 'busy' ? null : (
-                <div className="flex flex-wrap items-center gap-2">
-                  {wallets.length === 0 ? (
-                    <button type="button" className="chipbtn" disabled title={securityCopy.noWallet} data-testid="security-add-wallet">
-                      {securityCopy.addWallet}
-                    </button>
-                  ) : (
-                    wallets.map((c) =>
-                      c.kind === 'walletconnect' ? (
-                        <button key="walletconnect" type="button" className="chipbtn" disabled={!canSign} onClick={() => void addWalletConnect(c.projectId)} data-testid="security-add-wallet">
-                          {securityCopy.addWallet}
-                        </button>
-                      ) : (
-                        <button key={c.wallet.id} type="button" className="chipbtn" disabled={!canSign} onClick={() => void addWallet(c.wallet)} data-testid="security-add-wallet">
-                          {wallets.length === 1 ? securityCopy.addWallet : securityCopy.addWalletNamed(c.wallet.name)}
-                        </button>
-                      ),
-                    )
-                  )}
-                  {sec.unusable > 0 ? null : (
-                    <button type="button" className="chipbtn" disabled={!canSign} onClick={() => void addPasskey()} data-testid="security-add-passkey">
-                      {securityCopy.addPasskey}
-                    </button>
-                  )}
-                </div>
-              )}
-              {oneSignature && wallets.length === 0 && signerFlow.kind === 'idle' ? <p className="sec-off">{sec.unusable > 0 ? securityCopy.noWalletOnly : securityCopy.noWallet}</p> : null}
-              <FlowLine flow={signerFlow} />
-            </div>
-          )}
-        </Item>
-        <Item id="recovery-file" title={securityCopy.recovery} done={sec.recoveryFile} sub={sec.recoveryFile ? securityCopy.recoveryDone : securityCopy.recoveryMissing}>
-          {sec.recoveryFile ? (
-            fileFlow.kind === 'done' || safeFlow.kind === 'done' ? (
-              <div className="sec-acts">
-                <p className="sec-off" role="status">{fileFlow.kind === 'done' ? fileFlow.text : safeFlow.kind === 'done' ? safeFlow.text : ''}</p>
-              </div>
-            ) : null
-          ) : !fileOffered ? (
-            <div className="sec-acts">
-              <p className="sec-off" data-testid="security-file-off">
-                {securityCopy.fileOff}
-              </p>
-            </div>
-          ) : (
-            <div className="sec-flow">
-              {safeFlow.kind === 'guardian-ready' ? (
-                <>
-                  <p className="m-0">{securityCopy.approveSafe(shortAddress(safeFlow.ready.guardian))}</p>
-                  <div>
-                    <button type="button" className="act" disabled={!canSign} onClick={() => void approveSafe(safeFlow.ready)} data-testid="security-safe-approve">
-                      {securityCopy.approve}
-                    </button>
-                  </div>
-                </>
-              ) : safeFlow.kind === 'done' || safeFlow.kind === 'busy' ? null : (
-                <>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button type="button" className="chipbtn" disabled={!canSign} onClick={() => setFileSetup(true)} data-testid="security-set-up-file">
-                      {securityCopy.setUpFile}
-                    </button>
-                    <button type="button" className="chipbtn" disabled={!canSign} aria-expanded={safeOpen} onClick={() => setSafeOpen((o) => !o)} data-testid="security-use-safe">
-                      {securityCopy.useSafe}
-                    </button>
-                  </div>
-                  {safeOpen ? (
-                    <form
-                      className="sec-safe"
-                      onSubmit={(e) => {
-                        e.preventDefault()
-                        void checkSafe()
-                      }}
-                    >
-                      <p className="sec-sub">{securityCopy.safeIntro}</p>
-                      <label className="sec-safe-field">
-                        <span className="sec-off">{securityCopy.safeLabel}</span>
-                        <input type="text" inputMode="text" autoComplete="off" spellCheck={false} placeholder="0x…" value={safeInput} onChange={(e) => setSafeInput(e.target.value)} data-testid="security-safe-input" />
-                      </label>
-                      <div>
-                        <button type="submit" className="act" disabled={!canSign || safeInput.trim().length < 42} data-testid="security-safe-check">
-                          {securityCopy.safeCheck}
-                        </button>
-                      </div>
-                    </form>
-                  ) : null}
-                </>
-              )}
-              <FlowLine flow={safeFlow} />
-            </div>
-          )}
-        </Item>
-        <Item id="passkey-backup" title={securityCopy.backup} done={sec.passkeyBackup} sub={sec.passkeyBackup ? securityCopy.backupDone : securityCopy.backupSub}>
-          <div className="sec-flow">
-            <div className="sec-backup">
-              <label className="sec-tick">
-                <input type="checkbox" checked={sec.passkeyBackup} disabled={!act || backupBusy || (!sec.passkeyBackup && !session?.passkeyRef)} onChange={(e) => void setBackup(e.target.checked)} data-testid="security-backup-tick" />
-                <span>{securityCopy.backupTick}</span>
-              </label>
-              <PasskeyBackupHelp label={securityCopy.help} />
-            </div>
-            {backupError ? (
-              <p className="err" role="alert">
-                {backupError}
+          ) : null))
+        ) : !oneSignature ? (
+          <p className="ink-note" data-testid="security-threshold-off">
+            {securityCopy.thresholdOff}
+          </p>
+        ) : signerFlow.kind === 'ready' ? (
+          <>
+            <p>{signerFlow.ready.kind === 'passkey' ? securityCopy.approvePasskey : securityCopy.approveAdd(shortAddress(signerFlow.ready.backup))}</p>
+            {approveButton(() => approve(signerFlow.ready), 'security-approve')}
+          </>
+        ) : follow ? (
+          follow
+        ) : signerFlow.kind === 'unrecorded' ? (
+          <>
+            <p>{securityCopy.passkeyNotKept}</p>
+            {signerFlow.error ? (
+              <p className="ink-err" role="alert">
+                {signerFlow.error}
               </p>
             ) : null}
+            <div className="ink-acts">
+              <button type="button" className="ink-act" disabled={!can || !mod} onClick={() => void record(signerFlow.second)} data-testid="security-record-passkey">
+                {securityCopy.finishPasskey}
+              </button>
+            </div>
+          </>
+        ) : signerFlow.kind === 'created' ? (
+          <>
+            <p>{securityCopy.confirmPasskeyBody}</p>
+            <div className="ink-acts">
+              <button type="button" className="ink-act" disabled={!canSign} onClick={() => void confirmPasskey(signerFlow.created)} data-testid="security-confirm-passkey">
+                {securityCopy.confirmPasskey}
+              </button>
+            </div>
+          </>
+        ) : signerFlow.kind === 'done' || signerFlow.kind === 'busy' ? null : (
+          <div className="ink-acts">
+            {/* With no wallet to add on this browser, the passkey leads. */}
+            {wallets.map((c, i) =>
+              c.kind === 'walletconnect' ? (
+                <button key="walletconnect" type="button" className={i ? 'ink-alt' : 'ink-act'} disabled={!canSign} onClick={() => void addWalletConnect(c.projectId)} data-testid="security-add-wallet">
+                  {securityCopy.addWallet}
+                </button>
+              ) : (
+                <button key={c.wallet.id} type="button" className={i ? 'ink-alt' : 'ink-act'} disabled={!canSign} onClick={() => void addWallet(c.wallet)} data-testid="security-add-wallet">
+                  {wallets.length === 1 ? securityCopy.addWallet : securityCopy.addWalletNamed(c.wallet.name)}
+                </button>
+              ),
+            )}
+            {sec.unusable > 0 ? null : (
+              <button type="button" className={wallets.length ? 'ink-alt' : 'ink-act'} disabled={!canSign} onClick={() => void addPasskey()} data-testid="security-add-passkey">
+                {securityCopy.addPasskey}
+              </button>
+            )}
           </div>
-        </Item>
-      </ul>
-      <div className="sec-end">
-        <p className="sec-foot">{securityCopy.foot}</p>
+        )}
+        {!sec.secondSigner && oneSignature && wallets.length === 0 && signerFlow.kind === 'idle' ? <p className="ink-note">{sec.unusable > 0 ? securityCopy.noWalletOnly : securityCopy.noWallet}</p> : null}
+        <FlowLine flow={signerFlow} />
+      </div>
+    </Step>
+  ) : at === 'recovery-file' ? (
+    <Step key={at} id={at} back={back} title={securityCopy.recovery} done={sec.recoveryFile} lifts={fileOffered ? lifts : undefined} sub={securityCopy.recoverySub(RECOVERY_WAIT_DAYS)}>
+      {sec.recoveryFile ? (
+        fileFlow.kind === 'done' || safeFlow.kind === 'done' ? (
+          <p className="ink-note" role="status">
+            {fileFlow.kind === 'done' ? fileFlow.text : safeFlow.kind === 'done' ? safeFlow.text : ''}
+          </p>
+        ) : null
+      ) : !fileOffered ? (
+        <p className="ink-note" data-testid="security-file-off">
+          {securityCopy.fileOff}
+        </p>
+      ) : safeFlow.kind === 'guardian-ready' ? (
+        <div className="ink-flow">
+          <p>{securityCopy.approveSafe(shortAddress(safeFlow.ready.guardian))}</p>
+          {approveButton(() => approveSafe(safeFlow.ready), 'security-safe-approve')}
+        </div>
+      ) : safeFlow.kind === 'done' || safeFlow.kind === 'busy' ? null : (
+        <div className="ink-ways">
+          <div className="ink-way">
+            <div>
+              <h4>{securityCopy.file}</h4>
+              <p>{securityCopy.fileSub}</p>
+            </div>
+            <button type="button" className="ink-act ink-sm" disabled={!canSign} onClick={() => setFileSetup(true)} data-testid="security-set-up-file">
+              {securityCopy.setUpFile}
+            </button>
+          </div>
+          <div className="ink-more">
+            <button type="button" className="ink-lk" disabled={!canSign} aria-expanded={safeOpen} onClick={() => setSafeOpen((o) => !o)} data-testid="security-use-safe">
+              {securityCopy.advanced}
+            </button>
+            {safeOpen ? (
+              <form
+                className="ink-field"
+                ref={(el) => el?.scrollIntoView({ block: 'nearest' })}
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  void checkSafe()
+                }}
+              >
+                <label htmlFor="sec-safe">{securityCopy.safeLabel}</label>
+                <p className="ink-note">{securityCopy.safeIntro}</p>
+                <div className="ink-row">
+                  <input id="sec-safe" type="text" inputMode="text" autoComplete="off" spellCheck={false} placeholder="0x…" value={safeInput} onChange={(e) => setSafeInput(e.target.value)} data-testid="security-safe-input" />
+                  <button type="submit" className="ink-alt ink-sm" disabled={!canSign || safeInput.trim().length < 42} data-testid="security-safe-check">
+                    {securityCopy.safeCheck}
+                  </button>
+                </div>
+              </form>
+            ) : null}
+          </div>
+        </div>
+      )}
+      {!sec.recoveryFile && (safeFlow.kind === 'busy' || safeFlow.kind === 'error') ? (
+        <div className="ink-flow">
+          <FlowLine flow={safeFlow} />
+        </div>
+      ) : null}
+    </Step>
+  ) : (
+    <Step key={at} id={at} back={back} title={securityCopy.backup} done={sec.passkeyBackup} lifts={lifts} sub={securityCopy.backupSub}>
+      <label className="ink-tick">
+        <input type="checkbox" checked={sec.passkeyBackup} disabled={!act || backupBusy || (!sec.passkeyBackup && !session?.passkeyRef)} onChange={(e) => void setBackup(e.target.checked)} data-testid="security-backup-tick" />
+        <i aria-hidden="true">
+          <CheckMark />
+        </i>
+        {securityCopy.backupTick}
+      </label>
+      {backupError ? (
+        <p className="ink-err ink-note" role="alert">
+          {backupError}
+        </p>
+      ) : null}
+      <PasskeyBackupHelp label={securityCopy.help} />
+      {early ? <p className="ink-note">{early}</p> : null}
+    </Step>
+  )
+
+  return (
+    <div className="ink-sheet" ref={root} data-ink-sheet="" data-testid="security-panel" data-level={sec.level}>
+      <InkHead title={securityCopy.title} onClose={onClose} heading={securityCopy.levels[sec.level]} why={securityCopy.why[sec.reason]} headingTestid="security-level" risk={held || !!sec.recoveryWaiting} wash={!!sec.recoveryWaiting} seal steps={steps} at={held || sec.recoveryWaiting ? undefined : at} onPick={(id) => goTo(id as SecurityItem['id'])} />
+      <div className="ink-body">
+        {act && !credential ? (
+          <p className="ink-note ink-warn" data-testid="security-no-credential">
+            {securityCopy.noCredential}
+          </p>
+        ) : null}
+        {detail}
+      </div>
+      <footer className="ink-foot">
+        <span>{securityCopy.foot}</span>
         {onClose ? (
-          <button type="button" className="chipbtn sec-quiet" onClick={onClose} data-testid="security-not-now">
-            {securityCopy.notNow}
+          <button type="button" className="ink-lk" onClick={onClose} data-testid="security-not-now">
+            {complete && !sec.recoveryWaiting ? securityCopy.done : securityCopy.notNow}
           </button>
         ) : null}
-      </div>
+      </footer>
       {dialog}
     </div>
   )
@@ -833,7 +920,7 @@ export function SecurityPanelHost({ accountKey, address, passkeyBackup, readOnly
     void qc.invalidateQueries({ queryKey: queryKeys.session })
   }
   return (
-    <Modal open={open} onClose={closeSecurityPanel} title={securityCopy.title}>
+    <Modal open={open} onClose={closeSecurityPanel} title={securityCopy.title} sheet={sec?.known === true}>
       {sec?.known ? (
         <SecurityPanelBody sec={sec} accountKey={accountKey} address={address} act={!readOnly} wallets={wallets} walletConnect={walletConnect} onChanged={changed} onClose={closeSecurityPanel} />
       ) : read.pending ? (
@@ -859,7 +946,7 @@ export function SecuritySetting({ accountKey, address, passkeyBackup, onOpen }: 
   const { sec } = useAccountSecurity(accountKey, passkeyBackup, address)
   return (
     <>
-      {sec?.known ? <SecurityGauge sec={sec} compact /> : null}
+      {sec?.known ? <SecurityGauge sec={sec} /> : null}
       <button type="button" className="chipbtn sec-review sec-open" onClick={onOpen} data-testid="settings-security">
         {securityCopy.review}
       </button>

@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import type { AppConfig, ApyView, FundingView, OpView, SessionView, SignInChallenge, SignInRequest } from '@mamoru/domain'
+import type { GuardianStatusJson } from '@mamoru/account/guardian'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, RouterProvider } from '@tanstack/react-router'
 import { ApiContext, ApiRequestError, type ApiClient } from '../../src/web/api/client.ts'
@@ -19,6 +20,7 @@ import { localTime } from '../../src/web/lib/time.ts'
 import { ApprovalBody, Emph, signedFacts } from '../../src/web/components/approval-dialog.tsx'
 import { approvalDay, approvalHeading, approvalRowKey, approvalTitle, askedBefore, preparedFitsRow, engineLine, engineStatus, shownStatus, History, renewAskFor } from '../../src/web/routes/home.tsx'
 import { buildRouter } from '../../src/web/router.tsx'
+import { guardianStatus } from './guardian-status.ts'
 import { render } from './render.ts'
 
 const funded: FundingView = {
@@ -33,7 +35,7 @@ async function renderRoute(
   path: string,
   session: SessionView | null,
   funding?: FundingView,
-  more: { ops?: OpView[]; config?: AppConfig; apy?: ApyView; fundingDown?: boolean | 'retrying'; lastBalance?: { totalUsd: string; readAt: string } } = {},
+  more: { ops?: OpView[]; config?: AppConfig; apy?: ApyView; fundingDown?: boolean | 'retrying'; lastBalance?: { totalUsd: string; readAt: string }; security?: GuardianStatusJson } = {},
 ) {
   const qc = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
   qc.setQueryData(queryKeys.config, more.config ?? fixtureConfig)
@@ -60,6 +62,7 @@ async function renderRoute(
   qc.setQueryData(queryKeys.ethereumSibling(FIXTURE_ACCOUNT_KEY), { state: 'none', offered: false })
   qc.setQueryData(queryKeys.otherChains(FIXTURE_ACCOUNT_KEY), { address: FIXTURE_ADDRESS, accountChainId: 8453, chains: [] })
   if (more.apy) qc.setQueryData(queryKeys.apy, more.apy)
+  if (more.security) qc.setQueryData(queryKeys.guardianStatus(FIXTURE_ACCOUNT_KEY), more.security)
   const router = buildRouter(createMemoryHistory({ initialEntries: [path] }))
   await router.load()
   return render(
@@ -1017,11 +1020,10 @@ describe('live balance down', () => {
     expect(text).not.toContain('0.00 USDC')
     expect(html).toMatch(/<button type="button" class="tr-btn dark" disabled/)
   })
-  test('loaded, then down: the band to Security stays available (it does not need the operator)', async () => {
-    // Security panel round 2: the recovery kit band became the band to Settings > Security, shown until the backup tick.
-    const { html } = await renderRoute('/', { ...fixtureSession, recoverySaved: false, accountSecurity: true }, funded, { fundingDown: true, lastBalance })
-    expect(html).toContain('data-testid="security-band"')
-    expect(html).not.toMatch(/disabled[^>]*>Open Security/)
+  test('loaded, then down: the security notice stays available (it does not need the balance)', async () => {
+    const { html } = await renderRoute('/', { ...fixtureSession, address: FIXTURE_ADDRESS, accountSecurity: true }, funded, { fundingDown: true, lastBalance, security: guardianStatus(0) })
+    expect(html).toContain('data-testid="security-note"')
+    expect(html).not.toMatch(/disabled=""[^>]*data-testid="security-review"/)
   })
   test('never loaded and no snapshot: the error says the money stays on-chain', async () => {
     const { text, html } = await renderHome(fixtureSession, undefined, { fundingDown: true })

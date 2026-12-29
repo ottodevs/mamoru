@@ -6,7 +6,6 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, RouterProvider } from '@tanstack/react-router'
 import { ApiContext } from '../../src/web/api/client.ts'
 import { queryKeys } from '../../src/web/api/queries.ts'
-import { securityBandCopy } from '../../src/web/components/site-footer.tsx'
 import { historyDot, readHistorySeen, tabCopy, tabOf, writeHistorySeen } from '../../src/web/components/tabs.tsx'
 import { fixtureClient, fixtureConfig, fixtureSession } from '../../src/web/fixtures/client.ts'
 import { FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
@@ -14,11 +13,12 @@ import { dashboardV23, v23Ops } from '../../src/web/fixtures/money.ts'
 import { poolsResponse } from '../../src/web/fixtures/pools.ts'
 import { fixtureStats } from '../../src/web/fixtures/stats.ts'
 import { buildRouter } from '../../src/web/router.tsx'
+import { guardianStatus } from './guardian-status.ts'
 import { render } from './render.ts'
 
 // otto/mamoru#510 (prototype v24/v24b, 3 Dec): four tabs, one URL each, the same frame on every tab.
 
-const unsaved: SessionView = { ...fixtureSession, recoverySaved: false, accountSecurity: true }
+const unsaved: SessionView = { ...fixtureSession, address: FIXTURE_ADDRESS, recoverySaved: false, accountSecurity: true }
 const saved: SessionView = { ...fixtureSession, recoverySaved: true, accountSecurity: true, passkeyBackup: true }
 const dueApproval = { validUntil: Math.floor(Date.now() / 1000) + 3 * 86_400, renewDue: true, expired: false, policyId: 'conservador-live-v7' }
 const moving = (): FundingView => dashboardV23()
@@ -37,6 +37,7 @@ function client(session: SessionView | null, funding: FundingView = still(), ops
   qc.setQueryData(queryKeys.ethereumSibling(FIXTURE_ACCOUNT_KEY), { state: 'none', offered: false })
   qc.setQueryData(queryKeys.otherChains(FIXTURE_ACCOUNT_KEY), { address: FIXTURE_ADDRESS, accountChainId: 8453, chains: [] })
   qc.setQueryData(queryKeys.stats, fixtureStats)
+  if (session?.address) qc.setQueryData(queryKeys.guardianStatus(FIXTURE_ACCOUNT_KEY), guardianStatus(0))
   return qc
 }
 
@@ -157,11 +158,12 @@ describe('the tabs bar', () => {
 
 describe('the same frame on every tab', () => {
   for (const path of ['/', '/positions', '/history'])
-    test(`${path}: kit band, NEEDS YOUR SIGNATURE, LOG OUT, header with ADD CAPITAL · WITHDRAW, footer, in that order`, async () => {
+    test(`${path}: LOG OUT, NEEDS YOUR SIGNATURE and no other notice, header with ADD CAPITAL · WITHDRAW, footer, in that order`, async () => {
       const { html } = await page(path, unsaved, { ...still(), approval: dueApproval })
       const at = (s: string) => html.indexOf(s)
-      expect(at('data-testid="security-band"')).toBeGreaterThan(-1)
-      expect(at('data-testid="log-out"')).toBeGreaterThan(at('data-testid="security-band"'))
+      expect(at('data-testid="log-out"')).toBeGreaterThan(-1)
+      // otto/mamoru#616: one notice at a time; the account's security waits behind the signature.
+      expect(html.match(/class="sign-band"/g)?.length).toBe(1)
       expect(at('data-testid="renew"')).toBeGreaterThan(at('data-testid="log-out"'))
       expect(at('data-testid="tab-head"')).toBeGreaterThan(at('data-testid="renew"'))
       const head = between(html, 'data-testid="tab-head"', '</header>')
@@ -170,14 +172,12 @@ describe('the same frame on every tab', () => {
       // REPORT is a Portfolio action and ships with its milestone: not shown yet, on any tab.
       expect(html).not.toContain('data-testid="report-button"')
       expect(at('<footer class="foot">')).toBeGreaterThan(at('data-testid="tab-head"'))
-      expect(html).toContain(securityBandCopy.open)
     })
 
   // otto/mamoru#520 (Ot, 8 Dec): Stats is one page, the same for everyone: no band, no signature, no actions.
-  test('/stats signed in: LOG OUT and the footer, but no kit band, no signature on screen and no actions in the header', async () => {
+  test('/stats signed in: LOG OUT and the footer, but no signature on screen and no actions in the header', async () => {
     const { html } = await page('/stats', unsaved, { ...still(), approval: dueApproval })
     expect(html).toContain('data-testid="log-out"')
-    expect(html).not.toContain('data-testid="security-band"')
     // The signature stays mounted, hidden, so a prepared step survives the visit.
     expect(html).toMatch(/<div class="frame-wrap" inert="" hidden="">[\s\S]*data-testid="renew"/)
     const head = between(html, 'data-testid="tab-head"', '</header>')
@@ -237,7 +237,7 @@ describe('what each tab holds', () => {
     expect(html).toContain('class="sx-signin"')
     expect(html).toContain('data-testid="tab-head" data-tab="stats"')
     expect(html).not.toContain('data-testid="withdraw-button"')
-    expect(html).not.toContain('data-testid="security-band"')
+    expect(html).not.toContain('class="sign-band"')
   })
 
   test('Positions and History signed out: the returning-owner sign-in, never the create card', async () => {

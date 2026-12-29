@@ -146,6 +146,23 @@ export function accountSecurity(status: SecurityStatus, passkeyBackup: boolean |
   }
 }
 
+/** The steps in the order the stroke draws them. */
+export const SECURITY_STEPS = ['passkey', 'second-signer', 'recovery-file', 'passkey-backup'] as const satisfies readonly SecurityItem['id'][]
+
+/**
+ * otto/mamoru#616: the level the account would have with step `id` done too. Each step fills its own segment whatever the
+ * order; the level's name keeps the rule above, so a step out of order may leave it where it is.
+ */
+export function levelWith(s: Extract<AccountSecurity, { known: true }>, id: SecurityItem['id']): SecurityLevel {
+  if (s.reason === 'held-by-others' || s.reason === 'recovery-waiting') return 0
+  const done = (i: SecurityItem['id']) => i === id || s.items.some((x) => x.id === i && x.done)
+  if (!done('passkey')) return 0
+  const [signer, recovery] = [done('second-signer'), done('recovery-file')]
+  const level = !signer && !recovery ? 0 : !(signer && recovery) ? 1 : !done('passkey-backup') ? 2 : 3
+  // The operator's own count may hold the account lower (methods.ok): never promise less than it has now.
+  return Math.max(level, s.level) as SecurityLevel
+}
+
 /** Which notice the app shows: urgent at level 0, a softer one at level 1, none above or while unknown. */
 export function securityNotice(s: AccountSecurity | null | undefined): 'urgent' | 'soft' | null {
   if (!s || !s.known) return null

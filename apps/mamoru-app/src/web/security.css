@@ -1,129 +1,28 @@
-/* otto/mamoru#493 (account_security): the security gauge, its notice and the panel's checklist. Existing tokens only (ink,
-   wash, stone, muted, alert); the panel is the app's Modal (.xfer), the notice a frame note (.wc-note), the buttons .act
-   and .chipbtn. Green only on the fortified gauge (traffic light, below). */
+/* otto/mamoru#493, #616: the account's security in Settings (the level, a segment per step done) and the help about passkey
+   backups. The panel is an ink sheet (ink-sheet.css), the notice the band under the nav (sign-banner.css). */
 .sec-gauge { display: grid; gap: 8px; }
 .sec-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
-.sec-name { margin: 0; font-family: var(--font-serif); font-size: 1.35rem; line-height: 1.2; }
+.sec-name { margin: 0; font-family: var(--font-serif); font-size: 1.05rem; line-height: 1.2; }
 .sec-step { font-family: var(--font-mono); font-size: 11px; letter-spacing: .14em; text-transform: uppercase; color: var(--color-muted); white-space: nowrap; }
 .sec-bar { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
-.sec-seg { height: 6px; background: var(--color-wash); }
+.sec-seg { height: 6px; border-radius: 1px 3px 2px 1px; background: var(--color-wash); }
 .sec-seg.on { background: var(--color-ink); }
-.sec-gauge[data-level='0'] .sec-seg.on { background: var(--color-alert); }
-.sec-gauge[data-level='0'] .sec-name { color: var(--color-alert-ink); }
-.sec-why { margin: 0; font-size: .9rem; line-height: 1.45; color: var(--color-muted); }
-.sec-gauge.compact .sec-name { font-size: 1.05rem; }
-.sec-gauge.compact .sec-why { font-size: 12px; }
+.sec-gauge[data-level='3'] .sec-seg.on { background: var(--color-emerald); }
+.sec-why { margin: 0; font-size: 12px; line-height: 1.5; color: var(--color-muted); }
 
-.wc-note-k.sec-k-urgent { border-color: var(--color-alert); background: color-mix(in srgb, var(--color-alert) 10%, var(--color-rice)); color: var(--color-alert-ink); }
-.sec-note { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
-.sec-note-text { font-size: .85rem; }
+.chipbtn.sec-review { flex: none; display: inline-flex; align-items: center; justify-content: center; min-height: 36px; padding: 0 18px; border: 1.5px solid var(--color-ink); background: transparent; color: var(--color-ink); font-size: 11.5px; line-height: 1; letter-spacing: .16em; white-space: nowrap; transition: background-color .15s, color .15s; }
+@media (hover: hover) and (pointer: fine) {
+  .chipbtn.sec-review:hover { background: var(--color-ink); color: var(--color-paper); }
+}
+.chipbtn.sec-review:focus-visible { outline: 2px solid var(--color-emerald); outline-offset: 2px; }
+.set-sec .chipbtn.sec-open { width: 100%; margin-top: 12px; }
+@media (max-width: 759px) {
+  .chipbtn.sec-review { min-height: 44px; }
+}
 
-.sec-list { margin: 18px 0 0; padding: 0; list-style: none; border-top: 1px solid var(--color-wash); }
-.sec-item { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; padding: 14px 0; border-bottom: 1px solid var(--color-wash); }
-.sec-mark { grid-row: span 2; display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; margin-top: 1px; border: 1.5px solid var(--color-ink); font-family: var(--font-mono); font-size: 12px; line-height: 1; }
-.sec-item[data-done='false'] .sec-mark { border-color: var(--color-stone); border-style: dashed; color: transparent; }
-.sec-item[data-alert] .sec-mark { border: 1.5px solid var(--color-alert); color: var(--color-alert-ink); }
-.sec-title { margin: 0; display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 12px; font-size: 1rem; }
-.sec-state { font-family: var(--font-mono); font-size: 11px; letter-spacing: .14em; text-transform: uppercase; color: var(--color-muted); }
-.sec-sub { margin: 0; font-size: .85rem; line-height: 1.45; color: var(--color-muted); }
-.sec-acts { grid-column: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
-.sec-off { margin: 0; font-family: var(--font-mono); font-size: 11.5px; line-height: 1.45; color: var(--color-muted); }
-.sec-flow { grid-column: 2; display: grid; gap: 8px; margin-top: 8px; font-size: .9rem; }
-.sec-foot { margin: 14px 0 0; font-family: var(--font-mono); font-size: 11px; letter-spacing: .04em; color: var(--color-muted); }
-
-.set-sec .sec-open { margin-top: 10px; }
-
-/* Security panel round 2: a traffic light over the four steps (Ot, 8 Dec): red at risk, amber basic, ochre protected,
-   green fortified. The gauge is the only place these colours are used. */
-.sec-gauge { --sec-l0: var(--color-alert); --sec-l1: #b45309; --sec-l2: #8a6d0b; --sec-l3: var(--color-emerald); }
-.sec-gauge[data-level='1'] .sec-seg.on { background: var(--sec-l1); }
-.sec-gauge[data-level='1'] .sec-name { color: var(--sec-l1); }
-.sec-gauge[data-level='2'] .sec-seg.on { background: var(--sec-l2); }
-.sec-gauge[data-level='2'] .sec-name { color: var(--sec-l2); }
-.sec-gauge[data-level='3'] .sec-seg.on { background: var(--sec-l3); }
-.sec-gauge[data-level='3'] .sec-name { color: var(--sec-l3); }
-
-.sec-safe { display: grid; gap: 8px; }
-.sec-safe-field { display: grid; gap: 4px; }
-.sec-safe-field input { width: 100%; min-width: 0; box-sizing: border-box; padding: 8px 10px; border: 1px solid var(--color-stone); background: var(--color-rice); font-family: var(--font-mono); font-size: 13px; color: var(--color-ink); }
-.sec-safe-field input:focus { outline: 2px solid var(--color-ink); outline-offset: 1px; }
-.sec-backup { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
-.sec-tick { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
-.sec-tick input { width: 18px; height: 18px; accent-color: var(--color-ink); }
 .sec-help { display: inline-flex; align-items: center; gap: 6px; padding: 2px 0; border: 0; background: none; font-family: var(--font-mono); font-size: 11.5px; letter-spacing: .04em; color: var(--color-muted); text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
 .sec-help > span { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; border: 1px solid currentColor; border-radius: 50%; text-decoration: none; font-size: 10px; }
 .sec-help-body { padding: 10px 12px; border: 1px solid var(--color-wash); background: var(--color-rice); font-size: .85rem; line-height: 1.45; }
 .sec-help-title { margin: 0 0 6px; font-family: var(--font-mono); font-size: 11px; letter-spacing: .14em; text-transform: uppercase; color: var(--color-muted); }
 .sec-help-body ul { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
-.sec-end { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; margin-top: 14px; }
-.sec-end .sec-foot { margin: 0; }
-.sec-pending { grid-column: 2; margin-top: 6px; }
-
-/* otto/mamoru responsive sprint (Ot, 8 Dec): the notice, the panel and Settings > Security at every width. Layout and
-   look only; same tokens. Kept as its own block so the panel's behaviour above stays untouched. */
-
-/* -- The notice on Home: kicker, sentence, REVIEW on one line; on a phone, stacked with a full-width REVIEW. */
-.wc-note:has(> .sec-note) { align-items: center; }
-.wc-note:has(> .sec-note[data-notice='urgent']) { border-color: color-mix(in srgb, var(--color-alert) 40%, #c9c1af); background: color-mix(in srgb, var(--color-alert) 4%, var(--color-rice)); }
-.sec-note { flex-wrap: nowrap; gap: 12px 20px; }
-.sec-note-text { flex: 1 1 auto; min-width: 0; line-height: 1.45; text-wrap: pretty; }
-.chipbtn.sec-review { flex: none; display: inline-flex; align-items: center; justify-content: center; min-height: 36px; padding: 0 18px; border: 1.5px solid var(--color-ink); background: transparent; color: var(--color-ink); font-size: 11.5px; line-height: 1; letter-spacing: .16em; white-space: nowrap; transition: background-color .15s, color .15s; }
-.sec-note[data-notice='urgent'] .chipbtn.sec-review { background: var(--color-ink); color: var(--color-paper); }
-@media (hover: hover) and (pointer: fine) {
-  .chipbtn.sec-review:hover { background: var(--color-ink); color: var(--color-paper); }
-  .sec-note[data-notice='urgent'] .chipbtn.sec-review:hover { background: var(--color-alert-ink); border-color: var(--color-alert-ink); }
-}
-.chipbtn.sec-review:focus-visible { outline: 2px solid var(--color-emerald); outline-offset: 2px; }
-@media (max-width: 759px) {
-  .wc-note:has(> .sec-note) { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: start; gap: 10px; padding: 14px 16px 16px; }
-  .sec-note { width: 100%; flex-direction: column; align-items: stretch; gap: 14px; }
-  .sec-note-text { font-size: .875rem; }
-  .chipbtn.sec-review { width: 100%; min-height: 44px; }
-}
-
-/* -- Settings > Security: the gauge, then REVIEW as a real button across the card. */
-.set-sec .chipbtn.sec-open { width: 100%; margin-top: 12px; }
-.set-sec .sec-gauge.compact .sec-why { font-size: 12px; line-height: 1.5; }
-
-/* -- The panel: four steps on a rail. Done is an ink disc with a drawn tick, missing an open dashed ring, a recovery
-   waiting an alert disc; the rail joins them so the order reads as a path, not a form. */
-.sec-panel .sec-bar { gap: 5px; }
-.sec-panel .sec-seg { height: 8px; }
-.sec-panel .sec-list { margin-top: 20px; padding-top: 4px; }
-.sec-panel .sec-item { position: relative; grid-template-columns: 28px minmax(0, 1fr); column-gap: 16px; row-gap: 4px; padding: 16px 0 18px; border-bottom: 0; }
-.sec-panel .sec-item:not(:last-child)::before { content: ''; position: absolute; left: 13.25px; top: 50px; bottom: -14px; width: 1.5px; background: var(--color-wash); }
-.sec-panel .sec-item[data-done='true']:not(:last-child)::before { background: var(--color-ink); opacity: .55; }
-.sec-panel .sec-mark { position: relative; z-index: 1; width: 28px; height: 28px; margin-top: 0; border: 1.5px solid var(--color-ink); border-radius: 50%; background: var(--color-ink); color: var(--color-paper); }
-.sec-panel .sec-mark svg { display: block; }
-.sec-panel .sec-item[data-done='false'] .sec-mark { border: 1.5px dashed var(--color-stone); background: var(--color-paper); color: transparent; }
-.sec-panel .sec-item[data-alert] .sec-mark { border: 1.5px solid var(--color-alert); background: var(--color-alert); color: var(--color-paper); }
-.sec-panel .sec-title { align-items: center; min-height: 28px; font-size: 1.05rem; line-height: 1.25; }
-.sec-panel .sec-state:empty { display: none; }
-.sec-panel .sec-item[data-done='false']:not([data-alert]) .sec-state { padding: 3px 7px; border: 1px solid #c9c1af; line-height: 1; }
-.sec-panel .sec-sub { max-width: 60ch; }
-.sec-panel .sec-flow, .sec-panel .sec-acts { margin-top: 12px; }
-/* Actions in the panel: real buttons, text centred, a finger's height. */
-.sec-panel :is(.chipbtn, .act) { display: inline-flex; align-items: center; justify-content: center; min-height: 40px; padding: 0 16px; font-size: 11.5px; line-height: 1.2; letter-spacing: .12em; text-align: center; }
-.sec-panel .chipbtn { border: 1.5px solid var(--color-ink); }
-.sec-panel .chipbtn:disabled { border-color: #c9c1af; }
-.sec-panel .chipbtn.sec-quiet { border-color: #c9c1af; }
-.sec-panel .sec-tick { gap: 10px; min-height: 40px; }
-.sec-panel .sec-tick input { width: 20px; height: 20px; margin: 0; flex: none; }
-.sec-panel .sec-end { margin-top: 8px; padding-top: 14px; border-top: 1px solid var(--color-wash); }
-.sec-panel .sec-safe-field input { min-height: 40px; }
-
-@media (max-width: 759px) {
-  /* A bottom sheet on a phone, like the activity drawer: the whole width, the thumb's end of the screen. */
-  .xfer:has(.sec-panel) { width: 100%; max-width: none; margin: auto 0 0; max-height: 92dvh; border: 0; border-top: 1px solid var(--color-wash); }
-  .xfer:has(.sec-panel)[open] { animation: sheet-up 280ms cubic-bezier(.2, .8, .2, 1); }
-  @media (prefers-reduced-motion: reduce) { .xfer:has(.sec-panel)[open] { animation: none; } }
-  .xfer:has(.sec-panel) > div { padding-bottom: calc(1.4rem + env(safe-area-inset-bottom, 0px)); }
-  .sec-panel .sec-name { font-size: 1.2rem; }
-  .sec-panel .sec-item { column-gap: 12px; }
-  .sec-panel .sec-flow .flex > :is(.chipbtn, .act), .sec-panel .sec-flow > div > .act { flex: 1 1 auto; }
-  .sec-panel .sec-flow > div:has(> .act:only-child) > .act { width: 100%; }
-  .sec-panel .sec-end { flex-direction: column-reverse; align-items: stretch; }
-  .sec-panel .sec-end .chipbtn { width: 100%; min-height: 44px; }
-  .sec-panel .sec-backup { align-items: flex-start; }
-  .sec-panel .sec-safe-field input { font-size: 16px; }
-}
+.sec-off { margin: 0; font-family: var(--font-mono); font-size: 11.5px; line-height: 1.45; color: var(--color-muted); }

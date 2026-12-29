@@ -11,13 +11,14 @@ import type { ReactElement } from 'react'
 import { getAddress } from 'viem'
 import { ApiContext, ApiRequestError } from '../../src/web/api/client.ts'
 import { queryKeys } from '../../src/web/api/queries.ts'
-import { saveBackupTick, SecurityNotice, SecurityPanelBody, securityCopy } from '../../src/web/components/account-security.tsx'
+import { recoveryOffered, saveBackupTick, SecurityNotice, SecurityPanelBody, securityCopy } from '../../src/web/components/account-security.tsx'
 import { TopNav } from '../../src/web/components/nav.tsx'
 import { SettingsCard } from '../../src/web/components/settings-menu.tsx'
 import { fixtureClient, fixtureConfig, fixtureSession } from '../../src/web/fixtures/client.ts'
 import { FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
 import { approveAdd, approveCancel, approveFollow, checkBackupPrepared, checkCancelPrepared, expired, EXPIRED, FOLLOW_PENDING, nextFollow, NO_CREDENTIAL, NOT_CONFIRMED, prepareCancel, type BackupToSign, type FollowAnswer } from '../../src/web/lib/account-security.ts'
 import type { GuardianToSign } from '../../src/web/lib/guardian.ts'
+import { homeNotice } from '../../src/web/lib/notices.ts'
 import { render } from './render.ts'
 
 // otto/mamoru#493, behind the /ops flag account_security: the notice, the panel, Settings > Security, and the checks the
@@ -61,119 +62,166 @@ function providers(el: ReactElement, qc = new QueryClient({ defaultOptions: { qu
   )
 }
 
-describe('the frame note', () => {
-  test('L0: urgent, says the account has one way to sign, opens the panel', () => {
-    const { html, text } = providers(<SecurityNotice sec={accountSecurity(status(0), true)} onOpen={() => {}} />)
-    expect(html).toContain('data-notice="urgent"')
-    expect(text).toContain(securityCopy.noteUrgentKicker)
-    expect(text).toContain(securityCopy.noteUrgent)
+describe('the notice above the page', () => {
+  const note = (sec: AccountSecurity) => providers(<SecurityNotice sec={known(sec)} onOpen={() => {}} />)
+  test('the band of that place, whatever it says: its own kicker, one sentence, one button that opens the panel', () => {
+    const { html, text } = note(accountSecurity(status(0), true))
+    expect(html).toContain('class="sign-band"')
+    expect(html).toContain('data-testid="security-note"')
     expect(html).toContain('data-testid="security-review"')
+    expect(text).toBe(`${securityCopy.noteKicker} ${securityCopy.noteUrgent} ${securityCopy.review}`)
   })
-  test('L1: the softer note', () => {
-    const { html, text } = providers(<SecurityNotice sec={accountSecurity(status(1), false)} onOpen={() => {}} />)
-    expect(html).toContain('data-notice="soft"')
-    expect(text).toContain(securityCopy.noteSoft)
+  test('what it says per state', () => {
+    const held = { ...status('waiting'), heldByOthers: true } as GuardianStatusJson
+    expect(note(accountSecurity(status(1), false)).text).toContain(securityCopy.noteSoft)
+    expect(note(accountSecurity(status('waiting'), true)).text).toContain(securityCopy.noteWaiting)
+    expect(note(accountSecurity(held, true)).text).toContain(securityCopy.noteHeld)
+    expect(note(accountSecurity(status(2), false)).text).toContain(securityCopy.noteBackup)
   })
-  test('a recovery that waits: urgent, and says so', () => {
-    const { text } = providers(<SecurityNotice sec={accountSecurity(status('waiting'), true)} onOpen={() => {}} />)
-    expect(text).toContain(securityCopy.noteWaiting)
+})
+
+describe('one notice at a time (#616)', () => {
+  const quiet = { recovery: false, signature: false, strategies: false, recoveryOffered: true }
+  const at = (sec: AccountSecurity | undefined, o: Partial<typeof quiet> = {}) => homeNotice({ sec, ...quiet, ...o })
+  const signerOnly = accountSecurity(status(1), true)
+  const recoveryOnly = accountSecurity({ ...status(2), owners: [SIGNER], methods: { signing: 1, recovery: 1, ok: true } } as GuardianStatusJson, true)
+  test('a recovery that waits, then a signature, then the security, then the strategy, then the backup', () => {
+    const all = { recovery: true, signature: true, strategies: true }
+    expect(at(accountSecurity(status(0), false), all)).toBe('recovery')
+    expect(at(accountSecurity(status(0), false), { ...all, recovery: false })).toBe('signature')
+    expect(at(accountSecurity(status(0), false), { strategies: true })).toBe('security')
+    expect(at(accountSecurity(status(2), false), { strategies: true })).toBe('strategies')
+    expect(at(accountSecurity(status(2), false))).toBe('backup')
+    expect(at(accountSecurity(status(2), true))).toBeNull()
   })
-  test('held by others after a recovery (spec 018 RC-38): urgent, and says to contact support, in the panel too', () => {
-    const held = accountSecurity({ ...status('waiting'), heldByOthers: true } as GuardianStatusJson, true)
-    const { html, text } = providers(<SecurityNotice sec={held} onOpen={() => {}} />)
-    expect(html).toContain('data-notice="urgent"')
-    expect(text).toContain(securityCopy.noteHeld)
-    expect(text).not.toContain(securityCopy.noteWaiting)
-    const panel = providers(<SecurityPanelBody sec={known(held)} accountKey={FIXTURE_ACCOUNT_KEY} address={SAFE} act={true} wallets={[]} onChanged={() => {}} />)
-    expect(panel.text).toContain(securityCopy.why['held-by-others'])
+  test('the strategy waits until the security is settled, not only out of risk', () => {
+    expect(at(signerOnly, { strategies: true })).toBe('security')
+    expect(at(recoveryOnly, { strategies: true })).toBe('security')
   })
-  test('L2, L3, unknown or not read yet: nothing', () => {
-    for (const sec of [accountSecurity(status(2), false), accountSecurity(status(2), true), accountSecurity({ state: 'not-read', chainId: 8453, safe: SAFE }, true), undefined]) {
-      expect(providers(<SecurityNotice sec={sec} onOpen={() => {}} />).html).toBe('')
-    }
+  test('with a second signer where no recovery can be added, there is nothing left to do: the strategy shows', () => {
+    expect(at(signerOnly, { strategies: true, recoveryOffered: false })).toBe('strategies')
+    expect(at(recoveryOnly, { strategies: true, recoveryOffered: false })).toBe('security')
+  })
+  test('owners not read, or no account on chain yet: nothing about security, and no strategy', () => {
+    for (const sec of [undefined, accountSecurity({ state: 'not-read', chainId: 8453, safe: SAFE }, true), accountSecurity({ state: 'not-deployed', chainId: 8453, safe: SAFE }, true)]) expect(at(sec, { strategies: true })).toBeNull()
   })
 })
 
 describe('the panel', () => {
-  const body = (sec: AccountSecurity, act = true) => providers(<SecurityPanelBody sec={known(sec)} accountKey={FIXTURE_ACCOUNT_KEY} address={SAFE} act={act} wallets={[]} onChanged={() => {}} />)
+  type Step = 'passkey' | 'second-signer' | 'recovery-file' | 'passkey-backup'
+  const offered = () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
+    qc.setQueryData(queryKeys.session, { ...fixtureSession, guardianRecovery: true, recoveryAlertBanner: true } satisfies SessionView)
+    return qc
+  }
+  const body = (sec: AccountSecurity, o: { act?: boolean; step?: Step; qc?: QueryClient; walletConnect?: string } = {}) =>
+    providers(<SecurityPanelBody sec={known(sec)} accountKey={FIXTURE_ACCOUNT_KEY} address={SAFE} act={o.act ?? true} wallets={[]} onChanged={() => {}} {...(o.step ? { step: o.step } : {})} {...(o.walletConnect ? { walletConnect: o.walletConnect } : {})} />, o.qc)
+  const done = (html: string) => ['passkey', 'second-signer', 'recovery-file', 'passkey-backup'].filter((id) => html.includes(`data-done="true" data-testid="ink-step-${id}"`))
 
-  test('L0: the gauge, a checklist with what is missing and an action each; the recovery file can be set up (#512)', () => {
+  test('L0: the level, the four steps, and the first open one with its actions', () => {
     const { html, text } = body(accountSecurity(status(0), false))
     expect(html).toContain('data-level="0"')
     expect(text).toContain(securityCopy.levels[0])
     expect(text).toContain(securityCopy.why['single-method'])
-    expect(html).toContain('aria-valuenow="1"')
+    expect(done(html)).toEqual(['passkey'])
+    expect(html).toContain(`aria-label="${securityCopy.signer}, ${securityCopy.missing.toLowerCase()}"`)
+    // One step at a time: the second signer, and what it gives.
+    expect(html).toContain('data-testid="security-item-second-signer"')
+    expect(html).not.toContain('data-testid="security-item-recovery-file"')
+    expect(text).toContain(securityCopy.lifts('Basic'))
     // Round 2: a second passkey is offered beside the wallet (off here: no account passkey on this device).
     expect(html).toMatch(/<button[^>]*disabled=""[^>]*data-testid="security-add-passkey"/)
-    expect(text).toContain(securityCopy.addPasskey)
-    expect(html).toContain('data-testid="security-add-wallet"')
     // No credential of the account's passkey on this device (none in a test): said, and nothing that signs starts.
     expect(text).toContain(securityCopy.noCredential)
     expect(text).toContain(securityCopy.noWallet)
-    // otto/mamoru#512: offered only where the session says Mamoru runs the recovery and warns of one; otherwise said so.
-    expect(html).toContain('data-testid="security-file-off"')
-    expect(text).toContain(securityCopy.fileOff)
-    // Round 2: the passkey backup tick (with its help) replaced the recovery kit.
-    expect(html).toContain('data-testid="security-backup-tick"')
-    expect(html).toContain('data-testid="security-backup-help"')
-    expect(html).not.toContain('security-save-kit')
     expect(html).not.toContain('security-cancel')
   })
-  test('#512: with guardian recovery and the alert banner on the session, the recovery file can be set up (off without the account passkey)', () => {
-    const qc = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
-    qc.setQueryData(queryKeys.session, { ...fixtureSession, guardianRecovery: true, recoveryAlertBanner: true } satisfies SessionView)
-    const { html, text } = providers(<SecurityPanelBody sec={known(accountSecurity(status(0), false))} accountKey={FIXTURE_ACCOUNT_KEY} address={SAFE} act={true} wallets={[]} onChanged={() => {}} />, qc)
-    expect(html).toMatch(/<button[^>]*disabled=""[^>]*data-testid="security-set-up-file"/)
-    expect(text).toContain(securityCopy.setUpFile)
-    // Round 2: a trusted Safe is the other recovery option.
-    expect(html).toMatch(/<button[^>]*disabled=""[^>]*data-testid="security-use-safe"/)
-    expect(text).toContain(securityCopy.useSafe)
-    expect(html).not.toContain('security-file-off')
+  test('#616: each step fills its own segment whatever the order; the level keeps its rule and says what it waits for', () => {
+    const ticked = body(accountSecurity(status(0), true))
+    expect(done(ticked.html)).toEqual(['passkey', 'passkey-backup'])
+    expect(ticked.html).toContain('data-level="0"')
+    const backup = body(accountSecurity(status(0), false), { step: 'passkey-backup' })
+    expect(backup.text).toContain(securityCopy.early(securityCopy.needEither))
+    expect(backup.text).not.toContain('Takes you to')
+    expect(body(accountSecurity(status(1), false), { step: 'passkey-backup' }).text).toContain(securityCopy.early(securityCopy.needRecovery))
+    const last = body(accountSecurity(status(2), false))
+    expect(last.html).toContain('data-testid="security-item-passkey-backup"')
+    expect(last.text).toContain(securityCopy.lifts('Fortified'))
+  })
+  test('the backup is the tick of the owner, with its help', () => {
+    const { html } = body(accountSecurity(status(0), false), { step: 'passkey-backup' })
+    expect(html).toContain('data-testid="security-backup-tick"')
+    expect(html).toContain('data-testid="security-backup-help"')
+  })
+  test('#512: the recovery is offered only where the session says Mamoru runs it and warns of one; otherwise said so', () => {
+    const off = body(accountSecurity(status(0), false), { step: 'recovery-file' })
+    expect(off.html).toContain('data-testid="security-file-off"')
+    expect(off.text).toContain(securityCopy.fileOff)
+    expect(off.text).not.toContain('Takes you to')
+    const on = body(accountSecurity(status(0), false), { step: 'recovery-file', qc: offered() })
+    // Off without the account passkey; a Safe of people they trust is the advanced way.
+    expect(on.html).toMatch(/<button[^>]*disabled=""[^>]*data-testid="security-set-up-file"/)
+    expect(on.html).toMatch(/<button[^>]*disabled=""[^>]*data-testid="security-use-safe"/)
+    expect(on.text).toContain(securityCopy.advanced)
+    expect(on.html).not.toContain('security-file-off')
   })
   test('#512: an account with a Safe on another network is not offered the recovery file (the operator would refuse it)', () => {
-    const qc = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
+    const qc = offered()
     const sleeves = [
       { accountKey: FIXTURE_ACCOUNT_KEY, chainId: 8453, chain: 'Base', address: SAFE },
       { accountKey: `${FIXTURE_ACCOUNT_KEY}-monad`, chainId: 143, chain: 'Monad', address: SAFE },
     ]
-    qc.setQueryData(queryKeys.session, { ...fixtureSession, accountKey: FIXTURE_ACCOUNT_KEY, guardianRecovery: true, recoveryAlertBanner: true, sleeves } satisfies SessionView)
-    const { html } = providers(<SecurityPanelBody sec={known(accountSecurity(status(0), false))} accountKey={FIXTURE_ACCOUNT_KEY} address={SAFE} act={true} wallets={[]} onChanged={() => {}} />, qc)
+    const session = { ...fixtureSession, accountKey: FIXTURE_ACCOUNT_KEY, guardianRecovery: true, recoveryAlertBanner: true, sleeves } satisfies SessionView
+    qc.setQueryData(queryKeys.session, session)
+    expect(recoveryOffered(session)).toBe(false)
+    expect(recoveryOffered({ ...session, sleeves: sleeves.slice(0, 1) })).toBe(true)
+    const { html } = body(accountSecurity(status(0), false), { step: 'recovery-file', qc })
     expect(html).toContain('data-testid="security-file-off"')
     for (const id of ['security-set-up-file', 'security-use-safe']) expect(html).not.toContain(id)
   })
-  test('L3: everything set, no action at all', () => {
+  test('L3: the four steps, the seal, no action but the tick', () => {
     const { html, text } = body(accountSecurity(status(2), true))
     expect(text).toContain(securityCopy.levels[3])
-    expect(html).toContain('aria-valuenow="4"')
+    expect(done(html)).toHaveLength(4)
+    expect(html).toMatch(/class="ink-seal" data-on="true"/)
     for (const id of ['security-add-passkey', 'security-add-wallet', 'security-set-up-file', 'security-use-safe', 'security-file-off', 'security-cancel']) expect(html).not.toContain(id)
-    expect(html.match(/data-done="true"/g)?.length).toBe(4)
     // The tick stays, checked, so the owner can take it back.
     expect(html).toMatch(/data-testid="security-backup-tick" checked=""/)
+    expect(body(accountSecurity(status(2), false)).html).not.toMatch(/class="ink-seal" data-on/)
   })
-  test('a recovery that waits: its row and the cancel', () => {
+  test('a recovery that waits: only it, with the cancel; no seal on an account under a recovery', () => {
     const { html, text } = body(accountSecurity(status('waiting'), true))
     expect(html).toContain('data-testid="security-item-recovery-waiting"')
     expect(html).toContain('data-testid="security-cancel"')
     expect(text).toContain(securityCopy.cancelRecovery)
+    expect(html).not.toContain('data-testid="security-item-passkey-backup"')
+    expect(html).not.toMatch(/class="ink-seal" data-on/)
+  })
+  test('held by others after a recovery (spec 018 RC-38): says to contact support, and offers nothing else', () => {
+    const { html, text } = body(accountSecurity({ ...status('waiting'), heldByOthers: true } as GuardianStatusJson, true))
+    expect(text).toContain(securityCopy.why['held-by-others'])
+    expect(html).toContain('href="/help"')
+    for (const id of ['security-cancel', 'security-add-passkey', 'security-backup-tick']) expect(html).not.toContain(id)
   })
   test('otto/mamoru#593: no injected wallet but a WalletConnect id: "Add a wallet" is offered, no "no browser wallet" line', () => {
-    const { html, text } = providers(<SecurityPanelBody sec={known(accountSecurity(status(0), false))} accountKey={FIXTURE_ACCOUNT_KEY} address={SAFE} act wallets={[]} walletConnect={'5a7e'.padEnd(32, '0')} onChanged={() => {}} />)
+    const { html, text } = body(accountSecurity(status(0), false), { walletConnect: '5a7e'.padEnd(32, '0') })
     expect(html).toContain('data-testid="security-add-wallet"')
-    expect(html).not.toContain(`title="${securityCopy.noWallet}"`)
     expect(text).not.toContain(securityCopy.noWallet)
-    // Without one, as before: off, and the line says why.
-    expect(body(accountSecurity(status(0), false)).text).toContain(securityCopy.noWallet)
+    // Without one there is nothing to press, and the line says why; the passkey is the way.
+    const none = body(accountSecurity(status(0), false))
+    expect(none.html).not.toContain('data-testid="security-add-wallet"')
+    expect(none.text).toContain(securityCopy.noWallet)
   })
   test('an /ops view: every action off', () => {
-    const { html } = body(accountSecurity(status(0), false), false)
+    const { html } = body(accountSecurity(status(0), false), { act: false, walletConnect: '5a7e'.padEnd(32, '0') })
     expect(html).toMatch(/disabled=""[^>]*data-testid="security-add-wallet"/)
     expect(html).toMatch(/disabled=""[^>]*data-testid="security-add-passkey"/)
-    expect(html).toMatch(/disabled=""[^>]*data-testid="security-backup-tick"/)
     expect(html).not.toContain('security-no-credential')
+    expect(body(accountSecurity(status(0), false), { act: false, step: 'passkey-backup' }).html).toMatch(/disabled=""[^>]*data-testid="security-backup-tick"/)
   })
   test('round 2: a second passkey on the Safe that Mamoru cannot approve with yet: shown as added, not counted, not offered again', () => {
     const st = { ...status(1), unusableOwners: [WALLET.toLowerCase()] }
-    const { html, text } = body(accountSecurity(st, false))
+    const { html, text } = body(accountSecurity(st, false), { walletConnect: '5a7e'.padEnd(32, '0') })
     expect(html).toContain('data-level="0"')
     expect(html).toContain('data-testid="security-passkey-pending"')
     expect(text).toContain(securityCopy.passkeyPendingState)
@@ -181,8 +229,8 @@ describe('the panel', () => {
     expect(html).toContain('data-testid="security-add-wallet"')
   })
   test('a Safe that needs 2 signatures is never offered an add (it would lower the threshold to 1)', () => {
-    const s2 = { ...status(1), threshold: '2', methods: { signing: 2, recovery: 0, ok: false } }
-    const { html, text } = body(accountSecurity(s2, false))
+    const s2 = { ...status(0), threshold: '2', methods: { signing: 2, recovery: 0, ok: false } }
+    const { html, text } = body(accountSecurity(s2, false), { step: 'second-signer' })
     expect(html).toContain('data-testid="security-threshold-off"')
     expect(text).toContain(securityCopy.thresholdOff)
     expect(html).not.toContain('security-add-wallet')
@@ -471,7 +519,7 @@ describe('#592: the backup tick is about the passkey the panel showed', () => {
     const panel = (session: SessionView) => {
       const qc = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
       qc.setQueryData(queryKeys.session, session)
-      return providers(<SecurityPanelBody sec={known(accountSecurity(status(0), false))} accountKey={FIXTURE_ACCOUNT_KEY} address={SAFE} act={true} wallets={[]} onChanged={() => {}} />, qc).html
+      return providers(<SecurityPanelBody sec={known(accountSecurity(status(0), false))} accountKey={FIXTURE_ACCOUNT_KEY} address={SAFE} act={true} wallets={[]} step="passkey-backup" onChanged={() => {}} />, qc).html
     }
     const off = /<input[^>]*disabled=""[^>]*data-testid="security-backup-tick"/
     expect(panel({ ...fixtureSession })).toMatch(off)

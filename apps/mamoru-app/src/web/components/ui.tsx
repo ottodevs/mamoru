@@ -97,7 +97,7 @@ export function BasescanLink({ tx }: { tx: string }) {
  * nothing by accident; Tab reaches the close button and the actions from there.
  */
 /** `plain` hides the visible title (it still names the dialog): the content brings its own eyebrow, as the signature cards do. */
-export function Modal({ open, onClose, title, plain = false, children }: { open: boolean; onClose: () => void; title: string; plain?: boolean; children: ReactNode }) {
+export function Modal({ open, onClose, title, plain = false, sheet = false, children }: { open: boolean; onClose: () => void; title: string; plain?: boolean; /** otto/mamoru#616: an ink sheet: its own head (title, close) and its own scroll; the element with `data-title` takes the focus. */ sheet?: boolean; children: ReactNode }) {
   const ref = useRef<HTMLDialogElement>(null)
   const titleRef = useRef<HTMLHeadingElement>(null)
   const titleId = useId()
@@ -108,21 +108,23 @@ export function Modal({ open, onClose, title, plain = false, children }: { open:
     if (!d) return
     if (open && !d.open) {
       d.showModal?.()
-      titleRef.current?.focus({ preventScroll: true })
+      ;(titleRef.current ?? d.querySelector<HTMLElement>('[data-title]'))?.focus({ preventScroll: true })
     }
     if (!open && d.open) d.close()
   }, [open])
   return (
     <dialog
       ref={ref}
-      className={`xfer ${plain ? 'xfer-card' : ''}`}
-      aria-labelledby={titleId}
+      className={`xfer ${sheet ? 'ink-dialog' : plain ? 'xfer-card' : ''}`}
+      {...(sheet ? { 'aria-label': title } : { 'aria-labelledby': titleId })}
       onClose={onClose}
       onClick={(e) => {
         if (e.target === ref.current) onClose()
       }}
     >
-      {open ? (
+      {open && sheet ? (
+        children
+      ) : open ? (
         <div className={`relative ${plain ? 'px-[1.6rem] pt-7 pb-[1.6rem]' : 'px-[1.35rem] pt-5 pb-[1.4rem]'}`}>
           <header className={`flex items-start justify-between gap-4 ${plain ? 'absolute top-3 right-3 z-10' : 'mb-4'}`}>
             <h2 id={titleId} ref={titleRef} tabIndex={-1} className={`title heavy xfer-title ${plain ? 'sr-only' : ''}`}>

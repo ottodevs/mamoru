@@ -1,0 +1,22 @@
+// otto/mamoru#616: one notice above the page at a time (the band under the nav). This is the order, in one place.
+import type { AccountSecurity } from '@mamoru/account/security'
+
+/** What holds the band. `signature`: the engine waits for the owner; `backup`: only the passkey backup is left to tick. */
+export type HomeNotice = 'recovery' | 'signature' | 'security' | 'strategies' | 'backup'
+
+/**
+ * A recovery someone started comes first: it has a date and the owner can still cancel it. Then a signature, without which the
+ * engine does nothing. Then the account's security, and only once that is settled the choice of a strategy.
+ *
+ * Security is settled at level 2 (a second signer and a recovery method), or with a second signer where the recovery cannot
+ * be set up yet: a notice nobody can act on would keep the strategy out for good. Never while the owners were not read.
+ */
+export function homeNotice(o: { sec: AccountSecurity | undefined; recovery: boolean; signature: boolean; strategies: boolean; /** The account can add a recovery method now. */ recoveryOffered: boolean }): HomeNotice | null {
+  if (o.recovery) return 'recovery'
+  if (o.signature) return 'signature'
+  const { sec } = o
+  if (!sec?.known) return null
+  if (sec.level === 0 || (sec.level === 1 && (!sec.secondSigner || o.recoveryOffered))) return 'security'
+  if (o.strategies) return 'strategies'
+  return sec.passkeyBackup ? null : 'backup'
+}

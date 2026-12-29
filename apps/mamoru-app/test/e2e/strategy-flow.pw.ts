@@ -378,10 +378,21 @@ test('on 70 / 30: no notice, its name on Positions, and it is not a change to ch
   await expect(page.getByTestId('strategies-terms')).toHaveCount(0)
 })
 
-test('S-13: with one way back in there is no notice, and the security one shows', async ({ page }) => {
-  await open(page, 'offered&security=l0')
-  await expect(page.getByTestId('security-note')).toBeVisible()
-  await expect(notice(page)).toHaveCount(0)
+test('S-13: one notice at a time (#616): the strategy shows once the security is settled', async ({ page }) => {
+  const bands = page.locator('.sign-band')
+  for (const missing of ['l0', 'l1&offer']) {
+    await open(page, `offered&security=${missing}`)
+    await expect(page.getByTestId('security-note')).toBeVisible()
+    await expect(notice(page)).toHaveCount(0)
+    await expect(bands).toHaveCount(1)
+  }
+  // A second signer where no recovery can be added yet: nothing is left to do about it.
+  for (const settled of ['l1', 'l2&offer']) {
+    await open(page, `offered&security=${settled}`)
+    await expect(notice(page)).toBeVisible()
+    await expect(page.getByTestId('security-note')).toHaveCount(0)
+    await expect(bands).toHaveCount(1)
+  }
 })
 
 test('S-11: with the flag off there is nothing of it', async ({ page }) => {

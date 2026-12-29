@@ -2463,6 +2463,14 @@ a.wc-link:hover {
   color: var(--color-ink);
 }
 
+/* otto/mamoru#616: the beta build's mark, a thin diagonal over the corner. It takes no room, no tap, and crosses only the
+   page's margin: the header's own padding starts after it. */
+.beta-mark { --d: 16px; position: fixed; z-index: 60; top: env(safe-area-inset-top, 0px); right: 0; width: calc(var(--d) * 2 + 14px); height: calc(var(--d) * 2 + 14px); margin: 0; overflow: hidden; pointer-events: none; }
+.beta-mark > [aria-hidden] { position: absolute; top: var(--d); right: calc(var(--d) - 100px); width: 200px; height: 13px; margin-top: -6.5px; transform: rotate(45deg); background: #efe3c4; border-block: 1px solid var(--color-ink); box-sizing: border-box; color: var(--color-ink); font-family: var(--font-mono); font-size: 8px; line-height: 11px; letter-spacing: .16em; text-indent: .16em; text-align: center; text-transform: uppercase; }
+@media (min-width: 1200px) {
+  .beta-mark { --d: 36px; }
+  .beta-mark > [aria-hidden] { height: 17px; margin-top: -8.5px; font-size: 10px; line-height: 15px; }
+}
 /* Recovery kit band (#473): full width at the very top of Portfolio, washed green, until the kit is saved. */
 .kit-band {
   display: flex;

@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { getAddress } from 'viem'
 import type { GuardianStatusJson } from '../guardian/index.ts'
-import { accountSecurity, removalVerdict, securityNotice, signersOf } from './index.ts'
+import { accountSecurity, levelWith, removalVerdict, securityNotice, signersOf } from './index.ts'
 
 // otto/mamoru#493: the account's security level, from the guardian status read from chain and the kit flag only.
 const SIGNER = '0x94a4f6affbd8975951142c3999aeab7ecee555c2'
@@ -116,6 +116,26 @@ describe('account security level', () => {
       { id: 'recovery-file', done: false },
       { id: 'passkey-backup', done: true },
     ])
+  })
+})
+
+describe('#616: the level with one step more', () => {
+  const at = (s: Parameters<typeof accountSecurity>[0], backup: boolean, id: Parameters<typeof levelWith>[1]) => {
+    const r = accountSecurity(s, backup)
+    if (!r.known) throw new Error('unknown')
+    return [r.level, levelWith(r, id)]
+  }
+  test('follows the rule whatever the order, and never goes down', () => {
+    expect(at(status(), false, 'second-signer')).toEqual([0, 1])
+    expect(at(status(), false, 'recovery-file')).toEqual([0, 1])
+    expect(at(status(), false, 'passkey-backup')).toEqual([0, 0])
+    expect(at(status({ owners: [WALLET, SIGNER] }), false, 'recovery-file')).toEqual([1, 2])
+    expect(at(status({ owners: [WALLET, SIGNER] }), true, 'recovery-file')).toEqual([1, 3])
+    expect(at(status({ owners: [WALLET, SIGNER], guardians: [FILE] }), false, 'passkey-backup')).toEqual([2, 3])
+    expect(at(status({ owners: [WALLET, SIGNER], guardians: [FILE] }), true, 'passkey')).toEqual([3, 3])
+  })
+  test('an account held by others, or under a recovery, is at risk whatever is added', () => {
+    expect(at({ ...status({ owners: [WALLET, SIGNER] }), heldByOthers: true } as never, false, 'recovery-file')).toEqual([0, 0])
   })
 })
 
