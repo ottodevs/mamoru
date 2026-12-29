@@ -241,15 +241,16 @@ describe('a recovery on the 14-day module', () => {
   })
 
   test('two that wait: each is cancelled by its module, and the answer to the first still shows the second', async () => {
-    const w = world({ on: [RECOVERY_MODULE, LONG], held: { [RECOVERY_MODULE]: waiting, [LONG]: waiting } })
+    const later = { ...waiting, request: { ...waiting.request, executeAfter: waiting.request.executeAfter + 9n } }
+    const w = world({ on: [RECOVERY_MODULE, LONG], held: { [RECOVERY_MODULE]: waiting, [LONG]: later } })
     const s = await w.guardian.status(account)
     expect((s as { requests?: { module: string }[] }).requests?.map((q) => q.module)).toEqual([RECOVERY_MODULE.toLowerCase(), LONG.toLowerCase()])
     const c = await w.guardian.prepareCancel(account, { module: LONG.toLowerCase() })
     expect([c.module, c.tx.to]).toEqual([LONG, LONG])
     const done = await w.guardian.submit(account, 'cancel', approve(live, c))
-    expect(done.status).toMatchObject({ request: { module: RECOVERY_MODULE.toLowerCase() } })
+    expect(done.status).toMatchObject({ request: { module: RECOVERY_MODULE.toLowerCase(), executeAfter: waiting.request.executeAfter.toString() } })
     expect(done.status).not.toHaveProperty('requests')
-    expect(done.cancelled).toEqual({ module: LONG.toLowerCase(), executeAfter: waiting.request.executeAfter.toString() })
+    expect(done.cancelled).toEqual({ module: LONG.toLowerCase(), executeAfter: later.request.executeAfter.toString() })
     expect(await code(w.guardian.prepareCancel(account, { module: LONG }))).toBe('NO_RECOVERY_PENDING')
     expect(await code(w.guardian.prepareCancel(account, { module: SAFE7579 }))).toBe('BAD_REQUEST')
   })
@@ -358,6 +359,8 @@ describe('what the owner is told of a send (#615)', () => {
         expect(e).toMatchObject({ status: 503, code: 'GUARDIAN_UNKNOWN', txHash: hash })
         expect(e.message).toContain(hash)
         expect(e.message).not.toContain('nothing changed')
+        // An undone one is confirmed to be: what is not known is the account.
+        expect([e.message.includes('did not go through'), e.message.includes('not confirmed yet')]).toEqual([send === 'reverted', send !== 'reverted'])
       }
       // The receipt shows that the Safe ran this hash: done, whatever can be read after it.
       const ran: ReturnType<typeof world> = world({ on, held, landing: () => ran.set({ unread: [LONG] }) })
@@ -373,10 +376,16 @@ describe('what the owner is told of a send (#615)', () => {
       // Never signed, or its own receipt says that it did nothing: nothing changed.
       for (const send of ['refused', 'reverted'] as const) {
         const w = world({ on, held, send })
-        expect(await refused(w.guardian.submit(account, action, approve(live, await prepare(w))))).toMatchObject({ status: 502, code: 'GUARDIAN_SEND_FAILED' })
+        const e = await refused(w.guardian.submit(account, action, approve(live, await prepare(w))))
+        expect(e).toMatchObject({ status: 502, code: 'GUARDIAN_SEND_FAILED' })
+        expect(e.message).toContain(action === 'cancel' ? 'the recovery still waits' : 'nothing changed')
       }
+      // Never sent, and the account not read since: nothing is said of what is on it.
       const unsent: ReturnType<typeof world> = world({ on, held, send: 'refused', landing: () => unsent.set({ unread: [LONG] }) })
-      expect(await refused(unsent.guardian.submit(account, action, approve(live, await prepare(unsent))))).toMatchObject({ status: 502, code: 'GUARDIAN_SEND_FAILED' })
+      const e = await refused(unsent.guardian.submit(account, action, approve(live, await prepare(unsent))))
+      expect(e).toMatchObject({ status: 502, code: 'GUARDIAN_SEND_FAILED' })
+      expect(e.message).toContain('was not sent, and your account could not be read')
+      expect(e.message).not.toMatch(/still waits|nothing changed/)
     }
   })
 

@@ -311,6 +311,14 @@ export function unknownModules(r: Pick<Extract<GuardianRead, { kind: 'safe' }>, 
  * never "no recovery" for a module nobody could ask, and never hidden, one that was seen.
  */
 export async function readGuardian(client: GuardianClient, safe: Address, registry: Registry = baseRegistry, at?: Address): Promise<GuardianRead> {
+  try {
+    return await readModules(client, safe, registry, at)
+  } catch (e) {
+    return { kind: 'unread', error: e instanceof Error ? e.message.split('\n')[0]! : String(e) }
+  }
+}
+
+async function readModules(client: GuardianClient, safe: Address, registry: Registry, at?: Address): Promise<GuardianRead> {
   const s = await readSafe(client as OwnerClient, safe)
   if (s.kind !== 'safe') return s
   const all = at ? [getAddress(at)] : recoveryModules(registry).map((m) => m.address)

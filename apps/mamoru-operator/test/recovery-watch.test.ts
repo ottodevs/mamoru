@@ -357,13 +357,13 @@ describe('Operator.tickRecoveryWatch (#512)', () => {
     expect(w.op.recoveriesView().passAt).toBe(new Date(T0).toISOString())
   })
 
-  test('otto/mamoru#615: a save that fails does not cost the alert of a module Mamoru does not know, nor the request beside it', async () => {
+  test('otto/mamoru#615: a save that fails costs neither the alert of a recovery nor that of a module Mamoru does not know, and the request is served', async () => {
     const w = world({ request: { executeAfter: DUE, newOwners: [NEW] }, list: [OTHER, RECOVERY_MODULE] })
     ;(w.op as unknown as { store: { save: () => void } }).store.save = () => {
       throw new Error('disk full')
     }
     const told = (await logged(() => w.op.tickRecoveryWatch(() => T0))).filter((l) => l.startsWith('[alert]'))
-    expect(told).toEqual([expect.stringContaining('modules Mamoru does not know')])
+    expect(told).toEqual([expect.stringContaining('recovery request on'), expect.stringContaining('modules Mamoru does not know')])
     expect(w.op.recoveriesView().requests).toEqual([expect.objectContaining({ status: 'pending' })])
   })
 

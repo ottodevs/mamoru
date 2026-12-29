@@ -261,7 +261,7 @@ describe('boot on chain 143', () => {
       expect(methods.slice(before).filter((m) => m === 'eth_sendRawTransaction' || m === 'eth_estimateGas')).toEqual([])
       // The code of the recovery modules is read at every start (otto/mamoru#615), and no other.
       const modules = monadRegistry.recoveryModules.map((m) => m.address.toLowerCase())
-      expect(codeAsked.slice(codeBefore).filter((a) => !modules.includes(a))).toEqual([])
+      expect([...new Set(codeAsked.slice(codeBefore))].sort()).toEqual([...modules].sort())
     } finally {
       op.stop()
     }

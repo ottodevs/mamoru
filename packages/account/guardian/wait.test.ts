@@ -224,6 +224,11 @@ describe('what an account has on is what is read', () => {
     expect(guardianStatusJson(8453, SAFE, on(LONG, [FILE]))).not.toHaveProperty('modulesNotRead')
   })
 
+  test('it never throws: a module that is no address, or a network with none, is not read', async () => {
+    expect(await readGuardian(client([]), SAFE, baseRegistry, '0x12' as Address)).toMatchObject({ kind: 'unread' })
+    expect(await readGuardian(client([]), SAFE, { ...baseRegistry, recoveryModules: [] })).toMatchObject({ kind: 'unread' })
+  })
+
   test('a read of one module rests on the Safe and on that one: another that does not answer, in any of its calls, changes nothing', async () => {
     for (const [mine, other] of [[LONG, RECOVERY_MODULE], [RECOVERY_MODULE, LONG]] as const) {
       const node = client([LONG, RECOVERY_MODULE], { [mine]: { executeAfter: 9n }, [other]: 'fails' }, undefined, other)

@@ -3627,7 +3627,7 @@ export class Operator {
         if (!changed) continue
         if (next.length) acc.recoveryWatch = next
         else delete acc.recoveryWatch
-        this.store.save()
+        // Told before it is kept: a save that fails never costs the alert of a request.
         for (const ev of events) {
           const e = ev.entry
           const when = (s: string) => new Date(Number(s) * 1000).toISOString()
@@ -3635,6 +3635,7 @@ export class Operator {
           if (ev.kind === 'started') logErr('[alert]', `recovery request ${on}${e.ours ? ' (relayed by Mamoru)' : ' (NOT relayed by Mamoru)'}: new owners ${e.newOwners.join(',')} after ${when(e.executeAfter)}; the live passkey can cancel until then`)
           else logErr('[alert]', `recovery request ${on} (due ${when(e.executeAfter)}) ${ev.kind}`)
         }
+        this.store.save()
       } catch (e) {
         complete = false
         logErr(`[recovery-watch] ${tag}:`, e)

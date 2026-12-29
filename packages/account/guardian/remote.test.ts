@@ -188,14 +188,14 @@ describe('another module for new set-ups (#615)', () => {
     const later = (r: Registry): Registry => ({ ...r, recoveryModules: [...r.recoveryModules.filter((m) => m.address === RECOVERY_MODULE).map(({ setUp: _, ...m }) => m), { ...long, setUp: true }] })
     const home = (x: Registry) => counterfactualAddress(accountSetup([SIGNER], 7n, w, x, [], FILE), x)
     const v4 = (x: Registry) => v4Remote({ home: '0x0000000000000000000000000000000000A11CE0', owners: ownerStateOf([SIGNER], w, x), domain: V4_DOMAIN_BY_CHAIN[143]!, homeDomain: V4_DOMAIN_BY_CHAIN[8453]!, sessionKey: '0x00000000000000000000000000000000005e55e5', capUsd: 1_000_000_000n, deployment: oneAuthV4Deployment(reg)!, registry: x }).address
-    // It takes the registry of its policy's chain itself: the mark is moved in that one, and put back.
+    // It takes the registry of its policy's chain itself, which is `reg`: `x` is put in that one, and taken out again.
     const designC = (x: Registry) => {
-      const was = reg.recoveryModules
-      reg.recoveryModules = x.recoveryModules
+      const was = { ...reg }
+      Object.assign(reg, x)
       try {
         return remoteSafe({ ...fixtureInput(), guardian: FILE }).address
       } finally {
-        reg.recoveryModules = was
+        Object.assign(reg, was)
       }
     }
     for (const [r, address] of [[baseRegistry, home], [reg, home], [reg, v4], [reg, designC]] as const) {
@@ -205,5 +205,8 @@ describe('another module for new set-ups (#615)', () => {
     // It is in there: without the guardian the address is another one.
     expect(counterfactualAddress(accountSetup([SIGNER], 7n, w, baseRegistry), baseRegistry)).not.toBe(home(baseRegistry))
     expect(remoteSafe(fixtureInput()).address).not.toBe(designC(reg))
+    // And the design-C one is derived from what is put in `reg`: another factory there moves it.
+    const factory = { ...reg, entries: reg.entries.map((e) => (e.name === 'SafeProxyFactory_141' ? { ...e, address: OTHER } : e)) }
+    expect(designC(factory)).not.toBe(designC(reg))
   })
 })

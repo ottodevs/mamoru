@@ -386,11 +386,16 @@ export class GuardianRelay {
     // request there: a new one may have started right after it, which is the next to cancel, and the status below shows it.
     const ran = !!sent && executed(sent.receipt, account.safe, held.safeTxHash)
     if (!(r ? has(r) || (action === 'cancel' && ran) : ran)) {
-      // Nothing was signed, or its receipt says that it was undone and the Safe still is as before: nothing changed.
-      if (!hash || (r && sent?.receipt.status === 'reverted')) refuse(502, 'GUARDIAN_SEND_FAILED', action === 'setup' ? 'setting up your recovery file did not go through; nothing changed, try again' : action === 'remove' ? 'removing your recovery file did not go through; nothing changed, try again' : 'the cancel did not go through; the recovery still waits, try again now')
-      // Anything else is not known, and never "nothing changed": undone, with a Safe that was not read, too. 503 as the other
-      // changes of signers that are not confirmed yet.
-      refuse(503, 'GUARDIAN_UNKNOWN', `${action === 'cancel' ? 'the cancel' : 'this change'} was sent (${hash}) and is not confirmed yet: look at your account again in a minute before you try once more`, hash)
+      const undone = sent?.receipt.status === 'reverted'
+      const what = action === 'cancel' ? 'the cancel' : 'this change'
+      // Nothing was signed, or its receipt says that it was undone, and the Safe is as before: nothing changed.
+      if (r && (!hash || undone)) refuse(502, 'GUARDIAN_SEND_FAILED', action === 'setup' ? 'setting up your recovery file did not go through; nothing changed, try again' : action === 'remove' ? 'removing your recovery file did not go through; nothing changed, try again' : 'the cancel did not go through; the recovery still waits, try again now')
+      // With the Safe not read, only what became of the send is said, and nothing of the account: somebody else may have changed it.
+      const look = 'your account could not be read just now: look at it again before you try once more'
+      if (!hash) refuse(502, 'GUARDIAN_SEND_FAILED', `${what} was not sent, and ${look}`)
+      if (!r && undone) refuse(503, 'GUARDIAN_UNKNOWN', `${what} was sent (${hash}) and did not go through, and ${look}`, hash)
+      // Anything else is not known, and never "nothing changed". 503 as the other changes of signers that are not confirmed yet.
+      refuse(503, 'GUARDIAN_UNKNOWN', `${what} was sent (${hash}) and is not confirmed yet: look at your account again in a minute before you try once more`, hash)
     }
     if (sent && !ran) console.error(`[guardian] ${account.accountKey.slice(0, 8)} ${action} state on chain but no ExecutionSuccess for ${held.safeTxHash} in ${sent.hash}`)
     // The one it stopped is the one that was there right before it was sent.
