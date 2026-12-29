@@ -2,7 +2,7 @@
 
 Ticket: otto/mamoru#617. Related: #552 (volatile exposure, live and never activated), #618 (policy v9 for `70 / 30`),
 #598 and spec 017 (one approval on every chain), spec 018 (which passkeys can approve), spec 014 (Monad money home).
-Status: r7, 29 Dec 2026. r7 only adds the proposal for new accounts (ST-18 to ST-23, T8), not approved. r5 changed only the screens (ST-10 to ST-13) and split T5, after the owner approved the design. r6
+Status: r7, 29 Dec 2026. r7 only adds the proposal for new accounts (ST-18 to ST-24, T8), not approved. r5 changed only the screens (ST-10 to ST-13) and split T5, after the owner approved the design. r6
 adds the owner's rule of 27 Dec, two ways back in before any choice (ST-17), and what building T1 to T3 settled (ST-04,
 ST-05, ST-08). Waits for the three owner decisions at the end.
 
@@ -146,33 +146,29 @@ owner picks another.
 
 ### New accounts (proposed 29 Dec 2026, otto/mamoru#638, waits for the owner)
 
-Today a new account signs the default policy, which has pools, and is offered a strategy only once it runs. Its owner
-approves three times: the browser makes the passkey, the new passkey signs a challenge (otto/mamoru#462), and it signs the
-transaction that lets Mamoru work. With `second_method_required` there is a second way in between the second and the third.
+Today a new account signs v8 (while `base_v8` is on for it), which has pools, and is offered a strategy only once it runs. Its owner approves three times:
+the browser makes the passkey, the new passkey signs a challenge (otto/mamoru#462), and it signs the transaction that lets
+Mamoru work (the activation). With `second_method_required` there is a second way in between the second and the third.
 
-- **ST-18** With `strategies` on for the environment, a new account picks its strategy while it is created and never enters
-  the pools. Without the flag nothing changes. The flag works by account today; for an account that does not exist yet it is
-  read by environment, as `second_method_required` is.
-- **ST-19** Whatever it picks, it signs v9, not the default policy. No session of v9 can mint (HB-02), so what keeps the
-  account out of the pools is what its owner signed and not a setting. Changing between the two strategies later takes one
-  assertion and no transaction. The price: an owner on `100% vault` also signs the right to swap USDC and cbBTC inside the
-  limits of v9. The approval says so. HB-03 of spec 020, which allows v9 only from v7 or v8 and never at a Start, changes with it.
-- **ST-20** The number of approvals stays at three, plus the ones of the second way in. The choice is on the first screen, and
-  the challenge that the new passkey signs carries it: that assertion is the proof of ST-03. The strategy is
-  inside the challenge the Worker issues, as in a choice of an account that runs; it is never taken from the body, and the row is
-  written in the same step that creates the account.
-- **ST-21** ST-17 holds from the start. `strategies` on for new accounts needs `second_method_required` on in the same
-  environment, and /ops refuses one without the other. The row exists only once the account does, and that is after the
-  second way in is proved.
-- **ST-22** A sign-up left half way has no account, no address and no row. One that comes back finds its choice, and can
-  change it before the last approval: it goes back to the first screen and its passkey signs a new challenge.
-- **ST-23** An account that ends with no row (the write failed, or it was created with the flag off and has not run yet) keeps
-  its deposit in USDC, buys nothing and shows the notice of ST-10. It needs nothing new in the engine: v9 with no row it
-  knows is the unknown of ST-06.
-
-Two orders were compared. **Choice first** (above) adds no approval. **Choice after the second way in** is the order the
-owner named, passkey, second way in, strategy, address; there the choice needs an approval of its own, four in all, because
-the hash of the last transaction is the same for both strategies and proves neither.
+- **ST-18** The order is passkey, second way in, strategy, activation, deposit address. The strategy is picked just before the
+  activation, on the choice and the review of ST-11, with nothing picked beforehand and no `Keep my pools`: there are none.
+- **ST-19** At sign-up the activation is the choice, because each strategy has its own: v8 for `100% vault`, v9 for `70 / 30`.
+  What the owner signs names the policy and the policy names the strategy, so the signed transaction is the proof of ST-03
+  and there is no approval more than today. The Worker takes the strategy from the policy that was signed, never from the body.
+- **ST-20** The row is written before the activation is sent to the operator. If it cannot be written, nothing is sent and the
+  screen offers to try again: an account never runs v8 from a sign-up without its `vault` row. From there on `vault` is kept as for any
+  other account (ST-05 to ST-07).
+- **ST-21** ST-17 holds: the account exists only once its second way in is proved, and the route of the activation reads it
+  again, as the route of a choice does. New accounts get this with `strategies` on for their environment, which /ops accepts
+  only while `second_method_required` is on there; that one can be on alone. Turned off in the middle of a sign-up, the
+  sign-up ends as it began.
+- **ST-22** Left before the activation, the account exists, runs nothing and shows no address. Its owner signs in and finds
+  the choice again. USDC sent to it all the same stays as USDC. Another choice before the activation replaces the one on
+  screen; the transaction of the one before is refused as expired (ST-03).
+- **ST-23** The review has nothing to move, so it shows no cost and does not wait for one. It says that Mamoru pays the
+  activation, and for `70 / 30` that 30 % of each deposit buys bitcoin and pays the fee of that pool.
+- **ST-24** HB-03 of spec 020 gets one case more: v9 is also the first policy of a new account that picks `70 / 30`. A Start after a
+  Stop still never picks it: `100% vault` is back on v8, and `70 / 30` buys nothing until its policy is signed again (ST-14, HB-16).
 
 ### Prompts
 
@@ -182,7 +178,7 @@ the hash of the last transaction is the same for both strategies and proves neit
 | Choose `70 / 30`, first time | 1 passkey signature | yes, the policy of #618 |
 | Change between the two on that policy | 1 passkey assertion | no |
 | `Keep my pools`, leave the stage | 0 | no |
-| New account, with ST-18 | 3, as today, and the ones of the second way in | the policy, as today |
+| New account, with ST-18 | 3, as today, and the ones of the second way in | the activation, as today |
 
 ## Scenarios
 
@@ -214,14 +210,17 @@ the hash of the last transaction is the same for both strategies and proves neit
   route refuses its choice. It adds a second passkey, or turns recovery on: the strategy notice appears and the choice is
   accepted. A recovery that waits, and a guardian read that fails, refuse it again; the strategy it runs does not change.
 
-- **S-14** (ST-18, ST-19) A new account that picks `100% vault` and one that picks `70 / 30`: neither ever holds a position of a
-  pool, with every setting of S-02 tried on them, and the first ends with all its USDC in the vault.
-- **S-15** (ST-20) A challenge issued for one strategy and sent with the other, one used twice and a body that names a strategy
-  its challenge does not have: refused, with no account and no row.
-- **S-16** (ST-21) `strategies` on for an environment without `second_method_required`: /ops refuses it, and a sign-up there
-  goes on as today.
-- **S-17** (ST-22, ST-23) A sign-up left after the passkey, one that comes back and changes its choice, and one whose row
-  could not be written: no address, the last choice, and a deposit that stays as USDC with the notice.
+- **S-14** (ST-18, ST-19) A new account picks `100% vault`: with every setting of S-02 and S-03 tried on it, it never holds a pool
+  position and ends with all its USDC in the vault. Another picks `70 / 30`: it never holds one either, and 30 % of its first
+  deposit is cbBTC.
+- **S-15** (ST-19, ST-20) An activation of v8 sent with `70 / 30` in the body gives `vault`. One whose row cannot be written is not
+  sent, and the same one tried again is sent once.
+- **S-16** (ST-21) /ops refuses `strategies` for new accounts where `second_method_required` is off, and accepts the other way
+  round. An activation of an account whose second way in cannot be read is refused.
+- **S-17** (ST-22) A sign-up left before the activation: no address, nothing runs, USDC sent to it stays, and signing in again
+  shows the choice. With the choice changed in another tab, the first transaction is refused.
+- **S-18** (ST-24) Each of the two accounts of S-14 is stopped and started again: the first is on `vault`, the second buys nothing
+  until it signs again, and neither enters a pool.
 
 S-01 to S-04 and S-10 run on a fork with the same `decide` as production. S-08, S-12 and the
 `70 / 30` cases of S-05 wait for #618.
@@ -256,8 +255,8 @@ One PR each, in this order; T5a can land at any time before T5b. None deploys, a
 7. **T7, `70 / 30`** (ST-02, ST-03, ST-09), after #618, with the signed policy transaction in the review.
    Accepts S-08, S-12 and the `70 / 30` cases of S-05.
 
-8. **T8, new accounts** (ST-18 to ST-23), after the owner's answer to point 3 below. Before any code, on a fork: an account whose
-   first policy is v9, with no v7 or v8 before it (HB-03 allows it only from those today). Accepts S-14 to S-17.
+8. **T8, new accounts** (ST-18 to ST-24), after the owner's answer to point 3 below and the case of HB-03 in spec 020. Before any
+   screen, on a fork: an account whose first policy is v9. Accepts S-14 to S-18.
 
 ## Owner decisions still open
 
@@ -267,5 +266,5 @@ One PR each, in this order; T5a can land at any time before T5b. None deploys, a
    budget was spent, and the cbBTC waited idle until it refilled (otto/mamoru#432).
 2. **When the notice opens to everybody.** Recommended: when both strategies work, so nobody is asked twice. T1 to T6 can
    run on the team's accounts before that.
-3. **New accounts.** Recommended: they choose between the two on the first screen, before the passkey, sign v9 and never see
-   the pools (ST-18 to ST-23). To decide: that order, or the choice after the second way in with one approval more.
+3. **New accounts.** Recommended: ST-18 to ST-24. They choose between the two after their second way in and before their address,
+   with no approval more than today, and never see the pools.
