@@ -118,6 +118,15 @@ describe('the purchase of an account with dead ops', () => {
     expect(await w.settle()).toBe(0)
     expect(sent).toMatchObject(untouched)
     expect(sent.outcome).toBeUndefined()
+    // Nor is it unknown when no provider serves the count from before the search.
+    const c = w.op.client as { readContract: (q: { functionName: string; blockNumber?: bigint }) => Promise<unknown> }
+    const read = c.readContract
+    c.readContract = async (q) => { if (q.functionName === 'getNonce' && q.blockNumber === 0n) throw new Error('missing trie node'); return read(q) }
+    delete sent.stranded
+    expect(await w.settle()).toBe(0)
+    expect(sent.stranded).toMatchObject({ from: '1', to: '903' })
+    expect(sent.outcome).toBeUndefined()
+    c.readContract = read
     // Prepared after it: not searched before that block is final, even where the counts could not agree yet.
     Object.assign(sent, { prepareBlock: '950' })
     w.receipt('0xc9', 930, w.chain.engine++)
@@ -778,18 +787,23 @@ describe('an outcome is what two passes and two providers say, whole', () => {
       for (let k = 0; k < 4; k++) await w.settle()
     })
     expect(lines).toHaveLength(1)
-    expect(lines[0]).toContain('it waits for two providers to serve how many ops the account had before block 1, and the same number: kept, asked again')
+    expect(lines[0]).toContain('it waits for two providers to serve how many ops the account had before block 1, and the same number: missing trie node: kept, asked again')
     expect(sent).toMatchObject(untouched)
     expect(sent.outcome).toBeUndefined()
     served()
     expect(await w.look()).toBe(1)
     expect(sent.code).toBe('RECON_UNINCLUDABLE')
     // An answer that is no count, or a count of one of them alone: the same, and what was read stays.
-    for (const [a, b] of [[null, null], [null, 126n], [125n, null], [125n, ''], [125n, '0x'], [125n, undefined], [125n, '0x7d'], ['', ''], [125n, 126n], [126n, 125n], [126n, 127n]] as const) {
+    const long = `0x0${numberToHex((sessionNonceKey(0) << 64n) | 125n, { size: 32 }).slice(2)}`
+    const answers: [bigint | string | null | undefined, bigint | string | null | undefined, string][] = [
+      [null, null, 'nothing and nothing'], [null, 126n, 'nothing and 126'], [125n, null, '125 and nothing'], [125n, '', '125 and ""'], [125n, '0x', '125 and "0x"'], [125n, undefined, '125 and nothing'],
+      [125n, '0x7d', '125 and "0x7d"'], ['', '', '"" and ""'], [long, long, `"${long}" and "${long}"`], [125n, 126n, '125 and 126'], [126n, 125n, '126 and 125'], [126n, 127n, '126 and 127'],
+    ]
+    for (const [a, b, said] of answers) {
       const w = world()
       const sent = w.dead()
       startsWith(w, a, b)
-      expect((await logged(w.settle)).join()).toContain('it waits for two providers to serve how many ops the account had before block 1')
+      expect((await logged(w.settle)).join()).toContain(`it waits for two providers to serve how many ops the account had before block 1, and the same number: ${said}: kept`)
       expect(sent).toMatchObject(untouched)
       expect(sent.stranded).toMatchObject({ before: '125', seen: { final: '900' } })
       expect(sent.stranded?.lost).toBeUndefined()
@@ -823,7 +837,7 @@ describe('an outcome is what two passes and two providers say, whole', () => {
     const [other, same] = [x.dead(), y.dead()]
     startsWith(x, said(125n), said(125n))
     await quiet(x.settle)
-    expect(other.stranded).toEqual(lost('the search began with 125', 1, 'said'))
+    expect(other.stranded).toEqual(lost('two providers have 125 under key 0 as the next nonce before block 1, and the search began with 125', 1, 'said'))
     const right = (sessionNonceKey(0) << 64n) | 125n
     startsWith(y, said(right, true), said(right))
     expect(await y.settle()).toBe(1)
@@ -1094,31 +1108,43 @@ describe('what a search was made for, and where it begins', () => {
       expect(sent).toMatchObject({ state: 'submitted', code, outcome: 'unknown' })
     }
   })
+  /** Signed who knows when, of a kind no burn shows, with no time to read, or closed already: whatever a whole search ends in. */
+  const ends: [Partial<StoredOp>, string][] = [
+    [{ code: 'BUNDLER_ACCEPTED' }, 'nothing says that it was signed after block 500'], [{ step: 'harvest' }, 'nothing on chain shows what became of it'],
+    [{ updatedAt: 'not a date' }, 'its row has no time that can be read'], [{ state: 'failed', code: 'RECON_UNINCLUDABLE', stranded: {} }, ''],
+  ]
+  /** It landed in block 4,200 as the first op of the account, and the provider leaves that out. `count`: what it says of the ops before block 500. */
+  const hidden = (x: Partial<StoredOp>, count: (truth: bigint) => bigint) => {
+    const w = world()
+    const sent = w.dead()
+    restarted(w, sent, 0n)
+    w.chain.receipts.clear()
+    Object.assign(w.chain, { engine: 0n, final: 9_000n, head: 9_900n })
+    signedAt(w, sent, 4_150n)
+    Object.assign(sent, structuredClone(x))
+    // A closed one is asked for while the book is in doubt.
+    if (x.state) w.acc.holdBook!.doubt = { at: new Date().toISOString(), why: 'engine operation 0' }
+    w.receipt('0xb1', 4_200, w.chain.engine++, { hash: OWN, success: false })
+    w.receipt('0xb2', 4_300, w.chain.engine++)
+    const c = w.op.client as { readContract: (q: { functionName: string; blockNumber?: bigint }) => Promise<unknown> }
+    const read = c.readContract
+    c.readContract = async (q) => (q.functionName === 'getNonce' && q.blockNumber === 499n ? count((await read(q)) as bigint) : read(q))
+    const logs = without(w, 4_200)
+    return { w, sent, right: () => (logs(), void (c.readContract = read)) }
+  }
+  const landed = { code: 'EXEC_INNER_REVERT', block: 4_200, txHash: '0xb1' }
   test('one provider began it with a count of one op too many and left its landing out: it is found once that provider is right again', async () => {
-    // Signed who knows when, of a kind no burn shows, with no time to read, or closed already: whatever a whole search ends in.
-    for (const x of [{ code: 'BUNDLER_ACCEPTED' }, { step: 'harvest' }, { updatedAt: 'not a date' }, { state: 'failed', code: 'RECON_UNINCLUDABLE', stranded: {} }] as Partial<StoredOp>[]) {
-      const w = world()
-      const sent = w.dead()
-      restarted(w, sent, 0n)
-      w.chain.receipts.clear()
-      Object.assign(w.chain, { engine: 0n, final: 9_000n, head: 9_900n })
-      signedAt(w, sent, 4_150n)
-      Object.assign(sent, x)
-      // A closed one is asked for while the book is in doubt.
-      if (x.state) w.acc.holdBook!.doubt = { at: new Date().toISOString(), why: 'engine operation 0' }
-      w.receipt('0xb1', 4_200, w.chain.engine++, { hash: OWN, success: false })
-      w.receipt('0xb2', 4_300, w.chain.engine++)
-      const c = w.op.client as { readContract: (q: { functionName: string; blockNumber?: bigint }) => Promise<unknown> }
-      const read = c.readContract
-      c.readContract = async (q) => (q.functionName === 'getNonce' && q.blockNumber === 499n ? ((await read(q)) as bigint) + 1n : read(q))
-      const right = without(w, 4_200)
+    for (const [x, why] of ends) {
+      const { w, sent, right } = hidden(x, (n) => n + 1n)
       w.chain.providers[1] = (a, m, [, at]) => (m === 'eth_call' && at === numberToHex(499) ? null : a)
-      const waiting = (lines: string[]) => expect(lines.join()).toContain('it waits for two providers to serve how many ops the account had before block 500')
-      waiting(await logged(w.settle))
+      const lines = await logged(w.settle)
+      // What nobody could confirm is said with the reason, on the row as before. A closed one says nothing.
+      if (why) for (const x of [why, '; first count not confirmed by two providers: 0 and nothing: kept']) expect(lines.join()).toContain(x)
+      expect(sent.outcome).toBe(why ? 'unknown' : undefined)
       expect(sent.stranded).toMatchObject({ from: '500', before: '1', to: '9001' })
+      expect(sent.stranded?.seen).toBeUndefined()
       // It is right again, and the search goes on from what it kept: not from its start.
       right()
-      c.readContract = read
       w.chain.pages.length = 0
       await quiet(w.settle)
       expect(w.chain.pages.every(([from]) => from > 4_300n)).toBe(true)
@@ -1127,7 +1153,25 @@ describe('what a search was made for, and where it begins', () => {
       await quiet(w.look)
       expect(sent.stranded).toEqual(lost('two providers have 0 as the next nonce before block 500, and the search began with 1'))
       expect(await quiet(w.settle)).toBe(1)
-      expect(sent).toMatchObject({ code: 'EXEC_INNER_REVERT', block: 4_200, txHash: '0xb1' })
+      expect(sent).toMatchObject(landed)
+    }
+  })
+  test('the same when it gave no count at all, once or each time: one that can be read later starts the search over', async () => {
+    for (const [x] of ends) {
+      for (const times of [1, Infinity]) {
+        let left = times
+        const { w, sent, right } = hidden(x, (n) => { if (left-- > 0) throw new Error('missing trie node'); return n })
+        await quiet(w.look)
+        expect(sent.stranded).toMatchObject(times === 1 ? lost('how many ops the account had before block 500 can be read now') : { from: '500', to: '9000' })
+        expect(sent.stranded?.before).toBeUndefined()
+        right()
+        await quiet(w.look)
+        if (times > 1) expect(sent.stranded).toEqual(lost('how many ops the account had before block 500 can be read now'))
+        if (sent.stranded?.seen === undefined) await quiet(w.look)
+        w.later()
+        expect(await quiet(w.look)).toBe(1)
+        expect(sent).toMatchObject(landed)
+      }
     }
   })
   test('it is written off when it was signed an hour after that block, or its lane had no op before it, or it keeps its nonce or block', async () => {

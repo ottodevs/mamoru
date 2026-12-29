@@ -213,16 +213,27 @@ export async function strandedVerdict(p: Asked): Promise<Verdict> {
     drop(mark, ['seen'])
     return { unknown: why }
   }
+  const told = (x: unknown) => {
+    const n = countIn(x)
+    if (n === null) return x == null ? 'nothing' : `${JSON.stringify(x)}`.slice(0, 80)
+    return n >> 64n === lane ? `${placeOf(n)}` : `${placeOf(n)} under key ${n >> 64n}`
+  }
   /**
    * A search that began with a wrong count hides a landing for good, as it goes on from what it kept. So before anything rests on
-   * a whole one, the two providers say that count. Not every node keeps a state so old: without one same answer of both, it waits.
-   * A nonce that is known needs no first count.
+   * a whole one, the two providers say that count: another one, the same from both, starts the search over. Not every node keeps a
+   * state so old: without one same answer of both, what they said instead. A nonce that is known needs no first count.
    */
-  const begun = async (): Promise<Verdict | undefined> => {
+  const begun = async (): Promise<string | undefined> => {
     if (nonce !== undefined || mark.before === undefined) return
-    const [a, ...rest] = (await p.both(...askCount(BigInt(mark.from!) - 1n)).catch(() => [null])).map(countIn)
-    if (a == null || rest.some((b) => b !== a)) return { waits: `for two providers to serve how many ops the account had before block ${mark.from}, and the same number` }
-    if (a !== ((lane << 64n) | BigInt(mark.before))) throw new Lost(`two providers have ${placeOf(a)} as the next nonce before block ${mark.from}, and the search began with ${mark.before}`)
+    const said = await p.both(...askCount(BigInt(mark.from!) - 1n)).catch((e: Error) => e.message.split('\n')[0]!)
+    const [a, ...rest] = typeof said === 'string' ? [] : said.map(countIn)
+    if (a == null || rest.some((b) => b !== a)) return typeof said === 'string' ? said : said.map(told).join(' and ') || 'nothing'
+    if (a !== ((lane << 64n) | BigInt(mark.before))) throw new Lost(`two providers have ${told(said[0])} as the next nonce before block ${mark.from}, and the search began with ${mark.before}`)
+  }
+  /** Why a whole search shows nothing. Awaited where it is returned: its `Lost` is for the catch at the end. */
+  const unshown = async (why: string): Promise<Verdict> => {
+    const not = await begun()
+    return unknown(not === undefined ? why : `${why}; first count not confirmed by two providers: ${not}`)
   }
   const chunk = LOG_CHUNK[p.chainId] ?? 1_000n
   const since = p.since || 1n
@@ -322,26 +333,27 @@ export async function strandedVerdict(p: Asked): Promise<Verdict> {
     for (const [key, last] of Object.entries(done.lanes)) {
       if ((BigInt(key) === lane ? next : await placeAt(BigInt(key), view.number)) !== BigInt(last) + 1n) throw new Lost(`the last nonce found is ${last}, and the chain does not count up to it: a page was lost`)
     }
-    if (row.state !== 'submitted') return (await begun()) ?? unknown('it is closed, and did not land since')
-    if (Number.isNaN(stored)) return (await begun()) ?? unknown('its row has no time that can be read')
     if (Number(view.timestamp) * 1000 <= stored) return 'waits'
+    // Before all that rests on the search: one with no first count can have missed a landing too.
     if (mark.before === undefined) {
       const why = await countedBefore().then(() => null, (e: Error) => e.message.split('\n')[0])
       if (why === null) throw new Lost(`how many ops the account had before block ${mark.from} can be read now`)
       return unknown(`how many ops the account had before block ${mark.from} is served by no provider: ${why}`)
     }
+    if (row.state !== 'submitted') return await unshown('it is closed, and did not land since')
+    if (Number.isNaN(stored)) return await unshown('its row has no time that can be read')
     // Without its nonce or the block it was prepared in, it has to be signed after the search began, or its lane empty until then.
     const bare = nonce === undefined && prepared === undefined
     if (bare && mark.before !== '0' && !(Number((await view.header(BigInt(mark.from))).timestamp) <= signed)) {
       if (BigInt(mark.from) > since) throw new Lost(`the search from block ${mark.from} on may have begun after it was signed`)
-      return (await begun()) ?? unknown(`nothing says that it was signed after block ${mark.from}, the first one known of its account`)
+      return await unshown(`nothing says that it was signed after block ${mark.from}, the first one known of its account`)
     }
 
     // It never will land as an op that does something when its time is over with its nonce unspent, or when what it takes out is
     // gone: a re-range takes out, collects and burns one position, all or nothing, and an id is never minted again.
     const expired = carried?.nonce !== undefined && typeof carried.expiresAt === 'bigint' && view.timestamp > carried.expiresAt && next === placeOf(carried.nonce)
     const burn = !expired && row.step === 'rerange' && row.tokenId !== undefined ? await burnOf(row.tokenId) : null
-    if (!expired && !burn) return (await begun()) ?? unknown('nothing on chain shows what became of it')
+    if (!expired && !burn) return await unshown('nothing on chain shows what became of it')
     // In the receipt of the burn itself, and in no page.
     const own = burn && eventsIn(burn).find((e) => e.hash === hash)
     if (own) return say(sayOf(own), { tx: own.txHash })
@@ -361,8 +373,8 @@ export async function strandedVerdict(p: Asked): Promise<Verdict> {
     // It says of a known nonce that nothing took it. Of one that is not known, only that nothing is missing since the first count.
     await both(`${next} as the next nonce at block ${view.number}`, ...askCount(view.number), (x) => countIn(x) === ((lane << 64n) | next))
     if (bare) await bothBlock(BigInt(mark.from))
-    const waits = await begun()
-    if (waits) return waits
+    const not = await begun()
+    if (not !== undefined) return { waits: `for two providers to serve how many ops the account had before block ${mark.from}, and the same number: ${not}` }
     return { over: 'RECON_UNINCLUDABLE', why: burn ? `its position was burned in block ${burn.blockNumber}, and it did not land up to ${view.number}` : `nonce unspent at finalized block ${view.number}, past its on-chain expiry ${carried!.expiresAt}` }
   } catch (e) {
     if (!(e instanceof Lost)) throw e
