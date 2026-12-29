@@ -507,7 +507,8 @@ export class GuardianRelay {
    * recovery can start while the signature is checked, and it does not move the nonce. A setup or a removal is not sent when either of
    * the two shows a recovery. Until this approval is spent, right before the first transaction that is paid for, everything here only
    * reads. So whatever refuses before that leaves it held: a signature that is not good, a Safe that is not read or not as it was, a
-   * recovery that waits, or none for a cancel, a check or a simulation that fails, and "done already", where nothing was sent. The same
+   * recovery that waits, or none for a cancel, a check or a simulation that fails, and "done already" (seen on the Safe with its nonce
+   * past the one that was signed for), where nothing was sent. The same
    * signature can be sent again while its time lasts. Once it is spent nobody can use it again, whatever becomes of the send: with a
    * passkey whose proxy has to be created first, a wrong or a missing read after that costs the approval.
    *
@@ -550,10 +551,14 @@ export class GuardianRelay {
     let now = await look()
     const gone = (x: SafeNow) => isAddressEqual(x.module, held.module) && !x.guardians.some((g) => isAddressEqual(g, held.guardian!))
     // Of a cancel nothing shows that it was this one, so it is done only when it ran.
-    const has = (x: SafeNow) => (action === 'setup' ? setupHolds(x, held.module, held.holds!) : action === 'remove' && gone(x))
+    const there = (x: SafeNow) => (action === 'setup' ? setupHolds(x, held.module, held.holds!) : action === 'remove' && gone(x))
+    // Only the Safe's own transaction changes its guardians, so it is there only with a nonce past the one that was signed for.
+    const has = (x: SafeNow) => x.nonce > held.tx.nonce && there(x)
+    // Seen once is enough, and before "done": the read that does not show it can be of a node that is behind.
+    if (action !== 'cancel' && (first.requests.length || now.requests.length)) refuse(409, 'RECOVERY_PENDING', `${RECOVERY_WAITS}, then approve again`)
     if (has(now)) return await this.done(held, account, now)
-    // Seen once is enough: the read that does not show it can be of a node that is behind.
-    if (action !== 'cancel' && first.requests.length) refuse(409, 'RECOVERY_PENDING', `${RECOVERY_WAITS}, then approve again`)
+    // As it was before the file was set up, or before another one took it off: an old block.
+    if (there(now)) refuse(409, 'GUARDIAN_STALE', STALE)
     await this.stillAsHeld(account, held, now, signer)
     const exec = execTransactionData(held.tx, signature!)
     await this.simulate(account.safe, exec, create)
@@ -602,16 +607,18 @@ export class GuardianRelay {
       const undone = sent?.receipt.status === 'reverted'
       const what = action === 'cancel' ? 'the cancel' : 'this change'
       const waits = action === 'cancel' && read.kind !== 'none' && (read.requests ?? []).some((q) => isAddressEqual(q.module, held.module))
-      // Nothing was signed, or its receipt says that it was undone, and the Safe is as before: nothing changed.
-      if (waits && (!hash || undone)) refuse(502, 'GUARDIAN_SEND_FAILED', 'the cancel did not go through; the recovery still waits, approve again now')
-      if (r && action === 'cancel' && (!hash || undone)) refuse(409, 'NO_RECOVERY_PENDING', NOT_WAITING)
-      if (r && (!hash || undone)) refuse(502, 'GUARDIAN_SEND_FAILED', action === 'setup' ? 'setting up your recovery file did not go through; nothing changed, approve again' : 'removing your recovery file did not go through; nothing changed, approve again')
+      // Every one of these says that the approval is used up, and what became of it: it never left, it was undone, or nobody knows yet.
+      const over = !hash || undone
+      const fate = hash ? `${what} was sent and did not go through, and the approval is used up` : `${what} was not sent, and the approval is used up`
+      if (waits && over) refuse(502, 'GUARDIAN_SEND_FAILED', `the recovery still waits: ${fate}. Approve again now`)
+      if (r && action === 'cancel' && over) refuse(409, 'NO_RECOVERY_PENDING', `that recovery is not waiting any more: ${fate}. Look at your account again`)
+      if (r && over) refuse(502, 'GUARDIAN_SEND_FAILED', `nothing changed on your account: ${fate}. Approve again`)
       // With the Safe not read, only what became of the send is said, and nothing of the account: somebody else may have changed it.
-      const again = 'your account could not be read just now: look at it again before you approve once more'
-      if (!hash) refuse(502, 'GUARDIAN_SEND_FAILED', `${what} was not sent, and ${again}`)
-      if (!r && undone) refuse(503, 'GUARDIAN_UNKNOWN', `${what} was sent (${hash}) and did not go through, and ${again}`, hash)
+      const unread = 'Your account could not be read just now: look at it again before you approve once more'
+      if (!hash) refuse(502, 'GUARDIAN_SEND_FAILED', `${fate}. ${unread}`)
+      if (!r && undone) refuse(503, 'GUARDIAN_UNKNOWN', `${fate} (${hash}). ${unread}`, hash)
       // Anything else is not known, and never "nothing changed". 503 as the other changes of signers that are not confirmed yet.
-      refuse(503, 'GUARDIAN_UNKNOWN', `${what} was sent (${hash}) and is not confirmed yet: look at your account again in a minute before you approve once more`, hash)
+      refuse(503, 'GUARDIAN_UNKNOWN', `${what} was sent (${hash}) and is not confirmed yet, and the approval is used up: look at your account again in a minute, before you approve once more`, hash)
     }
     if (sent && !ran) console.error(`[guardian] ${account.accountKey.slice(0, 8)} ${action} state on chain but no ExecutionSuccess for ${held.safeTxHash} in ${sent.hash}`)
     // The one it stopped is the one that was there right before it was sent.

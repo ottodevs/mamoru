@@ -260,6 +260,8 @@ describe('what the owner is told of a send (#615)', () => {
         expect(e.message).not.toContain('nothing changed')
         // An undone one is confirmed to be: what is not known is the account.
         expect([e.message.includes('did not go through'), e.message.includes('not confirmed yet')]).toEqual([send === 'reverted', send !== 'reverted'])
+        // Not known: the account is looked at first.
+        expect(e.message).toMatch(/the approval is used up.*look at (it|your account) again.*before you approve once more$/)
       }
       // The receipt shows that the Safe ran this hash: done, whatever can be read after it.
       const ran: ReturnType<typeof world> = world({ on, held, landing: () => ran.set({ unread: [LONG] }) })
@@ -277,13 +279,14 @@ describe('what the owner is told of a send (#615)', () => {
         const w = world({ on, held, send })
         const e = await refused(w.guardian.submit(account, action, approve(live, await prepare(w))))
         expect(e).toMatchObject({ status: 502, code: 'GUARDIAN_SEND_FAILED' })
-        expect(e.message).toContain(action === 'cancel' ? 'the recovery still waits' : 'nothing changed')
+        const what = action === 'cancel' ? 'the cancel' : 'this change'
+        expect(e.message).toBe(`${action === 'cancel' ? 'the recovery still waits' : 'nothing changed on your account'}: ${what} ${send === 'refused' ? 'was not sent' : 'was sent and did not go through'}, and the approval is used up. Approve again${action === 'cancel' ? ' now' : ''}`)
       }
       // Never sent, and the account not read since: nothing is said of what is on it.
       const unsent: ReturnType<typeof world> = world({ on, held, send: 'refused', landing: () => unsent.set({ unread: [LONG] }) })
       const e = await refused(unsent.guardian.submit(account, action, approve(live, await prepare(unsent))))
       expect(e).toMatchObject({ status: 502, code: 'GUARDIAN_SEND_FAILED' })
-      expect(e.message).toContain('was not sent, and your account could not be read')
+      expect(e.message).toMatch(/was not sent, and the approval is used up\. Your account could not be read just now: look at it again before you approve once more$/)
       expect(e.message).not.toMatch(/still waits|nothing changed/)
     }
   })

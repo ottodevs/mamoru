@@ -2930,9 +2930,9 @@ export class Operator {
       // Recorded as pending before the broadcast (fail closed): a send that errors may still land, and from then on no Safe
       // of the account on another chain may be set up. A status read clears it only when it can no longer land.
       const gateNow = () => {
-        // The app asks the /ops flag before it passes the send on; creating a passkey's proxy takes longer than that. Only a switch
-        // this operator has read stops it: with no settings source there is none here.
-        if (this.cfg.opsFlags && !this.scoped(acc, 'guardian_recovery')) throw new HttpError(409, 'GUARDIAN_NOT_OFFERED', 'recovery cannot be set up for this account now')
+        // The app asks the /ops flags before it passes the send on; creating a passkey's proxy takes longer than that. All three of
+        // them (RC-50), and only for a set-up: a cancel and a removal never ask. With no settings source there is no switch here.
+        if (this.cfg.opsFlags && !this.inScope(acc, 'guardian_recovery')) throw new HttpError(409, 'GUARDIAN_NOT_OFFERED', 'recovery cannot be set up for this account now')
         const again = this.guardianGate(acc, teamAlone)
         if (again) throw new HttpError(409, again.code, again.message)
         // The account may have been taken off the list of the trial, or the settings gone old, while the checks of the send ran.
@@ -4689,11 +4689,6 @@ export class Operator {
   private inScope(acc: Pick<AccountState, 'accountKey' | 'ctx'>, flag: ScopedFlag): boolean {
     // Spec 018 RC-50: without these two the passkey a recovery installs could neither sign in nor approve.
     if (flag === 'guardian_recovery' && !(this.cfg.opsFlags?.().second_passkey_live === true && this.inScope(acc, 'approve_any_passkey'))) return false
-    return this.scoped(acc, flag)
-  }
-
-  /** The flag by itself, without the ones it needs. */
-  private scoped(acc: Pick<AccountState, 'accountKey' | 'ctx'>, flag: ScopedFlag): boolean {
     const scope = this.cfg.opsScopedFlags?.()[flag]
     if (scope === null) return this.cfg.opsFlags?.()[flag] === true && !NAMED_ACCOUNT_FLAGS.includes(flag)
     if (!Array.isArray(scope)) return false

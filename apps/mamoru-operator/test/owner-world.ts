@@ -370,10 +370,12 @@ export function world(usdc: bigint, cfgExtra: Partial<OperatorConfig> = {}) {
   const relayer = {
     address: RELAYER,
     send: async (tx: { to: string; data?: Hex; value?: bigint }, onSent?: (h: Hex) => void, onSending?: (maxFeeWei: bigint, signed: { hash: Hex; nonce: number }) => void, onSigned?: (hash: Hex, nonce: number) => void) => {
+      const nth = sent.length + 1
+      const hash = toHex(nth, { size: 32 })
+      onSending?.(0n, { hash, nonce: 4 + nth })
+      onSigned?.(hash, 4 + nth)
+      // Out only now: what one of the two throws stops it before it leaves.
       sent.push(tx)
-      const hash = toHex(sent.length, { size: 32 })
-      onSending?.(0n, { hash, nonce: 4 + sent.length })
-      onSigned?.(hash, 4 + sent.length)
       onSent?.(hash)
       if (tx.to.toLowerCase() === SIGNER_FACTORY.toLowerCase()) {
         // createSigner: the proxy of the key in the calldata gets code; the Safe's nonce does not move.

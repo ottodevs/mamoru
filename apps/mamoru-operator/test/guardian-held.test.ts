@@ -40,7 +40,7 @@ type Op = {
   ended: boolean
   answer?: unknown
   /** The chain, and what this one was told of it: whether it was right, and whether that was after its signature was looked at. */
-  reads: { right: boolean; after: boolean; waits: boolean; simulated?: true }[]
+  reads: { right: boolean; after: boolean; waits: boolean; nonce?: bigint; simulated?: true }[]
   signed: boolean
   /** Of a prepare. */
   action?: GuardianAction
@@ -206,7 +206,7 @@ async function run(seed: number): Promise<void> {
     const op = running!
     await pause()
     const answer = node(op)
-    op.reads.push({ right: !!answer?.right, after: op.signed, waits: !!answer?.state.request })
+    op.reads.push({ right: !!answer?.right, after: op.signed, waits: !!answer?.state.request, nonce: answer?.state.nonce })
     const r: GuardianRead = answer ? await readOf(answer.state, at) : { kind: 'unread', error: 'HTTP 503' }
     // The answer takes its time, and the Safe can move meanwhile.
     await pause()
@@ -307,6 +307,11 @@ async function run(seed: number): Promise<void> {
     must(!claimed || paid, `${op.what}: spent its approval and paid for nothing`)
     if (!good) must(!paid && refused, `${op.what}: a signature that is not good went through`)
     if (p.action === 'cancel' && !refused) must(op.send.ran, `${op.what}: done, and it did not run`)
+    // Told as done and not seen to run: the Safe has moved past what was signed, and no recovery was seen on the way there.
+    if (p.action !== 'cancel' && !refused && !op.send.ran) {
+      must((op.reads.findLast((r) => !r.simulated)?.nonce ?? 0n) > p.nonce, `${op.what}: done, by a block from before it`)
+      must(op.send.sent || !op.reads.some((r) => r.waits), `${op.what}: done, with a recovery seen waiting`)
+    }
     // Everything it was told was right and nothing moved but by itself: a good cancel is sent, whatever the others did.
     const mine = spent.get(p.id)
     const clean = p.action === 'cancel' && good && op.send.gate !== 'no' && op.reads.every((r) => r.right) && op.send.version >= 0 && version - op.send.own === op.send.version && clock <= book.get(p.id)!.expires && (!mine || mine === op) && !displaced.has(p.id)

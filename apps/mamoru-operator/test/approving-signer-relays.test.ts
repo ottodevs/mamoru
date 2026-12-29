@@ -46,6 +46,7 @@ const refusal = (p: Promise<unknown>) => p.then(() => null, (e: { status?: numbe
 const NOT_OWNER = { status: 409, code: 'SIGNER_NOT_OWNER' }
 const UNREAD = { status: 503, code: 'OWNER_CHECK_UNAVAILABLE' }
 const NOT_FOUND = { status: 404, code: 'PREPARE_NOT_FOUND' }
+const NOT_OFFERED = { status: 409, code: 'GUARDIAN_NOT_OFFERED' }
 /** The signature of an execTransaction, and the owner it is from. */
 const signatureOf = (data: Hex) => decodeFunctionData({ abi: safeAbi, data }).args![9] as Hex
 const signerOf = (signature: Hex) => decodeContractSignature(signature).signer
@@ -248,6 +249,8 @@ type Row = {
   plansOwners?: true
   userOps?: true
   second?: true
+  /** Behind the three flags of a recovery (RC-50). */
+  offered?: true
   /** The same approval can be sent again after a 503 of unread owners: the operator keeps its prepare, the others drop theirs. */
   resubmits?: true
 }
@@ -275,6 +278,7 @@ const ROWS: Row[] = [
   {
     name: 'set up the recovery file',
     on: 'base',
+    offered: true,
     resubmits: true,
     plansOwners: true,
     before: ({ w }) => void (w.knobs.onExec = () => (w.knobs.module = { enabled: true, guardians: [FILE.address], request: null })),
@@ -349,7 +353,7 @@ const ROWS: Row[] = [
 ]
 
 /** One row over fresh chains whose Safe has `owners`, up to its prepare by `c`. */
-async function prepared(r: Row, c: AccountContext, cfg = flags(true, r.second), owners: Address[] = [P2, SHARED]) {
+async function prepared(r: Row, c: AccountContext, cfg = flags(true, r.second || r.offered), owners: Address[] = [P2, SHARED]) {
   const w = world(5_000_000n, cfg)
   w.chain.deployed = true
   w.knobs.owners = [...owners]
@@ -409,7 +413,8 @@ describe('RC-06: every owner operation is sent with the signature of the passkey
 
     test(`${r.name}: both flags off: no owner, proxy or factory is read, and the bytes are the ones of before`, () =>
       pinned(async () => {
-        const b = await prepared(r, named(K2), flags(false))
+        // A set-up is not offered then: its bytes are the ones of an operator that has no switch.
+        const b = await prepared(r, named(K2), r.offered ? {} : flags(false))
         const asked = r.on === 'base' ? b.w.knobs.asked : b.e.s.asked
         const g = sign(b.t as never, K1)
         let seen: string[] | null = null
@@ -686,25 +691,44 @@ describe('RC-04: what is checked right before the send, by itself', () => {
     }
   })
 
-  test('the /ops flag turned off while the proxy is created ends a set-up there, with nothing recorded; turned off before, it leaves the approval as it was', async () => {
+  test('one of the three /ops flags turned off while the proxy is created ends a set-up there, with nothing recorded; turned off before, it leaves the approval as it was', async () => {
     const r = row('set up the recovery file')
-    const offered = { now: true }
-    const cfg = { ...flags(true), opsScopedFlags: () => ({ approve_any_passkey: ['k'], guardian_recovery: offered.now ? ['k'] : [] }) }
-    const b = await uncreated(r, cfg)
-    const send = () => quiet(() => r.submit(b, named(K2), sign(b.t as never, K2)).then(() => null, (e: Error & { code?: string }) => [e.code, e.message])).then((x) => x.out)
-    offered.now = false
-    expect([await send(), targets(b)]).toEqual([['GUARDIAN_NOT_OFFERED', 'recovery cannot be set up for this account now'], []])
-    offered.now = true
-    const wait = lag(r, b)
-    wait.set(P2.toLowerCase(), 2)
-    const get = wait.get.bind(wait)
-    wait.get = (k) => {
-      const left = get(k)
-      if (sends(b) && left === 1) offered.now = false
-      return left
+    for (const flag of ['guardian_recovery', 'approve_any_passkey', 'second_passkey_live'] as const) {
+      const off = new Set<string>()
+      const list = (f: string) => (off.has(f) ? [] : ['k'])
+      const cfg = {
+        opsFlags: () => ({ ...allFlagsOff(), second_passkey_live: !off.has('second_passkey_live') }),
+        opsScopedFlags: () => ({ approve_any_passkey: list('approve_any_passkey'), guardian_recovery: list('guardian_recovery') }),
+      }
+      const b = await uncreated(r, cfg)
+      const send = () => quiet(() => r.submit(b, named(K2), sign(b.t as never, K2)).then(() => null, (e: Error & { code?: string }) => [e.code, e.message])).then((x) => x.out)
+      const said = 'recovery cannot be set up for this account now'
+      off.add(flag)
+      // Without approve_any_passkey the second passkey is nobody here before the switch is looked at.
+      const none = flag === 'approve_any_passkey' ? ['BAD_SIGNATURE', 'the passkey signature does not match this account and transaction'] : ['GUARDIAN_NOT_OFFERED', said]
+      expect([flag, await send(), targets(b)]).toEqual([flag, none, []])
+      off.clear()
+      const wait = lag(r, b)
+      wait.set(P2.toLowerCase(), 2)
+      const get = wait.get.bind(wait)
+      wait.get = (k) => {
+        const left = get(k)
+        if (sends(b) && left === 1) off.add(flag)
+        return left
+      }
+      expect([flag, await send(), targets(b), b.w.state.accounts.k!.guardian]).toEqual([flag, ['GUARDIAN_NOT_OFFERED', `${said}. This was not sent, and the approval is used up: approve again`], [SIGNER_FACTORY], undefined])
+      expect(await go(r, b)).toEqual(NOT_FOUND)
     }
-    expect([await send(), targets(b), b.w.state.accounts.k!.guardian]).toEqual([['GUARDIAN_NOT_OFFERED', 'recovery cannot be set up for this account now. This was not sent, and the approval is used up: approve again'], [SIGNER_FACTORY], undefined])
-    expect(await go(r, b)).toEqual(NOT_FOUND)
+  })
+
+  test('with the three flags off a removal and a cancel still go', async () => {
+    for (const name of ['remove the recovery file', 'cancel a recovery']) {
+      const r = row(name)
+      const b = await prepared(r, ctx, { opsFlags: () => allFlagsOff(), opsScopedFlags: () => ({ approve_any_passkey: [], guardian_recovery: [] }) })
+      // How it ends is its own suite's subject: here, that it left, with the first passkey's signature.
+      await quiet(() => refusal(r.submit(b, ctx, sign(b.t as never, K1))))
+      expect([name, targets(b), signerOf(r.signature(b))]).toEqual([name, [SAFE], SHARED])
+    }
   })
 
   test('a signer added on Ethereum: what stops the proxy before it is sent is said as it is', async () => {
@@ -1204,7 +1228,7 @@ describe('RC-40, RC-41: a home that changed its owners, and no Safe on Ethereum 
   })
 })
 
-describe('RC-26, RC-50: the cancel of a recovery is behind second_passkey_live alone, everything else behind approve_any_passkey alone', () => {
+describe('RC-26, RC-50: the cancel of a recovery is behind second_passkey_live alone, a set-up behind both, everything else behind approve_any_passkey alone', () => {
   /** Who the second passkey is for this operation under these flags: an owner that approves, or nobody. */
   async function second(r: Row, any: boolean, live: boolean): Promise<'approves' | 'does not'> {
     const b = await prepared(r, named(K2), flags(any, live))
@@ -1212,7 +1236,7 @@ describe('RC-26, RC-50: the cancel of a recovery is behind second_passkey_live a
     if (!(r.second ? live : any)) b.w.knobs.sim = 'revert'
     const out = await go(r, b)
     if (sends(b)) return (expect(signerOf(r.signature(b))).toBe(P2), 'approves')
-    expect(out).toEqual({ status: 400, code: 'BAD_SIGNATURE' })
+    expect(out).toEqual(r.offered && any ? NOT_OFFERED : { status: 400, code: 'BAD_SIGNATURE' })
     return 'does not'
   }
 
@@ -1224,7 +1248,7 @@ describe('RC-26, RC-50: the cancel of a recovery is behind second_passkey_live a
     test(`${r.name}: each switch, alone and together`, () =>
       pinned(async () => {
         for (const any of [false, true]) {
-          for (const live of [false, true]) expect([any, live, await second(r, any, live)]).toEqual([any, live, (r.second ? live : any) ? 'approves' : 'does not'])
+          for (const live of [false, true]) expect([any, live, await second(r, any, live)]).toEqual([any, live, (r.offered ? any && live : r.second ? live : any) ? 'approves' : 'does not'])
         }
       }))
   }

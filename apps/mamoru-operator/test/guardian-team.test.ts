@@ -522,10 +522,12 @@ describe('the account record with the team on it, operator (#615)', () => {
   /** The operator over the same node and relay, with the account's own context beside it. */
   /** `settings`: what the operator pulled of beta and of the trial's list, and whether that is recent. Absent: it has no settings. */
   type Settings = { beta: string[]; trial?: string[] | null; fresh?: boolean }
+  /** Spec 018 RC-50: a set-up is offered with the three of them on. */
+  const offered = { guardian_recovery: true, approve_any_passkey: true, second_passkey_live: true }
   const operator = (o: World = {}, c: Partial<AccountContext> = {}, settings?: Settings) => {
     const w = today(o)
     const acc = { accountKey: 'k', ctx: { ...ctx, ...c }, trusted: true, active: true, grants: [], revoked: [], managedTokenIds: [], depositsAfter: '0', historyFromBlock: '0', epoch: 0, ops: [], seq: 0 } as unknown as AccountState
-    const cfg = { chainId: 8453, registry: baseRegistry, blockTimeMs: 2_000, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, ...(w.teams ? { teamSafe: w.teams } : {}), ...(settings ? { opsBetaAccounts: () => settings.beta, opsFlags: () => ({ guardian_recovery: true, team_safe_trial: settings.trial === null }), opsScopedFlags: () => ({ guardian_recovery: null, ...(settings.trial === undefined ? {} : { team_safe_trial: settings.trial }) }), opsSettingsFresh: () => settings.fresh !== false } : {}) } as OperatorConfig
+    const cfg = { chainId: 8453, registry: baseRegistry, blockTimeMs: 2_000, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, ...(w.teams ? { teamSafe: w.teams } : {}), ...(settings ? { opsBetaAccounts: () => settings.beta, opsFlags: () => ({ ...offered, team_safe_trial: settings.trial === null }), opsScopedFlags: () => ({ guardian_recovery: null, approve_any_passkey: null, ...(settings.trial === undefined ? {} : { team_safe_trial: settings.trial }) }), opsSettingsFresh: () => settings.fresh !== false } : {}) } as OperatorConfig
     const accounts: Record<string, AccountState> = { k: acc }
     /** What reached the disk, and whether it takes more. */
     const disk = { full: false, guardian: undefined as AccountState['guardian'] }

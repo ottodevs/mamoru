@@ -418,16 +418,41 @@ describe('recovery file as guardian, operator relay (#512)', () => {
 
   test('a set-up or a removal that is there already by the time it is sent is done, with nothing sent and the approval still held', async () => {
     for (const [from, there, prepare] of [
-      [{}, on, async (w) => w.relay.prepareSetup(account, await proofFor())],
-      [{ ...on, owners: two }, { guardians: [], threshold: 0n }, (w) => w.relay.prepareRemove(account, { guardian: fileKey.address })],
+      [{}, { ...on, nonce: 4n }, async (w) => w.relay.prepareSetup(account, await proofFor())],
+      [{ ...on, owners: two }, { guardians: [], threshold: 0n, nonce: 4n }, (w) => w.relay.prepareRemove(account, { guardian: fileKey.address })],
     ] as [Partial<Chain>, Partial<Chain>, (w: ReturnType<typeof world>) => ReturnType<typeof w.relay.prepareSetup>][]) {
       const w = world(from)
       const p = await prepare(w)
       const done = await wrong(w, there, () => send(w, account, p))
       expect([p.action, done.state, done.txHash, w.sent.length, await isHeld(w, account, p)]).toEqual([p.action, 'done', undefined, 0, true])
+      // At the nonce that was signed for, or before it, that is an old block: the file not set up yet, or not taken off yet.
+      for (const nonce of [3n, 2n]) {
+        expect([p.action, await wrong(w, { ...there, nonce }, () => refusal(send(w, account, p))), w.sent.length, await isHeld(w, account, p)]).toEqual([p.action, 'GUARDIAN_STALE', 0, true])
+      }
+      // Nor is it done when either read shows a recovery beside it.
+      for (const [one, two] of [[{ ...there, request }, from], [from, { ...there, request }]] as const) {
+        const checking = paused(w, 'signerOf')
+        const is = { ...w.chain }
+        Object.assign(w.chain, one)
+        const sending = refusal(send(w, account, p))
+        await checking.there
+        Object.assign(w.chain, is, two)
+        checking.go()
+        expect([p.action, await sending, w.sent.length, await isHeld(w, account, p)]).toEqual([p.action, 'RECOVERY_PENDING', 0, true])
+        Object.assign(w.chain, is)
+      }
       // It was one node that said so: the same approval goes.
       expect([(await send(w, account, p)).state, w.sent.length]).toEqual(['done', 1])
     }
+  })
+
+  test('sent, with no receipt, and the Safe read at an old block after it: not known, never done', async () => {
+    const w = world({ ...on, owners: two, sendFails: 'after' })
+    const p = await w.relay.prepareRemove(account, { guardian: fileKey.address })
+    const relay = w.relay as unknown as { deps: { send: (...a: unknown[]) => Promise<unknown> } }
+    const real = relay.deps.send
+    relay.deps.send = (...a) => (Object.assign(w.chain, { guardians: [], threshold: 0n, nonce: 2n }), real(...a))
+    expect(await refusal(send(w, account, p))).toBe('GUARDIAN_UNKNOWN')
   })
 
   test('a cancel is done only when it ran: undone or not sent, the read of every module says whether the recovery still waits', async () => {
@@ -441,8 +466,9 @@ describe('recovery file as guardian, operator relay (#512)', () => {
         const e = await send(w, account, p).then(() => null, (e: BackupOwnerRefusal) => e)
         return [e?.code, e?.message, await refusal(send(w, account, p))]
       }
-      expect(await said({})).toEqual(['GUARDIAN_SEND_FAILED', 'the cancel did not go through; the recovery still waits, approve again now', 'PREPARE_NOT_FOUND'])
-      expect(await said({ request: null })).toEqual(['NO_RECOVERY_PENDING', 'that recovery is not waiting any more: look at your account again', 'PREPARE_NOT_FOUND'])
+      const fate = `the cancel ${sendFails === 'undone' ? 'was sent and did not go through' : 'was not sent'}, and the approval is used up`
+      expect(await said({})).toEqual(['GUARDIAN_SEND_FAILED', `the recovery still waits: ${fate}. Approve again now`, 'PREPARE_NOT_FOUND'])
+      expect(await said({ request: null })).toEqual(['NO_RECOVERY_PENDING', `that recovery is not waiting any more: ${fate}. Look at your account again`, 'PREPARE_NOT_FOUND'])
     }
     // It left, and no receipt came back: the chain shows none, which may be this one or the end of the recovery.
     const w = world({ ...waits, sendFails: 'after' })
