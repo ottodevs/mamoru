@@ -97,7 +97,7 @@ describe('deposit names the chain and its USDC contract', () => {
 
   // Review of PR #115 (P1 3): Base is compared with the markup origin/main rendered before this change, not with
   // itself. __golden__/*.html were rendered from origin/main's add-money.tsx and ui.tsx (2026-10-23) with these props;
-  // deposit-base.html again with otto/mamoru#191's bordered Base-only notice (the one intended change).
+  // deposit-base.html again with otto/mamoru#191's bordered Base-only notice, and with the fixture address in its real checksum (#615).
   test('Base: the deposit and the explorer link are byte-identical to origin/main, inside or outside the provider', () => {
     const golden = (f: string) => readFileSync(join(import.meta.dir, '__golden__', f), 'utf8').trimEnd()
     const deposit = golden('deposit-base.html')
