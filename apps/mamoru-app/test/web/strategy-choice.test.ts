@@ -19,6 +19,8 @@ const paid = (gasUsdc: string, min = 30): OpView => op({ step: 'reduce', pool: '
 describe('who can choose (ST-02, ST-14)', () => {
   test('an account that runs, read from its operator, on a policy with vaults', () => {
     expect([pools, vault, mix].map(canChoose)).toEqual([true, true, true])
+    // v10 is v8 on another contract (otto/mamoru#410).
+    expect(canChoose({ ...pools, approval: { ...pools.approval!, policyId: 'conservador-live-v10' } })).toBe(true)
     expect(canChoose(undefined)).toBe(false)
     expect(canChoose({ ...pools, active: false })).toBe(false)
     expect(canChoose({ ...pools, source: 'chain' })).toBe(false)

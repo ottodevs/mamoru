@@ -2,7 +2,7 @@ import { decodeFunctionResult, encodeFunctionData, parseAbi, type Hex } from 'vi
 import type { Address } from '@mamoru/domain'
 import { smartSessionV4Abi } from '@mamoru/account/one-auth'
 import { quoteExactInputSingleAbi, type StopQuote } from '@mamoru/account/stop'
-import { address, mamoruActionPolicyV2Abi, type Registry } from '@mamoru/registry'
+import { address, isDeployed, mamoruActionPolicyV2Abi, type Registry } from '@mamoru/registry'
 import { rpc } from './chain-funding.ts'
 import { MAX_PROVIDERS, type ChainFetch } from './other-chains.ts'
 
@@ -29,11 +29,21 @@ async function enabledOf(fetcher: ChainFetch, url: string, registry: Registry, s
   return [...decodeFunctionResult({ abi: smartSessionV4Abi, functionName: 'getPermissionIDs', data: raw as Hex })] as Hex[]
 }
 
-/** MamoruActionPolicyV3.isPaused(safe): a guardian stopped Mamoru on the Safe, and a new approval ends that. */
+type Policy = 'MamoruActionPolicyV3' | 'MamoruActionPolicyV5'
+
+/**
+ * isPaused(safe) on the policy the account runs on: a guardian stopped Mamoru on the Safe, and a new approval ends that.
+ * Which contract that is comes from the chain, not from the operator (otto/mamoru#410): MamoruActionPolicyV5 once the Safe has
+ * enabled it (an account goes back to V3 only by the `70 / 30` this is read for), else V3.
+ */
 async function pausedOf(fetcher: ChainFetch, url: string, registry: Registry, safe: Address): Promise<boolean> {
-  const data = encodeFunctionData({ abi: mamoruActionPolicyV2Abi, functionName: 'isPaused', args: [safe] })
-  const raw = await rpc(fetcher, url, 'eth_call', [{ to: address('MamoruActionPolicyV3', registry), data }, 'latest'])
-  return decodeFunctionResult({ abi: mamoruActionPolicyV2Abi, functionName: 'isPaused', data: raw as Hex })
+  const ask = (policy: Policy, data: Hex) => rpc(fetcher, url, 'eth_call', [{ to: address(policy, registry), data }, 'latest']) as Promise<Hex>
+  let runs: Policy = 'MamoruActionPolicyV3'
+  if (isDeployed('MamoruActionPolicyV5', registry)) {
+    const used = await ask('MamoruActionPolicyV5', encodeFunctionData({ abi: mamoruActionPolicyV2Abi, functionName: 'generationOf', args: [safe] }))
+    if (decodeFunctionResult({ abi: mamoruActionPolicyV2Abi, functionName: 'generationOf', data: used }) > 0n) runs = 'MamoruActionPolicyV5'
+  }
+  return decodeFunctionResult({ abi: mamoruActionPolicyV2Abi, functionName: 'isPaused', data: await ask(runs, encodeFunctionData({ abi: mamoruActionPolicyV2Abi, functionName: 'isPaused', args: [safe] })) })
 }
 
 /**
