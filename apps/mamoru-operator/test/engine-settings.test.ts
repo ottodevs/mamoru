@@ -182,6 +182,31 @@ describe('operator engine settings: Sol review (spec 006)', () => {
   })
 })
 
+describe('how recent the settings are (otto/mamoru#615)', () => {
+  test('not before the first pull, though a restart found some on disk; for 15 minutes after each one, whatever is kept later', async () => {
+    let t = NOW
+    const [down, up] = [worker(() => ({}), { status: 503 }), worker(() => ({ versions: [], betaAccounts: ['k'], scopedFlags: { team_safe_trial: ['k'] }, servedAt: new Date(t).toISOString() }))]
+    let app = down
+    const stateDir = mkdtempSync(join(tmpdir(), 'settings-'))
+    const start = () => source((url, init) => app.fetch(url, init), stateDir, { now: () => t })
+    const s = start()
+    expect(s.fresh()).toBe(false)
+    await s.pull()
+    expect(s.fresh()).toBe(false)
+    app = up
+    await s.pull()
+    expect([s.fresh(), s.scopedFlags().team_safe_trial]).toEqual([true, ['k']])
+    app = down
+    t += 15 * 60_000 - 1
+    await s.pull()
+    expect(s.fresh()).toBe(true)
+    t += 1
+    expect([s.fresh(), s.scopedFlags().team_safe_trial]).toEqual([false, ['k']])
+    const again = start()
+    expect([again.fresh(), again.scopedFlags().team_safe_trial]).toEqual([false, ['k']])
+  })
+})
+
 describe('operator ops flags (otto/mamoru#129): checkPayload parses `flags`, EngineSettingsSource carries it', () => {
   test('absent flags: every flag reads as off, the pull is not refused', () => {
     const p = checkPayload({ versions: [v(1, 'prod')], betaAccounts: [], servedAt: '2026-10-16T12:00:00.000Z' }, null)

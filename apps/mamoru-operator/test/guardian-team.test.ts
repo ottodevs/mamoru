@@ -4,13 +4,13 @@ import type { AccountContext, Address } from '@mamoru/domain'
 import { POLICIES } from '@mamoru/policy'
 import { address, baseRegistry } from '@mamoru/registry'
 import { RECOVERY_MODULE } from '@mamoru/account/guardian'
-import { teamSafe, type TeamSafes } from '@mamoru/account/team-safe'
+import { grownTeamSafe, teamSafe, type TeamSafe, type TeamSafes } from '@mamoru/account/team-safe'
 import { account, code, DAY, file, holding, live, LONG, recoverBody, SAFE, setUpBody, TEAM, TEAM_OWNERS, TEAM_SAFE, waiting, world, type Team, type World } from './guardian-world.ts'
 import { Operator, type OperatorConfig } from '../src/operator.ts'
 import type { Relayer } from '../src/relayer.ts'
 import type { AccountState, StateStore } from '../src/state.ts'
 import { operatorSignature, startServer } from '../src/server.ts'
-import { TeamSafeReads } from '../src/team-safe.ts'
+import { TEAM_SAFE_FRESH_MS, TeamSafeReads } from '../src/team-safe.ts'
 import { approve } from './recovery-fork-world.ts'
 
 // otto/mamoru#615: the team's Safe as a guardian, asked for by name, beside the recovery file or alone. The same on forks, with a
@@ -21,11 +21,14 @@ const SIGNER = address('SafeWebAuthnSharedSigner', baseRegistry)
 const stranger = getAddress(`0x${'0c'.repeat(20)}`) as Address
 const contract = getAddress(`0x${'5d'.repeat(20)}`) as Address
 const lower = (a: readonly Address[]) => a.map((x) => x.toLowerCase())
-const teams: TeamSafes = { current: TEAM_SAFE, former: [] }
+const teams: TeamSafes = { current: TEAM_SAFE, beta: null, former: [] }
 /** The team's Safe of before: what the node has at its address is then this one. */
-const before: TeamSafes = { current: null, former: [TEAM_SAFE] }
+const before: TeamSafes = { current: null, beta: null, former: [TEAM_SAFE] }
 /** The account as the operator passes it once its recovery file is on record. */
 const recorded = { ...account, file: FILE }
+/** The one of beta: created by the first signer alone, and the same one grown. */
+const ONE = teamSafe([TEAM_OWNERS[0]])
+const GROWN = grownTeamSafe(ONE, TEAM_OWNERS[1]).safe
 /** An account on the 7-day module, new set-ups on it too, at an operator that has the team's Safe. */
 const today = (o: World = {}) => world({ registry: baseRegistry, teams, ...o })
 const has = (...guardians: Address[]) => ({ held: { [RECOVERY_MODULE]: { guardians, threshold: 1n } } })
@@ -35,6 +38,8 @@ const withFile = (o: World = {}) => today({ held: { [RECOVERY_MODULE]: holding }
 const wrong: (Partial<Team> | null)[] = [
   null,
   { threshold: 1n },
+  // It sent something nobody here knows of.
+  { nonce: 1n },
   // A plain address, as its two people are.
   { owners: [...TEAM_OWNERS, FILE] },
   { owners: [TEAM_OWNERS[0]] },
@@ -48,6 +53,7 @@ const wrong: (Partial<Team> | null)[] = [
   { handler: '0xf48f2B2d2a534e402487b3ee7C18c33Aec0Fe5e4' },
   { handlerCode: '0x6080' },
   { ownerCode: '0x6080' },
+  { ownerCode: `0xef0100${'5a'.repeat(20)}` },
 ]
 
 describe('the team as a guardian (#615)', () => {
@@ -173,7 +179,8 @@ describe('the team as a guardian (#615)', () => {
     const recover = async (o: World) => code(world({ registry: baseRegistry, ...o }).recovery.prepare({ accountKey: 'k', safe: SAFE }, await recoverBody(7 * DAY)))
     expect(await recover({ teams, ...has(TEAM, FILE) })).toBe('ok')
     expect(await recover({ teams: before, ...has(TEAM, FILE) })).toBe('ok')
-    expect(await recover({ teams: { current: teamSafe(TEAM_OWNERS, 1n), former: [TEAM_SAFE] }, ...has(FILE, TEAM) })).toBe('ok')
+    expect(await recover({ teams: { current: teamSafe(TEAM_OWNERS, 1n), beta: null, former: [TEAM_SAFE] }, ...has(FILE, TEAM) })).toBe('ok')
+    expect(await recover({ teams: { ...teams, beta: ONE }, ...has(FILE, ONE.address) })).toBe('ok')
     expect(await recover({ teams, ...has(stranger, FILE) })).toBe('RECOVERY_NOT_GUARDIAN')
     expect(await recover({ teams, ...has(TEAM, FILE, stranger) })).toBe('RECOVERY_NOT_GUARDIAN')
     // An operator that does not know the Safe as the team's does not count it.
@@ -202,9 +209,11 @@ describe("the reads of the team's Safe, and what the status says of it (#615)", 
 
   test('offered only once its own read was good, to an account that could take it', async () => {
     const w = withFile()
-    expect(await status(w)).toMatchObject({ offered: false, address: at, on: false })
-    await w.teams!.read()
+    // Who is offered none asks for no read of it either.
+    expect(await status(w, { ...recorded, team: undefined })).toMatchObject({ offered: false, address: null, on: false })
+    expect(w.teams!.good(TEAM_SAFE)).toBe(false)
     expect(await status(w)).toMatchObject({ offered: true, address: at, on: false })
+    expect(await status(w, { ...recorded, team: undefined })).toMatchObject({ offered: false, address: null, on: false })
     // Its key there is not the recorded file; somebody else's beside it; an owner of the account in it.
     expect(await status(w, account)).toMatchObject({ offered: false })
     for (const o of [has(stranger, FILE), has(contract), { held: { [RECOVERY_MODULE]: waiting } }, { ...has(FILE), owners: [SIGNER, TEAM_OWNERS[0]] }]) {
@@ -225,19 +234,20 @@ describe("the reads of the team's Safe, and what the status says of it (#615)", 
   test('on: the one of now and one of before, by its own address, and then nothing else is offered', async () => {
     const now = today(has(TEAM, FILE))
     await now.teams!.read()
-    expect(await status(now)).toEqual({ offered: false, address: at, on: true, independent: true })
+    expect(await status(now)).toEqual({ offered: false, address: at, on: true, keys: 2, independent: true })
+    // Read for whoever holds it, though they are offered none.
     const old = today({ ...has(TEAM, FILE), teams: before })
-    await old.teams!.read()
-    expect(await status(old)).toEqual({ offered: false, address: at, on: true, independent: true })
-    expect(await code(today({ ...has(TEAM), teams: { current: teamSafe(TEAM_OWNERS, 1n), former: [TEAM_SAFE] } }).guardian.prepareSetup(account, { team: true }))).toBe('GUARDIAN_PRESENT')
+    expect(await status(old, { ...recorded, team: undefined })).toEqual({ offered: false, address: at, on: true, keys: 2, independent: true })
+    const later = teamSafe(TEAM_OWNERS, 1n)
+    expect(await code(today({ ...has(TEAM), teams: { current: later, beta: null, former: [TEAM_SAFE] } }).guardian.prepareSetup({ ...account, team: later }, { team: true }))).toBe('GUARDIAN_PRESENT')
     // On, and not what it should be: still said, and not counted as a way back.
     const bad = today({ ...has(TEAM, FILE), team: { modules: [stranger] } })
     await bad.teams!.read()
-    expect(await status(bad)).toEqual({ offered: false, address: at, on: true, independent: false })
+    expect(await status(bad)).toEqual({ offered: false, address: at, on: true, keys: 2, independent: false })
     // One of its two people signs for this account: no way back that does not depend on them.
     const own = today({ ...has(TEAM, FILE), owners: [SIGNER, TEAM_OWNERS[0]] })
     await own.teams!.read()
-    expect(await status(own)).toEqual({ offered: false, address: at, on: true, independent: false })
+    expect(await status(own)).toEqual({ offered: false, address: at, on: true, keys: 2, independent: false })
   })
 
   test('a change is one alert, and one more when it is as it should be again; a read that fails is one after three in a row', async () => {
@@ -281,13 +291,95 @@ describe("the reads of the team's Safe, and what the status says of it (#615)", 
   })
 })
 
+describe('the one of beta starts with one signer and grows to two, at the same address (#615)', () => {
+  /** The operator with the one of beta as its configuration says, and an account that is offered it. */
+  const trial = (beta: TeamSafe, o: World = {}) => withFile({ teams: { ...teams, beta }, ...o })
+  const mine = { ...recorded, team: ONE }
+  const status = async (w: ReturnType<typeof world>) => {
+    const s = await w.guardian.status(mine)
+    if (s.state !== 'deployed') throw new Error(s.state)
+    return { ...s.team, independent: s.guardiansIndependent }
+  }
+  const at = ONE.address.toLowerCase()
+  const [asMade, asGrown] = [ONE, GROWN].map(({ owners, threshold, nonce }) => ({ owners: [...owners], threshold, nonce })) as [Partial<Team>, Partial<Team>]
+
+  test('each configuration takes the Safe of its own time and no other: neither on the other side of the change', async () => {
+    expect([GROWN.address, ONE.address === TEAM]).toEqual([ONE.address, false])
+    const asked = async (beta: TeamSafe, team: Partial<Team>) => {
+      const w = world({ registry: baseRegistry, teams: { current: null, beta, former: [] }, held: { [RECOVERY_MODULE]: holding }, team })
+      return [(await status(w)).offered, await code(w.guardian.prepareSetup(mine, { team: true })), w.alerts] as const
+    }
+    expect(await asked(ONE, asMade)).toEqual([true, 'ok', []])
+    expect(await asked(GROWN, asGrown)).toEqual([true, 'ok', []])
+    const during = await asked(ONE, asGrown)
+    expect(during).toEqual([false, 'TEAM_NOT_SAFE', [expect.stringContaining('it is 2 of 2 with 1 transaction sent, and it should be 1 of 1 with 0 transactions sent: something was sent that this configuration does not know of')]])
+    const early = await asked(GROWN, asMade)
+    expect(early).toEqual([false, 'TEAM_NOT_SAFE', [expect.stringContaining('it is 1 of 1 with 0 transactions sent, and it should be 2 of 2 with 1 transaction sent: what this configuration expects has not been done there')]])
+    // With the same owners too: a transaction that is expected and was not sent.
+    const swapped = teamSafe(TEAM_OWNERS, 0n, { owners: TEAM_OWNERS, nonce: 1n })
+    expect(await code(withFile({ teams: { ...teams, current: swapped }, team: { nonce: 0n } }).guardian.prepareSetup({ ...recorded, team: swapped }, { team: true }))).toBe('TEAM_NOT_SAFE')
+    for (const x of [during, early]) expect(x[2][0]).toContain('It is offered to nobody until it is as it should be')
+  })
+
+  test('an account that took it with one signer: before, during and after the change it is named, it counts for nothing and the file beside it does', async () => {
+    const w = trial(ONE, has(ONE.address, FILE))
+    expect(await status(w)).toEqual({ offered: false, address: at, on: true, keys: 1, independent: true })
+    Object.assign(w.team!, asGrown)
+    await w.teams!.read()
+    expect(await status(w)).toEqual({ offered: false, address: at, on: true, keys: 1, independent: true })
+    for (const [team, chain] of [[ONE, asMade], [ONE, asGrown], [GROWN, asGrown]] as const) expect((await status(trial(team, { ...has(ONE.address), team: chain }))).independent).toBe(false)
+    // The operator starts again with the new configuration.
+    const after = trial(GROWN, has(ONE.address, FILE))
+    expect(await status(after)).toEqual({ offered: false, address: at, on: true, keys: 1, independent: true })
+    expect(after.alerts).toEqual([])
+  })
+
+  test('no owner of an account can be one of the Safe it takes, before and after it grows', async () => {
+    const owners = [SIGNER, TEAM_OWNERS[1]]
+    expect(await code(trial(GROWN, { owners }).guardian.prepareSetup(mine, { team: true }))).toBe('TEAM_NOT_SAFE')
+    expect(await code(trial(ONE, { owners: [SIGNER, TEAM_OWNERS[0]] }).guardian.prepareSetup(mine, { team: true }))).toBe('TEAM_NOT_SAFE')
+  })
+
+  test('each of the two Safes is read and said on its own', async () => {
+    const w = trial(ONE, { ...has(TEAM, FILE), team: { nonce: 0n } })
+    await w.teams!.read()
+    expect([w.teams!.good(TEAM_SAFE), w.teams!.good(ONE), w.alerts]).toEqual([true, true, []])
+    // What the chain has is now right for one of them only.
+    w.team!.nonce = 1n
+    await w.teams!.read()
+    expect(w.alerts).toEqual([expect.stringContaining(TEAM), expect.stringContaining(ONE.address)])
+    expect((await w.guardian.status({ ...recorded })).state === 'deployed' && (await status(w))).toMatchObject({ on: true, address: TEAM.toLowerCase(), independent: false })
+  })
+
+  test('what an account is told is from a read of the last minute, one a minute however many ask', async () => {
+    const w = withFile()
+    let now = 0
+    let reads = 0
+    const client = { ...(w.guardian as unknown as { deps: { client: Record<string, unknown> } }).deps.client }
+    const code_ = client.getCode as (a: { address: Address }) => Promise<unknown>
+    client.getCode = (a: { address: Address }) => ((reads += Number(a.address === TEAM)), code_(a))
+    const r = new TeamSafeReads(teams, [{ chainId: 8453, client: client as never, registry: baseRegistry }], () => {}, () => now)
+    await Promise.all([r.read(TEAM_SAFE_FRESH_MS), r.read(TEAM_SAFE_FRESH_MS)])
+    now = TEAM_SAFE_FRESH_MS - 1
+    await r.read(TEAM_SAFE_FRESH_MS)
+    expect(reads).toBe(1)
+    now = TEAM_SAFE_FRESH_MS
+    await r.read(TEAM_SAFE_FRESH_MS)
+    expect(reads).toBe(2)
+    await r.read()
+    expect(reads).toBe(3)
+  })
+})
+
 describe('the account record with the team on it, operator (#615)', () => {
   const ctx = { accountKey: 'k', chainId: 8453, address: SAFE, owners: [SIGNER], saltNonce: '7', passkey: { credentialId: 'unit', x: '0x1', y: '0x1' } } as AccountContext
   /** The operator over the same node and relay, with the account's own context beside it. */
-  const operator = (o: World = {}, c: Partial<AccountContext> = {}) => {
+  /** `settings`: what the operator pulled of beta and of the trial's list, and whether that is recent. Absent: it has no settings. */
+  type Settings = { beta: string[]; trial?: string[] | null; fresh?: boolean }
+  const operator = (o: World = {}, c: Partial<AccountContext> = {}, settings?: Settings) => {
     const w = today(o)
     const acc = { accountKey: 'k', ctx: { ...ctx, ...c }, trusted: true, active: true, grants: [], revoked: [], managedTokenIds: [], depositsAfter: '0', historyFromBlock: '0', epoch: 0, ops: [], seq: 0 } as unknown as AccountState
-    const cfg = { chainId: 8453, registry: baseRegistry, blockTimeMs: 2_000, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, ...(w.teams ? { teamSafe: w.teams } : {}) } as OperatorConfig
+    const cfg = { chainId: 8453, registry: baseRegistry, blockTimeMs: 2_000, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, ...(w.teams ? { teamSafe: w.teams } : {}), ...(settings ? { opsBetaAccounts: () => settings.beta, opsFlags: () => ({ guardian_recovery: true, team_safe_trial: settings.trial === null }), opsScopedFlags: () => ({ guardian_recovery: null, ...(settings.trial === undefined ? {} : { team_safe_trial: settings.trial }) }), opsSettingsFresh: () => settings.fresh !== false } : {}) } as OperatorConfig
     const accounts: Record<string, AccountState> = { k: acc }
     /** What reached the disk, and whether it takes more. */
     const disk = { full: false, guardian: undefined as AccountState['guardian'] }
@@ -297,9 +389,11 @@ describe('the account record with the team on it, operator (#615)', () => {
     }
     const op = new Operator(cfg, (w.guardian as unknown as { deps: { client: never } }).deps.client, { address: stranger } as unknown as Relayer, { state: { accounts }, save } as unknown as StateStore)
     Object.assign(op, { guardianRelayHeld: w.guardian, account: () => ({ acc, live: { safe: SAFE, webauthn: account.webauthn } }) })
-    const add = async (body: Parameters<typeof op.prepareGuardian>[1]) => op.submitGuardian(acc.ctx, approve(live, await op.prepareGuardian(acc.ctx, body)))
+    const add = async (body: Parameters<typeof op.prepareGuardian>[1]) => op.submitGuardian(acc.ctx, { ...approve(live, await op.prepareGuardian(acc.ctx, body)), team: agreed(w) })
     return { op, acc, w, add, accounts, disk }
   }
+  /** What the app's Worker says at the send, when it offers the account the same as this operator. */
+  const agreed = (w: ReturnType<typeof today>) => (w.teams?.safes.beta ?? w.teams?.safes.current)?.address
   /** The two calls of a set-up as the Worker makes them, over HTTP, with nothing but the account's context and the body. */
   const byRoute = async (d: ReturnType<typeof operator>, body: unknown): Promise<{ status: number; body: { code?: string; state?: string } }> => {
     const secret = 'operator-secret-for-tests-only-0123456789'
@@ -311,7 +405,7 @@ describe('the account record with the team on it, operator (#615)', () => {
         return { status: res.status, body: (await res.json()) as never }
       }
       const p = await post('/api/accounts/k/guardian/prepare', body)
-      return p.status === 200 ? await post('/api/accounts/k/guardian', approve(live, p.body)) : p
+      return p.status === 200 ? await post('/api/accounts/k/guardian', { ...approve(live, p.body as never), team: agreed(d.w) }) : p
     } finally {
       server.stop(true)
     }
@@ -331,6 +425,158 @@ describe('the account record with the team on it, operator (#615)', () => {
   /** On record as a file that signed for the account, by a setup that ran at nonce 1; the Safe is at 3. */
   const proved = { address: FILE, at: 'then', proof: { kind: 'file' as const, nonce: '1' } }
   const codeOf = (p: Promise<unknown>) => p.then(() => 'ok', (e: { code?: string }) => e.code)
+
+  describe('which one an account is offered: decided by how it was created, never by what it is now', () => {
+    const asks = async (d: ReturnType<typeof operator>) => {
+      const s = await d.op.guardianStatus(ctx)
+      if (s.state !== 'deployed') throw new Error(s.state)
+      const p = await d.op.prepareGuardian(ctx, { team: true }).catch((e: { code?: string }) => e.code)
+      return [s.team!.offered && s.team!.address, typeof p === 'object' ? p.guardians : p]
+    }
+    /** Of beta, and named one by one, by its key or its Safe. */
+    const onTrial: Settings[] = [{ beta: ['other', 'k'], trial: ['x', 'k'] }, { beta: ['k'], trial: [SAFE.toLowerCase()] }]
+    /** Of beta and not named; named by mistake in production; the flag on for everybody or for an environment; settings that are old, empty, or none yet. */
+    const elsewhere: (Settings | undefined)[] = [
+      { beta: ['k'] },
+      { beta: ['k'], trial: [] },
+      { beta: ['k'], trial: ['other', 'kk', TEAM.toLowerCase()] },
+      { beta: ['other'], trial: ['k'] },
+      { beta: [], trial: ['k'] },
+      { beta: ['k'], trial: null },
+      { beta: ['k'], trial: ['beta', 'prod', '*'] },
+      { beta: ['k'], trial: ['k'], fresh: false },
+      { beta: [] },
+      undefined,
+    ]
+    const offers = (a: Address) => [a.toLowerCase(), [a]]
+
+    test('one created by one signer, before and after it grows: only an account of beta that is named takes it', async () => {
+      for (const beta of [ONE, GROWN]) {
+        const o = { on: [], teams: { current: null, beta, former: [] } }
+        for (const settings of onTrial) {
+          const d = operator(o, {}, settings)
+          expect(await asks(d)).toEqual(offers(beta.address))
+          expect((await d.add({ team: true })).state).toBe('done')
+        }
+        for (const settings of elsewhere) {
+          const x = operator(o, {}, settings)
+          expect([settings, await asks(x)]).toEqual([settings, [false, 'TEAM_NOT_OFFERED']])
+          expect(await codeOf(x.op.prepareGuardian(ctx, { ...(await setUpBody()), team: true }))).toBe('TEAM_NOT_OFFERED')
+          // The file alone is as ever.
+          expect(await codeOf(x.op.prepareGuardian(ctx, await setUpBody()))).toBe('ok')
+        }
+        // Not even when it is named as the one for everybody, which a configuration is not let do.
+        for (const settings of [...onTrial, ...elsewhere]) expect(await asks(operator({ ...o, teams: { current: beta, beta: null, former: [] } }, {}, settings))).toEqual([false, 'TEAM_NOT_OFFERED'])
+      }
+    })
+
+    test('a configuration with no word on how recent its settings are offers it to nobody', async () => {
+      const d = operator({ on: [], teams: { current: null, beta: ONE, former: [] } }, {}, onTrial[0])
+      delete (d.op as unknown as { cfg: OperatorConfig }).cfg.opsSettingsFresh
+      expect(await asks(d)).toEqual([false, 'TEAM_NOT_OFFERED'])
+    })
+
+    test('one created by two is for everybody; with both, each account is offered its own', async () => {
+      for (const settings of [...onTrial, ...elsewhere]) expect(await asks(operator({ on: [] }, {}, settings))).toEqual(offers(TEAM))
+      const two = { on: [], teams: { ...teams, beta: GROWN } }
+      expect(await asks(operator(two, {}, onTrial[0]))).toEqual(offers(GROWN.address))
+      for (const settings of elsewhere) expect(await asks(operator(two, {}, settings))).toEqual(offers(TEAM))
+      // Nobody is offered one of before.
+      expect(await asks(operator({ on: [], teams: { current: null, beta: null, former: [TEAM_SAFE, GROWN] } }, {}, onTrial[0]))).toEqual([false, 'TEAM_NOT_OFFERED'])
+    })
+
+    test('prepared while it was of the trial and no longer one when it is signed: nothing is sent, with another one to offer or none', async () => {
+      for (const current of [null, TEAM_SAFE]) {
+        for (const ends of [(s: Settings) => (s.beta = []), (s: Settings) => (s.trial = undefined), (s: Settings) => (s.trial = null), (s: Settings) => (s.fresh = false)]) {
+          const settings: Settings = { beta: ['k'], trial: ['k'] }
+          const d = operator({ on: [], teams: { current, beta: ONE, former: [] } }, {}, settings)
+          const p = await d.op.prepareGuardian(ctx, { team: true })
+          ends(settings)
+          expect(await codeOf(d.op.submitGuardian(ctx, { ...approve(live, p), team: ONE.address }))).toBe('TEAM_NOT_OFFERED')
+          expect([d.w.sent, d.w.chain.held.get(RECOVERY_MODULE)!.guardians]).toEqual([[], []])
+        }
+      }
+    })
+
+    test("the app says at the send too which one the account can take: another one, or none, sends nothing; the file alone does not depend on it", async () => {
+      for (const team of [undefined, null, TEAM, true, 'x', '']) {
+        const d = operator({ on: [], teams: { ...teams, beta: ONE } }, {}, onTrial[0])
+        for (const body of [{ team: true }, { ...(await setUpBody()), team: true }]) {
+          const p = await d.op.prepareGuardian(ctx, body)
+          expect([team, await codeOf(d.op.submitGuardian(ctx, { ...approve(live, p), team }))]).toEqual([team, 'TEAM_NOT_OFFERED'])
+        }
+        expect([d.w.sent, d.w.chain.held.get(RECOVERY_MODULE)!.guardians]).toEqual([[], []])
+        expect((await d.op.submitGuardian(ctx, { ...approve(live, await d.op.prepareGuardian(ctx, await setUpBody())), team })).state).toBe('done')
+      }
+      const d = operator({ on: [], teams: { ...teams, beta: ONE } }, {}, onTrial[0])
+      expect((await d.op.submitGuardian(ctx, { ...approve(live, await d.op.prepareGuardian(ctx, { team: true })), team: ONE.address.toLowerCase() })).state).toBe('done')
+    })
+
+    test('whoever has it sees it named, with the one key it needs for certain, and can remove it, on the list or not', async () => {
+      for (const settings of [onTrial[0], ...elsewhere]) {
+        for (const beta of [ONE, GROWN]) {
+          const d = operator({ ...has(ONE.address), owners: [SIGNER], teams: { ...teams, beta } }, {}, settings)
+          expect(await d.op.guardianStatus(ctx)).toMatchObject({ team: { on: true, offered: false, address: ONE.address.toLowerCase(), keys: 1 }, foundGuardians: [] })
+          // With one passkey and nothing else to recover with: this one can always go.
+          const p = await d.op.prepareGuardianRemove(ctx, { guardian: ONE.address })
+          expect((await d.op.submitGuardianRemove(ctx, approve(live, p))).state).toBe('done')
+          expect(d.w.chain.held.get(RECOVERY_MODULE)!.guardians).toEqual([])
+        }
+      }
+      const two = operator({ ...has(TEAM), owners: [SIGNER] })
+      expect(await two.op.guardianStatus(ctx)).toMatchObject({ team: { on: true, keys: 2 } })
+      expect(await codeOf(two.op.prepareGuardianRemove(ctx, { guardian: TEAM }))).toBe('GUARDIAN_LAST_METHOD')
+      // Offered, or neither.
+      expect(await operator({ on: [], teams: { ...teams, beta: ONE } }, {}, onTrial[0]).op.guardianStatus(ctx)).toMatchObject({ team: { on: false, offered: true, keys: 1 } })
+      expect(await operator({ on: [] }).op.guardianStatus(ctx)).toMatchObject({ team: { offered: true, keys: 2 } })
+      expect(await operator({ on: [], teams: { current: null, beta: ONE, former: [] } }).op.guardianStatus(ctx)).toMatchObject({ team: { address: null, keys: null } })
+    })
+
+    test('it can be removed too from an account with a Safe on another network, which a recovery file cannot be yet', async () => {
+      const elsewhere = (d: ReturnType<typeof operator>) => Object.assign(d.op, { otherChainSafe: () => true })
+      const d = operator({ ...has(FILE, ONE.address), teams: { ...teams, beta: ONE } })
+      const file = await d.op.prepareGuardianRemove(ctx, { guardian: FILE })
+      elsewhere(d)
+      for (const guardian of [FILE, TEAM, undefined]) expect(await codeOf(d.op.prepareGuardianRemove(ctx, { guardian }))).toBe('GUARDIAN_NOT_OFFERED_REMOTE')
+      expect([await codeOf(d.op.submitGuardianRemove(ctx, approve(live, file))), d.w.sent]).toEqual(['GUARDIAN_NOT_OFFERED_REMOTE', []])
+      const p = await d.op.prepareGuardianRemove(ctx, { guardian: ONE.address })
+      expect((await d.op.submitGuardianRemove(ctx, approve(live, p))).state).toBe('done')
+      expect(d.w.chain.held.get(RECOVERY_MODULE)!.guardians).toEqual([FILE])
+    })
+
+    test('it is no way back to count on: neither the methods of a status, nor its guardians, nor the removal of a signer do', async () => {
+      const status = async (o: World) => {
+        const s = await operator({ owners: [SIGNER], teams: { ...teams, beta: GROWN }, ...o }).op.guardianStatus(ctx)
+        return s.state === 'deployed' ? [s.guardiansIndependent, s.methods] : s.state
+      }
+      const none = { signing: 1, recovery: 0, ok: false }
+      for (const beta of [ONE, GROWN]) expect(await status({ ...has(ONE.address), teams: { ...teams, beta } })).toEqual([false, none])
+      expect(await status({ held: { [RECOVERY_MODULE]: { guardians: [], threshold: 0n } } })).toEqual([true, none])
+      // Beside the file it takes nothing away either, not even while it is not as it should be.
+      const one = { signing: 1, recovery: 1, ok: true }
+      expect([await status(has(FILE)), await status(has(FILE, ONE.address)), await status(has(FILE, TEAM))]).toEqual([[true, one], [true, one], [true, { ...one, recovery: 2 }]])
+      expect(await status({ ...has(FILE, ONE.address), team: { modules: [stranger] } })).toEqual([true, one])
+      // The answer to a removal says it as the status does.
+      const d = operator({ ...has(FILE, ONE.address), owners: [SIGNER, stranger], teams: { ...teams, beta: ONE } })
+      const done = await d.op.submitGuardianRemove(ctx, approve(live, await d.op.prepareGuardianRemove(ctx, { guardian: FILE })))
+      expect(done.status).toMatchObject({ guardians: [ONE.address.toLowerCase()], methods: { signing: 2, recovery: 0, ok: true } })
+      // Both relays of the signers, on Base and on Ethereum, count with this operator's own configuration.
+      Object.assign(d.op, { siblingBackup: {} })
+      const relays = d.op as unknown as Record<'backupOwnerRelay' | 'siblingOwnerRelay', () => { deps: { oneKey: (g: string) => boolean } }>
+      for (const of of ['backupOwnerRelay', 'siblingOwnerRelay'] as const) expect([ONE.address, TEAM, FILE].map((g) => relays[of]().deps.oneKey(g))).toEqual([true, false, false])
+    })
+
+    test('of two that are on, the one that needs one key is the one that is named', async () => {
+      for (const guardians of [[TEAM, ONE.address], [ONE.address, TEAM]]) expect(await operator({ ...has(...guardians), teams: { ...teams, beta: ONE } }).op.guardianStatus(ctx)).toMatchObject({ team: { on: true, address: ONE.address.toLowerCase(), keys: 1 } })
+    })
+
+    test('the one that can always go is never the way back that stays', async () => {
+      const removes = (g: Address, guardians: Address[], beta: TeamSafe | null) => codeOf(operator({ ...has(...guardians), owners: [SIGNER], teams: { ...teams, beta } }, {}, onTrial[0]).op.prepareGuardianRemove(ctx, { guardian: g }))
+      expect(await removes(FILE, [FILE, ONE.address], GROWN)).toBe('GUARDIAN_LAST_METHOD')
+      expect(await removes(ONE.address, [FILE, ONE.address], GROWN)).toBe('ok')
+      expect(await removes(FILE, [FILE, TEAM], null)).toBe('ok')
+    })
+  })
 
   test('the file on record is never replaced: neither the one set at creation nor a later one', async () => {
     const created = operator(has(FILE), { guardian: FILE })

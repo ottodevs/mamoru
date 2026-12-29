@@ -1,9 +1,14 @@
-// otto/mamoru#615: the team's Safe, a real 2-of-2, as a guardian beside the recovery file, through the operator's relays
+// otto/mamoru#615: the team's Safes, real ones, as a guardian beside the recovery file, through the operator's relays
 // (GuardianRelay, GuardianRecoveryRelay) on forks of Base, Ethereum and Monad, against the deployed Safe, factory and module.
 //
-// 1. The Safe is created from its two signers at the same address on the three networks, and reads back as one Mamoru may offer.
-// 2. An account that has its file gets the team's Safe by name, with one approval of its passkey: both are guardians and one is
-//    enough. An account with neither gets both in one approval.
+// 1. The one of beta is created by its first signer at the same address on the three networks, and reads back as one Mamoru may
+//    offer. An account that has its file gets it by name, with one approval of its passkey. That signer alone opens a recovery, and
+//    the passkey cancels it.
+// 2. The first signer adds the second one with the transaction the script prints. The operator says the Safe is not as it should be
+//    until it has the configuration of after, and nobody new gets it meanwhile. The account signs nothing and still has it. One
+//    of the two opens nothing any more; one that was already waiting goes on, and the passkey cancels it.
+//    The one for every account is created with the two: an account that has its file gets it by name, one with neither gets both
+//    in one approval, one guardian is enough, and one of the two people alone opens nothing.
 // 3. The file alone opens a recovery and it finishes after the wait; the passkey cancels one.
 // 4. Both people of the team open one with no file; one of the two cannot; the passkey cancels it, and one that is not cancelled
 //    finishes. Mamoru has no relay for this yet: the call is sent as anybody could send it.
@@ -15,16 +20,16 @@
 //   PATH=$HOME/.foundry/bin:$PATH MAMORU_GUARDIAN_RECOVERY_FORK=1 bun test apps/mamoru-operator/test/guardian-team-fork.test.ts
 // RPC: BASE_FORK_RPC_URL, L1_RPC_URL, MONAD_RPC_URL (public nodes when unset). Nothing is broadcast but to the local anvil.
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { BaseError, concat, encodeFunctionData, type Hex } from 'viem'
+import { BaseError, concat, createWalletClient, encodeFunctionData, http, parseEther, type Hex } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { Address } from '@mamoru/domain'
-import { address } from '@mamoru/registry'
+import { address, safeAbi } from '@mamoru/registry'
 import { backupOwnerChallenge } from '@mamoru/account/backup-owner'
 import { RECOVERY_MODULE, recoveryHash, recoveryTypedData, socialRecoveryModuleAbi } from '@mamoru/account/guardian'
 import { finalizeToPasskeyCall, recoveryPasskeyOwner, recoveryRequestMessage, requestToPasskeyCall } from '@mamoru/account/guardian/recovery'
 import { webAuthnSigner } from '@mamoru/account/safe'
 import { SIGNER_FACTORY } from '@mamoru/account/passkey-owner'
-import { readTeamSafe, teamSafe, type TeamSafeClient } from '@mamoru/account/team-safe'
+import { grownTeamSafe, readTeamSafe, teamSafe, teamSafeFor, type TeamSafeClient, type TeamSafes } from '@mamoru/account/team-safe'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
 import { factorySpec, planFactory } from '../../../packages/scenarios/monad/webauthn-factory.ts'
 import { BackupOwnerRefusal } from '../src/backup-owner.ts'
@@ -40,8 +45,13 @@ const DOMAIN = 'app.mamoru.lol'
 // Synthetic keys: nobody's.
 const people = [privateKeyToAccount(`0x${'5a7e01'.padStart(64, '0')}`), privateKeyToAccount(`0x${'5a7e02'.padStart(64, '0')}`)] as const
 const file = privateKeyToAccount('0x3b1f7c9e2d5a4f60c8e9b2a17d4c6e5f0a9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d')
-const TEAM = teamSafe(people.map((p) => p.address))
-const teams = { current: TEAM, former: [] }
+const ONE = teamSafe([people[0].address])
+const GROWN = grownTeamSafe(ONE, people[1].address)
+const TEAM = GROWN.safe
+/** The one for every account, created with the two. */
+const PAIR = teamSafe(people.map((p) => p.address))
+/** What the environment says before and after the one of beta grows. */
+const [before, after]: [TeamSafes, TeamSafes] = [{ current: null, beta: ONE, former: [] }, { current: null, beta: TEAM, former: [] }]
 
 for (const chain of [FORK_BASE, FORK_ETHEREUM, FORK_MONAD]) {
   describe.skipIf(!RUN)(`the team's Safe as a guardian on a ${chain.name} fork (#615)`, () => {
@@ -53,13 +63,29 @@ for (const chain of [FORK_BASE, FORK_ETHEREUM, FORK_MONAD]) {
     let guardian: GuardianRelay
     let recovery: GuardianRecoveryRelay
     let reads: TeamSafeReads
-    const alerts: string[] = []
+    let alerts: string[] = []
+    /** The operator with that configuration, its first read of the Safe done. */
+    const start = async (teams: TeamSafes) => {
+      const deps = { chainId: fork.chainId, registry: chain.registry, client: fork.pc, relayer: () => fork.relayer, send: fork.send, witnesses: () => 'none' as const }
+      alerts = []
+      reads = new TeamSafeReads(teams, [{ chainId: fork.chainId, client: fork.pc, registry: chain.registry }], (t) => void alerts.push(t))
+      guardian = new GuardianRelay({ ...deps, team: reads })
+      recovery = new GuardianRecoveryRelay({ ...deps, teamSafes: teams })
+      await reads.read()
+    }
+    /** What the account is told of the team once the Safe was read again. */
+    const told = async (at = safe) => {
+      await reads.read()
+      const s = await guardian.status(account(at))
+      if (s.state !== 'deployed') throw new Error(s.state)
+      return { ...s.team, independent: s.guardiansIndependent }
+    }
     /** Created with its file, as onboarding does. */
     let safe: Address
     let n = 0
 
-    /** The account with its file on record, which `safe` has from its creation. */
-    const account = (at = safe) => ({ accountKey: `team-${chain.name}`, safe: at, file: file.address as Address, webauthn: webAuthnSigner(live.x, live.y, chain.registry) })
+    /** An account of the trial with its file on record, which `safe` has from its creation. `trial` false: any other. */
+    const account = (at = safe, trial = true) => ({ accountKey: `team-${chain.name}`, safe: at, team: teamSafeFor(reads.safes, { beta: trial, named: trial }) ?? undefined, file: file.address as Address, webauthn: webAuthnSigner(live.x, live.y, chain.registry) })
     const code = (p: Promise<unknown>) =>
       p.then(
         () => 'ok',
@@ -80,19 +106,19 @@ for (const chain of [FORK_BASE, FORK_ETHEREUM, FORK_MONAD]) {
       return (await recovery.request(account(), { prepareId: t.prepareId, signature }, () => {})).record
     }
     /** What the people of the team sign in their Safe: a Safe message with the module's own hash, in the order of its owners. */
-    const teamSigned = async (who: readonly (typeof people)[number][], nonce: bigint): Promise<Hex> => {
-      const message = recoveryHash({ chainId: fork.chainId, safe, newOwners: [owner.address], nonce, module: RECOVERY_MODULE })
+    const teamSigned = async (who: readonly (typeof people)[number][], nonce: bigint, by = TEAM.address, of = safe): Promise<Hex> => {
+      const message = recoveryHash({ chainId: fork.chainId, safe: of, newOwners: [owner.address], nonce, module: RECOVERY_MODULE })
       const signed = await Promise.all(
         [...who]
           .sort((a, b) => (a.address.toLowerCase() < b.address.toLowerCase() ? -1 : 1))
-          .map((p) => p.signTypedData({ domain: { chainId: fork.chainId, verifyingContract: TEAM.address }, types: { SafeMessage: [{ name: 'message', type: 'bytes' }] }, primaryType: 'SafeMessage', message: { message } })),
+          .map((p) => p.signTypedData({ domain: { chainId: fork.chainId, verifyingContract: by }, types: { SafeMessage: [{ name: 'message', type: 'bytes' }] }, primaryType: 'SafeMessage', message: { message } })),
       )
       return concat(signed)
     }
     const fileSigned = (nonce: bigint) => file.signTypedData(recoveryTypedData({ chainId: fork.chainId, safe, newOwners: [owner.address], nonce, module: RECOVERY_MODULE }))
-    const request = async (guardian: Address, signature: (nonce: bigint) => Promise<Hex>): Promise<{ to: Address; data: Hex }> => {
-      const r = await fork.read(safe)
-      return requestToPasskeyCall({ chainId: fork.chainId, safe, owner, guardian, signature: await signature(r.recoveryNonce), guardians: r.guardians, nonce: r.recoveryNonce, module: RECOVERY_MODULE, registry: chain.registry })
+    const request = async (guardian: Address, signature: (nonce: bigint) => Promise<Hex>, of = safe): Promise<{ to: Address; data: Hex }> => {
+      const r = await fork.read(of)
+      return requestToPasskeyCall({ chainId: fork.chainId, safe: of, owner, guardian, signature: await signature(r.recoveryNonce), guardians: r.guardians, nonce: r.recoveryNonce, module: RECOVERY_MODULE, registry: chain.registry })
     }
     const byTeam = (who: readonly (typeof people)[number][]) => request(TEAM.address, (nonce) => teamSigned(who, nonce))
     /** The module's own call with these approvals, sorted by who gives them as it asks. */
@@ -125,10 +151,6 @@ for (const chain of [FORK_BASE, FORK_ETHEREUM, FORK_MONAD]) {
 
     beforeAll(async () => {
       fork = await startFork(chain)
-      const deps = { chainId: fork.chainId, registry: chain.registry, client: fork.pc, relayer: () => fork.relayer, send: fork.send, witnesses: () => 'none' as const }
-      reads = new TeamSafeReads(teams, [{ chainId: fork.chainId, client: fork.pc, registry: chain.registry }], (t) => void alerts.push(t))
-      guardian = new GuardianRelay({ ...deps, team: reads })
-      recovery = new GuardianRecoveryRelay({ ...deps, teamSafes: teams })
       // Monad has no passkey factory yet: replayed as `monad:deploy-webauthn-factory` does on mainnet.
       for (const step of planFactory(factorySpec(), ((await fork.pc.getCode({ address: SIGNER_FACTORY })) ?? '0x') as Hex).steps) expect((await fork.send(step)).receipt.status).toBe('success')
       safe = await fork.createAccount(live, 0x615bn, file.address)
@@ -137,41 +159,107 @@ for (const chain of [FORK_BASE, FORK_ETHEREUM, FORK_MONAD]) {
     afterAll(() => fork?.stop())
 
     test(
-      'not there yet: nobody can ask for it. Created from its two signers, it is at the one address, and is the Safe it should be',
+      'not there yet: nobody can ask for it. Created by its first signer it is the Safe it should be, and an account takes it with one approval; that signer alone opens a recovery, and the passkey cancels it',
       async () => {
-        expect(await readTeamSafe(fork.pc as unknown as TeamSafeClient, TEAM, chain.registry)).toEqual({ kind: 'none' })
-        await reads.read()
+        const node = fork.pc as unknown as TeamSafeClient
+        expect(await readTeamSafe(node, ONE, chain.registry)).toEqual({ kind: 'none' })
+        await start(before)
         expect(alerts).toEqual([expect.stringContaining('nothing is there')])
-        expect(await guardian.status(account())).toMatchObject({ team: { offered: false, on: false } })
+        expect(await told()).toMatchObject({ offered: false, on: false })
         expect(await code(guardian.prepareSetup(account(), { team: true }))).toBe('TEAM_NOT_SAFE')
-        // Whoever is named first, and whatever the network.
-        expect(teamSafe([people[1].address, people[0].address], 0n, chain.registry)).toEqual(TEAM)
-        expect((await fork.send(TEAM.create)).receipt.status).toBe('success')
-        expect(await readTeamSafe(fork.pc as unknown as TeamSafeClient, TEAM, chain.registry)).toEqual({ kind: 'ok' })
-        // The same address for two other people is not theirs.
-        expect(await readTeamSafe(fork.pc as unknown as TeamSafeClient, { ...TEAM, owners: [people[0].address, file.address] }, chain.registry)).toMatchObject({ kind: 'other' })
-        await reads.read()
+        expect((await fork.send(ONE.create)).receipt.status).toBe('success')
+        expect(await readTeamSafe(node, ONE, chain.registry)).toEqual({ kind: 'ok' })
+        // The same address with somebody else in it is not theirs, and nor is what it will be later.
+        expect(await readTeamSafe(node, { ...ONE, owners: [people[1].address] }, chain.registry)).toMatchObject({ kind: 'other' })
+        expect(await readTeamSafe(node, TEAM, chain.registry)).toMatchObject({ kind: 'other' })
+        expect(await told()).toMatchObject({ offered: true, address: TEAM.address.toLowerCase(), on: false })
         expect(alerts).toHaveLength(2)
-        expect(await guardian.status(account())).toMatchObject({ team: { offered: true, address: TEAM.address.toLowerCase(), on: false } })
+
+        const p = await guardian.prepareSetup(account(), { team: true })
+        expect(p).toMatchObject({ action: 'setup', guardians: [TEAM.address], enables: false })
+        expect((await guardian.submit(account(), 'setup', approve(live, p))).status).toMatchObject({ guardianThreshold: '1', owners: [SIGNER.toLowerCase()], threshold: '1' })
+        expect(await guardiansOf(safe)).toEqual([both, 1n])
+        expect(await told()).toMatchObject({ offered: false, on: true, independent: true })
+
+        expect(await simulated(await byTeam([people[1]]))).toBe('reverts')
+        expect((await fork.send(await byTeam([people[0]]))).receipt.status).toBe('success')
+        expect((await fork.read(safe)).request).toMatchObject({ newOwners: [owner.address], newThreshold: 1n })
+        await cancel()
       },
       LONG,
     )
 
     test(
-      'an account that has its file gets it by name, with one approval; one with neither gets both in one; one guardian is enough',
+      'it grows to two with the printed transaction: "not as it should be" until the configuration says so too, and then the account has it with nothing signed; one of the two opens nothing any more',
       async () => {
-        const p = await guardian.prepareSetup(account(), { team: true })
-        expect(p).toMatchObject({ action: 'setup', guardians: [TEAM.address], enables: false })
-        expect((await guardian.submit(account(), 'setup', approve(live, p))).status).toMatchObject({ guardianThreshold: '1', owners: [SIGNER.toLowerCase()], threshold: '1' })
-        expect(await guardiansOf(safe)).toEqual([both, 1n])
-        expect(await code(guardian.prepareSetup(account(), { team: true }))).toBe('GUARDIAN_PRESENT')
-        expect(await guardian.status(account())).toMatchObject({ team: { offered: false, on: true }, guardiansIndependent: true, methods: { recovery: 2 } })
+        // One that the first signer opened alone waits meanwhile.
+        expect((await fork.send(await byTeam([people[0]]))).receipt.status).toBe('success')
+        const waits = (await fork.read(safe)).request
+        const nonce = await fork.pc.readContract({ address: safe, abi: safeAbi, functionName: 'nonce' })
+        const fresh = await fork.createAccount(live, 0x615dn, file.address)
+
+        // The configuration first: the chain is behind it.
+        await start(after)
+        expect(alerts).toEqual([expect.stringContaining('it is 1 of 1 with 0 transactions sent, and it should be 2 of 2 with 1 transaction sent')])
+        // The file beside it is a way back on its own, whatever the team's Safe is.
+        expect([await told(), await told(fresh)]).toMatchObject([{ offered: false, on: true, independent: true }, { offered: false, on: false }])
+        await start(before)
+
+        // Nobody else can send it as their own, and the first signer sends it from their own wallet.
+        expect(await simulated(GROWN.send)).toBe('reverts')
+        await fork.rpc('anvil_setBalance', [people[0].address, `0x${parseEther('1').toString(16)}`])
+        const own = createWalletClient({ account: people[0], transport: http(fork.url, { timeout: 120_000 }) })
+        const req = await own.prepareTransactionRequest({ to: GROWN.send.to, data: GROWN.send.data, chain: null, type: 'eip1559' })
+        const hash = await fork.pc.sendRawTransaction({ serializedTransaction: await people[0].signTransaction({ ...(req as object), chainId: fork.chainId } as never) })
+        expect((await fork.pc.waitForTransactionReceipt({ hash })).status).toBe('success')
+
+        // The chain first: this operator still has the configuration of before.
+        expect(await told()).toMatchObject({ offered: false, on: true, independent: true })
+        expect(alerts).toEqual([expect.stringContaining('it is 2 of 2 with 1 transaction sent, and it should be 1 of 1 with 0 transactions sent: something was sent that this configuration does not know of')])
+        expect(await told(fresh)).toMatchObject({ offered: false, on: false })
+        expect(await code(guardian.prepareSetup(account(fresh), { team: true }))).toBe('TEAM_NOT_SAFE')
+
+        await start(after)
+        expect(alerts).toEqual([])
+        expect([await told(), await told(fresh)]).toMatchObject([{ offered: false, on: true, address: TEAM.address.toLowerCase(), independent: true }, { offered: true }])
+        // Nothing of the account moved, nor the recovery that waited, which its passkey cancels as any other.
+        expect(await fork.pc.readContract({ address: safe, abi: safeAbi, functionName: 'nonce' })).toBe(nonce)
+        expect([await guardiansOf(safe), (await fork.read(safe)).request]).toEqual([[both, 1n], waits])
+        await cancel()
+        for (const who of people) expect(await simulated(await byTeam([who]))).toBe('reverts')
+        expect(await simulated(await byTeam(people))).toBe('ok')
+      },
+      LONG,
+    )
+
+    test(
+      'the one created with the two is for every account: one that has its file gets it by name, one with neither gets both in one approval, and one of the two people opens nothing',
+      async () => {
+        await start({ ...after, current: PAIR })
+        expect(alerts).toEqual([expect.stringContaining('nothing is there')])
+        const filed = await fork.createAccount(live, 0x615en, file.address)
+        // An account of production is offered this one and never the other.
+        expect([account(filed, false).team, account(filed).team]).toEqual([PAIR, TEAM])
+        expect(await code(guardian.prepareSetup(account(filed, false), { team: true }))).toBe('TEAM_NOT_SAFE')
+        expect((await fork.send(PAIR.create)).receipt.status).toBe('success')
+        await reads.read()
+        expect(alerts).toHaveLength(2)
+        const p = await guardian.prepareSetup(account(filed, false), { team: true })
+        expect(p).toMatchObject({ action: 'setup', guardians: [PAIR.address], enables: false })
+        await guardian.submit(account(filed, false), 'setup', approve(live, p))
+        const now = [file.address.toLowerCase(), PAIR.address.toLowerCase()].sort()
+        expect(await guardiansOf(filed)).toEqual([now, 1n])
+        expect(await code(guardian.prepareSetup(account(filed, false), { team: true }))).toBe('GUARDIAN_PRESENT')
+        expect(await guardian.status(account(filed, false))).toMatchObject({ team: { offered: false, on: true }, guardiansIndependent: true, methods: { recovery: 2 } })
+        const by = (who: readonly (typeof people)[number][]) => request(PAIR.address, (nonce) => teamSigned(who, nonce, PAIR.address, filed), filed)
+        for (const who of [[people[0]], [people[1]], [people[0], people[0]]]) expect(await simulated(await by(who))).toBe('reverts')
+        expect(await simulated(await by(people))).toBe('ok')
 
         const bare = await fork.createAccount(live, 0x615cn)
-        const q = await guardian.prepareSetup(account(bare), { team: true, ...(await fileProof(bare)) })
-        expect(q).toMatchObject({ guardians: [file.address, TEAM.address], enables: true })
-        await guardian.submit(account(bare), 'setup', approve(live, q))
-        expect(await guardiansOf(bare)).toEqual([both, 1n])
+        const q = await guardian.prepareSetup(account(bare, false), { team: true, ...(await fileProof(bare)) })
+        expect(q).toMatchObject({ guardians: [file.address, PAIR.address], enables: true })
+        await guardian.submit(account(bare, false), 'setup', approve(live, q))
+        expect(await guardiansOf(bare)).toEqual([now, 1n])
       },
       LONG,
     )

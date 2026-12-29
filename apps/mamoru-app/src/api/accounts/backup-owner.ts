@@ -18,9 +18,9 @@ import { ownerSetRow, readSafeOwners, settleOwnerSet } from './owner-set.ts'
 import { ownersOf, type AccountRow } from './store.ts'
 import { homeNow, preparedRemoveMismatch, recordRemoval, removalOf, settleRemoval } from './owner-removal.ts'
 import { heldOf, keeps, keptForRemoval } from './session-owners.ts'
-import { withUnusableOwners } from './guardian.ts'
+import { statusForRules } from './guardian.ts'
 import { keepNamedSigner, recordProvenSigner } from './passkeys.ts'
-import { removalVerdict, type SecurityStatus } from '@mamoru/account/security'
+import { removalVerdict } from '@mamoru/account/security'
 import { accountContext, base64url, MAX_BODY_BYTES, OPERATOR_TIMEOUT_MS, operatorSignature, type OperatorFetch } from './operator.ts'
 
 // otto/mamoru#507: a backup owner on the account's Safe (#493), relayed.
@@ -837,12 +837,7 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     if (behind) return behind
     const st = await operatorGet(c, row, 'guardian')
     if (st instanceof Response) return st
-    let status: SecurityStatus | null = null
-    try {
-      status = st.status === 200 ? (JSON.parse((await withUnusableOwners(c.env.DB, row, st, (await approvingPasskeys(c, row))?.counted)).text) as SecurityStatus) : null
-    } catch {
-      status = null
-    }
+    const status = await statusForRules(c.env, row, st, (await approvingPasskeys(c, row))?.counted)
     if (!status || status.state !== 'deployed' || !sameOwners(status.owners.map((o) => getAddress(o)), base)) return apiError(c, 503, 'Mamoru could not read your account just now. Nothing was prepared. Try again in a minute.', 'BACKUP_OWNERS_UNSETTLED')
     const others = await hasOtherSafes(c, row, base)
     const verdict = removalVerdict(status, signer, { kind: 'owner', address: owner }, others)

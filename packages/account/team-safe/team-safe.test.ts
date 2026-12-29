@@ -1,53 +1,120 @@
 import { describe, expect, test } from 'bun:test'
-import { decodeFunctionData, getAddress, keccak256 } from 'viem'
+import { decodeFunctionData, keccak256, zeroAddress } from 'viem'
+import type { Address } from '@mamoru/domain'
 import { address, baseRegistry, entry, ethereumRegistry, monadRegistry, safeAbi, safeProxyFactoryAbi } from '@mamoru/registry'
-import { COMPAT_HANDLER_141, COMPAT_HANDLER_141_CODEHASH, readTeamSafe, SAFE_PROXY_141_CODEHASH, SAFE_PROXY_141_CREATION_CODE, teamSafe, teamSafeAt, teamSafeConfig, teamSafesFromEnv } from './index.ts'
+import { COMPAT_HANDLER_141, COMPAT_HANDLER_141_CODEHASH, grownTeamSafe, isOneKeyTeam, readTeamSafe, SAFE_PROXY_141_CODEHASH, SAFE_PROXY_141_CREATION_CODE, teamSafe, teamSafeAt, teamSafeConfig, teamSafeFor, teamKeys, teamSafesFromEnv } from './index.ts'
 import { COMPAT_HANDLER_141_CODE, SAFE_L2_141_CODE, SAFE_PROXY_141_CODE } from '../../scenarios/team-safe/code.ts'
 
 // otto/mamoru#615: the address of the team's Safe and what may be offered as it. The checks against a chain, one by one, are in
 // apps/mamoru-operator/test/guardian-team.test.ts; against a real Safe, in guardian-team-fork.test.ts.
 
-const A = '0x5A7E000000000000000000000000000000000001'
-const B = '0x5a7E000000000000000000000000000000000002'
+const A: Address = '0x5A7E000000000000000000000000000000000001'
+const B: Address = '0x5a7E000000000000000000000000000000000002'
+const C = '0x5A7e000000000000000000000000000000000003'
 
 describe("the team's Safe", () => {
-  test('its address is the one the canonical factory answers on the three networks, whoever is named first', () => {
+  test('its address is the one the canonical factory answers on the three networks, for one owner and for two; it is kept as it grows', () => {
     // Asked with eth_call to `createProxyWithNonce` on Base, Ethereum and Monad on 29 Dec 2026 (bun run team:safe).
-    const at = '0x4B57567E2Ab331eCa3D98739918BA1d2de033114'
-    for (const registry of [baseRegistry, ethereumRegistry, monadRegistry]) expect([teamSafe([A, B], 0n, registry).address, teamSafe([B, A], 0n, registry).address]).toEqual([at, at])
-    expect(teamSafe([A, B], 1n).address).not.toBe(at)
+    const [one, two]: [Address, Address] = ['0xD08e3141c12d50027776335aE50df965449790bc', '0x4B57567E2Ab331eCa3D98739918BA1d2de033114']
+    for (const registry of [baseRegistry, ethereumRegistry, monadRegistry]) {
+      const alone = teamSafe([A], 0n, undefined, registry)
+      const grown = grownTeamSafe(alone, B, registry).safe
+      expect([alone.address, grown.address, ...[[A, B], [B, A]].map((x) => teamSafe(x, 0n, undefined, registry).address)]).toEqual([one, one, two, two])
+      expect(teamSafe([A], 0n, { owners: [B, A], nonce: 1n }, registry)).toEqual(grown)
+      expect([alone.owners, alone.threshold, alone.nonce, grown.owners, grown.threshold, grown.nonce, grown.created.owners]).toEqual([[A], 1n, 0n, [A, B], 2n, 1n, [A]])
+    }
+    // The second signer alone makes another one, and so does another salt.
+    for (const other of [teamSafe([B]), teamSafe([A], 1n)]) expect(other.address).not.toBe(one)
     expect(keccak256(SAFE_PROXY_141_CREATION_CODE)).toBe('0x1856e0ee08399d74e0ea0b03adca210aeade6f748969ac023cdcb4dd62dcaf5f')
   })
 
-  test('its one transaction asks the factory for a Safe of the two, both needed, with nothing else in it', () => {
-    const s = teamSafe([B, A], 7n)
-    expect(s.create.to).toBe(address('SafeProxyFactory_141', baseRegistry))
-    const create = decodeFunctionData({ abi: safeProxyFactoryAbi, data: s.create.data })
-    const [singleton, initializer, salt] = create.args as readonly [string, `0x${string}`, bigint]
-    expect([create.functionName, singleton, salt]).toEqual(['createProxyWithNonce', address('SafeL2_141', baseRegistry), 7n])
-    const zero = '0x0000000000000000000000000000000000000000'
-    expect(decodeFunctionData({ abi: safeAbi, data: initializer })).toEqual({ functionName: 'setup', args: [s.owners, 2n, zero, '0x', COMPAT_HANDLER_141, zero, 0n, zero] })
+  test('the transaction that creates it asks the factory for a Safe of its owners, all needed, with nothing else in it', () => {
+    for (const who of [[A], [B, A]]) {
+      const s = teamSafe(who, 7n)
+      expect(s.create.to).toBe(address('SafeProxyFactory_141', baseRegistry))
+      const create = decodeFunctionData({ abi: safeProxyFactoryAbi, data: s.create.data })
+      const [singleton, initializer, salt] = create.args as readonly [string, `0x${string}`, bigint]
+      expect([create.functionName, singleton, salt]).toEqual(['createProxyWithNonce', address('SafeL2_141', baseRegistry), 7n])
+      expect(decodeFunctionData({ abi: safeAbi, data: initializer })).toEqual({ functionName: 'setup', args: [who.length === 1 ? [A] : [A, B], BigInt(who.length), zeroAddress, '0x', COMPAT_HANDLER_141, zeroAddress, 0n, zeroAddress] })
+    }
+    // Grown, it is still the one that was created so.
+    expect(grownTeamSafe(teamSafe([A], 7n), B).safe.create).toEqual(teamSafe([A], 7n).create)
   })
 
-  test('refused: one signer, three, the same one twice, a reserved or malformed address', () => {
-    for (const signers of [[A], [A, B, A], [A, A.toLowerCase()], [A, '0x0000000000000000000000000000000000000001'], [A, '0x12']]) expect(() => teamSafe(signers)).toThrow()
+  test('the one that adds the second signer is a plain call of the Safe to itself, approved by the first one as its sender, and nothing else', () => {
+    const g = grownTeamSafe(teamSafe([A]), B)
+    expect(decodeFunctionData({ abi: safeAbi, data: g.call.data })).toEqual({ functionName: 'addOwnerWithThreshold', args: [B, 2n] })
+    expect([g.call.to, g.send.to, g.send.from]).toEqual([g.safe.address, g.safe.address, A])
+    const by = `0x${A.slice(2).toLowerCase().padStart(64, '0')}${'0'.repeat(64)}01` as const
+    expect(decodeFunctionData({ abi: safeAbi, data: g.send.data })).toEqual({ functionName: 'execTransaction', args: [g.safe.address, 0n, g.call.data, 0, 0n, 0n, 0n, zeroAddress, zeroAddress, by] })
+    for (const full of [g.safe, teamSafe([A, B])]) expect(() => grownTeamSafe(full, C)).toThrow('two signers already')
+    expect(() => grownTeamSafe(teamSafe([A]), A)).toThrow('the same address')
   })
 
-  test('each signer with its EIP-55 checksum: one written without it, or with one letter wrong, makes no Safe', () => {
-    for (const bad of [A.toLowerCase(), A.replace('A', 'a'), A.replace('E', 'e')]) expect(() => teamSafe([bad, B])).toThrow('EIP-55')
+  test('refused: no signer, three, the same one twice, a reserved, malformed or unchecked address, others with nothing sent, two that become one', () => {
+    for (const who of [[], [A, B, C], [A, A]]) {
+      expect(() => teamSafe(who)).toThrow()
+      expect(() => teamSafe([A], 0n, { owners: who, nonce: 1n })).toThrow()
+    }
+    for (const bad of [zeroAddress, '0x0000000000000000000000000000000000000001', '0x12', A.toLowerCase(), A.replace('A', 'a'), A.replace('E', 'e')]) {
+      expect(() => teamSafe([bad])).toThrow('a signer is')
+      expect(() => teamSafe([A], 0n, { owners: [A, bad], nonce: 1n })).toThrow('a signer is')
+    }
+    for (const owners of [[A, B], [B]]) expect(() => teamSafe([A], 0n, { owners, nonce: 0n })).toThrow('has sent no transaction')
+    expect(() => teamSafe([A, B], 0n, { owners: [A], nonce: 1n })).toThrow('needs two')
+    // A signer can be changed for another by a transaction.
+    expect(teamSafe([A, B], 0n, { owners: [C, B], nonce: 1n })).toMatchObject({ address: teamSafe([A, B]).address, owners: [B, C], threshold: 2n })
   })
 
-  test('configured by its two people and its salt: none is none, and a value that cannot be read is an error, not "none"', () => {
-    for (const env of [{}, { MAMORU_TEAM_SAFE: ' ' }, { MAMORU_TEAM_SAFE: '', MAMORU_TEAM_SAFE_FORMER: '' }]) expect(teamSafesFromEnv(env)).toBeNull()
+  test('configured by how each was created and, once it changed, what it must be now: none is none, and a value that cannot be read is an error, not "none"', () => {
+    for (const env of [{}, { MAMORU_TEAM_SAFE: ' ' }, { MAMORU_TEAM_SAFE: '', MAMORU_TEAM_SAFE_BETA: '', MAMORU_TEAM_SAFE_FORMER: '' }]) expect(teamSafesFromEnv(env)).toBeNull()
     const [now, old] = [teamSafe([A, B], 3n), teamSafe([A, B])]
-    const read = teamSafesFromEnv({ MAMORU_TEAM_SAFE: `${B}, ${A}, 3`, MAMORU_TEAM_SAFE_FORMER: `${teamSafeConfig(old)};` })
-    expect(read).toEqual({ current: now, former: [old] })
-    expect(teamSafesFromEnv({ MAMORU_TEAM_SAFE: teamSafeConfig(now) })).toEqual({ current: now, former: [] })
-    expect(teamSafesFromEnv({ MAMORU_TEAM_SAFE_FORMER: teamSafeConfig(old) })).toEqual({ current: null, former: [old] })
-    for (const bad of [now.address, `${A},${B}`, `${A},${B},`, `${A},${B},0x1`, `${A},${B},1,2`, `${A},${A},0`, `${A.toLowerCase()},${B},0`, `${A},${B},0;${A},${B},1`, 'none']) expect(() => teamSafesFromEnv({ MAMORU_TEAM_SAFE: bad })).toThrow('MAMORU_TEAM_SAFE')
-    expect(() => teamSafesFromEnv({ MAMORU_TEAM_SAFE: teamSafeConfig(now), MAMORU_TEAM_SAFE_FORMER: teamSafeConfig(now) })).toThrow('offered now')
+    const beta = teamSafe([A], 3n)
+    const grown = grownTeamSafe(beta, B).safe
+    expect([now, beta, grown].map(teamSafeConfig)).toEqual([`${A},${B},3`, `${A},3`, `${A},3/${A},${B},2,1`])
+    const read = teamSafesFromEnv({ MAMORU_TEAM_SAFE: ` ${B}, ${A}, 3 `, MAMORU_TEAM_SAFE_BETA: `${A},3 / ${B}, ${A}, 2, 1`, MAMORU_TEAM_SAFE_FORMER: `${teamSafeConfig(old)};${B},0;` })
+    expect(read).toEqual({ current: now, beta: grown, former: [old, teamSafe([B])] })
+    expect(teamSafesFromEnv({ MAMORU_TEAM_SAFE_BETA: teamSafeConfig(beta) })).toEqual({ current: null, beta, former: [] })
+    // As it was created, said in full.
+    expect(teamSafesFromEnv({ MAMORU_TEAM_SAFE_BETA: `${A},3/${A},1,0` })?.beta).toEqual(beta)
+    expect(teamSafesFromEnv({ MAMORU_TEAM_SAFE_FORMER: teamSafeConfig(grown) })).toEqual({ current: null, beta: null, former: [grown] })
+    const wrong = [now.address, 'none', A, `${A},${B}`, `${A},${B},`, `${A},${B},0x1`, `${A},${B},1,2`, `${A},${B},03`, `${A},${B},0/`, `${A},${B},0/2,1`, `${A},${B},0/${A},${B},2`, `${A},${B},0/${A},${B},2,1,`, `${A},${B},0/${A},${B},2,1/${A},${B},2,1`]
+    // Read, and not a Safe there can be: fewer needed than there are, more, a second one with nothing sent, two that become one.
+    const impossible = [`${A},${A},0`, `${A.toLowerCase()},${B},0`, `${A},${B},${C},0`, `${A},0/${A},${B},1,1`, `${A},0/${A},2,1`, `${A},0/${A},0,0`, `${A},0/${A},${B},2,0`, `${A},0/${B},1,0`, `${A},0/${A},${B},${C},3,2`, `${A},${B},0/${A},1,1`]
+    for (const name of ['MAMORU_TEAM_SAFE', 'MAMORU_TEAM_SAFE_BETA', 'MAMORU_TEAM_SAFE_FORMER']) for (const bad of [...wrong, ...impossible]) expect(() => teamSafesFromEnv({ [name]: bad })).toThrow(name)
+    for (const name of ['MAMORU_TEAM_SAFE', 'MAMORU_TEAM_SAFE_BETA']) expect(() => teamSafesFromEnv({ [name]: `${A},${B},0;${A},${B},1` })).toThrow('one Safe each')
+    // Never for everybody, before or after it grows.
+    for (const one of [beta, grown]) expect(() => teamSafesFromEnv({ MAMORU_TEAM_SAFE: teamSafeConfig(one) })).toThrow('only a Safe created with two owners')
+    // The same one twice, also when it grew in between.
+    for (const twice of [{ MAMORU_TEAM_SAFE: `${A},${B},0`, MAMORU_TEAM_SAFE_BETA: `${B},${A},0` }, { MAMORU_TEAM_SAFE_BETA: teamSafeConfig(grown), MAMORU_TEAM_SAFE_FORMER: teamSafeConfig(beta) }]) expect(() => teamSafesFromEnv(twice)).toThrow('the same Safe twice')
     // Whichever of them an address is, in any case; and nobody else's.
-    expect([teamSafeAt(read, now.address.toLowerCase()), teamSafeAt(read, old.address), teamSafeAt(read, A), teamSafeAt(null, now.address)]).toEqual([now, old, undefined, undefined])
+    expect([teamSafeAt(read, now.address.toLowerCase()), teamSafeAt(read, beta.address), teamSafeAt(read, old.address), teamSafeAt(read, A), teamSafeAt(null, now.address)]).toEqual([now, grown, old, undefined, undefined])
+  })
+
+  test('which one an account is offered goes by how it was created: one that grew is only for the accounts of beta named for it', () => {
+    const [now, one] = [teamSafe([A, B]), teamSafe([A])]
+    const grown = grownTeamSafe(one, B).safe
+    const offered = (teams: Parameters<typeof teamSafeFor>[0]) => {
+      const rest = [{ beta: true, named: false }, { beta: false, named: true }, { beta: false, named: false }].map((a) => teamSafeFor(teams, a))
+      // Of beta and not named, named by mistake in production, or neither: the same answer.
+      expect(new Set(rest).size).toBe(1)
+      return [teamSafeFor(teams, { beta: true, named: true }), rest[0]!]
+    }
+    expect(offered({ current: now, beta: null, former: [] })).toEqual([now, now])
+    for (const beta of [one, grown]) {
+      expect(offered({ current: null, beta, former: [now] })).toEqual([beta, null])
+      expect(offered({ current: now, beta, former: [] })).toEqual([beta, now])
+      expect(offered({ current: beta, beta: null, former: [] })[1]).toBeNull()
+    }
+    // Its two signers changed since, both of them signing for it.
+    const changed = teamSafe([A, B], 0n, { owners: [B, C], nonce: 2n })
+    expect(offered({ current: changed, beta: null, former: [] })[1]).toBe(changed)
+    for (const none of [{ current: null, beta: null, former: [now, grown] }, null, undefined]) expect(offered(none)).toEqual([null, null])
+    // The keys it needs for certain, whatever it is now.
+    expect([now, changed, one, grown].map(teamKeys)).toEqual([2, 2, 1, 1])
+    const all = { current: now, beta: grown, former: [teamSafe([B])] }
+    expect([now.address, grown.address.toLowerCase(), teamSafe([B]).address, A].map((a) => isOneKeyTeam(all, a))).toEqual([false, true, true, false])
+    expect(isOneKeyTeam(null, one.address)).toBe(false)
   })
 
   test('the codes it accepts are the ones on the three networks', () => {

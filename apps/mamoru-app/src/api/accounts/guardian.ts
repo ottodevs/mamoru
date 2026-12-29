@@ -4,12 +4,12 @@ import type { Address } from '@mamoru/domain'
 import { backupOwnerChallenge, BackupOwnerError, safeTxHashOf, SENTINEL, verifyBackupProof, type BackupProof } from '@mamoru/account/backup-owner'
 import { guardianSetupMismatch, isCancelRecoveryOnly, isGuardianSetupOnly, isRevokeGuardianOnly, preparedModule, prevGuardianOf, recoveryModule, recoveryModules, type ModuleHolds, type PreparedGuardians } from '@mamoru/account/guardian'
 import { address, baseRegistry, monadRegistry } from '@mamoru/registry'
-import { teamSafeAt } from '@mamoru/account/team-safe'
+import { teamKeys, teamOf, teamSafeAt, teamSafeFor, type TeamSafe, type TeamSafes } from '@mamoru/account/team-safe'
 import { v4RemoteGuardianHash, v4RemoteGuardianTx } from '@mamoru/account/guardian/remote'
 import type { RemoteSpec } from '@mamoru/domain'
 import { verifyRemote, type RemoteRegistry, defaultRemoteRegistry } from '../remote.ts'
 import type { AppEnv } from '../context.ts'
-import { liveFunds, operatorUrlFor, teamSafes, type Db } from '../env.ts'
+import { liveFunds, operatorUrlFor, teamSafes, type Db, type Env } from '../env.ts'
 import { accountNotFound, apiError } from '../errors.ts'
 import { SLEEVE_KEY } from '../onboarding/account.ts'
 import { BASE, ownedSleeve } from '../sleeves.ts'
@@ -69,6 +69,16 @@ type Prepared = { safe?: unknown; chainId?: unknown; safeTxHash?: unknown; actio
 async function fileOffered(db: Parameters<typeof accountFlagsFor>[0], row: { account_key: string; address: string; env?: string | null }): Promise<boolean> {
   const f = await accountFlagsFor(db, ['guardian_recovery', 'recovery_alert_banner'], { accountKey: row.account_key, address: row.address, env: row.env })
   return f.guardian_recovery === true && f.recovery_alert_banner === true
+}
+
+/**
+ * otto/mamoru#615: the team's Safe this account can be offered now, asked at the status, the prepare and the send. The one that one
+ * signer created only when /ops names this very account (`team_safe_trial`) and its row is of beta.
+ */
+async function teamOffered(db: Parameters<typeof accountFlagsFor>[0], teams: TeamSafes | null, row: { account_key: string; address: string; env?: string | null }): Promise<TeamSafe | null> {
+  const beta = row.env === 'beta'
+  const named = !!teams?.beta && beta && (await accountFlagsFor(db, ['team_safe_trial'], { accountKey: row.account_key, address: row.address, env: row.env })).team_safe_trial === true
+  return teamSafeFor(teams, { beta, named })
 }
 
 /**
@@ -211,6 +221,28 @@ export async function withUnusableOwners(db: Db, row: Pick<AccountRow, 'account_
   return { ...r, text: JSON.stringify({ ...(body as Record<string, unknown>), unusableOwners, ownerKinds }) }
 }
 
+/**
+ * otto/mamoru#615: the operator's status as the rules of this side read it, for whatever asks how many ways in an account has. Its
+ * owners by what Mamoru knows of them here (`withUnusableOwners`), and the team's Safe by this side's own configuration, so
+ * one that needs a single key is known for that whatever the operator says of it. Null when it is not a status, or could not be told.
+ */
+export async function statusForRules(env: Env, row: Pick<AccountRow, 'account_key' | 'owners_json'>, r: { status: number; text: string; type: string }, counted?: ReadonlySet<string>): Promise<SecurityStatus | null> {
+  if (r.status !== 200) return null
+  try {
+    const status = JSON.parse((await withUnusableOwners(env.DB, row, r, counted)).text) as SecurityStatus | null
+    return status?.state === 'deployed' ? { ...status, team: teamHere(teamSafes(env), status) } : status
+  } catch (e) {
+    console.error('guardian status not read', e instanceof Error ? e.message : String(e))
+    return null
+  }
+}
+
+/** The team's Safe that a deployed status has on, by this side's own configuration; none is offered here. */
+function teamHere(teams: TeamSafes | null, status: Extract<SecurityStatus, { state: 'deployed' }>) {
+  const on = status.moduleEnabled ? teamOf(teams, status.guardians) : undefined
+  return { offered: false, address: on?.address.toLowerCase() ?? null, on: !!on, keys: on ? teamKeys(on) : null }
+}
+
 /** RC-07: the status with the passkeys that approve on each Safe now; a status that is not a deployed Safe's passes as it came. */
 function withPasskeysOn(r: { status: number; text: string; type: string }, passkeysOn: PasskeysOnSafe[] | null): { status: number; text: string; type: string } {
   if (!passkeysOn) return r
@@ -344,13 +376,14 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
       return r
     }
     if (body?.state !== 'deployed') return r
-    const team = { offered: false, address: null as string | null, on: false }
+    let team: ReturnType<typeof teamHere> = { offered: false, address: null, on: false, keys: null }
     try {
       const teams = teamSafes(c.env)
-      const on = body.moduleEnabled ? body.guardians.find((g) => teamSafeAt(teams, g)) : undefined
-      const now = teams?.current?.address.toLowerCase()
-      if (on) Object.assign(team, { on: true, address: on.toLowerCase() })
-      else if (now && body.team?.offered === true && body.team.address?.toLowerCase() === now && (await fileOffered(c.env.DB, row))) Object.assign(team, { offered: true, address: now })
+      team = teamHere(teams, body)
+      if (!team.on && teams && body.team?.offered === true) {
+        const now = await teamOffered(c.env.DB, teams, row)
+        if (now && body.team.address?.toLowerCase() === now.address.toLowerCase() && (await fileOffered(c.env.DB, row))) team = { offered: true, address: now.address.toLowerCase(), on: false, keys: teamKeys(now) }
+      }
     } catch (e) {
       console.error('team Safe not told', e instanceof Error ? e.message : String(e))
     }
@@ -531,7 +564,7 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     if (row.guardian && !teamAlone) return apiError(c, 409, 'Your account already has a recovery file.', 'GUARDIAN_PRESENT')
     if (!(await fileOffered(c.env.DB, row))) return apiError(c, 409, 'A recovery file cannot be set up for this account yet.', 'GUARDIAN_NOT_OFFERED')
     if (body instanceof Response) return body
-    const team = asksTeam ? teamSafes(c.env)?.current?.address : undefined
+    const team = asksTeam ? (await teamOffered(c.env.DB, teamSafes(c.env), row))?.address : undefined
     if (asksTeam && !team) return apiError(c, 409, 'The Mamoru Team cannot be added to this account yet.', 'TEAM_NOT_OFFERED')
     if (teamAlone) return checked(c, row, 'setup', team!, await operatorPrepare(c, row, 'guardian/prepare', JSON.stringify({ team: true })))
     const nonce = typeof body.nonce === 'string' ? body.nonce : ''
@@ -584,7 +617,9 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     // Checked again at the send, after the body has arrived: the flags may have been withdrawn since the challenge, or
     // while the request was uploading (#512 review rounds 2 and 3).
     if (!(await fileOffered(c.env.DB, row))) return apiError(c, 409, 'A recovery file cannot be set up for this account yet.', 'GUARDIAN_NOT_OFFERED')
-    const r = await operatorSend(c, row, 'guardian', JSON.stringify(body), body.credentialId)
+    // Which guardians the held setup adds only the operator knows: it is told the team's Safe this account can take now, or none.
+    const team = (await teamOffered(c.env.DB, teamSafes(c.env), row))?.address ?? null
+    const r = await operatorSend(c, row, 'guardian', JSON.stringify({ ...body, team }), body.credentialId)
     return r instanceof Response ? r : pass(r)
   })
 
@@ -673,12 +708,7 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     const guardian = getAddress(body.guardian) as Address
     const st = await operatorCall(c, row, 'GET', 'guardian', '', true)
     if (st instanceof Response) return st
-    let status: SecurityStatus | null = null
-    try {
-      status = st.status === 200 ? (JSON.parse((await withUnusableOwners(c.env.DB, row, st, (await approvingPasskeys(c, row))?.counted)).text) as SecurityStatus) : null
-    } catch {
-      status = null
-    }
+    const status = await statusForRules(c.env, row, st, (await approvingPasskeys(c, row))?.counted)
     if (!status || status.state !== 'deployed') return apiError(c, 503, 'Mamoru could not read your account just now. Nothing was prepared. Try again in a minute.', 'SIGNER_NOT_READ')
     const owners = status.owners.map((o) => getAddress(o) as Address)
     const signer = hintedOwner(await approvalsOf(c, row, 'owner'), owners) ?? address('SafeWebAuthnSharedSigner', baseRegistry)

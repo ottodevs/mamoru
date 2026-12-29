@@ -2,7 +2,9 @@ import { createHash, createPublicKey, verify } from 'node:crypto'
 import { beforeEach, describe, expect, test } from 'bun:test'
 import type { Address, FundingView, StrategyChallenge, StrategyView } from '@mamoru/domain'
 import type { SecurityStatus } from '@mamoru/account/security'
+import { teamSafe, teamSafeConfig } from '@mamoru/account/team-safe'
 import { accountStrategies } from '../../src/api/engine-settings.ts'
+import { getAddress } from 'viem'
 import { ORIGIN } from './helpers.ts'
 import { assertion, K1, K2, K3, SHARED, world, type Key } from './second-passkey-world.ts'
 
@@ -338,6 +340,20 @@ describe('S-13: two ways back in (ST-17)', () => {
     await refused(ask(), 409, 'STRATEGY_NEEDS_WAY_BACK')
     bend = {}
     expect((await send({ ...VAULT, ...signed(K1, await asked()) })).status).toBe(200)
+  })
+
+  test("the team's Safe that one key controls is no way back to choose with, whatever the operator says of it (#615)", async () => {
+    const one = teamSafe([getAddress(WALLET)])
+    const c = await asked()
+    w.h.env.MAMORU_TEAM_SAFE_BETA = teamSafeConfig(one)
+    bend = { guardians: [one.address.toLowerCase()] }
+    await refused(ask(), 409, 'STRATEGY_NEEDS_WAY_BACK')
+    await refused(send({ ...VAULT, ...signed(K1, c) }), 409, 'STRATEGY_NEEDS_WAY_BACK')
+    bend = { guardians: [`0x5a7e${'f1'.repeat(18)}`, one.address.toLowerCase()] }
+    expect((await ask()).status).toBe(200)
+    delete w.h.env.MAMORU_TEAM_SAFE_BETA
+    bend = { guardians: [one.address.toLowerCase()] }
+    expect((await ask()).status).toBe(200)
   })
 
   test('a recovery that waits, a Safe held by others and a guardian that is not independent refuse it', async () => {

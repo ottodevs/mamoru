@@ -17,6 +17,7 @@ import { createSignerTx, execCall, resolveApprover, signerSeen, UNREAD, type App
 import { execTransactionData, type SafeTx } from '@mamoru/account/safe'
 import { BackupOwnerError, changeLanded, followerBackup, isAddOwnerOnly, isOwnerChangeOnly, planBackupOwner, planRemoveOwner, readSafe, safeTxHashOf, sameOwners, SENTINEL, verifyBackupProof, type BackupProof, type OwnerChange, type OwnerClient, type FollowerBackup, type SafeTarget, type VerifiedBackup } from '@mamoru/account/backup-owner'
 import { guardianMethods, readGuardian, type GuardianClient } from '@mamoru/account/guardian'
+import { guardiansThatCount } from '@mamoru/account/security'
 
 /** How long a prepared backup add can be signed. */
 export const BACKUP_PREPARE_TTL_MS = 5 * 60_000
@@ -131,6 +132,8 @@ export type BackupRelayDeps = {
   send: (tx: { to: Address; data: Hex }, onSigned: (hash: Hex, nonce: number) => void) => Promise<{ hash: Hex; receipt: TransactionReceipt }>
   /** otto/mamoru#498: the persisted add in flight per account. */
   inFlight: InFlightStore
+  /** otto/mamoru#615: the guardian is the team's Safe that one key controls: no way back to count on when a signer goes. */
+  oneKey: (guardian: string) => boolean
   now?: () => number
   /** otto/mamoru#539: blocks under the head an add in flight is read at (default: BACKUP_CONFIRM_SECONDS of this chain). */
   confirmations?: bigint
@@ -265,7 +268,7 @@ export class BackupOwnerRelay {
     const rm = step as Extract<typeof step, { kind: 'remove' }>
     if (intended && !sameOwners(rm.expectedOwners, intended)) refuse(409, 'BACKUP_ORDER_MISMATCH', 'this Safe would not end with the same owners, in the same order, as your Safe on Base: nothing was prepared')
     // The account rule on this Safe after the removal: one method can be lost and the rest still sign or recover.
-    if (!guardianMethods({ ...read, owners: rm.expectedOwners }).ok) refuse(409, 'SIGNER_LAST_METHOD', 'removing this signer would leave this Safe with one way to sign and no way to recover: add another signer first')
+    if (!guardianMethods(guardiansThatCount({ ...read, owners: rm.expectedOwners }, this.deps.oneKey)).ok) refuse(409, 'SIGNER_LAST_METHOD', 'removing this signer would leave this Safe with one way to sign and no way to recover: add another signer first')
     if (!isOwnerChangeOnly(rm.tx, account.safe, { op: 'remove', owner, prev: rm.prev })) throw new Error('backup-owner: the planned transaction is not the removal alone')
     return this.hold(account, { op: 'remove', owner, prev: rm.prev }, rm.tx, rm.safeTxHash, read.owners, rm.expectedOwners)
   }

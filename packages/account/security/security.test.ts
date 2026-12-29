@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { getAddress } from 'viem'
 import type { GuardianStatusJson } from '../guardian/index.ts'
-import { accountSecurity, levelWith, removalVerdict, securityNotice, signersOf, unknownGuardians, waitingUnread, type SecurityStatus } from './index.ts'
+import { accountSecurity, guardiansThatCount, levelWith, removalVerdict, securityNotice, signersOf, unknownGuardians, waitingUnread, type SecurityStatus } from './index.ts'
 
 // otto/mamoru#493: the account's security level, from the guardian status read from chain and the kit flag only.
 const SIGNER = '0x94a4f6affbd8975951142c3999aeab7ecee555c2'
@@ -295,5 +295,54 @@ describe('signer removal verdict', () => {
       { kind: 'wallet', address: WALLET, primary: false, usable: true },
       { kind: 'recovery-file', address: FILE },
     ])
+  })
+})
+
+// otto/mamoru#615: `team.keys` 1: that Safe can recover the account, and nothing is allowed because it is there.
+describe("the team's Safe that one key controls is no way back to count on", () => {
+  const ONE = '0x5a7ec1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1'
+  const team = (keys: 1 | 2 | undefined, address = ONE) => ({ team: { offered: false, address, on: true, ...(keys ? { keys } : {}) } })
+  const code = (s: Deployed, target: Parameters<typeof removalVerdict>[2]) => {
+    const v = removalVerdict(s, SIGNER, target, false)
+    return v.ok ? 'ok' : v.code
+  }
+  const said = (s: Deployed) => [level(s).level, level(s).reason, level(s).recoveryFile, level(s).invariant]
+
+  test('what counts: the others, with the threshold as it was; with none left, nobody recovers', () => {
+    const one = (g: string) => g === ONE
+    const both = { guardians: [FILE, ONE], guardianThreshold: 1n, owners: [SIGNER] }
+    expect(guardiansThatCount(both, one)).toEqual({ ...both, guardians: [FILE] })
+    expect(guardiansThatCount({ guardians: [ONE], guardianThreshold: 1n }, one)).toEqual({ guardians: [], guardianThreshold: 0n })
+    expect(guardiansThatCount({ guardians: [ONE], guardianThreshold: '1' }, one)).toEqual({ guardians: [], guardianThreshold: '0' })
+    expect(guardiansThatCount({ guardians: [FILE, ONE], guardianThreshold: '2' }, one)).toEqual({ guardians: [FILE], guardianThreshold: '2' })
+    expect(guardiansThatCount(both, () => false)).toBe(both)
+  })
+
+  test('the score: alone it leaves the account with one method, and beside the file or a second signer it adds nothing', () => {
+    expect(said(status({ guardians: [ONE], ...team(1) }))).toEqual([0, 'single-method', false, false])
+    expect(said(status({ guardians: [FILE, ONE], ...team(1) }))).toEqual(said(status({ guardians: [FILE] })))
+    expect(said(status({ owners: [WALLET, SIGNER], guardians: [ONE], ...team(1) }))).toEqual([1, 'no-recovery-file', false, true])
+    // In any case, needed by both of them where the module asks for two, and the other one of the team as ever.
+    expect(said(status({ guardians: [getAddress(ONE)], ...team(1) }))[2]).toBe(false)
+    expect(said(status({ guardians: [FILE, ONE], guardianThreshold: '2', ...team(1) }))[2]).toBe(false)
+    for (const s of [team(2), team(undefined), team(1, FILE), { team: { offered: true, address: ONE, on: false, keys: 1 as const } }]) expect(said(status({ guardians: [ONE], ...s }))).toEqual([1, 'no-second-signer', true, true])
+  })
+
+  test('removals: it never lets the last signer or the file go, and it can always go itself', () => {
+    const [wallet, file, one] = [{ kind: 'owner', address: WALLET }, { kind: 'recovery-file', address: FILE }, { kind: 'recovery-file', address: getAddress(ONE) }] as const
+    expect(code(status({ owners: [WALLET, SIGNER], guardians: [ONE], ...team(1) }), wallet)).toBe('SIGNER_LAST_METHOD')
+    expect(code(status({ guardians: [FILE, ONE], ...team(1) }), file)).toBe('SIGNER_LAST_METHOD')
+    for (const guardians of [[ONE], [FILE, ONE]]) expect(code(status({ guardians, ...team(1) }), one)).toBe('ok')
+    // With the one that needs two, as with a file.
+    expect(code(status({ owners: [WALLET, SIGNER], guardians: [ONE], ...team(2) }), wallet)).toBe('ok')
+    expect(code(status({ guardians: [FILE, ONE], ...team(2) }), file)).toBe('ok')
+    expect(code(status({ guardians: [ONE], ...team(2) }), one)).toBe('SIGNER_LAST_METHOD')
+    // What stops every removal stops this one too.
+    expect(code(status({ guardians: [ONE], ...team(1), request: { newOwners: [WALLET], newThreshold: '1', approvals: '1', executeAfter: '1' } as never }), one)).toBe('RECOVERY_PENDING')
+    expect(code(status({ guardians: [FILE], ...team(1) }), one)).toBe('SIGNER_ABSENT')
+    // A guardian nobody knows beside it: neither counts, and the file is still there.
+    const three = status({ guardians: [FILE, ONE, WALLET], foundGuardians: [WALLET], ...team(1) })
+    for (const g of [one, { kind: 'recovery-file', address: WALLET }] as const) expect(code(three, g)).toBe('ok')
+    expect(code(three, file)).toBe('SIGNER_LAST_METHOD')
   })
 })

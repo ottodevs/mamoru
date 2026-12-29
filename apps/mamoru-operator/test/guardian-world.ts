@@ -9,7 +9,7 @@ import { backupOwnerChallenge, GUARD_STORAGE_SLOT, safeTxHashOf } from '@mamoru/
 import { RECOVERY_MODULE, socialRecoveryModuleAbi } from '@mamoru/account/guardian'
 import { recoveryPasskeyOwner, recoveryRequestMessage } from '@mamoru/account/guardian/recovery'
 import { webAuthnSigner } from '@mamoru/account/safe'
-import { COMPAT_HANDLER_141, teamSafe, type TeamSafes } from '@mamoru/account/team-safe'
+import { COMPAT_HANDLER_141, teamSafe, teamSafeAt, type TeamSafes } from '@mamoru/account/team-safe'
 import { recoveryModuleCode } from '../../../packages/scenarios/recovery-module/index.ts'
 import { COMPAT_HANDLER_141_CODE, SAFE_L2_141_CODE, SAFE_PROXY_141_CODE } from '../../../packages/scenarios/team-safe/code.ts'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
@@ -36,8 +36,8 @@ export const T0 = Date.parse('2026-12-29T10:00:00Z')
 
 type Held = { guardians: Address[]; threshold: bigint; nonce: bigint; request: { newOwners: Address[]; executeAfter: bigint } | null }
 
-/** A Safe of two people as the node shows it: the team's, by default as it should be. */
-export type Team = { owners: Address[]; threshold: bigint; modules: Address[]; code: Hex; singleton: Address; singletonCode: Hex; handler: Address; handlerCode: Hex; guard: Address; ownerCode: Hex; unread: boolean }
+/** The team's Safes as the node shows them, by default each as this operator expects it: what is given is said of all of them. */
+export type Team = { owners?: Address[]; threshold?: bigint; nonce?: bigint; modules: Address[]; code: Hex; singleton: Address; singletonCode: Hex; handler: Address; handlerCode: Hex; guard: Address; ownerCode: Hex; unread: boolean }
 export const TEAM_OWNERS = [getAddress(`0x${'a1'.repeat(20)}`), getAddress(`0x${'a2'.repeat(20)}`)] as [Address, Address]
 export const TEAM_SAFE = teamSafe(TEAM_OWNERS)
 export const TEAM = TEAM_SAFE.address
@@ -47,15 +47,15 @@ export const TEAM = TEAM_SAFE.address
  * the hash it ran; `silent`: without it). `landing`: what the chain
  * does while it is on its way.
  */
-export type World = { on?: Address[]; /** The code at the recovery file's address. */ fileCode?: () => Hex | undefined; held?: Partial<Record<Address, Partial<Held>>>; registry?: Registry; codeOf?: (a: Address) => Hex | undefined; unread?: Address[]; said?: boolean; send?: 'refused' | 'lost' | 'reverted' | 'silent'; landing?: () => void; owners?: Address[]; /** The team's Safes this operator has, and what the chain has at the first of them. */ teams?: TeamSafes; team?: Partial<Team> | null }
+export type World = { on?: Address[]; /** The code at the recovery file's address. */ fileCode?: () => Hex | undefined; held?: Partial<Record<Address, Partial<Held>>>; registry?: Registry; codeOf?: (a: Address) => Hex | undefined; unread?: Address[]; said?: boolean; send?: 'refused' | 'lost' | 'reverted' | 'silent'; landing?: () => void; owners?: Address[]; /** The team's Safes this operator has, and what the chain has at each of them. */ teams?: TeamSafes; team?: Partial<Team> | null }
 
 export function world(o: World = {}) {
   const registry = o.registry ?? later
   const empty = (): Held => ({ guardians: [], threshold: 0n, nonce: 0n, request: null })
   const chain = { owners: o.owners ?? [SIGNER, getAddress(`0x${'0b'.repeat(20)}`) as Address], nonce: 3n, modules: [...(o.on ?? [RECOVERY_MODULE]), SAFE7579], held: new Map<Address, Held>([RECOVERY_MODULE, LONG].map((m) => [m, { ...empty(), ...o.held?.[m] }])) }
-  const team: Team | null = o.team === null ? null : { owners: TEAM_OWNERS, threshold: 2n, modules: [], code: SAFE_PROXY_141_CODE, singleton: SAFE_L2, singletonCode: SAFE_L2_141_CODE, handler: COMPAT_HANDLER_141, handlerCode: COMPAT_HANDLER_141_CODE, guard: zeroAddress, ownerCode: '0x', unread: false, ...o.team }
-  const teamAt = o.teams?.current?.address ?? o.teams?.former[0]?.address ?? TEAM
-  const isTeam = (a: Address) => isAddressEqual(a, teamAt)
+  const team: Team | null = o.team === null ? null : { modules: [], code: SAFE_PROXY_141_CODE, singleton: SAFE_L2, singletonCode: SAFE_L2_141_CODE, handler: COMPAT_HANDLER_141, handlerCode: COMPAT_HANDLER_141_CODE, guard: zeroAddress, ownerCode: '0x', unread: false, ...o.team }
+  const teamOf = (a: Address) => teamSafeAt(o.teams ?? { current: TEAM_SAFE, beta: null, former: [] }, a)
+  const isTeam = (a: Address) => !!teamOf(a)
   const asked: string[] = []
   const codes: Address[] = []
   const client = {
@@ -71,7 +71,7 @@ export function world(o: World = {}) {
       return code ?? '0x6080'
     },
     readContract: async ({ address: a, functionName, args }: { address: Address; functionName: string; args?: readonly unknown[] }) => {
-      if (isTeam(a)) return { getOwners: team!.owners, getThreshold: team!.threshold, getModulesPaginated: [team!.modules, SENTINEL] }[functionName]
+      if (isTeam(a)) return { getOwners: team!.owners ?? teamOf(a)!.owners, getThreshold: team!.threshold ?? teamOf(a)!.threshold, getModulesPaginated: [team!.modules, SENTINEL], nonce: team!.nonce ?? teamOf(a)!.nonce }[functionName]
       asked.push(functionName)
       const held = chain.held.get(getAddress(a) as Address)
       if (held && o.unread?.includes(getAddress(a) as Address)) throw new Error('HTTP 503')
@@ -148,7 +148,8 @@ export function world(o: World = {}) {
   return { chain, team, teams, alerts, asked, codes, sent, guardian: new GuardianRelay({ ...deps, ...(teams ? { team: teams } : {}) }), recovery, set: (n: World) => Object.assign(o, n) }
 }
 
-export const account = { accountKey: 'k', safe: SAFE, webauthn: webAuthnSigner(live.x, live.y, baseRegistry) }
+/** `team`: the one of the team it can be offered, when the operator has it. */
+export const account = { accountKey: 'k', safe: SAFE, team: TEAM_SAFE, webauthn: webAuthnSigner(live.x, live.y, baseRegistry) }
 export const code = (p: Promise<unknown>) => p.then(() => 'ok', (e: unknown) => (e instanceof BackupOwnerRefusal ? e.code : Promise.reject(e)))
 export const setUpBody = async () => {
   const [nonce, issuedAt] = ['n'.repeat(43), new Date(T0).toISOString()]

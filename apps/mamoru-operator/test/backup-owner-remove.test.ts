@@ -14,6 +14,7 @@ import { BackupOwnerRefusal, BackupOwnerRelay, type BackupAccount, type BackupIn
 const SIGNER = address('SafeWebAuthnSharedSigner', baseRegistry)
 const SAFE = getAddress(`0x${'5a'.repeat(20)}`) as Address
 const RELAYER = getAddress(`0x${'ee'.repeat(20)}`) as Address
+const ONE_KEY = getAddress(`0x5a7e${'c1'.repeat(18)}`) as Address
 const FILE = getAddress(`0x5a7e${'f1'.repeat(18)}`) as Address
 const passkey = new SoftwarePasskey(PASSKEY_SCALARS.a1)
 const wallet = privateKeyToAccount('0x8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffba').address
@@ -76,6 +77,7 @@ function world(o: { owners?: Address[]; guardians?: Address[] } = {}) {
     confirmations: 0n,
     client,
     relayer: () => RELAYER,
+    oneKey: (g) => g === ONE_KEY,
     inFlight: { get: (k) => records.get(k), set: (k, r) => void records.set(k, r), clear: (k) => void records.delete(k) },
     send: async (tx, onSigned) => {
       sent.push(tx.data)
@@ -122,6 +124,18 @@ describe('#594: the relay removes an owner', () => {
     expect(await refusal(world().relay.prepare(world().account, { remove: wallet }))).toBe('SIGNER_LAST_METHOD')
     const w = world({ guardians: [FILE] })
     expect((await w.relay.prepare(w.account, { remove: wallet })).expectedOwners).toEqual([SIGNER])
+  })
+
+  test("the team's Safe that one key controls is no way back to count on: beside it the last second signer stays (#615)", async () => {
+    for (const role of ['home', 'remote', 'sibling'] as const) {
+      const remove = (guardians: Address[], owners = [wallet, SIGNER]) => {
+        const w = world({ guardians, owners })
+        return refusal(w.relay.prepare({ ...w.account, role }, { remove: wallet, ...(role === 'home' ? {} : { intendedOwners: owners.filter((o) => o !== wallet) }) }))
+      }
+      expect([role, await remove([ONE_KEY])]).toEqual([role, 'SIGNER_LAST_METHOD'])
+      expect([role, await remove([FILE, ONE_KEY])]).toEqual([role, 'none'])
+      expect([role, await remove([ONE_KEY], [wallet2, wallet, SIGNER])]).toEqual([role, 'none'])
+    }
   })
 
   test('a follower must end with the home set it was given', async () => {

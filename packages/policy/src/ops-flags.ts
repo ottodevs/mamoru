@@ -362,6 +362,16 @@ export const OPS_FLAGS = {
     description: 'The owner can choose the strategy of the account (100% vault, or 70 / 30) with their passkey, or keep the pools (otto/mamoru#617). The app shows it only where account_security is on too. Off, nobody can make a new choice; accounts that already chose keep their strategy. Scopable to accounts.',
     sessionField: 'strategies',
   },
+  /**
+   * otto/mamoru#615, default off: the accounts that try the team's Safe which one signer created (MAMORU_TEAM_SAFE_BETA). That
+   * signer's key alone can recover an account that takes it, for good, so it is for accounts named one by one
+   * (NAMED_ACCOUNT_FLAGS), of beta, and never for whoever signs up there.
+   */
+  team_safe_trial: {
+    scopable: true,
+    label: 'Mamoru Team: accounts that try the Safe of one signer',
+    description: 'The accounts of beta named here, by key or Safe address, are offered the Mamoru Team whose Safe was created by one signer: that one key can start a recovery of them, for good (otto/mamoru#615). Only accounts of the team. A change that names no account (everybody, or an environment) is off.',
+  },
 } as const satisfies Record<string, OpsFlagDef>
 
 export type OpsFlagName = keyof typeof OPS_FLAGS
@@ -380,6 +390,12 @@ export const SCOPABLE_FLAGS: readonly OpsFlagName[] = (Object.keys(OPS_FLAGS) as
  * alike; production stays listed by account.
  */
 export const ENV_SCOPED_ACCOUNT_FLAGS: readonly OpsFlagName[] = ['account_security', 'recovery_alert_banner', 'recovery_kit_copy', 'guardian_recovery']
+
+/**
+ * otto/mamoru#615: flags that cover the accounts their newest change names one by one, and nobody else. A change that names none is
+ * off: no scope, everybody, an environment, and also one that leaves the scope out, which for other flags keeps the one before.
+ */
+export const NAMED_ACCOUNT_FLAGS: readonly OpsFlagName[] = ['team_safe_trial']
 
 /** Session fields (SessionView) the app carries for account-scoped app flags: flag name -> field. Derived from `sessionField`. */
 export const SESSION_FLAG_FIELDS = Object.fromEntries(

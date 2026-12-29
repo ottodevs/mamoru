@@ -4,7 +4,7 @@ import { privateKeyToAccount } from 'viem/accounts'
 import type { Address } from '@mamoru/domain'
 import { safeTxHashOf } from '@mamoru/account/backup-owner'
 import { guardianChangeTx, RECOVERY_MODULE, type GuardianChange } from '@mamoru/account/guardian'
-import { teamSafe, teamSafeConfig } from '@mamoru/account/team-safe'
+import { grownTeamSafe, teamSafe, teamSafeConfig } from '@mamoru/account/team-safe'
 import { harness, ORIGIN, PASSKEY_A, register, sessionCookie } from './helpers.ts'
 import { modulesAnswer, type OnModules } from './recovery-modules.ts'
 
@@ -15,6 +15,8 @@ const FILE = privateKeyToAccount('0x8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5
 const STRANGER = getAddress(`0x5a7e${'0e'.repeat(18)}`) as Address
 const people = [getAddress(`0x${'a1'.repeat(20)}`), getAddress(`0x${'a2'.repeat(20)}`)]
 const [NOW, OLD] = [teamSafe(people, 1n), teamSafe(people)]
+/** The one of beta: created by one signer. */
+const ONE = teamSafe([people[0]!])
 const [TEAM, at] = [NOW.address, NOW.address.toLowerCase()]
 const SEVEN = RECOVERY_MODULE.toLowerCase()
 
@@ -31,8 +33,8 @@ const honest = (team: Address = TEAM, enable = true): Built => (safe, body) => {
   return prepared(safe, { module: RECOVERY_MODULE, enable, add }, add[0]!)
 }
 
-/** `off`: a flag that is not on. `config`: MAMORU_TEAM_SAFE. */
-async function world(o: { built?: Built; off?: string; config?: string | null; former?: string; status?: () => Response } = {}) {
+/** `off`: a flag that is not on. `config`: MAMORU_TEAM_SAFE. `trial`: MAMORU_TEAM_SAFE_BETA. */
+async function world(o: { built?: Built; off?: string; config?: string | null; trial?: string; former?: string; status?: () => Response } = {}) {
   const chain: { on: OnModules } = { on: {} }
   const seen: { path: string; body: Body }[] = []
   const status: { body: Body } = { body: {} }
@@ -48,8 +50,8 @@ async function world(o: { built?: Built; off?: string; config?: string | null; f
     return Response.json(url.endsWith('/prepare') ? (o.built ?? honest())(address, body) : { state: 'done', safe: address })
   }
   const config = o.config === undefined ? teamSafeConfig(NOW) : o.config
-  const h = harness(undefined, { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET: 'operator-secret-for-tests-only-0123456789', BASE_RPC_URLS: 'https://one.test/rpc,https://two.test/rpc', ...(config ? { MAMORU_TEAM_SAFE: config } : {}), ...(o.former ? { MAMORU_TEAM_SAFE_FORMER: o.former } : {}) }, operatorFetch, chainFetch })
-  const flag = (f: string, on: number) => h.db.raw.query("INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES (?, ?, 't', 't', '2026-09-01T00:00:00Z', NULL)").run(f, on)
+  const h = harness(undefined, { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET: 'operator-secret-for-tests-only-0123456789', BASE_RPC_URLS: 'https://one.test/rpc,https://two.test/rpc', ...(config ? { MAMORU_TEAM_SAFE: config } : {}), ...(o.trial ? { MAMORU_TEAM_SAFE_BETA: o.trial } : {}), ...(o.former ? { MAMORU_TEAM_SAFE_FORMER: o.former } : {}) }, operatorFetch, chainFetch })
+  const flag = (f: string, on: number, accounts: string | null = null) => h.db.raw.query("INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES (?, ?, 't', 't', '2026-09-01T00:00:00Z', ?)").run(f, on, accounts)
   for (const f of ['guardian_recovery', 'recovery_alert_banner', 'approve_any_passkey', 'second_passkey_live']) if (f !== o.off) flag(f, 1)
   const res = await register(h, PASSKEY_A)
   const cookie = sessionCookie(res)
@@ -74,6 +76,10 @@ async function world(o: { built?: Built; off?: string; config?: string | null; f
       }) as typeof h.db.prepare
     },
     raw: async () => h.app.request(`${ORIGIN}/api/accounts/${encodeURIComponent(acc.accountKey)}/guardian`, { headers: { cookie, origin: ORIGIN } }, h.env),
+    acc,
+    /** What the operator was told at the last send. */
+    sent: () => seen.filter((x) => x.path === '/guardian').at(-1)?.body,
+    beta: () => void h.db.raw.query("UPDATE accounts SET env = 'beta' WHERE account_key = ?").run(acc.accountKey),
     withFile: () => void h.db.raw.query('UPDATE accounts SET guardian = ? WHERE account_key = ?').run(FILE.address, acc.accountKey),
     /** The file's signed challenge. */
     proof: async () => {
@@ -83,19 +89,86 @@ async function world(o: { built?: Built; off?: string; config?: string | null; f
   }
 }
 
-const none = { offered: false, address: null, on: false }
+const none = { offered: false, address: null, on: false, keys: null }
 const offers = (address: string | null = at) => ({ team: { offered: true, address, on: false } })
 
 describe("the team's Safe in the status (#615)", () => {
   test('offered only when the operator offers the same one and recovery is on for the account', async () => {
     const w = await world()
-    expect(await w.team(offers())).toEqual({ offered: true, address: at, on: false })
-    expect(await w.team(offers(TEAM))).toEqual({ offered: true, address: at, on: false })
+    expect(await w.team(offers())).toEqual({ offered: true, address: at, on: false, keys: 2 })
+    expect(await w.team(offers(TEAM))).toEqual({ offered: true, address: at, on: false, keys: 2 })
     // It does not offer it, it is an operator from before, or it has another one.
     for (const says of [{ team: { offered: false, address: at, on: false } }, {}, offers(OLD.address), offers(null)]) expect([says, await w.team(says)]).toEqual([says, none])
     w.flag('recovery_alert_banner', 0)
     expect(await w.team(offers())).toEqual(none)
     expect(await (await world({ off: 'guardian_recovery' })).team(offers())).toEqual(none)
+  })
+
+  test('one created by one signer, before and after it grows, is for the accounts of beta named one by one, though the operator offers it to all', async () => {
+    const mine = ONE.address.toLowerCase()
+    const sig = { prepareId: 'p1', authenticatorData: 'a', clientDataJSON: 'b', signature: 'c' }
+    const GROWN = grownTeamSafe(ONE, people[1]!).safe
+    for (const [beta, config] of [[ONE, null], [ONE, teamSafeConfig(NOW)], [GROWN, null], [GROWN, teamSafeConfig(NOW)]] as const) {
+      const w = await world({ config, trial: teamSafeConfig(beta), built: honest(ONE.address) })
+      const key = w.acc.accountKey
+      const refused = async (why: string, withFile = false) => {
+        expect([why, await w.team(offers(mine))]).toEqual([why, none])
+        // Asked for by name it is the one for everybody, if there is one, and never this one: what this operator adds is refused.
+        w.seen.length = 0
+        for (const body of [{ team: true }, ...(withFile ? [{ ...(await w.proof()), team: true }] : [])]) expect([why, (await w.post('/prepare', body)).body.code]).toEqual([why, config ? 'BUILD_MISMATCH' : 'TEAM_NOT_OFFERED'])
+        if (!config) expect(w.seen).toEqual([])
+        // Nor at the send, whatever the page says it asked for.
+        await w.post('', { ...sig, team: ONE.address })
+        expect([why, w.sent()!.team]).toEqual([why, config ? NOW.address : null])
+        // Named to whoever has it, all the same, with the one key it needs for certain.
+        expect(await w.team({ ...offers(mine), guardians: [mine] })).toEqual({ offered: false, address: mine, on: true, keys: 1 })
+      }
+      await refused('production', true)
+      w.flag('team_safe_trial', 1, key)
+      await refused('named by mistake in production', true)
+      w.beta()
+      expect(await w.team(offers(mine))).toEqual({ offered: true, address: mine, on: false, keys: 1 })
+      expect(await w.team(offers())).toEqual(none)
+      expect((await w.post('/prepare', { team: true })).status).toBe(200)
+      await w.post('', sig)
+      expect(w.sent()).toEqual({ ...sig, team: ONE.address })
+      // By its Safe too. And every way to have the flag on without the account's name in the change.
+      for (const [accounts, on] of [[null, false], [w.acc.address, true], ['*', false], [`acct_other,${key}`, true], ['beta', false], [key, true], ['beta,prod,*', false], [key, true], ['acct_other', false], [key, true], ['[oops', false]] as const) {
+        w.flag('team_safe_trial', 1, accounts)
+        if (on) expect([accounts, await w.team(offers(mine))]).toEqual([accounts, { offered: true, address: mine, on: false, keys: 1 }])
+        else await refused(`on for ${accounts}`)
+      }
+      w.flag('team_safe_trial', 0, key)
+      await refused('off', true)
+      w.flag('team_safe_trial', 1, key)
+      w.noFlags()
+      expect(await w.team(offers(mine))).toEqual(none)
+      expect(await w.team({ guardians: [mine] })).toMatchObject({ on: true, address: mine })
+    }
+    // With none of its own, an account of the trial is offered the one for everybody.
+    const w = await world()
+    w.beta()
+    w.flag('team_safe_trial', 1, w.acc.accountKey)
+    expect(await w.team(offers())).toEqual({ offered: true, address: at, on: false, keys: 2 })
+  })
+
+  test('the one that one key controls can always be removed, on the list or not, also as the last way back; the one for everybody cannot', async () => {
+    const w = await world({ trial: teamSafeConfig(ONE) })
+    const owners = ['0x94a4f6affbd8975951142c3999aeab7ecee555c2']
+    const holds = (...g: Address[]) => ({ owners, guardians: g.map((x) => x.toLowerCase()), guardianThreshold: '1', module: SEVEN, guardiansIndependent: true, methods: { signing: 1, recovery: 1, ok: true }, threshold: '1', modules: [], request: null })
+    const remove = async (g: Address, ...beside: Address[]) => {
+      await w.team(holds(g, ...beside))
+      w.seen.length = 0
+      const r = await w.post('/remove/prepare', { guardian: g })
+      return [r.body.code, w.seen.map((x) => x.path)]
+    }
+    // The operator, which decides on the chain as it is, is asked; what this one answers is no removal.
+    expect(await remove(ONE.address)).toEqual(['BUILD_MISMATCH', ['/guardian/remove/prepare']])
+    expect(await remove(NOW.address)).toEqual(['SIGNER_LAST_METHOD', []])
+    expect(await remove(STRANGER)).toEqual(['SIGNER_LAST_METHOD', []])
+    // And it does not let the file go; the one for everybody does.
+    expect(await remove(STRANGER, ONE.address)).toEqual(['SIGNER_LAST_METHOD', []])
+    expect(await remove(STRANGER, NOW.address)).toEqual(['BUILD_MISMATCH', ['/guardian/remove/prepare']])
   })
 
   test('none configured, or a value that cannot be read: not offered, whatever the operator says', async () => {
@@ -105,8 +178,8 @@ describe("the team's Safe in the status (#615)", () => {
   test('on: the one of now or of before, whatever the switches and the operator say, and then not offered', async () => {
     for (const off of [undefined, 'guardian_recovery']) {
       const w = await world({ former: teamSafeConfig(OLD), ...(off ? { off } : {}) })
-      expect(await w.team({ ...offers(), guardians: [FILE.address.toLowerCase(), at] })).toEqual({ offered: false, address: at, on: true })
-      expect(await w.team({ ...offers(), guardians: [OLD.address.toLowerCase()] })).toEqual({ offered: false, address: OLD.address.toLowerCase(), on: true })
+      expect(await w.team({ ...offers(), guardians: [FILE.address.toLowerCase(), at] })).toEqual({ offered: false, address: at, on: true, keys: 2 })
+      expect(await w.team({ ...offers(), guardians: [OLD.address.toLowerCase()] })).toEqual({ offered: false, address: OLD.address.toLowerCase(), on: true, keys: 2 })
       // On a module that is off, or somebody else's: not on.
       expect(await w.team({ moduleEnabled: false, guardians: [at] })).toEqual(none)
       expect(await w.team({ guardians: [STRANGER.toLowerCase()] })).toEqual(none)

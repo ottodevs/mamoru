@@ -6,7 +6,7 @@ import { address, baseRegistry, ethereumRegistry, uniswapV3PoolAbi, tokenMesseng
 import { uniswapV3, type UniswapV3 } from '@mamoru/uniswap-v3'
 import type { SnapshotTarget } from './snapshot.ts'
 import { BATCH_MAX_CALLS, Batch, contractRead, multicall3Of, poolStateCache, restoreHistoryCursor, senderNotEoa, type HistoryCursor, type ObserveInput, SIM_CALL_GAS, simulateCalls, SharedGuardReads, type SimCall, type SimCallResult } from '@mamoru/rpc'
-import { V9_CHOSEN_FROM, ENV_SCOPED_ACCOUNT_FLAGS, MONAD_LAB_POLICIES, POLICIES, V8_MIGRATES_FROM, liveWmonUsdcMonadV6, sleeveEnginePolicy, v7EnginePolicy, USAGE_RENEW_BPS, V4_TX_GAS_TARGET, calibratedGasModel, fitPrefixBySimulation, budgetUsedBps, canonicalSettingsJson, capBaseUnits, computeCaps, estimateSessionGas, grantKey, instantiateGrant, maxGasCostPerOp, orderV4Keys, retargetToPolicy, splitV4Keys, v4BudgetCaps, v4PoolOf, v4PoolsOn, budgetIn1, withActionPolicy, withEngineSettings, withStrategy, GAS_CAPS_V2_BY_CHAIN, v4CapUsdOf, isOneAuthV4, ONE_AUTH_V4, ONE_AUTH_V4_REMOTE, oneAuthV4Lab, oneAuthV4Live, oneAuthV4RemoteMonad, V4_DOMAIN_BY_CHAIN, V4_MAX_ADMIT, withRegistryPools, registryPoolsKey, type OneAuthV4Deployment, type OpsFlagName, type RegistryPool, type PolicyVersion, type SessionGrant } from '@mamoru/policy'
+import { V9_CHOSEN_FROM, ENV_SCOPED_ACCOUNT_FLAGS, NAMED_ACCOUNT_FLAGS, MONAD_LAB_POLICIES, POLICIES, V8_MIGRATES_FROM, liveWmonUsdcMonadV6, sleeveEnginePolicy, v7EnginePolicy, USAGE_RENEW_BPS, V4_TX_GAS_TARGET, calibratedGasModel, fitPrefixBySimulation, budgetUsedBps, canonicalSettingsJson, capBaseUnits, computeCaps, estimateSessionGas, grantKey, instantiateGrant, maxGasCostPerOp, orderV4Keys, retargetToPolicy, splitV4Keys, v4BudgetCaps, v4PoolOf, v4PoolsOn, budgetIn1, withActionPolicy, withEngineSettings, withStrategy, GAS_CAPS_V2_BY_CHAIN, v4CapUsdOf, isOneAuthV4, ONE_AUTH_V4, ONE_AUTH_V4_REMOTE, oneAuthV4Lab, oneAuthV4Live, oneAuthV4RemoteMonad, V4_DOMAIN_BY_CHAIN, V4_MAX_ADMIT, withRegistryPools, registryPoolsKey, type OneAuthV4Deployment, type OpsFlagName, type RegistryPool, type PolicyVersion, type SessionGrant } from '@mamoru/policy'
 import {
   LIVE_CAP_USDC,
   activationBatch,
@@ -94,7 +94,7 @@ import { parsePasskeyKey, type RecoveryStateMessage } from '@mamoru/account/guar
 import { accountSetup, counterfactualAddress } from '@mamoru/account/recovery'
 import { webAuthnSigner } from '@mamoru/account/safe'
 import { GuardianRelay, type GuardianAccount, type GuardianDone, type GuardianPrepareBody, type GuardianToSign } from './guardian.ts'
-import { teamSafeAt } from '@mamoru/account/team-safe'
+import { isOneKeyTeam, teamSafeAt, teamSafeFor } from '@mamoru/account/team-safe'
 import type { TeamSafeReads } from './team-safe.ts'
 import { readGuardian, readRecoveryWait, RECOVERY_MODULE, waitText, type GuardianClient, type GuardianRead, type GuardianStatusJson, type RecoveryRequest } from '@mamoru/account/guardian'
 import { moduleProblem, stepWatch, watchedModule, watchMany, watchOne, type RecoveriesView, type SafeModules, type WatchEvent, type WatchRead } from './recovery-watch.ts'
@@ -805,7 +805,7 @@ export class HttpError extends Error {
   }
 }
 
-type ScopedFlag = 'multichain_v6' | 'multichain_v6_new' | 'one_auth_v4' | 'vaults_v7' | 'base_v8' | 'strategies' | 'stables_lp_exit' | 'yield_fee' | 'engine_history_lean' | 'review_event_driven' | 'guardian_recovery' | 'approve_any_passkey'
+type ScopedFlag = 'multichain_v6' | 'multichain_v6_new' | 'one_auth_v4' | 'vaults_v7' | 'base_v8' | 'strategies' | 'stables_lp_exit' | 'yield_fee' | 'engine_history_lean' | 'review_event_driven' | 'guardian_recovery' | 'approve_any_passkey' | 'team_safe_trial'
 
 /** An `HttpError` whose message can only ever be the fixed, closed-table text for `code` — see `SAFE_ERROR_MESSAGE` above. */
 export function safeHttpError(status: number, code: keyof typeof SAFE_ERROR_MESSAGE): HttpError {
@@ -901,10 +901,12 @@ export type OperatorConfig = {
   opsScopedFlags?: () => Partial<Record<OpsFlagName, string[] | null>>
   /** Spec 018 RC-33: tells the app Worker the state of a finished recovery; resolves once it answered that it applied it (boot.ts, with the settings pull). */
   tellRecovery?: (m: RecoveryStateMessage) => Promise<void>
-  /** otto/mamoru#615: the team's Safes and their reads (MAMORU_TEAM_SAFE): one is offered as a guardian beside the recovery file or alone. Absent: none. */
+  /** otto/mamoru#615: the team's Safes and their reads (MAMORU_TEAM_SAFE, MAMORU_TEAM_SAFE_BETA): one is offered as a guardian beside the recovery file or alone. Absent: none. */
   teamSafe?: TeamSafeReads
   /** otto/mamoru#493: the beta accounts of the settings pull (lowercase keys). A recovery flag scoped to `beta` covers them. Absent: none. */
   opsBetaAccounts?: () => readonly string[]
+  /** otto/mamoru#615: the settings pull is recent. Asked by what a list that is no longer known must not go on giving (`team_safe_trial`). Absent: no. */
+  opsSettingsFresh?: () => boolean
   /** otto/mamoru#172: where the shared guard reads' fee history and fallback series survive a restart (`GuardReadsState`). Absent: memory only. */
   guardReadsState?: Pick<GuardReadsState, 'load' | 'update'>
   /** otto/mamoru#101 (shadow): file for the pool stats cache and its own 31-day TVL series. Absent: memory only. */
@@ -2480,6 +2482,7 @@ export class Operator {
       relayer: () => this.relayer.address,
       send: (tx, onSigned) => this.sendSigners(tx, onSigned),
       sleep: this.pause,
+      oneKey: (g) => isOneKeyTeam(this.cfg.teamSafe?.safes, g),
       inFlight: {
         get: (k) => this.store.state.accounts[k]?.backupInFlight,
         set: (k, rec) => {
@@ -2521,6 +2524,7 @@ export class Operator {
       relayer: port.relayer,
       send: port.send,
       sleep: this.pause,
+      oneKey: (g) => isOneKeyTeam(this.cfg.teamSafe?.safes, g),
       inFlight: {
         get: (k) => this.store.state.accounts[k]?.siblingBackupInFlight,
         set: (k, rec) => {
@@ -2810,11 +2814,18 @@ export class Operator {
 
   /**
    * The account as its guardian relay takes it. Its file is the one set at creation, or the one that signed at Mamoru for the
-   * recorded setup, which the relay looks for on the Safe itself: never a key that was only found there.
+   * recorded setup, which the relay looks for on the Safe itself: never a key that was only found there. The team's Safe is the one
+   * this account can be offered by the settings this operator pulled, whatever the app says of it.
    */
   private guardianAccount(acc: AccountState, live: { safe: Address; webauthn: { x: bigint; y: bigint }; approver?: { x: bigint; y: bigint } }): GuardianAccount {
     const file = acc.ctx.guardian ?? (acc.guardian?.proof?.kind === 'file' ? acc.guardian.address : undefined)
-    return { accountKey: acc.accountKey, safe: live.safe, webauthn: live.webauthn, approver: live.approver, ...(file ? { file: file as Address } : {}) }
+    const team = teamSafeFor(this.cfg.teamSafe?.safes, { beta: this.isBeta(acc), named: this.cfg.opsSettingsFresh?.() === true && this.inScope(acc, 'team_safe_trial') })
+    return { accountKey: acc.accountKey, safe: live.safe, webauthn: live.webauthn, approver: live.approver, ...(file ? { file: file as Address } : {}), ...(team ? { team } : {}) }
+  }
+
+  /** An account of beta, by the last pull of the settings. One this operator cannot place (no pull yet) is not. */
+  private isBeta(acc: Pick<AccountState, 'accountKey'>): boolean {
+    return (this.cfg.opsBetaAccounts?.() ?? []).includes(acc.accountKey.toLowerCase().split('@')[0]!)
   }
 
   /**
@@ -2894,7 +2905,7 @@ export class Operator {
   }
 
   /** otto/mamoru#512: POST guardian. The passkey's signature over the held setup; the gate is asked again before the send. */
-  async submitGuardian(ctx: AccountContext, body: OwnerSignature): Promise<GuardianDone> {
+  async submitGuardian(ctx: AccountContext, body: OwnerSignature & { team?: unknown }): Promise<GuardianDone> {
     this.assertLive()
     const { acc, live } = this.account(ctx, { readOnly: true })
     if (ctx.remote) throw new HttpError(409, 'GUARDIAN_NOT_OFFERED_REMOTE', 'set up the recovery file from your account on Base')
@@ -2927,7 +2938,10 @@ export class Operator {
         acc.guardian = { address: getAddress(guardian!), at: new Date().toISOString(), pending: at, ...(asked?.proof ? { proof: { kind: asked.proof, ...at } } : {}) }
         this.store.save()
       }
-      const done = await this.guardianRelay().submit(this.guardianAccount(acc, live), 'setup', body, onSend, gateNow).catch((e) => this.backupRefusal(e))
+      // otto/mamoru#615: the app says at the send too which Safe of the team this account can take. Another one, or none, ends a setup with the team.
+      const { team, ...account } = this.guardianAccount(acc, live)
+      const agreed = team && typeof body?.team === 'string' && body.team.toLowerCase() === team.address.toLowerCase() ? { team } : {}
+      const done = await this.guardianRelay().submit({ ...account, ...agreed }, 'setup', body, onSend, gateNow).catch((e) => this.backupRefusal(e))
       const status = this.told(acc, done.status)
       console.log(`[guardian] ${ctx.accountKey.slice(0, 8)} ${live.safe} guardian set${done.txHash ? ` tx ${done.txHash}` : ''}`)
       return { ...done, status }
@@ -2939,11 +2953,12 @@ export class Operator {
   /**
    * otto/mamoru#594: why the recovery file cannot be removed through Mamoru now, or null. Only from the home on Base, and
    * only on an account whose one Safe is that home: a Safe on another network may hold the same file (created with it, or
-   * a V4 remote that took it) and would keep it, so it is refused, fail closed, until those are relayed too.
+   * a V4 remote that took it) and would keep it, so it is refused, fail closed, until those are relayed too. Not the team's
+   * Safe that one key controls (otto/mamoru#615): it is only ever added to the home, and it can always go.
    */
-  private guardianRemoveGate(acc: AccountState): { code: string; message: string } | null {
+  private guardianRemoveGate(acc: AccountState, guardian: unknown): { code: string; message: string } | null {
     if (acc.oneAuth?.ownerMove) return { code: 'GUARDIAN_BUSY', message: 'your account is still being updated after its last owner change: try again later' }
-    if (this.otherChainSafe(acc)) return { code: 'GUARDIAN_NOT_OFFERED_REMOTE', message: 'the recovery file cannot be removed yet from an account with a Safe on another network' }
+    if (this.otherChainSafe(acc) && !(typeof guardian === 'string' && isOneKeyTeam(this.cfg.teamSafe?.safes, guardian))) return { code: 'GUARDIAN_NOT_OFFERED_REMOTE', message: 'the recovery file cannot be removed yet from an account with a Safe on another network' }
     return null
   }
 
@@ -2952,7 +2967,7 @@ export class Operator {
     this.assertLive()
     const { acc, live } = this.account(ctx, { readOnly: true })
     if (ctx.remote) throw new HttpError(409, 'GUARDIAN_NOT_OFFERED_REMOTE', 'remove the recovery file from your account on Base')
-    const gate = this.guardianRemoveGate(acc)
+    const gate = this.guardianRemoveGate(acc, body?.guardian)
     if (gate) throw new HttpError(409, gate.code, gate.message)
     return this.guardianRelay().prepareRemove({ accountKey: ctx.accountKey, safe: live.safe, webauthn: live.webauthn, approver: live.approver }, body).catch((e) => this.backupRefusal(e))
   }
@@ -2965,7 +2980,7 @@ export class Operator {
     const release = this.ownerSetLock(ctx.accountKey)
     if (!release) throw new HttpError(409, 'GUARDIAN_BUSY', 'your account is being updated, try again in a minute')
     try {
-      const gate = this.guardianRemoveGate(acc)
+      const gate = this.guardianRemoveGate(acc, this.guardianRelay().removalOf(ctx.accountKey, body?.prepareId))
       if (gate) throw new HttpError(409, gate.code, gate.message)
       const done = await this.guardianRelay().submit({ accountKey: ctx.accountKey, safe: live.safe, webauthn: live.webauthn, approver: live.approver }, 'remove', body).catch((e) => this.backupRefusal(e))
       // The record follows the chain: no guardian left there, none recorded here, and the one that stays when one does.
@@ -4669,7 +4684,7 @@ export class Operator {
   /** The flag by itself, without the ones it needs. */
   private scoped(acc: Pick<AccountState, 'accountKey' | 'ctx'>, flag: ScopedFlag): boolean {
     const scope = this.cfg.opsScopedFlags?.()[flag]
-    if (scope === null) return this.cfg.opsFlags?.()[flag] === true
+    if (scope === null) return this.cfg.opsFlags?.()[flag] === true && !NAMED_ACCOUNT_FLAGS.includes(flag)
     if (!Array.isArray(scope)) return false
     // otto/mamoru#426: a remote account's key is `<home key>@<chain>[.v4|.o<hash>]`; a list naming the home account covers its remotes.
     const key = acc.accountKey.toLowerCase()
@@ -4677,7 +4692,7 @@ export class Operator {
     if (scope.includes(key) || scope.includes(home) || scope.includes(String(acc.ctx.address).toLowerCase())) return true
     // otto/mamoru#493: `beta` in a recovery flag's scope covers every beta account (ENV_SCOPED_ACCOUNT_FLAGS). Only beta:
     // an account this operator cannot place (no pull yet) is never counted as prod.
-    return ENV_SCOPED_ACCOUNT_FLAGS.includes(flag) && scope.includes('beta') && (this.cfg.opsBetaAccounts?.() ?? []).includes(home)
+    return ENV_SCOPED_ACCOUNT_FLAGS.includes(flag) && scope.includes('beta') && this.isBeta(acc)
   }
 
   private vaultFeeSkipLogged = new Map<string, number>()

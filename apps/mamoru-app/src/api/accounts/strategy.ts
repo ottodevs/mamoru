@@ -1,6 +1,6 @@
 import { Hono, type Context } from 'hono'
 import type { Address, FundingView, MoneyMap, StrategyChallenge, StrategyChoiceView, StrategyView } from '@mamoru/domain'
-import { accountSecurity, type SecurityStatus } from '@mamoru/account/security'
+import { accountSecurity } from '@mamoru/account/security'
 import { conservadorLiveV7, conservadorLiveV8, conservadorLiveV9, strategyCovers, V9_CHOSEN_FROM } from '@mamoru/policy'
 import type { AppEnv } from '../context.ts'
 import type { Db } from '../env.ts'
@@ -14,7 +14,7 @@ import { site } from '../auth/routes.ts'
 import { signerOf, signingKey } from '../auth/signer.ts'
 import { sha256 } from '../auth/webauthn.ts'
 import { approvalsOf, approvingPasskeys, cannotApprove, credentialsThatApprove } from './approver.ts'
-import { withUnusableOwners } from './guardian.ts'
+import { statusForRules } from './guardian.ts'
 import { operatorGet, type OperatorFetch } from './operator.ts'
 import type { AccountRow } from './store.ts'
 
@@ -117,7 +117,8 @@ export function strategyGate(operatorFetch: OperatorFetch) {
 
     const unread = () => apiError(c, 503, 'Mamoru could not check the ways back into your account just now. Nothing changed. Try again.', 'STRATEGY_SECURITY_NOT_READ')
     if (!guardian) return unread()
-    const status = JSON.parse((await withUnusableOwners(c.env.DB, row, { status: 200, text: JSON.stringify(guardian), type: '' }, passkeys?.counted)).text) as SecurityStatus
+    const status = await statusForRules(c.env, row, { status: 200, text: JSON.stringify(guardian), type: '' }, passkeys?.counted)
+    if (!status) return unread()
     const security = accountSecurity(status, undefined)
     if (!security.known || status.state !== 'deployed' || status.chainId !== BASE || status.safe.toLowerCase() !== row.address.toLowerCase()) return unread()
     if (security.reason === 'recovery-waiting') return apiError(c, 409, 'A recovery of your account is waiting. Cancel it or let it finish, then choose.', 'RECOVERY_PENDING')

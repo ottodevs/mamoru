@@ -5,6 +5,7 @@ import type { Address } from '@mamoru/domain'
 import { ownersAfterRemove, prevOwnerOf, removeOwnerTx, safeTxHashOf } from '@mamoru/account/backup-owner'
 import { RECOVERY_MODULE, revokeGuardianTx } from '@mamoru/account/guardian'
 import { remoteAccountKey } from '@mamoru/account/remote'
+import { teamSafe, teamSafeConfig } from '@mamoru/account/team-safe'
 import { liveWmonUsdcMonadV6 } from '@mamoru/policy'
 import { address, baseRegistry, safeAbi } from '@mamoru/registry'
 import { resetOperatorHealth } from '../../src/api/sleeves.ts'
@@ -33,7 +34,10 @@ function removalPrepared(safe: Address, chainId: number, owner: Address, owners:
   return { prepareId, op: 'remove', prev, safe, chainId, safeTxHash: safeTxHashOf(safe, chainId, tx), tx: { to: tx.to, value: '0', data: tx.data, operation: 0, nonce: nonce.toString() }, backup: owner, owners, expectedOwners: ownersAfterRemove(owners, owner), expiresAt: 'x' }
 }
 
-function world() {
+/** The team's Safe that one key controls (#615), by the address this side's configuration gives. */
+const ONE = teamSafe([wallet2])
+
+function world(env: Record<string, string> = {}) {
   resetOperatorHealth()
   const chain: { base: Safe & {}; guardians: Address[]; request: boolean; monad: Safe; ethereum: Safe } = {
     base: { owners: [wallet, SIGNER], nonce: 3n },
@@ -118,7 +122,7 @@ function world() {
     return ok(encodeFunctionResult({ abi: safeAbi, functionName: 'nonce', result: s.nonce }))
   }
   const h = harness(() => new Date('2026-12-08T10:00:00Z'), {
-    env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET, OPERATOR_URL_143: MONAD_OPERATOR, BASE_RPC_URLS: 'https://base-rpc.test', MONAD_RPC_URLS: 'https://monad-rpc.test,https://monad-rpc2.test', ETH_RPC_URL: 'https://eth-rpc.test,https://eth-rpc2.test' },
+    env: { ...env, LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET, OPERATOR_URL_143: MONAD_OPERATOR, BASE_RPC_URLS: 'https://base-rpc.test', MONAD_RPC_URLS: 'https://monad-rpc.test,https://monad-rpc2.test', ETH_RPC_URL: 'https://eth-rpc.test,https://eth-rpc2.test' },
     operatorFetch,
     chainFetch,
   })
@@ -164,6 +168,17 @@ describe('#594: removing a signer (Worker)', () => {
     expect(await code(await o.post('/signers/remove/prepare', { owner: wallet }))).toEqual([409, 'SIGNER_LAST_METHOD'])
     expect(w.seen.map((s) => s.path)).toEqual(['/guardian'])
     expect(w.removal()).toEqual([])
+  })
+
+  test("the team's Safe that one key controls does not let the last second signer go, whatever the operator says of it (#615)", async () => {
+    for (const [guardians, env, want] of [[[ONE.address], { MAMORU_TEAM_SAFE_BETA: teamSafeConfig(ONE) }, 'SIGNER_LAST_METHOD'], [[FILE, ONE.address], { MAMORU_TEAM_SAFE_BETA: teamSafeConfig(ONE) }, undefined], [[ONE.address], {}, undefined]] as const) {
+      const w = world(env)
+      w.chain.guardians = [...guardians]
+      const o = await w.owner()
+      const r = await o.post('/signers/remove/prepare', { owner: wallet })
+      expect([guardians, (await json(r)).code]).toEqual([guardians, want])
+      if (want) expect(w.seen.map((s) => s.path)).toEqual(['/guardian'])
+    }
   })
 
   test('the passkey that signs cannot remove itself', async () => {

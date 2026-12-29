@@ -1,4 +1,4 @@
-import { allFlagsOff, ENV_SCOPED_ACCOUNT_FLAGS, OPS_FLAGS, SCOPABLE_FLAGS, type OpsFlagName } from '@mamoru/policy'
+import { allFlagsOff, ENV_SCOPED_ACCOUNT_FLAGS, NAMED_ACCOUNT_FLAGS, OPS_FLAGS, SCOPABLE_FLAGS, type OpsFlagName } from '@mamoru/policy'
 import type { Db } from './env.ts'
 
 /**
@@ -39,7 +39,8 @@ const allOff = (): OpsFlagState => ({ flags: allFlagsOff(), scopedFlags: {} })
  *
  * Scope of a scopable flag (otto/mamoru#217), from its rows in id order: the newest row's `accounts` when set (`*` =
  * everyone, else a list); when NULL it INHERITS the previous non-NULL scope, so an /ops flip (which writes NULL)
- * never silently widens a scoped flag. No scope ever set: everyone.
+ * never silently widens a scoped flag. No scope ever set: everyone. A flag of NAMED_ACCOUNT_FLAGS: only the accounts its newest row
+ * names, else off.
  *
  * otto/mamoru#613: `second_passkey_live` on without its schema (secondPasskeySchema) reads as off here, so everyone has one
  * reading of it: sign-in, approvals, the flags that need it (scopedOn) and what the operators are sent.
@@ -73,6 +74,12 @@ export async function readOpsFlagState(db: Db): Promise<OpsFlagState> {
       continue
     }
     if (!on) continue
+    if (NAMED_ACCOUNT_FLAGS.includes(name)) {
+      // otto/mamoru#615: the accounts this very change names, or it is off.
+      const named = parseScope(r.accounts).filter((x) => ![SCOPE_EVERYONE, 'prod', 'beta'].includes(x))
+      if (named.length) out.scopedFlags[name] = named
+      continue
+    }
     const s = scope.get(flag) ?? null
     out.flags[name] = s === null
     out.scopedFlags[name] = s

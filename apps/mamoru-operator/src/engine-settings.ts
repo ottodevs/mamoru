@@ -518,6 +518,11 @@ export class EngineSettingsSource {
     return this.payload?.betaAccounts ?? []
   }
 
+  /** otto/mamoru#615: they were pulled within SETTINGS_STALE_MS. Not what a restart found on disk, nor what is kept while no pull comes. */
+  fresh(): boolean {
+    return !!this.lastPullAt && this.now() - Date.parse(this.lastPullAt) < SETTINGS_STALE_MS
+  }
+
   forAccount(accountKey: string): ResolvedSettings {
     if (this.local) return { settings: this.local, versionId: null, source: 'local', override: [], accountCapUsdc: null }
     const r = resolveFor(this.payload, accountKey)

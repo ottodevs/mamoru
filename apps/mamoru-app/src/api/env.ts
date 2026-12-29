@@ -70,10 +70,11 @@ export type Env = {
   MATTERMOST_OPS_CHANNEL_ID?: string
   TELEGRAM_BOT_TOKEN?: string
   TELEGRAM_ALERT_CHAT_ID?: string
-  // Vars, optional (otto/mamoru#615): the team's Safe (2-of-2, one address on every network) as a guardian of an account, by its two
-  // people and its salt, and the ones it had before (@mamoru/account/team-safe). The same values the operators have. Unset: not offered,
-  // and nothing else changes.
+  // Vars, optional (otto/mamoru#615): the team's Safe (one address on every network) as a guardian of an account, the one for
+  // everybody, the one only for the accounts of beta that /ops names one by one (`team_safe_trial`), and the ones of before
+  // (@mamoru/account/team-safe). The same values the operators have. Unset: not offered, and nothing else changes.
   MAMORU_TEAM_SAFE?: string
+  MAMORU_TEAM_SAFE_BETA?: string
   MAMORU_TEAM_SAFE_FORMER?: string
   // Var or secret, optional (otto/mamoru#593): the WalletConnect (Reown) project id, public by design (it ships to every
   // browser in /api/config). Unset, or not 32 hex characters: the Security panel offers injected wallets only.
@@ -87,7 +88,7 @@ export function walletConnectProjectId(env: Pick<Env, 'WALLETCONNECT_PROJECT_ID'
 }
 
 /** otto/mamoru#615: the team's Safes of this environment, or null: none, or a value that cannot be read (logged, never offered). */
-export function teamSafes(env: Pick<Env, 'MAMORU_TEAM_SAFE' | 'MAMORU_TEAM_SAFE_FORMER'>): TeamSafes | null {
+export function teamSafes(env: Pick<Env, 'MAMORU_TEAM_SAFE' | 'MAMORU_TEAM_SAFE_BETA' | 'MAMORU_TEAM_SAFE_FORMER'>): TeamSafes | null {
   try {
     return teamSafesFromEnv(env)
   } catch (e) {

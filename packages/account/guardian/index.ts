@@ -745,7 +745,8 @@ export type GuardianStatusJson =
       methods: GuardianMethods
       /**
        * Security panel round 2, the operator's live check now: every guardian is the recovery file's plain key or a trusted
-       * Safe that still passes its checks (owners outside the account, no contract owner, no module). Absent: not checked.
+       * Safe that still passes its checks (owners outside the account, no contract owner, no module). One of the team that one key
+       * controls (`team.keys` 1) is not looked at, and with no other guardian the answer is false. Absent: not checked.
        */
       guardiansIndependent?: boolean
       /**
@@ -758,9 +759,11 @@ export type GuardianStatusJson =
       heldByOthers?: true
       /**
        * otto/mamoru#615: the team's Safe as a guardian. `offered`: this account can ask for it now, by name. `on`: it, or one the team
-       * had before, is a guardian of this Safe, whatever is offered. `address`: that one, else the one that is offered.
+       * had before, is a guardian of this Safe, whatever is offered. `address`: that one, else the one that is offered. `keys`: how many
+       * people that Safe needs for certain, by how it was created; null with no address. With 1, one person alone can start a
+       * recovery, also after a second one was added. It can always be removed, and it counts in no `methods`.
        */
-      team?: { offered: boolean; address: string | null; on: boolean }
+      team?: { offered: boolean; address: string | null; on: boolean; keys?: 1 | 2 | null }
     }
   | { state: 'not-deployed'; chainId: number; safe: string }
   | {
