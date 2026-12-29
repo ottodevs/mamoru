@@ -5,6 +5,8 @@ import { describe, expect, setSystemTime, spyOn, test } from 'bun:test'
 import { decide, positionValue, type Observation, type PositionObs } from '@mamoru/decide'
 import { conservadorLiveV8, DEFAULT_ENGINE_SETTINGS, type EngineSettings, grantKey, type Stop, V8_POOLS, withActionPolicy } from '@mamoru/policy'
 import { address, baseRegistry } from '@mamoru/registry'
+import { mergeDeposits } from '../src/deposits.ts'
+import { mergeMints } from '../src/flow-cover.ts'
 import { Operator } from '../src/operator.ts'
 import type { AccountState, StoredOp } from '../src/state.ts'
 import { flowSince, readableStopBook, type StopBook } from '../src/stop-book.ts'
@@ -12,6 +14,7 @@ import { alerts, BTC, DAY, KEY, SAFE, U, WETH } from './hold-world-618.ts'
 
 /** The chain time of the first review. */
 const T0 = 1_798_000_000
+const STRANGER = '0x5a7e000000000000000000000000000000000abc' as const
 const STOP: Stop = { floorBps: 8500, multiplier: 2, reentry: 'hand' }
 const V8 = withActionPolicy(conservadorLiveV8, address('MamoruActionPolicyV3', baseRegistry), [V8_POOLS.stables, V8_POOLS.balance, V8_POOLS.btc], { contractVersion: 3 })
 const STABLES = { ...WETH, name: 'pool:USDC/USDT/100', token0: 'USDC', token1: 'USDT', fee: 100, tickSpacing: 1, tick: 1, twapTick: 1, sqrtPriceX96: 1n << 96n } as typeof WETH
@@ -33,7 +36,16 @@ function world(stop: Stop | null | 'absent' = STOP) {
     forgetStop(acc: AccountState): void; closeHoldBook(acc: AccountState): void; stopReport(acc: AccountState): unknown
   }
   o.holdDepositWaitMs = 20
-  o.client = { getBlockNumber: async () => 1_000n, readContract: async () => 50n }
+  /** The USDC transfers to the Safe the chain has, and the ranges it was asked for. */
+  const chain = { logs: [] as { blockNumber: bigint; [k: string]: unknown }[], asked: [] as [number, number][], fails: false }
+  o.client = {
+    getBlockNumber: async () => 1_000n, readContract: async () => 50n,
+    getLogs: async ({ fromBlock, toBlock }: { fromBlock: bigint; toBlock: bigint }) => {
+      chain.asked.push([Number(fromBlock), Number(toBlock)])
+      if (chain.fails) throw new Error('no answer')
+      return chain.logs.filter((l) => l.blockNumber >= fromBlock && l.blockNumber <= toBlock)
+    },
+  }
   const acc = { accountKey: KEY, ctx: { address: SAFE, accountKey: KEY, chainId: 8453 }, active: true, policyId: V8.policyId, grants: [], revoked: [], managedTokenIds: [], ops: [], epoch: 1, seq: 0, deposits: [], depositsSeen: { safe: SAFE, block: '0' } } as unknown as AccountState
   o.store.state.accounts[KEY] = acc
   const looks = { safe: SAFE, okAt: Date.now(), okBlock: undefined as bigint | undefined, arriving: [] as unknown[], minting: [] as unknown[], at: 0, moved: new Set() }
@@ -70,7 +82,7 @@ function world(stop: Stop | null | 'absent' = STOP) {
   }
   let n = 0
   return {
-    op: o, operator: op, acc, looks, answers, saves, review,
+    op: o, operator: op, acc, looks, answers, saves, review, chain,
     at: (b: number, seconds = 60) => ((block = b), (time += seconds)),
     set: (s: Stop | null | 'absent') => (settings = settingsOf(s)),
     choose: (strategy: string) => (choice = { id: 7, strategy, policyId: null }),
@@ -333,6 +345,99 @@ describe('what cannot be read (SP-07)', () => {
     } finally {
       said.stop()
       setSystemTime()
+    }
+  })
+})
+
+describe('a list of deposits or mints at its cap may have dropped one: the chain is asked, never a flow of 0', () => {
+  const row = (block: number, usdc: number) => ({ txHash: `0x${block.toString(16).padStart(64, '0')}` as const, logIndex: 0, block: String(block), amountUsdc: String(usdc * 1e6), from: STRANGER, at: '' })
+  const log = (block: number, usdc: number, from: string = STRANGER) => ({ blockNumber: BigInt(block), transactionHash: row(block, usdc).txHash, logIndex: 0, args: { from, to: SAFE, value: BigInt(usdc * 1e6) } })
+  const ZERO = '0x0000000000000000000000000000000000000000'
+  /** An account at 90 % of its high whose lists are full of older rows of 50 USDC, last read at block 1,000. */
+  const full = async () => {
+    const w = world()
+    const old = Array.from({ length: 200 }, (_, i) => row(i + 1, 50))
+    w.acc.deposits = mergeDeposits([], old).rows
+    w.acc.flowMints = mergeMints([], old)
+    w.at(999)
+    await w.review({ stable: 1_000 })
+    w.at(1_000)
+    expect(await w.review({ stable: 900 })).toMatchObject({ high: 1_000, share: 2000 })
+    w.chain.asked.length = 0
+    return w
+  }
+
+  test('a deposit after the last read that the cap dropped: the high follows it, as for any other', async () => {
+    const w = await full()
+    // Smaller than every row kept, so the newest is the one that goes.
+    w.acc.deposits = mergeDeposits(w.acc.deposits!, [row(1_005, 45)]).rows
+    expect(w.acc.deposits.some((d) => d.block === '1005')).toBe(false)
+    w.chain.logs.push(log(1_005, 45))
+    w.at(1_010)
+    const a = await w.review({ stable: 945 })
+    expect(a.high).toBeCloseTo(1_050, 1)
+    expect(a.share).toBe(2000)
+    expect(w.chain.asked).toEqual([[1_001, 1_010]])
+  })
+
+  test('a mint after the last read that the cap dropped: the same', async () => {
+    const w = await full()
+    w.acc.flowMints = mergeMints(w.acc.flowMints!, [row(1_005, 900)])
+    expect(w.acc.flowMints.some((m) => m.block === '1005')).toBe(false)
+    w.chain.logs.push(log(1_005, 900, ZERO))
+    w.at(1_010)
+    const a = await w.review({ stable: 1_800 })
+    expect(a.high).toBeCloseTo(2_000, 1)
+    expect(a.share).toBe(2000)
+  })
+
+  test('every dropped row is from before the last read: nothing came in, and the stop goes on', async () => {
+    const w = await full()
+    w.acc.deposits = mergeDeposits(w.acc.deposits!, [row(500, 1)]).rows
+    w.acc.flowMints = mergeMints(w.acc.flowMints!, [row(900, 5)])
+    w.chain.logs.push(log(500, 1), log(900, 5, ZERO))
+    w.at(1_010)
+    expect(await w.review({ stable: 900 })).toMatchObject({ high: 1_000, share: 2000 })
+    w.at(1_020)
+    expect(await w.review({ stable: 840 })).toMatchObject({ high: 1_000, share: 0 })
+    // Counted by the chain and by a list alike: once.
+    w.acc.deposits = mergeDeposits(w.acc.deposits!, [row(1_025, 840)]).rows
+    w.chain.logs.push(log(1_025, 840))
+    w.at(1_030)
+    expect((await w.review({ stable: 1_680 })).high).toBeCloseTo(2_000, 1)
+  })
+
+  test('the chain does not answer: the stop cannot tell, sells and buys nothing, keeps its high, and goes on once it does', async () => {
+    const w = await full()
+    const kept = JSON.stringify(w.acc.stopBook)
+    w.chain.logs.push(log(1_005, 900))
+    w.chain.fails = true
+    w.at(1_010)
+    expect(await w.review({ stable: 900, usdc: 900 })).toMatchObject({ high: null })
+    expect(JSON.stringify(w.acc.stopBook)).toBe(kept)
+    expect(w.op.stopReport(w.acc)).toMatchObject({ unread: { why: expect.stringContaining('list of deposits is full') } })
+    w.chain.fails = false
+    w.at(1_020)
+    expect((await w.review({ stable: 900, usdc: 900 })).high).toBeCloseTo(2_000, 1)
+    expect(w.op.stopReport(w.acc)).not.toHaveProperty('unread')
+  })
+
+  test('under the cap nothing was dropped: the chain is not asked. More than a day behind, the high starts again', async () => {
+    const w = world()
+    await w.review({ stable: 1_000 })
+    w.at(200)
+    w.deposit(150, 1_000)
+    expect((await w.review({ stable: 2_000 })).high).toBe(2_000)
+    expect(w.chain.asked).toEqual([])
+    const f = await full()
+    const said = alerts()
+    try {
+      f.at(2_000_000)
+      expect(await f.review({ stable: 900 })).toMatchObject({ high: 900 })
+      expect(said.of()).toEqual([expect.stringContaining('never looked at for deposits')])
+      expect(f.chain.asked).toEqual([])
+    } finally {
+      said.stop()
     }
   })
 })

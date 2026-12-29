@@ -62,8 +62,8 @@ import { MAX_INVENTORY, POSITION_DUST_USDC, amountsForLiquidity, idleTokens, inU
 import { FundingCache, fundingCacheKey, isAccountKey } from './funding-cache.ts'
 import { FUNDING_TAIL_MS, FundingTailWatch, type TailWatch } from './funding-tail.ts'
 import { ReviewGate, SharedSlot0, type FullView } from './review-gate.ts'
-import { coverAfterLook, mergeMints, mintsOf, type CoverAccount, type MintRow } from './flow-cover.ts'
-import { balanceMoves, DEPOSIT_BACKFILL_SECONDS, DEPOSIT_CONFIRM_SECONDS, DEPOSIT_LOOK_BLOCKS, DEPOSIT_PAGE_BLOCKS, depositId, depositOpView, depositRange, depositsOf, mergeDeposits, readTransfersIn, type DepositRow } from './deposits.ts'
+import { coverAfterLook, mergeMints, MINTS_KEPT, mintsOf, type CoverAccount, type MintRow } from './flow-cover.ts'
+import { balanceMoves, DEPOSIT_BACKFILL_SECONDS, DEPOSIT_CONFIRM_SECONDS, DEPOSIT_LOOK_BLOCKS, DEPOSIT_PAGE_BLOCKS, depositId, depositOpView, depositRange, DEPOSITS_KEPT, depositsOf, mergeDeposits, readTransfersIn, type DepositRow } from './deposits.ts'
 import { exposureOf, joinReads, totalOf, type ChainExposure, type Covered, type ExposureWire, type PeerExposure, type PeerRead } from './exposure.ts'
 import { closeCalls, planReduce, planVaultExit, routeOf, swapBackCalls, vaultExitCalls, type SwapBack, type VaultExit } from './unwind.ts'
 import { accepts, divergenceLeg, divergenceWarning, judgeSwap, staleAcceptance, type AcceptedSwap } from './divergence.ts'
@@ -80,7 +80,7 @@ import { bridgeLeftOf } from './bridge-left.ts'
 import { SpendHold, SPEND_HOLD_PROBE_MS, isSpend, spendDenialOf } from './window-hold.ts'
 import { clampHarvested, harvestedOf } from './harvested.ts'
 import { clearDoubt, closeBook, countDeposits, cutDue, doubtBook, dueOf, freshDeposits, holdWaits, inTheWay, lastHoldOp, movedSince, readableBook, safeAtOf, splitWithdrawal, takenNonces, unknownOp, unreadOwner, UNREAD_MS, unsettledOps, type Counters, type HoldBook, type HoldOut, type HoldSeen, type SafeAt } from './hold-book.ts'
-import { nextStopBook, savedBy, stopReportOf, type StopReport } from './stop-book.ts'
+import { nextStopBook, readableStopBook, savedBy, stopReportOf, type StopNow, type StopReport } from './stop-book.ts'
 import { clampSavings, clipBooks, SAVINGS_ASSET, savingsObs, savingsOf, savingsOutOf, savingsView, type SavingsOut, type VaultRead } from './savings.ts'
 import { DEFAULT_SPONSOR, RESERVE_REFILLS_PER_DAY, SPONSOR_WINDOW_MS, activationRefusal, refillRefusal, monadSponsor, boundedSponsor, recentSponsored, sponsorRefusal, type SponsoredKind, type SponsorEntry, type SponsorPolicy } from './sponsorship.ts'
 import type { AccountState, ArmedActivation, RecoverySlot, RemoteSafeRecord, StateStore, StoredGrant, StoredOp } from './state.ts'
@@ -7131,10 +7131,11 @@ export class Operator {
     if (!(await this.depositsThrough(acc, safe, obs.block.number))) return this.stopNotRead(acc, 'the deposits were not read up to this block')
     // One prepared and never sent is not: opening the withdraw screen does not blind the stop.
     if (unsettledOps(acc.ops, Date.now(), await this.safeAt(acc, obs.block.number)).some((o) => o.opId.startsWith('own-') && o.kind === 'transfer' && o.state !== 'proposed')) return this.stopNotRead(acc, 'a withdrawal is on its way')
-    const look = this.depositLooks.get(acc.accountKey)
+    const came = await this.arrivedSince(acc, safe, block)
+    if (!came) return this.stopNotRead(acc, 'the list of deposits is full, and the chain did not say what came in since the last read')
     const vaults = (obs.vaults ?? []).map((v) => ({ name: v.name, shares: v.shares, assets: v.assets }))
     const before = acc.stopBook
-    const next = nextStopBook(before, { safe: safe.toLowerCase(), block, now: Number(obs.block.timestamp), value, ups: upTicksOf(obs, policy), saved, ops: acc.ops, arrived: [...this.depositsFound(acc), ...(acc.flowMints ?? []), ...(look?.minting ?? [])], ...(acc.flowCover?.safe === safe.toLowerCase() ? { lookedFrom: Number(acc.flowCover.fromBlock) } : {}), vaults, wall: Date.now() }, policy, policy.stop)
+    const next = nextStopBook(before, { safe: safe.toLowerCase(), block, now: Number(obs.block.timestamp), value, ups: upTicksOf(obs, policy), saved, ops: acc.ops, ...came, vaults, wall: Date.now() }, policy, policy.stop)
     if (!next) return this.stopNotRead(acc, 'this read is older than the last one, or shows an empty account nobody emptied')
     this.stopUnread.delete(acc.accountKey)
     acc.stopBook = next.book
@@ -7150,6 +7151,37 @@ export class Operator {
       this.store.save()
     }
     return next.high
+  }
+
+  /**
+   * SP-06: the USDC that came in, for a review at `block`, and the first block that is vouched for. A list at its cap may have
+   * dropped a row since the last read (a full DEPOSITS_KEPT drops the smallest, a full MINTS_KEPT the newest), and one that is
+   * missing reads as a gain: then the chain is asked from that read on. Null: it did not answer.
+   */
+  private async arrivedSince(acc: AccountState, safe: Address, block: number): Promise<Pick<StopNow, 'arrived' | 'lookedFrom'> | null> {
+    if ((acc.deposits?.length ?? 0) < DEPOSITS_KEPT && (acc.flowMints?.length ?? 0) < MINTS_KEPT) {
+      const minting = this.depositLooks.get(acc.accountKey)?.minting ?? []
+      return { arrived: [...this.depositsFound(acc), ...(acc.flowMints ?? []), ...minting], ...(acc.flowCover?.safe === safe.toLowerCase() ? { lookedFrom: Number(acc.flowCover.fromBlock) } : {}) }
+    }
+    const book = acc.stopBook
+    // No high to move, or no block after its last one.
+    if (!readableStopBook(book) || book.safe !== safe.toLowerCase() || block <= book.mark) return { arrived: [] }
+    // As far back as a look for deposits goes (`depositRange`): further, the high starts again.
+    if (BigInt(block - book.mark) > this.toBlocks(DEPOSIT_BACKFILL_SECONDS)) return { arrived: [], lookedFrom: block }
+    const usdc = address(this.policyOf(acc).savingsAsset, this.cfg.registry)
+    const ownTx = new Set(acc.ops.flatMap((o) => (o.txHash ? [o.txHash.toLowerCase()] : [])))
+    const arrived: StopNow['arrived'][number][] = []
+    try {
+      for (let from = BigInt(book.mark) + 1n; from <= BigInt(block); from += DEPOSIT_LOOK_BLOCKS) {
+        const end = from + DEPOSIT_LOOK_BLOCKS - 1n
+        const logs = await scoped('deposits', () => readTransfersIn(this.client, usdc, safe, from, end < BigInt(block) ? end : BigInt(block)))
+        arrived.push(...depositsOf(logs, safe, this.cfg.registry, '', ownTx), ...mintsOf(logs, safe, '', ownTx))
+      }
+    } catch (e) {
+      logErr(`[stop] ${acc.accountKey} transfers since block ${book.mark} not read:`, e)
+      return null
+    }
+    return { arrived }
   }
 
   private readonly stopSavedAt = new Map<string, number>()
