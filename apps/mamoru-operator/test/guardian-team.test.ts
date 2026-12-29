@@ -2,16 +2,16 @@ import { describe, expect, test } from 'bun:test'
 import { getAddress, zeroAddress, type Hex } from 'viem'
 import type { AccountContext, Address } from '@mamoru/domain'
 import { POLICIES } from '@mamoru/policy'
-import { address, baseRegistry } from '@mamoru/registry'
+import { address, baseRegistry, monadRegistry } from '@mamoru/registry'
 import { RECOVERY_MODULE } from '@mamoru/account/guardian'
 import { GUARD_STORAGE_SLOT } from '@mamoru/account/backup-owner'
-import { grownTeamSafe, readTeamSafe, teamSafe, type TeamSafe, type TeamSafes } from '@mamoru/account/team-safe'
+import { grownTeamSafe, readTeamSafe, teamSafe, teamSafeIds, type TeamSafe, type TeamSafes } from '@mamoru/account/team-safe'
 import { account, code, DAY, file, holding, live, LONG, recoverBody, SAFE, setUpBody, T0, TEAM, TEAM_OWNERS, TEAM_SAFE, waiting, world, type Team, type World } from './guardian-world.ts'
 import { Operator, type OperatorConfig } from '../src/operator.ts'
 import type { Relayer } from '../src/relayer.ts'
 import type { AccountState, StateStore } from '../src/state.ts'
 import { operatorSignature, startServer } from '../src/server.ts'
-import { TEAM_SAFE_ANSWER_MS, TEAM_SAFE_FRESH_MS, TEAM_SAFE_GOOD_MS, TEAM_SAFE_READ_MS, TEAM_SAFE_WAIT_MS, TeamSafeReads } from '../src/team-safe.ts'
+import { TEAM_SAFE_ANSWER_MS, TEAM_SAFE_FRESH_MS, TEAM_SAFE_GOOD_MS, TEAM_SAFE_READ_MS, TEAM_SAFE_WAIT_MS, teamSafeIdsOf, TeamSafeReads, teamSafesDiffer } from '../src/team-safe.ts'
 import { approve } from './recovery-fork-world.ts'
 
 // otto/mamoru#615: the team's Safe as a guardian, asked for by name, beside the recovery file or alone. The same on forks, with a
@@ -55,6 +55,8 @@ const wrong: (Partial<Team> | null)[] = [
   { handlerCode: '0x6080' },
   { ownerCode: '0x6080' },
   { ownerCode: `0xef0100${'5a'.repeat(20)}` },
+  // It sent something that nobody here knows of.
+  { nonce: 1n },
 ]
 
 describe('the team as a guardian (#615)', () => {
@@ -491,13 +493,96 @@ describe("the reads of the team's Safe, and what the status says of it (#615)", 
   test('good on every network it is read on, or not good', async () => {
     const [a, b] = [withFile(), withFile({ team: { guard: stranger } })]
     const client = (w: ReturnType<typeof world>) => (w.guardian as unknown as { deps: { client: never } }).deps.client
-    const both = new TeamSafeReads(teams, [{ chainId: 8453, client: client(a), registry: baseRegistry }], () => {}, () => T0)
+    const both = new TeamSafeReads(teams, [{ chainId: 8453, client: client(a), registry: baseRegistry }], () => {}, () => a.clock.now)
     both.chains.push({ chainId: 1, client: client(b), registry: baseRegistry })
     await both.read()
-    expect(both.good(TEAM_SAFE)).toBe(false)
+    expect([both.standing(TEAM_SAFE), both.good(TEAM_SAFE)]).toEqual(['wrong', false])
     b.team!.guard = zeroAddress
     await both.read()
     expect(both.good(TEAM_SAFE)).toBe(true)
+    // A network that is served and that this operator cannot read is never good.
+    both.chains.push({ chainId: 143, client: null, registry: monadRegistry })
+    await both.read()
+    expect(both.standing(TEAM_SAFE)).toBe('unread')
+  })
+
+  test('nobody gets it while it is not good on another network served, asked for or already approved', async () => {
+    for (const [there, refusal] of [[{ guard: stranger }, 'TEAM_NOT_SAFE'], [null, 'TEAM_NOT_SAFE'], [{ unread: true }, 'GUARDIAN_READ_UNAVAILABLE']] as const) {
+      const [w, other] = [withFile(), withFile({ team: there as Partial<Team> | null })]
+      w.teams!.chains.push({ chainId: 1, client: (other.guardian as unknown as { deps: { client: never } }).deps.client, registry: baseRegistry })
+      expect([there, await code(w.guardian.prepareSetup(recorded, { team: true })), await code(w.guardian.prepareSetup(account, { ...(await setUpBody()), team: true }))]).toEqual([there, refusal, expect.any(String)])
+      expect(await status(w)).toMatchObject({ offered: false })
+    }
+    const [w, other] = [withFile(), withFile()]
+    w.teams!.chains.push({ chainId: 1, client: (other.guardian as unknown as { deps: { client: never } }).deps.client, registry: baseRegistry })
+    const p = await w.guardian.prepareSetup(recorded, { team: true })
+    other.team!.nonce = 1n
+    await w.teams!.read()
+    expect([await code(w.guardian.submit(recorded, 'setup', approve(live, p))), w.sent]).toEqual(['TEAM_NOT_SAFE', []])
+    // The file beside a team Safe that is on already asks nothing of the other networks.
+    const on = today(has(TEAM))
+    on.teams!.chains.push({ chainId: 1, client: null, registry: baseRegistry })
+    expect(await code(on.guardian.prepareSetup(account, await setUpBody()))).toBe('ok')
+  })
+
+  test('a prepare reads every network first, unless that was done within the minute', async () => {
+    const w = withFile()
+    await w.teams!.read()
+    let blocks = 0
+    const { client } = w.teams!.chains[0]!
+    const getBlock = client!.getBlock.bind(client)
+    Object.assign(client!, { getBlock: () => (blocks++, getBlock()) })
+    const prepare = async () => (await w.guardian.prepareSetup(recorded, { team: true }), blocks)
+    // The one of the network at hand, right before it is prepared, is always its own.
+    expect([await prepare(), await prepare()]).toEqual([1, 2])
+    w.clock.now += 60_000
+    expect(await prepare()).toBe(4)
+  })
+
+  test('offered only once the app said which it is, and it is the same one, now and before', async () => {
+    const other = teamSafe(TEAM_OWNERS, 9n)
+    const one = teamSafe([TEAM_OWNERS[0]])
+    const ids = teamSafeIds(teams)
+    const idOf = (t: TeamSafe) => teamSafeIds({ current: t, beta: null, former: [] }).current!
+    const alerts: string[] = []
+    const w = withFile()
+    const reads = new TeamSafeReads(teams, w.teams!.chains, (t) => void alerts.push(t), () => w.clock.now)
+    await reads.read()
+    expect([reads.good(TEAM_SAFE), reads.offered(TEAM_SAFE)]).toEqual([true, null])
+    reads.compare(ids)
+    expect([reads.offered(TEAM_SAFE), reads.offered(null), reads.offered(other)]).toEqual([TEAM_SAFE, null, null])
+    for (const app of [null, { current: null, beta: null, former: [] }, { ...ids, current: idOf(other) }, { ...ids, former: [idOf(other)] }, { ...ids, beta: idOf(one) }]) {
+      reads.compare(app)
+      reads.compare(app)
+      expect([app, reads.offered(TEAM_SAFE)]).toEqual([app, null])
+    }
+    // Each difference once.
+    expect(alerts).toHaveLength(5)
+    expect([alerts[3], alerts[4]]).toEqual([expect.stringContaining(`before ${other.address.toLowerCase()}`), expect.stringContaining(`of beta ${one.address.toLowerCase()}`)])
+    reads.compare(ids)
+    expect(reads.offered(TEAM_SAFE)).toEqual(TEAM_SAFE)
+    w.teams!.compare({ current: null, beta: null, former: [ids.current!] })
+    expect([await status(w), await code(w.guardian.prepareSetup(recorded, { team: true }))]).toEqual([expect.objectContaining({ offered: false }), 'TEAM_NOT_OFFERED'])
+  })
+
+  test('the same Safe with another state expected of it is not the same: while it grows, one side has it and the other not yet', () => {
+    const one = teamSafe([TEAM_OWNERS[0]])
+    const grown = grownTeamSafe(one, TEAM_OWNERS[1]).safe
+    const [before, after] = [one, grown].map((beta): TeamSafes => ({ current: null, beta, former: [] })) as [TeamSafes, TeamSafes]
+    expect([teamSafesDiffer(before, teamSafeIds(before)), teamSafesDiffer(after, teamSafeIds(after))]).toEqual([null, null])
+    for (const [mine, app] of [[before, after], [after, before]] as const) expect(teamSafesDiffer(mine, teamSafeIds(app))).toContain('are not expected to be the same here and in the app')
+  })
+
+  test('an operator without one says so when the app has one; what the app says is read whole or not at all', () => {
+    const none = { current: null, beta: null, former: [] }
+    const nine = teamSafe(TEAM_OWNERS, 9n)
+    const [a, b] = [teamSafeIds(teams).current!, `${stranger.toLowerCase()}:${'0c'.repeat(8)}`]
+    expect([teamSafesDiffer(null, null), teamSafesDiffer(null, none)]).toEqual([null, null])
+    for (const app of [{ ...none, current: a }, { ...none, beta: a }, { ...none, former: [a] }]) expect(teamSafesDiffer(null, app)).toContain(TEAM.toLowerCase())
+    expect(teamSafesDiffer({ ...none, former: [TEAM_SAFE, nine] }, { ...none, former: teamSafeIds({ ...none, former: [nine, TEAM_SAFE] }).former.reverse() })).toBeNull()
+    expect(teamSafeIdsOf({ teamSafes: { current: a, beta: null, former: [b] } })).toEqual({ current: a, beta: null, former: [b] })
+    const wrong = [{ ...none, current: TEAM }, { ...none, current: TEAM.toLowerCase() }, { current: a, former: [] }, { current: a, beta: null }, { ...none, former: [b, 1] }, { ...none, beta: 1 }, { beta: null, former: [] }]
+    for (const raw of [null, {}, { teamSafes: null }, ...wrong.map((teamSafes) => ({ teamSafes }))]) expect(teamSafeIdsOf(raw)).toBeNull()
   })
 })
 
@@ -590,19 +675,21 @@ describe('the account record with the team on it, operator (#615)', () => {
   const offered = { guardian_recovery: true, approve_any_passkey: true, second_passkey_live: true }
   const operator = (o: World = {}, c: Partial<AccountContext> = {}, settings?: Settings) => {
     const w = today(o)
+    const flags: { team_guardian?: string[] | null } = { team_guardian: null }
     const acc = { accountKey: 'k', ctx: { ...ctx, ...c }, trusted: true, active: true, grants: [], revoked: [], managedTokenIds: [], depositsAfter: '0', historyFromBlock: '0', epoch: 0, ops: [], seq: 0 } as unknown as AccountState
-    const cfg = { chainId: 8453, registry: baseRegistry, blockTimeMs: 2_000, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, ...(w.teams ? { teamSafe: w.teams } : {}), ...(settings ? { opsBetaAccounts: () => settings.beta, opsFlags: () => ({ ...offered, team_safe_trial: settings.trial === null }), opsScopedFlags: () => ({ guardian_recovery: null, approve_any_passkey: null, ...(settings.trial === undefined ? {} : { team_safe_trial: settings.trial }) }), opsSettingsFresh: () => settings.fresh !== false } : {}) } as OperatorConfig
+    const cfg = { chainId: 8453, registry: baseRegistry, blockTimeMs: 2_000, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, ...(w.teams ? { teamSafe: w.teams } : {}), opsFlags: () => ({ ...offered, team_guardian: flags.team_guardian === null, team_safe_trial: settings?.trial === null }), opsScopedFlags: () => ({ guardian_recovery: null, approve_any_passkey: null, ...flags, ...(settings?.trial === undefined ? {} : { team_safe_trial: settings.trial }) }), ...(settings ? { opsBetaAccounts: () => settings.beta, opsSettingsFresh: () => settings.fresh !== false } : {}) } as OperatorConfig
     const accounts: Record<string, AccountState> = { k: acc }
     /** What reached the disk, and whether it takes more. */
-    const disk = { full: false, guardian: undefined as AccountState['guardian'] }
+    const disk = { full: false, saves: 0, guardian: undefined as AccountState['guardian'] }
     const save = () => {
+      disk.saves++
       if (disk.full) throw new Error('ENOSPC')
       disk.guardian = acc.guardian && { ...acc.guardian }
     }
     const op = new Operator(cfg, (w.guardian as unknown as { deps: { client: never } }).deps.client, { address: stranger } as unknown as Relayer, { state: { accounts }, save } as unknown as StateStore)
     Object.assign(op, { guardianRelayHeld: w.guardian, account: () => ({ acc, live: { safe: SAFE, webauthn: account.webauthn } }) })
     const add = async (body: Parameters<typeof op.prepareGuardian>[1]) => op.submitGuardian(acc.ctx, { ...approve(live, await op.prepareGuardian(acc.ctx, body)), team: agreed(w) })
-    return { op, acc, w, add, accounts, disk }
+    return { op, acc, w, add, accounts, disk, flags }
   }
   /** What the app's Worker says at the send, when it offers the account the same as this operator. */
   const agreed = (w: ReturnType<typeof today>) => (w.teams?.safes.beta ?? w.teams?.safes.current)?.address
@@ -949,9 +1036,10 @@ describe('the account record with the team on it, operator (#615)', () => {
   test('the file on record is never replaced: neither the one set at creation nor a later one', async () => {
     const created = operator(has(FILE), { guardian: FILE })
     expect((await created.add({ team: true })).state).toBe('done')
-    expect(created.acc.guardian).toBeUndefined()
+    // Its other Safes are made with the file and without the team: that one is on record beside it, and stops them.
     await created.op.guardianStatus(ctx)
-    expect(created.acc.guardian).toBeUndefined()
+    expect([created.acc.guardian, created.acc.creationFileLeft]).toEqual([{ address: TEAM, at: expect.any(String) }, undefined])
+    expect(created.op.guardianBlocksRemote('k', created.acc.ctx)).toContain('would not hold')
     const later = operator(has(FILE))
     later.acc.guardian = { ...proved }
     expect((await later.add({ team: true })).state).toBe('done')
@@ -1208,7 +1296,92 @@ describe('the account record with the team on it, operator (#615)', () => {
     const p = await d.op.prepareGuardian(ctx, await setUpBody())
     d.acc.ctx = { ...d.acc.ctx, guardian: FILE }
     expect([await codeOf(d.op.submitGuardian(ctx, approve(live, p))), d.w.sent]).toEqual(['GUARDIAN_PRESENT', []])
-    // Not held any more: said as such.
-    expect(await codeOf(d.op.submitGuardian(ctx, { ...approve(live, p), prepareId: 'gone' }))).toBe('PREPARE_NOT_FOUND')
+    // Not held any more: nobody knows that it was the team alone. An account with no file from its creation is told what it is.
+    expect(await codeOf(d.op.submitGuardian(ctx, { ...approve(live, p), prepareId: 'gone' }))).toBe('GUARDIAN_PRESENT')
+    expect(await codeOf(operator({ on: [] }).op.submitGuardian(ctx, { ...approve(live, p), prepareId: 'gone' }))).toBe('PREPARE_NOT_FOUND')
+    // Held for a Safe that is not the team's any more.
+    const old = operator(has(FILE), { guardian: FILE })
+    const q = await old.op.prepareGuardian(ctx, { team: true })
+    ;(old.w.guardian as unknown as { prepared: Map<string, { asked: { team: Address } }> }).prepared.get(q.prepareId)!.asked.team = stranger
+    expect([await codeOf(old.op.submitGuardian(ctx, approve(live, q))), old.w.sent]).toEqual(['TEAM_NOT_OFFERED', []])
+  })
+
+  test('its own switch: off, or for others, nobody can add it, asked for or already approved, and nothing else changes for who has it', async () => {
+    const d = operator(has(FILE), { guardian: FILE })
+    const p = await d.op.prepareGuardian(ctx, { team: true })
+    for (const scope of [undefined, [], ['0x5a7e']]) {
+      d.flags.team_guardian = scope
+      expect(await d.op.guardianStatus(ctx)).toMatchObject({ team: { offered: false, address: null, on: false } })
+      expect(await codeOf(d.op.prepareGuardian(ctx, { team: true }))).toBe('TEAM_NOT_OFFERED')
+    }
+    expect([await codeOf(d.op.submitGuardian(ctx, approve(live, p))), d.w.sent]).toEqual(['TEAM_NOT_OFFERED', []])
+    d.flags.team_guardian = ['k']
+    expect((await d.add({ team: true })).state).toBe('done')
+    d.flags.team_guardian = undefined
+    expect(await d.op.guardianStatus(ctx)).toMatchObject({ team: { on: true }, guardiansIndependent: true })
+    expect((await d.op.submitGuardianRemove(ctx, approve(live, await d.op.prepareGuardianRemove(ctx, { guardian: TEAM })))).status).toMatchObject({ guardians: lower([FILE]) })
+    // With the team gone nothing is on record any more, and its other Safes hold what this one does.
+    expect([d.acc.guardian, d.op.siblingInScope(ctx)]).toEqual([undefined, d.op['oneAuthOnly'](d.acc)])
+  })
+
+  test('the file of its creation counts until it leaves the Safe; there again, it is one that was found', async () => {
+    const d = operator(has(FILE), { guardian: FILE })
+    const now = async () => {
+      const s = await d.op.guardianStatus(ctx)
+      return s.state === 'deployed' ? [s.foundGuardians, s.team!.offered] : s.state
+    }
+    await d.w.teams!.read()
+    expect(await now()).toEqual([[], true])
+    const held = d.w.chain.held.get(RECOVERY_MODULE)!
+    Object.assign(held, { guardians: [], threshold: 0n })
+    expect([await now(), d.acc.creationFileLeft]).toEqual([[[], true], true])
+    Object.assign(held, { guardians: [FILE], threshold: 1n })
+    expect(await now()).toEqual([lower([FILE]), false])
+    expect(await codeOf(d.op.prepareGuardian(ctx, { team: true }))).toBe('GUARDIAN_BLOCKED')
+    // On a Safe that is not a home it came after its creation, by a transaction: not there yet says nothing.
+    const remote = operator({ on: [] }, { guardian: FILE, remote: {} as never })
+    await remote.op.guardianStatus(ctx)
+    expect(remote.acc.creationFileLeft).toBeUndefined()
+  })
+
+  test('a setup stopped by the disk leaves the record as it was, in memory too', async () => {
+    for (const was of [undefined, { ...proved, address: TEAM, proof: undefined }]) {
+      const d = operator(was ? has(TEAM) : { on: [] })
+      if (was) d.acc.guardian = { address: TEAM, at: 'then' }
+      const p = await d.op.prepareGuardian(ctx, await setUpBody())
+      d.disk.full = true
+      await expect(d.op.submitGuardian(ctx, approve(live, p))).rejects.toThrow('ENOSPC')
+      expect([d.acc.guardian, d.w.sent]).toEqual([was ? { address: TEAM, at: 'then' } : undefined, []])
+    }
+  })
+
+  test('one save for each read while the disk is full, and one that works ends it', async () => {
+    const d = operator(has(stranger))
+    d.disk.full = true
+    for (const saves of [1, 2]) {
+      await d.op.guardianStatus(ctx)
+      expect(d.disk.saves).toBe(saves)
+    }
+    d.disk.full = false
+    for (let i = 0; i < 2; i++) await d.op.guardianStatus(ctx)
+    expect([d.disk.saves, d.disk.guardian?.address]).toEqual([3, stranger])
+  })
+
+  test('what landed is told as done, whatever fails beside it', async () => {
+    const d = operator({ on: [] })
+    const broken = () => Object.assign(d.op, { told: () => { throw new Error('anything') } })
+    const p = await d.op.prepareGuardian(ctx, await setUpBody())
+    broken()
+    expect(await d.op.submitGuardian(ctx, approve(live, p))).toMatchObject({ state: 'done', action: 'setup', status: { guardians: lower([FILE]) } })
+    expect(await d.op.submitGuardianRemove(ctx, approve(live, await d.op.prepareGuardianRemove(ctx, { guardian: FILE })))).toMatchObject({ state: 'done', action: 'remove', status: { guardians: [] } })
+    Object.assign(d.w.chain.held.get(RECOVERY_MODULE)!, waiting)
+    expect(await d.op.submitCancelRecovery(ctx, approve(live, await d.op.prepareCancelRecovery(ctx)))).toMatchObject({ state: 'done', action: 'cancel', status: { request: null } })
+  })
+
+  test('a guardian comes with its proof, and with one of the two there are', async () => {
+    const d = operator({ on: [] })
+    const body = await setUpBody()
+    for (const proof of [undefined, null, {}]) expect(await codeOf(d.op.prepareGuardian(ctx, { ...body, proof }))).toBe('GUARDIAN_PROOF_MISSING')
+    for (const kind of ['wallet', 'file', null, 1]) expect(await codeOf(d.op.prepareGuardian(ctx, { ...body, proof: { ...body.proof, kind } }))).toBe('GUARDIAN_PROOF_MISMATCH')
   })
 })

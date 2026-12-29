@@ -10,7 +10,7 @@
 // This file computes the address, builds the transaction that creates it (anyone can send it: it gives nobody any power) and the
 // one that adds a second signer, and reads a Safe back to say whether it is the one expected. It holds no address and nobody types
 // one: an environment is configured with them (MAMORU_TEAM_SAFE and MAMORU_TEAM_SAFE_BETA), and without them the option does not exist.
-import { concat, encodeAbiParameters, encodeFunctionData, encodePacked, getAddress, getContractAddress, isAddress, isAddressEqual, keccak256, pad, size, slice, zeroAddress, type Hex, type PublicClient } from 'viem'
+import { concat, encodeAbiParameters, encodeFunctionData, encodePacked, getAddress, getContractAddress, isAddress, isAddressEqual, keccak256, pad, size, slice, stringToHex, zeroAddress, type Hex, type PublicClient } from 'viem'
 import type { Address } from '@mamoru/domain'
 import { address, baseRegistry, entry, safeAbi, safeProxyFactoryAbi, type Registry } from '@mamoru/registry'
 import { GUARD_STORAGE_SLOT } from '../backup-owner/index.ts'
@@ -253,3 +253,17 @@ export function teamSafesFromEnv(env: Partial<Record<string, unknown>>): TeamSaf
 /** What `teamSafesFromEnv` reads, of one Safe. */
 export const teamSafeConfig = (t: Pick<TeamSafe, 'created' | 'owners' | 'threshold' | 'nonce'>): string =>
   [...t.created.owners, t.created.saltNonce].join(',') + (t.nonce ? `/${[...t.owners, t.threshold, t.nonce].join(',')}` : '')
+
+/** What the app's build takes of them (`built.ts`): each address with how many signers created it, and no signer. Throws as the servers do. */
+export const teamSafesForBuild = (env: Partial<Record<string, unknown>>): string => {
+  const teams = teamSafesFromEnv(env)
+  return teams ? everyTeamSafe(teams).map((t) => `${t.address.toLowerCase()}:${teamKeys(t)}`).join(' ') : ''
+}
+
+/**
+ * An environment's team Safes as one side tells them to another to compare: each address, with a digest of how it was created and of
+ * what it must be now. Nobody's address but the Safe's is in it.
+ */
+export type TeamSafeIds = { current: string | null; beta: string | null; former: string[] }
+const idOf = (t: TeamSafe) => `${t.address.toLowerCase()}:${keccak256(stringToHex(teamSafeConfig(t))).slice(2, 18)}`
+export const teamSafeIds = (t: TeamSafes | null | undefined): TeamSafeIds => ({ current: t?.current ? idOf(t.current) : null, beta: t?.beta ? idOf(t.beta) : null, former: (t?.former ?? []).map(idOf).sort() })

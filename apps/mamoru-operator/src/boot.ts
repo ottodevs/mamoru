@@ -8,8 +8,8 @@ import { address as registryAddress, baseRegistry, entry, isDeployed, messageTra
 import { LIVE_CAP_USDC } from '@mamoru/account/live'
 import { assertPolicyChain, bridgeStuckAfterOf, conservadorLabV4, conservadorLabV5, conservadorLabV6, conservadorLabV7, conservadorLabV8, conservadorLabV9, conservadorLiveV4, conservadorLiveV5, conservadorLiveV6, conservadorLiveV7, conservadorLiveV8, conservadorLiveV9, liveWmonUsdcMonadV6, MONAD_LAB_POLICIES, oneAuthV4Deployment, POLICIES, withActionPolicy, withTestOverrides, V4_GAS_CAPS, V4_POOLS, V6_POOLS, V8_POOLS, V9_POOLS, type PolicyVersion } from '@mamoru/policy'
 import { monadV6Deployed } from '@mamoru/account/remote'
-import { teamSafesFromEnv } from '@mamoru/account/team-safe'
-import { TEAM_SAFE_READ_MS, TeamSafeReads } from './team-safe.ts'
+import { teamSafesFromEnv, type TeamSafeIds } from '@mamoru/account/team-safe'
+import { TEAM_SAFE_READ_MS, TeamSafeReads, teamSafesDiffer } from './team-safe.ts'
 import { RemotePeer } from './remote-peer.ts'
 import { rpcBudget } from './budget.ts'
 import { startLiveBundler } from './bundler.ts'
@@ -935,6 +935,7 @@ export async function bootOperator(o: BootOptions) {
   // otto/mamoru#285: the Monad leg goes through its own proxy, like Base: MAMORU_MONAD_RPC_URL and any
   // MAMORU_MONAD_RPC_TRUSTED for reads, public RPCs only for sends and log witnesses. Never one RPC alone.
   let monadProxy: ReturnType<typeof startRpcProxy> | null = null
+  let monadClient: PublicClient | null = null
   if (o.monadRpcUrl) {
     // A configured RPC on another chain is a misconfiguration and refuses the boot; one that is down is not.
     if ((await wrongChainCount([o.monadRpcUrl, ...urlsFromEnv('MAMORU_MONAD_RPC_TRUSTED', '')], BRIDGE_MONAD_CHAIN_ID)) > 0)
@@ -956,6 +957,7 @@ export async function bootOperator(o: BootOptions) {
     })
     const monadUrl = `${monadProxy.url}c/bridge-monad`
     const monad = createPublicClient({ transport: http(monadUrl, { batch: true, timeout: SIDE_CLIENT_TIMEOUT_MS }) })
+    monadClient = monad as PublicClient
     // Review of #144: a wrong chain or domain refuses the boot; Monad unreachable does not stop the Base operator: the
     // leg starts without reading or sending anything on Monad until the same check passes.
     let checked = true
@@ -1028,12 +1030,23 @@ export async function bootOperator(o: BootOptions) {
     checkPeers()
     setTimeout(checkPeers, 60_000).unref?.()
   }
+  // otto/mamoru#615: the team's Safe as a guardian. Unset: not offered, and nothing of it runs. A value that cannot be read stops the
+  // start. Good only when it is on every network served from here: on Base also on the peers', read by this operator itself.
+  const teamSafes = teamSafesFromEnv(process.env)
+  const teamSafe = teamSafes ? new TeamSafeReads(teamSafes, [{ chainId, client, registry }, ...(remotePeers[BRIDGE_MONAD_CHAIN_ID] ? [{ chainId: BRIDGE_MONAD_CHAIN_ID, client: monadClient, registry: monadRegistry }] : [])]) : null
+  let teamSafesSaid: string | null = null
+  const onTeamSafes = (app: TeamSafeIds | null) => {
+    if (teamSafe) return teamSafe.compare(app)
+    const why = teamSafesDiffer(null, app)
+    if (why && why !== teamSafesSaid) logErr('[alert]', `${why}. An account that has one beside its recovery file would be refused here`)
+    teamSafesSaid = why
+  }
   let retune = () => {}
   // otto/mamoru#129: reassigned once the snapshot loop exists (it needs `operator`, built below); the settings
   // source is wired to call whatever this holds at the time, on every change it applies, not only the first.
   let syncYieldLedger = (): void => {}
   const settings = o.settingsUrl
-    ? new EngineSettingsSource({ url: o.settingsUrl, secret: o.secret, stateDir: o.stateDir, allocation: policy.allocation, override: settingsOverride(knobs, o), onChange: () => { retune(); syncYieldLedger() } })
+    ? new EngineSettingsSource({ url: o.settingsUrl, secret: o.secret, stateDir: o.stateDir, allocation: policy.allocation, override: settingsOverride(knobs, o), onChange: () => { retune(); syncYieldLedger() }, onTeamSafes })
     : null
   // otto/mamoru#617: without the settings URL, what the owners chose still holds, from the file of the last accepted pull.
   const strategies = settings ?? heldStrategies(o.stateDir)
@@ -1051,9 +1064,6 @@ export async function bootOperator(o: BootOptions) {
         })()
       : null
   if (fleetMode !== 'off') console.log(fleetTick ? `[fleet] tick ${fleetMode}, every ${Math.round((o.reviewMs ?? 20_000) / 1000)} s` : `[fleet] MAMORU_FLEET_TICK=${fleetMode} ignored: chain ${chainId} is not Base`)
-  // otto/mamoru#615: the team's Safe as a guardian. Unset: not offered, and nothing of it runs. A value that cannot be read stops the start.
-  const teamSafes = teamSafesFromEnv(process.env)
-  const teamSafe = teamSafes ? new TeamSafeReads(teamSafes, [{ chainId, client, registry }]) : null
   const operator = new Operator(
     {
       chainId,

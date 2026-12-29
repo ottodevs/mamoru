@@ -9,6 +9,7 @@ import { Operator, type OperatorConfig } from '../src/operator.ts'
 import type { Relayer } from '../src/relayer.ts'
 import type { AccountState, StateStore } from '../src/state.ts'
 import { moduleProblem, RECOVERY_WATCH_KEEP_MS, stepWatch } from '../src/recovery-watch.ts'
+import { teamSafe } from '@mamoru/account/team-safe'
 import { recoveryModuleCode } from '../../../packages/scenarios/recovery-module/index.ts'
 
 /** The 14-day module: in the registry, and no set-up of Mamoru's uses it. */
@@ -153,7 +154,7 @@ const SENTINEL = '0x0000000000000000000000000000000000000001' as Address
  * `on`: the module `request` is on; the others hold none. `also`: another request, on the 14-day module. `failing`: the modules
  * whose requests do not answer. `list`: the modules the Safe has on, or `fails`. `codes`: the code of each recovery module.
  */
-function world(o: { request?: Waits; on?: Address; also?: Waits; failing?: Address[]; list?: Address[] | 'fails'; more?: boolean; codes?: (a: Address) => Hex | undefined; chainOwners?: Address[]; moduleNonce?: bigint; down?: boolean; chain?: { chainId: number; registry: Registry } } = {}) {
+function world(o: { request?: Waits; on?: Address; also?: Waits; failing?: Address[]; list?: Address[] | 'fails'; more?: boolean; codes?: (a: Address) => Hex | undefined; chainOwners?: Address[]; guardians?: Address[]; moduleNonce?: bigint; down?: boolean; chain?: { chainId: number; registry: Registry } } = {}) {
   const calls: string[] = []
   const asked = new Set<Address>()
   const client = {
@@ -178,7 +179,7 @@ function world(o: { request?: Waits; on?: Address; also?: Waits; failing?: Addre
         case 'isModuleEnabled':
           return true
         case 'getGuardians':
-          return [OTHER]
+          return o.guardians ?? [OTHER]
         case 'threshold':
           return 1n
         case 'getRecoveryRequest':
@@ -396,6 +397,19 @@ describe('Operator.tickRecoveryWatch (#512)', () => {
     // Known for good: a node that fails later says nothing of it.
     codes[FOURTEEN] = undefined
     expect(await w.op.checkRecoveryModules()).toBe(true)
+  })
+
+  test("otto/mamoru#615: a request that the team's Safe opened is an alert and a row like anybody's, on each network, with nothing in it that says it is Mamoru's own", async () => {
+    const team = teamSafe([getAddress(`0x${'a1'.repeat(20)}`), getAddress(`0x${'a2'.repeat(20)}`)])
+    for (const [chainId, registry] of [[8453, baseRegistry], [1, ethereumRegistry], [143, monadRegistry]] as const) {
+      const w = world({ chain: { chainId, registry }, guardians: [team.address, OTHER], request: { executeAfter: DUE, newOwners: [NEW] } })
+      // The operator knows the Safe, and the account took it.
+      Object.assign(w.op.cfg, { teamSafe: { safes: { current: team, former: [] } } })
+      w.acc.guardian = { address: OTHER, at: 'then' }
+      const alerts = (await logged(() => w.op.tickRecoveryWatch(() => T0))).filter((l) => l.startsWith('[alert]') && l.includes('recovery request'))
+      expect([chainId, alerts.length]).toEqual([chainId, 1])
+      expect(w.op.recoveriesView().requests).toEqual([expect.objectContaining({ chainId, safe: SAFE, status: 'pending', ours: false })])
+    }
   })
 
   test('another chain\'s account is not read here', async () => {

@@ -91,6 +91,14 @@ function buildCommit(): string {
   }
 }
 
+// otto/mamoru#615: the Safes the browser takes for the team's (packages/account/team-safe/built.ts), from the same MAMORU_TEAM_SAFE* as the
+// servers have. None when the build has none of them; a value that cannot be read stops the build. In a process of its own: node does
+// not run all of the TypeScript it needs.
+function teamSafes(): string {
+  if (!Object.keys(process.env).some((k) => k.startsWith('MAMORU_TEAM_SAFE') && process.env[k])) return ''
+  return execFileSync('bun', [new URL('../../packages/account/team-safe/for-build.ts', import.meta.url).pathname], { encoding: 'utf8' }).trim()
+}
+
 // The SPA talks only to /api on its own origin. In dev that is `wrangler dev` on 8787,
 // or the origin in MAMORU_API_ORIGIN (e.g. https://app.mamoru.lol) to try the SPA against a deployed API.
 const API_ORIGIN = process.env.MAMORU_API_ORIGIN ?? 'http://localhost:8787'
@@ -101,7 +109,7 @@ export default defineConfig(({ command, mode }) => {
     throw new Error('VITE_FIXTURES=1 is dev only. Fixtures never ship in the production build.')
   }
   return {
-    define: { 'import.meta.env.VITE_APP_COMMIT': JSON.stringify(buildCommit()) },
+    define: { 'import.meta.env.VITE_APP_COMMIT': JSON.stringify(buildCommit()), 'import.meta.env.VITE_TEAM_SAFES': JSON.stringify(teamSafes()) },
     plugins: [react(), tailwindcss(), walletConnectBundle(), inkBundle(), ...(command === 'serve' && env.VITE_FIXTURES === '1' ? [replay()] : [])],
     build: { outDir: 'dist', emptyOutDir: true, sourcemap: false },
     server: {

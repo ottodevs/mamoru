@@ -2,7 +2,9 @@ import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { metricsSignature, verifySettingsResponse } from '@mamoru/operator-auth'
+import type { TeamSafeIds } from '@mamoru/account/team-safe'
 import { canonicalSettingsJson, DEFAULT_CAP_USDC, DEFAULT_ENGINE_SETTINGS, OPS_FLAGS, parseEngineSettings, validateAccountCaps, validateEngineSettings, type EngineSettings, type OpsFlagName, type StrategyChoice } from '@mamoru/policy'
+import { teamSafeIdsOf } from './team-safe.ts'
 
 /**
  * Spec 006 (otto/mamoru#147): the operator's side of engine settings. Pulls the active versions from the app Worker
@@ -328,7 +330,7 @@ export class EngineSettingsSource {
   private readonly file: string
 
   constructor(
-    private readonly o: { url: string | null; secret: string; stateDir: string; /** The operator policy allocation, for the cap rule. */ allocation?: string; fetch?: Fetch; now?: () => number; override?: SettingsOverride; onChange?: () => void },
+    private readonly o: { url: string | null; secret: string; stateDir: string; /** The operator policy allocation, for the cap rule. */ allocation?: string; fetch?: Fetch; now?: () => number; override?: SettingsOverride; onChange?: () => void; /** otto/mamoru#615: at each pull, which Safes the app says are the team's. */ onTeamSafes?: (app: TeamSafeIds | null) => void },
   ) {
     this.file = join(o.stateDir, LAST_KNOWN_GOOD_FILE)
     this.startedAt = this.now()
@@ -458,6 +460,7 @@ export class EngineSettingsSource {
       this.lastPullAt = new Date(at).toISOString()
       this.lastError = null
       this.staleAlerted = false
+      this.o.onTeamSafes?.(teamSafeIdsOf(raw))
       if (changed || this.dirty) {
         // Applied in memory first, then written: a failed write is reported and retried on the next pull, and the
         // engines still get the new set now.

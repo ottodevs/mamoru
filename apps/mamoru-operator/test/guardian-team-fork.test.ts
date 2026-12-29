@@ -12,7 +12,7 @@
 //    is no way back that anything counts on, and it can go.
 // 3. The file alone opens a recovery and it finishes after the wait; the passkey cancels one.
 // 4. Both people of the team open one with no file; one of the two cannot; the passkey cancels it, and one that is not cancelled
-//    finishes. Mamoru has no relay for this yet: the call is sent as anybody could send it.
+//    finishes. Mamoru has no relay for this yet: the call is sent as anybody could send it, and the operator's watch reports it.
 // 5. One waiting recovery of either stops the other from opening its own, until a passkey cancels it or it finishes; the file and
 //    the team together replace it, and the wait starts again.
 // 6. The passkey removes the team's Safe: the file stays, still enough alone, and the team opens nothing any more.
@@ -23,19 +23,23 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { BaseError, concat, createWalletClient, encodeFunctionData, http, isAddressEqual, parseEther, type Hex } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
-import type { Address } from '@mamoru/domain'
+import type { AccountContext, Address } from '@mamoru/domain'
+import { POLICIES } from '@mamoru/policy'
 import { address, safeAbi } from '@mamoru/registry'
 import { backupOwnerChallenge, safeTxHashOf } from '@mamoru/account/backup-owner'
 import { RECOVERY_MODULE, recoveryHash, recoveryTypedData, socialRecoveryModuleAbi } from '@mamoru/account/guardian'
 import { finalizeToPasskeyCall, recoveryPasskeyOwner, recoveryRequestMessage, requestToPasskeyCall } from '@mamoru/account/guardian/recovery'
 import { execTransactionData, webAuthnSigner } from '@mamoru/account/safe'
 import { SIGNER_FACTORY } from '@mamoru/account/passkey-owner'
-import { grownTeamSafe, readTeamSafe, teamSafe, teamSafeFor, type TeamSafes } from '@mamoru/account/team-safe'
+import { grownTeamSafe, readTeamSafe, teamSafe, teamSafeFor, teamSafeIds, type TeamSafes } from '@mamoru/account/team-safe'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
 import { factorySpec, planFactory } from '../../../packages/scenarios/monad/webauthn-factory.ts'
 import { BackupOwnerRefusal } from '../src/backup-owner.ts'
 import { GuardianRelay } from '../src/guardian.ts'
 import { GuardianRecoveryRelay, type RecoveryRecord } from '../src/guardian-recovery.ts'
+import { Operator, type OperatorConfig } from '../src/operator.ts'
+import type { Relayer } from '../src/relayer.ts'
+import type { AccountState, StateStore } from '../src/state.ts'
 import { TeamSafeReads } from '../src/team-safe.ts'
 import { approve, coordinates, FORK_BASE, FORK_ETHEREUM, FORK_MONAD, startFork, type Fork } from './recovery-fork-world.ts'
 
@@ -70,6 +74,7 @@ for (const chain of [FORK_BASE, FORK_ETHEREUM, FORK_MONAD]) {
       const deps = { chainId: fork.chainId, registry: chain.registry, client: fork.pc, relayer: () => fork.relayer, send: fork.send, witnesses: () => 'none' as const }
       alerts = []
       reads = new TeamSafeReads(teams, [{ chainId: fork.chainId, client: fork.pc, registry: chain.registry }], (t) => void alerts.push(t))
+      reads.compare(teamSafeIds(teams))
       guardian = new GuardianRelay({ ...deps, team: reads })
       recovery = new GuardianRecoveryRelay({ ...deps, teamSafes: teams })
       await reads.read()
@@ -139,6 +144,14 @@ for (const chain of [FORK_BASE, FORK_ETHEREUM, FORK_MONAD]) {
       )
     /** Why the module refuses its own call, in its words. */
     const why = (tx: { to: Address; data: Hex }) => fork.pc.call({ account: fork.relayer, ...tx }).then(() => 'ok', (e: unknown) => (/SM: [^"\n.]*/.exec(e instanceof BaseError ? `${e.details}\n${e.message}` : '') ?? [String(e)])[0]!.trim())
+    /** This network's operator with the account in its store, for its watch. */
+    const watching = () => {
+      const { safe: at, ...a } = account()
+      const ctx = { accountKey: a.accountKey, chainId: fork.chainId, address: at, owners: [SIGNER], saltNonce: '1', passkey: { credentialId: 'c', x: '0x01', y: '0x02' }, guardian: file.address } as unknown as AccountContext
+      const acc = { accountKey: a.accountKey, ctx, trusted: true, active: false, grants: [], revoked: [], managedTokenIds: [], depositsAfter: '0', historyFromBlock: '0', epoch: 0, ops: [], seq: 0 } as AccountState
+      const cfg = { chainId: fork.chainId, registry: chain.registry, live: true, policy: POLICIES['conservador-live-v2']!, opsFlags: () => ({}), opsScopedFlags: () => ({}), teamSafe: reads } as unknown as OperatorConfig
+      return new Operator(cfg, fork.pc, { address: fork.relayer } as unknown as Relayer, { state: { accounts: { [a.accountKey]: acc } }, save: () => {} } as unknown as StateStore)
+    }
     const cancel = async () => {
       const c = await guardian.prepareCancel(account())
       expect((await guardian.submit(account(), 'cancel', approve(live, c))).status).toMatchObject({ request: null })
@@ -303,6 +316,10 @@ for (const chain of [FORK_BASE, FORK_ETHEREUM, FORK_MONAD]) {
         for (const who of [[people[0]], [people[1]], [people[0], people[0]]]) expect(await simulated(await byTeam(who))).toBe('reverts')
         expect((await fork.send(await byTeam(people))).receipt.status).toBe('success')
         expect((await fork.read(safe)).request).toMatchObject({ newOwners: [owner.address], newThreshold: 1n })
+        // The watch tells its owner of it, as of one that nobody asked Mamoru for.
+        const seen = watching()
+        await seen.tickRecoveryWatch()
+        expect(seen.recoveriesView().requests).toEqual([expect.objectContaining({ safe, module: RECOVERY_MODULE, newOwners: [owner.address], status: 'pending', ours: false })])
         // Not before the wait is over.
         const finalize = finalizeToPasskeyCall(safe, RECOVERY_MODULE, owner, chain.registry)
         expect(await simulated(finalize)).toBe('reverts')

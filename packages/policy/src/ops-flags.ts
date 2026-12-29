@@ -362,6 +362,17 @@ export const OPS_FLAGS = {
     description: 'Home shows a note for each recovery request pending on the owner\'s Safes ("A recovery was started for this account on …; it completes on …. If it was not you, cancel it."), with the passkey cancel on Base (otto/mamoru#512). The detection and the ops alert run without it. Scopable to accounts.',
   },
   /**
+   * otto/mamoru#615, default off, app and operator: an account in scope can take the team's Safe (MAMORU_TEAM_SAFE) as a guardian,
+   * beside its recovery file or alone. Only where guardian_recovery and recovery_alert_banner cover the account too, and only
+   * while that Safe is as it should be on every network. Off, nobody can add it, and nothing changes for who has it: it stays a
+   * guardian on chain, the file beside it still recovers and the owner can remove it. Scopable to accounts (key or Safe address).
+   */
+  team_guardian: {
+    scopable: true,
+    label: 'The team as a guardian: DO NOT ENABLE yet',
+    description: 'Accounts in scope can add the Mamoru Team, a Safe of the team, as a guardian (otto/mamoru#615). Either guardian alone can start a recovery, so the two people of the team together can start one of any account that took it; its owner has the whole wait to cancel. Off, team_safe_trial offers nothing either. Needs guardian_recovery and recovery_alert_banner for the account, and MAMORU_TEAM_SAFE, the same in the app and in every operator. Off, nobody can add it; who has it keeps it until they remove it. Not to be turned on until how the team checks who asks for a recovery is written. Scopable to accounts.',
+  },
+  /**
    * otto/mamoru#617 (spec 019 ST-16), default off: an owner can choose the strategy of the account with their passkey. The app
    * asks it; the operator only before it prepares the signature of `70 / 30` (otto/mamoru#618). It gates the screens and new choices, never what an account runs: a choice already made
    * stays in force with the flag off. Scopable to accounts (key or Safe address); an environment in the scope turns it on
@@ -381,7 +392,7 @@ export const OPS_FLAGS = {
   team_safe_trial: {
     scopable: true,
     label: 'Mamoru Team: accounts that try the Safe of one signer',
-    description: 'The accounts of beta named here, by key or Safe address, are offered the Mamoru Team whose Safe was created by one signer: that one key can start a recovery of them, for good (otto/mamoru#615). Only accounts of the team. Only the accounts its newest change names: everybody or an environment in the list adds nobody, and with no account in it this is off.',
+    description: 'The accounts of beta named here, by key or Safe address, are offered the Mamoru Team whose Safe was created by one signer: that one key can start a recovery of them, for good (otto/mamoru#615). Only accounts of the team. Needs team_guardian for the account too. Only the accounts its newest change names: everybody or an environment in the list adds nobody, and with no account in it this is off.',
   },
 } as const satisfies Record<string, OpsFlagDef>
 
@@ -400,7 +411,7 @@ export const SCOPABLE_FLAGS: readonly OpsFlagName[] = (Object.keys(OPS_FLAGS) as
  * never widens this way. `beta` only, in the Worker (accounts.env) and the operator (the settings pull's beta accounts)
  * alike; production stays listed by account.
  */
-export const ENV_SCOPED_ACCOUNT_FLAGS: readonly OpsFlagName[] = ['account_security', 'recovery_alert_banner', 'recovery_kit_copy', 'guardian_recovery']
+export const ENV_SCOPED_ACCOUNT_FLAGS: readonly OpsFlagName[] = ['account_security', 'recovery_alert_banner', 'recovery_kit_copy', 'guardian_recovery', 'team_guardian']
 
 /**
  * otto/mamoru#615: flags that cover the accounts their newest change names one by one, and nobody else: everybody or an environment in

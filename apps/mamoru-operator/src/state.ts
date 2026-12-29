@@ -238,9 +238,12 @@ export type AccountState = {
    * creation), or a guardian it found on that Safe. From then on no Safe of the account on another chain is set up (sibling,
    * remote): it would hold no guardian. `proof` (otto/mamoru#615): what Mamoru checked before it sent the setup at this Safe nonce,
    * the file's own signature or a Safe of people the owner trusts; it counts while its address is on the Safe. Without it the
-   * guardian was found there, by an operator or before this was kept: nobody has shown Mamoru whose it is.
+   * guardian was found there, by an operator or before this was kept: nobody has shown Mamoru whose it is. An account created with
+   * its file has a record only for the team's Safe beside it.
    */
   guardian?: { address: string; at: string; pending?: { nonce: string }; proof?: { kind: 'file' | 'safe'; nonce: string } }
+  /** otto/mamoru#615: the home's Safe was seen without the file it was created with (`ctx.guardian`): that key there again is one that was found. */
+  creationFileLeft?: true
   /** Registry trust calls already ran on this Safe (first activation). */
   trusted: boolean
   active: boolean

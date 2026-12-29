@@ -55,7 +55,7 @@ async function world(o: { built?: Built; off?: string; config?: string | null; t
   const config = o.config === undefined ? teamSafeConfig(NOW) : o.config
   const h = harness(undefined, { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET: 'operator-secret-for-tests-only-0123456789', BASE_RPC_URLS: 'https://one.test/rpc,https://two.test/rpc', ...(config !== null ? { MAMORU_TEAM_SAFE: config } : {}), ...(o.trial !== undefined ? { MAMORU_TEAM_SAFE_BETA: o.trial } : {}), ...(o.former !== undefined ? { MAMORU_TEAM_SAFE_FORMER: o.former } : {}) }, operatorFetch, chainFetch })
   const flag = (f: string, on: number, accounts: string | null = null) => h.db.raw.query("INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES (?, ?, 't', 't', '2026-09-01T00:00:00Z', ?)").run(f, on, accounts)
-  for (const f of ['guardian_recovery', 'recovery_alert_banner', 'approve_any_passkey', 'second_passkey_live']) if (f !== o.off) flag(f, 1)
+  for (const f of ['guardian_recovery', 'recovery_alert_banner', 'approve_any_passkey', 'second_passkey_live', 'team_guardian']) if (f !== o.off) flag(f, 1)
   const res = await register(h, PASSKEY_A)
   const cookie = sessionCookie(res)
   const acc = (await res.json()) as { accountKey: string; address: Address }
@@ -106,7 +106,7 @@ describe("the team's Safe in the status (#615)", () => {
     for (const says of [{ team: { offered: false, address: at, on: false } }, {}, offers(OLD.address), offers(null)]) expect([says, await w.team(says)]).toEqual([says, none])
     w.flag('recovery_alert_banner', 0)
     expect(await w.team(offers())).toEqual(none)
-    expect(await (await world({ off: 'guardian_recovery' })).team(offers())).toEqual(none)
+    for (const off of ['guardian_recovery', 'team_guardian']) expect(await (await world({ off })).team(offers())).toEqual(none)
   })
 
   test('one created by one signer, before and after it grows, is for the accounts of beta named one by one, though the operator offers it to all', async () => {
@@ -265,7 +265,7 @@ describe("the team's Safe in the status (#615)", () => {
   })
 
   test('on: the one of now or of before, whatever the switches and the operator say, and then not offered', async () => {
-    for (const off of [undefined, 'guardian_recovery']) {
+    for (const off of [undefined, 'guardian_recovery', 'team_guardian']) {
       const w = await world({ former: teamSafeConfig(OLD), ...(off ? { off } : {}) })
       expect(await w.team({ ...offers(), guardians: [FILE.address.toLowerCase(), at] })).toEqual({ offered: false, address: at, on: true, keys: 2 })
       expect(await w.team({ ...offers(), guardians: [OLD.address.toLowerCase()] })).toEqual({ offered: false, address: OLD.address.toLowerCase(), on: true, keys: 1 })
@@ -299,7 +299,10 @@ describe("the team's Safe in the status (#615)", () => {
   })
 
   test('a status that was not read says nothing of it', async () => {
-    expect(await (await world()).team({ state: 'not-read' })).toBeUndefined()
+    const w = await world()
+    // Whatever the operator says beside it.
+    for (const state of ['not-read', 'not-deployed']) for (const says of [{}, offers()]) expect(await w.team({ state, ...says })).toBeUndefined()
+    expect((await (await w.raw()).json()) as unknown).toMatchObject({ state: 'not-deployed' })
   })
 })
 
@@ -347,6 +350,10 @@ describe("asking for the team's Safe, by name (#615)", () => {
     }
     const w = await world({ off: 'guardian_recovery' })
     expect([(await w.post('/prepare', { team: true })).body.code, w.seen]).toEqual(['GUARDIAN_NOT_OFFERED', []])
+    // Its own switch off: the file goes on as before.
+    const file = await world({ off: 'team_guardian' })
+    expect([(await file.post('/prepare', { team: true })).body.code, (await file.post('/prepare', { ...(await file.proof()), team: true })).body.code, file.seen]).toEqual(['TEAM_NOT_OFFERED', 'TEAM_NOT_OFFERED', []])
+    expect((await file.post('/prepare', await file.proof())).status).toBe(200)
   })
 
   test('without `team: true` every refusal is the one of before, in the same order, with one configured or not', async () => {

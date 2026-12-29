@@ -2,6 +2,7 @@ import { createContext, useContext } from 'react'
 import { isValidPriceDivergence } from '../lib/price-divergence.ts'
 import { noteApproval, passkeyHint } from '../lib/passkey-sign.ts'
 import type { GuardianStatusJson } from '@mamoru/account/guardian'
+import { withBuiltTeam } from '@mamoru/account/team-safe/built'
 import type { BackupProof } from '@mamoru/account/backup-owner'
 import type { BackupChallenge, BackupDone, BackupToSign, FollowAnswer, FollowDone } from '../lib/account-security.ts'
 import type { GuardianToSign } from '../lib/guardian.ts'
@@ -359,7 +360,7 @@ export const httpClient: ApiClient = {
   ethereumSiblingStatus: (k) => request<EthereumSiblingView>(acct(k, 'ethereum-sibling')),
   ethereumSiblingPrepare: (k) => post<EthereumSiblingToSign>(acct(k, 'ethereum-sibling/prepare')),
   ethereumSibling: (k, sig) => post<EthereumSiblingView>(acct(k, 'ethereum-sibling'), sig),
-  guardianStatus: (k) => request<GuardianStatusJson>(acct(k, 'guardian')),
+  guardianStatus: async (k) => withBuiltTeam(await request<GuardianStatusJson>(acct(k, 'guardian'))),
   backupOwnerChallenge: (k, body) => post<BackupChallenge>(acct(k, 'backup-owner/challenge'), body),
   backupOwnerPrepare: (k, body) => post<BackupToSign>(acct(k, 'backup-owner/prepare'), body),
   backupOwner: (k, sig) => post<BackupDone>(acct(k, 'backup-owner'), sig),
