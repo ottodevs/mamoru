@@ -153,7 +153,7 @@ function world(o: WorldOptions = {}) {
     // As the state it is: of one block, by its hash.
     getTransactionCount: async (a: At) => (stateAt(a), o.count ?? NONCE),
     call: async () => ({ data: '0x' }),
-    readContract: async ({ functionName, ...at }: { functionName: string } & At) => {
+    readContract: async ({ functionName, args, ...at }: { functionName: string; args?: readonly unknown[] } & At) => {
       o.at?.push(at.blockHash)
       stateAt(at)
       switch (functionName) {
@@ -168,7 +168,7 @@ function world(o: WorldOptions = {}) {
         case 'getStorageAt':
           return pad('0x00', { size: 32 })
         case 'isModuleEnabled':
-          return true
+          return args![0] === RECOVERY_MODULE
         case 'getGuardians':
           return o.guardians ?? [file.address]
         case 'threshold':
@@ -477,7 +477,7 @@ describe('the relay after the broadcast (#497)', () => {
     const client = {
       getCode: async (a: { address: Address }) => recoveryModuleCode(a.address) ?? '0x6080',
       call: async () => ({ data: '0x' }),
-      readContract: async ({ functionName }: { functionName: string }) => {
+      readContract: async ({ functionName, args }: { functionName: string; args?: readonly unknown[] }) => {
         if (functionName === 'getRecoveryRequest') reads++
         switch (functionName) {
           case 'getOwners':
@@ -492,7 +492,7 @@ describe('the relay after the broadcast (#497)', () => {
           case 'getStorageAt':
             return pad('0x00', { size: 32 })
           case 'isModuleEnabled':
-            return true
+            return args![0] === RECOVERY_MODULE
           case 'getGuardians':
             return [file.address]
           case 'getRecoveryRequest':
@@ -509,7 +509,7 @@ describe('the relay after the broadcast (#497)', () => {
     const issuedAt = new Date().toISOString()
     const message = recoveryRequestMessage({ domain: 'app.mamoru.lol', account: ctx.address as Address, guardian: file.address, newOwner: owner.address, chainIds: [8453], waitSeconds: 7 * 86_400, nonce, issuedAt })
     const t = await relay.prepare({ accountKey: 'k', safe: ctx.address as Address }, { guardian: file.address, newPasskey: { x: record.x, y: record.y }, proof: { message, signature: await file.signMessage({ message }) }, nonce, issuedAt, domain: 'app.mamoru.lol' })
-    const signature = await file.signTypedData(recoveryTypedData({ chainId: 8453, safe: ctx.address as Address, newOwners: [owner.address], nonce: 0n }))
+    const signature = await file.signTypedData(recoveryTypedData({ chainId: 8453, safe: ctx.address as Address, newOwners: [owner.address], nonce: 0n, module: RECOVERY_MODULE }))
     const persisted: RecoveryRecord[] = []
     const e = await relay.request({ accountKey: 'k', safe: ctx.address as Address }, { prepareId: t.prepareId, signature }, (r) => void persisted.push({ ...r })).catch((x: unknown) => x as { status: number; code: string })
     expect(e).toMatchObject({ status: 503, code: 'RECOVERY_UNSETTLED' })
@@ -1634,7 +1634,7 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
     w.o.pendingTx = true
     expect(await retry()).toBeNull()
     w.o.pendingTx = false
-    expect(await retry()).toEqual({ recoveryNonce: '0', guardian: file.address, owner: K3 })
+    expect(await retry()).toEqual({ recoveryNonce: '0', guardian: file.address, owner: K3, module: RECOVERY_MODULE })
     // And if it lands again by itself, it waits again.
     w.o.request = due
     expect([await run(), w.acc.guardianRecovery]).toEqual([[expect.stringContaining('seen on chain')], expect.objectContaining({ state: 'waiting', executeAfter: '2000' })])

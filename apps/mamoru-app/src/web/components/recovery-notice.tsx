@@ -118,7 +118,7 @@ export function RecoveryNotice({ requests, off, accountKey, cancelOn, onCancelle
       if (gate.current === id) setStep({ of, flow: { kind: 'error', text: errorText(e) } })
     }
   }
-  const prepare = (request: RecoveryRequestView) => mod && cancelOn && void run(request, recoveryNoticeCopy.preparing, async () => ({ kind: 'ready', prepared: await mod.prepareCancel(api, accountKey, cancelOn) }))
+  const prepare = (request: RecoveryRequestView) => mod && cancelOn && void run(request, recoveryNoticeCopy.preparing, async () => ({ kind: 'ready', prepared: await mod.prepareCancel(api, accountKey, cancelOn, { executeAfter: request.executeAfter }) }))
   const approve = (request: RecoveryRequestView, prepared: GuardianToSign) =>
     mod &&
     cancelOn &&

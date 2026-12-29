@@ -92,10 +92,10 @@ import { parsePasskeyKey, type RecoveryStateMessage } from '@mamoru/account/guar
 import { accountSetup, counterfactualAddress } from '@mamoru/account/recovery'
 import { webAuthnSigner } from '@mamoru/account/safe'
 import { GuardianRelay, type GuardianDone, type GuardianPrepareBody, type GuardianToSign } from './guardian.ts'
-import { readGuardian, type GuardianClient, type GuardianRead, type GuardianStatusJson, type RecoveryRequest } from '@mamoru/account/guardian'
-import { requestWaits, requestsWaiting, stepWatch, watchedModule, type RecoveriesView, type WatchEvent } from './recovery-watch.ts'
+import { readGuardian, readRecoveryWait, RECOVERY_MODULE, waitText, type GuardianClient, type GuardianRead, type GuardianStatusJson, type RecoveryRequest } from '@mamoru/account/guardian'
+import { moduleProblem, stepWatch, watchedModule, watchMany, watchOne, type RecoveriesView, type SafeModules, type WatchEvent, type WatchRead } from './recovery-watch.ts'
 import { prepareRemoteGuardian, remoteGuardianAtProvision, remoteGuardianHeld, RemoteGuardianError, submitRemoteGuardian, type RemoteGuardianPorts, type RemoteGuardianView } from './remote-guardian.ts'
-import { GuardianRecoveryRelay, RECOVERY_FINAL_LATE_MS, RECOVERY_NOT_BOUND_EVERY_MS, RECOVERY_PASS_LATE_MS, RECOVERY_UNSETTLED_MS, type Finalize, type RecoveryPrepareBody, type RecoveryRecord, type RecoveryRequested, type RecoveryStep, type RecoveryToSign, type SeenAt, type TxStatus } from './guardian-recovery.ts'
+import { GuardianRecoveryRelay, RECOVERY_FINAL_LATE_MS, RECOVERY_NOT_BOUND_EVERY_MS, RECOVERY_PASS_LATE_MS, RECOVERY_UNSETTLED_MS, type Finalize, type RecoveryPrepareBody, type RecoveryRecord, type RecoveryRequested, type RecoveryRetry, type RecoveryStep, type RecoveryToSign, type SeenAt, type TxStatus } from './guardian-recovery.ts'
 import { witnessProblem, type RecoveryWitnesses } from './recovery-witnesses.ts'
 import { startOwnerMove, stepOwnerMove, type OwnerMove, type OwnerMovePorts, type Registration } from './owner-move.ts'
 import { inputHashOf, type DecisionLog } from './decision-log.ts'
@@ -789,6 +789,8 @@ export class HttpError extends Error {
     readonly status: number,
     readonly code: string,
     message: string,
+    /** The transaction it is about, when one was sent. */
+    readonly txHash?: Hex,
   ) {
     super(message)
   }
@@ -2595,7 +2597,7 @@ export class Operator {
   }
 
   private backupRefusal(e: unknown): never {
-    if (e instanceof BackupOwnerRefusal) throw new HttpError(e.status, e.code, e.message)
+    if (e instanceof BackupOwnerRefusal) throw new HttpError(e.status, e.code, e.message, e.txHash)
     throw e
   }
 
@@ -2781,7 +2783,7 @@ export class Operator {
       registry: this.cfg.registry,
       client: this.client,
       relayer: () => this.relayer.address,
-      send: (tx) => this.sendSigners(tx),
+      send: (tx, onSigned) => this.sendSigners(tx, onSigned),
       sleep: this.pause,
     })
     return this.guardianRelayHeld
@@ -2902,11 +2904,11 @@ export class Operator {
    * otto/mamoru#512: POST guardian/cancel/prepare. The live passkey stops a recovery that waits on this Safe. No gate but
    * the request itself: an owner can always cancel, whatever else the account holds.
    */
-  async prepareCancelRecovery(ctx: AccountContext): Promise<GuardianToSign> {
+  async prepareCancelRecovery(ctx: AccountContext, body: { module?: unknown } = {}): Promise<GuardianToSign> {
     // Only what makes a send impossible (a read-only chain, a dry run): the cancel answers to nothing else.
     this.assertLive()
     const live = this.cancelling(ctx)
-    return this.guardianRelay().prepareCancel({ accountKey: ctx.accountKey, safe: live.safe, webauthn: live.webauthn, approver: live.approver }).catch((e) => this.backupRefusal(e))
+    return this.guardianRelay().prepareCancel({ accountKey: ctx.accountKey, safe: live.safe, webauthn: live.webauthn, approver: live.approver }, body).catch((e) => this.backupRefusal(e))
   }
 
   /**
@@ -2993,13 +2995,13 @@ export class Operator {
    * was signed (the hash is stored then, before it leaves), pending nowhere. Whoever lost the passkey can then retry with the
    * file; the relay refuses unless the chain shows nothing waiting and the signed nonce unspent.
    */
-  private async retryableRecovery(acc: AccountState): Promise<{ recoveryNonce: string; guardian: string; owner: string } | null> {
+  private async retryableRecovery(acc: AccountState): Promise<RecoveryRetry | null> {
     const r = acc.guardianRecovery
     if (!r || r.state !== 'sending' || r.chainId !== this.cfg.chainId) return null
     // Its transaction, when one was signed, must be pending nowhere: never mined (dropped, replaced) or mined and reverted.
     // The signed request is single use (the module's nonce), so sending it again can never start two recoveries.
     if (r.txHash && (await this.guardianRecoveryRelay().txPending(r.txHash as Hex).catch(() => true))) return null
-    return { recoveryNonce: r.recoveryNonce, guardian: r.guardian, owner: r.owner }
+    return { recoveryNonce: r.recoveryNonce, guardian: r.guardian, owner: r.owner, module: r.module ?? RECOVERY_MODULE }
   }
 
   /**
@@ -3043,7 +3045,7 @@ export class Operator {
    * lets a new request start (a request in doubt pending nowhere, or a recovery that is bound and that the app was told of:
    * openRecoveries). Null when it may not.
    */
-  private async recoveryStartHold(acc: AccountState): Promise<{ release: () => void; retry: { recoveryNonce: string; guardian: string; owner: string } | null } | null> {
+  private async recoveryStartHold(acc: AccountState): Promise<{ release: () => void; retry: RecoveryRetry | null } | null> {
     if (!this.openRecoveries(acc).length) {
       const release = this.ownerSetLock(acc.accountKey)
       return release ? { release, retry: null } : null
@@ -3542,7 +3544,7 @@ export class Operator {
 
   /** otto/mamoru#512: when the recovery watch last read every Safe it holds without a failure (GET /recoveries). */
   private recoveryWatchPassAt: string | null = null
-  /** otto/mamoru#512: per account, the last full read of its Safe that succeeded (kept in memory; GET /recoveries `checkedAt`). */
+  /** otto/mamoru#512: per account and recovery module, the last full read of its Safe there that succeeded (kept in memory; GET /recoveries `checkedAt`). */
   private readonly recoveryWatchChecked = new Map<string, string>()
 
   /** otto/mamoru#512: the request on chain is the one this operator relayed for the account (its record names it). */
@@ -3564,19 +3566,21 @@ export class Operator {
    * (recovery-watch.ts: first seen, then cancelled or finalized as the chain shows) and served to the Worker (GET
    * /recoveries), which alerts ops and shows the owner the banner with the cancel. Read only, and for every account
    * whatever its /ops flags: a request is a threat whether or not the account may start one in the app. One call per Safe
-   * and module with nothing pending; the full read only while a request waits or one was pending. A failed read changes nothing.
+   * and module with nothing pending; the full read only while a request waits or one was pending. Each module on its own
+   * (otto/mamoru#615): one that did not answer changes nothing of its entries and leaves the pass incomplete, and the others go
+   * on. The same pass reports a module on the Safe that Mamoru does not know, which no read here can vouch for.
    */
   async tickRecoveryWatch(now: () => number = Date.now): Promise<void> {
     if (!this.cfg.registry.recoveryModules.length) return
-    let complete = true
-    // otto/mamoru#607: the one-call check of every Safe with nothing pending, batched in Multicall3; a Safe missing from
+    let complete = await this.checkRecoveryModules()
+    // otto/mamoru#607: the one-call check of every Safe with nothing pending, batched in Multicall3; what is missing from
     // the batch's answer is read on its own below, as before.
     const quiet = Object.values(this.store.state.accounts)
       .filter((a) => a.ctx.chainId === this.cfg.chainId && !(a.recoveryWatch ?? []).some((e) => e.status === 'pending'))
       .map((a) => getAddress(a.ctx.address) as Address)
-    const batched = await requestsWaiting(this.client, quiet, this.cfg.registry).catch((e) => {
+    const batched = await watchMany(this.client, quiet, this.cfg.registry).catch((e) => {
       logErr('[recovery-watch] batch:', e)
-      return new Map<Address, Address[]>()
+      return new Map<Address, WatchRead>()
     })
     for (const acc of Object.values(this.store.state.accounts)) {
       if (acc.ctx.chainId !== this.cfg.chainId) continue
@@ -3584,14 +3588,24 @@ export class Operator {
       const tag = `${acc.accountKey.slice(0, 8)} ${safe}`
       const prev = acc.recoveryWatch ?? []
       try {
+        const first = batched.get(safe)
+        // Only what the batch did not answer.
+        const alone = !first || first.unread.length ? await watchOne(this.client, safe, this.cfg.registry, first?.unread) : null
+        const unread = alone?.unread ?? []
+        if (unread.length) {
+          complete = false
+          logErr('[recovery-watch]', `${tag}: whether a recovery waits was not read on ${unread.join(',')}`)
+        }
+        this.noteModules(acc, first?.modules ?? alone?.modules ?? null, tag)
         const pendingOn = prev.filter((e) => e.status === 'pending').map(watchedModule)
         const reads: GuardianRead[] = []
         // With one pending, its module is read in full whatever it holds now; a second request, on another module, is a request too.
-        const waiting = batched.get(safe) ?? (await requestWaits(this.client, safe, this.cfg.registry))
-        for (const module of new Set([...pendingOn, ...waiting])) {
+        for (const module of new Set([...pendingOn, ...(first?.waiting ?? []), ...(alone?.waiting ?? [])])) {
           const read = await readGuardian(this.client as unknown as GuardianClient, safe, this.cfg.registry, module)
-          if (read.kind === 'unread') complete = false
-          else this.recoveryWatchChecked.set(acc.accountKey, new Date(now()).toISOString())
+          if (read.kind === 'unread') {
+            complete = false
+            logErr('[recovery-watch]', `${tag}: the recovery on ${module} was not read: ${read.error}`)
+          } else this.recoveryWatchChecked.set(`${acc.accountKey} ${module}`, new Date(now()).toISOString())
           reads.push(read)
         }
         if (!reads.length) {
@@ -3615,8 +3629,9 @@ export class Operator {
         for (const ev of events) {
           const e = ev.entry
           const when = (s: string) => new Date(Number(s) * 1000).toISOString()
-          if (ev.kind === 'started') logErr('[alert]', `recovery request on ${tag} chain ${e.chainId}${e.ours ? ' (relayed by Mamoru)' : ' (NOT relayed by Mamoru)'}: new owners ${e.newOwners.join(',')} after ${when(e.executeAfter)}; the live passkey can cancel until then`)
-          else logErr('[alert]', `recovery request on ${tag} chain ${e.chainId} (due ${when(e.executeAfter)}) ${ev.kind}`)
+          const on = `on ${tag} chain ${e.chainId} module ${watchedModule(e)}`
+          if (ev.kind === 'started') logErr('[alert]', `recovery request ${on}${e.ours ? ' (relayed by Mamoru)' : ' (NOT relayed by Mamoru)'}: new owners ${e.newOwners.join(',')} after ${when(e.executeAfter)}; the live passkey can cancel until then`)
+          else logErr('[alert]', `recovery request ${on} (due ${when(e.executeAfter)}) ${ev.kind}`)
         }
       } catch (e) {
         complete = false
@@ -3626,9 +3641,46 @@ export class Operator {
     if (complete) this.recoveryWatchPassAt = new Date(now()).toISOString()
   }
 
+  /** The registry's recovery modules whose code was read and is the pinned one, this boot. */
+  private readonly recoveryModulesKnown = new Set<Address>()
+  /** The ones whose failure was reported, this boot. */
+  private readonly recoveryModulesFailed = new Set<Address>()
+
+  /**
+   * otto/mamoru#615: at boot, and on every pass until each has answered: the code of each recovery module of the registry, which
+   * must be the pinned one and have its wait. Every date the watch gives comes from it, and nobody sets up a recovery on another.
+   * Reported once per module, whatever was wrong. True once all of them are known.
+   */
+  async checkRecoveryModules(): Promise<boolean> {
+    for (const { address: module, waitSeconds } of this.cfg.registry.recoveryModules) {
+      if (this.recoveryModulesKnown.has(module)) continue
+      try {
+        await readRecoveryWait(this.client as unknown as GuardianClient, module, this.cfg.registry)
+        this.recoveryModulesKnown.add(module)
+        console.log(`[recovery-watch] chain ${this.cfg.chainId} module ${module}: the pinned code, ${waitText(waitSeconds)}`)
+      } catch (e) {
+        if (this.recoveryModulesFailed.has(module)) continue
+        this.recoveryModulesFailed.add(module)
+        logErr('[alert]', `recovery module ${module} of chain ${this.cfg.chainId} did not check out: ${e instanceof Error ? e.message.split('\n')[0] : String(e)}; asked again on every pass`)
+      }
+    }
+    return this.recoveryModulesKnown.size === this.cfg.registry.recoveryModules.length
+  }
+
+  /** otto/mamoru#615: a module on the Safe that Mamoru does not know, or a second recovery module, reported when it changes. `on` null: not read, nothing is said. */
+  private noteModules(acc: AccountState, on: SafeModules | null, tag: string): void {
+    if (!on) return
+    const problem = moduleProblem(on, this.cfg.registry)
+    if (problem === (acc.moduleProblem ?? null)) return
+    if (problem) acc.moduleProblem = problem
+    else delete acc.moduleProblem
+    this.store.save()
+    logErr('[alert]', problem ? `${tag} chain ${this.cfg.chainId} has ${problem}. A module acts for the Safe without its owners, and "no recovery waits" says nothing of these` : `${tag} chain ${this.cfg.chainId}: the modules on the Safe are the ones Mamoru knows again`)
+  }
+
   /** otto/mamoru#512: GET /recoveries. Every request the watch holds (pending and recently ended), with its account. */
   recoveriesView(now: () => number = Date.now): RecoveriesView {
-    const requests = Object.values(this.store.state.accounts).flatMap((acc) => (acc.recoveryWatch ?? []).map((e) => ({ ...e, accountKey: acc.accountKey, checkedAt: this.recoveryWatchChecked.get(acc.accountKey) ?? null })))
+    const requests = Object.values(this.store.state.accounts).flatMap((acc) => (acc.recoveryWatch ?? []).map((e) => ({ ...e, accountKey: acc.accountKey, checkedAt: this.recoveryWatchChecked.get(`${acc.accountKey} ${watchedModule(e)}`) ?? null })))
     return { chainId: this.cfg.chainId, generatedAt: new Date(now()).toISOString(), passAt: this.recoveryWatchPassAt, requests }
   }
 

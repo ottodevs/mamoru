@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { getAddress, type Hex } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { Address } from '@mamoru/domain'
-import { RECOVERY_MODULE, recoveryHash, recoveryModulePin, socialRecoveryModuleAbi } from '@mamoru/account/guardian'
+import { RECOVERY_MODULE, recoveryHash } from '@mamoru/account/guardian'
 import { RECOVERY_STATE_PATH, recoveryPasskeyOwner, recoveryRequestMessage } from '@mamoru/account/guardian/recovery'
 import { encodeFunctionResult } from 'viem'
 import type { SignInChallenge } from '@mamoru/domain'
@@ -11,6 +11,7 @@ import { opsRequestSignature } from '@mamoru/operator-auth'
 import { createPrivateKey } from 'node:crypto'
 import { PASSKEY_SCALARS } from '../../../../packages/scenarios/webauthn/index.ts'
 import { harness, holdKey, ORIGIN, PASSKEY_A, PASSKEY_B, possessionProof, register } from './helpers.ts'
+import { modulesAnswer, type OnModules } from './recovery-modules.ts'
 
 // otto/mamoru#497: the Worker side of a recovery with the recovery file. No session: an account in scope of the /ops flag
 // guardian_recovery is named by its address; a nonce is single use and bound to it; the file's signed request text is
@@ -29,7 +30,7 @@ type Answer = (safe: Address, body: Record<string, unknown>) => { status: number
 const honestPrepare: Answer = (safe, body) => {
   const np = body.newPasskey as { x: string; y: string }
   const to = recoveryPasskeyOwner(BigInt(np.x), BigInt(np.y)).address
-  return { status: 200, body: { prepareId: 'ab'.repeat(16), chainId: 8453, safe, guardian: body.guardian, newOwner: to, newPasskey: body.newPasskey, recoveryNonce: '0', recoveryHash: recoveryHash({ chainId: 8453, safe, newOwners: [to], nonce: 0n }), expiresAt: 'x' } }
+  return { status: 200, body: { prepareId: 'ab'.repeat(16), chainId: 8453, safe, guardian: body.guardian, newOwner: to, newPasskey: body.newPasskey, recoveryNonce: '0', recoveryHash: recoveryHash({ chainId: 8453, safe, newOwners: [to], nonce: 0n, module: RECOVERY_MODULE }), expiresAt: 'x' } }
 }
 const honestRequest: Answer = (safe) => ({ status: 200, body: { state: 'requested', chainId: 8453, safe, newOwner: owner, executeAfter: '1796983200', txHash: `0x${'cd'.repeat(32)}` } })
 
@@ -46,21 +47,23 @@ async function world(opts: { flag?: 'scoped' | 'everyone' | 'off'; guardian?: Ad
   }
   const at = { t: Date.parse('2026-12-04T10:00:00Z') }
   // The home Safe's owners as the Worker's own RPC read answers them (sign-in after a recovery reads them).
-  // `long`: what it holds on the 14-day recovery module (otto/mamoru#615).
-  const chain: { owners: Address[] | null; guardians: Address[] | null; long: Address[] } = { owners: null, guardians: [file.address], long: [] }
-  const chainFetch = async (_url: string, init: RequestInit) => {
-    const req = JSON.parse(String(init.body)) as { id: number; method: string; params: [{ to: string; data: string }] }
+  // `modules`: what the recovery modules hold for it, as each provider says (`other`: the second one, when it says another thing). Null: down.
+  const seven = RECOVERY_MODULE.toLowerCase()
+  const chain: { owners: Address[] | null; modules: OnModules | 'none' | null; other?: OnModules | 'none' | null; reads: number } = { owners: null, modules: { [seven]: { guardians: [file.address] } }, reads: 0 }
+  const chainFetch = async (url: string, init: RequestInit) => {
+    const req = JSON.parse(String(init.body)) as { id: number; method: string; params: [{ to: string; data: Hex }] }
     if (req.method !== 'eth_call') return new Response('down', { status: 503 })
-    // The module's getGuardians(safe), or the Safe's getOwners().
-    const pin = recoveryModulePin(req.params[0].to as Address)
-    if (pin) {
-      if (!chain.guardians) return new Response('down', { status: 503 })
-      return Response.json({ jsonrpc: '2.0', id: req.id, result: encodeFunctionResult({ abi: socialRecoveryModuleAbi, functionName: 'getGuardians', result: pin.address === RECOVERY_MODULE ? chain.guardians : chain.long }) })
+    // The recovery modules of two providers, or the Safe's getOwners().
+    const said = url.includes('two') && chain.other !== undefined ? chain.other : chain.modules
+    const modules = modulesAnswer(req.params[0].data, said ?? {})
+    if (modules) {
+      chain.reads++
+      return said ? Response.json({ jsonrpc: '2.0', id: req.id, result: modules }) : new Response('down', { status: 503 })
     }
     if (!chain.owners) return new Response('down', { status: 503 })
     return Response.json({ jsonrpc: '2.0', id: req.id, result: encodeFunctionResult({ abi: safeAbi, functionName: 'getOwners', result: chain.owners }) })
   }
-  const h = harness(() => new Date(at.t), { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET, BASE_RPC_URLS: 'https://base-rpc.test' }, operatorFetch, chainFetch })
+  const h = harness(() => new Date(at.t), { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET, BASE_RPC_URLS: 'https://one.test,https://two.test' }, operatorFetch, chainFetch })
   const res = await register(h, PASSKEY_A)
   const acc = (await res.json()) as { accountKey: string; address: Address }
   const guardian = opts.guardian === undefined ? file.address : opts.guardian
@@ -121,7 +124,7 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     const prep = await w.post('/prepare', await prepareBody(c))
     expect(prep.status).toBe(200)
     const t = (await prep.json()) as { prepareId: string; recoveryHash: Hex }
-    expect(t.recoveryHash).toBe(recoveryHash({ chainId: 8453, safe: getAddress(w.acc.address), newOwners: [owner], nonce: 0n }))
+    expect(t.recoveryHash).toBe(recoveryHash({ chainId: 8453, safe: getAddress(w.acc.address), newOwners: [owner], nonce: 0n, module: RECOVERY_MODULE }))
     expect(w.seen[0]!.path).toBe(`/api/accounts/${w.acc.accountKey}/guardian-recovery/prepare`)
     expect(w.seen[0]!.body).toMatchObject({ guardian: file.address, newPasskey: { x: NEW.x.toLowerCase(), y: NEW.y.toLowerCase() }, nonce: c.nonce, issuedAt: c.issuedAt, domain: 'app.mamoru.lol' })
     const sig = `0x${'11'.repeat(65)}` as Hex
@@ -166,7 +169,7 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     const w = await world()
     w.answers.prepare = (safe, body) => {
       const a = honestPrepare(safe, body)
-      return { ...a, body: { ...(a.body as object), recoveryHash: recoveryHash({ chainId: 8453, safe, newOwners: [stranger.address], nonce: 0n }) } }
+      return { ...a, body: { ...(a.body as object), recoveryHash: recoveryHash({ chainId: 8453, safe, newOwners: [stranger.address], nonce: 0n, module: RECOVERY_MODULE }) } }
     }
     const bad = await w.post('/prepare', await prepareBody(await challenge(w)))
     expect(bad.status).toBe(502)
@@ -182,29 +185,79 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     expect((await w.post('/request', { account: fresh.account, nonce: fresh.nonce, prepareId: 'ab'.repeat(16), signature: '0x00' })).status).toBe(404)
   })
 
-  test('otto/mamoru#615: a file on the 14-day module recovers there; the request it signs is for that module, and no other one is accepted', async () => {
+  describe('otto/mamoru#615: the module and the wait are the account\'s', () => {
     const LONG = '0x9BacD92F4687Db306D7ded5d4513a51EA05df25b' as Address
-    const w = await world()
-    Object.assign(w.chain, { guardians: [], long: [file.address], owners: [stranger.address] })
-    const answer = (module: unknown, hashOn: Address): Answer => (safe, body) => {
+    const [seven, long] = [RECOVERY_MODULE.toLowerCase(), LONG.toLowerCase()]
+    const FOURTEEN = 14 * 86_400
+    const on14 = { [long]: { guardians: [file.address as Address] } }
+    const answer = (module: unknown, hashOn: Address, waitSeconds: unknown = FOURTEEN): Answer => (safe, body) => {
       const a = honestPrepare(safe, body)
-      return { ...a, body: { ...(a.body as object), module, recoveryHash: recoveryHash({ chainId: 8453, safe, newOwners: [owner], nonce: 0n, module: hashOn }) } }
+      return { ...a, body: { ...(a.body as object), module, waitSeconds, recoveryHash: recoveryHash({ chainId: 8453, safe, newOwners: [owner], nonce: 0n, module: hashOn }) } }
     }
-    const ask = async () => w.post('/prepare', await prepareBody(await challenge(w)))
-    // The wait every account is told before it proved anything is the one of new set-ups.
-    expect((await challenge(w)).waitSeconds).toBe(7 * 86_400)
-    w.answers.prepare = answer(LONG, LONG)
-    const ok = await ask()
-    expect([ok.status, ((await ok.json()) as { module: string }).module]).toEqual([200, LONG])
-    for (const [module, hashOn] of [[LONG, RECOVERY_MODULE], [RECOVERY_MODULE, LONG], [undefined, LONG], [stranger.address, stranger.address], ['x', LONG]] as const) {
-      w.answers.prepare = answer(module, hashOn)
-      const bad = await ask()
-      expect([bad.status, ((await bad.json()) as { code: string }).code]).toEqual([502, 'BUILD_MISMATCH'])
-    }
-    // On neither module: not this account's file.
-    w.chain.long = []
-    w.answers.prepare = answer(LONG, LONG)
-    expect((await ask()).status).toBe(400)
+    const codeOf = async (r: Response) => [r.status, ((await r.json()) as { code?: string }).code]
+
+    test('a file on the 14-day module: the challenge says 14 days, and the request it signs is for that module and no other', async () => {
+      const w = await world()
+      Object.assign(w.chain, { modules: on14, owners: [stranger.address] })
+      const ask = async () => w.post('/prepare', await prepareBody(await challenge(w)))
+      expect((await challenge(w)).waitSeconds).toBe(FOURTEEN)
+      w.answers.prepare = answer(LONG, LONG)
+      const ok = await ask()
+      expect([ok.status, ((await ok.json()) as { module: string }).module]).toEqual([200, LONG])
+      for (const [module, hashOn, wait] of [[LONG, RECOVERY_MODULE], [RECOVERY_MODULE, LONG], [RECOVERY_MODULE, RECOVERY_MODULE, 7 * 86_400], [undefined, LONG], [stranger.address, stranger.address], ['x', LONG], [LONG, LONG, 7 * 86_400], [LONG, LONG, String(FOURTEEN)]] as const) {
+        w.answers.prepare = answer(module, hashOn, wait)
+        expect(await codeOf(await ask())).toEqual([502, 'BUILD_MISMATCH'])
+      }
+    })
+
+    test('a file that is a guardian only on a module that is off, or of an account with two on, recovers nothing', async () => {
+      const w = await world()
+      for (const modules of [{ [long]: { on: false, guardians: [file.address as Address] } }, { [seven]: {}, [long]: { on: false, guardians: [file.address as Address] } }, { [seven]: { guardians: [file.address as Address] }, [long]: { guardians: [file.address as Address] } }, 'none'] satisfies (OnModules | 'none')[]) {
+        w.chain.modules = modules
+        w.answers.prepare = answer(LONG, LONG)
+        // The challenge says the wait of new set-ups and nothing of why: it asks no proof.
+        const c = await challenge(w)
+        expect(c.waitSeconds).toBe(7 * 86_400)
+        expect(await codeOf(await w.post('/prepare', await prepareBody(c)))).toEqual([400, 'RECOVERY_PROOF_REFUSED'])
+      }
+      expect(w.seen).toEqual([])
+    })
+
+    test('two providers must say the same, or nothing is issued', async () => {
+      const w = await world()
+      for (const other of [null, on14, 'none'] as const) {
+        w.chain.other = other
+        expect(await codeOf(await w.post('/challenge', { account: w.acc.address }))).toEqual([503, 'CHAIN_UNREADABLE'])
+      }
+      expect(w.h.db.raw.query('SELECT COUNT(*) AS n FROM guardian_recovery_challenges').get()).toEqual({ n: 0 })
+      w.chain.other = undefined
+      const c = await challenge(w)
+      w.chain.other = null
+      expect(await codeOf(await w.post('/prepare', await prepareBody(c)))).toEqual([503, 'CHAIN_UNREADABLE'])
+      expect(w.seen).toEqual([])
+    })
+
+    test('the account moved to another module after the challenge: start again, and the next challenge says the new wait', async () => {
+      const w = await world()
+      const c = await challenge(w)
+      expect(c.waitSeconds).toBe(7 * 86_400)
+      w.chain.modules = on14
+      w.answers.prepare = answer(LONG, LONG)
+      expect(await codeOf(await w.post('/prepare', await prepareBody(c)))).toEqual([409, 'RECOVERY_STALE'])
+      expect(w.seen).toEqual([])
+      const next = await challenge(w)
+      expect(next.waitSeconds).toBe(FOURTEEN)
+      expect((await w.post('/prepare', await prepareBody(next))).status).toBe(200)
+      // A wait that no module of this network has is not a text of Mamoru's.
+      expect(await codeOf(await w.post('/prepare', await prepareBody({ ...(await challenge(w)), waitSeconds: 86_400 })))).toEqual([400, 'RECOVERY_PROOF_REFUSED'])
+    })
+
+    test('nothing is read for an account that is not offered it', async () => {
+      const w = await world({ flag: 'off' })
+      expect((await w.post('/challenge', { account: w.acc.address })).status).toBe(404)
+      expect((await w.post('/challenge', { account: stranger.address })).status).toBe(404)
+      expect(w.chain.reads).toBe(0)
+    })
   })
 
   test('scoped to one account: another registered account out of scope gets the 404', async () => {
@@ -513,16 +566,17 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
   test('the file must be a guardian on chain (not only the column), and nothing is written before the operator answers', async () => {
     // No guardian column (an account given one after creation): the chain read decides.
     const w = await world({ guardian: null })
-    w.chain.guardians = [stranger.address]
+    w.chain.modules = { [RECOVERY_MODULE.toLowerCase()]: { guardians: [stranger.address] } }
     const refused = await w.post('/prepare', await prepareBody(await challenge(w)))
     expect(refused.status).toBe(400)
     expect(w.seen).toHaveLength(0)
     expect(w.h.db.raw.query('SELECT COUNT(*) AS n FROM guardian_recovery_challenges WHERE new_owner IS NOT NULL OR credential_id IS NOT NULL').get()).toEqual({ n: 0 })
     // Nobody can read the guardians: refused, nothing written.
-    w.chain.guardians = null
-    expect((await w.post('/prepare', await prepareBody(await challenge(w)))).status).toBe(503)
+    const asked = await prepareBody(await challenge(w))
+    w.chain.modules = null
+    expect((await w.post('/prepare', asked)).status).toBe(503)
     // The operator refuses: nothing named either.
-    w.chain.guardians = [file.address]
+    w.chain.modules = { [RECOVERY_MODULE.toLowerCase()]: { guardians: [file.address] } }
     w.answers.prepare = () => ({ status: 409, body: { error: 'pending', code: 'RECOVERY_PENDING' } })
     expect((await w.post('/prepare', await prepareBody(await challenge(w)))).status).toBe(409)
     expect(w.h.db.raw.query('SELECT COUNT(*) AS n FROM guardian_recovery_challenges WHERE new_owner IS NOT NULL OR credential_id IS NOT NULL').get()).toEqual({ n: 0 })

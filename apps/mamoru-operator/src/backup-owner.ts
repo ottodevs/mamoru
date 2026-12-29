@@ -31,6 +31,8 @@ export class BackupOwnerRefusal extends Error {
     readonly status: number,
     readonly code: string,
     message: string,
+    /** The transaction it is about, when one was sent. */
+    readonly txHash?: Hex,
   ) {
     super(message)
     this.name = 'BackupOwnerRefusal'
@@ -255,7 +257,7 @@ export class BackupOwnerRelay {
     const read = g as Extract<typeof g, { kind: 'safe' }>
     const { signer } = await this.signerOf(account, read.owners)
     // A recovery that waits ends with its own owners: nothing is removed under it (the passkey cancels it first).
-    if (read.request) refuse(409, 'RECOVERY_PENDING', 'a recovery is waiting on this account: cancel it first')
+    if (read.requests.length) refuse(409, 'RECOVERY_PENDING', 'a recovery is waiting on this account: cancel it first')
     const target: SafeTarget = { chainId: this.deps.chainId, safe: account.safe, role: account.role }
     const step = planRemoveOwner(target, read, owner, this.deps.registry, signer.address)
     if (step.kind === 'absent') refuse(409, 'SIGNER_ABSENT', 'this signer is not on this Safe')

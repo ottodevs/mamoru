@@ -45,7 +45,7 @@ const other = privateKeyToAccount('0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca
 const GUARDIAN = file.address
 
 function safeRead(over: Partial<Extract<GuardianRead, { kind: 'safe' }>> = {}): GuardianRead {
-  return { kind: 'safe', owners: [SIGNER], threshold: 1n, nonce: 4n, modules: [], moreModules: false, guard: zeroAddress, module: MODULE, recoveryModulesOn: over.moduleEnabled ? [MODULE] : [], moduleEnabled: false, guardians: [], guardianThreshold: 0n, recoveryNonce: 0n, request: null, ...over }
+  return { kind: 'safe', owners: [SIGNER], threshold: 1n, nonce: 4n, modules: [], moreModules: false, guard: zeroAddress, module: MODULE, recoveryModulesOn: over.moduleEnabled ? [MODULE] : [], moduleEnabled: false, guardians: [], guardianThreshold: 0n, recoveryNonce: 0n, request: null, requests: over.request ? [{ ...over.request, module: MODULE }] : [], ...over }
 }
 
 describe('the module', () => {
@@ -166,11 +166,11 @@ describe('(c) the recovery request', () => {
     const struct = keccak256(
       encodeAbiParameters([{ type: 'bytes32' }, { type: 'address' }, { type: 'bytes32' }, { type: 'uint256' }, { type: 'uint256' }], [typeHash, SAFE, keccak256(encodePacked(['address[]'], [owners])), 1n, 3n]),
     )
-    expect(recoveryHash({ chainId: 143, safe: SAFE, newOwners: owners, nonce: 3n })).toBe(keccak256(encodePacked(['bytes2', 'bytes32', 'bytes32'], ['0x1901', domain, struct])))
+    expect(recoveryHash({ chainId: 143, safe: SAFE, newOwners: owners, nonce: 3n, module: MODULE })).toBe(keccak256(encodePacked(['bytes2', 'bytes32', 'bytes32'], ['0x1901', domain, struct])))
   })
 
   test('signed by the file, sent by anyone: multiConfirmRecovery with execute = true', async () => {
-    const p = { chainId: 8453, safe: SAFE, newOwners: [other.address], nonce: 0n }
+    const p = { chainId: 8453, safe: SAFE, newOwners: [other.address], nonce: 0n, module: MODULE }
     const signature = await signRecoveryRequest(file, p)
     expect(await recoverTypedDataAddress({ ...recoveryTypedData(p), signature })).toBe(file.address)
     const call = recoveryRequestCall({ ...p, guardian: file.address, signature, guardians: [file.address] })
@@ -182,7 +182,7 @@ describe('(c) the recovery request', () => {
   })
 
   test('refuses new owners the module would reject at finalize, and a signer that is not a guardian', () => {
-    const base = { chainId: 8453, safe: SAFE, nonce: 0n, guardian: file.address, signature: '0x01' as const, guardians: [file.address] }
+    const base = { chainId: 8453, safe: SAFE, nonce: 0n, module: MODULE, guardian: file.address, signature: '0x01' as const, guardians: [file.address] }
     expect(() => recoveryRequestCall({ ...base, newOwners: [] })).toThrow('do not reach')
     expect(() => recoveryRequestCall({ ...base, newOwners: [file.address] })).toThrow('cannot be a new owner')
     expect(() => recoveryRequestCall({ ...base, newOwners: [SAFE] })).toThrow('cannot be a new owner')
@@ -195,7 +195,7 @@ describe('(c) the recovery request', () => {
   })
 
   test('finalize is one call anyone sends, after executeAfter', () => {
-    expect(decodeFunctionData({ abi: socialRecoveryModuleAbi, data: finalizeRecoveryCall(SAFE).data })).toMatchObject({ functionName: 'finalizeRecovery', args: [SAFE] })
+    expect(decodeFunctionData({ abi: socialRecoveryModuleAbi, data: finalizeRecoveryCall(SAFE, MODULE).data })).toMatchObject({ functionName: 'finalizeRecovery', args: [SAFE] })
     const r = { approvals: 1n, newThreshold: 1n, executeAfter: 1000n, newOwners: [other.address] }
     expect(canFinalize(r, 999n)).toBe(false)
     expect(canFinalize(r, 1000n)).toBe(true)
@@ -239,14 +239,14 @@ describe('the owner after recovery', () => {
   test('finalize and hand-over in one relayer transaction: Multicall3.aggregate3, neither may fail', () => {
     const owner = deriveRecoveryOwner(FILE_KEY, SAFE)
     const tx = handoverTx(SAFE, owner.address, webAuthnSigner(P256_GX, P256_GY), 0n)
-    const c = finalizeWithHandoverCall(SAFE, tx, '0xabcd')
+    const c = finalizeWithHandoverCall(SAFE, MODULE, tx, '0xabcd')
     expect(c.to).toBe(address('Multicall3', baseRegistry))
     const { args } = decodeFunctionData({ abi: parseAbi(['struct Call3 { address target; bool allowFailure; bytes callData; }', 'function aggregate3(Call3[] calls) payable returns ((bool,bytes)[])']), data: c.data })
     const calls = args[0] as readonly { target: string; allowFailure: boolean; callData: string }[]
     expect(calls.map((x) => [x.target, x.allowFailure])).toEqual([[MODULE, false], [SAFE, false]])
-    expect(calls[0]!.callData).toBe(finalizeRecoveryCall(SAFE).data)
+    expect(calls[0]!.callData).toBe(finalizeRecoveryCall(SAFE, MODULE).data)
     expect(decodeFunctionData({ abi: safeAbi, data: calls[1]!.callData as `0x${string}` }).functionName).toBe('execTransaction')
-    expect(() => finalizeWithHandoverCall(SAFE, { ...tx, refund: { safeTxGas: 1n, baseGas: 0n, gasPrice: 1n, refundReceiver: SAFE } }, '0x')).toThrow('no refund')
+    expect(() => finalizeWithHandoverCall(SAFE, MODULE, { ...tx, refund: { safeTxGas: 1n, baseGas: 0n, gasPrice: 1n, refundReceiver: SAFE } }, '0x')).toThrow('no refund')
   })
 
   test('the new passkey must be a P-256 point with a verifier', () => {
@@ -278,11 +278,11 @@ describe('what the relayer sends next', () => {
 
 describe('(d) the owner cancels', () => {
   test('cancelRecovery() from the Safe, and the relay accepts nothing else under that name', () => {
-    const tx = cancelRecoveryTx(5n)
+    const tx = cancelRecoveryTx(5n, MODULE)
     expect(tx).toMatchObject({ to: MODULE, operation: 0, value: 0n, nonce: 5n })
     expect(decodeFunctionData({ abi: socialRecoveryModuleAbi, data: tx.data }).functionName).toBe('cancelRecovery')
-    expect(isCancelRecoveryOnly(tx)).toBe(true)
-    const bad: SafeTx[] = [{ ...tx, operation: 1 }, { ...tx, value: 1n }, { ...tx, to: SAFE }, { ...tx, data: finalizeRecoveryCall(SAFE).data }]
-    for (const b of bad) expect(isCancelRecoveryOnly(b)).toBe(false)
+    expect(isCancelRecoveryOnly(tx, MODULE)).toBe(true)
+    const bad: SafeTx[] = [{ ...tx, operation: 1 }, { ...tx, value: 1n }, { ...tx, to: SAFE }, { ...tx, data: finalizeRecoveryCall(SAFE, MODULE).data }]
+    for (const b of bad) expect(isCancelRecoveryOnly(b, MODULE)).toBe(false)
   })
 })

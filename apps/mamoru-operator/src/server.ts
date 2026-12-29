@@ -256,7 +256,7 @@ export function startServer(op: Operator, opts: { secret: string; hostname: stri
       try {
         return json(200, await op.opsHoldBook(key, { action: body.action, reason: typeof body.reason === 'string' ? body.reason : '', ...(typeof body.dueUsdc === 'string' ? { dueUsdc: body.dueUsdc } : {}) }))
       } catch (e) {
-        if (e instanceof HttpError) return json(e.status, { error: e.message, code: e.code })
+        if (e instanceof HttpError) return json(e.status, { error: e.message, code: e.code, ...(e.txHash ? { txHash: e.txHash } : {}) })
         throw e
       }
     }
@@ -278,7 +278,7 @@ export function startServer(op: Operator, opts: { secret: string; hostname: stri
       try {
         return json(200, await op.releaseGuardianRecovery(key, typeof body.reason === 'string' ? body.reason : '', body.all === true, body.force === true))
       } catch (e) {
-        if (e instanceof HttpError) return json(e.status, { error: e.message, code: e.code })
+        if (e instanceof HttpError) return json(e.status, { error: e.message, code: e.code, ...(e.txHash ? { txHash: e.txHash } : {}) })
         throw e
       }
     }
@@ -454,7 +454,7 @@ export function startServer(op: Operator, opts: { secret: string; hostname: stri
           return json(200, await op.prepareBackupOwner(ctx, parse()))
         case 'POST backup-owner':
           return json(200, await op.submitBackupOwner(ctx, parse()))
-        // otto/mamoru#512: the recovery file as guardian of the 7-day SocialRecoveryModule, and the passkey's cancel.
+        // otto/mamoru#512: the recovery file as guardian of the recovery module, and the passkey's cancel.
         case 'GET guardian':
           return json(200, await op.guardianStatus(ctx))
         case 'POST guardian/prepare':
@@ -467,7 +467,7 @@ export function startServer(op: Operator, opts: { secret: string; hostname: stri
         case 'POST guardian/remove':
           return json(200, await op.submitGuardianRemove(ctx, parse()))
         case 'POST guardian/cancel/prepare':
-          return json(200, await op.prepareCancelRecovery(ctx))
+          return json(200, await op.prepareCancelRecovery(ctx, parse()))
         case 'POST guardian/cancel':
           return json(200, await op.submitCancelRecovery(ctx, parse()))
         // otto/mamoru#508: the recovery guardian of the account's V4 remote: the Worker asks the home's operator, which asks
@@ -496,7 +496,7 @@ export function startServer(op: Operator, opts: { secret: string; hostname: stri
       // operator.ts's SAFE_ERROR_MESSAGE table (or static/safe-dynamic text audited there) —
       // never a raw caught exception's message — so it is safe to return as-is here. Anything
       // that is NOT an HttpError is an unexpected failure: redact it to the journal, never to the client.
-      if (e instanceof HttpError) return json(e.status, { error: e.message, code: e.code })
+      if (e instanceof HttpError) return json(e.status, { error: e.message, code: e.code, ...(e.txHash ? { txHash: e.txHash } : {}) })
       logErr(`[http] ${route}:`, e)
       return json(500, { error: 'the operator hit an unexpected error handling this request', code: 'OPERATOR_ERROR' })
     }

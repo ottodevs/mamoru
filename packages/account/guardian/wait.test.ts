@@ -16,10 +16,12 @@ import {
   isCancelRecoveryOnly,
   isGuardianChangeOnly,
   isRevokeGuardianOnly,
+  longerModule,
   longestWaitSeconds,
   planGuardian,
   preparedGuardianChange,
   preparedModule,
+  preparedWaitMismatch,
   readGuardian,
   readRecoveryWait,
   RECOVERY_MODULE,
@@ -36,6 +38,7 @@ import {
   waitText,
   type GuardianChange,
   type GuardianRead,
+  type ModuleHolds,
 } from './index.ts'
 import { finalizedToPasskey } from './recovery.ts'
 
@@ -55,7 +58,7 @@ const SIGNER = address('SafeWebAuthnSharedSigner', baseRegistry)
 const later: Registry = { ...baseRegistry, recoveryModules: baseRegistry.recoveryModules.map(({ setUp: _, ...m }) => (m.address === LONG ? { ...m, setUp: true as const } : m)) }
 
 type Read = Extract<GuardianRead, { kind: 'safe' }>
-const read = (over: Partial<Read> = {}): Read => ({ kind: 'safe', owners: [SIGNER], threshold: 1n, nonce: 4n, modules: [SAFE7579], moreModules: false, guard: zeroAddress, module: RECOVERY_MODULE, recoveryModulesOn: [], moduleEnabled: false, guardians: [], guardianThreshold: 0n, recoveryNonce: 0n, request: null, ...over })
+const read = (over: Partial<Read> = {}): Read => ({ kind: 'safe', owners: [SIGNER], threshold: 1n, nonce: 4n, modules: [SAFE7579], moreModules: false, guard: zeroAddress, module: RECOVERY_MODULE, recoveryModulesOn: [], moduleEnabled: false, guardians: [], guardianThreshold: 0n, recoveryNonce: 0n, request: null, requests: over.request ? [{ ...over.request, module: over.module ?? RECOVERY_MODULE }] : [], ...over })
 const on = (module: Address, guardians: Address[], over: Partial<Read> = {}) => read({ module, recoveryModulesOn: [module], moduleEnabled: true, modules: [module, SAFE7579], guardians, guardianThreshold: guardians.length ? 1n : 0n, ...over })
 const target = { chainId: 8453, safe: SAFE, role: 'home' as const }
 const names = (change: GuardianChange) =>
@@ -72,7 +75,7 @@ describe('the deployments and their waits (#615)', () => {
       topics: ['0x8f02bbdd0d302f6cdd4a448157ae4156c07384b648beae077292ba804d60ad5a', pad(o.safe ?? SAFE), keccak256(concat((o.owners ?? [FILE]).map((a) => pad(a))))] as Hex[],
       data: encodeAbiParameters([{ type: 'uint256' }, { type: 'uint256' }], [o.threshold ?? 1n, o.nonce ?? 4n]),
     })
-    const says = (l: ReturnType<typeof log>, module?: Address) => finalizedToPasskey([l], SAFE, FILE, 4n, module)
+    const says = (l: ReturnType<typeof log>, module: Address = RECOVERY_MODULE) => finalizedToPasskey([l], SAFE, FILE, 4n, module)
     expect([says(log(), LONG), says(log({ module: RECOVERY_MODULE }))]).toEqual([true, true])
     for (const l of [log({ module: RECOVERY_MODULE }), log({ safe: OTHER }), log({ owners: [OTHER] }), log({ owners: [FILE, OTHER] }), log({ threshold: 2n }), log({ nonce: 3n }), { ...log(), data: '0x' as Hex }]) expect(says(l, LONG)).toBe(false)
     expect(finalizedToPasskey([], SAFE, FILE, 4n, LONG)).toBe(false)
@@ -93,6 +96,8 @@ describe('the deployments and their waits (#615)', () => {
 
   test('the wait in words', () => {
     expect([7 * DAY, 14 * DAY, DAY, 36 * 3600, 3600].map(waitText)).toEqual(['7 days', '14 days', '1 day', '36 hours', '1 hour'])
+    // Never rounded: a person signs it.
+    expect([90 * 60, 3_661, 60, 1].map(waitText)).toEqual(['90 minutes', '3661 seconds', '1 minute', '1 second'])
   })
 
   test('read from the code: the two deployments differ in the one word that is the wait', async () => {
@@ -124,23 +129,29 @@ describe('the deployments and their waits (#615)', () => {
 })
 
 describe('what an account has on is what is read', () => {
-  const client = (modules: Address[]) => {
-    const asked: Address[] = []
+  type Waits = { executeAfter: bigint; newOwners?: Address[] } | 'fails'
+  /** `listed`: what the first page of the list of modules says, when that is not all of them. */
+  const client = (modules: Address[], waits: Partial<Record<Address, Waits>> = {}, listed: Address[] = modules) => {
+    const asked: [Address, string][] = []
     return {
       asked,
       getCode: async () => '0x01' as Hex,
       readContract: async (a: { address: Address; functionName: string; args?: readonly unknown[] }): Promise<unknown> => {
-        if (!isAddressEqual(a.address, SAFE)) asked.push(a.address)
+        if (!isAddressEqual(a.address, SAFE)) asked.push([a.address, a.functionName])
         switch (a.functionName) {
           case 'getOwners': return [SIGNER]
           case 'getThreshold': return 1n
-          case 'getModulesPaginated': return [modules, SENTINEL]
+          case 'getModulesPaginated': return [listed, listed === modules ? SENTINEL : listed.at(-1)]
           case 'getStorageAt': return pad('0x', { size: 32 })
           case 'isModuleEnabled': return modules.some((m) => isAddressEqual(m, a.args![0] as Address))
           case 'getGuardians': return isAddressEqual(a.address, LONG) ? [FILE] : []
           case 'threshold': return isAddressEqual(a.address, LONG) ? 1n : 0n
           case 'nonce': return 3n
-          case 'getRecoveryRequest': return { guardiansApprovalCount: 0n, newThreshold: 0n, executeAfter: 0n, newOwners: [] }
+          case 'getRecoveryRequest': {
+            const q = waits[a.address]
+            if (q === 'fails') throw new Error('no answer')
+            return { guardiansApprovalCount: q ? 1n : 0n, newThreshold: q ? 1n : 0n, executeAfter: q?.executeAfter ?? 0n, newOwners: q?.newOwners ?? [] }
+          }
         }
         throw new Error(a.functionName)
       },
@@ -149,33 +160,65 @@ describe('what an account has on is what is read', () => {
   test('the 14-day module when that is the one on, the set-up one when none is, the named one when asked', async () => {
     const long = client([LONG, SAFE7579])
     expect(await readGuardian(long as never, SAFE)).toMatchObject({ module: LONG, recoveryModulesOn: [LONG], moduleEnabled: true, guardians: [FILE] })
-    expect(long.asked.every((a) => a === LONG)).toBe(true)
+    // The other one is only asked whether a recovery waits on it.
+    expect(long.asked.filter((a) => a[0] !== LONG)).toEqual([[RECOVERY_MODULE, 'getRecoveryRequest']])
     expect(await readGuardian(long as never, SAFE, baseRegistry, RECOVERY_MODULE)).toMatchObject({ module: RECOVERY_MODULE, recoveryModulesOn: [LONG], moduleEnabled: false, guardians: [] })
     expect(await readGuardian(client([SAFE7579]) as never, SAFE)).toMatchObject({ module: RECOVERY_MODULE, recoveryModulesOn: [], moduleEnabled: false })
     expect(await readGuardian(client([RECOVERY_MODULE, LONG]) as never, SAFE)).toMatchObject({ recoveryModulesOn: [RECOVERY_MODULE, LONG] })
   })
 
-  test('the status says the module and its wait in seconds', () => {
-    expect(guardianStatusJson(8453, SAFE, on(LONG, [FILE]), 14 * DAY)).toMatchObject({ module: LONG.toLowerCase(), waitSeconds: 14 * DAY })
+  test('a module is on when the Safe says so, however far down its list it is', async () => {
+    const r = await readGuardian(client([OTHER, LONG], {}, [OTHER]) as never, SAFE)
+    expect(r).toMatchObject({ moreModules: true, module: LONG, recoveryModulesOn: [LONG], moduleEnabled: true, guardians: [FILE] })
+  })
+
+  test('a recovery is seen on whatever module it waits, off too, and the one on the module that is on comes first, then the next to end', async () => {
+    const both = await readGuardian(client([LONG], { [RECOVERY_MODULE]: { executeAfter: 5n, newOwners: [OTHER] }, [LONG]: { executeAfter: 9n, newOwners: [TEAM] } }) as never, SAFE)
+    if (both.kind !== 'safe') throw new Error(both.kind)
+    expect(both.requests.map((q) => [q.module, q.executeAfter, q.newOwners])).toEqual([[LONG, 9n, [TEAM]], [RECOVERY_MODULE, 5n, [OTHER]]])
+    expect(both.request).toEqual({ approvals: 1n, newThreshold: 1n, executeAfter: 9n, newOwners: [TEAM] })
+    const off = await readGuardian(client([LONG], { [RECOVERY_MODULE]: { executeAfter: 5n } }) as never, SAFE)
+    expect(off).toMatchObject({ module: LONG, request: null, requests: [{ module: RECOVERY_MODULE, executeAfter: 5n }] })
+    const on2 = await readGuardian(client([RECOVERY_MODULE, LONG], { [RECOVERY_MODULE]: { executeAfter: 9n }, [LONG]: { executeAfter: 5n } }) as never, SAFE)
+    expect(on2.kind === 'safe' && on2.requests.map((q) => q.module)).toEqual([LONG, RECOVERY_MODULE])
+    // Asked about one module, it answers for that one.
+    expect(await readGuardian(client([LONG], { [RECOVERY_MODULE]: { executeAfter: 5n } }) as never, SAFE, baseRegistry, LONG)).toMatchObject({ request: null, requests: [] })
+  })
+
+  test('a module that does not answer: never "no recovery", and never a reason to hide one that was seen', async () => {
+    expect((await readGuardian(client([LONG], { [RECOVERY_MODULE]: 'fails' }) as never, SAFE)).kind).toBe('unread')
+    expect((await readGuardian(client([LONG], { [LONG]: 'fails', [RECOVERY_MODULE]: { executeAfter: 5n } }) as never, SAFE)).kind).toBe('unread')
+    expect(await readGuardian(client([LONG], { [RECOVERY_MODULE]: 'fails', [LONG]: { executeAfter: 9n } }) as never, SAFE)).toMatchObject({ requests: [{ module: LONG, executeAfter: 9n }] })
+    expect(await readGuardian(client([LONG], { [RECOVERY_MODULE]: 'fails' }) as never, SAFE, baseRegistry, LONG)).toMatchObject({ kind: 'safe', module: LONG })
+  })
+
+  test('the status says the module and its wait in seconds, the module of the request, and all of them when several wait', () => {
+    expect(guardianStatusJson(8453, SAFE, on(LONG, [FILE]), 14 * DAY)).toMatchObject({ module: LONG.toLowerCase(), waitSeconds: 14 * DAY, request: null })
+    const q = (module: Address, executeAfter: bigint) => ({ module, executeAfter, approvals: 1n, newThreshold: 1n, newOwners: [OTHER] })
+    const said = (module: Address, executeAfter: string) => ({ module: module.toLowerCase(), executeAfter, approvals: '1', newThreshold: '1', newOwners: [OTHER.toLowerCase()] })
+    const one = guardianStatusJson(8453, SAFE, on(LONG, [FILE], { requests: [q(RECOVERY_MODULE, 5n)] }))
+    expect(one).toMatchObject({ request: said(RECOVERY_MODULE, '5') })
+    expect(one).not.toHaveProperty('requests')
+    expect(guardianStatusJson(8453, SAFE, on(LONG, [FILE], { requests: [q(LONG, 9n), q(RECOVERY_MODULE, 5n)] }))).toMatchObject({ request: said(LONG, '9'), requests: [said(LONG, '9'), said(RECOVERY_MODULE, '5')] })
   })
 })
 
 describe('every action on the module the account has', () => {
   test('a request, its finalize, the cancel and the removal go to the 14-day module; the 7-day one refuses them', () => {
-    const p = { chainId: 8453, safe: SAFE, newOwners: [OTHER], nonce: 2n }
-    expect(recoveryHash({ ...p, module: LONG })).not.toBe(recoveryHash(p))
-    expect(recoveryRequestCall({ ...p, module: LONG, guardian: FILE, guardians: [FILE], signature: '0x01' }).to).toBe(LONG)
+    const p = { chainId: 8453, safe: SAFE, newOwners: [OTHER], nonce: 2n, module: LONG }
+    expect(recoveryHash(p)).not.toBe(recoveryHash({ ...p, module: RECOVERY_MODULE }))
+    expect(recoveryRequestCall({ ...p, guardian: FILE, guardians: [FILE], signature: '0x01' }).to).toBe(LONG)
     expect(finalizeRecoveryCall(SAFE, LONG).to).toBe(LONG)
     const cancel = cancelRecoveryTx(5n, LONG)
-    expect([isCancelRecoveryOnly(cancel, LONG), isCancelRecoveryOnly(cancel)]).toEqual([true, false])
+    expect([isCancelRecoveryOnly(cancel, LONG), isCancelRecoveryOnly(cancel, RECOVERY_MODULE)]).toEqual([true, false])
     const revoke = revokeGuardianTx(SENTINEL, FILE, 0n, 5n, LONG)
-    expect([isRevokeGuardianOnly(revoke, SENTINEL, FILE, 0n, LONG), isRevokeGuardianOnly(revoke, SENTINEL, FILE, 0n)]).toEqual([true, false])
+    expect([isRevokeGuardianOnly(revoke, SENTINEL, FILE, 0n, LONG), isRevokeGuardianOnly(revoke, SENTINEL, FILE, 0n, RECOVERY_MODULE)]).toEqual([true, false])
   })
 
   test('neither deployment can be a guardian or a new owner', () => {
     for (const bad of [RECOVERY_MODULE, LONG]) {
       expect(() => guardianChangeCalls(SAFE, { module: LONG, enable: true, add: [bad] })).toThrow('cannot be the guardian')
-      expect(() => recoveryRequestCall({ chainId: 8453, safe: SAFE, newOwners: [bad], nonce: 0n, guardian: FILE, guardians: [FILE], signature: '0x01' })).toThrow('cannot be a new owner')
+      expect(() => recoveryRequestCall({ chainId: 8453, safe: SAFE, newOwners: [bad], nonce: 0n, module: LONG, guardian: FILE, guardians: [FILE], signature: '0x01' })).toThrow('cannot be a new owner')
     }
   })
 })
@@ -216,10 +259,24 @@ describe('moving an account to the module of new set-ups, in the approval that a
     expect(plan(on(LONG, [FILE]), [FILE]).kind).toBe('present')
   })
 
+  test('only to a longer wait: an account on the 14-day module keeps it where new set-ups use the 7-day one', () => {
+    expect([longerModule(RECOVERY_MODULE, later), longerModule(LONG, later), longerModule(LONG), longerModule(RECOVERY_MODULE), longerModule(OTHER, later)]).toEqual([LONG, null, null, null, null])
+    const shorter = read({ module: RECOVERY_MODULE, recoveryModulesOn: [LONG] })
+    expect(plan(on(LONG, [FILE]), [FILE], shorter, baseRegistry).kind).toBe('present')
+    expect(plan(on(LONG, [FILE]), [TEAM], shorter, baseRegistry)).toMatchObject({ kind: 'setup', enables: false, change: { module: LONG, enable: false, add: [TEAM] } })
+    // Said by an operator, it is refused by whoever checks.
+    const back: GuardianChange = { module: RECOVERY_MODULE, enable: true, add: [FILE], from: { module: LONG, prev: SENTINEL, guardians: [FILE] } }
+    expect(guardianChangeProblem(back, { want: [FILE] }, baseRegistry)).toBe('it leaves a module for one that does not wait longer')
+  })
+
   test('refused: a recovery waits, two recovery modules on, or the new module already holds something for this Safe', () => {
     const request = { approvals: 1n, newThreshold: 1n, executeAfter: 9n, newOwners: [OTHER] }
     const why = (s: ReturnType<typeof plan>) => (s.kind === 'blocked' ? s.reason : s.kind)
     expect(why(plan(on(RECOVERY_MODULE, [FILE], { request }), [TEAM]))).toBe('RECOVERY_PENDING')
+    // On the other module too, on or off.
+    expect(why(plan(on(RECOVERY_MODULE, [FILE], { requests: [{ ...request, module: LONG }] }), [TEAM]))).toBe('RECOVERY_PENDING')
+    expect(why(plan(read({ guardianThreshold: 1n }), [TEAM]))).toBe('MODULE_STATE')
+    expect(why(plan(on(RECOVERY_MODULE, [FILE]), [TEAM], { ...empty, guardianThreshold: 1n }))).toBe('MODULE_STATE')
     expect(why(plan(on(RECOVERY_MODULE, [FILE], { recoveryModulesOn: [RECOVERY_MODULE, LONG], modules: [RECOVERY_MODULE, LONG] }), [TEAM]))).toBe('UNKNOWN_MODULE')
     expect(why(plan(on(RECOVERY_MODULE, [FILE]), [TEAM], { ...empty, guardians: [OTHER] }))).toBe('MODULE_STATE')
     expect(why(plan(on(RECOVERY_MODULE, [FILE]), [TEAM], { ...empty, request }))).toBe('MODULE_STATE')
@@ -240,13 +297,17 @@ describe('moving an account to the module of new set-ups, in the approval that a
 describe('what the Worker and the browser check before a passkey signs', () => {
   const change: GuardianChange = { module: LONG, enable: true, add: [FILE, TEAM], from: { module: RECOVERY_MODULE, prev: SENTINEL, guardians: [FILE] } }
   const tx = guardianChangeTx(SAFE, change, 4n, { registry: later })
-  const p = { guardian: TEAM, guardians: change.add, enables: true, module: LONG, from: change.from }
-  const asked = { want: [TEAM], has: [FILE] }
+  const p = { guardian: TEAM, guardians: change.add, enables: true, module: LONG, waitSeconds: 14 * DAY, from: change.from }
+  const held = (module: Address, isOn: boolean, guardians: Address[] = [], over: Partial<ModuleHolds> = {}): ModuleHolds => ({ module, on: isOn, guardians, threshold: guardians.length ? 1n : 0n, waits: false, ...over })
+  /** On the 7-day module with the file, and nothing on the other. */
+  const seven = [held(RECOVERY_MODULE, true, [FILE]), held(LONG, false)]
+  const asked = { want: [TEAM], holds: seven }
+  const why = (c: GuardianChange, holds?: ModuleHolds[], want = [FILE]) => guardianSetupMismatch(guardianChangeTx(SAFE, c, 4n, { registry: later }), SAFE, { guardian: FILE, guardians: c.add, enables: c.enable, module: c.module, waitSeconds: c.module === LONG ? 14 * DAY : 7 * DAY, from: c.from }, { want, ...(holds ? { holds } : {}) }, later)
 
   test('exactly the change it says, with nobody but who was asked for and who was there', () => {
     expect(guardianSetupMismatch(tx, SAFE, p, asked, later)).toBeNull()
     expect(guardianSetupMismatch(tx, SAFE, p, { want: [TEAM] }, later)).toBeNull()
-    expect(guardianSetupMismatch(tx, SAFE, p, { want: [TEAM, OTHER], has: [FILE] }, later)).toBe('it leaves out a guardian that was asked for')
+    expect(guardianSetupMismatch(tx, SAFE, p, { want: [TEAM, OTHER], holds: seven }, later)).toBe('it leaves out a guardian that was asked for')
     expect(preparedGuardianChange(tx, SAFE, p, later)).toEqual(change)
     // The 14-day module is known here, but new set-ups do not use it.
     expect(guardianSetupMismatch(tx, SAFE, p, asked, baseRegistry)).toBe('the module is not the one new set-ups use')
@@ -258,25 +319,58 @@ describe('what the Worker and the browser check before a passkey signs', () => {
     expect(guardianChangeProblem({ ...change, from: { ...change.from!, module: OTHER } }, asked, later)).toBe('the module it leaves is not a recovery module of this network')
   })
 
-  test('nobody is added because the account is said to have them: only who was asked for, and who the same transaction revokes on the module it leaves', () => {
-    const why = (c: GuardianChange, has?: Address[], want = [FILE]) => guardianSetupMismatch(guardianChangeTx(SAFE, c, 4n, { registry: later }), SAFE, { guardian: FILE, guardians: c.add, enables: c.enable, module: c.module, from: c.from }, { want, ...(has ? { has } : {}) }, later)
-    const nobody = 'it adds a guardian nobody asked for'
-    // No module left: whatever is said of the ones the account has, and whether its module is on already or not.
-    for (const enable of [true, false]) for (const has of [undefined, [], [OTHER], [FILE, OTHER]]) expect(why({ module: LONG, enable, add: [FILE, OTHER] }, has)).toBe(nobody)
-    expect(why({ module: LONG, enable: false, add: [TEAM] }, [FILE], [FILE, TEAM])).toBeNull()
-    const from = (guardians: Address[]) => ({ module: RECOVERY_MODULE, prev: SENTINEL, guardians })
-    // A move: one that is not revoked there is nobody's, and one that is said to be there is refused by whoever read the Safe.
-    expect(why({ module: LONG, enable: true, add: [FILE, OTHER], from: from([FILE]) }, [FILE, OTHER])).toBe(nobody)
-    expect(why({ module: LONG, enable: true, add: [FILE, OTHER], from: from([OTHER]) }, [])).toBe('it takes along a guardian the account does not have')
-    expect(why({ module: LONG, enable: true, add: [FILE, OTHER], from: from([OTHER]) }, [OTHER])).toBeNull()
-    // Nor does it leave one behind without saying so.
-    expect(why({ module: LONG, enable: true, add: [TEAM], from: from([]) }, [FILE], [TEAM])).toBe('it loses a guardian the account has')
+  test('the wait it says is the one its module has', () => {
+    for (const waitSeconds of [7 * DAY, 14 * DAY + 1, `${14 * DAY}`, undefined]) expect(guardianSetupMismatch(tx, SAFE, { ...p, waitSeconds }, asked, later)).toBe('the wait is not the one its module has')
+    expect([preparedWaitMismatch({ module: LONG, waitSeconds: 14 * DAY }), preparedWaitMismatch({ waitSeconds: 7 * DAY }), preparedWaitMismatch({})]).toEqual([null, null, null])
+    expect(preparedWaitMismatch({ waitSeconds: 14 * DAY })).toBe('the wait is not the one its module has')
+    expect(preparedWaitMismatch({ module: OTHER, waitSeconds: 7 * DAY })).toBe('the module is not a recovery module of this network')
   })
 
-  test('an older operator names no module and no list: the 7-day module and the one guardian', () => {
+  test('nobody is added because the account is said to have them: only who was asked for, and who the same transaction revokes on the module it leaves', () => {
+    const nobody = 'it adds a guardian nobody asked for'
+    // No module left: whatever is said of the ones the account has, and whether its module is on already or not.
+    for (const enable of [true, false]) for (const has of [undefined, [], [OTHER], [FILE, OTHER]]) expect(why({ module: LONG, enable, add: [FILE, OTHER] }, has && [held(RECOVERY_MODULE, false), held(LONG, !enable, has)])).toBe(nobody)
+    expect(why({ module: LONG, enable: false, add: [TEAM] }, [held(RECOVERY_MODULE, false), held(LONG, true, [FILE])], [FILE, TEAM])).toBeNull()
+    const from = (guardians: Address[]) => ({ module: RECOVERY_MODULE, prev: SENTINEL, guardians })
+    const with7 = (guardians: Address[]) => [held(RECOVERY_MODULE, true, guardians), held(LONG, false)]
+    const notThem = 'it does not take along exactly the guardians the account has'
+    // A move: one that is not revoked there is nobody's, and one that is said to be there is refused by whoever read the Safe.
+    expect(why({ module: LONG, enable: true, add: [FILE, OTHER], from: from([FILE]) }, with7([FILE, OTHER]))).toBe(nobody)
+    expect(why({ module: LONG, enable: true, add: [FILE, OTHER], from: from([OTHER]) }, with7([]))).toBe(notThem)
+    expect(why({ module: LONG, enable: true, add: [FILE, OTHER], from: from([OTHER]) }, with7([OTHER]))).toBeNull()
+    // Nor does it leave one behind without saying so.
+    expect(why({ module: LONG, enable: true, add: [TEAM], from: from([]) }, with7([FILE]), [TEAM])).toBe(notThem)
+  })
+
+  test('it rests on what the modules hold, off ones too: nothing comes back with a module that is turned on', () => {
+    const turnsOn: GuardianChange = { module: LONG, enable: true, add: [FILE] }
+    const off7 = held(RECOVERY_MODULE, false)
+    expect(why(turnsOn, [off7, held(LONG, false)])).toBeNull()
+    const state = 'the module holds guardians or a threshold nobody asked for'
+    // Kept while it was off, they would count again; so would another threshold.
+    expect(why(turnsOn, [off7, held(LONG, false, [OTHER])])).toBe(state)
+    expect(why(turnsOn, [off7, held(LONG, false, [], { threshold: 1n })])).toBe(state)
+    expect(why({ ...turnsOn, enable: false }, [off7, held(LONG, true, [OTHER], { threshold: 2n })])).toBe(state)
+    expect(why(turnsOn, [off7, held(LONG, true)])).toBe('the module it turns on is on already')
+    expect(why({ ...turnsOn, enable: false }, [off7, held(LONG, false)])).toBe('the module it adds to is not on')
+    // The other one stays on beside it, unless the change leaves it.
+    expect(why(turnsOn, seven)).toBe('the account has another recovery module on')
+    expect(why({ ...change, add: [FILE] }, [held(RECOVERY_MODULE, false, [FILE]), held(LONG, false)])).toBe('the module it leaves is not on')
+    expect(why({ ...change, add: [FILE] }, [held(RECOVERY_MODULE, true, [FILE], { threshold: 2n }), held(LONG, false)])).toBe('the module it leaves has another threshold')
+    expect(why(turnsOn, [off7])).toBe('what the module holds was not read')
+    expect(why({ ...change, add: [FILE] }, [held(LONG, false)])).toBe('what the module holds was not read')
+  })
+
+  test('nothing changes under a recovery that waits, on whichever module', () => {
+    for (const on7 of [true, false]) expect(why({ module: LONG, enable: true, add: [FILE] }, [held(RECOVERY_MODULE, on7, [], { waits: true }), held(LONG, false)])).toBe('a recovery waits on the account')
+    expect(why({ module: LONG, enable: true, add: [FILE] }, [held(RECOVERY_MODULE, false), held(LONG, false, [], { waits: true })])).toBe('a recovery waits on the account')
+  })
+
+  test('an older operator names no module, no wait and no list: the 7-day module and the one guardian', () => {
     const old = guardianChangeTx(SAFE, { module: RECOVERY_MODULE, enable: true, add: [FILE] }, 4n)
-    expect(guardianSetupMismatch(old, SAFE, { guardian: FILE, enables: true }, { want: [FILE], has: [] })).toBeNull()
-    expect(guardianSetupMismatch(old, SAFE, { guardian: FILE }, { want: [FILE], has: [] })).toBeNull()
+    const none = [held(RECOVERY_MODULE, false), held(LONG, false)]
+    expect(guardianSetupMismatch(old, SAFE, { guardian: FILE, enables: true }, { want: [FILE], holds: none })).toBeNull()
+    expect(guardianSetupMismatch(old, SAFE, { guardian: FILE }, { want: [FILE], holds: none })).toBeNull()
     expect([preparedModule(undefined), preparedModule(LONG.toLowerCase()), preparedModule(OTHER), preparedModule(null), preparedModule(toHex(1))]).toEqual([RECOVERY_MODULE, LONG, null, null, null])
   })
 })

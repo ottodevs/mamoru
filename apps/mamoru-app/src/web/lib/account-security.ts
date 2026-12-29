@@ -12,7 +12,7 @@ import type { EIP1193Provider } from 'viem'
 import { getAddress, isAddressEqual } from 'viem'
 import type { Address, Hex, OwnerSignature } from '@mamoru/domain'
 import { isAddOwnerOnly, isRemoveOwnerOnly, ownersAfterAdd, ownersAfterRemove, prevOwnerOf, safeTxHashOf, sameOwners, type BackupProof } from '@mamoru/account/backup-owner'
-import { cancelRecoveryTx, preparedModule } from '@mamoru/account/guardian'
+import { cancelRecoveryTx, preparedModule, RECOVERY_MODULE } from '@mamoru/account/guardian'
 import { address, baseRegistry } from '@mamoru/registry'
 import type { ApiClient } from '../api/client.ts'
 import { walletProof, type Challenge } from './backup-owner.ts'
@@ -139,15 +139,16 @@ export async function approveFollow(api: Pick<ApiClient, 'backupOwnerFollowSubmi
 }
 
 /**
- * Throws unless `p` is exactly the cancel: action 'cancel', on `safe` on Base, `cancelRecovery()` on the recovery module as
- * a plain call with no value, and the hash recomputed here. Nothing of it is taken from the Worker on trust.
+ * Throws unless `p` is exactly the cancel: action 'cancel', on `safe` on Base, `cancelRecovery()` on `module` (the one of the
+ * request the owner was shown) as a plain call with no value, and the hash recomputed here. Nothing of it is taken from the
+ * Worker on trust.
  */
-export function checkCancelPrepared(p: GuardianToSign, safe: Address): void {
+export function checkCancelPrepared(p: GuardianToSign, safe: Address, module: Address): void {
   try {
     if (p.action !== 'cancel' || p.chainId !== BASE || !isAddressEqual(p.safe, safe)) throw new Error()
     if (p.tx.value !== '0' || p.tx.operation !== 0 || !/^[0-9]{1,30}$/.test(p.tx.nonce)) throw new Error()
-    const module = preparedModule(p.module, baseRegistry)
-    if (!module) throw new Error()
+    const says = preparedModule(p.module, baseRegistry)
+    if (!says || !isAddressEqual(says, module)) throw new Error()
     const want = cancelRecoveryTx(BigInt(p.tx.nonce), module)
     if (!isAddressEqual(p.tx.to, want.to) || p.tx.data.toLowerCase() !== want.data.toLowerCase()) throw new Error()
     if (safeTxHashOf(safe, BASE, want).toLowerCase() !== p.safeTxHash.toLowerCase()) throw new Error()
@@ -290,15 +291,41 @@ export async function approveAdd(api: Pick<ApiClient, 'backupOwner'>, accountKey
   return api.backupOwner(accountKey, sig)
 }
 
-/** The cancel of a recovery that waits, prepared and checked; the passkey approves it with `approveCancel`. */
-export async function prepareCancel(api: Pick<ApiClient, 'guardianCancelPrepare'>, accountKey: string, safe: Address): Promise<GuardianToSign> {
-  const p = await api.guardianCancelPrepare(accountKey)
-  checkCancelPrepared(p, safe)
+/**
+ * The request a cancel is for: by the recovery module it waits on (`request.module` of the status), or by the time it ends at
+ * (`RecoveryRequestView.executeAfter`, which names no module).
+ */
+export type ShownRequest = { module: string | undefined } | { executeAfter: string }
+
+const NOT_WAITING = 'That recovery is not waiting any more. Look at your account again.'
+
+/** The recovery module of the request that ends at `executeAfter` (absent: of the one the status shows), from the account's status now. */
+async function moduleOf(api: Pick<ApiClient, 'guardianStatus'>, accountKey: string, executeAfter?: string): Promise<string | undefined> {
+  const status = await api.guardianStatus(accountKey)
+  if (status.state === 'not-read') throw new Error('Mamoru could not read your account just now. Nothing was signed. Try again in a minute.')
+  const waiting = status.state === 'deployed' ? (status.requests ?? (status.request ? [status.request] : [])) : []
+  const it = executeAfter === undefined ? waiting[0] : waiting.find((q) => Number(q.executeAfter) === Math.floor(Date.parse(executeAfter) / 1000))
+  if (!it) throw new Error(NOT_WAITING)
+  return it.module
+}
+
+/**
+ * The cancel of the recovery the owner was shown, prepared and checked; the passkey approves it with `approveCancel`. With two
+ * that wait, each on its own recovery module, it is the cancel of that one and of no other. Without `shown`, of the one the
+ * account's status shows now.
+ */
+export async function prepareCancel(api: Pick<ApiClient, 'guardianCancelPrepare' | 'guardianStatus'>, accountKey: string, safe: Address, shown?: ShownRequest): Promise<GuardianToSign> {
+  // No module: an operator from before otto/mamoru#615, which knew one.
+  const module = preparedModule(shown && 'module' in shown ? shown.module : await moduleOf(api, accountKey, (shown as { executeAfter: string } | undefined)?.executeAfter), baseRegistry)
+  if (!module) throw new Error(NOT_CONFIRMED)
+  const p = await api.guardianCancelPrepare(accountKey, { module })
+  checkCancelPrepared(p, safe, module)
   return p
 }
 
 export async function approveCancel(api: Pick<ApiClient, 'guardianCancel'>, accountKey: string, safe: Address, p: GuardianToSign, credentialId: string | undefined, now = Date.now()) {
-  checkCancelPrepared(p, safe)
+  // The one `prepareCancel` checked against what the owner was shown.
+  checkCancelPrepared(p, safe, preparedModule(p.module, baseRegistry) ?? RECOVERY_MODULE)
   const sig = await signWithAccountPasskey(p, credentialId, now)
   return api.guardianCancel(accountKey, sig)
 }

@@ -205,6 +205,9 @@ export type RecoveryStep =
   | { kind: 'final'; seen: SeenAt; disputed?: string }
   | { kind: 'foreign'; newOwners: Address[]; executeAfter: bigint }
 
+/** What a retry of an earlier request must name again: that request, and the module that counts its nonce. */
+export type RecoveryRetry = { recoveryNonce: string; guardian: string; owner: string; module: string }
+
 export type RecoveryRequested = { state: 'requested'; chainId: number; safe: Address; newOwner: Address; executeAfter: string; txHash?: Hex; record: RecoveryRecord }
 
 type Prepared = { prepareId: string; accountKey: string; safe: Address; guardian: Address; owner: PasskeyOwner; recoveryNonce: bigint; module: Address; challenge: string; hash: Hex; expires: number }
@@ -375,7 +378,7 @@ export class GuardianRecoveryRelay {
   }
 
   /** `retry`: a request of this account still `sending` with no signed transaction: allowed again, for the same new passkey, while its signed nonce is unspent. */
-  async prepare(account: RecoveryAccount, body: RecoveryPrepareBody, retry?: { recoveryNonce: string; guardian: string; owner: string }): Promise<RecoveryToSign> {
+  async prepare(account: RecoveryAccount, body: RecoveryPrepareBody, retry?: RecoveryRetry): Promise<RecoveryToSign> {
     const guardian = addressOrNull(body?.guardian)
     if (!guardian) refuse(400, 'BAD_REQUEST', 'the recovery file is not an address')
     const key = parsePasskeyKey(body?.newPasskey)
@@ -403,8 +406,9 @@ export class GuardianRecoveryRelay {
       return refuse(503, 'RECOVERY_READ_UNAVAILABLE', 'the account could not be read just now: nothing was prepared, try again in a minute')
     })
     if (wait !== waitSeconds) refuse(409, 'RECOVERY_STALE', 'the wait of a recovery on this account is another one: start again')
-    // A retry keeps its first target: the same file for the same new passkey (if the first send left after all, the two requests are one).
-    if (retry && (r.recoveryNonce !== BigInt(retry.recoveryNonce) || !isAddressEqual(getAddress(retry.guardian), guardian!) || !isAddressEqual(getAddress(retry.owner), owner!.address))) refuse(409, 'RECOVERY_PENDING', 'a recovery is already waiting on this account; a retry must name the same new passkey')
+    // A retry keeps its first target: the same file for the same new passkey on the same module, each of which counts its own
+    // nonces (if the first send left after all, the two requests are one).
+    if (retry && (!isAddressEqual(getAddress(retry.module), r.module) || r.recoveryNonce !== BigInt(retry.recoveryNonce) || !isAddressEqual(getAddress(retry.guardian), guardian!) || !isAddressEqual(getAddress(retry.owner), owner!.address))) refuse(409, 'RECOVERY_PENDING', 'a recovery is already waiting on this account; a retry must name the same new passkey')
     if (!(await this.factoryReady())) refuse(409, 'RECOVERY_NOT_OFFERED_CHAIN', 'a new passkey cannot be made the owner on this network yet')
     const hash = recoveryHash({ chainId: this.deps.chainId, safe: account.safe, newOwners: [owner!.address], nonce: r.recoveryNonce, module: r.module })
     this.sweep()
@@ -438,7 +442,7 @@ export class GuardianRecoveryRelay {
     if (read.kind === 'none') refuse(409, 'RECOVERY_SAFE_NOT_DEPLOYED', 'this account has no Safe on this network')
     const r = read as Extract<GuardianRead, { kind: 'safe' }>
     if (!r.moduleEnabled || r.recoveryModulesOn.length > 1 || r.guardianThreshold !== 1n || r.guardians.length !== 1 || !isAddressEqual(r.guardians[0]!, guardian)) refuse(409, 'RECOVERY_NOT_GUARDIAN', 'this recovery file cannot recover this account')
-    if (r.request) refuse(409, 'RECOVERY_PENDING', 'a recovery is already waiting on this account')
+    if (r.requests.length) refuse(409, 'RECOVERY_PENDING', 'a recovery is already waiting on this account')
     if (r.owners.some((o) => isAddressEqual(o, owner.address))) refuse(409, 'RECOVERY_ALREADY_OWNER', 'this passkey already signs for this account')
     return r
   }
@@ -594,7 +598,7 @@ export class GuardianRecoveryRelay {
     if (!send) return { kind: 'due' }
     const owner = recoveryPasskeyOwner(BigInt(rec.x), BigInt(rec.y), this.deps.registry)
     if (!isAddressEqual(owner.address, getAddress(rec.owner))) throw new Error('guardian-recovery: the record names another owner than its passkey')
-    const call = finalizeToPasskeyCall(safe, owner, this.deps.registry, module)
+    const call = finalizeToPasskeyCall(safe, module, owner, this.deps.registry)
     await this.simulate(call, 'RECOVERY_FINALIZE_SIMULATION_FAILED')
     const sent = await this.deps.send(
       call,

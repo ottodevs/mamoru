@@ -3,7 +3,7 @@ import { decodeFunctionData, encodeFunctionResult, getAddress, type Hex } from '
 import { privateKeyToAccount } from 'viem/accounts'
 import type { Address } from '@mamoru/domain'
 import { ownersAfterRemove, prevOwnerOf, removeOwnerTx, safeTxHashOf } from '@mamoru/account/backup-owner'
-import { revokeGuardianTx } from '@mamoru/account/guardian'
+import { RECOVERY_MODULE, revokeGuardianTx } from '@mamoru/account/guardian'
 import { remoteAccountKey } from '@mamoru/account/remote'
 import { liveWmonUsdcMonadV6 } from '@mamoru/policy'
 import { address, baseRegistry, safeAbi } from '@mamoru/registry'
@@ -88,7 +88,7 @@ function world() {
     }
     if (path === '/guardian/remove/prepare') {
       const g = getAddress(String(body.guardian)) as Address
-      const tx = revokeGuardianTx('0x0000000000000000000000000000000000000001', g, 0n, chain.base.nonce)
+      const tx = revokeGuardianTx('0x0000000000000000000000000000000000000001', g, 0n, chain.base.nonce, RECOVERY_MODULE)
       return Response.json({ prepareId: 'g1', action: 'remove', safe, chainId: 8453, safeTxHash: safeTxHashOf(safe, 8453, tx), tx: { to: tx.to, value: '0', data: tx.data, operation: 0, nonce: tx.nonce.toString() }, guardian: g, expiresAt: 'x' })
     }
     if (path === '/guardian/remove') {

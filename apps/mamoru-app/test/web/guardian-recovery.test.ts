@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { getAddress, recoverMessageAddress, recoverTypedDataAddress, type Hex } from 'viem'
 import type { Address } from '@mamoru/domain'
-import { recoveryHash, recoveryTypedData } from '@mamoru/account/guardian'
+import { RECOVERY_MODULE, recoveryHash, recoveryTypedData } from '@mamoru/account/guardian'
 import { recoveryPasskeyOwner } from '@mamoru/account/guardian/recovery'
 import { assertNewPasskey, checkPrepared, RecoveryRequestError, startRecoveryWithFile, type RecoveryChallenge } from '../../src/web/lib/guardian-recovery.ts'
 import { createRecoveryFile } from '../../src/web/lib/recovery-file.ts'
@@ -19,7 +19,7 @@ describe('recovery with the recovery file, browser (#497)', () => {
     const f = await createRecoveryFile(PASSWORD, { n: 2 ** 10 })
     const c: RecoveryChallenge = { account: SAFE, chainIds: [8453], domain: 'app.mamoru.lol', waitSeconds: 7 * 86_400, rpId: 'app.mamoru.lol', nonce: 'n'.repeat(43), issuedAt: '2026-12-04T10:00:00.000Z' }
     const calls: { path: string; body: Record<string, unknown> }[] = []
-    let prepared = (body: Record<string, unknown>) => ({ prepareId: 'ab'.repeat(16), chainId: 8453, safe: SAFE, guardian: body.guardian, newOwner: owner, recoveryNonce: '2', recoveryHash: recoveryHash({ chainId: 8453, safe: SAFE, newOwners: [owner], nonce: 2n }), expiresAt: 'x' })
+    let prepared = (body: Record<string, unknown>) => ({ prepareId: 'ab'.repeat(16), chainId: 8453, safe: SAFE, guardian: body.guardian, newOwner: owner, recoveryNonce: '2', recoveryHash: recoveryHash({ chainId: 8453, safe: SAFE, newOwners: [owner], nonce: 2n, module: RECOVERY_MODULE }), expiresAt: 'x' })
     const post = async (path: string, body: unknown) => {
       calls.push({ path, body: body as Record<string, unknown> })
       if (path.endsWith('/challenge')) return c
@@ -34,11 +34,11 @@ describe('recovery with the recovery file, browser (#497)', () => {
     expect(proof.message).toContain(`New owner: ${owner}`)
     expect(await recoverMessageAddress({ message: proof.message, signature: proof.signature })).toBe(f.address)
     const sig = calls[2]!.body.signature as Hex
-    expect(await recoverTypedDataAddress({ ...recoveryTypedData({ chainId: 8453, safe: SAFE, newOwners: [owner], nonce: 2n }), signature: sig })).toBe(f.address)
+    expect(await recoverTypedDataAddress({ ...recoveryTypedData({ chainId: 8453, safe: SAFE, newOwners: [owner], nonce: 2n, module: RECOVERY_MODULE }), signature: sig })).toBe(f.address)
 
     // A prepare for another owner: nothing is signed, no request is sent.
     calls.length = 0
-    prepared = (body) => ({ prepareId: 'ab'.repeat(16), chainId: 8453, safe: SAFE, guardian: body.guardian, newOwner: SAFE, recoveryNonce: '2', recoveryHash: recoveryHash({ chainId: 8453, safe: SAFE, newOwners: [SAFE], nonce: 2n }), expiresAt: 'x' })
+    prepared = (body) => ({ prepareId: 'ab'.repeat(16), chainId: 8453, safe: SAFE, guardian: body.guardian, newOwner: SAFE, recoveryNonce: '2', recoveryHash: recoveryHash({ chainId: 8453, safe: SAFE, newOwners: [SAFE], nonce: 2n, module: RECOVERY_MODULE }), expiresAt: 'x' })
     await expect(startRecoveryWithFile({ account: SAFE, file: f.keystore, password: PASSWORD, newPasskey: NEW, host: 'app.mamoru.lol', post, assert: async () => ({ credentialId: NEW.credentialId, authenticatorData: 'AA', clientDataJSON: 'AA', signature: 'AA' }) })).rejects.toBeInstanceOf(RecoveryRequestError)
     expect(calls.map((x) => x.path)).toEqual(['/api/recovery/challenge', '/api/recovery/prepare'])
     // A challenge for another site: nothing is opened or signed.
@@ -49,17 +49,25 @@ describe('recovery with the recovery file, browser (#497)', () => {
 
   test('checkPrepared: the hash the browser computes must match', () => {
     const c: RecoveryChallenge = { account: SAFE, chainIds: [8453], domain: 'app.mamoru.lol', waitSeconds: 7 * 86_400, rpId: 'app.mamoru.lol', nonce: 'n'.repeat(43), issuedAt: 'x' }
-    const ok = { prepareId: 'p', chainId: 8453, safe: SAFE, guardian: SAFE, newOwner: owner, recoveryNonce: '0', recoveryHash: recoveryHash({ chainId: 8453, safe: SAFE, newOwners: [owner], nonce: 0n }), expiresAt: 'x' }
+    const ok = { prepareId: 'p', chainId: 8453, safe: SAFE, guardian: SAFE, newOwner: owner, recoveryNonce: '0', recoveryHash: recoveryHash({ chainId: 8453, safe: SAFE, newOwners: [owner], nonce: 0n, module: RECOVERY_MODULE }), expiresAt: 'x' }
     expect(() => checkPrepared(ok, c, SAFE, owner)).not.toThrow()
     expect(() => checkPrepared({ ...ok, recoveryNonce: '1' }, c, SAFE, owner)).toThrow()
     expect(() => checkPrepared({ ...ok, chainId: 143 }, c, SAFE, owner)).toThrow()
     // otto/mamoru#615: the hash is of the module it names, one of the network's.
     const LONG = '0x9BacD92F4687Db306D7ded5d4513a51EA05df25b' as const
-    const long = { ...ok, module: LONG, recoveryHash: recoveryHash({ chainId: 8453, safe: SAFE, newOwners: [owner], nonce: 0n, module: LONG }) }
-    expect(() => checkPrepared(long, c, SAFE, owner)).not.toThrow()
+    const long = { ...ok, module: LONG, waitSeconds: 14 * 86_400, recoveryHash: recoveryHash({ chainId: 8453, safe: SAFE, newOwners: [owner], nonce: 0n, module: LONG }) }
+    const c14 = { ...c, waitSeconds: 14 * 86_400 }
+    expect(() => checkPrepared(long, c14, SAFE, owner)).not.toThrow()
+    // A module with no wait beside it, and an answer from before either was said.
+    expect(() => checkPrepared({ ...long, waitSeconds: undefined }, c14, SAFE, owner)).toThrow()
     expect(() => checkPrepared({ ...long, module: undefined }, c, SAFE, owner)).toThrow()
-    expect(() => checkPrepared({ ...ok, module: LONG }, c, SAFE, owner)).toThrow()
-    expect(() => checkPrepared({ ...long, module: owner }, c, SAFE, owner)).toThrow()
+    expect(() => checkPrepared({ ...ok, module: LONG }, c14, SAFE, owner)).toThrow()
+    expect(() => checkPrepared({ ...long, module: owner }, c14, SAFE, owner)).toThrow()
+    // The wait the file's text said is the one of that module, whatever each of them claims.
+    expect(() => checkPrepared(long, c, SAFE, owner)).toThrow()
+    expect(() => checkPrepared({ ...long, waitSeconds: 7 * 86_400 }, c, SAFE, owner)).toThrow()
+    expect(() => checkPrepared({ ...long, waitSeconds: 7 * 86_400 }, c14, SAFE, owner)).toThrow()
+    expect(() => checkPrepared(ok, c14, SAFE, owner)).toThrow()
   })
 
   test('assertNewPasskey asks the authenticator with the server\'s rpId and the nonce\'s bytes, and maps a cancel to RecoveryRequestError', async () => {

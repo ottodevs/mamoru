@@ -378,14 +378,16 @@ export async function pendingRecoveriesOfUser(db: Db, userId: string): Promise<R
  */
 export async function claimCancelFromStatus(db: Db, status: unknown, at: { chainId: number; safe: string }, now: Date): Promise<number> {
   if (typeof status !== 'object' || status === null) return 0
-  const s = status as { state?: unknown; chainId?: unknown; safe?: unknown; request?: unknown }
+  const s = status as { state?: unknown; chainId?: unknown; safe?: unknown; request?: unknown; requests?: unknown }
   if (s.state !== 'deployed' || s.chainId !== at.chainId || typeof s.safe !== 'string' || s.safe.toLowerCase() !== at.safe.toLowerCase()) return 0
-  const req = s.request as { executeAfter?: unknown } | null | undefined
-  if (req !== null && (typeof req !== 'object' || typeof req.executeAfter !== 'string' || !UINT.test(req.executeAfter))) return 0
-  const still = req ? Number(req.executeAfter) : -1
+  // otto/mamoru#615: `requests` when several wait, each on its own module; all of them stay shown.
+  const held: unknown = s.requests ?? (s.request === null ? [] : [s.request])
+  const uint = (q: unknown): q is { executeAfter: string } => typeof (q as { executeAfter?: unknown } | null | undefined)?.executeAfter === 'string' && UINT.test((q as { executeAfter: string }).executeAfter)
+  if (!Array.isArray(held) || held.length > 10 || !held.every(uint)) return 0
+  const still = held.map((q) => Number(q.executeAfter))
   const r = (await db
-    .prepare(`UPDATE recovery_requests SET cancel_claimed_at = ? WHERE chain_id = ? AND safe = ? AND status = 'pending' AND execute_after <> ? RETURNING execute_after`)
-    .bind(now.toISOString(), at.chainId, at.safe.toLowerCase(), still)
+    .prepare(`UPDATE recovery_requests SET cancel_claimed_at = ? WHERE chain_id = ? AND safe = ? AND status = 'pending'${still.length ? ` AND execute_after NOT IN (${still.map(() => '?').join(', ')})` : ''} RETURNING execute_after`)
+    .bind(now.toISOString(), at.chainId, at.safe.toLowerCase(), ...still)
     .all()) as { results: unknown[] }
   return r.results.length
 }

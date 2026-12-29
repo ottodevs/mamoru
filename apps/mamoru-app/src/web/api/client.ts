@@ -189,7 +189,8 @@ export type ApiClient = {
   signerRemove(accountKey: string, sig: OwnerSignature): Promise<BackupDone>
   guardianRemovePrepare(accountKey: string, body: { guardian: string }): Promise<GuardianToSign>
   guardianRemove(accountKey: string, sig: OwnerSignature): Promise<{ state: 'done'; status: GuardianStatusJson }>
-  guardianCancelPrepare(accountKey: string): Promise<GuardianToSign>
+  /** `module`: the recovery module of the request the owner was shown. */
+  guardianCancelPrepare(accountKey: string, body: { module: string }): Promise<GuardianToSign>
   guardianCancel(accountKey: string, sig: OwnerSignature): Promise<{ state: 'done'; status: GuardianStatusJson }>
   /** otto/mamoru#497: what the recovery screens do with no session: its own chunk, loaded when they open. */
   recovery(): Promise<RecoveryClient>
@@ -366,7 +367,7 @@ export const httpClient: ApiClient = {
   signerRemove: (k, sig) => post<BackupDone>(acct(k, 'signers/remove'), sig),
   guardianRemovePrepare: (k, body) => post<GuardianToSign>(acct(k, 'guardian/remove/prepare'), body),
   guardianRemove: (k, sig) => post<{ state: 'done'; status: GuardianStatusJson }>(acct(k, 'guardian/remove'), sig),
-  guardianCancelPrepare: (k) => post<GuardianToSign>(acct(k, 'guardian/cancel/prepare')),
+  guardianCancelPrepare: (k, body) => post<GuardianToSign>(acct(k, 'guardian/cancel/prepare'), body),
   guardianCancel: (k, sig) => post<{ state: 'done'; status: GuardianStatusJson }>(acct(k, 'guardian/cancel'), sig),
   recovery: () => import('../lib/recovery-client.ts').then((m) => m.recoveryClient),
   recoveryRequests: (k) => request<RecoveryRequestsView>(acct(k, 'recovery-requests')),

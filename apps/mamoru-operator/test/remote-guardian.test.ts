@@ -34,6 +34,7 @@ const safe = (over: Partial<Extract<GuardianRead, { kind: 'safe' }>> = {}): Guar
   guardianThreshold: 0n,
   recoveryNonce: 0n,
   request: null,
+  requests: over.request ? [{ ...over.request, module: RECOVERY_MODULE }] : [],
   ...over,
 })
 const held = safe({ nonce: 1n, modules: [RECOVERY_MODULE, address('Safe7579', reg)], moduleEnabled: true, guardians: [FILE], guardianThreshold: 1n })
@@ -72,7 +73,7 @@ describe('remote guardian, remote side (#508)', () => {
     expect(h).toMatchObject({ step: 'present' })
     expect(h.tx).toBeUndefined()
     expect(await prepareRemoteGuardian(t, ports([{ ...held, owners: [FILE] } as GuardianRead]).p)).toMatchObject({ step: 'blocked' })
-    expect(await prepareRemoteGuardian(t, ports([{ ...held, request: { approvals: 1n, newThreshold: 1n, executeAfter: 9n, newOwners: [SIGNER] } } as GuardianRead]).p)).toMatchObject({ step: 'blocked', reason: 'RECOVERY_PENDING' })
+    expect(await prepareRemoteGuardian(t, ports([{ ...held, requests: [{ module: RECOVERY_MODULE, approvals: 1n, newThreshold: 1n, executeAfter: 9n, newOwners: [SIGNER] }] } as GuardianRead]).p)).toMatchObject({ step: 'blocked', reason: 'RECOVERY_PENDING' })
     expect(await prepareRemoteGuardian(t, ports([{ kind: 'unread', error: 'x' }]).p).catch(code)).toBe('REMOTE_GUARDIAN_UNREADABLE')
   })
 

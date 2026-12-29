@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import type { GuardianStatusJson } from '@mamoru/account/guardian'
 import { ownersAfterRemove, removeOwnerTx, safeTxHashOf, addOwnerTx, SENTINEL } from '@mamoru/account/backup-owner'
-import { revokeGuardianTx } from '@mamoru/account/guardian'
+import { RECOVERY_MODULE, revokeGuardianTx } from '@mamoru/account/guardian'
 import { address, baseRegistry } from '@mamoru/registry'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { getAddress } from 'viem'
@@ -103,7 +103,7 @@ describe('#594: the browser checks a prepared removal again', () => {
   })
 
   test('the recovery file: exactly the revoke of this guardian', () => {
-    const tx = revokeGuardianTx(SENTINEL, FILE, 0n, 7n)
+    const tx = revokeGuardianTx(SENTINEL, FILE, 0n, 7n, RECOVERY_MODULE)
     const p: GuardianToSign = { prepareId: 'g', action: 'remove', safe: SAFE, chainId: 8453, safeTxHash: safeTxHashOf(SAFE, 8453, tx), tx: { to: tx.to, value: '0', data: tx.data, operation: 0, nonce: '7' }, guardian: FILE, expiresAt: 'x' }
     expect(() => checkGuardianRemovePrepared(p, SAFE, FILE, [FILE])).not.toThrow()
     expect(() => checkGuardianRemovePrepared({ ...p, guardian: WALLET }, SAFE, FILE, [FILE])).toThrow(NOT_CONFIRMED)

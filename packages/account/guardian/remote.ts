@@ -157,7 +157,7 @@ export function planV4RemoteGuardian(remote: Pick<V4Remote, 'address' | 'chainId
  */
 export function remoteHoldsGuardian(read: GuardianRead, remote: Pick<V4Remote, 'address' | 'chainId'>, owners: readonly Address[], guardian: Address, registry: Registry = monadRegistry): boolean {
   if (registry.chainId !== remote.chainId) return false
-  if (read.kind !== 'safe' || read.request || read.threshold !== 1n) return false
+  if (read.kind !== 'safe' || read.requests.length || read.threshold !== 1n) return false
   const want = new Set(owners.map((o) => o.toLowerCase()))
   const got = new Set(read.owners.map((o) => o.toLowerCase()))
   if (!want.size || want.size !== owners.length || got.size !== read.owners.length || got.size !== want.size || [...got].some((o) => !want.has(o))) return false

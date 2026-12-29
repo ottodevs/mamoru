@@ -14,8 +14,9 @@
 import { getAddress, isAddressEqual, type PublicClient } from 'viem'
 import { aggregateReads, contractRead, multicall3Of } from '@mamoru/rpc'
 import type { Address } from '@mamoru/domain'
-import type { Registry } from '@mamoru/registry'
-import { RECOVERY_MODULE, recoveryModulePin, socialRecoveryModuleAbi, type GuardianRead, type RecoveryRequest } from '@mamoru/account/guardian'
+import { safeAbi, type Registry } from '@mamoru/registry'
+import { SENTINEL } from '@mamoru/account/backup-owner'
+import { RECOVERY_MODULE, recoveryModulePin, recoveryModules, socialRecoveryModuleAbi, unknownModules, type GuardianRead, type RecoveryRequest } from '@mamoru/account/guardian'
 
 /** How long an ended request stays listed (the Worker edits its alert and closes the banner from it). */
 export const RECOVERY_WATCH_KEEP_MS = 30 * 24 * 60 * 60_000
@@ -28,7 +29,7 @@ export type WatchedRecovery = {
   newThreshold: string
   /** Unix seconds, from the module: from then on anyone can finalize it. */
   executeAfter: string
-  /** Unix seconds: `executeAfter` less the wait of the module it is on, when the request landed. */
+  /** Unix seconds, when the request landed: `executeAfter` less the wait of the module it is on, or when it was first seen if the registry has no such module any more. */
   startedAt: string
   /** The module's nonce read with the request (already moved past the request's own). */
   recoveryNonce: string
@@ -96,14 +97,16 @@ export function stepWatch(
     changed = true
   }
   if (req) {
-    const wait = BigInt(recoveryModulePin(read.module, at.registry)?.waitSeconds ?? 0)
+    const wait = recoveryModulePin(read.module, at.registry)?.waitSeconds
+    const seen = BigInt(Math.floor(at.nowMs / 1000))
+    const startedAt = wait === undefined ? (seen < req.executeAfter ? seen : req.executeAfter) : req.executeAfter > BigInt(wait) ? req.executeAfter - BigInt(wait) : 0n
     const entry: WatchedRecovery = {
       chainId: at.chainId,
       safe: getAddress(at.safe),
       newOwners: req.newOwners.map((o) => getAddress(o)),
       newThreshold: req.newThreshold.toString(),
       executeAfter: req.executeAfter.toString(),
-      startedAt: (req.executeAfter > wait ? req.executeAfter - wait : 0n).toString(),
+      startedAt: startedAt.toString(),
       recoveryNonce: read.recoveryNonce.toString(),
       module: read.module,
       firstSeenAt: iso,
@@ -124,27 +127,42 @@ const waits = (r: unknown): boolean => BigInt((r as { executeAfter: bigint | num
 const watched = (registry: Registry): Address[] => registry.recoveryModules.map((m) => m.address)
 
 /**
- * The recovery modules that hold a request for the Safe, one call per module of the registry: what the watch reads every pass
- * for a Safe with nothing pending. Throws when a read fails (the caller then changes nothing).
+ * What the watch reads of a Safe every pass. `waiting`: the recovery modules that hold a request for it. `unread`: the ones that
+ * did not answer, about which nothing is said: the others stand without them. `modules`: the first page of what the Safe has on,
+ * or null when it did not say (a Safe that is not deployed says nothing).
  */
-export async function requestWaits(client: Pick<PublicClient, 'readContract'>, safe: Address, registry: Registry): Promise<Address[]> {
-  const modules = watched(registry)
-  const got = await Promise.all(modules.map((m) => client.readContract(requestOn(safe, m))))
-  return modules.filter((_, i) => waits(got[i]))
+export type WatchRead = { waiting: Address[]; unread: Address[]; modules: SafeModules | null }
+export type SafeModules = { modules: Address[]; moreModules: boolean }
+
+/** The first page of a Safe's modules, as long as readSafe's. */
+const modulesOf = (safe: Address) => ({ address: safe, abi: safeAbi, functionName: 'getModulesPaginated', args: [SENTINEL, 10n] }) as const
+const page = (r: unknown): SafeModules => {
+  const [modules, next] = r as readonly [readonly Address[], Address]
+  return { modules: modules.map((m) => getAddress(m)), moreModules: BigInt(next) > 1n }
+}
+
+/** One Safe on its own, one call per read. Never throws: each read that failed is only its own. */
+export async function watchOne(client: Pick<PublicClient, 'readContract'>, safe: Address, registry: Registry, asked: readonly Address[] = watched(registry)): Promise<WatchRead> {
+  const [modules, ...got] = await Promise.all([
+    client.readContract(modulesOf(safe)).then(page).catch(() => null),
+    ...asked.map((m) => client.readContract(requestOn(safe, m)).then(waits).catch(() => null)),
+  ])
+  return { waiting: asked.filter((_, i) => got[i] === true), unread: asked.filter((_, i) => got[i] === null), modules }
 }
 
 /**
- * otto/mamoru#607: `requestWaits` for many Safes in Multicall3 batches (one eth_call per ~100 reads instead of one per
- * read), so one more module is one more read in the same request. A Safe with a read that failed or did not decode is left out of the map, and so is every Safe when the batch itself
- * fails or the registry has no Multicall3: the caller then reads that Safe on its own with `requestWaits`, exactly as
- * before, so a batch can only save requests, never answer differently.
+ * otto/mamoru#607: the same for many Safes in Multicall3 batches (one eth_call per ~100 reads instead of one per read), so one
+ * more module is one more read in the same request. What failed or did not decode is `unread` for that Safe and that module
+ * alone; when the batch itself fails, or the registry has no Multicall3, the map is empty: the caller then reads what is missing
+ * on its own with `watchOne`, so a batch can only save requests, never answer differently.
  */
-export async function requestsWaiting(client: PublicClient, safes: readonly Address[], registry: Registry): Promise<Map<Address, Address[]>> {
-  const out = new Map<Address, Address[]>()
+export async function watchMany(client: PublicClient, safes: readonly Address[], registry: Registry): Promise<Map<Address, WatchRead>> {
+  const out = new Map<Address, WatchRead>()
   const mc3 = multicall3Of(registry)
   const modules = watched(registry)
-  if (!mc3 || safes.length * modules.length < 2) return out
-  const reads = safes.flatMap((safe) => modules.map((m) => contractRead(client, requestOn(safe, m))))
+  if (!mc3 || !safes.length) return out
+  const each = modules.length + 1
+  const reads = safes.flatMap((safe) => [contractRead(client, modulesOf(safe)), ...modules.map((m) => contractRead(client, requestOn(safe, m)))])
   let settled
   try {
     settled = await aggregateReads(client, mc3, undefined, reads)
@@ -154,10 +172,29 @@ export async function requestsWaiting(client: PublicClient, safes: readonly Addr
     return out
   }
   safes.forEach((safe, i) => {
-    const mine = settled.slice(i * modules.length, (i + 1) * modules.length)
-    if (mine.every((r) => r.ok)) out.set(safe, modules.filter((_, k) => waits((mine[k] as { value: unknown }).value)))
+    const [list, ...mine] = settled.slice(i * each, (i + 1) * each)
+    out.set(safe, {
+      waiting: modules.filter((_, k) => mine[k]?.ok && waits((mine[k] as { value: unknown }).value)),
+      unread: modules.filter((_, k) => !mine[k]?.ok),
+      modules: list?.ok ? page((list as { value: unknown }).value) : null,
+    })
   })
   return out
+}
+
+/**
+ * otto/mamoru#615: what is wrong with the modules a Safe has on (`unknownModules`: one Mamoru does not know, or two recovery
+ * modules), in words that stay the same while it does, so it is reported once. Null: nothing.
+ */
+export function moduleProblem(on: SafeModules, registry: Registry): string | null {
+  const recoveryModulesOn = recoveryModules(registry).map((m) => m.address).filter((m) => on.modules.some((x) => isAddressEqual(x, m)))
+  const unknown = unknownModules({ ...on, recoveryModulesOn }, registry)
+  if (!unknown) return null
+  return [
+    ...(unknown.modules.length ? [`modules Mamoru does not know: ${unknown.modules.join(',')}`] : []),
+    ...(on.moreModules ? ['more modules than one page lists'] : []),
+    ...(recoveryModulesOn.length > 1 ? [`${recoveryModulesOn.length} recovery modules: ${recoveryModulesOn.join(',')}`] : []),
+  ].join('; ')
 }
 
 /** The list GET /recoveries serves to the Worker. */
@@ -166,6 +203,6 @@ export type RecoveriesView = {
   generatedAt: string
   /** When the last full pass over every account ended; null before the first one. */
   passAt: string | null
-  /** `checkedAt`: the last full read of that Safe that succeeded, this boot (null before one); for a pending entry it is when the chain last showed it pending. */
+  /** `checkedAt`: the last full read of that Safe on the entry's module that succeeded, this boot (null before one); for a pending entry it is when the chain last showed it pending. */
   requests: (WatchedRecovery & { accountKey: string; checkedAt: string | null })[]
 }

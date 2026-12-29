@@ -2,7 +2,7 @@ import { createHash, sign } from 'node:crypto'
 import { decodeFunctionData, encodeFunctionData, encodeFunctionResult, getAddress, isAddressEqual, numberToHex, parseAbi, toHex, zeroAddress, type Hex } from 'viem'
 import type { AccountContext, Address, OwnerResponse, PasskeyOwner, SignInChallenge, StrategyMoveInput } from '@mamoru/domain'
 import { addOwnerTx, ownersAfterAdd, ownersAfterRemove, prevOwnerOf, removeOwnerTx, safeTxHashOf } from '@mamoru/account/backup-owner'
-import { cancelRecoveryTx } from '@mamoru/account/guardian'
+import { cancelRecoveryTx, RECOVERY_MODULE } from '@mamoru/account/guardian'
 import { buildStrategyMove, strategyMoveKeys, strategyMoveLines } from '@mamoru/account/strategy-move'
 import { conservadorLiveV9 } from '@mamoru/policy'
 import { RECOVERY_STATE_PATH, type RecoveryStateMessage } from '@mamoru/account/guardian/recovery'
@@ -176,7 +176,7 @@ export function world(o: { providers?: number; env?: Record<string, string> } = 
         return Response.json({ ...base, ...(prev ? { op: 'remove', prev } : {}), safeTxHash: hash, tx: { to: tx.to, value: '0', data: tx.data, operation: 0, nonce: tx.nonce.toString() }, backup: change, owners, expectedOwners: next })
       }
       if (path === '/guardian/cancel/prepare') {
-        const tx = cancelRecoveryTx(safe!.nonce)
+        const tx = cancelRecoveryTx(safe!.nonce, RECOVERY_MODULE)
         const hash = safeTxHashOf(ctx.address, at, tx)
         prepared.set(prepareId, { hash })
         return Response.json({ ...base, action: 'cancel', safeTxHash: hash, tx: { to: tx.to, value: '0', data: tx.data, operation: 0, nonce: tx.nonce.toString() } })

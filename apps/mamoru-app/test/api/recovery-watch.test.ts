@@ -221,6 +221,22 @@ describe('claimCancelFromStatus: the cancel only hides, the chain decides (#512)
     expect(await claimCancelFromStatus(db, { state: 'not-read', chainId: 8453, safe: SAFE }, { chainId: 8453, safe: SAFE }, at(1))).toBe(0)
     expect(statusOf(db)).toEqual({ status: 'pending', cancel_claimed_at: null })
   })
+  test('otto/mamoru#615: of two that wait, the claim is only of the one that is gone, whichever the status puts first', async () => {
+    const q = (executeAfter: number | string) => ({ module: '0x9bacd92f4687db306d7ded5d4513a51ea05df25b', executeAfter: String(executeAfter) })
+    const claimed = async (status: Record<string, unknown>) => {
+      const db = memoryD1()
+      await storeRecoveries(db, parsed(), at(0))
+      await storeRecoveries(db, parsed({ executeAfter: String(DUE + 9) }), at(0))
+      await claimCancelFromStatus(db, deployed(status), { chainId: 8453, safe: SAFE }, at(1))
+      return (db.raw.query('SELECT execute_after FROM recovery_requests WHERE cancel_claimed_at IS NOT NULL ORDER BY execute_after').all() as { execute_after: number }[]).map((r) => r.execute_after)
+    }
+    expect(await claimed({ request: q(DUE) })).toEqual([DUE + 9])
+    expect(await claimed({ request: q(DUE + 9) })).toEqual([DUE])
+    expect(await claimed({ request: q(DUE + 9), requests: [q(DUE + 9), q(DUE)] })).toEqual([])
+    expect(await claimed({ request: null })).toEqual([DUE, DUE + 9])
+    // One of them does not parse: nothing is claimed.
+    for (const requests of [[q(DUE), q('x')], [q(DUE), null], 'x', Array.from({ length: 11 }, () => q(DUE))]) expect(await claimed({ request: q(DUE), requests })).toEqual([])
+  })
   test('the ops card is not edited by the claim: it waits for the chain', async () => {
     const db = memoryD1()
     const r = recorder()

@@ -22,7 +22,7 @@ import { encodeAbiParameters, encodeEventTopics, encodeFunctionData, getAddress,
 import type { Address } from '@mamoru/domain'
 import { address, baseRegistry, type Registry } from '@mamoru/registry'
 import { createSignerCall, passkeyOwner, type PasskeyOwner } from '../passkey-owner/index.ts'
-import { checkPasskey, finalizeRecoveryCall, GuardianError, RECOVERY_MODULE, recoveryRequestCall, recoveryTypedData, socialRecoveryModuleAbi, waitText, type GuardianRead, type RecoveryRequest } from './index.ts'
+import { checkPasskey, finalizeRecoveryCall, GuardianError, recoveryRequestCall, recoveryTypedData, socialRecoveryModuleAbi, waitText, type GuardianRead, type RecoveryRequest } from './index.ts'
 
 /** How long the file's signed request text is good for (the Worker's challenge lives as long). */
 export const RECOVERY_PROOF_MAX_AGE_MS = 10 * 60_000
@@ -108,10 +108,10 @@ export async function verifyRecoveryRequestProof(proof: { message: unknown; sign
 }
 
 /** Who signed the module's EIP-712 request for these parameters (an EOA: the recovery file). Null when unreadable. */
-export async function recoveryRequestSigner(p: { chainId: number; safe: Address; newOwner: Address; nonce: bigint; module?: Address }, signature: Hex): Promise<Address | null> {
+export async function recoveryRequestSigner(p: { chainId: number; safe: Address; newOwner: Address; nonce: bigint; module: Address }, signature: Hex): Promise<Address | null> {
   try {
     if (!/^0x[0-9a-fA-F]{130}$/.test(signature)) return null
-    return await recoverTypedDataAddress({ ...recoveryTypedData({ chainId: p.chainId, safe: p.safe, newOwners: [p.newOwner], nonce: p.nonce, ...(p.module ? { module: p.module } : {}) }), signature })
+    return await recoverTypedDataAddress({ ...recoveryTypedData({ chainId: p.chainId, safe: p.safe, newOwners: [p.newOwner], nonce: p.nonce, module: p.module }), signature })
   } catch {
     return null
   }
@@ -129,16 +129,16 @@ const aggregate = (registry: Registry, calls: { to: Address; data: Hex }[]): { t
  * signature], true)` then `createSigner(new passkey)`, through Multicall3, neither allowed to fail. Anyone may send it
  * (both calls are permissionless); the module checks the file's signature itself.
  */
-export function requestToPasskeyCall(p: { chainId: number; safe: Address; owner: PasskeyOwner; guardian: Address; signature: Hex; guardians: readonly Address[]; nonce: bigint; module?: Address; registry?: Registry }): { to: Address; data: Hex } {
+export function requestToPasskeyCall(p: { chainId: number; safe: Address; owner: PasskeyOwner; guardian: Address; signature: Hex; guardians: readonly Address[]; nonce: bigint; module: Address; registry?: Registry }): { to: Address; data: Hex } {
   const registry = p.registry ?? baseRegistry
   checkPasskey(p.owner.webauthn)
   if (!isAddressEqual(passkeyOwner(p.owner.webauthn.x, p.owner.webauthn.y, registry).address, p.owner.address)) throw new GuardianError('BAD_PASSKEY', 'The new owner is not this passkey.')
-  const request = recoveryRequestCall({ chainId: p.chainId, safe: p.safe, newOwners: [p.owner.address], nonce: p.nonce, guardian: p.guardian, signature: p.signature, guardians: p.guardians, ...(p.module ? { module: p.module } : {}), registry })
+  const request = recoveryRequestCall({ chainId: p.chainId, safe: p.safe, newOwners: [p.owner.address], nonce: p.nonce, guardian: p.guardian, signature: p.signature, guardians: p.guardians, module: p.module, registry })
   return aggregate(registry, [request, createSignerCall(p.owner.webauthn, registry)])
 }
 
 /** After the wait: `createSigner` (a no-op once the proxy exists) then `finalizeRecovery`, both or neither. */
-export function finalizeToPasskeyCall(safe: Address, owner: PasskeyOwner, registry: Registry = baseRegistry, module?: Address): { to: Address; data: Hex } {
+export function finalizeToPasskeyCall(safe: Address, module: Address, owner: PasskeyOwner, registry: Registry = baseRegistry): { to: Address; data: Hex } {
   checkPasskey(owner.webauthn)
   return aggregate(registry, [createSignerCall(owner.webauthn, registry), finalizeRecoveryCall(safe, module)])
 }
@@ -148,7 +148,7 @@ export function finalizeToPasskeyCall(safe: Address, owner: PasskeyOwner, regist
  * `nonce`: it says so once it changed the owners. True of the block that holds the transaction whatever is done to the Safe
  * after it, in that block too, and needs no state of that block.
  */
-export function finalizedToPasskey(logs: readonly { address: Address; topics: readonly Hex[]; data: Hex }[], safe: Address, owner: Address, nonce: bigint, module: Address = RECOVERY_MODULE): boolean {
+export function finalizedToPasskey(logs: readonly { address: Address; topics: readonly Hex[]; data: Hex }[], safe: Address, owner: Address, nonce: bigint, module: Address): boolean {
   const [event] = encodeEventTopics({ abi: socialRecoveryModuleAbi, eventName: 'RecoveryFinalized' })
   // An indexed array is in the topics as the hash of its elements, each in one word.
   const topics = [event, pad(safe), keccak256(pad(owner))].map((t) => String(t).toLowerCase())

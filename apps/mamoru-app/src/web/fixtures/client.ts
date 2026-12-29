@@ -341,6 +341,15 @@ function recoveryRequestsFixture(): RecoveryRequestsView {
   const monad = one(143, 'Monad', '0x4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e')
   return { requests: recoveryFixture === 'base' ? [base] : recoveryFixture === 'monad' ? [monad] : recoveryFixture === 'both' ? [base, monad] : [] }
 }
+// What the chain has of the one on Base: the cancel is of the module that holds it. The watch may still list one that was cancelled.
+const cancelling = { asked: '', done: '' }
+function recoveryOnChain() {
+  const due = recoveryRequestsFixture().requests.find((r) => r.chainId === 8453)?.executeAfter
+  if (!due || due === cancelling.done) return null
+  cancelling.asked = due
+  return { module: RECOVERY_MODULE_ON_BASE, newOwners: ['0x90f79bf6eb2c4f870365e785982e1f101e93b906'], newThreshold: '1', approvals: '1', executeAfter: String(Math.floor(Date.parse(due) / 1000)) }
+}
+const RECOVERY_MODULE_ON_BASE = '0x088f6cfD8BB1dDb1BB069CCb3fc1A98927D233f2'
 const FIXTURE_SIGNER = '0x94a4f6affbd8975951142c3999aeab7ecee555c2'
 const FIXTURE_WALLET = '0x70997970c51812dc3a010c7d01b50e0d17dc79c8'
 const FIXTURE_FILE = '0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc'
@@ -361,7 +370,7 @@ function securityStatus(): GuardianStatusJson {
     guardians: file ? [FIXTURE_FILE] : [],
     guardianThreshold: file ? '1' : '0',
     recoveryNonce: '0',
-    request: securityFixture === 'waiting' ? { newOwners: ['0x90f79bf6eb2c4f870365e785982e1f101e93b906'], newThreshold: '1', approvals: '1', executeAfter: String(Math.floor(Date.now() / 1000) + 6 * 86_400) } : null,
+    request: securityFixture === 'waiting' ? { newOwners: ['0x90f79bf6eb2c4f870365e785982e1f101e93b906'], newThreshold: '1', approvals: '1', executeAfter: String(Math.floor(Date.now() / 1000) + 6 * 86_400) } : recoveryOnChain(),
     methods: { signing: owners.length, recovery: file ? 1 : 0, ok: wallet || file },
     guardiansIndependent: true,
     ...(securityFixture === 'held' ? { heldByOthers: true } : {}),
@@ -901,15 +910,17 @@ export const fixtureClient: ApiClient = {
   signerRemove: noSend,
   guardianRemovePrepare: noSend,
   guardianRemove: noSend,
-  guardianCancelPrepare: async () => {
+  guardianCancelPrepare: async (_k, { module }) => {
     if (!recoveryFixture) return noSend()
-    const [{ cancelRecoveryTx }, { safeTxHashOf }, { baseRegistry }] = await Promise.all([import('@mamoru/account/guardian'), import('@mamoru/account/backup-owner'), import('@mamoru/registry')])
-    const c = cancelRecoveryTx(7n, baseRegistry)
-    return delay({ prepareId: 'fixture', action: 'cancel' as const, safe: RECOVERY_SAFE, chainId: 8453, safeTxHash: safeTxHashOf(RECOVERY_SAFE, 8453, c), tx: { to: c.to, value: '0' as const, data: c.data, operation: c.operation, nonce: '7' }, expiresAt: new Date(Date.now() + 3_600_000).toISOString() })
+    const [{ cancelRecoveryTx }, { safeTxHashOf }] = await Promise.all([import('@mamoru/account/guardian'), import('@mamoru/account/backup-owner')])
+    const c = cancelRecoveryTx(7n, module as Hex0x)
+    return delay({ prepareId: 'fixture', action: 'cancel' as const, module: module as Hex0x, waitSeconds: 7 * 86_400, safe: RECOVERY_SAFE, chainId: 8453, safeTxHash: safeTxHashOf(RECOVERY_SAFE, 8453, c), tx: { to: c.to, value: '0' as const, data: c.data, operation: c.operation, nonce: '7' }, expiresAt: new Date(Date.now() + 3_600_000).toISOString() })
   },
   guardianCancel: async () => {
     if (!recoveryFixture) return noSend()
+    const { asked } = cancelling
     await recoverySet().answer
+    cancelling.done = asked
     return delay({ state: 'done' as const, status: securityStatus() })
   },
   recovery: () => Promise.resolve(recoveryScreens),

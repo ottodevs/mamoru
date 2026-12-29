@@ -1,14 +1,15 @@
 import type { Context } from 'hono'
-import { decodeFunctionResult, encodeFunctionData, getAddress, isAddressEqual, type Hex } from 'viem'
-import { longestWaitSeconds, recoveryModules, socialRecoveryModuleAbi } from '@mamoru/account/guardian'
+import { getAddress, isAddressEqual } from 'viem'
+import { longestWaitSeconds, recoveryModulePin } from '@mamoru/account/guardian'
 import { registryFor } from '@mamoru/registry'
 import type { Address } from '@mamoru/domain'
 import type { AppEnv } from '../context.ts'
 import type { Db } from '../env.ts'
 import { missingSchema } from '../ops-flags.ts'
 import type { AccountRow } from '../accounts/store.ts'
-import { fundingRpcUrls, rpc } from '../accounts/chain-funding.ts'
+import { fundingRpcUrls } from '../accounts/chain-funding.ts'
 import { readSafeOwners } from '../accounts/owner-set.ts'
+import { ownerRpcUrls, readGuardiansTwice } from '../accounts/safe-owners.ts'
 import { sessionEpochOf } from '../accounts/session-owners.ts'
 import type { AssertionBody, SigningKey } from '../auth/owner-assertion.ts'
 import { checkClaims, decodeB64url, verifyP256, type Expected } from '../auth/webauthn.ts'
@@ -172,21 +173,20 @@ export async function nameNewPasskey(db: Db, accountKey: string, nonce: string, 
   }
 }
 
+/** The recovery module an account has on, the wait it fixes and its guardians. */
+export type RecoveryOnSafe = { module: Address; waitSeconds: number; guardians: Address[] }
+
 /**
- * The guardians of the account's Safe on the recovery modules of its chain, read by the Worker itself; null when no provider
- * answers. Which of the modules the Safe has on is the operator's to say: here only an address on none of them is refused.
+ * otto/mamoru#615: the recovery module of the account's Safe, as two providers say. `none`: there is not exactly one on, so
+ * nothing recovers it through Mamoru. `unread`: no two providers say the same.
  */
-export async function readGuardians(c: Context<AppEnv>, row: AccountRow): Promise<Address[] | null> {
-  const data = encodeFunctionData({ abi: socialRecoveryModuleAbi, functionName: 'getGuardians', args: [row.address] })
-  for (const url of fundingRpcUrls(c.env, row.chain_id).slice(0, 3)) {
-    try {
-      const raws = await Promise.all(recoveryModules(registryFor(row.chain_id)).map((m) => rpc(c.var.chainFetch, url, 'eth_call', [{ to: m.address, data }, 'latest'])))
-      return raws.flatMap((raw) => decodeFunctionResult({ abi: socialRecoveryModuleAbi, functionName: 'getGuardians', data: raw as Hex }) as readonly string[]).map((g) => getAddress(g) as Address)
-    } catch {
-      // next provider
-    }
-  }
-  return null
+export async function recoveryOnSafe(c: Context<AppEnv>, row: AccountRow): Promise<RecoveryOnSafe | 'none' | 'unread'> {
+  const read = await readGuardiansTwice(c.var.chainFetch, ownerRpcUrls(c.env, row.chain_id), row.chain_id, getAddress(row.address) as Address)
+  if (read.kind === 'unread') return 'unread'
+  const on = read.kind === 'safe' ? read.modules.filter((m) => m.on) : []
+  if (on.length !== 1) return 'none'
+  const { module, guardians } = on[0]!
+  return { module, waitSeconds: recoveryModulePin(module, registryFor(row.chain_id))!.waitSeconds, guardians: [...guardians] }
 }
 
 /**

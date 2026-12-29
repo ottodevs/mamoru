@@ -1118,7 +1118,9 @@ export async function bootOperator(o: BootOptions) {
   // One pass at a time: the operator says so itself when one is still running.
   setInterval(() => void scoped('recovery', () => operator.tickGuardianRecoveries()), 60_000).unref?.()
   // otto/mamoru#512: recovery requests on every Safe this operator holds (relayed by Mamoru or not), for the ops alert and
-  // the owner's banner (GET /recoveries). Read only, every account; MAMORU_RECOVERY_WATCH_MS (default five minutes) against a seven-day wait.
+  // the owner's banner (GET /recoveries). Read only, every account; MAMORU_RECOVERY_WATCH_MS (default five minutes) against a wait of days.
+  // otto/mamoru#615: the code and the wait of each recovery module of the registry first, now and on every pass until they are known.
+  void scoped('recovery', () => operator.checkRecoveryModules())
   let watchTick = false
   const runWatch = () => {
     if (watchTick) return

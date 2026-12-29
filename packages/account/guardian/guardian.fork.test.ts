@@ -101,7 +101,7 @@ for (const chain of CHAINS) {
     }
     const now = async () => (await pc.getBlock()).timestamp
     const finalizeReverts = async (safe: Address) => {
-      const f = finalizeRecoveryCall(safe)
+      const f = finalizeRecoveryCall(safe, MODULE)
       await expect(pc.call({ account: relayer, to: f.to, data: f.data })).rejects.toThrow('recovery period still pending')
     }
 
@@ -156,7 +156,7 @@ for (const chain of CHAINS) {
         const before = safeOf(await read(safe))
         expect(before).toMatchObject({ owners: [wallet.address, SIGNER], guardians: [file.address], guardianThreshold: 1n })
         const prev = prevGuardianOf(before.guardians, file.address)!
-        const revoke = revokeGuardianTx(prev, file.address, 0n, before.nonce)
+        const revoke = revokeGuardianTx(prev, file.address, 0n, before.nonce, MODULE)
         await exec(safe, revoke, signSafeTxWithPasskey(passkey, safe, chainId, revoke))
         const after = safeOf(await read(safe))
         expect(after).toMatchObject({ owners: [wallet.address, SIGNER], guardians: [], guardianThreshold: 0n, request: null })
@@ -164,7 +164,7 @@ for (const chain of CHAINS) {
         expect(guardianMethods(after)).toEqual({ signing: 2, recovery: 0, ok: true })
         // The file's signed request no longer counts.
         const owner = deriveRecoveryOwner(FILE_KEY, safe)
-        const p = { chainId, safe, newOwners: [owner.address], nonce: after.recoveryNonce, registry: reg }
+        const p = { chainId, safe, newOwners: [owner.address], nonce: after.recoveryNonce, module: MODULE, registry: reg }
         const c = recoveryRequestCall({ ...p, guardian: file.address, signature: await signRecoveryRequest(file, p), guardians: [file.address] })
         await expect(pc.call({ account: relayer, to: c.to, data: c.data })).rejects.toThrow()
       },
@@ -222,11 +222,11 @@ for (const chain of CHAINS) {
         const out: SafeTx = { to: relayer, value: 1n, data: '0x', operation: 0, nonce: await nonceOf(safe) }
         await exec(safe, out, signSafeTxWithPasskey(passkey, safe, chainId, out))
         const owner = deriveRecoveryOwner(FILE_KEY, safe)
-        const p = { chainId, safe, newOwners: [owner.address], nonce: r.recoveryNonce, registry: reg }
+        const p = { chainId, safe, newOwners: [owner.address], nonce: r.recoveryNonce, module: MODULE, registry: reg }
         const c = recoveryRequestCall({ ...p, guardian: file.address, signature: await signRecoveryRequest(file, p), guardians: r.guardians })
         expect((await send(c.to, c.data)).status).toBe('success')
         expect(safeOf(await read(safe)).request?.newOwners).toEqual([owner.address])
-        const cancel = cancelRecoveryTx(await nonceOf(safe))
+        const cancel = cancelRecoveryTx(await nonceOf(safe), MODULE)
         await exec(safe, cancel, signSafeTxWithPasskey(passkey, safe, chainId, cancel))
         expect(safeOf(await read(safe)).request).toBeNull()
         await holds(safe)
@@ -257,7 +257,7 @@ for (const chain of CHAINS) {
         const recoveryOwner = deriveRecoveryOwner(FILE_KEY, safe)
         const request = async () => {
           const g = safeOf(await read(safe))
-          const p = { chainId, safe, newOwners: [recoveryOwner.address], nonce: g.recoveryNonce, registry: reg }
+          const p = { chainId, safe, newOwners: [recoveryOwner.address], nonce: g.recoveryNonce, module: MODULE, registry: reg }
           const onChain = await pc.readContract({ address: MODULE, abi: socialRecoveryModuleAbi, functionName: 'getRecoveryHash', args: [safe, [recoveryOwner.address], 1n, g.recoveryNonce] })
           expect(onChain).toBe(recoveryHash(p))
           const signature = await signRecoveryRequest(file, p)
@@ -281,7 +281,7 @@ for (const chain of CHAINS) {
         await exec(safe, out, signSafeTxWithPasskey(passkey, safe, chainId, out))
 
         // The passkey cancels.
-        const cancel = cancelRecoveryTx(await nonceOf(safe))
+        const cancel = cancelRecoveryTx(await nonceOf(safe), MODULE)
         await exec(safe, cancel, signSafeTxWithPasskey(passkey, safe, chainId, cancel))
         g = safeOf(await read(safe))
         expect(g.request).toBeNull()
@@ -290,7 +290,7 @@ for (const chain of CHAINS) {
         // The cancelled request's signature is spent (the module nonce moved): it cannot start the wait again.
         await expect(pc.call({ account: relayer, to: first.call.to, data: first.call.data })).rejects.toThrow('Invalid guardian signature')
         await warp(600n)
-        await expect(pc.call({ account: relayer, ...finalizeRecoveryCall(safe) })).rejects.toThrow('no ongoing recovery')
+        await expect(pc.call({ account: relayer, ...finalizeRecoveryCall(safe, MODULE) })).rejects.toThrow('no ongoing recovery')
 
         // A new request, finalized only after the full 7 days. The hand-over is signed with the request (the Safe nonce does
         // not move under module transactions), so the file is not needed after it.
@@ -298,7 +298,7 @@ for (const chain of CHAINS) {
         const pk2 = webAuthnSigner(newPasskey.x, newPasskey.y, reg)
         const hand = handoverTx(safe, recoveryOwner.address, pk2, await nonceOf(safe), reg)
         const handSig = await signSafeTx(recoveryOwner, safe, chainId, hand)
-        const atomic = finalizeWithHandoverCall(safe, hand, handSig, reg)
+        const atomic = finalizeWithHandoverCall(safe, MODULE, hand, handSig, reg)
         await warp(PERIOD - 60n)
         await finalizeReverts(safe)
         // Before the wait ends the combined call reverts as a whole.
@@ -306,7 +306,7 @@ for (const chain of CHAINS) {
         await holds(safe)
         while ((await now()) < second.at + PERIOD) await warp(30n)
         // A hand-over that cannot run (wrong signature) takes the finalize down with it: never the recovery owner alone.
-        const bad = finalizeWithHandoverCall(safe, hand, await signSafeTx(file, safe, chainId, hand), reg)
+        const bad = finalizeWithHandoverCall(safe, MODULE, hand, await signSafeTx(file, safe, chainId, hand), reg)
         await expect(pc.call({ account: relayer, to: bad.to, data: bad.data })).rejects.toThrow()
         // One relayer transaction: finalize, then the hand-over the recovery owner signed with the request.
         const rc = await send(atomic.to, atomic.data)
@@ -335,7 +335,7 @@ for (const chain of CHAINS) {
         const lone = recoveryOwner
         const third = await (async () => {
           const g3 = safeOf(await read(safe))
-          const p = { chainId, safe, newOwners: [lone.address], nonce: g3.recoveryNonce, registry: reg }
+          const p = { chainId, safe, newOwners: [lone.address], nonce: g3.recoveryNonce, module: MODULE, registry: reg }
           const c = recoveryRequestCall({ ...p, guardian: file.address, signature: await signRecoveryRequest(file, p), guardians: g3.guardians })
           const r = await send(c.to, c.data)
           return (await pc.getBlock({ blockNumber: r.blockNumber })).timestamp
@@ -346,7 +346,7 @@ for (const chain of CHAINS) {
         const sig3 = await signSafeTx(lone, safe, chainId, hand3)
         while ((await now()) < third + PERIOD) await warp(30n)
         expect(nextRecoveryStep(safeOf(await read(safe)), hand3, lone.address, await now()).kind).toBe('finalize-with-handover')
-        const f3 = finalizeRecoveryCall(safe)
+        const f3 = finalizeRecoveryCall(safe, MODULE)
         await pc.request({ method: 'anvil_setBalance', params: [file.address, '0xDE0B6B3A7640000'] } as never)
         const h = await createWalletClient({ transport: http((pc.transport as unknown as { url: string }).url), account: privateKeyToAccount(FILE_KEY) }).sendTransaction({ to: f3.to, data: f3.data, chain: null })
         await pc.waitForTransactionReceipt({ hash: h })

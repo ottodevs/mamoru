@@ -74,8 +74,17 @@ export function longestWaitSeconds(registry: Registry = baseRegistry): number {
   return Math.max(...recoveryModules(registry).map((m) => m.waitSeconds))
 }
 
-/** A wait in words, for the texts a person reads or signs: "7 days", "36 hours". */
+/**
+ * The deployment a set-up takes a Safe with `module` on to: the one of new set-ups when its wait is longer, else null, and the
+ * account keeps the one it has. Nobody gets less time to cancel than they have because Mamoru sets up another one now.
+ */
+export function longerModule(module: Address, registry: Registry = baseRegistry): Address | null {
+  const has = recoveryModulePin(module, registry)
+  return has && setUpWaitSeconds(registry) > has.waitSeconds ? recoveryModule(registry) : null
+}
+
+/** A wait in words, for the texts a person reads or signs, and exactly: "7 days", "36 hours", "90 minutes". */
 export function waitText(seconds: number): string {
-  const [n, unit] = seconds % 86_400 === 0 ? [seconds / 86_400, 'day'] : [Math.round(seconds / 3_600), 'hour']
+  const [n, unit] = ([[86_400, 'day'], [3_600, 'hour'], [60, 'minute'], [1, 'second']] as const).filter(([s]) => seconds % s === 0).map(([s, u]) => [seconds / s, u] as const)[0]!
   return `${n} ${unit}${n === 1 ? '' : 's'}`
 }

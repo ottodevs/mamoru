@@ -1,6 +1,6 @@
 import { decodeFunctionResult, encodeFunctionData, getAddress, isAddressEqual, parseAbi, type Hex } from 'viem'
 import type { Address } from '@mamoru/domain'
-import { recoveryModules, socialRecoveryModuleAbi } from '@mamoru/account/guardian'
+import { guardiansOn, recoveryModules, socialRecoveryModuleAbi, type ModuleHolds } from '@mamoru/account/guardian'
 import { SIGNER_FACTORY, SIGNER_SINGLETON, signerFactoryAbi } from '@mamoru/account/passkey-owner'
 import { address, baseRegistry, registryFor, safeAbi } from '@mamoru/registry'
 import type { Env } from '../env.ts'
@@ -85,25 +85,42 @@ export function readOwnersTwice(fetcher: ChainFetch, urls: readonly string[], ch
   return saidTwice('owners', urls, chainId, (url) => readOnce(fetcher, url, chainId, safe), since)
 }
 
-/** The guardians of `safe` on the recovery modules it has on, in no order that means anything. */
-export type GuardiansAnswer = { kind: 'safe'; guardians: Address[]; block: number }
+/**
+ * What every recovery module of the chain's registry holds for a Safe, on or off, in the registry's order; `guardians`: the ones
+ * of the modules it has on. `none`: no code at the Safe.
+ */
+export type GuardiansAnswer = ({ kind: 'safe'; guardians: Address[]; modules: ModuleHolds[] } | { kind: 'none' }) & { block: number }
+export type GuardiansTwice = GuardiansAnswer | Unread<GuardiansAnswer>
 
 /**
- * otto/mamoru#615: the guardians `safe` has now, as readOwnersTwice reads its owners. Of what an operator prepares, this is what
- * says which guardians were there before: the operator that built it does not get to.
+ * otto/mamoru#615: what the recovery modules hold for `safe` now, as readOwnersTwice reads its owners. Of what an operator
+ * prepares, this is what says which module is on, which guardians were there before and whether a recovery waits: the operator
+ * that built it does not get to.
  */
-export function readGuardiansTwice(fetcher: ChainFetch, urls: readonly string[], chainId: number, safe: Address, since = 0): Promise<GuardiansAnswer | Unread<GuardiansAnswer>> {
-  const modules = recoveryModules(registryFor(chainId)).map((m) => m.address)
-  return saidTwice(
+export function readGuardiansTwice(fetcher: ChainFetch, urls: readonly string[], chainId: number, safe: Address, since = 0): Promise<GuardiansTwice> {
+  const all = recoveryModules(registryFor(chainId)).map((m) => m.address)
+  const asks = (m: Address) => [
+    { target: safe, callData: encodeFunctionData({ abi: safeAbi, functionName: 'isModuleEnabled', args: [m] }) },
+    ...(['getGuardians', 'threshold', 'getRecoveryRequest'] as const).map((functionName) => ({ target: m, callData: encodeFunctionData({ abi: socialRecoveryModuleAbi, functionName, args: [safe] }) })),
+  ]
+  return saidTwice<GuardiansAnswer>(
     'guardians',
     urls,
     chainId,
     async (url) => {
-      const { block, said } = await atOnce(fetcher, url, chainId, modules.flatMap((m) => [{ target: safe, callData: encodeFunctionData({ abi: safeAbi, functionName: 'isModuleEnabled', args: [m] }) }, { target: m, callData: encodeFunctionData({ abi: socialRecoveryModuleAbi, functionName: 'getGuardians', args: [safe] }) }]))
-      // No code at the Safe, or at a module, answers a call with success and no data.
+      const { block, said } = await atOnce(fetcher, url, chainId, all.flatMap(asks))
+      const of = all.map((_, i) => said.slice(4 * i, 4 * i + 4))
+      // No code at an address answers a call with success and no data: at the Safe, there is none; at a module, no answer.
+      if (of.every(([on]) => on!.success && on!.returnData === '0x')) return { kind: 'none', block }
       if (said.some((r) => !r.success || r.returnData === '0x')) throw new ReadError('no guardians there')
-      const on = modules.flatMap((_, i) => (decodeFunctionResult({ abi: safeAbi, functionName: 'isModuleEnabled', data: said[2 * i]!.returnData }) ? (decodeFunctionResult({ abi: socialRecoveryModuleAbi, functionName: 'getGuardians', data: said[2 * i + 1]!.returnData }) as readonly string[]) : []))
-      return { kind: 'safe', guardians: [...new Set(on.map((g) => getAddress(g) as Address))].sort(), block }
+      const modules = of.map(([on, guardians, threshold, request], i): ModuleHolds => ({
+        module: all[i]!,
+        on: decodeFunctionResult({ abi: safeAbi, functionName: 'isModuleEnabled', data: on!.returnData }) as boolean,
+        guardians: (decodeFunctionResult({ abi: socialRecoveryModuleAbi, functionName: 'getGuardians', data: guardians!.returnData }) as readonly string[]).map((g) => getAddress(g) as Address),
+        threshold: decodeFunctionResult({ abi: socialRecoveryModuleAbi, functionName: 'threshold', data: threshold!.returnData }) as bigint,
+        waits: (decodeFunctionResult({ abi: socialRecoveryModuleAbi, functionName: 'getRecoveryRequest', data: request!.returnData }) as { executeAfter: bigint }).executeAfter > 0n,
+      }))
+      return { kind: 'safe', guardians: guardiansOn(modules), modules, block }
     },
     since,
   )
@@ -128,7 +145,8 @@ async function saidTwice<T extends { block: number }>(what: string, urls: readon
   }
   const reads: T[] = []
   for (const r of await Promise.all([ask(0), ask(1)])) if (r) reads.push(r)
-  const same = (a: T, b: T) => JSON.stringify({ ...a, block: 0 }) === JSON.stringify({ ...b, block: 0 })
+  const text = (a: T) => JSON.stringify({ ...a, block: 0 }, (_, v) => (typeof v === 'bigint' ? v.toString() : v))
+  const same = (a: T, b: T) => text(a) === text(b)
   const agreed = (): T | null => {
     const fresh = reads.filter((r) => r.block >= since)
     for (const [i, a] of fresh.entries()) {

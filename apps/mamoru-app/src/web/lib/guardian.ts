@@ -1,11 +1,11 @@
-// otto/mamoru#512: the browser side of the recovery file as guardian on an existing account (setup and the passkey's
-// cancel), over the Worker's /api/accounts/<key>/guardian routes. The plan, the checks and the reads are in
-// @mamoru/account/guardian; this file adds the passkey prompt and the recovery file's proof. No UI here: the screen waits
-// for an agreed mockup (the dev bench is lab/guardian-dev.tsx).
+// otto/mamoru#512: the browser side of the recovery file as guardian on an existing account, over the Worker's
+// /api/accounts/<key>/guardian routes (its cancel is in account-security.ts). The plan, the checks and the reads are in
+// @mamoru/account/guardian; this file adds the passkey prompt and the recovery file's proof. The dev bench is
+// lab/guardian-dev.tsx.
 import type { Address, Hex, OwnerSignature } from '@mamoru/domain'
 import { getAddress, isAddress, isAddressEqual } from 'viem'
 import { safeTxHashOf, type BackupProof } from '@mamoru/account/backup-owner'
-import { guardianChangeProblem, isCancelRecoveryOnly, preparedGuardianChange, preparedModule, type GuardianChange, type GuardianStatusJson } from '@mamoru/account/guardian'
+import { guardianChangeProblem, preparedGuardianChange, preparedWaitMismatch, recoveryModulePin, type GuardianChange, type GuardianStatusJson } from '@mamoru/account/guardian'
 import { registryFor } from '@mamoru/registry'
 import { recoveryFileProof, type Challenge } from './backup-owner.ts'
 import { askedFor, passkeyHint, signOwnerTx } from './passkey-sign.ts'
@@ -37,27 +37,35 @@ export type GuardianToSign = {
 /** A guardian an approval adds. `asked`: false for one the account has already, taken along from the recovery module it leaves. */
 export type AddedGuardian = { address: Address; asked: boolean }
 
-/** A setup checked here and ready for the passkey. `adds`: every guardian it puts on the account, to be shown before the prompt. */
-export type ReadyGuardian = { guardian: Address; adds: AddedGuardian[]; prepared: GuardianToSign }
+/**
+ * What a checked setup does, from the transaction rebuilt here and not from what the answer says of it, to be shown before the
+ * passkey's prompt: every guardian it puts on the account, the recovery module they go on with the wait that one fixes, in
+ * seconds, and the one the account leaves for it.
+ */
+export type SetupChecked = { adds: AddedGuardian[]; module: Address; waitSeconds: number; from?: Address }
+
+/** A setup checked here and ready for the passkey. */
+export type ReadyGuardian = SetupChecked & { guardian: Address; prepared: GuardianToSign }
 
 /**
- * Checked again in the browser before the passkey is asked: exactly the guardian setup for this file, or exactly the
- * cancel, on this Safe, with the hash the passkey is about to sign. Throws otherwise. Returns every guardian the setup adds, from
- * the transaction rebuilt here and not from what the answer says of it (a cancel adds none).
+ * Checked again in the browser before the passkey is asked: exactly the guardian setup for this file on this Safe, with the
+ * wait of its module and the hash the passkey is about to sign. Throws otherwise. A cancel is checked in account-security.ts.
  */
-export function checkPrepared(p: GuardianToSign, safe: Address, guardian?: Address): AddedGuardian[] {
+export function checkPrepared(p: GuardianToSign, safe: Address, guardian: Address): SetupChecked {
   const tx = { to: p.tx.to, value: 0n, data: p.tx.data, operation: p.tx.operation, nonce: BigInt(p.tx.nonce) }
   // Base only: the same Safe address on another chain is another Safe, and these routes serve the Base home.
   if (p.chainId !== 8453) throw new Error('Mamoru could not confirm what you are about to approve. Nothing was signed.')
   const registry = registryFor(p.chainId)
-  const module = preparedModule(p.module, registry)
-  const want = guardian ? [guardian] : []
-  const change = p.action === 'setup' ? preparedGuardianChange(tx, safe, p, registry) : null
-  const only = change ? typeof change !== 'string' && want.length > 0 && !guardianChangeProblem(change, { want }, registry) : !!module && isCancelRecoveryOnly(tx, module)
-  if (!only || p.safe.toLowerCase() !== safe.toLowerCase() || safeTxHashOf(safe, p.chainId, tx).toLowerCase() !== p.safeTxHash.toLowerCase()) {
+  const change = p.action === 'setup' ? preparedGuardianChange(tx, safe, p, registry) : 'not a setup'
+  if (typeof change === 'string' || guardianChangeProblem(change, { want: [guardian] }, registry) || preparedWaitMismatch(p, registry) || p.safe.toLowerCase() !== safe.toLowerCase() || safeTxHashOf(safe, p.chainId, tx).toLowerCase() !== p.safeTxHash.toLowerCase()) {
     throw new Error('Mamoru could not confirm what you are about to approve. Nothing was signed.')
   }
-  return change && typeof change !== 'string' ? change.add.map((address) => ({ address, asked: want.some((w) => isAddressEqual(w, address)) })) : []
+  return {
+    adds: change.add.map((address) => ({ address, asked: isAddressEqual(address, guardian) })),
+    module: change.module,
+    waitSeconds: recoveryModulePin(change.module, registry)!.waitSeconds,
+    ...(change.from ? { from: change.from.module } : {}),
+  }
 }
 
 /** The passkey's assertion over a checked prepare. */
@@ -108,14 +116,9 @@ export async function prepareGuardianSetup(accountKey: string, safe: Address, fi
   return readySetup(safe, guardian, prepared)
 }
 
-/** The setup and nothing else: the answer never chooses which action is checked (review of #512). */
-function readySetup(safe: Address, guardian: Address, prepared: GuardianToSign): ReadyGuardian {
-  if (prepared.action !== 'setup') throw new Error('Mamoru could not confirm what you are about to approve. Nothing was signed.')
-  return { guardian, adds: checkPrepared(prepared, safe, guardian), prepared }
-}
+const readySetup = (safe: Address, guardian: Address, prepared: GuardianToSign): ReadyGuardian => ({ guardian, ...checkPrepared(prepared, safe, guardian), prepared })
 
 export async function approveGuardianSetup(accountKey: string, safe: Address, ready: Pick<ReadyGuardian, 'guardian' | 'prepared'>, credentialId: string | undefined) {
-  if (ready.prepared.action !== 'setup') throw new Error('Mamoru could not confirm what you are about to approve. Nothing was signed.')
   checkPrepared(ready.prepared, safe, ready.guardian)
   return call<{ state: 'done'; status: GuardianStatusJson }>('POST', accountKey, '', await passkeyApprove(ready.prepared, credentialId))
 }
@@ -130,11 +133,4 @@ export async function prepareSafeGuardian(accountKey: string, safe: Address, raw
   const guardian = getAddress(raw.trim())
   if (guardian.toLowerCase() === safe.toLowerCase()) throw new Error('That is your Mamoru account. Use the Safe of the people you trust.')
   return readySetup(safe, guardian, await call<GuardianToSign>('POST', accountKey, '/safe/prepare', { address: guardian }))
-}
-
-/** The live passkey cancels the recovery that waits on the account's Safe. */
-export async function cancelRecovery(accountKey: string, safe: Address, credentialId?: string) {
-  const p = await call<GuardianToSign>('POST', accountKey, '/cancel/prepare', {})
-  checkPrepared(p, safe)
-  return call<{ state: 'done'; status: GuardianStatusJson }>('POST', accountKey, '/cancel', await passkeyApprove(p, credentialId))
 }

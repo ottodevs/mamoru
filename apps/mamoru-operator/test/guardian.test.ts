@@ -56,7 +56,7 @@ function world(o: Partial<Chain> & { sendFails?: 'before' | 'after'; simulate?: 
   const sent: Hex[] = []
   const client = {
     getCode: async ({ address }: { address: Address }) => recoveryModuleCode(address) ?? (chain.code ? '0x6080' : '0x'),
-    readContract: async ({ functionName }: { functionName: string }) => {
+    readContract: async ({ address: to, functionName, args }: { address: Address; functionName: string; args?: readonly unknown[] }) => {
       if (o.unread) throw new Error('HTTP 429')
       switch (functionName) {
         case 'getOwners':
@@ -70,13 +70,13 @@ function world(o: Partial<Chain> & { sendFails?: 'before' | 'after'; simulate?: 
         case 'getStorageAt':
           return pad('0x00', { size: 32 })
         case 'isModuleEnabled':
-          return chain.enabled
+          return chain.enabled && args![0] === RECOVERY_MODULE
         case 'getGuardians':
           return chain.guardians
         case 'threshold':
           return chain.threshold
         case 'getRecoveryRequest':
-          return chain.request ? { guardiansApprovalCount: 1n, newThreshold: 1n, executeAfter: chain.request.executeAfter, newOwners: chain.request.newOwners } : { guardiansApprovalCount: 0n, newThreshold: 0n, executeAfter: 0n, newOwners: [] }
+          return chain.request && to === RECOVERY_MODULE ? { guardiansApprovalCount: 1n, newThreshold: 1n, executeAfter: chain.request.executeAfter, newOwners: chain.request.newOwners } : { guardiansApprovalCount: 0n, newThreshold: 0n, executeAfter: 0n, newOwners: [] }
         default:
           throw new Error(functionName)
       }
@@ -214,8 +214,8 @@ describe('recovery file as guardian, operator relay (#512)', () => {
     const p = await w.relay.prepareCancel(account)
     expect(p.action).toBe('cancel')
     const tx = { ...p.tx, value: 0n, nonce: 3n }
-    expect(tx).toEqual({ ...cancelRecoveryTx(3n), value: 0n })
-    expect(isCancelRecoveryOnly(tx)).toBe(true)
+    expect(tx).toEqual({ ...cancelRecoveryTx(3n, RECOVERY_MODULE), value: 0n })
+    expect(isCancelRecoveryOnly(tx, RECOVERY_MODULE)).toBe(true)
     expect(await refusal(w.relay.submit(account, 'cancel', assertion(other, p.safeTxHash, p.prepareId)))).toBe('BAD_SIGNATURE')
     const q = await w.relay.prepareCancel(account)
     const done = await w.relay.submit(account, 'cancel', assertion(passkey, q.safeTxHash, q.prepareId))

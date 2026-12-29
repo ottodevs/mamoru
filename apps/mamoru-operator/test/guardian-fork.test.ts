@@ -17,7 +17,7 @@ import { base } from 'viem/chains'
 import type { AccountContext, Address, OwnerSignature } from '@mamoru/domain'
 import { address, baseRegistry } from '@mamoru/registry'
 import { liveAccountFromContext, deployCall } from '@mamoru/account/live'
-import { readGuardian, recoveryRequestCall, signRecoveryRequest, deriveRecoveryOwner, setUpWaitSeconds } from '@mamoru/account/guardian'
+import { readGuardian, RECOVERY_MODULE, recoveryRequestCall, signRecoveryRequest, deriveRecoveryOwner, setUpWaitSeconds } from '@mamoru/account/guardian'
 import { startForkProxy, type ForkProxy } from '../../../packages/scenarios/proxy/index.ts'
 import { assertNoKeyInArgv, sanitizedEnv } from '../../../packages/scenarios/fork/anvil.ts'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
@@ -154,7 +154,7 @@ describe.skipIf(!RUN)('recovery file as guardian through the relay on a Base for
       const g = await readGuardian(pc as never, safe, baseRegistry)
       if (g.kind !== 'safe') throw new Error('no Safe')
       const owner = deriveRecoveryOwner(FILE_KEY, safe)
-      const rp = { chainId: 8453, safe, newOwners: [owner.address], nonce: g.recoveryNonce, registry: baseRegistry }
+      const rp = { chainId: 8453, safe, newOwners: [owner.address], nonce: g.recoveryNonce, module: RECOVERY_MODULE, registry: baseRegistry }
       await relayer.send(recoveryRequestCall({ ...rp, guardian: fileKey.address, signature: await signRecoveryRequest(fileKey, rp), guardians: g.guardians }))
       const waiting = (await (await req('GET', '')).json()) as { request: { newOwners: string[]; executeAfter: string } | null }
       expect(waiting.request?.newOwners).toEqual([owner.address.toLowerCase()])

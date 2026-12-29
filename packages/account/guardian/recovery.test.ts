@@ -47,6 +47,7 @@ const read = (over: Partial<Extract<GuardianRead, { kind: 'safe' }>> = {}): Extr
   guardianThreshold: 1n,
   recoveryNonce: 0n,
   request: null,
+  requests: over.request ? [{ ...over.request, module: RECOVERY_MODULE }] : [],
   ...over,
 } as Extract<GuardianRead, { kind: 'safe' }>)
 
@@ -83,8 +84,8 @@ describe('recovery with the recovery file for a new passkey (#497)', () => {
   })
 
   test('the EIP-712 signer is recovered for exactly the chain, Safe, owner and nonce it was signed for', async () => {
-    const p = { chainId: 8453, safe: SAFE, newOwner: owner.address, nonce: 4n }
-    const sig = await file.signTypedData(recoveryTypedData({ chainId: 8453, safe: SAFE, newOwners: [owner.address], nonce: 4n }))
+    const p = { chainId: 8453, safe: SAFE, newOwner: owner.address, nonce: 4n, module: RECOVERY_MODULE }
+    const sig = await file.signTypedData(recoveryTypedData({ chainId: 8453, safe: SAFE, newOwners: [owner.address], nonce: 4n, module: RECOVERY_MODULE }))
     expect(await recoveryRequestSigner(p, sig)).toBe(file.address)
     expect(await recoveryRequestSigner({ ...p, nonce: 5n }, sig)).not.toBe(file.address)
     expect(await recoveryRequestSigner({ ...p, chainId: 143 }, sig)).not.toBe(file.address)
@@ -92,8 +93,8 @@ describe('recovery with the recovery file for a new passkey (#497)', () => {
   })
 
   test('the request transaction: multiConfirmRecovery for [proxy] with execute, then createSigner, neither allowed to fail', async () => {
-    const sig = (await file.signTypedData(recoveryTypedData({ chainId: 8453, safe: SAFE, newOwners: [owner.address], nonce: 0n }))) as Hex
-    const call = requestToPasskeyCall({ chainId: 8453, safe: SAFE, owner, guardian: file.address, signature: sig, guardians: [file.address], nonce: 0n })
+    const sig = (await file.signTypedData(recoveryTypedData({ chainId: 8453, safe: SAFE, newOwners: [owner.address], nonce: 0n, module: RECOVERY_MODULE }))) as Hex
+    const call = requestToPasskeyCall({ chainId: 8453, safe: SAFE, owner, guardian: file.address, signature: sig, guardians: [file.address], nonce: 0n, module: RECOVERY_MODULE })
     expect(call.to).toBe(address('Multicall3', baseRegistry))
     const [calls] = decodeFunctionData({ abi: multicall3Abi, data: call.data }).args as [{ target: Address; allowFailure: boolean; callData: Hex }[]]
     expect(calls.map((c) => [c.target, c.allowFailure])).toEqual([
@@ -106,12 +107,12 @@ describe('recovery with the recovery file for a new passkey (#497)', () => {
     const mk = decodeFunctionData({ abi: signerFactoryAbi, data: calls[1]!.callData })
     expect(mk.args).toEqual([fresh.x, fresh.y, owner.webauthn.verifiers])
     // The file is not a guardian here, or the owner is not this passkey's proxy: nothing is built.
-    expect(() => requestToPasskeyCall({ chainId: 8453, safe: SAFE, owner, guardian: stranger.address, signature: sig, guardians: [file.address], nonce: 0n })).toThrow()
-    expect(() => requestToPasskeyCall({ chainId: 8453, safe: SAFE, owner: { ...owner, address: stranger.address }, guardian: file.address, signature: sig, guardians: [file.address], nonce: 0n })).toThrow()
+    expect(() => requestToPasskeyCall({ chainId: 8453, safe: SAFE, owner, guardian: stranger.address, signature: sig, guardians: [file.address], nonce: 0n, module: RECOVERY_MODULE })).toThrow()
+    expect(() => requestToPasskeyCall({ chainId: 8453, safe: SAFE, owner: { ...owner, address: stranger.address }, guardian: file.address, signature: sig, guardians: [file.address], nonce: 0n, module: RECOVERY_MODULE })).toThrow()
   })
 
   test('the finalize transaction: createSigner then finalizeRecovery', () => {
-    const call = finalizeToPasskeyCall(SAFE, owner)
+    const call = finalizeToPasskeyCall(SAFE, RECOVERY_MODULE, owner)
     const [calls] = decodeFunctionData({ abi: multicall3Abi, data: call.data }).args as [{ target: Address; allowFailure: boolean; callData: Hex }[]]
     expect(calls.map((c) => c.target)).toEqual([SIGNER_FACTORY, RECOVERY_MODULE])
     expect(decodeFunctionData({ abi: socialRecoveryModuleAbi, data: calls[1]!.callData })).toMatchObject({ functionName: 'finalizeRecovery', args: [SAFE] })

@@ -29,7 +29,7 @@ import { accountSetup, counterfactualAddress } from '@mamoru/account/recovery'
 import { createProxyCall, webAuthnSigner } from '@mamoru/account/safe'
 import { encodeWebAuthnSignature } from '@mamoru/account/live'
 import { backupOwnerChallenge } from '@mamoru/account/backup-owner'
-import { readGuardian, recoveryRequestCall, recoveryTypedData, signRecoveryRequest } from '@mamoru/account/guardian'
+import { readGuardian, RECOVERY_MODULE, recoveryRequestCall, recoveryTypedData, signRecoveryRequest } from '@mamoru/account/guardian'
 import { recoveryRequestMessage } from '@mamoru/account/guardian/recovery'
 import { browserWebAuthnParts, passkeyOwner, passkeyProofChallenge, passkeySafeSignature, SIGNER_FACTORY } from '@mamoru/account/passkey-owner'
 import { startForkProxy, type ForkProxy } from '../../../packages/scenarios/proxy/index.ts'
@@ -298,7 +298,7 @@ describe.skipIf(!RUN)('the approving signer on a Base fork (#613)', () => {
   const askRecovery = async (c: AccountContext) => {
     const g = await readGuardian(f.pc as never, c.address as Address, baseRegistry)
     if (g.kind !== 'safe') throw new Error('no Safe')
-    const rp = { chainId: 8453, safe: c.address as Address, newOwners: [P3], nonce: g.recoveryNonce, registry: baseRegistry }
+    const rp = { chainId: 8453, safe: c.address as Address, newOwners: [P3], nonce: g.recoveryNonce, module: RECOVERY_MODULE, registry: baseRegistry }
     await f.relayer.send(recoveryRequestCall({ ...rp, guardian: file.address, signature: await signRecoveryRequest(file, rp), guardians: g.guardians }))
   }
   const cancel = async (c: AccountContext, k: SoftwarePasskey) => {
@@ -408,7 +408,7 @@ describe.skipIf(!RUN)('the approving signer on a Base fork (#613)', () => {
       const issuedAt = new Date().toISOString()
       const message = recoveryRequestMessage({ domain: 'app.mamoru.lol', account: lost.address as Address, guardian: file.address, newOwner: P3, chainIds: [8453], waitSeconds: 7 * 86_400, nonce, issuedAt })
       const asked = await op.prepareGuardianRecovery(lost, { guardian: file.address, newPasskey: words(K3), proof: { message, signature: await file.signMessage({ message }) }, nonce, issuedAt, domain: 'app.mamoru.lol' })
-      const signature = await file.signTypedData(recoveryTypedData({ chainId: 8453, safe: lost.address as Address, newOwners: [P3], nonce: BigInt(asked.recoveryNonce), registry: baseRegistry }))
+      const signature = await file.signTypedData(recoveryTypedData({ chainId: 8453, safe: lost.address as Address, newOwners: [P3], nonce: BigInt(asked.recoveryNonce), module: RECOVERY_MODULE, registry: baseRegistry }))
       expect(await op.requestGuardianRecovery(lost, { prepareId: asked.prepareId, signature })).toMatchObject({ state: 'requested', newOwner: P3 })
       // K1 still approves while it waits: what it prepares now is not executed.
       const old = await op.prepareTransfer(lost, { to: SINK, amountUsdc: '1000000' })
@@ -454,7 +454,7 @@ describe.skipIf(!RUN)('the approving signer on a Base fork (#613)', () => {
       const message = recoveryRequestMessage({ domain: 'app.mamoru.lol', account: lost.address as Address, guardian: file.address, newOwner: P3, chainIds: [8453], waitSeconds: 7 * 86_400, nonce, issuedAt })
       const who = { accountKey: lost.accountKey, safe: lost.address as Address }
       const asked = await recovery.prepare(who, { guardian: file.address, newPasskey: words(K3), proof: { message, signature: await file.signMessage({ message }) }, nonce, issuedAt, domain: 'app.mamoru.lol' })
-      const signature = await file.signTypedData(recoveryTypedData({ chainId: 8453, safe: lost.address as Address, newOwners: [P3], nonce: BigInt(asked.recoveryNonce), registry: baseRegistry }))
+      const signature = await file.signTypedData(recoveryTypedData({ chainId: 8453, safe: lost.address as Address, newOwners: [P3], nonce: BigInt(asked.recoveryNonce), module: RECOVERY_MODULE, registry: baseRegistry }))
       const { record } = await recovery.request(who, { prepareId: asked.prepareId, signature }, () => {})
       await f.pc.request({ method: 'evm_increaseTime', params: [toHex(8n * 86_400n)] } as never)
       await f.pc.request({ method: 'evm_mine', params: [] } as never)

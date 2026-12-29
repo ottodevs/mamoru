@@ -32,7 +32,13 @@ const T0 = Date.parse('2026-12-29T10:00:00Z')
 
 type Held = { guardians: Address[]; threshold: bigint; nonce: bigint; request: { newOwners: Address[]; executeAfter: bigint } | null }
 
-function world(o: { on?: Address[]; held?: Partial<Record<Address, Partial<Held>>>; registry?: Registry; codeOf?: (a: Address) => Hex | undefined } = {}) {
+/**
+ * `unread`: the modules that do not answer. `send`: what becomes of a transaction (default: mined). `landing`: what the chain
+ * does while it is on its way.
+ */
+type World = { on?: Address[]; held?: Partial<Record<Address, Partial<Held>>>; registry?: Registry; codeOf?: (a: Address) => Hex | undefined; unread?: Address[]; send?: 'refused' | 'lost' | 'reverted'; landing?: () => void }
+
+function world(o: World = {}) {
   const registry = o.registry ?? later
   const empty = (): Held => ({ guardians: [], threshold: 0n, nonce: 0n, request: null })
   const chain = { owners: [SIGNER, getAddress(`0x${'0b'.repeat(20)}`) as Address], nonce: 3n, modules: [...(o.on ?? [RECOVERY_MODULE]), SAFE7579], held: new Map<Address, Held>([RECOVERY_MODULE, LONG].map((m) => [m, { ...empty(), ...o.held?.[m] }])) }
@@ -47,6 +53,7 @@ function world(o: { on?: Address[]; held?: Partial<Record<Address, Partial<Held>
     readContract: async ({ address: a, functionName, args }: { address: Address; functionName: string; args?: readonly unknown[] }) => {
       asked.push(functionName)
       const held = chain.held.get(getAddress(a) as Address)
+      if (held && o.unread?.includes(getAddress(a) as Address)) throw new Error('HTTP 503')
       switch (functionName) {
         case 'getOwners': return chain.owners
         case 'getThreshold': return 1n
@@ -79,8 +86,14 @@ function world(o: { on?: Address[]; held?: Partial<Record<Address, Partial<Held>
     else throw new Error(functionName)
   }
   const sent: Address[] = []
-  const send = async (tx: { to: Address; data: Hex }) => {
+  const send = async (tx: { to: Address; data: Hex }, onSigned?: (hash: Hex, nonce: number) => void) => {
+    if (o.send === 'refused') throw new Error('no gas for it')
     sent.push(getAddress(tx.to) as Address)
+    const hash = `0x${'ab'.repeat(32)}` as Hex
+    onSigned?.(hash, 7)
+    o.landing?.()
+    if (o.send === 'lost') throw new Error('no receipt')
+    if (o.send === 'reverted') return { hash, receipt: { status: 'reverted', logs: [] } as unknown as TransactionReceipt }
     if (isAddressEqual(tx.to, SAFE)) {
       const exec = decodeFunctionData({ abi: safeAbi, data: tx.data })
       const [to, , data, operation] = exec.args as unknown as readonly [Address, bigint, Hex, number]
@@ -95,13 +108,13 @@ function world(o: { on?: Address[]; held?: Partial<Record<Address, Partial<Held>
       }
       chain.nonce += 1n
     }
-    return { hash: `0x${'ab'.repeat(32)}` as Hex, receipt: { status: 'success', logs: [] } as unknown as TransactionReceipt }
+    return { hash, receipt: { status: 'success', logs: [] } as unknown as TransactionReceipt }
   }
   const deps = { chainId: 8453, registry, client, relayer: () => getAddress(`0x${'ee'.repeat(20)}`) as Address, now: () => T0, send, witnesses: () => 'none' as const }
   const recovery = new GuardianRecoveryRelay(deps)
   // The passkey factory's code-hash check needs its code (the fork tests run it); stubbed here.
   ;(recovery as unknown as { factoryReady: () => Promise<boolean> }).factoryReady = async () => true
-  return { chain, asked, codes, sent, guardian: new GuardianRelay(deps), recovery }
+  return { chain, asked, codes, sent, guardian: new GuardianRelay(deps), recovery, set: (n: World) => Object.assign(o, n) }
 }
 
 const account = { accountKey: 'k', safe: SAFE, webauthn: webAuthnSigner(live.x, live.y, baseRegistry) }
@@ -156,10 +169,11 @@ describe('a Safe with modules Mamoru did not turn on (#615)', () => {
   })
 
   test('the 14-day module turned on outside Mamoru, with a request: the status shows it, alone or beside the 7-day one', async () => {
-    const request = { newOwners: [owner.address.toLowerCase()], newThreshold: '1', approvals: '1', executeAfter: waiting.request.executeAfter.toString() }
+    const request = { module: LONG.toLowerCase(), newOwners: [owner.address.toLowerCase()], newThreshold: '1', approvals: '1', executeAfter: waiting.request.executeAfter.toString() }
     expect(await world({ registry: baseRegistry, on: [LONG], held: { [LONG]: waiting } }).guardian.status(account)).toMatchObject({ module: LONG.toLowerCase(), waitSeconds: 14 * DAY, request })
     const both = await world({ registry: baseRegistry, on: [RECOVERY_MODULE, LONG], held: { [RECOVERY_MODULE]: holding, [LONG]: waiting } }).guardian.status(account)
-    expect(both).toMatchObject({ module: LONG.toLowerCase(), request, moduleProblem: { code: 'UNKNOWN_MODULE', modules: [] } })
+    // The account's own is the first of the two: the request says which one it waits on.
+    expect(both).toMatchObject({ module: RECOVERY_MODULE.toLowerCase(), request, moduleProblem: { code: 'UNKNOWN_MODULE', modules: [] } })
   })
 })
 
@@ -180,7 +194,18 @@ describe('moving from the 7-day module to the 14-day one', () => {
     expect(await code(world({ registry: baseRegistry, held: { [RECOVERY_MODULE]: holding } }).guardian.prepareSetup(account, await setUpBody()))).toBe('GUARDIAN_PRESENT')
   })
 
-  test('not while a recovery waits, nor onto a module that already holds something for this Safe', async () => {
+  test('never to a shorter wait: an account on the 14-day module keeps it, and what is added goes there', async () => {
+    const other = getAddress(`0x${'0c'.repeat(20)}`) as Address
+    expect(await code(world({ registry: baseRegistry, on: [LONG], held: { [LONG]: holding } }).guardian.prepareSetup(account, await setUpBody()))).toBe('GUARDIAN_PRESENT')
+    const w = world({ registry: baseRegistry, on: [LONG] })
+    expect(await w.guardian.prepareSetup(account, await setUpBody())).toMatchObject({ module: LONG, enables: false, waitSeconds: 14 * DAY })
+    expect(await code(world({ registry: baseRegistry, on: [LONG], held: { [LONG]: { guardians: [other], threshold: 2n } } }).guardian.prepareSetup(account, await setUpBody()))).toBe('GUARDIAN_BLOCKED')
+  })
+
+  test('not while a recovery waits, on whichever module, nor onto a module that already holds something for this Safe', async () => {
+    expect(await code(world({ held: { [RECOVERY_MODULE]: holding, [LONG]: { ...waiting, guardians: [], threshold: 0n } } }).guardian.prepareSetup(account, await setUpBody()))).toBe('GUARDIAN_BLOCKED')
+    expect(await code(world({ on: [], held: { [RECOVERY_MODULE]: waiting } }).guardian.prepareSetup(account, await setUpBody()))).toBe('GUARDIAN_BLOCKED')
+    expect(await code(world({ on: [], held: { [LONG]: { threshold: 1n } } }).guardian.prepareSetup(account, await setUpBody()))).toBe('GUARDIAN_BLOCKED')
     expect(await code(world({ held: { [RECOVERY_MODULE]: waiting } }).guardian.prepareSetup(account, await setUpBody()))).toBe('GUARDIAN_BLOCKED')
     expect(await code(world({ held: { [RECOVERY_MODULE]: holding, [LONG]: { guardians: [getAddress(`0x${'0c'.repeat(20)}`) as Address], threshold: 1n } } }).guardian.prepareSetup(account, await setUpBody()))).toBe('GUARDIAN_BLOCKED')
   })
@@ -189,7 +214,7 @@ describe('moving from the 7-day module to the 14-day one', () => {
 describe('a recovery on the 14-day module', () => {
   test('cancel and removal are sent to the module that is on', async () => {
     const w = world({ on: [LONG], held: { [LONG]: waiting } })
-    const c = await w.guardian.prepareCancel(account)
+    const c = await w.guardian.prepareCancel(account, { module: LONG })
     expect([c.module, c.tx.to]).toEqual([LONG, LONG])
     expect((await w.guardian.submit(account, 'cancel', approve(live, c))).status).toMatchObject({ request: null })
     const r = await w.guardian.prepareRemove(account, { guardian: file.address })
@@ -199,11 +224,38 @@ describe('a recovery on the 14-day module', () => {
 
   test('with both modules on, a request on either one can be cancelled; no recovery starts there', async () => {
     const w = world({ on: [RECOVERY_MODULE, LONG], held: { [RECOVERY_MODULE]: holding, [LONG]: waiting } })
-    const c = await w.guardian.prepareCancel(account)
+    const c = await w.guardian.prepareCancel(account, { module: LONG })
     expect(c.module).toBe(LONG)
     expect((await w.guardian.submit(account, 'cancel', approve(live, c))).state).toBe('done')
     expect(w.chain.held.get(LONG)!.request).toBeNull()
     expect(await code(w.recovery.prepare({ accountKey: 'k', safe: SAFE }, await recoverBody(7 * DAY)))).toBe('RECOVERY_NOT_GUARDIAN')
+  })
+
+  test('two that wait: each is cancelled by its module, and the answer to the first still shows the second', async () => {
+    const w = world({ on: [RECOVERY_MODULE, LONG], held: { [RECOVERY_MODULE]: waiting, [LONG]: waiting } })
+    const s = await w.guardian.status(account)
+    expect((s as { requests?: { module: string }[] }).requests?.map((q) => q.module)).toEqual([RECOVERY_MODULE.toLowerCase(), LONG.toLowerCase()])
+    const c = await w.guardian.prepareCancel(account, { module: LONG.toLowerCase() })
+    expect([c.module, c.tx.to]).toEqual([LONG, LONG])
+    const done = await w.guardian.submit(account, 'cancel', approve(live, c))
+    expect(done.status).toMatchObject({ request: { module: RECOVERY_MODULE.toLowerCase() } })
+    expect(done.status).not.toHaveProperty('requests')
+    expect(await code(w.guardian.prepareCancel(account, { module: LONG }))).toBe('NO_RECOVERY_PENDING')
+    // An app from before says no module: the one it knew.
+    const old = await w.guardian.prepareCancel(account)
+    expect(old.module).toBe(RECOVERY_MODULE)
+    expect((await w.guardian.submit(account, 'cancel', approve(live, old))).status).toMatchObject({ request: null })
+    expect(await code(w.guardian.prepareCancel(account, { module: SAFE7579 }))).toBe('BAD_REQUEST')
+  })
+
+  test('a cancel is not held up by the other module, on or off, that does not answer', async () => {
+    const w = world({ on: [LONG], held: { [LONG]: waiting }, unread: [RECOVERY_MODULE] })
+    const c = await w.guardian.prepareCancel(account, { module: LONG })
+    expect(await w.guardian.submit(account, 'cancel', approve(live, c))).toMatchObject({ state: 'done', status: { state: 'not-read' } })
+    // Off, a request still waits there and is still cancelled there.
+    const off = world({ on: [LONG], held: { [LONG]: holding, [RECOVERY_MODULE]: waiting } })
+    const c7 = await off.guardian.prepareCancel(account, { module: RECOVERY_MODULE })
+    expect((await off.guardian.submit(account, 'cancel', approve(live, c7))).status).toMatchObject({ request: null, module: LONG.toLowerCase() })
   })
 
   test('the text the file signs says the wait of the account: another one is refused, and so is one no module has', async () => {
@@ -240,5 +292,75 @@ describe('a recovery on the 14-day module', () => {
     expect((await at(w).advance({ ...rec, module: LONG } as RecoveryRecord)).kind).toBe('wait')
     const old = world({ held: { [RECOVERY_MODULE]: waiting } })
     expect((await at(old).advance(rec)).kind).toBe('wait')
+  })
+})
+
+describe('what the owner is told of a send (#615)', () => {
+  const hash = `0x${'ab'.repeat(32)}` as Hex
+  const refused = (p: Promise<unknown>) => p.then(() => ({ code: 'ok', status: 200, message: '', txHash: undefined }), (e: unknown) => (e instanceof BackupOwnerRefusal ? { code: e.code, status: e.status, message: e.message, txHash: e.txHash } : Promise.reject(e)))
+
+  test('sent, and then the Safe could not be read or does not show it: not known, with the hash, never "nothing changed"', async () => {
+    for (const action of ['setup', 'cancel', 'remove'] as const) {
+      const held = action === 'setup' ? {} : { [LONG]: action === 'cancel' ? waiting : holding }
+      const prepare = async (w: ReturnType<typeof world>) => (action === 'setup' ? w.guardian.prepareSetup(account, await setUpBody()) : action === 'cancel' ? w.guardian.prepareCancel(account, { module: LONG }) : w.guardian.prepareRemove(account, { guardian: file.address }))
+      const on = action === 'setup' ? [] : [LONG]
+      // Mined or not, the read after it fails.
+      for (const send of [undefined, 'lost'] as const) {
+        const w: ReturnType<typeof world> = world({ on, held, send, landing: () => w.set({ unread: [LONG] }) })
+        const e = await refused(w.guardian.submit(account, action, approve(live, await prepare(w))))
+        expect(e).toMatchObject({ status: 503, code: 'GUARDIAN_UNKNOWN', txHash: hash })
+        expect(e.message).toContain(hash)
+        expect(e.message).not.toContain('nothing changed')
+      }
+      // Read, and it is not there yet: it may still land.
+      const late = world({ on, held, send: 'lost' })
+      expect(await refused(late.guardian.submit(account, action, approve(live, await prepare(late))))).toMatchObject({ status: 503, code: 'GUARDIAN_UNKNOWN', txHash: hash })
+      // Never signed, or its own receipt says that it did nothing: nothing changed.
+      for (const send of ['refused', 'reverted'] as const) {
+        const w = world({ on, held, send })
+        expect(await refused(w.guardian.submit(account, action, approve(live, await prepare(w))))).toMatchObject({ status: 502, code: 'GUARDIAN_SEND_FAILED' })
+      }
+    }
+  })
+
+  test('between the approval and the send: a request that started, a module turned on or a guardian added ends it, and nothing is sent', async () => {
+    const stopped = async (o: World, change: (w: ReturnType<typeof world>) => void) => {
+      const w = world(o)
+      const p = await w.guardian.prepareSetup(account, await setUpBody())
+      change(w)
+      const c = await code(w.guardian.submit(account, 'setup', approve(live, p)))
+      expect(w.sent).toEqual([])
+      return c
+    }
+    const stranger = getAddress(`0x${'d0'.repeat(20)}`) as Address
+    // On the module it uses, or on the other one, which is off.
+    for (const m of [LONG, RECOVERY_MODULE]) expect(await stopped({ on: [] }, (w) => (w.chain.held.get(m)!.request = waiting.request))).toBe('RECOVERY_PENDING')
+    expect(await stopped({ on: [] }, (w) => w.chain.modules.unshift(RECOVERY_MODULE))).toBe('GUARDIAN_STALE')
+    expect(await stopped({ on: [] }, (w) => w.chain.modules.unshift(stranger))).toBe('GUARDIAN_STALE')
+    expect(await stopped({ on: [] }, (w) => Object.assign(w.chain.held.get(LONG)!, { guardians: [stranger], threshold: 1n }))).toBe('GUARDIAN_STALE')
+    expect(await stopped({ on: [RECOVERY_MODULE] }, (w) => Object.assign(w.chain.held.get(RECOVERY_MODULE)!, { guardians: [stranger], threshold: 1n }))).toBe('GUARDIAN_STALE')
+    expect(await stopped({ on: [] }, (w) => w.set({ unread: [RECOVERY_MODULE] }))).toBe('GUARDIAN_READ_UNAVAILABLE')
+  })
+
+  test('a removal ends the same way, and so does one whose module is not the one that is on any more', async () => {
+    const w = world({ on: [LONG], held: { [LONG]: holding, [RECOVERY_MODULE]: holding } })
+    const p = await w.guardian.prepareRemove(account, { guardian: file.address })
+    w.chain.held.get(RECOVERY_MODULE)!.request = waiting.request
+    expect(await code(w.guardian.submit(account, 'remove', approve(live, p)))).toBe('RECOVERY_PENDING')
+    w.chain.held.get(RECOVERY_MODULE)!.request = null
+    const q = await w.guardian.prepareRemove(account, { guardian: file.address })
+    w.chain.modules = [RECOVERY_MODULE, SAFE7579]
+    expect(await code(w.guardian.submit(account, 'remove', approve(live, q)))).toBe('GUARDIAN_STALE')
+    expect(w.sent).toEqual([])
+  })
+})
+
+describe('asking again for a recovery that is in doubt (#615)', () => {
+  test('it is the same one only on the same module: its signature is good on no other', async () => {
+    const w = world({ on: [LONG], held: { [LONG]: holding } })
+    const same = { recoveryNonce: '0', guardian: file.address, owner: owner.address, module: LONG }
+    const ask = async (retry: Parameters<typeof w.recovery.prepare>[2]) => code(w.recovery.prepare({ accountKey: 'k', safe: SAFE }, await recoverBody(14 * DAY), retry))
+    expect(await ask(same)).toBe('ok')
+    for (const over of [{ module: RECOVERY_MODULE }, { recoveryNonce: '1' }, { guardian: owner.address }, { owner: file.address }]) expect(await ask({ ...same, ...over })).toBe('RECOVERY_PENDING')
   })
 })

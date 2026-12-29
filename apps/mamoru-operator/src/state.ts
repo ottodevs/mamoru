@@ -220,6 +220,8 @@ export type AccountState = {
    * ended (recovery-watch.ts). Read by the Worker (GET /recoveries) for the ops alert and the owner's banner.
    */
   recoveryWatch?: WatchedRecovery[]
+  /** otto/mamoru#615: what the watch reported of the modules this Safe has on (recovery-watch.ts moduleProblem); kept so it is said once. */
+  moduleProblem?: string
   accountKey: string
   ctx: AccountContext
   /**

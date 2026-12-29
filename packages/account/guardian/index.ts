@@ -60,8 +60,8 @@ export const socialRecoveryModuleAbi = parseAbi([
 
 // The module's address and the chains it was read on live in ./module.ts, a leaf module: the account's setup derivation
 // (recovery/) needs them, and importing this file from there would close an import cycle through backup-owner and live.
-export { longestWaitSeconds, readRecoveryWait, RECOVERY_MODULE, RECOVERY_WAIT_OFFSET, recoveryModule, recoveryModulePin, recoveryModules, recoveryWaits, setUpWaitSeconds, waitText } from './module.ts'
-import { RECOVERY_MODULE, recoveryModule, recoveryModulePin, recoveryModules } from './module.ts'
+export { longerModule, longestWaitSeconds, readRecoveryWait, RECOVERY_MODULE, RECOVERY_WAIT_OFFSET, recoveryModule, recoveryModulePin, recoveryModules, recoveryWaits, setUpWaitSeconds, waitText } from './module.ts'
+import { longerModule, RECOVERY_MODULE, recoveryModule, recoveryModulePin, recoveryModules } from './module.ts'
 
 export class GuardianError extends Error {
   constructor(
@@ -137,40 +137,78 @@ export function isGuardianChangeOnly(tx: SafeTx, safe: Address, change: Guardian
   }
 }
 
+/** What one recovery module holds for a Safe, on or off: a guardian it keeps while it is off is one again once it is on. */
+export type ModuleHolds = { module: Address; on: boolean; guardians: readonly Address[]; threshold: bigint; /** A recovery waits on it. */ waits: boolean }
+
+/** The guardians a Safe has now: the ones of the modules it has on. */
+export const guardiansOn = (holds: readonly ModuleHolds[]): Address[] => holds.flatMap((h) => (h.on ? h.guardians : []))
+
 /**
- * What a person asked a set-up for: the guardians they named (`want`), and the ones the Safe has now on the modules it has on
- * (`has`), read by whoever checks and never taken from who built the transaction. Absent: not read.
+ * What a person asked a set-up for: the guardians they named (`want`), and what every recovery module of the network holds for
+ * the Safe (`holds`), read by whoever checks and never taken from who built the transaction. Absent: not read (a browser).
  */
-export type GuardiansAsked = { want: readonly Address[]; has?: readonly Address[] }
+export type GuardiansAsked = { want: readonly Address[]; holds?: readonly ModuleHolds[] }
 
 /**
  * Whether `change` is one a person agreed to. It adds the guardians they asked for and nobody else, whatever is said of the ones
  * the account has: a guardian can take the account. The one exception carries its own proof: with `from`, those the same
- * transaction revokes on the module it leaves, where one that is not there reverts all of it. `has` only narrows: one asked for
- * that is not added is there already, and a move takes along exactly the ones there are. It goes on a recovery module this
- * chain's registry knows, the one for new set-ups unless the Safe has its module on already. Null, or what is wrong with it.
+ * transaction revokes on the module it leaves, where one that is not there reverts all of it, and it leaves it only for a longer
+ * wait. It goes on a recovery module this chain's registry knows, the one for new set-ups unless the Safe has its module on
+ * already. `holds` only narrows (`changeOnHeld`). Null, or what is wrong with it.
  */
 export function guardianChangeProblem(change: GuardianChange, asked: GuardiansAsked, registry: Registry = baseRegistry): string | null {
   const among = (a: Address, list: readonly Address[]) => list.some((x) => isAddressEqual(x, a))
   if (!recoveryModulePin(change.module, registry)) return 'the module is not a recovery module of this network'
   if (change.enable && !isAddressEqual(change.module, recoveryModule(registry))) return 'the module is not the one new set-ups use'
   if (change.from && !recoveryModulePin(change.from.module, registry)) return 'the module it leaves is not a recovery module of this network'
+  if (change.from && !longerModule(change.from.module, registry)) return 'it leaves a module for one that does not wait longer'
   const carried = change.from?.guardians ?? []
   if (change.add.some((g) => !among(g, asked.want) && !among(g, carried))) return 'it adds a guardian nobody asked for'
-  if (asked.want.some((g) => !among(g, change.add) && !among(g, asked.has ?? []))) return 'it leaves out a guardian that was asked for'
-  if (change.from && asked.has && carried.some((g) => !among(g, asked.has!))) return 'it takes along a guardian the account does not have'
-  if (change.from && asked.has?.some((g) => !among(g, carried))) return 'it loses a guardian the account has'
+  if (asked.want.some((g) => !among(g, change.add) && !among(g, guardiansOn(asked.holds ?? [])))) return 'it leaves out a guardian that was asked for'
+  return asked.holds ? changeOnHeld(change, asked.holds) : null
+}
+
+/**
+ * `change` against what the modules hold: it adds to a module that is on, or turns on one that holds nothing (what it kept while
+ * off would count again), with no other left on beside it; a move takes along exactly the guardians there are; and it changes
+ * nothing under a recovery that waits, on any of them.
+ */
+function changeOnHeld(change: GuardianChange, holds: readonly ModuleHolds[]): string | null {
+  const same = (a: readonly Address[], b: readonly Address[]) => a.length === b.length && a.every((x) => b.some((y) => isAddressEqual(x, y)))
+  const target = holds.find((h) => isAddressEqual(h.module, change.module))
+  const from = change.from && holds.find((h) => isAddressEqual(h.module, change.from!.module))
+  if (!target || (change.from && !from)) return 'what the module holds was not read'
+  if (holds.some((h) => h.waits)) return 'a recovery waits on the account'
+  if (target.on === change.enable) return change.enable ? 'the module it turns on is on already' : 'the module it adds to is not on'
+  if (change.enable ? target.guardians.length || target.threshold !== 0n : target.threshold !== (target.guardians.length ? 1n : 0n)) return 'the module holds guardians or a threshold nobody asked for'
+  if (from ? !from.on : holds.some((h) => h.on && h !== target)) return from ? 'the module it leaves is not on' : 'the account has another recovery module on'
+  if (from && from.threshold !== (from.guardians.length ? 1n : 0n)) return 'the module it leaves has another threshold'
+  if (from && !same(from.guardians, change.from!.guardians)) return 'it does not take along exactly the guardians the account has'
   return null
 }
 
-/** The recovery module a prepared transaction names, as it travels: one of this chain's registry, or null. Absent: an operator from before otto/mamoru#615, which knew one. */
+/**
+ * The recovery module a prepared transaction or a request names, as it travels: one of this chain's registry, or null. Absent: an
+ * operator, a Worker or a page from before otto/mamoru#615, which knew one.
+ */
 export function preparedModule(module: unknown, registry: Registry = baseRegistry): Address | null {
   if (module === undefined) return RECOVERY_MODULE
   return typeof module === 'string' && isAddress(module, { strict: false }) ? (recoveryModulePin(module as Address, registry)?.address ?? null) : null
 }
 
 /** A prepared setup as it travels (the operator's GuardianToSign), as far as its guardians go. */
-export type PreparedGuardians = { guardian?: unknown; guardians?: unknown; enables?: unknown; module?: unknown; from?: unknown }
+export type PreparedGuardians = { guardian?: unknown; guardians?: unknown; enables?: unknown; module?: unknown; waitSeconds?: unknown; from?: unknown }
+
+/**
+ * Why the wait said beside a prepared transaction or request is not the one its module fixes, or null: whoever signs is shown
+ * that wait. Both absent: an operator from before otto/mamoru#615, which said neither.
+ */
+export function preparedWaitMismatch(p: { module?: unknown; waitSeconds?: unknown }, registry: Registry = baseRegistry): string | null {
+  const module = preparedModule(p.module, registry)
+  if (!module) return 'the module is not a recovery module of this network'
+  if (p.module === undefined && p.waitSeconds === undefined) return null
+  return p.waitSeconds === recoveryModulePin(module, registry)!.waitSeconds ? null : 'the wait is not the one its module has'
+}
 
 /**
  * The change a prepared setup makes: the one it says it is, once `tx` is rebuilt from it to the last byte. So its `add` is every
@@ -200,11 +238,11 @@ export function preparedGuardianChange(tx: SafeTx, safe: Address, p: PreparedGua
 
 /**
  * What the Worker and the browser check of a prepared setup before a passkey signs it: `tx` is exactly the change it says it
- * is, and that change is what was asked for (`guardianChangeProblem`). Null, or why not.
+ * is, that change is what was asked for (`guardianChangeProblem`), and the wait it says is its module's. Null, or why not.
  */
 export function guardianSetupMismatch(tx: SafeTx, safe: Address, p: PreparedGuardians, asked: GuardiansAsked, registry: Registry = baseRegistry): string | null {
   const change = preparedGuardianChange(tx, safe, p, registry)
-  return typeof change === 'string' ? change : guardianChangeProblem(change, asked, registry)
+  return typeof change === 'string' ? change : (guardianChangeProblem(change, asked, registry) ?? preparedWaitMismatch(p, registry))
 }
 
 /**
@@ -232,13 +270,18 @@ export function guardianSetupTx(safe: Address, guardian: Address, nonce: bigint,
 
 export type RecoveryRequest = { approvals: bigint; newThreshold: bigint; executeAfter: bigint; newOwners: Address[] }
 
+/** A request that waits, and the module it waits on: its cancel is a call to that one. */
+export type ModuleRequest = RecoveryRequest & { module: Address }
+
 /**
  * The Safe (backup-owner `readSafe`) plus what its recovery module holds for it. `module`: the one that was read, which is the
  * one the Safe has on (`moduleEnabled`), or, with none on, the one a set-up would turn on. `recoveryModulesOn`: every
- * deployment of the registry the Safe has on; more than one is nothing Mamoru did.
+ * deployment of the registry the Safe has on (`isModuleEnabled`, however long its list of modules is); more than one is nothing
+ * Mamoru did. `request`: the one on `module`. `requests`: every one that waits, on any module of the registry, on or off (one
+ * that is off can be turned on again); the first is the one a person is shown: on a module that is on, and the next to end.
  */
 export type GuardianRead =
-  | (Extract<SafeRead, { kind: 'safe' }> & { module: Address; recoveryModulesOn: Address[]; moduleEnabled: boolean; guardians: Address[]; guardianThreshold: bigint; recoveryNonce: bigint; request: RecoveryRequest | null })
+  | (Extract<SafeRead, { kind: 'safe' }> & { module: Address; recoveryModulesOn: Address[]; moduleEnabled: boolean; guardians: Address[]; guardianThreshold: bigint; recoveryNonce: bigint; request: RecoveryRequest | null; requests: ModuleRequest[] })
   | { kind: 'none' }
   | { kind: 'unread'; error: string }
 
@@ -253,29 +296,45 @@ export type GuardianClient = {
  * is none. Any module acts for the Safe without its owners, so one of these can hold a recovery (or worse) that no read
  * of ours shows: a status must say so, never "no recovery". `modules`: the ones not known, as far as the first page lists them.
  */
-export function unknownModules(r: Extract<GuardianRead, { kind: 'safe' }>, registry: Registry = baseRegistry): { modules: Address[] } | null {
+export function unknownModules(r: Pick<Extract<GuardianRead, { kind: 'safe' }>, 'modules' | 'moreModules' | 'recoveryModulesOn'>, registry: Registry = baseRegistry): { modules: Address[] } | null {
   const known = [address('Safe7579', registry), ...recoveryModules(registry).map((m) => m.address)]
   const modules = r.modules.filter((m) => !known.some((k) => isAddressEqual(k, m)))
   return modules.length || r.moreModules || r.recoveryModulesOn.length > 1 ? { modules } : null
 }
 
-/** Never throws: a failed read is `unread`. `at`: this module, whichever the Safe has on. */
+/**
+ * Never throws: a failed read is `unread`. `at`: this module and no other, whichever the Safe has on (`requests` is then its own).
+ * Without it, a module whose request could not be read makes the whole of it `unread`, unless another one was seen waiting:
+ * never "no recovery" for one nobody asked about, and never hidden, one that was seen.
+ */
 export async function readGuardian(client: GuardianClient, safe: Address, registry: Registry = baseRegistry, at?: Address): Promise<GuardianRead> {
   const s = await readSafe(client as OwnerClient, safe)
   if (s.kind !== 'safe') return s
   try {
-    const recoveryModulesOn = recoveryModules(registry).map((m) => m.address).filter((a) => s.modules.some((m) => isAddressEqual(m, a)))
+    const all = recoveryModules(registry).map((m) => m.address)
+    const isOn = await Promise.all(all.map((m) => client.readContract({ address: safe, abi: safeAbi, functionName: 'isModuleEnabled', args: [m] }) as Promise<boolean>))
+    const recoveryModulesOn = all.filter((_, i) => isOn[i])
     const module = at ? getAddress(at) : (recoveryModulesOn[0] ?? recoveryModule(registry))
-    const m = (functionName: string, args: readonly unknown[]) => client.readContract({ address: module, abi: socialRecoveryModuleAbi, functionName, args })
-    const [moduleEnabled, guardians, guardianThreshold, recoveryNonce, req] = await Promise.all([
-      client.readContract({ address: safe, abi: safeAbi, functionName: 'isModuleEnabled', args: [module] }) as Promise<boolean>,
-      m('getGuardians', [safe]) as Promise<readonly Address[]>,
-      m('threshold', [safe]) as Promise<bigint>,
-      m('nonce', [safe]) as Promise<bigint>,
-      m('getRecoveryRequest', [safe]) as Promise<{ guardiansApprovalCount: bigint; newThreshold: bigint; executeAfter: bigint; newOwners: readonly Address[] }>,
+    const ask = (address: Address, functionName: string) => client.readContract({ address, abi: socialRecoveryModuleAbi, functionName, args: [safe] })
+    const requestOn = async (m: Address): Promise<ModuleRequest | null> => {
+      const req = (await ask(m, 'getRecoveryRequest')) as { guardiansApprovalCount: bigint; newThreshold: bigint; executeAfter: bigint; newOwners: readonly Address[] }
+      return req.executeAfter > 0n ? { module: m, approvals: req.guardiansApprovalCount, newThreshold: req.newThreshold, executeAfter: BigInt(req.executeAfter), newOwners: req.newOwners.map((o) => getAddress(o)) } : null
+    }
+    const others = at ? [] : all.filter((m) => !isAddressEqual(m, module))
+    const [guardians, guardianThreshold, recoveryNonce, own, ...rest] = await Promise.all([
+      ask(module, 'getGuardians') as Promise<readonly Address[]>,
+      ask(module, 'threshold') as Promise<bigint>,
+      ask(module, 'nonce') as Promise<bigint>,
+      requestOn(module),
+      ...others.map((m) => requestOn(m).catch(() => 'unread' as const)),
     ])
-    const request = req.executeAfter > 0n ? { approvals: req.guardiansApprovalCount, newThreshold: req.newThreshold, executeAfter: BigInt(req.executeAfter), newOwners: req.newOwners.map((o) => getAddress(o)) } : null
-    return { ...s, module, recoveryModulesOn, moduleEnabled, guardians: guardians.map((g) => getAddress(g)), guardianThreshold, recoveryNonce, request }
+    const on = (m: Address) => recoveryModulesOn.some((x) => isAddressEqual(x, m))
+    const requests = [own, ...rest]
+      .filter((r): r is ModuleRequest => !!r && r !== 'unread')
+      .sort((a, b) => Number(on(b.module)) - Number(on(a.module)) || (a.executeAfter < b.executeAfter ? -1 : a.executeAfter > b.executeAfter ? 1 : 0))
+    if (!requests.length && rest.includes('unread')) return { kind: 'unread', error: 'whether a recovery waits was not read on every recovery module' }
+    const { module: _, ...request } = own ?? { module }
+    return { ...s, module, recoveryModulesOn, moduleEnabled: on(module), guardians: guardians.map((g) => getAddress(g)), guardianThreshold, recoveryNonce, request: own ? (request as RecoveryRequest) : null, requests }
   } catch (e) {
     return { kind: 'unread', error: e instanceof Error ? e.message.split('\n')[0]! : String(e) }
   }
@@ -327,8 +386,8 @@ export type GuardianPlanOptions = {
   /** otto/mamoru#615: guardians that may be on the Safe beside the ones asked for (the team's Safe, or the file beside it). */
   beside?: readonly Address[]
   /**
-   * otto/mamoru#615: what each Safe holds on the module new set-ups use (`readGuardian(..., at)`), for a Safe that has an
-   * earlier one on: it moves in the same transaction. Without it such a Safe keeps the module it has.
+   * otto/mamoru#615: what each Safe holds on the module new set-ups use (`readGuardian(..., at)`), for a Safe that has one with
+   * a shorter wait on (`longerModule`): it moves in the same transaction. Without it such a Safe keeps the module it has.
    */
   onSetUpModule?: readonly GuardianRead[]
 }
@@ -352,14 +411,14 @@ export function planGuardian(targets: readonly SafeTarget[], reads: readonly Gua
     const setUp = recoveryModule(registry)
     if (r.kind === 'none') return { kind: 'at-deploy', target, calls: guardianChangeCalls(target.safe, { module: setUp, enable: true, add: want }, { registry }) }
     if (want.some((g) => among(g, r.owners))) return blocked('GUARDIAN_IS_OWNER')
-    if (r.request) return blocked('RECOVERY_PENDING')
+    if (r.requests.length) return blocked('RECOVERY_PENDING')
     // A Safe module other than Safe7579 and one recovery module can act for the Safe outside the owners: not ours to vouch for.
     if (unknownModules(r, registry)) return blocked('UNKNOWN_MODULE')
     if (r.guardians.some((x) => !among(x, want) && !among(x, opts.beside ?? []))) return blocked('OTHER_GUARDIANS')
     // Guardians stored while the module is off, or a threshold that is not 1: a change we did not plan.
-    if (r.guardians.length && !(r.moduleEnabled && r.guardianThreshold === 1n)) return blocked('MODULE_STATE')
+    if (r.guardians.length ? !(r.moduleEnabled && r.guardianThreshold === 1n) : r.guardianThreshold !== 0n) return blocked('MODULE_STATE')
     const missing = want.filter((g) => !among(g, r.guardians))
-    const next = r.moduleEnabled && !isAddressEqual(r.module, setUp) ? opts.onSetUpModule?.[i] : undefined
+    const next = r.moduleEnabled && longerModule(r.module, registry) ? opts.onSetUpModule?.[i] : undefined
     if (!missing.length && !next) return { kind: 'present', target }
     if (!isAddressEqual(r.guard, zeroAddress)) return blocked('GUARD_SET')
     if (r.threshold !== 1n) return blocked('THRESHOLD_NOT_ONE')
@@ -368,7 +427,7 @@ export function planGuardian(targets: readonly SafeTarget[], reads: readonly Gua
     if (next) {
       if (next.kind !== 'safe' || !isAddressEqual(next.module, setUp)) return blocked('NOT_READ')
       // Whatever it already holds for this Safe would be live the moment it is turned on.
-      if (next.guardians.length || next.request) return blocked('MODULE_STATE')
+      if (next.guardians.length || next.guardianThreshold !== 0n || next.request) return blocked('MODULE_STATE')
       const at = r.modules.findIndex((m) => isAddressEqual(m, r.module))
       change = { module: setUp, enable: true, add: [...r.guardians, ...missing], from: { module: r.module, prev: at > 0 ? r.modules[at - 1]! : SENTINEL, guardians: [...r.guardians] } }
     }
@@ -379,13 +438,13 @@ export function planGuardian(targets: readonly SafeTarget[], reads: readonly Gua
 
 // ---- (c): the recovery request, signed by the guardian, sent by anyone -------------------------------------------------
 
-/** `module`: the recovery module the Safe has on. Absent: the one every account set up before otto/mamoru#615 has. */
-export type RecoveryParams = { chainId: number; safe: Address; newOwners: readonly Address[]; newThreshold?: bigint; nonce: bigint; module?: Address; registry?: Registry }
+/** `module`: the recovery module the Safe has on. Always said: a request signed for another one is good nowhere. */
+export type RecoveryParams = { chainId: number; safe: Address; newOwners: readonly Address[]; newThreshold?: bigint; nonce: bigint; module: Address; registry?: Registry }
 
 /** The EIP-712 data the guardian signs. Bound to the chain, the module, the Safe, the new owners and the module nonce. */
 export function recoveryTypedData(p: RecoveryParams) {
   return {
-    domain: { name: RECOVERY_MODULE_NAME, version: RECOVERY_MODULE_VERSION, chainId: p.chainId, verifyingContract: p.module ?? RECOVERY_MODULE },
+    domain: { name: RECOVERY_MODULE_NAME, version: RECOVERY_MODULE_VERSION, chainId: p.chainId, verifyingContract: getAddress(p.module) },
     types: {
       ExecuteRecovery: [
         { name: 'wallet', type: 'address' },
@@ -426,7 +485,7 @@ export function recoveryRequestCall(p: RecoveryParams & { guardian: Address; sig
   if (!p.guardians.some((g) => isAddressEqual(g, p.guardian))) throw new GuardianError('BAD_GUARDIAN', 'The signer is not a guardian of this account.')
   if (size(p.signature) === 0) throw new GuardianError('BAD_GUARDIAN', 'The request has no signature.')
   return {
-    to: p.module ?? RECOVERY_MODULE,
+    to: getAddress(p.module),
     data: encodeFunctionData({
       abi: socialRecoveryModuleAbi,
       functionName: 'multiConfirmRecovery',
@@ -442,7 +501,7 @@ export async function signRecoveryRequest(guardian: LocalAccount, p: RecoveryPar
 }
 
 /** After the wait, anyone (the operator) finalizes, on the module that holds the request. */
-export function finalizeRecoveryCall(safe: Address, module: Address = RECOVERY_MODULE): { to: Address; data: Hex } {
+export function finalizeRecoveryCall(safe: Address, module: Address): { to: Address; data: Hex } {
   return { to: getAddress(module), data: encodeFunctionData({ abi: socialRecoveryModuleAbi, functionName: 'finalizeRecovery', args: [getAddress(safe)] }) }
 }
 
@@ -533,7 +592,7 @@ const multicall3Abi = parseAbi(['struct Call3 { address target; bool allowFailur
  * or neither does: when the relayer finalizes, the recovery owner is never an owner at the end of any block. The hand-over has no refund
  * (safeTxGas = gasPrice = 0), so a failing inner call reverts execTransaction (GS013) and with it the finalize.
  */
-export function finalizeWithHandoverCall(safe: Address, handover: SafeTx, recoveryOwnerSignature: Hex, registry: Registry = baseRegistry, module: Address = RECOVERY_MODULE): { to: Address; data: Hex } {
+export function finalizeWithHandoverCall(safe: Address, module: Address, handover: SafeTx, recoveryOwnerSignature: Hex, registry: Registry = baseRegistry): { to: Address; data: Hex } {
   if (handover.refund !== undefined || handover.value !== 0n) throw new GuardianError('BAD_OWNERS', 'The hand-over must carry no value and no refund.')
   const fin = finalizeRecoveryCall(safe, module)
   return {
@@ -588,12 +647,12 @@ export function nextRecoveryStep(r: Extract<GuardianRead, { kind: 'safe' }>, han
 // ---- (d): the owner cancels ----------------------------------------------------------------------------------------------
 
 /** The owner Safe transaction that cancels the request waiting on `module` (msg.sender is the Safe). Any owner signs it. */
-export function cancelRecoveryTx(nonce: bigint, module: Address = RECOVERY_MODULE): SafeTx {
+export function cancelRecoveryTx(nonce: bigint, module: Address): SafeTx {
   return { to: getAddress(module), value: 0n, data: encodeFunctionData({ abi: socialRecoveryModuleAbi, functionName: 'cancelRecovery' }), operation: OPERATION_CALL, nonce }
 }
 
 /** The relay's allowlist for (d): exactly `cancelRecoveryTx`, a plain call with no value and no refund. */
-export function isCancelRecoveryOnly(tx: SafeTx, module: Address = RECOVERY_MODULE): boolean {
+export function isCancelRecoveryOnly(tx: SafeTx, module: Address): boolean {
   const want = cancelRecoveryTx(tx.nonce, module)
   return isAddressEqual(tx.to, want.to) && tx.value === 0n && tx.operation === OPERATION_CALL && tx.refund === undefined && tx.data.toLowerCase() === want.data.toLowerCase()
 }
@@ -605,13 +664,13 @@ export function isCancelRecoveryOnly(tx: SafeTx, module: Address = RECOVERY_MODU
  * threshold at the guardians left (0 when none is: the module then holds no way to recover). `prev` is the guardian before
  * it in the module's list (SENTINEL for the first). The module stays enabled: only the guardian goes.
  */
-export function revokeGuardianTx(prev: Address, guardian: Address, remaining: bigint, nonce: bigint, module: Address = RECOVERY_MODULE): SafeTx {
+export function revokeGuardianTx(prev: Address, guardian: Address, remaining: bigint, nonce: bigint, module: Address): SafeTx {
   const threshold = remaining > 0n ? 1n : 0n
   return { to: getAddress(module), value: 0n, data: encodeFunctionData({ abi: socialRecoveryModuleAbi, functionName: 'revokeGuardianWithThreshold', args: [getAddress(prev), getAddress(guardian), threshold] }), operation: OPERATION_CALL, nonce }
 }
 
 /** The relay's allowlist for the removal: exactly `revokeGuardianTx`, a plain call with no value and no refund. */
-export function isRevokeGuardianOnly(tx: SafeTx, prev: Address, guardian: Address, remaining: bigint, module: Address = RECOVERY_MODULE): boolean {
+export function isRevokeGuardianOnly(tx: SafeTx, prev: Address, guardian: Address, remaining: bigint, module: Address): boolean {
   const want = revokeGuardianTx(prev, guardian, remaining, tx.nonce, module)
   return isAddressEqual(tx.to, want.to) && tx.value === 0n && tx.operation === OPERATION_CALL && tx.refund === undefined && tx.data.toLowerCase() === want.data.toLowerCase()
 }
@@ -624,6 +683,9 @@ export function prevGuardianOf(guardians: readonly Address[], guardian: Address)
 }
 
 // ---- the read as plain JSON ----------------------------------------------------------------------------------------------
+
+/** `module`: the recovery module it waits on, which its cancel names. Absent: an operator from before otto/mamoru#615, which knew one. */
+export type RecoveryRequestJson = { newOwners: string[]; newThreshold: string; approvals: string; executeAfter: string; module?: string }
 
 /** What the app and the operator answer about one Safe's guardian: read from chain, never from a record. */
 export type GuardianStatusJson =
@@ -642,8 +704,13 @@ export type GuardianStatusJson =
       guardians: string[]
       guardianThreshold: string
       recoveryNonce: string
-      /** A recovery under way on this chain: its new owners and the unix second after which anyone can finalize it. */
-      request: { newOwners: string[]; newThreshold: string; approvals: string; executeAfter: string } | null
+      /**
+       * A recovery under way on this chain: its new owners and the unix second after which anyone can finalize it. With several,
+       * the first of `requests`. Null only when no recovery module of the registry holds one, on or off.
+       */
+      request: RecoveryRequestJson | null
+      /** otto/mamoru#615: all of them, when there is more than one (each on its own module, each cancelled on its own). */
+      requests?: RecoveryRequestJson[]
       /**
        * otto/mamoru#615: the Safe has a module on that Mamoru does not know, or two recovery modules (`unknownModules`). With it,
        * `request: null` says only that the modules Mamoru knows hold none. Absent: every module is known.
@@ -668,6 +735,7 @@ export function guardianStatusJson(chainId: number, safe: Address, r: GuardianRe
   if (r.kind === 'unread') return { state: 'not-read', ...at }
   const lower = (a: readonly Address[]) => a.map((x) => x.toLowerCase())
   const unknown = unknownModules(r, registry)
+  const requests = r.requests.map((q): RecoveryRequestJson => ({ newOwners: lower(q.newOwners), newThreshold: q.newThreshold.toString(), approvals: q.approvals.toString(), executeAfter: q.executeAfter.toString(), module: q.module.toLowerCase() }))
   return {
     state: 'deployed',
     ...at,
@@ -680,7 +748,8 @@ export function guardianStatusJson(chainId: number, safe: Address, r: GuardianRe
     guardians: lower(r.guardians),
     guardianThreshold: r.guardianThreshold.toString(),
     recoveryNonce: r.recoveryNonce.toString(),
-    request: r.request ? { newOwners: lower(r.request.newOwners), newThreshold: r.request.newThreshold.toString(), approvals: r.request.approvals.toString(), executeAfter: r.request.executeAfter.toString() } : null,
+    request: requests[0] ?? null,
+    ...(requests.length > 1 ? { requests } : {}),
     ...(unknown ? { moduleProblem: { code: 'UNKNOWN_MODULE' as const, modules: lower(unknown.modules) } } : {}),
     methods: guardianMethods(r),
   }

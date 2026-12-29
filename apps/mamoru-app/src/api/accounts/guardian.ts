@@ -2,7 +2,7 @@ import { Hono, type Context } from 'hono'
 import { getAddress, isAddress, isAddressEqual, zeroAddress, type Hex } from 'viem'
 import type { Address } from '@mamoru/domain'
 import { backupOwnerChallenge, BackupOwnerError, safeTxHashOf, SENTINEL, verifyBackupProof, type BackupProof } from '@mamoru/account/backup-owner'
-import { guardianSetupMismatch, isCancelRecoveryOnly, isGuardianSetupOnly, isRevokeGuardianOnly, preparedModule, prevGuardianOf, recoveryModules, type PreparedGuardians } from '@mamoru/account/guardian'
+import { guardianSetupMismatch, isCancelRecoveryOnly, isGuardianSetupOnly, isRevokeGuardianOnly, preparedModule, prevGuardianOf, recoveryModule, recoveryModules, type ModuleHolds, type PreparedGuardians } from '@mamoru/account/guardian'
 import { address, baseRegistry, monadRegistry } from '@mamoru/registry'
 import { v4RemoteGuardianHash, v4RemoteGuardianTx } from '@mamoru/account/guardian/remote'
 import type { RemoteSpec } from '@mamoru/domain'
@@ -71,10 +71,14 @@ async function fileOffered(db: Parameters<typeof accountFlagsFor>[0], row: { acc
 }
 
 /**
- * What the operator's prepare must be, rebuilt here. Null when it is exactly that; otherwise why not. `guardians`: the ones
- * the Safe has: of a removal, in the module's order; of a setup, as two providers say (absent: the change does not depend on them).
+ * What the account has, for the check of a prepare. `holds`, of a setup: what every recovery module holds for the Safe, as two
+ * providers say. `module`, of a cancel: the one of the request the owner was shown; of a removal, the one the Safe has on, and
+ * `guardians`, the ones on it, in its order.
  */
-export function preparedGuardianMismatch(row: Pick<AccountRow, 'address' | 'chain_id'>, action: 'setup' | 'cancel' | 'remove', guardian: Address | null, body: unknown, guardians?: readonly Address[]): string | null {
+export type SeenOnAccount = { holds?: readonly ModuleHolds[]; module?: Address; guardians?: readonly Address[] }
+
+/** What the operator's prepare must be, rebuilt here. Null when it is exactly that; otherwise why not. */
+export function preparedGuardianMismatch(row: Pick<AccountRow, 'address' | 'chain_id'>, action: 'setup' | 'cancel' | 'remove', guardian: Address | null, body: unknown, seen: SeenOnAccount): string | null {
   if (typeof body !== 'object' || body === null) return 'no body'
   const b = body as Prepared
   if (typeof b.safe !== 'string' || !isAddress(b.safe, { strict: false }) || !isAddressEqual(b.safe, row.address)) return 'another Safe'
@@ -85,16 +89,17 @@ export function preparedGuardianMismatch(row: Pick<AccountRow, 'address' | 'chai
   const tx = { to: getAddress(t.to), value: 0n, data: t.data as Hex, operation: t.operation as 0 | 1, nonce: BigInt(t.nonce) }
   const module = preparedModule(b.module, baseRegistry)
   if (!module) return 'not a recovery module'
+  if (action !== 'setup' && !(seen.module && isAddressEqual(module, seen.module))) return 'another recovery module'
   if (action === 'setup') {
     if (!guardian || typeof b.guardian !== 'string' || !isAddress(b.guardian, { strict: false }) || !isAddressEqual(b.guardian, guardian)) return 'another guardian'
-    const why = guardianSetupMismatch(tx, row.address, b, { want: [guardian], ...(guardians ? { has: guardians } : {}) }, baseRegistry)
+    const why = guardianSetupMismatch(tx, row.address, b, { want: [guardian], holds: seen.holds ?? [] }, baseRegistry)
     if (why) return why
   } else if (action === 'remove') {
     // otto/mamoru#594: exactly the revoke of this guardian, after the one before it in the list the status read.
     if (!guardian || typeof b.guardian !== 'string' || !isAddress(b.guardian, { strict: false }) || !isAddressEqual(b.guardian, guardian)) return 'another guardian'
-    const prev = guardians && prevGuardianOf(guardians, guardian)
+    const prev = seen.guardians && prevGuardianOf(seen.guardians, guardian)
     if (!prev) return 'not a guardian'
-    if (tx.operation !== 0 || !isRevokeGuardianOnly(tx, prev, guardian, BigInt(guardians.length - 1), module)) return 'not the removal alone'
+    if (tx.operation !== 0 || !isRevokeGuardianOnly(tx, prev, guardian, BigInt(seen.guardians!.length - 1), module)) return 'not the removal alone'
   } else if (!isCancelRecoveryOnly(tx, module)) return 'not the cancel alone'
   if (typeof b.safeTxHash !== 'string' || safeTxHashOf(row.address, row.chain_id, tx).toLowerCase() !== b.safeTxHash.toLowerCase()) return 'safeTxHash'
   return null
@@ -142,6 +147,17 @@ export function preparedRemoteGuardianMismatch(row: Pick<AccountRow, 'address' |
   if (!isGuardianSetupOnly(tx, remote, guardian as Address, reg)) return 'not the remote guardian setup alone'
   if (safeTxHashOf(remote, o.chainId, tx).toLowerCase() !== b.safeTxHash.toLowerCase()) return 'safeTxHash'
   return null
+}
+
+/** An answer to a send that says nothing of what became of it: a failure of the operator that is not one of its refusals, or a gateway's. */
+function uncertain(r: { status: number; text: string }): boolean {
+  if (r.status < 500) return false
+  if (r.status === 500) return true
+  try {
+    return typeof (JSON.parse(r.text) as { code?: unknown } | null)?.code !== 'string'
+  } catch {
+    return true
+  }
 }
 
 /** The owners the account was created with, or none when the stored list does not parse. */
@@ -257,8 +273,11 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     }
   }
 
-  /** A signed request of `/api/accounts/<key>/<what>` at the operator of the row's chain. */
-  const operatorCall = async (c: Context<AppEnv>, row: AccountRow, method: 'GET' | 'POST', what: string, body = '', always = false, approver?: ApproverKey): Promise<{ status: number; text: string; type: string } | Response> => {
+  /** Of a send whose answer did not come: the transaction may be on its way, so never "nothing was sent". */
+  const unknownSend = (c: Context<AppEnv>) => apiError(c, 504, 'No answer arrived, and this may have gone through. Look at your account again in a minute before you try once more.', 'GUARDIAN_UNKNOWN')
+
+  /** A signed request of `/api/accounts/<key>/<what>` at the operator of the row's chain. `sends`: it may put a transaction on its way. */
+  const operatorCall = async (c: Context<AppEnv>, row: AccountRow, method: 'GET' | 'POST', what: string, body = '', always = false, approver?: ApproverKey, sends = false): Promise<{ status: number; text: string; type: string } | Response> => {
     const env = c.env
     const operatorUrl = operatorUrlFor(env, row.chain_id)
     // The cancel and the status do not wait for live funds: an owner can always see and stop a recovery.
@@ -277,6 +296,7 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
       return { status: res.status, text: await res.text(), type: res.headers.get('content-type') ?? 'application/json' }
     } catch (e) {
       console.error('operator unreachable', e instanceof Error ? e.message : String(e))
+      if (sends) return unknownSend(c)
       return apiError(c, 503, 'The operator is not reachable. Nothing was sent. Try again.', 'OPERATOR_UNAVAILABLE')
     }
   }
@@ -295,21 +315,16 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
   }
   const operatorSend = async (c: Context<AppEnv>, row: AccountRow, what: string, body: string, credentialId: unknown, op: 'cancel' | 'owner' = 'owner') => {
     const approver = approverNamed(c, await approvalsOf(c, row, op), credentialId)
-    return approver instanceof Response ? approver : operatorCall(c, row, 'POST', what, body, op === 'cancel', approver)
+    if (approver instanceof Response) return approver
+    const r = await operatorCall(c, row, 'POST', what, body, op === 'cancel', approver, true)
+    return !(r instanceof Response) && uncertain(r) ? unknownSend(c) : r
   }
 
   /**
-   * otto/mamoru#615: whether a setup says that the account has guardians already: it moves them from another recovery module, or
-   * leaves out one that was asked for. Then they are read here, since the operator that says so is the one being checked.
+   * A 200 prepare passes only when it is exactly what was asked for. What a setup rests on (which module is on, who is on each,
+   * whether a recovery waits) is read here by two providers: the operator that says so is the one being checked.
    */
-  const restsOnGuardians = (parsed: unknown, want: readonly Address[]): boolean => {
-    const p = parsed as PreparedGuardians | null
-    const adds = Array.isArray(p?.guardians) ? p.guardians : [p?.guardian]
-    return p?.from !== undefined || want.some((g) => !adds.some((a) => typeof a === 'string' && a.toLowerCase() === g.toLowerCase()))
-  }
-
-  /** A 200 prepare passes only when it is exactly what was asked for. */
-  const checked = async (c: Context<AppEnv>, row: AccountRow, action: 'setup' | 'cancel' | 'remove', guardian: Address | null, p: PreparedAs, guardians?: readonly Address[]) => {
+  const checked = async (c: Context<AppEnv>, row: AccountRow, action: 'setup' | 'cancel' | 'remove', guardian: Address | null, p: PreparedAs, seen: SeenOnAccount = {}) => {
     const { r } = p
     if (r instanceof Response) return r
     if (r.status !== 200) return pass(r)
@@ -319,13 +334,13 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     } catch {
       parsed = null
     }
-    let has = guardians
-    if (action === 'setup' && restsOnGuardians(parsed, [guardian!])) {
+    let known = seen
+    if (action === 'setup') {
       const read = await readGuardiansTwice(c.var.chainFetch, ownerRpcUrls(c.env, row.chain_id), row.chain_id, row.address)
       if (read.kind === 'unread') return apiError(c, 503, 'Mamoru could not read your account just now. Nothing was prepared. Try again in a minute.', 'CHAIN_UNREADABLE')
-      has = read.guardians
+      known = { holds: read.kind === 'safe' ? read.modules : [] }
     }
-    const why = preparedGuardianMismatch(row, action, guardian, parsed, has)
+    const why = preparedGuardianMismatch(row, action, guardian, parsed, known)
     if (why) {
       console.error(`guardian ${action} prepare refused for ${row.account_key}: ${why}`)
       return apiError(c, 502, 'Mamoru could not confirm what you are about to approve. Nothing was signed.', 'BUILD_MISMATCH')
@@ -571,7 +586,13 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
   routes.post('/:accountKey/guardian/cancel/prepare', async (c) => {
     const row = await ownBaseRow(c)
     if (row instanceof Response) return row
-    return checked(c, row, 'cancel', null, await operatorPrepare(c, row, 'guardian/cancel/prepare', '{}', 'cancel'))
+    const body = await readJson(c)
+    if (body instanceof Response) return body
+    // otto/mamoru#615: the recovery module of the request the owner was shown, so that with two the one they cancel is that one.
+    // Absent: a page from before, which knew one module.
+    const module = preparedModule(body.module, baseRegistry)
+    if (!module) return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
+    return checked(c, row, 'cancel', null, await operatorPrepare(c, row, 'guardian/cancel/prepare', JSON.stringify({ module }), 'cancel'), { module })
   })
 
   routes.post('/:accountKey/guardian/cancel', async (c) => {
@@ -618,7 +639,7 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     const signer = hintedOwner(await approvalsOf(c, row, 'owner'), owners) ?? address('SafeWebAuthnSharedSigner', baseRegistry)
     const verdict = removalVerdict(status, signer, { kind: 'recovery-file', address: guardian }, false)
     if (!verdict.ok) return apiError(c, 409, verdict.message, verdict.code)
-    return checked(c, row, 'remove', guardian, await operatorPrepare(c, row, 'guardian/remove/prepare', JSON.stringify({ guardian }), 'owner', owners), status.guardians.map((g) => getAddress(g) as Address))
+    return checked(c, row, 'remove', guardian, await operatorPrepare(c, row, 'guardian/remove/prepare', JSON.stringify({ guardian }), 'owner', owners), { module: (status.module === null ? recoveryModule(baseRegistry) : preparedModule(status.module, baseRegistry)) ?? undefined, guardians: status.guardians.map((g) => getAddress(g) as Address) })
   })
 
   routes.post('/:accountKey/guardian/remove', async (c) => {

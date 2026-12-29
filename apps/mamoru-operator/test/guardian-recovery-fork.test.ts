@@ -105,7 +105,7 @@ for (const chain of CHAINS) {
       const message = recoveryRequestMessage({ domain: DOMAIN, account: safe, guardian: file.address, newOwner: owner.address, chainIds: [chainId], waitSeconds: 7 * 86_400, nonce, issuedAt })
       return { guardian: file.address, newPasskey: { x: `0x${fresh.x.toString(16).padStart(64, '0')}`, y: `0x${fresh.y.toString(16).padStart(64, '0')}` }, proof: { message, signature: await signer.signMessage({ message }) }, nonce, issuedAt, domain: DOMAIN }
     }
-    const signRequest = (signer: typeof file, recoveryNonce: string) => signer.signTypedData(recoveryTypedData({ chainId, safe, newOwners: [owner.address], nonce: BigInt(recoveryNonce), registry: reg }))
+    const signRequest = (signer: typeof file, recoveryNonce: string) => signer.signTypedData(recoveryTypedData({ chainId, safe, newOwners: [owner.address], nonce: BigInt(recoveryNonce), module: RECOVERY_MODULE, registry: reg }))
     const refusedWith = async (p: Promise<unknown>, code: string) => {
       const e = await p.then(
         () => null,
@@ -235,12 +235,12 @@ for (const chain of CHAINS) {
         expect(stuck.txHash).toBeUndefined()
         expect((await relay.advance(stuck)).kind).toBe('unsettled')
         // A retry must name the same new passkey.
-        await refusedWith(relay.prepare(account(), await prepareBody(), { recoveryNonce: stuck.recoveryNonce, guardian: stuck.guardian, owner: stranger.address }), 'RECOVERY_PENDING')
-        const t2 = await relay.prepare(account(), await prepareBody(), { recoveryNonce: stuck.recoveryNonce, guardian: stuck.guardian, owner: stuck.owner })
+        await refusedWith(relay.prepare(account(), await prepareBody(), { recoveryNonce: stuck.recoveryNonce, guardian: stuck.guardian, owner: stranger.address, module: RECOVERY_MODULE }), 'RECOVERY_PENDING')
+        const t2 = await relay.prepare(account(), await prepareBody(), { recoveryNonce: stuck.recoveryNonce, guardian: stuck.guardian, owner: stuck.owner, module: RECOVERY_MODULE })
         const again = await relay.request(account(), { prepareId: t2.prepareId, signature: await signRequest(file, t2.recoveryNonce) }, persist)
         expect(again.state).toBe('requested')
         // Leave the account as it was for the next test: the live passkey cancels.
-        const undo = cancelRecoveryTx(await nonceOf())
+        const undo = cancelRecoveryTx(await nonceOf(), RECOVERY_MODULE)
         await exec(undo, signSafeTxWithPasskey(live, safe, chainId, undo))
         expect(await relay.advance(again.record)).toMatchObject({ kind: 'seen', seen: { kind: 'cancelled' } })
       },
@@ -253,7 +253,7 @@ for (const chain of CHAINS) {
         const before = (await read()).recoveryNonce
         // The module's EIP-712 hash is ours, newThreshold included (ExecuteRecovery(wallet,newOwners,newThreshold,nonce)).
         const onChain = (t: bigint) => pc.readContract({ address: RECOVERY_MODULE, abi: socialRecoveryModuleAbi, functionName: 'getRecoveryHash', args: [safe, [owner.address], t, before] })
-        expect(await onChain(1n)).toBe(recoveryHash({ chainId, safe, newOwners: [owner.address], newThreshold: 1n, nonce: before, registry: reg }))
+        expect(await onChain(1n)).toBe(recoveryHash({ chainId, safe, newOwners: [owner.address], newThreshold: 1n, nonce: before, module: RECOVERY_MODULE, registry: reg }))
         expect(await onChain(2n)).not.toBe(await onChain(1n))
         const rec = await start()
         const r = await read()
@@ -266,7 +266,7 @@ for (const chain of CHAINS) {
         // One request at a time; the owners have not changed and the old passkey still signs.
         await refusedWith(relay.prepare(account(), await prepareBody()), 'RECOVERY_PENDING')
         expect((await relay.advance(rec)).kind).toBe('wait')
-        const cancel = cancelRecoveryTx(await nonceOf())
+        const cancel = cancelRecoveryTx(await nonceOf(), RECOVERY_MODULE)
         await exec(cancel, signSafeTxWithPasskey(live, safe, chainId, cancel))
         expect((await read()).request).toBeNull()
         // A cancel never moves it back: the nonce stays past the signed one, so the tick releases the record.

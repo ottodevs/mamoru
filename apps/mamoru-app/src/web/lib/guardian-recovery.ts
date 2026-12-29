@@ -6,7 +6,7 @@
 import { secp256k1 } from '@noble/curves/secp256k1'
 import { getAddress, hashMessage, hexToBytes, isAddressEqual, type Hex } from 'viem'
 import type { Address } from '@mamoru/domain'
-import { preparedModule, recoveryHash } from '@mamoru/account/guardian'
+import { preparedModule, preparedWaitMismatch, recoveryHash, recoveryModulePin } from '@mamoru/account/guardian'
 import { registryFor } from '@mamoru/registry'
 import { recoveryPasskeyOwner, recoveryRequestMessage } from '@mamoru/account/guardian/recovery'
 import { parseKeystore, RecoveryFileError, withDecryptedKey, type Progress } from './recovery-file.ts'
@@ -19,7 +19,7 @@ export type NewPasskey = { credentialId: string; x: Hex; y: Hex }
 export type RecoveryChallenge = { account: Address; chainIds: number[]; domain: string; /** The wait the text names, in seconds. */ waitSeconds: number; rpId: string; nonce: string; issuedAt: string }
 
 /** What the operator holds for the file to sign (POST /api/recovery/prepare). */
-export type RecoveryToSign = { prepareId: string; chainId: number; safe: Address; guardian: Address; newOwner: Address; recoveryNonce: string; recoveryHash: Hex; /** otto/mamoru#615: the recovery module it is signed for. */ module?: Address; expiresAt: string }
+export type RecoveryToSign = { prepareId: string; chainId: number; safe: Address; guardian: Address; newOwner: Address; recoveryNonce: string; recoveryHash: Hex; /** otto/mamoru#615: the recovery module it is signed for, and the wait it fixes, in seconds. */ module?: Address; waitSeconds?: number; expiresAt: string }
 
 export type RecoveryStarted = { state: 'requested'; chainId: number; safe: Address; newOwner: Address; executeAfter: string; txHash?: Hex }
 
@@ -75,13 +75,16 @@ function signDigest(key: Uint8Array, digest: Hex): Hex {
 
 /**
  * The prepared request is exactly the one asked for: this account, one of the challenge's chains, this file, this
- * passkey's owner, and a hash this browser computes itself. Throws when it is not; nothing is signed then.
+ * passkey's owner, on a module whose wait is the one the signed text said, and a hash this browser computes itself. Throws when
+ * it is not; nothing is signed then.
  */
 export function checkPrepared(t: RecoveryToSign, c: RecoveryChallenge, guardian: Address, newOwner: Address): void {
-  const module = c.chainIds.includes(t.chainId) ? preparedModule(t.module, registryFor(t.chainId)) : null
+  const registry = c.chainIds.includes(t.chainId) ? registryFor(t.chainId) : null
+  const module = registry && preparedModule(t.module, registry)
   const ok =
     !!module &&
-    c.chainIds.includes(t.chainId) &&
+    c.waitSeconds === recoveryModulePin(module, registry)!.waitSeconds &&
+    !preparedWaitMismatch(t, registry) &&
     isAddressEqual(t.safe, c.account) &&
     isAddressEqual(t.guardian, guardian) &&
     isAddressEqual(t.newOwner, newOwner) &&

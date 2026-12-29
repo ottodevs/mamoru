@@ -3,7 +3,7 @@ import type { SessionView } from '@mamoru/domain'
 import type { GuardianStatusJson } from '@mamoru/account/guardian'
 import { accountSecurity, type AccountSecurity } from '@mamoru/account/security'
 import { addOwnerTx, safeTxHashOf } from '@mamoru/account/backup-owner'
-import { cancelRecoveryTx, guardianSetupTx } from '@mamoru/account/guardian'
+import { cancelRecoveryTx, guardianSetupTx, RECOVERY_MODULE } from '@mamoru/account/guardian'
 import { baseRegistry } from '@mamoru/registry'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, createRootRoute, createRouter, RouterProvider } from '@tanstack/react-router'
@@ -316,21 +316,23 @@ describe('a prepared add, checked in the browser before the passkey signs', () =
     expect(() => checkBackupPrepared(prepared(), SAFE, other)).toThrow(NOT_CONFIRMED)
   })
   test('a cancel prepare is checked to be the cancel alone', async () => {
-    const c = cancelRecoveryTx(7n)
+    const c = cancelRecoveryTx(7n, RECOVERY_MODULE)
+    const shown = { module: RECOVERY_MODULE }
+    const guardianStatus = async () => status(0)
     const ok: GuardianToSign = { prepareId: 'c', action: 'cancel', safe: SAFE, chainId: 8453, safeTxHash: safeTxHashOf(SAFE, 8453, c), tx: { to: c.to, value: '0', data: c.data, operation: c.operation, nonce: '7' }, expiresAt: new Date(Date.now() + 60_000).toISOString() }
-    expect(await prepareCancel({ guardianCancelPrepare: async () => ok }, FIXTURE_ACCOUNT_KEY, SAFE)).toEqual(ok)
+    expect(await prepareCancel({ guardianStatus, guardianCancelPrepare: async () => ok }, FIXTURE_ACCOUNT_KEY, SAFE, shown)).toEqual(ok)
     const add: GuardianToSign = { ...ok, tx: { to: tx.to, value: '0', data: tx.data, operation: 0, nonce: '7' }, safeTxHash: safeTxHashOf(SAFE, 8453, tx) }
-    await expect(prepareCancel({ guardianCancelPrepare: async () => add }, FIXTURE_ACCOUNT_KEY, SAFE)).rejects.toThrow(NOT_CONFIRMED)
+    await expect(prepareCancel({ guardianStatus, guardianCancelPrepare: async () => add }, FIXTURE_ACCOUNT_KEY, SAFE, shown)).rejects.toThrow(NOT_CONFIRMED)
     // A valid guardian setup (enable the module, add a guardian), honestly hashed, sent as the answer to a cancel prepare:
     // refused whether it says 'setup' or poses as 'cancel'.
     const g = guardianSetupTx(SAFE, getAddress(FILE), 7n, { registry: baseRegistry })
     const setup: GuardianToSign = { ...ok, action: 'setup', guardian: getAddress(FILE), tx: { to: g.to, value: '0', data: g.data, operation: g.operation, nonce: '7' }, safeTxHash: safeTxHashOf(SAFE, 8453, g) }
     for (const p of [setup, { ...setup, action: 'cancel' as const }]) {
-      await expect(prepareCancel({ guardianCancelPrepare: async () => p }, FIXTURE_ACCOUNT_KEY, SAFE)).rejects.toThrow(NOT_CONFIRMED)
+      await expect(prepareCancel({ guardianStatus, guardianCancelPrepare: async () => p }, FIXTURE_ACCOUNT_KEY, SAFE, shown)).rejects.toThrow(NOT_CONFIRMED)
     }
     // The cancel itself, but labelled otherwise, on another chain or Safe, with another hash, or as a delegatecall.
     for (const p of [{ ...ok, action: 'setup' as const }, { ...ok, chainId: 143 }, { ...ok, safe: WALLET }, { ...ok, safeTxHash: `0x${'00'.repeat(32)}` as `0x${string}` }, { ...ok, tx: { ...ok.tx, operation: 1 as const } }]) {
-      expect(() => checkCancelPrepared(p, SAFE)).toThrow(NOT_CONFIRMED)
+      expect(() => checkCancelPrepared(p, SAFE, RECOVERY_MODULE)).toThrow(NOT_CONFIRMED)
     }
     // approveCancel checks again and refuses without the account's credential before any prompt.
     await expect(approveCancel({ guardianCancel: async () => ({ state: 'done', status: status(0) }) }, FIXTURE_ACCOUNT_KEY, SAFE, setup, 'cred')).rejects.toThrow(NOT_CONFIRMED)
