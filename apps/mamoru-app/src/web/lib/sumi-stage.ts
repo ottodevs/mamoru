@@ -371,7 +371,7 @@ export class SumiStage {
     this.wake()
   }
 
-  /** `bar`: the box the stroke runs across; `mark`: where the seal lands, printed on `markCanvas`. Throws without WebGL2. */
+  /** `canvas`: this stage's own, spent once it is destroyed. `bar`: the box the stroke runs across; `mark`: where the seal lands, printed on `markCanvas`. Throws without WebGL2. */
   constructor(o: { canvas: HTMLCanvasElement; bar: HTMLElement; mark: HTMLElement; markCanvas: HTMLCanvasElement | null; on?: SumiCues }) {
     this.canvas = o.canvas
     this.box = o.bar
@@ -379,11 +379,17 @@ export class SumiStage {
     this.markCanvas = o.markCanvas
     this.on = o.on ?? {}
     const gl = this.canvas.getContext('webgl2', { alpha: true, premultipliedAlpha: true, antialias: false, powerPreference: 'low-power' })
-    if (!gl || !(gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float'))) throw new Error('no webgl2')
+    if (!gl) throw new Error('no webgl2')
     this.gl = gl
-    this.build()
-    this.size()
-    this.face()
+    try {
+      if (!(gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float'))) throw new Error('no float buffers')
+      this.build()
+      this.size()
+      this.face()
+    } catch (e) {
+      this.drop()
+      throw e
+    }
     this.ro = new ResizeObserver(() => {
       this.size()
       this.wake()
@@ -408,6 +414,12 @@ export class SumiStage {
     document.removeEventListener('visibilitychange', this.vis)
     this.canvas.removeEventListener('webglcontextlost', this.lost)
     this.canvas.removeEventListener('webglcontextrestored', this.back)
+    this.drop()
+  }
+
+  /** Gives the graphics context back with all it holds: a browser keeps few of them, and frees them late. The canvas is spent. */
+  private drop(): void {
+    this.gl.getExtension('WEBGL_lose_context')?.loseContext()
   }
 
   // ---- GL plumbing ----------------------------------------------------------------------------------------------------

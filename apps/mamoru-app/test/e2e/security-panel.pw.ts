@@ -51,3 +51,10 @@ test('one step at a time, in any order; Escape closes it', async ({ page }) => {
   await page.keyboard.press('Escape')
   await expect(panel(page)).toHaveCount(0)
 })
+
+test('a recovery someone started holds the band alone: no signature is asked for beside it, nor over it', async ({ page }) => {
+  await page.goto('/?security=waiting&recovery=base&renewdue')
+  await expect(page.getByTestId('recovery-note')).toBeVisible()
+  await expect(page.locator('.sign-band')).toHaveCount(0)
+  await expect(page.locator('dialog[open]')).toHaveCount(0)
+})

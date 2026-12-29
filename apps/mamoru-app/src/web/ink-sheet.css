@@ -129,6 +129,13 @@
   .ink-seal { top: 48px; }
   .ink-steps :is(button, div) { height: 122px; }
 }
+/* A phone on its side: nothing fits beside the head, so the whole sheet scrolls. */
+@media (max-height: 520px) {
+  .xfer.ink-dialog { height: calc(100dvh - 16px); }
+  .ink-sheet { display: block; overflow-y: auto; overscroll-behavior: contain; }
+  .ink-head { height: var(--hd); }
+  .ink-body { overflow: visible; -webkit-mask-image: none; mask-image: none; }
+}
 @media (hover: hover) and (pointer: fine) {
   .ink-act:hover:not(:disabled) { background: #2b2a27; }
   .ink-act[data-red]:hover:not(:disabled) { background: #842424; }

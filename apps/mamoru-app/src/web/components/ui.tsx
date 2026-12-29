@@ -112,6 +112,10 @@ export function Modal({ open, onClose, title, plain = false, sheet = false, chil
     }
     if (!open && d.open) d.close()
   }, [open])
+  // The head changed while it was open (the account was read after the tap): the focus was on the title that went.
+  useEffect(() => {
+    if (open && document.activeElement === document.body) (titleRef.current ?? ref.current?.querySelector<HTMLElement>('[data-title]'))?.focus({ preventScroll: true })
+  }, [sheet])
   return (
     <dialog
       ref={ref}

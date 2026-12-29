@@ -34,7 +34,6 @@ export function InkHead({ title, onClose, heading, why, risk = false, steps, at,
   const bar = useRef<HTMLDivElement>(null)
   const mark = useRef<HTMLButtonElement>(null)
   const print = useRef<HTMLCanvasElement>(null)
-  const canvas = useRef<HTMLCanvasElement>(null)
   const dusk = useRef<HTMLDivElement>(null)
   const word = useRef<HTMLParagraphElement>(null)
   const line = useRef<HTMLParagraphElement>(null)
@@ -69,12 +68,17 @@ export function InkHead({ title, onClose, heading, why, risk = false, steps, at,
 
   useEffect(() => {
     let live = true
+    // A canvas for each stage, made here and not by React: its graphics context goes back with it when the sheet closes.
+    const canvas = document.createElement('canvas')
+    canvas.className = 'ink-canvas'
+    canvas.setAttribute('aria-hidden', 'true')
     engine().then(
       ({ SumiStage: Stage }) => {
-        if (!live || !canvas.current || !bar.current || !mark.current) return
+        if (!live || !root.current || !bar.current || !mark.current) return
+        root.current.append(canvas)
         try {
           stage.current = new Stage({
-            canvas: canvas.current,
+            canvas,
             bar: bar.current,
             mark: mark.current,
             markCanvas: print.current,
@@ -92,6 +96,7 @@ export function InkHead({ title, onClose, heading, why, risk = false, steps, at,
             },
           })
         } catch {
+          canvas.remove()
           setPaint('flat')
           return
         }
@@ -115,6 +120,7 @@ export function InkHead({ title, onClose, heading, why, risk = false, steps, at,
       live = false
       stage.current?.destroy()
       stage.current = null
+      canvas.remove()
     }
   }, [])
 
@@ -235,7 +241,6 @@ export function InkHead({ title, onClose, heading, why, risk = false, steps, at,
         <canvas ref={print} aria-hidden="true" />
       </button>
       <div className="ink-dusk" ref={dusk} aria-hidden="true" />
-      <canvas className="ink-canvas" ref={canvas} aria-hidden="true" />
     </header>
   )
 }

@@ -2247,19 +2247,6 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const stoppedInBand = !!f && canRestart && sessionData?.stoppedInBand === true
   const cases = f ? signCases({ approval: approvalAsk ? f.approval! : null, stopped: stoppedInBand, start: canStart, one: !canStart && oneOpen, leave: leaveAsk }) : []
   const signFirst = cases[0] ?? null
-  const signPos = { i: 1, n: cases.length }
-  const signBanner = !f ? null : signFirst === 'approval' ? (
-    <ApprovalRow key={approvalRowKey(f.approval!)} approval={f.approval!} onOpen={openApproval} pos={signPos} />
-  ) : signFirst === 'stopped' ? (
-    <StoppedRow onRestart={start} pos={signPos} />
-  ) : signFirst === 'one' ? (
-    <OneApprovalStart flow={one} title={homeCopy.notRunning} startLabel={homeCopy.start} pos={signPos} />
-  ) : null
-  // Start stays mounted while another case holds the band, hidden, so a prepared Start is not lost when one comes first.
-  const startRow = f && canStart ? <StartRow accountKey={accountKey} funded={hasMoney(f)} one={one} pos={signFirst === 'start' ? signPos : null} /> : null
-  // One instance whatever holds the band, so its open screen survives the last step (it then says it is done).
-  const leaveCard = f && monadSleeve && baseAddress ? <LeaveMonadCard baseKey={accountKey} monadKey={monadSleeve.accountKey} home={baseAddress} view={leave} pos={signFirst === 'leave' ? signPos : null} /> : null
-
   // otto/mamoru#512: only while the flag covers the account: a read cached before it went off shows nothing.
   const recoveryAsks = sessionData?.accountKey && sessionData.recoveryAlertBanner === true ? (recoveries.data?.requests ?? []) : []
   // otto/mamoru#617 (spec 019 ST-10, ST-14, ST-17), #616: one notice at a time (lib/notices.ts). The strategy waits behind any
@@ -2272,6 +2259,23 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
     strategies: choosable && !empty && !strategyView.choice && !strategyView.keptPools && !sessionData?.readOnly,
     recoveryOffered: recoveryOffered(sessionData),
   })
+  // What holds the band hides the others: their steps stay mounted (or in this page's state), so nothing prepared is lost.
+  const signs = notice === 'signature'
+  // The renewal's own dialog waits too, or it would open over a recovery the owner has to cancel.
+  const signWaits = cases.length > 0 && !signs
+  const signPos = { i: 1, n: cases.length }
+  const signBanner = !f || !signs ? null : signFirst === 'approval' ? (
+    <ApprovalRow key={approvalRowKey(f.approval!)} approval={f.approval!} onOpen={openApproval} pos={signPos} />
+  ) : signFirst === 'stopped' ? (
+    <StoppedRow onRestart={start} pos={signPos} />
+  ) : signFirst === 'one' ? (
+    <OneApprovalStart flow={one} title={homeCopy.notRunning} startLabel={homeCopy.start} pos={signPos} />
+  ) : null
+  // Start stays mounted while another case holds the band, hidden, so a prepared Start is not lost when one comes first.
+  const startRow = f && canStart ? <StartRow accountKey={accountKey} funded={hasMoney(f)} one={one} pos={signs && signFirst === 'start' ? signPos : null} /> : null
+  // One instance whatever holds the band, so its open screen survives the last step (it then says it is done).
+  const leaveCard = f && monadSleeve && baseAddress ? <LeaveMonadCard baseKey={accountKey} monadKey={monadSleeve.accountKey} home={baseAddress} view={leave} pos={signs && signFirst === 'leave' ? signPos : null} /> : null
+
   const strategiesNotice = notice === 'strategies' && tab === 'portfolio' ? <StrategiesNotice onOpen={() => setStage('portfolio')} /> : null
   const securityNote = (notice === 'security' || notice === 'backup') && security.sec?.known ? <SecurityNotice sec={security.sec} onOpen={openSecurityPanel} /> : null
   const strategyAt = choosable && !ops.isPending ? strategyNow(strategyView, f, opList) : null
@@ -2368,7 +2372,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
     ...(stuck ? [note('stuck', <StuckNote reason={stuck.stuckReason} from={chain.chainId} to={stuck.chainId} burnTx={stuck.burnTx} landed={stuck.state === 'burned'} />)] : []),
     ...(unpricedIdle.length ? [note('unpriced', <span className="text-[0.85rem]">{`${homeCopy.unpricedIdle(unpricedIdle.join(', '))}.`}</span>, 'unpriced-note')] : []),
     // otto/mamoru#516: the note goes only while the band shows the restart, so there is always exactly one restart.
-    ...(f && canRestart && signFirst !== 'stopped'
+    ...(f && canRestart && !(signs && signFirst === 'stopped')
       ? [
           note(
             'stopped',
@@ -2540,9 +2544,9 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
             // otto/mamoru#142 review: a renewal that moves to the mix with Monad always goes through its consent and the
             // Monad step, due, expired or paused alike: never a one-tap renewal to it, never one the Worker must refuse.
             f.approval.upgrade && isMultichainTarget(f.approval.upgradePolicy) && !isVaultMove(f.approval) ? (
-              <MonadUpgradeDialog onDone={markSigned} key={approvalRowKey(f.approval)} accountKey={accountKey} approval={f.approval} open={renewAsked && dialog === null && !example} onClose={closeRenewAsk} />
+              <MonadUpgradeDialog onDone={markSigned} key={approvalRowKey(f.approval)} accountKey={accountKey} approval={f.approval} open={renewAsked && !signWaits && dialog === null && !example} onClose={closeRenewAsk} />
             ) : (
-              <RenewDialog onDone={markSigned} key={approvalRowKey(f.approval)} accountKey={accountKey} approval={f.approval} open={renewAsked && dialog === null && !example} onClose={closeRenewAsk} />
+              <RenewDialog onDone={markSigned} key={approvalRowKey(f.approval)} accountKey={accountKey} approval={f.approval} open={renewAsked && !signWaits && dialog === null && !example} onClose={closeRenewAsk} />
             )
           ) : null}
         </>

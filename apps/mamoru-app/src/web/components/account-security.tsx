@@ -350,6 +350,9 @@ export async function saveBackupTick(api: Pick<ApiClient, 'setPasskeyBackup'>, a
 
 const stepTitle: Record<SecurityItem['id'], string> = { passkey: securityCopy.passkey, 'second-signer': securityCopy.signer, 'recovery-file': securityCopy.recovery, 'passkey-backup': securityCopy.backup }
 
+/** For the ref of something that opens under the fold; one function, so it runs when it opens and not on each render. */
+const intoView = (el: HTMLElement | null): void => el?.scrollIntoView({ block: 'nearest' })
+
 /** How long a recovery waits, in days: fixed by the recovery module's contract. */
 const RECOVERY_WAIT_DAYS = 7
 
@@ -621,9 +624,12 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets: inje
     if (isDone(sec, next)) return void (leaving.current = false)
     const t = setTimeout(() => {
       leaving.current = false
+      // Only for a reader still on the step that goes: one who moved on to another control stays there.
+      const here = document.activeElement
+      const follows = here === document.body || (here instanceof HTMLElement && here.closest('.ink-step') !== null)
       setBack(false)
       setAt(next)
-      requestAnimationFrame(() => title()?.focus({ preventScroll: true }))
+      if (follows) requestAnimationFrame(() => title()?.focus({ preventScroll: true }))
     }, 1100)
     return () => clearTimeout(t)
   }, [doneKey, openWork, at])
@@ -837,7 +843,7 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets: inje
             {safeOpen ? (
               <form
                 className="ink-field"
-                ref={(el) => el?.scrollIntoView({ block: 'nearest' })}
+                ref={intoView}
                 onSubmit={(e) => {
                   e.preventDefault()
                   void checkSafe()
@@ -856,7 +862,7 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets: inje
           </div>
         </div>
       )}
-      {!sec.recoveryFile && (safeFlow.kind === 'busy' || safeFlow.kind === 'error') ? (
+      {!sec.recoveryFile && (safeFlow.kind === 'busy' || safeFlow.kind === 'error' || safeFlow.kind === 'done') ? (
         <div className="ink-flow">
           <FlowLine flow={safeFlow} />
         </div>
@@ -883,7 +889,7 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets: inje
 
   return (
     <div className="ink-sheet" ref={root} data-ink-sheet="" data-testid="security-panel" data-level={sec.level}>
-      <InkHead title={securityCopy.title} onClose={onClose} heading={securityCopy.levels[sec.level]} why={securityCopy.why[sec.reason]} headingTestid="security-level" risk={held || !!sec.recoveryWaiting} wash={!!sec.recoveryWaiting} seal steps={steps} at={held || sec.recoveryWaiting ? undefined : at} onPick={(id) => goTo(id as SecurityItem['id'])} />
+      <InkHead title={securityCopy.title} onClose={onClose} heading={securityCopy.levels[sec.level]} why={securityCopy.why[sec.reason]} headingTestid="security-level" risk={held || !!sec.recoveryWaiting} wash={!!sec.recoveryWaiting} seal steps={steps} {...(held || sec.recoveryWaiting ? {} : { at, onPick: (id: string) => goTo(id as SecurityItem['id']) })} />
       <div className="ink-body">
         {act && !credential ? (
           <p className="ink-note ink-warn" data-testid="security-no-credential">

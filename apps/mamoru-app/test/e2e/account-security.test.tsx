@@ -94,6 +94,11 @@ describe('one notice at a time (#616)', () => {
     expect(at(accountSecurity(status(2), false))).toBe('backup')
     expect(at(accountSecurity(status(2), true))).toBeNull()
   })
+  test('nobody is asked to sign on an account held by others, or while a recovery waits that the alert did not report', () => {
+    const all = { signature: true, strategies: true }
+    expect(at(accountSecurity({ ...status('waiting'), heldByOthers: true } as GuardianStatusJson, true), all)).toBe('security')
+    expect(at(accountSecurity(status('waiting'), true), all)).toBe('security')
+  })
   test('the strategy waits until the security is settled, not only out of risk', () => {
     expect(at(signerOnly, { strategies: true })).toBe('security')
     expect(at(recoveryOnly, { strategies: true })).toBe('security')
