@@ -2,9 +2,11 @@
 // account's operations. hold-review-618.test.ts reviews it, hold-withdraw-618.test.ts takes money out of it.
 import { spyOn } from 'bun:test'
 import { decide, positionValue, type Observation, type PoolObs, type PositionObs } from '@mamoru/decide'
+import { sessionNonceKey } from '@mamoru/account/sessions'
 import { conservadorLiveV9, grantKey, V9_POOLS, withActionPolicy } from '@mamoru/policy'
-import { address, baseRegistry, entry } from '@mamoru/registry'
+import { address, baseRegistry, entry, entryPointV07Abi } from '@mamoru/registry'
 import { sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
+import { encodeAbiParameters, encodeEventTopics, type Hex } from 'viem'
 import type { StrategyRow } from '../src/engine-settings.ts'
 import { Operator } from '../src/operator.ts'
 import type { AccountState, StoredOp } from '../src/state.ts'
@@ -40,7 +42,7 @@ export function position(value: bigint): PositionObs {
 export function world(over: { row?: Partial<StrategyRow> | null; acc?: Partial<AccountState> } = {}) {
   let row: StrategyRow | null = over.row === null ? null : { id: 5, env: 'prod', strategy: 'policy', policyId: V9, approvedAt: '2026-12-27T00:00:00Z', ...over.row }
   const op = new Operator({ chainId: 8453, registry: baseRegistry, live: true, rpcUrl: '', bundlerUrl: '', policy: V9_DEPLOYED, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, strategies: { strategyOf: () => row, heldChoiceOf: () => row && { id: row.id, strategy: row.strategy, policyId: row.policyId, kept: false } } } as never, {} as never, {} as never, { state: { accounts: {} }, save: () => {} } as never)
-  const chain = { owner: 0n, engine: 4n, safe: 10n, left: [9_000n * U, 45_000n * U] as [bigint, bigint], reads: 0, down: false, head: 1_000n }
+  const chain = { owner: 0n, engine: 4n, safe: 10n, left: [9_000n * U, 45_000n * U] as [bigint, bigint], reads: 0, down: false, head: 1_000n, final: 1_000n, receipts: new Map<string, { blockNumber: bigint; logs: unknown[] }>() }
   const o = op as unknown as Record<string, never> & {
     client: unknown; store: { state: { accounts: Record<string, AccountState> } }; depositLooks: Map<string, unknown>; watchDeposits: unknown
     holdForReview(acc: AccountState, obs: Observation): Promise<Observation['hold'] | undefined>
@@ -49,6 +51,13 @@ export function world(over: { row?: Partial<StrategyRow> | null; acc?: Partial<A
   }
   o.client = {
     getBlockNumber: async () => chain.head,
+    getBlock: async () => ({ number: chain.final, timestamp: 2_000n }),
+    getLogs: async () => [],
+    getTransactionReceipt: async ({ hash }: { hash: string }) => {
+      const r = chain.receipts.get(hash)
+      if (chain.down || !r) throw new Error('no receipt')
+      return r
+    },
     readContract: async (c: { functionName: string; args?: readonly unknown[] }) => {
       chain.reads++
       if (chain.down) throw new Error('rpc down')
@@ -59,7 +68,7 @@ export function world(over: { row?: Partial<StrategyRow> | null; acc?: Partial<A
     },
   }
   const acc = {
-    accountKey: KEY, ctx: { address: SAFE, accountKey: KEY, chainId: 8453 }, active: true, policyId: V9, grants: [], revoked: [], managedTokenIds: [], ops: [], epoch: 1, seq: 0,
+    accountKey: KEY, ctx: { address: SAFE, accountKey: KEY, chainId: 8453 }, active: true, policyId: V9, grants: [], revoked: [], managedTokenIds: [], historyFromBlock: '0', ops: [], epoch: 1, seq: 0,
     deposits: [], depositsSeen: { safe: SAFE, block: '0' }, holdBook: { row: 0, counters: { owner: '0', engine: '4', safe: '10' } }, ...over.acc,
   } as unknown as AccountState
   o.store.state.accounts[KEY] = acc
@@ -89,8 +98,39 @@ export function world(over: { row?: Partial<StrategyRow> | null; acc?: Partial<A
     return { hold, d, p: d.proposal, obs: full }
   }
   let n = 0
+  /** The receipt of an engine op of the account: its UserOperationEvent, on lane 0. */
+  const receipt = (txHash: string, at: number, nonce: bigint, sender: Hex = SAFE) => void chain.receipts.set(txHash, {
+    blockNumber: BigInt(at),
+    logs: [{
+      address: address('EntryPointV07', baseRegistry),
+      topics: encodeEventTopics({ abi: entryPointV07Abi, eventName: 'UserOperationEvent', args: { userOpHash: `0x${(nonce + 1n).toString(16).padStart(64, '0')}`, sender, paymaster: `0x${'0'.repeat(40)}` } }),
+      data: encodeAbiParameters([{ type: 'uint256' }, { type: 'bool' }, { type: 'uint256' }, { type: 'uint256' }], [(sessionNonceKey(0) << 64n) | nonce, true, 1n, 1n]),
+    }],
+  })
+  /**
+   * otto/mamoru#624, the account that never bought: 18 engine ops dropped before they were signed and one signed and never
+   * read, all weeks old and stored without a nonce. `after`: how many ops landed since, each on the next nonce.
+   */
+  const dead = (after = 5) => {
+    const old = new Date(Date.now() - 36 * DAY * 1_000).toISOString()
+    const landed = (nonce: bigint, at: number) => {
+      const txHash = `0xa${nonce}`
+      receipt(txHash, at, nonce)
+      acc.ops.push({ opId: `eng-1-9-${nonce}-harvest`, kind: 'reduce', state: 'confirmed', code: 'EXEC_OK', block: at, txHash, updatedAt: old } as unknown as StoredOp)
+    }
+    landed(0n, 40)
+    for (let i = 0; i < 18; i++) acc.ops.push({ opId: `eng-1-8-op-${i}-vault_deposit`, kind: 'enter', state: 'proposed', code: 'EHG_OK', updatedAt: old } as StoredOp)
+    const sent = { opId: 'eng-1-8-op-19-rerange', kind: 'reduce', state: 'submitted', code: 'OP_SIGNED', userOpHash: `0x${'42'.repeat(32)}`, updatedAt: old } as StoredOp
+    acc.ops.push(sent)
+    for (let i = 1; i <= after; i++) landed(BigInt(i), 50 + i)
+    chain.engine = BigInt(after + 1)
+    acc.holdBook!.counters.engine = chain.engine.toString()
+    return sent
+  }
   return {
-    op: o, acc, chain, looks, review,
+    op: o, acc, chain, looks, review, receipt, dead,
+    /** What a boot, or a review ten minutes after the last look, asks of the rows whose outcome nobody read. */
+    settle: () => op.settleStranded(acc),
     choose: (next: Partial<StrategyRow> | null) => (row = next && { id: 5, env: 'prod', strategy: 'policy', policyId: V9, approvedAt: '', ...next }),
     now: () => Number(block),
     at: (b: number, t = 0) => ((block = BigInt(b)), (time += BigInt(t))),

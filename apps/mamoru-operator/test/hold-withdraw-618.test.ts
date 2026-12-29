@@ -27,7 +27,7 @@ function purse(over: Parameters<typeof world>[0] = {}) {
     if (c.functionName === 'getPermissionIDs') return []
     return base(c)
   }
-  o.client.getBlock = async () => ({ timestamp: 2_000n })
+  o.client.getBlock = async () => ({ number: w.chain.final, timestamp: 2_000n })
   o.client.getCode = async () => '0x01'
   const live = { safe: SAFE, chainId: 8453 }
   const reads = () => {
@@ -419,6 +419,45 @@ describe('one operation at a time (HB-14)', () => {
     await expect(w.moved()).rejects.toMatchObject({ status: 503 })
     said.stop()
     expect(w.acc.holdBook?.doubt).toBeUndefined()
+  })
+})
+
+describe('engine ops from weeks ago whose outcome nobody read (otto/mamoru#624)', () => {
+  /** On v9 with the dead ops, its pools empty and everything in the vault. */
+  const stuck = async (landedSince?: number) => {
+    const w = purse()
+    const sent = w.dead(landedSince)
+    return { w, sent }
+  }
+  test('spent nonce: the withdrawal and the full Stop are prepared and sent, before the purchase opens and after it', async () => {
+    const { w, sent } = await stuck()
+    expect(await w.settle()).toBe(1)
+    expect(sent).toMatchObject({ state: 'failed', code: 'RECON_NONCE_CONSUMED_BY_OTHER' })
+    expect((await w.withdraw(2_000n)).signed.held).toMatchObject({ mode: 'last' })
+    expect(await w.moved()).toBeNull()
+    expect((await w.stop()).revokeOnly).toBeUndefined()
+    expect(await w.moved()).toBeNull()
+    await w.review()
+    expect((await w.withdraw(2_000n)).out).toEqual({ due: (600n * U).toString() })
+    expect(await w.moved()).toBeNull()
+    expect((await w.stop()).revokeOnly).toBeUndefined()
+    expect(await w.moved()).toBeNull()
+  })
+  test('one that can still land refuses the withdrawal, and leaves the Stop its revocation only', async () => {
+    const { w, sent } = await stuck(2)
+    expect(await w.settle()).toBe(0)
+    expect(sent.state).toBe('submitted')
+    await expect(w.withdraw(2_000n)).rejects.toMatchObject({ code: 'OWNER_OP_SETTLING', status: 409 })
+    const said = alerts()
+    expect((await w.stop()).revokeOnly).toBe(true)
+    said.stop()
+  })
+  test('the reads fail: it refuses as before, and nothing is written', async () => {
+    const { w, sent } = await stuck()
+    w.chain.receipts.delete('0xa3')
+    await expect(w.settle()).rejects.toThrow('no receipt')
+    expect(sent).toMatchObject({ state: 'submitted', code: 'OP_SIGNED' })
+    await expect(w.withdraw(2_000n)).rejects.toMatchObject({ code: 'OWNER_OP_SETTLING' })
   })
 })
 

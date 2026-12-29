@@ -373,10 +373,15 @@ const BUDGET_RESUME_MS = 1_800_000
 export const RESTART_FLOOR_MARGIN_SECONDS = 60
 /** otto/mamoru#530: quick reviews in a row a restart floor may still make stale before the normal pace resumes. */
 export const FLOOR_RETRY_MAX = 3
-/** otto/mamoru#530: stranded engine rows a boot resolves per account, at most (two reads each). */
+/** otto/mamoru#530: stranded engine rows resolved per account in one go, at most (a few reads each). */
 export const STRANDED_PER_BOOT = 4
 /** otto/mamoru#530: how long before its stored time a stranded row's own event is searched from (prepare to last move). */
 export const STRANDED_SLACK_SECONDS = 3_600
+/**
+ * otto/mamoru#624: how far over the nonce of the first op that landed after it a row stored without its own can have been signed.
+ * An op signed earlier read a lower nonce or the same one, unless it was on a fork the chain dropped (#530).
+ */
+export const LANE_MARGIN = 4n
 export const FOLLOW_UP_MS = 5_000
 export const FOLLOW_UP_MAX = 12
 /**
@@ -4514,6 +4519,7 @@ export class Operator {
     const policy = this.enginePolicyOf(acc)
     const rule = policy.hold
     if (!rule || policy.strategy === 'unknown') return undefined
+    this.settleAgain(acc)
     const block = Number(obs.block.number)
     const row = this.cfg.strategies?.strategyOf(acc.accountKey)
     if (!acc.holdBook) return this.doubtHold(acc, 'there is none')
@@ -12821,8 +12827,8 @@ export class Operator {
    * - Carried (the engine watches its signed bytes, Engine.watchReleased): only its expiry is settled here. Its event
    *   absent up to finalized, its nonce unspent there, and finalized past its on-chain expiry: failed RECON_UNINCLUDABLE,
    *   still carried (a late landing marks the row, as for any RECON_UNINCLUDABLE). A spent nonce is the engine's drop.
-   * - Not carried (its bytes and nonce were dropped, or the row predates carrying): only its own event settles it
-   *   (strandedVerdict). Otherwise it is marked `outcome: 'unknown'`, keeps its state and is read again at each boot.
+   * - Not carried (its bytes and nonce were dropped, or the row predates carrying): its own event settles it, or its nonce
+   *   spent by another op (strandedVerdict). Otherwise it is marked `outcome: 'unknown'`, keeps its state and is read again at each boot.
    * Anything else stays as it is; restartFloorDue no longer lets it hold a review.
    */
   async settleStranded(acc: AccountState, at: number = Date.now()): Promise<number> {
@@ -12879,15 +12885,16 @@ export class Operator {
   }
 
   /**
-   * otto/mamoru#530: a stranded row nobody watches is settled only by its own UserOperationEvent (its userOpHash topic),
+   * otto/mamoru#530: a stranded row nobody watches is settled by its own UserOperationEvent (its userOpHash topic),
    * searched in one read from the earliest block it can have been prepared in (its stored time less
    * STRANDED_SLACK_SECONDS, never before the account's activation) through the finalized block: found, EXEC_OK or
-   * EXEC_INNER_REVERT with its tx and block. Not found, or no userOpHash kept: null (unknown, never terminal). Neighbouring
-   * rows prove nothing about its nonce (a reorg can reorder preparation and nonces; a bundle shares a tx), so no
-   * consumed-by-other verdict is drawn here: that one belongs to the engine, which holds the op's own nonce.
+   * EXEC_INNER_REVERT with its tx and block. No userOpHash kept: null (unknown, never terminal).
+   * otto/mamoru#624: before that, a nonce shown spent by other ops settles it (nonceSpent), RECON_NONCE_CONSUMED_BY_OTHER, with
+   * no log read: a search of weeks was refused at every boot.
    */
   private async strandedVerdict(acc: AccountState, row: StoredOp, fin: { number: bigint; timestamp: bigint }): Promise<{ patch: Partial<StoredOp>; why: string } | null> {
     if (!row.userOpHash) return null
+    if (await this.nonceSpent(acc, row, fin.number)) return { patch: { state: 'failed', code: 'RECON_NONCE_CONSUMED_BY_OTHER' }, why: 'other ops spent every nonce it can have had: it never landed and cannot' }
     const at = Date.parse(row.updatedAt)
     const since = Number.isNaN(at) ? 0n : BigInt(Math.floor(at / 1000) - STRANDED_SLACK_SECONDS)
     // At this chain's block time (200 ms on Base since 5 Nov 2026): older blocks were slower, so this reaches further back.
@@ -12897,8 +12904,57 @@ export class Operator {
     const ev = await readUserOpEvent(this.client, row.userOpHash, from, this.cfg.registry, fin.number)
     if (!ev) return null
     if (ev.sender.toLowerCase() !== (acc.ctx.address as string).toLowerCase()) throw new Error(`${row.opId}: UserOperationEvent of ${ev.sender} for its hash`)
-    return { patch: { state: ev.success ? 'confirmed' : 'failed', code: ev.success ? 'EXEC_OK' : 'EXEC_INNER_REVERT', txHash: ev.txHash, block: Number(ev.blockNumber), lateIncluded: true, ...(ev.success ? {} : { lateReverted: true as const }) }, why: `its UserOperationEvent is in block ${ev.blockNumber}` }
+    return { patch: { state: ev.success ? 'confirmed' : 'failed', code: ev.success ? 'EXEC_OK' : 'EXEC_INNER_REVERT', txHash: ev.txHash, block: Number(ev.blockNumber), nonce: laneSeq(ev.nonce), lateIncluded: true, ...(ev.success ? {} : { lateReverted: true as const }) }, why: `its UserOperationEvent is in block ${ev.blockNumber}` }
   }
+
+  /**
+   * otto/mamoru#624: whether other ops of the account spent every nonce `row` can have been signed with, by a final block: then it
+   * never landed and never can (the EntryPoint takes each nonce of the lane once). What each one spent is read from its
+   * receipt. A row that kept its nonce has that one. An older one has one between the last op that landed before it (the engine
+   * signs one at a time) and LANE_MARGIN past the first that landed after. False: not shown, and it still counts.
+   */
+  private async nonceSpent(acc: AccountState, row: StoredOp, final: bigint): Promise<boolean> {
+    const lane = sessionNonceKey(0, address('SmartSession', this.cfg.registry))
+    const landed = (o: StoredOp) => o.opId.startsWith('eng-') && o.txHash !== undefined && o.block !== undefined
+    const seqsOf = async (o: StoredOp) => {
+      const receipt = await this.client.getTransactionReceipt({ hash: o.txHash as Hex })
+      if (receipt.blockNumber > final) return []
+      return parseEventLogs({ abi: entryPointV07Abi, logs: receipt.logs, eventName: 'UserOperationEvent' })
+        .filter((l) => isAddressEqual(l.address, address('EntryPointV07', this.cfg.registry)) && isAddressEqual(l.args.sender, acc.ctx.address as Address) && l.args.nonce >> 64n === lane && l.args.userOpHash !== row.userOpHash)
+        .map((l) => BigInt(laneSeq(l.args.nonce)))
+    }
+    if (row.nonce !== undefined) {
+      for (const o of acc.ops) if (landed(o) && o.nonce === row.nonce && (await seqsOf(o)).includes(BigInt(row.nonce))) return true
+      return false
+    }
+    const i = acc.ops.indexOf(row)
+    const before = acc.ops.slice(0, i).findLast((o) => landed(o) && !o.lateIncluded)
+    const last = before ? (await seqsOf(before)).at(-1) : -1n
+    if (last === undefined) return false
+    const spent = new Set<bigint>()
+    let next = last + 1n
+    let top: bigint | null = null
+    for (const o of acc.ops.slice(i + 1)) {
+      if (!landed(o)) continue
+      const seqs = await seqsOf(o)
+      if (seqs.length === 0) return false
+      for (const n of seqs) spent.add(n)
+      top ??= seqs[0]! + LANE_MARGIN
+      while (spent.has(next)) if (next++ === top) return true
+      // One that no stored op spent: it may be the row's.
+      if (seqs[0]! > top) return false
+    }
+    return false
+  }
+
+  /** otto/mamoru#624: a row whose outcome nobody read holds a holding account whole (hold-book.ts): asked again while it runs, not only at boot. */
+  private settleAgain(acc: AccountState): void {
+    const at = Date.now()
+    if (this.cfg.shadow || at - (this.strandedAsked.get(acc.accountKey) ?? 0) < ENGINE_OP_PENDING_MS) return
+    this.strandedAsked.set(acc.accountKey, at)
+    void this.settleStranded(acc).catch((e) => logErr(`[engine ${acc.accountKey}] stranded ops not resolved, asked again in ${ENGINE_OP_PENDING_MS / 60_000} min:`, e))
+  }
+  private readonly strandedAsked = new Map<string, number>()
 
   private syncEngineOps(acc: AccountState, runner: Runner, moved?: OpRecord): void {
     let changed = false
