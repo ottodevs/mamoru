@@ -32,7 +32,7 @@ export const KNOWN: readonly Known[] = [
   { path: 'poolStats', why: SHADOW },
   { path: 'poolDepth', why: SHADOW },
   { path: 'recentReranges', why: 'the operator keeps the block of each as well' },
-  { path: 'deposits', why: 'a deposit counts at once in the Lab; the operator lists it until it is final' },
+  { path: 'deposits', why: 'the operator lists a deposit until it is final, and so what the action policy gives back of a mint; in the Lab both count at once' },
   { path: 'vaults', why: 'the operator reads every vault of the registry; the Lab those a bucket names' },
   { path: 'vaults[].assets', why: 'one share price for all accounts, between two readings', within: 1e-5 },
   { path: 'vaults[].maxWithdraw', why: 'one share price for all accounts, between two readings', within: 1e-5 },

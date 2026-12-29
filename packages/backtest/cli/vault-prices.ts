@@ -1,13 +1,14 @@
 // otto/mamoru#623: the share price of every USDC vault of the registry at a dataset's own blocks, read from the chain
 // (`convertToAssets`), for the runs of policies with a vault bucket.
 //   bun packages/backtest/cli/vault-prices.ts <dataset.json> --out <file> [--every-hours 12]
-// One Multicall3 per reading, a few dozen a month. Public archive endpoints, BACKFILL_RPC_URL as in backfill.ts.
+// One Multicall3 per reading, a few dozen a month. The archive nodes are BACKFILL_RPC_URL (archive.ts).
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { createPublicClient, http, parseAbi, type PublicClient } from 'viem'
 import { base } from 'viem/chains'
 import { baseRegistry } from '@mamoru/registry'
 import { decodeDataset, type DatasetJson } from '../src/dataset.ts'
 import { VAULT_PRICES_FORMAT } from '../src/vaults.ts'
+import { archiveUrls } from './archive.ts'
 
 const flag = (name: string) => (process.argv.includes(`--${name}`) ? process.argv[process.argv.indexOf(`--${name}`) + 1] : undefined)
 const file = process.argv[2]
@@ -21,8 +22,7 @@ const abi = parseAbi(['function convertToAssets(uint256 shares) view returns (ui
 
 const samples = decodeDataset(JSON.parse(readFileSync(file, 'utf8')) as DatasetJson).samples
 const picked = samples.filter((s, i) => i === 0 || i === samples.length - 1 || Math.floor(s.time / every) !== Math.floor(samples[i - 1]!.time / every))
-const urls = (process.env.BACKFILL_RPC_URL ?? 'https://base-mainnet.public.blastapi.io,https://base.gateway.tenderly.co,https://base-public.nodies.app').split(',').map((u) => u.trim()).filter(Boolean)
-const clients = urls.map((url) => createPublicClient({ chain: base, transport: http(url, { retryCount: 0, timeout: 20_000 }) }) as PublicClient)
+const clients = archiveUrls().map((url) => createPublicClient({ chain: base, transport: http(url, { retryCount: 0, timeout: 20_000 }) }) as PublicClient)
 
 const prices: Record<string, { time: number; price: number }[]> = {}
 const none = new Set<string>()

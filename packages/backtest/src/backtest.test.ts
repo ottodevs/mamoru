@@ -1,13 +1,14 @@
 import { describe, expect, test } from 'bun:test'
-import { conservadorLiveV2, policyHash } from '@mamoru/policy'
+import { archiveUrls } from '../cli/archive.ts'
+import { conservadorLiveV2, conservadorLiveV6, policyHash } from '@mamoru/policy'
 import { baseRegistry, entry } from '@mamoru/registry'
 import { sqrtRatioAtTick, token0InToken1 } from '@mamoru/uniswap-v3/quote'
-import { decodeDataset, encodeDataset } from './dataset.ts'
+import { countersBack, decodeDataset, encodeDataset } from './dataset.ts'
 import { POOLS, syntheticDataset } from './fixtures.ts'
 import { twapTick } from './observe.ts'
 import { runBacktest } from './run.ts'
 import type { PoolSample } from './types.ts'
-import { accrue, accrued, swapOut, type SimPosition } from './world.ts'
+import { accrue, accrued, accruedX128, apply, chargedOf, swapOut, type SimPosition, type World } from './world.ts'
 
 const USDC = 1_000_000n
 const Q128 = 1n << 128n
@@ -34,11 +35,35 @@ describe('fee accrual', () => {
     expect(accrued(position(), a, b)).toEqual({ fees0: 2_000_000n, fees1: 5_000_000n })
     // A position that is a thousandth of the pool barely dilutes: almost the full growth per unit.
     expect(accrued(position({ liquidity: 1_000n }), a, b)).toEqual({ fees0: 3_996n, fees1: 9_990n })
+    // The replay of a recorded account: the active liquidity has it already, and it takes its share whole.
+    const whole = accruedX128(position({ liquidity: 1_000n }), a, b, true)
+    expect([whole.fees0X128, whole.fees1X128].map((f) => f / Q128)).toEqual([4_000n, 10_000n])
   })
 
   test('in range at one end earns half, at neither end nothing', () => {
     expect(accrued(position(), a, { ...b, tick: 100 })).toEqual({ fees0: 1_000_000n, fees1: 2_500_000n })
     expect(accrued(position(), { ...a, tick: -101 }, { ...b, tick: 100 })).toEqual({ fees0: 0n, fees1: 0n })
+  })
+
+  test('with the counters of both ticks it earns what the pool counted inside its range, crossed or not', () => {
+    // The price left through the upper tick when the pool had counted 3, came back at 7, and it ends at 10.
+    const [was, is] = [sample({ outside: { [-100]: [Q128, 0n], [100]: [0n, 0n] } }), sample({ feeGrowthGlobal0X128: 10n * Q128, outside: { [-100]: [Q128, 0n], [100]: [4n * Q128, 0n] } })]
+    expect(accruedX128(position(), was, is, true).fees0X128 / Q128).toBe(6_000_000n)
+    // Diluted by itself when it was never in the pool.
+    expect(accrued(position(), was, is).fees0).toBe(3_000_000n)
+    // Out at the end: up to the crossing. Half of all would be 5.
+    const gone = { ...is, tick: 100, outside: { [-100]: [Q128, 0n], [100]: [3n * Q128, 0n] } } as const
+    expect(accruedX128(position(), was, gone, true).fees0X128 / Q128).toBe(3_000_000n)
+    // Below it at both ends, and it was inside in between.
+    const [under, still] = [{ ...was, tick: -101 }, { ...is, tick: -101, outside: { [-100]: [3n * Q128, 0n], [100]: [0n, 0n] } }] as const
+    expect(accruedX128(position(), under, still, true).fees0X128 / Q128).toBe(2_000_000n)
+    // One tick not read at one end, whichever: the estimate, as without them.
+    expect(accruedX128(position(), was, { ...gone, outside: { [-100]: [Q128, 0n] } }, true).fees0X128 / Q128).toBe(5_000_000n)
+    expect(accruedX128(position(), { ...was, outside: { [100]: [0n, 0n] } }, is, true).fees0X128 / Q128).toBe(10_000_000n)
+    // On its lower tick it is inside, and each token has its own counters.
+    const edge = [sample({ tick: -100, outside: { [-100]: [Q128, 2n * Q128], [100]: [0n, 0n] } }), sample({ tick: -100, feeGrowthGlobal0X128: 10n * Q128, feeGrowthGlobal1X128: 8n * Q128, outside: { [-100]: [3n * Q128, 5n * Q128], [100]: [0n, 0n] } })] as const
+    const both = accruedX128(position(), ...edge, true)
+    expect([both.fees0X128, both.fees1X128].map((f) => f / Q128)).toEqual([8_000_000n, 5_000_000n])
   })
 
   test('fractions of a unit carry over, so a small position earns what the sum of its intervals is worth', () => {
@@ -93,6 +118,25 @@ describe('swap model', () => {
     expect(swapOut(e, s, 'USDC', 0n)).toBe(0n)
   })
 
+  test('a replay pays for a mint what the pool takes, rounded up and never more than it was given', () => {
+    const [lower, upper] = [-67_600, -67_250], Q96 = 1n << 96n, [a, sp, b] = [sqrtRatioAtTick(lower), s.sqrtPriceX96, sqrtRatioAtTick(upper)]
+    const give = { USDC: 5_000n * USDC, cbBTC: 7_000_000n }
+    const mint = (charged: boolean) => {
+      const w = { balances: { ...give }, positions: [], nextTokenId: 1n } as unknown as World
+      expect(apply(w, { kind: 'enter_mint', pool: 'pool:USDC/cbBTC/500', grant: 'a', tickLower: lower, tickUpper: upper, amount0Desired: give.USDC, amount1Desired: give.cbBTC } as unknown as Parameters<typeof apply>[1], s, 0, 100, [], charged).ok).toBe(true)
+      return { L: w.positions[0]!.liquidity, usdc: give.USDC - w.balances.USDC!, btc: give.cbBTC - w.balances.cbBTC! }
+    }
+    const [quoted, taken] = [mint(false), mint(true)]
+    // The least the pool can be given for that liquidity, in whole units: x * b * sp >= L * 2^96 * (b - sp), y * 2^96 >= L * (sp - a).
+    const enough = (x: bigint, y: bigint) => [x * b * sp >= (taken.L << 96n) * (b - sp), y * Q96 >= taken.L * (sp - a)]
+    expect(enough(taken.usdc, taken.btc)).toEqual([true, true])
+    expect(enough(taken.usdc - 1n, taken.btc - 1n)).toEqual([false, false])
+    expect(taken).toEqual({ L: quoted.L, usdc: quoted.usdc + 1n, btc: quoted.btc + 1n })
+    expect(taken.usdc <= give.USDC && taken.btc <= give.cbBTC).toBe(true)
+    // Out of the range only one of the two is taken.
+    expect(chargedOf(sqrtRatioAtTick(-68_000), lower, upper, 10n ** 12n).amount1).toBe(0n)
+    expect(chargedOf(sqrtRatioAtTick(-67_000), lower, upper, 10n ** 12n).amount0).toBe(0n)
+  })
   test('a large swap moves the price against itself, in both directions', () => {
     const big = swapOut(e, s, 'USDC', 1_000_000n * USDC)
     const small = swapOut(e, s, 'USDC', 1_000n * USDC)
@@ -104,6 +148,33 @@ describe('swap model', () => {
 })
 
 describe('dataset', () => {
+  test('a script that reads the past has no node of its own: with none given it stops', () => {
+    const was = process.env.BACKFILL_RPC_URL
+    try {
+      for (const none of [undefined, '', ' , ']) {
+        if (none === undefined) delete process.env.BACKFILL_RPC_URL
+        else process.env.BACKFILL_RPC_URL = none
+        expect(archiveUrls).toThrow('BACKFILL_RPC_URL is not set')
+      }
+      process.env.BACKFILL_RPC_URL = 'http://127.0.0.1:1/a, http://127.0.0.1:1/b'
+      expect(archiveUrls()).toEqual(['http://127.0.0.1:1/a', 'http://127.0.0.1:1/b'])
+    } finally {
+      if (was === undefined) delete process.env.BACKFILL_RPC_URL
+      else process.env.BACKFILL_RPC_URL = was
+    }
+  })
+
+  test('a fee counter that goes back names both blocks: one of them has the state of another', () => {
+    const at = (block: number, ...pools: (Partial<PoolSample> | null)[]) => ({ block, hash: `0x${block}` as const, time: block, baseFeeWei: 0n, pools: pools.map((p) => p && sample(p)) })
+    const g0 = (feeGrowthGlobal0X128: bigint) => ({ feeGrowthGlobal0X128 })
+    const g1 = (feeGrowthGlobal1X128: bigint) => ({ feeGrowthGlobal1X128 })
+    expect(countersBack([at(1, g0(5n), g1(5n)), at(2, g0(5n), g1(6n)), at(3, g0(9n), g1(7n))])).toEqual([])
+    expect(countersBack([at(1, g0(5n)), at(2, g0(9n)), at(3, g0(7n)), at(4, g0(8n))])).toEqual([2, 3])
+    // In the other token, of the second pool, over a sample that does not have it.
+    expect(countersBack([at(1, {}, g1(5n)), at(2, {}, null), at(3, {}, g1(4n))])).toEqual([1, 3])
+    // It wraps at 2^256: that is an advance.
+    expect(countersBack([at(1, g0(2n ** 256n - 1n)), at(2, g0(3n))])).toEqual([])
+  })
   test('round trips through its file form and refuses changed content', () => {
     const ds = syntheticDataset({ samples: 5, growth: [3n, 5n, 7n] })
     const file = JSON.parse(JSON.stringify(encodeDataset(ds)))
@@ -239,6 +310,14 @@ describe('run', () => {
     expect(runBacktest(ds, conservadorLiveV2, { deposit: DEPOSIT + 1n }).resultHash).not.toBe(a.resultHash)
     const wider = { ...conservadorLiveV2, range: { ...conservadorLiveV2.range, widthTicks: 4000 } }
     expect(runBacktest(ds, wider, { deposit: DEPOSIT }).resultHash).not.toBe(a.resultHash)
+  }, SLOW)
+
+  test('what the replay of an account needed (otto/mamoru#623) changes no other run: the hashes are the ones from before it', () => {
+    const ds = syntheticDataset({ samples: 700, growth: GROWTH, tick: (k, i) => (k === 1 ? 4 * i : 0) })
+    const hashOf = (policy: Parameters<typeof runBacktest>[1], more: object = {}) => runBacktest(ds, policy, { deposit: DEPOSIT, ...more }).resultHash
+    expect(hashOf(conservadorLiveV2)).toBe('0x4ddf15f6724d4c0147c4b8ec8a21a1424f857f58e45105c44b69e73f64dbd007')
+    expect(hashOf(conservadorLiveV2, { harvest: { kind: 'savings', k: 5 } })).toBe('0x6923f1a0406170253ae185dc0c31116b136b9a2ed07655c9e3d7d5ceefff5d36')
+    expect(hashOf(conservadorLiveV6)).toBe('0xc5380b63f0c9d446bf5f5313e8eb72c69a57ebe93dffceea898c219da38d853b')
   }, SLOW)
 
   test('a later deposit is counted as money in, for the run and for the benchmark alike', () => {

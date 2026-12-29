@@ -7,7 +7,7 @@ import { proposalKey } from '../../../packages/scenarios/driver/engine.ts'
 import { compareReplay, type ReplayComparison, type Replayed } from '../../release/lib/replay.ts'
 import { merge, same, type Diff } from './compare.ts'
 import { KNOWN, knownOf, type Known } from './known.ts'
-import { PRIORITY_FEE, worldOf, type Review } from './record.ts'
+import { PRIORITY_FEE, worldOf, type Landings, type Review } from './record.ts'
 
 type Decision = ReturnType<typeof decide>
 const keyOf = (d: Decision) => (d.proposal ? proposalKey(d.proposal) : 'hold')
@@ -139,6 +139,9 @@ export type Span = {
   /** The run again with each harvest unknown to the books for as long as the operator did not know of it (otto/mamoru#626). It
    * never passes a span; one that passes with it is put down to that fault. */
   delayed?: Walk
+  /** That run, with each operation executed on the state right before the block it landed in: of `known` of the live ones, the
+   * others at their review. It never passes a span either: it says how much of the difference is when an operation lands. */
+  landed?: Walk & { known: number }
 } & Walk
 export type LevelC = { ok: boolean; spans: Span[]; faults: number; notRun: { account: number; reviews: number; why: string }[] }
 
@@ -146,8 +149,12 @@ const holdings = (r: Review) => ({ balances: r.obs.balances, positions: r.obs.po
 
 type Cut = { reviews: Review[]; start: string; end: string; topUps: { at: number; amount: bigint }[]; live: Op[]; refuse: number[] }
 
-/** An account's reviews cut where its state moved by something other than an operation of the engine or a deposit. */
-export function cutSpans(reviews: readonly Review[], index: ReadonlyMap<number, number>): Cut[] {
+/**
+ * An account's reviews cut where its state moved by something other than an operation of the engine or a deposit. `landed`:
+ * the block each operation landed in, by the block of its review. What the operator lists as a deposit in that block is what
+ * the action policy gives back of an operation; without `landed`, so is any that comes between the two reviews.
+ */
+export function cutSpans(reviews: readonly Review[], index: ReadonlyMap<number, number>, landed?: ReadonlyMap<number, number>): Cut[] {
   const out: Cut[] = []
   let cur: Cut | null = null
   for (const [n, y] of reviews.entries()) {
@@ -166,7 +173,8 @@ export function cutSpans(reviews: readonly Review[], index: ReadonlyMap<number, 
       const moved = !same(a, b)
       const sent = x.obs.account.nonceKey === y.obs.account.nonceKey ? y.obs.account.nonce - x.obs.account.nonce : -1n
       const got = (b.balances[savings] ?? 0n) - (a.balances[savings] ?? 0n)
-      const arrived = y.obs.deposits.filter((d) => d.token === savings && d.block > BigInt(x.block) && d.block <= BigInt(y.block)).reduce((s, d) => s + d.amount, 0n)
+      const own = (block: bigint) => landed?.get(x.block) === undefined || BigInt(landed.get(x.block)!) === block
+      const arrived = y.obs.deposits.filter((d) => d.token === savings && d.block > BigInt(x.block) && d.block <= BigInt(y.block) && !own(d.block)).reduce((s, d) => s + d.amount, 0n)
       const deposit = sent === 0n && got > 0n && same({ ...a, balances: { ...a.balances, [savings]: 0n } }, { ...b, balances: { ...b.balances, [savings]: 0n } })
       why = ''
       if (x.policyHash !== y.policyHash) why = 'its policy changed'
@@ -252,13 +260,13 @@ function byAccount(reviews: readonly Review[]): [number, Review[]][] {
   return [...by].sort((a, b) => a[0] - b[0])
 }
 
-/** The blocks of the reviews `samePath` walks. */
-export function walkedBlocks(reviews: readonly Review[], index: ReadonlyMap<number, number>): number[] {
-  const spans = byAccount(reviews).filter(([, all]) => !all.some((r) => r.obs.remote)).flatMap(([, all]) => cutSpans(all, index)).filter((c) => c.reviews.length > 1)
-  return [...new Set(spans.flatMap((c) => c.reviews.map((r) => r.block)))].sort((a, b) => a - b)
+/** The blocks `samePath` passes through: every reviewed one, of whatever account, and the one before each landing. */
+export function walkedBlocks(reviews: readonly Review[], index: ReadonlyMap<number, number>, landings: Landings | null = null): number[] {
+  const spans = byAccount(reviews).filter(([, all]) => !all.some((r) => r.obs.remote)).flatMap(([account, all]) => cutSpans(all, index, landings?.get(account))).filter((c) => c.reviews.length > 1)
+  return [...new Set([...reviews.map((r) => r.block), ...spans.flatMap((c) => c.live.flatMap((o) => landings?.get(c.reviews[0]!.account)?.get(o.block) ?? []).map((b) => b - 1))])].sort((a, b) => a - b)
 }
 
-export function samePath(reviews: readonly Review[], ds: Dataset, index: ReadonlyMap<number, number>, vaults: VaultMarkets, known: readonly Known[] = KNOWN): LevelC {
+export function samePath(reviews: readonly Review[], ds: Dataset, index: ReadonlyMap<number, number>, vaults: VaultMarkets, known: readonly Known[] = KNOWN, landings: Landings | null = null): LevelC {
   const out: LevelC = { ok: false, spans: [], faults: 0, notRun: [] }
   const id = (o: Op) => `${o.block}|${o.kind}|${o.pool}`
   const names = (ops: readonly Op[]) => ops.map((o) => `${o.kind}|${o.pool}`)
@@ -267,7 +275,7 @@ export function samePath(reviews: readonly Review[], ds: Dataset, index: Readonl
       out.notRun.push({ account, reviews: all.length, why: 'it has a sleeve on another chain' })
       continue
     }
-    for (const c of cutSpans(all, index)) {
+    for (const c of cutSpans(all, index, landings?.get(account))) {
       const first = c.reviews[0]!
       const last = c.reviews.at(-1)!
       if (c.reviews.length < 2) {
@@ -282,9 +290,9 @@ export function samePath(reviews: readonly Review[], ds: Dataset, index: Readonl
       const liveIds = new Set(c.live.map(id))
       // What the last review decided is not known to have landed: neither side acts on it.
       const reviewed = c.reviews.slice(0, -1)
-      const walk = (readAt?: ReadonlyMap<number, number>): Walk => {
+      const walk = (readAt?: ReadonlyMap<number, number>, landAt?: ReadonlyMap<number, number>): Walk => {
         const seen = new Map<number, Observation>()
-        const got = run(at(first), at(last), worldOf(first), { reviewAt: new Set(reviewed.map(at)), refuseAt: new Set(c.refuse), ...(readAt ? { readAt } : {}), onReview: (i, obs) => void seen.set(i, obs) }, c.topUps)
+        const got = run(at(first), at(last), worldOf(first), { reviewAt: new Set(reviewed.map(at)), refuseAt: new Set(c.refuse), ...(readAt ? { readAt } : {}), ...(landAt ? { landAt } : {}), onReview: (i, obs) => void seen.set(i, obs) }, c.topUps)
         const lab = got.ops.filter((o) => o.ok).map((o): Op => ({ kind: o.kind, pool: o.pool, time: o.time, block: o.block }))
         const labIds = new Set(lab.map(id))
         const end = got.series.value.at(-1)! + got.metrics.gas
@@ -299,9 +307,14 @@ export function samePath(reviews: readonly Review[], ds: Dataset, index: Readonl
       const late = strict.ok ? new Map<number, number>() : harvestsReadAt(c, index)
       const next = new Map(c.reviews.slice(1).map((r, k) => [at(c.reviews[k]!), at(r)]))
       const delayed = [...late].some(([h, read]) => read > next.get(h)!) ? walk(late) : undefined
+      const landAt = new Map(strict.ok ? [] : c.live.flatMap((o) => {
+        const on = index.get((landings?.get(account)?.get(o.block) ?? 0) - 1)
+        return on === undefined || on <= index.get(o.block)! ? [] : [[index.get(o.block)!, on] as const]
+      }))
+      const landed = landAt.size ? { ...walk(late, landAt), known: landAt.size } : undefined
       const fault = strict.ok ? undefined : delayed?.ok ? UNREAD_HARVEST : faultOf(c.reviews, ds, index, vaults, known)
       if (fault) out.faults++
-      out.spans.push({ account, policyId: first.policy.policyId, from: first.at, to: last.at, reviews: c.reviews.length, start: c.start, end: c.end, deposits: c.topUps.length, notLanded: c.refuse.length, value: { start: start.toString(), live: live.toString() }, ...strict, ...(fault ? { fault } : {}), ...(delayed ? { delayed } : {}) })
+      out.spans.push({ account, policyId: first.policy.policyId, from: first.at, to: last.at, reviews: c.reviews.length, start: c.start, end: c.end, deposits: c.topUps.length, notLanded: c.refuse.length, value: { start: start.toString(), live: live.toString() }, ...strict, ...(fault ? { fault } : {}), ...(delayed ? { delayed } : {}), ...(landed ? { landed } : {}) })
     }
   }
   out.ok = out.spans.some((s) => s.ok) && out.spans.every((s) => s.ok || s.fault)

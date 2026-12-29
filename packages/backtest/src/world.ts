@@ -1,7 +1,7 @@
 import { ReasonError, type Address } from '@mamoru/domain'
 import { amountsOf, type Observation, type PegState, type Proposal, type StageState } from '@mamoru/decide'
 import { baseRegistry, entry, type RegistryEntry, type RegistryName } from '@mamoru/registry'
-import { quoteMint, token0InToken1, token1InToken0 } from '@mamoru/uniswap-v3/quote'
+import { quoteMint, sqrtRatioAtTick, token0InToken1, token1InToken0 } from '@mamoru/uniswap-v3/quote'
 import type { Books, HoldState } from './books.ts'
 import type { PoolSample } from './types.ts'
 import { assetsOf, sharesOf, type VaultNow } from './vaults.ts'
@@ -80,20 +80,35 @@ export function valueIn(e: RegistryEntry, s: PoolSample, token: RegistryName, am
   throw new Error(`${e.name} does not price ${token} in ${savings}`)
 }
 
+/** The pool's fee growth inside a range, both tokens, as the pool computes it; null when one of its ticks was not read. */
+function growthInside(p: { tickLower: number; tickUpper: number }, s: PoolSample): [bigint, bigint] | null {
+  const [lower, upper] = [s.outside?.[p.tickLower], s.outside?.[p.tickUpper]]
+  if (!lower || !upper) return null
+  const inside = (all: bigint, k: 0 | 1) => all - (s.tick >= p.tickLower ? lower[k] : all - lower[k]) - (s.tick < p.tickUpper ? upper[k] : all - upper[k])
+  return [inside(s.feeGrowthGlobal0X128, 0), inside(s.feeGrowthGlobal1X128, 1)]
+}
+
 /**
  * Fees one position earned between two samples of its pool.
  *
  * `feeGrowthGlobal` is the fee per unit of active liquidity, already net of the protocol fee. The position was not in
  * the pool, so its share is its liquidity over the active liquidity plus itself. In range at both ends: the whole
  * interval. At one end only: half. At neither: nothing. A price that crosses the whole range between two samples is
- * not seen; denser samples shrink that error. The result is scaled by 2^128, as the counters are.
+ * not seen; denser samples shrink that error. With the counters of both its ticks read at both samples (`outside`), it is
+ * what the pool counted inside the range, and nothing is estimated. The result is scaled by 2^128, as the counters are.
+ * `inPool` (otto/mamoru#623): the replay of a recorded account, whose liquidity the counters already have.
  */
-export function accruedX128(p: SimPosition, a: PoolSample, b: PoolSample): { fees0X128: bigint; fees1X128: bigint } {
-  const halves = BigInt((inRange(a.tick, p) ? 1 : 0) + (inRange(b.tick, p) ? 1 : 0))
-  const active = (a.liquidity + b.liquidity) / 2n
-  if (halves === 0n || p.liquidity === 0n || active === 0n) return { fees0X128: 0n, fees1X128: 0n }
+export function accruedX128(p: SimPosition, a: PoolSample, b: PoolSample, inPool = false): { fees0X128: bigint; fees1X128: bigint } {
   const growth = (now: bigint, before: bigint) => (((now - before) % U256) + U256) % U256
-  const share = (g: bigint) => (p.liquidity * g * active * halves) / ((active + p.liquidity) * 2n)
+  const active = (a.liquidity + b.liquidity) / 2n
+  const [was, is] = [growthInside(p, a), growthInside(p, b)]
+  if (was && is) {
+    const share = (g: bigint) => (inPool || active === 0n ? p.liquidity * g : (p.liquidity * g * active) / (active + p.liquidity))
+    return { fees0X128: share(growth(is[0], was[0])), fees1X128: share(growth(is[1], was[1])) }
+  }
+  const halves = BigInt((inRange(a.tick, p) ? 1 : 0) + (inRange(b.tick, p) ? 1 : 0))
+  if (halves === 0n || p.liquidity === 0n || active === 0n) return { fees0X128: 0n, fees1X128: 0n }
+  const share = (g: bigint) => (inPool ? (p.liquidity * g * halves) / 2n : (p.liquidity * g * active * halves) / ((active + p.liquidity) * 2n))
   return { fees0X128: share(growth(b.feeGrowthGlobal0X128, a.feeGrowthGlobal0X128)), fees1X128: share(growth(b.feeGrowthGlobal1X128, a.feeGrowthGlobal1X128)) }
 }
 
@@ -104,8 +119,8 @@ export function accrued(p: SimPosition, a: PoolSample, b: PoolSample): { fees0: 
 }
 
 /** Credits one interval to the position, carrying the fraction of a unit to the next one. Returns the whole units credited. */
-export function accrue(p: SimPosition, a: PoolSample, b: PoolSample): { fees0: bigint; fees1: bigint } {
-  const f = accruedX128(p, a, b)
+export function accrue(p: SimPosition, a: PoolSample, b: PoolSample, inPool = false): { fees0: bigint; fees1: bigint } {
+  const f = accruedX128(p, a, b, inPool)
   const t0 = (p.rem0 ?? 0n) + f.fees0X128
   const t1 = (p.rem1 ?? 0n) + f.fees1X128
   const fees0 = t0 / Q128
@@ -161,8 +176,19 @@ function applyVault(w: World, p: Extract<Proposal, { kind: 'vault_deposit' | 'va
   return { ok: true, fees0: 0n, fees1: 0n, out }
 }
 
-/** One proposal of `decide`, executed the way the engine builds its calls. `s`: the proposal's pool; `vaults`: the policy's. */
-export function apply(w: World, p: Proposal, s: PoolSample | null, time: number, slippageBps: number, vaults: readonly VaultNow[] = []): Applied {
+/** What the pool takes for `liquidity`: each amount rounded up, where the quote of a mint rounds it down. */
+export function chargedOf(sp: bigint, tickLower: number, tickUpper: number, liquidity: bigint): { amount0: bigint; amount1: bigint } {
+  const up = (x: bigint, by: bigint) => (x + by - 1n) / by
+  const [a, b] = [sqrtRatioAtTick(tickLower), sqrtRatioAtTick(tickUpper)]
+  const s = sp < a ? a : sp > b ? b : sp
+  return { amount0: up(up((liquidity << 96n) * (b - s), b), s), amount1: up(liquidity * (s - a), Q96) }
+}
+
+/**
+ * One proposal of `decide`, executed the way the engine builds its calls. `s`: the proposal's pool; `vaults`: the policy's.
+ * `charged`: a mint costs what the pool takes, to the unit (a replay); without it, what its quote says, as every other result.
+ */
+export function apply(w: World, p: Proposal, s: PoolSample | null, time: number, slippageBps: number, vaults: readonly VaultNow[] = [], charged = false): Applied {
   // otto/mamoru#215: the Lab runs one chain; a bridge to another is not simulated here.
   if (p.kind === 'bridge_out') return { ok: false, detail: 'bridge_out is not simulated by the one-chain Lab' }
   if (p.kind === 'vault_deposit' || p.kind === 'vault_redeem') {
@@ -187,8 +213,9 @@ export function apply(w: World, p: Proposal, s: PoolSample | null, time: number,
       if (err instanceof ReasonError) return { ok: false, detail: `${err.code}${err.detail ? `: ${err.detail}` : ''}` }
       throw err
     }
-    debit(w, e.token0!, q.amount0)
-    debit(w, e.token1!, q.amount1)
+    const cost = charged ? chargedOf(s.sqrtPriceX96, p.tickLower, p.tickUpper, q.liquidity) : q
+    debit(w, e.token0!, cost.amount0)
+    debit(w, e.token1!, cost.amount1)
     w.positions.push({ tokenId: w.nextTokenId++, pool: p.pool, tickLower: p.tickLower, tickUpper: p.tickUpper, liquidity: q.liquidity, owed0: 0n, owed1: 0n })
     return none
   }
@@ -204,8 +231,9 @@ export function apply(w: World, p: Proposal, s: PoolSample | null, time: number,
       if (err instanceof ReasonError) return { ok: false, detail: `${err.code}${err.detail ? `: ${err.detail}` : ''}` }
       throw err
     }
-    debit(w, e.token0!, q.amount0)
-    debit(w, e.token1!, q.amount1)
+    const cost = charged ? chargedOf(s.sqrtPriceX96, p.tickLower, p.tickUpper, q.liquidity) : q
+    debit(w, e.token0!, cost.amount0)
+    debit(w, e.token1!, cost.amount1)
     pos.liquidity += q.liquidity
     return none
   }

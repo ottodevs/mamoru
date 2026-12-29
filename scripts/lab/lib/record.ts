@@ -83,6 +83,59 @@ export function readLogs(dir: string): { texts: string[]; policies: string } {
   throw new Error(`no replay log could be read in ${dir}`)
 }
 
+/** Per account, for each review whose operation landed: the block it landed in. */
+export type Landings = ReadonlyMap<number, ReadonlyMap<number, number>>
+
+/**
+ * From the operator's state file, which the record does not say: the one confirmed operation of that kind and pool between a
+ * review and the next one of the account. Null when `dir` has no state file.
+ */
+export function readLandings(dir: string, reviews: readonly Review[]): Landings | null {
+  let text: string
+  try {
+    text = readFileSync(join(dir, 'accounts.json'), 'utf8')
+  } catch {
+    return null
+  }
+  const { accounts } = JSON.parse(text) as { accounts: Record<string, { ctx: { address: string }; ops: { opId: string; state: string; block?: number; step?: string; pool?: string }[] }> }
+  const ops = new Map(Object.values(accounts).map((a) => [a.ctx.address.toLowerCase(), a.ops.filter((o) => o.opId.startsWith('eng-') && o.state === 'confirmed' && o.block !== undefined)]))
+  const out = new Map<number, Map<number, number>>()
+  const last = new Map<number, Review>()
+  for (const r of reviews) {
+    const x = last.get(r.account)
+    last.set(r.account, r)
+    if (!x?.decision.proposal) continue
+    const [kind, ...pool] = x.decision.proposal.split('|')
+    const hit = (ops.get(x.obs.account.address.toLowerCase()) ?? []).filter((o) => o.block! > x.block && o.block! <= r.block && o.step === kind && o.pool === pool.join('|'))
+    if (hit.length === 1) out.set(r.account, (out.get(r.account) ?? new Map<number, number>()).set(x.block, hit[0]!.block!))
+  }
+  return out
+}
+
+/**
+ * The fee counters of the ticks that bound the recorded positions, one line a block after the first (`mamoru-ticks-v1`). For
+ * a dataset of reads, before `liveDataset`: against a pool counter that is only estimated, one of a tick can go backwards.
+ */
+export function withTicks(ds: Dataset, text: string): { ds: Dataset; read: number } {
+  const [head, ...lines] = text.split('\n').filter(Boolean).map((l) => JSON.parse(l) as unknown)
+  const { format, ticks } = head as { format?: string; ticks: { pool: RegistryName; tick: number }[] }
+  if (format !== 'mamoru-ticks-v1') throw new Error(`unknown format of ticks ${String(format)}`)
+  const at = new Map((lines as { block: number; hash: string; ticks: (string[] | null)[] }[]).map((l) => [l.block, l]))
+  let read = 0
+  const samples = ds.samples.map((s) => {
+    const l = at.get(s.block)
+    if (!l) return s
+    if (l.hash !== s.hash) throw new Error(`block ${s.block} has another hash in the ticks`)
+    read++
+    return { ...s, pools: s.pools.map((p, k) => {
+      // One not initialized yet has no counter: what a position earns up to its mint is estimated as without ticks.
+      const outside = Object.fromEntries(ticks.flatMap((t, i) => (t.pool === ds.pools[k] && l.ticks[i]?.[3] === '1' ? [[t.tick, [BigInt(l.ticks[i][1]!), BigInt(l.ticks[i][2]!)] as const]] : [])))
+      return p && { ...p, outside }
+    }) }
+  })
+  return { ds: makeDataset(ds.chainId, ds.pools, samples), read }
+}
+
 /**
  * The chain at every reviewed block, over `chain`: a dataset of public reads (cli/backfill.ts) that starts at least a day
  * and a half hour before the reviews it covers. Price, mean tick, active liquidity and base fee are the recorded ones. The
@@ -91,7 +144,7 @@ export function readLogs(dir: string): { texts: string[]; policies: string } {
  * block that has another price or liquidity than the record is not used (`misread`): public nodes do answer with the state
  * of another block now and then, and its counters are as wrong.
  */
-export function liveDataset(reviews: readonly Review[], chain: Dataset): { ds: Dataset; index: ReadonlyMap<number, number>; outside: number; misread: number } {
+export function liveDataset(reviews: readonly Review[], chain: Dataset): { ds: Dataset; index: ReadonlyMap<number, number>; outside: number; misread: number; estimated: number } {
   const first = chain.samples[0]!
   const last = chain.samples.at(-1)!
   const recorded = new Map<number, Sample>()
@@ -157,7 +210,7 @@ export function liveDataset(reviews: readonly Review[], chain: Dataset): { ds: D
     return seen ? { ...s, pools: s.pools.map((p, k) => (p && seen.pools[k]?.twap ? { ...p, twap: seen.pools[k].twap } : p)) } : s
   })
   const samples = [...known, ...between].sort((a, b) => a.block - b.block)
-  return { ds: makeDataset(chain.chainId, chain.pools, samples), index: new Map(samples.map((s, i) => [s.block, i])), outside, misread: chain.samples.length - reads.length }
+  return { ds: makeDataset(chain.chainId, chain.pools, samples), index: new Map(samples.map((s, i) => [s.block, i])), outside, misread: chain.samples.length - reads.length, estimated: between.length }
 }
 
 /**

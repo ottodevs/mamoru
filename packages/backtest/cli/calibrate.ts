@@ -9,6 +9,7 @@ import { base } from 'viem/chains'
 import { baseRegistry, address, entry, nameOf } from '@mamoru/registry'
 import { decodeDataset, type DatasetJson } from '../src/dataset.ts'
 import { accrue, valueIn, type SimPosition } from '../src/world.ts'
+import { archiveUrls } from './archive.ts'
 
 const npmAbi = parseAbi([
   'function balanceOf(address owner) view returns (uint256)',
@@ -35,7 +36,7 @@ for (const event of ['uncaughtException', 'unhandledRejection'] as const) {
 }
 
 const ds = decodeDataset(JSON.parse(readFileSync(args('dataset')[0]!, 'utf8')) as DatasetJson)
-const client = createPublicClient({ chain: base, transport: http(process.env.BACKFILL_RPC_URL ?? 'https://mainnet.base.org', { retryCount: 4, retryDelay: 800, timeout: 30_000 }) }) as PublicClient
+const client = createPublicClient({ chain: base, transport: http(archiveUrls()[0], { retryCount: 4, retryDelay: 800, timeout: 30_000 }) }) as PublicClient
 const npm = address('NonfungiblePositionManager', baseRegistry)
 
 async function collectable(owner: Address, tokenId: bigint, block: bigint): Promise<[bigint, bigint] | null> {
