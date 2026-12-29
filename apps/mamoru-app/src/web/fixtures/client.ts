@@ -219,11 +219,23 @@ const sessionNow = (): SessionView => ({ ...fixtureSession, ...(withdrawTiers ? 
 const isMonad = (k: string | undefined) => k === MONAD_FIXTURE_KEY
 // &vsidledelay=<ms> (dev only, otto/mamoru#519): GET .../vs-idle answers that late, to see the top row's skeletons;
 // &vsidlefail=<n>: its first n reads of this page fail (503), as the heavy first load after a reload did.
+// &vsidlefailafter=<n> (otto/mamoru#633): its first n reads answer, every later one fails (503), as a read does when the phone
+// comes back to the page with its network still waking.
 const vsIdleDelayMs = liveGate && typeof location !== 'undefined' ? Number(new URLSearchParams(location.search).get('vsidledelay') ?? 0) || 0 : 0
 let vsIdleFailsLeft = liveGate && typeof location !== 'undefined' ? Number(new URLSearchParams(location.search).get('vsidlefail') ?? 0) || 0 : 0
 /** One vs-idle read: marked (a browser check counts them: switching the benchmark token must make none); true when it is to fail. */
+let vsIdleAnswers = liveGate && typeof location !== 'undefined' ? Number(new URLSearchParams(location.search).get('vsidlefailafter') ?? 0) || 0 : 0
+const vsIdleFailAfter = vsIdleAnswers > 0
+// &vsidlefailfor=<n> (with vsidlefailafter): only n reads fail, then it answers again (the recovery); default: every later one fails.
+let vsIdleFailsFor = liveGate && typeof location !== 'undefined' ? Number(new URLSearchParams(location.search).get('vsidlefailfor') ?? 0) || Infinity : Infinity
 const vsIdleReadFails = (): boolean => {
   if (typeof performance !== 'undefined') performance.mark?.('fixture:vs-idle')
+  if (vsIdleFailAfter) {
+    // Counted apart from the performance mark: a browser check that fakes the clock still reads it.
+    const w = globalThis as { __vsIdleReads?: number }
+    w.__vsIdleReads = (w.__vsIdleReads ?? 0) + 1
+    if (vsIdleAnswers-- <= 0) return vsIdleFailsFor-- > 0
+  }
   return vsIdleFailsLeft-- > 0
 }
 // ?renewdue (dev only): a running account whose approval ends in 10 days. Home asks for the renewal on arrival (#148).

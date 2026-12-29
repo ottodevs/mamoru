@@ -45,3 +45,56 @@ test('switching the token: no request, no read, no skeleton; each token its own 
   expect(await reads(page)).toBe(before)
   expect(seen.size).toBe(4)
 })
+
+// otto/mamoru#633: a read that fails after one that worked (back on the page with the network still waking) leaves the last
+// good answer on screen: the pill stays, never n/a. `vsidlefailafter=1`: the first read answers, every later one fails.
+test('the 5-minute poll fails after an answer: the pill keeps its figure', async ({ page }) => {
+  await page.clock.install()
+  await page.goto('/?bench&vsidlefailafter=1')
+  await expect(page.getByTestId('vs-idle-toggle')).toBeVisible({ timeout: 10_000 })
+  // The figure counts up when it arrives: read it once it has settled.
+  await page.waitForTimeout(1_800)
+  const figure = await page.getByTestId('vs-idle-net').innerText()
+  const counted = () => page.evaluate(() => (window as unknown as { __vsIdleReads?: number }).__vsIdleReads ?? 0)
+  const before = await counted()
+  await page.clock.fastForward(5 * 60_000 + 1_000)
+  // The poll asks again and fails (its two retries take a few seconds): the figure never turns to n/a.
+  await expect.poll(counted, { timeout: 15_000 }).toBeGreaterThan(before)
+  await page.clock.runFor(8_000)
+  await expect(page.getByTestId('vs-idle-toggle')).toBeVisible()
+  await expect(page.getByTestId('vs-idle')).not.toContainText('n/a')
+  expect(await page.getByTestId('vs-idle-net').innerText()).toBe(figure)
+})
+
+// otto/mamoru#633: the old figure says its age while the latest read failed, goes when a read answers again, and is n/a past 30 minutes.
+test('failures in a row: the figure stays with its age; the first read that answers takes the note away', async ({ page }) => {
+  await page.clock.install()
+  await page.goto('/?bench&vsidlefailafter=1&vsidlefailfor=4')
+  await expect(page.getByTestId('vs-idle-toggle')).toBeVisible({ timeout: 10_000 })
+  await page.waitForTimeout(1_800)
+  const figure = await page.getByTestId('vs-idle-net').innerText()
+  await expect(page.getByTestId('vs-idle-old')).toHaveCount(0)
+  await page.clock.fastForward(5 * 60_000 + 1_000)
+  await page.clock.runFor(8_000)
+  await expect(page.getByTestId('vs-idle-old')).toContainText('vs USDC: last read 5 min ago')
+  await expect(page.getByTestId('vs-idle-toggle')).toBeVisible()
+  expect(await page.getByTestId('vs-idle-net').innerText()).toBe(figure)
+  // The retries fail again (four failures in all), the next read answers.
+  await page.clock.runFor(60_000)
+  await expect(page.getByTestId('vs-idle-old')).toHaveCount(0)
+  await expect(page.getByTestId('vs-idle-toggle')).toBeVisible()
+})
+
+test('failing for good: past 30 minutes the pill is n/a, and no note', async ({ page }) => {
+  await page.clock.install()
+  await page.goto('/?bench&vsidlefailafter=1')
+  await expect(page.getByTestId('vs-idle-toggle')).toBeVisible({ timeout: 10_000 })
+  await page.clock.fastForward(5 * 60_000 + 1_000)
+  await page.clock.runFor(8_000)
+  await expect(page.getByTestId('vs-idle-old')).toBeVisible()
+  // 31 minutes on, the next poll fails again: the answer is past its limit.
+  await page.clock.fastForward(31 * 60_000)
+  await page.clock.runFor(8_000)
+  await expect(page.getByTestId('vs-idle-net')).toHaveText('n/a')
+  await expect(page.getByTestId('vs-idle-old')).toHaveCount(0)
+})

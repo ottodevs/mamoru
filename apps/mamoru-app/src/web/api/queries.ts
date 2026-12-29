@@ -274,6 +274,26 @@ export function vsIdleQuery(api: Pick<ApiClient, 'vsIdle'>, accountKey: string |
   }
 }
 
+/** How long the last good vs-idle answer stands when the reads after it fail; past it the figures are n/a. */
+export const VS_IDLE_MAX_OLD_MS = 30 * 60_000
+type VsIdleRead<T> = { data: T | undefined; isError?: boolean; dataUpdatedAt?: number }
+/**
+ * otto/mamoru#633: what the page shows of a vs-idle query. A read that fails after one that worked (a poll or a return to the
+ * tab while the phone's network is still waking, a Worker error) leaves the query in `error` with the last good answer still in
+ * `data`: that answer stands, for VS_IDLE_MAX_OLD_MS at most, and the page says how old it is (`vsIdleOldSince`), instead of the
+ * pill turning to n/a at the first failure. Only a query that never answered, or whose answer is past the limit, shows n/a.
+ */
+export function vsIdleShown<T>(q: VsIdleRead<T>, now: number = Date.now()): T | null {
+  if (q.data === undefined) return null
+  if (q.isError && q.dataUpdatedAt !== undefined && now - q.dataUpdatedAt > VS_IDLE_MAX_OLD_MS) return null
+  return q.data
+}
+
+/** When the answer on screen was read, as an ISO time, only while the latest read failed (then the page names its age). */
+export function vsIdleOldSince<T>(q: VsIdleRead<T>, now: number = Date.now()): string | null {
+  return q.isError && q.dataUpdatedAt && vsIdleShown(q, now) !== null ? new Date(q.dataUpdatedAt).toISOString() : null
+}
+
 export function useVsIdle(accountKey: string | undefined, benchmarks = false) {
   const api = useApi()
   // otto/mamoru#519: `benchmarks` only while the session says the /ops flag vs_benchmarks covers the account.

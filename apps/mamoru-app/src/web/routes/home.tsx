@@ -2,7 +2,7 @@ import type { ApyView, FundingView, PoolsResponse, WorkedView, Hex0x, MoneyInFli
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Fragment, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { ApiRequestError, useApi } from '../api/client.ts'
-import { depositArrived, engineStepMoved, FUNDING_IDLE_MS, fundingInterval, queryKeys, useApy, useEthereumSibling, useFreshFunding, useFunding, useOps, useOtherChains, useStrategy, useBridgeOut, usePools, useSession, usePrefetchStats, useStats, useVsIdle, useWithdrawAssets, useYieldLedger } from '../api/queries.ts'
+import { depositArrived, engineStepMoved, FUNDING_IDLE_MS, fundingInterval, queryKeys, useApy, useEthereumSibling, useFreshFunding, useFunding, useOps, useOtherChains, useStrategy, useBridgeOut, usePools, useSession, usePrefetchStats, useStats, useVsIdle, vsIdleOldSince, vsIdleShown, useWithdrawAssets, useYieldLedger } from '../api/queries.ts'
 import { AssetPicker } from '../components/asset-picker.tsx'
 import { PriceDivergenceNotice } from '../components/price-divergence-notice.tsx'
 import { WithdrawReview } from '../components/withdraw-review.tsx'
@@ -71,6 +71,8 @@ export const homeCopy = {
   totalTip: 'Everything your account holds on Base and Monad: positions, vault, uncollected fees and money not placed yet.',
   // otto/mamoru#208: the live read failed (the operator unreachable, incident #205); the last snapshot stands in.
   pastReading: (ago: string) => `Last reading ${ago} ago`,
+  /** otto/mamoru#633: the vs USDC figures are the last good read, the latest one failed. */
+  vsIdleOld: (ago: string) => `vs USDC: last read ${ago} ago`,
   pastTitle: 'Mamoru cannot read your account right now.',
   pastBody: 'Your money stays in your account on-chain. The balance above is the last reading; actions return when the live read does. Retrying.',
   // otto/mamoru#238: the operator does not answer, so the Worker read the account on-chain. Nothing about the engine is known.
@@ -292,6 +294,7 @@ export function Balance({
   s,
   vsIdle = null,
   vsIdleLoading = false,
+  vsIdleOld = null,
   mamoruAprPct = null,
   onAdd,
   onWithdraw,
@@ -309,6 +312,8 @@ export function Balance({
   vsIdle?: VsIdleView | null
   /** otto/mamoru#519: the vs-idle read has no answer yet (first read, retries included): skeletons instead of n/a. */
   vsIdleLoading?: boolean
+  /** otto/mamoru#633: ISO time of the vs-idle answer shown while the latest read failed. */
+  vsIdleOld?: string | null
   /** The Mamoru average the APR shows during the account's first 30 days. */
   mamoruAprPct?: number | null
   onAdd: () => void
@@ -336,6 +341,11 @@ export function Balance({
       {shownPast ? (
         <p className="past-reading" data-testid="past-reading">
           {homeCopy.pastReading(agoText(shownPast.readAt))}
+        </p>
+      ) : null}
+      {vsIdleOld && !shownPast ? (
+        <p className="past-reading" data-testid="vs-idle-old" role="status">
+          {homeCopy.vsIdleOld(agoText(vsIdleOld))}
         </p>
       ) : null}
       {transfers.length ? (
@@ -2506,7 +2516,8 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
           <Balance
             actions={false}
             s={s}
-            vsIdle={vsIdle.isError || past ? null : (vsIdle.data ?? null)}
+            vsIdle={past ? null : vsIdleShown(vsIdle)}
+            vsIdleOld={past ? null : vsIdleOldSince(vsIdle)}
             vsIdleLoading={!past && vsIdle.isPending}
             mamoruAprPct={apy.data?.monthlyPct ?? null}
             onAdd={addMoney}
@@ -2537,7 +2548,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
             {noPositions ? (
               <IdleNote s={whole!.s} monad={hasMonad} gasWei={f.active ? f.eth : undefined} savingsWait={f.engine?.savingsWait} />
             ) : (
-              <Working plan={plan} rejoin={rejoin} f={whole!.f} poolReads={pools.data} monad={hasMonad} s={whole!.s} apy={apy.data} pools={vsIdle.isError ? null : (vsIdle.data?.pools ?? null)} savingsUsd={vsIdle.isError ? 0 : (vsIdle.data?.savingsUsd ?? 0)} firstDays={!vsIdle.isError && vsIdle.data?.apr.reason === 'first-30-days'} price={price} otherChainsUsdc={otherChainsUsdc} stuckInFrame onStart={null} />
+              <Working plan={plan} rejoin={rejoin} f={whole!.f} poolReads={pools.data} monad={hasMonad} s={whole!.s} apy={apy.data} pools={vsIdleShown(vsIdle)?.pools ?? null} savingsUsd={vsIdleShown(vsIdle)?.savingsUsd ?? 0} firstDays={vsIdleShown(vsIdle)?.apr.reason === 'first-30-days'} price={price} otherChainsUsdc={otherChainsUsdc} stuckInFrame onStart={null} />
             )}
           </>
         )

@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { QueryClient, QueryObserver } from '@tanstack/react-query'
 import { ApiRequestError } from '../../src/web/api/client.ts'
-import { vsIdleQuery } from '../../src/web/api/queries.ts'
+import { VS_IDLE_MAX_OLD_MS, vsIdleOldSince, vsIdleQuery, vsIdleShown } from '../../src/web/api/queries.ts'
 import { TopRow } from '../../src/web/components/top-row.tsx'
 import { vsIdleFixture } from '../../src/web/fixtures/client.ts'
 import { render } from './render.ts'
@@ -129,5 +129,78 @@ describe('vs-idle query edges (#519 round 2 review)', () => {
     const o = vsIdleQuery({ vsIdle: async () => v } as never, 'k2', true)
     expect(o.placeholderData(v, { queryKey: ['vs-idle', 'k1', 'benchmarks'] })).toBeUndefined()
     expect(o.placeholderData(v, { queryKey: ['vs-idle', 'k2', 'usdc'] })).toBe(v)
+  })
+})
+
+// otto/mamoru#633: "vs USDC" sometimes missing. A read that fails after one that worked (a poll, or the phone back to the tab
+// with its network still waking) leaves the query in `error` with the last good answer in `data`; the page dropped it and
+// showed n/a until the next read, 15 s on.
+describe('the pill after a failed refetch (#633)', () => {
+  test('error with the last good answer in hand: the answer stands; a query that never answered shows nothing', async () => {
+    let fail = false
+    const api = { vsIdle: async () => (fail ? Promise.reject(new ApiRequestError(503, null)) : v) }
+    const qc = new QueryClient()
+    const opts = { ...vsIdleQuery(api as never, 'k', true), retry: false as const, refetchInterval: false as const }
+    const obs = new QueryObserver(qc, opts as never)
+    const unsub = obs.subscribe(() => {})
+    while (obs.getCurrentResult().status !== 'success') await new Promise((r) => setTimeout(r, 5))
+    fail = true
+    await obs.refetch()
+    const r = obs.getCurrentResult()
+    // The cause: TanStack keeps `data` next to the error, and `isError` is true.
+    expect(r.isError).toBe(true)
+    expect(r.data).toEqual(v)
+    expect(vsIdleShown(r)).toEqual(v)
+    // Rendered from what the page now passes, the pill is there, not n/a.
+    const { html, text } = render(<TopRow v={vsIdleShown(r) as typeof v | null} loading={false} total="1,039.16" mamoruAprPct={null} />)
+    expect(html).toContain('data-testid="vs-idle-toggle"')
+    expect(text).not.toContain('n/a')
+    unsub()
+    qc.clear()
+    const never = new QueryClient()
+    const o2 = new QueryObserver(never, { ...opts, queryKey: ['vs-idle', 'other', 'usdc'] } as never)
+    const u2 = o2.subscribe(() => {})
+    await o2.refetch()
+    expect(vsIdleShown(o2.getCurrentResult())).toBeNull()
+    u2()
+    never.clear()
+  })
+})
+
+describe('how long the last good answer stands (#633)', () => {
+  const at = 1_000_000
+  const failed = { data: v, isError: true, dataUpdatedAt: at }
+  test('while the latest read failed: shown with its age, until the limit; past it, n/a', () => {
+    expect(vsIdleShown(failed, at + 60_000)).toEqual(v)
+    expect(vsIdleOldSince(failed, at + 60_000)).toBe(new Date(at).toISOString())
+    expect(vsIdleShown(failed, at + VS_IDLE_MAX_OLD_MS)).toEqual(v)
+    expect(vsIdleShown(failed, at + VS_IDLE_MAX_OLD_MS + 1)).toBeNull()
+    expect(vsIdleOldSince(failed, at + VS_IDLE_MAX_OLD_MS + 1)).toBeNull()
+  })
+  test('a good latest read has no age to say and no limit', () => {
+    const ok = { data: v, isError: false, dataUpdatedAt: at }
+    expect(vsIdleShown(ok, at + 10 * VS_IDLE_MAX_OLD_MS)).toEqual(v)
+    expect(vsIdleOldSince(ok, at + 60_000)).toBeNull()
+  })
+  test('several failures in a row, then a read that answers: the note goes', async () => {
+    let calls = 0
+    const api = { vsIdle: async () => (++calls <= 1 || calls > 5 ? v : Promise.reject(new ApiRequestError(503, null))) }
+    const qc = new QueryClient()
+    const opts = { ...vsIdleQuery(api as never, 'k', true), retry: false as const, refetchInterval: false as const }
+    const obs = new QueryObserver(qc, opts as never)
+    const unsub = obs.subscribe(() => {})
+    while (obs.getCurrentResult().status !== 'success') await new Promise((r) => setTimeout(r, 5))
+    for (let i = 0; i < 4; i++) {
+      await obs.refetch()
+      const r = obs.getCurrentResult()
+      expect(vsIdleShown(r)).toEqual(v)
+      expect(vsIdleOldSince(r)).not.toBeNull()
+    }
+    await obs.refetch()
+    const ok = obs.getCurrentResult()
+    expect(ok.isError).toBe(false)
+    expect(vsIdleOldSince(ok)).toBeNull()
+    unsub()
+    qc.clear()
   })
 })
