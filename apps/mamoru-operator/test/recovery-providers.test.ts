@@ -18,6 +18,8 @@ type Node = {
   heads?: bigint[]
   /** How it answers for a hash it does not have: a JSON-RPC error, with the HTTP status it comes with. */
   unknown?: { code: number; message: string; http?: number } | 'answers'
+  /** It says that of every hash, its own head's included. */
+  noHash?: true
   /** It runs a call by hash in its latest block. */
   ignoresHash?: true
   /** It has the state of its last blocks alone, and not of the final one. */
@@ -26,6 +28,7 @@ type Node = {
   down?: number
 }
 const refusal: { code: number; message: string; http?: number } = { code: -32000, message: 'header for hash not found' }
+const MONAD_SAYS = 'Block requested not found. Request might be querying historical state that is not available. If possible, reformulate query to point to more recent blocks'
 let server: ReturnType<typeof Bun.serve>
 const nodes = new Map<string, Node>()
 
@@ -37,7 +40,7 @@ const answer = (node: Node, url: string, method: string, params: unknown[]): { r
   if (method === 'eth_getBlockByNumber') return { result: block(params[0] === 'latest' ? latest() : params[0] !== 'finalized' ? BigInt(params[0] as string) : node.final === 'latest' ? latest() : (node.final ?? HEAD - 6_000n)) }
   const { blockHash } = params[1] as { blockHash: Hex }
   const known = BigInt(blockHash) - (1n << 200n)
-  if (known < 0n || known > top) {
+  if (known < 0n || known > top || node.noHash) {
     if (node.unknown !== 'answers') {
       const { code, message, http } = node.unknown ?? refusal
       return { error: { code, message: `${message} (${url})` }, ...(http ? { http } : {}) }
@@ -96,8 +99,10 @@ describe('the check of the providers (#613, condition 7)', () => {
     const cases: Array<[NonNullable<Node['unknown']>, string[]]> = [
       [{ code: -32001, message: 'block not found: hash 0xab' }, []],
       [{ code: -32000, message: 'hash 0xab is not currently canonical' }, []],
-      // Monad's nodes, with the code of a request they do not understand.
-      [{ code: -32602, message: 'Block requested not found. Request might be querying historical state that is not available. If possible, reformulate query to point to more recent blocks' }, []],
+      // Monad's nodes, with the code of a request they do not understand or with one of their own.
+      [{ code: -32602, message: MONAD_SAYS }, []],
+      [{ code: -32014, message: MONAD_SAYS }, []],
+      [{ code: -32602, message: 'header not found' }, []],
       // The same with an HTTP status of its own.
       [{ code: -32000, message: 'Unknown block', http: 400 }, []],
       ['answers', both('it answered for a block that does not exist')],
@@ -107,16 +112,24 @@ describe('the check of the providers (#613, condition 7)', () => {
       // It names a block, and what it does not know is the parameter: it reads its latest state, whatever the hash.
       [{ code: -32000, message: 'unknown blockHash parameter' }, both('a request it does not understand (JSON-RPC error -32000)')],
       [{ code: -32000, message: 'block hash not supported, unknown field' }, both('a request it does not understand (JSON-RPC error -32000)')],
-      [{ code: -32601, message: 'block lookup not found' }, both('a request it does not understand (JSON-RPC error -32601)')],
+      [{ code: -32601, message: 'the method for this block does not exist' }, both('a request it does not understand (JSON-RPC error -32601)')],
+      [{ code: -32600, message: 'refused' }, both('a request it does not understand (JSON-RPC error -32600)')],
       [{ code: -32603, message: 'internal', http: 502 }, both('JSON-RPC error -32603')],
     ]
     const ran = await Promise.all(cases.map(([unknown]) => script([{ unknown }])))
     expect(ran.map(({ lines }, i) => [cases[i]![0], failed(lines)])).toEqual(cases)
   }, SLOW)
 
+  test('one that says "no such block" of its own head too has not shown that it reads hashes', async () => {
+    const { lines } = await script([{ noHash: true, unknown: { code: -32602, message: MONAD_SAYS } }])
+    const unread = ['state of the head by its hash', 'a nonce by the hash of the head', 'a call by hash runs in that block', 'state of the same block, later'].map((l) => `${l}: unknown block`)
+    const unproven = ['code', 'a call', 'a nonce'].map((l) => `${l} at a hash no block has is refused: not asked: it fails the same request for a block it has`)
+    expect(failed(lines)).toEqual([...unread, ...unproven])
+  }, SLOW)
+
   test('a provider that runs a call in its latest block, that calls its head final, or that is far behind, fails', async () => {
     const [ignores, eager, slow] = await Promise.all([script([{ ignoresHash: true }]), script([{ final: HEAD }]), script([{ final: HEAD - 9_500n }])])
-    expect(failed(ignores.lines)).toEqual(['a call by hash runs in that block: it ran in another block'])
+    expect(failed(ignores.lines)).toEqual(['a call by hash runs in that block: it ran in another block', 'a call at a hash no block has is refused: not asked: it fails the same request for a block it has'])
     // Base has a block every 200 ms: 1,500 of them are 5 minutes and 9,000 are 30.
     expect(failed(eager.lines)).toEqual(['finality is 0 blocks behind the head: under 1500: it calls blocks final that are not, or its nodes are not at one block'])
     expect(failed(slow.lines)).toEqual(['finality is 9500 blocks behind the head: over 9000'])

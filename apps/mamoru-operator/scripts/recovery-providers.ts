@@ -38,10 +38,11 @@ export const CHAINS: Readonly<Record<number, Chain>> = {
 /** What went wrong, in words of this file. */
 class Said extends Error {}
 
-/** How nodes say that they have no block of a hash, or not on their chain: go-ethereum, reth, erigon, nethermind, monad. */
+/**
+ * How nodes say that they have no block of a hash, or not on their chain: go-ethereum, reth, erigon, nethermind, monad. The words
+ * and not the code: Monad's nodes give it with -32602 (invalid params) or with -32014, for a request they understood.
+ */
 const UNKNOWN_BLOCK = /(header|block|hash)\b[^.]{0,80}(not found|not (currently )?canonical|unknown|does ?n[o']t exist)|unknown block\b|resource not found/i
-/** Monad's node says so with the code of invalid params, for a request it understood. */
-const UNKNOWN_BLOCK_MONAD = /block requested not found/i
 /** What a node says of a request it does not understand, whatever else is in the sentence: it never looked for the block. */
 const NOT_UNDERSTOOD = /param|argument|field|unsupported|not supported|unmarshal|deserializ|method/i
 /** The JSON-RPC codes for that: invalid request, unknown method, invalid params. */
@@ -66,9 +67,9 @@ export function category(e: unknown): string {
     return false
   })
   if (status === 429 || code === 429 || code === -32005 || LIMITED.test(text)) return 'rate limited or out of quota'
-  if (UNKNOWN_BLOCK_MONAD.test(text)) return 'unknown block'
-  if (NOT_UNDERSTOOD_CODES.includes(code) || NOT_UNDERSTOOD.test(text)) return code === undefined ? 'a request it does not understand' : `a request it does not understand (JSON-RPC error ${code})`
-  if (UNKNOWN_BLOCK.test(text)) return 'unknown block'
+  const foreign = NOT_UNDERSTOOD.test(text)
+  if (!foreign && UNKNOWN_BLOCK.test(text)) return 'unknown block'
+  if (foreign || NOT_UNDERSTOOD_CODES.includes(code)) return code === undefined ? 'a request it does not understand' : `a request it does not understand (JSON-RPC error ${code})`
   if (name) return name
   if (status !== undefined) return `HTTP ${status}`
   return code !== undefined ? `JSON-RPC error ${code}` : 'no connection'
@@ -99,30 +100,38 @@ export async function checkProvider(client: PublicClient, chainId: number, safe:
   })
   if (!head) return out
   const at = { blockHash: head.hash, requireCanonical: true } as const
+  /** The requests by hash it answered for a block it has. One it never answers says nothing when it refuses it for another. */
+  const answered = { code: false, call: false, nonce: false }
   const state = async () => {
     const code = await client.getCode({ address: safe, ...at })
+    answered.code = true
     if (!code || code === '0x') throw new Said('no Safe there: name a deployed one')
     if (!((await client.readContract({ address: safe, abi: safeAbi, functionName: 'getOwners', ...at })) as unknown[]).length) throw new Said('no Safe there: name a deployed one')
   }
   await step('state of the head by its hash', state)
   // The relayer's nonce is asked for in one block, to know what it signed can still be mined.
-  await step('a nonce by the hash of the head', () => client.getTransactionCount({ address: safe, ...at }))
+  await step('a nonce by the hash of the head', async () => {
+    await client.getTransactionCount({ address: safe, ...at })
+    answered.nonce = true
+  })
   // A call that says which block it ran in: a provider that ignores the hash runs it in its latest one.
   await step('a call by hash runs in that block', async () => {
     const before = await client.getBlock({ blockNumber: head.number - 3n })
     if (!before.hash || (await number(before.hash)) !== head.number - 3n) throw new Said('it ran in another block')
+    answered.call = true
   })
   await pause()
   await step('state of the same block, later', state)
   const unknown = keccak256(toHex(`mamoru: no block has this hash ${head.hash}`))
-  const refuses = async (run: Promise<unknown>) => {
-    const said = await run.then(() => 'it answered for a block that does not exist', category)
+  const refuses = async (request: keyof typeof answered, run: () => Promise<unknown>) => {
+    if (!answered[request]) throw new Said('not asked: it fails the same request for a block it has')
+    const said = await run().then(() => 'it answered for a block that does not exist', category)
     // Only that it has no such block: a limit, a timeout or an unknown parameter says nothing about hashes.
     if (said !== 'unknown block') throw new Said(said)
   }
-  await step('code at a hash no block has is refused', () => refuses(client.getCode({ address: safe, blockHash: unknown, requireCanonical: true })))
-  await step('a call at a hash no block has is refused', () => refuses(number(unknown)))
-  await step('a nonce at a hash no block has is refused', () => refuses(client.getTransactionCount({ address: safe, blockHash: unknown, requireCanonical: true })))
+  await step('code at a hash no block has is refused', () => refuses('code', () => client.getCode({ address: safe, blockHash: unknown, requireCanonical: true })))
+  await step('a call at a hash no block has is refused', () => refuses('call', () => number(unknown)))
+  await step('a nonce at a hash no block has is refused', () => refuses('nonce', () => client.getTransactionCount({ address: safe, blockHash: unknown, requireCanonical: true })))
   // Between two heads. One that calls its head final answers with a block of between them, and an honest one with one `least`
   // before the second at most: the two are told apart while the chain moves less than that meanwhile. The least of five counts.
   const now = await step('finalized block', async () => {
