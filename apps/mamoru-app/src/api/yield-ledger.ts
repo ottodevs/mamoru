@@ -179,6 +179,14 @@ export async function resolveAccount(db: Db, chainId: number, address: string): 
   }
 }
 
+/**
+ * otto/mamoru#619: a stopped account whose Safe is empty (under a cent, no positions, no vault). The operator reads it
+ * so its latest row says 0 and not the money that left; it has no history to go on, so no other table gets a row of it.
+ */
+const EMPTY_USDC = 10_000
+export const leftEmpty = (s: SafeWire): boolean => !s.active && !s.armed && Number(s.totalUsdc) < EMPTY_USDC && !s.positions?.length && !s.vaults?.length
+const withoutLeft = (snapshot: SnapshotWire): SnapshotWire => ({ ...snapshot, safes: snapshot.safes.filter((s) => !leftEmpty(s)) })
+
 /** Cumulative totals for the whole UTC day this call's snapshot falls on, not one tx's delta: COALESCE on a later call with none keeps the running total, so a caller that passed only one harvest's amount would silently drop every earlier one on the same day once a call without a receipt follows it. */
 export type AccountReceipt = { collectedUsd?: number; gasWei?: string }
 
@@ -240,6 +248,8 @@ export async function writeAccountSnapshot(db: Db, snapshot: SnapshotWire, now: 
       if (!/no such column|has no column/i.test(e instanceof Error ? e.message : String(e))) throw e
       await db.prepare(latestSql(false)).bind(...latestValues).run()
     }
+
+    if (leftEmpty(safe)) return true
 
     const receipt = receipts.get(accountKey)
     // collected/gas fall back to yield_ledger_account_receipts: a row created after that day's receipt was delivered
@@ -513,9 +523,10 @@ export async function writeReceipts(db: Db, snapshot: SnapshotWire, now: Date): 
 
 /** One cron tick: pull the operator's snapshot and write everything it can. No-op, never throws, when the operator answers nothing (loop off, not reachable, or no read yet). */
 export async function pullYieldLedger(db: Db, operatorUrl: string, operatorSecret: string, fetcher: OperatorFetch, now: Date): Promise<{ accounts: number; positions: number } | null> {
-  const snapshot = await fetchSnapshot(operatorUrl, operatorSecret, fetcher)
-  if (!snapshot) return null
-  const accounts = await writeAccountSnapshot(db, snapshot, now)
+  const read = await fetchSnapshot(operatorUrl, operatorSecret, fetcher)
+  if (!read) return null
+  const accounts = await writeAccountSnapshot(db, read, now)
+  const snapshot = withoutLeft(read)
   const positions = await writeYieldLedger(db, snapshot, now)
   await writeWorkedSamples(db, snapshot, now)
   await writeReceipts(db, snapshot, now)
@@ -585,9 +596,10 @@ async function writeFlowsSafely(db: Db, snapshot: SnapshotWire, now: Date): Prom
  * when the operator answers nothing (loop off, 404, not reachable) or answers for another chain than `chainId`.
  */
 export async function pullWorkedSamples(db: Db, chainId: number, operatorUrl: string, operatorSecret: string, fetcher: OperatorFetch, now: Date): Promise<{ accounts: number; rows: number } | null> {
-  const snapshot = await fetchSnapshot(operatorUrl, operatorSecret, fetcher)
-  if (!snapshot || snapshot.chainId !== chainId) return null
-  await writeAccountSnapshot(db, snapshot, now)
+  const read = await fetchSnapshot(operatorUrl, operatorSecret, fetcher)
+  if (!read || read.chainId !== chainId) return null
+  await writeAccountSnapshot(db, read, now)
+  const snapshot = withoutLeft(read)
   const samples = await writeWorkedSamples(db, snapshot, now)
   await writeReceipts(db, snapshot, now)
   await writeIncomeSafely(db, snapshot, now)

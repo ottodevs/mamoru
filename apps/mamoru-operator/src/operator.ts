@@ -1677,7 +1677,6 @@ export class Operator {
     return all.slice(0, limit).map(({ accountKey, op }) => ({ accountKey: accountKey.slice(0, 8), kind: op.kind, state: op.state, at: op.updatedAt, code: op.code ?? null, step: op.step ?? null, reason: op.cause ?? null }))
   }
 
-  /** The Safes the snapshot loop reads (otto/mamoru#136): every active or armed account. */
   /** otto/mamoru#438: every account of the state file with the USDC its deposit look reads, for flow-cover.ts. */
   coverAccounts(): CoverAccount[] {
     return Object.values(this.store.state.accounts).flatMap((acc) => {
@@ -1689,9 +1688,12 @@ export class Operator {
     })
   }
 
+  /**
+   * The Safes the snapshot loop reads (otto/mamoru#136): every account of the state file. A stopped one too
+   * (otto/mamoru#619): left out, its last row in D1 kept money the Safe had already sent home.
+   */
   snapshotTargets(): SnapshotTarget[] {
     return Object.values(this.store.state.accounts)
-      .filter((a) => a.active || !!a.armed)
       .map((a) => ({ accountKey: a.accountKey, safe: a.ctx.address, active: !!a.active, armed: !!a.armed, ...(this.hasVaults(a) ? { vaults: true } : {}), ...(this.heldTokenOf(a) ? { held: this.heldTokenOf(a)! } : {}) }))
   }
 

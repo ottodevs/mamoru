@@ -366,6 +366,17 @@ describe('review fixes', () => {
     expect(v.series.totalDeposits?.at(-1)?.day).toBe('2026-11-05')
   })
 
+  test('otto/mamoru#619: an emptied sleeve the operator still reads (a fresh 0) counts like one nobody reads', async () => {
+    const figures = async (readAt: string) => {
+      const db = platform(5)
+      db.raw.exec(`UPDATE account_snapshot_latest SET read_at = '${readAt}', idle_usdc = 0, lp_usdc = 0, total_usdc = 0, positions_json = '[]', tokens_json = '{}' WHERE account_key = 'mon-1'`)
+      return guardStats(await statsInput(db, NOW)).snapshots
+    }
+    const fresh = await figures(READ)
+    expect(fresh.totalDeposits?.value).toBe(3100)
+    expect(fresh).toEqual(await figures('2026-11-04T12:00:00.000Z'))
+  })
+
   test('a minted return smaller than the sleeve\'s last read does not close it', async () => {
     const db = platform(5)
     db.raw.exec(`UPDATE account_snapshot_latest SET read_at = '2026-11-04T12:00:00.000Z' WHERE account_key = 'mon-1'`)
