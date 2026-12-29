@@ -8,6 +8,8 @@ import { address as registryAddress, baseRegistry, entry, isDeployed, messageTra
 import { LIVE_CAP_USDC } from '@mamoru/account/live'
 import { assertPolicyChain, bridgeStuckAfterOf, conservadorLabV4, conservadorLabV5, conservadorLabV6, conservadorLabV7, conservadorLabV8, conservadorLabV9, conservadorLiveV4, conservadorLiveV5, conservadorLiveV6, conservadorLiveV7, conservadorLiveV8, conservadorLiveV9, liveWmonUsdcMonadV6, MONAD_LAB_POLICIES, oneAuthV4Deployment, POLICIES, withActionPolicy, withTestOverrides, V4_GAS_CAPS, V4_POOLS, V6_POOLS, V8_POOLS, V9_POOLS, type PolicyVersion } from '@mamoru/policy'
 import { monadV6Deployed } from '@mamoru/account/remote'
+import { teamSafesFromEnv } from '@mamoru/account/team-safe'
+import { TEAM_SAFE_READ_MS, TeamSafeReads } from './team-safe.ts'
 import { RemotePeer } from './remote-peer.ts'
 import { rpcBudget } from './budget.ts'
 import { startLiveBundler } from './bundler.ts'
@@ -1049,6 +1051,9 @@ export async function bootOperator(o: BootOptions) {
         })()
       : null
   if (fleetMode !== 'off') console.log(fleetTick ? `[fleet] tick ${fleetMode}, every ${Math.round((o.reviewMs ?? 20_000) / 1000)} s` : `[fleet] MAMORU_FLEET_TICK=${fleetMode} ignored: chain ${chainId} is not Base`)
+  // otto/mamoru#615: the team's Safe as a guardian. Unset: not offered, and nothing of it runs. A value that cannot be read stops the start.
+  const teamSafes = teamSafesFromEnv(process.env)
+  const teamSafe = teamSafes ? new TeamSafeReads(teamSafes, [{ chainId, client, registry }]) : null
   const operator = new Operator(
     {
       chainId,
@@ -1074,6 +1079,7 @@ export async function bootOperator(o: BootOptions) {
       ...(strategies ? { strategies } : {}),
       ...recoveryTellerFor({ settingsUrl: o.settingsUrl, secret: o.secret, live, shadow: !!o.shadow, forked }),
       ...(settings ? { settings, opsFlags: () => settings.flags(), opsScopedFlags: () => settings.scopedFlags(), opsBetaAccounts: () => settings.betaAccounts() } : {}),
+      ...(teamSafe ? { teamSafe } : {}),
       ...(resolveV4Policy(policy.chain, process.env) ? { v4Policy: resolveV4Policy(policy.chain, process.env) } : {}),
       ...(resolveV5Policy(policy.chain, process.env) ? { v5Policy: resolveV5Policy(policy.chain, process.env) } : {}),
       ...(v6Policy ? { v6Policy } : {}),
@@ -1278,6 +1284,7 @@ export async function bootOperator(o: BootOptions) {
       if (onChain === 'wrong') throw new Error('MAMORU_L1_RPC_URL is not an Ethereum Mainnet RPC (wrong chain)')
       logErr('[alert]', 'MAMORU_L1_RPC_URL and its trusted RPCs are unreachable at boot: moves from Ethereum wait until Ethereum answers and proves its chain')
     }
+    if (chainId === BASE_CHAIN_ID) teamSafe?.chains.push({ chainId: ETHEREUM_CHAIN_ID, client: l1 as unknown as PublicClient, registry: registryFor(ETHEREUM_CHAIN_ID) })
     const enabledFor = (accountKey: string) => settings?.forAccount(accountKey).settings.bridgeOut?.enabled === true
     const l1Relayer = new Relayer(relayerKey, l1, l1Url, ETHEREUM_CHAIN_ID, o.shadow ? SHADOW_REFUSAL : null)
     relayers.push(l1Relayer)
@@ -1332,6 +1339,11 @@ export async function bootOperator(o: BootOptions) {
     if (aa) console.log(`[operator] bridge-out uses userOps on Ethereum: gas paid in USDC through the ${paymaster!.name} paymaster, bundled by the operator`)
     if (bo.pendingCctp() > 0) console.log(`[operator] bridge-out: ${bo.pendingCctp()} CCTP move(s) to finish on Base`)
     console.log(`[operator] bridge-out from Ethereum available (on per account from /ops), relayer ${relayer.address} (${wei ?? 'unknown'} wei on Ethereum)`)
+  }
+  // otto/mamoru#615: the team's Safe, read now and every quarter of an hour. Nothing runs without one.
+  if (teamSafe) {
+    void scoped('recovery', () => teamSafe.read())
+    setInterval(() => void scoped('recovery', () => teamSafe.read()), TEAM_SAFE_READ_MS).unref?.()
   }
   // otto/mamoru#523: every relayer this boot built refuses in a shadow, checked before anything serves or reviews.
   if (o.shadow) assertShadowRelayers(relayers)

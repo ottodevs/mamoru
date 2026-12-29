@@ -42,6 +42,8 @@ import {
   type GuardianStep,
   type RecoveryRequest,
 } from '@mamoru/account/guardian'
+import { readTeamSafe, teamSafeAt, type TeamSafeClient } from '@mamoru/account/team-safe'
+import type { TeamSafeReads } from './team-safe.ts'
 import { BackupOwnerRefusal, executed } from './backup-owner.ts'
 
 /** keccak256("fallback_manager.handler.address"): where a Safe keeps its fallback handler. */
@@ -79,8 +81,14 @@ const STALE = 'your Safe changed since this was prepared, tap again'
 /** otto/mamoru#594: 'remove' revokes the recovery file on the module, signed by the passkey. */
 export type GuardianAction = 'setup' | 'cancel' | 'remove'
 
-/** A setup prepare body (from the Worker): the file's address, its signed challenge, the nonce and time the Worker issued. */
-export type GuardianPrepareBody = { guardian?: unknown; proof?: unknown; nonce?: unknown; issuedAt?: unknown }
+/**
+ * A setup prepare body (from the Worker): the file's address, its signed challenge, the nonce and time the Worker issued.
+ * `team: true` (otto/mamoru#615) asks for the team's Safe, with the file or alone, by name: its address is this side's own.
+ */
+export type GuardianPrepareBody = { guardian?: unknown; proof?: unknown; nonce?: unknown; issuedAt?: unknown; team?: unknown }
+
+/** What a setup was asked for: the recovery file (or a Safe the owner trusts), the team's Safe, or the file and the team. */
+export type GuardianAsked = { file: Address | null; team: Address | null }
 
 export type GuardianToSign = {
   prepareId: string
@@ -116,7 +124,7 @@ export type GuardianToSign = {
  */
 export type GuardianDone = { state: 'done'; action: GuardianAction; chainId: number; safe: Address; status: GuardianStatusJson; txHash?: Hex; cancelled?: { module: string; executeAfter: string }; remaining?: string }
 
-type Prepared = { prepareId: string; action: GuardianAction; accountKey: string; safe: Address; guardian: Address | null; tx: SafeTx; safeTxHash: Hex; expires: number; /** The recovery module it is about. */ module: Address; /** A trusted Safe, checked again right before the send. */ safeGuardian?: boolean; /** setup only: what it does, and the guardians the Safe has once it landed. */ change?: GuardianChange; holds?: Address[]; /** remove only. */ prev?: Address; remaining?: bigint }
+type Prepared = { prepareId: string; action: GuardianAction; accountKey: string; safe: Address; guardian: Address | null; tx: SafeTx; safeTxHash: Hex; expires: number; /** The recovery module it is about. */ module: Address; /** A trusted Safe, checked again right before the send. */ safeGuardian?: boolean; /** setup only: what was asked for, the guardians that may stay beside it, what it does, and the guardians the Safe has once it landed. */ asked?: GuardianAsked; beside?: Address[]; change?: GuardianChange; holds?: Address[]; /** remove only. */ prev?: Address; remaining?: bigint }
 
 export type GuardianRelayDeps = {
   chainId: number
@@ -127,11 +135,15 @@ export type GuardianRelayDeps = {
   send: (tx: { to: Address; data: Hex }, onSigned?: (hash: Hex) => void) => Promise<{ hash: Hex; receipt: TransactionReceipt }>
   now?: () => number
   sleep?: (ms: number) => Promise<void>
+  /** otto/mamoru#615: the team's Safe of this environment and its last reads. Absent: nobody can ask for one. */
+  team?: TeamSafeReads
 }
 
 export type GuardianAccount = {
   accountKey: string
   safe: Address
+  /** The recovery file Mamoru recorded for the account: the one guardian the team's Safe may join. */
+  file?: Address
   webauthn: { x: bigint; y: bigint }
   /** otto/mamoru#613: the key that approves, when the account may approve with any of its passkeys. Absent: `webauthn`, the creation passkey. */
   approver?: { x: bigint; y: bigint }
@@ -149,9 +161,14 @@ export function parseGuardian(raw: unknown, safe: Address, registry: Registry): 
 type SafeNow = Extract<GuardianRead, { kind: 'safe' }>
 const safeOf = (r: GuardianRead) => (r.kind === 'safe' ? r : null)
 
+const among = (a: Address, list: readonly Address[]) => list.some((x) => isAddressEqual(x, a))
+
+/** The guardians a Safe has once `change` ran on it as it is now. */
+const holdsAfter = (now: SafeNow, change: GuardianChange): Address[] => (change.from ? change.add : [...now.guardians, ...change.add])
+
 /** The setup landed: its module is the one that is on and `holds` are the guardians, threshold 1. */
 const setupHolds = (r: GuardianRead, module: Address, holds: readonly Address[]) =>
-  r.kind === 'safe' && r.moduleEnabled && isAddressEqual(r.module, module) && r.recoveryModulesOn.length === 1 && r.guardianThreshold === 1n && r.guardians.length === holds.length && holds.every((g) => r.guardians.some((x) => isAddressEqual(x, g)))
+  r.kind === 'safe' && r.moduleEnabled && isAddressEqual(r.module, module) && r.recoveryModulesOn.length === 1 && r.guardianThreshold === 1n && r.guardians.length === holds.length && holds.every((g) => among(g, r.guardians))
 
 /** One chain's relay. The Operator decides first whether the account may take a guardian (`guardianGate`). */
 export class GuardianRelay {
@@ -192,37 +209,62 @@ export class GuardianRelay {
     const read = await this.read(account.safe)
     const json = guardianStatusJson(this.deps.chainId, account.safe, read, await this.waitOf(read), this.deps.registry)
     if (json.state !== 'deployed' || read.kind !== 'safe') return json
-    return { ...json, guardiansIndependent: await this.guardiansIndependent(account.safe, read.guardians, read.owners) }
+    const { independent, plain } = await this.guardianKinds(account.safe, read.guardians, read.owners)
+    return { ...json, guardiansIndependent: independent, ...this.teamOn(account, read, plain) }
   }
 
   /**
    * Security panel round 2: every guardian checked live now. A plain address (the recovery file's key) is independent;
    * a contract only when it passes the trusted Safe checks against the account's owners as they are now. Any read that
-   * fails says no: the gauge never counts a recovery it could not check.
+   * fails says no: the gauge never counts a recovery it could not check. The team's Safe has its own reads (team-safe.ts), on
+   * every network and against its two owners: the last of them counts, and an account of one of the two is not independent of it.
    */
-  private async guardiansIndependent(safe: Address, guardians: readonly Address[], owners: readonly Address[]): Promise<boolean> {
+  private async guardianKinds(safe: Address, guardians: readonly Address[], owners: readonly Address[]): Promise<{ independent: boolean; plain: Address[] }> {
+    let independent = true
+    const plain: Address[] = []
     for (const g of guardians) {
+      const team = teamSafeAt(this.deps.team?.safes, g)
       try {
-        const code = await this.deps.client.getCode({ address: g })
-        if (!code || code === '0x') continue
-        await this.checkSafeGuardian(safe, g, owners)
+        if (team) independent &&= this.deps.team!.good(team) && !team.owners.some((o) => among(o, [safe, ...owners]))
+        else {
+          const code = await this.deps.client.getCode({ address: g })
+          if (!code || code === '0x') plain.push(g)
+          else await this.checkSafeGuardian(safe, g, owners)
+        }
       } catch {
-        return false
+        independent = false
       }
     }
-    return true
+    return { independent, plain }
+  }
+
+  /**
+   * otto/mamoru#615: the team's Safe in a status. `on`: one of this environment's, offered now or before, is a guardian here, and
+   * `address` is that one. `offered`: this account could ask for it now, and its last read was good. No read of its own.
+   */
+  private teamOn(account: GuardianAccount, r: SafeNow, plain: readonly Address[]): Pick<Extract<GuardianStatusJson, { state: 'deployed' }>, 'team'> {
+    if (!this.deps.team) return {}
+    const { safes } = this.deps.team
+    const on = r.moduleEnabled ? r.guardians.find((g) => teamSafeAt(safes, g)) : undefined
+    const beside = r.guardians.every((g) => among(g, plain) && !!account.file && isAddressEqual(g, account.file)) && r.guardians.length <= 1
+    const offered = !!safes.current && !on && beside && !r.requests.length && this.deps.team.good(safes.current) && !safes.current.owners.some((o) => among(o, [account.safe, ...r.owners]))
+    return { team: { offered, address: (on ?? safes.current?.address)?.toLowerCase() ?? null, on: !!on } }
   }
 
   async prepareSetup(account: GuardianAccount, body: GuardianPrepareBody): Promise<GuardianToSign> {
-    const guardian = parseGuardian(body?.guardian, account.safe, this.deps.registry)
+    const safeGuardian = (body?.proof as { kind?: unknown } | undefined)?.kind === 'safe'
+    const asked = this.askedOf(body, account.safe, safeGuardian)
+    const guardian = (asked.file ?? asked.team)!
     const read = await this.read(account.safe)
     if (read.kind === 'unread') refuse(503, 'GUARDIAN_READ_UNAVAILABLE', 'your Safe could not be read just now: nothing was prepared, try again in a minute')
     if (read.kind === 'none') refuse(409, 'GUARDIAN_SAFE_NOT_DEPLOYED', 'this Safe is not created yet: nothing to sign here')
-    const signer = read.kind === 'safe' ? (await this.signerOf(account, read.owners)).signer : null
-    await this.checkProof(account.safe, guardian, body, read.kind === 'safe' ? read.owners : [])
-    const target: SafeTarget = { chainId: this.deps.chainId, safe: account.safe, role: 'home' }
-    const step = await this.plan(target, read, guardian, signer)
-    if (step.kind === 'present') refuse(409, 'GUARDIAN_PRESENT', 'this recovery file is already the guardian here')
+    const now = read as SafeNow
+    const { signer } = await this.signerOf(account, now.owners)
+    if (asked.file) await this.checkProof(account.safe, asked.file, body, now.owners)
+    if (asked.file && asked.team && [asked.file, asked.team].some((g) => among(g, now.guardians))) refuse(409, 'GUARDIAN_PRESENT', 'one of the two is already a guardian here: ask for the other alone')
+    const beside = await this.besideOf(account, asked, now.guardians, safeGuardian)
+    const step = await this.plan(account.safe, now, asked, beside, signer)
+    if (step.kind === 'present') refuse(409, 'GUARDIAN_PRESENT', asked.file ? 'this recovery file is already the guardian here' : "the team's Safe is already a guardian here")
     if (step.kind === 'blocked') refuse(409, 'GUARDIAN_BLOCKED', `nothing can be set up here (${step.reason})`)
     if (step.kind !== 'setup') refuse(409, 'GUARDIAN_BLOCKED', 'nothing can be set up here')
     const setup = step as Extract<GuardianStep, { kind: 'setup' }>
@@ -233,17 +275,63 @@ export class GuardianRelay {
       console.error('[guardian] setup refused:', e instanceof Error ? e.message.split('\n')[0] : String(e))
       return refuse(503, 'GUARDIAN_READ_UNAVAILABLE', 'the recovery module could not be read just now: nothing was prepared, try again in a minute')
     })
-    const safeGuardian = (body?.proof as { kind?: unknown } | undefined)?.kind === 'safe'
-    const holds = change.from ? change.add : [...(read.kind === 'safe' ? read.guardians : []), ...change.add]
-    return this.hold(account, 'setup', guardian, setup.tx, setup.safeTxHash, change.module, { guardian, guardians: change.add, enables: setup.enables, ...(change.from ? { from: change.from } : {}), waitSeconds }, { change, holds, ...(safeGuardian ? { safeGuardian } : {}) })
+    const holds = holdsAfter(now, change)
+    await this.checkTeams(holds, account.safe, now.owners)
+    return this.hold(account, 'setup', guardian, setup.tx, setup.safeTxHash, change.module, { guardian, guardians: change.add, enables: setup.enables, ...(change.from ? { from: change.from } : {}), waitSeconds }, { asked, beside, change, holds, ...(safeGuardian ? { safeGuardian } : {}) })
   }
 
-  /** What a setup of `guardian` is on the Safe as `read` says it is now. */
-  private async plan(target: SafeTarget, read: GuardianRead, guardian: Address, signer: ApprovingSigner | null): Promise<GuardianStep> {
+  /** What a setup asks for. The team's Safe is asked for by name and never by address, and never with a Safe of the owner's own. */
+  private askedOf(body: GuardianPrepareBody, safe: Address, safeGuardian: boolean): GuardianAsked {
+    if (body?.team !== undefined && body.team !== true) refuse(400, 'BAD_REQUEST', 'the team is asked for with true')
+    if (body?.team === true && safeGuardian) refuse(400, 'BAD_REQUEST', "a Safe of your own and the team's are not asked for together")
+    const team = body?.team === true ? (this.deps.team?.safes.current?.address ?? refuse(409, 'TEAM_NOT_OFFERED', "the team's Safe is not offered as a guardian")) : null
+    const file = team && body.guardian === undefined && body.proof === undefined ? null : parseGuardian(body?.guardian, safe, this.deps.registry)
+    if (file && teamSafeAt(this.deps.team?.safes, file)) refuse(400, 'GUARDIAN_NOT_ALLOWED', 'this address cannot be the guardian of the account')
+    return { file, team }
+  }
+
+  /**
+   * otto/mamoru#615: the guardians that may stay beside what is asked for: the recovery file and the team's Safe can both be on,
+   * either one enough. The file is the one Mamoru recorded for the account, a plain key; the team's Safe is one of this
+   * environment's, offered now or before. Anything else that is there is somebody else's and stops the setup (spec 018 RC-12), as a
+   * Safe of the owner's own does beside the team.
+   */
+  private async besideOf(account: GuardianAccount, asked: GuardianAsked, has: readonly Address[], safeGuardian: boolean): Promise<Address[]> {
+    const others = has.filter((g) => !among(g, [asked.file, asked.team].filter((x) => x !== null)))
+    const isTeam = (g: Address) => !!teamSafeAt(this.deps.team?.safes, g)
+    if (asked.team && others.some(isTeam)) refuse(409, 'GUARDIAN_PRESENT', 'an earlier Safe of the team is a guardian here: remove it first')
+    if (asked.file) return !safeGuardian && others.every(isTeam) ? others : []
+    if (others.length !== 1 || !account.file || !isAddressEqual(others[0]!, account.file)) return []
+    const code = await this.deps.client.getCode({ address: others[0]! }).catch((): never => refuse(503, 'GUARDIAN_READ_UNAVAILABLE', 'your Safe could not be read just now: nothing was prepared, try again in a minute'))
+    return !code || code === '0x' ? others : []
+  }
+
+  /** Every Safe of the team among the guardians a setup leaves on, added by it or not, is now the one it should be, with nobody of the account in it. */
+  private async checkTeams(holds: readonly Address[], safe: Address, accountOwners: readonly Address[]): Promise<void> {
+    for (const g of holds) {
+      const team = teamSafeAt(this.deps.team?.safes, g)
+      if (!team) continue
+      const r = await readTeamSafe(this.deps.client as unknown as TeamSafeClient, team, this.deps.registry)
+      if (r.kind === 'unread') refuse(503, 'GUARDIAN_READ_UNAVAILABLE', "the team's Safe could not be read just now: nothing was sent, try again in a minute")
+      const own = team.owners.some((o) => among(o, [safe, ...accountOwners]))
+      if (r.kind === 'ok' && !own) continue
+      console.error(`[guardian] the team's Safe ${team.address} on chain ${this.deps.chainId} is refused: ${r.kind === 'other' ? r.why : r.kind === 'none' ? 'nothing there' : 'an owner of the account is one of its owners'}`)
+      refuse(409, 'TEAM_NOT_SAFE', "the team's Safe is not as it should be on this network: nothing was sent")
+    }
+  }
+
+  /** otto/mamoru#615: what the held setup was asked for, or null for one that is not known. What the send may do is decided from this. */
+  askedFor(accountKey: string, prepareId: unknown): GuardianAsked | null {
+    const p = typeof prepareId === 'string' ? this.prepared.get(prepareId) : undefined
+    return p && p.accountKey === accountKey && p.action === 'setup' ? (p.asked ?? null) : null
+  }
+
+  /** What a setup of what was `asked` is on the Safe as it is now. */
+  private async plan(safe: Address, now: SafeNow, asked: GuardianAsked, beside: readonly Address[], signer: ApprovingSigner): Promise<GuardianStep> {
+    const target: SafeTarget = { chainId: this.deps.chainId, safe, role: 'home' }
     // A module with a shorter wait is on: what the Safe holds on the one it moves to.
-    const setUp = recoveryModule(this.deps.registry)
-    const next = read.kind === 'safe' && read.moduleEnabled && longerModule(read.module, this.deps.registry) ? await this.read(target.safe, setUp) : null
-    return planGuardian([target], [read], guardian, this.deps.registry, { ...(signer ? { approver: signer.address } : {}), ...(next ? { onSetUpModule: [next] } : {}) })[0]!
+    const next = now.moduleEnabled && longerModule(now.module, this.deps.registry) ? await this.read(safe, recoveryModule(this.deps.registry)) : null
+    return planGuardian([target], [now], [asked.file, asked.team].filter((g) => g !== null), this.deps.registry, { approver: signer.address, beside, ...(next ? { onSetUpModule: [next] } : {}) })[0]!
   }
 
   /**
@@ -297,7 +385,7 @@ export class GuardianRelay {
     return this.hold(account, 'remove', guardian, tx, safeTxHashOf(account.safe, this.deps.chainId, tx), r!.module, { guardian, prev: prev!, remaining: remaining.toString() }, { prev: prev!, remaining })
   }
 
-  private hold(account: GuardianAccount, action: GuardianAction, guardian: Address | null, tx: SafeTx, safeTxHash: Hex, module: Address, extra: Pick<GuardianToSign, 'guardian' | 'guardians' | 'enables' | 'from' | 'waitSeconds' | 'executeAfter' | 'prev' | 'remaining'>, own: Pick<Prepared, 'change' | 'holds' | 'safeGuardian' | 'prev' | 'remaining'> = {}): GuardianToSign {
+  private hold(account: GuardianAccount, action: GuardianAction, guardian: Address | null, tx: SafeTx, safeTxHash: Hex, module: Address, extra: Pick<GuardianToSign, 'guardian' | 'guardians' | 'enables' | 'from' | 'waitSeconds' | 'executeAfter' | 'prev' | 'remaining'>, own: Pick<Prepared, 'asked' | 'beside' | 'change' | 'holds' | 'safeGuardian' | 'prev' | 'remaining'> = {}): GuardianToSign {
     this.sweep()
     if (this.prepared.size >= GUARDIAN_MAX_PREPARED) refuse(503, 'GUARDIAN_BUSY', 'too many approvals are waiting, try again in a minute')
     // One open prepare per account: a new one replaces the old (same Safe nonce, the old signature would be stale anyway).
@@ -406,15 +494,19 @@ export class GuardianRelay {
   /**
    * Before anything is paid: what was signed is still what there is to do on the Safe as it is now. Nothing changes under a
    * recovery that waits, on whatever module, but its own cancel; and a setup is planned again, so a module turned on or a
-   * guardian added since ends it even where the Safe would run it.
+   * guardian added since ends it even where the Safe would run it. The team's Safe is read again too: its people may have changed.
    */
   private async stillAsHeld(account: GuardianAccount, held: Prepared, now: SafeNow, signer: ApprovingSigner): Promise<void> {
     if (held.action !== 'cancel' && now.requests.length) refuse(409, 'RECOVERY_PENDING', RECOVERY_WAITS)
     if (now.nonce !== held.tx.nonce || (held.action === 'remove' && !isAddressEqual(now.module, held.module))) refuse(409, 'GUARDIAN_STALE', STALE)
     if (held.action !== 'setup') return
-    const step = await this.plan({ chainId: this.deps.chainId, safe: account.safe, role: 'home' }, now, held.guardian!, signer)
+    await this.checkTeams(held.holds!, account.safe, now.owners)
+    const step = await this.plan(account.safe, now, held.asked!, held.beside!, signer)
     if (step.kind === 'blocked' && step.reason === 'NOT_READ') refuse(503, 'GUARDIAN_READ_UNAVAILABLE', 'your Safe could not be read just now: nothing was sent, try again in a minute')
     if (step.kind !== 'setup' || step.safeTxHash !== held.safeTxHash) refuse(409, 'GUARDIAN_STALE', STALE)
+    // The same transaction beside other guardians is another set-up: the one that was to stay may be gone.
+    const holds = holdsAfter(now, (step as Extract<GuardianStep, { kind: 'setup' }>).change)
+    if (holds.length !== held.holds!.length || !holds.every((g) => among(g, held.holds!))) refuse(409, 'GUARDIAN_STALE', STALE)
   }
 
   /** The answer once it is done, with the account's status: of a cancel read again on every module, for the request that waits on another. */

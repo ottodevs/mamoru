@@ -21,7 +21,8 @@
     "./guardian/remote": "./guardian/remote.ts",
     "./guardian/recovery": "./guardian/recovery.ts",
     "./passkey-owner": "./passkey-owner/index.ts",
-    "./security": "./security/index.ts"
+    "./security": "./security/index.ts",
+    "./team-safe": "./team-safe/index.ts"
   },
   "dependencies": {
     "@mamoru/domain": "workspace:*",

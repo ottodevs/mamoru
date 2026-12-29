@@ -750,6 +750,11 @@ export type GuardianStatusJson =
       guardiansIndependent?: boolean
       /** Spec 018 RC-38, from the operator's record: a recovery ended with owners Mamoru does not know as this account's. */
       heldByOthers?: true
+      /**
+       * otto/mamoru#615: the team's Safe as a guardian. `offered`: this account can ask for it now, by name. `on`: it, or one the team
+       * had before, is a guardian of this Safe, whatever is offered. `address`: that one, else the one that is offered.
+       */
+      team?: { offered: boolean; address: string | null; on: boolean }
     }
   | { state: 'not-deployed'; chainId: number; safe: string }
   | {

@@ -4,11 +4,12 @@ import type { Address } from '@mamoru/domain'
 import { backupOwnerChallenge, BackupOwnerError, safeTxHashOf, SENTINEL, verifyBackupProof, type BackupProof } from '@mamoru/account/backup-owner'
 import { guardianSetupMismatch, isCancelRecoveryOnly, isGuardianSetupOnly, isRevokeGuardianOnly, preparedModule, prevGuardianOf, recoveryModule, recoveryModules, type ModuleHolds, type PreparedGuardians } from '@mamoru/account/guardian'
 import { address, baseRegistry, monadRegistry } from '@mamoru/registry'
+import { teamSafeAt } from '@mamoru/account/team-safe'
 import { v4RemoteGuardianHash, v4RemoteGuardianTx } from '@mamoru/account/guardian/remote'
 import type { RemoteSpec } from '@mamoru/domain'
 import { verifyRemote, type RemoteRegistry, defaultRemoteRegistry } from '../remote.ts'
 import type { AppEnv } from '../context.ts'
-import { liveFunds, operatorUrlFor, type Db } from '../env.ts'
+import { liveFunds, operatorUrlFor, teamSafes, type Db } from '../env.ts'
 import { accountNotFound, apiError } from '../errors.ts'
 import { SLEEVE_KEY } from '../onboarding/account.ts'
 import { BASE, ownedSleeve } from '../sleeves.ts'
@@ -77,8 +78,11 @@ async function fileOffered(db: Parameters<typeof accountFlagsFor>[0], row: { acc
  */
 export type SeenOnAccount = { holds?: readonly ModuleHolds[]; module?: Address | 'any'; guardians?: readonly Address[] }
 
-/** What the operator's prepare must be, rebuilt here. Null when it is exactly that; otherwise why not. */
-export function preparedGuardianMismatch(row: Pick<AccountRow, 'address' | 'chain_id'>, action: 'setup' | 'cancel' | 'remove', guardian: Address | null, body: unknown, seen: SeenOnAccount): string | null {
+/**
+ * What the operator's prepare must be, rebuilt here. Null when it is exactly that; otherwise why not. `beside`: of a setup, what
+ * was asked for with `guardian` (the team's Safe, otto/mamoru#615).
+ */
+export function preparedGuardianMismatch(row: Pick<AccountRow, 'address' | 'chain_id'>, action: 'setup' | 'cancel' | 'remove', guardian: Address | null, body: unknown, seen: SeenOnAccount, beside: readonly Address[] = []): string | null {
   if (typeof body !== 'object' || body === null) return 'no body'
   const b = body as Prepared
   if (typeof b.safe !== 'string' || !isAddress(b.safe, { strict: false }) || !isAddressEqual(b.safe, row.address)) return 'another Safe'
@@ -93,7 +97,7 @@ export function preparedGuardianMismatch(row: Pick<AccountRow, 'address' | 'chai
   if (action !== 'setup' && !(want && isAddressEqual(module, want))) return 'another recovery module'
   if (action === 'setup') {
     if (!guardian || typeof b.guardian !== 'string' || !isAddress(b.guardian, { strict: false }) || !isAddressEqual(b.guardian, guardian)) return 'another guardian'
-    const why = guardianSetupMismatch(tx, row.address, b, { want: [guardian], holds: seen.holds ?? [] }, baseRegistry)
+    const why = guardianSetupMismatch(tx, row.address, b, { want: [guardian, ...beside], holds: seen.holds ?? [] }, baseRegistry)
     if (why) return why
   } else if (action === 'remove') {
     // otto/mamoru#594: exactly the revoke of this guardian, after the one before it in the list the status read.
@@ -322,10 +326,30 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
   }
 
   /**
+   * otto/mamoru#615: the team's Safe in a deployed status. This environment's own configuration says which address is the team's: `on`
+   * for the one it has now or had before, `offered` only when recovery is on for the account and the operator, which reads that
+   * Safe and knows whether this account can take it, offers the same one. With none configured, not offered.
+   */
+  const withTeam = async (c: Context<AppEnv>, row: AccountRow, r: { status: number; text: string; type: string }) => {
+    try {
+      const body = JSON.parse(r.text) as SecurityStatus
+      if (r.status !== 200 || body?.state !== 'deployed') return r
+      const teams = teamSafes(c.env)
+      const on = body.moduleEnabled ? body.guardians.find((g) => teamSafeAt(teams, g)) : undefined
+      const now = teams?.current?.address.toLowerCase()
+      const offered = !on && !!now && body.team?.offered === true && body.team.address?.toLowerCase() === now && (await fileOffered(c.env.DB, row))
+      return { ...r, text: JSON.stringify({ ...body, team: { offered, address: on?.toLowerCase() ?? (offered ? now! : null), on: !!on } }) }
+    } catch (e) {
+      console.error('team Safe not told', e instanceof Error ? e.message : String(e))
+      return r
+    }
+  }
+
+  /**
    * A 200 prepare passes only when it is exactly what was asked for. What a setup rests on (which module is on, who is on each,
    * whether a recovery waits) is read here by two providers: the operator that says so is the one being checked.
    */
-  const checked = async (c: Context<AppEnv>, row: AccountRow, action: 'setup' | 'cancel' | 'remove', guardian: Address | null, p: PreparedAs, seen: SeenOnAccount = {}) => {
+  const checked = async (c: Context<AppEnv>, row: AccountRow, action: 'setup' | 'cancel' | 'remove', guardian: Address | null, p: PreparedAs, seen: SeenOnAccount = {}, beside: readonly Address[] = []) => {
     const { r } = p
     if (r instanceof Response) return r
     if (r.status !== 200) return pass(r)
@@ -341,7 +365,7 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
       if (read.kind === 'unread') return apiError(c, 503, 'Mamoru could not read your account just now. Nothing was prepared. Try again in a minute.', 'CHAIN_UNREADABLE')
       known = { holds: read.kind === 'safe' ? read.modules : [] }
     }
-    const why = preparedGuardianMismatch(row, action, guardian, parsed, known)
+    const why = preparedGuardianMismatch(row, action, guardian, parsed, known, beside)
     if (why) {
       console.error(`guardian ${action} prepare refused for ${row.account_key}: ${why}`)
       return apiError(c, 502, 'Mamoru could not confirm what you are about to approve. Nothing was signed.', 'BUILD_MISMATCH')
@@ -422,7 +446,7 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     // Never from an /ops view, which only reads and is not told credential ids.
     const seen = r.status === 200 && !c.var.opsView ? await homeSeen(c, row) : null
     const passkeys = r.status === 200 ? await approvingPasskeys(c, row, seen?.read) : null
-    const out = await withUnusableOwners(c.env.DB, row, r, passkeys?.counted)
+    const out = await withTeam(c, row, await withUnusableOwners(c.env.DB, row, r, passkeys?.counted))
     if (!passkeys || c.var.opsView) return pass(out)
     // otto/mamoru#613 (spec 018 RC-09): a removal whose answer was lost is settled here, and one made outside Mamoru is seen
     // here, so the removed signer's sessions end. Neither is what was asked: a failure leaves it to the next reader, and one
@@ -484,13 +508,20 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     return c.json({ nonce, issuedAt, expiresAt: new Date(expiresAt).toISOString(), guardian, message: backupOwnerChallenge({ account: row.address, backup: guardian, nonce, issuedAt }) }, 200, { 'cache-control': 'no-store' })
   })
 
+  // otto/mamoru#615: `team: true` asks for the team's Safe by name, with the file or alone: its address is this side's own, and
+  // an account created with its file can take it beside that one. Without it, nothing here is different.
   routes.post('/:accountKey/guardian/prepare', async (c) => {
     const row = await homeRow(c)
     if (row instanceof Response) return row
-    if (row.guardian) return apiError(c, 409, 'Your account already has a recovery file.', 'GUARDIAN_PRESENT')
-    if (!(await fileOffered(c.env.DB, row))) return apiError(c, 409, 'A recovery file cannot be set up for this account yet.', 'GUARDIAN_NOT_OFFERED')
     const body = await readJson(c)
+    const asksTeam = !(body instanceof Response) && body.team === true
+    const teamAlone = asksTeam && body.nonce === undefined && body.proof === undefined
+    if (row.guardian && !teamAlone) return apiError(c, 409, 'Your account already has a recovery file.', 'GUARDIAN_PRESENT')
+    if (!(await fileOffered(c.env.DB, row))) return apiError(c, 409, 'A recovery file cannot be set up for this account yet.', 'GUARDIAN_NOT_OFFERED')
     if (body instanceof Response) return body
+    const team = asksTeam ? teamSafes(c.env)?.current?.address : undefined
+    if (asksTeam && !team) return apiError(c, 409, 'The Mamoru Team cannot be added to this account yet.', 'TEAM_NOT_OFFERED')
+    if (teamAlone) return checked(c, row, 'setup', team!, await operatorPrepare(c, row, 'guardian/prepare', JSON.stringify({ team: true })))
     const nonce = typeof body.nonce === 'string' ? body.nonce : ''
     const proof = body.proof as BackupProof | undefined
     if (!nonce || !proof || typeof proof !== 'object') return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
@@ -511,8 +542,8 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     } catch (e) {
       return apiError(c, 400, e instanceof BackupOwnerError ? e.message : 'The signature does not check out.', 'GUARDIAN_PROOF_REFUSED')
     }
-    const forwarded = JSON.stringify({ guardian, proof: { kind: 'recovery-file', address: guardian, message: proof.message, signature: proof.signature }, nonce: ch.nonce, issuedAt: ch.issued_at })
-    return checked(c, row, 'setup', guardian, await operatorPrepare(c, row, 'guardian/prepare', forwarded))
+    const forwarded = JSON.stringify({ guardian, proof: { kind: 'recovery-file', address: guardian, message: proof.message, signature: proof.signature }, nonce: ch.nonce, issuedAt: ch.issued_at, ...(team ? { team: true } : {}) })
+    return checked(c, row, 'setup', guardian, await operatorPrepare(c, row, 'guardian/prepare', forwarded), {}, team ? [team] : [])
   })
 
   // Security panel round 2: a Safe the owner trusts (for instance a 2-of-2 of two people they choose) as the guardian, in
@@ -528,7 +559,8 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     const body = await readJson(c)
     if (body instanceof Response) return body
     const guardian = guardianAddress(body.address, row.address)
-    if (!guardian || ownersOf(row).some((o) => isAddressEqual(o as Address, guardian))) return apiError(c, 400, 'That address cannot guard this account.', 'BAD_REQUEST')
+    // The team's Safe is asked for by name, never by address.
+    if (!guardian || teamSafeAt(teamSafes(c.env), guardian) || ownersOf(row).some((o) => isAddressEqual(o as Address, guardian))) return apiError(c, 400, 'That address cannot guard this account.', 'BAD_REQUEST')
     return checked(c, row, 'setup', guardian, await operatorPrepare(c, row, 'guardian/prepare', JSON.stringify({ guardian, proof: { kind: 'safe' } })))
   })
 

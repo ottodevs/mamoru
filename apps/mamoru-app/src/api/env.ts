@@ -1,4 +1,5 @@
-import { BASE_CHAIN_ID, type ReasonCode } from '@mamoru/domain'
+import { BASE_CHAIN_ID, type Address, type ReasonCode } from '@mamoru/domain'
+import { teamSafesFromEnv, type TeamSafes } from '@mamoru/account/team-safe'
 
 // Subset of the D1 API the app uses. Cloudflare D1 and the test adapter both satisfy it.
 export type DbValue = string | number | null
@@ -69,6 +70,11 @@ export type Env = {
   MATTERMOST_OPS_CHANNEL_ID?: string
   TELEGRAM_BOT_TOKEN?: string
   TELEGRAM_ALERT_CHAT_ID?: string
+  // Vars, optional (otto/mamoru#615): the team's Safe (2-of-2, one address on every network) as a guardian of an account, by its two
+  // people and its salt, and the ones it had before (@mamoru/account/team-safe). The same values the operators have. Unset: not offered,
+  // and nothing else changes.
+  MAMORU_TEAM_SAFE?: string
+  MAMORU_TEAM_SAFE_FORMER?: string
   // Var or secret, optional (otto/mamoru#593): the WalletConnect (Reown) project id, public by design (it ships to every
   // browser in /api/config). Unset, or not 32 hex characters: the Security panel offers injected wallets only.
   WALLETCONNECT_PROJECT_ID?: string
@@ -78,6 +84,16 @@ export type Env = {
 export function walletConnectProjectId(env: Pick<Env, 'WALLETCONNECT_PROJECT_ID'>): string | undefined {
   const id = env.WALLETCONNECT_PROJECT_ID?.trim()
   return id && /^[0-9a-f]{32}$/i.test(id) ? id : undefined
+}
+
+/** otto/mamoru#615: the team's Safes of this environment, or null: none, or a value that cannot be read (logged, never offered). */
+export function teamSafes(env: Pick<Env, 'MAMORU_TEAM_SAFE' | 'MAMORU_TEAM_SAFE_FORMER'>): TeamSafes | null {
+  try {
+    return teamSafesFromEnv(env)
+  } catch (e) {
+    console.error(e instanceof Error ? e.message : String(e))
+    return null
+  }
 }
 
 /** The part of the Workers Rate Limiting binding the app uses. */

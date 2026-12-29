@@ -15,6 +15,7 @@ import { randomBytes } from 'node:crypto'
 import { getAddress, isAddressEqual, keccak256, toHex, TransactionNotFoundError, TransactionReceiptNotFoundError, type Hex, type PublicClient, type TransactionReceipt } from 'viem'
 import type { Address } from '@mamoru/domain'
 import type { Registry } from '@mamoru/registry'
+import { teamSafeAt, type TeamSafes } from '@mamoru/account/team-safe'
 import { readGuardian, RECOVERY_MODULE, recoveryHash, recoveryModules, recoveryWaits, type GuardianClient, type GuardianRead } from '@mamoru/account/guardian'
 import {
   addressOrNull,
@@ -229,6 +230,8 @@ export type RecoveryRelayDeps = {
   scrub?: (text: string) => string
   /** How long one witness may take. */
   witnessMs?: number
+  /** otto/mamoru#615: the team's Safes of this environment, now or before: one may be a guardian beside the file, which recovers alone. */
+  teamSafes?: TeamSafes
 }
 
 /**
@@ -433,18 +436,23 @@ export class GuardianRecoveryRelay {
   }
 
   /**
-   * The Safe as it must be for a recovery by this file to this passkey: deployed, the module on with this file as its one
-   * guardian (threshold 1), no request waiting, and the passkey not already the owner.
+   * The Safe as it must be for a recovery by this file to this passkey: deployed, the module on with this file as a guardian,
+   * alone or beside the team's Safe (threshold 1), no request waiting, and the passkey not already the owner.
    */
   private async checked(account: RecoveryAccount, guardian: Address, owner: PasskeyOwner): Promise<Extract<GuardianRead, { kind: 'safe' }>> {
     const read = await this.read(account.safe)
     if (read.kind === 'unread') refuse(503, 'RECOVERY_READ_UNAVAILABLE', 'the account could not be read just now: nothing was prepared, try again in a minute')
     if (read.kind === 'none') refuse(409, 'RECOVERY_SAFE_NOT_DEPLOYED', 'this account has no Safe on this network')
     const r = read as Extract<GuardianRead, { kind: 'safe' }>
-    if (!r.moduleEnabled || r.recoveryModulesOn.length > 1 || r.guardianThreshold !== 1n || r.guardians.length !== 1 || !isAddressEqual(r.guardians[0]!, guardian)) refuse(409, 'RECOVERY_NOT_GUARDIAN', 'this recovery file cannot recover this account')
+    if (!r.moduleEnabled || r.recoveryModulesOn.length > 1 || r.guardianThreshold !== 1n || !this.holds(r.guardians, guardian)) refuse(409, 'RECOVERY_NOT_GUARDIAN', 'this recovery file cannot recover this account')
     if (r.requests.length) refuse(409, 'RECOVERY_PENDING', 'a recovery is already waiting on this account')
     if (r.owners.some((o) => isAddressEqual(o, owner.address))) refuse(409, 'RECOVERY_ALREADY_OWNER', 'this passkey already signs for this account')
     return r
+  }
+
+  /** The file is one of the guardians, and whoever else is there is a Safe of the team. */
+  private holds(guardians: readonly Address[], file: Address): boolean {
+    return guardians.some((g) => isAddressEqual(g, file)) && guardians.every((g) => isAddressEqual(g, file) || !!teamSafeAt(this.deps.teamSafes, g))
   }
 
   /**
