@@ -102,8 +102,12 @@ test('otto/mamoru#636: once asked again and nothing is left, the panel offers an
   await openSigners(page, 'l1&offer&followfails&followfailsonce', 1280)
   await page.getByTestId('settings-security').click()
   const step = page.locator('dialog[open]')
-  // A look at another step in between loses nothing of it.
+  // An action on another step in between (the fixture refuses it) loses nothing of it.
   await step.getByTestId('ink-step-recovery-file').getByRole('button').click()
+  await step.getByTestId('security-use-safe').click()
+  await step.locator('#sec-safe').fill('0x' + '12'.repeat(20))
+  await step.getByTestId('security-safe-check').click()
+  await expect(step.getByRole('alert')).toBeVisible()
   await step.getByTestId('ink-step-second-signer').getByRole('button').click()
   await step.getByTestId('security-follow-retry').click()
   await expect(step.getByTestId('security-add-passkey')).toBeEnabled()
