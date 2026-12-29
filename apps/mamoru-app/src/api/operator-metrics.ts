@@ -74,8 +74,8 @@ export type StopReportWire =
       floorUsdc: number | null
       shareBps: number | null
       since: string | null
-      /** It neither sells nor lets anything be bought; `lost`: until somebody starts its high again. */
-      unread?: { why: string; since: string; lost?: true }
+      /** It neither sells nor lets anything be bought; `lost`: until somebody starts its high again; `sells`: it only lets nothing be bought. */
+      unread?: { why: string; since: string; lost?: true; sells?: true }
     }
 
 /** apps/mamoru-operator/src/operator.ts StrategyReport: what the owner chose, what the engine runs, and if it got there. */
@@ -354,7 +354,7 @@ function stopReport(v: unknown): StopReportWire | null {
     floorUsdc: num(o.floorUsdc),
     shareBps: num(o.shareBps),
     since: asIso(o.since),
-    ...(since && typeof unread.why === 'string' ? { unread: { why: unread.why, since, ...(unread.lost === true ? { lost: true as const } : {}) } } : {}),
+    ...(since && typeof unread.why === 'string' ? { unread: { why: unread.why, since, ...(unread.lost === true ? { lost: true as const } : {}), ...(unread.sells === true ? { sells: true as const } : {}) } } : {}),
   }
 }
 
