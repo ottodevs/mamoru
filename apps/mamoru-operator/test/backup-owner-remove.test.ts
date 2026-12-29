@@ -147,6 +147,16 @@ describe('#594: the relay removes an owner', () => {
     }
   })
 
+  test('one that nobody has shown Mamoru whose it is is no way back either, at the prepare and at the send (#613)', async () => {
+    const found = (g: string) => g === FILE
+    const w = world({ guardians: [FILE] })
+    expect(await refusal(w.relay.prepare({ ...w.account, found }, { remove: wallet }))).toBe('SIGNER_LAST_METHOD')
+    const p = await w.relay.prepare(w.account, { remove: wallet })
+    expect([await refusal(w.relay.submit({ ...w.account, found }, assertion(p.safeTxHash, p.prepareId, { namedRemove: wallet }))), w.sent.length]).toEqual(['SIGNER_LAST_METHOD', 0])
+    const both = world({ guardians: [FILE, TEAM] })
+    expect(await refusal(both.relay.prepare({ ...both.account, found }, { remove: wallet }))).toBe('none')
+  })
+
   test("the team's Safe that stops counting between the prepare and the send: the last second signer stays, and nothing is sent (#615)", async () => {
     for (const role of ['home', 'remote', 'sibling'] as const) {
       const sends = async (guardians: Address[], stops: boolean, owners = [wallet, SIGNER]) => {

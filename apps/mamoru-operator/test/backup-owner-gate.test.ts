@@ -504,6 +504,7 @@ describe('#594: removing a signer, the account gate', () => {
   test('the recovery file is not removed through Mamoru from an account with a Safe on another network', async () => {
     const base = world({ chain: { owners: [backupKey.address, SIGNER], nonce: 4n, block: 50n, relayerNonce: 1 } })
     base.acc.remote = { chainId: 143, address: REMOTE as Hex, spec: DESIGN_C, permissionIds: [], ready: true }
+    base.acc.guardian = { address: strangerAddr, at: 'then', proof: { kind: 'file', nonce: '1' } }
     expect(await code(base.op.prepareGuardianRemove(ctx, { guardian: strangerAddr }))).toBe('GUARDIAN_NOT_OFFERED_REMOTE')
   })
 })

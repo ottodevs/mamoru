@@ -87,6 +87,7 @@ function refuse(status: number, code: string, message: string, txHash?: Hex): ne
 
 const RECOVERY_WAITS = 'a recovery is waiting on this account: cancel it first'
 const NOT_KNOWN = 'that approval is not held any more: approve again'
+const KEPT = 'recovery is turned off on your account, and it still keeps a guardian that Mamoru does not know: turned on, that one could start a recovery. Nothing was prepared. Contact support'
 const NOT_WAITING = 'that recovery is not waiting any more: look at your account again'
 const STALE = 'your Safe is not as it was when this was prepared: approve again'
 export const NOT_OFFERED = "the team's Safe is not offered as a guardian"
@@ -169,6 +170,11 @@ export type GuardianAccount = {
   safe: Address
   /** The recovery file that signed for this account at Mamoru, or was in its creation: the one guardian the team's Safe may join. */
   file?: Address
+  /**
+   * otto/mamoru#615: whether a guardian of the account is one nobody has shown Mamoru whose it is (`foundGuardians` of a status).
+   * It is never the way back that stays, and it can always be taken off. Absent: not said, and none is.
+   */
+  found?: (guardian: string) => boolean
   /** otto/mamoru#615: the team's Safe this account can be offered (`teamSafeFor`). Absent: none is offered or added. */
   team?: TeamSafe
   webauthn: { x: bigint; y: bigint }
@@ -241,10 +247,11 @@ export class GuardianRelay {
     if (this.deps.team && (offered || guardians.some((g) => teamSafeAt(this.deps.team!.safes, g)))) await this.deps.team.fresh()
   }
 
-  /** The account rule for a removal: a guardian that does not count can always go, and one that does needs another way in to stay. */
-  private stillRecovers(r: SafeNow, guardian: Address): void {
+  /** The account rule for a removal: a guardian that does not count can always go, and one that does needs another way in to stay. The panel's is the same (`removalVerdict`). */
+  private stillRecovers(account: GuardianAccount, r: SafeNow, guardian: Address): void {
     const guardians = r.guardians.filter((g) => !isAddressEqual(g, guardian))
-    if (this.counts(guardian) && !guardianMethods(this.counted({ ...r, guardians, guardianThreshold: guardians.length ? 1n : 0n })).ok) refuse(409, 'GUARDIAN_LAST_METHOD', 'removing the recovery file would leave one way to sign and no way to recover: add another signer first')
+    const counts = (g: string) => this.counts(g as Address) && !account.found?.(g)
+    if (counts(guardian) && !guardianMethods(guardiansThatCount({ ...r, guardians, guardianThreshold: guardians.length ? 1n : 0n }, (g) => !counts(g))).ok) refuse(409, 'GUARDIAN_LAST_METHOD', 'removing the recovery file would leave one way to sign and no way to recover: add another signer first')
   }
 
   /** A read as a status, its methods by the guardians that count. */
@@ -331,6 +338,8 @@ export class GuardianRelay {
     const beside = await this.besideOf(account, asked, now.guardians, safeGuardian)
     const step = await this.plan(account.safe, now, asked, beside, signer)
     if (step.kind === 'present') refuse(409, 'GUARDIAN_PRESENT', asked.file ? 'this recovery file is already the guardian here' : "the team's Safe is already a guardian here")
+    // Turned on with what it still keeps, it would let that one open a recovery.
+    if (step.kind === 'blocked' && !now.moduleEnabled && now.guardians.some((g) => account.found?.(g))) refuse(409, 'GUARDIAN_KEPT', KEPT)
     if (step.kind === 'blocked') refuse(409, 'GUARDIAN_BLOCKED', `nothing can be set up here (${step.reason})`)
     if (step.kind !== 'setup') refuse(409, 'GUARDIAN_BLOCKED', 'nothing can be set up here')
     const setup = step as Extract<GuardianStep, { kind: 'setup' }>
@@ -467,15 +476,17 @@ export class GuardianRelay {
     await this.signerOf(account, r!.owners)
     if (r!.requests.length) refuse(409, 'RECOVERY_PENDING', `${RECOVERY_WAITS}, then try again`)
     await this.teamAsOfNow(r!.guardians)
-    const { tx, prev, remaining } = this.planRemoval(r!, guardian)
+    const { tx, prev, remaining } = this.planRemoval(account, r!, guardian)
     return this.hold(turn, account, 'remove', guardian, tx, safeTxHashOf(account.safe, this.deps.chainId, tx), r!.module, { guardian, prev, remaining: remaining.toString() }, { prev, remaining })
   }
 
   /** The removal of `guardian` from the Safe as it was read, by the account rule: with one way to sign, a way to recover stays. */
-  private planRemoval(r: SafeNow, guardian: Address): { tx: SafeTx; prev: Address; remaining: bigint } {
+  private planRemoval(account: GuardianAccount, r: SafeNow, guardian: Address): { tx: SafeTx; prev: Address; remaining: bigint } {
     const prev = prevGuardianOf(r.guardians, guardian) ?? refuse(409, 'GUARDIAN_ABSENT', 'this recovery file is not on your account')
+    // The module takes no guardian off a Safe that has it off.
+    if (!r.moduleEnabled) refuse(409, 'GUARDIAN_KEPT', account.found?.(guardian) ? KEPT : 'recovery is turned off on your account: nothing can be removed while it is. Nothing was prepared. Contact support')
     const remaining = BigInt(r.guardians.length - 1)
-    this.stillRecovers(r, guardian)
+    this.stillRecovers(account, r, guardian)
     const tx = revokeGuardianTx(prev, guardian, remaining, r.nonce, r.module)
     if (!isRevokeGuardianOnly(tx, prev, guardian, remaining, r.module)) throw new Error('guardian: the planned transaction is not the removal alone')
     return { tx, prev, remaining }
@@ -605,7 +616,7 @@ export class GuardianRelay {
       sent = await this.deps.send({ to: account.safe, data: exec }, (h) => {
         try {
           // The way back that stays is the last thing asked: the team's Safe can stop being one while this was simulated or waited for its turn.
-          if (action === 'remove') this.stillRecovers(now, held.guardian!)
+          if (action === 'remove') this.stillRecovers(account, now, held.guardian!)
           onSend?.({ guardian: held.guardian, nonce: held.tx.nonce })
         } catch (why) {
           refused = { why }
@@ -662,7 +673,7 @@ export class GuardianRelay {
     if (held.action === 'remove') {
       // What stays may have stopped being a way back with no transaction of this Safe: the team's is another one.
       await this.teamAsOfNow(now.guardians)
-      if (safeTxHashOf(account.safe, this.deps.chainId, this.planRemoval(now, held.guardian!).tx) !== held.safeTxHash) refuse(409, 'GUARDIAN_STALE', STALE)
+      if (safeTxHashOf(account.safe, this.deps.chainId, this.planRemoval(account, now, held.guardian!).tx) !== held.safeTxHash) refuse(409, 'GUARDIAN_STALE', STALE)
     }
     if (held.action !== 'setup') return
     // Still the one this account is offered.

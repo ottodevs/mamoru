@@ -2729,7 +2729,7 @@ export class Operator {
       }
       // otto/mamoru#615: what the team's Safe counts for, asked by the relay on whichever Safe this is, is from a read of the last minute.
       if (body?.remove !== undefined) await this.cfg.teamSafe?.fresh()
-      return await this.relayFor(target).prepare({ accountKey: ctx.accountKey, safe: live.safe, role: target, webauthn: live.webauthn, approver: live.approver }, body).catch((e) => this.backupRefusal(e))
+      return await this.relayFor(target).prepare({ accountKey: ctx.accountKey, safe: live.safe, role: target, webauthn: live.webauthn, approver: live.approver, found: this.foundOn(acc) }, body).catch((e) => this.backupRefusal(e))
     } finally {
       release()
     }
@@ -2767,7 +2767,7 @@ export class Operator {
               if (!home) throw new BackupOwnerRefusal(503, 'BACKUP_READ_UNAVAILABLE', 'your Safe on Base could not be read just now: nothing was sent, try again in a minute')
               if (!sameOwnerList(home, want)) throw new BackupOwnerRefusal(409, 'BACKUP_ORDER_MISMATCH', 'your Safe on Base changed: nothing was sent')
             }
-      const done = await this.relayFor(target).submit({ accountKey: ctx.accountKey, safe: live.safe, role: target, webauthn: live.webauthn, approver: live.approver, ...(beforeSend ? { beforeSend } : {}) }, body).catch((e) => this.backupRefusal(e))
+      const done = await this.relayFor(target).submit({ accountKey: ctx.accountKey, safe: live.safe, role: target, webauthn: live.webauthn, approver: live.approver, found: this.foundOn(acc), ...(beforeSend ? { beforeSend } : {}) }, body).catch((e) => this.backupRefusal(e))
       console.log(`[backup-owner] ${ctx.accountKey.slice(0, 8)} ${live.safe} on ${done.chainId} owners now ${done.owners.length}${done.txHash ? ` tx ${done.txHash}` : ''}`)
       if (target === 'home') this.backupLanded(acc)
       return done
@@ -2826,6 +2826,12 @@ export class Operator {
     return acc.guardian?.proof?.kind === 'file' ? acc.guardian.address : undefined
   }
 
+  /** A guardian nobody has shown Mamoru whose it is: neither the account's file, nor one that signed at Mamoru, nor a Safe of the team. */
+  private foundOn(acc: AccountState): (guardian: string) => boolean {
+    const known = [this.fileOf(acc), acc.guardian?.proof ? acc.guardian.address : undefined]
+    return (g) => !this.isTeam(g) && !known.some((k) => k && isAddressEqual(k as Address, g as Address))
+  }
+
   /**
    * The account as its guardian relay takes it, which looks for its file on the Safe itself. The team's Safe is the one this account
    * can be offered by the settings this operator pulled, whatever the app says of it: `team_guardian` turns the option on for it, and
@@ -2834,7 +2840,7 @@ export class Operator {
   private guardianAccount(acc: AccountState, live: { safe: Address; webauthn: { x: bigint; y: bigint }; approver?: { x: bigint; y: bigint } }): GuardianAccount {
     const file = this.fileOf(acc)
     const team = this.teamFor(acc)
-    return { accountKey: acc.accountKey, safe: live.safe, webauthn: live.webauthn, approver: live.approver, ...(file ? { file: file as Address } : {}), ...(team ? { team } : {}) }
+    return { accountKey: acc.accountKey, safe: live.safe, webauthn: live.webauthn, approver: live.approver, found: this.foundOn(acc), ...(file ? { file: file as Address } : {}), ...(team ? { team } : {}) }
   }
 
   /** otto/mamoru#615: the team's Safe this account can take by the settings of this moment, their age included. */
@@ -2906,8 +2912,7 @@ export class Operator {
     // A guardian found on chain that this operator did not record (a lost state, a setup outside Mamoru): recorded now,
     // so no Safe on another chain is set up without it.
     if (this.recordGuardian(acc, status) || this.recordUnsaved.has(acc.accountKey)) this.saveRecord(acc)
-    const known = [this.fileOf(acc), acc.guardian?.proof ? acc.guardian.address : undefined]
-    const foundGuardians = status.moduleEnabled ? status.guardians.filter((g) => !this.isTeam(g) && !known.some((k) => k && isAddressEqual(k as Address, g as Address))) : []
+    const foundGuardians = status.moduleEnabled ? status.guardians.filter(this.foundOn(acc)) : []
     // The team's Safe is offered only to an account that could take it now.
     const team = status.team?.offered && this.guardianGate(acc, true) ? { team: { ...status.team, offered: false } } : {}
     const rec = acc.guardianRecovery
@@ -3007,10 +3012,11 @@ export class Operator {
    * team (otto/mamoru#615): it is only ever on the home. A Safe elsewhere takes one guardian and no other, `ctx.guardian`, the one in
    * the account's creation, which signed a challenge with its own key, as no Safe can; and while a guardian set later is on record,
    * the team alone included, no Safe is made elsewhere at all (siblingInScope, guardianBlocksRemote).
+   * Nor a guardian that nobody knows: what it can do on this Safe ends, whatever is on another.
    */
   private guardianRemoveGate(acc: AccountState, guardian: unknown): { code: string; message: string } | null {
     if (acc.oneAuth?.ownerMove) return { code: 'GUARDIAN_BUSY', message: 'your account is still being updated after its last owner change: try again later' }
-    if (this.otherChainSafe(acc) && !(typeof guardian === 'string' && this.isTeam(guardian))) return { code: 'GUARDIAN_NOT_OFFERED_REMOTE', message: 'the recovery file cannot be removed yet from an account with a Safe on another network' }
+    if (this.otherChainSafe(acc) && !(typeof guardian === 'string' && isAddress(guardian, { strict: false }) && (this.isTeam(guardian) || this.foundOn(acc)(guardian)))) return { code: 'GUARDIAN_NOT_OFFERED_REMOTE', message: 'the recovery file cannot be removed yet from an account with a Safe on another network' }
     return null
   }
 
@@ -3021,7 +3027,7 @@ export class Operator {
     if (ctx.remote) throw new HttpError(409, 'GUARDIAN_NOT_OFFERED_REMOTE', 'remove the recovery file from your account on Base')
     const gate = this.guardianRemoveGate(acc, body?.guardian)
     if (gate) throw new HttpError(409, gate.code, gate.message)
-    return this.guardianRelay().prepareRemove({ accountKey: ctx.accountKey, safe: live.safe, webauthn: live.webauthn, approver: live.approver }, body).catch((e) => this.backupRefusal(e))
+    return this.guardianRelay().prepareRemove({ accountKey: ctx.accountKey, safe: live.safe, webauthn: live.webauthn, approver: live.approver, found: this.foundOn(acc) }, body).catch((e) => this.backupRefusal(e))
   }
 
   /** otto/mamoru#594: POST guardian/remove. Under the owner-set lock, the gate asked again before the send. */
@@ -3034,7 +3040,7 @@ export class Operator {
     try {
       const gate = this.guardianRemoveGate(acc, this.guardianRelay().removalOf(ctx.accountKey, body?.prepareId))
       if (gate) throw new HttpError(409, gate.code, gate.message)
-      const done = await this.guardianRelay().submit({ accountKey: ctx.accountKey, safe: live.safe, webauthn: live.webauthn, approver: live.approver }, 'remove', body).catch((e) => this.backupRefusal(e))
+      const done = await this.guardianRelay().submit({ accountKey: ctx.accountKey, safe: live.safe, webauthn: live.webauthn, approver: live.approver, found: this.foundOn(acc) }, 'remove', body).catch((e) => this.backupRefusal(e))
       // The record follows the chain: no guardian left there, none recorded here, and the one that stays when one does.
       const none = done.status.state === 'deployed' ? !done.status.guardians.length : done.remaining === '0'
       if (none && acc.guardian) {
