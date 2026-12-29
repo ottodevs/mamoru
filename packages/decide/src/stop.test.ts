@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { conservadorLiveV8, conservadorLiveV9, DEFAULT_ENGINE_SETTINGS, type EngineSettings, grantKey, type PolicyVersion, type Stop, v7EnginePolicy, withEngineSettings, withStrategy } from '@mamoru/policy'
 import { address, baseRegistry, entry } from '@mamoru/registry'
 import { sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
-import { bucketObs, canonicalJson, decide, positionValue, stopHeldAt, stopHighAt, stopLimitAt, type StopRead, type StopState, stopStep, stopValueOf, weightTargets, type Observation, type PoolObs, type PositionObs, type Proposal, type VaultObs } from './index.ts'
+import { bucketObs, canonicalJson, decide, positionValue, stopHeldAt, stopHighAt, stopLimitAt, type StopRead, type StopState, stopStep, stopValueOf, stopWorth, weightTargets, type Observation, type PoolObs, type PositionObs, type Proposal, type VaultObs } from './index.ts'
 import { stopSaleOf } from './rebalance/stop-sale.ts'
 import { amountsForLiquidity, inSavings } from './value.ts'
 
@@ -61,7 +61,7 @@ const account = (stable: bigint, each: bigint, over: Partial<Observation> = {}, 
   obs({ positions: each > 0n ? [position(WETH, 1n, each * USDC, 0, width), position(BTC, 2n, each * USDC, 0, width)] : [], vaults: vaults(stable), ...over })
 const weights = (o: Observation, p: PolicyVersion) => Object.fromEntries((weightTargets(o, p) ?? []).map((b) => [b.id, b.preference]))
 /** A high of `usdc`, made at 0, with the stop at `share`. */
-const high = (usdc: bigint, share = 6000): StopState => ({ high: usdc * USDC, since: 0, share })
+const high = (usdc: bigint, share = 6000): StopState => ({ high: usdc * USDC, since: 0, seen: usdc * USDC, share })
 /** One review as the operator and the Lab make it: the read, the state after it, and the observation `decide` gets. */
 function review(o: Observation, prev: StopState | null, p: PolicyVersion = ON, flows: readonly bigint[] = [], now = 1): { o: Observation; state: StopState } {
   const state = stopStep(prev, { ...stopValueOf(bucketObs(o, p), p)!, now, flows }, p, p.stop!)
@@ -158,7 +158,7 @@ describe('the limit and the share in force (SP-05)', () => {
   test('a value of 0 or no volatile weight is not a floor that was hit', () => {
     expect(stopLimitAt(0n, H, V8, STOP)).toBe(10_000)
     const r = review(account(0n, 0n), null)
-    expect(r.state).toEqual({ high: 0n, since: 1, share: 10_000 })
+    expect(r.state).toEqual({ high: 0n, since: 1, seen: 0n, share: 10_000 })
     expect(decide(r.o, ON).proposal).toBeNull()
   })
 
@@ -210,6 +210,9 @@ describe('the limit and the share in force (SP-05)', () => {
     expect(valueOf(spiked)).toEqual(valueOf(o))
     const settled = settle(account(500n, 250n), high(1_000n))
     expect(review({ ...settled.o, pools: spiked.pools }, settled.state).state).toEqual(settled.state)
+    // A token that came in too, and only one of the policy's pools has a price here.
+    expect(stopWorth(spiked, ON, 'WETH', 10n ** 18n)).toBe(inSavings(WETH, 'WETH', 10n ** 18n, 'USDC'))
+    expect([stopWorth(o, ON, 'DAI', 1n), stopWorth({ ...o, pools: o.pools.map((p) => ({ ...p, twapTick: null })) }, ON, 'WETH', 1n)]).toEqual([null, null])
     // While the block and the TWAP of a pool are apart nothing is sent there, as for every trade; the other pool is sold.
     const sold = { ...review(spiked, high(1_000n)).o, stop: { shareBps: 3000, selling: true as const } }
     expect(decide(sold, ON).proposal).toMatchObject({ kind: 'reduce', pool: BTC.name })
@@ -270,7 +273,11 @@ describe('it is a limit: what the pools hold after each read (SP-05)', () => {
     const up = review(priced(start.o, 1.03), start.state)
     expect(up.state).toMatchObject({ share: 6000 })
     expect(up.state.selling).toBeUndefined()
-    const far = settle(priced(start.o, 1.4), start.state)
+    // One read of it may be wrong; the second sells.
+    const once = review(priced(start.o, 1.4), start.state)
+    expect(decide(once.o, ON).proposal).toBeNull()
+    expect(settle(start.o, once.state).ops).toBe(0)
+    const far = settle(priced(start.o, 1.4), once.state)
     expect(far.ops).toBeGreaterThan(0)
     expect(multiplier(far.o, far.state.high)).toBeLessThanOrEqual(2.02)
   })
@@ -321,6 +328,9 @@ describe('it is a limit: what the pools hold after each read (SP-05)', () => {
     const at = (weth: bigint) => account(700n, 0n, { positions: [position(WETH, 1n, weth), position(BTC, 2n, 150n * USDC)] })
     expect(sale(at(150n * USDC + 2_000n), cut)).toEqual({ proposal: null, waits: [] })
     expect(sale(at(160n * USDC), cut).proposal).toMatchObject({ kind: 'reduce', tokenId: 1n })
+    // At the TWAP, as the account is read: the price of the block does not change how much.
+    const near = (o: Observation): Observation => ({ ...o, pools: o.pools.map((p) => ({ ...p, tick: p.tick + 90, sqrtPriceX96: sqrtRatioAtTick(p.tick + 90) })) })
+    expect(sale(near(at(200n * USDC)), cut)).toEqual(sale(at(200n * USDC), cut))
     // The USDC/USDT an account holds until it opts in to leave it.
     const usdt = position(POOLS[0]!, 9n, 400n * USDC)
     expect(sale(account(300n, 0n, { positions: [usdt] }), cut)).toEqual({ proposal: null, waits: [] })
@@ -444,7 +454,7 @@ describe('going to Stable', () => {
   })
 
   test('between two reviews in the same step the premise is the same: a price that moves a little asks for nothing new', () => {
-    const at = (h: bigint) => decide(review(account(700n, 150n), { high: h, since: 0, share: 6000 }).o, ON)
+    const at = (h: bigint) => decide(review(account(700n, 150n), { high: h, since: 0, seen: h, share: 6000 }).o, ON)
     expect(at(1_000n * USDC + 500_000n).premiseHash).toBe(at(1_000n * USDC + 4_900_000n).premiseHash)
   })
 })
@@ -474,9 +484,29 @@ describe('where it stands is not known (SP-07): only the way out is proposed', (
     }
   })
 
+  test.each(cases)('with more than is known to be its own only the stop may sell: %s', (_name, o, p) => {
+    const still = decide({ ...o, stop: { shareBps: 6000, only: true } }, p)
+    expect([still.proposal, still.reason]).toEqual([null, 'RISK_STOP_UNREAD'])
+    const d = decide({ ...o, stop: { shareBps: 1000, selling: true, only: true } }, p)
+    const sale = decide({ ...o, stop: { shareBps: 1000, selling: true } }, p)
+    if (p === ON) expect(d.proposal).toEqual(stopValueOf(o, p)!.volatile > 0n ? sale.proposal : null)
+    if (d.proposal) expect(d.proposal.kind === 'reduce' || (d.proposal.kind === 'enter_swap' && d.proposal.tokenOut === 'USDC')).toBe(true)
+    if (d.proposal) expect(d.reason).toBe(sale.reason)
+  })
+
+  test('the way out of a depeg goes first, whether the stop sells or not', () => {
+    // The USDC/USDT pool as the one of Stable, as before v8.
+    const buckets = ON.buckets.filter((b) => b.id !== 'stables-lp').map((b) => (b.id === 'stables' ? { ...b, pools: [POOLS[0]!.name as never] } : b))
+    const p = { ...ON, buckets, depegGuard: { thresholdBps: 50, holdSeconds: 1, releaseBps: 20, releaseSeconds: 1, action: 'exit' as const, exitImpactBps: 50 } }
+    const o = { ...account(300n, 300n), guard: { pools: {}, peg: { tripped: true, deviationBps: 90 } } }
+    const held = { ...o, positions: [...o.positions, position(POOLS[0]!, 9n, 100n * USDC)] } as Observation
+    for (const stop of [undefined, { shareBps: 1000, selling: true as const }, { shareBps: 1000, selling: true as const, only: true as const }]) expect(decide({ ...held, ...(stop ? { stop } : {}) }, p).proposal).toMatchObject({ kind: 'reduce', tokenId: 9n })
+    expect(decide({ ...o, stop: { shareBps: 1000, selling: true } } as Observation, p).proposal).toMatchObject({ kind: 'reduce', tokenId: 1n })
+  })
+
   test('an open release and a chain exit go on; a pause and a slot say so first', () => {
     const o = account(200n, 400n, { balances: { USDC: 50n * USDC, USDT: 0n, cbBTC: 0n, WETH: 0n } })
-    expect(decide(o, { ...ON, chainExit: true }).proposal).toMatchObject({ kind: 'reduce', tokenId: 1n, liquidity: o.positions[0]!.liquidity })
+    for (const x of [o, { ...o, stop: { shareBps: 6000, only: true as const } }]) expect(decide(x, { ...ON, chainExit: true }).proposal).toMatchObject({ kind: 'reduce', tokenId: 1n, liquidity: o.positions[0]!.liquidity })
     expect(decide({ ...o, release: { amount: 1_000n * USDC, chainId: 8453 } }, ON).reason).not.toBe('RISK_STOP_UNREAD')
     expect(decide({ ...o, intents: { paused: true, exitRequested: false } }, ON).reason).toBe('DECIDE_PAUSED')
   })
@@ -497,8 +527,11 @@ describe('the high (SP-06)', () => {
 
   test('starts at the value, follows it up, stays when it falls', () => {
     const a = step(null, at(10, 900n))
-    expect(a).toEqual({ high: 900n * USDC, since: 10, share: 6000 })
-    expect(step(a, at(20, 1_000n))).toMatchObject({ high: 1_000n * USDC, since: 20 })
+    expect(a).toEqual({ high: 900n * USDC, since: 10, seen: 900n * USDC, share: 6000 })
+    // One read late: what two in a row agree on.
+    const b = step(a, at(20, 1_000n))
+    expect(b.high).toBe(900n * USDC)
+    expect(step(b, at(30, 1_100n))).toMatchObject({ high: 1_000n * USDC, since: 30 })
     expect(step(high(1_000n), at(30, 900n))).toMatchObject({ high: 1_000n * USDC, since: 0 })
   })
 
@@ -521,14 +554,41 @@ describe('the high (SP-06)', () => {
     expect(step(high(1_000n, 0), at(5, 400n, [-850n, 100n, 300n]))).toMatchObject({ high: 400n * USDC, since: 5 })
   })
 
+  test('what goes up needs two reads in a row, and the lower one counts: a price read too high once and back does nothing', () => {
+    for (const by of [1.02, 1.1, 1.5, 3]) {
+      const o = account(700n, 150n)
+      const a = review(o, null, ON, [], 10)
+      const b = review(priced(o, by), a.state, ON, [], 20)
+      const c = review(o, b.state, ON, [], 30)
+      expect([b.state.share, c.state.share]).toEqual([6000, 6000])
+      expect(b.state.high).toBe(a.state.high)
+      expect([c.state.high, c.state.selling]).toEqual([a.state.high, undefined])
+      expect(decide(c.o, ON).proposal).toBeNull()
+      // Two reads of it are a price.
+      const twice = review(priced(o, by), b.state, ON, [], 30)
+      expect(twice.state.high).toBe(valueOf(priced(o, by)).value)
+    }
+    // The share too, with money that came in between: from 3000, 960 of 1,000 allow 4000.
+    const low = { ...high(1_000n, 3000), seen: 930n * USDC }
+    const up = step(low, at(5, 960n))
+    expect(up.share).toBe(3000)
+    expect(step(up, at(6, 1_100n)).share).toBe(4000)
+    expect(step(low, at(5, 1_920n, [960n])).share).toBe(3000)
+    // In proportion: what goes out with the read does not make the one before look smaller.
+    expect(step({ ...high(1_000n, 3000), seen: 960n * USDC }, at(5, 480n, [-480n])).share).toBe(4000)
+    expect(step(high(1_000n), at(5, 1_600n, [500n]))).toMatchObject({ high: (1_000n * USDC * 1_600n + 1_099n) / 1_100n, share: 6000 })
+    // What goes down needs one.
+    expect(step(high(1_000n), at(5, 900n)).share).toBe(2000)
+  })
+
   test('dust left behind says nothing of the next deposit', () => {
     const dust = { ...at(5, 0n), value: 4_800n }
-    const left = stopStep({ high: 6_000n, since: 0, share: 6000 }, dust, ON, STOP)
+    const left = stopStep({ high: 6_000n, since: 0, seen: 6_000n, share: 6000 }, dust, ON, STOP)
     const next = stopStep(left, { ...at(6, 0n), value: 4_800n + 1_000n * USDC, flows: [1_000n * USDC] }, ON, STOP)
     expect(next).toMatchObject({ high: 1_000n * USDC + 4_800n, since: 6, share: 6000 })
     // Nothing left, and nothing before a deposit, too.
-    expect(step(high(1_000n), at(5, 0n, [-900n]))).toEqual({ high: 0n, since: 5, share: 10_000 })
-    expect(step({ high: 0n, since: 5, share: 10_000 }, at(6, 300n, [300n]))).toMatchObject({ high: 300n * USDC, since: 6 })
+    expect(step(high(1_000n), at(5, 0n, [-900n]))).toEqual({ high: 0n, since: 5, seen: 0n, share: 10_000 })
+    expect(step({ high: 0n, since: 5, seen: 0n, share: 10_000 }, at(6, 300n, [300n]))).toMatchObject({ high: 300n * USDC, since: 6 })
   })
 
   test('ten thousand small transfers do not move the share: each one rounds against the pools by a unit', () => {
@@ -545,12 +605,12 @@ describe('the way back in (SP-08)', () => {
 
   test('`hand`: never by itself; once for each time somebody asks', () => {
     const s = high(1_000n, 0)
-    expect(stopStep(s, read(400, 850n), ON, STOP)).toEqual(s)
+    expect(stopStep(s, read(400, 850n), ON, STOP)).toEqual({ ...s, seen: 850n * USDC })
     const armed: Stop = { ...STOP, rearmAt: 10 * DAY }
-    expect(stopStep(s, read(9, 850n), ON, armed)).toEqual(s)
+    expect(stopStep(s, read(9, 850n), ON, armed)).toEqual({ ...s, seen: 850n * USDC })
     const again = stopStep(s, read(10, 850n), ON, armed)
-    expect(again).toEqual({ high: 850n * USDC, since: 10 * DAY, share: 6000 })
-    expect(stopStep(again, read(11, 700n), ON, armed)).toEqual({ ...again, share: 0 })
+    expect(again).toEqual({ high: 850n * USDC, since: 10 * DAY, seen: 850n * USDC, share: 6000 })
+    expect(stopStep(again, read(11, 700n), ON, armed)).toEqual({ ...again, seen: 700n * USDC, share: 0 })
   })
 
   test('`hand`: what the vault earns does not let an account that went out whole back in; with the other rules it does', () => {
@@ -568,7 +628,7 @@ describe('the way back in (SP-08)', () => {
     for (let d = 1; d < 30; d++) x = stopStep(x, read(d, 700n), ON, rule)
     expect(x).toMatchObject({ high: 1_000n * USDC, since: 0 })
     expect(x.share).toBeGreaterThan(4000)
-    expect(stopStep(x, read(30, 700n), ON, rule)).toEqual({ high: 700n * USDC, since: 30 * DAY, share: 6000 })
+    expect(stopStep(x, read(30, 700n), ON, rule)).toEqual({ high: 700n * USDC, since: 30 * DAY, seen: 700n * USDC, share: 6000 })
     expect(stopHighAt(s, -5, 700n * USDC, rule)).toBe(s.high)
     // Any other rule reads the high as it is.
     expect(stopHighAt(s, 400 * DAY, 700n * USDC, STOP)).toBe(s.high)
@@ -581,8 +641,11 @@ describe('the way back in (SP-08)', () => {
     expect(run(fall)).toMatchObject({ high: 1_000n * USDC, under: true })
     // One pool back over its average is not enough.
     expect(run([...fall, [860n, 500, -2_500]])).toMatchObject({ high: 1_000n * USDC, under: true })
-    const back = run([...fall, [860n, 500, 500]])
-    expect(back).toMatchObject({ high: 860n * USDC, since: 4 * DAY })
+    // Nor is one read of it, by both.
+    expect(run([...fall, [860n, 500, 500]])).toMatchObject({ high: 1_000n * USDC, under: true })
+    expect(run([...fall, [860n, 500, 500], [850n, -2_000, -2_000], [860n, 500, 500]])).toMatchObject({ high: 1_000n * USDC, under: true })
+    const back = run([...fall, [855n, 500, 500], [860n, 500, 500]])
+    expect(back).toMatchObject({ high: 855n * USDC, since: 5 * DAY })
     expect(back.under).toBeUndefined()
     // A small dip that never took a pool under its average re-arms nothing.
     expect(run([[1_000n, 0, 0], [990n, 0, 0], [980n, 10, 10], [970n, 20, 20]])).toMatchObject({ high: 1_000n * USDC })
