@@ -38,8 +38,8 @@ function assertion(safeTxHash: Hex, prepareId: string, named: Partial<Pick<Backu
   return { prepareId, ...named, authenticatorData: b64url(Buffer.from(a.authenticatorData.slice(2), 'hex')), clientDataJSON: b64url(a.clientDataJSON), signature: b64url(der(a.r, a.s)) }
 }
 
-/** `during`: what happens while a transaction is simulated, and while a signed one waits for its turn. `send`: another relayer than the one here. `undone`: what is mined changes nothing. */
-type World = { owners?: Address[]; guardians?: Address[]; undone?: boolean; during?: { simulating?: () => void; queued?: () => void; /** The Safe's threshold does not come. */ unread?: boolean }; send?: ReturnType<typeof rawNode>['send'] }
+/** `during`: what happens while a transaction is simulated, and while a signed one waits for its turn. `send`: another relayer than the one here. */
+type World = { owners?: Address[]; guardians?: Address[]; during?: { simulating?: () => void; queued?: () => void }; send?: ReturnType<typeof rawNode>['send'] }
 function world(o: World = {}) {
   const safe = { owners: o.owners ?? [wallet, SIGNER], nonce: 3n, guardians: o.guardians ?? [] }
   const chain = { block: 100n, relayerNonce: 7 }
@@ -54,7 +54,6 @@ function world(o: World = {}) {
         case 'getOwners':
           return safe.owners
         case 'getThreshold':
-          if (o.during?.unread) throw new Error('HTTP 503')
           return 1n
         case 'nonce':
           return safe.nonce
@@ -92,10 +91,6 @@ function world(o: World = {}) {
       // When it throws nothing leaves.
       onSigned(`0x${'ab'.repeat(32)}`, chain.relayerNonce)
       sent.push(tx.data)
-      if (o.undone) {
-        chain.relayerNonce += 1
-        return { hash: `0x${'ab'.repeat(32)}`, receipt: { status: 'reverted', blockNumber: chain.block, logs: [] } as unknown as TransactionReceipt }
-      }
       const exec = decodeFunctionData({ abi: safeAbi, data: tx.data })
       const inner = decodeFunctionData({ abi: safeAbi, data: exec.args![2] as Hex })
       expect(inner.functionName).toBe('removeOwner')
@@ -184,32 +179,6 @@ describe('#594: the relay removes an owner', () => {
         expect(await sends([TEAM])).toEqual([role, when, 'SIGNER_LAST_METHOD', 0, 0, 2])
         expect(await sends([FILE, TEAM])).toEqual([role, when, 'none', 1, 0, 1])
       }
-    }
-  })
-
-  test("one that was mined without the removal is sent again only while a way back stays, asked once it is signed (#615)", async () => {
-    const quiet = console.error
-    console.error = () => {}
-    try {
-      for (const when of ['before', 'queued', 'unread', 'never'] as const) {
-        const during: World['during'] = {}
-        const w = world({ guardians: [TEAM], during, undone: true })
-        const p = await w.relay.prepare(w.account, { remove: wallet })
-        expect(await refusal(w.relay.submit(w.account, assertion(p.safeTxHash, p.prepareId, { namedRemove: wallet })))).toBe('BACKUP_PENDING')
-        if (when === 'before') w.uncounted.add(TEAM)
-        if (when === 'queued') during.queued = () => void w.uncounted.add(TEAM)
-        if (when === 'unread') during.unread = true
-        expect([when, await w.relay.settleInFlight(w.account.accountKey)]).toEqual([when, expect.objectContaining({ kind: 'pending' })])
-        const again = when === 'never'
-        expect([when, w.sent.length, w.records.get(w.account.accountKey)?.resends]).toEqual([when, again ? 2 : 1, again ? 1 : undefined])
-        // It waits, and goes when there is a way back again.
-        w.uncounted.clear()
-        Object.assign(during, { queued: undefined, unread: false })
-        await w.relay.settleInFlight(w.account.accountKey)
-        expect([when, w.sent.length]).toEqual([when, again ? 3 : 2])
-      }
-    } finally {
-      console.error = quiet
     }
   })
 

@@ -89,9 +89,11 @@ export class TeamSafeReads {
     const no = (error: string) => ({ kind: 'unread' as const, error })
     if (said.kind === 'unread') return said
     if (said.block < was.block) return no(`it answered of block ${said.block}, before block ${was.block}`)
-    if (said.kind !== 'ok') return said
+    // A block of the future is one of now, and the same block again is as old as it was: a clock that is behind gives no read more time.
+    const at = Math.min(said.at, this.now(), said.block === was.block ? was.at : said.at)
+    if (said.kind !== 'ok') return { ...said, at }
     if (said.block === was.block && was.state !== 'ok') return no(`it answered of block ${said.block} again, at which it was not as it should be`)
-    return this.now() - said.at < TEAM_SAFE_GOOD_MS ? said : no(`the newest block there is ${said.block}, of ${Math.round((this.now() - said.at) / 60_000)} minutes ago`)
+    return this.now() - at < TEAM_SAFE_GOOD_MS ? { ...said, at } : no(`the newest block there is ${said.block}, of ${Math.round((this.now() - at) / 60_000)} minutes ago`)
   }
 
   private async readOne(c: TeamChain, team: TeamSafe): Promise<void> {
@@ -116,7 +118,6 @@ export class TeamSafeReads {
     } else if (told !== null) {
       if (this.tell(`${well} again`)) told = null
     } else if (was.state === null) console.log(`[team-safe] ${well}: ${team.threshold} of ${team.owners.length}, its own owners, no module, no guard, ${team.nonce} transaction(s) sent`)
-    // A block of the future is one of now: a clock that is behind gives a read no more time.
-    this.last.set(key, { state, block: r.block, at: Math.min(r.at, this.now()), told })
+    this.last.set(key, { state, block: r.block, at: r.at, told })
   }
 }

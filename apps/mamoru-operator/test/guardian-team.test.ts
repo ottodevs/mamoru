@@ -862,9 +862,19 @@ describe('the account record with the team on it, operator (#615)', () => {
       await old.teams!.read()
       expect(old.alerts).toEqual([expect.stringContaining('it has a module on')])
       const ahead = withFile({ team: { block: 7n, time: T0 + DAY * 1000 } })
+      const counted: boolean[] = []
+      // The same block, read again each time.
+      for (const minutes of [0, 15, 15, 14, 1, 15]) {
+        ahead.clock.now += minutes * 60_000
+        await ahead.teams!.read()
+        counted.push(ahead.teams!.good(TEAM_SAFE))
+      }
+      expect(counted).toEqual([true, true, true, true, false, false])
+      expect(ahead.alerts).toEqual([expect.stringMatching(/has not answered for 45 minutes: the newest block there is 7, of 45 minutes ago/)])
+      // Another block is one of now again.
+      ahead.team!.block = 8n
       await ahead.teams!.read()
-      ahead.clock.now += TEAM_SAFE_GOOD_MS
-      expect(ahead.teams!.good(TEAM_SAFE)).toBe(false)
+      expect(ahead.teams!.good(TEAM_SAFE)).toBe(true)
     })
 
     test('the way back that stays is asked again once the transaction is signed: one that stops being one while it was simulated, or waited for its turn, sends nothing', async () => {
