@@ -919,7 +919,8 @@ export const fixtureClient: ApiClient = {
   backupOwnerChallenge: noSend,
   backupOwnerPrepare: noSend,
   backupOwner: noSend,
-  backupOwnerFollow: noSend,
+  // ?followfails: another network of the account could not be asked for its signer.
+  backupOwnerFollow: (_, { chainId }) => (param('followfails') ? noSend() : delay({ state: 'in-sync' as const, chainId })),
   backupOwnerFollowSubmit: noSend,
   signerRemovePrepare: noSend,
   signerRemove: noSend,

@@ -87,3 +87,13 @@ for (const width of [390, 1280]) {
     await shot(page, `another-signer-${width}`)
   })
 }
+
+test('otto/mamoru#636: while another network cannot be asked, the panel offers to ask again and no other signer', async ({ page }) => {
+  await openSigners(page, 'l1&followfails', 1280)
+  await page.getByTestId('settings-security').click()
+  await page.getByTestId('ink-step-second-signer').getByRole('button').click()
+  const step = page.locator('dialog[open]')
+  await expect(step).toContainText('could not check your other networks')
+  await expect(step.getByTestId('security-follow-retry')).toBeEnabled()
+  await expect(step.getByTestId('security-add-passkey')).toHaveCount(0)
+})

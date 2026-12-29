@@ -65,6 +65,21 @@ export async function provenSigners(db: Db, accountKey: string): Promise<Map<str
   }
 }
 
+/**
+ * The signer `account_owner_sets` names now, kept before another one takes its place there: one whose own record could not be
+ * written, or that was named before migration 0059 ran, is not lost with it.
+ */
+export async function keepNamedSigner(db: Db, accountKey: string): Promise<void> {
+  try {
+    await db
+      .prepare("INSERT INTO account_signer_kinds (account_key, signer, kind, proven_at) SELECT account_key, lower(backup), backup_kind, verified_at FROM account_owner_sets WHERE account_key = ? AND backup_kind IN ('wallet', 'passkey') ON CONFLICT(account_key, signer) DO NOTHING")
+      .bind(accountKey)
+      .run()
+  } catch (e) {
+    console.error(`named signer not kept for ${accountKey}: ${e instanceof Error ? e.message : String(e)}`)
+  }
+}
+
 /** Kept once its proof checked. A record for later adds, not a gate: a failure is logged and the add goes on. */
 export async function recordProvenSigner(db: Db, accountKey: string, signer: string, kind: 'wallet' | 'passkey', at: string): Promise<void> {
   try {

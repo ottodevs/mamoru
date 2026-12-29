@@ -429,8 +429,11 @@ describe('backup owner relay, Worker side (#507)', () => {
     expect((await o.post('', { prepareId: 'p1', authenticatorData: 'a', clientDataJSON: 'b', signature: 'c' })).status).toBe(200)
     expect(w.recorded(o.accountKey)).toEqual([backupKey.address, SIGNER])
     w.opRead.owners = [backupKey.address, SIGNER]
+    w.h.db.raw.exec('DELETE FROM account_signer_kinds')
     const c2 = await challenge(o, strangerKey.address)
     expect((await o.post('/prepare', await proofBody(c2, strangerKey))).status).toBe(200)
+    // otto/mamoru#636: the first one's own record is kept again from the set that named it, before another takes its place.
+    expect(w.h.db.raw.query('SELECT signer FROM account_signer_kinds ORDER BY signer').all()).toEqual([backupKey.address, strangerKey.address].map((a) => ({ signer: a.toLowerCase() })).sort((a, b) => (a.signer < b.signer ? -1 : 1)))
     // the prepare names the new backup; the recorded set stays until its add is confirmed
     expect(w.recorded(o.accountKey)).toEqual([backupKey.address, SIGNER])
     const after = [strangerKey.address, backupKey.address, SIGNER]

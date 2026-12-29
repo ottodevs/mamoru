@@ -19,7 +19,7 @@ import { ownersOf, type AccountRow } from './store.ts'
 import { homeNow, preparedRemoveMismatch, recordRemoval, removalOf, settleRemoval } from './owner-removal.ts'
 import { heldOf, keeps, keptForRemoval } from './session-owners.ts'
 import { withUnusableOwners } from './guardian.ts'
-import { recordProvenSigner } from './passkeys.ts'
+import { keepNamedSigner, recordProvenSigner } from './passkeys.ts'
 import { removalVerdict, type SecurityStatus } from '@mamoru/account/security'
 import { accountContext, base64url, MAX_BODY_BYTES, OPERATOR_TIMEOUT_MS, operatorSignature, type OperatorFetch } from './operator.ts'
 
@@ -525,6 +525,7 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
       }
       // Named only once there is an add of it to sign (a refused prepare leaves the last proven backup in place), and only
       // over the backup that was settled (a concurrent prepare that named another one first wins; this one is refused).
+      await keepNamedSigner(db, row.account_key)
       const named = await db
         .prepare(
           `INSERT INTO account_owner_sets (account_key, backup, backup_kind, verified_at, updated_at) VALUES (?, ?, ?, ?, ?)
