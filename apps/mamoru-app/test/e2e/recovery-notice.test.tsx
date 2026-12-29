@@ -19,7 +19,7 @@ import { render } from './render.ts'
 // otto/mamoru#512, behind the /ops flag recovery_alert_banner: Home's band for the recovery requests pending on the owner's Safes,
 // with the passkey's cancel when it is on the Base Safe.
 
-const base: RecoveryRequestView = { chainId: 8453, chain: 'Base', safe: FIXTURE_ADDRESS.toLowerCase(), startedAt: '2026-12-05T10:00:00.000Z', executeAfter: '2099-12-12T10:00:00.000Z', ours: false }
+const base: RecoveryRequestView = { chainId: 8453, chain: 'Base', safe: FIXTURE_ADDRESS.toLowerCase(), module: '0x088f6cfd8bb1ddb1bb069ccb3fc1a98927d233f2', startedAt: '2026-12-05T10:00:00.000Z', executeAfter: '2099-12-12T10:00:00.000Z', ours: false }
 const monad: RecoveryRequestView = { ...base, chainId: 143, chain: 'Monad', safe: '0x4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e' }
 
 function providers(el: ReactElement, qc = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })) {
@@ -94,6 +94,11 @@ describe('what the band shows after a cancel from the page', () => {
   })
   test('a new request on the same Safe is an alarm by itself, without the old cancel', () => {
     for (const told of [false, true]) expect(recoveryBand([again], [{ ...done, told }], at + 1_000)).toEqual({ waiting: [again], off: [] })
+  })
+  test('two that end in the same second, each on its own module: only the one that was cancelled goes (#615)', () => {
+    const long = { ...base, module: '0x9bacd92f4687db306d7ded5d4513a51ea05df25b' }
+    expect(recoveryBand([base, long], [done], at + 1_000)).toEqual({ waiting: [long], off: [] })
+    expect(recoveryBand([base, long], [{ ...done, request: long }], at + 1_000).waiting).toEqual([base])
   })
   test('once another request waited there, the old cancel is never said again', () => {
     const after = toldBy([done], [again])

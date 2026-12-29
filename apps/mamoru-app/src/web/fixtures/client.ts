@@ -351,7 +351,7 @@ function recoveryRequestsFixture(): RecoveryRequestsView {
   const set = recoverySet().requests
   if (set) return { requests: set }
   const started = RECOVERY_STARTED
-  const one = (chainId: number, chain: string, safe: string) => ({ chainId, chain, safe, startedAt: new Date(started).toISOString(), executeAfter: new Date(started + 7 * 86_400_000).toISOString(), ours: false })
+  const one = (chainId: number, chain: string, safe: string) => ({ chainId, chain, safe, module: RECOVERY_MODULE_ON_BASE.toLowerCase(), startedAt: new Date(started).toISOString(), executeAfter: new Date(started + 7 * 86_400_000).toISOString(), ours: false })
   const base = one(8453, 'Base', RECOVERY_SAFE)
   const monad = one(143, 'Monad', '0x4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e')
   return { requests: recoveryFixture === 'base' ? [base] : recoveryFixture === 'monad' ? [monad] : recoveryFixture === 'both' ? [base, monad] : [] }

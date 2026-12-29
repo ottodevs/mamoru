@@ -1,9 +1,9 @@
 // otto/mamoru#512: recovery requests on the accounts' Safes, from the operators' watch to D1, the ops channel and the
 // owner's Home.
 //
-// Each operator reads the 7-day recovery module for every Safe it holds (apps/mamoru-operator/src/recovery-watch.ts) and
-// serves what it found at GET /recoveries, signed like /metrics. This cron pull stores it in recovery_requests (one row per
-// request: chain, Safe, executeAfter), which the Home banner and /ops read, and posts one ops alert per request: a card
+// Each operator reads the recovery modules for every Safe it holds (apps/mamoru-operator/src/recovery-watch.ts) and
+// serves what it found at GET /recoveries, signed like /metrics. This cron pull stores it in recovery_requests_by_module (one row
+// per request: chain, Safe, module, executeAfter), which the Home banner and /ops read, and posts one ops alert per request: a card
 // when it starts, the same card edited in place when it is cancelled or finalized (never a second card for the same
 // state). The card follows the ops alert template of the link watch (operator-link-watch.ts: heading with icon, one line,
 // at most 3 facts, what is needed from whom) and goes through its notifier (Mattermost edit by post id; Telegram, which
@@ -15,6 +15,7 @@
 // UPDATE (only the run that wins posts) and handed back when no channel took it, so the next tick retries. Never throws.
 import { metricsSignature } from '@mamoru/operator-auth'
 import { SUPPORTED_CHAINS, type RecoveryRequestView } from '@mamoru/domain'
+import { RECOVERY_MODULE } from '@mamoru/account/guardian'
 import type { Db, Env } from './env.ts'
 import type { OperatorFetch } from './yield-ledger.ts'
 import { card, INFLIGHT_MAX_MS, notifier, REMINDER_MENTION, watchedOperators, type Alert, type Delivery } from './operator-link-watch.ts'
@@ -37,6 +38,8 @@ export type ReportedRecovery = {
   accountKey: string
   chainId: number
   safe: string
+  /** otto/mamoru#615: the recovery module it waits on. An operator from before said none and knew the 7-day one. */
+  module: string
   newOwners: string[]
   executeAfter: number
   startedAt: number
@@ -59,6 +62,8 @@ function reported(x: unknown, chainId: number): ReportedRecovery | null {
   if (o.chainId !== chainId) return null
   if (typeof o.accountKey !== 'string' || !ACCOUNT_KEY.test(o.accountKey)) return null
   if (typeof o.safe !== 'string' || !ADDRESS.test(o.safe)) return null
+  const module = o.module === undefined ? RECOVERY_MODULE : o.module
+  if (typeof module !== 'string' || !ADDRESS.test(module)) return null
   if (!Array.isArray(o.newOwners) || o.newOwners.length < 1 || o.newOwners.length > 20 || !o.newOwners.every((a) => typeof a === 'string' && ADDRESS.test(a))) return null
   if (typeof o.executeAfter !== 'string' || !UINT.test(o.executeAfter) || typeof o.startedAt !== 'string' || !UINT.test(o.startedAt)) return null
   const executeAfter = Number(o.executeAfter)
@@ -72,7 +77,7 @@ function reported(x: unknown, chainId: number): ReportedRecovery | null {
   if (typeof o.ours !== 'boolean') return null
   const checkedAt = o.checkedAt === undefined || o.checkedAt === null ? null : isoOrUndefined(o.checkedAt)
   if (checkedAt === undefined) return null
-  return { accountKey: o.accountKey, chainId, safe: o.safe.toLowerCase(), newOwners: (o.newOwners as string[]).map((a) => a.toLowerCase()), executeAfter, startedAt, status: o.status, firstSeenAt: o.firstSeenAt, endedAt, ours: o.ours, checkedAt }
+  return { accountKey: o.accountKey, chainId, safe: o.safe.toLowerCase(), module: module.toLowerCase(), newOwners: (o.newOwners as string[]).map((a) => a.toLowerCase()), executeAfter, startedAt, status: o.status, firstSeenAt: o.firstSeenAt, endedAt, ours: o.ours, checkedAt }
 }
 
 /** GET /recoveries's body, checked. `requests` keeps the entries that parse; `dropped` counts the others (a health fault). */
@@ -120,24 +125,25 @@ export async function fetchRecoveries(operatorUrl: string, secret: string, fetch
 }
 
 /**
- * Upserts what one operator reported. A row's account and start never change once written; its status moves only from
- * pending to an end, and `ours` only from 0 to 1.
+ * Upserts what one operator reported. A row's account never changes once written, and its start only while it is pending (the
+ * operator dates it once it knows the module's wait); its status moves only from pending to an end, and `ours` only from 0 to 1.
  */
 export async function storeRecoveries(db: Db, list: readonly ReportedRecovery[], now: Date): Promise<void> {
   const at = now.toISOString()
   for (const r of list) {
     await db
       .prepare(
-        `INSERT INTO recovery_requests (chain_id, safe, execute_after, account_key, started_at, new_owners, ours, status, first_seen_at, ended_at, updated_at, checked_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(chain_id, safe, execute_after) DO UPDATE SET
-           status = CASE WHEN recovery_requests.status = 'pending' THEN excluded.status ELSE recovery_requests.status END,
-           ended_at = CASE WHEN recovery_requests.status = 'pending' THEN excluded.ended_at ELSE recovery_requests.ended_at END,
-           ours = MAX(recovery_requests.ours, excluded.ours),
-           checked_at = CASE WHEN excluded.status = 'pending' AND (recovery_requests.checked_at IS NULL OR excluded.checked_at > recovery_requests.checked_at) THEN excluded.checked_at ELSE recovery_requests.checked_at END,
+        `INSERT INTO recovery_requests_by_module (chain_id, safe, module, execute_after, account_key, started_at, new_owners, ours, status, first_seen_at, ended_at, updated_at, checked_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(chain_id, safe, module, execute_after) DO UPDATE SET
+           started_at = CASE WHEN recovery_requests_by_module.status = 'pending' THEN excluded.started_at ELSE recovery_requests_by_module.started_at END,
+           status = CASE WHEN recovery_requests_by_module.status = 'pending' THEN excluded.status ELSE recovery_requests_by_module.status END,
+           ended_at = CASE WHEN recovery_requests_by_module.status = 'pending' THEN excluded.ended_at ELSE recovery_requests_by_module.ended_at END,
+           ours = MAX(recovery_requests_by_module.ours, excluded.ours),
+           checked_at = CASE WHEN excluded.status = 'pending' AND (recovery_requests_by_module.checked_at IS NULL OR excluded.checked_at > recovery_requests_by_module.checked_at) THEN excluded.checked_at ELSE recovery_requests_by_module.checked_at END,
            updated_at = excluded.updated_at`,
       )
-      .bind(r.chainId, r.safe, r.executeAfter, r.accountKey, r.startedAt, JSON.stringify(r.newOwners), r.ours ? 1 : 0, r.status, r.firstSeenAt, r.endedAt, at, r.status === 'pending' ? r.checkedAt : null)
+      .bind(r.chainId, r.safe, r.module, r.executeAfter, r.accountKey, r.startedAt, JSON.stringify(r.newOwners), r.ours ? 1 : 0, r.status, r.firstSeenAt, r.endedAt, at, r.status === 'pending' ? r.checkedAt : null)
       .run()
   }
 }
@@ -145,6 +151,7 @@ export async function storeRecoveries(db: Db, list: readonly ReportedRecovery[],
 export type RecoveryRow = {
   chain_id: number
   safe: string
+  module: string
   execute_after: number
   account_key: string
   started_at: number
@@ -216,11 +223,11 @@ type Notify = (alert: Alert) => Promise<Delivery>
 export async function alertOne(db: Db, row: RecoveryRow, notify: Notify, now: Date): Promise<boolean> {
   const at = now.toISOString()
   const stale = new Date(now.getTime() - INFLIGHT_MAX_MS).toISOString()
-  const pk = [row.chain_id, row.safe, row.execute_after] as const
+  const pk = [row.chain_id, row.safe, row.module, row.execute_after] as const
   const claimed = await db
     .prepare(
-      `UPDATE recovery_requests SET alert_inflight = ?
-       WHERE chain_id = ? AND safe = ? AND execute_after = ? AND status = ? AND alert_state IS ? AND alert_post_id IS ? AND (alert_inflight IS NULL OR alert_inflight <= ?)
+      `UPDATE recovery_requests_by_module SET alert_inflight = ?
+       WHERE chain_id = ? AND safe = ? AND module = ? AND execute_after = ? AND status = ? AND alert_state IS ? AND alert_post_id IS ? AND (alert_inflight IS NULL OR alert_inflight <= ?)
        RETURNING chain_id`,
     )
     .bind(at, ...pk, row.status, row.alert_state, row.alert_post_id, stale)
@@ -230,11 +237,11 @@ export async function alertOne(db: Db, row: RecoveryRow, notify: Notify, now: Da
   const sent = await notify({ ...recoveryAlert(row), editPostId: row.alert_post_id })
   if (sent.delivered) {
     await db
-      .prepare(`UPDATE recovery_requests SET alert_state = ?, alert_post_id = COALESCE(?, alert_post_id), alert_inflight = NULL WHERE chain_id = ? AND safe = ? AND execute_after = ? AND alert_inflight = ?`)
+      .prepare(`UPDATE recovery_requests_by_module SET alert_state = ?, alert_post_id = COALESCE(?, alert_post_id), alert_inflight = NULL WHERE chain_id = ? AND safe = ? AND module = ? AND execute_after = ? AND alert_inflight = ?`)
       .bind(row.status, sent.postId ?? null, ...pk, at)
       .run()
   } else {
-    await db.prepare(`UPDATE recovery_requests SET alert_inflight = NULL WHERE chain_id = ? AND safe = ? AND execute_after = ? AND alert_inflight = ?`).bind(...pk, at).run()
+    await db.prepare(`UPDATE recovery_requests_by_module SET alert_inflight = NULL WHERE chain_id = ? AND safe = ? AND module = ? AND execute_after = ? AND alert_inflight = ?`).bind(...pk, at).run()
   }
   return sent.delivered
 }
@@ -243,8 +250,8 @@ export async function alertOne(db: Db, row: RecoveryRow, notify: Notify, now: Da
 export async function alertPending(db: Db, notify: Notify, now: Date): Promise<void> {
   const { results } = await db
     .prepare(
-      `SELECT chain_id, safe, execute_after, account_key, started_at, new_owners, ours, status, alert_state, alert_post_id, alert_inflight
-       FROM recovery_requests WHERE alert_state IS NULL OR alert_state <> status
+      `SELECT chain_id, safe, module, execute_after, account_key, started_at, new_owners, ours, status, alert_state, alert_post_id, alert_inflight
+       FROM recovery_requests_by_module WHERE alert_state IS NULL OR alert_state <> status
        ORDER BY (status = 'pending' AND alert_state IS NULL) DESC, first_seen_at LIMIT ?`,
     )
     .bind(ALERTS_PER_RUN)
@@ -353,17 +360,18 @@ export async function pendingRecoveriesOfUser(db: Db, userId: string): Promise<R
   // pending (checked_at later than the claim): then it shows again.
   const { results } = await db
     .prepare(
-      `SELECT r.chain_id, r.safe, r.execute_after, r.started_at, r.ours FROM recovery_requests r
+      `SELECT r.chain_id, r.safe, r.module, r.execute_after, r.started_at, r.ours FROM recovery_requests_by_module r
        JOIN accounts a ON a.account_key = r.account_key AND a.chain_id = r.chain_id AND lower(a.address) = r.safe
        WHERE a.user_id = ? AND r.status = 'pending' AND (r.cancel_claimed_at IS NULL OR (r.checked_at IS NOT NULL AND r.checked_at > r.cancel_claimed_at))
-       ORDER BY r.execute_after`,
+       ORDER BY r.execute_after, r.module`,
     )
     .bind(userId)
-    .all<{ chain_id: number; safe: string; execute_after: number; started_at: number; ours: number }>()
+    .all<{ chain_id: number; safe: string; module: string; execute_after: number; started_at: number; ours: number }>()
   return results.map((r) => ({
     chainId: r.chain_id,
     chain: chainName(r.chain_id),
     safe: r.safe,
+    module: r.module,
     startedAt: new Date(r.started_at * 1000).toISOString(),
     executeAfter: new Date(r.execute_after * 1000).toISOString(),
     ours: r.ours === 1,
@@ -374,23 +382,32 @@ export async function pendingRecoveriesOfUser(db: Db, userId: string): Promise<R
  * After the owner's cancel answered done: the pending row of the recovery it stopped, which the operator names (`cancelled`: its
  * module and its end), is HIDDEN from Home (cancel_claimed_at), never ended, and no other row is touched: one that is only
  * missing from a list is not cancelled. Only the operator's watch ends a row (the chain, nonce-guarded); if its next read still
- * shows the request pending, the row shows again. A row knows its end and no module (otto/mamoru#615), so it stays unless the
- * Safe, read right after on every module, holds no other one that ends in the same second.
+ * shows the request pending, the row shows again.
+ *
+ * It is taken from an answer that is one: a cancel that is done, with this Safe read right after on every module. One that says two
+ * things at once, the recovery it stopped still waiting or a list without the one it names first, hides nothing, and is logged.
  */
-export async function claimCancelled(db: Db, done: unknown, at: { chainId: number; safe: string }, now: Date): Promise<boolean> {
+export async function claimCancelled(db: Db, answer: unknown, at: { chainId: number; safe: string }, now: Date): Promise<boolean> {
   type Ends = { module: string; executeAfter: string }
   const ends = (q: unknown): q is Ends => {
     const { module, executeAfter } = (q ?? {}) as Partial<Record<keyof Ends, unknown>>
     return typeof module === 'string' && ADDRESS.test(module) && typeof executeAfter === 'string' && UINT.test(executeAfter)
   }
-  const { cancelled, status } = (done ?? {}) as { cancelled?: unknown; status?: unknown }
+  const same = (a: Ends, b: Ends) => a.module.toLowerCase() === b.module.toLowerCase() && BigInt(a.executeAfter) === BigInt(b.executeAfter)
+  const { state, action, cancelled, status } = (answer ?? {}) as { state?: unknown; action?: unknown; cancelled?: unknown; status?: unknown }
   const s = (status ?? {}) as { state?: unknown; chainId?: unknown; safe?: unknown; request?: unknown; requests?: unknown; modulesNotRead?: unknown }
-  if (!ends(cancelled) || s.state !== 'deployed' || s.modulesNotRead !== undefined || s.chainId !== at.chainId || typeof s.safe !== 'string' || s.safe.toLowerCase() !== at.safe.toLowerCase()) return false
-  const held: unknown = s.requests ?? (s.request === null ? [] : [s.request])
-  if (!Array.isArray(held) || !held.every(ends) || held.some((q) => BigInt(q.executeAfter) === BigInt(cancelled.executeAfter))) return false
+  if (state !== 'done' || action !== 'cancel' || !ends(cancelled)) return false
+  if (s.state !== 'deployed' || s.modulesNotRead !== undefined || s.chainId !== at.chainId || typeof s.safe !== 'string' || s.safe.toLowerCase() !== at.safe.toLowerCase()) return false
+  const one: unknown[] = s.request === null ? [] : [s.request]
+  const list: unknown = s.requests ?? one
+  if (!Array.isArray(list) || !list.every(ends) || !one.every(ends)) return false
+  if (list.some((q) => same(q, cancelled)) || (one.length ? !list.some((q) => same(q, one[0] as Ends)) : list.length)) {
+    console.error('recovery-watch: the answer to a cancel says two things of what waits: nothing is hidden', at.chainId)
+    return false
+  }
   const r = (await db
-    .prepare(`UPDATE recovery_requests SET cancel_claimed_at = ? WHERE chain_id = ? AND safe = ? AND status = 'pending' AND execute_after = ? RETURNING execute_after`)
-    .bind(now.toISOString(), at.chainId, at.safe.toLowerCase(), Number(cancelled.executeAfter))
+    .prepare(`UPDATE recovery_requests_by_module SET cancel_claimed_at = ? WHERE chain_id = ? AND safe = ? AND module = ? AND status = 'pending' AND execute_after = ? RETURNING execute_after`)
+    .bind(now.toISOString(), at.chainId, at.safe.toLowerCase(), cancelled.module.toLowerCase(), Number(cancelled.executeAfter))
     .all()) as { results: unknown[] }
   return r.results.length === 1
 }

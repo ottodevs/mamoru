@@ -76,20 +76,11 @@ describe('otto/mamoru#615: what an approval does, checked and named in the brows
 })
 
 describe('otto/mamoru#615: the cancel is of the recovery the owner was shown', () => {
-  const q = (module: Address, due: number) => ({ module: module.toLowerCase(), executeAfter: String(due), approvals: '1', newThreshold: '1', newOwners: [FILE] })
-  const iso = (due: number) => new Date(due * 1000).toISOString()
-  /** The module of an operator from before is absent. */
-  const status = (...waiting: { module?: string }[]) => ({ state: 'deployed', request: waiting[0] ?? null, ...(waiting.length > 1 ? { requests: waiting } : {}) }) as unknown as GuardianStatusJson
-  /** `s`: what the status answers, or null when it does not. `builds`: the module the operator's cancel is on, and its end when it says one. */
-  const api = (s: GuardianStatusJson | null, builds: { on?: Address; end?: number } = {}) => {
+  /** `on`: the module the operator's cancel is on, when it is not the one asked for, and `end`, when it says one. */
+  const api = (builds: { on?: Address; end?: number } = {}) => {
     const asked: (string | undefined)[] = []
     return {
       asked,
-      guardianStatus: async () => {
-        asked.push('status')
-        if (!s) throw new Error('HTTP 503')
-        return s
-      },
       guardianCancelPrepare: async (_k: string, { module }: { module?: string }) => {
         asked.push(module)
         const on = builds.on ?? getAddress(module!)
@@ -98,65 +89,26 @@ describe('otto/mamoru#615: the cancel is of the recovery the owner was shown', (
     }
   }
   const [SOON, LATE] = [1_797_000_000, 1_798_000_000]
-  const unread = (...waiting: { module?: string }[]) => ({ state: 'not-read', ...(waiting[0] ? { request: waiting[0] } : {}), ...(waiting.length > 1 ? { requests: waiting } : {}), modulesNotRead: [LONG.toLowerCase()] }) as unknown as GuardianStatusJson
 
-  test('with two that wait: the one of the module, or the one that ends then; the other one is never signed', async () => {
-    const two = status(q(RECOVERY_MODULE, SOON), q(LONG, LATE))
-    for (const [shown, module, reads] of [[{ module: LONG.toLowerCase() }, LONG, false], [{ executeAfter: iso(LATE) }, LONG, true], [{ executeAfter: iso(SOON) }, RECOVERY_MODULE, true]] as const) {
-      const a = api(two)
-      const ready = await prepareCancel(a, 'k', SAFE, shown)
-      expect([ready.module, ready.prepared.module]).toEqual([module, module])
-      expect(a.asked).toEqual([...(reads ? ['status'] : []), module])
+  test('by its module and its end: the other one, or a later one on the same module, is never signed', async () => {
+    // Also with two that end in the same second: the module says which.
+    for (const [module, end] of [[LONG, LATE], [RECOVERY_MODULE, SOON], [LONG, SOON]] as const) {
+      const a = api({ end })
+      const ready = await prepareCancel(a, 'k', SAFE, { module: module.toLowerCase(), due: String(end) })
+      expect([ready.module, ready.prepared.module, a.asked]).toEqual([module, module, [module]])
     }
-    // The answer is the cancel of the other, or of one that ends at another time.
-    await expect(prepareCancel(api(two, { on: RECOVERY_MODULE }), 'k', SAFE, { module: LONG })).rejects.toThrow(NOT_CONFIRMED)
-    await expect(prepareCancel(api(two, { on: LONG }), 'k', SAFE, { executeAfter: iso(SOON) })).rejects.toThrow(NOT_CONFIRMED)
-    await expect(prepareCancel(api(two, { end: LATE }), 'k', SAFE, { executeAfter: iso(SOON) })).rejects.toThrow(NOT_CONFIRMED)
-    expect((await prepareCancel(api(two, { end: SOON }), 'k', SAFE, { executeAfter: iso(SOON) })).module).toBe(RECOVERY_MODULE)
+    const shown = { module: LONG, due: String(SOON) }
+    for (const builds of [{ on: RECOVERY_MODULE, end: SOON }, { end: LATE }, {}, { on: FILE, end: SOON }]) await expect(prepareCancel(api(builds), 'k', SAFE, shown)).rejects.toThrow(NOT_CONFIRMED)
   })
 
-  test('two that end at the same time: nobody guesses, and nothing is asked for', async () => {
-    for (const s of [status(q(RECOVERY_MODULE, SOON), q(LONG, SOON)), unread(q(RECOVERY_MODULE, SOON), q(LONG, SOON))]) {
-      const a = api(s)
-      await expect(prepareCancel(a, 'k', SAFE, { executeAfter: iso(SOON) })).rejects.toThrow('Open Security and cancel each one there')
-      expect(a.asked).toEqual(['status'])
-    }
-    // From Security, which shows one by its module, each is cancelled.
-    for (const module of [LONG, RECOVERY_MODULE]) expect((await prepareCancel(api(null), 'k', SAFE, { module })).module).toBe(module)
+  test('a module Mamoru does not know: nothing is asked for', async () => {
+    const a = api()
+    await expect(prepareCancel(a, 'k', SAFE, { module: FILE })).rejects.toThrow(NOT_CONFIRMED)
+    expect(a.asked).toEqual([])
   })
 
-  test('the status does not say its module: the operator is asked without a name, and its answer must be the one that ends then', async () => {
-    // No answer at all; the Safe not read; or read with another one, and the module of this one not.
-    for (const s of [null, unread(), unread(q(RECOVERY_MODULE, SOON)), { ...status(q(RECOVERY_MODULE, SOON)), modulesNotRead: [LONG] } as GuardianStatusJson]) {
-      const a = api(s, { on: LONG, end: LATE })
-      expect((await prepareCancel(a, 'k', SAFE, { executeAfter: iso(LATE) })).module).toBe(LONG)
-      expect(a.asked).toEqual(['status', undefined])
-      // Another end, or an operator from before, which says none and knew one module: not what the owner was shown.
-      for (const builds of [{ on: LONG, end: SOON }, { on: RECOVERY_MODULE }, { on: FILE, end: LATE }]) await expect(prepareCancel(api(s, builds), 'k', SAFE, { executeAfter: iso(LATE) })).rejects.toThrow(NOT_CONFIRMED)
-    }
-    // Not read, and the one the owner was shown was seen all the same: by its name.
-    const seen = api(unread(q(RECOVERY_MODULE, SOON)))
-    expect((await prepareCancel(seen, 'k', SAFE, { executeAfter: iso(SOON) })).module).toBe(RECOVERY_MODULE)
-    expect(seen.asked).toEqual(['status', RECOVERY_MODULE])
-  })
-
-  test('one that is not there any more, or a module Mamoru does not know: nothing is asked for', async () => {
-    const one = status(q(LONG, LATE))
-    for (const [a, shown, says] of [
-      [api(one), { executeAfter: iso(SOON) }, 'not waiting any more'],
-      [api(status()), { executeAfter: iso(LATE) }, 'not waiting any more'],
-      [api({ state: 'not-deployed' } as GuardianStatusJson), { executeAfter: iso(LATE) }, 'not waiting any more'],
-      [api(status(q(FILE, LATE))), { executeAfter: iso(LATE) }, NOT_CONFIRMED],
-      [api(one), { module: FILE }, NOT_CONFIRMED],
-    ] as const) {
-      await expect(prepareCancel(a, 'k', SAFE, shown)).rejects.toThrow(says)
-      expect(a.asked.filter((x) => x !== 'status')).toEqual([])
-    }
-  })
-
-  test('an operator from before names no module: the one it knew', async () => {
-    const { module: _, ...old }: { module?: string } = q(RECOVERY_MODULE, SOON)
-    for (const shown of [{ module: undefined }, { executeAfter: iso(SOON) }]) expect((await prepareCancel(api(status(old)), 'k', SAFE, shown)).module).toBe(RECOVERY_MODULE)
+  test('an operator from before names no module and says no end: the one it knew', async () => {
+    for (const due of [undefined, String(SOON)]) expect((await prepareCancel(api(), 'k', SAFE, { module: undefined, ...(due ? { due } : {}) })).module).toBe(RECOVERY_MODULE)
   })
 
   test('the cancel alone, labelled as one, on this Safe, on Base, with its own hash', () => {
@@ -168,9 +120,9 @@ describe('otto/mamoru#615: the cancel is of the recovery the owner was shown', (
 
   test('the last tap checks against the module kept from the first one: a whole cancel of the other recovery, right in itself, is refused before the passkey', async () => {
     const sent: unknown[] = []
-    const w = { guardianCancel: async (_k: string, s: unknown) => (sent.push(s), { state: 'done' as const, status: status() }) }
-    const ready = await prepareCancel(api(status(q(RECOVERY_MODULE, SOON), q(LONG, LATE))), 'k', SAFE, { module: LONG })
-    const other = await prepareCancel(api(null), 'k', SAFE, { module: RECOVERY_MODULE })
+    const w = { guardianCancel: async (_k: string, s: unknown) => (sent.push(s), { state: 'done' as const, status: { state: 'deployed', request: null } as unknown as GuardianStatusJson }) }
+    const ready = await prepareCancel(api(), 'k', SAFE, { module: LONG })
+    const other = await prepareCancel(api(), 'k', SAFE, { module: RECOVERY_MODULE })
     expect(() => checkCancelPrepared(other.prepared, SAFE, RECOVERY_MODULE)).not.toThrow()
     await expect(approveCancel(w, 'k', SAFE, { ...ready, prepared: other.prepared }, 'cred')).rejects.toThrow(NOT_CONFIRMED)
     // The one that was shown gets as far as the passkey, which this device does not have.
