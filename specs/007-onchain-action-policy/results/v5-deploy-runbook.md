@@ -19,8 +19,10 @@ deployer; another sender is refused). Its key never goes in an argv, a file of t
   asset moved; then stop.
 
 ```sh
+export BASE_FORK_RPC_URL=<a node the live operator does not use>              # the default is one it falls back to
+export MONAD_FORK_RPC_URL=<the same, on Monad>
 forge test --match-path test/DeployV5.t.sol --no-match-contract Monad
-forge test --match-path test/DeployV5.t.sol --match-contract Monad --fork-url https://rpc.monad.xyz
+FOUNDRY_ETH_RPC_URL=$MONAD_FORK_RPC_URL forge test --match-path test/DeployV5.t.sol --match-contract Monad
 ```
 
 | Chain | Init code hash | Address |
