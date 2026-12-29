@@ -60,7 +60,7 @@ export const socialRecoveryModuleAbi = parseAbi([
 
 // The module's address and the chains it was read on live in ./module.ts, a leaf module: the account's setup derivation
 // (recovery/) needs them, and importing this file from there would close an import cycle through backup-owner and live.
-export { longestWaitSeconds, readRecoveryWait, RECOVERY_MODULE, RECOVERY_WAIT_OFFSET, recoveryModule, recoveryModulePin, recoveryModules, recoveryModulesInUse, recoveryWaits, setUpWaitSeconds, waitText } from './module.ts'
+export { longestWaitSeconds, readRecoveryWait, RECOVERY_MODULE, RECOVERY_WAIT_OFFSET, recoveryModule, recoveryModulePin, recoveryModules, recoveryWaits, setUpWaitSeconds, waitText } from './module.ts'
 import { RECOVERY_MODULE, recoveryModule, recoveryModulePin, recoveryModules } from './module.ts'
 
 export class GuardianError extends Error {
@@ -228,6 +228,17 @@ export type GuardianClient = {
   readContract(args: { address: Address; abi: readonly unknown[]; functionName: string; args?: readonly unknown[] }): Promise<unknown>
 }
 
+/**
+ * Modules on the Safe that nobody here can vouch for: any but Safe7579 and one recovery module of the registry. Null when there
+ * is none. Any module acts for the Safe without its owners, so one of these can hold a recovery (or worse) that no read
+ * of ours shows: a status must say so, never "no recovery". `modules`: the ones not known, as far as the first page lists them.
+ */
+export function unknownModules(r: Extract<GuardianRead, { kind: 'safe' }>, registry: Registry = baseRegistry): { modules: Address[] } | null {
+  const known = [address('Safe7579', registry), ...recoveryModules(registry).map((m) => m.address)]
+  const modules = r.modules.filter((m) => !known.some((k) => isAddressEqual(k, m)))
+  return modules.length || r.moreModules || r.recoveryModulesOn.length > 1 ? { modules } : null
+}
+
 /** Never throws: a failed read is `unread`. `at`: this module, whichever the Safe has on. */
 export async function readGuardian(client: GuardianClient, safe: Address, registry: Registry = baseRegistry, at?: Address): Promise<GuardianRead> {
   const s = await readSafe(client as OwnerClient, safe)
@@ -323,8 +334,7 @@ export function planGuardian(targets: readonly SafeTarget[], reads: readonly Gua
     if (want.some((g) => among(g, r.owners))) return blocked('GUARDIAN_IS_OWNER')
     if (r.request) return blocked('RECOVERY_PENDING')
     // A Safe module other than Safe7579 and one recovery module can act for the Safe outside the owners: not ours to vouch for.
-    const known = [address('Safe7579', registry), ...r.recoveryModulesOn]
-    if (r.moreModules || r.recoveryModulesOn.length > 1 || r.modules.some((m) => !among(m, known))) return blocked('UNKNOWN_MODULE')
+    if (unknownModules(r, registry)) return blocked('UNKNOWN_MODULE')
     if (r.guardians.some((x) => !among(x, want) && !among(x, opts.beside ?? []))) return blocked('OTHER_GUARDIANS')
     // Guardians stored while the module is off, or a threshold that is not 1: a change we did not plan.
     if (r.guardians.length && !(r.moduleEnabled && r.guardianThreshold === 1n)) return blocked('MODULE_STATE')
@@ -614,6 +624,11 @@ export type GuardianStatusJson =
       recoveryNonce: string
       /** A recovery under way on this chain: its new owners and the unix second after which anyone can finalize it. */
       request: { newOwners: string[]; newThreshold: string; approvals: string; executeAfter: string } | null
+      /**
+       * otto/mamoru#615: the Safe has a module on that Mamoru does not know, or two recovery modules (`unknownModules`). With it,
+       * `request: null` says only that the modules Mamoru knows hold none. Absent: every module is known.
+       */
+      moduleProblem?: { code: 'UNKNOWN_MODULE'; modules: string[] }
       methods: GuardianMethods
       /**
        * Security panel round 2, the operator's live check now: every guardian is the recovery file's plain key or a trusted
@@ -626,12 +641,13 @@ export type GuardianStatusJson =
   | { state: 'not-deployed'; chainId: number; safe: string }
   | { state: 'not-read'; chainId: number; safe: string }
 
-/** `readGuardian`'s answer as plain JSON (addresses lowercase, integers as decimal strings). `waitSeconds`: `readRecoveryWait` of its module. */
-export function guardianStatusJson(chainId: number, safe: Address, r: GuardianRead, waitSeconds: number | null = null): GuardianStatusJson {
+/** `readGuardian`'s answer as plain JSON (addresses lowercase, integers as decimal strings). `waitSeconds`: `readRecoveryWait` of its module. `registry`: the one it was read with. */
+export function guardianStatusJson(chainId: number, safe: Address, r: GuardianRead, waitSeconds: number | null = null, registry: Registry = baseRegistry): GuardianStatusJson {
   const at = { chainId, safe: safe.toLowerCase() }
   if (r.kind === 'none') return { state: 'not-deployed', ...at }
   if (r.kind === 'unread') return { state: 'not-read', ...at }
   const lower = (a: readonly Address[]) => a.map((x) => x.toLowerCase())
+  const unknown = unknownModules(r, registry)
   return {
     state: 'deployed',
     ...at,
@@ -645,6 +661,7 @@ export function guardianStatusJson(chainId: number, safe: Address, r: GuardianRe
     guardianThreshold: r.guardianThreshold.toString(),
     recoveryNonce: r.recoveryNonce.toString(),
     request: r.request ? { newOwners: lower(r.request.newOwners), newThreshold: r.request.newThreshold.toString(), approvals: r.request.approvals.toString(), executeAfter: r.request.executeAfter.toString() } : null,
+    ...(unknown ? { moduleProblem: { code: 'UNKNOWN_MODULE' as const, modules: lower(unknown.modules) } } : {}),
     methods: guardianMethods(r),
   }
 }

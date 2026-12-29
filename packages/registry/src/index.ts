@@ -65,16 +65,12 @@ export type Registry = {
   recoveryModules: RecoveryModulePin[]
 }
 
-/**
- * One deployment of the recovery module. `setUp`: the one new set-ups on this chain use; exactly one per chain. `unused`: no
- * account was ever set up on it, so nothing polls it. It comes off when `setUp` goes on, and stays off after: the accounts
- * set up meanwhile keep that module.
- */
-export type RecoveryModulePin = { address: Address; codeHash: Hex; waitSeconds: number; setUp?: true; unused?: true }
+/** One deployment of the recovery module. `setUp`: the one new set-ups on this chain use; exactly one per chain. */
+export type RecoveryModulePin = { address: Address; codeHash: Hex; waitSeconds: number; setUp?: true }
 
 export type RetiredEntry = { name: string; address: Address; codeHash: Hex; reason: string }
 
-type RegistryFile = { chain: string; chainId: number; block: number; blockHash: string; entries: unknown[]; undeployed?: { name: string; address: null }[]; retired?: { name: string; address: string; codeHash: string; reason: string }[]; recoveryModules?: { address: string; codeHash: string; waitSeconds: number; setUp?: boolean; unused?: boolean }[] }
+type RegistryFile = { chain: string; chainId: number; block: number; blockHash: string; entries: unknown[]; undeployed?: { name: string; address: null }[]; retired?: { name: string; address: string; codeHash: string; reason: string }[]; recoveryModules?: { address: string; codeHash: string; waitSeconds: number; setUp?: boolean }[] }
 
 function load(file: RegistryFile): Registry {
   const entries = (file.entries as RegistryEntry[]).map((e) => ({ ...e, address: getAddress(e.address) }))
@@ -92,8 +88,7 @@ function load(file: RegistryFile): Registry {
   const recoveryModules = (file.recoveryModules ?? []).map((m): RecoveryModulePin => {
     if (!Number.isSafeInteger(m.waitSeconds) || m.waitSeconds <= 0) throw new Error(`${file.chain} registry: recovery module ${m.address} has no wait`)
     if (!/^0x[0-9a-f]{64}$/.test(m.codeHash)) throw new Error(`${file.chain} registry: recovery module ${m.address} has no code hash`)
-    if (m.setUp && m.unused) throw new Error(`${file.chain} registry: recovery module ${m.address} is for new set-ups, so it is not unused`)
-    return { address: getAddress(m.address), codeHash: m.codeHash as Hex, waitSeconds: m.waitSeconds, ...(m.setUp ? { setUp: true as const } : {}), ...(m.unused ? { unused: true as const } : {}) }
+    return { address: getAddress(m.address), codeHash: m.codeHash as Hex, waitSeconds: m.waitSeconds, ...(m.setUp ? { setUp: true as const } : {}) }
   })
   if (new Set(recoveryModules.map((m) => m.address)).size !== recoveryModules.length) throw new Error(`${file.chain} registry: a recovery module is listed twice`)
   if (recoveryModules.length && recoveryModules.filter((m) => m.setUp).length !== 1) throw new Error(`${file.chain} registry: one recovery module, and only one, is for new set-ups`)

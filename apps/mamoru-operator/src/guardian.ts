@@ -157,6 +157,19 @@ export class GuardianRelay {
     return readGuardian(this.deps.client as unknown as GuardianClient, safe, this.deps.registry, at)
   }
 
+  /**
+   * Two deployments of the module on is nothing Mamoru did, but a request on either is one the owner must see and can cancel:
+   * the read of the one that holds it, or `r`. Only such a Safe is read again.
+   */
+  private async withRequest(safe: Address, r: GuardianRead): Promise<GuardianRead> {
+    if (r.kind !== 'safe' || r.request) return r
+    for (const other of r.recoveryModulesOn.filter((m) => !isAddressEqual(m, r.module))) {
+      const x = await this.read(safe, other)
+      if (x.kind === 'unread' || (x.kind === 'safe' && x.request)) return x
+    }
+    return r
+  }
+
   /** The wait of the module the Safe has on, for a status: null when it is not known, which the log explains. */
   private waitOf(r: GuardianRead): Promise<number | null> {
     if (r.kind !== 'safe' || !r.moduleEnabled) return Promise.resolve(null)
@@ -172,8 +185,8 @@ export class GuardianRelay {
 
   /** The guardian state of the account's Safe on this chain, read now. */
   async status(account: GuardianAccount): Promise<GuardianStatusJson> {
-    const read = await this.read(account.safe)
-    const json = guardianStatusJson(this.deps.chainId, account.safe, read, await this.waitOf(read))
+    const read = await this.withRequest(account.safe, await this.read(account.safe))
+    const json = guardianStatusJson(this.deps.chainId, account.safe, read, await this.waitOf(read), this.deps.registry)
     if (json.state !== 'deployed' || read.kind !== 'safe') return json
     return { ...json, guardiansIndependent: await this.guardiansIndependent(account.safe, read.guardians, read.owners) }
   }
@@ -227,12 +240,9 @@ export class GuardianRelay {
   async prepareCancel(account: GuardianAccount): Promise<GuardianToSign> {
     const read = await this.read(account.safe)
     if (read.kind === 'unread') refuse(503, 'GUARDIAN_READ_UNAVAILABLE', 'your Safe could not be read just now: nothing was prepared, try again in a minute')
-    let r = safeOf(read)
-    // Two deployments of the module on is nothing Mamoru did: a request on either can be cancelled.
-    for (const other of r && !r.request ? r.recoveryModulesOn.filter((m) => !isAddressEqual(m, r!.module)) : []) {
-      const x = safeOf(await this.read(account.safe, other))
-      if (x?.request) r = x
-    }
+    const seen = await this.withRequest(account.safe, read)
+    if (seen.kind === 'unread') refuse(503, 'GUARDIAN_READ_UNAVAILABLE', 'your Safe could not be read just now: nothing was prepared, try again in a minute')
+    const r = safeOf(seen)
     if (!r || !r.request) refuse(409, 'NO_RECOVERY_PENDING', 'no recovery is waiting on this account')
     await this.signerOf(account, r!.owners)
     const tx = cancelRecoveryTx(r!.nonce, r!.module)
@@ -357,7 +367,7 @@ export class GuardianRelay {
   }
 
   private async done(action: GuardianAction, account: GuardianAccount, r: GuardianRead, txHash?: Hex): Promise<GuardianDone> {
-    return { state: 'done', action, chainId: this.deps.chainId, safe: account.safe, status: guardianStatusJson(this.deps.chainId, account.safe, r, await this.waitOf(r)), ...(txHash ? { txHash } : {}) }
+    return { state: 'done', action, chainId: this.deps.chainId, safe: account.safe, status: guardianStatusJson(this.deps.chainId, account.safe, r, await this.waitOf(r), this.deps.registry), ...(txHash ? { txHash } : {}) }
   }
 
   /**

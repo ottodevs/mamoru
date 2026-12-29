@@ -465,7 +465,7 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     expect(lifted.status).toBe(200)
     expect(((await lifted.json()) as { lifted: number }).lifted).toBe(1)
     expect(await code()).not.toBe('RECOVERY_UNBOUND')
-    // Without ops: 7 days after it could be finalized, the block lifts by itself.
+    // Without ops: 7 days after it could be finalized at the latest, the block lifts by itself.
     const w2 = await world()
     const c2 = await challenge(w2)
     expect((await w2.post('/prepare', await prepareBody(c2))).status).toBe(200)
@@ -473,8 +473,11 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     w2.chain.owners = [owner]
     const code2 = async () => ((await (await w2.post('/prepare', await prepareBody(await challenge(w2)))).json()) as { code?: string }).code
     expect(await code2()).toBe('RECOVERY_UNBOUND')
-    // 14 days after it was prepared (its own 7-day wait, then 7 more): the guardian text and the nonce are new each time.
+    // The longest wait of a recovery module on Base is 14 days (the account may have that one on), then 7 more: the guardian
+    // text and the nonce are new each time.
     w2.at.t += (14 * 86_400 + 60) * 1000
+    expect(await code2()).toBe('RECOVERY_UNBOUND')
+    w2.at.t += 7 * 86_400 * 1000
     expect(await code2()).not.toBe('RECOVERY_UNBOUND')
   })
 

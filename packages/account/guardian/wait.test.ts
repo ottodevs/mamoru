@@ -27,7 +27,6 @@ import {
   recoveryModule,
   recoveryModulePin,
   recoveryModules,
-  recoveryModulesInUse,
   recoveryRequestCall,
   recoveryWaits,
   revokeGuardianTx,
@@ -51,7 +50,7 @@ const SENTINEL: Address = '0x0000000000000000000000000000000000000001'
 const SAFE7579 = address('Safe7579', baseRegistry)
 const SIGNER = address('SafeWebAuthnSharedSigner', baseRegistry)
 /** Base with the 14-day deployment as the one new set-ups use: what the owner's choice of a longer wait would be. */
-const later: Registry = { ...baseRegistry, recoveryModules: baseRegistry.recoveryModules.map(({ setUp: _, unused: __, ...m }) => (m.address === LONG ? { ...m, setUp: true as const } : m)) }
+const later: Registry = { ...baseRegistry, recoveryModules: baseRegistry.recoveryModules.map(({ setUp: _, ...m }) => (m.address === LONG ? { ...m, setUp: true as const } : m)) }
 
 type Read = Extract<GuardianRead, { kind: 'safe' }>
 const read = (over: Partial<Read> = {}): Read => ({ kind: 'safe', owners: [SIGNER], threshold: 1n, nonce: 4n, modules: [SAFE7579], moreModules: false, guard: zeroAddress, module: RECOVERY_MODULE, recoveryModulesOn: [], moduleEnabled: false, guardians: [], guardianThreshold: 0n, recoveryNonce: 0n, request: null, ...over })
@@ -72,10 +71,8 @@ describe('the deployments and their waits (#615)', () => {
     for (const r of [baseRegistry, ethereumRegistry, monadRegistry]) expect([recoveryModule(r), setUpWaitSeconds(r)]).toEqual([RECOVERY_MODULE, 7 * DAY])
     expect([recoveryModule(later), setUpWaitSeconds(later)]).toEqual([LONG, 14 * DAY])
     expect(recoveryModulePin(OTHER, baseRegistry)).toBeNull()
-    // What a poll asks: the 14-day one only once new set-ups go on it, and the 7-day one still then.
-    for (const r of [baseRegistry, ethereumRegistry, monadRegistry]) expect(recoveryModulesInUse(r)).toEqual([RECOVERY_MODULE])
-    expect(recoveryModulesInUse(later)).toEqual([RECOVERY_MODULE, LONG])
-    expect([longestWaitSeconds(baseRegistry), longestWaitSeconds(later)]).toEqual([7 * DAY, 14 * DAY])
+    // Whichever one new set-ups use: an owner can turn the other on outside Mamoru.
+    expect([baseRegistry, ethereumRegistry, monadRegistry, later].map(longestWaitSeconds)).toEqual([14 * DAY, 14 * DAY, 7 * DAY, 14 * DAY])
   })
 
   test('the wait in words', () => {

@@ -244,17 +244,16 @@ describe('spec 010 T7, retired unused (otto/mamoru#348)', () => {
 describe('the recovery module, one deployment per wait (otto/mamoru#615)', () => {
   const file = (recoveryModules: unknown) => ({ ...JSON.parse(readFileSync(new URL('../base.json', import.meta.url), 'utf8')), recoveryModules })
   const pin = { address: '0x088f6cfD8BB1dDb1BB069CCb3fc1A98927D233f2', codeHash: `0x${'11'.repeat(32)}`, waitSeconds: 604_800, setUp: true }
-  const other = { ...pin, address: '0x9BacD92F4687Db306D7ded5d4513a51EA05df25b', waitSeconds: 1_209_600, setUp: undefined, unused: true }
+  const other = { ...pin, address: '0x9BacD92F4687Db306D7ded5d4513a51EA05df25b', waitSeconds: 1_209_600, setUp: undefined }
 
   test('one, and only one, is for new set-ups; none at all is a chain where it was not read', () => {
-    expect(loadRegistryFile(file([pin, other])).recoveryModules).toEqual([{ ...pin, codeHash: pin.codeHash as `0x${string}`, address: pin.address as `0x${string}`, setUp: true }, { address: other.address as `0x${string}`, codeHash: other.codeHash as `0x${string}`, waitSeconds: 1_209_600, unused: true }])
+    expect(loadRegistryFile(file([pin, other])).recoveryModules).toEqual([{ ...pin, codeHash: pin.codeHash as `0x${string}`, address: pin.address as `0x${string}`, setUp: true }, { address: other.address as `0x${string}`, codeHash: other.codeHash as `0x${string}`, waitSeconds: 1_209_600 }])
     expect(loadRegistryFile(file(undefined)).recoveryModules).toEqual([])
     expect(() => loadRegistryFile(file([other]))).toThrow('only one, is for new set-ups')
-    expect(() => loadRegistryFile(file([pin, { ...other, unused: undefined, setUp: true }]))).toThrow('only one, is for new set-ups')
+    expect(() => loadRegistryFile(file([pin, { ...other, setUp: true }]))).toThrow('only one, is for new set-ups')
   })
 
-  test('refused at load: one for new set-ups that nothing polls, one listed twice, no wait, no code hash', () => {
-    expect(() => loadRegistryFile(file([{ ...pin, setUp: undefined }, { ...other, setUp: true }]))).toThrow('so it is not unused')
+  test('refused at load: one listed twice, no wait, no code hash', () => {
     expect(() => loadRegistryFile(file([pin, { ...other, address: pin.address.toLowerCase() }]))).toThrow('listed twice')
     for (const waitSeconds of [0, -1, 1.5, '604800']) expect(() => loadRegistryFile(file([{ ...pin, waitSeconds }]))).toThrow('has no wait')
     expect(() => loadRegistryFile(file([{ ...pin, codeHash: '0x' }]))).toThrow('has no code hash')

@@ -92,7 +92,7 @@ import { parsePasskeyKey, type RecoveryStateMessage } from '@mamoru/account/guar
 import { accountSetup, counterfactualAddress } from '@mamoru/account/recovery'
 import { webAuthnSigner } from '@mamoru/account/safe'
 import { GuardianRelay, type GuardianDone, type GuardianPrepareBody, type GuardianToSign } from './guardian.ts'
-import { readGuardian, recoveryModulesInUse, type GuardianClient, type GuardianRead, type GuardianStatusJson, type RecoveryRequest } from '@mamoru/account/guardian'
+import { readGuardian, type GuardianClient, type GuardianRead, type GuardianStatusJson, type RecoveryRequest } from '@mamoru/account/guardian'
 import { requestWaits, requestsWaiting, stepWatch, watchedModule, type RecoveriesView, type WatchEvent } from './recovery-watch.ts'
 import { prepareRemoteGuardian, remoteGuardianAtProvision, remoteGuardianHeld, RemoteGuardianError, submitRemoteGuardian, type RemoteGuardianPorts, type RemoteGuardianView } from './remote-guardian.ts'
 import { GuardianRecoveryRelay, RECOVERY_FINAL_LATE_MS, RECOVERY_NOT_BOUND_EVERY_MS, RECOVERY_PASS_LATE_MS, RECOVERY_UNSETTLED_MS, type Finalize, type RecoveryPrepareBody, type RecoveryRecord, type RecoveryRequested, type RecoveryStep, type RecoveryToSign, type SeenAt, type TxStatus } from './guardian-recovery.ts'
@@ -3586,9 +3586,9 @@ export class Operator {
       try {
         const pendingOn = prev.filter((e) => e.status === 'pending').map(watchedModule)
         const reads: GuardianRead[] = []
-        // With one pending, every module accounts use is read in full: a second request, on another one, is a request too.
-        const all = () => [...new Set([...pendingOn, ...recoveryModulesInUse(this.cfg.registry)])]
-        for (const module of pendingOn.length ? all() : (batched.get(safe) ?? (await requestWaits(this.client, safe, this.cfg.registry)))) {
+        // With one pending, its module is read in full whatever it holds now; a second request, on another module, is a request too.
+        const waiting = batched.get(safe) ?? (await requestWaits(this.client, safe, this.cfg.registry))
+        for (const module of new Set([...pendingOn, ...waiting])) {
           const read = await readGuardian(this.client as unknown as GuardianClient, safe, this.cfg.registry, module)
           if (read.kind === 'unread') complete = false
           else this.recoveryWatchChecked.set(acc.accountKey, new Date(now()).toISOString())

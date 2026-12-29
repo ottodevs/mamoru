@@ -35,7 +35,7 @@ const DOMAIN = 'app.mamoru.lol'
 for (const chain of [FORK_BASE, FORK_ETHEREUM]) {
   describe.skipIf(!RUN)(`an account moves to the 14-day recovery module on a ${chain.name} fork (#615)`, () => {
     /** The registry as it would be with 14 days chosen for new set-ups. */
-    const later: Registry = { ...chain.registry, recoveryModules: chain.registry.recoveryModules.map(({ setUp: _, unused: __, ...m }) => (m.address === FOURTEEN ? { ...m, setUp: true as const } : m)) }
+    const later: Registry = { ...chain.registry, recoveryModules: chain.registry.recoveryModules.map(({ setUp: _, ...m }) => (m.address === FOURTEEN ? { ...m, setUp: true as const } : m)) }
     const SIGNER = address('SafeWebAuthnSharedSigner', chain.registry)
     const live = new SoftwarePasskey(PASSKEY_SCALARS.a1)
     const fresh = new SoftwarePasskey(PASSKEY_SCALARS.a2)

@@ -21,11 +21,6 @@ export function recoveryModules(registry: Registry = baseRegistry): readonly Rec
   return registry.recoveryModules
 }
 
-/** The ones an account may have been set up on: what a poll reads. The others are read only when a person asks about their account. */
-export function recoveryModulesInUse(registry: Registry = baseRegistry): Address[] {
-  return registry.recoveryModules.filter((m) => !m.unused).map((m) => m.address)
-}
-
 /** The one a new set-up on this chain turns on. */
 export function recoveryModule(registry: Registry = baseRegistry): Address {
   return recoveryModules(registry).find((m) => m.setUp)!.address
@@ -74,9 +69,9 @@ export function setUpWaitSeconds(registry: Registry = baseRegistry): number {
   return recoveryModules(registry).find((m) => m.setUp)!.waitSeconds
 }
 
-/** The longest wait of a recovery an account of this chain was set up with. */
+/** The longest wait of a recovery on this chain, whichever module Mamoru sets up: an owner can turn on another one of them outside it. */
 export function longestWaitSeconds(registry: Registry = baseRegistry): number {
-  return Math.max(...recoveryModules(registry).filter((m) => !m.unused).map((m) => m.waitSeconds))
+  return Math.max(...recoveryModules(registry).map((m) => m.waitSeconds))
 }
 
 /** A wait in words, for the texts a person reads or signs: "7 days", "36 hours". */

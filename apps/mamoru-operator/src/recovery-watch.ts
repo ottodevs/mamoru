@@ -15,7 +15,7 @@ import { getAddress, isAddressEqual, type PublicClient } from 'viem'
 import { aggregateReads, contractRead, multicall3Of } from '@mamoru/rpc'
 import type { Address } from '@mamoru/domain'
 import type { Registry } from '@mamoru/registry'
-import { RECOVERY_MODULE, recoveryModulePin, recoveryModulesInUse, socialRecoveryModuleAbi, type GuardianRead, type RecoveryRequest } from '@mamoru/account/guardian'
+import { RECOVERY_MODULE, recoveryModulePin, socialRecoveryModuleAbi, type GuardianRead, type RecoveryRequest } from '@mamoru/account/guardian'
 
 /** How long an ended request stays listed (the Worker edits its alert and closes the banner from it). */
 export const RECOVERY_WATCH_KEEP_MS = 30 * 24 * 60 * 60_000
@@ -120,27 +120,30 @@ export function stepWatch(
 const requestOn = (safe: Address, module: Address) => ({ address: module, abi: socialRecoveryModuleAbi, functionName: 'getRecoveryRequest', args: [safe] }) as const
 const waits = (r: unknown): boolean => BigInt((r as { executeAfter: bigint | number }).executeAfter) > 0n
 
+/** Every recovery module of the chain's registry, whichever ones Mamoru sets up: an owner, or whoever got one signature, can turn on any of them outside Mamoru. */
+const watched = (registry: Registry): Address[] => registry.recoveryModules.map((m) => m.address)
+
 /**
- * The recovery modules that hold a request for the Safe, one call per module accounts of this chain use (one, today): what the
- * watch reads every pass for a Safe with nothing pending. Which one a Safe has on is not known without a read. Throws when a read fails (the caller then changes nothing).
+ * The recovery modules that hold a request for the Safe, one call per module of the registry: what the watch reads every pass
+ * for a Safe with nothing pending. Throws when a read fails (the caller then changes nothing).
  */
 export async function requestWaits(client: Pick<PublicClient, 'readContract'>, safe: Address, registry: Registry): Promise<Address[]> {
-  const modules = recoveryModulesInUse(registry)
+  const modules = watched(registry)
   const got = await Promise.all(modules.map((m) => client.readContract(requestOn(safe, m))))
   return modules.filter((_, i) => waits(got[i]))
 }
 
 /**
  * otto/mamoru#607: `requestWaits` for many Safes in Multicall3 batches (one eth_call per ~100 reads instead of one per
- * read). A Safe with a read that failed or did not decode is left out of the map, and so is every Safe when the batch itself
+ * read), so one more module is one more read in the same request. A Safe with a read that failed or did not decode is left out of the map, and so is every Safe when the batch itself
  * fails or the registry has no Multicall3: the caller then reads that Safe on its own with `requestWaits`, exactly as
  * before, so a batch can only save requests, never answer differently.
  */
 export async function requestsWaiting(client: PublicClient, safes: readonly Address[], registry: Registry): Promise<Map<Address, Address[]>> {
   const out = new Map<Address, Address[]>()
   const mc3 = multicall3Of(registry)
-  if (!mc3 || safes.length < 2) return out
-  const modules = recoveryModulesInUse(registry)
+  const modules = watched(registry)
+  if (!mc3 || safes.length * modules.length < 2) return out
   const reads = safes.flatMap((safe) => modules.map((m) => contractRead(client, requestOn(safe, m))))
   let settled
   try {

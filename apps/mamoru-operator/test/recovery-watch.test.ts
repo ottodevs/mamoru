@@ -1,14 +1,17 @@
 import { describe, expect, test } from 'bun:test'
-import { decodeFunctionData, encodeFunctionResult, getAddress, pad, type Hex, type PublicClient } from 'viem'
+import { decodeFunctionData, encodeFunctionResult, getAddress, isAddressEqual, pad, type Hex, type PublicClient } from 'viem'
 import type { AccountContext, Address } from '@mamoru/domain'
 import { baseRegistry } from '@mamoru/registry'
 import { POLICIES } from '@mamoru/policy'
-import { RECOVERY_MODULE, socialRecoveryModuleAbi, type GuardianRead } from '@mamoru/account/guardian'
+import { RECOVERY_MODULE, recoveryModule, socialRecoveryModuleAbi, type GuardianRead } from '@mamoru/account/guardian'
 import { multicall3Abi } from '@mamoru/rpc'
 import { Operator, type OperatorConfig } from '../src/operator.ts'
 import type { Relayer } from '../src/relayer.ts'
 import type { AccountState, StateStore } from '../src/state.ts'
 import { RECOVERY_WATCH_KEEP_MS, stepWatch } from '../src/recovery-watch.ts'
+
+/** The 14-day module: in the registry, and no set-up of Mamoru's uses it. */
+const FOURTEEN = '0x9BacD92F4687Db306D7ded5d4513a51EA05df25b' as Address
 
 // otto/mamoru#512: the watch on recovery requests (relayed by Mamoru or started straight on chain), one entry per request,
 // ended only on a read that is not behind it.
@@ -101,7 +104,7 @@ describe('stepWatch: one entry per request, the chain decides how it ends (#512)
   })
 
   test('otto/mamoru#615: a request on the 14-day module started 14 days before it is due, and is one of its own beside the 7-day one', () => {
-    const module = '0x9BacD92F4687Db306D7ded5d4513a51EA05df25b' as Address
+    const module = FOURTEEN
     const request = { executeAfter: DUE, newOwners: [NEW] }
     const long = stepWatch(started(), safeRead({ request, module }), at())
     expect(long.next.map((e) => [e.module, e.status, Number(DUE) - Number(e.startedAt)])).toEqual([[RECOVERY_MODULE, 'pending', 7 * 86_400], [module, 'pending', 14 * 86_400]])
@@ -125,12 +128,15 @@ describe('stepWatch: one entry per request, the chain decides how it ends (#512)
 
 // ---- the operator's tick over the Safes it holds ---------------------------------------------------------------------
 
-function world(o: { request?: { executeAfter: bigint; newOwners: Address[] }; chainOwners?: Address[]; moduleNonce?: bigint; down?: boolean } = {}) {
+/** `on`: the module the request is on; the others hold none. */
+function world(o: { request?: { executeAfter: bigint; newOwners: Address[] }; on?: Address; chainOwners?: Address[]; moduleNonce?: bigint; down?: boolean } = {}) {
   const calls: string[] = []
+  const asked = new Set<Address>()
   const client = {
     getCode: async () => '0x6080',
-    readContract: async ({ functionName }: { functionName: string }) => {
+    readContract: async ({ address: to, functionName }: { address: Address; functionName: string }) => {
       calls.push(functionName)
+      if (functionName === 'getRecoveryRequest') asked.add(to)
       if (o.down) throw new Error('HTTP 503')
       switch (functionName) {
         case 'getOwners':
@@ -150,7 +156,7 @@ function world(o: { request?: { executeAfter: bigint; newOwners: Address[] }; ch
         case 'threshold':
           return 1n
         case 'getRecoveryRequest':
-          return o.request ? { guardiansApprovalCount: 1n, newThreshold: 1n, executeAfter: o.request.executeAfter, newOwners: o.request.newOwners } : { guardiansApprovalCount: 0n, newThreshold: 0n, executeAfter: 0n, newOwners: [] }
+          return o.request && isAddressEqual(to, o.on ?? RECOVERY_MODULE) ? { guardiansApprovalCount: 1n, newThreshold: 1n, executeAfter: o.request.executeAfter, newOwners: o.request.newOwners } : { guardiansApprovalCount: 0n, newThreshold: 0n, executeAfter: 0n, newOwners: [] }
         default:
           throw new Error(functionName)
       }
@@ -165,14 +171,15 @@ function world(o: { request?: { executeAfter: bigint; newOwners: Address[] }; ch
   const ctx = { accountKey: 'acct-0001-recovery', chainId: 8453, address: SAFE, owners: [OLD], saltNonce: '1', passkey: { credentialId: 'c', x: '0x01', y: '0x02' } } as unknown as AccountContext
   const acc: AccountState = { accountKey: ctx.accountKey, ctx, trusted: true, active: false, grants: [], revoked: [], managedTokenIds: [], depositsAfter: '0', historyFromBlock: '0', epoch: 0, ops: [], seq: 0 }
   state.accounts[ctx.accountKey] = acc
-  return { op, acc, calls, saves: () => saves, set: (n: typeof o) => Object.assign(o, n) }
+  return { op, acc, calls, asked, saves: () => saves, set: (n: typeof o) => Object.assign(o, n) }
 }
 
 describe('Operator.tickRecoveryWatch (#512)', () => {
-  test('no request and nothing held: one call per Safe, nothing stored', async () => {
+  test('no request and nothing held: one call per Safe and module, nothing stored', async () => {
     const w = world()
     await w.op.tickRecoveryWatch(() => T0)
-    expect(w.calls).toEqual(['getRecoveryRequest'])
+    expect(w.calls).toEqual(['getRecoveryRequest', 'getRecoveryRequest'])
+    expect([...w.asked]).toEqual([RECOVERY_MODULE, FOURTEEN])
     expect(w.acc.recoveryWatch).toBeUndefined()
     expect(w.saves()).toBe(0)
     expect(w.op.recoveriesView(() => T0)).toEqual({ chainId: 8453, generatedAt: new Date(T0).toISOString(), passAt: new Date(T0).toISOString(), requests: [] })
@@ -232,16 +239,23 @@ describe('Operator.tickRecoveryWatch (#512)', () => {
     expect(h.acc.recoveryWatch?.[0]?.status).toBe('pending')
   })
 
-  test('otto/mamoru#615: a chain whose accounts use one module is asked about that one only, the 14-day one included in none of its reads', async () => {
-    const w = world({ request: { executeAfter: DUE, newOwners: [NEW] } })
-    const asked = new Set<string>()
-    const client = (w.op as unknown as { client: { readContract: (a: { address: Address; functionName: string }) => Promise<unknown> } }).client
-    const read = client.readContract
-    client.readContract = (a) => (a.functionName === 'getRecoveryRequest' && asked.add(a.address), read(a))
+  test('otto/mamoru#615: a request on a module Mamoru sets nobody up on is reported: its owner, or a thief with one signature, turned it on outside Mamoru', async () => {
+    expect(recoveryModule(baseRegistry)).not.toBe(FOURTEEN)
+    const w = world({ request: { executeAfter: DUE, newOwners: [NEW] }, on: FOURTEEN })
     await w.op.tickRecoveryWatch(() => T0)
+    expect(w.op.recoveriesView().requests).toEqual([expect.objectContaining({ safe: SAFE, module: FOURTEEN, status: 'pending', ours: false, startedAt: (DUE - 14n * 86_400n).toString() })])
+    w.set({ request: undefined })
     await w.op.tickRecoveryWatch(() => T0 + 300_000)
-    expect([...asked]).toEqual([RECOVERY_MODULE])
-    expect(w.acc.recoveryWatch).toHaveLength(1)
+    expect(w.acc.recoveryWatch?.[0]).toMatchObject({ module: FOURTEEN, status: 'cancelled' })
+  })
+
+  test('otto/mamoru#615: while one waits on a module, a request on another is seen too', async () => {
+    const w = world({ request: { executeAfter: DUE, newOwners: [NEW] } })
+    await w.op.tickRecoveryWatch(() => T0)
+    w.set({ on: FOURTEEN, moduleNonce: 0n })
+    await w.op.tickRecoveryWatch(() => T0 + 300_000)
+    // The first is kept: its module was read behind the nonce it had with the request.
+    expect(w.acc.recoveryWatch?.map((e) => [e.module, e.status])).toEqual([[RECOVERY_MODULE, 'pending'], [FOURTEEN, 'pending']])
   })
 
   test('another chain\'s account is not read here', async () => {
@@ -258,9 +272,9 @@ const SAFE2 = getAddress(`0x${'5b'.repeat(20)}`) as Address
 const SAFE3 = getAddress(`0x${'5c'.repeat(20)}`) as Address
 
 /** world() with two more Safes and an eth_call that answers aggregate3 of getRecoveryRequest from `waiting`. */
-function batchedWorld(o: { waiting?: Address[]; failing?: Address[]; batchDown?: boolean } = {}) {
+function batchedWorld(o: { waiting?: Address[]; on?: Address; failing?: Address[]; batchDown?: boolean } = {}) {
   // The per-Safe reads (readContract) show a request only when the batch does too.
-  const w = world(o.waiting?.length ? { request: { executeAfter: DUE, newOwners: [NEW] } } : {})
+  const w = world(o.waiting?.length ? { request: { executeAfter: DUE, newOwners: [NEW] }, ...(o.on ? { on: o.on } : {}) } : {})
   for (const [i, safe] of [SAFE2, SAFE3].entries()) {
     const key = `acct-000${i + 2}-recovery`
     const ctx = { ...w.acc.ctx, accountKey: key, address: safe } as AccountContext
@@ -272,11 +286,11 @@ function batchedWorld(o: { waiting?: Address[]; failing?: Address[]; batchDown?:
     batches++
     if (o.batchDown) throw new Error('HTTP 503')
     const { args } = decodeFunctionData({ abi: multicall3Abi, data })
-    const calls = args[0] as readonly { callData: Hex }[]
+    const calls = args[0] as readonly { target: Address; callData: Hex }[]
     const result = calls.map((c) => {
       const safe = getAddress((decodeFunctionData({ abi: socialRecoveryModuleAbi, data: c.callData }).args as readonly Address[])[0]!) as Address
       if (o.failing?.includes(safe)) return { success: false, returnData: '0x' as Hex }
-      const waits = o.waiting?.includes(safe)
+      const waits = o.waiting?.includes(safe) && isAddressEqual(c.target, o.on ?? RECOVERY_MODULE)
       const r = { guardiansApprovalCount: waits ? 1n : 0n, newThreshold: waits ? 1n : 0n, executeAfter: waits ? DUE : 0n, newOwners: waits ? [NEW] : [] }
       return { success: true, returnData: encodeFunctionResult({ abi: socialRecoveryModuleAbi, functionName: 'getRecoveryRequest', result: r as never }) }
     })
@@ -302,15 +316,22 @@ describe('Operator.tickRecoveryWatch batched (#607)', () => {
     expect(w.acc.recoveryWatch?.[0]).toMatchObject({ safe: SAFE, status: 'pending' })
   })
 
-  test('a Safe whose batched read failed is read on its own, exactly as before', async () => {
+  test('otto/mamoru#615: every module of the registry is in that same eth_call, and a request on the 14-day one is recorded', async () => {
+    const w = batchedWorld({ waiting: [SAFE2], on: FOURTEEN })
+    await w.op.tickRecoveryWatch(() => T0)
+    expect(w.batches()).toBe(1)
+    expect(w.op.recoveriesView().requests).toEqual([expect.objectContaining({ safe: SAFE2, module: FOURTEEN, status: 'pending' })])
+  })
+
+  test('a Safe whose batched read failed is read on its own', async () => {
     const w = batchedWorld({ failing: [SAFE2] })
     await w.op.tickRecoveryWatch(() => T0)
-    expect(w.calls.filter((c) => c === 'getRecoveryRequest')).toHaveLength(1)
+    expect(w.calls.filter((c) => c === 'getRecoveryRequest')).toHaveLength(2)
   })
 
   test('the batch down: every Safe is read on its own', async () => {
     const w = batchedWorld({ batchDown: true })
     await w.op.tickRecoveryWatch(() => T0)
-    expect(w.calls.filter((c) => c === 'getRecoveryRequest')).toHaveLength(3)
+    expect(w.calls.filter((c) => c === 'getRecoveryRequest')).toHaveLength(6)
   })
 })

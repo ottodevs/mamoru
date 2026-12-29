@@ -27,7 +27,7 @@ const live = new SoftwarePasskey(PASSKEY_SCALARS.a1)
 const fresh = new SoftwarePasskey(PASSKEY_SCALARS.a2)
 const owner = recoveryPasskeyOwner(fresh.x, fresh.y)
 const file = privateKeyToAccount('0x8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffba')
-const later: Registry = { ...baseRegistry, recoveryModules: baseRegistry.recoveryModules.map(({ setUp: _, unused: __, ...m }) => (m.address === LONG ? { ...m, setUp: true as const } : m)) }
+const later: Registry = { ...baseRegistry, recoveryModules: baseRegistry.recoveryModules.map(({ setUp: _, ...m }) => (m.address === LONG ? { ...m, setUp: true as const } : m)) }
 const T0 = Date.parse('2026-12-29T10:00:00Z')
 
 type Held = { guardians: Address[]; threshold: bigint; nonce: bigint; request: { newOwners: Address[]; executeAfter: bigint } | null }
@@ -141,6 +141,25 @@ describe('the module an account has, and its wait (#615)', () => {
       expect(p.from).toBeUndefined()
       expect((await w.guardian.submit(account, 'setup', approve(live, p))).status).toMatchObject({ module: module.toLowerCase(), waitSeconds: days * DAY, guardians: [file.address.toLowerCase()] })
     }
+  })
+})
+
+describe('a Safe with modules Mamoru did not turn on (#615)', () => {
+  const stranger = getAddress(`0x${'d0'.repeat(20)}`) as Address
+
+  test('a module that is not in the registry reaches the status: never read as "no recovery"', async () => {
+    const s = await world({ on: [stranger] }).guardian.status(account)
+    expect(s).toMatchObject({ moduleEnabled: false, request: null, moduleProblem: { code: 'UNKNOWN_MODULE', modules: [stranger.toLowerCase()] } })
+    // Beside the account's own module too; and nothing is said of an account with only that one.
+    expect(await world({ on: [stranger, RECOVERY_MODULE], held: { [RECOVERY_MODULE]: holding } }).guardian.status(account)).toMatchObject({ guardians: [file.address.toLowerCase()], moduleProblem: { modules: [stranger.toLowerCase()] } })
+    expect(await world({ held: { [RECOVERY_MODULE]: holding } }).guardian.status(account)).not.toHaveProperty('moduleProblem')
+  })
+
+  test('the 14-day module turned on outside Mamoru, with a request: the status shows it, alone or beside the 7-day one', async () => {
+    const request = { newOwners: [owner.address.toLowerCase()], newThreshold: '1', approvals: '1', executeAfter: waiting.request.executeAfter.toString() }
+    expect(await world({ registry: baseRegistry, on: [LONG], held: { [LONG]: waiting } }).guardian.status(account)).toMatchObject({ module: LONG.toLowerCase(), waitSeconds: 14 * DAY, request })
+    const both = await world({ registry: baseRegistry, on: [RECOVERY_MODULE, LONG], held: { [RECOVERY_MODULE]: holding, [LONG]: waiting } }).guardian.status(account)
+    expect(both).toMatchObject({ module: LONG.toLowerCase(), request, moduleProblem: { code: 'UNKNOWN_MODULE', modules: [] } })
   })
 })
 
