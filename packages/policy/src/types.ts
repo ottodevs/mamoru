@@ -254,9 +254,9 @@ export type PolicyVersion = {
    */
   strategy?: 'vault' | 'unknown'
   /**
-   * otto/mamoru#553 (spec 021): the automatic stop in force (`stopOf`, `withEngineSettings`). The volatile buckets hold at
-   * most `multiplier` times what the account has over `floorBps` of its high (`Observation.guard.peakValue`, kept by the
-   * operator), and Stable takes the rest (`weightTargets`). Absent: none, byte for byte. Never part of a grant: like
+   * otto/mamoru#553 (spec 021): the automatic stop in force (`stopRuleOf`, `withEngineSettings`). At each read, what the
+   * volatile buckets hold over `multiplier` times what the account has above `floorBps` of its high is sold, and Stable
+   * takes the rest (`Observation.stop`, `weightTargets`). Absent: none, byte for byte. Never part of a grant: like
    * `volatileExposureBps` it only asks for less of what the signed policy allows.
    */
   stop?: Stop

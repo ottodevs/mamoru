@@ -2,7 +2,8 @@ import { isChainId } from '@mamoru/domain'
 import { oneAuthV4RemoteMonad } from './one-auth-v4.ts'
 import { FALL_FREEZE_DEFAULTS } from './policies.ts'
 import { liveWmonUsdcMonadV6 } from './policies-monad.ts'
-import { STRATEGY_STOP, stopOf } from './strategy.ts'
+import { canonical } from './canonical.ts'
+import { STOP_BOUNDS, stopChanges, stopErrors, stopRuleOf } from './stop.ts'
 import type { LazyRerange, PolicyVersion, Stop } from './types.ts'
 
 /**
@@ -136,11 +137,7 @@ export const ENGINE_SETTINGS_BOUNDS = {
   pauseChains: { min: 1, max: 4 },
   // otto/mamoru#552: a share of the signed volatile weight, never more than it.
   volatileBps: { min: 0, max: 10_000 },
-  // otto/mamoru#553: a floor under half of the high cuts nothing before the pools lost everything; one over 95 % leaves no
-  // room to be in them. 1 / multiplier is the fall of the volatile side between two reviews that breaks the floor.
-  stopFloorBps: { min: 5_000, max: 9_500 },
-  stopMultiplier: { min: 1, max: 5 },
-  stopDecayDays: { min: 1, max: 365 },
+  ...STOP_BOUNDS,
 } as const
 
 export const DEFAULT_ENGINE_SETTINGS: EngineSettings = {
@@ -199,23 +196,6 @@ const isInt = (n: unknown): n is number => typeof n === 'number' && Number.isInt
 
 function inRange(errors: string[], field: string, v: unknown, b: { min: number; max: number }): void {
   if (!isInt(v) || v < b.min || v > b.max) errors.push(`${field} must be a whole number from ${b.min} to ${b.max}`)
-}
-
-/** What is wrong with a `stop` setting; absent and `null` are right. */
-function stopErrors(v: unknown): string[] {
-  const B = ENGINE_SETTINGS_BOUNDS
-  const errors: string[] = []
-  if (v === undefined || v === null) return errors
-  const x = v as Record<string, unknown>
-  if (typeof v !== 'object' || Array.isArray(v) || Object.keys(x).some((k) => !['floorBps', 'multiplier', 'reentry', 'rearmAt'].includes(k))) return ['stop must be null or { floorBps, multiplier, reentry, rearmAt? }']
-  inRange(errors, 'stop.floorBps', x.floorBps, B.stopFloorBps)
-  inRange(errors, 'stop.multiplier', x.multiplier, B.stopMultiplier)
-  if (x.rearmAt !== undefined) inRange(errors, 'stop.rearmAt', x.rearmAt, B.pauseUntil)
-  const r = x.reentry as Record<string, unknown> | string | null | undefined
-  if (r === 'hand' || r === 'ema') return errors
-  if (!r || typeof r !== 'object' || Array.isArray(r) || Object.keys(r).some((k) => k !== 'decayDays')) errors.push("stop.reentry must be 'hand', 'ema' or { decayDays }")
-  else inRange(errors, 'stop.reentry.decayDays', r.decayDays, B.stopDecayDays)
-  return errors
 }
 
 /**
@@ -281,7 +261,7 @@ export function validateEngineSettings(s: unknown): string[] {
     if (!x || typeof x !== 'object' || Array.isArray(x) || Object.keys(x).some((k) => k !== 'volatileBps')) errors.push('exposure must be { volatileBps }')
     else inRange(errors, 'exposure.volatileBps', x.volatileBps, B.volatileBps)
   }
-  errors.push(...stopErrors(o.stop))
+  if (o.stop !== undefined && o.stop !== null) errors.push(...stopErrors(o.stop))
   if (o.minEntry !== undefined) {
     const m = o.minEntry as Record<string, unknown> | null
     if (!m || typeof m !== 'object' || Array.isArray(m) || Object.keys(m).some((k) => k !== 'gasMultiple')) errors.push('minEntry must be { gasMultiple }')
@@ -445,33 +425,9 @@ export function riskyChanges(from: EngineSettings, to: EngineSettings): string[]
   return out
 }
 
-const admitting = () => Object.entries(STRATEGY_STOP).filter(([, d]) => d !== 'refused').map(([id]) => id).join(', ')
-const reentryWords = (r: Stop['reentry']): string =>
-  r === 'hand' ? 'only when somebody starts its high again' : r === 'ema' ? 'when every pool is back over its 7-day average' : `as its high comes down to the current value over ${r.decayDays} days`
-
-/** otto/mamoru#553: every change of the stop moves money, so every one is named. */
-function stopChanges(from: EngineSettings['stop'], to: EngineSettings['stop']): string[] {
-  if (canonical(from ?? null) === canonical(to ?? null)) return []
-  const who = `on the strategies that admit a stop (${admitting()}; never 100% vault nor 70 / 30)`
-  if (!to) return [`${who} the automatic stop turns off: an account it holds in Stable buys back into the pools at the current price, and the high of every account is forgotten`]
-  const most = Math.floor(((10_000 - to.floorBps) * to.multiplier) / 100)
-  const rule = `the pools outside the Stable bucket hold at most ${most}% of the account at its high and nothing from about ${(10_000 - to.floorBps) / 100}% under it, and it gets back in ${reentryWords(to.reentry)}`
-  if (!from) return [`${who} the automatic stop turns on: ${rule}. The high starts at today's value, whatever was lost before, and what the pools hold over that is sold now`]
-  const out: string[] = []
-  if (to.floorBps !== from.floorBps || to.multiplier !== from.multiplier || canonical(to.reentry) !== canonical(from.reentry)) out.push(`${who} the automatic stop changes: ${rule}. Accounts sell or buy at the current price to get there`)
-  if (to.rearmAt !== undefined && to.rearmAt !== from.rearmAt) out.push(`${who} every high made before ${new Date(to.rearmAt * 1000).toISOString()} starts again from the value at that time: an account the stop holds in Stable buys back into the pools`)
-  return out
-}
-
 /** Canonical JSON (sorted keys): the same settings always hash the same, on /ops and in the operator. */
 export function canonicalSettingsJson(s: EngineSettings): string {
   return canonical(s)
-}
-
-function canonical(v: unknown): string {
-  const sort = (v: unknown): unknown =>
-    v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.keys(v as object).sort().map((k) => [k, sort((v as Record<string, unknown>)[k])])) : v
-  return JSON.stringify(sort(v))
 }
 
 /** Base units of USDC (6 decimals) for the cap, or null for the code default. */
@@ -529,9 +485,8 @@ export function withEngineSettings(p: PolicyVersion, s: EngineSettings): PolicyV
   const exposure = volatileExposureOf(s)
   if (exposure < 10_000) out = { ...out, volatileExposureBps: exposure }
   else if (out.volatileExposureBps !== undefined) out = { ...out, volatileExposureBps: undefined }
-  // otto/mamoru#553: `stopOf` decides, by what the strategy says first. No stop leaves no field, as above.
-  // A second line behind `parseEngineSettings`, as `volatileExposureOf`: a damaged stop is none, which sells nothing.
-  const stop = stopOf(p, stopErrors(s.stop).length ? null : s.stop)
+  // otto/mamoru#553: `stopRuleOf` decides, by what the strategy says first; a damaged one is none. No stop leaves no field, as above.
+  const { stop } = stopRuleOf(p, s.stop)
   if (stop) out = { ...out, stop }
   else if (out.stop) out = { ...out, stop: undefined }
   if (s.guard.enabled) {
