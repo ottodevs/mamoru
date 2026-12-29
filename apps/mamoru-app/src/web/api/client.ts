@@ -5,6 +5,7 @@ import type { GuardianStatusJson } from '@mamoru/account/guardian'
 import type { BackupProof } from '@mamoru/account/backup-owner'
 import type { BackupChallenge, BackupDone, BackupToSign, FollowAnswer, FollowDone } from '../lib/account-security.ts'
 import type { GuardianToSign } from '../lib/guardian.ts'
+import type { RecoveryClient } from '../lib/recovery-flow.ts'
 import type {
   ApiError,
   ApyView,
@@ -190,6 +191,8 @@ export type ApiClient = {
   guardianRemove(accountKey: string, sig: OwnerSignature): Promise<{ state: 'done'; status: GuardianStatusJson }>
   guardianCancelPrepare(accountKey: string): Promise<GuardianToSign>
   guardianCancel(accountKey: string, sig: OwnerSignature): Promise<{ state: 'done'; status: GuardianStatusJson }>
+  /** otto/mamoru#497: what the recovery screens do with no session: its own chunk, loaded when they open. */
+  recovery(): Promise<RecoveryClient>
   /** otto/mamoru#512 (guardian_recovery): recovery requests pending on the owner's Safes, every chain. */
   recoveryRequests(accountKey: string): Promise<RecoveryRequestsView>
   /** Security panel: the owner's own tick that their passkey is backed up (or the untick). */
@@ -365,6 +368,7 @@ export const httpClient: ApiClient = {
   guardianRemove: (k, sig) => post<{ state: 'done'; status: GuardianStatusJson }>(acct(k, 'guardian/remove'), sig),
   guardianCancelPrepare: (k) => post<GuardianToSign>(acct(k, 'guardian/cancel/prepare')),
   guardianCancel: (k, sig) => post<{ state: 'done'; status: GuardianStatusJson }>(acct(k, 'guardian/cancel'), sig),
+  recovery: () => import('../lib/recovery-client.ts').then((m) => m.recoveryClient),
   recoveryRequests: (k) => request<RecoveryRequestsView>(acct(k, 'recovery-requests')),
   setPasskeyBackup: (k, done, passkey) => request<{ done: boolean }>(acct(k, 'passkey-backup'), { method: 'PUT', body: JSON.stringify({ done, ...(passkey ? { passkey } : {}) }) }),
   recordSecondPasskey: (k, body) => post<{ ok: true; proxy: string }>(acct(k, 'second-passkey'), body),

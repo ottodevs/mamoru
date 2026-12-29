@@ -1,0 +1,54 @@
+/* otto/mamoru#497: the recovery screens on the ink sheet: longer words than a level's name, so a smaller serif and a lower
+   stroke, and the lines of each network. */
+.rc-sheet { --thick: 25px; --bar-top: 182px; --bar-h: 49px; --hd: 276px; }
+.rc-sheet .ink-word { top: 58px; font-size: 35px; line-height: 46px; }
+.rc-sheet .ink-why { top: 109px; right: var(--pad); width: auto; font-size: 15.5px; line-height: 23px; }
+.rc-sheet .ink-steps div { height: 92px; }
+.rc-form { display: grid; gap: 16px; }
+.rc-form .ink-field { padding: 0; }
+.rc-form .ink-field label { font-size: 15px; line-height: 22px; }
+.rc-form .ink-field input { height: 50px; }
+.rc-form .ink-field input[aria-invalid='true'], .rc-pick[data-bad] { border-color: var(--color-alert); }
+.rc-pick { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 62px; box-sizing: border-box; padding: 8px 8px 8px 14px; border: 1px solid #c9c1af; background: var(--color-rice); }
+.rc-pick p { min-width: 0; font-size: 15px; line-height: 21px; }
+.rc-pick code { display: block; font-family: var(--font-mono); font-size: 12.5px; line-height: 18px; color: var(--soft-ink); overflow-wrap: anywhere; }
+.rc-pick label { display: inline-flex; align-items: center; position: relative; }
+.rc-pick label:focus-within { outline: 2px solid var(--color-emerald); outline-offset: 3px; }
+.ink-step p.rc-or { display: flex; align-items: center; gap: 12px; margin-bottom: -6px; font-size: 14px; line-height: 20px; color: var(--color-muted); }
+.rc-or::before, .rc-or::after { content: ''; flex: 1; height: 1px; background: var(--color-wash); }
+.rc-password { position: relative; }
+.rc-password input { padding-right: 76px; }
+.rc-password .ink-lk { position: absolute; right: 14px; top: 3px; min-width: 44px; text-align: right; }
+.rc-form > [role='alert']:empty { display: none; }
+.ink-step p.rc-alarm { padding: 12px 14px; border: 1px solid var(--color-alert); background: #f3e4dc; font-size: 15px; line-height: 22px; color: var(--color-alert-ink); }
+.rc-nets { margin: 0; padding: 0; list-style: none; }
+.rc-nets li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 14px; align-items: baseline; padding: 12px 0; border-top: 1px solid var(--color-wash); }
+.rc-nets li:first-child { border-top: 0; padding-top: 4px; }
+.rc-nets b { font-weight: 400; font-size: 17px; line-height: 25px; }
+.rc-nets span { font-size: 15px; line-height: 22px; color: var(--soft-ink); text-align: right; }
+.rc-nets li[data-tone='in'] span { color: var(--color-emerald); }
+.rc-nets li[data-tone='no'] span { color: var(--color-alert-ink); }
+.rc-nets p { grid-column: 1 / -1; padding-top: 2px; font-size: 14.5px; line-height: 21px; color: var(--soft-ink); }
+.rc-nets button { grid-column: 1 / -1; justify-self: start; margin-top: 10px; }
+.ink-step p.rc-rest { padding-top: 12px; border-top: 1px solid var(--color-wash); font-size: 15px; line-height: 22px; color: var(--soft-ink); }
+
+@media (min-width: 760px) {
+  .rc-sheet { --thick: 36px; --bar-top: 198px; --bar-h: 72px; --hd: 322px; }
+  .rc-sheet .ink-word { top: 64px; font-size: 54px; line-height: 66px; }
+  .rc-sheet .ink-why { top: 136px; font-size: 17px; line-height: 26px; }
+  .rc-sheet .ink-steps div { height: 122px; }
+  .rc-form .ink-acts > * { min-width: 220px; }
+  .rc-nets li { padding: 14px 0; }
+}
+@media (max-height: 740px) {
+  .rc-sheet { --thick: 22px; --bar-top: 160px; --bar-h: 42px; --hd: 246px; }
+  .rc-sheet .ink-word { top: 46px; }
+  .rc-sheet .ink-why { top: 92px; }
+  .rc-sheet .ink-steps div { height: 84px; }
+}
+@media (max-height: 740px) and (min-width: 760px) {
+  .rc-sheet { --thick: 30px; --bar-top: 162px; --bar-h: 58px; --hd: 268px; }
+  .rc-sheet .ink-word { top: 48px; font-size: 44px; line-height: 54px; }
+  .rc-sheet .ink-why { top: 106px; }
+  .rc-sheet .ink-steps div { height: 104px; }
+}

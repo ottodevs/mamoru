@@ -1,15 +1,19 @@
 import type { AppConfig } from '@mamoru/domain'
 import { useQueryClient } from '@tanstack/react-query'
-import { useRef, useState } from 'react'
+import { lazy, Suspense, useRef, useState } from 'react'
 import { useApi } from '../api/client.ts'
 import { queryKeys, useConfig, useSignInChallenge } from '../api/queries.ts'
 import { BETA_URL, challengeUsable, knownCredentials, signInCopy, signInProblem, signInWithPasskey, WALKAWAY_URL, type SignInProblem } from '../lib/signin.ts'
 import { CARD_LINK, CardFrame } from './onboarding.tsx'
 import { useKitCopy, type KitCopyView } from '../lib/kit-copy.ts'
 import { promptProblemOf, usePasskeyReporter } from '../lib/passkey-problem.ts'
+import { recoveryCopy, savedAttempt, type RecoveryClient } from '../lib/recovery-flow.ts'
+
+// otto/mamoru#497: its own chunk, with the ink: most people never open it.
+const RecoverAccount = lazy(() => import('../components/recover-account.tsx').then((m) => ({ default: m.RecoverAccount })))
 
 /** The returning-owner card, as it paints for a given state. */
-export function SignInCard({ busy, problem, remembered, onSignIn, onRemembered, onCreate, betaHint = false, onClose, kitCopy = {} }: {
+export function SignInCard({ busy, problem, remembered, onSignIn, onRemembered, onCreate, betaHint = false, onClose, kitCopy = {}, onRecover, recovering = false }: {
   busy: boolean
   problem: SignInProblem | null
   /** This browser knows a credential id: offered after a prompt that found nothing. */
@@ -23,6 +27,10 @@ export function SignInCard({ busy, problem, remembered, onSignIn, onRemembered, 
   onClose?: () => void
   /** otto/mamoru#490: the recovery kit texts (recovery_kit_copy); default the old ones. */
   kitCopy?: KitCopyView
+  /** otto/mamoru#497: opens the recovery of an account, where it is offered: in place of the kit's line, which needs the passkey too. */
+  onRecover?: (() => void) | undefined
+  /** This device started one: the link goes back to it. */
+  recovering?: boolean
 }) {
   return (
     <CardFrame label="Sign in to Mamoru" testId="signin" onClose={busy ? undefined : onClose}>
@@ -59,10 +67,21 @@ export function SignInCard({ busy, problem, remembered, onSignIn, onRemembered, 
           </button>
         </div>
         <p className="mt-6 mb-0 border-t border-[color-mix(in_srgb,var(--color-ink)_22%,transparent)] pt-4 text-[0.95rem] leading-[1.45]" data-testid="signin-help">
-          {kitCopy.signInHelpTitle ?? signInCopy.helpTitle}{' '}
-          <a className={CARD_LINK} href={WALKAWAY_URL} target="_blank" rel="noreferrer">
-            {kitCopy.signInKitLink ?? signInCopy.kitLink}
-          </a>
+          {onRecover ? (
+            <>
+              {recovering ? null : `${recoveryCopy.ask} `}
+              <button type="button" className={CARD_LINK} onClick={onRecover} disabled={busy} data-testid="signin-recover-open">
+                {recovering ? recoveryCopy.resume : recoveryCopy.link}
+              </button>
+            </>
+          ) : (
+            <>
+              {kitCopy.signInHelpTitle ?? signInCopy.helpTitle}{' '}
+              <a className={CARD_LINK} href={WALKAWAY_URL} target="_blank" rel="noreferrer">
+                {kitCopy.signInKitLink ?? signInCopy.kitLink}
+              </a>
+            </>
+          )}
         </p>
         {betaHint ? (
           <p className="mt-2 mb-0 text-[0.95rem] leading-[1.45]" data-testid="signin-beta">
@@ -121,5 +140,25 @@ export function SignIn({ onDone, onCreate, onClose }: { onDone: () => void; onCr
   // The retry runs the latest `run`: the challenge fetched after the stop, not the one this tap was made with.
   runRef.current = run
 
-  return <SignInCard busy={busy} problem={problem} remembered={known.length > 0} onSignIn={() => void run([])} onRemembered={() => void run(known)} onCreate={onCreate} betaHint={envHint === 'prod'} kitCopy={kitCopy} onClose={onClose} />
+  // otto/mamoru#497: over the card, which stays under it. An attempt of this device is offered whatever the flag says now.
+  const offered = useConfig().data?.recovery === true
+  const [recover, setRecover] = useState<RecoveryClient | null>(null)
+  const [recovering, setRecovering] = useState(() => savedAttempt() !== null)
+  const openRecovery = () =>
+    void api.recovery().then(setRecover, () => setProblem({ kind: 'failed', message: signInCopy.failed }))
+  const closeRecovery = () => {
+    setRecover(null)
+    setRecovering(savedAttempt() !== null)
+  }
+
+  return (
+    <>
+      <SignInCard busy={busy} problem={problem} remembered={known.length > 0} onSignIn={() => void run([])} onRemembered={() => void run(known)} onCreate={onCreate} betaHint={envHint === 'prod'} kitCopy={kitCopy} onClose={onClose} onRecover={offered || recovering ? openRecovery : undefined} recovering={recovering} />
+      {recover ? (
+        <Suspense fallback={null}>
+          <RecoverAccount client={recover} onClose={closeRecovery} onSignIn={() => (closeRecovery(), void run([]))} />
+        </Suspense>
+      ) : null}
+    </>
+  )
 }

@@ -1,0 +1,32 @@
+// otto/mamoru#497: the recovery screens' real client (lib/recovery-flow.ts RecoveryClient), its own chunk: the passkey, the
+// file's key and the Worker's /api/recovery routes, none of it before somebody asks to recover an account.
+import type { Address } from '@mamoru/domain'
+import { RecoveryRequestError, startRecoveryWithFile, type NewPasskey } from './guardian-recovery.ts'
+import { base64url, createOwnerPasskey, labelPasskey, PasskeyError } from './passkey.ts'
+import { isPasskeyCancel } from './passkey-sign.ts'
+import type { RecoveryClient } from './recovery-flow.ts'
+
+/**
+ * The passkey that takes over. The challenge is the browser's own: nothing here proves the passkey to Mamoru, the request
+ * does that when it signs the Worker's nonce. Named as the account it will open.
+ */
+async function createPasskey(account: Address): Promise<NewPasskey> {
+  try {
+    const c = await createOwnerPasskey({ challenge: base64url(crypto.getRandomValues(new Uint8Array(32))), token: 'recovery', rpId: location.hostname, expiresAt: new Date(Date.now() + 300_000).toISOString() })
+    labelPasskey(c.userId, account, location.hostname === 'beta.mamoru.lol')
+    return { credentialId: c.passkey.credentialId, x: c.passkey.x, y: c.passkey.y }
+  } catch (e) {
+    if (isPasskeyCancel(e)) throw new RecoveryRequestError('PASSKEY_CANCELLED', 'No passkey was made.')
+    if (e instanceof PasskeyError) throw e
+    throw new RecoveryRequestError('PASSKEY_FAILED', 'The new passkey could not be made. Try again.')
+  }
+}
+
+// TODO(#613 C2, C3): `start`, `one` and `progress` take the shapes of the recovery on every Safe when its routes land.
+const pending = () => Promise.reject(new RecoveryRequestError('RECOVERY_UNAVAILABLE', 'Mamoru did not answer.'))
+export const recoveryClient: RecoveryClient = {
+  createPasskey,
+  start: startRecoveryWithFile as unknown as RecoveryClient['start'],
+  one: pending,
+  progress: pending,
+}

@@ -117,11 +117,13 @@ export function createApp(options: AppOptions = {}) {
     // otto/mamoru#531, #520: only on app.mamoru.lol and beta.mamoru.lol (any other host fails closed), when the flag covers it.
     const env = envOfHostname(new URL(c.req.url).hostname)
     if (env) {
-      const f = await envFlagsFor(c.env.DB, ['signin_env_hint', 'visitor_example', 'recovery_kit_copy', 'second_method_required'], env)
+      const f = await envFlagsFor(c.env.DB, ['signin_env_hint', 'visitor_example', 'recovery_kit_copy', 'second_method_required', 'guardian_recovery', 'second_passkey_live'], env)
       if (f.signin_env_hint) config.envHint = env
       if (f.visitor_example) config.visitorExample = true
       if (f.recovery_kit_copy) config.recoveryKitCopy = true
       if (f.second_method_required) config.secondMethodRequired = true
+      // otto/mamoru#497: as `scopedOn` reads it: the passkey a recovery installs signs in only with second_passkey_live.
+      if (f.guardian_recovery && f.second_passkey_live) config.recovery = true
     }
     const wc = walletConnectProjectId(c.env)
     if (wc) config.walletConnectProjectId = wc

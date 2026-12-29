@@ -6,6 +6,7 @@ import { poolsResponse } from './pools.ts'
 import { rowanAfterMove } from './rowan-after.ts'
 import { rowanFlight, type FlightStage } from './transfer.ts'
 import { rowanFunding, rowanToday, dashboardV23, dashboardV23TwoVaults, v23OlderOps, v23Ops, v23PlanOps, V23_POOLS, V23_TWO_VAULT_POOLS, V23_SAVINGS_USD, withMonadOnlyPositions, withMonadPosition, withoutMoney, withStaleMonad, withStuckTransfer, withUnreadMonad, type RowanMoment } from './money.ts'
+import { RECOVERY_CASES, recoveryFixture as recoveryScreensFixture, type RecoveryCase } from './recovery.ts'
 import { STRATEGY_CASES, strategiesFixture, type StrategyCase } from './strategies.ts'
 import { fixtureStats, gapFixtureStats, shortFixtureStats, staleFixtureStats } from './stats.ts'
 import { benchmarkSeries, type BenchFlow } from '../lib/benchmark.ts'
@@ -364,6 +365,11 @@ function securityStatus(): GuardianStatusJson {
   } as GuardianStatusJson
 }
 const noSend = () => Promise.reject(new ApiRequestError(503, { error: 'Fixture data: nothing is sent.', code: 'FIXTURE' }))
+// ?recover=<case> (dev only, otto/mamoru#497): the sign-in card offers to recover the account, and the attempt is in that
+// state (fixtures/recovery.ts lists the cases). With the four tabs of &visitor, open SIGN IN; `?signin=true` opens the card.
+const recoverParam = liveGate && typeof location !== 'undefined' ? new URLSearchParams(location.search).get('recover') : null
+const recoverCase: RecoveryCase = (RECOVERY_CASES as readonly string[]).includes(recoverParam ?? '') ? (recoverParam as RecoveryCase) : 'flow'
+const recoveryScreens = recoveryScreensFixture(recoverCase, delay, param('nopasskey'))
 const reportFail = userReport && param('reportfail')
 // ?depositfirst (dev only, otto/mamoru#521): a signed-in account with 0 USDC and the deposit_first_empty flag on.
 // &withdrawn: it had money, all withdrawn (History keeps the rows). &inflight: Base is at 0 but USDC is on its way from
@@ -579,7 +585,7 @@ export function fixtureDivergence(amountUsdc: bigint): PriceDivergenceWarning {
 }
 
 export const fixtureClient: ApiClient = {
-  config: () => later(liveGate ? { ...fixtureConfig, fundsGate: 'live', dryRun: false, capUsdc: '25000000', ...(envHint ? { envHint } : {}), ...(visitorOn ? { visitorExample: true as const } : {}), ...(kitCopyOn ? { recoveryKitCopy: true as const } : {}) } : fixtureConfig, configDelayMs),
+  config: () => later(liveGate ? { ...fixtureConfig, fundsGate: 'live', dryRun: false, capUsdc: '25000000', ...(envHint ? { envHint } : {}), ...(visitorOn ? { visitorExample: true as const } : {}), ...(kitCopyOn ? { recoveryKitCopy: true as const } : {}), ...(recoverParam === null ? {} : { recovery: true as const }) } : fixtureConfig, configDelayMs),
   session: () => delay(liveState.owner ? sessionNow() : null),
   dashboard: () => delay(emptyAccount),
   pools: () => delay(poolsResponse),
@@ -890,6 +896,7 @@ export const fixtureClient: ApiClient = {
   guardianRemove: noSend,
   guardianCancelPrepare: noSend,
   guardianCancel: noSend,
+  recovery: () => Promise.resolve(recoveryScreens),
   recoveryRequests: () => delay(recoveryRequestsFixture()),
   setPasskeyBackup: (_k, done) => {
     liveState.passkeyBackup = done
