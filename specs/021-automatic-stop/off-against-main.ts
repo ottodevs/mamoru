@@ -185,7 +185,8 @@ if (wants('operator')) {
       const op = new Operator({ chainId: 8453, registry: R.baseRegistry, live: true, rpcUrl: '', bundlerUrl: '', policy, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, settings: { forAccount: () => set }, strategies: { strategyOf: () => row, heldChoiceOf: () => null } }, {}, {}, { state, save: () => { kinds.saves!++; out.push(`file ${json(state)}`) } })
       op.client = {
         getBlockNumber: async () => BigInt(block), getBlock: async () => ({ timestamp: BigInt(Math.floor(clock / 1000)) }), readContract: async (c: any) => (c.functionName === 'budgetLeft' ? [10n ** 12n, 10n ** 12n] : 50n),
-        getLogs: async ({ fromBlock, toBlock }: any) => logs.filter((l) => l.blockNumber >= fromBlock && l.blockNumber <= toBlock),
+        // What is asked of the chain is compared too.
+        getLogs: async (asked: any) => (out.push(json(asked)), logs.filter((l) => l.blockNumber >= asked.fromBlock && l.blockNumber <= asked.toBlock)),
       }
       return op
     }
