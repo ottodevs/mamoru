@@ -56,10 +56,10 @@ opens that user's home account, as an /ops view does, and the owners in question
 ### Linking
 
 - **SI-10.** To link, from a passkey session: prove the login in this browser with a code (SI-20) or a Google sign-in
-  (SI-33) asked to link to this account;
-  then one passkey assertion whose challenge names the app, the account, its session epoch, the action (link or unlink),
-  the kind, and the keyed hash of that login. The proof lasts 10 minutes. Both are spent once. When the row is written,
-  the account, its epoch and the signer are checked again. The proof opens no session and removes no cookie. To unlink, the assertion alone.
+  (SI-33) asked to link to this account; then one passkey assertion whose challenge names the app, the account, its
+  session epoch, the action (link or unlink), the kind, and the keyed hash of that login. The proof lasts 10 minutes.
+  Both are spent once. When the row is written, the account, its epoch and the signer are checked again. The proof opens
+  no session and removes no cookie. To unlink, the assertion alone.
 - **SI-11.** One login opens one account, and an account has one email address and one Google at most. For each app:
   production and beta are apart. The database holds both rules, not only the code.
 - **SI-12.** A login that opens another account already is refused, and it says so only after the login was proved.
@@ -80,17 +80,17 @@ opens that user's home account, as an /ops view does, and the owners in question
 - **SI-21.** So a code belongs to one address and one browser. A new code ends only the earlier one of that browser. A try
   counts only when the browser's value matches, is counted in the same statement that reads the code, and 3 wrong ones end
   that code. Nobody else can end or use up a person's code.
-- **SI-22.** Limits, each with its own counter and none shared with the passkey sign-in: 3 mails in 10 minutes and 10 in a
-  UTC day for one address, 10 asks in 10 minutes for one IP bucket, and 200 mails in an hour for the whole app, with an
-  alert at half of it. Codes to link are asked from a passkey session and have a limit for each account, 5 in an hour,
-  outside the app's 200. No code exists without a counted mail. The limits have a table of their own: today's one deletes every earlier 10-minute window as it writes. A
-  limit stops new mails, never a code already sent.
+- **SI-22.** Limits, each with its own counter and none shared with the passkey sign-in: 3 mails in 10 minutes and 10 in
+  a UTC day for one address, 10 asks in 10 minutes for one IP bucket, and 200 mails in an hour for the whole app, with
+  an alert at half of it. Codes to link are asked from a passkey session and have a limit for each account, 5 in an
+  hour, outside the app's 200. No code exists without a counted mail. The limits have a table of their own: today's one
+  deletes every earlier 10-minute window as it writes. A limit stops new mails, never a code already sent.
 - **SI-23.** A code to sign in is made and mailed only if the address is linked, so nobody else gets a mail from us. The
   answer is the same in both cases, is given before looking, and says so: "If this address opens an account, a code is on
   its way."
-- **SI-24.** The mail has the code, how long it lasts and what to do if nobody asked for it, and says what it is for. The one
-  to link says that this address will show the account that is open in the browser that asked. No link to press, no
-  amount, no account address.
+- **SI-24.** The mail has the code, how long it lasts and what to do if nobody asked for it, and says what it is for.
+  The one to link says that this address will show the account that is open in the browser that asked. No link to press,
+  no amount, no account address.
 
 ### Google (second part)
 
@@ -98,23 +98,23 @@ opens that user's home account, as an /ops view does, and the owners in question
 - **SI-31.** The ID token is checked in full: signature against Google's published keys, issuer, audience, expiry, nonce.
   `state`, `nonce` and the verifier are kept on the server for 10 minutes, tied to the browser, and spent once.
 - **SI-32.** No Google token is stored.
-- **SI-33.** As with a code, a Google sign-in is started to sign in, or to link to one account, and serves only for that. Google always asks which
-  account to use, because Mamoru cannot show whose it is afterwards.
+- **SI-33.** As with a code, a Google sign-in is started to sign in, or to link to one account, and serves only for
+  that. Google always asks which account to use, because Mamoru cannot show whose it is afterwards.
 
 ### What is kept
 
-- **SI-40.** A link is: the app, the user, the kind, a keyed hash of the address or of Google's `sub`, the version of the
-  key, the signer that approved it, when it was linked and when it was last used. The key is a secret of its own. A copy of
-  the database does not give the address. It does show which accounts have a login, which signer approved it, and when it
-  was used.
-- **SI-41.** The address is trimmed and put in lower case, and nothing more: no dots or tags removed. That one form is used
-  for everything, the delivery included, so a proof always comes from the mailbox that the link names. It travels only in the body of a POST, and is not written in D1, in logs, in errors or in
-  analytics. Codes and counters hold the keyed hash only and are deleted when they end.
-  `users.email` stays empty.
-- **SI-42.** The privacy page says what the mail provider sees and for how long, and that Google sees the sign-in. It is up
-  before the first real address is sent to that provider, the team's own tests included.
-- **SI-43.** One version of the key is in use at a time. A key that is lost or changed ends every link and its sessions, and
-  people link again. No money depends on it.
+- **SI-40.** A link is: the app, the user, the kind, a keyed hash of the address or of Google's `sub`, the version of
+  the key, the signer that approved it, when it was linked and when it was last used. The key is a secret of its own. A
+  copy of the database does not give the address. It does show which accounts have a login, which signer approved it,
+  and when it was used.
+- **SI-41.** The address is trimmed and put in lower case, and nothing more: no dots or tags removed. That one form is
+  used for everything, the delivery included, so a proof always comes from the mailbox that the link names. It travels
+  only in the body of a POST, and is not written in D1, in logs, in errors or in analytics. Codes and counters hold the
+  keyed hash only and are deleted when they end. `users.email` stays empty.
+- **SI-42.** The privacy page says what the mail provider sees and for how long, and that Google sees the sign-in. It is
+  up before the first real address is sent to that provider, the team's own tests included.
+- **SI-43.** One version of the key is in use at a time. A key that is lost or changed ends every link and its sessions,
+  and people link again. No money depends on it.
 
 ### What it says
 
@@ -156,8 +156,8 @@ opens that user's home account, as an /ops view does, and the owners in question
 ## Threats
 
 - **A mailbox or a Google account is taken.** The thief sees balances and history, and can work out the address on chain
-  from them. That is the price of D1. Moving anything still needs a signer (S-11). Each session ends in 7 days; whoever keeps the mailbox can open
-  another until the owner unlinks it.
+  from them. That is the price of D1. Moving anything still needs a signer (S-11). Each session ends in 7 days; whoever
+  keeps the mailbox can open another until the owner unlinks it.
 - **Guessing.** 3 tries on 8 digits, 10 codes a day: about 1 in 3.3 million for one address in a day. Over every address,
   200 mails in an hour allow 600 guesses: about one view in 19 years of that, with the alert on.
 - **A stranger uses up an address's mails, or the whole app's.** That stops the sign-in by email for as long as they keep
@@ -165,17 +165,18 @@ opens that user's home account, as an /ops view does, and the owners in question
 - **The link between a person and an address on chain.** Today Mamoru does not know who anybody is. This adds a keyed
   hash, the mail provider sees the address, and Google sees the sign-in. It is a choice of each person and the app never
   needs it.
-- **A page that copies ours and asks for the code.** A code typed elsewhere opens nothing there, unless that page asked for
-  it from its own browser. Then a code to sign in gives a view for 7 days, if the address is linked. A code to link ties
-  an address that was free to the thief's own account, until they unlink it: that is why its mail says what it is for
-  (SI-24) and why a login session shows no address to receive money (SI-51).
+- **A page that copies ours and asks for the code.** A code typed elsewhere opens nothing there, unless that page asked
+  for it from its own browser. Then a code to sign in gives a view for 7 days, if the address is linked. A code to link
+  ties an address that was free to the thief's own account, until they unlink it: that is why its mail says what it is
+  for (SI-24) and why a login session shows no address to receive money (SI-51).
 - **Taken for a way back.** The worst outcome is a person who believes that the email will return their money. SI-52 and
   SI-53 are there for that, and the link screen says it before linking.
 
 ## Not in this spec
 
 - A login that signs, or a key held by a provider or by Mamoru: it would end self-custody.
-- Mails about a recovery that somebody started. They need the address kept, so they are a choice and a ticket of their own.
+- Mails about a recovery that somebody started. They need the address kept, so they are a choice and a ticket of their
+  own.
 - Who may enter the beta (#568). Cloudflare Access would sit in front of the app and does not know its accounts.
 - A wallet as the way in (#640).
 
