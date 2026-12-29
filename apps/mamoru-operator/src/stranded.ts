@@ -213,9 +213,10 @@ export async function strandedVerdict(p: Asked): Promise<Verdict> {
     drop(mark, ['seen'])
     return { unknown: why }
   }
+  /** What one of them answered, for the log: a count, or words of ours, as theirs can have an address or a key in them. */
   const told = (x: unknown) => {
     const n = countIn(x)
-    if (n === null) return x == null ? 'nothing' : `${JSON.stringify(x)}`.slice(0, 80)
+    if (n === null) return x == null ? 'nothing' : 'no count'
     return n >> 64n === lane ? `${placeOf(n)}` : `${placeOf(n)} under key ${n >> 64n}`
   }
   /**
@@ -225,9 +226,9 @@ export async function strandedVerdict(p: Asked): Promise<Verdict> {
    */
   const begun = async (): Promise<string | undefined> => {
     if (nonce !== undefined || mark.before === undefined) return
-    const said = await p.both(...askCount(BigInt(mark.from!) - 1n)).catch((e: Error) => e.message.split('\n')[0]!)
-    const [a, ...rest] = typeof said === 'string' ? [] : said.map(countIn)
-    if (a == null || rest.some((b) => b !== a)) return typeof said === 'string' ? said : said.map(told).join(' and ') || 'nothing'
+    const said = await p.both(...askCount(BigInt(mark.from!) - 1n)).catch(() => [])
+    const [a, ...rest] = said.map(countIn)
+    if (a == null || rest.some((b) => b !== a)) return said.map(told).join(' and ') || 'no two of them answered'
     if (a !== ((lane << 64n) | BigInt(mark.before))) throw new Lost(`two providers have ${told(said[0])} as the next nonce before block ${mark.from}, and the search began with ${mark.before}`)
   }
   /** Why a whole search shows nothing. Awaited where it is returned: its `Lost` is for the catch at the end. */
@@ -334,11 +335,12 @@ export async function strandedVerdict(p: Asked): Promise<Verdict> {
       if ((BigInt(key) === lane ? next : await placeAt(BigInt(key), view.number)) !== BigInt(last) + 1n) throw new Lost(`the last nonce found is ${last}, and the chain does not count up to it: a page was lost`)
     }
     if (Number(view.timestamp) * 1000 <= stored) return 'waits'
+    // Its time is over and its nonce is still the next one: it did not land and never will, whatever the search began with.
+    const expired = carried?.nonce !== undefined && typeof carried.expiresAt === 'bigint' && view.timestamp > carried.expiresAt && next === placeOf(carried.nonce)
     // Before all that rests on the search: one with no first count can have missed a landing too.
-    if (mark.before === undefined) {
-      const why = await countedBefore().then(() => null, (e: Error) => e.message.split('\n')[0])
-      if (why === null) throw new Lost(`how many ops the account had before block ${mark.from} can be read now`)
-      return unknown(`how many ops the account had before block ${mark.from} is served by no provider: ${why}`)
+    if (mark.before === undefined && !expired) {
+      if (await countedBefore().then(() => true, () => false)) throw new Lost(`how many ops the account had before block ${mark.from} can be read now`)
+      return unknown(`how many ops the account had before block ${mark.from} is served by no provider`)
     }
     if (row.state !== 'submitted') return await unshown('it is closed, and did not land since')
     if (Number.isNaN(stored)) return await unshown('its row has no time that can be read')
@@ -349,9 +351,8 @@ export async function strandedVerdict(p: Asked): Promise<Verdict> {
       return await unshown(`nothing says that it was signed after block ${mark.from}, the first one known of its account`)
     }
 
-    // It never will land as an op that does something when its time is over with its nonce unspent, or when what it takes out is
-    // gone: a re-range takes out, collects and burns one position, all or nothing, and an id is never minted again.
-    const expired = carried?.nonce !== undefined && typeof carried.expiresAt === 'bigint' && view.timestamp > carried.expiresAt && next === placeOf(carried.nonce)
+    // Nor will it land as an op that does something when what it takes out is gone: a re-range takes out, collects and burns one
+    // position, all or nothing, and an id is never minted again.
     const burn = !expired && row.step === 'rerange' && row.tokenId !== undefined ? await burnOf(row.tokenId) : null
     if (!expired && !burn) return await unshown('nothing on chain shows what became of it')
     // In the receipt of the burn itself, and in no page.

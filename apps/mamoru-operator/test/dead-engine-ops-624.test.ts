@@ -64,6 +64,15 @@ const startsWith = (w: World, ...counts: (bigint | string | null | undefined)[])
     w.chain.providers[i] = (x, m, [, at]) => (!counts.length || m !== 'eth_call' || at !== '0x0' ? x : typeof says === 'bigint' ? numberToHex((sessionNonceKey(0) << 64n) | says, { size: 32 }) : says)
   }
 }
+/** The provider the operator reads from has no state as old as this block, nor have the two. */
+const unserved = (w: World, block: bigint) => {
+  const c = w.op.client as { readContract: (q: { functionName: string; blockNumber?: bigint }) => Promise<unknown> }
+  const read = c.readContract
+  const no = () => { throw new Error('missing trie node') }
+  c.readContract = async (q) => (q.functionName === 'getNonce' && q.blockNumber === block ? no() : read(q))
+  const both = beforeBoth(w, (m, [, at]) => { if (m === 'eth_call' && at === numberToHex(block)) no() })
+  return () => (both(), void (c.readContract = read))
+}
 /** A day goes by for it. */
 const aDay = (o: StoredOp) => void (o.stranded!.lost!.at -= 86_400_000)
 /** The account after `change`, asked in two passes. */
@@ -576,25 +585,17 @@ describe('a page the provider lost (point 5)', () => {
     found()
   })
   test('no provider has the count before the first block: never written off, the log says why, and a landing still counts', async () => {
-    const old = (w: World) => {
-      const c = w.op.client as { readContract: (q: { functionName: string; blockNumber?: bigint }) => Promise<unknown> }
-      const read = c.readContract
-      c.readContract = async (q) => {
-        if (q.functionName === 'getNonce' && q.blockNumber === 0n) throw new Error('missing trie node')
-        return read(q)
-      }
-      return () => void (c.readContract = read)
-    }
+    const old = (w: World) => unserved(w, 0n)
     const w = world()
     const sent = w.dead()
     const served = old(w)
     const log = spyOn(console, 'log').mockImplementation(() => {})
     for (let i = 0; i < 4; i++) expect(await quiet(w.settle)).toBe(0)
-    const said = log.mock.calls.flat().map(String).filter((l) => l.includes('missing trie node'))
+    const said = log.mock.calls.flat().map(String).filter((l) => l.includes('stranded since'))
     log.mockRestore()
     expect(sent).toMatchObject({ ...untouched, outcome: 'unknown' })
     expect(said).toHaveLength(1)
-    expect(said[0]).toContain('before block 1 is served by no provider')
+    expect(said[0]).toContain('before block 1 is served by no provider: kept')
     // Served again: searched again from its start, this time with the count.
     served()
     expect(await quiet(w.look)).toBe(0)
@@ -603,6 +604,79 @@ describe('a page the provider lost (point 5)', () => {
     expect(sent).toMatchObject({ code: 'RECON_UNINCLUDABLE' })
     const landed = await after(old, { at: 101, success: false })
     expect(landed.sent).toMatchObject({ code: 'EXEC_INNER_REVERT', block: 101 })
+  })
+})
+
+describe('its time is over and its nonce is still the next one, where nobody serves the count before the search', () => {
+  /** The time of the final block, 900 s behind the clock. */
+  const final = () => BigInt(Math.floor(Date.now() / 1_000)) - 900n
+  /** Prepared after all the account did, of a kind no burn shows, and past its time an hour before the final block. */
+  const over = (more: object = {}) => {
+    const w = world()
+    const sent = w.dead()
+    sent.step = 'harvest'
+    w.acc.carried = [{ opId: 'op-1', storedId: sent.opId, state: 'pending_reconciliation', userOpHash: OWN, nonce: (sessionNonceKey(0) << 64n) | 128n, prepareBlock: 400n, expiresAt: final() - 3_600n, ...more }] as never
+    unserved(w, 399n)
+    return { w, sent }
+  }
+  const nobody = 'before block 400 is served by no provider: kept'
+  test('it did not land and never will: written off in two passes, each with the two providers at its end', async () => {
+    const { w, sent } = over()
+    expect(await w.look()).toBe(0)
+    expect(sent).toMatchObject(untouched)
+    expect(sent.stranded?.seen).toMatchObject({ said: 'expired', final: '900' })
+    expect(sent.stranded?.before).toBeUndefined()
+    w.later()
+    expect(await w.look()).toBe(1)
+    expect(sent).toMatchObject({ state: 'failed', code: 'RECON_UNINCLUDABLE' })
+    expect(sent.outcome).toBeUndefined()
+  })
+  test('its nonce was taken by an op the search did not show: not written off', async () => {
+    const { w, sent } = over()
+    w.receipt('0xb1', 500, w.chain.engine++)
+    without(w, 500)
+    expect((await logged(w.settle)).join()).toContain(nobody)
+    expect(sent).toMatchObject({ ...untouched, outcome: 'unknown' })
+    // The provider of the logs says it is the next one still, and one of the two that it is not.
+    for (const which of [0, 1]) {
+      const { w, sent } = over()
+      w.chain.providers[which] = (x, m) => (m === 'eth_call' ? numberToHex((sessionNonceKey(0) << 64n) | 129n, { size: 32 }) : x)
+      for (let k = 0; k < 3; k++) await quiet(w.settle)
+      expect(sent).toMatchObject(untouched)
+      expect(sent.stranded?.seen?.said).toBe('expired')
+      w.chain.providers[which] = (x) => x
+      w.later()
+      expect(await w.look()).toBe(1)
+    }
+  })
+  test('one of the two has another final block at that height: not written off', async () => {
+    for (const which of [0, 1]) {
+      const { w, sent } = over()
+      await w.look()
+      w.later()
+      w.chain.providers[which] = (b, m, [n]) => (m === 'eth_getBlockByNumber' && n !== 'finalized' ? { ...b, hash: hashOf(0xf1n) } : b)
+      await quiet(w.look)
+      expect(sent).toMatchObject(untouched)
+    }
+  })
+  test('its time is not over in the final block, or nobody knows when it is: the count is still asked for', async () => {
+    setSystemTime(new Date())
+    try {
+      for (const expiresAt of [final() + 600n, final(), null, undefined]) {
+        const { w, sent } = over({ expiresAt })
+        expect((await logged(w.look)).join()).toContain(nobody)
+        expect(sent).toMatchObject({ ...untouched, outcome: 'unknown' })
+      }
+    } finally {
+      setSystemTime()
+    }
+  })
+  test('its row says something newer than the final block: it waits', async () => {
+    const { w, sent } = over()
+    sent.updatedAt = ago(800_000)
+    expect(await w.look()).toBe(0)
+    expect(sent.stranded).toMatchObject({ from: '400', to: '900' })
+    expect([sent.state, sent.outcome, sent.stranded?.seen]).toEqual(['submitted', undefined, undefined])
   })
 })
 
@@ -787,7 +861,7 @@ describe('an outcome is what two passes and two providers say, whole', () => {
       for (let k = 0; k < 4; k++) await w.settle()
     })
     expect(lines).toHaveLength(1)
-    expect(lines[0]).toContain('it waits for two providers to serve how many ops the account had before block 1, and the same number: missing trie node: kept, asked again')
+    expect(lines[0]).toContain('it waits for two providers to serve how many ops the account had before block 1, and the same number: no two of them answered: kept, asked again')
     expect(sent).toMatchObject(untouched)
     expect(sent.outcome).toBeUndefined()
     served()
@@ -796,8 +870,8 @@ describe('an outcome is what two passes and two providers say, whole', () => {
     // An answer that is no count, or a count of one of them alone: the same, and what was read stays.
     const long = `0x0${numberToHex((sessionNonceKey(0) << 64n) | 125n, { size: 32 }).slice(2)}`
     const answers: [bigint | string | null | undefined, bigint | string | null | undefined, string][] = [
-      [null, null, 'nothing and nothing'], [null, 126n, 'nothing and 126'], [125n, null, '125 and nothing'], [125n, '', '125 and ""'], [125n, '0x', '125 and "0x"'], [125n, undefined, '125 and nothing'],
-      [125n, '0x7d', '125 and "0x7d"'], ['', '', '"" and ""'], [long, long, `"${long}" and "${long}"`], [125n, 126n, '125 and 126'], [126n, 125n, '126 and 125'], [126n, 127n, '126 and 127'],
+      [null, null, 'nothing and nothing'], [null, 126n, 'nothing and 126'], [125n, null, '125 and nothing'], [125n, '', '125 and no count'], [125n, '0x', '125 and no count'], [125n, undefined, '125 and nothing'],
+      [125n, '0x7d', '125 and no count'], ['', '', 'no count and no count'], [long, long, 'no count and no count'], [125n, 126n, '125 and 126'], [126n, 125n, '126 and 125'], [126n, 127n, '126 and 127'],
     ]
     for (const [a, b, said] of answers) {
       const w = world()
