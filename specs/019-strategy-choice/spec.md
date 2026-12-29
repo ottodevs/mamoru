@@ -46,13 +46,14 @@ owner picks another.
   policy, lowered only by a setting (ST-07). No row means the policy the account runs today.
 - **ST-02** A choice is offered and accepted only for an account whose policy has a Stable bucket with vaults (v7, v8 and
   the version of #618). `policy` is accepted only for the version of #618, which is what `70 / 30` means: with an
-  assertion when the account already runs it, with the signed policy transaction when it does not. For `70 / 30`, an account
+  assertion when the account already runs it, with the signed policy transaction when it does not (the first
+  choice of a new account is ST-19). For `70 / 30`, an account
   with money on another chain brings it home first (spec 020 HB-03). The strategy already in force is refused. A stopped account has none; started
   again, `vault` is in force as before, and `70 / 30` needs its policy signed again (spec 020 HB-16).
   Any other account does not see the notice.
 - **ST-03** A choice needs proof from a signer that can approve for the account (the set spec 018 defines): a passkey
   assertion over a challenge bound to the account, the environment, the strategy and the policy id, or the signed
-  policy transaction of the first `70 / 30`, checked by the Worker like any owner operation. Each proof makes
+  policy transaction of the first `70 / 30` or of a new account (ST-19), checked by the Worker like any owner operation. Each proof makes
   one choice: a challenge is consumed on use, and a signed transaction is unique in the table by the hash it signs. The same transaction sent again by its
   account goes to the operator, which sends it once, and adds no row. One prepared before a later choice, or before another transaction of the Safe, is refused as expired.
   If its row cannot be written although the transaction may have left, the Worker raises an alert and tries for some twenty seconds more. If that fails too, the account
@@ -155,14 +156,20 @@ Mamoru work (the activation). With `second_method_required` there is a second wa
 - **ST-19** At sign-up the activation is the choice, because each strategy has its own: v8 for `100% vault`, v9 for `70 / 30`.
   What the owner signs names the policy and the policy names the strategy, so the signed transaction is the proof of ST-03
   and there is no approval more than today. The Worker takes the strategy from the policy that was signed, never from the body.
-- **ST-20** The row is written before the activation is sent to the operator. If it cannot be written, nothing is sent and the
-  screen offers to try again: an account never runs v8 from a sign-up without its `vault` row. From there on `vault` is kept as for any
-  other account (ST-05 to ST-07).
+  Only the first activation of an account is a choice, and only when it was prepared as one: that is kept with the prepared
+  transaction. The activation of a sign-up without ST-18, a Start and a renewal sign the same policies and choose nothing.
+- **ST-20** The row is written before the activation is sent to the operator, and the activation carries it. If it cannot be
+  written, nothing is sent and the screen offers to try again. The operator keeps that row as one of a payload before the
+  account's first review, so a settings list accepted before the account existed changes nothing, and it refuses an
+  activation prepared as a choice that brings no row. An account that chose at sign-up and whose row the operator does not
+  have is unknown (ST-06), also after a restart. An activation that fails or expires leaves a choice of an account that runs
+  nothing: its owner signs again, for either strategy, and the newest one counts.
 - **ST-21** ST-17 holds: the account exists only once its second way in is proved, and the route of the activation reads it
   again, as the route of a choice does. New accounts get this with `strategies` on for their environment, which /ops accepts
   only while `second_method_required` is on there; that one can be on alone. Turned off in the middle of a sign-up, the
   sign-up ends as it began.
-- **ST-22** Left before the activation, the account exists, runs nothing and shows no address. Its owner signs in and finds
+- **ST-22** Left before the second way in is proved, there is no account yet and the sign-up goes on at that step, as today. Left
+  after it and before the activation, the account exists, runs nothing and shows no address. Its owner signs in and finds
   the choice again. USDC sent to it all the same stays as USDC. Another choice before the activation replaces the one on
   screen; the transaction of the one before is refused as expired (ST-03).
 - **ST-23** The review has nothing to move, so it shows no cost and does not wait for one. It says that Mamoru pays the
@@ -211,9 +218,10 @@ Mamoru work (the activation). With `second_method_required` there is a second wa
   accepted. A recovery that waits, and a guardian read that fails, refuse it again; the strategy it runs does not change.
 
 - **S-14** (ST-18, ST-19) A new account picks `100% vault`: with every setting of S-02 and S-03 tried on it, it never holds a pool
-  position and ends with all its USDC in the vault. Another picks `70 / 30`: it never holds one either, and 30 % of its first
+  position and ends with all its USDC in the vault, also when the operator's last settings list is older than the account. Another picks `70 / 30`: it never holds one either, and 30 % of its first
   deposit is cbBTC.
-- **S-15** (ST-19, ST-20) An activation of v8 sent with `70 / 30` in the body gives `vault`. One whose row cannot be written is not
+- **S-15** (ST-19, ST-20) An activation of v8 sent with `70 / 30` in the body gives `vault`. One prepared in a sign-up without
+  ST-18, a Start and a renewal write no row. One that fails on chain can be signed again for the other strategy. One whose row cannot be written is not
   sent, and the same one tried again is sent once.
 - **S-16** (ST-21) /ops refuses `strategies` for new accounts where `second_method_required` is off, and accepts the other way
   round. An activation of an account whose second way in cannot be read is refused.
@@ -229,8 +237,8 @@ S-01 to S-04 and S-10 run on a fork with the same `decide` as production. S-08, 
 
 - **A stolen session** cannot change a strategy (ST-03).
 - **A compromised app Worker** can already set the share for a whole environment (#552). This adds no power: the worst it
-  can do is trade between the pools and the vault inside the signed limits, at the cost of the swaps. Funds never leave
-  the Safe.
+  can do is trade between the pools and the vault inside the signed limits, at the cost of the swaps, and on an account
+  that signed v9, buy or sell its bitcoin inside the limits of v9. Funds never leave the Safe.
 - **A lost choice** is the dangerous failure, because it would buy volatile tokens for people who chose none. ST-05 keeps
   the choice and ST-06 makes what is left end in "buy nothing".
 - **The vault is not free of bitcoin risk.** It lends against cbBTC, so a crash can reach it (ST-12).
