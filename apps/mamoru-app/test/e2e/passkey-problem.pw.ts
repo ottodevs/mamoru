@@ -276,7 +276,8 @@ test('sign: a prompt that ends after the app locked opens no dialog over the loc
 test('the Security panel: a second Try again in the same dialog still runs', async ({ page }) => {
   await scriptPrompts(page)
   await page.addInitScript(() => localStorage.setItem('mamoru.owner.credentialId.acct_fixture_01', 'Zml4dHVyZQ'))
-  await page.goto('/?security=l0')
+  // An account that already runs: a signature that waits would hold the one band before the security notice (otto/mamoru#616).
+  await page.goto('/?strategies=vault&security=l0')
   await page.getByTestId('security-review').first().click()
   await mode(page, 'closed')
   await page.locator('dialog[open]').getByTestId('security-add-passkey').click()

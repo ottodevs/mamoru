@@ -61,6 +61,8 @@ test('a recovery someone started holds the band alone: no signature is asked for
   await expect(page.getByTestId('recovery-note')).toBeVisible()
   await expect(page.getByText('Total value')).toBeVisible()
   await page.waitForLoadState('networkidle')
-  await expect(page.locator('.sign-band')).toHaveCount(0)
+  // The recovery is a band of the same format (otto/mamoru#497), and the only one.
+  await expect(page.locator('.sign-band')).toHaveCount(1)
+  await expect(page.locator('.sign-band').getByRole('button', { name: 'cancel' })).toHaveCount(1)
   await expect(page.locator('dialog[open]')).toHaveCount(0)
 })
