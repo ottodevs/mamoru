@@ -12,7 +12,7 @@ export function Brand({ site }: { site?: string }) {
       <span>Mamoru</span>
     </>
   )
-  return site ? (
+  const link = site ? (
     <a href={site} className="brand" data-testid="brand-site">
       {inner}
     </a>
@@ -20,6 +20,24 @@ export function Brand({ site }: { site?: string }) {
     <Link to="/" className="brand">
       {inner}
     </Link>
+  )
+  // otto/mamoru#631: the beta build's stamp on a phone, beside the mark and outside its link (styles.css `.beta-tag`).
+  // otto/mamoru#631: the same build condition as the ribbon (routes/root.tsx), written inline in both: a bundle without it holds neither mark.
+  if (import.meta.env.VITE_BETA !== '1') return link
+  return (
+    <span className="brand-wrap">
+      {link}
+      <BetaStamp />
+    </span>
+  )
+}
+
+/** otto/mamoru#631: the beta build's mark on a phone, one component with its CSS (`.beta-tag`, styles.css): to change it, change these two. */
+export function BetaStamp() {
+  return (
+    <span className="beta-tag" data-testid="beta-tag" aria-hidden="true">
+      Beta
+    </span>
   )
 }
 

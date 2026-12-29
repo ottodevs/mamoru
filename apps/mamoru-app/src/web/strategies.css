@@ -29,7 +29,7 @@
   overflow: hidden auto;
   overscroll-behavior: contain;
   /* The paper is the dialog's, not the stage's: with `What changes` open the review runs past the stage. */
-  background-color: var(--color-rice);
+  background-color: var(--color-ground);
   background-image: url("/kami-a-tile.png");
   background-image: image-set(url("/kami-a-tile.webp") type("image/webp"), url("/kami-a-tile.png") type("image/png"));
   background-size: 1024px 1024px;

@@ -3,6 +3,7 @@
 @theme {
   --color-paper: #f4f0e6;
   --color-rice: #f8f5ef;
+--color-ground: #f2eee5; /* the average of the Kami A tile: what the page really shows; theme-color and the manifest use it (#631) */
   --color-ink: #0f0f0e;
   --color-wash: #d9d2c3;
   --color-emerald: #2f5d50;
@@ -65,7 +66,7 @@
     margin: 0;
     min-height: 100%;
     overflow-x: clip;
-    background-color: var(--color-rice);
+    background-color: var(--color-ground);
     /* Kami A (otto/mamoru#198): matte card with soft grain, the brand's screen paper. */
     background-image: url("/kami-a-tile.png");
     background-image: image-set(url("/kami-a-tile.webp") type("image/webp"), url("/kami-a-tile.png") type("image/png"));
@@ -2470,6 +2471,20 @@ a.wc-link:hover {
 @media (min-width: 1200px) {
   .beta-mark { --d: 36px; }
   .beta-mark > [aria-hidden] { height: 17px; margin-top: -8.5px; font-size: 10px; line-height: 15px; }
+}
+/* otto/mamoru#631: on a phone the diagonal would be cut by the top edge, under whatever the bar paints. There the ribbon is not
+   drawn (its screen-reader text stays) and the app's stamp is a small tag with both ends closed, in the header's own row,
+   about 10px right of the mark (components/ui.tsx Brand), a little tilted. Same colours, border and type; no pointer; outside the
+   logo's link. From 760px up the ribbon stays and the tag is not there. */
+.brand-wrap { display: inline-flex; align-items: center; gap: 10px; flex-shrink: 0; }
+.beta-tag { display: none; }
+@media (max-width: 759px) {
+  .beta-mark > [aria-hidden] { display: none; }
+  .beta-tag { display: block; box-sizing: border-box; height: 15px; padding: 0 9px; background: #efe3c4; border: 1px solid var(--color-ink); border-radius: 3px; color: var(--color-ink); font-family: var(--font-mono); font-size: 9px; line-height: 13px; letter-spacing: .16em; text-indent: .16em; text-transform: uppercase; white-space: nowrap; transform: rotate(-3deg); pointer-events: none; }
+}
+/* At 320px the account line (the /ops flag signin_env_hint) and SETTINGS fill the row: the tag gives way, the line names Beta itself. */
+@media (max-width: 359px) {
+  .top-nav:has(.nav-account) .beta-tag { display: none; }
 }
 /* Recovery kit band (#473): full width at the very top of Portfolio, washed green, until the kit is saved. */
 .kit-band {
