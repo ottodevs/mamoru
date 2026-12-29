@@ -4,9 +4,11 @@
 //
 //   bun specs/004-loss-control/results/stop-2026-12-29/study.ts --out <file.json> [--jobs 5] [--only <variant,...>]
 //     [--cells <part of an id,...>] [--rule 8500x2]
+// The `forced` cells run only when asked for (`--cells forced`): made-up prices that do reach the floor, which the recorded ones do not.
 import { readFileSync, writeFileSync } from 'node:fs'
 import { policyOf, type Variant } from '../../../../packages/backtest/src/sweep.ts'
 import { decodeDataset, type DatasetJson } from '../../../../packages/backtest/src/dataset.ts'
+import { syntheticDataset } from '../../../../packages/backtest/src/fixtures.ts'
 import { amountsOf } from '../../../../packages/decide/src/index.ts'
 import { baseRegistry, entry } from '../../../../packages/registry/src/index.ts'
 import { runBacktest } from '../../../../packages/backtest/src/run.ts'
@@ -19,6 +21,8 @@ const DAY = 86_400
 const STABLES = 'pool:USDC/USDT/100'
 const HOURLY = 'base-2024-10-2026-02-1h.json'
 const DEPOSIT = 10_000n * 1_000_000n
+/** A price at half, in ticks. */
+const HALF = -6_932
 /** What the Stable half earns in the `vault` mode, a year. The vault of v8 paid 4.2 to 6.4 % in the windows with its price recorded. */
 const VAULT_RATE = 0.04
 
@@ -63,32 +67,40 @@ function volatileOf(ds: Dataset, i: number, ps: readonly { pool: string; liquidi
   return Number(usdc)
 }
 
-type Cell = { id: string; file: string; split: 'train' | 'test' | 'whole'; from?: number; to?: number; fromTime?: string; toTime?: string }
+type Cell = { id: string; file: string; split: 'train' | 'test' | 'whole' | 'forced'; ticks?: (day: number) => number; from?: number; to?: number; fromTime?: string; toTime?: string }
 const CELLS: Cell[] = [
   ...LAB_WINDOWS.filter((w) => w.id !== 'aug2024').map((w) => ({ id: w.id, file: w.file, split: w.split, from: windowBlocks(w).fromBlock, to: windowBlocks(w).toBlock })),
   ...['13', '20', '27'].map((d) => ({ id: `nov2026 from ${d} Nov`, file: 'base-2026-11-fall-10m.json', split: 'test' as const, fromTime: `2026-11-${d}T00:00:00Z` })),
   ...['2024-10-01', '2024-12-01'].map((d) => ({ id: `hourly ${d} to 2025-03-31`, file: HOURLY, split: 'train' as const, fromTime: `${d}T00:00:00Z`, toTime: '2025-04-01T00:00:00Z' })),
   ...['2025-04-01', '2025-08-01', '2025-12-01'].map((d) => ({ id: `hourly ${d} to the end`, file: HOURLY, split: 'test' as const, fromTime: `${d}T00:00:00Z` })),
   { id: 'hourly, the 16 months', file: HOURLY, split: 'whole' },
+  // Five days flat, then both tokens lose half (6,932 ticks): in 20 days, which the stop follows, or in 12 hours, in which the
+  // spot price is too far from its mean for anything to trade.
+  ...([[20, 'back up in 40 days', (d) => HALF + (-HALF * Math.min(40, d)) / 40], [20, 'then flat', () => HALF], [20, 'then another third in 40 days', (d) => HALF - (4_055 * Math.min(40, d)) / 40], [0.5, 'back up in 40 days', (d) => HALF + (-HALF * Math.min(40, d)) / 40], [0.5, 'then flat', () => HALF]] as [number, string, (daysAfter: number) => number][])
+    .map(([days, id, after]) => ({ id: `forced: half in ${days === 20 ? '20 days' : '12 hours'}, ${id}`, file: '', split: 'forced' as const, ticks: (day: number) => (day <= 5 ? 0 : day <= 5 + days ? (HALF * (day - 5)) / days : after(day - 5 - days)) })),
 ]
+
+/** Both volatile tokens at `ticks(day)` from their start, with a wave of 2 % every three days, hourly for 90 days. No swap fees: only what the rule does. */
+const made = (ticks: (day: number) => number): Dataset =>
+  syntheticDataset({ samples: 2_160, step: 3_600, tick: (k, i) => { const d = Math.round(ticks(i / 24) + 200 * Math.sin((2 * Math.PI * i) / 72)); return k === 1 ? -d : k === 2 ? d : 0 } })
 
 export type Row = { cell: string; split: Cell['split']; mode: 'vault' | 'lab'; flows: boolean; variant: string; days: number; returnPct: number; maxDrawdownPct: number; ops: number; volatileOps: number; gasUsdc: number; outOfPoolsPct: number; exposurePct: number; refused: number; endUsdc: number; labReturnPct: number; stop?: StopRow }
 /** What the stop itself read (`RunResult.stop`): percent of the high or of the account, times as ISO dates. */
-export type StopRow = { reads: number; unread: number; moves: number; restarts: number; minSharePct: number; nearestPct: number; fallPct: number; overLimitPct: number; atZeroPct: number; zeros: { at: string; emptied: string | null; back: string | null }[] }
+export type StopRow = { reads: number; unread: number; moves: number; restarts: number; minSharePct: number; nearestPct: number; fallPct: number; overLimitPct: number; sellingPct: number; longestSale: number; atZeroPct: number; zeros: { at: string; emptied: string | null; back: string | null }[] }
 const stopRow = (t: StopTrack): StopRow => {
   const at = (time: number | null) => (time === null ? null : new Date(time * 1000).toISOString().slice(0, 16))
-  return { reads: t.reads, unread: t.unread, moves: t.changes.length, restarts: t.restarts, minSharePct: t.minShareBps / 100, nearestPct: t.nearestBps / 100, fallPct: t.fallBps / 100, overLimitPct: t.overLimitBps / 100, atZeroPct: Math.round((10_000 * t.atZero) / Math.max(1, t.reads)) / 100, zeros: t.zeros.map((z) => ({ at: at(z.time)!, emptied: at(z.emptied), back: at(z.back) })) }
+  return { reads: t.reads, unread: t.unread, moves: t.changes.length, restarts: t.restarts, minSharePct: t.minShareBps / 100, nearestPct: t.nearestBps / 100, fallPct: t.fallBps / 100, overLimitPct: t.overLimitBps / 100, sellingPct: Math.round((10_000 * t.selling) / Math.max(1, t.reads)) / 100, longestSale: t.longestSale, atZeroPct: Math.round((10_000 * t.atZero) / Math.max(1, t.reads)) / 100, zeros: t.zeros.map((z) => ({ at: at(z.time)!, emptied: at(z.emptied), back: at(z.back) })) }
 }
 
 function runCell(c: Cell, only?: string[]): Row[] {
-  const full = decodeDataset(JSON.parse(readFileSync(`${datasetsDir()}/${c.file}`, 'utf8')) as DatasetJson)
+  const full = c.ticks ? made(c.ticks) : decodeDataset(JSON.parse(readFileSync(`${datasetsDir()}/${c.file}`, 'utf8')) as DatasetJson)
   const at = (iso?: string) => (iso ? Date.parse(iso) / 1000 : undefined)
   const own: Dataset = { ...full, samples: full.samples.filter((s) => (c.from === undefined || s.block >= c.from) && (c.to === undefined || s.block <= c.to) && (!c.fromTime || s.time >= at(c.fromTime)!) && (!c.toTime || s.time < at(c.toTime)!)) }
   const n = own.samples.length
   // A quarter more comes in at a quarter of the run, 30 % of everything leaves half way, and another quarter comes at three quarters.
   const moves = { topUps: [Math.floor(n / 4), Math.floor((3 * n) / 4)].map((i) => ({ at: i, amount: DEPOSIT / 4n })), withdrawals: [{ at: Math.floor(n / 2), shareBps: 3000 }] }
   const rows: Row[] = []
-  for (const mode of ['vault', 'lab'] as const) {
+  for (const mode of c.ticks ? (['vault'] as const) : (['vault', 'lab'] as const)) {
     const ds = mode === 'vault' ? asVault(own) : own
     for (const v of VARIANTS) {
       if (only && !only.includes(v.name)) continue
@@ -137,7 +149,7 @@ if (import.meta.main) {
     await Bun.write(Bun.stdout, JSON.stringify(runCell(CELLS[Number(cell)]!, only)))
     process.exit(0)
   }
-  const cells = CELLS.map((_, i) => i).filter((i) => !arg('cells') || arg('cells')!.split(',').some((x) => CELLS[i]!.id.includes(x)))
+  const cells = CELLS.map((_, i) => i).filter((i) => (arg('cells') ? arg('cells')!.split(',').some((x) => CELLS[i]!.id.includes(x)) : CELLS[i]!.split !== 'forced'))
   const rows: Row[][] = []
   // After each cell: the longest takes over an hour, and what is done is not lost with it.
   const save = () => writeFileSync(arg('out')!, `[\n${rows.flat().map((r) => JSON.stringify(r)).join(',\n')}\n]\n`)

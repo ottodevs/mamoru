@@ -61,3 +61,22 @@ for (const v of variants) console.log(`| ${v} | ${f(second2('train', v, 'returnP
 const cut2 = (v: string) => second2('train', 'none', 'maxDrawdownPct') - second2('train', v, 'maxDrawdownPct')
 const both = rules.filter((v) => kept.includes(v) && cut2(v) >= cut2('hand') / 2).map((v) => ({ v, score: (train(v, 'returnPct') + second2('train', v, 'returnPct')) / 2 })).sort((a, b) => b.score - a.score)
 console.log(`\n### The choice over the two runs, on TRAIN\n\n${both.map((x) => `- ${x.v}: ${f(x.score)}`).join('\n')}\n\nOut: ${rules.filter((v) => !both.some((x) => x.v === v)).join(', ') || 'none'}`)
+
+// What the stop itself read (`Row.stop`), so that "reached its floor" is measured. A run with no stop has none.
+for (const [name, all] of [['85 % x2', rows], ['90 % x3, hourly', second]] as const) {
+  const stops = all.filter((r) => r.stop && r.mode === 'vault')
+  console.log(`\n### What the stop read, ${name}: every run, plain and with flows\n`)
+  console.log('| Rule | Runs | Reads (not read) | Moves of the share, mean | Lowest share % | Nearest to the floor, % of the high | Deepest fall from the high % | Most over the limit at a read, % of the account | Reads with a sale on % | Longest sale, reads | Runs at zero | First time at zero | Longest part at zero % | High started again, mean |')
+  console.log('|---|---|---|---|---|---|---|---|---|---|---|---|---|---|')
+  for (const v of rules) {
+    const rs = stops.filter((r) => r.variant === v)
+    if (!rs.length) continue
+    const x = rs.map((r) => r.stop!)
+    const zeros = rs.flatMap((r) => r.stop!.zeros.map((z) => ({ ...z, cell: r.cell, flows: r.flows })))
+    const first = [...zeros].sort((a, b) => a.at.localeCompare(b.at))[0]
+    console.log(`| ${v} | ${rs.length} | ${x.reduce((n, r) => n + r.reads, 0)} (${x.reduce((n, r) => n + r.unread, 0)}) | ${mean(x.map((r) => r.moves)).toFixed(0)} | ${f(Math.min(...x.map((r) => r.minSharePct)))} | ${f(Math.min(...x.map((r) => r.nearestPct)))} | ${f(Math.max(...x.map((r) => r.fallPct)))} | ${f(Math.max(...x.map((r) => r.overLimitPct)))} | ${f(mean(x.map((r) => r.sellingPct)))} | ${Math.max(...x.map((r) => r.longestSale))} | ${x.filter((r) => r.zeros.length).length} | ${first ? `${first.at}, ${first.cell}${first.flows ? ', flows' : ''}` : 'never'} | ${f(Math.max(...x.map((r) => r.atZeroPct)))} | ${mean(x.map((r) => r.restarts)).toFixed(1)} |`)
+  }
+  const at = stops.flatMap((r) => r.stop!.zeros.map((z) => ({ r, z })))
+  console.log(`\nTimes the share went to zero, ${name}: ${at.length || 'none'}\n`)
+  if (at.length) console.log(`| Rule | Cell | Flows | At zero | Nothing in the pools | Out of zero |\n|---|---|---|---|---|---|\n${at.map(({ r, z }) => `| ${r.variant} | ${r.cell} | ${r.flows ? 'yes' : 'no'} | ${z.at} | ${z.emptied ?? 'not in the run'} | ${z.back ?? 'not in the run'} |`).join('\n')}`)
+}

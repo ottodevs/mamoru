@@ -34,7 +34,8 @@ is not the place.
 - **Risky changes need a confirm step**: raising the cap, turning the guard off, loosening a guard threshold,
   turning depth sizing off while the cap is above the default, or loosening depth limits, turning the lazy re-range
   on or making it lazier (larger buffer, longer dwell, shorter horizon, more LVR weight; back to eager is not risky),
-  and any change of the automatic stop, off included (an account it holds in Stable buys back).
+  and any change of the automatic stop that changes the rule of a strategy: turning it on, turning it off (an account it
+  holds in Stable buys back), other numbers, and a `rearmAt` that is set or taken away (spec 021 SP-02).
   /ops shows the diff and asks again.
 
 ## Knobs
