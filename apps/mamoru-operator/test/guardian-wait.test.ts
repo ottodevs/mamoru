@@ -342,11 +342,38 @@ describe('what the owner is told of a send (#615)', () => {
 })
 
 describe('asking again for a recovery that is in doubt (#615)', () => {
-  test('it is the same one only on the same module: its signature is good on no other', async () => {
+  const who = { accountKey: 'k', safe: SAFE }
+  const same = { recoveryNonce: '0', guardian: file.address, owner: owner.address, module: LONG }
+  const signed = (nonce: string, module: Address) => file.signTypedData(recoveryTypedData({ chainId: 8453, safe: SAFE, newOwners: [owner.address], nonce: BigInt(nonce), module }))
+
+  test('with the same file and the same new passkey, while what was signed before has not landed', async () => {
     const w = world({ on: [LONG], held: { [LONG]: holding } })
-    const same = { recoveryNonce: '0', guardian: file.address, owner: owner.address, module: LONG }
-    const ask = async (retry: Parameters<typeof w.recovery.prepare>[2]) => code(w.recovery.prepare({ accountKey: 'k', safe: SAFE }, await recoverBody(14 * DAY), retry))
+    const ask = async (retry: Parameters<typeof w.recovery.prepare>[2]) => code(w.recovery.prepare(who, await recoverBody(14 * DAY), retry))
     expect(await ask(same)).toBe('ok')
-    for (const over of [{ module: RECOVERY_MODULE }, { recoveryNonce: '1' }, { guardian: owner.address }, { owner: file.address }]) expect(await ask({ ...same, ...over })).toBe('RECOVERY_PENDING')
+    for (const over of [{ recoveryNonce: '1' }, { guardian: owner.address }, { owner: file.address }]) expect(await ask({ ...same, ...over })).toBe('RECOVERY_PENDING')
+  })
+
+  test('on an account that has another module on now: only while the first one can do nothing where it was signed for (#613)', async () => {
+    const first = { ...same, module: RECOVERY_MODULE }
+    const w = world({ on: [LONG], held: { [LONG]: holding, [RECOVERY_MODULE]: { ...holding, nonce: 4n } } })
+    const ask = async (retry: Parameters<typeof w.recovery.prepare>[2]) => w.recovery.prepare(who, await recoverBody(14 * DAY), retry)
+    // It landed there, or its module cannot be asked, or it is for another passkey.
+    expect(await code(ask(first))).toBe('RECOVERY_PENDING')
+    expect(await code(ask({ ...first, recoveryNonce: '4', owner: file.address }))).toBe('RECOVERY_PENDING')
+    const down = world({ on: [LONG], held: { [LONG]: holding }, unread: [RECOVERY_MODULE], said: true })
+    expect(await code(down.recovery.prepare(who, await recoverBody(14 * DAY), first))).toBe('RECOVERY_READ_UNAVAILABLE')
+
+    const t = await ask({ ...first, recoveryNonce: '4' })
+    expect(t).toMatchObject({ module: LONG, recoveryNonce: '0', waitSeconds: 14 * DAY })
+    const kept: unknown[] = []
+    // It lands while this one is being signed: read again at the send, and nothing of the second is written or sent.
+    w.chain.held.get(RECOVERY_MODULE)!.nonce = 5n
+    expect(await code(w.recovery.request(who, { prepareId: t.prepareId, signature: await signed('0', LONG) }, (r) => void kept.push(r)))).toBe('RECOVERY_PENDING')
+    expect([kept, w.sent]).toEqual([[], []])
+    w.chain.held.get(RECOVERY_MODULE)!.nonce = 4n
+    const again = await ask({ ...first, recoveryNonce: '4' })
+    await code(w.recovery.request(who, { prepareId: again.prepareId, signature: await signed('0', LONG) }, (r) => void kept.push(r)))
+    expect(kept[0]).toMatchObject({ module: LONG, recoveryNonce: '0', owner: owner.address, state: 'sending' })
+    expect(w.sent).toHaveLength(1)
   })
 })

@@ -232,7 +232,7 @@ export type RecoveryRequested = { state: 'requested'; chainId: number; safe: Add
 /** The latest block a node gave. */
 type Head = { number: bigint; hash: Hex; timestamp: bigint }
 
-type Prepared = { prepareId: string; accountKey: string; safe: Address; guardian: Address; owner: PasskeyOwner; recoveryNonce: bigint; module: Address; challenge: string; hash: Hex; expires: number }
+type Prepared = { prepareId: string; accountKey: string; safe: Address; guardian: Address; owner: PasskeyOwner; recoveryNonce: bigint; module: Address; challenge: string; hash: Hex; expires: number; retry?: RecoveryRetry }
 
 export type RecoveryRelayDeps = {
   chainId: number
@@ -443,9 +443,7 @@ export class GuardianRecoveryRelay {
       return refuse(503, 'RECOVERY_READ_UNAVAILABLE', 'the account could not be read just now: nothing was prepared, try again in a minute')
     })
     if (wait !== waitSeconds) refuse(409, 'RECOVERY_STALE', 'the wait of a recovery on this account is another one: start again')
-    // A retry keeps its first target: the same file for the same new passkey on the same module, each of which counts its own
-    // nonces (if the first send left after all, the two requests are one).
-    if (retry && (!isAddressEqual(getAddress(retry.module), r.module) || r.recoveryNonce !== BigInt(retry.recoveryNonce) || !isAddressEqual(getAddress(retry.guardian), guardian!) || !isAddressEqual(getAddress(retry.owner), owner!.address))) refuse(409, 'RECOVERY_PENDING', 'a recovery is already waiting on this account; a retry must name the same new passkey')
+    if (retry) await this.mayRetry(account, retry, guardian!, owner!, r)
     if (!(await this.factoryReady())) refuse(409, 'RECOVERY_NOT_OFFERED_CHAIN', 'a new passkey cannot be made the owner on this network yet')
     const hash = recoveryHash({ chainId: this.deps.chainId, safe: account.safe, newOwners: [owner!.address], nonce: r.recoveryNonce, module: r.module })
     this.sweep()
@@ -453,7 +451,7 @@ export class GuardianRecoveryRelay {
     for (const [id, p] of this.prepared) if (p.accountKey === account.accountKey) this.prepared.delete(id)
     const prepareId = toHex(randomBytes(16)).slice(2)
     const expires = this.now() + RECOVERY_PREPARE_TTL_MS
-    this.prepared.set(prepareId, { prepareId, accountKey: account.accountKey, safe: account.safe, guardian: guardian!, owner: owner!, recoveryNonce: r.recoveryNonce, module: r.module, challenge: body.nonce as string, hash, expires })
+    this.prepared.set(prepareId, { prepareId, accountKey: account.accountKey, safe: account.safe, guardian: guardian!, owner: owner!, recoveryNonce: r.recoveryNonce, module: r.module, challenge: body.nonce as string, hash, expires, ...(retry ? { retry } : {}) })
     return {
       prepareId,
       chainId: this.deps.chainId,
@@ -467,6 +465,20 @@ export class GuardianRecoveryRelay {
       waitSeconds: wait,
       expiresAt: new Date(expires).toISOString(),
     }
+  }
+
+  /**
+   * A retry keeps its first target, the same file for the same new passkey, and takes the place of a request that never landed:
+   * what was signed for one nonce of one module lands once, so on the same module the two requests are one. When the account has
+   * another module on now, the first one is still good on the module it was signed for. That one is off (`checked`: one module on, and
+   * nothing waits), where nothing can be finalized; its nonce must be unspent, or the first request landed and it is the one to follow.
+   */
+  private async mayRetry(account: RecoveryAccount, retry: RecoveryRetry, guardian: Address, owner: PasskeyOwner, r: Extract<GuardianRead, { kind: 'safe' }>): Promise<void> {
+    if (!isAddressEqual(getAddress(retry.guardian), guardian) || !isAddressEqual(getAddress(retry.owner), owner.address)) refuse(409, 'RECOVERY_PENDING', 'a recovery was already asked for on this account: asking again takes the same recovery file and the same new passkey')
+    const module = getAddress(retry.module) as Address
+    const first = isAddressEqual(module, r.module) ? r : await this.read(account.safe, undefined, module)
+    if (first.kind !== 'safe') refuse(503, 'RECOVERY_READ_UNAVAILABLE', 'the account could not be read just now: nothing was prepared, try again in a minute')
+    if ((first as typeof r).recoveryNonce !== BigInt(retry.recoveryNonce)) refuse(409, 'RECOVERY_PENDING', 'the recovery asked for before may have started: check again in a few minutes')
   }
 
   /**
@@ -505,6 +517,7 @@ export class GuardianRecoveryRelay {
     if (!signer || !isAddressEqual(signer, held.guardian)) refuse(400, 'BAD_SIGNATURE', 'the recovery file did not sign this request')
     const r = await this.checked(account, held.guardian, held.owner)
     if (r.recoveryNonce !== held.recoveryNonce || !isAddressEqual(r.module, held.module)) refuse(409, 'RECOVERY_STALE', 'the account changed since this was prepared, start again')
+    if (held.retry) await this.mayRetry(account, held.retry, held.guardian, held.owner, r)
     const call = requestToPasskeyCall({ chainId: this.deps.chainId, safe: account.safe, owner: held.owner, guardian: held.guardian, signature, guardians: r.guardians, nonce: held.recoveryNonce, module: held.module, registry: this.deps.registry })
     await this.simulate(call, 'RECOVERY_SIMULATION_FAILED')
     const record: RecoveryRecord = {
