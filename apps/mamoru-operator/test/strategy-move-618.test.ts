@@ -16,7 +16,7 @@ const CTX = { accountKey: KEY }
 /** An account on `policyId` whose Safe, prices and gas can be read. */
 function candidate(policyId: string = V8) {
   const w = world({ row: null, acc: { policyId, holdBook: undefined, sessionKey: G(9), trusted: true, grants: [{ name: 'vault-supply', permissionId: G(1) }, { name: 'manage-any', permissionId: G(2) }] as never, superseded: [G(3)], admittedTokenIds: ['7'] } })
-  const is = { gas: 14_000_000n as bigint | null, paused: false as boolean | null, bridging: false, monad: undefined as { next: string } | null | undefined, refund: undefined as object | undefined }
+  const is = { gas: 14_000_000n as bigint | null, paused: false as boolean | null, bridging: false, monad: undefined as { next: string } | null | undefined, refund: undefined as object | undefined, enabled: [G(1), G(2), G(3)] as ReturnType<typeof G>[] | null }
   const o = w.op as unknown as Record<string, unknown> & { cfg: Record<string, unknown>; client: Record<string, unknown>; prepared: Map<string, { kind: string; policyId?: string; move?: boolean; capUsdc?: string; grants: { permissionId: string }[]; revokes: string[] }> }
   Object.assign(o.cfg, { v8Policy: V8_RUNS, v9Policy: V9_RUNS, bridgeMonad: { pending: () => is.bridging }, remotePeers: { 143: { returnHomeStatus: async () => is.monad } }, opsFlags: () => ({ base_v8: true, strategies: true }), opsScopedFlags: () => ({ base_v8: null, strategies: null }) })
   o.client.getBlock = async () => ({ timestamp: 1_798_000_000n })
@@ -25,6 +25,7 @@ function candidate(policyId: string = V8) {
     account: () => ({ acc: w.acc, live: { safe: SAFE, chainId: 8453 } }),
     readOf: async () => ({ block: 200n, deployed: true }),
     readPaused: async () => is.paused,
+    listedEnabled: async () => is.enabled,
     assertApprover: async () => ({ create: false }),
     feePlan: async () => ({ ...(is.refund ? { refund: is.refund } : {}) }),
     approvalPrices: async () => ({ cbBTC: { num: 1n, den: 1000n }, WETH: { num: 300_000_000n, den: 1n }, USDT: { num: 1n, den: 1n } }),
@@ -63,6 +64,11 @@ describe('the signature for 70 / 30 (HB-03)', () => {
     const tx = await w.prepare()
     expect(tx.policyId).toBe(V9)
     expect(buildStrategyMove(tx.strategyMove!, baseRegistry).safeTxHash).toBe(tx.safeTxHash)
+    // Leaving V5: a session on SmartSession's list that the move does not remove would keep V5's budget beside V3's.
+    w.is.enabled = [G(1), G(2), G(3), G(8)]
+    await expect(w.prepare()).rejects.toMatchObject({ code: 'STOP_FIRST' })
+    w.is.enabled = null
+    await expect(w.prepare()).rejects.toMatchObject({ code: 'GRANTS_UNREADABLE', status: 503 })
   })
   test('a guardian pause is said, and one that cannot be read refuses', async () => {
     const w = candidate()

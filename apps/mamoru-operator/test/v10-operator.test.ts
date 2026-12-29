@@ -179,15 +179,16 @@ describe('the owner transaction', () => {
       const a = Object.assign(running(w, from), over)
       ready(w)
       chain(w, { [V3_BASE_PINNED.toLowerCase()]: 7n })
-      const asked: string[] = []
-      Object.assign(w.op, { enabledAt: async (_: AccountState, ids: Hex[]) => (asked.push(...ids), enabledIds && ids.map((id) => enabledIds.includes(id))) })
+      const own = a.grants.map((g) => g.permissionId)
+      Object.assign(w.op, { listedEnabled: async () => enabledIds && [...own, ...enabledIds] }) // SmartSession's list for the Safe
       const r = await quiet(() => w.op.prepareRenew(ctx).catch((e: { code?: string }) => e))
-      return { a, asked, r: r.out as { code?: string; prepareId?: string }, held: () => priv(w.op).prepared.get((r.out as { prepareId: string }).prepareId)! }
+      return { a, r: r.out as { code?: string; prepareId?: string }, held: () => priv(w.op).prepared.get((r.out as { prepareId: string }).prepareId)! }
     }
     // One the operator took for revoked, and that the chain still has enabled: a second budget on V3 beside V5's.
     const left = await move({ revoked: [stray] }, [stray])
-    expect(left.asked).toEqual([stray])
     expect(left.r).toMatchObject({ code: 'STOP_FIRST' })
+    // One the operator has no record of counts the same.
+    expect((await move({}, [stray])).r).toMatchObject({ code: 'STOP_FIRST' })
     // It reads disabled: the move goes on, and revokes every grant the account has.
     const clean = await move({ revoked: [stray] }, [])
     expect(clean.held().revokes!.length).toBe(clean.a.grants.length)

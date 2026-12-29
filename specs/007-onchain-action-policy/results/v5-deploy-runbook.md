@@ -108,9 +108,9 @@ A Safe already on Monad keeps the policy its address commits to.
 
 1. An account of the team, alone in the scope. Approve the renewal.
 2. In that transaction: every action policy of `enableSessions` is V5's address, and there is a `removeSession` for **every**
-   permission the account had. The operator refuses to prepare the approval otherwise (`STOP_FIRST`), and says so in the log.
-   Then on chain, `isPermissionEnabled(<id>, <safe>)` on SmartSession is false for each old id. One left on V3 would keep
-   V3's budget beside V5's.
+   permission the account had. The operator refuses to prepare the approval otherwise (`STOP_FIRST`), and says so in the log. Then
+   on chain, `getPermissionIDs(<safe>)` on SmartSession lists the new ones only. One left on V3 would keep V3's budget
+   beside V5's.
 3. The budget starts full on V5 whatever V3's had spent: for that day the account has what was left on V3 before, and a
    whole one after. Move no account the same day its key is in doubt.
 4. Watch one entry, one sale and one exit of it. A refusal shows in the operator log as a failed simulation; `opRoom(safe,

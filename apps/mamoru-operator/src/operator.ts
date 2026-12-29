@@ -6004,10 +6004,10 @@ export class Operator {
   /**
    * otto/mamoru#410: an approval that puts the account on MamoruActionPolicyV5, or takes it off, removes in the same
    * transaction every permission the account still has enabled. Each deployment counts its own budgets and its own pause: a
-   * session left on the other one keeps a second budget over the same money. Read on chain, over every id the operator has
-   * ever known for the account; an id that cannot be read refuses the approval.
+   * session left on the other one keeps a second budget over the same money. Read from SmartSession's own list for the Safe,
+   * so one the operator has no record of counts too (Stop removes those as well, #434); unreadable refuses the approval.
    */
-  private async assertOldPolicyLeaves(acc: AccountState, safe: Address, policy: PolicyVersion, revokes: readonly Hex[], block: bigint): Promise<void> {
+  private async assertOldPolicyLeaves(acc: AccountState, live: LiveAccount, policy: PolicyVersion, revokes: readonly Hex[], block: bigint): Promise<void> {
     let cur: PolicyVersion
     try {
       cur = this.policyOf(acc)
@@ -6017,13 +6017,11 @@ export class Operator {
     const on5 = (p: PolicyVersion) => p.actionPolicy?.contractVersion === 5
     if (!on5(policy) && !on5(cur)) return
     const gone = new Set(revokes.map((id) => id.toLowerCase()))
-    const left = this.knownIds(acc).filter((id) => !gone.has(id.toLowerCase()))
-    if (!left.length) return
-    const on = await this.enabledAt(acc, left, block)
+    const on = await this.listedEnabled(live, block)
     if (!on) throw new HttpError(503, 'GRANTS_UNREADABLE', 'the approvals on your Safe could not be read just now: nothing was changed, try again in a minute')
-    const kept = left.filter((_, i) => on[i])
+    const kept = on.filter((id) => !gone.has(id.toLowerCase()))
     if (!kept.length) return
-    logErr(`[v4] ${safe} ${kept.length} permission(s) would outlive the move between action policies: refused`, undefined)
+    logErr(`[v4] ${live.safe} ${kept.length} permission(s) would outlive the move between action policies: refused`, undefined)
     throw new HttpError(409, 'STOP_FIRST', 'earlier Mamoru grants are still enabled on your Safe: stop first to revoke them, then start')
   }
 
@@ -6049,7 +6047,7 @@ export class Operator {
    * owner transaction at a time, through planExtend (fitted the same way), once this one has landed.
    */
   private async fitV4(acc: AccountState, live: LiveAccount, policy: PolicyVersion, r: Awaited<ReturnType<typeof readSafe>>, cap: bigint, keys: string[], revokes: Hex[], mode: 'full' | 'extend', budget: bigint, reserve?: LiveGasReserve, remote?: RemoteSafeRecord) {
-    if (mode === 'full') await this.assertOldPolicyLeaves(acc, live.safe, policy, revokes, r.block)
+    if (mode === 'full') await this.assertOldPolicyLeaves(acc, live, policy, revokes, r.block)
     // otto/mamoru#15: a self-funded activation's reserve swap rides in the same transaction, after the grants.
     const overheadGas = BigInt(revokes.length) * REVOKE_GAS_EACH + (acc.trusted ? 0n : TRUST_GAS) + ATTEST_GAS + (reserve ? STATIC_GAS_RESERVE_SWAP : 0n)
     const ordered = orderV4Keys(policy, keys)
@@ -6129,7 +6127,7 @@ export class Operator {
     const now = this.capFor(acc)
     const cap = now > signed ? now : signed
     const revokes = [...new Set([...acc.grants.map((g) => g.permissionId), ...(acc.superseded ?? []), ...this.unsettledRenewalGrants(acc)].map((id) => id.toLowerCase() as Hex))]
-    await this.assertOldPolicyLeaves(acc, live.safe, policy, revokes, r.block)
+    await this.assertOldPolicyLeaves(acc, live, policy, revokes, r.block)
     const [v4, prices, block] = await Promise.all([this.v4Context(acc, live, policy, r.block, 'full'), this.approvalPrices(policy, r.block), this.client.getBlock({ blockNumber: r.block })])
     const t = Number(block.timestamp)
     const input: StrategyMoveInput = {
@@ -7944,12 +7942,12 @@ export class Operator {
     return on ? list.filter((_, i) => on[i]) : null
   }
 
-  /** otto/mamoru#434: SmartSession.getPermissionIDs(safe), every id enabled on the Safe now; null when it cannot be read. */
-  private async listedEnabled(live: LiveAccount): Promise<Hex[] | null> {
+  /** otto/mamoru#434: SmartSession.getPermissionIDs(safe), every id enabled on the Safe now (or at `blockNumber`); null when it cannot be read. */
+  private async listedEnabled(live: LiveAccount, blockNumber?: bigint): Promise<Hex[] | null> {
     try {
-      return (await this.client.readContract({ address: address('SmartSession', this.cfg.registry), abi: smartSessionV4Abi, functionName: 'getPermissionIDs', args: [live.safe] })) as Hex[]
+      return (await this.client.readContract({ address: address('SmartSession', this.cfg.registry), abi: smartSessionV4Abi, functionName: 'getPermissionIDs', args: [live.safe], ...(blockNumber === undefined ? {} : { blockNumber }) })) as Hex[]
     } catch (e) {
-      logErr(`[owner] ${live.safe} stop: the Safe's enabled sessions unreadable:`, e)
+      logErr(`[owner] ${live.safe} the Safe's enabled sessions unreadable:`, e)
       return null
     }
   }
