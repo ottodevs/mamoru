@@ -990,6 +990,66 @@ describe('RC-40, RC-41: a home that changed its owners, and no Safe on Ethereum 
       expect(s.ops).toHaveLength(2)
       const spent = async (n: bigint) => ((s.opNonce = () => n), asks(b.e)(94n))
       expect([await spent(5n), await spent(6n)]).toEqual([waits, null])
+      // Each is said by its own hash, whichever is left: the first by its nonce, or the second by its time.
+      const file = join(b.e.dir, 'bridge-out.json')
+      const [first, second] = JSON.parse(readFileSync(file, 'utf8')).onEthereum[ctx.accountKey].userOps as { hash: Hex; nonce: string; until: number }[]
+      expect([first!.nonce, second!.nonce, first!.hash === second!.hash]).toEqual(['5', '4', false])
+      expect([await spent(4n), await spent(5n)]).toEqual([expect.stringContaining(first!.hash), expect.stringContaining(first!.hash)])
+      const journal = JSON.parse(readFileSync(file, 'utf8'))
+      journal.onEthereum[ctx.accountKey].userOps = [{ ...first, until: 1_000 }, { ...second, until: 2_000 }]
+      writeFileSync(file, JSON.stringify(journal))
+      const later = ethereum({ dir: b.e.dir, userOps: true })
+      later.s.opNonce = () => 4n
+      expect([await asks(later)(94n, 1_000n), await asks(later)(94n, 1_500n), await asks(later)(94n, 2_001n)]).toEqual([expect.stringContaining(first!.hash), expect.stringContaining(second!.hash), null])
+      // A third, with a nonce and a time that are not lower than theirs, says all of them; one valid for longer than it stays.
+      journal.routes[ctx.accountKey].state = 'failed'
+      const third = { hash: expect.any(String), nonce: '5', until: expect.any(Number) }
+      for (const [until, stay] of [[2_000, []], [4e9, [{ ...second, until: 4e9 }]]] as const) {
+        journal.onEthereum[ctx.accountKey].userOps[1].until = until
+        writeFileSync(file, JSON.stringify(journal))
+        const e = ethereum({ dir: b.e.dir, userOps: true })
+        e.s.opNow = 5n
+        await moved(r, { ...b, e }, 0)
+        const { userOps } = JSON.parse(readFileSync(file, 'utf8')).onEthereum[ctx.accountKey]
+        expect(userOps).toEqual([...stay, third])
+        e.s.opNonce = () => 5n
+        expect(await asks(e)(94n)).toEqual(expect.stringContaining(userOps.at(-1).hash))
+      }
+    })
+  })
+
+  // Written by the versions of this change before it was merged: no live operator has one, and it must not stop a move all the same.
+  test('evidence of another shape, or that cannot be read, stops no move: every account is marked, on disk too, and what can be read stays', async () => {
+    await pinned(async () => {
+      const r = THERE.find((x) => x.userOps)!
+      const k = ctx.accountKey
+      const hash = `0x${'ab'.repeat(32)}`
+      const old = { [k]: { sent: { from: RELAYER, nonce: 3 }, userOp: { tx: hash, block: '90', hash } }, only: { sent: { from: RELAYER, nonce: 4 } } }
+      const good = { sent: { [RELAYER]: 3 } }
+      const bad = [{ userOps: [{ hash, nonce: 'x', until: 1 }] }, { userOps: [{ hash, nonce: '5' }] }, { userOps: {} }, { sent: { from: RELAYER, nonce: 3 } }, { sent: { [RELAYER]: -1 } }, { sent: 3 }, { earlier: 'yes' }, null, 'x', { userOp: { hash, nonce: '5', until: 1 } }]
+      const cases = [[{ onEthereum: old }, {}], [{ onEthereum: old, onEthereumVersion: 1 }, {}], [{ onEthereum: { fine: good }, onEthereumVersion: 1 }, {}], ...bad.map((only) => [{ onEthereum: { [k]: good, only }, onEthereumVersion: 2 }, good] as const)] as const
+      for (const [written, stays] of cases) {
+        const dir = mkdtempSync(join(tmpdir(), 'mamoru-approver-l1-'))
+        const file = join(dir, 'bridge-out.json')
+        const at = '2026-12-01T00:00:00.000Z'
+        writeFileSync(file, JSON.stringify({ routes: { [k]: { id: 'r', safe: SAFE, safeNonce: '0', fromBlock: '1', state: 'failed', amountUsdc: '1', outputUsdc: '1', at } }, siblings: { s: { id: 's', safe: SAFE, state: 'failed', at } }, spent: { day: '', wei: '0' }, moves: {}, ...written }))
+        const disk = () => JSON.parse(readFileSync(file, 'utf8'))
+        const says = (what: unknown) => expect([JSON.stringify(written), what])
+        // Marked as it is read, and once: the next start finds this version's.
+        for (let i = 0; i < 2; i++) {
+          ethereum({ dir, userOps: true })
+          says(disk().onEthereum).toEqual([expect.any(String), expect.objectContaining({ [k]: { ...stays, earlier: true }, s: { earlier: true } })])
+          says(Object.keys(disk().onEthereum).sort()).toEqual([expect.any(String), [...new Set([k, 's', ...Object.keys(written.onEthereum)])].sort()])
+          for (const v of Object.values(disk().onEthereum)) says(v).toEqual([expect.any(String), expect.objectContaining({ earlier: true })])
+          says(disk().onEthereumVersion).toEqual([expect.any(String), 2])
+        }
+        const e = ethereum({ dir, userOps: true, owners: [SHARED] })
+        const b = { ...on(r, [SHARED]), e }
+        e.bo.homeOwnersNow = async () => [SHARED]
+        e.s.opNow = 5n
+        await moved(r, b, 0)
+        says([e.s.ops.length, disk().onEthereum[k]]).toEqual([expect.any(String), [1, { ...stays, earlier: true, userOps: [{ hash: expect.any(String), nonce: '5', until: expect.any(Number) }] }]])
+      }
     })
   })
 

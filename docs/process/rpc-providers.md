@@ -34,10 +34,14 @@ Set in the operator env file, read at boot. Labels are host-free: the provider's
   create a Safe of the lost passkey. `stateDir/bridge-out.json` keeps for that, under `onEthereum`, the highest nonce each
   relayer address signed for the account and its owner's last userOp, and both only grow: keep the file when the relayer's key
   changes, and keep the old key until its last nonce is spent, or a transaction it signed stays open for good. An earlier
-  version kept neither. Its accounts are marked `earlier` when this one first reads the file. With a Safe on Ethereum its owners
-  say the rest. Without one a recovery stays at home ready, with the lock and a daily `[alert]`, until a person checks that
-  nothing of it is on its way (the hashes are in the account's `routes`, `siblings` and `converts`; each has to be mined, or its
-  nonce spent, in a final block) and takes the mark out with the operator stopped.
+  version kept neither. Its accounts are marked `earlier` when this one first reads the file, and all of them again if what is
+  under that key cannot be read. With a Safe on Ethereum its owners say the rest. Without one a recovery stays at home ready,
+  with the lock and a daily `[alert]`, until a person has shown that nothing of it is on its way. The hashes in the account's
+  `routes`, `siblings` and `converts` do not show that: a later attempt wrote over the row of the one before, and a send that
+  failed may have left no hash. What does, from outside the file: for every address that has been the operator's relayer on
+  Ethereum, its transaction count in a final block is above the highest nonce it ever signed (its transactions in an explorer,
+  and the operator's log for those that were never mined). Its owner's userOps need nothing, each was valid for ten minutes.
+  With that shown, take the mark out with the operator stopped. Without it the mark stays, and so does the lock.
 - **Spent quota.** An answer that says the plan is spent (Alchemy's 429 "Monthly capacity limit exceeded", a 402,
   "insufficient credits", "quota exceeded") parks that provider until its reset: the time the answer gives (a
   `Retry-After` header, a date after "reset" in the message, within 40 days), else the next reset day at 00:00 UTC.

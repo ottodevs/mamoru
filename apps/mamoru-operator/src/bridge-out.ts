@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { encodeFunctionData, getAddress, isAddressEqual, pad, parseAbi, parseAbiItem, parseEventLogs, TransactionNotFoundError, TransactionReceiptNotFoundError, toHex, zeroAddress, type Hex, type Log, type PublicClient, type TransactionReceipt } from 'viem'
+import { encodeFunctionData, getAddress, isAddress, isAddressEqual, isHash, pad, parseAbi, parseAbiItem, parseEventLogs, TransactionNotFoundError, TransactionReceiptNotFoundError, toHex, zeroAddress, type Hex, type Log, type PublicClient, type TransactionReceipt } from 'viem'
 import type { UserOperation } from 'viem/account-abstraction'
 import type { AccountContext, Address, BridgeOutRoute, BridgeOutToSign, BridgeOutView, EthConvert, EthConvertToSign, MigrateV4Input, OwnerSignature } from '@mamoru/domain'
 import { address, baseRegistry, entryPointV07Abi, erc20Abi, ethereumRegistry, safeAbi, type Registry } from '@mamoru/registry'
@@ -446,13 +446,24 @@ export type SiblingView = { state: 'none' | StoredSibling['state']; offered: boo
 /**
  * otto/mamoru#613 (spec 018 RC-31): what was signed for an account on Ethereum and can still create its Safe there, written
  * before it leaves. It only grows: a relayer's nonce can go back (one it signed is dropped by the nodes), and a transaction with
- * the higher one can still be mined. `sent`: the highest nonce each relayer address signed for the account. `userOp`: the last
- * one its owner signed, with the highest nonce of the EntryPoint and the latest time any was valid until. `earlier`: sent by a
- * version that kept none of this.
+ * the higher one can still be mined. `sent`: the highest nonce each relayer address signed for the account. `userOps`: those its
+ * owner signed, each with its nonce of the EntryPoint and the time it is valid until, but for the ones that a later one says all
+ * of (with a nonce and a time that are not lower). `earlier`: sent by a version that kept none of this.
  */
-type SentForAccount = { sent?: Record<string, number>; userOp?: { hash: Hex; nonce: string; until: number }; earlier?: true }
+type SentForAccount = { sent?: Record<string, number>; userOps?: { hash: Hex; nonce: string; until: number }[]; earlier?: true }
+/** The shape of the above on disk. */
+const ON_ETHEREUM_VERSION = 2
+/** One of them as it was read from disk, or null when it is anything else. */
+function sentForAccount(v: unknown): SentForAccount | null {
+  if (typeof v !== 'object' || v === null) return null
+  const { sent, userOps, earlier, ...more } = v as Record<string, unknown>
+  const whole = (n: unknown) => Number.isSafeInteger(n) && (n as number) >= 0
+  const sentOk = sent === undefined || (typeof sent === 'object' && sent !== null && Object.entries(sent).every(([from, nonce]) => isAddress(from) && whole(nonce)))
+  const opsOk = userOps === undefined || (Array.isArray(userOps) && userOps.every((o) => isHash(o?.hash ?? '') && /^\d+$/.test(String(o.nonce)) && whole(o.until)))
+  return sentOk && opsOk && (earlier === undefined || earlier === true) && !Object.keys(more).length ? (v as SentForAccount) : null
+}
 
-type Journal = { onEthereum?: Record<string, SentForAccount>; siblings?: Record<string, StoredSibling>; converts?: Record<string, StoredConvert>; convertDays?: Record<string, { day: string; n: number }>; reservations?: Record<string, Reservation>; cctpBurns?: Record<string, string[]>; routes: Record<string, Stored>; spent: { day: string; wei: string }; moves: Record<string, { day: string; n: number }>; mintDays?: Record<string, { n: number; wei: string }>; cctpNonces?: Record<string, string[]> }
+type Journal = { onEthereum?: Record<string, SentForAccount>; onEthereumVersion?: number; siblings?: Record<string, StoredSibling>; converts?: Record<string, StoredConvert>; convertDays?: Record<string, { day: string; n: number }>; reservations?: Record<string, Reservation>; cctpBurns?: Record<string, string[]>; routes: Record<string, Stored>; spent: { day: string; wei: string }; moves: Record<string, { day: string; n: number }>; mintDays?: Record<string, { n: number; wei: string }>; cctpNonces?: Record<string, string[]> }
 
 const NON_TERMINAL = new Set<BridgeOutRoute['state']>(['sending', 'deposited', 'unconfirmed', 'expired'])
 
@@ -626,7 +637,7 @@ export class BridgeOut {
     private readonly base: BaseMinter | null = null,
   ) {
     this.journal = this.load()
-    if (this.droppedReservations > 0) this.save()
+    if (this.droppedReservations > 0 || this.marked) this.save()
   }
 
   private get file(): string {
@@ -634,9 +645,11 @@ export class BridgeOut {
   }
 
   private droppedReservations = 0
+  /** Accounts were marked as sent for by an earlier version, and the journal does not say so yet. */
+  private marked = false
 
   private load(): Journal {
-    const empty: Journal = { onEthereum: {}, routes: {}, spent: { day: '', wei: '0' }, moves: {} }
+    const empty: Journal = { onEthereum: {}, onEthereumVersion: ON_ETHEREUM_VERSION, routes: {}, spent: { day: '', wei: '0' }, moves: {} }
     if (!existsSync(this.file)) return empty
     // An unreadable journal stops the operator from starting: starting empty would forget moves under way and the
     // day's spend.
@@ -648,9 +661,17 @@ export class BridgeOut {
     const dropped = Object.keys(j.converts ?? {}).length - Object.keys(converts).length
     // None should ever be dropped (every conversion is written with both): say so if one is.
     if (dropped > 0) logErr('[bridge-out] conversions without safeTxHash/fromBlock dropped from the journal:', dropped)
-    // An earlier version drops what it does not know as it reads this file, so without the key every row is one it wrote.
-    const onEthereum: Record<string, SentForAccount> = j.onEthereum ?? Object.fromEntries([j.siblings, j.routes, j.converts].flatMap((rows) => Object.keys(rows ?? {})).map((accountKey) => [accountKey, { earlier: true }]))
-    return { onEthereum, siblings: j.siblings ?? {}, routes: j.routes ?? {}, converts, convertDays: j.convertDays ?? {}, spent: j.spent ?? empty.spent, moves: j.moves ?? {}, mintDays: j.mintDays ?? {}, cctpNonces: j.cctpNonces ?? {}, cctpBurns: j.cctpBurns ?? {}, reservations }
+    // An earlier version drops what it does not know as it reads this file, so without the version every row is one it wrote. The
+    // same with an entry that is not one of these: whatever else was lost with it, all the accounts are marked, and none of
+    // what can be read is dropped.
+    const current = j.onEthereumVersion === ON_ETHEREUM_VERSION
+    const kept = Object.entries(j.onEthereum ?? {}).map(([accountKey, v]) => [accountKey, current ? sentForAccount(v) : null] as const)
+    const onEthereum: Record<string, SentForAccount> = Object.fromEntries(kept.flatMap(([accountKey, v]) => (v ? [[accountKey, v]] : [])))
+    if (!current || kept.some(([, v]) => !v)) {
+      for (const accountKey of [j.siblings, j.routes, j.converts, j.onEthereum].flatMap((rows) => Object.keys(rows ?? {}))) onEthereum[accountKey] = { ...onEthereum[accountKey], earlier: true }
+      this.marked = true
+    }
+    return { onEthereum, onEthereumVersion: ON_ETHEREUM_VERSION, siblings: j.siblings ?? {}, routes: j.routes ?? {}, converts, convertDays: j.convertDays ?? {}, spent: j.spent ?? empty.spent, moves: j.moves ?? {}, mintDays: j.mintDays ?? {}, cctpNonces: j.cctpNonces ?? {}, cctpBurns: j.cctpBurns ?? {}, reservations }
   }
 
   private save(): void {
@@ -865,13 +886,15 @@ export class BridgeOut {
    */
   private async unsettled(accountKey: string, safe: Address, final: { hash: Hex; timestamp: bigint }): Promise<string | null> {
     const at = { blockHash: final.hash, requireCanonical: true } as const
-    const { sent, userOp, earlier } = this.journal.onEthereum?.[accountKey] ?? {}
+    const { sent, userOps, earlier } = this.journal.onEthereum?.[accountKey] ?? {}
     for (const [from, nonce] of Object.entries(sent ?? {})) {
       if ((await this.l1.getTransactionCount({ address: from as Address, ...at })) <= nonce) return `a transaction sent to Ethereum for the account (nonce ${nonce} of the relayer ${from}) is not in a final block yet`
     }
-    if (userOp && final.timestamp <= BigInt(userOp.until)) {
+    const valid = (userOps ?? []).filter((o) => final.timestamp <= BigInt(o.until))
+    if (valid.length) {
       const nonce = await this.l1.readContract({ address: address('EntryPointV07', baseRegistry), abi: entryPointV07Abi, functionName: 'getNonce', args: [safe, OWNER_NONCE_KEY], ...at })
-      if (nonce <= BigInt(userOp.nonce)) return `the userOp ${userOp.hash} of the account on Ethereum is not in a final block yet, and can be until ${new Date(userOp.until * 1000).toISOString()}`
+      const left = valid.find((o) => nonce <= BigInt(o.nonce))
+      if (left) return `the userOp ${left.hash} of the account on Ethereum is not in a final block yet, and can be until ${new Date(left.until * 1000).toISOString()}`
     }
     if (earlier && ((await this.l1.getCode({ address: safe, ...at })) ?? '0x') === '0x') return 'an earlier version sent something to Ethereum for the account and kept no nonce of it, and there is no Safe there: a person has to look'
     return null
@@ -1204,10 +1227,7 @@ export class BridgeOut {
       this.journal.cctpBurns = all
     }
     // Apart from the route, which the next move writes over: what says later that this one can no longer be mined.
-    this.onEthereum(ctx.accountKey, ({ userOp: had, ...was }) => {
-      const nonce = had && BigInt(had.nonce) > u.op.nonce ? had.nonce : u.op.nonce.toString()
-      return { ...was, userOp: { hash, nonce, until: Math.max(u.validUntil, had?.until ?? 0) } }
-    })
+    this.onEthereum(ctx.accountKey, ({ userOps, ...was }) => ({ ...was, userOps: [...(userOps ?? []).filter((o) => BigInt(o.nonce) > u.op.nonce || o.until > u.validUntil), { hash, nonce: u.op.nonce.toString(), until: u.validUntil }] }))
     // The hash is on disk before the bundler sees the userOp: whatever happens next, status() can ask for it.
     this.journal.routes[ctx.accountKey] = route
     this.write(ctx.accountKey, route)
