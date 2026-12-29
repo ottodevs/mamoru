@@ -287,7 +287,12 @@ const ownReceipt = async (client: PublicClient, hash: Hex): Promise<TransactionR
   return r
 }
 /** All of a receipt that decides anything here, the same whoever gives it. */
-const receiptKey = (r: TransactionReceipt): string => JSON.stringify([r.transactionHash, r.blockHash, r.status, r.logs.map((l) => [l.address, l.topics, l.data])]).toLowerCase()
+const receiptKey = (r: TransactionReceipt): string => JSON.stringify([r.transactionHash, r.blockHash, r.blockNumber.toString(), r.status, r.logs.map((l) => [l.address, l.topics, l.data])]).toLowerCase()
+/** Why the block a receipt names is not the node's own at that number, or null. The number is not in the hash of the block a receipt gives, and what is kept is asked again by it. */
+const headerProblem = async (client: PublicClient, r: TransactionReceipt): Promise<string | null> => {
+  const { hash } = await client.getBlock({ blockNumber: r.blockNumber })
+  return hash?.toLowerCase() === r.blockHash.toLowerCase() ? null : `its receipt says block ${r.blockNumber}, ${r.blockHash}, and that block is ${hash}`
+}
 /** Whether the node knows a transaction that has no receipt there. A read that failed throws. */
 const knows = async (client: PublicClient, hash: Hex): Promise<boolean> => {
   try {
@@ -648,7 +653,13 @@ export class GuardianRecoveryRelay {
       },
       again && { nonce: again.nonce, beside: again.txs as Hex[] },
     )
-    return this.minedAt(rec, sent.hash, sent.receipt)
+    return this.mined(rec, sent.hash, sent.receipt)
+  }
+
+  /** `minedAt` of a receipt of this operator's own node, once that node has the block the receipt names at its number. */
+  private async mined(rec: RecoveryRecord, hash: Hex, receipt: TransactionReceipt): Promise<RecoveryStep> {
+    const why = await headerProblem(this.deps.client, receipt).catch(firstLine)
+    return why === null ? this.minedAt(rec, hash, receipt) : { kind: 'unread', why: `our finalize ${hash} is mined and its block is not read yet: ${why}` }
   }
 
   /**
@@ -689,7 +700,7 @@ export class GuardianRecoveryRelay {
     const tells = (r: TransactionReceipt) => r.blockNumber >= BigInt(rec.finalBlock ?? 0)
     for (const hash of txs) {
       const receipt = await ownReceipt(this.deps.client, hash)
-      if (receipt && tells(receipt)) return this.minedAt(rec, hash, receipt)
+      if (receipt && tells(receipt)) return this.mined(rec, hash, receipt)
     }
     if (spent) {
       const { kind } = await this.keptBlock(spent)
@@ -735,7 +746,11 @@ export class GuardianRecoveryRelay {
       let known = false
       for (const hash of txs) {
         const receipt = await ownReceipt(client, hash)
-        if (receipt) return { receipt, known: true }
+        if (receipt) {
+          const why = await headerProblem(client, receipt)
+          if (why) throw new Error(why)
+          return { receipt, known: true }
+        }
         known ||= final === undefined && (await knows(client, hash))
       }
       return { receipt: null, known }

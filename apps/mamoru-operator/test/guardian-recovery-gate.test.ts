@@ -1477,11 +1477,13 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
   test('two independent witnesses with one receipt settle a finalize whose receipt this operator never gets, after a restart too; less than that does not', async () => {
     const [one, two, three]: Witness[] = [{ operator: 'one', knows: 'receipt' }, { operator: 'two', knows: 'receipt' }, { operator: 'three' }]
     const other = { ...two!, receipt: { blockHash: hashOf(LATEST, 0xcn) } }
+    // All but the number of its block, which its own header bears out: one answer or the other is wrong.
+    const wrongNumber = { ...two!, hash: hashOf(LATEST), receipt: { blockNumber: LATEST - 1n } }
     // Its nonce is spent and final; or its head is behind; or it has said for minutes that it waits.
     const seen: WorldOptions[] = [{ finalize: 'gone', count: NONCE + 1, final: LATEST }, { finalize: 'gone', final: LATEST }, { finalize: 'pending', final: LATEST }]
     for (const [i, o] of seen.entries()) {
-      for (const [witnesses, settles] of [[[one, two, three], true], [[one, one, three], false], [[one, three, { ...three, operator: 'four' }], false], [[one, other, three], false], [[one, { ...two, receipt: { transactionHash: FINALIZES[1] } }], false], [[one, two].map((w) => ({ ...w!, receipt: { transactionHash: FINALIZES[1] } })), false], [[one, { ...two, receipt: { status: 'reverted', logs: [] } }], false]] as [Witness[], boolean][]) {
-        const which = [i, JSON.stringify(witnesses)]
+      for (const [witnesses, settles] of [[[one, two, three], true], [[one, one, three], false], [[one, three, { ...three, operator: 'four' }], false], [[one, other, three], false], [[one, { ...two, receipt: { transactionHash: FINALIZES[1] } }], false], [[one, wrongNumber, three], false], [[one, two].map((w) => ({ ...w!, receipt: { blockNumber: LATEST + 1n } })), false], [[one, two].map((w) => ({ ...w!, receipt: { transactionHash: FINALIZES[1] } })), false], [[one, { ...two, receipt: { status: 'reverted', logs: [] } }], false]] as [Witness[], boolean][]) {
+        const which = [i, JSON.stringify(witnesses, (_, v: unknown) => (typeof v === 'bigint' ? `${v}n` : v))]
         const w = finalizes({ ...o, chainOwners: [added, K3], request: none, moduleNonce: 1n, witnesses })
         w.acc.guardianRecovery!.finalize = { txs: [FINALIZE], from: RELAYER, nonce: NONCE, at: ago(6) }
         await alerts(() => w.op.tickGuardianRecoveries())
@@ -1507,6 +1509,22 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
       for (let n = 0; n < 2; n++) await old.op.tickGuardianRecoveries()
     })
     expect([old.acc.guardianRecovery?.state, old.acc.guardianRecovery?.finalize, old.told]).toEqual(['taken', undefined, []])
+  })
+
+  test('a receipt that names a number which is not its block\'s: nothing is kept of it, and no other is sent, until the two agree', async () => {
+    const w = finalizes()
+    const { lands } = w.o
+    w.o.lands = () => (lands!(), { blockNumber: LATEST + 1n })
+    for (let i = 0; i < 3; i++) {
+      expect((await errors(() => w.op.tickGuardianRecoveries())).join()).toContain(i ? 'its block is not read yet: its receipt says block 101' : '')
+      expect([w.acc.guardianRecovery?.state, w.acc.guardianRecovery?.seen, w.acc.guardianRecovery?.finalize?.txs, w.sent.length]).toEqual(['waiting', undefined, [FINALIZE], 1])
+    }
+    w.o.headers = 'down'
+    await errors(() => w.op.tickGuardianRecoveries())
+    expect(w.acc.guardianRecovery?.state).toBe('waiting')
+    Object.assign(w.o, { headers: undefined, hashes: { 101: hashOf(LATEST) } })
+    await errors(() => w.op.tickGuardianRecoveries())
+    expect([w.acc.guardianRecovery?.state, w.acc.guardianRecovery?.seen, w.sent.length]).toEqual(['done', expect.objectContaining({ kind: 'done', block: 101, hash: hashOf(LATEST) }), 1])
   })
 
   test('a finalize signed by another key of the relayer: its nonce is that key\'s, none is sent beside it, and anyone can finalize', async () => {

@@ -234,6 +234,8 @@ export const RELAYER_READ_TIMEOUT_MS = 15_000
 export const SENDING_STALE_MS = 10 * 60_000
 /** An 'unconfirmed' move not executed after this stops blocking a new one (same Safe nonce: at most one runs). */
 export const UNCONFIRMED_GIVEUP_MS = 15 * 60_000
+/** otto/mamoru#613: a try to spend a nonce the network lost that failed is followed by another only after this long. */
+export const LOST_NONCE_RETRY_MS = 60 * 60_000
 /** A prepared move is signable this long. */
 export const PREPARE_TTL_MS = 120_000
 export const QUOTE_TIMEOUT_MS = 8_000
@@ -856,16 +858,27 @@ export class BridgeOut {
 
   /**
    * One relayer send, charged to the day. The bound is written to disk before the send, so a restart while waiting for
-   * the receipt keeps it charged; a receipt then replaces it with what the transaction really cost.
+   * the receipt keeps it charged; a receipt then replaces it with what the transaction really cost. One that failed before it was
+   * signed cost nothing and can cost nothing any more, so its bound is given back: every move from Ethereum shares the day.
    */
-  private async charged(accountKey: string | null, tx: { to: Address; data: Hex; gas: bigint }, onSent: (hash: Hex) => void, onSigned?: (hash: Hex) => void): Promise<{ hash: Hex; receipt: TransactionReceipt }> {
+  private async charged(accountKey: string | null, tx: { to: Address; data: Hex; gas: bigint }, onSent?: (hash: Hex) => void, onSigned?: (hash: Hex, nonce: number) => void): Promise<{ hash: Hex; receipt: TransactionReceipt }> {
     const bound = await this.affordable(tx.gas)
+    const day = this.day()
     this.spend(bound)
-    const r = await this.relayer.send(tx, onSent, undefined, (h, nonce) => {
-      const from = this.relayer.address
-      if (accountKey) this.onEthereum(accountKey, ({ sent, ...was }) => ({ ...was, sent: { ...sent, [from]: Math.max(nonce, sent?.[from] ?? nonce) } }))
-      onSigned?.(h)
-    })
+    let signed = false
+    let r: { hash: Hex; receipt: TransactionReceipt }
+    try {
+      r = await this.relayer.send(tx, onSent, undefined, (h, nonce) => {
+        const from = this.relayer.address
+        if (accountKey) this.onEthereum(accountKey, ({ sent, ...was }) => ({ ...was, sent: { ...sent, [from]: Math.max(nonce, sent?.[from] ?? nonce) } }))
+        onSigned?.(h, nonce)
+        // What throws above stops the send: signed, and never out.
+        signed = true
+      })
+    } catch (e) {
+      if (!signed && this.day() === day) this.spend(-bound)
+      throw e
+    }
     const cost = r.receipt.gasUsed * r.receipt.effectiveGasPrice
     if (cost < bound) this.spend(cost - bound)
     return r
@@ -1792,13 +1805,18 @@ export class BridgeOut {
    * otto/mamoru#613: a transaction the relayer signed for the account and that the network lost keeps its nonce open until the
    * relayer sends something else, and on Ethereum that can be never. So the relayer sends itself nothing, as any other send of
    * its own: with the nonce a node gives it, and one at a time, until the lost one is passed. Nothing where a node has one
-   * waiting at that nonce or after it. What an earlier key of the relayer signed is for a person with that key.
+   * waiting at that nonce or after it. What an earlier key of the relayer signed is for a person with that key. Asked on every pass,
+   * and one that failed is tried again only after LOST_NONCE_RETRY_MS: signed and without a receipt, each keeps its bound of the day.
    */
+  private readonly lostTried = new Map<string, number>()
   private spendLost(accountKey: string): Promise<void> {
     return this.exclusive(async () => {
       const nonce = this.journal.onEthereum?.[accountKey]?.sent?.[this.relayer.address]
-      if (nonce === undefined || (await this.l1.getTransactionCount({ address: this.relayer.address, blockTag: 'pending' })) > nonce) return
-      const { hash } = await this.charged(null, { to: this.relayer.address, data: '0x', gas: 21_000n }, () => {})
+      if (nonce === undefined || this.now() - (this.lostTried.get(accountKey) ?? -Infinity) < LOST_NONCE_RETRY_MS) return
+      if ((await this.l1.getTransactionCount({ address: this.relayer.address, blockTag: 'pending' })) > nonce) return
+      this.lostTried.set(accountKey, this.now())
+      const { hash } = await this.charged(null, { to: this.relayer.address, data: '0x', gas: 21_000n })
+      this.lostTried.delete(accountKey)
       console.log(`[bridge-out] ${accountKey.slice(0, 8)}: nonce ${nonce} of the relayer was signed for it and lost, so the relayer sent itself nothing (${hash})`)
     })
   }
@@ -1809,22 +1827,7 @@ export class BridgeOut {
     const est = await this.l1.estimateGas({ account: this.relayer.address, to: tx.to, data: tx.data })
     const gas = (est * 13n) / 10n
     if (gas > OWNER_ADD_GAS) throw new Error(`owner add would take ${est} gas`)
-    const bound = await this.affordable(gas)
-    this.spend(bound)
-    let signed = false
-    let r: { hash: Hex; receipt: TransactionReceipt }
-    try {
-      r = await this.relayer.send({ ...tx, gas }, undefined, undefined, (h, n) => {
-        onSigned(h, n)
-        signed = true
-      })
-    } catch (e) {
-      if (!signed) this.spend(-bound)
-      throw e
-    }
-    const cost = r.receipt.gasUsed * r.receipt.effectiveGasPrice
-    if (cost < bound) this.spend(cost - bound)
-    return r
+    return this.charged(null, { ...tx, gas }, undefined, onSigned)
   }
 
   /** otto/mamoru#507: the account has a sibling row on Ethereum in any state (set up, on its way, failed after a deploy), or a sibling approval waiting to be signed. */
