@@ -37,7 +37,8 @@ describe('smokeTest', () => {
     const uses: string[] = []
     for await (const f of new Bun.Glob('**/*.{ts,tsx}').scan(new URL('../../../apps/mamoru-app/src', import.meta.url).pathname)) {
       const text = await Bun.file(new URL(`../../../apps/mamoru-app/src/${f}`, import.meta.url)).text()
-      for (const _ of text.matchAll(new RegExp(`className="${mark}"|'${mark}'`, 'g'))) uses.push(f)
+      // The test id beside the class counts once with it.
+      for (const _ of text.replaceAll(` data-testid="${mark}"`, '').matchAll(new RegExp(`\\b${mark}\\b`, 'g'))) uses.push(f)
     }
     expect(uses).toEqual(['web/routes/root.tsx'])
   })
