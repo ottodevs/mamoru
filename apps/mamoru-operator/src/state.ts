@@ -21,7 +21,7 @@ import type { OneAuthState } from './one-auth.ts'
 import type { RemoteGuardianSignature } from './remote-guardian.ts'
 import type { ReleaseState } from './release.ts'
 import type { Counters, HoldBook, HoldOut } from './hold-book.ts'
-import type { StopBook } from './stop-book.ts'
+import type { StopAccount } from './stop-book.ts'
 import type { SavingsCuts, SavingsOut } from './savings.ts'
 import type { Stranded } from './stranded.ts'
 import type { AnnounceRecord } from './readiness.ts'
@@ -232,8 +232,8 @@ export type AccountState = RecoverySlot & {
   savingsCuts?: SavingsCuts
   /** otto/mamoru#618 (spec 020): what is left to buy of the token its policy holds (hold-book.ts). Absent: never on such a policy. */
   holdBook?: HoldBook
-  /** otto/mamoru#553 (spec 021): the account's high while its automatic stop is on (stop-book.ts). Absent: it has none. */
-  stopBook?: StopBook
+  /** otto/mamoru#553 (spec 021): what the account's automatic stop keeps while it is on (stop-book.ts). Absent: it has none. */
+  stop?: StopAccount
   /** Spec 006: the cap (base units) the account's current grants were sized for, from its last confirmed activation or renewal. Absent: LIVE_CAP_USDC. */
   signedCapUsdc?: string
   /**
