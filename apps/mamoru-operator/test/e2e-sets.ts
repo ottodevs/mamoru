@@ -10,12 +10,8 @@ export const SMOKE = ['armed', 'bridge-out', 'eth-convert', 'fork', 'guard-histo
 export const POLICY = ['v4'] as const
 
 /** Failing on main for a reason outside the pull request; each one has its ticket and leaves this list when the nightly
- * shows it green three nights running. They still run in the full suite. */
-export const QUARANTINE: Record<string, string> = {
-  'rpc-count': 'otto/mamoru#399 (fixed 28 Dec: reads a public node without the 200-block limit on eth_getLogs)',
-  'two-chain': 'otto/mamoru#374, #399 (fixed 28 Dec: it needs ~1000 s on a cold fork, the limit was 900)',
-  v5: 'otto/mamoru#424 (fixed 28 Dec: slow on a cold fork, not a deadlock; the limit was 900 s)',
-}
+ * shows it green three nights running. They still run in the full suite. Empty since 29 Dec (otto/mamoru#399). */
+export const QUARANTINE: Record<string, string> = {}
 
 /** Per-script timeout in seconds where the default (E2E_TIMEOUT_S, 900) is known to be short. overcap: its two
  * activation prepares (armed, then Start after the withdraw) each run four eth_simulateV1 of the live v2 policy on a

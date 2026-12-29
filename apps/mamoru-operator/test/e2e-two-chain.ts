@@ -51,6 +51,7 @@ import { MESSAGE_TRANSMITTER_V2 } from '../src/cctp.ts'
 import { signedCall, warmPrepare } from './e2e-client.ts'
 import { DEFAULT_SPONSOR, SPONSOR_BOUNDS, type SponsorPolicy } from '../src/sponsorship.ts'
 import { clearProductionEnv, e2eUpstream } from './e2e-env.ts'
+import { catchUpClock, settledForkArgs } from './fork-funding.ts'
 import { simulateCalls } from '@mamoru/rpc'
 
 const REPO = join(import.meta.dir, '../../..')
@@ -94,7 +95,7 @@ async function startFork(envVar: string, chainId: number, name: string): Promise
   const probe = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
   const p = probe.port as number
   probe.stop(true)
-  const argv = ['--fork-url', proxy.url, '--no-rate-limit', '--timeout', '120000', '--fork-retry-backoff', '2000', '--retries', '10', '--chain-id', String(chainId), '--host', '127.0.0.1', '--port', String(p), '--slots-in-an-epoch', '1', '--block-time', '1', '--no-request-size-limit']
+  const argv = ['--fork-url', proxy.url, ...(await settledForkArgs(proxy.url, '')), '--no-rate-limit', '--timeout', '120000', '--fork-retry-backoff', '2000', '--retries', '10', '--chain-id', String(chainId), '--host', '127.0.0.1', '--port', String(p), '--slots-in-an-epoch', '1', '--block-time', '1', '--no-request-size-limit']
   assertNoKeyInArgv(argv, [envVar])
   const anvil = Bun.spawn([anvilBin, ...argv], { stdout: Bun.file(join(dir, `anvil-${name}.log`)), stderr: Bun.file(join(dir, `anvil-${name}.log`)), env: sanitizedEnv() })
   const url = `http://127.0.0.1:${p}/`
@@ -129,6 +130,7 @@ try {
   const baseStart = await base.client.getBlockNumber()
   const monadStart = await monad.client.getBlockNumber()
   log(`Base fork at ${baseStart} (gas price ${await base.client.getGasPrice()}), Monad fork at ${monadStart} (gas price ${await monad.client.getGasPrice()})`)
+  await Promise.all([catchUpClock(base), catchUpClock(monad)])
 
   // --- 2a. V3 and its pause gate on the Base fork, as the coordinator deploys them -----------------------------------
   async function forge(script: string, env: Record<string, string>): Promise<string> {

@@ -1,6 +1,6 @@
 // USDC funding on an anvil fork by storage write, so no e2e depends on a whale that Circle may blacklist
 // (Binance 0x28C6c062 is, on mainnet since Oct 2026; e2e audit 4 Nov).
-import { encodeAbiParameters, keccak256, pad, toHex, type Address } from 'viem'
+import { encodeAbiParameters, keccak256, pad, toHex, type Address, type Hex } from 'viem'
 import { erc20Abi } from '@mamoru/registry'
 import type { Lab } from '../../../packages/scenarios/fixtures/lab.ts'
 
@@ -52,6 +52,42 @@ export async function advanceFinality(lab: Lab, blocks = 70): Promise<void> {
   await lab.rpc('anvil_mine', [`0x${blocks.toString(16)}`])
   const fin = (await lab.client.getBlock({ blockTag: 'finalized' })).number as bigint
   if (fin < sent) throw new Error(`finalized ${fin} did not pass block ${sent} after mining ${blocks}`)
+}
+
+/** How far back a settled fork starts: past the policy's TWAP window (1800 s), with room for a slow read of the head. */
+export const SETTLED_BACK_SECONDS = 2_100
+
+/**
+ * Anvil's arguments for a fork of `url` where every pool's price has been still for its whole TWAP window once
+ * `catchUpClock` has run: a block SETTLED_BACK_SECONDS old. A fork of the head keeps the price of that second against the
+ * average of the half hour before it, for ever: no trade comes to close the gap. On a night the market moved over 30 bps
+ * the engine then refuses its swap (EHG_SWAP_IMPACT_OVER_LIMIT, EHG_PRICE_DIVERGENCE), as it should, and never opens
+ * (otto/mamoru#399: ten nights of e2e-depth, five of e2e-monad-writes). By time, not by a count of blocks: a chain's
+ * block time changes. `named` (E2E_FORK_BLOCK, a Base block; '' on another chain) is taken as it is. The upstream has to serve state that old; the public ones do.
+ */
+export async function settledForkArgs(url: string, named = process.env.E2E_FORK_BLOCK, seconds = SETTLED_BACK_SECONDS): Promise<string[]> {
+  if (named?.trim()) return ['--fork-block-number', named.trim()]
+  const block = async (tag: string): Promise<{ number: number; timestamp: number }> => {
+    let last: unknown
+    for (let i = 0; i < 5; i++) {
+      if (i) await Bun.sleep(i * 1_000)
+      try {
+        const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_getBlockByNumber', params: [tag, false] }), signal: AbortSignal.timeout(30_000) })
+        const { result, error } = (await res.json()) as { result?: { number: Hex; timestamp: Hex } | null; error?: { message?: string } }
+        if (result) return { number: Number(result.number), timestamp: Number(result.timestamp) }
+        last = error?.message ?? `HTTP ${res.status}, no block`
+      } catch (e) {
+        last = e instanceof Error ? e.message : e
+      }
+    }
+    throw new Error(`the fork's upstream did not answer eth_getBlockByNumber(${tag}): ${last}`)
+  }
+  const head = await block('latest')
+  for (let back = 100; back < head.number; back *= 2) {
+    const b = await block(toHex(head.number - back))
+    if (head.timestamp - b.timestamp >= seconds) return ['--fork-block-number', String(b.number)]
+  }
+  throw new Error(`no block ${seconds} s before block ${head.number}`)
 }
 
 /** A fork pinned at an older block starts with that block's clock, while the operator decides deadlines against the later

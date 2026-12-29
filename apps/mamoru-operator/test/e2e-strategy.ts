@@ -29,7 +29,7 @@ import { readSafe } from '../src/chain.ts'
 import { type EngineSettingsSource, LOCAL_OVERRIDE_FILE, type SettingsVersion } from '../src/engine-settings.ts'
 import { signedCall, warmPrepare } from './e2e-client.ts'
 import { e2eBaseEnv } from './e2e-env.ts'
-import { forkUpstreamArgs, fundUsdc } from './fork-funding.ts'
+import { catchUpClock, forkUpstreamArgs, fundUsdc, settledForkArgs } from './fork-funding.ts'
 
 e2eBaseEnv({ livePolicy: true })
 const DEPOSIT = 60_000_000n
@@ -51,7 +51,7 @@ const proxy = startForkProxy('RPC_URL')
 const portProbe = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
 const port = portProbe.port as number
 portProbe.stop(true)
-const argv = ['--fork-url', proxy.url, ...forkUpstreamArgs(), '--chain-id', '8453', '--host', '127.0.0.1', '--port', String(port), '--slots-in-an-epoch', '1', '--block-time', '1', '--no-request-size-limit']
+const argv = ['--fork-url', proxy.url, ...(await settledForkArgs(proxy.url)), ...forkUpstreamArgs(), '--chain-id', '8453', '--host', '127.0.0.1', '--port', String(port), '--slots-in-an-epoch', '1', '--block-time', '1', '--no-request-size-limit']
 assertNoKeyInArgv(argv, ['RPC_URL', 'BASE_RPC_URL'])
 const dir = mkdtempSync(join(tmpdir(), 'mamoru-operator-e2e-strategy-'))
 const anvil = Bun.spawn([Bun.which('anvil') ?? join(homedir(), '.foundry/bin/anvil'), ...argv], { stdout: Bun.file(join(dir, 'anvil.log')), stderr: Bun.file(join(dir, 'anvil.log')), env: sanitizedEnv() })
@@ -96,6 +96,7 @@ const cleanup = async () => {
 
 try {
   log(`fork of Base at block ${await lab.client.getBlockNumber()}, chain ${await lab.client.getChainId()}`)
+  await catchUpClock(lab)
   const passkey = new SoftwarePasskey(PASSKEY_SCALARS.a1)
   const owners = [address('SafeWebAuthnSharedSigner', baseRegistry)]
   const saltNonce = BigInt(Date.now())
