@@ -442,10 +442,16 @@ describe('engine ops from weeks ago whose outcome nobody read (otto/mamoru#624)'
     expect((await w.stop()).revokeOnly).toBeUndefined()
     expect(await w.moved()).toBeNull()
   })
-  test('an account nobody reviews: preparing either one asks the chain first', async () => {
+  test('an account nobody reviews: preparing either one asks the chain, refuses on a first look, and goes once a second one agrees', async () => {
     for (const what of ['withdraw', 'stop'] as const) {
       const w = purse()
       const sent = w.dead()
+      const said = alerts()
+      if (what === 'withdraw') await expect(asked(w).withdraw()).rejects.toMatchObject({ code: 'OWNER_OP_SETTLING', status: 409 })
+      else expect(await asked(w).stop()).toBeDefined()
+      said.stop()
+      expect(sent).toMatchObject({ state: 'submitted', stranded: { seen: {} } })
+      w.later()
       await asked(w)[what]()
       expect(sent.state).toBe('failed')
     }
@@ -453,9 +459,9 @@ describe('engine ops from weeks ago whose outcome nobody read (otto/mamoru#624)'
   test('one that nothing proves refuses the withdrawal, and leaves the Stop its revocation only', async () => {
     const w = purse()
     const sent = w.dead()
-    w.receipt('0xa127', 51, 127n)
+    w.receipt('0xa51', 51, 126n)
     const said = alerts()
-    await expect(asked(w).withdraw()).rejects.toMatchObject({ code: 'OWNER_OP_SETTLING', status: 409 })
+    for (let i = 0; i < 2; i++, w.later()) await expect(asked(w).withdraw()).rejects.toMatchObject({ code: 'OWNER_OP_SETTLING', status: 409 })
     expect((await w.stop()).revokeOnly).toBe(true)
     said.stop()
     expect(sent.state).toBe('submitted')
@@ -472,7 +478,8 @@ describe('engine ops from weeks ago whose outcome nobody read (otto/mamoru#624)'
     const said = alerts()
     await expect(withdraw()).rejects.toMatchObject({ code: 'OWNER_OP_SETTLING' })
     said.stop()
-    expect(sent.state).toBe('submitted')
+    expect(sent.stranded).toBeUndefined()
+    c.getLogs = read
     answer()
     await w.settle()
     await withdraw()

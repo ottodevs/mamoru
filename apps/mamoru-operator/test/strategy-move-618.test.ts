@@ -146,3 +146,61 @@ describe('sending it', () => {
     await expect(w.op.submitStrategyMove(CTX, { prepareId: 'r' })).rejects.toMatchObject({ code: 'PREPARE_UNKNOWN' })
   })
 })
+
+// Such an op holds the whole account once it runs a policy with `hold`, its withdrawals too, and no age frees it (otto/mamoru#624, #625).
+describe('no approval of a policy that holds a token while an engine op has no outcome', () => {
+  const HELD = { status: 409, code: 'OWNER_OP_SETTLING' }
+  const lost = (minutes: number, x: object = {}) => ({ opId: 'eng-1-1-op-1-enter_mint', kind: 'enter', state: 'submitted', updatedAt: new Date(Date.now() - minutes * 60_000).toISOString(), ...x }) as never
+  type Private = { hold(a: unknown, l: unknown, kind: string, calls: unknown[], summary: string[], extra: object): Promise<OwnerTxToSign>; executeOwner(a: unknown, l: unknown, p: object, s: string, op: object): Promise<void> }
+  const grants = (policyId: string) => [{ name: 'one', permissionId: G(5), grant: { policyId } }]
+
+  test('the change to `70 / 30`: refused when it is prepared, and when it is sent if the op came in between', async () => {
+    const w = candidate()
+    const { prepareId } = await w.prepare()
+    w.acc.ops.push(lost(11))
+    await expect(w.prepare()).rejects.toMatchObject(HELD)
+    await expect(w.op.submitStrategyMove(CTX, { prepareId })).rejects.toMatchObject(HELD)
+    // Settled, the same approval goes on: what is missing is the signature.
+    Object.assign(w.acc.ops[0]!, { state: 'failed' })
+    w.o.assertApprover = async () => ({ signer: { kind: 'shared', webauthn: { x: 1n, y: 1n } } })
+    await expect(w.op.submitStrategyMove(CTX, { prepareId })).rejects.toMatchObject({ code: 'BAD_SIGNATURE' })
+  })
+  test('a Start, a renewal and a migration onto one too, at both ends; onto any other policy, never', async () => {
+    for (const kind of ['activate', 'renew', 'migrate-v4']) {
+      for (const policyId of [V9, V8]) {
+        const w = candidate(policyId)
+        w.acc.ops.push(lost(60))
+        const op = w.op as unknown as Private
+        const live = { safe: SAFE, chainId: 8453 }
+        const prepared = op.hold(w.acc, live, kind, [], [], { grants: grants(policyId) }).then(() => 'prepared', (e: { code?: string }) => e.code)
+        if (policyId === V9) expect(await prepared).toBe('OWNER_OP_SETTLING')
+        else expect(await prepared).not.toBe('OWNER_OP_SETTLING')
+        // As one that waited armed is sent: nothing between its signature and this.
+        const stored = { opId: 'own-1-x', state: 'proposed', updatedAt: '' } as { opId: string; state: string; code?: string }
+        w.acc.ops.push(stored as never)
+        Object.assign(w.o, { reserveExpiredOwner: async () => false, approverForSend: async () => ({}), settleRenewals: async () => {}, renewRefusal: () => ({ code: 'NEXT_CHECK' }), enforceGrants: async () => false, chargeSponsor: () => ({ code: 'NEXT_CHECK' }) })
+        await op.executeOwner(w.acc, live, { kind, accountKey: KEY, grants: grants(policyId), sponsorKind: 'renew', tx: { nonce: 10n } }, '0x', stored)
+        expect(stored.state).toBe('failed')
+        if (policyId === V9) expect(stored.code).toBe('OWNER_OP_SETTLING')
+        else expect(['NEXT_CHECK', 'GRANT_CHECK_UNAVAILABLE']).toContain(stored.code!)
+      }
+    }
+  })
+  test('a younger one is refused as the operation it is, so there is no age at which it goes through', async () => {
+    const w = candidate()
+    w.acc.ops.push(lost(9))
+    await expect(w.prepare()).rejects.toMatchObject({ status: 409, code: 'ENGINE_BUSY' })
+  })
+  test('one settled, one never signed or one of the owner does not hold it back', async () => {
+    for (const op of [lost(60, { state: 'confirmed', block: 5 }), lost(60, { state: 'proposed' }), lost(60, { opId: 'own-1-transfer' })]) {
+      const w = candidate()
+      w.acc.ops.push(op)
+      expect((await w.prepare()).policyId).toBe(V9)
+    }
+  })
+  test('every owner approval is prepared by the one function that refuses it', async () => {
+    const source = await Bun.file(new URL('../src/operator.ts', import.meta.url)).text()
+    // Whatever is kept to be signed is kept there.
+    expect(source.match(/this\.prepared\.set\(/g)).toHaveLength(1)
+  })
+})

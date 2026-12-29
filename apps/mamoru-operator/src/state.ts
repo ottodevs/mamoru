@@ -19,6 +19,7 @@ import type { RemoteGuardianSignature } from './remote-guardian.ts'
 import type { ReleaseState } from './release.ts'
 import type { Counters, HoldBook, HoldOut } from './hold-book.ts'
 import type { SavingsCuts, SavingsOut } from './savings.ts'
+import type { Stranded } from './stranded.ts'
 import type { AnnounceRecord } from './readiness.ts'
 
 /** An op as GET /ops serves it, plus what the operator keeps: repeat count of an identical failure, and for a confirmed engine op the session and calls it used (ledger replay on restart). */
@@ -86,6 +87,8 @@ export type StoredOp = OpView & {
    * Not terminal: the row keeps its state and is asked again until evidence settles it. Sets no restart floor.
    */
   outcome?: 'unknown'
+  /** otto/mamoru#624: how far the search for that row's outcome went, and what a first pass said of it (stranded.ts). */
+  stranded?: Stranded
   /** otto/mamoru#129: an op's gas and collected fees, read once from its receipt (yield-receipts.ts). */
   facts?: OpFacts
   /**
