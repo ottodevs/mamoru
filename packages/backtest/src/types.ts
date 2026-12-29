@@ -56,6 +56,11 @@ export type SimConfig = {
   /** Later deposits of the savings asset: `at` is a sample index, the amount lands before that sample's review. */
   topUps?: { at: number; amount: bigint }[]
   /**
+   * otto/mamoru#553: at sample `at`, before its review, the owner takes `shareBps` of everything, each balance and
+   * position alike. `returnBps` counts what was taken as kept. Absent: none, and the result hash is the one of before.
+   */
+  withdrawals?: { at: number; shareBps: number }[]
+  /**
    * Lab (otto/mamoru#178): the harvest arm. `live` only measures what `decide` does; `savings` (A·k) and `compound` (B)
    * turn the engine's own harvest off and harvest by their rule (`harvest.ts`). Absent: nothing is measured and the
    * result hash is the one of before. Present, the arm and its report are part of the hash.

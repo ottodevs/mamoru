@@ -1,6 +1,6 @@
 import { keccak256, stringToHex } from 'viem'
 import type { Hex } from '@mamoru/domain'
-import { amountsOf, canonicalJson, decide, depegExitOf, depeggedPool, pegDeviationBps, pegStep, PEG_CLEAR, stageStep, type Observation, type Proposal } from '@mamoru/decide'
+import { amountsOf, canonicalJson, decide, depegExitOf, depeggedPool, pegDeviationBps, pegStep, PEG_CLEAR, stageStep, stopHighAt, stopStep, stopValueOf, upTicksOf, type Observation, type Proposal, type StopState } from '@mamoru/decide'
 import { computeCaps, grantKey, policyHash, usageLimitFor, type Caps, type GrantTemplate, type PolicyVersion, type Price } from '@mamoru/policy'
 import { baseRegistry, entry, type RegistryEntry, type RegistryName } from '@mamoru/registry'
 import { sqrtRatioAtTick, token0InToken1, token1InToken0 } from '@mamoru/uniswap-v3/quote'
@@ -252,6 +252,13 @@ export function runBacktest(ds: Dataset, policy: PolicyVersion, config: SimConfi
   }
   const topUps = [...(config.topUps ?? [])].sort((a, b) => a.at - b.at)
   let nextTopUp = 0
+  // otto/mamoru#553: withdrawals, and the automatic stop's high with what moved the account since it was last read.
+  const outs = [...(config.withdrawals ?? [])].sort((a, b) => a.at - b.at)
+  let nextOut = 0
+  let withdrawn = 0n
+  let stopState: StopState | null = null
+  let stopFlow = 0n
+  if (policy.stop && config.harvest && config.harvest.kind !== 'live') throw new Error('a harvest arm keeps its savings outside the account: the stop would read them as a fall')
   let gaps = 0
   // Lab (otto/mamoru#178): the harvest arm, when one is set. Absent, the run is the one of before, hash included.
   const lab: HarvestLedger | null = config.harvest ? newLedger(config.harvest) : null
@@ -309,8 +316,19 @@ export function runBacktest(ds: Dataset, policy: PolicyVersion, config: SimConfi
       const t = topUps[nextTopUp]!
       w.balances[savings] = (w.balances[savings] ?? 0n) + t.amount
       deposited += t.amount
+      stopFlow += t.amount
       // The benchmark receives the same money at the same time, in the same mix.
       for (const [token, amount] of Object.entries(hodlBasket(ds, s, policy, t.amount))) hodl[token] = (hodl[token] ?? 0n) + amount
+    }
+    for (; nextOut < outs.length && outs[nextOut]!.at <= i; nextOut++) {
+      const left = (x: bigint) => (x * BigInt(10_000 - outs[nextOut]!.shareBps)) / 10_000n
+      const before = accountValue(ds, s, w, price).total
+      for (const token of Object.keys(w.balances)) w.balances[token] = left(w.balances[token]!)
+      for (const p of w.positions) Object.assign(p, { liquidity: left(p.liquidity), owed0: left(p.owed0), owed1: left(p.owed1) })
+      for (const token of Object.keys(hodl)) hodl[token] = left(hodl[token]!)
+      const out = before - accountValue(ds, s, w, price).total
+      withdrawn += out
+      stopFlow -= out
     }
     // Lab (#101): how long each position has been out of range, and the account's peak, as the engine would track them.
     if (policy.range.lazy) for (const p of w.positions) {
@@ -343,6 +361,15 @@ export function runBacktest(ds: Dataset, policy: PolicyVersion, config: SimConfi
     }
     // Lab (#178): a harvest arm's own harvest takes the review's one operation; `decide` then waits for the next.
     const obs = series.time.length % every === 0 ? observe(ds, i, w, policy, gas.priorityFeeWei) : null
+    if (obs && policy.stop) {
+      // The operator's own steps (`stopForReview`): the same value, the same high, the same share in `decide`.
+      const value = stopValueOf(obs, policy)
+      if (value !== null) {
+        stopState = stopStep(stopState, { now: s.time, value, flow: stopFlow, ups: upTicksOf(obs, policy) }, policy.stop)
+        stopFlow = 0n
+        obs.guard = { pools: {}, ...obs.guard, peakValue: stopHighAt(stopState, s.time, value, policy.stop) }
+      }
+    }
     if (obs && lab) driftStep(lab, obs, policy)
     // Under a Lab arm the engine's own harvest is off: a position it would harvest is shown to it without its fees, so
     // the review goes on to what it would propose next. Re-ranges and reduces still collect, as they do on chain.
@@ -491,7 +518,7 @@ export function runBacktest(ds: Dataset, policy: PolicyVersion, config: SimConfi
     days: (last.time - first.time) / 86_400,
     start: deposited,
     end,
-    net: end - deposited,
+    net: end + withdrawn - deposited,
     hodl: hodlEnd,
     vsHodl: end - hodlEnd,
     fees,
@@ -501,12 +528,12 @@ export function runBacktest(ds: Dataset, policy: PolicyVersion, config: SimConfi
     refused,
     timeInRangeBps: rangeSamples === 0 ? 0 : Math.round(rangeSum / rangeSamples),
     ...drawdowns(series.time, series.value),
-    returnBps: bps(end - deposited, deposited),
+    returnBps: bps(end + withdrawn - deposited, deposited),
   }
   const sessions = sessionUses(policy, tally, capUsdc)
   const harvest = lab ? harvestReport(lab, w, ds, last, price, minValue!) : undefined
   const pHash = policyHash(policy)
-  const facts = { simVersion: SIM_VERSION, datasetId: ds.id, policyHash: pHash, from, to, every, gaps, enforce, renewal, refused, deposit: config.deposit, topUps, gas, end, hodlEnd, fees, gasSpent, ops: ops.map(({ trail: _t, ...o }) => o), reasons, sessions, ...(config.capUsdc === undefined ? {} : { capUsdc }), ...(refresh ? { refresh, usageRefreshes } : {}), ...(harvest ? { harvestArm: config.harvest, harvest } : {}), ...(lab && sinkOf(lab.arm) ? { vaultPrices: config.vaultPrices } : {}), ...(engineOrderUsed ? { labHarvestOrder: 'engine' } : {}) }
+  const facts = { simVersion: SIM_VERSION, datasetId: ds.id, policyHash: pHash, from, to, every, gaps, enforce, renewal, refused, deposit: config.deposit, topUps, ...(outs.length ? { withdrawals: outs } : {}), gas, end, hodlEnd, fees, gasSpent, ops: ops.map(({ trail: _t, ...o }) => o), reasons, sessions, ...(config.capUsdc === undefined ? {} : { capUsdc }), ...(refresh ? { refresh, usageRefreshes } : {}), ...(harvest ? { harvestArm: config.harvest, harvest } : {}), ...(lab && sinkOf(lab.arm) ? { vaultPrices: config.vaultPrices } : {}), ...(engineOrderUsed ? { labHarvestOrder: 'engine' } : {}) }
   return {
     simVersion: SIM_VERSION,
     datasetId: ds.id,
