@@ -5,6 +5,8 @@ import {Test, console2} from "forge-std/Test.sol";
 import {IUniswapV3Pool} from "@uniswap/v3-core/contracts/interfaces/IUniswapV3Pool.sol";
 import {TickMath} from "@uniswap/v3-core/contracts/libraries/TickMath.sol";
 import {FullMath} from "@uniswap/v3-core/contracts/libraries/FullMath.sol";
+import {OracleLibrary} from "@uniswap/v3-periphery/contracts/libraries/OracleLibrary.sol";
+import {LiquidityAmounts} from "@uniswap/v3-periphery/contracts/libraries/LiquidityAmounts.sol";
 import {MamoruActionPolicyV5, MamoruV5Depth} from "../src/MamoruActionPolicyV5.sol";
 import {
     MamoruActionPolicyV3,
@@ -125,6 +127,11 @@ abstract contract V5ForkBase is Test {
 
     function _execute(ExactInputSingleParams memory s) internal {
         deal(s.tokenIn, safe, s.amountIn);
+        _send(s);
+    }
+
+    /// With what the account holds.
+    function _send(ExactInputSingleParams memory s) internal {
         vm.startPrank(safe);
         IERC20Min(s.tokenIn).approve(router, s.amountIn);
         IRouterV5(router).exactInputSingle(s);
@@ -146,7 +153,7 @@ abstract contract V5ForkBase is Test {
     function _largestSwapStaysWithinTheLimit(address pool, uint24 band, bool in1) internal {
         uint24 n = policy.DEPTH().impactTicks(band);
         uint160 p0 = _sp(pool);
-        (uint256 down, uint256 up) = policy.opRoom(safe, pool);
+        (uint256 down, uint256 up,) = policy.opRoom(safe, pool);
         console2.log("  room, budget units: token0 sold / token1 sold", down, up);
         for (uint256 k; k < 2; k++) {
             bool zeroForOne = k == 0;
@@ -222,6 +229,32 @@ contract V5DepthMonadFork is V5ForkBase {
         _deployPolicy();
     }
 
+    /// The live pool holds 2,000 observations (1,800 until about block 131.27M): what V5 asks for a 1,800 s window. At
+    /// 1,800 it takes no entry, and an exit all the same.
+    function test_theLiveRingIsEnoughAndTheOldOneWasNot() public {
+        (,,, uint16 held,,,) = IUniswapV3Pool(POOL).slot0();
+        assertEq(held, 2_000);
+        _enable(POOL, 100, 0, true, 15_000e6);
+        assertTrue(_validate(_call(POOL, false, 1e6)));
+
+        // slot0's fourth value. (Not in the pool's storage: its index is past 1,800 now, and `observe` would lose its way.)
+        _nextSecond();
+        (uint160 sp, int24 tick, uint16 at,, uint16 next, uint8 fee, bool open) = IUniswapV3Pool(POOL).slot0();
+        vm.mockCall(
+            POOL, abi.encodeWithSignature("slot0()"), abi.encode(sp, tick, at, uint16(1_800), next, fee, open)
+        );
+        (uint256 down, uint256 up, uint256 provide) = policy.opRoom(safe, POOL);
+        assertGt(down, 0, "WMON to USDC");
+        assertEq(up + provide, 0);
+        assertFalse(_validate(_call(POOL, false, 1e6)));
+        assertTrue(_validate(_call(POOL, true, 1e18)));
+    }
+
+    function _nextSecond() internal {
+        vm.roll(block.number + 1);
+        vm.warp(vm.getBlockTimestamp() + 1);
+    }
+
     /// The ticket on the live pool: V3 refuses the 449 USDC swap under a 15,000 USDC daily budget; V5 takes it, it
     /// executes, and the price moves at most 10 ticks. A 1,500 USDC swap is refused by V5 too.
     function test_ticketCaseOnTheLivePool() public {
@@ -258,8 +291,15 @@ abstract contract V5FreshPool is V5ForkBase {
     V5Token t0;
     V5Token t1;
     address pool;
+    uint256 baseId; // the liquidity it starts with
+    uint128 baseL;
 
     function _fresh() internal {
+        _fresh(2_000);
+    }
+
+    /// The runbook's target is 2,000; `ring` other than that only to show the limit.
+    function _fresh(uint16 ring) internal {
         vm.createSelectFork(vm.envOr("BASE_FORK_RPC_URL", string("https://mainnet.base.org")), 76_750_000);
         npm = 0x03a520b32C04BF3bEEf7BEb72E919cf822Ed34f1;
         router = 0x2626664c2603336E57B271c5C0b26F421741e481;
@@ -270,23 +310,25 @@ abstract contract V5FreshPool is V5ForkBase {
         (t0, t1) = address(a) < address(b) ? (a, b) : (b, a);
         pool = IFactoryV5(factory).createPool(address(t0), address(t1), 500);
         IUniswapV3Pool(pool).initialize(TickMath.getSqrtRatioAtTick(3) + 12345);
-        // In steps, as the deploy scripts do: 1,800 slots at once is over the gas one call gets here.
-        for (uint16 n = 300; n <= 1_800; n += 300) IUniswapV3Pool(pool).increaseObservationCardinalityNext(n);
+        // In steps, as the deploy scripts do: all the slots at once is over the gas one call gets here.
+        for (uint16 n = 300; n < ring; n += 300) IUniswapV3Pool(pool).increaseObservationCardinalityNext(n);
+        IUniswapV3Pool(pool).increaseObservationCardinalityNext(ring);
         t0.approve(npm, type(uint256).max);
         t1.approve(npm, type(uint256).max);
         t0.approve(router, type(uint256).max);
         t1.approve(router, type(uint256).max);
-        _add(-1_000, 1_000, 1_000_000e18);
-        // The ring grows at the pool's first observation past its end, and needs 30 minutes of history.
+        (baseId, baseL) = _add(-1_000, 1_000, 1_000_000e18);
+        // The ring grows at the pool's first observation past its end (at once here: it held one), and needs 30 minutes
+        // of history.
         _pass(1);
         _add(-1_000, 1_000, 1e18);
         _pass(1_801);
-        _enable(pool, 100, 0, false, type(uint128).max / 2);
+        if (ring > 1_800) _enable(pool, 100, 0, false, type(uint128).max / 2);
     }
 
     function _pass(uint256 secs) internal {
         vm.roll(block.number + 1);
-        vm.warp(block.timestamp + secs);
+        vm.warp(vm.getBlockTimestamp() + secs);
     }
 
     function _add(int24 lo, int24 hi, uint256 amount) internal returns (uint256 id, uint128 l) {
@@ -300,8 +342,61 @@ abstract contract V5FreshPool is V5ForkBase {
         INpmV5(npm).collect(CollectParams(id, address(this), type(uint128).max, type(uint128).max));
     }
 
-    function _depth(bool down) internal view returns (uint256) {
-        return policy.DEPTH().depth(pool, address(t0), address(t1), 100, 300, 1800, !down, down, !down);
+    /// An entry's bound for that direction, in the token sold.
+    function _depth(bool down) internal view returns (uint256 op) {
+        (op,) = policy.DEPTH().depth(pool, address(t0), address(t1), 100, 300, 1800, !down, down, !down, false);
+    }
+
+    function _tick() internal view returns (int24 t) {
+        (, t,,,,,) = IUniswapV3Pool(pool).slot0();
+    }
+
+    /// The most the policy takes now in that direction, in the token sold (the budget is in token0).
+    function _most(bool down) internal view returns (uint256 amount) {
+        (uint256 d, uint256 u,) = policy.opRoom(safe, pool);
+        if (down) return d;
+        if (u < 2) return 0;
+        (int24 lo,) = policy.priceRange(safe, pool);
+        return OracleLibrary.getQuoteAtTick(lo, uint128(u - 1), address(t0), address(t1));
+    }
+
+    /// Validates and executes the largest swap that the pool still fills whole before the edge of the range: what a stolen
+    /// key would send. False when there is none.
+    function _push(bool down) internal returns (bool) {
+        uint256 amount = _most(down);
+        uint256 edge = _toTheEdge(down);
+        if (edge < amount) amount = edge;
+        for (uint256 k; k < 4 && amount > 1e15; k++) {
+            uint256 snap = vm.snapshotState();
+            try this.pushOnce(down, amount) returns (bool ok) {
+                if (ok) {
+                    vm.deleteStateSnapshot(snap); // thousands of them in an hour's walk
+                    return true;
+                }
+            } catch {}
+            vm.revertToStateAndDelete(snap);
+            amount = amount * 9 / 10;
+        }
+        return false;
+    }
+
+    /// What the pool takes, fee included, from the spot to the edge of the range. (Its liquidity is the same on every tick.)
+    function _toTheEdge(bool down) internal view returns (uint256 a) {
+        (, uint160 limit) = policy.swapBounds(safe, pool, down ? address(t0) : address(t1), 1e18);
+        uint160 sp = _sp(pool);
+        if (down ? sp <= limit : sp >= limit) return 0;
+        uint128 l = IUniswapV3Pool(pool).liquidity();
+        a = down
+            ? LiquidityAmounts.getAmount0ForLiquidity(limit, sp, l)
+            : LiquidityAmounts.getAmount1ForLiquidity(sp, limit, l);
+        a = a * 1e6 / (1e6 - 500) * 9_999 / 10_000;
+    }
+
+    function pushOnce(bool down, uint256 amount) external returns (bool) {
+        ExactInputSingleParams memory s = _call(pool, down, amount);
+        if (!_validate(s)) return false;
+        _execute(s);
+        return true;
     }
 }
 
@@ -373,14 +468,14 @@ contract V5DepthFreshPoolFork is V5FreshPool {
     /// A batch of eight swaps, all validated on the same pool state as SmartSession does, then all executed: together they
     /// move the price at most the limit. Without the sum each of them alone would pass.
     function test_batchOfSwapsMovesThePriceOnce() public {
-        (uint256 room,) = policy.opRoom(safe, pool);
+        (uint256 room,,) = policy.opRoom(safe, pool);
         uint160 p0 = _sp(pool);
         ExactInputSingleParams memory s = _call(pool, true, room / 3);
         uint256 passed;
         for (uint256 k; k < 8; k++) {
             if (_validate(s)) passed++;
         }
-        assertEq(passed, 2, "the third needs three units more than are left");
+        assertEq(passed, 3);
         for (uint256 k; k < passed; k++) {
             _execute(s);
         }
@@ -399,6 +494,201 @@ contract V5DepthFreshPoolFork is V5FreshPool {
         assertEq(_depth(true), 0);
         vm.clearMockedCalls();
         assertEq(_depth(true), before);
+    }
+
+    // ================================================================ the way out
+
+    /// Out of a pool that has gone thin, on the real one. The others leave, the account takes its position out, and for two
+    /// seconds the pool is nearly empty, so the average of five minutes is worth nothing; then a little liquidity stands.
+    /// Decrease and collect passed, an entry of any useful size does not, and the token1 is sold for the budget token now,
+    /// in slices of ten ticks, one every two seconds, while others bring the price back between them.
+    function test_wayOutOfAThinPool() public {
+        (uint256 id, uint128 l) = _position(50_000e18);
+        _remove(baseId, baseL);
+        _pass(400);
+        (uint256 m0, uint256 m1) = policy.decreaseMins(safe, pool, id, l);
+        _session(npm, abi.encodeWithSelector(0x0c49ccbe, DecreaseLiquidityParams(id, l, m0, m1, block.timestamp)));
+        _session(npm, abi.encodeWithSelector(0xfc6f7865, CollectParams(id, safe, type(uint128).max, type(uint128).max)));
+        _pass(2);
+        _add(-1_000, 1_000, 30_000e18);
+        assertLt(_most(true), _most(false) / 100, "no way in to speak of");
+        uint256 left = t1.balanceOf(safe);
+        assertGt(left, 40_000e18);
+        uint256 slices;
+        while (left != 0) {
+            uint256 a = _most(false);
+            assertGt(a, 100e18, "a way out in every block");
+            if (a > left) a = left;
+            uint160 p0 = _sp(pool);
+            ExactInputSingleParams memory s = _call(pool, false, a);
+            assertTrue(_validate(s), "a slice");
+            _send(s);
+            assertTrue(_within(p0, _sp(pool), 10));
+            IRouterV5(router).exactInputSingle(
+                ExactInputSingleParams(address(t0), address(t1), 500, address(this), 1e30, 0, p0)
+            );
+            left = t1.balanceOf(safe);
+            slices++;
+            _pass(2);
+        }
+        console2.log("  slices to sell the position's token1:", slices);
+        assertLt(slices, 300, "ten minutes");
+    }
+
+    // ================================================================ the walk
+
+    /// A stolen key, nobody else trading, and a budget that stops nothing: one swap of the most the policy takes at every
+    /// timestamp for an hour (Base has five blocks a second, Monad about three: they share it). Into the volatile token the flow holds it to a band each half hour.
+    function test_walkForAnHour_entries() public {
+        int24 from = _tick();
+        _walkAnHour(true);
+        int24 moved = from - _tick();
+        assertGt(moved, 100, "the walk is real");
+        assertLe(moved, 201, "two bands in the hour");
+        _pass(1_800);
+        for (uint256 k; k < 80; k++) {
+            _push(true);
+            _pass(1);
+        }
+        assertLe(from - _tick(), 402, "and never more than a band in half an hour");
+    }
+
+    /// The same into the budget token. The flow does not stop an exit: what holds the pace is the two averages, and what
+    /// holds the distance is the budget. The long average of a price climbing at r a second is 900 r behind it, and the
+    /// range ends a band past the average: r = band / 900, four bands an hour, after the band there is at the start.
+    function test_walkForAnHour_exits() public {
+        int24 from = _tick();
+        _walkAnHour(false);
+        int24 moved = _tick() - from;
+        assertGt(moved, 201, "faster than an entry");
+        assertLe(moved, 500);
+    }
+
+    /// With a daily budget the pool's band covers (what V3 asks for at enable), exits go no farther than a band and what
+    /// the bucket refills meanwhile.
+    function test_walkForAnHour_exitsUnderABudgetV3Takes() public {
+        (, uint256 flow) = policy.DEPTH().depth(pool, address(t0), address(t1), 100, 300, 1800, false, true, true, false);
+        MamoruActionPolicyV5.Init memory i = _init(pool, 100, 0, false, uint128(flow));
+        i.generation = 2;
+        vm.prank(SS);
+        policy.initializeWithMultiplexer(safe, ID, abi.encode(i));
+        int24 from = _tick();
+        _walkAnHour(false);
+        assertLe(_tick() - from, 106);
+    }
+
+    function _walkAnHour(bool down) internal {
+        vm.pauseGasMetering(); // an hour is over the gas forge gives one test
+        int24 from = _tick();
+        uint256 swaps;
+        for (uint256 k; k < 3_600; k++) {
+            if (_push(down)) swaps++;
+            if (k % 600 == 599) console2.log("  minutes, ticks moved:", (k + 1) / 60, _abs(_tick() - from));
+            _pass(1);
+        }
+        console2.log("  swaps:", swaps);
+    }
+
+    function _abs(int24 x) internal pure returns (uint256) {
+        return uint256(int256(x < 0 ? -x : x));
+    }
+
+    // ================================================================ several accounts
+
+    /// Fifteen accounts behind one key, all validated on one state of the pool, then all executed, each at its own bound.
+    /// Together they move the price past ten ticks: the bound is each account's. None fills past the edge of the range.
+    function test_manyAccountsInOneBundle() public {
+        ExactInputSingleParams[] memory s = new ExactInputSingleParams[](15);
+        uint160 p0 = _sp(pool);
+        address first = safe;
+        for (uint256 k; k < s.length; k++) {
+            safe = address(uint160(0x5a7e0000 + k));
+            _enable(pool, 100, 0, false, type(uint128).max / 2);
+            s[k] = _call(pool, true, _most(true));
+            assertTrue(_validate(s[k]));
+        }
+        uint256 filled;
+        for (uint256 k; k < s.length; k++) {
+            safe = address(uint160(0x5a7e0000 + k));
+            try this.execute(s[k]) {
+                filled++;
+            } catch {}
+        }
+        safe = first;
+        console2.log("  accounts filled, ticks x100:", filled, _bps(p0, _sp(pool)));
+        assertFalse(_within(p0, _sp(pool), 50));
+        assertTrue(_within(p0, _sp(pool), 100), "not past the range");
+        assertLt(filled, s.length);
+    }
+
+    function execute(ExactInputSingleParams memory s) external {
+        _execute(s);
+    }
+
+    // ================================================================ the ring
+
+    /// Someone writes an observation every second, the last one at this very timestamp. A ring of as many slots as the
+    /// window has seconds has lost the start of it; one more is enough. So V5 asks for more slots than seconds.
+    function test_ringUnderAWriteEverySecond() public {
+        _fresh(1_800);
+        _writeEverySecond(2 * 1_800);
+        (,,, uint16 held,,,) = IUniswapV3Pool(pool).slot0();
+        assertEq(held, 1_800);
+        uint32[] memory ago = new uint32[](2);
+        ago[0] = 1_800;
+        vm.expectRevert(bytes("OLD"));
+        IUniswapV3Pool(pool).observe(ago);
+        vm.expectRevert(abi.encodeWithSelector(MamoruActionPolicyV3.ObservationCardinalityTooLow.selector, 1_800, 1_800));
+        this.enableHere();
+
+        _fresh(1_801);
+        _writeEverySecond(2 * 1_801);
+        (,,, held,,,) = IUniswapV3Pool(pool).slot0();
+        assertEq(held, 1_801);
+        IUniswapV3Pool(pool).observe(ago);
+        (uint256 down, uint256 up, uint256 provide) = policy.opRoom(safe, pool);
+        assertGt(down, 0);
+        assertGt(up, 0);
+        assertGt(provide, 0);
+    }
+
+    function enableHere() external {
+        _enable(pool, 100, 0, false, 1e18);
+    }
+
+    function _writeEverySecond(uint256 n) internal {
+        for (uint256 k; k < n; k++) {
+            _pass(1);
+            bool down = k % 2 == 0;
+            (address a, address b) = down ? (address(t0), address(t1)) : (address(t1), address(t0));
+            IRouterV5(router).exactInputSingle(
+                ExactInputSingleParams(a, b, 500, address(this), 1e30, 0, _end(_sp(pool), 2, !down)) // the tick has to change
+            );
+        }
+    }
+
+    // ----------------------------------------------------------------
+
+    /// A position of the account's, admitted by the owner's approval.
+    function _position(uint256 amount) internal returns (uint256 id, uint128 l) {
+        (id, l,,) = INpmV5(npm).mint(
+            MintParams(address(t0), address(t1), 500, -500, 500, amount, amount, 0, 0, safe, block.timestamp)
+        );
+        MamoruActionPolicyV5.Init memory i = _init(pool, 100, 0, false, type(uint128).max / 2);
+        i.generation = 2;
+        i.admit = new uint256[](1);
+        i.admit[0] = id;
+        vm.prank(SS);
+        policy.initializeWithMultiplexer(safe, ID, abi.encode(i));
+    }
+
+    /// One call of the session: validated by the policy, then sent by the account.
+    function _session(address target, bytes memory data) internal {
+        vm.prank(SS);
+        assertEq(policy.checkAction(ID, safe, target, 0, data), 0);
+        vm.prank(safe);
+        (bool ok,) = target.call(data);
+        assertTrue(ok);
     }
 }
 
@@ -452,7 +742,7 @@ contract V5InvariantFork is V5FreshPool {
         i.generation = 2;
         vm.prank(SS);
         policy.initializeWithMultiplexer(safe, ID, abi.encode(i));
-        startedAt = block.timestamp;
+        startedAt = vm.getBlockTimestamp();
         handler = new V5PoolHandler(this);
         targetContract(address(handler));
     }
@@ -467,7 +757,7 @@ contract V5InvariantFork is V5FreshPool {
         passTime_(1 + seed % 5);
         ExactInputSingleParams[] memory acc = new ExactInputSingleParams[](n);
         uint160 p0 = _sp(pool);
-        (uint256 room,) = policy.opRoom(safe, pool);
+        (uint256 room,,) = policy.opRoom(safe, pool);
         for (uint256 k; k < n; k++) {
             uint256 h = uint256(keccak256(abi.encode(seed, k)));
             uint256 amount = bound(h, 1, room + room / 2 + 1);
@@ -548,7 +838,7 @@ contract V5InvariantFork is V5FreshPool {
     /// forge-config: default.invariant.depth = 40
     /// forge-config: default.invariant.fail-on-revert = true
     function invariant_dailyFlowHolds() public view {
-        uint256 cap = PER_WINDOW + PER_WINDOW * (block.timestamp - startedAt) / 1 days;
+        uint256 cap = PER_WINDOW + PER_WINDOW * (vm.getBlockTimestamp() - startedAt) / 1 days;
         assertLe(spent * 90 / 100, cap);
         assertLe(policy.spendOf(safe, pool).total, cap);
     }

@@ -38,7 +38,7 @@ contract T6FixesTest is PolicyFixture {
 
     /// L-4's deploy step, as script/Deploy.s.sol runs it: raise the stables pool's ring to hold 1,800 observations.
     function _raiseStableCardinality() internal {
-        IUniswapV3Pool(POOL_STABLE).increaseObservationCardinalityNext(uint16(TWAP));
+        IUniswapV3Pool(POOL_STABLE).increaseObservationCardinalityNext(uint16(TWAP) + 1); // V5 wants one more than V1 to V4
     }
 
     function _swapAtTick(address tIn, address tOut, uint24 fee, uint256 amountIn, int24 tick)

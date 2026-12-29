@@ -299,7 +299,7 @@ contract LeftClawV2Test is LeftClawFixture {
         (LcToken t0, LcToken t1) = address(a) < address(b) ? (a, b) : (b, a);
         address pool = IFactoryLc(FACTORY).createPool(address(t0), address(t1), 500);
         IUniswapV3Pool(pool).initialize(TickMath.getSqrtRatioAtTick(0));
-        IUniswapV3Pool(pool).increaseObservationCardinalityNext(uint16(TWAP));
+        IUniswapV3Pool(pool).increaseObservationCardinalityNext(uint16(TWAP) + 1); // V5 wants one more than V1 to V4
         t0.approve(NPM, type(uint256).max);
         t1.approve(NPM, type(uint256).max);
         // deep below the spot (token1 only), thin above it (token0 only)
@@ -323,7 +323,7 @@ contract LeftClawV2Test is LeftClawFixture {
     /// amount. Peer gate P1-1 (db09921): nor is one direction alone. USDT ~ USDC within 1 % here, so the bounds are
     /// +- 1 %.
     function test_M5_depthIsWhatTheSwapAcrossTheBandTakes() public virtual {
-        IUniswapV3Pool(POOL_STABLE).increaseObservationCardinalityNext(uint16(TWAP));
+        IUniswapV3Pool(POOL_STABLE).increaseObservationCardinalityNext(uint16(TWAP) + 1); // V5 wants one more than V1 to V4
         uint256 snap = vm.snapshotState();
         (uint256 down,) = _push(POOL_STABLE, USDC, USDT, 100, -int24(STABLE_BAND));
         vm.revertToState(snap);
@@ -347,7 +347,7 @@ contract LeftClawV2Test is LeftClawFixture {
 
     /// M-5: an enable whose window budget could walk a thin pool across its band is refused; a normal one passes.
     function test_M5_poolDepthMustCoverTheWindowBudget() public virtual {
-        IUniswapV3Pool(POOL_STABLE).increaseObservationCardinalityNext(uint16(TWAP));
+        IUniswapV3Pool(POOL_STABLE).increaseObservationCardinalityNext(uint16(TWAP) + 1); // V5 wants one more than V1 to V4
         vm.startPrank(SMART_SESSION);
         vm.expectRevert(abi.encodeWithSelector(MamoruActionPolicy.BadInit.selector, 11));
         policy.initializeWithMultiplexer(
@@ -364,7 +364,7 @@ contract LeftClawV2Test is LeftClawFixture {
     /// M-6: a depeg held past the stables anchor emptied the anchored range, and with it every decrease: the engine
     /// could not take the position out. Decrease now uses the TWAP range alone; swaps keep the anchor.
     function test_M6_depegDoesNotLockTheExit() public {
-        IUniswapV3Pool(POOL_STABLE).increaseObservationCardinalityNext(uint16(TWAP));
+        IUniswapV3Pool(POOL_STABLE).increaseObservationCardinalityNext(uint16(TWAP) + 1); // V5 wants one more than V1 to V4
         (uint256 tokenId, uint128 liq) = _mintStableDirect(safe, 10_000e6, 10_000e6);
         uint256[] memory admit = new uint256[](1);
         admit[0] = tokenId;
