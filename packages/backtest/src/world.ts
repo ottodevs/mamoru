@@ -2,7 +2,9 @@ import { ReasonError } from '@mamoru/domain'
 import { amountsOf, type PegState, type Proposal, type StageState } from '@mamoru/decide'
 import { baseRegistry, entry, type RegistryEntry, type RegistryName } from '@mamoru/registry'
 import { quoteMint, token0InToken1, token1InToken0 } from '@mamoru/uniswap-v3/quote'
+import type { Books, HoldState } from './books.ts'
 import type { PoolSample } from './types.ts'
+import { assetsOf, sharesOf, type VaultNow } from './vaults.ts'
 
 const Q96 = 1n << 96n
 const Q128 = 1n << 128n
@@ -33,6 +35,12 @@ export type World = {
   lastRerangeAt: bigint | null
   /** otto/mamoru#406: every re-range done, for the weekly cap (`Observation.recentReranges`, as the engine builds it). */
   reranges?: { pool: string; at: bigint; merge?: true }[]
+  /** otto/mamoru#623: shares held per vault, and the books of an account whose policy has a vault bucket or a held token. */
+  vaults?: Partial<Record<RegistryName, bigint>>
+  books?: Books
+  hold?: HoldState
+  /** otto/mamoru#210: the account opted in to leave its `exitOptIn` buckets (`Observation.exitOptIn`). */
+  exitOptIn?: boolean
   /** Lab (#101 CPPI): highest account value seen at a review, raw savings units. */
   peakValue?: bigint
   /** Lab (#101 round 3): the depeg guard's state and the last deviation measured, as the engine would keep them. */
@@ -127,20 +135,45 @@ export function swapOut(e: RegistryEntry, s: PoolSample, tokenIn: RegistryName, 
   return ((L << 96n) * (next - sp)) / next / sp
 }
 
-export type Applied = { ok: true; fees0: bigint; fees1: bigint } | { ok: false; detail: string }
+/** `out`: what a swap or a redeem paid, or the shares a deposit minted. */
+export type Applied = { ok: true; fees0: bigint; fees1: bigint; out?: bigint } | { ok: false; detail: string }
 
-/** One proposal of `decide`, executed the way the engine builds its calls. */
-export function apply(w: World, p: Proposal, s: PoolSample, time: number, slippageBps: number): Applied {
+/** otto/mamoru#623: a deposit or a redeem at the vault's share price now, refused past its limits as the vault would. */
+function applyVault(w: World, p: Extract<Proposal, { kind: 'vault_deposit' | 'vault_redeem' }>, v: VaultNow, savings: RegistryName): Applied {
+  const held = w.vaults?.[p.vault] ?? 0n
+  if (p.kind === 'vault_deposit') {
+    if (p.assets > v.maxDeposit) return { ok: false, detail: `${p.vault} takes ${v.maxDeposit}, asked ${p.assets}` }
+    const out = sharesOf(v, p.assets)
+    if (out === 0n) return { ok: false, detail: `${p.assets} buys no share of ${p.vault}` }
+    debit(w, savings, p.assets)
+    w.vaults = { ...w.vaults, [p.vault]: held + out }
+    return { ok: true, fees0: 0n, fees1: 0n, out }
+  }
+  const out = assetsOf(v, p.shares)
+  if (p.shares > held) return { ok: false, detail: `${p.vault}: redeems ${p.shares} shares, holds ${held}` }
+  if (out > v.liquidity) return { ok: false, detail: `${p.vault} can pay ${v.liquidity}, asked ${out}` }
+  w.vaults = { ...w.vaults, [p.vault]: held - p.shares }
+  credit(w, savings, out)
+  return { ok: true, fees0: 0n, fees1: 0n, out }
+}
+
+/** One proposal of `decide`, executed the way the engine builds its calls. `s`: the proposal's pool; `vaults`: the policy's. */
+export function apply(w: World, p: Proposal, s: PoolSample | null, time: number, slippageBps: number, vaults: readonly VaultNow[] = []): Applied {
   // otto/mamoru#215: the Lab runs one chain; a bridge to another is not simulated here.
   if (p.kind === 'bridge_out') return { ok: false, detail: 'bridge_out is not simulated by the one-chain Lab' }
-  // otto/mamoru#210: the pool simulator has no vault; the vault arm of #186 (vault4626.ts) prices it instead.
-  if (p.kind === 'vault_deposit' || p.kind === 'vault_redeem') return { ok: false, detail: `${p.kind} is not simulated by the pool Lab` }
+  if (p.kind === 'vault_deposit' || p.kind === 'vault_redeem') {
+    const v = vaults.find((x) => x.name === p.vault)
+    if (!v) throw new Error(`${p.kind}: the run has no ${p.vault}`)
+    return applyVault(w, p, v, entry(p.vault, baseRegistry).asset!)
+  }
+  if (!s) return { ok: false, detail: `${p.pool} was not read` }
   const e = entry(p.pool, baseRegistry)
   const none = { ok: true as const, fees0: 0n, fees1: 0n }
   if (p.kind === 'enter_swap') {
+    const out = swapOut(e, s, p.tokenIn, p.amountIn)
     debit(w, p.tokenIn, p.amountIn)
-    credit(w, p.tokenOut, swapOut(e, s, p.tokenIn, p.amountIn))
-    return none
+    credit(w, p.tokenOut, out)
+    return { ...none, out }
   }
   if (p.kind === 'enter_mint') {
     let q

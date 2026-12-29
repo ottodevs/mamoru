@@ -10,7 +10,7 @@ export async function runTypecheckAndTest(root: string): Promise<void> {
   await $`bun test packages apps`.cwd(root)
 
   console.log('-> test (scripts/release)')
-  await $`bun test scripts/release`.cwd(root)
+  await $`bun test scripts/release scripts/lab`.cwd(root)
 }
 
 export async function buildApp(appDir: string, extraEnv: Record<string, string> = {}): Promise<void> {
