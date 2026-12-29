@@ -91,9 +91,14 @@ describe('policyDepth with V4\'s step cap (MamoruV4Helper.MAX_DEPTH_STEPS, otto/
 /** At rest for the whole window: the accumulator grew by window / liquidity, floored, as the pool writes it. */
 function opPool(tick: number, liquidity: bigint, spacing: number, nets: Record<number, bigint> = {}, over: Partial<OpDepthReads> = {}): OpDepthReads & { asked: number[] } {
   const r = pool(tick, liquidity, spacing, nets)
-  return Object.assign(r, { observationCardinality: 1_800, secondsPerLiquidityX128: [0n, (300n << 128n) / (liquidity || 1n)] as const }, over)
+  return Object.assign(r, { observationCardinality: 1_801, secondsPerLiquidityX128: [0n, (300n << 128n) / (liquidity || 1n)] as const }, over)
 }
-const op = (r: OpDepthReads, band = 100, in1 = true) => policyOpDepth(r, T0, T1, band, 300, 1_800, in1)
+const depth = (r: OpDepthReads, band = 100, in1 = true) => policyOpDepth(r, T0, T1, band, 300, 1_800, in1)
+/** Each direction as a buy, in token1: `up` sells it, `down` sells token0 valued in it (as a mint's smaller side needs). */
+const op = async (r: OpDepthReads, band = 100) => {
+  const [buy1, buy0] = [await depth(r, band), await depth(r, band, false)]
+  return { up: buy1.entry.op, down: buy0.entry.op }
+}
 
 // The exact values are held to the contract by contracts/action-policy/test/V5EngineParity.t.sol over 200 states.
 describe('policyOpDepth: MamoruV5Depth.depth (otto/mamoru#410)', () => {
@@ -109,8 +114,10 @@ describe('policyOpDepth: MamoruV5Depth.depth (otto/mamoru#410)', () => {
     expect(up).toBeLessThanOrEqual(exact)
     expect(up).toBeGreaterThan((exact * 999_999n) / 1_000_000n)
     const sold0 = ((L << 96n) * (sqrtRatioAtTick(0) - sqrtRatioAtTick(-10))) / sqrtRatioAtTick(0) / sqrtRatioAtTick(-10)
-    expect(down).toBeLessThanOrEqual(quoteAtTick(-10, sold0, T0, T1))
-    expect(down).toBeGreaterThan((quoteAtTick(-10, sold0, T0, T1) * 999_999n) / 1_000_000n)
+    expect(down).toBeLessThanOrEqual(sold0)
+    expect(down).toBeGreaterThan((sold0 * 999_999n) / 1_000_000n)
+    const { exit } = await depth(opPool(0, L, 60))
+    expect(exit).toBe(quoteAtTick(-10, down, T0, T1))
   })
 
   it('counts live liquidity up to the pool\'s mean over the window: what was added in this block adds nothing', async () => {
@@ -124,8 +131,24 @@ describe('policyOpDepth: MamoruV5Depth.depth (otto/mamoru#410)', () => {
     expect(await op(opPool(0, L, 5, { 5: 1_000n * L, [-5]: -1_000n * L }))).toEqual(await op(opPool(0, L, 5)))
   })
 
-  it('is 0 with no liquidity, no history, or fewer observations than the long window', async () => {
-    for (const r of [opPool(0, 0n, 60), opPool(0, L, 60, {}, { secondsPerLiquidityX128: [7n, 7n] }), opPool(0, L, 60, {}, { observationCardinality: 1_799 })]) expect(await op(r)).toEqual({ down: 0n, up: 0n })
+  it('an entry and a mint are 0 with no liquidity, no history, or no more observations than the long window has seconds', async () => {
+    for (const r of [opPool(0, 0n, 60), opPool(0, L, 60, {}, { secondsPerLiquidityX128: [7n, 7n] }), opPool(0, L, 60, {}, { observationCardinality: 1_800 })]) {
+      const d = await depth(r)
+      expect([d.entry.op, d.entry.flow, d.provide.op, d.provide.flow]).toEqual([0n, 0n, 0n, 0n])
+    }
+  })
+
+  it('an exit is measured on what the pool holds now: no average, no ring', async () => {
+    const { exit } = await depth(opPool(0, L, 60))
+    expect(exit).toBeGreaterThan(0n)
+    for (const over of [{ secondsPerLiquidityX128: [7n, 7n] as const }, { secondsPerLiquidityX128: [0n, (300n << 128n) / 1_000n] as const }, { observationCardinality: 1 }]) expect((await depth(opPool(0, L, 60, {}, over))).exit).toBe(exit)
+    expect((await depth(opPool(0, 0n, 60))).exit).toBe(0n)
+  })
+
+  it('the flow is the same measure over the whole band', async () => {
+    const d = await depth(opPool(0, L, 200))
+    expect(Number((d.entry.flow * 1_000n) / d.entry.op) / 1_000).toBeCloseTo(10, 0)
+    expect(d.provide.flow).toBeLessThanOrEqual(d.entry.flow)
   })
 
   it('reads the accumulator across its wrap at 2^160', async () => {

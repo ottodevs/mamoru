@@ -6,7 +6,7 @@ import { address, baseRegistry, ethereumRegistry, uniswapV3PoolAbi, tokenMesseng
 import { uniswapV3, type UniswapV3 } from '@mamoru/uniswap-v3'
 import type { SnapshotTarget } from './snapshot.ts'
 import { BATCH_MAX_CALLS, Batch, contractRead, multicall3Of, poolStateCache, restoreHistoryCursor, senderNotEoa, SIM_CALL_GAS, simulateCalls, SharedGuardReads, type HistoryCursor, type ObserveInput, type SimCall, type SimCallResult } from '@mamoru/rpc'
-import { V9_CHOSEN_FROM, ENV_SCOPED_ACCOUNT_FLAGS, NAMED_ACCOUNT_FLAGS, MONAD_LAB_POLICIES, POLICIES, V8_MIGRATES_FROM, liveWmonUsdcMonadV6, sleeveEnginePolicy, v7EnginePolicy, USAGE_RENEW_BPS, V4_TX_GAS_TARGET, calibratedGasModel, fitPrefixBySimulation, budgetUsedBps, canonicalSettingsJson, capBaseUnits, computeCaps, estimateSessionGas, grantKey, instantiateGrant, maxGasCostPerOp, orderV4Keys, retargetToPolicy, splitV4Keys, v4BudgetCaps, v4PoolOf, v4PoolsOn, budgetIn1, withActionPolicy, withEngineSettings, withStrategy, GAS_CAPS_V2_BY_CHAIN, v4CapUsdOf, isOneAuthV4, ONE_AUTH_V4, ONE_AUTH_V4_REMOTE, oneAuthV4Lab, oneAuthV4Live, oneAuthV4RemoteMonad, V4_DOMAIN_BY_CHAIN, V4_MAX_ADMIT, withRegistryPools, registryPoolsKey, TWAP_SHORT_WINDOW_SECONDS, V10_MIGRATES_FROM, liveWmonUsdcMonadV7, type OneAuthV4Deployment, type OpsFlagName, type RegistryPool, type PolicyVersion, type SessionGrant } from '@mamoru/policy'
+import { V9_CHOSEN_FROM, ENV_SCOPED_ACCOUNT_FLAGS, NAMED_ACCOUNT_FLAGS, MONAD_LAB_POLICIES, POLICIES, V8_MIGRATES_FROM, liveWmonUsdcMonadV6, sleeveEnginePolicy, v7EnginePolicy, USAGE_RENEW_BPS, V4_TX_GAS_TARGET, calibratedGasModel, fitPrefixBySimulation, budgetUsedBps, canonicalSettingsJson, capBaseUnits, computeCaps, estimateSessionGas, grantKey, instantiateGrant, maxGasCostPerOp, orderV4Keys, retargetToPolicy, splitV4Keys, v4BudgetCaps, v4PoolOf, v4PoolsOn, budgetIn1, withActionPolicy, withEngineSettings, withStrategy, GAS_CAPS_V2_BY_CHAIN, v4CapUsdOf, isOneAuthV4, ONE_AUTH_V4, ONE_AUTH_V4_REMOTE, oneAuthV4Lab, oneAuthV4Live, oneAuthV4RemoteMonad, V4_DOMAIN_BY_CHAIN, V4_MAX_ADMIT, withRegistryPools, registryPoolsKey, V10_MIGRATES_FROM, liveWmonUsdcMonadV7, type OneAuthV4Deployment, type OpsFlagName, type RegistryPool, type PolicyVersion, type SessionGrant } from '@mamoru/policy'
 import {
   LIVE_CAP_USDC,
   activationBatch,
@@ -6001,6 +6001,32 @@ export class Operator {
     return { d, generation, attest, reattest, attestData, admitByPool }
   }
 
+  /**
+   * otto/mamoru#410: an approval that puts the account on MamoruActionPolicyV5, or takes it off, removes in the same
+   * transaction every permission the account still has enabled. Each deployment counts its own budgets and its own pause: a
+   * session left on the other one keeps a second budget over the same money. Read on chain, over every id the operator has
+   * ever known for the account; an id that cannot be read refuses the approval.
+   */
+  private async assertOldPolicyLeaves(acc: AccountState, safe: Address, policy: PolicyVersion, revokes: readonly Hex[], block: bigint): Promise<void> {
+    let cur: PolicyVersion
+    try {
+      cur = this.policyOf(acc)
+    } catch {
+      cur = policy
+    }
+    const on5 = (p: PolicyVersion) => p.actionPolicy?.contractVersion === 5
+    if (!on5(policy) && !on5(cur)) return
+    const gone = new Set(revokes.map((id) => id.toLowerCase()))
+    const left = this.knownIds(acc).filter((id) => !gone.has(id.toLowerCase()))
+    if (!left.length) return
+    const on = await this.enabledAt(acc, left, block)
+    if (!on) throw new HttpError(503, 'GRANTS_UNREADABLE', 'the approvals on your Safe could not be read just now: nothing was changed, try again in a minute')
+    const kept = left.filter((_, i) => on[i])
+    if (!kept.length) return
+    logErr(`[v4] ${safe} ${kept.length} permission(s) would outlive the move between action policies: refused`, undefined)
+    throw new HttpError(409, 'STOP_FIRST', 'earlier Mamoru grants are still enabled on your Safe: stop first to revoke them, then start')
+  }
+
   /** The account's generation at the action policy contract it runs on now, when that is another one than `d`'s; else 0. */
   private async priorGeneration(acc: AccountState, safe: Address, d: V4Deployment, read: <T>(args: Parameters<PublicClient['readContract']>[0]) => Promise<T>): Promise<bigint> {
     let cur: PolicyVersion
@@ -6023,6 +6049,7 @@ export class Operator {
    * owner transaction at a time, through planExtend (fitted the same way), once this one has landed.
    */
   private async fitV4(acc: AccountState, live: LiveAccount, policy: PolicyVersion, r: Awaited<ReturnType<typeof readSafe>>, cap: bigint, keys: string[], revokes: Hex[], mode: 'full' | 'extend', budget: bigint, reserve?: LiveGasReserve, remote?: RemoteSafeRecord) {
+    if (mode === 'full') await this.assertOldPolicyLeaves(acc, live.safe, policy, revokes, r.block)
     // otto/mamoru#15: a self-funded activation's reserve swap rides in the same transaction, after the grants.
     const overheadGas = BigInt(revokes.length) * REVOKE_GAS_EACH + (acc.trusted ? 0n : TRUST_GAS) + ATTEST_GAS + (reserve ? STATIC_GAS_RESERVE_SWAP : 0n)
     const ordered = orderV4Keys(policy, keys)
@@ -6102,6 +6129,7 @@ export class Operator {
     const now = this.capFor(acc)
     const cap = now > signed ? now : signed
     const revokes = [...new Set([...acc.grants.map((g) => g.permissionId), ...(acc.superseded ?? []), ...this.unsettledRenewalGrants(acc)].map((id) => id.toLowerCase() as Hex))]
+    await this.assertOldPolicyLeaves(acc, live.safe, policy, revokes, r.block)
     const [v4, prices, block] = await Promise.all([this.v4Context(acc, live, policy, r.block, 'full'), this.approvalPrices(policy, r.block), this.client.getBlock({ blockNumber: r.block })])
     const t = Number(block.timestamp)
     const input: StrategyMoveInput = {
@@ -9917,22 +9945,21 @@ export class Operator {
     }
   }
 
-  /** otto/mamoru#410: V4's and V5's per-op bound by contract and pool, shared by every account here (it depends on the pool only). */
+  /** otto/mamoru#410: V4's per-op bound by pool, shared by every account here (it depends on the pool only). */
   private readonly opRooms = new Map<string, { at: number; room: bigint }>()
 
   /**
    * otto/mamoru#410: for an account on MamoruActionPolicyV4 or V5, the most one swap, mint or increase in each of its pools
    * may be worth (`Observation.opRoom`): V4 refuses a priced op above 1/DEPTH_MULTIPLE of the pool's band depth (I2), V5 one
    * above what moves the price a tenth of the band, so a thin pool (WMON/USDC on Monad, ~7.4k deep) takes a large entry
-   * over several reviews. Read at most every
-   * DEPTH_SHORT_TTL_MS per pool. Only pools whose budget unit is the savings asset (the bound is in it). Any other
-   * account: none.
+   * over several reviews. Only pools whose budget unit is the savings asset (the bound is in it). Any other account: none.
+   * V4's is read at most every DEPTH_SHORT_TTL_MS per pool. V5's is the account's own and is asked of the policy at every
+   * review, at the observation's block: a room read before the account's own decrease would count liquidity that is gone.
    */
   private opRoomFor(acc: AccountState): Pick<EngineConfig, 'opRoom'> {
     const policy = this.enginePolicyOf(acc)
-    const v5 = policy.actionPolicy?.contractVersion === 5
+    const v5 = policy.actionPolicy?.contractVersion === 5 ? policy.actionPolicy.address : undefined
     if (!this.onV4(acc) && !v5) return {}
-    const [short, long] = [policy.actionPolicy?.twapShortWindowSeconds ?? TWAP_SHORT_WINDOW_SECONDS, policy.execution.twapWindowSeconds]
     const reg = this.cfg.registry
     const pools = [...new Set(policy.buckets.flatMap((b) => b.pools))].flatMap((name) => {
       const spec = v4PoolOf(name, this.cfg.chainId)
@@ -9941,20 +9968,37 @@ export class Operator {
       return [{ pool: { name, address: e.address as Address, token0: address(e.token0!, reg), token1: address(e.token1!, reg) }, band: spec.bandTicks, in1: budgetIn1(spec) }]
     })
     if (!pools.length) return {}
+    const unread = (name: string, e: unknown) => console.error(`[engine] ${acc.accountKey.slice(0, 8)}: per-op depth of ${name} not read: ${(e as Error).message?.split('\n')[0]}`)
+    if (v5) {
+      return {
+        opRoom: (block) =>
+          Promise.all(
+            pools.map(async (p) => {
+              try {
+                return { pool: p.pool.name, ...(await v5OpRoom(this.client as never, v5, acc.ctx.address as Address, p.pool, p.in1, block)) }
+              } catch (e) {
+                // Without it the engine could send what V5 refuses: its swaps and mints there wait for the next review.
+                unread(p.pool.name, e)
+                return { pool: p.pool.name, room: 0n, sale: 0n, provide: 0n }
+              }
+            }),
+          ),
+      }
+    }
     return {
       opRoom: async (block) => {
         // Each pool on its own: a pool whose read fails keeps its last room while it is recent (OP_ROOM_STALE_MS), else
         // goes without one this review; the other pools keep theirs.
         const out: NonNullable<Observation['opRoom']> = []
         for (const p of pools) {
-          const key = `${v5 ? 'v5' : 'v4'}:${p.pool.name}:${p.band}:${p.in1}`
+          const key = `${p.pool.name}:${p.band}:${p.in1}`
           let hit = this.opRooms.get(key)
           if (!hit || Date.now() - hit.at >= DEPTH_SHORT_TTL_MS) {
             try {
-              hit = { at: Date.now(), room: v5 ? await v5OpRoom(this.client as never, p.pool, p.band, p.in1, short, long, block) : await v4OpRoom(this.client as never, p.pool, p.band, p.in1, block) }
+              hit = { at: Date.now(), room: await v4OpRoom(this.client as never, p.pool, p.band, p.in1, block) }
               this.opRooms.set(key, hit)
             } catch (e) {
-              console.error(`[engine] ${acc.accountKey.slice(0, 8)}: per-op depth of ${p.pool.name} not read: ${(e as Error).message?.split('\n')[0]}`)
+              unread(p.pool.name, e)
               if (!hit || Date.now() - hit.at >= OP_ROOM_STALE_MS) continue
             }
           }

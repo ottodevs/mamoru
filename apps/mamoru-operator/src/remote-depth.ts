@@ -7,7 +7,7 @@
  * sizes a new remote Safe's cap so its budget fits the pool.
  */
 import { parseAbi, type Address } from 'viem'
-import { policyDepthIn, policyOpDepth } from '@mamoru/uniswap-v3/policy-depth'
+import { policyDepthIn } from '@mamoru/uniswap-v3/policy-depth'
 import type { RegistryName } from '@mamoru/registry'
 
 const POOL_ABI = parseAbi([
@@ -110,34 +110,18 @@ export async function v4OpRoom(client: DepthClient, pool: DepthPool, band: numbe
   return (depth * OP_ROOM_BPS) / (10_000n * V4_DEPTH_MULTIPLE)
 }
 
+const V5_ABI = parseAbi(['function opRoom(address account, address pool) view returns (uint256 down, uint256 up, uint256 provide)'])
+
 /**
- * otto/mamoru#410: the same under MamoruActionPolicyV5: what `MamoruV5Depth.depth` gives now (a mint takes the smaller of the
- * two directions, so that one, whatever the op), with OP_ROOM_BPS of margin. `shortWindow` and `longWindow` are the Init's
- * TWAP windows, seconds: V5 averages the liquidity over the first and wants as many observations held as the second.
+ * otto/mamoru#410: the same under MamoruActionPolicyV5, asked of the policy itself for this account: `opRoom` is what one
+ * more priced call may be worth now with every limit in it (the depth, what the account moved in this timestamp and in the
+ * last long window, the day's budget, the approval's total), and 0 when it would refuse any size. By kind of op: `room` for
+ * a buy (the savings asset sold), `sale` for a swap back into it, `provide` for a mint or increase. With OP_ROOM_BPS of
+ * margin. Per account and at `blockNumber`: an account's own decrease changes it, so it is never shared nor kept.
  */
-export async function v5OpRoom(client: DepthClient, pool: DepthPool, band: number, in1: boolean, shortWindow: number, longWindow: number, blockNumber?: bigint): Promise<bigint> {
+export async function v5OpRoom(client: DepthClient, policy: Address, account: Address, pool: DepthPool, in1: boolean, blockNumber?: bigint): Promise<{ room: bigint; sale: bigint; provide: bigint }> {
   const at = blockNumber === undefined ? {} : { blockNumber }
-  const read = (functionName: string, args?: readonly unknown[]) => client.readContract({ address: pool.address, abi: POOL_ABI, functionName, ...(args ? { args } : {}), ...at })
-  const [slot0, liquidity, tickSpacing] = (await Promise.all([read('slot0'), read('liquidity'), read('tickSpacing')])) as [readonly [bigint, number, number, number], bigint, number]
-  // V5 refuses every priced op of a pool with fewer observations, and `observe` could revert there.
-  if (Number(slot0[3]) < longWindow) return 0n
-  const [, perLiquidity] = (await read('observe', [[shortWindow, 0]])) as readonly [readonly bigint[], readonly bigint[]]
-  const { down, up } = await policyOpDepth(
-    {
-      sqrtPriceX96: slot0[0],
-      tick: Number(slot0[1]),
-      liquidity,
-      tickSpacing: Number(tickSpacing),
-      liquidityNet: async (t) => ((await read('ticks', [t])) as readonly [bigint, bigint])[1],
-      observationCardinality: Number(slot0[3]),
-      secondsPerLiquidityX128: [perLiquidity[0]!, perLiquidity[1]!],
-    },
-    pool.token0,
-    pool.token1,
-    band,
-    shortWindow,
-    longWindow,
-    in1,
-  )
-  return ((down < up ? down : up) * OP_ROOM_BPS) / 10_000n
+  const [down, up, provide] = (await client.readContract({ address: policy, abi: V5_ABI, functionName: 'opRoom', args: [account, pool.address], ...at })) as readonly [bigint, bigint, bigint]
+  const cut = (x: bigint) => (x * OP_ROOM_BPS) / 10_000n
+  return { room: cut(in1 ? up : down), sale: cut(in1 ? down : up), provide: cut(provide) }
 }

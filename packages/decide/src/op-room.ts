@@ -15,12 +15,14 @@ import { inSavings } from './value.ts'
  *
  * V4 values the op at the edge of its range (the TWAP band hull, a few band widths from the spot at most); the
  * operator's 20% margin on the room covers that for every V4 band (100 ticks, ~1%, at most today). V5 (MamoruV5Depth, a
- * tenth of the band) values it the same way; contracts/action-policy/test/fixtures/v5-op-depth.json holds both to it.
+ * tenth of the band) values it the same way, and has a room for each kind of op: a swap back into savings is measured on
+ * what the pool holds now, a buy and a mint also on its average. Test: contracts/action-policy/test/V5EngineParity.t.sol.
  */
 export function fitOpRoom(p: Proposal, obs: Observation, savings: RegistryName, floor: { entry: bigint; sale: bigint }): Proposal | null {
   if (p.kind !== 'enter_swap' && p.kind !== 'enter_mint' && p.kind !== 'increase_liquidity') return p
-  const room = obs.opRoom?.find((r) => r.pool === p.pool)?.room
-  if (room === undefined) return p
+  const rooms = obs.opRoom?.find((r) => r.pool === p.pool)
+  if (rooms === undefined) return p
+  const room = p.kind !== 'enter_swap' ? (rooms.provide ?? rooms.room) : p.tokenIn !== savings ? (rooms.sale ?? rooms.room) : rooms.room
   const pool = obs.pools.find((x) => x.name === p.pool)
   if (!pool) return p
   const value = p.kind === 'enter_swap' ? valueOf(pool, [[p.tokenIn, p.amountIn]], savings) : valueOf(pool, [[pool.token0, p.amount0Desired], [pool.token1, p.amount1Desired]], savings)

@@ -332,6 +332,11 @@ export type PolicyVersion = {
      * policy of every `requiresPauseGate` grant. Never a registry entry or a constant (same discipline as `address`).
      */
     pauseGate?: Address
+    /**
+     * otto/mamoru#410: the policy `pauseGate` answers for, its `ACTION_POLICY()` as read on chain. Needed with
+     * contractVersion 5: no approval is built on V5 with a gate bound to another policy, or to one nobody read.
+     */
+    pauseGateOf?: Address
   }
 }
 

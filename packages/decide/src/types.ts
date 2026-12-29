@@ -122,8 +122,10 @@ export type Observation = {
    * savings units: MamoruActionPolicyV4 refuses a priced op worth more than 1/DEPTH_MULTIPLE of the pool's depth over its
    * band (I2), and MamoruActionPolicyV5 one that would move the price over a tenth of its band. Read by the operator with a
    * margin. Absent, or a pool not listed: no such bound (and the observation hashes as before).
+   * V5 has one for each kind of op: `room` is then a buy's, `sale` a swap's back into savings, `provide` a mint's or
+   * increase's. Absent: `room` for all three.
    */
-  opRoom?: { pool: RegistryName; room: bigint }[]
+  opRoom?: { pool: RegistryName; room: bigint; sale?: bigint; provide?: bigint }[]
   /** Block timestamp of the last confirmed re-range, for the policy cooldown. Absent or null: none yet. */
   lastRerangeAt?: bigint | null
   /**

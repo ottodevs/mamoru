@@ -124,20 +124,35 @@ async function opWalk(r: OpDepthReads, cap: bigint, n: number, up: boolean): Pro
   }
 }
 
+/** What `MamoruV5Depth.depth` gives for each kind of priced call, in the budget unit. */
+export type V5Depth = {
+  /** A swap of the budget token: `op` for one operation (all the priced calls of one block timestamp), `flow` for one long window. */
+  entry: { op: bigint; flow: bigint }
+  /** A swap into the budget token: the live liquidity alone, no ring, no flow. */
+  exit: bigint
+  /** A mint or increase: the smaller of both directions, with the average's cap. */
+  provide: { op: bigint; flow: bigint }
+}
+
 /**
- * Mirrors `MamoruV5Depth.depth(pool, token0, token1, bandTicks, window, ring, in1, down, up)`, both directions at once: what
- * one operation (all the priced calls of one block timestamp together) may be worth, in the budget unit, selling token0
- * (`down`) or token1 (`up`). A swap has its own direction's; a mint or increase the smaller. The policy counts each value
- * one unit up, so a value passes when it is under the depth. test/fixtures/v5-op-depth.json holds both to the same states.
+ * Mirrors `MamoruV5Depth.depth(pool, token0, token1, bandTicks, window, long, in1, …)` for the three kinds of call. The
+ * engine sizes with the policy's own `opRoom` (remote-depth.ts), which also counts what is already used; this is the
+ * independent model the contract is held to, on the states of contracts/action-policy/test/fixtures/v5-op-depth.json.
  */
-export async function policyOpDepth(r: OpDepthReads, token0: Address, token1: Address, bandTicks: number, window: number, ring: number, in1: boolean): Promise<{ down: bigint; up: bigint }> {
-  if (r.observationCardinality < ring) return { down: 0n, up: 0n }
+export async function policyOpDepth(r: OpDepthReads, token0: Address, token1: Address, bandTicks: number, window: number, long: number, in1: boolean): Promise<V5Depth> {
   const delta = (((r.secondsPerLiquidityX128[1] - r.secondsPerLiquidityX128[0]) % U160) + U160) % U160
-  const cap = delta === 0n ? 0n : (BigInt(window) << 128n) / (delta + BigInt(window) + 1n)
+  const mean = delta === 0n ? 0n : (BigInt(window) << 128n) / (delta + BigInt(window) + 1n)
+  const worth = async (n: number, up: boolean, cap: bigint) => {
+    const d = await opWalk(r, cap, n, up)
+    if (up) return in1 ? d : quoteAtTick(clamp(r.tick + n + 1), d, token1, token0)
+    return in1 ? quoteAtTick(clamp(r.tick - n), d, token0, token1) : d
+  }
+  const min = (a: bigint, b: bigint) => (a < b ? a : b)
   const n = impactTicks(bandTicks)
-  let down = await opWalk(r, cap, n, false)
-  let up = await opWalk(r, cap, n, true)
-  if (in1) down = quoteAtTick(clamp(r.tick - n), down, token0, token1)
-  else up = quoteAtTick(clamp(r.tick + n + 1), up, token1, token0)
-  return { down, up }
+  // The budget token is token1 when `in1`: selling it moves the price up.
+  const exit = await worth(n, !in1, U160)
+  if (r.observationCardinality <= long) return { entry: { op: 0n, flow: 0n }, exit, provide: { op: 0n, flow: 0n } }
+  const entry = { op: await worth(n, in1, mean), flow: await worth(bandTicks, in1, mean) }
+  const provide = { op: min(entry.op, await worth(n, !in1, mean)), flow: min(entry.flow, await worth(bandTicks, !in1, mean)) }
+  return { entry, exit, provide }
 }

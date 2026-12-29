@@ -15,7 +15,7 @@ import { convertKey } from '../../decide/src/rerange/index.ts'
 import { address, entry, erc20Abi, mamoruActionPolicyV2Abi, swapRouter02Abi, baseRegistry } from '@mamoru/registry'
 import type { Execution } from '@mamoru/account/safe'
 import { FakeChain, Revert } from '../../rpc/test/fake-chain.ts'
-import { Engine, V4_SWAP_SIZE_DOWN_STEPS, type EngineSession } from './engine.ts'
+import { Engine, V4_SWAP_SIZE_DOWN_STEPS, assertDecreaseAlone, type EngineSession } from './engine.ts'
 
 const ACCOUNT = '0x00000000000000000000000000000000000000aa' as Address
 const POOL = 'pool:USDC/cbBTC/500'
@@ -233,3 +233,33 @@ describe('v5 converts go through the merged manage-any session (#189)', () => {
   })
 })
 
+// MamoruActionPolicyV5 measures the pool before the batch runs. The contract's side, through the EntryPoint, is
+// contracts/action-policy/test/V5SetupFork.t.sol (V5DecreaseThenSwapBase).
+describe('MamoruActionPolicyV5 (otto/mamoru#410): a decrease and a swap never share an operation', () => {
+  const call = (signature: string) => ({ callData: `${toFunctionSelector(signature)}${'00'.repeat(64)}` as Hex })
+  const DECREASE = call('function decreaseLiquidity((uint256,uint128,uint256,uint256,uint256))')
+  const COLLECT = call('function collect((uint256,address,uint128,uint128))')
+  const SWAPS = ['exactInputSingle((address,address,uint24,address,uint256,uint256,uint160))', 'exactInput((bytes,address,uint256,uint256))', 'exactOutputSingle((address,address,uint24,address,uint256,uint256,uint160))', 'exactOutput((bytes,address,uint256,uint256))', 'multicall(uint256,bytes[])', 'multicall(bytes[])'].map((s) => call(`function ${s}`))
+
+  test('every swap the router has, in either order; each on its own, and a decrease with its collect, go', () => {
+    for (const swap of SWAPS) {
+      expect(() => assertDecreaseAlone([DECREASE, COLLECT, swap])).toThrow('the swap is sent after it')
+      expect(() => assertDecreaseAlone([swap, DECREASE])).toThrow('the swap is sent after it')
+      assertDecreaseAlone([COLLECT, swap])
+    }
+    assertDecreaseAlone([DECREASE, COLLECT])
+  })
+
+  test('prepareCalls holds a V5 batch to it, and no other version\'s', async () => {
+    const mixed = { calls: [{ target: ACCOUNT, value: 0n, ...DECREASE }, { target: ACCOUNT, value: 0n, ...SWAPS[0]! }], expiresAt: null }
+    const prepare = (policy: PolicyVersion) =>
+      withEngine(policy, async (e) => {
+        const x = e as unknown as { prepareCallsOf: () => Promise<unknown>; prepareCalls: (...a: unknown[]) => Promise<unknown> }
+        x.prepareCallsOf = async () => mixed
+        return x.prepareCalls({}, 1n, 1n, session('manage-any'))
+      })
+    const on5 = withActionPolicy(conservadorLabV5, POLICY_V2, Object.values(V4_POOLS), { contractVersion: 5 })
+    await expect(prepare(on5)).rejects.toThrow('SESSION_ACTION_POLICY_MISMATCH')
+    expect(await prepare(V5)).toEqual(mixed)
+  })
+})

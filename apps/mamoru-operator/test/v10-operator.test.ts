@@ -172,6 +172,34 @@ describe('the owner transaction', () => {
     for (const d of uni) expect(decodeMamoruInitAny(d)).toMatchObject({ atSetup: false, init: { generation: 8n } })
   })
 
+  test('every permission the account still has enabled leaves in that same transaction, or nothing is prepared', async () => {
+    const stray = `0x${'f0'.repeat(32)}` as Hex
+    const move = async (over: Partial<AccountState>, enabledIds: string[] | null, from = v8) => {
+      const w = world(0n, cfg({}, { per_op_depth: ['k'] }))
+      const a = Object.assign(running(w, from), over)
+      ready(w)
+      chain(w, { [V3_BASE_PINNED.toLowerCase()]: 7n })
+      const asked: string[] = []
+      Object.assign(w.op, { enabledAt: async (_: AccountState, ids: Hex[]) => (asked.push(...ids), enabledIds && ids.map((id) => enabledIds.includes(id))) })
+      const r = await quiet(() => w.op.prepareRenew(ctx).catch((e: { code?: string }) => e))
+      return { a, asked, r: r.out as { code?: string; prepareId?: string }, held: () => priv(w.op).prepared.get((r.out as { prepareId: string }).prepareId)! }
+    }
+    // One the operator took for revoked, and that the chain still has enabled: a second budget on V3 beside V5's.
+    const left = await move({ revoked: [stray] }, [stray])
+    expect(left.asked).toEqual([stray])
+    expect(left.r).toMatchObject({ code: 'STOP_FIRST' })
+    // It reads disabled: the move goes on, and revokes every grant the account has.
+    const clean = await move({ revoked: [stray] }, [])
+    expect(clean.held().revokes!.length).toBe(clean.a.grants.length)
+    // Tracked as still enabled: it goes with the others.
+    const tracked = await move({ superseded: [stray] }, [stray])
+    expect(tracked.held().revokes!.map((x) => x.toLowerCase())).toContain(stray)
+    // It cannot be read: nothing is prepared.
+    expect((await move({ revoked: [stray] }, null)).r).toMatchObject({ code: 'GRANTS_UNREADABLE' })
+    // A renewal on V5 itself is held to it too: what is left may be on V3.
+    expect((await move({ revoked: [stray] }, [stray], v10)).r).toMatchObject({ code: 'STOP_FIRST' })
+  })
+
   test('a contract the account has used before steps by one, whatever the other is at: V3 at 3 after V5 at 9 takes 4', async () => {
     const v9 = resolveV9Policy('base', { ...env, MAMORU_GAS_POLICY_ADDRESS: registryAddress('MamoruGasPolicy', baseRegistry) }, pinned)!
     for (const [v3Gen, v5Gen, next] of [[3n, 9n, 4n], [0n, 9n, 10n]] as const) {
@@ -185,41 +213,40 @@ describe('the owner transaction', () => {
 })
 
 describe('the engine sizes to V5\'s bound', () => {
-  const L = 10n ** 18n
-  /** Every pool: `held` observations, at rest at L. */
-  function pools(w: ReturnType<typeof world>, held: number) {
-    const reads: string[] = []
-    priv(w.op).client.readContract = async (a) => {
-      reads.push(a.functionName)
-      if (a.functionName === 'slot0') return [sqrtRatioAtTick(0), 0, 0, held, held, 0, true]
-      if (a.functionName === 'liquidity') return L
-      if (a.functionName === 'tickSpacing') return 60
-      if (a.functionName === 'ticks') return [0n, 0n]
-      if (a.functionName === 'observe') return [[0n, 0n], (a.args![0] as number[]).map((ago) => (1n << 150n) - (BigInt(ago) << 128n) / L)]
-      throw new Error(`unexpected ${a.functionName}`)
-    }
-    return reads
-  }
-
-  test('a v10 account gets a room for every pool that takes money, from the pool alone; a v8 one gets none', async () => {
+  test('a v10 account asks the policy for its own room, by kind of op, at the block of the review and at every review; a v8 one asks nothing', async () => {
     const w = world(0n, cfg({}, {}))
-    const reads = pools(w, 1_800)
-    const room = await priv(w.op).opRoomFor(running(w, v10)).opRoom!(100n)
+    const asked: { address: string; args: readonly unknown[]; blockNumber?: bigint }[] = []
+    let answer: readonly bigint[] = [100_000_000n, 50_000_000n, 40_000_000n]
+    priv(w.op).client.readContract = async (a) => {
+      expect(a.functionName).toBe('opRoom')
+      asked.push(a as never)
+      return answer
+    }
+    const acc = running(w, v10)
+    const room = await priv(w.op).opRoomFor(acc).opRoom!(100n)
     expect(room.map((r) => r.pool).sort()).toEqual(['pool:USDC/USDT/100', 'pool:USDC/cbBTC/500', 'pool:WETH/USDC/3000'])
-    const by = Object.fromEntries(room.map((r) => [r.pool, r.room]))
-    // 10 ticks of the 100-tick bands, 1 of the 10-tick one.
-    expect(Number(by['pool:WETH/USDC/3000']! * 100n / by['pool:USDC/USDT/100']!) / 100).toBeCloseTo(10, 0)
-    // L x (1.0001^(10/2) - 1) x 80 %.
-    expect(Number(by['pool:WETH/USDC/3000']!) / 1e18).toBeCloseTo((1.0001 ** 5 - 1) * 0.8, 6)
-    expect(reads).not.toContain('configOf')
+    const by = Object.fromEntries(room.map((r) => [r.pool, r]))
+    // [down, up, provide] less the margin: USDC is token0 of cbBTC's pool (a buy sells it: down) and token1 of WETH's (up).
+    expect(by['pool:USDC/cbBTC/500']).toEqual({ pool: 'pool:USDC/cbBTC/500', room: 80_000_000n, sale: 40_000_000n, provide: 32_000_000n })
+    expect(by['pool:WETH/USDC/3000']).toEqual({ pool: 'pool:WETH/USDC/3000', room: 40_000_000n, sale: 80_000_000n, provide: 32_000_000n })
+    for (const a of asked) expect([a.address.toLowerCase(), String(a.args[0]).toLowerCase(), a.blockNumber]).toEqual([V5_FAKE.toLowerCase(), acc.ctx.address.toLowerCase(), 100n])
+    // Nothing is kept: after the account's own decrease the next review reads again.
+    answer = [0n, 0n, 0n]
+    expect((await priv(w.op).opRoomFor(acc).opRoom!(101n)).map((r) => [r.room, r.sale, r.provide])).toEqual([[0n, 0n, 0n], [0n, 0n, 0n], [0n, 0n, 0n]])
+    expect(asked.length).toBe(6)
     expect(priv(w.op).opRoomFor(running(w, v8))).toEqual({})
   })
 
-  test('a pool with fewer observations than V5 asks has no room, so nothing priced is sent to it', async () => {
+  test('a pool whose room cannot be read has none this review: what V5 would refuse is not sent blind', async () => {
     const w = world(0n, cfg({}, {}))
-    const reads = pools(w, 1_799)
-    expect((await priv(w.op).opRoomFor(running(w, v10)).opRoom!(100n)).map((r) => r.room)).toEqual([0n, 0n, 0n])
-    expect(reads).not.toContain('observe')
+    priv(w.op).client.readContract = async (a) => {
+      if (String(a.args![1]).toLowerCase() === registryAddress('pool:WETH/USDC/3000', baseRegistry).toLowerCase()) throw new Error('rpc down')
+      return [100n, 100n, 100n]
+    }
+    const { out } = await quiet(() => priv(w.op).opRoomFor(running(w, v10)).opRoom!(100n))
+    const by = Object.fromEntries(out!.map((r) => [r.pool, r]))
+    expect(by['pool:WETH/USDC/3000']).toEqual({ pool: 'pool:WETH/USDC/3000', room: 0n, sale: 0n, provide: 0n })
+    expect(by['pool:USDC/cbBTC/500']!.room).toBe(80n)
   })
 })
 

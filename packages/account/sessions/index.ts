@@ -347,6 +347,11 @@ export type V4Deployment = { actionPolicy: Address; gasPolicy: Address; gasCaps:
 export function v4DeploymentOf(policy: PolicyVersion): V4Deployment | null {
   const ap = policy.actionPolicy
   if (!ap?.gasPolicy) return null
+  // otto/mamoru#410: a MamoruPauseGate reads the pause of the one policy it was deployed with. The one the registry pins is
+  // MamoruActionPolicyV3's: on a V5 approval a guardian's pause would leave the bridge-out session running.
+  if (ap.pauseGate && ap.contractVersion === 5 && !(ap.pauseGateOf && isAddressEqual(ap.pauseGateOf, ap.address))) {
+    throw new ReasonError('SESSION_ACTION_POLICY_MISMATCH', `${policy.policyId}: MamoruPauseGate ${ap.pauseGate} is bound to ${ap.pauseGateOf ?? 'a policy nobody read'}, not to MamoruActionPolicyV5 ${ap.address}`)
+  }
   return { actionPolicy: ap.address, gasPolicy: ap.gasPolicy.address, gasCaps: ap.gasPolicy.caps, ...(ap.pauseGate && (ap.contractVersion === 2 || ap.contractVersion === 3 || ap.contractVersion === 5) ? { pauseGate: ap.pauseGate } : {}) }
 }
 

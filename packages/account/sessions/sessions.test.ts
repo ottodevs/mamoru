@@ -281,6 +281,18 @@ describe('otto/mamoru#213: bridge-out takes MamoruPauseGate and MamoruGasPolicy,
     expect(() => toSmartSession(other as SessionGrant)).toThrow('needs requiresPauseGate')
   })
 
+  test('otto/mamoru#410: no V5 approval is built with a gate bound to another policy, or to one nobody read', () => {
+    const [V5, V3, P] = ['0x00000000000000000000000000000000000000f5', '0x00000000000000000000000000000000000000f3', '0x00000000000000000000000000000000000000f9'] as const
+    const on = (over: object) => ({ ...conservadorLiveV6, actionPolicy: { address: V5 as `0x${string}`, bandTicksByPool: {}, anchorByPool: {}, gasPolicy: { address: G, caps: V4_GAS_CAPS }, contractVersion: 5 as const, ...over } })
+    // MamoruPauseGate.ACTION_POLICY() is fixed at its deployment: the registry's reads V3's pause, not V5's.
+    expect(() => v4DeploymentOf(on({ pauseGate: P, pauseGateOf: V3 }) as never)).toThrow('SESSION_ACTION_POLICY_MISMATCH')
+    expect(() => v4DeploymentOf(on({ pauseGate: P }) as never)).toThrow('not to MamoruActionPolicyV5')
+    expect(v4DeploymentOf(on({ pauseGate: P, pauseGateOf: V5 }) as never)).toMatchObject({ actionPolicy: V5, pauseGate: P })
+    expect(v4DeploymentOf(on({}) as never)).toEqual({ actionPolicy: V5, gasPolicy: G, gasCaps: V4_GAS_CAPS })
+    // V3 stays as it is.
+    expect(v4DeploymentOf(on({ address: V3, contractVersion: 3, pauseGate: P }) as never)?.pauseGate).toBe(P)
+  })
+
   test('the gate is handed out only for MamoruActionPolicyV2 (contractVersion 2): otherwise bridge-out fails closed', () => {
     const base = { ...conservadorLiveV6, actionPolicy: { address: A, bandTicksByPool: {}, gasPolicy: { address: G, caps: V4_GAS_CAPS }, pauseGate: P } }
     expect(v4DeploymentOf(base)?.pauseGate).toBeUndefined()
