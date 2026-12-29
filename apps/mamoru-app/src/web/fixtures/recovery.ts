@@ -1,6 +1,6 @@
 // otto/mamoru#497, dev only: the recovery screens without a server, a chain or a passkey. `?recover=<case>`: the state the
 // attempt is in (`flow`: it starts and waits). The password "wrong" does not open the file, "other" is another account's
-// file, "behind" asks about a network that stays behind; the passkey prompt is closed the first time with `&nopasskey`.
+// file (known only by the server), "behind" asks about a network that stays behind; the passkey prompt is closed the first time with `&nopasskey`.
 import type { Address } from '@mamoru/domain'
 import type { RecoveryClient, RecoveryProgress, RecoveryTarget } from '../lib/recovery-flow.ts'
 import { FIXTURE_ADDRESS } from './empty-account.ts'
@@ -32,6 +32,7 @@ export function progressFixture(state: Exclude<RecoveryCase, 'gone' | 'unread'>,
 export function recoveryFixture(which: RecoveryCase, delay: <T>(v: T) => Promise<T>, closedOnce = false): RecoveryClient {
   let closed = !closedOnce
   let state = which
+  let alone: RecoveryProgress | null = null
   const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
   const open = async (password: string) => {
     await wait(700)
@@ -39,6 +40,10 @@ export function recoveryFixture(which: RecoveryCase, delay: <T>(v: T) => Promise
     if (password === 'other') throw failed('RECOVERY_NOT_OFFERED')
   }
   return {
+    check: async ({ password }) => {
+      await wait(300)
+      if (password === 'wrong') throw failed('wrong-password')
+    },
     createPasskey: async () => {
       await wait(500)
       if (!closed) {
@@ -55,10 +60,11 @@ export function recoveryFixture(which: RecoveryCase, delay: <T>(v: T) => Promise
     },
     one: async ({ password }) => {
       await open(password)
-      state = 'waiting'
-      const p = progressFixture('waiting')
-      return { attempt: 'fixture-one', progress: { ...p, targets: p.targets.slice(2) } }
+      // The first recovery with its own dates, still split while the last network waits.
+      const first = progressFixture('split')
+      alone = { ...first, targets: [...first.targets.slice(0, 2), progressFixture('waiting').targets[2]!] }
+      return { attempt: 'fixture', progress: alone }
     },
-    progress: () => (state === 'unread' ? Promise.reject(failed('RECOVERY_UNAVAILABLE')) : delay(state === 'gone' ? null : progressFixture(state))),
+    progress: () => (state === 'unread' ? Promise.reject(failed('RECOVERY_UNAVAILABLE')) : delay(alone ?? (state === 'gone' ? null : progressFixture(state)))),
   }
 }

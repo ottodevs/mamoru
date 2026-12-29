@@ -1,7 +1,7 @@
 // otto/mamoru#512, #497, behind the /ops flag recovery_alert_banner: a recovery started on one of the owner's Safes, as the
 // operator's watch reported it. One band for all of them, the same as any other notice there, with the live passkey's cancel
 // (the same two steps as the Security panel, lib/account-security.ts prepareCancel + approveCancel). Every Safe has its own
-// request, so each one is cancelled by itself, one after another. A cancel that went through is written back by the Worker, so
+// request, and only the one on the Base Safe has its cancel here until the others get theirs (otto/mamoru#613). A cancel that went through is written back by the Worker, so
 // the request goes on the next read; the band then says so until the owner moves on.
 import type { Address, RecoveryRequestView } from '@mamoru/domain'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
@@ -17,21 +17,31 @@ import { SignBanner } from './sign-banner.tsx'
 type Lib = typeof import('../lib/account-security.ts')
 const lib = (): Promise<Lib> => import('../lib/account-security.ts')
 
-const day = (iso: string) => (Number.isFinite(Date.parse(iso)) ? new Date(iso).toLocaleDateString('en-GB', { day: 'numeric', month: 'long' }) : iso)
+/** The day and the hour: it is a deadline to cancel. */
+const when = (iso: string) => {
+  if (!Number.isFinite(Date.parse(iso))) return iso
+  const d = new Date(iso)
+  return `${d.toLocaleDateString('en-GB', { day: 'numeric', month: 'long' })} at ${d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}`
+}
+const over = (iso: string) => Date.parse(iso) <= Date.now()
 
 export const recoveryNoticeCopy = {
   kicker: 'Account recovery',
   title: 'Someone is recovering your account.',
-  sub: (executeAfter: string) => `On ${day(executeAfter)} a new passkey takes over and yours stops working. If you did not start this, cancel it now.`,
+  sub: (executeAfter: string) => `${over(executeAfter) ? 'At any moment' : `On ${when(executeAfter)}`} a new passkey takes over and yours stops working. If you did not start this, cancel it now.`,
   /** No cancel from here: another network, or an account that is only looked at. */
-  subOnly: (chain: string, executeAfter: string) => `On ${day(executeAfter)} a new passkey takes over on ${chain} and the old ones stop working there.`,
+  subOnly: (chain: string, executeAfter: string) => `${over(executeAfter) ? 'At any moment' : `On ${when(executeAfter)}`} a new passkey takes over on ${chain} and the old ones stop working there.`,
+  /** This device started it: the new passkey may be the one that signed in, while other networks still wait. */
+  mine: 'Your recovery is not finished yet.',
+  mineSub: (chain: string, executeAfter: string) => (over(executeAfter) ? `Your new passkey works on ${chain} at any moment.` : `Your new passkey works on ${chain} on ${when(executeAfter)}.`),
+  mineCancel: (chain: string) => `Cancel it on ${chain}`,
   notMe: "It wasn't me: cancel",
   /** More than one network: the button says which one it cancels. */
   cancelOn: (chain: string) => `It wasn't me: cancel on ${chain}`,
   confirm: 'Confirm with passkey',
   preparing: 'Preparing',
   waitingPasskey: 'Waiting for passkey',
-  on: (chain: string, executeAfter: string) => `${chain}: until ${day(executeAfter)}`,
+  on: (chain: string, executeAfter: string) => (over(executeAfter) ? `${chain}: at any moment` : `${chain}: until ${when(executeAfter)}`),
   offOn: (chain: string) => `${chain}: cancelled`,
   cancelled: 'Cancelled. Your account stays as it was.',
   /** Another request ended while this was open, and not by a cancel from here. */
@@ -52,9 +62,10 @@ const idOf = (r: RecoveryRequestView) => `${r.chainId}:${r.safe.toLowerCase()}:$
 
 /**
  * `cancelOn`: the Base Safe's address when the viewer may act (the owner, not an /ops view): the request on it has the cancel.
- * `onCancelled` keeps the band on the page once nothing waits any more, `onSecurity` leaves it.
+ * `mine`: this device started the recovery. `onCancelled` keeps the band on the page once nothing waits any more, `onSecurity`
+ * leaves it.
  */
-export function RecoveryNotice({ requests, accountKey, cancelOn, onCancelled, onSecurity }: { requests: readonly RecoveryRequestView[]; accountKey: string; cancelOn: Address | null; onCancelled: () => void; onSecurity: () => void }) {
+export function RecoveryNotice({ requests, accountKey, cancelOn, mine = false, onCancelled, onSecurity }: { mine?: boolean; requests: readonly RecoveryRequestView[]; accountKey: string; cancelOn: Address | null; onCancelled: () => void; onSecurity: () => void }) {
   const api = useApi()
   const qc = useQueryClient()
   const [step, setStep] = useState<Flow>({ kind: 'idle' })
@@ -117,9 +128,9 @@ export function RecoveryNotice({ requests, accountKey, cancelOn, onCancelled, on
     <SignBanner
       testid="recovery-note"
       kicker={recoveryNoticeCopy.kicker}
-      sentence={recoveryNoticeCopy.title}
-      sub={can ? recoveryNoticeCopy.sub(first.executeAfter) : recoveryNoticeCopy.subOnly(first.chain, first.executeAfter)}
-      label={flow.kind === 'ready' ? recoveryNoticeCopy.confirm : lines.length > 1 && target ? recoveryNoticeCopy.cancelOn(target.chain) : recoveryNoticeCopy.notMe}
+      sentence={mine ? recoveryNoticeCopy.mine : recoveryNoticeCopy.title}
+      sub={mine ? recoveryNoticeCopy.mineSub(first.chain, first.executeAfter) : can ? recoveryNoticeCopy.sub(first.executeAfter) : recoveryNoticeCopy.subOnly(first.chain, first.executeAfter)}
+      label={flow.kind === 'ready' ? recoveryNoticeCopy.confirm : mine && target ? recoveryNoticeCopy.mineCancel(target.chain) : lines.length > 1 && target ? recoveryNoticeCopy.cancelOn(target.chain) : recoveryNoticeCopy.notMe}
       busy={flow.kind === 'busy' ? flow.what : null}
       disabled={!mod || !credential}
       btnTestid={flow.kind === 'ready' ? 'recovery-cancel-approve' : 'recovery-cancel'}

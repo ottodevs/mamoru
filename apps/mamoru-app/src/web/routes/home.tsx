@@ -27,6 +27,7 @@ import { useDestination } from '../lib/ens.ts'
 import { decimalsOf, formatUnits, shortHex } from '../lib/format.ts'
 import { belowMinimumOf, cbbtcPrice, ceilCents, DUST_USDC, humanMessage, MIN_ENTRY_USDC, moneyTotal, overCapOf, wholeMoney, split, usd, usdExactInput, usdInput, usdPlain, type Holding, type Split } from '../lib/money.ts'
 import { homeNotice, ownersFirst } from '../lib/notices.ts'
+import { savedAttempt } from '../lib/recovery-flow.ts'
 import { activationLive, everStarted, needsRetry, TERMINAL } from '../lib/ops.ts'
 import { BUCKET_LABEL, HISTORY_BUCKETS, historyRows, type HistoryBucket, type HistoryRow } from '../lib/history.ts'
 import { detailHead, EntryDetail, Sheet } from '../components/activity-detail.tsx'
@@ -2269,6 +2270,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
         key={sessionData!.accountKey!}
         requests={recoveryAsks}
         accountKey={sessionData!.accountKey!}
+        mine={!sessionData!.readOnly && !!sessionData!.address && savedAttempt()?.account.toLowerCase() === sessionData!.address.toLowerCase()}
         cancelOn={sessionData!.readOnly ? null : ((sessionData!.address as Hex0x | undefined) ?? null)}
         onCancelled={() => setRecoveryOff(sessionData!.accountKey!)}
         onSecurity={() => {

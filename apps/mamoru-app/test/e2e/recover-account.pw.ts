@@ -53,19 +53,69 @@ test('the account step: the kit fills it, the recovery file is told apart, half 
   await expect(heading(page)).toHaveText('Your recovery file')
 })
 
-test('a wrong password goes back to the file with the passkey kept, and the second try starts it', async ({ page }) => {
+test('a wrong password is told before a passkey is made', async ({ page }) => {
+  await open(page)
+  await page.getByTestId('recover-address').fill(ACCOUNT)
+  await page.getByTestId('recover-continue').click()
+  await page.getByTestId('recover-file').setInputFiles(json('kit.json', { chainId: 8453, setup: {}, address: ACCOUNT }))
+  await expect(page.getByTestId('recover-error')).toContainText('This is not a recovery file')
+  await page.getByTestId('recover-file').setInputFiles(FILE)
+  await page.getByTestId('recover-password').fill('wrong')
+  await page.getByTestId('recover-use-file').click()
+  await expect(page.getByTestId('recover-error')).toContainText('The password does not open this file')
+  await expect(heading(page)).toHaveText('Your recovery file')
+  await page.getByTestId('recover-password').fill('the right one')
+  await page.getByTestId('recover-use-file').click()
+  await expect(heading(page)).toHaveText('A new passkey')
+})
+
+test('the file of another account goes back to the file, and the passkey waits for the right one', async ({ page }) => {
   await open(page, 'flow', '&nopasskey')
-  await toPasskey(page, 'wrong')
+  await toPasskey(page, 'other')
   // The prompt closed once: nothing was made.
   await page.getByTestId('recover-create').click()
   await expect(page.getByTestId('recover-error')).toContainText('No passkey was made')
   await page.getByTestId('recover-create').click()
   await page.getByTestId('recover-start').click()
-  await expect(page.getByTestId('recover-error')).toContainText('Your new passkey is kept.')
+  await expect(page.getByTestId('recover-error')).toContainText('This file does not recover this account')
   await page.getByTestId('recover-password').fill('the right one')
   await page.getByTestId('recover-use-file').click()
   await page.getByTestId('recover-start').click()
   await expect(sheet(page)).toHaveAttribute('data-state', 'waiting', { timeout: 15_000 })
+})
+
+test('a network left behind is recovered alone: a wrong password stays, and Back leaves nothing in the page', async ({ page }) => {
+  await page.goto('/?fresh&signin=true&recover=split')
+  await page.evaluate((account) => localStorage.setItem('mamoru.recovery', JSON.stringify({ account, attempt: 'fixture' })), ACCOUNT)
+  await page.reload()
+  await page.getByRole('button', { name: 'See your recovery' }).click()
+  await page.getByTestId('recover-one').click()
+  await page.getByTestId('recover-file').setInputFiles(FILE)
+  await page.getByTestId('recover-password').fill('wrong')
+  await page.getByTestId('recover-use-file').click()
+  await expect(page.getByTestId('recover-error')).toContainText('The password does not open this file')
+  await page.getByTestId('recover-back').click()
+  await expect(page.locator('input')).toHaveCount(0)
+  await page.getByTestId('recover-one').click()
+  await expect(page.getByTestId('recover-password')).toHaveValue('')
+  await page.getByTestId('recover-file').setInputFiles(FILE)
+  await page.getByTestId('recover-password').fill('the right one')
+  await page.getByTestId('recover-use-file').click()
+  // The whole recovery, not the one network: the way in stays.
+  await expect(page.getByTestId('recover-one')).toHaveCount(0)
+  await expect(page.locator('[data-testid^="recover-net-"]')).toHaveCount(3)
+  await expect(page.getByTestId('recover-signin')).toBeVisible()
+  await expect(sheet(page)).toContainText('The other networks are finishing.')
+})
+
+test('a recovery that ended in other hands can be forgotten on this device', async ({ page }) => {
+  await page.goto('/?fresh&signin=true&recover=taken')
+  await page.evaluate((account) => localStorage.setItem('mamoru.recovery', JSON.stringify({ account, attempt: 'fixture' })), ACCOUNT)
+  await page.reload()
+  await page.getByRole('button', { name: 'See your recovery' }).click()
+  await page.getByTestId('recover-forget').click()
+  await expect(sheet(page)).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Recover your account' })).toBeVisible()
 })
 
 test('a network that stays behind is asked about; no sends nothing', async ({ page }) => {
@@ -110,7 +160,7 @@ test('closed while it starts, or while it asks: the sheet closes, and what was s
   await page.evaluate(() => localStorage.clear())
   await open(page)
   await toPasskey(page, 'behind')
-  await page.getByTestId('recover-create').click()
+  // The passkey made before is found: no second one.
   await page.getByTestId('recover-start').click()
   await expect(page.getByTestId('recover-leave')).toBeVisible()
   await page.keyboard.press('Escape')

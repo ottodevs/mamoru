@@ -1,9 +1,10 @@
 // otto/mamoru#497: the recovery screens' real client (lib/recovery-flow.ts RecoveryClient), its own chunk: the passkey, the
 // file's key and the Worker's /api/recovery routes, none of it before somebody asks to recover an account.
 import type { Address } from '@mamoru/domain'
-import { RecoveryRequestError, startRecoveryWithFile, type NewPasskey } from './guardian-recovery.ts'
+import { RecoveryRequestError, type NewPasskey } from './guardian-recovery.ts'
 import { base64url, createOwnerPasskey, labelPasskey, PasskeyError } from './passkey.ts'
 import { isPasskeyCancel } from './passkey-sign.ts'
+import { withDecryptedKey } from './recovery-file.ts'
 import type { RecoveryClient } from './recovery-flow.ts'
 
 /**
@@ -26,11 +27,13 @@ async function createPasskey(account: Address): Promise<NewPasskey> {
   }
 }
 
-// TODO(#613 C2, C3): `start`, `one` and `progress` take the shapes of the recovery on every Safe when its routes land.
+// TODO(#613 C2, C3): `ahead`, `start`, `one` and `progress` come with the routes of the recovery on every Safe. Until then nothing
+// here signs or sends, and the Worker does not offer the screens (AppConfig.recovery).
 const pending = () => Promise.reject(new RecoveryRequestError('RECOVERY_UNAVAILABLE', 'Mamoru did not answer.'))
 export const recoveryClient: RecoveryClient = {
   createPasskey,
-  start: startRecoveryWithFile as unknown as RecoveryClient['start'],
+  check: ({ file, password }) => withDecryptedKey(file, password, () => undefined),
+  start: pending,
   one: pending,
   progress: pending,
 }

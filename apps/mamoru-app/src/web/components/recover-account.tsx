@@ -8,7 +8,7 @@ import type { Address } from '@mamoru/domain'
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { shortAddress } from '../lib/passkey.ts'
 import type { NewPasskey } from '../lib/guardian-recovery.ts'
-import { accountOf, accountOfKit, dayOf, listOf, recoveryCopy as copy, forgetAttempt, recoveryProblem, savedAttempt, saveAttempt, strokeOf, type LeftOutSafe, type RecoveryClient, type RecoveryProblem, type RecoveryProgress, type RecoveryTarget } from '../lib/recovery-flow.ts'
+import { accountOf, accountOfKit, dayOf, forgetAttempt, isRecoveryFile, keepPasskey, keptPasskey, type LeftOutSafe, listOf, type RecoveryClient, recoveryCopy as copy, type RecoveryProblem, recoveryProblem, type RecoveryProgress, type RecoveryTarget, saveAttempt, savedAttempt, strokeOf } from '../lib/recovery-flow.ts'
 import { InkHead, type InkStep } from './ink-sheet.tsx'
 import { Modal } from './ui.tsx'
 import '../recover.css'
@@ -46,7 +46,6 @@ function FilePick({ id, label, name, none, bad = false, onPick, testid }: { id: 
           id={id}
           type="file"
           className="sr-only"
-          accept="application/json,.json"
           aria-labelledby={`${id}-a ${id}-l`}
           aria-invalid={bad || undefined}
           data-testid={testid}
@@ -68,8 +67,6 @@ const Alarm = ({ children }: { children: ReactNode }) => (
 
 type Leave = { safes: LeftOutSafe[]; answer: (go: boolean) => void }
 
-/** Passkeys made on this page, by account: a sheet closed and opened again does not ask for another one. Public keys only. */
-const madeHere = new Map<Address, NewPasskey>()
 /** Nothing more to ask about: the answer does not change. */
 const OVER: readonly RecoveryProgress['state'][] = ['bound', 'dropped']
 
@@ -84,7 +81,7 @@ export function RecoverAccount({ client, offered, onClose, onSignIn }: { client:
   const [password, setPassword] = useState('')
   const [show, setShow] = useState(false)
   const [made, setMade] = useState<NewPasskey | null>(null)
-  const [busy, setBusy] = useState<'creating' | 'starting' | null>(null)
+  const [busy, setBusy] = useState<'opening' | 'creating' | 'starting' | null>(null)
   const [problem, setProblem] = useState<RecoveryProblem | null>(null)
   const [leave, setLeave] = useState<Leave | null>(null)
   const [attempt, setAttempt] = useState<string | null>(saved?.attempt ?? null)
@@ -127,6 +124,10 @@ export function RecoverAccount({ client, offered, onClose, onSignIn }: { client:
   }, [leave])
 
   useEffect(() => {
+    if (at === 'passkey' && account) client.ahead?.(account)
+  }, [at, account, client])
+
+  useEffect(() => {
     if (at !== 'wait' || !account || !attempt) return
     let on = true
     let asking = false
@@ -143,7 +144,10 @@ export function RecoverAccount({ client, offered, onClose, onSignIn }: { client:
         setProgress(p)
         over = !!p && OVER.includes(p.state)
         // Over: the sign-in card offers a recovery again, not this one.
-        if (p?.state === 'bound') forgetAttempt({ account, attempt })
+        if (p?.state === 'bound') {
+          forgetAttempt({ account, attempt })
+          keepPasskey(account, null)
+        }
       } catch {
         if (on) setUnread('unread')
       } finally {
@@ -177,7 +181,7 @@ export function RecoverAccount({ client, offered, onClose, onSignIn }: { client:
     if (!a) return setProblem({ at: 'account', text: copy.addressWrong })
     // Another account: its own passkey, and nothing of the file given for the first one.
     if (a !== account) {
-      setMade(madeHere.get(a) ?? null)
+      setMade(keptPasskey(a))
       dropFile()
     }
     picks.current++
@@ -196,7 +200,7 @@ export function RecoverAccount({ client, offered, onClose, onSignIn }: { client:
     const p = await readJson(f)
     if (n !== fileReads.current) return
     setFile(p)
-    setProblem(p.json === undefined ? { at: 'file', text: copy.notAFile } : null)
+    setProblem(isRecoveryFile(p.json) ? null : { at: 'file', text: copy.notAFile })
   }
 
   const started = (a: Address, s: { attempt: string; progress: RecoveryProgress }) => {
@@ -208,7 +212,6 @@ export function RecoverAccount({ client, offered, onClose, onSignIn }: { client:
     setNow(Date.now())
     // Done with: the file and its password do not stay in the page.
     dropFile()
-    madeHere.delete(a)
     setOne(null)
     go('wait')
   }
@@ -218,13 +221,24 @@ export function RecoverAccount({ client, offered, onClose, onSignIn }: { client:
     if (p.at === 'file' || p.at === 'password') go('file', p)
     else setProblem(p)
   }
-  const useFile = (e: FormEvent) => {
+  const useFile = async (e: FormEvent) => {
     e.preventDefault()
+    if (busy) return
     if (!file) return setProblem({ at: 'file', text: copy.noFile })
-    if (file.json === undefined) return setProblem({ at: 'file', text: copy.notAFile })
+    if (!isRecoveryFile(file.json)) return setProblem({ at: 'file', text: copy.notAFile })
     if (!password) return setProblem({ at: 'password', text: copy.noPassword })
-    if (one) return void startOne(one)
-    go('passkey')
+    if (one) return startOne(one)
+    const n = fileReads.current
+    setBusy('opening')
+    setProblem(null)
+    try {
+      await client.check({ file: file.json, password })
+      if (live.current && n === fileReads.current) go('passkey')
+    } catch (e) {
+      if (live.current) setProblem(recoveryProblem(e, !!made))
+    } finally {
+      if (live.current) setBusy(null)
+    }
   }
   const startOne = async (target: RecoveryTarget) => {
     if (!account || !file || busy) return
@@ -234,8 +248,7 @@ export function RecoverAccount({ client, offered, onClose, onSignIn }: { client:
       started(account, await client.one({ account, target: { chainId: target.chainId, safe: target.safe }, file: file.json, password }))
     } catch (e) {
       if (!live.current) return
-      const p = recoveryProblem(e, false)
-      setProblem(p.at === 'passkey' ? { at: 'file', text: p.text } : p)
+      setProblem(recoveryProblem(e, false))
     } finally {
       if (live.current) setBusy(null)
     }
@@ -247,7 +260,7 @@ export function RecoverAccount({ client, offered, onClose, onSignIn }: { client:
     try {
       // The prompt starts straight from this tap.
       const p = await client.createPasskey(account)
-      madeHere.set(account, p)
+      keepPasskey(account, p)
       if (live.current) setMade(p)
     } catch (e) {
       fail(e, false)
@@ -290,9 +303,15 @@ export function RecoverAccount({ client, offered, onClose, onSignIn }: { client:
     setAttempt(null)
     setProgress(null)
     setUnread(null)
+    // Chosen again, the account finds the passkey made for it.
     setMade(null)
+    setAccount(null)
     setOne(null)
     go('account')
+  }
+  const forget = () => {
+    if (account && attempt) forgetAttempt({ account, attempt })
+    onClose()
   }
   // Closed in the middle of the question: the answer is no, and nothing is sent.
   useEffect(() => () => question.current?.answer(false), [])
@@ -317,9 +336,9 @@ export function RecoverAccount({ client, offered, onClose, onSignIn }: { client:
                 : progress.state === 'home_ready'
                   ? [copy.someReady(n!.done, n!.of), copy.readyWhy]
                   : progress.state === 'split'
-                    ? [copy.someReady(n!.done, n!.of), copy.splitWhy]
+                    ? [copy.someReady(n!.done, n!.of), progress.targets.some((t) => t.state === 'left-behind') ? copy.splitWhy : copy.readyWhy]
                     : progress.state === 'bound'
-                      ? [copy.recovered, progress.leftOut.length ? copy.recoveredSomeWhy(listOf(progress.leftOut.map((s) => s.network))) : copy.recoveredWhy]
+                      ? [copy.recovered, progress.leftOut.length ? copy.recoveredSomeWhy(progress.leftOut.map((s) => s.network)) : copy.recoveredWhy]
                       : progress.state === 'taken'
                         ? [copy.taken, copy.takenWhy]
                         : progress.state === 'dropped'
@@ -336,6 +355,15 @@ export function RecoverAccount({ client, offered, onClose, onSignIn }: { client:
     <div className="ink-acts">
       <button type="button" className="ink-act" onClick={onSignIn} data-testid="recover-signin">
         {copy.signIn}
+      </button>
+    </div>
+  )
+  // Nothing more comes for this attempt: another one where it can help, or the sign-in card without it.
+  const restarts = offered && progress?.state !== 'taken'
+  const endButton = (
+    <div className="ink-acts">
+      <button type="button" className="ink-alt" onClick={restarts ? again : forget} data-testid={restarts ? 'recover-again' : 'recover-forget'}>
+        {restarts ? copy.again : copy.forget}
       </button>
     </div>
   )
@@ -373,7 +401,7 @@ export function RecoverAccount({ client, offered, onClose, onSignIn }: { client:
         </div>
       </form>
     ) : at === 'file' ? (
-      <form className="rc-form" onSubmit={useFile} noValidate>
+      <form className="rc-form" onSubmit={(e) => void useFile(e)} noValidate>
         <FilePick id="rc-file" label={copy.fileName} name={file?.name ?? null} none={copy.fileNone} bad={problem?.at === 'file'} onPick={(f) => void pickFile(f)} testid="recover-file" />
         <div className="ink-field">
           <label htmlFor="rc-password">{copy.password}</label>
@@ -383,6 +411,12 @@ export function RecoverAccount({ client, offered, onClose, onSignIn }: { client:
               type={show ? 'text' : 'password'}
               autoComplete="off"
               autoCapitalize="off"
+              autoCorrect="off"
+              readOnly={busy !== null}
+              // The file's password, not this site's: a password manager does not save it as one.
+              data-1p-ignore=""
+              data-bwignore=""
+              data-lpignore="true"
               spellCheck={false}
               value={password}
               aria-invalid={problem?.at === 'password' || undefined}
@@ -400,14 +434,14 @@ export function RecoverAccount({ client, offered, onClose, onSignIn }: { client:
         <Alarm>{problem?.text}</Alarm>
         <div className="ink-acts">
           <button type="submit" className="ink-act" disabled={busy !== null} aria-busy={busy !== null || undefined} data-testid="recover-use-file">
-            {one ? (busy ? copy.starting : copy.start) : copy.continue}
+            {busy ? copy[busy] : one ? copy.start : copy.continue}
           </button>
         </div>
       </form>
     ) : at === 'passkey' ? (
       leave ? (
         <div data-testid="recover-leave">
-          <h3 tabIndex={-1}>{copy.leaveTitle(listOf(leave.safes.map((s) => s.network)))}</h3>
+          <h3 tabIndex={-1}>{copy.leaveTitle(leave.safes.map((s) => s.network))}</h3>
           {new Set(leave.safes.map((s) => s.reason)).size === 1 ? (
             <p className="ink-sub">{copy.leaveWhy[leave.safes[0]!.reason]}</p>
           ) : (
@@ -463,7 +497,7 @@ export function RecoverAccount({ client, offered, onClose, onSignIn }: { client:
             </li>
           ))}
         </ul>
-        {progress.state === 'waiting' || progress.state === 'staging' ? <p className="rc-rest">{copy.waitNote}</p> : null}
+        {progress.state === 'waiting' && progress.readyAt ? <p className="rc-rest">{copy.waitNote}</p> : null}
         {unread ? <p className="ink-note">{copy[unread]}</p> : null}
         {canSignIn ? <div className="ink-flow">{signInButton}</div> : null}
         {progress.state === 'taken' ? (
@@ -473,22 +507,10 @@ export function RecoverAccount({ client, offered, onClose, onSignIn }: { client:
             </a>
           </div>
         ) : null}
-        {offered && (progress.state === 'dropped' || progress.state === 'ended') ? (
-          <div className="ink-flow">
-            <div className="ink-acts">
-              <button type="button" className="ink-alt" onClick={again} data-testid="recover-again">
-                {copy.again}
-              </button>
-            </div>
-          </div>
-        ) : null}
+        {['dropped', 'ended', 'taken'].includes(progress.state) ? <div className="ink-flow">{endButton}</div> : null}
       </>
-    ) : unread === 'gone' && offered ? (
-      <div className="ink-acts">
-        <button type="button" className="ink-alt" onClick={again} data-testid="recover-again">
-          {copy.again}
-        </button>
-      </div>
+    ) : unread === 'gone' ? (
+      endButton
     ) : null
 
   const canBack = !busy && !leave && (at === 'file' || at === 'passkey')

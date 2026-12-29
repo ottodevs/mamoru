@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { getAddress } from 'viem'
 import { FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
 import { progressFixture, RECOVERY_CASES } from '../../src/web/fixtures/recovery.ts'
-import { accountOf, accountOfKit, dayOf, forgetAttempt, listOf, recoveryCopy, recoveryProblem, saveAttempt, savedAttempt, strokeOf } from '../../src/web/lib/recovery-flow.ts'
+import { accountOf, accountOfKit, dayOf, forgetAttempt, isRecoveryFile, keepPasskey, keptPasskey, listOf, recoveryCopy, recoveryProblem, saveAttempt, savedAttempt, strokeOf } from '../../src/web/lib/recovery-flow.ts'
 
 // otto/mamoru#497: what the recovery screens decide with no key, no prompt and no request.
 
@@ -47,7 +47,29 @@ describe('what went wrong', () => {
   })
 })
 
+test('a recovery file is told from a kit and from anything else before its password', () => {
+  expect(isRecoveryFile({ version: 3, crypto: {} })).toBe(true)
+  for (const v of [{ chainId: 8453, setup: {}, address: SAFE }, undefined, null, 'x', []]) expect(isRecoveryFile(v)).toBe(false)
+})
+
 describe('the attempt this device keeps', () => {
+  test('a new passkey waits for its own account, and only a whole one is read back', () => {
+    const store = new Map<string, string>()
+    const before = globalThis.sessionStorage
+    Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v), removeItem: (k: string) => void store.delete(k) } })
+    try {
+      const p = { credentialId: 'id', x: '0x1', y: '0x2' } as const
+      keepPasskey(SAFE, p)
+      expect(keptPasskey(SAFE)).toEqual(p)
+      expect(keptPasskey('0x1111111111111111111111111111111111111111')).toBeNull()
+      store.set([...store.keys()][0]!, '{"credentialId":"id"}')
+      expect(keptPasskey(SAFE)).toBeNull()
+      keepPasskey(SAFE, null)
+      expect(store.size).toBe(0)
+    } finally {
+      Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: before })
+    }
+  })
   test('forgetting one leaves another that was started since', () => {
     const store = new Map<string, string>()
     const before = globalThis.localStorage

@@ -32,8 +32,12 @@ export type RecoveryStart = { attempt: string; progress: RecoveryProgress }
 /** The steps that need a key, a prompt or the server. The fixture client has its own. */
 export type RecoveryClient = {
   createPasskey: (account: Address) => Promise<NewPasskey>
+  /** Opens the file in the browser and forgets it: a wrong password is told before a passkey is made. */
+  check: (o: { file: unknown; password: string }) => Promise<void>
+  /** The passkey step is on screen: what `start` needs from the server first, so its prompt comes straight from the tap. */
+  ahead?: (account: Address) => void
   start: (o: { account: Address; file: unknown; password: string; newPasskey: NewPasskey; leaveOut: (safes: LeftOutSafe[]) => Promise<boolean> }) => Promise<RecoveryStart>
-  /** One Safe left behind, alone: no new passkey, the home's owners. */
+  /** One Safe left behind, alone: no new passkey, the home's owners. It answers with the whole recovery, under the same attempt. */
   one: (o: { account: Address; target: { chainId: number; safe: Address }; file: unknown; password: string }) => Promise<RecoveryStart>
   progress: (account: Address, attempt: string) => Promise<RecoveryProgress | null>
 }
@@ -43,6 +47,7 @@ export const recoveryCopy = {
   ask: 'Lost your passkey?',
   link: 'Recover your account',
   resume: 'See your recovery',
+  noOpen: 'The recovery page did not load. Try again.',
   steps: { account: 'Account', file: 'File', passkey: 'Passkey', wait: 'Wait' },
   done: 'done',
   back: 'Back',
@@ -76,6 +81,7 @@ export const recoveryCopy = {
   hidePassword: 'Hide password',
   noFile: 'Choose your recovery file.',
   noPassword: 'Type the password of the file.',
+  opening: 'Opening the file',
   notAFile: 'This is not a recovery file. Choose the one you saved in Security.',
 
   passkey: 'A new passkey',
@@ -88,7 +94,7 @@ export const recoveryCopy = {
   starting: 'Starting the recovery',
   kept: 'Your new passkey is kept.',
 
-  leaveTitle: (names: string) => `${names} stays behind`,
+  leaveTitle: (names: readonly string[]) => `${listOf(names)} ${names.length > 1 ? 'stay' : 'stays'} behind`,
   leaveWhy: { 'no-file': 'Your recovery file was not added there.', 'no-passkey-signer': 'A new passkey cannot sign there yet.', 'not-deployed': 'Your account is not set up there yet.' },
   /** More than one network, each for its own reason. */
   leaveWhyOn: (network: string, why: string) => `${network}: ${why}`,
@@ -97,7 +103,7 @@ export const recoveryCopy = {
   leaveStop: 'Stop here',
 
   sending: 'Sending the request',
-  sendingWhy: 'The wait starts when it is on every network. This takes a minute or two.',
+  sendingWhy: 'The wait starts when it is on every network. Stay on this page for the minute or two it takes.',
   waitWhy: 'Your new passkey works by this day. A passkey or signer the account has now can cancel before.',
   dayWhy: (day: number, days: number) => `Day ${day} of ${days}. A passkey or signer the account has now can cancel before.`,
   waitNote: 'You can close this page: Mamoru finishes the recovery by itself. Nothing else changes meanwhile.',
@@ -110,7 +116,7 @@ export const recoveryCopy = {
   recoverOne: (network: string) => `Recover ${network}`,
   recovered: 'Recovered',
   recoveredWhy: 'Your new passkey is on every network. Next, add a second signer in Security.',
-  recoveredSomeWhy: (names: string) => `Your new passkey opens your account. ${names} still has the old signers.`,
+  recoveredSomeWhy: (names: readonly string[]) => `Your new passkey opens your account. ${listOf(names)} still ${names.length > 1 ? 'have' : 'has'} the old signers.`,
   stopped: 'Stopped',
   stoppedWhy: 'A signer of this account cancelled the recovery. Mamoru sends nothing more for it.',
   stillWaiting: 'Still waiting',
@@ -122,6 +128,7 @@ export const recoveryCopy = {
   dropped: 'Not started',
   droppedWhy: 'One network could not take the request, so nothing was sent anywhere.',
   again: 'Start again',
+  forget: 'Forget it on this device',
   noAnswer: 'No answer',
   unread: 'Mamoru did not answer. This page asks again in a minute.',
   notFound: 'Not found',
@@ -140,7 +147,7 @@ export function recoveryProblem(e: unknown, made: boolean): RecoveryProblem {
   const kept = made ? ` ${recoveryCopy.kept}` : ''
   if (code === 'wrong-password') return { at: 'password', text: `The password does not open this file, or the file was changed.${kept}` }
   if (['not-a-keystore', 'unsupported', 'too-costly', 'address-mismatch'].includes(code)) return { at: 'file', text: `${recoveryCopy.notAFile}${kept}` }
-  if (code === 'RECOVERY_NOT_OFFERED') return { at: 'file', text: `This file does not recover this account. Check the file and the account, then try again.${kept}` }
+  if (code === 'RECOVERY_NOT_OFFERED') return { at: 'file', text: `This file does not recover this account. Check the file and the account, then try again.` }
   if (code === 'RECOVERY_LEFT_OUT') return { at: 'passkey', text: 'Nothing was sent.' }
   if (code === 'PASSKEY_CANCELLED') return { at: 'passkey', text: made ? 'The passkey was not used, so nothing was started. Try again.' : 'No passkey was made and nothing was started. Try again.' }
   if (code === 'RECOVERY_RATE_LIMITED') return { at: 'passkey', text: 'Too many attempts from this network. Wait a few minutes and try again. Nothing was sent.' }
@@ -189,6 +196,9 @@ export function dayOf(p: RecoveryProgress, now: number): { day: number; days: nu
   return { day: Math.min(days, Math.max(1, Math.floor((now - from) / 86_400_000) + 1)), days }
 }
 
+/** A recovery file by its shape, before its password: a kit or any other JSON is told apart when it is chosen. */
+export const isRecoveryFile = (json: unknown): boolean => typeof json === 'object' && json !== null && ('crypto' in json || 'Crypto' in json)
+
 /** Names in a sentence: "Monad", "Ethereum and Monad". */
 export const listOf = (names: readonly string[]): string => (names.length < 2 ? (names[0] ?? '') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`)
 
@@ -215,5 +225,25 @@ export function saveAttempt(a: SavedAttempt | null): void {
     else localStorage.removeItem(KEY)
   } catch {
     // Private mode: the page that is open still shows it.
+  }
+}
+
+// ---- the passkey made for an account and not used yet: a reload, or the sheet closed, does not ask for another. Public keys
+// only, and only for this tab.
+const PASSKEY = 'mamoru.recovery.passkey:'
+export function keptPasskey(account: Address): NewPasskey | null {
+  try {
+    const v = JSON.parse(sessionStorage.getItem(PASSKEY + account) ?? 'null') as Partial<NewPasskey> | null
+    return typeof v?.credentialId === 'string' && typeof v.x === 'string' && typeof v.y === 'string' ? { credentialId: v.credentialId, x: v.x, y: v.y } : null
+  } catch {
+    return null
+  }
+}
+export function keepPasskey(account: Address, p: NewPasskey | null): void {
+  try {
+    if (p) sessionStorage.setItem(PASSKEY + account, JSON.stringify(p))
+    else sessionStorage.removeItem(PASSKEY + account)
+  } catch {
+    // No storage: the open sheet still has it.
   }
 }

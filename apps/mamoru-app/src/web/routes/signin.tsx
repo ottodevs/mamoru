@@ -153,7 +153,7 @@ export function SignIn({ onDone, onCreate, onClose }: { onDone: () => void; onCr
     setProblem(null)
     // Both chunks before the sheet: it never opens empty.
     void Promise.all([api.recovery(), import('../components/recover-account.tsx')])
-      .then(([client]) => setRecover(client), () => setProblem({ kind: 'failed', message: signInCopy.failed }))
+      .then(([client]) => setRecover(client), () => setProblem({ kind: 'failed', message: recoveryCopy.noOpen }))
       .finally(() => setOpening(false))
   }
   const closeRecovery = () => {
