@@ -60,7 +60,7 @@ export const socialRecoveryModuleAbi = parseAbi([
 
 // The module's address and the chains it was read on live in ./module.ts, a leaf module: the account's setup derivation
 // (recovery/) needs them, and importing this file from there would close an import cycle through backup-owner and live.
-export { longerModule, longestWaitSeconds, readRecoveryWait, RECOVERY_MODULE, RECOVERY_WAIT_OFFSET, recoveryModule, recoveryModulePin, recoveryModules, recoveryWaits, setUpWaitSeconds, waitText } from './module.ts'
+export { longerModule, longestWaitSeconds, readRecoveryWait, RecoveryModuleCodeError, RECOVERY_MODULE, RECOVERY_WAIT_OFFSET, recoveryModule, recoveryModulePin, recoveryModules, recoveryWaits, setUpWaitSeconds, waitText } from './module.ts'
 import { longerModule, RECOVERY_MODULE, recoveryModule, recoveryModulePin, recoveryModules } from './module.ts'
 
 export class GuardianError extends Error {

@@ -37,19 +37,22 @@ export function recoveryModulePin(module: Address, registry: Registry = baseRegi
  */
 export const RECOVERY_WAIT_OFFSET = 11_180
 
+/** The chain did answer, and what is at the module's address is not what the registry pins. */
+export class RecoveryModuleCodeError extends Error {}
+
 /**
  * The wait of a recovery on `module`, in seconds, from its code on this chain: it must be the pinned code, and the word in it
- * must say what the registry says. Throws otherwise, and when the chain does not answer. The code never changes, so a caller
- * may keep the answer.
+ * must say what the registry says (`RecoveryModuleCodeError` otherwise). Throws too when the chain does not answer. The code never
+ * changes, so a caller may keep the answer.
  */
 export async function readRecoveryWait(client: { getCode(args: { address: Address }): Promise<Hex | undefined> }, module: Address, registry: Registry = baseRegistry): Promise<number> {
   const pin = recoveryModulePin(module, registry)
   if (!pin) throw new Error(`${getAddress(module)} is not a recovery module of chain ${registry.chainId}`)
   const code = await client.getCode({ address: pin.address })
-  if (!code || code === '0x') throw new Error(`the recovery module ${pin.address} has no code on chain ${registry.chainId}`)
-  if (keccak256(code) !== pin.codeHash) throw new Error(`the recovery module ${pin.address} is not the pinned code on chain ${registry.chainId}`)
+  if (!code || code === '0x') throw new RecoveryModuleCodeError(`the recovery module ${pin.address} has no code on chain ${registry.chainId}`)
+  if (keccak256(code) !== pin.codeHash) throw new RecoveryModuleCodeError(`the recovery module ${pin.address} is not the pinned code on chain ${registry.chainId}`)
   const wait = size(code) >= RECOVERY_WAIT_OFFSET + 32 ? BigInt(slice(code, RECOVERY_WAIT_OFFSET, RECOVERY_WAIT_OFFSET + 32)) : 0n
-  if (wait !== BigInt(pin.waitSeconds)) throw new Error(`the recovery module ${pin.address} waits ${wait} s, not the ${pin.waitSeconds} s of the registry`)
+  if (wait !== BigInt(pin.waitSeconds)) throw new RecoveryModuleCodeError(`the recovery module ${pin.address} waits ${wait} s, not the ${pin.waitSeconds} s of the registry`)
   return pin.waitSeconds
 }
 

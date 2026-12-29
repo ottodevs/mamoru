@@ -96,7 +96,7 @@ import { webAuthnSigner } from '@mamoru/account/safe'
 import { GuardianRelay, NOT_OFFERED, type GuardianAccount, type GuardianDone, type GuardianPrepareBody, type GuardianToSign } from './guardian.ts'
 import { teamSafeAt, teamSafeFor, type TeamSafe } from '@mamoru/account/team-safe'
 import type { TeamSafeReads } from './team-safe.ts'
-import { readGuardian, readRecoveryWait, RECOVERY_MODULE, recoveryModulePin, setUpWaitSeconds, waitText, type GuardianClient, type GuardianRead, type GuardianStatusJson, type RecoveryRequest } from '@mamoru/account/guardian'
+import { readGuardian, readRecoveryWait, RecoveryModuleCodeError, recoveryModulePin, RECOVERY_MODULE, waitText, type GuardianClient, type GuardianRead, type GuardianStatusJson, type RecoveryRequest, setUpWaitSeconds } from '@mamoru/account/guardian'
 import { moduleProblem, stepWatch, watchedModule, watchMany, watchOne, type RecoveriesView, type SafeModules, type WatchEvent, type WatchRead } from './recovery-watch.ts'
 import { prepareRemoteGuardian, remoteGuardianAtProvision, remoteGuardianHeld, RemoteGuardianError, submitRemoteGuardian, type RemoteGuardianPorts, type RemoteGuardianView } from './remote-guardian.ts'
 import { GuardianRecoveryRelay, RECOVERY_FINAL_LATE_MS, RECOVERY_NOT_BOUND_EVERY_MS, RECOVERIES_AT_ONCE, RECOVERY_NONCE_LOST_MS, RECOVERY_PASS_LATE_EVERY_MS, RECOVERY_PASS_LATE_MS, RECOVERY_UNSETTLED_MS, type Finalize, type RecoveryPrepareBody, type RecoveryRecord, type RecoveryRequested, type RecoveryRetry, type RecoveryStep, type RecoveryToSign, type SeenAt, type TxStatus } from './guardian-recovery.ts'
@@ -3813,7 +3813,7 @@ export class Operator {
         let next = prev
         let changed = false
         for (const read of reads) {
-          const step = stepWatch(next, read, { chainId: this.cfg.chainId, safe, registry: this.cfg.registry, nowMs: now(), ours: (r) => this.relayedRecovery(acc, r) })
+          const step = stepWatch(next, read, { chainId: this.cfg.chainId, safe, waitOf: (m) => (this.recoveryModulesKnown.has(getAddress(m)) ? recoveryModulePin(m, this.cfg.registry)?.waitSeconds : undefined), nowMs: now(), ours: (r) => this.relayedRecovery(acc, r) })
           next = step.next
           changed ||= step.changed
           events.push(...step.events)
@@ -3847,25 +3847,27 @@ export class Operator {
 
   /** The registry's recovery modules whose code was read and is the pinned one, this boot. */
   private readonly recoveryModulesKnown = new Set<Address>()
-  /** The ones whose failure was reported, this boot. */
-  private readonly recoveryModulesFailed = new Set<Address>()
+  /** What was reported of the others, this boot: not answered, or another code than the pinned one. */
+  private readonly recoveryModulesFailed = new Set<string>()
 
   /**
    * otto/mamoru#615: at boot, and on every pass until each has answered: the code of each recovery module of the registry, which
    * must be the pinned one and have its wait. Every date the watch gives comes from it, and nobody sets up a recovery on another.
-   * Reported once per module, whatever was wrong. True once all of them are known.
+   * Reported once per module for a node that does not answer and once for another code: the first never hides the second. True
+   * once all of them are known.
    */
   async checkRecoveryModules(): Promise<boolean> {
     for (const { address: module, waitSeconds } of this.cfg.registry.recoveryModules) {
-      if (this.recoveryModulesKnown.has(module)) continue
+      if (this.recoveryModulesKnown.has(getAddress(module))) continue
       try {
         await readRecoveryWait(this.client as unknown as GuardianClient, module, this.cfg.registry)
-        this.recoveryModulesKnown.add(module)
+        this.recoveryModulesKnown.add(getAddress(module))
         console.log(`[recovery-watch] chain ${this.cfg.chainId} module ${module}: the pinned code, ${waitText(waitSeconds)}`)
       } catch (e) {
-        if (this.recoveryModulesFailed.has(module)) continue
-        this.recoveryModulesFailed.add(module)
-        logErr('[alert]', `recovery module ${module} of chain ${this.cfg.chainId} did not check out: ${e instanceof Error ? e.message.split('\n')[0] : String(e)}; asked again on every pass`)
+        const other = e instanceof RecoveryModuleCodeError
+        if (this.recoveryModulesFailed.has(`${module} ${other}`)) continue
+        this.recoveryModulesFailed.add(`${module} ${other}`)
+        logErr('[alert]', `recovery module ${module} of chain ${this.cfg.chainId} ${other ? 'did not check out' : 'was not read'}: ${e instanceof Error ? e.message.split('\n')[0] : String(e)}; asked again on every pass`)
       }
     }
     return this.recoveryModulesKnown.size === this.cfg.registry.recoveryModules.length

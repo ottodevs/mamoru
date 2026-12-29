@@ -1,7 +1,7 @@
 import type { Context } from 'hono'
 import { getAddress } from 'viem'
 import type { Address, Hex } from '@mamoru/domain'
-import { readRecoveryWait } from '@mamoru/account/guardian'
+import { readRecoveryWait, RecoveryModuleCodeError } from '@mamoru/account/guardian'
 import { registryFor } from '@mamoru/registry'
 import type { AppEnv } from '../context.ts'
 import { ReadError, rpc } from '../accounts/chain-funding.ts'
@@ -25,19 +25,14 @@ export async function recoveryWaitOf(c: Context<AppEnv>, chainId: number, module
   if (had !== undefined) return had
   const urls = ownerRpcUrls(c.env, chainId)
   for (const [i, url] of urls.entries()) {
-    let answered = false
-    const getCode = async ({ address }: { address: Address }) => {
-      const code = (await rpc(fetcher, url, 'eth_getCode', [address, 'latest'])) as Hex
-      answered = true
-      return code
-    }
+    const getCode = async ({ address }: { address: Address }) => (await rpc(fetcher, url, 'eth_getCode', [address, 'latest'])) as Hex
     try {
       const wait = await readRecoveryWait({ getCode }, module, registryFor(chainId))
       known.set(at, wait)
       return wait
     } catch (e) {
-      // A foreign error may quote the provider's URL, which may carry its key: only our own words, about a code that did come.
-      console.error('recovery wait not read', `chain ${chainId} provider ${i + 1} of ${urls.length}:`, e instanceof ReadError || answered ? (e as Error).message : 'bad answer')
+      // Our own words only: a foreign error may quote the provider's URL, which may carry its key.
+      console.error('recovery wait not read', `chain ${chainId} provider ${i + 1} of ${urls.length}:`, e instanceof ReadError || e instanceof RecoveryModuleCodeError ? e.message : 'bad answer')
     }
   }
   return null
