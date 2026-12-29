@@ -3,6 +3,7 @@ import { conservadorLiveV8, conservadorLiveV9, DEFAULT_ENGINE_SETTINGS, type Eng
 import { address, baseRegistry, entry } from '@mamoru/registry'
 import { sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
 import { bucketObs, canonicalJson, decide, positionValue, stopHeldAt, stopHighAt, stopLimitAt, type StopRead, type StopState, stopStep, stopValueOf, weightTargets, type Observation, type PoolObs, type PositionObs, type Proposal, type VaultObs } from './index.ts'
+import { stopSaleOf } from './rebalance/stop-sale.ts'
 import { amountsForLiquidity, inSavings } from './value.ts'
 
 // otto/mamoru#553 (spec 021): the automatic stop on conservador-live-v8 as the engine runs it (Stable 50 in vaults /
@@ -274,6 +275,47 @@ describe('it is a limit: what the pools hold after each read (SP-05)', () => {
     // A pool that cannot take it now holds nothing else back.
     const thin = { ...o, pools: [POOLS[0]!, BTC, { ...WETH, liquidity: 1n, twapLiquidity: 1n }] }
     expect(decide(thin, ON).proposal).toMatchObject({ kind: 'reduce' })
+  })
+
+  test('of the token in the account only what is over the target is sold: the rest is for its range', () => {
+    // WETH: 100 in range and about 80 idle, over a target of about 156.
+    const o = { ...account(700n, 0n, { positions: [position(WETH, 1n, 100n * USDC), position(BTC, 2n, 150n * USDC)], balances: { USDC: 0n, USDT: 0n, cbBTC: 0n, WETH: 20n * 10n ** 15n } }), stop: { shareBps: 6000, selling: true as const } }
+    const p = decide(o, ON).proposal
+    expect(p).toMatchObject({ kind: 'enter_swap', tokenIn: 'WETH' })
+    const sold = p?.kind === 'enter_swap' ? p.amountIn : 0n
+    expect(sold).toBeGreaterThan(10n ** 15n)
+    expect(sold).toBeLessThan(15n * 10n ** 15n)
+  })
+
+  test('a pool that takes no swap now keeps its token and its positions, says so, and the other one goes on', () => {
+    const o = { ...account(700n, 190n, { balances: { USDC: 0n, USDT: 0n, cbBTC: 0n, WETH: 20n * 10n ** 15n } }), stop: { shareBps: 6000, selling: true as const } }
+    for (const held of [{ depthShort: [{ pool: WETH.name, depth: 0n, perWindow: 1n }] }, { pools: [POOLS[0]!, BTC, { ...WETH, liquidity: 1n, twapLiquidity: 1n }] }]) {
+      const d = decide({ ...o, ...held } as Observation, ON)
+      expect(d.proposal).toMatchObject({ kind: 'reduce', pool: BTC.name })
+      expect(d.buckets).toContainEqual({ bucket: ON.buckets.find((b) => b.pools.includes(WETH.name as never))!.id, code: 'DECIDE_WAIT_DEPTH' })
+      // cbBTC at its target: nothing else is taken out of the pool that waits, however far over it is.
+      const alone = decide({ ...o, ...held, positions: [position(WETH, 1n, 300n * USDC)] } as Observation, ON)
+      expect(alone.proposal?.kind === 'reduce' || alone.proposal?.kind === 'enter_swap').toBe(false)
+    }
+  })
+
+  test('what is over by less than its gas is left; Stable is never sold; a token two pools share is sold once, where it can be', () => {
+    const sale = (o: Observation, p: PolicyVersion = ON) => stopSaleOf(o, p, new Set(p.buckets.flatMap((b) => b.pools)), new Set(), (s) => s)
+    const cut = { ...ON, buckets: weightTargets({ ...obs(), stop: { shareBps: 6000 } }, ON)! }
+    const at = (weth: bigint) => account(700n, 0n, { positions: [position(WETH, 1n, weth), position(BTC, 2n, 150n * USDC)] })
+    expect(sale(at(150n * USDC + 2_000n), cut)).toEqual({ proposal: null, waits: [] })
+    expect(sale(at(160n * USDC), cut).proposal).toMatchObject({ kind: 'reduce', tokenId: 1n })
+    // The USDC/USDT an account holds until it opts in to leave it.
+    const usdt = position(POOLS[0]!, 9n, 400n * USDC)
+    expect(sale(account(300n, 0n, { positions: [usdt] }), cut)).toEqual({ proposal: null, waits: [] })
+    // One more pool of the same token that may only be left, as `one-auth-v4` lists it: last.
+    const left = { ...WETH, name: 'pool:WETH/USDC/100' } as PoolObs
+    const both = { ...cut, buckets: [...cut.buckets, { id: 'exit-only' as const, preference: 0, exitOnly: true as const, pools: [left.name as never] }] }
+    const o = account(700n, 0n, { pools: [...POOLS, left], positions: [position(WETH, 1n, 150n * USDC), position(BTC, 2n, 150n * USDC)], balances: { USDC: 0n, USDT: 0n, cbBTC: 0n, WETH: 10n ** 16n } })
+    expect(sale(o, both)).toMatchObject({ proposal: { kind: 'enter_swap', pool: WETH.name }, waits: [] })
+    // And its own token, that no other pool sells, waits there.
+    const only = { ...cut, buckets: [...cut.buckets.filter((b) => !b.pools.includes(WETH.name as never)), both.buckets.at(-1)!] }
+    expect(sale(o, only)).toMatchObject({ proposal: null, waits: [left.name] })
   })
 
   test('the pool that is most over its target goes first, whatever their order', () => {

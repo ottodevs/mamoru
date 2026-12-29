@@ -20,6 +20,7 @@ export function stopSaleOf(obs: Observation, policy: PolicyVersion, policyPools:
   // As the stop reads the account, or it would sell to one target and measure another.
   const priced = atTwap(obs)
   const worth = (x: bigint) => x * 10_000n > opCostInSavings(obs, savings) * BigInt(policy.harvest.costFactorBps)
+  // A token that two pools share counts once, in the first: a pool that may only be left, and takes no swap, is the last one.
   const counted = new Set<string>()
   const over = bucketValues(priced, policy, policyPools)
     .buckets.flatMap((b) => {
