@@ -750,8 +750,8 @@ export type GuardianStatusJson =
       guardiansIndependent?: boolean
       /**
        * otto/mamoru#615, from the operator's record: the guardians that are on this Safe and nobody has shown Mamoru whose they are:
-       * neither the file that signed for the account, nor a Safe its owner chose here, nor the team's. Never a way back the
-       * owner is told they have. Empty: every guardian is known. Absent: an operator from before does not say.
+       * neither the file that signed for the account, nor a Safe its owner chose here, nor the team's. Not to be
+       * counted as a way back the owner has. Empty: every guardian is known. Absent: an operator from before does not say.
        */
       foundGuardians?: string[]
       /** Spec 018 RC-38, from the operator's record: a recovery ended with owners Mamoru does not know as this account's. */

@@ -328,21 +328,29 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
   /**
    * otto/mamoru#615: the team's Safe in a deployed status. This environment's own configuration says which address is the team's: `on`
    * for the one it has now or had before, `offered` only when recovery is on for the account and the operator, which reads that
-   * Safe and knows whether this account can take it, offers the same one. With none configured, not offered.
+   * Safe and knows whether this account can take it, offers the same one. With none configured, or when any of it could not be
+   * told, not offered, whatever the operator says.
    */
   const withTeam = async (c: Context<AppEnv>, row: AccountRow, r: { status: number; text: string; type: string }) => {
+    if (r.status !== 200) return r
+    let body: SecurityStatus
     try {
-      const body = JSON.parse(r.text) as SecurityStatus
-      if (r.status !== 200 || body?.state !== 'deployed') return r
+      body = JSON.parse(r.text) as SecurityStatus
+    } catch {
+      return r
+    }
+    if (body?.state !== 'deployed') return r
+    const team = { offered: false, address: null as string | null, on: false }
+    try {
       const teams = teamSafes(c.env)
       const on = body.moduleEnabled ? body.guardians.find((g) => teamSafeAt(teams, g)) : undefined
       const now = teams?.current?.address.toLowerCase()
-      const offered = !on && !!now && body.team?.offered === true && body.team.address?.toLowerCase() === now && (await fileOffered(c.env.DB, row))
-      return { ...r, text: JSON.stringify({ ...body, team: { offered, address: on?.toLowerCase() ?? (offered ? now! : null), on: !!on } }) }
+      if (on) Object.assign(team, { on: true, address: on.toLowerCase() })
+      else if (now && body.team?.offered === true && body.team.address?.toLowerCase() === now && (await fileOffered(c.env.DB, row))) Object.assign(team, { offered: true, address: now })
     } catch (e) {
       console.error('team Safe not told', e instanceof Error ? e.message : String(e))
-      return r
     }
+    return { ...r, text: JSON.stringify({ ...body, team }) }
   }
 
   /**

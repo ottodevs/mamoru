@@ -265,11 +265,18 @@ describe('the account record with the team on it, operator (#615)', () => {
   const operator = (o: World = {}, c: Partial<AccountContext> = {}) => {
     const w = today(o)
     const acc = { accountKey: 'k', ctx: { ...ctx, ...c }, trusted: true, active: true, grants: [], revoked: [], managedTokenIds: [], depositsAfter: '0', historyFromBlock: '0', epoch: 0, ops: [], seq: 0 } as unknown as AccountState
-    const cfg = { chainId: 8453, registry: baseRegistry, blockTimeMs: 2_000, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, teamSafe: w.teams! } as OperatorConfig
-    const op = new Operator(cfg, (w.guardian as unknown as { deps: { client: never } }).deps.client, { address: stranger } as unknown as Relayer, { state: { accounts: { k: acc } }, save: () => {} } as unknown as StateStore)
+    const cfg = { chainId: 8453, registry: baseRegistry, blockTimeMs: 2_000, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, ...(w.teams ? { teamSafe: w.teams } : {}) } as OperatorConfig
+    const accounts: Record<string, AccountState> = { k: acc }
+    /** What reached the disk, and whether it takes more. */
+    const disk = { full: false, guardian: undefined as AccountState['guardian'] }
+    const save = () => {
+      if (disk.full) throw new Error('ENOSPC')
+      disk.guardian = acc.guardian && { ...acc.guardian }
+    }
+    const op = new Operator(cfg, (w.guardian as unknown as { deps: { client: never } }).deps.client, { address: stranger } as unknown as Relayer, { state: { accounts }, save } as unknown as StateStore)
     Object.assign(op, { guardianRelayHeld: w.guardian, account: () => ({ acc, live: { safe: SAFE, webauthn: account.webauthn } }) })
     const add = async (body: Parameters<typeof op.prepareGuardian>[1]) => op.submitGuardian(acc.ctx, approve(live, await op.prepareGuardian(acc.ctx, body)))
-    return { op, acc, w, add }
+    return { op, acc, w, add, accounts, disk }
   }
   /** On record as a file that signed for the account, by a setup that ran at nonce 1; the Safe is at 3. */
   const proved = { address: FILE, at: 'then', proof: { kind: 'file' as const, nonce: '1' } }
@@ -429,6 +436,72 @@ describe('the account record with the team on it, operator (#615)', () => {
       // Set at creation: known without a record.
       expect((await seen(operator(has(FILE), { guardian: FILE }))).found).toEqual([])
       expect((await seen(operator(has(stranger, FILE), { guardian: FILE }))).found).toEqual(lower([stranger]))
+    })
+  })
+
+  describe('as it ships, with no team set', () => {
+    const plain = (o: World = {}, c: Partial<AccountContext> = {}) => operator({ teams: undefined, ...o }, c)
+    const cancelled = async (d: ReturnType<typeof operator>) => d.op.submitCancelRecovery(ctx, approve(live, await d.op.prepareCancelRecovery(ctx)))
+    const recovering = (...guardians: Address[]) => ({ held: { [RECOVERY_MODULE]: { ...waiting, guardians } } })
+
+    test('an account created with its file takes no other: neither by an approval it holds nor by one nobody knows', async () => {
+      const d = plain({ on: [] })
+      const p = await d.op.prepareGuardian(ctx, await setUpBody())
+      d.acc.ctx = { ...d.acc.ctx, guardian: FILE }
+      expect(await codeOf(d.op.submitGuardian(ctx, { ...approve(live, p), prepareId: 'gone' }))).toBe('GUARDIAN_PRESENT')
+      expect([await codeOf(d.op.submitGuardian(ctx, approve(live, p))), d.w.sent]).toEqual(['GUARDIAN_PRESENT', []])
+      expect(await codeOf(d.op.prepareGuardian(ctx, { team: true }))).toBe('TEAM_NOT_OFFERED')
+    })
+
+    test('the status says nothing of a team, and whose the guardians are', async () => {
+      for (const [d, found] of [[plain(has(stranger)), lower([stranger])], [plain(has(FILE), { guardian: FILE }), []]] as const) {
+        const s = await d.op.guardianStatus(ctx)
+        expect(s).not.toHaveProperty('team')
+        expect(s).toMatchObject({ state: 'deployed', foundGuardians: found })
+      }
+    })
+
+    test('a cancel, sent once, with the account as it is after it', async () => {
+      const d = plain(recovering(FILE))
+      expect(await cancelled(d)).toMatchObject({ state: 'done', action: 'cancel', status: { state: 'deployed', request: null, foundGuardians: lower([FILE]) } })
+      expect([d.w.sent, d.acc.guardian?.address, d.disk.guardian?.address]).toEqual([[SAFE], FILE, FILE])
+    })
+
+    test('a cancel that landed is told as such when its record cannot be saved, or the account is not on record any more', async () => {
+      const d = plain(recovering(stranger))
+      d.disk.full = true
+      expect(await cancelled(d)).toMatchObject({ state: 'done', action: 'cancel', status: { request: null, foundGuardians: lower([stranger]) } })
+      expect([d.w.sent, d.disk.guardian]).toEqual([[SAFE], undefined])
+      // The next read writes it.
+      d.disk.full = false
+      await d.op.guardianStatus(ctx)
+      expect(d.disk.guardian?.address).toBe(stranger)
+      const gone = plain(recovering(stranger))
+      gone.w.set({ landing: () => void delete gone.accounts.k })
+      expect(await cancelled(gone)).toMatchObject({ state: 'done', status: { request: null } })
+    })
+
+    test('nor does a full disk cost a status, a setup that landed or a removal; before the send it stops the setup', async () => {
+      const read = plain(has(stranger))
+      read.disk.full = true
+      expect(await read.op.guardianStatus(ctx)).toMatchObject({ foundGuardians: lower([stranger]) })
+      const d = plain({ on: [] })
+      const fills = (full: boolean) => d.w.set({ landing: () => void (d.disk.full = full) })
+      fills(true)
+      expect(await d.add(await setUpBody())).toMatchObject({ state: 'done', action: 'setup', status: { guardians: lower([FILE]), foundGuardians: [] } })
+      expect([d.disk.guardian?.pending, d.acc.guardian?.pending]).toEqual([{ nonce: '3' }, undefined])
+      d.disk.full = false
+      await d.op.guardianStatus(ctx)
+      expect(d.disk.guardian).toEqual({ address: FILE, at: expect.any(String), proof: { kind: 'file', nonce: '3' } })
+      const removed = await d.op.submitGuardianRemove(ctx, approve(live, await d.op.prepareGuardianRemove(ctx, { guardian: FILE })))
+      expect([removed.state, d.acc.guardian, d.disk.guardian?.address]).toEqual(['done', undefined, FILE])
+      d.disk.full = false
+      await d.op.guardianStatus(ctx)
+      expect(d.disk.guardian).toBeUndefined()
+      const sent = d.w.sent.length
+      d.disk.full = true
+      await expect(d.add(await setUpBody())).rejects.toThrow('ENOSPC')
+      expect(d.w.sent).toHaveLength(sent)
     })
   })
 

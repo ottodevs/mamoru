@@ -2836,7 +2836,21 @@ export class Operator {
       // Gone from the Safe: if a key is there again, it is one that was found.
       acc.guardian = { address: rec.address, at: rec.at }
     } else return
-    this.store.save()
+    this.saveRecord(acc)
+  }
+
+  /** The accounts whose guardian record as it is now is not on disk. */
+  private readonly recordUnsaved = new Set<string>()
+
+  /** The guardian record after a read, or after what already landed: a disk that fails never costs that answer, and the next read writes it again. */
+  private saveRecord(acc: AccountState): void {
+    try {
+      this.store.save()
+      this.recordUnsaved.delete(acc.accountKey)
+    } catch (e) {
+      this.recordUnsaved.add(acc.accountKey)
+      logErr(`[guardian] ${acc.accountKey.slice(0, 8)} guardian record not on disk yet:`, e)
+    }
   }
 
   /** A status of the home with what only this operator knows of it: its record follows it, and the panel is told by it. */
@@ -2845,6 +2859,7 @@ export class Operator {
     // A guardian found on chain that this operator did not record (a lost state, a setup outside Mamoru): recorded now,
     // so no Safe on another chain is set up without it.
     this.recordGuardian(acc, status)
+    if (this.recordUnsaved.has(acc.accountKey)) this.saveRecord(acc)
     const known = [acc.ctx.guardian, acc.guardian?.proof ? acc.guardian.address : undefined]
     const foundGuardians = status.moduleEnabled ? status.guardians.filter((g) => !this.isTeam(g) && !known.some((k) => k && isAddressEqual(k as Address, g as Address))) : []
     // The team's Safe is offered only to an account that could take it now.
@@ -2945,7 +2960,7 @@ export class Operator {
       const none = done.status.state === 'deployed' ? !done.status.guardians.length : done.remaining === '0'
       if (none && acc.guardian) {
         delete acc.guardian
-        this.store.save()
+        this.saveRecord(acc)
       }
       const status = this.told(acc, done.status)
       console.log(`[guardian] ${ctx.accountKey.slice(0, 8)} ${live.safe} recovery file removed${done.txHash ? ` tx ${done.txHash}` : ''}`)
@@ -2962,7 +2977,7 @@ export class Operator {
   async prepareCancelRecovery(ctx: AccountContext, body: { module?: unknown } = {}): Promise<GuardianToSign> {
     // Only what makes a send impossible (a read-only chain, a dry run): the cancel answers to nothing else.
     this.assertLive()
-    const live = this.cancelling(ctx)
+    const { live } = this.cancelling(ctx)
     return this.guardianRelay().prepareCancel({ accountKey: ctx.accountKey, safe: live.safe, webauthn: live.webauthn, approver: live.approver }, body).catch((e) => this.backupRefusal(e))
   }
 
@@ -2971,19 +2986,19 @@ export class Operator {
    * owner cancels, checked like every other approval; off, only the creation passkey, as before. approve_any_passkey has
    * no say here, either way.
    */
-  private cancelling(ctx: AccountContext): LiveAccount {
+  private cancelling(ctx: AccountContext): { acc: AccountState; live: LiveAccount } {
     const { acc, live } = this.account({ ...ctx, approver: undefined }, { readOnly: true })
     const { approver: _, ...bare } = live
-    return this.cfg.opsFlags?.().second_passkey_live === true ? this.naming(acc, bare, ctx.approver) : bare
+    return { acc, live: this.cfg.opsFlags?.().second_passkey_live === true ? this.naming(acc, bare, ctx.approver) : bare }
   }
 
   /** otto/mamoru#512: POST guardian/cancel. */
   async submitCancelRecovery(ctx: AccountContext, body: OwnerSignature): Promise<GuardianDone> {
     this.assertLive()
-    const live = this.cancelling(ctx)
+    const { acc, live } = this.cancelling(ctx)
     const done = await this.guardianRelay().submit({ accountKey: ctx.accountKey, safe: live.safe, webauthn: live.webauthn, approver: live.approver }, 'cancel', body).catch((e) => this.backupRefusal(e))
     console.log(`[guardian] ${ctx.accountKey.slice(0, 8)} ${live.safe} recovery cancelled${done.txHash ? ` tx ${done.txHash}` : ''}`)
-    return { ...done, status: this.told(this.store.state.accounts[ctx.accountKey]!, done.status) }
+    return { ...done, status: this.told(acc, done.status) }
   }
 
   /**

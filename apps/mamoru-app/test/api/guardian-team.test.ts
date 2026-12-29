@@ -32,7 +32,7 @@ const honest = (team: Address = TEAM, enable = true): Built => (safe, body) => {
 }
 
 /** `off`: a flag that is not on. `config`: MAMORU_TEAM_SAFE. */
-async function world(o: { built?: Built; off?: string; config?: string | null; former?: string } = {}) {
+async function world(o: { built?: Built; off?: string; config?: string | null; former?: string; status?: () => Response } = {}) {
   const chain: { on: OnModules } = { on: {} }
   const seen: { path: string; body: Body }[] = []
   const status: { body: Body } = { body: {} }
@@ -43,7 +43,7 @@ async function world(o: { built?: Built; off?: string; config?: string | null; f
   const operatorFetch = async (url: string, init?: RequestInit) => {
     const body = JSON.parse(String(init?.body ?? '{}')) as Body
     const { address } = JSON.parse(Buffer.from(String((init?.headers as Record<string, string>)['x-mamoru-account']), 'base64url').toString()) as { address: Address }
-    if (init?.method === 'GET') return Response.json({ state: 'deployed', safe: address.toLowerCase(), moduleEnabled: true, guardians: [], owners: [], ...status.body })
+    if (init?.method === 'GET') return o.status?.() ?? Response.json({ state: 'deployed', safe: address.toLowerCase(), moduleEnabled: true, guardians: [], owners: [], ...status.body })
     seen.push({ path: url.slice(url.indexOf('/guardian')), body })
     return Response.json(url.endsWith('/prepare') ? (o.built ?? honest())(address, body) : { state: 'done', safe: address })
   }
@@ -65,6 +65,15 @@ async function world(o: { built?: Built; off?: string; config?: string | null; f
     post: (p: string, b: unknown) => req('POST', p, b),
     /** `team` of the status, when the operator's own answer is `says`. */
     team: async (says: Body = {}) => ((status.body = says), (await req('GET', '')).body.team),
+    /** The database does not answer for the flags. */
+    noFlags: () => {
+      const prepare = h.db.prepare.bind(h.db)
+      h.db.prepare = ((sql: string) => {
+        if (sql.includes('ops_flag_changes')) throw new Error('D1_ERROR: network connection lost')
+        return prepare(sql)
+      }) as typeof h.db.prepare
+    },
+    raw: async () => h.app.request(`${ORIGIN}/api/accounts/${encodeURIComponent(acc.accountKey)}/guardian`, { headers: { cookie, origin: ORIGIN } }, h.env),
     withFile: () => void h.db.raw.query('UPDATE accounts SET guardian = ? WHERE account_key = ?').run(FILE.address, acc.accountKey),
     /** The file's signed challenge. */
     proof: async () => {
@@ -102,6 +111,29 @@ describe("the team's Safe in the status (#615)", () => {
       expect(await w.team({ moduleEnabled: false, guardians: [at] })).toEqual(none)
       expect(await w.team({ guardians: [STRANGER.toLowerCase()] })).toEqual(none)
     }
+  })
+
+  test('what could not be told goes out without the offer, whatever the operator says', async () => {
+    const w = await world()
+    expect(await w.team(offers())).toMatchObject({ offered: true })
+    // A list that is not one, and flags that cannot be read.
+    expect(await w.team({ ...offers(), guardians: null })).toEqual(none)
+    w.noFlags()
+    expect(await w.team(offers())).toEqual(none)
+  })
+
+  test('an answer of the operator that is not JSON, or not a status, passes as it came', async () => {
+    const said: unknown[] = []
+    const error = console.error
+    console.error = (...a: unknown[]) => void said.push(a[0])
+    try {
+      const w = await world({ status: () => new Response('<html>', { status: 502, headers: { 'content-type': 'text/html' } }) })
+      expect((await w.raw()).status).toBe(502)
+      expect(await (await w.raw()).text()).toBe('<html>')
+    } finally {
+      console.error = error
+    }
+    expect(said).not.toContain('team Safe not told')
   })
 
   test('a status that was not read says nothing of it', async () => {
@@ -158,13 +190,13 @@ describe("asking for the team's Safe, by name (#615)", () => {
   test('without `team: true` every refusal is the one of before, in the same order, with one configured or not', async () => {
     for (const config of [null, undefined]) {
       const w = await world({ config, off: 'guardian_recovery' })
-      const asked = [{}, 'not json', { team: false }, { team: 'yes' }, { nonce: 'x', proof: {} }, `"${'x'.repeat(40_000)}"`]
+      const asked = [{}, 'null', 'not json', { team: false }, { team: 'yes' }, { nonce: 'x', proof: {} }, `"${'x'.repeat(40_000)}"`]
       for (const body of asked) expect((await w.post('/prepare', body)).body.code).toBe('GUARDIAN_NOT_OFFERED')
       w.withFile()
       for (const body of asked) expect((await w.post('/prepare', body)).body.code).toBe('GUARDIAN_PRESENT')
       const on = await world({ config })
       expect((await on.post('/prepare', `"${'x'.repeat(400_000)}"`)).status).toBe(413)
-      for (const body of [{}, 'not json', { team: false }, { team: 1 }]) expect(await on.post('/prepare', body)).toMatchObject({ status: 400, body: { code: 'BAD_REQUEST' } })
+      for (const body of [{}, 'null', 'not json', { team: false }, { team: 1 }]) expect(await on.post('/prepare', body)).toMatchObject({ status: 400, body: { code: 'BAD_REQUEST' } })
       expect([w.seen, on.seen]).toEqual([[], []])
     }
   })

@@ -287,7 +287,8 @@ export class GuardianRelay {
     const team = body?.team === true ? (this.deps.team?.safes.current?.address ?? refuse(409, 'TEAM_NOT_OFFERED', "the team's Safe is not offered as a guardian")) : null
     const file = team && body.guardian === undefined && body.proof === undefined ? null : parseGuardian(body?.guardian, safe, this.deps.registry)
     if (file && teamSafeAt(this.deps.team?.safes, file)) refuse(400, 'GUARDIAN_NOT_ALLOWED', 'this address cannot be the guardian of the account')
-    return { file, team, proof: file ? (safeGuardian ? 'safe' : 'file') : null }
+    const kind = (body?.proof as { kind?: unknown } | undefined)?.kind
+    return { file, team, proof: !file ? null : kind === 'recovery-file' ? 'file' : kind === 'safe' ? 'safe' : null }
   }
 
   /**

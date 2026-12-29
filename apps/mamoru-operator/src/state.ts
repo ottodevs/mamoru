@@ -228,7 +228,7 @@ export type AccountState = {
    * otto/mamoru#512: the recovery file this operator set as guardian of the home Safe's recovery module (relayed, after
    * creation), or a guardian it found on that Safe. From then on no Safe of the account on another chain is set up (sibling,
    * remote): it would hold no guardian. `proof` (otto/mamoru#615): what Mamoru checked before it sent the setup at this Safe nonce,
-   * the file's own signature or a Safe of people the owner trusts; it counts once that setup is not `pending`. Without it the
+   * the file's own signature or a Safe of people the owner trusts; it counts while its address is on the Safe. Without it the
    * guardian was found there, by an operator or before this was kept: nobody has shown Mamoru whose it is.
    */
   guardian?: { address: string; at: string; pending?: { nonce: string }; proof?: { kind: 'file' | 'safe'; nonce: string } }
