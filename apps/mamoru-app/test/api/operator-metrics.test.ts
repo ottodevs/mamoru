@@ -5,7 +5,7 @@ import type { OperatorFetch } from '../../src/api/yield-ledger.ts'
 
 const SECRET = 'test-operator-secret'
 
-const AUTH = { account: '3f9a7c21', active: true, policyId: 'conservador-live-v2', policyVersion: '2', pools: ['pool:USDC/cbBTC/500'], validUntil: '2026-11-01T00:00:00.000Z', grants: [{ grant: 'enter-swap:pool:USDC/cbBTC/500', usedBps: 1200 }], capUsdc: 2000, capSource: 'override' as const, signedCapUsdc: 1000, holds: ['SESSION_RENEWAL_DUE'], deactivated: null, strategy: { choice: { id: 7, strategy: 'vault', policyId: null, kept: false }, runs: 'vault' as const, finished: true } }
+const AUTH = { account: '3f9a7c21', active: true, policyId: 'conservador-live-v2', policyVersion: '2', pools: ['pool:USDC/cbBTC/500'], validUntil: '2026-11-01T00:00:00.000Z', grants: [{ grant: 'enter-swap:pool:USDC/cbBTC/500', usedBps: 1200 }], capUsdc: 2000, capSource: 'override' as const, signedCapUsdc: 1000, holds: ['SESSION_RENEWAL_DUE'], deactivated: null, strategy: { choice: { id: 7, strategy: 'vault', policyId: null, kept: false }, runs: 'vault' as const, finished: true }, stop: null }
 
 function rawMetrics(over: Partial<OperatorMetricsWire> = {}): OperatorMetricsWire {
   return {
@@ -315,5 +315,17 @@ describe('toStoredMetrics: authorizations (otto/mamoru#26)', () => {
     expect(of({ ...AUTH.strategy, waits: { ...waits, amount: '5' } })).toEqual({ ...AUTH.strategy!, waits })
     for (const bad of [null, { code: 7, since: waits.since }, { code: 'x', since: 'soon' }]) expect(of({ ...AUTH.strategy, waits: bad })).toEqual(AUTH.strategy)
     for (const none of [undefined, null, 7, {}]) expect(of(none)).toBeNull()
+  })
+
+  test('otto/mamoru#553: the automatic stop, field by field; null without one, from an older operator, or with a rule it cannot read', () => {
+    const of = (stop: unknown) => toStoredMetrics(rawMetrics({ authorizations: [{ ...AUTH, stop }] as never })).authorizations[0]!.stop
+    const stop = { floorBps: 8500, multiplier: 2, reentry: { decayDays: 30 }, highUsdc: 1000.5, floorUsdc: 850.42, shareBps: 2000, since: '2026-12-29T01:00:00.000Z' }
+    expect(of({ ...stop, high: '1', reentry: { decayDays: 30, x: 1 } })).toEqual(stop)
+    for (const reentry of ['hand', 'ema']) expect(of({ ...stop, reentry })).toEqual({ ...stop, reentry } as never)
+    expect(of({ ...stop, highUsdc: null, floorUsdc: null, shareBps: null, since: null })).toEqual({ ...stop, highUsdc: null, floorUsdc: null, shareBps: null, since: null })
+    const more = { restarted: { at: '2026-12-29T02:00:00.000Z', why: 'the one kept cannot be read' }, unread: { why: 'a withdrawal is on its way', since: '2026-12-29T03:00:00.000Z' } }
+    expect(of({ ...stop, ...more })).toEqual({ ...stop, ...more })
+    expect(of({ ...stop, restarted: { at: 'soon', why: 'x' }, unread: { why: 7, since: stop.since } })).toEqual(stop)
+    for (const none of [undefined, null, 7, {}, { ...stop, reentry: 'later' }, { ...stop, floorBps: '8500' }]) expect(of(none)).toBeNull()
   })
 })
