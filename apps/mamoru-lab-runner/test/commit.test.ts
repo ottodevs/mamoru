@@ -7,20 +7,19 @@ const B = 'b'.repeat(40)
 const run = (base: string) => ({ specKey: `w|${base}|2000|1000`, spec: { base } }) as unknown as RunResult
 
 describe('the commit of a result (otto/mamoru#623)', () => {
-  test('every run names the commit it ran in', () => {
-    expect(stamped(run('guard'), undefined, A, A).commit).toBe(A)
-    expect(stamped(run('live'), A, A, A).commit).toBe(A)
-    expect(stamped(run('v8'), A.slice(0, 9), A, A).commit).toBe(A)
+  test('every run names the commit its worker ran on', () => {
+    for (const operator of [undefined, B]) expect(stamped(run('guard'), A, A, operator).commit).toBe(A)
+    for (const base of ['live', 'v8', 'v9']) expect(stamped(run(base), A, A, A).commit).toBe(A)
     expect(checkoutCommit()).toMatch(/^([0-9a-f]{40}(\+dirty)?|unknown)$/)
   })
-  test('a policy of production is not published from another commit than the operator, nor when it is not known', () => {
-    for (const base of ['live', 'v8', 'v9']) {
-      for (const [operator, own] of [[B, A], [undefined, A], ['', A], ['aaa', A], [A, `${A}+dirty`], [A, 'unknown'], ['unknown', 'unknown']] as const) {
-        expect(() => stamped(run(base), operator, own, own)).toThrow(expect.objectContaining({ code: 'LAB_COMMIT_MISMATCH' }))
-      }
+  test('a policy of production is not published from another commit than the operator, nor when it is not given whole', () => {
+    for (const base of ['live', 'v8', 'v9']) for (const operator of [B, undefined, '', A.slice(0, 39), A.slice(0, 9), `${A}+dirty`, 'unknown']) {
+      expect(() => stamped(run(base), A, A, operator)).toThrow(expect.objectContaining({ code: 'LAB_COMMIT_MISMATCH' }))
     }
   })
-  test('nothing is published once the checkout moved under the process', () => {
-    expect(() => stamped(run('guard'), A, A, B)).toThrow('restart it')
+  test('no run is published when the checkout moved while it ran, or was at no clean commit', () => {
+    for (const [before, after] of [[A, B], [A, `${A}+dirty`], [`${A}+dirty`, `${A}+dirty`], ['unknown', 'unknown'], [A.slice(0, 9), A.slice(0, 9)]] as const) {
+      expect(() => stamped(run('guard'), before, after, before)).toThrow(expect.objectContaining({ code: 'LAB_COMMIT_MISMATCH' }))
+    }
   })
 })

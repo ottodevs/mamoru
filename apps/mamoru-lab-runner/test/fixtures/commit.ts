@@ -6,7 +6,7 @@ export const COMMIT = 'a'.repeat(40)
 export function atOperatorCommit(): () => void {
   const before = { ...checkout }
   const operator = process.env.LAB_OPERATOR_COMMIT
-  Object.assign(checkout, { started: COMMIT, now: () => COMMIT })
+  checkout.now = () => COMMIT
   process.env.LAB_OPERATOR_COMMIT = COMMIT
   return () => {
     Object.assign(checkout, before)

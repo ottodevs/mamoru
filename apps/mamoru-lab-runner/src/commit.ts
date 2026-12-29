@@ -16,16 +16,19 @@ export function checkoutCommit(): string {
   return !sha || changed === null ? 'unknown' : changed ? `${sha}+dirty` : sha
 }
 
-/** What this process started from, and what is there now. An object for the tests only: they run from any checkout. */
-export const checkout = { started: checkoutCommit(), now: checkoutCommit }
+/** What the checkout is at. An object for the tests only: they run from any checkout. */
+export const checkout = { now: checkoutCommit }
+
+export type StampedRun = RunResult & { commit: string }
 
 /**
- * The run with the commit that made it. Refused: a base that names a policy of production (all but `guard`) from any other
- * commit than the operator's, and any run once the checkout moved under this process, whose workers load it at every job.
+ * The run with the commit its worker ran on. `before`: the checkout as that worker was about to load its code; `after`: as
+ * the run came back. Both the same clean commit, or the run is of no commit and is refused. So is a base that names a policy
+ * of production (all but `guard`) from any other than the operator's, given whole.
  */
-export function stamped(run: RunResult, operator = process.env.LAB_OPERATOR_COMMIT, own = checkout.started, now = checkout.now()): RunResult & { commit: string } {
-  if (now !== own) throw new ReasonError('LAB_COMMIT_MISMATCH', `the checkout went from ${own} to ${now} under this runner: restart it`)
-  const same = /^[0-9a-f]{40}$/.test(own) && /^[0-9a-f]{7,40}$/.test(operator ?? '') && own.startsWith(operator!)
-  if (run.spec.base !== 'guard' && !same) throw new ReasonError('LAB_COMMIT_MISMATCH', `${run.specKey} runs a policy of production: this is ${own}, the operator is ${operator || 'not given (LAB_OPERATOR_COMMIT)'}`)
-  return { ...run, commit: own }
+export function stamped(run: RunResult, before: string, after = checkout.now(), operator = process.env.LAB_OPERATOR_COMMIT): StampedRun {
+  if (before !== after) throw new ReasonError('LAB_COMMIT_MISMATCH', `the checkout went from ${before} to ${after} while ${run.specKey} ran`)
+  if (!/^[0-9a-f]{40}$/.test(before)) throw new ReasonError('LAB_COMMIT_MISMATCH', `${run.specKey} ran on no clean commit: ${before}`)
+  if (run.spec.base !== 'guard' && operator !== before) throw new ReasonError('LAB_COMMIT_MISMATCH', `${run.specKey} runs a policy of production: this is ${before}, the operator is ${operator || 'not given (LAB_OPERATOR_COMMIT, 40 hex digits)'}`)
+  return { ...run, commit: before }
 }

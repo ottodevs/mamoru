@@ -25,7 +25,7 @@ bun src/cli.ts ask "¿qué pasó en feb2025?" --window feb2025
 |---|---|---|
 | `LAB_RUNNER_URL` | `run`, `seed` | none (e.g. `https://mamoru.lol`) |
 | `LAB_RUNNER_SECRET` | `run`, `seed` | none — never logged |
-| `LAB_OPERATOR_COMMIT` | `run`, `seed` | none: the commit the live operator runs (7 to 40 hex digits). Every published run carries this checkout's `commit`; a run of a production policy (any base but `guard`) is refused with `LAB_COMMIT_MISMATCH` unless both are the same, so move the checkout and this together, then restart |
+| `LAB_OPERATOR_COMMIT` | `run`, `seed` | none: the commit the live operator runs, all 40 hex digits. Every published run carries the `commit` its worker ran on: what this checkout is at right before the worker starts and once the run is back. A run is refused with `LAB_COMMIT_MISMATCH` when the two differ or are no clean commit, and a run of a production policy (any base but `guard`) also when it is not the operator's, so move the checkout and this together, then restart |
 | `LAB_DATASETS` | all | `~/.local/share/mamoru-lab/datasets` |
 | `MODEL_PLANE_URL` | `run` (agent jobs), `ask` | `http://127.0.0.1:3500` |
 | `LAB_AGENT_MODELS` | `run` (agent jobs), `ask` | `llama-3.3-70b-versatile,llama-3.1-8b-instant` (AL-30's ordered peer list — model-plane *alias* names, tried in order; see "Agent jobs and the model-plane client" below — **neither has an alias yet**, see the blocker) |
@@ -88,7 +88,7 @@ author role never touches lady's live systemd state or secrets). To install it, 
    cat > ~/.config/mamoru-lab-runner/env <<'EOF'
    LAB_RUNNER_URL=https://mamoru.lol
    LAB_RUNNER_SECRET=<the Worker secret LAB_RUNNER_SECRET>
-   LAB_OPERATOR_COMMIT=<the sha the live operator runs; this checkout must be at it>
+   LAB_OPERATOR_COMMIT=<the whole sha the live operator runs; this checkout must be at it>
    # otto/mamoru#204 (task 5, agent jobs) — all optional, default to the values below if omitted:
    # MODEL_PLANE_URL=http://127.0.0.1:3500
    # LAB_AGENT_MODELS=llama-3.3-70b-versatile,llama-3.1-8b-instant

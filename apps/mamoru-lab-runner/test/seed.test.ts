@@ -2,6 +2,7 @@ import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { specKey, type RunResult } from '@mamoru/lab-bench'
 import { cmdSeed, publish, seedExitCode } from '../src/cli.ts'
+import { stamped } from '../src/commit.ts'
 import { atOperatorCommit, COMMIT } from './fixtures/commit.ts'
 
 /** A seed run over every TRAIN window of the fixture manifest, against a local mock. */
@@ -59,7 +60,7 @@ describe('publish / cmdSeed (review of #117 P2: publish must throw on non-2xx; s
     publishedKeys = []
     failSpecKey = null
     const run = { specKey: 'ok|live|2000|1000', spec: { base: 'live' } } as unknown as RunResult
-    await expect(publish(run)).resolves.toBeUndefined()
+    await expect(publish(stamped(run, COMMIT))).resolves.toBeUndefined()
     expect(publishedKeys).toEqual(['ok|live|2000|1000'])
     expect(commits).toEqual([COMMIT])
   })
@@ -78,7 +79,7 @@ describe('publish / cmdSeed (review of #117 P2: publish must throw on non-2xx; s
   test('publish throws on a non-2xx status, with the status in the message — it no longer just logs and returns', async () => {
     const run = { specKey: 'bad|live|2000|1000', spec: { base: 'live' } } as unknown as RunResult
     failSpecKey = 'bad|live|2000|1000'
-    await expect(publish(run)).rejects.toThrow(/status 500/)
+    await expect(publish(stamped(run, COMMIT))).rejects.toThrow(/status 500/)
     failSpecKey = null
   })
 
