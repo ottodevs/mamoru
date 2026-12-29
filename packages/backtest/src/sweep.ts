@@ -3,6 +3,7 @@
 import { DEFAULT_ENGINE_SETTINGS, POLICIES, validateEngineSettings, withEngineSettings, type EngineSettings, type PolicyVersion } from '@mamoru/policy'
 import { baseRegistry, entry } from '@mamoru/registry'
 import type { HarvestArm } from './harvest.ts'
+import { LIVE_POLICIES, livePolicy } from './live.ts'
 import type { RunResult } from './types.ts'
 import type { LabWindow, Split } from './windows.ts'
 
@@ -18,6 +19,9 @@ const DAY = 86_400
  * A policy of `POLICIES` with parameters replaced. Its id is `<base>+<name>` so a result names the variant. Lab #178:
  * `harvest` runs the variant under a harvest arm instead; with no overrides the policy is then the base one, unchanged,
  * and the arm is named by the result hash.
+ *
+ * otto/mamoru#623: `policy` can also be one of `LIVE_POLICIES` (v8, v9). `engine` is then required and whole, no key
+ * defaulted, and the report carries it with the variant.
  */
 export type Variant = { name: string; policy: string; overrides?: Record<string, unknown>; harvest?: HarvestArm; engine?: Partial<EngineSettings> }
 
@@ -103,9 +107,11 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
 }
 
 export function policyOf(v: Variant): PolicyVersion {
-  const base = POLICIES[v.policy]
-  if (!base) throw new Error(`unknown policy ${v.policy}; known: ${Object.keys(POLICIES).join(', ')}`)
   const plain = !v.overrides || Object.keys(v.overrides).length === 0
+  const live = LIVE_POLICIES[v.policy]
+  if (live) return { ...livePolicy(v.policy, v.engine, plain ? live : applyOverrides(live, v.overrides!)), policyId: v.name === v.policy ? live.policyId : `${live.policyId}+${v.name}` }
+  const base = POLICIES[v.policy]
+  if (!base) throw new Error(`unknown policy ${v.policy}; known: ${[...Object.keys(POLICIES), ...Object.keys(LIVE_POLICIES)].join(', ')}`)
   if (plain && !v.engine) return v.name === v.policy || v.harvest ? base : { ...base, policyId: `${base.policyId}+${v.name}` }
   const set = plain ? base : applyOverrides(base, v.overrides!)
   return { ...(v.engine ? withEngineSettings(set, engineSettingsOf(v)) : set), policyId: `${base.policyId}+${v.name}` }

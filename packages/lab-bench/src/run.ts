@@ -2,16 +2,22 @@
 // bench screen renders. Same tick->price math as the proven visual PoC (otto/mamoru#175). otto/mamoru#199.
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { decodeDataset, runBacktest, type Dataset, type DatasetJson } from '@mamoru/backtest'
+import { decodeDataset, runBacktest, vaultPriceGap, vaultPricesHash, vaultsOf, type Dataset, type DatasetJson, type VaultMarkets } from '@mamoru/backtest'
 import { ReasonError } from '@mamoru/domain'
-import type { PolicyVersion } from '@mamoru/policy'
+import type { EngineSettings, PolicyVersion } from '@mamoru/policy'
 import { baseRegistry, entry, type RegistryName } from '@mamoru/registry'
 import { BASES, basePolicyOf, defaultDatasetsDir, manifestWindow, policyOf, specKey, type Base, type BenchSpec, validateSpec, variantLabel } from './spec.ts'
 
 /** The bench never charts more than this many points per run (B-02, AL-52). */
 export const MAX_SERIES_POINTS = 400
 
+/** otto/mamoru#623: what a v8 or v9 run needs beside its spec: the engine settings in force and its vaults' share prices. */
+export type LiveInputs = { engine: EngineSettings; vaults: VaultMarkets }
+
 export type RunResult = {
+  /** otto/mamoru#623, v8 and v9: the engine settings it ran under, and the hash of the share prices it was given. */
+  engine?: EngineSettings
+  vaultPricesHash?: string
   specKey: string
   spec: BenchSpec
   variantLabel: string
@@ -94,15 +100,19 @@ export function basesForWindow(windowId: string, datasetsDir: string = defaultDa
 /**
  * Runs one bench spec through the production `decide` and shapes the B-02 result. Throws `LAB_SPEC_INVALID` /
  * `LAB_HOLDOUT_DENIED` from `validateSpec`, or `LAB_DATASET_MISSING` when the window's dataset lacks a pool the
- * resolved base needs (B-03).
+ * resolved base needs (B-03), or a share price of one of its vaults. `live`: read only for v8 and v9, which need it.
  */
-export function runBench(spec: BenchSpec, datasetsDir: string = defaultDatasetsDir()): RunResult {
+export function runBench(spec: BenchSpec, datasetsDir: string = defaultDatasetsDir(), live?: LiveInputs): RunResult {
   validateSpec(spec, datasetsDir)
   const w = manifestWindow(spec.windowId, datasetsDir)
-  const policy = policyOf(spec)
+  const policy = policyOf(spec, live?.engine)
   const ds = loadDataset(datasetsDir, w.file)
   const missing = missingPools(ds, policy)
   if (missing.length > 0) throw new ReasonError('LAB_DATASET_MISSING', `${spec.windowId}: no data for ${missing.join(', ')} (base ${spec.base})`)
+  const vaults = vaultsOf(policy)
+  const gap = vaultPriceGap(live?.vaults, vaults, ds.samples.map((s) => s.time))
+  if (gap) throw new ReasonError('LAB_DATASET_MISSING', `${spec.windowId}: ${gap}`)
+  const used = vaults.length ? { engine: live!.engine, vaultPricesHash: vaultPricesHash(Object.fromEntries(vaults.map((v) => [v, live!.vaults[v]]))) } : {}
 
   const decimals = decimalsOf(policy.savingsAsset)
   const unit = 10 ** decimals
@@ -113,6 +123,7 @@ export function runBench(spec: BenchSpec, datasetsDir: string = defaultDatasetsD
   const snaps: Snap[] = []
   const r = runBacktest(ds, policy, {
     deposit,
+    ...(vaults.length ? { vaults: live!.vaults } : {}),
     onSample: (i, time, positions) => {
       snaps.push({
         i,
@@ -149,6 +160,7 @@ export function runBench(spec: BenchSpec, datasetsDir: string = defaultDatasetsD
 
   const m = r.metrics
   return {
+    ...used,
     specKey: specKey(spec),
     spec,
     variantLabel: variantLabel(spec),

@@ -1,6 +1,7 @@
 // otto/mamoru#623: the ERC-4626 vaults of a policy, as a run prices them. Shares grow with the vault's own share price;
 // nothing here models a rate, and a price the run does not have is an error, never a guess.
-import type { VaultObs } from '@mamoru/decide'
+import { keccak256, stringToHex, type Hex } from 'viem'
+import { canonicalJson, type VaultObs } from '@mamoru/decide'
 import type { PolicyVersion } from '@mamoru/policy'
 import { baseRegistry, entry, type RegistryName } from '@mamoru/registry'
 import { priceAt, type PricePoint } from './vault4626.ts'
@@ -45,6 +46,34 @@ export function vaultsAt(markets: VaultMarkets | undefined, names: readonly Regi
     }
   })
 }
+
+/** Why the prices do not cover `names` at every one of `times`; null when they do. */
+export function vaultPriceGap(markets: VaultMarkets | undefined, names: readonly RegistryName[], times: readonly number[]): string | null {
+  try {
+    for (const t of times) vaultsAt(markets, names, t)
+    return null
+  } catch (e) {
+    return e instanceof Error ? e.message : String(e)
+  }
+}
+
+/** A price file (cli/vault-prices.ts): `{ format, vaults: { <vault>: { prices: [{ time, price }] } } }`. */
+export const VAULT_PRICES_FORMAT = 'mamoru-vault-prices-v1'
+export function readVaultPrices(json: string): VaultMarkets {
+  const f = JSON.parse(json) as { format?: unknown; vaults?: Record<string, { prices?: unknown }> }
+  if (f.format !== VAULT_PRICES_FORMAT || !f.vaults) throw new Error(`not a ${VAULT_PRICES_FORMAT} file`)
+  const out: VaultMarkets = {}
+  for (const [name, v] of Object.entries(f.vaults)) {
+    if (entry(name, baseRegistry).kind !== 'vault') throw new Error(`${name} is not a vault`)
+    const prices = (v.prices ?? []) as PricePoint[]
+    if (!Array.isArray(prices) || prices.length === 0 || prices.some((p, i) => !Number.isInteger(p.time) || !(p.price > 0) || (i > 0 && p.time <= prices[i - 1]!.time))) throw new Error(`${name}: prices must be { time, price } in time order`)
+    out[name] = { prices }
+  }
+  return out
+}
+
+/** Names a price series in a result. */
+export const vaultPricesHash = (m: VaultMarkets): Hex => keccak256(stringToHex(canonicalJson(m)))
 
 /** Both rounded down, as the vaults do on a deposit and on a redeem. */
 export const assetsOf = (v: VaultNow, shares: bigint): bigint => (shares * v.price) / v.unit

@@ -3,7 +3,8 @@ export { datasetId, decodeDataset, encodeDataset, makeDataset, type DatasetJson 
 export { ETH_PRICE_POOL, OP_GAS_UNITS, observe, twapTick } from './observe.ts'
 export { DEFAULT_GAS, SIM_VERSION, capsAt, pricer, runBacktest, type Pricer } from './run.ts'
 export { bookOp, booksObs, clampBooks, holdDeposit, holdLimits, holdObs, holdOp, keepsBooks, newBooks, newHold, type Books, type Done, type HoldState } from './books.ts'
-export { assetsOf, sharesOf, vaultObs, vaultsAt, vaultsOf, type VaultMarket, type VaultMarkets, type VaultNow } from './vaults.ts'
+export { assetsOf, sharesOf, vaultObs, vaultsAt, vaultPriceGap, vaultPricesHash, vaultsOf, readVaultPrices, type VaultMarket, type VaultMarkets, type VaultNow } from './vaults.ts'
+export { LIVE_POLICIES, livePolicy, liveSettings } from './live.ts'
 export { accrue, accrued, accruedX128, apply, inRange, newWorld, swapOut, valueIn, type SimPosition, type World } from './world.ts'
 export {
   bandGrid,

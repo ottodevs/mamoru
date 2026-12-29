@@ -1,9 +1,10 @@
 import { describe, expect, test } from 'bun:test'
-import { conservadorLabGuardsV1, conservadorLiveV2, type PolicyVersion } from '@mamoru/policy'
+import { conservadorLabGuardsV1, conservadorLiveV2, conservadorLiveV8, conservadorLiveV9, ENGINE_SETTINGS_TEMPLATES, v7EnginePolicy, withEngineSettings, type PolicyVersion } from '@mamoru/policy'
 import { syntheticDataset } from './fixtures.ts'
 import { marketOfDataset, moveOf } from './market.ts'
 import { runBacktest } from './run.ts'
 import { aggregate, applyOverrides, cellMetrics, markdown, overridesFromAssignments, policyOf, rankByNetYield, sortCells, worstDayBps, type Aggregate, type Cell, type CellMetrics } from './sweep.ts'
+import { readVaultPrices, vaultPriceGap } from './vaults.ts'
 import { blockAt, blockTime, LAB_WINDOWS, windowBlocks } from './windows.ts'
 
 const H = 3600
@@ -138,6 +139,31 @@ describe('overrides', () => {
   test('a variant gets its own policy id; the baseline keeps the live one', () => {
     expect(policyOf({ name: 'conservador-live-v2', policy: 'conservador-live-v2' })).toBe(conservadorLiveV2)
     expect(policyOf({ name: 'cd1h', policy: 'conservador-live-v2', overrides: { range: { cooldownSeconds: 3600 } } }).policyId).toBe('conservador-live-v2+cd1h')
+  })
+})
+
+describe('the live policies that are not in POLICIES (otto/mamoru#623)', () => {
+  const engine = ENGINE_SETTINGS_TEMPLATES['conservador + depth 30/500/5, cap 1000']!
+  test('v8 and v9 run as the operator builds them, under the settings given', () => {
+    for (const p of [conservadorLiveV8, conservadorLiveV9]) {
+      expect(policyOf({ name: p.policyId, policy: p.policyId, engine })).toEqual(withEngineSettings(v7EnginePolicy(p), engine))
+      expect(policyOf({ name: 'wide', policy: p.policyId, engine, overrides: { range: { cooldownSeconds: 3600 } } })).toMatchObject({ policyId: `${p.policyId}+wide`, range: { cooldownSeconds: 3600 }, depth: { maxImpactBps: 30 } })
+    }
+  })
+  test('without settings, or with half of them, they are refused: nothing is defaulted', () => {
+    expect(() => policyOf({ name: 'x', policy: 'conservador-live-v8' })).toThrow('engine settings in force')
+    expect(() => policyOf({ name: 'x', policy: 'conservador-live-v9', engine: { depth: engine.depth } })).toThrow('engine settings refused')
+  })
+  test('a price file is read whole or refused, and a gap in it is named', () => {
+    const file = (vaults: unknown) => JSON.stringify({ format: 'mamoru-vault-prices-v1', vaults })
+    const ok = readVaultPrices(file({ 'vault:gtUSDCp': { prices: [{ time: 100, price: 1.1 }, { time: 200, price: 1.2 }] } }))
+    expect(vaultPriceGap(ok, ['vault:gtUSDCp'], [100, 150, 200])).toBeNull()
+    expect(vaultPriceGap(ok, ['vault:gtUSDCp'], [100, 201])).toContain('no share price of vault:gtUSDCp at 201')
+    expect(vaultPriceGap(undefined, ['vault:gtUSDCp'], [100])).toContain('no share price of vault:gtUSDCp at 100')
+    expect(vaultPriceGap(undefined, [], [100])).toBeNull()
+    expect(() => readVaultPrices('{}')).toThrow('mamoru-vault-prices-v1')
+    expect(() => readVaultPrices(file({ USDC: { prices: [{ time: 1, price: 1 }] } }))).toThrow('not a vault')
+    expect(() => readVaultPrices(file({ 'vault:gtUSDCp': { prices: [{ time: 2, price: 1 }, { time: 1, price: 1 }] } }))).toThrow('time order')
   })
 })
 
