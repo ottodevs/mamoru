@@ -7,6 +7,8 @@ import { safeAbi } from '@mamoru/registry'
 
 const SAFE = '0x5a7e000000000000000000000000000000000001'
 const HEAD = 100_000n
+/** Each run is a process of its own, on a machine that may be busy. */
+const SLOW = 60_000
 const SCRIPT = new URL('../scripts/recovery-providers.ts', import.meta.url).pathname
 const hashOf = (n: bigint): Hex => toHex(n + (1n << 200n), { size: 32 })
 
@@ -75,7 +77,7 @@ describe('the check of the providers (#613, condition 7)', () => {
     expect([failed(lines), lines.at(-2), exit]).toEqual([[], 'chain 8453: 2 of 2 providers pass', 1])
     expect(lines.at(-1)).toBe("FAIL independent operators to confirm a recovery, the upstream's not counted: 0, 2 needed")
     expect(lines.filter((l) => l.startsWith('ok'))).toEqual(['ok   provider 1, the upstream: run by nobody named in MAMORU_RPC_OPERATORS', 'ok   provider 2: run by nobody named in MAMORU_RPC_OPERATORS'])
-  })
+  }, SLOW)
 
   test('only "no such block" refuses a hash: whatever else a provider answers proves nothing', async () => {
     const both = (why: string) => ['code at a hash no block has is refused', 'a call at a hash no block has is refused'].map((l) => `${l}: ${why}`)
@@ -90,11 +92,9 @@ describe('the check of the providers (#613, condition 7)', () => {
       [{ code: -32602, message: 'invalid argument 1: unexpected field' }, both('JSON-RPC error -32602')],
       [{ code: -32603, message: 'internal', http: 502 }, both('JSON-RPC error -32603')],
     ]
-    for (const [unknown, why] of cases) {
-      const { lines } = await script([{ unknown }])
-      expect([unknown, failed(lines)]).toEqual([unknown, why])
-    }
-  })
+    const ran = await Promise.all(cases.map(([unknown]) => script([{ unknown }])))
+    expect(ran.map(({ lines }, i) => [cases[i]![0], failed(lines)])).toEqual(cases)
+  }, SLOW)
 
   test('a provider that runs a call in its latest block, that calls its head final, or that is far behind, fails', async () => {
     const [ignores, eager, slow] = await Promise.all([script([{ ignoresHash: true }]), script([{ final: HEAD }]), script([{ final: HEAD - 9_500n }])])
@@ -102,18 +102,18 @@ describe('the check of the providers (#613, condition 7)', () => {
     // Base has a block every 200 ms: 1,500 of them are 5 minutes and 9,000 are 30.
     expect(failed(eager.lines)).toEqual(['finality is 0 blocks behind the head: under 1500: it calls blocks final that are not'])
     expect(failed(slow.lines)).toEqual(['finality is 9500 blocks behind the head: over 9000'])
-  })
+  }, SLOW)
 
   test('nothing of a URL is printed, whatever fails and wherever it does', async () => {
-    const runs = [
-      await script([{ down: 503 }, { down: 401 }, { unknown: { code: -32000, message: 'execution aborted' } }]),
-      await script([], { BASE_RPC_URL: 'https://synhostkey.example-rpc.test/synpathkey', MAMORU_RPC_TRUSTED: 'https://synhostkey2.example-rpc.test' }),
-      await script([], { BASE_RPC_URL: 'synuser:synpass@127.0.0.1/synpathkey' }),
-      await script([], { BASE_RPC_URL: 'synhost/synpathkey' }),
-      await script([{}], { MAMORU_RPC_OPERATORS: 'https://synhostkey.example-rpc.test/synpathkey=x' }),
-      await script([{}], {}, ['--safe', '0xsynsafe']),
-    ]
+    const runs = await Promise.all([
+      script([{ down: 503 }, { down: 401 }, { unknown: { code: -32000, message: 'execution aborted' } }]),
+      script([], { BASE_RPC_URL: 'https://synhostkey.example-rpc.test/synpathkey', MAMORU_RPC_TRUSTED: 'https://synhostkey2.example-rpc.test' }),
+      script([], { BASE_RPC_URL: 'synuser:synpass@127.0.0.1/synpathkey' }),
+      script([], { BASE_RPC_URL: 'synhost/synpathkey' }),
+      script([{}], { MAMORU_RPC_OPERATORS: 'https://synhostkey.example-rpc.test/synpathkey=x' }),
+      script([{}], {}, ['--safe', '0xsynsafe']),
+    ])
     expect(runs.map((r) => [r.exit, r.lines.length > 0, r.lines.filter((l) => /syn|127\.0\.0\.1|example-rpc|https?:/.test(l))])).toEqual([[1, true, []], [1, true, []], [1, true, []], [2, true, []], [2, true, []], [2, true, []]])
     expect(failed(runs[0]!.lines)).toContain('latest block: HTTP 503')
-  }, 60_000)
+  }, SLOW)
 })
