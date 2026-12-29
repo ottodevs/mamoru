@@ -6,7 +6,7 @@ import { address, baseRegistry } from '@mamoru/registry'
 import { RECOVERY_MODULE } from '@mamoru/account/guardian'
 import { GUARD_STORAGE_SLOT } from '@mamoru/account/backup-owner'
 import { grownTeamSafe, readTeamSafe, teamSafe, type TeamSafe, type TeamSafes } from '@mamoru/account/team-safe'
-import { account, code, DAY, file, holding, live, LONG, recoverBody, SAFE, setUpBody, TEAM, TEAM_OWNERS, TEAM_SAFE, waiting, world, type Team, type World } from './guardian-world.ts'
+import { account, code, DAY, file, holding, live, LONG, recoverBody, SAFE, setUpBody, T0, TEAM, TEAM_OWNERS, TEAM_SAFE, waiting, world, type Team, type World } from './guardian-world.ts'
 import { Operator, type OperatorConfig } from '../src/operator.ts'
 import type { Relayer } from '../src/relayer.ts'
 import type { AccountState, StateStore } from '../src/state.ts'
@@ -238,15 +238,16 @@ describe("the reads of the team's Safe, and what the status says of it (#615)", 
     expect(await status(now)).toEqual({ offered: false, address: at, on: true, keys: 2, independent: true })
     // One of before is named and is no way back to count on, however good it is: the file beside it is.
     const old = today({ ...has(TEAM, FILE), teams: before })
-    expect(await status(old, { ...recorded, team: undefined })).toEqual({ offered: false, address: at, on: true, keys: 2, independent: true, uncounted: [at] })
+    expect(await status(old, { ...recorded, team: undefined })).toEqual({ offered: false, address: at, on: true, keys: 1, independent: true, uncounted: [at] })
     expect(old.teams!.good(TEAM_SAFE)).toBe(true)
     const later = teamSafe(TEAM_OWNERS, 1n)
     expect(await code(today({ ...has(TEAM), teams: { current: later, beta: null, former: [TEAM_SAFE] } }).guardian.prepareSetup({ ...account, team: later }, { team: true }))).toBe('GUARDIAN_PRESENT')
-    // On, and not what it should be: still said, and not counted as a way back. The file beside it is one as ever.
+    // On, and not what it should be: still said, with the one key it needs as far as anybody knows, and not counted as a way back. The file
+    // beside it is one as ever.
     for (const [guardians, independent] of [[[TEAM, FILE], true], [[TEAM], false]] as const) {
       const bad = today({ ...has(...guardians), team: { modules: [stranger] } })
       await bad.teams!.read()
-      expect(await status(bad)).toEqual({ offered: false, address: at, on: true, keys: 2, independent, uncounted: [at] })
+      expect(await status(bad)).toEqual({ offered: false, address: at, on: true, keys: 1, independent, uncounted: [at] })
     }
     // One of its two people signs for this account: no way back that does not depend on them.
     const own = today({ ...has(TEAM, FILE), owners: [SIGNER, TEAM_OWNERS[0]] })
@@ -316,11 +317,14 @@ describe("the reads of the team's Safe, and what the status says of it (#615)", 
     w.team!.threshold = 1n
     await w.teams!.read()
     expect(good()).toEqual([false, false, true])
-    // Then it does not answer: what it said stands, and it is good again only when it says so.
+    // Then it does not answer: what it said stands, and it is good again only when it says so, of a block after that one.
     w.team!.unread = true
     await w.teams!.read()
     expect(good()).toEqual([false, false, true])
     Object.assign(w.team!, { unread: false, threshold: undefined })
+    await w.teams!.read()
+    expect(good()).toEqual([false, false, true])
+    w.team!.block = 102n
     await w.teams!.read()
     expect(good()).toEqual([true, true, true])
   })
@@ -332,9 +336,16 @@ describe("the reads of the team's Safe, and what the status says of it (#615)", 
     Object.assign(w.team!, { modules: [], block: 199n })
     await w.teams!.read()
     expect(w.teams!.good(TEAM_SAFE)).toBe(false)
+    // Nor does one that says it of the same block: of two that differ, the one that finds it wrong stands.
     w.team!.block = 200n
     await w.teams!.read()
+    expect([w.teams!.good(TEAM_SAFE), w.alerts.length]).toEqual([false, 1])
+    w.team!.block = 201n
+    await w.teams!.read()
     expect(w.teams!.good(TEAM_SAFE)).toBe(true)
+    w.team!.modules = [stranger]
+    await w.teams!.read()
+    expect(w.teams!.good(TEAM_SAFE)).toBe(false)
     for (const slot of [GUARD_STORAGE_SLOT, `0x${'0'.repeat(64)}` as Hex]) {
       for (const word of [undefined, '0x', '0x00', `0x${'0'.repeat(62)}`] as (Hex | undefined)[]) {
         const x = withFile({ team: { words: { [slot]: word } } })
@@ -354,8 +365,9 @@ describe("the reads of the team's Safe, and what the status says of it (#615)", 
     const node = (withFile().guardian as unknown as { deps: { client: Record<string, (a: Record<string, unknown>) => Promise<unknown>> } }).deps.client
     const at: unknown[] = []
     const says = (name: string) => (a: Record<string, unknown>) => (at.push([a.blockHash, a.requireCanonical]), node[name]!(a))
+    // What viem sends of it to a node: team-safe.test.ts of packages/account.
     const client = { getBlock: node.getBlock, getCode: says('getCode'), getStorageAt: says('getStorageAt'), readContract: says('readContract') }
-    expect(await readTeamSafe(client as never, TEAM_SAFE)).toEqual({ kind: 'ok', block: 100n })
+    expect(await readTeamSafe(client as never, TEAM_SAFE)).toEqual({ kind: 'ok', block: 100n, at: T0 })
     // Its code, its singleton's, its handler's and its two people's; three words; owners, threshold, modules and nonce.
     expect(at).toEqual(Array(12).fill([`0x${'b0'.repeat(32)}`, true]))
   })
@@ -367,7 +379,7 @@ describe("the reads of the team's Safe, and what the status says of it (#615)", 
       const asked: ((block: bigint) => void)[] = []
       const timers: { ms: number; ring: () => void }[] = []
       const node = (w.guardian as unknown as { deps: { client: Record<string, unknown> } }).deps.client
-      const client = { ...node, getBlock: () => new Promise((done) => asked.push((number) => done({ number, hash: `0x${'b0'.repeat(32)}` }))) }
+      const client = { ...node, getBlock: () => new Promise((done) => asked.push((number) => done({ number, hash: `0x${'b0'.repeat(32)}`, timestamp: BigInt(w.clock.now / 1000) }))) }
       const alerts: string[] = []
       const reads = new TeamSafeReads(teams, [{ chainId: 8453, client: client as never, registry: baseRegistry }], (t) => void alerts.push(t), () => w.clock.now, (ms) => new Promise((ring) => timers.push({ ms, ring })))
       return { w, reads, asked, timers, alerts, ring: (ms: number) => timers.filter((t) => t.ms === ms).forEach((t) => t.ring()) }
@@ -424,10 +436,62 @@ describe("the reads of the team's Safe, and what the status says of it (#615)", 
     })
   })
 
+  test('an alert that cannot be given ends nothing: what was read is kept, it is given at the next read, and whoever waits is answered', async () => {
+    const quiet = console.error
+    console.error = () => {}
+    try {
+      const w = withFile()
+      const fails = () => {
+        throw new Error('the alerts are down')
+      }
+      await w.teams!.read()
+      w.set({ alert: fails })
+      w.team!.threshold = 1n
+      await w.teams!.read()
+      expect([w.teams!.good(TEAM_SAFE), w.alerts]).toEqual([false, []])
+      // The next pass is another one. Well again before the alert was given: there is nothing to say.
+      w.team!.threshold = undefined
+      w.clock.now += TEAM_SAFE_FRESH_MS
+      await w.teams!.fresh()
+      expect([w.teams!.good(TEAM_SAFE), w.alerts]).toEqual([true, []])
+      // Still wrong when they can be given: said then, once. And so is that it is well again, or that it does not answer.
+      w.team!.threshold = 1n
+      await w.teams!.read()
+      w.set({ alert: undefined })
+      for (let i = 0; i < 2; i++) await w.teams!.read()
+      expect(w.alerts).toEqual([expect.stringContaining('it is 1 of 2')])
+      w.set({ alert: fails })
+      w.team!.threshold = undefined
+      await w.teams!.read()
+      expect(w.teams!.good(TEAM_SAFE)).toBe(true)
+      w.set({ alert: undefined })
+      for (let i = 0; i < 2; i++) await w.teams!.read()
+      expect(w.alerts.slice(1)).toEqual([expect.stringContaining('is as it should be again')])
+      w.set({ alert: fails })
+      w.team!.unread = true
+      w.clock.now += TEAM_SAFE_GOOD_MS
+      await w.teams!.read()
+      w.set({ alert: undefined })
+      for (let i = 0; i < 2; i++) await w.teams!.read()
+      expect(w.alerts.slice(2)).toEqual([expect.stringContaining('has not answered for 45 minutes')])
+      // Whatever goes wrong in a pass, the next one is another one, and nobody that waits is told of it.
+      const broken = withFile()
+      const inside = broken.teams as unknown as { readOne: () => Promise<void> }
+      const own = inside.readOne
+      inside.readOne = async () => fails()
+      expect([await broken.teams!.fresh(), await broken.teams!.read()]).toEqual([undefined, undefined])
+      inside.readOne = own
+      await broken.teams!.read()
+      expect(broken.teams!.good(TEAM_SAFE)).toBe(true)
+    } finally {
+      console.error = quiet
+    }
+  })
+
   test('good on every network it is read on, or not good', async () => {
     const [a, b] = [withFile(), withFile({ team: { guard: stranger } })]
     const client = (w: ReturnType<typeof world>) => (w.guardian as unknown as { deps: { client: never } }).deps.client
-    const both = new TeamSafeReads(teams, [{ chainId: 8453, client: client(a), registry: baseRegistry }], () => {})
+    const both = new TeamSafeReads(teams, [{ chainId: 8453, client: client(a), registry: baseRegistry }], () => {}, () => T0)
     both.chains.push({ chainId: 1, client: client(b), registry: baseRegistry })
     await both.read()
     expect(both.good(TEAM_SAFE)).toBe(false)
@@ -771,6 +835,74 @@ describe('the account record with the team on it, operator (#615)', () => {
         expect(await d.op.guardianStatus(ctx)).toMatchObject({ methods: { recovery: 1, ok: true }, uncountedGuardians: [TEAM.toLowerCase()] })
         expect(await go(d, await d.op.prepareGuardianRemove(ctx, { guardian: TEAM }))).toBe('ok')
         expect(d.w.chain.held.get(RECOVERY_MODULE)!.guardians).toEqual([FILE])
+      }
+    })
+
+    test('a node that stays at one block gives it no more time: it stops counting three quarters of an hour after that block, and it can still go', async () => {
+      const d = operator({ ...has(TEAM), owners: [SIGNER], team: { block: 200n, time: T0 } })
+      const reads = d.w.teams!
+      const counts = async (ms: number) => ((d.w.clock.now = T0 + ms), await reads.read(), [reads.good(TEAM_SAFE), reads.counts(TEAM)])
+      // Read every quarter of an hour, and each time with the same good answer.
+      for (const ms of [0, TEAM_SAFE_READ_MS, 2 * TEAM_SAFE_READ_MS, TEAM_SAFE_GOOD_MS - 1]) expect([ms, await counts(ms)]).toEqual([ms, [true, true]])
+      expect(await codeOf(d.op.prepareGuardianRemove(ctx, { guardian: TEAM }))).toBe('GUARDIAN_LAST_METHOD')
+      expect(d.w.alerts).toEqual([])
+      expect(await counts(TEAM_SAFE_GOOD_MS)).toEqual([false, false])
+      expect(await counts(3 * TEAM_SAFE_GOOD_MS)).toEqual([false, false])
+      expect(d.w.alerts).toEqual([expect.stringContaining('has not answered for 45 minutes: the newest block there is 200, of 45 minutes ago')])
+      expect(await d.op.guardianStatus(ctx)).toMatchObject({ team: { on: true, offered: false, keys: 1 }, uncountedGuardians: [TEAM.toLowerCase()], guardiansIndependent: false, methods: { recovery: 0, ok: false } })
+      const p = await d.op.prepareGuardianRemove(ctx, { guardian: TEAM })
+      expect((await d.op.submitGuardianRemove(ctx, approve(live, p))).state).toBe('done')
+      expect(d.w.chain.held.get(RECOVERY_MODULE)!.guardians).toEqual([])
+      // The chain goes on: good again, and for the time since that block and not since it was asked.
+      Object.assign(d.w.team!, { block: 201n, time: d.w.clock.now - TEAM_SAFE_READ_MS })
+      expect(await counts(3 * TEAM_SAFE_GOOD_MS)).toEqual([true, true])
+      expect(await counts(3 * TEAM_SAFE_GOOD_MS + 2 * TEAM_SAFE_READ_MS)).toEqual([false, false])
+      // An old block that says it is wrong is an answer; and one of the future, where a clock is behind, gives it no more than the same time.
+      const old = withFile({ team: { modules: [stranger], time: T0 - 2 * TEAM_SAFE_GOOD_MS } })
+      await old.teams!.read()
+      expect(old.alerts).toEqual([expect.stringContaining('it has a module on')])
+      const ahead = withFile({ team: { block: 7n, time: T0 + DAY * 1000 } })
+      await ahead.teams!.read()
+      ahead.clock.now += TEAM_SAFE_GOOD_MS
+      expect(ahead.teams!.good(TEAM_SAFE)).toBe(false)
+    })
+
+    test('the way back that stays is asked again once the transaction is signed: one that stops being one while it was simulated, or waited for its turn, sends nothing', async () => {
+      const ways = {
+        'it turns bad': async (w: ReturnType<typeof world>) => {
+          w.team!.threshold = 1n
+          await w.teams!.read()
+        },
+        'its last good read runs out': async (w: ReturnType<typeof world>) => {
+          w.team!.unread = true
+          w.clock.now += TEAM_SAFE_GOOD_MS
+          await w.teams!.read()
+        },
+      }
+      for (const [how, stops] of Object.entries(ways)) {
+        for (const when of ['simulating', 'queued'] as const) {
+          const send = async (o: World, action: (d: ReturnType<typeof operator>) => Promise<unknown>) => {
+            const d = operator({ owners: [SIGNER], ...o })
+            await d.w.teams!.read()
+            const run = await action(d)
+            d.w.set({ [when]: () => stops(d.w) })
+            const said = await (run as () => Promise<unknown>)().then(() => 'ok', (e: { code?: string; message: string }) => `${e.code} ${e.message}`)
+            return [how, when, d.w.teams!.counts(TEAM), said, d.w.sent.length]
+          }
+          const remove = (guardian: Address) => async (d: ReturnType<typeof operator>) => {
+            const p = await d.op.prepareGuardianRemove(ctx, { guardian })
+            return () => d.op.submitGuardianRemove(ctx, approve(live, p))
+          }
+          expect(await send(has(FILE, TEAM), remove(FILE))).toEqual([how, when, false, expect.stringMatching(/^GUARDIAN_LAST_METHOD .* This was not sent, and the approval is used up: approve again$/), 0])
+          // The one that does not count any more goes, and with another way to sign so does the file. A cancel asks nothing of it.
+          expect(await send(has(FILE, TEAM), remove(TEAM))).toEqual([how, when, false, 'ok', 1])
+          expect(await send({ ...has(FILE, TEAM), owners: [SIGNER, stranger] }, remove(FILE))).toEqual([how, when, false, 'ok', 1])
+          const cancel = async (d: ReturnType<typeof operator>) => {
+            const p = await d.op.prepareCancelRecovery(ctx, { module: RECOVERY_MODULE })
+            return () => d.op.submitCancelRecovery(ctx, approve(live, p))
+          }
+          expect(await send({ held: { [RECOVERY_MODULE]: { ...waiting, guardians: [TEAM] } } }, cancel)).toEqual([how, when, false, 'ok', 1])
+        }
       }
     })
 

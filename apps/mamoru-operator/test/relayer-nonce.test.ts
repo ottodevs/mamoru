@@ -83,6 +83,23 @@ describe('the relayer does not reuse the nonce of a transaction a provider just 
     expect(signed).toEqual(nonces)
   })
 
+  test('otto/mamoru#615: when onSigned throws nothing is broadcast, whoever waits behind it goes on, and takes the nonce it would have had', async () => {
+    nonces.length = 0
+    calls.length = 0
+    const r = relayer(() => 41)
+    const signed: number[] = []
+    const send = (stops = false) =>
+      r.send({ to: TO, value: 1n }, undefined, undefined, (_, n) => {
+        signed.push(n)
+        if (stops) throw new Error('not now')
+      })
+    await send()
+    const [stopped, next] = await Promise.allSettled([send(true), send()])
+    expect([stopped, next.status]).toEqual([{ status: 'rejected', reason: new Error('not now') }, 'fulfilled'])
+    expect(signed).toEqual([41, 42, 42])
+    expect([nonces, calls.filter((m) => m === 'eth_sendRawTransaction').length]).toEqual([[41, 42], 2])
+  })
+
   test('after two minutes the count alone decides, so a dropped transaction leaves no gap for good', async () => {
     nonces.length = 0
     const r = relayer(() => 41)

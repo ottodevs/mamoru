@@ -211,9 +211,12 @@ describe("the team's Safe in the status (#615)", () => {
     expect(await all(w, says(n, 1, { guardians: [n] }))).toEqual([on(n, 1), undefined])
     expect(await all(w, says(mine, 2, { guardians: [mine] }))).toEqual([on(mine, 1), [mine]])
     expect(await all(w, says(n, 2, { guardians: [n] }))).toEqual([on(n, 2), undefined])
-    // One of before counts for nobody, and one the operator read as wrong does not either.
-    expect(await all(w, says(o, 2, { guardians: [o] }))).toEqual([on(o, 2), [o]])
-    expect(await all(w, says(n, 2, { guardians: [n], uncountedGuardians: [n] }))).toEqual([on(n, 2), [n]])
+    // A value that is blank here is none, as if it was not there: nothing is unreadable, and the others are what they are.
+    const blank = await world({ trial: ' ', former: '' })
+    expect(await all(blank, says(n, 2, { guardians: [n] }))).toEqual([on(n, 2), undefined])
+    // One of before counts for nobody, and one the operator read as wrong does not either: one key is enough for all that anybody knows.
+    expect(await all(w, says(o, 2, { guardians: [o] }))).toEqual([on(o, 1), [o]])
+    expect(await all(w, says(n, 2, { guardians: [n], uncountedGuardians: [n] }))).toEqual([on(n, 1), [n]])
     // Another one that each names: the one that needs a single key.
     for (const [a, b] of [[says(mine, 1), n], [says(n, 2), mine]] as const) expect((await all(w, { ...a, guardians: [mine, n, b] }))[0]).toEqual(on(mine, 1))
   })
@@ -226,7 +229,7 @@ describe("the team's Safe in the status (#615)", () => {
     console.error = (...a: unknown[]) => void logged.push(a.join(' '))
     try {
       // The operator reads all three; here one of before is broken, or the one of beta itself, or the one for everybody.
-      for (const [name, o] of [['MAMORU_TEAM_SAFE_FORMER', { trial: teamSafeConfig(ONE), former: `${teamSafeConfig(OLD)};` }], ['MAMORU_TEAM_SAFE_BETA', { trial: '' }], ['MAMORU_TEAM_SAFE', { config: `${teamSafeConfig(NOW)}/`, trial: teamSafeConfig(ONE) }]] as const) {
+      for (const [name, o] of [['MAMORU_TEAM_SAFE_FORMER', { trial: teamSafeConfig(ONE), former: `${teamSafeConfig(OLD)};` }], ['MAMORU_TEAM_SAFE_BETA', { trial: ',' }], ['MAMORU_TEAM_SAFE', { config: `${teamSafeConfig(NOW)}/`, trial: teamSafeConfig(ONE) }]] as const) {
         const w = await world(o)
         const says = (guardians: string[], owners: string[], more: Body = {}) => ({ team: { offered: false, address: mine, on: true, keys: 1 }, uncountedGuardians: [mine], guardians, owners, guardianThreshold: '1', module: SEVEN, guardiansIndependent: true, methods: { signing: owners.length, recovery: 1, ok: true }, threshold: '1', modules: [], request: null, ...more })
         const code = async (body: Body, target: { kind: 'owner' | 'recovery-file'; address: string }, others = false) => {
@@ -265,7 +268,7 @@ describe("the team's Safe in the status (#615)", () => {
     for (const off of [undefined, 'guardian_recovery']) {
       const w = await world({ former: teamSafeConfig(OLD), ...(off ? { off } : {}) })
       expect(await w.team({ ...offers(), guardians: [FILE.address.toLowerCase(), at] })).toEqual({ offered: false, address: at, on: true, keys: 2 })
-      expect(await w.team({ ...offers(), guardians: [OLD.address.toLowerCase()] })).toEqual({ offered: false, address: OLD.address.toLowerCase(), on: true, keys: 2 })
+      expect(await w.team({ ...offers(), guardians: [OLD.address.toLowerCase()] })).toEqual({ offered: false, address: OLD.address.toLowerCase(), on: true, keys: 1 })
       // On a module that is off, or somebody else's: not on.
       expect(await w.team({ moduleEnabled: false, guardians: [at] })).toEqual(none)
       expect(await w.team({ guardians: [STRANGER.toLowerCase()] })).toEqual(none)

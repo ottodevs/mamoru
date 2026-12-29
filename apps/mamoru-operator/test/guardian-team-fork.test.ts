@@ -30,7 +30,7 @@ import { RECOVERY_MODULE, recoveryHash, recoveryTypedData, socialRecoveryModuleA
 import { finalizeToPasskeyCall, recoveryPasskeyOwner, recoveryRequestMessage, requestToPasskeyCall } from '@mamoru/account/guardian/recovery'
 import { execTransactionData, webAuthnSigner } from '@mamoru/account/safe'
 import { SIGNER_FACTORY } from '@mamoru/account/passkey-owner'
-import { grownTeamSafe, readTeamSafe, teamSafe, teamSafeFor, type TeamSafeClient, type TeamSafes } from '@mamoru/account/team-safe'
+import { grownTeamSafe, readTeamSafe, teamSafe, teamSafeFor, type TeamSafes } from '@mamoru/account/team-safe'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
 import { factorySpec, planFactory } from '../../../packages/scenarios/monad/webauthn-factory.ts'
 import { BackupOwnerRefusal } from '../src/backup-owner.ts'
@@ -162,7 +162,7 @@ for (const chain of [FORK_BASE, FORK_ETHEREUM, FORK_MONAD]) {
     test(
       'not there yet: nobody can ask for it. Created by its first signer it is the Safe it should be, and an account takes it with one approval; that signer alone opens a recovery, and the passkey cancels it',
       async () => {
-        const node = fork.pc as unknown as TeamSafeClient
+        const node = fork.pc
         expect(await readTeamSafe(node, ONE, chain.registry)).toMatchObject({ kind: 'none' })
         await start(before)
         expect(alerts).toEqual([expect.stringContaining('nothing is there')])
@@ -269,7 +269,7 @@ for (const chain of [FORK_BASE, FORK_ETHEREUM, FORK_MONAD]) {
         const signed = await Promise.all(owners.map((o) => people.find((p) => isAddressEqual(p.address, o))!.sign({ hash: safeTxHashOf(PAIR.address, fork.chainId, leaves) })))
         expect((await fork.send({ to: PAIR.address, data: execTransactionData(leaves, concat(signed)) })).receipt.status).toBe('success')
         expect(await simulated(await by([people[0]]))).toBe('ok')
-        expect(await told(filed)).toMatchObject({ on: true, keys: 2, independent: true })
+        expect(await told(filed)).toMatchObject({ on: true, keys: 1, independent: true })
         expect(alerts.at(-1)).toContain('it is 1 of 1 with 1 transaction sent, and it should be 2 of 2 with 0 transactions sent')
         expect(await guardian.status(account(filed, false))).toMatchObject({ uncountedGuardians: [PAIR.address.toLowerCase()], methods: { recovery: 1, ok: true } })
         expect(await code(guardian.prepareRemove(account(filed, false), { guardian: file.address }))).toBe('GUARDIAN_LAST_METHOD')

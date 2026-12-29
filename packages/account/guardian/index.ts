@@ -765,8 +765,9 @@ export type GuardianStatusJson =
       /**
        * otto/mamoru#615: the team's Safe as a guardian. `offered`: this account can ask for it now, by name. `on`: it, or one the team
        * had before, is a guardian of this Safe, whatever is offered. `address`: that one, else the one that is offered. `keys`: how many
-       * people it takes for certain to act for it; null with no address. Two only for one created with two owners that has sent nothing.
-       * With 1 nobody can rule out that one person alone starts a recovery, also after a second one was added.
+       * people it takes to act for it; null with no address. Two only for one created with two owners whose state shows that it sent
+       * nothing, and while it counts: one that is on and is not as it should be now, or was not read for a while, is 1 whatever it was
+       * created with. With 1 nobody can rule out that one person alone starts a recovery, also after a second one was added.
        */
       team?: { offered: boolean; address: string | null; on: boolean; keys?: 1 | 2 | null }
     }

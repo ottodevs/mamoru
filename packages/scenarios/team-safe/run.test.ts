@@ -31,7 +31,7 @@ const networks = (shapes: Partial<Record<(typeof NAMES)[number], Partial<Shape>>
     const pinned: [Address, Hex][] = [[address('SafeProxyFactory_141', registry), SAFE_FACTORY_141_CODE], [address('SafeL2_141', registry), SAFE_L2_141_CODE], [COMPAT_HANDLER_141, COMPAT_HANDLER_141_CODE]]
     const client = {
       getChainId: async () => s.chainId,
-      getBlock: async () => ({ number: 100n, hash: `0x${'5a'.repeat(32)}` }),
+      getBlock: async () => ({ number: 100n, hash: `0x${'5a'.repeat(32)}`, timestamp: 1_790_000_000n }),
       getCode: async ({ address: a }: { address: Address }) => {
         if (s.down) throw new Error('HTTP request failed.\n\nURL: https://node.example/a-key')
         const other = Object.entries(s.code).find(([x]) => isAddressEqual(x as Address, a))

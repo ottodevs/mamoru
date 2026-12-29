@@ -2,7 +2,7 @@
 import { decodeFunctionResult, formatEther, isAddressEqual, keccak256, size, type Hex, type PublicClient } from 'viem'
 import type { Address } from '@mamoru/domain'
 import { entry, safeAbi, safeProxyFactoryAbi, type Registry } from '@mamoru/registry'
-import { codeSaid, COMPAT_HANDLER_141, COMPAT_HANDLER_141_CODEHASH, readTeamSafe, teamSafeConfig, type TeamSafe, type TeamSafeClient } from '@mamoru/account/team-safe'
+import { codeSaid, COMPAT_HANDLER_141, COMPAT_HANDLER_141_CODEHASH, readTeamSafe, teamSafeConfig, type TeamSafe } from '@mamoru/account/team-safe'
 import { proofMessage, unproven, type Args } from './args.ts'
 
 /** Something said here, shown whole. The text of any other error can carry the RPC's URL, and a URL can carry a key. */
@@ -26,11 +26,11 @@ async function look({ registry, client }: Network, { safe, grown }: Args): Promi
   }
   if ((await codeHash(COMPAT_HANDLER_141)) !== COMPAT_HANDLER_141_CODEHASH) fail(`the fallback handler at ${COMPAT_HANDLER_141} is not the pinned code`)
   for (const o of (grown?.safe ?? safe).owners) if (size(await codeOf(o))) fail(`the signer ${o} has code there, delegated accounts included`)
-  const now = await readTeamSafe(client as unknown as TeamSafeClient, safe, registry)
+  const now = await readTeamSafe(client, safe, registry)
   if (now.kind === 'ok') return 'there'
   if (now.kind === 'unread') fail(`could not be read: ${now.error}`)
   if (now.kind === 'other') {
-    const then = grown ? await readTeamSafe(client as unknown as TeamSafeClient, grown.safe, registry) : null
+    const then = grown ? await readTeamSafe(client, grown.safe, registry) : null
     if (then?.kind === 'ok') return 'grown'
     fail(`what is at ${safe.address} is not the team's Safe. As it was created: ${now.why}${then?.kind === 'other' ? `. With its second signer: ${then.why}` : ''}`)
   }

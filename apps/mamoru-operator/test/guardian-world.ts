@@ -37,7 +37,7 @@ export const T0 = Date.parse('2026-12-29T10:00:00Z')
 type Held = { guardians: Address[]; threshold: bigint; nonce: bigint; request: { newOwners: Address[]; executeAfter: bigint } | null }
 
 /** The team's Safes as the node shows them, by default each as this operator expects it: what is given is said of all of them. */
-export type Team = { owners?: Address[]; threshold?: bigint; nonce?: bigint; modules: Address[]; code: Hex; singleton: Address; singletonCode: Hex; handler: Address; handlerCode: Hex; guard: Address; ownerCode: Hex; unread: boolean; /** Of the block all of it is read from. */ block: bigint; /** Storage words the node gives cut or not at all. */ words: Record<Hex, Hex | undefined> }
+export type Team = { owners?: Address[]; threshold?: bigint; nonce?: bigint; modules: Address[]; code: Hex; singleton: Address; singletonCode: Hex; handler: Address; handlerCode: Hex; guard: Address; ownerCode: Hex; unread: boolean; /** The block all of it is read from: with none said the chain goes on, one more each time. */ block?: bigint; /** That block's own time, in milliseconds: with none said, now. */ time?: number; /** Storage words the node gives cut or not at all. */ words: Record<Hex, Hex | undefined> }
 export const TEAM_OWNERS = [getAddress(`0x${'a1'.repeat(20)}`), getAddress(`0x${'a2'.repeat(20)}`)] as [Address, Address]
 export const TEAM_SAFE = teamSafe(TEAM_OWNERS)
 export const TEAM = TEAM_SAFE.address
@@ -47,19 +47,21 @@ export const TEAM = TEAM_SAFE.address
  * the hash it ran; `silent`: without it). `landing`: what the chain
  * does while it is on its way.
  */
-export type World = { on?: Address[]; /** The code at the recovery file's address. */ fileCode?: () => Hex | undefined; held?: Partial<Record<Address, Partial<Held>>>; registry?: Registry; codeOf?: (a: Address) => Hex | undefined; unread?: Address[]; said?: boolean; send?: 'refused' | 'lost' | 'reverted' | 'silent'; landing?: () => void; owners?: Address[]; /** The team's Safes this operator has, and what the chain has at each of them. */ teams?: TeamSafes; team?: Partial<Team> | null }
+export type World = { on?: Address[]; /** The code at the recovery file's address. */ fileCode?: () => Hex | undefined; held?: Partial<Record<Address, Partial<Held>>>; registry?: Registry; codeOf?: (a: Address) => Hex | undefined; unread?: Address[]; said?: boolean; send?: 'refused' | 'lost' | 'reverted' | 'silent'; landing?: () => void; owners?: Address[]; /** The team's Safes this operator has, and what the chain has at each of them. */ teams?: TeamSafes; team?: Partial<Team> | null; /** What happens while a transaction is simulated, and while a signed one waits for its turn, before it is told. */ simulating?: () => Promise<void>; queued?: () => Promise<void>; /** An alert that cannot be given throws here. */ alert?: () => void }
 
 export function world(o: World = {}) {
   const registry = o.registry ?? later
   const empty = (): Held => ({ guardians: [], threshold: 0n, nonce: 0n, request: null })
   const chain = { owners: o.owners ?? [SIGNER, getAddress(`0x${'0b'.repeat(20)}`) as Address], nonce: 3n, modules: [...(o.on ?? [RECOVERY_MODULE]), SAFE7579], held: new Map<Address, Held>([RECOVERY_MODULE, LONG].map((m) => [m, { ...empty(), ...o.held?.[m] }])) }
-  const team: Team | null = o.team === null ? null : { modules: [], code: SAFE_PROXY_141_CODE, singleton: SAFE_L2, singletonCode: SAFE_L2_141_CODE, handler: COMPAT_HANDLER_141, handlerCode: COMPAT_HANDLER_141_CODE, guard: zeroAddress, ownerCode: '0x', unread: false, block: 100n, words: {}, ...o.team }
+  const team: Team | null = o.team === null ? null : { modules: [], code: SAFE_PROXY_141_CODE, singleton: SAFE_L2, singletonCode: SAFE_L2_141_CODE, handler: COMPAT_HANDLER_141, handlerCode: COMPAT_HANDLER_141_CODE, guard: zeroAddress, ownerCode: '0x', unread: false, words: {}, ...o.team }
   const teamOf = (a: Address) => teamSafeAt(o.teams ?? { current: TEAM_SAFE, beta: null, former: [] }, a)
   const isTeam = (a: Address) => !!teamOf(a)
   const asked: string[] = []
   const codes: Address[] = []
+  const clock = { now: T0 }
+  let head = 100n
   const client = {
-    getBlock: async () => ({ number: team?.block ?? 100n, hash: `0x${'b0'.repeat(32)}` }),
+    getBlock: async () => ({ number: team?.block ?? head++, hash: `0x${'b0'.repeat(32)}`, timestamp: BigInt(Math.floor((team?.time ?? clock.now) / 1000)) }),
     getCode: async ({ address: a }: { address: Address }) => {
       if (isTeam(a) && team?.unread) throw new Error('HTTP 503')
       if (isTeam(a)) return team?.code
@@ -92,7 +94,7 @@ export function world(o: World = {}) {
       throw new Error(functionName)
     },
     getStorageAt: async ({ address: a, slot }: { address: Address; slot: Hex }) => isTeam(a) && slot in team!.words ? team!.words[slot] : pad(!isTeam(a) ? '0x00' : BigInt(slot) === 0n ? team!.singleton : slot === GUARD_STORAGE_SLOT ? team!.guard : team!.handler, { size: 32 }),
-    call: async () => ({ data: encodeFunctionResult({ abi: safeAbi, functionName: 'execTransaction', result: true }) }),
+    call: async () => (await o.simulating?.(), { data: encodeFunctionResult({ abi: safeAbi, functionName: 'execTransaction', result: true }) }),
   } as unknown as PublicClient
   /** What one call from the Safe does. */
   const run = (to: Address, data: Hex) => {
@@ -117,6 +119,7 @@ export function world(o: World = {}) {
       throw new Error('no gas for it')
     }
     const hash = `0x${'ab'.repeat(32)}` as Hex
+    await o.queued?.()
     // As the relayer does: signed, told, and right after that broadcast. When it throws nothing leaves.
     onSigned?.(hash, 7)
     sent.push(getAddress(tx.to) as Address)
@@ -143,8 +146,7 @@ export function world(o: World = {}) {
   }
   const deps = { chainId: 8453, registry, client, relayer: () => getAddress(`0x${'ee'.repeat(20)}`) as Address, now: () => T0, send, witnesses: () => 'none' as const, ...(o.teams ? { teamSafes: o.teams } : {}) }
   const alerts: string[] = []
-  const clock = { now: T0 }
-  const teams = o.teams ? new TeamSafeReads(o.teams, [{ chainId: 8453, client, registry }], (t) => void alerts.push(t), () => clock.now) : null
+  const teams = o.teams ? new TeamSafeReads(o.teams, [{ chainId: 8453, client, registry }], (t) => (o.alert?.(), void alerts.push(t)), () => clock.now) : null
   const recovery = new GuardianRecoveryRelay(deps)
   // The passkey factory's code-hash check needs its code (the fork tests run it); stubbed here.
   ;(recovery as unknown as { factoryReady: () => Promise<boolean> }).factoryReady = async () => true

@@ -2965,7 +2965,9 @@ export class Operator {
    * otto/mamoru#594: why the recovery file cannot be removed through Mamoru now, or null. Only from the home on Base, and
    * only on an account whose one Safe is that home: a Safe on another network may hold the same file (created with it, or
    * a V4 remote that took it) and would keep it, so it is refused, fail closed, until those are relayed too. Not a Safe of the
-   * team (otto/mamoru#615): it is only ever added to the home, since what goes to the others is the file set at creation.
+   * team (otto/mamoru#615): it is only ever on the home. A Safe elsewhere takes one guardian and no other, `ctx.guardian`, the one in
+   * the account's creation, which signed a challenge with its own key, as no Safe can; and while a guardian set later is on record,
+   * the team alone included, no Safe is made elsewhere at all (siblingInScope, guardianBlocksRemote).
    */
   private guardianRemoveGate(acc: AccountState, guardian: unknown): { code: string; message: string } | null {
     if (acc.oneAuth?.ownerMove) return { code: 'GUARDIAN_BUSY', message: 'your account is still being updated after its last owner change: try again later' }

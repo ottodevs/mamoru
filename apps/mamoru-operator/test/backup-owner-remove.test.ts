@@ -6,6 +6,7 @@ import { address, baseRegistry, safeAbi } from '@mamoru/registry'
 import { isRemoveOwnerOnly, ownersAfterRemove } from '@mamoru/account/backup-owner'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
 import { BackupOwnerRefusal, BackupOwnerRelay, type BackupAccount, type BackupInFlight, type BackupSubmitBody } from '../src/backup-owner.ts'
+import { rawNode } from './raw-node.ts'
 
 // otto/mamoru#594: the relay's other owner change: `removeOwner(prev, owner, 1)`, built from a fresh read, never for the
 // passkey signer, never one that leaves this Safe without two methods (two owners, or one and a guardian here), sent only
@@ -37,7 +38,9 @@ function assertion(safeTxHash: Hex, prepareId: string, named: Partial<Pick<Backu
   return { prepareId, ...named, authenticatorData: b64url(Buffer.from(a.authenticatorData.slice(2), 'hex')), clientDataJSON: b64url(a.clientDataJSON), signature: b64url(der(a.r, a.s)) }
 }
 
-function world(o: { owners?: Address[]; guardians?: Address[] } = {}) {
+/** `during`: what happens while a transaction is simulated, and while a signed one waits for its turn. `send`: another relayer than the one here. `undone`: what is mined changes nothing. */
+type World = { owners?: Address[]; guardians?: Address[]; undone?: boolean; during?: { simulating?: () => void; queued?: () => void; /** The Safe's threshold does not come. */ unread?: boolean }; send?: ReturnType<typeof rawNode>['send'] }
+function world(o: World = {}) {
   const safe = { owners: o.owners ?? [wallet, SIGNER], nonce: 3n, guardians: o.guardians ?? [] }
   const chain = { block: 100n, relayerNonce: 7 }
   const records = new Map<string, BackupInFlight>()
@@ -51,6 +54,7 @@ function world(o: { owners?: Address[]; guardians?: Address[] } = {}) {
         case 'getOwners':
           return safe.owners
         case 'getThreshold':
+          if (o.during?.unread) throw new Error('HTTP 503')
           return 1n
         case 'nonce':
           return safe.nonce
@@ -70,7 +74,7 @@ function world(o: { owners?: Address[]; guardians?: Address[] } = {}) {
           throw new Error(functionName)
       }
     },
-    call: async () => ({ data: encodeFunctionResult({ abi: safeAbi, functionName: 'execTransaction', result: true }) }),
+    call: async () => (o.during?.simulating?.(), { data: encodeFunctionResult({ abi: safeAbi, functionName: 'execTransaction', result: true }) }),
   } as unknown as PublicClient
   /** The guardians that stopped counting. */
   const uncounted = new Set<string>()
@@ -83,8 +87,15 @@ function world(o: { owners?: Address[]; guardians?: Address[] } = {}) {
     uncounted: (g) => g === ONE_KEY || uncounted.has(g),
     inFlight: { get: (k) => records.get(k), set: (k, r) => void records.set(k, r), clear: (k) => void records.delete(k) },
     send: async (tx, onSigned) => {
-      sent.push(tx.data)
+      if (o.send) return o.send(tx, onSigned)
+      o.during?.queued?.()
+      // When it throws nothing leaves.
       onSigned(`0x${'ab'.repeat(32)}`, chain.relayerNonce)
+      sent.push(tx.data)
+      if (o.undone) {
+        chain.relayerNonce += 1
+        return { hash: `0x${'ab'.repeat(32)}`, receipt: { status: 'reverted', blockNumber: chain.block, logs: [] } as unknown as TransactionReceipt }
+      }
       const exec = decodeFunctionData({ abi: safeAbi, data: tx.data })
       const inner = decodeFunctionData({ abi: safeAbi, data: exec.args![2] as Hex })
       expect(inner.functionName).toBe('removeOwner')
@@ -155,6 +166,77 @@ describe('#594: the relay removes an owner', () => {
       // The file beside it, or another signer, is enough.
       expect(await sends([FILE, TEAM], true)).toEqual([role, 'none', 1])
       expect(await sends([TEAM], true, [wallet2, wallet, SIGNER])).toEqual([role, 'none', 1])
+    }
+  })
+
+  test("the same while it is simulated, while the home is read again and while it waits for its turn: nothing is recorded or sent (#615)", async () => {
+    for (const role of ['home', 'remote', 'sibling'] as const) {
+      for (const when of ['simulating', 'queued', 'beforeSend'] as const) {
+        const sends = async (guardians: Address[]) => {
+          const during: World['during'] = {}
+          const w = world({ guardians, during })
+          const stops = () => void w.uncounted.add(TEAM)
+          const by = { ...w.account, role, ...(when === 'beforeSend' ? { beforeSend: async () => stops() } : {}) }
+          const p = await w.relay.prepare(by, { remove: wallet, ...(role === 'home' ? {} : { intendedOwners: [SIGNER] }) })
+          if (when !== 'beforeSend') during[when] = stops
+          return [role, when, await refusal(w.relay.submit(by, assertion(p.safeTxHash, p.prepareId, { namedRemove: wallet }))), w.sent.length, w.records.size, w.safe.owners.length]
+        }
+        expect(await sends([TEAM])).toEqual([role, when, 'SIGNER_LAST_METHOD', 0, 0, 2])
+        expect(await sends([FILE, TEAM])).toEqual([role, when, 'none', 1, 0, 1])
+      }
+    }
+  })
+
+  test("one that was mined without the removal is sent again only while a way back stays, asked once it is signed (#615)", async () => {
+    const quiet = console.error
+    console.error = () => {}
+    try {
+      for (const when of ['before', 'queued', 'unread', 'never'] as const) {
+        const during: World['during'] = {}
+        const w = world({ guardians: [TEAM], during, undone: true })
+        const p = await w.relay.prepare(w.account, { remove: wallet })
+        expect(await refusal(w.relay.submit(w.account, assertion(p.safeTxHash, p.prepareId, { namedRemove: wallet })))).toBe('BACKUP_PENDING')
+        if (when === 'before') w.uncounted.add(TEAM)
+        if (when === 'queued') during.queued = () => void w.uncounted.add(TEAM)
+        if (when === 'unread') during.unread = true
+        expect([when, await w.relay.settleInFlight(w.account.accountKey)]).toEqual([when, expect.objectContaining({ kind: 'pending' })])
+        const again = when === 'never'
+        expect([when, w.sent.length, w.records.get(w.account.accountKey)?.resends]).toEqual([when, again ? 2 : 1, again ? 1 : undefined])
+        // It waits, and goes when there is a way back again.
+        w.uncounted.clear()
+        Object.assign(during, { queued: undefined, unread: false })
+        await w.relay.settleInFlight(w.account.accountKey)
+        expect([when, w.sent.length]).toEqual([when, again ? 3 : 2])
+      }
+    } finally {
+      console.error = quiet
+    }
+  })
+
+  test('over the real relayer: what is refused once it is signed does not leave, and one the node may have is not said to have changed nothing (#615)', async () => {
+    const quiet = console.error
+    console.error = () => {}
+    const chain = rawNode()
+    try {
+      const sends = async (reading: (w: ReturnType<typeof world>) => void, takes = true) => {
+        chain.raw.length = 0
+        const w = world({ guardians: [TEAM], send: chain.send })
+        const p = await w.relay.prepare(w.account, { remove: wallet })
+        Object.assign(chain.node, { reading: async () => reading(w), takes })
+        const code = await refusal(w.relay.submit(w.account, assertion(p.safeTxHash, p.prepareId, { namedRemove: wallet })))
+        return [code, chain.raw.map((r) => r.hash), [...w.records.values()].map((r) => r.hash)] as const
+      }
+      expect(await sends((w) => void w.uncounted.add(TEAM))).toEqual(['SIGNER_LAST_METHOD', [], []])
+      const fails = () => {
+        throw new Error('execution reverted')
+      }
+      expect(await sends(fails)).toEqual(['BACKUP_SEND_FAILED', [], []])
+      const [code, left, recorded] = await sends(() => {}, false)
+      expect([code, left.length]).toEqual(['BACKUP_PENDING', 1])
+      expect(recorded).toEqual(left)
+    } finally {
+      chain.stop()
+      console.error = quiet
     }
   })
 

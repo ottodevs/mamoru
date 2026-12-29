@@ -2,14 +2,15 @@
 // made by the canonical factory. Its address commits to how it was created: its owners, all of them needed, and a salt. What it
 // must be now can be something else, because a Safe can change in place, so an environment names both, and only that is taken.
 //
-// There can be two at once. The one for everybody is created with two owners and has sent nothing: the first thing it does needs both.
-// What they sign can leave it to one of them, for a while or for good, so one that has sent anything is replaced by another. The one
+// There can be two at once. The one for everybody is created with two owners and shows that it sent nothing: the first thing it does
+// needs both. What they sign can leave it to one of them, for a while or for good, so one that has sent anything is replaced by another.
+// It can write any of its state too, so "sent nothing" is what its creation and its state show now, and no proof of its history. The one
 // of beta is created by one signer and grows to two in place: the team's own trial, with accounts named one by one.
 //
 // This file computes the address, builds the transaction that creates it (anyone can send it: it gives nobody any power) and the
 // one that adds a second signer, and reads a Safe back to say whether it is the one expected. It holds no address and nobody types
 // one: an environment is configured with them (MAMORU_TEAM_SAFE and MAMORU_TEAM_SAFE_BETA), and without them the option does not exist.
-import { concat, encodeAbiParameters, encodeFunctionData, encodePacked, getAddress, getContractAddress, isAddress, isAddressEqual, keccak256, pad, size, slice, zeroAddress, type Hex } from 'viem'
+import { concat, encodeAbiParameters, encodeFunctionData, encodePacked, getAddress, getContractAddress, isAddress, isAddressEqual, keccak256, pad, size, slice, zeroAddress, type Hex, type PublicClient } from 'viem'
 import type { Address } from '@mamoru/domain'
 import { address, baseRegistry, entry, safeAbi, safeProxyFactoryAbi, type Registry } from '@mamoru/registry'
 import { GUARD_STORAGE_SLOT } from '../backup-owner/index.ts'
@@ -46,13 +47,13 @@ function signers(who: readonly string[]): Address[] {
 }
 
 /**
- * The Safe created with these owners and this salt, and what it must be `now`: as it was created, unless said. One that has sent
- * nothing is still as it was created, so anything else named with nonce 0 is a mistake.
+ * The Safe created with these owners and this salt, and what it must be `now`: as it was created, unless said. With nonce 0 it is
+ * expected as it was created, so anything else named with it is a mistake.
  */
 export function teamSafe(creators: readonly string[], saltNonce = 0n, now: { owners: readonly string[]; nonce: bigint } = { owners: creators, nonce: 0n }, registry: Registry = baseRegistry): TeamSafe {
   const created = signers(creators)
   const owners = signers(now.owners)
-  if (now.nonce === 0n && owners.join() !== created.join()) throw new Error('a Safe that has sent no transaction has the owners it was created with')
+  if (now.nonce === 0n && owners.join() !== created.join()) throw new Error('a Safe expected with no transaction sent has the owners it was created with')
   const factory = address('SafeProxyFactory_141', registry)
   const singleton = address('SafeL2_141', registry)
   const initializer = encodeFunctionData({ abi: safeAbi, functionName: 'setup', args: [created, BigInt(created.length), zeroAddress, '0x', COMPAT_HANDLER_141, zeroAddress, 0n, zeroAddress] })
@@ -82,17 +83,11 @@ export function grownTeamSafe(team: TeamSafe, second: string, registry: Registry
   return { safe, call: { to: team.address, data }, send: { from: first!, to: team.address, data: encodeFunctionData({ abi: safeAbi, functionName: 'execTransaction', args: [team.address, 0n, data, 0, 0n, 0n, 0n, zeroAddress, zeroAddress, approved] }) } }
 }
 
-type AtBlock = { blockHash: Hex; requireCanonical: true }
-/** What `readTeamSafe` needs from a client: a viem PublicClient fits. */
-export type TeamSafeClient = {
-  getBlock(): Promise<{ number: bigint | null; hash: Hex | null }>
-  getCode(args: { address: Address } & AtBlock): Promise<Hex | null | undefined>
-  getStorageAt(args: { address: Address; slot: Hex } & AtBlock): Promise<Hex | undefined>
-  readContract(args: { address: Address; abi: readonly unknown[]; functionName: string; args?: readonly unknown[] } & AtBlock): Promise<unknown>
-}
+/** What `readTeamSafe` asks of viem's own client, by its own types: that each read takes the hash of a block is checked where it is written. */
+export type TeamSafeClient = Pick<PublicClient, 'getBlock' | 'getCode' | 'getStorageAt' | 'readContract'>
 
-/** `block`: the one all of it was read from. */
-export type TeamSafeRead = { kind: 'ok'; block: bigint } | { kind: 'none'; block: bigint } | { kind: 'unread'; error: string } | { kind: 'other'; why: string; block: bigint }
+/** `block`: the one all of it was read from, and `at` that block's own time, in milliseconds: how old what it says is, however late it was asked. */
+export type TeamSafeRead = { kind: 'unread'; error: string } | (({ kind: 'ok' } | { kind: 'none' } | { kind: 'other'; why: string }) & { block: bigint; at: number })
 
 /** `2 of 2 with 1 transaction sent`. */
 const shape = (threshold: bigint, owners: number, nonce: bigint) => `${threshold} of ${owners} with ${nonce} transaction${nonce === 1n ? '' : 's'} sent`
@@ -112,7 +107,8 @@ export function codeSaid(a: Address, code: Hex | null | undefined): Hex {
  * What this cannot say: that a Safe which one key once controlled needs two people now. With a delegatecall that key could write any
  * of its storage, and what it left there (a hash approved for a later owner, a message already signed, the nonce itself) counts
  * after it grows and no getter lists it. One created with two owners can have been left to one of them the same way, by a transaction
- * that both signed. So a Safe of two people is one that was created so and is expected to have sent nothing (`teamKeys`).
+ * that both signed, and that one can have put the nonce back to 0. So a Safe of two people is one that was created so and shows nothing
+ * sent (`teamKeys`): that is what its creation and its state say now, and no proof of its history.
  *
  * The number of transactions is a tripwire and no proof of anything: the team signs a recovery off chain, so growing is the one
  * transaction a Safe of theirs has to send, and any other is one that nobody announced here and a person has to look at.
@@ -120,13 +116,14 @@ export function codeSaid(a: Address, code: Hex | null | undefined): Hex {
 export async function readTeamSafe(client: TeamSafeClient, team: Pick<TeamSafe, 'address' | 'owners' | 'threshold' | 'nonce'>, registry: Registry = baseRegistry): Promise<TeamSafeRead> {
   const safe = team.address
   try {
-    const { number: block, hash } = await client.getBlock()
-    if (block === null || hash === null) throw new Error('the latest block has no number or hash')
-    const at: AtBlock = { blockHash: hash, requireCanonical: true }
-    const other = (why: string): TeamSafeRead => ({ kind: 'other', why, block })
+    const { number: block, hash, timestamp } = await client.getBlock()
+    if (block === null || hash === null || typeof timestamp !== 'bigint') throw new Error('the latest block has no number, hash or time')
+    const of = { block, at: Number(timestamp) * 1000 }
+    const at = { blockHash: hash, requireCanonical: true } as const
+    const other = (why: string): TeamSafeRead => ({ kind: 'other', why, ...of })
     const codeOf = async (a: Address) => codeSaid(a, await client.getCode({ address: a, ...at }))
     const code = await codeOf(safe)
-    if (size(code) === 0) return { kind: 'none', block }
+    if (size(code) === 0) return { kind: 'none', ...of }
     if (keccak256(code) !== SAFE_PROXY_141_CODEHASH) return other('not a Safe 1.4.1')
     // A whole word or nothing: what is short or missing was not read, and is no zero either.
     const slot = async (n: Hex) => {
@@ -134,13 +131,18 @@ export async function readTeamSafe(client: TeamSafeClient, team: Pick<TeamSafe, 
       if (!word || size(word) !== 32) throw new Error(`the storage word ${n} did not come whole`)
       return getAddress(slice(word, 12))
     }
-    const ask = (functionName: string, args: readonly unknown[] = []) => client.readContract({ address: safe, abi: safeAbi, functionName, args, ...at })
+    const asked = { address: safe, abi: safeAbi, ...at } as const
     const singleton = entry('SafeL2_141', registry)
     const [master, handler, guard, singletonCode, handlerCode] = await Promise.all([slot(pad('0x00', { size: 32 })), slot(FALLBACK_HANDLER_SLOT), slot(GUARD_STORAGE_SLOT), codeOf(singleton.address), codeOf(COMPAT_HANDLER_141)])
     if (!isAddressEqual(master, singleton.address) || keccak256(singletonCode) !== singleton.codeHash) return other('not a Safe 1.4.1')
     if (!isAddressEqual(handler, COMPAT_HANDLER_141) || keccak256(handlerCode) !== COMPAT_HANDLER_141_CODEHASH) return other('it cannot confirm signatures: another fallback handler')
     if (!isAddressEqual(guard, zeroAddress)) return other('it has a guard')
-    const [owners, threshold, modules, nonce] = await Promise.all([ask('getOwners') as Promise<readonly Address[]>, ask('getThreshold') as Promise<bigint>, ask('getModulesPaginated', [SENTINEL, 1n]) as Promise<readonly [readonly Address[], Address]>, ask('nonce') as Promise<bigint>])
+    const [owners, threshold, modules, nonce] = await Promise.all([
+      client.readContract({ ...asked, functionName: 'getOwners' }),
+      client.readContract({ ...asked, functionName: 'getThreshold' }),
+      client.readContract({ ...asked, functionName: 'getModulesPaginated', args: [SENTINEL, 1n] }),
+      client.readContract({ ...asked, functionName: 'nonce' }),
+    ])
     if (owners.length !== team.owners.length || threshold !== team.threshold || nonce !== team.nonce) {
       const what = nonce > team.nonce ? 'something was sent that this configuration does not know of' : nonce < team.nonce ? 'what this configuration expects has not been done there' : 'its owners changed with no transaction of its own'
       return other(`it is ${shape(threshold, owners.length, nonce)}, and it should be ${shape(team.threshold, team.owners.length, team.nonce)}: ${what}`)
@@ -149,7 +151,7 @@ export async function readTeamSafe(client: TeamSafeClient, team: Pick<TeamSafe, 
     if (modules[0].length) return other('it has a module on')
     const codes = await Promise.all(owners.map(codeOf))
     if (codes.some((c) => size(c) > 0)) return other('one of its owners has code, delegated accounts included')
-    return { kind: 'ok', block }
+    return { kind: 'ok', ...of }
   } catch (e) {
     return { kind: 'unread', error: e instanceof Error ? e.message.split('\n')[0]! : String(e) }
   }
@@ -180,8 +182,9 @@ export const teamOf = (teams: TeamSafes | null | undefined, guardians: readonly 
 export const teamPeople = (team: Pick<TeamSafe, 'created' | 'owners'>): Address[] => [...team.owners, ...team.created.owners]
 
 /**
- * How many keys a Safe of the team needs for certain. Two only when it was created with two owners and nothing was ever sent from it:
- * after that `readTeamSafe` cannot say who can act for it.
+ * How many keys a Safe of the team needs, by its configuration. Two only for one created with two owners that is expected with nothing
+ * sent: after that `readTeamSafe` cannot say who can act for it. Whether it is so now is for its reads to say (`good`): one that is not
+ * needs one key as far as anybody knows.
  */
 export const teamKeys = (team: Pick<TeamSafe, 'created' | 'nonce'>): 1 | 2 => (team.created.owners.length === 2 && team.nonce === 0n ? 2 : 1)
 
@@ -210,8 +213,9 @@ const [EVERYBODY, TRIAL, FORMER] = ['MAMORU_TEAM_SAFE', 'MAMORU_TEAM_SAFE_BETA',
  * MAMORU_TEAM_SAFE, the one for everybody, created with two owners and as it was created: `<owner>,<owner>,<salt>`. Once it sends anything
  * it goes to the former ones and another salt takes its place. MAMORU_TEAM_SAFE_BETA, the one of beta, created by one signer:
  * `<owner>,<salt>`. MAMORU_TEAM_SAFE_FORMER: the ones of before, separated by `;`. One of these two that is no longer as it was created
- * says after a `/` what it must be now: `/<owner>[,<owner>],<threshold>,<nonce>`. As `bun run team:safe` prints it. Null when none of the
- * three is set. Throws on anything else, an empty value included: what cannot be read is never "none".
+ * says after a `/` what it must be now: `/<owner>[,<owner>],<threshold>,<nonce>`. As `bun run team:safe` prints it. One that is empty or
+ * blank is not set, as a deploy may leave it, and null is none of the three set. Throws on anything else: a value with something in it
+ * that cannot be read is never "none".
  */
 export function teamSafesFromEnv(env: Partial<Record<string, unknown>>): TeamSafes | null {
   const parse = (name: string, raw: string): TeamSafe => {
@@ -230,8 +234,8 @@ export function teamSafesFromEnv(env: Partial<Record<string, unknown>>): TeamSaf
   const text = (name: string): string | undefined => {
     const raw = env[name]
     if (raw === undefined) return undefined
-    if (typeof raw !== 'string' || !raw.trim()) throw new Error(`${name} is set to nothing. Leave it out where there is none`)
-    return raw
+    if (typeof raw !== 'string') throw new Error(`${name} is not text`)
+    return raw.trim() ? raw : undefined
   }
   const one = (name: string) => {
     const raw = text(name)

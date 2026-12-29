@@ -42,7 +42,7 @@ import {
   type GuardianStep,
   type RecoveryRequest,
 } from '@mamoru/account/guardian'
-import { readTeamSafe, teamKeys, teamOf, teamPeople, teamSafeAt, type TeamSafe, type TeamSafeClient } from '@mamoru/account/team-safe'
+import { readTeamSafe, teamKeys, teamOf, teamPeople, teamSafeAt, type TeamSafe } from '@mamoru/account/team-safe'
 import { guardiansThatCount } from '@mamoru/account/security'
 import type { TeamSafeReads } from './team-safe.ts'
 import { BackupOwnerRefusal, executed } from './backup-owner.ts'
@@ -300,6 +300,7 @@ export class GuardianRelay {
   /**
    * otto/mamoru#615: the team's Safe in a status. `on`: one of this environment's, offered now or before, is a guardian here, and
    * `address` is that one, the one that needs one key first. `offered`: this account could ask for it now, and its last read was good.
+   * `keys`: one that is on and does not count now needs one as far as anybody knows, whatever it was created with.
    */
   private teamOn(account: GuardianAccount, r: SafeNow, plain: readonly Address[]): Pick<Extract<GuardianStatusJson, { state: 'deployed' }>, 'team' | 'uncountedGuardians'> {
     if (!this.deps.team) return {}
@@ -309,7 +310,7 @@ export class GuardianRelay {
     const offered = !!account.team && !on && beside && !r.requests.length && this.deps.team.good(account.team) && !teamPeople(account.team).some((o) => among(o, [account.safe, ...r.owners]))
     const which = on ?? account.team
     const uncounted = r.guardians.filter((g) => !this.counts(g)).map((g) => g.toLowerCase())
-    return { team: { offered, address: which?.address.toLowerCase() ?? null, on: !!on, keys: which ? teamKeys(which) : null }, ...(uncounted.length ? { uncountedGuardians: uncounted } : {}) }
+    return { team: { offered, address: which?.address.toLowerCase() ?? null, on: !!on, keys: which ? (on && !this.counts(on.address) ? 1 : teamKeys(which)) : null }, ...(uncounted.length ? { uncountedGuardians: uncounted } : {}) }
   }
 
   async prepareSetup(account: GuardianAccount, body: GuardianPrepareBody): Promise<GuardianToSign> {
@@ -374,7 +375,7 @@ export class GuardianRelay {
     for (const g of holds) {
       const team = teamSafeAt(this.deps.team?.safes, g)
       if (!team) continue
-      const r = await readTeamSafe(this.deps.client as unknown as TeamSafeClient, team, this.deps.registry)
+      const r = await readTeamSafe(this.deps.client, team, this.deps.registry)
       if (r.kind === 'unread') refuse(503, 'GUARDIAN_READ_UNAVAILABLE', "the team's Safe could not be read just now: nothing was sent, try again in a minute")
       const own = teamPeople(team).some((o) => among(o, [safe, ...accountOwners]))
       if (r.kind === 'ok' && !own) continue
@@ -514,8 +515,9 @@ export class GuardianRelay {
    *
    * `gate` is asked right before it is spent, with nothing to wait for in between. `onSend` runs once the transaction is
    * signed and right before it is broadcast, with nothing to wait for in between, and with the guardian and the Safe nonce it spends:
-   * from that moment the setup may land whatever the send answers, so the caller asks its gate again and records it (fail closed) before it can. When it throws
-   * nothing leaves, and that is the answer.
+   * from that moment the setup may land whatever the send answers, so the caller asks its gate again and records it (fail closed) before it can. A removal
+   * asks there again, before `onSend`, whether what stays is a way back, by the Safe as it was last read and the last there is of the team's. When either
+   * throws nothing leaves, and that is the answer.
    */
   async submit(account: GuardianAccount, action: GuardianAction, body: OwnerSignature, onSend?: (p: { guardian: Address | null; nonce: bigint }) => void, gate?: () => void): Promise<GuardianDone> {
     const good = (): Prepared => {
@@ -583,6 +585,8 @@ export class GuardianRelay {
     try {
       sent = await this.deps.send({ to: account.safe, data: exec }, (h) => {
         try {
+          // The way back that stays is the last thing asked: the team's Safe can stop being one while this was simulated or waited for its turn.
+          if (action === 'remove') this.stillRecovers(now, held.guardian!)
           onSend?.({ guardian: held.guardian, nonce: held.tx.nonce })
         } catch (why) {
           refused = { why }

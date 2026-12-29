@@ -1,8 +1,9 @@
 import { describe, expect, test } from 'bun:test'
-import { decodeFunctionData, keccak256, zeroAddress } from 'viem'
+import { createPublicClient, custom, decodeFunctionData, encodeFunctionResult, keccak256, pad, zeroAddress } from 'viem'
 import type { Address } from '@mamoru/domain'
 import { address, baseRegistry, entry, ethereumRegistry, monadRegistry, safeAbi, safeProxyFactoryAbi } from '@mamoru/registry'
-import { COMPAT_HANDLER_141, COMPAT_HANDLER_141_CODEHASH, grownTeamSafe, readTeamSafe, SAFE_PROXY_141_CODEHASH, SAFE_PROXY_141_CREATION_CODE, teamSafe, teamCounts, teamOf, teamPeople, teamSafeAt, teamSafeConfig, teamSafeFor, teamKeys, teamSafesFromEnv } from './index.ts'
+import { COMPAT_HANDLER_141, COMPAT_HANDLER_141_CODEHASH, grownTeamSafe, readTeamSafe, SAFE_PROXY_141_CODEHASH, SAFE_PROXY_141_CREATION_CODE, teamSafe, teamCounts, teamOf, teamPeople, teamSafeAt, teamSafeConfig, teamSafeFor, teamKeys, teamSafesFromEnv, type TeamSafeClient } from './index.ts'
+import { GUARD_STORAGE_SLOT } from '../backup-owner/index.ts'
 import { COMPAT_HANDLER_141_CODE, SAFE_L2_141_CODE, SAFE_PROXY_141_CODE } from '../../scenarios/team-safe/code.ts'
 
 // otto/mamoru#615: the address of the team's Safe and what may be offered as it. The checks against a chain, one by one, are in
@@ -60,7 +61,7 @@ describe("the team's Safe", () => {
       expect(() => teamSafe([bad])).toThrow('a signer is')
       expect(() => teamSafe([A], 0n, { owners: [A, bad], nonce: 1n })).toThrow('a signer is')
     }
-    for (const owners of [[A, B], [B]]) expect(() => teamSafe([A], 0n, { owners, nonce: 0n })).toThrow('has sent no transaction')
+    for (const owners of [[A, B], [B]]) expect(() => teamSafe([A], 0n, { owners, nonce: 0n })).toThrow('expected with no transaction sent')
     // A signer can be changed for another by a transaction, or taken off.
     expect(teamSafe([A, B], 0n, { owners: [C, B], nonce: 1n })).toMatchObject({ address: teamSafe([A, B]).address, owners: [B, C], threshold: 2n })
     expect(teamSafe([A, B], 0n, { owners: [A], nonce: 1n })).toMatchObject({ address: teamSafe([A, B]).address, owners: [A], threshold: 1n })
@@ -68,8 +69,14 @@ describe("the team's Safe", () => {
 
   test('configured by how each was created and, once it changed, what it must be now: none is none, and a value that cannot be read is an error, not "none"', () => {
     for (const env of [{}, { MAMORU_TEAM_SAFE: undefined, MAMORU_TEAM_SAFE_BETA: undefined, MAMORU_TEAM_SAFE_FORMER: undefined }]) expect(teamSafesFromEnv(env)).toBeNull()
-    // Set to nothing, or to something that is no text, beside a good one or alone: a mistake, said with its name.
-    for (const name of ['MAMORU_TEAM_SAFE', 'MAMORU_TEAM_SAFE_BETA', 'MAMORU_TEAM_SAFE_FORMER']) for (const empty of ['', ' ', '\n', null, 0, {}]) for (const beside of [{}, { MAMORU_TEAM_SAFE_BETA: `${A},0` }]) expect(() => teamSafesFromEnv({ ...beside, [name]: empty })).toThrow(`${name} is set to nothing`)
+    // Empty or blank is not set, alone or beside a good one; something that is no text is a mistake, said with its name.
+    const names = ['MAMORU_TEAM_SAFE', 'MAMORU_TEAM_SAFE_BETA', 'MAMORU_TEAM_SAFE_FORMER']
+    const good = { MAMORU_TEAM_SAFE: `${A},${B},0`, MAMORU_TEAM_SAFE_BETA: `${A},0`, MAMORU_TEAM_SAFE_FORMER: `${B},0;${C},0` }
+    for (const empty of ['', ' ', ' \t\n']) {
+      expect(teamSafesFromEnv(Object.fromEntries(names.map((name) => [name, empty])))).toBeNull()
+      for (const name of names) expect([name, empty, teamSafesFromEnv({ ...good, [name]: empty })]).toEqual([name, empty, teamSafesFromEnv({ ...good, [name]: undefined })])
+    }
+    for (const name of names) for (const bad of [null, 0, {}]) expect(() => teamSafesFromEnv({ ...good, [name]: bad })).toThrow(`${name} is not text`)
     const [now, old] = [teamSafe([A, B], 3n), teamSafe([A, B])]
     const beta = teamSafe([A], 3n)
     const grown = grownTeamSafe(beta, B).safe
@@ -89,7 +96,7 @@ describe("the team's Safe", () => {
     // Never for everybody, before or after it grows; and the one of beta is not one created by two.
     for (const one of [beta, grown]) expect(() => teamSafesFromEnv({ MAMORU_TEAM_SAFE: teamSafeConfig(one) })).toThrow('only a Safe created with two owners')
     expect(() => teamSafesFromEnv({ MAMORU_TEAM_SAFE_BETA: teamSafeConfig(now) })).toThrow('MAMORU_TEAM_SAFE_BETA: it is the one created by one signer')
-    // The one for everybody has sent nothing: any other state is one of before, also with two owners, and also with one.
+    // The one for everybody is expected with nothing sent: any other state is one of before, also with two owners, and also with one.
     for (const later of [`${A},${B},3/${A},${B},2,0`, `${A},${B},3/${A},${B},2,1`, `${A},${B},3/${A},1,1`]) {
       expect(() => teamSafesFromEnv({ MAMORU_TEAM_SAFE: later })).toThrow('MAMORU_TEAM_SAFE: it is as it was created')
       expect(teamSafesFromEnv({ MAMORU_TEAM_SAFE_FORMER: later })?.former[0]!.address).toBe(now.address)
@@ -100,7 +107,7 @@ describe("the team's Safe", () => {
     expect([teamSafeAt(read, now.address.toLowerCase()), teamSafeAt(read, beta.address), teamSafeAt(read, old.address), teamSafeAt(read, A), teamSafeAt(null, now.address)]).toEqual([now, grown, old, undefined, undefined])
   })
 
-  test('which one an account is offered goes by how many keys it needs for certain: one that grew is only for the accounts of beta named for it', () => {
+  test('which one an account is offered goes by how many keys it needs by how it was created: one that grew is only for the accounts of beta named for it', () => {
     const [now, one] = [teamSafe([A, B]), teamSafe([A])]
     const grown = grownTeamSafe(one, B).safe
     const offered = (teams: Parameters<typeof teamSafeFor>[0]) => {
@@ -146,11 +153,43 @@ describe("the team's Safe", () => {
   })
 
   test('a chain that does not answer is unread, and an address with no code is nothing', async () => {
-    const head = { number: 9n as bigint | null, hash: `0x${'9b'.repeat(32)}` as `0x${string}` | null }
-    const node = (getCode: () => Promise<`0x${string}` | undefined>, block = head) => ({ getBlock: async () => block, getCode, getStorageAt: async () => '0x' as const, readContract: async () => null })
+    const head = { number: 9n, hash: `0x${'9b'.repeat(32)}`, timestamp: 1_790_000_000n }
+    const node = (getCode: () => Promise<`0x${string}` | undefined>, block: object = head) => ({ getBlock: async () => block, getCode, getStorageAt: async () => '0x', readContract: async () => null }) as unknown as TeamSafeClient
     const s = teamSafe([A, B])
     expect(await readTeamSafe(node(() => Promise.reject(new Error('HTTP 503\nurl'))), s)).toEqual({ kind: 'unread', error: 'HTTP 503' })
-    expect(await readTeamSafe(node(async () => undefined), s)).toEqual({ kind: 'none', block: 9n })
-    for (const missing of [{ number: null }, { hash: null }]) expect(await readTeamSafe(node(async () => undefined, { ...head, ...missing }), s)).toMatchObject({ kind: 'unread' })
+    expect(await readTeamSafe(node(async () => undefined), s)).toEqual({ kind: 'none', block: 9n, at: 1_790_000_000_000 })
+    for (const missing of [{ number: null }, { hash: null }, { timestamp: undefined }]) expect(await readTeamSafe(node(async () => undefined, { ...head, ...missing }), s)).toMatchObject({ kind: 'unread' })
+  })
+
+  test("what the installed viem sends of it to a node: every read but the head's names that block by its hash, and only while it is on the chain", async () => {
+    const team = teamSafe([A, B])
+    const hash = `0x${'9b'.repeat(32)}` as const
+    const word = (a: string) => pad(a as `0x${string}`, { size: 32 })
+    const code = new Map<string, string>([[team.address, SAFE_PROXY_141_CODE], [address('SafeL2_141', baseRegistry), SAFE_L2_141_CODE], [COMPAT_HANDLER_141, COMPAT_HANDLER_141_CODE]].map(([a, c]) => [a!.toLowerCase(), c!]))
+    const says: Record<string, unknown> = { getOwners: [A, B], getThreshold: 2n, getModulesPaginated: [[], '0x0000000000000000000000000000000000000001'], nonce: 0n }
+    // As the operator makes its client, and as viem can be told to put calls together, which would lose the block.
+    for (const batch of [undefined, { multicall: { deployless: true } }]) {
+      const asked: { method: string; params: unknown[] }[] = []
+      const client = createPublicClient({
+        ...(batch ? { batch } : {}),
+        transport: custom({
+          request: async ({ method, params }: { method: string; params: [never, never] }) => {
+            asked.push({ method, params })
+            if (method === 'eth_getBlockByNumber') return { number: '0x9', hash, timestamp: '0x6ab13b80', transactions: [] }
+            if (method === 'eth_getCode') return code.get((params[0] as string).toLowerCase()) ?? '0x'
+            if (method === 'eth_getStorageAt') return BigInt(params[1]) === 0n ? word(address('SafeL2_141', baseRegistry)) : params[1] === GUARD_STORAGE_SLOT ? word('0x00') : word(COMPAT_HANDLER_141)
+            const { to, data } = params[0] as { to: string; data: `0x${string}` }
+            const { functionName } = decodeFunctionData({ abi: safeAbi, data })
+            expect([method, to]).toEqual(['eth_call', team.address])
+            return encodeFunctionResult({ abi: safeAbi, functionName, result: says[functionName] } as never)
+          },
+        }),
+      })
+      expect(await readTeamSafe(client, team)).toEqual({ kind: 'ok', block: 9n, at: 0x6ab13b80 * 1000 })
+      const [first, ...rest] = asked
+      expect(first).toEqual({ method: 'eth_getBlockByNumber', params: ['latest', false] })
+      expect(rest.map((r) => r.method).sort()).toEqual([...Array(4).fill('eth_call'), ...Array(5).fill('eth_getCode'), ...Array(3).fill('eth_getStorageAt')])
+      for (const r of rest) expect([r.method, r.params.at(r.method === 'eth_call' ? 1 : -1)]).toEqual([r.method, { blockHash: hash, requireCanonical: true }])
+    }
   })
 })

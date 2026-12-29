@@ -274,7 +274,7 @@ export class BackupOwnerRelay {
     return this.hold(account, { op: 'remove', owner, prev: rm.prev }, rm.tx, rm.safeTxHash, read.owners, rm.expectedOwners, left)
   }
 
-  /** Asked at the prepare and at the send: the guardians on a Safe change only with its nonce, but the team's Safe can stop counting without it. */
+  /** Asked at the prepare, at the send and once it is signed, with no read: the guardians on a Safe change only with its nonce, but the team's Safe can stop counting without it. */
   private stillRecovers(left: Parameters<typeof guardianMethods>[0]): void {
     if (!guardianMethods(guardiansThatCount(left, this.deps.uncounted)).ok) refuse(409, 'SIGNER_LAST_METHOD', 'removing this signer would leave this Safe with one way to sign and no way to recover: add another signer first')
   }
@@ -350,9 +350,17 @@ export class BackupOwnerRelay {
     }
     let sent: { hash: Hex; receipt: TransactionReceipt } | null = null
     let signed = false
+    let refused: { why: unknown } | null = null
     this.sending.add(account.accountKey)
     try {
       sent = await this.deps.send({ to: account.safe, data: exec }, (hash, nonce) => {
+        // Nothing is waited for between this and the broadcast. When it throws nothing is recorded and nothing leaves.
+        try {
+          if (held.left) this.stillRecovers(held.left)
+        } catch (why) {
+          refused = { why }
+          throw why
+        }
         // Persisted before the transaction leaves: from here on it may land, and the owner-set lock stays taken until the
         // chain says whether it did (#498 P1-3).
         this.deps.inFlight.set(account.accountKey, { safe: account.safe, backup: held.backup, safeTxHash: held.safeTxHash, safeNonce: held.tx.nonce.toString(), hash, relayerNonce: nonce, at: new Date(this.now()).toISOString(), exec, ...op })
@@ -364,6 +372,7 @@ export class BackupOwnerRelay {
     } finally {
       this.sending.delete(account.accountKey)
     }
+    if (refused) throw (refused as { why: unknown }).why
     // Never signed: nothing left the relayer, nothing can land.
     if (!signed) refuse(502, 'BACKUP_SEND_FAILED', 'this signer change did not go through; nothing changed, try again')
     // Null: the minute tick settled it meanwhile; its outcome is kept for this hash. Mined but not yet BACKUP_CONFIRM_SECONDS
@@ -405,7 +414,9 @@ export class BackupOwnerRelay {
   /**
    * The tick's step: settles the account's add in flight and, when its relayer transaction was mined without it (the
    * Safe's nonce unmoved), sends the same signed `exec` again after a simulation, at most BACKUP_MAX_RESENDS times. `exhausted`:
-   * no more sends; the record and the lock stay for a person to look at.
+   * no more sends; the record and the lock stay for a person to look at. A removal is asked again what it leaves once it is
+   * signed, as at its first send, by the Safe as it is now (otto/mamoru#615): without a way back it waits, and is an alert as any other
+   * that waits too long.
    */
   async settleInFlight(accountKey: string): Promise<InFlightOutcome | { kind: 'exhausted'; why: string } | null> {
     // otto/mamoru#539: the record this settle reads the chain about. If another settle sent it again while this one read,
@@ -423,12 +434,21 @@ export class BackupOwnerRelay {
     if ((rec.resends ?? 0) >= BACKUP_MAX_RESENDS) return { kind: 'exhausted', why: `sent ${1 + (rec.resends ?? 0)} times, ${out.why}` }
     this.sending.add(accountKey)
     try {
+      let left: Prepared['left']
       try {
+        if (rec.op === 'remove') {
+          const g = await readGuardian(this.deps.client as unknown as GuardianClient, rec.safe, this.deps.registry)
+          if (g.kind !== 'safe') throw new Error('the Safe could not be read')
+          left = { ...g, owners: g.owners.filter((o) => !isAddressEqual(o, rec.backup)) }
+        }
         await this.simulate(rec.safe, rec.exec)
       } catch (e) {
         return { kind: 'pending', why: `not sent again, ${e instanceof Error ? e.message : String(e)}` }
       }
-      await this.deps.send({ to: rec.safe, data: rec.exec }, (hash, nonce) => this.deps.inFlight.set(accountKey, { ...rec, hash, relayerNonce: nonce, resends: (rec.resends ?? 0) + 1 }))
+      await this.deps.send({ to: rec.safe, data: rec.exec }, (hash, nonce) => {
+        if (left) this.stillRecovers(left)
+        this.deps.inFlight.set(accountKey, { ...rec, hash, relayerNonce: nonce, resends: (rec.resends ?? 0) + 1 })
+      })
     } catch (e) {
       console.error(`[backup-owner] ${accountKey.slice(0, 8)} resend:`, e instanceof Error ? e.message.split('\n')[0] : String(e))
     } finally {

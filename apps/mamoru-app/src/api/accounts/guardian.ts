@@ -241,9 +241,9 @@ export async function statusForRules(env: Env, row: Pick<AccountRow, 'account_ke
 /**
  * otto/mamoru#615: a deployed status with what is known of the team's Safes among its guardians; none is offered here. The operator has
  * its own configuration and has read those Safes, this side has the environment's: whichever of the two trusts a guardian less is right
- * about it, so one that needs a single key for either needs one, and one that does not count for either does not. When a value of this
- * side cannot be read any guardian may be one of those, and none is a way back to count on. What the operator says does not count can
- * still go.
+ * about it, so one that needs a single key for either needs one, and one that does not count for either does not, and needs one too. When
+ * a value of this side cannot be read any guardian may be one of those, and none is a way back to count on. What the operator says does
+ * not count can still go.
  */
 function withTeamsKnown(teams: TeamsKnown, status: DeployedStatus): DeployedStatus {
   const own = teams === 'unread' ? null : teams
@@ -252,7 +252,7 @@ function withTeamsKnown(teams: TeamsKnown, status: DeployedStatus): DeployedStat
   const team = [...(mine ? [{ address: mine.address.toLowerCase(), keys: teamKeys(mine) }] : []), ...(theirs ? [{ address: theirs, keys: status.team!.keys === 2 ? (2 as const) : (1 as const) }] : [])].sort((a, b) => a.keys - b.keys)[0]
   const said = (status.uncountedGuardians ?? []).map((g) => g.toLowerCase())
   const uncounted = on.filter((g) => said.includes(g) || !teamCounts(own, g, () => true))
-  return { ...status, team: { offered: false, address: team?.address ?? null, on: !!team, keys: team?.keys ?? null }, ...(uncounted.length ? { uncountedGuardians: uncounted } : {}), ...(teams === 'unread' && on.length ? { guardiansIndependent: false } : {}) }
+  return { ...status, team: { offered: false, address: team?.address ?? null, on: !!team, keys: team ? (uncounted.includes(team.address) ? 1 : team.keys) : null }, ...(uncounted.length ? { uncountedGuardians: uncounted } : {}), ...(teams === 'unread' && on.length ? { guardiansIndependent: false } : {}) }
 }
 type DeployedStatus = Extract<SecurityStatus, { state: 'deployed' }>
 
