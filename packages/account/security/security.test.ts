@@ -129,6 +129,8 @@ describe('account security level', () => {
     // With the module off it can start nothing, and one that is gone is not there.
     expect(unknownGuardians(status({ moduleEnabled: false, guardians: [u], foundGuardians: [u] }))).toEqual([])
     expect(unknownGuardians(status({ ...on, guardians: [FILE], foundGuardians: [u] }))).toEqual([])
+    // The team's own Safe is known for what it is, whoever put it there.
+    expect(unknownGuardians(status({ ...on, guardians: [u], foundGuardians: [u], team: { offered: false, address: u, on: true } }))).toEqual([])
   })
   test('otto/mamoru#615: a module that was not read, with no recovery seen, is an account not read: no level, and no removal', () => {
     const s = status({ owners: [SIGNER, WALLET], guardians: [FILE], guardiansIndependent: true, modulesNotRead: [WALLET] })

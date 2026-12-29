@@ -186,7 +186,8 @@ export function securityNotice(s: AccountSecurity | null | undefined): 'urgent' 
 export function unknownGuardians(status: SecurityStatus): string[] {
   if (status.state !== 'deployed' || !status.moduleEnabled) return []
   const found = new Set((status.foundGuardians ?? []).map((g) => g.toLowerCase()))
-  return status.guardians.map((g) => g.toLowerCase()).filter((g) => found.has(g))
+  const team = status.team?.on ? status.team.address?.toLowerCase() : undefined
+  return status.guardians.map((g) => g.toLowerCase()).filter((g) => found.has(g) && g !== team)
 }
 
 // ---- otto/mamoru#594: the signers of the account, and whether one can be removed --------------------------------------
@@ -231,7 +232,7 @@ export function signersOf(status: SecurityStatus, passkeySigner: string, kinds: 
     if (o === me) continue
     out.push({ kind: lowerKinds[o] ?? 'signer', address: o, primary: false, usable: !unusable.has(o) })
   }
-  const found = (status.foundGuardians ?? []).map((g) => g.toLowerCase())
+  const found = unknownGuardians(status)
   if (status.moduleEnabled)
     for (const g of status.guardians.map((x) => x.toLowerCase())) out.push({ kind: 'recovery-file', address: g, ...(status.team?.on && status.team.address?.toLowerCase() === g ? { team: true as const } : found.includes(g) ? { found: true as const } : {}) })
   return out

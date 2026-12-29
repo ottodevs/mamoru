@@ -135,7 +135,7 @@ export function SignersList({ accountKey, address, status, act, onChanged, guard
   const signers = signersOf(status, me, { ...status.ownerKinds, [PASSKEY_SIGNER]: 'passkey' })
   const wait = recoveryFacts(status).waitDays
   const waitDays = typeof wait === 'number' ? wait : null
-  const canPutBack = (s: Extract<Signer, { kind: 'recovery-file' }>) => guardiansOffered && !s.team && !unknownGuardians(status).length
+  const canPutBack = (s: Extract<Signer, { kind: 'recovery-file' }>) => guardiansOffered && !s.team && status.state === 'deployed' && !status.moduleProblem && !status.heldByOthers && !unknownGuardians(status).length
   const close = () => {
     gate.current++
     setTarget(null)

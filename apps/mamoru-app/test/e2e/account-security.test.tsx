@@ -179,6 +179,8 @@ describe('the panel', () => {
     // It opens there, though the second signer is missing too.
     const alone = { ...s, owners: [SIGNER], methods: { signing: 1, recovery: 1, ok: true } } as GuardianStatusJson
     expect(body(accountSecurity(alone, false), { from: alone }).html).toContain('data-testid="security-found-guardian"')
+    // The backup step promises nothing about a method that cannot be added.
+    expect(body(accountSecurity(s, false), { from: s, step: 'passkey-backup' }).text).not.toContain(securityCopy.needRecovery)
     // Named too where nothing can be set up, and beside the owner's own, which is still listed.
     const off = body(accountSecurity(s, false), { from: s, step: 'recovery-file' })
     expect(off.html).toContain('data-testid="security-found-guardian"')

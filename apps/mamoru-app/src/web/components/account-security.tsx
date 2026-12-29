@@ -433,7 +433,7 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
   const [safeOpen, setSafeOpen] = useState(false)
   const [safeInput, setSafeInput] = useState('')
   // otto/mamoru#587: a closed or failed passkey prompt, shown in a dialog with a retry of the step it stopped.
-  const [problem, setProblem] = useState<{ problem: PasskeyProblem; retry?: () => void; of: string } | null>(null)
+  const [problem, setProblem] = useState<{ problem: PasskeyProblem; retry?: () => void; of: string; item: Run['item'] } | null>(null)
   const [backupBusy, setBackupBusy] = useState(false)
   const [backupError, setBackupError] = useState<string | null>(null)
   // Offered only where Mamoru runs the recovery and warns of one in the app (the Worker refuses otherwise too).
@@ -467,9 +467,10 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
   // Beside a guardian nobody knows nothing is set up: it goes first. Nor while a recovery waits.
   const canAdd = fileOffered && !facts.found.length && !sec.recoveryWaiting && sec.reason !== 'held-by-others' && sec.reason !== 'unknown-module'
   // What is on screen now, for a tap whose step was prepared on an earlier read (a retry keeps its own closure).
-  const now = useRef({ waitingId, canAdd, on: facts.on })
+  const offered = canAdd && facts.team && !facts.team.on ? facts.team.address?.toLowerCase() : undefined
+  const now = useRef({ waitingId, canAdd, on: facts.on, offered })
   useLayoutEffect(() => {
-    now.current = { waitingId, canAdd, on: facts.on }
+    now.current = { waitingId, canAdd, on: facts.on, offered }
   })
   const busy = run?.flow.kind === 'busy'
   const credential = storedCredential(accountKey)
@@ -495,7 +496,7 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
       const p = passkeyProblemOf(e)
       if (p) {
         setRun({ item, flow: back })
-        setProblem({ problem: p, of, ...(retry ? { retry } : {}) })
+        setProblem({ problem: p, of, item, ...(retry ? { retry } : {}) })
       } else setRun({ item, flow: { kind: 'error', text: err(e) } })
     }
   }
@@ -505,8 +506,9 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
   }
 
   const [addedOver, setAddedOver] = useState<string | null>(null)
-  const addedGuardian = (text: string): Flow => {
-    setAddedOver(now.current.on.join())
+  /** `before`: the guardians at the tap, so a read that already has the new one ends the wait. */
+  const addedGuardian = (text: string, before: string): Flow => {
+    setAddedOver(before)
     return finished(text)
   }
 
@@ -662,9 +664,18 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
     onChanged()
     return sentence(errorText(e))
   }
+  /** A step of the file, which shows its own error: when it fails the account is read again too. */
+  const rereads = async <T,>(fn: () => Promise<T>): Promise<T> => {
+    try {
+      return await fn()
+    } catch (e) {
+      onChanged()
+      throw e
+    }
+  }
   /** Right before the passkey: the account still takes this set-up, with the guardians that are on it now. */
-  const stillGood = (g: Pick<typeof import('../lib/guardian.ts'), 'alongWith'>, ready: ReadyGuardian) => {
-    if (!now.current.canAdd) throw new Error(securityCopy.changed)
+  const stillGood = (g: Pick<typeof import('../lib/guardian.ts'), 'alongWith'>, ready: ReadyGuardian, team = false) => {
+    if (!now.current.canAdd || (team && now.current.offered !== ready.guardian.toLowerCase())) throw new Error(securityCopy.changed)
     g.alongWith(ready, now.current.on)
   }
   const shownWait = facts.waitDays === 'new' ? daysOf(glib?.newSetUpWait()) : facts.waitDays
@@ -684,9 +695,10 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
       securityCopy.waitingPasskey,
       async () => {
         stillGood(glib, ready)
+        const before = now.current.on.join()
         await glib.approveGuardianSetup(accountKey, address, ready, credential)
         setSafeOpen(false)
-        return addedGuardian(securityCopy.safeAdded)
+        return addedGuardian(securityCopy.safeAdded, before)
       },
       guardianError,
       () => approveSafe(ready),
@@ -715,9 +727,10 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
       'team',
       securityCopy.waitingPasskey,
       async () => {
-        stillGood(glib, ready)
+        stillGood(glib, ready, true)
+        const before = now.current.on.join()
         await glib.approveGuardianSetup(accountKey, address, ready, credential)
-        return addedGuardian(securityCopy.teamAdded)
+        return addedGuardian(securityCopy.teamAdded, before)
       },
       guardianError,
       () => approveTeam(ready),
@@ -734,14 +747,24 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
   const teamFlow = flowOf('team')
   // One at a time: the file's end, the owner's own Safe, or the team.
   // One that is ready and that the account does not take any more is dropped: what is on it now is shown instead.
-  const guardianFlow = [teamFlow, safeFlow, fileFlow].find((f) => f.kind !== 'idle' && (f.kind !== 'guardian-ready' || canAdd)) ?? ({ kind: 'idle' } as Flow)
+  const guardianFlow = [teamFlow, safeFlow, fileFlow].find((f) => f.kind !== 'idle' && (f.kind !== 'guardian-ready' || (canAdd && (f !== teamFlow || offered === f.ready.guardian.toLowerCase())))) ?? ({ kind: 'idle' } as Flow)
   // Added, and the account not read again yet: nothing else is started from a list without it.
   const settling = guardianFlow.kind === 'done' && addedOver === facts.on.join()
   const signerFlow = passkeyAddedFlow(flowOf('signer'), sec)
   // Of the recovery it was started for, and of no other that takes its place on screen: neither its approval nor its "cancelled".
   const cancelFlow: Flow = cancelOf === waitingId ? flowOf('cancel') : { kind: 'idle' }
-  // A prompt that was closed is about what was on screen then.
-  const shownProblem = problem?.of === waitingId ? problem : null
+  // A prompt that was closed is about what was on screen then, and does not come back with it.
+  const stale = !!problem && (problem.of !== waitingId || ((problem.item === 'team' || problem.item === 'safe') && !canAdd))
+  const shownProblem = stale ? null : problem
+  useEffect(() => {
+    if (stale) setProblem(null)
+  }, [stale])
+  // The file's steps end when the account stops taking one, and it says so: they do not come back by themselves.
+  useEffect(() => {
+    if (!fileSetup || canAdd) return
+    setFileSetup(false)
+    setRun({ item: 'file', flow: { kind: 'error', text: securityCopy.changed } })
+  }, [fileSetup, canAdd])
   const dialog = <PasskeyProblemDialog problem={shownProblem?.problem ?? null} onClose={() => setProblem(null)} {...(shownProblem?.retry ? { onRetry: shownProblem.retry } : {})} />
 
   // ---- which step is in view: the first still open, then the next one a moment after a step is done.
@@ -811,16 +834,19 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
               onBack: () => setFileSetup(false),
               prepare: async (file, password) => {
                 const g = await import('../lib/guardian.ts')
-                const ready = g.alongWith(await g.prepareGuardianSetup(accountKey, safe, file, password), facts.on)
+                const ready = await rereads(async () => g.alongWith(await g.prepareGuardianSetup(accountKey, safe, file, password), now.current.on))
                 return {
                   expiresAt: ready.prepared.expiresAt,
                   // Said before the prompt, as for the team: how long it waits, and what moves with it.
                   notes: [waitNote(ready), ...staysOf(ready)].filter((n): n is string => !!n),
                   approve: async () => {
-                    stillGood(g, ready)
-                    await g.approveGuardianSetup(accountKey, safe, ready, credential)
+                    const before = now.current.on.join()
+                    await rereads(async () => {
+                      stillGood(g, ready)
+                      await g.approveGuardianSetup(accountKey, safe, ready, credential)
+                    })
                     setFileSetup(false)
-                    setRun({ item: 'file', flow: addedGuardian(securityCopy.fileAdded) })
+                    setRun({ item: 'file', flow: addedGuardian(securityCopy.fileAdded, before) })
                   },
                 }
               },
@@ -841,7 +867,7 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
   const then = levelWith(sec, at)
   const lifts = missing && then > sec.level ? securityCopy.lifts(securityCopy.levels[then]) : undefined
   // Out of order: the ink fills now, the level's name waits for what the rule asks.
-  const early = at === 'passkey-backup' && !lifts && sec.level < 2 ? securityCopy.early(!sec.secondSigner && !sec.recoveryFile ? securityCopy.needEither : !sec.secondSigner ? securityCopy.needSigner : securityCopy.needRecovery) : null
+  const early = at === 'passkey-backup' && !lifts && sec.level < 2 && sec.reason !== 'unknown-guardian' ? securityCopy.early(!sec.secondSigner && !sec.recoveryFile ? securityCopy.needEither : !sec.secondSigner ? securityCopy.needSigner : securityCopy.needRecovery) : null
   const approveButton = (onClick: () => unknown, testid: string) => (
     <div className="ink-acts">
       <button type="button" className="ink-act" disabled={!canSign} onClick={() => void onClick()} data-testid={testid}>
@@ -981,7 +1007,7 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
         </p>
       ) : guardianFlow.kind === 'guardian-ready' ? (
         <div className="ink-flow">
-          <p>{teamFlow.kind === 'guardian-ready' ? securityCopy.approveTeam(shortAddress(guardianFlow.ready.guardian)) : securityCopy.approveSafe(guardianFlow.ready.guardian)}</p>
+          <p>{teamFlow.kind === 'guardian-ready' ? securityCopy.approveTeam(guardianFlow.ready.guardian) : securityCopy.approveSafe(guardianFlow.ready.guardian)}</p>
           {/* Every guardian the approval puts on the account is said before the prompt, the ones that move with it too. */}
           {[guardianFlow.ready.from ? waitNote(guardianFlow.ready) : null, ...staysOf(guardianFlow.ready)].filter(Boolean).map((n) => (
             <p key={n} className="ink-note">
