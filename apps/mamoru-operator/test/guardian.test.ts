@@ -67,7 +67,7 @@ function world(o: Partial<Chain> & { sendFails?: 'before' | 'lost' | 'after' | '
         case 'getThreshold':
           return 1n
         case 'nonce':
-          return functionName === 'nonce' ? chain.nonce : 0n
+          return recoveryModuleCode(to) ? 0n : chain.nonce
         case 'getModulesPaginated':
           return [chain.modules, '0x0000000000000000000000000000000000000001']
         case 'getStorageAt':
