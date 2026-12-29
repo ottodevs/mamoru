@@ -58,7 +58,7 @@ type Flow = { kind: 'idle' } | { kind: 'busy'; what: string } | { kind: 'ready';
 /** One request: another one on the same Safe has another date. */
 const recoveryIdOf = (r: RecoveryRequestView) => `${r.chainId}:${r.safe.toLowerCase()}:${r.executeAfter}`
 
-/** One cancelled from this page: `at`, when the cancel went through; `told`, once the owner has gone on to Security. */
+/** One cancelled from this page: `at`, when the cancel went through; `told`, once the owner has gone on to Security or another request waited there. */
 export type CancelledRequest = { request: RecoveryRequestView; at: number; told: boolean }
 /** How long the watch may still list a request that was cancelled. Listed by a later read, it waits again: the chain decides. */
 export const WATCH_LAG_MS = 2 * 60_000

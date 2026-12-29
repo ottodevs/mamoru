@@ -1,0 +1,67 @@
+import { expect, type Page, test } from '@playwright/test'
+import { FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
+
+// otto/mamoru#497 (review of PR 661): the yellow band of a recovery that waits, in a browser on fixtures. A cancel belongs to
+// one request: another one that takes its place on the same Safe is a new alarm, whatever happens to the first.
+
+test.use({ actionTimeout: 15_000 })
+const DAY = 86_400_000
+const request = (days: number) => ({ chainId: 8453, chain: 'Base', safe: FIXTURE_ADDRESS.toLowerCase(), startedAt: new Date(Date.now() - DAY).toISOString(), executeAfter: new Date(Date.now() + days * DAY).toISOString(), ours: false })
+type Listed = ReturnType<typeof request>
+type Held = { requests?: Listed[]; answer?: Promise<void>; open?: () => void }
+
+const band = (page: Page) => page.getByTestId('recovery-note')
+/** What the watch lists from now on, and the page's own read of it five minutes later. */
+async function lists(page: Page, requests: Listed[]) {
+  await page.evaluate((r) => {
+    const g = globalThis as { fixtureRecovery?: { requests?: unknown } }
+    g.fixtureRecovery = { ...g.fixtureRecovery, requests: r }
+  }, requests)
+  await page.clock.fastForward(5 * 60_000 + 1_000)
+}
+async function home(page: Page, first: Listed) {
+  await page.clock.install()
+  await page.addInitScript(
+    ([r, holds]) => {
+      localStorage.setItem('mamoru.owner.credentialId.acct_fixture_01', 'Zml4dHVyZQ')
+      // The passkey answers at once: what it signs is checked by the Worker, not here.
+      navigator.credentials.get = async () => ({ id: 'Zml4dHVyZQ', response: { authenticatorData: new ArrayBuffer(37), clientDataJSON: new ArrayBuffer(8), signature: new ArrayBuffer(70) } }) as unknown as Credential
+      const held: { requests: unknown; answer?: Promise<void>; open?: () => void } = { requests: r }
+      if (holds) held.answer = new Promise<void>((done) => (held.open = done))
+      ;(globalThis as { fixtureRecovery?: unknown }).fixtureRecovery = held
+    },
+    [[first], true] as const,
+  )
+  await page.goto('/?recovery=base')
+  await expect(band(page)).toBeVisible()
+}
+const answer = (page: Page) => page.evaluate(() => (globalThis as { fixtureRecovery?: Held }).fixtureRecovery!.open!())
+async function approve(page: Page) {
+  await page.getByTestId('recovery-cancel').click()
+  await page.getByTestId('recovery-cancel-approve').click()
+  await expect(band(page)).toContainText('passkey')
+}
+
+test('cancelled: it says so until Security is opened, and then the band goes', async ({ page }) => {
+  await home(page, request(6))
+  await approve(page)
+  await answer(page)
+  await expect(band(page)).toContainText('Cancelled on Base.')
+  await expect(page.getByTestId('recovery-cancel')).toHaveCount(0)
+  await page.getByTestId('recovery-security').click()
+  await expect(band(page)).toHaveCount(0)
+})
+
+test('another request takes its place while the passkey is asked: a new alarm, and the first cancel is never said', async ({ page }) => {
+  await home(page, request(6))
+  await approve(page)
+  await lists(page, [request(9)])
+  // Its own first step: nothing of the other's is on it.
+  await expect(page.getByTestId('recovery-cancel')).toBeEnabled()
+  await answer(page)
+  await page.clock.runFor(2_000)
+  await expect(page.getByTestId('recovery-cancel')).toBeEnabled()
+  await expect(band(page)).not.toContainText('ancelled')
+  await lists(page, [])
+  await expect(band(page)).toHaveCount(0)
+})

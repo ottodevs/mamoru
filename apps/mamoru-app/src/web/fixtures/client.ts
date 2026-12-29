@@ -214,7 +214,7 @@ const kitCopyOn = param('kitcopy')
 // &configdelay=<ms> (dev only, otto/mamoru#520): /api/config answers that late, to watch the session and config race.
 const configDelayMs = liveGate && typeof location !== 'undefined' ? Number(new URLSearchParams(location.search).get('configdelay') ?? 0) || 0 : 0
 const later = <T>(value: T, ms: number): Promise<T> => (ms > 0 ? new Promise((resolve) => setTimeout(() => resolve(value), ms)).then(() => delay(value)) : delay(value))
-const sessionNow = (): SessionView => ({ ...fixtureSession, ...(withdrawTiers ? { withdrawTiers: true } : {}), ...(kitCopyOn ? { recoveryKitCopy: true } : {}), ...(param('bench') ? { vsBenchmarks: true } : {}), ...(envHint ? { address: FIXTURE_ADDRESS } : {}), recoverySaved: liveState.kitSaved, passkeyBackup: liveState.passkeyBackup, passkeyRef: 'fixture', ...(depositFirst ? { depositFirst: true } : {}), ...(userReport ? { userReport: true } : {}), ...(stoppedBand ? { stoppedInBand: true } : {}), ...(strategies ? { strategies: true } : {}), ...(settingsMenu ? { settingsMenu: true } : {}), ...(securityFixture ? { accountSecurity: true, address: FIXTURE_ADDRESS } : {}), ...(recoveryFixture ? { recoveryAlertBanner: true, address: FIXTURE_ADDRESS } : {}), ...(securityFixture && param('offer') ? { guardianRecovery: true, recoveryAlertBanner: true } : {}), ...(sleeveState.sleeves ? { sleeves: sleeveState.sleeves } : {}) })
+const sessionNow = (): SessionView => ({ ...fixtureSession, ...(withdrawTiers ? { withdrawTiers: true } : {}), ...(kitCopyOn ? { recoveryKitCopy: true } : {}), ...(param('bench') ? { vsBenchmarks: true } : {}), ...(envHint ? { address: FIXTURE_ADDRESS } : {}), recoverySaved: liveState.kitSaved, passkeyBackup: liveState.passkeyBackup, passkeyRef: 'fixture', ...(depositFirst ? { depositFirst: true } : {}), ...(userReport ? { userReport: true } : {}), ...(stoppedBand ? { stoppedInBand: true } : {}), ...(strategies ? { strategies: true } : {}), ...(settingsMenu ? { settingsMenu: true } : {}), ...(securityFixture ? { accountSecurity: true, address: FIXTURE_ADDRESS } : {}), ...(recoveryFixture ? { recoveryAlertBanner: true, address: RECOVERY_SAFE } : {}), ...(securityFixture && param('offer') ? { guardianRecovery: true, recoveryAlertBanner: true } : {}), ...(sleeveState.sleeves ? { sleeves: sleeveState.sleeves } : {}) })
 const isMonad = (k: string | undefined) => k === MONAD_FIXTURE_KEY
 // &vsidledelay=<ms> (dev only, otto/mamoru#519): GET .../vs-idle answers that late, to see the top row's skeletons;
 // &vsidlefail=<n>: its first n reads of this page fail (503), as the heavy first load after a reload did.
@@ -324,13 +324,20 @@ const strategies = strategiesParam === null ? null : strategiesFixture((STRATEGY
 const securityParam = liveGate && typeof location !== 'undefined' ? (new URLSearchParams(location.search).get('security') ?? (strategies ? 'l2' : null)) : null
 const securityFixture = securityParam && ['l0', 'l1', 'l2', 'l3', 'waiting', 'held', 'unread', 'undeployed'].includes(securityParam) ? securityParam : null
 // ?recovery=base|monad|both (dev only, otto/mamoru#512): the recovery_alert_banner flag on, and a recovery request pending on
-// the Base Safe (cancellable from Home), on the Monad one, or on both, started a day ago.
+// the Base Safe (cancellable from Home), on the Monad one, or on both, started a day ago. A spec changes what the watch lists
+// and holds the answer of the cancel with `window.fixtureRecovery`.
+type FixtureRecovery = { requests?: RecoveryRequestsView['requests']; answer?: Promise<unknown> }
+const recoverySet = (): FixtureRecovery => (globalThis as { fixtureRecovery?: FixtureRecovery }).fixtureRecovery ?? {}
 const recoveryParam = liveGate && typeof location !== 'undefined' ? new URLSearchParams(location.search).get('recovery') : null
 const recoveryFixture = recoveryParam && ['base', 'monad', 'both'].includes(recoveryParam) ? recoveryParam : null
+// The fixture address has no valid checksum, and a cancel is checked for its Safe before the passkey is asked.
+const RECOVERY_SAFE = FIXTURE_ADDRESS.toLowerCase() as Hex0x
 function recoveryRequestsFixture(): RecoveryRequestsView {
+  const set = recoverySet().requests
+  if (set) return { requests: set }
   const started = Date.now() - 86_400_000
   const one = (chainId: number, chain: string, safe: string) => ({ chainId, chain, safe, startedAt: new Date(started).toISOString(), executeAfter: new Date(started + 7 * 86_400_000).toISOString(), ours: false })
-  const base = one(8453, 'Base', FIXTURE_ADDRESS.toLowerCase())
+  const base = one(8453, 'Base', RECOVERY_SAFE)
   const monad = one(143, 'Monad', '0x4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e')
   return { requests: recoveryFixture === 'base' ? [base] : recoveryFixture === 'monad' ? [monad] : recoveryFixture === 'both' ? [base, monad] : [] }
 }
@@ -894,8 +901,17 @@ export const fixtureClient: ApiClient = {
   signerRemove: noSend,
   guardianRemovePrepare: noSend,
   guardianRemove: noSend,
-  guardianCancelPrepare: noSend,
-  guardianCancel: noSend,
+  guardianCancelPrepare: async () => {
+    if (!recoveryFixture) return noSend()
+    const [{ cancelRecoveryTx }, { safeTxHashOf }, { baseRegistry }] = await Promise.all([import('@mamoru/account/guardian'), import('@mamoru/account/backup-owner'), import('@mamoru/registry')])
+    const c = cancelRecoveryTx(7n, baseRegistry)
+    return delay({ prepareId: 'fixture', action: 'cancel' as const, safe: RECOVERY_SAFE, chainId: 8453, safeTxHash: safeTxHashOf(RECOVERY_SAFE, 8453, c), tx: { to: c.to, value: '0' as const, data: c.data, operation: c.operation, nonce: '7' }, expiresAt: new Date(Date.now() + 3_600_000).toISOString() })
+  },
+  guardianCancel: async () => {
+    if (!recoveryFixture) return noSend()
+    await recoverySet().answer
+    return delay({ state: 'done' as const, status: securityStatus() })
+  },
   recovery: () => Promise.resolve(recoveryScreens),
   recoveryRequests: () => delay(recoveryRequestsFixture()),
   setPasskeyBackup: (_k, done) => {

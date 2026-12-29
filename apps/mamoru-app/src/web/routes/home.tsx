@@ -1975,7 +1975,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // otto/mamoru#512, behind the /ops flag recovery_alert_banner: recovery requests pending on the owner's Safes (every chain).
   const recoveries = useRecoveryRequests(sessionData?.recoveryAlertBanner === true ? sessionData.accountKey : undefined)
   // What the owner cancelled from this page, by account, so a band that goes and comes back says only that. It stays to say what
-  // to do next until they open Security.
+  // to do next until they open Security, or another request waits on that Safe.
   const [recoveryOff, setRecoveryOff] = useState<Record<string, readonly CancelledRequest[]>>({})
   // otto/mamoru#617, behind the /ops flags strategies and account_security (the choice needs the account's security read):
   // what the owner chose, read only while both cover the account. The strategy is the Base account's.

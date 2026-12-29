@@ -22,8 +22,7 @@ async function createPasskey(account: Address): Promise<NewPasskey> {
     return { credentialId: c.passkey.credentialId, x: c.passkey.x, y: c.passkey.y }
   } catch (e) {
     if (isPasskeyCancel(e)) throw new RecoveryRequestError('PASSKEY_CANCELLED', 'No passkey was made.')
-    // Another try helps with a prompt that gave nothing, not with a browser that cannot make this kind of passkey.
-    if (e instanceof PasskeyError && /browser/i.test(e.message)) throw new RecoveryRequestError('PASSKEY_UNSUPPORTED', e.message)
+    if (e instanceof PasskeyError && e.unsupported) throw new RecoveryRequestError('PASSKEY_UNSUPPORTED', e.message)
     throw new RecoveryRequestError('PASSKEY_FAILED', 'The new passkey could not be made. Try again.')
   }
 }
