@@ -183,7 +183,7 @@ export async function resolveAccount(db: Db, chainId: number, address: string): 
  * otto/mamoru#619: a stopped account whose Safe is empty (under a cent, no positions, no vault). The operator reads it
  * so its latest row says 0 and not the money that left; it has no history to go on, so no other table gets a row of it.
  */
-const EMPTY_USDC = 10_000
+export const EMPTY_USDC = 10_000
 export const leftEmpty = (s: SafeWire): boolean => !s.active && !s.armed && Number(s.totalUsdc) < EMPTY_USDC && !s.positions?.length && !s.vaults?.length
 const withoutLeft = (snapshot: SnapshotWire): SnapshotWire => ({ ...snapshot, safes: snapshot.safes.filter((s) => !leftEmpty(s)) })
 

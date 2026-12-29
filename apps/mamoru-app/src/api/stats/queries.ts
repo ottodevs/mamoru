@@ -11,7 +11,7 @@ import { loadEarned } from '../earned.ts'
 import { loadValueSeries } from '../accounts/value-series.ts'
 import { HELD_AT } from '../accounts/worked.ts'
 import { aprWindowFigure } from './privacy.ts'
-import { dailyOpen } from '../yield-ledger.ts'
+import { dailyOpen, EMPTY_USDC } from '../yield-ledger.ts'
 import type { GuardAprDay, GuardDepositsDay, GuardEarnedDay, GuardFigure, GuardInput, GuardSlice, GuardSplit } from './privacy.ts'
 
 const USD = 1_000_000
@@ -209,9 +209,9 @@ export async function statsInput(db: Db, now: Date): Promise<GuardInput> {
     const sleeve = sleeveByUser.get(baseUserOf.get(b.account_key) ?? '')
     if (sleeve) homeMinted.set(sleeve, (homeMinted.get(sleeve) ?? 0) + b.amount_usdc)
   }
-  // otto/mamoru#619: since the operator reads stopped Safes too, an emptied sleeve has a fresh row of 0. It is as closed as
-  // one nobody reads: it holds nothing, however recent the read.
-  const closedSleeve = (r: Latest) => r.chain_id === MONAD && (r.total_usdc === 0 || (nowMs - Date.parse(r.read_at) > STALE_READ_MS && r.total_usdc - (homeMinted.get(r.account_key) ?? 0) <= FUNDED))
+  // otto/mamoru#619: since the operator reads stopped Safes too, an emptied sleeve has a fresh row of 0 (or dust, the
+  // writer's own limit). It is as closed as one nobody reads, however recent the read.
+  const closedSleeve = (r: Latest) => r.chain_id === MONAD && (r.total_usdc < EMPTY_USDC || (nowMs - Date.parse(r.read_at) > STALE_READ_MS && r.total_usdc - (homeMinted.get(r.account_key) ?? 0) <= FUNDED))
   const latestRows = readRows.filter((r) => !closedSleeve(r))
   const latest = new Map(latestRows.map((r) => [`${r.chain_id}:${r.account_key}`, r]))
   // Complete only if every chain with accounts has reads and every read is at most 1 h old. An account the operator
