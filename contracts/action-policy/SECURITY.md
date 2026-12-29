@@ -1,3 +1,56 @@
+# MamoruActionPolicyV5: what changes against V3 (otto/mamoru#410)
+
+Scope: `src/MamoruActionPolicyV5.sol`, with `MamoruV5Depth` (created by V5's constructor) and V3's own `MamoruV3Routes`. Not deployed and not audited. V5 is V3 with one rule replaced, so everything the V3 section below says about the families, setup mode, recipients, the generation, the pause and the exits holds for V5; the V1, T6, V2, V3 and LeftClaw suites run on V5 unchanged but for the three M-5 tests (`test/MamoruActionPolicyV5Suites.t.sol`, `test/MamoruActionPolicyV5Families.t.sol`).
+
+The rule replaced is LeftClaw's M-5: V3 refuses an enable (or the first priced use of a config enabled at setup) unless the pool's depth over the band covers the **whole daily budget** at that instant. In a pool with ~7.5k USDC of depth, a 15k daily budget therefore refused a 449 USDC swap (`test_ticket_449UsdcSwapRefusedByV3PassesOnV5`), and a pool thin for a moment refused the owner's approval.
+
+## The bound on one operation
+
+```
+N      = max(bandTicks / 10, 1)                              ticks (volatile pools: 10 = 0.10 %; the stable pool: 1 = 0.01 %)
+mean   = (W << 128) / (delta + W + 1)                        W = the short TWAP window; delta = growth of the pool's
+                                                             secondsPerLiquidityCumulativeX128 over W; 0 when delta is 0
+depth  = sum over the segments from the exact spot price to the price N ticks away of
+         amount(segment, min(live liquidity of the segment, mean))       in the token sold, in the budget token
+accept = used(account, pool, this block timestamp) + value + 1 <= depth
+```
+
+A swap uses the depth of the direction it sells in; a mint or increase the smaller of the two. `used` is the sum of the values (each plus 1) of every priced call V5 has accepted for the account in the pool at the same `block.timestamp`, in any direction. `value` is V3's: what the operation charges to the budget, at the worst price of the accepted range. Then, as before, the 24 h budget and the total are charged. `opRoom(account, pool)` returns what is left now in each direction.
+
+| Attempt | What stops it |
+|---|---|
+| Liquidity added in the same block or transaction (JIT), in range or on the next ticks | Every segment is capped at the pool's mean over W. The pool writes its accumulator with the liquidity **before** a change, so liquidity counts for the seconds it has stood, and the mean is harmonic: any amount standing t of W seconds raises it by at most W / (W - t). |
+| Liquidity removed just before | The live liquidity counts where it is under the mean. |
+| Spot pushed in the same block | Swap, mint and increase already refuse a spot outside the TWAP range (V3's M-2). Inside it, the walk starts at the pushed price, still under the mean. |
+| Splitting: many small calls in one batch, one userOp or several userOps of one block | SmartSession validates every call of a batch before executing any, so the depth is the same for all of them: V5 sums them in storage. The 24 h budget bounds the sum over blocks. |
+| A pool with no liquidity, or an accumulator that did not move | depth 0: every priced operation is refused. |
+| An oracle with fewer observations than the long window (uninitialised slots included) | `slot0.observationCardinality` (what the ring holds) under the long window: depth 0. V3 read `observationCardinalityNext`, which anyone can raise at any time without the pool having the history. |
+| Rounding | Down at every step (end price, amounts, quote at the far end of the move, mean), and 1 unit is added to each value. Fuzzed against the pool's own swap math: `testFuzz_*` in `test/MamoruActionPolicyV5.t.sol`; on live pools a swap of the full room moves the price under N ticks (`test/V5DepthFork.t.sol`). |
+| Overflow | Amounts saturate at uint128 before a quote; ticks and prices are clamped to TickMath's limits; the accumulator's wrap at 2^160 is an unchecked subtraction, as in the pool. |
+
+## What V5 gives up against V3
+
+- **The daily budget is no longer at most the pool's depth.** Over many blocks a leaked key can trade more per day in a thin pool than V3 let it. Each trade still pays at most the accepted range (TWAP band) plus the pool fee, and the day still ends at the owner-signed `perWindow`; so the worst case per day is `perWindow x (band + fee)`, where under V3 `perWindow` could not exceed the depth. An owner who wants the old ceiling signs a smaller budget.
+- **An enable outside setup no longer reads the ring or the depth.** The ring is read at every priced use instead, so a grant can be approved for a pool in which it cannot trade yet.
+- **The depth is read at validation, not at execution**, as V3's was. Liquidity that leaves between the two is bounded by the swap's minimum and price limit, which V5 checks as V3 does.
+
+## What V5 refuses that V3 did not
+
+- A single swap, mint or increase over the bound above, however large the remaining budget. A large entry takes several operations in different blocks. Mints are held to the same number although a mint in range does not move the price.
+- Several priced calls of one block timestamp whose sum is over the bound.
+- Priced calls for up to W after the pool's in-range liquidity was near zero, because a harmonic mean remembers it. An outsider can cause it for a fee: push the price across all the liquidity into an empty range, hold it there for a second, and come back. V3 stops on the same push, by its short TWAP and spot check. Exits go on.
+- Priced calls on a pool whose ring stops holding the long window. It cannot shrink in Uniswap v3.
+
+Decrease, collect, burn, vault and bridge calls read none of this: exits do not depend on the depth, the ring or the budget.
+
+## Validation gas
+
+`_priced` reads `slot0`, `liquidity`, `tickSpacing`, `observe` and at most `N / tickSpacing + 1` ticks per direction. Measured on a Base fork with real userOps (`test/V5SetupFork.t.sol`): `swapBounds` plus `checkAction` of a swap 330k to 359k gas; a whole `handleOps` 631k (swap) and 1.18M (mint), under MamoruGasPolicy's 3M `verificationGasLimit`. Two calls in the same batch pay it twice.
+
+## Deployment
+
+`script/DeployV5.s.sol`, pinned as DeployV3 (init code hash and address per chain, `test/DeployV5.t.sol`). Runbook: `specs/007-onchain-action-policy/results/v5-deploy-runbook.md`. `MamoruPauseGate` on Base is bound to V3: a policy on V5 with a `bridge-out` grant needs a gate bound to V5 first (conservador-live-v10 has no such grant).
+
 # MamoruActionPolicyV4: threat model (spec 010 one authorization, amendment A1)
 
 Scope: `src/MamoruActionPolicyV4.sol` (with `MamoruV4Helper`, created by V4), `src/MamoruGasPolicyV2.sol`, `src/MamoruV4Table.sol` (`MamoruV4Chains`, `MamoruV4Classes`), `src/MamoruRemoteSafe.sol` (`MamoruRemoteInit` and the initializer encoders), `src/MamoruMigrationCheck.sol`, `src/MamoruV4Lens.sol` (views only) (otto/mamoru#292, #316, #317). Not deployed and not audited. Results: `specs/010-one-authorization/results/t2-t4-contracts-2026-11-02.md` (r2) and `specs/010-one-authorization/results/t1c-a1-probe-2026-11-02.md` (A1).
