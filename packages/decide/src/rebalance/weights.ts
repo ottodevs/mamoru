@@ -18,7 +18,7 @@ const SCALE = 1_000_000
  *   current weight kept inside the band (see `VolTarget`); no volatility: 1.
  * - cppi: all volatile buckets share scale = min(1, multiplier * cushion / (account value * volatile share)), with
  *   cushion = value - floorBps of max(peak, value).
- * - stop (#553): the same rule as cppi for a live account, in steps and at the TWAP (`stopShareOf`); not known: 1.
+ * - stop (#553): the share of it the operator or the Lab keeps (`stopStep`), the rule of cppi in steps and at the TWAP.
  * - stagedExit: times (3 - thirds out) / 3, the thirds the engine reports in `guard.stages`.
  * - volatileExposureBps (#552): times that share of 10000, on top of the others; 0 leaves every pool bucket at 0.
  *   "Volatile" is what it is for the rules above: every bucket with a pool whose id is not `stables`.
@@ -72,7 +72,8 @@ export function weightTargets(obs: Observation, policy: PolicyVersion): PolicyVe
       cppiScale = base === 0n ? SCALE : Math.min(SCALE, Number((room * BigInt(SCALE)) / base))
     }
   }
-  if (policy.stop) cppiScale = Math.min(cppiScale, (stopShareOf(obs, policy, policy.stop) ?? 10_000) * (SCALE / 10_000))
+  // Not known: `decide` proposes nothing then (`stopUnread`), whatever these say.
+  if (policy.stop) cppiScale = Math.min(cppiScale, (stopShareOf(obs) ?? 10_000) * (SCALE / 10_000))
   let freed = 0
   const out = policy.buckets.map((b) => {
     if (b.id === 'stables' || !b.pools[0]) return { ...b }

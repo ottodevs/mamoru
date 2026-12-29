@@ -1,4 +1,4 @@
-// otto/mamoru#553 (spec 021 SP-07): when the engine asks for the high of the automatic stop, and what it decides without an
+// otto/mamoru#553 (spec 021 SP-07): when the engine asks where the automatic stop stands, and what it decides without an
 // answer. The engine is built from the prototype, like engine-decide-only.test.ts, and decides only.
 import { describe, expect, spyOn, test } from 'bun:test'
 import { canonicalJson, decide, type Observation } from '@mamoru/decide'
@@ -25,45 +25,47 @@ const seen = () =>
     ethPrice: { pool: 'pool:WETH/USDC/3000', sqrtPriceX96: sqrtRatioAtTick(-193_380), token0: 'WETH' }, gas: { maxFeePerGas: 2_000_000n, opGasUnits: 5_100_000n }, deposits: [], intents: { paused: false, exitRequested: false }, slot: null,
   }) as unknown as Observation
 
-async function review(policy: PolicyVersion, stop?: EngineConfig['stop']) {
+async function review(policy: PolicyVersion, stop?: EngineConfig['stop'], over: Partial<Observation> = {}) {
   const e = Object.assign(Object.create(Engine.prototype) as Engine, {
     cfg: { mode: 'live', policy, decideOnly: true, account: '0xaa', ...(stop ? { stop } : {}) }, journal: new MemoryJournal(), hooks: {}, backoff: [], released: [], shadowSig: '', depositsAfter: 0n, reranges: [], lastRerangeAt: null, pendingRetune: null,
-    outOfRange: new Map(), outOfRangeReviewedAt: null, outOfRangeSavedAt: null, minObservationBlock: 0n, reportBridgeFailures: () => {}, observationFloorNow: () => 0n, observe: async () => seen(),
+    outOfRange: new Map(), outOfRangeReviewedAt: null, outOfRangeSavedAt: null, minObservationBlock: 0n, reportBridgeFailures: () => {}, observationFloorNow: () => 0n, observe: async () => ({ ...seen(), ...over }),
   }) as unknown as { review(): Promise<ReviewResult> }
   const r = await e.review()
   if (r.kind !== 'decided') throw new Error(r.code)
   return { obs: r.observation, d: r.record.decision }
 }
 
-describe('the high in a review', () => {
-  test('without a stop on the policy it is never asked for, and the decision is byte for byte the one of an engine without the hook', async () => {
+describe('the stop in a review', () => {
+  test('without one on the policy it is never asked for, and the record is byte for byte the one of an engine without the hook', async () => {
     let asked = 0
     const plain = await review(OFF)
-    const hooked = await review(OFF, async () => (asked++, 1n))
+    const hooked = await review(OFF, async () => (asked++, { shareBps: 0 }))
     expect(asked).toBe(0)
     expect(canonicalJson(hooked)).toBe(canonicalJson(plain))
-    expect(hooked.obs.guard).toBeUndefined()
+    expect(hooked.obs.stop).toBeUndefined()
     expect(plain.d.proposal).not.toBeNull()
   })
 
-  test('it reaches the decision', async () => {
-    const at = await review(ON, async () => 1_000_000_000n)
-    expect(at.obs.guard).toEqual({ pools: {}, peakValue: 1_000_000_000n })
+  test('it reaches the decision, on the observation the hook was asked for', async () => {
+    let given: Observation | null = null
+    const at = await review(ON, async (o) => ((given = o), { shareBps: 6000 }))
+    expect(at.obs).toEqual({ ...given!, stop: { shareBps: 6000 } })
     expect(at.d.targets).toContainEqual({ bucket: 'stables', preference: 7000 })
-    const floor = await review(ON, async () => 2_000_000_000n)
-    expect(floor.d.targets).toContainEqual({ bucket: 'stables', preference: 10_000 })
+    expect((await review(ON, async () => ({ shareBps: 0, selling: true }))).d.targets).toContainEqual({ bucket: 'stables', preference: 10_000 })
   })
 
-  test('no answer, a throw or no hook at all: nothing is bought into what the stop cuts', async () => {
+  const down = async () => { throw new Error('rpc down') }
+  test.each([['no answer', async () => null], ['a throw', down], ['no hook at all', undefined]] as [string, EngineConfig['stop']][])('%s: nothing is proposed, also when the observation came with an older answer or a peak of the Lab', async (_name, hook) => {
     const spy = spyOn(console, 'error').mockImplementation(() => {})
     try {
-      for (const hook of [async () => null, async () => { throw new Error('rpc down') }, undefined]) {
-        const r = await review(ON, hook)
-        expect(r.obs.guard).toBeUndefined()
-        expect(r.d.proposal === null || (r.d.proposal as { pool?: string }).pool === 'pool:USDC/USDT/100').toBe(true)
+      for (const over of [{}, { stop: { shareBps: 6000 } }, { guard: { pools: {}, peakValue: 2_000_000_000n } }] as Partial<Observation>[]) {
+        const r = await review(ON, hook, over)
+        expect(r.obs.stop).toBeUndefined()
+        expect(r.obs.guard).toEqual(over.guard)
+        expect([r.d.proposal, r.d.reason]).toEqual([null, 'RISK_STOP_UNREAD'])
         expect(r.d).toEqual(decide(r.obs, ON))
       }
-      expect(spy).toHaveBeenCalledTimes(1)
+      expect(spy).toHaveBeenCalledTimes(hook === down ? 3 : 0)
     } finally {
       spy.mockRestore()
     }

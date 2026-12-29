@@ -104,6 +104,11 @@ export type Observation = {
    */
   hold?: { left: { window: bigint; total: bigint }; due?: bigint | null; coming?: bigint; reserve?: boolean; wait?: ReasonCode }
   /**
+   * otto/mamoru#553 (spec 021 SP-05): under a policy with `stop`, the part of the volatile weight in force (bps), and whether
+   * the pools are being sold down to it (`stopStep`). Absent there: not known, and only the way out may be proposed (`stopUnread`).
+   */
+  stop?: { shareBps: number; selling?: true }
+  /**
    * otto/mamoru#107 (spec 012 HRV-R7): MamoruActionPolicyV4's spending room on this chain (min of `budgetLeft`'s windows,
    * less a margin), raw savings units; 0 when the read failed. `vaultRoom`: what the vault buckets may still take under
    * the policy's vault ratio of C. Absent: not V4 (no read; the chain's own checks apply).
@@ -175,11 +180,7 @@ export type Observation = {
    */
   guard?: {
     pools: Partial<Record<RegistryName, PoolGuardObs>>
-    /**
-     * Lab (#101 CPPI): the highest account value seen, in raw savings units. Absent: the current value. Live, under a
-     * policy with `stop` (otto/mamoru#553): the account's high as the operator keeps it (`stopHighAt`). Absent there: not
-     * known, and the stop neither sells nor lets anything be bought.
-     */
+    /** Lab (#101 CPPI): the highest account value seen, in raw savings units. Absent: the current value. */
     peakValue?: bigint
     /** Lab (#101 round 3 depeg guard): the guard's state as the engine keeps it (`pegStep`). Absent: not tripped. */
     peg?: { tripped: boolean; deviationBps: number | null }

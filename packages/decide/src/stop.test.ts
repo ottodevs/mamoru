@@ -2,8 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { conservadorLiveV8, conservadorLiveV9, DEFAULT_ENGINE_SETTINGS, type EngineSettings, grantKey, type PolicyVersion, type Stop, v7EnginePolicy, withEngineSettings, withStrategy } from '@mamoru/policy'
 import { address, baseRegistry, entry } from '@mamoru/registry'
 import { sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
-import { bucketObs, canonicalJson, decide, positionValue, stopHighAt, stopShareAt, stopShareOf, type StopState, stopStep, stopValueOf, upTicksOf, weightTargets, type Observation, type PoolObs, type PositionObs, type Proposal, type VaultObs } from './index.ts'
-import { pausedBuckets } from './guard/pause.ts'
+import { bucketObs, canonicalJson, decide, positionValue, stopHeldAt, stopHighAt, stopLimitAt, type StopRead, type StopState, stopStep, stopValueOf, weightTargets, type Observation, type PoolObs, type PositionObs, type Proposal, type VaultObs } from './index.ts'
 import { amountsForLiquidity, inSavings } from './value.ts'
 
 // otto/mamoru#553 (spec 021): the automatic stop on conservador-live-v8 as the engine runs it (Stable 50 in vaults /
@@ -32,8 +31,8 @@ function vault(name: string, assets: bigint): VaultObs {
   return { name, shares, assets, maxWithdraw: assets, maxDeposit: 10n ** 30n, maxRedeem: shares } as VaultObs
 }
 const vaults = (stable: bigint) => [vault('vault:gtUSDCp', stable * USDC), vault('vault:waBasUSDC', 0n)]
-function position(p: PoolObs, tokenId: bigint, value: bigint, shift = 0): PositionObs {
-  const probe: PositionObs = { tokenId, pool: p.name, tickLower: p.tick - 600 + shift, tickUpper: p.tick + 600 + shift, liquidity: 10n ** 15n, collectable0: 0n, collectable1: 0n, principalOwed0: 0n, principalOwed1: 0n, managed: true }
+function position(p: PoolObs, tokenId: bigint, value: bigint, shift = 0, width = 600): PositionObs {
+  const probe: PositionObs = { tokenId, pool: p.name, tickLower: p.tick - width + shift, tickUpper: p.tick + width + shift, liquidity: 10n ** 15n, collectable0: 0n, collectable1: 0n, principalOwed0: 0n, principalOwed1: 0n, managed: true }
   return { ...probe, liquidity: (probe.liquidity * value) / positionValue(probe, p, 'USDC') }
 }
 function obs(over: Partial<Observation> = {}): Observation {
@@ -56,10 +55,17 @@ function obs(over: Partial<Observation> = {}): Observation {
     ...over,
   }
 }
-/** An account with `stable` in the vault and `each` in each pool, whose high is `high` (all in USDC, less the units a position loses to rounding). `high` null: not known. */
-const account = (stable: bigint, each: bigint, high: bigint | null, over: Partial<Observation> = {}) =>
-  obs({ positions: each > 0n ? [position(WETH, 1n, each * USDC), position(BTC, 2n, each * USDC)] : [], vaults: vaults(stable), ...(high === null ? {} : { guard: { pools: {}, peakValue: high * USDC - 1_000n } }), ...over })
+/** An account with `stable` in the vault and `each` in each pool (USDC, less the units a position loses to rounding). */
+const account = (stable: bigint, each: bigint, over: Partial<Observation> = {}, width?: number) =>
+  obs({ positions: each > 0n ? [position(WETH, 1n, each * USDC, 0, width), position(BTC, 2n, each * USDC, 0, width)] : [], vaults: vaults(stable), ...over })
 const weights = (o: Observation, p: PolicyVersion) => Object.fromEntries((weightTargets(o, p) ?? []).map((b) => [b.id, b.preference]))
+/** A high of `usdc`, made at 0, with the stop at `share`. */
+const high = (usdc: bigint, share = 6000): StopState => ({ high: usdc * USDC, since: 0, share })
+/** One review as the operator and the Lab make it: the read, the state after it, and the observation `decide` gets. */
+function review(o: Observation, prev: StopState | null, p: PolicyVersion = ON, flows: readonly bigint[] = [], now = 1): { o: Observation; state: StopState } {
+  const state = stopStep(prev, { ...stopValueOf(bucketObs(o, p), p)!, now, flows }, p, p.stop!)
+  return { state, o: { ...o, stop: { shareBps: state.share, ...(state.selling ? { selling: true as const } : {}) } } }
+}
 const allowed = new Set(V8.session.grants.map(grantKey))
 
 /** The account after `p` at the pool prices. */
@@ -86,215 +92,384 @@ function after(o: Observation, p: Proposal): Observation {
   throw new Error(`an account going to Stable must not ${p.kind}`)
 }
 /** Review after review until the engine has nothing left to do; each step is one the signed sessions allow. */
-function settle(o: Observation, p: PolicyVersion): Observation {
-  for (let i = 0; i < 20; i++) {
-    const d = decide(o, p)
-    if (!d.proposal) return o
+function settle(o: Observation, prev: StopState | null, p: PolicyVersion = ON): { o: Observation; state: StopState; ops: number } {
+  for (let ops = 0; ops < 20; ops++) {
+    const r = review(o, prev, p)
+    const d = decide(r.o, p)
+    if (!d.proposal) return { ...r, ops }
     expect(allowed.has((d.proposal as { grant: string }).grant)).toBe(true)
-    o = after(o, d.proposal)
+    o = after(r.o, d.proposal)
+    prev = r.state
   }
   throw new Error('never settles')
 }
+/** Both tokens worth `by` of what they were: 0.9 is a fall of 10 %. */
+function priced(o: Observation, by: number): Observation {
+  const d = Math.round(Math.log(by) / Math.log(1.0001))
+  return { ...o, pools: o.pools.map((p) => (p.name === WETH.name || p.name === BTC.name ? { ...p, ...((t) => ({ tick: t, twapTick: t, sqrtPriceX96: sqrtRatioAtTick(t) }))(p.tick + (p.name === WETH.name ? d : -d)) } : p)) }
+}
+const inPools = (o: Observation, id: bigint) => o.positions.filter((p) => p.tokenId === id).reduce((s, p) => s + Number(positionValue(p, o.pools.find((x) => x.name === p.pool)!, 'USDC')) / 1e6, 0)
+const valueOf = (o: Observation) => stopValueOf(o, ON)!
+/** What the pools hold over what the account has above its floor. */
+const multiplier = (o: Observation, h: bigint) => Number(valueOf(o).volatile) / (Number(valueOf(o).value) - Number(h) * 0.85)
 
 describe('off (every strategy today)', () => {
-  test('the same policy bytes, and byte for byte the same decision, whatever the high says', () => {
+  test('the same policy bytes, and byte for byte the same decision, whatever a stop would say', () => {
     expect(canonicalJson(OFF)).toBe(canonicalJson(withEngineSettings(V8, DEFAULT_ENGINE_SETTINGS)))
     expect(canonicalJson(OFF)).not.toContain('stop')
-    const cases = [account(500n, 250n, null), account(300n, 250n, null), account(1_000n, 0n, null), account(0n, 0n, null), account(500n, 250n, null, { balances: { USDC: 300n * USDC, USDT: 0n, cbBTC: 0n, WETH: 0n } }), obs({ positions: [position(WETH, 1n, 250n * USDC, 1_300), position(BTC, 2n, 250n * USDC)], vaults: vaults(500n) })]
+    const cases = [account(500n, 250n), account(300n, 250n), account(1_000n, 0n), account(0n, 0n), account(500n, 250n, { balances: { USDC: 300n * USDC, USDT: 0n, cbBTC: 0n, WETH: 0n } }), obs({ positions: [position(WETH, 1n, 250n * USDC, 1_300)], vaults: vaults(500n) })]
     for (const o of cases) {
       const plain = canonicalJson(decide(o, V8))
-      for (const p of [OFF, withEngineSettings(V8, settings(null)), withEngineSettings(ON, settings(undefined))]) expect(canonicalJson(decide(o, p))).toBe(plain)
+      for (const p of [OFF, withEngineSettings(V8, settings(null)), withEngineSettings(ON, settings(undefined))]) {
+        expect(canonicalJson(decide(o, p))).toBe(plain)
+        // A field left behind moves nothing.
+        expect(canonicalJson(decide({ ...o, stop: { shareBps: 0, selling: true } }, p))).toBe(canonicalJson(decide({ ...o, stop: { shareBps: 6000 } }, p)))
+        expect(decide({ ...o, stop: { shareBps: 0, selling: true } }, p).proposal).toEqual(decide(o, V8).proposal)
+      }
       expect(weightTargets(o, OFF)).toBeNull()
-      expect(pausedBuckets(o, OFF).size).toBe(0)
     }
   })
 
   test("the owner's `vault` decides the same with the setting on and off; `70 / 30` too", () => {
     const vaulted = (s: EngineSettings) => withStrategy(withEngineSettings(V8, s), { strategy: 'vault', policyId: null })
-    for (const o of [account(500n, 250n, null), account(500n, 250n, 2_000n), account(1_000n, 0n, 1_000n)]) expect(canonicalJson(decide(o, vaulted(settings(STOP))))).toBe(canonicalJson(decide(o, vaulted(settings(undefined)))))
+    for (const o of [account(500n, 250n), account(1_000n, 0n)]) expect(canonicalJson(decide(o, vaulted(settings(STOP))))).toBe(canonicalJson(decide(o, vaulted(settings(undefined)))))
     expect(canonicalJson(withEngineSettings(conservadorLiveV9, settings(STOP)))).toBe(canonicalJson(withEngineSettings(conservadorLiveV9, settings(undefined))))
   })
 })
 
-describe('the share in force (SP-05)', () => {
-  test('60 % of the volatile weight at the high, less with the fall, none at the floor, in steps of 5 points', () => {
-    const share = (value: bigint) => stopShareAt(value * USDC, 1_000n * USDC, V8, STOP)
-    expect([1_000n, 990n, 950n, 900n, 860n, 855n, 850n, 700n].map(share)).toEqual([6000, 5500, 4000, 2000, 0, 0, 0, 0])
+describe('the limit and the share in force (SP-05)', () => {
+  const H = 1_000n * USDC
+  const limit = (value: bigint) => stopLimitAt(value, H, V8, STOP)
+
+  test('60 % of the volatile weight at the high, less with the fall, none at the floor', () => {
+    expect([1_000n, 990n, 950n, 900n, 860n, 855n, 850n, 700n].map((v) => limit(v * USDC))).toEqual([6000, 5656, 4210, 2222, 465, 233, 0, 0])
     // Over the high the high is the value itself.
-    expect(share(1_200n)).toBe(6000)
-    for (let v = 840n; v < 1_010n; v++) expect(share(v) % 500).toBe(0)
+    expect(limit(1_200n * USDC)).toBe(6000)
+  })
+
+  test('one division, rounded down: a unit of value has the limit of its own high, not all of it', () => {
+    for (const v of [1n, 2n, 7n, 99n, 1_000_000n, 10n ** 15n]) expect(stopLimitAt(v, v, V8, STOP)).toBe(6000)
+    expect(stopLimitAt(H - 1n, H, V8, STOP)).toBe(5999)
+    expect(stopLimitAt(850n * USDC, H, V8, STOP)).toBe(0)
+    expect(stopLimitAt(850n * USDC + 1n, H, V8, STOP)).toBe(0)
   })
 
   test('a value of 0 or no volatile weight is not a floor that was hit', () => {
-    expect(stopShareAt(0n, 1_000n * USDC, V8, STOP)).toBe(10_000)
-    expect(weights(account(0n, 0n, 1_000n), ON)).toEqual({ stables: 5000, risk: 2500, 'btc-usdc': 2500, 'stables-lp': 0 })
-    expect(decide(account(0n, 0n, 1_000n), ON).proposal).toBeNull()
+    expect(stopLimitAt(0n, H, V8, STOP)).toBe(10_000)
+    const r = review(account(0n, 0n), null)
+    expect(r.state).toEqual({ high: 0n, since: 1, share: 10_000 })
+    expect(decide(r.o, ON).proposal).toBeNull()
+  })
+
+  const read = (value: bigint, volatile: bigint, over: Partial<StopRead> = {}): StopRead => ({ value: value * USDC, volatile: volatile * USDC, pools: {}, now: 5, flows: [], ...over })
+  const share = (s: StopState) => s.share
+
+  test('the share does not flip at an edge: down only once the limit is a twentieth under it, up only once it is that much over the next step', () => {
+    // At the high and a hair under it, again and again: one share.
+    let s = stopStep(null, read(1_000n, 300n), ON, STOP)
+    expect(share(s)).toBe(6000)
+    for (const v of [999n, 1_000n, 995n, 1_001n, 998n, 1_002n, 994n]) expect(share((s = stopStep(s, read(v, 300n), ON, STOP)))).toBe(6000)
+    // 5700 is the edge of 6000: 991.3.
+    expect([992n, 991n, 990n].map((v) => share(stopStep(high(1_000n), read(v, 0n), ON, STOP)))).toEqual([6000, 5500, 5500])
+    // From 3000 up: 3500 needs a limit of 3685.
+    expect([930n, 936n, 937n, 960n].map((v) => share(stopStep(high(1_000n, 3000), read(v, 0n), ON, STOP)))).toEqual([3000, 3000, 3500, 4000])
+    // A new high takes it to the step of a high.
+    expect(share(stopStep(high(1_000n, 3000), read(1_001n, 0n), ON, STOP))).toBe(6000)
+  })
+
+  test('the share of a price going up and down a step moves once', () => {
+    let s = high(1_000n)
+    const seen = [986n, 989n, 986n, 990n, 986n, 988n, 987n].map((v) => share((s = stopStep(s, read(v, 0n), ON, STOP))))
+    expect(new Set(seen)).toEqual(new Set([5500]))
   })
 
   test('the pools take that share and Stable the rest, never above the preferences', () => {
-    expect(weights(account(500n, 250n, 1_000n), ON)).toEqual({ stables: 7000, risk: 1500, 'btc-usdc': 1500, 'stables-lp': 0 })
-    expect(weights(account(500n, 200n, 1_000n), ON)).toEqual({ stables: 9000, risk: 500, 'btc-usdc': 500, 'stables-lp': 0 })
-    const loose = withEngineSettings(V8, settings({ floorBps: 5000, multiplier: 5, reentry: 'hand' }))
-    expect(weights(account(500n, 250n, 1_000n), loose)).toEqual({ stables: 5000, risk: 2500, 'btc-usdc': 2500, 'stables-lp': 0 })
+    const at = (shareBps: number, p = ON) => weights({ ...account(500n, 250n), stop: { shareBps } }, p)
+    expect(at(6000)).toEqual({ stables: 7000, risk: 1500, 'btc-usdc': 1500, 'stables-lp': 0 })
+    expect(at(2000)).toEqual({ stables: 9000, risk: 500, 'btc-usdc': 500, 'stables-lp': 0 })
+    expect(at(10_000)).toEqual({ stables: 5000, risk: 2500, 'btc-usdc': 2500, 'stables-lp': 0 })
   })
 
   test('with the exposure setting too, the two multiply: neither undoes the other', () => {
-    const both = withEngineSettings(V8, settings(STOP, { exposure: { volatileBps: 5000 } }))
-    expect(weights(account(500n, 250n, 1_000n), both)).toEqual({ stables: 8500, risk: 750, 'btc-usdc': 750, 'stables-lp': 0 })
-    expect(weights(account(500n, 250n, 1_000n), withEngineSettings(V8, settings(STOP, { exposure: { volatileBps: 0 } })))).toEqual({ stables: 10_000, risk: 0, 'btc-usdc': 0, 'stables-lp': 0 })
+    const o = { ...account(500n, 250n), stop: { shareBps: 6000 } }
+    expect(weights(o, withEngineSettings(V8, settings(STOP, { exposure: { volatileBps: 5000 } })))).toEqual({ stables: 8500, risk: 750, 'btc-usdc': 750, 'stables-lp': 0 })
+    expect(weights(o, withEngineSettings(V8, settings(STOP, { exposure: { volatileBps: 0 } })))).toEqual({ stables: 10_000, risk: 0, 'btc-usdc': 0, 'stables-lp': 0 })
   })
 
-  test('savings are not the policy\'s: they move neither the value nor the share', () => {
-    const plain = account(500n, 200n, 1_000n)
-    const saved = { ...account(900n, 200n, 1_000n), savings: { pending: 0n, shares: { 'vault:gtUSDCp': sharesOf(400n * USDC) } } } as Observation
-    expect(stopShareOf(bucketObs(saved, ON), ON, STOP)).toBe(stopShareOf(plain, ON, STOP))
-    expect(decide(saved, ON).targets).toEqual(decide(plain, ON).targets)
+  test('savings are not the policy\'s: they move neither the value nor what is held', () => {
+    const plain = account(500n, 200n)
+    const saved = { ...account(900n, 200n), savings: { pending: 0n, shares: { 'vault:gtUSDCp': sharesOf(400n * USDC) } } } as Observation
+    const [a, b] = [stopValueOf(bucketObs(saved, ON), ON)!, stopValueOf(plain, ON)!]
+    expect([Number(a.value - b.value) <= 1, a.volatile === b.volatile]).toEqual([true, true])
   })
 
-  test('the price of one block neither makes a high nor sells: the value is taken at the TWAP', () => {
-    const o = account(500n, 250n, 1_000n)
+  test('the price of one block neither makes a high nor sells: every number is taken at the TWAP', () => {
+    const o = account(500n, 250n)
     const spiked = { ...o, pools: o.pools.map((p) => (p.name === WETH.name ? { ...p, tick: p.tick - 3_000, sqrtPriceX96: sqrtRatioAtTick(p.tick - 3_000) } : p)) }
-    expect(stopValueOf(spiked, ON)).toBe(stopValueOf(o, ON)!)
-    expect(weights(spiked, ON)).toEqual(weights(o, ON))
+    expect(valueOf(spiked)).toEqual(valueOf(o))
+    const settled = settle(account(500n, 250n), high(1_000n))
+    expect(review({ ...settled.o, pools: spiked.pools }, settled.state).state).toEqual(settled.state)
+    // And while the block and the TWAP are apart the gate sends nothing: the stop waits, as every trade does.
+    expect(decide(review(spiked, high(1_000n)).o, ON).proposal).toBeNull()
+  })
+
+  test('the token idle in the account counts as held; the USDC/USDT kept until its owner opts in does not', () => {
+    expect(valueOf(account(700n, 0n, { balances: { USDC: 0n, USDT: 0n, cbBTC: 0n, WETH: 100n * 10n ** 15n } })).volatile > 0n).toBe(true)
+    const lp = { ...account(700n, 0n), positions: [position(POOLS[0]!, 9n, 300n * USDC)] }
+    expect(valueOf(lp)).toMatchObject({ volatile: 0n })
+    expect(review(lp, null).state).toMatchObject({ share: 6000 })
+    expect(review(lp, null).state.selling).toBeUndefined()
+  })
+})
+
+describe('it is a limit: what the pools hold after each read (SP-05)', () => {
+  test('turned on at the high it sells down to 70 / 15 / 15 and stays there', () => {
+    const done = settle(account(500n, 250n), null)
+    expect([inPools(done.o, 1n), inPools(done.o, 2n)].map(Math.round)).toEqual([150, 150])
+    expect(Number(done.o.vaults![0]!.assets) / 1e6).toBeCloseTo(700, 0)
+    expect(done.state.selling).toBeUndefined()
+  })
+
+  test.each([0.9, 0.8, 0.7, 0.55])('settled, then the pools fall to %p: both are sold to the target of the share, and hold no more than twice the cushion', (by) => {
+    const start = settle(account(500n, 250n, {}, 12_000), null)
+    const fallen = priced(start.o, by)
+    const done = settle(fallen, start.state)
+    const { value } = valueOf(done.o)
+    const target = (Number(value) / 1e6) * 0.25 * (done.state.share / 10_000)
+    for (const id of [1n, 2n]) expect(Math.abs(inPools(done.o, id) - target)).toBeLessThan(0.5)
+    expect(done.state.share).toBeLessThan(6000)
+    expect(multiplier(done.o, start.state.high)).toBeLessThanOrEqual(2.02)
+  })
+
+  test('a fall of 45 % in steps of 1 %: at no read is there more than 2.11 times the cushion once it acted, and the floor holds', () => {
+    let { o, state } = settle(account(500n, 250n, {}, 12_000), null)
+    const H = state.high
+    let ops = 0
+    for (let i = 0; i < 60; i++) {
+      const done = settle(priced(o, 0.99), state)
+      ;({ o, state } = done)
+      ops += done.ops
+      if (state.share > 0) expect(multiplier(o, H)).toBeLessThanOrEqual(2.12)
+      expect(Number(valueOf(o).value)).toBeGreaterThan(Number(H) * 0.85)
+    }
+    expect(state.share).toBeLessThanOrEqual(3000)
+    // It is not a trade at every read: a reduce, a sale and a deposit for each pool at each of the steps it went down.
+    expect(ops).toBeLessThan(75)
+  })
+
+  test('a rise with no new step sells nothing until the pools hold a twentieth over the limit, and then only down to it', () => {
+    const start = settle(account(500n, 250n, {}, 12_000), null)
+    const up = review(priced(start.o, 1.03), start.state)
+    expect(up.state).toMatchObject({ share: 6000 })
+    expect(up.state.selling).toBeUndefined()
+    const far = settle(priced(start.o, 1.4), start.state)
+    expect(far.ops).toBeGreaterThan(0)
+    expect(multiplier(far.o, far.state.high)).toBeLessThanOrEqual(2.02)
+  })
+
+  test('the second pool is sold although the first is over its target by dust', () => {
+    const o = { ...account(700n, 150n), positions: [position(WETH, 1n, 150n * USDC + 2_000n), position(BTC, 2n, 180n * USDC)], stop: { shareBps: 6000, selling: true as const } }
+    expect(decide(o, ON).proposal).toMatchObject({ kind: 'reduce', pool: BTC.name, tokenId: 2n })
+  })
+
+  test('what it sells goes before a re-range and a harvest, which would only move it first', () => {
+    const o = account(500n, 0n, { positions: [position(WETH, 1n, 250n * USDC, 1_300), { ...position(BTC, 2n, 250n * USDC), collectable0: 5n * USDC }] })
+    expect(decide({ ...o, stop: { shareBps: 10_000 } }, ON).proposal).toMatchObject({ kind: 'rerange' })
+    expect(decide(review(o, null).o, ON).proposal).toMatchObject({ kind: 'reduce', tokenId: 1n })
+  })
+
+  test('a sale that waits for its pool never lets the other one be bought meanwhile', () => {
+    // WETH idle in a pool too thin to take it, cbBTC under its own part.
+    const o = { ...account(700n, 0n, { balances: { USDC: 60n * USDC, USDT: 0n, cbBTC: 0n, WETH: 100n * 10n ** 15n } }), pools: [POOLS[0]!, BTC, { ...WETH, liquidity: 1n, twapLiquidity: 1n }] }
+    expect(decide({ ...o, stop: { shareBps: 4000 } }, ON).proposal).toMatchObject({ kind: 'enter_swap', pool: BTC.name, tokenIn: 'USDC' })
+    expect(decide({ ...o, stop: { shareBps: 4000, selling: true } }, ON).proposal).toBeNull()
+    // New USDC still goes to Stable.
+    const paid = { ...o, balances: { ...o.balances, USDC: 600n * USDC } }
+    expect(decide({ ...paid, stop: { shareBps: 0, selling: true } }, ON).proposal).toMatchObject({ kind: 'vault_deposit', bucket: 'stables' })
+  })
+
+  test('what a re-range left idle goes back into its range while the stop sells: neither side waits for the other', () => {
+    // cbBTC at its part, WETH in the middle of its re-range.
+    const o = { ...account(700n, 0n, { balances: { USDC: 60n * USDC, USDT: 0n, cbBTC: 0n, WETH: 15n * 10n ** 15n } }), positions: [position(BTC, 2n, 91n * USDC)], stop: { shareBps: 4000, selling: true as const } }
+    expect(decide(o, ON).proposal).toMatchObject({ kind: 'enter_mint', pool: WETH.name })
+  })
+
+  test('the freeze of a fast fall holds entries, never what the stop sells', () => {
+    const guarded = withEngineSettings(V8, settings(STOP, { guard: { ...DEFAULT_ENGINE_SETTINGS.guard, enabled: true } }))
+    const crash = { twap24hAgoTick: WETH.twapTick! + 2_000, realizedVol24hBps: 30_000 }
+    const o: Observation = { ...account(700n, 100n, { balances: { USDC: 0n, USDT: 0n, cbBTC: 0n, WETH: 50n * 10n ** 15n } }), guard: { pools: { [WETH.name]: crash } } as never }
+    expect(decide({ ...o, stop: { shareBps: 6000 } }, guarded).guards).toEqual(expect.arrayContaining([expect.objectContaining({ bucket: 'risk', code: 'DECIDE_ENTRY_PAUSED_FALL' })]))
+    expect(decide({ ...o, stop: { shareBps: 4000 } }, guarded).proposal?.kind).not.toBe('enter_swap')
+    expect(decide({ ...o, stop: { shareBps: 4000, selling: true } }, guarded).proposal).toMatchObject({ kind: 'enter_swap', tokenIn: 'WETH', tokenOut: 'USDC' })
   })
 })
 
 describe('going to Stable', () => {
-  test('turned on at the high it sells down to 70 / 15 / 15 and stays there', () => {
-    const done = settle(account(500n, 250n, 1_000n), ON)
-    expect(done.positions.map((p) => p.tokenId)).toEqual([1n, 2n])
-    for (const p of done.positions) expect(Number(positionValue(p, p.pool === WETH.name ? WETH : BTC, 'USDC'))).toBeCloseTo(150e6, -6)
-    expect(Number(done.vaults![0]!.assets) / 1e6).toBeCloseTo(700, 0)
-  })
-
   test('at the floor every position is taken out whole, whatever its size, and all of it ends in the vault', () => {
     for (const each of [175n, 20n]) {
-      const o = account(850n - 2n * each, each, 1_000n)
-      const done = settle(o, ON)
-      expect(done.positions).toEqual([])
-      expect(done.balances).toMatchObject({ cbBTC: 0n, WETH: 0n })
-      expect(Number(done.vaults![0]!.assets) / 1e6).toBeCloseTo(850, 0)
-      expect(decide(done, ON).proposal).toBeNull()
+      const done = settle(account(850n - 2n * each, each), high(1_000n))
+      expect(done.state.share).toBe(0)
+      expect(done.o.positions).toEqual([])
+      expect(done.o.balances).toMatchObject({ cbBTC: 0n, WETH: 0n })
+      expect(Number(done.o.vaults![0]!.assets) / 1e6).toBeCloseTo(850, 0)
     }
   })
 
   test('at the floor an out-of-range position is closed, not re-ranged', () => {
-    const o = account(350n, 0n, 1_000n, { positions: [position(WETH, 1n, 250n * USDC, 1_300), position(BTC, 2n, 250n * USDC)] })
+    const o = account(350n, 0n, { positions: [position(WETH, 1n, 250n * USDC, 1_300), position(BTC, 2n, 250n * USDC)] })
     expect(decide(o, OFF).proposal).toMatchObject({ kind: 'rerange' })
-    expect(decide(o, ON).proposal).toMatchObject({ kind: 'reduce', liquidity: o.positions[0]!.liquidity })
+    expect(decide(review(o, high(1_000n)).o, ON).proposal).toMatchObject({ kind: 'reduce', liquidity: o.positions[0]!.liquidity })
   })
 
   test('the token is sold in the slices its pool takes, never the whole of it into a thin pool', () => {
     const weth = 2_500_000_000_000_000_000n
-    const thin = obs({ balances: { USDC: 0n, USDT: 0n, cbBTC: 0n, WETH: weth }, pools: [POOLS[0]!, BTC, { ...WETH, liquidity: 10n ** 17n, twapLiquidity: 10n ** 17n }], vaults: vaults(1_000n), guard: { pools: {}, peakValue: 100_000n * USDC } })
-    const p = decide(thin, ON).proposal as { kind: string; tokenIn: string; amountIn: bigint }
+    const thin = obs({ balances: { USDC: 0n, USDT: 0n, cbBTC: 0n, WETH: weth }, pools: [POOLS[0]!, BTC, { ...WETH, liquidity: 10n ** 17n, twapLiquidity: 10n ** 17n }], vaults: vaults(1_000n) })
+    const p = decide(review(thin, high(100_000n)).o, ON).proposal as { kind: string; tokenIn: string; amountIn: bigint }
     expect(p).toMatchObject({ kind: 'enter_swap', tokenIn: 'WETH', tokenOut: 'USDC' })
     expect(p.amountIn > 0n && p.amountIn < weth).toBe(true)
   })
 
-  test('a deposit at the floor goes to Stable: the pools stay shut', () => {
-    const o = account(850n, 0n, 1_000n, { balances: { USDC: 100n * USDC, USDT: 0n, cbBTC: 0n, WETH: 0n } })
-    // The high as the operator moves it: 1,000 x 950 / 850.
-    const moved = { ...o, guard: { pools: {}, peakValue: (1_000n * USDC * 950n) / 850n } }
-    expect(decide(moved, ON).proposal).toMatchObject({ kind: 'vault_deposit', bucket: 'stables', assets: 100n * USDC })
+  test('a deposit into an account at its floor goes to Stable and waits there', () => {
+    const o = account(850n, 0n, { balances: { USDC: 100n * USDC, USDT: 0n, cbBTC: 0n, WETH: 0n } })
+    const r = review(o, high(1_000n, 0), ON, [100n * USDC])
+    expect(r.state.share).toBe(0)
+    expect(decide(r.o, ON).proposal).toMatchObject({ kind: 'vault_deposit', bucket: 'stables', assets: 100n * USDC })
   })
 
   test('turned off while in Stable it goes back to the pools by the ordinary steps', () => {
-    const parked = account(850n, 0n, 1_000n)
-    expect(decide(parked, ON).proposal).toBeNull()
+    const parked = account(850n, 0n)
+    expect(decide(review(parked, high(1_000n, 0)).o, ON).proposal).toBeNull()
     expect(decide(parked, OFF).proposal).toMatchObject({ kind: 'vault_redeem', bucket: 'stables', assets: 425n * USDC })
     // And so it does when its high starts again: 60 % of the weight.
-    expect(decide(account(850n, 0n, 850n), ON).proposal).toMatchObject({ kind: 'vault_redeem', bucket: 'stables', assets: 255n * USDC })
+    expect(decide(review(parked, null).o, ON).proposal).toMatchObject({ kind: 'vault_redeem', bucket: 'stables', assets: 255n * USDC })
   })
 
   test('between two reviews in the same step the premise is the same: a price that moves a little asks for nothing new', () => {
-    const at = (high: bigint) => decide({ ...account(700n, 150n, null), guard: { pools: {}, peakValue: high } }, ON)
-    expect(at(1_000n * USDC + 500_000n).premiseHash).toBe(at(1_000n * USDC + 900_000n).premiseHash)
+    const at = (h: bigint) => decide(review(account(700n, 150n), { high: h, since: 0, share: 6000 }).o, ON)
+    expect(at(1_000n * USDC + 500_000n).premiseHash).toBe(at(1_000n * USDC + 4_900_000n).premiseHash)
   })
 })
 
-describe('its high or the value not known (SP-07)', () => {
-  const unreadVault = (o: Observation): Observation => ({ ...o, vaults: o.vaults!.slice(1), vaultsUnread: ['vault:gtUSDCp'] })
-  const noTwap = (o: Observation): Observation => ({ ...o, pools: o.pools.map((p) => (p.name === WETH.name ? { ...p, twapTick: null } : p)) })
-
-  test('nothing is sold because of it, and nothing is bought into what it cuts', () => {
-    const full = account(500n, 250n, null)
-    expect(weights(full, ON)).toEqual({ stables: 5000, risk: 2500, 'btc-usdc': 2500, 'stables-lp': 0 })
-    expect(decide(full, ON).proposal).toBeNull()
-    expect([...pausedBuckets(full, ON)].sort()).toEqual(['btc-usdc', 'risk', 'stables-lp'])
-    // Parked in Stable by the stop before the read failed: it stays there.
-    expect(decide(account(850n, 0n, null), ON).proposal).toBeNull()
-    // Out of range: not closed, because it could not be opened again.
-    expect(decide(account(500n, 0n, null, { positions: [position(WETH, 1n, 250n * USDC, 1_300), position(BTC, 2n, 250n * USDC)] }), ON).proposal).toBeNull()
+describe('where it stands is not known (SP-07): only the way out is proposed', () => {
+  const weth = (n: bigint) => ({ USDC: 0n, USDT: 0n, cbBTC: 0n, WETH: n })
+  const frozen = { guard: { pools: { [WETH.name]: { twap24hAgoTick: WETH.twapTick! + 2_000, realizedVol24hBps: 30_000 } } } as never }
+  const guarded = withEngineSettings(V8, settings(STOP, { guard: { ...DEFAULT_ENGINE_SETTINGS.guard, enabled: true } }))
+  const lowered = withEngineSettings(V8, settings(STOP, { exposure: { volatileBps: 2000 } }))
+  // Each one with what the engine does for it when the stop is known, so none passes for having nothing to do.
+  const cases: [name: string, o: Observation, p: PolicyVersion, without: object][] = [
+    ['balanced, with new USDC to place', account(500n, 250n, { balances: { USDC: 300n * USDC, USDT: 0n, cbBTC: 0n, WETH: 0n } }), ON, { kind: 'enter_swap' }],
+    ['the pools far over their weight', account(200n, 400n), ON, { kind: 'reduce', tokenId: 1n }],
+    ['the token idle in the account', account(500n, 250n, { balances: weth(100n * 10n ** 15n) }), ON, { kind: 'enter_swap', tokenIn: 'WETH', tokenOut: 'USDC' }],
+    ['fees to harvest', { ...account(500n, 250n), positions: [{ ...position(WETH, 1n, 250n * USDC), collectable1: 5n * USDC }, position(BTC, 2n, 250n * USDC)] }, ON, { kind: 'harvest' }],
+    ['a position out of range', account(500n, 0n, { positions: [position(WETH, 1n, 250n * USDC, 1_300), position(BTC, 2n, 250n * USDC)] }), ON, { kind: 'rerange' }],
+    ['parked in Stable', account(850n, 0n), ON, { kind: 'vault_redeem' }],
+    ['an exposure setting that asks to sell', account(500n, 250n), lowered, { kind: 'reduce' }],
+    ['a freeze already in force, and the token idle', { ...account(200n, 400n), ...frozen }, guarded, { kind: 'reduce' }],
+  ]
+  test.each(cases)('%s', (_name, o, p, without) => {
+    expect(decide({ ...o, stop: { shareBps: 10_000 } }, p).proposal).toMatchObject(without)
+    for (const unknown of [o, { ...o, stop: { shareBps: Number.NaN } }, { ...o, stop: { shareBps: -1 } }, { ...o, stop: { shareBps: 10_001 } }, { ...o, guard: { pools: {}, ...o.guard, peakValue: 2_000n * USDC } }]) {
+      const d = decide(unknown as Observation, p)
+      expect(d.proposal).toBeNull()
+      expect(d.reason).toBe('RISK_STOP_UNREAD')
+    }
   })
 
-  test('a vault or a TWAP that was not read is not a fall', () => {
-    for (const broken of [unreadVault, noTwap]) {
-      const o = broken(account(500n, 250n, 1_000n))
-      expect(stopValueOf(o, ON)).toBeNull()
-      expect(stopShareOf(o, ON, STOP)).toBeNull()
-      expect(['reduce', 'enter_swap', 'rerange']).not.toContain(decide(o, ON).proposal?.kind as string)
-    }
+  test('an open release and a chain exit go on; a pause and a slot say so first', () => {
+    const o = account(200n, 400n, { balances: { USDC: 50n * USDC, USDT: 0n, cbBTC: 0n, WETH: 0n } })
+    expect(decide(o, { ...ON, chainExit: true }).proposal).toMatchObject({ kind: 'reduce', tokenId: 1n, liquidity: o.positions[0]!.liquidity })
+    expect(decide({ ...o, release: { amount: 1_000n * USDC, chainId: 8453 } }, ON).reason).not.toBe('RISK_STOP_UNREAD')
+    expect(decide({ ...o, intents: { paused: true, exitRequested: false } }, ON).reason).toBe('DECIDE_PAUSED')
+  })
+
+  test('a vault or a TWAP that was not read leaves no value; the TWAP of a pool nobody uses does not matter', () => {
+    const o = account(500n, 250n)
+    expect(stopValueOf({ ...o, vaults: o.vaults!.slice(1), vaultsUnread: ['vault:gtUSDCp'] }, ON)).toBeNull()
+    const noTwap = (x: Observation, name: string): Observation => ({ ...x, pools: x.pools.map((p) => (p.name === name ? { ...p, twapTick: null } : p)) })
+    expect(stopValueOf(noTwap(o, WETH.name), ON)).toBeNull()
+    expect(stopValueOf(noTwap(o, POOLS[0]!.name), ON)!.value).toBe(valueOf(o).value)
+    expect(stopValueOf(noTwap({ ...o, positions: [...o.positions, position(POOLS[0]!, 9n, 100n * USDC)] }, POOLS[0]!.name), ON)).toBeNull()
   })
 })
 
 describe('the high (SP-06)', () => {
-  const S = STOP
-  const at = (now: number, value: bigint, flow = 0n, ups: Record<string, number> = {}) => ({ now, value: value * USDC, flow: flow * USDC, ups })
-  const high = (h: bigint, since = 0): StopState => ({ high: h * USDC, since })
+  const at = (now: number, value: bigint, flows: bigint[] = []): StopRead => ({ now, value: value * USDC, volatile: 0n, pools: {}, flows: flows.map((f) => f * USDC) })
+  const step = (s: StopState | null, r: StopRead) => stopStep(s, r, ON, STOP)
 
   test('starts at the value, follows it up, stays when it falls', () => {
-    const a = stopStep(null, at(10, 900n), S)
-    expect(a).toEqual(high(900n, 10))
-    expect(stopStep(a, at(20, 1_000n), S)).toEqual(high(1_000n, 20))
-    expect(stopStep(high(1_000n, 20), at(30, 900n), S)).toEqual(high(1_000n, 20))
+    const a = step(null, at(10, 900n))
+    expect(a).toEqual({ high: 900n * USDC, since: 10, share: 6000 })
+    expect(step(a, at(20, 1_000n))).toMatchObject({ high: 1_000n * USDC, since: 20 })
+    expect(step(high(1_000n), at(30, 900n))).toMatchObject({ high: 1_000n * USDC, since: 0 })
   })
 
-  test('a deposit and a withdrawal move it in proportion: the share is the one before them, also at the floor', () => {
-    const share = (s: StopState, value: bigint) => stopShareAt(value * USDC, s.high, V8, S)
-    for (const [before, was] of [[950n, 4000], [850n, 0], [600n, 0]] as const) {
-      expect(share(high(1_000n), before)).toBe(was)
-      for (const flow of [500n, 10_000n, -before / 2n, -(before - 1n)]) {
-        const s = stopStep(high(1_000n), at(5, before + flow, flow), S)
+  test('money in or out moves it in proportion: the share is the one before, also at the floor and after a loss of any size', () => {
+    for (const before of [950n, 850n, 600n, 300n, 40n]) {
+      const same = step(high(1_000n, 0), at(5, before)).share
+      for (const flows of [[500n], [10_000n], [-before / 2n], [-(before - 1n)], [300n, -200n], [-20n, 700n, -100n]]) {
+        const s = step(high(1_000n, 0), at(5, before + flows.reduce((a, b) => a + b, 0n), flows))
         expect(s.since).toBe(0)
-        expect(share(s, before + flow)).toBe(was)
+        expect(s.share).toBe(same)
       }
     }
-    // Neither is a new high nor a fall.
-    expect(stopStep(high(1_000n), at(5, 1_400n, 500n), S).high).toBe((1_000n * USDC * 1_400n) / 900n)
+    expect(step(high(1_000n), at(5, 1_400n, [500n])).high).toBe(1_555_555_556n)
   })
 
-  test('nothing left, or nothing before a deposit: it starts again from the value', () => {
-    expect(stopStep(high(1_000n), at(5, 0n, -900n), S)).toEqual(high(0n, 5))
-    expect(stopStep(high(0n), at(6, 300n, 300n), S)).toEqual(high(300n, 6))
-    expect(stopStep(high(1_000n), at(7, 300n, 300n), S)).toEqual(high(300n, 7))
-    // More came in than there is: books that do not add up are not a fall.
-    expect(stopStep(high(1_000n), at(8, 300n, 500n), S)).toEqual(high(300n, 8))
+  test('in their order: taking all of it out and putting it back is another account, the other way round is the same one', () => {
+    expect(step(high(1_000n, 0), at(5, 850n, [-850n, 850n]))).toMatchObject({ high: 850n * USDC, since: 5, share: 6000 })
+    expect(step(high(1_000n, 0), at(5, 850n, [850n, -850n]))).toMatchObject({ high: 1_000n * USDC, since: 0, share: 0 })
+    // Emptied, then twice.
+    expect(step(high(1_000n, 0), at(5, 400n, [-850n, 100n, 300n]))).toMatchObject({ high: 400n * USDC, since: 5 })
+  })
+
+  test('dust left behind says nothing of the next deposit', () => {
+    const dust = { ...at(5, 0n), value: 4_800n }
+    const left = stopStep({ high: 6_000n, since: 0, share: 6000 }, dust, ON, STOP)
+    const next = stopStep(left, { ...at(6, 0n), value: 4_800n + 1_000n * USDC, flows: [1_000n * USDC] }, ON, STOP)
+    expect(next).toMatchObject({ high: 1_000n * USDC + 4_800n, since: 6, share: 6000 })
+    // Nothing left, and nothing before a deposit, too.
+    expect(step(high(1_000n), at(5, 0n, [-900n]))).toEqual({ high: 0n, since: 5, share: 10_000 })
+    expect(step({ high: 0n, since: 5, share: 10_000 }, at(6, 300n, [300n]))).toMatchObject({ high: 300n * USDC, since: 6 })
+  })
+
+  test('ten thousand small transfers do not move the share: each one rounds against the pools by a unit', () => {
+    let s: StopState = high(1_000n, 1000)
+    let value = 880n * USDC
+    const before = stopLimitAt(value, s.high, V8, STOP)
+    for (let i = 0; i < 10_000; i++) s = stopStep(s, { now: 1, value: (value += 10_000n), volatile: 0n, pools: {}, flows: [10_000n] }, ON, STOP)
+    expect(Math.abs(stopLimitAt(value, s.high, V8, STOP) - before)).toBeLessThanOrEqual(1)
   })
 })
 
 describe('the way back in (SP-08)', () => {
-  const read = (day: number, value: bigint, ups: Record<string, number> = {}) => ({ now: day * DAY, value: value * USDC, flow: 0n, ups })
+  const read = (day: number, value: bigint, ups: [number, number] = [0, 0]): StopRead => ({ now: day * DAY, value: value * USDC, volatile: 0n, flows: [], pools: { [WETH.name]: { held: 0n, up: ups[0] }, [BTC.name]: { held: 0n, up: ups[1] } } })
 
   test('`hand`: never by itself; once for each time somebody asks', () => {
-    const s: StopState = { high: 1_000n * USDC, since: 0 }
-    expect(stopStep(s, read(400, 850n), STOP)).toEqual(s)
+    const s = high(1_000n, 0)
+    expect(stopStep(s, read(400, 850n), ON, STOP)).toEqual(s)
     const armed: Stop = { ...STOP, rearmAt: 10 * DAY }
-    expect(stopStep(s, read(9, 850n), armed)).toEqual(s)
-    const again = stopStep(s, read(10, 850n), armed)
-    expect(again).toEqual({ high: 850n * USDC, since: 10 * DAY })
-    expect(stopStep(again, read(11, 700n), armed)).toEqual(again)
+    expect(stopStep(s, read(9, 850n), ON, armed)).toEqual(s)
+    const again = stopStep(s, read(10, 850n), ON, armed)
+    expect(again).toEqual({ high: 850n * USDC, since: 10 * DAY, share: 6000 })
+    expect(stopStep(again, read(11, 700n), ON, armed)).toEqual({ ...again, share: 0 })
+  })
+
+  test('`hand`: what the vault earns does not let an account that went out whole back in; with the other rules it does', () => {
+    expect(stopStep(high(1_000n, 0), read(90, 880n), ON, STOP).share).toBe(0)
+    expect(stopStep(high(1_000n, 0), read(0, 880n), ON, { ...STOP, reentry: { decayDays: 30 } }).share).toBe(1000)
+    // One that did not go out whole follows its value.
+    expect(stopStep(high(1_000n, 500), read(90, 900n), ON, STOP).share).toBe(2000)
   })
 
   test('`decayDays`: down in a straight line to the value, the same whenever it is read, and made again at the end', () => {
     const rule: Stop = { ...STOP, reentry: { decayDays: 30 } }
-    const s: StopState = { high: 1_000n * USDC, since: 0 }
+    const s = high(1_000n, 0)
     expect([0, 10, 15, 30].map((d) => stopHighAt(s, d * DAY, 700n * USDC, rule) / USDC)).toEqual([1_000n, 900n, 850n, 700n])
-    // Stepping every day changes nothing until the last one.
     let x = s
-    for (let d = 1; d < 30; d++) x = stopStep(x, read(d, 700n), rule)
-    expect(x).toEqual(s)
-    expect(stopStep(x, read(30, 700n), rule)).toEqual({ high: 700n * USDC, since: 30 * DAY })
+    for (let d = 1; d < 30; d++) x = stopStep(x, read(d, 700n), ON, rule)
+    expect(x).toMatchObject({ high: 1_000n * USDC, since: 0 })
+    expect(x.share).toBeGreaterThan(4000)
+    expect(stopStep(x, read(30, 700n), ON, rule)).toEqual({ high: 700n * USDC, since: 30 * DAY, share: 6000 })
     expect(stopHighAt(s, -5, 700n * USDC, rule)).toBe(s.high)
     // Any other rule reads the high as it is.
     expect(stopHighAt(s, 400 * DAY, 700n * USDC, STOP)).toBe(s.high)
@@ -302,7 +477,7 @@ describe('the way back in (SP-08)', () => {
 
   test('`ema`: only after a pool was under its average, and only once every pool is back over it', () => {
     const rule: Stop = { ...STOP, reentry: 'ema' }
-    const run = (path: [value: bigint, a: number, b: number][]) => path.reduce<StopState | null>((s, [v, a, b], i) => stopStep(s, read(i, v, { a, b }), rule), null)!
+    const run = (path: [value: bigint, a: number, b: number][]) => path.reduce<StopState | null>((s, [v, a, b], i) => stopStep(s, read(i, v, [a, b]), ON, rule), null)!
     const fall: [bigint, number, number][] = [[1_000n, 0, 0], [1_000n, 0, 0], [900n, -1_000, -1_000], [850n, -2_000, -2_000]]
     expect(run(fall)).toMatchObject({ high: 1_000n * USDC, under: true })
     // One pool back over its average is not enough.
@@ -313,11 +488,13 @@ describe('the way back in (SP-08)', () => {
     // A small dip that never took a pool under its average re-arms nothing.
     expect(run([[1_000n, 0, 0], [990n, 0, 0], [980n, 10, 10], [970n, 20, 20]])).toMatchObject({ high: 1_000n * USDC })
     // Less than a day of prices is no average.
-    const young = [0, 1, 2].reduce<StopState | null>((s, h) => stopStep(s, { now: h * 3600, value: (1_000n - BigInt(h) * 50n) * USDC, flow: 0n, ups: { a: h === 1 ? -500 : 500 } }, rule), null)!
+    const young = [0, 1, 2].reduce<StopState | null>((s, h) => stopStep(s, { ...read(0, 1_000n - BigInt(h) * 50n, h === 1 ? [-500, -500] : [500, 500]), now: h * 3600 }, ON, rule), null)!
     expect(young).toMatchObject({ high: 1_000n * USDC })
   })
 
-  test('the averages read each pool as the price of its volatile token, whichever side it is on', () => {
-    expect(upTicksOf(obs(), V8)).toEqual({ [WETH.name]: WETH.twapTick!, [BTC.name]: -BTC.twapTick! })
+  test('each pool is read as the price of its volatile token, whichever side it is on', () => {
+    const { pools } = stopValueOf(account(500n, 250n), V8)!
+    expect([pools[WETH.name]!.up, pools[BTC.name]!.up]).toEqual([WETH.twapTick!, -BTC.twapTick!])
+    expect(stopHeldAt(valueOf(account(500n, 250n)), V8)).toBe(10_000)
   })
 })

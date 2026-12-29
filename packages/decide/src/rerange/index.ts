@@ -248,7 +248,7 @@ export function bucketValues(obs: Observation, policy: PolicyVersion, policyPool
  * Safe. The freed savings flow to the under-weight buckets through the
  * normal entries. Below the op cost times the harvest factor it holds.
  */
-export function reduceOf(obs: Observation, policy: PolicyVersion, policyPools: ReadonlySet<string>, lab?: { skip?: ReadonlySet<string>; driftBps?: Partial<Record<string, number>>; emptied?: ReadonlySet<string> }): { code: ReasonCode | null; proposal: ReduceProposal | VaultRedeemProposal | null } {
+export function reduceOf(obs: Observation, policy: PolicyVersion, policyPools: ReadonlySet<string>, lab?: { skip?: ReadonlySet<string>; driftBps?: Partial<Record<string, number>>; emptied?: ReadonlySet<string>; toTarget?: true }): { code: ReasonCode | null; proposal: ReduceProposal | VaultRedeemProposal | null } {
   if (!hasManageAny(policy)) return { code: null, proposal: null }
   // otto/mamoru#352: a vault of the policy that could not be read leaves the bucket weights unknown: nothing is reduced
   // on them. An unread vault no bucket names is outside the weights (it holds only cap room, capRoomOf).
@@ -278,7 +278,9 @@ export function reduceOf(obs: Observation, policy: PolicyVersion, policyPools: R
     }
     // Lab (#101 round 3): a depegged pool is left alone; a bucket under a staged exit is reduced at its own band.
     if (b.pool && lab?.skip?.has(b.pool)) continue
-    const drift = BigInt(lab?.driftBps?.[b.bucket] ?? DRIFT_BPS)
+    // otto/mamoru#553: the automatic stop is selling (`lab.toTarget`): down to the target, with no band.
+    const sold = lab?.toTarget === true && b.bucket !== 'stables'
+    const drift = sold ? 0n : BigInt(lab?.driftBps?.[b.bucket] ?? DRIFT_BPS)
     // otto/mamoru#210: a bucket being left by opt-in (`exitOptIn`, preference 0: v7's USDC/USDT) is held until the account
     // opts in (`obs.exitOptIn`), then emptied whatever its size: under the drift band its last few percent would stay in
     // a pool no policy enters any more. Any other bucket at 0 (v6's USDC/cbBTC) is reduced as before, at the drift band.
@@ -298,7 +300,8 @@ export function reduceOf(obs: Observation, policy: PolicyVersion, policyPools: R
     const excess = b.value - b.target
     if (excess * 10_000n <= opCostInSavings(obs, policy.savingsAsset) * BigInt(policy.harvest.costFactorBps)) {
       // Dust left in a pool being left is not worth its op, and must not hold the other buckets back (review of #153).
-      if (leaving) continue
+      // Nor what a bucket the stop sold is over its target by: the next one is still to sell.
+      if (leaving || sold) continue
       return { code: 'DECIDE_HARVEST_BELOW_COST', proposal: null }
     }
     const pv = positionValue(p, pool, policy.savingsAsset)

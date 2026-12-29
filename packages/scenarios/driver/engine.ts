@@ -580,11 +580,11 @@ export type EngineConfig = {
    */
   hold?: (obs: Observation) => Promise<Observation['hold'] | undefined>
   /**
-   * otto/mamoru#553 (spec 021): the high the account's automatic stop measures from, for this very observation (its savings
-   * books included). Asked only under a policy with `stop`. Null, a throw or no hook: not known, so the stop sells nothing
-   * and nothing is bought into what it cuts (`stopUnread`).
+   * otto/mamoru#553 (spec 021): where the account's automatic stop stands (`Observation.stop`), for this very observation (its
+   * savings books included). Asked only under a policy with `stop`. Null, a throw or no hook: not known, and `decide` proposes
+   * only the way out (`stopUnread`).
    */
-  stop?: (obs: Observation) => Promise<bigint | null>
+  stop?: (obs: Observation) => Promise<NonNullable<Observation['stop']> | null>
 
   /**
    * otto/mamoru#215: the account's value on other chains for the policy's `remoteBuckets` (its sleeve there valued at the
@@ -1257,12 +1257,15 @@ export class Engine {
         obs = { ...obs, hold: { left: { window: 0n, total: 0n }, due: null } }
       }
     }
-    if (this.cfg.policy.stop && this.cfg.stop) {
+    if (this.cfg.policy.stop) {
+      // Whatever the observation came with is not this review's.
+      const { stop: _stale, ...rest } = obs
+      obs = rest
       try {
-        const peakValue = await this.cfg.stop(obs)
-        if (peakValue !== null) obs = { ...obs, guard: { pools: {}, ...obs.guard, peakValue } }
+        const stop = (await this.cfg.stop?.(obs)) ?? null
+        if (stop) obs = { ...obs, stop }
       } catch (e) {
-        console.error(`[engine] ${this.cfg.account}: the high of the automatic stop not read, it neither sells nor buys this review: ${thrownSummary(e)}`)
+        console.error(`[engine] ${this.cfg.account}: the automatic stop not read, only the way out may run this review: ${thrownSummary(e)}`)
       }
     }
     if (this.outOfRangeSeed) {
