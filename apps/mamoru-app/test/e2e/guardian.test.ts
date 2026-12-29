@@ -8,13 +8,15 @@ import { checkPrepared, type GuardianToSign } from '../../src/web/lib/guardian.t
 // otto/mamoru#512: the browser checks a guardian prepare again before the passkey is asked.
 const SAFE = getAddress('0x5262a1b0c0ffee00000000000000000000025ed0')
 const FILE = getAddress('0x70997970c51812dc3a010c7d01b50e0d17dc79c8')
-const as = (action: 'setup' | 'cancel', tx: ReturnType<typeof cancelRecoveryTx>): GuardianToSign => ({
+/** As the operator answers: a setup names its guardian. */
+const as = (action: 'setup' | 'cancel', tx: ReturnType<typeof cancelRecoveryTx>, guardian = FILE): GuardianToSign => ({
   prepareId: 'p',
   action,
   safe: SAFE,
   chainId: 8453,
   safeTxHash: safeTxHashOf(SAFE, 8453, tx),
   tx: { to: tx.to, value: '0', data: tx.data, operation: tx.operation, nonce: tx.nonce.toString() },
+  ...(action === 'setup' ? { guardian } : {}),
   expiresAt: 'x',
 })
 
@@ -45,7 +47,7 @@ describe('the Security panel sets up the recovery file in two parts (#512)', () 
       const path = String(url)
       const body = path.endsWith('/challenge')
         ? { nonce: 'nonce-0001-test', issuedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 60_000).toISOString(), guardian: file.address, message: '' }
-        : as('setup', guardianSetupTx(SAFE, getAddress(guardian), 2n, { registry: baseRegistry }))
+        : as('setup', guardianSetupTx(SAFE, getAddress(guardian), 2n, { registry: baseRegistry }), getAddress(guardian))
       void init
       return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } })
     }
