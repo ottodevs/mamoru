@@ -24,22 +24,25 @@ import {
 } from "./MamoruActionPolicyV3.sol";
 
 /**
- * @title MamoruV5Depth (otto/mamoru#410): how much one operation may be worth in a Uniswap v3 pool, for
- * MamoruActionPolicyV5. In its own contract so V5 stays under EIP-170; V5's constructor creates it. No state, no owner.
+ * @title MamoruV5Depth (otto/mamoru#410): how much value may go through a Uniswap v3 pool, for MamoruActionPolicyV5. In its
+ * own contract so V5 stays under EIP-170; V5's constructor creates it. No state, no owner.
  *
- *   depth = what a swap must sell into the pool, from its exact spot price, to move that price N ticks
- *   N     = max(bandTicks / IMPACT_DIVISOR, 1)
+ *   depth(n) = what a swap must sell into the pool, from its exact spot price, to move that price n ticks
+ *   op       = depth(N), N = max(bandTicks / IMPACT_DIVISOR, 1): the most one operation may be worth
+ *   flow     = depth(bandTicks): the most an account may move in one long TWAP window
  *
- * walked over the pool's own tick boundaries as its swap does, with the liquidity of each segment capped at the pool's
- * mean in-range liquidity over the short TWAP window. Every rounding is down, against the operation. 0 refuses.
+ * walked over the pool's own tick boundaries as its swap does. For everything but an exit, the liquidity of each segment is
+ * capped at the pool's mean in-range liquidity over the short TWAP window. An exit (a swap into the budget token) reads
+ * the live liquidity alone and has no flow limit. Every rounding is down, against the operation. 0 refuses.
  *
- * What an attacker can do to it, and why it does not help (tests: test/MamoruActionPolicyV5.t.sol):
+ * What an attacker can do to the capped reading, and why it does not help (tests: test/MamoruActionPolicyV5.t.sol):
  *  - liquidity added in the same block (JIT), in range or on the ticks next to it: the cap does not see it. The pool
  *    writes its accumulator with the liquidity BEFORE the change, so liquidity counts only for the seconds it has
  *    stood, and the mean is harmonic: a huge amount for t of W seconds raises it by at most W / (W - t).
  *  - liquidity removed: the live liquidity counts when it is under the mean.
  *  - the spot pushed: V5 already refuses a spot outside its TWAP range; inside it, the walk starts at the pushed price
  *    and the cap is still the pool's mean.
+ * What it does not see: liquidity that leaves between validation and execution (contracts/action-policy/SECURITY.md).
  */
 contract MamoruV5Depth {
     /// The impact limit of one operation: a tenth of the config's band, at least one tick (1 tick = 0.01 %). Bands in
@@ -55,11 +58,15 @@ contract MamoruV5Depth {
 
     /**
      * @param window seconds of the mean liquidity (the config's short TWAP window).
-     * @param ring observations the pool must hold (the config's long TWAP window): under it the oracle can lose its
-     * history to a dust swap per second (T6 L-4), so nothing is priced on it. The ring held (`observationCardinality`),
-     * not the one asked for (`observationCardinalityNext`), which anyone can raise at any time.
+     * @param long the config's long TWAP window: the pool must hold more observations than it has seconds. With one a
+     * second (at most one is written per timestamp), n observations reach back n - 1 seconds from the last, and the last
+     * can be of this very timestamp; under that a dust swap per second erases the history (T6 L-4). It is the ring held
+     * (`observationCardinality`), not the one asked for (`observationCardinalityNext`), which anyone can raise at any
+     * time. A ring that has just grown holds slots nobody has written yet: that is `observe`'s to refuse (`OLD`), in the
+     * policy's own price check.
      * @param in1 the unit of the result: token1, else token0.
      * @param down, up the direction(s) to measure (token0 sold, token1 sold); the smaller one when both.
+     * @param exit a swap into the budget token: the live liquidity as it is, no ring, no flow limit.
      */
     function depth(
         address pool,
@@ -67,15 +74,29 @@ contract MamoruV5Depth {
         address token1,
         uint24 bandTicks,
         uint32 window,
-        uint32 ring,
+        uint32 long,
         bool in1,
         bool down,
-        bool up
-    ) external view returns (uint256 d) {
-        (uint160 sp, int24 tick,, uint16 held,,,) = IUniswapV3Pool(pool).slot0();
-        if (held < ring) return 0;
-        uint256 cap = _meanLiquidity(pool, window);
-        uint24 n = impactTicks(bandTicks);
+        bool up,
+        bool exit
+    ) external view returns (uint256 op, uint256 flow) {
+        uint256 cap = type(uint256).max;
+        if (!exit) {
+            (,,, uint16 held,,,) = IUniswapV3Pool(pool).slot0();
+            if (held <= long) return (0, 0);
+            cap = _meanLiquidity(pool, window);
+        }
+        op = _worth(pool, token0, token1, cap, impactTicks(bandTicks), in1, down, up);
+        flow = exit ? type(uint256).max : _worth(pool, token0, token1, cap, bandTicks, in1, down, up);
+    }
+
+    /// depth(n) in the budget token: the smaller of the directions asked for.
+    function _worth(address pool, address token0, address token1, uint256 cap, uint24 n, bool in1, bool down, bool up)
+        internal
+        view
+        returns (uint256 d)
+    {
+        (uint160 sp, int24 tick,,,,,) = IUniswapV3Pool(pool).slot0();
         d = type(uint256).max;
         if (down) {
             uint256 x = _walk(pool, sp, tick, cap, n, false);
@@ -106,7 +127,7 @@ contract MamoruV5Depth {
     }
 
     /// What selling into `pool` takes to move its price `n` ticks from `sp` (token1 moves it up, token0 down), at most
-    /// type(uint128).max. At most n / tickSpacing + 2 steps (n <= 50: MAX_BAND 500).
+    /// type(uint128).max. At most n / tickSpacing + 2 steps: 12 for a production pool's band.
     function _walk(address pool, uint160 sp, int24 tick, uint256 cap, uint24 n, bool up)
         internal
         view
@@ -145,6 +166,21 @@ contract MamoruV5Depth {
         }
     }
 
+    /// What the position manager takes of (a0, a1) for a mint or increase over [lower, upper] at the pool's spot, rounded
+    /// down. V3's own calculation (LeftClaw M-2), here for the room.
+    function taken(address pool, int24 lower, int24 upper, uint256 a0, uint256 a1)
+        external
+        view
+        returns (uint256, uint256)
+    {
+        (uint160 spot,,,,,,) = IUniswapV3Pool(pool).slot0();
+        uint160 sa = TickMath.getSqrtRatioAtTick(lower);
+        uint160 sb = TickMath.getSqrtRatioAtTick(upper);
+        return LiquidityAmounts.getAmountsForLiquidity(
+            spot, sa, sb, LiquidityAmounts.getLiquidityForAmounts(spot, sa, sb, a0, a1)
+        );
+    }
+
     function _clamp(int24 t) internal pure returns (int24) {
         if (t > TickMath.MAX_TICK) return TickMath.MAX_TICK;
         if (t < TickMath.MIN_TICK) return TickMath.MIN_TICK;
@@ -157,13 +193,18 @@ contract MamoruV5Depth {
  * @notice MamoruActionPolicyV3 with one rule changed. V3 (LeftClaw M-5) compares the session's whole daily budget
  * (`perWindow`) with the pool's depth at one instant: at enable, or at the first priced use of a config enabled in the
  * account's setup. In a pool of ~7.5k USDC of depth over the band, a 15k daily budget therefore refuses a 449 USDC swap
- * that moves the price a few ticks, and a pool that is thin for a moment refuses the owner's approval. Here:
- *  - each swap, mint and increase is bounded by its own size: at most what moves the pool's live price N ticks
- *    (MamoruV5Depth), summed over every priced call of the account in the pool at the same block timestamp, so neither
- *    a batch nor a block can hold several of them side by side;
+ * that moves the price a few ticks, and a pool that is thin for a moment refuses the owner's approval. Here the depth is
+ * read at each use, and bounds two things (MamoruV5Depth):
+ *  - the operation: each swap, mint and increase is worth at most what moves the pool's live price N ticks, summed over
+ *    every priced call of the account in the pool at the same block timestamp, so neither a batch nor a block can hold
+ *    several of them side by side;
+ *  - the flow: what those calls add up to over the last long TWAP window is at most what moves the price a whole band. So
+ *    a session cannot walk a pool, and the averages the price range is made of, with its own trades faster than that;
  *  - the 24 h budget and the approval's total keep their own accounting and are never compared with the depth, so
  *    enabling does not depend on how much the pool holds at that moment;
- *  - every priced use, not only an enable, needs the pool's observation ring to hold the long TWAP window.
+ *  - an exit (a swap into the budget token) reads the live liquidity without the average, waits for no flow and no ring:
+ *    a pool gone thin does not hold the account in the other token. It counts in the flow, and in the budget as in V3;
+ *  - every other priced use, not only an enable, needs the pool to hold more observations than the long window's seconds.
  * Everything else is V3's code: the price range from two TWAPs and the anchor, the spot check, the swap minimum and
  * limit, the recipients, the admitted positions, the renewals, the guardian's pause, the vault and bridge families,
  * the Init encoding (and its setup mode). Decrease, collect and burn never read the depth, the ring or the budget.
@@ -192,7 +233,8 @@ contract MamoruActionPolicyV5 is IActionPolicy {
 
     /// Hard bounds on owner-signed Init values (T6 I-2): the owner taps a hash the operator built.
     uint32 public constant MIN_TWAP_WINDOW = 600;
-    uint32 public constant MAX_TWAP_WINDOW = 86_400;
+    /// A pool holds at most 65,535 observations (uint16), and V5 wants more of them than the window has seconds.
+    uint32 public constant MAX_TWAP_WINDOW = type(uint16).max - 1;
     uint32 public constant MIN_SHORT_WINDOW = 60;
     uint24 public constant MIN_BAND = 2;
     uint24 public constant MAX_BAND = 500;
@@ -211,6 +253,8 @@ contract MamoruActionPolicyV5 is IActionPolicy {
     /// `admittedPool` of a revoked tokenId: never a pool, so it never matches, and a later `admit` of it is skipped (an
     /// operator that still lists it cannot undo the owner's revocation, nor block a renewal by naming it).
     address internal constant REVOKED = address(1);
+    /// Six parts cover the window and the seventh is the one being written.
+    uint256 internal constant FLOW_PARTS = 7;
 
     address public immutable SMART_SESSION;
     /// Revoke-only watchdog key: may pause and unpause an account's session actions, nothing else. It cannot enable or
@@ -279,8 +323,14 @@ contract MamoruActionPolicyV5 is IActionPolicy {
         uint128 total;
     }
 
-    /// Value (budget units, each call rounded up by one unit) of the priced calls validated at timestamp `at`.
+    /// Value (budget units) of the priced calls validated at timestamp `at`.
     struct OpSpend {
+        uint64 at;
+        uint192 value;
+    }
+
+    /// One part of the flow of the last long window: what was validated in it, and when the last of it was.
+    struct Part {
         uint64 at;
         uint192 value;
     }
@@ -301,6 +351,8 @@ contract MamoruActionPolicyV5 is IActionPolicy {
     /// sum, n calls of the largest size would move the price n times the limit. Keyed pool first, account last: slot
     /// keccak(account ‖ keccak(pool ‖ n)), associated with the account under ERC-7562 (as V3's `_pending`).
     mapping(address pool => mapping(address account => OpSpend)) internal _opSpend;
+    /// The flow of the last long window, in FLOW_PARTS parts of a sixth of it each (`_moved`, `_record`). Same slot rule.
+    mapping(address pool => mapping(address account => Part[FLOW_PARTS])) internal _flow;
 
     uint256 private _locked = 1;
 
@@ -367,7 +419,7 @@ contract MamoruActionPolicyV5 is IActionPolicy {
         Init memory i;
         // #116 T1, setup mode: an Init enabled inside the account's setup must not depend on live market state, or a
         // frozen initializer could become undeployable on a chain where funds already wait at its address (bridged
-        // there). Nothing is owed for it: the observation ring and the pool's depth are checked at every priced use
+        // there). Nothing is owed for it: the observations and the pool's depth are checked at every use they bound
         // (`_priced`), whatever the mode; the owner signs it like any other Init field.
         bool atSetup = w == FAMILY_UNISWAP_AT_SETUP;
         if (atSetup) {
@@ -397,8 +449,8 @@ contract MamoruActionPolicyV5 is IActionPolicy {
         if (!atSetup) _requireCardinality(i.pool, i.twapWindow);
         if (!same) {
             // No depth check here (#410): `perWindow` is what the session may move in a day, the depth is what the pool
-            // holds in one instant, and arbitrage refills it between blocks. The depth bounds each operation, where
-            // it is used (`_priced`).
+            // holds in one instant, and arbitrage refills it between blocks. The depth bounds each operation and the
+            // flow of the last half hour, where they are used (`_priced`).
             Config memory old = c;
             _config[account][i.pool] = Config({
                 twapWindow: i.twapWindow,
@@ -415,9 +467,12 @@ contract MamoruActionPolicyV5 is IActionPolicy {
             });
             Spend storage s = _spend[account][i.pool];
             // Budget unit changed (never in practice: always the pool's stable token): spend in the old unit cannot
-            // be carried, so start with an empty bucket instead of a full one.
+            // be carried, so start with an empty bucket instead of a full one, and with the operation and the flow full.
             if (s.in1 != i.budgetIn1) {
-                if (s.updatedAt != 0) (s.debt, s.updatedAt) = (i.perWindow, uint64(block.timestamp));
+                if (s.updatedAt != 0) {
+                    (s.debt, s.updatedAt) = (i.perWindow, uint64(block.timestamp));
+                    _record(account, i.pool, i.twapWindow, type(uint128).max, type(uint128).max);
+                }
                 s.in1 = i.budgetIn1;
             } else if (old.budgetWindow != 0 && s.debt != 0) {
                 // Settle the refill so far at the old rate, so the clamp below compares the debt as it is now.
@@ -580,8 +635,8 @@ contract MamoruActionPolicyV5 is IActionPolicy {
         (uint160 spot,,,,,,) = IUniswapV3Pool(pool).slot0();
         if (zeroForOne ? s.sqrtPriceLimitX96 >= spot : s.sqrtPriceLimitX96 <= spot) return VALIDATION_FAILED;
         uint256 v = _value(c, p, lo, hi, zeroForOne ? s.amountIn : 0, zeroForOne ? 0 : s.amountIn);
-        // Only the side the swap sells into: a pool with nothing on the other side must not hold an exit.
-        return _priced(account, pool, c, p, v, zeroForOne, !zeroForOne);
+        // Only the side the swap sells into. Into the budget token it is an exit.
+        return _priced(account, pool, c, p, v, zeroForOne, !zeroForOne, zeroForOne == c.budgetIn1);
     }
 
     /// Mint and increase at validation: a non-empty range, and the desired amounts charged to the budget. Desired
@@ -604,31 +659,36 @@ contract MamoruActionPolicyV5 is IActionPolicy {
         (bool ok, int24 lo, int24 hi) = _range(c, pool, true);
         if (!ok || !_spotIn(pool, lo, hi)) return VALIDATION_FAILED;
         {
-            (uint160 spot,,,,,,) = IUniswapV3Pool(pool).slot0();
-            uint160 sa = TickMath.getSqrtRatioAtTick(lower);
-            uint160 sb = TickMath.getSqrtRatioAtTick(upper);
-            (uint256 u0, uint256 u1) = LiquidityAmounts.getAmountsForLiquidity(
-                spot, sa, sb, LiquidityAmounts.getLiquidityForAmounts(spot, sa, sb, a0, a1)
-            );
+            (uint256 u0, uint256 u1) = DEPTH.taken(pool, lower, upper, a0, a1);
             if (u0 < min0 || u1 < min1) return VALIDATION_FAILED;
         }
-        return _priced(account, pool, c, p, _value(c, p, lo, hi, a0, a1), true, true);
+        return _priced(account, pool, c, p, _value(c, p, lo, hi, a0, a1), true, true, false);
     }
 
-    /// The two limits of every priced call, both or neither (#410):
+    /// The limits of every priced call, all or none (#410):
     ///  - the operation: the value of this call plus that of every other priced call of the account in this pool at this
-    ///    block timestamp is at most what moves the pool's live price DEPTH.impactTicks(bandTicks) ticks. Each value is
-    ///    counted one unit higher than its floored quote.
-    ///  - the flow: the 24 h bucket and the approval's total (`_charge`), as V3. Neither is compared with the depth.
+    ///    block timestamp is at most what moves the pool's live price DEPTH.impactTicks(bandTicks) ticks.
+    ///  - the flow: the same over the last long TWAP window (`_moved`), against what moves it `bandTicks` ticks. An exit
+    ///    is counted, never refused by it.
+    ///  - the budget: the 24 h bucket and the approval's total (`_charge`), as V3. Neither is compared with the depth.
     /// @param down, up: the direction(s) whose depth counts: token0 sold, token1 sold. Mint and increase take both.
-    function _priced(address account, address pool, Config memory c, PoolInfo memory p, uint256 v, bool down, bool up)
-        internal
-        returns (uint256)
-    {
-        uint256 sum = _opUsed(account, pool) + v + 1;
-        if (sum > _depth(c, pool, p, down, up) || !_charge(account, pool, c, v)) return VALIDATION_FAILED;
-        // sum fits: `_charge` holds v under perWindow (uint128).
-        _opSpend[pool][account] = OpSpend({at: uint64(block.timestamp), value: uint192(sum)});
+    /// @param exit: a swap into the budget token.
+    function _priced(
+        address account,
+        address pool,
+        Config memory c,
+        PoolInfo memory p,
+        uint256 v,
+        bool down,
+        bool up,
+        bool exit
+    ) internal returns (uint256) {
+        uint256 used = _opUsed(account, pool) + v;
+        (uint256 op, uint256 flow) = _depth(c, pool, p, down, up, exit);
+        if (used > op || _moved(account, pool, c.twapWindow) + v > flow || !_charge(account, pool, c, v)) {
+            return VALIDATION_FAILED;
+        }
+        _record(account, pool, c.twapWindow, used, v);
         return VALIDATION_SUCCESS;
     }
 
@@ -637,13 +697,34 @@ contract MamoruActionPolicyV5 is IActionPolicy {
         return o.at == block.timestamp ? o.value : 0;
     }
 
-    function _depth(Config memory c, address pool, PoolInfo memory p, bool down, bool up)
+    /// Value of the priced calls validated in the last `window` seconds. A part counts whole while its last call is that
+    /// recent, so a call is never forgotten early and is remembered at most a sixth of the window longer.
+    function _moved(address account, address pool, uint32 window) internal view returns (uint256 sum) {
+        Part[FLOW_PARTS] storage f = _flow[pool][account];
+        for (uint256 k; k < FLOW_PARTS; k++) {
+            Part memory q = f[k];
+            if (uint256(q.at) + window > block.timestamp) sum += q.value;
+        }
+    }
+
+    /// `used`: the sum of this timestamp, this call in it. `v`: this call. `_charge` holds each under a uint128, and a part
+    /// adds up at most a sixth of 65,534 s of them: uint192 cannot overflow.
+    /// A part of an earlier round of the seven is at least six sixths old, so it is stale and starts again; one that is
+    /// not (the window changed in a renewal) is added to instead.
+    function _record(address account, address pool, uint32 window, uint256 used, uint256 v) internal {
+        _opSpend[pool][account] = OpSpend({at: uint64(block.timestamp), value: uint192(used)});
+        Part storage q = _flow[pool][account][block.timestamp / ((uint256(window) + 5) / 6) % FLOW_PARTS];
+        if (uint256(q.at) + window > block.timestamp) v += q.value;
+        (q.at, q.value) = (uint64(block.timestamp), uint192(v));
+    }
+
+    function _depth(Config memory c, address pool, PoolInfo memory p, bool down, bool up, bool exit)
         internal
         view
-        returns (uint256)
+        returns (uint256 op, uint256 flow)
     {
         return DEPTH.depth(
-            pool, p.token0, p.token1, c.bandTicks, c.twapShortWindow, c.twapWindow, c.budgetIn1, down, up
+            pool, p.token0, p.token1, c.bandTicks, c.twapShortWindow, c.twapWindow, c.budgetIn1, down, up, exit
         );
     }
 
@@ -796,24 +877,55 @@ contract MamoruActionPolicyV5 is IActionPolicy {
     }
 
     /// What one more charge may take now: (bucket room, approval room), in budget units.
-    function budgetLeft(address account, address pool) external view returns (uint256 window, uint256 total) {
+    function budgetLeft(address account, address pool) public view returns (uint256 window, uint256 total) {
         Config memory c = _config[account][pool];
         (uint256 debt, uint256 spent) = _bucket(_spend[account][pool], c);
-        window = c.perWindow > debt ? c.perWindow - debt : 0;
-        total = c.total > spent ? c.total - spent : 0;
+        window = _less(c.perWindow, debt);
+        total = _less(c.total, spent);
     }
 
-    /// The largest value (budget units, as `_value` counts it) one more priced call may have now, by direction:
-    /// `down` sells token0, `up` sells token1; a mint or increase may have the smaller of the two. The 24 h budget
-    /// (`budgetLeft`) is a separate limit.
-    function opRoom(address account, address pool) external view returns (uint256 down, uint256 up) {
+    /// The largest value (budget units, as `_value` counts it: at the edge of the range that values it highest) one more
+    /// priced call may have now: `down` for a swap of token0, `up` for one of token1, `provide` for a mint or increase.
+    /// Every limit of `checkAction` is in it: the operation, the flow, the 24 h budget and the total. 0 whenever it would
+    /// refuse any size: no current config, a pause, the oracle's history missing, an empty range, the spot outside it.
+    /// `opRoomOrRevert` is the same with the reason.
+    function opRoom(address account, address pool) external view returns (uint256 down, uint256 up, uint256 provide) {
+        try this.opRoomOrRevert(account, pool) returns (uint256 d, uint256 u, uint256 m) {
+            return (d, u, m);
+        } catch {}
+    }
+
+    function opRoomOrRevert(address account, address pool)
+        external
+        view
+        returns (uint256 down, uint256 up, uint256 provide)
+    {
         Config memory c = _current(account, pool);
-        PoolInfo memory p = _pool[pool];
-        uint256 used = _opUsed(account, pool) + 1;
-        down = _depth(c, pool, p, true, false);
-        up = _depth(c, pool, p, false, true);
-        down = down > used ? down - used : 0;
-        up = up > used ? up - used : 0;
+        if (isPaused(account)) revert AccountPaused(account);
+        (int24 lo, int24 hi) = _requireSpotInRange(c, pool);
+        (uint160 spot,,,,,,) = IUniswapV3Pool(pool).slot0();
+        // A swap from the edge it sells towards has no price limit left to give (`_checkSwap`, M-2).
+        if (spot > TickMath.getSqrtRatioAtTick(lo)) down = _room(account, pool, c, true, false, c.budgetIn1);
+        if (spot < TickMath.getSqrtRatioAtTick(hi)) up = _room(account, pool, c, false, true, !c.budgetIn1);
+        provide = _room(account, pool, c, true, true, false);
+    }
+
+    function _room(address account, address pool, Config memory c, bool down, bool up, bool exit)
+        internal
+        view
+        returns (uint256 r)
+    {
+        (uint256 op, uint256 flow) = _depth(c, pool, _pool[pool], down, up, exit);
+        r = _less(op, _opUsed(account, pool));
+        flow = _less(flow, _moved(account, pool, c.twapWindow));
+        if (flow < r) r = flow;
+        (uint256 window, uint256 total) = budgetLeft(account, pool);
+        if (window < r) r = window;
+        if (total < r) r = total;
+    }
+
+    function _less(uint256 a, uint256 b) internal pure returns (uint256) {
+        return a > b ? a - b : 0;
     }
 
     // ---------------------------------------------------------------- internals: price
@@ -861,6 +973,7 @@ contract MamoruActionPolicyV5 is IActionPolicy {
         (address tokenIn, address tokenOut) = zeroForOne ? (p.token0, p.token1) : (p.token1, p.token0);
         uint256 quote = OracleLibrary.getQuoteAtTick(worst, _u128(amountIn), tokenIn, tokenOut);
         minOut = (quote * (1e6 - p.fee)) / 1e6;
+        if (minOut == 0) minOut = 1; // a sale never gives its input for nothing
         limit = TickMath.getSqrtRatioAtTick(worst);
     }
 
@@ -887,8 +1000,8 @@ contract MamoruActionPolicyV5 is IActionPolicy {
         }
     }
 
-    function _requireSpotInRange(Config memory c, address pool) internal view {
-        (int24 lo, int24 hi) = _rangeOrRevert(c, pool, true);
+    function _requireSpotInRange(Config memory c, address pool) internal view returns (int24 lo, int24 hi) {
+        (lo, hi) = _rangeOrRevert(c, pool, true);
         if (!_spotIn(pool, lo, hi)) {
             (uint160 sqrtPriceX96,,,,,,) = IUniswapV3Pool(pool).slot0();
             revert SpotOutsideRange(sqrtPriceX96, lo, hi);
@@ -906,16 +1019,17 @@ contract MamoruActionPolicyV5 is IActionPolicy {
     // ---------------------------------------------------------------- internals: budget
 
     /// Value of (a0, a1) in the budget unit, the other token converted at the range edge that values it highest:
-    /// token1 -> token0 at lo (lowest price of token0 in token1), token0 -> token1 at hi. T6 M-2.
+    /// token1 -> token0 at lo (lowest price of token0 in token1), token0 -> token1 at hi. T6 M-2. The quote is floored,
+    /// so it counts one unit more: any sale, however small, is charged.
     function _value(Config memory c, PoolInfo memory p, int24 lo, int24 hi, uint256 a0, uint256 a1)
         internal
         pure
         returns (uint256)
     {
         if (c.budgetIn1) {
-            return a1 + (a0 == 0 ? 0 : OracleLibrary.getQuoteAtTick(hi, _u128(a0), p.token0, p.token1));
+            return a1 + (a0 == 0 ? 0 : OracleLibrary.getQuoteAtTick(hi, _u128(a0), p.token0, p.token1) + 1);
         }
-        return a0 + (a1 == 0 ? 0 : OracleLibrary.getQuoteAtTick(lo, _u128(a1), p.token1, p.token0));
+        return a0 + (a1 == 0 ? 0 : OracleLibrary.getQuoteAtTick(lo, _u128(a1), p.token1, p.token0) + 1);
     }
 
     /// (debt now, spend of the current generation) after the refill since the last charge. T6 M-3, L-5.
@@ -962,13 +1076,12 @@ contract MamoruActionPolicyV5 is IActionPolicy {
         if (i.admit.length > MAX_ADMIT) revert BadInit(10);
     }
 
-    /// T6 L-4: at most one observation per block and blocks of at least 1 s, so the ring must hold at least
-    /// `twapWindow` observations for the long window to survive a dust swap in every block. Deploy step:
-    /// script/DeployV5.s.sol raises `observationCardinalityNext` before any enable. Every priced use then needs the ring
-    /// the pool really holds, not the one asked for (MamoruV5Depth).
+    /// T6 L-4, at an enable outside setup: the pool must have been asked for more observations than the long window has
+    /// seconds, or no priced call could ever pass. Deploy step: script/DeployV5.s.sol raises `observationCardinalityNext`
+    /// before any enable. What the pool really holds is checked at every priced use but an exit (MamoruV5Depth).
     function _requireCardinality(address pool, uint32 twapWindow) internal view {
         (,,,, uint16 cardinalityNext,,) = IUniswapV3Pool(pool).slot0();
-        if (cardinalityNext < twapWindow) revert ObservationCardinalityTooLow(cardinalityNext, twapWindow);
+        if (cardinalityNext <= twapWindow) revert ObservationCardinalityTooLow(cardinalityNext, twapWindow);
     }
 
     function _initHash(Init memory i) internal pure returns (bytes32) {
