@@ -71,8 +71,21 @@ export const RECOVERY_UNSETTLED_MS = 30 * 60_000
 /** How long what a block showed of a recovery may wait for that block to be final (minutes on Base) before it is reported. */
 export const RECOVERY_FINAL_LATE_MS = 60 * 60_000
 
-/** A pass over the recoveries that takes this long is reported: the next ones are skipped until it ends. */
-export const RECOVERY_PASS_LATE_MS = 3 * 60_000
+/**
+ * A pass over the recoveries that takes this long is reported, and again every hour: the next ones are skipped until it ends.
+ * Longer than the relayer waits for the receipt of one finalize (three minutes).
+ */
+export const RECOVERY_PASS_LATE_MS = 6 * 60_000
+export const RECOVERY_PASS_LATE_EVERY_MS = 60 * 60_000
+
+/** How many recoveries one pass follows at once. What they send still goes one after another, by the relayer. */
+export const RECOVERIES_AT_ONCE = 8
+
+/**
+ * How long a home ready may wait for what was sent to Ethereum for the account before the relayer spends a nonce of its own
+ * that the network lost there.
+ */
+export const RECOVERY_NONCE_LOST_MS = 6 * 60 * 60_000
 
 /** How often a home ready that is not bound is reported again, with what it waits for. */
 export const RECOVERY_NOT_BOUND_EVERY_MS = 24 * 60 * 60_000
@@ -101,6 +114,8 @@ export type SeenAt = {
  */
 export type Finalize = {
   txs: string[]
+  /** The relayer that signed them: the nonce is of this address, and another key's says nothing of them. */
+  from: string
   /** The relayer's nonce, not the module's. */
   nonce: number
   /** When the first was signed. */
@@ -178,8 +193,11 @@ export type RecoveryRecord = {
 
 /** What one pass of the tick found (and did) for a relayed recovery. */
 export type RecoveryStep =
-  /** Not known: the chain did not answer, or not enough providers agree on what it says. `disputed`: what each said, when one of them has another block. */
-  | { kind: 'unread'; why: string; disputed?: string }
+  /**
+   * Not known: the chain did not answer, or not enough providers agree on what it says. `disputed`: what each said, when one of
+   * them has another block. `others`: the owners the Safe shows, none of them one the account had, while that settles nothing.
+   */
+  | { kind: 'unread'; why: string; disputed?: string; others?: Address[] }
   /**
    * The signed nonce is unspent, so the request may still land. `unsettled`: not on chain yet, not old enough to report.
    * `reverted`: its own transaction was mined and reverted (anyone can resend it). `void`: the file is no longer a guardian, or
@@ -211,6 +229,9 @@ export type RecoveryRetry = { recoveryNonce: string; guardian: string; owner: st
 
 export type RecoveryRequested = { state: 'requested'; chainId: number; safe: Address; newOwner: Address; executeAfter: string; txHash?: Hex; record: RecoveryRecord }
 
+/** The latest block a node gave. */
+type Head = { number: bigint; hash: Hex; timestamp: bigint }
+
 type Prepared = { prepareId: string; accountKey: string; safe: Address; guardian: Address; owner: PasskeyOwner; recoveryNonce: bigint; module: Address; challenge: string; hash: Hex; expires: number }
 
 export type RecoveryRelayDeps = {
@@ -220,9 +241,9 @@ export type RecoveryRelayDeps = {
   relayer: () => Address
   /**
    * `onSigned`: the signed transaction's hash and the relayer's nonce in it, before it is broadcast (a throw there sends
-   * nothing). `nonce`: sent with that one and no other.
+   * nothing). `only`: sent with that nonce and no other, beside the transactions that had it.
    */
-  send: (tx: { to: Address; data: Hex }, onSigned?: (hash: Hex, nonce: number) => void, nonce?: number) => Promise<{ hash: Hex; receipt: TransactionReceipt }>
+  send: (tx: { to: Address; data: Hex }, onSigned?: (hash: Hex, nonce: number) => void, only?: { nonce: number; beside: readonly Hex[] }) => Promise<{ hash: Hex; receipt: TransactionReceipt }>
   now?: () => number
   /** Who confirms a kept block, each on its own (recovery-witnesses.ts). With too few, nothing here is ever final. */
   witnesses: () => RecoveryWitnesses
@@ -259,6 +280,14 @@ const receiptOf = async (client: PublicClient, hash: Hex): Promise<TransactionRe
     throw e
   }
 }
+/** One of ours, as it was asked for: a receipt of another transaction says nothing. */
+const ownReceipt = async (client: PublicClient, hash: Hex): Promise<TransactionReceipt | null> => {
+  const r = await receiptOf(client, hash)
+  if (r && r.transactionHash.toLowerCase() !== hash.toLowerCase()) throw new Error(`the receipt given for ${hash} is of ${r.transactionHash}`)
+  return r
+}
+/** All of a receipt that decides anything here, the same whoever gives it. */
+const receiptKey = (r: TransactionReceipt): string => JSON.stringify([r.transactionHash, r.blockHash, r.status, r.logs.map((l) => [l.address, l.topics, l.data])]).toLowerCase()
 /** Whether the node knows a transaction that has no receipt there. A read that failed throws. */
 const knows = async (client: PublicClient, hash: Hex): Promise<boolean> => {
   try {
@@ -527,7 +556,9 @@ export class GuardianRecoveryRelay {
    * record still `sending` is settled from the chain first. Once a block shows how it finished or ended, that block is
    * followed until it is final, and nothing else is read: the new passkey may change the owners meanwhile. So is a finalize of
    * our own, by its receipt, before the head. A block that is finally another one sends the record back to the start: a
-   * finalize it took with it, and that is mined nowhere else, is sent again.
+   * finalize it took with it, and that is mined nowhere else, is sent again. While one has no outcome the Safe is read in the
+   * very block where its nonce was seen unspent, so what is there is not its doing, and that only sends it again, or shows the
+   * recovery done: that it was cancelled, or that others hold the Safe, ends nothing until the nonce is spent and final.
    *
    * `keep`: what the record has to say of our finalizes from now on, on disk when it returns; null once none of them can be
    * mined any more. Called with a new one before it leaves (a throw there sends nothing).
@@ -548,6 +579,7 @@ export class GuardianRecoveryRelay {
     }
     /** Nobody knows them: another one goes with their nonce, so that one of them all is mined at most. */
     let again: Finalize | undefined
+    let head: Head | undefined
     if (rec.finalize) {
       const f = rec.finalize
       let ours: Awaited<ReturnType<GuardianRecoveryRelay['ourFinalize']>>
@@ -556,26 +588,22 @@ export class GuardianRecoveryRelay {
       } catch (e) {
         return { kind: 'unread', why: `our finalize ${f.txs.at(-1)}: ${firstLine(e)}` }
       }
-      if (typeof ours === 'object') return ours
       if (ours === 'over') keep(null)
-      else again = f
+      else if (!('nowhere' in ours)) return ours
+      else [again, head] = [f, ours.nowhere]
     }
-    let now: bigint
-    let block: { number: bigint; hash: Hex }
     try {
-      const b = await this.deps.client.getBlock()
-      if (b.number === null || b.hash === null) return { kind: 'unread', why: 'the latest block has no number or hash' }
-      now = b.timestamp
-      block = { number: b.number, hash: b.hash }
+      head ??= await this.head()
     } catch (e) {
       return { kind: 'unread', why: `latest block: ${firstLine(e)}` }
     }
+    const block = head
     // Nothing older than what is final already: that node is behind, and the owners it shows are the ones of before.
     if (block.number < BigInt(rec.finalBlock ?? 0)) return { kind: 'unread', why: `the latest block given is ${block.number}, and what block ${rec.finalBlock} showed is final` }
     const got = await this.read(safe, block.hash, module)
     if (got.kind !== 'safe') return { kind: 'unread', why: `the Safe at block ${block.number}: ${got.kind === 'none' ? 'no code' : got.error}` }
     const r = got
-    const plan = planRecovery(r, getAddress(rec.owner) as Address, now)
+    const plan = planRecovery(r, getAddress(rec.owner) as Address, block.timestamp)
     // RC-38: the nonce is judged before the owners. A request that lands moves the module's nonce past the one the file signed,
     // and nothing moves it back: a block with it moved is one after this request, and only there do the owners say how it
     // ended. The new passkey may have been the one owner before, and a node far behind still shows that.
@@ -584,6 +612,7 @@ export class GuardianRecoveryRelay {
     if (plan.kind === 'none' || plan.kind === 'done') {
       const has = (o: string) => r.owners.some((x) => isAddressEqual(x, getAddress(o)))
       const known = has(rec.owner) || rec.ownersBefore.some(has)
+      if (landed && again) return { kind: 'unread', why: `nothing is settled before the nonce ${again.nonce} of our finalize ${again.txs.at(-1)} is spent: in block ${block.number} no request waits and the owners are ${r.owners.join(',')}`, ...(known ? {} : { others: r.owners }) }
       if (landed) return { kind: 'seen', seen: this.seenAt(has(rec.owner) ? 'changed' : known ? 'cancelled' : 'taken', block, r.owners) }
       const others = known ? {} : { others: r.owners }
       // With the nonce unmoved this read is behind the request (a lagging node, a reorg) or the request never landed: a
@@ -604,6 +633,8 @@ export class GuardianRecoveryRelay {
     if (plan.kind === 'foreign') return plan
     if (plan.kind === 'wait') return { kind: 'wait', executeAfter: plan.executeAfter }
     if (!send) return { kind: 'due' }
+    // Another key's nonce would leave two that can both be mined. Anyone can finalize, so a person can end this one.
+    if (again && !isAddressEqual(getAddress(again.from), this.deps.relayer())) return { kind: 'unread', why: `our finalize ${again.txs.at(-1)} was signed by the relayer ${again.from} and has no outcome yet: this one, ${this.deps.relayer()}, sends none beside it` }
     const owner = recoveryPasskeyOwner(BigInt(rec.x), BigInt(rec.y), this.deps.registry)
     if (!isAddressEqual(owner.address, getAddress(rec.owner))) throw new Error('guardian-recovery: the record names another owner than its passkey')
     const call = finalizeToPasskeyCall(safe, module, owner, this.deps.registry)
@@ -612,9 +643,10 @@ export class GuardianRecoveryRelay {
       call,
       (hash, nonce) => {
         if (again && again.nonce !== nonce) throw new Error(`guardian-recovery: a second finalize was signed with nonce ${nonce} and not ${again.nonce}: not sent`)
-        keep({ txs: [...(again?.txs ?? []), hash], nonce, at: again?.at ?? new Date(this.now()).toISOString() })
+        // Signed again with the fees of before it is the same transaction.
+        keep({ txs: [...new Set([...(again?.txs ?? []), hash])], from: again?.from ?? this.deps.relayer(), nonce, at: again?.at ?? new Date(this.now()).toISOString() })
       },
-      again?.nonce,
+      again && { nonce: again.nonce, beside: again.txs as Hex[] },
     )
     return this.minedAt(rec, sent.hash, sent.receipt)
   }
@@ -635,70 +667,92 @@ export class GuardianRecoveryRelay {
     return done ? { kind: 'seen', seen: this.seenAt('done', block, [owner]), txHash: hash } : { kind: 'seen', seen: this.seenAt('failed', block, []), txHash: hash, why: 'its receipt does not say that this recovery left the new passkey as the owner' }
   }
 
+  /** The latest block, whole: a state is asked of it by its hash. */
+  private async head(): Promise<Head> {
+    const { number, hash, timestamp } = await this.deps.client.getBlock()
+    if (number === null || hash === null) throw new Error('the latest block has no number or hash')
+    return { number, hash, timestamp }
+  }
+
   /**
    * The finalizes on the record: what the one that was mined did, or why that is not known yet. `over`: none of them counts any
-   * more, because what a later block showed is final, or because it is final that another transaction has their nonce.
-   * `nowhere`: nobody knows them, for long enough; one can still turn up, so the next has their nonce. A node that is behind
-   * knows neither the receipt nor the transaction of one just mined, so one node's word is never enough.
+   * more, because their nonce is spent and that is final, and what took it is another transaction, or one of them from before
+   * what is final already. `nowhere`: nobody knows them, for long enough, and in that block their nonce is unspent; one can
+   * still turn up, so the next has their nonce. A node that is behind knows neither the receipt nor the transaction of one just
+   * mined, so one node's word is never enough, and two witnesses with one receipt are as good as this operator's own nodes.
    */
-  private async ourFinalize(rec: RecoveryRecord, f: Finalize, keep: (f: Finalize) => void): Promise<RecoveryStep | 'over' | 'nowhere'> {
+  private async ourFinalize(rec: RecoveryRecord, f: Finalize, keep: (f: Finalize) => void): Promise<RecoveryStep | 'over' | { nowhere: Head }> {
     const txs = f.txs as Hex[]
-    const wait = (why: string): RecoveryStep => ({ kind: 'unread', why: `our finalize ${txs.at(-1)} is not mined yet: ${why}` })
+    const wait = (why: string): RecoveryStep => ({ kind: 'unread', why: `our finalize ${txs.at(-1)} is not settled yet: ${why}` })
     const { missed, spent, ...rest } = f
+    // What one did before the block that is final already is under it. It is not dropped for that: whoever says so can be wrong.
+    const tells = (r: TransactionReceipt) => r.blockNumber >= BigInt(rec.finalBlock ?? 0)
     for (const hash of txs) {
-      const receipt = await receiptOf(this.deps.client, hash)
-      if (receipt) return receipt.blockNumber < BigInt(rec.finalBlock ?? 0) ? 'over' : this.minedAt(rec, hash, receipt)
+      const receipt = await ownReceipt(this.deps.client, hash)
+      if (receipt && tells(receipt)) return this.minedAt(rec, hash, receipt)
     }
     if (spent) {
       const { kind } = await this.keptBlock(spent)
       if (kind === 'dropped') keep(rest)
       if (kind !== 'final') return wait(`the relayer's nonce ${f.nonce} was spent in block ${spent.block}, ${kind === 'held' ? 'not final yet' : 'which a reorg took'}`)
       // Whoever has that block as final has the receipt of what it holds.
-      const why = await this.unknownTo(txs, BigInt(spent.block))
+      const { receipt, why } = await this.toldBy(txs, BigInt(spent.block))
+      if (receipt && tells(receipt)) return this.minedAt(rec, receipt.transactionHash, receipt)
       return why ? wait(why) : 'over'
     }
-    const head = await this.deps.client.getBlock()
-    if (head.number === null || head.hash === null) throw new Error('the latest block has no number or hash')
-    if ((await this.deps.client.getTransactionCount({ address: this.deps.relayer(), blockHash: head.hash, requireCanonical: true })) > f.nonce) {
+    const head = await this.head()
+    if ((await this.deps.client.getTransactionCount({ address: getAddress(f.from), blockHash: head.hash, requireCanonical: true })) > f.nonce) {
       keep({ ...rest, spent: { block: Number(head.number), hash: head.hash } })
       return wait(`the relayer's nonce ${f.nonce} is spent in block ${head.number}`)
     }
-    for (const hash of txs) {
-      if (!(await knows(this.deps.client, hash))) continue
+    let waits = false
+    for (const hash of txs) waits ||= await knows(this.deps.client, hash)
+    // A node that lost track of the chain says that for ever, so after a while the witnesses are asked as well.
+    const asked = waits && this.now() - Date.parse(f.at) < FINALIZE_GONE_MS ? { why: null } : await this.toldBy(txs)
+    if ('receipt' in asked && asked.receipt && tells(asked.receipt)) return this.minedAt(rec, asked.receipt.transactionHash, asked.receipt)
+    if (waits || asked.why) {
       if (missed) keep(rest)
-      return wait('it is waiting')
-    }
-    const why = await this.unknownTo(txs)
-    if (why) {
-      if (missed) keep(rest)
-      return wait(why)
+      return wait(waits ? 'it is waiting' : asked.why!)
     }
     const now = { since: missed?.since ?? new Date(this.now()).toISOString(), times: (missed?.times ?? 0) + 1 }
     keep({ ...rest, missed: now })
-    if (now.times >= FINALIZE_MISSES * txs.length && this.now() - Date.parse(now.since) >= FINALIZE_GONE_MS * txs.length) return 'nowhere'
+    if (now.times >= FINALIZE_MISSES * txs.length && this.now() - Date.parse(now.since) >= FINALIZE_GONE_MS * txs.length) return { nowhere: head }
     return wait(`nobody knows it, ${now.times} time(s) since ${now.since}`)
   }
 
   /**
-   * Null when two independent witnesses know none of these transactions and no other knows one; else why not. `final`: asked
-   * for receipts alone, of those that have that block as final.
+   * What the witnesses say of these transactions. `receipt`: two independent ones gave the same, and nobody gave another. No
+   * `why` and no receipt: two know none of them, and no other knows one. `why`: anything else. `final`: asked for receipts
+   * alone, of those that have that block as final.
    */
-  private async unknownTo(txs: readonly Hex[], final?: bigint): Promise<string | null> {
+  private async toldBy(txs: readonly Hex[], final?: bigint): Promise<{ receipt?: TransactionReceipt; why: string | null }> {
     const witnesses = this.deps.witnesses()
     const said = await this.ask(witnesses, async (client) => {
       if (final !== undefined) {
         const { number } = await client.getBlock({ blockTag: 'finalized' })
         if (number === null || number < final) throw new Error(`its finalized block is ${number}`)
       }
-      for (const hash of txs) if ((await receiptOf(client, hash)) || (final === undefined && (await knows(client, hash)))) return true
-      return false
+      let known = false
+      for (const hash of txs) {
+        const receipt = await ownReceipt(client, hash)
+        if (receipt) return { receipt, known: true }
+        known ||= final === undefined && (await knows(client, hash))
+      }
+      return { receipt: null, known }
     })
     // A lab or a fork: the one node said so already.
-    if (witnesses === 'none') return null
-    const known = said.filter((s) => s.answer === true).map((s) => s.operator)
-    if (known.length) return `known to ${known.join(', ')}`
-    const without = new Set(said.filter((s) => s.answer === false).map((s) => s.operator))
-    return without.size >= WITNESSES_NEEDED ? null : `not confirmed by ${WITNESSES_NEEDED} independent providers (${said.map((s) => `${s.operator}: ${s.answer === false ? 'not there' : s.why}`).join(', ')})`
+    if (witnesses === 'none') return { why: null }
+    const operators = (of: typeof said) => [...new Set(of.map((s) => s.operator))]
+    const receipts = said.flatMap((s) => (s.answer?.receipt ? [{ ...s, receipt: s.answer.receipt }] : []))
+    if (receipts.length) {
+      const one = new Set(receipts.map((s) => receiptKey(s.receipt))).size === 1
+      if (one && operators(receipts).length >= WITNESSES_NEEDED) return { receipt: receipts[0]!.receipt, why: null }
+      return { why: `${one ? 'its receipt is known to' : 'different receipts of it are given by'} ${operators(receipts).join(', ')}` }
+    }
+    const known = operators(said.filter((s) => s.answer?.known))
+    if (known.length) return { why: `known to ${known.join(', ')}` }
+    if (operators(said.filter((s) => s.answer)).length >= WITNESSES_NEEDED) return { why: null }
+    return { why: `not confirmed by ${WITNESSES_NEEDED} independent providers (${said.map((s) => `${s.operator}: ${s.answer ? 'not there' : s.why}`).join(', ')})` }
   }
 
   /**

@@ -99,7 +99,7 @@ import type { TeamSafeReads } from './team-safe.ts'
 import { readGuardian, readRecoveryWait, RECOVERY_MODULE, recoveryModulePin, setUpWaitSeconds, waitText, type GuardianClient, type GuardianRead, type GuardianStatusJson, type RecoveryRequest } from '@mamoru/account/guardian'
 import { moduleProblem, stepWatch, watchedModule, watchMany, watchOne, type RecoveriesView, type SafeModules, type WatchEvent, type WatchRead } from './recovery-watch.ts'
 import { prepareRemoteGuardian, remoteGuardianAtProvision, remoteGuardianHeld, RemoteGuardianError, submitRemoteGuardian, type RemoteGuardianPorts, type RemoteGuardianView } from './remote-guardian.ts'
-import { GuardianRecoveryRelay, RECOVERY_FINAL_LATE_MS, RECOVERY_NOT_BOUND_EVERY_MS, RECOVERY_PASS_LATE_MS, RECOVERY_UNSETTLED_MS, type Finalize, type RecoveryPrepareBody, type RecoveryRecord, type RecoveryRequested, type RecoveryRetry, type RecoveryStep, type RecoveryToSign, type SeenAt, type TxStatus } from './guardian-recovery.ts'
+import { GuardianRecoveryRelay, RECOVERY_FINAL_LATE_MS, RECOVERY_NOT_BOUND_EVERY_MS, RECOVERIES_AT_ONCE, RECOVERY_NONCE_LOST_MS, RECOVERY_PASS_LATE_EVERY_MS, RECOVERY_PASS_LATE_MS, RECOVERY_UNSETTLED_MS, type Finalize, type RecoveryPrepareBody, type RecoveryRecord, type RecoveryRequested, type RecoveryRetry, type RecoveryStep, type RecoveryToSign, type SeenAt, type TxStatus } from './guardian-recovery.ts'
 import { endedStands, recoveryStands, type EndedRecovery, type RecoveryStands } from './recovery-progress.ts'
 import { witnessProblem, type RecoveryWitnesses } from './recovery-witnesses.ts'
 import { startOwnerMove, stepOwnerMove, type OwnerMove, type OwnerMovePorts, type Registration } from './owner-move.ts'
@@ -353,6 +353,8 @@ const ARM_DAY_MS = 86_400_000
 const ARM_STALE_MS = 1_800_000
 /** otto/mamoru#456: how long funding's display read takes a Safe found without code as still undeployed (no eth_getCode). */
 const NO_CODE_KEEP_MS = 10 * 60_000
+/** otto/mamoru#613: what a recovery waits for when Ethereum does not say yet what is at the account's address. */
+const UNREAD_ON_ETHEREUM = 'whether the account has a Safe on Ethereum could not be read'
 /** otto/mamoru#498: a backup add sent and still unsettled this long is alerted (once per boot); its lock stays. */
 const BACKUP_IN_FLIGHT_ALERT_MS = 30 * 60_000
 /** otto/mamoru#456: a V4 home whose remote is registered, ready and settled is read by tickOneAuth this often (else every minute). */
@@ -551,6 +553,8 @@ export type SiblingBackupPort = {
   forget(accountKey: string): void
   /** Why a final block does not say yet what this operator sent there for the account did, or null when it does. */
   unsettled(accountKey: string, safe: Address, final: { hash: Hex; timestamp: bigint }): Promise<string | null>
+  /** Spends the nonce of what this operator sent there for the account and the network lost, if there is one. */
+  spendLost(accountKey: string): Promise<void>
 }
 /** otto/mamoru#348: what the readiness step asks of the Monad operator. */
 type RemoteReadyPeer = NonNullable<NonNullable<OperatorConfig['remotePeers']>[number]>
@@ -3139,7 +3143,7 @@ export class Operator {
       registry: this.cfg.registry,
       client: this.client,
       relayer: () => this.relayer.address,
-      send: (tx, onSigned, nonce) => this.relayer.send(tx, undefined, undefined, onSigned, nonce),
+      send: (tx, onSigned, only) => this.relayer.send(tx, undefined, undefined, onSigned, only),
       witnesses: () => this.cfg.recoveryWitnesses ?? [],
       scrub: (text) => this.trustedText(text),
       ...(this.cfg.teamSafe ? { teamSafes: this.cfg.teamSafe.safes } : {}),
@@ -3376,29 +3380,40 @@ export class Operator {
    */
   async tickGuardianRecoveries(): Promise<void> {
     if (this.cfg.shadow || !this.cfg.live) return
-    // One pass at a time, and in it one account at a time: two would each write what they saw of one record. One that does not
-    // end stops every recovery, so that is said.
+    // One pass at a time, and in it each account once: two would each write what they saw of one record. A few accounts at once,
+    // so that one provider that hangs, or one finalize that is not mined, does not hold the others. A pass that does not end
+    // stops every recovery, so that is said.
     const running = this.recoveryPass
     if (running) {
-      const why = `the recovery pass that started ${Math.round((Date.now() - running.since) / 1000)} s ago is still at ${running.at || 'its start'}: this one is skipped`
-      if (Date.now() - running.since < RECOVERY_PASS_LATE_MS || running.told) return void console.log(`[guardian-recovery] ${why}`)
-      running.told = true
+      const why = `the recovery pass that started ${Math.round((Date.now() - running.since) / 1000)} s ago is still at ${[...running.at].join(', ') || 'its start'}: this one is skipped`
+      if (Date.now() - running.since < RECOVERY_PASS_LATE_MS || (running.told !== null && Date.now() - running.told < RECOVERY_PASS_LATE_EVERY_MS)) return void console.log(`[guardian-recovery] ${why}`)
+      running.told = Date.now()
       return logErr('[alert]', why)
     }
-    const pass = (this.recoveryPass = { since: Date.now(), at: '', told: false })
-    try {
-      for (const acc of Object.values(this.store.state.accounts)) {
-        if (!acc.guardianRecovery) continue
-        pass.at = `${acc.accountKey.slice(0, 8)} ${acc.guardianRecovery.safe}`
-        await this.followRecovery(acc)
-        await this.tellRecovery(acc)
+    const pass = (this.recoveryPass = { since: Date.now(), at: new Set<string>(), told: null })
+    const left = Object.values(this.store.state.accounts).filter((acc) => acc.guardianRecovery)
+    const follow = async () => {
+      for (let acc = left.shift(); acc; acc = left.shift()) {
+        const at = `${acc.accountKey.slice(0, 8)} ${acc.ctx.address}`
+        pass.at.add(at)
+        try {
+          await this.followRecovery(acc)
+          await this.tellRecovery(acc)
+        } catch (e) {
+          logErr(`[guardian-recovery] ${at}:`, e)
+        } finally {
+          pass.at.delete(at)
+        }
       }
+    }
+    try {
+      await Promise.all(Array.from({ length: RECOVERIES_AT_ONCE }, follow))
     } finally {
       this.recoveryPass = null
     }
   }
-  /** The pass that is running: since when, at which account, and whether it was reported. */
-  private recoveryPass: { since: number; at: string; told: boolean } | null = null
+  /** The pass that is running: since when, at which accounts, and when it was last reported. */
+  private recoveryPass: { since: number; at: Set<string>; told: number | null } | null = null
 
   private async followRecovery(acc: AccountState): Promise<void> {
     const rec = acc.guardianRecovery
@@ -3449,8 +3464,7 @@ export class Operator {
           break
         case 'seen': {
           const { kind, block, owners } = step.seen
-          // Known, and final: nothing to wait for until the owners change again.
-          if (kind === 'taken' && rec.state === 'taken') break
+          // Held by others and final already: followed all the same, unsaid, so that no older block can show what was before it.
           rec.seen = step.seen
           if (kind === 'failed') {
             this.store.save()
@@ -3487,7 +3501,11 @@ export class Operator {
             this.store.save()
             console.log(`[guardian-recovery] ${tag} the finalize that did not finish the recovery is final in block ${step.seen.block}: the Safe is read again`)
           } else if (step.seen.kind === 'done') await this.recovered(acc, rec, step.seen.block, tag)
-          else if (step.seen.kind === 'taken') {
+          else if (step.seen.kind === 'taken' && rec.state === 'taken') {
+            // Said the first time. This block is later: nothing older than it counts from here on.
+            this.settled(rec)
+            this.store.save()
+          } else if (step.seen.kind === 'taken') {
             rec.state = 'taken'
             this.settled(rec)
             delete rec.others
@@ -3568,9 +3586,13 @@ export class Operator {
     if (acc.guardianRecovery !== rec) return null
     if (!waits) {
       const there = this.oneSafe(acc) ? await this.onEthereum(acc, rec.owner) : 'others'
-      waits = there === 'clear' ? null : there === 'unread' ? 'whether the account has a Safe on Ethereum could not be read' : 'the account has another Safe'
+      waits = there === 'clear' ? null : there === 'unread' ? UNREAD_ON_ETHEREUM : 'the account has another Safe'
     }
     if (acc.guardianRecovery !== rec) return null
+    if (waits === UNREAD_ON_ETHEREUM && rec.homeReadyAt && Date.now() - Date.parse(rec.homeReadyAt) > RECOVERY_NONCE_LOST_MS && this.inScope(acc, 'guardian_recovery')) {
+      await this.siblingBackup?.spendLost(acc.accountKey).catch((e) => logErr(`[guardian-recovery] ${tag}: a nonce the network lost on Ethereum could not be spent:`, e))
+      if (acc.guardianRecovery !== rec) return null
+    }
     const state = waits ? 'home_ready' : 'bound'
     if (rec.state === state) return waits
     rec.state = state
@@ -3594,6 +3616,8 @@ export class Operator {
   /** Providers that name different blocks of one number: said once for a kept block, whether they were outvoted or it is open. */
   private noteDisputed(rec: RecoveryRecord, step: RecoveryStep, tag: string): void {
     if (!('disputed' in step) || !step.disputed || !rec.seen || rec.seen.disputed) return
+    // Held by others, each later block is kept in its turn: whoever was outvoted on the first is not said again for each.
+    if (rec.state === 'taken' && step.kind !== 'unread') return
     rec.seen.disputed = true
     this.store.save()
     logErr('[alert]', `recovery on ${tag}: providers disagree on block ${rec.seen.block} (${rec.seen.kind}), ${step.kind === 'unread' ? 'nothing settled, account locked' : `outvoted, it is ${step.kind}`}: ${step.disputed}`)
@@ -3634,8 +3658,9 @@ export class Operator {
    * the person is told, and ops once. The record goes on by its own rules, and a finished recovery before it stays.
    */
   private noteOthers(rec: RecoveryRecord, step: RecoveryStep, tag: string): void {
-    if (step.kind === 'unread' || step.kind === 'held' || step.kind === 'final' || rec.state === 'taken') return
+    if (step.kind === 'held' || step.kind === 'final' || rec.state === 'taken') return
     // It says nothing of who the owners are.
+    if (step.kind === 'unread' && !step.others) return
     if (step.kind === 'seen' && step.seen.kind === 'failed') return
     const landed = step.kind === 'seen' && step.seen.kind === 'taken'
     const others = landed ? step.seen.owners : 'others' in step ? step.others : undefined
@@ -3643,7 +3668,7 @@ export class Operator {
     if (others) rec.others = true
     else delete rec.others
     this.store.save()
-    if (others) logErr('[alert]', `${tag} chain ${rec.chainId}: held by others${landed ? ' (in a block not final yet)' : ''}: the owners are ${others.join(',')}, none of them known for this account, ${landed ? `after a recovery for ${rec.owner}` : `and the recovery to ${rec.owner} never landed; its signed request can still land`}, so the account stays locked`)
+    if (others) logErr('[alert]', `${tag} chain ${rec.chainId}: held by others${landed ? ' (in a block not final yet)' : ''}: the owners are ${others.join(',')}, none of them known for this account, ${landed ? `after a recovery for ${rec.owner}` : step.kind === 'unread' ? 'and a finalize of ours has no outcome yet' : `and the recovery to ${rec.owner} never landed; its signed request can still land`}, so the account stays locked`)
   }
 
   /**

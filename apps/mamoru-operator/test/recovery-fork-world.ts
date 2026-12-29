@@ -56,8 +56,8 @@ export async function startFork(chain: ForkChain) {
   const rpc = (method: string, params: unknown[] = []) => pc.request({ method, params } as never) as Promise<unknown>
 
   /** Signs, hands over the hash, then broadcasts, as the Relayer does. */
-  const send = async (tx: { to: Address; data: Hex }, onSigned?: (hash: Hex, nonce: number) => void, only?: number): Promise<{ hash: Hex; receipt: TransactionReceipt }> => {
-    const req = await wc.prepareTransactionRequest({ account: relayerKey, to: tx.to, data: tx.data, chain: null, type: 'eip1559', ...(only === undefined ? {} : { nonce: only }) } as never)
+  const send = async (tx: { to: Address; data: Hex }, onSigned?: (hash: Hex, nonce: number) => void, only?: { nonce: number }): Promise<{ hash: Hex; receipt: TransactionReceipt }> => {
+    const req = await wc.prepareTransactionRequest({ account: relayerKey, to: tx.to, data: tx.data, chain: null, type: 'eip1559', ...(only ? { nonce: only.nonce } : {}) } as never)
     const serialized = await relayerKey.signTransaction({ ...(req as object), chainId } as never)
     onSigned?.(keccak256(serialized), (req as { nonce: number }).nonce)
     const hash = await pc.sendRawTransaction({ serializedTransaction: serialized })

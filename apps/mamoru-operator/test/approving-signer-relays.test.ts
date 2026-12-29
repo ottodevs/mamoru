@@ -98,6 +98,8 @@ function ethereum(o: { owners?: Address[]; userOps?: boolean; dir?: string; rela
     nonceOf: null as number | null,
     /** What the state of one block says, by its hash: a relayer's nonce, the account's in the EntryPoint, and the Safe's code. */
     count: (_hash: unknown, _from: string) => 1,
+    /** How many the nodes have of the relayer, with those that wait. */
+    pending: 99,
     opNonce: (_hash: unknown) => 0n,
     /** The one the next userOp is signed with. */
     opNow: 0n,
@@ -113,7 +115,7 @@ function ethereum(o: { owners?: Address[]; userOps?: boolean; dir?: string; rela
       return 100n
     },
     getBlock: async () => ({ number: 100n, hash: toHex(100n, { size: 32 }), timestamp: BigInt(Math.floor(Date.now() / 1000)) }),
-    getTransactionCount: async (a: { address: string; blockHash?: Hex; requireCanonical?: boolean }) => (a.requireCanonical ? s.count(a.blockHash, a.address) : 99),
+    getTransactionCount: async (a: { address: string; blockHash?: Hex; requireCanonical?: boolean }) => (a.requireCanonical ? s.count(a.blockHash, a.address) : s.pending),
     estimateGas: async () => 90_000n,
     getLogs: async () => [],
     getTransactionReceipt: async () => s.receipt ?? Promise.reject(new Error('none')),
@@ -989,6 +991,53 @@ describe('RC-40, RC-41: a home that changed its owners, and no Safe on Ethereum 
           }
         }
       }
+    })
+  })
+
+  test('a nonce the network lost is spent by the relayer sending itself nothing: only where no node has one waiting there, from the day\'s budget, and never one of another key', async () => {
+    await pinned(async () => {
+      const r = row('convert ETH on Ethereum')
+      const b = on(r, [SHARED])
+      const { s, bo } = b.e
+      const file = join(b.e.dir, 'bridge-out.json')
+      const disk = () => JSON.parse(readFileSync(file, 'utf8'))
+      const spend = async (e: E = b.e, account = ctx.accountKey) => {
+        const before = e.s.sent.length
+        const said = await quiet(() => refusal(e.bo.backupPort().spendLost(account)))
+        return [said.out, e.s.sent.slice(before)]
+      }
+      const itself = { to: RELAYER, data: '0x' as Hex, gas: 21_000n }
+      s.pending = 41
+      expect(await spend()).toEqual([null, []])
+      s.nonceOf = 41
+      await moved(r, b, 1)
+      // A node has it, waiting or mined.
+      s.pending = 42
+      expect(await spend()).toEqual([null, []])
+      // Nobody has it, nor maybe the one before it. It is of no account, and changes nothing of what was sent for this one.
+      const { onEthereum, spent } = disk()
+      for (const [pending, nonceOf] of [[40, 40], [41, 43]] as const) {
+        Object.assign(s, { pending, nonceOf })
+        expect(await spend()).toEqual([null, [itself]])
+      }
+      expect(disk().onEthereum).toEqual(onEthereum)
+      expect(BigInt(disk().spent.wei)).toBeGreaterThan(BigInt(spent.wei))
+      expect(await spend(b.e, 'another account')).toEqual([null, []])
+      // Not while another send is under way, which may be signing that nonce: the next pass asks again.
+      let free = () => {}
+      const until = new Promise<void>((done) => (free = done))
+      const held = (bo as unknown as { exclusive: (f: () => Promise<void>) => Promise<void> }).exclusive(() => until)
+      expect(await spend()).toEqual([expect.objectContaining({ code: 'BRIDGE_BUSY' }), []])
+      free()
+      await held
+      const other = ethereum({ dir: b.e.dir, relayer: '0x5a7e00000000000000000000000000000000beef' as Address })
+      other.s.pending = 0
+      expect(await spend(other)).toEqual([null, []])
+      // The day's budget is spent: refused, and nothing leaves.
+      const poor = ethereum({ dir: b.e.dir })
+      poor.s.pending = 41
+      ;(poor.bo as unknown as { spend: (wei: bigint) => void }).spend(10n ** 18n)
+      expect(await spend(poor)).toEqual([expect.anything(), []])
     })
   })
 

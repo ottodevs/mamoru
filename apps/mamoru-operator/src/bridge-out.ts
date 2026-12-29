@@ -1770,11 +1770,12 @@ export class BridgeOut {
    * that Safe may be signed or on its way (a sibling setup or its prepare, a conversion, a move on the relayer path): its
    * Safe nonce is the one such an add would sign.
    */
-  backupPort(): { client: PublicClient; relayer: () => Address; send: (tx: { to: Address; data: Hex }, onSigned: (hash: Hex, nonce: number) => void) => Promise<{ hash: Hex; receipt: TransactionReceipt }>; busy: (accountKey: string) => Promise<boolean>; forget: (accountKey: string) => void; unsettled: (accountKey: string, safe: Address, final: { hash: Hex; timestamp: bigint }) => Promise<string | null> } {
+  backupPort(): { client: PublicClient; relayer: () => Address; send: (tx: { to: Address; data: Hex }, onSigned: (hash: Hex, nonce: number) => void) => Promise<{ hash: Hex; receipt: TransactionReceipt }>; busy: (accountKey: string) => Promise<boolean>; forget: (accountKey: string) => void; unsettled: (accountKey: string, safe: Address, final: { hash: Hex; timestamp: bigint }) => Promise<string | null>; spendLost: (accountKey: string) => Promise<void> } {
     return {
       client: this.l1,
       forget: (accountKey) => this.forget(accountKey),
       unsettled: (accountKey, safe, final) => this.unsettled(accountKey, safe, final),
+      spendLost: (accountKey) => this.spendLost(accountKey),
       relayer: () => this.relayer.address,
       send: (tx, onSigned) => this.exclusive(() => this.sendOwnerAdd(tx, onSigned)),
       busy: async (accountKey) => {
@@ -1785,6 +1786,21 @@ export class BridgeOut {
         return this.blocking(this.journal.routes[accountKey])
       },
     }
+  }
+
+  /**
+   * otto/mamoru#613: a transaction the relayer signed for the account and that the network lost keeps its nonce open until the
+   * relayer sends something else, and on Ethereum that can be never. So the relayer sends itself nothing, as any other send of
+   * its own: with the nonce a node gives it, and one at a time, until the lost one is passed. Nothing where a node has one
+   * waiting at that nonce or after it. What an earlier key of the relayer signed is for a person with that key.
+   */
+  private spendLost(accountKey: string): Promise<void> {
+    return this.exclusive(async () => {
+      const nonce = this.journal.onEthereum?.[accountKey]?.sent?.[this.relayer.address]
+      if (nonce === undefined || (await this.l1.getTransactionCount({ address: this.relayer.address, blockTag: 'pending' })) > nonce) return
+      const { hash } = await this.charged(null, { to: this.relayer.address, data: '0x', gas: 21_000n }, () => {})
+      console.log(`[bridge-out] ${accountKey.slice(0, 8)}: nonce ${nonce} of the relayer was signed for it and lost, so the relayer sent itself nothing (${hash})`)
+    })
   }
 
   /** otto/mamoru#508: one owner add on Ethereum from the relayer, charged to the day; `onSigned` runs before the broadcast. */

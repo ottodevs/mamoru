@@ -13,13 +13,16 @@ const SCRIPT = new URL('../scripts/recovery-providers.ts', import.meta.url).path
 const hashOf = (n: bigint): Hex => toHex(n + (1n << 200n), { size: 32 })
 
 type Node = {
-  final?: bigint
+  final?: bigint | 'latest'
   /** Monad, whose head moves between the reads: what it answers for the latest block, one each time and then the last. */
   heads?: bigint[]
   /** How it answers for a hash it does not have: a JSON-RPC error, with the HTTP status it comes with. */
   unknown?: { code: number; message: string; http?: number } | 'answers'
   /** It runs a call by hash in its latest block. */
   ignoresHash?: true
+  /** It has the state of its last blocks alone, and not of the final one. */
+  pruned?: true
+  chain?: Hex
   down?: number
 }
 const refusal: { code: number; message: string; http?: number } = { code: -32000, message: 'header for hash not found' }
@@ -29,8 +32,9 @@ const nodes = new Map<string, Node>()
 const answer = (node: Node, url: string, method: string, params: unknown[]): { result?: unknown; error?: { code: number; message: string }; http?: number } => {
   const top = node.heads ? HEAD + 1_000n : HEAD
   const block = (n: bigint) => ({ number: toHex(n), hash: hashOf(n), timestamp: '0x1', transactions: [] })
-  if (method === 'eth_chainId') return { result: node.heads ? '0x8f' : '0x2105' }
-  if (method === 'eth_getBlockByNumber') return { result: block(params[0] === 'latest' ? (node.heads ? (node.heads.length > 1 ? node.heads.shift()! : node.heads[0]!) : HEAD) : params[0] === 'finalized' ? (node.final ?? HEAD - 6_000n) : BigInt(params[0] as string)) }
+  if (method === 'eth_chainId') return { result: node.chain ?? (node.heads ? '0x8f' : '0x2105') }
+  const latest = () => (node.heads ? (node.heads.length > 1 ? node.heads.shift()! : node.heads[0]!) : HEAD)
+  if (method === 'eth_getBlockByNumber') return { result: block(params[0] === 'latest' ? latest() : params[0] !== 'finalized' ? BigInt(params[0] as string) : node.final === 'latest' ? latest() : (node.final ?? HEAD - 6_000n)) }
   const { blockHash } = params[1] as { blockHash: Hex }
   const known = BigInt(blockHash) - (1n << 200n)
   if (known < 0n || known > top) {
@@ -39,7 +43,9 @@ const answer = (node: Node, url: string, method: string, params: unknown[]): { r
       return { error: { code, message: `${message} (${url})` }, ...(http ? { http } : {}) }
     }
   }
+  if (node.pruned && known < HEAD - 32n) return { error: { code: -32000, message: `historical state 0xab is not available (${url})` } }
   if (method === 'eth_getCode') return { result: '0x6080' }
+  if (method === 'eth_getTransactionCount') return { result: '0x7' }
   const { data } = params[0] as { data: Hex }
   if (data === keccak256(toHex('getBlockNumber()')).slice(0, 10)) return { result: encodeAbiParameters([{ type: 'uint256' }], [node.ignoresHash || known < 0n || known > top ? HEAD : known]) }
   return { result: encodeFunctionResult({ abi: safeAbi, functionName: 'getOwners', result: [SAFE] }) }
@@ -61,13 +67,14 @@ beforeAll(() => {
 })
 afterAll(() => server.stop(true))
 
+const urlOf = (node: Node, i = 0) => {
+  const at = `n${nodes.size}`
+  nodes.set(at, node)
+  return `http://synuser${i}:synpass${i}@127.0.0.1:${server.port}/${at}/synpathkey${i}?apikey=synquerykey${i}`
+}
 /** Runs the script as a person would. The keys are where a provider's URL has them: the path, the query and the user. */
 const script = async (list: Node[], env: Record<string, string> = {}, args = ['--safe', SAFE, '--wait', '0']) => {
-  const urls = list.map((node, i) => {
-    const at = `n${nodes.size}`
-    nodes.set(at, node)
-    return `http://synuser${i}:synpass${i}@127.0.0.1:${server.port}/${at}/synpathkey${i}?apikey=synquerykey${i}`
-  })
+  const urls = list.map(urlOf)
   const proc = Bun.spawn([process.execPath, SCRIPT, ...args], { stdout: 'pipe', stderr: 'pipe', env: { PATH: process.env.PATH!, HOME: '/nonexistent', BASE_RPC_URL: urls[0] ?? '', MAMORU_RPC_TRUSTED: urls.slice(1).join(','), ...env } })
   const [out, err, exit] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited])
   return { exit, lines: `${out}${err}`.split('\n').filter(Boolean) }
@@ -85,10 +92,12 @@ describe('the check of the providers (#613, condition 7)', () => {
   }, SLOW)
 
   test('only "no such block" refuses a hash: whatever else a provider answers proves nothing', async () => {
-    const both = (why: string) => ['code at a hash no block has is refused', 'a call at a hash no block has is refused'].map((l) => `${l}: ${why}`)
+    const both = (why: string) => ['code at a hash no block has is refused', 'a call at a hash no block has is refused', 'a nonce at a hash no block has is refused'].map((l) => `${l}: ${why}`)
     const cases: Array<[NonNullable<Node['unknown']>, string[]]> = [
       [{ code: -32001, message: 'block not found: hash 0xab' }, []],
       [{ code: -32000, message: 'hash 0xab is not currently canonical' }, []],
+      // Monad's nodes, with the code of a request they do not understand.
+      [{ code: -32602, message: 'Block requested not found. Request might be querying historical state that is not available. If possible, reformulate query to point to more recent blocks' }, []],
       // The same with an HTTP status of its own.
       [{ code: -32000, message: 'Unknown block', http: 400 }, []],
       ['answers', both('it answered for a block that does not exist')],
@@ -109,7 +118,7 @@ describe('the check of the providers (#613, condition 7)', () => {
     const [ignores, eager, slow] = await Promise.all([script([{ ignoresHash: true }]), script([{ final: HEAD }]), script([{ final: HEAD - 9_500n }])])
     expect(failed(ignores.lines)).toEqual(['a call by hash runs in that block: it ran in another block'])
     // Base has a block every 200 ms: 1,500 of them are 5 minutes and 9,000 are 30.
-    expect(failed(eager.lines)).toEqual(['finality is 0 blocks behind the head: under 1500: it calls blocks final that are not'])
+    expect(failed(eager.lines)).toEqual(['finality is 0 blocks behind the head: under 1500: it calls blocks final that are not, or its nodes are not at one block'])
     expect(failed(slow.lines)).toEqual(['finality is 9500 blocks behind the head: over 9000'])
   }, SLOW)
 
@@ -118,9 +127,20 @@ describe('the check of the providers (#613, condition 7)', () => {
     // 200 blocks went by during the pause.
     const good = await script([{ heads: [HEAD, HEAD + 200n], final: HEAD + 198n }], {}, monad)
     expect([failed(good.lines), good.lines.filter((l) => l.includes('finality is'))]).toEqual([[], ['     ok   finality is 2 blocks behind the head']])
-    // A block between the two reads does not make it two behind.
-    const eager = await script([{ heads: [HEAD, HEAD + 201n, HEAD + 200n], final: HEAD + 200n }], {}, monad)
-    expect(failed(eager.lines)).toEqual(['finality is 0 blocks behind the head: under 1: it calls blocks final that are not'])
+    // The head moves a block between each two reads: what it calls final is its head all the same.
+    const moving = Array.from({ length: 60 }, (_, i) => HEAD + 200n + BigInt(i))
+    const eager = await script([{ heads: [HEAD, ...moving], final: 'latest' }], {}, monad)
+    expect(failed(eager.lines)).toEqual([expect.stringMatching(/^finality is [01] blocks behind the head: under 2: it calls blocks final that are not, or its nodes are not at one block$/)])
+    // One that answers so late that the chain moved as much as finality takes proves nothing.
+    const late = await script([{ heads: [HEAD, ...Array.from({ length: 200 }, (_, i) => HEAD + 200n + 2n * BigInt(i))], final: 'latest' }], {}, monad)
+    expect(failed(late.lines)).toEqual(['finalized block: too slow, or behind itself: a block it calls final cannot be told from its head'])
+  }, SLOW)
+
+  test('on Ethereum the state of the final block is asked for: a node that keeps only its last ones cannot say that nothing is on its way', async () => {
+    const ethereum = (node: Node) => script([], { MAMORU_L1_RPC_URL: urlOf({ chain: '0x1', final: HEAD - 68n, ...node }) }, ['--safe', SAFE, '--chain', '1', '--wait', '0'])
+    const [good, pruned] = await Promise.all([ethereum({}), ethereum({ pruned: true })])
+    expect([good.exit, failed(good.lines)]).toEqual([0, []])
+    expect([pruned.exit, failed(pruned.lines)]).toEqual([1, ['state and nonces of the final block by its hash: JSON-RPC error -32000']])
   }, SLOW)
 
   test('nothing of a URL is printed, whatever fails and wherever it does', async () => {
