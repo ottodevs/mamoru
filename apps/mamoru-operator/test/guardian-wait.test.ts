@@ -5,6 +5,7 @@ import { address, baseRegistry } from '@mamoru/registry'
 import { RECOVERY_MODULE, recoveryTypedData } from '@mamoru/account/guardian'
 import { BackupOwnerRefusal } from '../src/backup-owner.ts'
 import { type RecoveryRecord } from '../src/guardian-recovery.ts'
+import { GUARDIAN_MAX_OWN } from '../src/guardian.ts'
 import { account, code, DAY, file, fresh, holding, later, live, LONG, owner, recoverBody, SAFE, SAFE7579, SENTINEL, setUpBody, SIGNER, T0, waiting, world, type World } from './guardian-world.ts'
 import { approve, coordinates } from './recovery-fork-world.ts'
 
@@ -138,11 +139,19 @@ describe('a recovery on the 14-day module', () => {
     const one = world({ on: [LONG], held: { [LONG]: waiting } })
     const c = await one.guardian.prepareCancel(account)
     one.chain.held.get(LONG)!.request = null
-    expect(await code(one.guardian.prepareRemove(account, { guardian: file.address }))).toBe('GUARDIAN_CANCEL_HELD')
-    one.chain.nonce += 1n
     expect(await code(one.guardian.prepareRemove(account, { guardian: file.address }))).toBe('ok')
-    // Nothing waits, so it says that it is done, with nothing sent; the removal is still held.
-    expect([one.guardian.held(), await code(one.guardian.submit(account, 'cancel', approve(live, c))), one.guardian.held(), one.sent]).toEqual([2, 'ok', 1, []])
+    // Nothing waits, so it says that it is done, with nothing sent and nothing spent; the removal is still held.
+    expect([one.guardian.held(), await code(one.guardian.submit(account, 'cancel', approve(live, c))), one.guardian.held(), one.sent]).toEqual([2, 'ok', 2, []])
+
+    // As many as an account can have for one module, and the one of the other module stays.
+    const many = world({ on: [RECOVERY_MODULE, LONG], held: { [RECOVERY_MODULE]: waiting, [LONG]: waiting } })
+    const kept = await many.guardian.prepareCancel(account, { module: LONG })
+    for (let n = 0n; n <= GUARDIAN_MAX_OWN; n++) {
+      many.chain.nonce = 20n + n
+      await many.guardian.prepareCancel(account, { module: RECOVERY_MODULE })
+    }
+    many.chain.nonce = BigInt(kept.tx.nonce)
+    expect([many.guardian.held(), await code(many.guardian.submit(account, 'cancel', approve(live, kept)))]).toEqual([GUARDIAN_MAX_OWN + 1, 'ok'])
   })
 
   test('a cancel that names no module: the one that waits, on whichever, with its end; with two, or none seen, nothing is chosen', async () => {

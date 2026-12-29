@@ -678,8 +678,11 @@ describe('RC-04: what is checked right before the send, by itself', () => {
         if (sends(b) && left === 1) b.w.knobs.module = { ...b.w.knobs.module, request: { executeAfter: 2_000_000_000n, newOwners: [SHARED] } } as never
         return left
       }
-      expect({ name, ...(await go(r, b)) }).toEqual({ name, status: 409, code: 'RECOVERY_PENDING' })
+      const said = (await quiet(() => r.submit(b, named(K2), sign(b.t as never, K2)).then(() => null, (e: Error & { code?: string }) => e))).out
+      expect([name, said?.code, said?.message]).toEqual([name, 'RECOVERY_PENDING', 'a recovery is waiting on this account: cancel it first, then try again. This approval is used up: approve again'])
       expect(targets(b)).toEqual([SIGNER_FACTORY])
+      // The proxy was paid for, so the approval is spent.
+      expect(await go(r, b)).toEqual(NOT_FOUND)
     }
   })
 
