@@ -32,7 +32,8 @@ export const atTwap = (obs: Observation): Observation => ({ ...obs, pools: obs.p
 
 /**
  * SP-06: the account as the stop reads it, or null when a part of it was not read. At the TWAP. `obs`: without the savings
- * layer (`bucketObs`). A pool the policy does not weigh and the account is not in needs no price.
+ * layer (`bucketObs`). A pool the policy does not weigh and the account is not in needs no price, nor does dust of its token:
+ * anybody can send that.
  */
 export function stopValueOf(obs: Observation, policy: PolicyVersion): StopValue | null {
   const names = new Set<string>(policy.buckets.flatMap((b) => b.pools))
@@ -41,7 +42,7 @@ export function stopValueOf(obs: Observation, policy: PolicyVersion): StopValue 
   const savings = policy.savingsAsset
   const used = (name: string): boolean => {
     const p = obs.pools.find((x) => x.name === name)
-    return policy.buckets.some((b) => b.pools.includes(name as never) && b.preference > 0) || obs.positions.some((x) => x.pool === name && x.liquidity > 0n) || (!!p && (obs.balances[volatileOf(p, savings)] ?? 0n) > 0n)
+    return policy.buckets.some((b) => b.pools.includes(name as never) && b.preference > 0) || obs.positions.some((x) => x.pool === name && x.liquidity > 0n) || (!!p && inSavings(p, volatileOf(p, savings), obs.balances[volatileOf(p, savings)] ?? 0n, savings) >= DEFAULT_MIN_ENTRY)
   }
   if ([...names].some((name) => used(name) && (obs.pools.find((p) => p.name === name)?.twapTick ?? null) === null)) return null
   const priced = atTwap(obs)

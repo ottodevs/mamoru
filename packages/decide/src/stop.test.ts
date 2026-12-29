@@ -517,6 +517,10 @@ describe('where it stands is not known (SP-07): only the way out is proposed', (
     const noTwap = (x: Observation, name: string): Observation => ({ ...x, pools: x.pools.map((p) => (p.name === name ? { ...p, twapTick: null } : p)) })
     expect(stopValueOf(noTwap(o, WETH.name), ON)).toBeNull()
     expect(stopValueOf(noTwap(o, POOLS[0]!.name), ON)!.value).toBe(valueOf(o).value)
+    // Nor does a unit of it that somebody sent; what is worth something needs its price.
+    const sent = (usdt: bigint) => noTwap({ ...o, balances: { ...o.balances, USDT: usdt } }, POOLS[0]!.name)
+    expect(stopValueOf(sent(90_000n), ON)).not.toBeNull()
+    expect(stopValueOf(sent(110_000n), ON)).toBeNull()
     expect(stopValueOf(noTwap({ ...o, positions: [...o.positions, position(POOLS[0]!, 9n, 100n * USDC)] }, POOLS[0]!.name), ON)).toBeNull()
   })
 })
