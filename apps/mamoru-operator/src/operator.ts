@@ -150,8 +150,8 @@ export type AuthorizationSnapshot = {
   deactivated: string | null
   /** otto/mamoru#617: what the owner chose and how far it is, or null for an operator that reads no choices. */
   strategy: StrategyReport | null
-  /** otto/mamoru#553 (spec 021 SP-09): its automatic stop, or null when it has none. */
-  stop: StopReport | null
+  /** otto/mamoru#553 (spec 021 SP-09): its automatic stop, or why it has none. */
+  stop: StopReport
 }
 
 /**

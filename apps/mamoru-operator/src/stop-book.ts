@@ -243,7 +243,9 @@ export function nextStop(kept: StopAccount | undefined, r: StopNow, policy: Poli
   if (why !== null) {
     const at = kept.lost?.at ?? r.now
     if (stop.rearmAt !== undefined && stop.rearmAt > at && r.now >= stop.rearmAt) return start(kept.on, `starts again at ${usd(r.value)}, because somebody asked for it after ${why}`, true)
-    const next: StopAccount = { ...kept, lost: { at, why } }
+    // What came in is in the value it starts from: kept until then, a stranger's dust would only fill the file.
+    const { came: _c, ...rest } = kept
+    const next: StopAccount = { ...rest, lost: { at, why }, ...(later.length ? { came: later } : {}) }
     return { next, stop: null, unread: `${why}, and nobody has started its high again`, save: !kept.lost, ...(kept.lost ? {} : { said: [{ alert: true, text: `has no high to measure from: ${why}. Nothing is bought or sold for it until a later stop.rearmAt starts it again` }] }) }
   }
   const book = kept.book!

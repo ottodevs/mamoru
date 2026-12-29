@@ -826,6 +826,27 @@ describe('a book that is gone or cannot be this one: no trade until somebody sta
     }
   })
 
+  test('while it is lost, what comes in is not piled up in the file: it is in the value it starts from', async () => {
+    const said = alerts()
+    try {
+      const w = world()
+      await w.review(SETTLED)
+      w.acc.stop!.book = undefined
+      for (let i = 0; i < 30; i++) {
+        w.deposit(1)
+        w.later(FINAL + 10)
+        await w.review({ ...SETTLED, usdc: i + 1 })
+        expect((w.acc.stop!.came ?? []).length).toBeLessThanOrEqual(1)
+      }
+      w.set({ ...STOP, rearmAt: T0 + 40 * 3_600 })
+      w.later(300, 40 * 3_600)
+      expect((await w.review({ ...SETTLED, usdc: 30 })).share).toBe(6000)
+      expect(w.high).toBeCloseTo(1_030, 2)
+    } finally {
+      said.stop()
+    }
+  })
+
   test('a readable book is one a review could have written, with every field it can have', async () => {
     const w = world({ ...STOP, reentry: 'ema' })
     await w.review({ stable: 500, each: 250 })
