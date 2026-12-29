@@ -155,15 +155,28 @@ describe('monad registry', () => {
   })
 })
 
+const V5_UNDEPLOYED = 'MamoruActionPolicyV5'
+
+describe('MamoruActionPolicyV5 (otto/mamoru#410)', () => {
+  test('is named on the two chains with action-policy accounts, with no address, and not on Ethereum', () => {
+    for (const r of [baseRegistry, monadRegistry]) {
+      expect(isDeployed('MamoruActionPolicyV5', r), r.chain).toBe(false)
+      expect(() => address('MamoruActionPolicyV5', r), r.chain).toThrow()
+    }
+    expect(ethereumRegistry.undeployed).toEqual([])
+  })
+})
+
 describe('MamoruActionPolicyV2 (spec 007, otto/mamoru#151)', () => {
   test('is deployed on Base at the address and code hash read on chain; the guardian is an EOA, not an entry', () => {
     // otto/mamoru#213: MamoruPauseGate is named before its deployment (contracts/action-policy/script/DeployPauseGate.s.sol).
     // otto/mamoru#251: MamoruPauseGate re-deployed bound to V3 on Base 2026-11-01 (DeployPauseGate.s.sol, nonce 5) and pinned.
     // otto/mamoru#293, #348: spec 010's T7 (deployed 2 Nov, guardian era) is retired unused; A1 is pinned as T8 (3 Nov).
-    expect(baseRegistry.undeployed).toEqual([])
+    // otto/mamoru#410: MamoruActionPolicyV5 is named before its deployment (contracts/action-policy/script/DeployV5.s.sol).
+    expect(baseRegistry.undeployed).toEqual([V5_UNDEPLOYED])
     expect(address('MamoruPauseGate', baseRegistry)).toBe('0xf939c0FF7F095BA2ED7DDaaCD2D75da9A8cdF4e7')
     // otto/mamoru#214: deployed on Monad 2026-10-27 (DeployMonad.s.sol) and pinned.
-    expect(monadRegistry.undeployed).toEqual([])
+    expect(monadRegistry.undeployed).toEqual([V5_UNDEPLOYED])
     expect(isDeployed('MamoruGasPolicy', monadRegistry)).toBe(true)
     expect(address('MamoruGasPolicy', monadRegistry)).toBe('0xD62ab993c37A0b48E4593d83aF6C3555fc1B34fe')
     expect(address('MamoruActionPolicyV2', monadRegistry)).toBe('0xc50408916C253B9E9EeBC0308813eD6B470466Ac')
@@ -270,9 +283,9 @@ describe('spec 010 A1 pinned as T8 (otto/mamoru#348)', () => {
     MamoruRemoteInit: ['0x57f2B890A42F49E2994820d292623Ebf3061a41c', '0xa25cf797c2f5afbaf601a82a0a52932ff43b4fc30a47ff082b793585b94afa1a'],
   } as const
 
-  test('Base, Ethereum and Monad pin the same five contracts at the same addresses and code hashes; nothing is undeployed', () => {
+  test('Base, Ethereum and Monad pin the same five contracts at the same addresses and code hashes; none of the five is undeployed', () => {
     for (const r of registries) {
-      expect(r.undeployed, r.chain).toEqual([])
+      for (const name of r.undeployed) expect(Object.keys(T8), r.chain).not.toContain(name)
       for (const [name, [a, h]] of Object.entries(T8)) {
         expect(address(name, r), `${r.chain} ${name}`).toBe(a)
         expect(entry(name, r).codeHash, `${r.chain} ${name}`).toBe(h)

@@ -37,6 +37,16 @@ export function withPinnedV6Base(registry: Registry = baseRegistry): Registry {
   return { ...registry, entries: [...entries, ...pins.map((p) => ({ ...p, kind: 'smart-sessions-policy', role: 'fixture', codeHash: `0x${'00'.repeat(32)}` }) as never)] }
 }
 
+/** otto/mamoru#410: `registry` as it will be once MamoruActionPolicyV5 is deployed and pinned there. A made-up address. */
+export const V5_FAKE: Address = getAddress(`0x${'55'.repeat(20)}`)
+export function withPinnedV5(registry: Registry): Registry {
+  return {
+    ...registry,
+    undeployed: registry.undeployed.filter((n) => n !== 'MamoruActionPolicyV5'),
+    entries: [...registry.entries.filter((e) => e.name !== 'MamoruActionPolicyV5'), { name: 'MamoruActionPolicyV5', kind: 'smart-sessions-policy', role: 'fixture', address: V5_FAKE, codeHash: `0x${'00'.repeat(32)}` } as never],
+  }
+}
+
 export function fixtureInput(): RemoteSafeInput {
   const backup: Address = '0x000000000000000000000000000000000000bacc'
   return {

@@ -5,6 +5,7 @@ export { conservadorLabV6, conservadorLiveV6, preferenceTotal, V6_POOLS } from '
 export { conservadorLabV7, conservadorLiveV7, V7_VAULTS, v7EnginePolicy } from './policies-v7.ts'
 export { conservadorLabV8, conservadorLiveV8, V8_MIGRATES_FROM, V8_POOLS } from './policies-v8.ts'
 export { conservadorLabV9, conservadorLiveV9, V9_CHOSEN_FROM, V9_POOLS } from './policies-v9.ts'
+export { conservadorLabV10, conservadorLiveV10, V10_MIGRATES_FROM } from './policies-v10.ts'
 export { conservadorV1, conservadorLabV1, conservadorLabGuardsV1, conservadorLabGeometryV1, FALL_FREEZE_DEFAULTS, conservadorLiveV1, conservadorLiveV2, labWethUsdcV1, POLICIES, hasManageAny, withTestOverrides } from './policies.ts'
 export {
   assertPolicyChain,
@@ -88,7 +89,7 @@ export {
   type RegistryPool,
   type RegistryPoolEntry,
 } from './one-auth-v4.ts'
-export { labWmonUsdcMonadV1, labWmonUsdcMonadV6, liveWmonUsdcMonadV6, MONAD_LAB_POLICIES, sleeveEnginePolicy } from './policies-monad.ts'
+export { labWmonUsdcMonadV1, labWmonUsdcMonadV6, liveWmonUsdcMonadV6, liveWmonUsdcMonadV7, MONAD_LAB_POLICIES, sleeveEnginePolicy } from './policies-monad.ts'
 export {
   conservadorLabV4,
   conservadorLabV5,

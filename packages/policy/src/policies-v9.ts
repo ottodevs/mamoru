@@ -52,4 +52,4 @@ export const conservadorLiveV9: PolicyVersion = {
 export const conservadorLabV9: PolicyVersion = { ...conservadorLiveV9, policyId: 'conservador-lab-v9', chain: 'fork' }
 
 /** The policies whose accounts can choose it (spec 019 ST-02): the ones with Stable in vaults, and their lab twins. */
-export const V9_CHOSEN_FROM: ReadonlySet<string> = new Set(['v7', 'v8'].flatMap((v) => [`conservador-live-${v}`, `conservador-lab-${v}`]))
+export const V9_CHOSEN_FROM: ReadonlySet<string> = new Set(['v7', 'v8', 'v10'].flatMap((v) => [`conservador-live-${v}`, `conservador-lab-${v}`]))

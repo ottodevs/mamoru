@@ -6,7 +6,7 @@
 import { encodePacked, hexToBigInt, isAddressEqual, keccak256, zeroAddress } from 'viem'
 import { ReasonError, type AccountContext, type Address, type Hex, type RemoteSpec } from '@mamoru/domain'
 import { address, monadRegistry, type Registry } from '@mamoru/registry'
-import { computeCaps, grantKey, instantiateGrant, MONAD_GAS_CAPS, ONE_AUTH_V4_REMOTE, oneAuthV4Deployment, policyHash, policyRegistry, retargetToPolicy, V4_CHAIN_BY_DOMAIN, V4_DOMAIN_BY_CHAIN, V4_HOME_CHAINS, V4_POOLS_MONAD, v4BudgetCaps, withActionPolicy, liveWmonUsdcMonadV6, type PolicyVersion, type SessionGrant } from '@mamoru/policy'
+import { computeCaps, grantKey, instantiateGrant, MONAD_GAS_CAPS, ONE_AUTH_V4_REMOTE, oneAuthV4Deployment, policyHash, policyRegistry, retargetToPolicy, V4_CHAIN_BY_DOMAIN, V4_DOMAIN_BY_CHAIN, V4_HOME_CHAINS, V4_POOLS_MONAD, v4BudgetCaps, withActionPolicy, liveWmonUsdcMonadV6, liveWmonUsdcMonadV7, type PolicyVersion, type SessionGrant } from '@mamoru/policy'
 import { ownerStateOf, v4Remote, type V4Remote } from '../one-auth/index.ts'
 import { accountSetup, counterfactualAddress } from '../recovery/index.ts'
 import { webAuthnSigner, type SafeSetup, type WebAuthnSigner } from '../safe/index.ts'
@@ -27,12 +27,23 @@ export function monadV6Deployed(registry: Registry = monadRegistry): PolicyVersi
   })
 }
 
+/**
+ * otto/mamoru#410: `liveWmonUsdcMonadV7`, the same on MamoruActionPolicyV5. Fails (POLICY_TARGET_NOT_IN_REGISTRY) while the
+ * Monad registry does not pin V5, so nobody is offered a Safe on it before it is on chain.
+ */
+export function monadV7Deployed(registry: Registry = monadRegistry): PolicyVersion {
+  return withActionPolicy(liveWmonUsdcMonadV7, address('MamoruActionPolicyV5', registry), [V4_POOLS_MONAD.growth], {
+    gasPolicy: { address: address('MamoruGasPolicy', registry), caps: MONAD_GAS_CAPS },
+    contractVersion: 5,
+  })
+}
+
 export type RemoteSafeInput = {
   /** The Base account's owners, salt nonce and passkey: the remote Safe has the same owner. */
   owners: Address[]
   saltNonce: bigint
   webauthn: WebAuthnSigner | null
-  /** A deployed remote policy (`monadV6Deployed`): MamoruActionPolicyV3 the only action policy of every grant. */
+  /** A deployed remote policy (`monadV6Deployed`, `monadV7Deployed`): MamoruActionPolicyV3 or V5 the only action policy of every grant. */
   policy: PolicyVersion
   /** The remote operator's session key. */
   sessionKey: Address
@@ -72,7 +83,7 @@ export function remoteSafe(input: RemoteSafeInput): RemoteSafe {
   const { policy } = input
   const registry = policyRegistry(policy)
   const d = v4DeploymentOf(policy)
-  if (!d || policy.actionPolicy?.contractVersion !== 3) throw new ReasonError('SESSION_ACTION_POLICY_MISSING', `${policy.policyId}: a remote Safe needs MamoruActionPolicyV3 and MamoruGasPolicy`)
+  if (!d || (policy.actionPolicy?.contractVersion !== 3 && policy.actionPolicy?.contractVersion !== 5)) throw new ReasonError('SESSION_ACTION_POLICY_MISSING', `${policy.policyId}: a remote Safe needs MamoruActionPolicyV3 or V5 and MamoruGasPolicy`)
   if (!policy.session.grants.length || policy.session.grants.some((g) => !g.actionPolicyOnly || g.perPosition)) {
     throw new ReasonError('SESSION_ACTION_POLICY_MISMATCH', `${policy.policyId}: every grant of a remote Safe is actionPolicyOnly and not per position`)
   }
@@ -140,6 +151,7 @@ export function baseKeyOf(remoteKey: string, chainId: number): string | null {
 export function remotePolicyFor(spec: Pick<RemoteSpec, 'chainId' | 'policyId'>, registry: Registry = monadRegistry): PolicyVersion {
   if (spec.chainId !== registry.chainId) throw new ReasonError('REMOTE_SAFE_MISMATCH', `remote spec for chain ${spec.chainId}, registry of ${registry.chainId}`)
   if (spec.chainId === 143 && spec.policyId === liveWmonUsdcMonadV6.policyId) return monadV6Deployed(registry)
+  if (spec.chainId === 143 && spec.policyId === liveWmonUsdcMonadV7.policyId) return monadV7Deployed(registry)
   throw new ReasonError('REMOTE_SAFE_MISMATCH', `no remote policy ${spec.policyId} on chain ${spec.chainId}`)
 }
 

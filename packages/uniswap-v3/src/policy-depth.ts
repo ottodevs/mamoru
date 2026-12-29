@@ -74,3 +74,70 @@ export async function policyDepthIn(r: DepthReads, token0: Address, token1: Addr
   else up = quoteAtTick(clamp(r.tick + band), up, token1, token0)
   return up < down ? up : down
 }
+
+// ---------------------------------------------------------------- MamoruActionPolicyV5 (otto/mamoru#410)
+
+/** MamoruV5Depth.IMPACT_DIVISOR: one operation may move the price a tenth of the signed band, at least one tick. */
+export const V5_IMPACT_DIVISOR = 10
+
+/** MamoruV5Depth.impactTicks. */
+export function impactTicks(bandTicks: number): number {
+  return Math.max(Math.trunc(bandTicks / V5_IMPACT_DIVISOR), 1)
+}
+
+/** What `MamoruV5Depth.depth` reads: DepthReads, the observations the pool holds and its liquidity accumulator. */
+export type OpDepthReads = DepthReads & {
+  /** `slot0().observationCardinality`: the ring held, not the one asked for. */
+  observationCardinality: number
+  /** `observe([window, 0])`'s second value: seconds per liquidity, `window` seconds ago and now. */
+  secondsPerLiquidityX128: readonly [ago: bigint, now: bigint]
+}
+
+const MIN_SQRT = sqrtRatioAtTick(MIN_TICK)
+const MAX_SQRT = sqrtRatioAtTick(MAX_TICK)
+const U128_MAX = (1n << 128n) - 1n
+const U160 = 1n << 160n
+
+/** MamoruV5Depth._walk: what selling token1 (up) or token0 (down) takes to move the price `n` ticks from the exact spot. */
+async function opWalk(r: OpDepthReads, cap: bigint, n: number, up: boolean): Promise<bigint> {
+  let sp = r.sqrtPriceX96
+  const ratio = sqrtRatioAtTick(-n)
+  let end = up ? (sp * Q96) / ratio : (sp * ratio + Q96 - 1n) / Q96
+  if (end > MAX_SQRT) end = MAX_SQRT
+  if (end < MIN_SQRT) end = MIN_SQRT
+  let liq = r.liquidity
+  let b = Math.trunc(r.tick / r.tickSpacing) * r.tickSpacing
+  if (r.tick < 0 && r.tick % r.tickSpacing !== 0) b -= r.tickSpacing
+  if (up) b += r.tickSpacing
+  let d = 0n
+  for (;;) {
+    let sb = sqrtRatioAtTick(clamp(b))
+    const last = up ? sb >= end : sb <= end
+    if (last) sb = end
+    const l = liq > cap ? cap : liq > 0n ? liq : 0n
+    d += up ? amount1For(sp, sb, l) : amount0For(sb, sp, l)
+    if (last) return d > U128_MAX ? U128_MAX : d
+    const net = await r.liquidityNet(b)
+    liq = up ? liq + net : liq - net
+    sp = sb
+    b = up ? b + r.tickSpacing : b - r.tickSpacing
+  }
+}
+
+/**
+ * Mirrors `MamoruV5Depth.depth(pool, token0, token1, bandTicks, window, ring, in1, down, up)`, both directions at once: what
+ * one operation (all the priced calls of one block timestamp together) may be worth, in the budget unit, selling token0
+ * (`down`) or token1 (`up`). A swap has its own direction's; a mint or increase the smaller. The policy counts each value
+ * one unit up, so a value passes when it is under the depth. test/fixtures/v5-op-depth.json holds both to the same states.
+ */
+export async function policyOpDepth(r: OpDepthReads, token0: Address, token1: Address, bandTicks: number, window: number, ring: number, in1: boolean): Promise<{ down: bigint; up: bigint }> {
+  if (r.observationCardinality < ring) return { down: 0n, up: 0n }
+  const delta = (((r.secondsPerLiquidityX128[1] - r.secondsPerLiquidityX128[0]) % U160) + U160) % U160
+  const cap = delta === 0n ? 0n : (BigInt(window) << 128n) / (delta + BigInt(window) + 1n)
+  const n = impactTicks(bandTicks)
+  let down = await opWalk(r, cap, n, false)
+  let up = await opWalk(r, cap, n, true)
+  if (in1) down = quoteAtTick(clamp(r.tick - n), down, token0, token1)
+  else up = quoteAtTick(clamp(r.tick + n + 1), up, token1, token0)
+  return { down, up }
+}

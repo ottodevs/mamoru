@@ -1,7 +1,7 @@
 import { isChainId } from '@mamoru/domain'
 import { oneAuthV4RemoteMonad } from './one-auth-v4.ts'
 import { FALL_FREEZE_DEFAULTS } from './policies.ts'
-import { liveWmonUsdcMonadV6 } from './policies-monad.ts'
+import { liveWmonUsdcMonadV6, liveWmonUsdcMonadV7 } from './policies-monad.ts'
 import type { LazyRerange, PolicyVersion } from './types.ts'
 
 /**
@@ -506,7 +506,7 @@ export function exposureCovers(p: Pick<PolicyVersion, 'buckets'>): boolean {
 }
 
 /** otto/mamoru#552: the live policies `exposure` does not reach (no Stable bucket): their Safes keep their volatile exposure. */
-export const EXPOSURE_NOT_COVERED: readonly string[] = [liveWmonUsdcMonadV6, oneAuthV4RemoteMonad].filter((p) => !exposureCovers(p)).map((p) => p.policyId)
+export const EXPOSURE_NOT_COVERED: readonly string[] = [liveWmonUsdcMonadV6, liveWmonUsdcMonadV7, oneAuthV4RemoteMonad].filter((p) => !exposureCovers(p)).map((p) => p.policyId)
 
 /** The confirm screen's line for what an exposure change leaves as it is. */
 function exposureNotCoveredLine(): string {

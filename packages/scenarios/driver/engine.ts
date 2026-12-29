@@ -346,10 +346,10 @@ const ETH_PRICE_POOL = 'pool:WETH/USDC/3000'
 export const CCTP_DOMAIN_BY_CHAIN: Readonly<Record<number, number>> = { 143: 15, 8453: 6 }
 /**
  * otto/mamoru#251: MamoruActionPolicyV3 keeps every V2 path as it is (increase, the guardian pause, the swap deadline, the
- * exit range without the anchor), so whatever the engine does for V2 it does for V3.
+ * exit range without the anchor), so whatever the engine does for V2 it does for V3. V5 (otto/mamoru#410) keeps V3's.
  */
 function atLeastV2(ap: PolicyVersion['actionPolicy'] | undefined): ap is NonNullable<PolicyVersion['actionPolicy']> {
-  return ap?.contractVersion === 2 || ap?.contractVersion === 3 || ap?.contractVersion === 4
+  return ap?.contractVersion === 2 || ap?.contractVersion === 3 || ap?.contractVersion === 4 || ap?.contractVersion === 5
 }
 
 /**

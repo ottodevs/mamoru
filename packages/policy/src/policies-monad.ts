@@ -98,6 +98,15 @@ export const liveWmonUsdcMonadV6: PolicyVersion = {
 export const labWmonUsdcMonadV6: PolicyVersion = { ...liveWmonUsdcMonadV6, policyId: 'lab-wmon-usdc-monad-v6', chain: 'fork' }
 
 /**
+ * otto/mamoru#410: liveWmonUsdcMonadV6 on MamoruActionPolicyV5 (`monadV7Deployed`, contractVersion 5). WMON/USDC holds about
+ * 7,400 USDC within 1 %, so V3 refused every swap of a Safe whose daily budget was above that, however small the swap.
+ * Another id because the policy's hash salts the sessions a remote Safe's address commits to.
+ */
+export const liveWmonUsdcMonadV7: PolicyVersion = { ...liveWmonUsdcMonadV6, policyId: 'live-wmon-usdc-monad-v7' }
+
+const SLEEVE_ENGINE_IDS: ReadonlySet<string> = new Set([liveWmonUsdcMonadV6.policyId, labWmonUsdcMonadV6.policyId, liveWmonUsdcMonadV7.policyId])
+
+/**
  * otto/mamoru#347: how the engine runs a remote Safe's money. Every bridge brings the Safe new USDC, so it allocates on
  * target weights as Base does since v2: an entry tops up the held position (#171) instead of stopping at the first one.
  * `first-entry`, inherited from conservadorV1, left every bridge after the first idle (24.77 USDC on 2 Nov 2026). Kept
@@ -109,7 +118,7 @@ const sleeveEngines = new WeakMap<PolicyVersion, PolicyVersion>()
 
 /** `p` as the engine runs it: a remote Safe's policy with SLEEVE_ENGINE, any other policy unchanged. Same object per `p`. */
 export function sleeveEnginePolicy(p: PolicyVersion): PolicyVersion {
-  if (p.policyId !== liveWmonUsdcMonadV6.policyId && p.policyId !== labWmonUsdcMonadV6.policyId) return p
+  if (!SLEEVE_ENGINE_IDS.has(p.policyId)) return p
   let e = sleeveEngines.get(p)
   if (!e) {
     e = { ...p, ...SLEEVE_ENGINE }

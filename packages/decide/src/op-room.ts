@@ -14,7 +14,8 @@ import { inSavings } from './value.ts'
  * A pool without a bound in `opRoom` is left as it is.
  *
  * V4 values the op at the edge of its range (the TWAP band hull, a few band widths from the spot at most); the
- * operator's 20% margin on the room covers that for every V4 band (100 ticks, ~1%, at most today).
+ * operator's 20% margin on the room covers that for every V4 band (100 ticks, ~1%, at most today). V5 (MamoruV5Depth, a
+ * tenth of the band) values it the same way; contracts/action-policy/test/fixtures/v5-op-depth.json holds both to it.
  */
 export function fitOpRoom(p: Proposal, obs: Observation, savings: RegistryName, floor: { entry: bigint; sale: bigint }): Proposal | null {
   if (p.kind !== 'enter_swap' && p.kind !== 'enter_mint' && p.kind !== 'increase_liquidity') return p

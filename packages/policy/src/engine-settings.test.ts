@@ -27,7 +27,8 @@ import { conservadorLabV4, conservadorLiveV4, conservadorLiveV5 } from './polici
 import { conservadorLiveV6 } from './policies-v6.ts'
 import { conservadorLiveV7 } from './policies-v7.ts'
 import { conservadorLiveV8 } from './policies-v8.ts'
-import { liveWmonUsdcMonadV6 } from './policies-monad.ts'
+import { conservadorLiveV10 } from './policies-v10.ts'
+import { liveWmonUsdcMonadV6, liveWmonUsdcMonadV7 } from './policies-monad.ts'
 import { oneAuthV4Live, oneAuthV4RemoteMonad } from './one-auth-v4.ts'
 import { V4_GAS_CAPS, V4_POOLS, withActionPolicy } from './v4-grants.ts'
 import type { PolicyVersion } from './types.ts'
@@ -419,7 +420,7 @@ describe('exposure (otto/mamoru#552)', () => {
   })
 
   test('the confirm screen says what moves and what does not: a cut sells, the brake closes the Base pools, a rise buys back', () => {
-    const notCovered = 'not covered: the Monad WMON/USDC sleeves (live-wmon-usdc-monad-v6, one-auth-v4-remote) have no Stable bucket and keep their whole WMON exposure, and a Base account\'s Monad bucket keeps its weight, so USDC can still be bridged to it; to leave Monad, exit chain 143'
+    const notCovered = 'not covered: the Monad WMON/USDC sleeves (live-wmon-usdc-monad-v6, live-wmon-usdc-monad-v7, one-auth-v4-remote) have no Stable bucket and keep their whole WMON exposure, and a Base account\'s Monad bucket keeps its weight, so USDC can still be bridged to it; to leave Monad, exit chain 143'
     const cut = riskyChanges(DEFAULT_ENGINE_SETTINGS, withX({ volatileBps: 6000 }))
     expect(cut).toEqual(['on every policy with a Stable bucket (the Base accounts) the targets of the pool buckets outside the Stable bucket are cut to 60% of their weight; a bucket is reduced and its token sold for USDC only once it is more than 5 points over its new target (or its new weight is 0), so a small cut may sell nothing now and only makes later entries smaller', notCovered])
     expect(riskyChanges(withX({ volatileBps: 6000 }), withX({ volatileBps: 0 }))).toEqual(['on every policy with a Stable bucket (the Base accounts) every pool position outside the Stable bucket is closed, its other token sold for USDC, and no new money goes into those pools; a pool the Stable bucket itself holds (USDC/USDT, where the policy puts one there) is not closed and takes the freed weight', notCovered])
@@ -428,7 +429,7 @@ describe('exposure (otto/mamoru#552)', () => {
   })
 
   test('the exception list is every live policy without a Stable bucket, and only those', () => {
-    const live = [...Object.values(POLICIES), conservadorLiveV4, conservadorLiveV5, conservadorLiveV6, conservadorLiveV7, conservadorLiveV8, liveWmonUsdcMonadV6, oneAuthV4Live, oneAuthV4RemoteMonad].filter((p) => p.chain !== 'fork')
+    const live = [...Object.values(POLICIES), conservadorLiveV4, conservadorLiveV5, conservadorLiveV6, conservadorLiveV7, conservadorLiveV8, conservadorLiveV10, liveWmonUsdcMonadV6, liveWmonUsdcMonadV7, oneAuthV4Live, oneAuthV4RemoteMonad].filter((p) => p.chain !== 'fork')
     expect([...EXPOSURE_NOT_COVERED].sort()).toEqual(live.filter((p) => !exposureCovers(p)).map((p) => p.policyId).sort())
     expect(EXPOSURE_NOT_COVERED).toContain(liveWmonUsdcMonadV6.policyId)
     // Every Base policy has one: the confirm screen's "the Base accounts" holds.
