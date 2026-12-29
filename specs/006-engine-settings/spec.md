@@ -33,7 +33,8 @@ is not the place.
   anything out of bounds. Code is the authority: a version the operator refuses never runs.
 - **Risky changes need a confirm step**: raising the cap, turning the guard off, loosening a guard threshold,
   turning depth sizing off while the cap is above the default, or loosening depth limits, turning the lazy re-range
-  on or making it lazier (larger buffer, longer dwell, shorter horizon, more LVR weight; back to eager is not risky).
+  on or making it lazier (larger buffer, longer dwell, shorter horizon, more LVR weight; back to eager is not risky),
+  and any change of the automatic stop, off included (an account it holds in Stable buys back).
   /ops shows the diff and asks again.
 
 ## Knobs
@@ -44,6 +45,7 @@ is not the place.
 | Cap per account, whole USDC | yes | `MAMORU_CAP_USDC` | 1-1,000,000; above 100 needs depth sizing |
 | Fall-freeze guard (#101): on/off, fall and vol thresholds per volatile bucket | yes | lab policy only | fall 100-3000 bps, vol 1000-50000 bps |
 | Re-range (#172): `rerange { mode: eager \| lazy, edgeBufferTicks, minDwellSeconds, horizonSeconds, lvrWeightBps }`, absent = eager | yes | eager trigger in code | buffer 0-1000 ticks, dwell 0-86400 s, horizon 3600-604800 s, LVR weight 0-20000 bps |
+| Automatic stop (#553, spec 021): `stop { floorBps, multiplier, reentry, rearmAt? }` or `null`, only for a strategy that admits one; absent = what the strategy says, none today | yes | none | floor 5000-9500 bps, multiplier 1-5, decay 1-365 days |
 | Widths, bucket weights | phase 2 | code | per policy |
 | Review cadence | phase 2 | `MAMORU_REVIEW_MS` | 60-3600 s |
 | RPC budget brake | phase 2 | `MAMORU_KEYED_CU_PER_HOUR` (Alchemy), `MAMORU_KEYED_CREDITS_PER_HOUR` (QuickNode, #305) | 5k-500k CU/h; credits default 110k/h |

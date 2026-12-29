@@ -382,6 +382,12 @@ Moving a 30-day window's start by one 10-minute sample moved its return by up to
 A variant: `bun packages/backtest/cli/sweep.ts --policy conservador-lab-guards-v1 --set guards.byBucket.risk.fallFreeze.fallBps=500 --name risk5`
 (TRAIN, deposits 1,000 and 100,000, the unchanged policy as baseline beside it; `--split test` to judge it).
 
+### CPPI for a live account (29 Dec, otto/mamoru#553)
+
+Spec 021 makes the CPPI of the Lab a piece that a strategy may have or not, off for all of them. How an account gets back in
+was measured in `results/stop-reentry-2026-12-29.md`: the high that stays until somebody starts it again was the best of seven
+rules, no account reached its floor, and most of what the stop saves comes from holding less.
+
 ## Tasks (next sessions)
 
 | Id | What | Accepts |
