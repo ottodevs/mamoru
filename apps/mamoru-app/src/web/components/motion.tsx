@@ -18,7 +18,8 @@ const easeOut = (t: number) => 1 - Math.pow(1 - t, 4)
  */
 export function tweenAt(start: number, value: number, since: number, ms: number): { v: number; over: boolean } {
   const t = Math.min(1, Math.max(0, since / ms))
-  return { v: start + (value - start) * easeOut(t), over: t >= 1 }
+  // The end is the value itself: the sum can miss it by a rounding (1 to 0.15 ended on 0.15000000000000002).
+  return t >= 1 ? { v: value, over: true } : { v: start + (value - start) * easeOut(t), over: false }
 }
 
 /**

@@ -24,5 +24,6 @@ describe('tweenAt', () => {
   test('it ends on the value itself, also when a frame comes late', () => {
     expect(tweenAt(0, 1_255.38, 900, 900)).toEqual({ v: 1_255.38, over: true })
     expect(tweenAt(0, 1_255.38, 5_000, 900)).toEqual({ v: 1_255.38, over: true })
+    expect(tweenAt(1, 0.15, 900, 900)).toEqual({ v: 0.15, over: true })
   })
 })
