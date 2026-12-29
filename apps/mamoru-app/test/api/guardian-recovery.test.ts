@@ -9,6 +9,7 @@ import type { SignInChallenge } from '@mamoru/domain'
 import { safeAbi } from '@mamoru/registry'
 import { opsRequestSignature } from '@mamoru/operator-auth'
 import { createPrivateKey } from 'node:crypto'
+import { recoveryModuleCode } from '../../../../packages/scenarios/recovery-module/index.ts'
 import { PASSKEY_SCALARS } from '../../../../packages/scenarios/webauthn/index.ts'
 import { harness, holdKey, ORIGIN, PASSKEY_A, PASSKEY_B, possessionProof, register } from './helpers.ts'
 import { SIGNERS_MOVED } from '../../src/api/accounts/session-owners.ts'
@@ -54,9 +55,15 @@ async function world(opts: { flag?: 'scoped' | 'everyone' | 'off'; guardian?: Ad
   // The home Safe's owners as the Worker's own RPC read answers them (sign-in after a recovery reads them).
   // `modules`: what the recovery modules hold for it, as each provider says (`other`: the second one, when it says another thing). Null: down.
   const seven = RECOVERY_MODULE.toLowerCase()
-  const chain: { owners: Address[] | null; modules: OnModules | 'none' | null; other?: OnModules | 'none' | null; reads: number } = { owners: null, modules: { [seven]: { guardians: [file.address] } }, reads: 0 }
+  const chain: { owners: Address[] | null; modules: OnModules | 'none' | null; other?: OnModules | 'none' | null; reads: number; code: (url: string, module: Address) => Hex | null; codes: string[] } = { owners: null, modules: { [seven]: { guardians: [file.address] } }, reads: 0, code: (_, module) => recoveryModuleCode(module) ?? null, codes: [] }
   const chainFetch = async (url: string, init: RequestInit) => {
     const req = JSON.parse(String(init.body)) as { id: number; method: string; params: [{ to: string; data: Hex }] }
+    if (req.method === 'eth_getCode') {
+      const module = req.params[0] as unknown as Address
+      chain.codes.push(`${new URL(url).hostname} ${module.toLowerCase()}`)
+      const code = chain.code(url, module)
+      return code === null ? new Response('down', { status: 503 }) : Response.json({ jsonrpc: '2.0', id: req.id, result: code })
+    }
     if (req.method !== 'eth_call') return new Response('down', { status: 503 })
     // The recovery modules of two providers, or the Safe's getOwners().
     const said = url.includes('two') && chain.other !== undefined ? chain.other : chain.modules
@@ -326,6 +333,37 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
       expect((await w.post('/prepare', await prepareBody(next))).status).toBe(200)
       // A wait that no module of this network has is not a text of Mamoru's.
       expect(await codeOf(await w.post('/prepare', await prepareBody({ ...(await challenge(w)), waitSeconds: 86_400 })))).toEqual([400, 'RECOVERY_PROOF_REFUSED'])
+    })
+
+    test('the wait is read from the code of the module, once: from the second provider when the first has not the pinned code; with none, nothing is issued', async () => {
+      const seven7 = recoveryModuleCode(RECOVERY_MODULE)!
+      const w = await world()
+      // One that waits 14 days at the address of the one of 7, an empty answer, and one that does not answer.
+      for (const bad of [recoveryModuleCode(LONG)!, '0x', null] as const) {
+        w.chain.code = () => bad
+        expect(await codeOf(await w.post('/challenge', { account: w.acc.address }))).toEqual([503, 'CHAIN_UNREADABLE'])
+        w.chain.modules = {}
+        expect(await codeOf(await w.post('/challenge', { account: w.acc.address }))).toEqual([503, 'CHAIN_UNREADABLE'])
+        w.chain.modules = { [seven]: { guardians: [file.address as Address] } }
+      }
+      expect(w.h.db.raw.query('SELECT COUNT(*) AS n FROM guardian_recovery_challenges').get()).toEqual({ n: 0 })
+      w.chain.codes = []
+      w.chain.code = (url) => (url.includes('one') ? recoveryModuleCode(LONG)! : seven7)
+      expect((await challenge(w)).waitSeconds).toBe(7 * 86_400)
+      expect(w.chain.codes).toEqual([`one.test ${seven}`, `two.test ${seven}`])
+      expect((await challenge(w)).waitSeconds).toBe(7 * 86_400)
+      expect(w.chain.codes.length).toBe(2)
+      expect(w.h.db.raw.query('SELECT wait_seconds FROM guardian_recovery_challenges').all()).toEqual([{ wait_seconds: 7 * 86_400 }, { wait_seconds: 7 * 86_400 }])
+    })
+
+    test('the text must say the wait of its own challenge: not that of another module, and one from before it was kept starts again', async () => {
+      const w = await world()
+      const c = await challenge(w)
+      expect(await codeOf(await w.post('/prepare', await prepareBody({ ...c, waitSeconds: FOURTEEN })))).toEqual([400, 'RECOVERY_PROOF_REFUSED'])
+      const old = await challenge(w)
+      w.h.db.raw.query('UPDATE guardian_recovery_challenges SET wait_seconds = NULL').run()
+      expect(await codeOf(await w.post('/prepare', await prepareBody(old)))).toEqual([410, 'RECOVERY_CHALLENGE_EXPIRED'])
+      expect(w.seen).toEqual([])
     })
 
     test('nothing is read while it is offered to nobody', async () => {
@@ -805,7 +843,7 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     expect(((await blocked.json()) as { code: string }).code).toBe('RECOVERY_UNBOUND')
   })
 
-  test('the block of a never-bound finished recovery lifts after 7 days, or when ops lifts it (signed over body and time)', async () => {
+  test('the block of a never-bound finished recovery lifts 7 days after its own wait, or when ops lifts it (signed over body and time)', async () => {
     const w = await world()
     const c = await challenge(w)
     expect((await w.post('/prepare', await prepareBody(c))).status).toBe(200)
@@ -825,20 +863,25 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     expect(lifted.status).toBe(200)
     expect(((await lifted.json()) as { lifted: number }).lifted).toBe(1)
     expect(await code()).not.toBe('RECOVERY_UNBOUND')
-    // Without ops: 7 days after it could be finalized at the latest, the block lifts by itself.
-    const w2 = await world()
-    const c2 = await challenge(w2)
-    expect((await w2.post('/prepare', await prepareBody(c2))).status).toBe(200)
-    expect((await w2.post('/request', { account: c2.account, nonce: c2.nonce, prepareId: 'ab'.repeat(16), signature: '0x00' })).status).toBe(200)
-    w2.chain.owners = [owner]
-    const code2 = async () => ((await (await w2.post('/prepare', await prepareBody(await challenge(w2)))).json()) as { code?: string }).code
-    expect(await code2()).toBe('RECOVERY_UNBOUND')
-    // The longest wait of a recovery module on Base is 14 days (the account may have that one on), then 7 more: the guardian
-    // text and the nonce are new each time.
-    w2.at.t += (14 * 86_400 + 60) * 1000
-    expect(await code2()).toBe('RECOVERY_UNBOUND')
-    w2.at.t += 7 * 86_400 * 1000
-    expect(await code2()).not.toBe('RECOVERY_UNBOUND')
+    // Without ops: 7 days after it could be finalized, the block lifts by itself. The wait is the one its challenge said; one from
+    // before that was kept has the longest there is, since the account may have had that module on.
+    for (const [kept, days] of [[true, 7], [false, 14]] as const) {
+      const w2 = await world()
+      const c2 = await challenge(w2)
+      expect((await w2.post('/prepare', await prepareBody(c2))).status).toBe(200)
+      expect((await w2.post('/request', { account: c2.account, nonce: c2.nonce, prepareId: 'ab'.repeat(16), signature: '0x00' })).status).toBe(200)
+      if (!kept) w2.h.db.raw.query('UPDATE guardian_recovery_challenges SET wait_seconds = NULL').run()
+      w2.chain.owners = [owner]
+      const code2 = async () => ((await (await w2.post('/prepare', await prepareBody(await challenge(w2)))).json()) as { code?: string }).code
+      expect(await code2()).toBe('RECOVERY_UNBOUND')
+      // The guardian text and the nonce are new each time.
+      w2.at.t += (days * 86_400 + 60) * 1000
+      expect([days, await code2()]).toEqual([days, 'RECOVERY_UNBOUND'])
+      w2.at.t += (6 * 86_400 + 86_000) * 1000
+      expect([days, await code2()]).toEqual([days, 'RECOVERY_UNBOUND'])
+      w2.at.t += 400 * 1000
+      expect(await code2()).not.toBe('RECOVERY_UNBOUND')
+    }
   })
 
   test('the id of another account\'s registered passkey is never named as a recovery passkey', async () => {

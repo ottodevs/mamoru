@@ -1,6 +1,6 @@
 import type { Context } from 'hono'
 import { getAddress, isAddressEqual } from 'viem'
-import { longestWaitSeconds, recoveryModulePin } from '@mamoru/account/guardian'
+import { longestWaitSeconds } from '@mamoru/account/guardian'
 import { registryFor } from '@mamoru/registry'
 import type { Address } from '@mamoru/domain'
 import type { AppEnv } from '../context.ts'
@@ -13,6 +13,7 @@ import { ownerRpcUrls, readGuardiansTwice } from '../accounts/safe-owners.ts'
 import { sessionEpochOf } from '../accounts/session-owners.ts'
 import type { AssertionBody, SigningKey } from '../auth/owner-assertion.ts'
 import { checkClaims, decodeB64url, verifyP256, type Expected } from '../auth/webauthn.ts'
+import { recoveryWaitOf } from './wait.ts'
 
 // otto/mamoru#497: the account a recovered passkey signs in to. A recovery with the recovery file makes the new passkey's
 // SafeWebAuthnSignerProxy the home Safe's one owner; the account row keeps the passkey it was created with (that key
@@ -93,14 +94,14 @@ export async function unboundFinishedRecovery(c: Context<AppEnv>, row: AccountRo
   const db = c.env.DB
   // Candidates: every recovery that named a passkey after the operator prepared it (the challenge row; also one whose
   // request's answer never reached the Worker), never bound, not lifted by ops, and prepared less than
-  // UNBOUND_BLOCK_S after its own wait (the longest one accounts of the chain have): one that is never bound must not lock the
-  // account for good (the next recovery waits too, and its passkey can cancel it if it still exists). One that names the passkey the account is bound to is
+  // UNBOUND_BLOCK_S after its own wait, which its challenge has (a row from before that column: the longest one accounts of the
+  // chain have): one that is never bound must not lock the account for good (the next recovery waits too, and its passkey can cancel it if it still exists). One that names the passkey the account is bound to is
   // that same recovery, prepared twice: it signs in. The chain decides which of the others finished: its proxy is an owner now.
-  const cutoff = c.var.now().getTime() - (longestWaitSeconds(registryFor(row.chain_id)) + UNBOUND_BLOCK_S) * 1000
+  const longest = longestWaitSeconds(registryFor(row.chain_id))
   const rows = (
     await db
-      .prepare('SELECT new_owner FROM guardian_recovery_challenges WHERE account_key = ? AND new_owner IS NOT NULL AND used_at IS NOT NULL AND bound_at IS NULL AND unblocked_at IS NULL AND used_at > ? AND lower(new_owner) NOT IN (SELECT lower(new_owner) FROM guardian_recovery_challenges WHERE account_key = ? AND new_owner IS NOT NULL AND bound_at IS NOT NULL)')
-      .bind(row.account_key, cutoff, row.account_key)
+      .prepare('SELECT new_owner FROM guardian_recovery_challenges WHERE account_key = ? AND new_owner IS NOT NULL AND used_at IS NOT NULL AND bound_at IS NULL AND unblocked_at IS NULL AND used_at + (COALESCE(wait_seconds, ?) + ?) * 1000 > ? AND lower(new_owner) NOT IN (SELECT lower(new_owner) FROM guardian_recovery_challenges WHERE account_key = ? AND new_owner IS NOT NULL AND bound_at IS NOT NULL)')
+      .bind(row.account_key, longest, UNBOUND_BLOCK_S, c.var.now().getTime(), row.account_key)
       .all<{ new_owner: string }>()
   ).results
   if (!rows.length) return false
@@ -197,7 +198,7 @@ export type RecoveryOnSafe = { module: Address; waitSeconds: number; guardians: 
 
 /**
  * otto/mamoru#615: the recovery module of the account's Safe, as two providers say. `none`: there is not exactly one on, so
- * nothing recovers it through Mamoru. `unread`: no two providers say the same.
+ * nothing recovers it through Mamoru. `unread`: no two providers say the same, or nobody gives the module's code, which has its wait.
  */
 export async function recoveryOnSafe(c: Context<AppEnv>, row: { chain_id: number; address: string }): Promise<RecoveryOnSafe | 'none' | 'unread'> {
   const read = await readGuardiansTwice(c.var.chainFetch, ownerRpcUrls(c.env, row.chain_id), row.chain_id, getAddress(row.address) as Address)
@@ -205,7 +206,8 @@ export async function recoveryOnSafe(c: Context<AppEnv>, row: { chain_id: number
   const on = read.kind === 'safe' ? read.modules.filter((m) => m.on) : []
   if (on.length !== 1) return 'none'
   const { module, guardians } = on[0]!
-  return { module, waitSeconds: recoveryModulePin(module, registryFor(row.chain_id))!.waitSeconds, guardians: [...guardians] }
+  const waitSeconds = await recoveryWaitOf(c, row.chain_id, module)
+  return waitSeconds === null ? 'unread' : { module, waitSeconds, guardians: [...guardians] }
 }
 
 /**
