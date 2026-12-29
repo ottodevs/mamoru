@@ -341,8 +341,9 @@ describe('which recovery it binds', () => {
   })
 
   // otto/mamoru#613: the two prepares as the route writes them (binding.ts nameNewPasskey), not as a test would.
-  test('a person who asked twice with the same new passkey signs in with it, whichever of the two ran', async () => {
-    for (const ran of [0, 1]) {
+  test('a person who asked twice with the same new passkey signs in with it, whichever of the two ran, and whatever names the key after', async () => {
+    // The third is of another credential: the one that ran, and only then, names it.
+    for (const ran of [0, 1, 2]) {
       const { w, after, raw } = await recovered()
       raw.query('DELETE FROM guardian_recovery_challenges').run()
       const nonces = ['once', 'again'].map((n) => n.padEnd(43, '0'))
@@ -354,12 +355,20 @@ describe('which recovery it binds', () => {
       }
       // One row names the credential, so the sign-in never finds it twice.
       expect(raw.query('SELECT nonce FROM guardian_recovery_challenges WHERE credential_id = ? AND new_owner IS NOT NULL').values(K3.credentialId)).toEqual([[nonces[1]!]])
+      nonces.push('later'.padEnd(43, '0'))
+      alsoNames(w, nonces[2]!, NOT_K3, 120_000)
       after()
       expect([ran, (await w.signIn(K3)).status]).toEqual([ran, 401])
       const written = () => raw.query('SELECT nonce, new_owner IS NOT NULL AS named, checked_at IS NOT NULL AS checked FROM guardian_recovery_challenges ORDER BY used_at').values()
-      const names = (checked: number) => [[nonces[0]!, 0, 0], [nonces[1]!, 1, checked]]
+      const names = (checked: number) => [[nonces[0]!, 0, 0], [nonces[1]!, 1, checked], [nonces[2]!, 1, 0]]
       expect([ran, written()]).toEqual([ran, names(0)])
       expect((await w.told(K3, 'bound', { over: { nonce: nonces[ran]! } })).status).toBe(200)
+      const row = () => raw.query('SELECT nonce FROM guardian_recovery_challenges WHERE bound_at IS NOT NULL').values()
+      expect([ran, row(), bound(w)]).toEqual([ran, [[nonces[ran === 2 ? 2 : 1]!]], [ran === 2 ? NOT_K3 : K3.credentialId]])
+      if (ran === 2) {
+        expect((await w.signIn(K3)).status).toBe(401)
+        continue
+      }
       // The first nonce's row names no key any more, so for that one the passkey comes from the row that does.
       expect([ran, written()]).toEqual([ran, names(0)])
       expect([ran, (await w.signIn(K3)).status, (await w.signIn(K3)).status, bound(w)]).toEqual([ran, 200, 200, [K3.credentialId]])

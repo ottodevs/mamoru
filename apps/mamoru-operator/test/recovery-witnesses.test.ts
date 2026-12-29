@@ -1,11 +1,10 @@
 import { describe, expect, test } from 'bun:test'
-import type { PublicClient } from 'viem'
-import { independentOf, recoveryWitnesses, rpcOperators, witnessProblem } from '../src/recovery-witnesses.ts'
+import { readFileSync } from 'node:fs'
+import { independentOf, recoveryWitnesses, rpcOperators, WITNESS_MS, witnessClient, witnessProblem } from '../src/recovery-witnesses.ts'
 
 // otto/mamoru#613 (spec 018 RC-31): which of the trusted providers may confirm that a recovery is final.
 
-const client = {} as PublicClient
-const urls = (...all: string[]) => all.map((url) => ({ url, client }))
+const urls = (...all: string[]) => all.map((url) => ({ url }))
 const ALCHEMY = 'https://base-mainnet.g.alchemy.com/v2/synkey-a'
 const ALCHEMY_2 = 'https://eth-mainnet.g.alchemy.com/v2/synkey-b'
 const QUICK = 'https://synhost-1.base-mainnet.quiknode.pro/synkey-c'
@@ -14,16 +13,45 @@ const OTHER = 'https://rpc.example-node.test/synkey-d'
 describe('who confirms a recovery (#613)', () => {
   test('counted by who runs the nodes, whatever the domain; the operator behind the upstream is not one of them', () => {
     const names = rpcOperators('example-node.test=quicknode, third-node.test=third')
-    const { witnesses, unnamed } = independentOf(ALCHEMY, urls(ALCHEMY_2, QUICK, OTHER, 'https://a.third-node.test/k', 'https://b.nobody-node.test/k'), names)
+    const { witnesses, unnamed } = independentOf([ALCHEMY], urls(ALCHEMY_2, QUICK, OTHER, 'https://a.third-node.test/k', 'https://b.nobody-node.test/k'), names)
     // A reseller of an operator's nodes is that operator.
     expect(witnesses.map((w) => w.operator)).toEqual(['quicknode', 'quicknode', 'third'])
     expect(unnamed).toEqual(['nobody-node.test'])
-    // An upstream nobody named takes none away.
-    expect(independentOf('https://rpc.nobody-node.test', urls(ALCHEMY, QUICK), names).witnesses).toHaveLength(2)
+    // Each upstream takes its own away.
+    expect(independentOf([ALCHEMY, OTHER], urls(QUICK, 'https://a.third-node.test/k'), names).witnesses.map((w) => w.operator)).toEqual(['third'])
+  })
+
+  test('with an upstream nobody named none counts: any of them could be the same company under another domain', () => {
+    const names = rpcOperators('third-node.test=third')
+    for (const upstreams of [[OTHER], [ALCHEMY, OTHER]]) expect(independentOf(upstreams, urls(ALCHEMY_2, QUICK, 'https://a.third-node.test/k'), names)).toEqual({ witnesses: [], unnamed: [], unknown: ['example-node.test'] })
+    const start = recoveryWitnesses({ upstream: OTHER, trusted: [ALCHEMY, QUICK], forked: false })
+    expect(start).toEqual({ witnesses: [], problem: 'recoveries cannot finish: nobody is named in MAMORU_RPC_OPERATORS for the upstream, example-node.test' })
+    expect(start.problem!.length).toBeLessThanOrEqual(160)
+    expect(recoveryWitnesses({ upstream: OTHER, trusted: [ALCHEMY, QUICK], forked: false, operators: 'example-node.test=example' })).toMatchObject({ witnesses: [{ operator: 'alchemy' }, { operator: 'quicknode' }], problem: null })
+  })
+
+  test('the upstream is the provider itself: read before the operator talks to its own proxy, whose address says nothing of a company', () => {
+    const boot = readFileSync(new URL('../src/boot.ts', import.meta.url), 'utf8')
+    const [read, proxied] = [boot.indexOf('recoveryWitnesses({ upstream: o.rpcUrl'), boot.indexOf('o = { ...o, rpcUrl: via(')]
+    expect([read > 0, proxied > read]).toEqual([true, true])
+    // Put after it, the start would say so: nobody runs a loopback address.
+    expect(recoveryWitnesses({ upstream: 'http://127.0.0.1:9/p/engine', trusted: [ALCHEMY, QUICK], forked: false }).problem).toContain('for the upstream')
+  })
+
+  test('a witness is asked once and has its deadline: a pass that gave up on it leaves no request behind', async () => {
+    let asked = 0
+    const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => (asked++, new Response('busy', { status: 503 })) })
+    try {
+      const client = witnessClient(`http://127.0.0.1:${server.port}`)
+      expect(await client.getBlockNumber().then(() => 'answered', () => 'failed')).toBe('failed')
+      expect([asked, client.transport.timeout]).toEqual([1, WITNESS_MS])
+    } finally {
+      server.stop(true)
+    }
   })
 
   test('two are needed: the start says how many there are, and which domain has no name, within one log line and without a key', () => {
-    const of = (trusted: string[], operators?: string) => recoveryWitnesses({ upstream: ALCHEMY, trusted: urls(...trusted), forked: false, ...(operators ? { operators } : {}) }).problem
+    const of = (trusted: string[], operators?: string) => recoveryWitnesses({ upstream: ALCHEMY, trusted, forked: false, ...(operators ? { operators } : {}) }).problem
     expect(of([])).toBe('recoveries cannot finish: 0 of 2 independent providers, see MAMORU_RPC_TRUSTED')
     // Base as docs/process/rpc-providers.md describes it: Alchemy is the upstream, QuickNode the only other one.
     expect(of([ALCHEMY_2, QUICK])).toBe('recoveries cannot finish: 1 of 2 independent providers (quicknode), see MAMORU_RPC_TRUSTED')
@@ -38,8 +66,8 @@ describe('who confirms a recovery (#613)', () => {
     expect(at('none', true)).toEqual({ witnesses: 'none', problem: null })
     expect(() => at('none', false)).toThrow('is for a fork')
     for (const forked of [true, false]) expect(() => at('off', forked)).toThrow('MAMORU_RECOVERY_WITNESSES')
-    expect(at(undefined, true)).toMatchObject({ witnesses: [], problem: expect.stringContaining('0 of 2') })
-    expect(witnessProblem([])).not.toBeNull()
+    expect(at(undefined, true)).toMatchObject({ witnesses: [], problem: expect.stringContaining('recoveries cannot finish') })
+    expect(witnessProblem([])).toContain('0 of 2')
   })
 
   test('a malformed entry stops the start, and is not repeated: a URL put there by mistake has a key', () => {

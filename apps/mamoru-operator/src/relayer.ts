@@ -104,6 +104,8 @@ export class Relayer {
     onSending?: (maxFeeWei: bigint, signed: { hash: Hex; nonce: number; maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }) => void,
     /** #180: the hash of the signed transaction, before it is broadcast, so a caller can persist it first. */
     onSigned?: (hash: Hex, nonce: number) => void,
+    /** otto/mamoru#613: this nonce and no other: beside an earlier transaction that has it, one of the two is mined at most. */
+    only?: number,
   ): Promise<{ hash: Hex; receipt: TransactionReceipt }> {
     if (this.refusal !== null) return Promise.reject(new ReasonError('CHAIN_UNSUPPORTED', this.refusal))
     return this.lock.run(async () => {
@@ -117,7 +119,11 @@ export class Relayer {
       // the one after it; later the count alone decides, so a transaction that was dropped cannot leave a gap for good.
       const counted = await this.client.getTransactionCount({ address: this.account.address, blockTag: 'pending' })
       const last = this.lastSent
-      const nonce = last && Date.now() - last.at < LAST_SENT_MS && counted <= last.nonce ? last.nonce + 1 : counted
+      const nonce = only ?? (last && Date.now() - last.at < LAST_SENT_MS && counted <= last.nonce ? last.nonce + 1 : counted)
+      const sent = () => {
+        // An old nonce sent again says nothing of the ones after it.
+        if (only === undefined || !last || only > last.nonce) this.lastSent = { nonce, at: Date.now() }
+      }
       // Fees are read and the transaction signed here, so that after onSending the only request left is the send itself.
       const fees = await this.client.estimateFeesPerGas()
       const serializedTransaction = await this.account.signTransaction({
@@ -136,13 +142,13 @@ export class Relayer {
       if (onSending) onSending(gas * fees.maxFeePerGas + 2n * (await this.l1Fee(serializedTransaction)), { hash: keccak256(serializedTransaction), nonce, maxFeePerGas: fees.maxFeePerGas, maxPriorityFeePerGas: fees.maxPriorityFeePerGas })
       onSigned?.(keccak256(serializedTransaction), nonce)
       const hash = await wallet.sendRawTransaction({ serializedTransaction })
-      this.lastSent = { nonce, at: Date.now() }
+      sent()
       onSent?.(hash)
       try {
         return { hash, receipt: await this.receipt(hash) }
       } finally {
         // The window runs from the end of the send, receipt wait included: the next send starts right after it.
-        this.lastSent = { nonce, at: Date.now() }
+        sent()
       }
     })
   }

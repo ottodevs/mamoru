@@ -14,6 +14,8 @@ const hashOf = (n: bigint): Hex => toHex(n + (1n << 200n), { size: 32 })
 
 type Node = {
   final?: bigint
+  /** Monad, whose head moves between the reads: what it answers for the latest block, one each time and then the last. */
+  heads?: bigint[]
   /** How it answers for a hash it does not have: a JSON-RPC error, with the HTTP status it comes with. */
   unknown?: { code: number; message: string; http?: number } | 'answers'
   /** It runs a call by hash in its latest block. */
@@ -25,12 +27,13 @@ let server: ReturnType<typeof Bun.serve>
 const nodes = new Map<string, Node>()
 
 const answer = (node: Node, url: string, method: string, params: unknown[]): { result?: unknown; error?: { code: number; message: string }; http?: number } => {
+  const top = node.heads ? HEAD + 1_000n : HEAD
   const block = (n: bigint) => ({ number: toHex(n), hash: hashOf(n), timestamp: '0x1', transactions: [] })
-  if (method === 'eth_chainId') return { result: '0x2105' }
-  if (method === 'eth_getBlockByNumber') return { result: block(params[0] === 'latest' ? HEAD : params[0] === 'finalized' ? (node.final ?? HEAD - 6_000n) : BigInt(params[0] as string)) }
+  if (method === 'eth_chainId') return { result: node.heads ? '0x8f' : '0x2105' }
+  if (method === 'eth_getBlockByNumber') return { result: block(params[0] === 'latest' ? (node.heads ? (node.heads.length > 1 ? node.heads.shift()! : node.heads[0]!) : HEAD) : params[0] === 'finalized' ? (node.final ?? HEAD - 6_000n) : BigInt(params[0] as string)) }
   const { blockHash } = params[1] as { blockHash: Hex }
   const known = BigInt(blockHash) - (1n << 200n)
-  if (known < 0n || known > HEAD) {
+  if (known < 0n || known > top) {
     if (node.unknown !== 'answers') {
       const { code, message, http } = node.unknown ?? refusal
       return { error: { code, message: `${message} (${url})` }, ...(http ? { http } : {}) }
@@ -38,7 +41,7 @@ const answer = (node: Node, url: string, method: string, params: unknown[]): { r
   }
   if (method === 'eth_getCode') return { result: '0x6080' }
   const { data } = params[0] as { data: Hex }
-  if (data === keccak256(toHex('getBlockNumber()')).slice(0, 10)) return { result: encodeAbiParameters([{ type: 'uint256' }], [node.ignoresHash || known < 0n || known > HEAD ? HEAD : known]) }
+  if (data === keccak256(toHex('getBlockNumber()')).slice(0, 10)) return { result: encodeAbiParameters([{ type: 'uint256' }], [node.ignoresHash || known < 0n || known > top ? HEAD : known]) }
   return { result: encodeFunctionResult({ abi: safeAbi, functionName: 'getOwners', result: [SAFE] }) }
 }
 
@@ -74,7 +77,9 @@ const failed = (lines: string[]) => lines.filter((l) => l.startsWith('     FAIL'
 describe('the check of the providers (#613, condition 7)', () => {
   test('a good provider passes, and too few independent operators fail the whole', async () => {
     const { exit, lines } = await script([{}, {}])
-    expect([failed(lines), lines.at(-2), exit]).toEqual([[], 'chain 8453: 2 of 2 providers pass', 1])
+    expect([failed(lines), lines.at(-3), exit]).toEqual([[], 'chain 8453: 2 of 2 providers pass', 1])
+    // The upstream's own company has to be known, or none of the others is known to be another.
+    expect(lines.at(-2)).toBe('FAIL the upstream is run by nobody named in MAMORU_RPC_OPERATORS: any other provider could be the same company, so none counts')
     expect(lines.at(-1)).toBe("FAIL independent operators to confirm a recovery, the upstream's not counted: 0, 2 needed")
     expect(lines.filter((l) => l.startsWith('ok'))).toEqual(['ok   provider 1, the upstream: run by nobody named in MAMORU_RPC_OPERATORS', 'ok   provider 2: run by nobody named in MAMORU_RPC_OPERATORS'])
   }, SLOW)
@@ -89,7 +94,11 @@ describe('the check of the providers (#613, condition 7)', () => {
       ['answers', both('it answered for a block that does not exist')],
       [{ code: -32005, message: 'request rate exceeded' }, both('rate limited or out of quota')],
       [{ code: -32000, message: 'too many requests for this block, not found in cache' }, both('rate limited or out of quota')],
-      [{ code: -32602, message: 'invalid argument 1: unexpected field' }, both('JSON-RPC error -32602')],
+      [{ code: -32602, message: 'invalid argument 1: unexpected field' }, both('a request it does not understand (JSON-RPC error -32602)')],
+      // It names a block, and what it does not know is the parameter: it reads its latest state, whatever the hash.
+      [{ code: -32000, message: 'unknown blockHash parameter' }, both('a request it does not understand (JSON-RPC error -32000)')],
+      [{ code: -32000, message: 'block hash not supported, unknown field' }, both('a request it does not understand (JSON-RPC error -32000)')],
+      [{ code: -32601, message: 'block lookup not found' }, both('a request it does not understand (JSON-RPC error -32601)')],
       [{ code: -32603, message: 'internal', http: 502 }, both('JSON-RPC error -32603')],
     ]
     const ran = await Promise.all(cases.map(([unknown]) => script([{ unknown }])))
@@ -102,6 +111,16 @@ describe('the check of the providers (#613, condition 7)', () => {
     // Base has a block every 200 ms: 1,500 of them are 5 minutes and 9,000 are 30.
     expect(failed(eager.lines)).toEqual(['finality is 0 blocks behind the head: under 1500: it calls blocks final that are not'])
     expect(failed(slow.lines)).toEqual(['finality is 9500 blocks behind the head: over 9000'])
+  }, SLOW)
+
+  test('on a chain final in seconds the finalized block is measured against the head of that moment, and one that calls its head final still fails', async () => {
+    const monad = ['--safe', SAFE, '--chain', '143', '--wait', '0']
+    // 200 blocks went by during the pause.
+    const good = await script([{ heads: [HEAD, HEAD + 200n], final: HEAD + 198n }], {}, monad)
+    expect([failed(good.lines), good.lines.filter((l) => l.includes('finality is'))]).toEqual([[], ['     ok   finality is 2 blocks behind the head']])
+    // A block between the two reads does not make it two behind.
+    const eager = await script([{ heads: [HEAD, HEAD + 201n, HEAD + 200n], final: HEAD + 200n }], {}, monad)
+    expect(failed(eager.lines)).toEqual(['finality is 0 blocks behind the head: under 1: it calls blocks final that are not'])
   }, SLOW)
 
   test('nothing of a URL is printed, whatever fails and wherever it does', async () => {

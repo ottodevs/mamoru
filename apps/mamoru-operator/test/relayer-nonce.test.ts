@@ -73,6 +73,16 @@ describe('the relayer does not reuse the nonce of a transaction a provider just 
     expect(nonces).toEqual([7, 12])
   })
 
+  test('otto/mamoru#613: a send that must have the nonce of an earlier one takes it, whatever the count, and the next is after the last of all', async () => {
+    nonces.length = 0
+    const r = relayer(() => 41)
+    const signed: number[] = []
+    const send = (only?: number) => r.send({ to: TO, value: 1n }, undefined, undefined, (_, n) => signed.push(n), only)
+    for (const only of [undefined, undefined, 41, undefined, 50, undefined]) await send(only)
+    expect(nonces).toEqual([41, 42, 41, 43, 50, 51])
+    expect(signed).toEqual(nonces)
+  })
+
   test('after two minutes the count alone decides, so a dropped transaction leaves no gap for good', async () => {
     nonces.length = 0
     const r = relayer(() => 41)

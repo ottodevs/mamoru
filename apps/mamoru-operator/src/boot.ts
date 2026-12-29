@@ -833,6 +833,9 @@ export async function bootOperator(o: BootOptions) {
   // The flow-cover backfill reads its finalized history from HyperSync as the proxy reads wide log ranges: same token,
   // same per-process minute budget, never against a loopback upstream (a fork).
   const forked = isLoopback(o.rpcUrl)
+  // otto/mamoru#613: who confirms that a recovery is final, told apart from the provider behind the proxy: from here on
+  // `o.rpcUrl` is the proxy.
+  const confirm = recoveryWitnesses({ upstream: o.rpcUrl, trusted: trustedUrls, operators: process.env.MAMORU_RPC_OPERATORS, setting: process.env.MAMORU_RECOVERY_WITNESSES, forked })
   const backfillHyper = forked ? null : hypersyncFromEnv(chain.chainId)
   const wideReader = (snapshotClient: { getBlock(args: { blockTag: 'finalized' }): Promise<{ number: bigint | null }> }): Pick<CoverSource, 'readWide' | 'finalized' | 'wideDead'> | undefined =>
     backfillHyper
@@ -982,10 +985,9 @@ export async function bootOperator(o: BootOptions) {
   }
   const bundler = refusal === null ? startLiveBundler(client, relayer, chainId, writes.on ? { registry, gasModel: chainOf(registry.chainId).gasModel } : {}) : null
   const knobs = capAndDepth(o, policy)
-  const trustedParsed = parseTrustedRpc(trustedRpc, { labelOf: proxy.labelOf, routers: routersFromEnv() }).map((t) => ({ ...t, client: createPublicClient({ transport: http(t.url, { timeout: 15_000 }) }) as PublicClient }))
-  // otto/mamoru#613: who confirms that a recovery is final. Said at every start while they are too few: until then none starts or finishes.
-  const confirm = recoveryWitnesses({ upstream: o.rpcUrl, trusted: trustedParsed, operators: process.env.MAMORU_RPC_OPERATORS, setting: process.env.MAMORU_RECOVERY_WITNESSES, forked })
+  // Said at every start while they are too few: until then no recovery starts or finishes here.
   if (confirm.problem && live && !o.shadow) logErr('[alert]', confirm.problem)
+  const trustedParsed = parseTrustedRpc(trustedRpc, { labelOf: proxy.labelOf, routers: routersFromEnv() }).map((t) => ({ ...t, client: createPublicClient({ transport: http(t.url, { timeout: 15_000 }) }) as PublicClient }))
   // otto/mamoru#212: the operators of the other chains, read for the account's total across chains.
   const peerList = parsePeerOperators(o.peerOperators, chainId)
   const peers = peerList.length ? new PeerExposure(peerList, o.secret) : null
@@ -1113,12 +1115,8 @@ export async function bootOperator(o: BootOptions) {
     void scoped('operator', () => operator.tickBackupInFlight()).finally(() => (backupTick = false))
   }, 60_000).unref?.()
   // otto/mamoru#497: recoveries this operator relayed: finalized after their 7-day wait, released once cancelled.
-  let recoveryTick = false
-  setInterval(() => {
-    if (recoveryTick) return
-    recoveryTick = true
-    void scoped('recovery', () => operator.tickGuardianRecoveries()).finally(() => (recoveryTick = false))
-  }, 60_000).unref?.()
+  // One pass at a time: the operator says so itself when one is still running.
+  setInterval(() => void scoped('recovery', () => operator.tickGuardianRecoveries()), 60_000).unref?.()
   // otto/mamoru#512: recovery requests on every Safe this operator holds (relayed by Mamoru or not), for the ops alert and
   // the owner's banner (GET /recoveries). Read only, every account; MAMORU_RECOVERY_WATCH_MS (default five minutes) against a seven-day wait.
   let watchTick = false

@@ -18,7 +18,7 @@
 //    `finalizeToPasskeyCall` (createSigner again, a no-op when the proxy exists, then `finalizeRecovery`).
 //
 // Pure builders and checks; nothing here signs with a key or sends anything.
-import { encodeEventTopics, encodeFunctionData, getAddress, isAddress, isAddressEqual, keccak256, pad, parseAbi, recoverMessageAddress, recoverTypedDataAddress, type Hex } from 'viem'
+import { encodeAbiParameters, encodeEventTopics, encodeFunctionData, getAddress, isAddress, isAddressEqual, keccak256, pad, parseAbi, recoverMessageAddress, recoverTypedDataAddress, type Hex } from 'viem'
 import type { Address } from '@mamoru/domain'
 import { address, baseRegistry, type Registry } from '@mamoru/registry'
 import { createSignerCall, passkeyOwner, type PasskeyOwner } from '../passkey-owner/index.ts'
@@ -142,14 +142,17 @@ export function finalizeToPasskeyCall(safe: Address, owner: PasskeyOwner, regist
 }
 
 /**
- * The logs of a finalize say that the module left this Safe with this one owner, threshold 1: it says so once it changed the
- * owners. True of the block that holds the transaction whatever is done to the Safe after it, and needs no state of that block.
+ * The logs of a finalize say that the module left this Safe with this one owner, threshold 1, by the request signed with
+ * `nonce`: it says so once it changed the owners. True of the block that holds the transaction whatever is done to the Safe
+ * after it, in that block too, and needs no state of that block.
  */
-export function finalizedToPasskey(logs: readonly { address: Address; topics: readonly Hex[]; data: Hex }[], safe: Address, owner: Address, registry: Registry = baseRegistry): boolean {
+export function finalizedToPasskey(logs: readonly { address: Address; topics: readonly Hex[]; data: Hex }[], safe: Address, owner: Address, nonce: bigint, registry: Registry = baseRegistry): boolean {
   const [event] = encodeEventTopics({ abi: socialRecoveryModuleAbi, eventName: 'RecoveryFinalized' })
   // An indexed array is in the topics as the hash of its elements, each in one word.
   const topics = [event, pad(safe), keccak256(pad(owner))].map((t) => String(t).toLowerCase())
-  return logs.some((l) => isAddressEqual(l.address, recoveryModule(registry)) && l.topics.length === 3 && topics.every((t, i) => l.topics[i]!.toLowerCase() === t) && BigInt(l.data.slice(0, 66)) === 1n)
+  // The threshold and the nonce of the request.
+  const data = encodeAbiParameters([{ type: 'uint256' }, { type: 'uint256' }], [1n, nonce])
+  return logs.some((l) => isAddressEqual(l.address, recoveryModule(registry)) && l.topics.length === 3 && topics.every((t, i) => l.topics[i]!.toLowerCase() === t) && l.data.toLowerCase() === data)
 }
 
 /** The pending request is exactly the one for this owner: one new owner, threshold 1. */

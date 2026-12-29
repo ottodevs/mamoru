@@ -40,7 +40,7 @@ import { startLabBundler, type LabBundler } from '../../../packages/scenarios/bu
 import { factorySpec, planFactory } from '../../../packages/scenarios/monad/webauthn-factory.ts'
 import { toRpcUserOp } from '../../../packages/erc4337/src/index.ts'
 import { BackupOwnerRefusal } from '../src/backup-owner.ts'
-import { GuardianRecoveryRelay, type RecoveryRecord } from '../src/guardian-recovery.ts'
+import { GuardianRecoveryRelay, type Finalize, type RecoveryRecord } from '../src/guardian-recovery.ts'
 
 const RUN = process.env.MAMORU_GUARDIAN_RECOVERY_FORK === '1'
 const LONG = 600_000
@@ -175,16 +175,16 @@ for (const chain of CHAINS) {
         client: pc,
         relayer: () => relayerAddr,
         witnesses: () => ['one', 'two'].map((operator) => ({ operator, client: pc })),
-        send: async (tx, onSigned) => {
+        send: async (tx, onSigned, only) => {
           if (failNextSend) {
             failNextSend = false
             throw new Error('fee read failed before broadcast')
           }
           // As the Relayer does: sign, hand over the hash, then broadcast.
-          const req = await wc.prepareTransactionRequest({ account: relayerKey, to: tx.to, data: tx.data, chain: null, type: 'eip1559' } as never)
+          const req = await wc.prepareTransactionRequest({ account: relayerKey, to: tx.to, data: tx.data, chain: null, type: 'eip1559', ...(only === undefined ? {} : { nonce: only }) } as never)
           const serialized = await relayerKey.signTransaction({ ...(req as object), chainId } as never)
           const signedHash = keccak256(serialized)
-          onSigned?.(signedHash)
+          onSigned?.(signedHash, (req as { nonce: number }).nonce)
           const hash = await pc.sendRawTransaction({ serializedTransaction: serialized })
           expect(hash).toBe(signedHash)
           return { hash, receipt: await pc.waitForTransactionReceipt({ hash }) }
@@ -290,7 +290,8 @@ for (const chain of CHAINS) {
         // Not ours to send with the flag off (RC-50); then finalized, dropped by the chain, and finalized again (RCS-44).
         expect(await relay.advance(rec, false)).toEqual({ kind: 'due' })
         const point = await pc.request({ method: 'evm_snapshot', params: [] } as never)
-        const once = await relay.advance(rec)
+        const kept: (Finalize | null)[] = []
+        const once = await relay.advance(rec, true, (x) => kept.push(x))
         if (once.kind !== 'seen') throw new Error(once.kind)
         const finished: RecoveryRecord = { ...rec, state: 'done', seen: once.seen }
         expect(await relay.advance(finished)).toEqual({ kind: 'held' })
@@ -301,20 +302,29 @@ for (const chain of CHAINS) {
         // No block of that number yet: not known. Then another one is there.
         expect((await relay.advance(finished)).kind).toBe('unread')
         while (Number(await pc.getBlockNumber({ cacheTime: 0 })) < once.seen.block) await pc.request({ method: 'evm_mine', params: [] } as never)
+        // Another block there, and not final: the one of before can still come back.
+        expect((await relay.advance(finished)).kind).toBe('unread')
+        await pc.request({ method: 'anvil_mine', params: ['0x50'] } as never)
         expect(await relay.advance(finished)).toEqual({ kind: 'dropped', seen: once.seen })
-        // The finalize went with it: asked for by its hash it is nowhere, and only once that is no node being behind.
-        const signed: (Hex | null)[] = []
-        const gone = { ...rec, finalizeTx: once.txHash!, finalizeAt: new Date().toISOString() }
-        expect((await relay.advance(gone, false, (h) => signed.push(h))).kind).toBe('unread')
-        expect(await relay.advance({ ...gone, finalizeAt: new Date(Date.now() - 6 * 60_000).toISOString() }, false, (h) => signed.push(h))).toEqual({ kind: 'due' })
-        expect(signed).toEqual([null])
-        const step = await relay.advance(rec)
+        // The finalize went with it: asked for by its hash it is nowhere, and only after some passes is that no node being behind.
+        const [f] = kept
+        expect(f).toMatchObject({ txs: [once.txHash!] })
+        const minutes = (n: number) => new Date(Date.now() - n * 60_000).toISOString()
+        const told: (Finalize | null)[] = []
+        expect((await relay.advance({ ...rec, finalize: f! }, false, (x) => told.push(x))).kind).toBe('unread')
+        expect(told).toEqual([{ ...f!, missed: { since: expect.any(String), times: 1 } }])
+        const often = { ...f!, missed: { since: minutes(6), times: 6 } }
+        expect(await relay.advance({ ...rec, finalize: often }, false, () => {})).toEqual({ kind: 'due' })
+        // Sent again, and at the nonce of the first, which the chain gave back.
+        const step = await relay.advance({ ...rec, finalize: often }, true, (x) => kept.push(x))
         if (step.kind !== 'seen') throw new Error(step.kind)
+        const second = kept.at(-1)!
+        expect(second).toMatchObject({ txs: [once.txHash!, step.txHash!], nonce: f!.nonce })
         expect(step.txHash).toBeTruthy()
         const mined = await pc.getTransactionReceipt({ hash: step.txHash! })
         expect(step.seen).toMatchObject({ kind: 'done', block: Number(mined.blockNumber), hash: mined.blockHash, owners: [owner.address] })
         // The module's own event says it, in the receipt: a pass that never saw it land finds the same block.
-        expect(await relay.advance({ ...rec, finalizeTx: step.txHash! })).toEqual({ kind: 'seen', seen: { ...step.seen, at: expect.any(String) as unknown as string }, txHash: step.txHash! })
+        expect(await relay.advance({ ...rec, finalize: second })).toEqual({ kind: 'seen', seen: { ...step.seen, at: expect.any(String) as unknown as string }, txHash: step.txHash! })
         // By a block's hash the node answers with that block's state, not the latest one's: the owners before the finalize, and
         // after it. A hash the chain does not have (the finalize that was dropped) is not read.
         const parent = await pc.getBlock({ blockNumber: mined.blockNumber - 1n })

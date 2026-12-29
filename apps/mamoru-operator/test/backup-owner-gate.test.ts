@@ -339,7 +339,7 @@ function ethereum(chain: Chain, o: { busy?: boolean } = {}): NonNullable<Operato
     },
   } as unknown as PublicClient
   const send = landing(chain)
-  return { client, relayer: () => `0x${'8'.repeat(40)}` as Address, send: (tx, onSigned) => send(tx, undefined, undefined, onSigned) as never, busy: async () => o.busy === true, forget: () => {}, settledAt: () => 0 }
+  return { client, relayer: () => `0x${'8'.repeat(40)}` as Address, send: (tx, onSigned) => send(tx, undefined, undefined, onSigned) as never, busy: async () => o.busy === true, forget: () => {}, unsettled: async () => null }
 }
 
 describe('#508: a second signer on every Safe of the account', () => {

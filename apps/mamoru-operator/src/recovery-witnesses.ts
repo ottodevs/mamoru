@@ -1,4 +1,4 @@
-import type { PublicClient } from 'viem'
+import { createPublicClient, http, type PublicClient } from 'viem'
 import { registrableDomain } from './rpc-proxy.ts'
 
 // otto/mamoru#613 (spec 018 RC-31): who confirms, each on its own, that the block that showed how a recovery ended is final.
@@ -6,6 +6,12 @@ import { registrableDomain } from './rpc-proxy.ts'
 
 /** How many independent operators a live recovery needs to settle anything. */
 export const WITNESSES_NEEDED = 2
+
+/** How long one of them may take: whoever hangs holds the pass of every other account. */
+export const WITNESS_MS = 5_000
+
+/** One of them, asked straight at its URL and once: a request left behind when the time is over is not sent again. */
+export const witnessClient = (url: string): PublicClient => createPublicClient({ transport: http(url, { timeout: WITNESS_MS, retryCount: 0 }) }) as PublicClient
 
 /** `none`: a lab or a fork, where the one node is all there is. Never the meaning of an empty list. */
 export type RecoveryWitnesses = readonly { operator: string; client: PublicClient }[] | 'none'
@@ -28,12 +34,17 @@ export function rpcOperators(v: string | undefined): Map<string, string> {
   return out
 }
 
-/** The trusted endpoints that count, with who runs each, and the domains that do not because nobody said who does. */
-export function independentOf<T extends { url: string }>(upstream: string, trusted: readonly T[], operators: ReadonlyMap<string, string>): { witnesses: (T & { operator: string })[]; unnamed: string[] } {
+/**
+ * The trusted endpoints that count, with who runs each, and the domains that do not because nobody said who does. None counts
+ * while nobody said who runs an upstream (`unknown`): any of them could be the same company under another domain.
+ */
+export function independentOf<T extends { url: string }>(upstreams: readonly string[], trusted: readonly T[], operators: ReadonlyMap<string, string>): { witnesses: (T & { operator: string })[]; unnamed: string[]; unknown: string[] } {
   const domain = (url: string) => registrableDomain(new URL(url).hostname).toLowerCase()
-  const own = operators.get(domain(upstream))
-  const named = trusted.flatMap((t) => (operators.has(domain(t.url)) ? [{ ...t, operator: operators.get(domain(t.url))! }] : []))
-  return { witnesses: named.filter((t) => t.operator !== own), unnamed: [...new Set(trusted.map((t) => domain(t.url)).filter((d) => !operators.has(d)))] }
+  const unnamed = (urls: readonly string[]) => [...new Set(urls.map(domain).filter((d) => !operators.has(d)))]
+  const own = new Set(upstreams.map((url) => operators.get(domain(url))))
+  const unknown = unnamed(upstreams)
+  const named = unknown.length ? [] : trusted.flatMap((t) => (operators.has(domain(t.url)) ? [{ ...t, operator: operators.get(domain(t.url))! }] : []))
+  return { witnesses: named.filter((t) => !own.has(t.operator)), unnamed: unnamed(trusted.map((t) => t.url)), unknown }
 }
 
 /** Why recoveries cannot be confirmed with these, or null. Short: a log line is cut at 160 characters. */
@@ -45,15 +56,16 @@ export function witnessProblem(w: RecoveryWitnesses, unnamed: readonly string[] 
 }
 
 /**
- * What the operator starts with. MAMORU_RECOVERY_WITNESSES=none is for a fork alone (a loopback upstream): anywhere else, and with
+ * What the operator starts with. `upstream` is the provider's own URL, never the proxy's. MAMORU_RECOVERY_WITNESSES=none is for a fork alone (a loopback upstream): anywhere else, and with
  * any other value, the start is refused.
  */
-export function recoveryWitnesses<T extends { url: string; client: PublicClient }>(o: { upstream: string; trusted: readonly T[]; operators?: string; setting?: string; forked: boolean }): { witnesses: RecoveryWitnesses; problem: string | null } {
+export function recoveryWitnesses(o: { upstream: string; trusted: readonly string[]; operators?: string; setting?: string; forked: boolean }): { witnesses: RecoveryWitnesses; problem: string | null } {
   const setting = o.setting?.trim()
   if (setting && setting !== 'none') throw new Error('MAMORU_RECOVERY_WITNESSES is none, on a fork, or not set')
   if (setting && !o.forked) throw new Error('MAMORU_RECOVERY_WITNESSES=none is for a fork: here independent providers confirm a recovery')
   if (setting) return { witnesses: 'none', problem: null }
-  const { witnesses, unnamed } = independentOf(o.upstream, o.trusted, rpcOperators(o.operators))
-  const list = witnesses.map(({ operator, client }) => ({ operator, client }))
+  const { witnesses, unnamed, unknown } = independentOf([o.upstream], o.trusted.map((url) => ({ url })), rpcOperators(o.operators))
+  if (unknown.length) return { witnesses: [], problem: `recoveries cannot finish: nobody is named in MAMORU_RPC_OPERATORS for the upstream, ${unknown.join(', ')}` }
+  const list = witnesses.map(({ operator, url }) => ({ operator, client: witnessClient(url) }))
   return { witnesses: list, problem: witnessProblem(list, unnamed) }
 }

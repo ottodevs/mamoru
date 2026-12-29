@@ -32,7 +32,11 @@ export const CHAINS: Readonly<Record<number, Chain>> = {
 class Said extends Error {}
 
 /** How nodes say that they have no block of a hash, or not on their chain: go-ethereum, reth, erigon, nethermind, monad. */
-const UNKNOWN_BLOCK = /(header|block|hash)[^.]{0,80}(not found|not (currently )?canonical|unknown|does ?n[o']t exist)|unknown block|resource not found/i
+const UNKNOWN_BLOCK = /(header|block|hash)\b[^.]{0,80}(not found|not (currently )?canonical|unknown|does ?n[o']t exist)|unknown block\b|resource not found/i
+/** What a node says of a request it does not understand, whatever else is in the sentence: it never looked for the block. */
+const NOT_UNDERSTOOD = /param|argument|field|unsupported|not supported|unmarshal|deserializ|method/i
+/** The JSON-RPC codes for that: invalid request, unknown method, invalid params. */
+const NOT_UNDERSTOOD_CODES: readonly unknown[] = [-32600, -32601, -32602]
 const LIMITED = /rate|limit|quota|capacity|credits|too many|throughput|compute units/i
 
 /** A provider's error as one of a few words: its own text can repeat the URL it was asked at. */
@@ -53,6 +57,7 @@ export function category(e: unknown): string {
     return false
   })
   if (status === 429 || code === 429 || code === -32005 || LIMITED.test(text)) return 'rate limited or out of quota'
+  if (NOT_UNDERSTOOD_CODES.includes(code) || NOT_UNDERSTOOD.test(text)) return code === undefined ? 'a request it does not understand' : `a request it does not understand (JSON-RPC error ${code})`
   if (UNKNOWN_BLOCK.test(text)) return 'unknown block'
   if (name) return name
   if (status !== undefined) return `HTTP ${status}`
@@ -104,17 +109,24 @@ export async function checkProvider(client: PublicClient, chainId: number, safe:
   }
   await step('code at a hash no block has is refused', () => refuses(client.getCode({ address: safe, blockHash: unknown, requireCanonical: true })))
   await step('a call at a hash no block has is refused', () => refuses(number(unknown)))
-  const final = await step('finalized block', async () => {
-    const { number: n } = await client.getBlock({ blockTag: 'finalized' })
-    if (n === null) throw new Said('no number')
-    return n
+  // Against the head right after it: the one of before the pause is behind the finalized block of a chain that is final in
+  // seconds. A block can come between the two reads, so the least of a few counts.
+  const now = await step('finalized block', async () => {
+    let least: { final: bigint; latest: bigint } | undefined
+    for (let i = 0; i < 5; i++) {
+      const { number: final } = await client.getBlock({ blockTag: 'finalized' })
+      const { number: latest } = await client.getBlock()
+      if (final === null || latest === null) throw new Said('no number')
+      if (!least || latest - final < least.latest - least.final) least = { final, latest }
+    }
+    return least!
   })
-  if (final !== null) {
-    const behind = head.number - final
+  if (now) {
+    const behind = now.latest - now.final
     out.push({ what: `finality is ${behind} blocks behind the head`, ok: behind >= chain.least && behind <= chain.most, ...(behind < chain.least ? { why: `under ${chain.least}: it calls blocks final that are not` } : behind > chain.most ? { why: `over ${chain.most}` } : {}) })
   }
   await step('header of a block that old, by number', async () => {
-    const n = head.number - chain.most
+    const n = (now?.latest ?? head.number) - chain.most
     const b = await client.getBlock({ blockNumber: n })
     if (b.number !== n || !b.hash) throw new Said('another block, or no hash')
   })
@@ -148,8 +160,10 @@ export async function run(argv: readonly string[], env: Readonly<Record<string, 
   }
   print(`chain ${chainId}: ${urls.length - bad} of ${urls.length} providers pass`)
   if (chainId === 1) return !bad
-  const independent = [...new Set(independentOf(upstream[0]!, trusted.map((url) => ({ url })), operators).witnesses.map((w) => w.operator))]
+  const { witnesses, unknown } = independentOf(upstream, trusted.map((url) => ({ url })), operators)
+  const independent = [...new Set(witnesses.map((w) => w.operator))]
   const enough = independent.length >= WITNESSES_NEEDED
+  if (unknown.length) print('FAIL the upstream is run by nobody named in MAMORU_RPC_OPERATORS: any other provider could be the same company, so none counts')
   print(`${enough ? 'ok  ' : 'FAIL'} independent operators to confirm a recovery, the upstream's not counted: ${independent.length}${independent.length ? ` (${independent.join(', ')})` : ''}, ${WITNESSES_NEEDED} needed`)
   return !bad && enough
 }
