@@ -120,7 +120,7 @@ None of this is in the owner's way: a transaction signed with the owner's passke
 
 ## How often it would refuse an honest operation
 
-The bounds computed at 4,032 blocks of each pool, one every ten minutes over the 28 days to 29 Dec 2026 (Base 28.0 days, Monad 28.2), with the contract's own code on the chain's state. Leaving out the moments when the price range refuses everything, in V3 too (range empty or spot outside it: 2.2 % of the samples in USDC/cbBTC, 2.0 % in WETH/USDC, 8.9 % in WMON/USDC, 0.8 % in USDC/USDT).
+The bounds computed at 4,032 blocks of each Base pool and 4,030 of the Monad one, one every ten minutes over the 28 days to 29 Dec 2026, with the contract's own code on the chain's state. Leaving out the moments when the price range refuses everything, in V3 too (range empty or spot outside it: 2.2 % of the samples in USDC/cbBTC, 2.0 % in WETH/USDC, 8.9 % in WMON/USDC, 0.8 % in USDC/USDT). Also left out, because it is over: WMON/USDC held 1,800 observations until block 131,268,441 (about 16 Dec), 53 % of its samples, and V5 would have refused every buy and mint there until then. All four pools hold 2,000 now.
 
 | Pool | Depth of N ticks, USDC: 1st percentile / median | A buy refused in one piece at N | at 2N | at 3N |
 |---|---|---|---|---|
@@ -129,7 +129,7 @@ The bounds computed at 4,032 blocks of each pool, one every ten minutes over the
 | USDC/USDT | 2,935 / 14,393 | 449: 0.3 %; 1,000: 0.6 %; 5,000: 3.1 %; 10,000: 22.6 % | 5,000: 0.8 %; 10,000: 4.2 % | 5,000: 0.6 %; 10,000: 2.1 % |
 | WMON/USDC (Monad) | 150 / 410 | 100: 0.2 %; 250: 11.9 %; 449: 55.6 %; 1,000: 99.9 % | 449: 9.0 %; 1,000: 67.4 % | 449: 0.9 %; 1,000: 31.3 % |
 
-What the engine really sent on Base in those 28 days, each operation against the bounds at the block before it, those of the same timestamp and of the last half hour added up: 947 buys, sales and mints, none refused; the largest took 20.6 % of its bound and 2.7 % of the flow. That says little about larger accounts: the median operation was 0.43 USDC, 77 were of 100 USDC or more, 9 of 449 or more, none of 1,000, and none was in USDC/USDT. The table is what to read for those.
+What the engine really sent on Base in those 28 days, each operation against the bounds at the block before it, those of the same timestamp and of the last half hour added up: 947 buys, sales and mints, none refused; the largest took 20.6 % of its bound and 2.7 % of the flow. That says little about larger accounts: the median operation was 0.43 USDC, 77 were of 100 USDC or more, 9 of 449 or more, none of 1,000, and none was in USDC/USDT. The table is what to read for those. On Monad those accounts sent nothing in the 28 days: there is no real operation to compare with.
 
 "In one piece" is not lost: the engine cuts the operation to the room. At those depths, with its 20 % margin, 449 USDC into WMON/USDC goes in 2 operations at the median, 4 at the 95th percentile and 7 at worst; 1,000 USDC in 4, 7 and 16; 10,000 USDC into USDC/cbBTC in 2, 3 and 5.
 
