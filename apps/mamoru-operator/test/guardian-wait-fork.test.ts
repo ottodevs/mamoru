@@ -23,7 +23,7 @@ import { passkeySafeSignature } from '@mamoru/account/passkey-owner'
 import { execTransactionData, webAuthnSigner } from '@mamoru/account/safe'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
 import { BackupOwnerRefusal } from '../src/backup-owner.ts'
-import { GuardianRelay } from '../src/guardian.ts'
+import { GUARDIAN_CHANGE_GAS, GuardianRelay } from '../src/guardian.ts'
 import { GuardianRecoveryRelay } from '../src/guardian-recovery.ts'
 import { approve, coordinates, FORK_BASE, FORK_ETHEREUM, startFork, type Fork } from './recovery-fork-world.ts'
 
@@ -70,7 +70,7 @@ for (const chain of [FORK_BASE, FORK_ETHEREUM]) {
     beforeAll(async () => {
       fork = await startFork(chain)
       const deps = { chainId: fork.chainId, registry: later, client: fork.pc, relayer: () => fork.relayer, send: fork.send, blocks: fork.blocks, witnesses: () => 'none' as const }
-      guardian = new GuardianRelay(deps)
+      guardian = new GuardianRelay({ ...deps, send: chain === FORK_ETHEREUM ? fork.capped(GUARDIAN_CHANGE_GAS) : fork.send })
       recovery = new GuardianRecoveryRelay(deps)
       safe = await fork.createAccount(live, 0x615an, file.address)
       expect(await fork.read(safe, undefined, later)).toMatchObject({ module: RECOVERY_MODULE, recoveryModulesOn: [RECOVERY_MODULE], owners: [SIGNER], guardians: [file.address], guardianThreshold: 1n })

@@ -133,7 +133,7 @@ try {
   stopOperator = op.stop
   await lab.setBalance(op.operator.relayer.address, 10n ** 18n)
   // Ethereum, where this account has nothing.
-  op.operator.siblingBackup = { client: { getBlock: async () => ({ number: 7n, hash: `0x${'e1'.repeat(32)}`, timestamp: 1_800_000_000n }), getCode: async () => undefined } as unknown as PublicClient, relayer: () => op.operator.relayer.address, send: async () => Promise.reject(new Error('unused')), busy: async () => false, spendLost: async () => {}, forget: () => {}, unsettled: async () => null }
+  op.operator.siblingBackup = { client: { getBlock: async () => ({ number: 7n, hash: `0x${'e1'.repeat(32)}`, timestamp: 1_800_000_000n }), getCode: async () => undefined } as unknown as PublicClient, relayer: () => op.operator.relayer.address, send: async () => Promise.reject(new Error('unused')), busy: async () => false, spendLost: async () => {}, sentFor: () => false, forget: () => {}, unsettled: async () => null }
   const settings = op.operator.cfg.settings as EngineSettingsSource
   await settings.pull()
   check(!settings.status().lastError, 'the operator took the settings')

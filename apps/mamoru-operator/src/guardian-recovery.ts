@@ -36,6 +36,13 @@ import { BackupOwnerRefusal } from './backup-owner.ts'
 import { endOfNonce, RECOVERY_EVENTS, RecoveryEvents, type ModuleEvent, type RecoveryEnd } from './recovery-watch.ts'
 import { witnessProblem, WITNESSES_NEEDED, WITNESS_MS, type RecoveryWitnesses } from './recovery-witnesses.ts'
 
+/**
+ * otto/mamoru#613 (spec 018 RC-13): whether this version recovers an account on every Safe it has. While it does not, no account
+ * with a Safe on another network takes a recovery file: the file would bring back a part of it. The operators ask one another,
+ * so one that is behind keeps it closed for the accounts it has a Safe of.
+ */
+export const RECOVERS_EVERY_SAFE = false
+
 /** How long a prepared request can be signed by the file. */
 export const RECOVERY_PREPARE_TTL_MS = 10 * 60_000
 /** Prepared requests held at once, across accounts. */

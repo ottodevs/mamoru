@@ -47,7 +47,7 @@ export const TEAM = TEAM_SAFE.address
  * the hash it ran; `silent`: without it). `landing`: what the chain
  * does while it is on its way.
  */
-export type World = { on?: Address[]; /** The code at the recovery file's address. */ fileCode?: () => Hex | undefined; held?: Partial<Record<Address, Partial<Held>>>; registry?: Registry; codeOf?: (a: Address) => Hex | undefined; unread?: Address[]; said?: boolean; send?: 'refused' | 'lost' | 'reverted' | 'silent'; landing?: () => void; owners?: Address[]; /** The team's Safes this operator has, and what the chain has at each of them. */ teams?: TeamSafes; team?: Partial<Team> | null; /** What happens while a transaction is simulated, and while a signed one waits for its turn, before it is told. */ simulating?: () => Promise<void>; queued?: () => Promise<void>; /** An alert that cannot be given throws here. */ alert?: () => void }
+export type World = { /** The Safe, when it is not SAFE, and its chain. */ safe?: Address; chainId?: number; on?: Address[]; /** The code at the recovery file's address. */ fileCode?: () => Hex | undefined; held?: Partial<Record<Address, Partial<Held>>>; registry?: Registry; codeOf?: (a: Address) => Hex | undefined; unread?: Address[]; said?: boolean; send?: 'refused' | 'lost' | 'reverted' | 'silent'; landing?: () => void; owners?: Address[]; /** The team's Safes this operator has, and what the chain has at each of them. */ teams?: TeamSafes; team?: Partial<Team> | null; /** What happens while a transaction is simulated, and while a signed one waits for its turn, before it is told. */ simulating?: () => Promise<void>; queued?: () => Promise<void>; /** An alert that cannot be given throws here. */ alert?: () => void }
 
 export function world(o: World = {}) {
   const registry = o.registry ?? later
@@ -98,7 +98,7 @@ export function world(o: World = {}) {
   } as unknown as PublicClient
   /** What one call from the Safe does. */
   const run = (to: Address, data: Hex) => {
-    if (isAddressEqual(to, SAFE)) {
+    if (isAddressEqual(to, o.safe ?? SAFE)) {
       const { functionName, args } = decodeFunctionData({ abi: safeAbi, data })
       if (functionName === 'enableModule') chain.modules.unshift(args[0] as Address)
       else if (functionName === 'disableModule') chain.modules = chain.modules.filter((m) => !isAddressEqual(m, args[1] as Address))
@@ -127,10 +127,10 @@ export function world(o: World = {}) {
     if (o.send === 'lost') throw new Error('no receipt')
     if (o.send === 'reverted') return { hash, receipt: { status: 'reverted', logs: [] } as unknown as TransactionReceipt }
     const logs: unknown[] = []
-    if (isAddressEqual(tx.to, SAFE)) {
+    if (isAddressEqual(tx.to, o.safe ?? SAFE)) {
       const exec = decodeFunctionData({ abi: safeAbi, data: tx.data })
       const [to, , data, operation] = exec.args as unknown as readonly [Address, bigint, Hex, number]
-      if (o.send !== 'silent') logs.push({ address: SAFE, topics: [EXECUTION_SUCCESS, safeTxHashOf(SAFE, 8453, { to, value: 0n, data, operation: operation as 0 | 1, nonce: chain.nonce })], data: '0x' })
+      if (o.send !== 'silent') logs.push({ address: o.safe ?? SAFE, topics: [EXECUTION_SUCCESS, safeTxHashOf(o.safe ?? SAFE, o.chainId ?? 8453, { to, value: 0n, data, operation: operation as 0 | 1, nonce: chain.nonce })], data: '0x' })
       if (operation === 0) run(to, data)
       else {
         const packed = (decodeFunctionData({ abi: multiSendCallOnlyAbi, data }).args[0] as string).slice(2)
@@ -144,15 +144,15 @@ export function world(o: World = {}) {
     }
     return { hash, receipt: { status: 'success', logs } as unknown as TransactionReceipt }
   }
-  const deps = { chainId: 8453, registry, client, relayer: () => getAddress(`0x${'ee'.repeat(20)}`) as Address, now: () => T0, send, witnesses: () => 'none' as const, ...(o.teams ? { teamSafes: o.teams } : {}) }
+  const deps = { chainId: o.chainId ?? 8453, registry, client, relayer: () => getAddress(`0x${'ee'.repeat(20)}`) as Address, now: () => T0, send, witnesses: () => 'none' as const, ...(o.teams ? { teamSafes: o.teams } : {}) }
   const alerts: string[] = []
-  const teams = o.teams ? new TeamSafeReads(o.teams, [{ chainId: 8453, client, registry }], (t) => (o.alert?.(), void alerts.push(t)), () => clock.now) : null
+  const teams = o.teams ? new TeamSafeReads(o.teams, [{ chainId: o.chainId ?? 8453, client, registry }], (t) => (o.alert?.(), void alerts.push(t)), () => clock.now) : null
   // The app has the same ones.
   teams?.compare(teamSafeIds(o.teams))
   const recovery = new GuardianRecoveryRelay(deps)
   // The passkey factory's code-hash check needs its code (the fork tests run it); stubbed here.
   ;(recovery as unknown as { factoryReady: () => Promise<boolean> }).factoryReady = async () => true
-  return { chain, team, teams, alerts, clock, asked, codes, sent, guardian: new GuardianRelay({ ...deps, ...(teams ? { team: teams } : {}) }), recovery, set: (n: World) => Object.assign(o, n) }
+  return { client, send, chain, team, teams, alerts, clock, asked, codes, sent, guardian: new GuardianRelay({ ...deps, ...(teams ? { team: teams } : {}) }), recovery, set: (n: World) => Object.assign(o, n) }
 }
 
 /** `team`: the one of the team it can be offered, when the operator has it. */

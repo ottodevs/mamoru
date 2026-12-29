@@ -35,7 +35,7 @@ import { grownTeamSafe, readTeamSafe, teamSafe, teamSafeFor, teamSafeIds, type T
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
 import { factorySpec, planFactory } from '../../../packages/scenarios/monad/webauthn-factory.ts'
 import { BackupOwnerRefusal } from '../src/backup-owner.ts'
-import { GuardianRelay } from '../src/guardian.ts'
+import { GUARDIAN_CHANGE_GAS, GuardianRelay } from '../src/guardian.ts'
 import { GuardianRecoveryRelay, type RecoveryRecord } from '../src/guardian-recovery.ts'
 import { Operator, type OperatorConfig } from '../src/operator.ts'
 import type { Relayer } from '../src/relayer.ts'
@@ -75,7 +75,7 @@ for (const chain of [FORK_BASE, FORK_ETHEREUM, FORK_MONAD]) {
       alerts = []
       reads = new TeamSafeReads(teams, [{ chainId: fork.chainId, client: fork.pc, registry: chain.registry }], (t) => void alerts.push(t))
       reads.compare(teamSafeIds(teams))
-      guardian = new GuardianRelay({ ...deps, team: reads })
+      guardian = new GuardianRelay({ ...deps, send: chain === FORK_ETHEREUM ? fork.capped(GUARDIAN_CHANGE_GAS) : fork.send, team: reads })
       recovery = new GuardianRecoveryRelay({ ...deps, teamSafes: teams })
       await reads.read()
     }

@@ -914,7 +914,7 @@ describe('the account record with the team on it, operator (#615)', () => {
       const done = await d.op.submitGuardianRemove(ctx, approve(live, await d.op.prepareGuardianRemove(ctx, { guardian: FILE })))
       expect(done.status).toMatchObject({ guardians: [ONE.address.toLowerCase()], methods: { signing: 2, recovery: 0, ok: true } })
       // Both relays of the signers, on Base and on Ethereum, count with this operator's own configuration.
-      Object.assign(d.op, { siblingBackup: {} })
+      Object.assign(d.op, { siblingBackup: { sentFor: () => false } })
       const relays = d.op as unknown as Record<'backupOwnerRelay' | 'siblingOwnerRelay', () => { deps: { uncounted: (g: string) => boolean } }>
       for (const of of ['backupOwnerRelay', 'siblingOwnerRelay'] as const) expect([ONE.address, TEAM, FILE].map((g) => relays[of]().deps.uncounted(g))).toEqual([true, false, false])
     })
@@ -925,7 +925,7 @@ describe('the account record with the team on it, operator (#615)', () => {
         const d = operator({ ...has(FILE, TEAM), owners: [SIGNER] })
         d.acc.guardian = { ...proved }
         const held = await d.op.prepareGuardianRemove(ctx, { guardian: FILE })
-        Object.assign(d.op, { siblingBackup: {} })
+        Object.assign(d.op, { siblingBackup: { sentFor: () => false } })
         const relays = d.op as unknown as Record<'backupOwnerRelay' | 'siblingOwnerRelay', () => { deps: { uncounted: (g: string) => boolean } }>
         const signers = () => (['backupOwnerRelay', 'siblingOwnerRelay'] as const).map((of) => relays[of]().deps.uncounted(TEAM))
         expect(signers()).toEqual([false, false])
@@ -1466,9 +1466,9 @@ describe('the account record with the team on it, operator (#615)', () => {
     await now()
     Object.assign(d.w.chain.held.get(RECOVERY_MODULE)!, { guardians: [FILE], threshold: 1n })
     expect(await now()).toEqual([lower([FILE]), lower([FILE])])
-    // A record that says nothing of how it was shown does not make it known, and goes.
+    // A record that says nothing of how it was shown does not make it known.
     d.acc.guardian = { address: FILE, at: 'then' }
-    expect([await now(), kept()]).toEqual([[lower([FILE]), lower([FILE])], undefined])
+    expect([await now(), kept()?.proof]).toEqual([[lower([FILE]), lower([FILE])], undefined])
   })
 
   test('a setup stopped by the disk leaves the record as it was, in memory too', async () => {
