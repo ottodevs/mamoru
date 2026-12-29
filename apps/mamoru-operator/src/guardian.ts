@@ -89,6 +89,7 @@ const RECOVERY_WAITS = 'a recovery is waiting on this account: cancel it first'
 const NOT_KNOWN = 'that approval is not held any more: approve again'
 const KEPT = 'recovery is turned off on your account, and it still keeps a guardian that Mamoru does not know: turned on, that one could start a recovery. Nothing was prepared. Contact support'
 const NOT_WAITING = 'that recovery is not waiting any more: look at your account again'
+const ANOTHER_WAITS = 'another recovery waits on this account now: look at your account again and cancel that one'
 const STALE = 'your Safe is not as it was when this was prepared: approve again'
 export const NOT_OFFERED = "the team's Safe is not offered as a guardian"
 
@@ -150,7 +151,7 @@ export type GuardianToSign = {
  */
 export type GuardianDone = { state: 'done'; action: GuardianAction; chainId: number; safe: Address; status: GuardianStatusJson; txHash?: Hex; cancelled?: { module: string; executeAfter: string }; remaining?: string }
 
-type Prepared = { prepareId: string; /** Which request it was, of all: the order is by when each was asked for. */ turn: number; action: GuardianAction; accountKey: string; safe: Address; guardian: Address | null; tx: SafeTx; safeTxHash: Hex; expires: number; /** The recovery module it is about. */ module: Address; /** A trusted Safe, checked again right before the send. */ safeGuardian?: boolean; /** setup only: what was asked for, what it does, and the guardians the Safe has once it landed. */ asked?: GuardianAsked; change?: GuardianChange; holds?: Address[]; /** remove only. */ prev?: Address; remaining?: bigint }
+type Prepared = { prepareId: string; /** Which request it was, of all: the order is by when each was asked for. */ turn: number; action: GuardianAction; accountKey: string; safe: Address; guardian: Address | null; tx: SafeTx; safeTxHash: Hex; expires: number; /** The recovery module it is about. */ module: Address; /** A trusted Safe, checked again right before the send. */ safeGuardian?: boolean; /** setup only: what was asked for, what it does, and the guardians the Safe has once it landed. */ asked?: GuardianAsked; change?: GuardianChange; holds?: Address[]; /** remove only. */ prev?: Address; remaining?: bigint; /** cancel only: the request it stops, as read for it. */ stops?: { executeAfter: bigint; recoveryNonce: bigint } }
 
 export type GuardianRelayDeps = {
   chainId: number
@@ -193,6 +194,9 @@ export function parseGuardian(raw: unknown, safe: Address, registry: Registry): 
 
 type SafeNow = Extract<GuardianRead, { kind: 'safe' }>
 const safeOf = (r: GuardianRead) => (r.kind === 'safe' ? r : null)
+
+/** One transaction cancels whatever waits on a module, so which request it was approved for is kept beside it. */
+const stopsSame = (a: { executeAfter: bigint; recoveryNonce: bigint }, b: { executeAfter: bigint; recoveryNonce: bigint }) => a.executeAfter === b.executeAfter && a.recoveryNonce === b.recoveryNonce
 
 const among = (a: Address, list: readonly Address[]) => list.some((x) => isAddressEqual(x, a))
 
@@ -447,7 +451,7 @@ export class GuardianRelay {
     if (!r || !r.request) refuse(409, 'NO_RECOVERY_PENDING', NOT_WAITING)
     await this.signerOf(account, r!.owners)
     const tx = cancelRecoveryTx(r!.nonce, module!)
-    return this.hold(turn, account, 'cancel', null, tx, safeTxHashOf(account.safe, this.deps.chainId, tx), module!, { executeAfter: r!.request!.executeAfter.toString() })
+    return this.hold(turn, account, 'cancel', null, tx, safeTxHashOf(account.safe, this.deps.chainId, tx), module!, { executeAfter: r!.request!.executeAfter.toString() }, { stops: { executeAfter: r!.request!.executeAfter, recoveryNonce: r!.recoveryNonce } })
   }
 
   /** The module of the one request seen waiting on this Safe, whatever else could not be read. */
@@ -495,21 +499,22 @@ export class GuardianRelay {
   /**
    * Nothing that is held ends another: each is one Safe transaction, side by side with the others of its account, and the Safe as it is
    * when one is sent says whether that one can still run. No nonce decides it here, since the one a node answers can be old, or of a block
-   * that is gone. The same cancel asked for again, from another tab, is the one that is held, with its time started again.
+   * that is gone. The same cancel of the same recovery asked for again, from
+   * another tab, is the one that is held, with its time started again.
    *
    * What ends one: its time (GUARDIAN_PREPARE_TTL_MS, or GUARDIAN_SETUP_TTL_MS for a setup) from when it was last asked for, its own send
    * (`submit` says from where on), `forget`, a restart, and more than GUARDIAN_MAX_OWN of its kind, when the one asked for longest ago goes.
    * `turn` says which was asked for before which, and not whose reads came back first: one that was slow never ends a newer one, and is
    * the one that goes when it is the oldest.
    */
-  private hold(turn: number, account: GuardianAccount, action: GuardianAction, guardian: Address | null, tx: SafeTx, safeTxHash: Hex, module: Address, extra: Pick<GuardianToSign, 'guardian' | 'guardians' | 'enables' | 'from' | 'waitSeconds' | 'executeAfter' | 'prev' | 'remaining'>, own: Pick<Prepared, 'asked' | 'change' | 'holds' | 'safeGuardian' | 'prev' | 'remaining'> = {}): GuardianToSign {
+  private hold(turn: number, account: GuardianAccount, action: GuardianAction, guardian: Address | null, tx: SafeTx, safeTxHash: Hex, module: Address, extra: Pick<GuardianToSign, 'guardian' | 'guardians' | 'enables' | 'from' | 'waitSeconds' | 'executeAfter' | 'prev' | 'remaining'>, own: Pick<Prepared, 'asked' | 'change' | 'holds' | 'safeGuardian' | 'prev' | 'remaining' | 'stops'> = {}): GuardianToSign {
     const now = this.now()
     for (const [id, p] of this.prepared) if (p.expires < now) this.prepared.delete(id)
     const all = [...this.prepared.values()]
     const cancels = action === 'cancel'
     if (!cancels && new Set(all.flatMap((p) => (p.action === action && p.accountKey !== account.accountKey ? [p.accountKey] : []))).size >= GUARDIAN_MAX_PREPARED) refuse(503, 'GUARDIAN_BUSY', 'too many approvals are waiting: try again later')
     const kind = all.filter((p) => p.accountKey === account.accountKey && p.action === action && (!cancels || isAddressEqual(p.module, module)))
-    const same = cancels ? kind.find((p) => p.safeTxHash === safeTxHash) : undefined
+    const same = cancels ? kind.find((p) => p.safeTxHash === safeTxHash && stopsSame(p.stops!, own.stops!)) : undefined
     if (!same && kind.length >= GUARDIAN_MAX_OWN) {
       const oldest = kind.reduce((a, b) => (b.turn < a.turn ? b : a))
       if (turn < oldest.turn) refuse(503, 'GUARDIAN_BUSY', 'newer approvals of your account were asked for meanwhile: try again')
@@ -670,6 +675,8 @@ export class GuardianRelay {
     if (held.action !== 'cancel' && now.requests.length) refuse(409, 'RECOVERY_PENDING', `${RECOVERY_WAITS}, then approve again`)
     if (held.action === 'cancel' && !now.request) refuse(409, 'NO_RECOVERY_PENDING', NOT_WAITING)
     if (now.nonce !== held.tx.nonce || (held.action === 'remove' && !isAddressEqual(now.module, held.module))) refuse(409, 'GUARDIAN_STALE', STALE)
+    // One that took the place of the request that was shown: two guardians together can, and that does not move the Safe's nonce.
+    if (held.stops && !stopsSame(held.stops, { executeAfter: now.request!.executeAfter, recoveryNonce: now.recoveryNonce })) refuse(409, 'GUARDIAN_STALE', ANOTHER_WAITS)
     if (held.action === 'remove') {
       // What stays may have stopped being a way back with no transaction of this Safe: the team's is another one.
       await this.teamAsOfNow(now.guardians)

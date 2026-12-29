@@ -302,11 +302,6 @@ describe('what the owner is told of a send (#615)', () => {
     expect((await gone.guardian.submit(account, 'cancel', approve(live, c))).cancelled).toEqual({ module: LONG.toLowerCase(), executeAfter: waiting.request.executeAfter.toString() })
     const silent = world({ on: [LONG], held: { [LONG]: waiting }, send: 'silent' })
     expect(await code(silent.guardian.submit(account, 'cancel', approve(live, await silent.guardian.prepareCancel(account, { module: LONG }))))).toBe('GUARDIAN_UNKNOWN')
-    // Replaced since the owner approved it: the end is of the one that was there when it was sent.
-    const later = world({ on: [LONG], held: { [LONG]: waiting } })
-    const p = await later.guardian.prepareCancel(account, { module: LONG })
-    later.chain.held.get(LONG)!.request = { ...waiting.request, executeAfter: waiting.request.executeAfter + 60n }
-    expect((await later.guardian.submit(account, 'cancel', approve(live, p))).cancelled?.executeAfter).toBe((waiting.request.executeAfter + 60n).toString())
   })
 
   test('between the approval and the send: a request that started, a module turned on or a guardian added ends it, and nothing is sent', async () => {
@@ -338,6 +333,34 @@ describe('what the owner is told of a send (#615)', () => {
     w.chain.modules = [RECOVERY_MODULE, SAFE7579]
     expect(await code(w.guardian.submit(account, 'remove', approve(live, q)))).toBe('GUARDIAN_STALE')
     expect(w.sent).toEqual([])
+  })
+})
+
+describe('a cancel stops the recovery it was approved for (#613)', () => {
+  const at = { ...waiting, nonce: 1n }
+  // Two guardians together put another request in the place of the one that waits. The Safe's own nonce does not move.
+  const others = [
+    { nonce: 2n, request: { ...at.request!, newOwners: [file.address], executeAfter: at.request!.executeAfter + 5n } },
+    // In the same second.
+    { nonce: 2n, request: { ...at.request!, newOwners: [file.address] } },
+    // And after a reorg, for the same nonce.
+    { nonce: 1n, request: { ...at.request!, newOwners: [file.address], executeAfter: at.request!.executeAfter + 5n } },
+  ]
+
+  test('with another one in its place nothing is sent, and that one is asked for on its own', async () => {
+    for (const other of others) {
+      const w = world({ held: { [RECOVERY_MODULE]: at } })
+      const held = w.chain.held.get(RECOVERY_MODULE)!
+      const c = await w.guardian.prepareCancel(account)
+      Object.assign(held, other)
+      const said = await w.guardian.submit(account, 'cancel', approve(live, c)).then(() => null, (e: { code: string; message: string }) => e)
+      expect([said?.code, said?.message, w.sent]).toEqual(['GUARDIAN_STALE', 'another recovery waits on this account now: look at your account again and cancel that one', []])
+      // Another approval, for the same transaction: the one from before is not good for it.
+      const d = await w.guardian.prepareCancel(account)
+      expect([d.safeTxHash === c.safeTxHash, d.prepareId === c.prepareId]).toEqual([true, false])
+      expect(await code(w.guardian.submit(account, 'cancel', approve(live, c)))).toBe('GUARDIAN_STALE')
+      expect((await w.guardian.submit(account, 'cancel', approve(live, d))).cancelled).toEqual({ module: RECOVERY_MODULE.toLowerCase(), executeAfter: other.request.executeAfter.toString() })
+    }
   })
 })
 

@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { getAddress, zeroAddress, type Hex } from 'viem'
+import { getAddress, zeroAddress, toHex, type Hex } from 'viem'
 import type { AccountContext, Address } from '@mamoru/domain'
 import { POLICIES } from '@mamoru/policy'
 import { address, baseRegistry, monadRegistry } from '@mamoru/registry'
@@ -680,7 +680,7 @@ describe('the one of beta starts with one signer and grows to two, at the same a
 })
 
 describe('the account record with the team on it, operator (#615)', () => {
-  const ctx = { accountKey: 'k', chainId: 8453, address: SAFE, owners: [SIGNER], saltNonce: '7', passkey: { credentialId: 'unit', x: '0x1', y: '0x1' } } as AccountContext
+  const ctx = { accountKey: 'k', chainId: 8453, address: SAFE, owners: [SIGNER], saltNonce: '7', passkey: { credentialId: 'unit', x: toHex(live.x), y: toHex(live.y) } } as AccountContext
   /** The operator over the same node and relay, with the account's own context beside it. */
   /** `settings`: what the operator pulled of beta and of the trial's list, and whether that is recent. Absent: it has no settings. */
   type Settings = { beta: string[]; trial?: string[] | null; fresh?: boolean }
@@ -1435,7 +1435,7 @@ describe('the account record with the team on it, operator (#615)', () => {
       if (was) d.acc.guardian = { address: TEAM, at: 'then' }
       const p = await d.op.prepareGuardian(ctx, await setUpBody())
       d.disk.full = true
-      await expect(d.op.submitGuardian(ctx, approve(live, p))).rejects.toThrow('ENOSPC')
+      await expect(d.op.submitGuardian(ctx, approve(live, p))).rejects.toMatchObject({ code: 'GUARDIAN_SEND_FAILED' })
       expect([d.acc.guardian, d.w.sent]).toEqual([was ? { address: TEAM, at: 'then' } : undefined, []])
     }
   })

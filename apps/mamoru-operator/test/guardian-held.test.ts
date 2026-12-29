@@ -27,7 +27,7 @@ const T0 = Date.parse('2026-12-04T10:00:00Z')
 /** The Safe at one moment. */
 type State = { nonce: bigint; enabled: boolean; guardians: Address[]; request: { executeAfter: bigint } | null }
 /** What a tab got from a prepare. */
-type Held = { id: string; action: GuardianAction; hash: Hex; nonce: bigint; expires: number; /** Which request it was, the last one if it was asked for again. */ asked: number }
+type Held = { id: string; action: GuardianAction; hash: Hex; nonce: bigint; expires: number; /** Which request it was, the last one if it was asked for again. */ asked: number; /** cancel only: the end of the recovery it was approved for. */ ends?: string }
 /** Something a tab asked for, on its way. `lies`: how often its nodes are wrong. */
 type Op = {
   n: number
@@ -40,7 +40,7 @@ type Op = {
   ended: boolean
   answer?: unknown
   /** The chain, and what this one was told of it: whether it was right, and whether that was after its signature was looked at. */
-  reads: { right: boolean; after: boolean; waits: boolean; nonce?: bigint; simulated?: true }[]
+  reads: { right: boolean; after: boolean; waits: boolean; nonce?: bigint; ends?: string; simulated?: true }[]
   signed: boolean
   /** Of a prepare. */
   action?: GuardianAction
@@ -180,7 +180,11 @@ async function run(seed: number): Promise<void> {
       must(after.length, `${op.what}: sent with no read after its signature was looked at`)
       if (op.created !== undefined) must(op.reads.length > op.created, `${op.what}: sent with no read after the proxy was created`)
       if (it.p.action !== 'cancel') must(!op.reads.some((r) => r.waits), `${op.what}: sent with a recovery seen waiting`)
-      else must(after.findLast((r) => !r.simulated)?.waits, `${op.what}: sent with none seen to cancel`)
+      else {
+        const seen = after.findLast((r) => !r.simulated)
+        must(seen?.waits, `${op.what}: sent with none seen to cancel`)
+        must(seen!.ends === it.p.ends, `${op.what}: sent with another recovery there than the one it was approved for`)
+      }
       sent.add(it.p.id)
       it.sent = true
       onSigned?.(hash)
@@ -206,7 +210,7 @@ async function run(seed: number): Promise<void> {
     const op = running!
     await pause()
     const answer = node(op)
-    op.reads.push({ right: !!answer?.right, after: op.signed, waits: !!answer?.state.request, nonce: answer?.state.nonce })
+    op.reads.push({ right: !!answer?.right, after: op.signed, waits: !!answer?.state.request, nonce: answer?.state.nonce, ends: answer?.state.request?.executeAfter.toString() })
     const r: GuardianRead = answer ? await readOf(answer.state, at) : { kind: 'unread', error: 'HTTP 503' }
     // The answer takes its time, and the Safe can move meanwhile.
     await pause()
@@ -326,8 +330,8 @@ async function run(seed: number): Promise<void> {
     await begin(op, async () => {
       const p = await ask()
       const was = book.get(p.prepareId)
-      const now: Held = { id: p.prepareId, action, hash: p.safeTxHash, nonce: BigInt(p.tx.nonce), expires: Date.parse(p.expiresAt), asked: Math.max(op.n, was?.asked ?? 0) }
-      must(!was || (action === 'cancel' && was.hash === now.hash), `${op.what}: the id of another`)
+      const now: Held = { id: p.prepareId, action, hash: p.safeTxHash, nonce: BigInt(p.tx.nonce), expires: Date.parse(p.expiresAt), asked: Math.max(op.n, was?.asked ?? 0), ...(p.executeAfter ? { ends: p.executeAfter } : {}) }
+      must(!was || (action === 'cancel' && was.hash === now.hash && was.ends === now.ends), `${op.what}: the id of another`)
       must(now.expires === clock + (action === 'setup' ? GUARDIAN_SETUP_TTL_MS : GUARDIAN_PREPARE_TTL_MS), `${op.what}: another time`)
       book.set(p.prepareId, now)
       trace.push(`${op.what}: held at nonce ${now.nonce} as ${now.id.slice(0, 4)}`)
@@ -337,8 +341,8 @@ async function run(seed: number): Promise<void> {
   }
   const submit = async (p: Held, tab: (typeof tabs)[number], lies: number, good: boolean): Promise<Op> => {
     const op = blank(`send ${p.action} ${p.id.slice(0, 4)} of nonce ${p.nonce}${good ? '' : ' badly signed'}`, lies)
-    // It is only a promise that this one is sent when it could be: a recovery there, and the nonce that was signed.
-    const could = chain.nonce === p.nonce && !!chain.request && !spent.has(p.id)
+    // It is only a promise that this one is sent when it could be: the recovery it is for there, and the nonce that was signed.
+    const could = chain.nonce === p.nonce && chain.request?.executeAfter.toString() === p.ends && !spent.has(p.id)
     op.send = { p, good, version: could ? version : -1, own: 0, gate: 'not asked', claimed: false, paid: false, sent: false, ran: false, recorded: false }
     // The operator's own gate and its record of what is sent: a yes counts only until the next wait.
     const yes = lies === 0 || rand() < 0.9
