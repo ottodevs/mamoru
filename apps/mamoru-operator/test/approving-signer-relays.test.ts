@@ -20,7 +20,7 @@ import { pinTestA1 } from '../../../packages/account/one-auth/pin-fixture.ts'
 import { factorySpec } from '../../../packages/scenarios/monad/webauthn-factory.ts'
 import { SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
 import { BACKUP_CONFIRM_POLL_MS } from '../src/backup-owner.ts'
-import { ACROSS_SPOKE_POOL, BridgeOut, L1_USDC, MAX_GAS_PRICE_WEI, USEROP_VERIFY_GAS, type AccountAbstraction } from '../src/bridge-out.ts'
+import { ACROSS_SPOKE_POOL, BridgeOut, LOST_NONCE_RETRY_MS, L1_USDC, MAX_GAS_PRICE_WEI, USEROP_VERIFY_GAS, type AccountAbstraction } from '../src/bridge-out.ts'
 import type { Operator, OperatorConfig } from '../src/operator.ts'
 import { RpcRefused } from '../src/paymaster.ts'
 import { answerAggregate3 } from './fake-multicall.ts'
@@ -93,6 +93,8 @@ function ethereum(o: { owners?: Address[]; userOps?: boolean; dir?: string; rela
     order: [] as string[],
     /** The send, by its place, that leaves and whose wait for a receipt fails; `receipt`: what the node has for any transaction. */
     timesOut: 0,
+    /** The node refuses a send before it is signed. */
+    unsigned: false,
     receipt: null as TransactionReceipt | null,
     /** The nonce the relayer signs with; its place, unless said. */
     nonceOf: null as number | null,
@@ -179,6 +181,7 @@ function ethereum(o: { owners?: Address[]; userOps?: boolean; dir?: string; rela
       const create = tx.to.toLowerCase() === SIGNER_FACTORY.toLowerCase()
       s.order.push(create ? 'createSigner' : 'send')
       if (create && s.createThrows) throw new Error('nonce too low')
+      if (s.unsigned) throw new Error('HTTP 503')
       s.sent.push(tx)
       const hash = toHex(s.sent.length, { size: 32 })
       onSigned?.(hash, s.nonceOf ?? s.sent.length)
@@ -1038,6 +1041,52 @@ describe('RC-40, RC-41: a home that changed its owners, and no Safe on Ethereum 
       poor.s.pending = 41
       ;(poor.bo as unknown as { spend: (wei: bigint) => void }).spend(10n ** 18n)
       expect(await spend(poor)).toEqual([expect.anything(), []])
+    })
+  })
+
+  test('a send that failed before it was signed costs the day nothing; one that was signed keeps its bound until its receipt is known', async () => {
+    await pinned(async () => {
+      const wei = (e: E) => BigInt((JSON.parse(readFileSync(join(e.dir, 'bridge-out.json'), 'utf8')) as { spent?: { wei: string } }).spent?.wei ?? 0)
+      for (const r of THERE.filter((x) => !x.userOps)) {
+        const b = on(r, [SHARED])
+        await moved(r, b, 1)
+        const before = wei(b.e)
+        expect([r.name, before > 0n]).toEqual([r.name, true])
+        const again = on(r, [SHARED])
+        again.e.s.unsigned = true
+        await moved(r, again, 0)
+        expect([r.name, again.e.s.sent, wei(again.e)]).toEqual([r.name, [], 0n])
+      }
+    })
+  })
+
+  test('a try to spend a lost nonce that failed: the next one of the same account an hour later, whether it was signed or not', async () => {
+    await pinned(async () => {
+      const r = row('convert ETH on Ethereum')
+      for (const how of [{ unsigned: true }, { timesOut: 2 }]) {
+        const b = on(r, [SHARED])
+        const { s, bo, dir } = b.e
+        const wei = () => BigInt(JSON.parse(readFileSync(join(dir, 'bridge-out.json'), 'utf8')).spent.wei)
+        let now = Date.now()
+        Object.assign(bo, { now: () => now })
+        const tries = async () => {
+          const n = s.order.length
+          await quiet(() => refusal(bo.backupPort().spendLost(ctx.accountKey)))
+          return s.order.length - n
+        }
+        s.nonceOf = 41
+        await moved(r, b, 1)
+        const before = wei()
+        Object.assign(s, { pending: 41, ...how })
+        expect([how, await tries(), await tries(), await tries()]).toEqual([how, 1, 0, 0])
+        expect([how, wei() > before]).toEqual([how, !('unsigned' in how)])
+        now += LOST_NONCE_RETRY_MS - 1
+        expect([how, await tries()]).toEqual([how, 0])
+        now += 1
+        Object.assign(s, { unsigned: false, timesOut: 0 })
+        // One that went through is followed at once by the next, while a lower one than the lost is still open.
+        expect([how, await tries(), await tries()]).toEqual([how, 1, 1])
+      }
     })
   })
 
