@@ -329,8 +329,10 @@ export async function prepareCancel(api: Pick<ApiClient, 'guardianCancelPrepare'
   const named = 'module' in shown ? preparedModule(shown.module, baseRegistry) : await moduleEndingAt(api, accountKey, due!)
   if (!named && 'module' in shown) throw new Error(NOT_CONFIRMED)
   const prepared = await api.guardianCancelPrepare(accountKey, named ? { module: named } : {})
-  // An operator that does not say when it ends knew one module, and only the status can have named that one.
-  if (due !== null && !(prepared.executeAfter === undefined ? named : Number(prepared.executeAfter) === due)) throw new Error(NOT_CONFIRMED)
+  // An operator that does not say when it ends knew one module, and only the status can have named that one. One that named the
+  // module of the request says its end too: without it, this may be a later recovery on the same module.
+  const old = 'module' in shown ? shown.module === undefined : !!named
+  if (due !== null && !(prepared.executeAfter === undefined ? old : Number(prepared.executeAfter) === due)) throw new Error(NOT_CONFIRMED)
   const module = named ?? preparedModule(prepared.module, baseRegistry)
   if (!module) throw new Error(NOT_CONFIRMED)
   checkCancelPrepared(prepared, safe, module)

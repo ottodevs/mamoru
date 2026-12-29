@@ -215,7 +215,6 @@ const kitCopyOn = param('kitcopy')
 const configDelayMs = liveGate && typeof location !== 'undefined' ? Number(new URLSearchParams(location.search).get('configdelay') ?? 0) || 0 : 0
 const later = <T>(value: T, ms: number): Promise<T> => (ms > 0 ? new Promise((resolve) => setTimeout(() => resolve(value), ms)).then(() => delay(value)) : delay(value))
 const sessionNow = (): SessionView => ({ ...fixtureSession, ...(withdrawTiers ? { withdrawTiers: true } : {}), ...(kitCopyOn ? { recoveryKitCopy: true } : {}), ...(param('bench') ? { vsBenchmarks: true } : {}), ...(envHint ? { address: FIXTURE_ADDRESS } : {}), recoverySaved: liveState.kitSaved, passkeyBackup: liveState.passkeyBackup, passkeyRef: 'fixture', ...(depositFirst ? { depositFirst: true } : {}), ...(userReport ? { userReport: true } : {}), ...(stoppedBand ? { stoppedInBand: true } : {}), ...(strategies ? { strategies: true } : {}), ...(settingsMenu ? { settingsMenu: true } : {}), ...(securityFixture ? { accountSecurity: true, address: param('team') ? (FIXTURE_ADDRESS.toLowerCase() as Hex0x) : FIXTURE_ADDRESS } : {}), ...(recoveryFixture ? { recoveryAlertBanner: true, address: RECOVERY_SAFE } : {}), ...(securityFixture && param('offer') ? { guardianRecovery: true, recoveryAlertBanner: true } : {}), ...(sleeveState.sleeves ? { sleeves: sleeveState.sleeves } : {}) })
-//MINE const sessionNow = (): SessionView => ({ ...fixtureSession, ...(withdrawTiers ? { withdrawTiers: true } : {}), ...(kitCopyOn ? { recoveryKitCopy: true } : {}), ...(param('bench') ? { vsBenchmarks: true } : {}), ...(envHint ? { address: FIXTURE_ADDRESS } : {}), recoverySaved: liveState.kitSaved, passkeyBackup: liveState.passkeyBackup, passkeyRef: 'fixture', ...(depositFirst ? { depositFirst: true } : {}), ...(userReport ? { userReport: true } : {}), ...(stoppedBand ? { stoppedInBand: true } : {}), ...(strategies ? { strategies: true } : {}), ...(settingsMenu ? { settingsMenu: true } : {}), ...(securityFixture ? { accountSecurity: true, address: param('team') ? (FIXTURE_ADDRESS.toLowerCase() as Hex0x) : FIXTURE_ADDRESS } : {}), ...(recoveryFixture ? { recoveryAlertBanner: true, address: FIXTURE_ADDRESS } : {}), ...(securityFixture && param('offer') ? { guardianRecovery: true, recoveryAlertBanner: true } : {}), ...(sleeveState.sleeves ? { sleeves: sleeveState.sleeves } : {}) })
 const isMonad = (k: string | undefined) => k === MONAD_FIXTURE_KEY
 // &vsidledelay=<ms> (dev only, otto/mamoru#519): GET .../vs-idle answers that late, to see the top row's skeletons;
 // &vsidlefail=<n>: its first n reads of this page fail (503), as the heavy first load after a reload did.
@@ -333,10 +332,12 @@ const recoveryParam = liveGate && typeof location !== 'undefined' ? new URLSearc
 const recoveryFixture = recoveryParam && ['base', 'monad', 'both'].includes(recoveryParam) ? recoveryParam : null
 // The fixture address has no valid checksum, and a cancel is checked for its Safe before the passkey is asked.
 const RECOVERY_SAFE = FIXTURE_ADDRESS.toLowerCase() as Hex0x
+// One moment for the whole visit: a request ends when it ends, however often it is read.
+const RECOVERY_STARTED = Date.now() - 86_400_000
 function recoveryRequestsFixture(): RecoveryRequestsView {
   const set = recoverySet().requests
   if (set) return { requests: set }
-  const started = Date.now() - 86_400_000
+  const started = RECOVERY_STARTED
   const one = (chainId: number, chain: string, safe: string) => ({ chainId, chain, safe, startedAt: new Date(started).toISOString(), executeAfter: new Date(started + 7 * 86_400_000).toISOString(), ours: false })
   const base = one(8453, 'Base', RECOVERY_SAFE)
   const monad = one(143, 'Monad', '0x4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e')
@@ -359,7 +360,7 @@ const FIXTURE_FOUND = '0x9965507d1a55bcc2695c58ba16fb37d819b0a4dc'
 function securityStatus(): GuardianStatusJson {
   const at = { chainId: 8453, safe: FIXTURE_ADDRESS.toLowerCase() }
   // &waits (dev only, otto/mamoru#615): the account could not be read whole, and a recovery was seen on it.
-  const waiting = { module: RECOVERY_MODULE_ON_BASE, newOwners: ['0x90f79bf6eb2c4f870365e785982e1f101e93b906'], newThreshold: '1', approvals: '1', executeAfter: String(Math.floor(Date.now() / 1000) + 6 * 86_400) }
+  const waiting = { module: RECOVERY_MODULE_ON_BASE, newOwners: ['0x90f79bf6eb2c4f870365e785982e1f101e93b906'], newThreshold: '1', approvals: '1', executeAfter: String(Math.floor(RECOVERY_STARTED / 1000) + 7 * 86_400) }
   if (securityFixture === 'unread') return { state: 'not-read', ...at, ...(param('waits') ? { request: waiting, modulesNotRead: [FIXTURE_FOUND] } : {}) }
   if (securityFixture === 'undeployed') return { state: 'not-deployed', ...at }
   const wallet = securityFixture !== 'l0'

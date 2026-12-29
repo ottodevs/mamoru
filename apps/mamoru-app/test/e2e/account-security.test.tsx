@@ -163,13 +163,29 @@ describe('the panel', () => {
     expect(html).toContain('data-testid="security-found-guardian"')
     expect(text).toContain(securityCopy.found)
     expect(html).not.toContain('data-done="true" data-testid="ink-step-recovery-file"')
-    for (const id of ['security-own-recovery', 'security-set-up-file', 'security-use-safe', 'security-add-team']) expect(html).not.toContain(`data-testid="${id}"`)
+    // An operator that still offers the team changes nothing here.
+    const still = recovery({ ...s, team: { offered: true, address: TEAM, on: false } }).html
+    for (const h of [html, still]) for (const id of ['security-own-recovery', 'security-set-up-file', 'security-use-safe', 'security-add-team']) expect(h).not.toContain(`data-testid="${id}"`)
+    // Named too where nothing can be set up, and beside the owner's own, which is still listed.
+    const off = body(accountSecurity(s, false), { from: s, step: 'recovery-file' })
+    expect(off.html).toContain('data-testid="security-found-guardian"')
+    expect(off.html).not.toContain('data-testid="security-file-off"')
+    const both = { ...s, guardians: [...s.guardians, WALLET] }
+    const own = recovery(both)
+    expect(own.html).toContain('data-testid="security-own-recovery"')
+    expect(own.html).toContain('data-testid="security-found-guardian"')
+  })
+  test('#615: a wait is never said longer than it is', () => {
+    const days = (waitSeconds: number) => recoveryFacts(withTeam(status(2), false, { waitSeconds })).waitDays
+    expect([days(7 * 86_400), days(6 * 86_400 + 13 * 3600), days(3600)]).toEqual([7, 6, null])
   })
   test('#615: an account not read whole, with a recovery seen on it: the panel is that recovery and its cancel', () => {
     const s = { state: 'not-read', chainId: 8453, safe: SAFE, modulesNotRead: [TEAM], request: { newOwners: [TEAM], newThreshold: '1', approvals: '1', executeAfter: '1900000000', module: RECOVERY_MODULE } } as GuardianStatusJson
     const { html, text } = body(waitingUnread(s)!, { from: s })
     expect(html).toContain('data-testid="security-cancel"')
     expect(text).toContain(securityCopy.waitingNotAll)
+    // No step is said to be missing: none was read.
+    expect(text + html).not.toContain(`, ${securityCopy.missing.toLowerCase()}`)
     expect(body(waitingUnread({ ...s, modulesNotRead: undefined } as GuardianStatusJson)!, { from: { ...s, modulesNotRead: undefined } as GuardianStatusJson }).text).not.toContain(securityCopy.waitingNotAll)
   })
   test('#615: a module Mamoru does not know: at risk, nothing to sign, and no recovery is called absent', () => {
@@ -382,6 +398,9 @@ describe('a prepared add, checked in the browser before the passkey signs', () =
     const due = '1900000000'
     expect((await prepareCancel({ guardianStatus, guardianCancelPrepare: async () => ({ ...ok, executeAfter: due }) }, FIXTURE_ACCOUNT_KEY, SAFE, { ...shown, due })).module).toBe(RECOVERY_MODULE)
     await expect(prepareCancel({ guardianStatus, guardianCancelPrepare: async () => ({ ...ok, executeAfter: '1900000001' }) }, FIXTURE_ACCOUNT_KEY, SAFE, { ...shown, due })).rejects.toThrow(NOT_CONFIRMED)
+    // It says no end, and the status named the module: it may be a later recovery there. From an operator that knew one module, it is as before.
+    await expect(prepareCancel({ guardianStatus, guardianCancelPrepare: async () => ok }, FIXTURE_ACCOUNT_KEY, SAFE, { ...shown, due })).rejects.toThrow(NOT_CONFIRMED)
+    expect((await prepareCancel({ guardianStatus, guardianCancelPrepare: async () => ok }, FIXTURE_ACCOUNT_KEY, SAFE, { module: undefined, due })).module).toBe(RECOVERY_MODULE)
     const add: GuardianToSign = { ...ok, tx: { to: tx.to, value: '0', data: tx.data, operation: 0, nonce: '7' }, safeTxHash: safeTxHashOf(SAFE, 8453, tx) }
     await expect(prepareCancel({ guardianStatus, guardianCancelPrepare: async () => add }, FIXTURE_ACCOUNT_KEY, SAFE, shown)).rejects.toThrow(NOT_CONFIRMED)
     // A valid guardian setup (enable the module, add a guardian), honestly hashed, sent as the answer to a cancel prepare:

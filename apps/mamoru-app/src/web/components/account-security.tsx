@@ -13,7 +13,7 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactN
 import { ApiRequestError, useApi, type ApiClient } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
 import type { CreatedPasskey, ReadyAdd, ReadyCancel, ReadyFollow } from '../lib/account-security.ts'
-import type { GuardianToSign, ReadyGuardian } from '../lib/guardian.ts'
+import type { GuardianToSign, ReadyGuardian, SetupChecked } from '../lib/guardian.ts'
 import type { SecondPasskey } from '../lib/second-passkey.ts'
 import { errorText } from '../lib/owner-flow.ts'
 import { shortAddress } from '../lib/passkey.ts'
@@ -106,7 +106,7 @@ export const securityCopy = {
   ownOn: 'Recovery file or Safe',
   // otto/mamoru#615: on the account, and neither a file Mamoru checked nor a Safe chosen here.
   found: 'Unknown guardian',
-  foundSub: (who: string) => `${who} can start a recovery of your account, and Mamoru did not add it. Remove it in Settings before you set up another.`,
+  foundSub: (who: string) => `${who} can start a recovery of your account, and Mamoru does not know whose it is. Remove it in Settings before you add another.`,
   // otto/mamoru#615: Mamoru's 2-of-2 Safe as a guardian, asked for in one tap.
   team: 'Mamoru Team',
   optional: 'optional',
@@ -116,7 +116,9 @@ export const securityCopy = {
   on: 'Added',
   approveTeam: (who: string) => `Approve letting Mamoru Team (${who}) start a recovery of your account.`,
   wait: (days: number) => `Every recovery waits ${days} days.`,
-  stays: (who: string) => `${who} stays as it is.`,
+  // A set-up that moves the account to a longer wait takes its guardians along.
+  waitMoves: (from: number | null, days: number) => `Every recovery will wait ${days} days${from === null ? '' : ` instead of ${from}`}.`,
+  stays: (who: string) => `${who} stays, with the new wait.`,
   teamAdded: 'Mamoru Team added.',
   advanced: 'Advanced',
   safeIntro: 'A Safe of people you trust, for example a 2-of-2 of two friends. Together they can start a recovery from their Safe. Paste its address on Base.',
@@ -197,12 +199,12 @@ export function useAccountSecurity(accountKey: string | undefined, passkeyBackup
     if (!accountKey || !q.data || q.isError) return undefined
     // A status about another chain or another Safe than the session's (or a session without its address) says nothing.
     if (q.data.chainId !== 8453 || !address || q.data.safe.toLowerCase() !== address.toLowerCase()) return { known: false, why: 'not-read' }
-    return accountSecurity(q.data, passkeyBackup)
+    const s = accountSecurity(q.data, passkeyBackup)
+    // Not read whole, and a recovery was seen on it: that recovery is what the owner has to know, on Home as in the panel.
+    return s.known ? s : (waitingUnread(q.data) ?? s)
   }, [accountKey, q.data, q.isError, passkeyBackup, address])
   const facts = useMemo(() => recoveryFacts(q.data), [q.data])
-  // Of this account's Safe only, as above.
-  const waiting = useMemo(() => (accountKey && !q.isError && q.data?.chainId === 8453 && address && q.data.safe.toLowerCase() === address.toLowerCase() ? waitingUnread(q.data) : null), [accountKey, q.data, q.isError, address])
-  return { sec, waiting, facts, failed: q.isError, pending: !!accountKey && q.isPending, refetch: q.refetch }
+  return { sec, facts, failed: q.isError, pending: !!accountKey && q.isPending, refetch: q.refetch }
 }
 
 // ---- the gauge -------------------------------------------------------------------------------------------------------
@@ -388,18 +390,20 @@ export type RecoveryFacts = {
   own: Address | null
   /** A guardian on the Safe that nobody has shown Mamoru whose it is. While there is one, no other can be set up beside it. */
   found: Address | null
+  /** Every guardian on the account, in lower case. */
+  on: string[]
   /** A recovery was seen, and a recovery module could not be read: another one may wait there. */
   notAll: boolean
 }
-const daysOf = (seconds: number | null | undefined): number | null => (typeof seconds === 'number' && seconds > 0 ? Math.round(seconds / 86_400) : null)
+const daysOf = (seconds: number | null | undefined): number | null => (typeof seconds === 'number' && seconds >= 86_400 ? Math.floor(seconds / 86_400) : null)
 export function recoveryFacts(s: GuardianStatusJson | undefined): RecoveryFacts {
   const notAll = !!s && s.state !== 'not-deployed' && !!s.modulesNotRead?.length
-  if (s?.state !== 'deployed') return { waitDays: null, team: null, own: null, found: null, notAll }
+  if (s?.state !== 'deployed') return { waitDays: null, team: null, own: null, found: null, on: [], notAll }
   const team = s.team && (s.team.on || (s.team.offered && s.team.address)) ? { address: s.team.address as Address | null, on: s.team.on } : null
   const notOurs = new Set((s.foundGuardians ?? []).map((g) => g.toLowerCase()))
   const on = s.moduleEnabled ? s.guardians.filter((g) => !(team?.on && g.toLowerCase() === team.address?.toLowerCase())) : []
   const first = (found: boolean) => (on.find((g) => notOurs.has(g.toLowerCase()) === found) as Address | undefined) ?? null
-  return { waitDays: s.moduleEnabled ? daysOf(s.waitSeconds) : 'new', team, own: first(false), found: first(true), notAll }
+  return { waitDays: s.moduleEnabled ? daysOf(s.waitSeconds) : 'new', team, own: first(false), found: first(true), on: s.moduleEnabled ? s.guardians.map((g) => g.toLowerCase()) : [], notAll }
 }
 
 /** The first step still open; the last one when none is. */
@@ -450,6 +454,8 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
       gate.current++
     }
   }, [])
+  const waitingId = sec.recoveryWaiting ? `${sec.recoveryWaiting.module ?? ''} ${sec.recoveryWaiting.executeAfter}` : ''
+  const [cancelOf, setCancelOf] = useState('')
   const busy = run?.flow.kind === 'busy'
   const credential = storedCredential(accountKey)
   const can = act && !!address && !busy
@@ -589,8 +595,19 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
     }
   }
   /** The cancel of the recovery on screen, not of what a later read says: its module and its end go with the tap. */
-  const cancel = (shown: NonNullable<Known['recoveryWaiting']>) =>
-    mod && address && step('cancel', securityCopy.preparing, async () => ({ kind: 'cancel-ready', prepared: await mod.prepareCancel(api, accountKey, address, { module: shown.module, due: shown.executeAfter }) }))
+  const cancel = (shown: NonNullable<Known['recoveryWaiting']>) => {
+    if (!mod || !address) return
+    setCancelOf(waitingId)
+    return step('cancel', securityCopy.preparing, async () => {
+      try {
+        return { kind: 'cancel-ready', prepared: await mod.prepareCancel(api, accountKey, address, { module: shown.module, due: shown.executeAfter }) }
+      } catch (e) {
+        // It may be another one by now: the screen is read again.
+        onChanged()
+        throw e
+      }
+    })
+  }
   const approveTheCancel = (prepared: ReadyCancel): unknown =>
     mod &&
     address &&
@@ -612,13 +629,18 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
       securityCopy.checkingSafe,
       async () => {
         const g = await import('../lib/guardian.ts')
-        return { kind: 'guardian-ready', ready: await g.prepareSafeGuardian(accountKey, address, safeInput) }
+        return { kind: 'guardian-ready', ready: g.alongWith(await g.prepareSafeGuardian(accountKey, address, safeInput), facts.on) }
       },
       (e) => sentence(errorText(e)),
     )
-  const waitNote = (days: number | null) => (days === null ? null : securityCopy.wait(days))
+  const shownWait = facts.waitDays === 'new' ? daysOf(glib?.newSetUpWait()) : facts.waitDays
+  /** What an approval does to the wait: a new one when the account moves to it, else the one of the set-up. */
+  const waitNote = (ready: SetupChecked) => {
+    const days = daysOf(ready.waitSeconds)
+    return days === null ? null : ready.from ? securityCopy.waitMoves(shownWait, days) : securityCopy.wait(days)
+  }
   /** The guardians an approval puts on the account that nobody asked for: the ones that move with it. */
-  const staysOf = (ready: ReadyGuardian) => ready.adds.filter((g) => !g.asked).map((g) => securityCopy.stays(facts.team?.on && facts.team.address?.toLowerCase() === g.address.toLowerCase() ? securityCopy.team : shortAddress(g.address)))
+  const staysOf = (ready: SetupChecked) => ready.adds.filter((g) => !g.asked).map((g) => securityCopy.stays(facts.team?.on && facts.team.address?.toLowerCase() === g.address.toLowerCase() ? securityCopy.team : shortAddress(g.address)))
   const approveSafe = (ready: ReadyGuardian): unknown =>
     address &&
     credential &&
@@ -645,7 +667,7 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
       step(
         'team',
         securityCopy.preparing,
-        async () => ({ kind: 'guardian-ready', ready: await glib.prepareTeamGuardian(accountKey, address, team) }),
+        async () => ({ kind: 'guardian-ready', ready: glib.alongWith(await glib.prepareTeamGuardian(accountKey, address, team), facts.on) }),
         (e) => sentence(errorText(e)),
       )
     )
@@ -677,7 +699,8 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
   // One at a time: the file's end, the owner's own Safe, or the team.
   const guardianFlow = [teamFlow, safeFlow, fileFlow].find((f) => f.kind !== 'idle') ?? teamFlow
   const signerFlow = passkeyAddedFlow(flowOf('signer'), sec)
-  const cancelFlow = flowOf('cancel')
+  // Of the recovery it was started for, and of no other that takes its place on screen: neither its approval nor its "cancelled".
+  const cancelFlow: Flow = cancelOf === waitingId ? flowOf('cancel') : { kind: 'idle' }
   const dialog = <PasskeyProblemDialog problem={problem?.problem ?? null} onClose={() => setProblem(null)} {...(problem?.retry ? { onRetry: problem.retry } : {})} />
 
   // ---- which step is in view: the first still open, then the next one a moment after a step is done.
@@ -747,11 +770,11 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
               onBack: () => setFileSetup(false),
               prepare: async (file, password) => {
                 const g = await import('../lib/guardian.ts')
-                const ready = await g.prepareGuardianSetup(accountKey, safe, file, password)
+                const ready = g.alongWith(await g.prepareGuardianSetup(accountKey, safe, file, password), facts.on)
                 return {
                   expiresAt: ready.prepared.expiresAt,
                   // Said before the prompt, as for the team: how long it waits, and what moves with it.
-                  notes: [waitNote(daysOf(ready.waitSeconds)), ...staysOf(ready)].filter((n): n is string => !!n),
+                  notes: [waitNote(ready), ...staysOf(ready)].filter((n): n is string => !!n),
                   approve: async () => {
                     await g.approveGuardianSetup(accountKey, safe, ready, credential)
                     setFileSetup(false)
@@ -768,8 +791,12 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
 
   // Nothing here to sign: the owners are not this account's, or a module nobody can vouch for acts on it.
   const held = sec.reason === 'held-by-others' || sec.reason === 'unknown-module'
-  const steps: InkStep[] = SECURITY_STEPS.map((id) => ({ id, name: securityCopy.short[id], label: `${stepTitle[id]}, ${(isDone(sec, id) ? securityCopy.set : securityCopy.missing).toLowerCase()}`, done: isDone(sec, id) }))
+  const steps: InkStep[] = SECURITY_STEPS.map((id) => ({ id, name: securityCopy.short[id], label: sec.items.length ? `${stepTitle[id]}, ${(isDone(sec, id) ? securityCopy.set : securityCopy.missing).toLowerCase()}` : stepTitle[id], done: isDone(sec, id) }))
   const complete = steps.every((s) => s.done)
+  // Beside a guardian nobody knows nothing is set up: it goes first.
+  const canAdd = fileOffered && !facts.found
+  // One that is on and does not pass its checks is listed without the word; beside an unknown one the step is open for that one.
+  const counted = sec.recoveryFile || !!facts.found
   const missing = !isDone(sec, at)
   const then = levelWith(sec, at)
   const lifts = missing && then > sec.level ? securityCopy.lifts(securityCopy.levels[then]) : undefined
@@ -907,16 +934,16 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
       </div>
     </Step>
   ) : at === 'recovery-file' ? (
-    <Step key={at} id={at} back={back} title={securityCopy.recovery} done={sec.recoveryFile} lifts={fileOffered ? lifts : undefined} sub={securityCopy.recoverySub(facts.waitDays === 'new' ? daysOf(glib?.newSetUpWait()) : facts.waitDays)}>
-      {!fileOffered && !sec.recoveryFile ? (
+    <Step key={at} id={at} back={back} title={securityCopy.recovery} done={sec.recoveryFile} lifts={canAdd ? lifts : undefined} sub={securityCopy.recoverySub(guardianFlow.kind === 'guardian-ready' ? daysOf(guardianFlow.ready.waitSeconds) : shownWait)}>
+      {!fileOffered && !facts.found && !facts.own && !facts.team?.on ? (
         <p className="ink-note" data-testid="security-file-off">
           {securityCopy.fileOff}
         </p>
       ) : guardianFlow.kind === 'guardian-ready' ? (
         <div className="ink-flow">
-          <p>{teamFlow.kind === 'guardian-ready' ? securityCopy.approveTeam(shortAddress(guardianFlow.ready.guardian)) : securityCopy.approveSafe(shortAddress(guardianFlow.ready.guardian))}</p>
+          <p>{teamFlow.kind === 'guardian-ready' ? securityCopy.approveTeam(shortAddress(guardianFlow.ready.guardian)) : securityCopy.approveSafe(guardianFlow.ready.guardian)}</p>
           {/* Every guardian the approval puts on the account is said before the prompt, the ones that move with it too. */}
-          {[waitNote(daysOf(guardianFlow.ready.waitSeconds)), ...staysOf(guardianFlow.ready)].filter(Boolean).map((n) => (
+          {[guardianFlow.ready.from ? waitNote(guardianFlow.ready) : null, ...staysOf(guardianFlow.ready)].filter(Boolean).map((n) => (
             <p key={n} className="ink-note">
               {n}
             </p>
@@ -933,15 +960,15 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
               </div>
             </div>
           ) : null}
-          {sec.recoveryFile && facts.own ? (
+          {facts.own ? (
             <div className="ink-way" data-testid="security-own-recovery">
               <div>
                 <h4>{securityCopy.ownOn}</h4>
                 <p>{shortAddress(facts.own)}</p>
               </div>
-              <span className="ink-on">{securityCopy.on}</span>
+              {counted ? <span className="ink-on">{securityCopy.on}</span> : null}
             </div>
-          ) : fileOffered && !facts.found ? (
+          ) : canAdd ? (
             <div className="ink-way">
               <div>
                 <h4>{securityCopy.file}</h4>
@@ -952,7 +979,7 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
               </button>
             </div>
           ) : null}
-          {facts.team ? (
+          {facts.team && (facts.team.on || canAdd) ? (
             <div className="ink-way" data-testid="security-team">
               <div>
                 <h4>
@@ -963,7 +990,7 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
               </div>
               {facts.team.on ? (
                 // On the account and not counted (a guardian that no longer passes its checks): the level says it.
-                sec.recoveryFile ? <span className="ink-on">{securityCopy.on}</span> : null
+                counted ? <span className="ink-on">{securityCopy.on}</span> : null
               ) : (
                 <button type="button" className="ink-alt ink-sm" disabled={!canSign} aria-label={securityCopy.teamAddName} onClick={() => void addTeam()} data-testid="security-add-team">
                   {securityCopy.teamAdd}
@@ -971,7 +998,7 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
               )}
             </div>
           ) : null}
-          {sec.recoveryFile || facts.found ? null : (
+          {!canAdd || facts.own || facts.team?.on ? null : (
             <div className="ink-more">
               <button type="button" className="ink-lk" disabled={!canSign} aria-expanded={safeOpen} onClick={() => setSafeOpen((o) => !o)} data-testid="security-use-safe">
                 {securityCopy.advanced}
@@ -1057,8 +1084,7 @@ export function SecurityPanelHost({ accountKey, address, passkeyBackup, readOnly
   const wallets = useInjectedWallets()
   const walletConnect = useWalletConnectId()
   const read = useAccountSecurity(open ? accountKey : undefined, passkeyBackup, address)
-  // An account that could not be read whole, with a recovery seen on it: the panel is that recovery and its cancel.
-  const sec = read.sec?.known ? read.sec : (read.waiting ?? read.sec)
+  const sec = read.sec
   const changed = () => {
     void qc.invalidateQueries({ queryKey: queryKeys.guardianStatus(accountKey) })
     void qc.invalidateQueries({ queryKey: queryKeys.session })

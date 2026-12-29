@@ -18,7 +18,7 @@ const zero = '0x0000000000000000000000000000000000000000' as const
 
 /** What the operator answers to `{ team: true }` on an account that has its file; `adds` is what the transaction really adds. */
 function prepared(adds = TEAM) {
-  const read: GuardianRead = { kind: 'safe', owners: [SIGNER], threshold: 1n, nonce: 7n, guard: zero, modules: [MODULE.address], moduleEnabled: true, module: MODULE.address, recoveryModulesOn: [MODULE.address], guardians: [FILE], guardianThreshold: 1n, recoveryNonce: 0n, request: null } as unknown as GuardianRead
+  const read: GuardianRead = { kind: 'safe', owners: [SIGNER], threshold: 1n, nonce: 7n, guard: zero, modules: [MODULE.address], moduleEnabled: true, module: MODULE.address, recoveryModulesOn: [MODULE.address], guardians: [FILE], guardianThreshold: 1n, moreModules: false, recoveryNonce: 0n, request: null, requests: [] }
   const [step] = planGuardian([{ chainId: 8453, safe: SAFE, role: 'home' }], [read], adds, baseRegistry, { beside: [FILE] })
   if (step?.kind !== 'setup') throw new Error(`no setup: ${JSON.stringify(step, (_k, v: unknown) => (typeof v === 'bigint' ? String(v) : v))}`)
   const { tx, change } = step
@@ -36,6 +36,8 @@ async function open(page: Page, adds?: typeof TEAM) {
     await r.fulfill({ json: prepared(adds) })
   })
   await page.route('**/api/accounts/*/guardian', async (r) => {
+    // The browser reads the offer again before it asks for the transaction.
+    if (r.request().method() === 'GET') return void (await r.fulfill({ json: { state: 'deployed', chainId: 8453, safe: SAFE.toLowerCase(), team: { offered: true, address: TEAM.toLowerCase(), on: false } } }))
     sent.push(r.request().postDataJSON())
     // On chain from here on: the next read of the account has the team.
     await page.evaluate(() => history.replaceState(null, '', location.href.replace('&team', '&team=on')))
@@ -53,7 +55,7 @@ test('one tap, what it does, one approval, and it says it is on', async ({ page 
   await expect(page.getByTestId('security-own-recovery')).toContainText('Added')
   await step.getByRole('button', { name: 'Add Mamoru Team' }).click()
   await expect(step).toContainText('Approve letting Mamoru Team (0x15d3')
-  await expect(step).toContainText(`Every recovery waits ${MODULE.waitSeconds / 86_400} days.`)
+  await expect(step).toContainText(`Every recovery waits ${MODULE.waitSeconds / 86_400} days, and any passkey or signer can cancel it.`)
   expect(sent).toHaveLength(0)
   await page.getByTestId('security-team-approve').click()
   await expect(step).toContainText('Mamoru Team added.')
@@ -72,7 +74,7 @@ test('an answer that adds somebody else is refused before the passkey is asked',
 })
 
 const openFromSettings = async (page: Page, query: string) => {
-  await page.goto(`/?strategies=vault&${query}`)
+  await page.goto(`/?settings&${query}`)
   await page.getByTestId('settings-button').click()
   await page.getByTestId('settings-security').click()
 }
@@ -88,4 +90,27 @@ test('an account that could not be read whole, with a recovery seen on it: that 
   await openFromSettings(page, 'security=unread&waits')
   await expect(page.getByTestId('security-item-recovery-waiting')).toContainText('Look here again after you cancel')
   await expect(page.getByTestId('security-cancel')).toBeVisible()
+})
+
+/** The one recovery on the account from now on, ending in so many days. */
+const waits = (page: Page, days: number) =>
+  page.evaluate((d) => {
+    const at = Date.now() + d * 86_400_000
+    const requests = [{ chainId: 8453, chain: 'Base', safe: '0x0', startedAt: new Date(at - 7 * 86_400_000).toISOString(), executeAfter: new Date(at).toISOString(), ours: false }]
+    ;(globalThis as { fixtureRecovery?: unknown }).fixtureRecovery = { requests }
+  }, days)
+
+test('another recovery took the place of the one on screen: nothing to approve, and the cancel starts again with the new one', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('mamoru.owner.credentialId.acct_fixture_01', 'Zml4dHVyZQ'))
+  await openFromSettings(page, 'recovery=base&security=l2')
+  const step = page.getByTestId('security-item-recovery-waiting')
+  const before = await step.locator('.ink-sub').innerText()
+  await waits(page, 9)
+  await page.getByTestId('security-cancel').click()
+  // Read again: the new one's date, its own first step, and no word of the other's.
+  await expect(step.locator('.ink-sub')).not.toHaveText(before)
+  await expect(page.getByTestId('security-cancel-approve')).toHaveCount(0)
+  await expect(page.getByTestId('security-cancel')).toBeEnabled()
+  await page.getByTestId('security-cancel').click()
+  await expect(page.getByTestId('security-cancel-approve')).toBeVisible()
 })

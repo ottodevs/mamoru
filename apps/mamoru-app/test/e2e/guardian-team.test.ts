@@ -3,7 +3,7 @@ import { getAddress } from 'viem'
 import type { Address } from '@mamoru/domain'
 import { safeTxHashOf } from '@mamoru/account/backup-owner'
 import { guardianChangeTx, RECOVERY_MODULE } from '@mamoru/account/guardian'
-import { approveGuardianSetup, checkPrepared, prepareTeamGuardian, type GuardianToSign } from '../../src/web/lib/guardian.ts'
+import { alongWith, approveGuardianSetup, checkPrepared, prepareTeamGuardian, type GuardianToSign } from '../../src/web/lib/guardian.ts'
 
 // otto/mamoru#615: the team's Safe as a guardian, in the browser: only the address the owner was shown, while it is offered, and an
 // approval that adds that one (and the file, when both were asked for) and nobody else.
@@ -17,7 +17,7 @@ const setup = (add: Address[]): GuardianToSign => {
   const tx = guardianChangeTx(SAFE, { module: RECOVERY_MODULE, enable: true, add }, 2n)
   return { prepareId: 'p', action: 'setup', safe: SAFE, chainId: 8453, safeTxHash: safeTxHashOf(SAFE, 8453, tx), tx: { to: tx.to, value: '0', data: tx.data, operation: tx.operation, nonce: '2' }, guardian: add[0]!, guardians: add, enables: true, module: RECOVERY_MODULE, waitSeconds: 604_800, expiresAt: 'x' }
 }
-const offers = (address: string | null = TEAM.toLowerCase(), offered = true) => ({ state: 'deployed', guardians: [], team: { offered, address, on: false } })
+const offers = (address: string | null = TEAM.toLowerCase(), offered = true) => ({ state: 'deployed', chainId: 8453, safe: SAFE.toLowerCase(), guardians: [], team: { offered, address, on: false } })
 
 const real = globalThis.fetch
 afterEach(() => void (globalThis.fetch = real))
@@ -40,11 +40,22 @@ describe("the team's Safe in the browser (#615)", () => {
   })
 
   test('not offered now, another one than was shown, or the account not read: nothing is prepared', async () => {
-    for (const status of [offers(undefined, false), offers(OTHER.toLowerCase()), offers(null), { state: 'deployed', guardians: [] }, { state: 'not-read' }, { state: 'not-deployed' }]) {
+    for (const status of [offers(undefined, false), offers(OTHER.toLowerCase()), offers(null), { ...offers(), safe: OTHER.toLowerCase() }, { ...offers(), chainId: 143 }, { ...offers(), foundGuardians: [OTHER.toLowerCase()] }, { state: 'deployed', chainId: 8453, safe: SAFE.toLowerCase(), guardians: [] }, { state: 'not-read' }, { state: 'not-deployed' }]) {
       const asked = answering(status, setup([TEAM]))
       await expect(prepareTeamGuardian('k', SAFE, TEAM)).rejects.toThrow('cannot be added')
       expect(asked).toEqual([['GET ', null]])
     }
+  })
+
+  test('what a set-up takes along is what the account has on screen, all of it and nobody else', () => {
+    const adds = [{ address: FILE, asked: false }, { address: TEAM, asked: true }]
+    const move = { adds, module: RECOVERY_MODULE, waitSeconds: 604_800, from: OTHER }
+    expect(alongWith(move, [FILE.toLowerCase()])).toBe(move)
+    for (const on of [[], [OTHER], [FILE, OTHER]]) expect(() => alongWith(move, on)).toThrow(NO)
+    // One that moves nothing leaves the others where they are.
+    const beside = { adds: [adds[1]!], module: RECOVERY_MODULE, waitSeconds: 604_800 }
+    expect(alongWith(beside, [FILE])).toBe(beside)
+    expect(() => alongWith({ ...beside, adds }, [])).toThrow(NO)
   })
 
   test('an approval that adds another address, one more, or leaves one out is refused, before it is shown and again before the passkey', async () => {

@@ -93,26 +93,35 @@ describe('account security level', () => {
     expect(signersOf(s, SIGNER).filter((x) => x.kind === 'recovery-file')).toEqual([{ kind: 'recovery-file', address: FILE }, { kind: 'recovery-file', address: TEAM, team: true }])
   })
 
-  test('otto/mamoru#615: a guardian nobody has shown Mamoru whose it is counts for nothing, beside a known one or alone', () => {
+  test('otto/mamoru#615: a guardian nobody has shown Mamoru whose it is keeps the recovery step open, alone or beside a known one', () => {
     const FOUND = '0x9965507d1a55bcc2695c58ba16fb37d819b0a4dc'
     const TEAM = '0x15d34aaf54267db7d7c367839aaf71a00a2c6a65'
     const on = { guardiansIndependent: true }
     expect(level(status({ ...on, guardians: [FOUND], foundGuardians: [getAddress(FOUND)] }))).toMatchObject({ level: 0, reason: 'single-method', recoveryFile: false })
     expect(level(status({ ...on, owners: [SIGNER, WALLET], guardians: [FOUND], foundGuardians: [FOUND] }), true)).toMatchObject({ level: 1, reason: 'no-recovery-file' })
-    // Beside the owner's file, the file still counts; every guardian known, or an operator that does not say: as before.
-    expect(level(status({ ...on, guardians: [FILE, FOUND], foundGuardians: [FOUND] })).recoveryFile).toBe(true)
+    // Beside the owner's file too: it can start a recovery as the file can. Every guardian known, one that is gone, or an operator that does not say: as before.
+    expect(level(status({ ...on, owners: [SIGNER, WALLET], guardians: [FILE, FOUND], foundGuardians: [FOUND] }), true)).toMatchObject({ level: 1, reason: 'no-recovery-file' })
+    expect(level(status({ ...on, guardians: [FILE], foundGuardians: [FOUND] })).recoveryFile).toBe(true)
     expect(level(status({ ...on, guardians: [FILE], foundGuardians: [] })).recoveryFile).toBe(true)
     // It is listed as what it is, and removing the owner's file must not lean on it.
     const s = status({ ...on, guardians: [FILE, FOUND, TEAM], foundGuardians: [FOUND], team: { offered: false, address: TEAM, on: true } })
     expect(signersOf(s, SIGNER).filter((x) => x.kind === 'recovery-file')).toEqual([{ kind: 'recovery-file', address: FILE }, { kind: 'recovery-file', address: FOUND, found: true }, { kind: 'recovery-file', address: TEAM, team: true }])
     const file = { kind: 'recovery-file' as const, address: FILE }
     expect(removalVerdict(status({ ...on, guardians: [FILE, FOUND], foundGuardians: [FOUND] }), SIGNER, file, false)).toMatchObject({ ok: false, code: 'SIGNER_LAST_METHOD' })
-    expect(removalVerdict(s, SIGNER, file, false)).toMatchObject({ ok: true })
+    expect(removalVerdict(s, SIGNER, file, false)).toMatchObject({ ok: false, code: 'SIGNER_LAST_METHOD' })
+    // It can go: what stays is the owner's.
+    expect(removalVerdict(status({ ...on, guardians: [FILE, FOUND], foundGuardians: [FOUND] }), SIGNER, { ...file, address: FOUND }, false)).toMatchObject({ ok: true, after: { recoveryFile: true } })
+  })
+  test('otto/mamoru#615: a module that was not read, with no recovery seen, is an account not read: no level, and no removal', () => {
+    const s = status({ owners: [SIGNER, WALLET], guardians: [FILE], guardiansIndependent: true, modulesNotRead: [WALLET] })
+    expect(accountSecurity(s, true)).toEqual({ known: false, why: 'not-read' })
+    expect(removalVerdict(s, SIGNER, { kind: 'owner', address: WALLET }, false)).toMatchObject({ ok: false, code: 'SIGNER_NOT_READ' })
+    expect(level({ ...s, request: { newOwners: [WALLET], newThreshold: '1', approvals: '1', executeAfter: '1900000000', module: FILE } }, true).reason).toBe('recovery-waiting')
   })
   test('otto/mamoru#615: an account not read whole with a recovery seen on it is that recovery and nothing else', () => {
     const at = { state: 'not-read' as const, chainId: 8453, safe: '0x5262a1b0c0ffee00000000000000000000025ed0' }
     const request = { newOwners: [WALLET], newThreshold: '1', approvals: '1', executeAfter: '1900000000', module: FILE }
-    expect(waitingUnread({ ...at, request })).toMatchObject({ known: true, level: 0, reason: 'recovery-waiting', signing: 0, secondSigner: false, recoveryWaiting: { executeAfter: '1900000000', module: FILE } })
+    expect(waitingUnread({ ...at, request })).toMatchObject({ known: true, level: 0, reason: 'recovery-waiting', signing: 0, secondSigner: false, items: [], recoveryWaiting: { executeAfter: '1900000000', module: FILE } })
     expect(accountSecurity({ ...at, request }, true)).toEqual({ known: false, why: 'not-read' })
     for (const s of [at, status({ request }), undefined]) expect(waitingUnread(s)).toBeNull()
     expect(level(status({ request })).recoveryWaiting).toEqual({ executeAfter: '1900000000', module: FILE })

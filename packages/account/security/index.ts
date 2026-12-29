@@ -89,6 +89,8 @@ const int = (s: string): bigint | null => (/^[0-9]{1,78}$/.test(s) ? BigInt(s) :
  */
 export function accountSecurity(status: SecurityStatus, passkeyBackup: boolean | undefined): AccountSecurity {
   if (status.state !== 'deployed') return { known: false, why: status.state }
+  // One of its recovery modules was not read, and no recovery was seen: one may wait there.
+  if (status.modulesNotRead?.length && !status.request) return { known: false, why: 'not-read' }
   const owners = status.owners.map((o) => o.toLowerCase())
   const threshold = int(status.threshold)
   const unusable = new Set((status.unusableOwners ?? []).map((o) => o.toLowerCase()))
@@ -102,11 +104,12 @@ export function accountSecurity(status: SecurityStatus, passkeyBackup: boolean |
   })
   const secondSigner = threshold !== null && threshold >= 1n && BigInt(signing) - threshold >= 1n
   const guardianThreshold = int(status.guardianThreshold)
-  // otto/mamoru#615: one that is only found on the Safe is somebody's, and nobody has shown Mamoru whose: no way back of the owner's.
-  const found = new Set((status.foundGuardians ?? []).map((g) => g.toLowerCase()))
-  const independent = status.guardians.filter((g) => !owners.includes(g.toLowerCase()) && !found.has(g.toLowerCase())).length
+  // otto/mamoru#615: one that is only found on the Safe is somebody's, and nobody has shown Mamoru whose. It can start a recovery as
+  // any other, so with one on the account the step is not done, whatever else is there: it has to go first.
+  const known = (status.foundGuardians ?? []).every((f) => !status.guardians.some((g) => g.toLowerCase() === f.toLowerCase()))
+  const independent = status.guardians.filter((g) => !owners.includes(g.toLowerCase())).length
   // The guardians' independence is only taken from the operator's live check (owners outside the account, read now).
-  const recoveryFile = status.moduleEnabled && status.guardiansIndependent === true && guardianThreshold !== null && guardianThreshold >= 1n && BigInt(independent) >= guardianThreshold
+  const recoveryFile = known && status.moduleEnabled && status.guardiansIndependent === true && guardianThreshold !== null && guardianThreshold >= 1n && BigInt(independent) >= guardianThreshold
   const canSign = threshold !== null && threshold >= 1n && BigInt(signing) >= threshold
   // The operator's own count by the same rule must agree: either one saying no is no.
   const invariant = canSign && (secondSigner || recoveryFile) && status.methods.ok
@@ -183,13 +186,12 @@ const waitingIn = (q: { executeAfter: string; module?: string } | null | undefin
 
 /**
  * otto/mamoru#615: a status that could not be read whole, with a recovery that was seen all the same: only that is known of the
- * account, so nothing else is set and the level is the one of an account with a recovery waiting. Null: none was seen.
+ * account, so no step is said to be done or missing, and the level is the one of a recovery that waits. Null: none was seen.
  */
 export function waitingUnread(status: SecurityStatus | undefined): Extract<AccountSecurity, { known: true }> | null {
   const recoveryWaiting = status?.state === 'not-read' ? waitingIn(status.request) : null
   if (!recoveryWaiting) return null
-  const items = (['passkey', 'second-signer', 'recovery-file', 'passkey-backup'] as const).map((id) => ({ id, done: false }))
-  return { known: true, level: 0, reason: 'recovery-waiting', signing: 0, signingOwners: [], unusable: 0, unusableOwners: [], threshold: 0, secondSigner: false, recoveryFile: false, passkeyBackup: false, invariant: false, recoveryWaiting, items }
+  return { known: true, level: 0, reason: 'recovery-waiting', signing: 0, signingOwners: [], unusable: 0, unusableOwners: [], threshold: 0, secondSigner: false, recoveryFile: false, passkeyBackup: false, invariant: false, recoveryWaiting, items: [] }
 }
 
 /** One signer as the security panel lists it. `primary`: the passkey that signs in (SafeWebAuthnSharedSigner). */

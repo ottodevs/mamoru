@@ -71,6 +71,17 @@ export function checkPrepared(p: GuardianToSign, safe: Address, guardian: Addres
   }
 }
 
+/**
+ * A checked setup against the guardians the owner sees on the account (`on`): the ones nobody asked for are among those, and a move
+ * to another module takes all of them along. The transaction names whom it takes, and only the account says who is there.
+ */
+export function alongWith<R extends SetupChecked>(ready: R, on: readonly string[]): R {
+  const has = (list: readonly string[], a: string) => list.some((x) => x.toLowerCase() === a.toLowerCase())
+  const added = ready.adds.map((g) => g.address)
+  if (!ready.adds.every((g) => g.asked || has(on, g.address)) || (ready.from && !on.every((g) => has(added, g)))) throw new Error('Mamoru could not confirm what you are about to approve. Nothing was signed.')
+  return ready
+}
+
 /** The passkey's assertion over a checked prepare. */
 export function passkeyApprove(p: GuardianToSign, credentialId: string | undefined): Promise<OwnerSignature> {
   return signOwnerTx({ safe: p.safe, chainId: p.chainId, safeTxHash: p.safeTxHash, credentialIds: p.credentialIds, summary: [], expiresAt: p.expiresAt, prepareId: p.prepareId }, askedFor(p, credentialId))
@@ -114,7 +125,7 @@ export async function prepareGuardianSetup(accountKey: string, safe: Address, fi
   const ks = parseKeystore(file)
   if (!ks.address) throw new Error('This file does not name its address. Pick the recovery file Mamoru made.')
   const guardian = getAddress(`0x${ks.address.replace(/^0x/i, '')}`)
-  const team = opts.team === undefined ? null : await offeredTeam(accountKey, opts.team)
+  const team = opts.team === undefined ? null : await offeredTeam(accountKey, safe, opts.team)
   const c = await call<Challenge & { message: string; guardian: Address }>('POST', accountKey, '/challenge', { address: guardian })
   const proof: BackupProof = await recoveryFileProof(file, password, { account: safe, nonce: c.nonce, issuedAt: c.issuedAt }, opts)
   const prepared = await call<GuardianToSign>('POST', accountKey, '/prepare', { nonce: c.nonce, proof, ...(team ? { team: true } : {}) })
@@ -127,15 +138,15 @@ const readySetup = (safe: Address, asked: Address[], prepared: GuardianToSign): 
 export const newSetUpWait = (): number => setUpWaitSeconds(registryFor(8453))
 
 /** The team's Safe the owner was shown, when this account's status offers that very one now. */
-async function offeredTeam(accountKey: string, shown: string): Promise<Address> {
+async function offeredTeam(accountKey: string, safe: Address, shown: string): Promise<Address> {
   const s = await guardianStatus(accountKey)
-  if (s.state !== 'deployed' || !s.team?.offered || s.team.address?.toLowerCase() !== shown.toLowerCase()) throw new Error('The Mamoru Team cannot be added to this account now. Look at your account again.')
+  if (s.state !== 'deployed' || s.chainId !== 8453 || s.safe.toLowerCase() !== safe.toLowerCase() || s.foundGuardians?.length || !s.team?.offered || s.team.address?.toLowerCase() !== shown.toLowerCase()) throw new Error('The Mamoru Team cannot be added to this account now. Look at your account again.')
   return getAddress(shown)
 }
 
 /** otto/mamoru#615: the team's Safe as a guardian, alone: beside the file the account has, or its only one. `shown`: its address as the owner sees it. */
 export async function prepareTeamGuardian(accountKey: string, safe: Address, shown: string): Promise<ReadyGuardian> {
-  const team = await offeredTeam(accountKey, shown)
+  const team = await offeredTeam(accountKey, safe, shown)
   return readySetup(safe, [team], await call<GuardianToSign>('POST', accountKey, '/prepare', { team: true }))
 }
 

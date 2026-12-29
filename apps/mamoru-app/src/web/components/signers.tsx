@@ -38,7 +38,8 @@ export const signersCopy = {
   first: 'First passkey',
   wallet: 'Wallet',
   signer: 'Other signer',
-  file: 'Recovery file',
+  // Which of the two it is, the status does not say.
+  file: 'Recovery file or Safe',
   found: 'Unknown guardian',
   team: 'Mamoru Team',
   fileSub: (days: number | null) => `Can start a recovery of your account${days === null ? '' : `, which waits ${days} days`}.`,
@@ -57,7 +58,7 @@ export const signersCopy = {
   // Confirm.
   confirmTitle: (what: string) => `Remove ${what}?`,
   consequenceOwner: (who: string) => `${who} will no longer be able to approve anything on your account, on every network your account uses.`,
-  consequenceFile: 'This recovery file will no longer be able to recover your account. Anyone who copied it can no longer use it either.',
+  consequenceFile: 'It will no longer be able to recover your account, for you or for anyone who has it.',
   consequenceFound: 'This guardian will no longer be able to start a recovery of your account.',
   consequenceTeam: 'Mamoru Team will no longer be able to start a recovery of your account.',
   keeps: (signers: number, file: boolean) => `After this, your account keeps ${signers === 1 ? 'one way' : `${signers} ways`} to sign${file ? ' and a recovery method' : ''}.`,
@@ -69,13 +70,13 @@ export const signersCopy = {
   preparing: 'Preparing',
   waitingPasskey: 'Waiting for passkey',
   approveOwner: (who: string) => `Approve removing ${who} with your passkey.`,
-  approveFile: 'Approve removing the recovery file with your passkey.',
+  approveFile: 'Approve removing this recovery method with your passkey.',
   approveTeam: 'Approve removing Mamoru Team with your passkey.',
   approveFound: 'Approve removing this guardian with your passkey.',
   approve: 'Approve with passkey',
   approveFollow: (network: string) => `Removed on Base. Approve removing it on ${network} too.`,
   removed: 'Signer removed.',
-  fileRemoved: 'Recovery file removed.',
+  fileRemoved: 'Recovery method removed.',
   teamRemoved: 'Mamoru Team removed.',
   foundRemoved: 'Guardian removed.',
   followFailed: 'Removed on Base. Mamoru could not finish your other networks just now. Try again.',
@@ -98,7 +99,7 @@ export function deviceSigner(status: SecurityStatus, credential: string | undefi
   const home = status.passkeysOn.find((s) => s.chainId === 8453)
   return home?.passkeys.find((p) => p.credentialId === credential)?.owner.toLowerCase() ?? null
 }
-const whoOf = (s: Signer) => (s.kind === 'recovery-file' ? (s.team ? signersCopy.team : s.found ? `the guardian ${shortAddress(s.address)}` : 'the recovery file') : `${labelOf(s).toLowerCase()} ${shortAddress(s.address)}`)
+const whoOf = (s: Signer) => (s.kind === 'recovery-file' ? (s.team ? signersCopy.team : s.found ? `the guardian ${shortAddress(s.address)}` : 'this recovery method') : `${labelOf(s).toLowerCase()} ${shortAddress(s.address)}`)
 
 type Flow =
   /** `stays`: another signer would not change it. */
@@ -256,7 +257,7 @@ export function SignersList({ accountKey, address, status, act, onChanged }: { a
                   {target.kind === 'recovery-file' ? (target.team ? signersCopy.consequenceTeam : target.found ? signersCopy.consequenceFound : signersCopy.consequenceFile) : signersCopy.consequenceOwner(whoOf(target).replace(/^./, (c) => c.toUpperCase()))}
                 </p>
                 {after?.ok ? <p className="m-0">{signersCopy.keeps(after.after.signing, after.after.recoveryFile)}</p> : null}
-                <p className="m-0 text-[0.85rem] text-muted">{signersCopy.undo}</p>
+                {target.kind === 'recovery-file' && target.found ? null : <p className="m-0 text-[0.85rem] text-muted">{signersCopy.undo}</p>}
                 {!credential ? <p className="sec-off">{signersCopy.noCredential}</p> : null}
                 <label className="sgn-type">
                   <span>{signersCopy.typeLabel}</span>
