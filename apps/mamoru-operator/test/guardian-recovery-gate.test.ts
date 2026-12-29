@@ -1227,17 +1227,18 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
       const w = finalizes()
       timesOut(w)
       const pass = () => errors(() => w.op.tickGuardianRecoveries())
+      const missed = () => w.acc.guardianRecovery!.finalize!.missed?.times
       await pass()
       // It left and nobody has it: the request still waits.
       Object.assign(w.o, { finalize: 'gone', count: NONCE, chainOwners: owners, request: due, moduleNonce: 1n })
       // An operator that was down for an hour asked once before and asks once now: two times is not five.
       w.acc.guardianRecovery!.finalize!.missed = { since: ago(60), times: 1 }
       await pass()
-      expect([w.sent.length, w.acc.guardianRecovery!.finalize!.missed?.times]).toEqual([1, 2])
+      expect([w.sent.length, missed()]).toEqual([1, 2])
       delete w.acc.guardianRecovery!.finalize!.missed
       for (let i = 1; i <= 6; i++) {
         await pass()
-        expect([i, w.sent.length, w.acc.guardianRecovery!.finalize!.missed?.times]).toEqual([i, 1, i])
+        expect([i, w.sent.length, missed()]).toEqual([i, 1, i])
       }
       w.acc.guardianRecovery!.finalize!.missed!.since = ago(5)
       await pass()
