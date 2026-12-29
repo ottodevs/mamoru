@@ -308,7 +308,8 @@ type Flow =
   | { kind: 'unrecorded'; second: Pick<SecondPasskey, 'credentialId' | 'x' | 'y'>; error?: string }
   | { kind: 'done'; text: string; added?: string }
   // `follow`: the signer is on Base, and another network of the account is still to be asked.
-  | { kind: 'error'; text: string; follow?: true }
+  /** `follow`: another network of the account is behind, or could not be asked. `opened`: found with no add of this panel before it. */
+  | { kind: 'error'; text: string; follow?: true; opened?: boolean }
 type Run = { item: 'signer' | 'backup' | 'cancel' | 'file' | 'safe' | 'team'; flow: Flow }
 
 const walletError = (e: unknown) => {
@@ -366,6 +367,9 @@ function FlowLine({ flow }: { flow: Flow }) {
     )
   return null
 }
+
+/** No answer about the other networks by then is a failed look, with its retry: the step does not wait for ever. */
+const FOLLOW_LIMIT_MS = 30_000
 
 const onBeta = () => typeof location !== 'undefined' && location.hostname === 'beta.mamoru.lol'
 
@@ -447,13 +451,14 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
   const fileOffered = recoveryOffered(session)
   const gate = useRef(0)
   const [mod, setMod] = useState<Lib | null>(null)
+  const [modFailed, setModFailed] = useState(false)
   // The guardian steps' code too, loaded before any tap: no await may sit between a tap and its passkey prompt (WebKit).
   const [glib, setGlib] = useState<typeof import('../lib/guardian.ts') | null>(null)
   useEffect(() => {
     let live = true
     lib().then(
       (m) => live && setMod(m),
-      () => undefined,
+      () => live && setModFailed(true),
     )
     import('../lib/guardian.ts').then(
       (m) => live && setGlib(m),
@@ -514,7 +519,22 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
     return finished(text)
   }
 
-  const addWallet = (w: InjectedWallet) => mod && address && step('signer', securityCopy.waitingWallet, async () => ({ kind: 'ready', ready: await mod.prepareWalletAdd(api, accountKey, address, w.provider) }), walletError)
+  // otto/mamoru#508: what another network of the account still needs for the signer on Base. Kept apart from the step on screen:
+  // a tap on another item, or a step of it that ends later, does not lose it.
+  const [behind, setBehind] = useState<Flow | null>(null)
+  /** An add the Worker refused because another network is behind: that one first, with its own way on. */
+  const orBehind = async (fn: () => Promise<Flow>): Promise<Flow> => {
+    try {
+      return await fn()
+    } catch (e) {
+      if (!(e instanceof ApiRequestError && (e.code === 'BACKUP_FOLLOWERS_BEHIND' || e.code === 'BACKUP_FOLLOW_PENDING'))) throw e
+      const flow: Flow = { kind: 'error', text: e.message, follow: true, opened: true }
+      setBehind(flow)
+      return flow
+    }
+  }
+
+  const addWallet = (w: InjectedWallet) => mod && address && step('signer', securityCopy.waitingWallet, () => orBehind(async () => ({ kind: 'ready', ready: await mod.prepareWalletAdd(api, accountKey, address, w.provider) })), walletError)
   // otto/mamoru#593: no injected wallet (a phone): the WalletConnect picker, then the same challenge and add as above.
   const addWalletConnect = (projectId: string) =>
     mod &&
@@ -522,10 +542,11 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
     step(
       'signer',
       securityCopy.waitingWalletApp,
-      async () => {
-        const provider = await connectWithWalletConnect(projectId)
-        return { kind: 'ready', ready: await mod.prepareWalletAdd(api, accountKey, address, provider) }
-      },
+      () =>
+        orBehind(async () => {
+          const provider = await connectWithWalletConnect(projectId)
+          return { kind: 'ready', ready: await mod.prepareWalletAdd(api, accountKey, address, provider) }
+        }),
       walletError,
     )
   const addPasskey = (): unknown =>
@@ -533,7 +554,7 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
   const confirmPasskey = (created: CreatedPasskey): unknown =>
     mod &&
     address &&
-    step('signer', securityCopy.waitingPasskey, async () => ({ kind: 'ready', ready: await mod.prepareSecondPasskeyAdd(api, accountKey, address, created) }), errorText, () => confirmPasskey(created), { kind: 'created', created })
+    step('signer', securityCopy.waitingPasskey, () => orBehind(async () => ({ kind: 'ready', ready: await mod.prepareSecondPasskeyAdd(api, accountKey, address, created) })), errorText, () => confirmPasskey(created), { kind: 'created', created })
   const approve = (ready: ReadyAdd): unknown =>
     mod &&
     address &&
@@ -562,16 +583,21 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
    * otto/mamoru#508: after Base, the same signer on each other Safe of the account (one passkey approval each, its own
    * tap). Done only when none is left; a network that fails says so and keeps a way to try again.
    */
-  const followError = (e: unknown): Flow => ({ kind: 'error', text: e instanceof Error && e.message === securityCopy.followPending ? securityCopy.followPending : securityCopy.followFailed, follow: true })
-  const followOrDone = async (m: Lib, home: Address, doneText: string = securityCopy.added, added?: string): Promise<Flow> => {
-    let next: ReadyFollow | null
+  const askFollow = async (m: Lib, home: Address, opened = false): Promise<Flow | null> => {
+    let flow: Flow | null
     try {
-      next = await m.nextFollow(api, accountKey, home)
+      const next = await Promise.race([m.nextFollow(api, accountKey, home), new Promise<never>((_, no) => setTimeout(() => no(new Error('no answer')), FOLLOW_LIMIT_MS))])
+      flow = next ? { kind: 'follow-ready', follow: next } : null
     } catch (e) {
-      onChanged()
-      return followError(e)
+      flow = { kind: 'error', text: e instanceof Error && e.message === securityCopy.followPending ? securityCopy.followPending : securityCopy.followFailed, follow: true, opened }
     }
-    return next ? { kind: 'follow-ready', follow: next } : finished(doneText, added)
+    setBehind(flow)
+    return flow
+  }
+  const followOrDone = async (m: Lib, home: Address, doneText: string = securityCopy.added, added?: string): Promise<Flow> => {
+    const left = await askFollow(m, home)
+    if (left?.kind === 'error') onChanged()
+    return left ?? finished(doneText, added)
   }
   const approveTheFollow = (f: ReadyFollow): unknown =>
     mod &&
@@ -584,7 +610,9 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
           await mod.approveFollow(api, accountKey, address, f, credential)
         } catch (e) {
           if (passkeyProblemOf(e)) throw e
-          return { kind: 'error', text: errorText(e), follow: true }
+          const flow: Flow = { kind: 'error', text: errorText(e), follow: true }
+          setBehind(flow)
+          return flow
         }
         return followOrDone(mod, address)
       },
@@ -592,29 +620,21 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
       () => approveTheFollow(f),
       { kind: 'follow-ready', follow: f },
     )
-  const checkFollow = () => mod && address && step('signer', securityCopy.preparing, () => followOrDone(mod, address))
+  // With nothing added by this panel and nothing left to do, the step goes back to what it offers: it does not say "added".
+  const checkFollow = (opened = false) => mod && address && step('signer', securityCopy.preparing, async () => (opened ? ((await askFollow(mod, address, true)) ?? { kind: 'idle' }) : followOrDone(mod, address)))
   // otto/mamoru#508: an account whose signer is on Base and not yet on another network (an approval left, a network that
   // failed) sees that approval when the panel opens, or that it could not be asked. Asked once per open.
   const looked = useRef(false)
   // Until that look ends no other signer is offered: the approval it may bring would take the place of the buttons.
   const [lookedDone, setLookedDone] = useState(false)
-  const looking = !lookedDone && (sec.secondSigner || !!sec.partial) && !!address && act && !!credential && !run
+  const looks = (sec.secondSigner || !!sec.partial) && !!address && act && !!credential
+  const looking = looks && !lookedDone && !modFailed
   useEffect(() => {
-    if (looked.current || !(sec.secondSigner || sec.partial) || !mod || !address || !act || !credential || run) return
+    // A signer being added here asks by itself once it is on Base.
+    if (looked.current || !looks || !mod || !address || (run?.item === 'signer' && run.flow.kind !== 'idle')) return
     looked.current = true
-    const id = gate.current
-    mod
-      .nextFollow(api, accountKey, address)
-      .then(
-        (next) => {
-          if (next && gate.current === id) setRun({ item: 'signer', flow: { kind: 'follow-ready', follow: next } })
-        },
-        (e) => {
-          if (gate.current === id) setRun({ item: 'signer', flow: followError(e) })
-        },
-      )
-      .finally(() => setLookedDone(true))
-  }, [sec.secondSigner, sec.partial, mod, address, act, credential, run, api, accountKey])
+    void askFollow(mod, address, true).finally(() => setLookedDone(true))
+  }, [looks, mod, address, run])
   const record = (second: Pick<SecondPasskey, 'credentialId' | 'x' | 'y'>): unknown =>
     mod &&
     address &&
@@ -765,7 +785,7 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
   // reload): the panel offers to finish it.
   const pending = mod?.pendingPasskeys(accountKey).find((p) => sec.unusableOwners.includes(p.proxy.toLowerCase()))
   const stranded: Flow | null = pending ? { kind: 'unrecorded', second: pending } : null
-  const flowOf = (item: Run['item']): Flow => (run?.item === item ? run.flow : item === 'signer' && stranded ? stranded : { kind: 'idle' })
+  const flowOf = (item: Run['item']): Flow => (run?.item === item && !(item === 'signer' && run.flow.kind === 'idle') ? run.flow : ((item === 'signer' ? (behind ?? stranded) : null) ?? { kind: 'idle' }))
   const fileFlow = flowOf('file')
   const safeFlow = flowOf('safe')
   const teamFlow = flowOf('team')
@@ -967,7 +987,7 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
         {signerFlow.kind === 'error' && signerFlow.follow ? (
           // Before any other signer: the Worker takes no new one while a network of the account is behind.
           <div className="ink-acts">
-            <button type="button" className="ink-alt" disabled={!canSign} onClick={() => void checkFollow()} data-testid="security-follow-retry">
+            <button type="button" className="ink-alt" disabled={!canSign} onClick={() => void checkFollow(signerFlow.opened)} data-testid="security-follow-retry">
               {securityCopy.retry}
             </button>
           </div>

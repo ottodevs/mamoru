@@ -97,3 +97,15 @@ test('otto/mamoru#636: while another network cannot be asked, the panel offers t
   await expect(step.getByTestId('security-follow-retry')).toBeEnabled()
   await expect(step.getByTestId('security-add-passkey')).toHaveCount(0)
 })
+
+test('otto/mamoru#636: once asked again and nothing is left, the panel offers another signer and does not say one was added', async ({ page }) => {
+  await openSigners(page, 'l1&offer&followfails&followfailsonce', 1280)
+  await page.getByTestId('settings-security').click()
+  const step = page.locator('dialog[open]')
+  // A look at another step in between loses nothing of it.
+  await step.getByTestId('ink-step-recovery-file').getByRole('button').click()
+  await step.getByTestId('ink-step-second-signer').getByRole('button').click()
+  await step.getByTestId('security-follow-retry').click()
+  await expect(step.getByTestId('security-add-passkey')).toBeEnabled()
+  await expect(step).not.toContainText('Signer added')
+})

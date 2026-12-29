@@ -53,6 +53,7 @@ export const fixtureFunding: FundingView = {
 }
 
 // ?fresh (dev only): no account yet, 0 USDC. The approval arms; a deposit lands a few seconds later.
+let followAsked = 0
 const param = (name: string) => liveGate && typeof location !== 'undefined' && new URLSearchParams(location.search).has(name)
 const fresh = param('fresh')
 // ?overcap (dev only): the armed approval met a 26.92 USDC deposit, over the 25 USDC cap. Nothing started.
@@ -919,8 +920,8 @@ export const fixtureClient: ApiClient = {
   backupOwnerChallenge: noSend,
   backupOwnerPrepare: noSend,
   backupOwner: noSend,
-  // ?followfails: another network of the account could not be asked for its signer.
-  backupOwnerFollow: (_, { chainId }) => (param('followfails') ? noSend() : delay({ state: 'in-sync' as const, chainId })),
+  // ?followfails: another network of the account could not be asked for its signer; with &followfailsonce, only the first time.
+  backupOwnerFollow: (_, { chainId }) => (param('followfails') && !(param('followfailsonce') && followAsked++) ? noSend() : delay({ state: 'in-sync' as const, chainId })),
   backupOwnerFollowSubmit: noSend,
   signerRemovePrepare: noSend,
   signerRemove: noSend,
