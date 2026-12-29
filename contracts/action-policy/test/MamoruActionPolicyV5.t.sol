@@ -756,6 +756,21 @@ contract MamoruActionPolicyV5Test is V5Fixture {
         assertEq(_depth(true, false), _room(), "and nothing is counted");
     }
 
+    /// The bucket refills, the approval's total does not: near its end the room is what is left of it.
+    function test_opRoomEndsWithTheTotal() public {
+        _enable(account, ID, _init(address(pool), BAND, false, 1, 10e6, 15e6));
+        assertEq(_room(), 10e6, "a full bucket");
+        assertEq(_swap(true, 10e6), 0);
+        vm.warp(vm.getBlockTimestamp() + 2 days);
+        (uint256 window, uint256 total) = policy.budgetLeft(account, address(pool));
+        assertEq(window, 10e6);
+        assertEq(total, 5e6);
+        assertEq(_room(), 5e6);
+        assertEq(_swap(true, 5e6 + 1), 1, "one unit over");
+        assertEq(_swap(true, 5e6), 0);
+        _noRoom("the total is spent");
+    }
+
     function _room() internal view returns (uint256 d) {
         (d,,) = policy.opRoom(account, address(pool));
     }
