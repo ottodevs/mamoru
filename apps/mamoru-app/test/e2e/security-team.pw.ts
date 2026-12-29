@@ -146,3 +146,18 @@ test('a passkey prompt that was closed is not tried again on another recovery', 
   await expect(page.getByTestId('security-cancel')).toBeEnabled()
   expect(await page.evaluate(() => (globalThis as { asked?: number }).asked)).toBe(1)
 })
+
+test('closing the passkey prompt leaves the panel on its step', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('mamoru.owner.credentialId.acct_fixture_01', 'Zml4dHVyZQ')
+    navigator.credentials.get = async () => {
+      throw new DOMException('closed', 'NotAllowedError')
+    }
+  })
+  await openFromSettings(page, 'recovery=base&security=l2')
+  await page.getByTestId('security-cancel').click()
+  await page.getByTestId('security-cancel-approve').click()
+  await page.getByTestId('passkey-problem-close').click()
+  await expect(page.getByTestId('passkey-problem')).toHaveCount(0)
+  await expect(page.getByTestId('security-cancel-approve')).toBeEnabled()
+})

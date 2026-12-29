@@ -121,7 +121,10 @@ export function Modal({ open, onClose, title, plain = false, sheet = false, chil
       ref={ref}
       className={`xfer ${sheet ? 'ink-dialog' : plain ? 'xfer-card' : ''}`}
       {...(sheet ? { 'aria-label': title } : { 'aria-labelledby': titleId })}
-      onClose={onClose}
+      // React hands a dialog's close to the ones around it too: only this one's own (a passkey prompt that was closed leaves the panel under it).
+      onClose={(e) => {
+        if (e.target === ref.current) onClose()
+      }}
       onClick={(e) => {
         if (e.target === ref.current) onClose()
       }}
