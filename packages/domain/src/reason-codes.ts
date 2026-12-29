@@ -116,6 +116,8 @@ export const REASON_CODES = [
   'DECIDE_WAIT_BUDGET',
   // otto/mamoru#107: harvested volatile worth less than its sale costs (3x, 1x after 7 days) waits and adds up until it pays.
   'DECIDE_WAIT_HARVEST_SALE',
+  // otto/mamoru#626: what the last harvest (or its sale) brought is not read yet: nothing on the Safe is known to be free, so nothing is placed.
+  'DECIDE_WAIT_HARVEST_READ',
   // otto/mamoru#107: the signed approval does not allow this step (e.g. a V3 sleeve bringing USDC home); it goes after the owner renews.
   'DECIDE_WAIT_RENEWAL',
   // otto/mamoru#618 (spec 020 HB-10): what is left to buy of the held token is more than its share of the rest of the account: its book is wrong, and nothing is bought until a person clears it.

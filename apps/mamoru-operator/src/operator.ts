@@ -78,7 +78,8 @@ import { POLICY_BUDGET_ABI, readChainUsage, readPolicyBudgets, type ChainUsage }
 import { scoped } from './rpc-scope.ts'
 import { bridgeLeftOf } from './bridge-left.ts'
 import { SpendHold, SPEND_HOLD_PROBE_MS, isSpend, spendDenialOf } from './window-hold.ts'
-import { clampHarvested, harvestedOf } from './harvested.ts'
+import { clampHarvested, harvestedOf, unreadHarvests } from './harvested.ts'
+import { FACTS_PER_TICK, factsFromLogs, hasOp, swapQuoteOf, type OpFacts } from './yield-receipts.ts'
 import { clearDoubt, closeBook, countDeposits, cutDue, doubtBook, dueOf, freshDeposits, holdWaits, inTheWay, lastHoldOp, movedSince, readableBook, safeAtOf, splitWithdrawal, takenNonces, unknownOp, unreadOwner, UNREAD_MS, unsettledOps, type Counters, type HoldBook, type HoldOut, type HoldSeen, type SafeAt } from './hold-book.ts'
 import { clampSavings, clipBooks, SAVINGS_ASSET, savingsObs, savingsOf, savingsOutOf, savingsView, type SavingsOut, type VaultRead } from './savings.ts'
 import { DEFAULT_SPONSOR, RESERVE_REFILLS_PER_DAY, SPONSOR_WINDOW_MS, activationRefusal, refillRefusal, monadSponsor, boundedSponsor, recentSponsored, sponsorRefusal, type SponsoredKind, type SponsorEntry, type SponsorPolicy } from './sponsorship.ts'
@@ -4360,11 +4361,61 @@ export class Operator {
     return policy.savingsAsset === SAVINGS_ASSET && policy.buckets.some((b) => (b.vaults?.length ?? 0) > 0)
   }
 
+  /**
+   * otto/mamoru#626: what a harvest or its sale brought, by op, read for the reviews before the ledger stores it
+   * (yield-receipts.ts: at `safe`, in the snapshot loop, 16 minutes later as a median, and not at all while that loop is
+   * off). In memory only: the ledger's facts, the fee and the app come from the stored ones alone.
+   */
+  private earlyFacts = new Map<string, OpFacts>()
+  private earlyKey = (acc: AccountState, o: StoredOp) => `${acc.accountKey}:${o.opId}:${o.txHash?.toLowerCase()}`
+
+  /** The account's ops, with the facts of `earlyFacts` on those that have none stored. */
+  private withEarlyFacts(acc: AccountState): StoredOp[] {
+    return acc.ops.map((o) => {
+      const facts = o.facts ? undefined : this.earlyFacts.get(this.earlyKey(acc, o))
+      return facts ? { ...o, facts } : o
+    })
+  }
+
+  /**
+   * Reads the receipts of the harvests up to `atBlock` that nobody read, FACTS_PER_TICK a review at most; false while one is
+   * missing. The same reading as the ledger's, so the books do not change when its facts replace these.
+   */
+  private async readHarvests(acc: AccountState, atBlock: number): Promise<boolean> {
+    const safe = acc.ctx.address as Address
+    for (const o of acc.ops) if (o.facts) this.earlyFacts.delete(this.earlyKey(acc, o))
+    const due = unreadHarvests(acc.ops, atBlock).filter((o) => !this.earlyFacts.has(this.earlyKey(acc, o)))
+    for (const o of due.slice(0, FACTS_PER_TICK)) {
+      try {
+        const r = o.txHash && o.userOpHash ? await this.client.getTransactionReceipt({ hash: o.txHash as Hex }) : null
+        // Within the balances of this review, and with the op's own event: without it factsFromLogs reads as nothing collected.
+        if (!r || r.blockNumber > BigInt(atBlock) || !hasOp(r.logs, safe, o.userOpHash as Hex, this.cfg.registry)) continue
+        const { timestamp } = await this.client.getBlock({ blockNumber: r.blockNumber })
+        const facts = factsFromLogs(r.logs, safe, timestamp, o.userOpHash as Hex, this.cfg.registry, swapQuoteOf(o))
+        this.earlyFacts.set(this.earlyKey(acc, o), { ...facts, txHash: o.txHash!, block: r.blockNumber.toString() })
+      } catch (e) {
+        logErr(`[engine ${acc.accountKey}]`, `${o.opId} receipt not read, nothing is placed this review: ${thrownSummary(e)}`)
+      }
+    }
+    return due.every((o) => this.earlyFacts.has(this.earlyKey(acc, o)))
+  }
+
+  /** otto/mamoru#107: the harvested volatile for a review (Observation.harvested), storing any cut a dip takes. Null: a harvest or its sale could not be read (#626). */
+  private async harvestedForReview(acc: AccountState, balances: Observation['balances'], block: bigint): Promise<Observation['harvested'] | null> {
+    if (!(await this.readHarvests(acc, Number(block)))) return null
+    const r = clampHarvested(harvestedOf(this.withEarlyFacts(acc), this.cfg.registry, Number(block)), balances, acc.harvestedCut)
+    if (JSON.stringify(r.cut) !== JSON.stringify(acc.harvestedCut ?? {})) {
+      acc.harvestedCut = r.cut
+      this.store.save()
+    }
+    return r.harvested
+  }
+
   /** otto/mamoru#413: the savings books for a review (Observation.savings), storing any cut a balance below them takes. */
   private savingsForReview(acc: AccountState, balances: Observation['balances'], vaults: Observation['vaults'], block: bigint): Observation['savings'] | undefined {
     if (!this.savingsBooked(acc)) return undefined
     const read = { block: Number(block), usdc: balances[SAVINGS_ASSET], vaults: (vaults ?? []).map((v) => ({ name: v.name, shares: v.shares, assets: v.assets })) }
-    const r = clampSavings(acc.ops, this.cfg.registry, read, acc.savingsCuts)
+    const r = clampSavings(this.withEarlyFacts(acc), this.cfg.registry, read, acc.savingsCuts)
     if (JSON.stringify(r.cuts) !== JSON.stringify(acc.savingsCuts ?? { epoch: r.cuts.epoch, cuts: [] })) {
       acc.savingsCuts = r.cuts
       this.store.save()
@@ -12365,14 +12416,7 @@ export class Operator {
         exitOptIn: () => this.inScope(acc, 'stables_lp_exit'),
         // otto/mamoru#107 (spec 012 HT5): harvested volatile not sold yet, from the stored ops at every review.
         // The clamp to the balance is stored (acc.harvestedCut), so a dip lowers it for good (coordinator, #318).
-        harvested: (balances, block) => {
-          const r = clampHarvested(harvestedOf(acc.ops, this.cfg.registry, Number(block)), balances, acc.harvestedCut)
-          if (JSON.stringify(r.cut) !== JSON.stringify(acc.harvestedCut ?? {})) {
-            acc.harvestedCut = r.cut
-            this.store.save()
-          }
-          return r.harvested
-        },
+        harvested: (balances, block) => this.harvestedForReview(acc, balances, block),
         // otto/mamoru#413 (spec 012 savings-layer.md): the savings books from the stored ops at every review, within what
         // the Safe holds; a balance below them is stored as a cut (acc.savingsCuts), so it is never re-tagged later.
         savings: (balances, vaults, block) => this.savingsForReview(acc, balances, vaults, block),

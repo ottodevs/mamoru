@@ -87,6 +87,12 @@ export type Observation = {
    */
   harvested?: Partial<Record<RegistryName, { amount: bigint; since: number }>>
   /**
+   * otto/mamoru#626 (spec 012 HRV-R1, SAV-R1): a harvest or its sale landed and what it brought is not read yet, so
+   * `harvested` and `savings.pending` may be short: unknown, never nothing. No entry, idle sale, vault deposit of the
+   * buckets, bridge or buy of the held token goes. Absent: all of it is known, and the observation hashes as before.
+   */
+  harvestUnread?: true
+  /**
    * otto/mamoru#413 (spec 012 SAV-R1, R3): the account's savings books. `pending`: harvested USDC (raw) in the Safe not
    * yet deposited as savings; `shares`: the vault shares tagged savings, per vault. Both are already in `balances` and
    * `vaults`: allocation, the drain band and every entry see the account without them (`bucketObs`); only the savings

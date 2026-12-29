@@ -7,7 +7,8 @@ free bucket money. Related: #433 (fee on vault growth), #380 (Portfolio shows sa
 
 - **SAV-R1. Harvested USDC is savings.** The USDC side of a harvest's collected fees, plus the USDC a harvest sale
   (HRV-R1) returned, is `pending` savings. Pending savings are not free money: no entry, swap, bridge or HRV-R3 sweep
-  spends them. They wait in the Safe until a **savings deposit** puts them into the Stable bucket's vault.
+  spends them. They wait in the Safe until a **savings deposit** puts them into the Stable bucket's vault. While a
+  harvest or its sale is not read, no free USDC is spent either (HRV-R1, #626).
 - **SAV-R2. Savings deposit.** A `vault_deposit` with `savings: true` of `min(pending, maxDeposit, vaultRoom)`, only
   when that is at least the vault floor (`max(vaultMinDeposit, entry floor)`, the same as allocate's), the V4 room
   reserve holds after it (HRV-R7, `reinvestFits`) and the V4 vault ratio leaves room. Less waits and adds up with the

@@ -65,6 +65,14 @@ export function harvestedOf(ops: readonly StoredOp[], registry: Registry, atBloc
   return Object.fromEntries(out) as Harvested
 }
 
+/**
+ * otto/mamoru#626: the confirmed harvests, and sales of one that feed the savings book, whose receipt nobody read: what they
+ * brought is on the Safe and in no book. `atBlock` as in `harvestedOf`; one with no block recorded counts.
+ */
+export function unreadHarvests(ops: readonly StoredOp[], atBlock: number): StoredOp[] {
+  return ops.filter((o) => o.opId.startsWith('eng-') && o.state === 'confirmed' && (o.step === 'harvest' || o.savingsIn === true) && !o.facts && !(o.block !== undefined && o.block > atBlock))
+}
+
 export type HarvestedCut = Record<string, { since: number; cut: string }>
 
 /**

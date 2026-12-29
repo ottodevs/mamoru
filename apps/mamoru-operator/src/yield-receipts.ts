@@ -151,6 +151,13 @@ function swapFromLogs(logs: Log[], safe: Address, q: SwapQuote, registry: Regist
  */
 const paidBySafe = (paymaster: Address | undefined) => !paymaster || /^0x0{40}$/i.test(paymaster)
 
+/** Whether these logs hold this userOp of the Safe: `factsFromLogs` reads a transaction without it as an op that did nothing. */
+export function hasOp(logs: Log[], safe: Address, userOpHash: Hex, registry: Registry): boolean {
+  const entryPoint = address('EntryPointV07', registry)
+  return parseEventLogs({ abi: entryPointV07Abi, eventName: 'UserOperationEvent', logs: logs.filter((l) => isAddressEqual(l.address, entryPoint)) })
+    .some((e) => e.args.userOpHash.toLowerCase() === userOpHash.toLowerCase() && isAddressEqual(e.args.sender, safe))
+}
+
 export function factsFromLogs(logs: Log[], safe: Address, blockTime: bigint, userOpHash?: Hex, registry: Registry = baseRegistry, quote?: SwapQuote): OpFacts {
   // otto/mamoru#358: the chain's own contracts; Monad's position manager is another address than Base's.
   const entryPoint = address('EntryPointV07', registry)

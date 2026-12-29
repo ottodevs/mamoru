@@ -339,7 +339,8 @@ export function decide(observed: Observation, given: PolicyVersion): Decision {
     if (reduce?.proposal?.kind === 'vault_redeem' && policy.allocation === 'target-weights' && redeemReturns(reduce.proposal)) reduce = { code: null, proposal: null }
     // otto/mamoru#210: a vault that cannot pay out its excess yet says so on its bucket.
     if (reduce?.code === 'DECIDE_WAIT_VAULT_LIQUIDITY') buckets.push({ bucket: 'stables', code: reduce.code })
-    const idleAt = (kept?: ReadonlySet<string>) => (exit || reranges.length || harvests.length || sold || swept || reduce?.proposal ? null : idleConvertOf(held, policy, policyPools, kept))
+    // otto/mamoru#626: with a harvest not read yet, its token and its USDC may be any of what the Safe holds: neither is sold nor placed.
+    const idleAt = (kept?: ReadonlySet<string>) => (obs.harvestUnread || exit || reranges.length || harvests.length || sold || swept || reduce?.proposal ? null : idleConvertOf(held, policy, policyPools, kept))
     // otto/mamoru#552: under an exposure setting (or the `vault` strategy, #617) the token of a cut bucket is sold in slices the pool takes at the depth
     // sizing's impact, as the chain exit sells: a whole bucket never goes in one swap. A pool that cannot take its slice
     // now says so on its bucket and is stepped over, so the other bucket's token is not left waiting behind it.
@@ -379,7 +380,7 @@ export function decide(observed: Observation, given: PolicyVersion): Decision {
       // otto/mamoru#618: the held token goes once the pools have given everything back, and before a vault deposit.
       const first = exit ?? reranges[0] ?? harvests[0] ?? sold ?? swept ?? reduce?.proposal ?? idle ?? null
       if (given.hold && !first) hold = holdStepOf(seen, policy, new Set([...frozenPools, ...still]), paused)
-      proposal = first ?? hold?.proposal ?? entries[0] ?? null
+      proposal = first ?? hold?.proposal ?? (obs.harvestUnread ? null : entries[0]) ?? null
       reason = proposal === sold && sold ? 'DECIDE_HARVEST' : proposal ? PROPOSAL_CODE[proposal.kind] : holdReason()
     }
   }
@@ -445,6 +446,7 @@ export function decide(observed: Observation, given: PolicyVersion): Decision {
     if (managedOutOfRange > 0) return rangeHold ?? 'OBS_POSITION_OUT_OF_RANGE'
     // Spec 004: the app and /ops show that money waits because of a fall, not that nothing is to do.
     if (frozen.size > 0) return 'DECIDE_ENTRY_PAUSED_FALL'
+    if (obs.harvestUnread) return 'DECIDE_WAIT_HARVEST_READ'
     if (managedInRange > 0) {
       // otto/mamoru#402: idle money above the minimum entry that waits names its bucket's wait; the largest amount wins, then the bucket id.
       const idle = waiting.filter((w) => BUCKET_WAIT_CODES.has(w.code)).sort((a, b) => (a.amount === b.amount ? (a.bucket < b.bucket ? -1 : 1) : a.amount > b.amount ? -1 : 1))[0]
