@@ -17,6 +17,7 @@ import { address, baseRegistry } from '@mamoru/registry'
 import type { ApiClient } from '../api/client.ts'
 import { walletProof, type Challenge } from './backup-owner.ts'
 import type { GuardianToSign } from './guardian.ts'
+import { sendApproval } from './owner-flow.ts'
 import { askedFor, signOwnerTx } from './passkey-sign.ts'
 import { base64url, createOwnerPasskey, labelPasskey } from './passkey.ts'
 import { secondPasskey, secondPasskeyProof, type SecondPasskey } from './second-passkey.ts'
@@ -349,5 +350,5 @@ export async function prepareCancel(api: Pick<ApiClient, 'guardianCancelPrepare'
 export async function approveCancel(api: Pick<ApiClient, 'guardianCancel'>, accountKey: string, safe: Address, { module, prepared }: ReadyCancel, credentialId: string | undefined, now = Date.now()) {
   checkCancelPrepared(prepared, safe, module)
   const sig = await signWithAccountPasskey(prepared, credentialId, now)
-  return api.guardianCancel(accountKey, sig)
+  return sendApproval(() => api.guardianCancel(accountKey, sig))
 }

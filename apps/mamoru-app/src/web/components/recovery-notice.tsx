@@ -142,11 +142,15 @@ export function RecoveryNotice({ requests, off, accountKey, cancelOn, onCancelle
     mod &&
     cancelOn &&
     void run(request, recoveryNoticeCopy.waitingPasskey, async () => {
-      await mod.approveCancel(api, accountKey, cancelOn, prepared, credential)
-      // Also when the band is gone or shows another request by now: this one was cancelled, and Home says it by its own name.
-      onCancelled(request)
-      void qc.invalidateQueries({ queryKey: queryKeys.recoveryRequests(accountKey) })
-      void qc.invalidateQueries({ queryKey: queryKeys.guardianStatus(accountKey) })
+      try {
+        await mod.approveCancel(api, accountKey, cancelOn, prepared, credential)
+        // Also when the band is gone or shows another request by now: this one was cancelled, and Home says it by its own name.
+        onCancelled(request)
+      } finally {
+        // Refused too: the request may be over by now, or another one may wait.
+        void qc.invalidateQueries({ queryKey: queryKeys.recoveryRequests(accountKey) })
+        void qc.invalidateQueries({ queryKey: queryKeys.guardianStatus(accountKey) })
+      }
       return { kind: 'idle' }
     })
 

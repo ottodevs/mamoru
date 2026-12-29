@@ -9,6 +9,7 @@ import { guardianChangeProblem, preparedGuardianChange, preparedWaitMismatch, re
 import { unknownGuardians } from '@mamoru/account/security'
 import { registryFor } from '@mamoru/registry'
 import { recoveryFileProof, type Challenge } from './backup-owner.ts'
+import { sendApproval, toldNotSent } from './owner-flow.ts'
 import { askedFor, passkeyHint, signOwnerTx } from './passkey-sign.ts'
 import { parseKeystore, type Progress } from './recovery-file.ts'
 
@@ -155,7 +156,8 @@ export async function prepareTeamGuardian(accountKey: string, safe: Address, sho
 type Approvable = Pick<ReadyGuardian, 'guardian' | 'prepared'> & Partial<Pick<ReadyGuardian, 'asked'>>
 
 export async function approveGuardianSetup(accountKey: string, safe: Address, ready: Approvable, credentialId: string | undefined) {
-  return sendGuardianSetup(accountKey, await signGuardianSetup(safe, ready, credentialId))
+  const signature = await signGuardianSetup(safe, ready, credentialId)
+  return sendApproval(() => sendGuardianSetup(accountKey, signature))
 }
 
 /**
@@ -179,10 +181,10 @@ async function guardianIsOn(accountKey: string, module: Address, guardian: Addre
  */
 export async function sendAndConfirm(accountKey: string, ready: Pick<ReadyGuardian, 'guardian' | 'module'>, signature: OwnerSignature, waitMs = 3_000): Promise<void> {
   try {
-    await sendGuardianSetup(accountKey, signature)
+    await sendApproval(() => sendGuardianSetup(accountKey, signature), waitMs)
   } catch (e) {
     const status = (e as { status?: unknown } | null)?.status
-    const refused = typeof status === 'number' && status < 500
+    const refused = toldNotSent(e) || (typeof status === 'number' && status < 500)
     for (let i = 0; i < (refused ? 1 : 5); i++) {
       if (i) await new Promise((r) => setTimeout(r, waitMs))
       if (await guardianIsOn(accountKey, ready.module, ready.guardian)) return

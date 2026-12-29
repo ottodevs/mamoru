@@ -77,7 +77,7 @@ describe('the attempt this device keeps', () => {
   test('forgetting one leaves another that was started since', () => {
     const store = new Map<string, string>()
     const before = globalThis.localStorage
-    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v), removeItem: (k: string) => void store.delete(k) } })
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, writable: true, value: { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v), removeItem: (k: string) => void store.delete(k) } })
     try {
       saveAttempt({ account: SAFE, attempt: 'two' })
       forgetAttempt({ account: SAFE, attempt: 'one' })
@@ -85,7 +85,7 @@ describe('the attempt this device keeps', () => {
       forgetAttempt({ account: SAFE, attempt: 'two' })
       expect(savedAttempt()).toBeNull()
     } finally {
-      Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: before })
+      Object.defineProperty(globalThis, 'localStorage', { configurable: true, writable: true, value: before })
     }
   })
 })

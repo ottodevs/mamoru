@@ -236,4 +236,30 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind, 
 }
 
 /** The operator holds no such approval any more (it ran out, or the operator started again): nothing was sent, and the same file takes a new one. */
-export const approvalGone = (e: unknown): boolean => ['PREPARE_EXPIRED', 'PREPARE_NOT_FOUND'].includes(String((e as { code?: unknown } | null)?.code))
+export const approvalGone = (e: unknown): boolean => ['PREPARE_EXPIRED', 'PREPARE_NOT_FOUND'].includes(codeOf(e))
+const codeOf = (e: unknown): string => String((e as { code?: unknown } | null)?.code)
+
+/**
+ * otto/mamoru#615: what the operator refuses on what a node just told it, before it uses the approval. The node may be behind, so
+ * the very same approval can pass a moment later.
+ */
+const MAY_BE_BEHIND = ['GUARDIAN_STALE', 'RECOVERY_PENDING', 'NO_RECOVERY_PENDING', 'GUARDIAN_READ_UNAVAILABLE']
+/** Refused with nothing added: the operator says so itself, also with a status that would leave it open. */
+export const toldNotSent = (e: unknown): boolean => [...MAY_BE_BEHIND, 'GUARDIAN_SEND_FAILED'].includes(codeOf(e))
+
+/**
+ * Sends an approval of the recovery (set-up, removal, cancel), and once more after `waitMs` when the refusal may be a node behind:
+ * no second passkey prompt for it. The operator uses an approval once, so the second send never makes a second transaction. When it
+ * had been used up after all, what the first answer said stands.
+ */
+export async function sendApproval<T>(send: () => Promise<T>, waitMs = 3_000): Promise<T> {
+  try {
+    return await send()
+  } catch (first) {
+    if (!MAY_BE_BEHIND.includes(codeOf(first))) throw first
+    await new Promise((r) => setTimeout(r, waitMs))
+    return send().catch((e: unknown) => {
+      throw approvalGone(e) ? first : e
+    })
+  }
+}

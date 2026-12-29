@@ -731,7 +731,11 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
         await mod.approveCancel(api, accountKey, address, prepared, credential)
         return finished(securityCopy.cancelled)
       },
-      errorText,
+      (e) => {
+        // It may be over by now, or another one may wait: the screen is read again.
+        onChanged()
+        return errorText(e)
+      },
       () => approveTheCancel(prepared, of),
       { kind: 'cancel-ready', prepared },
     )

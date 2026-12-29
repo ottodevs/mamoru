@@ -212,12 +212,13 @@ describe('otto/mamoru#615: a set-up whose answer is lost is told as what the acc
   const on = (over: object = {}) => ({ state: 'deployed', moduleEnabled: true, module: RECOVERY_MODULE.toLowerCase(), guardians: [guardian.toLowerCase()], ...over })
 
   /** Runs one send: `send` is its answer, `reads` the account's in order (the last one repeats). Returns the error, and how many reads. */
-  async function run(send: () => Response, reads: (() => Response)[]) {
+  async function run(send: (n: number) => Response, reads: (() => Response)[]) {
     const { sendAndConfirm } = await import('../../src/web/lib/guardian.ts')
     const real = globalThis.fetch
     let n = 0
+    let sends = 0
     try {
-      globalThis.fetch = (async (_: string, init?: RequestInit) => (init?.method === 'POST' ? send() : reads[Math.min(n++, reads.length - 1)]!())) as unknown as typeof fetch
+      globalThis.fetch = (async (_: string, init?: RequestInit) => (init?.method === 'POST' ? send(++sends) : reads[Math.min(n++, reads.length - 1)]!())) as unknown as typeof fetch
       const error = await sendAndConfirm('k', ready, signature, 1).then(
         () => null,
         (e: Error) => e.message,
@@ -252,5 +253,51 @@ describe('otto/mamoru#615: a set-up whose answer is lost is told as what the acc
     const refusal = () => json({ error: 'that approval expired, tap again', code: 'PREPARE_EXPIRED' }, 410)
     expect(await run(refusal, [() => json(on({ guardians: [] }))])).toEqual({ error: 'that approval expired, tap again', reads: 1 })
     expect(await run(refusal, [() => json(on())])).toEqual({ error: null, reads: 1 })
+  })
+
+  const off = () => json(on({ guardians: [] }))
+  const held = (code: string, status = 409) => () => json({ error: `${code}, approve again`, code }, status)
+  /** Answers each send in turn, and says how many there were. */
+  const inTurn = (...answers: (() => Response)[]) => {
+    const sent = { n: 0, send: (n: number) => ((sent.n = n), answers[n - 1]!()) }
+    return sent
+  }
+  test('refused because a node may be behind: the same approval goes once more, and never a third time', async () => {
+    for (const [code, status] of [['GUARDIAN_STALE', 409], ['RECOVERY_PENDING', 409], ['GUARDIAN_READ_UNAVAILABLE', 503]] as const) {
+      const passes = inTurn(held(code, status), () => json({ state: 'done', status: {} }))
+      expect([code, await run(passes.send, [lost]), passes.n]).toEqual([code, { error: null, reads: 0 }, 2])
+      // Refused again: told in the operator's words after one look, also with a 503.
+      const stays = inTurn(held(code, status), held(code, status))
+      expect([code, await run(stays.send, [off]), stays.n]).toEqual([code, { error: `${code}, approve again`, reads: 1 }, 2])
+    }
+  })
+  test('the second send finds it used up: what the first one said stands', async () => {
+    const s = inTurn(held('GUARDIAN_STALE'), () => json({ error: 'not held', code: 'PREPARE_NOT_FOUND' }, 404))
+    expect([await run(s.send, [off]), s.n]).toEqual([{ error: 'GUARDIAN_STALE, approve again', reads: 1 }, 2])
+  })
+  test('the second send has no answer: not known, and the account is read', async () => {
+    const s = inTurn(held('GUARDIAN_STALE'), lost)
+    expect([await run(s.send, [off, () => json(on())]), s.n]).toEqual([{ error: null, reads: 2 }, 2])
+  })
+  test('any other refusal is not sent again', async () => {
+    for (const [code, status] of [['BAD_SIGNATURE', 400], ['GUARDIAN_NOT_OFFERED', 409], ['GUARDIAN_SEND_FAILED', 502], ['PREPARE_NOT_FOUND', 404]] as const) {
+      const s = inTurn(held(code, status))
+      expect([code, await run(s.send, [off]), s.n]).toEqual([code, { error: `${code}, approve again`, reads: 1 }, 1])
+    }
+    const unknown = inTurn(held('GUARDIAN_UNKNOWN', 503))
+    expect([await run(unknown.send, [off]), unknown.n]).toEqual([{ error: 'We could not confirm it was added. Close this and open Security again in a minute.', reads: 5 }, 1])
+  })
+})
+
+describe('otto/mamoru#615: a cancel refused by a node that is behind', () => {
+  test('goes once more with the same approval; still no recovery there, it says so', async () => {
+    const { sendApproval } = await import('../../src/web/lib/owner-flow.ts')
+    const { ApiRequestError } = await import('../../src/web/api/client.ts')
+    const none = () => Promise.reject(new ApiRequestError(409, { error: 'that recovery is not waiting any more', code: 'NO_RECOVERY_PENDING' }))
+    let n = 0
+    expect(await sendApproval(() => (n++ ? Promise.resolve('done') : none()), 1)).toBe('done')
+    n = 0
+    await expect(sendApproval(() => (n++, none()), 1)).rejects.toThrow('not waiting any more')
+    expect(n).toBe(2)
   })
 })

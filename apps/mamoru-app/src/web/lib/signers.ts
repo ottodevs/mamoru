@@ -10,6 +10,7 @@ import { baseRegistry } from '@mamoru/registry'
 import type { ApiClient } from '../api/client.ts'
 import { checkRemovePrepared, NOT_CONFIRMED, signWithAccountPasskey, type BackupDone, type BackupToSign } from './account-security.ts'
 import type { GuardianToSign } from './guardian.ts'
+import { sendApproval } from './owner-flow.ts'
 
 const BASE = 8453
 
@@ -51,5 +52,6 @@ export async function approveRemoval(api: Pick<ApiClient, 'signerRemove' | 'guar
     return api.signerRemove(accountKey, await signWithAccountPasskey(ready.prepared, credentialId, now))
   }
   checkGuardianRemovePrepared(ready.prepared, safe, ready.guardian, ready.guardians)
-  return api.guardianRemove(accountKey, await signWithAccountPasskey(ready.prepared, credentialId, now))
+  const sig = await signWithAccountPasskey(ready.prepared, credentialId, now)
+  return sendApproval(() => api.guardianRemove(accountKey, sig))
 }
