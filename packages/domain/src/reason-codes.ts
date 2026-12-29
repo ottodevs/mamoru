@@ -12,6 +12,8 @@ export const REASON_CODES = [
   'OBS_OWNER_ACTION',
   'OBS_POSITION_OUT_OF_RANGE',
   'OBS_FEES_ABOVE_COST',
+  // otto/mamoru#626: what a harvest (or its sale) brought is not read yet; on the decision whatever it does.
+  'OBS_HARVEST_UNREAD',
   // Cuenta y fondos
   'ACCT_COUNTERFACTUAL',
   'ACCT_GAS_RESERVE_LOW',

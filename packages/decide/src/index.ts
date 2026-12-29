@@ -123,6 +123,7 @@ export function decide(observed: Observation, given: PolicyVersion): Decision {
   const unsafeDeposit = obs.deposits.some((d) => !d.safe)
   if (obs.deposits.some((d) => d.safe)) observationCodes.push('OBS_DEPOSIT_DETECTED')
   if (unsafeDeposit) observationCodes.push('OBS_DEPOSIT_UNSAFE')
+  if (obs.harvestUnread) observationCodes.push('OBS_HARVEST_UNREAD')
 
   const trail: GateStep[] = [{ gate: 'observation', verdict: 'GO', reason: 'OBS_OK' }]
   const shadow: ShadowNote[] = []
@@ -339,8 +340,12 @@ export function decide(observed: Observation, given: PolicyVersion): Decision {
     if (reduce?.proposal?.kind === 'vault_redeem' && policy.allocation === 'target-weights' && redeemReturns(reduce.proposal)) reduce = { code: null, proposal: null }
     // otto/mamoru#210: a vault that cannot pay out its excess yet says so on its bucket.
     if (reduce?.code === 'DECIDE_WAIT_VAULT_LIQUIDITY') buckets.push({ bucket: 'stables', code: reduce.code })
-    // otto/mamoru#626: with a harvest not read yet, its token and its USDC may be any of what the Safe holds: neither is sold nor placed.
-    const idleAt = (kept?: ReadonlySet<string>) => (obs.harvestUnread || exit || reranges.length || harvests.length || sold || swept || reduce?.proposal ? null : idleConvertOf(held, policy, policyPools, kept))
+    // otto/mamoru#626: with a harvest not read yet its token may be any of what the Safe holds, so an idle token waits, and
+    // so does every entry. Never the token of a bucket that is being cut or left, whichever step sells it: less risk does
+    // not wait for a receipt.
+    const uncut = new Set(obs.harvestUnread ? policy.buckets.filter((b) => b.preference > 0 && b.preference >= (given.buckets.find((g) => g.id === b.id)?.preference ?? 0)).flatMap((b) => b.pools) : [])
+    const idleAt = (kept?: ReadonlySet<string>) => (exit || reranges.length || harvests.length || sold || swept || reduce?.proposal ? null : idleConvertOf(held, policy, policyPools, uncut.size ? new Set([...uncut, ...(kept ?? [])]) : kept))
+    const lessRisk = (p: Proposal | undefined) => p?.kind === 'enter_swap' && p.tokenOut === policy.savingsAsset && !uncut.has(p.pool)
     // otto/mamoru#552: under an exposure setting (or the `vault` strategy, #617) the token of a cut bucket is sold in slices the pool takes at the depth
     // sizing's impact, as the chain exit sells: a whole bucket never goes in one swap. A pool that cannot take its slice
     // now says so on its bucket and is stepped over, so the other bucket's token is not left waiting behind it.
@@ -380,7 +385,7 @@ export function decide(observed: Observation, given: PolicyVersion): Decision {
       // otto/mamoru#618: the held token goes once the pools have given everything back, and before a vault deposit.
       const first = exit ?? reranges[0] ?? harvests[0] ?? sold ?? swept ?? reduce?.proposal ?? idle ?? null
       if (given.hold && !first) hold = holdStepOf(seen, policy, new Set([...frozenPools, ...still]), paused)
-      proposal = first ?? hold?.proposal ?? (obs.harvestUnread ? null : entries[0]) ?? null
+      proposal = first ?? hold?.proposal ?? (obs.harvestUnread && !lessRisk(entries[0]) ? null : entries[0]) ?? null
       reason = proposal === sold && sold ? 'DECIDE_HARVEST' : proposal ? PROPOSAL_CODE[proposal.kind] : holdReason()
     }
   }

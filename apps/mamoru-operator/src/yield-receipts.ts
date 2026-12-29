@@ -151,11 +151,28 @@ function swapFromLogs(logs: Log[], safe: Address, q: SwapQuote, registry: Regist
  */
 const paidBySafe = (paymaster: Address | undefined) => !paymaster || /^0x0{40}$/i.test(paymaster)
 
-/** Whether these logs hold this userOp of the Safe: `factsFromLogs` reads a transaction without it as an op that did nothing. */
-export function hasOp(logs: Log[], safe: Address, userOpHash: Hex, registry: Registry): boolean {
+/** A receipt as its readers take it. */
+export type OpReceipt = { transactionHash: Hex; logs: Log[]; blockNumber: bigint }
+
+/**
+ * otto/mamoru#626: why `r` says nothing of `op`, the one rule of the ledger and of the reviews; undefined when it counts:
+ * the row's own transaction, no later than `through`, and in it the op's own event by this Safe. `factsFromLogs` reads a
+ * transaction without that event as an op that brought nothing. An engine op stored before its hash was kept needs any event
+ * of the Safe; an owner op has no userOp, and its transaction is all there is.
+ */
+export function receiptRefusal(op: Pick<StoredOp, 'opId' | 'txHash' | 'userOpHash'>, r: OpReceipt, safe: Address, through: bigint, registry: Registry): 'later' | 'other transaction' | 'no event' | undefined {
+  if (r.transactionHash.toLowerCase() !== op.txHash?.toLowerCase()) return 'other transaction'
+  if (r.blockNumber > through) return 'later'
+  if (!op.opId.startsWith('eng-')) return undefined
   const entryPoint = address('EntryPointV07', registry)
-  return parseEventLogs({ abi: entryPointV07Abi, eventName: 'UserOperationEvent', logs: logs.filter((l) => isAddressEqual(l.address, entryPoint)) })
-    .some((e) => e.args.userOpHash.toLowerCase() === userOpHash.toLowerCase() && isAddressEqual(e.args.sender, safe))
+  const own = parseEventLogs({ abi: entryPointV07Abi, eventName: 'UserOperationEvent', logs: r.logs.filter((l) => isAddressEqual(l.address, entryPoint)) })
+    .some((e) => isAddressEqual(e.args.sender, safe) && (!op.userOpHash || e.args.userOpHash.toLowerCase() === op.userOpHash.toLowerCase()))
+  return own ? undefined : 'no event'
+}
+
+/** The facts of a receipt that counts for `op` (receiptRefusal), with the transaction and the block they are of. */
+export function factsOfReceipt(op: StoredOp, r: OpReceipt, safe: Address, blockTime: bigint, registry: Registry): OpFacts {
+  return { txHash: op.txHash!, ...factsFromLogs(r.logs, safe, blockTime, op.opId.startsWith('eng-') ? op.userOpHash : undefined, registry, swapQuoteOf(op)), block: r.blockNumber.toString() }
 }
 
 export function factsFromLogs(logs: Log[], safe: Address, blockTime: bigint, userOpHash?: Hex, registry: Registry = baseRegistry, quote?: SwapQuote): OpFacts {
@@ -584,7 +601,7 @@ export type ReceiptSource = {
   principalScan?(accountKey: string): PrincipalScan | null
 }
 
-export type ReceiptReader = (txHash: Hex) => Promise<{ logs: Log[]; blockNumber: bigint } | null>
+export type ReceiptReader = (txHash: Hex) => Promise<OpReceipt | null>
 export type BlockTimeReader = (block: bigint) => Promise<bigint>
 /** The chain's `safe` block number: a receipt at or below it is final. */
 export type SafeBlockReader = () => Promise<bigint>
@@ -671,21 +688,25 @@ export async function withReceipts(snapshot: Snapshot, source: ReceiptSource, re
     try {
       const txHash = op.txHash as Hex
       const r = await readReceipt(txHash)
-      if (!r) {
+      const no = r ? receiptRefusal(op, r, a.safe, safe!, registry) : 'not found'
+      if (no === 'later') continue
+      // otto/mamoru#626: a receipt that is not this op's is a miss like one not found, never an op that brought nothing.
+      if (!r || no) {
         const same = op.factsMisses?.txHash?.toLowerCase() === txHash.toLowerCase()
         op.factsMisses = { txHash, count: (same ? op.factsMisses!.count : 0) + 1, first: same ? op.factsMisses!.first : Date.now() }
         changed = true
         continue
       }
-      if (r.blockNumber > safe!) continue
       const t = times.get(r.blockNumber) ?? (await blockTime(r.blockNumber))
       times.set(r.blockNumber, t)
-      const read: OpFacts = { txHash, ...factsFromLogs(r.logs, a.safe, t, op.opId.startsWith('eng-') ? op.userOpHash : undefined, registry, swapQuoteOf(op)), block: r.blockNumber.toString() }
+      const read = factsOfReceipt(op, r, a.safe, t, registry)
       // A layout upgrade keeps the old fee scope too: it was decided when the facts were first taken (#371).
       const upgrade = op.facts?.txHash?.toLowerCase() === txHash.toLowerCase()
       const feeable = upgrade ? op.facts!.feeable === true : !!(op.feeScoped && source.feeScope?.(a.accountKey))
       op.facts = { ...keepPrices(read, op.facts), ...(feeable ? { feeable: true as const } : {}) }
       delete op.factsMisses
+      // otto/mamoru#626: a confirmed row with no block gets the one of its receipt; the books cannot order it without.
+      if (op.state === 'confirmed') op.block ??= Number(r.blockNumber)
       tried.delete(key)
       changed = true
     } catch (e) {

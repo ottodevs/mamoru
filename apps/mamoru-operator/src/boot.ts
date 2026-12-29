@@ -1174,7 +1174,7 @@ export async function bootOperator(o: BootOptions) {
           if (e instanceof TransactionReceiptNotFoundError) return null
           throw e
         })
-        return r ? { logs: r.logs, blockNumber: r.blockNumber } : null
+        return r ? { transactionHash: r.transactionHash, logs: r.logs, blockNumber: r.blockNumber } : null
       },
       blockTime: async (blockNumber: bigint) => (await snapshotClient.getBlock({ blockNumber })).timestamp,
       safeBlock: async () => (await snapshotClient.getBlock({ blockTag: 'safe' })).number,
@@ -1215,7 +1215,7 @@ export async function bootOperator(o: BootOptions) {
           if (e instanceof TransactionReceiptNotFoundError) return null
           throw e
         })
-        return r ? { logs: r.logs, blockNumber: r.blockNumber } : null
+        return r ? { transactionHash: r.transactionHash, logs: r.logs, blockNumber: r.blockNumber } : null
       },
       blockTime: async (blockNumber: bigint) => (await snapshotClient.getBlock({ blockNumber })).timestamp,
       safeBlock: async () => (await snapshotClient.getBlock({ blockTag: 'safe' })).number,

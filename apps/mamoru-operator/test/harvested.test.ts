@@ -31,8 +31,8 @@ describe('harvestedOf (spec 012 HT5, HRV-R1/R2, HRV-S21, S25)', () => {
     expect(harvestedOf(ops, baseRegistry)).toEqual({ WETH: { amount: 13n, since: 1001 } })
   })
 
-  test('a confirmed harvest whose receipt is not read yet makes it unknown (null): nothing is sold', () => {
-    expect(harvestedOf([harvest(1, 10n), op(2, 'harvest')], baseRegistry)).toBeNull()
+  test('a confirmed harvest whose receipt is not read yet adds nothing: what is known is the least there is (otto/mamoru#626)', () => {
+    expect(harvestedOf([harvest(1, 10n), op(2, 'harvest')], baseRegistry)).toEqual({ WETH: { amount: 10n, since: 1001 } })
   })
 
   test('an unconfirmed op does not count; any confirmed owner op (a withdrawal) clears everything before it', () => {

@@ -405,28 +405,29 @@ describe('the engine with a fleet tick (otto/mamoru#534)', () => {
     expect(noted).toBe(1)
   })
 
-  test('otto/mamoru#626: what a harvest brought, known, none or not read: three things to the engine', async () => {
+  test('otto/mamoru#626: a harvest not read goes to the engine beside what is known, and is asked before the books made of it', async () => {
     const c = chain()
     const served = c.serve()
     stops.push(served.stop)
     const seen = await observe(c.client, input(0, { historyCursor: undefined, depositsCursor: undefined }))
-    const said = async (harvested: NonNullable<ConstructorParameters<typeof Engine>[0]['harvested']>) => {
-      const r = await engineOn(served.url, { decideOnly: true, fleetObserve: async () => ({ ...seen, balances: { ...seen.balances, WETH: 9n } }), harvested }).review()
+    const said = async (hooks: Partial<ConstructorParameters<typeof Engine>[0]>) => {
+      const r = await engineOn(served.url, { decideOnly: true, fleetObserve: async () => ({ ...seen, balances: { ...seen.balances, WETH: 9n } }), ...hooks }).review()
       if (r.kind !== 'decided') throw new Error(r.kind)
       const o = r.observation
       return { ...('harvested' in o ? { harvested: o.harvested } : {}), ...('harvestUnread' in o ? { harvestUnread: o.harvestUnread } : {}) }
     }
-    expect(await said(() => ({}))).toEqual({})
-    expect(await said(async () => ({ WETH: { amount: 20n, since: 5 } }))).toEqual({ harvested: { WETH: { amount: 9n, since: 5 } } })
-    expect(await said(() => null)).toEqual({ harvestUnread: true })
-    expect(await said(async () => null)).toEqual({ harvestUnread: true })
-    // The savings book is made of the receipts `harvested` reads: asked before it ends, it would be short and say nothing.
+    const harvested = () => ({ WETH: { amount: 20n, since: 5 } })
+    const known = { harvested: { WETH: { amount: 9n, since: 5 } } }
+    expect(await said({ harvested })).toEqual(known)
+    expect(await said({ harvested, harvestUnread: async () => false })).toEqual(known)
+    expect(await said({ harvested, harvestUnread: async () => true })).toEqual({ ...known, harvestUnread: true })
+    expect(await said({ harvested: () => null, harvestUnread: async () => false })).toEqual({})
     const order: string[] = []
-    await engineOn(served.url, {
-      decideOnly: true, fleetObserve: async () => seen,
-      harvested: async () => { await Bun.sleep(5); order.push('harvested'); return {} },
+    await said({
+      harvestUnread: async (block) => { await Bun.sleep(5); order.push(`read ${block === seen.block.number}`); return false },
+      harvested: () => (order.push('harvested'), {}),
       savings: () => void order.push('savings'),
-    }).review()
-    expect(order).toEqual(['harvested', 'savings'])
+    })
+    expect(order).toEqual(['read true', 'harvested', 'savings'])
   })
 })

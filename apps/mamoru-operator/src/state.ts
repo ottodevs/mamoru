@@ -120,6 +120,8 @@ export type StoredOp = OpView & {
   pastAt?: number
   /** spec 012 (#305 review): how many times its receipt was not found, and since when (ms); cleared once read (yield-receipts.ts gaveUp). */
   factsMisses?: { txHash: string; count: number; first: number }
+  /** otto/mamoru#626: since when (ms) the reviews place nothing for what this harvest brought is not known; `told` once alerted (harvest-reads.ts). */
+  harvestUnread?: { since: number; told?: true }
   /**
    * otto/mamoru#163: an owner activation or renewal, every signed copy of its execTransaction (relayer tx hash and
    * nonce), kept before it left; `reverted` once its receipt says so. A revert leaves the Safe nonce unspent and the

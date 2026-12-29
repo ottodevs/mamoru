@@ -87,9 +87,10 @@ export type Observation = {
    */
   harvested?: Partial<Record<RegistryName, { amount: bigint; since: number }>>
   /**
-   * otto/mamoru#626 (spec 012 HRV-R1, SAV-R1): a harvest or its sale landed and what it brought is not read yet, so
-   * `harvested` and `savings.pending` may be short: unknown, never nothing. No entry, idle sale, vault deposit of the
-   * buckets, bridge or buy of the held token goes. Absent: all of it is known, and the observation hashes as before.
+   * otto/mamoru#626 (spec 012 HRV-R1, SAV-R1): a harvest or its sale landed and what it brought is not known yet, so
+   * `harvested` and `savings.pending` are the least there is: unknown, never nothing. No entry, vault deposit of the
+   * buckets, bridge or buy of the held token goes, and no idle sale but the one of a bucket being cut or left. Absent: all
+   * of it is known, and the observation hashes as before.
    */
   harvestUnread?: true
   /**

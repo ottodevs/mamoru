@@ -42,9 +42,11 @@ known is reported as not counted, never as 0 and never folded silently into a sm
   `min(harvested-unsold, Safe balance)` to USDC in a separate op (#140), with the policy's slippage and TWAP gate.
   Principal is never sold by this path; the existing idle-volatile rules for principal are unchanged. Entries do not
   mint harvested-unsold volatile: it is always sold (no mint-direct exception).
-  A harvest or its sale whose receipt is not read leaves the amount unknown, never 0: until it is read nothing on the
-  Safe is sold or placed (`Observation.harvestUnread`, `DECIDE_WAIT_HARVEST_READ`, #626). Re-ranges, harvests, reduces
-  and the deposit of savings already read go on. The operator reads the receipt itself for the review.
+  A harvest or its sale whose receipt is not read leaves the amount unknown, never 0 (`Observation.harvestUnread`, #626):
+  what is known is the least there is. Until it is read, no entry, deposit of the buckets, bridge or buy of a held token
+  goes, and an idle token of a bucket at its own weight is not sold. The rest goes on: exits, re-ranges, harvests,
+  reduces, a release, the exit of a chain, the sale and the deposit of what is known, and every sale that lowers the risk
+  (a bucket being cut or left, the held token under `vault`). The operator reads the receipt itself for the review.
 - **HRV-R2. A sale below its cost waits and accumulates.** While the harvested-unsold value is ≤ the sale's op cost x
   the harvest factor, the bucket says `DECIDE_WAIT_HARVEST_SALE`; later harvests add to it and it is sold as soon as it
   covers the cost. After 7 days the bar drops to 1 × op cost, so harvested fees are never stuck; below that they are

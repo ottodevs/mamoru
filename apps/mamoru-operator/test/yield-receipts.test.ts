@@ -241,7 +241,7 @@ describe('withReceipts', () => {
     const reads: Hex[] = []
     const readReceipt = async (h: Hex) => {
       reads.push(h)
-      return h === '0x02' ? null : { logs: [userOp(SAFE, 4n)], blockNumber: 9n }
+      return h === '0x02' ? null : { transactionHash: h, logs: [userOp(SAFE, 4n)], blockNumber: 9n }
     }
     const tried = new Map<string, number>()
     const out = await withReceipts(snapshot(), one(ops, () => void saves++), readReceipt, async () => T, SAFE_BLOCK, tried)
@@ -260,10 +260,12 @@ describe('withReceipts', () => {
   test('a receipt above the safe block is not frozen: read again once it is safe; a submitted op of a stopped engine counts', async () => {
     const pending = { ...op('eng-1', undefined, '0x01'), state: 'submitted' } as StoredOp
     let safe = 5n
-    const read = async () => ({ logs: [userOp(SAFE, 6n)], blockNumber: 9n })
+    const read = async (h: Hex) => ({ transactionHash: h, logs: [userOp(SAFE, 6n)], blockNumber: 9n })
     const tried = new Map<string, number>()
     await withReceipts(snapshot(), one([pending]), read, async () => T, async () => safe, tried)
     expect(pending.facts).toBeUndefined()
+    // It is there, only early: no miss of it is counted.
+    expect(pending.factsMisses).toBeUndefined()
     safe = 9n
     const out = await withReceipts(snapshot(), one([pending]), read, async () => T, async () => safe, tried)
     expect(pending.facts?.gasWei).toBe('6')
@@ -273,7 +275,7 @@ describe('withReceipts', () => {
   test('the safe block not readable: nothing is read or frozen this tick', async () => {
     const o = op('eng-1', undefined, '0x01')
     let reads = 0
-    await withReceipts(snapshot(), one([o]), async () => (reads++, { logs: [], blockNumber: 1n }), async () => T, async () => {
+    await withReceipts(snapshot(), one([o]), async (h) => (reads++, { transactionHash: h, logs: [], blockNumber: 1n }), async () => T, async () => {
       throw new Error('rpc down')
     })
     expect(reads).toBe(0)
@@ -288,7 +290,7 @@ describe('withReceipts', () => {
 
   test('an account the snapshot did not read (stopped) still gets its ops read and published', async () => {
     const ops = [op('eng-1', undefined, '0x01')]
-    const out = await withReceipts(snapshot(), one(ops), async () => ({ logs: [userOp(SAFE, 3n)], blockNumber: 1n }), async () => T, SAFE_BLOCK)
+    const out = await withReceipts(snapshot(), one(ops), async (h) => ({ transactionHash: h, logs: [userOp(SAFE, 3n)], blockNumber: 1n }), async () => T, SAFE_BLOCK)
     expect(out.safes).toEqual([])
     expect(out.receipts[0]!.days[0]!.gasWei).toBe('3')
   })
@@ -300,7 +302,7 @@ describe('withReceipts', () => {
     const tried = new Map<string, number>()
     const read = async (h: Hex) => {
       if (h !== '0xff') throw new Error('rpc down')
-      return { logs: [], blockNumber: 1n }
+      return { transactionHash: h as Hex, logs: [userOp(SAFE, 1n)], blockNumber: 1n }
     }
     let n = 0
     const counting = async (h: Hex) => (n++, read(h))
@@ -309,6 +311,30 @@ describe('withReceipts', () => {
     expect(fresh.facts).toBeUndefined()
     await withReceipts(snapshot(), one(ops), counting, async () => T, SAFE_BLOCK, tried)
     expect(fresh.facts).toBeDefined()
+  })
+
+  test('otto/mamoru#626: a receipt that is not of this op is a miss, never an op that brought nothing', async () => {
+    const uo = `0x${'0a'.repeat(32)}` as Hex
+    const other = `0x${'0b'.repeat(32)}` as Hex
+    const read = async (receipt: { transactionHash?: Hex; logs: Log[] }, row = { ...op('eng-1', undefined, '0x01'), userOpHash: uo } as StoredOp) => {
+      let saves = 0
+      await withReceipts(snapshot(), one([row], () => void saves++), async (h) => ({ transactionHash: h, blockNumber: 9n, ...receipt }), async () => T, SAFE_BLOCK)
+      return { facts: row.facts, misses: row.factsMisses?.count, saves }
+    }
+    const missed = { facts: undefined, misses: 1, saves: 1 }
+    expect(await read({ logs: [] })).toEqual(missed)
+    expect(await read({ logs: [userOp(SAFE, 3n, other)] })).toEqual(missed)
+    expect(await read({ logs: [userOp(OTHER, 3n, uo)] })).toEqual(missed)
+    expect(await read({ transactionHash: '0x02', logs: [userOp(SAFE, 3n, uo)] })).toEqual(missed)
+    expect(await read({ logs: [userOp(SAFE, 3n, uo)] })).toMatchObject({ facts: { txHash: '0x01', gasWei: '3', block: '9' }, misses: undefined })
+    // An owner's transaction has no userOp of its own.
+    expect((await read({ logs: [] }, op('own-1', undefined, '0x01'))).facts).toBeDefined()
+  })
+
+  test('otto/mamoru#626: a confirmed row with no block gets the one of its receipt; no other row does', async () => {
+    const rows = [{ block: undefined }, { block: 7 }, { block: undefined, state: 'submitted' }].map((x, i) => ({ ...op(`eng-${i}`, undefined, `0x0${i + 1}`), ...x }) as StoredOp)
+    await withReceipts(snapshot(), one(rows), async (h) => ({ transactionHash: h, logs: [userOp(SAFE, 1n)], blockNumber: 9n }), async () => T, SAFE_BLOCK)
+    expect(rows.map((o) => o.block)).toEqual([9, 7, undefined])
   })
 })
 
@@ -345,7 +371,7 @@ describe('feeable (otto/mamoru#371): facts taken while the account is in the yie
     const run = async (inScope: boolean | undefined, scoped = true) => {
       const o = mk(scoped)
       const source = { accounts: () => [{ accountKey: 'k', safe: SAFE, ops: [o] }], save: () => {}, ...(inScope === undefined ? {} : { feeScope: () => inScope }) }
-      await withReceipts({ pools: {} } as unknown as Snapshot, source, async () => ({ logs: [userOp(SAFE, 1n)], blockNumber: 1n }), async () => T, async () => 10n)
+      await withReceipts({ pools: {} } as unknown as Snapshot, source, async (h) => ({ transactionHash: h, logs: [userOp(SAFE, 1n)], blockNumber: 1n }), async () => T, async () => 10n)
       return o.facts
     }
     expect((await run(true))?.feeable).toBe(true)
@@ -610,7 +636,7 @@ describe('realized slippage (otto/mamoru#441)', () => {
     const out = await withReceipts(
       { chainId: 8453, block: 10n, readAt: '2026-10-22T08:00:00.000Z', pools: {}, safes: [], calls: 1 },
       { accounts: () => [{ accountKey: 'acct-1-full-key', safe: SAFE, ops: [older, swapRow] }], save: () => {} },
-      async () => ({ logs: [transfer('USDC', OTHER, SAFE, 996_000n), userOp(SAFE, 0n, h)], blockNumber: 9n }),
+      async (hash) => ({ transactionHash: hash, logs: [transfer('USDC', OTHER, SAFE, 996_000n), userOp(SAFE, 0n, h)], blockNumber: 9n }),
       async () => T,
       async () => 100n,
     )
