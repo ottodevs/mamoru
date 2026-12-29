@@ -343,7 +343,7 @@ describe('S-13: two ways back in (ST-17)', () => {
   test('a recovery that waits, a Safe held by others and a guardian that is not independent refuse it', async () => {
     const c = await asked()
     const request = { newOwners: [WALLET], newThreshold: '1', approvals: '1', executeAfter: '1' }
-    for (const [b, code] of [[{ request }, 'RECOVERY_PENDING'], [{ heldByOthers: true }, 'SIGNER_NOT_OWNER'], [{ moduleProblem: { code: 'UNKNOWN_MODULE', modules: [] } }, 'UNKNOWN_MODULE'], [{ guardiansIndependent: false }, 'STRATEGY_NEEDS_WAY_BACK'], [{ methods: { signing: 1, recovery: 1, ok: false } }, 'STRATEGY_NEEDS_WAY_BACK']] as [Partial<Deployed>, string][]) {
+    for (const [b, code] of [[{ request }, 'RECOVERY_PENDING'], [{ heldByOthers: true }, 'SIGNER_NOT_OWNER'], [{ moduleProblem: { code: 'UNKNOWN_MODULE', modules: [] } }, 'UNKNOWN_MODULE'], [{ moduleEnabled: true, guardians: [WALLET], foundGuardians: [WALLET] }, 'UNKNOWN_GUARDIAN'], [{ guardiansIndependent: false }, 'STRATEGY_NEEDS_WAY_BACK'], [{ methods: { signing: 1, recovery: 1, ok: false } }, 'STRATEGY_NEEDS_WAY_BACK']] as [Partial<Deployed>, string][]) {
       bend = b
       await refused(ask(), 409, code)
       await refused(send({ ...VAULT, ...signed(K1, c) }), 409, code)

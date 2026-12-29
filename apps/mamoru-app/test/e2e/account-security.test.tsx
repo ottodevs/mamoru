@@ -11,7 +11,7 @@ import type { ReactElement } from 'react'
 import { getAddress } from 'viem'
 import { ApiContext, ApiRequestError } from '../../src/web/api/client.ts'
 import { queryKeys } from '../../src/web/api/queries.ts'
-import { recoveryFacts, recoveryOffered, saveBackupTick, SecurityNotice, SecurityPanelBody, securityCopy } from '../../src/web/components/account-security.tsx'
+import { recoveryFacts, recoveryOffered, saveBackupTick, SecurityNotice, SecurityPanelBody, securityCopy, securityNoticeText } from '../../src/web/components/account-security.tsx'
 import { TopNav } from '../../src/web/components/nav.tsx'
 import { SettingsCard } from '../../src/web/components/settings-menu.tsx'
 import { fixtureClient, fixtureConfig, fixtureSession } from '../../src/web/fixtures/client.ts'
@@ -94,6 +94,16 @@ describe('one notice at a time (#616)', () => {
     expect(at(accountSecurity(status(2), false))).toBe('backup')
     expect(at(accountSecurity(status(2), true))).toBeNull()
   })
+  test('#615: a guardian nobody knows is security first, with a second signer too, and says what it is', () => {
+    const s = { ...status(2), foundGuardians: [FILE] } as GuardianStatusJson
+    const sec = accountSecurity(s, true)
+    expect(sec).toMatchObject({ level: 1, reason: 'unknown-guardian' })
+    for (const recoveryOffered of [false, true]) expect(at(sec, { strategies: true, recoveryOffered })).toBe('security')
+    expect(at(sec, { signature: true })).toBe('signature')
+    if (sec.known) expect(securityNoticeText(sec)).toBe(securityCopy.noteGuardian)
+    const alone = accountSecurity({ ...s, owners: [SIGNER], methods: { signing: 1, recovery: 1, ok: true } } as GuardianStatusJson, true)
+    expect(alone).toMatchObject({ level: 0, reason: 'unknown-guardian' })
+  })
   test('nobody is asked to sign on an account held by others, or while a recovery waits that the alert did not report', () => {
     const all = { signature: true, strategies: true }
     expect(at(accountSecurity({ ...status('waiting'), heldByOthers: true } as GuardianStatusJson, true), all)).toBe('security')
@@ -166,6 +176,9 @@ describe('the panel', () => {
     // An operator that still offers the team changes nothing here.
     const still = recovery({ ...s, team: { offered: true, address: TEAM, on: false } }).html
     for (const h of [html, still]) for (const id of ['security-own-recovery', 'security-set-up-file', 'security-use-safe', 'security-add-team']) expect(h).not.toContain(`data-testid="${id}"`)
+    // It opens there, though the second signer is missing too.
+    const alone = { ...s, owners: [SIGNER], methods: { signing: 1, recovery: 1, ok: true } } as GuardianStatusJson
+    expect(body(accountSecurity(alone, false), { from: alone }).html).toContain('data-testid="security-found-guardian"')
     // Named too where nothing can be set up, and beside the owner's own, which is still listed.
     const off = body(accountSecurity(s, false), { from: s, step: 'recovery-file' })
     expect(off.html).toContain('data-testid="security-found-guardian"')

@@ -123,6 +123,8 @@ export function strategyGate(operatorFetch: OperatorFetch) {
     if (security.reason === 'recovery-waiting') return apiError(c, 409, 'A recovery of your account is waiting. Cancel it or let it finish, then choose.', 'RECOVERY_PENDING')
     // otto/mamoru#615: another passkey would not lift this one, so it is not asked for.
     if (security.reason === 'unknown-module') return apiError(c, 409, 'A contract Mamoru does not know can act on your account. Nothing changed. Contact support.', 'UNKNOWN_MODULE')
+    // The owner can take it off the account: the notice says it first, and so does this.
+    if (security.reason === 'unknown-guardian') return apiError(c, 409, 'A guardian Mamoru does not know can start a recovery of your account. Remove it in Settings first, then choose.', 'UNKNOWN_GUARDIAN')
     if (security.reason === 'held-by-others') return apiError(c, 409, 'Your account is held by signers Mamoru does not know. Nothing changed.', 'SIGNER_NOT_OWNER')
     // A passkey that was not counted because a Safe of the account did not answer is not one that is missing. Nor is one
     // when `passkeys` could not say (null) and the flag it depends on is on (`approvals`).

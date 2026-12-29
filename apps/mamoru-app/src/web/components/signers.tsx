@@ -4,18 +4,19 @@
 // an allowed one opens a dialog that says what changes and what the account keeps, and goes on only once the owner types
 // REMOVE. Then the account's passkey approves it on Base and, one approval each, on the account's other networks.
 import type { Address } from '@mamoru/domain'
-import { FIRST_PASSKEY_SIGNER, passkeyMissingOn, removalVerdict, signersOf, type SecurityStatus, type Signer } from '@mamoru/account/security'
+import { FIRST_PASSKEY_SIGNER, passkeyMissingOn, removalVerdict, signersOf, unknownGuardians, type SecurityStatus, type Signer } from '@mamoru/account/security'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef, useState } from 'react'
 import { useApi } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
+import type { SessionView } from '@mamoru/domain'
 import type { ReadyFollow } from '../lib/account-security.ts'
 import { errorText } from '../lib/owner-flow.ts'
 import { shortAddress } from '../lib/passkey.ts'
 import { storedCredential } from '../lib/passkey-sign.ts'
 import type { ReadyRemoval } from '../lib/signers.ts'
 import { passkeyProblemCopy, passkeyProblemOf } from './passkey-problem.tsx'
-import { networkName, openSecurityPanel, recoveryFacts } from './account-security.tsx'
+import { networkName, openSecurityPanel, recoveryFacts, recoveryOffered } from './account-security.tsx'
 import { Modal, Waiting } from './ui.tsx'
 import '../signers.css'
 
@@ -112,7 +113,7 @@ type Flow =
   | { kind: 'error'; text: string; follow?: boolean }
 
 /** The list and its removal dialog. `status`: the Base Safe's guardian status (with unusableOwners and ownerKinds). */
-export function SignersList({ accountKey, address, status, act, onChanged }: { accountKey: string; address: Address | undefined; status: SecurityStatus & { ownerKinds?: Record<string, 'wallet' | 'passkey'> }; act: boolean; onChanged: () => void }) {
+export function SignersList({ accountKey, address, status, act, onChanged, guardiansOffered = false }: { /** A file or a Safe can be set up on this account now, so one that is removed can come back. */ guardiansOffered?: boolean; accountKey: string; address: Address | undefined; status: SecurityStatus & { ownerKinds?: Record<string, 'wallet' | 'passkey'> }; act: boolean; onChanged: () => void }) {
   const api = useApi()
   const [target, setTarget] = useState<Signer | null>(null)
   const [flow, setFlow] = useState<Flow | null>(null)
@@ -134,6 +135,7 @@ export function SignersList({ accountKey, address, status, act, onChanged }: { a
   const signers = signersOf(status, me, { ...status.ownerKinds, [PASSKEY_SIGNER]: 'passkey' })
   const wait = recoveryFacts(status).waitDays
   const waitDays = typeof wait === 'number' ? wait : null
+  const canPutBack = (s: Extract<Signer, { kind: 'recovery-file' }>) => guardiansOffered && !s.team && !unknownGuardians(status).length
   const close = () => {
     gate.current++
     setTarget(null)
@@ -257,7 +259,7 @@ export function SignersList({ accountKey, address, status, act, onChanged }: { a
                   {target.kind === 'recovery-file' ? (target.team ? signersCopy.consequenceTeam : target.found ? signersCopy.consequenceFound : signersCopy.consequenceFile) : signersCopy.consequenceOwner(whoOf(target).replace(/^./, (c) => c.toUpperCase()))}
                 </p>
                 {after?.ok ? <p className="m-0">{signersCopy.keeps(after.after.signing, after.after.recoveryFile)}</p> : null}
-                {target.kind === 'recovery-file' && target.found ? null : <p className="m-0 text-[0.85rem] text-muted">{signersCopy.undo}</p>}
+                {target.kind === 'recovery-file' && !canPutBack(target) ? null : <p className="m-0 text-[0.85rem] text-muted">{signersCopy.undo}</p>}
                 {!credential ? <p className="sec-off">{signersCopy.noCredential}</p> : null}
                 <label className="sgn-type">
                   <span>{signersCopy.typeLabel}</span>
@@ -350,5 +352,5 @@ export function SignersSetting({ accountKey, address, act = true }: { accountKey
       </div>
     )
   }
-  return <SignersList accountKey={accountKey} address={address} status={status} act={act} onChanged={changed} />
+  return <SignersList guardiansOffered={recoveryOffered(qc.getQueryData<SessionView>(queryKeys.session))} accountKey={accountKey} address={address} status={status} act={act} onChanged={changed} />
 }

@@ -114,3 +114,35 @@ test('another recovery took the place of the one on screen: nothing to approve, 
   await page.getByTestId('security-cancel').click()
   await expect(page.getByTestId('security-cancel-approve')).toBeVisible()
 })
+
+test('a passkey prompt that was closed is not tried again on another recovery', async ({ page }) => {
+  await page.clock.install()
+  await page.addInitScript(() => {
+    localStorage.setItem('mamoru.owner.credentialId.acct_fixture_01', 'Zml4dHVyZQ')
+    const g = globalThis as { asked?: number }
+    g.asked = 0
+    navigator.credentials.get = async () => {
+      g.asked = (g.asked ?? 0) + 1
+      throw new DOMException('closed', 'NotAllowedError')
+    }
+  })
+  await openFromSettings(page, 'recovery=base&security=l2')
+  const step = page.getByTestId('security-item-recovery-waiting')
+  const before = await step.locator('.ink-sub').innerText()
+  await page.getByTestId('security-cancel').click()
+  await page.getByTestId('security-cancel-approve').click()
+  const retry = page.getByTestId('passkey-problem-retry')
+  await expect(retry).toBeVisible()
+  await waits(page, 9)
+  // The account is read again (the page was away for a minute): the prompt that failed was for the other one.
+  await page.clock.fastForward(61_000)
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event('offline'))
+    window.dispatchEvent(new Event('online'))
+  })
+  await expect(step.locator('.ink-sub')).not.toHaveText(before)
+  await expect(retry).toHaveCount(0)
+  await expect(page.getByTestId('security-cancel-approve')).toHaveCount(0)
+  await expect(page.getByTestId('security-cancel')).toBeEnabled()
+  expect(await page.evaluate(() => (globalThis as { asked?: number }).asked)).toBe(1)
+})

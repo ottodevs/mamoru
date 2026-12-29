@@ -40,7 +40,7 @@ describe("the team's Safe in the browser (#615)", () => {
   })
 
   test('not offered now, another one than was shown, or the account not read: nothing is prepared', async () => {
-    for (const status of [offers(undefined, false), offers(OTHER.toLowerCase()), offers(null), { ...offers(), safe: OTHER.toLowerCase() }, { ...offers(), chainId: 143 }, { ...offers(), foundGuardians: [OTHER.toLowerCase()] }, { state: 'deployed', chainId: 8453, safe: SAFE.toLowerCase(), guardians: [] }, { state: 'not-read' }, { state: 'not-deployed' }]) {
+    for (const status of [offers(undefined, false), offers(OTHER.toLowerCase()), offers(null), { ...offers(), safe: OTHER.toLowerCase() }, { ...offers(), chainId: 143 }, { ...offers(), moduleEnabled: true, guardians: [OTHER.toLowerCase()], foundGuardians: [OTHER.toLowerCase()] }, { state: 'deployed', chainId: 8453, safe: SAFE.toLowerCase(), guardians: [] }, { state: 'not-read' }, { state: 'not-deployed' }]) {
       const asked = answering(status, setup([TEAM]))
       await expect(prepareTeamGuardian('k', SAFE, TEAM)).rejects.toThrow('cannot be added')
       expect(asked).toEqual([['GET ', null]])

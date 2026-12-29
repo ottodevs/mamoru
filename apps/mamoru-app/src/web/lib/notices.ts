@@ -13,7 +13,7 @@ export const ownersFirst = (sec: AccountSecurity | undefined): boolean => !!sec?
  * does nothing. Then the account's security, and only once that is settled the choice of a strategy.
  *
  * Security is settled at level 2 (a second signer and a recovery method), or with a second signer where the recovery cannot
- * be set up yet: a notice nobody can act on would keep the strategy out for good. Never while the owners were not read.
+ * be set up yet: a notice nobody can act on would keep the strategy out for good. A guardian nobody knows can always be removed. Never while the owners were not read.
  */
 export function homeNotice(o: { sec: AccountSecurity | undefined; recovery: boolean; signature: boolean; strategies: boolean; /** The account can add a recovery method now. */ recoveryOffered: boolean }): HomeNotice | null {
   if (o.recovery) return 'recovery'
@@ -21,7 +21,7 @@ export function homeNotice(o: { sec: AccountSecurity | undefined; recovery: bool
   if (ownersFirst(sec)) return 'security'
   if (o.signature) return 'signature'
   if (!sec?.known) return null
-  if (sec.level === 0 || (sec.level === 1 && (!sec.secondSigner || o.recoveryOffered))) return 'security'
+  if (sec.level === 0 || sec.reason === 'unknown-guardian' || (sec.level === 1 && (!sec.secondSigner || o.recoveryOffered))) return 'security'
   if (o.strategies) return 'strategies'
   return sec.passkeyBackup ? null : 'backup'
 }

@@ -35,7 +35,7 @@ export type PasskeysOnSafe = { chainId: number; passkeys: { owner: string; crede
 export type SecurityLevel = 0 | 1 | 2 | 3
 
 /** Why the account is at its level: the first thing missing, or 'complete'. */
-export type SecurityReason = 'held-by-others' | 'recovery-waiting' | 'unknown-module' | 'single-method' | 'no-second-signer' | 'no-recovery-file' | 'no-passkey-backup' | 'complete'
+export type SecurityReason = 'held-by-others' | 'recovery-waiting' | 'unknown-module' | 'unknown-guardian' | 'single-method' | 'no-second-signer' | 'no-recovery-file' | 'no-passkey-backup' | 'complete'
 
 /** One line of the checklist. */
 export type SecurityItem = { id: 'passkey' | 'second-signer' | 'recovery-file' | 'passkey-backup'; done: boolean }
@@ -104,9 +104,9 @@ export function accountSecurity(status: SecurityStatus, passkeyBackup: boolean |
   })
   const secondSigner = threshold !== null && threshold >= 1n && BigInt(signing) - threshold >= 1n
   const guardianThreshold = int(status.guardianThreshold)
-  // otto/mamoru#615: one that is only found on the Safe is somebody's, and nobody has shown Mamoru whose. It can start a recovery as
-  // any other, so with one on the account the step is not done, whatever else is there: it has to go first.
-  const known = (status.foundGuardians ?? []).every((f) => !status.guardians.some((g) => g.toLowerCase() === f.toLowerCase()))
+  // otto/mamoru#615: one nobody has shown Mamoru whose it is can start a recovery as any other, so with one on the account the step
+  // is not done, whatever else is there: it has to go first.
+  const known = !unknownGuardians(status).length
   const independent = status.guardians.filter((g) => !owners.includes(g.toLowerCase())).length
   // The guardians' independence is only taken from the operator's live check (owners outside the account, read now).
   const recoveryFile = known && status.moduleEnabled && status.guardiansIndependent === true && guardianThreshold !== null && guardianThreshold >= 1n && BigInt(independent) >= guardianThreshold
@@ -123,6 +123,9 @@ export function accountSecurity(status: SecurityStatus, passkeyBackup: boolean |
       : // otto/mamoru#615: a module Mamoru does not know can act for the Safe, and may hold a recovery nobody sees.
         status.moduleProblem
         ? [0, 'unknown-module']
+      : // Said as what it is, and not as a method that is missing: nothing can be added beside it.
+        !known
+        ? [secondSigner && invariant ? 1 : 0, 'unknown-guardian']
       : !invariant
         ? [0, 'single-method']
         : !(secondSigner && recoveryFile)
@@ -177,6 +180,13 @@ export function securityNotice(s: AccountSecurity | null | undefined): 'urgent' 
   if (s.level === 0) return 'urgent'
   if (s.level === 1) return 'soft'
   return null
+}
+
+/** otto/mamoru#615: the guardians on the account that nobody has shown Mamoru whose they are, in lower case. The one rule of it. */
+export function unknownGuardians(status: SecurityStatus): string[] {
+  if (status.state !== 'deployed' || !status.moduleEnabled) return []
+  const found = new Set((status.foundGuardians ?? []).map((g) => g.toLowerCase()))
+  return status.guardians.map((g) => g.toLowerCase()).filter((g) => found.has(g))
 }
 
 // ---- otto/mamoru#594: the signers of the account, and whether one can be removed --------------------------------------
@@ -258,10 +268,14 @@ export function removalVerdict(status: SecurityStatus, passkeySigner: string, ta
     const guardians = status.guardians.filter((g) => g.toLowerCase() !== t)
     after = { ...status, guardians, guardianThreshold: guardians.length ? '1' : '0', methods: { ...status.methods, recovery: guardians.length ? 1 : 0, ok: true } }
   }
-  const sec = accountSecurity(after, false)
+  // The ways back that are the owner's: a guardian nobody knows is none, and it does not take away the ones there are either.
+  const unknown = unknownGuardians(after)
+  const sec = accountSecurity({ ...after, guardians: after.guardians.filter((g) => !unknown.includes(g.toLowerCase())) }, false)
+  // It gave the owner no way in, so its going leaves the account no worse, whatever else there is.
+  const wasUnknown = target.kind === 'recovery-file' && unknownGuardians(status).includes(t)
   if (!sec.known) return { ok: false, code: 'SIGNER_NOT_READ', message: 'Mamoru could not read your account just now. Try again.' }
   // methods.ok is the operator's count; recomputed here from the same rule on the set after the removal.
-  if (!(sec.items.find((i) => i.id === 'passkey')?.done === true && (sec.secondSigner || sec.recoveryFile))) return { ok: false, code: 'SIGNER_LAST_METHOD', message: 'Your account would be left with one way in. Add another signer first, then remove this one.' }
+  if (!wasUnknown && !(sec.items.find((i) => i.id === 'passkey')?.done === true && (sec.secondSigner || sec.recoveryFile))) return { ok: false, code: 'SIGNER_LAST_METHOD', message: 'Your account would be left with one way in. Add another signer first, then remove this one.' }
   if (target.kind === 'owner' && otherSafes && !sec.secondSigner) return { ok: false, code: 'SIGNER_OTHER_NETWORKS', message: 'Your account on other networks would keep one signer and no recovery file. Add another signer first, then remove this one.' }
   return { ok: true, after: sec }
 }

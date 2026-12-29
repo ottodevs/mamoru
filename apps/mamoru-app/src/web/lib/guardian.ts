@@ -6,6 +6,7 @@ import type { Address, Hex, OwnerSignature } from '@mamoru/domain'
 import { getAddress, isAddress, isAddressEqual } from 'viem'
 import { safeTxHashOf, type BackupProof } from '@mamoru/account/backup-owner'
 import { guardianChangeProblem, preparedGuardianChange, preparedWaitMismatch, recoveryModulePin, setUpWaitSeconds, type GuardianChange, type GuardianStatusJson } from '@mamoru/account/guardian'
+import { unknownGuardians } from '@mamoru/account/security'
 import { registryFor } from '@mamoru/registry'
 import { recoveryFileProof, type Challenge } from './backup-owner.ts'
 import { askedFor, passkeyHint, signOwnerTx } from './passkey-sign.ts'
@@ -140,7 +141,7 @@ export const newSetUpWait = (): number => setUpWaitSeconds(registryFor(8453))
 /** The team's Safe the owner was shown, when this account's status offers that very one now. */
 async function offeredTeam(accountKey: string, safe: Address, shown: string): Promise<Address> {
   const s = await guardianStatus(accountKey)
-  if (s.state !== 'deployed' || s.chainId !== 8453 || s.safe.toLowerCase() !== safe.toLowerCase() || s.foundGuardians?.length || !s.team?.offered || s.team.address?.toLowerCase() !== shown.toLowerCase()) throw new Error('The Mamoru Team cannot be added to this account now. Look at your account again.')
+  if (s.state !== 'deployed' || s.chainId !== 8453 || s.safe.toLowerCase() !== safe.toLowerCase() || unknownGuardians(s).length || !s.team?.offered || s.team.address?.toLowerCase() !== shown.toLowerCase()) throw new Error('The Mamoru Team cannot be added to this account now. Look at your account again.')
   return getAddress(shown)
 }
 

@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { getAddress } from 'viem'
 import type { GuardianStatusJson } from '../guardian/index.ts'
-import { accountSecurity, levelWith, removalVerdict, securityNotice, signersOf, waitingUnread } from './index.ts'
+import { accountSecurity, levelWith, removalVerdict, securityNotice, signersOf, unknownGuardians, waitingUnread, type SecurityStatus } from './index.ts'
 
 // otto/mamoru#493: the account's security level, from the guardian status read from chain and the kit flag only.
 const SIGNER = '0x94a4f6affbd8975951142c3999aeab7ecee555c2'
@@ -97,10 +97,10 @@ describe('account security level', () => {
     const FOUND = '0x9965507d1a55bcc2695c58ba16fb37d819b0a4dc'
     const TEAM = '0x15d34aaf54267db7d7c367839aaf71a00a2c6a65'
     const on = { guardiansIndependent: true }
-    expect(level(status({ ...on, guardians: [FOUND], foundGuardians: [getAddress(FOUND)] }))).toMatchObject({ level: 0, reason: 'single-method', recoveryFile: false })
-    expect(level(status({ ...on, owners: [SIGNER, WALLET], guardians: [FOUND], foundGuardians: [FOUND] }), true)).toMatchObject({ level: 1, reason: 'no-recovery-file' })
+    expect(level(status({ ...on, guardians: [FOUND], foundGuardians: [getAddress(FOUND)] }))).toMatchObject({ level: 0, reason: 'unknown-guardian', recoveryFile: false })
+    expect(level(status({ ...on, owners: [SIGNER, WALLET], guardians: [FOUND], foundGuardians: [FOUND] }), true)).toMatchObject({ level: 1, reason: 'unknown-guardian' })
     // Beside the owner's file too: it can start a recovery as the file can. Every guardian known, one that is gone, or an operator that does not say: as before.
-    expect(level(status({ ...on, owners: [SIGNER, WALLET], guardians: [FILE, FOUND], foundGuardians: [FOUND] }), true)).toMatchObject({ level: 1, reason: 'no-recovery-file' })
+    expect(level(status({ ...on, owners: [SIGNER, WALLET], guardians: [FILE, FOUND], foundGuardians: [FOUND] }), true)).toMatchObject({ level: 1, reason: 'unknown-guardian' })
     expect(level(status({ ...on, guardians: [FILE], foundGuardians: [FOUND] })).recoveryFile).toBe(true)
     expect(level(status({ ...on, guardians: [FILE], foundGuardians: [] })).recoveryFile).toBe(true)
     // It is listed as what it is, and removing the owner's file must not lean on it.
@@ -108,9 +108,27 @@ describe('account security level', () => {
     expect(signersOf(s, SIGNER).filter((x) => x.kind === 'recovery-file')).toEqual([{ kind: 'recovery-file', address: FILE }, { kind: 'recovery-file', address: FOUND, found: true }, { kind: 'recovery-file', address: TEAM, team: true }])
     const file = { kind: 'recovery-file' as const, address: FILE }
     expect(removalVerdict(status({ ...on, guardians: [FILE, FOUND], foundGuardians: [FOUND] }), SIGNER, file, false)).toMatchObject({ ok: false, code: 'SIGNER_LAST_METHOD' })
-    expect(removalVerdict(s, SIGNER, file, false)).toMatchObject({ ok: false, code: 'SIGNER_LAST_METHOD' })
+    // With the team's on it too, that one is the way back that stays.
+    expect(removalVerdict(s, SIGNER, file, false)).toMatchObject({ ok: true, after: { recoveryFile: true } })
     // It can go: what stays is the owner's.
     expect(removalVerdict(status({ ...on, guardians: [FILE, FOUND], foundGuardians: [FOUND] }), SIGNER, { ...file, address: FOUND }, false)).toMatchObject({ ok: true, after: { recoveryFile: true } })
+  })
+  test('otto/mamoru#615: a guardian nobody knows can always go, one by one, and never counts as the way in that stays', () => {
+    const on = { moduleEnabled: true, guardianThreshold: '1', guardiansIndependent: true }
+    const [u, u2] = ['0x9965507d1a55bcc2695c58ba16fb37d819b0a4dc', `0x${'5b'.repeat(20)}`]
+    const go = (g: string[], address: string, more: Partial<Extract<SecurityStatus, { state: 'deployed' }>> = {}) => removalVerdict(status({ ...on, guardians: g, foundGuardians: [u, u2], ...more }), SIGNER, { kind: 'recovery-file', address }, false)
+    // Beside the owner's file each of the two can go, and the file is what is left as the way back.
+    for (const x of [u, u2]) expect(go([FILE, u, u2], x)).toMatchObject({ ok: true, after: { recoveryFile: true, signing: 1 } })
+    // Alone it gave no way in, so the account is no worse without it.
+    expect(go([u], u)).toMatchObject({ ok: true, after: { recoveryFile: false, signing: 1 } })
+    // The file cannot go and leave only somebody else's; nor the second signer.
+    expect(go([FILE, u], FILE)).toMatchObject({ ok: false, code: 'SIGNER_LAST_METHOD' })
+    const two = status({ ...on, owners: [SIGNER, WALLET], guardians: [u], foundGuardians: [u] })
+    expect(removalVerdict(two, SIGNER, { kind: 'owner', address: WALLET }, false)).toMatchObject({ ok: false, code: 'SIGNER_LAST_METHOD' })
+    expect(removalVerdict({ ...two, guardians: [FILE, u] } as SecurityStatus, SIGNER, { kind: 'owner', address: WALLET }, false)).toMatchObject({ ok: true })
+    // With the module off it can start nothing, and one that is gone is not there.
+    expect(unknownGuardians(status({ moduleEnabled: false, guardians: [u], foundGuardians: [u] }))).toEqual([])
+    expect(unknownGuardians(status({ ...on, guardians: [FILE], foundGuardians: [u] }))).toEqual([])
   })
   test('otto/mamoru#615: a module that was not read, with no recovery seen, is an account not read: no level, and no removal', () => {
     const s = status({ owners: [SIGNER, WALLET], guardians: [FILE], guardiansIndependent: true, modulesNotRead: [WALLET] })
