@@ -54,6 +54,10 @@ describe('the automatic stop in the Lab (otto/mamoru#553)', () => {
     expect(runBacktest(flat, MIX, { deposit: DEPOSIT }).stop).toBeUndefined()
   }, SLOW)
 
+  test('a withdrawal of nothing, of more than there is, or at no sample is refused', () => {
+    for (const w of [{ at: 1, shareBps: 0 }, { at: 1, shareBps: 10_001 }, { at: 1, shareBps: 12.5 }, { at: -1, shareBps: 100 }, { at: 1.5, shareBps: 100 }]) expect(() => runBacktest(syntheticDataset({ samples: 5 }), conservadorLiveV2, { deposit: DEPOSIT, withdrawals: [w] })).toThrow('1 to 10000 bps')
+  }, SLOW)
+
   test('a harvest arm that keeps its savings outside is refused', () => {
     expect(() => runBacktest(syntheticDataset({ samples: 5 }), withStop(HAND), { deposit: DEPOSIT, harvest: { kind: 'savings' } as never })).toThrow('harvest arm')
   })

@@ -58,7 +58,7 @@ export type SimConfig = {
   topUps?: { at: number; amount: bigint }[]
   /**
    * otto/mamoru#553: at sample `at`, before its review, the owner takes `shareBps` of everything, each balance and
-   * position alike. `returnBps` counts what was taken as kept. Absent: none, and the result hash is the one of before.
+   * position alike. `returnBps` counts what was taken as kept; the drawdowns are of the account as it stands, a withdrawal included. Absent: none, and the result hash is the one of before.
    */
   withdrawals?: { at: number; shareBps: number }[]
   /**

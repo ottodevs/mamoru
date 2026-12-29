@@ -255,6 +255,7 @@ export function runBacktest(ds: Dataset, policy: PolicyVersion, config: SimConfi
   let nextTopUp = 0
   // otto/mamoru#553: withdrawals, and the automatic stop's state with what moved the account since it was last read, in order.
   const outs = [...(config.withdrawals ?? [])].sort((a, b) => a.at - b.at)
+  if (outs.some((o) => !Number.isSafeInteger(o.at) || o.at < 0 || !Number.isInteger(o.shareBps) || o.shareBps < 1 || o.shareBps > 10_000)) throw new Error('a withdrawal takes 1 to 10000 bps of the account, at a sample')
   let nextOut = 0
   let withdrawn = 0n
   let stopState: StopState | null = null
