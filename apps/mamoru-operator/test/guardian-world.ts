@@ -47,7 +47,7 @@ export const TEAM = TEAM_SAFE.address
  * the hash it ran; `silent`: without it). `landing`: what the chain
  * does while it is on its way.
  */
-export type World = { on?: Address[]; held?: Partial<Record<Address, Partial<Held>>>; registry?: Registry; codeOf?: (a: Address) => Hex | undefined; unread?: Address[]; said?: boolean; send?: 'refused' | 'lost' | 'reverted' | 'silent'; landing?: () => void; owners?: Address[]; /** The team's Safes this operator has, and what the chain has at the first of them. */ teams?: TeamSafes; team?: Partial<Team> | null }
+export type World = { on?: Address[]; /** The code at the recovery file's address. */ fileCode?: () => Hex | undefined; held?: Partial<Record<Address, Partial<Held>>>; registry?: Registry; codeOf?: (a: Address) => Hex | undefined; unread?: Address[]; said?: boolean; send?: 'refused' | 'lost' | 'reverted' | 'silent'; landing?: () => void; owners?: Address[]; /** The team's Safes this operator has, and what the chain has at the first of them. */ teams?: TeamSafes; team?: Partial<Team> | null }
 
 export function world(o: World = {}) {
   const registry = o.registry ?? later
@@ -65,7 +65,7 @@ export function world(o: World = {}) {
       if (isAddressEqual(a, SAFE_L2)) return team?.singletonCode
       if (isAddressEqual(a, COMPAT_HANDLER_141)) return team?.handlerCode
       if (TEAM_OWNERS.some((x) => isAddressEqual(x, a))) return team?.ownerCode
-      if (isAddressEqual(file.address, a)) return undefined
+      if (isAddressEqual(file.address, a)) return o.fileCode?.()
       const code = (o.codeOf ?? recoveryModuleCode)(a)
       if (recoveryModuleCode(a)) codes.push(a)
       return code ?? '0x6080'

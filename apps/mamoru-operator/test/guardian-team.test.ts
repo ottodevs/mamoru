@@ -147,6 +147,27 @@ describe('the team as a guardian (#615)', () => {
     }
   })
 
+  test('who may stay beside it is asked again at the send: the file with a code of its own by then, or not this account\'s any more, ends it', async () => {
+    for (const [what, codeThen, as, want] of [
+      ['as it was', undefined, recorded, 'ok'],
+      ['a code', '0xef0100', recorded, 'GUARDIAN_STALE'],
+      ['another file', undefined, { ...account, file: stranger }, 'GUARDIAN_STALE'],
+      ['no file', undefined, account, 'GUARDIAN_STALE'],
+      ['not read', 'down', recorded, 'GUARDIAN_READ_UNAVAILABLE'],
+    ] as const) {
+      let then = false
+      const w = withFile({
+        fileCode: () => {
+          if (then && codeThen === 'down') throw new Error('HTTP 503')
+          return then ? (codeThen as `0x${string}` | undefined) : undefined
+        },
+      })
+      const p = await w.guardian.prepareSetup(recorded, { team: true })
+      then = true
+      expect([what, await code(w.guardian.submit(as, 'setup', approve(live, p))), w.sent.length]).toEqual([what, want, want === 'ok' ? 1 : 0])
+    }
+  })
+
   test('the file still recovers the account alone with the team beside it, the one of now or of before; with anybody else it does not', async () => {
     const recover = async (o: World) => code(world({ registry: baseRegistry, ...o }).recovery.prepare({ accountKey: 'k', safe: SAFE }, await recoverBody(7 * DAY)))
     expect(await recover({ teams, ...has(TEAM, FILE) })).toBe('ok')

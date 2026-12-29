@@ -125,6 +125,25 @@ describe('a recovery on the 14-day module', () => {
     expect(await code(w.guardian.prepareCancel(account, { module: SAFE7579 }))).toBe('BAD_REQUEST')
   })
 
+  test('two that wait have a cancel each, and none takes the place of the other; one that the Safe can no longer run holds up nothing', async () => {
+    const w = world({ on: [RECOVERY_MODULE, LONG], held: { [RECOVERY_MODULE]: waiting, [LONG]: waiting } })
+    const [a, b] = [await w.guardian.prepareCancel(account, { module: RECOVERY_MODULE }), await w.guardian.prepareCancel(account, { module: LONG })]
+    expect([w.guardian.held(), a.prepareId === b.prepareId, a.tx.nonce === b.tx.nonce]).toEqual([2, false, true])
+    expect((await w.guardian.submit(account, 'cancel', approve(live, a))).state).toBe('done')
+    // Both spend the same nonce of the Safe: the second is approved again.
+    expect(await code(w.guardian.submit(account, 'cancel', approve(live, b)))).toBe('GUARDIAN_STALE')
+    const again = await w.guardian.prepareCancel(account)
+    expect([again.module, (await w.guardian.submit(account, 'cancel', approve(live, again))).state]).toEqual([LONG, 'done'])
+
+    const one = world({ on: [LONG], held: { [LONG]: waiting } })
+    const c = await one.guardian.prepareCancel(account)
+    one.chain.held.get(LONG)!.request = null
+    expect(await code(one.guardian.prepareRemove(account, { guardian: file.address }))).toBe('RECOVERY_PENDING')
+    one.chain.nonce += 1n
+    expect(await code(one.guardian.prepareRemove(account, { guardian: file.address }))).toBe('ok')
+    expect([await code(one.guardian.submit(account, 'cancel', approve(live, c))), one.guardian.held()]).toEqual(['PREPARE_NOT_FOUND', 1])
+  })
+
   test('a cancel that names no module: the one that waits, on whichever, with its end; with two, or none seen, nothing is chosen', async () => {
     const ends = waiting.request.executeAfter
     for (const [mine, other] of [[LONG, RECOVERY_MODULE], [RECOVERY_MODULE, LONG]] as const) {

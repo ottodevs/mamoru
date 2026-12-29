@@ -225,20 +225,81 @@ describe('recovery file as guardian, operator relay (#512)', () => {
     expect(await refusal(held.relay.submit(account, 'remove', assertion(passkey, r.safeTxHash, r.prepareId)))).toBe('PREPARE_EXPIRED')
   })
 
-  test('one setup is held for an account, and as many as can wait for a download never stop a cancel', async () => {
+  const on = { enabled: true, modules: [RECOVERY_MODULE, SAFE7579], guardians: [fileKey.address], threshold: 1n }
+  const request = { newOwners: [walletKey.address], executeAfter: 9_999n }
+  const send = (w: ReturnType<typeof world>, a: GuardianAccount, p: { action: 'setup' | 'cancel' | 'remove'; safeTxHash: Hex; prepareId: string }) => w.relay.submit(a, p.action, assertion(passkey, p.safeTxHash, p.prepareId))
+
+  test('a cancel that is held keeps its place: not a set-up that was already being prepared, nor a removal, nor the same cancel again', async () => {
     const w = world()
+    // The set-up has read the Safe with nothing waiting, and is still at its last check.
+    let go = () => {}
+    const last = new Promise<void>((r) => (go = r))
+    ;(w.relay as unknown as { checkTeams: () => Promise<void> }).checkTeams = () => last
+    const late = refusal(w.relay.prepareSetup(account, await proofFor()))
+    await new Promise((r) => setTimeout(r, 20))
+    Object.assign(w.chain, { ...on, request, nonce: 4n })
+    const c = await w.relay.prepareCancel(account)
+    go()
+    expect(await late).toBe('RECOVERY_PENDING')
+    // Another tab, or a loop: the same one, and its time starts again.
+    w.tick(GUARDIAN_PREPARE_TTL_MS - 1)
+    const again = await w.relay.prepareCancel(account)
+    expect([again.prepareId, again.safeTxHash, again.expiresAt, w.relay.held()]).toEqual([c.prepareId, c.safeTxHash, new Date(T0 + 2 * GUARDIAN_PREPARE_TTL_MS - 1).toISOString(), 1])
+    w.tick(GUARDIAN_PREPARE_TTL_MS - 1)
+    expect((await send(w, account, c)).state).toBe('done')
+    // Not one the chain could not run any more: the Safe did something else since.
+    Object.assign(w.chain, { request })
+    const old = await w.relay.prepareCancel(account)
+    w.chain.nonce += 1n
+    const now = await w.relay.prepareCancel(account)
+    expect([now.prepareId === old.prepareId, w.relay.held()]).toEqual([false, 1])
+    expect([await refusal(send(w, account, old)), (await send(w, account, now)).state]).toEqual(['PREPARE_NOT_FOUND', 'done'])
+  })
+
+  test('a removal does not take the place of a cancel either, and gives its own up to one; the time of a cancel over, it can', async () => {
+    const w = world({ ...on, owners: [SIGNER, walletKey.address] })
+    const r = await w.relay.prepareRemove(account, { guardian: fileKey.address })
+    w.chain.request = request
+    const c = await w.relay.prepareCancel(account)
+    expect([await refusal(send(w, account, r)), w.relay.held()]).toEqual(['PREPARE_NOT_FOUND', 1])
+    // The recovery ended some other way, with the cancel still held.
+    w.chain.request = null
+    expect(await refusal(w.relay.prepareRemove(account, { guardian: fileKey.address }))).toBe('RECOVERY_PENDING')
+    w.tick(GUARDIAN_PREPARE_TTL_MS + 1)
+    expect((await w.relay.prepareRemove(account, { guardian: fileKey.address })).action).toBe('remove')
+    expect(await refusal(send(w, account, c))).toBe('PREPARE_NOT_FOUND')
+  })
+
+  test('one is held for an account, and each kind has its own places: set-ups that wait for a download stop no removal and no cancel', async () => {
+    const w = world({ owners: [SIGNER, walletKey.address] })
     const who = (n: number) => ({ ...account, accountKey: `acct-${n}` })
-    for (let i = 0; i < 2; i++) for (let n = 0; n < GUARDIAN_MAX_PREPARED - 1; n++) await w.relay.prepareSetup(who(n), await proofFor())
-    expect(w.relay.held()).toBe(GUARDIAN_MAX_PREPARED - 1)
-    await w.relay.prepareSetup(who(-1), await proofFor())
-    expect(await refusal(w.relay.prepareSetup(who(-2), await proofFor()))).toBe('GUARDIAN_BUSY')
-    Object.assign(w.chain, { enabled: true, modules: [RECOVERY_MODULE, SAFE7579], guardians: [fileKey.address], threshold: 1n, request: { newOwners: [walletKey.address], executeAfter: 9_999n } })
-    const c = await w.relay.prepareCancel(who(-2))
-    expect((await w.relay.submit(who(-2), 'cancel', assertion(passkey, c.safeTxHash, c.prepareId))).state).toBe('done')
+    const remove = (n: number) => w.relay.prepareRemove(who(n), { guardian: fileKey.address })
+    const off = { enabled: false, modules: [SAFE7579], guardians: [], threshold: 0n, request: null }
+    for (let i = 0; i < 2; i++) for (let n = 0; n < GUARDIAN_MAX_PREPARED; n++) await w.relay.prepareSetup(who(n), await proofFor())
+    // Its own is not counted when an account prepares again with every place taken: that is the loop above.
+    expect(w.relay.held()).toBe(GUARDIAN_MAX_PREPARED)
+    expect(await refusal(w.relay.prepareSetup(who(-1), await proofFor()))).toBe('GUARDIAN_BUSY')
+    // Every place for a removal too, and then both are full at once.
+    Object.assign(w.chain, on)
+    for (let i = 0; i < 2; i++) for (let n = 0; n < GUARDIAN_MAX_PREPARED; n++) await remove(1000 + n)
+    expect(w.relay.held()).toBe(2 * GUARDIAN_MAX_PREPARED)
+    expect(await refusal(remove(-1))).toBe('GUARDIAN_BUSY')
+    // One of the set-ups gives its place up to a removal only while there is one of those free.
+    expect([await refusal(remove(0)), w.relay.held()]).toEqual(['GUARDIAN_BUSY', 2 * GUARDIAN_MAX_PREPARED])
+    // Cancels have no limit: more than the places of the others, with both full.
+    w.chain.request = request
+    const cancels = []
+    for (let n = 0; n <= GUARDIAN_MAX_PREPARED; n++) cancels.push([who(2000 + n), await w.relay.prepareCancel(who(2000 + n))] as const)
+    const mine = await w.relay.prepareCancel(who(0))
+    expect(w.relay.held()).toBe(3 * GUARDIAN_MAX_PREPARED + 1)
+    expect((await send(w, who(0), mine)).state).toBe('done')
+    w.chain.nonce = 3n
+    w.chain.request = request
+    expect((await send(w, ...cancels.at(-1)!)).state).toBe('done')
     // They make room when their time is over.
-    Object.assign(w.chain, { enabled: false, modules: [SAFE7579], guardians: [], threshold: 0n })
+    Object.assign(w.chain, off)
     w.tick(GUARDIAN_SETUP_TTL_MS + 1)
-    await w.relay.prepareSetup(who(-2), await proofFor(fileKey, { issuedAt: new Date(T0 + GUARDIAN_SETUP_TTL_MS).toISOString() }))
+    await w.relay.prepareSetup(who(-1), await proofFor(fileKey, { issuedAt: new Date(T0 + GUARDIAN_SETUP_TTL_MS).toISOString() }))
     expect(w.relay.held()).toBe(1)
   })
 
