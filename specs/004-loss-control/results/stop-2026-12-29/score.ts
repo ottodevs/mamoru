@@ -1,5 +1,5 @@
 // otto/mamoru#553: the tables of ../stop-reentry-2026-12-29.md and the choice its protocol fixed, from the rows of study.ts.
-//   bun specs/004-loss-control/results/stop-2026-12-29/score.ts runs-85x2.json runs-90x3.json
+//   bun specs/004-loss-control/results/stop-2026-12-29/score.ts runs-85x2.json runs-90x3.json runs-forced.json
 import { readFileSync } from 'node:fs'
 import type { Row } from './study.ts'
 
@@ -62,8 +62,19 @@ const cut2 = (v: string) => second2('train', 'none', 'maxDrawdownPct') - second2
 const both = rules.filter((v) => kept.includes(v) && cut2(v) >= cut2('hand') / 2).map((v) => ({ v, score: (train(v, 'returnPct') + second2('train', v, 'returnPct')) / 2 })).sort((a, b) => b.score - a.score)
 console.log(`\n### The choice over the two runs, on TRAIN\n\n${both.map((x) => `- ${x.v}: ${f(x.score)}`).join('\n')}\n\nOut: ${rules.filter((v) => !both.some((x) => x.v === v)).join(', ') || 'none'}`)
 
+// Made prices, not history: both tokens lose half, in 20 days or in 12 hours, and then come back, stay, or go on down.
+const forced = JSON.parse(readFileSync(process.argv[4]!, 'utf8')) as Row[]
+for (const flows of [false, true]) {
+  console.log(`\n### Forced falls, 85 % x2, ${flows ? 'with money in and out' : 'plain'}: return % / maximum drawdown % / lowest share %\n`)
+  console.log(`| Cell | ${variants.join(' | ')} |\n|---|${variants.map(() => '---').join('|')}|`)
+  for (const cell of new Set(forced.map((r) => r.cell))) {
+    const at = (v: string) => forced.find((r) => r.cell === cell && r.flows === flows && r.variant === v)!
+    console.log(`| ${cell.replace('forced: ', '')} | ${variants.map((v) => `${f(at(v).returnPct)} / ${f(at(v).maxDrawdownPct)}${at(v).stop ? ` / ${f(at(v).stop!.minSharePct)}` : ''}`).join(' | ')} |`)
+  }
+}
+
 // What the stop itself read (`Row.stop`), so that "reached its floor" is measured. A run with no stop has none.
-for (const [name, all] of [['85 % x2', rows], ['90 % x3, hourly', second]] as const) {
+for (const [name, all] of [['85 % x2', rows], ['90 % x3, hourly', second], ['85 % x2, forced falls', forced]] as const) {
   const stops = all.filter((r) => r.stop && r.mode === 'vault')
   console.log(`\n### What the stop read, ${name}: every run, plain and with flows\n`)
   console.log('| Rule | Runs | Reads (not read) | Moves of the share, mean | Lowest share % | Nearest to the floor, % of the high | Deepest fall from the high % | Most over the limit at a read, % of the account | Reads with a sale on % | Longest sale, reads | Runs at zero | First time at zero | Longest part at zero % | High started again, mean |')

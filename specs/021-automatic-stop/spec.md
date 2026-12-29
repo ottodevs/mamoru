@@ -45,8 +45,11 @@ It uses the sessions already signed: it only asks for less of what the policy al
   - The share goes down when the limit is 1/20 under it, and up when the limit is 1/20 over the next step, so a price at the
     edge of a step does not flip it.
   - When the share goes down, every pool the stop cuts is sold to its target. The 5-point band of the ordinary rebalance does
-    not apply. The same when the pools hold 1/20 over the limit without a move of the share. So the multiplier in force is at
-    most 2.11 where 2 is set, once a read has been acted on.
+    not apply. The same when the pools hold 1/20 over the limit without a move of the share. So once the sale is
+    done the multiplier in force is at most 2.11 where 2 is set.
+  - The sale is a step of its own (`stopSaleOf`), one operation a review: the pool most over its target first; in it, the
+    token already in the account, and only what is over; then its largest position. What is left under the cost of its gas
+    stays. A pool that cannot take a sale now keeps no other one waiting. Until it is done it is the only thing that sells.
   - While it sells, no USDC buys into what it cuts. A token already held may go back into its range: the other way, a sale
     that waits and a range that waits would hold each other.
   - At share 0 the positions close whole, whatever their size. The sales go in the slices of `exposure`.
@@ -106,7 +109,8 @@ It uses the sessions already signed: it only asks for less of what the policy al
 
 ## The default way back in
 
-DEFAULT_TEXT
+Measured in `specs/004-loss-control/results/stop-reentry-2026-12-29.md`. The runs on r1 chose `hand`. r2 sells in another way
+(SP-05), so they are being run again; until that table is there, no default is recommended.
 
 ## Limits, to know before turning it on
 
