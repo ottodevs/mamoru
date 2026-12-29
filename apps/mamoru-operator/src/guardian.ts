@@ -63,9 +63,11 @@ export const SAFE_SINGLETONS: readonly Address[] = [
 /** CompatibilityFallbackHandler 1.4.1 and 1.3.0 (canonical and EIP-155), with code on Base. */
 export const COMPAT_FALLBACK_HANDLERS: readonly Address[] = ['0xfd0732Dc9E303f09fCEf3a7388Ad10A83459Ec99', '0xf48f2B2d2a534e402487b3ee7C18c33Aec0Fe5e4', '0x017062a1dE2FE6b99BE3d9d37841FeD19F573804']
 
-/** How long a prepared guardian setup or cancel can be signed. */
+/** How long a prepared cancel or removal can be signed and sent. */
 export const GUARDIAN_PREPARE_TTL_MS = 5 * 60_000
-/** Prepared transactions held at once, across accounts. */
+/** A setup's: the owner approves it, then downloads the recovery file and opens it again with its password, and only then is it sent. */
+export const GUARDIAN_SETUP_TTL_MS = 30 * 60_000
+/** Prepared transactions held at once, one per account. The cancels are counted apart: setups that wait for a download never stop one. */
 export const GUARDIAN_MAX_PREPARED = 200
 /** How old the recovery file's proof may be when a setup prepare checks it again (the Worker's challenge lives as long). */
 export const GUARDIAN_PROOF_MAX_AGE_MS = 10 * 60_000
@@ -388,11 +390,12 @@ export class GuardianRelay {
 
   private hold(account: GuardianAccount, action: GuardianAction, guardian: Address | null, tx: SafeTx, safeTxHash: Hex, module: Address, extra: Pick<GuardianToSign, 'guardian' | 'guardians' | 'enables' | 'from' | 'waitSeconds' | 'executeAfter' | 'prev' | 'remaining'>, own: Pick<Prepared, 'asked' | 'beside' | 'change' | 'holds' | 'safeGuardian' | 'prev' | 'remaining'> = {}): GuardianToSign {
     this.sweep()
-    if (this.prepared.size >= GUARDIAN_MAX_PREPARED) refuse(503, 'GUARDIAN_BUSY', 'too many approvals are waiting, try again in a minute')
+    const cancel = action === 'cancel'
+    if ([...this.prepared.values()].filter((p) => (p.action === 'cancel') === cancel).length >= GUARDIAN_MAX_PREPARED) refuse(503, 'GUARDIAN_BUSY', 'too many approvals are waiting, try again in a minute')
     // One open prepare per account: a new one replaces the old (same Safe nonce, the old signature would be stale anyway).
     for (const [id, p] of this.prepared) if (p.accountKey === account.accountKey) this.prepared.delete(id)
     const prepareId = toHex(randomBytes(16)).slice(2)
-    const expires = this.now() + GUARDIAN_PREPARE_TTL_MS
+    const expires = this.now() + (action === 'setup' ? GUARDIAN_SETUP_TTL_MS : GUARDIAN_PREPARE_TTL_MS)
     this.prepared.set(prepareId, { prepareId, action, accountKey: account.accountKey, safe: account.safe, guardian, tx, safeTxHash, expires, module, ...own })
     return {
       prepareId,

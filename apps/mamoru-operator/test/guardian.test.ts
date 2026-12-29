@@ -11,7 +11,7 @@ import { cancelRecoveryTx, guardianSetupTx, isCancelRecoveryOnly, isGuardianSetu
 import { recoveryModuleCode } from '../../../packages/scenarios/recovery-module/index.ts'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
 import { BackupOwnerRefusal } from '../src/backup-owner.ts'
-import { GUARDIAN_PREPARE_TTL_MS, GuardianRelay, type GuardianAccount } from '../src/guardian.ts'
+import { GUARDIAN_MAX_PREPARED, GUARDIAN_PREPARE_TTL_MS, GUARDIAN_SETUP_TTL_MS, GuardianRelay, type GuardianAccount } from '../src/guardian.ts'
 import { HttpError, Operator, type OperatorConfig } from '../src/operator.ts'
 import { RemotePeer } from '../src/remote-peer.ts'
 import type { Relayer } from '../src/relayer.ts'
@@ -186,9 +186,9 @@ describe('recovery file as guardian, operator relay (#512)', () => {
     // A setup prepare is not a cancel.
     expect(await refusal(w.relay.submit(account, 'cancel', assertion(passkey, p2.safeTxHash, p2.prepareId)))).toBe('PREPARE_NOT_FOUND')
     const p3 = await w.relay.prepareSetup(account, await proofFor())
-    w.tick(GUARDIAN_PREPARE_TTL_MS + 1)
+    w.tick(GUARDIAN_SETUP_TTL_MS + 1)
     expect(await refusal(w.relay.submit(account, 'setup', assertion(passkey, p3.safeTxHash, p3.prepareId)))).toBe('PREPARE_EXPIRED')
-    const p4 = await w.relay.prepareSetup(account, await proofFor(fileKey, { issuedAt: new Date(T0 + GUARDIAN_PREPARE_TTL_MS + 1).toISOString() }))
+    const p4 = await w.relay.prepareSetup(account, await proofFor(fileKey, { issuedAt: new Date(T0 + GUARDIAN_SETUP_TTL_MS + 1).toISOString() }))
     w.chain.nonce = 4n
     expect(await refusal(w.relay.submit(account, 'setup', assertion(passkey, p4.safeTxHash, p4.prepareId)))).toBe('GUARDIAN_STALE')
     const s = world({ simulate: false })
@@ -196,6 +196,50 @@ describe('recovery file as guardian, operator relay (#512)', () => {
     expect(await refusal(s.relay.submit(account, 'setup', assertion(passkey, p5.safeTxHash, p5.prepareId)))).toBe('GUARDIAN_SIMULATION_FAILED')
     expect(w.sent).toHaveLength(0)
     expect(s.sent).toHaveLength(0)
+  })
+
+  test('a setup signed at once can be sent half an hour later, on the Safe as it is then; a cancel and a removal in five minutes', async () => {
+    const w = world()
+    const p = await w.relay.prepareSetup(account, await proofFor())
+    expect(p.expiresAt).toBe(new Date(T0 + 30 * 60_000).toISOString())
+    const signed = assertion(passkey, p.safeTxHash, p.prepareId)
+    w.tick(GUARDIAN_SETUP_TTL_MS)
+    expect((await w.relay.submit(account, 'setup', signed)).state).toBe('done')
+    // Meanwhile somebody else became a guardian, a recovery started, or the Safe did something else: the signature is good and nothing is sent.
+    const on = { enabled: true, modules: [RECOVERY_MODULE, SAFE7579], threshold: 1n }
+    for (const [then, why] of [[{ ...on, guardians: [walletKey.address] }, 'GUARDIAN_STALE'], [{ ...on, guardians: [walletKey.address], request: { newOwners: [walletKey.address], executeAfter: 9n } }, 'RECOVERY_PENDING'], [{ nonce: 4n }, 'GUARDIAN_STALE'], [{ owners: [walletKey.address] }, 'GUARDIAN_STALE']] as const) {
+      const x = world()
+      const q = await x.relay.prepareSetup(account, await proofFor())
+      x.tick(GUARDIAN_SETUP_TTL_MS)
+      Object.assign(x.chain, then)
+      expect([why, await refusal(x.relay.submit(account, 'setup', assertion(passkey, q.safeTxHash, q.prepareId)))]).toEqual([why, why])
+      expect(x.sent).toEqual([])
+    }
+    const waits = world({ ...on, guardians: [fileKey.address], request: { newOwners: [walletKey.address], executeAfter: 9_999n } })
+    const c = await waits.relay.prepareCancel(account)
+    waits.tick(GUARDIAN_PREPARE_TTL_MS + 1)
+    expect(await refusal(waits.relay.submit(account, 'cancel', assertion(passkey, c.safeTxHash, c.prepareId)))).toBe('PREPARE_EXPIRED')
+    const held = world({ ...on, guardians: [fileKey.address], owners: [SIGNER, walletKey.address] })
+    const r = await held.relay.prepareRemove(account, { guardian: fileKey.address })
+    held.tick(GUARDIAN_PREPARE_TTL_MS + 1)
+    expect(await refusal(held.relay.submit(account, 'remove', assertion(passkey, r.safeTxHash, r.prepareId)))).toBe('PREPARE_EXPIRED')
+  })
+
+  test('one setup is held for an account, and as many as can wait for a download never stop a cancel', async () => {
+    const w = world()
+    const who = (n: number) => ({ ...account, accountKey: `acct-${n}` })
+    for (let i = 0; i < 2; i++) for (let n = 0; n < GUARDIAN_MAX_PREPARED - 1; n++) await w.relay.prepareSetup(who(n), await proofFor())
+    expect(w.relay.held()).toBe(GUARDIAN_MAX_PREPARED - 1)
+    await w.relay.prepareSetup(who(-1), await proofFor())
+    expect(await refusal(w.relay.prepareSetup(who(-2), await proofFor()))).toBe('GUARDIAN_BUSY')
+    Object.assign(w.chain, { enabled: true, modules: [RECOVERY_MODULE, SAFE7579], guardians: [fileKey.address], threshold: 1n, request: { newOwners: [walletKey.address], executeAfter: 9_999n } })
+    const c = await w.relay.prepareCancel(who(-2))
+    expect((await w.relay.submit(who(-2), 'cancel', assertion(passkey, c.safeTxHash, c.prepareId))).state).toBe('done')
+    // They make room when their time is over.
+    Object.assign(w.chain, { enabled: false, modules: [SAFE7579], guardians: [], threshold: 0n })
+    w.tick(GUARDIAN_SETUP_TTL_MS + 1)
+    await w.relay.prepareSetup(who(-2), await proofFor(fileKey, { issuedAt: new Date(T0 + GUARDIAN_SETUP_TTL_MS).toISOString() }))
+    expect(w.relay.held()).toBe(1)
   })
 
   test('a send that errors but landed is done; one that did not land is a failure', async () => {

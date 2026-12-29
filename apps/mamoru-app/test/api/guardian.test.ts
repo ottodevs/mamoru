@@ -255,7 +255,7 @@ describe('recovery file as guardian, Worker side (#512)', () => {
         expect([path, res.status, await code(res)]).toEqual([path, 504, 'GUARDIAN_UNKNOWN'])
       }
       // Its own refusals say what they say.
-      for (const [status, c] of [[409, 'RECOVERY_PENDING'], [502, 'GUARDIAN_SEND_FAILED'], [503, 'GUARDIAN_UNKNOWN']] as const) {
+      for (const [status, c] of [[404, 'PREPARE_NOT_FOUND'], [410, 'PREPARE_EXPIRED'], [409, 'RECOVERY_PENDING'], [502, 'GUARDIAN_SEND_FAILED'], [503, 'GUARDIAN_UNKNOWN']] as const) {
         w.answers({ status, body: { error: 'x', code: c, txHash: '0xab' } })
         const res = await o.post(path, sig)
         expect([res.status, await res.json()]).toEqual([status, { error: 'x', code: c, txHash: '0xab' }])
