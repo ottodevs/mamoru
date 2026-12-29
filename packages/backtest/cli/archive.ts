@@ -6,5 +6,23 @@
 export function archiveUrls(): string[] {
   const urls = (process.env.BACKFILL_RPC_URL ?? '').split(',').map((u) => u.trim()).filter(Boolean)
   if (!urls.length) throw new Error('BACKFILL_RPC_URL is not set: give one or more archive nodes the operator does not use')
+  // Said here, without the text: what is not a URL would come back whole in the error of whoever parses it next.
+  const bad = urls.findIndex((u) => !/^https?:$/.test(URL.canParse(u) ? new URL(u).protocol : ''))
+  if (bad >= 0) throw new Error(`entry ${bad + 1} of BACKFILL_RPC_URL is not an http(s) URL`)
   return urls
+}
+
+/** First line of an error with every URL removed: an endpoint URL can carry a key. */
+export function redact(err: unknown): string {
+  return String((err as Error)?.message ?? err).split('\n')[0]!.replace(/https?:\/\/\S+/g, '<url>')
+}
+
+/** An error nobody caught ends the script with its redacted line only: the runtime would print the client and its URL. */
+export function quietErrors(): void {
+  for (const event of ['uncaughtException', 'unhandledRejection'] as const) {
+    process.on(event, (err) => {
+      console.error(redact(err))
+      process.exit(1)
+    })
+  }
 }

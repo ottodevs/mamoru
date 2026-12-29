@@ -8,7 +8,9 @@ import { base } from 'viem/chains'
 import { baseRegistry } from '@mamoru/registry'
 import { decodeDataset, type DatasetJson } from '../src/dataset.ts'
 import { VAULT_PRICES_FORMAT } from '../src/vaults.ts'
-import { archiveUrls } from './archive.ts'
+import { archiveUrls, quietErrors } from './archive.ts'
+
+quietErrors()
 
 const flag = (name: string) => (process.argv.includes(`--${name}`) ? process.argv[process.argv.indexOf(`--${name}`) + 1] : undefined)
 const file = process.argv[2]

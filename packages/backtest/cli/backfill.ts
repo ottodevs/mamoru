@@ -11,7 +11,7 @@ import { base } from 'viem/chains'
 import { BASE_CHAIN } from '@mamoru/domain'
 import { baseRegistry } from '@mamoru/registry'
 import { countersBack, encodeDataset, makeDataset } from '../src/dataset.ts'
-import { archiveUrls } from './archive.ts'
+import { archiveUrls, quietErrors, redact } from './archive.ts'
 import type { PoolSample, Sample } from '../src/types.ts'
 
 const poolAbi = parseAbi([
@@ -49,18 +49,7 @@ async function readSample(client: PublicClient, block: bigint): Promise<Sample> 
   return { block: Number(b.number), hash: b.hash as Hex, time: Number(b.timestamp), baseFeeWei: b.baseFeePerGas ?? 0n, pools }
 }
 
-/** First line of an error with every URL removed: an endpoint URL can carry a key. */
-function redact(err: unknown): string {
-  return String((err as Error)?.message ?? err).split('\n')[0]!.replace(/https?:\/\/\S+/g, '<url>')
-}
-process.on('uncaughtException', (err) => {
-  console.error(redact(err))
-  process.exit(1)
-})
-process.on('unhandledRejection', (err) => {
-  console.error(redact(err))
-  process.exit(1)
-})
+quietErrors()
 
 const big = (_k: string, v: unknown) => (typeof v === 'bigint' ? `${v}n` : v)
 const unbig = (_k: string, v: unknown) => (typeof v === 'string' && /^-?\d+n$/.test(v) ? BigInt(v.slice(0, -1)) : v)

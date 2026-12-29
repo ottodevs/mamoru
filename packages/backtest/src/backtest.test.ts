@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { archiveUrls } from '../cli/archive.ts'
+import { archiveUrls, redact } from '../cli/archive.ts'
 import { conservadorLiveV2, conservadorLiveV6, policyHash } from '@mamoru/policy'
 import { baseRegistry, entry } from '@mamoru/registry'
 import { sqrtRatioAtTick, token0InToken1 } from '@mamoru/uniswap-v3/quote'
@@ -158,6 +158,12 @@ describe('dataset', () => {
       }
       process.env.BACKFILL_RPC_URL = 'http://127.0.0.1:1/a, http://127.0.0.1:1/b'
       expect(archiveUrls()).toEqual(['http://127.0.0.1:1/a', 'http://127.0.0.1:1/b'])
+      // What is no URL can still be a key: it is told by its place.
+      for (const odd of ['5a7e-key', 'ftp://node/5a7e-key', 'node.example/5a7e-key']) {
+        process.env.BACKFILL_RPC_URL = `http://127.0.0.1:1/a, ${odd}`
+        expect(archiveUrls).toThrow(/^entry 2 of BACKFILL_RPC_URL is not an http\(s\) URL$/)
+      }
+      expect(redact(new Error('no answer from https://node.example/5a7e-key at block 1\nhttps://node.example/5a7e-key'))).toBe('no answer from <url> at block 1')
     } finally {
       if (was === undefined) delete process.env.BACKFILL_RPC_URL
       else process.env.BACKFILL_RPC_URL = was
