@@ -33,6 +33,17 @@ describe('smokeTest', () => {
     const smoke = await Bun.file(new URL('./smoke.ts', import.meta.url)).text()
     const mark = /BETA_MARK = '([^']+)'/.exec(smoke)![1]!
     expect(root).toMatch(new RegExp(`VITE_BETA === '1' \\? \\(\\s*<p className="${mark}"`))
+    // Nowhere else in the app's code: a second use outside that branch would reach production's bundle.
+    const uses: string[] = []
+    for await (const f of new Bun.Glob('**/*.{ts,tsx}').scan(new URL('../../../apps/mamoru-app/src', import.meta.url).pathname)) {
+      const text = await Bun.file(new URL(`../../../apps/mamoru-app/src/${f}`, import.meta.url)).text()
+      for (const _ of text.matchAll(new RegExp(`className="${mark}"|'${mark}'`, 'g'))) uses.push(f)
+    }
+    expect(uses).toEqual(['web/routes/root.tsx'])
+  })
+  it('the word BETA alone is not the mark', async () => {
+    const r = await smokeTest('https://x', { expectBetaBadge: true, get: site(res('"BETA"', 'text/javascript'), res('{}', 'application/json')) })
+    expect(r.ok).toBe(false)
   })
   it('fails when no chunk carries the BETA badge', async () => {
     const get = async (url: string) =>
