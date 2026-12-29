@@ -97,8 +97,8 @@ export function stopRuleOf(p: Pick<PolicyVersion, 'policyId' | 'strategy'>, sett
   return stopErrors(rule).length ? none('damaged') : { stop: rule as Stop, off: null }
 }
 
-const reentryWords = (r: Stop['reentry']): string =>
-  r === 'hand' ? 'only when somebody starts its high again' : r === 'ema' ? 'when every pool is back over its 7-day average' : `as its high comes down to the current value over ${r.decayDays} days`
+const reentryWords = ({ reentry: r, floorBps }: Stop): string =>
+  r === 'hand' ? 'only when somebody starts its high again' : r === 'ema' ? 'when every pool is back over its 7-day average' : `as its high comes down to the current value over ${r.decayDays} days. The floor comes down with it, so a fall that lasts can take more than ${(10_000 - floorBps) / 100}%`
 
 /** SP-05: what a stop does and does not do, as numbers: `most` of the account in the pools at the high, and the fall of the pools between two reads that breaks the floor. */
 export function stopReach(stop: Stop): { mostPct: number; underPct: number; gapPct: number } {
@@ -108,7 +108,7 @@ export function stopReach(stop: Stop): { mostPct: number; underPct: number; gapP
 
 function ruleWords(stop: Stop): string {
   const { mostPct, underPct, gapPct } = stopReach(stop)
-  return `at each read, minutes apart, what the pools outside the Stable bucket hold over ${stop.multiplier} times what the account has above ${stop.floorBps / 100}% of its high is sold (${mostPct}% of the account at its high, or their own weight if that is less; nothing from about ${underPct}% under it). It acts at a read, not before: a fall of the pools between two reads is lost whole, and one of over ${gapPct}% goes through the floor. The account gets back in ${reentryWords(stop.reentry)}`
+  return `at each read, minutes apart, what the pools outside the Stable bucket hold over ${stop.multiplier} times what the account has above ${stop.floorBps / 100}% of its high is sold (${mostPct}% of the account at its high, or their own weight if that is less; nothing from about ${underPct}% under it). It acts at a read, not before: a fall of the pools between two reads is lost whole, and one of over ${gapPct}% goes through the floor. The account gets back in ${reentryWords(stop)}`
 }
 
 /**
