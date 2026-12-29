@@ -40,7 +40,7 @@ const key = (k: { x: bigint; y: bigint }) => ({ x: toHex(k.x, { size: 32 }), y: 
 const named = (k: { x: bigint; y: bigint }): AccountContext => ({ ...ctx, approver: key(k) })
 const flags = (any: boolean, second = false): Partial<OperatorConfig> => ({
   opsFlags: () => ({ ...allFlagsOff(), second_passkey_live: second }),
-  opsScopedFlags: () => ({ approve_any_passkey: any ? ['k'] : [] }),
+  opsScopedFlags: () => ({ approve_any_passkey: any ? ['k'] : [], guardian_recovery: ['k'] }),
 })
 const refusal = (p: Promise<unknown>) => p.then(() => null, (e: { status?: number; code?: string }) => ({ status: e.status, code: e.code }))
 const NOT_OWNER = { status: 409, code: 'SIGNER_NOT_OWNER' }
@@ -679,11 +679,32 @@ describe('RC-04: what is checked right before the send, by itself', () => {
         return left
       }
       const said = (await quiet(() => r.submit(b, named(K2), sign(b.t as never, K2)).then(() => null, (e: Error & { code?: string }) => e))).out
-      expect([name, said?.code, said?.message]).toEqual([name, 'RECOVERY_PENDING', 'a recovery is waiting on this account: cancel it first, then try again. This approval is used up: approve again'])
+      expect([name, said?.code, said?.message]).toEqual([name, 'RECOVERY_PENDING', 'a recovery is waiting on this account: cancel it first. This was not sent, and the approval is used up: approve again'])
       expect(targets(b)).toEqual([SIGNER_FACTORY])
       // The proxy was paid for, so the approval is spent.
       expect(await go(r, b)).toEqual(NOT_FOUND)
     }
+  })
+
+  test('the /ops flag turned off while the proxy is created ends a set-up there, with nothing recorded; turned off before, it leaves the approval as it was', async () => {
+    const r = row('set up the recovery file')
+    const offered = { now: true }
+    const cfg = { ...flags(true), opsScopedFlags: () => ({ approve_any_passkey: ['k'], guardian_recovery: offered.now ? ['k'] : [] }) }
+    const b = await uncreated(r, cfg)
+    const send = () => quiet(() => r.submit(b, named(K2), sign(b.t as never, K2)).then(() => null, (e: Error & { code?: string }) => [e.code, e.message])).then((x) => x.out)
+    offered.now = false
+    expect([await send(), targets(b)]).toEqual([['GUARDIAN_NOT_OFFERED', 'recovery cannot be set up for this account now'], []])
+    offered.now = true
+    const wait = lag(r, b)
+    wait.set(P2.toLowerCase(), 2)
+    const get = wait.get.bind(wait)
+    wait.get = (k) => {
+      const left = get(k)
+      if (sends(b) && left === 1) offered.now = false
+      return left
+    }
+    expect([await send(), targets(b), b.w.state.accounts.k!.guardian]).toEqual([['GUARDIAN_NOT_OFFERED', 'recovery cannot be set up for this account now. This was not sent, and the approval is used up: approve again'], [SIGNER_FACTORY], undefined])
+    expect(await go(r, b)).toEqual(NOT_FOUND)
   })
 
   test('a signer added on Ethereum: what stops the proxy before it is sent is said as it is', async () => {

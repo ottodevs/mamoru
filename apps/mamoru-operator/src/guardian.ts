@@ -68,8 +68,8 @@ export const GUARDIAN_PREPARE_TTL_MS = 5 * 60_000
 /** A setup's: the owner approves it, then downloads the recovery file and opens it again with its password, and only then is it sent. */
 export const GUARDIAN_SETUP_TTL_MS = 30 * 60_000
 /**
- * Accounts that can have a setup held at once, and accounts that can have a removal: each kind has its own places. Cancels are never
- * refused for lack of one. Each prepare looks at all that is held, which is meant for some hundreds of accounts (otto/mamoru#642).
+ * 200 accounts can have a setup held at once, and 200 a removal. Cancels have no such limit, on purpose: nobody else's approvals keep an
+ * owner from one. Each prepare looks at all that is held, which is meant for some hundreds of accounts (otto/mamoru#642).
  */
 export const GUARDIAN_MAX_PREPARED = 200
 /**
@@ -84,15 +84,21 @@ function refuse(status: number, code: string, message: string, txHash?: Hex): ne
   throw new BackupOwnerRefusal(status, code, message, txHash)
 }
 
-const RECOVERY_WAITS = 'a recovery is waiting on this account: cancel it first, then try again'
+const RECOVERY_WAITS = 'a recovery is waiting on this account: cancel it first'
 const NOT_KNOWN = 'that approval is not held any more: approve again'
 const NOT_WAITING = 'that recovery is not waiting any more: look at your account again'
-const STALE = 'your Safe is not as it was when this was prepared: try again'
+const STALE = 'your Safe is not as it was when this was prepared: approve again'
 
-/** What stops a send once its approval is spent: the same reason, and that the signature is no use any more. */
+/**
+ * What stops a send once its approval is spent and before the Safe's transaction leaves: the same reason, without what it says to do, and
+ * that the signature is no use any more. An error with no code of its own is told as a send that failed, and is in the log.
+ */
 function spent(e: unknown): never {
-  if (e instanceof BackupOwnerRefusal) throw new BackupOwnerRefusal(e.status, e.code, `${e.message}. This approval is used up: approve again`, e.txHash)
-  throw e
+  const { status, code } = (e ?? {}) as { status?: unknown; code?: unknown }
+  const known = e instanceof Error && typeof status === 'number' && typeof code === 'string'
+  if (!known) console.error('[guardian] stopped after its approval was spent:', e instanceof Error ? e.message.split('\n')[0] : String(e))
+  const why = known ? e.message.replace(/(?:[:;,] nothing (?:was sent|changed))?(?:[:;,] (?:then )?(?:try|approve) again(?: in a minute| later)?)?$/, '') : 'this could not be finished'
+  return refuse(known ? (status as number) : 502, known ? (code as string) : 'GUARDIAN_SEND_FAILED', `${why}. This was not sent, and the approval is used up: approve again`)
 }
 
 /** otto/mamoru#594: 'remove' revokes the recovery file on the module, signed by the passkey. */
@@ -141,7 +147,7 @@ export type GuardianToSign = {
  */
 export type GuardianDone = { state: 'done'; action: GuardianAction; chainId: number; safe: Address; status: GuardianStatusJson; txHash?: Hex; cancelled?: { module: string; executeAfter: string }; remaining?: string }
 
-type Prepared = { prepareId: string; action: GuardianAction; accountKey: string; safe: Address; guardian: Address | null; tx: SafeTx; safeTxHash: Hex; expires: number; /** The recovery module it is about. */ module: Address; /** A trusted Safe, checked again right before the send. */ safeGuardian?: boolean; /** setup only: what was asked for, what it does, and the guardians the Safe has once it landed. */ asked?: GuardianAsked; change?: GuardianChange; holds?: Address[]; /** remove only. */ prev?: Address; remaining?: bigint }
+type Prepared = { prepareId: string; /** Which request it was, of all: the order is by when each was asked for. */ turn: number; action: GuardianAction; accountKey: string; safe: Address; guardian: Address | null; tx: SafeTx; safeTxHash: Hex; expires: number; /** The recovery module it is about. */ module: Address; /** A trusted Safe, checked again right before the send. */ safeGuardian?: boolean; /** setup only: what was asked for, what it does, and the guardians the Safe has once it landed. */ asked?: GuardianAsked; change?: GuardianChange; holds?: Address[]; /** remove only. */ prev?: Address; remaining?: bigint }
 
 export type GuardianRelayDeps = {
   chainId: number
@@ -190,6 +196,8 @@ const setupHolds = (r: GuardianRead, module: Address, holds: readonly Address[])
 /** One chain's relay. The Operator decides first whether the account may take a guardian (`guardianGate`). */
 export class GuardianRelay {
   private readonly prepared = new Map<string, Prepared>()
+  /** How many approvals were asked for: each takes its number before anything is read for it. */
+  private turns = 0
   private readonly wait: (module: Address) => Promise<number>
   private readonly now: () => number
 
@@ -269,6 +277,7 @@ export class GuardianRelay {
   }
 
   async prepareSetup(account: GuardianAccount, body: GuardianPrepareBody): Promise<GuardianToSign> {
+    const turn = ++this.turns
     const safeGuardian = (body?.proof as { kind?: unknown } | undefined)?.kind === 'safe'
     const asked = this.askedOf(body, account.safe, safeGuardian)
     const guardian = (asked.file ?? asked.team)!
@@ -294,7 +303,7 @@ export class GuardianRelay {
     })
     const holds = holdsAfter(now, change)
     await this.checkTeams(holds, account.safe, now.owners)
-    return this.hold(account, 'setup', guardian, setup.tx, setup.safeTxHash, change.module, { guardian, guardians: change.add, enables: setup.enables, ...(change.from ? { from: change.from } : {}), waitSeconds }, { asked, change, holds, ...(safeGuardian ? { safeGuardian } : {}) })
+    return this.hold(turn, account, 'setup', guardian, setup.tx, setup.safeTxHash, change.module, { guardian, guardians: change.add, enables: setup.enables, ...(change.from ? { from: change.from } : {}), waitSeconds }, { asked, change, holds, ...(safeGuardian ? { safeGuardian } : {}) })
   }
 
   /** What a setup asks for. The team's Safe is asked for by name and never by address, and never with a Safe of the owner's own. */
@@ -358,6 +367,7 @@ export class GuardianRelay {
    * with more, nothing here chooses. The answer says when the recovery it stops ends, for the page to compare.
    */
   async prepareCancel(account: GuardianAccount, body: { module?: unknown } = {}): Promise<GuardianToSign> {
+    const turn = ++this.turns
     const module = body?.module === undefined ? await this.onlyOneWaiting(account.safe) : preparedModule(body.module, this.deps.registry)
     if (!module) refuse(400, 'BAD_REQUEST', 'that is not a recovery module of this network')
     const read = await this.read(account.safe, module!)
@@ -366,7 +376,7 @@ export class GuardianRelay {
     if (!r || !r.request) refuse(409, 'NO_RECOVERY_PENDING', NOT_WAITING)
     await this.signerOf(account, r!.owners)
     const tx = cancelRecoveryTx(r!.nonce, module!)
-    return this.hold(account, 'cancel', null, tx, safeTxHashOf(account.safe, this.deps.chainId, tx), module!, { executeAfter: r!.request!.executeAfter.toString() })
+    return this.hold(turn, account, 'cancel', null, tx, safeTxHashOf(account.safe, this.deps.chainId, tx), module!, { executeAfter: r!.request!.executeAfter.toString() })
   }
 
   /** The module of the one request seen waiting on this Safe, whatever else could not be read. */
@@ -385,6 +395,7 @@ export class GuardianRelay {
    * when the Safe would be left with one way to sign and none to recover (guardianMethods after the removal).
    */
   async prepareRemove(account: GuardianAccount, body: { guardian?: unknown }): Promise<GuardianToSign> {
+    const turn = ++this.turns
     if (typeof body?.guardian !== 'string' || !isAddress(body.guardian, { strict: false })) refuse(400, 'BAD_REQUEST', 'the recovery file is not an address')
     const guardian = getAddress(body.guardian as string)
     const read = await this.read(account.safe)
@@ -392,28 +403,20 @@ export class GuardianRelay {
     const r = safeOf(read)
     if (!r) refuse(409, 'GUARDIAN_SAFE_NOT_DEPLOYED', 'this Safe is not created yet: nothing to sign here')
     await this.signerOf(account, r!.owners)
-    const prev = prevGuardianOf(r!.guardians, guardian)
-    if (!prev) refuse(409, 'GUARDIAN_ABSENT', 'this recovery file is not on your account')
-    if (r!.requests.length) refuse(409, 'RECOVERY_PENDING', RECOVERY_WAITS)
-    const rest = r!.guardians.filter((g) => !isAddressEqual(g, guardian))
-    const remaining = BigInt(rest.length)
-    if (!guardianMethods({ ...r!, guardians: rest, guardianThreshold: remaining > 0n ? 1n : 0n }).ok) refuse(409, 'GUARDIAN_LAST_METHOD', 'removing the recovery file would leave one way to sign and no way to recover: add another signer first')
-    const tx = revokeGuardianTx(prev!, guardian, remaining, r!.nonce, r!.module)
-    if (!isRevokeGuardianOnly(tx, prev!, guardian, remaining, r!.module)) throw new Error('guardian: the planned transaction is not the removal alone')
-    return this.hold(account, 'remove', guardian, tx, safeTxHashOf(account.safe, this.deps.chainId, tx), r!.module, { guardian, prev: prev!, remaining: remaining.toString() }, { prev: prev!, remaining })
+    if (r!.requests.length) refuse(409, 'RECOVERY_PENDING', `${RECOVERY_WAITS}, then try again`)
+    const { tx, prev, remaining } = this.planRemoval(r!, guardian)
+    return this.hold(turn, account, 'remove', guardian, tx, safeTxHashOf(account.safe, this.deps.chainId, tx), r!.module, { guardian, prev, remaining: remaining.toString() }, { prev, remaining })
   }
 
-  /** What the account holds, the one asked for longest ago first, and how many others hold one of `action`. The ones whose time is over go. */
-  private holding(accountKey: string, action: GuardianAction): { mine: Prepared[]; others: number } {
-    const now = this.now()
-    const mine: Prepared[] = []
-    const others = new Set<string>()
-    for (const [id, p] of this.prepared) {
-      if (p.expires < now) this.prepared.delete(id)
-      else if (p.accountKey === accountKey) mine.push(p)
-      else if (p.action === action) others.add(p.accountKey)
-    }
-    return { mine, others: others.size }
+  /** The removal of `guardian` from the Safe as it was read, by the account rule: with one way to sign, a way to recover stays. */
+  private planRemoval(r: SafeNow, guardian: Address): { tx: SafeTx; prev: Address; remaining: bigint } {
+    const prev = prevGuardianOf(r.guardians, guardian) ?? refuse(409, 'GUARDIAN_ABSENT', 'this recovery file is not on your account')
+    const rest = r.guardians.filter((g) => !isAddressEqual(g, guardian))
+    const remaining = BigInt(rest.length)
+    if (!guardianMethods({ ...r, guardians: rest, guardianThreshold: remaining > 0n ? 1n : 0n }).ok) refuse(409, 'GUARDIAN_LAST_METHOD', 'removing the recovery file would leave one way to sign and no way to recover: add another signer first')
+    const tx = revokeGuardianTx(prev, guardian, remaining, r.nonce, r.module)
+    if (!isRevokeGuardianOnly(tx, prev, guardian, remaining, r.module)) throw new Error('guardian: the planned transaction is not the removal alone')
+    return { tx, prev, remaining }
   }
 
   /**
@@ -423,25 +426,25 @@ export class GuardianRelay {
    *
    * What ends one: its time (GUARDIAN_PREPARE_TTL_MS, or GUARDIAN_SETUP_TTL_MS for a setup) from when it was last asked for, its own send
    * (`submit` says from where on), `forget`, a restart, and more than GUARDIAN_MAX_OWN of its kind, when the one asked for longest ago goes.
-   *
-   * With a cancel held, the Safe is read once more before a setup or a removal is, so that a recovery is told now and not at the send.
+   * `turn` says which was asked for before which, and not whose reads came back first: one that was slow never ends a newer one, and is
+   * the one that goes when it is the oldest.
    */
-  private async hold(account: GuardianAccount, action: GuardianAction, guardian: Address | null, tx: SafeTx, safeTxHash: Hex, module: Address, extra: Pick<GuardianToSign, 'guardian' | 'guardians' | 'enables' | 'from' | 'waitSeconds' | 'executeAfter' | 'prev' | 'remaining'>, own: Pick<Prepared, 'asked' | 'change' | 'holds' | 'safeGuardian' | 'prev' | 'remaining'> = {}): Promise<GuardianToSign> {
+  private hold(turn: number, account: GuardianAccount, action: GuardianAction, guardian: Address | null, tx: SafeTx, safeTxHash: Hex, module: Address, extra: Pick<GuardianToSign, 'guardian' | 'guardians' | 'enables' | 'from' | 'waitSeconds' | 'executeAfter' | 'prev' | 'remaining'>, own: Pick<Prepared, 'asked' | 'change' | 'holds' | 'safeGuardian' | 'prev' | 'remaining'> = {}): GuardianToSign {
+    const now = this.now()
+    for (const [id, p] of this.prepared) if (p.expires < now) this.prepared.delete(id)
+    const all = [...this.prepared.values()]
     const cancels = action === 'cancel'
-    if (!cancels && this.holding(account.accountKey, action).mine.some((p) => p.action === 'cancel')) {
-      const now = safeOf(await this.read(account.safe)) ?? refuse(503, 'GUARDIAN_READ_UNAVAILABLE', 'your Safe could not be read just now: nothing was prepared, try again in a minute')
-      if (now.requests.length) refuse(409, 'RECOVERY_PENDING', RECOVERY_WAITS)
-      if (now.nonce !== tx.nonce) refuse(409, 'GUARDIAN_STALE', STALE)
-    }
-    const { mine, others } = this.holding(account.accountKey, action)
-    if (!cancels && others >= GUARDIAN_MAX_PREPARED) refuse(503, 'GUARDIAN_BUSY', 'too many approvals are waiting: try again later')
-    const kind = mine.filter((p) => p.action === action && (!cancels || isAddressEqual(p.module, module)))
+    if (!cancels && new Set(all.flatMap((p) => (p.action === action && p.accountKey !== account.accountKey ? [p.accountKey] : []))).size >= GUARDIAN_MAX_PREPARED) refuse(503, 'GUARDIAN_BUSY', 'too many approvals are waiting: try again later')
+    const kind = all.filter((p) => p.accountKey === account.accountKey && p.action === action && (!cancels || isAddressEqual(p.module, module)))
     const same = cancels ? kind.find((p) => p.safeTxHash === safeTxHash) : undefined
-    const goes = same ?? (kind.length >= GUARDIAN_MAX_OWN ? kind[0] : undefined)
-    if (goes) this.prepared.delete(goes.prepareId)
+    if (!same && kind.length >= GUARDIAN_MAX_OWN) {
+      const oldest = kind.reduce((a, b) => (b.turn < a.turn ? b : a))
+      if (turn < oldest.turn) refuse(503, 'GUARDIAN_BUSY', 'newer approvals of your account were asked for meanwhile: try again')
+      this.prepared.delete(oldest.prepareId)
+    }
     const prepareId = same?.prepareId ?? toHex(randomBytes(16)).slice(2)
-    const expires = this.now() + (action === 'setup' ? GUARDIAN_SETUP_TTL_MS : GUARDIAN_PREPARE_TTL_MS)
-    this.prepared.set(prepareId, { prepareId, action, accountKey: account.accountKey, safe: account.safe, guardian, tx, safeTxHash, expires, module, ...own })
+    const expires = now + (action === 'setup' ? GUARDIAN_SETUP_TTL_MS : GUARDIAN_PREPARE_TTL_MS)
+    this.prepared.set(prepareId, { prepareId, turn: Math.max(turn, same?.turn ?? 0), action, accountKey: account.accountKey, safe: account.safe, guardian, tx, safeTxHash, expires, module, ...own })
     return {
       prepareId,
       action,
@@ -459,15 +462,16 @@ export class GuardianRelay {
    * Sends the held transaction of `action` with the passkey's signature over its hash.
    *
    * The Safe is read to know who signs, the signature is checked, and then the Safe is read again: that second read decides, since a
-   * recovery can start while the signature is checked, and it does not move the nonce. Until this approval is spent, right before the
-   * first transaction that is paid for, everything here only reads. So whatever refuses before that leaves it held: a signature that is
-   * not good, a Safe that is not read or not as it was, a recovery that waits, a check or a simulation that fails, and "done already",
-   * where nothing was sent. The same signature can be sent again while its time lasts. After it was spent nobody can use it again,
-   * whatever became of the send.
+   * recovery can start while the signature is checked, and it does not move the nonce. A setup or a removal is not sent when either of
+   * the two shows a recovery. Until this approval is spent, right before the first transaction that is paid for, everything here only
+   * reads. So whatever refuses before that leaves it held: a signature that is not good, a Safe that is not read or not as it was, a
+   * recovery that waits, or none for a cancel, a check or a simulation that fails, and "done already", where nothing was sent. The same
+   * signature can be sent again while its time lasts. Once it is spent nobody can use it again, whatever becomes of the send: with a
+   * passkey whose proxy has to be created first, a wrong or a missing read after that costs the approval.
    *
    * `gate` is asked right before it is spent, with nothing to wait for in between. `onSend` runs right before the transaction is
    * broadcast, with the guardian and the Safe nonce it spends: from that moment the setup may land whatever the send answers, so the
-   * caller records it (fail closed) before it can.
+   * caller asks its gate again and records it (fail closed) before it can.
    */
   async submit(account: GuardianAccount, action: GuardianAction, body: OwnerSignature, onSend?: (p: { guardian: Address | null; nonce: bigint }) => void, gate?: () => void): Promise<GuardianDone> {
     const good = (): Prepared => {
@@ -490,7 +494,8 @@ export class GuardianRelay {
     const at = action === 'cancel' ? held.module : undefined
     const look = async () => safeOf(await this.read(account.safe, at)) ?? refuse(503, 'GUARDIAN_READ_UNAVAILABLE', 'your Safe could not be read just now: nothing was sent, try again in a minute')
     // Which owner the approving passkey is depends on the Safe's owners now (spec 018 RC-03).
-    const { signer, create } = await this.signerOf(account, (await look()).owners)
+    const first = await look()
+    const { signer, create } = await this.signerOf(account, first.owners)
     let signature: Hex
     try {
       signature = approvalSignature(body, held.safeTxHash, signer, this.deps.registry)
@@ -501,11 +506,12 @@ export class GuardianRelay {
     if (!(await verifyApproval(signature!, held.safeTxHash, signer, this.deps.registry))) refuse(400, 'BAD_SIGNATURE', 'the passkey signature does not match this account and transaction')
     let now = await look()
     const gone = (x: SafeNow) => isAddressEqual(x.module, held.module) && !x.guardians.some((g) => isAddressEqual(g, held.guardian!))
-    const has = (x: SafeNow) => (action === 'setup' ? setupHolds(x, held.module, held.holds!) : action === 'remove' ? gone(x) : !x.request)
+    // Of a cancel nothing shows that it was this one, so it is done only when it ran.
+    const has = (x: SafeNow) => (action === 'setup' ? setupHolds(x, held.module, held.holds!) : action === 'remove' && gone(x))
     if (has(now)) return await this.done(held, account, now)
+    // Seen once is enough: the read that does not show it can be of a node that is behind.
+    if (action !== 'cancel' && first.requests.length) refuse(409, 'RECOVERY_PENDING', `${RECOVERY_WAITS}, then approve again`)
     await this.stillAsHeld(account, held, now, signer)
-    // A trusted Safe is read again right before the send: its owners or modules may have changed since the prepare.
-    if (action === 'setup' && held.safeGuardian) await this.checkSafeGuardian(account.safe, held.guardian!, now.owners)
     const exec = execTransactionData(held.tx, signature!)
     await this.simulate(account.safe, exec, create)
     // Still held and in time, still allowed, and spent: with no await in between, so two good sends at once are one.
@@ -525,7 +531,11 @@ export class GuardianRelay {
     }
     let sent: { hash: Hex; receipt: TransactionReceipt } | null = null
     let hash: Hex | undefined
-    onSend?.({ guardian: held.guardian, nonce: held.tx.nonce })
+    try {
+      onSend?.({ guardian: held.guardian, nonce: held.tx.nonce })
+    } catch (e) {
+      spent(e)
+    }
     try {
       sent = await this.deps.send({ to: account.safe, data: exec }, (h) => (hash = h))
       hash = sent.hash
@@ -533,15 +543,21 @@ export class GuardianRelay {
       // A send that errored may still have landed: the chain decides.
       console.error(`[guardian] ${account.accountKey.slice(0, 8)} ${action} send:`, e instanceof Error ? e.message.split('\n')[0] : String(e))
     }
-    const r = safeOf(await this.read(account.safe, at))
-    // Its receipt shows that the Safe ran this exact hash: it is done, whatever can be read after it. Of a cancel also with a
-    // request there: a new one may have started right after it, which is the next to cancel, and the status below shows it.
+    // On every module: of a cancel, also for the request that waits on another one.
+    const read = await this.read(account.safe)
+    const r = safeOf(read)
+    // Its receipt shows that the Safe ran this exact hash. A cancel is done then, whatever can be read after it, also with a request
+    // there: a new one may have started right after it, which is the next to cancel, and the status shows it. A setup or a removal is
+    // done when the Safe shows it, or when it ran and the Safe is not read.
     const ran = !!sent && executed(sent.receipt, account.safe, held.safeTxHash)
-    if (!(r ? has(r) || (action === 'cancel' && ran) : ran)) {
+    if (!(r && action !== 'cancel' ? has(r) : ran)) {
       const undone = sent?.receipt.status === 'reverted'
       const what = action === 'cancel' ? 'the cancel' : 'this change'
+      const waits = action === 'cancel' && read.kind !== 'none' && (read.requests ?? []).some((q) => isAddressEqual(q.module, held.module))
       // Nothing was signed, or its receipt says that it was undone, and the Safe is as before: nothing changed.
-      if (r && (!hash || undone)) refuse(502, 'GUARDIAN_SEND_FAILED', action === 'setup' ? 'setting up your recovery file did not go through; nothing changed, approve again' : action === 'remove' ? 'removing your recovery file did not go through; nothing changed, approve again' : 'the cancel did not go through; the recovery still waits, approve again now')
+      if (waits && (!hash || undone)) refuse(502, 'GUARDIAN_SEND_FAILED', 'the cancel did not go through; the recovery still waits, approve again now')
+      if (r && action === 'cancel' && (!hash || undone)) refuse(409, 'NO_RECOVERY_PENDING', NOT_WAITING)
+      if (r && (!hash || undone)) refuse(502, 'GUARDIAN_SEND_FAILED', action === 'setup' ? 'setting up your recovery file did not go through; nothing changed, approve again' : 'removing your recovery file did not go through; nothing changed, approve again')
       // With the Safe not read, only what became of the send is said, and nothing of the account: somebody else may have changed it.
       const again = 'your account could not be read just now: look at it again before you approve once more'
       if (!hash) refuse(502, 'GUARDIAN_SEND_FAILED', `${what} was not sent, and ${again}`)
@@ -552,18 +568,22 @@ export class GuardianRelay {
     if (sent && !ran) console.error(`[guardian] ${account.accountKey.slice(0, 8)} ${action} state on chain but no ExecutionSuccess for ${held.safeTxHash} in ${sent.hash}`)
     // The one it stopped is the one that was there right before it was sent.
     const stopped = ran && action === 'cancel' ? now.request : null
-    return await this.done(held, account, r ?? { kind: 'unread', error: 'not read after it was sent' }, hash, stopped)
+    return await this.done(held, account, read.kind === 'none' ? { kind: 'unread', error: 'a Safe that just ran it is not there' } : read, hash, stopped)
   }
 
   /**
-   * Before anything is paid: what was signed is still what there is to do on the Safe as it is now. Nothing changes under a
-   * recovery that waits, on whatever module, but its own cancel; and a setup is planned again, so a module turned on or a
-   * guardian added since ends it even where the Safe would run it. The team's Safe is read again too: its people may have changed.
+   * Before each simulation: what was signed is still what there is to do on the Safe as it is now. Nothing changes under a recovery
+   * that waits, on whatever module, but its own cancel, which needs one there. A removal is worked out again by the same rule, and a
+   * setup is planned again, so a module turned on or a guardian added since ends it even where the Safe would run it. A Safe that is
+   * to be the guardian, the owner's or the team's, is read again too: its people or its modules may have changed.
    */
   private async stillAsHeld(account: GuardianAccount, held: Prepared, now: SafeNow, signer: ApprovingSigner): Promise<void> {
-    if (held.action !== 'cancel' && now.requests.length) refuse(409, 'RECOVERY_PENDING', RECOVERY_WAITS)
+    if (held.action !== 'cancel' && now.requests.length) refuse(409, 'RECOVERY_PENDING', `${RECOVERY_WAITS}, then approve again`)
+    if (held.action === 'cancel' && !now.request) refuse(409, 'NO_RECOVERY_PENDING', NOT_WAITING)
     if (now.nonce !== held.tx.nonce || (held.action === 'remove' && !isAddressEqual(now.module, held.module))) refuse(409, 'GUARDIAN_STALE', STALE)
+    if (held.action === 'remove' && safeTxHashOf(account.safe, this.deps.chainId, this.planRemoval(now, held.guardian!).tx) !== held.safeTxHash) refuse(409, 'GUARDIAN_STALE', STALE)
     if (held.action !== 'setup') return
+    if (held.safeGuardian) await this.checkSafeGuardian(account.safe, held.guardian!, now.owners)
     await this.checkTeams(held.holds!, account.safe, now.owners)
     // Who may stay beside it is asked again too: the file that is there may have a contract's code by now, or not be this account's.
     const beside = await this.besideOf(account, held.asked!, now.guardians, !!held.safeGuardian)
@@ -575,16 +595,15 @@ export class GuardianRelay {
     if (holds.length !== held.holds!.length || !holds.every((g) => among(g, held.holds!))) refuse(409, 'GUARDIAN_STALE', STALE)
   }
 
-  /** The answer once it is done, with the account's status: of a cancel read again on every module, for the request that waits on another. */
+  /** The answer once it is done, with the account's status as read after it. */
   private async done(held: Prepared, account: GuardianAccount, read: GuardianRead, txHash?: Hex, stopped: RecoveryRequest | null = null): Promise<GuardianDone> {
     const { action, module, remaining } = held
-    const r = action === 'cancel' ? await this.read(account.safe) : read
     return {
       state: 'done',
       action,
       chainId: this.deps.chainId,
       safe: account.safe,
-      status: guardianStatusJson(this.deps.chainId, account.safe, r, await this.waitOf(r), this.deps.registry),
+      status: guardianStatusJson(this.deps.chainId, account.safe, read, await this.waitOf(read), this.deps.registry),
       ...(txHash ? { txHash } : {}),
       ...(stopped ? { cancelled: { module: module.toLowerCase(), executeAfter: stopped.executeAfter.toString() } } : {}),
       ...(remaining !== undefined ? { remaining: remaining.toString() } : {}),
@@ -609,7 +628,7 @@ export class GuardianRelay {
     try {
       ;[code, singleton, handler] = await Promise.all([client.getCode({ address: guardian }), client.getStorageAt({ address: guardian, slot: pad('0x00', { size: 32 }) }), client.getStorageAt({ address: guardian, slot: SAFE_FALLBACK_HANDLER_SLOT })])
     } catch {
-      refuse(503, 'GUARDIAN_READ_UNAVAILABLE', 'that address could not be read just now: nothing was prepared, try again in a minute')
+      refuse(503, 'GUARDIAN_READ_UNAVAILABLE', 'that address could not be read just now: try again in a minute')
     }
     if (!code || code === '0x') refuse(400, 'GUARDIAN_NOT_A_SAFE', 'that address is not a Safe on Base: there is no contract there')
     // A storage word holds an address in its low 20 bytes.
@@ -640,7 +659,7 @@ export class GuardianRelay {
         (client.readContract({ address: guardian, abi: safeAbi, functionName: 'getModulesPaginated', args: [SENTINEL, 10n] }) as Promise<readonly [readonly Address[], Address]>).then((r) => r[0]),
       ])
     } catch {
-      refuse(503, 'GUARDIAN_READ_UNAVAILABLE', 'that Safe could not be read just now: nothing was prepared, try again in a minute')
+      refuse(503, 'GUARDIAN_READ_UNAVAILABLE', 'that Safe could not be read just now: try again in a minute')
     }
     if (ownerCodes!.some((c) => !!c && c !== '0x')) refuse(400, 'GUARDIAN_NOT_INDEPENDENT', 'one owner of that Safe is a contract: use a Safe whose owners are people\'s own wallets')
     // No module: a module could approve for the Safe without its owners.
@@ -683,7 +702,7 @@ export class GuardianRelay {
       console.error('[guardian] createSigner:', e instanceof Error ? e.message.split('\n')[0] : String(e))
       return null
     })
-    if (sent?.receipt.status !== 'success') refuse(502, 'SIGNER_CREATE_FAILED', 'this did not go through; nothing changed, try again')
+    if (sent?.receipt.status !== 'success') refuse(502, 'SIGNER_CREATE_FAILED', 'your passkey could not be made ready on this network')
     if (!(await signerSeen(this.deps.client, signer, this.deps.registry, this.deps.sleep))) refuse(UNREAD.status, UNREAD.code, UNREAD.message)
   }
 

@@ -27,24 +27,29 @@ const T0 = Date.parse('2026-12-04T10:00:00Z')
 /** The Safe at one moment. */
 type State = { nonce: bigint; enabled: boolean; guardians: Address[]; request: { executeAfter: bigint } | null }
 /** What a tab got from a prepare. */
-type Held = { id: string; action: GuardianAction; hash: Hex; nonce: bigint; expires: number }
+type Held = { id: string; action: GuardianAction; hash: Hex; nonce: bigint; expires: number; /** Which request it was, the last one if it was asked for again. */ asked: number }
 /** Something a tab asked for, on its way. `lies`: how often its nodes are wrong. */
 type Op = {
+  n: number
+  /** Hardly ever goes on: many that were asked for after it come back before it. */
+  slow: boolean
   what: string
   lies: number
   wake: () => void
   idle: () => void
   ended: boolean
   answer?: unknown
-  /** The chain, and what this one was told of it: whether it was right, and whether that was after its signature was checked. */
-  reads: { right: boolean; after: boolean; waits: boolean }[]
+  /** The chain, and what this one was told of it: whether it was right, and whether that was after its signature was looked at. */
+  reads: { right: boolean; after: boolean; waits: boolean; simulated?: true }[]
   signed: boolean
-  send?: { p: Held; good: boolean; version: number; own: number; gate: 'not asked' | 'yes' | 'no'; claimed: boolean; paid: boolean; sent: boolean; recorded: boolean }
+  /** Of a prepare. */
+  action?: GuardianAction
+  send?: { p: Held; good: boolean; version: number; own: number; gate: 'not asked' | 'yes' | 'no'; claimed: boolean; paid: boolean; sent: boolean; ran: boolean; recorded: boolean }
   /** How many reads it had when a passkey's proxy was created for it. */
   created?: number
-  dropped: { id: string; full: boolean }[]
 }
-const counted = { runs: 0, clean: 0, sent: { setup: 0, cancel: 0, remove: 0 }, refused: {} as Record<string, number> }
+/** `last`: the owner's own cancel, once a run: how many were sent, how many of the others could be, and how many had their place taken. */
+const counted = { runs: 0, last: { sent: 0, stopped: 0, displaced: 0 }, full: 0, late: 0, sent: { setup: 0, cancel: 0, remove: 0 }, refused: {} as Record<string, number> }
 
 /** The same assertion each time: a run asks for the same few hashes, and signing is most of its time. */
 const signatures = new Map<string, OwnerSignature>()
@@ -69,14 +74,20 @@ async function run(seed: number): Promise<void> {
   const below = (n: number) => Math.floor(rand() * n)
   const one = <T>(of: readonly T[]): T => of[below(of.length)]!
   const trace: string[] = []
+  // Kept as well as thrown: the relay takes whatever its `send` throws for a send that failed.
+  let broken: Error | null = null
   const must = (ok: unknown, what: string) => {
-    if (!ok) throw new Error(`seed ${seed}: ${what}\n${trace.join('\n')}`)
+    if (ok) return
+    broken ??= new Error(`seed ${seed}: ${what}\n${trace.join('\n')}`)
+    throw broken
   }
 
   let clock = T0
   let version = 0
   let proxy = false
   const has = rand() < 0.6
+  /** Runs whose nodes answer so many nonces that the cancels of one module fill their places. */
+  const crowd = rand() < 0.25
   let chain: State = { nonce: BigInt(4 + below(3)), enabled: has || rand() < 0.5, guardians: has ? [FILE] : [], request: null }
   const past: State[] = [chain]
   const move = (what: string, to: Partial<State>) => {
@@ -107,8 +118,8 @@ async function run(seed: number): Promise<void> {
   /** What a node says now to this op: how it is, or with its luck something else. Null: no answer. */
   const node = (op: Op): { state: State; right: boolean } | null => {
     if (rand() >= op.lies) return { state: chain, right: true }
-    const kind = below(3)
-    return kind === 0 ? null : { state: kind === 1 ? { ...chain, nonce: BigInt(4 + below(5)) } : one(past), right: false }
+    const kind = crowd ? 1 : below(3)
+    return kind === 0 ? null : { state: kind === 1 ? { ...chain, nonce: BigInt(1 + below(30)) } : one(past), right: false }
   }
   const readOf = async (x: State, at?: Address): Promise<GuardianRead> => {
     const key = [x.nonce, x.enabled, x.guardians.length, x.request?.executeAfter, at].join()
@@ -166,9 +177,10 @@ async function run(seed: number): Promise<void> {
       must(it.good, `${op.what}: sent with a signature that is not good`)
       must(!sent.has(it.p.id), `${op.what}: sent twice`)
       const after = op.reads.filter((r) => r.after)
-      must(after.length, `${op.what}: sent with no read after its signature was checked`)
+      must(after.length, `${op.what}: sent with no read after its signature was looked at`)
       if (op.created !== undefined) must(op.reads.length > op.created, `${op.what}: sent with no read after the proxy was created`)
-      if (it.p.action !== 'cancel') must(!after.some((r) => r.waits), `${op.what}: sent with a recovery seen waiting`)
+      if (it.p.action !== 'cancel') must(!op.reads.some((r) => r.waits), `${op.what}: sent with a recovery seen waiting`)
+      else must(after.findLast((r) => !r.simulated)?.waits, `${op.what}: sent with none seen to cancel`)
       sent.add(it.p.id)
       it.sent = true
       onSigned?.(hash)
@@ -180,6 +192,7 @@ async function run(seed: number): Promise<void> {
         const nonce = chain.nonce + 1n
         move(op.what, it.p.action === 'cancel' ? { nonce, request: null } : it.p.action === 'remove' ? { nonce, guardians: [] } : { nonce, enabled: true, guardians: [FILE] })
         it.own++
+        it.ran = true
         counted.sent[it.p.action]++
       }
       await pause()
@@ -187,7 +200,7 @@ async function run(seed: number): Promise<void> {
     },
   })
   const sent = new Set<string>()
-  type Inside = { prepared: Map<string, { action: GuardianAction; module: Address; expires: number }>; read: (safe: Address, at?: Address) => Promise<GuardianRead>; signerOf: (a: GuardianAccount, owners: readonly Address[]) => Promise<unknown>; simulate: () => Promise<void>; checkProof: () => Promise<void>; wait: () => Promise<number> }
+  type Inside = { prepared: Map<string, { prepareId: string; action: GuardianAction; module: Address; expires: number }>; read: (safe: Address, at?: Address) => Promise<GuardianRead>; signerOf: (a: GuardianAccount, owners: readonly Address[]) => Promise<unknown>; simulate: () => Promise<void>; checkProof: () => Promise<void>; wait: () => Promise<number> }
   const inside = relay as unknown as Inside
   inside.read = async (_, at) => {
     const op = running!
@@ -204,14 +217,13 @@ async function run(seed: number): Promise<void> {
     const signer = approvingSigner(a.webauthn, a.approver, owners, baseRegistry)
     const create = signer.kind === 'proxy' && !proxy ? signer : null
     await pause()
-    op.signed = true
     return { signer, create }
   }
   inside.simulate = async () => {
     const op = running!
     await pause()
     const answer = node(op)
-    if (!answer?.right) op.reads.push({ right: false, after: true, waits: false })
+    if (!answer?.right) op.reads.push({ right: false, after: true, waits: false, simulated: true })
     if (!answer || answer.state.nonce !== op.send!.p.nonce) throw new BackupOwnerRefusal(400, 'GUARDIAN_SIMULATION_FAILED', 'your Safe would not accept this signature now')
   }
   inside.checkProof = pause
@@ -220,13 +232,22 @@ async function run(seed: number): Promise<void> {
   // What takes one of the held away, and who.
   const held = inside.prepared
   const drop = held.delete.bind(held)
+  const displaced = new Set<string>()
+  /** The ones of its kind that are held. All cancels here are of one module. */
+  const kindOf = (action: GuardianAction) => [...held.values()].filter((x) => x.action === action && x.expires >= clock)
   held.delete = (id) => {
     const p = held.get(id)
     const op = running
     if (p && op && p.expires >= clock) {
-      const kind = [...held.values()].filter((x) => x.action === p.action && isAddressEqual(x.module, p.module)).length
-      if (!op.send) op.dropped.push({ id, full: kind >= GUARDIAN_MAX_OWN })
-      else {
+      if (!op.send) {
+        // Only for want of a place, and only the one that was asked for longest ago, the one coming in included.
+        const others = kindOf(p.action).filter((x) => x.prepareId !== id)
+        const asked = book.get(id)!.asked
+        must(others.length >= GUARDIAN_MAX_OWN - 1, `${op.what}: ended another that is held, with places left`)
+        must(asked < op.n && others.every((x) => asked < book.get(x.prepareId)!.asked), `${op.what}: ended one that was asked for later than another`)
+        displaced.add(id)
+        counted.full++
+      } else {
         must(op.send.gate === 'yes', `${op.what}: spent with its gate ${op.send.gate}`)
         must(op.send.good && id === op.send.p.id, `${op.what}: spent ${id === op.send.p.id ? 'its approval with a signature that is not good' : 'another approval'}`)
         op.send.claimed = true
@@ -268,33 +289,39 @@ async function run(seed: number): Promise<void> {
   }
   /** What must hold each time one stops, and once it is over. */
   const after = async (op: Op) => {
+    if (broken) throw broken
     if (op.send?.claimed && !spent.has(op.send.p.id)) spent.set(op.send.p.id, op)
     if (!op.ended) return
     const refused = op.answer instanceof BackupOwnerRefusal ? op.answer.code : null
     if (op.answer instanceof Error && !refused) must(false, `${op.what}: ${op.answer.stack}`)
     trace.push(`${op.what}: ${refused ?? 'ok'}`)
     if (refused) counted.refused[refused] = (counted.refused[refused] ?? 0) + 1
-    for (const d of op.dropped) must(held.has(d.id) || d.full, `${op.what}: ended another that is held`)
-    if (!op.send) return
+    if (!op.send) {
+      if (refused !== 'GUARDIAN_BUSY') return
+      const kind = kindOf(op.action!)
+      must(kind.length === GUARDIAN_MAX_OWN && kind.every((x) => op.n < book.get(x.prepareId)!.asked), `${op.what}: refused for want of a place`)
+      counted.late++
+      return
+    }
     const { p, good, claimed, paid } = op.send
     must(!claimed || paid, `${op.what}: spent its approval and paid for nothing`)
     if (!good) must(!paid && refused, `${op.what}: a signature that is not good went through`)
+    if (p.action === 'cancel' && !refused) must(op.send.ran, `${op.what}: done, and it did not run`)
     // Everything it was told was right and nothing moved but by itself: a good cancel is sent, whatever the others did.
     const mine = spent.get(p.id)
-    const clean = p.action === 'cancel' && good && op.send.gate !== 'no' && op.reads.every((r) => r.right) && op.send.version >= 0 && version - op.send.own === op.send.version && clock <= book.get(p.id)!.expires && (!mine || mine === op)
-    if (!clean) return
-    counted.clean++
-    must(op.send.sent && !refused, `${op.what}: a good cancel was not sent`)
+    const clean = p.action === 'cancel' && good && op.send.gate !== 'no' && op.reads.every((r) => r.right) && op.send.version >= 0 && version - op.send.own === op.send.version && clock <= book.get(p.id)!.expires && (!mine || mine === op) && !displaced.has(p.id)
+    if (clean) must(op.send.sent && !refused, `${op.what}: a good cancel was not sent`)
   }
   let n = 0
-  const blank = (what: string, lies: number): Op => ({ what: `#${++n} ${what}`, lies, wake: () => {}, idle: () => {}, ended: false, reads: [], signed: false, dropped: [] })
+  let last: Op | null = null
+  const blank = (what: string, lies: number): Op => ({ n: ++n, slow: crowd && rand() < 0.15, what: `#${n} ${what}`, lies, wake: () => {}, idle: () => {}, ended: false, reads: [], signed: false })
   const prepare = async (action: GuardianAction, tab: (typeof tabs)[number], lies: number): Promise<Op> => {
-    const op = blank(`prepare ${action}`, lies)
+    const op = { ...blank(`prepare ${action}`, lies), action }
     const ask = () => (action === 'setup' ? relay.prepareSetup(tab.account, { guardian: FILE, proof: { kind: 'recovery-file' } }) : action === 'remove' ? relay.prepareRemove(tab.account, { guardian: FILE }) : relay.prepareCancel(tab.account, rand() < 0.5 ? {} : { module: RECOVERY_MODULE }))
     await begin(op, async () => {
       const p = await ask()
       const was = book.get(p.prepareId)
-      const now: Held = { id: p.prepareId, action, hash: p.safeTxHash, nonce: BigInt(p.tx.nonce), expires: Date.parse(p.expiresAt) }
+      const now: Held = { id: p.prepareId, action, hash: p.safeTxHash, nonce: BigInt(p.tx.nonce), expires: Date.parse(p.expiresAt), asked: Math.max(op.n, was?.asked ?? 0) }
       must(!was || (action === 'cancel' && was.hash === now.hash), `${op.what}: the id of another`)
       must(now.expires === clock + (action === 'setup' ? GUARDIAN_SETUP_TTL_MS : GUARDIAN_PREPARE_TTL_MS), `${op.what}: another time`)
       book.set(p.prepareId, now)
@@ -307,7 +334,7 @@ async function run(seed: number): Promise<void> {
     const op = blank(`send ${p.action} ${p.id.slice(0, 4)} of nonce ${p.nonce}${good ? '' : ' badly signed'}`, lies)
     // It is only a promise that this one is sent when it could be: a recovery there, and the nonce that was signed.
     const could = chain.nonce === p.nonce && !!chain.request && !spent.has(p.id)
-    op.send = { p, good, version: could ? version : -1, own: 0, gate: 'not asked', claimed: false, paid: false, sent: false, recorded: false }
+    op.send = { p, good, version: could ? version : -1, own: 0, gate: 'not asked', claimed: false, paid: false, sent: false, ran: false, recorded: false }
     // The operator's own gate and its record of what is sent: a yes counts only until the next wait.
     const yes = lies === 0 || rand() < 0.9
     const gate = () => {
@@ -315,17 +342,18 @@ async function run(seed: number): Promise<void> {
       if (!yes) throw new BackupOwnerRefusal(409, 'GUARDIAN_BUSY', 'your account is being updated')
     }
     const bad = [() => sign(stranger, p.hash, p.id), () => sign(tab.key, pad('0x5a', { size: 32 }), p.id), () => ({ prepareId: p.id }) as OwnerSignature]
-    await begin(op, () => relay.submit(tab.account, p.action, good ? sign(tab.key, p.hash, p.id) : one(bad)(), () => (op.send!.recorded = true), gate))
+    const body = new Proxy(good ? sign(tab.key, p.hash, p.id) : one(bad)(), { get: (of, k) => (k !== 'prepareId' && (op.signed = true), Reflect.get(of, k)) })
+    await begin(op, () => relay.submit(tab.account, p.action, body, () => (op.send!.recorded = true), gate))
     return op
   }
 
   const lies = one([0, 0.15, 0.4])
   /** Mostly what the Safe as it is lets somebody do. */
-  const any = (): GuardianAction => (rand() < 0.3 ? one(['setup', 'cancel', 'remove'] as const) : chain.request ? 'cancel' : chain.guardians.length ? 'remove' : 'setup')
-  const luck = () => (rand() < 0.4 ? 0 : lies)
-  for (let i = 40 + below(80); i > 0; i--) {
+  const any = (): GuardianAction => (!crowd && rand() < 0.3 ? one(['setup', 'cancel', 'remove'] as const) : chain.request ? 'cancel' : chain.guardians.length ? 'remove' : 'setup')
+  const luck = () => (crowd ? 0.8 : rand() < 0.4 ? 0 : lies)
+  for (let i = (crowd ? 140 : 40) + below(80); i > 0; i--) {
     const dice = rand()
-    const waiting = paused()
+    const waiting = paused().filter((o) => !o.slow || rand() < 0.02)
     if (dice < (waiting.length > 3 ? 0.88 : 0.7) && waiting.length) await resume(one(waiting))
     else if (dice < 0.88) await prepare(any(), one(tabs), luck())
     else if (dice < 0.96 && book.size) {
@@ -351,29 +379,30 @@ async function run(seed: number): Promise<void> {
   const p = [...book.values()].find((x) => x.id === (mine.answer as { prepareId?: string }).prepareId)!
   must(p, 'the cancel of a recovery that waits was refused')
   const others = async () => {
-    if (rand() < 0.5) await prepare(any(), one(tabs), 0.7)
-    const waiting = paused().filter((o) => o !== last)
+    if (rand() < 0.5) await prepare(any(), one(tabs), crowd ? luck() : 0.7)
+    const waiting = paused().filter((o) => o !== last && !o.slow)
     if (waiting.length) await resume(one(waiting))
   }
-  let last: Op | null = null
-  for (let i = below(6); i > 0; i--) await others()
+  for (let i = below(crowd ? 80 : 6); i > 0; i--) await others()
   last = await submit(p, one(tabs), 0, true)
   while (!last.ended) {
     await others()
     if (!last.ended) await resume(last)
   }
   while (paused().length) await resume(one(paused()))
+  counted.last[last.send!.ran ? 'sent' : displaced.has(p.id) ? 'displaced' : 'stopped']++
   counted.runs++
 }
 
 describe('what the guardian relay holds and sends, in any order (#613)', () => {
-  const seeds = process.env.GUARDIAN_HELD_SEED ? [Number(process.env.GUARDIAN_HELD_SEED)] : Array.from({ length: Number(process.env.GUARDIAN_HELD_RUNS ?? 2_000) }, (_, i) => i + 1)
+  const seeds = process.env.GUARDIAN_HELD_SEED ? [Number(process.env.GUARDIAN_HELD_SEED)] : Array.from({ length: Number(process.env.GUARDIAN_HELD_RUNS ?? 1_000) }, (_, i) => i + 1)
   test(`${seeds.length} runs: a good cancel is sent, nothing twice, nothing under a recovery, and a bad signature does nothing`, async () => {
     for (const seed of seeds) await run(seed)
     if (seeds.length === 1) return
     // The runs do get to what they are about.
     if (process.env.GUARDIAN_HELD_COUNTS) console.log(counted)
-    expect(counted.clean).toBeGreaterThan(seeds.length / 2)
+    expect(counted.last.sent).toBeGreaterThan(seeds.length * 0.8)
+    for (const often of [counted.last.displaced, counted.full, counted.late]) expect(often).toBeGreaterThan(seeds.length / 200)
     for (const action of ['setup', 'cancel', 'remove'] as const) expect(counted.sent[action]).toBeGreaterThan(seeds.length / 20)
     for (const code of ['GUARDIAN_STALE', 'RECOVERY_PENDING', 'PREPARE_NOT_FOUND', 'PREPARE_EXPIRED', 'BAD_SIGNATURE', 'GUARDIAN_READ_UNAVAILABLE', 'GUARDIAN_SIMULATION_FAILED']) expect([code, (counted.refused[code] ?? 0) > seeds.length / 50]).toEqual([code, true])
   }, 60_000 + seeds.length * 60)

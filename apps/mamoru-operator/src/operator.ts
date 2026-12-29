@@ -805,6 +805,8 @@ export class HttpError extends Error {
   }
 }
 
+type ScopedFlag = 'multichain_v6' | 'multichain_v6_new' | 'one_auth_v4' | 'vaults_v7' | 'base_v8' | 'strategies' | 'stables_lp_exit' | 'yield_fee' | 'engine_history_lean' | 'review_event_driven' | 'guardian_recovery' | 'approve_any_passkey'
+
 /** An `HttpError` whose message can only ever be the fixed, closed-table text for `code` — see `SAFE_ERROR_MESSAGE` above. */
 export function safeHttpError(status: number, code: keyof typeof SAFE_ERROR_MESSAGE): HttpError {
   return new HttpError(status, code, SAFE_ERROR_MESSAGE[code])
@@ -2909,6 +2911,9 @@ export class Operator {
       // Recorded as pending before the broadcast (fail closed): a send that errors may still land, and from then on no Safe
       // of the account on another chain may be set up. A status read clears it only when it can no longer land.
       const gateNow = () => {
+        // The app asks the /ops flag before it passes the send on; creating a passkey's proxy takes longer than that. Only a switch
+        // this operator has read stops it: with no settings source there is none here.
+        if (this.cfg.opsFlags && !this.scoped(acc, 'guardian_recovery')) throw new HttpError(409, 'GUARDIAN_NOT_OFFERED', 'recovery cannot be set up for this account now')
         const again = this.guardianGate(acc, teamAlone)
         if (again) throw new HttpError(409, again.code, again.message)
       }
@@ -4655,9 +4660,14 @@ export class Operator {
    * field counts: null = everyone (and the boolean agrees); a list = only those accounts (key or Safe address, a remote account counting as its home key);
    * malformed reached us as [] = nobody; missing (an older Worker) = nobody.
    */
-  private inScope(acc: Pick<AccountState, 'accountKey' | 'ctx'>, flag: 'multichain_v6' | 'multichain_v6_new' | 'one_auth_v4' | 'vaults_v7' | 'base_v8' | 'strategies' | 'stables_lp_exit' | 'yield_fee' | 'engine_history_lean' | 'review_event_driven' | 'guardian_recovery' | 'approve_any_passkey'): boolean {
+  private inScope(acc: Pick<AccountState, 'accountKey' | 'ctx'>, flag: ScopedFlag): boolean {
     // Spec 018 RC-50: without these two the passkey a recovery installs could neither sign in nor approve.
     if (flag === 'guardian_recovery' && !(this.cfg.opsFlags?.().second_passkey_live === true && this.inScope(acc, 'approve_any_passkey'))) return false
+    return this.scoped(acc, flag)
+  }
+
+  /** The flag by itself, without the ones it needs. */
+  private scoped(acc: Pick<AccountState, 'accountKey' | 'ctx'>, flag: ScopedFlag): boolean {
     const scope = this.cfg.opsScopedFlags?.()[flag]
     if (scope === null) return this.cfg.opsFlags?.()[flag] === true
     if (!Array.isArray(scope)) return false

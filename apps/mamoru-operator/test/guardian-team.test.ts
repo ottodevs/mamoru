@@ -550,8 +550,12 @@ describe('the account record with the team on it, operator (#615)', () => {
       expect(d.disk.guardian).toBeUndefined()
       const sent = d.w.sent.length
       d.disk.full = true
-      await expect(d.add(await setUpBody())).rejects.toThrow('ENOSPC')
-      expect(d.w.sent).toHaveLength(sent)
+      const said: string[] = []
+      const error = console.error
+      console.error = (...a: unknown[]) => void said.push(a.join(' '))
+      await expect(d.add(await setUpBody())).rejects.toMatchObject({ code: 'GUARDIAN_SEND_FAILED', message: 'this could not be finished. This was not sent, and the approval is used up: approve again' })
+      console.error = error
+      expect([d.w.sent.length, said.filter((l) => l.includes('ENOSPC')).length]).toEqual([sent, 1])
     })
   })
 

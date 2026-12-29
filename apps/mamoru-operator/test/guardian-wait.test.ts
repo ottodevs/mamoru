@@ -140,8 +140,8 @@ describe('a recovery on the 14-day module', () => {
     const c = await one.guardian.prepareCancel(account)
     one.chain.held.get(LONG)!.request = null
     expect(await code(one.guardian.prepareRemove(account, { guardian: file.address }))).toBe('ok')
-    // Nothing waits, so it says that it is done, with nothing sent and nothing spent; the removal is still held.
-    expect([one.guardian.held(), await code(one.guardian.submit(account, 'cancel', approve(live, c))), one.guardian.held(), one.sent]).toEqual([2, 'ok', 2, []])
+    // Nothing waits, so there is nothing to cancel: nothing sent and nothing spent, and the removal is still held.
+    expect([one.guardian.held(), await code(one.guardian.submit(account, 'cancel', approve(live, c))), one.guardian.held(), one.sent]).toEqual([2, 'NO_RECOVERY_PENDING', 2, []])
 
     // As many as an account can have for one module, and the one of the other module stays.
     const many = world({ on: [RECOVERY_MODULE, LONG], held: { [RECOVERY_MODULE]: waiting, [LONG]: waiting } })
@@ -288,14 +288,17 @@ describe('what the owner is told of a send (#615)', () => {
     }
   })
 
-  test('a cancel names the recovery it stopped only when it stopped one: not when it was gone before, nor when the chain only shows none', async () => {
+  test('a cancel is done only when it ran, and names the recovery it stopped: not when that was gone before, nor when the chain only shows none', async () => {
     const gone = world({ on: [LONG], held: { [LONG]: waiting } })
     const c = await gone.guardian.prepareCancel(account, { module: LONG })
     gone.chain.held.get(LONG)!.request = null
-    expect(await gone.guardian.submit(account, 'cancel', approve(live, c))).not.toHaveProperty('cancelled')
-    expect(gone.sent).toEqual([])
+    await expect(gone.guardian.submit(account, 'cancel', approve(live, c))).rejects.toMatchObject({ status: 409, code: 'NO_RECOVERY_PENDING', message: 'that recovery is not waiting any more: look at your account again' })
+    // Nothing was sent and the approval is held: it goes when the read was wrong.
+    expect([gone.sent, gone.guardian.held()]).toEqual([[], 1])
+    gone.chain.held.get(LONG)!.request = waiting.request
+    expect((await gone.guardian.submit(account, 'cancel', approve(live, c))).cancelled).toEqual({ module: LONG.toLowerCase(), executeAfter: waiting.request.executeAfter.toString() })
     const silent = world({ on: [LONG], held: { [LONG]: waiting }, send: 'silent' })
-    expect(await silent.guardian.submit(account, 'cancel', approve(live, await silent.guardian.prepareCancel(account, { module: LONG })))).not.toHaveProperty('cancelled')
+    expect(await code(silent.guardian.submit(account, 'cancel', approve(live, await silent.guardian.prepareCancel(account, { module: LONG }))))).toBe('GUARDIAN_UNKNOWN')
     // Replaced since the owner approved it: the end is of the one that was there when it was sent.
     const later = world({ on: [LONG], held: { [LONG]: waiting } })
     const p = await later.guardian.prepareCancel(account, { module: LONG })
