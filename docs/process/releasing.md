@@ -43,6 +43,18 @@ before it reaches beta, not on beta.
 The operator and the engine Worker are not part of this path. They have one owner and their own procedure
 (`AGENTS.md`, "Releases"; `ops/systemd/README.md`).
 
+### The team's Safe (otto/mamoru#615)
+
+`MAMORU_TEAM_SAFE`, `MAMORU_TEAM_SAFE_BETA` and `MAMORU_TEAM_SAFE_FORMER` are the same in four places: a secret of each Worker, the
+env files of the two operators, and the shell that builds the app (the browser takes no other address for the team's; only the
+address and its number of keys go in the bundle). `bun run team:safe` prints the values. They name the signers, so they are not
+written in the repository, a ticket or a pull request.
+
+- `deploy:beta` and `deploy:prod` refuse a build without a value that its Worker or an operator has, or with other Safes than an operator.
+- `operator:deploy` reads the values of both operators before it stops the running one, and refuses with the reason when one cannot be read.
+- A value is never taken out, nor left empty, which is the same: accounts have that Safe as a guardian. It moves to `MAMORU_TEAM_SAFE_FORMER`, in the four places. An operator
+  that starts without one that an account has says so in an alert.
+
 ## Cutting a beta
 
 When: after a merge that changes what a user sees or what the API answers, or a batch of them. Not on a

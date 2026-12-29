@@ -7,8 +7,8 @@
 // here runs but the comparison with the app: an operator that does not know a Safe the app gives out would refuse the file of who took it.
 import type { PublicClient } from 'viem'
 import type { Registry } from '@mamoru/registry'
-import { everyTeamSafe, readTeamSafe, teamCounts, teamSafeIds, type TeamSafe, type TeamSafeIds, type TeamSafeRead, type TeamSafes } from '@mamoru/account/team-safe'
-import { logErr } from './metrics.ts'
+import { everyTeamSafe, readTeamSafe, teamCounts, teamSafeAt, teamSafeIds, type TeamSafe, type TeamSafeIds, type TeamSafeRead, type TeamSafes } from '@mamoru/account/team-safe'
+import { logErr, shortAddress } from './metrics.ts'
 
 export const TEAM_SAFE_READ_MS = 15 * 60_000
 /**
@@ -136,7 +136,7 @@ export class TeamSafeReads {
       : { kind: 'unread' as const, error: 'this operator has no RPC of that network' }
     const was: Last = this.last.get(key) ?? { state: null, block: -1n, at: this.now(), told: null }
     const r = this.heard(said, was)
-    const name = `the team's Safe ${team.address} on chain ${c.chainId}`
+    const name = `the team's Safe ${shortAddress(team.address)} on chain ${c.chainId}`
     const until = this.safes.former.includes(team) ? '' : `. Until it is as it should be it is offered to nobody${team === this.safes.current ? ', and no account that has it counts it as a way back' : ''}`
     let { told } = was
     if (r.kind === 'unread') {
@@ -164,12 +164,24 @@ export class TeamSafeReads {
  */
 export function teamSafesDiffer(mine: TeamSafes | null, app: TeamSafeIds | null): string | null {
   const own = teamSafeIds(mine)
-  const at = (id: string | null) => id?.split(':')[0] ?? 'none'
+  const at = (id: string | null) => (id ? shortAddress(id.split(':')[0]!) : 'none')
   const list = (t: TeamSafeIds) => `${at(t.current)}, of beta ${at(t.beta)}, before ${t.former.map(at).join(' ') || 'none'}`
   if (!app) return mine ? "the app does not say which the team's Safes are" : null
   if (own.current === app.current && own.beta === app.beta && own.former.join() === [...app.former].sort().join()) return null
   const [here, there] = [list(own), list({ ...app, former: [...app.former].sort() })]
   return here === there ? `the team's Safes (${here}) are not expected to be the same here and in the app` : `the team's Safes are not the same here (${here}) and in the app (${there})`
+}
+
+/**
+ * otto/mamoru#613: the Safes that are the guardian of an account as the team's and that this configuration does not have: from then on
+ * each is a guardian nobody knows, and the account counts one way back less. One line for each.
+ */
+export function teamSafesLost(accounts: readonly { accountKey: string; teamGuardians?: string[] }[], mine: TeamSafes | null): string[] {
+  const lost = [...new Set(accounts.flatMap((a) => a.teamGuardians ?? []))].filter((g) => !teamSafeAt(mine, g))
+  return lost.map((g) => {
+    const of = accounts.filter((a) => a.teamGuardians?.includes(g))
+    return `${shortAddress(g)}, the team's guardian of ${of.length} account(s), is in no MAMORU_TEAM_SAFE*, and to them nobody knows it: put it in MAMORU_TEAM_SAFE_FORMER. ${of.slice(0, 5).map((a) => a.accountKey.slice(0, 8)).join(' ')}`
+  })
 }
 
 /** `teamSafes` of a pull of the settings: null when it is not there or is not what it should be. */

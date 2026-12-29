@@ -242,6 +242,11 @@ export type AccountState = {
    * its file has a record only for the team's Safe beside it.
    */
   guardian?: { address: string; at: string; pending?: { nonce: string }; proof?: { kind: 'file' | 'safe'; nonce: string } }
+  /**
+   * otto/mamoru#615: the guardians on the home that are, or were when they were first seen, a Safe of the team. What says at the start
+   * that one of them is in no MAMORU_TEAM_SAFE* any more (`teamSafesLost`).
+   */
+  teamGuardians?: string[]
   /** otto/mamoru#615: the home's Safe was seen without the file it was created with (`ctx.guardian`): that key there again is one that was found. */
   creationFileLeft?: true
   /** Registry trust calls already ran on this Safe (first activation). */

@@ -138,6 +138,9 @@ export function logErr(tag: string, e: unknown): void {
   console.error(line ? `${tag} ${line}` : tag)
 }
 
+/** An address as a log line can show it: a whole one is taken for a secret and left out (LONG_OPAQUE_RE). */
+export const shortAddress = (a: string): string => `${a.slice(0, 8)}…${a.slice(-6)}`
+
 /** Runs `fn`; any throw is logged and swallowed. Metrics must never break the request/review they are measuring. */
 export function safeMetrics(fn: () => void): void {
   try {

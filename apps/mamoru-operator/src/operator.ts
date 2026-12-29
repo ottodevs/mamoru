@@ -69,7 +69,7 @@ import { closeCalls, planReduce, planVaultExit, routeOf, swapBackCalls, vaultExi
 import { accepts, divergenceLeg, divergenceWarning, judgeSwap, staleAcceptance, type AcceptedSwap } from './divergence.ts'
 import { ONE_ACTION_GAS_UNITS, gasReserveAlertOverrideFromEnv, gasReserveAlertWei, reserveRefillWei } from './gas-reserve.ts'
 import { Lock } from './lock.ts'
-import { classifyEngineError, EngineHealthTracker, GasReserveTracker, logErr, RELAYER_READ_MS, RelayerWatch, safeMetrics, SLOT_BUSY_ALERT_MS, type EngineHealthSnapshot, type GasReserveSnapshot, type RelayerBalance } from './metrics.ts'
+import { classifyEngineError, EngineHealthTracker, GasReserveTracker, logErr, shortAddress, RELAYER_READ_MS, RelayerWatch, safeMetrics, SLOT_BUSY_ALERT_MS, type EngineHealthSnapshot, type GasReserveSnapshot, type RelayerBalance } from './metrics.ts'
 import type { Relayer } from './relayer.ts'
 import { yieldFee, YIELD_FEE_BPS, YIELD_FEE_FROM } from './yield-fee.ts'
 import { revertData } from './bundler.ts'
@@ -2889,6 +2889,16 @@ export class Operator {
     return true
   }
 
+  /** Which of the home's guardians are the team's, by this configuration or by the one that knew them: a value that is taken out is noticed by it. */
+  private recordTeam(acc: AccountState, status: Extract<GuardianStatusJson, { state: 'deployed' }>): boolean {
+    const was = acc.teamGuardians ?? []
+    const now = (status.moduleEnabled ? status.guardians : []).map((g) => g.toLowerCase()).filter((g) => this.isTeam(g) || was.includes(g))
+    if (now.join() === was.join()) return false
+    if (now.length) acc.teamGuardians = now
+    else delete acc.teamGuardians
+    return true
+  }
+
   /** The accounts whose guardian record as it is now is not on disk. */
   private readonly recordUnsaved = new Set<string>()
 
@@ -2911,7 +2921,8 @@ export class Operator {
     if (status.state !== 'deployed') return status
     // A guardian found on chain that this operator did not record (a lost state, a setup outside Mamoru): recorded now,
     // so no Safe on another chain is set up without it.
-    if (this.recordGuardian(acc, status) || this.recordUnsaved.has(acc.accountKey)) this.saveRecord(acc)
+    const changed = [this.recordGuardian(acc, status), this.recordTeam(acc, status)].some(Boolean)
+    if (changed || this.recordUnsaved.has(acc.accountKey)) this.saveRecord(acc)
     const foundGuardians = status.moduleEnabled ? status.guardians.filter(this.foundOn(acc)) : []
     // The team's Safe is offered only to an account that could take it now.
     const team = status.team?.offered && this.guardianGate(acc, true) ? { team: { ...status.team, offered: false } } : {}
@@ -3873,7 +3884,7 @@ export class Operator {
         const other = e instanceof RecoveryModuleCodeError
         if (this.recoveryModulesFailed.has(`${module} ${other}`)) continue
         this.recoveryModulesFailed.add(`${module} ${other}`)
-        logErr('[alert]', `recovery module ${module} of chain ${this.cfg.chainId} ${other ? 'did not check out' : 'was not read'}: ${e instanceof Error ? e.message.split('\n')[0] : String(e)}; asked again on every pass`)
+        logErr('[alert]', `recovery module ${shortAddress(module)} of chain ${this.cfg.chainId} ${other ? 'did not check out' : 'was not read'}: ${e instanceof Error ? e.message.split('\n')[0] : String(e)}; asked again on every pass`)
       }
     }
     return this.recoveryModulesKnown.size === this.cfg.registry.recoveryModules.length
