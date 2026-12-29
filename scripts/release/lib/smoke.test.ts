@@ -96,12 +96,28 @@ describe('smokeTest', () => {
     expect(r.checks.filter((c) => !c.ok).map((c) => c.name)).toEqual(['index.html is the one just built'])
   })
   it('a fault on some requests is not a pass for one clean round', async () => {
-    expect((await smokeTest('https://x', { get: rounds('mixed', 'new', 'mixed', 'new').get, expectAsset })).ok).toBe(false)
+    expect((await smokeTest('https://x', { get: rounds('mixed', 'new', 'mixed', 'new', 'mixed').get, expectAsset })).ok).toBe(false)
+  })
+  it('the first clean round after the last wait gets one more, which decides', async () => {
+    const good = rounds('mixed', 'mixed', 'mixed', 'new')
+    expect((await smokeTest('https://x', { get: good.get, expectAsset })).ok).toBe(true)
+    expect(good.asked()).toBe(5)
+    const bad = rounds('mixed', 'mixed', 'mixed', 'new', 'mixed')
+    expect((await smokeTest('https://x', { get: bad.get, expectAsset })).ok).toBe(false)
+    expect(bad.asked()).toBe(5)
+    const gone = rounds('mixed', 'mixed', 'mixed', 'new', 'down')
+    await expect(smokeTest('https://x', { get: gone.get, expectAsset })).rejects.toThrow('fetch failed')
+    expect(gone.asked()).toBe(5)
   })
   it('gives up after its waits, with the last error', async () => {
     const s = rounds('down')
     await expect(smokeTest('https://x', { get: s.get })).rejects.toThrow('fetch failed')
     expect(s.asked()).toBe(4)
+  })
+  it('with no waits, a faulty first round is the only one', async () => {
+    const s = rounds('mixed', 'new')
+    expect((await smokeTest('https://x', { get: s.get, expectAsset, waitsMs: [] })).ok).toBe(false)
+    expect(s.asked()).toBe(1)
   })
   it('fails when the config route is the HTML fallback', async () => {
     const r = await smokeTest('https://x', { get: site(res('console.log(1)', 'text/javascript'), res(html, 'text/html')) })

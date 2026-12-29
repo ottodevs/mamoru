@@ -6,7 +6,8 @@ export type SmokeResult = { ok: boolean; checks: SmokeCheck[] }
 /** Only what the checks read, so a test can serve its own responses. */
 type Page = { status: number; headers: { get(name: string): string | null }; text(): Promise<string>; json(): Promise<unknown> }
 type Get = (url: string) => Promise<Page>
-const httpGet: Get = (url) => fetch(url, { redirect: 'follow' })
+// A request with no answer ends as a failed round: without a limit it would hold the deploy, and the rollback with it.
+const httpGet: Get = (url) => fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(15_000) })
 
 /** The class of the corner mark in routes/root.tsx: only a build with VITE_BETA=1 has it in its JavaScript. */
 const BETA_MARK = 'beta-mark'
@@ -18,13 +19,15 @@ type SmokeOptions = { expectBetaBadge?: boolean; expectAsset?: string | null; ge
 export const shellAsset = (html: string): string | null => html.match(/\/assets\/[^"']+?\.js/)?.[0] ?? null
 
 /** For some seconds after a deploy an edge can still serve the version before it: the shell of one version and the assets
- * of the other, which reads as a broken deploy (beta, 28 Dec) and in production rolls a good one back. */
-const WAITS_MS = [5_000, 10_000, 15_000, 15_000]
+ * of the other, which reads as a broken deploy (beta, 28 Dec) and in production rolls a good one back. On 29 Dec the first
+ * clean round came 45 s after the first one, with no wait left to confirm it. */
+const WAITS_MS = [5_000, 10_000, 15_000, 15_000, 15_000, 15_000]
 
 /**
  * The smoke checks. When one fails, or a request does not get through, all of them run again after a wait, and then two
- * clean rounds in a row are needed: a fault that shows on some requests only is not a pass for one good answer. A deploy
- * that is really broken fails about 45 s later than its first round.
+ * clean rounds in a row are needed: a fault that shows on some requests only is not a pass for one good answer. When the
+ * waits are over and the last round was the first clean one, one more round confirms it or not. A deploy that is really
+ * broken fails about 75 s later than its first round.
  */
 export async function smokeTest(baseUrl: string, opts: SmokeOptions = {}): Promise<SmokeResult> {
   const waits = opts.waitsMs ?? WAITS_MS
@@ -36,15 +39,17 @@ export async function smokeTest(baseUrl: string, opts: SmokeOptions = {}): Promi
       const r = await smokeOnce(baseUrl, opts)
       clean = r.ok ? clean + 1 : 0
       if (r.ok && (i === 0 || clean >= 2)) return r
-      if (last) return r.ok ? { ok: false, checks: [...r.checks, { name: 'two clean rounds in a row after a failed one', ok: false, detail: 'only the last round was clean' }] } : r
+      // The round after the last wait can be the first clean one: it is confirmed or not by the next one, which ends the test.
+      if (last && !r.ok) return r
       seen = r.ok ? 'clean, one more round to confirm it' : r.checks.filter((c) => !c.ok).map((c) => `${c.name} (${c.detail})`).join('; ')
     } catch (e) {
       if (last) throw e
       clean = 0
       seen = e instanceof Error ? e.message : String(e)
     }
-    console.log(`  smoke round ${i + 1}: ${seen}. Again in ${waits[i]! / 1000} s`)
-    await new Promise((resolve) => setTimeout(resolve, waits[i]))
+    const wait = waits[Math.min(i, waits.length - 1)] ?? 0
+    console.log(`  smoke round ${i + 1}: ${seen}. Again in ${wait / 1000} s`)
+    await new Promise((resolve) => setTimeout(resolve, wait))
   }
 }
 
