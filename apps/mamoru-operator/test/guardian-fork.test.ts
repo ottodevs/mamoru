@@ -113,7 +113,9 @@ describe.skipIf(!RUN)('recovery file as guardian through the relay on a Base for
           throw e
         }
       }
-      const h = harness(() => new Date(), { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET }, operatorFetch })
+      // The Worker reads who guards the account by two providers of its own: both are the fork here.
+      const chainFetch = (_url: string, init: RequestInit) => fetch(rpc, init)
+      const h = harness(() => new Date(), { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET, BASE_RPC_URLS: 'https://one.test/rpc,https://two.test/rpc' }, operatorFetch, chainFetch })
       // The set-up is offered only with these on (spec 018 RC-50).
       for (const f of ['guardian_recovery', 'recovery_alert_banner', 'approve_any_passkey', 'second_passkey_live']) h.db.raw.query("INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES (?, 1, 't', 't', '2026-09-01T00:00:00Z', ?)").run(f, f === 'second_passkey_live' ? null : '*')
       const res = await register(h, PASSKEY_A)
