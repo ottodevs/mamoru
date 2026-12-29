@@ -493,8 +493,11 @@ export type EngineConfig = {
   historyLean?: () => boolean
   /** otto/mamoru#461: blocks the positions of `historyLean` were minted in, by tokenId (the operator's record of this engine's mints). */
   mintedAt?: Readonly<Record<string, string>>
-  /** Session uses already confirmed on chain before this engine started (restart): replayed into the ledger so caps and usage limits count them. */
-  priorIncluded?: { permissionId: Hex; calls: Execution[] }[]
+  /**
+   * Session uses already confirmed on chain before this engine started (restart): replayed into the ledger so caps and usage
+   * limits count them. `userOpHash`: the op each is of, so one that is carried as well is not counted again (otto/mamoru#624).
+   */
+  priorIncluded?: { permissionId: Hex; calls: Execution[]; userOpHash?: Hex }[]
   /**
    * otto/mamoru#140 (Sol review round 2 of #64): ops a previous engine of this account signed whose bytes may still be
    * included (see `carried()`): watched from the start like `released`, so a restart or a renewal never drops them.
@@ -971,7 +974,10 @@ export class Engine {
     this.depositsAfter = cfg.depositsAfter
     this.historyFromBlock = cfg.historyFromBlock ?? cfg.depositsAfter
     for (const s of cfg.sessions) this.addSession(s)
-    for (const u of cfg.priorIncluded ?? []) this.ledger.recordIncluded(u.permissionId, u.calls)
+    for (const u of cfg.priorIncluded ?? []) {
+      this.ledger.recordIncluded(u.permissionId, u.calls)
+      if (u.userOpHash) this.used.add(u.userOpHash.toLowerCase())
+    }
     for (const op of cfg.carried ?? []) if (op.userOpHash && op.nonce !== undefined && op.prepareBlock !== undefined) this.released.push(op)
     for (const [name, series] of cfg.guardHistory?.series ?? []) this.guardSeries.set(name, series)
     this.outOfRangeSeed = cfg.outOfRangeSeed
@@ -1949,11 +1955,18 @@ export class Engine {
     }
   }
 
-  /** The op's session use, into the ledger once (`useRecorded`). */
+  /** Ops whose session use this engine's ledger has, by hash: the ones of `priorIncluded` and its own. */
+  private readonly used = new Set<string>()
+
+  /**
+   * The op's session use, into the ledger once: whatever is retried after, whoever counted it first (otto/mamoru#624: the
+   * operator settles a carried op too), and however many records have its hash (one signed again unchanged is the same op).
+   */
   private recordUse(op: OpRecord, calls: Execution[]): void {
-    if (op.useRecorded) return
+    const key = (op.userOpHash ?? op.opId).toLowerCase()
+    if (this.used.has(key)) return
     this.ledger.recordIncluded(op.permissionId!, calls)
-    op.useRecorded = true
+    this.used.add(key)
   }
 
   private async entryPointNonce(blockNumber: bigint): Promise<bigint> {

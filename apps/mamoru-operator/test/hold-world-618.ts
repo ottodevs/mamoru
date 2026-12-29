@@ -6,9 +6,10 @@ import { sessionNonceKey } from '@mamoru/account/sessions'
 import { conservadorLiveV9, grantKey, V9_POOLS, withActionPolicy } from '@mamoru/policy'
 import { address, baseRegistry, entry, entryPointV07Abi, nonfungiblePositionManagerAbi } from '@mamoru/registry'
 import { sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
-import { encodeAbiParameters, encodeEventTopics, parseEventLogs, type Hex } from 'viem'
+import { decodeFunctionData, encodeAbiParameters, encodeEventTopics, getAddress, parseEventLogs, toHex, TransactionReceiptNotFoundError, type Hex } from 'viem'
 import type { StrategyRow } from '../src/engine-settings.ts'
 import { Operator } from '../src/operator.ts'
+import { TWO_PROVIDERS_METHOD } from '../src/rpc-proxy.ts'
 import type { AccountState, StoredOp } from '../src/state.ts'
 
 export const V9_DEPLOYED = withActionPolicy(conservadorLiveV9, address('MamoruActionPolicyV3', baseRegistry), [V9_POOLS.stables, V9_POOLS.balance, V9_POOLS.btc], { contractVersion: 3 })
@@ -47,14 +48,37 @@ export const OWN = hashOf(0xabcdefn)
 export function world(over: { row?: Partial<StrategyRow> | null; acc?: Partial<AccountState> } = {}) {
   let row: StrategyRow | null = over.row === null ? null : { id: 5, env: 'prod', strategy: 'policy', policyId: V9, approvedAt: '2026-12-27T00:00:00Z', ...over.row }
   const op = new Operator({ chainId: 8453, registry: baseRegistry, live: true, rpcUrl: '', bundlerUrl: '', policy: V9_DEPLOYED, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, strategies: { strategyOf: () => row, heldChoiceOf: () => row && { id: row.id, strategy: row.strategy, policyId: row.policyId, kept: false } } } as never, {} as never, {} as never, { state: { accounts: {} }, save: () => {} } as never)
-  const chain = { owner: 0n, engine: 4n, safe: 10n, forks: new Map<bigint, string>(), time: (n: bigint) => BigInt(Math.floor(Date.now() / 1_000)) - BigInt(36 * DAY) + n, left: [9_000n * U, 45_000n * U] as [bigint, bigint], reads: 0, down: false, head: 1_000n, final: 900n, finalLag: 900, pages: [] as [bigint, bigint][], receipts: new Map<string, { blockNumber: bigint; blockHash: string; transactionHash: string; logs: unknown[] }>() }
+  const chain = { owner: 0n, engine: 4n, safe: 10n, forks: new Map<bigint, string>(), time: (n: bigint) => BigInt(Math.floor(Date.now() / 1_000)) - BigInt(36 * DAY) + n, left: [9_000n * U, 45_000n * U] as [bigint, bigint], reads: 0, down: false, head: 1_000n, final: 900n, finalLag: 900, pages: [] as [bigint, bigint][], receipts: new Map<string, { blockNumber: bigint; blockHash: string; transactionHash: string; logs: unknown[] }>(), asked: [] as string[], providers: [(x) => x, (x) => x] as ((answer: any, method: string) => unknown)[] }
   const o = op as unknown as Record<string, never> & {
     client: unknown; store: { state: { accounts: Record<string, AccountState> } }; depositLooks: Map<string, unknown>; watchDeposits: unknown
     holdForReview(acc: AccountState, obs: Observation): Promise<Observation['hold'] | undefined>
     opsHoldBook(key: string, p: { action: 'doubt' | 'clear'; dueUsdc?: string; reason: string }): Promise<{ due: string; doubt: string | null }>
     openHoldBook(acc: AccountState, before?: string): void; closeHoldBook(acc: AccountState): void
   }
+  const events = () => parseEventLogs({ abi: entryPointV07Abi, eventName: 'UserOperationEvent', logs: [...chain.receipts.values()].flatMap((r) => r.logs) as never }).filter((l) => l.args.sender === getAddress(SAFE))
+  /** The next place of a lane once `block` ran: the count of now, less what landed after it. */
+  const placeAt = (key: bigint, block?: bigint): bigint => {
+    const places = events().filter((l) => l.args.nonce >> 64n === key)
+    const later = places.filter((l) => block !== undefined && l.blockNumber > block).length
+    if (key === sessionNonceKey(0)) return chain.engine - BigInt(later)
+    const last = places.filter((l) => block === undefined || l.blockNumber <= block).map((l) => BigInt.asUintN(64, l.args.nonce)).sort((a, b) => Number(b - a))[0]
+    return key === 0n ? chain.owner : last === undefined ? 0n : last + 1n
+  }
+  const hex = (x: unknown): unknown => (typeof x === 'bigint' || typeof x === 'number' ? toHex(x) : Array.isArray(x) ? x.map(hex) : x && typeof x === 'object' ? Object.fromEntries(Object.entries(x).map(([k, v]) => [k, hex(v)])) : x)
+  /** One read as a provider answers it, for the two that are asked before an outcome is written. */
+  const raw = (method: string, params: unknown[]): unknown => {
+    if (method === 'eth_getBlockByNumber') return { hash: chain.forks.get(BigInt(params[0] as Hex)) ?? hashOf(BigInt(params[0] as Hex)) }
+    if (method === 'eth_getTransactionReceipt') return hex(chain.receipts.get(params[0] as string)) ?? null
+    const { args } = decodeFunctionData({ abi: entryPointV07Abi, data: (params[0] as { data: Hex }).data })
+    const key = args![1] as bigint
+    return encodeAbiParameters([{ type: 'uint256' }], [(key << 64n) + placeAt(key, BigInt(params[1] as Hex))])
+  }
   o.client = {
+    request: async ({ method, params: [read] }: { method: string; params: [{ method: string; params: unknown[] }] }) => {
+      if (method !== TWO_PROVIDERS_METHOD) throw new Error(method)
+      chain.asked.push(read.method)
+      return chain.providers.map((says) => says(raw(read.method, read.params), read.method))
+    },
     getBlockNumber: async () => chain.head,
     getBlock: async (q?: { blockTag?: string; blockNumber?: bigint }) => {
       if (q) chain.reads++
@@ -73,15 +97,16 @@ export function world(over: { row?: Partial<StrategyRow> | null; acc?: Partial<A
     getTransactionReceipt: async ({ hash }: { hash: string }) => {
       chain.reads++
       const r = chain.receipts.get(hash)
-      if (chain.down || !r) throw new Error('no receipt')
+      if (chain.down) throw new Error('rpc down')
+      if (!r) throw new TransactionReceiptNotFoundError({ hash: hash as Hex })
       return r
     },
-    readContract: async (c: { functionName: string; args?: readonly unknown[] }) => {
+    readContract: async (c: { functionName: string; args?: readonly unknown[]; blockNumber?: bigint }) => {
       chain.reads++
       if (chain.down) throw new Error('rpc down')
       if (c.functionName === 'budgetLeft') return chain.left
       if (c.functionName === 'nonce') return chain.safe
-      if (c.functionName === 'getNonce') return ((c.args![1] as bigint) << 64n) + (c.args![1] === 0n ? chain.owner : c.args![1] === sessionNonceKey(0) ? chain.engine : 0n)
+      if (c.functionName === 'getNonce') return ((c.args![1] as bigint) << 64n) + placeAt(c.args![1] as bigint, c.blockNumber)
       throw new Error(c.functionName)
     },
   }
@@ -158,8 +183,10 @@ export function world(over: { row?: Partial<StrategyRow> | null; acc?: Partial<A
   }
   /** One pass over the rows whose outcome nobody read, as a boot or the tick runs it. */
   const look = () => op.settleStranded(acc)
-  /** Ten minutes go by for what the last pass said. */
+  /** Ten minutes go by for what the last pass said, and the final block moves on. */
   const later = () => {
+    chain.final++
+    chain.head++
     for (const { stranded } of acc.ops) if (stranded?.seen) stranded.seen.at -= 600_000
   }
   return {

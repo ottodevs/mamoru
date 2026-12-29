@@ -1,17 +1,23 @@
 // otto/mamoru#624: what became of an engine op the app signed and never saw land. A buy taken for lost is bought again, so
 // nothing here is inferred, no nonce and no age: an op is over only when the chain shows that another one took its nonce, or
 // that nothing it does can work any more and that it did not land. For that every op of the account from before it was signed
-// is read, some pages a pass, up to the final block, and what one pass says is written once a later one says it again: a
-// provider with several nodes can answer the final block from one chain and a receipt with its header from another. Reads only.
+// is read, some pages a pass, up to the final block, and the EntryPoint's own count of its lane has to agree at both ends of
+// the search: a page the provider lost, or a search that began too late, is seen by it. Reads only.
+//
+// What is trusted: that two providers of different operators do not err the same way for ten minutes. No read here proves
+// that one block descends from another, so a provider with several nodes can answer the final block from one chain and a
+// receipt with its header from another. That is why what a pass says is written only once a later one says it again under a
+// later final block, and two of the operator's trusted providers, each asked on its own, have the block and the receipt, or
+// the count, it rests on.
 
-import { concat, isAddressEqual, isHash, keccak256, parseAbiItem, parseEventLogs, zeroAddress, type Address, type Hex, type PublicClient } from 'viem'
+import { concat, encodeFunctionData, formatLog, isAddressEqual, isHash, keccak256, numberToHex, parseAbiItem, parseEventLogs, stringToHex, TransactionReceiptNotFoundError, zeroAddress, type Address, type Hex, type Log, type PublicClient, type RpcLog } from 'viem'
 import { address, entryPointV07Abi, nonfungiblePositionManagerAbi, type Registry } from '@mamoru/registry'
 import type { OpRecord } from '@mamoru/scenarios/driver/journal.ts'
 import type { StoredOp } from './state.ts'
 
 const USER_OPERATION_EVENT = parseAbiItem('event UserOperationEvent(bytes32 indexed userOpHash, address indexed sender, address indexed paymaster, uint256 nonce, bool success, uint256 actualGasCost, uint256 actualGasUsed)')
 
-/** How long before its stored time an op can have been signed (from its preparation to its row's last move). */
+/** How long before its stored time an op can have been signed: the clock's, and what its preparation took. */
 export const STRANDED_SLACK_SECONDS = 3_600
 /** How long after a first pass said something another one may confirm it. */
 export const STRANDED_AGAIN_MS = 600_000
@@ -44,89 +50,140 @@ export async function finalView(client: Client, chainId: number): Promise<FinalV
 
 /** What is kept on a row between passes (StoredOp.stranded), so a restart goes on from there. */
 export type Stranded = {
-  /** The first block searched, from before it was signed; the last one, with its hash. */
+  /** What it was read for: the op's hash, its nonce and the block it was prepared in. For any other it starts over. */
+  of?: string
+  /** The first block searched, from before it was signed, and how many ops its lane had right before it; the last one, with its hash. */
   from?: string
+  before?: string
   to?: string
   hash?: Hex
-  /** The last nonce found up to there in each lane of the account, and a digest of all that was found (up to `seen.final`). */
+  /** The last nonce found up to there in each lane of the account, and a digest of all that was found. */
   lanes?: Record<string, string>
   logs?: Hex
-  /** What a first pass said and on which blocks, when (ms), and its final block. */
-  seen?: { said: string; at: number; final: string; hash: Hex }
+  /** What a first pass said, when it had read it (ms), and its final block: the transaction it is in, or the digest of the search up to that block. */
+  seen?: { said: string; at: number; final: string; hash: Hex; tx?: Hex; logs?: Hex }
 }
 
-export type Landing = { nonce: bigint; success: boolean; block: bigint; blockHash: Hex; txHash: Hex }
-type Settled = { landed: Landing } | { over: 'RECON_NONCE_CONSUMED_BY_OTHER' | 'RECON_UNINCLUDABLE'; why: string }
-/** `waits`: its search goes on, or what it says has to be found again. `unknown`: all was read, and nothing shows what became of it. */
-export type Verdict = Settled | 'waits' | 'unknown'
+/** One UserOperationEvent of the account, whole. */
+export type OpEvent = { hash: Hex; nonce: bigint; success: boolean; logIndex: number; block: bigint; blockHash: Hex; txHash: Hex }
+type Settled = { landed: OpEvent } | { over: 'RECON_NONCE_CONSUMED_BY_OTHER' | 'RECON_UNINCLUDABLE'; why: string }
+/** `waits`: its search goes on, or what it says has to be found again. `unknown`: why nothing that was read shows what became of it. */
+export type Verdict = Settled | 'waits' | { unknown: string }
 
 export type Asked = {
   client: Client
+  /** The answers of two trusted providers of different operators to one read (TWO_PROVIDERS_METHOD, rpc-proxy.ts). */
+  both: (method: string, params: unknown[]) => Promise<unknown[]>
   registry: Registry
   chainId: number
   view: FinalView
   account: Address
-  /** The first block the account can have an op in. */
+  /** The first block the account can have an op in, and the nonce key its engine signs on. */
   since: bigint
+  lane: bigint
   ops: readonly StoredOp[]
   row: StoredOp
   /** The signed op itself, when the engine still watches it. */
   carried?: Pick<OpRecord, 'userOpHash' | 'nonce' | 'prepareBlock' | 'expiresAt'>
   /** Written to as the search goes, also by a pass that throws. */
   mark: Stranded
-  at: number
+  clock: () => number
   pages: { left: number }
 }
 
 /** A search that does not hold together: what was found so far goes, and it starts over. */
 class Lost extends Error {}
 
+const sayOf = (e: OpEvent) => JSON.stringify([e.hash, `${e.nonce}`, e.success, e.logIndex, `${e.block}`, e.blockHash, e.txHash])
+const placeOf = (nonce: bigint) => BigInt.asUintN(64, nonce)
+const drop = (mark: Stranded, keys = Object.keys(mark)) => {
+  for (const k of keys) delete mark[k as keyof Stranded]
+}
+
 /**
  * What the chain says of `row`, at or below the final block. Throws when a read fails or two of them do not agree: nothing
- * is known then. Of a row closed already (RECON_UNINCLUDABLE) only a landing is said.
+ * is known then. Of a row closed already (RECON_UNINCLUDABLE) only what an event says: that it landed, or lost its nonce.
  */
 export async function strandedVerdict(p: Asked): Promise<Verdict> {
   const { client, registry, view, row, carried, mark } = p
   const hash = (carried?.userOpHash ?? row.userOpHash)?.toLowerCase()
   // One whole hash. A row that stands for several attempts keeps the hash of one: a landing of it says nothing of the others.
-  if (!hash || !isHash(hash) || row.nonces?.length || (row.userOpHash ?? hash).toLowerCase() !== hash) return 'unknown'
+  if (!hash || !isHash(hash) || row.nonces?.length || (row.userOpHash ?? hash).toLowerCase() !== hash) return { unknown: 'its row does not keep the one hash it was signed with' }
+  const not = (kept: string | undefined, n: bigint) => kept !== undefined && BigInt(kept) !== n
+  if (carried?.nonce !== undefined && (not(row.nonce, placeOf(carried.nonce)) || not(row.nonceKey, carried.nonce >> 64n))) return { unknown: 'its row and its signed copy have different nonces' }
+  const nonce = carried?.nonce ?? (row.nonce !== undefined && row.nonceKey !== undefined ? (BigInt(row.nonceKey) << 64n) | BigInt(row.nonce) : undefined)
+  const lane = nonce === undefined ? p.lane : nonce >> 64n
+  const prepared = carried?.prepareBlock ?? (row.prepareBlock === undefined ? undefined : BigInt(row.prepareBlock))
+  const of = `${hash} ${nonce ?? '-'} ${prepared ?? '-'}`
+  if (mark.of !== of) drop(mark)
+  mark.of = of
   const first = mark.seen
-  if (first && p.at - first.at < STRANDED_AGAIN_MS) return 'waits'
+  if (first && (p.clock() - first.at < STRANDED_AGAIN_MS || view.number <= BigInt(first.final))) return 'waits'
 
+  const entryPoint = address('EntryPointV07', registry)
   /** Whether this block is final; throws when the chain has another one at that height. */
   const settled = async (at: { blockNumber: bigint; blockHash: Hex }): Promise<boolean> => {
     if (at.blockNumber > view.number) return false
     if ((await view.header(at.blockNumber)).hash.toLowerCase() !== at.blockHash.toLowerCase()) throw new Error(`block ${at.blockNumber} of a receipt or a log is not the one on the chain`)
     return true
   }
+  type Receipt = { blockNumber: bigint; blockHash: Hex; transactionHash: Hex; logs: Log[] }
+  const eventsIn = (r: Receipt): OpEvent[] =>
+    parseEventLogs({ abi: entryPointV07Abi, logs: r.logs, eventName: 'UserOperationEvent' })
+      .filter((l) => isAddressEqual(l.address, entryPoint) && !l.removed && isAddressEqual(l.args.sender, p.account))
+      .map((l) => ({ hash: l.args.userOpHash.toLowerCase() as Hex, nonce: l.args.nonce, success: l.args.success, logIndex: l.logIndex!, block: r.blockNumber, blockHash: r.blockHash, txHash: r.transactionHash }))
+  const burnsIn = (r: Receipt, tokenId: string) =>
+    parseEventLogs({ abi: nonfungiblePositionManagerAbi, logs: r.logs, eventName: 'Transfer' })
+      .some((l) => isAddressEqual(l.address, address('NonfungiblePositionManager', registry)) && !l.removed && isAddressEqual(l.args.to, zeroAddress) && l.args.tokenId === BigInt(tokenId))
+  /** The first receipt of another op of the account that burned the position, or that has this op in it. */
+  const burnOf = async (tokenId: string): Promise<Receipt | null> => {
+    for (const o of p.ops.toReversed()) {
+      if (o.opId === row.opId || !o.opId.startsWith('eng-') || o.tokenId !== tokenId || o.txHash === undefined || o.block === undefined) continue
+      const r = await client.getTransactionReceipt({ hash: o.txHash as Hex })
+      if ((await settled(r)) && (burnsIn(r, tokenId) || eventsIn(r).some((e) => e.hash === hash))) return r
+    }
+    return null
+  }
+  /** The place the next op of a lane takes, counted at a block. */
+  const count = { address: entryPoint, abi: entryPointV07Abi, functionName: 'getNonce' } as const
+  const placeAt = async (key: bigint, blockNumber: bigint) => placeOf((await client.readContract({ ...count, args: [p.account, key], blockNumber })) as bigint)
+
+  /** The two providers have it too. One that says something else, or does not answer: nothing is written, and it is asked again. */
+  const both = async (what: string, method: string, params: unknown[], same: (x: never) => boolean) => {
+    const answers = await p.both(method, params)
+    if (!answers.length || !answers.every((x) => x !== null && same(x as never))) throw new Error(`two providers do not both have ${what}`)
+  }
+  const bothBlock = (n: bigint, h: Hex) => both(`block ${n} as it was read`, 'eth_getBlockByNumber', [numberToHex(n), false], (b: { hash?: string }) => b.hash?.toLowerCase() === h.toLowerCase())
+  const bothReceipt = (tx: Hex, holds: (r: Receipt) => boolean) =>
+    both(`the receipt of ${tx} as it was read`, 'eth_getTransactionReceipt', [tx], (r: { blockNumber: Hex; blockHash: Hex; transactionHash: Hex; logs: RpcLog[] }) =>
+      holds({ blockNumber: BigInt(r.blockNumber), blockHash: r.blockHash, transactionHash: r.transactionHash, logs: r.logs.map((l) => formatLog(l) as Log) }))
+  const bothCount = (place: bigint) =>
+    both(`${place} as the next nonce at block ${view.number}`, 'eth_call', [{ to: entryPoint, data: encodeFunctionData({ ...count, args: [p.account, lane] }) }, numberToHex(view.number)], (x: Hex) => placeOf(BigInt(x)) === place)
+
+  /** An event of its own hash is its landing, whatever else is true. One of another hash with its nonce took it: the EntryPoint takes each once. */
+  const verdictOf = (e: OpEvent): Settled => (e.hash === hash ? { landed: e } : { over: 'RECON_NONCE_CONSUMED_BY_OTHER', why: `another op took its nonce in block ${e.block}` })
+  /** What a pass says first: kept, for a later one to find again. */
+  const say = (said: string, more: { tx: Hex } | { logs: Hex }): Verdict => {
+    mark.seen = { said, at: p.clock(), final: view.number.toString(), hash: view.hash, ...more }
+    return 'waits'
+  }
   const chunk = LOG_CHUNK[p.chainId] ?? 1_000n
   const stored = Date.parse(row.updatedAt)
-  /** A block from before it was signed, less than a page earlier, by the time of the blocks: how many there are in an hour has changed. */
+  /** A block from before it was signed. */
   const startOf = async (): Promise<bigint> => {
-    if (carried?.prepareBlock !== undefined) return carried.prepareBlock
-    const signed = BigInt(Math.floor(stored / 1000) - STRANDED_SLACK_SECONDS)
+    if (prepared !== undefined) return prepared
+    // The time of a row moves with each change of its code: it is when it was signed only while it still says so.
+    const signed = row.code === 'OP_SIGNED' ? stored / 1000 - STRANDED_SLACK_SECONDS : NaN
     let [lo, hi] = [p.since, view.number]
-    if ((await view.header(lo)).timestamp > signed) return lo
+    if (Number.isNaN(signed) || Number((await view.header(lo)).timestamp) > signed) return lo
+    // By the time of the blocks, to less than a page: how many there are in an hour has changed.
     while (hi - lo > chunk) {
       const mid = (lo + hi) / 2n
-      if ((await view.header(mid)).timestamp > signed) hi = mid
+      if (Number((await view.header(mid)).timestamp) > signed) hi = mid
       else lo = mid
     }
     return lo
   }
-  /** Another op of the account burned the position: the block of that, or null. */
-  const burnOf = async (tokenId: string): Promise<{ blockNumber: bigint; blockHash: Hex } | null> => {
-    for (const o of p.ops.toReversed()) {
-      if (o.opId === row.opId || !o.opId.startsWith('eng-') || o.tokenId !== tokenId || o.txHash === undefined || o.block === undefined) continue
-      const r = await client.getTransactionReceipt({ hash: o.txHash as Hex })
-      const burnt = (await settled(r)) && parseEventLogs({ abi: nonfungiblePositionManagerAbi, logs: r.logs, eventName: 'Transfer' })
-        .some((l) => isAddressEqual(l.address, address('NonfungiblePositionManager', registry)) && isAddressEqual(l.args.to, zeroAddress) && l.args.tokenId === BigInt(tokenId))
-      if (burnt) return r
-    }
-    return null
-  }
-  /** The next nonce of a lane at the final block, key and place. */
-  const nextNonce = (key: bigint) => client.readContract({ address: address('EntryPointV07', registry), abi: entryPointV07Abi, functionName: 'getNonce', args: [p.account, key], blockNumber: view.number }) as Promise<bigint>
 
   try {
     // Both blocks the last pass left off at are still the chain's, or it read another one.
@@ -135,37 +192,56 @@ export async function strandedVerdict(p: Asked): Promise<Verdict> {
       if (BigInt(n) > view.number) throw new Error(`block ${view.number} was served as final, and ${n} had been`)
       if ((await view.header(BigInt(n))).hash.toLowerCase() !== was?.toLowerCase()) throw new Lost(`block ${n} is not the one an earlier pass read`)
     }
-    if (Number.isNaN(stored)) return 'unknown'
-    mark.from ??= (await startOf()).toString()
+    if (first?.tx) {
+      const r = await client.getTransactionReceipt({ hash: first.tx }).catch((e) => {
+        if (e instanceof TransactionReceiptNotFoundError) return null
+        throw e
+      })
+      const again = r && (await settled(r)) ? eventsIn(r).find((e) => sayOf(e) === first.said) : undefined
+      if (!again) throw new Lost(`what an earlier pass read in ${first.tx} is not there`)
+      await bothBlock(again.block, again.blockHash)
+      await bothReceipt(first.tx, (x) => eventsIn(x).some((e) => sayOf(e) === first.said))
+      return verdictOf(again)
+    }
 
-    // Every op of the account, page by page. An op of its own hash is a landing whatever else is true. One of another hash with
-    // its nonce took it: the EntryPoint takes each once. Only for a row that says which one it was signed with, key and place.
-    const nonce = carried?.nonce ?? (row.nonce !== undefined && row.nonceKey !== undefined ? (BigInt(row.nonceKey) << 64n) | BigInt(row.nonce) : undefined)
-    let own: Landing | undefined
-    let taker: Landing | undefined
-    let done = { to: mark.to === undefined ? BigInt(mark.from) - 1n : BigInt(mark.to), lanes: mark.lanes ?? {}, logs: mark.logs ?? ('0x' as Hex) }
+    mark.from ??= ((await startOf()) || 1n).toString()
+    // Prepared after the final block: nothing of it can be read yet.
+    if (BigInt(mark.from) > view.number) return 'waits'
+    // Unread, a landing can still be found; that there was none cannot be said.
+    const countedBefore = () => placeAt(lane, BigInt(mark.from!) - 1n)
+    if (mark.to === undefined) mark.before ??= (await countedBefore().catch(() => undefined))?.toString()
+    let done = {
+      to: mark.to === undefined ? BigInt(mark.from) - 1n : BigInt(mark.to),
+      lanes: mark.lanes ?? (mark.before === undefined ? {} : { [lane.toString()]: (BigInt(mark.before) - 1n).toString() }),
+      logs: mark.logs ?? ('0x' as Hex),
+    }
     const keep = async () => {
       if (done.to >= BigInt(mark.from!)) Object.assign(mark, { ...done, to: done.to.toString(), hash: (await view.header(done.to)).hash })
     }
+    // Every op of the account, page by page; one page ends at the final block of the first pass, where both have to have found the same.
+    const firstFinal = first && BigInt(first.final)
+    let found: OpEvent | undefined
     try {
       while (done.to < view.number && p.pages.left > 0) {
         p.pages.left--
-        const next = { to: done.to + chunk < view.number ? done.to + chunk : view.number, lanes: { ...done.lanes }, logs: done.logs }
-        const page = await client.getLogs({ address: address('EntryPointV07', registry), event: USER_OPERATION_EVENT, args: { sender: p.account }, fromBlock: done.to + 1n, toBlock: next.to, strict: true })
+        const stop = firstFinal !== undefined && done.to < firstFinal ? firstFinal : view.number
+        const next = { to: done.to + chunk < stop ? done.to + chunk : stop, lanes: { ...done.lanes }, logs: done.logs }
+        const page = await client.getLogs({ address: entryPoint, event: USER_OPERATION_EVENT, args: { sender: p.account }, fromBlock: done.to + 1n, toBlock: next.to, strict: true })
         for (const l of page.toSorted((a, b) => Number(a.blockNumber - b.blockNumber) || a.logIndex - b.logIndex)) {
-          if (!isAddressEqual(l.args.sender, p.account)) throw new Error(`UserOperationEvent of ${l.args.sender} for this account`)
-          if (!(await settled(l))) throw new Error(`a log of block ${l.blockNumber}, asked up to ${next.to}`)
-          const [lane, place] = [(l.args.nonce >> 64n).toString(), BigInt.asUintN(64, l.args.nonce)]
-          const last = next.lanes[lane]
-          if (last !== undefined && place !== BigInt(last) + 1n) throw new Lost(`nonce ${place} found after ${last}: a page was lost`)
-          next.lanes[lane] = place.toString()
-          if (!first || l.blockNumber <= BigInt(first.final)) next.logs = keccak256(concat([next.logs, l.blockHash, l.args.userOpHash]))
-          const landing = { nonce: l.args.nonce, success: l.args.success, block: l.blockNumber, blockHash: l.blockHash, txHash: l.transactionHash }
-          if (l.args.userOpHash.toLowerCase() === hash) own = landing
-          else if (l.args.nonce === nonce) taker = landing
+          if (!isAddressEqual(l.address, entryPoint) || l.removed || !isAddressEqual(l.args.sender, p.account)) throw new Error(`UserOperationEvent of ${l.args.sender} by ${l.address}, not asked for`)
+          if (l.blockNumber <= done.to || l.blockNumber > next.to || !(await settled(l))) throw new Error(`a log of block ${l.blockNumber}, asked from ${done.to + 1n} to ${next.to}`)
+          const e: OpEvent = { hash: l.args.userOpHash.toLowerCase() as Hex, nonce: l.args.nonce, success: l.args.success, logIndex: l.logIndex, block: l.blockNumber, blockHash: l.blockHash, txHash: l.transactionHash }
+          const [key, place] = [(e.nonce >> 64n).toString(), placeOf(e.nonce)]
+          const last = next.lanes[key]
+          if (last !== undefined && place !== BigInt(last) + 1n) throw new Lost(`nonce ${place} found after ${last}: a page was lost, or the search began too late`)
+          next.lanes[key] = place.toString()
+          next.logs = keccak256(concat([next.logs, stringToHex(sayOf(e))]))
+          // Only a row that says which nonce it was signed with, key and place, can have had it taken.
+          if (e.hash === hash || (e.nonce === nonce && found === undefined)) found = e
         }
-        // The search stays before that page: the pass that confirms it reads it again.
-        if (own || taker) break
+        // The search stays before that page.
+        if (found) break
+        if (next.to === firstFinal && next.logs !== first!.logs) throw new Lost(`two searches up to block ${next.to} found different ops`)
         done = next
       }
     } catch (e) {
@@ -173,35 +249,50 @@ export async function strandedVerdict(p: Asked): Promise<Verdict> {
       throw e
     }
     await keep()
-
-    /** `v` when a first pass said the same on the same blocks; else this is the first one. `again`: found by the whole search, so by the whole search again. */
-    const twice = (v: Settled, said: string, again = false): Verdict => {
-      if (first?.said === said) return v
-      mark.seen = { said, at: p.at, final: view.number.toString(), hash: view.hash }
-      if (again) for (const k of ['to', 'hash', 'lanes', 'logs'] as const) delete mark[k]
-      return 'waits'
-    }
-    if (own) return twice({ landed: own }, `landed ${own.block} ${own.blockHash} ${own.txHash}`)
-    if (taker) return twice({ over: 'RECON_NONCE_CONSUMED_BY_OTHER', why: `another op took its nonce in block ${taker.block}` }, `taken ${taker.block} ${taker.blockHash} ${taker.txHash}`)
+    if (found) return say(sayOf(found), { tx: found.txHash })
     if (done.to < view.number) return 'waits'
-    if (row.state !== 'submitted' || view.timestamp * 1000n <= BigInt(stored)) return 'unknown'
 
-    // It did not land up to the final block. It never will as an op that does something when its time is over with its nonce
-    // unspent, or when what it takes out is gone: a re-range takes out, collects and burns one position, all or nothing, and
-    // an id is never minted again. The last page is checked too: the lanes stand where the search left them.
-    const expired = carried?.nonce !== undefined && typeof carried.expiresAt === 'bigint' && view.timestamp > carried.expiresAt && (await nextNonce(carried.nonce >> 64n)) === carried.nonce
-    const burn = !expired && row.step === 'rerange' && row.tokenId !== undefined ? await burnOf(row.tokenId) : null
-    if (!expired && !burn) return 'unknown'
-    for (const [lane, last] of Object.entries(done.lanes)) {
-      if (BigInt.asUintN(64, await nextNonce(BigInt(lane))) !== BigInt(last) + 1n) throw new Lost(`the chain counts more ops than the ${last} found: a page was lost`)
+    // All was read up to the final block, and it is not there. As many ops as the EntryPoint counts, or a page was lost.
+    const next = await placeAt(lane, view.number)
+    for (const [key, last] of Object.entries(done.lanes)) {
+      if ((BigInt(key) === lane ? next : await placeAt(BigInt(key), view.number)) !== BigInt(last) + 1n) throw new Lost(`the last nonce found is ${last}, and the chain does not count up to it: a page was lost`)
     }
-    return twice(
-      { over: 'RECON_UNINCLUDABLE', why: burn ? `its position was burned in block ${burn.blockNumber}, and it did not land up to ${view.number}` : `nonce unspent at finalized block ${view.number}, past its on-chain expiry ${carried!.expiresAt}` },
-      `unincludable ${burn ? `${burn.blockNumber} ${burn.blockHash}` : 'expired'} ${done.logs}`,
-      true,
-    )
+    if (nonce !== undefined && next > placeOf(nonce)) throw new Lost(`its nonce ${placeOf(nonce)} is spent, and no op was found with it`)
+    const unknown = (why: string): Verdict => {
+      drop(mark, ['seen'])
+      return { unknown: why }
+    }
+    if (row.state !== 'submitted') return unknown('it is closed, and did not land since')
+    if (Number.isNaN(stored)) return unknown('its row has no time that can be read')
+    if (Number(view.timestamp) * 1000 <= stored) return 'waits'
+    if (mark.before === undefined) {
+      const why = await countedBefore().then(() => null, (e: Error) => e.message.split('\n')[0])
+      if (why === null) throw new Lost(`how many ops the account had before block ${mark.from} can be read now`)
+      return unknown(`how many ops the account had before block ${mark.from} is served by no provider: ${why}`)
+    }
+
+    // It never will land as an op that does something when its time is over with its nonce unspent, or when what it takes out is
+    // gone: a re-range takes out, collects and burns one position, all or nothing, and an id is never minted again.
+    const expired = carried?.nonce !== undefined && typeof carried.expiresAt === 'bigint' && view.timestamp > carried.expiresAt && next === placeOf(carried.nonce)
+    const burn = !expired && row.step === 'rerange' && row.tokenId !== undefined ? await burnOf(row.tokenId) : null
+    if (!expired && !burn) return unknown('nothing on chain shows what became of it')
+    // In the receipt of the burn itself, and in no page.
+    const own = burn && eventsIn(burn).find((e) => e.hash === hash)
+    if (own) return say(sayOf(own), { tx: own.txHash })
+    const said = burn ? `burned in ${burn.blockNumber} ${burn.blockHash} ${burn.transactionHash}` : 'expired'
+    if (first?.said !== said) {
+      // Found by the whole search, so by the whole search again.
+      drop(mark, ['before', 'to', 'hash', 'lanes', 'logs'])
+      return say(said, { logs: done.logs })
+    }
+    if (burn) {
+      await bothBlock(burn.blockNumber, burn.blockHash)
+      await bothReceipt(burn.transactionHash, (r) => r.blockHash.toLowerCase() === burn.blockHash.toLowerCase() && burnsIn(r, row.tokenId!) && !eventsIn(r).some((e) => e.hash === hash))
+    } else await bothBlock(view.number, view.hash)
+    await bothCount(next)
+    return { over: 'RECON_UNINCLUDABLE', why: burn ? `its position was burned in block ${burn.blockNumber}, and it did not land up to ${view.number}` : `nonce unspent at finalized block ${view.number}, past its on-chain expiry ${carried!.expiresAt}` }
   } catch (e) {
-    if (e instanceof Lost) for (const k of Object.keys(mark)) delete mark[k as keyof Stranded]
+    if (e instanceof Lost) drop(mark)
     throw e
   }
 }

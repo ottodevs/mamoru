@@ -34,6 +34,14 @@ export const BASE_PUBLIC_FALLBACKS = 'https://base-rpc.publicnode.com,https://ba
  */
 export const FLEET_ANCHOR_METHOD = 'mamoru_fleetAnchor'
 
+/**
+ * otto/mamoru#624: one read asked of two trusted providers of different operators, each on its own, for what is written for
+ * good (stranded.ts): `params: [{ method, params }]`, the answers of both as they came. With only one operator to ask, or one
+ * of the two failing, an error. A fork (loopback upstream) is one node: its own answer.
+ */
+export const TWO_PROVIDERS_METHOD = 'mamoru_twoProviders'
+const TWO_PROVIDERS_READS = new Set(['eth_getBlockByNumber', 'eth_getTransactionReceipt', 'eth_call'])
+
 type Env = Record<string, string | undefined>
 
 /**
@@ -1467,16 +1475,30 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
     }
     return r
   }
+  /** Two trusted providers of different operators; a fork's own node. */
+  const independent = (what: string): string[] => {
+    const first = trusted[0]!
+    const second = trusted.find((u) => !sameOperator(u, first))
+    if (!local && second === undefined) throw Object.assign(new Error(`no second trusted provider of another operator ${what}`), { rpc: { code: -32603, message: `no independent trusted provider ${what}` } })
+    return local ? [first] : [first, second!]
+  }
+  /** otto/mamoru#624: TWO_PROVIDERS_METHOD. */
+  async function twoProviders(msg: Req): Promise<unknown> {
+    try {
+      const { method, params } = (msg.params?.[0] ?? {}) as { method?: unknown; params?: unknown }
+      if (typeof method !== 'string' || !TWO_PROVIDERS_READS.has(method) || !Array.isArray(params)) return { jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'not a read two providers are asked for' } }
+      return { jsonrpc: '2.0', id: msg.id, result: await Promise.all(independent('to ask').map((u) => ask(u, method, params))) }
+    } catch (e) {
+      return { jsonrpc: '2.0', id: msg.id, error: (e as any).rpc ?? { code: -32603, message: (e as Error).message.split('\n')[0] } }
+    }
+  }
   /** otto/mamoru#534: FLEET_ANCHOR_METHOD. */
   async function fleetAnchor(msg: Req): Promise<unknown> {
     try {
       const p = (msg.params?.[0] ?? {}) as { number?: unknown; lag?: unknown }
       const lag = typeof p.lag === 'number' && Number.isSafeInteger(p.lag) && p.lag >= 0 ? BigInt(p.lag) : 0n
       const n = typeof p.number === 'string' && /^0x[0-9a-fA-F]{1,16}$/.test(p.number) ? BigInt(p.number) : (await head(false)) - lag
-      const first = trusted[0]!
-      const second = trusted.find((u) => !sameOperator(u, first))
-      if (!local && second === undefined) throw Object.assign(new Error('no second trusted provider of another operator to agree on an anchor'), { rpc: { code: -32603, message: 'no independent trusted provider for an anchor' } })
-      const urls = local ? [first] : [first, second!]
+      const urls = independent('for an anchor')
       const blocks = await Promise.all(urls.map((u) => ask(u, 'eth_getBlockByNumber', [hex(n), false])))
       if (blocks.some((b) => !b || typeof b.hash !== 'string')) return { jsonrpc: '2.0', id: msg.id, error: { code: -32603, message: `a trusted provider does not have block ${n} yet` } }
       for (const [i, b] of blocks.entries()) remember(urls[i]!, b)
@@ -1490,6 +1512,7 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
   async function serve(msg: Req, seen: Witnessed): Promise<unknown> {
     trace(msg)
     if (msg.method === FLEET_ANCHOR_METHOD) return fleetAnchor(msg)
+    if (msg.method === TWO_PROVIDERS_METHOD) return twoProviders(msg)
     // otto/mamoru#419: every provider this proxy uses proved `chainId` before its first request (see onChain): the
     // answer is known, and asking for it again (observe() does on every review) proves nothing more.
     // A send drops every kept latest answer before it goes out and quiets the layer until it is settled (read-cache.ts).

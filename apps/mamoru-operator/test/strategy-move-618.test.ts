@@ -168,7 +168,7 @@ describe('no approval of a policy that holds a token while an engine op has no o
   test('a Start, a renewal and a migration onto one too, at both ends; onto any other policy, never', async () => {
     for (const kind of ['activate', 'renew', 'migrate-v4']) {
       for (const policyId of [V9, V8]) {
-        const w = candidate(policyId)
+        const w = candidate()
         w.acc.ops.push(lost(60))
         const op = w.op as unknown as Private
         const live = { safe: SAFE, chainId: 8453 }
@@ -184,6 +184,16 @@ describe('no approval of a policy that holds a token while an engine op has no o
         if (policyId === V9) expect(stored.code).toBe('OWNER_OP_SETTLING')
         else expect(['NEXT_CHECK', 'GRANT_CHECK_UNAVAILABLE']).toContain(stored.code!)
       }
+    }
+  })
+  test('a renewal of an account that is on such a policy already: it is held by that op now, and stays approved', async () => {
+    for (const [now, refused] of [[V9, false], [V8, true]] as const) {
+      const w = candidate(V9)
+      w.acc.policyId = now
+      w.acc.ops.push(lost(60))
+      const op = w.op as unknown as Private
+      const said = await op.hold(w.acc, { safe: SAFE, chainId: 8453 }, 'renew', [], [], { grants: grants(V9) }).then(() => 'prepared', (e: { code?: string }) => e.code)
+      expect(said === 'OWNER_OP_SETTLING').toBe(refused)
     }
   })
   test('a younger one is refused as the operation it is, so there is no age at which it goes through', async () => {

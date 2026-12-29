@@ -48,6 +48,7 @@ import { Engine, engineGas, isTransportError, LAB_GAS_LIMITS, proposalKey, TIGHT
 import type { EngineSettingsSource, HeldChoice, StrategySource } from './engine-settings.ts'
 import type { FleetTick } from './fleet-tick.ts'
 import { BRIDGE_MONAD_CHAIN_ID, withTimeout, type MonadBridge } from './bridge-monad.ts'
+import { TWO_PROVIDERS_METHOD } from './rpc-proxy.ts'
 import { finalView, STRANDED_PAGES, strandedVerdict, type Stranded, type Verdict } from './stranded.ts'
 import { buildMoneyMap, chainLegOf, returnRows, unreadLeg, type ReturnLeg } from './money-map.ts'
 import type { GuardReadsState } from './guard-reads-state.ts'
@@ -374,6 +375,8 @@ const BUDGET_RESUME_MS = 1_800_000
 export const RESTART_FLOOR_MARGIN_SECONDS = 60
 /** otto/mamoru#530: quick reviews in a row a restart floor may still make stale before the normal pace resumes. */
 export const FLOOR_RETRY_MAX = 3
+/** The nonce lane every engine of this operator signs on, since the first one: a stored row without its nonce was signed on it (otto/mamoru#624). */
+export const ENGINE_NONCE_LANE = 0
 /** otto/mamoru#530: stranded engine rows asked for per account in one pass, at most; the ones asked longest ago go first. */
 export const STRANDED_PER_PASS = 4
 /** otto/mamoru#624: how long an owner who prepares a withdrawal or a Stop waits for what the chain says of a stranded row. */
@@ -584,11 +587,14 @@ const TERMINAL_STATES = new Set<OpView['state']>(['confirmed', 'failed'])
 /**
  * Session uses already on chain, replayed into a new engine's ledger: every stored engine op that ran (confirmed, or
  * landed late) under a permission this engine signs with, from any epoch. An extension keeps earlier grants and their
- * on-chain counters keep counting (Sol review round 3 of #64); a permission's id is unique on chain.
+ * on-chain counters keep counting (Sol review round 3 of #64); a permission's id is unique on chain. One op is one use,
+ * however many rows have its hash (otto/mamoru#624: the same op signed again and again, each time in a row of its own).
  */
-export function priorIncludedOf(ops: readonly StoredOp[], sessions: readonly { permissionId: Hex }[]): { permissionId: Hex; calls: NonNullable<StoredOp['calls']> }[] {
+export function priorIncludedOf(ops: readonly StoredOp[], sessions: readonly { permissionId: Hex }[]): { permissionId: Hex; calls: NonNullable<StoredOp['calls']>; userOpHash?: Hex }[] {
   const active = new Set(sessions.map((s) => s.permissionId.toLowerCase()))
-  return ops.filter((o) => o.opId.startsWith('eng-') && (o.state === 'confirmed' || o.lateIncluded) && o.permissionId && o.calls && active.has(o.permissionId.toLowerCase())).map((o) => ({ permissionId: o.permissionId!, calls: o.calls! }))
+  const ran = ops.filter((o) => o.opId.startsWith('eng-') && (o.state === 'confirmed' || o.lateIncluded) && o.permissionId && o.calls && active.has(o.permissionId.toLowerCase()))
+  const uses = new Map(ran.map((o) => [o.userOpHash?.toLowerCase() ?? o.opId, { permissionId: o.permissionId!, calls: o.calls!, ...(o.userOpHash ? { userOpHash: o.userOpHash } : {}) }]))
+  return [...uses.values()]
 }
 
 /** otto/mamoru#358: the stored held-position histories as the engine's seed; an entry that does not parse is left out. */
@@ -4485,7 +4491,7 @@ export class Operator {
     const entryPoint = { address: address('EntryPointV07', this.cfg.registry), abi: entryPointV07Abi, functionName: 'getNonce' as const, ...at }
     const [owner, engine, nonce] = await Promise.all([
       this.client.readContract({ ...entryPoint, args: [safe, OWNER_NONCE_KEY] }) as Promise<bigint>,
-      this.client.readContract({ ...entryPoint, args: [safe, sessionNonceKey(0, address('SmartSession', this.cfg.registry))] }) as Promise<bigint>,
+      this.client.readContract({ ...entryPoint, args: [safe, sessionNonceKey(ENGINE_NONCE_LANE, address('SmartSession', this.cfg.registry))] }) as Promise<bigint>,
       safeNonce ?? (this.client.readContract({ address: safe, abi: SAFE_NONCE_ABI, functionName: 'nonce', ...at }) as Promise<bigint>),
     ])
     return { owner: laneSeq(owner), engine: laneSeq(engine), safe: nonce.toString() }
@@ -12286,7 +12292,7 @@ export class Operator {
         guardHistory: this.guardHistoryOf(this.enginePolicyOf(acc)),
         account: acc.ctx.address as Address,
         sessionKey: privateKeyToAccount(acc.sessionKey),
-        nonceLane: 0,
+        nonceLane: ENGINE_NONCE_LANE,
         depositsAfter: BigInt(acc.depositsAfter),
         historyFromBlock: BigInt(acc.historyFromBlock),
         // otto/mamoru#389: the history read before the restart, when it was read for this same origin.
@@ -12845,6 +12851,8 @@ export class Operator {
   private readonly settledAt = new Map<string, number>()
   /** Per row: the last pass that asked for it. */
   private readonly strandedAsked = new Map<string, number>()
+  /** Per row: why nothing shows what became of it, as last logged. */
+  private readonly strandedWhy = new Map<string, string>()
   private strandedPass = 0
 
   private async settlePass(acc: AccountState, at: number): Promise<number> {
@@ -12861,6 +12869,11 @@ export class Operator {
     if (!rows.length) return 0
     const view = await finalView(this.client, this.cfg.chainId)
     const pages = { left: STRANDED_PAGES }
+    // The time of what is read, not of the pass: a search takes minutes.
+    const began = Date.now()
+    const clock = () => at + Date.now() - began
+    const both = (method: string, params: unknown[]) => this.client.request({ method: TWO_PROVIDERS_METHOD as never, params: [{ method, params }] as never }) as Promise<unknown[]>
+    const lane = sessionNonceKey(ENGINE_NONCE_LANE, address('SmartSession', this.cfg.registry))
     const looks: { opId: string; read: string; mark: Stranded; verdict: Verdict }[] = []
     for (const stored of rows) {
       if (pages.left <= 0) break
@@ -12870,7 +12883,7 @@ export class Operator {
       const look = { opId: row.opId, read: provedFrom(row, carried), mark: { ...row.stranded }, verdict: 'waits' as Verdict }
       looks.push(look)
       try {
-        look.verdict = await strandedVerdict({ client: this.client, registry: this.cfg.registry, chainId: this.cfg.chainId, view, account: acc.ctx.address as Address, since: BigInt(acc.historyFromBlock), ops: [...acc.ops], row, carried, mark: look.mark, at, pages })
+        look.verdict = await strandedVerdict({ client: this.client, both, registry: this.cfg.registry, chainId: this.cfg.chainId, view, account: acc.ctx.address as Address, since: BigInt(acc.historyFromBlock), lane, ops: [...acc.ops], row, carried, mark: look.mark, clock, pages })
       } catch (e) {
         logErr(`[engine ${acc.accountKey}] ${row.opId} stranded, not read from the chain: left as it is, asked again:`, e)
       }
@@ -12890,12 +12903,15 @@ export class Operator {
           saved = true
         }
         if (verdict === 'waits') continue
-        if (verdict === 'unknown') {
-          if (row.state === 'submitted' && row.outcome !== 'unknown') {
+        if ('unknown' in verdict) {
+          if (row.state !== 'submitted') continue
+          if (row.outcome !== 'unknown') {
             row.outcome = 'unknown'
             saved = true
-            console.log(`[engine ${acc.accountKey}] ${opId} stranded since ${since}: nothing on chain up to block ${mark.to ?? 'none'} shows what became of it: kept, asked again`)
           }
+          const key = `${acc.accountKey}|${opId}`
+          if (this.strandedWhy.get(key) !== verdict.unknown) console.log(`[engine ${acc.accountKey}] ${opId} stranded since ${since}, read up to block ${mark.to ?? 'none'}: ${verdict.unknown}: kept, asked again`)
+          this.strandedWhy.set(key, verdict.unknown)
           continue
         }
         let why: string
@@ -12934,11 +12950,12 @@ export class Operator {
   }
 
   /**
-   * otto/mamoru#624: whether this approval would put, keep or renew the account on a policy that holds a token while an engine
-   * op of it has no outcome: that op would hold the whole account, its withdrawals too, and no age frees it (unsettledOps).
+   * otto/mamoru#624: whether this approval would put the account on a policy that holds a token while an engine op of it has
+   * no outcome: that op would hold the whole account, its withdrawals too, and no age frees it (unsettledOps). One already on
+   * such a policy is held by it now, and renews: without its approval it would be held all the same, and not run.
    */
   private strandedForHold(acc: AccountState, p: Pick<Prepared, 'grants'>): boolean {
-    return this.holds(p.grants?.[0]?.grant.policyId) && acc.ops.some((o) => isStranded(o, Date.now()))
+    return this.holds(p.grants?.[0]?.grant.policyId) && !this.holds(acc.policyId) && acc.ops.some((o) => isStranded(o, Date.now()))
   }
 
   /**
@@ -13008,6 +13025,7 @@ export class Operator {
         ...((o.intent.kind === 'enter_swap' || o.intent.kind === 'vault_redeem') && o.intent.hold ? { hold: true as const } : {}),
         ...(o.nonce !== undefined ? { nonce: laneSeq(o.nonce) } : {}),
         ...(o.nonceKey !== undefined ? { nonceKey: o.nonceKey.toString() } : {}),
+        ...(o.prepareBlock !== undefined ? { prepareBlock: o.prepareBlock.toString() } : {}),
       }
       // #218 (Sol r1): the confirmation may reach `onReranged` before this row exists; the engine's own list has the time.
       if (view.rerange && state === 'confirmed' && o.included) {
@@ -13064,7 +13082,8 @@ function isWrittenOff(o: StoredOp): boolean {
 
 /** Everything stored that a verdict of stranded.ts is read from: a row where any of it changed meanwhile is not written. */
 function provedFrom(o: StoredOp, carried: OpRecord | undefined): string {
-  return JSON.stringify([o.state, o.code, o.block, o.updatedAt, o.userOpHash, o.nonce, o.nonceKey, o.nonces, o.step, o.tokenId, o.stranded, carried && [carried.userOpHash, String(carried.nonce), String(carried.prepareBlock), String(carried.expiresAt)]])
+  const signed = carried && [carried.userOpHash, carried.nonce, carried.prepareBlock, carried.expiresAt, carried.permissionId, carried.calls]
+  return JSON.stringify([o.state, o.code, o.block, o.updatedAt, o.userOpHash, o.nonce, o.nonceKey, o.prepareBlock, o.nonces, o.step, o.tokenId, o.stranded, signed], (_, v) => (typeof v === 'bigint' ? `${v}n` : v))
 }
 
 /**
@@ -13089,7 +13108,7 @@ export function collapseFailed(ops: StoredOp[]): OpView[] {
   const out: OpView[] = []
   ops.forEach((o, i) => {
     const k = keyOf(o)
-    const { permissionId: _p, calls: _c, ownerGrants: _g, revokes: _r, safeTxHash: _h, safeNonce: _n, sentAt: _s, broadcastAt: _b, lastBroadcastAt: _lb, holdOut: _ho, holdFrom: _hf, nonce: _en, nonceKey: _enk, nonces: _ens, nonceSpent: _ns, pastAt: _pa, stranded: _sr, ...view } = o
+    const { permissionId: _p, calls: _c, ownerGrants: _g, revokes: _r, safeTxHash: _h, safeNonce: _n, sentAt: _s, broadcastAt: _b, lastBroadcastAt: _lb, holdOut: _ho, holdFrom: _hf, nonce: _en, nonceKey: _enk, prepareBlock: _epb, nonces: _ens, nonceSpent: _ns, pastAt: _pa, stranded: _sr, ...view } = o
     if (!k) return void out.push(view)
     if (newest.get(k) !== i) return
     const n = counts.get(k)!

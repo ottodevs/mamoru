@@ -1,9 +1,10 @@
 // otto/mamoru#530: engine ops left `submitted` with no block (a bundler rejection whose carried copy was dropped, an op
 // from before ops were carried) were never settled, and every boot set a restart floor for them and lost a review.
 import { describe, expect, spyOn, test } from 'bun:test'
-import { keccak256, stringToHex, type Hex, type PublicClient } from 'viem'
+import { encodeAbiParameters, encodeEventTopics, numberToHex, type Hex, type PublicClient } from 'viem'
+import { sessionNonceKey } from '@mamoru/account/sessions'
 import type { AccountContext } from '@mamoru/domain'
-import { address, baseRegistry } from '@mamoru/registry'
+import { address, baseRegistry, entryPointV07Abi } from '@mamoru/registry'
 import { ENGINE_OP_PENDING_MS, FLOOR_RETRY_MAX, FOLLOW_UP_MS, Operator, RESTART_FLOOR_MARGIN_SECONDS, floorFollowUpMs, floorRetry, restartFloorDue } from '../src/operator.ts'
 import { STRANDED_AGAIN_MS, STRANDED_SLACK_SECONDS } from '../src/stranded.ts'
 import type { Relayer } from '../src/relayer.ts'
@@ -12,15 +13,13 @@ import type { AccountState, StateStore, StoredOp } from '../src/state.ts'
 const SAFE = `0x${'5'.repeat(40)}` as const
 const OTHER = `0x${'6'.repeat(40)}` as const
 const EP = address('EntryPointV07', baseRegistry)
-const UOE = keccak256(stringToHex('UserOperationEvent(bytes32,address,address,uint256,bool,uint256,uint256)'))
-const BEFORE = keccak256(stringToHex('BeforeExecution()'))
 const HASH = `0x${'42'.repeat(32)}` as Hex
 const TX = `0x${'ab'.repeat(32)}` as Hex
 const BLOCK = `0x${'cd'.repeat(32)}` as Hex
 const FIN = 65_600_000n
 const FIN_TS = BigInt(Date.parse('2026-12-03T18:00:00.000Z') / 1000)
 const NOW = Number(FIN_TS) * 1000 + 60_000
-const KEY = 7n
+const KEY = sessionNonceKey(0)
 const NONCE = (KEY << 64n) | 12n
 const old = (min: number) => new Date(NOW - min * 60_000).toISOString()
 
@@ -37,7 +36,26 @@ function setup(ops: Partial<StoredOp>[], carried?: object[]) {
     ops: ops as StoredOp[],
     ...(carried ? { carried } : {}),
   } as unknown as AccountState
+  /** The next nonce of the lane: one more once its event is there, whoever's it is. */
+  const nonceAt = (block: bigint) => chain.nonce + (chain.event && chain.event.block <= block ? 1n : 0n)
+  const receiptOf = (e: NonNullable<Chain['event']>) => ({
+    blockNumber: e.block, blockHash: BLOCK, transactionHash: TX,
+    logs: [{
+      address: EP, blockNumber: e.block, blockHash: BLOCK, transactionHash: TX, logIndex: 1,
+      topics: encodeEventTopics({ abi: entryPointV07Abi, eventName: 'UserOperationEvent', args: { userOpHash: e.hash ?? HASH, sender: e.sender ?? SAFE, paymaster: `0x${'0'.repeat(40)}` } }),
+      data: encodeAbiParameters([{ type: 'uint256' }, { type: 'bool' }, { type: 'uint256' }, { type: 'uint256' }], [NONCE, e.success, 1n, 1n]),
+    }],
+  })
   const client = {
+    // Two providers, both of this chain.
+    request: async ({ params: [{ method, params }] }: { params: [{ method: string; params: Hex[] }] }) => {
+      const r = receiptOf(chain.event ?? { block: 0n, success: true })
+      const n = (x: bigint | number) => numberToHex(x)
+      const says = method === 'eth_getBlockByNumber' ? { hash: BLOCK }
+        : method === 'eth_call' ? encodeAbiParameters([{ type: 'uint256' }], [nonceAt(BigInt(params[1]!))])
+        : { ...r, blockNumber: n(r.blockNumber), logs: r.logs.map((l) => ({ ...l, blockNumber: n(l.blockNumber), logIndex: n(l.logIndex) })) }
+      return [says, says]
+    },
     getBlock: async (a: { blockTag?: string; blockNumber?: bigint } = {}) => {
       if (a.blockNumber !== undefined) return { number: a.blockNumber, hash: BLOCK, timestamp: FIN_TS - (FIN - a.blockNumber) / 5n }
       chain.reads.push(`getBlock:${a.blockTag}`)
@@ -53,16 +71,16 @@ function setup(ops: Partial<StoredOp>[], carried?: object[]) {
       chain.ranges.push([fromBlock, toBlock])
       const e = chain.event
       if (!e || e.block < fromBlock || e.block > toBlock) return []
-      return [{ args: { userOpHash: e.hash ?? HASH, sender: e.sender ?? SAFE, nonce: NONCE, success: e.success, actualGasCost: 1n }, blockNumber: e.block, blockHash: BLOCK, transactionHash: TX, logIndex: 1 }]
+      return [{ address: EP, args: { userOpHash: e.hash ?? HASH, sender: e.sender ?? SAFE, nonce: NONCE, success: e.success, actualGasCost: 1n }, blockNumber: e.block, blockHash: BLOCK, transactionHash: TX, logIndex: 1 }]
     },
     getTransactionReceipt: async () => {
       chain.reads.push('receipt')
-      return { logs: [{ address: EP, topics: [BEFORE], logIndex: 0 }, { address: EP, topics: [UOE, HASH], logIndex: 1 }] }
+      return receiptOf(chain.event!)
     },
     readContract: async ({ functionName, args, blockNumber }: { functionName: string; args: readonly unknown[]; blockNumber: bigint }) => {
       chain.reads.push(`${functionName}@${blockNumber}`)
       if (functionName !== 'getNonce' || args[1] !== KEY) throw new Error(`unexpected read ${functionName}`)
-      return chain.nonce
+      return nonceAt(blockNumber)
     },
   } as unknown as PublicClient
   let saves = 0
@@ -72,7 +90,8 @@ function setup(ops: Partial<StoredOp>[], carried?: object[]) {
   /** The operator started again on the same file. */
   const boot = (at = NOW) => new Operator({ chainId: 8453, registry: baseRegistry } as never, client, { address: OTHER } as unknown as Relayer, store).settleStranded(acc, at)
   /** The two passes an outcome takes (otto/mamoru#624). */
-  const settle = async () => (await op.settleStranded(acc, NOW)) + (await op.settleStranded(acc, NOW + STRANDED_AGAIN_MS))
+  const settle = async () => (await op.settleStranded(acc, NOW)) + (await again())
+  const again = (o = op) => (chain.finalized !== 'down' && chain.finalized++, o.settleStranded(acc, NOW + STRANDED_AGAIN_MS + 5_000))
   return { acc, boot, op, chain, row, saves: () => saves, settle }
 }
 
@@ -124,23 +143,23 @@ describe('otto/mamoru#530: a review made stale by the restart floor is followed 
 })
 
 describe('otto/mamoru#530: a stranded row is settled only by its own event', () => {
-  const rejected = (extra: Partial<StoredOp> = {}): Partial<StoredOp> => ({ opId: REJECTED, kind: 'enter', state: 'submitted', code: 'BUNDLER_REJECTED', userOpHash: HASH, updatedAt: old(330), ...extra })
+  const rejected = (extra: Partial<StoredOp> = {}): Partial<StoredOp> => ({ opId: REJECTED, kind: 'enter', state: 'submitted', code: 'BUNDLER_REJECTED', userOpHash: HASH, updatedAt: old(330), prepareBlock: '65501000', ...extra })
   /** When a row of `old(min)` can first have been signed. */
   const signedFrom = (min: number) => BigInt(Math.floor((NOW - min * 60_000) / 1000) - STRANDED_SLACK_SECONDS)
   const timeOf = (n: bigint) => FIN_TS - (FIN - n) / 5n
 
-  test('its own event, searched in pages from before it was prepared: EXEC_OK, or EXEC_INNER_REVERT', async () => {
+  test('its own event, searched in pages from before it was signed: EXEC_OK, or EXEC_INNER_REVERT', async () => {
     for (const success of [true, false]) {
-      const w = setup([rejected({ code: 'BUNDLER_ACCEPTED' })])
+      const w = setup([rejected({ code: 'OP_SIGNED', prepareBlock: undefined })])
       w.chain.event = { block: LANDED, success }
       expect(await w.settle()).toBe(1)
       expect(w.row(REJECTED)).toMatchObject({ state: success ? 'confirmed' : 'failed', code: success ? 'EXEC_OK' : 'EXEC_INNER_REVERT', block: Number(LANDED), txHash: TX, lateIncluded: true })
       const { ranges } = w.chain
       const [from] = ranges[0]!
       expect(timeOf(from) <= signedFrom(330) && timeOf(from + 10_000n) > signedFrom(330)).toBe(true)
-      // The page it is in is the last one of the first pass, and the only one of the second.
-      expect(ranges.at(-1)).toEqual(ranges.at(-2)!)
-      for (const [i, [lo, hi]] of ranges.slice(0, -1).entries()) expect(hi - lo < 10_000n && (i === 0 || lo === ranges[i - 1]![1] + 1n)).toBe(true)
+      // The page it is in is the last one: the second pass reads its receipt.
+      expect(ranges.at(-1)![1]).toBeGreaterThanOrEqual(LANDED)
+      for (const [i, [lo, hi]] of ranges.entries()) expect(hi - lo < 10_000n && (i === 0 || lo === ranges[i - 1]![1] + 1n)).toBe(true)
     }
   })
 
@@ -173,8 +192,9 @@ describe('otto/mamoru#530: a stranded row is settled only by its own event', () 
     w.chain.finalized = FIN + 1_000n
     w.chain.event = { block: FIN + 500n, success: true }
     expect(await w.boot()).toBe(0)
-    expect(w.chain.ranges.slice(searched)).toEqual([[FIN + 1n, FIN + 1_000n]])
-    expect(await w.boot(NOW + STRANDED_AGAIN_MS)).toBe(1)
+    expect(w.chain.ranges.slice(searched)).toEqual([[FIN + 2n, FIN + 1_000n]])
+    w.chain.finalized++
+    expect(await w.boot(NOW + STRANDED_AGAIN_MS + 5_000)).toBe(1)
     expect(row).toMatchObject({ state: 'confirmed', code: 'EXEC_OK', block: Number(FIN) + 500 })
     expect(row.outcome).toBeUndefined()
   })
@@ -189,7 +209,7 @@ describe('otto/mamoru#530: a stranded row is settled only by its own event', () 
   })
 
   test('a search reaching before activation starts at activation; another sender\'s event for its hash is refused', async () => {
-    const w = setup([rejected({ updatedAt: '2026-09-26T23:49:44.979Z' })])
+    const w = setup([rejected({ code: 'OP_SIGNED', prepareBlock: undefined, updatedAt: '2026-09-26T23:49:44.979Z' })])
     expect(await w.settle()).toBe(0)
     expect(w.chain.ranges[0]![0]).toBe(52_000_000n)
     const foreign = setup([rejected()])
@@ -211,8 +231,8 @@ describe('otto/mamoru#530: a stranded row is settled only by its own event', () 
     expect(w.acc.carried).toEqual([carried as never])
     // From its own block, in the same pages as any other, twice.
     const pages = [0n, 1n, 2n, 3n, 4n].map((i) => [65_551_900n + i * 10_000n, i === 4n ? FIN : 65_561_899n + i * 10_000n])
-    expect(w.chain.ranges).toEqual([...pages, ...pages] as never)
-    expect(w.chain.reads).toContain(`getNonce@${FIN}`)
+    expect(w.chain.ranges).toEqual([...pages, ...pages, [FIN + 1n, FIN + 1n]] as never)
+    for (const at of [65_551_899n, FIN, FIN + 1n]) expect(w.chain.reads).toContain(`getNonce@${at}`)
   })
 
   test('carried and not expired, with no expiry, or its nonce spent and nothing found: kept', async () => {

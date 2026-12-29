@@ -64,8 +64,6 @@ export type OpRecord = {
   requotePending?: boolean
   /** A late landing's effects were applied (watchReleased): a retry only stores it. */
   lateApplied?: boolean
-  /** Its session use is in the ledger: counted once, whatever is retried after. */
-  useRecorded?: boolean
   /** The operator's stored row for this op, when it is carried to a later engine (see Engine.carried). */
   storedId?: string
   confirmedSafeBlock?: bigint

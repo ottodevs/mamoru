@@ -103,11 +103,13 @@ export type StoredOp = OpView & {
    * otto/mamoru#618 (spec 020, hold-book.ts): `hold` on an engine op of the held layer (OpView). `holdOut` on a withdrawal: what it takes from what was left to buy. `holdFrom` on the approval of a policy with
    * `hold`: the account's operation counters before it was sent. `nonce`: an engine op's place on its nonce lane (the low
    * 64 bits), `nonceKey` that lane (the rest, #624), and `nonces` the places of the identical failures this row stands for.
+   * `prepareBlock` (#624): the block it was prepared at, which no later change of the row moves.
    */
   holdOut?: HoldOut
   holdFrom?: Counters
   nonce?: string
   nonceKey?: string
+  prepareBlock?: string
   nonces?: string[]
   /**
    * Owner op that failed (otto/mamoru#618): the Safe ran it and counted its nonce, and its calls failed. Without it the whole
