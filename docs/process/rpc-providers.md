@@ -5,7 +5,7 @@ token is ever written in this repository, in a ticket or in a log.
 
 | Process | Chain | Variable | Order |
 |---|---|---|---|
-| Operator | Base (8453) | `RPC_URL`, `MAMORU_RPC_FALLBACKS`, `MAMORU_RPC_TRUSTED` in the operator env file | Alchemy, then QuickNode, then public nodes (never for decision reads) |
+| Operator | Base (8453) | `RPC_URL`, `MAMORU_RPC_FALLBACKS`, `MAMORU_RPC_TRUSTED` in the operator env file | Infura, then dRPC and Alchemy, then public nodes (never for decision reads) |
 | App Worker (`mamoru-app`, `mamoru-app-beta`) | Ethereum (1), read-only, wrong-network notice | secret `ETHEREUM_RPC_URLS` | Alchemy, then QuickNode |
 
 ## Operator: quotas, budgets and the read spread
@@ -24,6 +24,13 @@ Set in the operator env file, read at boot. Labels are host-free: the provider's
 | `MAMORU_RPC_QUOTA_RESET_DAY` | 1 | `quiknode.pro=14`: the day of the month (UTC, 1 to 28) a provider's quota resets on, its billing cycle. |
 | `MAMORU_RPC_ROUTERS` | none | Multi-provider routers (a Lasso RPC URL), comma separated, for the operator's own chain only. They carry sends only, after every other provider. Never trusted, never a decision read, never a log range or its witness: one URL picks a node per request, so two answers may come from different nodes. A router named as the upstream refuses the boot. Each must answer the chain id first. Set on the Monad unit (otto/mamoru#590); unset on Base. |
 
+- **Who confirms a recovery** (otto/mamoru#613). On Base the upstream is Infura, and dRPC and Alchemy are the two that confirm.
+  Alchemy is named by default and the other two are not, so what `guardian_recovery` needs there is their names and no other
+  provider: `MAMORU_RPC_OPERATORS=infura.io=infura,drpc.live=drpc`, and a restart. Check it, and every other chain, with that
+  chain's own environment: `bun apps/mamoru-operator/scripts/recovery-providers.ts --safe 0x<a deployed Safe> --chain 8453`.
+  The limit of it: dRPC is counted as one operator, and it is a router. It passes a request on to nodes of several companies and
+  does not say which, so one of its answers can come from the company behind the upstream, or behind the other one that confirms.
+  Two answers that agree are then one company twice. A provider that runs its own nodes would close that.
 - **Recoveries at once** (otto/mamoru#613). Once a minute the operator follows every recovery, eight at a time, and skips the
   pass that is due while one runs. With every provider answering that is well under a second for each. A witness that hangs
   costs up to 5 s each time it is asked, twice at most for one recovery: with one down, about 48 that end together fill a
