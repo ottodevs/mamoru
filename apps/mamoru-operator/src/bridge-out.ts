@@ -443,9 +443,14 @@ export type SiblingToSign = { safe: Address; chainId: number; safeTxHash: Hex; s
 /** `offered`: the account may set up its sibling now (in the one-authorization scope, V4 pinned on Ethereum, none yet). */
 export type SiblingView = { state: 'none' | StoredSibling['state']; offered: boolean; safe?: Address; l1Tx?: Hex; sessionKey?: Address }
 
-/** otto/mamoru#613: the last transaction the relayer signed for an account on Ethereum, before it left, and the block of its last userOp there. */
-type SentForAccount = { sent?: { from: Address; nonce: number }; userOp?: { tx: Hex; block: string; hash: Hex } }
-const minedIn = (r: TransactionReceipt) => ({ tx: r.transactionHash, block: r.blockNumber.toString(), hash: r.blockHash })
+/**
+ * otto/mamoru#613 (spec 018 RC-31): what was signed for an account on Ethereum and can still create its Safe there, written
+ * before it leaves. It only grows: a relayer's nonce can go back (one it signed is dropped by the nodes), and a transaction with
+ * the higher one can still be mined. `sent`: the highest nonce each relayer address signed for the account. `userOp`: the last
+ * one its owner signed, with the highest nonce of the EntryPoint and the latest time any was valid until. `earlier`: sent by a
+ * version that kept none of this.
+ */
+type SentForAccount = { sent?: Record<string, number>; userOp?: { hash: Hex; nonce: string; until: number }; earlier?: true }
 
 type Journal = { onEthereum?: Record<string, SentForAccount>; siblings?: Record<string, StoredSibling>; converts?: Record<string, StoredConvert>; convertDays?: Record<string, { day: string; n: number }>; reservations?: Record<string, Reservation>; cctpBurns?: Record<string, string[]>; routes: Record<string, Stored>; spent: { day: string; wei: string }; moves: Record<string, { day: string; n: number }>; mintDays?: Record<string, { n: number; wei: string }>; cctpNonces?: Record<string, string[]> }
 
@@ -631,7 +636,7 @@ export class BridgeOut {
   private droppedReservations = 0
 
   private load(): Journal {
-    const empty: Journal = { routes: {}, spent: { day: '', wei: '0' }, moves: {} }
+    const empty: Journal = { onEthereum: {}, routes: {}, spent: { day: '', wei: '0' }, moves: {} }
     if (!existsSync(this.file)) return empty
     // An unreadable journal stops the operator from starting: starting empty would forget moves under way and the
     // day's spend.
@@ -643,7 +648,9 @@ export class BridgeOut {
     const dropped = Object.keys(j.converts ?? {}).length - Object.keys(converts).length
     // None should ever be dropped (every conversion is written with both): say so if one is.
     if (dropped > 0) logErr('[bridge-out] conversions without safeTxHash/fromBlock dropped from the journal:', dropped)
-    return { siblings: j.siblings ?? {}, routes: j.routes ?? {}, converts, convertDays: j.convertDays ?? {}, spent: j.spent ?? empty.spent, moves: j.moves ?? {}, mintDays: j.mintDays ?? {}, cctpNonces: j.cctpNonces ?? {}, cctpBurns: j.cctpBurns ?? {}, reservations }
+    // An earlier version drops what it does not know as it reads this file, so without the key every row is one it wrote.
+    const onEthereum: Record<string, SentForAccount> = j.onEthereum ?? Object.fromEntries([j.siblings, j.routes, j.converts].flatMap((rows) => Object.keys(rows ?? {})).map((accountKey) => [accountKey, { earlier: true }]))
+    return { onEthereum, siblings: j.siblings ?? {}, routes: j.routes ?? {}, converts, convertDays: j.convertDays ?? {}, spent: j.spent ?? empty.spent, moves: j.moves ?? {}, mintDays: j.mintDays ?? {}, cctpNonces: j.cctpNonces ?? {}, cctpBurns: j.cctpBurns ?? {}, reservations }
   }
 
   private save(): void {
@@ -834,7 +841,8 @@ export class BridgeOut {
     const bound = await this.affordable(tx.gas)
     this.spend(bound)
     const r = await this.relayer.send(tx, onSent, undefined, (h, nonce) => {
-      if (accountKey) this.onEthereum(accountKey, { sent: { from: this.relayer.address, nonce } })
+      const from = this.relayer.address
+      if (accountKey) this.onEthereum(accountKey, ({ sent, ...was }) => ({ ...was, sent: { ...sent, [from]: Math.max(nonce, sent?.[from] ?? nonce) } }))
       onSigned?.(h)
     })
     const cost = r.receipt.gasUsed * r.receipt.effectiveGasPrice
@@ -843,32 +851,30 @@ export class BridgeOut {
   }
 
   /** otto/mamoru#613 (spec 018 RC-31): on disk, apart from the rows, which are written over, and from what `forget` drops. */
-  private onEthereum(accountKey: string, last: SentForAccount): void {
-    this.journal.onEthereum = { ...(this.journal.onEthereum ?? {}), [accountKey]: { ...this.journal.onEthereum?.[accountKey], ...last } }
+  private onEthereum(accountKey: string, next: (was: SentForAccount) => SentForAccount): void {
+    this.journal.onEthereum = { ...this.journal.onEthereum, [accountKey]: next(this.journal.onEthereum?.[accountKey] ?? {}) }
     this.save()
   }
 
   /**
-   * Why the state at `final`, a final block of Ethereum, does not say yet what was sent there for the account did, or null when
-   * it does: a transaction not mined yet can still create its Safe. By the relayer's nonce, spent in that state or not: once it
-   * is, each transaction it signed for the account ran by then or never will, on any side of a reorg. By the block of the last
-   * userOp, which a bundler sent. And by the time the last row was written, for what an earlier version kept neither of.
+   * Why the state of `final`, a final block of Ethereum, does not say yet what was sent there for the account did, or null when
+   * it does: whatever is not mined by then can still create the Safe (`safe`). By nonces, read in that very block: once one is
+   * spent there, all that was signed with it ran by then or never will, whichever transaction or bundle spent it. A userOp also
+   * ends with the time its owner gave it. What an earlier version sent has neither, and could only be creating the Safe: with
+   * one there its owners say the rest, and without one a person has to look.
    */
-  private async unsettled(accountKey: string, final: { number: bigint; timestamp: bigint }): Promise<string | null> {
-    const written = Math.max(0, ...[this.journal.siblings, this.journal.routes, this.journal.converts].map((rows) => Date.parse(rows?.[accountKey]?.at ?? '')).filter((t) => t > 0))
-    if (Number(final.timestamp) * 1000 < written) return 'the last move of the account from Ethereum is not in a final block yet'
-    const { sent, userOp } = this.journal.onEthereum?.[accountKey] ?? {}
-    if (sent && (await this.l1.getTransactionCount({ address: sent.from, blockNumber: final.number })) <= sent.nonce) return `the last transaction sent to Ethereum for the account (nonce ${sent.nonce} of the relayer) is not in a final block yet`
-    if (!userOp) return null
-    if (BigInt(userOp.block) > final.number) return `the last userOp of the account on Ethereum is in block ${userOp.block}, not final yet`
-    if ((await this.l1.getBlock({ blockNumber: BigInt(userOp.block) })).hash === userOp.hash) return null
-    // Mined again in another block, or not yet: that one counts, the next time this is asked.
-    const again = await this.l1.getTransactionReceipt({ hash: userOp.tx }).catch((e) => {
-      if (e instanceof TransactionReceiptNotFoundError) return null
-      throw e
-    })
-    if (again) this.onEthereum(accountKey, { userOp: minedIn(again) })
-    return `a reorg of Ethereum took block ${userOp.block}, which held the last userOp of the account`
+  private async unsettled(accountKey: string, safe: Address, final: { hash: Hex; timestamp: bigint }): Promise<string | null> {
+    const at = { blockHash: final.hash, requireCanonical: true } as const
+    const { sent, userOp, earlier } = this.journal.onEthereum?.[accountKey] ?? {}
+    for (const [from, nonce] of Object.entries(sent ?? {})) {
+      if ((await this.l1.getTransactionCount({ address: from as Address, ...at })) <= nonce) return `a transaction sent to Ethereum for the account (nonce ${nonce} of the relayer ${from}) is not in a final block yet`
+    }
+    if (userOp && final.timestamp <= BigInt(userOp.until)) {
+      const nonce = await this.l1.readContract({ address: address('EntryPointV07', baseRegistry), abi: entryPointV07Abi, functionName: 'getNonce', args: [safe, OWNER_NONCE_KEY], ...at })
+      if (nonce <= BigInt(userOp.nonce)) return `the userOp ${userOp.hash} of the account on Ethereum is not in a final block yet, and can be until ${new Date(userOp.until * 1000).toISOString()}`
+    }
+    if (earlier && ((await this.l1.getCode({ address: safe, ...at })) ?? '0x') === '0x') return 'an earlier version sent something to Ethereum for the account and kept no nonce of it, and there is no Safe there: a person has to look'
+    return null
   }
 
   /**
@@ -1197,6 +1203,11 @@ export class BridgeOut {
       all[ctx.accountKey] = [...(all[ctx.accountKey] ?? []), `${u.leg.burn.amount}:${u.leg.burn.maxFee}`]
       this.journal.cctpBurns = all
     }
+    // Apart from the route, which the next move writes over: what says later that this one can no longer be mined.
+    this.onEthereum(ctx.accountKey, ({ userOp: had, ...was }) => {
+      const nonce = had && BigInt(had.nonce) > u.op.nonce ? had.nonce : u.op.nonce.toString()
+      return { ...was, userOp: { hash, nonce, until: Math.max(u.validUntil, had?.until ?? 0) } }
+    })
     // The hash is on disk before the bundler sees the userOp: whatever happens next, status() can ask for it.
     this.journal.routes[ctx.accountKey] = route
     this.write(ctx.accountKey, route)
@@ -1207,7 +1218,7 @@ export class BridgeOut {
       route.state = 'unconfirmed'
       const until = this.now() + USEROP_WAIT_MS
       for (;;) {
-        await this.resolveUserOp(ctx.accountKey, route, u.leg)
+        await this.resolveUserOp(route, u.leg)
         if (route.state !== 'unconfirmed' || this.now() >= until) break
         await Bun.sleep(3_000)
       }
@@ -1218,7 +1229,7 @@ export class BridgeOut {
         logErr(`[bridge-out] ${ctx.accountKey.slice(0, 8)}: bundler refused the userOp`, e.detail)
         route.state = 'unconfirmed'
         try {
-          await this.resolveUserOp(ctx.accountKey, route, u.leg)
+          await this.resolveUserOp(route, u.leg)
         } catch {
           // no answer: stays unconfirmed
         }
@@ -1371,7 +1382,7 @@ export class BridgeOut {
    * holds its logs (only the slice between its boundaries counts), the deposit event must be the one signed.
    * No receipt yet: unchanged.
    */
-  private async resolveUserOp(accountKey: string, r: Stored, leg: Leg | null): Promise<void> {
+  private async resolveUserOp(r: Stored, leg: Leg | null): Promise<void> {
     if (!r.userOpHash) return
     // The bundler's receipt, or (the operator's own bundler forgets on restart, or the userOp path is off after a
     // rollback) the bundle transaction it reported, or the userOp's event.
@@ -1382,7 +1393,6 @@ export class BridgeOut {
     if (!receipt) return
     r.userOpTx = txHash
     r.l1Tx = txHash
-    this.onEthereum(accountKey, { userOp: minedIn(receipt) })
     const mine = userOpLogs(receipt, r.userOpHash)
     if (!mine) {
       // A bundle that reverted (or holds another userOp): this one did not run in it.
@@ -1740,11 +1750,11 @@ export class BridgeOut {
    * that Safe may be signed or on its way (a sibling setup or its prepare, a conversion, a move on the relayer path): its
    * Safe nonce is the one such an add would sign.
    */
-  backupPort(): { client: PublicClient; relayer: () => Address; send: (tx: { to: Address; data: Hex }, onSigned: (hash: Hex, nonce: number) => void) => Promise<{ hash: Hex; receipt: TransactionReceipt }>; busy: (accountKey: string) => Promise<boolean>; forget: (accountKey: string) => void; unsettled: (accountKey: string, final: { number: bigint; timestamp: bigint }) => Promise<string | null> } {
+  backupPort(): { client: PublicClient; relayer: () => Address; send: (tx: { to: Address; data: Hex }, onSigned: (hash: Hex, nonce: number) => void) => Promise<{ hash: Hex; receipt: TransactionReceipt }>; busy: (accountKey: string) => Promise<boolean>; forget: (accountKey: string) => void; unsettled: (accountKey: string, safe: Address, final: { hash: Hex; timestamp: bigint }) => Promise<string | null> } {
     return {
       client: this.l1,
       forget: (accountKey) => this.forget(accountKey),
-      unsettled: (accountKey, final) => this.unsettled(accountKey, final),
+      unsettled: (accountKey, safe, final) => this.unsettled(accountKey, safe, final),
       relayer: () => this.relayer.address,
       send: (tx, onSigned) => this.exclusive(() => this.sendOwnerAdd(tx, onSigned)),
       busy: async (accountKey) => {
@@ -2777,7 +2787,7 @@ export class BridgeOut {
     const next: Stored = { ...route }
     try {
       if ((next.state === 'sending' || next.state === 'unconfirmed') && next.userOpHash) {
-        await this.resolveUserOp(accountKey, next, null)
+        await this.resolveUserOp(next, null)
         // A stale 'sending' (stopped mid-send) may or may not have reached the bundler: unknown, not failed, and it
         // stops blocking after UNCONFIRMED_GIVEUP_MS (same EntryPoint nonce: at most one of two userOps runs).
         if (next.state === 'sending') next.state = 'unconfirmed'

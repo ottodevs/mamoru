@@ -2,7 +2,7 @@
 // GuardianRelay, BackupOwnerRelay and BridgeOut, over fake chains (owner-world.ts for Base, `ethereum` below). The chains
 // accept any owner transaction they are asked about, so what refuses here is the check under test and nothing else.
 import { describe, expect, test } from 'bun:test'
-import { mkdtempSync, readdirSync, readFileSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { decodeFunctionData, keccak256, slice, toHex, type Hex, type PublicClient, type TransactionReceipt } from 'viem'
@@ -61,7 +61,8 @@ const factoryCode = (() => {
 })()
 
 /** Ethereum: the account's Safe there with 150 USDC and 1 ETH, its owners, BridgeOut's relayer, bundler and paymaster. */
-function ethereum(o: { owners?: Address[]; userOps?: boolean } = {}) {
+function ethereum(o: { owners?: Address[]; userOps?: boolean; dir?: string; relayer?: Address } = {}) {
+  const dir = o.dir ?? mkdtempSync(join(tmpdir(), 'mamoru-approver-l1-'))
   const s = {
     owners: (o.owners ?? [P2, SHARED]) as Address[] | 'down',
     nonce: 0n,
@@ -92,9 +93,14 @@ function ethereum(o: { owners?: Address[]; userOps?: boolean } = {}) {
     /** The send, by its place, that leaves and whose wait for a receipt fails; `receipt`: what the node has for any transaction. */
     timesOut: 0,
     receipt: null as TransactionReceipt | null,
-    /** Every block's hash, unless said, and the relayer's nonce in one. */
-    hashes: new Map<bigint, Hex>(),
-    count: (_: bigint) => 1,
+    /** The nonce the relayer signs with; its place, unless said. */
+    nonceOf: null as number | null,
+    /** What the state of one block says, by its hash: a relayer's nonce, the account's in the EntryPoint, and the Safe's code. */
+    count: (_hash: unknown, _from: string) => 1,
+    opNonce: (_hash: unknown) => 0n,
+    /** The one the next userOp is signed with. */
+    opNow: 0n,
+    codeAt: (_hash: unknown): Hex => '0x60',
   }
   const l1 = {
     getBalance: async () => 10n ** 18n,
@@ -105,12 +111,13 @@ function ethereum(o: { owners?: Address[]; userOps?: boolean } = {}) {
       s.behind = null
       return 100n
     },
-    getBlock: async (a?: { blockNumber?: bigint }) => ({ number: a?.blockNumber ?? 100n, hash: s.hashes.get(a?.blockNumber ?? 100n) ?? toHex(a?.blockNumber ?? 100n, { size: 32 }), timestamp: BigInt(Math.floor(Date.now() / 1000)) }),
-    getTransactionCount: async (a?: { blockNumber?: bigint }) => s.count(a?.blockNumber ?? 100n),
+    getBlock: async () => ({ number: 100n, hash: toHex(100n, { size: 32 }), timestamp: BigInt(Math.floor(Date.now() / 1000)) }),
+    getTransactionCount: async (a: { address: string; blockHash?: Hex; requireCanonical?: boolean }) => (a.requireCanonical ? s.count(a.blockHash, a.address) : 99),
     estimateGas: async () => 90_000n,
     getLogs: async () => [],
     getTransactionReceipt: async () => s.receipt ?? Promise.reject(new Error('none')),
-    getCode: async ({ address: a }: { address: string }) => {
+    getCode: async ({ address: a, blockHash }: { address: string; blockHash?: Hex }) => {
+      if (blockHash) return s.codeAt(blockHash)
       const at = a.toLowerCase()
       s.asked.push(`code:${at}`)
       const behind = s.lag.get(at) ?? 0
@@ -121,7 +128,7 @@ function ethereum(o: { owners?: Address[]; userOps?: boolean } = {}) {
       return s.code.get(at) ?? '0x60'
     },
     simulateContract: async () => ({ result: [3_000_000_000n, 0n, 0, 0n] }),
-    readContract: async ({ functionName, address: at }: { functionName: string; address: string }) => {
+    readContract: async ({ functionName, address: at, blockHash }: { functionName: string; address: string; blockHash?: Hex }) => {
       if (functionName === 'getOwners') {
         s.asked.push('getOwners')
         if (s.owners === 'down') throw new Error('HTTP 503')
@@ -130,7 +137,7 @@ function ethereum(o: { owners?: Address[]; userOps?: boolean } = {}) {
       if (functionName === 'getThreshold') return (s.asked.push('getThreshold'), 1n)
       if (functionName === 'balanceOf') return at.toLowerCase() === L1_USDC.toLowerCase() ? 150_000_000n : 0n
       if (functionName === 'nonce') return s.nonce
-      if (functionName === 'getNonce') return 0n
+      if (functionName === 'getNonce') return blockHash ? s.opNonce(blockHash) : s.opNow
       if (functionName === 'latestRoundData') return [1n, 300_000_000_000n, 0n, BigInt(Math.floor(Date.now() / 1000)), 1n]
       if (functionName === 'getPermissionIDs') return []
       if (functionName === 'isPermissionEnabled') return true
@@ -164,14 +171,14 @@ function ethereum(o: { owners?: Address[]; userOps?: boolean } = {}) {
     then?.()
   }
   const relayer = {
-    address: RELAYER,
+    address: o.relayer ?? RELAYER,
     send: async (tx: { to: Address; data: Hex }, onSent?: (h: Hex) => void, _?: unknown, onSigned?: (h: Hex, n: number) => void) => {
       const create = tx.to.toLowerCase() === SIGNER_FACTORY.toLowerCase()
       s.order.push(create ? 'createSigner' : 'send')
       if (create && s.createThrows) throw new Error('nonce too low')
       s.sent.push(tx)
       const hash = toHex(s.sent.length, { size: 32 })
-      onSigned?.(hash, s.sent.length)
+      onSigned?.(hash, s.nonceOf ?? s.sent.length)
       onSent?.(hash)
       if (s.timesOut === s.sent.length) throw new Error('timed out while waiting for the receipt')
       if (tx.to.toLowerCase() !== SAFE.toLowerCase() && !create) s.code.set(SAFE.toLowerCase(), '0x60')
@@ -216,11 +223,11 @@ function ethereum(o: { owners?: Address[]; userOps?: boolean } = {}) {
     const q = (await (await quote()).json()) as Record<string, unknown>
     return Response.json({ ...q, outputAmount: (amount - 19_134n).toString() })
   }
-  const bo = new BridgeOut(l1, relayer, mkdtempSync(join(tmpdir(), 'mamoru-approver-l1-')), fetcher as never, Date.now, undefined, () => true, o.userOps ? aa : null)
+  const bo = new BridgeOut(l1, relayer, dir, fetcher as never, Date.now, undefined, () => true, o.userOps ? aa : null)
   bo.sleep = async () => {}
   bo.siblingCapUsd = () => 1_000_000_000n
   bo.siblingInScope = () => true
-  return { bo, s }
+  return { bo, s, dir }
 }
 
 type W = ReturnType<typeof world>
@@ -871,7 +878,17 @@ describe('RC-40, RC-41: a home that changed its owners, and no Safe on Ethereum 
     })
   })
 
-  // A recovery ends for the whole account only when a final block of Ethereum shows no Safe there (spec 018 RC-31).
+  // A recovery ends for the whole account only when a final block of Ethereum shows no Safe there (spec 018 RC-31), and says so
+  // of all that was sent there for it: what is not mined yet can still create that Safe.
+  /** What BridgeOut answers of one final block, by its hash. */
+  const asks = (e: E, account = ctx.accountKey) => (hash: bigint, timestamp = BigInt(Math.floor(Date.now() / 1000))) => e.bo.backupPort().unsettled(account, SAFE as Address, { hash: toHex(hash, { size: 32 }), timestamp })
+  /** The next move of the account from Ethereum: prepared, signed, sent, and its wait for a receipt over at the `timesOut`-th send. */
+  const moved = async (r: Row, b: Both, timesOut: number) => {
+    const t = (await quiet(() => r.prepare(b, ctx))).out
+    b.e.s.timesOut = timesOut
+    await quiet(() => refusal(r.submit(b, ctx, sign(t as never, K1))))
+  }
+
   test('a move that was sent and is not known to be mined stays busy whatever is forgotten, and no final block answers for it until its nonce is spent there', async () => {
     await pinned(async () => {
       // The Safe is created first, and then does what was signed. A creation nobody saw mined is written as a move that failed
@@ -881,22 +898,18 @@ describe('RC-40, RC-41: a home that changed its owners, and no Safe on Ethereum 
           const b = on(r, [SHARED])
           const { s } = b.e
           const port = b.e.bo.backupPort()
-          const later = BigInt(Math.floor(Date.now() / 1000) + 60)
-          const at = (number: bigint, timestamp = later) => port.unsettled(ctx.accountKey, { number, timestamp })
-          const t = (await quiet(() => r.prepare(b, ctx))).out
+          const at = asks(b.e)
           // Prepared and not sent: nothing to wait for.
+          await quiet(() => r.prepare(b, ctx))
           expect([r.name, await at(100n)]).toEqual([r.name, null])
-          s.timesOut = nonce
-          await quiet(() => refusal(r.submit(b, ctx, sign(t as never, K1))))
+          await moved(r, b, nonce)
           expect([r.name, s.sent.length]).toEqual([r.name, nonce])
-          // Mined in block 95.
-          s.count = (n) => (n >= 95n ? nonce + 1 : nonce)
+          // Two blocks of one height: it is in one of them. Only the state of the block that is asked about counts.
+          s.count = (hash) => (hash === toHex(95n, { size: 32 }) ? nonce + 1 : nonce)
           for (let i = 0; i < 2; i++) {
             if (nonce === 2) expect([r.name, i, await port.busy(ctx.accountKey)]).toEqual([r.name, i, true])
-            expect([r.name, nonce, i, await at(94n)]).toEqual([r.name, nonce, i, expect.stringContaining(`nonce ${nonce} of the relayer`)])
-            expect([r.name, nonce, i, await at(95n), await port.unsettled('another', { number: 1n, timestamp: later })]).toEqual([r.name, nonce, i, null, null])
-            // For what an earlier version sent, the time its row was written.
-            expect([r.name, nonce, i, await at(95n, 1n)]).toEqual([r.name, nonce, i, expect.stringContaining('not in a final block yet')])
+            expect([r.name, nonce, i, await at(1n << 200n)]).toEqual([r.name, nonce, i, expect.stringContaining(`nonce ${nonce} of the relayer`)])
+            expect([r.name, nonce, i, await at(95n), await asks(b.e, 'another')(1n)]).toEqual([r.name, nonce, i, null, null])
             port.forget(ctx.accountKey)
           }
           // It lands, and is seen to: free again.
@@ -911,24 +924,104 @@ describe('RC-40, RC-41: a home that changed its owners, and no Safe on Ethereum 
     })
   })
 
-  test('a userOp of the account is followed by the block that has it: not final yet, and mined in another one after a reorg', async () => {
+  test('the highest nonce each relayer signed for the account counts: a later one that is lower, a restart or another key takes none away', async () => {
+    await pinned(async () => {
+      const r = row('convert ETH on Ethereum')
+      const OTHER = '0x5a7e00000000000000000000000000000000beef' as Address
+      const b = on(r, [SHARED])
+      const waits = (nonce: number, from: Address) => expect.stringContaining(`nonce ${nonce} of the relayer ${from}`)
+      // The nonces spent in the state of each block: those under what each relayer has there.
+      const spent = (e: E, of: Record<string, number>) => {
+        e.s.count = (_, from) => of[from]!
+        return asks(e)(95n)
+      }
+      // The creation signed with 41 is lost; the nodes are back at 40, where the next one is signed, mined and reverted.
+      b.e.s.nonceOf = 41
+      await moved(r, b, 1)
+      b.e.s.nonceOf = 40
+      await moved(r, b, 2)
+      expect(b.e.s.sent).toHaveLength(2)
+      expect([await spent(b.e, { [RELAYER]: 41 }), await spent(b.e, { [RELAYER]: 42 })]).toEqual([waits(41, RELAYER), null])
+      // The same journal, read again by the next process, which has another key: what the first one signed is still on its way.
+      const next = { ...b, e: ethereum({ owners: [SHARED], dir: b.e.dir, relayer: OTHER }) }
+      next.e.bo.homeOwnersNow = async () => [SHARED]
+      next.e.s.code.set(SAFE.toLowerCase(), '0x')
+      expect([await spent(next.e, { [RELAYER]: 41, [OTHER]: 9 }), await spent(next.e, { [RELAYER]: 42, [OTHER]: 0 })]).toEqual([waits(41, RELAYER), null])
+      next.e.s.nonceOf = 7
+      await moved(r, next, 1)
+      for (const e of [next.e, ethereum({ dir: b.e.dir })]) {
+        expect([await spent(e, { [RELAYER]: 41, [OTHER]: 8 }), await spent(e, { [RELAYER]: 42, [OTHER]: 7 }), await spent(e, { [RELAYER]: 42, [OTHER]: 8 })]).toEqual([waits(41, RELAYER), waits(7, OTHER), null])
+      }
+    })
+  })
+
+  test('a userOp of the account is on its way until its nonce is spent in a final block or its time is over, whatever a bundle says', async () => {
     await pinned(async () => {
       const r = THERE.find((x) => x.userOps)!
       const b = on(r, [SHARED])
       const { s } = b.e
       const port = b.e.bo.backupPort()
-      const at = (number: bigint) => port.unsettled(ctx.accountKey, { number, timestamp: BigInt(Math.floor(Date.now() / 1000) + 60) })
-      const t = (await quiet(() => r.prepare(b, ctx))).out
-      await quiet(() => refusal(r.submit(b, ctx, sign(t as never, K1))))
+      // The bundler has it and does not answer.
+      s.opNow = 5n
+      await moved(r, b, 0)
       port.forget(ctx.accountKey)
       expect(await port.busy(ctx.accountKey)).toBe(true)
-      const mined = (block: bigint) => ({ status: 'success', transactionHash: toHex(7n, { size: 32 }), blockNumber: block, blockHash: s.hashes.get(block) ?? toHex(block, { size: 32 }), logs: [] }) as unknown as TransactionReceipt
-      s.receipt = mined(90n)
-      await quiet(() => b.e.bo.tick())
-      expect([await at(89n), await at(90n)]).toEqual([expect.stringContaining('in block 90, not final yet'), null])
-      s.hashes.set(90n, toHex(1n << 200n, { size: 32 }))
-      s.receipt = mined(92n)
-      expect([await at(95n), await at(91n), await at(92n)]).toEqual([expect.stringContaining('a reorg of Ethereum took block 90'), expect.stringContaining('in block 92, not final yet'), null])
+      const waits = expect.stringContaining('the userOp 0x')
+      expect(await asks(b.e)(89n)).toEqual(waits)
+      // Its bundle is mined without it: reverted, or with another one. It says nothing of this one, final or not.
+      for (const status of ['reverted', 'success']) {
+        s.receipt = { status, transactionHash: toHex(7n, { size: 32 }), blockNumber: 90n, blockHash: toHex(90n, { size: 32 }), logs: [] } as unknown as TransactionReceipt
+        await quiet(() => b.e.bo.tick())
+        expect([status, await asks(b.e)(90n)]).toEqual([status, waits])
+      }
+      // Its nonce is spent in one of two blocks of a height, by whatever bundle; the route and the process are gone.
+      for (const e of [b.e, ethereum({ dir: b.e.dir, userOps: true })]) {
+        e.s.opNonce = (hash) => (hash === toHex(92n, { size: 32 }) ? 6n : 5n)
+        expect([await asks(e)(92n), await asks(e)(1n << 200n)]).toEqual([null, waits])
+        // Never mined: once a final block is after its time it never will be.
+        const now = BigInt(Math.floor(Date.now() / 1000))
+        expect([await asks(e)(93n, now + 540n), await asks(e)(93n, now + 660n)]).toEqual([waits, null])
+      }
+      // Given up, and the next one is signed with a nonce before it, of a node behind: the higher one can still be mined.
+      const { routes } = (b.e.bo as unknown as { journal: { routes: Record<string, { state: string }> } }).journal
+      routes[ctx.accountKey]!.state = 'failed'
+      s.opNow = 4n
+      await moved(r, b, 0)
+      expect(s.ops).toHaveLength(2)
+      const spent = async (n: bigint) => ((s.opNonce = () => n), asks(b.e)(94n))
+      expect([await spent(5n), await spent(6n)]).toEqual([waits, null])
+    })
+  })
+
+  test('what an earlier version sent has no nonce here: with no Safe there a person has to look, and only then', async () => {
+    const at = '2026-12-01T00:00:00.000Z'
+    const dir = mkdtempSync(join(tmpdir(), 'mamoru-approver-l1-'))
+    const file = join(dir, 'bridge-out.json')
+    // Written over by each kind of row; one of a conversion that this version would not read back counts too.
+    writeFileSync(file, JSON.stringify({ routes: { r: { id: 'r', safe: SAFE, safeNonce: '0', fromBlock: '1', state: 'failed', amountUsdc: '1', outputUsdc: '1', at } }, siblings: { s: { id: 's', safe: SAFE, state: 'failed', at } }, converts: { c: { id: 'c', at } }, spent: { day: '', wei: '0' }, moves: {} }))
+    const waits = expect.stringContaining('an earlier version sent something')
+    // Kept as this version writes the file, and read again.
+    for (let i = 0; i < 2; i++) {
+      const e = ethereum({ dir })
+      for (const [there, answer] of [['0x', waits], ['0x60', null]] as const) {
+        e.s.codeAt = (hash) => (hash === toHex(95n, { size: 32 }) ? there : there === '0x' ? '0x60' : '0x')
+        for (const account of ['r', 's', 'c']) expect([i, there, account, await asks(e, account)(95n)]).toEqual([i, there, account, answer])
+        expect(await asks(e, 'another')(95n)).toBeNull()
+      }
+      ;(e.bo as unknown as { save: () => void }).save()
+      expect(Object.keys(JSON.parse(readFileSync(file, 'utf8')).onEthereum)).toEqual(['s', 'r', 'c'])
+    }
+    // A row of this version for which nothing was signed is no such thing: the relayer refused before.
+    await pinned(async () => {
+      const r = row('convert ETH on Ethereum')
+      const b = on(r, [SHARED])
+      const t = (await quiet(() => r.prepare(b, ctx))).out
+      b.e.s.gasPrice = 10n ** 12n
+      await quiet(() => refusal(r.submit(b, ctx, sign(t as never, K1))))
+      expect([b.e.s.sent.length, Object.keys(JSON.parse(readFileSync(join(b.e.dir, 'bridge-out.json'), 'utf8')).converts)]).toEqual([0, [ctx.accountKey]])
+      const e = ethereum({ dir: b.e.dir })
+      e.s.codeAt = () => '0x'
+      expect(await asks(e)(95n)).toBeNull()
     })
   })
 

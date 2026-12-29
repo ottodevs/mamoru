@@ -543,7 +543,7 @@ export type SiblingBackupPort = {
   /** otto/mamoru#613 (spec 018 RC-33): drops what is prepared there for the account and not submitted yet. */
   forget(accountKey: string): void
   /** Why a final block does not say yet what this operator sent there for the account did, or null when it does. */
-  unsettled(accountKey: string, final: { number: bigint; timestamp: bigint }): Promise<string | null>
+  unsettled(accountKey: string, safe: Address, final: { hash: Hex; timestamp: bigint }): Promise<string | null>
 }
 /** otto/mamoru#348: what the readiness step asks of the Monad operator. */
 type RemoteReadyPeer = NonNullable<NonNullable<OperatorConfig['remotePeers']>[number]>
@@ -2968,7 +2968,7 @@ export class Operator {
     let final: Hex | null
     try {
       const { number, hash, timestamp } = await port.client.getBlock({ blockTag: 'finalized' })
-      const why = number === null || !hash ? 'the finalized block has no number or hash' : await port.unsettled(acc.accountKey, { number, timestamp })
+      const why = number === null || !hash ? 'the finalized block has no number or hash' : await port.unsettled(acc.accountKey, getAddress(acc.ctx.address) as Address, { hash, timestamp })
       if (why) return unread(why)
       final = hash
     } catch (e) {

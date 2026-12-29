@@ -224,7 +224,7 @@ function world(o: WorldOptions = {}) {
       throw new Error(functionName)
     },
   } as unknown as PublicClient
-  if (o.eth !== null) op.siblingBackup = { client: eth, relayer: () => zeroAddress, send: async () => Promise.reject(new Error('unused')), busy: o.busy ?? (async () => false), forget: (k) => void forgotten.push(k), unsettled: async (_, final) => (final.number === 7n ? (o.unsettled ?? null) : 'another block') }
+  if (o.eth !== null) op.siblingBackup = { client: eth, relayer: () => zeroAddress, send: async () => Promise.reject(new Error('unused')), busy: o.busy ?? (async () => false), forget: (k) => void forgotten.push(k), unsettled: async (_, safe, final) => (safe === getAddress(ctx.address) && final.hash === hashOf(7n) ? (o.unsettled ?? null) : 'another block, or another Safe') }
   const acc: AccountState = { accountKey: ctx.accountKey, ctx, trusted: true, active: false, grants: [], revoked: [], managedTokenIds: [], depositsAfter: '0', historyFromBlock: '0', epoch: 0, ops: [], seq: 0 }
   state.accounts[ctx.accountKey] = acc
   return { op, acc, sent, told, o, forgotten, signed, mine }
@@ -1391,6 +1391,19 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
     old.acc.guardianRecovery = { ...record, state: 'taken', finalBlock: 120, finalize: { txs: [FINALIZE], nonce: NONCE, at: ago(60) } }
     await alerts(() => old.op.tickGuardianRecoveries())
     expect([old.acc.guardianRecovery.state, old.acc.guardianRecovery.finalize, old.told]).toEqual(['taken', undefined, []])
+  })
+
+  // `finalizeTx` was written beside the block that showed the recovery done, and never read: what the block says is what counts.
+  test('a record left by the version before, with the finalize it had seen, ends by its block; dropped by a reorg, it is read again', async () => {
+    const left = { ...record, state: 'done' as const, doneAt: new Date().toISOString(), finalizeTx: FINALIZE, seen: { kind: 'done' as const, block: 100, hash: hashOf(LATEST), at: new Date().toISOString(), owners: [K3] } }
+    for (const hashes of [undefined, { 100: hashOf(LATEST, 0xbn) }]) {
+      const w = ran({ final: LATEST, ...(hashes ? { hashes } : {}) })
+      w.acc.guardianRecovery = structuredClone(left)
+      const said = await alerts(() => w.op.tickGuardianRecoveries())
+      expect([w.acc.guardianRecovery.state, said[0]]).toEqual(hashes ? ['waiting', expect.stringContaining('a reorg dropped block 100')] : ['bound', expect.stringContaining('complete')])
+      if (hashes) await alerts(() => settle(w))
+      expect([w.acc.guardianRecovery.state, w.told, w.sent]).toEqual(['bound', [message('bound')], []])
+    }
   })
 
   test('a finalize that a reorg dropped goes with its block, once it is mined nowhere else; who finalized it after is said to be someone else', async () => {
