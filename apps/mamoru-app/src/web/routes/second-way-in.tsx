@@ -67,11 +67,12 @@ export const secondWayCopy = {
   // An account that exists: approved first, then downloaded, opened again, and only then added (owner's rule, 29 Dec 2026).
   signTitle: 'Approve your file',
   preparing: 'Preparing the approval',
-  notYet: 'It protects your account once you open it in the next step.',
-  checkThenAdd: 'Pick the file you saved and type its password. If both work, it is added to your account.',
+  tapAgain: 'Ready again. Approve it now.',
+  notYet: 'It is not on your account yet. The next step adds it.',
+  checkThenAdd: 'Pick the file you saved and type its password. It is added once it opens.',
   add: 'Add the file',
   adding: 'Adding the file',
-  approveAgain: 'Your approval ran out. Approve it once more.',
+  approveAgain: 'This file needs a new approval.',
   otherFile: 'This is a different recovery file. Pick the one you just saved.',
   restart: 'Start again with a new passkey',
   restarting: 'Starting again',
@@ -128,7 +129,7 @@ const errOf = (e: unknown) => (e instanceof RecoveryFileError || e instanceof Se
  */
 /** `notes`: what else the approval does, said before its button. */
 type ReadyExisting = { expiresAt: string; notes?: string[]; sign: () => Promise<SignedExisting> }
-type SignedExisting = { send: () => Promise<void> }
+type SignedExisting = { expiresAt: string; send: () => Promise<void> }
 export type ExistingFileFlow = { prepare: (file: unknown, password: string) => Promise<ReadyExisting>; onBack: () => void; approveBody: string }
 
 export function SecondWayIn({ credentialId, onCreated, onRestart, existing }: { credentialId: string; onCreated: (o: OwnerResponse) => void; /** The passkey that waits is gone from this device: start again with a new one. */ onRestart?: () => void | Promise<void>; existing?: ExistingFileFlow }) {
@@ -165,6 +166,12 @@ export function SecondWayIn({ credentialId, onCreated, onRestart, existing }: { 
       setBusy(null)
     }
   }
+  /** What was picked and typed is of the screen it was on: a read that ends later is dropped too. */
+  const dropPick = () => {
+    pickSeq.current++
+    setPicked(null)
+    setCheckPw('')
+  }
   const strength = passwordStrength(pw)
   const of = existing ? 4 : 3
   const status = (
@@ -185,7 +192,7 @@ export function SecondWayIn({ credentialId, onCreated, onRestart, existing }: { 
     </div>
   )
   const backTo = (s: Step) => (
-    <button type="button" className={CARD_LINK} onClick={() => (setError(null), setReady(null), setReadyExisting(null), existing && s.at === 'choose' ? existing.onBack() : setStep(s))} disabled={busy !== null}>
+    <button type="button" className={CARD_LINK} onClick={() => (setError(null), setReady(null), setReadyExisting(null), dropPick(), existing && s.at === 'choose' ? existing.onBack() : setStep(s))} disabled={busy !== null}>
       {secondWayCopy.back}
     </button>
   )
@@ -217,7 +224,11 @@ export function SecondWayIn({ credentialId, onCreated, onRestart, existing }: { 
             const file = step.at === 'sign' ? step.file : null
             if (Date.parse(readyExisting.expiresAt) - 15_000 <= Date.now()) {
               // Before the download the password is still here: the same file, prepared again for the next tap.
-              if (file) return void run(secondWayCopy.preparing, async () => setReadyExisting(await existing.prepare(file.keystore, pw)))
+              if (file)
+                return void run(secondWayCopy.preparing, async () => {
+                  setReadyExisting(await existing.prepare(file.keystore, pw))
+                  setError(secondWayCopy.tapAgain)
+                })
               setReadyExisting(null)
               setError(secondWayCopy.expired)
               return
@@ -226,7 +237,13 @@ export function SecondWayIn({ credentialId, onCreated, onRestart, existing }: { 
             void run(secondWayCopy.approving, async () => {
               const s = await readyExisting.sign()
               setReadyExisting(null)
-              if (!file) return void (await s.send())
+              if (!file) {
+                try {
+                  return await s.send()
+                } catch (e) {
+                  throw approvalGone(e) ? new Error(secondWayCopy.approveAgain) : e
+                }
+              }
               setSigned(s)
               setPw('')
               setStep({ at: 'save', file })
@@ -317,6 +334,7 @@ export function SecondWayIn({ credentialId, onCreated, onRestart, existing }: { 
             const next = existing ? await existing.prepare(file.keystore, pw) : null
             setAgain('')
             setReadyExisting(next)
+            if (!next) setPw('')
             setStep({ at: next ? 'sign' : 'save', file })
           })
         }}
@@ -406,7 +424,7 @@ export function SecondWayIn({ credentialId, onCreated, onRestart, existing }: { 
           </p>
         ) : null}
         <div className="mt-5">
-          <button type="button" className="ob-btn ghost" onClick={() => (setPicked(null), setCheckPw(''), setStep({ at: 'check', made: step.file }))} data-testid="file-saved">
+          <button type="button" className="ob-btn ghost" onClick={() => (dropPick(), setStep({ at: 'check', made: step.file }))} data-testid="file-saved">
             {secondWayCopy.saved}
           </button>
         </div>
@@ -425,13 +443,16 @@ export function SecondWayIn({ credentialId, onCreated, onRestart, existing }: { 
           e.preventDefault()
           if (!picked || !checkPw) return
           void run(existing ? secondWayCopy.adding : secondWayCopy.opening, async () => {
-            // Proven from the file picked again, never the copy made a moment ago (#498 audit P2).
+            // Opened from the file picked again, never the copy made a moment ago (#498 audit P2): it is the one made (its address, at
+            // the pick), and withDecryptedKey refuses a key that is not the address its file names.
             const seq = pickSeq.current
             try {
               if (existing) {
                 await withDecryptedKey(picked.json, checkPw, () => undefined)
                 if (seq !== pickSeq.current) return
-                if (signed) {
+                // Opened: what is left to do needs it only from this run.
+                setCheckPw('')
+                if (signed && Date.parse(signed.expiresAt) > Date.now()) {
                   try {
                     return await signed.send()
                   } catch (e) {
@@ -448,13 +469,13 @@ export function SecondWayIn({ credentialId, onCreated, onRestart, existing }: { 
                 const r = await prepareWithFile(api, picked.json, checkPw)
                 if (seq !== pickSeq.current) return
                 setReady(r)
+                setCheckPw('')
               }
             } catch (e) {
               // An error for a file no longer on screen is not shown.
               if (seq !== pickSeq.current) return
               throw e
             }
-            setCheckPw('')
           })
         }}
       >

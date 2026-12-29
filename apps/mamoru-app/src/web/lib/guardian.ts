@@ -166,6 +166,12 @@ export function signGuardianSetup(safe: Address, ready: Approvable, credentialId
   return passkeyApprove(ready.prepared, credentialId)
 }
 
+/** Whether this very guardian is on the account's Safe now. An account that cannot be read says no. */
+export async function guardianIsOn(accountKey: string, module: Address | undefined, guardian: Address): Promise<boolean> {
+  const s = await guardianStatus(accountKey).catch(() => null)
+  return s?.state === 'deployed' && s.moduleEnabled && (!module || !s.module || s.module.toLowerCase() === module.toLowerCase()) && s.guardians.some((x) => x.toLowerCase() === guardian.toLowerCase())
+}
+
 export const sendGuardianSetup = (accountKey: string, signature: OwnerSignature) => call<{ state: 'done'; status: GuardianStatusJson }>('POST', accountKey, '', signature)
 
 /**

@@ -130,7 +130,7 @@ export const securityCopy = {
   approveSafe: (who: string) => `Approve adding the Safe ${who} as your guardian.`,
   safeAdded: 'Trusted Safe added as your guardian.',
   fileOff: 'Not offered for this account yet.',
-  fileApprove: 'Your passkey approves this file before you download it.',
+  fileApprove: 'Approve with your passkey, then download. The file is added only after you open the copy you saved.',
   fileAdded: 'Recovery file added.',
   backup: 'Passkey backup',
   backupSub: 'Make sure your passkey is saved somewhere that survives losing this device. Mamoru cannot see this, so you tick it.',
@@ -845,11 +845,17 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
                       return g.signGuardianSetup(safe, ready, credential)
                     })
                     return {
+                      expiresAt: ready.prepared.expiresAt,
                       send: async () => {
                         const before = now.current.on.join()
                         await rereads(async () => {
                           stillGood(g, ready)
-                          await g.sendGuardianSetup(accountKey, signature)
+                          try {
+                            await g.sendGuardianSetup(accountKey, signature)
+                          } catch (e) {
+                            // An answer that got lost: the account says whether it is on.
+                            if (!(await g.guardianIsOn(accountKey, ready.prepared.module, ready.guardian))) throw e
+                          }
                         })
                         setFileSetup(false)
                         setRun({ item: 'file', flow: addedGuardian(securityCopy.fileAdded, before) })

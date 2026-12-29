@@ -16,16 +16,16 @@ const MODULE = baseRegistry.recoveryModules.find((m) => m.setUp)!
 const zero = '0x0000000000000000000000000000000000000000' as const
 const PASSWORD = 'blue-river-candle-42-agent'
 
-function prepared(file: Address, prepareId: string) {
+function prepared(file: Address, prepareId: string, livesMs: number) {
   const read: GuardianRead = { kind: 'safe', owners: [SIGNER], threshold: 1n, nonce: 7n, guard: zero, modules: [], moduleEnabled: false, module: MODULE.address, recoveryModulesOn: [], guardians: [], guardianThreshold: 0n, moreModules: false, recoveryNonce: 0n, request: null, requests: [] }
   const [step] = planGuardian([{ chainId: 8453, safe: SAFE, role: 'home' }], [read], file, baseRegistry)
   if (step?.kind !== 'setup') throw new Error(`no setup: ${JSON.stringify(step, (_k, v: unknown) => (typeof v === 'bigint' ? String(v) : v))}`)
   const { tx, change } = step
-  return { prepareId, action: 'setup', safe: SAFE, chainId: 8453, safeTxHash: step.safeTxHash, tx: { to: tx.to, value: '0', data: tx.data, operation: tx.operation, nonce: String(tx.nonce) }, guardian: file, guardians: change.add, enables: change.enable, module: change.module, waitSeconds: MODULE.waitSeconds, expiresAt: new Date(Date.now() + 30 * 60_000).toISOString() }
+  return { prepareId, action: 'setup', safe: SAFE, chainId: 8453, safeTxHash: step.safeTxHash, tx: { to: tx.to, value: '0', data: tx.data, operation: tx.operation, nonce: String(tx.nonce) }, guardian: file, guardians: change.add, enables: change.enable, module: change.module, waitSeconds: MODULE.waitSeconds, expiresAt: new Date(Date.now() + livesMs).toISOString() }
 }
 
-/** `log`: what reached the Worker and the passkey, in order. `refuse`: the code the first send is answered with. */
-async function open(page: Page, refuse?: string) {
+/** `log`: what reached the Worker and the passkey, in order. `refuse`: the code the first send is answered with. `lost`: the send lands and its answer does not arrive. */
+async function open(page: Page, { refuse, lost = false, firstLives = 30 * 60_000 }: { refuse?: string; lost?: boolean; firstLives?: number } = {}) {
   const log: string[] = []
   await page.exposeFunction('noteAsked', () => void log.push('passkey'))
   await page.addInitScript(() => {
@@ -40,15 +40,21 @@ async function open(page: Page, refuse?: string) {
   })
   await page.route('**/api/accounts/*/guardian/challenge', (r) => r.fulfill({ json: { nonce: 'nonce-0123456789', issuedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 300_000).toISOString(), guardian: r.request().postDataJSON().address, message: '' } }))
   let n = 0
+  let made: Address | undefined
   await page.route('**/api/accounts/*/guardian/prepare', async (r) => {
     const { proof } = r.request().postDataJSON() as { proof: { address: Address } }
     log.push('prepare')
-    await r.fulfill({ json: prepared(getAddress(proof.address), `p${++n}`) })
+    made = getAddress(proof.address)
+    await r.fulfill({ json: prepared(getAddress(proof.address), `p${++n}`, n === 1 ? firstLives : 30 * 60_000) })
   })
   await page.route('**/api/accounts/*/guardian', async (r) => {
-    if (r.request().method() === 'GET') return void (await r.fallback())
+    if (r.request().method() === 'GET') {
+      if (!lost || !log.some((l) => l.startsWith('send'))) return void (await r.fallback())
+      return void (await r.fulfill({ json: { state: 'deployed', chainId: 8453, safe: SAFE.toLowerCase(), moduleEnabled: true, module: MODULE.address, guardians: [made] } }))
+    }
     log.push(`send ${(r.request().postDataJSON() as { prepareId: string }).prepareId}`)
     if (refuse && log.filter((l) => l.startsWith('send')).length === 1) return void (await r.fulfill({ status: 410, json: { error: 'that approval expired, tap again', code: refuse } }))
+    if (lost) return void (await r.abort())
     await r.fulfill({ json: { state: 'done', status: {} } })
   })
   await page.goto('/?settings&security=l1&offer')
@@ -89,13 +95,33 @@ test('the passkey approves first, and the file is added only after the downloade
 })
 
 test('an approval that ran out is asked again for the same file, without a new one', async ({ page }) => {
-  const log = await open(page, 'PREPARE_EXPIRED')
+  const log = await open(page, { refuse: 'PREPARE_EXPIRED' })
   await page.getByTestId('second-way-approve-button').click()
   await saveAndPick(page)
   await page.getByTestId('file-check-password').fill(PASSWORD)
   await page.getByTestId('file-check').click()
-  await expect(page.getByTestId('second-way-error')).toContainText('Approve it once more')
+  await expect(page.getByTestId('second-way-error')).toContainText('needs a new approval')
   await page.getByTestId('second-way-approve-button').click()
   await expect(page.getByTestId('security-item-recovery-file')).toContainText('Recovery file added.')
   expect(log).toEqual(['prepare', 'passkey', 'send p1', 'prepare', 'passkey', 'send p2'])
+})
+
+test('a send that landed and whose answer was lost is told as added', async ({ page }) => {
+  const log = await open(page, { lost: true })
+  await page.getByTestId('second-way-approve-button').click()
+  await saveAndPick(page)
+  await page.getByTestId('file-check-password').fill(PASSWORD)
+  await page.getByTestId('file-check').click()
+  await expect(page.getByTestId('security-item-recovery-file')).toContainText('Recovery file added.')
+  expect(log).toEqual(['prepare', 'passkey', 'send p1'])
+})
+
+test('an approval that ran out before the tap is prepared again for the same file, and says to tap once more', async ({ page }) => {
+  const log = await open(page, { firstLives: 1_000 })
+  await page.getByTestId('second-way-approve-button').click()
+  await expect(page.getByTestId('second-way-error')).toContainText('Approve it now')
+  expect(log).toEqual(['prepare', 'prepare'])
+  await page.getByTestId('second-way-approve-button').click()
+  await expect(page.getByTestId('file-not-yet')).toBeVisible()
+  expect(log).toEqual(['prepare', 'prepare', 'passkey'])
 })
