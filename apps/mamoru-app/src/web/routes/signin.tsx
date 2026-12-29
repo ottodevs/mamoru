@@ -13,8 +13,10 @@ import { recoveryCopy, savedAttempt, type RecoveryClient } from '../lib/recovery
 const RecoverAccount = lazy(() => import('../components/recover-account.tsx').then((m) => ({ default: m.RecoverAccount })))
 
 /** The returning-owner card, as it paints for a given state. */
-export function SignInCard({ busy, problem, remembered, onSignIn, onRemembered, onCreate, betaHint = false, onClose, kitCopy = {}, onRecover, recovering = false }: {
+export function SignInCard({ busy, waiting, problem, remembered, onSignIn, onRemembered, onCreate, betaHint = false, onClose, kitCopy = {}, onRecover, recovering = false }: {
   busy: boolean
+  /** The passkey prompt is what it waits for; default `busy`. */
+  waiting?: boolean
   problem: SignInProblem | null
   /** This browser knows a credential id: offered after a prompt that found nothing. */
   remembered: boolean
@@ -63,7 +65,7 @@ export function SignInCard({ busy, problem, remembered, onSignIn, onRemembered, 
             {signInCopy.create}
           </button>
           <button type="button" className="ob-btn solid ml-auto" onClick={onSignIn} disabled={busy}>
-            {busy ? signInCopy.waiting : signInCopy.act}
+            {(waiting ?? busy) ? signInCopy.waiting : signInCopy.act}
           </button>
         </div>
         <p className="mt-6 mb-0 border-t border-[color-mix(in_srgb,var(--color-ink)_22%,transparent)] pt-4 text-[0.95rem] leading-[1.45]" data-testid="signin-help">
@@ -144,8 +146,16 @@ export function SignIn({ onDone, onCreate, onClose }: { onDone: () => void; onCr
   const offered = useConfig().data?.recovery === true
   const [recover, setRecover] = useState<RecoveryClient | null>(null)
   const [recovering, setRecovering] = useState(() => savedAttempt() !== null)
-  const openRecovery = () =>
-    void api.recovery().then(setRecover, () => setProblem({ kind: 'failed', message: signInCopy.failed }))
+  const [opening, setOpening] = useState(false)
+  const openRecovery = () => {
+    if (opening) return
+    setOpening(true)
+    setProblem(null)
+    // Both chunks before the sheet: it never opens empty.
+    void Promise.all([api.recovery(), import('../components/recover-account.tsx')])
+      .then(([client]) => setRecover(client), () => setProblem({ kind: 'failed', message: signInCopy.failed }))
+      .finally(() => setOpening(false))
+  }
   const closeRecovery = () => {
     setRecover(null)
     setRecovering(savedAttempt() !== null)
@@ -153,10 +163,10 @@ export function SignIn({ onDone, onCreate, onClose }: { onDone: () => void; onCr
 
   return (
     <>
-      <SignInCard busy={busy} problem={problem} remembered={known.length > 0} onSignIn={() => void run([])} onRemembered={() => void run(known)} onCreate={onCreate} betaHint={envHint === 'prod'} kitCopy={kitCopy} onClose={onClose} onRecover={offered || recovering ? openRecovery : undefined} recovering={recovering} />
+      <SignInCard busy={busy || opening} waiting={busy} problem={problem} remembered={known.length > 0} onSignIn={() => void run([])} onRemembered={() => void run(known)} onCreate={onCreate} betaHint={envHint === 'prod'} kitCopy={kitCopy} onClose={onClose} onRecover={offered || recovering ? openRecovery : undefined} recovering={recovering} />
       {recover ? (
         <Suspense fallback={null}>
-          <RecoverAccount client={recover} onClose={closeRecovery} onSignIn={() => (closeRecovery(), void run([]))} />
+          <RecoverAccount client={recover} offered={offered} onClose={closeRecovery} onSignIn={() => (closeRecovery(), void run([]))} />
         </Suspense>
       ) : null}
     </>

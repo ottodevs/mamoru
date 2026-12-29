@@ -10,6 +10,7 @@ import { useApi } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
 import type { GuardianToSign } from '../lib/guardian.ts'
 import { errorText } from '../lib/owner-flow.ts'
+import { listOf } from '../lib/recovery-flow.ts'
 import { storedCredential } from '../lib/passkey-sign.ts'
 import { SignBanner } from './sign-banner.tsx'
 
@@ -23,16 +24,18 @@ export const recoveryNoticeCopy = {
   title: 'Someone is recovering your account.',
   sub: (executeAfter: string) => `On ${day(executeAfter)} a new passkey takes over and yours stops working. If you did not start this, cancel it now.`,
   /** No cancel from here: another network, or an account that is only looked at. */
-  subOnly: (executeAfter: string) => `On ${day(executeAfter)} a new passkey takes over and the old one stops working.`,
+  subOnly: (chain: string, executeAfter: string) => `On ${day(executeAfter)} a new passkey takes over on ${chain} and the old ones stop working there.`,
   notMe: "It wasn't me: cancel",
-  /** One Safe is cancelled and another still waits. */
-  next: (chain: string) => `Cancel on ${chain} too`,
+  /** More than one network: the button says which one it cancels. */
+  cancelOn: (chain: string) => `It wasn't me: cancel on ${chain}`,
   confirm: 'Confirm with passkey',
   preparing: 'Preparing',
   waitingPasskey: 'Waiting for passkey',
   on: (chain: string, executeAfter: string) => `${chain}: until ${day(executeAfter)}`,
   offOn: (chain: string) => `${chain}: cancelled`,
   cancelled: 'Cancelled. Your account stays as it was.',
+  /** Another request ended while this was open, and not by a cancel from here. */
+  cancelledOn: (chains: string) => `Cancelled on ${chains}.`,
   after: 'If you did not start it, someone may have your recovery file and its password. Replace the file in Security.',
   security: 'Open security',
   noCredential: 'This device does not know your account passkey. Sign in with it on this device first.',
@@ -44,7 +47,7 @@ export function useRecoveryRequests(accountKey: string | undefined) {
   return useQuery({ queryKey: queryKeys.recoveryRequests(accountKey ?? ''), queryFn: () => api.recoveryRequests(accountKey!), enabled: !!accountKey, staleTime: 60_000, refetchInterval: 5 * 60_000, retry: 1 })
 }
 
-type Flow = { kind: 'idle' } | { kind: 'busy'; what: string } | { kind: 'ready'; prepared: GuardianToSign } | { kind: 'error'; text: string }
+type Flow = { kind: 'idle' } | { kind: 'busy'; what: string } | { kind: 'ready'; of: string; prepared: GuardianToSign } | { kind: 'error'; text: string }
 const idOf = (r: RecoveryRequestView) => `${r.chainId}:${r.safe.toLowerCase()}:${r.executeAfter}`
 
 /**
@@ -54,7 +57,7 @@ const idOf = (r: RecoveryRequestView) => `${r.chainId}:${r.safe.toLowerCase()}:$
 export function RecoveryNotice({ requests, accountKey, cancelOn, onCancelled, onSecurity }: { requests: readonly RecoveryRequestView[]; accountKey: string; cancelOn: Address | null; onCancelled: () => void; onSecurity: () => void }) {
   const api = useApi()
   const qc = useQueryClient()
-  const [flow, setFlow] = useState<Flow>({ kind: 'idle' })
+  const [step, setStep] = useState<Flow>({ kind: 'idle' })
   // Cancelled here: said at once, before the watch reads the chain again.
   const [off, setOff] = useState<readonly RecoveryRequestView[]>([])
   const gate = useRef(0)
@@ -62,6 +65,10 @@ export function RecoveryNotice({ requests, accountKey, cancelOn, onCancelled, on
   const waiting = requests.filter((r) => !off.some((o) => idOf(o) === idOf(r)))
   const target = waiting.find((r) => !!cancelOn && r.chainId === 8453 && r.safe.toLowerCase() === cancelOn.toLowerCase()) ?? null
   const can = target !== null
+  // A cancel is for the request it was prepared for: another one on the same Safe starts over.
+  const flow: Flow = step.kind === 'ready' && (!target || step.of !== idOf(target)) ? { kind: 'idle' } : step
+  const known = useRef(new Set<string>())
+  for (const r of requests) known.current.add(idOf(r))
   useEffect(() => {
     if (!can) return
     let live = true
@@ -76,22 +83,22 @@ export function RecoveryNotice({ requests, accountKey, cancelOn, onCancelled, on
   useEffect(() => () => void gate.current++, [])
   const credential = storedCredential(accountKey)
 
-  const step = async (what: string, fn: () => Promise<Flow>) => {
+  const run = async (what: string, fn: () => Promise<Flow>) => {
     const id = ++gate.current
-    setFlow({ kind: 'busy', what })
+    setStep({ kind: 'busy', what })
     try {
       // fn runs synchronously up to its first await: a passkey prompt inside it starts straight from the tap.
       const next = await fn()
-      if (gate.current === id) setFlow(next)
+      if (gate.current === id) setStep(next)
     } catch (e) {
-      if (gate.current === id) setFlow({ kind: 'error', text: errorText(e) })
+      if (gate.current === id) setStep({ kind: 'error', text: errorText(e) })
     }
   }
-  const prepare = () => mod && cancelOn && void step(recoveryNoticeCopy.preparing, async () => ({ kind: 'ready', prepared: await mod.prepareCancel(api, accountKey, cancelOn) }))
+  const prepare = (request: RecoveryRequestView) => mod && cancelOn && void run(recoveryNoticeCopy.preparing, async () => ({ kind: 'ready', of: idOf(request), prepared: await mod.prepareCancel(api, accountKey, cancelOn) }))
   const approve = (request: RecoveryRequestView, prepared: GuardianToSign) =>
     mod &&
     cancelOn &&
-    void step(recoveryNoticeCopy.waitingPasskey, async () => {
+    void run(recoveryNoticeCopy.waitingPasskey, async () => {
       await mod.approveCancel(api, accountKey, cancelOn, prepared, credential)
       setOff((o) => [...o, request])
       onCancelled()
@@ -102,22 +109,22 @@ export function RecoveryNotice({ requests, accountKey, cancelOn, onCancelled, on
 
   if (!waiting.length)
     return (
-      <SignBanner testid="recovery-note" kicker={recoveryNoticeCopy.kicker} sentence={<span role="status">{recoveryNoticeCopy.cancelled}</span>} sub={recoveryNoticeCopy.after} label={recoveryNoticeCopy.security} onSign={onSecurity} btnTestid="recovery-security" icon={<path d="m5 11.5 4 4 8-9" />} />
+      <SignBanner testid="recovery-note" kicker={recoveryNoticeCopy.kicker} sentence={<span role="status">{known.current.size > off.length ? recoveryNoticeCopy.cancelledOn(listOf(off.map((r) => r.chain))) : recoveryNoticeCopy.cancelled}</span>} sub={recoveryNoticeCopy.after} label={recoveryNoticeCopy.security} onSign={onSecurity} btnTestid="recovery-security" icon={<path d="m5 11.5 4 4 8-9" />} />
     )
-  const first = waiting.reduce((a, r) => (Date.parse(r.executeAfter) < Date.parse(a.executeAfter) ? r : a)).executeAfter
+  const first = waiting.reduce((a, r) => (Date.parse(r.executeAfter) < Date.parse(a.executeAfter) ? r : a))
   const lines = [...off.map((r) => ({ r, text: recoveryNoticeCopy.offOn(r.chain) })), ...waiting.map((r) => ({ r, text: recoveryNoticeCopy.on(r.chain, r.executeAfter) }))]
   return (
     <SignBanner
       testid="recovery-note"
       kicker={recoveryNoticeCopy.kicker}
       sentence={recoveryNoticeCopy.title}
-      sub={can ? recoveryNoticeCopy.sub(first) : recoveryNoticeCopy.subOnly(first)}
-      label={flow.kind === 'ready' ? recoveryNoticeCopy.confirm : off.length && target ? recoveryNoticeCopy.next(target.chain) : recoveryNoticeCopy.notMe}
+      sub={can ? recoveryNoticeCopy.sub(first.executeAfter) : recoveryNoticeCopy.subOnly(first.chain, first.executeAfter)}
+      label={flow.kind === 'ready' ? recoveryNoticeCopy.confirm : lines.length > 1 && target ? recoveryNoticeCopy.cancelOn(target.chain) : recoveryNoticeCopy.notMe}
       busy={flow.kind === 'busy' ? flow.what : null}
       disabled={!mod || !credential}
       btnTestid={flow.kind === 'ready' ? 'recovery-cancel-approve' : 'recovery-cancel'}
       icon={<path d="M11 6v6l3.5 2M11 2.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17Z" />}
-      {...(target ? { onSign: () => (flow.kind === 'ready' ? approve(target, flow.prepared) : prepare()) } : {})}
+      {...(target ? { onSign: () => (flow.kind === 'ready' ? approve(target, flow.prepared) : prepare(target)) } : {})}
     >
       {lines.length > 1 || flow.kind === 'error' || (can && !credential) ? (
         <span className="grid gap-1">

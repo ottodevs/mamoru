@@ -43,7 +43,7 @@ describe('the recovery band', () => {
     for (const { html, text } of [band([monad]), band([{ ...base, safe: '0x1111111111111111111111111111111111111111' }]), band([base], null)]) {
       expect(html).not.toContain('data-testid="recovery-cancel"')
       expect(text).not.toContain('cancel it now')
-      expect(text).toContain('a new passkey takes over')
+      expect(text).toContain('a new passkey takes over on ')
     }
   })
   test('several networks are one band: the first date, and a line for each', () => {
@@ -52,6 +52,8 @@ describe('the recovery band', () => {
     expect(text).toContain('On 12 December')
     expect(text).toContain(recoveryNoticeCopy.on('Monad', '2026-12-14T10:00:00.000Z'))
     expect(html.match(/data-testid="recovery-cancel"/g)?.length).toBe(1)
+    // The one date is the first of the two; the button says which network it is for.
+    expect(text).toContain(recoveryNoticeCopy.cancelOn('Base'))
   })
   test('nothing waits any more: it says so, and what to do next', () => {
     const { text } = band([])

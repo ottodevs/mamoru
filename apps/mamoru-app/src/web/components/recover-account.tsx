@@ -8,7 +8,7 @@ import type { Address } from '@mamoru/domain'
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { shortAddress } from '../lib/passkey.ts'
 import type { NewPasskey } from '../lib/guardian-recovery.ts'
-import { accountOf, accountOfKit, dayOf, listOf, recoveryCopy as copy, recoveryProblem, savedAttempt, saveAttempt, strokeOf, type LeftOutSafe, type RecoveryClient, type RecoveryProblem, type RecoveryProgress, type RecoveryTarget } from '../lib/recovery-flow.ts'
+import { accountOf, accountOfKit, dayOf, listOf, recoveryCopy as copy, forgetAttempt, recoveryProblem, savedAttempt, saveAttempt, strokeOf, type LeftOutSafe, type RecoveryClient, type RecoveryProblem, type RecoveryProgress, type RecoveryTarget } from '../lib/recovery-flow.ts'
 import { InkHead, type InkStep } from './ink-sheet.tsx'
 import { Modal } from './ui.tsx'
 import '../recover.css'
@@ -41,13 +41,13 @@ function FilePick({ id, label, name, none, bad = false, onPick, testid }: { id: 
         <code>{name ?? none}</code>
       </p>
       <label className="ink-alt ink-sm" htmlFor={id}>
-        <span aria-hidden="true">{name ? copy.change : copy.chooseFile}</span>
+        <span id={`${id}-a`}>{name ? copy.change : copy.chooseFile}</span>
         <input
           id={id}
           type="file"
           className="sr-only"
           accept="application/json,.json"
-          aria-labelledby={`${id}-l`}
+          aria-labelledby={`${id}-a ${id}-l`}
           aria-invalid={bad || undefined}
           data-testid={testid}
           onChange={(e) => {
@@ -68,7 +68,12 @@ const Alarm = ({ children }: { children: ReactNode }) => (
 
 type Leave = { safes: LeftOutSafe[]; answer: (go: boolean) => void }
 
-export function RecoverAccount({ client, onClose, onSignIn }: { client: RecoveryClient; onClose: () => void; onSignIn: () => void }) {
+/** Passkeys made on this page, by account: a sheet closed and opened again does not ask for another one. Public keys only. */
+const madeHere = new Map<Address, NewPasskey>()
+/** Nothing more to ask about: the answer does not change. */
+const OVER: readonly RecoveryProgress['state'][] = ['bound', 'dropped']
+
+export function RecoverAccount({ client, offered, onClose, onSignIn }: { client: RecoveryClient; /** A recovery can be started here; without it only the one this device started is shown. */ offered: boolean; onClose: () => void; onSignIn: () => void }) {
   const [saved] = useState(savedAttempt)
   const [at, setAt] = useState<Screen>(saved ? 'wait' : 'account')
   const [back, setBack] = useState(false)
@@ -90,6 +95,8 @@ export function RecoverAccount({ client, onClose, onSignIn }: { client: Recovery
   const [now, setNow] = useState(() => Date.now())
   const live = useRef(true)
   const picks = useRef(0)
+  const fileReads = useRef(0)
+  const question = useRef<Leave | null>(null)
   const body = useRef<HTMLDivElement>(null)
   useEffect(() => {
     live.current = true
@@ -111,25 +118,36 @@ export function RecoverAccount({ client, onClose, onSignIn }: { client: Recovery
     body.current?.scrollTo?.({ top: 0 })
     body.current?.closest('dialog')?.querySelector<HTMLElement>('[data-title]')?.focus({ preventScroll: true })
   }, [at])
-  // The question about a network that stays behind takes the place of the button that was pressed.
+  // The question about a network that stays behind takes the place of the button that was pressed, and the button its own.
+  const hadQuestion = useRef(false)
   useEffect(() => {
     if (leave) body.current?.querySelector<HTMLElement>('h3')?.focus({ preventScroll: true })
+    else if (hadQuestion.current && document.activeElement === document.body) body.current?.closest('dialog')?.querySelector<HTMLElement>('[data-title]')?.focus({ preventScroll: true })
+    hadQuestion.current = !!leave
   }, [leave])
 
   useEffect(() => {
     if (at !== 'wait' || !account || !attempt) return
     let on = true
+    let asking = false
+    let over = false
     const ask = async () => {
+      // One question at a time, so an old answer never lands on a newer one.
+      if (asking || over) return
+      asking = true
       try {
         const p = await client.progress(account, attempt)
         if (!on) return
         setNow(Date.now())
         setUnread(p ? null : 'gone')
-        if (p) setProgress(p)
+        setProgress(p)
+        over = !!p && OVER.includes(p.state)
         // Over: the sign-in card offers a recovery again, not this one.
-        if (p?.state === 'bound') saveAttempt(null)
+        if (p?.state === 'bound') forgetAttempt({ account, attempt })
       } catch {
         if (on) setUnread('unread')
+      } finally {
+        asking = false
       }
     }
     if (!progress) void ask()
@@ -157,15 +175,26 @@ export function RecoverAccount({ client, onClose, onSignIn }: { client: Recovery
     e.preventDefault()
     const a = accountOf(address)
     if (!a) return setProblem({ at: 'account', text: copy.addressWrong })
-    // A passkey made for another account carries that account's name.
-    if (a !== account) setMade(null)
+    // Another account: its own passkey, and nothing of the file given for the first one.
+    if (a !== account) {
+      setMade(madeHere.get(a) ?? null)
+      dropFile()
+    }
+    picks.current++
     setAccount(a)
     go('file')
   }
+  const dropFile = () => {
+    fileReads.current++
+    setFile(null)
+    setPassword('')
+    setShow(false)
+  }
   const pickFile = async (f: File) => {
-    const n = ++picks.current
+    const n = ++fileReads.current
+    setFile(null)
     const p = await readJson(f)
-    if (n !== picks.current) return
+    if (n !== fileReads.current) return
     setFile(p)
     setProblem(p.json === undefined ? { at: 'file', text: copy.notAFile } : null)
   }
@@ -178,8 +207,8 @@ export function RecoverAccount({ client, onClose, onSignIn }: { client: Recovery
     setUnread(null)
     setNow(Date.now())
     // Done with: the file and its password do not stay in the page.
-    setFile(null)
-    setPassword('')
+    dropFile()
+    madeHere.delete(a)
     setOne(null)
     go('wait')
   }
@@ -218,6 +247,7 @@ export function RecoverAccount({ client, onClose, onSignIn }: { client: Recovery
     try {
       // The prompt starts straight from this tap.
       const p = await client.createPasskey(account)
+      madeHere.set(account, p)
       if (live.current) setMade(p)
     } catch (e) {
       fail(e, false)
@@ -225,12 +255,27 @@ export function RecoverAccount({ client, onClose, onSignIn }: { client: Recovery
       if (live.current) setBusy(null)
     }
   }
+  /** Asked once, answered once: by a button, or "no" when the sheet closes, so nothing is sent. */
+  const ask = (safes: LeftOutSafe[]) =>
+    new Promise<boolean>((resolve) => {
+      if (!live.current) return resolve(false)
+      const q: Leave = {
+        safes,
+        answer: (go) => {
+          if (question.current === q) question.current = null
+          resolve(go)
+          setLeave(null)
+        },
+      }
+      question.current = q
+      setLeave(q)
+    })
   const start = async () => {
     if (!account || !file || !made || busy) return
     setBusy('starting')
     setProblem(null)
     try {
-      started(account, await client.start({ account, file: file.json, password, newPasskey: made, leaveOut: (safes) => new Promise<boolean>((answer) => (live.current ? setLeave({ safes, answer }) : answer(false))) }))
+      started(account, await client.start({ account, file: file.json, password, newPasskey: made, leaveOut: ask }))
     } catch (e) {
       fail(e, true)
     } finally {
@@ -241,7 +286,7 @@ export function RecoverAccount({ client, onClose, onSignIn }: { client: Recovery
     }
   }
   const again = () => {
-    saveAttempt(null)
+    if (account && attempt) forgetAttempt({ account, attempt })
     setAttempt(null)
     setProgress(null)
     setUnread(null)
@@ -250,9 +295,7 @@ export function RecoverAccount({ client, onClose, onSignIn }: { client: Recovery
     go('account')
   }
   // Closed in the middle of the question: the answer is no, and nothing is sent.
-  const asked = useRef<Leave | null>(null)
-  asked.current = leave
-  useEffect(() => () => asked.current?.answer(false), [])
+  useEffect(() => () => question.current?.answer(false), [])
 
   const n = progress ? { done: progress.targets.filter((t) => t.state === 'done').length, of: progress.targets.length + progress.leftOut.length } : null
   const day = progress ? dayOf(progress, now) : null
@@ -276,7 +319,7 @@ export function RecoverAccount({ client, onClose, onSignIn }: { client: Recovery
                   : progress.state === 'split'
                     ? [copy.someReady(n!.done, n!.of), copy.splitWhy]
                     : progress.state === 'bound'
-                      ? [copy.recovered, copy.recoveredWhy]
+                      ? [copy.recovered, progress.leftOut.length ? copy.recoveredSomeWhy(listOf(progress.leftOut.map((s) => s.network))) : copy.recoveredWhy]
                       : progress.state === 'taken'
                         ? [copy.taken, copy.takenWhy]
                         : progress.state === 'dropped'
@@ -315,6 +358,7 @@ export function RecoverAccount({ client, onClose, onSignIn }: { client: Recovery
             aria-invalid={problem?.at === 'account' || undefined}
             data-testid="recover-address"
             onChange={(e) => {
+              picks.current++
               setAddress(e.target.value)
               setKit(null)
               setProblem(null)
@@ -364,17 +408,22 @@ export function RecoverAccount({ client, onClose, onSignIn }: { client: Recovery
       leave ? (
         <div data-testid="recover-leave">
           <h3 tabIndex={-1}>{copy.leaveTitle(listOf(leave.safes.map((s) => s.network)))}</h3>
-          <p className="ink-sub">{copy.leaveWhy[leave.safes[0]!.reason]}</p>
+          {new Set(leave.safes.map((s) => s.reason)).size === 1 ? (
+            <p className="ink-sub">{copy.leaveWhy[leave.safes[0]!.reason]}</p>
+          ) : (
+            leave.safes.map((s) => (
+              <p className="ink-sub" key={`${s.chainId}:${s.safe}`}>
+                {copy.leaveWhyOn(s.network, copy.leaveWhy[s.reason])}
+              </p>
+            ))
+          )}
           {leave.safes.some((s) => s.hasMoney) ? <p className="ink-sub">{copy.leaveMoney(listOf(leave.safes.filter((s) => s.hasMoney).map((s) => s.network)))}</p> : null}
           <div className="ink-flow">
             <div className="ink-acts">
               <button
                 type="button"
                 className="ink-act"
-                onClick={() => {
-                  leave.answer(true)
-                  setLeave(null)
-                }}
+                onClick={() => leave.answer(true)}
                 data-testid="recover-leave-go"
               >
                 {copy.leaveGo(listOf(leave.safes.map((s) => s.network)))}
@@ -382,10 +431,7 @@ export function RecoverAccount({ client, onClose, onSignIn }: { client: Recovery
               <button
                 type="button"
                 className="ink-alt"
-                onClick={() => {
-                  leave.answer(false)
-                  setLeave(null)
-                }}
+                onClick={() => leave.answer(false)}
                 data-testid="recover-leave-stop"
               >
                 {copy.leaveStop}
@@ -408,7 +454,7 @@ export function RecoverAccount({ client, onClose, onSignIn }: { client: Recovery
       <>
         <ul className="rc-nets" aria-label="Networks">
           {progress.targets.map((t) => (
-            <Network key={`${t.chainId}:${t.safe}`} t={t} ended={progress.state === 'ended'} onRecover={progress.state === 'split' ? () => (setOne(t), go('file')) : undefined} />
+            <Network key={`${t.chainId}:${t.safe}`} t={t} ended={progress.state === 'ended'} onRecover={progress.state === 'split' && offered ? () => (setOne(t), go('file')) : undefined} />
           ))}
           {progress.leftOut.map((s) => (
             <li key={`${s.chainId}:${s.safe}`} data-tone="no">
@@ -427,7 +473,7 @@ export function RecoverAccount({ client, onClose, onSignIn }: { client: Recovery
             </a>
           </div>
         ) : null}
-        {progress.state === 'dropped' || progress.state === 'ended' ? (
+        {offered && (progress.state === 'dropped' || progress.state === 'ended') ? (
           <div className="ink-flow">
             <div className="ink-acts">
               <button type="button" className="ink-alt" onClick={again} data-testid="recover-again">
@@ -437,7 +483,7 @@ export function RecoverAccount({ client, onClose, onSignIn }: { client: Recovery
           </div>
         ) : null}
       </>
-    ) : unread === 'gone' ? (
+    ) : unread === 'gone' && offered ? (
       <div className="ink-acts">
         <button type="button" className="ink-alt" onClick={again} data-testid="recover-again">
           {copy.again}
@@ -447,18 +493,22 @@ export function RecoverAccount({ client, onClose, onSignIn }: { client: Recovery
 
   const canBack = !busy && !leave && (at === 'file' || at === 'passkey')
   return (
-    <Modal open onClose={busy === 'starting' && !leave ? () => undefined : onClose} title={copy.title} sheet>
+    <Modal open onClose={onClose} title={copy.title} sheet>
       <div className="ink-sheet rc-sheet" data-ink-sheet="" data-testid="recover-account" data-screen={at} data-state={at === 'wait' ? (progress?.state ?? 'reading') : undefined}>
-        <InkHead title={copy.title} onClose={busy === 'starting' && !leave ? undefined : onClose} heading={head[0]} why={head[1]} headingTestid="recover-heading" risk={risk} wash={at === 'wait' && progress?.state === 'ended'} steps={steps} at={at} />
+        <InkHead title={copy.title} onClose={onClose} heading={head[0]} why={head[1]} headingTestid="recover-heading" risk={risk} wash={at === 'wait' && progress?.state === 'ended'} steps={steps} at={at} />
         <div className="ink-body" ref={body}>
           <div className="ink-step" key={`${at}${leave ? '-leave' : ''}`} data-back={back || undefined}>
             {screen}
           </div>
+          {/* The wait changes by itself: said aloud when it does. */}
+          <p className="sr-only" role="status">
+            {at === 'wait' ? `${head[0]}. ${head[1]}` : ''}
+          </p>
         </div>
         <footer className="ink-foot">
           <span>{at === 'account' || !account ? copy.noSignIn : copy.account(shortAddress(account))}</span>
           {canBack ? (
-            <button type="button" className="ink-lk" onClick={() => (one ? (setOne(null), go('wait')) : go(at === 'passkey' ? 'file' : 'account'))} data-testid="recover-back">
+            <button type="button" className="ink-lk" onClick={() => (one ? (setOne(null), dropFile(), go('wait')) : go(at === 'passkey' ? 'file' : 'account'))} data-testid="recover-back">
               {copy.back}
             </button>
           ) : at === 'wait' ? (

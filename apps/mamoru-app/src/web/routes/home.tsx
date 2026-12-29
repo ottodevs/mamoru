@@ -1975,7 +1975,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // otto/mamoru#512, behind the /ops flag recovery_alert_banner: recovery requests pending on the owner's Safes (every chain).
   const recoveries = useRecoveryRequests(sessionData?.recoveryAlertBanner === true ? sessionData.accountKey : undefined)
   // The band stays after the owner's own cancel, to say what to do next, until they open Security.
-  const [recoveryOff, setRecoveryOff] = useState(false)
+  const [recoveryOff, setRecoveryOff] = useState<string | null>(null)
   // otto/mamoru#617, behind the /ops flags strategies and account_security (the choice needs the account's security read):
   // what the owner chose, read only while both cover the account. The strategy is the Base account's.
   const strategiesOn = sessionData?.strategies === true && sessionData.accountSecurity === true && sessionData.accountKey === accountKey
@@ -2257,7 +2257,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const choosable = !!strategyView && !past && canChoose(f)
   const notice = homeNotice({
     sec: security.sec,
-    recovery: recoveryAsks.length > 0 || recoveryOff,
+    recovery: recoveryAsks.length > 0 || (recoveryOff !== null && recoveryOff === sessionData?.accountKey && sessionData.recoveryAlertBanner === true),
     signature: cases.length > 0,
     strategies: choosable && !empty && !strategyView.choice && !strategyView.keptPools && !sessionData?.readOnly,
     recoveryOffered: recoveryOffered(sessionData),
@@ -2266,12 +2266,13 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const recoveryNote =
     notice === 'recovery' ? (
       <RecoveryNotice
+        key={sessionData!.accountKey!}
         requests={recoveryAsks}
         accountKey={sessionData!.accountKey!}
         cancelOn={sessionData!.readOnly ? null : ((sessionData!.address as Hex0x | undefined) ?? null)}
-        onCancelled={() => setRecoveryOff(true)}
+        onCancelled={() => setRecoveryOff(sessionData!.accountKey!)}
         onSecurity={() => {
-          setRecoveryOff(false)
+          setRecoveryOff(null)
           openSecurityPanel()
         }}
       />

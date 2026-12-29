@@ -90,15 +90,17 @@ export const recoveryCopy = {
 
   leaveTitle: (names: string) => `${names} stays behind`,
   leaveWhy: { 'no-file': 'Your recovery file was not added there.', 'no-passkey-signer': 'A new passkey cannot sign there yet.', 'not-deployed': 'Your account is not set up there yet.' },
+  /** More than one network, each for its own reason. */
+  leaveWhyOn: (network: string, why: string) => `${network}: ${why}`,
   leaveMoney: (names: string) => `You have money on ${names}. This recovery does not reach it.`,
   leaveGo: (names: string) => `Go on without ${names}`,
   leaveStop: 'Stop here',
 
   sending: 'Sending the request',
   sendingWhy: 'The wait starts when it is on every network. This takes a minute or two.',
-  waitWhy: 'Your new passkey works from this day. Any passkey or signer can cancel before.',
-  dayWhy: (day: number, days: number) => `Day ${day} of ${days}. Any passkey or signer can cancel before.`,
-  waitNote: 'You can close this page: Mamoru finishes the recovery by itself. Your strategy keeps running meanwhile.',
+  waitWhy: 'Your new passkey works by this day. A passkey or signer the account has now can cancel before.',
+  dayWhy: (day: number, days: number) => `Day ${day} of ${days}. A passkey or signer the account has now can cancel before.`,
+  waitNote: 'You can close this page: Mamoru finishes the recovery by itself. Nothing else changes meanwhile.',
   until: (when: string) => `Until ${when}`,
   net: { staged: 'Not sent yet', sending: 'Sending', waiting: 'Waiting', done: 'New passkey in', cancelled: 'Cancelled', 'left-behind': 'Left behind', taken: 'Other signers', open: 'Never sent' },
   someReady: (n: number, of: number) => `${n} of ${of} networks`,
@@ -108,6 +110,7 @@ export const recoveryCopy = {
   recoverOne: (network: string) => `Recover ${network}`,
   recovered: 'Recovered',
   recoveredWhy: 'Your new passkey is on every network. Next, add a second signer in Security.',
+  recoveredSomeWhy: (names: string) => `Your new passkey opens your account. ${names} still has the old signers.`,
   stopped: 'Stopped',
   stoppedWhy: 'A signer of this account cancelled the recovery. Mamoru sends nothing more for it.',
   stillWaiting: 'Still waiting',
@@ -143,8 +146,10 @@ export function recoveryProblem(e: unknown, made: boolean): RecoveryProblem {
   if (code === 'RECOVERY_RATE_LIMITED') return { at: 'passkey', text: 'Too many attempts from this network. Wait a few minutes and try again. Nothing was sent.' }
   if (code === 'RECOVERY_UNAVAILABLE' || code === 'OPERATOR_UNAVAILABLE') return { at: 'passkey', text: 'Mamoru did not answer, so nothing was sent. Try again.' }
   if (code === 'RECOVERY_EXPIRED' || code === 'RECOVERY_CHALLENGE_EXPIRED') return { at: 'passkey', text: 'The request took too long, so nothing was sent. Try again.' }
-  const text = e instanceof Error && e.message ? sentence(e.message) : 'The recovery could not be started. Try again.'
-  return { at: 'passkey', text }
+  if (code === 'RECOVERY_UNKNOWN') return { at: 'passkey', text: 'The answer was lost, so the request may have arrived. Try again: it is not sent twice.' }
+  // Only a sentence written for the person is shown: another error may carry what it was given.
+  const ours = e instanceof Error && e.message && (code.startsWith('RECOVERY_') || code.startsWith('PASSKEY_') || code === 'BUILD_MISMATCH' || e.name === 'PasskeyError')
+  return { at: 'passkey', text: ours ? sentence(e.message) : 'The recovery could not be started. Try again.' }
 }
 
 /** An account address as typed; null when it is not a full one. A checksum that does not match is a typing error. */
@@ -198,6 +203,11 @@ export function savedAttempt(): SavedAttempt | null {
   } catch {
     return null
   }
+}
+/** Forgets this one, and not another that a second tab started since. */
+export function forgetAttempt(a: SavedAttempt): void {
+  const now = savedAttempt()
+  if (now && now.attempt === a.attempt && now.account === a.account) saveAttempt(null)
 }
 export function saveAttempt(a: SavedAttempt | null): void {
   try {

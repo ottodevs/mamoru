@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { getAddress } from 'viem'
 import { FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
 import { progressFixture, RECOVERY_CASES } from '../../src/web/fixtures/recovery.ts'
-import { accountOf, accountOfKit, dayOf, listOf, recoveryCopy, recoveryProblem, strokeOf } from '../../src/web/lib/recovery-flow.ts'
+import { accountOf, accountOfKit, dayOf, forgetAttempt, listOf, recoveryCopy, recoveryProblem, saveAttempt, savedAttempt, strokeOf } from '../../src/web/lib/recovery-flow.ts'
 
 // otto/mamoru#497: what the recovery screens decide with no key, no prompt and no request.
 
@@ -38,9 +38,29 @@ describe('what went wrong', () => {
     expect(recoveryProblem(coded('PASSKEY_CANCELLED'), true).text).not.toContain('No passkey was made')
     expect(recoveryProblem(coded('PASSKEY_CANCELLED'), false).text).toContain('No passkey was made')
   })
-  test('an error without a code of ours is its own sentence', () => {
-    expect(recoveryProblem(new Error('The page is out of date'), false)).toEqual({ at: 'passkey', text: 'The page is out of date.' })
-    expect(recoveryProblem('x', false).text).toBe('The recovery could not be started. Try again.')
+  test('only a sentence written for the person is shown; any other error may carry what it was given', () => {
+    expect(recoveryProblem(coded('BUILD_MISMATCH', 'The page is out of date'), false)).toEqual({ at: 'passkey', text: 'The page is out of date.' })
+    for (const e of [new Error('bad password hunter2'), coded('EIO', 'hunter2'), 'hunter2', null]) expect(recoveryProblem(e, false).text).toBe('The recovery could not be started. Try again.')
+  })
+  test('a lost answer never says that nothing was sent', () => {
+    expect(recoveryProblem(coded('RECOVERY_UNKNOWN'), true).text).not.toMatch(/nothing|not sent\b(?! twice)/i)
+  })
+})
+
+describe('the attempt this device keeps', () => {
+  test('forgetting one leaves another that was started since', () => {
+    const store = new Map<string, string>()
+    const before = globalThis.localStorage
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v), removeItem: (k: string) => void store.delete(k) } })
+    try {
+      saveAttempt({ account: SAFE, attempt: 'two' })
+      forgetAttempt({ account: SAFE, attempt: 'one' })
+      expect(savedAttempt()?.attempt).toBe('two')
+      forgetAttempt({ account: SAFE, attempt: 'two' })
+      expect(savedAttempt()).toBeNull()
+    } finally {
+      Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: before })
+    }
   })
 })
 

@@ -82,8 +82,47 @@ test('a network that stays behind is asked about; no sends nothing', async ({ pa
   await expect(sheet(page)).toHaveAttribute('data-state', 'waiting', { timeout: 15_000 })
 })
 
+test('another account starts clean, and the first one finds its passkey again', async ({ page }) => {
+  await open(page)
+  await toPasskey(page)
+  await page.getByTestId('recover-create').click()
+  await expect(page.getByTestId('recover-start')).toBeVisible()
+  await page.getByTestId('recover-back').click()
+  await page.getByTestId('recover-back').click()
+  await page.getByTestId('recover-address').fill(`0x${'22'.repeat(20)}`)
+  await page.getByTestId('recover-continue').click()
+  await expect(page.getByTestId('recover-password')).toHaveValue('')
+  await page.getByTestId('recover-use-file').click()
+  await expect(page.getByTestId('recover-error')).toContainText('Choose your recovery file')
+  await page.getByTestId('recover-back').click()
+  await toPasskey(page)
+  await expect(page.getByTestId('recover-start')).toBeVisible()
+})
+
+test('closed while it starts, or while it asks: the sheet closes, and what was started is found', async ({ page }) => {
+  await open(page)
+  await toPasskey(page)
+  await page.getByTestId('recover-create').click()
+  await page.getByTestId('recover-start').click()
+  await page.keyboard.press('Escape')
+  await expect(sheet(page)).toHaveCount(0)
+  await expect.poll(() => page.evaluate(() => localStorage.getItem('mamoru.recovery'))).toContain('fixture')
+  await page.evaluate(() => localStorage.clear())
+  await open(page)
+  await toPasskey(page, 'behind')
+  await page.getByTestId('recover-create').click()
+  await page.getByTestId('recover-start').click()
+  await expect(page.getByTestId('recover-leave')).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(sheet(page)).toHaveCount(0)
+  await page.waitForTimeout(500)
+  expect(await page.evaluate(() => localStorage.getItem('mamoru.recovery'))).toBeNull()
+})
+
 for (const width of [320, 390])
   test(`every state fits ${width} px`, async ({ page }) => {
+    // Eleven states, two page loads each.
+    test.setTimeout(300_000)
     await page.setViewportSize({ width, height: 700 })
     for (const state of ['staging', 'waiting', 'day9', 'home_ready', 'split', 'bound', 'ended', 'taken', 'dropped', 'gone', 'unread']) {
       await page.goto('/?fresh&signin=true&recover=flow')

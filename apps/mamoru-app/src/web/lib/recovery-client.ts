@@ -13,7 +13,11 @@ import type { RecoveryClient } from './recovery-flow.ts'
 async function createPasskey(account: Address): Promise<NewPasskey> {
   try {
     const c = await createOwnerPasskey({ challenge: base64url(crypto.getRandomValues(new Uint8Array(32))), token: 'recovery', rpId: location.hostname, expiresAt: new Date(Date.now() + 300_000).toISOString() })
-    labelPasskey(c.userId, account, location.hostname === 'beta.mamoru.lol')
+    try {
+      labelPasskey(c.userId, account, location.hostname === 'beta.mamoru.lol')
+    } catch {
+      // Only its name in the password manager: the passkey is saved.
+    }
     return { credentialId: c.passkey.credentialId, x: c.passkey.x, y: c.passkey.y }
   } catch (e) {
     if (isPasskeyCancel(e)) throw new RecoveryRequestError('PASSKEY_CANCELLED', 'No passkey was made.')
