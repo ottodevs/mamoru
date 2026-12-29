@@ -44,10 +44,9 @@ owner picks another.
 - **ST-01** The strategy of an account is `vault`, or `policy` with the id of a policy. `vault` puts every bucket other
   than Stable at 0, remote ones included, gives their weight to Stable and sells the held token of spec 020. `policy` runs that signed
   policy, lowered only by a setting (ST-07). No row means the policy the account runs today.
-- **ST-02** A choice is offered and accepted only for an account whose policy has a Stable bucket with vaults (v7, v8 and
+- **ST-02** Except for the first choice of a new account (ST-18 to ST-21), a choice is offered and accepted only for an account whose policy has a Stable bucket with vaults (v7, v8 and
   the version of #618). `policy` is accepted only for the version of #618, which is what `70 / 30` means: with an
-  assertion when the account already runs it, with the signed policy transaction when it does not (the first
-  choice of a new account is ST-19). For `70 / 30`, an account
+  assertion when the account already runs it, with the signed policy transaction when it does not. For `70 / 30`, an account
   with money on another chain brings it home first (spec 020 HB-03). The strategy already in force is refused. A stopped account has none; started
   again, `vault` is in force as before, and `70 / 30` needs its policy signed again (spec 020 HB-16).
   Any other account does not see the notice.
@@ -163,15 +162,16 @@ Mamoru work (the activation). With `second_method_required` there is a second wa
   account's first review, so a settings list accepted before the account existed changes nothing, and it refuses an
   activation prepared as a choice that brings no row. An account that chose at sign-up and whose row the operator does not
   have is unknown (ST-06), also after a restart. An activation that fails or expires leaves a choice of an account that runs
-  nothing: its owner signs again, for either strategy, and the newest one counts.
+  nothing: its owner signs again, for either strategy, and that is still the first activation of ST-19. While one that was
+  sent can still land, no other is prepared.
 - **ST-21** ST-17 holds: the account exists only once its second way in is proved, and the route of the activation reads it
   again, as the route of a choice does. New accounts get this with `strategies` on for their environment, which /ops accepts
   only while `second_method_required` is on there; that one can be on alone. Turned off in the middle of a sign-up, the
   sign-up ends as it began.
 - **ST-22** Left before the second way in is proved, there is no account yet and the sign-up goes on at that step, as today. Left
   after it and before the activation, the account exists, runs nothing and shows no address. Its owner signs in and finds
-  the choice again. USDC sent to it all the same stays as USDC. Another choice before the activation replaces the one on
-  screen; the transaction of the one before is refused as expired (ST-03).
+  the choice again. USDC sent to it all the same stays as USDC. Until an activation is
+  sent, another choice replaces the one on screen, and the transaction of the one before is refused as expired (ST-03).
 - **ST-23** The review has nothing to move, so it shows no cost and does not wait for one. It says that Mamoru pays the
   activation, and for `70 / 30` that 30 % of each deposit buys bitcoin and pays the fee of that pool.
 - **ST-24** HB-03 of spec 020 gets one case more: v9 is also the first policy of a new account that picks `70 / 30`. A Start after a
@@ -221,12 +221,12 @@ Mamoru work (the activation). With `second_method_required` there is a second wa
   position and ends with all its USDC in the vault, also when the operator's last settings list is older than the account. Another picks `70 / 30`: it never holds one either, and 30 % of its first
   deposit is cbBTC.
 - **S-15** (ST-19, ST-20) An activation of v8 sent with `70 / 30` in the body gives `vault`. One prepared in a sign-up without
-  ST-18, a Start and a renewal write no row. One that fails on chain can be signed again for the other strategy. One whose row cannot be written is not
+  ST-18, a Start and a renewal write no row, also when their signature is sent as the one of a sign-up that chooses. One that fails on chain can be signed again for the other strategy. One whose row cannot be written is not
   sent, and the same one tried again is sent once.
 - **S-16** (ST-21) /ops refuses `strategies` for new accounts where `second_method_required` is off, and accepts the other way
   round. An activation of an account whose second way in cannot be read is refused.
-- **S-17** (ST-22) A sign-up left before the activation: no address, nothing runs, USDC sent to it stays, and signing in again
-  shows the choice. With the choice changed in another tab, the first transaction is refused.
+- **S-17** (ST-22) A sign-up left before the second way in goes on at that step. Left before the activation: no address, nothing
+  runs, USDC sent to it stays, and signing in again shows the choice. With the choice changed in another tab, the first transaction is refused.
 - **S-18** (ST-24) Each of the two accounts of S-14 is stopped and started again: the first is on `vault`, the second buys nothing
   until it signs again, and neither enters a pool.
 
