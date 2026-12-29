@@ -210,8 +210,15 @@ describe('the limit and the share in force (SP-05)', () => {
     expect(valueOf(spiked)).toEqual(valueOf(o))
     const settled = settle(account(500n, 250n), high(1_000n))
     expect(review({ ...settled.o, pools: spiked.pools }, settled.state).state).toEqual(settled.state)
-    // And while the block and the TWAP are apart the gate sends nothing: the stop waits, as every trade does.
-    expect(decide(review(spiked, high(1_000n)).o, ON).proposal).toBeNull()
+    // While the block and the TWAP of a pool are apart nothing is sent there, as for every trade; the other pool is sold.
+    const sold = { ...review(spiked, high(1_000n)).o, stop: { shareBps: 3000, selling: true as const } }
+    expect(decide(sold, ON).proposal).toMatchObject({ kind: 'reduce', pool: BTC.name })
+    // With both apart the stop waits, and the decision says why.
+    const both = decide({ ...sold, pools: spiked.pools.map((p) => (p.name === BTC.name ? { ...p, tick: p.tick + 3_000, sqrtPriceX96: sqrtRatioAtTick(p.tick + 3_000) } : p)) }, ON)
+    expect([both.proposal, both.reason]).toEqual([null, 'EHG_PRICE_DIVERGENCE'])
+    // The same for a session that ended.
+    const ended = { ...account(500n, 250n), sessions: o.sessions.map((s) => (s.grant.includes(WETH.name) ? { ...s, active: false } : s)), stop: { shareBps: 3000, selling: true as const } }
+    expect(decide({ ...ended, positions: [position(WETH, 1n, 300n * USDC), position(BTC, 2n, 200n * USDC)] }, ON).proposal).toMatchObject({ kind: 'reduce', pool: BTC.name })
   })
 
   test('the token idle in the account counts as held; the USDC/USDT kept until its owner opts in does not', () => {
@@ -299,8 +306,17 @@ describe('it is a limit: what the pools hold after each read (SP-05)', () => {
     }
   })
 
+  test('while it sells, what is not of its pools goes on: the USDC/USDT its owner asked to leave', () => {
+    // Over the limit by too little to pay for its gas, on a pool that cannot sell, or with nothing in the way.
+    const usdt = position(POOLS[0]!, 9n, 400n * USDC)
+    const o = { ...account(300n, 0n, { positions: [usdt, position(WETH, 1n, 150n * USDC + 2_000n), position(BTC, 2n, 150n * USDC)], exitOptIn: true }), stop: { shareBps: 6000, selling: true as const } }
+    expect(decide(o, ON).proposal).toMatchObject({ kind: 'reduce', tokenId: 9n })
+    // The pools it cuts first, when there is something to sell.
+    expect(decide({ ...o, positions: [usdt, position(WETH, 1n, 200n * USDC), position(BTC, 2n, 150n * USDC)] }, ON).proposal).toMatchObject({ kind: 'reduce', tokenId: 1n })
+  })
+
   test('what is over by less than its gas is left; Stable is never sold; a token two pools share is sold once, where it can be', () => {
-    const sale = (o: Observation, p: PolicyVersion = ON) => stopSaleOf(o, p, new Set(p.buckets.flatMap((b) => b.pools)), new Set(), (s) => s)
+    const sale = (o: Observation, p: PolicyVersion = ON) => stopSaleOf(o, p, new Set(p.buckets.flatMap((b) => b.pools)), new Set(), (s) => s, () => true)
     const cut = { ...ON, buckets: weightTargets({ ...obs(), stop: { shareBps: 6000 } }, ON)! }
     const at = (weth: bigint) => account(700n, 0n, { positions: [position(WETH, 1n, weth), position(BTC, 2n, 150n * USDC)] })
     expect(sale(at(150n * USDC + 2_000n), cut)).toEqual({ proposal: null, waits: [] })

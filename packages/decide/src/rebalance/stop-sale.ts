@@ -11,9 +11,10 @@ import { atTwap, isVolatile } from './stop.ts'
  * null when nothing left to sell is worth its gas. No band. The pool most over its target first; in it, the token already in
  * the account before any more of its positions, and its largest position before the rest: with prices moving, a crumb would
  * otherwise take every review. `still`: pools where the token cannot be sold now. `slice`: the part of a sale its pool takes,
- * null when it takes none. A pool that cannot sell keeps no other one waiting; `waits` names it.
+ * null when it takes none. `goes`: whether the gate lets it through now. A pool that cannot sell keeps no other one waiting:
+ * `waits` names it, or, with none that can, the first the gate holds is returned, so the decision says why.
  */
-export function stopSaleOf(obs: Observation, policy: PolicyVersion, policyPools: ReadonlySet<string>, still: ReadonlySet<string>, slice: (sale: EnterSwapProposal) => EnterSwapProposal | null): { proposal: EnterSwapProposal | ReduceProposal | null; waits: string[] } {
+export function stopSaleOf(obs: Observation, policy: PolicyVersion, policyPools: ReadonlySet<string>, still: ReadonlySet<string>, slice: (sale: EnterSwapProposal) => EnterSwapProposal | null, goes: (p: EnterSwapProposal | ReduceProposal) => boolean): { proposal: EnterSwapProposal | ReduceProposal | null; waits: string[] } {
   const waits: string[] = []
   if (!hasManageAny(policy)) return { proposal: null, waits }
   const savings = policy.savingsAsset
@@ -35,12 +36,14 @@ export function stopSaleOf(obs: Observation, policy: PolicyVersion, policyPools:
     })
     .filter((x) => worth(x.over))
     .sort((x, y) => (y.over > x.over ? 1 : y.over < x.over ? -1 : 0))
+  let refused: EnterSwapProposal | ReduceProposal | null = null
   for (const x of over) {
     if (worth(x.idle)) {
       const amountIn = x.over < x.idle ? (x.amount * x.over) / x.idle : x.amount
       const sale = still.has(x.pool.name) || x.exitOnly ? null : slice({ kind: 'enter_swap', grant: convertKey(policy, x.pool.name), pool: x.pool.name, tokenIn: x.token, tokenOut: savings, fee: x.pool.fee, amountIn })
-      if (sale) return { proposal: sale, waits }
-      waits.push(x.pool.name)
+      if (sale && goes(sale)) return { proposal: sale, waits }
+      if (sale) refused ??= sale
+      else waits.push(x.pool.name)
       continue
     }
     const value = (p: PositionObs) => positionValue(p, x.pool, savings)
@@ -48,7 +51,10 @@ export function stopSaleOf(obs: Observation, policy: PolicyVersion, policyPools:
     const held = p ? value(p) : 0n
     if (!p || held === 0n) continue
     const liquidity = (p.liquidity * (x.over < held ? x.over : held)) / held
-    if (liquidity > 0n) return { proposal: { kind: 'reduce', grant: anyKey(policy, 'manage-any', x.pool.name), pool: x.pool.name, tokenId: p.tokenId, liquidity }, waits }
+    if (liquidity === 0n) continue
+    const reduce: ReduceProposal = { kind: 'reduce', grant: anyKey(policy, 'manage-any', x.pool.name), pool: x.pool.name, tokenId: p.tokenId, liquidity }
+    if (goes(reduce)) return { proposal: reduce, waits }
+    refused ??= reduce
   }
-  return { proposal: null, waits }
+  return { proposal: refused, waits }
 }
