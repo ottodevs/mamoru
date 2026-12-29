@@ -113,3 +113,30 @@ test('otto/mamoru#636: once asked again and nothing is left, the panel offers an
   await expect(step.getByTestId('security-add-passkey')).toBeEnabled()
   await expect(step).not.toContainText('Signer added')
 })
+
+test('otto/mamoru#636: an add refused because another network is behind keeps the way to it, and then offers the add again', async ({ page }) => {
+  await page.addInitScript(() => {
+    const provider = { request: ({ method }: { method: string }) => Promise.resolve(method === 'personal_sign' ? `0x${'11'.repeat(65)}` : ['0x1111111111111111111111111111111111111111']) }
+    const announce = () => window.dispatchEvent(new CustomEvent('eip6963:announceProvider', { detail: { info: { uuid: 'fixture', name: 'Fixture', icon: '', rdns: 'test.fixture' }, provider } }))
+    window.addEventListener('eip6963:requestProvider', announce)
+  })
+  await openSigners(page, 'l1&offer&behind', 1280)
+  await page.getByTestId('settings-security').click()
+  const step = page.locator('dialog[open]')
+  await step.getByTestId('ink-step-second-signer').getByRole('button').click()
+  await step.getByTestId('security-add-wallet').click()
+  await expect(step).toContainText('Finish adding your last signer on Ethereum first.')
+  await expect(step.getByTestId('security-add-wallet')).toHaveCount(0)
+  // An action on another step in between loses nothing of it.
+  await step.getByTestId('ink-step-recovery-file').getByRole('button').click()
+  await step.getByTestId('security-use-safe').click()
+  await step.locator('#sec-safe').fill('0x' + '12'.repeat(20))
+  await step.getByTestId('security-safe-check').click()
+  await expect(step.getByRole('alert')).toBeVisible()
+  await step.getByTestId('ink-step-second-signer').getByRole('button').click()
+  await expect(step).toContainText('Finish adding your last signer on Ethereum first.')
+  // Asked again with nothing left: the add is offered again, and nothing says one was added.
+  await step.getByTestId('security-follow-retry').click()
+  await expect(step.getByTestId('security-add-wallet').first()).toBeEnabled()
+  await expect(step).not.toContainText('Signer added')
+})

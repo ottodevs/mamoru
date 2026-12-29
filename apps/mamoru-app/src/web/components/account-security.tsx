@@ -300,7 +300,7 @@ export function passkeyAddedFlow<F extends { kind: string }>(flow: F, sec: { sig
 // ---- the panel -------------------------------------------------------------------------------------------------------
 
 /** What the signer step goes back to once no network is behind: what it offers, or the new passkey a refused add left. Without it, this panel added a signer. */
-type After = 'offer' | CreatedPasskey
+type After = 'offer' | SecondPasskey
 type Flow =
   | { kind: 'idle'; said?: string }
   | { kind: 'busy'; what: string }
@@ -529,15 +529,22 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
   const [behind, setBehind] = useState<Flow | null>(null)
   // Two asks can be on their way at once: only the newest one says what is behind.
   const asks = useRef(0)
+  /** A network known to be behind, or a step after it that failed: kept with what it goes back to, and it answers any look on its way. */
+  const heldBack = (text: string, after?: After): Flow => {
+    asks.current++
+    looked.current = true
+    setLookedDone(true)
+    const flow: Flow = { kind: 'error', text, follow: true, ...(after ? { after } : {}) }
+    setBehind(flow)
+    return flow
+  }
   /** An add the Worker refused because another network is behind: that one first, with its own way on. */
   const orBehind = async (after: After, fn: () => Promise<Flow>): Promise<Flow> => {
     try {
       return await fn()
     } catch (e) {
       if (!(e instanceof ApiRequestError && (e.code === 'BACKUP_FOLLOWERS_BEHIND' || e.code === 'BACKUP_FOLLOW_PENDING'))) throw e
-      asks.current++
-      const flow: Flow = { kind: 'error', text: e.message, follow: true, after }
-      setBehind(flow)
+      const flow = heldBack(e.message, after)
       onChanged()
       return flow
     }
@@ -563,27 +570,28 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
   const confirmPasskey = (created: CreatedPasskey): unknown =>
     mod &&
     address &&
-    step('signer', securityCopy.waitingPasskey, () => orBehind(created, async () => ({ kind: 'ready', ready: await mod.prepareSecondPasskeyAdd(api, accountKey, address, created) })), errorText, () => confirmPasskey(created), { kind: 'created', created })
+    step('signer', securityCopy.waitingPasskey, () => orBehind(created.second, async () => ({ kind: 'ready', ready: await mod.prepareSecondPasskeyAdd(api, accountKey, address, created) })), errorText, () => confirmPasskey(created), { kind: 'created', created })
   const approve = (ready: ReadyAdd): unknown =>
     mod &&
     address &&
     step(
       'signer',
       securityCopy.waitingPasskey,
-      async () => {
-        await mod.approveAdd(api, accountKey, address, ready, credential)
-        if (ready.kind === 'passkey' && ready.second) {
-          let added: string
-          try {
-            added = await mod.recordSecondPasskey(api, accountKey, ready.second)
-          } catch {
-            // On the Safe already: kept in this panel so the owner can finish with one tap (it counts once recorded).
-            return { kind: 'unrecorded', second: ready.second }
+      () =>
+        orBehind(ready.second ?? 'offer', async () => {
+          await mod.approveAdd(api, accountKey, address, ready, credential)
+          if (ready.kind === 'passkey' && ready.second) {
+            let added: string
+            try {
+              added = await mod.recordSecondPasskey(api, accountKey, ready.second)
+            } catch {
+              // On the Safe already: kept in this panel so the owner can finish with one tap (it counts once recorded).
+              return { kind: 'unrecorded', second: ready.second }
+            }
+            return followOrDone(mod, address, securityCopy.passkeyAdded, added)
           }
-          return followOrDone(mod, address, securityCopy.passkeyAdded, added)
-        }
-        return followOrDone(mod, address, securityCopy.added)
-      },
+          return followOrDone(mod, address, securityCopy.added)
+        }),
       errorText,
       () => approve(ready),
       { kind: 'ready', ready },
@@ -621,7 +629,7 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
     try {
       return { kind: 'created', created: await m.challengeAgain(api, accountKey, after) }
     } catch (e) {
-      return { kind: 'error', text: errorText(e), follow: true, after }
+      return heldBack(errorText(e), after)
     }
   }
   const approveTheFollow = (f: ReadyFollow, after?: After): unknown =>
@@ -635,10 +643,7 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
           await mod.approveFollow(api, accountKey, address, f, credential)
         } catch (e) {
           if (passkeyProblemOf(e)) throw e
-          asks.current++
-          const flow: Flow = { kind: 'error', text: errorText(e), follow: true, ...(after ? { after } : {}) }
-          setBehind(flow)
-          return flow
+          return heldBack(errorText(e), after)
         }
         if (!after) return followOrDone(mod, address)
         const left = await askFollow(mod, address, after)
@@ -813,13 +818,14 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
   // A new passkey created on this device, on the Safe now, that the Worker has not recorded (a write that failed, then a
   // reload): the panel offers to finish it.
   const pending = mod?.pendingPasskeys(accountKey).find((p) => sec.unusableOwners.includes(p.proxy.toLowerCase()))
-  const stranded: Flow | null = pending ? { kind: 'unrecorded', second: pending } : null
+  const stranded: Extract<Flow, { kind: 'unrecorded' }> | null = pending ? { kind: 'unrecorded', second: pending } : null
   const flowOf = (item: Run['item']): Flow => {
     const own: Flow = run?.item === item ? run.flow : { kind: 'idle' }
     if (item !== 'signer') return own
     // Nothing under way: a passkey left to record first (recording asks the other networks too), then what another network needs.
     if (own.kind === 'idle') return stranded ?? behind ?? own
-    return own.kind === 'error' && !own.follow ? (behind ?? own) : own
+    if (own.kind !== 'error' || own.follow) return own
+    return stranded ? { ...stranded, error: own.text } : (behind ?? own)
   }
   const fileFlow = flowOf('file')
   const safeFlow = flowOf('safe')

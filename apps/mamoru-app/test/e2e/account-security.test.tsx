@@ -558,11 +558,11 @@ describe('round 2: a new passkey stays on this device until the Worker records i
     browser(async (m) => {
       const created = await m.createSecondPasskey(issues, ACCOUNT, SAFE)
       let asked: unknown
-      const again = await m.challengeAgain({ backupOwnerChallenge: (_k: string, b: { address: `0x${string}` }) => ((asked = b), Promise.resolve({ ...created.issued, nonce: 'n2' })) } as never, ACCOUNT, created)
+      const again = await m.challengeAgain({ backupOwnerChallenge: (_k: string, b: { address: `0x${string}` }) => ((asked = b), Promise.resolve({ ...created.issued, nonce: 'n2' })) } as never, ACCOUNT, created.second)
       expect(asked).toEqual({ address: created.second.owner.address, kind: 'passkey' })
       expect(again).toEqual({ second: created.second, issued: { ...created.issued, nonce: 'n2' } })
       // A challenge for another address is not taken.
-      await expect(m.challengeAgain({ backupOwnerChallenge: () => Promise.resolve({ ...created.issued, backup: SAFE }) } as never, ACCOUNT, created)).rejects.toThrow()
+      await expect(m.challengeAgain({ backupOwnerChallenge: () => Promise.resolve({ ...created.issued, backup: SAFE }) } as never, ACCOUNT, created.second)).rejects.toThrow('confirm')
     }))
 
   test('#592: another tab that creates a passkey, refused or recorded, leaves the first one to finish', () =>

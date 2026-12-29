@@ -214,9 +214,9 @@ export async function createSecondPasskey(api: Pick<ApiClient, 'backupOwnerChall
 }
 
 /** The same new passkey with a challenge of its own again: the one before was used by a prepare that was refused. */
-export async function challengeAgain(api: Pick<ApiClient, 'backupOwnerChallenge'>, accountKey: string, created: CreatedPasskey): Promise<CreatedPasskey> {
-  const at = created.second.owner.address
-  return { ...created, issued: checkChallenge(await api.backupOwnerChallenge(accountKey, { address: at, kind: 'passkey' }), at) }
+export async function challengeAgain(api: Pick<ApiClient, 'backupOwnerChallenge'>, accountKey: string, second: SecondPasskey): Promise<CreatedPasskey> {
+  const at = second.owner.address
+  return { second, issued: checkChallenge(await api.backupOwnerChallenge(accountKey, { address: at, kind: 'passkey' }), at) }
 }
 
 /** Tap 2: the new passkey signs the challenge (its prompt starts straight from the tap), and the add is prepared and checked. */

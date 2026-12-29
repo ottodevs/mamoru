@@ -917,8 +917,15 @@ export const fixtureClient: ApiClient = {
   monadSell: () => delay(fixtureOp('reduce', () => {})),
   feedback: () => delay({ id: `fixture_fb_${liveState.n++}`, received: true as const }),
   guardianStatus: () => delay(securityStatus()),
-  backupOwnerChallenge: noSend,
-  backupOwnerPrepare: noSend,
+  // ?behind: the account takes a wallet's proof, and refuses the add because another network is behind.
+  backupOwnerChallenge: async (_, { address: backup }) => {
+    if (!param('behind')) return noSend()
+    const { backupOwnerChallenge } = await import('@mamoru/account/backup-owner')
+    const nonce = 'fixture-nonce'
+    const issuedAt = new Date().toISOString()
+    return { backup: backup as Hex0x, nonce, issuedAt, expiresAt: new Date(Date.now() + 600_000).toISOString(), message: backupOwnerChallenge({ account: FIXTURE_ADDRESS, backup: backup as Hex0x, nonce, issuedAt }) }
+  },
+  backupOwnerPrepare: () => (param('behind') ? Promise.reject(new ApiRequestError(409, { error: 'Finish adding your last signer on Ethereum first.', code: 'BACKUP_FOLLOWERS_BEHIND' })) : noSend()),
   backupOwner: noSend,
   // ?followfails: another network of the account could not be asked for its signer; with &followfailsonce, only the first time.
   backupOwnerFollow: (_, { chainId }) => (param('followfails') && !(param('followfailsonce') && followAsked++) ? noSend() : delay({ state: 'in-sync' as const, chainId })),
