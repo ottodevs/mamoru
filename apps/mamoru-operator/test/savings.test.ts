@@ -190,6 +190,41 @@ describe('clampSavings: never above what the Safe holds, and kept down', () => {
     expect(savingsOf(withHistory, baseRegistry).vaults[VAULT]!.shares).toBe(2n * sharesFor(10n * USDC))
   })
 
+  test('otto/mamoru#626: with a harvest unread, what the Safe holds is a cap whatever the books say, so what it brought is never found in a later deposit', () => {
+    // The books say 5; the harvest at block 8 brought 7 nobody has read, and the owner has moved all but 6 away.
+    const row = { ...harvest(8, 7n * USDC), facts: undefined } as StoredOp
+    const seen = clampSavings([harvest(1, 5n * USDC), row], baseRegistry, { block: 10, usdc: 6n * USDC, vaults: [] }, undefined, true)
+    expect(seen.books.pending).toBe(5n * USDC)
+    expect(seen.cuts.cuts).toEqual([{ block: 10, usdc: `${6n * USDC}` }])
+    // Without being told, nothing is stored: 12 of the 106 would be savings.
+    const untold = clampSavings([harvest(1, 5n * USDC), row], baseRegistry, { block: 10, usdc: 6n * USDC, vaults: [] })
+    expect(untold.cuts.cuts).toEqual([])
+    const read100 = { block: 20, usdc: 106n * USDC, vaults: [] }
+    const known = [harvest(1, 5n * USDC), harvest(8, 7n * USDC)]
+    expect(clampSavings(known, baseRegistry, read100, untold.cuts).books.pending).toBe(12n * USDC)
+    expect(clampSavings(known, baseRegistry, read100, seen.cuts).books.pending).toBe(6n * USDC)
+  })
+
+  test('otto/mamoru#626: while it is unread the same balance only moves its cap on, unless savings were spent or shares capped in between', () => {
+    const row = { ...harvest(8, 7n * USDC), facts: undefined } as StoredOp
+    const ops = [harvest(1, 5n * USDC), row]
+    const at = (rows: StoredOp[], block: number, usdc: bigint, cuts: Parameters<typeof clampSavings>[3], vaults: VaultRead[] = []) => clampSavings(rows, baseRegistry, { block, usdc: usdc * USDC, vaults }, cuts, true).cuts
+    const first = at(ops, 10, 6n, undefined)
+    expect(at(ops, 11, 6n, first).cuts).toEqual([{ block: 11, usdc: `${6n * USDC}` }])
+    expect(at(ops, 11, 7n, first).cuts).toEqual([...first.cuts, { block: 11, usdc: `${7n * USDC}` }])
+    for (const spent of [deposit(11, 2n * USDC), withdrawal(11, { pending: 2n * USDC })]) {
+      const cuts = at([...ops, spent], 12, 6n, first)
+      expect(cuts.cuts).toEqual([...first.cuts, { block: 12, usdc: `${6n * USDC}` }])
+    }
+    // With every harvest read each dip is kept, as before.
+    const dips = [10, 11].reduce<Parameters<typeof clampSavings>[3]>((cuts, block) => clampSavings([harvest(1, 5n * USDC), harvest(block, 7n * USDC)], baseRegistry, { block, usdc: 6n * USDC, vaults: [] }, cuts).cuts, undefined)
+    expect(dips!.cuts.map((c) => c.block)).toEqual([10, 11])
+    // A cap on shares is of its own block and stays there; a balance that was not read caps nothing.
+    const shares = { epoch: '', cuts: [{ block: 10, usdc: `${6n * USDC}`, shares: { [VAULT]: '0' } }] }
+    expect(at(ops, 11, 6n, shares).cuts).toEqual([...shares.cuts, { block: 11, usdc: `${6n * USDC}` }])
+    expect(clampSavings(ops, baseRegistry, { block: 11, usdc: undefined, vaults: [] }, first, true).cuts).toEqual(first)
+  })
+
   test('a Stop starts a new epoch: the older cuts are dropped and do not touch the new books', () => {
     const before = clampSavings([harvest(1, 5n * USDC)], baseRegistry, { block: 10, usdc: 0n, vaults: [] })
     const ops = [harvest(1, 5n * USDC), stop(11), harvest(12, 3n * USDC)]

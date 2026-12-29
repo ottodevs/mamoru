@@ -18,6 +18,7 @@ import type { OneAuthState } from './one-auth.ts'
 import type { RemoteGuardianSignature } from './remote-guardian.ts'
 import type { ReleaseState } from './release.ts'
 import type { Counters, HoldBook, HoldOut } from './hold-book.ts'
+import type { HarvestedCut } from './harvested.ts'
 import type { SavingsCuts, SavingsOut } from './savings.ts'
 import type { Stranded } from './stranded.ts'
 import type { AnnounceRecord } from './readiness.ts'
@@ -201,10 +202,11 @@ export type AccountState = {
   /** otto/mamoru#618 (spec 020 HB-19): since when what is left to buy or to sell of the held token waits, under which choice, and why now. */
   holdWait?: { row: number; since: string; code: string; told?: true }
   /**
-   * otto/mamoru#107 (spec 012 HRV-R1): per token, how much of the harvested-unsold derived from the ops a balance below
-   * it has already taken off (`cut`), for the accumulation that started at `since`. Stored, so a dip (the owner moving
-   * tokens out outside Mamoru) lowers the counter for good and principal sent back later is never sold (harvested.ts).
+   * otto/mamoru#107 (spec 012 HRV-R1): what the Safe held of a token, at a block, where the harvested-unsold derived from the
+   * ops was more. Stored, so a dip (the owner moving tokens out outside Mamoru) lowers the counter for good and principal
+   * sent back later is never sold (harvested.ts). `harvestedCut`: as it was kept before otto/mamoru#626, read once.
    */
+  harvestedCuts?: HarvestedCut[]
   harvestedCut?: Record<string, { since: number; cut: string }>
   /** otto/mamoru#413: what reads with a balance below the savings books took off, per epoch (savings.ts clampSavings). */
   savingsCuts?: SavingsCuts

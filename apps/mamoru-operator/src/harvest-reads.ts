@@ -4,20 +4,22 @@
 // figure come from the stored ones alone.
 //
 // What cannot be read is unknown, never nothing: the review places nothing (Observation.harvestUnread) for as long as it
-// takes. Each op it waits for says why, once, and one it has waited an hour for is an alert.
+// takes. Each op it waits for says why, once, and one it has waited an hour for is an alert. So does an account whose books
+// cannot be made at all: its reviews then sell and deposit nothing of its harvests either.
 import { sessionNonceKey } from '@mamoru/account/sessions'
 import { address, entryPointV07Abi, type Registry } from '@mamoru/registry'
 import { thrownSummary } from '@mamoru/scenarios/driver/engine.ts'
 import { TransactionReceiptNotFoundError, type Address, type Hex, type PublicClient } from 'viem'
 import { withTimeout } from './bridge-monad.ts'
-import { bookOps, bringsHarvest, harvestKey, unreadHarvests } from './harvested.ts'
+import { bookOps, bringsHarvest, harvestedOf, harvestKey, unreadHarvests } from './harvested.ts'
 import { logErr } from './metrics.ts'
+import { savingsOf } from './savings.ts'
 import type { AccountState, StoredOp } from './state.ts'
 import { FACTS_PER_TICK, factsOfReceipt, receiptRefusal, type OpFacts } from './yield-receipts.ts'
 
 /** All the reads of one review end here: what has not answered is unread, and an exit does not wait for it. */
 export const HARVEST_READ_MS = 5_000
-/** A receipt that is not found is asked for again after this, then after twice that, up to HARVEST_SETTLED_MS. */
+/** A receipt that is not found, or whose read fails, is asked for again after this, then after twice that, up to HARVEST_SETTLED_MS. */
 export const HARVEST_RETRY_MS = 5_000
 /** What a block younger than this says is read again at each review: another block can still take its place. */
 export const HARVEST_SETTLED_MS = 600_000
@@ -31,15 +33,19 @@ const REFUSED = {
 } as const
 
 type Kept = {
-  /** By op (harvestKey): what was read of it, why it was refused and when to ask again, the pass that last tried, and its read under way. */
+  /** By op (harvestKey): what was read of it, why it was not and when to ask again, the pass that last tried, and whether a read is under way. */
   early: Map<string, { facts: OpFacts; settled: boolean }>
   refused: Map<string, { why: string; until: number; wait: number }>
   tried: Map<string, number>
-  reading: Map<string, Promise<void>>
+  reading: Set<string>
+  /** By nonce lane: a read of its count is under way. */
+  counting: Set<bigint>
   /** By row: the reason last logged. */
   said: Map<string, string>
   /** Rows with no outcome yet that may have landed, and why that is not known. */
   out: Map<string, string>
+  /** The last review could not make the books: since when (ms) none has, the reason last logged, and whether its alert went. */
+  failing?: { since: number; said?: string; told?: true }
 }
 type ReadChain = Pick<PublicClient, 'getBlock' | 'getTransactionReceipt' | 'readContract'>
 
@@ -56,9 +62,9 @@ export class HarvestReads {
     return bookOps(landed(acc.ops, kept?.out), atBlock, (o) => kept?.early.get(harvestKey(o))?.facts)
   }
 
-  /** The same with the facts the ledger stored alone. */
-  ledger(acc: AccountState, atBlock: number): StoredOp[] {
-    return bookOps(landed(acc.ops, this.kept.get(acc.accountKey)?.out), atBlock)
+  /** The last `read` could not make the books: nothing is known of them, and no cut comes from this review. */
+  failed(acc: AccountState): boolean {
+    return this.kept.get(acc.accountKey)?.failing !== undefined
   }
 
   /** An account that is not reviewed any more. */
@@ -68,30 +74,52 @@ export class HarvestReads {
 
   /**
    * Reads the receipts of the harvests up to `atBlock` that the ledger has not stored, FACTS_PER_TICK a review at most, the
-   * one tried longest ago first. True while what any of them brought is not known.
+   * one tried longest ago first. True while what any of them brought is not known. Never throws: an exit is in the same review.
    */
   async read(acc: AccountState, atBlock: number): Promise<boolean> {
-    const end = Date.now() + this.limitMs
-    const kept: Kept = this.kept.get(acc.accountKey) ?? { early: new Map(), refused: new Map(), tried: new Map(), reading: new Map(), said: new Map(), out: new Map() }
+    const kept: Kept = this.kept.get(acc.accountKey) ?? { early: new Map(), refused: new Map(), tried: new Map(), reading: new Set(), counting: new Set(), said: new Map(), out: new Map() }
     this.kept.set(acc.accountKey, kept)
-    kept.out = await this.outcomeless(acc, atBlock, end)
+    try {
+      const unread = await this.receipts(acc, kept, atBlock)
+      // Both books are made once here, so what this review asks of them next does not throw.
+      const rows = this.books(acc, atBlock)
+      harvestedOf(rows, this.registry, atBlock, acc.harvestedCuts)
+      savingsOf(rows, this.registry, { atBlock, cuts: acc.savingsCuts })
+      delete kept.failing
+      return unread
+    } catch (e) {
+      const why = thrownSummary(e)
+      const f = (kept.failing ??= { since: Date.now() })
+      if (f.said !== kindOf(why)) logErr(`[engine ${acc.accountKey}] the books of its harvests cannot be made, nothing is placed and nothing of them is sold until they can:`, why)
+      f.said = kindOf(why)
+      if (!f.told && Date.now() - f.since >= HARVEST_ALERT_MS) {
+        f.told = true
+        logErr(`[alert] ${acc.accountKey.slice(0, 8)} places nothing: the books of its harvests cannot be made after ${HARVEST_ALERT_MS / 60_000} min:`, why)
+      }
+      return true
+    }
+  }
+
+  private async receipts(acc: AccountState, kept: Kept, atBlock: number): Promise<boolean> {
+    const end = Date.now() + this.limitMs
+    kept.out = await this.outcomeless(acc, kept, atBlock, end)
     const due = new Map(unreadHarvests(bookOps(landed(acc.ops, kept.out), atBlock), atBlock).map((o) => [harvestKey(o), o]))
     for (const m of [kept.early, kept.refused, kept.tried]) for (const k of m.keys()) if (!due.has(k)) m.delete(k)
 
     this.pass++
-    const why = new Map<string, string>()
     const times = new Map<bigint, Promise<bigint>>()
+    // One request of an op at a time: what an older one brings late never takes the place of a newer one's. Only the review that
+    // starts it waits for it, so one that never ends holds one review's memory and not that of each review after it.
     const turn = [...due]
-      .filter(([k, o]) => o.txHash && o.userOpHash && !kept.early.get(k)?.settled && !(Date.now() < (kept.refused.get(k)?.until ?? 0)))
+      .filter(([k, o]) => o.txHash && o.userOpHash && !kept.reading.has(k) && !kept.early.get(k)?.settled && !(Date.now() < (kept.refused.get(k)?.until ?? 0)))
       .sort(([a], [b]) => (kept.tried.get(a) ?? 0) - (kept.tried.get(b) ?? 0))
       .slice(0, FACTS_PER_TICK)
     const reads = turn.map(([key, o]) => {
       kept.tried.set(key, this.pass)
-      why.set(key, `no answer in the ${this.limitMs} ms of a review`)
-      // One request of an op at a time: what an older one brings late never takes the place of a newer one's.
-      const reading = kept.reading.get(key) ?? this.receipt(acc.ctx.address as Address, key, o, kept, times).finally(() => kept.reading.delete(key))
-      kept.reading.set(key, reading)
-      return reading.then(() => void why.delete(key), (e: unknown) => void why.set(key, `its receipt was not read: ${thrownSummary(e)}`))
+      kept.reading.add(key)
+      return this.receipt(acc.ctx.address as Address, key, o, kept, times)
+        .catch((e: unknown) => again(kept, key, `its receipt was not read: ${thrownSummary(e)}`))
+        .finally(() => kept.reading.delete(key))
     })
     // One that answers late is there for the next review.
     if (reads.length) await withTimeout(Promise.all(reads), Math.max(0, end - Date.now())).catch(() => {})
@@ -99,7 +127,7 @@ export class HarvestReads {
     const waits = new Map<string, string>()
     for (const o of unreadHarvests(this.books(acc, atBlock), atBlock)) {
       const key = harvestKey(o)
-      if (o.txHash && o.userOpHash) waits.set(o.opId, why.get(key) ?? (kept.early.has(key) ? REFUSED.later : kept.refused.get(key)?.why) ?? `${FACTS_PER_TICK} others are read first`)
+      if (o.txHash && o.userOpHash) waits.set(o.opId, kept.reading.has(key) ? `no answer in the ${this.limitMs} ms of a review` : (kept.early.has(key) ? REFUSED.later : kept.refused.get(key)?.why) ?? `${FACTS_PER_TICK} others are read first`)
       else waits.set(o.opId, kept.out.get(o.opId) ?? (o.txHash ? 'its row has no userOp' : 'its row has no transaction'))
     }
     this.tell(acc, kept, waits)
@@ -114,8 +142,7 @@ export class HarvestReads {
     })
     const no = r ? receiptRefusal(o, r, safe, r.blockNumber, this.registry) : 'not found'
     if (!r || no === 'not found' || no === 'other transaction') {
-      const wait = Math.min((kept.refused.get(key)?.wait || HARVEST_RETRY_MS / 2) * 2, HARVEST_SETTLED_MS)
-      kept.refused.set(key, { why: REFUSED[no || 'not found'], until: Date.now() + wait, wait })
+      again(kept, key, REFUSED[no || 'not found'])
       kept.early.delete(key)
       return
     }
@@ -136,9 +163,9 @@ export class HarvestReads {
   /**
    * The harvests signed by an engine that stopped before it knew their outcome, by row: the row says so once their block is
    * safe, with the fees on the Safe since long before. One whose nonce is unspent at `atBlock` is not in these balances, nor
-   * one whose nonce another op with a block has.
+   * one whose nonce another op is known to have landed on. A row that says something that is no number is unknown, by itself.
    */
-  private async outcomeless(acc: AccountState, atBlock: number, end: number): Promise<Map<string, string>> {
+  private async outcomeless(acc: AccountState, kept: Kept, atBlock: number, end: number): Promise<Map<string, string>> {
     const out = new Map<string, string>()
     const carried = acc.carried ?? []
     const rows: StoredOp[] = []
@@ -149,19 +176,35 @@ export class HarvestReads {
     }
     if (!rows.length) return out
     const engineLane = sessionNonceKey(this.lane, address('SmartSession', this.registry))
-    const full = (o: StoredOp) => [o.nonce, ...(o.nonces ?? [])].flatMap((seq) => (seq === undefined ? [] : [((o.nonceKey === undefined ? engineLane : BigInt(o.nonceKey)) << 64n) | BigInt(seq)]))
-    const taken = new Set(acc.ops.filter((o) => o.opId.startsWith('eng-') && o.block !== undefined).flatMap(full))
+    const full = (o: StoredOp, seqs: readonly (string | undefined)[]) => seqs.flatMap((seq) => (seq === undefined ? [] : [((o.nonceKey === undefined ? engineLane : BigInt(o.nonceKey)) << 64n) | BigInt(seq)]))
+    // The nonce of a row with a block is the one of its event there (the engine and settleStranded check it). Its `nonces` are of
+    // other ops it stands for, whose blocks it does not say: they prove nothing of this one.
+    const taken = new Set<bigint>()
+    for (const o of acc.ops) {
+      if (!o.opId.startsWith('eng-') || o.block === undefined) continue
+      try {
+        for (const n of full(o, [o.nonce])) taken.add(n)
+      } catch {
+        // It takes no nonce from any other.
+      }
+    }
     const counts = new Map<bigint, Promise<bigint>>()
+    const count = async (lane: bigint) => {
+      if (kept.counting.has(lane)) throw new Error('an earlier read of its nonce has not ended')
+      kept.counting.add(lane)
+      const n = this.client.readContract({ address: address('EntryPointV07', this.registry), abi: entryPointV07Abi, functionName: 'getNonce', args: [acc.ctx.address as Address, lane], blockNumber: BigInt(atBlock) }) as Promise<bigint>
+      return withTimeout(n.finally(() => kept.counting.delete(lane)), Math.max(0, end - Date.now()))
+    }
     const countOf = (lane: bigint) => {
-      const n = counts.get(lane) ?? withTimeout(this.client.readContract({ address: address('EntryPointV07', this.registry), abi: entryPointV07Abi, functionName: 'getNonce', args: [acc.ctx.address as Address, lane], blockNumber: BigInt(atBlock) }) as Promise<bigint>, Math.max(0, end - Date.now()))
+      const n = counts.get(lane) ?? count(lane)
       counts.set(lane, n)
       return n
     }
     await Promise.all(rows.map(async (o) => {
-      // Every copy that was signed: any of them can be the one that landed.
-      const signed = [...full(o), ...carried.flatMap((c) => (c.storedId !== o.opId || c.nonce === undefined ? [] : [c.nonce]))]
-      if (!signed.length) return void out.set(o.opId, 'its row has no outcome and no nonce')
       try {
+        // Every copy that was signed: any of them can be the one that landed.
+        const signed = [...full(o, [o.nonce, ...(o.nonces ?? [])]), ...carried.flatMap((c) => (c.storedId !== o.opId || c.nonce === undefined ? [] : [c.nonce]))]
+        if (!signed.length) return void out.set(o.opId, 'its row has no outcome and no nonce')
         const spent = await Promise.all(signed.filter((n) => !taken.has(n)).map(async (n) => (await countOf(n >> 64n)) > n))
         if (spent.includes(true)) out.set(o.opId, 'its nonce is spent and its row does not say yet by what')
       } catch (e) {
@@ -171,10 +214,10 @@ export class HarvestReads {
     return out
   }
 
-  /** Says why of each op waited for, once per reason. When the wait began stays on the row, so a restart does not put its alert off. */
+  /** Says why of each op waited for, once per reason (the names go in the tag: logErr hides long ones). When the wait began stays on the row, so a restart does not put its alert off. */
   private tell(acc: AccountState, kept: Kept, waits: ReadonlyMap<string, string>): void {
     let changed = false
-    const old: string[] = []
+    const old: { opId: string; why: string }[] = []
     for (const id of kept.said.keys()) if (!waits.has(id)) kept.said.delete(id)
     for (const row of acc.ops) {
       const why = waits.get(row.opId)
@@ -185,8 +228,8 @@ export class HarvestReads {
         }
         continue
       }
-      const kind = why.replace(/0x[0-9a-f]+|\d+/gi, '#')
-      if (kept.said.get(row.opId) !== kind) logErr(`[engine ${acc.accountKey}]`, `${row.opId}: what this harvest brought is not known, nothing is placed until it is: ${why}`)
+      const kind = kindOf(why)
+      if (kept.said.get(row.opId) !== kind) logErr(`[engine ${acc.accountKey}] ${row.opId}: what this harvest brought is not known, nothing is placed until it is:`, why)
       kept.said.set(row.opId, kind)
       if (!row.harvestUnread) {
         row.harvestUnread = { since: Date.now() }
@@ -195,13 +238,22 @@ export class HarvestReads {
       if (!row.harvestUnread.told && Date.now() - row.harvestUnread.since >= HARVEST_ALERT_MS) {
         row.harvestUnread.told = true
         changed = true
-        old.push(`${row.opId} (${why})`)
+        old.push({ opId: row.opId, why })
       }
     }
-    if (old.length) logErr('[alert]', `${acc.accountKey.slice(0, 8)} places nothing: what ${old.length === 1 ? 'a harvest' : `${old.length} harvests`} brought is not known after ${HARVEST_ALERT_MS / 60_000} min: ${old.join('; ')}`)
+    if (old.length) logErr(`[alert] ${acc.accountKey.slice(0, 8)} places nothing: what ${old.map((x) => x.opId).join(', ')} brought is not known after ${HARVEST_ALERT_MS / 60_000} min:`, old.map((x) => x.why).join('; '))
     if (changed) this.save()
   }
 }
+
+/** Asks for this op's receipt again later: after HARVEST_RETRY_MS, then after twice as long each time. What was read before stays. */
+function again(kept: Kept, key: string, why: string): void {
+  const wait = Math.min((kept.refused.get(key)?.wait || HARVEST_RETRY_MS / 2) * 2, HARVEST_SETTLED_MS)
+  kept.refused.set(key, { why, until: Date.now() + wait, wait })
+}
+
+/** A reason without its numbers, so the same one is logged once. */
+const kindOf = (why: string): string => why.replace(/0x[0-9a-f]+|\d+/gi, '#')
 
 /** The ops with those of `out` as confirmed ones: the books then take a sale of a harvest off, and add nothing for it. */
 function landed(ops: readonly StoredOp[], out: ReadonlyMap<string, string> | undefined): readonly StoredOp[] {

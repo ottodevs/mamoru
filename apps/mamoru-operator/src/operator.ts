@@ -78,7 +78,7 @@ import { POLICY_BUDGET_ABI, readChainUsage, readPolicyBudgets, type ChainUsage }
 import { scoped } from './rpc-scope.ts'
 import { bridgeLeftOf } from './bridge-left.ts'
 import { SpendHold, SPEND_HOLD_PROBE_MS, isSpend, spendDenialOf } from './window-hold.ts'
-import { bookOps, clampHarvested, harvestedOf } from './harvested.ts'
+import { bookOps, clampHarvested, unreadHarvests } from './harvested.ts'
 import { HarvestReads } from './harvest-reads.ts'
 import { clearDoubt, closeBook, countDeposits, cutDue, doubtBook, dueOf, freshDeposits, holdWaits, inTheWay, lastHoldOp, movedSince, readableBook, safeAtOf, splitWithdrawal, takenNonces, unknownOp, unreadOwner, UNREAD_MS, unsettledOps, type Counters, type HoldBook, type HoldOut, type HoldSeen, type SafeAt } from './hold-book.ts'
 import { clampSavings, clipBooks, SAVINGS_ASSET, savingsObs, savingsOf, savingsOutOf, savingsView, type SavingsOut, type VaultRead } from './savings.ts'
@@ -4363,42 +4363,32 @@ export class Operator {
     return policy.savingsAsset === SAVINGS_ASSET && policy.buckets.some((b) => (b.vaults?.length ?? 0) > 0)
   }
 
-  /** otto/mamoru#107: the harvested volatile for a review (Observation.harvested), storing any cut a dip takes. Null: unknown, nothing is sold. */
+  /** otto/mamoru#107: the harvested volatile for a review (Observation.harvested), storing any cut a dip takes. Null: not known at all, and no harvest is sold. */
   private harvestedForReview(acc: AccountState, balances: Observation['balances'], block: bigint): Observation['harvested'] | null {
+    if (this.harvestReads.failed(acc)) return null
     const at = Number(block)
-    const of = (ops: StoredOp[]) => harvestedOf(ops, this.cfg.registry, at)
-    // otto/mamoru#626: what a dip takes off for good is measured on the ledger's harvests alone, read or unread the others: a
-    // receipt that only this process has can still change.
-    const { cut } = clampHarvested(of(this.harvestReads.ledger(acc, at)), balances, acc.harvestedCut)
-    if (JSON.stringify(cut) !== JSON.stringify(acc.harvestedCut ?? {})) {
-      acc.harvestedCut = cut
+    // A cut from before otto/mamoru#626 has no block: nothing harvested up to now is sold after it.
+    const before = Object.keys(acc.harvestedCut ?? {}).map((token) => ({ token, block: at, held: '0' }))
+    const { harvested, cuts } = clampHarvested(this.harvestReads.books(acc, at), this.cfg.registry, { block: at, balances }, [...(acc.harvestedCuts ?? []), ...before])
+    if (before.length || JSON.stringify(cuts) !== JSON.stringify(acc.harvestedCuts ?? [])) {
+      acc.harvestedCuts = cuts
+      delete acc.harvestedCut
       this.store.save()
     }
-    return clampHarvested(of(this.harvestReads.books(acc, at)), balances, cut).harvested
-  }
-
-  /** otto/mamoru#626: whether what a harvest brought is not known. A reader that fails says so too, and never ends the review: an exit is in it. */
-  private async harvestUnreadFor(acc: AccountState, block: bigint): Promise<boolean> {
-    try {
-      return await this.harvestReads.read(acc, Number(block))
-    } catch (e) {
-      logErr(`[engine ${acc.accountKey}]`, `what its harvests brought was not read, nothing is placed in this review: ${thrownSummary(e)}`)
-      return true
-    }
+    return harvested
   }
 
   /** otto/mamoru#413: the savings books for a review (Observation.savings), storing any cut a balance below them takes. */
   private savingsForReview(acc: AccountState, balances: Observation['balances'], vaults: Observation['vaults'], block: bigint): Observation['savings'] | undefined {
-    if (!this.savingsBooked(acc)) return undefined
+    if (!this.savingsBooked(acc) || this.harvestReads.failed(acc)) return undefined
     const read = { block: Number(block), usdc: balances[SAVINGS_ASSET], vaults: (vaults ?? []).map((v) => ({ name: v.name, shares: v.shares, assets: v.assets })) }
-    // otto/mamoru#626: as in harvestedForReview, a cut comes from what the ledger has, never from what only a review read.
-    const { cuts } = clampSavings(this.harvestReads.ledger(acc, read.block), this.cfg.registry, read, acc.savingsCuts)
+    const rows = this.harvestReads.books(acc, read.block)
+    const { books, cuts } = clampSavings(rows, this.cfg.registry, read, acc.savingsCuts, unreadHarvests(rows, read.block).length > 0)
     if (JSON.stringify(cuts) !== JSON.stringify(acc.savingsCuts ?? { epoch: cuts.epoch, cuts: [] })) {
       acc.savingsCuts = cuts
       this.store.save()
     }
-    const books = savingsOf(this.harvestReads.books(acc, read.block), this.cfg.registry, { atBlock: read.block, rates: read.vaults, cuts })
-    return savingsObs(clipBooks(books, read.usdc, read.vaults))
+    return savingsObs(books)
   }
 
   /** otto/mamoru#618: the id of the newest choice of this account's owner, 0 without one. */
@@ -12393,10 +12383,10 @@ export class Operator {
         // otto/mamoru#210: v7's USDC/USDT is wound down only for an account in the `stables_lp_exit` scope (opt-in).
         exitOptIn: () => this.inScope(acc, 'stables_lp_exit'),
         // otto/mamoru#107 (spec 012 HT5): harvested volatile not sold yet, from the stored ops at every review.
-        // The clamp to the balance is stored (acc.harvestedCut), so a dip lowers it for good (coordinator, #318).
+        // The clamp to the balance is stored (acc.harvestedCuts), so a dip lowers it for good (coordinator, #318).
         harvested: (balances, block) => this.harvestedForReview(acc, balances, block),
         // otto/mamoru#626: before the two books below it, which are made of what it reads.
-        harvestUnread: (block) => this.harvestUnreadFor(acc, block),
+        harvestUnread: (block) => this.harvestReads.read(acc, Number(block)),
         // otto/mamoru#413 (spec 012 savings-layer.md): the savings books from the stored ops at every review, within what
         // the Safe holds; a balance below them is stored as a cut (acc.savingsCuts), so it is never re-tagged later.
         savings: (balances, vaults, block) => this.savingsForReview(acc, balances, vaults, block),

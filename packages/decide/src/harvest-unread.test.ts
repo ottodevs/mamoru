@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { conservadorLiveV2, conservadorLiveV5, conservadorLiveV6, conservadorLiveV7, conservadorLiveV8, conservadorLiveV9, DEFAULT_ENGINE_SETTINGS, grantKey, v7EnginePolicy, withEngineSettings, withStrategy, type PolicyVersion } from '@mamoru/policy'
+import { conservadorLiveV2, conservadorLiveV5, conservadorLiveV6, conservadorLiveV7, conservadorLiveV8, conservadorLiveV9, DEFAULT_ENGINE_SETTINGS, grantKey, hasIncrease, v7EnginePolicy, withEngineSettings, withStrategy, type PolicyVersion } from '@mamoru/policy'
 import { address, baseRegistry, entry } from '@mamoru/registry'
 import { sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
 import { holdSeen, outsideHold } from './hold/index.ts'
@@ -181,36 +181,70 @@ describe('a cut bucket with less in its position than its cut weight, and more o
   })
 })
 
-test('where nothing goes, no cut bucket has more of its token than its cut weight takes; what goes and would not have is such a sale', () => {
+test('a cut bucket keeps of its idle token what the gap to its cut weight takes, by the share its range holds of it, and sells the rest', () => {
   const sessions = [conservadorLiveV2, conservadorLiveV5, conservadorLiveV6, conservadorLiveV7, conservadorLiveV8, conservadorLiveV9].flatMap((p) => p.session.grants).map((g, i) => ({ grant: grantKey(g), permissionId: `0x${(i + 1).toString(16).padStart(2, '0').repeat(32)}` as const, validUntil: 1_000_000, active: true }))
   const settings = (bps: number) => ({ ...DEFAULT_ENGINE_SETTINGS, exposure: { volatileBps: bps } })
   const policies = [
     ...[conservadorLiveV2, conservadorLiveV5, conservadorLiveV6].map((p) => withEngineSettings(p, settings(3_000))),
     at(conservadorLiveV7, 6_000), ...[0, 3_000, 6_000, 9_000].map((bps) => at(conservadorLiveV8, bps)), VAULT, V9,
   ]
-  const places = [[], [position(WETH, 1n, 50n)], [position(BTC, 2n, 50n)], [position(WETH, 1n, 100n), position(BTC, 2n, 200n)]]
-  const n = { cases: 0, held: 0, sold: 0 }
+  // The last ones take the entry themselves, and their ranges hold more of one side than of the other.
+  const admitted = { admitted: true }
+  const places = [[], [position(WETH, 1n, 50n)], [position(BTC, 2n, 50n)], [position(WETH, 1n, 100n), position(BTC, 2n, 200n)], [position(WETH, 1n, 50n, 400, admitted), position(BTC, 2n, 50n, 400, admitted)], [position(WETH, 1n, 50n, -400, admitted), position(BTC, 2n, 50n, -400, admitted)]]
+  /** The volatile share of a range, from the price and its two ends alone: L is the same on both sides. */
+  const shareOf = (p: PoolObs, r: { tickLower: number; tickUpper: number }) => {
+    const [low, now, high] = [r.tickLower, p.tick, r.tickUpper].map((t) => 1.0001 ** (t / 2)) as [number, number, number]
+    const [side0, side1] = [now - (now * now) / high, now - low]
+    return (p === WETH ? side0 : side1) / (side0 + side1)
+  }
+  /** What the entry goes to: the position that takes it, else a new range of the policy's width around the price. */
+  const rangeOf = (p: PoolObs, policy: PolicyVersion, positions: PositionObs[]) => {
+    const takes = hasIncrease(policy, p.name) ? positions.find((x) => x.pool === p.name && x.admitted) : undefined
+    const [s, width] = [p.tickSpacing, policy.range.widthTicksByPool?.[p.name] ?? policy.range.widthTicks]
+    const [base, half] = [Math.floor(p.tick / s) * s, Math.floor(width / 2 / s) * s]
+    return takes ?? { tickLower: base - half, tickUpper: base + half + s }
+  }
+  const dollars = (x: bigint) => Number(x) / Number(USDC)
+  const n = { cases: 0, held: 0, sold: 0, reduced: 0, all: 0, lopsided: 0 }
   for (const p of policies) for (const usdc of [0n, 75n, 400n]) for (const w of [0n, 40n, 300n]) for (const b of [0n, 40n, 300n]) for (const positions of places) for (const v of [0n, 500n]) {
     const o = obs({ sessions, balances: bal(usdc, weth(w), btc(b)), positions, vaults: vaults(v), ...(p === V9 ? hold(0n) : {}) })
     const [read, d] = [decide(o, p).proposal, decide({ ...o, ...unread }, p).proposal]
     const seen = outsideHold(holdSeen(o, p), p)
     const policy = weightedPolicy(seen, p) ?? p
     const cut = policy.buckets.filter((x) => x.preference === 0 || x.preference < p.buckets.find((y) => y.id === x.id)!.preference).map((x) => x.id as string)
-    const idle = bucketValues(seen, policy, new Set(policy.buckets.flatMap((x) => x.pools))).buckets
+    const values = bucketValues(seen, policy, new Set(policy.buckets.flatMap((x) => x.pools)))
+    const idle = values.buckets
       .flatMap((x) => (!cut.includes(x.bucket) || (x.pool !== WETH.name && x.pool !== BTC.name) ? [] : [{ ...x, token: x.pool === WETH.name ? 'WETH' as const : 'cbBTC' as const, at: x.pool === WETH.name ? WETH : BTC }]))
-      .map((x) => ({ ...x, left: inSavings(x.at, x.token, seen.balances[x.token] ?? 0n, 'USDC') - (x.target > x.value ? x.target - x.value : 0n) }))
+      .map((x) => {
+        const [has, gap, share] = [dollars(inSavings(x.at, x.token, seen.balances[x.token] ?? 0n, 'USDC')), Math.max(0, dollars(x.target) - dollars(x.value)), shareOf(x.at, rangeOf(x.at, policy, positions))]
+        // An entry takes the gap, or as much of it as there is with the USDC to pair it.
+        return { ...x, has, gap, share, over: has - Math.min(gap, has + dollars(seen.balances.USDC!)) * share }
+      })
+    const what = (x: (typeof idle)[number]) => [p.policyId, usdc, w, b, places.indexOf(positions), v, x.bucket, x.has, x.gap, x.share]
     n.cases++
-    // One USDC is far under the smallest sale worth its gas.
-    if (!d) for (const x of idle) expect([p.policyId, x.bucket, x.left > USDC]).toEqual([p.policyId, x.bucket, false])
+    // One USDC is far under the smallest sale worth its gas, and over what the rounding of a share can be.
+    if (!d) for (const x of idle) expect([...what(x), x.over > 1]).toEqual([...what(x), false])
     if (!d && read) n.held++
     if (JSON.stringify(read, big) === JSON.stringify(d, big) || !d) continue
+    if (d.kind === 'reduce') {
+      // The redeem of the vault waits, and what else is over its weight goes down now.
+      const over = values.buckets.find((x) => x.pool === d.pool)!
+      expect([read?.kind, over.value * 100n > over.target * 100n + 5n * values.total]).toEqual(['vault_redeem', true])
+      n.reduced++
+      continue
+    }
     n.sold++
     expect(d).toMatchObject({ kind: 'enter_swap', tokenOut: 'USDC' })
     const of = idle.find((x) => x.pool === d.pool)!
-    expect((d as { amountIn: bigint }).amountIn).toBeLessThanOrEqual(seen.balances[of.token]!)
+    const sale = dollars(inSavings(of.at, of.token, (d as { amountIn: bigint }).amountIn, 'USDC'))
+    // All of it only where the bucket is within the usual 5 points of its cut weight without it.
+    const all = sale > of.has - 1e-6 && of.gap <= 0.05 * dollars(values.total)
+    expect([...what(of), sale, of.over, all || Math.abs(sale - of.over) < 1]).toEqual([...what(of), sale, of.over, true])
+    if (all) n.all++
+    else if (Math.abs(of.share - 0.5) > 0.2) n.lopsided++
   }
-  expect(n.held).toBeGreaterThan(50)
-  expect(n.sold).toBeGreaterThan(50)
+  for (const k of ['held', 'sold', 'lopsided'] as const) expect(n[k]).toBeGreaterThan(100)
+  for (const k of ['all', 'reduced'] as const) expect(n[k]).toBeGreaterThan(5)
 }, 60_000)
 
 describe('what still goes takes nothing of what the Safe has loose', () => {
@@ -231,6 +265,52 @@ describe('what still goes takes nothing of what the Safe has loose', () => {
     }
     expect(decide({ ...obs({ balances: bal(300n) }), ...unread }, V8).proposal).toBeNull()
   })
+})
+
+describe('what leaves, or lowers the risk after a loss, is the same step as with every harvest read', () => {
+  const gone = { ...V8, chainExit: true } as PolicyVersion
+  const staged: PolicyVersion = { ...V8, stagedExit: { step1Bps: 800, step2Bps: 1_500, step3Bps: 2_500, reentry: 'ema', ladderGapBps: 500 } }
+  const depeg: PolicyVersion = { ...conservadorLiveV2, depegGuard: { thresholdBps: 50, holdSeconds: 1_800, action: 'exit', releaseBps: 20, releaseSeconds: 72 * HOUR, exitImpactBps: 20 } }
+  const stage = (risk: number) => ({ guard: { pools: {}, stages: { risk } } })
+  const loose = { balances: bal(0n, weth(100n)), positions: [], vaults: vaults(900n) }
+  // A stables range around 1.0 with the price 90 ticks away.
+  const off: Partial<Observation> = {
+    sessions: conservadorLiveV2.session.grants.map((g, i) => ({ grant: grantKey(g), permissionId: `0x${(i + 1).toString(16).padStart(2, '0').repeat(32)}` as const, validUntil: 1_000_000, active: true })),
+    pools: [pool('pool:USDC/USDT/100', 90), BTC, WETH],
+    positions: [{ ...position(BTC, 3n, 100n), pool: 'pool:USDC/USDT/100', tickLower: -20, tickUpper: 20 }],
+    guard: { pools: {}, peg: { tripped: true, deviationBps: 90 } },
+  }
+  const cases: Record<string, [Observation, PolicyVersion, object | null, string?]> = {
+    'the owner stops it': [obs({ balances: bal(300n), intents: { paused: true, exitRequested: false } }), V8, null, 'DECIDE_PAUSED'],
+    'a chain that is left: its position': [obs(), gone, { kind: 'reduce', tokenId: 1n, burn: true }],
+    'a chain that is left: its token': [obs(loose), gone, { kind: 'enter_swap', tokenIn: 'WETH', tokenOut: 'USDC' }],
+    'a staged exit after a fall: its position': [obs(stage(1)), staged, { kind: 'reduce', tokenId: 1n }],
+    'a staged exit after a fall: its token': [obs({ ...stage(3), ...loose, positions: [position(BTC, 2n, 250n)], vaults: vaults(650n) }), staged, { kind: 'enter_swap', tokenIn: 'WETH', tokenOut: 'USDC' }],
+    'the exit of a coin off its peg': [obs(off), depeg, { kind: 'reduce', tokenId: 3n }],
+    'more in a position than its weight': [obs({ positions: [position(WETH, 1n, 900n), position(BTC, 2n, 250n)] }), V8, { kind: 'reduce', tokenId: 1n }],
+  }
+  for (const [name, [o, p, step, reason]] of Object.entries(cases)) test(name, () => {
+    const [read, d] = [decide(o, p), decide({ ...o, ...unread }, p)]
+    if (step) expect(d.proposal).toMatchObject(step)
+    else expect([d.proposal, d.reason]).toEqual([null, reason as never])
+    expect([d.proposal, d.reason]).toEqual([read.proposal, read.reason])
+  })
+})
+
+test('with no savings book beside it, the savings in the vault are not taken for money of its bucket', () => {
+  // 400 of the 900 in the vault are savings; without the book the bucket looks 400 over its weight.
+  const o = obs({ vaults: vaults(900n) })
+  const savings = { savings: { pending: 0n, shares: { 'vault:gtUSDCp': 400n * USDC * 10n ** 12n } } }
+  expect(decide({ ...o, ...savings }, V8).proposal).toBeNull()
+  expect(decide(o, V8).proposal).toMatchObject({ kind: 'vault_redeem' })
+  expect(decide({ ...o, ...unread }, V8).proposal).toBeNull()
+  // The vault comes first, and never holds back what is over its weight beside it.
+  const over = { ...o, vaults: vaults(1_500n), positions: [position(WETH, 1n, 900n)] }
+  expect(decide(over, V8).proposal).toMatchObject({ kind: 'vault_redeem' })
+  expect(decide({ ...over, ...unread }, V8).proposal).toMatchObject({ kind: 'reduce', tokenId: 1n })
+  // A vault its policy leaves is left.
+  const left = { ...V8, buckets: V8.buckets.map((b) => ({ ...b, preference: b.id === 'stables' ? 0 : 5_000 })) }
+  expect(decide({ ...o, ...unread }, left).proposal).toMatchObject({ kind: 'vault_redeem' })
 })
 
 test('the decision says so whatever it does; what is known of the harvests is still sold', () => {
