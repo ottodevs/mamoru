@@ -88,21 +88,22 @@ export function passkeyApprove(p: GuardianToSign, credentialId: string | undefin
   return signOwnerTx({ safe: p.safe, chainId: p.chainId, safeTxHash: p.safeTxHash, credentialIds: p.credentialIds, summary: [], expiresAt: p.expiresAt, prepareId: p.prepareId }, askedFor(p, credentialId))
 }
 
-async function call<T>(method: 'GET' | 'POST', accountKey: string, path: string, body?: unknown): Promise<T> {
+async function call<T>(method: 'GET' | 'POST', accountKey: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const url = `/api/accounts/${encodeURIComponent(accountKey)}/guardian${path}`
   const res = await fetch(url, {
     method,
     credentials: 'same-origin',
     headers: { accept: 'application/json', ...(body !== undefined ? { 'content-type': 'application/json' } : {}), ...passkeyHint(url) },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    ...(signal ? { signal } : {}),
   })
   const json = (await res.json().catch(() => null)) as (T & { message?: string; error?: string; code?: string }) | null
-  if (!res.ok || !json) throw Object.assign(new Error(json?.message ?? json?.error ?? `HTTP ${res.status}`), json?.code ? { code: json.code } : {})
+  if (!res.ok || !json) throw Object.assign(new Error(json?.message ?? json?.error ?? `HTTP ${res.status}`), { status: res.status, ...(json?.code ? { code: json.code } : {}) })
   return json
 }
 
 /** The guardian state of the account's Safe, read from chain by the operator. */
-export const guardianStatus = (accountKey: string) => call<GuardianStatusJson>('GET', accountKey, '')
+export const guardianStatus = (accountKey: string, signal?: AbortSignal) => call<GuardianStatusJson>('GET', accountKey, '', undefined, signal)
 
 /**
  * The whole setup: the Worker's challenge, the file opened with its password to sign it, the prepare checked here, the
@@ -166,31 +167,32 @@ export function signGuardianSetup(safe: Address, ready: Approvable, credentialId
   return passkeyApprove(ready.prepared, credentialId)
 }
 
-/** Whether this very guardian is on this very module of the account's Safe now. `null`: the account could not be read. */
-async function guardianIsOn(accountKey: string, module: Address, guardian: Address): Promise<boolean | null> {
-  const s = await guardianStatus(accountKey).catch(() => null)
-  if (!s) return null
-  return s.state === 'deployed' && s.moduleEnabled && s.module?.toLowerCase() === module.toLowerCase() && s.guardians.some((x) => x.toLowerCase() === guardian.toLowerCase())
+/** Whether this very guardian is on this very module of the account's Safe now. An account that is not read in time says no. */
+async function guardianIsOn(accountKey: string, module: Address, guardian: Address): Promise<boolean> {
+  const s = await guardianStatus(accountKey, AbortSignal.timeout(8_000)).catch(() => null)
+  return s?.state === 'deployed' && s.moduleEnabled && s.module?.toLowerCase() === module.toLowerCase() && s.guardians.some((x) => x.toLowerCase() === guardian.toLowerCase())
 }
 
 /**
- * Sends the approval. An answer that never came says nothing of what happened: the account is read for some seconds, and its
+ * Sends the approval. An answer that never came (or a server error) says nothing of what happened: the account is read for some seconds, and its
  * guardian on the module it was approved for counts as added. Not seen by then is told as not known, never as failed.
  */
 export async function sendAndConfirm(accountKey: string, ready: Pick<ReadyGuardian, 'guardian' | 'module'>, signature: OwnerSignature, waitMs = 3_000): Promise<void> {
   try {
     await sendGuardianSetup(accountKey, signature)
   } catch (e) {
-    const refused = typeof (e as { code?: unknown } | null)?.code === 'string'
+    const status = (e as { status?: unknown } | null)?.status
+    const refused = typeof status === 'number' && status < 500
     for (let i = 0; i < (refused ? 1 : 5); i++) {
       if (i) await new Promise((r) => setTimeout(r, waitMs))
       if (await guardianIsOn(accountKey, ready.module, ready.guardian)) return
     }
-    throw refused ? e : new Error('We could not confirm it was added. Look at your account again in a minute.')
+    throw refused ? e : new Error('We could not confirm it was added. Close this and open Security again in a minute.', { cause: e })
   }
 }
 
-export const sendGuardianSetup = (accountKey: string, signature: OwnerSignature) => call<{ state: 'done'; status: GuardianStatusJson }>('POST', accountKey, '', signature)
+// Longer than the Worker waits for its operator (90 s): past it, nobody answers any more.
+export const sendGuardianSetup = (accountKey: string, signature: OwnerSignature) => call<{ state: 'done'; status: GuardianStatusJson }>('POST', accountKey, '', signature, AbortSignal.timeout(120_000))
 
 /**
  * Security panel round 2: a Safe the owner trusts as guardian (for instance a 2-of-2 of two people). No proof to sign: the

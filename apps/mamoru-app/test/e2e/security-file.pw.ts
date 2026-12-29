@@ -25,7 +25,7 @@ function prepared(file: Address, prepareId: string, livesMs: number) {
 }
 
 /** `log`: what reached the Worker and the passkey, in order. `refuse`: the code the first send is answered with. `lost`: the send lands and its answer does not arrive. */
-async function open(page: Page, { refuse, times = 1, lost = false, firstLives = 30 * 60_000 }: { refuse?: string; times?: number; lost?: boolean; firstLives?: number } = {}) {
+async function open(page: Page, { refuse, times = 1, lost = false, firstLives = 30 * 60_000, lives = 30 * 60_000 }: { refuse?: string; times?: number; lost?: boolean; firstLives?: number; lives?: number } = {}) {
   const log: string[] = []
   await page.exposeFunction('noteAsked', () => void log.push('passkey'))
   await page.addInitScript(() => {
@@ -45,7 +45,7 @@ async function open(page: Page, { refuse, times = 1, lost = false, firstLives = 
     const { proof } = r.request().postDataJSON() as { proof: { address: Address } }
     log.push('prepare')
     made = getAddress(proof.address)
-    await r.fulfill({ json: prepared(getAddress(proof.address), `p${++n}`, n === 1 ? firstLives : 30 * 60_000) })
+    await r.fulfill({ json: prepared(getAddress(proof.address), `p${++n}`, n === 1 ? firstLives : lives) })
   })
   await page.route('**/api/accounts/*/guardian', async (r) => {
     if (r.request().method() === 'GET') {
@@ -153,4 +153,12 @@ test('two approvals refused: the screen says to type the password again, and the
   await page.getByTestId('second-way-approve-button').click()
   await expect(page.getByTestId('security-item-recovery-file')).toContainText('Recovery file added.')
   expect(log).toEqual(['prepare', 'passkey', 'send p1', 'prepare', 'passkey', 'send p2', 'prepare', 'passkey', 'send p3'])
+})
+
+test('with this device\'s clock ahead, an approval is prepared again once and the next tap goes through', async ({ page }) => {
+  const log = await open(page, { firstLives: 1_000, lives: 1_000 })
+  await page.getByTestId('second-way-approve-button').click()
+  await expect(page.getByTestId('second-way-error')).toContainText('Approve once more')
+  await page.getByTestId('second-way-approve-button').click()
+  await expect.poll(() => log).toEqual(['prepare', 'prepare', 'passkey'])
 })

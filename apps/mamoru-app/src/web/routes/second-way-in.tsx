@@ -150,7 +150,7 @@ export function SecondWayIn({ credentialId, onCreated, onRestart, existing }: { 
   const [lost, setLost] = useState(false)
   // Each pick gets a number; a read that finishes after a newer pick is dropped (reads can end out of order).
   const pickSeq = useRef(0)
-  /** An approval was already prepared again because this device's clock said it had run out. */
+  /** A new approval looks past its time as well: this device's clock is ahead, and says nothing of when one runs out. */
   const retimed = useRef(false)
   const [picked, setPicked] = useState<{ name: string; json: unknown } | null>(null)
   const [checkPw, setCheckPw] = useState('')
@@ -225,13 +225,13 @@ export function SecondWayIn({ credentialId, onCreated, onRestart, existing }: { 
           data-testid="second-way-approve-button"
           onClick={() => {
             const file = step.at === 'sign' ? step.file : null
-            // Once: with this device's clock ahead, every new approval would look past its time.
             if (!retimed.current && Date.parse(readyExisting.expiresAt) - 15_000 <= Date.now()) {
               // Before the download the password is still here: the same file, prepared again for the next tap.
               if (file)
                 return void run(secondWayCopy.preparing, async () => {
-                  setReadyExisting(await existing.prepare(file.keystore, pw))
-                  retimed.current = true
+                  const next = await existing.prepare(file.keystore, pw)
+                  retimed.current = Date.parse(next.expiresAt) - 15_000 <= Date.now()
+                  setReadyExisting(next)
                   setError(secondWayCopy.tapAgain)
                 })
               setReadyExisting(null)

@@ -239,10 +239,14 @@ describe('otto/mamoru#615: a set-up whose answer is lost is told as what the acc
     expect(await run(lost, [lost, () => json(on({ guardians: [] })), () => json(on())])).toEqual({ error: null, reads: 3 })
   })
   test('no answer and never seen: not known, and not told as failed', async () => {
-    for (const read of [lost, () => json(on({ guardians: [] }))]) expect(await run(lost, [read])).toEqual({ error: 'We could not confirm it was added. Look at your account again in a minute.', reads: 5 })
+    for (const read of [lost, () => json(on({ guardians: [] }))]) expect(await run(lost, [read])).toEqual({ error: 'We could not confirm it was added. Close this and open Security again in a minute.', reads: 5 })
   })
   test('the same guardian on another module, on one the answer does not name, or on one that is off does not count', async () => {
     for (const over of [{ module: `0x${'56'.repeat(20)}` }, { module: undefined }, { moduleEnabled: false }]) expect((await run(lost, [() => json(on(over))])).error).toContain('could not confirm')
+  })
+  test('a server error says nothing of what happened; a refusal without a code is still a refusal', async () => {
+    expect(await run(() => json({ error: 'no answer from the operator', code: 'OPERATOR_TIMEOUT' }, 503), [() => json(on({ guardians: [] })), () => json(on())])).toEqual({ error: null, reads: 2 })
+    expect(await run(() => new Response('no', { status: 401 }), [() => json(on({ guardians: [] }))])).toEqual({ error: 'HTTP 401', reads: 1 })
   })
   test('a refusal with its code is told as it is, after one look', async () => {
     const refusal = () => json({ error: 'that approval expired, tap again', code: 'PREPARE_EXPIRED' }, 410)
