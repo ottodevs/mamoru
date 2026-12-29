@@ -3,23 +3,36 @@
 Question: an account that the automatic stop took out of the volatile pools, with its high fixed, stays in Stable. Which
 rule should bring it back, and is the stop with that rule better than no stop?
 
+These are the numbers of the code as it is now (spec 021 r3). The first version of the rule sold in another way and was
+measured too: "Before and after" has both.
+
 ## Answer
 
-1. **Default recommended: `hand`** (floor 85 %, multiplier 2). It won the choice on TRAIN in both runs, and it is also the best
-   of the seven on TEST. The best rule that needs nobody is `decay-90`; the worst are `decay-7`, `decay-14` and `ema`.
-2. **No account reached its floor in any run**, with cbBTC falling up to 51 % and WETH up to 65 % inside the data. The share
-   shrinks with the cushion and grows back by itself when the value recovers, so "stuck in Stable for ever" did not happen, and
-   what `hand` costs once it does is **not measured here**.
-3. **Better than no stop when it falls, worse when it rises.** TEST: -3.05 % against -6.29 % (plain), -3.00 % against -7.17 %
-   (with flows), and half the drawdown. In a week that went up (may2025) it made 1.31 % against 3.37 %.
-4. **Most of that is holding less, not the rule.** 70/15/15 with no stop makes -3.25 % and -4.02 % on TEST. Over it, `hand` adds
-   0.20 points plain and 1.02 with flows, with 1.1 and 1.8 points less drawdown. The automatic rules add less, and plain only
-   `decay-30` and `decay-60` add anything.
+1. **Default by the rule written before the runs: `decay-90`** (floor 85 %, multiplier 2). TRAIN return, mean of the two runs:
+   `decay-90` -1.64 %, `hand` -1.75 %. **The data does not tell the two apart**: the 0.11 points come from two hourly
+   windows that overlap, the noise is up to 0.5, and with the first version the same rule chose `hand`. On TEST `hand` has the
+   least drawdown of the seven and the best return (mean of plain and with flows), in both runs. TEST is there to report, not to
+   choose, so it does not move the choice; whoever turns the stop on should know it.
+2. **What does tell them apart is what happens without a person.** Under `hand` an account that went out whole stays out until
+   somebody starts its high again. `decay-90` comes back by itself, 9 days later in the made fall that got there, though it ended
+   no better for it: -14.4 % against -14.1 % with prices that came all the way back, where `ema` made -8.2 %. And `decay-90` pays
+   in a fall that goes on, -14.5 % against -11.9 %: its floor comes down with its high, so a long fall can take more than 15 %
+   from where the account was.
+3. **No account reached its floor on recorded prices**, measured now and not inferred: the nearest was 4.48 % of the high over
+   it at 85 % x2, and 1.80 % at 90 % x3. The lowest share was 20 % and 10 %.
+4. **Better than no stop when it falls, worse when it rises.** TEST, `decay-90`: -3.35 % against -6.29 % plain, -3.64 % against
+   -7.17 % with flows, with half the drawdown. In a week that went up (may2025) 2.04 % against 3.37 %.
+5. **On recorded prices most of that is holding less, not the rule.** 70/15/15 with no stop makes -3.25 % and -4.02 % on TEST.
+   Over it, `decay-90` makes 0.10 points less plain and 0.38 more with flows, with 0.5 and 1.0 less drawdown; `hand` 0.04 and
+   1.19 more, with 1.3 and 1.9 less. **The rule is worth it in falls deeper than the recorded ones**: with three quarters lost
+   in 20 days, no stop loses 45.8 %, 70/15/15 29.5 %, `hand` 12.6 % and `decay-90` 14.6 %.
 
-## Protocol, written before the runs
+## Protocol
+
+Written before the first runs. The rule of the choice has not changed since; what was added later says so.
 
 - **Rule under test**: floor 85 % of the high, multiplier 2 (the numbers of otto/mamoru#550). It is the production code:
-  `stopStep`, `stopHighAt` and `decide`, through `EngineSettings.stop`, on the live mix (Stable 50, cbBTC 25, WETH 25) with
+  `stopStep`, `stopSaleOf` and `decide`, through `EngineSettings.stop`, on the live mix (Stable 50, cbBTC 25, WETH 25) with
   the live settings. 10,000 USDC, a review at every sample.
 - **Variants**: `none`; `static-70-15-15` (no stop, the exposure the stop has at its high: 30 %, the fair control);
   `hand` (the high never comes down); `ema` (it starts again when every volatile pool is back over its 7-day average);
@@ -29,89 +42,170 @@ rule should bring it back, and is the stop with that rule better than no stop?
 - **Money in and out**: every `vault` run is done twice, plain and with flows: +25 % of the first deposit at a quarter of the
   run, −30 % of everything half way, +25 % at three quarters.
 - **Measure**: a time-weighted index net of gas, so neither a deposit nor a withdrawal is a gain or a fall; its maximum
-  drawdown; the mean part of the account in volatile pools; the part of the time with none; operations on volatile pools.
+  drawdown; the mean part of the account in volatile pools; what the stop itself read (high, floor, share, zeros, sales).
 - **TRAIN** (choose): the TRAIN windows of `LAB_WINDOWS` that have cbBTC, and the hourly history from Oct and from Dec 2024
   to 31 Mar 2025. **TEST** (report): the TEST windows, `nov2026` also from three later days, and the hourly history from Apr,
   Aug and Dec 2025 to its end. The 16 months whole are a description: they hold both.
 - **Choice, on TRAIN only**: among the rules that keep at least half of the drawdown cut of `hand` (mean over the cells),
   the highest mean return, where the windows and the hourly cells weigh the same. Under 0.10 points of difference: the one
   with fewer operations.
-- **Known before**: `none`, `static-70-15-15` and the old Lab stop on `nov2026`, from #550. No re-entry rule had been run.
-
-## Second run, written after reading the first and before running it
-
-In the first run no account reached its floor: at 85 % x2 the largest drawdown of `hand` was 11.13 %, and the time with nothing
-in volatile pools was the first entry and no more. It cannot say which rule brings an account back from the floor. So one more
-run, on the hourly TRAIN and TEST cells, with **floor 90 % and multiplier 3**: the same 30 % at the high, and a floor that the
-falls of these months do reach. Same measures and variants. **What it changes in the choice**: the default is the rule with the
-highest TRAIN return as the mean of the two runs, among those that keep half of the drawdown cut of `hand` in both.
+- **Second run**, added after the first and before running it: hourly cells only, floor 90 % and multiplier 3, a floor that the falls of these months come nearer to. **The
+  default is the rule with the highest TRAIN return as the mean of the two runs**, among those that keep half of the drawdown
+  cut of `hand` in both.
+- **Third run, forced falls**, added after the first review: made prices, both tokens lose half or three quarters in 20 days or
+  in 12 hours, and then come back, stay, or go on down. They describe; they choose nothing.
+- **Known before**: TEST had been read with the first version of the rule. The code changed because of the reviews, and because
+  a sale of the stop took over 16 reviews in the hourly runs; no parameter was moved to improve a table.
 
 ## Results
 
-Return % (time-weighted, net of gas) and drawdown %, the mean of the windows and of the hourly cells at the same weight.
-Raw rows, every cell and the scripts: `stop-2026-12-29/`.
+Return and drawdown in %, time-weighted, net of gas, plain / with flows. The mean of the windows and the mean of the hourly
+cells weigh the same. Raw rows, every cell and the scripts: `stop-2026-12-29/`.
 
-| Variant | TRAIN plain | TRAIN flows | TRAIN drawdown | TEST plain | TEST flows | TEST drawdown plain / flows | TEST part in volatile pools | TEST worst drawdown |
-|---|---|---|---|---|---|---|---|---|
-| none | -2.53 | -3.10 | 8.76 / 8.90 | -6.29 | -7.17 | 13.69 / 14.24 | 48.33 | 23.45 |
-| static-70-15-15 | -1.36 | -1.32 | 5.16 / 5.34 | -3.25 | -4.02 | 8.01 / 8.48 | 29.11 | 14.40 |
-| **hand** | **-0.98** | **-1.21** | 4.55 / 4.84 | **-3.05** | **-3.00** | 6.96 / 6.71 | 25.63 | 11.13 |
-| ema | -1.50 | -1.76 | 5.00 / 5.38 | -3.39 | -3.31 | 7.55 / 7.54 | 26.87 | 13.21 |
-| decay-7 | -1.91 | -1.81 | 5.50 / 5.40 | -3.73 | -3.94 | 7.76 / 8.00 | 27.26 | 13.86 |
-| decay-14 | -1.69 | -1.86 | 5.29 / 5.42 | -3.72 | -3.89 | 7.60 / 7.70 | 27.05 | 13.60 |
-| decay-30 | -1.40 | -1.55 | 4.97 / 5.21 | -3.14 | -3.77 | 7.43 / 7.82 | 26.74 | 13.65 |
-| decay-60 | -1.43 | -1.33 | 4.99 / 4.84 | -3.07 | -3.45 | 7.32 / 7.65 | 26.53 | 13.46 |
-| decay-90 | -1.34 | -1.12 | 4.98 / 4.83 | -3.35 | -3.58 | 7.54 / 7.52 | 26.21 | 13.40 |
+Floor 85 %, multiplier 2:
 
-TEST cell by cell, plain, return / drawdown:
+| Variant | TRAIN return | TRAIN drawdown | TEST return | TEST drawdown | TEST part in volatile pools | TEST worst drawdown |
+|---|---|---|---|---|---|---|
+| none | -2.53 / -3.10 | 8.76 / 8.90 | -6.29 / -7.17 | 13.69 / 14.24 | 48.33 | 23.45 |
+| static-70-15-15 | -1.36 / -1.32 | 5.16 / 5.34 | -3.25 / -4.02 | 8.01 / 8.48 | 29.11 | 14.40 |
+| hand | -1.31 / -1.22 | 4.73 / 4.67 | -3.21 / -2.83 | 6.71 / 6.56 | 25.51 | 10.66 |
+| ema | -1.14 / -1.47 | 5.32 / 5.42 | -3.49 / -3.50 | 7.60 / 7.30 | 27.14 | 12.90 |
+| decay-7 | -1.18 / -1.29 | 4.89 / 5.30 | -3.34 / -3.71 | 7.65 / 7.97 | 28.31 | 13.43 |
+| decay-14 | -1.90 / -1.34 | 5.51 / 5.16 | -3.61 / -3.42 | 7.69 / 7.68 | 27.83 | 13.24 |
+| decay-30 | -1.16 / -0.81 | 4.97 / 4.65 | -3.51 / -3.55 | 7.79 / 7.72 | 27.10 | 13.33 |
+| decay-60 | -0.94 / -0.86 | 4.58 / 4.66 | -3.09 / -3.24 | 7.49 / 7.46 | 26.70 | 12.71 |
+| **decay-90** | -0.89 / -1.10 | 4.64 / 4.73 | -3.35 / -3.64 | 7.50 / 7.50 | 26.28 | 13.55 |
+
+Floor 90 %, multiplier 3, hourly cells, mean of plain and with flows:
+
+| Variant | TRAIN return | TRAIN drawdown | TEST return | TEST drawdown |
+|---|---|---|---|---|
+| none | -5.19 | 13.37 | -9.13 | 21.03 |
+| static-70-15-15 | -2.49 | 7.92 | -4.85 | 12.48 |
+| hand | -2.23 | 6.31 | -3.26 | 7.85 |
+| ema | -3.20 | 7.59 | -4.04 | 9.87 |
+| decay-7 | -2.80 | 8.23 | -4.51 | 12.03 |
+| decay-14 | -4.10 | 8.19 | -4.62 | 11.29 |
+| decay-30 | -3.75 | 7.55 | -4.14 | 11.17 |
+| decay-60 | -3.08 | 6.99 | -4.67 | 10.51 |
+| **decay-90** | -2.28 | 6.79 | -4.21 | 9.96 |
+
+TEST cell by cell, 85 % x2, plain, return / drawdown:
 
 | Cell | none | static-70-15-15 | hand | decay-90 |
 |---|---|---|---|---|
-| apr2025 | -5.27 / 7.46 | -3.11 / 4.48 | -3.01 / 4.17 | -3.01 / 4.17 |
-| may2025 | 3.37 / 0.72 | 2.04 / 0.43 | 1.31 / 0.37 | 1.31 / 0.37 |
-| jun2025 | 0.76 / 5.90 | 0.60 / 3.52 | 0.51 / 3.28 | 0.52 / 3.29 |
-| calm-2026-05 | -1.56 / 3.48 | -0.81 / 2.03 | -0.86 / 2.04 | -0.86 / 2.04 |
-| feb2026 | -0.10 / 8.26 | -0.02 / 4.96 | -0.85 / 5.33 | -0.82 / 5.30 |
-| nov2026 | -12.90 / 12.97 | -7.97 / 8.01 | -6.84 / 6.88 | -6.88 / 6.92 |
-| nov2026 from 13 Nov | -10.22 / 10.25 | -6.06 / 6.08 | -4.51 / 4.51 | -4.54 / 4.54 |
-| nov2026 from 20 Nov | -7.65 / 7.75 | -2.53 / 2.64 | -2.34 / 2.74 | -2.33 / 2.73 |
-| nov2026 from 27 Nov | -4.34 / 5.65 | -2.59 / 3.40 | -2.47 / 3.27 | -2.47 / 3.27 |
-| hourly, 1 Apr 2025 to 7 Feb 2026 | -1.87 / 20.31 | 0.23 / 12.74 | -0.40 / 11.13 | -1.26 / 12.63 |
-| hourly, 1 Aug 2025 to 7 Feb 2026 | -13.85 / 23.34 | -7.16 / 12.91 | -6.58 / 10.39 | -7.42 / 12.28 |
-| hourly, 1 Dec 2025 to 7 Feb 2026 | -9.40 / 17.70 | -5.75 / 10.59 | -5.00 / 9.40 | -5.04 / 9.47 |
+| apr2025 | -5.27 / 7.46 | -3.11 / 4.48 | -2.87 / 4.07 | -2.78 / 4.02 |
+| may2025 | 3.37 / 0.72 | 2.04 / 0.43 | 2.04 / 0.43 | 2.04 / 0.43 |
+| jun2025 | 0.76 / 5.90 | 0.60 / 3.52 | 0.35 / 3.38 | 0.35 / 3.41 |
+| calm-2026-05 | -1.56 / 3.48 | -0.81 / 2.03 | -0.75 / 1.95 | -0.75 / 1.95 |
+| feb2026 | -0.10 / 8.26 | -0.02 / 4.96 | -0.41 / 4.58 | -0.64 / 4.10 |
+| nov2026 | -12.90 / 12.97 | -7.97 / 8.01 | -5.92 / 5.94 | -5.68 / 6.00 |
+| nov2026 from 13 Nov | -10.22 / 10.25 | -6.06 / 6.08 | -5.11 / 5.20 | -5.03 / 5.12 |
+| nov2026 from 20 Nov | -7.65 / 7.75 | -2.53 / 2.64 | -3.28 / 3.46 | -3.28 / 3.46 |
+| nov2026 from 27 Nov | -4.34 / 5.65 | -2.59 / 3.40 | -2.58 / 3.17 | -2.59 / 3.18 |
+| hourly, 2025-04-01 to 7 Feb 2026 | -1.87 / 20.31 | 0.23 / 12.74 | -2.41 / 10.66 | -3.05 / 13.55 |
+| hourly, 2025-08-01 to 7 Feb 2026 | -13.85 / 23.34 | -7.16 / 12.91 | -6.61 / 10.59 | -6.71 / 12.15 |
+| hourly, 2025-12-01 to 7 Feb 2026 | -9.40 / 17.70 | -5.75 / 10.59 | -4.09 / 8.29 | -4.24 / 8.72 |
 
 The 16 months whole (holds TRAIN and TEST, a description), plain and with flows: none -9.14 and -9.68, static 0.38 and -1.35,
-`hand` -0.93 and -1.97, `decay-90` 0.73 and -4.38. With floor 90 % x3 (hourly cells, mean of plain and flows), TRAIN / TEST:
-none -5.19 / -9.13, static -2.49 / -4.85, `hand` -1.96 / -3.03, `decay-90` -2.14 / -4.62, `ema` -4.38 / -4.23.
+`hand` 1.50 and 0.22, `decay-90` 2.02 and 0.70.
 
-**The choice.** First run, TRAIN return and part of the drawdown cut of `hand` that is kept: `hand` -1.09 (100 %), `decay-90`
--1.23 (95 %), `decay-60` -1.38 (95 %), `decay-30` -1.47 (91 %), `ema` -1.63 (88 %), `decay-14` -1.78 (84 %), `decay-7` -1.86
-(82 %). Mean of the two runs: `hand` -1.53, `decay-90` -1.69, `decay-30` -2.19, `decay-60` -2.22, `decay-7` -2.48, `decay-14`
--2.55, `ema` -3.01.
+**The choice.** First run, mean TRAIN return and part of the drawdown cut of `hand` that is kept: `decay-60` -0.90 (102 %),
+`decay-30` -0.99 (97 %), `decay-90` -0.99 (100 %), `decay-7` -1.24 (91 %), `hand` -1.26 (100 %), `ema` -1.31 (84 %), `decay-14`
+-1.62 (85 %). The first three are within 0.10 and `decay-90` does the fewest operations. Mean of the two runs: `decay-90` -1.64,
+`hand` -1.75, `decay-60` -1.99, `decay-7` -2.02, `ema` -2.25, `decay-30` -2.37, `decay-14` -2.86.
+
+### Falls deeper than the recorded ones
+
+Made prices, 85 % x2, plain: return / drawdown / lowest share. With flows the numbers are within 0.4 points for `hand` and
+`decay-90`; `ema` loses 2.1 more where three quarters are lost in 12 hours and come back.
+
+| Both tokens lose | none | static-70-15-15 | hand | ema | decay-30 | decay-90 |
+|---|---|---|---|---|---|---|
+| half in 20 days, back up in 40 days | -14.20 / 25.61 | -9.35 / 15.64 | -8.47 / 10.36 / 20 | -7.92 / 10.36 / 20 | -8.73 / 12.48 / 40 | -8.29 / 11.18 / 25 |
+| half in 20 days, then flat | -25.25 / 26.31 | -15.14 / 16.10 | -9.69 / 10.53 / 20 | -9.97 / 10.84 / 20 | -11.93 / 12.86 / 40 | -10.60 / 11.39 / 25 |
+| half in 20 days, then another third in 40 days | -37.48 / 38.35 | -23.67 / 24.32 | -11.86 / 12.35 / 10 | -12.10 / 12.76 / 10 | -19.50 / 20.23 / 40 | -14.53 / 15.16 / 25 |
+| half in 12 hours, back up in 40 days | -20.72 / 24.91 | -10.49 / 15.05 | -10.70 / 12.42 / 10 | -8.49 / 12.42 / 10 | -10.84 / 12.58 / 10 | -11.04 / 12.42 / 10 |
+| half in 12 hours, then flat | -23.94 / 24.96 | -13.97 / 15.09 | -11.41 / 12.42 / 10 | -11.84 / 12.81 / 10 | -11.84 / 12.68 / 10 | -11.40 / 12.42 / 10 |
+| three quarters in 20 days, back up in 40 days | -31.11 / 45.60 | -17.88 / 29.70 | -12.00 / 13.38 / 5 | -11.55 / 13.38 / 5 | -11.38 / 18.87 / 30 | -12.36 / 15.19 / 10 |
+| three quarters in 20 days, then flat | -45.75 / 46.52 | -29.52 / 30.39 | -12.64 / 13.44 / 5 | -13.00 / 13.86 / 5 | -18.50 / 19.37 / 30 | -14.60 / 15.34 / 10 |
+| three quarters in 12 hours, back up in 40 days | -31.63 / 40.63 | -22.24 / 24.61 | -14.11 / 15.07 / 0 | -8.15 / 15.07 / 0 | -13.97 / 15.61 / 0 | -14.40 / 15.43 / 0 |
+| three quarters in 12 hours, then flat | -39.90 / 40.65 | -23.79 / 24.62 | -14.11 / 15.07 / 0 | -14.60 / 15.52 / 0 | -14.93 / 15.74 / 0 | -14.57 / 15.43 / 0 |
+
+- **In 20 days the stop follows the fall**: the share gets to 5 % and not to zero, because it sells as the cushion shrinks.
+- **In 12 hours nothing trades while spot is away from its TWAP**, and a sale takes up to 17 hours. With half lost the floor
+  holds. With three quarters it does not: the account went to 15.07 % under its high (`hand`), 15.17 % (`decay-90`).
+- **After a zero**: `hand` does not come back in the run. `ema` is back in 9 days if prices rise and in 16 if they stay. `decay-90`
+  in 9, `decay-60` in 5, `decay-30` in 2 and `decay-14` in one, in both cases, the last two before the pools were empty.
+- The short decays forget the high while the fall goes on: with three quarters lost in 20 days and no way back, `decay-7` loses 26.9 %
+  and `decay-14` 24.7 % where `hand` loses 12.6 %.
+
+### Before and after
+
+The first version sold through the ordinary reduce, with its band. This one sells by its own step down to the target, and what
+raises the high or the share needs two reads in a row. Return and drawdown, 85 % x2, plain / with flows:
+
+| Rule | TRAIN return, first version | now | TEST return, first version | now | TEST drawdown, first version | now |
+|---|---|---|---|---|---|---|
+| hand | -0.98 / -1.21 | -1.31 / -1.22 | -3.05 / -3.00 | -3.21 / -2.83 | 6.96 / 6.71 | 6.71 / 6.56 |
+| ema | -1.50 / -1.76 | -1.14 / -1.47 | -3.39 / -3.31 | -3.49 / -3.50 | 7.55 / 7.54 | 7.60 / 7.30 |
+| decay-7 | -1.91 / -1.81 | -1.18 / -1.29 | -3.73 / -3.94 | -3.34 / -3.71 | 7.76 / 8.00 | 7.65 / 7.97 |
+| decay-14 | -1.69 / -1.86 | -1.90 / -1.34 | -3.72 / -3.89 | -3.61 / -3.42 | 7.60 / 7.70 | 7.69 / 7.68 |
+| decay-30 | -1.40 / -1.55 | -1.16 / -0.81 | -3.14 / -3.77 | -3.51 / -3.55 | 7.43 / 7.82 | 7.79 / 7.72 |
+| decay-60 | -1.43 / -1.33 | -0.94 / -0.86 | -3.07 / -3.45 | -3.09 / -3.24 | 7.32 / 7.65 | 7.49 / 7.46 |
+| decay-90 | -1.34 / -1.12 | -0.89 / -1.10 | -3.35 / -3.58 | -3.35 / -3.64 | 7.54 / 7.52 | 7.50 / 7.50 |
+
+**What the second read costs**, on the same code with and without it (TRAIN and TEST cells, 85 % x2):
+
+| Rule | TRAIN return, without | with | TEST return, without | with | TEST drawdown, without | with |
+|---|---|---|---|---|---|---|
+| hand | -1.34 / -1.22 | -1.31 / -1.22 | -3.02 / -2.61 | -3.21 / -2.83 | 6.78 / 6.57 | 6.71 / 6.56 |
+| ema | -1.65 / -1.36 | -1.14 / -1.47 | -3.19 / -3.38 | -3.49 / -3.50 | 7.13 / 7.27 | 7.60 / 7.30 |
+| decay-7 | -1.24 / -1.34 | -1.18 / -1.29 | -3.63 / -3.44 | -3.34 / -3.71 | 7.87 / 7.82 | 7.65 / 7.97 |
+| decay-14 | -1.86 / -1.29 | -1.90 / -1.34 | -3.64 / -3.50 | -3.61 / -3.42 | 7.70 / 7.62 | 7.69 / 7.68 |
+| decay-30 | -1.16 / -0.83 | -1.16 / -0.81 | -3.72 / -3.47 | -3.51 / -3.55 | 8.03 / 7.68 | 7.79 / 7.72 |
+| decay-60 | -0.93 / -0.84 | -0.94 / -0.86 | -3.51 / -3.34 | -3.09 / -3.24 | 7.39 / 7.18 | 7.49 / 7.46 |
+| decay-90 | -1.21 / -0.87 | -0.89 / -1.10 | -3.45 / -3.07 | -3.35 / -3.64 | 7.45 / 7.11 | 7.50 / 7.50 |
+
+- For `hand` it costs 0.2 points of return on TEST and nothing on TRAIN; its drawdown is 0.07 and 0.01 lower. For the others
+  the difference goes both ways, up to 0.57, and the mean of the seven is 0.04 worse. In the forced falls `hand` moves by 0.01 at most.
+- What it buys is not in these tables: the Lab has no wrong read, and what the second read stops is one wrong read.
+- Without it the first run would have chosen `decay-60`. One more sign that the order of the rules is inside the noise.
+
+## What the stop did
+
+| | 85 % x2, 44 runs a rule | 90 % x3, 10 runs a rule | Forced falls, 18 runs a rule |
+|---|---|---|---|
+| Most over the limit at a read, % of the account | 2.83 | 4.42 | 9.81 |
+| Longest sale, reads in a row | 15 | 18 | 17 |
+| Moves of the share in a run, mean, `hand` / `decay-90` | 10 / 9 | 39 / 30 | 10 / 17 |
+| Runs that reached zero | 0 | 0 | 24 of 126 |
 
 ## How far to trust it
 
-- The second run was meant to reach the floor and did not: the largest drawdown of `hand` at 90 % x3 was 9.86 %, and the time
-  out of the volatile pools was again the first entry only. The way back **from the floor** is tested in code, not in the Lab.
-- The months of TEST end lower than they start. That favours the rule that never lowers its high. A deep fall that turns and
-  then goes sideways would favour a rule that does, and the data has none that reaches the floor.
-- The differences between the rules are small: 0.14 points between the first two on TRAIN, while moving the start of a window by
-  one sample moves its return by up to 0.5 (spec 004). The order `hand`, `decay-90` holds in both runs on TRAIN; the order of the
-  others changes between the two runs and is noise. The cells overlap, so they are not independent.
-- The rule does not trade more: `hand` does fewer operations on volatile pools than no stop and than 70/15/15 (10,520, 15,654 and
-  12,301 on TEST, plain).
+- The months of TEST end lower than they start. That favours the rule that never lowers its high.
+- The differences between the rules are small, and moving the start of a window by one sample moves its return by up to 0.5
+  points (spec 004). `hand` against `decay-90` on TEST is under 0.25 points in 20 of 24 runs; one hourly run with flows makes
+  3.41 of the difference. The hourly cells overlap, so they are not independent.
+- The rule does not trade more than no stop: 10,925 operations on volatile pools with `hand` and 11,969 with `decay-90` on TEST,
+  plain, against 15,654 with none and 12,301 with 70/15/15.
 - Tie to the published runs, on the Lab's own Stable pool, `nov2026`: none -11.04 and static -5.78, as before (-11.05, -5.78). The
-  production rule makes -4.46 with 7.70 of drawdown, where the Lab's old CPPI made -4.10 and 6.92: steps of 5 %, the TWAP and
-  sales in slices cost 0.36 points there.
-- The Lab reviews at every sample and never misses one. Its falls have no jump between two samples as large as 1 / multiplier.
+  production rule makes -3.87 with 6.77 of drawdown, where the Lab's old CPPI made -4.10 and 6.92.
+- The Lab reviews at every sample, never misses one and never reads a wrong price. The operator can do all three.
+- It runs the v2 policy with its USDC/USDT pool made into a vault, not the vault path of v8.
 - Stable at 4 % a year is an assumption, equal for every variant and in favour of those that hold more of it.
-- In the 16 months whole, `none` had operations refused by its session limits (525 plain, 1,034 with flows). No other run had any
-  but the same variant on the Lab's own Stable pool (309).
+- The session limits refused operations in the 16 months of `none` (525 plain, 1,034 with flows, 309 on the Lab's own Stable
+  pool), and in three forced runs with flows (`none` 521, `ema` 425, `decay-60` 422): all of those three into WETH, weeks after
+  the fall. None was a sale of the stop.
 
 ## To repeat it
 
 ```
-bun specs/004-loss-control/results/stop-2026-12-29/study.ts --jobs 5 --out runs-85x2.json
-bun specs/004-loss-control/results/stop-2026-12-29/study.ts --jobs 5 --rule 9000x3 --cells "hourly 20" --out runs-90x3.json
-bun specs/004-loss-control/results/stop-2026-12-29/score.ts runs-85x2.json runs-90x3.json
+bun specs/004-loss-control/results/stop-2026-12-29/study.ts --jobs 4 --out runs-85x2.json
+bun specs/004-loss-control/results/stop-2026-12-29/study.ts --jobs 4 --rule 9000x3 --cells "hourly 20" --out runs-90x3.json
+bun specs/004-loss-control/results/stop-2026-12-29/study.ts --jobs 4 --cells forced --out runs-forced.json
+bun specs/004-loss-control/results/stop-2026-12-29/score.ts runs-85x2.json runs-90x3.json runs-forced.json
 ```
+
+The tables of `score.ts` are in `stop-2026-12-29/tables.md`. The run without the second read is the same code with three
+expressions of `stopStep` changed; its rows are not in the repo.

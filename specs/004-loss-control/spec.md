@@ -385,8 +385,9 @@ A variant: `bun packages/backtest/cli/sweep.ts --policy conservador-lab-guards-v
 ### CPPI for a live account (29 Dec, otto/mamoru#553)
 
 Spec 021 makes the CPPI of the Lab a piece that a strategy may have or not, off for all of them. How an account gets back in
-was measured in `results/stop-reentry-2026-12-29.md`: the high that stays until somebody starts it again was the best of seven
-rules, no account reached its floor, and most of what the stop saves comes from holding less.
+was measured in `results/stop-reentry-2026-12-29.md`: a high that comes down over 90 days and one that stays until somebody
+starts it again are the best of seven rules, 0.11 points apart, which is noise. No account reached its floor on recorded prices.
+Most of what the stop saves on them comes from holding less; in deeper falls, made ones, the rule itself does it.
 
 ## Tasks (next sessions)
 
