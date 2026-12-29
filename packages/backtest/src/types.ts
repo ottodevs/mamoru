@@ -1,3 +1,4 @@
+import type { StopTrack } from './stop.ts'
 import type { Hex, ReasonCode } from '@mamoru/domain'
 import type { GateStep, Proposal } from '@mamoru/decide'
 import type { RegistryName } from '@mamoru/registry'
@@ -176,6 +177,8 @@ export type RunResult = {
   capacity: { depthWaits: number; idleBps: number }
   /** Lab (#178): what the harvest arm did, when the run had one. */
   harvest?: HarvestReport
+  /** otto/mamoru#553: what the automatic stop read and did, under a policy with one. */
+  stop?: StopTrack
   /** Hash of the integer facts above. Same dataset, policy and simulator version give the same hash on any machine. */
   resultHash: Hex
 }

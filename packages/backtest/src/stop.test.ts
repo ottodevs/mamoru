@@ -35,10 +35,23 @@ describe('the automatic stop in the Lab (otto/mamoru#553)', () => {
     const stopped = runBacktest(down, withStop(HAND), { deposit: DEPOSIT, onSample: (_i, _t, ps) => { last = held(ps) } })
     expect(last).toBe(false)
     expect(stopped.metrics.returnBps).toBeGreaterThan(-1_600)
+    // Measured, not inferred: when the share went to 0, when the pools were empty, and that `hand` never went back.
+    const { stop } = stopped
+    expect(stop!.zeros).toEqual([{ time: expect.any(Number), emptied: expect.any(Number), back: null }])
+    expect(stop!.zeros[0]!.emptied!).toBeGreaterThanOrEqual(stop!.zeros[0]!.time)
+    expect(stop).toMatchObject({ minShareBps: 0, restarts: 0, unread: 0 })
+    expect(stop!.changes.at(-1)).toMatchObject({ shareBps: 0, time: stop!.zeros[0]!.time })
+    expect(stop!.changes.map((c) => c.shareBps)).toEqual([...stop!.changes.map((c) => c.shareBps)].sort((a, b) => b - a))
+    expect(stop!.nearestBps).toBeGreaterThan(0)
+    expect(stop!.fallBps).toBeLessThan(1_500)
+    expect(stop!.overLimitBps).toBeLessThan(300)
     expect(runBacktest(down, MIX, { deposit: DEPOSIT }).metrics.returnBps).toBeLessThan(-3_000)
     const flat = syntheticDataset({ samples: 160 })
-    runBacktest(flat, withStop(HAND), { deposit: DEPOSIT, topUps: [{ at: 50, amount: DEPOSIT }], withdrawals: [{ at: 100, shareBps: 6000 }], onSample: (_i, _t, ps) => { last = held(ps) } })
+    const still = runBacktest(flat, withStop(HAND), { deposit: DEPOSIT, topUps: [{ at: 50, amount: DEPOSIT }], withdrawals: [{ at: 100, shareBps: 6000 }], onSample: (_i, _t, ps) => { last = held(ps) } })
     expect(last).toBe(true)
+    expect(still.stop!.zeros).toEqual([])
+    expect(still.stop!.changes.map((c) => c.shareBps)).toEqual([6000])
+    expect(runBacktest(flat, MIX, { deposit: DEPOSIT }).stop).toBeUndefined()
   }, SLOW)
 
   test('a harvest arm that keeps its savings outside is refused', () => {

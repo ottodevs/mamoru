@@ -10,6 +10,7 @@ import { decodeDataset, type DatasetJson } from '../../../../packages/backtest/s
 import { amountsOf } from '../../../../packages/decide/src/index.ts'
 import { baseRegistry, entry } from '../../../../packages/registry/src/index.ts'
 import { runBacktest } from '../../../../packages/backtest/src/run.ts'
+import type { StopTrack } from '../../../../packages/backtest/src/stop.ts'
 import type { Dataset } from '../../../../packages/backtest/src/types.ts'
 import { valueIn } from '../../../../packages/backtest/src/world.ts'
 import { datasetsDir, LAB_WINDOWS, windowBlocks } from '../../../../packages/backtest/src/windows.ts'
@@ -71,7 +72,13 @@ const CELLS: Cell[] = [
   { id: 'hourly, the 16 months', file: HOURLY, split: 'whole' },
 ]
 
-export type Row = { cell: string; split: Cell['split']; mode: 'vault' | 'lab'; flows: boolean; variant: string; days: number; returnPct: number; maxDrawdownPct: number; ops: number; volatileOps: number; gasUsdc: number; outOfPoolsPct: number; exposurePct: number; refused: number; endUsdc: number; labReturnPct: number }
+export type Row = { cell: string; split: Cell['split']; mode: 'vault' | 'lab'; flows: boolean; variant: string; days: number; returnPct: number; maxDrawdownPct: number; ops: number; volatileOps: number; gasUsdc: number; outOfPoolsPct: number; exposurePct: number; refused: number; endUsdc: number; labReturnPct: number; stop?: StopRow }
+/** What the stop itself read (`RunResult.stop`): percent of the high or of the account, times as ISO dates. */
+export type StopRow = { reads: number; unread: number; moves: number; restarts: number; minSharePct: number; nearestPct: number; fallPct: number; overLimitPct: number; atZeroPct: number; zeros: { at: string; emptied: string | null; back: string | null }[] }
+const stopRow = (t: StopTrack): StopRow => {
+  const at = (time: number | null) => (time === null ? null : new Date(time * 1000).toISOString().slice(0, 16))
+  return { reads: t.reads, unread: t.unread, moves: t.changes.length, restarts: t.restarts, minSharePct: t.minShareBps / 100, nearestPct: t.nearestBps / 100, fallPct: t.fallBps / 100, overLimitPct: t.overLimitBps / 100, atZeroPct: Math.round((10_000 * t.atZero) / Math.max(1, t.reads)) / 100, zeros: t.zeros.map((z) => ({ at: at(z.time)!, emptied: at(z.emptied), back: at(z.back) })) }
+}
 
 function runCell(c: Cell, only?: string[]): Row[] {
   const full = decodeDataset(JSON.parse(readFileSync(`${datasetsDir()}/${c.file}`, 'utf8')) as DatasetJson)
@@ -116,7 +123,7 @@ function runCell(c: Cell, only?: string[]): Row[] {
           dd = Math.max(dd, 1 - index / high)
         })
         const round = (x: number) => Math.round(x * 1000) / 1000
-        rows.push({ cell: c.id, split: c.split, mode, flows, variant: v.name, days: round(r.metrics.days), returnPct: round((index - 1) * 100), maxDrawdownPct: round(dd * 100), ops: r.ops.filter((o) => o.ok).length, volatileOps: r.ops.filter((o) => o.ok && o.pool !== STABLES).length, gasUsdc: round(gas / 1e6), outOfPoolsPct: round((100 * out) / exposed.length), exposurePct: round((100 * r.series.value.reduce((s, v, i) => s + (exposed[i] ?? 0) / Number(v), 0)) / r.series.value.length), refused: r.metrics.refused, endUsdc: round(Number(r.metrics.end) / 1e6), labReturnPct: round(r.metrics.returnBps / 100) })
+        rows.push({ cell: c.id, split: c.split, mode, flows, variant: v.name, days: round(r.metrics.days), returnPct: round((index - 1) * 100), maxDrawdownPct: round(dd * 100), ops: r.ops.filter((o) => o.ok).length, volatileOps: r.ops.filter((o) => o.ok && o.pool !== STABLES).length, gasUsdc: round(gas / 1e6), outOfPoolsPct: round((100 * out) / exposed.length), exposurePct: round((100 * r.series.value.reduce((s, v, i) => s + (exposed[i] ?? 0) / Number(v), 0)) / r.series.value.length), refused: r.metrics.refused, endUsdc: round(Number(r.metrics.end) / 1e6), labReturnPct: round(r.metrics.returnBps / 100), ...(r.stop ? { stop: stopRow(r.stop) } : {}) })
       }
     }
   }
@@ -132,6 +139,8 @@ if (import.meta.main) {
   }
   const cells = CELLS.map((_, i) => i).filter((i) => !arg('cells') || arg('cells')!.split(',').some((x) => CELLS[i]!.id.includes(x)))
   const rows: Row[][] = []
+  // After each cell: the longest takes over an hour, and what is done is not lost with it.
+  const save = () => writeFileSync(arg('out')!, `[\n${rows.flat().map((r) => JSON.stringify(r)).join(',\n')}\n]\n`)
   const work = async () => {
     for (let i = cells.shift(); i !== undefined; i = cells.shift()) {
       const started = Date.now()
@@ -139,9 +148,9 @@ if (import.meta.main) {
       const text = await new Response(p.stdout).text()
       if ((await p.exited) !== 0) throw new Error(`cell ${CELLS[i]!.id} failed`)
       rows[i] = JSON.parse(text) as Row[]
+      save()
       console.error(`${CELLS[i]!.id}: ${rows[i]!.length} runs, ${Math.round((Date.now() - started) / 1000)} s`)
     }
   }
   await Promise.all(Array.from({ length: Number(arg('jobs') ?? 4) }, work))
-  writeFileSync(arg('out')!, `[\n${rows.flat().map((r) => JSON.stringify(r)).join(',\n')}\n]\n`)
 }
