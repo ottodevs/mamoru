@@ -51,6 +51,8 @@ function setup(ops: Partial<StoredOp>[], carried?: object[]) {
     request: async ({ params: [{ method, params }] }: { params: [{ method: string; params: Hex[] }] }) => {
       const r = receiptOf(chain.event ?? { block: 0n, success: true })
       const n = (x: bigint | number) => numberToHex(x)
+      if ((params[0] as string) === 'finalized') chain.reads.push('two:finalized')
+      if ((params[0] as string) === 'finalized' && chain.finalized === 'down') throw new Error('HTTP request failed. Status: 503')
       const at = method !== 'eth_getBlockByNumber' ? 0n : (params[0] as string) === 'finalized' ? BigInt(chain.finalized) : BigInt(params[0]!)
       const says = method === 'eth_getBlockByNumber' ? { number: n(at), hash: BLOCK, timestamp: n(at === chain.finalized ? FIN_TS : FIN_TS - (FIN - at) / 5n) }
         : method === 'eth_call' ? encodeAbiParameters([{ type: 'uint256' }], [nonceAt(BigInt(params[1]!))])

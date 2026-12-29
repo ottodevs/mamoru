@@ -7,8 +7,8 @@
 // What is trusted: that two providers of different operators do not err the same way for ten minutes. No read here proves
 // that one block descends from another, so a provider with several nodes can answer the final block from one chain and a
 // receipt with its header from another. That is why what a pass says is written only once a later one says it again under a
-// later final block, and two of the operator's trusted providers, each asked on its own, say that block is final and have
-// what it rests on: the block and the receipt, or the counts at both ends of the search.
+// later final block, and two of the operator's trusted providers, each asked on its own, have what it rests on: the block
+// and the receipt, or the counts at the ends of the search. The final block of a pass is the lower of theirs.
 
 import { concat, encodeFunctionData, formatLog, isAddressEqual, isHash, keccak256, numberToHex, parseAbiItem, parseEventLogs, stringToHex, TransactionReceiptNotFoundError, zeroAddress, type Address, type Hex, type Log, type PublicClient, type RpcLog } from 'viem'
 import { address, entryPointV07Abi, nonfungiblePositionManagerAbi, type Registry } from '@mamoru/registry'
@@ -38,13 +38,25 @@ type Header = { hash: Hex; timestamp: bigint }
 /** The final block of a pass, and the headers read under it, each once. */
 export type FinalView = Header & { number: bigint; header(n: bigint): Promise<Header> }
 
-/** The final block, refused when it is not behind the head as this chain's are: a provider that serves its newest one as final. */
-export async function finalView(client: Client, chainId: number): Promise<FinalView> {
+/**
+ * The final block of two providers: the lower of theirs, so both have what is under it as final. Refused when one of them
+ * is not behind the head as this chain's are: a provider that serves its newest one as final.
+ */
+export async function finalView(client: Client, both: Asked['both'], chainId: number): Promise<FinalView> {
   const least = FINAL_LAG_SECONDS[chainId]
   if (least === undefined) throw new Error(`how far behind the head a final block of chain ${chainId} is, is not known`)
-  const [head, fin] = await Promise.all([client.getBlock({ blockTag: 'latest' }), client.getBlock({ blockTag: 'finalized' })])
-  const lag = head.timestamp - fin.timestamp
-  if (fin.number > head.number || lag < least) throw new Error(`block ${fin.number} was served as final, ${lag} s behind the head`)
+  const finals = (await both('eth_getBlockByNumber', ['finalized', false])) as ({ number: Hex; hash: Hex; timestamp: Hex } | null)[]
+  if (!finals.length || finals.includes(null)) throw new Error('two providers do not both have a final block')
+  // After theirs: where the final block moves each second, one of them can be ahead of an older head.
+  const head = await client.getBlock({ blockTag: 'latest' })
+  for (const f of finals) {
+    const lag = head.timestamp - BigInt(f!.timestamp)
+    if (least > 0n && lag < least) throw new Error(`block ${BigInt(f!.number)} was served as final, ${lag} s behind the head`)
+  }
+  const low = finals.reduce((a, b) => (BigInt(b!.number) < BigInt(a!.number) ? b : a))!
+  if (BigInt(low.number) > head.number) throw new Error(`block ${BigInt(low.number)} was served as final, past the head`)
+  const fin = await client.getBlock({ blockNumber: BigInt(low.number) })
+  if (fin.hash.toLowerCase() !== low.hash.toLowerCase()) throw new Error(`block ${fin.number} is not the one that was served as final`)
   const headers = new Map<bigint, Promise<Header>>([[fin.number, Promise.resolve(fin)]])
   const header = (n: bigint) => headers.get(n) ?? (headers.set(n, client.getBlock({ blockNumber: n })), headers.get(n)!)
   return { number: fin.number, hash: fin.hash, timestamp: fin.timestamp, header }
@@ -64,8 +76,11 @@ export type Stranded = {
   logs?: Hex
   /** What a first pass said, when it had read it (ms), and its final block: the transaction it is in, or the digest of the search up to that block. */
   seen?: { said: string; at: number; final: string; hash: Hex; tx?: Hex; logs?: Hex }
-  /** Why the last search did not hold together, how many in a row said so, and when (ms). It outlives what that search found. */
-  lost?: { why: string; times: number; at: number }
+  /**
+   * Why the last search did not hold together, how many in a row said so, and when (ms). It outlives what that search found,
+   * and goes when one says something; `said`: not then, as what had been said before could not be found again.
+   */
+  lost?: { why: string; times: number; at: number; said?: true }
 }
 
 /** One UserOperationEvent of the account, whole. */
@@ -100,6 +115,10 @@ class Lost extends Error {}
 
 const sayOf = (e: OpEvent) => JSON.stringify([e.hash, `${e.nonce}`, e.success, e.logIndex, `${e.block}`, e.blockHash.toLowerCase(), e.txHash.toLowerCase()])
 const placeOf = (nonce: bigint) => BigInt.asUintN(64, nonce)
+/** A reason without its numbers: each search has other blocks in it. */
+const kindOf = (why: string) => why.replace(/0x[0-9a-f]+|\d+/gi, '#')
+/** Two providers did not both answer a read. */
+class Unanswered extends Error {}
 const drop = (mark: Stranded, keys = Object.keys(mark)) => {
   for (const k of keys) delete mark[k as keyof Stranded]
 }
@@ -126,16 +145,16 @@ export async function strandedVerdict(p: Asked): Promise<Verdict> {
   if (mark.lost && mark.lost.times > 1 && p.clock() - mark.lost.at < Math.min(LOST_WAIT_MS, STRANDED_AGAIN_MS * 2 ** (mark.lost.times - 1))) return again(mark.lost.why)
   const first = mark.seen
   if (first && p.clock() - first.at < STRANDED_AGAIN_MS) return 'waits'
-  // One provider serves the final block: it can stand still for long, or be behind one that another served before.
+  // It can stand still for long, or be behind the one of an earlier pass when another provider is asked.
   const [after, read] = [first ? BigInt(first.final) + 1n : 0n, BigInt(mark.to ?? 0)]
   const from = after > read ? after : read
-  if (view.number < from) return { waits: `for a final block from ${from} on` }
+  if (view.number < from) return { waits: `for two providers to have block ${from} as final` }
 
   const entryPoint = address('EntryPointV07', registry)
   /** Whether this block is final; throws when the chain has another one at that height. */
-  const settled = async (at: { blockNumber: bigint; blockHash: Hex }): Promise<boolean> => {
+  const settled = async (at: { blockNumber: bigint; blockHash: Hex }, Fault: new (why: string) => Error = Error): Promise<boolean> => {
     if (at.blockNumber > view.number) return false
-    if ((await view.header(at.blockNumber)).hash.toLowerCase() !== at.blockHash.toLowerCase()) throw new Error(`block ${at.blockNumber} of a receipt or a log is not the one on the chain`)
+    if ((await view.header(at.blockNumber)).hash.toLowerCase() !== at.blockHash.toLowerCase()) throw new Fault(`block ${at.blockNumber} of a receipt or a log is not the one on the chain`)
     return true
   }
   type Receipt = { blockNumber: bigint; blockHash: Hex; transactionHash: Hex; logs: Log[] }
@@ -166,20 +185,13 @@ export async function strandedVerdict(p: Asked): Promise<Verdict> {
 
   /** The two providers have it too. One that says something else, or does not answer: nothing is written, and it is asked again. */
   const both = async (what: string, method: string, params: unknown[], same: (x: never) => boolean) => {
-    const answers = await p.both(method, params)
+    const answers = await p.both(method, params).catch((e: Error) => { throw new Unanswered(e.message) })
     if (!answers.length || !answers.every((x) => x !== null && same(x as never))) throw new Error(`two providers do not both have ${what}`)
   }
   const bothBlock = async (n: bigint) => {
     const h = await view.header(n)
     await both(`block ${n} as it was read`, 'eth_getBlockByNumber', [numberToHex(n), false], (b: { number: Hex; hash: Hex; timestamp: Hex }) => BigInt(b.number) === n && b.hash.toLowerCase() === h.hash.toLowerCase() && BigInt(b.timestamp) === h.timestamp)
   }
-  /** Whether each of them has block `n` as final: the final block of a pass is what one provider says. */
-  const bothFinal = async (n: bigint): Promise<boolean> => {
-    let least = view.number
-    await both('a final block', 'eth_getBlockByNumber', ['finalized', false], (b: { number: Hex }) => ((least = BigInt(b.number) < least ? BigInt(b.number) : least), true))
-    return least >= n
-  }
-  const notFinal = (n: bigint): Verdict => ({ waits: `for two providers to have block ${n} as final` })
   const bothReceipt = (tx: Hex, holds: (r: Receipt) => boolean) =>
     both(`the receipt of ${tx} as it was read`, 'eth_getTransactionReceipt', [tx], (r: { blockNumber: Hex; blockHash: Hex; transactionHash: Hex; logs: RpcLog[] }) =>
       holds({ blockNumber: BigInt(r.blockNumber), blockHash: r.blockHash, transactionHash: r.transactionHash, logs: r.logs.map((l) => formatLog(l) as Log) }))
@@ -191,6 +203,8 @@ export async function strandedVerdict(p: Asked): Promise<Verdict> {
   /** What a pass says first: kept, for a later one to find again. */
   const say = (said: string, more: { tx: Hex } | { logs: Hex }): Verdict => {
     mark.seen = { said, at: p.clock(), final: view.number.toString(), hash: view.hash, ...more }
+    // Kept, a provider that says it and then contradicts it would cost whole searches for ever.
+    if (!mark.lost?.said) delete mark.lost
     return 'waits'
   }
   const unknown = (why: string): Verdict => {
@@ -200,11 +214,11 @@ export async function strandedVerdict(p: Asked): Promise<Verdict> {
   const chunk = LOG_CHUNK[p.chainId] ?? 1_000n
   const since = p.since || 1n
   const stored = Date.parse(row.updatedAt)
+  // The time of a row moves with each change of its code: it is when it was signed only while it still says so.
+  const signed = row.code === 'OP_SIGNED' ? stored / 1000 - STRANDED_SLACK_SECONDS : NaN
   /** A block from before it was signed. */
   const startOf = async (): Promise<bigint> => {
     if (prepared !== undefined) return prepared
-    // The time of a row moves with each change of its code: it is when it was signed only while it still says so.
-    const signed = row.code === 'OP_SIGNED' ? stored / 1000 - STRANDED_SLACK_SECONDS : NaN
     let [lo, hi] = [since, view.number]
     if (Number.isNaN(signed) || Number((await view.header(lo)).timestamp) > signed) return lo
     // By the time of the blocks, to less than a page: how many there are in an hour has changed.
@@ -224,9 +238,8 @@ export async function strandedVerdict(p: Asked): Promise<Verdict> {
     }
     if (first?.tx) {
       const r = await receiptOf(first.tx)
-      const landed = r && (await settled(r)) ? eventsIn(r).find((e) => sayOf(e) === first.said) : undefined
+      const landed = r && (await settled(r, Lost)) ? eventsIn(r).find((e) => sayOf(e) === first.said) : undefined
       if (!landed) throw new Lost(`what an earlier pass read in ${first.tx} is not there`)
-      if (!(await bothFinal(landed.block))) return notFinal(landed.block)
       await bothBlock(landed.block)
       await bothReceipt(first.tx, (x) => eventsIn(x).some((e) => sayOf(e) === first.said))
       return verdictOf(landed)
@@ -244,7 +257,11 @@ export async function strandedVerdict(p: Asked): Promise<Verdict> {
       mark.from = since.toString()
       mark.before = (await countedBefore().catch(() => undefined))?.toString()
     }
-    if (spent()) return unknown(`its nonce was spent before block ${mark.from}, the first one known of its account`)
+    if (spent()) {
+      // Read again the next time: one provider said it.
+      drop(mark, ['before'])
+      return unknown(`its nonce was spent before block ${mark.from}, the first one known of its account`)
+    }
     let done = {
       to: mark.to === undefined ? BigInt(mark.from) - 1n : BigInt(mark.to),
       lanes: mark.lanes ?? (mark.before === undefined ? {} : { [lane.toString()]: (BigInt(mark.before) - 1n).toString() }),
@@ -295,12 +312,16 @@ export async function strandedVerdict(p: Asked): Promise<Verdict> {
     if (row.state !== 'submitted') return unknown('it is closed, and did not land since')
     if (Number.isNaN(stored)) return unknown('its row has no time that can be read')
     if (Number(view.timestamp) * 1000 <= stored) return 'waits'
-    // Neither its nonce nor a block of its own says that the search began early enough, and the time of its row says it did not.
-    if (nonce === undefined && prepared === undefined && Number((await view.header(BigInt(mark.from))).timestamp) * 1000 > stored) return unknown(`it is older than block ${mark.from}, the first one known of its account`)
     if (mark.before === undefined) {
       const why = await countedBefore().then(() => null, (e: Error) => e.message.split('\n')[0])
       if (why === null) throw new Lost(`how many ops the account had before block ${mark.from} can be read now`)
       return unknown(`how many ops the account had before block ${mark.from} is served by no provider: ${why}`)
+    }
+    // Without its nonce or the block it was prepared in, it has to be signed after the search began, or its lane empty until then.
+    const bare = nonce === undefined && prepared === undefined
+    if (bare && mark.before !== '0' && !(Number((await view.header(BigInt(mark.from))).timestamp) <= signed)) {
+      if (BigInt(mark.from) > since) throw new Lost(`the search from block ${mark.from} on may have begun after it was signed`)
+      return unknown(`nothing says that it was signed after block ${mark.from}, the first one known of its account`)
     }
 
     // It never will land as an op that does something when its time is over with its nonce unspent, or when what it takes out is
@@ -317,22 +338,26 @@ export async function strandedVerdict(p: Asked): Promise<Verdict> {
       drop(mark, ['before', 'to', 'hash', 'lanes', 'logs'])
       return say(said, { logs: done.logs })
     }
-    // That it did not land rests on every block of the search, so on the last one, and on the counts at both ends of it.
-    if (!(await bothFinal(view.number))) return notFinal(view.number)
+    // That it did not land rests on every block of the search, so on the last one, and on the count there.
     await bothBlock(view.number)
     if (burn) {
       const same = (r: Receipt) => r.blockNumber === burn.blockNumber && [[r.blockHash, burn.blockHash], [r.transactionHash, burn.transactionHash]].every(([a, b]) => a!.toLowerCase() === b!.toLowerCase())
       await bothBlock(burn.blockNumber)
       await bothReceipt(burn.transactionHash, (r) => same(r) && burnsIn(r, row.tokenId!) && !eventsIn(r).some((e) => e.hash === hash))
     }
-    await bothCount(BigInt(mark.before), BigInt(mark.from) - 1n)
     await bothCount(next, view.number)
+    // That count says of a known nonce that nothing took it. Of one that is not known, only that nothing is missing since the first one.
+    if (nonce === undefined) {
+      if (bare) await bothBlock(BigInt(mark.from))
+      const start = await bothCount(BigInt(mark.before), BigInt(mark.from) - 1n).catch((e) => { if (e instanceof Unanswered) return e; throw e })
+      if (start) return { waits: `for two providers to serve how many ops the account had before block ${mark.from}` }
+    }
     return { over: 'RECON_UNINCLUDABLE', why: burn ? `its position was burned in block ${burn.blockNumber}, and it did not land up to ${view.number}` : `nonce unspent at finalized block ${view.number}, past its on-chain expiry ${carried!.expiresAt}` }
   } catch (e) {
     if (!(e instanceof Lost)) throw e
-    const times = mark.lost?.why === e.message ? mark.lost.times + 1 : 1
+    const times = mark.lost && kindOf(mark.lost.why) === kindOf(e.message) ? mark.lost.times + 1 : 1
     drop(mark)
-    Object.assign(mark, { of, lost: { why: e.message, times, at: p.clock() } })
+    Object.assign(mark, { of, lost: { why: e.message, times, at: p.clock(), ...(first && { said: true }) } })
     if (times === 1) throw e
     return again(e.message)
   }

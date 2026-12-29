@@ -49,7 +49,7 @@ export function world(over: { row?: Partial<StrategyRow> | null; acc?: Partial<A
   let row: StrategyRow | null = over.row === null ? null : { id: 5, env: 'prod', strategy: 'policy', policyId: V9, approvedAt: '2026-12-27T00:00:00Z', ...over.row }
   const op = new Operator({ chainId: 8453, registry: baseRegistry, live: true, rpcUrl: '', bundlerUrl: '', policy: V9_DEPLOYED, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, strategies: { strategyOf: () => row, heldChoiceOf: () => row && { id: row.id, strategy: row.strategy, policyId: row.policyId, kept: false } } } as never, {} as never, {} as never, { state: { accounts: {} }, save: () => {} } as never)
   const born = BigInt(Math.floor(Date.now() / 1_000))
-  const chain = { owner: 0n, engine: 4n, safe: 10n, forks: new Map<bigint, string>(), time: (n: bigint) => born - BigInt(36 * DAY + 60) + n, left: [9_000n * U, 45_000n * U] as [bigint, bigint], reads: 0, down: false, head: 1_000n, final: 900n, finalLag: 900, pages: [] as [bigint, bigint][], receipts: new Map<string, { blockNumber: bigint; blockHash: string; transactionHash: string; logs: unknown[] }>(), asked: [] as string[], providers: [(x) => x, (x) => x] as ((answer: any, method: string, params: unknown[]) => unknown)[] }
+  const chain = { owner: 0n, engine: 4n, safe: 10n, forks: new Map<bigint, string>(), time: (n: bigint) => born - BigInt(36 * DAY + 7_200) + n, left: [9_000n * U, 45_000n * U] as [bigint, bigint], reads: 0, down: false, head: 1_000n, final: 900n, finalLag: 900, pages: [] as [bigint, bigint][], receipts: new Map<string, { blockNumber: bigint; blockHash: string; transactionHash: string; logs: unknown[] }>(), asked: [] as string[], providers: [(x) => x, (x) => x] as ((answer: any, method: string, params: unknown[]) => unknown)[] }
   /** The time each final block was served with. */
   const finals = new Map<bigint, bigint>()
   const o = op as unknown as Record<string, never> & {
@@ -72,6 +72,7 @@ export function world(over: { row?: Partial<StrategyRow> | null; acc?: Partial<A
   const raw = (method: string, params: unknown[]): unknown => {
     if (method === 'eth_getBlockByNumber') {
       const n = params[0] === 'finalized' ? chain.final : BigInt(params[0] as Hex)
+      if (params[0] === 'finalized') finals.set(n, BigInt(Math.floor(Date.now() / 1_000) - chain.finalLag))
       return hex({ number: n, hash: chain.forks.get(n) ?? hashOf(n), timestamp: finals.get(n) ?? chain.time(n) })
     }
     if (method === 'eth_getTransactionReceipt') return hex(chain.receipts.get((params[0] as string).toLowerCase())) ?? null

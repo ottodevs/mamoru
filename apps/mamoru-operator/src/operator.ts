@@ -7960,7 +7960,7 @@ export class Operator {
       throw new HttpError(409, 'ONE_AUTH_NO_RENEWAL', 'this account runs on one approval that does not expire: there is nothing to renew')
     }
     // What was true of the account when it was prepared is asked again: a renewal or a bridge may have come in between.
-    if (this.strandedForHold(acc, kind, p)) throw operationSettling()
+    if (this.strandedForHold(acc, p.kind, p)) throw operationSettling()
     if (p.strategyMove) await this.strategyMoveTarget(acc, p.policyId)
     else if (kind === 'renew' && p.policyId !== undefined && p.policyId !== this.renewTarget(acc)) {
       this.prepared.delete(p.prepareId)
@@ -12869,13 +12869,13 @@ export class Operator {
     if (!rows.length) return 0
     // The time of what is read, not of the pass: a search takes minutes, and its first read can.
     const began = Date.now()
-    const view = await finalView(this.client, this.cfg.chainId)
+    const both = (method: string, params: unknown[]) => this.client.request({ method: TWO_PROVIDERS_METHOD as never, params: [{ method, params }] as never }) as Promise<unknown[]>
+    const view = await finalView(this.client, both, this.cfg.chainId)
     const pages = { left: STRANDED_PAGES }
     const clock = () => at + Date.now() - began
-    const both = (method: string, params: unknown[]) => this.client.request({ method: TWO_PROVIDERS_METHOD as never, params: [{ method, params }] as never }) as Promise<unknown[]>
     const lane = sessionNonceKey(ENGINE_NONCE_LANE, address('SmartSession', this.cfg.registry))
-    // Each Start moves historyFromBlock to its own block, past what the ones before it left unsettled.
-    const since = acc.ops.reduce((least, o) => (o.block !== undefined && BigInt(o.block) < least ? BigInt(o.block) : least), BigInt(acc.historyFromBlock))
+    // Each Start moves historyFromBlock to its own block, past what the ones before it left unsettled. No op lands in block 0.
+    const since = acc.ops.reduce((least, o) => (o.block && BigInt(o.block) < least ? BigInt(o.block) : least), BigInt(acc.historyFromBlock))
     const looks: { opId: string; read: string; mark: Stranded; verdict: Verdict }[] = []
     for (const stored of rows) {
       if (pages.left <= 0) break

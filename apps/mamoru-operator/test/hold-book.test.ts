@@ -29,6 +29,13 @@ describe('dueOf (HB-10)', () => {
     // The first of them says nothing of what it bought.
     expect(dueOf(open(), [row({ ...lost, hold: undefined }), row(lost), row(lost)], 130)).toBe(2_000n * U)
     expect(dueOf(open(), [row(), buy(111, 500, { userOpHash: `0x${'cd'.repeat(32)}` })], 130)).toBe(1_500n * U)
+    // One row kept the size it was sent with and the other only what was asked: 600 was spent, in whatever order they are.
+    const rows = [row(), row({ quotedIn: usd(600) }), row({ amountIn: usd(800) })]
+    for (const order of [rows, rows.toReversed(), [rows[1]!, rows[0]!, rows[2]!]]) expect(dueOf(open(), order, 130)).toBe(2_400n * U)
+    // Bought at 111 or at 115, as its rows say: before a deposit is counted at 112, and before what cuts it at 113.
+    const at = [row({ block: 115 }), row({ block: 111 })]
+    const later = open({ due: usd(500), added: [{ block: 112, amount: usd(900) }] })
+    for (const order of [at, at.toReversed()]) expect(dueOf(later, order, 130)).toBe(900n * U)
   })
   test('a sale, a vault redeem and any other swap take nothing', () => {
     const sale = buy(110, 0, { tokenIn: 'cbBTC', tokenOut: 'USDC', amountIn: '1000000' })
