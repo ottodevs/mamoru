@@ -96,7 +96,7 @@ test('an account that could not be read whole, with a recovery seen on it: that 
 const waits = (page: Page, days: number) =>
   page.evaluate((d) => {
     const at = Date.now() + d * 86_400_000
-    const requests = [{ chainId: 8453, chain: 'Base', safe: '0x0', startedAt: new Date(at - 7 * 86_400_000).toISOString(), executeAfter: new Date(at).toISOString(), ours: false }]
+    const requests = [{ chainId: 8453, chain: 'Base', safe: '0x0', module: '0x088f6cfd8bb1ddb1bb069ccb3fc1a98927d233f2', startedAt: new Date(at - 7 * 86_400_000).toISOString(), executeAfter: new Date(at).toISOString(), ours: false }]
     ;(globalThis as { fixtureRecovery?: unknown }).fixtureRecovery = { requests }
   }, days)
 

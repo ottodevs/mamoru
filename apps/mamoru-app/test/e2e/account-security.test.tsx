@@ -415,24 +415,23 @@ describe('a prepared add, checked in the browser before the passkey signs', () =
   test('a cancel prepare is checked to be the cancel alone', async () => {
     const c = cancelRecoveryTx(7n, RECOVERY_MODULE)
     const shown = { module: RECOVERY_MODULE }
-    const guardianStatus = async () => status(0)
     const ok: GuardianToSign = { prepareId: 'c', action: 'cancel', safe: SAFE, chainId: 8453, safeTxHash: safeTxHashOf(SAFE, 8453, c), tx: { to: c.to, value: '0', data: c.data, operation: c.operation, nonce: '7' }, expiresAt: new Date(Date.now() + 60_000).toISOString() }
-    expect(await prepareCancel({ guardianStatus, guardianCancelPrepare: async () => ok }, FIXTURE_ACCOUNT_KEY, SAFE, shown)).toEqual({ module: RECOVERY_MODULE, prepared: ok })
+    expect(await prepareCancel({ guardianCancelPrepare: async () => ok }, FIXTURE_ACCOUNT_KEY, SAFE, shown)).toEqual({ module: RECOVERY_MODULE, prepared: ok })
     // The one on screen: its module and its end. A prepare that ends at another time is of a recovery the owner was not shown.
     const due = '1900000000'
-    expect((await prepareCancel({ guardianStatus, guardianCancelPrepare: async () => ({ ...ok, executeAfter: due }) }, FIXTURE_ACCOUNT_KEY, SAFE, { ...shown, due })).module).toBe(RECOVERY_MODULE)
-    await expect(prepareCancel({ guardianStatus, guardianCancelPrepare: async () => ({ ...ok, executeAfter: '1900000001' }) }, FIXTURE_ACCOUNT_KEY, SAFE, { ...shown, due })).rejects.toThrow(NOT_CONFIRMED)
+    expect((await prepareCancel({ guardianCancelPrepare: async () => ({ ...ok, executeAfter: due }) }, FIXTURE_ACCOUNT_KEY, SAFE, { ...shown, due })).module).toBe(RECOVERY_MODULE)
+    await expect(prepareCancel({ guardianCancelPrepare: async () => ({ ...ok, executeAfter: '1900000001' }) }, FIXTURE_ACCOUNT_KEY, SAFE, { ...shown, due })).rejects.toThrow(NOT_CONFIRMED)
     // It says no end, and the status named the module: it may be a later recovery there. From an operator that knew one module, it is as before.
-    await expect(prepareCancel({ guardianStatus, guardianCancelPrepare: async () => ok }, FIXTURE_ACCOUNT_KEY, SAFE, { ...shown, due })).rejects.toThrow(NOT_CONFIRMED)
-    expect((await prepareCancel({ guardianStatus, guardianCancelPrepare: async () => ok }, FIXTURE_ACCOUNT_KEY, SAFE, { module: undefined, due })).module).toBe(RECOVERY_MODULE)
+    await expect(prepareCancel({ guardianCancelPrepare: async () => ok }, FIXTURE_ACCOUNT_KEY, SAFE, { ...shown, due })).rejects.toThrow(NOT_CONFIRMED)
+    expect((await prepareCancel({ guardianCancelPrepare: async () => ok }, FIXTURE_ACCOUNT_KEY, SAFE, { module: undefined, due })).module).toBe(RECOVERY_MODULE)
     const add: GuardianToSign = { ...ok, tx: { to: tx.to, value: '0', data: tx.data, operation: 0, nonce: '7' }, safeTxHash: safeTxHashOf(SAFE, 8453, tx) }
-    await expect(prepareCancel({ guardianStatus, guardianCancelPrepare: async () => add }, FIXTURE_ACCOUNT_KEY, SAFE, shown)).rejects.toThrow(NOT_CONFIRMED)
+    await expect(prepareCancel({ guardianCancelPrepare: async () => add }, FIXTURE_ACCOUNT_KEY, SAFE, shown)).rejects.toThrow(NOT_CONFIRMED)
     // A valid guardian setup (enable the module, add a guardian), honestly hashed, sent as the answer to a cancel prepare:
     // refused whether it says 'setup' or poses as 'cancel'.
     const g = guardianSetupTx(SAFE, getAddress(FILE), 7n, { registry: baseRegistry })
     const setup: GuardianToSign = { ...ok, action: 'setup', guardian: getAddress(FILE), tx: { to: g.to, value: '0', data: g.data, operation: g.operation, nonce: '7' }, safeTxHash: safeTxHashOf(SAFE, 8453, g) }
     for (const p of [setup, { ...setup, action: 'cancel' as const }]) {
-      await expect(prepareCancel({ guardianStatus, guardianCancelPrepare: async () => p }, FIXTURE_ACCOUNT_KEY, SAFE, shown)).rejects.toThrow(NOT_CONFIRMED)
+      await expect(prepareCancel({ guardianCancelPrepare: async () => p }, FIXTURE_ACCOUNT_KEY, SAFE, shown)).rejects.toThrow(NOT_CONFIRMED)
     }
     // The cancel itself, but labelled otherwise, on another chain or Safe, with another hash, or as a delegatecall.
     for (const p of [{ ...ok, action: 'setup' as const }, { ...ok, chainId: 143 }, { ...ok, safe: WALLET }, { ...ok, safeTxHash: `0x${'00'.repeat(32)}` as `0x${string}` }, { ...ok, tx: { ...ok.tx, operation: 1 as const } }]) {

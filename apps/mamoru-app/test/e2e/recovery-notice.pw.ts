@@ -6,7 +6,7 @@ import { FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
 
 test.use({ actionTimeout: 15_000 })
 const DAY = 86_400_000
-const request = (days: number) => ({ chainId: 8453, chain: 'Base', safe: FIXTURE_ADDRESS.toLowerCase(), startedAt: new Date(Date.now() - DAY).toISOString(), executeAfter: new Date(Date.now() + days * DAY).toISOString(), ours: false })
+const request = (days: number) => ({ chainId: 8453, chain: 'Base', safe: FIXTURE_ADDRESS.toLowerCase(), module: '0x088f6cfd8bb1ddb1bb069ccb3fc1a98927d233f2', startedAt: new Date(Date.now() - DAY).toISOString(), executeAfter: new Date(Date.now() + days * DAY).toISOString(), ours: false })
 type Listed = ReturnType<typeof request>
 type Held = { requests?: Listed[]; answer?: Promise<void>; open?: () => void }
 

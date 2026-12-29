@@ -56,8 +56,8 @@ export function useRecoveryRequests(accountKey: string | undefined) {
 }
 
 type Flow = { kind: 'idle' } | { kind: 'busy'; what: string } | { kind: 'ready'; prepared: ReadyCancel } | { kind: 'error'; text: string }
-/** One request: another one on the same Safe has another date. */
-const recoveryIdOf = (r: RecoveryRequestView) => `${r.chainId}:${r.safe.toLowerCase()}:${r.executeAfter}`
+/** One request: another one on the same Safe has another date, or waits on another recovery module. */
+const recoveryIdOf = (r: RecoveryRequestView) => `${r.chainId}:${r.safe.toLowerCase()}:${r.module.toLowerCase()}:${r.executeAfter}`
 
 /** One cancelled from this page: `at`, when the cancel went through; `told`, once the owner has gone on to Security or another request waited there. */
 export type CancelledRequest = { request: RecoveryRequestView; at: number; told: boolean }
@@ -136,7 +136,7 @@ export function RecoveryNotice({ requests, off, accountKey, cancelOn, onCancelle
       setMod(m)
       // The request went, or the account changed, while the code came: no prepare goes out.
       if (!live()) return { kind: 'idle' }
-      return { kind: 'ready', prepared: await m.prepareCancel(api, accountKey, cancelOn, { executeAfter: request.executeAfter }) }
+      return { kind: 'ready', prepared: await m.prepareCancel(api, accountKey, cancelOn, { module: request.module, due: String(Math.floor(Date.parse(request.executeAfter) / 1000)) }) }
     })
   const approve = (request: RecoveryRequestView, prepared: ReadyCancel) =>
     mod &&

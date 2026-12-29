@@ -84,9 +84,10 @@ export type SessionView = {
 /**
  * otto/mamoru#512: a recovery request pending on one of the owner's Safes (the recovery module, the recovery file as
  * guardian), as the operator's watch last read it. GET /api/accounts/<key>/recovery-requests, behind recovery_alert_banner.
- * `startedAt` and `executeAfter` are ISO times; from `executeAfter` on anyone can finalize it.
+ * `startedAt` and `executeAfter` are ISO times; from `executeAfter` on anyone can finalize it. `module` (otto/mamoru#615), in lower
+ * case: the recovery module it waits on. Two on one Safe are each on their own, and its cancel names it.
  */
-export type RecoveryRequestView = { chainId: number; chain: string; safe: string; startedAt: string; executeAfter: string; ours: boolean }
+export type RecoveryRequestView = { chainId: number; chain: string; safe: string; module: string; startedAt: string; executeAfter: string; ours: boolean }
 export type RecoveryRequestsView = { requests: RecoveryRequestView[] }
 
 /**

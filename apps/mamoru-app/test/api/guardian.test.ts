@@ -281,10 +281,10 @@ describe('recovery file as guardian, Worker side (#512)', () => {
     const w = world()
     const o = await w.owner()
     const safe = (w.h.db.raw.query('SELECT address FROM accounts WHERE account_key = ?').get(o.accountKey) as { address: string }).address.toLowerCase()
-    for (const end of [1_798_000_000, 1_799_000_000]) w.h.db.raw.query("INSERT INTO recovery_requests (chain_id, safe, execute_after, account_key, started_at, new_owners, status, first_seen_at, updated_at) VALUES (8453, ?, ?, ?, 1, '[]', 'pending', 'x', 'x')").run(safe, end, o.accountKey)
-    w.answers({ status: 200, body: { state: 'done', cancelled: { module: LONG, executeAfter: '1798000000' }, status: { state: 'deployed', chainId: 8453, safe, request: null } } })
+    for (const end of [1_798_000_000, 1_799_000_000]) w.h.db.raw.query("INSERT INTO recovery_requests_by_module (chain_id, safe, module, execute_after, account_key, started_at, new_owners, status, first_seen_at, updated_at) VALUES (8453, ?, ?, ?, ?, 1, '[]', 'pending', 'x', 'x')").run(safe, LONG.toLowerCase(), end, o.accountKey)
+    w.answers({ status: 200, body: { state: 'done', action: 'cancel', cancelled: { module: LONG, executeAfter: '1798000000' }, status: { state: 'deployed', chainId: 8453, safe, request: null } } })
     expect((await o.post('/cancel', { prepareId: 'p1', authenticatorData: 'a', clientDataJSON: 'b', signature: 'c' })).status).toBe(200)
-    expect(w.h.db.raw.query('SELECT execute_after AS at FROM recovery_requests WHERE cancel_claimed_at IS NOT NULL').all()).toEqual([{ at: 1_798_000_000 }])
+    expect(w.h.db.raw.query('SELECT execute_after AS at FROM recovery_requests_by_module WHERE cancel_claimed_at IS NOT NULL').all()).toEqual([{ at: 1_798_000_000 }])
   })
 
   test('otto/mamoru#493: the status names a second passkey backup as unusable (no key kept); a wallet backup is not', async () => {
