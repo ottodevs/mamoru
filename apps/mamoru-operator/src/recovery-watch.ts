@@ -16,7 +16,7 @@ import { aggregateReads, contractRead, multicall3Of } from '@mamoru/rpc'
 import type { Address } from '@mamoru/domain'
 import { safeAbi, type Registry } from '@mamoru/registry'
 import { SENTINEL } from '@mamoru/account/backup-owner'
-import { RECOVERY_MODULE, recoveryModulePin, recoveryModules, socialRecoveryModuleAbi, unknownModules, type GuardianRead, type RecoveryRequest } from '@mamoru/account/guardian'
+import { RECOVERY_MODULE, recoveryModules, socialRecoveryModuleAbi, unknownModules, type GuardianRead, type RecoveryRequest } from '@mamoru/account/guardian'
 
 /** How long an ended request stays listed (the Worker edits its alert and closes the banner from it). */
 export const RECOVERY_WATCH_KEEP_MS = 30 * 24 * 60 * 60_000
@@ -29,7 +29,7 @@ export type WatchedRecovery = {
   newThreshold: string
   /** Unix seconds, from the module: from then on anyone can finalize it. */
   executeAfter: string
-  /** Unix seconds, when the request landed: `executeAfter` less the wait of the module it is on, or when it was first seen if the registry has no such module any more. */
+  /** Unix seconds, when the request landed: `executeAfter` less the wait of the module it is on, or when it was first seen while that wait is not known (`waitOf`). */
   startedAt: string
   /** The module's nonce read with the request (already moved past the request's own). */
   recoveryNonce: string
@@ -59,12 +59,13 @@ export const watchedModule = (e: Pick<WatchedRecovery, 'module'>): Address => ge
 
 /**
  * One read of one Safe, on one recovery module, against what the watch holds for it there. Pure: returns the entries to keep
- * and what changed. `ours` says whether a request on chain is the one the account's relayed record names.
+ * and what changed. `ours` says whether a request on chain is the one the account's relayed record names. `waitOf`: the wait of a
+ * module, in seconds, once its code was read; undefined before, or when it is not the pinned one. A date is put right once it is known.
  */
 export function stepWatch(
   prev: readonly WatchedRecovery[],
   read: GuardianRead,
-  at: { chainId: number; safe: Address; registry: Registry; nowMs: number; ours: (r: RecoveryRequest) => boolean },
+  at: { chainId: number; safe: Address; waitOf: (module: Address) => number | undefined; nowMs: number; ours: (r: RecoveryRequest) => boolean },
 ): { next: WatchedRecovery[]; events: WatchEvent[]; changed: boolean } {
   const iso = new Date(at.nowMs).toISOString()
   let next = prev.map((e) => ({ ...e }))
@@ -79,10 +80,13 @@ export function stepWatch(
   if (read.kind !== 'safe') return { next, events, changed }
   const pending = next.find((e) => e.status === 'pending' && e.chainId === at.chainId && isAddressEqual(e.safe as Address, at.safe) && isAddressEqual(watchedModule(e), read.module))
   const req = read.request
+  const wait = at.waitOf(read.module)
+  const began = (due: bigint) => (wait === undefined ? undefined : due > BigInt(wait) ? due - BigInt(wait) : 0n)
   if (pending && req && sameRequest(pending, req)) {
     const ours = at.ours(req)
-    if (ours !== pending.ours) {
-      pending.ours = ours
+    const startedAt = began(req.executeAfter)?.toString() ?? pending.startedAt
+    if (ours !== pending.ours || startedAt !== pending.startedAt) {
+      Object.assign(pending, { ours, startedAt })
       changed = true
     }
     return { next, events, changed }
@@ -97,9 +101,8 @@ export function stepWatch(
     changed = true
   }
   if (req) {
-    const wait = recoveryModulePin(read.module, at.registry)?.waitSeconds
     const seen = BigInt(Math.floor(at.nowMs / 1000))
-    const startedAt = wait === undefined ? (seen < req.executeAfter ? seen : req.executeAfter) : req.executeAfter > BigInt(wait) ? req.executeAfter - BigInt(wait) : 0n
+    const startedAt = began(req.executeAfter) ?? (seen < req.executeAfter ? seen : req.executeAfter)
     const entry: WatchedRecovery = {
       chainId: at.chainId,
       safe: getAddress(at.safe),

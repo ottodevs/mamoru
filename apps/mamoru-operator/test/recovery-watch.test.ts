@@ -3,7 +3,7 @@ import { decodeFunctionData, encodeFunctionResult, getAddress, isAddressEqual, p
 import type { AccountContext, Address } from '@mamoru/domain'
 import { address, baseRegistry, ethereumRegistry, monadRegistry, safeAbi, type Registry } from '@mamoru/registry'
 import { POLICIES } from '@mamoru/policy'
-import { RECOVERY_MODULE, recoveryModule, socialRecoveryModuleAbi, type GuardianRead } from '@mamoru/account/guardian'
+import { recoveryModulePin, RECOVERY_MODULE, recoveryModule, socialRecoveryModuleAbi, type GuardianRead } from '@mamoru/account/guardian'
 import { multicall3Abi } from '@mamoru/rpc'
 import { Operator, type OperatorConfig } from '../src/operator.ts'
 import type { Relayer } from '../src/relayer.ts'
@@ -41,7 +41,7 @@ function safeRead(o: { owners?: Address[]; request?: { executeAfter: bigint; new
   } as unknown as GuardianRead
 }
 
-const at = (nowMs = T0, ours = false) => ({ chainId: 8453, safe: SAFE, registry: baseRegistry, nowMs, ours: () => ours })
+const at = (nowMs = T0, ours = false, known = true) => ({ chainId: 8453, safe: SAFE, waitOf: (m: Address) => (known ? recoveryModulePin(m, baseRegistry)?.waitSeconds : undefined), nowMs, ours: () => ours })
 const started = () => stepWatch([], safeRead({ request: { executeAfter: DUE, newOwners: [NEW] } }), at()).next
 
 describe('stepWatch: one entry per request, the chain decides how it ends (#512)', () => {
@@ -123,6 +123,18 @@ describe('stepWatch: one entry per request, the chain decides how it ends (#512)
     const request = { executeAfter: BigInt(T0 / 1000) + 100n, newOwners: [NEW] }
     const seen = (nowMs: number) => stepWatch([], safeRead({ request, module: OTHER }), at(nowMs)).next[0]!.startedAt
     expect([seen(T0), seen(T0 + 200_000)]).toEqual([String(T0 / 1000), String(T0 / 1000 + 100)])
+  })
+
+  test('otto/mamoru#613: a module whose code did not check out gives no date: when it was seen, and the right one once its code is read', () => {
+    const due = BigInt(T0 / 1000) + 600_000n
+    const read = safeRead({ request: { executeAfter: due, newOwners: [NEW] } })
+    const seen = stepWatch([], read, at(T0, false, false))
+    expect(seen.next[0]!.startedAt).toBe(String(T0 / 1000))
+    expect(stepWatch(seen.next, read, at(T0 + 60_000, false, false)).changed).toBe(false)
+    const right = stepWatch(seen.next, read, at(T0 + 120_000))
+    expect([right.changed, right.events, right.next[0]!.startedAt, right.next.length]).toEqual([true, [], (due - 604_800n).toString(), 1])
+    // Known once, it stays: a restart that did not read the code yet does not take it back.
+    expect(stepWatch(right.next, read, at(T0 + 180_000, false, false)).changed).toBe(false)
   })
 
   test('an ended entry is dropped after the keep window; a pending one never is', () => {
@@ -397,6 +409,24 @@ describe('Operator.tickRecoveryWatch (#512)', () => {
     // Known for good: a node that fails later says nothing of it.
     codes[FOURTEEN] = undefined
     expect(await w.op.checkRecoveryModules()).toBe(true)
+  })
+
+  test('otto/mamoru#613: a node that does not answer for a module never hides that its code is another: one alert of each, and a request there has the date it was seen', async () => {
+    const due = BigInt(T0 / 1000) + 14n * 86_400n - 600n
+    let answer: (a: string) => Hex | undefined = () => {
+      throw new Error('HTTP 503 https://node.test/key')
+    }
+    const w = world({ codes: (a) => (a === FOURTEEN ? answer(a) : recoveryModuleCode(a as Address)), on: FOURTEEN, request: { executeAfter: due, newOwners: [NEW] } })
+    const alerts = async (i: number) => (await logged(() => w.op.tickRecoveryWatch(() => T0 + i * 300_000))).filter((l) => l.startsWith('[alert] recovery module'))
+    expect(await alerts(0)).toEqual([expect.stringContaining('chain 8453 was not read')])
+    expect(await alerts(1)).toEqual([])
+    expect(w.op.recoveriesView().requests.map((r) => r.startedAt)).toEqual([String(T0 / 1000)])
+    answer = () => '0x6080'
+    expect(await alerts(2)).toEqual([expect.stringContaining('chain 8453 did not check out')])
+    expect(await alerts(3)).toEqual([])
+    answer = (a) => recoveryModuleCode(a as Address)
+    expect(await alerts(4)).toEqual([])
+    expect(w.op.recoveriesView().requests.map((r) => r.startedAt)).toEqual([(due - 14n * 86_400n).toString()])
   })
 
   test("otto/mamoru#615: a request that the team's Safe opened is an alert and a row like anybody's, on each network, with nothing in it that says it is Mamoru's own", async () => {
