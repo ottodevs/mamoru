@@ -35,7 +35,7 @@ export type PasskeysOnSafe = { chainId: number; passkeys: { owner: string; crede
 export type SecurityLevel = 0 | 1 | 2 | 3
 
 /** Why the account is at its level: the first thing missing, or 'complete'. */
-export type SecurityReason = 'held-by-others' | 'recovery-waiting' | 'single-method' | 'no-second-signer' | 'no-recovery-file' | 'no-passkey-backup' | 'complete'
+export type SecurityReason = 'held-by-others' | 'recovery-waiting' | 'unknown-module' | 'single-method' | 'no-second-signer' | 'no-recovery-file' | 'no-passkey-backup' | 'complete'
 
 /** One line of the checklist. */
 export type SecurityItem = { id: 'passkey' | 'second-signer' | 'recovery-file' | 'passkey-backup'; done: boolean }
@@ -65,8 +65,8 @@ export type AccountSecurity =
       passkeyBackup: boolean
       /** The account rule holds. */
       invariant: boolean
-      /** A recovery of this Safe waits: the unix second after which it can be finalized. */
-      recoveryWaiting: { executeAfter: string } | null
+      /** A recovery of this Safe waits: the unix second after which it can be finalized, and the recovery module that holds it. */
+      recoveryWaiting: { executeAfter: string; module?: string } | null
       items: SecurityItem[]
     }
 
@@ -102,19 +102,24 @@ export function accountSecurity(status: SecurityStatus, passkeyBackup: boolean |
   })
   const secondSigner = threshold !== null && threshold >= 1n && BigInt(signing) - threshold >= 1n
   const guardianThreshold = int(status.guardianThreshold)
-  const independent = status.guardians.filter((g) => !owners.includes(g.toLowerCase())).length
+  // otto/mamoru#615: one that is only found on the Safe is somebody's, and nobody has shown Mamoru whose: no way back of the owner's.
+  const found = new Set((status.foundGuardians ?? []).map((g) => g.toLowerCase()))
+  const independent = status.guardians.filter((g) => !owners.includes(g.toLowerCase()) && !found.has(g.toLowerCase())).length
   // The guardians' independence is only taken from the operator's live check (owners outside the account, read now).
   const recoveryFile = status.moduleEnabled && status.guardiansIndependent === true && guardianThreshold !== null && guardianThreshold >= 1n && BigInt(independent) >= guardianThreshold
   const canSign = threshold !== null && threshold >= 1n && BigInt(signing) >= threshold
   // The operator's own count by the same rule must agree: either one saying no is no.
   const invariant = canSign && (secondSigner || recoveryFile) && status.methods.ok
   const backup = passkeyBackup === true
-  const recoveryWaiting = status.request ? { executeAfter: status.request.executeAfter } : null
+  const recoveryWaiting = waitingIn(status.request)
   // Spec 018 RC-38: what the owners count as says nothing when they are not this account's.
   const [level, reason]: [SecurityLevel, SecurityReason] = status.heldByOthers
     ? [0, 'held-by-others']
     : recoveryWaiting
       ? [0, 'recovery-waiting']
+      : // otto/mamoru#615: a module Mamoru does not know can act for the Safe, and may hold a recovery nobody sees.
+        status.moduleProblem
+        ? [0, 'unknown-module']
       : !invariant
         ? [0, 'single-method']
         : !(secondSigner && recoveryFile)
@@ -154,7 +159,7 @@ export const SECURITY_STEPS = ['passkey', 'second-signer', 'recovery-file', 'pas
  * order; the level's name keeps the rule above, so a step out of order may leave it where it is.
  */
 export function levelWith(s: Extract<AccountSecurity, { known: true }>, id: SecurityItem['id']): SecurityLevel {
-  if (s.reason === 'held-by-others' || s.reason === 'recovery-waiting') return 0
+  if (s.reason === 'held-by-others' || s.reason === 'recovery-waiting' || s.reason === 'unknown-module') return 0
   const done = (i: SecurityItem['id']) => i === id || s.items.some((x) => x.id === i && x.done)
   if (!done('passkey')) return 0
   const [signer, recovery] = [done('second-signer'), done('recovery-file')]
@@ -173,12 +178,29 @@ export function securityNotice(s: AccountSecurity | null | undefined): 'urgent' 
 
 // ---- otto/mamoru#594: the signers of the account, and whether one can be removed --------------------------------------
 
+/** The recovery of a status as the owner is shown it: when it ends, and where it waits. */
+const waitingIn = (q: { executeAfter: string; module?: string } | null | undefined) => (q ? { executeAfter: q.executeAfter, ...(q.module ? { module: q.module } : {}) } : null)
+
+/**
+ * otto/mamoru#615: a status that could not be read whole, with a recovery that was seen all the same: only that is known of the
+ * account, so nothing else is set and the level is the one of an account with a recovery waiting. Null: none was seen.
+ */
+export function waitingUnread(status: SecurityStatus | undefined): Extract<AccountSecurity, { known: true }> | null {
+  const recoveryWaiting = status?.state === 'not-read' ? waitingIn(status.request) : null
+  if (!recoveryWaiting) return null
+  const items = (['passkey', 'second-signer', 'recovery-file', 'passkey-backup'] as const).map((id) => ({ id, done: false }))
+  return { known: true, level: 0, reason: 'recovery-waiting', signing: 0, signingOwners: [], unusable: 0, unusableOwners: [], threshold: 0, secondSigner: false, recoveryFile: false, passkeyBackup: false, invariant: false, recoveryWaiting, items }
+}
+
 /** One signer as the security panel lists it. `primary`: the passkey that signs in (SafeWebAuthnSharedSigner). */
 export type Signer =
   | { kind: 'passkey'; address: string; primary: true; usable: boolean }
   | { kind: 'passkey' | 'wallet' | 'signer'; address: string; primary: false; usable: boolean }
-  /** A guardian of the recovery module: the recovery file, or a Safe the owner trusts. */
-  | { kind: 'recovery-file'; address: string }
+  /**
+   * A guardian of the recovery module: the recovery file, or a Safe the owner trusts. `team`: Mamoru's own Safe; `found`: on the
+   * Safe, and nobody has shown Mamoru whose it is (otto/mamoru#615).
+   */
+  | { kind: 'recovery-file'; address: string; team?: true; found?: true }
 
 /**
  * The account's signers on its Base Safe: every owner (the passkey signer first, then the others as Safe lists them) and
@@ -197,7 +219,9 @@ export function signersOf(status: SecurityStatus, passkeySigner: string, kinds: 
     if (o === me) continue
     out.push({ kind: lowerKinds[o] ?? 'signer', address: o, primary: false, usable: !unusable.has(o) })
   }
-  if (status.moduleEnabled) for (const g of status.guardians) out.push({ kind: 'recovery-file', address: g.toLowerCase() })
+  const found = (status.foundGuardians ?? []).map((g) => g.toLowerCase())
+  if (status.moduleEnabled)
+    for (const g of status.guardians.map((x) => x.toLowerCase())) out.push({ kind: 'recovery-file', address: g, ...(status.team?.on && status.team.address?.toLowerCase() === g ? { team: true as const } : found.includes(g) ? { found: true as const } : {}) })
   return out
 }
 

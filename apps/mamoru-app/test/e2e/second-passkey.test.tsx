@@ -8,7 +8,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { Address, OwnerTxToSign } from '@mamoru/domain'
 import { ApiContext, httpClient } from '../../src/web/api/client.ts'
 import { queryKeys } from '../../src/web/api/queries.ts'
-import { passkeyAddedFlow, passkeyPendingText, SecurityPanelBody, securityCopy, useAccountSecurity } from '../../src/web/components/account-security.tsx'
+import { passkeyAddedFlow, passkeyPendingText, recoveryFacts, SecurityPanelBody, securityCopy, useAccountSecurity } from '../../src/web/components/account-security.tsx'
 import { deviceSigner, PASSKEY_SIGNER, SignersList, signersCopy } from '../../src/web/components/signers.tsx'
 import { fixtureClient } from '../../src/web/fixtures/client.ts'
 import { FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
@@ -158,7 +158,7 @@ const inApp = (el: React.ReactNode) =>
       <QueryClientProvider client={new QueryClient()}>{el}</QueryClientProvider>
     </ApiContext.Provider>,
   ).text
-const panel = (s: SecurityStatus) => inApp(<SecurityPanelBody sec={known(s)} accountKey={FIXTURE_ACCOUNT_KEY} address={FIXTURE_ADDRESS as Address} act wallets={[]} onChanged={() => undefined} />)
+const panel = (s: SecurityStatus) => inApp(<SecurityPanelBody sec={known(s)} facts={recoveryFacts(s)} accountKey={FIXTURE_ACCOUNT_KEY} address={FIXTURE_ADDRESS as Address} act wallets={[]} onChanged={() => undefined} />)
 const signers = (s: ReturnType<typeof status>) => inApp(<SignersList accountKey={FIXTURE_ACCOUNT_KEY} address={FIXTURE_ADDRESS as Address} status={s} act onChanged={() => undefined} />)
 
 describe('what Settings > Security says of a second passkey', () => {

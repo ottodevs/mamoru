@@ -5,7 +5,7 @@ import type { AccountSecurity } from '@mamoru/account/security'
 export type HomeNotice = 'recovery' | 'signature' | 'security' | 'strategies' | 'backup'
 
 /** Who holds the account is the question: others do already, or a recovery waits. Nothing is signed before that is read. */
-export const ownersFirst = (sec: AccountSecurity | undefined): boolean => !!sec?.known && (sec.reason === 'held-by-others' || !!sec.recoveryWaiting)
+export const ownersFirst = (sec: AccountSecurity | undefined): boolean => !!sec?.known && (sec.reason === 'held-by-others' || sec.reason === 'unknown-module' || !!sec.recoveryWaiting)
 
 /**
  * A recovery someone started comes first: it has a date and the owner can still cancel it. So does an account that ended with

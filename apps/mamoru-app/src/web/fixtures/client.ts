@@ -214,7 +214,8 @@ const kitCopyOn = param('kitcopy')
 // &configdelay=<ms> (dev only, otto/mamoru#520): /api/config answers that late, to watch the session and config race.
 const configDelayMs = liveGate && typeof location !== 'undefined' ? Number(new URLSearchParams(location.search).get('configdelay') ?? 0) || 0 : 0
 const later = <T>(value: T, ms: number): Promise<T> => (ms > 0 ? new Promise((resolve) => setTimeout(() => resolve(value), ms)).then(() => delay(value)) : delay(value))
-const sessionNow = (): SessionView => ({ ...fixtureSession, ...(withdrawTiers ? { withdrawTiers: true } : {}), ...(kitCopyOn ? { recoveryKitCopy: true } : {}), ...(param('bench') ? { vsBenchmarks: true } : {}), ...(envHint ? { address: FIXTURE_ADDRESS } : {}), recoverySaved: liveState.kitSaved, passkeyBackup: liveState.passkeyBackup, passkeyRef: 'fixture', ...(depositFirst ? { depositFirst: true } : {}), ...(userReport ? { userReport: true } : {}), ...(stoppedBand ? { stoppedInBand: true } : {}), ...(strategies ? { strategies: true } : {}), ...(settingsMenu ? { settingsMenu: true } : {}), ...(securityFixture ? { accountSecurity: true, address: FIXTURE_ADDRESS } : {}), ...(recoveryFixture ? { recoveryAlertBanner: true, address: RECOVERY_SAFE } : {}), ...(securityFixture && param('offer') ? { guardianRecovery: true, recoveryAlertBanner: true } : {}), ...(sleeveState.sleeves ? { sleeves: sleeveState.sleeves } : {}) })
+const sessionNow = (): SessionView => ({ ...fixtureSession, ...(withdrawTiers ? { withdrawTiers: true } : {}), ...(kitCopyOn ? { recoveryKitCopy: true } : {}), ...(param('bench') ? { vsBenchmarks: true } : {}), ...(envHint ? { address: FIXTURE_ADDRESS } : {}), recoverySaved: liveState.kitSaved, passkeyBackup: liveState.passkeyBackup, passkeyRef: 'fixture', ...(depositFirst ? { depositFirst: true } : {}), ...(userReport ? { userReport: true } : {}), ...(stoppedBand ? { stoppedInBand: true } : {}), ...(strategies ? { strategies: true } : {}), ...(settingsMenu ? { settingsMenu: true } : {}), ...(securityFixture ? { accountSecurity: true, address: param('team') ? (FIXTURE_ADDRESS.toLowerCase() as Hex0x) : FIXTURE_ADDRESS } : {}), ...(recoveryFixture ? { recoveryAlertBanner: true, address: RECOVERY_SAFE } : {}), ...(securityFixture && param('offer') ? { guardianRecovery: true, recoveryAlertBanner: true } : {}), ...(sleeveState.sleeves ? { sleeves: sleeveState.sleeves } : {}) })
+//MINE const sessionNow = (): SessionView => ({ ...fixtureSession, ...(withdrawTiers ? { withdrawTiers: true } : {}), ...(kitCopyOn ? { recoveryKitCopy: true } : {}), ...(param('bench') ? { vsBenchmarks: true } : {}), ...(envHint ? { address: FIXTURE_ADDRESS } : {}), recoverySaved: liveState.kitSaved, passkeyBackup: liveState.passkeyBackup, passkeyRef: 'fixture', ...(depositFirst ? { depositFirst: true } : {}), ...(userReport ? { userReport: true } : {}), ...(stoppedBand ? { stoppedInBand: true } : {}), ...(strategies ? { strategies: true } : {}), ...(settingsMenu ? { settingsMenu: true } : {}), ...(securityFixture ? { accountSecurity: true, address: param('team') ? (FIXTURE_ADDRESS.toLowerCase() as Hex0x) : FIXTURE_ADDRESS } : {}), ...(recoveryFixture ? { recoveryAlertBanner: true, address: FIXTURE_ADDRESS } : {}), ...(securityFixture && param('offer') ? { guardianRecovery: true, recoveryAlertBanner: true } : {}), ...(sleeveState.sleeves ? { sleeves: sleeveState.sleeves } : {}) })
 const isMonad = (k: string | undefined) => k === MONAD_FIXTURE_KEY
 // &vsidledelay=<ms> (dev only, otto/mamoru#519): GET .../vs-idle answers that late, to see the top row's skeletons;
 // &vsidlefail=<n>: its first n reads of this page fail (503), as the heavy first load after a reload did.
@@ -353,12 +354,21 @@ const RECOVERY_MODULE_ON_BASE = '0x088f6cfD8BB1dDb1BB069CCb3fc1A98927D233f2'
 const FIXTURE_SIGNER = '0x94a4f6affbd8975951142c3999aeab7ecee555c2'
 const FIXTURE_WALLET = '0x70997970c51812dc3a010c7d01b50e0d17dc79c8'
 const FIXTURE_FILE = '0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc'
+const FIXTURE_TEAM = '0x15d34aaf54267db7d7c367839aaf71a00a2c6a65'
+const FIXTURE_FOUND = '0x9965507d1a55bcc2695c58ba16fb37d819b0a4dc'
 function securityStatus(): GuardianStatusJson {
   const at = { chainId: 8453, safe: FIXTURE_ADDRESS.toLowerCase() }
-  if (securityFixture === 'unread') return { state: 'not-read', ...at }
+  // &waits (dev only, otto/mamoru#615): the account could not be read whole, and a recovery was seen on it.
+  const waiting = { module: RECOVERY_MODULE_ON_BASE, newOwners: ['0x90f79bf6eb2c4f870365e785982e1f101e93b906'], newThreshold: '1', approvals: '1', executeAfter: String(Math.floor(Date.now() / 1000) + 6 * 86_400) }
+  if (securityFixture === 'unread') return { state: 'not-read', ...at, ...(param('waits') ? { request: waiting, modulesNotRead: [FIXTURE_FOUND] } : {}) }
   if (securityFixture === 'undeployed') return { state: 'not-deployed', ...at }
   const wallet = securityFixture !== 'l0'
   const file = securityFixture === 'l2' || securityFixture === 'l3' || securityFixture === 'waiting'
+  // &team (dev only, otto/mamoru#615): Mamoru's Safe is offered as a guardian; &team=on: it is one, beside the file or alone.
+  const teamOn = param('team') && new URLSearchParams(location.search).get('team') === 'on'
+  // &found (dev only, otto/mamoru#615): a guardian nobody has shown Mamoru whose it is.
+  const found = param('found') ? FIXTURE_FOUND : null
+  const guardians = [...(file ? [FIXTURE_FILE] : []), ...(found ? [found] : []), ...(teamOn ? [FIXTURE_TEAM] : [])]
   const owners = wallet ? [FIXTURE_WALLET, FIXTURE_SIGNER] : [FIXTURE_SIGNER]
   return {
     state: 'deployed',
@@ -366,12 +376,16 @@ function securityStatus(): GuardianStatusJson {
     owners,
     threshold: '1',
     nonce: '7',
-    moduleEnabled: file,
-    guardians: file ? [FIXTURE_FILE] : [],
-    guardianThreshold: file ? '1' : '0',
+    moduleEnabled: guardians.length > 0,
+    ...(guardians.length ? { waitSeconds: 14 * 86_400 } : {}),
+    guardians,
+    guardianThreshold: guardians.length ? '1' : '0',
+    ...(param('team') ? { team: { offered: !teamOn && !found, address: FIXTURE_TEAM, on: teamOn } } : {}),
+    ...(param('oddmodule') ? { moduleProblem: { code: 'UNKNOWN_MODULE' as const, modules: ['0x1234123412341234123412341234123412341234'] } } : {}),
     recoveryNonce: '0',
-    request: securityFixture === 'waiting' ? { newOwners: ['0x90f79bf6eb2c4f870365e785982e1f101e93b906'], newThreshold: '1', approvals: '1', executeAfter: String(Math.floor(Date.now() / 1000) + 6 * 86_400) } : recoveryOnChain(),
-    methods: { signing: owners.length, recovery: file ? 1 : 0, ok: wallet || file },
+    request: securityFixture === 'waiting' ? waiting : recoveryOnChain(),
+    methods: { signing: owners.length, recovery: guardians.length, ok: wallet || guardians.length > 0 },
+    ...(found ? { foundGuardians: [found] } : {}),
     guardiansIndependent: true,
     ...(securityFixture === 'held' ? { heldByOthers: true } : {}),
     // &pkpending: the second owner is a passkey Mamoru cannot approve with yet (shown, not counted).

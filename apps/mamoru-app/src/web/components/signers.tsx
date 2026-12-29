@@ -15,7 +15,7 @@ import { shortAddress } from '../lib/passkey.ts'
 import { storedCredential } from '../lib/passkey-sign.ts'
 import type { ReadyRemoval } from '../lib/signers.ts'
 import { passkeyProblemCopy, passkeyProblemOf } from './passkey-problem.tsx'
-import { networkName, openSecurityPanel } from './account-security.tsx'
+import { networkName, openSecurityPanel, recoveryFacts } from './account-security.tsx'
 import { Modal, Waiting } from './ui.tsx'
 import '../signers.css'
 
@@ -39,7 +39,9 @@ export const signersCopy = {
   wallet: 'Wallet',
   signer: 'Other signer',
   file: 'Recovery file',
-  fileSub: 'Can recover your account after a 7-day wait.',
+  found: 'Unknown guardian',
+  team: 'Mamoru Team',
+  fileSub: (days: number | null) => `Can start a recovery of your account${days === null ? '' : `, which waits ${days} days`}.`,
   signerSub: 'Can approve on its own.',
   unusable: 'Cannot approve in Mamoru yet.',
   unusableOn: (networks: string) => `Cannot approve on ${networks} yet.`,
@@ -56,7 +58,9 @@ export const signersCopy = {
   confirmTitle: (what: string) => `Remove ${what}?`,
   consequenceOwner: (who: string) => `${who} will no longer be able to approve anything on your account, on every network your account uses.`,
   consequenceFile: 'This recovery file will no longer be able to recover your account. Anyone who copied it can no longer use it either.',
-  keeps: (signers: number, file: boolean) => `After this, your account keeps ${signers === 1 ? 'one way' : `${signers} ways`} to sign${file ? ' and a recovery file' : ''}.`,
+  consequenceFound: 'This guardian will no longer be able to start a recovery of your account.',
+  consequenceTeam: 'Mamoru Team will no longer be able to start a recovery of your account.',
+  keeps: (signers: number, file: boolean) => `After this, your account keeps ${signers === 1 ? 'one way' : `${signers} ways`} to sign${file ? ' and a recovery method' : ''}.`,
   undo: 'To undo it, you add the signer again.',
   typeLabel: `Type ${REMOVE_WORD} to confirm`,
   keep: 'Keep it',
@@ -66,19 +70,23 @@ export const signersCopy = {
   waitingPasskey: 'Waiting for passkey',
   approveOwner: (who: string) => `Approve removing ${who} with your passkey.`,
   approveFile: 'Approve removing the recovery file with your passkey.',
+  approveTeam: 'Approve removing Mamoru Team with your passkey.',
+  approveFound: 'Approve removing this guardian with your passkey.',
   approve: 'Approve with passkey',
   approveFollow: (network: string) => `Removed on Base. Approve removing it on ${network} too.`,
   removed: 'Signer removed.',
   fileRemoved: 'Recovery file removed.',
+  teamRemoved: 'Mamoru Team removed.',
+  foundRemoved: 'Guardian removed.',
   followFailed: 'Removed on Base. Mamoru could not finish your other networks just now. Try again.',
   noCredential: 'This device does not know your account passkey. Sign in with it on this device first.',
 }
 
-const labelOf = (s: Signer) => (s.kind === 'recovery-file' ? signersCopy.file : s.primary ? signersCopy.primary : s.kind === 'passkey' ? (s.address.toLowerCase() === PASSKEY_SIGNER.toLowerCase() ? signersCopy.first : signersCopy.passkey) : s.kind === 'wallet' ? signersCopy.wallet : signersCopy.signer)
+const labelOf = (s: Signer) => (s.kind === 'recovery-file' ? (s.team ? signersCopy.team : s.found ? signersCopy.found : signersCopy.file) : s.primary ? signersCopy.primary : s.kind === 'passkey' ? (s.address.toLowerCase() === PASSKEY_SIGNER.toLowerCase() ? signersCopy.first : signersCopy.passkey) : s.kind === 'wallet' ? signersCopy.wallet : signersCopy.signer)
 // The passkey this device signed in with can be missing on a network too, or not count because one could not be read: both
 // come before "signs in and approves".
-const subOf = (s: Signer, missing: number[]) =>
-  s.kind === 'recovery-file' ? signersCopy.fileSub : missing.length ? signersCopy.unusableOn(missing.map(networkName).join(' and ')) : !s.usable ? signersCopy.unusable : s.primary ? signersCopy.primarySub : signersCopy.signerSub
+const subOf = (s: Signer, missing: number[], waitDays: number | null) =>
+  s.kind === 'recovery-file' ? signersCopy.fileSub(waitDays) : missing.length ? signersCopy.unusableOn(missing.map(networkName).join(' and ')) : !s.usable ? signersCopy.unusable : s.primary ? signersCopy.primarySub : signersCopy.signerSub
 
 /**
  * otto/mamoru#613 (spec 018 RC-07): the owner this device's passkey is on Base, from the passkeys the status says approve
@@ -90,7 +98,7 @@ export function deviceSigner(status: SecurityStatus, credential: string | undefi
   const home = status.passkeysOn.find((s) => s.chainId === 8453)
   return home?.passkeys.find((p) => p.credentialId === credential)?.owner.toLowerCase() ?? null
 }
-const whoOf = (s: Signer) => (s.kind === 'recovery-file' ? 'the recovery file' : `${labelOf(s).toLowerCase()} ${shortAddress(s.address)}`)
+const whoOf = (s: Signer) => (s.kind === 'recovery-file' ? (s.team ? signersCopy.team : s.found ? `the guardian ${shortAddress(s.address)}` : 'the recovery file') : `${labelOf(s).toLowerCase()} ${shortAddress(s.address)}`)
 
 type Flow =
   /** `stays`: another signer would not change it. */
@@ -123,6 +131,8 @@ export function SignersList({ accountKey, address, status, act, onChanged }: { a
   const credential = storedCredential(accountKey)
   const me = deviceSigner(status, credential) ?? ''
   const signers = signersOf(status, me, { ...status.ownerKinds, [PASSKEY_SIGNER]: 'passkey' })
+  const wait = recoveryFacts(status).waitDays
+  const waitDays = typeof wait === 'number' ? wait : null
   const close = () => {
     gate.current++
     setTarget(null)
@@ -174,7 +184,7 @@ export function SignersList({ accountKey, address, status, act, onChanged }: { a
     address &&
     step(signersCopy.waitingPasskey, async () => {
       await mod.approveRemoval(api, accountKey, address, ready, credential)
-      return ready.kind === 'owner' ? followOrDone(mod, address, signersCopy.removed) : finished(signersCopy.fileRemoved)
+      return ready.kind === 'owner' ? followOrDone(mod, address, signersCopy.removed) : finished(target?.kind !== 'recovery-file' ? signersCopy.fileRemoved : target.team ? signersCopy.teamRemoved : target.found ? signersCopy.foundRemoved : signersCopy.fileRemoved)
     })
   const approveFollow = (f: ReadyFollow) =>
     mod &&
@@ -203,7 +213,7 @@ export function SignersList({ accountKey, address, status, act, onChanged }: { a
                 <span>{labelOf(s)}</span>
                 <span className="sgn-addr">{shortAddress(s.address)}</span>
               </p>
-              <p className="sgn-sub">{subOf(s, passkeyMissingOn(status, s.address))}</p>
+              <p className="sgn-sub">{subOf(s, passkeyMissingOn(status, s.address), waitDays)}</p>
             </div>
             {s.kind !== 'recovery-file' && s.primary ? null : (
               <button type="button" className="chipbtn sgn-rm" disabled={!act || !address} onClick={() => start(s)} data-testid="signer-remove">
@@ -243,7 +253,7 @@ export function SignersList({ accountKey, address, status, act, onChanged }: { a
             ) : flow.kind === 'confirm' ? (
               <>
                 <p className="m-0 sgn-warn" role="alert">
-                  {target.kind === 'recovery-file' ? signersCopy.consequenceFile : signersCopy.consequenceOwner(whoOf(target).replace(/^./, (c) => c.toUpperCase()))}
+                  {target.kind === 'recovery-file' ? (target.team ? signersCopy.consequenceTeam : target.found ? signersCopy.consequenceFound : signersCopy.consequenceFile) : signersCopy.consequenceOwner(whoOf(target).replace(/^./, (c) => c.toUpperCase()))}
                 </p>
                 {after?.ok ? <p className="m-0">{signersCopy.keeps(after.after.signing, after.after.recoveryFile)}</p> : null}
                 <p className="m-0 text-[0.85rem] text-muted">{signersCopy.undo}</p>
@@ -265,7 +275,7 @@ export function SignersList({ accountKey, address, status, act, onChanged }: { a
               <Waiting>{flow.what}</Waiting>
             ) : flow.kind === 'ready' ? (
               <>
-                <p className="m-0">{flow.ready.kind === 'owner' ? signersCopy.approveOwner(whoOf(target)) : signersCopy.approveFile}</p>
+                <p className="m-0">{flow.ready.kind === 'owner' ? signersCopy.approveOwner(whoOf(target)) : target.kind !== 'recovery-file' ? signersCopy.approveFile : target.team ? signersCopy.approveTeam : target.found ? signersCopy.approveFound : signersCopy.approveFile}</p>
                 <div>
                   <button type="button" className="act" disabled={!canSign} onClick={() => void approve(flow.ready)} data-testid="signer-approve">
                     {signersCopy.approve}

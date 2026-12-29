@@ -55,7 +55,7 @@ for (const width of [390, 1280]) {
     await page.getByTestId('signer-wallet').getByTestId('signer-remove').click()
     await expect(dialog).toHaveAttribute('data-step', 'confirm')
     await expect(dialog).toContainText('will no longer be able to approve anything')
-    await expect(dialog).toContainText('keeps one way to sign and a recovery file')
+    await expect(dialog).toContainText('keeps one way to sign and a recovery method')
     const go = page.getByTestId('signer-confirm')
     await expect(go).toBeDisabled()
     await page.getByTestId('signer-confirm-input').fill('remov')

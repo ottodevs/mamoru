@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import type { SessionView } from '@mamoru/domain'
 import type { GuardianStatusJson } from '@mamoru/account/guardian'
-import { accountSecurity, type AccountSecurity } from '@mamoru/account/security'
+import { accountSecurity, waitingUnread, type AccountSecurity } from '@mamoru/account/security'
 import { addOwnerTx, safeTxHashOf } from '@mamoru/account/backup-owner'
 import { cancelRecoveryTx, guardianSetupTx, RECOVERY_MODULE } from '@mamoru/account/guardian'
 import { baseRegistry } from '@mamoru/registry'
@@ -11,7 +11,7 @@ import type { ReactElement } from 'react'
 import { getAddress } from 'viem'
 import { ApiContext, ApiRequestError } from '../../src/web/api/client.ts'
 import { queryKeys } from '../../src/web/api/queries.ts'
-import { recoveryOffered, saveBackupTick, SecurityNotice, SecurityPanelBody, securityCopy } from '../../src/web/components/account-security.tsx'
+import { recoveryFacts, recoveryOffered, saveBackupTick, SecurityNotice, SecurityPanelBody, securityCopy } from '../../src/web/components/account-security.tsx'
 import { TopNav } from '../../src/web/components/nav.tsx'
 import { SettingsCard } from '../../src/web/components/settings-menu.tsx'
 import { fixtureClient, fixtureConfig, fixtureSession } from '../../src/web/fixtures/client.ts'
@@ -119,10 +119,67 @@ describe('the panel', () => {
     qc.setQueryData(queryKeys.session, { ...fixtureSession, guardianRecovery: true, recoveryAlertBanner: true } satisfies SessionView)
     return qc
   }
-  const body = (sec: AccountSecurity, o: { act?: boolean; step?: Step; qc?: QueryClient; walletConnect?: string } = {}) =>
-    providers(<SecurityPanelBody sec={known(sec)} accountKey={FIXTURE_ACCOUNT_KEY} address={SAFE} act={o.act ?? true} wallets={[]} onChanged={() => {}} {...(o.step ? { step: o.step } : {})} {...(o.walletConnect ? { walletConnect: o.walletConnect } : {})} />, o.qc)
+  const body = (sec: AccountSecurity, o: { from?: GuardianStatusJson; act?: boolean; step?: Step; qc?: QueryClient; walletConnect?: string } = {}) =>
+    providers(<SecurityPanelBody sec={known(sec)} facts={recoveryFacts(o.from)} accountKey={FIXTURE_ACCOUNT_KEY} address={SAFE} act={o.act ?? true} wallets={[]} onChanged={() => {}} {...(o.step ? { step: o.step } : {})} {...(o.walletConnect ? { walletConnect: o.walletConnect } : {})} />, o.qc)
   const done = (html: string) => ['passkey', 'second-signer', 'recovery-file', 'passkey-backup'].filter((id) => html.includes(`data-done="true" data-testid="ink-step-${id}"`))
 
+  // otto/mamoru#615: the account's own wait, and Mamoru's Safe as a guardian.
+  const TEAM = '0x15d34aaf54267db7d7c367839aaf71a00a2c6a65'
+  type Deployed = Extract<GuardianStatusJson, { state: 'deployed' }>
+  const withTeam = (s: GuardianStatusJson, on: boolean, over: Partial<Deployed> = {}): GuardianStatusJson => {
+    const d = s as Deployed
+    return { ...d, ...(on ? { moduleEnabled: true, guardians: [...d.guardians, TEAM], guardianThreshold: '1', methods: { signing: d.owners.length, recovery: d.guardians.length + 1, ok: true } } : {}), team: { offered: !on, address: TEAM, on }, ...over }
+  }
+  const recovery = (s: GuardianStatusJson) => body(accountSecurity(s, false), { from: s, step: 'recovery-file', qc: offered() })
+  test('#615: the recovery step offers the file and, where there is one, the team; each says when it is on', () => {
+    const none = recovery(status(1))
+    expect(none.html).toContain('data-testid="security-set-up-file"')
+    expect(none.html).not.toContain('data-testid="security-team"')
+    const both = recovery(withTeam(status(1), false))
+    expect(both.html).toContain('data-testid="security-set-up-file"')
+    expect(both.html).toContain('data-testid="security-add-team"')
+    expect(both.text).toContain(securityCopy.teamSub)
+    // The file on: which one it is, and the team still to add.
+    const file = recovery(withTeam(status(2), false))
+    expect(file.html).toContain('data-testid="security-own-recovery"')
+    expect(file.html).not.toContain('data-testid="security-set-up-file"')
+    expect(file.html).toContain('data-testid="security-add-team"')
+    // The team alone counts as the recovery method, and the file can still be made.
+    const team = recovery(withTeam(status(1), true))
+    expect(team.html).toContain('data-level="2"')
+    expect(team.html).not.toContain('data-testid="security-own-recovery"')
+    expect(team.html).toContain('data-testid="security-set-up-file"')
+    expect(team.html).not.toContain('data-testid="security-add-team"')
+  })
+  test('#615: the wait is the one of the account, and no number is said when it was not read', () => {
+    expect(recoveryFacts(withTeam(status(2), false, { waitSeconds: 14 * 86_400 })).waitDays).toBe(14)
+    expect(recovery(withTeam(status(2), false, { waitSeconds: 14 * 86_400 })).text).toContain(securityCopy.recoverySub(14))
+    expect(recovery(withTeam(status(2), false, { waitSeconds: null })).text).toContain(securityCopy.recoverySub(null))
+    expect(recoveryFacts(status(1)).waitDays).toBe('new')
+  })
+  test('#615: a guardian Mamoru did not add is named, does not count, and nothing can be set up beside it', () => {
+    const s = { ...(withTeam(status(2), false) as Deployed), team: { offered: false, address: TEAM, on: false }, foundGuardians: [(status(2) as Deployed).guardians[0]!] }
+    const { html, text } = recovery(s)
+    expect(html).toContain('data-testid="security-found-guardian"')
+    expect(text).toContain(securityCopy.found)
+    expect(html).not.toContain('data-done="true" data-testid="ink-step-recovery-file"')
+    for (const id of ['security-own-recovery', 'security-set-up-file', 'security-use-safe', 'security-add-team']) expect(html).not.toContain(`data-testid="${id}"`)
+  })
+  test('#615: an account not read whole, with a recovery seen on it: the panel is that recovery and its cancel', () => {
+    const s = { state: 'not-read', chainId: 8453, safe: SAFE, modulesNotRead: [TEAM], request: { newOwners: [TEAM], newThreshold: '1', approvals: '1', executeAfter: '1900000000', module: RECOVERY_MODULE } } as GuardianStatusJson
+    const { html, text } = body(waitingUnread(s)!, { from: s })
+    expect(html).toContain('data-testid="security-cancel"')
+    expect(text).toContain(securityCopy.waitingNotAll)
+    expect(body(waitingUnread({ ...s, modulesNotRead: undefined } as GuardianStatusJson)!, { from: { ...s, modulesNotRead: undefined } as GuardianStatusJson }).text).not.toContain(securityCopy.waitingNotAll)
+  })
+  test('#615: a module Mamoru does not know: at risk, nothing to sign, and no recovery is called absent', () => {
+    const s = { ...status(2), moduleProblem: { code: 'UNKNOWN_MODULE', modules: ['0x1234'] } } as GuardianStatusJson
+    const { html, text } = body(accountSecurity(s, true), { from: s })
+    expect(html).toContain('data-level="0"')
+    expect(text).toContain(securityCopy.why['unknown-module'])
+    expect(text).toContain(securityCopy.moduleTitle)
+    expect(html).not.toContain('data-testid="security-add-team"')
+  })
   test('L0: the level, the four steps, and the first open one with its actions', () => {
     const { html, text } = body(accountSecurity(status(0), false))
     expect(html).toContain('data-level="0"')
@@ -321,6 +378,10 @@ describe('a prepared add, checked in the browser before the passkey signs', () =
     const guardianStatus = async () => status(0)
     const ok: GuardianToSign = { prepareId: 'c', action: 'cancel', safe: SAFE, chainId: 8453, safeTxHash: safeTxHashOf(SAFE, 8453, c), tx: { to: c.to, value: '0', data: c.data, operation: c.operation, nonce: '7' }, expiresAt: new Date(Date.now() + 60_000).toISOString() }
     expect(await prepareCancel({ guardianStatus, guardianCancelPrepare: async () => ok }, FIXTURE_ACCOUNT_KEY, SAFE, shown)).toEqual({ module: RECOVERY_MODULE, prepared: ok })
+    // The one on screen: its module and its end. A prepare that ends at another time is of a recovery the owner was not shown.
+    const due = '1900000000'
+    expect((await prepareCancel({ guardianStatus, guardianCancelPrepare: async () => ({ ...ok, executeAfter: due }) }, FIXTURE_ACCOUNT_KEY, SAFE, { ...shown, due })).module).toBe(RECOVERY_MODULE)
+    await expect(prepareCancel({ guardianStatus, guardianCancelPrepare: async () => ({ ...ok, executeAfter: '1900000001' }) }, FIXTURE_ACCOUNT_KEY, SAFE, { ...shown, due })).rejects.toThrow(NOT_CONFIRMED)
     const add: GuardianToSign = { ...ok, tx: { to: tx.to, value: '0', data: tx.data, operation: 0, nonce: '7' }, safeTxHash: safeTxHashOf(SAFE, 8453, tx) }
     await expect(prepareCancel({ guardianStatus, guardianCancelPrepare: async () => add }, FIXTURE_ACCOUNT_KEY, SAFE, shown)).rejects.toThrow(NOT_CONFIRMED)
     // A valid guardian setup (enable the module, add a guardian), honestly hashed, sent as the answer to a cancel prepare:
@@ -526,7 +587,7 @@ describe('#592: the backup tick is about the passkey the panel showed', () => {
     const panel = (session: SessionView) => {
       const qc = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
       qc.setQueryData(queryKeys.session, session)
-      return providers(<SecurityPanelBody sec={known(accountSecurity(status(0), false))} accountKey={FIXTURE_ACCOUNT_KEY} address={SAFE} act={true} wallets={[]} step="passkey-backup" onChanged={() => {}} />, qc).html
+      return providers(<SecurityPanelBody sec={known(accountSecurity(status(0), false))} facts={recoveryFacts(status(0))} accountKey={FIXTURE_ACCOUNT_KEY} address={SAFE} act={true} wallets={[]} step="passkey-backup" onChanged={() => {}} />, qc).html
     }
     const off = /<input[^>]*disabled=""[^>]*data-testid="security-backup-tick"/
     expect(panel({ ...fixtureSession })).toMatch(off)

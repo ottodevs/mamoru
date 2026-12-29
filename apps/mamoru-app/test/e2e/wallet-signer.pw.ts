@@ -16,7 +16,7 @@ test('no injected wallet: Add a wallet opens the WalletConnect picker', async ({
     localStorage.setItem('mamoru.owner.credentialId.acct_fixture_01', 'Y3JlZA')
     delete (window as { ethereum?: unknown }).ethereum
   })
-  await page.goto('/?security=l0')
+  await page.goto('/?strategies=vault&security=l0')
   await page.getByTestId('security-review').first().click()
   const panel = page.locator('dialog[open]')
   await expect(panel.getByTestId('security-add-wallet')).toBeEnabled()

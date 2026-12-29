@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { getAddress } from 'viem'
 import type { GuardianStatusJson } from '../guardian/index.ts'
-import { accountSecurity, levelWith, removalVerdict, securityNotice, signersOf } from './index.ts'
+import { accountSecurity, levelWith, removalVerdict, securityNotice, signersOf, waitingUnread } from './index.ts'
 
 // otto/mamoru#493: the account's security level, from the guardian status read from chain and the kit flag only.
 const SIGNER = '0x94a4f6affbd8975951142c3999aeab7ecee555c2'
@@ -78,6 +78,44 @@ describe('account security level', () => {
       const r = level({ ...s, heldByOthers: true }, true)
       expect([r.level, r.reason]).toEqual([0, 'held-by-others'])
     }
+  })
+  test('otto/mamoru#615: a module nobody knows is level 0 whatever else is set, and no step lifts it', () => {
+    for (const over of [{}, { owners: [WALLET, SIGNER], guardians: [FILE] }]) {
+      const r = level(status({ ...over, moduleProblem: { code: 'UNKNOWN_MODULE', modules: [] } }), true)
+      expect([r.level, r.reason]).toEqual([0, 'unknown-module'])
+      expect(levelWith(r, 'recovery-file')).toBe(0)
+    }
+  })
+
+  test("otto/mamoru#615: the team's Safe in the signers list is named as the team's, the file beside it is not", () => {
+    const TEAM = '0x15d34aaf54267db7d7c367839aaf71a00a2c6a65'
+    const s = status({ guardians: [FILE, TEAM], team: { offered: false, address: TEAM, on: true } })
+    expect(signersOf(s, SIGNER).filter((x) => x.kind === 'recovery-file')).toEqual([{ kind: 'recovery-file', address: FILE }, { kind: 'recovery-file', address: TEAM, team: true }])
+  })
+
+  test('otto/mamoru#615: a guardian nobody has shown Mamoru whose it is counts for nothing, beside a known one or alone', () => {
+    const FOUND = '0x9965507d1a55bcc2695c58ba16fb37d819b0a4dc'
+    const TEAM = '0x15d34aaf54267db7d7c367839aaf71a00a2c6a65'
+    const on = { guardiansIndependent: true }
+    expect(level(status({ ...on, guardians: [FOUND], foundGuardians: [getAddress(FOUND)] }))).toMatchObject({ level: 0, reason: 'single-method', recoveryFile: false })
+    expect(level(status({ ...on, owners: [SIGNER, WALLET], guardians: [FOUND], foundGuardians: [FOUND] }), true)).toMatchObject({ level: 1, reason: 'no-recovery-file' })
+    // Beside the owner's file, the file still counts; every guardian known, or an operator that does not say: as before.
+    expect(level(status({ ...on, guardians: [FILE, FOUND], foundGuardians: [FOUND] })).recoveryFile).toBe(true)
+    expect(level(status({ ...on, guardians: [FILE], foundGuardians: [] })).recoveryFile).toBe(true)
+    // It is listed as what it is, and removing the owner's file must not lean on it.
+    const s = status({ ...on, guardians: [FILE, FOUND, TEAM], foundGuardians: [FOUND], team: { offered: false, address: TEAM, on: true } })
+    expect(signersOf(s, SIGNER).filter((x) => x.kind === 'recovery-file')).toEqual([{ kind: 'recovery-file', address: FILE }, { kind: 'recovery-file', address: FOUND, found: true }, { kind: 'recovery-file', address: TEAM, team: true }])
+    const file = { kind: 'recovery-file' as const, address: FILE }
+    expect(removalVerdict(status({ ...on, guardians: [FILE, FOUND], foundGuardians: [FOUND] }), SIGNER, file, false)).toMatchObject({ ok: false, code: 'SIGNER_LAST_METHOD' })
+    expect(removalVerdict(s, SIGNER, file, false)).toMatchObject({ ok: true })
+  })
+  test('otto/mamoru#615: an account not read whole with a recovery seen on it is that recovery and nothing else', () => {
+    const at = { state: 'not-read' as const, chainId: 8453, safe: '0x5262a1b0c0ffee00000000000000000000025ed0' }
+    const request = { newOwners: [WALLET], newThreshold: '1', approvals: '1', executeAfter: '1900000000', module: FILE }
+    expect(waitingUnread({ ...at, request })).toMatchObject({ known: true, level: 0, reason: 'recovery-waiting', signing: 0, secondSigner: false, recoveryWaiting: { executeAfter: '1900000000', module: FILE } })
+    expect(accountSecurity({ ...at, request }, true)).toEqual({ known: false, why: 'not-read' })
+    for (const s of [at, status({ request }), undefined]) expect(waitingUnread(s)).toBeNull()
+    expect(level(status({ request })).recoveryWaiting).toEqual({ executeAfter: '1900000000', module: FILE })
   })
 
   test('a guardian that is also an owner, or a module turned off, is no recovery file', () => {

@@ -5,7 +5,7 @@
 import type { Address, Hex, OwnerSignature } from '@mamoru/domain'
 import { getAddress, isAddress, isAddressEqual } from 'viem'
 import { safeTxHashOf, type BackupProof } from '@mamoru/account/backup-owner'
-import { guardianChangeProblem, preparedGuardianChange, preparedWaitMismatch, recoveryModulePin, type GuardianChange, type GuardianStatusJson } from '@mamoru/account/guardian'
+import { guardianChangeProblem, preparedGuardianChange, preparedWaitMismatch, recoveryModulePin, setUpWaitSeconds, type GuardianChange, type GuardianStatusJson } from '@mamoru/account/guardian'
 import { registryFor } from '@mamoru/registry'
 import { recoveryFileProof, type Challenge } from './backup-owner.ts'
 import { askedFor, passkeyHint, signOwnerTx } from './passkey-sign.ts'
@@ -122,6 +122,9 @@ export async function prepareGuardianSetup(accountKey: string, safe: Address, fi
 }
 
 const readySetup = (safe: Address, asked: Address[], prepared: GuardianToSign): ReadyGuardian => ({ guardian: asked[0]!, asked, ...checkPrepared(prepared, safe, asked), prepared })
+
+/** The wait of a recovery set up now on Base, in seconds. */
+export const newSetUpWait = (): number => setUpWaitSeconds(registryFor(8453))
 
 /** The team's Safe the owner was shown, when this account's status offers that very one now. */
 async function offeredTeam(accountKey: string, shown: string): Promise<Address> {

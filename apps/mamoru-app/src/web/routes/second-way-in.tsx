@@ -117,7 +117,9 @@ const errOf = (e: unknown) => (e instanceof RecoveryFileError || e instanceof Se
  * runs the same file steps. `prepare` checks the picked file and readies what the passkey approves; the returned function
  * is that approval, run from the owner's tap. No step header, no terms (accepted when the account was made).
  */
-export type ExistingFileFlow = { prepare: (file: unknown, password: string) => Promise<{ expiresAt: string; approve: () => Promise<void> }>; onBack: () => void; approveBody: string }
+/** `notes`: what else the approval does, said before its button. */
+type ReadyExisting = { expiresAt: string; notes?: string[]; approve: () => Promise<void> }
+export type ExistingFileFlow = { prepare: (file: unknown, password: string) => Promise<ReadyExisting>; onBack: () => void; approveBody: string }
 
 export function SecondWayIn({ credentialId, onCreated, onRestart, existing }: { credentialId: string; onCreated: (o: OwnerResponse) => void; /** The passkey that waits is gone from this device: start again with a new one. */ onRestart?: () => void | Promise<void>; existing?: ExistingFileFlow }) {
   const api = useApi()
@@ -126,7 +128,7 @@ export function SecondWayIn({ credentialId, onCreated, onRestart, existing }: { 
   const [choice, setChoice] = useState<Choice>('file')
   const [accepted, setAccepted] = useState(false)
   const [step, setStep] = useState<Step>(existing ? { at: 'password' } : { at: 'choose' })
-  const [readyExisting, setReadyExisting] = useState<{ expiresAt: string; approve: () => Promise<void> } | null>(null)
+  const [readyExisting, setReadyExisting] = useState<ReadyExisting | null>(null)
   const [pw, setPw] = useState('')
   const [again, setAgain] = useState('')
   const [show, setShow] = useState(false)
@@ -190,6 +192,11 @@ export function SecondWayIn({ credentialId, onCreated, onRestart, existing }: { 
   const approveExisting = existing && readyExisting ? (
     <div className="mt-5 grid gap-3" data-testid="second-way-approve">
       <p className="m-0 text-[0.95rem] leading-snug">{existing.approveBody}</p>
+      {readyExisting.notes?.map((n) => (
+        <p key={n} className="m-0 text-[0.95rem] leading-snug">
+          {n}
+        </p>
+      ))}
       <div>
         <button
           type="button"
@@ -380,7 +387,7 @@ export function SecondWayIn({ credentialId, onCreated, onRestart, existing }: { 
           void run(secondWayCopy.opening, async () => {
             // Proven from the file picked again, never the copy made a moment ago (#498 audit P2).
             const seq = pickSeq.current
-            let r: ReadySecondMethod | { expiresAt: string; approve: () => Promise<void> }
+            let r: ReadySecondMethod | ReadyExisting
             try {
               r = existing ? await existing.prepare(picked.json, checkPw) : await prepareWithFile(api, picked.json, checkPw)
             } catch (e) {

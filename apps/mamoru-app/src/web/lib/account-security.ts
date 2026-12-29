@@ -293,10 +293,10 @@ export async function approveAdd(api: Pick<ApiClient, 'backupOwner'>, accountKey
 
 /**
  * The request a cancel is for, as the owner was shown it: by the recovery module it waits on (`request.module` of the status;
- * undefined: an operator from before otto/mamoru#615, which knew one), or by the time it ends at
- * (`RecoveryRequestView.executeAfter`, which names no module).
+ * undefined: an operator from before otto/mamoru#615, which knew one) with the unix second it ends at, or by the time it ends
+ * at alone (`RecoveryRequestView.executeAfter`, which names no module).
  */
-export type ShownRequest = { module: string | undefined } | { executeAfter: string }
+export type ShownRequest = { module: string | undefined; due?: string } | { executeAfter: string }
 
 /** A cancel that was checked, and the module of the request the owner was shown, kept from their tap. */
 export type ReadyCancel = { module: Address; prepared: GuardianToSign }
@@ -325,9 +325,9 @@ async function moduleEndingAt(api: Pick<ApiClient, 'guardianStatus'>, accountKey
  * status names its module; when that cannot be read the operator is asked without a name, and what it answers must end then.
  */
 export async function prepareCancel(api: Pick<ApiClient, 'guardianCancelPrepare' | 'guardianStatus'>, accountKey: string, safe: Address, shown: ShownRequest): Promise<ReadyCancel> {
-  const due = 'module' in shown ? null : Math.floor(Date.parse(shown.executeAfter) / 1000)
+  const due = !('module' in shown) ? Math.floor(Date.parse(shown.executeAfter) / 1000) : shown.due === undefined ? null : Number(shown.due)
   const named = 'module' in shown ? preparedModule(shown.module, baseRegistry) : await moduleEndingAt(api, accountKey, due!)
-  if (!named && due === null) throw new Error(NOT_CONFIRMED)
+  if (!named && 'module' in shown) throw new Error(NOT_CONFIRMED)
   const prepared = await api.guardianCancelPrepare(accountKey, named ? { module: named } : {})
   // An operator that does not say when it ends knew one module, and only the status can have named that one.
   if (due !== null && !(prepared.executeAfter === undefined ? named : Number(prepared.executeAfter) === due)) throw new Error(NOT_CONFIRMED)
