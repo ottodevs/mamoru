@@ -63,7 +63,7 @@ export function depositRange(cursor: bigint | undefined, head: bigint, pages: nu
   return { from, to: from + span - 1n < head ? from + span - 1n : head }
 }
 
-type TransferLog = { args?: { from?: Address; to?: Address; value?: bigint }; transactionHash?: Hex | null; logIndex?: number | null; blockNumber?: bigint | null; blockTimestamp?: bigint | number | null }
+export type TransferLog = { args?: { from?: Address; to?: Address; value?: bigint }; transactionHash?: Hex | null; logIndex?: number | null; blockNumber?: bigint | null; blockTimestamp?: bigint | number | null }
 
 /**
  * The deposits among USDC Transfer logs to `safe`. Not a deposit: anything a contract of the chain's registry sent
@@ -99,8 +99,8 @@ export function balanceMoves(logs: readonly TransferLog[], safe: Address): strin
 /** A row's id, as balanceMoves names its transfer. */
 export const depositId = (d: Pick<DepositRow, 'txHash' | 'logIndex'>) => `${d.txHash.toLowerCase()}:${d.logIndex}`
 
-/** One page of incoming USDC Transfer logs of `safe` in [from, to]. */
-export async function readTransfersIn(client: PublicClient, usdc: Address, safe: Address, from: bigint, to: bigint): Promise<TransferLog[]> {
+/** One page of incoming Transfer logs of `safe` in [from, to]: of USDC, or of a list of tokens in the same request (otto/mamoru#553). */
+export async function readTransfersIn(client: PublicClient, usdc: Address | Address[], safe: Address, from: bigint, to: bigint): Promise<TransferLog[]> {
   return (await client.getLogs({ address: usdc, event: TRANSFER, args: { to: safe }, fromBlock: from, toBlock: to })) as unknown as TransferLog[]
 }
 

@@ -54,7 +54,7 @@ import { buildMoneyMap, chainLegOf, returnRows, unreadLeg, type ReturnLeg } from
 import type { GuardReadsState } from './guard-reads-state.ts'
 import type { OpRecord } from '@mamoru/scenarios/driver/journal.ts'
 import type { BridgeLimit, Decision, Observation, PeerPositionObs, Proposal } from '@mamoru/decide'
-import { bucketObs, bucketValues, capRoomOf, DEFAULT_MIN_ENTRY, holdBacking, holdFloorOf, holdOpeningOf, holdReserved, RETURN_IDLE_BPS, savingsPending, stopValueOf, sweepFloorOf, vaultFloorOf } from '@mamoru/decide'
+import { bucketObs, bucketValues, capRoomOf, DEFAULT_MIN_ENTRY, holdBacking, holdFloorOf, holdOpeningOf, holdReserved, RETURN_IDLE_BPS, savingsPending, stopValueOf, stopWorth, sweepFloorOf, vaultFloorOf } from '@mamoru/decide'
 import { holdMoveDone, vaultMoveDone } from '@mamoru/decide/strategy-done'
 import { isTerminal } from '@mamoru/journal'
 import type { RpcBudget } from './budget.ts'
@@ -80,7 +80,7 @@ import { bridgeLeftOf } from './bridge-left.ts'
 import { SpendHold, SPEND_HOLD_PROBE_MS, isSpend, spendDenialOf } from './window-hold.ts'
 import { clampHarvested, harvestedOf } from './harvested.ts'
 import { clearDoubt, closeBook, countDeposits, cutDue, doubtBook, dueOf, freshDeposits, holdWaits, inTheWay, lastHoldOp, movedSince, readableBook, safeAtOf, splitWithdrawal, takenNonces, unknownOp, unreadOwner, UNREAD_MS, unsettledOps, type Counters, type HoldBook, type HoldOut, type HoldSeen, type SafeAt } from './hold-book.ts'
-import { fallenSince, nextStop, readableStopBook, savedBy, stopReportOf, type StopReport } from './stop-book.ts'
+import { arrivalsOf, type Arrival, fallenSince, keptArrivals, nextStop, readableStopBook, savedBy, stopReportOf, type StopReport, tokensIn } from './stop-book.ts'
 import { clampSavings, clipBooks, SAVINGS_ASSET, savingsObs, savingsOf, savingsOutOf, savingsView, type SavingsOut, type VaultRead } from './savings.ts'
 import { DEFAULT_SPONSOR, RESERVE_REFILLS_PER_DAY, SPONSOR_WINDOW_MS, activationRefusal, refillRefusal, monadSponsor, boundedSponsor, recentSponsored, sponsorRefusal, type SponsoredKind, type SponsorEntry, type SponsorPolicy } from './sponsorship.ts'
 import type { AccountState, ArmedActivation, RecoverySlot, RemoteSafeRecord, StateStore, StoredGrant, StoredOp } from './state.ts'
@@ -241,12 +241,14 @@ const DEPOSIT_CURRENT_MS = DEPOSIT_SCAN_MS + 5_000
 const DEPOSIT_HEAD_CACHE_MS = 10_000
 /** Pages of DEPOSIT_PAGE_BLOCKS one look reads at most: DEPOSIT_LOOK_BLOCKS, one eth_getLogs (otto/mamoru#456). */
 const DEPOSIT_PAGES_PER_PASS = Number(DEPOSIT_LOOK_BLOCKS / DEPOSIT_PAGE_BLOCKS)
+/** otto/mamoru#553: rows of USDC as the automatic stop counts them. */
+const usdcIn = (rows: readonly { txHash: string; block: string; amountUsdc: string }[]) => arrivalsOf(rows.map((d) => ({ txHash: d.txHash, block: d.block, amount: BigInt(d.amountUsdc) })))
 /**
  * otto/mamoru#340: one account's deposit looks. `cursor`: the last block read for final rows (never past head minus
  * DEPOSIT_CONFIRM_SECONDS), `saved` what the state file holds of it; `arriving`: deposits above it at the last look;
  * `moved`: the transfers that already moved the account (fundingMoved once per transfer, not once per look).
  */
-type DepositLook = { at: number; safe?: string; cursor?: bigint; saved?: bigint; okAt?: number; /** The block that look read up to. */ okBlock?: bigint; pending?: Promise<void>; arriving: DepositRow[]; /** otto/mamoru#553: USDC minted above `cursor`. */ minting?: MintRow[]; moved: Set<string> }
+type DepositLook = { at: number; safe?: string; cursor?: bigint; saved?: bigint; okAt?: number; /** The block that look read up to. */ okBlock?: bigint; pending?: Promise<void>; arriving: DepositRow[]; /** otto/mamoru#553: everything above `cursor` that its automatic stop counts, while it has one. */ coming?: Arrival[]; moved: Set<string> }
 /**
  * otto/mamoru#212: how old the peer operators' read of an account may be: for a Start check (prepare, submit, the armed
  * watcher, the send), for an engine review and for what funding shows. A peer that cannot be read fails closed.
@@ -7163,7 +7165,7 @@ export class Operator {
     const moving = unsettledOps(acc.ops, Date.now(), await this.safeAt(acc, obs.block.number)).some((o) => o.opId.startsWith('own-') && o.kind === 'transfer' && o.state !== 'proposed')
     const look = this.depositLooks.get(acc.accountKey)
     const before = acc.stop
-    const r = nextStop(before, { ...value, safe: safe.toLowerCase(), block, now: Number(obs.block.timestamp), saved, ops: acc.ops, came: before?.came ?? [], arriving: [...(look?.arriving ?? []), ...(look?.minting ?? [])], moving }, policy, policy.stop, now())
+    const r = nextStop(before, { ...value, safe: safe.toLowerCase(), block, now: Number(obs.block.timestamp), saved, ops: acc.ops, came: before?.came ?? [], arriving: look?.coming ?? usdcIn(look?.arriving ?? []), worth: (token, amount) => stopWorth(obs, policy, token, amount), moving }, policy, policy.stop, now())
     const who = acc.accountKey.slice(0, 8)
     acc.stop = r.next
     for (const x of r.said ?? []) {
@@ -7175,7 +7177,8 @@ export class Operator {
       const { unread: _read, ...rest } = r.next
       acc.stop = rest
     }
-    if (r.stop && r.stop.shareBps !== before?.book?.share?.bps) console.log(`[stop] ${who} at ${r.stop.shareBps / 100}% of its volatile weight: ${fmtUsdc(value.value)} USDC, high ${fmtUsdc(BigInt(r.next.book!.from))}, block ${block}`)
+    const share = r.stop ? r.next.book!.share.bps : null
+    if (share !== null && share !== before?.book?.share?.bps) console.log(`[stop] ${who} at ${share / 100}% of its volatile weight: ${fmtUsdc(value.value)} USDC, high ${fmtUsdc(BigInt(r.next.book!.from))}, block ${block}`)
     // A new high at every review of a rise is not worth a write each.
     const high = r.next.book && r.stop ? BigInt(r.next.book.high) : null
     const kept = this.stopSaved.get(acc.accountKey)
@@ -7184,6 +7187,13 @@ export class Operator {
       if (high !== null) this.stopSaved.set(acc.accountKey, { high, at: Date.now() })
     }
     return r.stop
+  }
+
+  /** The tokens other than USDC in the pools of an account's policy, by address. */
+  private tokensOf(acc: AccountState): [string, string][] {
+    const policy = this.enginePolicyOf(acc)
+    const names = policy.buckets.flatMap((b) => b.pools.flatMap((p) => [entry(p, this.cfg.registry).token0, entry(p, this.cfg.registry).token1]))
+    return [...new Set(names)].flatMap((t) => (t && t !== policy.savingsAsset ? [[address(t, this.cfg.registry).toLowerCase(), t] as [string, string]] : []))
   }
 
   /** The high last written to the file, and when (ms). */
@@ -7843,7 +7853,7 @@ export class Operator {
       w.safe = at
       w.cursor = w.saved = acc.depositsSeen?.safe === at ? BigInt(acc.depositsSeen.block) : undefined
       w.arriving = []
-      w.minting = []
+      w.coming = undefined
       w.okBlock = undefined
       w.moved.clear()
     }
@@ -7860,6 +7870,9 @@ export class Operator {
     const moves: string[] = []
     // otto/mamoru#438: the USDC minted to the Safe (never a deposit) and where this look started, for the flow cover.
     const mints: MintRow[] = []
+    // otto/mamoru#553 (SP-06): the other tokens its policy values, in the same request, only while its automatic stop is on.
+    const names = new Map(acc.stop?.on ? this.tokensOf(acc) : [])
+    const tokens: Arrival[] = []
     const cursorBefore = w.cursor
     let rangeFrom: bigint | undefined
     try {
@@ -7867,17 +7880,22 @@ export class Operator {
       rangeFrom = range?.from
       let arriving: DepositRow[] | null = range ? null : []
       const above: DepositRow[] = []
-      const minting: MintRow[] = []
+      const coming: Arrival[] = []
       if (range) {
         // otto/mamoru#456: the pass in one request (DEPOSIT_LOOK_BLOCKS), the proxy splitting it into each provider's range.
         for (let from = range.from; from <= range.to; from += DEPOSIT_LOOK_BLOCKS) {
           const to = from + DEPOSIT_LOOK_BLOCKS - 1n < range.to ? from + DEPOSIT_LOOK_BLOCKS - 1n : range.to
-          const logs = await readTransfersIn(this.client, usdc, safe, from, to)
+          const all = await readTransfersIn(this.client, names.size ? [usdc, ...names.keys()] as Address[] : usdc, safe, from, to)
+          const logs = names.size ? all.filter((l) => !names.has((l as { address?: string }).address?.toLowerCase() ?? '')) : all
           const rows = depositsOf(logs, safe, this.cfg.registry, foundAt, ownTx)
           found.push(...rows.filter((d) => BigInt(d.block) <= line))
           const minted = mintsOf(logs, safe, foundAt, ownTx)
           mints.push(...minted.filter((m) => BigInt(m.block) <= line))
-          minting.push(...minted.filter((m) => BigInt(m.block) > line))
+          if (acc.stop?.on) {
+            const others = tokensIn(all, safe, this.cfg.registry, names, ownTx)
+            tokens.push(...others.filter((a) => BigInt(a.block) <= line))
+            coming.push(...[...usdcIn([...rows, ...minted]), ...others].filter((a) => BigInt(a.block) > line))
+          }
           moves.push(...balanceMoves(logs, safe))
           above.push(...rows.filter((d) => BigInt(d.block) > line))
           if (to === head) arriving = above
@@ -7888,7 +7906,7 @@ export class Operator {
         // A row seen on an earlier look keeps its time; one a reorg dropped is gone from this read, so from the history.
         const before = new Map(w.arriving.map((d) => [depositId(d), d]))
         w.arriving = arriving.map((d) => before.get(depositId(d)) ?? d)
-        if (acc.stop?.on) w.minting = minting
+        w.coming = acc.stop?.on ? coming : undefined
         w.okAt = Date.now()
         w.okBlock = head
       }
@@ -7898,8 +7916,8 @@ export class Operator {
       if (added.length) acc.deposits = rows
       if (mints.length) acc.flowMints = mergeMints(acc.flowMints ?? [], mints)
       // otto/mamoru#553 (SP-06): every one of them, before a cap drops any, until the stop has counted it.
-      const came = acc.stop?.on ? [...found, ...mints].map(({ txHash, logIndex, block, amountUsdc }) => ({ txHash, logIndex, block, amountUsdc })) : []
-      if (came.length) acc.stop!.came = [...(acc.stop!.came ?? []), ...came]
+      const came = acc.stop?.on ? [...usdcIn([...found, ...mints]), ...tokens] : []
+      if (came.length) acc.stop!.came = keptArrivals(acc.stop!, came)
       const cover = rangeFrom !== undefined && w.cursor !== cursorBefore ? coverAfterLook(acc.flowCover, at, cursorBefore, rangeFrom) : acc.flowCover
       const coverMoved = cover !== acc.flowCover
       acc.flowCover = cover
