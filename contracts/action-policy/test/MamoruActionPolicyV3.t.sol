@@ -61,13 +61,22 @@ contract MamoruActionPolicyV3UnitTest is Test {
     address account = makeAddr("account");
     address attacker = makeAddr("attacker");
 
+    /// The contract under test. MamoruActionPolicyV5Suites.t.sol overrides it: V5's ABI is a superset of this one.
+    function _new(address[] memory vs, address messenger, address burnToken, uint32 domain)
+        internal
+        virtual
+        returns (MamoruActionPolicyV3)
+    {
+        return new MamoruActionPolicyV3(SS, NPM, ROUTER, FACTORY, GUARDIAN, vs, messenger, burnToken, domain);
+    }
+
     function setUp() public {
         vaultA = address(new MockVault(USDC));
         vaultB = address(new MockVault(OTHER_TOKEN));
         unlisted = address(new MockVault(USDC));
         address[] memory vs = new address[](2);
         (vs[0], vs[1]) = (vaultA, vaultB);
-        policy = new MamoruActionPolicyV3(SS, NPM, ROUTER, FACTORY, GUARDIAN, vs, MESSENGER, USDC, DOMAIN);
+        policy = _new(vs, MESSENGER, USDC, DOMAIN);
         _enable(VID, policy.FAMILY_VAULTS(), 1);
         _enable(BID, policy.FAMILY_BRIDGE(), 1);
     }
@@ -113,20 +122,20 @@ contract MamoruActionPolicyV3UnitTest is Test {
         address[] memory dup = new address[](2);
         (dup[0], dup[1]) = (vaultA, vaultA);
         vm.expectRevert(abi.encodeWithSelector(MamoruV3Routes.BadVault.selector, vaultA));
-        new MamoruActionPolicyV3(SS, NPM, ROUTER, FACTORY, GUARDIAN, dup, MESSENGER, USDC, DOMAIN);
+        _new(dup, MESSENGER, USDC, DOMAIN);
 
         address[] memory noAsset = new address[](1);
         noAsset[0] = address(new MockVault(address(0)));
         vm.expectRevert(abi.encodeWithSelector(MamoruV3Routes.BadVault.selector, noAsset[0]));
-        new MamoruActionPolicyV3(SS, NPM, ROUTER, FACTORY, GUARDIAN, noAsset, MESSENGER, USDC, DOMAIN);
+        _new(noAsset, MESSENGER, USDC, DOMAIN);
 
         address[] memory none = new address[](0);
         vm.expectRevert(MamoruV3Routes.BadBridge.selector);
-        new MamoruActionPolicyV3(SS, NPM, ROUTER, FACTORY, GUARDIAN, none, address(0), USDC, 0);
+        _new(none, address(0), USDC, 0);
         vm.expectRevert(MamoruV3Routes.BadBridge.selector);
-        new MamoruActionPolicyV3(SS, NPM, ROUTER, FACTORY, GUARDIAN, none, MESSENGER, address(0), DOMAIN);
+        _new(none, MESSENGER, address(0), DOMAIN);
         // No vaults and no bridge: a Uniswap-only deployment (Monad today) is fine.
-        new MamoruActionPolicyV3(SS, NPM, ROUTER, FACTORY, GUARDIAN, none, address(0), address(0), 0);
+        _new(none, address(0), address(0), 0);
     }
 
     // ------------------------------------------------------------ init
@@ -145,8 +154,7 @@ contract MamoruActionPolicyV3UnitTest is Test {
 
     function test_bridgeFamilyRefusedWithoutMessenger() public {
         address[] memory none = new address[](0);
-        MamoruActionPolicyV3 p =
-            new MamoruActionPolicyV3(SS, NPM, ROUTER, FACTORY, GUARDIAN, none, address(0), address(0), 0);
+        MamoruActionPolicyV3 p = _new(none, address(0), address(0), 0);
         vm.prank(SS);
         vm.expectRevert(abi.encodeWithSelector(MamoruActionPolicyV3.BadInit.selector, 12));
         p.initializeWithMultiplexer(account, BID, abi.encode(uint256(2), uint64(1)));

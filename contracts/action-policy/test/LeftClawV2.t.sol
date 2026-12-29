@@ -293,7 +293,7 @@ contract LeftClawV2Test is LeftClawFixture {
     /// Peer gate P1-1 (#102, db09921): the depth floor measured only the budget token's direction. A fresh 0.05 % pool
     /// (budget = token0) with deep liquidity below the spot and a thin range above: selling a little token1 walks the
     /// price the whole band up. The floor is the smaller of both directions now.
-    function test_M5_thinSideAgainstTheBudgetTokenIsRefused() public {
+    function test_M5_thinSideAgainstTheBudgetTokenIsRefused() public virtual {
         LcToken a = new LcToken();
         LcToken b = new LcToken();
         (LcToken t0, LcToken t1) = address(a) < address(b) ? (a, b) : (b, a);
@@ -322,7 +322,7 @@ contract LeftClawV2Test is LeftClawFixture {
     /// tick boundary on the way. Review P2 (#102, 45832e1): the in-range liquidity at the spot alone is not that
     /// amount. Peer gate P1-1 (db09921): nor is one direction alone. USDT ~ USDC within 1 % here, so the bounds are
     /// +- 1 %.
-    function test_M5_depthIsWhatTheSwapAcrossTheBandTakes() public {
+    function test_M5_depthIsWhatTheSwapAcrossTheBandTakes() public virtual {
         IUniswapV3Pool(POOL_STABLE).increaseObservationCardinalityNext(uint16(TWAP));
         uint256 snap = vm.snapshotState();
         (uint256 down,) = _push(POOL_STABLE, USDC, USDT, 100, -int24(STABLE_BAND));
@@ -346,7 +346,7 @@ contract LeftClawV2Test is LeftClawFixture {
     }
 
     /// M-5: an enable whose window budget could walk a thin pool across its band is refused; a normal one passes.
-    function test_M5_poolDepthMustCoverTheWindowBudget() public {
+    function test_M5_poolDepthMustCoverTheWindowBudget() public virtual {
         IUniswapV3Pool(POOL_STABLE).increaseObservationCardinalityNext(uint16(TWAP));
         vm.startPrank(SMART_SESSION);
         vm.expectRevert(abi.encodeWithSelector(MamoruActionPolicy.BadInit.selector, 11));
