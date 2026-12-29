@@ -47,7 +47,8 @@ import { SELF_RESERVE_DEADLINE_SECONDS, SELF_RESERVE_PROBE_USDC, SELF_RESERVE_TW
 import { Engine, engineGas, isTransportError, LAB_GAS_LIMITS, proposalKey, TIGHT_CALL_GAS, thrownSummary, v4EngineGas, type BridgeSigning, type EngineConfig, type EngineSession, type HeldHistory } from '@mamoru/scenarios/driver/engine.ts'
 import type { EngineSettingsSource, HeldChoice, StrategySource } from './engine-settings.ts'
 import type { FleetTick } from './fleet-tick.ts'
-import { BRIDGE_MONAD_CHAIN_ID, type MonadBridge } from './bridge-monad.ts'
+import { BRIDGE_MONAD_CHAIN_ID, withTimeout, type MonadBridge } from './bridge-monad.ts'
+import { finalView, strandedVerdict, type FinalView } from './stranded.ts'
 import { buildMoneyMap, chainLegOf, returnRows, unreadLeg, type ReturnLeg } from './money-map.ts'
 import type { GuardReadsState } from './guard-reads-state.ts'
 import type { OpRecord } from '@mamoru/scenarios/driver/journal.ts'
@@ -373,15 +374,10 @@ const BUDGET_RESUME_MS = 1_800_000
 export const RESTART_FLOOR_MARGIN_SECONDS = 60
 /** otto/mamoru#530: quick reviews in a row a restart floor may still make stale before the normal pace resumes. */
 export const FLOOR_RETRY_MAX = 3
-/** otto/mamoru#530: stranded engine rows resolved per account in one go, at most (a few reads each). */
-export const STRANDED_PER_BOOT = 4
-/** otto/mamoru#530: how long before its stored time a stranded row's own event is searched from (prepare to last move). */
-export const STRANDED_SLACK_SECONDS = 3_600
-/**
- * otto/mamoru#624: how far over the nonce of the first op that landed after it a row stored without its own can have been signed.
- * An op signed earlier read a lower nonce or the same one, unless it was on a fork the chain dropped (#530).
- */
-export const LANE_MARGIN = 4n
+/** otto/mamoru#530: stranded engine rows asked for per account in one pass, at most; the ones asked longest ago go first. */
+export const STRANDED_PER_PASS = 4
+/** otto/mamoru#624: how long an owner who prepares a withdrawal or a Stop waits for what the chain says of a stranded row. */
+const OWNER_SETTLE_MS = 8_000
 export const FOLLOW_UP_MS = 5_000
 export const FOLLOW_UP_MAX = 12
 /**
@@ -2064,7 +2060,7 @@ export class Operator {
     const active = Object.values(this.store.state.accounts).filter((a) => a.active)
     active.forEach((acc, i) => this.startLoop(acc, bootReviewDelay(i, active.length, this.cfg.reviewMs)))
     // otto/mamoru#530: engine rows a restart left `submitted` for good are resolved from the chain (bounded; off the review).
-    for (const acc of Object.values(this.store.state.accounts)) void this.settleStranded(acc).catch((e) => logErr(`[engine ${acc.accountKey}] stranded ops not resolved, left for the next boot:`, e))
+    for (const acc of Object.values(this.store.state.accounts)) void this.settleStranded(acc).catch((e) => logErr(`[engine ${acc.accountKey}] stranded ops not resolved at boot:`, e))
     for (const acc of Object.values(this.store.state.accounts)) {
       if (acc.trusted && !acc.admittedTokenIds) void this.lock(acc.accountKey).run(() => this.seedAdmitted(acc)).catch((e) => logErr(`[admitted] ${acc.accountKey} not seeded:`, e))
     }
@@ -6990,7 +6986,8 @@ export class Operator {
   }
 
   /** Planned under the account lock: an in-flight engine op (reduce, re-range) lands first, so the plan sees its liquidity. */
-  prepareTransfer(ctx: AccountContext, req: TransferRequest): Promise<TransferPlan> {
+  async prepareTransfer(ctx: AccountContext, req: TransferRequest): Promise<TransferPlan> {
+    await this.settleForOwner(ctx.accountKey)
     return this.lock(ctx.accountKey).run(() => this.planTransfer(ctx, req))
   }
 
@@ -7528,8 +7525,9 @@ export class Operator {
    * It only reads the grants (synchronously) and the Safe nonce; a renewal landing meanwhile leaves grants it did not
    * name, which the stop records as superseded for the next Stop (afterOwner), as any stop does.
    */
-  prepareStop(ctx: AccountContext, opts: { revokeOnly?: boolean } = {}): Promise<OwnerTxToSign> {
+  async prepareStop(ctx: AccountContext, opts: { revokeOnly?: boolean } = {}): Promise<OwnerTxToSign> {
     if (opts.revokeOnly) return this.planStop(ctx, opts)
+    await this.settleForOwner(ctx.accountKey)
     return this.lock(ctx.accountKey).run(() => this.planStop(ctx, opts))
   }
 
@@ -12821,60 +12819,90 @@ export class Operator {
 
   /** Journal ops that reached the chain path, as OpViews (discarded ones stay in the engine log only). */
   /**
-   * otto/mamoru#530: engine rows left `submitted` with no block for longer than ENGINE_OP_PENDING_MS, resolved from the
-   * chain at boot (at most STRANDED_PER_BOOT per account, reads at or below the finalized block, none on a row it cannot
-   * conclude). Nothing is written when a read fails: the row is tried again at the next boot.
+   * otto/mamoru#530, #624: engine rows left `submitted` with no block for longer than ENGINE_OP_PENDING_MS, resolved from
+   * the chain at or below its final block: at boot, every ENGINE_OP_PENDING_MS of a holding account's reviews (such a row
+   * holds it whole, hold-book.ts), and when its owner prepares a withdrawal or a Stop. One pass per account at a time, shared.
    * - Carried (the engine watches its signed bytes, Engine.watchReleased): only its expiry is settled here. Its event
    *   absent up to finalized, its nonce unspent there, and finalized past its on-chain expiry: failed RECON_UNINCLUDABLE,
    *   still carried (a late landing marks the row, as for any RECON_UNINCLUDABLE). A spent nonce is the engine's drop.
-   * - Not carried (its bytes and nonce were dropped, or the row predates carrying): its own event settles it, or its nonce
-   *   spent by another op (strandedVerdict). Otherwise it is marked `outcome: 'unknown'`, keeps its state and is read again at each boot.
-   * Anything else stays as it is; restartFloorDue no longer lets it hold a review.
+   * - Not carried (its bytes and nonce were dropped, or the row predates carrying): what stranded.ts proves. Nothing proven:
+   *   marked `outcome: 'unknown'`, it keeps its state, and is asked again after another op of the account landed, or at boot.
+   * A row whose read fails is left as it was and asked again; the others of the pass are written.
    */
-  async settleStranded(acc: AccountState, at: number = Date.now()): Promise<number> {
+  settleStranded(acc: AccountState, at: number = Date.now()): Promise<number> {
+    const key = acc.accountKey
+    const running = this.settling.get(key)
+    if (running) return running
+    const pass = this.settlePass(acc, at).finally(() => this.settling.delete(key))
+    this.settling.set(key, pass)
+    return pass
+  }
+  private readonly settling = new Map<string, Promise<number>>()
+  /** Per account: when its last pass started. */
+  private readonly settledAt = new Map<string, number>()
+  /** Per row: which pass asked for it last, and how many ops had landed when the chain had nothing on it (its own event was searched then). */
+  private readonly strandedAsked = new Map<string, { pass: number; landed?: number; searched?: boolean }>()
+  private strandedPass = 0
+
+  private async settlePass(acc: AccountState, at: number): Promise<number> {
+    this.settledAt.set(acc.accountKey, at)
+    const pass = ++this.strandedPass
     const isRow = (o: StoredOp) => o.opId.startsWith('eng-') && o.state === 'submitted' && o.block === undefined
     const runner = this.runners.get(acc.accountKey)
     const live = runner ? `eng-${runner.epoch}-${runner.run}-` : null
-    const stranded = acc.ops.filter((o) => isRow(o) && !(live && o.opId.startsWith(live)) && at - (Date.parse(o.updatedAt) || 0) >= ENGINE_OP_PENDING_MS).slice(-STRANDED_PER_BOOT)
+    const landed = acc.ops.filter((o) => o.opId.startsWith('eng-') && o.block !== undefined).length
+    const askedOf = (o: StoredOp) => this.strandedAsked.get(`${acc.accountKey}|${o.opId}`)
+    const stranded = acc.ops
+      .filter((o) => isRow(o) && !(live && o.opId.startsWith(live)) && at - (Date.parse(o.updatedAt) || 0) >= ENGINE_OP_PENDING_MS && askedOf(o)?.landed !== landed)
+      .sort((a, b) => (askedOf(a)?.pass ?? 0) - (askedOf(b)?.pass ?? 0))
+      .slice(0, STRANDED_PER_PASS)
+      .map((row) => ({ row, read: { opId: row.opId, updatedAt: row.updatedAt, userOpHash: row.userOpHash } }))
     if (!stranded.length) return 0
-    const sender = acc.ctx.address as Address
-    const fin = await this.client.getBlock({ blockTag: 'finalized' })
-    const verdicts: { opId: string; patch: Partial<StoredOp>; why: string }[] = []
-    for (const row of stranded) {
-      const carried = (acc.carried ?? []).find((o) => o.storedId === row.opId)
-      if (carried) {
-        if (carried.expiresAt === undefined || carried.expiresAt === null || fin.timestamp <= carried.expiresAt) continue
-        if (!carried.userOpHash || carried.nonce === undefined || carried.prepareBlock === undefined) continue
-        if (await readUserOpEvent(this.client, carried.userOpHash, carried.prepareBlock, this.cfg.registry, fin.number)) continue
-        const key = carried.nonce >> 64n
-        const nonce = (await this.client.readContract({ address: address('EntryPointV07', this.cfg.registry), abi: entryPointV07Abi, functionName: 'getNonce', args: [sender, key], blockNumber: fin.number })) as bigint
-        if (nonce !== carried.nonce) continue
-        verdicts.push({ opId: row.opId, patch: { state: 'failed', code: 'RECON_UNINCLUDABLE' }, why: `nonce unspent at finalized block ${fin.number}, past its on-chain expiry ${carried.expiresAt}` })
-        continue
+    const view = await finalView(this.client, this.cfg.registry.chainId)
+    const verdicts: { read: Pick<StoredOp, 'opId' | 'updatedAt' | 'userOpHash'>; patch: Partial<StoredOp>; why: string }[] = []
+    for (const { row, read } of stranded) {
+      const asked: { pass: number; landed?: number; searched?: boolean } = { pass, searched: askedOf(row)?.searched }
+      this.strandedAsked.set(`${acc.accountKey}|${row.opId}`, asked)
+      try {
+        const carried = (acc.carried ?? []).find((o) => o.storedId === row.opId)
+        if (carried) {
+          const patch = await this.carriedExpired(acc, carried, view)
+          if (patch) verdicts.push({ read, patch, why: `nonce unspent at finalized block ${view.number}, past its on-chain expiry ${carried.expiresAt}` })
+          continue
+        }
+        const v = await strandedVerdict({ client: this.client, registry: this.cfg.registry, view, account: acc.ctx.address as Address, since: BigInt(acc.historyFromBlock), ops: [...acc.ops], row, searched: asked.searched, blocksIn: (s) => this.spanBlocks(s) })
+        if (v === 'waits') continue
+        if (v === 'unknown') {
+          Object.assign(asked, { landed, searched: true })
+          if (row.outcome !== 'unknown') verdicts.push({ read, patch: { outcome: 'unknown' }, why: 'outcome not provable from the chain: kept, asked again after another op lands or at the next boot' })
+        } else if ('over' in v) verdicts.push({ read, patch: { state: 'failed', code: v.over }, why: v.why })
+        else {
+          const { success, block, txHash, nonce } = v.landed
+          verdicts.push({ read, patch: { state: success ? 'confirmed' : 'failed', code: success ? 'EXEC_OK' : 'EXEC_INNER_REVERT', txHash, block: Number(block), nonce: laneSeq(nonce), lateIncluded: true, ...(success ? {} : { lateReverted: true as const }) }, why: `its UserOperationEvent is in block ${block}` })
+        }
+      } catch (e) {
+        logErr(`[engine ${acc.accountKey}] ${row.opId} stranded, not read from the chain: left as it is, asked again:`, e)
       }
-      const verdict = await this.strandedVerdict(acc, row, fin)
-      if (verdict) verdicts.push({ opId: row.opId, ...verdict })
-      else if (row.outcome !== 'unknown') verdicts.push({ opId: row.opId, patch: { outcome: 'unknown' }, why: 'outcome not provable from the chain yet: kept, read again at the next boot' })
     }
     if (!verdicts.length) return 0
     // Written under the account's lock, each row only if it is still the stranded one that was read.
     return this.lock(acc.accountKey).run(async () => {
       let n = 0
       let saved = false
-      for (const v of verdicts) {
-        const row = acc.ops.find((o) => o.opId === v.opId)
-        if (!row || !isRow(row)) continue
+      for (const { read, patch, why } of verdicts) {
+        const row = acc.ops.find((o) => o.opId === read.opId)
+        if (!row || !isRow(row) || row.updatedAt !== read.updatedAt || row.userOpHash !== read.userOpHash) continue
         const since = row.updatedAt
-        if (v.patch.outcome === 'unknown') {
+        if (patch.outcome === 'unknown') {
           // Not a move: its time is kept (a fresh one would make it recent and set a restart floor), saved, not counted.
           row.outcome = 'unknown'
-          console.log(`[engine ${acc.accountKey}] ${row.opId} stranded since ${since}: ${v.why}`)
+          console.log(`[engine ${acc.accountKey}] ${row.opId} stranded since ${since}: ${why}`)
           saved = true
           continue
         }
-        Object.assign(row, v.patch, { updatedAt: now() })
+        Object.assign(row, patch, { updatedAt: now() })
         delete row.outcome
-        console.log(`[engine ${acc.accountKey}] ${row.opId} stranded since ${since}: settled ${row.state} ${row.code} (${v.why})`)
+        console.log(`[engine ${acc.accountKey}] ${row.opId} stranded since ${since}: settled ${row.state} ${row.code} (${why})`)
         const r = this.runners.get(acc.accountKey)
         if (r && row.block !== undefined && BigInt(row.block) > r.engine.minObservationBlock) r.engine.minObservationBlock = BigInt(row.block)
         n++
@@ -12884,77 +12912,35 @@ export class Operator {
     })
   }
 
-  /**
-   * otto/mamoru#530: a stranded row nobody watches is settled by its own UserOperationEvent (its userOpHash topic),
-   * searched in one read from the earliest block it can have been prepared in (its stored time less
-   * STRANDED_SLACK_SECONDS, never before the account's activation) through the finalized block: found, EXEC_OK or
-   * EXEC_INNER_REVERT with its tx and block. No userOpHash kept: null (unknown, never terminal).
-   * otto/mamoru#624: before that, a nonce shown spent by other ops settles it (nonceSpent), RECON_NONCE_CONSUMED_BY_OTHER, with
-   * no log read: a search of weeks was refused at every boot.
-   */
-  private async strandedVerdict(acc: AccountState, row: StoredOp, fin: { number: bigint; timestamp: bigint }): Promise<{ patch: Partial<StoredOp>; why: string } | null> {
-    if (!row.userOpHash) return null
-    if (await this.nonceSpent(acc, row, fin.number)) return { patch: { state: 'failed', code: 'RECON_NONCE_CONSUMED_BY_OTHER' }, why: 'other ops spent every nonce it can have had: it never landed and cannot' }
-    const at = Date.parse(row.updatedAt)
-    const since = Number.isNaN(at) ? 0n : BigInt(Math.floor(at / 1000) - STRANDED_SLACK_SECONDS)
-    // At this chain's block time (200 ms on Base since 5 Nov 2026): older blocks were slower, so this reaches further back.
-    const back = fin.timestamp > since ? this.spanBlocks(fin.timestamp - since) : 0n
-    const activation = BigInt(acc.historyFromBlock)
-    const from = Number.isNaN(at) || fin.number - activation <= back ? activation : fin.number - back
-    const ev = await readUserOpEvent(this.client, row.userOpHash, from, this.cfg.registry, fin.number)
-    if (!ev) return null
-    if (ev.sender.toLowerCase() !== (acc.ctx.address as string).toLowerCase()) throw new Error(`${row.opId}: UserOperationEvent of ${ev.sender} for its hash`)
-    return { patch: { state: ev.success ? 'confirmed' : 'failed', code: ev.success ? 'EXEC_OK' : 'EXEC_INNER_REVERT', txHash: ev.txHash, block: Number(ev.blockNumber), nonce: laneSeq(ev.nonce), lateIncluded: true, ...(ev.success ? {} : { lateReverted: true as const }) }, why: `its UserOperationEvent is in block ${ev.blockNumber}` }
+  /** A carried op past its on-chain expiry at the final block, its nonce unspent there and its event absent: what its row becomes. Null: left to the engine. */
+  private async carriedExpired(acc: AccountState, carried: OpRecord, view: FinalView): Promise<Partial<StoredOp> | null> {
+    if (carried.expiresAt === undefined || carried.expiresAt === null || view.timestamp <= carried.expiresAt) return null
+    if (!carried.userOpHash || carried.nonce === undefined || carried.prepareBlock === undefined) return null
+    if (await readUserOpEvent(this.client, carried.userOpHash, carried.prepareBlock, this.cfg.registry, view.number)) return null
+    const nonce = (await this.client.readContract({ address: address('EntryPointV07', this.cfg.registry), abi: entryPointV07Abi, functionName: 'getNonce', args: [acc.ctx.address as Address, carried.nonce >> 64n], blockNumber: view.number })) as bigint
+    return nonce === carried.nonce ? { state: 'failed', code: 'RECON_UNINCLUDABLE' } : null
   }
 
-  /**
-   * otto/mamoru#624: whether other ops of the account spent every nonce `row` can have been signed with, by a final block: then it
-   * never landed and never can (the EntryPoint takes each nonce of the lane once). What each one spent is read from its
-   * receipt. A row that kept its nonce has that one. An older one has one between the last op that landed before it (the engine
-   * signs one at a time) and LANE_MARGIN past the first that landed after. False: not shown, and it still counts.
-   */
-  private async nonceSpent(acc: AccountState, row: StoredOp, final: bigint): Promise<boolean> {
-    const lane = sessionNonceKey(0, address('SmartSession', this.cfg.registry))
-    const landed = (o: StoredOp) => o.opId.startsWith('eng-') && o.txHash !== undefined && o.block !== undefined
-    const seqsOf = async (o: StoredOp) => {
-      const receipt = await this.client.getTransactionReceipt({ hash: o.txHash as Hex })
-      if (receipt.blockNumber > final) return []
-      return parseEventLogs({ abi: entryPointV07Abi, logs: receipt.logs, eventName: 'UserOperationEvent' })
-        .filter((l) => isAddressEqual(l.address, address('EntryPointV07', this.cfg.registry)) && isAddressEqual(l.args.sender, acc.ctx.address as Address) && l.args.nonce >> 64n === lane && l.args.userOpHash !== row.userOpHash)
-        .map((l) => BigInt(laneSeq(l.args.nonce)))
-    }
-    if (row.nonce !== undefined) {
-      for (const o of acc.ops) if (landed(o) && o.nonce === row.nonce && (await seqsOf(o)).includes(BigInt(row.nonce))) return true
-      return false
-    }
-    const i = acc.ops.indexOf(row)
-    const before = acc.ops.slice(0, i).findLast((o) => landed(o) && !o.lateIncluded)
-    const last = before ? (await seqsOf(before)).at(-1) : -1n
-    if (last === undefined) return false
-    const spent = new Set<bigint>()
-    let next = last + 1n
-    let top: bigint | null = null
-    for (const o of acc.ops.slice(i + 1)) {
-      if (!landed(o)) continue
-      const seqs = await seqsOf(o)
-      if (seqs.length === 0) return false
-      for (const n of seqs) spent.add(n)
-      top ??= seqs[0]! + LANE_MARGIN
-      while (spent.has(next)) if (next++ === top) return true
-      // One that no stored op spent: it may be the row's.
-      if (seqs[0]! > top) return false
-    }
-    return false
-  }
-
-  /** otto/mamoru#624: a row whose outcome nobody read holds a holding account whole (hold-book.ts): asked again while it runs, not only at boot. */
   private settleAgain(acc: AccountState): void {
     const at = Date.now()
-    if (this.cfg.shadow || at - (this.strandedAsked.get(acc.accountKey) ?? 0) < ENGINE_OP_PENDING_MS) return
-    this.strandedAsked.set(acc.accountKey, at)
-    void this.settleStranded(acc).catch((e) => logErr(`[engine ${acc.accountKey}] stranded ops not resolved, asked again in ${ENGINE_OP_PENDING_MS / 60_000} min:`, e))
+    if (this.cfg.shadow || at - (this.settledAt.get(acc.accountKey) ?? 0) < ENGINE_OP_PENDING_MS) return
+    void this.settleStranded(acc, at).catch((e) => logErr(`[engine ${acc.accountKey}] stranded ops not resolved, asked again in ${ENGINE_OP_PENDING_MS / 60_000} min:`, e))
   }
-  private readonly strandedAsked = new Map<string, number>()
+
+  /**
+   * otto/mamoru#624: before a withdrawal or a full Stop of a holding account is prepared, whatever the chain can say of its
+   * stranded rows: one with no reviews (stopped) has nobody else to ask. Outside the account lock, which the pass writes
+   * under. No answer in time: the plan refuses as it does, and the pass goes on for the next try.
+   */
+  private ownerSettleMs = OWNER_SETTLE_MS
+  private async settleForOwner(key: string): Promise<void> {
+    try {
+      const acc = this.store.state.accounts[key]
+      if (acc && !this.cfg.shadow && this.enginePolicyOf(acc).hold) await withTimeout(this.settleStranded(acc), this.ownerSettleMs)
+    } catch (e) {
+      logErr(`[owner] ${key} stranded ops not resolved before the plan:`, e)
+    }
+  }
 
   private syncEngineOps(acc: AccountState, runner: Runner, moved?: OpRecord): void {
     let changed = false
@@ -13006,6 +12992,7 @@ export class Operator {
         // otto/mamoru#618: what the hold book counts, and what it knows the account's nonces by (hold-book.ts).
         ...((o.intent.kind === 'enter_swap' || o.intent.kind === 'vault_redeem') && o.intent.hold ? { hold: true as const } : {}),
         ...(o.nonce !== undefined ? { nonce: laneSeq(o.nonce) } : {}),
+        ...(o.nonceKey !== undefined ? { nonceKey: o.nonceKey.toString() } : {}),
       }
       // #218 (Sol r1): the confirmation may reach `onReranged` before this row exists; the engine's own list has the time.
       if (view.rerange && state === 'confirmed' && o.included) {
@@ -13072,7 +13059,7 @@ export function collapseFailed(ops: StoredOp[]): OpView[] {
   const out: OpView[] = []
   ops.forEach((o, i) => {
     const k = keyOf(o)
-    const { permissionId: _p, calls: _c, ownerGrants: _g, revokes: _r, safeTxHash: _h, safeNonce: _n, sentAt: _s, broadcastAt: _b, lastBroadcastAt: _lb, holdOut: _ho, holdFrom: _hf, nonce: _en, nonces: _ens, nonceSpent: _ns, pastAt: _pa, ...view } = o
+    const { permissionId: _p, calls: _c, ownerGrants: _g, revokes: _r, safeTxHash: _h, safeNonce: _n, sentAt: _s, broadcastAt: _b, lastBroadcastAt: _lb, holdOut: _ho, holdFrom: _hf, nonce: _en, nonceKey: _enk, nonces: _ens, nonceSpent: _ns, pastAt: _pa, ...view } = o
     if (!k) return void out.push(view)
     if (newest.get(k) !== i) return
     const n = counts.get(k)!

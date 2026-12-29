@@ -42,7 +42,7 @@ import { minOut, PROVIDE_TOLERANCE_TICKS, providedAt, quoteProvide } from '@mamo
 import { diverges, swapMinimum, twapFloor as deviationFloor, twapTickAt } from '@mamoru/uniswap-v3/twap'
 import { DEFAULT_BAND_FACTOR_BPS, decreaseMinsInRange, exitRange as v4ExitRange, oracleFromObserve, priceRange, swapBoundsInRange, type OracleRead, type PriceAnchor, type PriceRange } from '@mamoru/uniswap-v3/policy-bounds'
 import { applyPrincipal, harvestRow, ledgerTotal, positionEvents, type Pair, type SavingsLogRow } from '@mamoru/projector'
-import { MemoryJournal, type DecisionRecord, type OpRecord } from './journal.ts'
+import { MemoryJournal, SIGN_WITHIN_MS, type DecisionRecord, type OpRecord } from './journal.ts'
 
 /** Spec 007 (#151) T4: the two MamoruActionPolicy views precheck's mirror needs that are not already read for T3's
  * bounds (`swapBounds`/`decreaseMins`, which the engine never calls directly — see `@mamoru/uniswap-v3/policy-bounds`'s
@@ -1390,6 +1390,7 @@ export class Engine {
   }
 
   private async run(op: OpRecord, obs: Observation, decision: Decision): Promise<void> {
+    const started = Date.now()
     const j = this.journal
     const proposal = decision.proposal!
     const session = this.session(proposal.grant)
@@ -1497,6 +1498,12 @@ export class Engine {
       if (refusal) return void j.move(op.opId, 'discarded', 'BRIDGE_JOURNAL_UNAVAILABLE', {}, refusal)
     }
     const signed = await this.signUserOp(proposal, userOp, hash, session.permissionId)
+    // otto/mamoru#624: asked with nothing awaited up to the move, which stores the row: past PROPOSAL_STALE_MS its reader takes it for dropped.
+    const took = Date.now() - started
+    if (took >= SIGN_WITHIN_MS) {
+      if (proposal.kind === 'bridge_out') this.neverSent(hash)
+      return void j.move(op.opId, 'discarded', 'OP_DECISION_STALE', {}, `${Math.round(took / 1000)} s from its start to its signature: never sent`)
+    }
     j.move(op.opId, 'signed', 'OP_SIGNED', { userOp: signed, userOpHash: hash })
 
     // send: the same bytes to a standard ERC-4337 endpoint.
@@ -1676,13 +1683,15 @@ export class Engine {
       return await signSessionUserOp(userOp, this.cfg.chainId, permissionId, this.cfg.sessionKey, this.registry)
     } catch (e) {
       // Journaled but never signed: nothing can land, so the journal must not keep it in flight.
-      if (proposal.kind === 'bridge_out') {
-        try {
-          this.hooks.bridgeUnsigned?.(hash)
-        } catch {}
-      }
+      if (proposal.kind === 'bridge_out') this.neverSent(hash)
       throw e
     }
+  }
+
+  private neverSent(hash: Hex): void {
+    try {
+      this.hooks.bridgeUnsigned?.(hash)
+    } catch {}
   }
 
   /**

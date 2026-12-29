@@ -4,9 +4,9 @@ import { spyOn } from 'bun:test'
 import { decide, positionValue, type Observation, type PoolObs, type PositionObs } from '@mamoru/decide'
 import { sessionNonceKey } from '@mamoru/account/sessions'
 import { conservadorLiveV9, grantKey, V9_POOLS, withActionPolicy } from '@mamoru/policy'
-import { address, baseRegistry, entry, entryPointV07Abi } from '@mamoru/registry'
+import { address, baseRegistry, entry, entryPointV07Abi, nonfungiblePositionManagerAbi } from '@mamoru/registry'
 import { sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
-import { encodeAbiParameters, encodeEventTopics, type Hex } from 'viem'
+import { encodeAbiParameters, encodeEventTopics, parseEventLogs, type Hex } from 'viem'
 import type { StrategyRow } from '../src/engine-settings.ts'
 import { Operator } from '../src/operator.ts'
 import type { AccountState, StoredOp } from '../src/state.ts'
@@ -38,11 +38,14 @@ export function position(value: bigint): PositionObs {
   return { ...probe, liquidity: (probe.liquidity * value * U) / positionValue(probe, WETH, 'USDC') }
 }
 
+/** The hash of a block, or of a userOp, of `world`. */
+export const hashOf = (n: bigint): Hex => `0x${n.toString(16).padStart(64, '0')}`
+
 /** An account on v9 with 10,000 USDC in the vault, chosen `70 / 30` (row 5), and a chain that counts its operations. */
 export function world(over: { row?: Partial<StrategyRow> | null; acc?: Partial<AccountState> } = {}) {
   let row: StrategyRow | null = over.row === null ? null : { id: 5, env: 'prod', strategy: 'policy', policyId: V9, approvedAt: '2026-12-27T00:00:00Z', ...over.row }
   const op = new Operator({ chainId: 8453, registry: baseRegistry, live: true, rpcUrl: '', bundlerUrl: '', policy: V9_DEPLOYED, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, strategies: { strategyOf: () => row, heldChoiceOf: () => row && { id: row.id, strategy: row.strategy, policyId: row.policyId, kept: false } } } as never, {} as never, {} as never, { state: { accounts: {} }, save: () => {} } as never)
-  const chain = { owner: 0n, engine: 4n, safe: 10n, left: [9_000n * U, 45_000n * U] as [bigint, bigint], reads: 0, down: false, head: 1_000n, final: 1_000n, receipts: new Map<string, { blockNumber: bigint; logs: unknown[] }>() }
+  const chain = { owner: 0n, engine: 4n, safe: 10n, left: [9_000n * U, 45_000n * U] as [bigint, bigint], reads: 0, down: false, head: 1_000n, final: 900n, finalLag: 900, receipts: new Map<string, { blockNumber: bigint; blockHash: string; transactionHash: string; logs: unknown[] }>() }
   const o = op as unknown as Record<string, never> & {
     client: unknown; store: { state: { accounts: Record<string, AccountState> } }; depositLooks: Map<string, unknown>; watchDeposits: unknown
     holdForReview(acc: AccountState, obs: Observation): Promise<Observation['hold'] | undefined>
@@ -51,9 +54,21 @@ export function world(over: { row?: Partial<StrategyRow> | null; acc?: Partial<A
   }
   o.client = {
     getBlockNumber: async () => chain.head,
-    getBlock: async () => ({ number: chain.final, timestamp: 2_000n }),
-    getLogs: async () => [],
+    getBlock: async (q?: { blockTag?: string; blockNumber?: bigint }) => {
+      if (q) chain.reads++
+      if (chain.down) throw new Error('rpc down')
+      const now = BigInt(Math.floor(Date.now() / 1_000))
+      if (q?.blockTag === 'finalized') return { number: chain.final, hash: hashOf(chain.final), timestamp: now - BigInt(chain.finalLag) }
+      // The first ones are from when the dead ops of `dead` were signed.
+      return q?.blockNumber === undefined ? { number: chain.head, hash: hashOf(chain.head), timestamp: now } : { number: q.blockNumber, hash: hashOf(q.blockNumber), timestamp: now - BigInt(36 * DAY) + q.blockNumber }
+    },
+    getLogs: async (q: { args: { sender: string; userOpHash?: string }; fromBlock: bigint; toBlock: bigint }) => {
+      chain.reads++
+      const all = parseEventLogs({ abi: entryPointV07Abi, eventName: 'UserOperationEvent', logs: [...chain.receipts.values()].flatMap((r) => r.logs) as never })
+      return all.filter((l) => l.blockNumber >= q.fromBlock && l.blockNumber <= q.toBlock && l.args.sender.toLowerCase() === q.args.sender.toLowerCase() && (!q.args.userOpHash || l.args.userOpHash === q.args.userOpHash.toLowerCase()))
+    },
     getTransactionReceipt: async ({ hash }: { hash: string }) => {
+      chain.reads++
       const r = chain.receipts.get(hash)
       if (chain.down || !r) throw new Error('no receipt')
       return r
@@ -98,33 +113,42 @@ export function world(over: { row?: Partial<StrategyRow> | null; acc?: Partial<A
     return { hold, d, p: d.proposal, obs: full }
   }
   let n = 0
-  /** The receipt of an engine op of the account: its UserOperationEvent, on lane 0. */
-  const receipt = (txHash: string, at: number, nonce: bigint, sender: Hex = SAFE) => void chain.receipts.set(txHash, {
-    blockNumber: BigInt(at),
-    logs: [{
-      address: address('EntryPointV07', baseRegistry),
-      topics: encodeEventTopics({ abi: entryPointV07Abi, eventName: 'UserOperationEvent', args: { userOpHash: `0x${(nonce + 1n).toString(16).padStart(64, '0')}`, sender, paymaster: `0x${'0'.repeat(40)}` } }),
-      data: encodeAbiParameters([{ type: 'uint256' }, { type: 'bool' }, { type: 'uint256' }, { type: 'uint256' }], [(sessionNonceKey(0) << 64n) | nonce, true, 1n, 1n]),
-    }],
-  })
+  /** The receipt of an engine op of the account: its UserOperationEvent, and the burn of `burns`. */
+  const receipt = (txHash: string, at: number, nonce: bigint, x: { sender?: Hex; hash?: string; burns?: string; lane?: number; success?: boolean } = {}) => {
+    const { sender = SAFE, hash = hashOf(1_000n + nonce), burns, lane = 0, success = true } = x
+    const place = { blockNumber: BigInt(at), blockHash: hashOf(BigInt(at)), transactionHash: txHash }
+    chain.receipts.set(txHash, {
+      ...place,
+      logs: [
+        ...(burns ? [{ ...place, logIndex: 0, address: address('NonfungiblePositionManager', baseRegistry), data: '0x', topics: encodeEventTopics({ abi: nonfungiblePositionManagerAbi, eventName: 'Transfer', args: { from: sender, to: `0x${'0'.repeat(40)}`, tokenId: BigInt(burns) } }) }] : []),
+        {
+          ...place, logIndex: 1, address: address('EntryPointV07', baseRegistry),
+          topics: encodeEventTopics({ abi: entryPointV07Abi, eventName: 'UserOperationEvent', args: { userOpHash: hash as Hex, sender, paymaster: `0x${'0'.repeat(40)}` } }),
+          data: encodeAbiParameters([{ type: 'uint256' }, { type: 'bool' }, { type: 'uint256' }, { type: 'uint256' }], [(sessionNonceKey(lane) << 64n) | nonce, success, 1n, 1n]),
+        },
+      ],
+    })
+  }
   /**
-   * otto/mamoru#624, the account that never bought: 18 engine ops dropped before they were signed and one signed and never
-   * read, all weeks old and stored without a nonce. `after`: how many ops landed since, each on the next nonce.
+   * otto/mamoru#624, the account that never bought: 18 engine ops dropped before they were signed and one re-range signed
+   * and never read, all weeks old and stored without a nonce; the next re-range of that position, which burned it; and a book
+   * that starts from the counters the account has now, far past all of them.
    */
-  const dead = (after = 5) => {
+  const dead = () => {
     const old = new Date(Date.now() - 36 * DAY * 1_000).toISOString()
-    const landed = (nonce: bigint, at: number) => {
+    const landed = (nonce: bigint, at: number, x: Partial<StoredOp> = {}, burns?: string) => {
       const txHash = `0xa${nonce}`
-      receipt(txHash, at, nonce)
-      acc.ops.push({ opId: `eng-1-9-${nonce}-harvest`, kind: 'reduce', state: 'confirmed', code: 'EXEC_OK', block: at, txHash, updatedAt: old } as unknown as StoredOp)
+      receipt(txHash, at, nonce, { burns })
+      acc.ops.push({ opId: `eng-1-9-op-${nonce}-harvest`, kind: 'reduce', state: 'confirmed', code: 'EXEC_OK', block: at, txHash, updatedAt: old, ...x } as unknown as StoredOp)
     }
-    landed(0n, 40)
+    landed(125n, 40)
     for (let i = 0; i < 18; i++) acc.ops.push({ opId: `eng-1-8-op-${i}-vault_deposit`, kind: 'enter', state: 'proposed', code: 'EHG_OK', updatedAt: old } as StoredOp)
-    const sent = { opId: 'eng-1-8-op-19-rerange', kind: 'reduce', state: 'submitted', code: 'OP_SIGNED', userOpHash: `0x${'42'.repeat(32)}`, updatedAt: old } as StoredOp
+    const sent = { opId: 'eng-1-8-op-19-rerange', kind: 'reduce', state: 'submitted', code: 'OP_SIGNED', step: 'rerange', tokenId: '77', userOpHash: hashOf(0xabcdefn), updatedAt: old } as StoredOp
     acc.ops.push(sent)
-    for (let i = 1; i <= after; i++) landed(BigInt(i), 50 + i)
-    chain.engine = BigInt(after + 1)
-    acc.holdBook!.counters.engine = chain.engine.toString()
+    landed(127n, 51, { opId: 'eng-1-9-op-1-rerange', step: 'rerange', tokenId: '77' }, '77')
+    landed(128n, 52)
+    chain.engine = 422n
+    acc.holdBook!.counters.engine = '422'
     return sent
   }
   return {

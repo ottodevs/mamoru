@@ -41,6 +41,7 @@ const ALLOWED: Record<string, string> = {
   BASE_CATCH_UP_BLOCKS: 'search budget in blocks (Base only)',
   LANE1_SCAN_FALLBACK_BLOCKS: 'a chain without a block time: no duration to convert (#461)',
   HEAD_LAG_MS: 'milliseconds per chain, turned into its blocks by headLagBlocks (#529)',
+  FINAL_LAG_SECONDS: 'seconds per chain, compared with block times (#624)',
   HEAD_LAG_FALLBACK: 'a chain without a block time: no duration to convert (#529)',
   // Ethereum sibling scan: chain 1, not an engine chain.
   SIBLING_SCAN_LAG: 'Ethereum only',

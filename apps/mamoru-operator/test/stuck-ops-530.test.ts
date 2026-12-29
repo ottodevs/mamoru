@@ -1,10 +1,11 @@
 // otto/mamoru#530: engine ops left `submitted` with no block (a bundler rejection whose carried copy was dropped, an op
 // from before ops were carried) were never settled, and every boot set a restart floor for them and lost a review.
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, spyOn, test } from 'bun:test'
 import { keccak256, stringToHex, type Hex, type PublicClient } from 'viem'
 import type { AccountContext } from '@mamoru/domain'
 import { address, baseRegistry } from '@mamoru/registry'
-import { ENGINE_OP_PENDING_MS, FLOOR_RETRY_MAX, FOLLOW_UP_MS, Operator, RESTART_FLOOR_MARGIN_SECONDS, STRANDED_SLACK_SECONDS, floorFollowUpMs, floorRetry, restartFloorDue } from '../src/operator.ts'
+import { ENGINE_OP_PENDING_MS, FLOOR_RETRY_MAX, FOLLOW_UP_MS, Operator, RESTART_FLOOR_MARGIN_SECONDS, floorFollowUpMs, floorRetry, restartFloorDue } from '../src/operator.ts'
+import { STRANDED_SEARCH_SECONDS, STRANDED_SLACK_SECONDS } from '../src/stranded.ts'
 import type { Relayer } from '../src/relayer.ts'
 import type { AccountState, StateStore, StoredOp } from '../src/state.ts'
 
@@ -36,8 +37,10 @@ function setup(ops: Partial<StoredOp>[], carried?: object[]) {
     ...(carried ? { carried } : {}),
   } as unknown as AccountState
   const client = {
-    getBlock: async (a: { blockTag?: string } = {}) => {
+    getBlock: async (a: { blockTag?: string; blockNumber?: bigint } = {}) => {
+      if (a.blockNumber !== undefined) return { number: a.blockNumber, hash: `0x${'cd'.repeat(32)}`, timestamp: FIN_TS - (FIN - a.blockNumber) / 5n }
       chain.reads.push(`getBlock:${a.blockTag}`)
+      if (a.blockTag === 'latest') return { number: FIN + 4_600n, timestamp: FIN_TS + 920n }
       if (a.blockTag === 'finalized') {
         if (chain.finalized === 'down') throw new Error('HTTP request failed. Status: 503')
         return { number: chain.finalized, timestamp: FIN_TS }
@@ -65,7 +68,9 @@ function setup(ops: Partial<StoredOp>[], carried?: object[]) {
   const store = { state: { accounts: { k: acc } }, save: () => void saves++ } as unknown as StateStore
   const op = new Operator({ chainId: 8453, registry: baseRegistry } as never, client, { address: OTHER } as unknown as Relayer, store)
   const row = (id: string) => acc.ops.find((o) => o.opId === id)!
-  return { acc, op, chain, row, saves: () => saves, settle: () => op.settleStranded(acc, NOW) }
+  /** The operator started again on the same file. */
+  const boot = () => new Operator({ chainId: 8453, registry: baseRegistry } as never, client, { address: OTHER } as unknown as Relayer, store).settleStranded(acc, NOW)
+  return { acc, boot, op, chain, row, saves: () => saves, settle: () => op.settleStranded(acc, NOW) }
 }
 
 /** A row the engine stored before its op landed, and one of the same account that landed. */
@@ -74,6 +79,8 @@ const txOf = (n: number) => `0x${n.toString(16).padStart(64, '0')}` as Hex
 const landed = (opId: string, block: number): Partial<StoredOp> => ({ opId, kind: 'enter', state: 'confirmed', code: 'EXEC_OK', block, txHash: txOf(block), updatedAt: old(600) })
 
 const REJECTED = 'eng-18-162-op-1-enter_mint'
+/** A block minutes after a row of `old(330)` was stored. */
+const LANDED = 65_502_000n
 
 describe('otto/mamoru#530: the restart floor only for an op sent recently', () => {
   test('a submitted engine op within ENGINE_OP_PENDING_MS sets it; an old one, a landed one or an owner op does not', () => {
@@ -118,24 +125,27 @@ describe('otto/mamoru#530: a stranded row is settled only by its own event', () 
   /** Its search starts STRANDED_SLACK_SECONDS before its stored time, in 200 ms blocks back from finalized. */
   const fromOf = (min: number) => FIN - ((FIN_TS - BigInt(Math.floor((NOW - min * 60_000) / 1000) - STRANDED_SLACK_SECONDS)) * 1000n) / 200n
 
-  test('its own event, searched in one read from before it was prepared through finalized: EXEC_OK, or EXEC_INNER_REVERT', async () => {
+  test('its own event, searched in pages from before it was prepared to a while after: EXEC_OK, or EXEC_INNER_REVERT', async () => {
     for (const success of [true, false]) {
       const w = setup([rejected({ code: 'BUNDLER_ACCEPTED' })])
-      w.chain.event = { block: 65_552_000n, success }
+      w.chain.event = { block: LANDED, success }
       expect(await w.settle()).toBe(1)
-      expect(w.row(REJECTED)).toMatchObject({ state: success ? 'confirmed' : 'failed', code: success ? 'EXEC_OK' : 'EXEC_INNER_REVERT', block: 65_552_000, txHash: TX, lateIncluded: true })
-      expect(w.chain.ranges).toEqual([[fromOf(330), FIN]])
+      expect(w.row(REJECTED)).toMatchObject({ state: success ? 'confirmed' : 'failed', code: success ? 'EXEC_OK' : 'EXEC_INNER_REVERT', block: Number(LANDED), txHash: TX, lateIncluded: true })
+      const { ranges } = w.chain
+      expect([ranges[0]![0], ranges.at(-1)![1]]).toEqual([fromOf(330), fromOf(330) + BigInt((STRANDED_SLACK_SECONDS + STRANDED_SEARCH_SECONDS) * 5)])
+      for (const [i, [lo, hi]] of ranges.entries()) expect(hi - lo < 1_000n && (i === 0 || lo === ranges[i - 1]![1] + 1n)).toBe(true)
     }
   })
 
   test('a reorg reorders nonces: neighbours that look complete prove nothing; it settles from its own event, or stays unknown', async () => {
     // before 10 at block 100; X prepared with 12 over an unfinalized 11 that was reorged out; the later op runs 11 at
-    // 110, X runs 12 at 111. Searched through finalized, not up to its neighbour: X is found, never failed.
-    const rows = () => [landed('eng-18-161-op-8-enter_swap', 65_550_000), rejected(), landed('eng-18-163-op-1-enter_mint', 65_550_010)]
+    // 110, X runs 12 at 111. Searched past its neighbour: X is found, never failed.
+    const at = Number(LANDED)
+    const rows = () => [landed('eng-18-161-op-8-enter_swap', at - 11), rejected(), landed('eng-18-163-op-1-enter_mint', at - 1)]
     const ran = setup(rows())
-    ran.chain.event = { block: 65_550_011n, success: true }
+    ran.chain.event = { block: LANDED, success: true }
     expect(await ran.settle()).toBe(1)
-    expect(ran.row(REJECTED)).toMatchObject({ state: 'confirmed', code: 'EXEC_OK', block: 65_550_011 })
+    expect(ran.row(REJECTED)).toMatchObject({ state: 'confirmed', code: 'EXEC_OK', block: at })
     // Not landed yet (still relayable): unknown, kept, no floor.
     const waiting = setup(rows())
     expect(await waiting.settle()).toBe(0)
@@ -149,11 +159,15 @@ describe('otto/mamoru#530: a stranded row is settled only by its own event', () 
     const row = w.row(REJECTED)
     expect(row).toMatchObject({ state: 'submitted', code: 'BUNDLER_REJECTED', outcome: 'unknown', updatedAt: old(330) })
     const saves = w.saves()
+    const reads = w.chain.reads.length
     await w.settle()
+    expect(w.chain.reads).toHaveLength(reads)
+    await w.boot()
+    expect(w.chain.reads.length).toBeGreaterThan(reads)
     expect(w.saves()).toBe(saves)
-    w.chain.event = { block: 65_553_000n, success: true }
-    expect(await w.settle()).toBe(1)
-    expect(row).toMatchObject({ state: 'confirmed', code: 'EXEC_OK', block: 65_553_000 })
+    w.chain.event = { block: LANDED, success: true }
+    expect(await w.boot()).toBe(1)
+    expect(row).toMatchObject({ state: 'confirmed', code: 'EXEC_OK', block: Number(LANDED) })
     expect(row.outcome).toBeUndefined()
   })
 
@@ -163,17 +177,21 @@ describe('otto/mamoru#530: a stranded row is settled only by its own event', () 
     expect(await w.settle()).toBe(0)
     expect(w.row('eng-1-1-op-6-enter_mint')).toMatchObject({ state: 'submitted', code: 'BUNDLER_ACCEPTED', outcome: 'unknown', updatedAt: '2026-09-26T23:49:44.979Z' })
     expect(restartFloorDue(w.acc.ops, NOW)).toBe(false)
-    expect(w.chain.reads).toEqual(['getBlock:finalized'])
+    expect(w.chain.reads).toEqual(['getBlock:latest', 'getBlock:finalized'])
   })
 
   test('a search reaching before activation starts at activation; another sender\'s event for its hash is refused', async () => {
     const w = setup([rejected({ updatedAt: '2026-09-26T23:49:44.979Z' })])
     expect(await w.settle()).toBe(0)
-    expect(w.chain.ranges).toEqual([[52_000_000n, FIN]])
+    expect([w.chain.ranges[0]![0], w.chain.ranges.at(-1)![1]]).toEqual([52_000_000n, 52_036_000n])
     const foreign = setup([rejected()])
-    foreign.chain.event = { block: 65_552_000n, success: true, sender: OTHER }
-    expect(await foreign.settle().catch((e: Error) => e.message)).toContain('UserOperationEvent of')
+    foreign.chain.event = { block: LANDED, success: true, sender: OTHER }
+    const said = spyOn(console, 'error').mockImplementation(() => {})
+    expect(await foreign.settle()).toBe(0)
+    expect(said.mock.calls.flat().map(String).join(' ')).toContain('UserOperationEvent of')
+    said.mockRestore()
     expect(foreign.row(REJECTED).state).toBe('submitted')
+    expect(foreign.saves()).toBe(0)
   })
 
   test('carried, past its on-chain expiry, nonce unspent at finalized, no event: failed RECON_UNINCLUDABLE and still carried', async () => {
@@ -190,7 +208,7 @@ describe('otto/mamoru#530: a stranded row is settled only by its own event', () 
     const base = { opId: 'op-1', storedId: REJECTED, state: 'pending_reconciliation', userOpHash: HASH, nonce: NONCE, prepareBlock: 65_551_900n }
     const live = setup([rejected()], [{ ...base, expiresAt: FIN_TS + 600n }])
     expect(await live.settle()).toBe(0)
-    expect(live.chain.reads).toEqual(['getBlock:finalized'])
+    expect(live.chain.reads).toEqual(['getBlock:latest', 'getBlock:finalized'])
     const spent = setup([rejected()], [{ ...base, expiresAt: FIN_TS - 1n }])
     spent.chain.nonce = NONCE + 1n
     expect(await spent.settle()).toBe(0)
@@ -213,11 +231,11 @@ describe('otto/mamoru#530: a stranded row is settled only by its own event', () 
 
   test('a landing found raises the running engine\'s observation floor to its block', async () => {
     const w = setup([rejected()])
-    w.chain.event = { block: 65_556_000n, success: true }
-    const engine = { minObservationBlock: 65_550_000n }
+    w.chain.event = { block: LANDED, success: true }
+    const engine = { minObservationBlock: LANDED - 1n }
     ;(w.op as unknown as { runners: Map<string, unknown> }).runners.set('k', { engine, epoch: 19, run: 150 })
     await w.settle()
-    expect(engine.minObservationBlock).toBe(65_556_000n)
+    expect(engine.minObservationBlock).toBe(LANDED)
   })
 })
 

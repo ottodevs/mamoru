@@ -6,9 +6,9 @@
 // stored ops leave them. A state file older than the chain is behind them, whatever happened since: a buy, a withdrawal, a
 // renewal. Then nothing is bought (`doubt`) until a person clears it.
 
+import { PROPOSAL_STALE_MS } from '@mamoru/scenarios/driver/journal.ts'
 import type { DepositRow } from './deposits.ts'
 import type { StoredOp } from './state.ts'
-import { PROPOSAL_STALE_MS } from './yield-receipts.ts'
 
 /** The account's operation counters, decimal: how many ops the EntryPoint took from the owner's key and from the engine's lane, and `Safe.nonce`. */
 export type Counters = { owner: string; engine: string; safe: string }
@@ -80,8 +80,8 @@ export const takenNonces = (ops: readonly StoredOp[], safe?: SafeAt): Set<string
  * The ops that are not settled: on their way, or with an outcome that was never read (an owner op, until another with its
  * Safe nonce is in). The file keeps owner approvals prepared and never sent: one older than a day is not on its way, nor
  * is one sent that nobody found in a day (it still counts if it lands: its block settles it).
- * An engine op still `proposed` was never signed: the row moves to `submitted`, on disk, before its bytes are sent. Past
- * PROPOSAL_STALE_MS the engine dropped it (#624; it signs on no observation older than two minutes). One `submitted` counts
+ * An engine op still `proposed` was not signed: its row moves to `submitted` before its bytes are sent. Past
+ * PROPOSAL_STALE_MS it never will be (#624: the engine refuses to). With no time to read it counts. One `submitted` counts
  * whatever its age: only what the chain says of it settles its row (Operator.settleStranded).
  * With `safe`, an unread one is over too when the Safe is past its nonce and a change of signers or an op that failed took
  * it, or nobody found its receipt in UNREAD_MS from then: it cannot execute any more, and `unknownOp` asks what took the nonce.
@@ -94,7 +94,7 @@ export function unsettledOps(ops: readonly StoredOp[], nowMs: number, safe?: Saf
   return ops.filter((o) => {
     if (o.lateIncluded || !(isEngine(o) || isOwner(o))) return false
     if (o.state === 'submitted') return true
-    if (o.state === 'proposed') return age(o) < (isEngine(o) ? PROPOSAL_STALE_MS : LOST_MS)
+    if (o.state === 'proposed') return isEngine(o) ? !(nowMs - Date.parse(o.updatedAt) >= PROPOSAL_STALE_MS) : age(o) < LOST_MS
     return unreadOwner(o) && !over(o)
   })
 }

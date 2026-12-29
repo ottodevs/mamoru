@@ -82,8 +82,8 @@ export type StoredOp = OpView & {
   /** otto/mamoru#129: an engine op's userOp hash, so its facts count that userOp only (yield-receipts.ts). */
   userOpHash?: Hex
   /**
-   * otto/mamoru#530: an engine row left `submitted` whose outcome the chain read at boot could not prove (Operator.settleStranded).
-   * Not terminal: the row keeps its state and is read again at every boot until evidence settles it. Sets no restart floor.
+   * otto/mamoru#530: an engine row left `submitted` whose outcome the chain could not prove (Operator.settleStranded).
+   * Not terminal: the row keeps its state and is asked again until evidence settles it. Sets no restart floor.
    */
   outcome?: 'unknown'
   /** otto/mamoru#129: an op's gas and collected fees, read once from its receipt (yield-receipts.ts). */
@@ -99,11 +99,12 @@ export type StoredOp = OpView & {
   /**
    * otto/mamoru#618 (spec 020, hold-book.ts): `hold` on an engine op of the held layer (OpView). `holdOut` on a withdrawal: what it takes from what was left to buy. `holdFrom` on the approval of a policy with
    * `hold`: the account's operation counters before it was sent. `nonce`: an engine op's place on its nonce lane (the low
-   * 64 bits), and `nonces` those of the identical failures this row stands for.
+   * 64 bits), `nonceKey` that lane (the rest, #624), and `nonces` the places of the identical failures this row stands for.
    */
   holdOut?: HoldOut
   holdFrom?: Counters
   nonce?: string
+  nonceKey?: string
   nonces?: string[]
   /**
    * Owner op that failed (otto/mamoru#618): the Safe ran it and counted its nonce, and its calls failed. Without it the whole

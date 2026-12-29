@@ -27,7 +27,6 @@ function purse(over: Parameters<typeof world>[0] = {}) {
     if (c.functionName === 'getPermissionIDs') return []
     return base(c)
   }
-  o.client.getBlock = async () => ({ number: w.chain.final, timestamp: 2_000n })
   o.client.getCode = async () => '0x01'
   const live = { safe: SAFE, chainId: 8453 }
   const reads = () => {
@@ -423,16 +422,16 @@ describe('one operation at a time (HB-14)', () => {
 })
 
 describe('engine ops from weeks ago whose outcome nobody read (otto/mamoru#624)', () => {
-  /** On v9 with the dead ops, its pools empty and everything in the vault. */
-  const stuck = async (landedSince?: number) => {
-    const w = purse()
-    const sent = w.dead(landedSince)
-    return { w, sent }
+  /** Through the lock, as the server asks for them: nobody reviews the account, so nothing else settles its rows. */
+  const asked = (w: ReturnType<typeof purse>) => {
+    const op = w.op as unknown as { prepareTransfer(c: unknown, r: unknown): Promise<unknown>; prepareStop(c: unknown, o?: unknown): Promise<unknown>; ownerSettleMs: number }
+    return { op, withdraw: () => op.prepareTransfer({ accountKey: KEY }, { to: TO, amountUsdc: (2_000n * U).toString() }), stop: () => op.prepareStop({ accountKey: KEY }) }
   }
-  test('spent nonce: the withdrawal and the full Stop are prepared and sent, before the purchase opens and after it', async () => {
-    const { w, sent } = await stuck()
+  test('settled: the withdrawal and the full Stop are prepared and sent, before the purchase opens and after it', async () => {
+    const w = purse()
+    const sent = w.dead()
     expect(await w.settle()).toBe(1)
-    expect(sent).toMatchObject({ state: 'failed', code: 'RECON_NONCE_CONSUMED_BY_OTHER' })
+    expect(sent).toMatchObject({ state: 'failed', code: 'RECON_UNINCLUDABLE' })
     expect((await w.withdraw(2_000n)).signed.held).toMatchObject({ mode: 'last' })
     expect(await w.moved()).toBeNull()
     expect((await w.stop()).revokeOnly).toBeUndefined()
@@ -443,21 +442,49 @@ describe('engine ops from weeks ago whose outcome nobody read (otto/mamoru#624)'
     expect((await w.stop()).revokeOnly).toBeUndefined()
     expect(await w.moved()).toBeNull()
   })
-  test('one that can still land refuses the withdrawal, and leaves the Stop its revocation only', async () => {
-    const { w, sent } = await stuck(2)
-    expect(await w.settle()).toBe(0)
-    expect(sent.state).toBe('submitted')
-    await expect(w.withdraw(2_000n)).rejects.toMatchObject({ code: 'OWNER_OP_SETTLING', status: 409 })
+  test('an account nobody reviews: preparing either one asks the chain first', async () => {
+    for (const what of ['withdraw', 'stop'] as const) {
+      const w = purse()
+      const sent = w.dead()
+      await asked(w)[what]()
+      expect(sent.state).toBe('failed')
+    }
+  })
+  test('one that nothing proves refuses the withdrawal, and leaves the Stop its revocation only', async () => {
+    const w = purse()
+    const sent = w.dead()
+    w.receipt('0xa127', 51, 127n)
     const said = alerts()
+    await expect(asked(w).withdraw()).rejects.toMatchObject({ code: 'OWNER_OP_SETTLING', status: 409 })
     expect((await w.stop()).revokeOnly).toBe(true)
     said.stop()
+    expect(sent.state).toBe('submitted')
   })
-  test('the reads fail: it refuses as before, and nothing is written', async () => {
-    const { w, sent } = await stuck()
-    w.chain.receipts.delete('0xa3')
-    await expect(w.settle()).rejects.toThrow('no receipt')
-    expect(sent).toMatchObject({ state: 'submitted', code: 'OP_SIGNED' })
-    await expect(w.withdraw(2_000n)).rejects.toMatchObject({ code: 'OWNER_OP_SETTLING' })
+  test('a chain that does not answer: refused in time, and the look goes on for the next try', async () => {
+    const w = purse()
+    const sent = w.dead()
+    const c = w.op.client as { getLogs: (q: never) => Promise<unknown> }
+    const read = c.getLogs
+    let answer = () => {}
+    c.getLogs = async (q) => (await new Promise<void>((r) => (answer = r)), read(q))
+    const { op, withdraw } = asked(w)
+    op.ownerSettleMs = 20
+    const said = alerts()
+    await expect(withdraw()).rejects.toMatchObject({ code: 'OWNER_OP_SETTLING' })
+    said.stop()
+    expect(sent.state).toBe('submitted')
+    answer()
+    await w.settle()
+    await withdraw()
+    expect(sent.state).toBe('failed')
+  })
+  test('revoking only never waits for it', async () => {
+    const w = purse()
+    w.dead()
+    w.chain.down = true
+    const op = w.op as unknown as Record<string, unknown>
+    Object.assign(op, { enabledElsewhere: async () => [], listedEnabled: async () => [], planRevokeOnly: async () => 'revoke', settleStranded: () => { throw new Error('asked') } })
+    expect(await (op.prepareStop as (c: unknown, o: unknown) => Promise<unknown>).call(op, { accountKey: KEY }, { revokeOnly: true })).toBe('revoke')
   })
 })
 
