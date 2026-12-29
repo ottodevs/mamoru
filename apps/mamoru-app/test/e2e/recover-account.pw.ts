@@ -1,0 +1,96 @@
+import { expect, test, type Page } from '@playwright/test'
+
+// otto/mamoru#497: "Recover your account" in a browser, against the fixture dev server: no server, no chain and no passkey
+// (fixtures/recovery.ts). What each state of an attempt says is in recovery-flow.test.ts.
+test.skip(process.env.MAMORU_FIXTURE_SERVER !== '1', 'needs the fixture dev server (see responsive.pw.ts)')
+test.use({ reducedMotion: 'reduce' })
+
+const ACCOUNT = '0x7a3c5f0e8d21b94e6f0a1c2b3d4e5f60718293ab'
+const sheet = (page: Page) => page.getByTestId('recover-account')
+const heading = (page: Page) => page.getByTestId('recover-heading')
+const json = (name: string, v: unknown) => ({ name, mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(v)) })
+const FILE = json('mamoru-recovery-file.json', { version: 3, address: '11'.repeat(20), crypto: {} })
+
+async function open(page: Page, which = 'flow', more = ''): Promise<void> {
+  await page.goto(`/?fresh&signin=true&recover=${which}${more}`)
+  await page.getByRole('button', { name: 'Recover your account' }).click()
+  await expect(sheet(page)).toBeVisible()
+}
+async function toPasskey(page: Page, password = 'a long password'): Promise<void> {
+  await page.getByTestId('recover-address').fill(ACCOUNT)
+  await page.getByTestId('recover-continue').click()
+  await page.getByTestId('recover-file').setInputFiles(FILE)
+  await page.getByTestId('recover-password').fill(password)
+  await page.getByTestId('recover-use-file').click()
+  await expect(heading(page)).toHaveText('A new passkey')
+}
+
+test('account, file, passkey and the wait; a page opened again finds it', async ({ page }) => {
+  await open(page)
+  await expect(heading(page)).toHaveText('Which account?')
+  await toPasskey(page)
+  await page.getByTestId('recover-create').click()
+  await page.getByTestId('recover-start').click()
+  await expect(sheet(page)).toHaveAttribute('data-state', 'waiting', { timeout: 15_000 })
+  await expect(page.locator('[data-testid^="recover-net-"]')).toHaveCount(3)
+  // The file and its password are gone from the page.
+  await expect(page.locator('input')).toHaveCount(0)
+  await page.goto('/?fresh&signin=true&recover=waiting')
+  await page.getByRole('button', { name: 'See your recovery' }).click()
+  await expect(sheet(page)).toHaveAttribute('data-state', 'waiting')
+})
+
+test('the account step: the kit fills it, the recovery file is told apart, half an address is refused', async ({ page }) => {
+  await open(page)
+  await page.getByTestId('recover-address').fill('0x1234')
+  await page.getByTestId('recover-continue').click()
+  await expect(page.getByTestId('recover-error')).toContainText('0x and 40 characters')
+  await page.getByTestId('recover-kit').setInputFiles(FILE)
+  await expect(page.getByTestId('recover-error')).toContainText('That is your recovery file')
+  await page.getByTestId('recover-kit').setInputFiles(json('kit.json', { chainId: 8453, setup: {}, address: ACCOUNT }))
+  await expect(page.getByTestId('recover-error')).toHaveCount(0)
+  await page.getByTestId('recover-continue').click()
+  await expect(heading(page)).toHaveText('Your recovery file')
+})
+
+test('a wrong password goes back to the file with the passkey kept, and the second try starts it', async ({ page }) => {
+  await open(page, 'flow', '&nopasskey')
+  await toPasskey(page, 'wrong')
+  // The prompt closed once: nothing was made.
+  await page.getByTestId('recover-create').click()
+  await expect(page.getByTestId('recover-error')).toContainText('No passkey was made')
+  await page.getByTestId('recover-create').click()
+  await page.getByTestId('recover-start').click()
+  await expect(page.getByTestId('recover-error')).toContainText('Your new passkey is kept.')
+  await page.getByTestId('recover-password').fill('the right one')
+  await page.getByTestId('recover-use-file').click()
+  await page.getByTestId('recover-start').click()
+  await expect(sheet(page)).toHaveAttribute('data-state', 'waiting', { timeout: 15_000 })
+})
+
+test('a network that stays behind is asked about; no sends nothing', async ({ page }) => {
+  await open(page)
+  await toPasskey(page, 'behind')
+  await page.getByTestId('recover-create').click()
+  await page.getByTestId('recover-start').click()
+  await expect(page.getByTestId('recover-leave')).toContainText('Monad stays behind')
+  await expect(page.getByTestId('recover-leave').locator('h3')).toBeFocused()
+  await page.getByTestId('recover-leave-stop').click()
+  await expect(page.getByTestId('recover-error')).toHaveText('Nothing was sent.')
+  await page.getByTestId('recover-start').click()
+  await page.getByTestId('recover-leave-go').click()
+  await expect(sheet(page)).toHaveAttribute('data-state', 'waiting', { timeout: 15_000 })
+})
+
+for (const width of [320, 390])
+  test(`every state fits ${width} px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 700 })
+    for (const state of ['staging', 'waiting', 'day9', 'home_ready', 'split', 'bound', 'ended', 'taken', 'dropped', 'gone', 'unread']) {
+      await page.goto('/?fresh&signin=true&recover=flow')
+      await page.evaluate((account) => localStorage.setItem('mamoru.recovery', JSON.stringify({ account, attempt: 'fixture' })), ACCOUNT)
+      await page.goto(`/?fresh&signin=true&recover=${state}`)
+      await page.getByRole('button', { name: 'See your recovery' }).click()
+      await expect(heading(page), state).not.toHaveText('Wait')
+      expect(await sheet(page).evaluate((el) => [el, ...el.querySelectorAll('.ink-body, .rc-nets, .ink-foot')].filter((e) => e.scrollWidth > e.clientWidth + 1).map((e) => e.className)), state).toEqual([])
+    }
+  })

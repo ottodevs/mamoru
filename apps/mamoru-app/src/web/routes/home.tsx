@@ -1974,6 +1974,8 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const security = useAccountSecurity(sessionData?.accountSecurity === true ? sessionData.accountKey : undefined, sessionData?.passkeyBackup, sessionData?.address)
   // otto/mamoru#512, behind the /ops flag recovery_alert_banner: recovery requests pending on the owner's Safes (every chain).
   const recoveries = useRecoveryRequests(sessionData?.recoveryAlertBanner === true ? sessionData.accountKey : undefined)
+  // The band stays after the owner's own cancel, to say what to do next, until they open Security.
+  const [recoveryOff, setRecoveryOff] = useState(false)
   // otto/mamoru#617, behind the /ops flags strategies and account_security (the choice needs the account's security read):
   // what the owner chose, read only while both cover the account. The strategy is the Base account's.
   const strategiesOn = sessionData?.strategies === true && sessionData.accountSecurity === true && sessionData.accountKey === accountKey
@@ -2255,11 +2257,25 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const choosable = !!strategyView && !past && canChoose(f)
   const notice = homeNotice({
     sec: security.sec,
-    recovery: recoveryAsks.length > 0,
+    recovery: recoveryAsks.length > 0 || recoveryOff,
     signature: cases.length > 0,
     strategies: choosable && !empty && !strategyView.choice && !strategyView.keptPools && !sessionData?.readOnly,
     recoveryOffered: recoveryOffered(sessionData),
   })
+  // otto/mamoru#512, #497: one band for every request, whatever its network.
+  const recoveryNote =
+    notice === 'recovery' ? (
+      <RecoveryNotice
+        requests={recoveryAsks}
+        accountKey={sessionData!.accountKey!}
+        cancelOn={sessionData!.readOnly ? null : ((sessionData!.address as Hex0x | undefined) ?? null)}
+        onCancelled={() => setRecoveryOff(true)}
+        onSecurity={() => {
+          setRecoveryOff(false)
+          openSecurityPanel()
+        }}
+      />
+    ) : null
   // What holds the band hides the others: their steps stay mounted (or in this page's state), so nothing prepared is lost.
   const signs = notice === 'signature'
   // The renewal's own dialog opens by itself: not over a recovery the owner has to cancel, nor before that is known. Once open
@@ -2360,10 +2376,6 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
     </div>
   )
   const frameNotes: ReactNode[] = [
-    // otto/mamoru#512: a recovery someone started on the account comes before everything else; the Base one has its cancel.
-    ...recoveryAsks.map((r) =>
-      note(`recovery:${r.chainId}:${r.safe}:${r.executeAfter}`, <RecoveryNotice request={r} accountKey={sessionData!.accountKey!} cancelOn={sessionData!.readOnly ? null : ((sessionData!.address as Hex0x | undefined) ?? null)} />, 'recovery-frame-note'),
-    ),
     ...(noReading ? [note('no-reading', noReading)] : []),
     ...(readingNotes ? [note('reading', readingNotes)] : []),
     ...(capNotes ? [note('cap', capNotes)] : []),
@@ -2451,6 +2463,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
           lost, and come back as they were when the example closes. otto/mamoru#520: the same on Stats, for everyone. One
           wrapper on every tab, so switching to Stats (or the example opening) never remounts what it holds. */}
       <div className="frame-wrap" inert={(depositFirstOn && example) || quiet} hidden={(depositFirstOn && example) || quiet} data-example={(depositFirstOn && example) || undefined}>
+        {recoveryNote}
         {signBanner}
         {startRow}
         {leaveCard}

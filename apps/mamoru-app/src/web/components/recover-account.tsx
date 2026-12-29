@@ -111,9 +111,11 @@ export function RecoverAccount({ client, onClose, onSignIn }: { client: Recovery
     body.current?.scrollTo?.({ top: 0 })
     body.current?.closest('dialog')?.querySelector<HTMLElement>('[data-title]')?.focus({ preventScroll: true })
   }, [at])
+  // The question about a network that stays behind takes the place of the button that was pressed.
+  useEffect(() => {
+    if (leave) body.current?.querySelector<HTMLElement>('h3')?.focus({ preventScroll: true })
+  }, [leave])
 
-  const kept = useRef<{ account: Address | null; attempt: string | null }>({ account, attempt })
-  kept.current = { account, attempt }
   useEffect(() => {
     if (at !== 'wait' || !account || !attempt) return
     let on = true
@@ -124,6 +126,8 @@ export function RecoverAccount({ client, onClose, onSignIn }: { client: Recovery
         setNow(Date.now())
         setUnread(p ? null : 'gone')
         if (p) setProgress(p)
+        // Over: the sign-in card offers a recovery again, not this one.
+        if (p?.state === 'bound') saveAttempt(null)
       } catch {
         if (on) setUnread('unread')
       }
@@ -153,6 +157,8 @@ export function RecoverAccount({ client, onClose, onSignIn }: { client: Recovery
     e.preventDefault()
     const a = accountOf(address)
     if (!a) return setProblem({ at: 'account', text: copy.addressWrong })
+    // A passkey made for another account carries that account's name.
+    if (a !== account) setMade(null)
     setAccount(a)
     go('file')
   }

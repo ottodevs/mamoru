@@ -14,7 +14,7 @@ import { fixtureStats } from '../../src/web/fixtures/stats.ts'
 import { buildRouter } from '../../src/web/router.tsx'
 import { render } from './render.ts'
 
-// otto/mamoru#512, behind the /ops flag recovery_alert_banner: Home's note for a recovery request pending on the owner's Safe,
+// otto/mamoru#512, behind the /ops flag recovery_alert_banner: Home's band for the recovery requests pending on the owner's Safes,
 // with the passkey's cancel when it is on the Base Safe.
 
 const base: RecoveryRequestView = { chainId: 8453, chain: 'Base', safe: FIXTURE_ADDRESS.toLowerCase(), startedAt: '2026-12-05T10:00:00.000Z', executeAfter: '2026-12-12T10:00:00.000Z', ours: false }
@@ -28,21 +28,35 @@ function providers(el: ReactElement, qc = new QueryClient({ defaultOptions: { qu
   )
 }
 
-describe('the recovery note', () => {
-  test('says when it started and when it completes, and offers the cancel on the Base Safe', () => {
-    const { html, text } = providers(<RecoveryNotice request={base} accountKey={FIXTURE_ACCOUNT_KEY} cancelOn={FIXTURE_ADDRESS} />)
-    expect(text).toContain(recoveryNoticeCopy.started(base.startedAt, base.executeAfter))
-    expect(recoveryNoticeCopy.started(base.startedAt, base.executeAfter)).toMatch(/^A recovery was started for this account on .+; it completes on .+\. If it was not you, cancel it\.$/)
+const band = (requests: RecoveryRequestView[], cancelOn: typeof FIXTURE_ADDRESS | null = FIXTURE_ADDRESS) => providers(<RecoveryNotice requests={requests} accountKey={FIXTURE_ACCOUNT_KEY} cancelOn={cancelOn} onCancelled={() => {}} onSecurity={() => {}} />)
+
+describe('the recovery band', () => {
+  test('says what happens and when, and offers the cancel on the Base Safe', () => {
+    const { html, text } = band([base])
+    expect(html).toContain('class="sign-band"')
+    expect(text).toContain(recoveryNoticeCopy.title)
+    expect(text).toContain('On 12 December a new passkey takes over and yours stops working. If you did not start this, cancel it now.')
     expect(html).toContain('data-testid="recovery-cancel"')
-    expect(text).toContain(recoveryNoticeCopy.cancel)
+    expect(text).toContain(recoveryNoticeCopy.notMe)
   })
-  test('no cancel for a request on another network (the app has none there), nor in an /ops view', () => {
-    expect(providers(<RecoveryNotice request={monad} accountKey={FIXTURE_ACCOUNT_KEY} cancelOn={FIXTURE_ADDRESS} />).html).not.toContain('data-testid="recovery-cancel"')
-    expect(providers(<RecoveryNotice request={base} accountKey={FIXTURE_ACCOUNT_KEY} cancelOn={null} />).html).not.toContain('data-testid="recovery-cancel"')
+  test('no cancel, and no word of one, where the app has none: another network, another Safe, an /ops view', () => {
+    for (const { html, text } of [band([monad]), band([{ ...base, safe: '0x1111111111111111111111111111111111111111' }]), band([base], null)]) {
+      expect(html).not.toContain('data-testid="recovery-cancel"')
+      expect(text).not.toContain('cancel it now')
+      expect(text).toContain('a new passkey takes over')
+    }
   })
-  test('no cancel for a request on another Safe than the session\'s', () => {
-    const other = { ...base, safe: '0x1111111111111111111111111111111111111111' }
-    expect(providers(<RecoveryNotice request={other} accountKey={FIXTURE_ACCOUNT_KEY} cancelOn={FIXTURE_ADDRESS} />).html).not.toContain('data-testid="recovery-cancel"')
+  test('several networks are one band: the first date, and a line for each', () => {
+    const { html, text } = band([{ ...monad, executeAfter: '2026-12-14T10:00:00.000Z' }, base])
+    expect(html.match(/class="sign-band"/g)?.length).toBe(1)
+    expect(text).toContain('On 12 December')
+    expect(text).toContain(recoveryNoticeCopy.on('Monad', '2026-12-14T10:00:00.000Z'))
+    expect(html.match(/data-testid="recovery-cancel"/g)?.length).toBe(1)
+  })
+  test('nothing waits any more: it says so, and what to do next', () => {
+    const { text } = band([])
+    expect(text).toContain(recoveryNoticeCopy.cancelled)
+    expect(text).toContain(recoveryNoticeCopy.after)
   })
 })
 
@@ -70,20 +84,19 @@ describe('on Home, behind recovery_alert_banner', () => {
   }
   const session: SessionView = { ...fixtureSession, recoverySaved: true, address: FIXTURE_ADDRESS }
 
-  test('on: one note per request, first in the frame; the Base one has its cancel', async () => {
+  test('on: one band for both requests, and no other notice; the Base one has its cancel', async () => {
     const { html } = await home({ ...session, recoveryAlertBanner: true })
-    expect(html.match(/data-testid="recovery-frame-note"/g)?.length).toBe(2)
-    const frame = html.slice(html.indexOf('data-testid="frame-notes"') + 1)
-    expect(/data-testid="([^"]+)"/.exec(frame)?.[1]).toBe('recovery-frame-note')
+    expect(html.match(/class="sign-band"/g)?.length).toBe(1)
+    expect(html.match(/data-testid="recovery-note"/g)?.length).toBe(1)
     expect(html.match(/data-testid="recovery-cancel"/g)?.length).toBe(1)
   })
   test('off: no note, whatever was read', async () => {
     const { html } = await home(session)
-    expect(html).not.toContain('recovery-frame-note')
+    expect(html).not.toContain('recovery-note')
   })
-  test('an /ops view: the note shows, with no cancel', async () => {
+  test('an /ops view: the band shows, with no cancel', async () => {
     const { html } = await home({ ...session, recoveryAlertBanner: true, readOnly: true })
-    expect(html.match(/data-testid="recovery-frame-note"/g)?.length).toBe(2)
+    expect(html.match(/data-testid="recovery-note"/g)?.length).toBe(1)
     expect(html).not.toContain('data-testid="recovery-cancel"')
   })
 })

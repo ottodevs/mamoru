@@ -1,0 +1,74 @@
+import { describe, expect, test } from 'bun:test'
+import { getAddress } from 'viem'
+import { FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
+import { progressFixture, RECOVERY_CASES } from '../../src/web/fixtures/recovery.ts'
+import { accountOf, accountOfKit, dayOf, listOf, recoveryCopy, recoveryProblem, strokeOf } from '../../src/web/lib/recovery-flow.ts'
+
+// otto/mamoru#497: what the recovery screens decide with no key, no prompt and no request.
+
+const SAFE = getAddress(FIXTURE_ADDRESS)
+const coded = (code: string, message = code) => Object.assign(new Error(message), { code })
+const NOW = Date.parse('2026-12-29T12:00:00.000Z')
+const DAY = 86_400_000
+
+describe('the account', () => {
+  test('a full address, with or without a checksum; a checksum that does not match is a typing error', () => {
+    expect(accountOf(`  ${FIXTURE_ADDRESS.toLowerCase()} `)?.toLowerCase()).toBe(FIXTURE_ADDRESS.toLowerCase())
+    const sum = accountOf('0x52908400098527886e0f7030069857d2e4169ee7')!
+    expect(accountOf(sum)).toBe(sum)
+    expect(accountOf('0x5AAEB6053F3E94C9b9A09f33669435E7Ef1BeAed')).toBeNull()
+    for (const t of ['', '0x', '0x1234', FIXTURE_ADDRESS.slice(2), `${FIXTURE_ADDRESS}0`, 'vitalik.eth']) expect(accountOf(t)).toBeNull()
+  })
+  test('a kit names it; a recovery file is told apart, and its own address is never taken for the account', () => {
+    expect(accountOfKit({ chainId: 8453, setup: {}, address: SAFE })).toBe(SAFE)
+    expect(accountOfKit({ version: 3, address: FIXTURE_ADDRESS.slice(2), crypto: {} })).toBe('recovery-file')
+    for (const j of [undefined, null, [], 'x', {}, { address: FIXTURE_ADDRESS }, { chainId: 8453, setup: {}, address: '0x12' }]) expect(accountOfKit(j)).toBeNull()
+  })
+})
+
+describe('what went wrong', () => {
+  test('each failure opens the screen that can fix it', () => {
+    expect(recoveryProblem(coded('wrong-password'), false).at).toBe('password')
+    expect(recoveryProblem(coded('not-a-keystore'), false).at).toBe('file')
+    expect(recoveryProblem(coded('RECOVERY_NOT_OFFERED'), false).at).toBe('file')
+    for (const c of ['PASSKEY_CANCELLED', 'RECOVERY_LEFT_OUT', 'RECOVERY_RATE_LIMITED', 'RECOVERY_UNAVAILABLE', 'RECOVERY_EXPIRED']) expect(recoveryProblem(coded(c), false).at).toBe('passkey')
+  })
+  test('with a passkey made, it says that one is kept, never that none was made', () => {
+    expect(recoveryProblem(coded('wrong-password'), true).text).toEndWith(recoveryCopy.kept)
+    expect(recoveryProblem(coded('PASSKEY_CANCELLED'), true).text).not.toContain('No passkey was made')
+    expect(recoveryProblem(coded('PASSKEY_CANCELLED'), false).text).toContain('No passkey was made')
+  })
+  test('an error without a code of ours is its own sentence', () => {
+    expect(recoveryProblem(new Error('The page is out of date'), false)).toEqual({ at: 'passkey', text: 'The page is out of date.' })
+    expect(recoveryProblem('x', false).text).toBe('The recovery could not be started. Try again.')
+  })
+})
+
+describe('the wait', () => {
+  const waiting = progressFixture('waiting', NOW)
+  test('the day of the wait, from 1 to the last and never past it', () => {
+    expect(dayOf(waiting, NOW)).toEqual({ day: 1, days: 14 })
+    expect(dayOf(waiting, NOW + 8.5 * DAY)).toEqual({ day: 9, days: 14 })
+    expect(dayOf(waiting, NOW + 40 * DAY)).toEqual({ day: 14, days: 14 })
+    expect(dayOf(progressFixture('staging', NOW), NOW)).toBeNull()
+  })
+  test('the stroke starts with ink, grows with the days and is whole only when the new passkey opens the account', () => {
+    const at = (d: number) => strokeOf(waiting, NOW + d * DAY)[3]
+    expect(at(0)).toBeGreaterThan(0)
+    expect(at(7)).toBeGreaterThan(at(1))
+    expect(at(30)).toBeLessThan(1)
+    for (const s of ['home_ready', 'split', 'bound'] as const) expect(strokeOf(progressFixture(s, NOW), NOW)).toEqual([1, 1, 1, 1])
+    for (const s of ['ended', 'taken'] as const) expect(strokeOf(progressFixture(s, NOW), NOW)[3]).toBeLessThan(1)
+    expect(strokeOf(progressFixture('dropped', NOW), NOW)).toEqual([1, 1, 0, 0])
+  })
+  test('the networks in a sentence', () => {
+    expect(listOf(['Monad'])).toBe('Monad')
+    expect(listOf(['Ethereum', 'Monad'])).toBe('Ethereum and Monad')
+    expect(listOf(['Base', 'Ethereum', 'Monad'])).toBe('Base, Ethereum and Monad')
+  })
+  test('no text names a number of days: the wait is the account\'s', () => {
+    const texts = Object.values(recoveryCopy).filter((v): v is string => typeof v === 'string')
+    for (const t of texts) expect(t).not.toMatch(/\b\d+[- ]day/)
+    expect(RECOVERY_CASES).toContain('split')
+  })
+})

@@ -1,7 +1,7 @@
 /* otto/mamoru#497: the recovery screens on the ink sheet: longer words than a level's name, so a smaller serif and a lower
    stroke, and the lines of each network. */
 .rc-sheet { --thick: 25px; --bar-top: 182px; --bar-h: 49px; --hd: 276px; }
-.rc-sheet .ink-word { top: 58px; font-size: 35px; line-height: 46px; }
+.rc-sheet .ink-word { top: 58px; font-size: min(35px, 9.9vw); line-height: 46px; }
 .rc-sheet .ink-why { top: 109px; right: var(--pad); width: auto; font-size: 15.5px; line-height: 23px; }
 .rc-sheet .ink-steps div { height: 92px; }
 .rc-form { display: grid; gap: 16px; }
