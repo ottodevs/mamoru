@@ -91,7 +91,8 @@ for (const screen of SCREENS) {
     const found: string[] = []
     for (const width of WIDTHS) {
       const phone = width < 760
-      const context = await browser.newContext({ viewport: { width, height: phone ? 844 : 900 }, isMobile: phone, hasTouch: phone })
+      // At rest from the start: a surface is measured as it stays, and the panel's ink needs no graphics card.
+      const context = await browser.newContext({ viewport: { width, height: phone ? 844 : 900 }, isMobile: phone, hasTouch: phone, reducedMotion: 'reduce' })
       const page = await context.newPage()
       await page.goto(screen.url)
       // The signed-in tabs poll, so the network never goes quiet: wait for the top bar (or the first card), then the

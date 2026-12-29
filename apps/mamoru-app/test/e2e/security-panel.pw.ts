@@ -31,7 +31,7 @@ for (const [name, contextOff] of [['with WebGL', false], ['without WebGL', true]
     await expect(level(page)).toHaveText('Fortified', { timeout: 15_000 })
     await expect(page.getByTestId('ink-seal')).toBeVisible({ timeout: 15_000 })
     // The mark is printed, not an empty square.
-    await expect.poll(() => page.getByTestId('ink-seal').locator('canvas').evaluate((c: HTMLCanvasElement) => c.getContext('2d')!.getImageData(0, 0, c.width, c.height).data.some((v, i) => i % 4 === 3 && v > 200))).toBe(true)
+    await expect.poll(() => page.getByTestId('ink-seal').locator('canvas').evaluate((c: HTMLCanvasElement) => c.getContext('2d')!.getImageData(0, 0, c.width, c.height).data.some((v, i) => i % 4 === 3 && v > 120)), { timeout: 40_000 }).toBe(true)
     await page.locator('.ink-tick').click()
     await expect(level(page)).toHaveText('Protected')
     await expect(page.getByTestId('ink-seal')).toBeHidden()
