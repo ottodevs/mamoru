@@ -2,7 +2,8 @@ import { isChainId } from '@mamoru/domain'
 import { oneAuthV4RemoteMonad } from './one-auth-v4.ts'
 import { FALL_FREEZE_DEFAULTS } from './policies.ts'
 import { liveWmonUsdcMonadV6 } from './policies-monad.ts'
-import type { LazyRerange, PolicyVersion } from './types.ts'
+import { STRATEGY_STOP, stopOf } from './strategy.ts'
+import type { LazyRerange, PolicyVersion, Stop } from './types.ts'
 
 /**
  * Spec 006 (otto/mamoru#147): the engine knobs that used to live in the operator's env, as one versioned object.
@@ -67,6 +68,13 @@ export type EngineSettings = {
    * its weight; `chainExit` is what exits Monad. Absent = 10000, so older versions keep their hash.
    */
   exposure?: { volatileBps: number }
+  /**
+   * otto/mamoru#553 (spec 021 SP-02): the automatic stop of the accounts whose strategy admits one (`STRATEGY_STOP`, which
+   * decides: this never gives one to a strategy that refuses it). The volatile buckets hold at most `multiplier` times what
+   * the account has over `floorBps` of its high; `reentry` says how it gets back in. `null`: none, also where the strategy
+   * has its own. Absent = what the strategy says, none for any today, so older versions keep their hash.
+   */
+  stop?: Stop | null
 }
 
 /** otto/mamoru#415: one chain's pause of new money into its volatile buckets. */
@@ -128,6 +136,11 @@ export const ENGINE_SETTINGS_BOUNDS = {
   pauseChains: { min: 1, max: 4 },
   // otto/mamoru#552: a share of the signed volatile weight, never more than it.
   volatileBps: { min: 0, max: 10_000 },
+  // otto/mamoru#553: a floor under half of the high cuts nothing before the pools lost everything; one over 95 % leaves no
+  // room to be in them. 1 / multiplier is the fall of the volatile side between two reviews that breaks the floor.
+  stopFloorBps: { min: 5_000, max: 9_500 },
+  stopMultiplier: { min: 1, max: 5 },
+  stopDecayDays: { min: 1, max: 365 },
 } as const
 
 export const DEFAULT_ENGINE_SETTINGS: EngineSettings = {
@@ -188,6 +201,23 @@ function inRange(errors: string[], field: string, v: unknown, b: { min: number; 
   if (!isInt(v) || v < b.min || v > b.max) errors.push(`${field} must be a whole number from ${b.min} to ${b.max}`)
 }
 
+/** What is wrong with a `stop` setting; absent and `null` are right. */
+function stopErrors(v: unknown): string[] {
+  const B = ENGINE_SETTINGS_BOUNDS
+  const errors: string[] = []
+  if (v === undefined || v === null) return errors
+  const x = v as Record<string, unknown>
+  if (typeof v !== 'object' || Array.isArray(v) || Object.keys(x).some((k) => !['floorBps', 'multiplier', 'reentry', 'rearmAt'].includes(k))) return ['stop must be null or { floorBps, multiplier, reentry, rearmAt? }']
+  inRange(errors, 'stop.floorBps', x.floorBps, B.stopFloorBps)
+  inRange(errors, 'stop.multiplier', x.multiplier, B.stopMultiplier)
+  if (x.rearmAt !== undefined) inRange(errors, 'stop.rearmAt', x.rearmAt, B.pauseUntil)
+  const r = x.reentry as Record<string, unknown> | string | null | undefined
+  if (r === 'hand' || r === 'ema') return errors
+  if (!r || typeof r !== 'object' || Array.isArray(r) || Object.keys(r).some((k) => k !== 'decayDays')) errors.push("stop.reentry must be 'hand', 'ema' or { decayDays }")
+  else inRange(errors, 'stop.reentry.decayDays', r.decayDays, B.stopDecayDays)
+  return errors
+}
+
 /**
  * Every reason the object is not valid settings, empty when it is. Strict: unknown keys are refused, so a typo
  * never silently means "default". `capUsdc` above the default needs depth sizing: without it a large account would
@@ -197,7 +227,7 @@ export function validateEngineSettings(s: unknown): string[] {
   const errors: string[] = []
   if (!s || typeof s !== 'object' || Array.isArray(s)) return ['settings must be an object']
   const o = s as Record<string, unknown>
-  for (const k of Object.keys(o)) if (!['depth', 'capUsdc', 'guard', 'rerange', 'bridgeOut', 'minEntry', 'bridge', 'entryPause', 'chainExit', 'exposure'].includes(k)) errors.push(`unknown setting ${k}`)
+  for (const k of Object.keys(o)) if (!['depth', 'capUsdc', 'guard', 'rerange', 'bridgeOut', 'minEntry', 'bridge', 'entryPause', 'chainExit', 'exposure', 'stop'].includes(k)) errors.push(`unknown setting ${k}`)
   if (o.bridgeOut !== undefined) {
     const b = o.bridgeOut as Record<string, unknown> | null
     if (!b || typeof b !== 'object' || Array.isArray(b) || Object.keys(b).some((k) => k !== 'enabled') || typeof b.enabled !== 'boolean') errors.push('bridgeOut must be { enabled: true | false }')
@@ -251,6 +281,7 @@ export function validateEngineSettings(s: unknown): string[] {
     if (!x || typeof x !== 'object' || Array.isArray(x) || Object.keys(x).some((k) => k !== 'volatileBps')) errors.push('exposure must be { volatileBps }')
     else inRange(errors, 'exposure.volatileBps', x.volatileBps, B.volatileBps)
   }
+  errors.push(...stopErrors(o.stop))
   if (o.minEntry !== undefined) {
     const m = o.minEntry as Record<string, unknown> | null
     if (!m || typeof m !== 'object' || Array.isArray(m) || Object.keys(m).some((k) => k !== 'gasMultiple')) errors.push('minEntry must be { gasMultiple }')
@@ -382,6 +413,7 @@ export function riskyChanges(from: EngineSettings, to: EngineSettings): string[]
   if (xt < xf) out.push(xt === 0 ? 'on every policy with a Stable bucket (the Base accounts) every pool position outside the Stable bucket is closed, its other token sold for USDC, and no new money goes into those pools; a pool the Stable bucket itself holds (USDC/USDT, where the policy puts one there) is not closed and takes the freed weight' : `on every policy with a Stable bucket (the Base accounts) the targets of the pool buckets outside the Stable bucket are cut to ${xt / 100}% of their weight; a bucket is reduced and its token sold for USDC only once it is more than 5 points over its new target (or its new weight is 0), so a small cut may sell nothing now and only makes later entries smaller`)
   if (xt > xf) out.push(`on every policy with a Stable bucket (the Base accounts) the volatile buckets go back to ${xt / 100}% of their weight: USDC buys the volatile tokens at the current price`)
   if (xt !== xf) out.push(exposureNotCoveredLine())
+  out.push(...stopChanges(from.stop, to.stop))
   if (!from.bridgeOut?.enabled && to.bridgeOut?.enabled) out.push('owners can move USDC from Ethereum to Base, and the relayer pays the Ethereum gas')
   if (from.depth && to.depth) {
     if (to.depth.impactBps > from.depth.impactBps) out.push('entries may move the pool price more')
@@ -413,11 +445,33 @@ export function riskyChanges(from: EngineSettings, to: EngineSettings): string[]
   return out
 }
 
+const admitting = () => Object.entries(STRATEGY_STOP).filter(([, d]) => d !== 'refused').map(([id]) => id).join(', ')
+const reentryWords = (r: Stop['reentry']): string =>
+  r === 'hand' ? 'only when somebody starts its high again' : r === 'ema' ? 'when every pool is back over its 7-day average' : `as its high comes down to the current value over ${r.decayDays} days`
+
+/** otto/mamoru#553: every change of the stop moves money, so every one is named. */
+function stopChanges(from: EngineSettings['stop'], to: EngineSettings['stop']): string[] {
+  if (canonical(from ?? null) === canonical(to ?? null)) return []
+  const who = `on the strategies that admit a stop (${admitting()}; never 100% vault nor 70 / 30)`
+  if (!to) return [`${who} the automatic stop turns off: an account it holds in Stable buys back into the pools at the current price, and the high of every account is forgotten`]
+  const most = Math.floor(((10_000 - to.floorBps) * to.multiplier) / 100)
+  const rule = `the pools outside the Stable bucket hold at most ${most}% of the account at its high and nothing from about ${(10_000 - to.floorBps) / 100}% under it, and it gets back in ${reentryWords(to.reentry)}`
+  if (!from) return [`${who} the automatic stop turns on: ${rule}. The high starts at today's value, whatever was lost before, and what the pools hold over that is sold now`]
+  const out: string[] = []
+  if (to.floorBps !== from.floorBps || to.multiplier !== from.multiplier || canonical(to.reentry) !== canonical(from.reentry)) out.push(`${who} the automatic stop changes: ${rule}. Accounts sell or buy at the current price to get there`)
+  if (to.rearmAt !== undefined && to.rearmAt !== from.rearmAt) out.push(`${who} every high made before ${new Date(to.rearmAt * 1000).toISOString()} starts again from the value at that time: an account the stop holds in Stable buys back into the pools`)
+  return out
+}
+
 /** Canonical JSON (sorted keys): the same settings always hash the same, on /ops and in the operator. */
 export function canonicalSettingsJson(s: EngineSettings): string {
+  return canonical(s)
+}
+
+function canonical(v: unknown): string {
   const sort = (v: unknown): unknown =>
     v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.keys(v as object).sort().map((k) => [k, sort((v as Record<string, unknown>)[k])])) : v
-  return JSON.stringify(sort(s))
+  return JSON.stringify(sort(v))
 }
 
 /** Base units of USDC (6 decimals) for the cap, or null for the code default. */
@@ -475,6 +529,11 @@ export function withEngineSettings(p: PolicyVersion, s: EngineSettings): PolicyV
   const exposure = volatileExposureOf(s)
   if (exposure < 10_000) out = { ...out, volatileExposureBps: exposure }
   else if (out.volatileExposureBps !== undefined) out = { ...out, volatileExposureBps: undefined }
+  // otto/mamoru#553: `stopOf` decides, by what the strategy says first. No stop leaves no field, as above.
+  // A second line behind `parseEngineSettings`, as `volatileExposureOf`: a damaged stop is none, which sells nothing.
+  const stop = stopOf(p, stopErrors(s.stop).length ? null : s.stop)
+  if (stop) out = { ...out, stop }
+  else if (out.stop) out = { ...out, stop: undefined }
   if (s.guard.enabled) {
     const ids = new Set(p.buckets.map((b) => b.id))
     const byBucket: NonNullable<PolicyVersion['guards']>['byBucket'] = {}

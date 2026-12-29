@@ -254,6 +254,13 @@ export type PolicyVersion = {
    */
   strategy?: 'vault' | 'unknown'
   /**
+   * otto/mamoru#553 (spec 021): the automatic stop in force (`stopOf`, `withEngineSettings`). The volatile buckets hold at
+   * most `multiplier` times what the account has over `floorBps` of its high (`Observation.guard.peakValue`, kept by the
+   * operator), and Stable takes the rest (`weightTargets`). Absent: none, byte for byte. Never part of a grant: like
+   * `volatileExposureBps` it only asks for less of what the signed policy allows.
+   */
+  stop?: Stop
+  /**
    * Lab only (#101, range geometry): where a new range sits around the price and how wide it is. Absent: the
    * centred range of `range.widthTicks` / `widthTicksByPool`, byte for byte. A pool with a `widthTicksByPool` entry
    * (the stables pool) keeps that width and is never skewed.
@@ -432,6 +439,17 @@ export type VolTarget = { targetVolBps: number; bandBps: number; stepBps: number
  * bucket takes the rest. With `volTarget` too, each bucket takes the smaller of the two.
  */
 export type Cppi = { floorBps: number; multiplier: number }
+
+/**
+ * otto/mamoru#553 (spec 021 SP-08): how an account the stop took out of the pools gets back in.
+ * - `hand`: the high stays where it is until somebody starts it again (`Stop.rearmAt`).
+ * - `ema`: it starts again from the current value once every pool the stop cuts is back over the 7-day average of its TWAP.
+ * - `{ decayDays: N }`: it comes down to the current value in a straight line over N days from the day it was made.
+ */
+export type StopReentry = 'hand' | 'ema' | { decayDays: number }
+
+/** The automatic stop (spec 021). `rearmAt` (unix s): a high made before it starts again from the value at that time. */
+export type Stop = Cppi & { reentry: StopReentry; rearmAt?: number }
 
 export type BucketId = PolicyVersion['buckets'][number]['id']
 
