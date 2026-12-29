@@ -74,3 +74,16 @@ for (const width of [390, 1280]) {
     await expect(page.getByTestId('signer-dialog')).toHaveCount(0)
   })
 }
+
+for (const width of [390, 1280]) {
+  test(`otto/mamoru#636 at ${width}: with a second signer on, the panel offers another one`, async ({ page }) => {
+    await openSigners(page, 'l1', width)
+    await page.getByTestId('settings-security').click()
+    await page.getByTestId('ink-step-second-signer').getByRole('button').click()
+    const step = page.locator('dialog[open]')
+    await expect(step.getByTestId('security-another-signer')).toContainText('your level stays the same')
+    await expect(step.getByTestId('security-add-passkey')).toBeEnabled()
+    await noOverflow(page)
+    await shot(page, `another-signer-${width}`)
+  })
+}

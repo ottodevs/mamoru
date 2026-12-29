@@ -51,6 +51,32 @@ export async function knownSecondPasskeys(db: Db, accountKey: string): Promise<S
   }
 }
 
+/**
+ * otto/mamoru#636: the signers this account proved to hold, lowercase, with what each is (migration 0059). Whether one is an
+ * owner now is the Safe's to say. Empty while the table is missing or not read: then only the last one added is known.
+ */
+export async function provenSigners(db: Db, accountKey: string): Promise<Map<string, 'wallet' | 'passkey'>> {
+  try {
+    const r = await db.prepare('SELECT signer, kind FROM account_signer_kinds WHERE account_key = ?').bind(accountKey).all<{ signer: string; kind: 'wallet' | 'passkey' }>()
+    return new Map((r.results ?? []).map((x) => [x.signer.toLowerCase(), x.kind]))
+  } catch (e) {
+    console.error('proven signers read failed', e instanceof Error ? e.message : String(e))
+    return new Map()
+  }
+}
+
+/** Kept once its proof checked. A record for later adds, not a gate: a failure is logged and the add goes on. */
+export async function recordProvenSigner(db: Db, accountKey: string, signer: string, kind: 'wallet' | 'passkey', at: string): Promise<void> {
+  try {
+    await db
+      .prepare('INSERT INTO account_signer_kinds (account_key, signer, kind, proven_at) VALUES (?, ?, ?, ?) ON CONFLICT(account_key, signer) DO UPDATE SET kind = excluded.kind, proven_at = excluded.proven_at')
+      .bind(accountKey, signer.toLowerCase(), kind, at)
+      .run()
+  } catch (e) {
+    console.error(`proven signer not recorded for ${accountKey}: ${e instanceof Error ? e.message : String(e)}`)
+  }
+}
+
 export const CREDENTIAL_ID = /^[A-Za-z0-9_-]{16,1366}$/
 
 export function passkeyRoutes() {

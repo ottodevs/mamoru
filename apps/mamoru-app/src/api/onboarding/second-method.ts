@@ -6,6 +6,7 @@ import { backupOwnerChallenge, BackupOwnerError, verifyBackupProof, type KeyBack
 import type { AppEnv } from '../context.ts'
 import type { Db } from '../env.ts'
 import { apiError } from '../errors.ts'
+import { recordProvenSigner } from '../accounts/passkeys.ts'
 import { insertAccount, ownersOf, recordPasskeyFlags, type AccountRow } from '../accounts/store.ts'
 import { credentialOnRecovery, credentialOnSecondPasskey } from '../recovery/binding.ts'
 import { CHALLENGE_TTL_SECONDS, issueChallenge, openChallenge, spendChallenge } from '../auth/challenge.ts'
@@ -253,6 +254,7 @@ secondMethod.post('/', async (c) => {
   } catch (e) {
     console.error(`second method owner set not recorded for ${row.account_key}: ${e instanceof Error ? e.message : String(e)}`)
   }
+  if (kind === 'wallet') await recordProvenSigner(db, row.account_key, named.backup, kind, at)
   c.set('accountKey', row.account_key)
   const out: OwnerResponse = { accountKey: accountRow.account_key, chainId: accountRow.chain_id, address: accountRow.address, owners: ownersOf(accountRow), ...(account.guardian ? { guardian: account.guardian } : {}), deployed: false }
   return c.json(out, 201)

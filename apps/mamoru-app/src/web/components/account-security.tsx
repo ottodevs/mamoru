@@ -76,6 +76,7 @@ export const securityCopy = {
   passkeySub: 'Signs in and approves.',
   signer: 'Second signer',
   signerDone: 'Another signer is on your account.',
+  signerMore: 'Add another as a spare. Any of them can sign, and your level stays the same.',
   signerMissing: 'Your own wallet or a second passkey, so losing your passkey still leaves a way to sign.',
   thresholdOff: 'Not offered here: your account needs more than one signature to approve.',
   // Same text as lib/account-security.ts NO_CREDENTIAL (kept apart so this file does not load that one).
@@ -306,7 +307,8 @@ type Flow =
   | { kind: 'guardian-ready'; ready: ReadyGuardian }
   | { kind: 'unrecorded'; second: Pick<SecondPasskey, 'credentialId' | 'x' | 'y'>; error?: string }
   | { kind: 'done'; text: string; added?: string }
-  | { kind: 'error'; text: string }
+  // `follow`: the signer is on Base, and another network of the account is still to be asked.
+  | { kind: 'error'; text: string; follow?: true }
 type Run = { item: 'signer' | 'backup' | 'cancel' | 'file' | 'safe' | 'team'; flow: Flow }
 
 const walletError = (e: unknown) => {
@@ -566,31 +568,49 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
       next = await m.nextFollow(api, accountKey, home)
     } catch (e) {
       onChanged()
-      return { kind: 'error', text: e instanceof Error && e.message === securityCopy.followPending ? securityCopy.followPending : securityCopy.followFailed }
+      return { kind: 'error', text: e instanceof Error && e.message === securityCopy.followPending ? securityCopy.followPending : securityCopy.followFailed, follow: true }
     }
     return next ? { kind: 'follow-ready', follow: next } : finished(doneText, added)
   }
-  const approveTheFollow = (f: ReadyFollow) =>
+  const approveTheFollow = (f: ReadyFollow): unknown =>
     mod &&
     address &&
-    step('signer', securityCopy.waitingPasskey, async () => {
-      await mod.approveFollow(api, accountKey, address, f, credential)
-      return followOrDone(mod, address)
-    })
+    step(
+      'signer',
+      securityCopy.waitingPasskey,
+      async () => {
+        try {
+          await mod.approveFollow(api, accountKey, address, f, credential)
+        } catch (e) {
+          if (passkeyProblemOf(e)) throw e
+          return { kind: 'error', text: errorText(e), follow: true }
+        }
+        return followOrDone(mod, address)
+      },
+      errorText,
+      () => approveTheFollow(f),
+      { kind: 'follow-ready', follow: f },
+    )
   const checkFollow = () => mod && address && step('signer', securityCopy.preparing, () => followOrDone(mod, address))
   // otto/mamoru#508: an account whose signer is on Base and not yet on another network (an approval left, a network that
   // failed) sees that approval when the panel opens. Asked once per open; a failed look shows nothing.
   const looked = useRef(false)
+  // Until that look ends no other signer is offered: the approval it may bring would take the place of the buttons.
+  const [looking, setLooking] = useState(false)
   useEffect(() => {
     if (looked.current || !(sec.secondSigner || sec.partial) || !mod || !address || !act || !credential || run) return
     looked.current = true
+    setLooking(true)
     const id = gate.current
-    mod.nextFollow(api, accountKey, address).then(
-      (next) => {
-        if (next && gate.current === id) setRun({ item: 'signer', flow: { kind: 'follow-ready', follow: next } })
-      },
-      () => undefined,
-    )
+    mod
+      .nextFollow(api, accountKey, address)
+      .then(
+        (next) => {
+          if (next && gate.current === id) setRun({ item: 'signer', flow: { kind: 'follow-ready', follow: next } })
+        },
+        () => undefined,
+      )
+      .finally(() => setLooking(false))
   }, [sec.secondSigner, sec.partial, mod, address, act, credential, run, api, accountKey])
   const record = (second: Pick<SecondPasskey, 'credentialId' | 'x' | 'y'>): unknown =>
     mod &&
@@ -940,19 +960,19 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
         </p>
       ) : null}
       <div className="ink-flow">
-        {sec.secondSigner ? (
-          (follow ??
-          (signerFlow.kind === 'error' ? (
-            <div className="ink-acts">
-              <button type="button" className="ink-alt" disabled={!canSign} onClick={() => void checkFollow()} data-testid="security-follow-retry">
-                {securityCopy.retry}
-              </button>
-            </div>
-          ) : null))
+        {signerFlow.kind === 'error' && signerFlow.follow ? (
+          // Before any other signer: the Worker takes no new one while a network of the account is behind.
+          <div className="ink-acts">
+            <button type="button" className="ink-alt" disabled={!canSign} onClick={() => void checkFollow()} data-testid="security-follow-retry">
+              {securityCopy.retry}
+            </button>
+          </div>
         ) : !oneSignature ? (
-          <p className="ink-note" data-testid="security-threshold-off">
-            {securityCopy.thresholdOff}
-          </p>
+          sec.secondSigner ? null : (
+            <p className="ink-note" data-testid="security-threshold-off">
+              {securityCopy.thresholdOff}
+            </p>
+          )
         ) : signerFlow.kind === 'ready' ? (
           <>
             <p>{signerFlow.ready.kind === 'passkey' ? securityCopy.approvePasskey : securityCopy.approveAdd(shortAddress(signerFlow.ready.backup))}</p>
@@ -983,28 +1003,37 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
               </button>
             </div>
           </>
-        ) : signerFlow.kind === 'done' || signerFlow.kind === 'busy' ? null : (
-          <div className="ink-acts">
-            {/* With no wallet to add on this browser, the passkey leads. */}
-            {wallets.map((c, i) =>
-              c.kind === 'walletconnect' ? (
-                <button key="walletconnect" type="button" className={i ? 'ink-alt' : 'ink-act'} disabled={!canSign} onClick={() => void addWalletConnect(c.projectId)} data-testid="security-add-wallet">
-                  {securityCopy.addWallet}
+        ) : signerFlow.kind === 'done' || signerFlow.kind === 'busy' ? null : sec.secondSigner && looking ? (
+          <Waiting>{securityCopy.readingAccount}</Waiting>
+        ) : (
+          <>
+            {sec.secondSigner ? (
+              <p className="ink-note" data-testid="security-another-signer">
+                {securityCopy.signerMore}
+              </p>
+            ) : null}
+            <div className="ink-acts">
+              {/* With no wallet to add on this browser, the passkey leads. */}
+              {wallets.map((c, i) =>
+                c.kind === 'walletconnect' ? (
+                  <button key="walletconnect" type="button" className={i ? 'ink-alt' : 'ink-act'} disabled={!canSign} onClick={() => void addWalletConnect(c.projectId)} data-testid="security-add-wallet">
+                    {securityCopy.addWallet}
+                  </button>
+                ) : (
+                  <button key={c.wallet.id} type="button" className={i ? 'ink-alt' : 'ink-act'} disabled={!canSign} onClick={() => void addWallet(c.wallet)} data-testid="security-add-wallet">
+                    {wallets.length === 1 ? securityCopy.addWallet : securityCopy.addWalletNamed(c.wallet.name)}
+                  </button>
+                ),
+              )}
+              {sec.unusable > 0 ? null : (
+                <button type="button" className={wallets.length ? 'ink-alt' : 'ink-act'} disabled={!canSign} onClick={() => void addPasskey()} data-testid="security-add-passkey">
+                  {securityCopy.addPasskey}
                 </button>
-              ) : (
-                <button key={c.wallet.id} type="button" className={i ? 'ink-alt' : 'ink-act'} disabled={!canSign} onClick={() => void addWallet(c.wallet)} data-testid="security-add-wallet">
-                  {wallets.length === 1 ? securityCopy.addWallet : securityCopy.addWalletNamed(c.wallet.name)}
-                </button>
-              ),
-            )}
-            {sec.unusable > 0 ? null : (
-              <button type="button" className={wallets.length ? 'ink-alt' : 'ink-act'} disabled={!canSign} onClick={() => void addPasskey()} data-testid="security-add-passkey">
-                {securityCopy.addPasskey}
-              </button>
-            )}
-          </div>
+              )}
+            </div>
+          </>
         )}
-        {!sec.secondSigner && oneSignature && wallets.length === 0 && signerFlow.kind === 'idle' ? <p className="ink-note">{sec.unusable > 0 ? securityCopy.noWalletOnly : securityCopy.noWallet}</p> : null}
+        {oneSignature && !looking && wallets.length === 0 && signerFlow.kind === 'idle' ? <p className="ink-note">{sec.unusable > 0 ? securityCopy.noWalletOnly : securityCopy.noWallet}</p> : null}
         <FlowLine flow={signerFlow} />
       </div>
     </Step>

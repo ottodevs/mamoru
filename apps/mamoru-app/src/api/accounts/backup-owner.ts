@@ -19,6 +19,7 @@ import { ownersOf, type AccountRow } from './store.ts'
 import { homeNow, preparedRemoveMismatch, recordRemoval, removalOf, settleRemoval } from './owner-removal.ts'
 import { heldOf, keeps, keptForRemoval } from './session-owners.ts'
 import { withUnusableOwners } from './guardian.ts'
+import { recordProvenSigner } from './passkeys.ts'
 import { removalVerdict, type SecurityStatus } from '@mamoru/account/security'
 import { accountContext, base64url, MAX_BODY_BYTES, OPERATOR_TIMEOUT_MS, operatorSignature, type OperatorFetch } from './operator.ts'
 
@@ -537,6 +538,7 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
         console.error(`backup-owner prepare for ${row.account_key} held: another backup was named meanwhile`)
         return apiError(c, 409, 'Your account changed just now. Nothing was prepared. Try again.', 'BACKUP_OWNERS_UNSETTLED')
       }
+      await recordProvenSigner(db, row.account_key, backup, ch.kind, at)
     }
     return pass(await answerWithCredentials(c, a, by, r))
   })

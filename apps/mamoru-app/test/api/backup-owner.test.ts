@@ -438,6 +438,19 @@ describe('backup owner relay, Worker side (#507)', () => {
     w.onSubmit((safe) => ({ status: 200, body: { state: 'done', chainId: 8453, safe, backup: strangerKey.address, owners: after } }))
     expect((await o.post('', { prepareId: 'p1', authenticatorData: 'a', clientDataJSON: 'b', signature: 'c' })).status).toBe(200)
     expect(w.recorded(o.accountKey)).toEqual(after)
+    // otto/mamoru#636: both stay known as wallets, not only the last one named.
+    const proven = () => w.h.db.raw.query('SELECT signer, kind FROM account_signer_kinds WHERE account_key = ? ORDER BY proven_at, signer').all(o.accountKey) as { signer: string; kind: string }[]
+    expect(new Set(proven().map((x) => `${x.signer} ${x.kind}`))).toEqual(new Set([backupKey.address, strangerKey.address].map((a) => `${a.toLowerCase()} wallet`)))
+  })
+
+  test('#636: only a checked proof is kept, and the add goes on when it cannot be (migration 0059 not applied)', async () => {
+    const w = world()
+    const o = await w.owner()
+    const kept = () => (w.h.db.raw.query('SELECT COUNT(*) AS n FROM account_signer_kinds').get() as { n: number }).n
+    expect((await o.post('/prepare', await proofBody(await challenge(o), strangerKey))).status).toBe(400)
+    expect(kept()).toBe(0)
+    w.h.db.raw.exec('DROP TABLE account_signer_kinds')
+    expect((await o.post('/prepare', await proofBody(await challenge(o)))).status).toBe(200)
   })
 
   test('#539: the submit carries the backup this Worker named, over any the caller sends; with none named, nothing reaches the operator', async () => {

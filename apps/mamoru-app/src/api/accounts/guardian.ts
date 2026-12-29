@@ -15,7 +15,7 @@ import { SLEEVE_KEY } from '../onboarding/account.ts'
 import { BASE, ownedSleeve } from '../sleeves.ts'
 import { ownersOf, type AccountRow } from './store.ts'
 import { ownerSetRow } from './owner-set.ts'
-import { CREDENTIAL_ID, knownSecondPasskeys } from './passkeys.ts'
+import { CREDENTIAL_ID, knownSecondPasskeys, provenSigners } from './passkeys.ts'
 import { passkeyOwner, proofKey } from '@mamoru/account/passkey-owner'
 import { answerWithCredentials, approvalsOf, approverNamed, approvingPasskeys, credentialElsewhere, credentialsOnRemote, hintedOwner, prepareFor, secondPasskeyLive, takenElsewhere, type AccountPasskey, type Approvals, type ApproverKey } from './approver.ts'
 import { settleRemoval } from './owner-removal.ts'
@@ -191,16 +191,20 @@ export async function withUnusableOwners(db: Db, row: Pick<AccountRow, 'account_
   }
   if (typeof body !== 'object' || body === null || (body as { state?: unknown }).state !== 'deployed') return r
   // Fail closed (Security panel round 2, review): an owner on the Safe counts as a signing method only when Mamoru knows
-  // how it signs: the account's passkey (the shared WebAuthn signer), an owner the account was created with, or the
-  // wallet recorded as its backup, or a passkey it knows that can approve on every Safe of the account. Anything else on
+  // how it signs: the account's passkey (the shared WebAuthn signer), an owner the account was created with, or a
+  // wallet its owner proved to hold, or a passkey it knows that can approve on every Safe of the account. Anything else on
   // chain (a second passkey the app cannot approve with yet, or a WebAuthn owner added outside Mamoru) is listed as
   // unusable: shown, never counted.
   const set = await db.prepare('SELECT backup, backup_kind FROM account_owner_sets WHERE account_key = ?').bind(row.account_key).first<{ backup: string; backup_kind: string }>()
-  const known = new Set<string>([address('SafeWebAuthnSharedSigner', baseRegistry), ...knownOwners(row), ...(set && set.backup_kind === 'wallet' ? [set.backup] : []), ...counted].map((a) => a.toLowerCase()))
+  // otto/mamoru#636: that record names the last signer added, so the ones before it are read from their own.
+  const proven = await provenSigners(db, row.account_key)
+  const wallets = [...proven].filter(([, kind]) => kind === 'wallet').map(([signer]) => signer)
+  const known = new Set<string>([address('SafeWebAuthnSharedSigner', baseRegistry), ...knownOwners(row), ...(set && set.backup_kind === 'wallet' ? [set.backup] : []), ...wallets, ...counted].map((a) => a.toLowerCase()))
   const owners = Array.isArray((body as { owners?: unknown }).owners) ? ((body as { owners: unknown[] }).owners.filter((o) => typeof o === 'string') as string[]).map((o) => o.toLowerCase()) : []
   const unusableOwners = owners.filter((o) => !known.has(o))
   // otto/mamoru#594: what Mamoru knows of each owner it added, for the signers list (labels only, never a count).
   const ownerKinds: Record<string, 'wallet' | 'passkey'> = {}
+  for (const [signer, kind] of proven) if (owners.includes(signer)) ownerKinds[signer] = kind
   if (set && (set.backup_kind === 'wallet' || set.backup_kind === 'passkey') && owners.includes(set.backup.toLowerCase())) ownerKinds[set.backup.toLowerCase()] = set.backup_kind
   // `counted` are passkeys too: the one a recovery installed has no other record here (otto/mamoru#613).
   for (const p of [...(await knownSecondPasskeys(db, row.account_key)), ...counted]) if (owners.includes(p)) ownerKinds[p] = 'passkey'

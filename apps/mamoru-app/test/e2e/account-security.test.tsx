@@ -328,6 +328,15 @@ describe('the panel', () => {
     expect(text).toContain(securityCopy.thresholdOff)
     expect(html).not.toContain('security-add-wallet')
   })
+  test('#636: with a second signer on, another one is offered and the level says it stays the same', () => {
+    const { html, text } = body(accountSecurity(status(1), false), { step: 'second-signer' })
+    expect(done(html)).toContain('second-signer')
+    expect(text).toContain(securityCopy.signerMore)
+    for (const id of ['security-add-passkey', 'security-another-signer']) expect(html).toContain(`data-testid="${id}"`)
+    // One more owner moves no level, with a recovery method or without.
+    const more = (s: GuardianStatusJson) => ({ ...s, owners: [`0x${'77'.repeat(20)}`, ...(s as Deployed).owners] }) as GuardianStatusJson
+    for (const l of [1, 2] as const) expect(known(accountSecurity(more(status(l)), false)).level).toBe(known(accountSecurity(status(l), false)).level)
+  })
 })
 
 async function nav(session: SessionView) {

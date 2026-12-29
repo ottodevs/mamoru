@@ -300,6 +300,27 @@ describe('recovery file as guardian, Worker side (#512)', () => {
     expect(await read()).toEqual([])
   })
 
+  test('otto/mamoru#636: with a third signer, the wallet proven before it is still one that signs; one nobody proved is not', async () => {
+    const w = world()
+    const o = await w.owner()
+    const [first, last, other] = ['ab', 'cd', 'ef'].map((b) => getAddress(`0x${b.repeat(20)}`)) as [Address, Address, Address]
+    const read = async () => (await (await o.get()).json()) as { unusableOwners?: string[]; ownerKinds?: Record<string, string> }
+    w.statusOwners = [last, first, SIGNER]
+    w.h.db.raw.query("INSERT INTO account_owner_sets (account_key, backup, backup_kind, verified_at, updated_at) VALUES (?, ?, 'wallet', 'x', 'x')").run(o.accountKey, last)
+    expect((await read()).unusableOwners).toEqual([first.toLowerCase()])
+    const prove = w.h.db.raw.query('INSERT INTO account_signer_kinds (account_key, signer, kind, proven_at) VALUES (?, ?, ?, ?)')
+    prove.run(o.accountKey, first.toLowerCase(), 'wallet', 'x')
+    prove.run('another-account', other.toLowerCase(), 'wallet', 'x')
+    expect(await read()).toMatchObject({ unusableOwners: [], ownerKinds: { [first.toLowerCase()]: 'wallet', [last.toLowerCase()]: 'wallet' } })
+    // Proven, and no owner now: not listed. An owner another account proved: not known here.
+    w.statusOwners = [other, last, SIGNER]
+    const s = await read()
+    expect([s.unusableOwners, Object.keys(s.ownerKinds ?? {})]).toEqual([[other.toLowerCase()], [last.toLowerCase()]])
+    // A passkey is known by its name only: it counts when it approves on every Safe (withUnusableOwners).
+    prove.run(o.accountKey, other.toLowerCase(), 'passkey', 'x')
+    expect(await read()).toMatchObject({ unusableOwners: [other.toLowerCase()], ownerKinds: { [other.toLowerCase()]: 'passkey' } })
+  })
+
   test('an account created with its guardian is not offered another; it can still cancel and read its status', async () => {
     const w = world()
     const o = await w.owner()
