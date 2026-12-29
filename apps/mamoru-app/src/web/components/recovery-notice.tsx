@@ -54,29 +54,38 @@ export function useRecoveryRequests(accountKey: string | undefined) {
   return useQuery({ queryKey: queryKeys.recoveryRequests(accountKey ?? ''), queryFn: () => api.recoveryRequests(accountKey!), enabled: !!accountKey, staleTime: 60_000, refetchInterval: 5 * 60_000, retry: 1 })
 }
 
-type Flow = { kind: 'idle' } | { kind: 'busy'; what: string } | { kind: 'ready'; of: string; prepared: GuardianToSign } | { kind: 'error'; text: string }
+type Flow = { kind: 'idle' } | { kind: 'busy'; what: string } | { kind: 'ready'; prepared: GuardianToSign } | { kind: 'error'; text: string }
 /** One request: another one on the same Safe has another date. */
-export const recoveryIdOf = (r: RecoveryRequestView) => `${r.chainId}:${r.safe.toLowerCase()}:${r.executeAfter}`
+const recoveryIdOf = (r: RecoveryRequestView) => `${r.chainId}:${r.safe.toLowerCase()}:${r.executeAfter}`
 
-/** What still waits once the ones cancelled from this page are out. */
-export const stillWaiting = (requests: readonly RecoveryRequestView[], off: readonly RecoveryRequestView[]): RecoveryRequestView[] => requests.filter((r) => !off.some((o) => recoveryIdOf(o) === recoveryIdOf(r)))
+/** One cancelled from this page: `at`, when the cancel went through; `told`, once the owner has gone on to Security. */
+export type CancelledRequest = { request: RecoveryRequestView; at: number; told: boolean }
+/** How long the watch may still list a request that was cancelled. Listed by a later read, it waits again: the chain decides. */
+export const WATCH_LAG_MS = 2 * 60_000
+
+/** What the band shows, from the watch's list (read at `readAt`) and what was cancelled from this page. */
+export function recoveryBand(requests: readonly RecoveryRequestView[], cancelled: readonly CancelledRequest[], readAt: number): { waiting: RecoveryRequestView[]; off: RecoveryRequestView[] } {
+  const waiting = requests.filter((r) => !cancelled.some((c) => recoveryIdOf(c.request) === recoveryIdOf(r) && readAt < c.at + WATCH_LAG_MS))
+  // A cancel is news until it is read, and never beside a new request on the same Safe.
+  const off = cancelled.filter((c) => !c.told && !waiting.some((r) => r.chainId === c.request.chainId && r.safe.toLowerCase() === c.request.safe.toLowerCase())).map((c) => c.request)
+  return { waiting, off }
+}
 
 /**
  * `cancelOn`: the Base Safe's address when the viewer may act (the owner, not an /ops view): the request on it has the cancel.
- * `off`: the requests cancelled from this page, kept by Home: they outlive this band, which goes when nothing waits.
+ * `requests` and `off` as `recoveryBand` gives them. Home keeps what was cancelled: it outlives this band, which goes when
+ * nothing waits.
  */
 export function RecoveryNotice({ requests, off, accountKey, cancelOn, onCancelled, onSecurity }: { requests: readonly RecoveryRequestView[]; off: readonly RecoveryRequestView[]; accountKey: string; cancelOn: Address | null; onCancelled: (r: RecoveryRequestView) => void; onSecurity: () => void }) {
   const api = useApi()
   const qc = useQueryClient()
-  const [step, setStep] = useState<Flow>({ kind: 'idle' })
+  // Of one request (`of`): what was prepared, is being signed or failed for it says nothing about another on the same Safe.
+  const [step, setStep] = useState<{ of: string; flow: Flow }>({ of: '', flow: { kind: 'idle' } })
   const gate = useRef(0)
   const [mod, setMod] = useState<Lib | null>(null)
-  // Cancelled here: said at once, before the watch reads the chain again.
-  const waiting = stillWaiting(requests, off)
-  const target = waiting.find((r) => !!cancelOn && r.chainId === 8453 && r.safe.toLowerCase() === cancelOn.toLowerCase()) ?? null
+  const target = requests.find((r) => !!cancelOn && r.chainId === 8453 && r.safe.toLowerCase() === cancelOn.toLowerCase()) ?? null
   const can = target !== null
-  // A cancel is for the request it was prepared for: another one on the same Safe starts over.
-  const flow: Flow = step.kind === 'ready' && (!target || step.of !== recoveryIdOf(target)) ? { kind: 'idle' } : step
+  const flow: Flow = target && step.of === recoveryIdOf(target) ? step.flow : { kind: 'idle' }
   useEffect(() => {
     if (!can) return
     let live = true
@@ -91,36 +100,38 @@ export function RecoveryNotice({ requests, off, accountKey, cancelOn, onCancelle
   useEffect(() => () => void gate.current++, [])
   const credential = storedCredential(accountKey)
 
-  const run = async (what: string, fn: () => Promise<Flow>) => {
+  const run = async (request: RecoveryRequestView, what: string, fn: () => Promise<Flow>) => {
     const id = ++gate.current
-    setStep({ kind: 'busy', what })
+    const of = recoveryIdOf(request)
+    setStep({ of, flow: { kind: 'busy', what } })
     try {
       // fn runs synchronously up to its first await: a passkey prompt inside it starts straight from the tap.
       const next = await fn()
-      if (gate.current === id) setStep(next)
+      if (gate.current === id) setStep({ of, flow: next })
     } catch (e) {
-      if (gate.current === id) setStep({ kind: 'error', text: errorText(e) })
+      if (gate.current === id) setStep({ of, flow: { kind: 'error', text: errorText(e) } })
     }
   }
-  const prepare = (request: RecoveryRequestView) => mod && cancelOn && void run(recoveryNoticeCopy.preparing, async () => ({ kind: 'ready', of: recoveryIdOf(request), prepared: await mod.prepareCancel(api, accountKey, cancelOn) }))
+  const prepare = (request: RecoveryRequestView) => mod && cancelOn && void run(request, recoveryNoticeCopy.preparing, async () => ({ kind: 'ready', prepared: await mod.prepareCancel(api, accountKey, cancelOn) }))
   const approve = (request: RecoveryRequestView, prepared: GuardianToSign) =>
     mod &&
     cancelOn &&
-    void run(recoveryNoticeCopy.waitingPasskey, async () => {
+    void run(request, recoveryNoticeCopy.waitingPasskey, async () => {
       await mod.approveCancel(api, accountKey, cancelOn, prepared, credential)
+      // Also when the band is gone or shows another request by now: this one was cancelled, and Home says it by its own name.
       onCancelled(request)
       void qc.invalidateQueries({ queryKey: queryKeys.recoveryRequests(accountKey) })
       void qc.invalidateQueries({ queryKey: queryKeys.guardianStatus(accountKey) })
       return { kind: 'idle' }
     })
 
-  if (!waiting.length)
+  if (!requests.length)
     return (
-      <SignBanner testid="recovery-note" kicker={recoveryNoticeCopy.kicker} sentence={<span role="status">{recoveryNoticeCopy.cancelled(listOf(off.map((r) => r.chain)))}</span>} sub={recoveryNoticeCopy.after} label={recoveryNoticeCopy.security} onSign={onSecurity} btnTestid="recovery-security" icon={<path d="m5 11.5 4 4 8-9" />} />
+      <SignBanner testid="recovery-note" kicker={recoveryNoticeCopy.kicker} sentence={<span role="status">{recoveryNoticeCopy.cancelled(listOf([...new Set(off.map((r) => r.chain))]))}</span>} sub={recoveryNoticeCopy.after} label={recoveryNoticeCopy.security} onSign={onSecurity} btnTestid="recovery-security" icon={<path d="m5 11.5 4 4 8-9" />} />
     )
   // The date of the request the button cancels; with none, the first one that ends.
-  const first = target ?? waiting.reduce((a, r) => (Date.parse(r.executeAfter) < Date.parse(a.executeAfter) ? r : a))
-  const lines = [...off.map((r) => ({ r, text: recoveryNoticeCopy.offOn(r.chain) })), ...waiting.map((r) => ({ r, text: recoveryNoticeCopy.on(r.chain, r.executeAfter) }))]
+  const first = target ?? requests.reduce((a, r) => (Date.parse(r.executeAfter) < Date.parse(a.executeAfter) ? r : a))
+  const lines = [...off.map((r) => ({ r, text: recoveryNoticeCopy.offOn(r.chain) })), ...requests.map((r) => ({ r, text: recoveryNoticeCopy.on(r.chain, r.executeAfter) }))]
   return (
     <SignBanner
       testid="recovery-note"

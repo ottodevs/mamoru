@@ -1,4 +1,4 @@
-import type { ApyView, FundingView, PoolsResponse, WorkedView, Hex0x, MoneyInFlight, OpView, OverCap, PriceDivergenceWarning, RecoveryRequestView, StrategyChoiceView, TransferPlan, WithdrawAsset, WithdrawTier } from '@mamoru/domain'
+import type { ApyView, FundingView, PoolsResponse, WorkedView, Hex0x, MoneyInFlight, OpView, OverCap, PriceDivergenceWarning, StrategyChoiceView, TransferPlan, WithdrawAsset, WithdrawTier } from '@mamoru/domain'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Fragment, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { ApiRequestError, useApi } from '../api/client.ts'
@@ -8,7 +8,7 @@ import { PriceDivergenceNotice } from '../components/price-divergence-notice.tsx
 import { WithdrawReview } from '../components/withdraw-review.tsx'
 import { WithdrawProgress } from '../components/withdraw-progress.tsx'
 import { openSecurityPanel, recoveryOffered, SecurityNotice, useAccountSecurity } from '../components/account-security.tsx'
-import { RecoveryNotice, stillWaiting, useRecoveryRequests } from '../components/recovery-notice.tsx'
+import { type CancelledRequest, RecoveryNotice, recoveryBand, useRecoveryRequests } from '../components/recovery-notice.tsx'
 import { maxOptions, pickTier, savingsMax, savingsShortMessage, tierCopy, withdrawInFlight, withdrawRequest, withdrawTiersFor } from '../lib/withdraw-tiers.ts'
 import { TokenMark } from '../components/token-mark.tsx'
 import { PositionSheet, venueLine, type PositionInfo } from '../components/position-sheet.tsx'
@@ -1975,8 +1975,8 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // otto/mamoru#512, behind the /ops flag recovery_alert_banner: recovery requests pending on the owner's Safes (every chain).
   const recoveries = useRecoveryRequests(sessionData?.recoveryAlertBanner === true ? sessionData.accountKey : undefined)
   // What the owner cancelled from this page, by account, so a band that goes and comes back says only that. It stays to say what
-  // to do next until they open Security (`told`).
-  const [recoveryOff, setRecoveryOff] = useState<Record<string, { off: RecoveryRequestView[]; told: boolean }>>({})
+  // to do next until they open Security.
+  const [recoveryOff, setRecoveryOff] = useState<Record<string, CancelledRequest[]>>({})
   // otto/mamoru#617, behind the /ops flags strategies and account_security (the choice needs the account's security read):
   // what the owner chose, read only while both cover the account. The strategy is the Base account's.
   const strategiesOn = sessionData?.strategies === true && sessionData.accountSecurity === true && sessionData.accountKey === accountKey
@@ -2253,30 +2253,30 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const signFirst = cases[0] ?? null
   // otto/mamoru#512: only while the flag covers the account: a read cached before it went off shows nothing.
   const recoveryAsks = sessionData?.accountKey && sessionData.recoveryAlertBanner === true ? (recoveries.data?.requests ?? []) : []
-  const cancelled = (sessionData?.accountKey && recoveryOff[sessionData.accountKey]) || { off: [], told: true }
+  const askedFor = sessionData?.accountKey ?? ''
+  const asks = recoveryBand(recoveryAsks, sessionData?.recoveryAlertBanner === true ? (recoveryOff[askedFor] ?? []) : [], recoveries.dataUpdatedAt)
   // otto/mamoru#617 (spec 019 ST-10, ST-14, ST-17), #616: one notice at a time (lib/notices.ts). The strategy waits behind any
   // signature and until the account's security is settled. Whoever only looks at the account sees its strategy, with nothing to press.
   const choosable = !!strategyView && !past && canChoose(f)
   const notice = homeNotice({
     sec: security.sec,
-    recovery: stillWaiting(recoveryAsks, cancelled.off).length > 0 || (!cancelled.told && sessionData?.recoveryAlertBanner === true),
+    recovery: asks.waiting.length > 0 || asks.off.length > 0,
     signature: cases.length > 0,
     strategies: choosable && !empty && !strategyView.choice && !strategyView.keptPools && !sessionData?.readOnly,
     recoveryOffered: recoveryOffered(sessionData),
   })
   // otto/mamoru#512, #497: one band for every request, whatever its network.
-  const accountOfNote = sessionData?.accountKey ?? ''
   const recoveryNote =
     notice === 'recovery' ? (
       <RecoveryNotice
         key={sessionData!.accountKey!}
-        requests={recoveryAsks}
+        requests={asks.waiting}
         accountKey={sessionData!.accountKey!}
-        off={cancelled.off}
+        off={asks.off}
         cancelOn={sessionData!.readOnly ? null : ((sessionData!.address as Hex0x | undefined) ?? null)}
-        onCancelled={(r) => setRecoveryOff((all) => ({ ...all, [accountOfNote]: { off: [...(all[accountOfNote]?.off ?? []), r], told: false } }))}
+        onCancelled={(request) => setRecoveryOff((all) => ({ ...all, [askedFor]: [...(all[askedFor] ?? []), { request, at: Date.now(), told: false }] }))}
         onSecurity={() => {
-          setRecoveryOff((all) => ({ ...all, [accountOfNote]: { off: all[accountOfNote]?.off ?? [], told: true } }))
+          setRecoveryOff((all) => ({ ...all, [askedFor]: (all[askedFor] ?? []).map((c) => ({ ...c, told: true })) }))
           openSecurityPanel()
         }}
       />

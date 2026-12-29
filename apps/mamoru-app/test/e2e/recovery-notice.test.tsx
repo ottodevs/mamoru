@@ -5,7 +5,7 @@ import { createMemoryHistory, RouterProvider } from '@tanstack/react-router'
 import type { ReactElement } from 'react'
 import { ApiContext } from '../../src/web/api/client.ts'
 import { queryKeys } from '../../src/web/api/queries.ts'
-import { RecoveryNotice, recoveryNoticeCopy } from '../../src/web/components/recovery-notice.tsx'
+import { RecoveryNotice, recoveryBand, recoveryNoticeCopy, WATCH_LAG_MS } from '../../src/web/components/recovery-notice.tsx'
 import { fixtureClient, fixtureConfig, fixtureSession } from '../../src/web/fixtures/client.ts'
 import { FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
 import { dashboardV23, v23Ops } from '../../src/web/fixtures/money.ts'
@@ -67,20 +67,35 @@ describe('the recovery band', () => {
     expect(text).toContain(recoveryNoticeCopy.on('Monad', sooner.executeAfter))
   })
   test('one cancelled and another waiting: both lines, and no cancel for the one that has none', () => {
-    const { html, text } = band([base, monad], FIXTURE_ADDRESS, [base])
+    const { html, text } = band([monad], FIXTURE_ADDRESS, [base])
     expect(text).toContain(recoveryNoticeCopy.offOn('Base'))
     expect(text).toContain(recoveryNoticeCopy.subOnly('Monad', monad.executeAfter))
     expect(html).not.toContain('data-testid="recovery-cancel"')
-  })
-  test('a new request on the Safe that was cancelled is a new alarm', () => {
-    const { html } = band([{ ...base, executeAfter: '2100-01-02T10:00:00.000Z' }], FIXTURE_ADDRESS, [base])
-    expect(html).toContain('data-testid="recovery-cancel"')
   })
   test('nothing waits any more: it says what was cancelled from here, never that the account is as it was', () => {
     const { text } = band([], FIXTURE_ADDRESS, [base])
     expect(text).toContain('Cancelled on Base.')
     expect(text).not.toContain('stays as it was')
     expect(text).toContain(recoveryNoticeCopy.after)
+  })
+})
+
+describe('what the band shows after a cancel from the page', () => {
+  const at = 1_000_000
+  const done = { request: base, at, told: false }
+  const again = { ...base, executeAfter: '2100-01-02T10:00:00.000Z' }
+  test('the watch may list it a little longer: it does not wait, and the cancel is said', () => {
+    expect(recoveryBand([base, monad], [done], at + 1_000)).toEqual({ waiting: [monad], off: [base] })
+  })
+  test('listed by a later read, it waits again and nothing says cancelled', () => {
+    expect(recoveryBand([base], [done], at + WATCH_LAG_MS)).toEqual({ waiting: [base], off: [] })
+  })
+  test('a new request on the same Safe is an alarm by itself, without the old cancel', () => {
+    for (const told of [false, true]) expect(recoveryBand([again], [{ ...done, told }], at + 1_000)).toEqual({ waiting: [again], off: [] })
+  })
+  test('read once, it is not said again', () => {
+    expect(recoveryBand([], [{ ...done, told: true }], at + 1_000)).toEqual({ waiting: [], off: [] })
+    expect(recoveryBand([], [done], at + WATCH_LAG_MS * 9)).toEqual({ waiting: [], off: [base] })
   })
 })
 
