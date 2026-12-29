@@ -6,8 +6,8 @@ import { generatePrivateKey } from 'viem/accounts'
 import { BASE_CHAIN_ID, chainOf, chainWritesOptIn, isChainId, type Address } from '@mamoru/domain'
 import { address as registryAddress, baseRegistry, entry, isDeployed, messageTransmitterV2Abi, monadRegistry, registryFor, type Registry } from '@mamoru/registry'
 import { LIVE_CAP_USDC } from '@mamoru/account/live'
-import { assertPolicyChain, bridgeStuckAfterOf, conservadorLabV4, conservadorLabV5, conservadorLabV6, conservadorLabV7, conservadorLabV8, conservadorLabV9, conservadorLiveV4, conservadorLiveV5, conservadorLiveV6, conservadorLiveV7, conservadorLiveV8, conservadorLiveV9, liveWmonUsdcMonadV6, MONAD_LAB_POLICIES, oneAuthV4Deployment, POLICIES, withActionPolicy, withTestOverrides, V4_GAS_CAPS, V4_POOLS, V6_POOLS, V8_POOLS, V9_POOLS, type PolicyVersion } from '@mamoru/policy'
-import { monadV6Deployed } from '@mamoru/account/remote'
+import { assertPolicyChain, bridgeStuckAfterOf, conservadorLabV4, conservadorLabV5, conservadorLabV6, conservadorLabV7, conservadorLabV8, conservadorLabV9, conservadorLiveV4, conservadorLiveV5, conservadorLiveV6, conservadorLiveV7, conservadorLiveV8, conservadorLiveV9, liveWmonUsdcMonadV6, MONAD_LAB_POLICIES, oneAuthV4Deployment, POLICIES, withActionPolicy, withTestOverrides, V4_GAS_CAPS, V4_POOLS, V6_POOLS, V8_POOLS, V9_POOLS, conservadorLabV10, conservadorLiveV10, liveWmonUsdcMonadV7, type PolicyVersion } from '@mamoru/policy'
+import { monadV6Deployed, monadV7Deployed } from '@mamoru/account/remote'
 import { teamSafesFromEnv } from '@mamoru/account/team-safe'
 import { TEAM_SAFE_READ_MS, TeamSafeReads } from './team-safe.ts'
 import { RemotePeer } from './remote-peer.ts'
@@ -142,6 +142,8 @@ const V7_POLICIES_BY_ID: Record<string, PolicyVersion> = { [conservadorLiveV7.po
 const V8_POLICIES_BY_ID: Record<string, PolicyVersion> = { [conservadorLiveV8.policyId]: conservadorLiveV8, [conservadorLabV8.policyId]: conservadorLabV8 }
 /** otto/mamoru#618: `conservadorLiveV9`/`conservadorLabV9` (`70 / 30`: cbBTC held beside the vault, on v6's contracts) — never in `POLICIES` either. */
 const V9_POLICIES_BY_ID: Record<string, PolicyVersion> = { [conservadorLiveV9.policyId]: conservadorLiveV9, [conservadorLabV9.policyId]: conservadorLabV9 }
+/** otto/mamoru#410: `conservadorLiveV10`/`conservadorLabV10` (v8 on MamoruActionPolicyV5) — never in `POLICIES` either. */
+const V10_POLICIES_BY_ID: Record<string, PolicyVersion> = { [conservadorLiveV10.policyId]: conservadorLiveV10, [conservadorLabV10.policyId]: conservadorLabV10 }
 
 /**
  * Spec 007 (otto/mamoru#151) T7: a v2/v3 `policyId` (the only kind any live account names today) resolves exactly
@@ -164,6 +166,8 @@ export function resolveNamedPolicy(policyId: string, env: Record<string, string 
   // otto/mamoru#251: the policy of the accounts' own Safes on Monad, wired to the contracts the Monad registry pins
   // (MamoruActionPolicyV3, MamoruGasPolicy); only for an operator opted into writing to Monad (otto/mamoru#61).
   if (policyId === liveWmonUsdcMonadV6.policyId) return opts.chainWrites ? monadV6Deployed(opts.registry?.chainId === monadRegistry.chainId ? opts.registry : monadRegistry) : undefined
+  // otto/mamoru#410: the same on MamoruActionPolicyV5: undefined (an unknown policy) until the Monad registry pins it.
+  if (policyId === liveWmonUsdcMonadV7.policyId) return opts.chainWrites ? resolveRemoteV7Policy(opts.registry) : undefined
   if (env.MAMORU_ONCHAIN_POLICY_V4 !== '1') return undefined
   const v5 = V5_POLICIES_BY_ID[policyId]
   if (v5) return env.MAMORU_ACTION_POLICY_V2_ADDRESS ? deployedV5(v5, env) : undefined
@@ -181,6 +185,9 @@ export function resolveNamedPolicy(policyId: string, env: Record<string, string 
   // otto/mamoru#618: v9 too.
   const v9 = V9_POLICIES_BY_ID[policyId]
   if (v9) return v6Deployable(env, reg) ? deployedV9(v9, env, reg) : undefined
+  // otto/mamoru#410: v10 on v8's conditions, and MamoruActionPolicyV5 pinned.
+  const v10 = V10_POLICIES_BY_ID[policyId]
+  if (v10) return v10Deployable(env, reg) ? deployedV10(v10, env, reg) : undefined
   const v4 = V4_POLICIES_BY_ID[policyId]
   if (!v4) return undefined
   return deployedV4(v4, env)
@@ -267,6 +274,25 @@ function deployedV9(v9: PolicyVersion, env: Record<string, string | undefined>, 
   return withActionPolicy(v9, v6.actionPolicy!.address, [V9_POOLS.stables, V9_POOLS.balance, V9_POOLS.btc], { gasPolicy: v6.actionPolicy!.gasPolicy!, contractVersion: 3 })
 }
 
+/** otto/mamoru#410: v8's conditions, and MamoruActionPolicyV5 pinned in the registry (false while it is `undeployed`). */
+function v10Deployable(env: Record<string, string | undefined>, registry: Registry = baseRegistry): boolean {
+  return v6Deployable(env, registry) && isDeployed('MamoruActionPolicyV5', registry)
+}
+
+/** otto/mamoru#410: the v10 policy: v8 with MamoruActionPolicyV5 in V3's place, the same MamoruGasPolicy and no gate (no bridge-out). */
+function deployedV10(v10: PolicyVersion, env: Record<string, string | undefined>, registry: Registry = baseRegistry): PolicyVersion {
+  const v6 = deployedV6(conservadorLiveV6, env, registry)
+  const v5 = registryAddress('MamoruActionPolicyV5', registry)
+  if ([v6.actionPolicy!.address, v6.actionPolicy!.gasPolicy!.address].some((a) => a.toLowerCase() === v5.toLowerCase())) throw new Error('MamoruActionPolicyV5, MamoruActionPolicyV3 and MAMORU_GAS_POLICY_ADDRESS must be three contracts')
+  return withActionPolicy(v10, v5, [V8_POOLS.stables, V8_POOLS.balance, V8_POOLS.btc], { gasPolicy: v6.actionPolicy!.gasPolicy!, contractVersion: 5 })
+}
+
+/** otto/mamoru#410: on Monad, the policy of the Safes set up on MamoruActionPolicyV5, or undefined while its registry does not pin V5. */
+export function resolveRemoteV7Policy(registry: Registry = monadRegistry): PolicyVersion | undefined {
+  const reg = registry.chainId === monadRegistry.chainId ? registry : monadRegistry
+  return isDeployed('MamoruActionPolicyV5', reg) ? monadV7Deployed(reg) : undefined
+}
+
 /** otto/mamoru#251: the v6 pause gate reads MamoruActionPolicyV3's pause, on chain: a gate bound to another policy is refused. */
 export async function assertV6Gate(client: PublicClient, v6: PolicyVersion): Promise<void> {
   const ap = v6.actionPolicy
@@ -332,6 +358,17 @@ export function resolveV9Policy(chain: PolicyVersion['chain'], env: Record<strin
 }
 
 /**
+ * otto/mamoru#410: the v10 policy (v8 on MamoruActionPolicyV5) a Start activates and the renew row may move this operator's v8
+ * accounts to, on v8's conditions and with V5 pinned in the registry, or undefined. Whether an account is offered it is the
+ * D1 flag `per_op_depth`, scoped per account.
+ */
+export function resolveV10Policy(chain: PolicyVersion['chain'], env: Record<string, string | undefined>, registry: Registry = baseRegistry): PolicyVersion | undefined {
+  if (chain === 'monad') return undefined
+  if (env.MAMORU_ONCHAIN_POLICY_V4 !== '1' || !v10Deployable(env, registry)) return undefined
+  return deployedV10(chain === conservadorLiveV10.chain ? conservadorLiveV10 : conservadorLabV10, env, registry)
+}
+
+/**
  * Spec 007 T7 (d): the v4 policy the renew row may move this operator's v2/v3 accounts to (same chain as the
  * operator's own policy), or undefined when the opt-in is off. Read at boot like `resolveNamedPolicy`; whether an
  * account is offered the move is the D1 flag `onchain_action_policy_v4`, read on every view.
@@ -344,6 +381,18 @@ export function resolveV4Policy(chain: PolicyVersion['chain'], env: Record<strin
 
 /** Accounts whose stored policy is a v4 one, when this operator was started without the v4 opt-in or its addresses. */
 export function assertV4Resolvable(accounts: readonly { accountKey: string; policyId?: string }[], env: Record<string, string | undefined>): void {
+  // otto/mamoru#410: v10 accounts need V5 pinned, on top of v8's.
+  const v10Ids = new Set([conservadorLiveV10.policyId, conservadorLabV10.policyId])
+  const onV10 = accounts.filter((a) => a.policyId && v10Ids.has(a.policyId))
+  if (onV10.length) {
+    let v10: PolicyVersion | undefined
+    try {
+      v10 = resolveV10Policy(conservadorLiveV10.chain, env)
+    } catch {
+      v10 = undefined
+    }
+    if (!v10) throw new Error(`${onV10.length} account(s) run conservador-live-v10 (${onV10.map((a) => a.accountKey.slice(0, 8)).join(', ')}): start with MAMORU_ONCHAIN_POLICY_V4=1 and MAMORU_GAS_POLICY_ADDRESS set, MamoruActionPolicyV3, MamoruActionPolicyV5 and MamoruPauseGate pinned in the registry`)
+  }
   // otto/mamoru#618: v9 accounts need v6's contracts too.
   const v9Ids = new Set([conservadorLiveV9.policyId, conservadorLabV9.policyId])
   const onV9 = accounts.filter((a) => a.policyId && v9Ids.has(a.policyId))
@@ -672,8 +721,8 @@ export async function checkMonadRpc(monad: Pick<PublicClient, 'getChainId' | 're
 export function assertActionPolicyOnRegistry(policy: PolicyVersion, registry: Registry): void {
   const ap = policy.actionPolicy
   if (!ap || registry.chainId === BASE_CHAIN_ID) return
-  // otto/mamoru#251: the entry is the contract the policy says it is (V3 for the Monad v6 Safes), never V2 by default.
-  const actionName = ap.contractVersion === 3 ? 'MamoruActionPolicyV3' : 'MamoruActionPolicyV2'
+  // otto/mamoru#251: the entry is the contract the policy says it is (V3 for the Monad v6 Safes, V5 for v7's), never V2 by default.
+  const actionName = ap.contractVersion === 5 ? 'MamoruActionPolicyV5' : ap.contractVersion === 3 ? 'MamoruActionPolicyV3' : 'MamoruActionPolicyV2'
   const pairs: [string, string | undefined][] = [[actionName, ap.address], ['MamoruGasPolicy', ap.gasPolicy?.address]]
   for (const [name, wired] of pairs) {
     if (!wired) continue
@@ -899,6 +948,10 @@ export async function bootOperator(o: BootOptions) {
   // otto/mamoru#618: v9 where v8 is (same contracts).
   const v9Policy = v8Policy ? resolveV9Policy(policy.chain, process.env) : undefined
   if (v9Policy) assertBootPolicies(policy, v9Policy, registry, { live, writes: writes.on })
+  // otto/mamoru#410: v10 where v8 is and the registry pins MamoruActionPolicyV5; on Monad, the Safes set up on V5.
+  const v10Policy = v8Policy ? resolveV10Policy(policy.chain, process.env) : undefined
+  if (v10Policy) assertBootPolicies(policy, v10Policy, registry, { live, writes: writes.on })
+  const remoteV7Policy = writes.on && chainId === BRIDGE_MONAD_CHAIN_ID ? resolveRemoteV7Policy(registry) : undefined
   if (writes.on) assertWritePolicy(policy, registry, chainId)
   const store = new StateStore(o.stateDir)
   // otto/mamoru#523 (boot v3): a shadow takes the live state file again every SHADOW_FOLLOW_MS, so it decides on what
@@ -1086,6 +1139,8 @@ export async function bootOperator(o: BootOptions) {
       ...(v7Policy ? { v7Policy } : {}),
       ...(v8Policy ? { v8Policy } : {}),
       ...(v9Policy ? { v9Policy } : {}),
+      ...(v10Policy ? { v10Policy } : {}),
+      ...(remoteV7Policy ? { remoteV7Policy } : {}),
       guardReadsState: new GuardReadsState(o.stateDir),
       poolStatsStateFile: join(o.stateDir, 'pool-stats.json'),
       ...(peers ? { peers } : {}),

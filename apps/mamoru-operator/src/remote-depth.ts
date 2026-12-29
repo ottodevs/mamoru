@@ -7,13 +7,14 @@
  * sizes a new remote Safe's cap so its budget fits the pool.
  */
 import { parseAbi, type Address } from 'viem'
-import { policyDepthIn } from '@mamoru/uniswap-v3/policy-depth'
+import { policyDepthIn, policyOpDepth } from '@mamoru/uniswap-v3/policy-depth'
 import type { RegistryName } from '@mamoru/registry'
 
 const POOL_ABI = parseAbi([
   'function slot0() view returns (uint160 sqrtPriceX96, int24 tick, uint16 observationIndex, uint16 observationCardinality, uint16 observationCardinalityNext, uint8 feeProtocol, bool unlocked)',
   'function liquidity() view returns (uint128)',
   'function tickSpacing() view returns (int24)',
+  'function observe(uint32[] secondsAgos) view returns (int56[] tickCumulatives, uint160[] secondsPerLiquidityCumulativeX128s)',
   'function ticks(int24 tick) view returns (uint128 liquidityGross, int128 liquidityNet, uint256 feeGrowthOutside0X128, uint256 feeGrowthOutside1X128, int56 tickCumulativeOutside, uint160 secondsPerLiquidityOutsideX128, uint32 secondsOutside, bool initialized)',
 ])
 
@@ -97,7 +98,7 @@ export function fitRemoteCap(cap: bigint, depth: bigint, windowAt: (cap: bigint)
 export const V4_DEPTH_MULTIPLE = 20n
 /** MamoruV4Helper.MAX_DEPTH_STEPS: V4's depth walk stops after this many tick boundaries per direction. */
 export const V4_MAX_DEPTH_STEPS = 64
-/** Share of V4's per-op bound the engine sizes to: the depth is read before inclusion and the value at the band edge. */
+/** Share of V4's and V5's per-op bound the engine sizes to: the depth is read before inclusion and the value at the band edge. */
 export const OP_ROOM_BPS = 8_000n
 
 /**
@@ -107,4 +108,36 @@ export const OP_ROOM_BPS = 8_000n
 export async function v4OpRoom(client: DepthClient, pool: DepthPool, band: number, in1: boolean, blockNumber?: bigint): Promise<bigint> {
   const depth = await readPoolDepth(client, pool, band, in1, blockNumber, V4_MAX_DEPTH_STEPS)
   return (depth * OP_ROOM_BPS) / (10_000n * V4_DEPTH_MULTIPLE)
+}
+
+/**
+ * otto/mamoru#410: the same under MamoruActionPolicyV5: what `MamoruV5Depth.depth` gives now (a mint takes the smaller of the
+ * two directions, so that one, whatever the op), with OP_ROOM_BPS of margin. `shortWindow` and `longWindow` are the Init's
+ * TWAP windows, seconds: V5 averages the liquidity over the first and wants as many observations held as the second.
+ */
+export async function v5OpRoom(client: DepthClient, pool: DepthPool, band: number, in1: boolean, shortWindow: number, longWindow: number, blockNumber?: bigint): Promise<bigint> {
+  const at = blockNumber === undefined ? {} : { blockNumber }
+  const read = (functionName: string, args?: readonly unknown[]) => client.readContract({ address: pool.address, abi: POOL_ABI, functionName, ...(args ? { args } : {}), ...at })
+  const [slot0, liquidity, tickSpacing] = (await Promise.all([read('slot0'), read('liquidity'), read('tickSpacing')])) as [readonly [bigint, number, number, number], bigint, number]
+  // V5 refuses every priced op of a pool with fewer observations, and `observe` could revert there.
+  if (Number(slot0[3]) < longWindow) return 0n
+  const [, perLiquidity] = (await read('observe', [[shortWindow, 0]])) as readonly [readonly bigint[], readonly bigint[]]
+  const { down, up } = await policyOpDepth(
+    {
+      sqrtPriceX96: slot0[0],
+      tick: Number(slot0[1]),
+      liquidity,
+      tickSpacing: Number(tickSpacing),
+      liquidityNet: async (t) => ((await read('ticks', [t])) as readonly [bigint, bigint])[1],
+      observationCardinality: Number(slot0[3]),
+      secondsPerLiquidityX128: [perLiquidity[0]!, perLiquidity[1]!],
+    },
+    pool.token0,
+    pool.token1,
+    band,
+    shortWindow,
+    longWindow,
+    in1,
+  )
+  return ((down < up ? down : up) * OP_ROOM_BPS) / 10_000n
 }

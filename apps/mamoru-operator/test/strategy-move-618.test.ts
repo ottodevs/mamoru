@@ -57,6 +57,13 @@ describe('the signature for 70 / 30 (HB-03)', () => {
     w.o.cfg.v7Policy = { ...V8_RUNS, policyId: 'conservador-live-v7' }
     expect((await w.prepare()).policyId).toBe(V9)
   })
+  test('a v10 account (v8 on MamoruActionPolicyV5, #410) gets it too, on V3 as every other', async () => {
+    const w = candidate('conservador-live-v10')
+    w.o.cfg.v10Policy = { ...V8_RUNS, policyId: 'conservador-live-v10', actionPolicy: { ...V8_RUNS.actionPolicy!, address: `0x${'55'.repeat(20)}`, contractVersion: 5 } }
+    const tx = await w.prepare()
+    expect(tx.policyId).toBe(V9)
+    expect(buildStrategyMove(tx.strategyMove!, baseRegistry).safeTxHash).toBe(tx.safeTxHash)
+  })
   test('a guardian pause is said, and one that cannot be read refuses', async () => {
     const w = candidate()
     w.is.paused = true

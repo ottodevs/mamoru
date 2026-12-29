@@ -5,8 +5,8 @@ import { BASE_CHAIN_ID, chainOf, isChainId, overCap, ReasonError, type AccountCo
 import { address, baseRegistry, ethereumRegistry, uniswapV3PoolAbi, tokenMessengerV2Abi, entry, entryPointV07Abi, isDeployed, erc20Abi, mamoruActionPolicyV2Abi, monadRegistry, moduleRegistryAbi, nonfungiblePositionManagerAbi, registryFor, safeAbi, safe7579Abi, smartSessionAbi, type Registry, type RegistryName } from '@mamoru/registry'
 import { uniswapV3, type UniswapV3 } from '@mamoru/uniswap-v3'
 import type { SnapshotTarget } from './snapshot.ts'
-import { BATCH_MAX_CALLS, Batch, contractRead, multicall3Of, poolStateCache, restoreHistoryCursor, senderNotEoa, type HistoryCursor, type ObserveInput, SIM_CALL_GAS, simulateCalls, SharedGuardReads, type SimCall, type SimCallResult } from '@mamoru/rpc'
-import { V9_CHOSEN_FROM, ENV_SCOPED_ACCOUNT_FLAGS, NAMED_ACCOUNT_FLAGS, MONAD_LAB_POLICIES, POLICIES, V8_MIGRATES_FROM, liveWmonUsdcMonadV6, sleeveEnginePolicy, v7EnginePolicy, USAGE_RENEW_BPS, V4_TX_GAS_TARGET, calibratedGasModel, fitPrefixBySimulation, budgetUsedBps, canonicalSettingsJson, capBaseUnits, computeCaps, estimateSessionGas, grantKey, instantiateGrant, maxGasCostPerOp, orderV4Keys, retargetToPolicy, splitV4Keys, v4BudgetCaps, v4PoolOf, v4PoolsOn, budgetIn1, withActionPolicy, withEngineSettings, withStrategy, GAS_CAPS_V2_BY_CHAIN, v4CapUsdOf, isOneAuthV4, ONE_AUTH_V4, ONE_AUTH_V4_REMOTE, oneAuthV4Lab, oneAuthV4Live, oneAuthV4RemoteMonad, V4_DOMAIN_BY_CHAIN, V4_MAX_ADMIT, withRegistryPools, registryPoolsKey, type OneAuthV4Deployment, type OpsFlagName, type RegistryPool, type PolicyVersion, type SessionGrant } from '@mamoru/policy'
+import { BATCH_MAX_CALLS, Batch, contractRead, multicall3Of, poolStateCache, restoreHistoryCursor, senderNotEoa, SIM_CALL_GAS, simulateCalls, SharedGuardReads, type HistoryCursor, type ObserveInput, type SimCall, type SimCallResult } from '@mamoru/rpc'
+import { V9_CHOSEN_FROM, ENV_SCOPED_ACCOUNT_FLAGS, NAMED_ACCOUNT_FLAGS, MONAD_LAB_POLICIES, POLICIES, V8_MIGRATES_FROM, liveWmonUsdcMonadV6, sleeveEnginePolicy, v7EnginePolicy, USAGE_RENEW_BPS, V4_TX_GAS_TARGET, calibratedGasModel, fitPrefixBySimulation, budgetUsedBps, canonicalSettingsJson, capBaseUnits, computeCaps, estimateSessionGas, grantKey, instantiateGrant, maxGasCostPerOp, orderV4Keys, retargetToPolicy, splitV4Keys, v4BudgetCaps, v4PoolOf, v4PoolsOn, budgetIn1, withActionPolicy, withEngineSettings, withStrategy, GAS_CAPS_V2_BY_CHAIN, v4CapUsdOf, isOneAuthV4, ONE_AUTH_V4, ONE_AUTH_V4_REMOTE, oneAuthV4Lab, oneAuthV4Live, oneAuthV4RemoteMonad, V4_DOMAIN_BY_CHAIN, V4_MAX_ADMIT, withRegistryPools, registryPoolsKey, TWAP_SHORT_WINDOW_SECONDS, V10_MIGRATES_FROM, liveWmonUsdcMonadV7, type OneAuthV4Deployment, type OpsFlagName, type RegistryPool, type PolicyVersion, type SessionGrant } from '@mamoru/policy'
 import {
   LIVE_CAP_USDC,
   activationBatch,
@@ -41,6 +41,7 @@ import { RemotePeerError, type RemotePeer } from './remote-peer.ts'
 import { attestationValid, cctpAttestation } from './cctp.ts'
 import { peerAnnounce, readinessMismatch, stepReady, userOpOutcome, type AnnounceAnswer, type AnnouncePorts, type AnnounceRecord, type OnSigned, type ReadyFlow, type OpOutcome, type PeerAnnounceAnswer, type ReadyPorts, type SendAnswer, type SentOp } from './readiness.ts'
 import { draftUserOp, permissionIdOf, revocationCalls, sessionNonceKey, signSessionUserOp, toSmartSession, userOpHash, v4DeploymentOf, v4PoliciesFor, type V4Deployment } from '@mamoru/account/sessions'
+import { impactTicks } from '@mamoru/uniswap-v3/policy-depth'
 import { minOut, sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
 import { twapTickAt } from '@mamoru/uniswap-v3/twap'
 import { SELF_RESERVE_DEADLINE_SECONDS, SELF_RESERVE_PROBE_USDC, SELF_RESERVE_TWAP_SECONDS, headTooOld, reserveExpired, selfReserveConfirmed, selfReservePlan, usdcForWeiAtTick } from './self-reserve.ts'
@@ -85,7 +86,7 @@ import { DEFAULT_SPONSOR, RESERVE_REFILLS_PER_DAY, SPONSOR_WINDOW_MS, activation
 import type { AccountState, ArmedActivation, RemoteSafeRecord, StateStore, StoredGrant, StoredOp } from './state.ts'
 import { poolDepthFor, type PoolDepthCache } from './pool-depth.ts'
 import { livePoolStats, monadPoolStats, type PoolStatsCache } from './pool-stats.ts'
-import { depthShortOf, fitRemoteCap, v4OpRoom } from './remote-depth.ts'
+import { depthShortOf, fitRemoteCap, v4OpRoom, v5OpRoom } from './remote-depth.ts'
 import { BackupOwnerRefusal, BackupOwnerRelay, type BackupOwnerDone, type BackupOwnerToSign, type BackupPrepareBody, type BackupRelayDeps, type BackupSubmitBody } from './backup-owner.ts'
 import { createSignerTx, execCall, NOT_OWNER, ownersNow, resolveApprover, SIGNER_CREATE_GAS, signerSeen, type Approver, type ApproverCheck } from './approver.ts'
 import { followerState, ownerAddsFor, readSafe as readOwners, type OwnerClient } from '@mamoru/account/backup-owner'
@@ -805,7 +806,7 @@ export class HttpError extends Error {
   }
 }
 
-type ScopedFlag = 'multichain_v6' | 'multichain_v6_new' | 'one_auth_v4' | 'vaults_v7' | 'base_v8' | 'strategies' | 'stables_lp_exit' | 'yield_fee' | 'engine_history_lean' | 'review_event_driven' | 'guardian_recovery' | 'approve_any_passkey' | 'team_safe_trial'
+type ScopedFlag = 'multichain_v6' | 'multichain_v6_new' | 'one_auth_v4' | 'vaults_v7' | 'base_v8' | 'per_op_depth' | 'strategies' | 'stables_lp_exit' | 'yield_fee' | 'engine_history_lean' | 'review_event_driven' | 'guardian_recovery' | 'approve_any_passkey' | 'team_safe_trial'
 
 /** An `HttpError` whose message can only ever be the fixed, closed-table text for `code` — see `SAFE_ERROR_MESSAGE` above. */
 export function safeHttpError(status: number, code: keyof typeof SAFE_ERROR_MESSAGE): HttpError {
@@ -893,6 +894,13 @@ export type OperatorConfig = {
   v8Policy?: PolicyVersion
   /** otto/mamoru#618: the deployed v9 policy (`70 / 30`, boot.ts `resolveV9Policy`), set only where v8 is. Reached only by an owner's choice. */
   v9Policy?: PolicyVersion
+  /**
+   * otto/mamoru#410: the deployed v10 policy (v8 on MamoruActionPolicyV5, boot.ts `resolveV10Policy`), set only where v8 is and
+   * the registry pins V5. Offered only through the scoped flag `per_op_depth`. Absent: not offered.
+   */
+  v10Policy?: PolicyVersion
+  /** otto/mamoru#410: on Monad, the policy of the Safes set up on MamoruActionPolicyV5 (`monadV7Deployed`), beside `policy`. Absent: V5 is not pinned there. */
+  remoteV7Policy?: PolicyVersion
   /** otto/mamoru#129 runtime flags from the settings pull; `onchain_action_policy_v4` offers the v4 renewal per account. Absent: every flag off. */
   opsFlags?: () => Partial<Record<OpsFlagName, boolean>>
   /** otto/mamoru#217: enabled scopable flags from the settings pull: null = everyone (explicit), list = those accounts
@@ -1063,6 +1071,15 @@ export function returnBurnMismatch(receipt: Pick<TransactionReceipt, 'status' | 
 
 /** otto/mamoru#428: reads of a return's receipt that shows no burn log before that is taken as final. */
 const RETURN_RECEIPT_READS = 5
+
+/** otto/mamoru#410: what the owner signs away and gets with a move to MamoruActionPolicyV5, from each pool's own band. */
+export function opDepthLine(policy: PolicyVersion, chainId: number): string {
+  const pools = policy.buckets.flatMap((b) => b.pools).flatMap((name) => {
+    const spec = v4PoolOf(name, chainId)
+    return spec ? [`${(impactTicks(spec.bandTicks) / 100).toFixed(2)}% (${name.split(':')[1]!.split('/').slice(0, 2).join('/')})`] : []
+  })
+  return `Each swap or new position may now be worth at most what moves its pool's price ${pools.join(', ')}; the daily limits below no longer have to fit what a pool holds when you approve`
+}
 
 /**
  * otto/mamoru#428 (spec 014, copy C2 and C4): what the move to the Base-only policy says about Monad, for the renewal's
@@ -4672,6 +4689,8 @@ export class Operator {
     if (this.cfg.v7Policy?.policyId === acc.policyId) return this.cfg.v7Policy
     if (this.cfg.v8Policy?.policyId === acc.policyId) return this.cfg.v8Policy
     if (this.cfg.v9Policy?.policyId === acc.policyId) return this.cfg.v9Policy
+    if (this.cfg.v10Policy?.policyId === acc.policyId) return this.cfg.v10Policy
+    if (this.cfg.remoteV7Policy?.policyId === acc.policyId) return this.cfg.remoteV7Policy
     if (this.cfg.policy.policyId === acc.policyId) return this.cfg.policy
     // The lab twin on a fork serves lab v1 sleeves the same way (no chain-writes opt-in on a fork).
     if (MONAD_LAB_POLICIES[acc.policyId] && this.cfg.policy.chain === 'fork') return MONAD_LAB_POLICIES[acc.policyId]!
@@ -4730,7 +4749,11 @@ export class Operator {
   activationPolicy(acc: AccountState): PolicyVersion {
     // otto/mamoru#428: while no new capital goes to Monad (`base_v8`), a Start activates v8: no Safe on Monad, no bridge.
     const v8 = this.cfg.v8Policy
-    if (v8 && v8.chain === this.cfg.policy.chain && this.inScope(acc, 'base_v8')) return v8
+    if (v8 && v8.chain === this.cfg.policy.chain && this.inScope(acc, 'base_v8')) {
+      // otto/mamoru#410: the same policy on MamoruActionPolicyV5, where it is offered.
+      const v10 = this.cfg.v10Policy
+      return v10 && v10.chain === v8.chain && this.inScope(acc, 'per_op_depth') ? v10 : v8
+    }
     const v7 = this.cfg.v7Policy
     if (v7 && v7.chain === this.cfg.policy.chain && this.inScope(acc, 'vaults_v7')) return v7
     const v6 = this.cfg.v6Policy
@@ -4751,6 +4774,10 @@ export class Operator {
     // account on the newest version). For a Monad account it is step 0 of leaving Monad.
     const v8 = this.cfg.v8Policy
     if (v8 && this.inScope(acc, 'base_v8') && V8_MIGRATES_FROM.has(cur.policyId) && cur.chain === v8.chain) return v8
+    // otto/mamoru#410: v10 (v8 on MamoruActionPolicyV5) for a v8 account only: an earlier one goes to v8 first, whose move
+    // also ends what it has on Monad (baseV8View).
+    const v10 = this.cfg.v10Policy
+    if (v10 && this.inScope(acc, 'per_op_depth') && V10_MIGRATES_FROM.has(cur.policyId) && cur.chain === v10.chain) return v10
     // otto/mamoru#210: v7 (v6 with Stable in lending vaults) configured and offered through its own scoped flag: v2-v6
     // accounts move to it, ahead of v6. Same scope rules as v6 (#217): only the scoped-flags field offers it.
     const v7 = this.cfg.v7Policy
@@ -4781,7 +4808,7 @@ export class Operator {
     let sized = this.v4Sized.get(key)
     if (!sized) {
       const pools = v4PoolsOn(p.sourceChainId).filter((v) => p.buckets.some((b) => b.pools.includes(v.pool)))
-      sized = withActionPolicy(p, ap.address, pools, { caps: v4BudgetCaps(p, cap), ...(ap.gasPolicy ? { gasPolicy: ap.gasPolicy } : {}), ...(ap.bandFactorBps !== undefined ? { bandFactorBps: ap.bandFactorBps } : {}), ...(ap.twapShortWindowSeconds !== undefined ? { twapShortWindowSeconds: ap.twapShortWindowSeconds } : {}), ...(ap.contractVersion ? { contractVersion: ap.contractVersion as 2 | 3 } : {}), ...(ap.pauseGate ? { pauseGate: ap.pauseGate } : {}) })
+      sized = withActionPolicy(p, ap.address, pools, { caps: v4BudgetCaps(p, cap), ...(ap.gasPolicy ? { gasPolicy: ap.gasPolicy } : {}), ...(ap.bandFactorBps !== undefined ? { bandFactorBps: ap.bandFactorBps } : {}), ...(ap.twapShortWindowSeconds !== undefined ? { twapShortWindowSeconds: ap.twapShortWindowSeconds } : {}), ...(ap.contractVersion ? { contractVersion: ap.contractVersion as 2 | 3 | 5 } : {}), ...(ap.pauseGate ? { pauseGate: ap.pauseGate } : {}) })
       this.v4Sized.set(key, sized)
     }
     return sized
@@ -4942,7 +4969,7 @@ export class Operator {
       return false
     }
     const ap = p.actionPolicy
-    if (!ap || (ap.contractVersion !== 2 && ap.contractVersion !== 3)) return false
+    if (!ap || (ap.contractVersion !== 2 && ap.contractVersion !== 3 && ap.contractVersion !== 5)) return false
     try {
       return await this.client.readContract({ address: ap.address, abi: mamoruActionPolicyV2Abi, functionName: 'isPaused', args: [acc.ctx.address as Address], ...(blockNumber !== undefined ? { blockNumber } : {}) })
     } catch (e) {
@@ -5933,7 +5960,9 @@ export class Operator {
     // generation + 1 (spec 007: "a migration carries the old deployment's generation"; V2 accepts that jump only on its
     // first enable for the account). Read at the same block as the rest.
     const prior = mode === 'full' ? await this.priorGeneration(acc, live.safe, d, read) : 0n
-    let generation = (prior > current ? prior : current) + 1n
+    // otto/mamoru#410: a contract the account has used before steps by one, whatever the other one is at (an account back on
+    // V3 from V5: `70 / 30`); only its first enable there carries the other's.
+    let generation = (current > 0n ? current : prior) + 1n
     if (mode === 'extend') {
       generation = current
       const held = [...new Set(acc.grants.map((g) => g.grant.pool).filter((x): x is NonNullable<typeof x> => !!x))]
@@ -6180,10 +6209,13 @@ export class Operator {
       const f = await this.fitV4(acc, live, policy, r, cap, keys, old, 'full', RENEW_GAS_BUDGET, undefined, remote)
       // otto/mamoru#151: the move to MamoruActionPolicyV2 (v5) names what it adds besides the on-chain limits.
       const toV5 = !!target && !!target.actionPolicy && target.actionPolicy.contractVersion === 2
+      // otto/mamoru#410: the move to MamoruActionPolicyV5 comes from V3, which already trades near the market price only.
+      const toOpDepth = !!target && target.actionPolicy?.contractVersion === 5
       const summary = [
         ...(paused ? ['A guardian key has paused Mamoru on this Safe. This renewal ends that pause: approve it only if you know why it was paused'] : []),
-        target ? `Renew Mamoru's approval on your Safe ${live.safe} and move it to ${toV5 ? 'the new version of its on-chain limits' : 'on-chain limits'}` : `Renew Mamoru's approval on your Safe ${live.safe}`,
-        ...(target ? ['Mamoru can now trade only near the market price, and only the positions it opened'] : []),
+        target ? `Renew Mamoru's approval on your Safe ${live.safe} and move it to ${toV5 || toOpDepth ? 'the new version of its on-chain limits' : 'on-chain limits'}` : `Renew Mamoru's approval on your Safe ${live.safe}`,
+        ...(target && !toOpDepth ? ['Mamoru can now trade only near the market price, and only the positions it opened'] : []),
+        ...(toOpDepth ? [opDepthLine(target, this.cfg.chainId)] : []),
         ...this.remoteLines(policy, remote),
         ...(target?.remoteBuckets?.length ? ['USDC/cbBTC is only wound down, nothing new goes into it'] : []),
         // otto/mamoru#428: the move to v8 ends the bridge to Monad; what the Safe there holds comes home in the next step.
@@ -9885,19 +9917,22 @@ export class Operator {
     }
   }
 
-  /** otto/mamoru#410: V4's per-op bound by pool, shared by every account here (it depends on the pool only). */
+  /** otto/mamoru#410: V4's and V5's per-op bound by contract and pool, shared by every account here (it depends on the pool only). */
   private readonly opRooms = new Map<string, { at: number; room: bigint }>()
 
   /**
-   * otto/mamoru#410: for an account on MamoruActionPolicyV4, the most one swap, mint or increase in each of its pools may
-   * be worth (`Observation.opRoom`): V4 refuses a priced op above 1/DEPTH_MULTIPLE of the pool's band depth (I2), so a
-   * thin pool (WMON/USDC on Monad, ~7.4k deep) takes a large entry over several reviews. Read at most every
+   * otto/mamoru#410: for an account on MamoruActionPolicyV4 or V5, the most one swap, mint or increase in each of its pools
+   * may be worth (`Observation.opRoom`): V4 refuses a priced op above 1/DEPTH_MULTIPLE of the pool's band depth (I2), V5 one
+   * above what moves the price a tenth of the band, so a thin pool (WMON/USDC on Monad, ~7.4k deep) takes a large entry
+   * over several reviews. Read at most every
    * DEPTH_SHORT_TTL_MS per pool. Only pools whose budget unit is the savings asset (the bound is in it). Any other
    * account: none.
    */
   private opRoomFor(acc: AccountState): Pick<EngineConfig, 'opRoom'> {
-    if (!this.onV4(acc)) return {}
     const policy = this.enginePolicyOf(acc)
+    const v5 = policy.actionPolicy?.contractVersion === 5
+    if (!this.onV4(acc) && !v5) return {}
+    const [short, long] = [policy.actionPolicy?.twapShortWindowSeconds ?? TWAP_SHORT_WINDOW_SECONDS, policy.execution.twapWindowSeconds]
     const reg = this.cfg.registry
     const pools = [...new Set(policy.buckets.flatMap((b) => b.pools))].flatMap((name) => {
       const spec = v4PoolOf(name, this.cfg.chainId)
@@ -9912,11 +9947,11 @@ export class Operator {
         // goes without one this review; the other pools keep theirs.
         const out: NonNullable<Observation['opRoom']> = []
         for (const p of pools) {
-          const key = `${p.pool.name}:${p.band}:${p.in1}`
+          const key = `${v5 ? 'v5' : 'v4'}:${p.pool.name}:${p.band}:${p.in1}`
           let hit = this.opRooms.get(key)
           if (!hit || Date.now() - hit.at >= DEPTH_SHORT_TTL_MS) {
             try {
-              hit = { at: Date.now(), room: await v4OpRoom(this.client as never, p.pool, p.band, p.in1, block) }
+              hit = { at: Date.now(), room: v5 ? await v5OpRoom(this.client as never, p.pool, p.band, p.in1, short, long, block) : await v4OpRoom(this.client as never, p.pool, p.band, p.in1, block) }
               this.opRooms.set(key, hit)
             } catch (e) {
               console.error(`[engine] ${acc.accountKey.slice(0, 8)}: per-op depth of ${p.pool.name} not read: ${(e as Error).message?.split('\n')[0]}`)
@@ -10512,7 +10547,7 @@ export class Operator {
     }
   }
 
-  /** The account's pause now: MamoruActionPolicyV2/V3's guardian on a v5/v6 one; false on V4 (no pause, A1) and before; null unreadable. */
+  /** The account's pause now: MamoruActionPolicyV2/V3/V5's guardian on a v5 to v10 one; false on V4 (no pause, A1) and before; null unreadable. */
   private async pauseRead(acc: AccountState): Promise<boolean | null> {
     if (this.onV4(acc)) return false
     let ap: PolicyVersion['actionPolicy']
@@ -10521,7 +10556,7 @@ export class Operator {
     } catch {
       return null
     }
-    if (!ap || (ap.contractVersion !== 2 && ap.contractVersion !== 3)) return false
+    if (!ap || (ap.contractVersion !== 2 && ap.contractVersion !== 3 && ap.contractVersion !== 5)) return false
     return readPaused(this.client, ap.address, acc.ctx.address as Address)
   }
 
@@ -11698,6 +11733,16 @@ export class Operator {
   }
 
   /**
+   * otto/mamoru#410: the policy a new Safe on another chain is set up with: the bucket's own, or, for an account in the
+   * `per_op_depth` scope where that chain's registry pins MamoruActionPolicyV5, the same policy on V5. An existing Safe
+   * keeps the one its address commits to.
+   */
+  private remotePolicyIdOf(acc: AccountState, b: { chainId: number; policyId: string }, registry: Registry): string {
+    const onV5 = b.policyId === liveWmonUsdcMonadV6.policyId && isDeployed('MamoruActionPolicyV5', registry) && this.inScope(acc, 'per_op_depth')
+    return onV5 ? liveWmonUsdcMonadV7.policyId : b.policyId
+  }
+
+  /**
    * Base side: the account's own Safe on the chain of `policy`'s remote bucket that this approval commits to, or undefined
    * for a policy without one. Once an approval has fixed it, the same Safe (re-derived from this account's keys, never
    * read back on trust); before that, a new one: the remote operator's session key for the account, the validity of the
@@ -11718,7 +11763,8 @@ export class Operator {
     }
     const registry = this.remoteRegistryOf(b.chainId)
     if (acc.remote) {
-      if (acc.remote.chainId !== b.chainId || acc.remote.spec.policyId !== b.policyId) throw new HttpError(409, 'REMOTE_SAFE_MISMATCH', "this account's Safe on the other chain runs another policy: nothing was changed")
+      const twin = b.policyId === liveWmonUsdcMonadV6.policyId && acc.remote.spec.policyId === liveWmonUsdcMonadV7.policyId
+      if (acc.remote.chainId !== b.chainId || (acc.remote.spec.policyId !== b.policyId && !twin)) throw new HttpError(409, 'REMOTE_SAFE_MISMATCH', "this account's Safe on the other chain runs another policy: nothing was changed")
       const again = remoteSafe(remoteInput(acc.ctx, acc.remote.spec, registry))
       if (again.address.toLowerCase() !== acc.remote.address.toLowerCase()) throw new Error(`${acc.accountKey}: stored remote Safe ${acc.remote.address} is not what its keys give (${again.address})`)
       return acc.remote
@@ -11733,12 +11779,13 @@ export class Operator {
       throw new HttpError(503, 'REMOTE_UNAVAILABLE', `Mamoru on ${chainOf(b.chainId).name} is not reachable right now: nothing was changed, try again in a few minutes`)
     }
     const t = Number((await this.client.getBlock({ blockNumber: block })).timestamp)
-    const remotePolicy = remoteInput(acc.ctx, { chainId: b.chainId, policyId: b.policyId, sessionKey, validAfter: 0, validUntil: 0, capUsdc: '1' }, registry).policy
+    const policyId = this.remotePolicyIdOf(acc, b, registry)
+    const remotePolicy = remoteInput(acc.ctx, { chainId: b.chainId, policyId, sessionKey, validAfter: 0, validUntil: 0, capUsdc: '1' }, registry).policy
     const bridgeTotal = policy.session.grants.find((g) => g.name === 'bridge-out')?.actions.flatMap((a) => a.params).find((r) => r.cumulative)?.cumulative
     const bridged = bridgeTotal ? v4BudgetCaps(policy, cap)[bridgeTotal.slice(4)] : undefined
     if (!bridged || bridged <= 0n) throw new Error(`${policy.policyId}: no bridge total to size the remote Safe at`)
     const capUsdc = await this.fitRemote(acc, b.chainId, remotePolicy, bridged)
-    const spec: RemoteSpec = { chainId: b.chainId, policyId: b.policyId, sessionKey, validAfter: t - 60, validUntil: t + remotePolicy.session.validitySeconds, capUsdc: capUsdc.toString() }
+    const spec: RemoteSpec = { chainId: b.chainId, policyId, sessionKey, validAfter: t - 60, validUntil: t + remotePolicy.session.validitySeconds, capUsdc: capUsdc.toString() }
     const r = remoteSafe(remoteInput(acc.ctx, spec, registry))
     return { chainId: b.chainId, address: r.address, spec, permissionIds: r.permissionIds }
   }
@@ -11749,10 +11796,11 @@ export class Operator {
    * MamoruActionPolicyV3 checks the depth at the first swap or mint, and refuses every one while the budget is above it.
    * The cap is part of the Safe's setup, so of its address: it is fixed here, once, and kept with the approval. A depth
    * that cannot be read fails closed (nothing is prepared); no reader configured: the bridge total, as before.
+   * otto/mamoru#410: V5 has no such check (each op is measured against the pool), so a Safe on it keeps the bridge total.
    */
   private async fitRemote(acc: AccountState, chainId: number, remotePolicy: PolicyVersion, bridged: bigint): Promise<bigint> {
     const read = this.cfg.remoteDepth
-    if (!read) return bridged
+    if (!read || remotePolicy.actionPolicy?.contractVersion === 5) return bridged
     const name = chainOf(chainId).name
     let cap = bridged
     const pools = remotePolicy.buckets.flatMap((b) => b.pools).map((n) => v4PoolOf(n, chainId))
