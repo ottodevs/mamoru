@@ -863,6 +863,22 @@ describe('RC-40, RC-41: a home that changed its owners, and no Safe on Ethereum 
     })
   })
 
+  // A recovery reads Ethereum only in a block from after this (spec 018 RC-31).
+  test('it says when the last thing of the account was written there: nothing for a prepare, the row of a send, and of no other account', async () => {
+    await pinned(async () => {
+      for (const r of THERE) {
+        const b = on(r, [SHARED])
+        const port = b.e.bo.backupPort()
+        const t = (await quiet(() => r.prepare(b, ctx))).out
+        expect([r.name, port.settledAt(ctx.accountKey)]).toEqual([r.name, 0])
+        await quiet(() => refusal(r.submit(b, ctx, sign(t as never, K1))))
+        const { journal } = b.e.bo as unknown as { journal: Record<string, Record<string, { at: string }> | undefined> }
+        const rows = ['siblings', 'routes', 'converts'].flatMap((k) => journal[k]?.[ctx.accountKey] ?? []).map((x) => Date.parse(x.at))
+        expect([r.name, rows.length, port.settledAt(ctx.accountKey), port.settledAt('another')]).toEqual([r.name, 1, rows[0]!, 0])
+      }
+    })
+  })
+
   test('RC-33: what is prepared there is dropped with the rest when a recovery ends, of that account alone', async () => {
     await pinned(async () => {
       for (const r of THERE) {

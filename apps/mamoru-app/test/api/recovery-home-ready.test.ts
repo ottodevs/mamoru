@@ -356,7 +356,12 @@ describe('which recovery it binds', () => {
       expect(raw.query('SELECT nonce FROM guardian_recovery_challenges WHERE credential_id = ? AND new_owner IS NOT NULL').values(K3.credentialId)).toEqual([[nonces[1]!]])
       after()
       expect([ran, (await w.signIn(K3)).status]).toEqual([ran, 401])
+      const written = () => raw.query('SELECT nonce, new_owner IS NOT NULL AS named, checked_at IS NOT NULL AS checked FROM guardian_recovery_challenges ORDER BY used_at').values()
+      const names = (checked: number) => [[nonces[0]!, 0, 0], [nonces[1]!, 1, checked]]
+      expect([ran, written()]).toEqual([ran, names(0)])
       expect((await w.told(K3, 'bound', { over: { nonce: nonces[ran]! } })).status).toBe(200)
+      // The first nonce's row names no key any more, so for that one the passkey comes from the row that does.
+      expect([ran, written()]).toEqual([ran, names(0)])
       expect([ran, (await w.signIn(K3)).status, (await w.signIn(K3)).status, bound(w)]).toEqual([ran, 200, 200, [K3.credentialId]])
     }
   })

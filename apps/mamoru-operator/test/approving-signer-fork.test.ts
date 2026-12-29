@@ -160,12 +160,13 @@ describe.skipIf(!RUN)('the approving signer on a Base fork (#613)', () => {
       opsFlags: () => ({ ...allFlagsOff(), approve_any_passkey: on, second_passkey_live: cancels, guardian_recovery: true }),
       opsScopedFlags: () => ({ approve_any_passkey: on ? null : [], guardian_recovery: null }),
       tellRecovery: async (m) => void told.push(m),
+      recoveryWitnesses: 'none',
     }
     const o = new Operator(cfg, f.pc, f.relayer, new StateStore(dir))
     // The engine is not what is tested here: an active account's reviews would only load the fork.
     ;(o as unknown as { startLoop(): void }).startLoop = () => {}
     // Ethereum, where these accounts have nothing: a recovery is offered only where that can be read.
-    o.siblingBackup = { client: { getCode: async () => undefined } as unknown as PublicClient, relayer: () => f.relayer.address, send: async () => Promise.reject(new Error('unused')), busy: async () => false, forget: () => {} }
+    o.siblingBackup = { client: { getBlock: async () => ({ hash: `0x${'e1'.repeat(32)}`, timestamp: 1_800_000_000n }), getCode: async () => undefined } as unknown as PublicClient, relayer: () => f.relayer.address, send: async () => Promise.reject(new Error('unused')), busy: async () => false, forget: () => {}, settledAt: () => 0 }
     return o
   }
   const sends = () => f.pc.getTransactionCount({ address: f.relayer.address })
@@ -447,7 +448,7 @@ describe.skipIf(!RUN)('the approving signer on a Base fork (#613)', () => {
       expect((await f.relayer.send(call)).receipt.status).toBe('success')
       await f.lab.whaleTransfer('USDC', WHALE, lost.address as Address, 10_000_000n)
       // The recovery as the operator relays it: the file signs, seven days, finalize.
-      const recovery = new GuardianRecoveryRelay({ chainId: 8453, registry: baseRegistry, client: f.pc, relayer: () => f.relayer.address, send: (tx, onSigned) => f.relayer.send(tx, undefined, undefined, onSigned ? (h) => onSigned(h) : undefined) })
+      const recovery = new GuardianRecoveryRelay({ chainId: 8453, registry: baseRegistry, client: f.pc, relayer: () => f.relayer.address, send: (tx, onSigned) => f.relayer.send(tx, undefined, undefined, onSigned ? (h) => onSigned(h) : undefined), witnesses: () => 'none' })
       const nonce = 'fork-nonce-613-recovery-x'
       const issuedAt = new Date().toISOString()
       const message = recoveryRequestMessage({ domain: 'app.mamoru.lol', account: lost.address as Address, guardian: file.address, newOwner: P3, chainIds: [8453], nonce, issuedAt })

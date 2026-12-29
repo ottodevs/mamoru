@@ -55,6 +55,7 @@ export const socialRecoveryModuleAbi = parseAbi([
   'function isGuardian(address _wallet, address _guardian) view returns (bool)',
   'function nonce(address _wallet) view returns (uint256)',
   'event RecoveryExecuted(address indexed wallet, address[] indexed newOwners, uint256 newThreshold, uint256 nonce, uint64 executeAfter, uint256 guardiansApprovalCount)',
+  'event RecoveryFinalized(address indexed wallet, address[] indexed newOwners, uint256 newThreshold, uint256 nonce)',
   'event RecoveryCanceled(address indexed wallet, uint256 nonce)',
   'event GuardianAdded(address indexed wallet, address indexed guardian)',
 ])

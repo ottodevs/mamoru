@@ -174,6 +174,7 @@ for (const chain of CHAINS) {
         registry: reg,
         client: pc,
         relayer: () => relayerAddr,
+        witnesses: () => ['one', 'two'].map((operator) => ({ operator, client: pc })),
         send: async (tx, onSigned) => {
           if (failNextSend) {
             failNextSend = false
@@ -300,13 +301,20 @@ for (const chain of CHAINS) {
         // No block of that number yet: not known. Then another one is there.
         expect((await relay.advance(finished)).kind).toBe('unread')
         while (Number(await pc.getBlockNumber({ cacheTime: 0 })) < once.seen.block) await pc.request({ method: 'evm_mine', params: [] } as never)
-        expect(await relay.advance(finished)).toEqual({ kind: 'dropped' })
-        expect(await relay.advance(rec, false)).toEqual({ kind: 'due' })
+        expect(await relay.advance(finished)).toEqual({ kind: 'dropped', seen: once.seen })
+        // The finalize went with it: asked for by its hash it is nowhere, and only once that is no node being behind.
+        const signed: (Hex | null)[] = []
+        const gone = { ...rec, finalizeTx: once.txHash!, finalizeAt: new Date().toISOString() }
+        expect((await relay.advance(gone, false, (h) => signed.push(h))).kind).toBe('unread')
+        expect(await relay.advance({ ...gone, finalizeAt: new Date(Date.now() - 6 * 60_000).toISOString() }, false, (h) => signed.push(h))).toEqual({ kind: 'due' })
+        expect(signed).toEqual([null])
         const step = await relay.advance(rec)
         if (step.kind !== 'seen') throw new Error(step.kind)
         expect(step.txHash).toBeTruthy()
         const mined = await pc.getTransactionReceipt({ hash: step.txHash! })
         expect(step.seen).toMatchObject({ kind: 'done', block: Number(mined.blockNumber), hash: mined.blockHash, owners: [owner.address] })
+        // The module's own event says it, in the receipt: a pass that never saw it land finds the same block.
+        expect(await relay.advance({ ...rec, finalizeTx: step.txHash! })).toEqual({ kind: 'seen', seen: { ...step.seen, at: expect.any(String) as unknown as string }, txHash: step.txHash! })
         // By a block's hash the node answers with that block's state, not the latest one's: the owners before the finalize, and
         // after it. A hash the chain does not have (the finalize that was dropped) is not read.
         const parent = await pc.getBlock({ blockNumber: mined.blockNumber - 1n })

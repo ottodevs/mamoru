@@ -164,6 +164,19 @@ describe('read cache rules', () => {
     expect([await hash(), await hash(), asked]).toEqual(['final', 'final', 7])
   })
 
+  // The state that a recovery is judged on is asked for by the hash of its block (spec 018 RC-31).
+  test('a read at a block hash is no read of the latest block and is never kept: every one reaches the provider, with its hash', async () => {
+    const c = new ReadCache(async () => null)
+    c.noteFinal({ number: hex(1000n) })
+    const at = { blockHash: `0x${'ab'.repeat(32)}`, requireCanonical: true }
+    for (const msg of [{ method: 'eth_call', params: [{ to: '0x1', data: '0xa0e67e2b' }, at] }, { method: 'eth_getCode', params: ['0x1', at] }]) {
+      const asked: unknown[] = []
+      const ask = async () => (asked.push(msg.params[1]), { jsonrpc: '2.0', id: 1, result: `0x0${asked.length}` })
+      const said = [await c.run(msg, ask), await c.run(msg, ask)].map((r) => (r as { result: string }).result)
+      expect([msg.method, said, asked, c.hit(msg)]).toEqual([msg.method, ['0x01', '0x02'], [at, at], undefined])
+    }
+  })
+
   test('a node behind the finalized head answers "0x", empty code or zero: served once, never kept', async () => {
     const c = new ReadCache(async () => null)
     c.noteFinal({ number: hex(1000n) })

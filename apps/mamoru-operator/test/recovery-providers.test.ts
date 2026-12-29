@@ -1,0 +1,119 @@
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import { encodeAbiParameters, encodeFunctionResult, keccak256, toHex, type Hex } from 'viem'
+import { safeAbi } from '@mamoru/registry'
+
+// otto/mamoru#613, condition 7: the script that checks the providers before the flag goes on. Run whole, against nodes of this
+// file that repeat the URL they were asked at in every error, as real ones do: nothing of a URL may reach the output.
+
+const SAFE = '0x5a7e000000000000000000000000000000000001'
+const HEAD = 100_000n
+const SCRIPT = new URL('../scripts/recovery-providers.ts', import.meta.url).pathname
+const hashOf = (n: bigint): Hex => toHex(n + (1n << 200n), { size: 32 })
+
+type Node = {
+  final?: bigint
+  /** How it answers for a hash it does not have: a JSON-RPC error, with the HTTP status it comes with. */
+  unknown?: { code: number; message: string; http?: number } | 'answers'
+  /** It runs a call by hash in its latest block. */
+  ignoresHash?: true
+  down?: number
+}
+const refusal: { code: number; message: string; http?: number } = { code: -32000, message: 'header for hash not found' }
+let server: ReturnType<typeof Bun.serve>
+const nodes = new Map<string, Node>()
+
+const answer = (node: Node, url: string, method: string, params: unknown[]): { result?: unknown; error?: { code: number; message: string }; http?: number } => {
+  const block = (n: bigint) => ({ number: toHex(n), hash: hashOf(n), timestamp: '0x1', transactions: [] })
+  if (method === 'eth_chainId') return { result: '0x2105' }
+  if (method === 'eth_getBlockByNumber') return { result: block(params[0] === 'latest' ? HEAD : params[0] === 'finalized' ? (node.final ?? HEAD - 6_000n) : BigInt(params[0] as string)) }
+  const { blockHash } = params[1] as { blockHash: Hex }
+  const known = BigInt(blockHash) - (1n << 200n)
+  if (known < 0n || known > HEAD) {
+    if (node.unknown !== 'answers') {
+      const { code, message, http } = node.unknown ?? refusal
+      return { error: { code, message: `${message} (${url})` }, ...(http ? { http } : {}) }
+    }
+  }
+  if (method === 'eth_getCode') return { result: '0x6080' }
+  const { data } = params[0] as { data: Hex }
+  if (data === keccak256(toHex('getBlockNumber()')).slice(0, 10)) return { result: encodeAbiParameters([{ type: 'uint256' }], [node.ignoresHash || known < 0n || known > HEAD ? HEAD : known]) }
+  return { result: encodeFunctionResult({ abi: safeAbi, functionName: 'getOwners', result: [SAFE] }) }
+}
+
+beforeAll(() => {
+  server = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    fetch: async (req) => {
+      const url = new URL(req.url)
+      const node = nodes.get(url.pathname.split('/')[1]!)!
+      if (node.down) return new Response(`upstream of ${req.url} is down`, { status: node.down })
+      const { id, method, params } = (await req.json()) as { id: number; method: string; params: unknown[] }
+      const { http, ...said } = answer(node, req.url, method, params)
+      return Response.json({ jsonrpc: '2.0', id, ...said }, { status: http ?? 200 })
+    },
+  })
+})
+afterAll(() => server.stop(true))
+
+/** Runs the script as a person would. The keys are where a provider's URL has them: the path, the query and the user. */
+const script = async (list: Node[], env: Record<string, string> = {}, args = ['--safe', SAFE, '--wait', '0']) => {
+  const urls = list.map((node, i) => {
+    const at = `n${nodes.size}`
+    nodes.set(at, node)
+    return `http://synuser${i}:synpass${i}@127.0.0.1:${server.port}/${at}/synpathkey${i}?apikey=synquerykey${i}`
+  })
+  const proc = Bun.spawn([process.execPath, SCRIPT, ...args], { stdout: 'pipe', stderr: 'pipe', env: { PATH: process.env.PATH!, HOME: '/nonexistent', BASE_RPC_URL: urls[0] ?? '', MAMORU_RPC_TRUSTED: urls.slice(1).join(','), ...env } })
+  const [out, err, exit] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited])
+  return { exit, lines: `${out}${err}`.split('\n').filter(Boolean) }
+}
+const failed = (lines: string[]) => lines.filter((l) => l.startsWith('     FAIL')).map((l) => l.replace(/^ +FAIL /, ''))
+
+describe('the check of the providers (#613, condition 7)', () => {
+  test('a good provider passes, and too few independent operators fail the whole', async () => {
+    const { exit, lines } = await script([{}, {}])
+    expect([failed(lines), lines.at(-2), exit]).toEqual([[], 'chain 8453: 2 of 2 providers pass', 1])
+    expect(lines.at(-1)).toBe("FAIL independent operators to confirm a recovery, the upstream's not counted: 0, 2 needed")
+    expect(lines.filter((l) => l.startsWith('ok'))).toEqual(['ok   provider 1, the upstream: run by nobody named in MAMORU_RPC_OPERATORS', 'ok   provider 2: run by nobody named in MAMORU_RPC_OPERATORS'])
+  })
+
+  test('only "no such block" refuses a hash: whatever else a provider answers proves nothing', async () => {
+    const both = (why: string) => ['code at a hash no block has is refused', 'a call at a hash no block has is refused'].map((l) => `${l}: ${why}`)
+    const cases: Array<[NonNullable<Node['unknown']>, string[]]> = [
+      [{ code: -32001, message: 'block not found: hash 0xab' }, []],
+      [{ code: -32000, message: 'hash 0xab is not currently canonical' }, []],
+      // The same with an HTTP status of its own.
+      [{ code: -32000, message: 'Unknown block', http: 400 }, []],
+      ['answers', both('it answered for a block that does not exist')],
+      [{ code: -32005, message: 'request rate exceeded' }, both('rate limited or out of quota')],
+      [{ code: -32000, message: 'too many requests for this block, not found in cache' }, both('rate limited or out of quota')],
+      [{ code: -32602, message: 'invalid argument 1: unexpected field' }, both('JSON-RPC error -32602')],
+      [{ code: -32603, message: 'internal', http: 502 }, both('JSON-RPC error -32603')],
+    ]
+    for (const [unknown, why] of cases) {
+      const { lines } = await script([{ unknown }])
+      expect([unknown, failed(lines)]).toEqual([unknown, why])
+    }
+  })
+
+  test('a provider that runs a call in its latest block, that calls its head final, or that is far behind, fails', async () => {
+    const [ignores, eager, slow] = await Promise.all([script([{ ignoresHash: true }]), script([{ final: HEAD }]), script([{ final: HEAD - 9_500n }])])
+    expect(failed(ignores.lines)).toEqual(['a call by hash runs in that block: it ran in another block'])
+    // Base has a block every 200 ms: 1,500 of them are 5 minutes and 9,000 are 30.
+    expect(failed(eager.lines)).toEqual(['finality is 0 blocks behind the head: under 1500: it calls blocks final that are not'])
+    expect(failed(slow.lines)).toEqual(['finality is 9500 blocks behind the head: over 9000'])
+  })
+
+  test('nothing of a URL is printed, whatever fails and wherever it does', async () => {
+    const runs = [
+      await script([{ down: 503 }, { down: 401 }, { unknown: { code: -32000, message: 'execution aborted' } }]),
+      await script([], { BASE_RPC_URL: 'https://synhostkey.example-rpc.test/synpathkey', MAMORU_RPC_TRUSTED: 'https://synhostkey2.example-rpc.test' }),
+      await script([], { BASE_RPC_URL: 'synuser:synpass@127.0.0.1/synpathkey' }),
+      await script([], { BASE_RPC_URL: 'synhost/synpathkey' }),
+      await script([{}], { MAMORU_RPC_OPERATORS: 'https://synhostkey.example-rpc.test/synpathkey=x' }),
+      await script([{}], {}, ['--safe', '0xsynsafe']),
+    ]
+    expect(runs.map((r) => [r.exit, r.lines.length > 0, r.lines.filter((l) => /syn|127\.0\.0\.1|example-rpc|https?:/.test(l))])).toEqual([[1, true, []], [1, true, []], [1, true, []], [2, true, []], [2, true, []], [2, true, []]])
+    expect(failed(runs[0]!.lines)).toContain('latest block: HTTP 503')
+  }, 60_000)
+})

@@ -1703,10 +1703,12 @@ export class BridgeOut {
    * that Safe may be signed or on its way (a sibling setup or its prepare, a conversion, a move on the relayer path): its
    * Safe nonce is the one such an add would sign.
    */
-  backupPort(): { client: PublicClient; relayer: () => Address; send: (tx: { to: Address; data: Hex }, onSigned: (hash: Hex, nonce: number) => void) => Promise<{ hash: Hex; receipt: TransactionReceipt }>; busy: (accountKey: string) => Promise<boolean>; forget: (accountKey: string) => void } {
+  backupPort(): { client: PublicClient; relayer: () => Address; send: (tx: { to: Address; data: Hex }, onSigned: (hash: Hex, nonce: number) => void) => Promise<{ hash: Hex; receipt: TransactionReceipt }>; busy: (accountKey: string) => Promise<boolean>; forget: (accountKey: string) => void; settledAt: (accountKey: string) => number } {
     return {
       client: this.l1,
       forget: (accountKey) => this.forget(accountKey),
+      // A row is written again once its receipt was read, so it is never older than the block a move landed in.
+      settledAt: (accountKey) => Math.max(0, ...[this.journal.siblings, this.journal.routes, this.journal.converts].map((rows) => Date.parse(rows?.[accountKey]?.at ?? '')).filter((t) => t > 0)),
       relayer: () => this.relayer.address,
       send: (tx, onSigned) => this.exclusive(() => this.sendOwnerAdd(tx, onSigned)),
       busy: async (accountKey) => {

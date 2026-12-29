@@ -19,6 +19,7 @@ import { writeRegistry } from './chain-writes.ts'
 import { makeScrubber, Operator, type OperatorConfig } from './operator.ts'
 import { readPoolDepth } from './remote-depth.ts'
 import { recoveryTeller } from './recovery-state.ts'
+import { recoveryWitnesses } from './recovery-witnesses.ts'
 import { Relayer } from './relayer.ts'
 import { BRIDGE_MONAD_CHAIN_ID, MonadBridge } from './bridge-monad.ts'
 import { ReturnHome } from './return-home.ts'
@@ -981,7 +982,10 @@ export async function bootOperator(o: BootOptions) {
   }
   const bundler = refusal === null ? startLiveBundler(client, relayer, chainId, writes.on ? { registry, gasModel: chainOf(registry.chainId).gasModel } : {}) : null
   const knobs = capAndDepth(o, policy)
-  const trustedParsed = parseTrustedRpc(trustedRpc, { labelOf: proxy.labelOf, routers: routersFromEnv() })
+  const trustedParsed = parseTrustedRpc(trustedRpc, { labelOf: proxy.labelOf, routers: routersFromEnv() }).map((t) => ({ ...t, client: createPublicClient({ transport: http(t.url, { timeout: 15_000 }) }) as PublicClient }))
+  // otto/mamoru#613: who confirms that a recovery is final. Said at every start while they are too few: until then none starts or finishes.
+  const confirm = recoveryWitnesses({ upstream: o.rpcUrl, trusted: trustedParsed, operators: process.env.MAMORU_RPC_OPERATORS, setting: process.env.MAMORU_RECOVERY_WITNESSES, forked })
+  if (confirm.problem && live && !o.shadow) logErr('[alert]', confirm.problem)
   // otto/mamoru#212: the operators of the other chains, read for the account's total across chains.
   const peerList = parsePeerOperators(o.peerOperators, chainId)
   const peers = peerList.length ? new PeerExposure(peerList, o.secret) : null
@@ -1061,7 +1065,8 @@ export async function bootOperator(o: BootOptions) {
       // otto/mamoru#501: funding's Safe reads kept while the chain tail watches the Safe (null with MAMORU_CHAIN_TAIL off).
       fundingTail: proxy.chainTail,
       ...knobs,
-      trustedClients: trustedParsed.map((t) => ({ label: t.label, client: createPublicClient({ transport: http(t.url, { timeout: 15_000 }) }) })),
+      trustedClients: trustedParsed.map(({ label, client }) => ({ label, client })),
+      recoveryWitnesses: confirm.witnesses,
       // Built once from the trusted URLs, here: a function, so no dump of the config carries the tokens.
       trustedScrub: makeScrubber(trustedParsed.map((t) => t.url)),
       ...(strategies ? { strategies } : {}),

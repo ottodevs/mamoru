@@ -1,34 +1,67 @@
-// otto/mamoru#613, condition 7: whether each provider of a chain answers what the end of a recovery reads (spec 018 RC-31):
-// the head's state by block hash with `requireCanonical`, a refusal for a hash it does not have, and the headers of the
-// finalized block and of a block as old as finality is late. Reads only, one provider at a time and never through the
-// proxy: a provider that fails here would only be seen when the proxy happens to pick it. No key and no URL is printed.
+// otto/mamoru#613, condition 7: whether each provider of a chain answers what the end of a recovery reads (spec 018 RC-31), and
+// whether enough of them are independent to confirm one. Reads only, one provider at a time and never through the proxy: a
+// provider that fails here would only be seen when the proxy happens to pick it.
 //
 //   bun apps/mamoru-operator/scripts/recovery-providers.ts --safe 0x<a deployed Safe> [--chain 8453] [--wait 60]
 //
-// The URLs come from the operator's own environment: BASE_RPC_URL (or RPC_URL) and MAMORU_RPC_TRUSTED for 8453,
-// MAMORU_MONAD_RPC_URL and MAMORU_MONAD_RPC_TRUSTED for 143, MAMORU_L1_RPC_URL for 1. Exit code 1 when one fails.
-import { BaseError, createPublicClient, getAddress, http, HttpRequestError, isAddress, keccak256, TimeoutError, toHex, type Hex, type PublicClient } from 'viem'
-import { safeAbi } from '@mamoru/registry'
-import { makeScrubber } from '../src/operator.ts'
-import { labelProviders } from '../src/rpc-proxy.ts'
-
-const arg = (name: string): string | undefined => {
-  const i = process.argv.indexOf(name)
-  return i >= 0 ? process.argv[i + 1] : undefined
-}
-
-/** How far back finality can be, in blocks, with room: Base about 25 minutes of 200 ms blocks, Monad a few, Ethereum 64 and more. */
-const BACK: Record<number, bigint> = { 8453: 9_000n, 143: 100n, 1: 100n }
-const URLS: Record<number, (string | undefined)[]> = {
-  8453: [process.env.BASE_RPC_URL ?? process.env.RPC_URL, process.env.MAMORU_RPC_TRUSTED],
-  143: [process.env.MAMORU_MONAD_RPC_URL, process.env.MAMORU_MONAD_RPC_TRUSTED],
-  1: [process.env.MAMORU_L1_RPC_URL],
-}
+// The URLs come from the environment of the operator of that chain (each has its own env file): BASE_RPC_URL (or RPC_URL),
+// MAMORU_RPC_TRUSTED and MAMORU_RPC_OPERATORS. For Ethereum, MAMORU_L1_RPC_URL and MAMORU_L1_RPC_TRUSTED of the Base operator:
+// no recovery is settled there, so nobody has to confirm one.
+//
+// Nothing that comes from a URL or from a provider is printed, because either can carry a key: a provider is its place in the
+// list and the operator named for it, and a failure is one of a fixed set of words. Exit code 1 when something fails, 2 when
+// it could not run.
+import { BaseError, createPublicClient, getAddress, http, isAddress, keccak256, parseAbi, toHex, type Hex, type PublicClient } from 'viem'
+import { BASE_CHAIN, MONAD_CHAIN } from '@mamoru/domain'
+import { address, baseRegistry, ethereumRegistry, monadRegistry, safeAbi } from '@mamoru/registry'
+import { independentOf, rpcOperators, WITNESSES_NEEDED } from '../src/recovery-witnesses.ts'
+import { registrableDomain } from '../src/rpc-proxy.ts'
 
 type Checked = { what: string; ok: boolean; why?: string }
+type Chain = { multicall: `0x${string}`; /** Finality in blocks behind the head: less is a provider that calls its head final. */ least: bigint; most: bigint }
+
+const blocks = (minutes: number, blockTimeMs: number) => BigInt(Math.ceil((minutes * 60_000) / blockTimeMs))
+export const CHAINS: Readonly<Record<number, Chain>> = {
+  // Final once its data is in a final block of Ethereum: 17 to 25 minutes of 200 ms blocks (5,000 to 7,300 seen).
+  8453: { multicall: address('Multicall3', baseRegistry), least: blocks(5, BASE_CHAIN.blockTimeMs), most: blocks(30, BASE_CHAIN.blockTimeMs) },
+  143: { multicall: address('Multicall3', monadRegistry), least: 1n, most: blocks(1, MONAD_CHAIN.blockTimeMs) },
+  1: { multicall: address('Multicall3', ethereumRegistry), least: 32n, most: 130n },
+}
+
+/** What went wrong, in words of this file. */
+class Said extends Error {}
+
+/** How nodes say that they have no block of a hash, or not on their chain: go-ethereum, reth, erigon, nethermind, monad. */
+const UNKNOWN_BLOCK = /(header|block|hash)[^.]{0,80}(not found|not (currently )?canonical|unknown|does ?n[o']t exist)|unknown block|resource not found/i
+const LIMITED = /rate|limit|quota|capacity|credits|too many|throughput|compute units/i
+
+/** A provider's error as one of a few words: its own text can repeat the URL it was asked at. */
+export function category(e: unknown): string {
+  if (e instanceof Said) return e.message
+  if (!(e instanceof BaseError)) return 'an answer that could not be read'
+  let status: number | undefined
+  let code: number | undefined
+  let text = ''
+  let name = ''
+  e.walk((c) => {
+    const x = c as { name?: string; status?: unknown; code?: unknown; details?: unknown; message?: unknown }
+    if (typeof x.status === 'number') status ??= x.status
+    if (typeof x.code === 'number') code ??= x.code
+    // `message` has the request in it, URL and parameters: only what the provider said counts.
+    text += ` ${typeof x.details === 'string' ? x.details : ''} ${c instanceof BaseError || typeof x.message !== 'string' ? '' : x.message}`
+    if (/Timeout/.test(x.name ?? '')) name = 'timeout'
+    return false
+  })
+  if (status === 429 || code === 429 || code === -32005 || LIMITED.test(text)) return 'rate limited or out of quota'
+  if (UNKNOWN_BLOCK.test(text)) return 'unknown block'
+  if (name) return name
+  if (status !== undefined) return `HTTP ${status}`
+  return code !== undefined ? `JSON-RPC error ${code}` : 'no connection'
+}
 
 /** Every read, in order. `pause`: between the two reads of the same block's state. */
-async function checkProvider(client: PublicClient, chainId: number, safe: `0x${string}`, pause: () => Promise<unknown>): Promise<Checked[]> {
+export async function checkProvider(client: PublicClient, chainId: number, safe: `0x${string}`, pause: () => Promise<unknown>): Promise<Checked[]> {
+  const chain = CHAINS[chainId]!
   const out: Checked[] = []
   const step = async <T>(what: string, run: () => Promise<T>): Promise<T | null> => {
     try {
@@ -36,63 +69,97 @@ async function checkProvider(client: PublicClient, chainId: number, safe: `0x${s
       out.push({ what, ok: true })
       return v
     } catch (e) {
-      out.push({ what, ok: false, why: e instanceof Error ? e.message.split('\n')[0]! : String(e) })
+      out.push({ what, ok: false, why: category(e) })
       return null
     }
   }
+  const number = (hash: Hex) => client.readContract({ address: chain.multicall, abi: parseAbi(['function getBlockNumber() view returns (uint256)']), functionName: 'getBlockNumber', blockHash: hash, requireCanonical: true })
   await step('is the chain asked for', async () => {
-    const id = await client.getChainId()
-    if (id !== chainId) throw new Error(`chain id ${id}`)
+    if ((await client.getChainId()) !== chainId) throw new Said('another chain')
   })
-  const head = await step('latest block', () => client.getBlock())
-  if (!head?.hash || head.number === null) return out
+  const head = await step('latest block', async () => {
+    const b = await client.getBlock()
+    if (!b.hash || b.number === null) throw new Said('no hash or number')
+    return { hash: b.hash, number: b.number }
+  })
+  if (!head) return out
   const at = { blockHash: head.hash, requireCanonical: true } as const
   const state = async () => {
     const [code, owners] = await Promise.all([client.getCode({ address: safe, ...at }), client.readContract({ address: safe, abi: safeAbi, functionName: 'getOwners', ...at })])
-    if (!code || code === '0x' || !(owners as unknown[]).length) throw new Error('no Safe there: name a deployed one')
+    if (!code || code === '0x' || !(owners as unknown[]).length) throw new Said('no Safe there: name a deployed one')
   }
   await step('state of the head by its hash', state)
+  // A call that says which block it ran in: a provider that ignores the hash runs it in its latest one.
+  await step('a call by hash runs in that block', async () => {
+    const before = await client.getBlock({ blockNumber: head.number - 3n })
+    if (!before.hash || (await number(before.hash)) !== head.number - 3n) throw new Said('it ran in another block')
+  })
   await pause()
-  await step('the same, later', state)
-  const unknown = keccak256(toHex(`mamoru: no block has this hash ${head.hash}`)) as Hex
-  await step('refuses a hash no block has', async () => {
-    const said = await client.getCode({ address: safe, blockHash: unknown, requireCanonical: true }).then(
-      () => 'it answered the state of a block that does not exist',
-      // Refused by the node, not by the network: a provider that is down refuses nothing.
-      (e) => (e instanceof BaseError && e.walk((c) => c instanceof HttpRequestError || c instanceof TimeoutError) ? 'no answer' : null),
-    )
-    if (said) throw new Error(said)
+  await step('state of the same block, later', state)
+  const unknown = keccak256(toHex(`mamoru: no block has this hash ${head.hash}`))
+  const refuses = async (run: Promise<unknown>) => {
+    const said = await run.then(() => 'it answered for a block that does not exist', category)
+    // Only that it has no such block: a limit, a timeout or an unknown parameter says nothing about hashes.
+    if (said !== 'unknown block') throw new Said(said)
+  }
+  await step('code at a hash no block has is refused', () => refuses(client.getCode({ address: safe, blockHash: unknown, requireCanonical: true })))
+  await step('a call at a hash no block has is refused', () => refuses(number(unknown)))
+  const final = await step('finalized block', async () => {
+    const { number: n } = await client.getBlock({ blockTag: 'finalized' })
+    if (n === null) throw new Said('no number')
+    return n
   })
-  const final = await step('finalized block', () => client.getBlock({ blockTag: 'finalized' }))
+  if (final !== null) {
+    const behind = head.number - final
+    out.push({ what: `finality is ${behind} blocks behind the head`, ok: behind >= chain.least && behind <= chain.most, ...(behind < chain.least ? { why: `under ${chain.least}: it calls blocks final that are not` } : behind > chain.most ? { why: `over ${chain.most}` } : {}) })
+  }
   await step('header of a block that old, by number', async () => {
-    const number = head.number! - BACK[chainId]!
-    const b = await client.getBlock({ blockNumber: number })
-    if (b.number !== number || !b.hash) throw new Error('another block, or no hash')
+    const n = head.number - chain.most
+    const b = await client.getBlock({ blockNumber: n })
+    if (b.number !== n || !b.hash) throw new Said('another block, or no hash')
   })
-  if (final?.number != null) out.push({ what: `finality is ${head.number - final.number} blocks behind`, ok: head.number - final.number <= BACK[chainId]!, ...(head.number - final.number <= BACK[chainId]! ? {} : { why: `more than ${BACK[chainId]}` }) })
   return out
 }
 
-async function main(): Promise<void> {
+/** Every line this prints, and whether all is well. */
+export async function run(argv: readonly string[], env: Readonly<Record<string, string | undefined>>, print: (line: string) => void, connect = (url: string) => createPublicClient({ transport: http(url, { timeout: 15_000, retryCount: 0 }) }) as PublicClient): Promise<boolean> {
+  const arg = (name: string): string | undefined => {
+    const i = argv.indexOf(name)
+    return i >= 0 ? argv[i + 1] : undefined
+  }
   const chainId = Number(arg('--chain') ?? '8453')
   const safe = arg('--safe') ?? ''
   const wait = Number(arg('--wait') ?? '60')
-  if (!URLS[chainId] || !isAddress(safe) || !Number.isFinite(wait)) throw new Error('usage: --safe 0x<a deployed Safe> [--chain 8453|143|1] [--wait seconds]')
-  const urls = [...new Set(URLS[chainId]!.flatMap((u) => (u ?? '').split(',')).map((u) => u.trim()).filter(Boolean))]
-  if (!urls.length) throw new Error(`no provider of chain ${chainId} in the environment`)
-  const labels = labelProviders(urls)
-  const scrub = makeScrubber(urls)
+  if (!CHAINS[chainId] || !isAddress(safe) || !(wait >= 0)) throw new Said('usage: --safe 0x<a deployed Safe> [--chain 8453|143|1] [--wait seconds]')
+  const list = (v: string | undefined) => (v ?? '').split(',').map((u) => u.trim()).filter(Boolean)
+  const upstream = list(chainId === 1 ? env.MAMORU_L1_RPC_URL : (env.BASE_RPC_URL ?? env.RPC_URL))
+  const trusted = list(chainId === 1 ? env.MAMORU_L1_RPC_TRUSTED : env.MAMORU_RPC_TRUSTED)
+  const urls = [...new Set([...upstream, ...trusted])]
+  if (!upstream.length) throw new Said('no RPC URL of that chain in the environment')
+  if (!urls.every((u) => URL.canParse(u))) throw new Said('an RPC URL in the environment is not a URL')
+  const operators = rpcOperators(env.MAMORU_RPC_OPERATORS)
   let bad = 0
-  for (const url of urls) {
-    const client = createPublicClient({ transport: http(url, { timeout: 15_000, retryCount: 0 }) }) as PublicClient
-    const said = await checkProvider(client, chainId, getAddress(safe), () => Bun.sleep(wait * 1000))
-    const failed = said.filter((s) => !s.ok)
-    bad += failed.length ? 1 : 0
-    console.log(`${failed.length ? 'FAIL' : 'ok  '} ${labels.get(url)}`)
-    for (const s of said) console.log(`     ${s.ok ? 'ok  ' : 'FAIL'} ${s.what}${s.why ? `: ${scrub(s.why).slice(0, 160)}` : ''}`)
+  for (const [i, url] of urls.entries()) {
+    const said = await checkProvider(connect(url), chainId, getAddress(safe), () => Bun.sleep(wait * 1000))
+    const ok = said.every((s) => s.ok)
+    bad += ok ? 0 : 1
+    print(`${ok ? 'ok  ' : 'FAIL'} provider ${i + 1}${i < upstream.length ? ', the upstream' : ''}: ${operators.get(registrableDomain(new URL(url).hostname)) ?? 'run by nobody named in MAMORU_RPC_OPERATORS'}`)
+    for (const s of said) print(`     ${s.ok ? 'ok  ' : 'FAIL'} ${s.what}${s.why ? `: ${s.why}` : ''}`)
   }
-  console.log(`chain ${chainId}: ${urls.length - bad} of ${urls.length} providers pass`)
-  if (bad) process.exit(1)
+  print(`chain ${chainId}: ${urls.length - bad} of ${urls.length} providers pass`)
+  if (chainId === 1) return !bad
+  const independent = [...new Set(independentOf(upstream[0]!, trusted.map((url) => ({ url })), operators).witnesses.map((w) => w.operator))]
+  const enough = independent.length >= WITNESSES_NEEDED
+  print(`${enough ? 'ok  ' : 'FAIL'} independent operators to confirm a recovery, the upstream's not counted: ${independent.length}${independent.length ? ` (${independent.join(', ')})` : ''}, ${WITNESSES_NEEDED} needed`)
+  return !bad && enough
 }
 
-await main()
+if (import.meta.main) {
+  try {
+    process.exitCode = (await run(process.argv.slice(2), process.env, (line) => console.log(line))) ? 0 : 1
+  } catch (e) {
+    // Never the error itself: Bun prints one with its input, and here the input is a URL.
+    console.error(`recovery-providers: ${e instanceof Said ? e.message : 'stopped: it could not run with this environment'}`)
+    process.exitCode = 2
+  }
+}
