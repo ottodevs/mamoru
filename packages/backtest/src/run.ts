@@ -213,11 +213,12 @@ export function runBacktest(ds: Dataset, policy: PolicyVersion, config: SimConfi
   const gas: GasModel = { ...DEFAULT_GAS, ...config.gas, unitsByKind: { ...DEFAULT_GAS.unitsByKind, ...config.gas?.unitsByKind } }
   const savings = policy.savingsAsset
   const price = pricer(ds, policy)
-  const w = newWorld(savings, config.deposit)
+  const replay = config.replay
+  const w: World = replay ? structuredClone(replay.seed) : newWorld(savings, config.deposit)
   // otto/mamoru#623: vaults, the operator's books and the held layer, only for a policy that has them.
   const vaultNames = vaultsOf(policy)
-  if (keepsBooks(policy)) w.books = newBooks()
-  if (policy.hold) w.hold = newHold()
+  if (keepsBooks(policy)) w.books ??= newBooks()
+  if (policy.hold) w.hold ??= newHold()
   const series = { time: [] as number[], value: [] as bigint[], hodl: [] as bigint[] }
   const ops: OpEntry[] = []
   const reasons: Record<string, number> = {}
@@ -281,6 +282,8 @@ export function runBacktest(ds: Dataset, policy: PolicyVersion, config: SimConfi
   if (lab && sinkOf(lab.arm)) vaultPrice(first.time)
   const engineOrderUsed = lab !== null && lab.arm.kind !== 'live' && config.labHarvestOrder === 'engine'
   let minValue: bigint | null = null
+  /** The savings side of the harvests the operator had not read yet (`replay.readAt`), and the sample at which it had: in no book until then. */
+  let unread: { at: number; amount: bigint }[] = []
 
   for (let i = from; i <= to; i++) {
     const s = ds.samples[i]!
@@ -331,11 +334,13 @@ export function runBacktest(ds: Dataset, policy: PolicyVersion, config: SimConfi
       // The benchmark receives the same money at the same time, in the same mix.
       for (const [token, amount] of Object.entries(hodlBasket(ds, s, policy, t.amount))) hodl[token] = (hodl[token] ?? 0n) + amount
     }
+    const due = replay ? replay.reviewAt.has(i) : series.time.length % every === 0
     // Lab (#101): how long each position has been out of range, and the account's peak, as the engine would track them.
-    if (policy.range.lazy) for (const p of w.positions) {
+    // The engine sees it at its reviews only (#623).
+    if (policy.range.lazy && (!replay || due)) for (const p of w.positions) {
       const ps = s.pools[ds.pools.indexOf(p.pool)]
       if (!ps) continue
-      if (inRange(ps.tick, p)) p.outSince = null
+      if (inRange(ps.tick, p) || (replay && p.liquidity === 0n)) p.outSince = null
       else p.outSince ??= s.time
     }
     if (policy.cppi) {
@@ -361,7 +366,11 @@ export function runBacktest(ds: Dataset, policy: PolicyVersion, config: SimConfi
       w.stages[st.bucket] = stageStep(w.stages[st.bucket], { now: s.time, price: up, high7d: st.highs[0]!.up, ema: ema === null ? null : st.sign * ema }, policy.stagedExit)
     }
     // Lab (#178): a harvest arm's own harvest takes the review's one operation; `decide` then waits for the next.
-    const obs = series.time.length % every === 0 ? observe(ds, i, w, policy, gas.priorityFeeWei, { vaults, ...(limits ? { holdLimits: limits } : {}) }) : null
+    for (const h of unread) if (h.at <= i) w.books!.savings.pending += h.amount
+    unread = unread.filter((h) => h.at > i)
+    const obs = due ? observe(ds, i, w, policy, gas.priorityFeeWei, { vaults, ...(limits ? { holdLimits: limits } : {}) }) : null
+    if (obs && unread.length) delete obs.harvested
+    if (obs) replay?.onReview?.(i, structuredClone(obs))
     if (obs && lab) driftStep(lab, obs, policy)
     // Under a Lab arm the engine's own harvest is off: a position it would harvest is shown to it without its fees, so
     // the review goes on to what it would propose next. Re-ranges and reduces still collect, as they do on chain.
@@ -420,7 +429,10 @@ export function runBacktest(ds: Dataset, policy: PolicyVersion, config: SimConfi
       const used = p ? (usedIn.get(p.grant) ?? 0) : 0
       const spend = p && t ? cumulativeSpend(t, p) : []
       const overCap = spend.some(([k, cap, v]) => (spentIn.get(`${p!.grant}|${k}`) ?? 0n) + v > (caps[cap] ?? 0n))
-      if (p && renewal === 'once' && s.time - first.time >= policy.session.validitySeconds) {
+      if (p && replay?.refuseAt?.has(i)) {
+        refused++
+        reasons.NOT_LANDED = (reasons.NOT_LANDED ?? 0) + 1
+      } else if (p && renewal === 'once' && s.time - first.time >= policy.session.validitySeconds) {
         refused++
         reasons.SESSION_EXPIRED = (reasons.SESSION_EXPIRED ?? 0) + 1
       } else if (p && enforce && limit !== null && used >= limit) {
@@ -448,6 +460,11 @@ export function runBacktest(ds: Dataset, policy: PolicyVersion, config: SimConfi
           gasSpent += cost
           count[p.kind] = (count[p.kind] ?? 0) + 1
           if (w.books) bookOp(w.books, p, e, done, s.time, savings)
+          if (w.books && p.kind === 'harvest' && replay?.readAt?.has(i)) {
+            const amount = e.token0 === savings ? done.fees0 : e.token1 === savings ? done.fees1 : 0n
+            w.books.savings.pending -= amount
+            unread.push({ at: replay.readAt.get(i)!, amount })
+          }
           if (w.hold) holdOp(w.hold, p, obs, policy, limits!)
           if (lab && ps && (p.kind === 'harvest' || p.kind === 'rerange' || p.kind === 'reduce')) {
             // Savings arm: the fees a re-range or reduce collected go to the savings layer, not the account (#178).
@@ -528,7 +545,7 @@ export function runBacktest(ds: Dataset, policy: PolicyVersion, config: SimConfi
   const sessions = sessionUses(policy, tally, capUsdc)
   const harvest = lab ? harvestReport(lab, w, ds, last, price, minValue!) : undefined
   const pHash = policyHash(policy)
-  const facts = { simVersion: SIM_VERSION, datasetId: ds.id, policyHash: pHash, from, to, every, gaps, enforce, renewal, refused, deposit: config.deposit, topUps, gas, end, hodlEnd, fees, gasSpent, ops: ops.map(({ trail: _t, ...o }) => o), reasons, sessions, ...(config.capUsdc === undefined ? {} : { capUsdc }), ...(refresh ? { refresh, usageRefreshes } : {}), ...(harvest ? { harvestArm: config.harvest, harvest } : {}), ...(lab && sinkOf(lab.arm) ? { vaultPrices: config.vaultPrices } : {}), ...(engineOrderUsed ? { labHarvestOrder: 'engine' } : {}), ...(vaultNames.length ? { vaults: Object.fromEntries(vaultNames.map((v) => [v, config.vaults![v]])) } : {}) }
+  const facts = { simVersion: SIM_VERSION, datasetId: ds.id, policyHash: pHash, from, to, every, gaps, enforce, renewal, refused, deposit: config.deposit, topUps, gas, end, hodlEnd, fees, gasSpent, ops: ops.map(({ trail: _t, ...o }) => o), reasons, sessions, ...(config.capUsdc === undefined ? {} : { capUsdc }), ...(refresh ? { refresh, usageRefreshes } : {}), ...(harvest ? { harvestArm: config.harvest, harvest } : {}), ...(lab && sinkOf(lab.arm) ? { vaultPrices: config.vaultPrices } : {}), ...(engineOrderUsed ? { labHarvestOrder: 'engine' } : {}), ...(replay ? { seed: replay.seed, reviewAt: [...replay.reviewAt], refuseAt: [...(replay.refuseAt ?? [])], ...(replay.readAt ? { readAt: [...replay.readAt] } : {}) } : {}), ...(vaultNames.length ? { vaults: Object.fromEntries(vaultNames.map((v) => [v, config.vaults![v]])) } : {}) }
   return {
     simVersion: SIM_VERSION,
     datasetId: ds.id,

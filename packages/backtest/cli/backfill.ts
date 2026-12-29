@@ -105,8 +105,11 @@ const head = (await onAny((c) => c.getBlock({ blockTag: 'safe' }))).number
 const perDay = (86_400 * 1000) / BASE_CHAIN.blockTimeMs
 const to = process.argv.includes('--to-block') ? BigInt(arg('to-block')) : head - (head % step)
 const from = process.argv.includes('--from-block') ? BigInt(arg('from-block')) : to - BigInt(Math.round(Number(arg('days', '7')) * perDay))
-const blocks: bigint[] = []
-for (let b = from - (from % step); b <= to; b += step) blocks.push(b)
+const at = new Set<bigint>()
+for (let b = from - (from % step); b <= to; b += step) at.add(b)
+// otto/mamoru#623: single blocks to read as well, one a line (`lab:parity --blocks`); outside the range they are left out.
+if (process.argv.includes('--blocks')) for (const l of readFileSync(arg('blocks'), 'utf8').split('\n')) if (l && BigInt(l) >= from && BigInt(l) <= to) at.add(BigInt(l))
+const blocks = [...at].sort((a, b) => (a < b ? -1 : 1))
 
 mkdirSync(dirname(out), { recursive: true })
 const cache = `${out}.cache.jsonl`

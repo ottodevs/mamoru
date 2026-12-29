@@ -21,6 +21,7 @@
     "mb:probe": "bun run --cwd apps/mamoru-engine mb:probe",
     "operator": "bun apps/mamoru-operator/src/main.ts",
     "lab-runner": "bun apps/mamoru-lab-runner/src/cli.ts",
+    "lab:parity": "bun scripts/lab/parity.ts",
     "release:check": "bun scripts/release/check.ts",
     "deploy:beta": "bun scripts/release/deploy-beta.ts",
     "deploy:prod": "bun scripts/release/deploy-prod.ts",

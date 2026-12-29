@@ -1,5 +1,5 @@
-import { ReasonError } from '@mamoru/domain'
-import { amountsOf, type PegState, type Proposal, type StageState } from '@mamoru/decide'
+import { ReasonError, type Address } from '@mamoru/domain'
+import { amountsOf, type Observation, type PegState, type Proposal, type StageState } from '@mamoru/decide'
 import { baseRegistry, entry, type RegistryEntry, type RegistryName } from '@mamoru/registry'
 import { quoteMint, token0InToken1, token1InToken0 } from '@mamoru/uniswap-v3/quote'
 import type { Books, HoldState } from './books.ts'
@@ -28,6 +28,8 @@ export type SimPosition = {
 }
 
 export type World = {
+  /** otto/mamoru#623: the account a run stands for; the engine's dwell jitter comes from its address. */
+  account?: Address
   balances: Record<RegistryName, bigint>
   positions: SimPosition[]
   nextTokenId: bigint
@@ -41,6 +43,8 @@ export type World = {
   hold?: HoldState
   /** otto/mamoru#210: the account opted in to leave its `exitOptIn` buckets (`Observation.exitOptIn`). */
   exitOptIn?: boolean
+  /** otto/mamoru#623: the account's cap as the operator hands it to `decide`. Absent: none, as every run without a recorded account. */
+  cap?: Observation['cap']
   /** Lab (#101 CPPI): highest account value seen at a review, raw savings units. */
   peakValue?: bigint
   /** Lab (#101 round 3): the depeg guard's state and the last deviation measured, as the engine would keep them. */

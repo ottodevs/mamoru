@@ -22,6 +22,7 @@ const MAX_TWAP_TICK = 887_272n
 export function twapTick(ds: Dataset, poolIndex: number, i: number, windowSeconds: number): number {
   const now = ds.samples[i]!
   const cur = now.pools[poolIndex]!
+  if (cur.twap?.seconds === windowSeconds) return cur.twap.tick
   if (cur.tickCumulative === null) return cur.tick
   // The oldest sample still inside the window, or the first one before it.
   let j = i
@@ -233,7 +234,7 @@ export function observe(ds: Dataset, i: number, w: World, policy: PolicyVersion,
     chainId: ds.chainId,
     block: { number: BigInt(s.block), hash: s.hash, timestamp: BigInt(s.time) },
     safeBlock: { number: BigInt(s.block), hash: s.hash },
-    account: { address: ACCOUNT, deployed: true, nonceKey: 0n, nonce: 0n },
+    account: { address: w.account ?? ACCOUNT, deployed: true, nonceKey: 0n, nonce: 0n },
     sessions: sessions(policy, w),
     // The run assumes the gas reserve is kept topped up; what the operations cost is charged to the result.
     native: policy.gasReserveWei,
@@ -259,6 +260,7 @@ export function observe(ds: Dataset, i: number, w: World, policy: PolicyVersion,
     ...(policy.geometry ? { geometry: geometryOf(ds, i, policy.execution.twapWindowSeconds) } : {}),
     ...(beside.vaults.length ? { vaults: beside.vaults.map((v) => vaultObs(v, w.vaults?.[v.name] ?? 0n)) } : {}),
     ...(w.exitOptIn ? { exitOptIn: true } : {}),
+    ...(w.cap ? { cap: w.cap } : {}),
     ...(w.books ? booksObs(w.books, balances[policy.savingsAsset] ?? 0n) : {}),
   }
   // Read last, over the rest of the observation, as the engine does.
