@@ -57,6 +57,13 @@ const beforeBoth = (w: World, change: (method: string, params: unknown[]) => voi
   c.request = async (q) => (change(q.params[0].method, q.params[0].params), read(q))
   return () => void (c.request = read)
 }
+/** What each of the two says of how many ops the account had before the search: a count as the chain writes it, or what is given. Nothing: the truth. */
+const startsWith = (w: World, ...counts: (bigint | string | null | undefined)[]) => {
+  for (const i of [0, 1] as const) {
+    const says = counts[i]
+    w.chain.providers[i] = (x, m, [, at]) => (!counts.length || m !== 'eth_call' || at !== '0x0' ? x : typeof says === 'bigint' ? numberToHex((sessionNonceKey(0) << 64n) | says, { size: 32 }) : says)
+  }
+}
 /** A day goes by for it. */
 const aDay = (o: StoredOp) => void (o.stranded!.lost!.at -= 86_400_000)
 /** The account after `change`, asked in two passes. */
@@ -696,6 +703,9 @@ describe('an outcome is what two passes and two providers say, whole', () => {
       ['eth_call', count(true, 1n)],
       ['eth_call', count(true, 1n << 64n)],
       ['eth_call', count(false, 1n)],
+      // The same number, and not as a count is written.
+      ['eth_call', (x, [, at]) => (at === '0x0' ? x : `0x0${x.slice(2)}`)],
+      ['eth_call', (x, [, at]) => (at === '0x0' ? x : '')],
       ['eth_getBlockByNumber', (b) => ({ ...b, hash: hashOf(0xf1n) }), OWN_AT],
       ['eth_getTransactionReceipt', () => null, OWN_AT],
       ['eth_getTransactionReceipt', (r) => tampered(r, (l) => void (l.address = OTHER)), OWN_AT],
@@ -768,27 +778,24 @@ describe('an outcome is what two passes and two providers say, whole', () => {
       for (let k = 0; k < 4; k++) await w.settle()
     })
     expect(lines).toHaveLength(1)
-    expect(lines[0]).toContain('it waits for two providers to serve how many ops the account had before block 1: kept, asked again')
+    expect(lines[0]).toContain('it waits for two providers to serve how many ops the account had before block 1, and the same number: kept, asked again')
     expect(sent).toMatchObject(untouched)
     expect(sent.outcome).toBeUndefined()
     served()
     expect(await w.look()).toBe(1)
     expect(sent.code).toBe('RECON_UNINCLUDABLE')
-    // Nothing for an answer is no count either.
-    for (const none of [null, '0x']) {
+    // An answer that is no count, or a count of one of them alone: the same, and what was read stays.
+    for (const [a, b] of [[null, null], [null, 126n], [125n, null], [125n, ''], [125n, '0x'], [125n, undefined], [125n, '0x7d'], ['', ''], [125n, 126n], [126n, 125n], [126n, 127n]] as const) {
       const w = world()
       const sent = w.dead()
-      w.chain.providers[1] = (a, m, [, at]) => (m === 'eth_call' && at === '0x0' ? none : a)
+      startsWith(w, a, b)
       expect((await logged(w.settle)).join()).toContain('it waits for two providers to serve how many ops the account had before block 1')
-      expect(sent.stranded?.seen).toBeDefined()
+      expect(sent).toMatchObject(untouched)
+      expect(sent.stranded).toMatchObject({ before: '125', seen: { final: '900' } })
+      expect(sent.stranded?.lost).toBeUndefined()
+      startsWith(w)
+      expect(await w.look()).toBe(1)
     }
-    // One that serves another count is no wait: they do not agree.
-    const x = world()
-    x.dead()
-    x.chain.providers[1] = (a: any, m, [, at]) => (m === 'eth_call' && at === '0x0' ? numberToHex(BigInt(a) + 1n) : a)
-    await x.look()
-    x.later()
-    expect((await logged(x.look)).join()).toContain('two providers do not both have 125 as the next nonce at block 0')
     // Its nonce is still unspent at the end of the search, which both say.
     const kept = await after((w, sent) => (old(w), void Object.assign(sent, { nonce: '128', nonceKey: LANE })))
     expect(kept.sent.code).toBe('RECON_UNINCLUDABLE')
@@ -801,28 +808,26 @@ describe('an outcome is what two passes and two providers say, whole', () => {
     const sent = w.dead()
     await w.look()
     w.later()
-    // Every op of the account is there, and the count is one more than both say.
-    const add = (n: bigint) => (a: unknown, m: string, [, at]: unknown[]) => (m === 'eth_call' && at === '0x0' ? numberToHex(BigInt(a as string) + n) : a)
-    w.chain.providers[0] = w.chain.providers[1] = add(1n)
+    startsWith(w, 126n, 126n)
     expect(await quiet(w.look)).toBe(0)
-    expect(sent.stranded).toEqual(lost('two providers have another count than 125 as the next nonce at block 0', 1, 'said'))
+    expect(sent.stranded).toEqual(lost('two providers have 126 as the next nonce before block 1, and the search began with 125', 1, 'said'))
     // The same again: a search later, and then not at once.
     await quiet(w.settle)
     expect(sent.stranded?.lost?.times).toBe(2)
     w.chain.pages.length = 0
     await quiet(w.look)
     expect(w.chain.pages).toEqual([])
-    // Only one of them: they do not agree, and what was read stays.
-    const x = world()
-    const row = x.dead()
-    await x.look()
-    x.later()
-    x.chain.providers[1] = add(1n)
-    await quiet(x.look)
-    expect(row.stranded?.lost).toBeUndefined()
-    expect(row.stranded?.seen).toBeDefined()
-    x.chain.providers[1] = (a) => a
-    expect(await x.look()).toBe(1)
+    // The same place under another key is another count; the same number in capitals is not.
+    const said = (n: bigint, upper = false) => { const x = numberToHex(n, { size: 32 }); return upper ? `0x${x.slice(2).toUpperCase()}` : x }
+    const [x, y] = [world(), world()]
+    const [other, same] = [x.dead(), y.dead()]
+    startsWith(x, said(125n), said(125n))
+    await quiet(x.settle)
+    expect(other.stranded).toEqual(lost('the search began with 125', 1, 'said'))
+    const right = (sessionNonceKey(0) << 64n) | 125n
+    startsWith(y, said(right, true), said(right))
+    expect(await y.settle()).toBe(1)
+    expect(same.code).toBe('RECON_UNINCLUDABLE')
   })
   test('hashes written in capitals by one of them, or in one of the passes, are the same hashes', async () => {
     const loud = (r: { blockHash: string; transactionHash: string; logs: object[] }) => {
@@ -1089,6 +1094,42 @@ describe('what a search was made for, and where it begins', () => {
       expect(sent).toMatchObject({ state: 'submitted', code, outcome: 'unknown' })
     }
   })
+  test('one provider began it with a count of one op too many and left its landing out: it is found once that provider is right again', async () => {
+    // Signed who knows when, of a kind no burn shows, with no time to read, or closed already: whatever a whole search ends in.
+    for (const x of [{ code: 'BUNDLER_ACCEPTED' }, { step: 'harvest' }, { updatedAt: 'not a date' }, { state: 'failed', code: 'RECON_UNINCLUDABLE', stranded: {} }] as Partial<StoredOp>[]) {
+      const w = world()
+      const sent = w.dead()
+      restarted(w, sent, 0n)
+      w.chain.receipts.clear()
+      Object.assign(w.chain, { engine: 0n, final: 9_000n, head: 9_900n })
+      signedAt(w, sent, 4_150n)
+      Object.assign(sent, x)
+      // A closed one is asked for while the book is in doubt.
+      if (x.state) w.acc.holdBook!.doubt = { at: new Date().toISOString(), why: 'engine operation 0' }
+      w.receipt('0xb1', 4_200, w.chain.engine++, { hash: OWN, success: false })
+      w.receipt('0xb2', 4_300, w.chain.engine++)
+      const c = w.op.client as { readContract: (q: { functionName: string; blockNumber?: bigint }) => Promise<unknown> }
+      const read = c.readContract
+      c.readContract = async (q) => (q.functionName === 'getNonce' && q.blockNumber === 499n ? ((await read(q)) as bigint) + 1n : read(q))
+      const right = without(w, 4_200)
+      w.chain.providers[1] = (a, m, [, at]) => (m === 'eth_call' && at === numberToHex(499) ? null : a)
+      const waiting = (lines: string[]) => expect(lines.join()).toContain('it waits for two providers to serve how many ops the account had before block 500')
+      waiting(await logged(w.settle))
+      expect(sent.stranded).toMatchObject({ from: '500', before: '1', to: '9001' })
+      // It is right again, and the search goes on from what it kept: not from its start.
+      right()
+      c.readContract = read
+      w.chain.pages.length = 0
+      await quiet(w.settle)
+      expect(w.chain.pages.every(([from]) => from > 4_300n)).toBe(true)
+      expect(sent).toMatchObject({ state: x.state ?? 'submitted', stranded: { before: '1' } })
+      w.chain.providers[1] = (a) => a
+      await quiet(w.look)
+      expect(sent.stranded).toEqual(lost('two providers have 0 as the next nonce before block 500, and the search began with 1'))
+      expect(await quiet(w.settle)).toBe(1)
+      expect(sent).toMatchObject({ code: 'EXEC_INNER_REVERT', block: 4_200, txHash: '0xb1' })
+    }
+  })
   test('it is written off when it was signed an hour after that block, or its lane had no op before it, or it keeps its nonce or block', async () => {
     const cases: [Partial<StoredOp>, bigint, bigint][] = [
       [{ code: 'OP_SIGNED' }, 4_100n, 126n], [{ code: 'BUNDLER_ACCEPTED' }, 40n, 0n],
@@ -1251,6 +1292,7 @@ describe('one pass', () => {
     // Two blocks behind the head, one of them can be past the head the operator reads from another.
     expect((await finalView(client, two(at(1_003n, -2), at(998n, 0)), 143)).number).toBe(998n)
     await expect(finalView(client, two(at(1_003n, -2), at(1_004n, -3)), 143)).rejects.toThrow('block 1003 was served as final, past the head')
+    expect((await finalView(client, two(at(900n, 900), at(900n, 900)), 8453)).number).toBe(900n)
     // Two blocks of one height, whichever answers first; and the operator's own provider with the right hash under a higher number.
     const other = { ...at(900n, 900), hash: hashOf(0xf1n) }
     for (const pair of [[at(900n, 900), other], [other, at(900n, 900)]]) await expect(finalView(client, two(...pair), 8453)).rejects.toThrow('block 900 is not the one that was served as final')

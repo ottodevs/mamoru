@@ -120,8 +120,6 @@ const sayOf = (e: OpEvent) => JSON.stringify([e.hash, `${e.nonce}`, e.success, e
 const placeOf = (nonce: bigint) => BigInt.asUintN(64, nonce)
 /** A reason without its numbers: each search has other blocks in it. */
 const kindOf = (why: string) => why.replace(/0x[0-9a-f]+|\d+/gi, '#')
-/** Two providers did not both answer a read. */
-class Unanswered extends Error {}
 const drop = (mark: Stranded, keys = Object.keys(mark)) => {
   for (const k of keys) delete mark[k as keyof Stranded]
 }
@@ -186,17 +184,10 @@ export async function strandedVerdict(p: Asked): Promise<Verdict> {
   const count = { address: entryPoint, abi: entryPointV07Abi, functionName: 'getNonce' } as const
   const placeAt = async (key: bigint, blockNumber: bigint) => placeOf((await client.readContract({ ...count, args: [p.account, key], blockNumber })) as bigint)
 
-  /**
-   * The two providers have it too. One that says something else, or does not answer: nothing is written, and it is asked again.
-   * `old`: a state that not every node keeps, and one that does not can answer with nothing. When both say something else, what
-   * the search began with was read wrong.
-   */
-  const both = async (what: string, method: string, params: unknown[], same: (x: never) => boolean, old = false) => {
-    const answers = await p.both(method, params).catch((e: Error) => { throw new Unanswered(e.message) })
-    if (old && answers.some((x) => x === null || x === '0x')) throw new Unanswered(`two providers do not both serve ${what}`)
-    const says = answers.map((x) => x !== null && same(x as never))
-    if (old && says.length && !says.includes(true)) throw new Lost(`two providers have another count than ${what}`)
-    if (!says.length || says.includes(false)) throw new Error(`two providers do not both have ${what}`)
+  /** The two providers have it too. One that says something else, or does not answer: nothing is written, and it is asked again. */
+  const both = async (what: string, method: string, params: unknown[], same: (x: never) => boolean) => {
+    const answers = await p.both(method, params)
+    if (!answers.length || !answers.every((x) => x !== null && same(x as never) === true)) throw new Error(`two providers do not both have ${what}`)
   }
   const bothBlock = async (n: bigint) => {
     const h = await view.header(n)
@@ -205,8 +196,9 @@ export async function strandedVerdict(p: Asked): Promise<Verdict> {
   const bothReceipt = (tx: Hex, holds: (r: Receipt) => boolean) =>
     both(`the receipt of ${tx} as it was read`, 'eth_getTransactionReceipt', [tx], (r: { blockNumber: Hex; blockHash: Hex; transactionHash: Hex; logs: RpcLog[] }) =>
       holds({ blockNumber: BigInt(r.blockNumber), blockHash: r.blockHash, transactionHash: r.transactionHash, logs: r.logs.map((l) => formatLog(l) as Log) }))
-  const bothCount = (place: bigint, block: bigint, old = false) =>
-    both(`${place} as the next nonce at block ${block}`, 'eth_call', [{ to: entryPoint, data: encodeFunctionData({ ...count, args: [p.account, lane] }) }, numberToHex(block)], (x: Hex) => BigInt(x) === ((lane << 64n) | place), old)
+  const askCount = (block: bigint) => ['eth_call', [{ to: entryPoint, data: encodeFunctionData({ ...count, args: [p.account, lane] }) }, numberToHex(block)]] as [string, unknown[]]
+  /** The count in an answer, its key and its place. Null: it is none (`BigInt('')` is 0). */
+  const countIn = (x: unknown) => (typeof x === 'string' && /^0x[0-9a-f]{64}$/i.test(x) ? BigInt(x) : null)
 
   /** An event of its own hash is its landing, whatever else is true. One of another hash with its nonce took it: the EntryPoint takes each once. */
   const verdictOf = (e: OpEvent): Settled => (e.hash === hash ? { landed: e } : { over: 'RECON_NONCE_CONSUMED_BY_OTHER', why: `another op took its nonce in block ${e.block}` })
@@ -220,6 +212,17 @@ export async function strandedVerdict(p: Asked): Promise<Verdict> {
   const unknown = (why: string): Verdict => {
     drop(mark, ['seen'])
     return { unknown: why }
+  }
+  /**
+   * A search that began with a wrong count hides a landing for good, as it goes on from what it kept. So before anything rests on
+   * a whole one, the two providers say that count. Not every node keeps a state so old: without one same answer of both, it waits.
+   * A nonce that is known needs no first count.
+   */
+  const begun = async (): Promise<Verdict | undefined> => {
+    if (nonce !== undefined || mark.before === undefined) return
+    const [a, ...rest] = (await p.both(...askCount(BigInt(mark.from!) - 1n)).catch(() => [null])).map(countIn)
+    if (a == null || rest.some((b) => b !== a)) return { waits: `for two providers to serve how many ops the account had before block ${mark.from}, and the same number` }
+    if (a !== ((lane << 64n) | BigInt(mark.before))) throw new Lost(`two providers have ${placeOf(a)} as the next nonce before block ${mark.from}, and the search began with ${mark.before}`)
   }
   const chunk = LOG_CHUNK[p.chainId] ?? 1_000n
   const since = p.since || 1n
@@ -319,8 +322,8 @@ export async function strandedVerdict(p: Asked): Promise<Verdict> {
     for (const [key, last] of Object.entries(done.lanes)) {
       if ((BigInt(key) === lane ? next : await placeAt(BigInt(key), view.number)) !== BigInt(last) + 1n) throw new Lost(`the last nonce found is ${last}, and the chain does not count up to it: a page was lost`)
     }
-    if (row.state !== 'submitted') return unknown('it is closed, and did not land since')
-    if (Number.isNaN(stored)) return unknown('its row has no time that can be read')
+    if (row.state !== 'submitted') return (await begun()) ?? unknown('it is closed, and did not land since')
+    if (Number.isNaN(stored)) return (await begun()) ?? unknown('its row has no time that can be read')
     if (Number(view.timestamp) * 1000 <= stored) return 'waits'
     if (mark.before === undefined) {
       const why = await countedBefore().then(() => null, (e: Error) => e.message.split('\n')[0])
@@ -331,14 +334,14 @@ export async function strandedVerdict(p: Asked): Promise<Verdict> {
     const bare = nonce === undefined && prepared === undefined
     if (bare && mark.before !== '0' && !(Number((await view.header(BigInt(mark.from))).timestamp) <= signed)) {
       if (BigInt(mark.from) > since) throw new Lost(`the search from block ${mark.from} on may have begun after it was signed`)
-      return unknown(`nothing says that it was signed after block ${mark.from}, the first one known of its account`)
+      return (await begun()) ?? unknown(`nothing says that it was signed after block ${mark.from}, the first one known of its account`)
     }
 
     // It never will land as an op that does something when its time is over with its nonce unspent, or when what it takes out is
     // gone: a re-range takes out, collects and burns one position, all or nothing, and an id is never minted again.
     const expired = carried?.nonce !== undefined && typeof carried.expiresAt === 'bigint' && view.timestamp > carried.expiresAt && next === placeOf(carried.nonce)
     const burn = !expired && row.step === 'rerange' && row.tokenId !== undefined ? await burnOf(row.tokenId) : null
-    if (!expired && !burn) return unknown('nothing on chain shows what became of it')
+    if (!expired && !burn) return (await begun()) ?? unknown('nothing on chain shows what became of it')
     // In the receipt of the burn itself, and in no page.
     const own = burn && eventsIn(burn).find((e) => e.hash === hash)
     if (own) return say(sayOf(own), { tx: own.txHash })
@@ -355,13 +358,11 @@ export async function strandedVerdict(p: Asked): Promise<Verdict> {
       await bothBlock(burn.blockNumber)
       await bothReceipt(burn.transactionHash, (r) => same(r) && burnsIn(r, row.tokenId!) && !eventsIn(r).some((e) => e.hash === hash))
     }
-    await bothCount(next, view.number)
-    // That count says of a known nonce that nothing took it. Of one that is not known, only that nothing is missing since the first one.
-    if (nonce === undefined) {
-      if (bare) await bothBlock(BigInt(mark.from))
-      const start = await bothCount(BigInt(mark.before), BigInt(mark.from) - 1n, true).catch((e) => { if (e instanceof Unanswered) return e; throw e })
-      if (start) return { waits: `for two providers to serve how many ops the account had before block ${mark.from}` }
-    }
+    // It says of a known nonce that nothing took it. Of one that is not known, only that nothing is missing since the first count.
+    await both(`${next} as the next nonce at block ${view.number}`, ...askCount(view.number), (x) => countIn(x) === ((lane << 64n) | next))
+    if (bare) await bothBlock(BigInt(mark.from))
+    const waits = await begun()
+    if (waits) return waits
     return { over: 'RECON_UNINCLUDABLE', why: burn ? `its position was burned in block ${burn.blockNumber}, and it did not land up to ${view.number}` : `nonce unspent at finalized block ${view.number}, past its on-chain expiry ${carried!.expiresAt}` }
   } catch (e) {
     if (!(e instanceof Lost)) throw e
