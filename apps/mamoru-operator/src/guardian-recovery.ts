@@ -66,11 +66,12 @@ export const RECOVERY_FINAL_LATE_MS = 60 * 60_000
 
 /**
  * Spec 018 RC-31: what one block showed of a recovery, kept with that block's number and hash until the block is final:
- * `done` (the owners are exactly [new passkey]), `changed` (it is an owner among others) or `cancelled`. A recovery finishes
- * or ends on this alone. Finality comes about 20 minutes, thousands of blocks, after the block, and a node need not have the
- * state of a block that old: only its header is asked for again, never its state.
+ * `done` (the owners are exactly [new passkey]), `changed` (it is an owner among others), `cancelled` or `taken` (the request
+ * landed and no owner is one the account had). A recovery finishes or ends on this alone. Finality comes about 20 minutes,
+ * thousands of blocks, after the block, and a node need not have the state of a block that old: only its header is asked for
+ * again, never its state.
  */
-export type SeenAt = { kind: 'done' | 'changed' | 'cancelled'; block: number; hash: string; at: string; owners: string[] }
+export type SeenAt = { kind: 'done' | 'changed' | 'cancelled' | 'taken'; block: number; hash: string; at: string; owners: string[] }
 
 /**
  * What a relayed recovery leaves on the account (operator state). Written BEFORE the request is broadcast (`sending`),
@@ -95,7 +96,7 @@ export type RecoveryRecord = {
   /**
    * `done`: a block shows the new passkey as the one owner and is not final yet (a reorg can take it back). `home_ready`,
    * `bound`: that block is final (RC-31), on the home, on every Safe of the account. `taken`: the request landed and the
-   * owners are none this account had (RC-38).
+   * owners are none this account had (RC-38), and the block that shows it is final too.
    */
   state: 'sending' | 'waiting' | 'done' | RecoveredState | 'taken'
   /** Unix seconds, from the module; '0' while sending. */
@@ -112,15 +113,20 @@ export type RecoveryRecord = {
   /** RC-33: the last state the Worker answered it applied; told again on every pass until it is this record's. */
   told?: RecoveredState
   /** A request in doubt already reported to ops (kept across restarts, so the alert is sent once). */
-  reported?: 'stale' | 'reverted' | 'void' | 'not-final'
-  /** RC-38: the request never landed, and no owner is one the account had: said to the person and, once, to ops. */
+  reported?: 'stale' | 'reverted' | 'void' | 'not-final' | 'not-bound'
+  /** When it became `home_ready`: one that is not bound after RECOVERY_FINAL_LATE_MS is reported. */
+  homeReadyAt?: string
+  /**
+   * RC-38: no owner is one the account had, and either the request never landed or the block that shows it is not final yet:
+   * said to the person and, once, to ops.
+   */
   others?: true
 }
 
 /** What one pass of the tick found (and did) for a relayed recovery. */
 export type RecoveryStep =
-  /** The chain did not answer, and why. */
-  | { kind: 'unread'; why: string }
+  /** The chain did not answer, and why. `finalizeTx`: after our own finalize was mined. */
+  | { kind: 'unread'; why: string; finalizeTx?: Hex }
   /**
    * The signed nonce is unspent, so the request may still land. `unsettled`: not on chain yet, not old enough to report.
    * `reverted`: its own transaction was mined and reverted (anyone can resend it). `void`: the file is no longer a guardian, or
@@ -134,7 +140,8 @@ export type RecoveryStep =
   /**
    * The latest block, not known to be final, shows how it finished or ended. `done`: the owners are exactly [new passkey];
    * `txHash` when this pass finalized. `cancelled`: the request landed, nothing waits, and an owner the account had is still
-   * one, whatever changed after it. `changed`: the same, and the new passkey is an owner among others.
+   * one, whatever changed after it. `changed`: the same, and the new passkey is an owner among others. `taken`: the same, and
+   * no owner is one the account had, nor the new passkey: held by others.
    */
   | { kind: 'seen'; seen: SeenAt; txHash?: Hex }
   /** The block that was kept is not final yet. */
@@ -143,8 +150,6 @@ export type RecoveryStep =
   | { kind: 'dropped' }
   /** The block that was kept is final, and so is what it showed. */
   | { kind: 'final'; seen: SeenAt }
-  /** The request landed, nothing waits, and no owner is one the account had, nor the new passkey: held by others. */
-  | { kind: 'taken'; owners: Address[] }
   | { kind: 'foreign'; newOwners: Address[]; executeAfter: bigint }
 
 export type RecoveryRequested = { state: 'requested'; chainId: number; safe: Address; newOwner: Address; executeAfter: string; txHash?: Hex; record: RecoveryRecord }
@@ -159,7 +164,18 @@ export type RecoveryRelayDeps = {
   /** `onSigned`: the signed transaction's hash, before it is broadcast (a throw there sends nothing). */
   send: (tx: { to: Address; data: Hex }, onSigned?: (hash: Hex) => void) => Promise<{ hash: Hex; receipt: TransactionReceipt }>
   now?: () => number
+  /**
+   * Independent providers of this chain (`domain#n` labels), asked on their own whether a kept block is final. None: a lab or
+   * a fork, where `client` is all there is.
+   */
+  witnesses?: () => readonly { label: string; client: PublicClient }[]
+  /** The pause between two reads of the Safe after a finalize. */
+  sleep?: (ms: number) => Promise<unknown>
 }
+
+/** How often the Safe is read after this operator's own finalize before the read is left to the next pass, and the pause between. */
+const AFTER_FINALIZE_READS = 3
+const AFTER_FINALIZE_PAUSE_MS = 1_500
 
 /** A relayed transaction as one node read sees it (see GuardianRecoveryRelay.txStatus). */
 export type TxStatus = 'pending' | 'landed' | 'reverted' | 'absent'
@@ -197,13 +213,43 @@ export class GuardianRecoveryRelay {
   /**
    * RC-31: whether the block that was kept is final: the finalized number is at or past it, and the chain's block of that number
    * is still that one. The number is asked for first: a header read before it could be of a block that a reorg replaced
-   * before that height was final. Throws when the chain does not answer.
+   * before that height was final. Neither header is one the proxy kept from before that height was final (read-cache.ts keeps
+   * a header by number only once it is under the finalized block), but the two can come from two providers, one of them on a
+   * side the chain left. So "final" also needs `confirmed`. Throws when the chain does not answer.
    */
   private async keptBlock(seen: SeenAt): Promise<'final' | 'held' | 'dropped'> {
     const { number: final } = await this.deps.client.getBlock({ blockTag: 'finalized' })
     const { hash } = await this.deps.client.getBlock({ blockNumber: BigInt(seen.block) })
     if (hash !== seen.hash) return 'dropped'
-    return final !== null && final >= BigInt(seen.block) ? 'final' : 'held'
+    if (final === null || final < BigInt(seen.block)) return 'held'
+    await this.confirmed(seen)
+    return 'final'
+  }
+
+  /**
+   * The independent providers say the same, each from its own two headers: two of them, of two domains, where this operator has
+   * two; the one, where it has one. Keys of one domain are one opinion. Throws, so nothing is settled, when too few answer or
+   * one has another block at that height.
+   */
+  private async confirmed(seen: SeenAt): Promise<void> {
+    const all = this.deps.witnesses?.() ?? []
+    const domain = (label: string) => label.replace(/#\d+$/, '').toLowerCase()
+    const need = Math.min(2, new Set(all.map((w) => domain(w.label))).size)
+    if (!need) return
+    const said = await Promise.all(
+      all.map(async ({ label, client }) => {
+        try {
+          const { number: final } = await client.getBlock({ blockTag: 'finalized' })
+          if (final === null || final < BigInt(seen.block)) return { label, says: 'not final yet' as const }
+          const { hash } = await client.getBlock({ blockNumber: BigInt(seen.block) })
+          return { label, says: hash === seen.hash ? ('final' as const) : ('another block' as const) }
+        } catch {
+          return { label, says: 'no answer' as const }
+        }
+      }),
+    )
+    const agree = new Set(said.filter((s) => s.says === 'final').map((s) => domain(s.label))).size
+    if (agree < need || said.some((s) => s.says === 'another block')) throw new Error(`its hash is not confirmed by ${need} independent provider${need > 1 ? 's' : ''} (${said.map((s) => `${domain(s.label)}: ${s.says}`).join(', ')})`)
   }
 
   /** The passkey factory holds its pinned code on this chain: the new owner can be created here. */
@@ -376,7 +422,7 @@ export class GuardianRecoveryRelay {
       const landed = r.recoveryNonce > BigInt(rec.recoveryNonce)
       const has = (o: string) => r.owners.some((x) => isAddressEqual(x, getAddress(o)))
       const known = has(rec.owner) || rec.ownersBefore.some(has)
-      if (landed) return known ? { kind: 'seen', seen: this.seenAt(has(rec.owner) ? 'changed' : 'cancelled', block, r.owners) } : { kind: 'taken', owners: r.owners }
+      if (landed) return { kind: 'seen', seen: this.seenAt(has(rec.owner) ? 'changed' : known ? 'cancelled' : 'taken', block, r.owners) }
       const others = known ? {} : { others: r.owners }
       // With the nonce unmoved this read is behind the request (a lagging node, a reorg) or the request never landed: a
       // `waiting` record is never released on it, and neither is one whose owners changed meanwhile (RC-28), to others too.
@@ -411,8 +457,15 @@ export class GuardianRecoveryRelay {
     const sent = await this.deps.send(call)
     // The block it was mined in is the one kept: by the next pass the new passkey may have changed the owners.
     const { blockNumber: number, blockHash: hash } = sent.receipt
-    const after = safeOf(await this.read(safe, hash))
-    if (!after || planRecovery(after, owner.address, now).kind !== 'done') throw new Error(`guardian-recovery: finalize ${sent.hash} sent but the owners are not the new passkey`)
+    let again = await this.read(safe, hash)
+    for (let i = 1; again.kind === 'unread' && i < AFTER_FINALIZE_READS; i++) {
+      await (this.deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))))(AFTER_FINALIZE_PAUSE_MS)
+      again = await this.read(safe, hash)
+    }
+    // Sent and mined: what it did is only not known yet. The next pass reads the head, and finds it done.
+    if (again.kind === 'unread') return { kind: 'unread', why: `the Safe at block ${number}, after our finalize ${sent.hash} was mined there: ${again.error}`, finalizeTx: sent.hash }
+    const after = safeOf(again)
+    if (!after || planRecovery(after, owner.address, now).kind !== 'done') throw new Error(`guardian-recovery: finalize ${sent.hash} was mined but the owners are not the new passkey`)
     return { kind: 'seen', seen: this.seenAt('done', { number, hash }, after.owners), txHash: sent.hash }
   }
 

@@ -7,7 +7,7 @@ import { keptForRemoval } from '../../src/api/accounts/session-owners.ts'
 import type { AccountRow } from '../../src/api/accounts/store.ts'
 import { LINK_MAX_ATTEMPTS } from '../../src/api/auth/rate-limit.ts'
 import type { Db, DbStatement } from '../../src/api/env.ts'
-import { RECOVERED_OWNER_CHECK_MS, recoveredSeen, unboundFinishedRecovery } from '../../src/api/recovery/binding.ts'
+import { credentialFree, nameNewPasskey, RECOVERED_OWNER_CHECK_MS, recoveredSeen, unboundFinishedRecovery } from '../../src/api/recovery/binding.ts'
 import { homeReady } from '../../src/api/recovery/state.ts'
 import { approval, K1, K2, K3, SHARED, world, type Key } from './second-passkey-world.ts'
 
@@ -338,6 +338,27 @@ describe('which recovery it binds', () => {
     after()
     expect((await w.told(K3, 'bound', { over: { nonce: ran } })).status).toBe(200)
     expect([bound(w), (await w.signIn(K3)).status]).toEqual([[K3.credentialId], 200])
+  })
+
+  // otto/mamoru#613: the two prepares as the route writes them (binding.ts nameNewPasskey), not as a test would.
+  test('a person who asked twice with the same new passkey signs in with it, whichever of the two ran', async () => {
+    for (const ran of [0, 1]) {
+      const { w, after, raw } = await recovered()
+      raw.query('DELETE FROM guardian_recovery_challenges').run()
+      const nonces = ['once', 'again'].map((n) => n.padEnd(43, '0'))
+      for (const [i, nonce] of nonces.entries()) {
+        const at = w.now().getTime() + i * 60_000
+        raw.query("INSERT INTO guardian_recovery_challenges (nonce, account_key, issued_at, expires_at, used_at) VALUES (?, ?, 'x', ?, ?)").run(nonce, w.id.accountKey, at, at)
+        expect(await credentialFree(w.h.db as Db, w.id.accountKey, K3.credentialId, nonce)).toBe(true)
+        expect(await nameNewPasskey(w.h.db as Db, w.id.accountKey, nonce, { guardian: WALLET, newOwner: K3.proxy, credentialId: K3.credentialId, x: K3.x, y: K3.y, prepareId: `${i}` })).toBe(true)
+      }
+      // One row names the credential, so the sign-in never finds it twice.
+      expect(raw.query('SELECT nonce FROM guardian_recovery_challenges WHERE credential_id = ? AND new_owner IS NOT NULL').values(K3.credentialId)).toEqual([[nonces[1]!]])
+      after()
+      expect([ran, (await w.signIn(K3)).status]).toEqual([ran, 401])
+      expect((await w.told(K3, 'bound', { over: { nonce: nonces[ran]! } })).status).toBe(200)
+      expect([ran, (await w.signIn(K3)).status, (await w.signIn(K3)).status, bound(w)]).toEqual([ran, 200, 200, [K3.credentialId]])
+    }
   })
 
   test('a nonce of no challenge, or none at all: the latest that names the key', async () => {

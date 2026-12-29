@@ -5,7 +5,7 @@ import { createPublicClient, http } from 'viem'
 import type { Address } from '@mamoru/domain'
 import { historyCursor, observe, type ObserveInput } from '@mamoru/rpc'
 import { FakeChain } from '../../../packages/rpc/test/fake-chain.ts'
-import { ReadCache, latestRead, pinnedBlock } from '../src/read-cache.ts'
+import { FINAL_MARGIN, ReadCache, latestRead, pinnedBlock } from '../src/read-cache.ts'
 import { startRpcProxy } from '../src/rpc-proxy.ts'
 
 const hex = (n: bigint) => `0x${n.toString(16)}`
@@ -138,6 +138,30 @@ describe('read cache rules', () => {
     await c.run(above, ask)
     expect(c.hit(above)).toBeUndefined()
     expect(asked).toBe(3)
+  })
+
+  // otto/mamoru#613 (spec 018 RC-31): a recovery is final when the header of the block that showed it is still the chain's.
+  test('a header by number above the finalized block reaches a provider every time, and one read before it was final is never served after', async () => {
+    const c = new ReadCache(async () => null)
+    c.noteFinal({ number: hex(1000n) })
+    const header = { method: 'eth_getBlockByNumber', params: [hex(1050n), false] }
+    let fork = 'a'
+    let asked = 0
+    const ask = async () => (asked++, { jsonrpc: '2.0', id: 1, result: { number: hex(1050n), hash: fork } })
+    const hash = async () => ((c.hit(header) ?? (await c.run(header, ask))) as { result: { hash: string } }).result.hash
+    // A reorg between two reads is seen by the second one: above the finalized block, and within the margin under it.
+    for (const final of [1000n, 1050n, 1050n + FINAL_MARGIN - 1n]) {
+      c.noteFinal({ number: hex(final) })
+      const before = fork
+      expect(await hash()).toBe(before)
+      fork = `${before}'`
+      expect(await hash()).toBe(fork)
+    }
+    expect(asked).toBe(6)
+    // Under the margin it is asked once more, and that one is kept.
+    c.noteFinal({ number: hex(1050n + FINAL_MARGIN) })
+    fork = 'final'
+    expect([await hash(), await hash(), asked]).toEqual(['final', 'final', 7])
   })
 
   test('a node behind the finalized head answers "0x", empty code or zero: served once, never kept', async () => {

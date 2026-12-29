@@ -3000,6 +3000,7 @@ export class Operator {
       client: this.client,
       relayer: () => this.relayer.address,
       send: (tx, onSigned) => this.relayer.send(tx, undefined, undefined, onSigned ? (hash) => onSigned(hash) : undefined),
+      witnesses: () => this.cfg.trustedClients ?? [],
     })
     return this.recoveryRelay
   }
@@ -3227,13 +3228,21 @@ export class Operator {
     const tag = `${acc.accountKey.slice(0, 8)} ${rec.safe}`
     try {
       // Home ready was final already: what is left is the account's other Safes.
-      if (rec.state === 'home_ready') return await this.recovered(acc, rec, rec.finalBlock!, tag)
+      if (rec.state === 'home_ready') {
+        await this.recovered(acc, rec, rec.finalBlock!, tag)
+        if (acc.guardianRecovery === rec) this.noteLate(rec, tag)
+        return
+      }
       const step = await this.guardianRecoveryRelay().advance(rec, this.inScope(acc, 'guardian_recovery'))
       // Released by ops, or asked for again, while the chain was read.
       if (acc.guardianRecovery !== rec) return
       this.noteOthers(rec, step, tag)
       switch (step.kind) {
         case 'unread':
+          if (step.finalizeTx) {
+            rec.finalizeTx = step.finalizeTx
+            this.store.save()
+          }
           logErr(`[guardian-recovery] ${tag} chain ${rec.chainId}: not read, asked again in a minute:`, step.why)
           break
         case 'wait':
@@ -3245,8 +3254,10 @@ export class Operator {
           }
           break
         case 'seen': {
-          rec.seen = step.seen
           const { kind, block, owners } = step.seen
+          // Known, and final: nothing to wait for until the owners change again.
+          if (kind === 'taken' && rec.state === 'taken') break
+          rec.seen = step.seen
           if (kind === 'done') {
             rec.state = 'done'
             rec.doneAt ??= step.seen.at
@@ -3254,13 +3265,16 @@ export class Operator {
           }
           this.store.save()
           const until = `the account stays locked until block ${block} is final`
-          if (kind === 'done') logErr('[alert]', `recovery finalized on ${tag} chain ${rec.chainId}: the new passkey ${rec.owner} is the owner${step.txHash ? ` (tx ${step.txHash})` : ' (finalized by someone else)'}; ${until}, and the new passkey does not sign in before`)
-          else console.log(`[guardian-recovery] ${tag} ${kind === 'cancelled' ? 'recovery cancelled on chain' : `no recovery waits and the owners are ${owners.join(',')}, the new passkey ${rec.owner} among others`}: ${until}`)
+          if (kind === 'done') logErr('[alert]', `recovery finalized on ${tag} chain ${rec.chainId}: the new passkey ${rec.owner} is the owner${rec.finalizeTx ? ` (tx ${rec.finalizeTx})` : ' (finalized by someone else)'}; ${until}, and the new passkey does not sign in before`)
+          // `taken` was said by noteOthers, and the person sees it: nothing else moves until that block is final.
+          else if (kind !== 'taken') console.log(`[guardian-recovery] ${tag} ${kind === 'cancelled' ? 'recovery cancelled on chain' : `no recovery waits and the owners are ${owners.join(',')}, the new passkey ${rec.owner} among others`}: ${until}`)
           break
         }
         case 'dropped':
           logErr('[alert]', `recovery on ${tag} chain ${rec.chainId}: a reorg dropped block ${rec.seen?.block}, which showed it ${rec.seen?.kind}: read again from the start`)
           delete rec.seen
+          // What it was late for is gone: a second wait for a final block is reported again.
+          if (rec.reported === 'not-final') delete rec.reported
           if (rec.state === 'done') {
             rec.state = 'waiting'
             delete rec.doneAt
@@ -3269,7 +3283,16 @@ export class Operator {
           break
         case 'final':
           if (step.seen.kind === 'done') await this.recovered(acc, rec, step.seen.block, tag)
-          else this.recoveryEnded(acc, rec, step.seen, tag)
+          else if (step.seen.kind === 'taken') {
+            rec.state = 'taken'
+            delete rec.seen
+            delete rec.others
+            // The owners are someone else's now, and that is final: a finished recovery kept apart no longer describes them.
+            // Settled here, and said, rather than left behind; the `taken` record keeps the lock.
+            this.supersedeDone(acc, tag)
+            this.store.save()
+            logErr('[alert]', `${tag} chain ${rec.chainId}: held by others, and final at block ${step.seen.block}: the owners are ${step.seen.owners.join(',')}, none of them known for this account, after a recovery for ${rec.owner}; the account stays locked`)
+          } else this.recoveryEnded(acc, rec, step.seen, tag)
           break
         case 'stale':
         case 'reverted':
@@ -3281,15 +3304,6 @@ export class Operator {
             const why = step.kind === 'void' ? `the file ${rec.guardian} is no longer a guardian there (or the module is off); it would sign again once it is` : step.kind === 'reverted' ? `its transaction ${rec.txHash} reverted` : `not seen on chain after ${RECOVERY_UNSETTLED_MS / 60_000} min${rec.txHash ? ` (tx ${rec.txHash} not mined)` : ' (no transaction hash recorded)'}`
             logErr('[alert]', `recovery request for ${tag} chain ${rec.chainId}: ${why}; the file's signature stays valid until the module nonce moves, so the record and the owner-set lock are kept until the module nonce moves`)
           }
-          break
-        case 'taken':
-          if (rec.state === 'taken') break
-          rec.state = 'taken'
-          // The owners are someone else's now: a finished recovery kept apart no longer describes them. Settled here, and
-          // said, rather than left behind; the `taken` record keeps the lock.
-          this.supersedeDone(acc, tag)
-          this.store.save()
-          logErr('[alert]', `${tag} chain ${rec.chainId}: held by others: the owners are ${step.owners.join(',')}, none of them known for this account, after a recovery for ${rec.owner}; the account stays locked`)
           break
         case 'foreign':
           if (!this.recoveryForeignSeen.has(`${acc.accountKey}:${step.executeAfter}`)) {
@@ -3314,18 +3328,26 @@ export class Operator {
   private async recovered(acc: AccountState, rec: RecoveryRecord, block: number, tag: string): Promise<void> {
     // Once, before the other Safes are looked at: a set-up on Ethereum that a lost signer prepared goes with the rest.
     if (rec.state !== 'home_ready') await this.dropSigned(acc)
-    const there = this.oneSafe(acc) ? await this.onEthereum(acc, rec.owner) : 'others'
+    // A move from Ethereum sent before the recovery finished can still create the Safe there, owned by the lost passkey: with
+    // one in flight, "no Safe there" is not known yet. Asked before the chain is read, so one that lands in between is seen.
+    const moving = await (this.siblingBackup?.busy(acc.accountKey) ?? Promise.resolve(false)).catch((e) => {
+      logErr(`[guardian-recovery] ${tag}: whether a move from Ethereum is under way could not be read:`, e)
+      return true
+    })
+    const there = moving ? 'moving' : this.oneSafe(acc) ? await this.onEthereum(acc, rec.owner) : 'others'
     if (acc.guardianRecovery !== rec) return
     const state = there === 'clear' ? 'bound' : 'home_ready'
     if (rec.state === state) return
     rec.state = state
     rec.finalBlock = block
+    if (state === 'home_ready') rec.homeReadyAt = new Date().toISOString()
+    else if (rec.reported === 'not-bound') delete rec.reported
     delete rec.seen
     // An earlier recovery's passkey is no owner any more: nothing is left to tell of it.
     delete acc.guardianRecoveryDone
     this.store.save()
     const lock = state === 'bound' ? 'the lock is released once the app knows it' : 'the lock stays'
-    const what = state === 'bound' ? 'complete' : `home ready, not complete: ${there === 'unread' ? 'whether the account has a Safe on Ethereum could not be read' : 'the account has another Safe'}`
+    const what = state === 'bound' ? 'complete' : `home ready, not complete: ${there === 'unread' ? 'whether the account has a Safe on Ethereum could not be read' : there === 'moving' ? 'a move from Ethereum is under way' : 'the account has another Safe'}`
     logErr('[alert]', `recovery of ${tag} chain ${rec.chainId} ${what}; final block ${block} shows the new passkey ${rec.owner} as the one owner; what the earlier signers had approved is dropped, ${lock}`)
   }
 
@@ -3352,19 +3374,38 @@ export class Operator {
     delete acc.guardianRecoveryDone
   }
 
-  /** Spec 018 RC-38: no owner is one the account had, and the request may still land: the person is told, and ops once. The record goes on by its own rules. */
+  /**
+   * Spec 018 RC-38: no owner is one the account had, and the request may still land, or landed in a block that is not final yet:
+   * the person is told, and ops once. The record goes on by its own rules, and a finished recovery before it stays.
+   */
   private noteOthers(rec: RecoveryRecord, step: RecoveryStep, tag: string): void {
-    if (step.kind === 'unread' || step.kind === 'held') return
-    const others = 'others' in step ? step.others : undefined
+    if (step.kind === 'unread' || step.kind === 'held' || step.kind === 'final' || rec.state === 'taken') return
+    const landed = step.kind === 'seen' && step.seen.kind === 'taken'
+    const others = landed ? step.seen.owners : 'others' in step ? step.others : undefined
     if (!!others === !!rec.others) return
     if (others) rec.others = true
     else delete rec.others
     this.store.save()
-    if (others) logErr('[alert]', `${tag} chain ${rec.chainId}: held by others: the owners are ${others.join(',')}, none of them known for this account, and the recovery to ${rec.owner} never landed; its signed request can still land, so the account stays locked`)
+    if (others) logErr('[alert]', `${tag} chain ${rec.chainId}: held by others${landed ? ' (in a block not final yet)' : ''}: the owners are ${others.join(',')}, none of them known for this account, ${landed ? `after a recovery for ${rec.owner}` : `and the recovery to ${rec.owner} never landed; its signed request can still land`}, so the account stays locked`)
   }
 
-  /** Reports once a recovery whose block is not final after RECOVERY_FINAL_LATE_MS, whatever keeps it from being: nothing else says that it waits. */
+  /**
+   * Reports once a recovery whose block is not final after RECOVERY_FINAL_LATE_MS, whatever keeps it from being, and once a
+   * home ready that is not bound after as long: nothing else says that it waits.
+   */
   private noteLate(rec: RecoveryRecord, tag: string): void {
+    if (rec.state === 'home_ready') {
+      if (!rec.homeReadyAt) {
+        // Left by a version that did not write it: counted from now.
+        rec.homeReadyAt = new Date().toISOString()
+        this.store.save()
+      }
+      if (rec.reported === 'not-bound' || Date.now() - Date.parse(rec.homeReadyAt) <= RECOVERY_FINAL_LATE_MS) return
+      rec.reported = 'not-bound'
+      this.store.save()
+      logErr('[alert]', `recovery on ${tag} chain ${rec.chainId}: home ready since ${rec.homeReadyAt} and not complete: another Safe of the account does not show the new passkey ${rec.owner} alone, or could not be read, or a move from Ethereum is under way; the account stays locked`)
+      return
+    }
     if (rec.state === 'done' && !rec.doneAt) {
       // Left by a version that did not write it: counted from now, or it would never be late.
       rec.doneAt = new Date().toISOString()
