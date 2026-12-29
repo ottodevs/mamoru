@@ -50,23 +50,33 @@ export type AuthorizationWire = {
   deactivated: string | null
   /** otto/mamoru#617 (spec 019 ST-08): null from an operator that reads no choices, or an older one. */
   strategy: StrategyReportWire | null
-  /** otto/mamoru#553 (spec 021 SP-09): null for an account without one, or from an older operator. */
+  /** otto/mamoru#553 (spec 021 SP-09): null from an older operator, which says nothing of it. */
   stop: StopReportWire | null
 }
 
-/** apps/mamoru-operator/src/stop-book.ts StopReport: the automatic stop of an account, its floor and the share in force. */
-export type StopReportWire = {
-  floorBps: number
-  multiplier: number
-  reentry: 'hand' | 'ema' | { decayDays: number }
-  /** Null: on, and no review has read them yet. */
-  highUsdc: number | null
-  floorUsdc: number | null
-  shareBps: number | null
-  since: string | null
-  restarted?: { at: string; why: string }
-  unread?: { why: string; since: string }
-}
+/** Why an account has no automatic stop, as the operator says it; `unknown`: it could not tell, or in a word this Worker does not know. */
+const STOP_OFF = ['not-set', 'refused', 'vault', 'strategy-unknown', 'strategy-unlisted', 'damaged', 'unknown'] as const
+/**
+ * apps/mamoru-operator/src/stop-book.ts StopReport: the automatic stop of an account, its floor and the share in force; or why
+ * there is none. `unreadable`: there is one, and this Worker cannot read its rule: never shown as no stop.
+ */
+export type StopReportWire =
+  | { off: (typeof STOP_OFF)[number] }
+  | { off: null; unreadable: true }
+  | {
+      off: null
+      floorBps: number
+      multiplier: number
+      reentry: 'hand' | 'ema' | { decayDays: number }
+      /** Null: on, and no review has read them yet. */
+      highUsdc: number | null
+      highSince: string | null
+      floorUsdc: number | null
+      shareBps: number | null
+      since: string | null
+      /** It neither sells nor lets anything be bought; `lost`: until somebody starts its high again. */
+      unread?: { why: string; since: string; lost?: true }
+    }
 
 /** apps/mamoru-operator/src/operator.ts StrategyReport: what the owner chose, what the engine runs, and if it got there. */
 export type StrategyReportWire = {
@@ -323,25 +333,28 @@ function authorization(v: unknown): AuthorizationWire | null {
   }
 }
 
-/** otto/mamoru#553: one whose rule this Worker cannot read is no report, never a guess of one. */
+/** otto/mamoru#553: absent (an older operator) is null; anything else that cannot be read says so, never that there is no stop. */
 function stopReport(v: unknown): StopReportWire | null {
+  if (v === undefined || v === null) return null
   const o = asObj(v)
+  if (typeof o.off === 'string') return { off: STOP_OFF.find((x) => x === o.off) ?? 'unknown' }
   const num = (x: unknown) => (typeof x === 'number' && Number.isFinite(x) ? x : null)
   const [floorBps, multiplier, days] = [num(o.floorBps), num(o.multiplier), num(asObj(o.reentry).decayDays)]
   const reentry = o.reentry === 'hand' || o.reentry === 'ema' ? o.reentry : days === null ? null : { decayDays: days }
-  if (floorBps === null || multiplier === null || reentry === null) return null
-  const [restarted, unread] = [asObj(o.restarted), asObj(o.unread)]
-  const [at, since] = [asIso(restarted.at), asIso(unread.since)]
+  if (floorBps === null || multiplier === null || reentry === null) return { off: null, unreadable: true }
+  const unread = asObj(o.unread)
+  const since = asIso(unread.since)
   return {
+    off: null,
     floorBps,
     multiplier,
     reentry,
     highUsdc: num(o.highUsdc),
+    highSince: asIso(o.highSince),
     floorUsdc: num(o.floorUsdc),
     shareBps: num(o.shareBps),
     since: asIso(o.since),
-    ...(at && typeof restarted.why === 'string' ? { restarted: { at, why: restarted.why } } : {}),
-    ...(since && typeof unread.why === 'string' ? { unread: { why: unread.why, since } } : {}),
+    ...(since && typeof unread.why === 'string' ? { unread: { why: unread.why, since, ...(unread.lost === true ? { lost: true as const } : {}) } } : {}),
   }
 }
 
