@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
-import { shouldPreload } from '../../src/web/lib/signing-code.ts'
+import { inTime, shouldPreload, signingCodeFailed } from '../../src/web/lib/signing-code.ts'
 
 // otto/mamoru#632: when the idle preload of the signing code runs.
 const ok = { accountKey: 'k', needed: true, fetching: 0 }
@@ -14,6 +14,12 @@ test('data saver or 2g: no', () => {
   expect(shouldPreload({ ...ok, effectiveType: '2g' })).toBe(false)
   expect(shouldPreload({ ...ok, effectiveType: 'slow-2g' })).toBe(false)
   expect(shouldPreload({ ...ok, effectiveType: '4g' })).toBe(true)
+})
+
+test('a tap that waits for its code is let go when the request hangs; one that lands, or fails, passes through', async () => {
+  await expect(inTime(new Promise(() => {}), 5)).rejects.toThrow(signingCodeFailed)
+  expect(await inTime(Promise.resolve('code'), 5)).toBe('code')
+  await expect(inTime(Promise.reject(new Error('gone')), 5)).rejects.toThrow('gone')
 })
 
 test('a failed lazyPreload is asked again by the next render, not kept', () => {

@@ -4,7 +4,7 @@
 // otto/mamoru#545, behind the /ops flag settings_menu: SETTINGS takes LOG OUT's place, on every width (Log out is inside).
 import { useIsFetching } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { Suspense, useEffect, type ReactNode } from 'react'
+import { Suspense, useEffect, useRef, type ReactNode } from 'react'
 import { useConfig, useSession, visitorExampleOn } from '../api/queries.ts'
 import { useExampleFrame } from '../lib/example-frame.ts'
 import { lazyPreload, whenIdle } from '../lib/lazy.tsx'
@@ -69,13 +69,17 @@ export function TopNav({ live, dots, onSignIn, inert = false }: { live?: ReactNo
   // out, for an /ops view or on a saver's or 2g connection, and only for an account that has a screen that needs it. A screen that opens before it landed loads it itself (use-signing-code.ts).
   const fetching = useIsFetching()
   const needsCode = session.data?.readOnly !== true && (security || session.data?.recoveryAlertBanner === true)
+  // Asked for once per account and scope: a chunk that is gone (a deploy) is not asked for again with every poll, only by its screen.
+  const preloaded = useRef(new Set<string>())
+  const scope = `${accountKey ?? ''}:${security}`
   useEffect(() => {
-    if (!shouldPreload({ accountKey, needed: needsCode, fetching, ...connectionNow() })) return
+    if (preloaded.current.has(scope) || !shouldPreload({ accountKey, needed: needsCode, fetching, ...connectionNow() })) return
     return whenIdle(() => {
+      preloaded.current.add(scope)
       void preloadSigningCode(security)
       if (security) void SecurityPanelHost.preload().catch(() => undefined)
     })
-  }, [accountKey, needsCode, security, fetching])
+  }, [scope, accountKey, needsCode, security, fetching])
   return (
     <>
       <header className="top-nav">

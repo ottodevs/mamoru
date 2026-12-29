@@ -27,6 +27,14 @@ export const loadAccountSecurityLib = (): Promise<AccountSecurityLib> => asked((
 export const loadGuardianLib = (): Promise<GuardianLib> => asked(() => import('./guardian.ts'), (m) => (guardian = m))
 export const loadSignersLib = (): Promise<SignersLib> => asked(() => import('./signers.ts'), (m) => (signers = m))
 
+/** How long a screen waits for its code before it offers the reload. The code may still land after it. */
+export const SLOW_CODE_MS = 15_000
+/** The same load, for a tap that waits for it busy: past the limit it fails, so the screen is never held by a request that hangs. */
+export function inTime<T>(load: Promise<T>, ms: number = SLOW_CODE_MS): Promise<T> {
+  let t: ReturnType<typeof setTimeout>
+  return Promise.race([load, new Promise<never>((_, no) => (t = setTimeout(() => no(new Error(signingCodeFailed)), ms)))]).finally(() => clearTimeout(t))
+}
+
 /** What has arrived so far, for a first render that already has it. */
 export const loaded = (): { account: AccountSecurityLib | undefined; guardian: GuardianLib | undefined; signers: SignersLib | undefined } => ({ account, guardian, signers })
 

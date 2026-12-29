@@ -17,7 +17,7 @@ import { storedCredential } from '../lib/passkey-sign.ts'
 import type { ReadyRemoval } from '../lib/signers.ts'
 import { passkeyProblemCopy, passkeyProblemOf } from './passkey-problem.tsx'
 import { networkName, openSecurityPanel, recoveryFacts, recoveryOffered } from './account-security.tsx'
-import { loadAccountSecurityLib, loadedSignersLib, loadSignersLib } from '../lib/signing-code.ts'
+import { inTime, loadAccountSecurityLib, loadedSignersLib, loadSignersLib } from '../lib/signing-code.ts'
 import { Modal, Waiting } from './ui.tsx'
 import '../signers.css'
 
@@ -173,7 +173,7 @@ export function SignersList({ accountKey, address, status, act, onChanged, guard
     const v = removalVerdict(status, me, { kind: s.kind === 'recovery-file' ? 'recovery-file' : 'owner', address: s.address }, false)
     setFlow(v.ok ? { kind: 'confirm', typed: '' } : { kind: 'refused', text: v.message, stays: v.code === 'SIGNER_FIRST_PASSKEY' })
   }
-  const ensure = async (): Promise<Lib> => mod ?? (await lib().then((m) => (setMod(m), m)))
+  const ensure = async (): Promise<Lib> => mod ?? (await inTime(lib()).then((m) => (setMod(m), m)))
   // otto/mamoru#632: this tap only prepares (no passkey): when the code is still on its way, it is kept and waits for it, busy.
   const prepare = (s: Signer) =>
     address &&

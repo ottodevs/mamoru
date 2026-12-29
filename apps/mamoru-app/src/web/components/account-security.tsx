@@ -12,7 +12,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { ApiRequestError, useApi, type ApiClient } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
-import { loaded, loadAccountSecurityLib, loadGuardianLib, signingCodeFailed } from '../lib/signing-code.ts'
+import { inTime, loaded, loadAccountSecurityLib, loadGuardianLib, signingCodeFailed } from '../lib/signing-code.ts'
 import { useSigningCode } from '../lib/use-signing-code.ts'
 import type { CreatedPasskey, ReadyAdd, ReadyCancel, ReadyFollow } from '../lib/account-security.ts'
 import type { GuardianToSign, ReadyGuardian, SetupChecked } from '../lib/guardian.ts'
@@ -474,9 +474,10 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
     )
     return () => {
       live = false
-      gate.current++
     }
   }, [])
+  // Closed, or another account: before the paint, so nothing that lands in between acts for the one that left.
+  useLayoutEffect(() => () => void gate.current++, [])
   const waitingId = sec.recoveryWaiting ? `${sec.recoveryWaiting.module ?? ''} ${sec.recoveryWaiting.executeAfter}` : ''
   const [cancelOf, setCancelOf] = useState('')
   // Beside a guardian nobody knows nothing is set up: it goes first. Nor while a recovery waits.
@@ -740,7 +741,7 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
       'safe',
       securityCopy.checkingSafe,
       async (live) => {
-        const g = await loadGuardianLib()
+        const g = await inTime(loadGuardianLib())
         setGlib(g)
         // Left (closed, another step, another account) while the code came: nothing is asked of the API.
         if (!live()) return { kind: 'idle' }
@@ -803,7 +804,7 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
         'team',
         securityCopy.preparing,
         async (live) => {
-          const g = await loadGuardianLib()
+          const g = await inTime(loadGuardianLib())
           setGlib(g)
           if (!live()) return { kind: 'idle' }
           return { kind: 'guardian-ready', ready: g.alongWith(await g.prepareTeamGuardian(accountKey, address, team), facts.on) }
@@ -933,7 +934,10 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
               approveBody: securityCopy.fileApprove,
               onBack: () => setFileSetup(false),
               prepare: async (file, password) => {
-                const g = await loadGuardianLib()
+                const id = gate.current
+                const g = await inTime(loadGuardianLib())
+                // The panel was closed, or it is another account's by now: nothing is prepared.
+                if (gate.current !== id) throw new Error(securityCopy.changed)
                 const ready = await rereads(async () => g.alongWith(await g.prepareGuardianSetup(accountKey, safe, file, password), now.current.on))
                 return {
                   expiresAt: ready.prepared.expiresAt,

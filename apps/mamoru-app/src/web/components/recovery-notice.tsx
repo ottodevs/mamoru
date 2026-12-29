@@ -12,7 +12,7 @@ import type { ReadyCancel } from '../lib/account-security.ts'
 import { errorText } from '../lib/owner-flow.ts'
 import { listOf } from '../lib/recovery-flow.ts'
 import { storedCredential } from '../lib/passkey-sign.ts'
-import { loaded, loadAccountSecurityLib } from '../lib/signing-code.ts'
+import { inTime, loaded, loadAccountSecurityLib } from '../lib/signing-code.ts'
 import { SignBanner } from './sign-banner.tsx'
 
 type Lib = typeof import('../lib/account-security.ts')
@@ -105,7 +105,7 @@ export function RecoveryNotice({ requests, off, accountKey, cancelOn, onCancelle
       live = false
     }
   }, [can])
-  useEffect(() => () => void gate.current++, [])
+  useLayoutEffect(() => () => void gate.current++, [])
   // Another request (or account) than the one a step was started for: what it was doing is no longer wanted, nor shown if that
   // request comes back. Before the paint, so code that lands in between starts nothing.
   const targetId = target ? recoveryIdOf(target) : ''
@@ -132,7 +132,7 @@ export function RecoveryNotice({ requests, off, accountKey, cancelOn, onCancelle
   const prepare = (request: RecoveryRequestView) =>
     cancelOn &&
     void run(request, recoveryNoticeCopy.preparing, async (live) => {
-      const m = mod ?? (await lib())
+      const m = mod ?? (await inTime(lib()))
       setMod(m)
       // The request went, or the account changed, while the code came: no prepare goes out.
       if (!live()) return { kind: 'idle' }

@@ -278,9 +278,11 @@ export function vsIdleQuery(api: Pick<ApiClient, 'vsIdle'>, accountKey: string |
 export const VS_IDLE_MAX_OLD_MS = 30 * 60_000
 /** Past two polls with no newer answer (a phone offline: its polls pause, they do not fail) the page says how old it is. */
 export const VS_IDLE_SAY_AGE_MS = 10 * 60_000
-type VsIdleRead<T> = { data: T | undefined; isError?: boolean; isPending?: boolean; dataUpdatedAt?: number; fetchStatus?: string }
+type VsIdleRead<T> = { data: T | undefined; isError?: boolean; isPending?: boolean; dataUpdatedAt?: number; fetchStatus?: string; failureCount?: number }
 /** The age of the answer in hand; null for one that stands in for a read on its way (the benchmarks flag changed), which has none. */
 const vsIdleAge = <T,>(q: VsIdleRead<T>, now: number) => (q.data !== undefined && q.dataUpdatedAt ? now - q.dataUpdatedAt : null)
+/** A read under way that has not failed yet: its answer is a moment off. */
+const vsIdleOnItsWay = <T,>(q: VsIdleRead<T>) => q.fetchStatus === 'fetching' && !q.failureCount
 /**
  * otto/mamoru#633: what the page shows of a vs-idle query. A read that fails after one that worked (a poll or a return to the
  * tab while the phone's network is still waking, a Worker error) leaves the query in `error` with the last good answer still in
@@ -294,12 +296,12 @@ export function vsIdleShown<T>(q: VsIdleRead<T>, now: number = Date.now()): T | 
 
 /**
  * When the answer on screen was read, as an ISO time, for the page to name its age: while the latest read failed, or once it is
- * VS_IDLE_SAY_AGE_MS old and no read is under way (back on the tab, the new answer is a moment off).
+ * VS_IDLE_SAY_AGE_MS old, but for the first try of a read under way (back on the tab, the new answer is a moment off).
  */
 export function vsIdleOldSince<T>(q: VsIdleRead<T>, now: number = Date.now()): string | null {
   const age = vsIdleAge(q, now)
   if (age === null || !q.dataUpdatedAt || vsIdleShown(q, now) === null) return null
-  return q.isError || (age >= VS_IDLE_SAY_AGE_MS && q.fetchStatus !== 'fetching') ? new Date(q.dataUpdatedAt).toISOString() : null
+  return q.isError || (age >= VS_IDLE_SAY_AGE_MS && !vsIdleOnItsWay(q)) ? new Date(q.dataUpdatedAt).toISOString() : null
 }
 
 /** No figure to show and one on its way: the first read, or the one after an absence longer than the limit. Skeletons, not n/a. */
@@ -313,8 +315,11 @@ export function vsIdleNextChange<T>(q: VsIdleRead<T>, now: number = Date.now()):
   return Math.min(60_000 - (age % 60_000), VS_IDLE_MAX_OLD_MS - age)
 }
 
-/** The three above, kept true as time passes with no read ending. */
-export function useVsIdleShown<T>(q: VsIdleRead<T>): { view: T | null; oldSince: string | null; coming: boolean } {
+/**
+ * The three above, kept true as time passes with no read ending. `rows`: for the lists that have no skeleton of their own (Working),
+ * the old answer stays until the one on its way lands, so they do not empty and fill again.
+ */
+export function useVsIdleShown<T>(q: VsIdleRead<T>): { view: T | null; oldSince: string | null; coming: boolean; rows: T | null } {
   const [, tick] = useReducer((n: number) => n + 1, 0)
   const now = Date.now()
   const next = vsIdleNextChange(q, now)
@@ -323,7 +328,8 @@ export function useVsIdleShown<T>(q: VsIdleRead<T>): { view: T | null; oldSince:
     const t = setTimeout(tick, next)
     return () => clearTimeout(t)
   })
-  return { view: vsIdleShown(q, now), oldSince: vsIdleOldSince(q, now), coming: vsIdleComing(q, now) }
+  const [view, coming] = [vsIdleShown(q, now), vsIdleComing(q, now)]
+  return { view, oldSince: vsIdleOldSince(q, now), coming, rows: coming ? (q.data ?? null) : view }
 }
 
 export function useVsIdle(accountKey: string | undefined, benchmarks = false) {

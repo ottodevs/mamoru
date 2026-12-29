@@ -103,6 +103,21 @@ test('offline: no poll fails, and the figure still says its age, then goes, by t
   await expect(page.getByTestId('vs-idle-toggle')).toBeVisible()
 })
 
+test('back on the page after 40 minutes: skeletons while the new read comes, never n/a, then the figure', async ({ page }) => {
+  await page.clock.install()
+  await page.goto('/?bench&vsidledelay=3000')
+  await page.clock.runFor(4_000)
+  await expect(page.getByTestId('vs-idle-toggle')).toBeVisible({ timeout: 10_000 })
+  // The page slept: one poll fires on waking, and its read takes 3 s.
+  await page.clock.fastForward(40 * 60_000)
+  await expect(page.getByTestId('fig-skeleton').first()).toBeVisible()
+  await expect(page.getByTestId('vs-idle')).not.toContainText('n/a')
+  await expect(page.getByTestId('vs-idle-old')).toHaveCount(0)
+  await page.clock.runFor(4_000)
+  await expect(page.getByTestId('vs-idle-toggle')).toBeVisible()
+  await expect(page.getByTestId('fig-skeleton')).toHaveCount(0)
+})
+
 test('failing for good: past 30 minutes the pill is n/a, and no note', async ({ page }) => {
   await page.clock.install()
   await page.goto('/?bench&vsidlefailafter=1')

@@ -192,6 +192,8 @@ describe('how long the last good answer stands (#633)', () => {
     expect(vsIdleComing(back, at + VS_IDLE_SAY_AGE_MS)).toBe(false)
     expect(vsIdleShown(back, at + 4 * VS_IDLE_MAX_OLD_MS)).toBeNull()
     expect(vsIdleComing(back, at + 4 * VS_IDLE_MAX_OLD_MS)).toBe(true)
+    // Its first try failed (a bad network): the age is said while it tries again.
+    expect(vsIdleOldSince({ ...back, failureCount: 1 }, at + VS_IDLE_SAY_AGE_MS)).toBe(new Date(at).toISOString())
     // That read failed: n/a, and it stays so through its retries.
     expect(vsIdleComing({ ...back, isError: true }, at + 4 * VS_IDLE_MAX_OLD_MS)).toBe(false)
   })
