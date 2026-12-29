@@ -610,13 +610,14 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets: inje
   // The step just done, until its own work ends (its signer on another network still to approve, a passkey to finish).
   const leaving = useRef(false)
   const openWork = run !== null && run.flow.kind !== 'idle' && run.flow.kind !== 'done'
+  const fixed = sec.reason === 'held-by-others' || !!sec.recoveryWaiting
   useEffect(() => {
     if (seenDone.current !== doneKey) {
       const i = SECURITY_STEPS.indexOf(at)
       leaving.current = seenDone.current[i] === '0' && doneKey[i] === '1'
       seenDone.current = doneKey
     }
-    if (!leaving.current || openWork) return
+    if (!leaving.current || openWork || fixed) return
     // The button that had the focus is gone: the reader's place stays on the step's title.
     const title = () => root.current?.querySelector<HTMLElement>('[data-step-title]')
     if (document.activeElement === document.body) title()?.focus({ preventScroll: true })
@@ -632,10 +633,9 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets: inje
       if (follows) requestAnimationFrame(() => title()?.focus({ preventScroll: true }))
     }, 1100)
     return () => clearTimeout(t)
-  }, [doneKey, openWork, at])
+  }, [doneKey, openWork, at, fixed])
 
   // Held by others, or a recovery started while it was open: the steps are no buttons any more, and one may have had the focus.
-  const fixed = sec.reason === 'held-by-others' || !!sec.recoveryWaiting
   useEffect(() => {
     if (fixed && document.activeElement === document.body) root.current?.querySelector<HTMLElement>('[data-title]')?.focus({ preventScroll: true })
   }, [fixed])

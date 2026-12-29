@@ -1,6 +1,6 @@
 import type { ApyView, FundingView, PoolsResponse, WorkedView, Hex0x, MoneyInFlight, OpView, OverCap, PriceDivergenceWarning, StrategyChoiceView, TransferPlan, WithdrawAsset, WithdrawTier } from '@mamoru/domain'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { Fragment, Suspense, useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { Fragment, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { ApiRequestError, useApi } from '../api/client.ts'
 import { depositArrived, engineStepMoved, FUNDING_IDLE_MS, fundingInterval, queryKeys, useApy, useEthereumSibling, useFreshFunding, useFunding, useOps, useOtherChains, useStrategy, useBridgeOut, usePools, useSession, usePrefetchStats, useStats, useVsIdle, useWithdrawAssets, useYieldLedger } from '../api/queries.ts'
 import { AssetPicker } from '../components/asset-picker.tsx'
@@ -2265,9 +2265,12 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // The renewal's own dialog opens by itself: not over a recovery the owner has to cancel, nor before that is known. Once open
   // it stays, or a passkey answer on its way would be lost.
   const signWaits = notice === 'recovery' || (notice === 'security' && ownersFirst(security.sec))
-  const ownersPending = security.pending || recoveries.isLoading
+  const ownersPending = !sessionData || security.pending || recoveries.isLoading
   const renewOpen = renewAsked && dialog === null && !example && (renewShown.current || !(signWaits || ownersPending))
-  renewShown.current = renewOpen
+  // After the commit: a render React throws away has shown nothing.
+  useLayoutEffect(() => {
+    renewShown.current = renewOpen
+  }, [renewOpen])
   const signPos = { i: 1, n: cases.length }
   const signBanner = !f || !signs ? null : signFirst === 'approval' ? (
     <ApprovalRow key={approvalRowKey(f.approval!)} approval={f.approval!} onOpen={openApproval} pos={signPos} />
