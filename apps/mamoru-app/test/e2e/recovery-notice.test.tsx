@@ -28,7 +28,7 @@ function providers(el: ReactElement, qc = new QueryClient({ defaultOptions: { qu
   )
 }
 
-const band = (requests: RecoveryRequestView[], cancelOn: typeof FIXTURE_ADDRESS | null = FIXTURE_ADDRESS, mine = false) => providers(<RecoveryNotice mine={mine} requests={requests} accountKey={FIXTURE_ACCOUNT_KEY} cancelOn={cancelOn} onCancelled={() => {}} onSecurity={() => {}} />)
+const band = (requests: RecoveryRequestView[], cancelOn: typeof FIXTURE_ADDRESS | null = FIXTURE_ADDRESS, off: RecoveryRequestView[] = []) => providers(<RecoveryNotice off={off} requests={requests} accountKey={FIXTURE_ACCOUNT_KEY} cancelOn={cancelOn} onCancelled={() => {}} onSecurity={() => {}} />)
 
 describe('the recovery band', () => {
   test('says what happens and when, and offers the cancel on the Base Safe', () => {
@@ -49,7 +49,7 @@ describe('the recovery band', () => {
   test('several networks are one band: the first date, and a line for each', () => {
     const { html, text } = band([{ ...monad, executeAfter: '2099-12-14T10:00:00.000Z' }, base])
     expect(html.match(/class="sign-band"/g)?.length).toBe(1)
-    expect(text).toContain(recoveryNoticeCopy.sub(base.executeAfter))
+    expect(text).toContain(recoveryNoticeCopy.sub(base.executeAfter, 'Base'))
     expect(text).toContain(recoveryNoticeCopy.on('Monad', '2099-12-14T10:00:00.000Z'))
     expect(html.match(/data-testid="recovery-cancel"/g)?.length).toBe(1)
     // The one date is the first of the two; the button says which network it is for.
@@ -60,16 +60,26 @@ describe('the recovery band', () => {
     expect(text).toContain('At any moment a new passkey takes over')
     expect(text).not.toContain('January')
   })
-  test('the one this device started is not an alarm, and can still be cancelled', () => {
-    const { html, text } = band([base, monad], FIXTURE_ADDRESS, true)
-    expect(text).toContain(recoveryNoticeCopy.mine)
-    expect(text).not.toContain(recoveryNoticeCopy.title)
-    expect(text).toContain(recoveryNoticeCopy.mineCancel('Base'))
+  test('another network first: the date is still the one of the network the button cancels', () => {
+    const sooner = { ...monad, executeAfter: '2099-12-01T10:00:00.000Z' }
+    const { text } = band([sooner, base])
+    expect(text).toContain(recoveryNoticeCopy.sub(base.executeAfter, 'Base'))
+    expect(text).toContain(recoveryNoticeCopy.on('Monad', sooner.executeAfter))
+  })
+  test('one cancelled and another waiting: both lines, and no cancel for the one that has none', () => {
+    const { html, text } = band([base, monad], FIXTURE_ADDRESS, [base])
+    expect(text).toContain(recoveryNoticeCopy.offOn('Base'))
+    expect(text).toContain(recoveryNoticeCopy.subOnly('Monad', monad.executeAfter))
+    expect(html).not.toContain('data-testid="recovery-cancel"')
+  })
+  test('a new request on the Safe that was cancelled is a new alarm', () => {
+    const { html } = band([{ ...base, executeAfter: '2100-01-02T10:00:00.000Z' }], FIXTURE_ADDRESS, [base])
     expect(html).toContain('data-testid="recovery-cancel"')
   })
-  test('nothing waits any more: it says so, and what to do next', () => {
-    const { text } = band([])
-    expect(text).toContain(recoveryNoticeCopy.cancelled)
+  test('nothing waits any more: it says what was cancelled from here, never that the account is as it was', () => {
+    const { text } = band([], FIXTURE_ADDRESS, [base])
+    expect(text).toContain('Cancelled on Base.')
+    expect(text).not.toContain('stays as it was')
     expect(text).toContain(recoveryNoticeCopy.after)
   })
 })

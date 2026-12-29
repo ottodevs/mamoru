@@ -68,11 +68,11 @@ const Alarm = ({ children }: { children: ReactNode }) => (
 type Leave = { safes: LeftOutSafe[]; answer: (go: boolean) => void }
 
 /** Nothing more to ask about: the answer does not change. */
-const OVER: readonly RecoveryProgress['state'][] = ['bound', 'dropped']
+const OVER: readonly RecoveryProgress['state'][] = ['bound', 'dropped', 'taken']
 
-export function RecoverAccount({ client, offered, onClose, onSignIn }: { client: RecoveryClient; /** A recovery can be started here; without it only the one this device started is shown. */ offered: boolean; onClose: () => void; onSignIn: () => void }) {
+export function RecoverAccount({ client, offered, onClose, onSignIn, onSaved }: { client: RecoveryClient; /** A recovery can be started here; without it only the one this device started is shown. */ offered: boolean; onClose: () => void; onSignIn: () => void; /** A recovery was saved on this device, also after the sheet closed. */ onSaved: () => void }) {
   const [saved] = useState(savedAttempt)
-  const [at, setAt] = useState<Screen>(saved ? 'wait' : 'account')
+  const [at, setAt] = useState<Screen>(saved || !offered ? 'wait' : 'account')
   const [back, setBack] = useState(false)
   const [address, setAddress] = useState('')
   const [kit, setKit] = useState<string | null>(null)
@@ -86,7 +86,7 @@ export function RecoverAccount({ client, offered, onClose, onSignIn }: { client:
   const [leave, setLeave] = useState<Leave | null>(null)
   const [attempt, setAttempt] = useState<string | null>(saved?.attempt ?? null)
   const [progress, setProgress] = useState<RecoveryProgress | null>(null)
-  const [unread, setUnread] = useState<'unread' | 'gone' | null>(null)
+  const [unread, setUnread] = useState<'unread' | 'gone' | null>(saved || offered ? null : 'gone')
   /** One Safe left behind, recovered alone: the file again, no passkey. */
   const [one, setOne] = useState<RecoveryTarget | null>(null)
   const [now, setNow] = useState(() => Date.now())
@@ -131,7 +131,7 @@ export function RecoverAccount({ client, offered, onClose, onSignIn }: { client:
     if (at !== 'wait' || !account || !attempt) return
     let on = true
     let asking = false
-    let over = false
+    let over = !!progress && OVER.includes(progress.state)
     const ask = async () => {
       // One question at a time, so an old answer never lands on a newer one.
       if (asking || over) return
@@ -205,6 +205,7 @@ export function RecoverAccount({ client, offered, onClose, onSignIn }: { client:
 
   const started = (a: Address, s: { attempt: string; progress: RecoveryProgress }) => {
     saveAttempt({ account: a, attempt: s.attempt })
+    onSaved()
     if (!live.current) return
     setAttempt(s.attempt)
     setProgress(s.progress)
@@ -240,7 +241,9 @@ export function RecoverAccount({ client, offered, onClose, onSignIn }: { client:
       if (live.current) setBusy(null)
     }
   }
+  // Not offered any more, or never: what is there can be looked at, nothing starts.
   const startOne = async (target: RecoveryTarget) => {
+    if (!offered) return onClose()
     if (!account || !file || busy) return
     setBusy('starting')
     setProblem(null)
@@ -254,6 +257,7 @@ export function RecoverAccount({ client, offered, onClose, onSignIn }: { client:
     }
   }
   const create = async () => {
+    if (!offered) return onClose()
     if (!account || busy) return
     setBusy('creating')
     setProblem(null)
@@ -284,6 +288,7 @@ export function RecoverAccount({ client, offered, onClose, onSignIn }: { client:
       setLeave(q)
     })
   const start = async () => {
+    if (!offered) return onClose()
     if (!account || !file || !made || busy) return
     setBusy('starting')
     setProblem(null)
@@ -312,6 +317,13 @@ export function RecoverAccount({ client, offered, onClose, onSignIn }: { client:
   const forget = () => {
     if (account && attempt) forgetAttempt({ account, attempt })
     onClose()
+  }
+  const leaveStep = () => {
+    if (at === 'passkey') return go('file')
+    // The file and its password stay on their own step only.
+    dropFile()
+    setOne(null)
+    go(one ? 'wait' : 'account')
   }
   // Closed in the middle of the question: the answer is no, and nothing is sent.
   useEffect(() => () => question.current?.answer(false), [])
@@ -530,7 +542,7 @@ export function RecoverAccount({ client, offered, onClose, onSignIn }: { client:
         <footer className="ink-foot">
           <span>{at === 'account' || !account ? copy.noSignIn : copy.account(shortAddress(account))}</span>
           {canBack ? (
-            <button type="button" className="ink-lk" onClick={() => (one ? (setOne(null), dropFile(), go('wait')) : go(at === 'passkey' ? 'file' : 'account'))} data-testid="recover-back">
+            <button type="button" className="ink-lk" onClick={leaveStep} data-testid="recover-back">
               {copy.back}
             </button>
           ) : at === 'wait' ? (

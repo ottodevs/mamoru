@@ -139,7 +139,6 @@ export const recoveryCopy = {
 export type RecoveryProblem = { at: 'account' | 'file' | 'password' | 'passkey'; text: string }
 
 const codeOf = (e: unknown): string => (typeof e === 'object' && e !== null && 'code' in e && typeof e.code === 'string' ? e.code : '')
-const sentence = (s: string) => (/[.!?]$/.test(s) ? s : `${s}.`)
 
 /** `made`: a new passkey is on this device already, so the text says it is kept. */
 export function recoveryProblem(e: unknown, made: boolean): RecoveryProblem {
@@ -154,9 +153,14 @@ export function recoveryProblem(e: unknown, made: boolean): RecoveryProblem {
   if (code === 'RECOVERY_UNAVAILABLE' || code === 'OPERATOR_UNAVAILABLE') return { at: 'passkey', text: 'Mamoru did not answer, so nothing was sent. Try again.' }
   if (code === 'RECOVERY_EXPIRED' || code === 'RECOVERY_CHALLENGE_EXPIRED') return { at: 'passkey', text: 'The request took too long, so nothing was sent. Try again.' }
   if (code === 'RECOVERY_UNKNOWN') return { at: 'passkey', text: 'The answer was lost, so the request may have arrived. Try again: it is not sent twice.' }
-  // Only a sentence written for the person is shown: another error may carry what it was given.
-  const ours = e instanceof Error && e.message && (code.startsWith('RECOVERY_') || code.startsWith('PASSKEY_') || code === 'BUILD_MISMATCH' || e.name === 'PasskeyError')
-  return { at: 'passkey', text: ours ? sentence(e.message) : 'The recovery could not be started. Try again.' }
+  if (code === 'PASSKEY_UNSUPPORTED') return { at: 'passkey', text: 'This browser cannot make the passkey. Open this page in another browser.' }
+  if (code === 'PASSKEY_FAILED') return { at: 'passkey', text: made ? 'The new passkey could not sign, so nothing was started. Try again.' : 'The new passkey could not be made. Try again.' }
+  if (code === 'BUILD_MISMATCH') return { at: 'passkey', text: 'Mamoru prepared something other than this recovery, so nothing was signed. Reload the page and try again.' }
+  if (code === 'RECOVERY_TARGET_REFUSED') return { at: 'passkey', text: 'One network could not take the request, so nothing was sent. Try again later.' }
+  if (code === 'RECOVERY_STALE') return { at: 'passkey', text: 'The account changed meanwhile, so nothing was sent. Try again.' }
+  if (code === 'RECOVERY_PENDING') return { at: 'passkey', text: 'A recovery of this account already waits, with another passkey.' }
+  // Never the message of an error: it may carry what it was given, the password included.
+  return { at: 'passkey', text: 'The recovery could not be started. Try again.' }
 }
 
 /** An account address as typed; null when it is not a full one. A checksum that does not match is a typing error. */

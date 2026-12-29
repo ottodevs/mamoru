@@ -38,9 +38,13 @@ describe('what went wrong', () => {
     expect(recoveryProblem(coded('PASSKEY_CANCELLED'), true).text).not.toContain('No passkey was made')
     expect(recoveryProblem(coded('PASSKEY_CANCELLED'), false).text).toContain('No passkey was made')
   })
-  test('only a sentence written for the person is shown; any other error may carry what it was given', () => {
-    expect(recoveryProblem(coded('BUILD_MISMATCH', 'The page is out of date'), false)).toEqual({ at: 'passkey', text: 'The page is out of date.' })
-    for (const e of [new Error('bad password hunter2'), coded('EIO', 'hunter2'), 'hunter2', null]) expect(recoveryProblem(e, false).text).toBe('The recovery could not be started. Try again.')
+  test('the message of an error is never shown: it may carry what it was given', () => {
+    for (const code of ['BUILD_MISMATCH', 'PASSKEY_FAILED', 'PASSKEY_UNSUPPORTED', 'RECOVERY_STALE', 'RECOVERY_PENDING', 'RECOVERY_TARGET_REFUSED']) {
+      const { text } = recoveryProblem(coded(code, 'hunter2'), false)
+      expect(text).not.toContain('hunter2')
+      expect(text).not.toBe('The recovery could not be started. Try again.')
+    }
+    for (const e of [new Error('bad password hunter2'), coded('EIO', 'hunter2'), coded('RECOVERY_DECRYPT_FAILED', 'hunter2'), coded('PASSKEY_ODD', 'hunter2'), 'hunter2', null]) expect(recoveryProblem(e, false).text).toBe('The recovery could not be started. Try again.')
   })
   test('a lost answer never says that nothing was sent', () => {
     expect(recoveryProblem(coded('RECOVERY_UNKNOWN'), true).text).not.toMatch(/nothing|not sent\b(?! twice)/i)

@@ -149,6 +149,8 @@ export function SignIn({ onDone, onCreate, onClose }: { onDone: () => void; onCr
   const [opening, setOpening] = useState(false)
   const openRecovery = () => {
     if (opening) return
+    // Another tab may have finished it: with nothing to look at and nothing offered, the link goes.
+    if (!offered && !savedAttempt()) return setRecovering(false)
     setOpening(true)
     setProblem(null)
     // Both chunks before the sheet: it never opens empty.
@@ -166,7 +168,7 @@ export function SignIn({ onDone, onCreate, onClose }: { onDone: () => void; onCr
       <SignInCard busy={busy || opening} waiting={busy} problem={problem} remembered={known.length > 0} onSignIn={() => void run([])} onRemembered={() => void run(known)} onCreate={onCreate} betaHint={envHint === 'prod'} kitCopy={kitCopy} onClose={onClose} onRecover={offered || recovering ? openRecovery : undefined} recovering={recovering} />
       {recover ? (
         <Suspense fallback={null}>
-          <RecoverAccount client={recover} offered={offered} onClose={closeRecovery} onSignIn={() => (closeRecovery(), void run([]))} />
+          <RecoverAccount client={recover} offered={offered} onSaved={() => setRecovering(true)} onClose={closeRecovery} onSignIn={() => (closeRecovery(), void run([]))} />
         </Suspense>
       ) : null}
     </>

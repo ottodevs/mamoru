@@ -118,6 +118,23 @@ test('a recovery that ended in other hands can be forgotten on this device', asy
   await expect(page.getByRole('button', { name: 'Recover your account' })).toBeVisible()
 })
 
+test('not offered: only the recovery this device started, and with none there is nothing to open', async ({ page }) => {
+  await page.goto('/?fresh&signin=true')
+  await expect(page.getByTestId('signin')).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Recover your account' })).toHaveCount(0)
+  await page.evaluate((account) => localStorage.setItem('mamoru.recovery', JSON.stringify({ account, attempt: 'fixture' })), ACCOUNT)
+  await page.reload()
+  await page.getByRole('button', { name: 'See your recovery' }).click()
+  await expect(sheet(page)).toHaveAttribute('data-screen', 'wait')
+  await page.keyboard.press('Escape')
+  await expect(sheet(page)).toHaveCount(0)
+  // Another tab finished it: the tap opens nothing, and the link goes.
+  await page.evaluate(() => localStorage.clear())
+  await page.getByRole('button', { name: 'See your recovery' }).click()
+  await expect(page.getByRole('button', { name: 'See your recovery' })).toHaveCount(0)
+  await expect(sheet(page)).toHaveCount(0)
+})
+
 test('a network that stays behind is asked about; no sends nothing', async ({ page }) => {
   await open(page)
   await toPasskey(page, 'behind')
@@ -157,6 +174,8 @@ test('closed while it starts, or while it asks: the sheet closes, and what was s
   await page.keyboard.press('Escape')
   await expect(sheet(page)).toHaveCount(0)
   await expect.poll(() => page.evaluate(() => localStorage.getItem('mamoru.recovery'))).toContain('fixture')
+  // The card behind the closed sheet knows.
+  await expect(page.getByRole('button', { name: 'See your recovery' })).toBeVisible()
   await page.evaluate(() => localStorage.clear())
   await open(page)
   await toPasskey(page, 'behind')

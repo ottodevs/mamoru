@@ -1,4 +1,4 @@
-import type { ApyView, FundingView, PoolsResponse, WorkedView, Hex0x, MoneyInFlight, OpView, OverCap, PriceDivergenceWarning, StrategyChoiceView, TransferPlan, WithdrawAsset, WithdrawTier } from '@mamoru/domain'
+import type { ApyView, FundingView, PoolsResponse, WorkedView, Hex0x, MoneyInFlight, OpView, OverCap, PriceDivergenceWarning, RecoveryRequestView, StrategyChoiceView, TransferPlan, WithdrawAsset, WithdrawTier } from '@mamoru/domain'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Fragment, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { ApiRequestError, useApi } from '../api/client.ts'
@@ -8,7 +8,7 @@ import { PriceDivergenceNotice } from '../components/price-divergence-notice.tsx
 import { WithdrawReview } from '../components/withdraw-review.tsx'
 import { WithdrawProgress } from '../components/withdraw-progress.tsx'
 import { openSecurityPanel, recoveryOffered, SecurityNotice, useAccountSecurity } from '../components/account-security.tsx'
-import { RecoveryNotice, useRecoveryRequests } from '../components/recovery-notice.tsx'
+import { RecoveryNotice, stillWaiting, useRecoveryRequests } from '../components/recovery-notice.tsx'
 import { maxOptions, pickTier, savingsMax, savingsShortMessage, tierCopy, withdrawInFlight, withdrawRequest, withdrawTiersFor } from '../lib/withdraw-tiers.ts'
 import { TokenMark } from '../components/token-mark.tsx'
 import { PositionSheet, venueLine, type PositionInfo } from '../components/position-sheet.tsx'
@@ -27,7 +27,6 @@ import { useDestination } from '../lib/ens.ts'
 import { decimalsOf, formatUnits, shortHex } from '../lib/format.ts'
 import { belowMinimumOf, cbbtcPrice, ceilCents, DUST_USDC, humanMessage, MIN_ENTRY_USDC, moneyTotal, overCapOf, wholeMoney, split, usd, usdExactInput, usdInput, usdPlain, type Holding, type Split } from '../lib/money.ts'
 import { homeNotice, ownersFirst } from '../lib/notices.ts'
-import { savedAttempt } from '../lib/recovery-flow.ts'
 import { activationLive, everStarted, needsRetry, TERMINAL } from '../lib/ops.ts'
 import { BUCKET_LABEL, HISTORY_BUCKETS, historyRows, type HistoryBucket, type HistoryRow } from '../lib/history.ts'
 import { detailHead, EntryDetail, Sheet } from '../components/activity-detail.tsx'
@@ -1975,8 +1974,9 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const security = useAccountSecurity(sessionData?.accountSecurity === true ? sessionData.accountKey : undefined, sessionData?.passkeyBackup, sessionData?.address)
   // otto/mamoru#512, behind the /ops flag recovery_alert_banner: recovery requests pending on the owner's Safes (every chain).
   const recoveries = useRecoveryRequests(sessionData?.recoveryAlertBanner === true ? sessionData.accountKey : undefined)
-  // The band stays after the owner's own cancel, to say what to do next, until they open Security.
-  const [recoveryOff, setRecoveryOff] = useState<string | null>(null)
+  // What the owner cancelled from this page, by account, so a band that goes and comes back says only that. It stays to say what
+  // to do next until they open Security (`told`).
+  const [recoveryOff, setRecoveryOff] = useState<Record<string, { off: RecoveryRequestView[]; told: boolean }>>({})
   // otto/mamoru#617, behind the /ops flags strategies and account_security (the choice needs the account's security read):
   // what the owner chose, read only while both cover the account. The strategy is the Base account's.
   const strategiesOn = sessionData?.strategies === true && sessionData.accountSecurity === true && sessionData.accountKey === accountKey
@@ -2253,28 +2253,30 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const signFirst = cases[0] ?? null
   // otto/mamoru#512: only while the flag covers the account: a read cached before it went off shows nothing.
   const recoveryAsks = sessionData?.accountKey && sessionData.recoveryAlertBanner === true ? (recoveries.data?.requests ?? []) : []
+  const cancelled = (sessionData?.accountKey && recoveryOff[sessionData.accountKey]) || { off: [], told: true }
   // otto/mamoru#617 (spec 019 ST-10, ST-14, ST-17), #616: one notice at a time (lib/notices.ts). The strategy waits behind any
   // signature and until the account's security is settled. Whoever only looks at the account sees its strategy, with nothing to press.
   const choosable = !!strategyView && !past && canChoose(f)
   const notice = homeNotice({
     sec: security.sec,
-    recovery: recoveryAsks.length > 0 || (recoveryOff !== null && recoveryOff === sessionData?.accountKey && sessionData.recoveryAlertBanner === true),
+    recovery: stillWaiting(recoveryAsks, cancelled.off).length > 0 || (!cancelled.told && sessionData?.recoveryAlertBanner === true),
     signature: cases.length > 0,
     strategies: choosable && !empty && !strategyView.choice && !strategyView.keptPools && !sessionData?.readOnly,
     recoveryOffered: recoveryOffered(sessionData),
   })
   // otto/mamoru#512, #497: one band for every request, whatever its network.
+  const accountOfNote = sessionData?.accountKey ?? ''
   const recoveryNote =
     notice === 'recovery' ? (
       <RecoveryNotice
         key={sessionData!.accountKey!}
         requests={recoveryAsks}
         accountKey={sessionData!.accountKey!}
-        mine={!sessionData!.readOnly && !!sessionData!.address && savedAttempt()?.account.toLowerCase() === sessionData!.address.toLowerCase()}
+        off={cancelled.off}
         cancelOn={sessionData!.readOnly ? null : ((sessionData!.address as Hex0x | undefined) ?? null)}
-        onCancelled={() => setRecoveryOff(sessionData!.accountKey!)}
+        onCancelled={(r) => setRecoveryOff((all) => ({ ...all, [accountOfNote]: { off: [...(all[accountOfNote]?.off ?? []), r], told: false } }))}
         onSecurity={() => {
-          setRecoveryOff(null)
+          setRecoveryOff((all) => ({ ...all, [accountOfNote]: { off: all[accountOfNote]?.off ?? [], told: true } }))
           openSecurityPanel()
         }}
       />
