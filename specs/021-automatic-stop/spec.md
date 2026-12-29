@@ -106,7 +106,8 @@ It uses the sessions already signed: it only asks for less of what the policy al
   - Any other reason not to read that lasts 30 minutes is told once.
 - **SP-08** The way back in is one parameter, `reentry`: `hand` (the high stays until `rearmAt` makes it again), `ema` (it is
   made again when every pool the stop cuts is back over its 7-day average, after one was under it), or `{ decayDays: N }` (it
-  comes down to the current value over N days). `rearmAt` works with the three, once.
+  comes down to the current value over N days, and the floor with it: a fall that lasts can take more than the floor says from
+  where the account was). `rearmAt` works with the three, once.
   - With the three, a share over 0 goes up and down with the value, by itself. Under `hand` a share of 0 is the end: an
     account that went out whole does not go back in until somebody starts its high again, however much its vault earns.
 - **SP-09** `GET /metrics`, in the row that reports the strategy, `stop`: `{ off: <reason> }` without one (`not-set`,
@@ -131,8 +132,19 @@ It uses the sessions already signed: it only asks for less of what the policy al
 
 ## The default way back in
 
-Measured in `specs/004-loss-control/results/stop-reentry-2026-12-29.md`. The runs on r1 chose `hand`. r2 sells in another way
-(SP-05), so they are being run again; until that table is there, no default is recommended.
+Measured in `specs/004-loss-control/results/stop-reentry-2026-12-29.md`. The setting has no default: whoever turns the stop on
+says which. The rule written before the runs chooses **`decayDays: 90`** with 85 % x2, 0.11 points of return over `hand` on TRAIN.
+That is inside the noise: r1 of the rule chose `hand`, and `hand` is the better of the two on TEST. What tells them apart:
+
+| | `hand` | `decayDays: 90` |
+|---|---|---|
+| After a share of 0 | out until a person sets `rearmAt` | back by itself, in 9 days in the made fall that got there |
+| Half lost in 20 days, then another third in 40 | -11.9 % | -14.5 %: its floor comes down with its high |
+| Three quarters lost in 12 hours, then all the way back | -14.1 % | -14.4 % |
+| One price read too low that takes the share to 0 | stays out | comes back |
+
+With either, on recorded prices, most of what the stop saves is holding less: 70/15/15 with no stop gets about the same return.
+The rule is worth it in falls deeper than those (three quarters in 20 days: -12.6 and -14.6 % against -29.5 %).
 
 ## Limits, to know before turning it on
 
@@ -140,7 +152,8 @@ Measured in `specs/004-loss-control/results/stop-reentry-2026-12-29.md`. The run
   read, else once an hour (#502); with the RPC budget of the hour spent, every 15 minutes. The value is at the 30-minute TWAP,
   so a fast fall is seen late, and nothing trades while the spot price is over 1 % away from it (`EHG_PRICE_DIVERGENCE`), in a
   freeze, without relayer gas or with a session used up. A crash of minutes is over before it sells.
-- **It sells low and buys back higher** in a fall that turns. That is its price; the Lab runs have the number.
+- **It sells low and buys back higher** in a fall that turns, and holds less in a rise: 2.04 % against 3.37 % in the week of the
+  Lab that went up. That is its price.
 - **Money that leaves by another way, under 1 % of the account and 0.10 USDC per read, passes as a fall.** The high stays where
   it was, so the share is lower than it should be: 1 % taken so is 2 points of the account less in the pools with multiplier
   2. It errs towards Stable. Over that, the stop is not read for up to an hour.
