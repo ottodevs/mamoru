@@ -72,14 +72,16 @@ async function fileOffered(db: Parameters<typeof accountFlagsFor>[0], row: { acc
 }
 
 /**
- * otto/mamoru#615: the team's Safe this account can be offered now, asked at the status, the prepare and the send. The one that one
- * signer created only when /ops names this very account (`team_safe_trial`) and its row is of beta. None while a value cannot be read.
+ * otto/mamoru#615: the team's Safe this account can be offered now, asked at the status, the prepare and the send. It has a switch of its
+ * own (`team_guardian`), and is offered only where a recovery file is. The one that one signer created only when /ops names this very
+ * account too (`team_safe_trial`) and its row is of beta. None while a value cannot be read.
  */
 async function teamOffered(db: Parameters<typeof accountFlagsFor>[0], teams: TeamsKnown, row: { account_key: string; address: string; env?: string | null }): Promise<TeamSafe | null> {
-  if (teams === 'unread') return null
+  if (!teams || teams === 'unread') return null
   const beta = row.env === 'beta'
-  const named = !!teams?.beta && beta && (await accountFlagsFor(db, ['team_safe_trial'], { accountKey: row.account_key, address: row.address, env: row.env })).team_safe_trial === true
-  return teamSafeFor(teams, { beta, named })
+  const f = await accountFlagsFor(db, ['team_guardian', 'team_safe_trial'], { accountKey: row.account_key, address: row.address, env: row.env })
+  if (f.team_guardian !== true || !(await fileOffered(db, row))) return null
+  return teamSafeFor(teams, { beta, named: beta && f.team_safe_trial === true })
 }
 
 /**
@@ -376,8 +378,8 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
 
   /**
    * otto/mamoru#615: the team's Safe in a deployed status. `on`: one that this environment's configuration or the operator's says is or
-   * was the team's (`withTeamsKnown`). `offered` only when recovery is on for the account and the operator, which reads that Safe and
-   * knows whether this account can take it, offers the same one as this side. With none configured, or when any of it could not be
+   * was the team's (`withTeamsKnown`). `offered` only when recovery and the team are on for the account and the operator, which reads that
+   * Safe and knows whether this account can take it, offers the same one as this side. With none configured, or when any of it could not be
    * told, not offered, whatever the operator says.
    */
   const withTeam = async (c: Context<AppEnv>, row: AccountRow, r: { status: number; text: string; type: string }) => {
@@ -388,14 +390,15 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     } catch {
       return r
     }
-    if (body?.state !== 'deployed') return r
+    // Of a Safe that is not there, or was not read, nobody can say it.
+    if (body?.state !== 'deployed') return body && 'team' in body ? { ...r, text: JSON.stringify({ ...body, team: undefined }) } : r
     let told: DeployedStatus = { ...body, team: { offered: false, address: null, on: false, keys: null } }
     try {
       const teams = teamSafes(c.env)
       told = withTeamsKnown(teams, body)
       if (!told.team!.on && teams && body.team?.offered === true) {
         const now = await teamOffered(c.env.DB, teams, row)
-        if (now && body.team.address?.toLowerCase() === now.address.toLowerCase() && (await fileOffered(c.env.DB, row))) told.team = { offered: true, address: now.address.toLowerCase(), on: false, keys: teamKeys(now) }
+        if (now && body.team.address?.toLowerCase() === now.address.toLowerCase()) told.team = { offered: true, address: now.address.toLowerCase(), on: false, keys: teamKeys(now) }
       }
     } catch (e) {
       console.error('team Safe not told', e instanceof Error ? e.message : String(e))

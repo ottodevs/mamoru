@@ -3,7 +3,8 @@ import { getAddress } from 'viem'
 import type { Address } from '@mamoru/domain'
 import { safeTxHashOf } from '@mamoru/account/backup-owner'
 import { guardianChangeTx, RECOVERY_MODULE } from '@mamoru/account/guardian'
-import { alongWith, approveGuardianSetup, checkPrepared, prepareTeamGuardian, type GuardianToSign } from '../../src/web/lib/guardian.ts'
+import { alongWith, approveGuardianSetup, checkPrepared, guardianStatus, prepareTeamGuardian, type GuardianToSign } from '../../src/web/lib/guardian.ts'
+import { httpClient } from '../../src/web/api/client.ts'
 import { notOurs, ownCall } from '../own-call.ts'
 
 // otto/mamoru#615: the team's Safe as a guardian, in the browser: only the address the owner was shown, while it is offered, and an
@@ -13,6 +14,8 @@ const FILE = getAddress('0x70997970c51812dc3a010c7d01b50e0d17dc79c8')
 const TEAM = getAddress(`0x${'7e'.repeat(20)}`)
 const OTHER = getAddress(`0x5a7e${'0e'.repeat(18)}`)
 const NO = 'could not confirm'
+/** The build knows this one. */
+const BUILT = [{ address: TEAM.toLowerCase(), keys: 2 as const }]
 
 const setup = (add: Address[]): GuardianToSign => {
   const tx = guardianChangeTx(SAFE, { module: RECOVERY_MODULE, enable: true, add }, 2n)
@@ -28,7 +31,7 @@ function answering(status: unknown, prepared: GuardianToSign | null = null) {
   globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
     if (!ownCall(url)) return notOurs(url)
     asked.push([`${init?.method} ${String(url).split('/guardian')[1]}`, init?.body ? JSON.parse(String(init.body)) : null])
-    return Response.json(init?.method === 'GET' ? status : prepared)
+    return Response.json((init?.method ?? 'GET') === 'GET' ? status : prepared)
   }) as typeof fetch
   return asked
 }
@@ -36,7 +39,7 @@ function answering(status: unknown, prepared: GuardianToSign | null = null) {
 describe("the team's Safe in the browser (#615)", () => {
   test('asked for by name, with the address the owner was shown', async () => {
     const asked = answering(offers(), setup([TEAM]))
-    const ready = await prepareTeamGuardian('k', SAFE, TEAM.toLowerCase())
+    const ready = await prepareTeamGuardian('k', SAFE, TEAM.toLowerCase(), BUILT)
     expect(ready).toMatchObject({ guardian: TEAM, asked: [TEAM], adds: [{ address: TEAM, asked: true }], module: RECOVERY_MODULE, waitSeconds: 604_800 })
     expect(asked).toEqual([['GET ', null], ['POST /prepare', { team: true }]])
   })
@@ -44,7 +47,7 @@ describe("the team's Safe in the browser (#615)", () => {
   test('not offered now, another one than was shown, or the account not read: nothing is prepared', async () => {
     for (const status of [offers(undefined, false), offers(OTHER.toLowerCase()), offers(null), { ...offers(), safe: OTHER.toLowerCase() }, { ...offers(), chainId: 143 }, { ...offers(), moduleEnabled: true, guardians: [OTHER.toLowerCase()], foundGuardians: [OTHER.toLowerCase()] }, { state: 'deployed', chainId: 8453, safe: SAFE.toLowerCase(), guardians: [] }, { state: 'not-read' }, { state: 'not-deployed' }]) {
       const asked = answering(status, setup([TEAM]))
-      await expect(prepareTeamGuardian('k', SAFE, TEAM)).rejects.toThrow('cannot be added')
+      await expect(prepareTeamGuardian('k', SAFE, TEAM, BUILT)).rejects.toThrow('cannot be added')
       expect(asked).toEqual([['GET ', null]])
     }
   })
@@ -60,10 +63,25 @@ describe("the team's Safe in the browser (#615)", () => {
     expect(() => alongWith({ ...beside, adds }, [])).toThrow(NO)
   })
 
+  test('one that this build does not know is not the team, whatever the Worker says: not asked for, and not said to be on', async () => {
+    // As the app is now: no Safe of the team is in the build.
+    for (const built of [undefined, [], [{ address: OTHER.toLowerCase(), keys: 2 as const }]]) {
+      const asked = answering(offers(), setup([TEAM]))
+      await expect(prepareTeamGuardian('k', SAFE, TEAM, built)).rejects.toThrow('cannot be added')
+      expect(asked).toEqual([['GET ', null]])
+    }
+    const team = { offered: false, address: null, on: false, keys: null }
+    // On, and unknown here: a guardian nobody knows, as any other that Mamoru did not add.
+    for (const [status, more] of [[offers(), {}], [{ ...offers(), team: { offered: false, address: TEAM.toLowerCase(), on: true } }, { foundGuardians: [TEAM.toLowerCase()] }]] as const) {
+      answering(status)
+      expect([await guardianStatus('k'), await httpClient.guardianStatus('k')]).toEqual([{ ...status, team, ...more }, { ...status, team, ...more }] as never)
+    }
+  })
+
   test('an approval that adds another address, one more, or leaves one out is refused, before it is shown and again before the passkey', async () => {
     for (const add of [[OTHER], [TEAM, OTHER], [FILE, TEAM]]) {
       answering(offers(), setup(add))
-      await expect(prepareTeamGuardian('k', SAFE, TEAM)).rejects.toThrow(NO)
+      await expect(prepareTeamGuardian('k', SAFE, TEAM, BUILT)).rejects.toThrow(NO)
     }
     const both = [FILE, TEAM]
     expect(checkPrepared(setup(both), SAFE, both).adds).toEqual([{ address: FILE, asked: true }, { address: TEAM, asked: true }])

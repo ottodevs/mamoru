@@ -9,7 +9,7 @@ import { backupOwnerChallenge, GUARD_STORAGE_SLOT, safeTxHashOf } from '@mamoru/
 import { RECOVERY_MODULE, socialRecoveryModuleAbi } from '@mamoru/account/guardian'
 import { recoveryPasskeyOwner, recoveryRequestMessage } from '@mamoru/account/guardian/recovery'
 import { webAuthnSigner } from '@mamoru/account/safe'
-import { COMPAT_HANDLER_141, teamSafe, teamSafeAt, type TeamSafes } from '@mamoru/account/team-safe'
+import { COMPAT_HANDLER_141, teamSafe, teamSafeAt, teamSafeIds, type TeamSafes } from '@mamoru/account/team-safe'
 import { recoveryModuleCode } from '../../../packages/scenarios/recovery-module/index.ts'
 import { COMPAT_HANDLER_141_CODE, SAFE_L2_141_CODE, SAFE_PROXY_141_CODE } from '../../../packages/scenarios/team-safe/code.ts'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
@@ -147,6 +147,8 @@ export function world(o: World = {}) {
   const deps = { chainId: 8453, registry, client, relayer: () => getAddress(`0x${'ee'.repeat(20)}`) as Address, now: () => T0, send, witnesses: () => 'none' as const, ...(o.teams ? { teamSafes: o.teams } : {}) }
   const alerts: string[] = []
   const teams = o.teams ? new TeamSafeReads(o.teams, [{ chainId: 8453, client, registry }], (t) => (o.alert?.(), void alerts.push(t)), () => clock.now) : null
+  // The app has the same ones.
+  teams?.compare(teamSafeIds(o.teams))
   const recovery = new GuardianRecoveryRelay(deps)
   // The passkey factory's code-hash check needs its code (the fork tests run it); stubbed here.
   ;(recovery as unknown as { factoryReady: () => Promise<boolean> }).factoryReady = async () => true

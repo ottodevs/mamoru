@@ -1,8 +1,9 @@
 import { Hono } from 'hono'
 import { settingsResponseSignature, verifyMetricsSignature } from '@mamoru/operator-auth'
+import { teamSafeIds, type TeamSafeIds } from '@mamoru/account/team-safe'
 import { validateAccountCapOverride, validateEngineSettings, type EngineSettings, type OpsFlagName } from '@mamoru/policy'
 import type { AppEnv } from './context.ts'
-import type { Db } from './env.ts'
+import { teamSafes, type Db } from './env.ts'
 import { readOpsFlagState } from './ops-flags.ts'
 import { scopesForOperators } from './accounts/approver.ts'
 
@@ -55,6 +56,8 @@ export type EngineSettingsPayload = {
   /** otto/mamoru#617: the strategy each owner chose, by lowercase account key; no row: absent, the account runs its
    * policy. Never empty because it could not be read: then the whole request fails. Older operators ignore it. */
   strategies: Record<string, AccountStrategyView>
+  /** otto/mamoru#615: the team's Safes the app has (MAMORU_TEAM_SAFE), which every operator compares with its own; null while one of its values cannot be read. Older operators ignore it. */
+  teamSafes: TeamSafeIds | null
   servedAt: string
 }
 
@@ -216,7 +219,8 @@ export function engineSettingsRoutes(now: () => Date) {
     const versions = await activeVersions(c.env.DB)
     if (versions === null) return c.json({ error: 'engine settings are not set up' }, 404)
     const opsState = await readOpsFlagState(c.env.DB)
-    const payload: EngineSettingsPayload = { versions, betaAccounts: await betaAccounts(c.env.DB), flags: opsState.flags, scopedFlags: await scopesForOperators(c.env.DB, opsState), accountCaps: await accountCaps(c.env.DB), ownerSafes: await ownerSafes(c.env.DB), strategies: await accountStrategies(c.env.DB), servedAt: new Date(at).toISOString() }
+    const teams = teamSafes(c.env)
+    const payload: EngineSettingsPayload = { versions, betaAccounts: await betaAccounts(c.env.DB), flags: opsState.flags, scopedFlags: await scopesForOperators(c.env.DB, opsState), accountCaps: await accountCaps(c.env.DB), ownerSafes: await ownerSafes(c.env.DB), strategies: await accountStrategies(c.env.DB), teamSafes: teams === 'unread' ? null : teamSafeIds(teams), servedAt: new Date(at).toISOString() }
     const body = JSON.stringify(payload)
     const sig = await settingsResponseSignature(secret, body, Math.floor(at / 60_000))
     return new Response(body, { status: 200, headers: { 'content-type': 'application/json', 'cache-control': 'no-store', 'x-mamoru-sig': sig } })

@@ -810,7 +810,7 @@ export class HttpError extends Error {
   }
 }
 
-type ScopedFlag = 'multichain_v6' | 'multichain_v6_new' | 'one_auth_v4' | 'vaults_v7' | 'base_v8' | 'strategies' | 'stables_lp_exit' | 'yield_fee' | 'engine_history_lean' | 'review_event_driven' | 'guardian_recovery' | 'approve_any_passkey' | 'team_safe_trial'
+type ScopedFlag = 'multichain_v6' | 'multichain_v6_new' | 'one_auth_v4' | 'vaults_v7' | 'base_v8' | 'strategies' | 'stables_lp_exit' | 'yield_fee' | 'engine_history_lean' | 'review_event_driven' | 'guardian_recovery' | 'approve_any_passkey' | 'team_guardian' | 'team_safe_trial'
 
 /** An `HttpError` whose message can only ever be the fixed, closed-table text for `code` — see `SAFE_ERROR_MESSAGE` above. */
 export function safeHttpError(status: number, code: keyof typeof SAFE_ERROR_MESSAGE): HttpError {
@@ -2820,19 +2820,26 @@ export class Operator {
     return !!teamSafeAt(this.cfg.teamSafe?.safes, a)
   }
 
+  /** The account's recovery file: the one set at creation while it never left the Safe, or the one that signed at Mamoru for the recorded setup. Never a key that was only found there. */
+  private fileOf(acc: AccountState): string | undefined {
+    if (acc.ctx.guardian && !acc.creationFileLeft) return acc.ctx.guardian
+    return acc.guardian?.proof?.kind === 'file' ? acc.guardian.address : undefined
+  }
+
   /**
-   * The account as its guardian relay takes it. Its file is the one set at creation, or the one that signed at Mamoru for the
-   * recorded setup, which the relay looks for on the Safe itself: never a key that was only found there. The team's Safe is the one
-   * this account can be offered by the settings this operator pulled, whatever the app says of it.
+   * The account as its guardian relay takes it, which looks for its file on the Safe itself. The team's Safe is the one this account
+   * can be offered by the settings this operator pulled, whatever the app says of it: `team_guardian` turns the option on for it, and
+   * `team_safe_trial` names the accounts of beta that get the one of the trial.
    */
   private guardianAccount(acc: AccountState, live: { safe: Address; webauthn: { x: bigint; y: bigint }; approver?: { x: bigint; y: bigint } }): GuardianAccount {
-    const file = acc.ctx.guardian ?? (acc.guardian?.proof?.kind === 'file' ? acc.guardian.address : undefined)
+    const file = this.fileOf(acc)
     const team = this.teamFor(acc)
     return { accountKey: acc.accountKey, safe: live.safe, webauthn: live.webauthn, approver: live.approver, ...(file ? { file: file as Address } : {}), ...(team ? { team } : {}) }
   }
 
   /** otto/mamoru#615: the team's Safe this account can take by the settings of this moment, their age included. */
   private teamFor(acc: AccountState): TeamSafe | null {
+    if (!this.inScope(acc, 'team_guardian')) return null
     return teamSafeFor(this.cfg.teamSafe?.safes, { beta: this.isBeta(acc), named: this.cfg.opsSettingsFresh?.() === true && this.inScope(acc, 'team_safe_trial') })
   }
 
@@ -2844,45 +2851,52 @@ export class Operator {
   /**
    * The record follows the home's Safe as just read. It names the guardian Mamoru set up while that one is there, else one found
    * there, a key before the team's Safe. Any record keeps a Safe on another network from being set up without a recovery
-   * method. One set at creation is in that Safe's own setup, so such an account needs none, and one that already has Safes
-   * elsewhere keeps them running.
+   * method. One set at creation is in that Safe's own setup, so of such an account only the team's Safe is recorded, which is not;
+   * and one that already has Safes elsewhere keeps them running. Answers whether anything of it changed, for the caller to write.
    */
-  private recordGuardian(acc: AccountState, status: GuardianStatusJson): void {
-    if (status.state !== 'deployed' || acc.ctx.guardian) return
-    const on = status.moduleEnabled ? status.guardians : []
+  private recordGuardian(acc: AccountState, status: Extract<GuardianStatusJson, { state: 'deployed' }>): boolean {
+    const at = status.moduleEnabled ? status.guardians : []
+    const created = acc.ctx.guardian
+    // A home holds its creation file from its first block. Once it is gone, a key there again is one that was found.
+    const left = !!created && !acc.ctx.remote && !acc.creationFileLeft && !at.some((g) => isAddressEqual(g as Address, created as Address))
+    if (left) acc.creationFileLeft = true
+    const on = created ? at.filter((g) => this.isTeam(g)) : at
     const rec = acc.guardian
     const there = !!rec && on.some((g) => isAddressEqual(g as Address, rec.address as Address))
     // The Safe is not past the recorded setup: it can still land, or this read is from before it did. Nothing else that is there takes its place.
     const setup = rec?.pending ?? rec?.proof
-    if (rec && !there && setup && BigInt(status.nonce) <= BigInt(setup.nonce)) return
+    if (rec && !there && setup && BigInt(status.nonce) <= BigInt(setup.nonce)) return left
     const found = on.find((g) => !this.isTeam(g)) ?? on[0]
     if (rec && there) {
-      if (!rec.pending) return
+      if (!rec.pending) return left
       acc.guardian = { address: rec.address, at: new Date().toISOString(), ...(rec.proof ? { proof: rec.proof } : {}) }
     } else if (found) {
-      if (!rec && this.otherChainSafe(acc)) return
+      if (!rec && this.otherChainSafe(acc)) return left
       acc.guardian = { address: getAddress(found), at: new Date().toISOString() }
-    } else if (rec?.pending) {
-      // The Safe spent that nonce on something else and holds no guardian: the setup can never land.
+    } else if (rec && (rec.pending || created)) {
+      // The Safe spent that nonce on something else and holds no guardian: the setup can never land. Or the team's was removed.
       delete acc.guardian
     } else if (rec?.proof) {
       // Gone from the Safe: if a key is there again, it is one that was found.
       acc.guardian = { address: rec.address, at: rec.at }
-    } else return
-    this.saveRecord(acc)
+    } else return left
+    return true
   }
 
   /** The accounts whose guardian record as it is now is not on disk. */
   private readonly recordUnsaved = new Set<string>()
 
-  /** The guardian record after a read, or after what already landed: a disk that fails never costs that answer, and the next read writes it again. */
+  /**
+   * The guardian record after a read, or after what already landed: a disk that fails never costs that answer. The next read, or any
+   * other save of this process, writes it; a restart before that goes back to what the disk has.
+   */
   private saveRecord(acc: AccountState): void {
     try {
       this.store.save()
       this.recordUnsaved.delete(acc.accountKey)
     } catch (e) {
       this.recordUnsaved.add(acc.accountKey)
-      logErr(`[guardian] ${acc.accountKey.slice(0, 8)} guardian record not on disk yet:`, e)
+      logErr('[alert]', `guardian record of ${acc.accountKey.slice(0, 8)} not on disk yet, and a restart now would lose it: ${e instanceof Error ? e.message.split('\n')[0] : String(e)}`)
     }
   }
 
@@ -2891,14 +2905,26 @@ export class Operator {
     if (status.state !== 'deployed') return status
     // A guardian found on chain that this operator did not record (a lost state, a setup outside Mamoru): recorded now,
     // so no Safe on another chain is set up without it.
-    this.recordGuardian(acc, status)
-    if (this.recordUnsaved.has(acc.accountKey)) this.saveRecord(acc)
-    const known = [acc.ctx.guardian, acc.guardian?.proof ? acc.guardian.address : undefined]
+    if (this.recordGuardian(acc, status) || this.recordUnsaved.has(acc.accountKey)) this.saveRecord(acc)
+    const known = [this.fileOf(acc), acc.guardian?.proof ? acc.guardian.address : undefined]
     const foundGuardians = status.moduleEnabled ? status.guardians.filter((g) => !this.isTeam(g) && !known.some((k) => k && isAddressEqual(k as Address, g as Address))) : []
     // The team's Safe is offered only to an account that could take it now.
     const team = status.team?.offered && this.guardianGate(acc, true) ? { team: { ...status.team, offered: false } } : {}
     const rec = acc.guardianRecovery
     return { ...status, ...team, foundGuardians, ...(rec?.state === 'taken' || rec?.others ? { heldByOthers: true as const } : {}) }
+  }
+
+  /**
+   * The answer of a setup, a removal or a cancel that landed: nothing of what is told beside it can turn it into a failure. `acc` is the
+   * entry of the Safe it was sent for: of a cancel on a Safe that is not a home, that Safe's own, and never the home's.
+   */
+  private landed(acc: AccountState, done: GuardianDone): GuardianDone {
+    try {
+      return { ...done, status: this.told(acc, done.status) }
+    } catch (e) {
+      logErr(`[guardian] ${acc.accountKey.slice(0, 8)} ${done.action} is done, and its status is told as the relay read it:`, e)
+      return done
+    }
   }
 
   /** otto/mamoru#512: GET guardian. The home Safe's guardian, module and any recovery under way, read from chain now. */
@@ -2926,10 +2952,12 @@ export class Operator {
     const release = this.ownerSetLock(ctx.accountKey)
     if (!release) throw new HttpError(409, 'GUARDIAN_BUSY', 'your account is being updated, try again in a minute')
     try {
-      // What the held approval was asked for decides, not what the account has: the team's Safe alone, or the file. One that is
-      // not held any more is refused by the relay.
+      // What the held approval was asked for decides, not what the account has. The team alone is exactly that: its Safe of now,
+      // with no file and nobody's proof. One that is not held any more is not known to be that.
       const asked = this.guardianRelay().askedFor(ctx.accountKey, body?.prepareId)
-      const teamAlone = asked ? !asked.file : !!this.cfg.teamSafe
+      const { team, ...account } = this.guardianAccount(acc, live)
+      if (asked?.team && !(team && isAddressEqual(asked.team, team.address))) throw new HttpError(409, 'TEAM_NOT_OFFERED', NOT_OFFERED)
+      const teamAlone = !!asked?.team && asked.file === null && asked.proof === null
       const gate = this.guardianGate(acc, teamAlone)
       if (gate) throw new HttpError(409, gate.code, gate.message)
       // Recorded as pending before the broadcast (fail closed): a send that errors may still land, and from then on no Safe
@@ -2948,19 +2976,25 @@ export class Operator {
         // or sibling that started while the passkey's signature, the simulation or the relayer's turn were waited for stops the
         // setup here. After this it is out, and nothing takes it back.
         gateNow()
-        // The team's Safe never takes the place of a recovery file on record: the one set at creation, or later.
-        if (teamAlone && (acc.ctx.guardian || acc.guardian)) return
+        // The team's Safe never takes the place of a recovery file on record.
+        if (teamAlone && acc.guardian) return
         const at = { nonce: nonce.toString() }
+        const had = acc.guardian
         acc.guardian = { address: getAddress(guardian!), at: new Date().toISOString(), pending: at, ...(asked?.proof ? { proof: { kind: asked.proof, ...at } } : {}) }
-        this.store.save()
+        try {
+          this.store.save()
+        } catch (e) {
+          // Not on disk, not sent: nothing is on its way.
+          if (had) acc.guardian = had
+          else delete acc.guardian
+          throw e
+        }
       }
       // otto/mamoru#615: the app says at the send too which Safe of the team this account can take. Another one, or none, ends a setup with the team.
-      const { team, ...account } = this.guardianAccount(acc, live)
       const agreed = team && typeof body?.team === 'string' && body.team.toLowerCase() === team.address.toLowerCase() ? { team } : {}
       const done = await this.guardianRelay().submit({ ...account, ...agreed }, 'setup', body, onSend, gateNow).catch((e) => this.backupRefusal(e))
-      const status = this.told(acc, done.status)
       console.log(`[guardian] ${ctx.accountKey.slice(0, 8)} ${live.safe} guardian set${done.txHash ? ` tx ${done.txHash}` : ''}`)
-      return { ...done, status }
+      return this.landed(acc, done)
     } finally {
       release()
     }
@@ -3005,11 +3039,12 @@ export class Operator {
       const none = done.status.state === 'deployed' ? !done.status.guardians.length : done.remaining === '0'
       if (none && acc.guardian) {
         delete acc.guardian
-        this.saveRecord(acc)
+        // Written with what its status says of it, when that was read.
+        if (done.status.state === 'deployed') this.recordUnsaved.add(acc.accountKey)
+        else this.saveRecord(acc)
       }
-      const status = this.told(acc, done.status)
-      console.log(`[guardian] ${ctx.accountKey.slice(0, 8)} ${live.safe} recovery file removed${done.txHash ? ` tx ${done.txHash}` : ''}`)
-      return { ...done, status }
+      console.log(`[guardian] ${ctx.accountKey.slice(0, 8)} ${live.safe} guardian removed${done.txHash ? ` tx ${done.txHash}` : ''}`)
+      return this.landed(acc, done)
     } finally {
       release()
     }
@@ -3043,7 +3078,7 @@ export class Operator {
     const { acc, live } = this.cancelling(ctx)
     const done = await this.guardianRelay().submit({ accountKey: ctx.accountKey, safe: live.safe, webauthn: live.webauthn, approver: live.approver }, 'cancel', body).catch((e) => this.backupRefusal(e))
     console.log(`[guardian] ${ctx.accountKey.slice(0, 8)} ${live.safe} recovery cancelled${done.txHash ? ` tx ${done.txHash}` : ''}`)
-    return { ...done, status: this.told(acc, done.status) }
+    return this.landed(acc, done)
   }
 
   /**

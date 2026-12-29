@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { createPublicClient, custom, decodeFunctionData, encodeFunctionResult, keccak256, pad, zeroAddress } from 'viem'
 import type { Address } from '@mamoru/domain'
 import { address, baseRegistry, entry, ethereumRegistry, monadRegistry, safeAbi, safeProxyFactoryAbi } from '@mamoru/registry'
-import { COMPAT_HANDLER_141, COMPAT_HANDLER_141_CODEHASH, grownTeamSafe, readTeamSafe, SAFE_PROXY_141_CODEHASH, SAFE_PROXY_141_CREATION_CODE, teamSafe, teamCounts, teamOf, teamPeople, teamSafeAt, teamSafeConfig, teamSafeFor, teamKeys, teamSafesFromEnv, type TeamSafeClient } from './index.ts'
+import { COMPAT_HANDLER_141, COMPAT_HANDLER_141_CODEHASH, grownTeamSafe, readTeamSafe, SAFE_PROXY_141_CODEHASH, SAFE_PROXY_141_CREATION_CODE, teamSafe, teamCounts, teamOf, teamPeople, teamSafeAt, teamSafeConfig, teamSafeFor, teamSafeIds, teamKeys, teamSafesFromEnv, type TeamSafeClient } from './index.ts'
 import { GUARD_STORAGE_SLOT } from '../backup-owner/index.ts'
 import { COMPAT_HANDLER_141_CODE, SAFE_L2_141_CODE, SAFE_PROXY_141_CODE } from '../../scenarios/team-safe/code.ts'
 
@@ -103,6 +103,14 @@ describe("the team's Safe", () => {
     }
     // The same one twice, also when it grew in between.
     for (const twice of [{ MAMORU_TEAM_SAFE: `${A},${B},0`, MAMORU_TEAM_SAFE_FORMER: `${B},${A},0` }, { MAMORU_TEAM_SAFE_BETA: teamSafeConfig(grown), MAMORU_TEAM_SAFE_FORMER: teamSafeConfig(beta) }]) expect(() => teamSafesFromEnv(twice)).toThrow('the same Safe twice')
+    // What one side tells another to compare: no signer in it, and the same Safe with another state expected of it is another.
+    const ids = teamSafeIds(read)
+    expect(teamSafeIds(null)).toEqual({ current: null, beta: null, former: [] })
+    expect([ids.current, ids.beta, ...ids.former].map((x) => x!.split(':')[0]!).sort()).toEqual([now, grown, old, teamSafe([B])].map((t) => t.address.toLowerCase()).sort())
+    expect(ids.beta!.split(':')[0]).toBe(teamSafeIds({ current: null, beta, former: [] }).beta!.split(':')[0]!)
+    expect(ids.beta).not.toBe(teamSafeIds({ current: null, beta, former: [] }).beta)
+    expect(JSON.stringify(ids).toLowerCase()).not.toContain(A.slice(2).toLowerCase())
+    expect(ids.former).toEqual([...ids.former].sort())
     // Whichever of them an address is, in any case; and nobody else's.
     expect([teamSafeAt(read, now.address.toLowerCase()), teamSafeAt(read, beta.address), teamSafeAt(read, old.address), teamSafeAt(read, A), teamSafeAt(null, now.address)]).toEqual([now, grown, old, undefined, undefined])
   })

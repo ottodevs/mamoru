@@ -1,4 +1,7 @@
 import { describe, expect, test } from 'bun:test'
+import { getAddress } from 'viem'
+import type { Address } from '@mamoru/domain'
+import { teamSafe, teamSafeConfig, teamSafeIds } from '@mamoru/account/team-safe'
 import { metricsSignature, verifySettingsResponse } from '@mamoru/operator-auth'
 import { allFlagsOff, canonicalSettingsJson, ENGINE_SETTINGS_TEMPLATES } from '@mamoru/policy'
 import { ENGINE_SETTINGS_PATH, type EngineSettingsPayload } from '../../src/api/engine-settings.ts'
@@ -49,6 +52,19 @@ describe('GET /api/internal/engine-settings (spec 006)', () => {
       [5, 'beta', null],
     ])
     expect(p.betaAccounts).toEqual([])
+  })
+
+  test("otto/mamoru#615: the team's Safes, with no signer in them; one of its values that cannot be read is null, and not none", async () => {
+    const [a, b] = ['5a7e', '5a7f'].map((x) => getAddress(`0x${x.repeat(10)}`)) as [Address, Address]
+    const said = async (vars: Record<string, string>) => {
+      const text = await (await pull(harness(() => NOW, { env: { OPERATOR_SECRET: OP, ...vars } }))).text()
+      expect(text.toLowerCase()).not.toContain(a.slice(2).toLowerCase())
+      return (JSON.parse(text) as EngineSettingsPayload).teamSafes
+    }
+    const former = teamSafe([a, b], 1n)
+    expect(await said({})).toEqual({ current: null, beta: null, former: [] })
+    expect(await said({ MAMORU_TEAM_SAFE: `${a},${b},0`, MAMORU_TEAM_SAFE_FORMER: teamSafeConfig(former) })).toEqual(teamSafeIds({ current: teamSafe([a, b]), beta: null, former: [former] }))
+    expect(await said({ MAMORU_TEAM_SAFE: `${a},${b},0`, MAMORU_TEAM_SAFE_FORMER: 'x' })).toBeNull()
   })
 
   test('otto/mamoru#172: a lazy re-range version is served; one out of the rerange bounds is not', async () => {

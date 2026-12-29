@@ -34,6 +34,22 @@ const source = (fetch: ReturnType<typeof worker>['fetch'], stateDir = mkdtempSyn
   new EngineSettingsSource({ url: 'https://app.example', secret: SECRET, stateDir, fetch, now: () => NOW, ...extra })
 
 describe('operator engine settings (spec 006)', () => {
+  test("otto/mamoru#615: each pull says which the app's team Safes are, and nothing of a pull that was not taken", async () => {
+    const at = `0x${'5a'.repeat(20)}:${'5a'.repeat(8)}`
+    const said: unknown[] = []
+    const body: { teamSafes?: unknown } = {}
+    let up = true
+    const w = worker(() => ({ versions: [], betaAccounts: [], servedAt: new Date(NOW).toISOString(), ...body }))
+    const s = source(async (url, init) => (up ? w.fetch(url, init) : new Response('', { status: 503 })), undefined, { onTeamSafes: (t: unknown) => void said.push(t) })
+    // An app from before says nothing of it.
+    await s.pull()
+    body.teamSafes = { current: at, beta: null, former: [] }
+    await s.pull()
+    up = false
+    await s.pull()
+    expect(said).toEqual([null, { current: at, beta: null, former: [] }])
+  })
+
   test('a signed, in-bounds pull applies, is saved as last-known-good (0600) and resolves per account', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'settings-'))
     const w = worker(() => ({ versions: [v(1, 'prod'), v(2, 'prod', DEFAULT_ENGINE_SETTINGS, ['canary-acct']), v(3, 'beta', DEFAULT_ENGINE_SETTINGS)], betaAccounts: ['beta-acct'], servedAt: '2026-10-16T12:00:00.000Z' }))

@@ -7,6 +7,7 @@ import { getAddress, isAddress, isAddressEqual } from 'viem'
 import { safeTxHashOf, type BackupProof } from '@mamoru/account/backup-owner'
 import { guardianChangeProblem, preparedGuardianChange, preparedWaitMismatch, recoveryModulePin, setUpWaitSeconds, type GuardianChange, type GuardianStatusJson } from '@mamoru/account/guardian'
 import { unknownGuardians } from '@mamoru/account/security'
+import { withBuiltTeam, type BuiltTeamSafe } from '@mamoru/account/team-safe/built'
 import { registryFor } from '@mamoru/registry'
 import { recoveryFileProof, type Challenge } from './backup-owner.ts'
 import { sendApproval, toldUnchanged } from './owner-flow.ts'
@@ -104,7 +105,7 @@ async function call<T>(method: 'GET' | 'POST', accountKey: string, path: string,
 }
 
 /** The guardian state of the account's Safe, read from chain by the operator. */
-export const guardianStatus = (accountKey: string, signal?: AbortSignal) => call<GuardianStatusJson>('GET', accountKey, '', undefined, signal)
+export const guardianStatus = async (accountKey: string, signal?: AbortSignal) => withBuiltTeam(await call<GuardianStatusJson>('GET', accountKey, '', undefined, signal))
 
 /**
  * The whole setup: the Worker's challenge, the file opened with its password to sign it, the prepare checked here, the
@@ -124,11 +125,11 @@ export async function setUpGuardian(accountKey: string, safe: Address, file: unk
  * checks the prepared setup here; `approveGuardianSetup` asks the account's passkey and sends. `team` (otto/mamoru#615): the
  * address of the team's Safe the owner was shown, for both in one approval.
  */
-export async function prepareGuardianSetup(accountKey: string, safe: Address, file: unknown, password: string, opts: Progress & { team?: string } = {}): Promise<ReadyGuardian> {
+export async function prepareGuardianSetup(accountKey: string, safe: Address, file: unknown, password: string, opts: Progress & { team?: string; built?: readonly BuiltTeamSafe[] } = {}): Promise<ReadyGuardian> {
   const ks = parseKeystore(file)
   if (!ks.address) throw new Error('This file does not name its address. Pick the recovery file Mamoru made.')
   const guardian = getAddress(`0x${ks.address.replace(/^0x/i, '')}`)
-  const team = opts.team === undefined ? null : await offeredTeam(accountKey, safe, opts.team)
+  const team = opts.team === undefined ? null : await offeredTeam(accountKey, safe, opts.team, opts.built)
   const c = await call<Challenge & { message: string; guardian: Address }>('POST', accountKey, '/challenge', { address: guardian })
   const proof: BackupProof = await recoveryFileProof(file, password, { account: safe, nonce: c.nonce, issuedAt: c.issuedAt }, opts)
   const prepared = await call<GuardianToSign>('POST', accountKey, '/prepare', { nonce: c.nonce, proof, ...(team ? { team: true } : {}) })
@@ -140,16 +141,16 @@ const readySetup = (safe: Address, asked: Address[], prepared: GuardianToSign): 
 /** The wait of a recovery set up now on Base, in seconds. */
 export const newSetUpWait = (): number => setUpWaitSeconds(registryFor(8453))
 
-/** The team's Safe the owner was shown, when this account's status offers that very one now. */
-async function offeredTeam(accountKey: string, safe: Address, shown: string): Promise<Address> {
-  const s = await guardianStatus(accountKey)
+/** The team's Safe the owner was shown, when it is one this build knows and this account's status offers that very one now. */
+async function offeredTeam(accountKey: string, safe: Address, shown: string, built?: readonly BuiltTeamSafe[]): Promise<Address> {
+  const s = withBuiltTeam(await call<GuardianStatusJson>('GET', accountKey, ''), built)
   if (s.state !== 'deployed' || s.chainId !== 8453 || s.safe.toLowerCase() !== safe.toLowerCase() || unknownGuardians(s).length || !s.team?.offered || s.team.address?.toLowerCase() !== shown.toLowerCase()) throw new Error('The Mamoru Team cannot be added to this account now. Look at your account again.')
   return getAddress(shown)
 }
 
 /** otto/mamoru#615: the team's Safe as a guardian, alone: beside the file the account has, or its only one. `shown`: its address as the owner sees it. */
-export async function prepareTeamGuardian(accountKey: string, safe: Address, shown: string): Promise<ReadyGuardian> {
-  const team = await offeredTeam(accountKey, safe, shown)
+export async function prepareTeamGuardian(accountKey: string, safe: Address, shown: string, built?: readonly BuiltTeamSafe[]): Promise<ReadyGuardian> {
+  const team = await offeredTeam(accountKey, safe, shown, built)
   return readySetup(safe, [team], await call<GuardianToSign>('POST', accountKey, '/prepare', { team: true }))
 }
 

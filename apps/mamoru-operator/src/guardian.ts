@@ -299,7 +299,8 @@ export class GuardianRelay {
 
   /**
    * otto/mamoru#615: the team's Safe in a status. `on`: one of this environment's, offered now or before, is a guardian here, and
-   * `address` is that one, the one that needs one key first. `offered`: this account could ask for it now, and its last read was good.
+   * `address` is that one, the one that needs one key first. `offered`: this account could ask for it now, and its last reads were
+   * good. No read of its own.
    * `keys`: one that is on and does not count now needs one as far as anybody knows, whatever it was created with.
    */
   private teamOn(account: GuardianAccount, r: SafeNow, plain: readonly Address[]): Pick<Extract<GuardianStatusJson, { state: 'deployed' }>, 'team' | 'uncountedGuardians'> {
@@ -307,7 +308,8 @@ export class GuardianRelay {
     const { safes } = this.deps.team
     const on = r.moduleEnabled ? teamOf(safes, r.guardians) : undefined
     const beside = r.guardians.every((g) => among(g, plain) && !!account.file && isAddressEqual(g, account.file)) && r.guardians.length <= 1
-    const offered = !!account.team && !on && beside && !r.requests.length && this.deps.team.good(account.team) && !teamPeople(account.team).some((o) => among(o, [account.safe, ...r.owners]))
+    const now = this.deps.team.offered(account.team)
+    const offered = !!now && !on && beside && !r.requests.length && !teamPeople(now).some((o) => among(o, [account.safe, ...r.owners]))
     const which = on ?? account.team
     const uncounted = r.guardians.filter((g) => !this.counts(g)).map((g) => g.toLowerCase())
     return { team: { offered, address: which?.address.toLowerCase() ?? null, on: !!on, keys: which ? (on && !this.counts(on.address) ? 1 : teamKeys(which)) : null }, ...(uncounted.length ? { uncountedGuardians: uncounted } : {}) }
@@ -317,6 +319,7 @@ export class GuardianRelay {
     const turn = ++this.turns
     const safeGuardian = (body?.proof as { kind?: unknown } | undefined)?.kind === 'safe'
     const asked = this.askedOf(body, account, safeGuardian)
+    if (asked.team) await this.teamStands(account.team!, true)
     const guardian = (asked.file ?? asked.team)!
     const read = await this.read(account.safe)
     if (read.kind === 'unread') refuse(503, 'GUARDIAN_READ_UNAVAILABLE', 'your Safe could not be read just now: nothing was prepared, try again in a minute')
@@ -350,8 +353,11 @@ export class GuardianRelay {
     const team = body?.team === true ? ((this.deps.team && offered?.address) || refuse(409, 'TEAM_NOT_OFFERED', NOT_OFFERED)) : null
     const file = team && body.guardian === undefined && body.proof === undefined ? null : parseGuardian(body?.guardian, safe, this.deps.registry)
     if (file && teamSafeAt(this.deps.team?.safes, file)) refuse(400, 'GUARDIAN_NOT_ALLOWED', 'this address cannot be the guardian of the account')
+    // Whose it is was shown one way or the other: the file's own signature, or a Safe that is read. Nothing else is a proof.
     const kind = (body?.proof as { kind?: unknown } | undefined)?.kind
-    return { file, team, proof: !file ? null : kind === 'recovery-file' ? 'file' : kind === 'safe' ? 'safe' : null }
+    if (file && kind === undefined) refuse(400, 'GUARDIAN_PROOF_MISSING', 'the recovery file has no proof')
+    if (file && kind !== 'safe' && kind !== 'recovery-file') refuse(400, 'GUARDIAN_PROOF_MISMATCH', 'the proof is not for this recovery file')
+    return { file, team, proof: !file ? null : safeGuardian ? 'safe' : 'file' }
   }
 
   /**
@@ -368,6 +374,19 @@ export class GuardianRelay {
     if (others.length !== 1 || !account.file || !isAddressEqual(others[0]!, account.file)) return []
     const code = await this.deps.client.getCode({ address: others[0]! }).catch((): never => refuse(503, 'GUARDIAN_READ_UNAVAILABLE', 'your Safe could not be read just now: nothing was sent, try again in a minute'))
     return !code || code === '0x' ? others : []
+  }
+
+  /**
+   * The team's Safe is given to nobody unless it is good on every network served, and not only on this one: a recovery it opens is
+   * the same two people on all of them. `fresh`: by a pass of the last minute, or by the last state when that takes too long.
+   */
+  private async teamStands(team: TeamSafe, fresh = false): Promise<void> {
+    const reads = this.deps.team!
+    if (fresh) await reads.fresh()
+    if (reads.offered(team)) return
+    if (!reads.agreed) refuse(409, 'TEAM_NOT_OFFERED', NOT_OFFERED)
+    if (reads.standing(team) === 'unread') refuse(503, 'GUARDIAN_READ_UNAVAILABLE', "the team's Safe could not be read on every network just now: nothing was sent, try again in a minute")
+    refuse(409, 'TEAM_NOT_SAFE', "the team's Safe is not as it should be on every network: nothing was sent")
   }
 
   /** Every Safe of the team among the guardians a setup leaves on, added by it or not, is now the one it should be, with nobody of the account in it. */
@@ -649,6 +668,7 @@ export class GuardianRelay {
     // Still the one this account is offered.
     if (held.asked!.team && !(account.team && isAddressEqual(held.asked!.team, account.team.address))) refuse(409, 'TEAM_NOT_OFFERED', NOT_OFFERED)
     if (held.safeGuardian) await this.checkSafeGuardian(account.safe, held.guardian!, now.owners)
+    if (held.asked!.team) await this.teamStands(account.team!)
     await this.checkTeams(held.holds!, account.safe, now.owners)
     // Who may stay beside it is asked again too: the file that is there may have a contract's code by now, or not be this account's.
     const beside = await this.besideOf(account, held.asked!, now.guardians, !!held.safeGuardian)
