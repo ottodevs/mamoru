@@ -21,13 +21,18 @@ export type StopTrack = {
   fallBps: number
   /** The most the pools held over multiplier x (value - floor) at a read, before anything was sold for it: bps of the account. */
   overLimitBps: number
+  /** Reads with a sale on, and the most of them in a row: one operation a read, so also how long the longest sale took. */
+  selling: number
+  longestSale: number
+  /** The sale in hand, in reads. */
+  sale: number
   /** Reads with the share at 0. */
   atZero: number
   /** Each time the share went to 0: when, when nothing was left in the pools, and when it left 0. */
   zeros: { time: number; emptied: number | null; back: number | null }[]
 }
 
-export const newStopTrack = (): StopTrack => ({ reads: 0, unread: 0, changes: [], restarts: 0, minShareBps: 10_000, nearestBps: 10_000, fallBps: 0, overLimitBps: 0, atZero: 0, zeros: [] })
+export const newStopTrack = (): StopTrack => ({ reads: 0, unread: 0, changes: [], restarts: 0, minShareBps: 10_000, nearestBps: 10_000, fallBps: 0, overLimitBps: 0, selling: 0, longestSale: 0, sale: 0, atZero: 0, zeros: [] })
 
 const bps = (n: bigint, of: bigint) => (of === 0n ? 0 : Number((n * 10_000n) / of))
 
@@ -42,6 +47,9 @@ export function trackStop(t: StopTrack, r: StopValue, now: number, before: StopS
   t.nearestBps = Math.min(t.nearestBps, bps(r.value - floor, high))
   t.fallBps = Math.max(t.fallBps, bps(high - r.value, high))
   t.overLimitBps = Math.max(t.overLimitBps, bps(r.volatile - room * BigInt(stop.multiplier), r.value))
+  t.sale = state.selling ? t.sale + 1 : 0
+  if (state.selling) t.selling++
+  t.longestSale = Math.max(t.longestSale, t.sale)
   if (before && state.since !== before.since && r.value < before.high) t.restarts++
   if (state.share !== before?.share) t.changes.push({ time: now, shareBps: state.share, high, floor, value: r.value, volatile: r.volatile })
   const zero = t.zeros.at(-1)

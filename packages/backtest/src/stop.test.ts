@@ -45,6 +45,10 @@ describe('the automatic stop in the Lab (otto/mamoru#553)', () => {
     expect(stop!.nearestBps).toBeGreaterThan(0)
     expect(stop!.fallBps).toBeLessThan(1_500)
     expect(stop!.overLimitBps).toBeLessThan(300)
+    // It falls at every read, so a sale has hardly ended when the next one starts; still each one ends.
+    expect(stop!.longestSale).toBeGreaterThan(1)
+    expect(stop!.longestSale).toBeLessThan(24)
+    expect(stop!.selling).toBeLessThan(stop!.reads / 2)
     expect(runBacktest(down, MIX, { deposit: DEPOSIT }).metrics.returnBps).toBeLessThan(-3_000)
     const flat = syntheticDataset({ samples: 160 })
     const still = runBacktest(flat, withStop(HAND), { deposit: DEPOSIT, topUps: [{ at: 50, amount: DEPOSIT }], withdrawals: [{ at: 100, shareBps: 6000 }], onSample: (_i, _t, ps) => { last = held(ps) } })

@@ -267,6 +267,47 @@ describe('it is a limit: what the pools hold after each read (SP-05)', () => {
     expect(multiplier(far.o, far.state.high)).toBeLessThanOrEqual(2.02)
   })
 
+  test('the token a reduce took out is sold before anything more is taken out', () => {
+    // Both pools over their target by a little, and WETH idle from the last step.
+    const o = { ...account(700n, 170n, { balances: { USDC: 0n, USDT: 0n, cbBTC: 0n, WETH: 8n * 10n ** 15n } }), stop: { shareBps: 6000, selling: true as const } }
+    expect(decide(o, ON).proposal).toMatchObject({ kind: 'enter_swap', pool: WETH.name, tokenIn: 'WETH', tokenOut: 'USDC' })
+    // A pool that cannot take it now holds nothing else back.
+    const thin = { ...o, pools: [POOLS[0]!, BTC, { ...WETH, liquidity: 1n, twapLiquidity: 1n }] }
+    expect(decide(thin, ON).proposal).toMatchObject({ kind: 'reduce' })
+  })
+
+  test('the pool that is most over its target goes first, whatever their order', () => {
+    const at = (weth: bigint, btc: bigint) => decide({ ...account(700n, 0n, { positions: [position(WETH, 1n, weth * USDC), position(BTC, 2n, btc * USDC)] }), stop: { shareBps: 6000, selling: true } }, ON).proposal
+    expect(at(165n, 200n)).toMatchObject({ kind: 'reduce', tokenId: 2n })
+    expect(at(200n, 165n)).toMatchObject({ kind: 'reduce', tokenId: 1n })
+  })
+
+  test('the largest position of a pool goes first: a dust one in front of it does not take the turn', () => {
+    const o = { ...account(700n, 0n, { positions: [position(BTC, 2n, 2n * USDC), position(BTC, 3n, 200n * USDC), position(WETH, 1n, 150n * USDC)] }), stop: { shareBps: 6000, selling: true as const } }
+    expect(decide(o, ON).proposal).toMatchObject({ kind: 'reduce', tokenId: 3n })
+  })
+
+  test('with the price moving at every review, one operation each, a step down is over in a few of them and not in a reduce for every move', () => {
+    // Out of range below: a position there is all token, so a reduce alone leaves the account as exposed as before.
+    let o = priced(account(700n, 0n, { positions: [position(WETH, 1n, 150n * USDC, 1_300), position(BTC, 2n, 150n * USDC, -1_300)] }), 0.9)
+    let state: StopState = high(1_000n)
+    const kinds: string[] = []
+    for (let i = 0; i < 12; i++) {
+      const r = review(o, state)
+      state = r.state
+      if (!state.selling) break
+      const { proposal } = decide(r.o, ON)
+      if (!proposal) break
+      kinds.push(proposal.kind)
+      // Up and down by 0.2 %: at each review the positions are worth a little more than their target again.
+      o = priced(after(r.o, proposal), i % 2 ? 0.998 : 1.003)
+    }
+    expect(state.selling).toBeUndefined()
+    expect(kinds.filter((k) => k === 'enter_swap').length).toBeGreaterThanOrEqual(2)
+    expect(kinds.length).toBeLessThanOrEqual(8)
+    expect(multiplier(o, high(1_000n).high)).toBeLessThanOrEqual(2.12)
+  })
+
   test('the second pool is sold although the first is over its target by dust', () => {
     const o = { ...account(700n, 150n), positions: [position(WETH, 1n, 150n * USDC + 2_000n), position(BTC, 2n, 180n * USDC)], stop: { shareBps: 6000, selling: true as const } }
     expect(decide(o, ON).proposal).toMatchObject({ kind: 'reduce', pool: BTC.name, tokenId: 2n })
@@ -275,7 +316,7 @@ describe('it is a limit: what the pools hold after each read (SP-05)', () => {
   test('what it sells goes before a re-range and a harvest, which would only move it first', () => {
     const o = account(500n, 0n, { positions: [position(WETH, 1n, 250n * USDC, 1_300), { ...position(BTC, 2n, 250n * USDC), collectable0: 5n * USDC }] })
     expect(decide({ ...o, stop: { shareBps: 10_000 } }, ON).proposal).toMatchObject({ kind: 'rerange' })
-    expect(decide(review(o, null).o, ON).proposal).toMatchObject({ kind: 'reduce', tokenId: 1n })
+    expect(decide(review(o, null).o, ON).proposal).toMatchObject({ kind: 'reduce', tokenId: 2n })
   })
 
   test('a sale that waits for its pool never lets the other one be bought meanwhile', () => {

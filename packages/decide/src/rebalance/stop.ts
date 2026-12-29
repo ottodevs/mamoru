@@ -19,7 +19,7 @@ export const STOP_STEP_BPS = 500
 const SOLD_BPS = 50
 
 /** What the stop cuts. Not the USDC/USDT an account holds until it opts in to leave it: that is Stable (`exitOptIn`). */
-const isVolatile = (b: PolicyVersion['buckets'][number]) => b.id !== 'stables' && b.pools.length > 0 && !b.exitOptIn
+export const isVolatile = (b: PolicyVersion['buckets'][number]) => b.id !== 'stables' && b.pools.length > 0 && !b.exitOptIn
 const volatileWeight = (policy: PolicyVersion): bigint => BigInt(policy.buckets.filter(isVolatile).reduce((s, b) => s + b.preference, 0))
 
 /** What an account holds in one pool, its idle token included (raw savings units, at the TWAP), and the TWAP as a tick that goes up with the price of the token. */
@@ -27,9 +27,11 @@ export type PoolHeld = { held: bigint; up: number }
 /** SP-06: what the policy manages of the account, raw savings units; the part of it the stop cuts; and both by pool. */
 export type StopValue = { value: bigint; volatile: bigint; pools: Record<string, PoolHeld> }
 
+/** The account with every pool at its TWAP: the price of one block neither makes a high nor sells. */
+export const atTwap = (obs: Observation): Observation => ({ ...obs, pools: obs.pools.map((p) => (p.twapTick === null ? p : { ...p, tick: p.twapTick, sqrtPriceX96: sqrtRatioAtTick(p.twapTick) })) })
+
 /**
- * SP-06: the account as the stop reads it, or null when a part of it was not read. At the TWAP: the price of one block
- * neither makes a high nor sells. `obs`: without the savings layer (`bucketObs`). A pool the policy does not weigh and the
+ * SP-06: the account as the stop reads it, or null when a part of it was not read. At the TWAP. `obs`: without the savings layer (`bucketObs`). A pool the policy does not weigh and the
  * account is not in needs no price.
  */
 export function stopValueOf(obs: Observation, policy: PolicyVersion): StopValue | null {
@@ -42,7 +44,7 @@ export function stopValueOf(obs: Observation, policy: PolicyVersion): StopValue 
     return policy.buckets.some((b) => b.pools.includes(name as never) && b.preference > 0) || obs.positions.some((x) => x.pool === name && x.liquidity > 0n) || (!!p && (obs.balances[volatileOf(p, savings)] ?? 0n) > 0n)
   }
   if ([...names].some((name) => used(name) && (obs.pools.find((p) => p.name === name)?.twapTick ?? null) === null)) return null
-  const priced = { ...obs, pools: obs.pools.map((p) => (p.twapTick === null ? p : { ...p, tick: p.twapTick, sqrtPriceX96: sqrtRatioAtTick(p.twapTick) })) }
+  const priced = atTwap(obs)
   const { total, buckets } = bucketValues(priced, policy, names)
   const pools: StopValue['pools'] = {}
   let volatile = 0n
