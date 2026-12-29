@@ -15,9 +15,11 @@ import { logErr } from './metrics.ts'
 import type { AccountState, StoredOp } from './state.ts'
 import { FACTS_PER_TICK, factsOfReceipt, receiptRefusal, type OpFacts } from './yield-receipts.ts'
 
-/** The reads of one review end here: what has not answered is unread, and an exit does not wait for it. */
+/** All the reads of one review end here: what has not answered is unread, and an exit does not wait for it. */
 export const HARVEST_READ_MS = 5_000
-/** Facts of a block younger than this are read again at each review: another block can still take its place. */
+/** A receipt that is not found is asked for again after this, then after twice that, up to HARVEST_SETTLED_MS. */
+export const HARVEST_RETRY_MS = 5_000
+/** What a block younger than this says is read again at each review: another block can still take its place. */
 export const HARVEST_SETTLED_MS = 600_000
 export const HARVEST_ALERT_MS = 3_600_000
 
@@ -29,14 +31,15 @@ const REFUSED = {
 } as const
 
 type Kept = {
-  /** By op (harvestKey): what was read of it, and the pass that last tried. */
+  /** By op (harvestKey): what was read of it, why it was refused and when to ask again, the pass that last tried, and its read under way. */
   early: Map<string, { facts: OpFacts; settled: boolean }>
+  refused: Map<string, { why: string; until: number; wait: number }>
   tried: Map<string, number>
+  reading: Map<string, Promise<void>>
   /** By row: the reason last logged. */
   said: Map<string, string>
   /** Rows with no outcome yet that may have landed, and why that is not known. */
   out: Map<string, string>
-  unread: boolean
 }
 type ReadChain = Pick<PublicClient, 'getBlock' | 'getTransactionReceipt' | 'readContract'>
 
@@ -53,9 +56,9 @@ export class HarvestReads {
     return bookOps(landed(acc.ops, kept?.out), atBlock, (o) => kept?.early.get(harvestKey(o))?.facts)
   }
 
-  /** Whether the last `read` left something unknown. */
-  unread(accountKey: string): boolean {
-    return this.kept.get(accountKey)?.unread === true
+  /** The same with the facts the ledger stored alone. */
+  ledger(acc: AccountState, atBlock: number): StoredOp[] {
+    return bookOps(landed(acc.ops, this.kept.get(acc.accountKey)?.out), atBlock)
   }
 
   /** An account that is not reviewed any more. */
@@ -69,57 +72,65 @@ export class HarvestReads {
    */
   async read(acc: AccountState, atBlock: number): Promise<boolean> {
     const end = Date.now() + this.limitMs
-    const kept: Kept = this.kept.get(acc.accountKey) ?? { early: new Map(), tried: new Map(), said: new Map(), out: new Map(), unread: false }
+    const kept: Kept = this.kept.get(acc.accountKey) ?? { early: new Map(), refused: new Map(), tried: new Map(), reading: new Map(), said: new Map(), out: new Map() }
     this.kept.set(acc.accountKey, kept)
-    kept.out = await this.outcomeless(acc, atBlock)
+    kept.out = await this.outcomeless(acc, atBlock, end)
     const due = new Map(unreadHarvests(bookOps(landed(acc.ops, kept.out), atBlock), atBlock).map((o) => [harvestKey(o), o]))
-    for (const m of [kept.early, kept.tried]) for (const k of m.keys()) if (!due.has(k)) m.delete(k)
+    for (const m of [kept.early, kept.refused, kept.tried]) for (const k of m.keys()) if (!due.has(k)) m.delete(k)
 
-    const why = new Map<string, string>()
     this.pass++
+    const why = new Map<string, string>()
     const times = new Map<bigint, Promise<bigint>>()
-    const timeOf = (block: bigint) => {
-      const t = times.get(block) ?? this.client.getBlock({ blockNumber: block }).then((b) => b.timestamp)
-      times.set(block, t)
-      return t
-    }
-    const one = async (key: string, o: StoredOp) => {
-      const safe = acc.ctx.address as Address
-      kept.tried.set(key, this.pass)
-      why.set(key, `no answer in ${this.limitMs} ms`)
-      try {
-        const r = await this.client.getTransactionReceipt({ hash: o.txHash as Hex }).catch((e: unknown) => {
-          if (e instanceof TransactionReceiptNotFoundError) return null
-          throw e
-        })
-        const no = r ? receiptRefusal(o, r, safe, BigInt(atBlock), this.registry) : 'not found'
-        if (!r || no) {
-          why.set(key, REFUSED[no || 'not found'])
-          kept.early.delete(key)
-          return
-        }
-        const at = await timeOf(r.blockNumber)
-        kept.early.set(key, { facts: factsOfReceipt(o, r, safe, at, this.registry), settled: Date.now() - Number(at) * 1_000 >= HARVEST_SETTLED_MS })
-      } catch (e) {
-        // What was read before stays: a failed read says nothing of it.
-        why.set(key, `its receipt was not read: ${thrownSummary(e)}`)
-      }
-    }
     const turn = [...due]
-      .filter(([k, o]) => o.txHash && !kept.early.get(k)?.settled)
+      .filter(([k, o]) => o.txHash && o.userOpHash && !kept.early.get(k)?.settled && !(Date.now() < (kept.refused.get(k)?.until ?? 0)))
       .sort(([a], [b]) => (kept.tried.get(a) ?? 0) - (kept.tried.get(b) ?? 0))
       .slice(0, FACTS_PER_TICK)
+    const reads = turn.map(([key, o]) => {
+      kept.tried.set(key, this.pass)
+      why.set(key, `no answer in the ${this.limitMs} ms of a review`)
+      // One request of an op at a time: what an older one brings late never takes the place of a newer one's.
+      const reading = kept.reading.get(key) ?? this.receipt(acc.ctx.address as Address, key, o, kept, times).finally(() => kept.reading.delete(key))
+      kept.reading.set(key, reading)
+      return reading.then(() => void why.delete(key), (e: unknown) => void why.set(key, `its receipt was not read: ${thrownSummary(e)}`))
+    })
     // One that answers late is there for the next review.
-    if (turn.length) await withTimeout(Promise.all(turn.map(([k, o]) => one(k, o))), Math.max(0, end - Date.now())).catch(() => {})
+    if (reads.length) await withTimeout(Promise.all(reads), Math.max(0, end - Date.now())).catch(() => {})
 
     const waits = new Map<string, string>()
     for (const o of unreadHarvests(this.books(acc, atBlock), atBlock)) {
       const key = harvestKey(o)
-      const refused = why.get(key) ?? (kept.early.has(key) ? REFUSED.later : `${FACTS_PER_TICK} others are read first`)
-      waits.set(o.opId, o.txHash ? refused : (kept.out.get(o.opId) ?? 'its row has no transaction'))
+      if (o.txHash && o.userOpHash) waits.set(o.opId, why.get(key) ?? (kept.early.has(key) ? REFUSED.later : kept.refused.get(key)?.why) ?? `${FACTS_PER_TICK} others are read first`)
+      else waits.set(o.opId, kept.out.get(o.opId) ?? (o.txHash ? 'its row has no userOp' : 'its row has no transaction'))
     }
     this.tell(acc, kept, waits)
-    return (kept.unread = waits.size > 0)
+    return waits.size > 0
+  }
+
+  /** Reads one receipt and keeps what it says of `o`, whatever the block: whether it is in a review's balances is asked of the facts (bookOps). */
+  private async receipt(safe: Address, key: string, o: StoredOp, kept: Kept, times: Map<bigint, Promise<bigint>>): Promise<void> {
+    const r = await this.client.getTransactionReceipt({ hash: o.txHash as Hex }).catch((e: unknown) => {
+      if (e instanceof TransactionReceiptNotFoundError) return null
+      throw e
+    })
+    const no = r ? receiptRefusal(o, r, safe, r.blockNumber, this.registry) : 'not found'
+    if (!r || no === 'not found' || no === 'other transaction') {
+      const wait = Math.min((kept.refused.get(key)?.wait || HARVEST_RETRY_MS / 2) * 2, HARVEST_SETTLED_MS)
+      kept.refused.set(key, { why: REFUSED[no || 'not found'], until: Date.now() + wait, wait })
+      kept.early.delete(key)
+      return
+    }
+    const time = times.get(r.blockNumber) ?? this.client.getBlock({ blockNumber: r.blockNumber }).then((b) => b.timestamp)
+    times.set(r.blockNumber, time)
+    const at = await time
+    const settled = Date.now() - Number(at) * 1_000 >= HARVEST_SETTLED_MS
+    if (no) {
+      // Of a settled block it is the last word.
+      kept.refused.set(key, { why: REFUSED[no], until: settled ? Infinity : 0, wait: 0 })
+      kept.early.delete(key)
+      return
+    }
+    kept.refused.delete(key)
+    kept.early.set(key, { facts: factsOfReceipt(o, r, safe, at, this.registry), settled })
   }
 
   /**
@@ -127,7 +138,7 @@ export class HarvestReads {
    * safe, with the fees on the Safe since long before. One whose nonce is unspent at `atBlock` is not in these balances, nor
    * one whose nonce another op with a block has.
    */
-  private async outcomeless(acc: AccountState, atBlock: number): Promise<Map<string, string>> {
+  private async outcomeless(acc: AccountState, atBlock: number, end: number): Promise<Map<string, string>> {
     const out = new Map<string, string>()
     const carried = acc.carried ?? []
     const rows: StoredOp[] = []
@@ -138,20 +149,21 @@ export class HarvestReads {
     }
     if (!rows.length) return out
     const engineLane = sessionNonceKey(this.lane, address('SmartSession', this.registry))
-    const nonceOf = (seq: string | undefined, key: string | undefined) => (seq === undefined ? [] : [((key === undefined ? engineLane : BigInt(key)) << 64n) | BigInt(seq)])
-    const taken = new Set(acc.ops.filter((o) => o.opId.startsWith('eng-') && o.block !== undefined).flatMap((o) => [o.nonce, ...(o.nonces ?? [])].flatMap((n) => nonceOf(n, o.nonceKey))))
+    const full = (o: StoredOp) => [o.nonce, ...(o.nonces ?? [])].flatMap((seq) => (seq === undefined ? [] : [((o.nonceKey === undefined ? engineLane : BigInt(o.nonceKey)) << 64n) | BigInt(seq)]))
+    const taken = new Set(acc.ops.filter((o) => o.opId.startsWith('eng-') && o.block !== undefined).flatMap(full))
     const counts = new Map<bigint, Promise<bigint>>()
-    const countOf = (key: bigint) => {
-      const n = counts.get(key) ?? withTimeout(this.client.readContract({ address: address('EntryPointV07', this.registry), abi: entryPointV07Abi, functionName: 'getNonce', args: [acc.ctx.address as Address, key], blockNumber: BigInt(atBlock) }) as Promise<bigint>, this.limitMs)
-      counts.set(key, n)
+    const countOf = (lane: bigint) => {
+      const n = counts.get(lane) ?? withTimeout(this.client.readContract({ address: address('EntryPointV07', this.registry), abi: entryPointV07Abi, functionName: 'getNonce', args: [acc.ctx.address as Address, lane], blockNumber: BigInt(atBlock) }) as Promise<bigint>, Math.max(0, end - Date.now()))
+      counts.set(lane, n)
       return n
     }
     await Promise.all(rows.map(async (o) => {
-      const signed = carried.flatMap((c) => (c.storedId !== o.opId || c.nonce === undefined ? [] : [c.nonce]))
-      const nonces = signed.length ? signed : nonceOf(o.nonce, o.nonceKey)
-      if (!nonces.length) return void out.set(o.opId, 'its row has no outcome and no nonce')
+      // Every copy that was signed: any of them can be the one that landed.
+      const signed = [...full(o), ...carried.flatMap((c) => (c.storedId !== o.opId || c.nonce === undefined ? [] : [c.nonce]))]
+      if (!signed.length) return void out.set(o.opId, 'its row has no outcome and no nonce')
       try {
-        for (const n of nonces) if (!taken.has(n) && (await countOf(n >> 64n)) > n) out.set(o.opId, 'its nonce is spent and its row does not say yet by what')
+        const spent = await Promise.all(signed.filter((n) => !taken.has(n)).map(async (n) => (await countOf(n >> 64n)) > n))
+        if (spent.includes(true)) out.set(o.opId, 'its nonce is spent and its row does not say yet by what')
       } catch (e) {
         out.set(o.opId, `whether it landed was not read: ${thrownSummary(e)}`)
       }
@@ -163,10 +175,10 @@ export class HarvestReads {
   private tell(acc: AccountState, kept: Kept, waits: ReadonlyMap<string, string>): void {
     let changed = false
     const old: string[] = []
+    for (const id of kept.said.keys()) if (!waits.has(id)) kept.said.delete(id)
     for (const row of acc.ops) {
       const why = waits.get(row.opId)
       if (why === undefined) {
-        kept.said.delete(row.opId)
         if (row.harvestUnread) {
           delete row.harvestUnread
           changed = true

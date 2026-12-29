@@ -172,7 +172,7 @@ export function receiptRefusal(op: Pick<StoredOp, 'opId' | 'txHash' | 'userOpHas
 
 /** The facts of a receipt that counts for `op` (receiptRefusal), with the transaction and the block they are of. */
 export function factsOfReceipt(op: StoredOp, r: OpReceipt, safe: Address, blockTime: bigint, registry: Registry): OpFacts {
-  return { txHash: op.txHash!, ...factsFromLogs(r.logs, safe, blockTime, op.opId.startsWith('eng-') ? op.userOpHash : undefined, registry, swapQuoteOf(op)), block: r.blockNumber.toString() }
+  return { txHash: r.transactionHash, ...factsFromLogs(r.logs, safe, blockTime, op.opId.startsWith('eng-') ? op.userOpHash : undefined, registry, swapQuoteOf(op)), block: r.blockNumber.toString() }
 }
 
 export function factsFromLogs(logs: Log[], safe: Address, blockTime: bigint, userOpHash?: Hex, registry: Registry = baseRegistry, quote?: SwapQuote): OpFacts {
@@ -699,6 +699,8 @@ export async function withReceipts(snapshot: Snapshot, source: ReceiptSource, re
       }
       const t = times.get(r.blockNumber) ?? (await blockTime(r.blockNumber))
       times.set(r.blockNumber, t)
+      // The row can have moved on to another transaction while its block was read: these facts are then of neither.
+      if (receiptRefusal(op, r, a.safe, safe!, registry)) continue
       const read = factsOfReceipt(op, r, a.safe, t, registry)
       // A layout upgrade keeps the old fee scope too: it was decided when the facts were first taken (#371).
       const upgrade = op.facts?.txHash?.toLowerCase() === txHash.toLowerCase()

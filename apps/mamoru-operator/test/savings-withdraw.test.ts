@@ -12,7 +12,7 @@ async function withdrawn(policyId: string, amount: string, pendingUsdc: bigint) 
   const { acc } = (w.op as unknown as { account: (c: typeof ctx) => { acc: { ops: StoredOp[]; policyId?: string } } }).account(ctx)
   acc.policyId = policyId
   // A harvest the savings books count: its USDC fee is pending savings.
-  acc.ops.push({ opId: 'eng-h1', kind: 'reduce', state: 'confirmed', updatedAt: '2026-11-22T10:00:00Z', block: 50, step: 'harvest', pool: POOL, savingsIn: true, txHash: '0xaa', facts: { txHash: '0xaa', at: '2026-11-22T10:00:00.000Z', gasWei: '1', fees: [{ tokenId: '1', pool: POOL, fee0: '0', fee1: pendingUsdc.toString() }] } } as StoredOp)
+  acc.ops.push({ opId: 'eng-h1', kind: 'reduce', state: 'confirmed', updatedAt: '2026-11-22T10:00:00Z', block: 50, step: 'harvest', pool: POOL, savingsIn: true, txHash: '0xaa', userOpHash: '0x0a', facts: { txHash: '0xaa', block: '50', at: '2026-11-22T10:00:00.000Z', gasWei: '1', fees: [{ tokenId: '1', pool: POOL, fee0: '0', fee1: pendingUsdc.toString() }] } } as StoredOp)
   const plan = (await quiet(() => w.op.prepareTransfer(ctx, { to: TO, amountUsdc: amount }))).out
   await quiet(() => w.op.submit(ctx, 'transfer', sign(plan.ownerTx)))
   return { plan, op: acc.ops.find((o) => o.kind === 'transfer') }

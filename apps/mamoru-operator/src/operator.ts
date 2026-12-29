@@ -4365,25 +4365,40 @@ export class Operator {
 
   /** otto/mamoru#107: the harvested volatile for a review (Observation.harvested), storing any cut a dip takes. Null: unknown, nothing is sold. */
   private harvestedForReview(acc: AccountState, balances: Observation['balances'], block: bigint): Observation['harvested'] | null {
-    const r = clampHarvested(harvestedOf(this.harvestReads.books(acc, Number(block)), this.cfg.registry, Number(block)), balances, acc.harvestedCut)
-    // otto/mamoru#626: a cut is of one accumulation, by its first harvest: with one unread that is not known, and what is stored stays.
-    if (!this.harvestReads.unread(acc.accountKey) && JSON.stringify(r.cut) !== JSON.stringify(acc.harvestedCut ?? {})) {
-      acc.harvestedCut = r.cut
+    const at = Number(block)
+    const of = (ops: StoredOp[]) => harvestedOf(ops, this.cfg.registry, at)
+    // otto/mamoru#626: what a dip takes off for good is measured on the ledger's harvests alone, read or unread the others: a
+    // receipt that only this process has can still change.
+    const { cut } = clampHarvested(of(this.harvestReads.ledger(acc, at)), balances, acc.harvestedCut)
+    if (JSON.stringify(cut) !== JSON.stringify(acc.harvestedCut ?? {})) {
+      acc.harvestedCut = cut
       this.store.save()
     }
-    return r.harvested
+    return clampHarvested(of(this.harvestReads.books(acc, at)), balances, cut).harvested
+  }
+
+  /** otto/mamoru#626: whether what a harvest brought is not known. A reader that fails says so too, and never ends the review: an exit is in it. */
+  private async harvestUnreadFor(acc: AccountState, block: bigint): Promise<boolean> {
+    try {
+      return await this.harvestReads.read(acc, Number(block))
+    } catch (e) {
+      logErr(`[engine ${acc.accountKey}]`, `what its harvests brought was not read, nothing is placed in this review: ${thrownSummary(e)}`)
+      return true
+    }
   }
 
   /** otto/mamoru#413: the savings books for a review (Observation.savings), storing any cut a balance below them takes. */
   private savingsForReview(acc: AccountState, balances: Observation['balances'], vaults: Observation['vaults'], block: bigint): Observation['savings'] | undefined {
     if (!this.savingsBooked(acc)) return undefined
     const read = { block: Number(block), usdc: balances[SAVINGS_ASSET], vaults: (vaults ?? []).map((v) => ({ name: v.name, shares: v.shares, assets: v.assets })) }
-    const r = clampSavings(this.harvestReads.books(acc, read.block), this.cfg.registry, read, acc.savingsCuts)
-    if (JSON.stringify(r.cuts) !== JSON.stringify(acc.savingsCuts ?? { epoch: r.cuts.epoch, cuts: [] })) {
-      acc.savingsCuts = r.cuts
+    // otto/mamoru#626: as in harvestedForReview, a cut comes from what the ledger has, never from what only a review read.
+    const { cuts } = clampSavings(this.harvestReads.ledger(acc, read.block), this.cfg.registry, read, acc.savingsCuts)
+    if (JSON.stringify(cuts) !== JSON.stringify(acc.savingsCuts ?? { epoch: cuts.epoch, cuts: [] })) {
+      acc.savingsCuts = cuts
       this.store.save()
     }
-    return savingsObs(r.books)
+    const books = savingsOf(this.harvestReads.books(acc, read.block), this.cfg.registry, { atBlock: read.block, rates: read.vaults, cuts })
+    return savingsObs(clipBooks(books, read.usdc, read.vaults))
   }
 
   /** otto/mamoru#618: the id of the newest choice of this account's owner, 0 without one. */
@@ -12381,7 +12396,7 @@ export class Operator {
         // The clamp to the balance is stored (acc.harvestedCut), so a dip lowers it for good (coordinator, #318).
         harvested: (balances, block) => this.harvestedForReview(acc, balances, block),
         // otto/mamoru#626: before the two books below it, which are made of what it reads.
-        harvestUnread: (block) => this.harvestReads.read(acc, Number(block)),
+        harvestUnread: (block) => this.harvestUnreadFor(acc, block),
         // otto/mamoru#413 (spec 012 savings-layer.md): the savings books from the stored ops at every review, within what
         // the Safe holds; a balance below them is stored as a cut (acc.savingsCuts), so it is never re-tagged later.
         savings: (balances, vaults, block) => this.savingsForReview(acc, balances, vaults, block),

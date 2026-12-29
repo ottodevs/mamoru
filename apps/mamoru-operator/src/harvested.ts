@@ -32,19 +32,21 @@ export const harvestKey = (o: Pick<StoredOp, 'txHash' | 'userOpHash'>): string =
 /**
  * otto/mamoru#626: the confirmed ops as every book counts them at `atBlock`. `early`: what a review read of a receipt before
  * the ledger stored it.
- * - A row's facts count only if they are of its own transaction and of a block no later than `atBlock`; the ledger's first.
+ * - A row's facts count only if they are of its own transaction and of a block no later than `atBlock`; the ledger's first. A
+ *   harvest or a sale with no userOp on its row has none: what is in its transaction can be another op's.
  * - Its block is the one of that receipt, which a row can lack or have from an inclusion that is no more.
- * - Rows that are the same operation count once (a retry can leave several): a userOp is one op, a Collect log one fee.
+ * - Rows of one step that are the same operation count once (a retry can leave several): a userOp is one op, a Collect log one
+ *   fee.
  */
 export function bookOps(ops: readonly StoredOp[], atBlock: number, early: (o: StoredOp) => OpFacts | undefined = () => undefined): StoredOp[] {
   const out: StoredOp[] = []
   const byUserOp = new Map<string, number>()
   for (const o of ops) {
     if (o.state !== 'confirmed') continue
-    const tx = o.txHash?.toLowerCase()
-    const facts = [o.facts, early(o)].find((f) => f && tx !== undefined && f.txHash?.toLowerCase() === tx && !(Number(f.block) > atBlock))
-    const row = { ...o, facts, block: facts?.block === undefined ? o.block : Number(facts.block) }
-    const userOp = o.opId.startsWith('eng-') ? o.userOpHash?.toLowerCase() : undefined
+    const tx = bringsHarvest(o) && !o.userOpHash ? undefined : o.txHash?.toLowerCase()
+    const facts = [o.facts, early(o)].find((f) => f && tx !== undefined && f.txHash?.toLowerCase() === tx && /^\d+$/.test(f.block ?? '') && Number(f.block) <= atBlock)
+    const row = { ...o, facts, block: facts ? Number(facts.block) : o.block }
+    const userOp = o.opId.startsWith('eng-') && o.userOpHash ? `${o.userOpHash.toLowerCase()} ${o.step}` : undefined
     const twin = userOp === undefined ? undefined : byUserOp.get(userOp)
     if (twin !== undefined) {
       if (!out[twin]!.facts && (facts || out[twin]!.block === undefined)) out[twin] = row
@@ -116,15 +118,17 @@ export type HarvestedCut = Record<string, { since: number; cut: string }>
 /**
  * The spec's rule made persistent: harvested = min(harvested, balance) at every observation, and what the clamp took off
  * is kept (`cut`, per token and accumulation `since`). The counter is the ops-derived amount less that cut, never above
- * the balance just read; a new accumulation (another `since`) starts with no cut. Returns the observation's value and the
- * cut to store (the caller saves it when it changed).
+ * the balance just read; a new accumulation (a later `since`) starts with no cut. One whose `since` is earlier than the cut's is
+ * the same, seen from a harvest before it that was not read when the cut was taken (otto/mamoru#626): the cut stays on it.
+ * Returns the observation's value and the cut to store (the caller saves it when it changed).
  */
 export function clampHarvested(derived: Harvested | null, balances: Partial<Record<RegistryName, bigint>>, stored: HarvestedCut = {}): { harvested: Harvested | null; cut: HarvestedCut } {
   if (derived === null) return { harvested: null, cut: stored }
   const out: Harvested = {}
   const cut: HarvestedCut = {}
   for (const [token, v] of Object.entries(derived) as [RegistryName, { amount: bigint; since: number }][]) {
-    const prior = stored[token]?.since === v.since ? BigInt(stored[token]!.cut) : 0n
+    const kept = stored[token]
+    const prior = kept && kept.since >= v.since ? BigInt(kept.cut) : 0n
     let amount = v.amount > prior ? v.amount - prior : 0n
     let taken = prior
     // A token the read did not return is not a dip: no cut grows from a missing entry.

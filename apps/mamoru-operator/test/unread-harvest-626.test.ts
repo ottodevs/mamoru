@@ -3,7 +3,7 @@
 import { afterEach, describe, expect, setSystemTime, spyOn, test } from 'bun:test'
 import { address, baseRegistry, entryPointV07Abi } from '@mamoru/registry'
 import { encodeAbiParameters, encodeEventTopics, parseAbi, TransactionReceiptNotFoundError, type Address, type Hex, type Log } from 'viem'
-import { HARVEST_ALERT_MS, HARVEST_SETTLED_MS, HarvestReads } from '../src/harvest-reads.ts'
+import { HARVEST_ALERT_MS, HARVEST_RETRY_MS, HARVEST_SETTLED_MS, HarvestReads } from '../src/harvest-reads.ts'
 import { bookOps, harvestedOf, unreadHarvests } from '../src/harvested.ts'
 import { collapseFailed, Operator } from '../src/operator.ts'
 import type { Relayer } from '../src/relayer.ts'
@@ -34,14 +34,14 @@ const sale = (n: number, amountIn: bigint, x: Partial<StoredOp> = {}) => harvest
 
 type Landed = { transactionHash: Hex; blockNumber: bigint; logs: Log[] }
 /** The operator with these ops, and a chain with these receipts. */
-function setup(ops: StoredOp[], x: { carried?: { storedId: string; nonce: bigint }[] } = {}) {
+function setup(ops: StoredOp[], x: { carried?: { storedId: string; nonce: bigint }[] } = {}, limitMs?: number) {
   const receipts = new Map<string, Landed>()
-  const chain = { reads: [] as string[], blocks: [] as bigint[], nonces: 0, down: false, nonce: 0n as bigint | null, gate: null as Promise<void> | null }
+  const chain = { reads: [] as string[], blocks: [] as bigint[], nonces: 0, down: false, broken: new Set<string>(), nonce: 0n as bigint | null | 'hangs', gate: null as Promise<void> | null }
   const client = {
     getTransactionReceipt: async ({ hash }: { hash: Hex }) => {
       chain.reads.push(hash)
       if (chain.gate) await chain.gate
-      if (chain.down) throw new Error('rpc down')
+      if (chain.down || chain.broken.has(hash)) throw new Error('rpc down')
       const r = receipts.get(hash)
       if (!r) throw new TransactionReceiptNotFoundError({ hash })
       return r
@@ -50,7 +50,7 @@ function setup(ops: StoredOp[], x: { carried?: { storedId: string; nonce: bigint
     readContract: async () => {
       chain.nonces++
       if (chain.nonce === null) throw new Error('rpc down')
-      return chain.nonce
+      return chain.nonce === 'hangs' ? new Promise(() => {}) : chain.nonce
     },
   }
   const acc = { accountKey: '5a7e6260', policyId: 'conservador-live-v8', active: true, ctx: { address: SAFE, ownerSigner: 'own' }, ops, ...(x.carried ? { carried: x.carried } : {}) } as unknown as AccountState
@@ -58,6 +58,7 @@ function setup(ops: StoredOp[], x: { carried?: { storedId: string; nonce: bigint
   const store = { state: { accounts: { [acc.accountKey]: acc } }, save: () => void saves++ } as unknown as StateStore
   const op = new Operator({ chainId: 8453, registry: baseRegistry } as never, client as never, { address: OTHER } as unknown as Relayer, store) as unknown as {
     harvestReads: HarvestReads
+    harvestUnreadFor(a: AccountState, block: bigint): Promise<boolean>
     savingsBooked(a: AccountState): boolean
     harvestedForReview(a: AccountState, b: object, block: bigint): object | null
     savingsForReview(a: AccountState, b: object, v: unknown[], block: bigint): { pending: bigint } | undefined
@@ -67,6 +68,7 @@ function setup(ops: StoredOp[], x: { carried?: { storedId: string; nonce: bigint
     stopLoop(key: string): void
   }
   op.savingsBooked = () => true
+  if (limitMs !== undefined) op.harvestReads = new HarvestReads(client as never, baseRegistry, 0, store.save, limitMs)
   const lines: string[] = []
   return {
     acc, chain, op, lines, client, saves: () => saves,
@@ -76,12 +78,14 @@ function setup(ops: StoredOp[], x: { carried?: { storedId: string; nonce: bigint
     review: async (block = 100, bal: object = { WETH: 10n ** 18n, USDC: 10n ** 9n }) => {
       const said = spyOn(console, 'error').mockImplementation((l: string) => void lines.push(l))
       try {
-        const unread = await op.harvestReads.read(acc, block)
+        const unread = await op.harvestUnreadFor(acc, BigInt(block))
         return { unread, harvested: op.harvestedForReview(acc, bal, BigInt(block)), pending: op.savingsForReview(acc, bal, [], BigInt(block))?.pending ?? 0n }
       } finally {
         said.mockRestore()
       }
     },
+    /** No receipt of this op any more. */
+    drops: (o: StoredOp) => receipts.delete(o.txHash!),
   }
 }
 const known = (weth: bigint, pending: bigint, since = T + 50) => ({ unread: false, harvested: weth ? { WETH: { amount: weth, since } } : {}, pending })
@@ -89,6 +93,8 @@ const known = (weth: bigint, pending: bigint, since = T + 50) => ({ unread: fals
 const stored = (o: StoredOp, logs: Log[], x: Partial<OpFacts> = {}): OpFacts => ({ ...factsFromLogs([...logs, userOp(o.userOpHash as Hex)], SAFE, BigInt(T + o.block!), o.userOpHash as Hex), txHash: o.txHash!, block: `${o.block}`, ...x })
 
 afterEach(() => void setSystemTime())
+/** The clock, `ms` later. */
+const pass = (ms: number) => void setSystemTime(new Date(Date.now() + ms))
 
 describe('the review right after a harvest', () => {
   test('knows both sides of it before the ledger does, and stores nothing', async () => {
@@ -179,30 +185,39 @@ describe('what cannot be read is unknown, never nothing', () => {
     const other = { transaction: { tx: h(9) }, op: { hash: h(9) }, account: { sender: OTHER }, later: { block: 101 } }
     for (const x of Object.values(other)) expect((await unknown((w, o) => w.lands(o, collect(700n, 30n), x))).r).toEqual(nothing)
   })
-  test('a row with no transaction; one stored with no hash of its own is read by any op of the Safe', async () => {
-    expect((await unknown((_, o) => void delete o.txHash)).r).toEqual(nothing)
-    expect((await unknown((_, o) => void delete o.userOpHash)).r).toEqual(known(700n, 30n))
-    expect((await unknown((w, o) => (delete o.userOpHash, w.lands(o, collect(700n, 30n), { sender: OTHER, hash: h(9) })))).r).toEqual(nothing)
+  test('a row with no transaction, or with no userOp of its own: neither is asked for, and the facts of the second one count for nothing', async () => {
+    for (const [x, why] of [[{ txHash: undefined }, 'its row has no transaction'], [{ userOpHash: undefined }, 'its row has no userOp']] as const) {
+      const { w, o, r } = await unknown((_, o) => void Object.assign(o, x))
+      expect(r).toEqual(nothing)
+      expect(w.chain.reads).toEqual([])
+      expect(w.lines).toEqual([expect.stringContaining(why)])
+      setSystemTime(new Date(o.harvestUnread!.since + HARVEST_ALERT_MS))
+      await w.review()
+      expect(w.lines[1]).toStartWith('[alert]')
+      o.facts = stored(harvest(50), collect(700n, 30n))
+      expect(await w.review()).toEqual(nothing)
+      setSystemTime()
+    }
+    // A swap that brings nothing into a book, or an owner's op, has no need of one.
+    const s = sale(60, 200n, { savingsIn: undefined, userOpHash: undefined })
+    expect(bookOps([{ ...s, facts: stored(s, []) }], 100)[0]!.facts).toBeDefined()
   })
-  test('what is known of the others goes beside it: the least there is, and no cut is stored meanwhile', async () => {
+  test('what is known of the others goes beside it: the least there is', async () => {
     const [a, b, s] = [harvest(50), harvest(55), sale(60, 100n)]
     const w = setup([a, b, s])
     w.lands(a, collect(700n, 30n))
     expect(await w.review()).toEqual({ unread: true, harvested: { WETH: { amount: 600n, since: T + 50 } }, pending: 30n })
-    const cut = { WETH: { since: T + 40, cut: '5' } }
-    w.acc.harvestedCut = structuredClone(cut)
-    expect((await w.review(100, { WETH: 200n, USDC: 10n ** 9n })).harvested).toEqual({ WETH: { amount: 200n, since: T + 50 } })
-    expect(w.acc.harvestedCut).toEqual(cut)
+    pass(HARVEST_RETRY_MS)
     w.lands(b, collect(1n, 1n))
     w.lands(s, [paid(9n)])
-    expect(await w.review(100, { WETH: 200n, USDC: 10n ** 9n })).toMatchObject({ unread: false, harvested: { WETH: { amount: 200n } }, pending: 40n })
-    expect(w.acc.harvestedCut).toEqual({ WETH: { since: T + 50, cut: '401' } })
+    expect(await w.review()).toEqual(known(601n, 40n))
   })
   test('a row with no block takes the one of its receipt; without a receipt its sale is still taken off', async () => {
     const [o, s] = [harvest(50, { block: undefined }), sale(60, 700n, { block: undefined })]
     const w = setup([o, s])
     w.lands(o, collect(900n, 30n), { block: 50 })
     expect(await w.review()).toEqual({ unread: true, harvested: { WETH: { amount: 200n, since: T + 50 } }, pending: 30n })
+    pass(HARVEST_RETRY_MS)
     w.lands(s, [paid(200n)], { block: 60 })
     expect(await w.review()).toEqual(known(200n, 230n))
   })
@@ -237,6 +252,14 @@ describe('the block of what is read is checked at every use', () => {
     o.facts = stored(o, logs, { txHash: h(9), block: '40' })
     expect(await w.review(60)).toEqual(known(700n, 30n))
   })
+  test('facts with no block, or with one that is no number, are of no review', () => {
+    for (const block of [undefined, '', 'x', '-1', '5e1', ' 50']) {
+      const o = harvest(50)
+      const f = stored(o, collect(700n, 30n), { block })
+      expect(unreadHarvests(bookOps([{ ...o, facts: f }], 100), 100).length).toBe(1)
+      expect(unreadHarvests(bookOps([o], 100, () => f), 100).length).toBe(1)
+    }
+  })
   test('one whose row says a later block than its receipt is in these balances', () => {
     const o = harvest(50, { block: 101 })
     expect(harvestedOf(bookOps([{ ...o, facts: stored(o, collect(7n, 0n), { block: '50' }) }], 100), baseRegistry, 100)).toMatchObject({ WETH: { amount: 7n } })
@@ -264,6 +287,7 @@ describe('rows that are the same operation count once', () => {
       const w = setup([o, { ...x }, { ...y }])
       w.lands(o, collect(700n, 30n))
       expect(await w.review()).toEqual({ unread: true, harvested: { WETH: { amount: 400n, since: T + 50 } }, pending: 30n })
+      pass(HARVEST_RETRY_MS)
       w.lands(s, [paid(200n)])
       expect(await w.review()).toEqual(known(400n, 230n))
     }
@@ -290,6 +314,12 @@ describe('rows that are the same operation count once', () => {
     b.facts = stored(b, logs)
     expect(said()).toEqual(['30', '30'])
   })
+  test('two rows of one userOp that are not the same step both count: the mint still ends what is left to sell', () => {
+    const [o, m] = [harvest(50), harvest(50, { opId: 'eng-1-1-op-51-enter_mint', kind: 'enter', step: 'enter_mint', savingsIn: undefined })]
+    o.facts = stored(o, collect(700n, 30n))
+    expect(harvestedOf(bookOps([o], 100), baseRegistry, 100)).toMatchObject({ WETH: { amount: 700n } })
+    expect(harvestedOf(bookOps([o, m], 100), baseRegistry, 100)).toEqual({})
+  })
   test('one collect on the rows of two ops of one transaction', () => {
     const logs = collect(700n, 30n)
     const [a, b] = [harvest(50), harvest(50, { opId: 'eng-1-2-op-3-harvest', userOpHash: h(77) })]
@@ -298,6 +328,70 @@ describe('rows that are the same operation count once', () => {
     expect(harvestedOf(books, baseRegistry, 100)).toMatchObject({ WETH: { amount: 700n } })
     expect(savingsOf(books, baseRegistry, { atBlock: 100 }).pending).toBe(30n)
   })
+})
+
+describe('a dip lowers what the ledger has for good, and nothing else', () => {
+  const holds = (WETH: bigint, USDC = 10n ** 9n) => ({ WETH, USDC })
+  test('while another harvest is not read: principal that comes back later is not harvested money', async () => {
+    const [a, b] = [harvest(50), harvest(55)]
+    a.facts = stored(a, collect(700n, 30n))
+    const w = setup([a, b])
+    expect(await w.review(100, holds(200n, 10n))).toEqual({ unread: true, harvested: { WETH: { amount: 200n, since: T + 50 } }, pending: 10n })
+    expect(w.acc).toMatchObject({ harvestedCut: { WETH: { since: T + 50, cut: '500' } }, savingsCuts: { cuts: [{ block: 100, usdc: '10' }] } })
+    expect(await w.review(101)).toEqual({ unread: true, harvested: { WETH: { amount: 200n, since: T + 50 } }, pending: 10n })
+    // What the other one brought, once read, goes on top of what is left.
+    pass(HARVEST_RETRY_MS)
+    w.lands(b, collect(40n, 4n))
+    expect(await w.review(102)).toEqual(known(240n, 10n))
+  })
+  test('of what only a review has read no cut is stored, and a receipt that changes leaves nothing behind', async () => {
+    const o = harvest(50)
+    const w = setup([o])
+    setSystemTime(new Date((T + 60) * 1_000))
+    w.lands(o, collect(700n, 30n))
+    expect(await w.review(100, holds(200n, 10n))).toEqual(known(200n, 10n))
+    expect(w.acc.harvestedCut).toBeUndefined()
+    expect(w.acc.savingsCuts).toBeUndefined()
+    expect(w.saves()).toBe(0)
+    // The same op in another block, with less in it.
+    w.lands(o, collect(300n, 20n), { block: 52 })
+    expect(await w.review(101)).toEqual(known(300n, 20n, T + 52))
+    // The ledger has it: from here on a dip is one of its own.
+    o.facts = stored(o, collect(300n, 20n))
+    await w.review(102, holds(100n, 5n))
+    expect(await w.review(103)).toEqual(known(100n, 5n))
+  })
+  test('a harvest from before the cut that is read after it does not undo it', async () => {
+    const [a, b] = [harvest(50), harvest(55)]
+    b.facts = stored(b, collect(700n, 30n))
+    const w = setup([a, b])
+    await w.review(100, holds(200n, 10n))
+    expect(w.acc.harvestedCut).toEqual({ WETH: { since: T + 55, cut: '500' } })
+    pass(HARVEST_RETRY_MS)
+    const logs = collect(40n, 4n)
+    w.lands(a, logs)
+    // Read by the review first, stored by the ledger later. The savings cut is what the Safe held at its block, after both.
+    expect(await w.review(101)).toEqual(known(240n, 10n))
+    a.facts = stored(a, logs)
+    expect(await w.review(102)).toEqual(known(240n, 10n))
+    expect(w.acc.harvestedCut).toEqual({ WETH: { since: T + 50, cut: '500' } })
+  })
+  test('a sale that may have landed is no dip', async () => {
+    const o = harvest(50)
+    o.facts = stored(o, collect(700n, 30n))
+    const s = sale(60, 500n, { state: 'submitted', block: undefined, txHash: undefined, nonce: '7', nonceKey: '3' })
+    const w = setup([o, s])
+    w.chain.nonce = (3n << 64n) | 8n
+    expect(await w.review(100, holds(200n))).toEqual({ unread: true, harvested: { WETH: { amount: 200n, since: T + 50 } }, pending: 30n })
+    expect(w.acc.harvestedCut).toBeUndefined()
+  })
+})
+
+test('a reader that throws does not end the review: it says so, and nothing is known', async () => {
+  const o = harvest(50, { state: 'submitted', block: undefined, nonce: 'not a number' })
+  const w = setup([o])
+  expect(await w.review()).toEqual({ unread: true, harvested: {}, pending: 0n })
+  expect(w.lines).toEqual([expect.stringContaining('what its harvests brought was not read, nothing is placed in this review: ')])
 })
 
 describe('what one review reads', () => {
@@ -311,9 +405,10 @@ describe('what one review reads', () => {
     expect(w.lines.filter((l) => l.includes('others are read first')).length).toBe(1)
     expect(await w.review()).toMatchObject({ unread: false, harvested: { WETH: { amount: BigInt(ops.length) } }, pending: BigInt(ops.length) })
   })
-  test('as many as it takes that never answer do not keep the next one from being read', async () => {
+  test('as many as it takes that always fail do not keep the next one from being read', async () => {
     const ops = many(FACTS_PER_TICK + 1)
     const w = setup(ops)
+    for (const o of ops.slice(0, -1)) w.chain.broken.add(o.txHash!)
     w.lands(ops.at(-1)!, collect(1n, 1n))
     expect((await w.review()).pending).toBe(0n)
     expect(await w.review()).toMatchObject({ unread: true, pending: 1n })
@@ -327,20 +422,117 @@ describe('what one review reads', () => {
   })
   test('side by side, and no longer than the limit: an answer that comes late is there for the next review', async () => {
     const ops = many(3)
-    const w = setup(ops)
+    const w = setup(ops, {}, 20)
     for (const o of ops) w.lands(o, collect(1n, 1n))
-    w.op.harvestReads = new HarvestReads(w.client as never, baseRegistry, 0, () => {}, 20)
     let open = () => {}
     w.chain.gate = new Promise((done) => (open = done))
     const at = performance.now()
     expect((await w.review()).unread).toBe(true)
     expect(performance.now() - at).toBeLessThan(1_000)
     expect(w.chain.reads.length).toBe(3)
-    expect(w.lines.every((l) => l.includes('no answer in 20 ms'))).toBe(true)
+    expect(w.lines.every((l) => l.includes('no answer in the 20 ms of a review'))).toBe(true)
     open()
     await Bun.sleep(1)
     w.chain.down = true
     expect(await w.review()).toMatchObject({ unread: false, pending: 3n })
+  })
+  test('nonces and receipts end together: with both hanging, a review takes the limit once', async () => {
+    const w = setup([harvest(50), harvest(60, { state: 'submitted', block: undefined, txHash: undefined, nonce: '7', nonceKey: '3' })], {}, 100)
+    w.chain.nonce = 'hangs'
+    w.chain.gate = new Promise(() => {})
+    const at = performance.now()
+    expect((await w.review()).unread).toBe(true)
+    expect(performance.now() - at).toBeLessThan(190)
+    expect(w.lines.length).toBe(2)
+  })
+  test('a nonce that hangs keeps no receipt from being read', async () => {
+    const o = harvest(50)
+    const w = setup([o, ...[3, 4, 5].map((lane) => harvest(60 + lane, { state: 'submitted', block: undefined, txHash: undefined, nonce: '7', nonceKey: `${lane}` }))], {}, 100)
+    w.lands(o, collect(700n, 30n))
+    w.chain.nonce = 'hangs'
+    expect((await w.review()).unread).toBe(true)
+    expect(w.chain.nonces).toBe(3)
+    // The receipt was asked for all the same.
+    expect((await w.review()).pending).toBe(30n)
+  })
+  test('one request of an op at a time: an answer from before never takes the place of a later one', async () => {
+    const o = harvest(50)
+    const w = setup([o], {}, 20)
+    w.lands(o, collect(700n, 30n))
+    let open = () => {}
+    w.chain.gate = new Promise((done) => (open = done))
+    for (const block of [100, 101, 102]) expect((await w.review(block)).unread).toBe(true)
+    expect(w.chain.reads.length).toBe(1)
+    w.chain.gate = null
+    open()
+    expect(await w.review(103)).toEqual(known(700n, 30n))
+    expect(w.chain.reads.length).toBe(1)
+  })
+  test('a receipt that is not found is asked for less and less often; one that is not of the op, of a settled block, once', async () => {
+    const o = harvest(50)
+    const w = setup([o])
+    const start = (T + 60) * 1_000
+    const asked: number[] = []
+    for (let s = 0; s <= 3_000; s++) {
+      setSystemTime(new Date(start + s * 1_000))
+      const n = w.chain.reads.length
+      expect((await w.review()).unread).toBe(true)
+      if (w.chain.reads.length > n) asked.push(s)
+    }
+    expect(asked).toEqual([0, 5, 15, 35, 75, 155, 315, 635, 1_235, 1_835, 2_435])
+    // An answer of another transaction says nothing of this one: as if not found.
+    w.lands(o, collect(700n, 30n), { tx: h(9) })
+    pass(HARVEST_SETTLED_MS)
+    const n = w.chain.reads.length
+    for (let i = 0; i < 3; i++) await w.review()
+    expect(w.chain.reads.length).toBe(n + 1)
+    w.lands(o, [], { hash: h(9) })
+    pass(HARVEST_SETTLED_MS)
+    await w.review()
+    pass(100 * HARVEST_SETTLED_MS)
+    expect((await w.review()).unread).toBe(true)
+    expect(w.chain.reads.length).toBe(n + 2)
+    expect(w.lines.at(-1)).toContain('its receipt does not have the op')
+  })
+  test('one that was found and is no more: unknown again, and asked for soon', async () => {
+    const o = harvest(50)
+    const w = setup([o])
+    setSystemTime(new Date((T + 60) * 1_000))
+    for (const wait of [HARVEST_RETRY_MS, 2 * HARVEST_RETRY_MS]) {
+      expect((await w.review()).unread).toBe(true)
+      pass(wait)
+    }
+    w.lands(o, collect(700n, 30n))
+    expect(await w.review()).toEqual(known(700n, 30n))
+    w.drops(o)
+    expect((await w.review()).unread).toBe(true)
+    w.lands(o, collect(700n, 30n))
+    pass(HARVEST_RETRY_MS)
+    expect(await w.review()).toEqual(known(700n, 30n))
+  })
+  test('one that is not of the op, of a young block, is asked for at each review', async () => {
+    const o = harvest(50)
+    const w = setup([o])
+    setSystemTime(new Date((T + 60) * 1_000))
+    w.lands(o, [], { hash: h(9) })
+    for (let i = 0; i < 3; i++) expect((await w.review()).unread).toBe(true)
+    expect(w.chain.reads.length).toBe(3)
+    // Gone from there, it waits as any other that is not found.
+    w.drops(o)
+    for (let i = 0; i < 3; i++) await w.review()
+    expect(w.chain.reads.length).toBe(4)
+    pass(HARVEST_RETRY_MS)
+    w.lands(o, collect(700n, 30n))
+    expect(await w.review()).toEqual(known(700n, 30n))
+  })
+  test('an op that leaves the account while it is waited for says why again when it is back', async () => {
+    const o = harvest(50, { txHash: undefined })
+    const w = setup([o])
+    for (const ops of [[o], [], [o]]) {
+      w.acc.ops = ops
+      await w.review()
+    }
+    expect(w.lines.length).toBe(2)
   })
   test('nothing is kept of an op that is no longer on the account, nor of a stopped engine', async () => {
     const o = harvest(50)
@@ -368,6 +560,7 @@ describe('no silent hold', () => {
     expect(w.lines[0]).toContain(`${a.opId}: what this harvest brought is not known, nothing is placed until it is: its receipt is not found`)
     expect(w.lines[1]).toContain(`${b.opId}: what this harvest brought is not known, nothing is placed until it is: its row has no transaction`)
     w.chain.down = true
+    pass(HARVEST_RETRY_MS)
     await w.review()
     expect(w.lines.slice(2)).toEqual([expect.stringContaining('its receipt was not read: rpc down')])
     w.chain.down = false
@@ -397,6 +590,7 @@ describe('no silent hold', () => {
     expect((await w.review()).unread).toBe(true)
     expect(alerts().length).toBe(1)
     expect(w.saves()).toBe(2)
+    pass(HARVEST_RETRY_MS)
     w.lands(o, collect(700n, 30n))
     expect(await w.review()).toEqual(known(700n, 30n))
     expect(o.harvestUnread).toBeUndefined()
@@ -417,6 +611,19 @@ describe('a harvest signed by an engine that stopped before it knew how it ended
     w.chain.nonce = null
     expect((await w.review()).unread).toBe(true)
     expect(w.lines[1]).toContain('whether it landed was not read: rpc down')
+  })
+  test('any of its signed copies may be the one: those of its row, those of before, and those still watched', async () => {
+    // Signed at 7 and again at 8: 7 landed, so the account's next nonce is 8.
+    const copies = { nonces: ['7', '8'], nonce: '8' }
+    for (const [x, carried] of [[copies, undefined], [{ nonce: '8' }, [at(7)]], [copies, [at(8)]], [{ nonce: '7' }, [at(8)]]] as const) {
+      const o = out(x as Partial<StoredOp>)
+      const w = setup([o], carried ? { carried: carried.map((nonce) => ({ storedId: o.opId, nonce })) } : {})
+      w.chain.nonce = at(7)
+      expect((await w.review()).unread).toBe(false)
+      w.chain.nonce = at(8)
+      expect((await w.review()).unread).toBe(true)
+      expect(w.chain.nonces).toBe(2)
+    }
   })
   test('another op has its nonce: it did not land; no nonce at all: not known', async () => {
     const w = setup([out(), sale(60, 1n, { savingsIn: undefined, nonce: '7', nonceKey: '3' })])
@@ -439,6 +646,7 @@ describe('a harvest signed by an engine that stopped before it knew how it ended
     const o = out({ block: 50, txHash: h(50) })
     const w = setup([o])
     expect((await w.review()).unread).toBe(true)
+    pass(HARVEST_RETRY_MS)
     w.lands(o, collect(700n, 30n))
     expect(await w.review()).toEqual(known(700n, 30n))
     expect((await w.review(49)).unread).toBe(false)
@@ -454,7 +662,7 @@ describe('a harvest signed by an engine that stopped before it knew how it ended
     expect(await w.review()).toEqual(known(700n, 30n))
   })
   test('a closed row whose signed copy is still watched; the copies of one lane cost one read', async () => {
-    const [a, b] = [out({ state: 'failed' }), out({ opId: 'eng-1-1-op-51-harvest', state: 'failed', userOpHash: h(77) })]
+    const [a, b] = [out({ state: 'failed' }), out({ opId: 'eng-1-1-op-51-harvest', state: 'failed', userOpHash: h(77), nonce: '9' })]
     const w = setup([a, b], { carried: [{ storedId: a.opId, nonce: at(7) }, { storedId: b.opId, nonce: at(9) }] })
     w.chain.nonce = at(8)
     expect((await w.review()).unread).toBe(true)

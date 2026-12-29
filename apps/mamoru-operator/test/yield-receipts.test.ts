@@ -5,7 +5,7 @@ import { livePool } from '../src/chain.ts'
 import type { StoredOp } from '../src/state.ts'
 import type { Snapshot } from '../src/snapshot.ts'
 import { yieldFee } from '../src/yield-fee.ts'
-import { dayReceipts, factsFromLogs, FACTS_PER_TICK, FACTS_VERSION, incomeEvents, keepPrices, needsFacts, priceFees, PROPOSAL_STALE_MS, swapQuoteOf, vaultWire, withReceipts, type OpFacts } from '../src/yield-receipts.ts'
+import { dayReceipts, factsFromLogs, factsOfReceipt, FACTS_PER_TICK, FACTS_VERSION, incomeEvents, keepPrices, needsFacts, priceFees, PROPOSAL_STALE_MS, swapQuoteOf, vaultWire, withReceipts, type OpFacts } from '../src/yield-receipts.ts'
 
 const SAFE = '0x1111111111111111111111111111111111111111' as Address
 const OTHER = '0x2222222222222222222222222222222222222222' as Address
@@ -329,6 +329,20 @@ describe('withReceipts', () => {
     expect(await read({ logs: [userOp(SAFE, 3n, uo)] })).toMatchObject({ facts: { txHash: '0x01', gasWei: '3', block: '9' }, misses: undefined })
     // An owner's transaction has no userOp of its own.
     expect((await read({ logs: [] }, op('own-1', undefined, '0x01'))).facts).toBeDefined()
+  })
+
+  test('otto/mamoru#626: a row that moves on to another transaction, or another userOp, while its block is read gets no facts of the first', async () => {
+    const [uo, next] = [`0x${'0a'.repeat(32)}` as Hex, `0x${'0b'.repeat(32)}` as Hex]
+    for (const move of [{ txHash: '0x02' }, { userOpHash: next }] as Partial<StoredOp>[]) {
+      const row = { ...op('eng-1', undefined, '0x01'), userOpHash: uo } as StoredOp
+      const receipt = async (h: Hex) => ({ transactionHash: h, blockNumber: 9n, logs: [userOp(SAFE, h === '0x01' ? 3n : 4n, h === '0x01' ? uo : row.userOpHash)] })
+      await withReceipts(snapshot(), one([row]), receipt, async () => (Object.assign(row, move), T), SAFE_BLOCK)
+      expect(row.facts).toBeUndefined()
+      expect(row.factsMisses).toBeUndefined()
+    }
+    // The transaction of the facts is the one of the receipt they were read from.
+    const row = { ...op('eng-1', undefined, '0x01'), userOpHash: uo } as StoredOp
+    expect(factsOfReceipt(row, { transactionHash: '0x07', blockNumber: 9n, logs: [userOp(SAFE, 3n, uo)] }, SAFE, T, baseRegistry)).toMatchObject({ txHash: '0x07', block: '9' })
   })
 
   test('otto/mamoru#626: a confirmed row with no block gets the one of its receipt; no other row does', async () => {
