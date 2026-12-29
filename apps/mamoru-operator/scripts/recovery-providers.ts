@@ -18,6 +18,9 @@ import { independentOf, rpcOperators, WITNESSES_NEEDED } from '../src/recovery-w
 import { registrableDomain } from '../src/rpc-proxy.ts'
 
 type Checked = { what: string; ok: boolean; why?: string }
+type Block = { number: bigint; hash: Hex }
+/** One provider: asked one thing at a time, and with several requests in one batch. */
+type Clients = { one: PublicClient; batched: PublicClient }
 type Chain = {
   multicall: `0x${string}`
   /** Finality in blocks behind the head: less is a provider that calls its head final. */
@@ -64,6 +67,7 @@ export function category(e: unknown): string {
     // `message` has the request in it, URL and parameters: only what the provider said counts.
     text += ` ${typeof x.details === 'string' ? x.details : ''} ${c instanceof BaseError || typeof x.message !== 'string' ? '' : x.message}`
     if (/Timeout/.test(x.name ?? '')) name = 'timeout'
+    if (x.name === 'BlockNotFoundError') name = 'it has no block there'
     return false
   })
   if (status === 429 || code === 429 || code === -32005 || LIMITED.test(text)) return 'rate limited or out of quota'
@@ -75,10 +79,45 @@ export function category(e: unknown): string {
   return code !== undefined ? `JSON-RPC error ${code}` : 'no connection'
 }
 
-/** Every read, in order. `pause`: between the two reads of the same block's state. */
-export async function checkProvider(client: PublicClient, chainId: number, safe: `0x${string}`, pause: () => Promise<unknown>): Promise<Checked[]> {
+/** How many times a provider is asked what is final. The middle answer counts, so it is odd. */
+const ASKS = 7
+/** Of the blocks a provider called final, the last ones that are asked for again: of itself later, and of the others. */
+const ASKED_AGAIN = 3
+
+/**
+ * How far behind its head the block that a provider calls final is, and that block. Both in one batch, the final one first: a node
+ * that calls its head final is then under one block away. A provider that takes no batch is asked one by one between two heads,
+ * and an ask counts only while the chain moved less than `least`, or its head could not be told from what it calls final.
+ */
+async function finality({ one, batched }: Clients, least: bigint): Promise<{ behind: bigint; final: Block; latest: bigint }[]> {
+  const told: { behind: bigint; final: Block; latest: bigint }[] = []
+  let together = true
+  for (let tries = 0; told.length < ASKS; tries++) {
+    if (tries === 40) throw new Said('too slow, or behind itself: a block it calls final cannot be told from its head')
+    const both = together ? await Promise.all([batched.getBlock({ blockTag: 'finalized' }), batched.getBlock()]).catch(() => null) : null
+    together = !!both
+    const before = both ? null : (await one.getBlock()).number
+    const { number, hash } = both ? both[0] : await one.getBlock({ blockTag: 'finalized' })
+    const { number: latest } = both ? both[1] : await one.getBlock()
+    if (number === null || latest === null || !hash) throw new Said('no number or hash')
+    if (before !== null && (latest < before || latest - before >= least)) continue
+    told.push({ behind: latest - number, final: { number, hash }, latest })
+  }
+  return told
+}
+
+/** `blocks`, as this provider answers for their numbers now: null when each has the same hash, else the first that has another. */
+async function another(client: PublicClient, blocks: readonly Block[]): Promise<bigint | null> {
+  for (const b of blocks) if ((await client.getBlock({ blockNumber: b.number })).hash !== b.hash) return b.number
+  return null
+}
+
+/** Every read, in order, and the last blocks it called final. `pause`: before a block, and its state, is asked for again. */
+export async function checkProvider(clients: Clients, chainId: number, safe: `0x${string}`, pause: () => Promise<unknown>): Promise<{ checked: Checked[]; finals: Block[] }> {
   const chain = CHAINS[chainId]!
+  const client = clients.one
   const out: Checked[] = []
+  let finals: Block[] = []
   const step = async <T>(what: string, run: () => Promise<T>): Promise<T | null> => {
     try {
       const v = await run()
@@ -98,7 +137,7 @@ export async function checkProvider(client: PublicClient, chainId: number, safe:
     if (!b.hash || b.number === null) throw new Said('no hash or number')
     return { hash: b.hash, number: b.number }
   })
-  if (!head) return out
+  if (!head) return { checked: out, finals }
   const at = { blockHash: head.hash, requireCanonical: true } as const
   /** The requests by hash it answered for a block it has. One it never answers says nothing when it refuses it for another. */
   const answered = { code: false, call: false, nonce: false }
@@ -120,8 +159,30 @@ export async function checkProvider(client: PublicClient, chainId: number, safe:
     if (!before.hash || (await number(before.hash)) !== head.number - 3n) throw new Said('it ran in another block')
     answered.call = true
   })
+  const asked = await step('finalized block', () => finality(clients, chain.least))
+  let now: { behind: bigint; final: Block; latest: bigint } | undefined
+  if (asked) {
+    finals = [...new Map(asked.map((a) => [a.final.hash, a.final])).values()].slice(-ASKED_AGAIN)
+    const sorted = [...asked].sort((a, b) => Number(a.behind - b.behind))
+    now = sorted[(ASKS - 1) / 2]!
+    // The middle of them: a provider of several nodes that are not at one block is off by one now and then, to either side.
+    const { behind } = now
+    const [least, most] = [sorted[0]!.behind, sorted.at(-1)!.behind]
+    const under = asked.filter((a) => a.behind < chain.least).length
+    out.push({
+      what: `finality is ${behind} blocks behind the head (${least} to ${most} in ${ASKS} asks${least < 0n ? ': its nodes are not at one block' : ''})`,
+      ok: behind >= chain.least && behind <= chain.most,
+      ...(behind < chain.least ? { why: `under ${chain.least} in ${under} of them: it calls blocks final that are not, or its nodes are not at one block` } : behind > chain.most ? { why: `over ${chain.most}` } : {}),
+    })
+  }
   await pause()
   await step('state of the same block, later', state)
+  // What finality is for: the block it called final is the one it has at that height afterwards.
+  if (finals.length)
+    await step('the blocks it called final are the same, later', async () => {
+      const n = await another(client, finals)
+      if (n !== null) throw new Said('another block at a height it had called final')
+    })
   const unknown = keccak256(toHex(`mamoru: no block has this hash ${head.hash}`))
   const refuses = async (request: keyof typeof answered, run: () => Promise<unknown>) => {
     if (!answered[request]) throw new Said('not asked: it fails the same request for a block it has')
@@ -132,42 +193,43 @@ export async function checkProvider(client: PublicClient, chainId: number, safe:
   await step('code at a hash no block has is refused', () => refuses('code', () => client.getCode({ address: safe, blockHash: unknown, requireCanonical: true })))
   await step('a call at a hash no block has is refused', () => refuses('call', () => number(unknown)))
   await step('a nonce at a hash no block has is refused', () => refuses('nonce', () => client.getTransactionCount({ address: safe, blockHash: unknown, requireCanonical: true })))
-  // Between two heads. One that calls its head final answers with a block of between them, and an honest one with one `least`
-  // before the second at most: the two are told apart while the chain moves less than that meanwhile. The least of five counts.
-  const now = await step('finalized block', async () => {
-    let least: { final: bigint; hash: Hex; latest: bigint } | undefined
-    for (let tries = 0, told = 0; told < 5; tries++) {
-      if (tries === 40) throw new Said('too slow, or behind itself: a block it calls final cannot be told from its head')
-      const { number: before } = await client.getBlock()
-      const { number: final, hash } = await client.getBlock({ blockTag: 'finalized' })
-      const { number: latest } = await client.getBlock()
-      if (before === null || final === null || latest === null || !hash) throw new Said('no number or hash')
-      if (latest < before || latest - before >= chain.least) continue
-      told++
-      if (!least || latest - final < least.latest - least.final) least = { final, hash, latest }
-    }
-    return least!
-  })
-  if (now) {
-    const behind = now.latest - now.final
-    out.push({ what: `finality is ${behind} blocks behind the head`, ok: behind >= chain.least && behind <= chain.most, ...(behind < chain.least ? { why: `under ${chain.least}: it calls blocks final that are not, or its nodes are not at one block` } : behind > chain.most ? { why: `over ${chain.most}` } : {}) })
-    if (chain.stateAtFinal)
-      await step('state and nonces of the final block by its hash', async () => {
-        const final = { blockHash: now.hash, requireCanonical: true } as const
-        const [code] = await Promise.all([client.getCode({ address: safe, ...final }), client.getTransactionCount({ address: safe, ...final })])
-        if (!code || code === '0x') throw new Said('no Safe there: name one deployed before it')
-      })
+  if (now && chain.stateAtFinal) {
+    const final = { blockHash: now.final.hash, requireCanonical: true } as const
+    await step('state and nonces of the final block by its hash', async () => {
+      const [code] = await Promise.all([client.getCode({ address: safe, ...final }), client.getTransactionCount({ address: safe, ...final })])
+      if (!code || code === '0x') throw new Said('no Safe there: name one deployed before it')
+    })
   }
   await step('header of a block that old, by number', async () => {
     const n = (now?.latest ?? head.number) - chain.most
     const b = await client.getBlock({ blockNumber: n })
     if (b.number !== n || !b.hash) throw new Said('another block, or no hash')
   })
+  return { checked: out, finals }
+}
+
+/**
+ * The blocks each provider called final, asked of the others: one more than itself has to have the same, and none another. Each is
+ * a line of its own, for the provider that called them final. One that does not answer, or is not there yet, is left out.
+ */
+async function shared(all: readonly { client: PublicClient; finals: readonly Block[] }[]): Promise<Checked[]> {
+  const out: Checked[] = []
+  for (const [i, { finals }] of all.entries()) {
+    if (!finals.length || all.length < 2) continue
+    const [same, other]: [number[], number[]] = [[], []]
+    for (const [j, { client }] of all.entries()) {
+      if (j === i) continue
+      const n = await another(client, finals).catch(() => undefined)
+      if (n !== undefined) (n === null ? same : other).push(j + 1)
+    }
+    const what = `the blocks provider ${i + 1} calls final are the same at another provider`
+    out.push(other.length ? { what, ok: false, why: `another block at provider ${other.join(', ')}` } : same.length ? { what: `${what}: ${same.join(', ')}`, ok: true } : { what, ok: false, why: 'no other provider answered' })
+  }
   return out
 }
 
 /** Every line this prints, and whether all is well. */
-export async function run(argv: readonly string[], env: Readonly<Record<string, string | undefined>>, print: (line: string) => void, connect = (url: string) => createPublicClient({ transport: http(url, { timeout: 15_000, retryCount: 0 }) }) as PublicClient): Promise<boolean> {
+export async function run(argv: readonly string[], env: Readonly<Record<string, string | undefined>>, print: (line: string) => void, connect = (url: string, batch = false) => createPublicClient({ transport: http(url, { timeout: 15_000, retryCount: 0, ...(batch ? { batch: { batchSize: 2, wait: 0 } } : {}) }) }) as PublicClient): Promise<boolean> {
   const arg = (name: string): string | undefined => {
     const i = argv.indexOf(name)
     return i >= 0 ? argv[i + 1] : undefined
@@ -184,21 +246,27 @@ export async function run(argv: readonly string[], env: Readonly<Record<string, 
   if (!urls.every((u) => URL.canParse(u))) throw new Said('an RPC URL in the environment is not a URL')
   const operators = rpcOperators(env.MAMORU_RPC_OPERATORS)
   let bad = 0
+  const all: { client: PublicClient; finals: Block[] }[] = []
   for (const [i, url] of urls.entries()) {
-    const said = await checkProvider(connect(url), chainId, getAddress(safe), () => Bun.sleep(wait * 1000))
+    const client = connect(url)
+    const { checked: said, finals } = await checkProvider({ one: client, batched: connect(url, true) }, chainId, getAddress(safe), () => Bun.sleep(wait * 1000))
+    all.push({ client, finals })
     const ok = said.every((s) => s.ok)
     bad += ok ? 0 : 1
     print(`${ok ? 'ok  ' : 'FAIL'} provider ${i + 1}${i < upstream.length ? ', the upstream' : ''}: ${operators.get(registrableDomain(new URL(url).hostname)) ?? 'run by nobody named in MAMORU_RPC_OPERATORS'}`)
     for (const s of said) print(`     ${s.ok ? 'ok  ' : 'FAIL'} ${s.what}${s.why ? `: ${s.why}` : ''}`)
   }
   print(`chain ${chainId}: ${urls.length - bad} of ${urls.length} providers pass`)
-  if (chainId === 1) return !bad
+  const agreed = await shared(all)
+  for (const s of agreed) print(`${s.ok ? 'ok  ' : 'FAIL'} ${s.what}${s.why ? `: ${s.why}` : ''}`)
+  const well = !bad && agreed.every((s) => s.ok)
+  if (chainId === 1) return well
   const { witnesses, unknown } = independentOf(upstream, trusted.map((url) => ({ url })), operators)
   const independent = [...new Set(witnesses.map((w) => w.operator))]
   const enough = independent.length >= WITNESSES_NEEDED
   if (unknown.length) print('FAIL the upstream is run by nobody named in MAMORU_RPC_OPERATORS: any other provider could be the same company, so none counts')
   print(`${enough ? 'ok  ' : 'FAIL'} independent operators to confirm a recovery, the upstream's not counted: ${independent.length}${independent.length ? ` (${independent.join(', ')})` : ''}, ${WITNESSES_NEEDED} needed`)
-  return !bad && enough
+  return well && enough
 }
 
 if (import.meta.main) {
