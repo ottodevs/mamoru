@@ -706,6 +706,20 @@ contract MamoruActionPolicyV5Test is V5Fixture {
         assertEq(left, 999e6 - 5, "the budget token itself is exact");
     }
 
+    /// The same with the budget token as token0 and the dust sold as token1.
+    function test_dustIsCharged_budgetInToken0() public {
+        _deploy(3000, 60);
+        pool.rest(990352031428304219919299379200000000, 4531159579271300323); // USDC(6)/WMON(18), about 0.0064 USDC
+        _enable(BAND, false, 1_000e6);
+        (uint256 minOut,) = policy.swapBounds(account, address(pool), T1, 1e13);
+        assertEq(minOut, 1);
+        for (uint256 k; k < 5; k++) {
+            assertEq(_swap(false, 1e13), 0);
+        }
+        (uint256 left,) = policy.budgetLeft(account, address(pool));
+        assertEq(left, 1_000e6 - 5, "one unit each");
+    }
+
     // ================================================================ several accounts
 
     /// The bound is one account's. K of them, the same key behind all, each take their operation in one bundle, on one
