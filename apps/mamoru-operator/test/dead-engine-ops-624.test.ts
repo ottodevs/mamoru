@@ -652,10 +652,11 @@ describe('one provider serves the final block', () => {
     await w.look()
     const kept = structuredClone(sent.stranded!)
     w.chain.pages.length = 0
+    const op = w.op as unknown as Operator
     let at = Date.now()
     const tick = async () => {
-      w.op.tickStranded!((at += 600_000))
-      await w.op.settleStranded!(w.acc)
+      op.tickStranded((at += 600_000))
+      await op.settleStranded(w.acc)
     }
     const lines = await logged(async () => {
       for (let k = 0; k < 6; k++) await tick()
