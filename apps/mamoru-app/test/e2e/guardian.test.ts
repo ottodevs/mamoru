@@ -1,11 +1,13 @@
 import { describe, expect, test } from 'bun:test'
 import { getAddress } from 'viem'
 import { addOwnerTx, safeTxHashOf } from '@mamoru/account/backup-owner'
-import { cancelRecoveryTx, guardianChangeTx, guardianSetupTx, RECOVERY_MODULE, type GuardianStatusJson } from '@mamoru/account/guardian'
+import { cancelRecoveryTx, guardianChangeTx, guardianSetupTx, RECOVERY_MODULE, revokeGuardianTx, type GuardianStatusJson } from '@mamoru/account/guardian'
 import type { Address } from '@mamoru/domain'
 import { baseRegistry } from '@mamoru/registry'
+import { ApiRequestError } from '../../src/web/api/client.ts'
 import { approveCancel, checkCancelPrepared, NO_CREDENTIAL, NOT_CONFIRMED, prepareCancel } from '../../src/web/lib/account-security.ts'
 import { checkPrepared, type GuardianToSign } from '../../src/web/lib/guardian.ts'
+import { approveRemoval } from '../../src/web/lib/signers.ts'
 
 // otto/mamoru#512: the browser checks a guardian prepare again before the passkey is asked.
 const SAFE = getAddress('0x5262a1b0c0ffee00000000000000000000025ed0')
@@ -249,6 +251,9 @@ describe('otto/mamoru#615: a set-up whose answer is lost is told as what the acc
     expect(await run(() => json({ error: 'no answer from the operator', code: 'OPERATOR_TIMEOUT' }, 503), [() => json(on({ guardians: [] })), () => json(on())])).toEqual({ error: null, reads: 2 })
     expect(await run(() => new Response('no', { status: 401 }), [() => json(on({ guardians: [] }))])).toEqual({ error: 'HTTP 401', reads: 1 })
   })
+  test('a 200 with nothing in it says nothing either', async () => {
+    expect(await run(() => new Response('', { status: 200 }), [() => json(on({ guardians: [] })), () => json(on())])).toEqual({ error: null, reads: 2 })
+  })
   test('a refusal with its code is told as it is, after one look', async () => {
     const refusal = () => json({ error: 'that approval expired, tap again', code: 'PREPARE_EXPIRED' }, 410)
     expect(await run(refusal, [() => json(on({ guardians: [] }))])).toEqual({ error: 'that approval expired, tap again', reads: 1 })
@@ -289,15 +294,63 @@ describe('otto/mamoru#615: a set-up whose answer is lost is told as what the acc
   })
 })
 
-describe('otto/mamoru#615: a cancel refused by a node that is behind', () => {
-  test('goes once more with the same approval; still no recovery there, it says so', async () => {
-    const { sendApproval } = await import('../../src/web/lib/owner-flow.ts')
-    const { ApiRequestError } = await import('../../src/web/api/client.ts')
-    const none = () => Promise.reject(new ApiRequestError(409, { error: 'that recovery is not waiting any more', code: 'NO_RECOVERY_PENDING' }))
-    let n = 0
-    expect(await sendApproval(() => (n++ ? Promise.resolve('done') : none()), 1)).toBe('done')
-    n = 0
-    await expect(sendApproval(() => (n++, none()), 1)).rejects.toThrow('not waiting any more')
-    expect(n).toBe(2)
+describe('otto/mamoru#615: a cancel or a removal refused by a node that is behind', () => {
+  const answer = { state: 'done' as const, status: {} as GuardianStatusJson }
+  /** Runs `fn` with a passkey that answers, and says how many times it was asked. */
+  async function withPasskey(fn: () => Promise<unknown>): Promise<{ said: unknown; prompts: number }> {
+    const g = globalThis as Record<string, unknown>
+    const before = { pkc: g.PublicKeyCredential, location: g.location, credentials: Object.getOwnPropertyDescriptor(navigator, 'credentials') }
+    const bytes = (...b: number[]) => new Uint8Array(b).buffer
+    let prompts = 0
+    g.PublicKeyCredential = class {}
+    g.location = { hostname: 'app.mamoru.lol' }
+    const get = async () => (prompts++, { rawId: bytes(1), response: { authenticatorData: bytes(1), clientDataJSON: bytes(2), signature: bytes(3) } })
+    Object.defineProperty(navigator, 'credentials', { configurable: true, value: { get } })
+    try {
+      return { said: await fn().catch((e: Error) => e.message), prompts }
+    } finally {
+      g.PublicKeyCredential = before.pkc
+      g.location = before.location
+      if (before.credentials) Object.defineProperty(navigator, 'credentials', before.credentials)
+      else delete (navigator as unknown as Record<string, unknown>).credentials
+    }
+  }
+  /** An operator that refuses `times` times. `sent` keeps what it was given. */
+  const operator = (times: number, code: string, error = 'approve again') => {
+    const sent: unknown[] = []
+    const take = async (_k: string, sig: unknown) => {
+      if (sent.push(sig) <= times) throw new ApiRequestError(409, { error, code })
+      return answer
+    }
+    return { sent, guardianCancel: take, guardianRemove: take, signerRemove: async () => Promise.reject(new Error('not this one')) }
+  }
+  const later = new Date(Date.now() + 60_000).toISOString()
+  const cancel = { module: LONG, prepared: { ...as('cancel', cancelRecoveryTx(2n, LONG)), module: LONG, expiresAt: later } }
+  const removal = {
+    kind: 'recovery-file' as const,
+    guardian: FILE,
+    guardians: [FILE],
+    prepared: { ...as('setup', revokeGuardianTx(getAddress(`0x${'0'.repeat(39)}1`), FILE, 0n, 2n, RECOVERY_MODULE)), action: 'remove' as const, module: RECOVERY_MODULE, expiresAt: later },
+  }
+  const runs = {
+    cancel: (o: ReturnType<typeof operator>) => approveCancel(o, 'k', SAFE, cancel, 'AQ', Date.now(), 1),
+    removal: (o: ReturnType<typeof operator>) => approveRemoval(o, 'k', SAFE, removal, 'AQ', Date.now(), 1),
+  }
+
+  for (const [name, code] of [['cancel', 'NO_RECOVERY_PENDING'], ['cancel', 'GUARDIAN_STALE'], ['removal', 'RECOVERY_PENDING'], ['removal', 'GUARDIAN_STALE']] as const) {
+    test(`${name}, ${code}: once more with the same signature, one prompt; refused again it is told`, async () => {
+      const once = operator(1, code)
+      expect(await withPasskey(() => runs[name](once))).toEqual({ said: answer, prompts: 1 })
+      expect(once.sent).toHaveLength(2)
+      expect(once.sent[1]).toEqual(once.sent[0])
+      const always = operator(9, code)
+      expect(await withPasskey(() => runs[name](always))).toEqual({ said: 'approve again', prompts: 1 })
+      expect(always.sent).toHaveLength(2)
+    })
+  }
+  test('an approval the operator says is used up is not sent again', async () => {
+    const o = operator(9, 'NO_RECOVERY_PENDING', 'the cancel did not go through, and the approval is used up')
+    expect((await withPasskey(() => runs.cancel(o))).said).toContain('used up')
+    expect(o.sent).toHaveLength(1)
   })
 })

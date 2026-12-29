@@ -191,7 +191,13 @@ export function SignersList({ accountKey, address, status, act, onChanged, guard
     mod &&
     address &&
     step(signersCopy.waitingPasskey, async () => {
-      await mod.approveRemoval(api, accountKey, address, ready, credential)
+      try {
+        await mod.approveRemoval(api, accountKey, address, ready, credential)
+      } catch (e) {
+        // Refused, it may be gone by now (another tab): the account is read again.
+        onChanged()
+        throw e
+      }
       return ready.kind === 'owner' ? followOrDone(mod, address, signersCopy.removed) : finished(target?.kind !== 'recovery-file' ? signersCopy.fileRemoved : target.team ? signersCopy.teamRemoved : target.found ? signersCopy.foundRemoved : signersCopy.fileRemoved)
     })
   const approveFollow = (f: ReadyFollow) =>

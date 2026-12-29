@@ -9,7 +9,7 @@ import { guardianChangeProblem, preparedGuardianChange, preparedWaitMismatch, re
 import { unknownGuardians } from '@mamoru/account/security'
 import { registryFor } from '@mamoru/registry'
 import { recoveryFileProof, type Challenge } from './backup-owner.ts'
-import { sendApproval, toldNotSent } from './owner-flow.ts'
+import { sendApproval, toldUnchanged } from './owner-flow.ts'
 import { askedFor, passkeyHint, signOwnerTx } from './passkey-sign.ts'
 import { parseKeystore, type Progress } from './recovery-file.ts'
 
@@ -184,7 +184,7 @@ export async function sendAndConfirm(accountKey: string, ready: Pick<ReadyGuardi
     await sendApproval(() => sendGuardianSetup(accountKey, signature), waitMs)
   } catch (e) {
     const status = (e as { status?: unknown } | null)?.status
-    const refused = toldNotSent(e) || (typeof status === 'number' && status < 500)
+    const refused = toldUnchanged(e) || (typeof status === 'number' && status >= 400 && status < 500)
     for (let i = 0; i < (refused ? 1 : 5); i++) {
       if (i) await new Promise((r) => setTimeout(r, waitMs))
       if (await guardianIsOn(accountKey, ready.module, ready.guardian)) return

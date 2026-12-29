@@ -347,8 +347,8 @@ export async function prepareCancel(api: Pick<ApiClient, 'guardianCancelPrepare'
 }
 
 /** The last tap. Checked again against the module of the request the owner was shown, never against what the prepare says of itself. */
-export async function approveCancel(api: Pick<ApiClient, 'guardianCancel'>, accountKey: string, safe: Address, { module, prepared }: ReadyCancel, credentialId: string | undefined, now = Date.now()) {
+export async function approveCancel(api: Pick<ApiClient, 'guardianCancel'>, accountKey: string, safe: Address, { module, prepared }: ReadyCancel, credentialId: string | undefined, now = Date.now(), waitMs?: number) {
   checkCancelPrepared(prepared, safe, module)
   const sig = await signWithAccountPasskey(prepared, credentialId, now)
-  return sendApproval(() => api.guardianCancel(accountKey, sig))
+  return sendApproval(() => api.guardianCancel(accountKey, sig), waitMs)
 }

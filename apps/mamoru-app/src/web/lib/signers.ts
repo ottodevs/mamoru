@@ -46,12 +46,12 @@ export async function prepareFileRemoval(api: Pick<ApiClient, 'guardianRemovePre
 }
 
 /** The last tap: the account's passkey approves the checked removal (checked again), and it is sent. */
-export async function approveRemoval(api: Pick<ApiClient, 'signerRemove' | 'guardianRemove'>, accountKey: string, safe: Address, ready: ReadyRemoval, credentialId: string | undefined, now = Date.now()): Promise<BackupDone | { state: 'done' }> {
+export async function approveRemoval(api: Pick<ApiClient, 'signerRemove' | 'guardianRemove'>, accountKey: string, safe: Address, ready: ReadyRemoval, credentialId: string | undefined, now = Date.now(), waitMs?: number): Promise<BackupDone | { state: 'done' }> {
   if (ready.kind === 'owner') {
     checkRemovePrepared(ready.prepared, safe, ready.owner)
     return api.signerRemove(accountKey, await signWithAccountPasskey(ready.prepared, credentialId, now))
   }
   checkGuardianRemovePrepared(ready.prepared, safe, ready.guardian, ready.guardians)
   const sig = await signWithAccountPasskey(ready.prepared, credentialId, now)
-  return sendApproval(() => api.guardianRemove(accountKey, sig))
+  return sendApproval(() => api.guardianRemove(accountKey, sig), waitMs)
 }

@@ -244,8 +244,10 @@ const codeOf = (e: unknown): string => String((e as { code?: unknown } | null)?.
  * the very same approval can pass a moment later.
  */
 const MAY_BE_BEHIND = ['GUARDIAN_STALE', 'RECOVERY_PENDING', 'NO_RECOVERY_PENDING', 'GUARDIAN_READ_UNAVAILABLE']
-/** Refused with nothing added: the operator says so itself, also with a status that would leave it open. */
-export const toldNotSent = (e: unknown): boolean => [...MAY_BE_BEHIND, 'GUARDIAN_SEND_FAILED'].includes(codeOf(e))
+/** The operator says that this approval is used up (it has no field for it yet): it is not sent again. */
+const usedUp = (e: unknown): boolean => /\bused up\b/i.test(e instanceof Error ? e.message : '')
+/** The operator says itself that nothing changed and that nothing of it can land later, also with a status that would leave it open. */
+export const toldUnchanged = (e: unknown): boolean => [...MAY_BE_BEHIND, 'GUARDIAN_SEND_FAILED'].includes(codeOf(e))
 
 /**
  * Sends an approval of the recovery (set-up, removal, cancel), and once more after `waitMs` when the refusal may be a node behind:
@@ -256,7 +258,7 @@ export async function sendApproval<T>(send: () => Promise<T>, waitMs = 3_000): P
   try {
     return await send()
   } catch (first) {
-    if (!MAY_BE_BEHIND.includes(codeOf(first))) throw first
+    if (!MAY_BE_BEHIND.includes(codeOf(first)) || usedUp(first)) throw first
     await new Promise((r) => setTimeout(r, waitMs))
     return send().catch((e: unknown) => {
       throw approvalGone(e) ? first : e
