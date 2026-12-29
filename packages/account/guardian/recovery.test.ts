@@ -31,7 +31,7 @@ const owner = recoveryPasskeyOwner(fresh.x, fresh.y)
 const SAFE = getAddress('0x00000000000000000000000000000000005afe97') as Address
 const SIGNER = address('SafeWebAuthnSharedSigner', baseRegistry)
 const T0 = Date.parse('2026-12-04T10:00:00Z')
-const text: RecoveryRequestText = { domain: 'app.mamoru.lol', account: SAFE, guardian: file.address, newOwner: owner.address, chainIds: [8453], nonce: 'n'.repeat(43), issuedAt: new Date(T0).toISOString() }
+const text: RecoveryRequestText = { domain: 'app.mamoru.lol', account: SAFE, guardian: file.address, newOwner: owner.address, chainIds: [8453], waitSeconds: 7 * 86_400, nonce: 'n'.repeat(43), issuedAt: new Date(T0).toISOString() }
 const multicall3Abi = parseAbi(['struct Call3 { address target; bool allowFailure; bytes callData; }', 'function aggregate3(Call3[] calls) payable returns ((bool success, bytes returnData)[])'])
 
 const read = (over: Partial<Extract<GuardianRead, { kind: 'safe' }>> = {}): Extract<GuardianRead, { kind: 'safe' }> => ({

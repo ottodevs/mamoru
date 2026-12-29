@@ -17,7 +17,7 @@ import { base } from 'viem/chains'
 import type { AccountContext, Address, OwnerSignature } from '@mamoru/domain'
 import { address, baseRegistry } from '@mamoru/registry'
 import { liveAccountFromContext, deployCall } from '@mamoru/account/live'
-import { readGuardian, recoveryRequestCall, signRecoveryRequest, deriveRecoveryOwner, RECOVERY_PERIOD_SECONDS } from '@mamoru/account/guardian'
+import { readGuardian, recoveryRequestCall, signRecoveryRequest, deriveRecoveryOwner, setUpWaitSeconds } from '@mamoru/account/guardian'
 import { startForkProxy, type ForkProxy } from '../../../packages/scenarios/proxy/index.ts'
 import { assertNoKeyInArgv, sanitizedEnv } from '../../../packages/scenarios/fork/anvil.ts'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
@@ -114,6 +114,8 @@ describe.skipIf(!RUN)('recovery file as guardian through the relay on a Base for
         }
       }
       const h = harness(() => new Date(), { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET }, operatorFetch })
+      // The set-up is offered only with these on (spec 018 RC-50).
+      for (const f of ['guardian_recovery', 'recovery_alert_banner', 'approve_any_passkey', 'second_passkey_live']) h.db.raw.query("INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES (?, 1, 't', 't', '2026-09-01T00:00:00Z', ?)").run(f, f === 'second_passkey_live' ? null : '*')
       const res = await register(h, PASSKEY_A)
       const cookie = sessionCookie(res)
       const { accountKey, address: safe } = (await res.json()) as { accountKey: string; address: Address }
@@ -156,7 +158,7 @@ describe.skipIf(!RUN)('recovery file as guardian through the relay on a Base for
       await relayer.send(recoveryRequestCall({ ...rp, guardian: fileKey.address, signature: await signRecoveryRequest(fileKey, rp), guardians: g.guardians }))
       const waiting = (await (await req('GET', '')).json()) as { request: { newOwners: string[]; executeAfter: string } | null }
       expect(waiting.request?.newOwners).toEqual([owner.address.toLowerCase()])
-      expect(BigInt(waiting.request!.executeAfter)).toBeGreaterThan(RECOVERY_PERIOD_SECONDS)
+      expect(BigInt(waiting.request!.executeAfter)).toBeGreaterThan(BigInt(setUpWaitSeconds()))
 
       // The live passkey cancels it through the routes.
       const c = (await (await req('POST', '/cancel/prepare', {})).json()) as { prepareId: string; safeTxHash: Hex; action: string }

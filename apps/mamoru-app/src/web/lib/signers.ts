@@ -5,7 +5,7 @@
 import { isAddressEqual } from 'viem'
 import type { Address } from '@mamoru/domain'
 import { safeTxHashOf } from '@mamoru/account/backup-owner'
-import { isRevokeGuardianOnly, prevGuardianOf } from '@mamoru/account/guardian'
+import { isRevokeGuardianOnly, preparedModule, prevGuardianOf } from '@mamoru/account/guardian'
 import { baseRegistry } from '@mamoru/registry'
 import type { ApiClient } from '../api/client.ts'
 import { checkRemovePrepared, NOT_CONFIRMED, signWithAccountPasskey, type BackupDone, type BackupToSign } from './account-security.ts'
@@ -24,7 +24,8 @@ export function checkGuardianRemovePrepared(p: GuardianToSign, safe: Address, gu
     const prev = prevGuardianOf(guardians, guardian)
     if (!prev) throw new Error()
     const tx = { to: p.tx.to, value: 0n, data: p.tx.data, operation: 0 as const, nonce: BigInt(p.tx.nonce) }
-    if (!isRevokeGuardianOnly(tx, prev, guardian, BigInt(guardians.length - 1), baseRegistry)) throw new Error()
+    const module = preparedModule(p.module, baseRegistry)
+    if (!module || !isRevokeGuardianOnly(tx, prev, guardian, BigInt(guardians.length - 1), module)) throw new Error()
     if (safeTxHashOf(safe, BASE, tx).toLowerCase() !== p.safeTxHash.toLowerCase()) throw new Error()
   } catch {
     throw new Error(NOT_CONFIRMED)

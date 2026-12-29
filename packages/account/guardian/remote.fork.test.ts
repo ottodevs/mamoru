@@ -153,7 +153,7 @@ describe.skipIf(!RUN)('guardian on a V4 remote and a design-C remote, Monad fork
       const req = recoveryRequestCall({ ...p, guardian: file.address, signature: await signRecoveryRequest(file, p), guardians: g.guardians })
       expect((await send(req.to, req.data)).status).toBe('success')
       expect(remoteHoldsGuardian(await read(r.address), r, [SIGNER], file.address, reg)).toBe(false)
-      const cancel = cancelRecoveryTx(await nonceOf(r.address), reg)
+      const cancel = cancelRecoveryTx(await nonceOf(r.address))
       expect((await send(r.address, execTransactionData(cancel, signSafeTxWithPasskey(passkey, r.address, chainId, cancel)))).status).toBe('success')
       expect(remoteHoldsGuardian(await read(r.address), r, [SIGNER], file.address, reg)).toBe(true)
     },

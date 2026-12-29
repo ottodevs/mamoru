@@ -17,7 +17,7 @@ const PASSWORD = 'correct horse battery staple'
 describe('recovery with the recovery file, browser (#497)', () => {
   test('signs the request text and the EIP-712 request with the file, for the new passkey; never another prepare', async () => {
     const f = await createRecoveryFile(PASSWORD, { n: 2 ** 10 })
-    const c: RecoveryChallenge = { account: SAFE, chainIds: [8453], domain: 'app.mamoru.lol', rpId: 'app.mamoru.lol', nonce: 'n'.repeat(43), issuedAt: '2026-12-04T10:00:00.000Z' }
+    const c: RecoveryChallenge = { account: SAFE, chainIds: [8453], domain: 'app.mamoru.lol', waitSeconds: 7 * 86_400, rpId: 'app.mamoru.lol', nonce: 'n'.repeat(43), issuedAt: '2026-12-04T10:00:00.000Z' }
     const calls: { path: string; body: Record<string, unknown> }[] = []
     let prepared = (body: Record<string, unknown>) => ({ prepareId: 'ab'.repeat(16), chainId: 8453, safe: SAFE, guardian: body.guardian, newOwner: owner, recoveryNonce: '2', recoveryHash: recoveryHash({ chainId: 8453, safe: SAFE, newOwners: [owner], nonce: 2n }), expiresAt: 'x' })
     const post = async (path: string, body: unknown) => {
@@ -48,11 +48,18 @@ describe('recovery with the recovery file, browser (#497)', () => {
   })
 
   test('checkPrepared: the hash the browser computes must match', () => {
-    const c: RecoveryChallenge = { account: SAFE, chainIds: [8453], domain: 'app.mamoru.lol', rpId: 'app.mamoru.lol', nonce: 'n'.repeat(43), issuedAt: 'x' }
+    const c: RecoveryChallenge = { account: SAFE, chainIds: [8453], domain: 'app.mamoru.lol', waitSeconds: 7 * 86_400, rpId: 'app.mamoru.lol', nonce: 'n'.repeat(43), issuedAt: 'x' }
     const ok = { prepareId: 'p', chainId: 8453, safe: SAFE, guardian: SAFE, newOwner: owner, recoveryNonce: '0', recoveryHash: recoveryHash({ chainId: 8453, safe: SAFE, newOwners: [owner], nonce: 0n }), expiresAt: 'x' }
     expect(() => checkPrepared(ok, c, SAFE, owner)).not.toThrow()
     expect(() => checkPrepared({ ...ok, recoveryNonce: '1' }, c, SAFE, owner)).toThrow()
     expect(() => checkPrepared({ ...ok, chainId: 143 }, c, SAFE, owner)).toThrow()
+    // otto/mamoru#615: the hash is of the module it names, one of the network's.
+    const LONG = '0x9BacD92F4687Db306D7ded5d4513a51EA05df25b' as const
+    const long = { ...ok, module: LONG, recoveryHash: recoveryHash({ chainId: 8453, safe: SAFE, newOwners: [owner], nonce: 0n, module: LONG }) }
+    expect(() => checkPrepared(long, c, SAFE, owner)).not.toThrow()
+    expect(() => checkPrepared({ ...long, module: undefined }, c, SAFE, owner)).toThrow()
+    expect(() => checkPrepared({ ...ok, module: LONG }, c, SAFE, owner)).toThrow()
+    expect(() => checkPrepared({ ...long, module: owner }, c, SAFE, owner)).toThrow()
   })
 
   test('assertNewPasskey asks the authenticator with the server\'s rpId and the nonce\'s bytes, and maps a cancel to RecoveryRequestError', async () => {
@@ -97,7 +104,7 @@ describe('recovery with the recovery file, browser (#497)', () => {
 
   test('startRecoveryWithFile asks the new passkey with the challenge\'s rpId', async () => {
     const f = await createRecoveryFile(PASSWORD, { n: 2 ** 10 })
-    const c: RecoveryChallenge = { account: SAFE, chainIds: [8453], domain: 'app.mamoru.lol', rpId: 'app.mamoru.lol', nonce: 'n'.repeat(43), issuedAt: '2026-12-04T10:00:00.000Z' }
+    const c: RecoveryChallenge = { account: SAFE, chainIds: [8453], domain: 'app.mamoru.lol', waitSeconds: 7 * 86_400, rpId: 'app.mamoru.lol', nonce: 'n'.repeat(43), issuedAt: '2026-12-04T10:00:00.000Z' }
     const seen: string[] = []
     const post = async (path: string) => {
       if (path.endsWith('/challenge')) return c

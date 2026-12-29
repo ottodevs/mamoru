@@ -45,15 +45,15 @@ const other = privateKeyToAccount('0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca
 const GUARDIAN = file.address
 
 function safeRead(over: Partial<Extract<GuardianRead, { kind: 'safe' }>> = {}): GuardianRead {
-  return { kind: 'safe', owners: [SIGNER], threshold: 1n, nonce: 4n, modules: [], moreModules: false, guard: zeroAddress, moduleEnabled: false, guardians: [], guardianThreshold: 0n, recoveryNonce: 0n, request: null, ...over }
+  return { kind: 'safe', owners: [SIGNER], threshold: 1n, nonce: 4n, modules: [], moreModules: false, guard: zeroAddress, module: MODULE, recoveryModulesOn: over.moduleEnabled ? [MODULE] : [], moduleEnabled: false, guardians: [], guardianThreshold: 0n, recoveryNonce: 0n, request: null, ...over }
 }
 
 describe('the module', () => {
-  test('same address on Base and Monad; refused on a chain where it was not read', () => {
+  test('new set-ups: the same address on Base and Monad; refused on a chain where none was read', () => {
     expect(RECOVERY_MODULE).toBe(MODULE)
     expect(recoveryModule(baseRegistry)).toBe(MODULE)
     expect(recoveryModule(monadRegistry)).toBe(MODULE)
-    expect(() => recoveryModule({ ...baseRegistry, chainId: 10 })).toThrow('not read on chain 10')
+    expect(() => recoveryModule({ ...baseRegistry, chainId: 10, recoveryModules: [] })).toThrow('not read on chain 10')
   })
 })
 

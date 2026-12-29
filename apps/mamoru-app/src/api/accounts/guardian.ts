@@ -2,7 +2,7 @@ import { Hono, type Context } from 'hono'
 import { getAddress, isAddress, isAddressEqual, zeroAddress, type Hex } from 'viem'
 import type { Address } from '@mamoru/domain'
 import { backupOwnerChallenge, BackupOwnerError, safeTxHashOf, SENTINEL, verifyBackupProof, type BackupProof } from '@mamoru/account/backup-owner'
-import { isCancelRecoveryOnly, isGuardianSetupOnly, isRevokeGuardianOnly, prevGuardianOf, RECOVERY_MODULE } from '@mamoru/account/guardian'
+import { guardianSetupMismatch, isCancelRecoveryOnly, isGuardianSetupOnly, isRevokeGuardianOnly, preparedModule, prevGuardianOf, recoveryModules, type PreparedGuardians } from '@mamoru/account/guardian'
 import { address, baseRegistry, monadRegistry } from '@mamoru/registry'
 import { v4RemoteGuardianHash, v4RemoteGuardianTx } from '@mamoru/account/guardian/remote'
 import type { RemoteSpec } from '@mamoru/domain'
@@ -26,7 +26,7 @@ import { removalVerdict, type PasskeysOnSafe, type SecurityStatus } from '@mamor
 import { claimCancelFromStatus, pendingRecoveriesOfUser } from '../recovery-watch.ts'
 import { accountContext, base64url, MAX_BODY_BYTES, OPERATOR_TIMEOUT_MS, operatorSignature, type OperatorFetch } from './operator.ts'
 
-// otto/mamoru#512: the recovery file as guardian of the 7-day SocialRecoveryModule on an existing account's Safe, relayed.
+// otto/mamoru#512: the recovery file as guardian of the SocialRecoveryModule on an existing account's Safe, relayed.
 // The same three steps as the backup owner (#507), with the file in place of a backup owner:
 //
 // 1. challenge: the owner names the recovery file's address; the Worker issues a single-use nonce bound to this account
@@ -54,13 +54,11 @@ function randomNonce(): string {
 function guardianAddress(raw: unknown, safe: Address): Address | null {
   if (typeof raw !== 'string' || !isAddress(raw, { strict: false })) return null
   const g = getAddress(raw)
-  if ([zeroAddress, SENTINEL, safe, RECOVERY_MODULE, address('SafeWebAuthnSharedSigner', baseRegistry)].some((x) => isAddressEqual(x as Address, g))) return null
+  if ([zeroAddress, SENTINEL, safe, ...recoveryModules(baseRegistry).map((m) => m.address), address('SafeWebAuthnSharedSigner', baseRegistry)].some((x) => isAddressEqual(x as Address, g))) return null
   return g
 }
 
-type Prepared = { safe?: unknown; chainId?: unknown; safeTxHash?: unknown; action?: unknown; guardian?: unknown; tx?: { to?: unknown; value?: unknown; data?: unknown; operation?: unknown; nonce?: unknown } }
-
-/** What the operator's prepare must be, rebuilt here. Null when it is exactly that; otherwise why not. */
+type Prepared = { safe?: unknown; chainId?: unknown; safeTxHash?: unknown; action?: unknown; tx?: { to?: unknown; value?: unknown; data?: unknown; operation?: unknown; nonce?: unknown } } & PreparedGuardians
 
 /**
  * otto/mamoru#512 (review): a recovery file is set up only where Mamoru runs its recovery (guardian_recovery) and warns
@@ -72,6 +70,10 @@ async function fileOffered(db: Parameters<typeof accountFlagsFor>[0], row: { acc
   return f.guardian_recovery === true && f.recovery_alert_banner === true
 }
 
+/**
+ * What the operator's prepare must be, rebuilt here. Null when it is exactly that; otherwise why not. `guardians`: the ones
+ * the Safe has: of a removal, in the module's order; of a setup, the ones it may carry to another module.
+ */
 export function preparedGuardianMismatch(row: Pick<AccountRow, 'address' | 'chain_id'>, action: 'setup' | 'cancel' | 'remove', guardian: Address | null, body: unknown, guardians: readonly Address[] = []): string | null {
   if (typeof body !== 'object' || body === null) return 'no body'
   const b = body as Prepared
@@ -81,16 +83,19 @@ export function preparedGuardianMismatch(row: Pick<AccountRow, 'address' | 'chai
   const t = b.tx
   if (!t || typeof t.to !== 'string' || !isAddress(t.to, { strict: false }) || t.value !== '0' || (t.operation !== 0 && t.operation !== 1) || typeof t.data !== 'string' || typeof t.nonce !== 'string' || !/^[0-9]{1,30}$/.test(t.nonce)) return 'malformed tx'
   const tx = { to: getAddress(t.to), value: 0n, data: t.data as Hex, operation: t.operation as 0 | 1, nonce: BigInt(t.nonce) }
+  const module = preparedModule(b.module, baseRegistry)
+  if (!module) return 'not a recovery module'
   if (action === 'setup') {
     if (!guardian || typeof b.guardian !== 'string' || !isAddress(b.guardian, { strict: false }) || !isAddressEqual(b.guardian, guardian)) return 'another guardian'
-    if (!isGuardianSetupOnly(tx, row.address, guardian, baseRegistry)) return 'not the guardian setup alone'
+    const why = guardianSetupMismatch(tx, row.address, b, { want: [guardian], has: guardians }, baseRegistry)
+    if (why) return why
   } else if (action === 'remove') {
     // otto/mamoru#594: exactly the revoke of this guardian, after the one before it in the list the status read.
     if (!guardian || typeof b.guardian !== 'string' || !isAddress(b.guardian, { strict: false }) || !isAddressEqual(b.guardian, guardian)) return 'another guardian'
     const prev = prevGuardianOf(guardians, guardian)
     if (!prev) return 'not a guardian'
-    if (tx.operation !== 0 || !isRevokeGuardianOnly(tx, prev, guardian, BigInt(guardians.length - 1), baseRegistry)) return 'not the removal alone'
-  } else if (!isCancelRecoveryOnly(tx, baseRegistry)) return 'not the cancel alone'
+    if (tx.operation !== 0 || !isRevokeGuardianOnly(tx, prev, guardian, BigInt(guardians.length - 1), module)) return 'not the removal alone'
+  } else if (!isCancelRecoveryOnly(tx, module)) return 'not the cancel alone'
   if (typeof b.safeTxHash !== 'string' || safeTxHashOf(row.address, row.chain_id, tx).toLowerCase() !== b.safeTxHash.toLowerCase()) return 'safeTxHash'
   return null
 }

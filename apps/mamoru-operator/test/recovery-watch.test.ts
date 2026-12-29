@@ -3,7 +3,7 @@ import { decodeFunctionData, encodeFunctionResult, getAddress, pad, type Hex, ty
 import type { AccountContext, Address } from '@mamoru/domain'
 import { baseRegistry } from '@mamoru/registry'
 import { POLICIES } from '@mamoru/policy'
-import { socialRecoveryModuleAbi, type GuardianRead } from '@mamoru/account/guardian'
+import { RECOVERY_MODULE, socialRecoveryModuleAbi, type GuardianRead } from '@mamoru/account/guardian'
 import { multicall3Abi } from '@mamoru/rpc'
 import { Operator, type OperatorConfig } from '../src/operator.ts'
 import type { Relayer } from '../src/relayer.ts'
@@ -20,12 +20,14 @@ const OTHER = getAddress(`0x${'03'.repeat(20)}`) as Address
 const T0 = Date.parse('2026-12-06T10:00:00Z')
 const DUE = 1_765_620_000n
 
-function safeRead(o: { owners?: Address[]; request?: { executeAfter: bigint; newOwners: Address[] } | null; nonce?: bigint } = {}): GuardianRead {
+function safeRead(o: { owners?: Address[]; request?: { executeAfter: bigint; newOwners: Address[] } | null; nonce?: bigint; module?: Address } = {}): GuardianRead {
   return {
     kind: 'safe',
     owners: o.owners ?? [OLD],
     threshold: 1n,
     nonce: 4n,
+    module: o.module ?? RECOVERY_MODULE,
+    recoveryModulesOn: [o.module ?? RECOVERY_MODULE],
     moduleEnabled: true,
     guardians: [OTHER],
     guardianThreshold: 1n,
@@ -34,7 +36,7 @@ function safeRead(o: { owners?: Address[]; request?: { executeAfter: bigint; new
   } as unknown as GuardianRead
 }
 
-const at = (nowMs = T0, ours = false) => ({ chainId: 8453, safe: SAFE, nowMs, ours: () => ours })
+const at = (nowMs = T0, ours = false) => ({ chainId: 8453, safe: SAFE, registry: baseRegistry, nowMs, ours: () => ours })
 const started = () => stepWatch([], safeRead({ request: { executeAfter: DUE, newOwners: [NEW] } }), at()).next
 
 describe('stepWatch: one entry per request, the chain decides how it ends (#512)', () => {
@@ -96,6 +98,20 @@ describe('stepWatch: one entry per request, the chain decides how it ends (#512)
       [DUE.toString(), 'cancelled'],
       [(DUE + 3600n).toString(), 'pending'],
     ])
+  })
+
+  test('otto/mamoru#615: a request on the 14-day module started 14 days before it is due, and is one of its own beside the 7-day one', () => {
+    const module = '0x9BacD92F4687Db306D7ded5d4513a51EA05df25b' as Address
+    const request = { executeAfter: DUE, newOwners: [NEW] }
+    const long = stepWatch(started(), safeRead({ request, module }), at())
+    expect(long.next.map((e) => [e.module, e.status, Number(DUE) - Number(e.startedAt)])).toEqual([[RECOVERY_MODULE, 'pending', 7 * 86_400], [module, 'pending', 14 * 86_400]])
+    // Each ends on a read of its own module only.
+    const ended = stepWatch(long.next, safeRead({ module }), at(T0 + 60_000))
+    expect(ended.next.map((e) => e.status)).toEqual(['pending', 'cancelled'])
+    // An entry of a version that knew one module is the 7-day one's.
+    const old = started().map(({ module: _, ...e }) => e)
+    expect(stepWatch(old, safeRead({ request }), at()).changed).toBe(false)
+    expect(stepWatch(old, safeRead({ module }), at()).changed).toBe(false)
   })
 
   test('an ended entry is dropped after the keep window; a pending one never is', () => {
@@ -214,6 +230,18 @@ describe('Operator.tickRecoveryWatch (#512)', () => {
     h.set({ down: true, request: undefined })
     await h.op.tickRecoveryWatch(() => T0 + 300_000)
     expect(h.acc.recoveryWatch?.[0]?.status).toBe('pending')
+  })
+
+  test('otto/mamoru#615: a chain whose accounts use one module is asked about that one only, the 14-day one included in none of its reads', async () => {
+    const w = world({ request: { executeAfter: DUE, newOwners: [NEW] } })
+    const asked = new Set<string>()
+    const client = (w.op as unknown as { client: { readContract: (a: { address: Address; functionName: string }) => Promise<unknown> } }).client
+    const read = client.readContract
+    client.readContract = (a) => (a.functionName === 'getRecoveryRequest' && asked.add(a.address), read(a))
+    await w.op.tickRecoveryWatch(() => T0)
+    await w.op.tickRecoveryWatch(() => T0 + 300_000)
+    expect([...asked]).toEqual([RECOVERY_MODULE])
+    expect(w.acc.recoveryWatch).toHaveLength(1)
   })
 
   test('another chain\'s account is not read here', async () => {

@@ -77,7 +77,7 @@ export type SessionView = {
 }
 
 /**
- * otto/mamoru#512: a recovery request pending on one of the owner's Safes (the 7-day recovery module, the recovery file as
+ * otto/mamoru#512: a recovery request pending on one of the owner's Safes (the recovery module, the recovery file as
  * guardian), as the operator's watch last read it. GET /api/accounts/<key>/recovery-requests, behind recovery_alert_banner.
  * `startedAt` and `executeAfter` are ISO times; from `executeAfter` on anyone can finalize it.
  */

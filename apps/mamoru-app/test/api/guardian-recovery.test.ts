@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { getAddress, type Hex } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { Address } from '@mamoru/domain'
-import { RECOVERY_MODULE, recoveryHash, socialRecoveryModuleAbi } from '@mamoru/account/guardian'
+import { RECOVERY_MODULE, recoveryHash, recoveryModulePin, socialRecoveryModuleAbi } from '@mamoru/account/guardian'
 import { RECOVERY_STATE_PATH, recoveryPasskeyOwner, recoveryRequestMessage } from '@mamoru/account/guardian/recovery'
 import { encodeFunctionResult } from 'viem'
 import type { SignInChallenge } from '@mamoru/domain'
@@ -46,14 +46,16 @@ async function world(opts: { flag?: 'scoped' | 'everyone' | 'off'; guardian?: Ad
   }
   const at = { t: Date.parse('2026-12-04T10:00:00Z') }
   // The home Safe's owners as the Worker's own RPC read answers them (sign-in after a recovery reads them).
-  const chain: { owners: Address[] | null; guardians: Address[] | null } = { owners: null, guardians: [file.address] }
+  // `long`: what it holds on the 14-day recovery module (otto/mamoru#615).
+  const chain: { owners: Address[] | null; guardians: Address[] | null; long: Address[] } = { owners: null, guardians: [file.address], long: [] }
   const chainFetch = async (_url: string, init: RequestInit) => {
     const req = JSON.parse(String(init.body)) as { id: number; method: string; params: [{ to: string; data: string }] }
     if (req.method !== 'eth_call') return new Response('down', { status: 503 })
     // The module's getGuardians(safe), or the Safe's getOwners().
-    if (req.params[0].to.toLowerCase() === RECOVERY_MODULE.toLowerCase()) {
+    const pin = recoveryModulePin(req.params[0].to as Address)
+    if (pin) {
       if (!chain.guardians) return new Response('down', { status: 503 })
-      return Response.json({ jsonrpc: '2.0', id: req.id, result: encodeFunctionResult({ abi: socialRecoveryModuleAbi, functionName: 'getGuardians', result: chain.guardians }) })
+      return Response.json({ jsonrpc: '2.0', id: req.id, result: encodeFunctionResult({ abi: socialRecoveryModuleAbi, functionName: 'getGuardians', result: pin.address === RECOVERY_MODULE ? chain.guardians : chain.long }) })
     }
     if (!chain.owners) return new Response('down', { status: 503 })
     return Response.json({ jsonrpc: '2.0', id: req.id, result: encodeFunctionResult({ abi: safeAbi, functionName: 'getOwners', result: chain.owners }) })
@@ -82,7 +84,7 @@ async function world(opts: { flag?: 'scoped' | 'everyone' | 'off'; guardian?: Ad
   return { h, seen, at, answers, acc, post, chain, told, secondPasskeys }
 }
 
-type Challenge = { account: Address; chainIds: number[]; domain: string; rpId: string; nonce: string; issuedAt: string }
+type Challenge = { account: Address; chainIds: number[]; domain: string; waitSeconds: number; rpId: string; nonce: string; issuedAt: string }
 async function challenge(w: Awaited<ReturnType<typeof world>>): Promise<Challenge> {
   const res = await w.post('/challenge', { account: w.acc.address })
   expect(res.status).toBe(200)
@@ -94,7 +96,7 @@ async function newAssertion(challenge: string, shape: Parameters<typeof possessi
   return { credentialId, authenticatorData: p.authenticatorData, clientDataJSON: p.clientDataJSON, signature: p.signature }
 }
 async function prepareBody(c: Challenge, signer = file, over: Partial<{ newOwner: Address; domain: string; assertion: unknown }> = {}) {
-  const message = recoveryRequestMessage({ domain: over.domain ?? c.domain, account: c.account, guardian: file.address, newOwner: over.newOwner ?? owner, chainIds: c.chainIds, nonce: c.nonce, issuedAt: c.issuedAt })
+  const message = recoveryRequestMessage({ domain: over.domain ?? c.domain, account: c.account, guardian: file.address, newOwner: over.newOwner ?? owner, chainIds: c.chainIds, waitSeconds: c.waitSeconds, nonce: c.nonce, issuedAt: c.issuedAt })
   const assertion = 'assertion' in over ? over.assertion : await newAssertion(c.nonce)
   return { account: c.account, nonce: c.nonce, guardian: file.address, newPasskey: { ...NEW, assertion }, proof: { message, signature: await signer.signMessage({ message }) } }
 }
@@ -178,6 +180,31 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     // A request with a nonce no prepare spent is refused before the operator.
     const fresh = await challenge(w)
     expect((await w.post('/request', { account: fresh.account, nonce: fresh.nonce, prepareId: 'ab'.repeat(16), signature: '0x00' })).status).toBe(404)
+  })
+
+  test('otto/mamoru#615: a file on the 14-day module recovers there; the request it signs is for that module, and no other one is accepted', async () => {
+    const LONG = '0x9BacD92F4687Db306D7ded5d4513a51EA05df25b' as Address
+    const w = await world()
+    Object.assign(w.chain, { guardians: [], long: [file.address], owners: [stranger.address] })
+    const answer = (module: unknown, hashOn: Address): Answer => (safe, body) => {
+      const a = honestPrepare(safe, body)
+      return { ...a, body: { ...(a.body as object), module, recoveryHash: recoveryHash({ chainId: 8453, safe, newOwners: [owner], nonce: 0n, module: hashOn }) } }
+    }
+    const ask = async () => w.post('/prepare', await prepareBody(await challenge(w)))
+    // The wait every account is told before it proved anything is the one of new set-ups.
+    expect((await challenge(w)).waitSeconds).toBe(7 * 86_400)
+    w.answers.prepare = answer(LONG, LONG)
+    const ok = await ask()
+    expect([ok.status, ((await ok.json()) as { module: string }).module]).toEqual([200, LONG])
+    for (const [module, hashOn] of [[LONG, RECOVERY_MODULE], [RECOVERY_MODULE, LONG], [undefined, LONG], [stranger.address, stranger.address], ['x', LONG]] as const) {
+      w.answers.prepare = answer(module, hashOn)
+      const bad = await ask()
+      expect([bad.status, ((await bad.json()) as { code: string }).code]).toEqual([502, 'BUILD_MISMATCH'])
+    }
+    // On neither module: not this account's file.
+    w.chain.long = []
+    w.answers.prepare = answer(LONG, LONG)
+    expect((await ask()).status).toBe(400)
   })
 
   test('scoped to one account: another registered account out of scope gets the 404', async () => {
@@ -344,7 +371,7 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     const ownerC = recoveryPasskeyOwner(BigInt(C.x), BigInt(C.y)).address
     w.secondPasskeys(true)
     const c2 = await challenge(w)
-    const message = recoveryRequestMessage({ domain: c2.domain, account: c2.account, guardian: file.address, newOwner: ownerC, chainIds: c2.chainIds, nonce: c2.nonce, issuedAt: c2.issuedAt })
+    const message = recoveryRequestMessage({ domain: c2.domain, account: c2.account, guardian: file.address, newOwner: ownerC, chainIds: c2.chainIds, waitSeconds: c2.waitSeconds, nonce: c2.nonce, issuedAt: c2.issuedAt })
     const a = await possessionProof(C, { challenge: c2.nonce, token: '' } as unknown as SignInChallenge)
     const prep = await w.post('/prepare', { account: c2.account, nonce: c2.nonce, guardian: file.address, newPasskey: { ...C, assertion: { credentialId: C.credentialId, authenticatorData: a.authenticatorData, clientDataJSON: a.clientDataJSON, signature: a.signature } }, proof: { message, signature: await file.signMessage({ message }) } })
     expect(prep.status).toBe(200)

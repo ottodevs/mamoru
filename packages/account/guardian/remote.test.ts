@@ -34,6 +34,8 @@ const safeRead = (over: Partial<Extract<GuardianRead, { kind: 'safe' }>> = {}): 
   modules: [address('Safe7579', reg)],
   moreModules: false,
   guard: '0x0000000000000000000000000000000000000000',
+  module: RECOVERY_MODULE,
+  recoveryModulesOn: over.moduleEnabled ? [RECOVERY_MODULE] : [],
   moduleEnabled: false,
   guardians: [],
   guardianThreshold: 0n,

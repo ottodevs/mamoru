@@ -293,5 +293,8 @@
       "codeHash": "0x1088f92d62597086ab68e5328f83cb0afcedc23ef4245fbabea9fc31fdbfb48d",
       "reason": "T7 (spec 010 before A1), creado por el MamoruActionPolicyV4 de T7 el 2026-11-02 y retirado sin uso (otto/mamoru#348). No volver a fijarlo: A1 se despliega como T8 en direcciones nuevas"
     }
+  ],
+  "recoveryModules": [
+    { "address": "0x088f6cfD8BB1dDb1BB069CCb3fc1A98927D233f2", "codeHash": "0xd1d497d06956a300c318dd3df28e7cbaf64dc509bf9e8674753c4f69fd50746a", "waitSeconds": 604800, "setUp": true }
   ]
 }

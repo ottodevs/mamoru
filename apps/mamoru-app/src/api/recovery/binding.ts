@@ -1,6 +1,7 @@
 import type { Context } from 'hono'
 import { decodeFunctionResult, encodeFunctionData, getAddress, isAddressEqual, type Hex } from 'viem'
-import { RECOVERY_MODULE, RECOVERY_PERIOD_SECONDS, socialRecoveryModuleAbi } from '@mamoru/account/guardian'
+import { longestWaitSeconds, recoveryModules, socialRecoveryModuleAbi } from '@mamoru/account/guardian'
+import { registryFor } from '@mamoru/registry'
 import type { Address } from '@mamoru/domain'
 import type { AppEnv } from '../context.ts'
 import type { Db } from '../env.ts'
@@ -79,7 +80,7 @@ export async function advanceRecoveredSignCount(db: Db, nonce: string, count: nu
   return r !== null
 }
 
-/** How long a finished recovery the operator never called home ready blocks the next one, after its own 7-day wait. */
+/** How long a finished recovery the operator never called home ready blocks the next one, after its own wait. */
 export const UNBOUND_BLOCK_S = 7 * 86_400
 
 /**
@@ -91,10 +92,10 @@ export async function unboundFinishedRecovery(c: Context<AppEnv>, row: AccountRo
   const db = c.env.DB
   // Candidates: every recovery that named a passkey after the operator prepared it (the challenge row; also one whose
   // request's answer never reached the Worker), never bound, not lifted by ops, and prepared less than
-  // UNBOUND_BLOCK_S after its own 7-day wait: one that is never bound must not lock the account for good (the next recovery
-  // still waits 7 days, which its passkey can cancel if it still exists). One that names the passkey the account is bound to is
+  // UNBOUND_BLOCK_S after its own wait (the longest one accounts of the chain have): one that is never bound must not lock the
+  // account for good (the next recovery waits too, and its passkey can cancel it if it still exists). One that names the passkey the account is bound to is
   // that same recovery, prepared twice: it signs in. The chain decides which of the others finished: its proxy is an owner now.
-  const cutoff = c.var.now().getTime() - (Number(RECOVERY_PERIOD_SECONDS) + UNBOUND_BLOCK_S) * 1000
+  const cutoff = c.var.now().getTime() - (longestWaitSeconds(registryFor(row.chain_id)) + UNBOUND_BLOCK_S) * 1000
   const rows = (
     await db
       .prepare('SELECT new_owner FROM guardian_recovery_challenges WHERE account_key = ? AND new_owner IS NOT NULL AND used_at IS NOT NULL AND bound_at IS NULL AND unblocked_at IS NULL AND used_at > ? AND lower(new_owner) NOT IN (SELECT lower(new_owner) FROM guardian_recovery_challenges WHERE account_key = ? AND new_owner IS NOT NULL AND bound_at IS NOT NULL)')
@@ -171,13 +172,16 @@ export async function nameNewPasskey(db: Db, accountKey: string, nonce: string, 
   }
 }
 
-/** The recovery module's guardians of the account's Safe, read by the Worker itself; null when no provider answers. */
+/**
+ * The guardians of the account's Safe on the recovery modules of its chain, read by the Worker itself; null when no provider
+ * answers. Which of the modules the Safe has on is the operator's to say: here only an address on none of them is refused.
+ */
 export async function readGuardians(c: Context<AppEnv>, row: AccountRow): Promise<Address[] | null> {
   const data = encodeFunctionData({ abi: socialRecoveryModuleAbi, functionName: 'getGuardians', args: [row.address] })
   for (const url of fundingRpcUrls(c.env, row.chain_id).slice(0, 3)) {
     try {
-      const raw = await rpc(c.var.chainFetch, url, 'eth_call', [{ to: RECOVERY_MODULE, data }, 'latest'])
-      return (decodeFunctionResult({ abi: socialRecoveryModuleAbi, functionName: 'getGuardians', data: raw as Hex }) as readonly string[]).map((g) => getAddress(g) as Address)
+      const raws = await Promise.all(recoveryModules(registryFor(row.chain_id)).map((m) => rpc(c.var.chainFetch, url, 'eth_call', [{ to: m.address, data }, 'latest'])))
+      return raws.flatMap((raw) => decodeFunctionResult({ abi: socialRecoveryModuleAbi, functionName: 'getGuardians', data: raw as Hex }) as readonly string[]).map((g) => getAddress(g) as Address)
     } catch {
       // next provider
     }

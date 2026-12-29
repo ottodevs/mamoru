@@ -12,6 +12,7 @@ import { parseRecoveryState, RECOVERY_STATE_PATH, recoveryPasskeyOwner, type Rec
 import { verifyOpsRequest } from '@mamoru/operator-auth'
 import { accountSetup, counterfactualAddress } from '@mamoru/account/recovery'
 import { webAuthnSigner } from '@mamoru/account/safe'
+import { recoveryModuleCode } from '../../../packages/scenarios/recovery-module/index.ts'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
 import { BridgeOut } from '../src/bridge-out.ts'
 import { HttpError, Operator, type OperatorConfig } from '../src/operator.ts'
@@ -474,7 +475,7 @@ describe('the relay after the broadcast (#497)', () => {
     const { recoveryTypedData } = await import('@mamoru/account/guardian')
     let reads = 0
     const client = {
-      getCode: async () => '0x6080',
+      getCode: async (a: { address: Address }) => recoveryModuleCode(a.address) ?? '0x6080',
       call: async () => ({ data: '0x' }),
       readContract: async ({ functionName }: { functionName: string }) => {
         if (functionName === 'getRecoveryRequest') reads++
@@ -506,7 +507,7 @@ describe('the relay after the broadcast (#497)', () => {
     ;(relay as unknown as { factoryReady: () => Promise<boolean> }).factoryReady = async () => true
     const nonce = 'unit-nonce-497-0000000000'
     const issuedAt = new Date().toISOString()
-    const message = recoveryRequestMessage({ domain: 'app.mamoru.lol', account: ctx.address as Address, guardian: file.address, newOwner: owner.address, chainIds: [8453], nonce, issuedAt })
+    const message = recoveryRequestMessage({ domain: 'app.mamoru.lol', account: ctx.address as Address, guardian: file.address, newOwner: owner.address, chainIds: [8453], waitSeconds: 7 * 86_400, nonce, issuedAt })
     const t = await relay.prepare({ accountKey: 'k', safe: ctx.address as Address }, { guardian: file.address, newPasskey: { x: record.x, y: record.y }, proof: { message, signature: await file.signMessage({ message }) }, nonce, issuedAt, domain: 'app.mamoru.lol' })
     const signature = await file.signTypedData(recoveryTypedData({ chainId: 8453, safe: ctx.address as Address, newOwners: [owner.address], nonce: 0n }))
     const persisted: RecoveryRecord[] = []

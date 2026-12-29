@@ -102,7 +102,7 @@ for (const chain of CHAINS) {
     const prepareBody = async (signer = file) => {
       const nonce = `fork-nonce-497-${chain.name}-${++n}`.padEnd(24, 'x')
       const issuedAt = new Date().toISOString()
-      const message = recoveryRequestMessage({ domain: DOMAIN, account: safe, guardian: file.address, newOwner: owner.address, chainIds: [chainId], nonce, issuedAt })
+      const message = recoveryRequestMessage({ domain: DOMAIN, account: safe, guardian: file.address, newOwner: owner.address, chainIds: [chainId], waitSeconds: 7 * 86_400, nonce, issuedAt })
       return { guardian: file.address, newPasskey: { x: `0x${fresh.x.toString(16).padStart(64, '0')}`, y: `0x${fresh.y.toString(16).padStart(64, '0')}` }, proof: { message, signature: await signer.signMessage({ message }) }, nonce, issuedAt, domain: DOMAIN }
     }
     const signRequest = (signer: typeof file, recoveryNonce: string) => signer.signTypedData(recoveryTypedData({ chainId, safe, newOwners: [owner.address], nonce: BigInt(recoveryNonce), registry: reg }))
@@ -240,7 +240,7 @@ for (const chain of CHAINS) {
         const again = await relay.request(account(), { prepareId: t2.prepareId, signature: await signRequest(file, t2.recoveryNonce) }, persist)
         expect(again.state).toBe('requested')
         // Leave the account as it was for the next test: the live passkey cancels.
-        const undo = cancelRecoveryTx(await nonceOf(), reg)
+        const undo = cancelRecoveryTx(await nonceOf())
         await exec(undo, signSafeTxWithPasskey(live, safe, chainId, undo))
         expect(await relay.advance(again.record)).toMatchObject({ kind: 'seen', seen: { kind: 'cancelled' } })
       },
@@ -266,7 +266,7 @@ for (const chain of CHAINS) {
         // One request at a time; the owners have not changed and the old passkey still signs.
         await refusedWith(relay.prepare(account(), await prepareBody()), 'RECOVERY_PENDING')
         expect((await relay.advance(rec)).kind).toBe('wait')
-        const cancel = cancelRecoveryTx(await nonceOf(), reg)
+        const cancel = cancelRecoveryTx(await nonceOf())
         await exec(cancel, signSafeTxWithPasskey(live, safe, chainId, cancel))
         expect((await read()).request).toBeNull()
         // A cancel never moves it back: the nonce stays past the signed one, so the tick releases the record.

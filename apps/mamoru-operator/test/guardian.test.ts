@@ -8,6 +8,7 @@ import { backupOwnerChallenge } from '@mamoru/account/backup-owner'
 import { accountSetup, counterfactualAddress } from '@mamoru/account/recovery'
 import { webAuthnSigner } from '@mamoru/account/safe'
 import { cancelRecoveryTx, guardianSetupTx, isCancelRecoveryOnly, isGuardianSetupOnly, RECOVERY_MODULE, socialRecoveryModuleAbi } from '@mamoru/account/guardian'
+import { recoveryModuleCode } from '../../../packages/scenarios/recovery-module/index.ts'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
 import { BackupOwnerRefusal } from '../src/backup-owner.ts'
 import { GUARDIAN_PREPARE_TTL_MS, GuardianRelay, type GuardianAccount } from '../src/guardian.ts'
@@ -54,7 +55,7 @@ function world(o: Partial<Chain> & { sendFails?: 'before' | 'after'; simulate?: 
   let now = T0
   const sent: Hex[] = []
   const client = {
-    getCode: async () => (chain.code ? '0x6080' : '0x'),
+    getCode: async ({ address }: { address: Address }) => recoveryModuleCode(address) ?? (chain.code ? '0x6080' : '0x'),
     readContract: async ({ functionName }: { functionName: string }) => {
       if (o.unread) throw new Error('HTTP 429')
       switch (functionName) {
@@ -213,8 +214,8 @@ describe('recovery file as guardian, operator relay (#512)', () => {
     const p = await w.relay.prepareCancel(account)
     expect(p.action).toBe('cancel')
     const tx = { ...p.tx, value: 0n, nonce: 3n }
-    expect(tx).toEqual({ ...cancelRecoveryTx(3n, baseRegistry), value: 0n })
-    expect(isCancelRecoveryOnly(tx, baseRegistry)).toBe(true)
+    expect(tx).toEqual({ ...cancelRecoveryTx(3n), value: 0n })
+    expect(isCancelRecoveryOnly(tx)).toBe(true)
     expect(await refusal(w.relay.submit(account, 'cancel', assertion(other, p.safeTxHash, p.prepareId)))).toBe('BAD_SIGNATURE')
     const q = await w.relay.prepareCancel(account)
     const done = await w.relay.submit(account, 'cancel', assertion(passkey, q.safeTxHash, q.prepareId))
@@ -408,7 +409,7 @@ describe('a trusted Safe as guardian, operator relay', () => {
     deps.client = {
       ...base,
       getCode: async (a: { address: Address }) =>
-        a.address === TRUSTED ? (g.unread ? Promise.reject(new Error('HTTP 429')) : (g.code ?? PROXY_141)) : a.address === SAFE ? base.getCode(a) : g.contractOwner && a.address === g.contractOwner ? '0x6080' : '0x',
+        a.address === TRUSTED ? (g.unread ? Promise.reject(new Error('HTTP 429')) : (g.code ?? PROXY_141)) : a.address === SAFE ? base.getCode(a) : g.contractOwner && a.address === g.contractOwner ? '0x6080' : (recoveryModuleCode(a.address) ?? '0x'),
       getStorageAt: async ({ slot }: { slot: Hex }) => (BigInt(slot) === 0n ? pad(g.singleton ?? SINGLETON_141, { size: 32 }) : g.handler === null ? pad('0x00', { size: 32 }) : pad(g.handler ?? HANDLER_141, { size: 32 })),
       readContract: async (a: { address: Address; functionName: string }) => {
         if (a.address !== TRUSTED) return base.readContract(a)
@@ -471,7 +472,7 @@ describe('a trusted Safe as guardian, operator relay', () => {
     // This fake node answers code for any address: only the account's Safe has code here, the file's key none.
     const fd = (f.relay as unknown as { deps: { client: { getCode: (a: { address: Address }) => Promise<Hex> } } }).deps.client
     const code0 = fd.getCode.bind(fd)
-    fd.getCode = async (a) => (a.address === SAFE ? code0(a) : '0x')
+    fd.getCode = async (a) => (a.address === SAFE ? code0(a) : (recoveryModuleCode(a.address) ?? '0x'))
     f.chain.enabled = true
     f.chain.guardians = [fileKey.address]
     f.chain.threshold = 1n

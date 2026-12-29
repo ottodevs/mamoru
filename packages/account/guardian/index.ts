@@ -1,7 +1,7 @@
-// otto/mamoru#512: the recovery file as a guardian of the account's Safe, with a 7-day delay, instead of an owner.
+// otto/mamoru#512: the recovery file as a guardian of the account's Safe, with a delay, instead of an owner.
 //
-// The module is Candide's SocialRecoveryModule 0.0.1 (`RECOVERY_MODULE`, same runtime code on Base, Monad and Ethereum,
-// recoveryPeriod 604800 s baked into the code). What it does, read from the verified source:
+// The module is Candide's SocialRecoveryModule 0.0.1, whose wait is baked into the code: one deployment per wait (./module.ts,
+// otto/mamoru#615). What it does, read from the verified source:
 //
 // - The Safe enables it (`enableModule`, a Safe self-call) and then calls `addGuardianWithThreshold(guardian, 1)` on it.
 //   The module keeps the guardians per Safe (msg.sender); it refuses a guardian that is an owner of that Safe.
@@ -9,7 +9,7 @@
 //   (domain: "Social Recovery Module", "0.0.1", chain id, the module). Anyone can submit that signature with
 //   `multiConfirmRecovery(..., execute = true)`: the guardian needs no gas, the relayer sends it. The signature is
 //   checked with OpenZeppelin SignatureChecker (an EOA, or ERC-1271 for a contract guardian).
-// - That starts a request: `executeAfter = now + 7 days`, and the module nonce for the Safe moves on, so the signature
+// - That starts a request: `executeAfter = now + the wait`, and the module nonce for the Safe moves on, so the signature
 //   cannot be used twice. While it waits the owners keep every power they had: nothing is frozen, withdrawals included.
 // - Any owner-signed Safe transaction can call `cancelRecovery()` on the module (msg.sender is the Safe) during the wait.
 // - After the wait anyone can call `finalizeRecovery(wallet)`. The module then, through `execTransactionFromModule` with
@@ -23,15 +23,13 @@
 //
 // Recovery is per chain: each deployed Safe has its own guardians, nonce and request, so each needs its own signature,
 // its own wait and its own finalize. Pure builders and reads; nothing here signs with a passkey or sends anything.
-import { concat, encodeFunctionData, encodePacked, getAddress, hashTypedData, isAddressEqual, keccak256, parseAbi, size, zeroAddress, type LocalAccount } from 'viem'
+import { concat, encodeFunctionData, encodePacked, getAddress, hashTypedData, isAddress, isAddressEqual, keccak256, parseAbi, size, zeroAddress, type LocalAccount } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { Address, Hex } from '@mamoru/domain'
 import { address, baseRegistry, multiSendCallOnlyAbi, safeAbi, type Registry } from '@mamoru/registry'
 import { configureSharedSigner, execTransactionData, multiSendCallOnly, OPERATION_CALL, OPERATION_DELEGATECALL, type MultiSendCall, type SafeTx, type WebAuthnSigner } from '../safe/index.ts'
 import { readSafe, safeTxHashOf, SENTINEL, type OwnerClient, type SafeRead, type SafeTarget } from '../backup-owner/index.ts'
 
-/** The module's recovery period, read from its runtime code on Base and Monad (PUSH32 0x093a80). */
-export const RECOVERY_PERIOD_SECONDS = 604_800n
 export const RECOVERY_MODULE_NAME = 'Social Recovery Module'
 export const RECOVERY_MODULE_VERSION = '0.0.1'
 
@@ -62,8 +60,8 @@ export const socialRecoveryModuleAbi = parseAbi([
 
 // The module's address and the chains it was read on live in ./module.ts, a leaf module: the account's setup derivation
 // (recovery/) needs them, and importing this file from there would close an import cycle through backup-owner and live.
-export { RECOVERY_MODULE, RECOVERY_MODULE_CODEHASH, RECOVERY_MODULE_CHAINS, recoveryModule } from './module.ts'
-import { recoveryModule } from './module.ts'
+export { longestWaitSeconds, readRecoveryWait, RECOVERY_MODULE, RECOVERY_WAIT_OFFSET, recoveryModule, recoveryModulePin, recoveryModules, recoveryModulesInUse, recoveryWaits, setUpWaitSeconds, waitText } from './module.ts'
+import { RECOVERY_MODULE, recoveryModule, recoveryModulePin, recoveryModules } from './module.ts'
 
 export class GuardianError extends Error {
   constructor(
@@ -80,7 +78,7 @@ const RESERVED = [zeroAddress, SENTINEL]
 /** A guardian must be a real address that is not the Safe, the module, the passkey signer or one of the given owners. */
 function checkGuardian(safe: Address, guardian: Address, owners: readonly Address[], registry: Registry): Address {
   const g = getAddress(guardian)
-  const bad = [...RESERVED, safe, recoveryModule(registry), address('SafeWebAuthnSharedSigner', registry), ...owners]
+  const bad = [...RESERVED, safe, ...recoveryModules(registry).map((m) => m.address), address('SafeWebAuthnSharedSigner', registry), ...owners]
   if (bad.some((b) => isAddressEqual(b, g))) throw new GuardianError('BAD_GUARDIAN', 'This address cannot be the guardian of this account.')
   return g
 }
@@ -88,54 +86,139 @@ function checkGuardian(safe: Address, guardian: Address, owners: readonly Addres
 // ---- (a) and (b): setting the guardian ----------------------------------------------------------------------------------
 
 /**
- * The calls that make `guardian` the account's one guardian, threshold 1: `enableModule(module)` on the Safe (left out
- * when it is already enabled), then `addGuardianWithThreshold(guardian, 1)` on the module. Both must run from the Safe:
- * in the deploy userOp's callData (Safe7579 executes them as the Safe), or in an owner Safe transaction.
+ * What one approval of the owner does to the guardians of a Safe (otto/mamoru#615). The guardians in `add` go on `module`,
+ * each at threshold 1, so any one of them opens a recovery alone. `enable`: the Safe turns `module` on first. `from`: the
+ * recovery module the account leaves in the same transaction, with every guardian it holds there (as `getGuardians` lists
+ * them) and the module before it in the Safe's list; those guardians are in `add` too, so none is lost on the way.
  */
-export function guardianSetupCalls(safe: Address, guardian: Address, opts: { moduleEnabled?: boolean; owners?: readonly Address[]; registry?: Registry } = {}): MultiSendCall[] {
-  const registry = opts.registry ?? baseRegistry
-  const module = recoveryModule(registry)
-  const g = checkGuardian(getAddress(safe), guardian, opts.owners ?? [], registry)
-  const enable: MultiSendCall = { to: getAddress(safe), value: 0n, data: encodeFunctionData({ abi: safeAbi, functionName: 'enableModule', args: [module] }) }
-  const add: MultiSendCall = { to: module, value: 0n, data: encodeFunctionData({ abi: socialRecoveryModuleAbi, functionName: 'addGuardianWithThreshold', args: [g, 1n] }) }
-  return opts.moduleEnabled ? [add] : [enable, add]
-}
+export type GuardianChange = { module: Address; enable: boolean; add: Address[]; from?: { module: Address; prev: Address; guardians: Address[] } }
 
-/**
- * The relay's allowlist for (b): true only for exactly `guardianSetupCalls(safe, guardian)` (with or without the enable),
- * as the owner Safe transaction `guardianSetupTx` builds it. Nothing else is sent on the owner's behalf under this name.
- */
-export function isGuardianSetupOnly(tx: SafeTx, safe: Address, guardian: Address, registry: Registry = baseRegistry): boolean {
-  if (tx.value !== 0n || tx.refund !== undefined) return false
-  let ok = false
-  for (const moduleEnabled of [false, true]) {
-    let want: SafeTx
-    try {
-      want = guardianSetupTx(safe, guardian, tx.nonce, { moduleEnabled, registry })
-    } catch {
-      return false
-    }
-    ok ||= isAddressEqual(want.to, tx.to) && want.operation === tx.operation && want.data.toLowerCase() === tx.data.toLowerCase()
+const moduleCall = (to: Address, call: { functionName: 'addGuardianWithThreshold'; args: readonly [Address, bigint] } | { functionName: 'revokeGuardianWithThreshold'; args: readonly [Address, Address, bigint] }): MultiSendCall => ({ to, value: 0n, data: encodeFunctionData({ abi: socialRecoveryModuleAbi, ...call }) })
+
+/** The calls of `change`, in order; all must run from the Safe, together or not at all. */
+export function guardianChangeCalls(safe: Address, change: GuardianChange, opts: { owners?: readonly Address[]; registry?: Registry } = {}): MultiSendCall[] {
+  const registry = opts.registry ?? baseRegistry
+  const self = getAddress(safe)
+  const module = getAddress(change.module)
+  const add = change.add.map((g) => checkGuardian(self, g, opts.owners ?? [], registry))
+  if (!add.length || new Set(add).size !== add.length) throw new GuardianError('BAD_GUARDIAN', 'The guardians to add are none, or one is listed twice.')
+  const own = (call: { functionName: 'enableModule'; args: readonly [Address] } | { functionName: 'disableModule'; args: readonly [Address, Address] }): MultiSendCall => ({ to: self, value: 0n, data: encodeFunctionData({ abi: safeAbi, ...call }) })
+  const calls: MultiSendCall[] = []
+  if (change.from) {
+    const from = getAddress(change.from.module)
+    if (isAddressEqual(from, module) || !change.enable) throw new GuardianError('BAD_GUARDIAN', 'The account does not change its recovery module here.')
+    if (change.from.guardians.some((g) => !add.some((a) => isAddressEqual(a, g)))) throw new GuardianError('BAD_GUARDIAN', 'A guardian of the account would be lost with its old module.')
+    // Each one is the first of the list by the time it is its turn, so the one before it is always the sentinel.
+    change.from.guardians.forEach((g, i) => calls.push(moduleCall(from, { functionName: 'revokeGuardianWithThreshold', args: [SENTINEL, getAddress(g), i < change.from!.guardians.length - 1 ? 1n : 0n] })))
+    calls.push(own({ functionName: 'disableModule', args: [getAddress(change.from.prev), from] }))
   }
-  return ok
+  if (change.enable) calls.push(own({ functionName: 'enableModule', args: [module] }))
+  for (const g of add) calls.push(moduleCall(module, { functionName: 'addGuardianWithThreshold', args: [g, 1n] }))
+  return calls
 }
 
-/** (b): the owner Safe transaction for an existing Safe. Two calls go through MultiSendCallOnly 1.4.1; one is a plain call. */
-export function guardianSetupTx(safe: Address, guardian: Address, nonce: bigint, opts: { moduleEnabled?: boolean; owners?: readonly Address[]; registry?: Registry } = {}): SafeTx {
+/** The owner Safe transaction of `change`: one plain call, or several through MultiSendCallOnly 1.4.1. */
+export function guardianChangeTx(safe: Address, change: GuardianChange, nonce: bigint, opts: { owners?: readonly Address[]; registry?: Registry } = {}): SafeTx {
   const registry = opts.registry ?? baseRegistry
-  const calls = guardianSetupCalls(safe, guardian, { ...opts, registry })
+  const calls = guardianChangeCalls(safe, change, { ...opts, registry })
   if (calls.length === 1) return { to: calls[0]!.to, value: 0n, data: calls[0]!.data, operation: OPERATION_CALL, nonce }
   const b = multiSendCallOnly(calls, registry)
   return { to: b.to, value: 0n, data: b.data, operation: b.operation, nonce }
+}
+
+/** The relay's allowlist: true only for exactly `guardianChangeTx(safe, change)`. Nothing else is sent under this name. */
+export function isGuardianChangeOnly(tx: SafeTx, safe: Address, change: GuardianChange, registry: Registry = baseRegistry): boolean {
+  if (tx.value !== 0n || tx.refund !== undefined) return false
+  try {
+    const want = guardianChangeTx(safe, change, tx.nonce, { registry })
+    return isAddressEqual(want.to, tx.to) && want.operation === tx.operation && want.data.toLowerCase() === tx.data.toLowerCase()
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Whether `change` is one a person agreed to: it adds the guardians they asked for (`want`), others only when the Safe
+ * already has them (`has`, as read by whoever checks), and it goes on a recovery module this chain's registry knows, the one
+ * for new set-ups unless the Safe has its module on already. Null, or what is wrong with it.
+ */
+export function guardianChangeProblem(change: GuardianChange, asked: { want: readonly Address[]; has: readonly Address[] }, registry: Registry = baseRegistry): string | null {
+  const among = (a: Address, list: readonly Address[]) => list.some((x) => isAddressEqual(x, a))
+  if (!recoveryModulePin(change.module, registry)) return 'the module is not a recovery module of this network'
+  if (change.enable && !isAddressEqual(change.module, recoveryModule(registry))) return 'the module is not the one new set-ups use'
+  if (change.from && !recoveryModulePin(change.from.module, registry)) return 'the module it leaves is not a recovery module of this network'
+  if (change.add.some((g) => !among(g, asked.want) && !among(g, asked.has))) return 'it adds a guardian nobody asked for'
+  if (asked.want.some((g) => !among(g, change.add) && !among(g, asked.has))) return 'it leaves out a guardian that was asked for'
+  return null
+}
+
+/** The recovery module a prepared transaction names, as it travels: one of this chain's registry, or null. Absent: an operator from before otto/mamoru#615, which knew one. */
+export function preparedModule(module: unknown, registry: Registry = baseRegistry): Address | null {
+  if (module === undefined) return RECOVERY_MODULE
+  return typeof module === 'string' && isAddress(module, { strict: false }) ? (recoveryModulePin(module as Address, registry)?.address ?? null) : null
+}
+
+/** A prepared setup as it travels (the operator's GuardianToSign), as far as its guardians go. */
+export type PreparedGuardians = { guardian?: unknown; guardians?: unknown; enables?: unknown; module?: unknown; from?: unknown }
+
+/**
+ * What the Worker and the browser check of a prepared setup before a passkey signs it: `tx` is exactly the change it says it
+ * is, and that change is what was asked for (`guardianChangeProblem`). Null, or why not.
+ */
+export function guardianSetupMismatch(tx: SafeTx, safe: Address, p: PreparedGuardians, asked: { want: readonly Address[]; has: readonly Address[] }, registry: Registry = baseRegistry): string | null {
+  const at = (v: unknown) => (typeof v === 'string' && isAddress(v, { strict: false }) ? getAddress(v) : null)
+  const list = (v: unknown) => (Array.isArray(v) && v.length <= 10 && v.every((x) => at(x)) ? v.map((x) => at(x)!) : null)
+  const module = preparedModule(p.module, registry)
+  const add = list(p.guardians === undefined ? [p.guardian] : p.guardians)
+  if (!module) return 'the module is not a recovery module of this network'
+  if (!add) return 'its guardians are malformed'
+  let from: GuardianChange['from']
+  if (p.from !== undefined) {
+    const f = p.from as { module?: unknown; prev?: unknown; guardians?: unknown } | null
+    const [m, prev, guardians] = [preparedModule(f?.module ?? null, registry), at(f?.prev), list(f?.guardians)]
+    if (!m || !prev || !guardians) return 'the module it leaves is malformed'
+    from = { module: m, prev, guardians }
+  }
+  // An older operator does not always say whether it turns the module on: either is the setup.
+  for (const enable of p.enables === undefined ? [true, false] : [p.enables === true]) {
+    const change: GuardianChange = { module, enable, add, ...(from ? { from } : {}) }
+    if (isGuardianChangeOnly(tx, safe, change, registry)) return guardianChangeProblem(change, asked, registry)
+  }
+  return 'not the guardian setup alone'
+}
+
+/**
+ * The calls that make `guardian` the account's one guardian, threshold 1, on the module new set-ups use: `enableModule` on
+ * the Safe (left out when it is already on), then `addGuardianWithThreshold(guardian, 1)`. Both must run from the Safe: in
+ * the deploy userOp's callData (Safe7579 executes them as the Safe), or in an owner Safe transaction.
+ */
+export function guardianSetupCalls(safe: Address, guardian: Address, opts: { moduleEnabled?: boolean; owners?: readonly Address[]; registry?: Registry } = {}): MultiSendCall[] {
+  const registry = opts.registry ?? baseRegistry
+  return guardianChangeCalls(safe, { module: recoveryModule(registry), enable: !opts.moduleEnabled, add: [guardian] }, { ...opts, registry })
+}
+
+/** `isGuardianChangeOnly` for one guardian on the module new set-ups use, with or without turning it on. */
+export function isGuardianSetupOnly(tx: SafeTx, safe: Address, guardian: Address, registry: Registry = baseRegistry): boolean {
+  return [true, false].some((enable) => isGuardianChangeOnly(tx, safe, { module: recoveryModule(registry), enable, add: [guardian] }, registry))
+}
+
+/** (b): the owner Safe transaction of `guardianSetupCalls` for an existing Safe. */
+export function guardianSetupTx(safe: Address, guardian: Address, nonce: bigint, opts: { moduleEnabled?: boolean; owners?: readonly Address[]; registry?: Registry } = {}): SafeTx {
+  const registry = opts.registry ?? baseRegistry
+  return guardianChangeTx(safe, { module: recoveryModule(registry), enable: !opts.moduleEnabled, add: [guardian] }, nonce, { ...opts, registry })
 }
 
 // ---- reading -------------------------------------------------------------------------------------------------------------
 
 export type RecoveryRequest = { approvals: bigint; newThreshold: bigint; executeAfter: bigint; newOwners: Address[] }
 
-/** The Safe (backup-owner `readSafe`) plus what the module holds for it. */
+/**
+ * The Safe (backup-owner `readSafe`) plus what its recovery module holds for it. `module`: the one that was read, which is the
+ * one the Safe has on (`moduleEnabled`), or, with none on, the one a set-up would turn on. `recoveryModulesOn`: every
+ * deployment of the registry the Safe has on; more than one is nothing Mamoru did.
+ */
 export type GuardianRead =
-  | (Extract<SafeRead, { kind: 'safe' }> & { moduleEnabled: boolean; guardians: Address[]; guardianThreshold: bigint; recoveryNonce: bigint; request: RecoveryRequest | null })
+  | (Extract<SafeRead, { kind: 'safe' }> & { module: Address; recoveryModulesOn: Address[]; moduleEnabled: boolean; guardians: Address[]; guardianThreshold: bigint; recoveryNonce: bigint; request: RecoveryRequest | null })
   | { kind: 'none' }
   | { kind: 'unread'; error: string }
 
@@ -145,12 +228,13 @@ export type GuardianClient = {
   readContract(args: { address: Address; abi: readonly unknown[]; functionName: string; args?: readonly unknown[] }): Promise<unknown>
 }
 
-/** Never throws: a failed read is `unread`. */
-export async function readGuardian(client: GuardianClient, safe: Address, registry: Registry = baseRegistry): Promise<GuardianRead> {
+/** Never throws: a failed read is `unread`. `at`: this module, whichever the Safe has on. */
+export async function readGuardian(client: GuardianClient, safe: Address, registry: Registry = baseRegistry, at?: Address): Promise<GuardianRead> {
   const s = await readSafe(client as OwnerClient, safe)
   if (s.kind !== 'safe') return s
-  const module = recoveryModule(registry)
   try {
+    const recoveryModulesOn = recoveryModules(registry).map((m) => m.address).filter((a) => s.modules.some((m) => isAddressEqual(m, a)))
+    const module = at ? getAddress(at) : (recoveryModulesOn[0] ?? recoveryModule(registry))
     const m = (functionName: string, args: readonly unknown[]) => client.readContract({ address: module, abi: socialRecoveryModuleAbi, functionName, args })
     const [moduleEnabled, guardians, guardianThreshold, recoveryNonce, req] = await Promise.all([
       client.readContract({ address: safe, abi: safeAbi, functionName: 'isModuleEnabled', args: [module] }) as Promise<boolean>,
@@ -160,7 +244,7 @@ export async function readGuardian(client: GuardianClient, safe: Address, regist
       m('getRecoveryRequest', [safe]) as Promise<{ guardiansApprovalCount: bigint; newThreshold: bigint; executeAfter: bigint; newOwners: readonly Address[] }>,
     ])
     const request = req.executeAfter > 0n ? { approvals: req.guardiansApprovalCount, newThreshold: req.newThreshold, executeAfter: BigInt(req.executeAfter), newOwners: req.newOwners.map((o) => getAddress(o)) } : null
-    return { ...s, moduleEnabled, guardians: guardians.map((g) => getAddress(g)), guardianThreshold, recoveryNonce, request }
+    return { ...s, module, recoveryModulesOn, moduleEnabled, guardians: guardians.map((g) => getAddress(g)), guardianThreshold, recoveryNonce, request }
   } catch (e) {
     return { kind: 'unread', error: e instanceof Error ? e.message.split('\n')[0]! : String(e) }
   }
@@ -180,21 +264,23 @@ export function guardianMethods(r: Extract<GuardianRead, { kind: 'safe' }>, file
   const guardianOk = r.moduleEnabled && r.guardianThreshold >= 1n && BigInt(independent.length) >= r.guardianThreshold
   const ofFile = r.owners.filter((o) => fileOwners.some((f) => isAddressEqual(f, o))).length
   const total = BigInt(r.owners.length)
+  // With the threshold met by the others, the recovery outlives any one guardian (the file and the team's Safe, either alone).
+  const spare = guardianOk && BigInt(independent.length) > r.guardianThreshold
   // Each method lost in turn: an owner other than the file's, or the file (its owners and the guardian together).
   const losses: { signers: number; keepsRecovery: boolean }[] = [
     ...r.owners.filter((o) => !fileOwners.some((f) => isAddressEqual(f, o))).map(() => ({ signers: 1, keepsRecovery: guardianOk })),
-    ...(guardianOk || ofFile ? [{ signers: ofFile, keepsRecovery: false }] : []),
+    ...(guardianOk || ofFile ? [{ signers: ofFile, keepsRecovery: spare }] : []),
   ]
   const ok = total >= r.threshold && losses.length > 0 && losses.every((l) => total - BigInt(l.signers) >= r.threshold || l.keepsRecovery)
-  return { signing: r.owners.length, recovery: guardianOk ? 1 : 0, ok }
+  return { signing: r.owners.length, recovery: guardianOk ? independent.length - Number(r.guardianThreshold) + 1 : 0, ok }
 }
 
 // ---- (b): the plan for existing accounts, one Safe transaction per deployed chain -----------------------------------------
 
 export type GuardianStep =
   /** Deployed, the passkey can sign: one Safe transaction, its hash for the passkey. */
-  | { kind: 'setup'; target: SafeTarget; tx: SafeTx; safeTxHash: Hex; enables: boolean }
-  /** The guardian is already this Safe's guardian with threshold 1 and the module enabled. */
+  | { kind: 'setup'; target: SafeTarget; tx: SafeTx; safeTxHash: Hex; enables: boolean; change: GuardianChange }
+  /** They are already this Safe's guardians, threshold 1, on a recovery module that is on. */
   | { kind: 'present'; target: SafeTarget }
   /** Not deployed: the deploy userOp carries `calls` (`guardianSetupCalls`). */
   | { kind: 'at-deploy'; target: SafeTarget; calls: MultiSendCall[] }
@@ -204,48 +290,72 @@ export type GuardianStep =
       reason: 'NOT_READ' | 'GUARD_SET' | 'NO_PASSKEY_OWNER' | 'THRESHOLD_NOT_ONE' | 'GUARDIAN_IS_OWNER' | 'OTHER_GUARDIANS' | 'RECOVERY_PENDING' | 'MODULE_STATE' | 'UNKNOWN_MODULE'
     }
 
+export type GuardianPlanOptions = {
+  /** otto/mamoru#613: the owner that signs. Absent: the passkey the account was created with. */
+  approver?: Address
+  /** otto/mamoru#615: guardians that may be on the Safe beside the ones asked for (the team's Safe, or the file beside it). */
+  beside?: readonly Address[]
+  /**
+   * otto/mamoru#615: what each Safe holds on the module new set-ups use (`readGuardian(..., at)`), for a Safe that has an
+   * earlier one on: it moves in the same transaction. Without it such a Safe keeps the module it has.
+   */
+  onSetUpModule?: readonly GuardianRead[]
+}
+
 /**
- * One step per target. Refuses to guess: a chain not read, a guard, a Safe with other guardians or a recovery under
- * way, or a guardian that is already an owner there (the #495 file-as-owner path: removing it is its own owner change)
- * is `blocked` with the reason. Planning again from fresh reads redoes only what is missing.
- * otto/mamoru#613: with `approver`, an owner of one Safe, one target at a time (as planBackupOwner).
+ * One step per target, for one guardian or for several at once. Refuses to guess: a chain not read, a guard, a Safe with
+ * other guardians or a recovery under way, or a guardian that is already an owner there (the #495 file-as-owner path:
+ * removing it is its own owner change) is `blocked` with the reason. Planning again from fresh reads redoes only what is
+ * missing. otto/mamoru#613: with `approver`, one target at a time (as planBackupOwner).
  */
-export function planGuardian(targets: readonly SafeTarget[], reads: readonly GuardianRead[], guardian: Address, registry: Registry = baseRegistry, approver?: Address): GuardianStep[] {
-  if (targets.length !== reads.length) throw new Error('planGuardian: one read per target')
-  if (approver && targets.length > 1) throw new Error('planGuardian: one target when the owner that signs is given')
-  // otto/mamoru#613: the owner that signs the setup (the passkey the account was created with, unless another one approves).
-  const signer = approver ?? address('SafeWebAuthnSharedSigner', registry)
+export function planGuardian(targets: readonly SafeTarget[], reads: readonly GuardianRead[], guardian: Address | readonly Address[], registry: Registry = baseRegistry, opts: GuardianPlanOptions = {}): GuardianStep[] {
+  if (targets.length !== reads.length || (opts.onSetUpModule && targets.length !== opts.onSetUpModule.length)) throw new Error('planGuardian: one read per target')
+  if (opts.approver && targets.length > 1) throw new Error('planGuardian: one target when the owner that signs is given')
+  const signer = opts.approver ?? address('SafeWebAuthnSharedSigner', registry)
+  const among = (a: Address, list: readonly Address[]) => list.some((x) => isAddressEqual(x, a))
   return targets.map((target, i): GuardianStep => {
     const r = reads[i]!
-    const g = checkGuardian(target.safe, guardian, [], registry)
-    if (r.kind === 'unread') return { kind: 'blocked', target, reason: 'NOT_READ' }
-    if (r.kind === 'none') return { kind: 'at-deploy', target, calls: guardianSetupCalls(target.safe, g, { registry }) }
-    if (r.owners.some((o) => isAddressEqual(o, g))) return { kind: 'blocked', target, reason: 'GUARDIAN_IS_OWNER' }
-    if (r.request) return { kind: 'blocked', target, reason: 'RECOVERY_PENDING' }
-    // A Safe module other than Safe7579 and this one can act for the Safe outside the owners: not ours to vouch for.
-    const known = [address('Safe7579', registry), recoveryModule(registry)]
-    if (r.moreModules || r.modules.some((m) => !known.some((k) => isAddressEqual(k, m)))) return { kind: 'blocked', target, reason: 'UNKNOWN_MODULE' }
-    const has = r.guardians.some((x) => isAddressEqual(x, g))
-    if (r.guardians.length > (has ? 1 : 0)) return { kind: 'blocked', target, reason: 'OTHER_GUARDIANS' }
-    if (has && r.moduleEnabled && r.guardianThreshold === 1n) return { kind: 'present', target }
-    // The guardian is stored but the module is off or its threshold is not 1: an owner change we did not plan.
-    if (has) return { kind: 'blocked', target, reason: 'MODULE_STATE' }
-    if (!isAddressEqual(r.guard, zeroAddress)) return { kind: 'blocked', target, reason: 'GUARD_SET' }
-    if (r.threshold !== 1n) return { kind: 'blocked', target, reason: 'THRESHOLD_NOT_ONE' }
-    if (!r.owners.some((o) => isAddressEqual(o, signer))) return { kind: 'blocked', target, reason: 'NO_PASSKEY_OWNER' }
-    const tx = guardianSetupTx(target.safe, g, r.nonce, { moduleEnabled: r.moduleEnabled, owners: r.owners, registry })
-    return { kind: 'setup', target, tx, safeTxHash: safeTxHashOf(target.safe, target.chainId, tx), enables: !r.moduleEnabled }
+    const blocked = (reason: Extract<GuardianStep, { kind: 'blocked' }>['reason']): GuardianStep => ({ kind: 'blocked', target, reason })
+    const want = (typeof guardian === 'string' ? [guardian as Address] : [...guardian]).map((g) => checkGuardian(target.safe, g, [], registry))
+    if (r.kind === 'unread') return blocked('NOT_READ')
+    const setUp = recoveryModule(registry)
+    if (r.kind === 'none') return { kind: 'at-deploy', target, calls: guardianChangeCalls(target.safe, { module: setUp, enable: true, add: want }, { registry }) }
+    if (want.some((g) => among(g, r.owners))) return blocked('GUARDIAN_IS_OWNER')
+    if (r.request) return blocked('RECOVERY_PENDING')
+    // A Safe module other than Safe7579 and one recovery module can act for the Safe outside the owners: not ours to vouch for.
+    const known = [address('Safe7579', registry), ...r.recoveryModulesOn]
+    if (r.moreModules || r.recoveryModulesOn.length > 1 || r.modules.some((m) => !among(m, known))) return blocked('UNKNOWN_MODULE')
+    if (r.guardians.some((x) => !among(x, want) && !among(x, opts.beside ?? []))) return blocked('OTHER_GUARDIANS')
+    // Guardians stored while the module is off, or a threshold that is not 1: a change we did not plan.
+    if (r.guardians.length && !(r.moduleEnabled && r.guardianThreshold === 1n)) return blocked('MODULE_STATE')
+    const missing = want.filter((g) => !among(g, r.guardians))
+    const next = r.moduleEnabled && !isAddressEqual(r.module, setUp) ? opts.onSetUpModule?.[i] : undefined
+    if (!missing.length && !next) return { kind: 'present', target }
+    if (!isAddressEqual(r.guard, zeroAddress)) return blocked('GUARD_SET')
+    if (r.threshold !== 1n) return blocked('THRESHOLD_NOT_ONE')
+    if (!among(signer, r.owners)) return blocked('NO_PASSKEY_OWNER')
+    let change: GuardianChange = { module: r.moduleEnabled ? r.module : setUp, enable: !r.moduleEnabled, add: missing }
+    if (next) {
+      if (next.kind !== 'safe' || !isAddressEqual(next.module, setUp)) return blocked('NOT_READ')
+      // Whatever it already holds for this Safe would be live the moment it is turned on.
+      if (next.guardians.length || next.request) return blocked('MODULE_STATE')
+      const at = r.modules.findIndex((m) => isAddressEqual(m, r.module))
+      change = { module: setUp, enable: true, add: [...r.guardians, ...missing], from: { module: r.module, prev: at > 0 ? r.modules[at - 1]! : SENTINEL, guardians: [...r.guardians] } }
+    }
+    const tx = guardianChangeTx(target.safe, change, r.nonce, { owners: r.owners, registry })
+    return { kind: 'setup', target, tx, safeTxHash: safeTxHashOf(target.safe, target.chainId, tx), enables: change.enable, change }
   })
 }
 
 // ---- (c): the recovery request, signed by the guardian, sent by anyone -------------------------------------------------
 
-export type RecoveryParams = { chainId: number; safe: Address; newOwners: readonly Address[]; newThreshold?: bigint; nonce: bigint; registry?: Registry }
+/** `module`: the recovery module the Safe has on. Absent: the one every account set up before otto/mamoru#615 has. */
+export type RecoveryParams = { chainId: number; safe: Address; newOwners: readonly Address[]; newThreshold?: bigint; nonce: bigint; module?: Address; registry?: Registry }
 
 /** The EIP-712 data the guardian signs. Bound to the chain, the module, the Safe, the new owners and the module nonce. */
 export function recoveryTypedData(p: RecoveryParams) {
   return {
-    domain: { name: RECOVERY_MODULE_NAME, version: RECOVERY_MODULE_VERSION, chainId: p.chainId, verifyingContract: recoveryModule(p.registry ?? baseRegistry) },
+    domain: { name: RECOVERY_MODULE_NAME, version: RECOVERY_MODULE_VERSION, chainId: p.chainId, verifyingContract: p.module ?? RECOVERY_MODULE },
     types: {
       ExecuteRecovery: [
         { name: 'wallet', type: 'address' },
@@ -270,14 +380,14 @@ function checkNewOwners(safe: Address, newOwners: readonly Address[], guardians:
   if (!owners.length || newThreshold < 1n || BigInt(owners.length) < newThreshold) throw new GuardianError('BAD_OWNERS', 'The new owners do not reach the threshold.')
   if (new Set(owners.map((o) => o.toLowerCase())).size !== owners.length) throw new GuardianError('BAD_OWNERS', 'An owner is listed twice.')
   // SafeWebAuthnSharedSigner would come back with the lost passkey's configuration: the module cannot configure it.
-  const bad = [...RESERVED, getAddress(safe), recoveryModule(registry), address('SafeWebAuthnSharedSigner', registry), ...guardians]
+  const bad = [...RESERVED, getAddress(safe), ...recoveryModules(registry).map((m) => m.address), address('SafeWebAuthnSharedSigner', registry), ...guardians]
   if (owners.some((o) => bad.some((b) => isAddressEqual(b, o)))) throw new GuardianError('BAD_OWNERS', 'A guardian, the passkey signer, the account itself or a reserved address cannot be a new owner.')
   return owners
 }
 
 /**
  * The guardian's request as one call anyone can send (the relayer pays): `multiConfirmRecovery` with the signature and
- * `execute = true`, which starts the 7-day wait. `guardians` are the Safe's guardians as read; the module refuses a
+ * `execute = true`, which starts the module's wait. `guardians` are the Safe's guardians as read; the module refuses a
  * guardian among the new owners at finalize, so it is refused here first.
  */
 export function recoveryRequestCall(p: RecoveryParams & { guardian: Address; signature: Hex; guardians: readonly Address[] }): { to: Address; data: Hex } {
@@ -286,7 +396,7 @@ export function recoveryRequestCall(p: RecoveryParams & { guardian: Address; sig
   if (!p.guardians.some((g) => isAddressEqual(g, p.guardian))) throw new GuardianError('BAD_GUARDIAN', 'The signer is not a guardian of this account.')
   if (size(p.signature) === 0) throw new GuardianError('BAD_GUARDIAN', 'The request has no signature.')
   return {
-    to: recoveryModule(registry),
+    to: p.module ?? RECOVERY_MODULE,
     data: encodeFunctionData({
       abi: socialRecoveryModuleAbi,
       functionName: 'multiConfirmRecovery',
@@ -301,9 +411,9 @@ export async function signRecoveryRequest(guardian: LocalAccount, p: RecoveryPar
   return guardian.signTypedData(recoveryTypedData(p))
 }
 
-/** After the wait, anyone (the operator) finalizes. */
-export function finalizeRecoveryCall(safe: Address, registry: Registry = baseRegistry): { to: Address; data: Hex } {
-  return { to: recoveryModule(registry), data: encodeFunctionData({ abi: socialRecoveryModuleAbi, functionName: 'finalizeRecovery', args: [getAddress(safe)] }) }
+/** After the wait, anyone (the operator) finalizes, on the module that holds the request. */
+export function finalizeRecoveryCall(safe: Address, module: Address = RECOVERY_MODULE): { to: Address; data: Hex } {
+  return { to: getAddress(module), data: encodeFunctionData({ abi: socialRecoveryModuleAbi, functionName: 'finalizeRecovery', args: [getAddress(safe)] }) }
 }
 
 /** True when `finalizeRecovery` can run at `now` (seconds): the module's own `block.timestamp >= executeAfter`. */
@@ -363,7 +473,7 @@ export function handoverTx(safe: Address, recoveryOwner: Address, passkey: WebAu
   const signer = address('SafeWebAuthnSharedSigner', registry)
   const owner = getAddress(recoveryOwner)
   const self = getAddress(safe)
-  if ([...RESERVED, self, signer, recoveryModule(registry)].some((b) => isAddressEqual(b, owner))) throw new GuardianError('BAD_OWNERS', 'This address cannot be the recovery owner.')
+  if ([...RESERVED, self, signer, ...recoveryModules(registry).map((m) => m.address)].some((b) => isAddressEqual(b, owner))) throw new GuardianError('BAD_OWNERS', 'This address cannot be the recovery owner.')
   const cfg = configureSharedSigner(passkey.x, passkey.y, passkey.verifiers, registry)
   const entries = [
     cfg,
@@ -393,9 +503,9 @@ const multicall3Abi = parseAbi(['struct Call3 { address target; bool allowFailur
  * or neither does: when the relayer finalizes, the recovery owner is never an owner at the end of any block. The hand-over has no refund
  * (safeTxGas = gasPrice = 0), so a failing inner call reverts execTransaction (GS013) and with it the finalize.
  */
-export function finalizeWithHandoverCall(safe: Address, handover: SafeTx, recoveryOwnerSignature: Hex, registry: Registry = baseRegistry): { to: Address; data: Hex } {
+export function finalizeWithHandoverCall(safe: Address, handover: SafeTx, recoveryOwnerSignature: Hex, registry: Registry = baseRegistry, module: Address = RECOVERY_MODULE): { to: Address; data: Hex } {
   if (handover.refund !== undefined || handover.value !== 0n) throw new GuardianError('BAD_OWNERS', 'The hand-over must carry no value and no refund.')
-  const fin = finalizeRecoveryCall(safe, registry)
+  const fin = finalizeRecoveryCall(safe, module)
   return {
     to: address('Multicall3', registry),
     data: encodeFunctionData({
@@ -447,14 +557,14 @@ export function nextRecoveryStep(r: Extract<GuardianRead, { kind: 'safe' }>, han
 
 // ---- (d): the owner cancels ----------------------------------------------------------------------------------------------
 
-/** The owner Safe transaction that cancels a pending request on this chain (msg.sender is the Safe). Any owner signs it. */
-export function cancelRecoveryTx(nonce: bigint, registry: Registry = baseRegistry): SafeTx {
-  return { to: recoveryModule(registry), value: 0n, data: encodeFunctionData({ abi: socialRecoveryModuleAbi, functionName: 'cancelRecovery' }), operation: OPERATION_CALL, nonce }
+/** The owner Safe transaction that cancels the request waiting on `module` (msg.sender is the Safe). Any owner signs it. */
+export function cancelRecoveryTx(nonce: bigint, module: Address = RECOVERY_MODULE): SafeTx {
+  return { to: getAddress(module), value: 0n, data: encodeFunctionData({ abi: socialRecoveryModuleAbi, functionName: 'cancelRecovery' }), operation: OPERATION_CALL, nonce }
 }
 
 /** The relay's allowlist for (d): exactly `cancelRecoveryTx`, a plain call with no value and no refund. */
-export function isCancelRecoveryOnly(tx: SafeTx, registry: Registry = baseRegistry): boolean {
-  const want = cancelRecoveryTx(tx.nonce, registry)
+export function isCancelRecoveryOnly(tx: SafeTx, module: Address = RECOVERY_MODULE): boolean {
+  const want = cancelRecoveryTx(tx.nonce, module)
   return isAddressEqual(tx.to, want.to) && tx.value === 0n && tx.operation === OPERATION_CALL && tx.refund === undefined && tx.data.toLowerCase() === want.data.toLowerCase()
 }
 
@@ -465,14 +575,14 @@ export function isCancelRecoveryOnly(tx: SafeTx, registry: Registry = baseRegist
  * threshold at the guardians left (0 when none is: the module then holds no way to recover). `prev` is the guardian before
  * it in the module's list (SENTINEL for the first). The module stays enabled: only the guardian goes.
  */
-export function revokeGuardianTx(prev: Address, guardian: Address, remaining: bigint, nonce: bigint, registry: Registry = baseRegistry): SafeTx {
+export function revokeGuardianTx(prev: Address, guardian: Address, remaining: bigint, nonce: bigint, module: Address = RECOVERY_MODULE): SafeTx {
   const threshold = remaining > 0n ? 1n : 0n
-  return { to: recoveryModule(registry), value: 0n, data: encodeFunctionData({ abi: socialRecoveryModuleAbi, functionName: 'revokeGuardianWithThreshold', args: [getAddress(prev), getAddress(guardian), threshold] }), operation: OPERATION_CALL, nonce }
+  return { to: getAddress(module), value: 0n, data: encodeFunctionData({ abi: socialRecoveryModuleAbi, functionName: 'revokeGuardianWithThreshold', args: [getAddress(prev), getAddress(guardian), threshold] }), operation: OPERATION_CALL, nonce }
 }
 
 /** The relay's allowlist for the removal: exactly `revokeGuardianTx`, a plain call with no value and no refund. */
-export function isRevokeGuardianOnly(tx: SafeTx, prev: Address, guardian: Address, remaining: bigint, registry: Registry = baseRegistry): boolean {
-  const want = revokeGuardianTx(prev, guardian, remaining, tx.nonce, registry)
+export function isRevokeGuardianOnly(tx: SafeTx, prev: Address, guardian: Address, remaining: bigint, module: Address = RECOVERY_MODULE): boolean {
+  const want = revokeGuardianTx(prev, guardian, remaining, tx.nonce, module)
   return isAddressEqual(tx.to, want.to) && tx.value === 0n && tx.operation === OPERATION_CALL && tx.refund === undefined && tx.data.toLowerCase() === want.data.toLowerCase()
 }
 
@@ -496,6 +606,9 @@ export type GuardianStatusJson =
       /** The Safe's nonce. */
       nonce: string
       moduleEnabled: boolean
+      /** otto/mamoru#615: the recovery module the Safe has on (null: none), and the wait it fixes, in seconds, from its code (null: not read). */
+      module?: string | null
+      waitSeconds?: number | null
       guardians: string[]
       guardianThreshold: string
       recoveryNonce: string
@@ -513,8 +626,8 @@ export type GuardianStatusJson =
   | { state: 'not-deployed'; chainId: number; safe: string }
   | { state: 'not-read'; chainId: number; safe: string }
 
-/** `readGuardian`'s answer as plain JSON (addresses lowercase, integers as decimal strings). */
-export function guardianStatusJson(chainId: number, safe: Address, r: GuardianRead): GuardianStatusJson {
+/** `readGuardian`'s answer as plain JSON (addresses lowercase, integers as decimal strings). `waitSeconds`: `readRecoveryWait` of its module. */
+export function guardianStatusJson(chainId: number, safe: Address, r: GuardianRead, waitSeconds: number | null = null): GuardianStatusJson {
   const at = { chainId, safe: safe.toLowerCase() }
   if (r.kind === 'none') return { state: 'not-deployed', ...at }
   if (r.kind === 'unread') return { state: 'not-read', ...at }
@@ -526,6 +639,8 @@ export function guardianStatusJson(chainId: number, safe: Address, r: GuardianRe
     threshold: r.threshold.toString(),
     nonce: r.nonce.toString(),
     moduleEnabled: r.moduleEnabled,
+    module: r.moduleEnabled ? r.module.toLowerCase() : null,
+    waitSeconds: r.moduleEnabled ? waitSeconds : null,
     guardians: lower(r.guardians),
     guardianThreshold: r.guardianThreshold.toString(),
     recoveryNonce: r.recoveryNonce.toString(),

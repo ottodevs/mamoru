@@ -1,11 +1,11 @@
-// otto/mamoru#497: the relay of a recovery started with the recovery file (the guardian of the account's 7-day
+// otto/mamoru#497: the relay of a recovery started with the recovery file (a guardian of the account's
 // SocialRecoveryModule, otto/mamoru#512) for a new passkey owner, and its finalize after the wait.
 //
 // Whoever asks has lost the passkey, so there is no session. The Worker issued a nonce (single use, bound to the
 // account), checked the file's signed request text over it and asks for a prepare; this side checks that text again,
 // reads the Safe and the module, and holds the one EIP-712 request the file must sign (this chain, this Safe, the new
 // passkey's proxy as the one new owner, the module's nonce). On request it checks the file's signature off chain, reads
-// again, simulates and sends exactly `requestToPasskeyCall`: the module's `multiConfirmRecovery` (the 7-day wait starts)
+// again, simulates and sends exactly `requestToPasskeyCall`: the module's `multiConfirmRecovery` (the module's wait starts)
 // and the proxy's creation. Nothing the caller sends is ever relayed as such.
 //
 // After the wait the operator's tick sends `finalizeToPasskeyCall` for each recovery it relayed (`advance`). The chain
@@ -15,7 +15,7 @@ import { randomBytes } from 'node:crypto'
 import { getAddress, isAddressEqual, keccak256, toHex, TransactionNotFoundError, TransactionReceiptNotFoundError, type Hex, type PublicClient, type TransactionReceipt } from 'viem'
 import type { Address } from '@mamoru/domain'
 import type { Registry } from '@mamoru/registry'
-import { readGuardian, recoveryHash, type GuardianClient, type GuardianRead } from '@mamoru/account/guardian'
+import { readGuardian, RECOVERY_MODULE, recoveryHash, recoveryModules, recoveryWaits, type GuardianClient, type GuardianRead } from '@mamoru/account/guardian'
 import {
   addressOrNull,
   finalizedToPasskey,
@@ -24,6 +24,7 @@ import {
   parsePasskeyKey,
   planRecovery,
   recoveryPasskeyOwner,
+  recoveryRequestMessage,
   recoveryRequestSigner,
   requestToPasskeyCall,
   verifyRecoveryRequestProof,
@@ -57,6 +58,9 @@ export type RecoveryToSign = {
   recoveryNonce: string
   /** hashTypedData of the request: what the file's key signs. */
   recoveryHash: Hex
+  /** The recovery module the Safe has on (the EIP-712 `verifyingContract`), and the wait it fixes, in seconds. */
+  module: Address
+  waitSeconds: number
   expiresAt: string
 }
 
@@ -121,6 +125,11 @@ export type RecoveryRecord = {
   y: string
   /** The module's nonce the file signed: once it moved and nothing waits, this request landed and was cancelled. */
   recoveryNonce: string
+  /**
+   * otto/mamoru#615: the recovery module the file signed for. The record is followed there, whatever the Safe has on by then:
+   * that signature is good on no other. Absent: a record of a version that knew one module (`RECOVERY_MODULE`).
+   */
+  module?: string
   /** The nonce of the Worker's challenge this request came with: the Worker binds that one (RC-33). */
   challenge?: string
   /** The owners when the request was made: a change to anything but [owner] is someone else's doing. */
@@ -198,7 +207,7 @@ export type RecoveryStep =
 
 export type RecoveryRequested = { state: 'requested'; chainId: number; safe: Address; newOwner: Address; executeAfter: string; txHash?: Hex; record: RecoveryRecord }
 
-type Prepared = { prepareId: string; accountKey: string; safe: Address; guardian: Address; owner: PasskeyOwner; recoveryNonce: bigint; challenge: string; hash: Hex; expires: number }
+type Prepared = { prepareId: string; accountKey: string; safe: Address; guardian: Address; owner: PasskeyOwner; recoveryNonce: bigint; module: Address; challenge: string; hash: Hex; expires: number }
 
 export type RecoveryRelayDeps = {
   chainId: number
@@ -268,20 +277,23 @@ const words = (o: PasskeyOwner) => ({ x: toHex(o.webauthn.x, { size: 32 }), y: t
 export class GuardianRecoveryRelay {
   private readonly prepared = new Map<string, Prepared>()
   private readonly now: () => number
+  private readonly wait: (module: Address) => Promise<number>
 
   constructor(private readonly deps: RecoveryRelayDeps) {
     this.now = deps.now ?? Date.now
+    this.wait = recoveryWaits(deps.client as unknown as GuardianClient, deps.registry)
   }
 
   /**
    * `hash`: everything from that one block, so the module's nonce and the owners are never of two different moments. By its hash
    * and not its number: two nodes on two sides of a reorg have two blocks of one number, and what one of them has would then
    * be kept under the hash of the other. A node without that block, or for which it is no longer the chain's, refuses.
+   * `module`: what the Safe holds on that one, whichever it has on.
    */
-  read(safe: Address, hash?: Hex): Promise<GuardianRead> {
+  read(safe: Address, hash?: Hex, module?: Address): Promise<GuardianRead> {
     const c = this.deps.client as unknown as GuardianClient
     const at = { blockHash: hash, requireCanonical: true }
-    return readGuardian(hash === undefined ? c : { getCode: (a) => c.getCode({ ...a, ...at }), readContract: (a) => c.readContract({ ...a, ...at }) }, safe, this.deps.registry)
+    return readGuardian(hash === undefined ? c : { getCode: (a) => c.getCode({ ...a, ...at }), readContract: (a) => c.readContract({ ...a, ...at }) }, safe, this.deps.registry, module)
   }
 
   private seenAt(kind: SeenAt['kind'], block: { number: bigint; hash: Hex }, owners: Address[]): SeenAt {
@@ -375,22 +387,32 @@ export class GuardianRecoveryRelay {
       refuse(400, 'RECOVERY_BAD_PASSKEY', 'the new passkey cannot sign for a Safe')
     }
     if (typeof body.nonce !== 'string' || typeof body.issuedAt !== 'string' || typeof body.domain !== 'string' || typeof body.proof !== 'object' || body.proof === null) refuse(400, 'RECOVERY_PROOF_MISSING', 'the recovery file has not signed the request')
+    // The text says how long the wait is: one of the waits there are on this chain, and below the one of this account.
+    let waitSeconds = 0
     try {
-      await verifyRecoveryRequestProof(body.proof as { message: unknown; signature: unknown }, { domain: body.domain as string, account: account.safe, guardian: guardian!, newOwner: owner!.address, chainIds: [this.deps.chainId], nonce: body.nonce as string, issuedAt: body.issuedAt as string }, this.now())
+      const said = (seconds: number) => ({ domain: body.domain as string, account: account.safe, guardian: guardian!, newOwner: owner!.address, chainIds: [this.deps.chainId], waitSeconds: seconds, nonce: body.nonce as string, issuedAt: body.issuedAt as string })
+      const waits = recoveryModules(this.deps.registry).map((m) => m.waitSeconds)
+      waitSeconds = waits.find((s) => recoveryRequestMessage(said(s)) === (body.proof as { message?: unknown }).message) ?? waits[0]!
+      await verifyRecoveryRequestProof(body.proof as { message: unknown; signature: unknown }, said(waitSeconds), this.now())
     } catch (e) {
       refuse(400, 'RECOVERY_PROOF_REFUSED', e instanceof Error ? e.message : 'the request does not check out')
     }
     const r = await this.checked(account, guardian!, owner!)
+    const wait = await this.wait(r.module).catch((e): never => {
+      console.error('[guardian-recovery] prepare refused:', firstLine(e))
+      return refuse(503, 'RECOVERY_READ_UNAVAILABLE', 'the account could not be read just now: nothing was prepared, try again in a minute')
+    })
+    if (wait !== waitSeconds) refuse(409, 'RECOVERY_STALE', 'the wait of a recovery on this account is another one: start again')
     // A retry keeps its first target: the same file for the same new passkey (if the first send left after all, the two requests are one).
     if (retry && (r.recoveryNonce !== BigInt(retry.recoveryNonce) || !isAddressEqual(getAddress(retry.guardian), guardian!) || !isAddressEqual(getAddress(retry.owner), owner!.address))) refuse(409, 'RECOVERY_PENDING', 'a recovery is already waiting on this account; a retry must name the same new passkey')
     if (!(await this.factoryReady())) refuse(409, 'RECOVERY_NOT_OFFERED_CHAIN', 'a new passkey cannot be made the owner on this network yet')
-    const hash = recoveryHash({ chainId: this.deps.chainId, safe: account.safe, newOwners: [owner!.address], nonce: r.recoveryNonce, registry: this.deps.registry })
+    const hash = recoveryHash({ chainId: this.deps.chainId, safe: account.safe, newOwners: [owner!.address], nonce: r.recoveryNonce, module: r.module })
     this.sweep()
     if (this.prepared.size >= RECOVERY_MAX_PREPARED) refuse(503, 'RECOVERY_BUSY', 'too many recoveries are waiting to be signed, try again in a minute')
     for (const [id, p] of this.prepared) if (p.accountKey === account.accountKey) this.prepared.delete(id)
     const prepareId = toHex(randomBytes(16)).slice(2)
     const expires = this.now() + RECOVERY_PREPARE_TTL_MS
-    this.prepared.set(prepareId, { prepareId, accountKey: account.accountKey, safe: account.safe, guardian: guardian!, owner: owner!, recoveryNonce: r.recoveryNonce, challenge: body.nonce as string, hash, expires })
+    this.prepared.set(prepareId, { prepareId, accountKey: account.accountKey, safe: account.safe, guardian: guardian!, owner: owner!, recoveryNonce: r.recoveryNonce, module: r.module, challenge: body.nonce as string, hash, expires })
     return {
       prepareId,
       chainId: this.deps.chainId,
@@ -400,6 +422,8 @@ export class GuardianRecoveryRelay {
       newPasskey: words(owner!),
       recoveryNonce: r.recoveryNonce.toString(),
       recoveryHash: hash,
+      module: r.module,
+      waitSeconds: wait,
       expiresAt: new Date(expires).toISOString(),
     }
   }
@@ -413,7 +437,7 @@ export class GuardianRecoveryRelay {
     if (read.kind === 'unread') refuse(503, 'RECOVERY_READ_UNAVAILABLE', 'the account could not be read just now: nothing was prepared, try again in a minute')
     if (read.kind === 'none') refuse(409, 'RECOVERY_SAFE_NOT_DEPLOYED', 'this account has no Safe on this network')
     const r = read as Extract<GuardianRead, { kind: 'safe' }>
-    if (!r.moduleEnabled || r.guardianThreshold !== 1n || r.guardians.length !== 1 || !isAddressEqual(r.guardians[0]!, guardian)) refuse(409, 'RECOVERY_NOT_GUARDIAN', 'this recovery file cannot recover this account')
+    if (!r.moduleEnabled || r.recoveryModulesOn.length > 1 || r.guardianThreshold !== 1n || r.guardians.length !== 1 || !isAddressEqual(r.guardians[0]!, guardian)) refuse(409, 'RECOVERY_NOT_GUARDIAN', 'this recovery file cannot recover this account')
     if (r.request) refuse(409, 'RECOVERY_PENDING', 'a recovery is already waiting on this account')
     if (r.owners.some((o) => isAddressEqual(o, owner.address))) refuse(409, 'RECOVERY_ALREADY_OWNER', 'this passkey already signs for this account')
     return r
@@ -431,11 +455,11 @@ export class GuardianRecoveryRelay {
     this.prepared.delete(held.prepareId)
     if (held.expires < this.now()) refuse(410, 'PREPARE_EXPIRED', 'that request expired, start again')
     const signature = typeof body.signature === 'string' ? (body.signature as Hex) : ('0x' as Hex)
-    const signer = await recoveryRequestSigner({ chainId: this.deps.chainId, safe: account.safe, newOwner: held.owner.address, nonce: held.recoveryNonce, registry: this.deps.registry }, signature)
+    const signer = await recoveryRequestSigner({ chainId: this.deps.chainId, safe: account.safe, newOwner: held.owner.address, nonce: held.recoveryNonce, module: held.module }, signature)
     if (!signer || !isAddressEqual(signer, held.guardian)) refuse(400, 'BAD_SIGNATURE', 'the recovery file did not sign this request')
     const r = await this.checked(account, held.guardian, held.owner)
-    if (r.recoveryNonce !== held.recoveryNonce) refuse(409, 'RECOVERY_STALE', 'the account changed since this was prepared, start again')
-    const call = requestToPasskeyCall({ chainId: this.deps.chainId, safe: account.safe, owner: held.owner, guardian: held.guardian, signature, guardians: r.guardians, nonce: held.recoveryNonce, registry: this.deps.registry })
+    if (r.recoveryNonce !== held.recoveryNonce || !isAddressEqual(r.module, held.module)) refuse(409, 'RECOVERY_STALE', 'the account changed since this was prepared, start again')
+    const call = requestToPasskeyCall({ chainId: this.deps.chainId, safe: account.safe, owner: held.owner, guardian: held.guardian, signature, guardians: r.guardians, nonce: held.recoveryNonce, module: held.module, registry: this.deps.registry })
     await this.simulate(call, 'RECOVERY_SIMULATION_FAILED')
     const record: RecoveryRecord = {
       chainId: this.deps.chainId,
@@ -444,6 +468,7 @@ export class GuardianRecoveryRelay {
       owner: held.owner.address,
       ...words(held.owner),
       recoveryNonce: held.recoveryNonce.toString(),
+      module: held.module,
       challenge: held.challenge,
       ownersBefore: r.owners.map((o) => getAddress(o)),
       requestedAt: new Date(this.now()).toISOString(),
@@ -471,7 +496,7 @@ export class GuardianRecoveryRelay {
       }
     }
     // Anything that fails from here on is "unknown", never "nothing was sent".
-    const after = safeOf(await this.read(account.safe).catch(() => ({ kind: 'unread', error: 'read failed' }) as GuardianRead))
+    const after = safeOf(await this.read(account.safe, undefined, held.module).catch(() => ({ kind: 'unread', error: 'read failed' }) as GuardianRead))
     if (!after || !isRequestFor(after.request, held.owner.address)) refuse(503, 'RECOVERY_UNSETTLED', 'whether the recovery started could not be confirmed yet: do not start another one, check again in a few minutes')
     const waiting: RecoveryRecord = { ...record, state: 'waiting', executeAfter: after!.request!.executeAfter.toString() }
     try {
@@ -497,6 +522,7 @@ export class GuardianRecoveryRelay {
    */
   async advance(rec: RecoveryRecord, send = true, keep: (finalize: Finalize | null) => void = () => {}): Promise<RecoveryStep> {
     const safe = getAddress(rec.safe) as Address
+    const module = getAddress(rec.module ?? RECOVERY_MODULE) as Address
     // What is asked about is what is answered for, whatever the record says once the chain has answered.
     const seen = rec.seen
     if (seen) {
@@ -534,7 +560,7 @@ export class GuardianRecoveryRelay {
     }
     // Nothing older than what is final already: that node is behind, and the owners it shows are the ones of before.
     if (block.number < BigInt(rec.finalBlock ?? 0)) return { kind: 'unread', why: `the latest block given is ${block.number}, and what block ${rec.finalBlock} showed is final` }
-    const got = await this.read(safe, block.hash)
+    const got = await this.read(safe, block.hash, module)
     if (got.kind !== 'safe') return { kind: 'unread', why: `the Safe at block ${block.number}: ${got.kind === 'none' ? 'no code' : got.error}` }
     const r = got
     const plan = planRecovery(r, getAddress(rec.owner) as Address, now)
@@ -568,7 +594,7 @@ export class GuardianRecoveryRelay {
     if (!send) return { kind: 'due' }
     const owner = recoveryPasskeyOwner(BigInt(rec.x), BigInt(rec.y), this.deps.registry)
     if (!isAddressEqual(owner.address, getAddress(rec.owner))) throw new Error('guardian-recovery: the record names another owner than its passkey')
-    const call = finalizeToPasskeyCall(safe, owner, this.deps.registry)
+    const call = finalizeToPasskeyCall(safe, owner, this.deps.registry, module)
     await this.simulate(call, 'RECOVERY_FINALIZE_SIMULATION_FAILED')
     const sent = await this.deps.send(
       call,
@@ -593,7 +619,7 @@ export class GuardianRecoveryRelay {
     const owner = getAddress(rec.owner) as Address
     const block = { number: receipt.blockNumber, hash: receipt.blockHash }
     if (receipt.status !== 'success') return { kind: 'seen', seen: this.seenAt('failed', block, []), txHash: hash, why: 'it reverted' }
-    const done = finalizedToPasskey(receipt.logs, getAddress(rec.safe) as Address, owner, BigInt(rec.recoveryNonce), this.deps.registry)
+    const done = finalizedToPasskey(receipt.logs, getAddress(rec.safe) as Address, owner, BigInt(rec.recoveryNonce), getAddress(rec.module ?? RECOVERY_MODULE) as Address)
     return done ? { kind: 'seen', seen: this.seenAt('done', block, [owner]), txHash: hash } : { kind: 'seen', seen: this.seenAt('failed', block, []), txHash: hash, why: 'its receipt does not say that this recovery left the new passkey as the owner' }
   }
 

@@ -1,5 +1,5 @@
-// otto/mamoru#497: a recovery started with the recovery file, which is the guardian of the account's 7-day
-// SocialRecoveryModule (otto/mamoru#512), for a NEW passkey as the owner.
+// otto/mamoru#497: a recovery started with the recovery file, which is a guardian of the account's SocialRecoveryModule
+// (otto/mamoru#512), for a NEW passkey as the owner.
 //
 // The owner a recovery installs is the new passkey's SafeWebAuthnSignerProxy (otto/mamoru#496): `finalizeRecovery`
 // changes owners with plain CALLs, so it can add a proxy (an address) but cannot configure the shared signer (a
@@ -12,7 +12,7 @@
 //    That is the only credential the relay asks for: whoever asks for a recovery has no session (the passkey is lost).
 // 2. The file signs the module's EIP-712 `ExecuteRecovery` for that owner on one chain (`recoveryTypedData` in ./index.ts).
 //    Mamoru's relayer sends `requestToPasskeyCall`: Multicall3 with `multiConfirmRecovery(..., execute = true)` (the
-//    7-day wait starts) and `createSigner` for the proxy (so the new owner can sign the moment the wait ends). Both or
+//    module's wait starts) and `createSigner` for the proxy (so the new owner can sign the moment the wait ends). Both or
 //    neither.
 // 3. While it waits, any owner cancels (`cancelRecoveryTx`). After it, anyone finalizes; Mamoru's operator sends
 //    `finalizeToPasskeyCall` (createSigner again, a no-op when the proxy exists, then `finalizeRecovery`).
@@ -22,7 +22,7 @@ import { encodeAbiParameters, encodeEventTopics, encodeFunctionData, getAddress,
 import type { Address } from '@mamoru/domain'
 import { address, baseRegistry, type Registry } from '@mamoru/registry'
 import { createSignerCall, passkeyOwner, type PasskeyOwner } from '../passkey-owner/index.ts'
-import { checkPasskey, finalizeRecoveryCall, GuardianError, RECOVERY_PERIOD_SECONDS, recoveryModule, recoveryRequestCall, recoveryTypedData, socialRecoveryModuleAbi, type GuardianRead, type RecoveryRequest } from './index.ts'
+import { checkPasskey, finalizeRecoveryCall, GuardianError, RECOVERY_MODULE, recoveryRequestCall, recoveryTypedData, socialRecoveryModuleAbi, waitText, type GuardianRead, type RecoveryRequest } from './index.ts'
 
 /** How long the file's signed request text is good for (the Worker's challenge lives as long). */
 export const RECOVERY_PROOF_MAX_AGE_MS = 10 * 60_000
@@ -50,6 +50,8 @@ export type RecoveryRequestText = {
   guardian: Address
   newOwner: Address
   chainIds: readonly number[]
+  /** otto/mamoru#615: how long the current passkey can cancel it: the wait of the module the account has on, in seconds. */
+  waitSeconds: number
   nonce: string
   issuedAt: string
 }
@@ -60,18 +62,18 @@ const NONCE = /^[A-Za-z0-9_-]{16,64}$/
 /**
  * The text the recovery file signs (personal_sign) to ask for a recovery. SIWE-shaped so a wallet that opens the file
  * shows it as a sign-in request for this site, and it says what happens in words: a new passkey becomes the owner after
- * 7 days unless the current passkey cancels.
+ * the wait unless the current passkey cancels.
  */
 export function recoveryRequestMessage(t: RecoveryRequestText): string {
   if (!DOMAIN.test(t.domain)) throw new GuardianError('BAD_OWNERS', 'bad domain')
   if (!NONCE.test(t.nonce)) throw new GuardianError('BAD_OWNERS', 'bad nonce')
   if (!t.chainIds.length || t.chainIds.some((c) => !Number.isSafeInteger(c) || c <= 0)) throw new GuardianError('BAD_OWNERS', 'bad chains')
-  const days = Number(RECOVERY_PERIOD_SECONDS / 86_400n)
+  if (!Number.isSafeInteger(t.waitSeconds) || t.waitSeconds <= 0) throw new GuardianError('BAD_OWNERS', 'bad wait')
   return [
     `${t.domain} wants you to start a recovery of your Mamoru account with your recovery file:`,
     getAddress(t.guardian),
     '',
-    `A new passkey becomes the owner of this account after ${days} days. Until then the current passkey can cancel it.`,
+    `A new passkey becomes the owner of this account after ${waitText(t.waitSeconds)}. Until then the current passkey can cancel it.`,
     '',
     `Account: ${getAddress(t.account)}`,
     `New owner: ${getAddress(t.newOwner)}`,
@@ -106,10 +108,10 @@ export async function verifyRecoveryRequestProof(proof: { message: unknown; sign
 }
 
 /** Who signed the module's EIP-712 request for these parameters (an EOA: the recovery file). Null when unreadable. */
-export async function recoveryRequestSigner(p: { chainId: number; safe: Address; newOwner: Address; nonce: bigint; registry?: Registry }, signature: Hex): Promise<Address | null> {
+export async function recoveryRequestSigner(p: { chainId: number; safe: Address; newOwner: Address; nonce: bigint; module?: Address }, signature: Hex): Promise<Address | null> {
   try {
     if (!/^0x[0-9a-fA-F]{130}$/.test(signature)) return null
-    return await recoverTypedDataAddress({ ...recoveryTypedData({ chainId: p.chainId, safe: p.safe, newOwners: [p.newOwner], nonce: p.nonce, ...(p.registry ? { registry: p.registry } : {}) }), signature })
+    return await recoverTypedDataAddress({ ...recoveryTypedData({ chainId: p.chainId, safe: p.safe, newOwners: [p.newOwner], nonce: p.nonce, ...(p.module ? { module: p.module } : {}) }), signature })
   } catch {
     return null
   }
@@ -127,32 +129,32 @@ const aggregate = (registry: Registry, calls: { to: Address; data: Hex }[]): { t
  * signature], true)` then `createSigner(new passkey)`, through Multicall3, neither allowed to fail. Anyone may send it
  * (both calls are permissionless); the module checks the file's signature itself.
  */
-export function requestToPasskeyCall(p: { chainId: number; safe: Address; owner: PasskeyOwner; guardian: Address; signature: Hex; guardians: readonly Address[]; nonce: bigint; registry?: Registry }): { to: Address; data: Hex } {
+export function requestToPasskeyCall(p: { chainId: number; safe: Address; owner: PasskeyOwner; guardian: Address; signature: Hex; guardians: readonly Address[]; nonce: bigint; module?: Address; registry?: Registry }): { to: Address; data: Hex } {
   const registry = p.registry ?? baseRegistry
   checkPasskey(p.owner.webauthn)
   if (!isAddressEqual(passkeyOwner(p.owner.webauthn.x, p.owner.webauthn.y, registry).address, p.owner.address)) throw new GuardianError('BAD_PASSKEY', 'The new owner is not this passkey.')
-  const request = recoveryRequestCall({ chainId: p.chainId, safe: p.safe, newOwners: [p.owner.address], nonce: p.nonce, guardian: p.guardian, signature: p.signature, guardians: p.guardians, registry })
+  const request = recoveryRequestCall({ chainId: p.chainId, safe: p.safe, newOwners: [p.owner.address], nonce: p.nonce, guardian: p.guardian, signature: p.signature, guardians: p.guardians, ...(p.module ? { module: p.module } : {}), registry })
   return aggregate(registry, [request, createSignerCall(p.owner.webauthn, registry)])
 }
 
 /** After the wait: `createSigner` (a no-op once the proxy exists) then `finalizeRecovery`, both or neither. */
-export function finalizeToPasskeyCall(safe: Address, owner: PasskeyOwner, registry: Registry = baseRegistry): { to: Address; data: Hex } {
+export function finalizeToPasskeyCall(safe: Address, owner: PasskeyOwner, registry: Registry = baseRegistry, module?: Address): { to: Address; data: Hex } {
   checkPasskey(owner.webauthn)
-  return aggregate(registry, [createSignerCall(owner.webauthn, registry), finalizeRecoveryCall(safe, registry)])
+  return aggregate(registry, [createSignerCall(owner.webauthn, registry), finalizeRecoveryCall(safe, module)])
 }
 
 /**
- * The logs of a finalize say that the module left this Safe with this one owner, threshold 1, by the request signed with
+ * The logs of a finalize say that `module` left this Safe with this one owner, threshold 1, by the request signed with
  * `nonce`: it says so once it changed the owners. True of the block that holds the transaction whatever is done to the Safe
  * after it, in that block too, and needs no state of that block.
  */
-export function finalizedToPasskey(logs: readonly { address: Address; topics: readonly Hex[]; data: Hex }[], safe: Address, owner: Address, nonce: bigint, registry: Registry = baseRegistry): boolean {
+export function finalizedToPasskey(logs: readonly { address: Address; topics: readonly Hex[]; data: Hex }[], safe: Address, owner: Address, nonce: bigint, module: Address = RECOVERY_MODULE): boolean {
   const [event] = encodeEventTopics({ abi: socialRecoveryModuleAbi, eventName: 'RecoveryFinalized' })
   // An indexed array is in the topics as the hash of its elements, each in one word.
   const topics = [event, pad(safe), keccak256(pad(owner))].map((t) => String(t).toLowerCase())
   // The threshold and the nonce of the request.
   const data = encodeAbiParameters([{ type: 'uint256' }, { type: 'uint256' }], [1n, nonce])
-  return logs.some((l) => isAddressEqual(l.address, recoveryModule(registry)) && l.topics.length === 3 && topics.every((t, i) => l.topics[i]!.toLowerCase() === t) && l.data.toLowerCase() === data)
+  return logs.some((l) => isAddressEqual(l.address, module) && l.topics.length === 3 && topics.every((t, i) => l.topics[i]!.toLowerCase() === t) && l.data.toLowerCase() === data)
 }
 
 /** The pending request is exactly the one for this owner: one new owner, threshold 1. */

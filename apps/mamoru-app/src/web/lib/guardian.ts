@@ -5,7 +5,7 @@
 import type { Address, Hex, OwnerSignature } from '@mamoru/domain'
 import { getAddress, isAddress } from 'viem'
 import { safeTxHashOf, type BackupProof } from '@mamoru/account/backup-owner'
-import { isCancelRecoveryOnly, isGuardianSetupOnly, type GuardianStatusJson } from '@mamoru/account/guardian'
+import { guardianSetupMismatch, isCancelRecoveryOnly, preparedModule, type GuardianChange, type GuardianStatusJson } from '@mamoru/account/guardian'
 import { registryFor } from '@mamoru/registry'
 import { recoveryFileProof, type Challenge } from './backup-owner.ts'
 import { askedFor, passkeyHint, signOwnerTx } from './passkey-sign.ts'
@@ -20,7 +20,12 @@ export type GuardianToSign = {
   safeTxHash: Hex
   tx: { to: Address; value: '0'; data: Hex; operation: 0 | 1; nonce: string }
   guardian?: Address
+  /** otto/mamoru#615, setup: every guardian it adds, the module they go on with its wait in seconds, and the module the account leaves. */
+  guardians?: Address[]
   enables?: boolean
+  from?: GuardianChange['from']
+  module?: Address
+  waitSeconds?: number
   /** otto/mamoru#594, remove only. */
   prev?: Address
   remaining?: string
@@ -31,14 +36,16 @@ export type GuardianToSign = {
 
 /**
  * Checked again in the browser before the passkey is asked: exactly the guardian setup for this file, or exactly the
- * cancel, on this Safe, with the hash the passkey is about to sign. Throws otherwise.
+ * cancel, on this Safe, with the hash the passkey is about to sign. `has`: the guardians the account has, which a setup that
+ * changes its module may take along. Throws otherwise.
  */
-export function checkPrepared(p: GuardianToSign, safe: Address, guardian?: Address): void {
+export function checkPrepared(p: GuardianToSign, safe: Address, guardian?: Address, has: readonly Address[] = []): void {
   const tx = { to: p.tx.to, value: 0n, data: p.tx.data, operation: p.tx.operation, nonce: BigInt(p.tx.nonce) }
   // Base only: the same Safe address on another chain is another Safe, and these routes serve the Base home.
   if (p.chainId !== 8453) throw new Error('Mamoru could not confirm what you are about to approve. Nothing was signed.')
   const registry = registryFor(p.chainId)
-  const only = p.action === 'setup' ? !!guardian && isGuardianSetupOnly(tx, safe, guardian, registry) : isCancelRecoveryOnly(tx, registry)
+  const module = preparedModule(p.module, registry)
+  const only = !!module && (p.action === 'setup' ? !!guardian && !guardianSetupMismatch(tx, safe, p, { want: [guardian], has }, registry) : isCancelRecoveryOnly(tx, module))
   if (!only || p.safe.toLowerCase() !== safe.toLowerCase() || safeTxHashOf(safe, p.chainId, tx).toLowerCase() !== p.safeTxHash.toLowerCase()) {
     throw new Error('Mamoru could not confirm what you are about to approve. Nothing was signed.')
   }

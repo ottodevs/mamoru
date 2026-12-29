@@ -1,13 +1,13 @@
 // otto/mamoru#493: how secure and recoverable an account is, from what Mamoru can read and nothing else.
 //
 // Inputs: the guardian status of the account's Safe on Base (GET /api/accounts/:key/guardian, read from chain by the
-// operator: owners, threshold, the 7-day recovery module and its guardians, a recovery that waits) and whether the
+// operator: owners, threshold, the recovery module and its guardians, a recovery that waits) and whether the
 // owner ticked that their passkey is backed up (the session's `passkeyBackup`). A Safe that is not on chain yet, a read that
 // failed or no answer at all is `known: false`: the level is never guessed.
 //
 // Methods, by the account rule (one method can be lost and the account still signs or recovers; guardianMethods):
 // - signing methods are the Safe's owners: the passkey, and any backup owner (the owner's own wallet, a second passkey);
-// - the recovery method is a guardian of the 7-day recovery module: the recovery file (otto/mamoru#512) or a Safe the
+// - the recovery method is a guardian of the recovery module: the recovery file (otto/mamoru#512) or a Safe the
 //   owner trusts (a multisig of people they choose, checked by ERC-1271);
 // - the passkey backup is the owner's own word that their passkey is synced or copied (iCloud Keychain, Google Password
 //   Manager, a password manager). Mamoru cannot see it, so it never meets the rule on its own; it is what the top level
@@ -177,7 +177,7 @@ export function securityNotice(s: AccountSecurity | null | undefined): 'urgent' 
 export type Signer =
   | { kind: 'passkey'; address: string; primary: true; usable: boolean }
   | { kind: 'passkey' | 'wallet' | 'signer'; address: string; primary: false; usable: boolean }
-  /** A guardian of the 7-day recovery module: the recovery file, or a Safe the owner trusts. */
+  /** A guardian of the recovery module: the recovery file, or a Safe the owner trusts. */
   | { kind: 'recovery-file'; address: string }
 
 /**

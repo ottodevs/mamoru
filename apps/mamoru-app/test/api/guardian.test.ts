@@ -3,7 +3,7 @@ import { encodeFunctionData, getAddress, type Hex } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { Address } from '@mamoru/domain'
 import { addOwnerTx, safeTxHashOf } from '@mamoru/account/backup-owner'
-import { cancelRecoveryTx, guardianSetupTx, RECOVERY_MODULE } from '@mamoru/account/guardian'
+import { cancelRecoveryTx, guardianChangeTx, guardianSetupTx, RECOVERY_MODULE } from '@mamoru/account/guardian'
 import { address, baseRegistry, safeAbi } from '@mamoru/registry'
 import { preparedGuardianMismatch } from '../../src/api/accounts/guardian.ts'
 import { passkeyOwner } from '@mamoru/account/passkey-owner'
@@ -32,7 +32,7 @@ const asPrepared = (safe: Address, action: 'setup' | 'cancel', tx: ReturnType<ty
 })
 /** What an honest operator answers. */
 const honestSetup: Built = (safe, guardian) => asPrepared(safe, 'setup', guardianSetupTx(safe, guardian!, 0n, { registry: baseRegistry }), guardian!)
-const honestCancel: Built = (safe) => asPrepared(safe, 'cancel', cancelRecoveryTx(5n, baseRegistry))
+const honestCancel: Built = (safe) => asPrepared(safe, 'cancel', cancelRecoveryTx(5n))
 
 /**
  * #512 review: the setup is offered only with guardian_recovery and recovery_alert_banner covering the account; and
@@ -133,12 +133,24 @@ describe('recovery file as guardian, Worker side (#512)', () => {
     expect(await code(await o.post('/cancel/prepare'))).toBe('BUILD_MISMATCH')
   })
 
+  test('otto/mamoru#615: a cancel on the 14-day module names it; a setup goes only on the module of new set-ups', async () => {
+    const LONG = '0x9BacD92F4687Db306D7ded5d4513a51EA05df25b' as Address
+    const cancel = (module: unknown): Built => (safe) => ({ ...(asPrepared(safe, 'cancel', cancelRecoveryTx(5n, LONG)) as object), module }) as never
+    const ok = await (await world({ cancel: cancel(LONG) }).owner()).post('/cancel/prepare')
+    expect([ok.status, ((await ok.json()) as { module: string }).module]).toEqual([200, LONG])
+    // The transaction and the module it names must agree, and it must be one of the network's.
+    for (const module of [undefined, RECOVERY_MODULE, strangerKey.address, null]) expect(await code(await (await world({ cancel: cancel(module) }).owner()).post('/cancel/prepare'))).toBe('BUILD_MISMATCH')
+    const setup: Built = (safe, g) => ({ ...(asPrepared(safe, 'setup', guardianChangeTx(safe, { module: LONG, enable: true, add: [g!] }, 0n), g!) as object), module: LONG, guardians: [g] }) as never
+    const o = await world({ setup }).owner()
+    expect(await code(await o.post('/prepare', await proofBody(await challenge(o))))).toBe('BUILD_MISMATCH')
+  })
+
   test('the cancel and the status are passed through; the submit carries the passkey assertion as sent', async () => {
     const w = world()
     const o = await w.owner()
     const p = await o.post('/cancel/prepare')
     expect(p.status).toBe(200)
-    expect(((await p.json()) as { tx: { data: Hex } }).tx.data).toBe(cancelRecoveryTx(0n, baseRegistry).data)
+    expect(((await p.json()) as { tx: { data: Hex } }).tx.data).toBe(cancelRecoveryTx(0n).data)
     const sig = { prepareId: 'p1', authenticatorData: 'a', clientDataJSON: 'b', signature: 'c' }
     expect((await o.post('/cancel', sig)).status).toBe(200)
     expect((await o.post('', sig)).status).toBe(200)

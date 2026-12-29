@@ -1,7 +1,8 @@
 import { Hono, type Context } from 'hono'
 import { getAddress, isAddress, isAddressEqual, toHex, type Hex } from 'viem'
 import type { Address } from '@mamoru/domain'
-import { recoveryHash } from '@mamoru/account/guardian'
+import { preparedModule, recoveryHash, setUpWaitSeconds } from '@mamoru/account/guardian'
+import { registryFor } from '@mamoru/registry'
 import { addressOrNull, parsePasskeyKey, RECOVERY_PROOF_MAX_AGE_MS, recoveryPasskeyOwner, verifyRecoveryRequestProof } from '@mamoru/account/guardian/recovery'
 import type { AppEnv } from '../context.ts'
 import { liveFunds, operatorUrlFor } from '../env.ts'
@@ -16,8 +17,8 @@ import { verifyOpsRequest } from '@mamoru/operator-auth'
 import { BASE } from '../sleeves.ts'
 import { credentialFree, credentialOnSecondPasskey, nameNewPasskey, newPasskeyProof, readGuardians, unboundFinishedRecovery } from './binding.ts'
 
-// otto/mamoru#497: a recovery with the recovery file, which is the guardian of the account's 7-day recovery module
-// (otto/mamoru#512): after 7 days a NEW passkey (its SafeWebAuthnSignerProxy, #496) becomes the owner, unless the live
+// otto/mamoru#497: a recovery with the recovery file, which is a guardian of the account's recovery module
+// (otto/mamoru#512): after the module's wait a NEW passkey (its SafeWebAuthnSignerProxy, #496) becomes the owner, unless the live
 // passkey cancels during the wait. Whoever asks has lost the passkey: there is no session. What stands in for one:
 //
 // 1. challenge: names the account by its Safe address; the Worker issues a nonce, single use, bound to that account, for
@@ -62,14 +63,16 @@ const CREDENTIAL = /^[A-Za-z0-9_-]{16,1024}$/
 /** What the operator's prepare must be, rebuilt here. Null when it is exactly that; otherwise why not. */
 export function recoveryPreparedMismatch(row: Pick<AccountRow, 'address' | 'chain_id'>, guardian: Address, newOwner: Address, body: unknown): string | null {
   if (typeof body !== 'object' || body === null) return 'no body'
-  const b = body as { prepareId?: unknown; chainId?: unknown; safe?: unknown; guardian?: unknown; newOwner?: unknown; recoveryNonce?: unknown; recoveryHash?: unknown }
+  const b = body as { prepareId?: unknown; chainId?: unknown; safe?: unknown; guardian?: unknown; newOwner?: unknown; recoveryNonce?: unknown; recoveryHash?: unknown; module?: unknown }
   if (typeof b.prepareId !== 'string' || !/^[0-9a-f]{32}$/.test(b.prepareId)) return 'prepareId'
   if (b.chainId !== row.chain_id) return 'another chain'
   if (typeof b.safe !== 'string' || !isAddress(b.safe, { strict: false }) || !isAddressEqual(b.safe, row.address)) return 'another Safe'
   if (typeof b.guardian !== 'string' || !isAddress(b.guardian, { strict: false }) || !isAddressEqual(b.guardian, guardian)) return 'another guardian'
   if (typeof b.newOwner !== 'string' || !isAddress(b.newOwner, { strict: false }) || !isAddressEqual(b.newOwner, newOwner)) return 'another owner'
   if (typeof b.recoveryNonce !== 'string' || !/^[0-9]{1,30}$/.test(b.recoveryNonce)) return 'nonce'
-  const want = recoveryHash({ chainId: row.chain_id, safe: row.address, newOwners: [newOwner], nonce: BigInt(b.recoveryNonce) })
+  const module = preparedModule(b.module, registryFor(row.chain_id))
+  if (!module) return 'not a recovery module'
+  const want = recoveryHash({ chainId: row.chain_id, safe: row.address, newOwners: [newOwner], nonce: BigInt(b.recoveryNonce), module })
   if (typeof b.recoveryHash !== 'string' || b.recoveryHash.toLowerCase() !== want.toLowerCase()) return 'recoveryHash'
   return null
 }
@@ -151,8 +154,9 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
     const issuedAt = new Date(now).toISOString()
     const expiresAt = now + RECOVERY_CHALLENGE_TTL_MS
     await db.prepare('INSERT INTO guardian_recovery_challenges (nonce, account_key, issued_at, expires_at) VALUES (?, ?, ?, ?)').bind(nonce, a.row.account_key, issuedAt, expiresAt).run()
-    // rpId: the one the new passkey is created and asked with, and the one prepare verifies its assertion against.
-    return c.json({ account: getAddress(a.row.address), chainIds: [a.row.chain_id], domain: a.domain, rpId: site(c).rpId, nonce, issuedAt, expiresAt: new Date(expiresAt).toISOString() }, 200, { 'cache-control': 'no-store' })
+    // waitSeconds: the wait of new set-ups, the same for every account, since nobody has proved anything yet; the operator refuses
+    // the text of an account whose module has another one (otto/mamoru#615). rpId: the one the new passkey is created and asked with, and the one prepare verifies its assertion against.
+    return c.json({ account: getAddress(a.row.address), chainIds: [a.row.chain_id], domain: a.domain, waitSeconds: setUpWaitSeconds(registryFor(a.row.chain_id)), rpId: site(c).rpId, nonce, issuedAt, expiresAt: new Date(expiresAt).toISOString() }, 200, { 'cache-control': 'no-store' })
   })
 
   routes.post('/prepare', async (c) => {
@@ -182,7 +186,7 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
       .first<ChallengeRow>()
     if (!ch) return apiError(c, 404, 'That request is not known or was already used. Start again.', 'RECOVERY_CHALLENGE_NOT_FOUND')
     if (ch.expires_at < now) return apiError(c, 410, 'That request expired. Start again.', 'RECOVERY_CHALLENGE_EXPIRED')
-    const text = { domain: a.domain, account: row.address, guardian, newOwner, chainIds: [row.chain_id], nonce: ch.nonce, issuedAt: ch.issued_at }
+    const text = { domain: a.domain, account: row.address, guardian, newOwner, chainIds: [row.chain_id], waitSeconds: setUpWaitSeconds(registryFor(row.chain_id)), nonce: ch.nonce, issuedAt: ch.issued_at }
     try {
       await verifyRecoveryRequestProof({ message: proof.message, signature: proof.signature }, text, now, RECOVERY_CHALLENGE_TTL_MS)
     } catch (e) {
@@ -275,7 +279,7 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
   /**
    * Ops lifts the block a finished, never-bound recovery puts on the next one (its passkey was lost before it signed in).
    * Signed with OPERATOR_SECRET over the path, the exact body and a unix time (verifyOpsRequest); body { account, reason }.
-   * Marks the account's unbound requests as lifted; nothing else changes (the next recovery still waits 7 days).
+   * Marks the account's unbound requests as lifted; nothing else changes (the next recovery still waits).
    */
   routes.post('/ops/unblock', async (c) => {
     const text = await c.req.text()

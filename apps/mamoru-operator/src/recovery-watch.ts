@@ -1,6 +1,6 @@
 // otto/mamoru#512: the watch on recovery requests of the accounts this operator holds, on its own chain.
 //
-// A recovery file is a guardian of the account's 7-day SocialRecoveryModule. Whoever holds the file (its owner, or a thief
+// A recovery file is a guardian of the account's SocialRecoveryModule. Whoever holds the file (its owner, or a thief
 // who has it and its password) can start a recovery: through Mamoru's relay (guardian-recovery.ts), or straight on chain,
 // paying the gas themselves. Either way the module then holds a request for the Safe: new owners after `executeAfter`.
 // The watch reads that request for every Safe the operator holds, so a recovery nobody asked Mamoru for is seen too, and
@@ -15,7 +15,7 @@ import { getAddress, isAddressEqual, type PublicClient } from 'viem'
 import { aggregateReads, contractRead, multicall3Of } from '@mamoru/rpc'
 import type { Address } from '@mamoru/domain'
 import type { Registry } from '@mamoru/registry'
-import { RECOVERY_PERIOD_SECONDS, recoveryModule, socialRecoveryModuleAbi, type GuardianRead, type RecoveryRequest } from '@mamoru/account/guardian'
+import { RECOVERY_MODULE, recoveryModulePin, recoveryModulesInUse, socialRecoveryModuleAbi, type GuardianRead, type RecoveryRequest } from '@mamoru/account/guardian'
 
 /** How long an ended request stays listed (the Worker edits its alert and closes the banner from it). */
 export const RECOVERY_WATCH_KEEP_MS = 30 * 24 * 60 * 60_000
@@ -28,10 +28,12 @@ export type WatchedRecovery = {
   newThreshold: string
   /** Unix seconds, from the module: from then on anyone can finalize it. */
   executeAfter: string
-  /** Unix seconds: `executeAfter` less the module's 7-day period, when the request landed. */
+  /** Unix seconds: `executeAfter` less the wait of the module it is on, when the request landed. */
   startedAt: string
   /** The module's nonce read with the request (already moved past the request's own). */
   recoveryNonce: string
+  /** otto/mamoru#615: the recovery module it waits on (absent: an entry of a version that knew one). */
+  module?: string
   firstSeenAt: string
   status: 'pending' | 'cancelled' | 'finalized'
   endedAt?: string
@@ -51,14 +53,17 @@ function ending(e: WatchedRecovery, r: Extract<GuardianRead, { kind: 'safe' }>):
   return sameSet(r.owners, e.newOwners) && r.threshold.toString() === e.newThreshold ? 'finalized' : 'cancelled'
 }
 
+/** The module an entry waits on. */
+export const watchedModule = (e: Pick<WatchedRecovery, 'module'>): Address => getAddress(e.module ?? RECOVERY_MODULE)
+
 /**
- * One read of one Safe against what the watch holds for it. Pure: returns the entries to keep and what changed. `ours`
- * says whether a request on chain is the one the account's relayed record names.
+ * One read of one Safe, on one recovery module, against what the watch holds for it there. Pure: returns the entries to keep
+ * and what changed. `ours` says whether a request on chain is the one the account's relayed record names.
  */
 export function stepWatch(
   prev: readonly WatchedRecovery[],
   read: GuardianRead,
-  at: { chainId: number; safe: Address; nowMs: number; ours: (r: RecoveryRequest) => boolean },
+  at: { chainId: number; safe: Address; registry: Registry; nowMs: number; ours: (r: RecoveryRequest) => boolean },
 ): { next: WatchedRecovery[]; events: WatchEvent[]; changed: boolean } {
   const iso = new Date(at.nowMs).toISOString()
   let next = prev.map((e) => ({ ...e }))
@@ -71,7 +76,7 @@ export function stepWatch(
     changed = true
   }
   if (read.kind !== 'safe') return { next, events, changed }
-  const pending = next.find((e) => e.status === 'pending' && e.chainId === at.chainId && isAddressEqual(e.safe as Address, at.safe))
+  const pending = next.find((e) => e.status === 'pending' && e.chainId === at.chainId && isAddressEqual(e.safe as Address, at.safe) && isAddressEqual(watchedModule(e), read.module))
   const req = read.request
   if (pending && req && sameRequest(pending, req)) {
     const ours = at.ours(req)
@@ -91,14 +96,16 @@ export function stepWatch(
     changed = true
   }
   if (req) {
+    const wait = BigInt(recoveryModulePin(read.module, at.registry)?.waitSeconds ?? 0)
     const entry: WatchedRecovery = {
       chainId: at.chainId,
       safe: getAddress(at.safe),
       newOwners: req.newOwners.map((o) => getAddress(o)),
       newThreshold: req.newThreshold.toString(),
       executeAfter: req.executeAfter.toString(),
-      startedAt: (req.executeAfter > RECOVERY_PERIOD_SECONDS ? req.executeAfter - RECOVERY_PERIOD_SECONDS : 0n).toString(),
+      startedAt: (req.executeAfter > wait ? req.executeAfter - wait : 0n).toString(),
       recoveryNonce: read.recoveryNonce.toString(),
+      module: read.module,
       firstSeenAt: iso,
       status: 'pending',
       ours: at.ours(req),
@@ -110,27 +117,31 @@ export function stepWatch(
   return { next, events, changed }
 }
 
+const requestOn = (safe: Address, module: Address) => ({ address: module, abi: socialRecoveryModuleAbi, functionName: 'getRecoveryRequest', args: [safe] }) as const
+const waits = (r: unknown): boolean => BigInt((r as { executeAfter: bigint | number }).executeAfter) > 0n
+
 /**
- * Whether the module holds a request for the Safe, in one call: what the watch reads every pass for a Safe with nothing
- * pending. Throws when the read fails (the caller then changes nothing).
+ * The recovery modules that hold a request for the Safe, one call per module accounts of this chain use (one, today): what the
+ * watch reads every pass for a Safe with nothing pending. Which one a Safe has on is not known without a read. Throws when a read fails (the caller then changes nothing).
  */
-export async function requestWaits(client: Pick<PublicClient, 'readContract'>, safe: Address, registry: Registry): Promise<boolean> {
-  const r = (await client.readContract({ address: recoveryModule(registry), abi: socialRecoveryModuleAbi, functionName: 'getRecoveryRequest', args: [safe] })) as { executeAfter: bigint | number }
-  return BigInt(r.executeAfter) > 0n
+export async function requestWaits(client: Pick<PublicClient, 'readContract'>, safe: Address, registry: Registry): Promise<Address[]> {
+  const modules = recoveryModulesInUse(registry)
+  const got = await Promise.all(modules.map((m) => client.readContract(requestOn(safe, m))))
+  return modules.filter((_, i) => waits(got[i]))
 }
 
 /**
- * otto/mamoru#607: `requestWaits` for many Safes in Multicall3 batches (one eth_call per ~100 Safes instead of one per
- * Safe). A Safe whose read failed or did not decode is left out of the map, and so is every Safe when the batch itself
+ * otto/mamoru#607: `requestWaits` for many Safes in Multicall3 batches (one eth_call per ~100 reads instead of one per
+ * read). A Safe with a read that failed or did not decode is left out of the map, and so is every Safe when the batch itself
  * fails or the registry has no Multicall3: the caller then reads that Safe on its own with `requestWaits`, exactly as
  * before, so a batch can only save requests, never answer differently.
  */
-export async function requestsWaiting(client: PublicClient, safes: readonly Address[], registry: Registry): Promise<Map<Address, boolean>> {
-  const out = new Map<Address, boolean>()
+export async function requestsWaiting(client: PublicClient, safes: readonly Address[], registry: Registry): Promise<Map<Address, Address[]>> {
+  const out = new Map<Address, Address[]>()
   const mc3 = multicall3Of(registry)
   if (!mc3 || safes.length < 2) return out
-  const module = recoveryModule(registry)
-  const reads = safes.map((safe) => contractRead(client, { address: module, abi: socialRecoveryModuleAbi, functionName: 'getRecoveryRequest', args: [safe] }))
+  const modules = recoveryModulesInUse(registry)
+  const reads = safes.flatMap((safe) => modules.map((m) => contractRead(client, requestOn(safe, m))))
   let settled
   try {
     settled = await aggregateReads(client, mc3, undefined, reads)
@@ -139,10 +150,9 @@ export async function requestsWaiting(client: PublicClient, safes: readonly Addr
     console.error('[recovery-watch] batch failed, reading each Safe on its own:', e instanceof Error ? e.message : e)
     return out
   }
-  settled.forEach((r, i) => {
-    if (!r.ok) return
-    const v = r.value as { executeAfter: bigint | number }
-    out.set(safes[i]!, BigInt(v.executeAfter) > 0n)
+  safes.forEach((safe, i) => {
+    const mine = settled.slice(i * modules.length, (i + 1) * modules.length)
+    if (mine.every((r) => r.ok)) out.set(safe, modules.filter((_, k) => waits((mine[k] as { value: unknown }).value)))
   })
   return out
 }

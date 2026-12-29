@@ -21,16 +21,16 @@ const as = (action: 'setup' | 'cancel', tx: ReturnType<typeof cancelRecoveryTx>)
 describe('guardian prepare, checked in the browser', () => {
   test('exactly the setup for this file, or exactly the cancel, on this Safe', () => {
     expect(() => checkPrepared(as('setup', guardianSetupTx(SAFE, FILE, 2n, { registry: baseRegistry })), SAFE, FILE)).not.toThrow()
-    expect(() => checkPrepared(as('cancel', cancelRecoveryTx(2n, baseRegistry)), SAFE)).not.toThrow()
+    expect(() => checkPrepared(as('cancel', cancelRecoveryTx(2n)), SAFE)).not.toThrow()
   })
   test('anything else is refused: an owner add, another file, another Safe, a wrong hash, a cancel posing as a setup', () => {
     expect(() => checkPrepared(as('setup', addOwnerTx(SAFE, FILE, 2n)), SAFE, FILE)).toThrow()
     expect(() => checkPrepared(as('setup', guardianSetupTx(SAFE, FILE, 2n, { registry: baseRegistry })), SAFE, getAddress(`0x${'12'.repeat(20)}`))).toThrow()
     expect(() => checkPrepared(as('setup', guardianSetupTx(SAFE, FILE, 2n, { registry: baseRegistry })), getAddress(`0x${'34'.repeat(20)}`), FILE)).toThrow()
-    expect(() => checkPrepared({ ...as('cancel', cancelRecoveryTx(2n, baseRegistry)), safeTxHash: `0x${'00'.repeat(32)}` }, SAFE)).toThrow()
-    expect(() => checkPrepared({ ...as('cancel', cancelRecoveryTx(2n, baseRegistry)), action: 'setup' }, SAFE, FILE)).toThrow()
+    expect(() => checkPrepared({ ...as('cancel', cancelRecoveryTx(2n)), safeTxHash: `0x${'00'.repeat(32)}` }, SAFE)).toThrow()
+    expect(() => checkPrepared({ ...as('cancel', cancelRecoveryTx(2n)), action: 'setup' }, SAFE, FILE)).toThrow()
     // The same Safe address on another chain: refused.
-    const tx = cancelRecoveryTx(2n, baseRegistry)
+    const tx = cancelRecoveryTx(2n)
     expect(() => checkPrepared({ ...as('cancel', tx), chainId: 143, safeTxHash: safeTxHashOf(SAFE, 143, tx) }, SAFE)).toThrow()
   })
 })

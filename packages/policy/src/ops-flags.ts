@@ -246,16 +246,16 @@ export const OPS_FLAGS = {
     description: 'For accounts in scope, the engine reads only its pools\' current tick each period (one shared Multicall3) and runs the full review only after a chain-tail event naming the Safe, a tick out of band, an open operation, or 1 h; never acts without a full observation (otto/mamoru#502). Needs the chain tail. Scopable to accounts.',
   },
   /**
-   * otto/mamoru#497, default off: the recovery file (guardian of the 7-day recovery module, otto/mamoru#512) may start a
-   * recovery that makes a new passkey the owner after 7 days, through Mamoru's relay, and the app shows a pending recovery
+   * otto/mamoru#497, default off: the recovery file (guardian of the recovery module, otto/mamoru#512) may start a
+   * recovery that makes a new passkey the owner after the module's wait, through Mamoru's relay, and the app shows a pending recovery
    * on the account with its countdown and the live passkey's cancel. Off until the alerts are on (otto/mamoru#512).
    * Scopable to accounts (key or Safe address). The operator finalizes only recoveries it relayed.
    */
   guardian_recovery: {
     scopable: true,
     sessionField: 'guardianRecovery',
-    label: 'Recovery with the recovery file (7-day guardian) — DO NOT ENABLE yet',
-    description: 'Accounts in scope can start a recovery with their recovery file: a new passkey becomes the owner after 7 days unless the current passkey cancels (otto/mamoru#497). Not to be turned on until the checklist on otto/mamoru#497 is closed: owner actions signed by the recovered passkey, the lost passkey and its sessions revoked on finalize, and the pending-recovery alert with its cancel in the app. Scopable to accounts.',
+    label: 'Recovery with the recovery file — DO NOT ENABLE yet',
+    description: 'Accounts in scope can start a recovery with their recovery file: a new passkey becomes the owner after the wait of the account\'s recovery module unless the current passkey cancels (otto/mamoru#497). Not to be turned on until the checklist on otto/mamoru#497 is closed: owner actions signed by the recovered passkey, the lost passkey and its sessions revoked on finalize, and the pending-recovery alert with its cancel in the app. Scopable to accounts.',
   },
   /**
    * otto/mamoru#613 (spec 018 RC-50, RC-26), default off, for everyone or no one: what an account's second passkey may do
@@ -313,7 +313,7 @@ export const OPS_FLAGS = {
   },
   /**
    * otto/mamoru#493, default off, app only (the operator ignores it): the account's security level (at risk, basic,
-   * protected, fortified) from what its Safe on Base holds (owners, the 7-day recovery file) and whether its recovery kit
+   * protected, fortified) from what its Safe on Base holds (owners, the recovery file) and whether its recovery kit
    * was saved. At risk and basic show a notice in the frame that opens the security panel (level, checklist, an action per
    * missing item: add a wallet or a second passkey as signer, save the recovery kit, cancel a recovery that waits);
    * Settings gets a Security entry to the same panel. Off, the app is what it was. Scopable to accounts (key or Safe address).

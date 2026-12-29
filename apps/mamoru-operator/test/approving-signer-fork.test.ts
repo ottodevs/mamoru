@@ -406,7 +406,7 @@ describe.skipIf(!RUN)('the approving signer on a Base fork (#613)', () => {
 
       const nonce = 'fork-nonce-613-home-ready'
       const issuedAt = new Date().toISOString()
-      const message = recoveryRequestMessage({ domain: 'app.mamoru.lol', account: lost.address as Address, guardian: file.address, newOwner: P3, chainIds: [8453], nonce, issuedAt })
+      const message = recoveryRequestMessage({ domain: 'app.mamoru.lol', account: lost.address as Address, guardian: file.address, newOwner: P3, chainIds: [8453], waitSeconds: 7 * 86_400, nonce, issuedAt })
       const asked = await op.prepareGuardianRecovery(lost, { guardian: file.address, newPasskey: words(K3), proof: { message, signature: await file.signMessage({ message }) }, nonce, issuedAt, domain: 'app.mamoru.lol' })
       const signature = await file.signTypedData(recoveryTypedData({ chainId: 8453, safe: lost.address as Address, newOwners: [P3], nonce: BigInt(asked.recoveryNonce), registry: baseRegistry }))
       expect(await op.requestGuardianRecovery(lost, { prepareId: asked.prepareId, signature })).toMatchObject({ state: 'requested', newOwner: P3 })
@@ -451,7 +451,7 @@ describe.skipIf(!RUN)('the approving signer on a Base fork (#613)', () => {
       const recovery = new GuardianRecoveryRelay({ chainId: 8453, registry: baseRegistry, client: f.pc, relayer: () => f.relayer.address, send: (tx, onSigned, nonce) => f.relayer.send(tx, undefined, undefined, onSigned, nonce), witnesses: () => 'none' })
       const nonce = 'fork-nonce-613-recovery-x'
       const issuedAt = new Date().toISOString()
-      const message = recoveryRequestMessage({ domain: 'app.mamoru.lol', account: lost.address as Address, guardian: file.address, newOwner: P3, chainIds: [8453], nonce, issuedAt })
+      const message = recoveryRequestMessage({ domain: 'app.mamoru.lol', account: lost.address as Address, guardian: file.address, newOwner: P3, chainIds: [8453], waitSeconds: 7 * 86_400, nonce, issuedAt })
       const who = { accountKey: lost.accountKey, safe: lost.address as Address }
       const asked = await recovery.prepare(who, { guardian: file.address, newPasskey: words(K3), proof: { message, signature: await file.signMessage({ message }) }, nonce, issuedAt, domain: 'app.mamoru.lol' })
       const signature = await file.signTypedData(recoveryTypedData({ chainId: 8453, safe: lost.address as Address, newOwners: [P3], nonce: BigInt(asked.recoveryNonce), registry: baseRegistry }))

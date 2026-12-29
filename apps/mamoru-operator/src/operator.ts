@@ -92,8 +92,8 @@ import { parsePasskeyKey, type RecoveryStateMessage } from '@mamoru/account/guar
 import { accountSetup, counterfactualAddress } from '@mamoru/account/recovery'
 import { webAuthnSigner } from '@mamoru/account/safe'
 import { GuardianRelay, type GuardianDone, type GuardianPrepareBody, type GuardianToSign } from './guardian.ts'
-import { readGuardian, RECOVERY_MODULE_CHAINS, type GuardianClient, type GuardianRead, type GuardianStatusJson, type RecoveryRequest } from '@mamoru/account/guardian'
-import { requestWaits, requestsWaiting, stepWatch, type RecoveriesView } from './recovery-watch.ts'
+import { readGuardian, recoveryModulesInUse, type GuardianClient, type GuardianRead, type GuardianStatusJson, type RecoveryRequest } from '@mamoru/account/guardian'
+import { requestWaits, requestsWaiting, stepWatch, watchedModule, type RecoveriesView, type WatchEvent } from './recovery-watch.ts'
 import { prepareRemoteGuardian, remoteGuardianAtProvision, remoteGuardianHeld, RemoteGuardianError, submitRemoteGuardian, type RemoteGuardianPorts, type RemoteGuardianView } from './remote-guardian.ts'
 import { GuardianRecoveryRelay, RECOVERY_FINAL_LATE_MS, RECOVERY_NOT_BOUND_EVERY_MS, RECOVERY_PASS_LATE_MS, RECOVERY_UNSETTLED_MS, type Finalize, type RecoveryPrepareBody, type RecoveryRecord, type RecoveryRequested, type RecoveryStep, type RecoveryToSign, type SeenAt, type TxStatus } from './guardian-recovery.ts'
 import { witnessProblem, type RecoveryWitnesses } from './recovery-witnesses.ts'
@@ -3559,15 +3559,15 @@ export class Operator {
   }
 
   /**
-   * otto/mamoru#512: every few minutes, each Safe this operator holds on its chain: does the 7-day recovery module hold a
+   * otto/mamoru#512: every few minutes, each Safe this operator holds on its chain: does a recovery module hold a
    * request for it? Relayed by Mamoru or started straight on chain by whoever holds the recovery file, it is recorded
    * (recovery-watch.ts: first seen, then cancelled or finalized as the chain shows) and served to the Worker (GET
    * /recoveries), which alerts ops and shows the owner the banner with the cancel. Read only, and for every account
    * whatever its /ops flags: a request is a threat whether or not the account may start one in the app. One call per Safe
-   * with nothing pending; the full read only while a request waits or one was pending. A failed read changes nothing.
+   * and module with nothing pending; the full read only while a request waits or one was pending. A failed read changes nothing.
    */
   async tickRecoveryWatch(now: () => number = Date.now): Promise<void> {
-    if (!RECOVERY_MODULE_CHAINS.includes(this.cfg.chainId)) return
+    if (!this.cfg.registry.recoveryModules.length) return
     let complete = true
     // otto/mamoru#607: the one-call check of every Safe with nothing pending, batched in Multicall3; a Safe missing from
     // the batch's answer is read on its own below, as before.
@@ -3576,7 +3576,7 @@ export class Operator {
       .map((a) => getAddress(a.ctx.address) as Address)
     const batched = await requestsWaiting(this.client, quiet, this.cfg.registry).catch((e) => {
       logErr('[recovery-watch] batch:', e)
-      return new Map<Address, boolean>()
+      return new Map<Address, Address[]>()
     })
     for (const acc of Object.values(this.store.state.accounts)) {
       if (acc.ctx.chainId !== this.cfg.chainId) continue
@@ -3584,22 +3584,35 @@ export class Operator {
       const tag = `${acc.accountKey.slice(0, 8)} ${safe}`
       const prev = acc.recoveryWatch ?? []
       try {
-        const pendingHere = prev.some((e) => e.status === 'pending')
-        let read: GuardianRead
-        if (pendingHere || (batched.get(safe) ?? (await requestWaits(this.client, safe, this.cfg.registry)))) {
-          read = await readGuardian(this.client as unknown as GuardianClient, safe, this.cfg.registry)
+        const pendingOn = prev.filter((e) => e.status === 'pending').map(watchedModule)
+        const reads: GuardianRead[] = []
+        // With one pending, every module accounts use is read in full: a second request, on another one, is a request too.
+        const all = () => [...new Set([...pendingOn, ...recoveryModulesInUse(this.cfg.registry)])]
+        for (const module of pendingOn.length ? all() : (batched.get(safe) ?? (await requestWaits(this.client, safe, this.cfg.registry)))) {
+          const read = await readGuardian(this.client as unknown as GuardianClient, safe, this.cfg.registry, module)
           if (read.kind === 'unread') complete = false
           else this.recoveryWatchChecked.set(acc.accountKey, new Date(now()).toISOString())
-        } else if (prev.length) {
+          reads.push(read)
+        }
+        if (!reads.length) {
+          if (!prev.length) continue
           // Nothing waits and nothing was pending: only ended entries old enough are dropped.
-          read = { kind: 'none' }
-        } else continue
-        const step = stepWatch(prev, read, { chainId: this.cfg.chainId, safe, nowMs: now(), ours: (r) => this.relayedRecovery(acc, r) })
-        if (!step.changed) continue
-        if (step.next.length) acc.recoveryWatch = step.next
+          reads.push({ kind: 'none' })
+        }
+        const events: WatchEvent[] = []
+        let next = prev
+        let changed = false
+        for (const read of reads) {
+          const step = stepWatch(next, read, { chainId: this.cfg.chainId, safe, registry: this.cfg.registry, nowMs: now(), ours: (r) => this.relayedRecovery(acc, r) })
+          next = step.next
+          changed ||= step.changed
+          events.push(...step.events)
+        }
+        if (!changed) continue
+        if (next.length) acc.recoveryWatch = next
         else delete acc.recoveryWatch
         this.store.save()
-        for (const ev of step.events) {
+        for (const ev of events) {
           const e = ev.entry
           const when = (s: string) => new Date(Number(s) * 1000).toISOString()
           if (ev.kind === 'started') logErr('[alert]', `recovery request on ${tag} chain ${e.chainId}${e.ours ? ' (relayed by Mamoru)' : ' (NOT relayed by Mamoru)'}: new owners ${e.newOwners.join(',')} after ${when(e.executeAfter)}; the live passkey can cancel until then`)

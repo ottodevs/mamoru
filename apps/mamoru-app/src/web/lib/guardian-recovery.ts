@@ -6,7 +6,8 @@
 import { secp256k1 } from '@noble/curves/secp256k1'
 import { getAddress, hashMessage, hexToBytes, isAddressEqual, type Hex } from 'viem'
 import type { Address } from '@mamoru/domain'
-import { recoveryHash } from '@mamoru/account/guardian'
+import { preparedModule, recoveryHash } from '@mamoru/account/guardian'
+import { registryFor } from '@mamoru/registry'
 import { recoveryPasskeyOwner, recoveryRequestMessage } from '@mamoru/account/guardian/recovery'
 import { parseKeystore, RecoveryFileError, withDecryptedKey, type Progress } from './recovery-file.ts'
 import { base64urlDecode, isPasskeyCancel } from './passkey-sign.ts'
@@ -15,10 +16,10 @@ import { base64url } from './passkey.ts'
 export type NewPasskey = { credentialId: string; x: Hex; y: Hex }
 
 /** `rpId`: the server's, the one the new passkey is created and asked with and that its assertion is checked against. */
-export type RecoveryChallenge = { account: Address; chainIds: number[]; domain: string; rpId: string; nonce: string; issuedAt: string }
+export type RecoveryChallenge = { account: Address; chainIds: number[]; domain: string; /** The wait the text names, in seconds. */ waitSeconds: number; rpId: string; nonce: string; issuedAt: string }
 
 /** What the operator holds for the file to sign (POST /api/recovery/prepare). */
-export type RecoveryToSign = { prepareId: string; chainId: number; safe: Address; guardian: Address; newOwner: Address; recoveryNonce: string; recoveryHash: Hex; expiresAt: string }
+export type RecoveryToSign = { prepareId: string; chainId: number; safe: Address; guardian: Address; newOwner: Address; recoveryNonce: string; recoveryHash: Hex; /** otto/mamoru#615: the recovery module it is signed for. */ module?: Address; expiresAt: string }
 
 export type RecoveryStarted = { state: 'requested'; chainId: number; safe: Address; newOwner: Address; executeAfter: string; txHash?: Hex }
 
@@ -77,18 +78,20 @@ function signDigest(key: Uint8Array, digest: Hex): Hex {
  * passkey's owner, and a hash this browser computes itself. Throws when it is not; nothing is signed then.
  */
 export function checkPrepared(t: RecoveryToSign, c: RecoveryChallenge, guardian: Address, newOwner: Address): void {
+  const module = c.chainIds.includes(t.chainId) ? preparedModule(t.module, registryFor(t.chainId)) : null
   const ok =
+    !!module &&
     c.chainIds.includes(t.chainId) &&
     isAddressEqual(t.safe, c.account) &&
     isAddressEqual(t.guardian, guardian) &&
     isAddressEqual(t.newOwner, newOwner) &&
     /^[0-9]{1,30}$/.test(t.recoveryNonce) &&
-    recoveryHash({ chainId: t.chainId, safe: c.account, newOwners: [newOwner], nonce: BigInt(t.recoveryNonce) }).toLowerCase() === t.recoveryHash.toLowerCase()
+    recoveryHash({ chainId: t.chainId, safe: c.account, newOwners: [newOwner], nonce: BigInt(t.recoveryNonce), module }).toLowerCase() === t.recoveryHash.toLowerCase()
   if (!ok) throw new RecoveryRequestError('BUILD_MISMATCH', 'Mamoru prepared something other than this recovery. Nothing was signed.')
 }
 
 /**
- * Starts the recovery of `account` with the recovery file, for the new passkey. Opens the file once; the 7-day wait
+ * Starts the recovery of `account` with the recovery file, for the new passkey. Opens the file once; the wait
  * starts when this returns. `host` is the site the browser is on: a challenge for another site is refused.
  */
 export async function startRecoveryWithFile(opts: { account: Address; file: unknown; password: string; newPasskey: NewPasskey; host?: string; post?: Post; assert?: (credentialId: string, nonce: string, rpId: string) => Promise<NewPasskeyAssertion> } & Progress): Promise<RecoveryStarted> {
@@ -101,7 +104,7 @@ export async function startRecoveryWithFile(opts: { account: Address; file: unkn
   const c = (await send('/api/recovery/challenge', { account: opts.account })) as RecoveryChallenge
   const host = opts.host ?? (globalThis as { location?: { host?: string } }).location?.host
   if (!host || c.domain !== host || !isAddressEqual(c.account, opts.account)) throw new RecoveryRequestError('BUILD_MISMATCH', 'The recovery request names another site or account. Nothing was signed.')
-  const message = recoveryRequestMessage({ domain: c.domain, account: c.account, guardian, newOwner, chainIds: c.chainIds, nonce: c.nonce, issuedAt: c.issuedAt })
+  const message = recoveryRequestMessage({ domain: c.domain, account: c.account, guardian, newOwner, chainIds: c.chainIds, waitSeconds: c.waitSeconds, nonce: c.nonce, issuedAt: c.issuedAt })
   // The new passkey signs the nonce first (one prompt), so the file is opened only for a passkey that works.
   const assertion = await assert(opts.newPasskey.credentialId, c.nonce, c.rpId)
   return withDecryptedKey(

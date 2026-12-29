@@ -12,7 +12,7 @@ import type { EIP1193Provider } from 'viem'
 import { getAddress, isAddressEqual } from 'viem'
 import type { Address, Hex, OwnerSignature } from '@mamoru/domain'
 import { isAddOwnerOnly, isRemoveOwnerOnly, ownersAfterAdd, ownersAfterRemove, prevOwnerOf, safeTxHashOf, sameOwners, type BackupProof } from '@mamoru/account/backup-owner'
-import { cancelRecoveryTx } from '@mamoru/account/guardian'
+import { cancelRecoveryTx, preparedModule } from '@mamoru/account/guardian'
 import { address, baseRegistry } from '@mamoru/registry'
 import type { ApiClient } from '../api/client.ts'
 import { walletProof, type Challenge } from './backup-owner.ts'
@@ -146,7 +146,9 @@ export function checkCancelPrepared(p: GuardianToSign, safe: Address): void {
   try {
     if (p.action !== 'cancel' || p.chainId !== BASE || !isAddressEqual(p.safe, safe)) throw new Error()
     if (p.tx.value !== '0' || p.tx.operation !== 0 || !/^[0-9]{1,30}$/.test(p.tx.nonce)) throw new Error()
-    const want = cancelRecoveryTx(BigInt(p.tx.nonce), baseRegistry)
+    const module = preparedModule(p.module, baseRegistry)
+    if (!module) throw new Error()
+    const want = cancelRecoveryTx(BigInt(p.tx.nonce), module)
     if (!isAddressEqual(p.tx.to, want.to) || p.tx.data.toLowerCase() !== want.data.toLowerCase()) throw new Error()
     if (safeTxHashOf(safe, BASE, want).toLowerCase() !== p.safeTxHash.toLowerCase()) throw new Error()
   } catch {

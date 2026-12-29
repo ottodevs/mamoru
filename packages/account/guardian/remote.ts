@@ -1,6 +1,6 @@
 // otto/mamoru#508: the recovery file's guardian on every Safe of an account, not only on the Base home.
 //
-// How each Safe of an account gets the guardian (Candide SocialRecoveryModule, 7 days, `RECOVERY_MODULE`):
+// How each Safe of an account gets the guardian (Candide SocialRecoveryModule, ./module.ts):
 //
 // - Base home, created with it (#512 onboarding): in its Safe setup (`accountSetup(..., guardian)`); a V4 home created in
 //   setup mode the same way (`v4CreateSetup(..., guardian)`). The address commits to it.

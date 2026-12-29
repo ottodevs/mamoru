@@ -3,13 +3,13 @@ import { getAddress } from 'viem'
 import type { Address, Hex } from '@mamoru/domain'
 import { address, baseRegistry } from '@mamoru/registry'
 import { safeTxHashOf, verifyBackupProof } from '@mamoru/account/backup-owner'
-import { cancelRecoveryTx, guardianStatusJson, planGuardian, RECOVERY_MODULE, RECOVERY_PERIOD_SECONDS, type GuardianRead } from '@mamoru/account/guardian'
+import { cancelRecoveryTx, guardianStatusJson, planGuardian, RECOVERY_MODULE, setUpWaitSeconds, type GuardianRead } from '@mamoru/account/guardian'
 import { createRecoveryFile, MIN_PASSWORD_LENGTH, RecoveryFileError } from '../lib/recovery-file.ts'
 import { recoveryFileProof, type Challenge } from '../lib/backup-owner.ts'
 import { checkPrepared, passkeyApprove, type GuardianToSign } from '../lib/guardian.ts'
 
 // otto/mamoru#512: a bench for the recovery file as guardian on an existing account, mounted at /dev/guardian only with
-// VITE_FIXTURES=1 (the router leaves the route out otherwise). The Safe and the 7-day recovery module are fixtures in this
+// VITE_FIXTURES=1 (the router leaves the route out otherwise). The Safe and the recovery module are fixtures in this
 // tab; the plan, the checks and the status are the library's, as the operator and the Worker run them. Nothing is sent
 // anywhere. Not product UI: no copy here is final, the recovery screen waits for an agreed mockup.
 
@@ -26,6 +26,8 @@ const fresh = (): Extract<GuardianRead, { kind: 'safe' }> => ({
   modules: [SAFE7579],
   moreModules: false,
   guard: '0x0000000000000000000000000000000000000000',
+  module: RECOVERY_MODULE,
+  recoveryModulesOn: [],
   moduleEnabled: false,
   guardians: [],
   guardianThreshold: 0n,
@@ -82,7 +84,7 @@ export function GuardianDevPage() {
 
   function prepareCancel() {
     if (!chain.request) return fail(new Error('no recovery is waiting'))
-    setPrepared(hold('cancel', cancelRecoveryTx(chain.nonce, baseRegistry)))
+    setPrepared(hold('cancel', cancelRecoveryTx(chain.nonce)))
   }
 
   async function approve() {
@@ -92,7 +94,7 @@ export function GuardianDevPage() {
       checkPrepared(prepared, SAFE, prepared.guardian)
       if (realPasskey) await passkeyApprove(prepared, undefined)
       const next = { ...chain, nonce: chain.nonce + 1n }
-      if (prepared.action === 'setup') Object.assign(next, { moduleEnabled: true, modules: [RECOVERY_MODULE, ...chain.modules.filter((m) => m !== RECOVERY_MODULE)], guardians: [prepared.guardian!], guardianThreshold: 1n })
+      if (prepared.action === 'setup') Object.assign(next, { moduleEnabled: true, recoveryModulesOn: [RECOVERY_MODULE], modules: [RECOVERY_MODULE, ...chain.modules.filter((m) => m !== RECOVERY_MODULE)], guardians: [prepared.guardian!], guardianThreshold: 1n })
       else Object.assign(next, { request: null, recoveryNonce: chain.recoveryNonce + 1n })
       setChain(next)
       setPrepared(null)
@@ -102,11 +104,11 @@ export function GuardianDevPage() {
     }
   }
 
-  /** What the file's signed request (relayed, multiConfirmRecovery) starts: a 7-day wait. Fixture only. */
+  /** What the file's signed request (relayed, multiConfirmRecovery) starts: the module's wait. Fixture only. */
   function simulateRequest() {
     if (!chain.guardians.length) return fail(new Error('no guardian to ask for a recovery'))
     const newOwner = getAddress(`0x${'9e'.repeat(20)}`)
-    setChain({ ...chain, recoveryNonce: chain.recoveryNonce + 1n, request: { approvals: 1n, newThreshold: 1n, executeAfter: BigInt(Math.floor(Date.now() / 1000)) + RECOVERY_PERIOD_SECONDS, newOwners: [newOwner] } })
+    setChain({ ...chain, recoveryNonce: chain.recoveryNonce + 1n, request: { approvals: 1n, newThreshold: 1n, executeAfter: BigInt(Math.floor(Date.now() / 1000)) + BigInt(setUpWaitSeconds()), newOwners: [newOwner] } })
   }
 
   return (

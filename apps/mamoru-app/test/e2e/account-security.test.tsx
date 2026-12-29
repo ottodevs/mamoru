@@ -316,7 +316,7 @@ describe('a prepared add, checked in the browser before the passkey signs', () =
     expect(() => checkBackupPrepared(prepared(), SAFE, other)).toThrow(NOT_CONFIRMED)
   })
   test('a cancel prepare is checked to be the cancel alone', async () => {
-    const c = cancelRecoveryTx(7n, baseRegistry)
+    const c = cancelRecoveryTx(7n)
     const ok: GuardianToSign = { prepareId: 'c', action: 'cancel', safe: SAFE, chainId: 8453, safeTxHash: safeTxHashOf(SAFE, 8453, c), tx: { to: c.to, value: '0', data: c.data, operation: c.operation, nonce: '7' }, expiresAt: new Date(Date.now() + 60_000).toISOString() }
     expect(await prepareCancel({ guardianCancelPrepare: async () => ok }, FIXTURE_ACCOUNT_KEY, SAFE)).toEqual(ok)
     const add: GuardianToSign = { ...ok, tx: { to: tx.to, value: '0', data: tx.data, operation: 0, nonce: '7' }, safeTxHash: safeTxHashOf(SAFE, 8453, tx) }
