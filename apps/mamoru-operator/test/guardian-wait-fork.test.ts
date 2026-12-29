@@ -12,14 +12,15 @@
 //   PATH=$HOME/.foundry/bin:$PATH MAMORU_GUARDIAN_RECOVERY_FORK=1 bun test apps/mamoru-operator/test/guardian-wait-fork.test.ts
 // RPC: BASE_FORK_RPC_URL, L1_RPC_URL (public nodes when unset). Nothing is broadcast but to the local anvil.
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import type { Hex } from 'viem'
+import { isAddressEqual, type Hex } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { Address } from '@mamoru/domain'
 import { address, type Registry } from '@mamoru/registry'
-import { backupOwnerChallenge } from '@mamoru/account/backup-owner'
-import { RECOVERY_MODULE, readRecoveryWait, recoveryTypedData } from '@mamoru/account/guardian'
+import { backupOwnerChallenge, safeTxHashOf } from '@mamoru/account/backup-owner'
+import { guardianChangeTx, RECOVERY_MODULE, readRecoveryWait, recoveryTypedData } from '@mamoru/account/guardian'
 import { recoveredHoldsRule, recoveryPasskeyOwner, recoveryRequestMessage } from '@mamoru/account/guardian/recovery'
-import { webAuthnSigner } from '@mamoru/account/safe'
+import { passkeySafeSignature } from '@mamoru/account/passkey-owner'
+import { execTransactionData, webAuthnSigner } from '@mamoru/account/safe'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
 import { BackupOwnerRefusal } from '../src/backup-owner.ts'
 import { GuardianRelay } from '../src/guardian.ts'
@@ -77,6 +78,23 @@ for (const chain of [FORK_BASE, FORK_ETHEREUM]) {
       expect(await guardian.status(account())).toMatchObject({ module: RECOVERY_MODULE.toLowerCase(), waitSeconds: 7 * DAY })
     }, LONG)
     afterAll(() => fork?.stop())
+
+    test(
+      'a guardian that is not there, said to come along from the old module: the passkey signs it and the chain reverts all of it',
+      async () => {
+        const evil = privateKeyToAccount('0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d').address
+        const { nonce, modules } = await fork.read(safe, undefined, later)
+        const at = modules.findIndex((m) => isAddressEqual(m, RECOVERY_MODULE))
+        const send = async (guardians: Address[]) => {
+          const tx = guardianChangeTx(safe, { module: FOURTEEN, enable: true, add: guardians, from: { module: RECOVERY_MODULE, prev: at > 0 ? modules[at - 1]! : '0x0000000000000000000000000000000000000001', guardians } }, nonce, { registry: later })
+          const a = live.assert(safeTxHashOf(safe, fork.chainId, tx))
+          return fork.pc.call({ account: fork.relayer, to: safe, data: execTransactionData(tx, passkeySafeSignature(SIGNER, a)) }).then(() => 'ok', () => 'reverts')
+        }
+        // The same call with the guardians the Safe has goes through, so it is the invented one that stops the others.
+        expect([await send([file.address]), await send([evil]), await send([evil, file.address]), await send([file.address, evil])]).toEqual(['ok', 'reverts', 'reverts', 'reverts'])
+      },
+      LONG,
+    )
 
     test(
       'one approval: the file is the guardian on the 14-day module, and the 7-day one is off and empty',

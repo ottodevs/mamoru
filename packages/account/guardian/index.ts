@@ -138,17 +138,28 @@ export function isGuardianChangeOnly(tx: SafeTx, safe: Address, change: Guardian
 }
 
 /**
- * Whether `change` is one a person agreed to: it adds the guardians they asked for (`want`), others only when the Safe
- * already has them (`has`, as read by whoever checks), and it goes on a recovery module this chain's registry knows, the one
- * for new set-ups unless the Safe has its module on already. Null, or what is wrong with it.
+ * What a person asked a set-up for: the guardians they named (`want`), and the ones the Safe has now on the modules it has on
+ * (`has`), read by whoever checks and never taken from who built the transaction. Absent: not read.
  */
-export function guardianChangeProblem(change: GuardianChange, asked: { want: readonly Address[]; has: readonly Address[] }, registry: Registry = baseRegistry): string | null {
+export type GuardiansAsked = { want: readonly Address[]; has?: readonly Address[] }
+
+/**
+ * Whether `change` is one a person agreed to. It adds the guardians they asked for and nobody else, whatever is said of the ones
+ * the account has: a guardian can take the account. The one exception carries its own proof: with `from`, those the same
+ * transaction revokes on the module it leaves, where one that is not there reverts all of it. `has` only narrows: one asked for
+ * that is not added is there already, and a move takes along exactly the ones there are. It goes on a recovery module this
+ * chain's registry knows, the one for new set-ups unless the Safe has its module on already. Null, or what is wrong with it.
+ */
+export function guardianChangeProblem(change: GuardianChange, asked: GuardiansAsked, registry: Registry = baseRegistry): string | null {
   const among = (a: Address, list: readonly Address[]) => list.some((x) => isAddressEqual(x, a))
   if (!recoveryModulePin(change.module, registry)) return 'the module is not a recovery module of this network'
   if (change.enable && !isAddressEqual(change.module, recoveryModule(registry))) return 'the module is not the one new set-ups use'
   if (change.from && !recoveryModulePin(change.from.module, registry)) return 'the module it leaves is not a recovery module of this network'
-  if (change.add.some((g) => !among(g, asked.want) && !among(g, asked.has))) return 'it adds a guardian nobody asked for'
-  if (asked.want.some((g) => !among(g, change.add) && !among(g, asked.has))) return 'it leaves out a guardian that was asked for'
+  const carried = change.from?.guardians ?? []
+  if (change.add.some((g) => !among(g, asked.want) && !among(g, carried))) return 'it adds a guardian nobody asked for'
+  if (asked.want.some((g) => !among(g, change.add) && !among(g, asked.has ?? []))) return 'it leaves out a guardian that was asked for'
+  if (change.from && asked.has && carried.some((g) => !among(g, asked.has!))) return 'it takes along a guardian the account does not have'
+  if (change.from && asked.has?.some((g) => !among(g, carried))) return 'it loses a guardian the account has'
   return null
 }
 
@@ -162,10 +173,10 @@ export function preparedModule(module: unknown, registry: Registry = baseRegistr
 export type PreparedGuardians = { guardian?: unknown; guardians?: unknown; enables?: unknown; module?: unknown; from?: unknown }
 
 /**
- * What the Worker and the browser check of a prepared setup before a passkey signs it: `tx` is exactly the change it says it
- * is, and that change is what was asked for (`guardianChangeProblem`). Null, or why not.
+ * The change a prepared setup makes: the one it says it is, once `tx` is rebuilt from it to the last byte. So its `add` is every
+ * guardian a passkey's signature would put there, which is what a person is shown before it. Otherwise, why it is not one.
  */
-export function guardianSetupMismatch(tx: SafeTx, safe: Address, p: PreparedGuardians, asked: { want: readonly Address[]; has: readonly Address[] }, registry: Registry = baseRegistry): string | null {
+export function preparedGuardianChange(tx: SafeTx, safe: Address, p: PreparedGuardians, registry: Registry = baseRegistry): GuardianChange | string {
   const at = (v: unknown) => (typeof v === 'string' && isAddress(v, { strict: false }) ? getAddress(v) : null)
   const list = (v: unknown) => (Array.isArray(v) && v.length <= 10 && v.every((x) => at(x)) ? v.map((x) => at(x)!) : null)
   const module = preparedModule(p.module, registry)
@@ -182,9 +193,18 @@ export function guardianSetupMismatch(tx: SafeTx, safe: Address, p: PreparedGuar
   // An older operator does not always say whether it turns the module on: either is the setup.
   for (const enable of p.enables === undefined ? [true, false] : [p.enables === true]) {
     const change: GuardianChange = { module, enable, add, ...(from ? { from } : {}) }
-    if (isGuardianChangeOnly(tx, safe, change, registry)) return guardianChangeProblem(change, asked, registry)
+    if (isGuardianChangeOnly(tx, safe, change, registry)) return change
   }
   return 'not the guardian setup alone'
+}
+
+/**
+ * What the Worker and the browser check of a prepared setup before a passkey signs it: `tx` is exactly the change it says it
+ * is, and that change is what was asked for (`guardianChangeProblem`). Null, or why not.
+ */
+export function guardianSetupMismatch(tx: SafeTx, safe: Address, p: PreparedGuardians, asked: GuardiansAsked, registry: Registry = baseRegistry): string | null {
+  const change = preparedGuardianChange(tx, safe, p, registry)
+  return typeof change === 'string' ? change : guardianChangeProblem(change, asked, registry)
 }
 
 /**

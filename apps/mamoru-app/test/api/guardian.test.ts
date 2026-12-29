@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { encodeFunctionData, getAddress, type Hex } from 'viem'
+import { decodeFunctionData, encodeAbiParameters, encodeFunctionData, encodeFunctionResult, getAddress, parseAbi, toFunctionSelector, type Hex } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { Address } from '@mamoru/domain'
 import { addOwnerTx, safeTxHashOf } from '@mamoru/account/backup-owner'
@@ -43,9 +43,27 @@ const offered = (h: ReturnType<typeof harness>, missing?: (typeof OFFERED)[numbe
   for (const f of OFFERED) if (f !== missing) h.db.raw.query("INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES (?, 1, 't', 't', '2026-09-01T00:00:00Z', ?)").run(f, f === 'second_passkey_live' ? null : '*')
 }
 
+const multicallAbi = parseAbi(['struct Call3 { address target; bool allowFailure; bytes callData; }', 'struct Result { bool success; bytes returnData; }', 'function aggregate3(Call3[] calls) payable returns (Result[] returnData)'])
+
 function world(built: { setup?: Built; cancel?: Built } = {}, at = { t: Date.parse('2026-12-04T10:00:00Z') }, liveFunds = true) {
+  /** What each of the Worker's own providers says of the Safe: its guardians on each recovery module it has on. Null: down. */
+  const chain: { on: Record<string, Address[]>; other?: Record<string, Address[]> | null; reads: number } = { on: {}, reads: 0 }
+  const chainFetch = async (url: string, init: RequestInit) => {
+    chain.reads++
+    const on = url.includes('two') && chain.other !== undefined ? chain.other : chain.on
+    if (!on) return new Response('down', { status: 503 })
+    const { id, params } = JSON.parse(String(init.body)) as { id: number; params: [{ data: Hex }] }
+    const word = (v: bigint | number) => encodeAbiParameters([{ type: 'uint256' }], [BigInt(v)])
+    const result = (decodeFunctionData({ abi: multicallAbi, data: params[0].data }).args[0] as readonly { target: Address; callData: Hex }[]).map(({ target, callData }, i) => {
+      if (i < 2) return { success: true, returnData: word(i ? 100 : 8453) }
+      if (callData.startsWith(toFunctionSelector('getGuardians(address)'))) return { success: true, returnData: encodeAbiParameters([{ type: 'address[]' }], [on[target.toLowerCase()] ?? []]) }
+      const [module] = decodeFunctionData({ abi: safeAbi, data: callData }).args as [Address]
+      return { success: true, returnData: word(on[module.toLowerCase()] ? 1 : 0) }
+    })
+    return Response.json({ jsonrpc: '2.0', id, result: encodeFunctionResult({ abi: multicallAbi, functionName: 'aggregate3', result }) })
+  }
   const seen: { path: string; method: string; body: Record<string, unknown> }[] = []
-  const state: { statusOwners: string[] } = { statusOwners: [] }
+  const state: { statusOwners: string[]; statusGuardians: string[] } = { statusOwners: [], statusGuardians: [] }
   const operatorFetch = async (url: string, init?: RequestInit) => {
     const path = url.slice(url.indexOf('/api/accounts/'))
     const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
@@ -53,15 +71,18 @@ function world(built: { setup?: Built; cancel?: Built } = {}, at = { t: Date.par
     const ctx = JSON.parse(Buffer.from(String((init?.headers as Record<string, string>)['x-mamoru-account']), 'base64url').toString()) as { address: Address }
     if (path.endsWith('/guardian/prepare')) return Response.json((built.setup ?? honestSetup)(ctx.address, getAddress(String(body.guardian))))
     if (path.endsWith('/guardian/cancel/prepare')) return Response.json((built.cancel ?? honestCancel)(ctx.address, null))
-    if (init?.method === 'GET') return Response.json({ state: 'deployed', safe: ctx.address.toLowerCase(), guardians: [], owners: state.statusOwners })
+    if (init?.method === 'GET') return Response.json({ state: 'deployed', safe: ctx.address.toLowerCase(), guardians: state.statusGuardians, owners: state.statusOwners })
     return Response.json({ state: 'done', safe: ctx.address })
   }
-  const h = harness(() => new Date(at.t), { env: { ...(liveFunds ? { LIVE_FUNDS: '1' } : {}), OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET }, operatorFetch })
+  const h = harness(() => new Date(at.t), { env: { ...(liveFunds ? { LIVE_FUNDS: '1' } : {}), OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET, BASE_RPC_URLS: 'https://one.test/rpc,https://two.test/rpc' }, operatorFetch, chainFetch })
   offered(h)
   return {
     h,
+    chain,
     seen,
     at,
+    /** What the operator says the guardians are. */
+    claims: (g: string[]) => void (state.statusGuardians = g),
     get statusOwners() {
       return state.statusOwners
     },
@@ -143,6 +164,50 @@ describe('recovery file as guardian, Worker side (#512)', () => {
     const setup: Built = (safe, g) => ({ ...(asPrepared(safe, 'setup', guardianChangeTx(safe, { module: LONG, enable: true, add: [g!] }, 0n), g!) as object), module: LONG, guardians: [g] }) as never
     const o = await world({ setup }).owner()
     expect(await code(await o.post('/prepare', await proofBody(await challenge(o))))).toBe('BUILD_MISMATCH')
+  })
+
+  describe('otto/mamoru#615: a guardian the operator invents', () => {
+    const LONG = '0x9BacD92F4687Db306D7ded5d4513a51EA05df25b' as Address
+    const SENTINEL = '0x0000000000000000000000000000000000000001' as Address
+    const evil = strangerKey.address
+    const held = getAddress(`0x5a7e${'0a'.repeat(18)}`) as Address
+    const move = (add: Address[], leaves: Address[]): Built => (safe, g) => {
+      const change = { module: RECOVERY_MODULE, enable: true, add: [...add, g!], from: { module: LONG, prev: SENTINEL, guardians: leaves } }
+      return { ...(asPrepared(safe, 'setup', guardianChangeTx(safe, change, 0n), g!) as object), module: RECOVERY_MODULE, guardians: change.add, from: change.from }
+    }
+    const beside = (enable: boolean): Built => (safe, g) => ({ ...(asPrepared(safe, 'setup', guardianChangeTx(safe, { module: RECOVERY_MODULE, enable, add: [g!, evil] }, 0n), g!) as object), enables: enable, module: RECOVERY_MODULE, guardians: [g, evil] })
+    /** The operator lies the same way in its status; `on`: what the chain says. */
+    const ask = async (setup: Built, on: Record<string, Address[]> = {}, other?: Record<string, Address[]> | null) => {
+      const w = world({ setup })
+      w.claims([evil.toLowerCase(), held.toLowerCase()])
+      Object.assign(w.chain, { on, ...(other !== undefined ? { other } : {}) })
+      const o = await w.owner()
+      const res = await o.post('/prepare', await proofBody(await challenge(o)))
+      return { status: res.status, body: (await res.json()) as { code?: string; guardians?: string[] }, reads: w.chain.reads }
+    }
+    const long = LONG.toLowerCase()
+
+    test('beside the file, on a module that is on or not: refused, whatever the operator says the account has, and nothing is read for it', async () => {
+      for (const enable of [true, false]) expect(await ask(beside(enable), { [RECOVERY_MODULE.toLowerCase()]: [evil] })).toMatchObject({ status: 502, body: { code: 'BUILD_MISMATCH' }, reads: 0 })
+    })
+
+    test('in a move between modules: refused, said to be carried or not; the Worker asks its own providers and not the operator', async () => {
+      expect(await ask(move([evil, held], [held]), { [long]: [held] })).toMatchObject({ status: 502, body: { code: 'BUILD_MISMATCH' } })
+      expect(await ask(move([evil, held], [evil, held]), { [long]: [held] })).toMatchObject({ status: 502, body: { code: 'BUILD_MISMATCH' } })
+      // It is on a module that is off: nobody's guardian.
+      expect(await ask(move([evil], [evil]), { [RECOVERY_MODULE.toLowerCase()]: [] })).toMatchObject({ status: 502, body: { code: 'BUILD_MISMATCH' } })
+    })
+
+    test('a move takes along exactly the guardians the account has, and the answer names every one it adds', async () => {
+      const ok = await ask(move([held], [held]), { [long]: [held] })
+      expect(ok).toMatchObject({ status: 200, body: { guardians: [held, fileKey.address] }, reads: 2 })
+      // One left behind without a word.
+      expect(await ask(move([], []), { [long]: [held] })).toMatchObject({ status: 502, body: { code: 'BUILD_MISMATCH' } })
+    })
+
+    test('two providers must say it: with one down, or another answer, nothing is passed on', async () => {
+      for (const other of [null, { [long]: [evil, held] }]) expect(await ask(move([evil, held], [evil, held]), { [long]: [held] }, other)).toMatchObject({ status: 503, body: { code: 'CHAIN_UNREADABLE' } })
+    })
   })
 
   test('the cancel and the status are passed through; the submit carries the passkey assertion as sent', async () => {

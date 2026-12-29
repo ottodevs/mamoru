@@ -18,6 +18,7 @@ import {
   isRevokeGuardianOnly,
   longestWaitSeconds,
   planGuardian,
+  preparedGuardianChange,
   preparedModule,
   readGuardian,
   readRecoveryWait,
@@ -244,8 +245,9 @@ describe('what the Worker and the browser check before a passkey signs', () => {
 
   test('exactly the change it says, with nobody but who was asked for and who was there', () => {
     expect(guardianSetupMismatch(tx, SAFE, p, asked, later)).toBeNull()
-    expect(guardianSetupMismatch(tx, SAFE, p, { want: [TEAM], has: [] }, later)).toBe('it adds a guardian nobody asked for')
-    expect(guardianSetupMismatch(tx, SAFE, p, { want: [OTHER], has: [FILE, TEAM] }, later)).toBe('it leaves out a guardian that was asked for')
+    expect(guardianSetupMismatch(tx, SAFE, p, { want: [TEAM] }, later)).toBeNull()
+    expect(guardianSetupMismatch(tx, SAFE, p, { want: [TEAM, OTHER], has: [FILE] }, later)).toBe('it leaves out a guardian that was asked for')
+    expect(preparedGuardianChange(tx, SAFE, p, later)).toEqual(change)
     // The 14-day module is known here, but new set-ups do not use it.
     expect(guardianSetupMismatch(tx, SAFE, p, asked, baseRegistry)).toBe('the module is not the one new set-ups use')
     for (const over of [{ guardians: [TEAM] }, { from: undefined }, { enables: false }, { module: RECOVERY_MODULE }, { from: { ...change.from, prev: OTHER } }]) expect(guardianSetupMismatch(tx, SAFE, { ...p, ...over }, asked, later)).toBe('not the guardian setup alone')
@@ -254,6 +256,21 @@ describe('what the Worker and the browser check before a passkey signs', () => {
     expect(guardianSetupMismatch(tx, SAFE, { ...p, guardians: ['x'] }, asked, later)).toBe('its guardians are malformed')
     expect(guardianSetupMismatch(tx, SAFE, { ...p, from: { module: OTHER, prev: SENTINEL, guardians: [] } }, asked, later)).toBe('the module it leaves is malformed')
     expect(guardianChangeProblem({ ...change, from: { ...change.from!, module: OTHER } }, asked, later)).toBe('the module it leaves is not a recovery module of this network')
+  })
+
+  test('nobody is added because the account is said to have them: only who was asked for, and who the same transaction revokes on the module it leaves', () => {
+    const why = (c: GuardianChange, has?: Address[], want = [FILE]) => guardianSetupMismatch(guardianChangeTx(SAFE, c, 4n, { registry: later }), SAFE, { guardian: FILE, guardians: c.add, enables: c.enable, module: c.module, from: c.from }, { want, ...(has ? { has } : {}) }, later)
+    const nobody = 'it adds a guardian nobody asked for'
+    // No module left: whatever is said of the ones the account has, and whether its module is on already or not.
+    for (const enable of [true, false]) for (const has of [undefined, [], [OTHER], [FILE, OTHER]]) expect(why({ module: LONG, enable, add: [FILE, OTHER] }, has)).toBe(nobody)
+    expect(why({ module: LONG, enable: false, add: [TEAM] }, [FILE], [FILE, TEAM])).toBeNull()
+    const from = (guardians: Address[]) => ({ module: RECOVERY_MODULE, prev: SENTINEL, guardians })
+    // A move: one that is not revoked there is nobody's, and one that is said to be there is refused by whoever read the Safe.
+    expect(why({ module: LONG, enable: true, add: [FILE, OTHER], from: from([FILE]) }, [FILE, OTHER])).toBe(nobody)
+    expect(why({ module: LONG, enable: true, add: [FILE, OTHER], from: from([OTHER]) }, [])).toBe('it takes along a guardian the account does not have')
+    expect(why({ module: LONG, enable: true, add: [FILE, OTHER], from: from([OTHER]) }, [OTHER])).toBeNull()
+    // Nor does it leave one behind without saying so.
+    expect(why({ module: LONG, enable: true, add: [TEAM], from: from([]) }, [FILE], [TEAM])).toBe('it loses a guardian the account has')
   })
 
   test('an older operator names no module and no list: the 7-day module and the one guardian', () => {

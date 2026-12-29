@@ -1,7 +1,8 @@
 import { describe, expect, test } from 'bun:test'
 import { getAddress } from 'viem'
 import { addOwnerTx, safeTxHashOf } from '@mamoru/account/backup-owner'
-import { cancelRecoveryTx, guardianSetupTx } from '@mamoru/account/guardian'
+import { cancelRecoveryTx, guardianChangeTx, guardianSetupTx, RECOVERY_MODULE } from '@mamoru/account/guardian'
+import type { Address } from '@mamoru/domain'
 import { baseRegistry } from '@mamoru/registry'
 import { checkPrepared, type GuardianToSign } from '../../src/web/lib/guardian.ts'
 
@@ -37,6 +38,30 @@ describe('guardian prepare, checked in the browser', () => {
   })
 })
 
+describe('otto/mamoru#615: the guardians an approval adds, checked and named in the browser', () => {
+  const LONG = getAddress('0x9BacD92F4687Db306D7ded5d4513a51EA05df25b')
+  const SENTINEL = getAddress('0x0000000000000000000000000000000000000001')
+  const evil = getAddress(`0x5a7e${'0e'.repeat(18)}`)
+  const held = getAddress(`0x5a7e${'0a'.repeat(18)}`)
+  /** As an operator that builds it, and says so, answers. */
+  const setup = (add: Address[], leaves?: Address[], says: Partial<GuardianToSign> = {}): GuardianToSign => {
+    const change = { module: RECOVERY_MODULE, enable: true, add, ...(leaves ? { from: { module: LONG, prev: SENTINEL, guardians: leaves } } : {}) }
+    return { ...as('setup', guardianChangeTx(SAFE, change, 2n)), enables: true, module: RECOVERY_MODULE, guardians: add, ...(change.from ? { from: change.from } : {}), ...says }
+  }
+
+  test('one nobody asked for is refused, beside the file or in a move, and so is an answer that keeps it quiet', () => {
+    for (const p of [setup([FILE, evil]), setup([evil]), setup([FILE, evil, held], [held]), setup([FILE, evil], undefined, { guardians: [FILE] }), setup([FILE, evil], [evil], { guardians: [FILE] }), setup([FILE, evil], [evil], { from: undefined })]) expect(() => checkPrepared(p, SAFE, FILE)).toThrow('could not confirm')
+  })
+
+  test('every one it adds is named, from the transaction itself: the file that was asked for, and the ones that come along from the module it leaves', () => {
+    expect(checkPrepared(setup([FILE]), SAFE, FILE)).toEqual([{ address: FILE, asked: true }])
+    expect(checkPrepared(as('setup', guardianSetupTx(SAFE, FILE, 2n, { registry: baseRegistry })), SAFE, FILE)).toEqual([{ address: FILE, asked: true }])
+    // An invented one can only be here too, where the chain reverts all of it: it is shown, and as not asked for.
+    expect(checkPrepared(setup([held, FILE], [held]), SAFE, FILE)).toEqual([{ address: held, asked: false }, { address: FILE, asked: true }])
+    expect(checkPrepared(as('cancel', cancelRecoveryTx(2n)), SAFE)).toEqual([])
+  })
+})
+
 describe('the Security panel sets up the recovery file in two parts (#512)', () => {
   test('prepare opens the picked file and checks the setup; the setup for another file is refused before the passkey', async () => {
     const { createRecoveryFile } = await import('../../src/web/lib/recovery-file.ts')
@@ -55,7 +80,7 @@ describe('the Security panel sets up the recovery file in two parts (#512)', () 
     try {
       globalThis.fetch = answer(file.address) as typeof fetch
       const ready = await prepareGuardianSetup('k', SAFE, JSON.parse(JSON.stringify(file.keystore)), 'blue-river-candle-42-agent')
-      expect(ready.guardian).toBe(getAddress(file.address))
+      expect([ready.guardian, ready.adds]).toEqual([getAddress(file.address), [{ address: getAddress(file.address), asked: true }]])
       globalThis.fetch = answer(other) as typeof fetch
       await expect(prepareGuardianSetup('k', SAFE, file.keystore, 'blue-river-candle-42-agent')).rejects.toThrow('could not confirm')
       await expect(prepareGuardianSetup('k', SAFE, file.keystore, 'wrong-password-12345')).rejects.toThrow()

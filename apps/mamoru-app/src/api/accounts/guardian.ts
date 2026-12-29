@@ -18,7 +18,7 @@ import { CREDENTIAL_ID, knownSecondPasskeys } from './passkeys.ts'
 import { passkeyOwner, proofKey } from '@mamoru/account/passkey-owner'
 import { answerWithCredentials, approvalsOf, approverNamed, approvingPasskeys, credentialElsewhere, credentialsOnRemote, hintedOwner, prepareFor, secondPasskeyLive, takenElsewhere, type AccountPasskey, type Approvals, type ApproverKey } from './approver.ts'
 import { settleRemoval } from './owner-removal.ts'
-import { ownerRpcUrls, readOwnersTwice, type OwnersRead } from './safe-owners.ts'
+import { ownerRpcUrls, readGuardiansTwice, readOwnersTwice, type OwnersRead } from './safe-owners.ts'
 import { heldOf, sessionsUnder, type Held } from './session-owners.ts'
 import { BACKUP_CHALLENGE_TTL_MS, BACKUP_OPEN_CHALLENGES } from './backup-owner.ts'
 import { accountFlagsFor } from '../ops-flags.ts'
@@ -72,9 +72,9 @@ async function fileOffered(db: Parameters<typeof accountFlagsFor>[0], row: { acc
 
 /**
  * What the operator's prepare must be, rebuilt here. Null when it is exactly that; otherwise why not. `guardians`: the ones
- * the Safe has: of a removal, in the module's order; of a setup, the ones it may carry to another module.
+ * the Safe has: of a removal, in the module's order; of a setup, as two providers say (absent: the change does not depend on them).
  */
-export function preparedGuardianMismatch(row: Pick<AccountRow, 'address' | 'chain_id'>, action: 'setup' | 'cancel' | 'remove', guardian: Address | null, body: unknown, guardians: readonly Address[] = []): string | null {
+export function preparedGuardianMismatch(row: Pick<AccountRow, 'address' | 'chain_id'>, action: 'setup' | 'cancel' | 'remove', guardian: Address | null, body: unknown, guardians?: readonly Address[]): string | null {
   if (typeof body !== 'object' || body === null) return 'no body'
   const b = body as Prepared
   if (typeof b.safe !== 'string' || !isAddress(b.safe, { strict: false }) || !isAddressEqual(b.safe, row.address)) return 'another Safe'
@@ -87,12 +87,12 @@ export function preparedGuardianMismatch(row: Pick<AccountRow, 'address' | 'chai
   if (!module) return 'not a recovery module'
   if (action === 'setup') {
     if (!guardian || typeof b.guardian !== 'string' || !isAddress(b.guardian, { strict: false }) || !isAddressEqual(b.guardian, guardian)) return 'another guardian'
-    const why = guardianSetupMismatch(tx, row.address, b, { want: [guardian], has: guardians }, baseRegistry)
+    const why = guardianSetupMismatch(tx, row.address, b, { want: [guardian], ...(guardians ? { has: guardians } : {}) }, baseRegistry)
     if (why) return why
   } else if (action === 'remove') {
     // otto/mamoru#594: exactly the revoke of this guardian, after the one before it in the list the status read.
     if (!guardian || typeof b.guardian !== 'string' || !isAddress(b.guardian, { strict: false }) || !isAddressEqual(b.guardian, guardian)) return 'another guardian'
-    const prev = prevGuardianOf(guardians, guardian)
+    const prev = guardians && prevGuardianOf(guardians, guardian)
     if (!prev) return 'not a guardian'
     if (tx.operation !== 0 || !isRevokeGuardianOnly(tx, prev, guardian, BigInt(guardians.length - 1), module)) return 'not the removal alone'
   } else if (!isCancelRecoveryOnly(tx, module)) return 'not the cancel alone'
@@ -298,8 +298,18 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     return approver instanceof Response ? approver : operatorCall(c, row, 'POST', what, body, op === 'cancel', approver)
   }
 
+  /**
+   * otto/mamoru#615: whether a setup says that the account has guardians already: it moves them from another recovery module, or
+   * leaves out one that was asked for. Then they are read here, since the operator that says so is the one being checked.
+   */
+  const restsOnGuardians = (parsed: unknown, want: readonly Address[]): boolean => {
+    const p = parsed as PreparedGuardians | null
+    const adds = Array.isArray(p?.guardians) ? p.guardians : [p?.guardian]
+    return p?.from !== undefined || want.some((g) => !adds.some((a) => typeof a === 'string' && a.toLowerCase() === g.toLowerCase()))
+  }
+
   /** A 200 prepare passes only when it is exactly what was asked for. */
-  const checked = async (c: Context<AppEnv>, row: AccountRow, action: 'setup' | 'cancel' | 'remove', guardian: Address | null, p: PreparedAs, guardians: readonly Address[] = []) => {
+  const checked = async (c: Context<AppEnv>, row: AccountRow, action: 'setup' | 'cancel' | 'remove', guardian: Address | null, p: PreparedAs, guardians?: readonly Address[]) => {
     const { r } = p
     if (r instanceof Response) return r
     if (r.status !== 200) return pass(r)
@@ -309,7 +319,13 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     } catch {
       parsed = null
     }
-    const why = preparedGuardianMismatch(row, action, guardian, parsed, guardians)
+    let has = guardians
+    if (action === 'setup' && restsOnGuardians(parsed, [guardian!])) {
+      const read = await readGuardiansTwice(c.var.chainFetch, ownerRpcUrls(c.env, row.chain_id), row.chain_id, row.address)
+      if (read.kind === 'unread') return apiError(c, 503, 'Mamoru could not read your account just now. Nothing was prepared. Try again in a minute.', 'CHAIN_UNREADABLE')
+      has = read.guardians
+    }
+    const why = preparedGuardianMismatch(row, action, guardian, parsed, has)
     if (why) {
       console.error(`guardian ${action} prepare refused for ${row.account_key}: ${why}`)
       return apiError(c, 502, 'Mamoru could not confirm what you are about to approve. Nothing was signed.', 'BUILD_MISMATCH')
