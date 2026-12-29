@@ -23,7 +23,7 @@ import { heldOf, sessionsUnder, type Held } from './session-owners.ts'
 import { BACKUP_CHALLENGE_TTL_MS, BACKUP_OPEN_CHALLENGES } from './backup-owner.ts'
 import { accountFlagsFor } from '../ops-flags.ts'
 import { removalVerdict, type PasskeysOnSafe, type SecurityStatus } from '@mamoru/account/security'
-import { claimCancelFromStatus, pendingRecoveriesOfUser } from '../recovery-watch.ts'
+import { claimCancelled, pendingRecoveriesOfUser } from '../recovery-watch.ts'
 import { accountContext, base64url, MAX_BODY_BYTES, OPERATOR_TIMEOUT_MS, operatorSignature, type OperatorFetch } from './operator.ts'
 
 // otto/mamoru#512: the recovery file as guardian of the SocialRecoveryModule on an existing account's Safe, relayed.
@@ -72,10 +72,10 @@ async function fileOffered(db: Parameters<typeof accountFlagsFor>[0], row: { acc
 
 /**
  * What the account has, for the check of a prepare. `holds`, of a setup: what every recovery module holds for the Safe, as two
- * providers say. `module`, of a cancel: the one of the request the owner was shown; of a removal, the one the Safe has on, and
- * `guardians`, the ones on it, in its order.
+ * providers say. `module`, of a cancel: the one of the request the owner was shown, or 'any' when their page knew it by its end
+ * alone, which it then compares itself; of a removal, the one the Safe has on, and `guardians`, the ones on it, in its order.
  */
-export type SeenOnAccount = { holds?: readonly ModuleHolds[]; module?: Address; guardians?: readonly Address[] }
+export type SeenOnAccount = { holds?: readonly ModuleHolds[]; module?: Address | 'any'; guardians?: readonly Address[] }
 
 /** What the operator's prepare must be, rebuilt here. Null when it is exactly that; otherwise why not. */
 export function preparedGuardianMismatch(row: Pick<AccountRow, 'address' | 'chain_id'>, action: 'setup' | 'cancel' | 'remove', guardian: Address | null, body: unknown, seen: SeenOnAccount): string | null {
@@ -89,7 +89,8 @@ export function preparedGuardianMismatch(row: Pick<AccountRow, 'address' | 'chai
   const tx = { to: getAddress(t.to), value: 0n, data: t.data as Hex, operation: t.operation as 0 | 1, nonce: BigInt(t.nonce) }
   const module = preparedModule(b.module, baseRegistry)
   if (!module) return 'not a recovery module'
-  if (action !== 'setup' && !(seen.module && isAddressEqual(module, seen.module))) return 'another recovery module'
+  const want = seen.module !== 'any' ? seen.module : action === 'cancel' ? module : undefined
+  if (action !== 'setup' && !(want && isAddressEqual(module, want))) return 'another recovery module'
   if (action === 'setup') {
     if (!guardian || typeof b.guardian !== 'string' || !isAddress(b.guardian, { strict: false }) || !isAddressEqual(b.guardian, guardian)) return 'another guardian'
     const why = guardianSetupMismatch(tx, row.address, b, { want: [guardian], holds: seen.holds ?? [] }, baseRegistry)
@@ -589,10 +590,10 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     const body = await readJson(c)
     if (body instanceof Response) return body
     // otto/mamoru#615: the recovery module of the request the owner was shown, so that with two the one they cancel is that one.
-    // Absent: a page from before, which knew one module.
-    const module = preparedModule(body.module, baseRegistry)
-    if (!module) return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
-    return checked(c, row, 'cancel', null, await operatorPrepare(c, row, 'guardian/cancel/prepare', JSON.stringify({ module }), 'cancel'), { module })
+    // Absent: the page knows it by its end alone. The operator takes the one that waits, and the page compares its end.
+    const module = body.module === undefined ? undefined : preparedModule(body.module, baseRegistry)
+    if (module === null) return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
+    return checked(c, row, 'cancel', null, await operatorPrepare(c, row, 'guardian/cancel/prepare', JSON.stringify(module ? { module } : {}), 'cancel'), { module: module ?? 'any' })
   })
 
   routes.post('/:accountKey/guardian/cancel', async (c) => {
@@ -602,11 +603,11 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     if (body instanceof Response) return body
     const r = await operatorSend(c, row, 'guardian/cancel', JSON.stringify(body), body.credentialId, 'cancel')
     if (r instanceof Response) return r
-    // otto/mamoru#512: the Safe as the operator read it after the cancel hides the pending requests it no longer shows from
-    // Home at once. Advisory: only the watch's next read of the chain ends them, or shows them again if still pending.
+    // otto/mamoru#512: the request that this cancel stopped goes from Home at once. Advisory: only the watch's next read of the
+    // chain ends it, or shows it again if still pending.
     if (r.status === 200) {
       try {
-        await claimCancelFromStatus(c.env.DB, (JSON.parse(r.text) as { status?: unknown }).status, { chainId: row.chain_id, safe: row.address }, c.var.now())
+        await claimCancelled(c.env.DB, JSON.parse(r.text), { chainId: row.chain_id, safe: row.address }, c.var.now())
       } catch (e) {
         console.error('recovery requests not updated after the cancel', e instanceof Error ? e.message : String(e))
       }

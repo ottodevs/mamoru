@@ -910,11 +910,11 @@ export const fixtureClient: ApiClient = {
   signerRemove: noSend,
   guardianRemovePrepare: noSend,
   guardianRemove: noSend,
-  guardianCancelPrepare: async (_k, { module }) => {
+  guardianCancelPrepare: async (_k, { module = RECOVERY_MODULE_ON_BASE }) => {
     if (!recoveryFixture) return noSend()
     const [{ cancelRecoveryTx }, { safeTxHashOf }] = await Promise.all([import('@mamoru/account/guardian'), import('@mamoru/account/backup-owner')])
     const c = cancelRecoveryTx(7n, module as Hex0x)
-    return delay({ prepareId: 'fixture', action: 'cancel' as const, module: module as Hex0x, waitSeconds: 7 * 86_400, safe: RECOVERY_SAFE, chainId: 8453, safeTxHash: safeTxHashOf(RECOVERY_SAFE, 8453, c), tx: { to: c.to, value: '0' as const, data: c.data, operation: c.operation, nonce: '7' }, expiresAt: new Date(Date.now() + 3_600_000).toISOString() })
+    return delay({ prepareId: 'fixture', action: 'cancel' as const, module: module as Hex0x, executeAfter: recoveryOnChain()?.executeAfter, safe: RECOVERY_SAFE, chainId: 8453, safeTxHash: safeTxHashOf(RECOVERY_SAFE, 8453, c), tx: { to: c.to, value: '0' as const, data: c.data, operation: c.operation, nonce: '7' }, expiresAt: new Date(Date.now() + 3_600_000).toISOString() })
   },
   guardianCancel: async () => {
     if (!recoveryFixture) return noSend()

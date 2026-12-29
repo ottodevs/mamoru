@@ -292,40 +292,54 @@ export async function approveAdd(api: Pick<ApiClient, 'backupOwner'>, accountKey
 }
 
 /**
- * The request a cancel is for: by the recovery module it waits on (`request.module` of the status), or by the time it ends at
+ * The request a cancel is for, as the owner was shown it: by the recovery module it waits on (`request.module` of the status;
+ * undefined: an operator from before otto/mamoru#615, which knew one), or by the time it ends at
  * (`RecoveryRequestView.executeAfter`, which names no module).
  */
 export type ShownRequest = { module: string | undefined } | { executeAfter: string }
 
-const NOT_WAITING = 'That recovery is not waiting any more. Look at your account again.'
+/** A cancel that was checked, and the module of the request the owner was shown, kept from their tap. */
+export type ReadyCancel = { module: Address; prepared: GuardianToSign }
 
-/** The recovery module of the request that ends at `executeAfter` (absent: of the one the status shows), from the account's status now. */
-async function moduleOf(api: Pick<ApiClient, 'guardianStatus'>, accountKey: string, executeAfter?: string): Promise<string | undefined> {
-  const status = await api.guardianStatus(accountKey)
-  if (status.state === 'not-read') throw new Error('Mamoru could not read your account just now. Nothing was signed. Try again in a minute.')
-  const waiting = status.state === 'deployed' ? (status.requests ?? (status.request ? [status.request] : [])) : []
-  const it = executeAfter === undefined ? waiting[0] : waiting.find((q) => Number(q.executeAfter) === Math.floor(Date.parse(executeAfter) / 1000))
-  if (!it) throw new Error(NOT_WAITING)
-  return it.module
+const NOT_WAITING = 'That recovery is not waiting any more. Look at your account again.'
+const SAME_END = 'Two recoveries of your account end at the same time. Open Security and cancel each one there.'
+
+/** The recovery module of the request that ends at `due`, from the account's status now; null when the status cannot tell. */
+async function moduleEndingAt(api: Pick<ApiClient, 'guardianStatus'>, accountKey: string, due: number): Promise<Address | null> {
+  const status = await api.guardianStatus(accountKey).catch(() => null)
+  const waiting = !status || status.state === 'not-deployed' ? [] : (status.requests ?? (status.request ? [status.request] : []))
+  const [it, other] = waiting.filter((q) => Number(q.executeAfter) === due)
+  if (other) throw new Error(SAME_END)
+  if (it) {
+    const module = preparedModule(it.module, baseRegistry)
+    if (!module) throw new Error(NOT_CONFIRMED)
+    return module
+  }
+  if (!status || status.state === 'not-read' || (status.state === 'deployed' && status.modulesNotRead)) return null
+  throw new Error(NOT_WAITING)
 }
 
 /**
  * The cancel of the recovery the owner was shown, prepared and checked; the passkey approves it with `approveCancel`. With two
- * that wait, each on its own recovery module, it is the cancel of that one and of no other. Without `shown`, of the one the
- * account's status shows now.
+ * that wait, each on its own recovery module, it is the cancel of that one and of no other. Known by its end alone, the account's
+ * status names its module; when that cannot be read the operator is asked without a name, and what it answers must end then.
  */
-export async function prepareCancel(api: Pick<ApiClient, 'guardianCancelPrepare' | 'guardianStatus'>, accountKey: string, safe: Address, shown?: ShownRequest): Promise<GuardianToSign> {
-  // No module: an operator from before otto/mamoru#615, which knew one.
-  const module = preparedModule(shown && 'module' in shown ? shown.module : await moduleOf(api, accountKey, (shown as { executeAfter: string } | undefined)?.executeAfter), baseRegistry)
+export async function prepareCancel(api: Pick<ApiClient, 'guardianCancelPrepare' | 'guardianStatus'>, accountKey: string, safe: Address, shown: ShownRequest): Promise<ReadyCancel> {
+  const due = 'module' in shown ? null : Math.floor(Date.parse(shown.executeAfter) / 1000)
+  const named = 'module' in shown ? preparedModule(shown.module, baseRegistry) : await moduleEndingAt(api, accountKey, due!)
+  if (!named && due === null) throw new Error(NOT_CONFIRMED)
+  const prepared = await api.guardianCancelPrepare(accountKey, named ? { module: named } : {})
+  // An operator that does not say when it ends knew one module, and only the status can have named that one.
+  if (due !== null && !(prepared.executeAfter === undefined ? named : Number(prepared.executeAfter) === due)) throw new Error(NOT_CONFIRMED)
+  const module = named ?? preparedModule(prepared.module, baseRegistry)
   if (!module) throw new Error(NOT_CONFIRMED)
-  const p = await api.guardianCancelPrepare(accountKey, { module })
-  checkCancelPrepared(p, safe, module)
-  return p
+  checkCancelPrepared(prepared, safe, module)
+  return { module, prepared }
 }
 
-export async function approveCancel(api: Pick<ApiClient, 'guardianCancel'>, accountKey: string, safe: Address, p: GuardianToSign, credentialId: string | undefined, now = Date.now()) {
-  // The one `prepareCancel` checked against what the owner was shown.
-  checkCancelPrepared(p, safe, preparedModule(p.module, baseRegistry) ?? RECOVERY_MODULE)
-  const sig = await signWithAccountPasskey(p, credentialId, now)
+/** The last tap. Checked again against the module of the request the owner was shown, never against what the prepare says of itself. */
+export async function approveCancel(api: Pick<ApiClient, 'guardianCancel'>, accountKey: string, safe: Address, { module, prepared }: ReadyCancel, credentialId: string | undefined, now = Date.now()) {
+  checkCancelPrepared(prepared, safe, module)
+  const sig = await signWithAccountPasskey(prepared, credentialId, now)
   return api.guardianCancel(accountKey, sig)
 }

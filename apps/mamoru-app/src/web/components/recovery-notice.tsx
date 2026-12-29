@@ -8,7 +8,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef, useState } from 'react'
 import { useApi } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
-import type { GuardianToSign } from '../lib/guardian.ts'
+import type { ReadyCancel } from '../lib/account-security.ts'
 import { errorText } from '../lib/owner-flow.ts'
 import { listOf } from '../lib/recovery-flow.ts'
 import { storedCredential } from '../lib/passkey-sign.ts'
@@ -54,7 +54,7 @@ export function useRecoveryRequests(accountKey: string | undefined) {
   return useQuery({ queryKey: queryKeys.recoveryRequests(accountKey ?? ''), queryFn: () => api.recoveryRequests(accountKey!), enabled: !!accountKey, staleTime: 60_000, refetchInterval: 5 * 60_000, retry: 1 })
 }
 
-type Flow = { kind: 'idle' } | { kind: 'busy'; what: string } | { kind: 'ready'; prepared: GuardianToSign } | { kind: 'error'; text: string }
+type Flow = { kind: 'idle' } | { kind: 'busy'; what: string } | { kind: 'ready'; prepared: ReadyCancel } | { kind: 'error'; text: string }
 /** One request: another one on the same Safe has another date. */
 const recoveryIdOf = (r: RecoveryRequestView) => `${r.chainId}:${r.safe.toLowerCase()}:${r.executeAfter}`
 
@@ -119,7 +119,7 @@ export function RecoveryNotice({ requests, off, accountKey, cancelOn, onCancelle
     }
   }
   const prepare = (request: RecoveryRequestView) => mod && cancelOn && void run(request, recoveryNoticeCopy.preparing, async () => ({ kind: 'ready', prepared: await mod.prepareCancel(api, accountKey, cancelOn, { executeAfter: request.executeAfter }) }))
-  const approve = (request: RecoveryRequestView, prepared: GuardianToSign) =>
+  const approve = (request: RecoveryRequestView, prepared: ReadyCancel) =>
     mod &&
     cancelOn &&
     void run(request, recoveryNoticeCopy.waitingPasskey, async () => {

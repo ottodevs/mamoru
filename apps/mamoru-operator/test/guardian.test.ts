@@ -385,6 +385,16 @@ describe('guardian gate and what it blocks after (#512)', () => {
     expect(op.siblingInScope(ctx)).toBe(false)
   })
 
+  test('otto/mamoru#615: a removal that ran and could not be read after it takes the record with it; one that leaves a guardian does not', async () => {
+    for (const [remaining, stays] of [['0', false], ['1', true], [undefined, true]] as const) {
+      const { op, acc } = operator()
+      acc.guardian = { address: fileKey.address, at: '' }
+      ;(op as unknown as { guardianRelay: () => unknown }).guardianRelay = () => ({ submit: async () => ({ state: 'done', action: 'remove', status: { state: 'not-read' }, ...(remaining ? { remaining } : {}) }) })
+      await op.submitGuardianRemove(ctx, {} as never)
+      expect(!!acc.guardian).toBe(stays)
+    }
+  })
+
   test('the cancel has no gate: an account with a remote still cancels', async () => {
     const { op, acc, w } = operator()
     acc.remote = { chainId: 143, address: getAddress(`0x${'4e'.repeat(20)}`) as Hex, spec: { chainId: 143, policyId: 'x', sessionKey: zeroAddress, validAfter: 0, validUntil: 1, capUsdc: '0' }, permissionIds: [] }

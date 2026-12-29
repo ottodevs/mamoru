@@ -26,6 +26,8 @@ export type GuardianToSign = {
   from?: GuardianChange['from']
   module?: Address
   waitSeconds?: number
+  /** otto/mamoru#615, cancel only: the unix second at which the recovery it stops could end. Absent: an operator from before. */
+  executeAfter?: string
   /** otto/mamoru#594, remove only. */
   prev?: Address
   remaining?: string

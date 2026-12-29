@@ -130,8 +130,8 @@ describe('the deployments and their waits (#615)', () => {
 
 describe('what an account has on is what is read', () => {
   type Waits = { executeAfter: bigint; newOwners?: Address[] } | 'fails'
-  /** `listed`: what the first page of the list of modules says, when that is not all of them. */
-  const client = (modules: Address[], waits: Partial<Record<Address, Waits>> = {}, listed: Address[] = modules) => {
+  /** `listed`: what the first page of the list of modules says, when that is not all of them. `silent`: whether this one is on is not answered. */
+  const client = (modules: Address[], waits: Partial<Record<Address, Waits>> = {}, listed: Address[] = modules, silent?: Address) => {
     const asked: [Address, string][] = []
     return {
       asked,
@@ -143,7 +143,9 @@ describe('what an account has on is what is read', () => {
           case 'getThreshold': return 1n
           case 'getModulesPaginated': return [listed, listed === modules ? SENTINEL : listed.at(-1)]
           case 'getStorageAt': return pad('0x', { size: 32 })
-          case 'isModuleEnabled': return modules.some((m) => isAddressEqual(m, a.args![0] as Address))
+          case 'isModuleEnabled':
+            if (a.args![0] === silent) throw new Error('no answer')
+            return modules.some((m) => isAddressEqual(m, a.args![0] as Address))
           case 'getGuardians': return isAddressEqual(a.address, LONG) ? [FILE] : []
           case 'threshold': return isAddressEqual(a.address, LONG) ? 1n : 0n
           case 'nonce': return 3n
@@ -162,7 +164,7 @@ describe('what an account has on is what is read', () => {
     expect(await readGuardian(long as never, SAFE)).toMatchObject({ module: LONG, recoveryModulesOn: [LONG], moduleEnabled: true, guardians: [FILE] })
     // The other one is only asked whether a recovery waits on it.
     expect(long.asked.filter((a) => a[0] !== LONG)).toEqual([[RECOVERY_MODULE, 'getRecoveryRequest']])
-    expect(await readGuardian(long as never, SAFE, baseRegistry, RECOVERY_MODULE)).toMatchObject({ module: RECOVERY_MODULE, recoveryModulesOn: [LONG], moduleEnabled: false, guardians: [] })
+    expect(await readGuardian(long as never, SAFE, baseRegistry, RECOVERY_MODULE)).toMatchObject({ module: RECOVERY_MODULE, recoveryModulesOn: [], moduleEnabled: false, guardians: [] })
     expect(await readGuardian(client([SAFE7579]) as never, SAFE)).toMatchObject({ module: RECOVERY_MODULE, recoveryModulesOn: [], moduleEnabled: false })
     expect(await readGuardian(client([RECOVERY_MODULE, LONG]) as never, SAFE)).toMatchObject({ recoveryModulesOn: [RECOVERY_MODULE, LONG] })
   })
@@ -186,10 +188,49 @@ describe('what an account has on is what is read', () => {
   })
 
   test('a module that does not answer: never "no recovery", and never a reason to hide one that was seen', async () => {
-    expect((await readGuardian(client([LONG], { [RECOVERY_MODULE]: 'fails' }) as never, SAFE)).kind).toBe('unread')
-    expect((await readGuardian(client([LONG], { [LONG]: 'fails', [RECOVERY_MODULE]: { executeAfter: 5n } }) as never, SAFE)).kind).toBe('unread')
-    expect(await readGuardian(client([LONG], { [RECOVERY_MODULE]: 'fails', [LONG]: { executeAfter: 9n } }) as never, SAFE)).toMatchObject({ requests: [{ module: LONG, executeAfter: 9n }] })
+    const none = await readGuardian(client([LONG], { [RECOVERY_MODULE]: 'fails' }) as never, SAFE)
+    expect(none).toEqual({ kind: 'unread', error: expect.stringContaining('was not read on every recovery module'), modulesNotRead: [RECOVERY_MODULE] })
+    // The one the account has on does not answer, in its request or in whether it is on: not read, with the request that was seen.
+    const seen = { module: RECOVERY_MODULE, executeAfter: 5n }
+    for (const own of [client([LONG], { [LONG]: 'fails', [RECOVERY_MODULE]: { executeAfter: 5n } }), client([LONG], { [RECOVERY_MODULE]: { executeAfter: 5n } }, undefined, LONG)])
+      expect(await readGuardian(own as never, SAFE)).toMatchObject({ kind: 'unread', error: 'no answer', requests: [seen], modulesNotRead: [LONG] })
+    // Read, and another one was not: the request stands, and the answer names the module it says nothing of.
+    const beside = await readGuardian(client([LONG], { [RECOVERY_MODULE]: 'fails', [LONG]: { executeAfter: 9n } }) as never, SAFE)
+    expect(beside).toMatchObject({ kind: 'safe', requests: [{ module: LONG, executeAfter: 9n }], modulesNotRead: [RECOVERY_MODULE] })
     expect(await readGuardian(client([LONG], { [RECOVERY_MODULE]: 'fails' }) as never, SAFE, baseRegistry, LONG)).toMatchObject({ kind: 'safe', module: LONG })
+    // Every one answered: the answer names none.
+    expect(await readGuardian(client([LONG], { [LONG]: { executeAfter: 9n } }) as never, SAFE)).not.toHaveProperty('modulesNotRead')
+  })
+
+  test('what the module holds does not answer: not read, and the requests seen on it and on another stay, in their order', async () => {
+    for (const fn of ['getGuardians', 'threshold', 'nonce']) {
+      const c = client([LONG], { [LONG]: { executeAfter: 9n }, [RECOVERY_MODULE]: { executeAfter: 5n } })
+      const read = c.readContract
+      c.readContract = async (a) => (a.functionName === fn && a.address === LONG ? Promise.reject(new Error('no answer')) : read(a))
+      const r = await readGuardian(c as never, SAFE)
+      expect(r).toMatchObject({ kind: 'unread', modulesNotRead: [LONG] })
+      expect(r.kind === 'unread' && r.requests?.map((q) => q.module)).toEqual([LONG, RECOVERY_MODULE])
+    }
+  })
+
+  test('a status that was not read says the requests that were seen, and which modules it says nothing of', () => {
+    const q = (module: Address, executeAfter: bigint) => ({ module, executeAfter, approvals: 1n, newThreshold: 1n, newOwners: [OTHER] })
+    const at = { state: 'not-read', chainId: 8453, safe: SAFE.toLowerCase() }
+    expect(guardianStatusJson(8453, SAFE, { kind: 'unread', error: 'x' })).toEqual(at as never)
+    const one = guardianStatusJson(8453, SAFE, { kind: 'unread', error: 'x', requests: [q(RECOVERY_MODULE, 5n)], modulesNotRead: [LONG] })
+    expect(one).toEqual({ ...at, request: expect.objectContaining({ module: RECOVERY_MODULE.toLowerCase(), executeAfter: '5' }), modulesNotRead: [LONG.toLowerCase()] } as never)
+    expect((guardianStatusJson(8453, SAFE, { kind: 'unread', error: 'x', requests: [q(LONG, 9n), q(RECOVERY_MODULE, 5n)] }) as { requests?: unknown[] }).requests).toHaveLength(2)
+    expect(guardianStatusJson(8453, SAFE, on(LONG, [FILE], { requests: [q(LONG, 9n)], modulesNotRead: [RECOVERY_MODULE] }))).toMatchObject({ state: 'deployed', request: { executeAfter: '9' }, modulesNotRead: [RECOVERY_MODULE.toLowerCase()] })
+    expect(guardianStatusJson(8453, SAFE, on(LONG, [FILE]))).not.toHaveProperty('modulesNotRead')
+  })
+
+  test('a read of one module rests on the Safe and on that one: another that does not answer, in any of its calls, changes nothing', async () => {
+    for (const [mine, other] of [[LONG, RECOVERY_MODULE], [RECOVERY_MODULE, LONG]] as const) {
+      const node = client([LONG, RECOVERY_MODULE], { [mine]: { executeAfter: 9n }, [other]: 'fails' }, undefined, other)
+      expect(await readGuardian(node as never, SAFE, baseRegistry, mine)).toMatchObject({ module: mine, recoveryModulesOn: [mine], moduleEnabled: true, requests: [{ module: mine, executeAfter: 9n }] })
+      expect(node.asked.filter((a) => a[0] === other)).toEqual([])
+      expect((await readGuardian(client([mine], {}, undefined, mine) as never, SAFE, baseRegistry, mine)).kind).toBe('unread')
+    }
   })
 
   test('the status says the module and its wait in seconds, the module of the request, and all of them when several wait', () => {

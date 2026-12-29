@@ -320,7 +320,7 @@ describe('a prepared add, checked in the browser before the passkey signs', () =
     const shown = { module: RECOVERY_MODULE }
     const guardianStatus = async () => status(0)
     const ok: GuardianToSign = { prepareId: 'c', action: 'cancel', safe: SAFE, chainId: 8453, safeTxHash: safeTxHashOf(SAFE, 8453, c), tx: { to: c.to, value: '0', data: c.data, operation: c.operation, nonce: '7' }, expiresAt: new Date(Date.now() + 60_000).toISOString() }
-    expect(await prepareCancel({ guardianStatus, guardianCancelPrepare: async () => ok }, FIXTURE_ACCOUNT_KEY, SAFE, shown)).toEqual(ok)
+    expect(await prepareCancel({ guardianStatus, guardianCancelPrepare: async () => ok }, FIXTURE_ACCOUNT_KEY, SAFE, shown)).toEqual({ module: RECOVERY_MODULE, prepared: ok })
     const add: GuardianToSign = { ...ok, tx: { to: tx.to, value: '0', data: tx.data, operation: 0, nonce: '7' }, safeTxHash: safeTxHashOf(SAFE, 8453, tx) }
     await expect(prepareCancel({ guardianStatus, guardianCancelPrepare: async () => add }, FIXTURE_ACCOUNT_KEY, SAFE, shown)).rejects.toThrow(NOT_CONFIRMED)
     // A valid guardian setup (enable the module, add a guardian), honestly hashed, sent as the answer to a cancel prepare:
@@ -335,8 +335,8 @@ describe('a prepared add, checked in the browser before the passkey signs', () =
       expect(() => checkCancelPrepared(p, SAFE, RECOVERY_MODULE)).toThrow(NOT_CONFIRMED)
     }
     // approveCancel checks again and refuses without the account's credential before any prompt.
-    await expect(approveCancel({ guardianCancel: async () => ({ state: 'done', status: status(0) }) }, FIXTURE_ACCOUNT_KEY, SAFE, setup, 'cred')).rejects.toThrow(NOT_CONFIRMED)
-    await expect(approveCancel({ guardianCancel: async () => ({ state: 'done', status: status(0) }) }, FIXTURE_ACCOUNT_KEY, SAFE, ok, undefined)).rejects.toThrow(NO_CREDENTIAL)
+    await expect(approveCancel({ guardianCancel: async () => ({ state: 'done', status: status(0) }) }, FIXTURE_ACCOUNT_KEY, SAFE, { module: RECOVERY_MODULE, prepared: setup }, 'cred')).rejects.toThrow(NOT_CONFIRMED)
+    await expect(approveCancel({ guardianCancel: async () => ({ state: 'done', status: status(0) }) }, FIXTURE_ACCOUNT_KEY, SAFE, { module: RECOVERY_MODULE, prepared: ok }, undefined)).rejects.toThrow(NO_CREDENTIAL)
   })
   test('#508: the add on Monad and on Ethereum is checked for that chain and Safe before the passkey is asked; in-sync networks are skipped', async () => {
     const MONAD_SAFE = getAddress(`0x5a7e${'66'.repeat(18)}`)

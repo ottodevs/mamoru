@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { decodeFunctionData, encodeFunctionResult, getAddress, isAddressEqual, pad, toFunctionSelector, type Hex, type PublicClient } from 'viem'
 import type { AccountContext, Address } from '@mamoru/domain'
-import { baseRegistry, safeAbi } from '@mamoru/registry'
+import { address, baseRegistry, ethereumRegistry, monadRegistry, safeAbi, type Registry } from '@mamoru/registry'
 import { POLICIES } from '@mamoru/policy'
 import { RECOVERY_MODULE, recoveryModule, socialRecoveryModuleAbi, type GuardianRead } from '@mamoru/account/guardian'
 import { multicall3Abi } from '@mamoru/rpc'
@@ -153,14 +153,15 @@ const SENTINEL = '0x0000000000000000000000000000000000000001' as Address
  * `on`: the module `request` is on; the others hold none. `also`: another request, on the 14-day module. `failing`: the modules
  * whose requests do not answer. `list`: the modules the Safe has on, or `fails`. `codes`: the code of each recovery module.
  */
-function world(o: { request?: Waits; on?: Address; also?: Waits; failing?: Address[]; list?: Address[] | 'fails'; more?: boolean; codes?: (a: Address) => Hex | undefined; chainOwners?: Address[]; moduleNonce?: bigint; down?: boolean } = {}) {
+function world(o: { request?: Waits; on?: Address; also?: Waits; failing?: Address[]; list?: Address[] | 'fails'; more?: boolean; codes?: (a: Address) => Hex | undefined; chainOwners?: Address[]; moduleNonce?: bigint; down?: boolean; chain?: { chainId: number; registry: Registry } } = {}) {
   const calls: string[] = []
   const asked = new Set<Address>()
   const client = {
     getCode: async ({ address: a }: { address: Address }) => (o.codes ?? recoveryModuleCode)(a) ?? '0x6080',
-    readContract: async ({ address: to, functionName }: { address: Address; functionName: string }) => {
+    readContract: async ({ address: to, functionName, args }: { address: Address; functionName: string; args?: readonly unknown[] }) => {
       calls.push(functionName)
       if (functionName === 'getRecoveryRequest') asked.add(to)
+      if (functionName === 'isModuleEnabled' && o.failing?.includes(args![0] as Address)) throw new Error('HTTP 503')
       if (o.down || (functionName === 'getRecoveryRequest' && o.failing?.includes(to))) throw new Error('HTTP 503')
       switch (functionName) {
         case 'getOwners':
@@ -191,9 +192,9 @@ function world(o: { request?: Waits; on?: Address; also?: Waits; failing?: Addre
   const state = { accounts: {} as Record<string, AccountState> }
   let saves = 0
   const store = { state, save: () => void saves++ } as unknown as StateStore
-  const cfg = { chainId: 8453, registry: baseRegistry, blockTimeMs: 2_000, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, opsFlags: () => ({}), opsScopedFlags: () => ({}) } as unknown as OperatorConfig
+  const cfg = { chainId: 8453, registry: baseRegistry, ...o.chain, blockTimeMs: 2_000, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, opsFlags: () => ({}), opsScopedFlags: () => ({}) } as unknown as OperatorConfig
   const op = new Operator(cfg, client, relayer, store)
-  const ctx = { accountKey: 'acct-0001-recovery', chainId: 8453, address: SAFE, owners: [OLD], saltNonce: '1', passkey: { credentialId: 'c', x: '0x01', y: '0x02' } } as unknown as AccountContext
+  const ctx = { accountKey: 'acct-0001-recovery', chainId: cfg.chainId, address: SAFE, owners: [OLD], saltNonce: '1', passkey: { credentialId: 'c', x: '0x01', y: '0x02' } } as unknown as AccountContext
   const acc: AccountState = { accountKey: ctx.accountKey, ctx, trusted: true, active: false, grants: [], revoked: [], managedTokenIds: [], depositsAfter: '0', historyFromBlock: '0', epoch: 0, ops: [], seq: 0 }
   state.accounts[ctx.accountKey] = acc
   return { op, acc, calls, asked, saves: () => saves, set: (n: typeof o) => Object.assign(o, n) }
@@ -338,8 +339,46 @@ describe('Operator.tickRecoveryWatch (#512)', () => {
     expect(await tick({ list: [OTHER, RECOVERY_MODULE, FOURTEEN] }, 4)).toEqual([expect.stringContaining('2 recovery modules')])
     expect(await tick({ list: [RECOVERY_MODULE] }, 5)).toEqual([expect.stringContaining('the ones Mamoru knows again')])
     expect(w.acc.moduleProblem).toBeUndefined()
+    expect(await tick({ more: true }, 6)).toEqual([expect.stringContaining('more modules than one page lists')])
+    expect(await tick({ more: false }, 7)).toEqual([expect.stringContaining('the ones Mamoru knows again')])
     // Nor does it make a pass incomplete: what waits was read.
-    expect(w.op.recoveriesView().passAt).toBe(new Date(T0 + 5 * 300_000).toISOString())
+    expect(w.op.recoveriesView().passAt).toBe(new Date(T0 + 7 * 300_000).toISOString())
+  })
+
+  test('otto/mamoru#615: what is said of the modules fails: the request that waits is recorded and told all the same, and so is the pass', async () => {
+    const w = world({ request: { executeAfter: DUE, newOwners: [NEW] }, list: [OTHER, RECOVERY_MODULE] })
+    ;(w.op as unknown as { noteModules: () => void }).noteModules = () => {
+      throw new Error('no room to save')
+    }
+    const lines = await logged(() => w.op.tickRecoveryWatch(() => T0))
+    expect(w.op.recoveriesView().requests).toEqual([expect.objectContaining({ module: RECOVERY_MODULE, status: 'pending', checkedAt: new Date(T0).toISOString() })])
+    expect(lines.filter((l) => l.startsWith('[alert]'))).toEqual([expect.stringContaining('recovery request on')])
+    expect(lines.filter((l) => l.includes('no room to save'))).toHaveLength(1)
+    expect(w.op.recoveriesView().passAt).toBe(new Date(T0).toISOString())
+  })
+
+  test('otto/mamoru#615: a save that fails does not cost the alert of a module Mamoru does not know, nor the request beside it', async () => {
+    const w = world({ request: { executeAfter: DUE, newOwners: [NEW] }, list: [OTHER, RECOVERY_MODULE] })
+    ;(w.op as unknown as { store: { save: () => void } }).store.save = () => {
+      throw new Error('disk full')
+    }
+    const told = (await logged(() => w.op.tickRecoveryWatch(() => T0))).filter((l) => l.startsWith('[alert]'))
+    expect(told).toEqual([expect.stringContaining('modules Mamoru does not know')])
+    expect(w.op.recoveriesView().requests).toEqual([expect.objectContaining({ status: 'pending' })])
+  })
+
+  test('otto/mamoru#615: on Ethereum and on Monad: their own recovery modules and Safe7579 are known, another one is told, and a request is recorded with its chain', async () => {
+    for (const [chainId, registry] of [[1, ethereumRegistry], [143, monadRegistry]] as const) {
+      const known = [address('Safe7579', registry), ...registry.recoveryModules.slice(0, 1).map((m) => m.address)]
+      const w = world({ chain: { chainId, registry }, list: known })
+      const alerts = async (i: number) => (await logged(() => w.op.tickRecoveryWatch(() => T0 + i * 300_000))).filter((l) => l.startsWith('[alert]'))
+      expect(await alerts(0)).toEqual([])
+      expect([...w.asked]).toEqual(registry.recoveryModules.map((m) => m.address))
+      expect(w.op.recoveriesView()).toMatchObject({ chainId, passAt: new Date(T0).toISOString(), requests: [] })
+      w.set({ list: [OTHER, ...known], on: registry.recoveryModules.at(-1)!.address, request: { executeAfter: DUE, newOwners: [NEW] } })
+      expect((await alerts(1)).map((l) => /recovery request|modules Mamoru does not know/.exec(l)?.[0])).toEqual(['recovery request', 'modules Mamoru does not know'])
+      expect(w.op.recoveriesView().requests).toEqual([expect.objectContaining({ chainId, module: registry.recoveryModules.at(-1)!.address, status: 'pending' })])
+    }
   })
 
   test('otto/mamoru#615: the wait of every module is read from its code at boot; one that fails is reported once, asked again, and the pass waits for it', async () => {

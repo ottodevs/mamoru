@@ -4,7 +4,7 @@
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { decodeFunctionData, encodeAbiParameters, encodeFunctionResult, getAddress, keccak256, stringToHex, toFunctionSelector, toHex, type Hex, type PublicClient, type TransactionReceipt } from 'viem'
+import { decodeFunctionData, encodeAbiParameters, encodeFunctionResult, getAddress, isAddressEqual, keccak256, stringToHex, toFunctionSelector, toHex, type Hex, type PublicClient, type TransactionReceipt } from 'viem'
 import type { AccountContext, Address, OwnerSignature, OwnerTxToSign } from '@mamoru/domain'
 import { baseRegistry, address, entry, nonfungiblePositionManagerAbi, uniswapV3PoolAbi } from '@mamoru/registry'
 import { POLICIES } from '@mamoru/policy'
@@ -241,10 +241,13 @@ export function world(usdc: bigint, cfgExtra: Partial<OperatorConfig> = {}) {
         if (functionName === 'getThreshold') return 1n
         if (functionName === 'getModulesPaginated') return [m.enabled ? [RECOVERY_MODULE, safe7579] : [safe7579], '0x0000000000000000000000000000000000000001']
         if (functionName === 'getStorageAt') return `0x${'0'.repeat(64)}`
-        if (functionName === 'isModuleEnabled') return m.enabled
+        // Of the registry's recovery modules, the 7-day one: the other is off and holds nothing.
+        const other = !isAddressEqual((functionName === 'isModuleEnabled' ? args![0] : at) as Address, RECOVERY_MODULE)
+        if (functionName === 'isModuleEnabled') return m.enabled && !other
         if (functionName === 'getGuardians') return m.guardians
         if (functionName === 'threshold') return BigInt(m.guardians.length)
-        if (functionName === 'getRecoveryRequest') return { guardiansApprovalCount: m.request ? 1n : 0n, newThreshold: m.request ? 1n : 0n, executeAfter: m.request?.executeAfter ?? 0n, newOwners: m.request?.newOwners ?? [] }
+        const q = other ? null : m.request
+        if (functionName === 'getRecoveryRequest') return { guardiansApprovalCount: q ? 1n : 0n, newThreshold: q ? 1n : 0n, executeAfter: q?.executeAfter ?? 0n, newOwners: q?.newOwners ?? [] }
       }
       throw new Error(`unexpected read ${functionName}`)
     },

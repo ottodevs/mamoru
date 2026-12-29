@@ -189,8 +189,8 @@ export type ApiClient = {
   signerRemove(accountKey: string, sig: OwnerSignature): Promise<BackupDone>
   guardianRemovePrepare(accountKey: string, body: { guardian: string }): Promise<GuardianToSign>
   guardianRemove(accountKey: string, sig: OwnerSignature): Promise<{ state: 'done'; status: GuardianStatusJson }>
-  /** `module`: the recovery module of the request the owner was shown. */
-  guardianCancelPrepare(accountKey: string, body: { module: string }): Promise<GuardianToSign>
+  /** `module`: the recovery module of the request the owner was shown; absent when only its end is known, which the answer then says. */
+  guardianCancelPrepare(accountKey: string, body: { module?: string }): Promise<GuardianToSign>
   guardianCancel(accountKey: string, sig: OwnerSignature): Promise<{ state: 'done'; status: GuardianStatusJson }>
   /** otto/mamoru#497: what the recovery screens do with no session: its own chunk, loaded when they open. */
   recovery(): Promise<RecoveryClient>

@@ -164,9 +164,15 @@ describe('recovery file as guardian, Worker side (#512)', () => {
     // With two that wait, the operator does not choose the other one.
     expect(await ask(cancel(RECOVERY_MODULE, RECOVERY_MODULE), { module: LONG })).toMatchObject({ status: 502, body: { code: 'BUILD_MISMATCH' } })
     expect(await ask(cancel(LONG), { module: RECOVERY_MODULE })).toMatchObject({ status: 502, body: { code: 'BUILD_MISMATCH' } })
-    // A page from before names none: the one it knew.
-    expect(await ask(cancel(undefined, RECOVERY_MODULE), {})).toMatchObject({ status: 200, asked: { module: RECOVERY_MODULE } })
-    expect(await ask(cancel(LONG), {})).toMatchObject({ status: 502 })
+    // A page that knows it by its end alone names none, and neither does the Worker: whichever the operator says, with its end.
+    for (const module of [LONG, RECOVERY_MODULE]) {
+      const r = await ask((safe, g) => ({ ...(cancel(module, module)(safe, g) as object), executeAfter: '1798000000' }) as never, {})
+      expect(r).toMatchObject({ status: 200, body: { module, executeAfter: '1798000000' } })
+      expect(r.asked).toEqual({})
+    }
+    expect(await ask(cancel(undefined, RECOVERY_MODULE), {})).toMatchObject({ status: 200 })
+    // Still the cancel alone, on the module it names, which is one of the network's.
+    for (const [module, on] of [[LONG, RECOVERY_MODULE], [undefined, LONG], [strangerKey.address, strangerKey.address]] as const) expect(await ask(cancel(module, on), {})).toMatchObject({ status: 502, body: { code: 'BUILD_MISMATCH' } })
     for (const module of [strangerKey.address, null, 1]) expect(await ask(cancel(LONG), { module })).toMatchObject({ status: 400, asked: undefined })
     // The transaction and the module it names must agree, and it must be one of the network's.
     for (const module of [undefined, RECOVERY_MODULE, strangerKey.address, null]) expect(await ask(cancel(module), { module: LONG })).toMatchObject({ status: 502, body: { code: 'BUILD_MISMATCH' } })
@@ -269,6 +275,16 @@ describe('recovery file as guardian, Worker side (#512)', () => {
     expect((await o.get()).status).toBe(200)
     expect(w.seen.map((s) => `${s.method} ${s.path.split('/').slice(4).join('/')}`)).toEqual(['POST guardian/cancel/prepare', 'POST guardian/cancel', 'POST guardian', 'GET guardian'])
     expect(w.seen[1]!.body).toEqual(sig)
+  })
+
+  test('otto/mamoru#615: a cancel that is done takes the recovery it stopped from Home, and no other', async () => {
+    const w = world()
+    const o = await w.owner()
+    const safe = (w.h.db.raw.query('SELECT address FROM accounts WHERE account_key = ?').get(o.accountKey) as { address: string }).address.toLowerCase()
+    for (const end of [1_798_000_000, 1_799_000_000]) w.h.db.raw.query("INSERT INTO recovery_requests (chain_id, safe, execute_after, account_key, started_at, new_owners, status, first_seen_at, updated_at) VALUES (8453, ?, ?, ?, 1, '[]', 'pending', 'x', 'x')").run(safe, end, o.accountKey)
+    w.answers({ status: 200, body: { state: 'done', cancelled: { module: LONG, executeAfter: '1798000000' }, status: { state: 'deployed', chainId: 8453, safe, request: null } } })
+    expect((await o.post('/cancel', { prepareId: 'p1', authenticatorData: 'a', clientDataJSON: 'b', signature: 'c' })).status).toBe(200)
+    expect(w.h.db.raw.query('SELECT execute_after AS at FROM recovery_requests WHERE cancel_claimed_at IS NOT NULL').all()).toEqual([{ at: 1_798_000_000 }])
   })
 
   test('otto/mamoru#493: the status names a second passkey backup as unusable (no key kept); a wallet backup is not', async () => {

@@ -2889,7 +2889,8 @@ export class Operator {
       if (gate) throw new HttpError(409, gate.code, gate.message)
       const done = await this.guardianRelay().submit({ accountKey: ctx.accountKey, safe: live.safe, webauthn: live.webauthn, approver: live.approver }, 'remove', body).catch((e) => this.backupRefusal(e))
       // The record follows the chain: no guardian left there, none recorded here.
-      if (done.status.state === 'deployed' && !done.status.guardians.length && acc.guardian) {
+      const none = done.status.state === 'deployed' ? !done.status.guardians.length : done.remaining === '0'
+      if (none && acc.guardian) {
         delete acc.guardian
         this.store.save()
       }
@@ -3587,6 +3588,7 @@ export class Operator {
       const safe = getAddress(acc.ctx.address) as Address
       const tag = `${acc.accountKey.slice(0, 8)} ${safe}`
       const prev = acc.recoveryWatch ?? []
+      let modules: SafeModules | null = null
       try {
         const first = batched.get(safe)
         // Only what the batch did not answer.
@@ -3596,7 +3598,7 @@ export class Operator {
           complete = false
           logErr('[recovery-watch]', `${tag}: whether a recovery waits was not read on ${unread.join(',')}`)
         }
-        this.noteModules(acc, first?.modules ?? alone?.modules ?? null, tag)
+        modules = first?.modules ?? alone?.modules ?? null
         const pendingOn = prev.filter((e) => e.status === 'pending').map(watchedModule)
         const reads: GuardianRead[] = []
         // With one pending, its module is read in full whatever it holds now; a second request, on another module, is a request too.
@@ -3636,6 +3638,13 @@ export class Operator {
       } catch (e) {
         complete = false
         logErr(`[recovery-watch] ${tag}:`, e)
+      } finally {
+        // Last, and on its own: what is said of the Safe's modules never keeps a request from being recorded and alerted.
+        try {
+          this.noteModules(acc, modules, tag)
+        } catch (e) {
+          logErr(`[recovery-watch] ${tag}: modules:`, e)
+        }
       }
     }
     if (complete) this.recoveryWatchPassAt = new Date(now()).toISOString()
@@ -3674,8 +3683,9 @@ export class Operator {
     if (problem === (acc.moduleProblem ?? null)) return
     if (problem) acc.moduleProblem = problem
     else delete acc.moduleProblem
-    this.store.save()
+    // Told before it is saved: a save that fails costs a repeat after a restart, never the alert.
     logErr('[alert]', problem ? `${tag} chain ${this.cfg.chainId} has ${problem}. A module acts for the Safe without its owners, and "no recovery waits" says nothing of these` : `${tag} chain ${this.cfg.chainId}: the modules on the Safe are the ones Mamoru knows again`)
+    this.store.save()
   }
 
   /** otto/mamoru#512: GET /recoveries. Every request the watch holds (pending and recently ended), with its account. */

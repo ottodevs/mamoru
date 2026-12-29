@@ -663,6 +663,23 @@ describe('RC-04: what is checked right before the send, by itself', () => {
     }
   })
 
+  test('a recovery that starts while the proxy is created ends a set-up and a removal there', async () => {
+    for (const name of ['set up the recovery file', 'remove the recovery file']) {
+      const r = row(name)
+      const b = await uncreated(r)
+      const wait = lag(r, b)
+      wait.set(P2.toLowerCase(), 2)
+      const get = wait.get.bind(wait)
+      wait.get = (k) => {
+        const left = get(k)
+        if (sends(b) && left === 1) b.w.knobs.module = { ...b.w.knobs.module, request: { executeAfter: 2_000_000_000n, newOwners: [SHARED] } } as never
+        return left
+      }
+      expect({ name, ...(await go(r, b)) }).toEqual({ name, status: 409, code: 'RECOVERY_PENDING' })
+      expect(targets(b)).toEqual([SIGNER_FACTORY])
+    }
+  })
+
   test('a signer added on Ethereum: what stops the proxy before it is sent is said as it is', async () => {
     const r = row('add a signer on the Safe on Ethereum')
     const dear = await uncreated(r)

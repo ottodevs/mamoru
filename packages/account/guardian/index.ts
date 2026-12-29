@@ -276,14 +276,16 @@ export type ModuleRequest = RecoveryRequest & { module: Address }
 /**
  * The Safe (backup-owner `readSafe`) plus what its recovery module holds for it. `module`: the one that was read, which is the
  * one the Safe has on (`moduleEnabled`), or, with none on, the one a set-up would turn on. `recoveryModulesOn`: every
- * deployment of the registry the Safe has on (`isModuleEnabled`, however long its list of modules is); more than one is nothing
- * Mamoru did. `request`: the one on `module`. `requests`: every one that waits, on any module of the registry, on or off (one
+ * deployment of the registry the Safe has on (`isModuleEnabled`, however long its list of modules is; of a read of one module, that
+ * one or none); more than one is nothing Mamoru did. `request`: the one on `module`. `requests`: every one that waits, on any module of the registry, on or off (one
  * that is off can be turned on again); the first is the one a person is shown: on a module that is on, and the next to end.
+ * `modulesNotRead`: the modules about which nothing is said, because one of their reads failed. A `safe` read has some only
+ * beside a request that was seen, so its empty `requests` always means none; an `unread` one keeps what it saw all the same.
  */
 export type GuardianRead =
-  | (Extract<SafeRead, { kind: 'safe' }> & { module: Address; recoveryModulesOn: Address[]; moduleEnabled: boolean; guardians: Address[]; guardianThreshold: bigint; recoveryNonce: bigint; request: RecoveryRequest | null; requests: ModuleRequest[] })
+  | (Extract<SafeRead, { kind: 'safe' }> & { module: Address; recoveryModulesOn: Address[]; moduleEnabled: boolean; guardians: Address[]; guardianThreshold: bigint; recoveryNonce: bigint; request: RecoveryRequest | null; requests: ModuleRequest[]; modulesNotRead?: Address[] })
   | { kind: 'none' }
-  | { kind: 'unread'; error: string }
+  | { kind: 'unread'; error: string; requests?: ModuleRequest[]; modulesNotRead?: Address[] }
 
 /** What `readGuardian` needs from a client: a viem PublicClient fits. */
 export type GuardianClient = {
@@ -303,40 +305,54 @@ export function unknownModules(r: Pick<Extract<GuardianRead, { kind: 'safe' }>, 
 }
 
 /**
- * Never throws: a failed read is `unread`. `at`: this module and no other, whichever the Safe has on (`requests` is then its own).
- * Without it, a module whose request could not be read makes the whole of it `unread`, unless another one was seen waiting:
- * never "no recovery" for one nobody asked about, and never hidden, one that was seen.
+ * Never throws: a failed read is `unread`. `at`: this module and no other, whichever the Safe has on: nothing is asked of the
+ * others, so none that does not answer keeps a request on this one from being read or cancelled.
+ * Without it, what waits is asked of every module on its own, and every request seen is in the answer whatever else failed:
+ * never "no recovery" for a module nobody could ask, and never hidden, one that was seen.
  */
 export async function readGuardian(client: GuardianClient, safe: Address, registry: Registry = baseRegistry, at?: Address): Promise<GuardianRead> {
   const s = await readSafe(client as OwnerClient, safe)
   if (s.kind !== 'safe') return s
+  const all = at ? [getAddress(at)] : recoveryModules(registry).map((m) => m.address)
+  const ask = (address: Address, functionName: string) => client.readContract({ address, abi: socialRecoveryModuleAbi, functionName, args: [safe] })
+  const requestOn = async (m: Address): Promise<ModuleRequest | null> => {
+    const req = (await ask(m, 'getRecoveryRequest')) as { guardiansApprovalCount: bigint; newThreshold: bigint; executeAfter: bigint; newOwners: readonly Address[] }
+    return req.executeAfter > 0n ? { module: m, approvals: req.guardiansApprovalCount, newThreshold: req.newThreshold, executeAfter: BigInt(req.executeAfter), newOwners: req.newOwners.map((o) => getAddress(o)) } : null
+  }
+  const [isOn, asked] = await Promise.all([
+    Promise.allSettled(all.map((m) => client.readContract({ address: safe, abi: safeAbi, functionName: 'isModuleEnabled', args: [m] }) as Promise<boolean>)),
+    Promise.allSettled(all.map(requestOn)),
+  ])
+  const recoveryModulesOn = all.filter((_, i) => isOn[i]!.status === 'fulfilled' && (isOn[i] as PromiseFulfilledResult<boolean>).value)
+  const on = (m: Address) => recoveryModulesOn.some((x) => isAddressEqual(x, m))
+  const requests = asked
+    .flatMap((r) => (r.status === 'fulfilled' && r.value ? [r.value] : []))
+    .sort((a, b) => Number(on(b.module)) - Number(on(a.module)) || (a.executeAfter < b.executeAfter ? -1 : a.executeAfter > b.executeAfter ? 1 : 0))
+  const notRead = new Set(all.filter((_, i) => isOn[i]!.status === 'rejected' || asked[i]!.status === 'rejected'))
+  const unread = (e: unknown): GuardianRead => ({ kind: 'unread', error: e instanceof Error ? e.message.split('\n')[0]! : String(e), ...(requests.length ? { requests } : {}), modulesNotRead: all.filter((m) => notRead.has(m)) })
+  const module = recoveryModulesOn[0] ?? (at ? all[0]! : recoveryModule(registry))
+  // Which one is the account's is known only when every one said whether it is on; and what it holds only from itself.
+  const failed = isOn.find((r) => r.status === 'rejected') ?? asked[all.findIndex((m) => isAddressEqual(m, module))]
+  if (failed?.status === 'rejected') return unread(failed.reason)
+  if (!requests.length && notRead.size) return unread('whether a recovery waits was not read on every recovery module')
   try {
-    const all = recoveryModules(registry).map((m) => m.address)
-    const isOn = await Promise.all(all.map((m) => client.readContract({ address: safe, abi: safeAbi, functionName: 'isModuleEnabled', args: [m] }) as Promise<boolean>))
-    const recoveryModulesOn = all.filter((_, i) => isOn[i])
-    const module = at ? getAddress(at) : (recoveryModulesOn[0] ?? recoveryModule(registry))
-    const ask = (address: Address, functionName: string) => client.readContract({ address, abi: socialRecoveryModuleAbi, functionName, args: [safe] })
-    const requestOn = async (m: Address): Promise<ModuleRequest | null> => {
-      const req = (await ask(m, 'getRecoveryRequest')) as { guardiansApprovalCount: bigint; newThreshold: bigint; executeAfter: bigint; newOwners: readonly Address[] }
-      return req.executeAfter > 0n ? { module: m, approvals: req.guardiansApprovalCount, newThreshold: req.newThreshold, executeAfter: BigInt(req.executeAfter), newOwners: req.newOwners.map((o) => getAddress(o)) } : null
+    const [guardians, guardianThreshold, recoveryNonce] = await Promise.all([ask(module, 'getGuardians') as Promise<readonly Address[]>, ask(module, 'threshold') as Promise<bigint>, ask(module, 'nonce') as Promise<bigint>])
+    const { module: _, ...own } = requests.find((r) => isAddressEqual(r.module, module)) ?? { module }
+    return {
+      ...s,
+      module,
+      recoveryModulesOn,
+      moduleEnabled: on(module),
+      guardians: guardians.map((g) => getAddress(g)),
+      guardianThreshold,
+      recoveryNonce,
+      request: 'executeAfter' in own ? own : null,
+      requests,
+      ...(notRead.size ? { modulesNotRead: all.filter((m) => notRead.has(m)) } : {}),
     }
-    const others = at ? [] : all.filter((m) => !isAddressEqual(m, module))
-    const [guardians, guardianThreshold, recoveryNonce, own, ...rest] = await Promise.all([
-      ask(module, 'getGuardians') as Promise<readonly Address[]>,
-      ask(module, 'threshold') as Promise<bigint>,
-      ask(module, 'nonce') as Promise<bigint>,
-      requestOn(module),
-      ...others.map((m) => requestOn(m).catch(() => 'unread' as const)),
-    ])
-    const on = (m: Address) => recoveryModulesOn.some((x) => isAddressEqual(x, m))
-    const requests = [own, ...rest]
-      .filter((r): r is ModuleRequest => !!r && r !== 'unread')
-      .sort((a, b) => Number(on(b.module)) - Number(on(a.module)) || (a.executeAfter < b.executeAfter ? -1 : a.executeAfter > b.executeAfter ? 1 : 0))
-    if (!requests.length && rest.includes('unread')) return { kind: 'unread', error: 'whether a recovery waits was not read on every recovery module' }
-    const { module: _, ...request } = own ?? { module }
-    return { ...s, module, recoveryModulesOn, moduleEnabled: on(module), guardians: guardians.map((g) => getAddress(g)), guardianThreshold, recoveryNonce, request: own ? (request as RecoveryRequest) : null, requests }
   } catch (e) {
-    return { kind: 'unread', error: e instanceof Error ? e.message.split('\n')[0]! : String(e) }
+    notRead.add(module)
+    return unread(e)
   }
 }
 
@@ -711,6 +727,8 @@ export type GuardianStatusJson =
       request: RecoveryRequestJson | null
       /** otto/mamoru#615: all of them, when there is more than one (each on its own module, each cancelled on its own). */
       requests?: RecoveryRequestJson[]
+      /** otto/mamoru#615: beside a request that was seen, the recovery modules that could not be read: whether another one waits there is not known. */
+      modulesNotRead?: string[]
       /**
        * otto/mamoru#615: the Safe has a module on that Mamoru does not know, or two recovery modules (`unknownModules`). With it,
        * `request: null` says only that the modules Mamoru knows hold none. Absent: every module is known.
@@ -726,16 +744,30 @@ export type GuardianStatusJson =
       heldByOthers?: true
     }
   | { state: 'not-deployed'; chainId: number; safe: string }
-  | { state: 'not-read'; chainId: number; safe: string }
+  | {
+      state: 'not-read'
+      chainId: number
+      safe: string
+      /**
+       * otto/mamoru#615: a recovery that was seen all the same (`requests`: all of them, when there is more than one), which can be
+       * cancelled. Absent says nothing: not that there is none.
+       */
+      request?: RecoveryRequestJson
+      requests?: RecoveryRequestJson[]
+      /** The recovery modules that could not be read. Absent: the Safe itself was not. */
+      modulesNotRead?: string[]
+    }
 
 /** `readGuardian`'s answer as plain JSON (addresses lowercase, integers as decimal strings). `waitSeconds`: `readRecoveryWait` of its module. `registry`: the one it was read with. */
 export function guardianStatusJson(chainId: number, safe: Address, r: GuardianRead, waitSeconds: number | null = null, registry: Registry = baseRegistry): GuardianStatusJson {
   const at = { chainId, safe: safe.toLowerCase() }
   if (r.kind === 'none') return { state: 'not-deployed', ...at }
-  if (r.kind === 'unread') return { state: 'not-read', ...at }
   const lower = (a: readonly Address[]) => a.map((x) => x.toLowerCase())
+  const notRead = r.modulesNotRead?.length ? { modulesNotRead: lower(r.modulesNotRead) } : {}
+  const requests = (r.requests ?? []).map((q): RecoveryRequestJson => ({ newOwners: lower(q.newOwners), newThreshold: q.newThreshold.toString(), approvals: q.approvals.toString(), executeAfter: q.executeAfter.toString(), module: q.module.toLowerCase() }))
+  const all = requests.length > 1 ? { requests } : {}
+  if (r.kind === 'unread') return { state: 'not-read', ...at, ...(requests[0] ? { request: requests[0] } : {}), ...all, ...notRead }
   const unknown = unknownModules(r, registry)
-  const requests = r.requests.map((q): RecoveryRequestJson => ({ newOwners: lower(q.newOwners), newThreshold: q.newThreshold.toString(), approvals: q.approvals.toString(), executeAfter: q.executeAfter.toString(), module: q.module.toLowerCase() }))
   return {
     state: 'deployed',
     ...at,
@@ -749,7 +781,8 @@ export function guardianStatusJson(chainId: number, safe: Address, r: GuardianRe
     guardianThreshold: r.guardianThreshold.toString(),
     recoveryNonce: r.recoveryNonce.toString(),
     request: requests[0] ?? null,
-    ...(requests.length > 1 ? { requests } : {}),
+    ...all,
+    ...notRead,
     ...(unknown ? { moduleProblem: { code: 'UNKNOWN_MODULE' as const, modules: lower(unknown.modules) } } : {}),
     methods: guardianMethods(r),
   }

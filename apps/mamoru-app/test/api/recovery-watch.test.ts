@@ -3,7 +3,7 @@ import type { Address } from '@mamoru/domain'
 import { memoryD1 } from './d1.ts'
 import { harness, ORIGIN, PASSKEY_A, PASSKEY_B, register, sessionCookie } from './helpers.ts'
 import { INFLIGHT_MAX_MS, type Alert, type Delivery } from '../../src/api/operator-link-watch.ts'
-import { alertPending, answerHealth, BLIND_AFTER_MS, claimCancelFromStatus, parseRecoveries, parseRecoveriesAnswer, runRecoveryWatch, storeRecoveries, watchHealth } from '../../src/api/recovery-watch.ts'
+import { alertPending, answerHealth, BLIND_AFTER_MS, claimCancelled, parseRecoveries, parseRecoveriesAnswer, runRecoveryWatch, storeRecoveries, watchHealth } from '../../src/api/recovery-watch.ts'
 import type { Env } from '../../src/api/env.ts'
 import type { OperatorFetch } from '../../src/api/yield-ledger.ts'
 
@@ -196,13 +196,17 @@ describe('runRecoveryWatch (#512)', () => {
   })
 })
 
-describe('claimCancelFromStatus: the cancel only hides, the chain decides (#512)', () => {
-  const deployed = (o: Record<string, unknown> = {}) => ({ state: 'deployed', chainId: 8453, safe: SAFE, owners: ['0x0101010101010101010101010101010101010101'], request: null, ...o })
+describe('claimCancelled: the cancel only hides the recovery it stopped, the chain decides (#512, #615)', () => {
+  const MODULE = '0x9bacd92f4687db306d7ded5d4513a51ea05df25b'
+  const q = (executeAfter: number | string) => ({ module: MODULE, executeAfter: String(executeAfter) })
+  const HERE = { chainId: 8453, safe: SAFE }
+  /** The operator's answer to a cancel of the one that ends at `end`, and the Safe as it read it after. */
+  const done = (o: Record<string, unknown> = {}, cancelled: unknown = q(DUE)) => ({ state: 'done', cancelled, status: { state: 'deployed', chainId: 8453, safe: SAFE, owners: ['0x0101010101010101010101010101010101010101'], request: null, ...o } })
   const statusOf = (db: ReturnType<typeof memoryD1>) => db.raw.query('SELECT status, cancel_claimed_at FROM recovery_requests').get()
   test('the row stays pending (never ended by the write-back); only the claim is set', async () => {
     const db = memoryD1()
     await storeRecoveries(db, parsed({ checkedAt: at(-60_000).toISOString() }), at(0))
-    expect(await claimCancelFromStatus(db, deployed(), { chainId: 8453, safe: SAFE }, at(1))).toBe(1)
+    expect(await claimCancelled(db, done(), HERE, at(1))).toBe(true)
     expect(statusOf(db)).toEqual({ status: 'pending', cancel_claimed_at: at(1).toISOString() })
     // The watch's next read still sees it pending: checked_at moves past the claim (Home shows it again); an older read never moves it back.
     await storeRecoveries(db, parsed({ checkedAt: at(300_000).toISOString() }), at(300_000))
@@ -212,37 +216,37 @@ describe('claimCancelFromStatus: the cancel only hides, the chain decides (#512)
     await storeRecoveries(db, parsed({ status: 'cancelled', endedAt: at(2).toISOString() }), at(2))
     expect(statusOf(db)).toEqual({ status: 'cancelled', cancel_claimed_at: at(1).toISOString() })
   })
-  test('a request still shown, another Safe, another chain or a read that is not deployed claims nothing', async () => {
+  test('another Safe, another chain, or a Safe that was not read on every module claims nothing', async () => {
     const db = memoryD1()
     await storeRecoveries(db, parsed(), at(0))
-    expect(await claimCancelFromStatus(db, deployed({ request: { executeAfter: String(DUE) } }), { chainId: 8453, safe: SAFE }, at(1))).toBe(0)
-    expect(await claimCancelFromStatus(db, deployed({ safe: NEW }), { chainId: 8453, safe: SAFE }, at(1))).toBe(0)
-    expect(await claimCancelFromStatus(db, deployed({ chainId: 143 }), { chainId: 8453, safe: SAFE }, at(1))).toBe(0)
-    expect(await claimCancelFromStatus(db, { state: 'not-read', chainId: 8453, safe: SAFE }, { chainId: 8453, safe: SAFE }, at(1))).toBe(0)
+    for (const o of [{ safe: NEW }, { chainId: 143 }, { state: 'not-read' }, { request: undefined }, { modulesNotRead: [MODULE] }, { request: q('x') }, { requests: 'x' }, { requests: [null] }]) expect(await claimCancelled(db, done(o), HERE, at(1))).toBe(false)
+    // An operator from before, or one that does not know that this cancel ended it, names none.
+    for (const cancelled of [undefined, null, 'x', { executeAfter: String(DUE) }, { module: MODULE }, q('x'), q(DUE + 1)]) expect(await claimCancelled(db, { ...done(), cancelled }, HERE, at(1))).toBe(false)
+    for (const answer of [null, 'x', undefined, {}]) expect(await claimCancelled(db, answer, HERE, at(1))).toBe(false)
     expect(statusOf(db)).toEqual({ status: 'pending', cancel_claimed_at: null })
   })
-  test('otto/mamoru#615: of two that wait, the claim is only of the one that is gone, whichever the status puts first', async () => {
-    const q = (executeAfter: number | string) => ({ module: '0x9bacd92f4687db306d7ded5d4513a51ea05df25b', executeAfter: String(executeAfter) })
-    const claimed = async (status: Record<string, unknown>) => {
+  test('of two that wait, the claim is only of the one that was cancelled, never of one that is missing from the list', async () => {
+    const claimed = async (cancelled: unknown, status: Record<string, unknown>) => {
       const db = memoryD1()
       await storeRecoveries(db, parsed(), at(0))
       await storeRecoveries(db, parsed({ executeAfter: String(DUE + 9) }), at(0))
-      await claimCancelFromStatus(db, deployed(status), { chainId: 8453, safe: SAFE }, at(1))
+      await claimCancelled(db, done(status, cancelled), HERE, at(1))
       return (db.raw.query('SELECT execute_after FROM recovery_requests WHERE cancel_claimed_at IS NOT NULL ORDER BY execute_after').all() as { execute_after: number }[]).map((r) => r.execute_after)
     }
-    expect(await claimed({ request: q(DUE) })).toEqual([DUE + 9])
-    expect(await claimed({ request: q(DUE + 9) })).toEqual([DUE])
-    expect(await claimed({ request: q(DUE + 9), requests: [q(DUE + 9), q(DUE)] })).toEqual([])
-    expect(await claimed({ request: null })).toEqual([DUE, DUE + 9])
-    // One of them does not parse: nothing is claimed.
-    for (const requests of [[q(DUE), q('x')], [q(DUE), null], 'x', Array.from({ length: 11 }, () => q(DUE))]) expect(await claimed({ request: q(DUE), requests })).toEqual([])
+    expect(await claimed(q(DUE), { request: q(DUE + 9) })).toEqual([DUE])
+    expect(await claimed(q(DUE + 9), { request: q(DUE) })).toEqual([DUE + 9])
+    // Neither is in the list: the other one may have been cancelled or finalized, which is for the watch to say.
+    expect(await claimed(q(DUE), { request: null })).toEqual([DUE])
+    // One that ends in the same second waits on the other module: the row, which knows no module, is its too.
+    expect(await claimed(q(DUE), { request: q(DUE) })).toEqual([])
+    expect(await claimed(q(DUE), { request: q(DUE + 9), requests: [q(DUE + 9), q(DUE)] })).toEqual([])
   })
   test('the ops card is not edited by the claim: it waits for the chain', async () => {
     const db = memoryD1()
     const r = recorder()
     await storeRecoveries(db, parsed(), at(0))
     await alertPending(db, r.notify, at(0))
-    await claimCancelFromStatus(db, deployed(), { chainId: 8453, safe: SAFE }, at(1))
+    await claimCancelled(db, done(), HERE, at(1))
     await alertPending(db, r.notify, at(2))
     expect(r.sent).toHaveLength(1)
   })

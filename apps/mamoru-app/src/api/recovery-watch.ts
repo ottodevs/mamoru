@@ -371,23 +371,26 @@ export async function pendingRecoveriesOfUser(db: Db, userId: string): Promise<R
 }
 
 /**
- * After the owner's cancel answered done: the pending rows of this Safe that the Safe, as the operator read it right
- * after, no longer holds are HIDDEN from Home (cancel_claimed_at), never ended. Only the operator's watch ends a row (the
- * chain, nonce-guarded); if its next read still shows the request pending, the row shows again. A status that is not a
- * deployed read of this very Safe and chain changes nothing.
+ * After the owner's cancel answered done: the pending row of the recovery it stopped, which the operator names (`cancelled`: its
+ * module and its end), is HIDDEN from Home (cancel_claimed_at), never ended, and no other row is touched: one that is only
+ * missing from a list is not cancelled. Only the operator's watch ends a row (the chain, nonce-guarded); if its next read still
+ * shows the request pending, the row shows again. A row knows its end and no module (otto/mamoru#615), so it stays unless the
+ * Safe, read right after on every module, holds no other one that ends in the same second.
  */
-export async function claimCancelFromStatus(db: Db, status: unknown, at: { chainId: number; safe: string }, now: Date): Promise<number> {
-  if (typeof status !== 'object' || status === null) return 0
-  const s = status as { state?: unknown; chainId?: unknown; safe?: unknown; request?: unknown; requests?: unknown }
-  if (s.state !== 'deployed' || s.chainId !== at.chainId || typeof s.safe !== 'string' || s.safe.toLowerCase() !== at.safe.toLowerCase()) return 0
-  // otto/mamoru#615: `requests` when several wait, each on its own module; all of them stay shown.
+export async function claimCancelled(db: Db, done: unknown, at: { chainId: number; safe: string }, now: Date): Promise<boolean> {
+  type Ends = { module: string; executeAfter: string }
+  const ends = (q: unknown): q is Ends => {
+    const { module, executeAfter } = (q ?? {}) as Partial<Record<keyof Ends, unknown>>
+    return typeof module === 'string' && ADDRESS.test(module) && typeof executeAfter === 'string' && UINT.test(executeAfter)
+  }
+  const { cancelled, status } = (done ?? {}) as { cancelled?: unknown; status?: unknown }
+  const s = (status ?? {}) as { state?: unknown; chainId?: unknown; safe?: unknown; request?: unknown; requests?: unknown; modulesNotRead?: unknown }
+  if (!ends(cancelled) || s.state !== 'deployed' || s.modulesNotRead !== undefined || s.chainId !== at.chainId || typeof s.safe !== 'string' || s.safe.toLowerCase() !== at.safe.toLowerCase()) return false
   const held: unknown = s.requests ?? (s.request === null ? [] : [s.request])
-  const uint = (q: unknown): q is { executeAfter: string } => typeof (q as { executeAfter?: unknown } | null | undefined)?.executeAfter === 'string' && UINT.test((q as { executeAfter: string }).executeAfter)
-  if (!Array.isArray(held) || held.length > 10 || !held.every(uint)) return 0
-  const still = held.map((q) => Number(q.executeAfter))
+  if (!Array.isArray(held) || !held.every(ends) || held.some((q) => BigInt(q.executeAfter) === BigInt(cancelled.executeAfter))) return false
   const r = (await db
-    .prepare(`UPDATE recovery_requests SET cancel_claimed_at = ? WHERE chain_id = ? AND safe = ? AND status = 'pending'${still.length ? ` AND execute_after NOT IN (${still.map(() => '?').join(', ')})` : ''} RETURNING execute_after`)
-    .bind(now.toISOString(), at.chainId, at.safe.toLowerCase(), ...still)
+    .prepare(`UPDATE recovery_requests SET cancel_claimed_at = ? WHERE chain_id = ? AND safe = ? AND status = 'pending' AND execute_after = ? RETURNING execute_after`)
+    .bind(now.toISOString(), at.chainId, at.safe.toLowerCase(), Number(cancelled.executeAfter))
     .all()) as { results: unknown[] }
-  return r.results.length
+  return r.results.length === 1
 }

@@ -11,7 +11,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { ApiRequestError, useApi, type ApiClient } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
-import type { CreatedPasskey, ReadyAdd, ReadyFollow } from '../lib/account-security.ts'
+import type { CreatedPasskey, ReadyAdd, ReadyCancel, ReadyFollow } from '../lib/account-security.ts'
 import type { GuardianToSign } from '../lib/guardian.ts'
 import type { SecondPasskey } from '../lib/second-passkey.ts'
 import { errorText } from '../lib/owner-flow.ts'
@@ -268,7 +268,7 @@ type Flow =
   | { kind: 'ready'; ready: ReadyAdd }
   | { kind: 'follow-ready'; follow: ReadyFollow }
   | { kind: 'created'; created: CreatedPasskey }
-  | { kind: 'cancel-ready'; prepared: GuardianToSign }
+  | { kind: 'cancel-ready'; prepared: ReadyCancel }
   | { kind: 'guardian-ready'; ready: { guardian: Address; prepared: GuardianToSign } }
   | { kind: 'unrecorded'; second: Pick<SecondPasskey, 'credentialId' | 'x' | 'y'>; error?: string }
   | { kind: 'done'; text: string; added?: string }
@@ -542,8 +542,8 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets: inje
       setBackupBusy(false)
     }
   }
-  const cancel = () => mod && address && step('cancel', securityCopy.preparing, async () => ({ kind: 'cancel-ready', prepared: await mod.prepareCancel(api, accountKey, address) }))
-  const approveTheCancel = (prepared: GuardianToSign): unknown =>
+  const cancel = () => mod && address && step('cancel', securityCopy.preparing, async () => ({ kind: 'cancel-ready', prepared: await mod.prepareCancel(api, accountKey, address, { module: qc.getQueryData<{ request?: { module?: string } | null }>(queryKeys.guardianStatus(accountKey))?.request?.module }) }))
+  const approveTheCancel = (prepared: ReadyCancel): unknown =>
     mod &&
     address &&
     step(
