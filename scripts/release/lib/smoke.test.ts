@@ -23,10 +23,16 @@ describe('smokeTest', () => {
   it('finds the BETA badge in a chunk the entry imports', async () => {
     const get = async (url: string) =>
       url.endsWith('/assets/index-abc.js') ? res('import("./root-xyz.js")', 'text/javascript')
-      : url.endsWith('/assets/root-xyz.js') ? res('"BETA · real funds"', 'text/javascript')
+      : url.endsWith('/assets/root-xyz.js') ? res('className:"beta-mark"', 'text/javascript')
       : url.endsWith('/api/config') ? res('{}', 'application/json') : res(html, 'text/html')
     const r = await smokeTest('https://x', { expectBetaBadge: true, get })
     expect(r.ok).toBe(true)
+  })
+  it('looks for what the beta build really paints', async () => {
+    const root = await Bun.file(new URL('../../../apps/mamoru-app/src/web/routes/root.tsx', import.meta.url)).text()
+    const smoke = await Bun.file(new URL('./smoke.ts', import.meta.url)).text()
+    const mark = /BETA_MARK = '([^']+)'/.exec(smoke)![1]!
+    expect(root).toMatch(new RegExp(`VITE_BETA === '1' \\? \\(\\s*<p className="${mark}"`))
   })
   it('fails when no chunk carries the BETA badge', async () => {
     const get = async (url: string) =>
@@ -41,7 +47,7 @@ describe('smokeTest', () => {
     const get = async (url: string) => {
       seen.push(url)
       return url.endsWith('/assets/index-abc.js') ? res('r.json();e.jsx(a);"manifest.json";import("./root-xyz.js")', 'text/javascript')
-        : url.endsWith('/assets/root-xyz.js') ? res('"BETA"', 'text/javascript')
+        : url.endsWith('/assets/root-xyz.js') ? res('className:"beta-mark"', 'text/javascript')
         : url.endsWith('/api/config') ? res('{}', 'application/json') : res(html, 'text/html')
     }
     const r = await smokeTest('https://x', { expectBetaBadge: true, get })

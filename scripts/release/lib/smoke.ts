@@ -8,6 +8,9 @@ type Page = { status: number; headers: { get(name: string): string | null }; tex
 type Get = (url: string) => Promise<Page>
 const httpGet: Get = (url) => fetch(url, { redirect: 'follow' })
 
+/** The class of the corner mark in routes/root.tsx: only a build with VITE_BETA=1 has it in its JavaScript. */
+const BETA_MARK = 'beta-mark'
+
 /** `expectAsset`: the script the shell just built names (`shellAsset`), so the version before it never counts as a pass. */
 type SmokeOptions = { expectBetaBadge?: boolean; expectAsset?: string | null; get?: Get; waitsMs?: number[] }
 
@@ -66,13 +69,13 @@ async function smokeOnce(baseUrl: string, opts: SmokeOptions): Promise<SmokeResu
       // The badge sits in the root route, which the bundler may split out of the entry chunk (it did once /kitchen
       // became a beta-only route, otto/mamoru#544): look in the entry and in the chunks it imports, one level deep.
       const js = await asset.text()
-      let where = js.includes('BETA') ? assetPath : ''
+      let where = js.includes(BETA_MARK) ? assetPath : ''
       if (!where) {
         const chunks = [...new Set([...js.matchAll(/["'`](?:\.\/|\/?assets\/)([\w.-]+\.js)["'`]/g)].map((m) => `/assets/${m[1]}`))]
           .filter((p) => p !== assetPath).slice(0, 60)
         for (const p of chunks) {
           const c = await get(`${base}${p}`)
-          if (c.status === 200 && /javascript/i.test(c.headers.get('content-type') ?? '') && (await c.text()).includes('BETA')) { where = p; break }
+          if (c.status === 200 && /javascript/i.test(c.headers.get('content-type') ?? '') && (await c.text()).includes(BETA_MARK)) { where = p; break }
         }
       }
       checks.push({ name: 'bundle contains the BETA badge', ok: !!where, detail: where ? `present in ${where}` : 'missing' })
