@@ -5,7 +5,7 @@ import { createMemoryHistory, RouterProvider } from '@tanstack/react-router'
 import type { ReactElement } from 'react'
 import { ApiContext } from '../../src/web/api/client.ts'
 import { queryKeys } from '../../src/web/api/queries.ts'
-import { RecoveryNotice, recoveryBand, recoveryNoticeCopy, WATCH_LAG_MS } from '../../src/web/components/recovery-notice.tsx'
+import { RecoveryNotice, recoveryBand, recoveryNoticeCopy, toldBy, WATCH_LAG_MS } from '../../src/web/components/recovery-notice.tsx'
 import { fixtureClient, fixtureConfig, fixtureSession } from '../../src/web/fixtures/client.ts'
 import { FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
 import { dashboardV23, v23Ops } from '../../src/web/fixtures/money.ts'
@@ -92,6 +92,14 @@ describe('what the band shows after a cancel from the page', () => {
   })
   test('a new request on the same Safe is an alarm by itself, without the old cancel', () => {
     for (const told of [false, true]) expect(recoveryBand([again], [{ ...done, told }], at + 1_000)).toEqual({ waiting: [again], off: [] })
+  })
+  test('once another request waited there, the old cancel is never said again', () => {
+    const after = toldBy([done], [again])
+    expect(recoveryBand([], after, at + 1_000)).toEqual({ waiting: [], off: [] })
+    // Still remembered for a watch that is behind; and nothing changes for another network.
+    expect(recoveryBand([base], after, at + 1_000).waiting).toEqual([])
+    const kept = [done]
+    expect(toldBy(kept, [monad])).toBe(kept)
   })
   test('read once, it is not said again', () => {
     expect(recoveryBand([], [{ ...done, told: true }], at + 1_000)).toEqual({ waiting: [], off: [] })

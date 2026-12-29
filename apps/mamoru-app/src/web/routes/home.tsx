@@ -8,7 +8,7 @@ import { PriceDivergenceNotice } from '../components/price-divergence-notice.tsx
 import { WithdrawReview } from '../components/withdraw-review.tsx'
 import { WithdrawProgress } from '../components/withdraw-progress.tsx'
 import { openSecurityPanel, recoveryOffered, SecurityNotice, useAccountSecurity } from '../components/account-security.tsx'
-import { type CancelledRequest, RecoveryNotice, recoveryBand, useRecoveryRequests } from '../components/recovery-notice.tsx'
+import { type CancelledRequest, RecoveryNotice, recoveryBand, toldBy, useRecoveryRequests } from '../components/recovery-notice.tsx'
 import { maxOptions, pickTier, savingsMax, savingsShortMessage, tierCopy, withdrawInFlight, withdrawRequest, withdrawTiersFor } from '../lib/withdraw-tiers.ts'
 import { TokenMark } from '../components/token-mark.tsx'
 import { PositionSheet, venueLine, type PositionInfo } from '../components/position-sheet.tsx'
@@ -1976,7 +1976,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const recoveries = useRecoveryRequests(sessionData?.recoveryAlertBanner === true ? sessionData.accountKey : undefined)
   // What the owner cancelled from this page, by account, so a band that goes and comes back says only that. It stays to say what
   // to do next until they open Security.
-  const [recoveryOff, setRecoveryOff] = useState<Record<string, CancelledRequest[]>>({})
+  const [recoveryOff, setRecoveryOff] = useState<Record<string, readonly CancelledRequest[]>>({})
   // otto/mamoru#617, behind the /ops flags strategies and account_security (the choice needs the account's security read):
   // what the owner chose, read only while both cover the account. The strategy is the Base account's.
   const strategiesOn = sessionData?.strategies === true && sessionData.accountSecurity === true && sessionData.accountKey === accountKey
@@ -2255,6 +2255,10 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const recoveryAsks = sessionData?.accountKey && sessionData.recoveryAlertBanner === true ? (recoveries.data?.requests ?? []) : []
   const askedFor = sessionData?.accountKey ?? ''
   const asks = recoveryBand(recoveryAsks, sessionData?.recoveryAlertBanner === true ? (recoveryOff[askedFor] ?? []) : [], recoveries.dataUpdatedAt)
+  const passed = toldBy(recoveryOff[askedFor] ?? [], asks.waiting)
+  useEffect(() => {
+    if (passed !== recoveryOff[askedFor] && passed.length) setRecoveryOff((all) => ({ ...all, [askedFor]: toldBy(all[askedFor] ?? [], asks.waiting) }))
+  }, [passed, recoveryOff, askedFor, asks.waiting])
   // otto/mamoru#617 (spec 019 ST-10, ST-14, ST-17), #616: one notice at a time (lib/notices.ts). The strategy waits behind any
   // signature and until the account's security is settled. Whoever only looks at the account sees its strategy, with nothing to press.
   const choosable = !!strategyView && !past && canChoose(f)

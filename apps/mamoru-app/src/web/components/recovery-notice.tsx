@@ -67,8 +67,14 @@ export const WATCH_LAG_MS = 2 * 60_000
 export function recoveryBand(requests: readonly RecoveryRequestView[], cancelled: readonly CancelledRequest[], readAt: number): { waiting: RecoveryRequestView[]; off: RecoveryRequestView[] } {
   const waiting = requests.filter((r) => !cancelled.some((c) => recoveryIdOf(c.request) === recoveryIdOf(r) && readAt < c.at + WATCH_LAG_MS))
   // A cancel is news until it is read, and never beside a new request on the same Safe.
-  const off = cancelled.filter((c) => !c.told && !waiting.some((r) => r.chainId === c.request.chainId && r.safe.toLowerCase() === c.request.safe.toLowerCase())).map((c) => c.request)
+  const off = toldBy(cancelled, waiting).filter((c) => !c.told).map((c) => c.request)
   return { waiting, off }
+}
+
+/** A request that waits on a Safe ends the news of an earlier cancel there, for good: when it goes, "cancelled" is not about it. */
+export function toldBy(cancelled: readonly CancelledRequest[], waiting: readonly RecoveryRequestView[]): readonly CancelledRequest[] {
+  const passed = (c: CancelledRequest) => !c.told && waiting.some((r) => r.chainId === c.request.chainId && r.safe.toLowerCase() === c.request.safe.toLowerCase())
+  return cancelled.some(passed) ? cancelled.map((c) => (passed(c) ? { ...c, told: true } : c)) : cancelled
 }
 
 /**
