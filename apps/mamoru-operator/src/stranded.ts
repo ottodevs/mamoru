@@ -54,12 +54,15 @@ export async function finalView(client: Client, both: Asked['both'], chainId: nu
     if (least > 0n && lag < least) throw new Error(`block ${BigInt(f!.number)} was served as final, ${lag} s behind the head`)
   }
   const low = finals.reduce((a, b) => (BigInt(b!.number) < BigInt(a!.number) ? b : a))!
-  if (BigInt(low.number) > head.number) throw new Error(`block ${BigInt(low.number)} was served as final, past the head`)
-  const fin = await client.getBlock({ blockNumber: BigInt(low.number) })
-  if (fin.hash.toLowerCase() !== low.hash.toLowerCase()) throw new Error(`block ${fin.number} is not the one that was served as final`)
-  const headers = new Map<bigint, Promise<Header>>([[fin.number, Promise.resolve(fin)]])
+  const number = BigInt(low.number)
+  if (number > head.number) throw new Error(`block ${number} was served as final, past the head`)
+  const fin = await client.getBlock({ blockNumber: number })
+  // Both of them, when they serve the same height, and the client the rest is read from, by its number too.
+  const others = [...finals.filter((f) => BigInt(f!.number) === number).map((f) => f!.hash), fin.hash]
+  if (fin.number !== number || others.some((h) => h.toLowerCase() !== low.hash.toLowerCase())) throw new Error(`block ${number} is not the one that was served as final`)
+  const headers = new Map<bigint, Promise<Header>>([[number, Promise.resolve(fin)]])
   const header = (n: bigint) => headers.get(n) ?? (headers.set(n, client.getBlock({ blockNumber: n })), headers.get(n)!)
-  return { number: fin.number, hash: fin.hash, timestamp: fin.timestamp, header }
+  return { number, hash: fin.hash, timestamp: fin.timestamp, header }
 }
 
 /** What is kept on a row between passes (StoredOp.stranded), so a restart goes on from there. */
@@ -183,10 +186,17 @@ export async function strandedVerdict(p: Asked): Promise<Verdict> {
   const count = { address: entryPoint, abi: entryPointV07Abi, functionName: 'getNonce' } as const
   const placeAt = async (key: bigint, blockNumber: bigint) => placeOf((await client.readContract({ ...count, args: [p.account, key], blockNumber })) as bigint)
 
-  /** The two providers have it too. One that says something else, or does not answer: nothing is written, and it is asked again. */
-  const both = async (what: string, method: string, params: unknown[], same: (x: never) => boolean) => {
+  /**
+   * The two providers have it too. One that says something else, or does not answer: nothing is written, and it is asked again.
+   * `old`: a state that not every node keeps, and one that does not can answer with nothing. When both say something else, what
+   * the search began with was read wrong.
+   */
+  const both = async (what: string, method: string, params: unknown[], same: (x: never) => boolean, old = false) => {
     const answers = await p.both(method, params).catch((e: Error) => { throw new Unanswered(e.message) })
-    if (!answers.length || !answers.every((x) => x !== null && same(x as never))) throw new Error(`two providers do not both have ${what}`)
+    if (old && answers.some((x) => x === null || x === '0x')) throw new Unanswered(`two providers do not both serve ${what}`)
+    const says = answers.map((x) => x !== null && same(x as never))
+    if (old && says.length && !says.includes(true)) throw new Lost(`two providers have another count than ${what}`)
+    if (!says.length || says.includes(false)) throw new Error(`two providers do not both have ${what}`)
   }
   const bothBlock = async (n: bigint) => {
     const h = await view.header(n)
@@ -195,8 +205,8 @@ export async function strandedVerdict(p: Asked): Promise<Verdict> {
   const bothReceipt = (tx: Hex, holds: (r: Receipt) => boolean) =>
     both(`the receipt of ${tx} as it was read`, 'eth_getTransactionReceipt', [tx], (r: { blockNumber: Hex; blockHash: Hex; transactionHash: Hex; logs: RpcLog[] }) =>
       holds({ blockNumber: BigInt(r.blockNumber), blockHash: r.blockHash, transactionHash: r.transactionHash, logs: r.logs.map((l) => formatLog(l) as Log) }))
-  const bothCount = (place: bigint, block: bigint) =>
-    both(`${place} as the next nonce at block ${block}`, 'eth_call', [{ to: entryPoint, data: encodeFunctionData({ ...count, args: [p.account, lane] }) }, numberToHex(block)], (x: Hex) => BigInt(x) === ((lane << 64n) | place))
+  const bothCount = (place: bigint, block: bigint, old = false) =>
+    both(`${place} as the next nonce at block ${block}`, 'eth_call', [{ to: entryPoint, data: encodeFunctionData({ ...count, args: [p.account, lane] }) }, numberToHex(block)], (x: Hex) => BigInt(x) === ((lane << 64n) | place), old)
 
   /** An event of its own hash is its landing, whatever else is true. One of another hash with its nonce took it: the EntryPoint takes each once. */
   const verdictOf = (e: OpEvent): Settled => (e.hash === hash ? { landed: e } : { over: 'RECON_NONCE_CONSUMED_BY_OTHER', why: `another op took its nonce in block ${e.block}` })
@@ -349,7 +359,7 @@ export async function strandedVerdict(p: Asked): Promise<Verdict> {
     // That count says of a known nonce that nothing took it. Of one that is not known, only that nothing is missing since the first one.
     if (nonce === undefined) {
       if (bare) await bothBlock(BigInt(mark.from))
-      const start = await bothCount(BigInt(mark.before), BigInt(mark.from) - 1n).catch((e) => { if (e instanceof Unanswered) return e; throw e })
+      const start = await bothCount(BigInt(mark.before), BigInt(mark.from) - 1n, true).catch((e) => { if (e instanceof Unanswered) return e; throw e })
       if (start) return { waits: `for two providers to serve how many ops the account had before block ${mark.from}` }
     }
     return { over: 'RECON_UNINCLUDABLE', why: burn ? `its position was burned in block ${burn.blockNumber}, and it did not land up to ${view.number}` : `nonce unspent at finalized block ${view.number}, past its on-chain expiry ${carried!.expiresAt}` }

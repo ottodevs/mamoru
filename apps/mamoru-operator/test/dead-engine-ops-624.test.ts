@@ -43,6 +43,13 @@ const logged = async (f: () => Promise<unknown>) => {
 }
 /** What is left of a search that did not hold together: why, and nothing it found. `said`: something had been said before. */
 const lost = (why: string, times = 1, said?: 'said') => ({ of: expect.any(String), lost: { why: expect.stringContaining(why), times, at: expect.any(Number), ...(said && { said: true as const }) } })
+/** The account's ops as the search gives them, less the ones in `at`. */
+const without = (w: World, at: number) => {
+  const c = w.op.client as { getLogs: (q: unknown) => Promise<{ blockNumber: bigint }[]> }
+  const read = c.getLogs
+  c.getLogs = async (q) => (await read(q)).filter((l) => l.blockNumber !== BigInt(at))
+  return () => void (c.getLogs = read)
+}
 /** The two providers, with `change` before the read of either. */
 const beforeBoth = (w: World, change: (method: string, params: unknown[]) => void) => {
   const c = w.op.client as { request: (q: { method: string; params: [{ method: string; params: unknown[] }] }) => Promise<unknown> }
@@ -425,13 +432,6 @@ describe('several attempts in one row (point 4)', () => {
 })
 
 describe('a page the provider lost (point 5)', () => {
-  /** The account's ops as the search gives them, less the ones in `at`. */
-  const without = (w: World, at: number) => {
-    const c = w.op.client as { getLogs: (q: unknown) => Promise<{ blockNumber: bigint }[]> }
-    const read = c.getLogs
-    c.getLogs = async (q) => (await read(q)).filter((l) => l.blockNumber !== BigInt(at))
-    return () => void (c.getLogs = read)
-  }
   test('a nonce missing between two, or after the last one: the whole read is thrown away', async () => {
     // Its revert is in that page: without the check it is closed as never landed, and the nonce it took is known to nobody.
     for (const own of [{ at: 45, success: false }, { at: 101, success: false }]) {
@@ -774,6 +774,14 @@ describe('an outcome is what two passes and two providers say, whole', () => {
     served()
     expect(await w.look()).toBe(1)
     expect(sent.code).toBe('RECON_UNINCLUDABLE')
+    // Nothing for an answer is no count either.
+    for (const none of [null, '0x']) {
+      const w = world()
+      const sent = w.dead()
+      w.chain.providers[1] = (a, m, [, at]) => (m === 'eth_call' && at === '0x0' ? none : a)
+      expect((await logged(w.settle)).join()).toContain('it waits for two providers to serve how many ops the account had before block 1')
+      expect(sent.stranded?.seen).toBeDefined()
+    }
     // One that serves another count is no wait: they do not agree.
     const x = world()
     x.dead()
@@ -787,6 +795,34 @@ describe('an outcome is what two passes and two providers say, whole', () => {
     // The block it was prepared in says where to begin, and not that nothing was missed since.
     const block = await after((w, sent) => (beforeBoth(w, (m, [, at]) => { if (m === 'eth_call' && at === numberToHex(29)) throw new Error('missing trie node') }), void Object.assign(sent, { prepareBlock: '30' })))
     expect(block.sent).toMatchObject(untouched)
+  })
+  test('both have another count before the search than the one it began with: it was read wrong, and the search starts over', async () => {
+    const w = world()
+    const sent = w.dead()
+    await w.look()
+    w.later()
+    // Every op of the account is there, and the count is one more than both say.
+    const add = (n: bigint) => (a: unknown, m: string, [, at]: unknown[]) => (m === 'eth_call' && at === '0x0' ? numberToHex(BigInt(a as string) + n) : a)
+    w.chain.providers[0] = w.chain.providers[1] = add(1n)
+    expect(await quiet(w.look)).toBe(0)
+    expect(sent.stranded).toEqual(lost('two providers have another count than 125 as the next nonce at block 0', 1, 'said'))
+    // The same again: a search later, and then not at once.
+    await quiet(w.settle)
+    expect(sent.stranded?.lost?.times).toBe(2)
+    w.chain.pages.length = 0
+    await quiet(w.look)
+    expect(w.chain.pages).toEqual([])
+    // Only one of them: they do not agree, and what was read stays.
+    const x = world()
+    const row = x.dead()
+    await x.look()
+    x.later()
+    x.chain.providers[1] = add(1n)
+    await quiet(x.look)
+    expect(row.stranded?.lost).toBeUndefined()
+    expect(row.stranded?.seen).toBeDefined()
+    x.chain.providers[1] = (a) => a
+    expect(await x.look()).toBe(1)
   })
   test('hashes written in capitals by one of them, or in one of the passes, are the same hashes', async () => {
     const loud = (r: { blockHash: string; transactionHash: string; logs: object[] }) => {
@@ -884,6 +920,30 @@ describe('an outcome is what two passes and two providers say, whole', () => {
     expect(sent.code).toBe('RECON_UNINCLUDABLE')
     expect(w.chain.pages.slice(1)).toEqual([[1n, 900n], [901n, 901n]])
   })
+})
+
+test('no pass moves the time of a row it does not settle: while it says OP_SIGNED, it is when it was signed', async () => {
+  // Its search waits, says something, is lost, is put off, ends as unknown.
+  const ways: ((w: World, sent: StoredOp) => unknown)[] = [
+    (w) => void (w.chain.final = 100n), () => {}, (w) => without(w, 40), (w) => beforeBoth(w, (_, [n]) => { if (n !== 'finalized') throw new Error('none') }), (_, sent) => void (sent.step = 'harvest'),
+  ]
+  const kept = new Set<string>()
+  for (const way of ways) {
+    const w = world()
+    const sent = w.dead()
+    const { updatedAt } = sent
+    way(w, sent)
+    for (let k = 0; k < 3; k++) {
+      const before = structuredClone(sent)
+      if ((await quiet(w.look)) > 0) break
+      expect(sent).toEqual({ ...before, ...(sent.stranded && { stranded: sent.stranded }), ...(sent.outcome && { outcome: 'unknown' }) })
+      expect(sent).toMatchObject({ updatedAt, code: 'OP_SIGNED', state: 'submitted' })
+      for (const x of Object.keys(sent.stranded ?? {})) kept.add(x)
+      if (sent.outcome) kept.add('outcome')
+      w.later()
+    }
+  }
+  expect([...kept].sort()).toEqual(['before', 'from', 'hash', 'lanes', 'logs', 'lost', 'of', 'outcome', 'seen', 'to'])
 })
 
 describe('the final block', () => {
@@ -1191,6 +1251,11 @@ describe('one pass', () => {
     // Two blocks behind the head, one of them can be past the head the operator reads from another.
     expect((await finalView(client, two(at(1_003n, -2), at(998n, 0)), 143)).number).toBe(998n)
     await expect(finalView(client, two(at(1_003n, -2), at(1_004n, -3)), 143)).rejects.toThrow('block 1003 was served as final, past the head')
+    // Two blocks of one height, whichever answers first; and the operator's own provider with the right hash under a higher number.
+    const other = { ...at(900n, 900), hash: hashOf(0xf1n) }
+    for (const pair of [[at(900n, 900), other], [other, at(900n, 900)]]) await expect(finalView(client, two(...pair), 8453)).rejects.toThrow('block 900 is not the one that was served as final')
+    const higher = { ...client, getBlock: async (q: never) => ({ ...(await client.getBlock(q)), ...((q as { blockNumber?: bigint }).blockNumber === 900n && { number: 950n }) }) } as unknown as typeof client
+    await expect(finalView(higher, two(at(900n, 900), at(900n, 900)), 8453)).rejects.toThrow('block 900 is not the one that was served as final')
   })
   test('an op of another sender in the answer: the read is refused', async () => {
     const { sent } = await after((w) => {

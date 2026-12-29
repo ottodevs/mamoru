@@ -227,6 +227,30 @@ test('every engine of the operator signs on lane 0, the one an old row without i
   expect(set).toEqual(['nonceLane: ENGINE_NONCE_LANE,'])
 })
 
+test('the row of a signed op is written again only when the op moves: its time stays the one of its code', () => {
+  const w = run()
+  const op = { opId: 'op-1', kind: 'enter_swap', state: 'signed', stateCode: 'OP_SIGNED', intent: { kind: 'enter_swap', pool: POOL, tokenIn: 'USDC', tokenOut: 'USDT', amountIn: 1n }, nonceKey: 0n, nonce: 1n, userOpHash: hashOf(1n) }
+  const other = { ...op, opId: 'op-2', nonce: 2n, userOpHash: hashOf(2n) }
+  const journal = { ops: [op] as object[] }
+  const runner = { engine: { journal, carried: () => [op], reranges: [], cfg: { policy } }, epoch: 3, run: 1, seen: new Map(), alias: new Map() }
+  const operator = w.operator() as unknown as { syncEngineOps(a: AccountState, r: object): void }
+  const at = Date.now()
+  try {
+    setSystemTime(new Date(at))
+    operator.syncEngineOps(w.acc, runner)
+    const row = w.acc.ops[0]!
+    expect(row).toMatchObject({ code: 'OP_SIGNED', updatedAt: new Date(at).toISOString() })
+    // The account goes on: another op is signed, and a later engine still watches this one.
+    setSystemTime(new Date(at + 60_000))
+    journal.ops.push(other)
+    operator.syncEngineOps(w.acc, runner)
+    operator.syncEngineOps(w.acc, { ...runner, engine: { ...runner.engine, journal: { ops: [] } }, run: 2, seen: new Map(), alias: new Map() })
+    expect(w.acc.ops).toMatchObject([{ updatedAt: new Date(at).toISOString() }, { updatedAt: new Date(at + 60_000).toISOString() }])
+    op.stateCode = 'BUNDLER_ACCEPTED'
+    operator.syncEngineOps(w.acc, runner)
+    expect(row).toMatchObject({ code: 'BUNDLER_ACCEPTED', updatedAt: new Date(at + 60_000).toISOString() })
+  } finally { setSystemTime() }
+})
 test('identical failures share a row, and an op in flight never does: a submitted row stands for one attempt', () => {
   const w = run()
   const journal = { ops: [] as object[] }
