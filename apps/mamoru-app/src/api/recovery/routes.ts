@@ -1,9 +1,9 @@
 import { Hono, type Context } from 'hono'
 import { getAddress, isAddress, isAddressEqual, toHex, type Hex } from 'viem'
 import { RECOVERY_REQUEST_REFUSALS, SUPPORTED_CHAINS, type Address, type RecoveryProgressView } from '@mamoru/domain'
-import { preparedModule, preparedWaitMismatch, recoveryHash, recoveryModules, setUpWaitSeconds } from '@mamoru/account/guardian'
+import { preparedModule, preparedWaitMismatch, recoveryHash, recoveryModule, setUpWaitSeconds } from '@mamoru/account/guardian'
 import { registryFor } from '@mamoru/registry'
-import { addressOrNull, parsePasskeyKey, RECOVERY_PROOF_MAX_AGE_MS, recoveryPasskeyOwner, recoveryRequestMessage, verifyRecoveryRequestProof } from '@mamoru/account/guardian/recovery'
+import { addressOrNull, parsePasskeyKey, RECOVERY_PROOF_MAX_AGE_MS, recoveryPasskeyOwner, verifyRecoveryRequestProof } from '@mamoru/account/guardian/recovery'
 import type { AppEnv } from '../context.ts'
 import { liveFunds, operatorUrlFor } from '../env.ts'
 import { apiError } from '../errors.ts'
@@ -16,6 +16,7 @@ import { guardianRecoveryOffered } from '../ops-flags.ts'
 import { verifyOpsRequest } from '@mamoru/operator-auth'
 import { BASE } from '../sleeves.ts'
 import { attemptOf, credentialFree, credentialOnSecondPasskey, nameNewPasskey, newPasskeyProof, recoveryOnSafe, unboundFinishedRecovery } from './binding.ts'
+import { recoveryWaitOf } from './wait.ts'
 
 // otto/mamoru#497: a recovery with the recovery file, which is a guardian of the account's recovery module
 // (otto/mamoru#512): after the module's wait a NEW passkey (its SafeWebAuthnSignerProxy, #496) becomes the owner, unless the live
@@ -53,6 +54,8 @@ type ChallengeRow = {
   passkey_x: string | null
   passkey_y: string | null
   prepare_id: string | null
+  /** The wait the challenge said (otto/mamoru#615). Null: from before it was kept. */
+  wait_seconds: number | null
 }
 
 function randomNonce(): string {
@@ -190,7 +193,8 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
     // can: it is public). With none on, or two, nothing recovers it: the wait of new set-ups, and the prepare says no.
     const on = await recoveryOnSafe(c, { chain_id: BASE, address: a.safe })
     if (on === 'unread') return apiError(c, 503, 'The account could not be read just now. Try again in a minute.', 'CHAIN_UNREADABLE')
-    const waitSeconds = on === 'none' ? setUpWaitSeconds(registryFor(BASE)) : on.waitSeconds
+    const waitSeconds = on === 'none' ? await recoveryWaitOf(c, BASE, recoveryModule(registryFor(BASE))) : on.waitSeconds
+    if (waitSeconds === null) return apiError(c, 503, 'The account could not be read just now. Try again in a minute.', 'CHAIN_UNREADABLE')
     const now = c.var.now().getTime()
     const db = c.env.DB
     // Swept for every account: unspent challenges, and spent ones that never named a passkey (a refused or failed prepare).
@@ -202,7 +206,7 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
     const nonce = randomNonce()
     const issuedAt = new Date(now).toISOString()
     const expiresAt = now + RECOVERY_CHALLENGE_TTL_MS
-    await db.prepare('INSERT INTO guardian_recovery_challenges (nonce, account_key, issued_at, expires_at) VALUES (?, ?, ?, ?)').bind(nonce, a.key, issuedAt, expiresAt).run()
+    await db.prepare('INSERT INTO guardian_recovery_challenges (nonce, account_key, issued_at, expires_at, wait_seconds) VALUES (?, ?, ?, ?, ?)').bind(nonce, a.key, issuedAt, expiresAt, waitSeconds).run()
     // rpId: the one the new passkey is created and asked with, and the one prepare verifies its assertion against.
     return c.json({ account: a.safe, chainIds: [BASE], domain: a.domain, waitSeconds, rpId: site(c).rpId, nonce, issuedAt, expiresAt: new Date(expiresAt).toISOString() }, 200, { 'cache-control': 'no-store' })
   })
@@ -233,12 +237,11 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
       .first<ChallengeRow>()
     if (!ch) return apiError(c, 404, 'That request is not known or was already used. Start again.', 'RECOVERY_CHALLENGE_NOT_FOUND')
     if (ch.expires_at < now) return apiError(c, 410, 'That request expired. Start again.', 'RECOVERY_CHALLENGE_EXPIRED')
-    // The text says one of the waits there are on this chain; below it must be the one of this account's module.
-    const said = (waitSeconds: number) => ({ domain: a.domain, account: a.safe, guardian, newOwner, chainIds: [BASE], waitSeconds, nonce: ch.nonce, issuedAt: ch.issued_at })
-    const waits = recoveryModules(registryFor(BASE)).map((m) => m.waitSeconds)
-    const signedWait = waits.find((s) => recoveryRequestMessage(said(s)) === proof.message) ?? waits[0]!
+    // The text says the wait of its challenge, and no other; below it must still be the one of this account's module.
+    const signedWait = ch.wait_seconds
+    if (signedWait === null) return apiError(c, 410, 'That request expired. Start again.', 'RECOVERY_CHALLENGE_EXPIRED')
     try {
-      await verifyRecoveryRequestProof({ message: proof.message, signature: proof.signature }, said(signedWait), now, RECOVERY_CHALLENGE_TTL_MS)
+      await verifyRecoveryRequestProof({ message: proof.message, signature: proof.signature }, { domain: a.domain, account: a.safe, guardian, newOwner, chainIds: [BASE], waitSeconds: signedWait, nonce: ch.nonce, issuedAt: ch.issued_at }, now, RECOVERY_CHALLENGE_TTL_MS)
     } catch (e) {
       return apiError(c, 400, e instanceof Error ? e.message : 'The signature does not check out.', 'RECOVERY_PROOF_REFUSED')
     }
