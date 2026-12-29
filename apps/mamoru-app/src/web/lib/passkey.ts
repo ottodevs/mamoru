@@ -25,7 +25,7 @@ export async function p256FromSpki(spki: ArrayBuffer | Uint8Array): Promise<{ x:
 export class PasskeyError extends Error {
   constructor(
     message: string,
-    /** This browser or authenticator cannot do it at all: another try gives the same. */
+    /** The same browser and authenticator would give the same again: another one is needed. */
     readonly unsupported = false,
   ) {
     super(message)

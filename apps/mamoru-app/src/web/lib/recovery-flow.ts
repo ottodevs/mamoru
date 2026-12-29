@@ -153,7 +153,7 @@ export function recoveryProblem(e: unknown, made: boolean): RecoveryProblem {
   if (code === 'RECOVERY_UNAVAILABLE' || code === 'OPERATOR_UNAVAILABLE') return { at: 'passkey', text: 'Mamoru did not answer, so nothing was sent. Try again.' }
   if (code === 'RECOVERY_EXPIRED' || code === 'RECOVERY_CHALLENGE_EXPIRED') return { at: 'passkey', text: 'The request took too long, so nothing was sent. Try again.' }
   if (code === 'RECOVERY_UNKNOWN') return { at: 'passkey', text: 'The answer was lost, so the request may have arrived. Try again: it is not sent twice.' }
-  if (code === 'PASSKEY_UNSUPPORTED') return { at: 'passkey', text: 'This browser cannot make the passkey. Open this page in another browser.' }
+  if (code === 'PASSKEY_UNSUPPORTED') return { at: 'passkey', text: 'No passkey Mamoru can use was made. Try another browser or another passkey manager.' }
   if (code === 'PASSKEY_FAILED') return { at: 'passkey', text: made ? 'The new passkey could not sign, so nothing was started. Try again.' : 'The new passkey could not be made. Try again.' }
   if (code === 'BUILD_MISMATCH') return { at: 'passkey', text: 'Mamoru prepared something other than this recovery, so nothing was signed. Reload the page and try again.' }
   if (code === 'RECOVERY_TARGET_REFUSED') return { at: 'passkey', text: 'One network could not take the request, so nothing was sent. Try again later.' }

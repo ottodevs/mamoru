@@ -11,6 +11,7 @@ type Listed = ReturnType<typeof request>
 type Held = { requests?: Listed[]; answer?: Promise<void>; open?: () => void }
 
 const band = (page: Page) => page.getByTestId('recovery-note')
+const signature = (page: Page) => page.getByRole('region', { name: 'Needs your signature' })
 /** What the watch lists from now on, and the page's own read of it five minutes later. */
 async function lists(page: Page, requests: Listed[]) {
   await page.evaluate((r) => {
@@ -32,8 +33,11 @@ async function home(page: Page, first: Listed) {
     },
     [[first], true] as const,
   )
-  await page.goto('/?recovery=base')
+  await page.goto('/?recovery=base&security=l0')
   await expect(band(page)).toBeVisible()
+  // One notice at a time: a signature and the account's security wait too, and neither shows.
+  await expect(signature(page)).toHaveCount(0)
+  await expect(page.getByTestId('security-note')).toHaveCount(0)
 }
 const answer = (page: Page) => page.evaluate(() => (globalThis as { fixtureRecovery?: Held }).fixtureRecovery!.open!())
 async function approve(page: Page) {
@@ -49,10 +53,15 @@ test('cancelled: it says so until Security is opened, and then the band goes', a
   await expect(band(page)).toContainText('Cancelled on Base.')
   await expect(page.getByTestId('recovery-cancel')).toHaveCount(0)
   await page.getByTestId('recovery-security').click()
+  await expect(page.getByTestId('security-panel')).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(page.getByTestId('security-panel')).toHaveCount(0)
+  // The watch still lists it, and it is no alarm: the next notice has the place.
+  await expect(signature(page)).toBeVisible()
   await expect(band(page)).toHaveCount(0)
 })
 
-test('another request takes its place while the passkey is asked: a new alarm, and the first cancel is never said', async ({ page }) => {
+test('another request takes its place while the cancel is sent: a new alarm, and the first cancel is never said', async ({ page }) => {
   await home(page, request(6))
   await approve(page)
   await lists(page, [request(9)])
