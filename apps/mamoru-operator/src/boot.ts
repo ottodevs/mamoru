@@ -9,7 +9,7 @@ import { LIVE_CAP_USDC } from '@mamoru/account/live'
 import { assertPolicyChain, bridgeStuckAfterOf, conservadorLabV4, conservadorLabV5, conservadorLabV6, conservadorLabV7, conservadorLabV8, conservadorLabV9, conservadorLiveV4, conservadorLiveV5, conservadorLiveV6, conservadorLiveV7, conservadorLiveV8, conservadorLiveV9, liveWmonUsdcMonadV6, MONAD_LAB_POLICIES, oneAuthV4Deployment, POLICIES, withActionPolicy, withTestOverrides, V4_GAS_CAPS, V4_POOLS, V6_POOLS, V8_POOLS, V9_POOLS, type PolicyVersion } from '@mamoru/policy'
 import { monadV6Deployed } from '@mamoru/account/remote'
 import { teamSafesFromEnv, type TeamSafeIds } from '@mamoru/account/team-safe'
-import { TEAM_SAFE_READ_MS, TeamSafeReads, teamSafesDiffer } from './team-safe.ts'
+import { TEAM_SAFE_READ_MS, TeamSafeReads, teamSafesDiffer, teamSafesLost } from './team-safe.ts'
 import { RemotePeer } from './remote-peer.ts'
 import { rpcBudget } from './budget.ts'
 import { startLiveBundler } from './bundler.ts'
@@ -1033,6 +1033,7 @@ export async function bootOperator(o: BootOptions) {
   // otto/mamoru#615: the team's Safe as a guardian. Unset: not offered, and nothing of it runs. A value that cannot be read stops the
   // start. Good only when it is on every network served from here: on Base also on the peers', read by this operator itself.
   const teamSafes = teamSafesFromEnv(process.env)
+  for (const why of teamSafesLost(Object.values(store.state.accounts), teamSafes)) logErr('[alert]', why)
   const teamSafe = teamSafes ? new TeamSafeReads(teamSafes, [{ chainId, client, registry }, ...(remotePeers[BRIDGE_MONAD_CHAIN_ID] ? [{ chainId: BRIDGE_MONAD_CHAIN_ID, client: monadClient, registry: monadRegistry }] : [])]) : null
   let teamSafesSaid: string | null = null
   const onTeamSafes = (app: TeamSafeIds | null) => {

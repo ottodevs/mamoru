@@ -14,6 +14,7 @@ import { fetchRefs, isAncestor, revParse } from './lib/git.ts'
 import { appendReleaseLog } from './lib/release-log.ts'
 import { currentVersionId, deploy, describeFailure, rollbackCommand } from './lib/wrangler.ts'
 import { smokeTest, printSmoke, shellAsset } from './lib/smoke.ts'
+import { appTeamProblem } from './lib/team-safe.ts'
 
 const root = new URL('../../', import.meta.url).pathname
 const stableAppDir = `${root}apps/mamoru-app`
@@ -51,6 +52,12 @@ const expected = parsedArgs.expected
 const target = betaTarget({ beta: sha, betaIsOnMain: sha === main || (await isAncestor(root, sha, main)), ...(expected ? { expected } : {}) })
 if (!target.ok) {
   console.error(`refusing: ${target.reason}`)
+  process.exit(1)
+}
+// otto/mamoru#615: never a browser that does not know the team's Safe the Worker or the operators have.
+const team = await appTeamProblem(stableAppDir, 'beta')
+if (team) {
+  console.error(`refusing: ${team}`)
   process.exit(1)
 }
 console.log(`deploying origin/beta at ${sha.slice(0, 7)} from a clean snapshot`)

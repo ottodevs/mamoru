@@ -11,7 +11,8 @@ import { Operator, type OperatorConfig } from '../src/operator.ts'
 import type { Relayer } from '../src/relayer.ts'
 import type { AccountState, StateStore } from '../src/state.ts'
 import { operatorSignature, startServer } from '../src/server.ts'
-import { TEAM_SAFE_ANSWER_MS, TEAM_SAFE_FRESH_MS, TEAM_SAFE_GOOD_MS, TEAM_SAFE_READ_MS, TEAM_SAFE_WAIT_MS, teamSafeIdsOf, TeamSafeReads, teamSafesDiffer } from '../src/team-safe.ts'
+import { shortAddress } from '../src/metrics.ts'
+import { TEAM_SAFE_ANSWER_MS, TEAM_SAFE_FRESH_MS, TEAM_SAFE_GOOD_MS, TEAM_SAFE_READ_MS, TEAM_SAFE_WAIT_MS, teamSafeIdsOf, TeamSafeReads, teamSafesDiffer, teamSafesLost } from '../src/team-safe.ts'
 import { approve } from './recovery-fork-world.ts'
 
 // otto/mamoru#615: the team's Safe as a guardian, asked for by name, beside the recovery file or alone. The same on forks, with a
@@ -265,7 +266,7 @@ describe("the reads of the team's Safe, and what the status says of it (#615)", 
     w.team!.modules = [stranger]
     await w.teams!.read()
     await w.teams!.read()
-    expect(w.alerts).toEqual([expect.stringContaining(`${TEAM} on chain 8453: it has a module on`)])
+    expect(w.alerts).toEqual([expect.stringContaining(`${shortAddress(TEAM)} on chain 8453: it has a module on`)])
     expect(w.alerts[0]).toContain('Until it is as it should be it is offered to nobody, and no account that has it counts it as a way back')
     // Not read for hours after that: what was said still stands.
     w.team!.unread = true
@@ -558,9 +559,21 @@ describe("the reads of the team's Safe, and what the status says of it (#615)", 
     }
     // Each difference once.
     expect(alerts).toHaveLength(5)
-    expect([alerts[3], alerts[4]]).toEqual([expect.stringContaining(`before ${other.address.toLowerCase()}`), expect.stringContaining(`of beta ${one.address.toLowerCase()}`)])
+    expect([alerts[3], alerts[4]]).toEqual([expect.stringContaining(`before ${shortAddress(other.address.toLowerCase())}`), expect.stringContaining(`of beta ${shortAddress(one.address.toLowerCase())}`)])
+    // The same again after they were the same: said again. One whose alert was not given is said at the next, and stops nothing meanwhile.
     reads.compare(ids)
     expect(reads.offered(TEAM_SAFE)).toEqual(TEAM_SAFE)
+    let down = false
+    const again = new TeamSafeReads(teams, w.teams!.chains, (t) => {
+      if (down) throw new Error('no route to the alerts')
+      alerts.push(t)
+    }, () => w.clock.now)
+    await again.read()
+    for (const [app, broken, told] of [[null, false, 6], [ids, false, 6], [null, true, 6], [null, false, 7], [null, false, 7]] as const) {
+      down = broken
+      again.compare(app)
+      expect([alerts.length, again.offered(TEAM_SAFE)]).toEqual([told, app ? TEAM_SAFE : null])
+    }
     w.teams!.compare({ current: null, beta: null, former: [ids.current!] })
     expect([await status(w), await code(w.guardian.prepareSetup(recorded, { team: true }))]).toEqual([expect.objectContaining({ offered: false }), 'TEAM_NOT_OFFERED'])
   })
@@ -578,7 +591,7 @@ describe("the reads of the team's Safe, and what the status says of it (#615)", 
     const nine = teamSafe(TEAM_OWNERS, 9n)
     const [a, b] = [teamSafeIds(teams).current!, `${stranger.toLowerCase()}:${'0c'.repeat(8)}`]
     expect([teamSafesDiffer(null, null), teamSafesDiffer(null, none)]).toEqual([null, null])
-    for (const app of [{ ...none, current: a }, { ...none, beta: a }, { ...none, former: [a] }]) expect(teamSafesDiffer(null, app)).toContain(TEAM.toLowerCase())
+    for (const app of [{ ...none, current: a }, { ...none, beta: a }, { ...none, former: [a] }]) expect(teamSafesDiffer(null, app)).toContain(shortAddress(TEAM.toLowerCase()))
     expect(teamSafesDiffer({ ...none, former: [TEAM_SAFE, nine] }, { ...none, former: teamSafeIds({ ...none, former: [nine, TEAM_SAFE] }).former.reverse() })).toBeNull()
     expect(teamSafeIdsOf({ teamSafes: { current: a, beta: null, former: [b] } })).toEqual({ current: a, beta: null, former: [b] })
     const wrong = [{ ...none, current: TEAM }, { ...none, current: TEAM.toLowerCase() }, { current: a, former: [] }, { current: a, beta: null }, { ...none, former: [b, 1] }, { ...none, beta: 1 }, { beta: null, former: [] }]
@@ -642,7 +655,7 @@ describe('the one of beta starts with one signer and grows to two, at the same a
     // What the chain has is now right for one of them only.
     w.team!.nonce = 1n
     await w.teams!.read()
-    expect(w.alerts).toEqual([expect.stringContaining(TEAM), expect.stringContaining(ONE.address)])
+    expect(w.alerts).toEqual([expect.stringContaining(shortAddress(TEAM)), expect.stringContaining(shortAddress(ONE.address))])
     expect((await w.guardian.status({ ...recorded })).state === 'deployed' && (await status(w))).toMatchObject({ on: true, address: TEAM.toLowerCase(), independent: true })
   })
 
@@ -1081,6 +1094,28 @@ describe('the account record with the team on it, operator (#615)', () => {
       expect(await why(known.op.prepareGuardianRemove(ctx, { guardian: FILE }))).toEqual(['GUARDIAN_KEPT', expect.not.stringContaining('does not know')])
       expect([d.w.sent, known.w.sent]).toEqual([[], []])
     })
+  })
+
+  test("a Safe of the team that is on an account is kept as the team's, for the start that has no value for it any more (#613)", async () => {
+    const at = TEAM.toLowerCase()
+    const d = operator({ on: [] })
+    await d.add({ team: true })
+    expect(d.acc.teamGuardians).toEqual([at])
+    expect(teamSafesLost([d.acc], teams)).toEqual([])
+    // Moved to the former ones it is still the team's. In none of the three it is not, and that is said once for each Safe.
+    expect(teamSafesLost([d.acc], { current: null, beta: null, former: [teams.current!] })).toEqual([])
+    for (const none of [null, { current: null, beta: ONE, former: [] }]) expect(teamSafesLost([d.acc, { accountKey: 'other', teamGuardians: [at] }, { accountKey: 'z' }], none)).toEqual([`${shortAddress(at)}, the team's guardian of 2 account(s), is in no MAMORU_TEAM_SAFE*, and to them nobody knows it: put it in MAMORU_TEAM_SAFE_FORMER. k other`])
+    // Started without it: a guardian nobody knows, and the record of whose it was stays while it is there.
+    const after = operator({ ...has(TEAM), teams: undefined })
+    after.acc.teamGuardians = [at]
+    expect(await after.op.guardianStatus(ctx)).toMatchObject({ foundGuardians: [at] })
+    expect(after.acc.teamGuardians).toEqual([at])
+    await after.op.submitGuardianRemove(ctx, approve(live, await after.op.prepareGuardianRemove(ctx, { guardian: TEAM })))
+    expect(after.acc).not.toHaveProperty('teamGuardians')
+    // Beside the file, which is what the record of the account names.
+    const both = operator(has(FILE, TEAM), { guardian: FILE })
+    await both.op.guardianStatus(ctx)
+    expect(both.acc.teamGuardians).toEqual([at])
   })
 
   test('the file on record is never replaced: neither the one set at creation nor a later one', async () => {

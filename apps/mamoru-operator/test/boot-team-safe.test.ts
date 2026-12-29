@@ -2,7 +2,7 @@
 // own RPC proxy, all of it from one block, and it is offered only once the app says the same one.
 import { afterAll, afterEach, describe, expect, test } from 'bun:test'
 import { randomBytes } from 'node:crypto'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { decodeFunctionData, encodeFunctionResult, getAddress, isAddressEqual, pad, zeroAddress, type Hex } from 'viem'
@@ -85,9 +85,11 @@ function app(teamSafes: TeamSafeIds) {
   return `http://127.0.0.1:${server.port}/`
 }
 
-const boot = async (chainId: number, o: { nonce?: bigint; settingsUrl?: string } = {}) => {
+const boot = async (chainId: number, o: { nonce?: bigint; settingsUrl?: string; accounts?: Record<string, unknown> } = {}) => {
   const n = node(chainId, o.nonce)
-  const op = await bootOperator({ rpcUrl: n.url, secret, stateDir: mkdtempSync(join(tmpdir(), `mamoru-boot-team-${chainId}-`)), port: 0, ...(o.settingsUrl ? { settingsUrl: o.settingsUrl } : {}), policyId: chainId === 143 ? 'lab-wmon-usdc-monad-v1' : 'conservador-live-v2' })
+  const stateDir = mkdtempSync(join(tmpdir(), `mamoru-boot-team-${chainId}-`))
+  if (o.accounts) writeFileSync(join(stateDir, 'accounts.json'), JSON.stringify({ accounts: o.accounts }))
+  const op = await bootOperator({ rpcUrl: n.url, secret, stateDir, port: 0, ...(o.settingsUrl ? { settingsUrl: o.settingsUrl } : {}), policyId: chainId === 143 ? 'lab-wmon-usdc-monad-v1' : 'conservador-live-v2' })
   stops.push(op.stop)
   return { ...n, reads: op.operator.cfg.teamSafe }
 }
@@ -110,6 +112,24 @@ for (const [chainId, registry] of [[8453, baseRegistry], [143, monadRegistry]] a
         const { reads } = await boot(chainId, o)
         await reads!.read(60_000)
         expect([reads!.standing(TEAM), reads!.offered(TEAM)]).toEqual([standing, null])
+      }
+    })
+
+    test('taken out while an account has it: said at the start, and the operator starts (#613)', async () => {
+      const ctx = { accountKey: 'k', chainId, address: `0x${'5a'.repeat(20)}`, owners: [], saltNonce: '7', passkey: { credentialId: 'unit', x: '0x1', y: '0x1' } }
+      const accounts = { k: { accountKey: 'k', ctx, trusted: false, active: false, grants: [], revoked: [], managedTokenIds: [], depositsAfter: '0', historyFromBlock: '0', epoch: 0, ops: [], seq: 0, teamGuardians: [TEAM.address.toLowerCase()] } }
+      const said: string[] = []
+      const log = console.error
+      console.error = (...a: unknown[]) => void said.push(a.join(' '))
+      try {
+        await boot(chainId, { accounts })
+        expect(said.filter((l) => l.includes('MAMORU_TEAM_SAFE_FORMER'))).toEqual([expect.stringMatching(/^\[alert\] 0x[0-9a-f]{6}…[0-9a-f]{6}, the team's guardian of 1 account\(s\), .* k$/)])
+        said.length = 0
+        process.env.MAMORU_TEAM_SAFE = teamSafeConfig(TEAM)
+        await boot(chainId, { accounts })
+        expect(said.filter((l) => l.includes('MAMORU_TEAM_SAFE_FORMER'))).toEqual([])
+      } finally {
+        console.error = log
       }
     })
 
