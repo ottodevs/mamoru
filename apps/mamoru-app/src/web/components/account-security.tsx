@@ -12,6 +12,8 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { ApiRequestError, useApi, type ApiClient } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
+import { loaded, loadAccountSecurityLib, loadGuardianLib, signingCodeFailed } from '../lib/signing-code.ts'
+import { useSigningCode } from '../lib/use-signing-code.ts'
 import type { CreatedPasskey, ReadyAdd, ReadyCancel, ReadyFollow } from '../lib/account-security.ts'
 import type { GuardianToSign, ReadyGuardian, SetupChecked } from '../lib/guardian.ts'
 import type { SecondPasskey } from '../lib/second-passkey.ts'
@@ -30,7 +32,6 @@ import '../security.css'
 // The actions' code (viem, the Safe builders) loads when the panel opens, so none of it is in the first paint; the buttons
 // wait for it, so a tap calls it with no await before the passkey prompt (WebKit's user activation).
 type Lib = typeof import('../lib/account-security.ts')
-const lib = (): Promise<Lib> => import('../lib/account-security.ts')
 
 export const securityCopy = {
   title: 'Security',
@@ -146,6 +147,7 @@ export const securityCopy = {
   cancelled: 'Recovery cancelled.',
   // Steps.
   readingAccount: 'Reading your account',
+  loadingCode: 'Loading',
   waitingWallet: 'Waiting for your wallet',
   // otto/mamoru#593: a wallet connected over WalletConnect (a phone) signs in its own app.
   waitingWalletApp: 'Approve in your wallet app',
@@ -168,6 +170,7 @@ export const securityCopy = {
   notDeployed: 'Your account is not on chain yet. Its security shows after your first deposit.',
   notRead: 'Could not read your account just now.',
   retry: 'Try again',
+  reload: 'Reload',
   foot: 'Read from your account on Base.',
 }
 
@@ -455,17 +458,17 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
   shownPasskey.current ??= session?.passkeyRef
   const fileOffered = recoveryOffered(session)
   const gate = useRef(0)
-  const [mod, setMod] = useState<Lib | null>(null)
+  const [mod, setMod] = useState<Lib | null>(() => loaded().account ?? null)
   const [modFailed, setModFailed] = useState(false)
   // The guardian steps' code too, loaded before any tap: no await may sit between a tap and its passkey prompt (WebKit).
-  const [glib, setGlib] = useState<typeof import('../lib/guardian.ts') | null>(null)
+  const [glib, setGlib] = useState<typeof import('../lib/guardian.ts') | null>(() => loaded().guardian ?? null)
   useEffect(() => {
     let live = true
-    lib().then(
+    loadAccountSecurityLib().then(
       (m) => live && setMod(m),
       () => live && setModFailed(true),
     )
-    import('../lib/guardian.ts').then(
+    loadGuardianLib().then(
       (m) => live && setGlib(m),
       () => undefined,
     )
@@ -488,20 +491,24 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
   const credential = storedCredential(accountKey)
   const can = act && !!address && !busy
   // Every action but the backup tick is approved by the account's passkey: without its credential on this device, none starts.
-  const canSign = can && !!mod && !!glib && !!credential
+  // otto/mamoru#632: a tap that only opens a form or prepares (its code is awaited inside) is not held off for its code.
+  const canStart = can && !!credential
+  const canSign = canStart && !!mod && !!glib
+  // Each approval waits only for the module it runs: the account-security one (follow, cancel, signer, passkey), the guardian one (team, Safe).
+  const canApprove = canStart && !!mod
   const oneSignature = sec.threshold === 1
 
   /**
    * One step; a result that lands after the panel closed (or a newer step) is dropped. A passkey prompt that was closed or
    * failed opens the passkey dialog (with `retry`, the same step again from its tap) and leaves the item as it was.
    */
-  const step = async (item: Run['item'], what: string, fn: () => Promise<Flow>, err: (e: unknown) => string = errorText, retry?: () => void, back: Flow = { kind: 'idle' }) => {
+  const step = async (item: Run['item'], what: string, fn: (live: () => boolean) => Promise<Flow>, err: (e: unknown) => string = errorText, retry?: () => void, back: Flow = { kind: 'idle' }) => {
     const id = ++gate.current
     const of = now.current.waitingId
     setRun({ item, flow: { kind: 'busy', what } })
     try {
       // fn runs synchronously up to its first await: a passkey prompt inside it starts straight from the tap.
-      const next = await fn()
+      const next = await fn(() => gate.current === id)
       if (gate.current === id) setRun({ item, flow: next })
     } catch (e) {
       if (gate.current !== id) return
@@ -731,8 +738,11 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
     step(
       'safe',
       securityCopy.checkingSafe,
-      async () => {
-        const g = await import('../lib/guardian.ts')
+      async (live) => {
+        const g = await loadGuardianLib()
+        setGlib(g)
+        // Left (closed, another step, another account) while the code came: nothing is asked of the API.
+        if (!live()) return { kind: 'idle' }
         return { kind: 'guardian-ready', ready: g.alongWith(await g.prepareSafeGuardian(accountKey, address, safeInput), facts.on) }
       },
       guardianError,
@@ -918,7 +928,7 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
               approveBody: securityCopy.fileApprove,
               onBack: () => setFileSetup(false),
               prepare: async (file, password) => {
-                const g = await import('../lib/guardian.ts')
+                const g = await loadGuardianLib()
                 const ready = await rereads(async () => g.alongWith(await g.prepareGuardianSetup(accountKey, safe, file, password), now.current.on))
                 return {
                   expiresAt: ready.prepared.expiresAt,
@@ -962,9 +972,9 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
   const lifts = missing && then > sec.level ? securityCopy.lifts(securityCopy.levels[then]) : undefined
   // Out of order: the ink fills now, the level's name waits for what the rule asks.
   const early = at === 'passkey-backup' && !lifts && sec.level < 2 && sec.reason !== 'unknown-guardian' ? securityCopy.early(!sec.secondSigner && !sec.recoveryFile ? securityCopy.needEither : !sec.secondSigner ? securityCopy.needSigner : securityCopy.needRecovery) : null
-  const approveButton = (onClick: () => unknown, testid: string) => (
+  const approveButton = (onClick: () => unknown, testid: string, guardian = false) => (
     <div className="ink-acts">
-      <button type="button" className="ink-act" disabled={!canSign} onClick={() => void onClick()} data-testid={testid}>
+      <button type="button" className="ink-act" disabled={!(guardian ? canSign : canApprove)} onClick={() => void onClick()} data-testid={testid}>
         {securityCopy.approve}
       </button>
     </div>
@@ -1063,7 +1073,7 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
           <>
             <p>{securityCopy.confirmPasskeyBody}</p>
             <div className="ink-acts">
-              <button type="button" className="ink-act" disabled={!canSign} onClick={() => void confirmPasskey(signerFlow.created)} data-testid="security-confirm-passkey">
+              <button type="button" className="ink-act" disabled={!canApprove} onClick={() => void confirmPasskey(signerFlow.created)} data-testid="security-confirm-passkey">
                 {securityCopy.confirmPasskey}
               </button>
             </div>
@@ -1117,7 +1127,7 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
               {n}
             </p>
           ))}
-          {approveButton(() => (teamFlow.kind === 'guardian-ready' ? approveTeam(guardianFlow.ready) : approveSafe(guardianFlow.ready)), teamFlow.kind === 'guardian-ready' ? 'security-team-approve' : 'security-safe-approve')}
+          {approveButton(() => (teamFlow.kind === 'guardian-ready' ? approveTeam(guardianFlow.ready) : approveSafe(guardianFlow.ready)), teamFlow.kind === 'guardian-ready' ? 'security-team-approve' : 'security-safe-approve', true)}
         </div>
       ) : guardianFlow.kind === 'busy' ? null : (
         <div className="ink-ways">
@@ -1143,7 +1153,7 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
                 <h4>{securityCopy.file}</h4>
                 <p>{securityCopy.fileSub}</p>
               </div>
-              <button type="button" className="ink-act ink-sm" disabled={!canSign || settling} onClick={() => setFileSetup(true)} data-testid="security-set-up-file">
+              <button type="button" className="ink-act ink-sm" disabled={!canStart || settling} onClick={() => setFileSetup(true)} data-testid="security-set-up-file">
                 {securityCopy.setUpFile}
               </button>
             </div>
@@ -1169,7 +1179,7 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
           ) : null}
           {!canAdd || facts.own || facts.team?.on ? null : (
             <div className="ink-more">
-              <button type="button" className="ink-lk" disabled={!canSign || settling} aria-expanded={safeOpen} onClick={() => setSafeOpen((o) => !o)} data-testid="security-use-safe">
+              <button type="button" className="ink-lk" disabled={!canStart || settling} aria-expanded={safeOpen} onClick={() => setSafeOpen((o) => !o)} data-testid="security-use-safe">
                 {securityCopy.advanced}
               </button>
               {safeOpen ? (
@@ -1185,7 +1195,7 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
                   <p className="ink-note">{securityCopy.safeIntro}</p>
                   <div className="ink-row">
                     <input id="sec-safe" type="text" inputMode="text" autoComplete="off" spellCheck={false} placeholder="0x…" value={safeInput} onChange={(e) => setSafeInput(e.target.value)} data-testid="security-safe-input" />
-                    <button type="submit" className="ink-alt ink-sm" disabled={!canSign || settling || safeInput.trim().length < 42} data-testid="security-safe-check">
+                    <button type="submit" className="ink-alt ink-sm" disabled={!canStart || settling || safeInput.trim().length < 42} data-testid="security-safe-check">
                       {securityCopy.safeCheck}
                     </button>
                   </div>
@@ -1253,6 +1263,8 @@ export function SecurityPanelHost({ accountKey, address, passkeyBackup, readOnly
   const wallets = useInjectedWallets()
   const walletConnect = useWalletConnectId()
   const read = useAccountSecurity(open ? accountKey : undefined, passkeyBackup, address)
+  // otto/mamoru#632: the body mounts once its code is here, so none of its buttons is drawn off to wake up by itself.
+  const code = useSigningCode(open)
   const sec = read.sec
   const changed = () => {
     void qc.invalidateQueries({ queryKey: queryKeys.guardianStatus(accountKey) })
@@ -1260,7 +1272,20 @@ export function SecurityPanelHost({ accountKey, address, passkeyBackup, readOnly
   }
   return (
     <Modal open={open} onClose={closeSecurityPanel} title={securityCopy.title} sheet={sec?.known === true}>
-      {sec?.known ? (
+      {sec?.known && !code.ready ? (
+        code.failed ? (
+          <div className="grid gap-3" data-testid="security-code-failed">
+            <p className="m-0">{signingCodeFailed}</p>
+            <div>
+              <button type="button" className="chipbtn" onClick={() => location.reload()}>
+                {securityCopy.reload}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <Waiting>{securityCopy.loadingCode}</Waiting>
+        )
+      ) : sec?.known ? (
         <SecurityPanelBody sec={sec} facts={read.facts} accountKey={accountKey} address={address} act={!readOnly} wallets={wallets} walletConnect={walletConnect} onChanged={changed} onClose={closeSecurityPanel} />
       ) : read.pending ? (
         <Waiting>{securityCopy.readingAccount}</Waiting>

@@ -17,12 +17,13 @@ import { storedCredential } from '../lib/passkey-sign.ts'
 import type { ReadyRemoval } from '../lib/signers.ts'
 import { passkeyProblemCopy, passkeyProblemOf } from './passkey-problem.tsx'
 import { networkName, openSecurityPanel, recoveryFacts, recoveryOffered } from './account-security.tsx'
+import { loadAccountSecurityLib, loadedSignersLib, loadSignersLib } from '../lib/signing-code.ts'
 import { Modal, Waiting } from './ui.tsx'
 import '../signers.css'
 
 type Lib = typeof import('../lib/signers.ts') & Pick<typeof import('../lib/account-security.ts'), 'nextFollow' | 'approveFollow'>
 const lib = async (): Promise<Lib> => {
-  const [s, a] = await Promise.all([import('../lib/signers.ts'), import('../lib/account-security.ts')])
+  const [s, a] = await Promise.all([loadSignersLib(), loadAccountSecurityLib()])
   return { ...s, nextFollow: a.nextFollow, approveFollow: a.approveFollow }
 }
 
@@ -117,7 +118,7 @@ export function SignersList({ accountKey, address, status, act, onChanged, guard
   const api = useApi()
   const [target, setTarget] = useState<Signer | null>(null)
   const [flow, setFlow] = useState<Flow | null>(null)
-  const [mod, setMod] = useState<Lib | null>(null)
+  const [mod, setMod] = useState<Lib | null>(loadedSignersLib)
   const gate = useRef(0)
   useEffect(() => {
     let live = true
@@ -141,11 +142,11 @@ export function SignersList({ accountKey, address, status, act, onChanged, guard
     setTarget(null)
     setFlow(null)
   }
-  const step = async (what: string, fn: () => Promise<Flow>, follow = false) => {
+  const step = async (what: string, fn: (live: () => boolean) => Promise<Flow>, follow = false) => {
     const id = ++gate.current
     setFlow({ kind: 'busy', what })
     try {
-      const next = await fn()
+      const next = await fn(() => gate.current === id)
       if (gate.current === id) setFlow(next)
     } catch (e) {
       const p = passkeyProblemOf(e)
@@ -172,10 +173,14 @@ export function SignersList({ accountKey, address, status, act, onChanged, guard
     const v = removalVerdict(status, me, { kind: s.kind === 'recovery-file' ? 'recovery-file' : 'owner', address: s.address }, false)
     setFlow(v.ok ? { kind: 'confirm', typed: '' } : { kind: 'refused', text: v.message, stays: v.code === 'SIGNER_FIRST_PASSKEY' })
   }
+  const ensure = async (): Promise<Lib> => mod ?? (await lib().then((m) => (setMod(m), m)))
+  // otto/mamoru#632: this tap only prepares (no passkey): when the code is still on its way, it is kept and waits for it, busy.
   const prepare = (s: Signer) =>
-    mod &&
     address &&
-    step(signersCopy.preparing, async () => {
+    step(signersCopy.preparing, async (live) => {
+      const mod = await ensure()
+      // The dialog was closed (or the account changed) while the code came: no prepare goes out for it.
+      if (!live()) return { kind: 'confirm', typed: '' }
       const ready =
         s.kind === 'recovery-file'
           ? await mod.prepareFileRemoval(api, accountKey, address, s.address as Address, status.state === 'deployed' ? (status.guardians as Address[]) : [])
@@ -203,7 +208,8 @@ export function SignersList({ accountKey, address, status, act, onChanged, guard
   const retryFollow = () => mod && address && step(signersCopy.preparing, () => followOrDone(mod, address, signersCopy.removed), true)
 
   const after = target && flow?.kind === 'confirm' ? removalVerdict(status, me, { kind: target.kind === 'recovery-file' ? 'recovery-file' : 'owner', address: target.address }, false) : null
-  const canSign = act && !!address && !!mod && !!credential
+  const canPrepare = act && !!address && !!credential
+  const canSign = canPrepare && !!mod
 
   return (
     <div className="sgn" data-testid="signers">
@@ -266,7 +272,7 @@ export function SignersList({ accountKey, address, status, act, onChanged, guard
                   <input type="text" autoComplete="off" autoCapitalize="characters" spellCheck={false} value={flow.typed} onChange={(e) => setFlow({ kind: 'confirm', typed: e.target.value })} data-testid="signer-confirm-input" />
                 </label>
                 <div className="flex flex-wrap gap-2 pt-1">
-                  <button type="button" className="act" disabled={flow.typed.trim().toUpperCase() !== REMOVE_WORD || !canSign} onClick={() => void prepare(target)} data-testid="signer-confirm">
+                  <button type="button" className="act" disabled={flow.typed.trim().toUpperCase() !== REMOVE_WORD || !canPrepare} onClick={() => void prepare(target)} data-testid="signer-confirm">
                     {signersCopy.next}
                   </button>
                   <button type="button" className="chipbtn" onClick={close} data-testid="signer-keep">
@@ -352,5 +358,5 @@ export function SignersSetting({ accountKey, address, act = true }: { accountKey
       </div>
     )
   }
-  return <SignersList guardiansOffered={recoveryOffered(qc.getQueryData<SessionView>(queryKeys.session))} accountKey={accountKey} address={address} status={status} act={act} onChanged={changed} />
+  return <SignersList key={`${accountKey}:${address.toLowerCase()}`} guardiansOffered={recoveryOffered(qc.getQueryData<SessionView>(queryKeys.session))} accountKey={accountKey} address={address} status={status} act={act} onChanged={changed} />
 }

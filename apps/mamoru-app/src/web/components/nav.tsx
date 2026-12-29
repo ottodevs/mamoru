@@ -2,12 +2,14 @@
 // one bar at the top, the mark (to the landing), the tabs, and LOG OUT at the right end when signed in. Phone: the top bar
 // keeps the mark and LOG OUT; the tabs are a fixed bar at the bottom (components/tabs.tsx).
 // otto/mamoru#545, behind the /ops flag settings_menu: SETTINGS takes LOG OUT's place, on every width (Log out is inside).
+import { useIsFetching } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { Suspense, type ReactNode } from 'react'
+import { Suspense, useEffect, type ReactNode } from 'react'
 import { useConfig, useSession, visitorExampleOn } from '../api/queries.ts'
 import { useExampleFrame } from '../lib/example-frame.ts'
-import { lazyPreload } from '../lib/lazy.tsx'
+import { lazyPreload, whenIdle } from '../lib/lazy.tsx'
 import { shortAddress } from '../lib/passkey.ts'
+import { connectionNow, preloadSigningCode, shouldPreload } from '../lib/signing-code.ts'
 import { logOutCopy, useLogOut } from '../lib/use-log-out.ts'
 import { BottomBar, MainTabs, tabsFor, type TabDots } from './tabs.tsx'
 import { Brand, LogOutIcon } from './ui.tsx'
@@ -62,6 +64,18 @@ export function TopNav({ live, dots, onSignIn, inert = false }: { live?: ReactNo
   const address = accountKey ? session.data?.address : undefined
   // otto/mamoru#493, behind the /ops flag account_security: the security panel, mounted once here (every tab has this bar).
   const security = !!accountKey && session.data?.accountSecurity === true
+  // otto/mamoru#632: the signing screens' code (four chunks: account security, guardian, signers, and the panel itself) arrives
+  // while the app is idle, once the first reads have settled, never signed out and never on a saver's or 2g connection, and only
+  // for an account that has a screen that needs it. A screen that opens before it landed loads it itself (use-signing-code.ts).
+  const fetching = useIsFetching()
+  const needsCode = security || session.data?.recoveryAlertBanner === true
+  useEffect(() => {
+    if (!shouldPreload({ accountKey, needed: needsCode, fetching, ...connectionNow() })) return
+    return whenIdle(() => {
+      void preloadSigningCode()
+      if (security) void SecurityPanelHost.preload().catch(() => undefined)
+    })
+  }, [accountKey, needsCode, security, fetching])
   return (
     <>
       <header className="top-nav">

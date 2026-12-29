@@ -12,6 +12,8 @@ import { dashboardV23, v23Ops } from '../../src/web/fixtures/money.ts'
 import { poolsResponse } from '../../src/web/fixtures/pools.ts'
 import { fixtureStats } from '../../src/web/fixtures/stats.ts'
 import { buildRouter } from '../../src/web/router.tsx'
+import { rememberCredential } from '../../src/web/lib/passkey-sign.ts'
+import { loaded, preloadSigningCode } from '../../src/web/lib/signing-code.ts'
 import { render } from './render.ts'
 
 // otto/mamoru#512, behind the /ops flag recovery_alert_banner: Home's band for the recovery requests pending on the owner's Safes,
@@ -145,5 +147,32 @@ describe('on Home, behind recovery_alert_banner', () => {
     const { html } = await home({ ...session, recoveryAlertBanner: true, readOnly: true })
     expect(html.match(/data-testid="recovery-note"/g)?.length).toBe(1)
     expect(html).not.toContain('data-testid="recovery-cancel"')
+  })
+})
+
+// otto/mamoru#632: no button is drawn off only because its own code has not arrived.
+describe('the cancel button and its code', () => {
+  const buttonTag = (html: string) => html.match(/<button[^>]*data-testid="recovery-cancel"[^>]*>/)?.[0] ?? ''
+  test('with the passkey on this device, SIGN is on before the signing code has loaded', () => {
+    const store = new Map<string, string>()
+    const g = globalThis as { localStorage?: unknown }
+    const before = g.localStorage
+    g.localStorage = { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v), removeItem: (k: string) => void store.delete(k) }
+    try {
+      rememberCredential(FIXTURE_ACCOUNT_KEY, 'cred-1')
+      expect(loaded().account).toBeUndefined()
+      const { html } = band([base])
+      expect(buttonTag(html)).not.toBe('')
+      expect(buttonTag(html)).not.toContain('disabled')
+    } finally {
+      g.localStorage = before
+    }
+  })
+  test('the preload asks for every signing module and the screens start from what arrived', async () => {
+    await preloadSigningCode()
+    const l = loaded()
+    expect(typeof l.account?.prepareCancel).toBe('function')
+    expect(l.guardian).toBeDefined()
+    expect(l.signers).toBeDefined()
   })
 })

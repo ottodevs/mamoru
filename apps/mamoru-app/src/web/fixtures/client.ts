@@ -408,6 +408,12 @@ function securityStatus(): GuardianStatusJson {
     ...(wallet ? { ownerKinds: { [FIXTURE_WALLET.toLowerCase()]: param('pkpending') ? 'passkey' : 'wallet' } } : {}),
   } as GuardianStatusJson
 }
+/** otto/mamoru#632: browser checks count the prepares the app sent (a tap kept for its code sends none once the owner left). */
+const bump = (name: string): void => {
+  const w = globalThis as { __fixtureCalls?: Record<string, number> }
+  const c = (w.__fixtureCalls ??= {})
+  c[name] = (c[name] ?? 0) + 1
+}
 const noSend = () => Promise.reject(new ApiRequestError(503, { error: 'Fixture data: nothing is sent.', code: 'FIXTURE' }))
 // ?recover=<case> (dev only, otto/mamoru#497): the sign-in card offers to recover the account, and the attempt is in that
 // state (fixtures/recovery.ts lists the cases). With the four tabs of &visitor, open SIGN IN; `?signin=true` opens the card.
@@ -942,11 +948,12 @@ export const fixtureClient: ApiClient = {
   // ?followfails: another network of the account could not be asked for its signer; with &followfailsonce, only the first time.
   backupOwnerFollow: (_, { chainId }) => (param('followfails') && !(param('followfailsonce') && followAsked++) ? noSend() : delay({ state: 'in-sync' as const, chainId })),
   backupOwnerFollowSubmit: noSend,
-  signerRemovePrepare: noSend,
+  signerRemovePrepare: () => (bump('signerRemovePrepare'), noSend()),
   signerRemove: noSend,
-  guardianRemovePrepare: noSend,
+  guardianRemovePrepare: () => (bump('guardianRemovePrepare'), noSend()),
   guardianRemove: noSend,
   guardianCancelPrepare: async (_k, { module = RECOVERY_MODULE_ON_BASE }) => {
+    bump('guardianCancelPrepare')
     if (!recoveryFixture) return noSend()
     const [{ cancelRecoveryTx }, { safeTxHashOf }] = await Promise.all([import('@mamoru/account/guardian'), import('@mamoru/account/backup-owner')])
     const c = cancelRecoveryTx(7n, module as Hex0x)

@@ -12,10 +12,11 @@ import type { ReadyCancel } from '../lib/account-security.ts'
 import { errorText } from '../lib/owner-flow.ts'
 import { listOf } from '../lib/recovery-flow.ts'
 import { storedCredential } from '../lib/passkey-sign.ts'
+import { loaded, loadAccountSecurityLib } from '../lib/signing-code.ts'
 import { SignBanner } from './sign-banner.tsx'
 
 type Lib = typeof import('../lib/account-security.ts')
-const lib = (): Promise<Lib> => import('../lib/account-security.ts')
+const lib = (): Promise<Lib> => loadAccountSecurityLib()
 
 /** The day and the hour: it is a deadline to cancel. */
 const when = (iso: string) => {
@@ -88,7 +89,8 @@ export function RecoveryNotice({ requests, off, accountKey, cancelOn, onCancelle
   // Of one request (`of`): what was prepared, is being signed or failed for it says nothing about another on the same Safe.
   const [step, setStep] = useState<{ of: string; flow: Flow }>({ of: '', flow: { kind: 'idle' } })
   const gate = useRef(0)
-  const [mod, setMod] = useState<Lib | null>(null)
+  // otto/mamoru#632: the code is usually here already (preloaded while idle): the first render starts with it, so SIGN is never drawn off for it.
+  const [mod, setMod] = useState<Lib | null>(() => loaded().account ?? null)
   const target = requests.find((r) => !!cancelOn && r.chainId === 8453 && r.safe.toLowerCase() === cancelOn.toLowerCase()) ?? null
   const can = target !== null
   const flow: Flow = target && step.of === recoveryIdOf(target) ? step.flow : { kind: 'idle' }
@@ -104,21 +106,34 @@ export function RecoveryNotice({ requests, off, accountKey, cancelOn, onCancelle
     }
   }, [can])
   useEffect(() => () => void gate.current++, [])
+  // Another request (or account) than the one a step was started for: what it was doing is no longer wanted.
+  const targetId = target ? recoveryIdOf(target) : ''
+  useEffect(() => void gate.current++, [targetId, accountKey])
   const credential = storedCredential(accountKey)
 
-  const run = async (request: RecoveryRequestView, what: string, fn: () => Promise<Flow>) => {
+  const run = async (request: RecoveryRequestView, what: string, fn: (live: () => boolean) => Promise<Flow>) => {
     const id = ++gate.current
     const of = recoveryIdOf(request)
     setStep({ of, flow: { kind: 'busy', what } })
     try {
       // fn runs synchronously up to its first await: a passkey prompt inside it starts straight from the tap.
-      const next = await fn()
+      const next = await fn(() => gate.current === id)
       if (gate.current === id) setStep({ of, flow: next })
     } catch (e) {
       if (gate.current === id) setStep({ of, flow: { kind: 'error', text: errorText(e) } })
     }
   }
-  const prepare = (request: RecoveryRequestView) => mod && cancelOn && void run(request, recoveryNoticeCopy.preparing, async () => ({ kind: 'ready', prepared: await mod.prepareCancel(api, accountKey, cancelOn, { executeAfter: request.executeAfter }) }))
+  // The first tap prepares, no passkey yet: when the code is still on its way, the tap is kept and waits for it, busy ("Preparing").
+  // The passkey tap (approve) comes after, with the code here by then (this step set it).
+  const prepare = (request: RecoveryRequestView) =>
+    cancelOn &&
+    void run(request, recoveryNoticeCopy.preparing, async (live) => {
+      const m = mod ?? (await lib())
+      setMod(m)
+      // The request went, or the account changed, while the code came: no prepare goes out.
+      if (!live()) return { kind: 'idle' }
+      return { kind: 'ready', prepared: await m.prepareCancel(api, accountKey, cancelOn, { executeAfter: request.executeAfter }) }
+    })
   const approve = (request: RecoveryRequestView, prepared: ReadyCancel) =>
     mod &&
     cancelOn &&
@@ -146,7 +161,7 @@ export function RecoveryNotice({ requests, off, accountKey, cancelOn, onCancelle
       sub={can ? recoveryNoticeCopy.sub(first.executeAfter, lines.length > 1 ? first.chain : undefined) : recoveryNoticeCopy.subOnly(first.chain, first.executeAfter)}
       label={flow.kind === 'ready' ? recoveryNoticeCopy.confirm : lines.length > 1 && target ? recoveryNoticeCopy.cancelOn(target.chain) : recoveryNoticeCopy.notMe}
       busy={flow.kind === 'busy' ? flow.what : null}
-      disabled={!mod || !credential}
+      disabled={!credential}
       btnTestid={flow.kind === 'ready' ? 'recovery-cancel-approve' : 'recovery-cancel'}
       icon={<path d="M11 6v6l3.5 2M11 2.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17Z" />}
       {...(target ? { onSign: () => (flow.kind === 'ready' ? approve(target, flow.prepared) : prepare(target)) } : {})}

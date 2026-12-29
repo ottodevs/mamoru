@@ -66,3 +66,17 @@ test('a recovery someone started holds the band alone: no signature is asked for
   await expect(page.locator('.sign-band').getByRole('button', { name: 'cancel' })).toHaveCount(1)
   await expect(page.locator('dialog[open]')).toHaveCount(0)
 })
+
+// otto/mamoru#632: the signing code is asked for while the app is idle, before the panel is opened, so no button of it is
+// drawn off waiting for its own code.
+test('the signing code arrives before the panel is opened', async ({ page }) => {
+  const asked: string[] = []
+  page.on('request', (r) => {
+    if (/\/lib\/(account-security|guardian|signers)\.ts|\/(account-security|guardian|signers)-[\w-]+\.js/.test(r.url())) asked.push(r.url())
+  })
+  await page.goto('/?strategies=vault&security=l1&offer')
+  await expect(page.getByTestId('security-review')).toBeVisible()
+  await expect.poll(() => asked.length, { timeout: 15_000 }).toBeGreaterThanOrEqual(2)
+  await page.getByTestId('security-review').click()
+  await expect(panel(page)).toBeVisible()
+})
