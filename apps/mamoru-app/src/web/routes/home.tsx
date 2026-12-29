@@ -26,7 +26,7 @@ import { downloadText } from '../lib/download.ts'
 import { useDestination } from '../lib/ens.ts'
 import { decimalsOf, formatUnits, shortHex } from '../lib/format.ts'
 import { belowMinimumOf, cbbtcPrice, ceilCents, DUST_USDC, humanMessage, MIN_ENTRY_USDC, moneyTotal, overCapOf, wholeMoney, split, usd, usdExactInput, usdInput, usdPlain, type Holding, type Split } from '../lib/money.ts'
-import { homeNotice } from '../lib/notices.ts'
+import { homeNotice, ownersFirst } from '../lib/notices.ts'
 import { activationLive, everStarted, needsRetry, TERMINAL } from '../lib/ops.ts'
 import { BUCKET_LABEL, HISTORY_BUCKETS, historyRows, type HistoryBucket, type HistoryRow } from '../lib/history.ts'
 import { detailHead, EntryDetail, Sheet } from '../components/activity-detail.tsx'
@@ -1983,6 +1983,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const [stage, setStage] = useState<null | 'portfolio' | 'positions'>(null)
   const [dialog, setDialog] = useState<null | 'add' | 'withdraw' | 'stop' | 'start'>(null)
   const [renewAsked, setRenewAsked] = useState(false)
+  const renewShown = useRef(false)
   // Amount the withdraw form opens with; a new value remounts the dialog.
   const [withdrawSeed, setWithdrawSeed] = useState('')
   // otto/mamoru#208 (reviews of PR #133): the live read is down whenever the last poll failed, cached data or not —
@@ -2261,8 +2262,12 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   })
   // What holds the band hides the others: their steps stay mounted (or in this page's state), so nothing prepared is lost.
   const signs = notice === 'signature'
-  // The renewal's own dialog waits too, or it would open over a recovery the owner has to cancel.
-  const signWaits = cases.length > 0 && !signs
+  // The renewal's own dialog opens by itself: not over a recovery the owner has to cancel, nor before that is known. Once open
+  // it stays, or a passkey answer on its way would be lost.
+  const signWaits = notice === 'recovery' || (notice === 'security' && ownersFirst(security.sec))
+  const ownersPending = security.pending || recoveries.isLoading
+  const renewOpen = renewAsked && dialog === null && !example && (renewShown.current || !(signWaits || ownersPending))
+  renewShown.current = renewOpen
   const signPos = { i: 1, n: cases.length }
   const signBanner = !f || !signs ? null : signFirst === 'approval' ? (
     <ApprovalRow key={approvalRowKey(f.approval!)} approval={f.approval!} onOpen={openApproval} pos={signPos} />
@@ -2544,9 +2549,9 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
             // otto/mamoru#142 review: a renewal that moves to the mix with Monad always goes through its consent and the
             // Monad step, due, expired or paused alike: never a one-tap renewal to it, never one the Worker must refuse.
             f.approval.upgrade && isMultichainTarget(f.approval.upgradePolicy) && !isVaultMove(f.approval) ? (
-              <MonadUpgradeDialog onDone={markSigned} key={approvalRowKey(f.approval)} accountKey={accountKey} approval={f.approval} open={renewAsked && !signWaits && dialog === null && !example} onClose={closeRenewAsk} />
+              <MonadUpgradeDialog onDone={markSigned} key={approvalRowKey(f.approval)} accountKey={accountKey} approval={f.approval} open={renewOpen} onClose={closeRenewAsk} />
             ) : (
-              <RenewDialog onDone={markSigned} key={approvalRowKey(f.approval)} accountKey={accountKey} approval={f.approval} open={renewAsked && !signWaits && dialog === null && !example} onClose={closeRenewAsk} />
+              <RenewDialog onDone={markSigned} key={approvalRowKey(f.approval)} accountKey={accountKey} approval={f.approval} open={renewOpen} onClose={closeRenewAsk} />
             )
           ) : null}
         </>

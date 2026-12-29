@@ -4,6 +4,9 @@ import type { AccountSecurity } from '@mamoru/account/security'
 /** What holds the band. `signature`: the engine waits for the owner; `backup`: only the passkey backup is left to tick. */
 export type HomeNotice = 'recovery' | 'signature' | 'security' | 'strategies' | 'backup'
 
+/** Who holds the account is the question: others do already, or a recovery waits. Nothing is signed before that is read. */
+export const ownersFirst = (sec: AccountSecurity | undefined): boolean => !!sec?.known && (sec.reason === 'held-by-others' || !!sec.recoveryWaiting)
+
 /**
  * A recovery someone started comes first: it has a date and the owner can still cancel it. So does an account that ended with
  * owners Mamoru does not know: nobody is asked to sign on it before they read that. Then a signature, without which the engine
@@ -15,7 +18,7 @@ export type HomeNotice = 'recovery' | 'signature' | 'security' | 'strategies' | 
 export function homeNotice(o: { sec: AccountSecurity | undefined; recovery: boolean; signature: boolean; strategies: boolean; /** The account can add a recovery method now. */ recoveryOffered: boolean }): HomeNotice | null {
   if (o.recovery) return 'recovery'
   const { sec } = o
-  if (sec?.known && (sec.reason === 'held-by-others' || sec.recoveryWaiting)) return 'security'
+  if (ownersFirst(sec)) return 'security'
   if (o.signature) return 'signature'
   if (!sec?.known) return null
   if (sec.level === 0 || (sec.level === 1 && (!sec.secondSigner || o.recoveryOffered))) return 'security'

@@ -53,8 +53,14 @@ test('one step at a time, in any order; Escape closes it', async ({ page }) => {
 })
 
 test('a recovery someone started holds the band alone: no signature is asked for beside it, nor over it', async ({ page }) => {
+  // The same account with no recovery is asked for its signature, in the band and in the dialog that opens by itself.
+  await page.goto('/?security=l2&renewdue')
+  await expect(page.locator('.sign-band')).toHaveCount(1)
+  await expect(page.locator('dialog[open]')).toHaveCount(1)
   await page.goto('/?security=waiting&recovery=base&renewdue')
   await expect(page.getByTestId('recovery-note')).toBeVisible()
+  await expect(page.getByText('Total value')).toBeVisible()
+  await page.waitForLoadState('networkidle')
   await expect(page.locator('.sign-band')).toHaveCount(0)
   await expect(page.locator('dialog[open]')).toHaveCount(0)
 })

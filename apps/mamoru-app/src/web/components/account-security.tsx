@@ -634,6 +634,12 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets: inje
     return () => clearTimeout(t)
   }, [doneKey, openWork, at])
 
+  // Held by others, or a recovery started while it was open: the steps are no buttons any more, and one may have had the focus.
+  const fixed = sec.reason === 'held-by-others' || !!sec.recoveryWaiting
+  useEffect(() => {
+    if (fixed && document.activeElement === document.body) root.current?.querySelector<HTMLElement>('[data-title]')?.focus({ preventScroll: true })
+  }, [fixed])
+
   if (fileSetup && address && credential) {
     const safe = address
     return (
