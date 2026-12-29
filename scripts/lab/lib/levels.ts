@@ -6,41 +6,63 @@ import { DEFAULT_ENGINE_SETTINGS, policyHash, withEngineSettings, type PolicyVer
 import { proposalKey } from '../../../packages/scenarios/driver/engine.ts'
 import { compareReplay, type ReplayComparison, type Replayed } from '../../release/lib/replay.ts'
 import { merge, same, type Diff } from './compare.ts'
-import { KNOWN, knownOf, type Known } from './known.ts'
+import { far, KNOWN, knownOf, type Known } from './known.ts'
+import { movedBetween, offBy, proposalsOff, within } from './ops.ts'
 import { PRIORITY_FEE, worldOf, type Landings, type Review } from './record.ts'
 
 type Decision = ReturnType<typeof decide>
-const keyOf = (d: Decision) => (d.proposal ? proposalKey(d.proposal) : 'hold')
 const outcome = (d: Decision) => ({ kind: d.kind, reason: d.reason, code: d.code, proposal: d.proposal ? proposalKey(d.proposal) : null })
+const sameOutcome = (a: Decision, b: Decision) => same(outcome(a), outcome(b))
+const sameWhole = (a: Decision, b: Decision) => sameOutcome(a, b) && same(a.proposal, b.proposal)
+
+/** Per account: the reviews read, how many a level compared, and why it left the others out. `ok`: each is in exactly one of the two. */
+export type Coverage = { ok: boolean; accounts: { account: number; read: number; compared: number; left: Record<string, number> }[] }
+
+export function coverage(reviews: readonly Review[], compared: ReadonlySet<Review>, left: ReadonlyMap<Review, string>): Coverage {
+  const accounts = byAccount(reviews).map(([account, all]) => {
+    const why: Record<string, number> = {}
+    for (const r of all) if (left.has(r)) why[left.get(r)!] = (why[left.get(r)!] ?? 0) + 1
+    return { account, read: all.length, compared: all.filter((r) => compared.has(r)).length, left: why }
+  })
+  return { ok: reviews.length > 0 && reviews.every((r) => compared.has(r) !== left.has(r)), accounts }
+}
 
 /**
+ * `whole`: decisions that are the recorded one in every token, amount and tick, by its premise hash. The record has no more
+ * of a proposal than that hash, its kind and its pool; why a re-range moves and the range it leaves are in none of the three.
  * `base`: per live policy id, whether the policies recorded under it are the Lab's own once the engine settings are taken off
- * both, and `actionPolicy` with them: the deployed contract's address and limits, which the engine needs to build an
- * operation. `decide` reads only its version, and only when it is 4.
+ * both, and of `actionPolicy` all but its version: the deployed contract's address and limits are what the engine builds an
+ * operation with, and `decide` reads none of them.
  */
-export type LevelA = { ok: boolean; replay: Omit<ReplayComparison, 'bad' | 'noPolicy'>; base: Record<string, boolean> }
+export type LevelA = { ok: boolean; replay: Omit<ReplayComparison, 'bad' | 'noPolicy'>; whole: number; base: Record<string, boolean>; coverage: Coverage }
+
+const bare = (p: PolicyVersion) => {
+  const { actionPolicy, ...rest } = withEngineSettings(p, DEFAULT_ENGINE_SETTINGS)
+  return policyHash({ ...rest, ...(actionPolicy ? { actionPolicy: { contractVersion: actionPolicy.contractVersion } } : {}) } as PolicyVersion)
+}
+export const samePolicy = (a: PolicyVersion, b: PolicyVersion): boolean => bare(a) === bare(b)
 
 export function sameInput(reviews: readonly Review[]): LevelA {
+  let whole = 0
   const results = reviews.map((r): Replayed => {
     const record = { v: 1, at: r.at, chainId: r.obs.chainId, account: `#${r.account}`, block: String(r.block), policyHash: r.policyHash, decision: r.decision, obs: null }
     try {
-      return { record, got: outcome(decide(r.obs, r.policy)) }
+      const got = decide(r.obs, r.policy)
+      if (got.premiseHash === r.decision.premiseHash) whole++
+      return { record, got: outcome(got) }
     } catch (e) {
       return { record, got: { error: (e as Error).message.slice(0, 200) } }
     }
   })
   const base: Record<string, boolean> = {}
-  const bare = (p: PolicyVersion) => {
-    const { actionPolicy, ...rest } = withEngineSettings(p, DEFAULT_ENGINE_SETTINGS)
-    return actionPolicy?.contractVersion === 4 ? null : policyHash(rest)
-  }
   for (const p of new Map(reviews.map((r) => [r.policyHash, r.policy])).values()) {
     const ours = LIVE_POLICIES[p.policyId]
-    if (ours) base[p.policyId] = (base[p.policyId] ?? true) && bare(p) === bare(ours)
+    if (ours) base[p.policyId] = (base[p.policyId] ?? true) && samePolicy(p, ours)
   }
   const times = reviews.map((r) => Date.parse(r.at))
   const { bad: _b, noPolicy: _n, ...replay } = compareReplay(results, { from: Math.min(...times), to: Math.max(...times) })
-  return { ok: replay.verdict === 'agree' && Object.values(base).every(Boolean), replay, base }
+  const cover = coverage(reviews, new Set(reviews), new Map())
+  return { ok: replay.verdict === 'agree' && whole === reviews.length && Object.values(base).every(Boolean) && cover.ok, replay, whole, base, coverage: cover }
 }
 
 /** What the Lab observes at a review, from the account's recorded state and the dataset. */
@@ -52,72 +74,93 @@ export function labObservation(r: Review, ds: Dataset, i: number, vaults: VaultM
   })
 }
 
-/** `reviews`: where the field differs. `decisions`: where the Lab's value alone makes another decision; `amounts`: the same one, of another size. */
-export type FieldRow = { path: string; why: string; cost?: string; fault?: string; reviews: number; accounts: number; decisions: number; amounts: number }
+type Changed = { decisions: number; amounts: number }
+/** `reviews`: where the entry's fields differ. `decisions`: where the Lab's values of them alone make another decision; `amounts`: the same one, of another size. */
+export type FieldRow = Pick<Known, 'paths' | 'why' | 'cost' | 'atMost' | 'ticket'> & { ok: boolean; reviews: number; accounts: number } & Changed
 export type LevelB = {
   ok: boolean
   reviews: number
   /** Differences no entry of the table covers, or further off than its bound: how many, by path. */
   unlisted: Record<string, number>
   fields: FieldRow[]
-  /** The Lab's whole observation against the recorded one; `free`: only the fields the table says cost nothing. */
-  all: { decisions: number; amounts: number }
-  free: { decisions: number; amounts: number }
+  /** The Lab's whole input against the recorded one. */
+  all: Changed
+  /** The recorded input with every field the table says costs nothing, together, from the Lab. None may change. */
+  free: Changed
+  /** The Lab's whole input against the recorded one with only the fields that have a cost from the Lab. None may change. */
+  rest: Changed
+  coverage: Coverage
 }
 
-const far = (d: Diff, k: Known) =>
-  k.within !== undefined && ((typeof d.live !== 'bigint' && typeof d.live !== 'number') || (typeof d.lab !== 'bigint' && typeof d.lab !== 'number') || Math.abs(Number(d.live) - Number(d.lab)) > k.within * Math.abs(Number(d.live)))
+const OUTSIDE = 'outside the dataset'
 
 export function sameState(reviews: readonly Review[], ds: Dataset, index: ReadonlyMap<number, number>, vaults: VaultMarkets, known: readonly Known[] = KNOWN): LevelB {
-  const rows = new Map(known.map((k) => [k, { accounts: new Set<number>(), row: { path: k.path, why: k.why, ...(k.cost ? { cost: k.cost } : {}), ...(k.fault ? { fault: k.fault } : {}), reviews: 0, accounts: 0, decisions: 0, amounts: 0 } as FieldRow }]))
-  const out: LevelB = { ok: false, reviews: 0, unlisted: {}, fields: [], all: { decisions: 0, amounts: 0 }, free: { decisions: 0, amounts: 0 } }
+  const rows = new Map(known.map(({ paths, why, cost, atMost, ticket }, n) => [known[n]!, { accounts: new Set<number>(), row: { paths, why, ...(cost ? { cost } : {}), ...(atMost ? { atMost } : {}), ...(ticket ? { ticket } : {}), ok: false, reviews: 0, accounts: 0, decisions: 0, amounts: 0 } as FieldRow }]))
+  const none = (): Changed => ({ decisions: 0, amounts: 0 })
+  const out: LevelB = { ok: false, reviews: 0, unlisted: {}, fields: [], all: none(), free: none(), rest: none(), coverage: { ok: false, accounts: [] } }
+  const compared = new Set<Review>()
+  const left = new Map<Review, string>()
   for (const r of reviews) {
     const i = index.get(r.block)
-    if (i === undefined) continue
+    if (i === undefined) {
+      left.set(r, OUTSIDE)
+      continue
+    }
+    compared.add(r)
     out.reviews++
     const lab = labObservation(r, ds, i, vaults)
     const diffs: Diff[] = []
     merge(r.obs, lab, () => false, diffs)
     const seen = new Set<Known>()
     for (const d of diffs) {
-      const k = knownOf(d.path, known)
+      const k = knownOf(d, r, known)
       if (k) seen.add(k)
       if (!k || far(d, k)) out.unlisted[d.path] = (out.unlisted[d.path] ?? 0) + 1
     }
-    const live = decide(r.obs, r.policy)
-    const count = (at: { decisions: number; amounts: number }, take: (k: Known | undefined) => boolean): boolean => {
-      const got = decide(merge(r.obs, lab, (path) => take(knownOf(path, known))) as Observation, r.policy)
-      if (same(outcome(got), outcome(live)) && same(got.proposal, live.proposal)) return false
-      at[same(outcome(got), outcome(live)) ? 'amounts' : 'decisions']++
-      return true
+    const withLab = (take: (k: Known | undefined) => boolean) => decide(merge(r.obs, lab, (d) => take(knownOf(d, r, known))) as Observation, r.policy)
+    const count = (at: Changed, got: Decision, against: Decision) => {
+      if (!sameWhole(got, against)) at[sameOutcome(got, against) ? 'amounts' : 'decisions']++
     }
-    count(out.all, () => true)
-    // The fields without a cost are tried together, and one by one only when that changes something.
-    const blame = count(out.free, (k) => k !== undefined && !k.cost)
+    const live = decide(r.obs, r.policy)
+    const whole = decide(lab, r.policy)
+    count(out.all, whole, live)
+    count(out.free, withLab((k) => k !== undefined && !k.cost), live)
+    count(out.rest, whole, withLab((k) => !!k?.cost))
+    // Each on its own as well: two that change a decision each way would hide one another.
     for (const k of seen) {
       const x = rows.get(k)!
       x.row.reviews++
       x.accounts.add(r.account)
-      if (k.cost || blame) count(x.row, (y) => y === k)
+      count(x.row, withLab((y) => y === k), live)
     }
   }
-  out.fields = [...rows.values()].map((x) => ({ ...x.row, accounts: x.accounts.size })).filter((x) => x.reviews > 0)
-  out.ok = out.reviews > 0 && Object.keys(out.unlisted).length === 0 && out.free.decisions + out.free.amounts === 0
+  const still = (x: Changed, most: Changed = none()) => x.decisions <= most.decisions && x.amounts <= most.amounts
+  out.fields = [...rows.values()].map((x) => ({ ...x.row, ok: still(x.row, x.row.atMost), accounts: x.accounts.size })).filter((x) => x.reviews > 0)
+  out.coverage = coverage(reviews, compared, left)
+  out.ok = out.reviews > 0 && Object.keys(out.unlisted).length === 0 && still(out.free) && still(out.rest) && out.fields.every((f) => f.ok) && out.coverage.ok
   return out
 }
 
-/** Level c passes when every span has the same operations at the same reviews and ends within this of the live value. Set before the first run. */
+/** Level c passes when every span does the same operations at the same reviews and ends within this of the live value. Set before the first run. */
 export const END_WITHIN_BPS = 10
 
 export type Op = { kind: string; pool: string; time: number; block: number }
+/** An operation of both sides that is not the same one: what of it, and how far off (`offBy`, `proposalsOff`). */
+export type Other = Op & { off: Record<string, string> }
 /** Where the two paths part: the first review at which one of them does something the other does not, and the fields of the
- * Lab's input there that change the decision each on its own (all that differ and are not free, when none does). */
-export type Parting = { at: string; review: number; live: string; lab: string; by: string[] }
+ * Lab's input there that change the decision each on its own (all that differ and are not free, when none does). `ticket`: of
+ * the entry of the table one of them is in. */
+export type Parting = { at: string; review: number; live: string; lab: string; by: string[]; ticket?: string }
 export type Walk = {
-  ops: { live: number; lab: number; sameReview: number; sameOrder: boolean; onlyLive: Op[]; onlyLab: Op[] }
-  /** End value of the Lab, raw units of the savings asset with the gas left out, and how far it is from the live one. */
+  /** `sameReview`: at the review the live one was. `same`: of those, the same operation: direction, tokens, range and amounts, against what it moved in the live account. */
+  ops: { live: number; lab: number; sameReview: number; same: number; sameOrder: boolean; onlyLive: Op[]; onlyLab: Op[]; other: Other[] }
+  /** Proposals of the live account that did not land: neither side executes them, and the Lab has to propose the same. */
+  notLanded: { live: number; same: number; other: Other[] }
+  /** End value of the Lab, raw units of the savings asset with the gas left out, and how far it is from the live one (rounded: `ok` compares the values). */
   endValue: string
   diffBps: number
+  /** What each side gained on what the account had and was given, over the span. */
+  gainBps: { live: number; lab: number }
   ok: boolean
   parts?: Parting
 }
@@ -131,19 +174,18 @@ export type Span = {
   start: string
   end: string
   deposits: number
-  /** Operations of the live account that did not land; the run does not do them either. */
-  notLanded: number
   /** Raw units of the savings asset, gas left out. */
-  value: { start: string; live: string }
-  fault?: string
+  value: { start: string; deposited: string; live: string }
+  /** What the difference is put down to, for whoever reads it: it never passes the span. */
+  ticket?: string
   /** The run again with each harvest unknown to the books for as long as the operator did not know of it (otto/mamoru#626). It
-   * never passes a span; one that passes with it is put down to that fault. */
+   * never passes a span; one that passes with it is put down to that ticket. */
   delayed?: Walk
   /** That run, with each operation executed on the state right before the block it landed in: of `known` of the live ones, the
    * others at their review. It never passes a span either: it says how much of the difference is when an operation lands. */
   landed?: Walk & { known: number }
 } & Walk
-export type LevelC = { ok: boolean; spans: Span[]; faults: number; notRun: { account: number; reviews: number; why: string }[] }
+export type LevelC = { ok: boolean; spans: Span[]; coverage: Coverage }
 
 const holdings = (r: Review) => ({ balances: r.obs.balances, positions: r.obs.positions.map((p) => [p.tokenId, p.liquidity]), shares: (r.obs.vaults ?? []).filter((v) => v.shares > 0n).map((v) => [v.name, v.shares]) })
 
@@ -199,32 +241,18 @@ export function cutSpans(reviews: readonly Review[], index: ReadonlyMap<number, 
 }
 
 function partingOf(r: Review, n: number, lab: Observation, known: readonly Known[]): Parting {
-  const live = outcome(decide(r.obs, r.policy))
+  const live = decide(r.obs, r.policy)
   const diffs: Diff[] = []
   merge(r.obs, lab, () => false, diffs)
   const paths = [...new Set(diffs.map((d) => d.path))]
-  const alone = paths.filter((p) => !same(outcome(decide(merge(r.obs, lab, (x) => x === p) as Observation, r.policy)), live))
-  const by = alone.length ? alone : paths.filter((p) => (knownOf(p, known) ?? { cost: '' }).cost !== undefined)
+  const alone = paths.filter((p) => !sameWhole(decide(merge(r.obs, lab, (d) => d.path === p) as Observation, r.policy), live))
+  const by = alone.length ? alone : [...new Set(diffs.filter((d) => (knownOf(d, r, known) ?? { cost: '' }).cost !== undefined).map((d) => d.path))]
+  const ticket = diffs.filter((d) => alone.includes(d.path)).map((d) => knownOf(d, r, known)?.ticket).find(Boolean)
   const got = decide(lab, r.policy)
-  return { at: r.at, review: n, live: live.proposal ?? r.decision.reason, lab: outcome(got).proposal ?? got.reason, by }
+  return { at: r.at, review: n, live: outcome(live).proposal ?? r.decision.reason, lab: outcome(got).proposal ?? got.reason, by, ...(ticket ? { ticket } : {}) }
 }
 
-/** `fault`: the entry of the table that explains why the operator did not do in this span what the Lab does. */
-function faultOf(reviews: readonly Review[], ds: Dataset, index: ReadonlyMap<number, number>, vaults: VaultMarkets, known: readonly Known[]): string | undefined {
-  for (const k of known) {
-    if (!k.fault) continue
-    for (const r of reviews) {
-      const diffs: Diff[] = []
-      if (!r.policy.hold && k.path === 'hold') continue
-      const lab = labObservation(r, ds, index.get(r.block)!, vaults)
-      merge(r.obs, lab, () => false, diffs)
-      if (diffs.some((d) => knownOf(d.path, known) === k) && !same(outcome(decide(merge(r.obs, lab, (p) => knownOf(p, known) === k) as Observation, r.policy)), outcome(decide(r.obs, r.policy)))) return k.fault
-    }
-  }
-  return undefined
-}
-
-/** otto/mamoru#626: the operator learnt of a harvest minutes after it landed. */
+/** The operator learnt of a harvest minutes after it landed. */
 const UNREAD_HARVEST = 'otto/mamoru#626'
 
 /**
@@ -267,41 +295,64 @@ export function walkedBlocks(reviews: readonly Review[], index: ReadonlyMap<numb
 }
 
 export function samePath(reviews: readonly Review[], ds: Dataset, index: ReadonlyMap<number, number>, vaults: VaultMarkets, known: readonly Known[] = KNOWN, landings: Landings | null = null): LevelC {
-  const out: LevelC = { ok: false, spans: [], faults: 0, notRun: [] }
+  const out: LevelC = { ok: false, spans: [], coverage: { ok: false, accounts: [] } }
+  const compared = new Set<Review>()
+  const left = new Map<Review, string>()
   const id = (o: Op) => `${o.block}|${o.kind}|${o.pool}`
   const names = (ops: readonly Op[]) => ops.map((o) => `${o.kind}|${o.pool}`)
   for (const [account, all] of byAccount(reviews)) {
     if (all.some((r) => r.obs.remote)) {
-      out.notRun.push({ account, reviews: all.length, why: 'it has a sleeve on another chain' })
+      for (const r of all) left.set(r, 'the account has a sleeve on another chain')
       continue
     }
+    for (const r of all) if (!index.has(r.block)) left.set(r, OUTSIDE)
     for (const c of cutSpans(all, index, landings?.get(account))) {
       const first = c.reviews[0]!
       const last = c.reviews.at(-1)!
       if (c.reviews.length < 2) {
-        out.notRun.push({ account, reviews: 1, why: `one review between two cuts (${c.start}; ${c.end})` })
+        left.set(first, `one review between two cuts (${c.start}; ${c.end})`)
         continue
       }
+      for (const r of c.reviews) compared.add(r)
       const at = (r: Review) => index.get(r.block)!
+      const savings = first.policy.savingsAsset
+      const slippage = first.policy.execution.slippageBps
       const run = (from: number, to: number, seed: World, more: Partial<NonNullable<SimConfig['replay']>> = {}, topUps: Cut['topUps'] = []) =>
         runBacktest(ds, first.policy, { deposit: 1n, from, to, vaults, gas: { priorityFeeWei: PRIORITY_FEE }, capUsdc: first.obs.cap?.capUsdc ?? 0n, topUps, replay: { seed, reviewAt: new Set(), ...more } })
       const worth = (r: Review) => run(at(r), at(r), worldOf(r)).series.value[0]!
       const [start, live] = [worth(first), worth(last)]
+      const deposited = c.topUps.reduce((n, t) => n + t.amount, 0n)
+      const gain = (end: bigint) => (start + deposited === 0n ? 0 : Number(((end - start - deposited) * 1_000_000n) / (start + deposited)) / 100)
       const liveIds = new Set(c.live.map(id))
+      const place = new Map(c.reviews.map((r, n) => [r.block, n]))
       // What the last review decided is not known to have landed: neither side acts on it.
-      const reviewed = c.reviews.slice(0, -1)
+      const refuse = new Set([...c.refuse, at(last)])
       const walk = (readAt?: ReadonlyMap<number, number>, landAt?: ReadonlyMap<number, number>): Walk => {
         const seen = new Map<number, Observation>()
-        const got = run(at(first), at(last), worldOf(first), { reviewAt: new Set(reviewed.map(at)), refuseAt: new Set(c.refuse), ...(readAt ? { readAt } : {}), ...(landAt ? { landAt } : {}), onReview: (i, obs) => void seen.set(i, obs) }, c.topUps)
+        const got = run(at(first), at(last), worldOf(first), { reviewAt: new Set(c.reviews.map(at)), refuseAt: refuse, ...(readAt ? { readAt } : {}), ...(landAt ? { landAt } : {}), onReview: (i, obs) => void seen.set(i, obs) }, c.topUps)
         const lab = got.ops.filter((o) => o.ok).map((o): Op => ({ kind: o.kind, pool: o.pool, time: o.time, block: o.block }))
         const labIds = new Set(lab.map(id))
+        const labAt = (n: number) => seen.get(at(c.reviews[n]!))!
+        const both = c.live.filter((o) => labIds.has(id(o)))
+        const other = both.flatMap((o): Other[] => {
+          const n = place.get(o.block)!
+          const deposit = { token: savings, amount: c.topUps.filter((t) => t.at === at(c.reviews[n + 1]!)).reduce((sum, t) => sum + t.amount, 0n) }
+          const off = offBy(movedBetween(c.reviews[n]!.obs, c.reviews[n + 1]!.obs, deposit), movedBetween(labAt(n), labAt(n + 1), deposit), slippage)
+          return Object.keys(off).length ? [{ ...o, off }] : []
+        })
+        const lost = c.reviews.filter((r) => c.refuse.includes(at(r)))
+        const lostOther = lost.flatMap((r): Other[] => {
+          const [p, o] = [decide(r.obs, r.policy).proposal, seen.get(at(r))!]
+          const off = p ? proposalsOff({ p, o: r.obs }, { p: decide(o, r.policy).proposal, o }, slippage) : { proposal: 'not the recorded one' }
+          return Object.keys(off).length ? [{ kind: p?.kind ?? r.decision.kind, pool: p?.pool ?? '', time: r.time, block: r.block, off }] : []
+        })
         const end = got.series.value.at(-1)! + got.metrics.gas
-        const diffBps = live === 0n ? 0 : Number(((end - live) * 1_000_000n) / live) / 100
-        const ops = { live: c.live.length, lab: lab.length, sameReview: c.live.filter((o) => labIds.has(id(o))).length, sameOrder: same(names(c.live), names(lab)), onlyLive: c.live.filter((o) => !labIds.has(id(o))), onlyLab: lab.filter((o) => !liveIds.has(id(o))) }
-        const ok = ops.onlyLive.length + ops.onlyLab.length === 0 && ops.sameOrder && Math.abs(diffBps) <= END_WITHIN_BPS
-        const odd = new Set([...ops.onlyLive, ...ops.onlyLab].map((o) => o.block))
-        const n = reviewed.findIndex((r) => odd.has(r.block))
-        return { ops, endValue: end.toString(), diffBps, ok, ...(n >= 0 ? { parts: partingOf(reviewed[n]!, n, seen.get(at(reviewed[n]!))!, known) } : {}) }
+        const ops = { live: c.live.length, lab: lab.length, sameReview: both.length, same: both.length - other.length, sameOrder: same(names(c.live), names(lab)), onlyLive: c.live.filter((o) => !labIds.has(id(o))), onlyLab: lab.filter((o) => !liveIds.has(id(o))), other }
+        const notLanded = { live: lost.length, same: lost.length - lostOther.length, other: lostOther }
+        const ok = ops.onlyLive.length + ops.onlyLab.length + other.length + lostOther.length === 0 && within(live, end, END_WITHIN_BPS)
+        const odd = new Set([...ops.onlyLive, ...ops.onlyLab, ...other, ...lostOther].map((o) => o.block))
+        const n = c.reviews.findIndex((r) => odd.has(r.block))
+        return { ops, notLanded, endValue: end.toString(), diffBps: live === 0n ? (end === 0n ? 0 : Number.MAX_SAFE_INTEGER) : Number(((end - live) * 1_000_000n) / live) / 100, gainBps: { live: gain(live), lab: gain(end) }, ok, ...(n >= 0 ? { parts: partingOf(c.reviews[n]!, n, labAt(n), known) } : {}) }
       }
       const strict = walk()
       const late = strict.ok ? new Map<number, number>() : harvestsReadAt(c, index)
@@ -312,11 +363,11 @@ export function samePath(reviews: readonly Review[], ds: Dataset, index: Readonl
         return on === undefined || on <= index.get(o.block)! ? [] : [[index.get(o.block)!, on] as const]
       }))
       const landed = landAt.size ? { ...walk(late, landAt), known: landAt.size } : undefined
-      const fault = strict.ok ? undefined : delayed?.ok ? UNREAD_HARVEST : faultOf(c.reviews, ds, index, vaults, known)
-      if (fault) out.faults++
-      out.spans.push({ account, policyId: first.policy.policyId, from: first.at, to: last.at, reviews: c.reviews.length, start: c.start, end: c.end, deposits: c.topUps.length, notLanded: c.refuse.length, value: { start: start.toString(), live: live.toString() }, ...strict, ...(fault ? { fault } : {}), ...(delayed ? { delayed } : {}), ...(landed ? { landed } : {}) })
+      const ticket = strict.ok ? undefined : delayed?.ok ? UNREAD_HARVEST : strict.parts?.ticket
+      out.spans.push({ account, policyId: first.policy.policyId, from: first.at, to: last.at, reviews: c.reviews.length, start: c.start, end: c.end, deposits: c.topUps.length, value: { start: start.toString(), deposited: deposited.toString(), live: live.toString() }, ...strict, ...(ticket ? { ticket } : {}), ...(delayed ? { delayed } : {}), ...(landed ? { landed } : {}) })
     }
   }
-  out.ok = out.spans.some((s) => s.ok) && out.spans.every((s) => s.ok || s.fault)
+  out.coverage = coverage(reviews, compared, left)
+  out.ok = out.spans.length > 0 && out.spans.every((s) => s.ok) && out.coverage.ok
   return out
 }

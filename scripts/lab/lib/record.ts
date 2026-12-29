@@ -24,18 +24,21 @@ export type Review = {
   decision: ReplayDecision
   obs: Observation
 }
-export type Recorded = { reviews: Review[]; accounts: number; unread: number; noPolicy: number; otherChain: number }
+/** `unread`: when each line was written that cannot be read. `twice`: reviews of one account at one block, after the first. */
+export type Recorded = { reviews: Review[]; accounts: number; unread: string[]; noPolicy: number; otherChain: number; twice: number }
 
 /** Reviews in block order. `texts`: the log files, older first. */
 export function readRecord(texts: readonly string[], policiesText: string, chainId = 8453): Recorded {
   const policies = parseReplayPolicies(policiesText) as Map<string, PolicyVersion>
   const numbers = new Map<string, number>()
-  const out: Recorded = { reviews: [], accounts: 0, unread: 0, noPolicy: 0, otherChain: 0 }
+  const out: Recorded = { reviews: [], accounts: 0, unread: [], noPolicy: 0, otherChain: 0, twice: 0 }
+  const had = new Set<string>()
   for (const text of texts) {
     // A write cut short leaves half a record with the next one on the same line: the half is lost, the next is read.
-    const { records, bad } = parseReplayLog(text.replace(/(?<=.)\{"v":1,"at":/g, '\n$&'))
-    out.unread += bad
-    for (const r of records) {
+    for (const line of text.replace(/(?<=.)\{"v":1,"at":/g, '\n$&').split('\n')) {
+      const { records: [r], bad } = parseReplayLog(line)
+      if (bad) out.unread.push(/"at":"([^"]+)"/.exec(line)?.[1] ?? 'unknown')
+      if (!r) continue
       if (r.chainId !== chainId) {
         out.otherChain++
         continue
@@ -47,33 +50,35 @@ export function readRecord(texts: readonly string[], policiesText: string, chain
       }
       if (!numbers.has(r.account)) numbers.set(r.account, numbers.size + 1)
       const obs = r.obs as Observation
+      const id = `${r.account}|${obs.block.number}`
+      if (had.has(id)) {
+        out.twice++
+        continue
+      }
+      had.add(id)
       out.reviews.push({ account: numbers.get(r.account)!, at: r.at, block: Number(obs.block.number), time: Number(obs.block.timestamp), policyHash: r.policyHash, policy, decision: r.decision, obs })
     }
   }
   out.accounts = numbers.size
-  // Stable: two reviews of one account at one block keep the order they were written in.
   out.reviews.sort((a, b) => a.block - b.block)
   return out
+}
+
+/** What `read` gives, or `none` for a file that is not there. Any other failure is the caller's: it is no empty file. */
+function ifThere<T>(read: () => T, none: T): T {
+  try {
+    return read()
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return none
+    throw e
+  }
 }
 
 /** The log's files as one snapshot: read again when a rotation or a write fell between the first look and the last. */
 export function readLogs(dir: string): { texts: string[]; policies: string } {
   const files = ['replay.1.log', 'replay.log']
-  const text = (f: string) => {
-    try {
-      return readFileSync(join(dir, f), 'utf8')
-    } catch {
-      return ''
-    }
-  }
-  const inodes = () =>
-    files.map((f) => {
-      try {
-        return statSync(join(dir, f)).ino
-      } catch {
-        return 0
-      }
-    }).join()
+  const text = (f: string) => ifThere(() => readFileSync(join(dir, f), 'utf8'), '')
+  const inodes = () => files.map((f) => ifThere(() => statSync(join(dir, f)).ino, 0)).join()
   for (let k = 0; k < 10; k++) {
     const before = inodes()
     const texts = files.map(text)
@@ -91,12 +96,8 @@ export type Landings = ReadonlyMap<number, ReadonlyMap<number, number>>
  * review and the next one of the account. Null when `dir` has no state file.
  */
 export function readLandings(dir: string, reviews: readonly Review[]): Landings | null {
-  let text: string
-  try {
-    text = readFileSync(join(dir, 'accounts.json'), 'utf8')
-  } catch {
-    return null
-  }
+  const text = ifThere(() => readFileSync(join(dir, 'accounts.json'), 'utf8'), null)
+  if (text === null) return null
   const { accounts } = JSON.parse(text) as { accounts: Record<string, { ctx: { address: string }; ops: { opId: string; state: string; block?: number; step?: string; pool?: string }[] }> }
   const ops = new Map(Object.values(accounts).map((a) => [a.ctx.address.toLowerCase(), a.ops.filter((o) => o.opId.startsWith('eng-') && o.state === 'confirmed' && o.block !== undefined)]))
   const out = new Map<number, Map<number, number>>()
@@ -142,16 +143,19 @@ export function withTicks(ds: Dataset, text: string): { ds: Dataset; read: numbe
  * record has neither the fee growth counters nor the oracle's running tick: they come from the two reads of `chain` around
  * the block, the counters along a straight line, the running tick along the recorded ticks in between. A read of a reviewed
  * block that has another price or liquidity than the record is not used (`misread`): public nodes do answer with the state
- * of another block now and then, and its counters are as wrong.
+ * of another block now and then, and its counters are as wrong. `index`: the sample of each block, without the reviewed ones
+ * that are outside.
  */
 export function liveDataset(reviews: readonly Review[], chain: Dataset): { ds: Dataset; index: ReadonlyMap<number, number>; outside: number; misread: number; estimated: number } {
   const first = chain.samples[0]!
   const last = chain.samples.at(-1)!
   const recorded = new Map<number, Sample>()
+  const early = new Set<number>()
   let outside = 0
   for (const r of reviews) {
     if (r.time < first.time + 88_200 || r.block > last.block) {
       outside++
+      early.add(r.block)
       continue
     }
     if (recorded.has(r.block)) {
@@ -210,23 +214,32 @@ export function liveDataset(reviews: readonly Review[], chain: Dataset): { ds: D
     return seen ? { ...s, pools: s.pools.map((p, k) => (p && seen.pools[k]?.twap ? { ...p, twap: seen.pools[k].twap } : p)) } : s
   })
   const samples = [...known, ...between].sort((a, b) => a.block - b.block)
-  return { ds: makeDataset(chain.chainId, chain.pools, samples), index: new Map(samples.map((s, i) => [s.block, i])), outside, misread: chain.samples.length - reads.length, estimated: between.length }
+  return { ds: makeDataset(chain.chainId, chain.pools, samples), index: new Map(samples.flatMap((s, i) => (early.has(s.block) ? [] : [[s.block, i] as const]))), outside, misread: chain.samples.length - reads.length, estimated: between.length }
 }
 
 /**
  * Share price and limits of the vaults, from the recorded holdings. A holding gives its price to one part in its assets, so
- * each quarter hour takes the largest one seen in it.
+ * each quarter hour takes the largest one seen in it. A limit is what a review read, from that review on; what a vault can
+ * pay out shows only in a holding it cannot pay whole.
  */
 export function recordedVaults(reviews: readonly Review[], from: number, to: number): VaultMarkets {
-  const best = new Map<RegistryName, Map<number, { time: number; assets: bigint; shares: bigint; maxDeposit: bigint }>>()
+  const best = new Map<RegistryName, Map<number, { time: number; assets: bigint; shares: bigint }>>()
+  const limits = new Map<RegistryName, { time: number; maxDeposit: bigint; liquidity: bigint }[]>()
   for (const r of reviews) {
     for (const v of r.obs.vaults ?? []) {
+      const read = limits.get(v.name) ?? []
+      limits.set(v.name, read)
+      const was = read.at(-1)
+      const short = v.maxWithdraw * 1_000_000n < v.assets * 999_990n
+      const now = { time: r.time, maxDeposit: v.maxDeposit, liquidity: short ? v.maxWithdraw : 2n ** 128n }
+      if (was?.time === r.time) read[read.length - 1] = { ...now, liquidity: was.liquidity < now.liquidity ? was.liquidity : now.liquidity }
+      else if (was?.maxDeposit !== now.maxDeposit || was.liquidity !== now.liquidity) read.push(now)
       if (v.shares === 0n) continue
       const slots = best.get(v.name) ?? new Map()
       best.set(v.name, slots)
       const slot = Math.floor(r.time / 900)
       const cur = slots.get(slot)
-      if (!cur || v.assets > cur.assets) slots.set(slot, { time: r.time, assets: v.assets, shares: v.shares, maxDeposit: v.maxDeposit })
+      if (!cur || v.assets > cur.assets) slots.set(slot, { time: r.time, assets: v.assets, shares: v.shares })
     }
   }
   const out: VaultMarkets = {}
@@ -239,7 +252,7 @@ export function recordedVaults(reviews: readonly Review[], from: number, to: num
     // The price at each end is held flat to the edge of the reviews: minutes of a few percent a year.
     if (prices[0]!.time > from) prices.unshift({ time: from, price: prices[0]!.price })
     if (prices.at(-1)!.time < to) prices.push({ time: to, price: prices.at(-1)!.price })
-    out[name] = { prices, limits: rows.map((x) => ({ time: x.time, maxDeposit: x.maxDeposit, liquidity: 2n ** 128n })) }
+    out[name] = { prices, limits: limits.get(name)! }
   }
   return out
 }
