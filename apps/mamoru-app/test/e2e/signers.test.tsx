@@ -11,7 +11,7 @@ import { PASSKEY_SIGNER, SignersList, signersCopy } from '../../src/web/componen
 import { fixtureClient } from '../../src/web/fixtures/client.ts'
 import { FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
 import { checkFollowPrepared, checkRemovePrepared, NOT_CONFIRMED, type BackupToSign } from '../../src/web/lib/account-security.ts'
-import { checkGuardianRemovePrepared } from '../../src/web/lib/signers.ts'
+import { approveRemoval, checkGuardianRemovePrepared, prepareFileRemoval, type ReadyRemoval } from '../../src/web/lib/signers.ts'
 import type { GuardianToSign } from '../../src/web/lib/guardian.ts'
 import { render } from './render.ts'
 
@@ -109,5 +109,25 @@ describe('#594: the browser checks a prepared removal again', () => {
     expect(() => checkGuardianRemovePrepared({ ...p, guardian: WALLET }, SAFE, FILE, [FILE])).toThrow(NOT_CONFIRMED)
     expect(() => checkGuardianRemovePrepared({ ...p, action: 'cancel' }, SAFE, FILE, [FILE])).toThrow(NOT_CONFIRMED)
     expect(() => checkGuardianRemovePrepared(p, SAFE, FILE, [WALLET, FILE])).toThrow(NOT_CONFIRMED)
+  })
+
+  test('the recovery file: on the module the owner was shown, and on no other one of the network (#615)', async () => {
+    const LONG = '0x9BacD92F4687Db306D7ded5d4513a51EA05df25b'
+    const on = (module: typeof RECOVERY_MODULE): GuardianToSign => {
+      const tx = revokeGuardianTx(SENTINEL, FILE, 0n, 7n, module)
+      return { prepareId: 'g', action: 'remove', safe: SAFE, chainId: 8453, safeTxHash: safeTxHashOf(SAFE, 8453, tx), tx: { to: tx.to, value: '0', data: tx.data, operation: 0, nonce: '7' }, guardian: FILE, module, expiresAt: '2099-01-01T00:00:00Z' }
+    }
+    const ask = (built: typeof RECOVERY_MODULE, shown?: string) => prepareFileRemoval({ guardianRemovePrepare: async () => on(built) }, 'k', SAFE, FILE, [FILE], shown)
+    expect(await ask(LONG, LONG.toLowerCase())).toMatchObject({ kind: 'recovery-file', module: LONG.toLowerCase() })
+    await expect(ask(RECOVERY_MODULE, LONG.toLowerCase())).rejects.toThrow(NOT_CONFIRMED)
+    await expect(ask(LONG, RECOVERY_MODULE)).rejects.toThrow(NOT_CONFIRMED)
+    // A page that was told no module, from an operator that says none.
+    expect(await ask(RECOVERY_MODULE)).not.toHaveProperty('module')
+    // Checked again at the last tap.
+    const ready = { ...(await ask(LONG, LONG)), prepared: on(RECOVERY_MODULE) } as ReadyRemoval
+    const never = async () => {
+      throw new Error('sent')
+    }
+    await expect(approveRemoval({ signerRemove: never, guardianRemove: never }, 'k', SAFE, ready, undefined)).rejects.toThrow(NOT_CONFIRMED)
   })
 })
