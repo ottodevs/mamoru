@@ -12,6 +12,16 @@ export function reducedMotion(): boolean {
 const easeOut = (t: number) => 1 - Math.pow(1 - t, 4)
 
 /**
+ * Where the glide from `start` to `value` is, `since` ms after it began, and whether it ended. The time of an animation frame can
+ * be before the `performance.now()` that began it: without the floor the first frame overshot to the other side of `start` (a
+ * count from 0 showed a negative balance for one frame, otto/mamoru#634).
+ */
+export function tweenAt(start: number, value: number, since: number, ms: number): { v: number; over: boolean } {
+  const t = Math.min(1, Math.max(0, since / ms))
+  return { v: start + (value - start) * easeOut(t), over: t >= 1 }
+}
+
+/**
  * A number that glides to each new value instead of jumping (#226). The first render shows the value itself (server
  * render and tests read it); with `countUp` the browser starts it from 0 before the first paint. Reduced motion: no glide.
  */
@@ -29,11 +39,10 @@ export function useTween(value: number, { ms = 900, countUp = false }: { ms?: nu
     setShown(start)
     const t0 = performance.now()
     const step = (now: number) => {
-      const t = Math.min(1, (now - t0) / ms)
-      const v = start + (value - start) * easeOut(t)
+      const { v, over } = tweenAt(start, value, now - t0, ms)
       from.current = v
       setShown(v)
-      if (t < 1) frame.current = requestAnimationFrame(step)
+      if (!over) frame.current = requestAnimationFrame(step)
     }
     frame.current = requestAnimationFrame(step)
     return () => cancelAnimationFrame(frame.current)
