@@ -60,7 +60,8 @@ export const SETTLED_BACK_SECONDS = 2_100
 /**
  * Anvil's arguments for a fork of `url` where every pool's price has been still for its whole TWAP window once
  * `catchUpClock` has run: a block SETTLED_BACK_SECONDS old. A fork of the head keeps the price of that second against the
- * average of the half hour before it, for ever: no trade comes to close the gap. On a night the market moved over 30 bps
+ * average of the half hour before it, until the fork has run that half hour itself: no trade comes, and the average only
+ * meets a still price once its whole window is after it. On a night the market moved over 30 bps
  * the engine then refuses its swap (EHG_SWAP_IMPACT_OVER_LIMIT, EHG_PRICE_DIVERGENCE), as it should, and never opens
  * (otto/mamoru#399: ten nights of e2e-depth, five of e2e-monad-writes). By time, not by a count of blocks: a chain's
  * block time changes. `named` (E2E_FORK_BLOCK, a Base block; '' on another chain) is taken as it is. The upstream has to serve state that old; the public ones do.

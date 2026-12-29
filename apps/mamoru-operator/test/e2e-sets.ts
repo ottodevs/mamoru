@@ -18,8 +18,9 @@ export const QUARANTINE: Record<string, string> = {}
  * cold public fork, ~3300 slot reads and ~370 s apiece (otto/mamoru#478, 4 Dec); about 750 s in all, so 1200 s leaves
  * room for a slower upstream night without hiding a hang for half an hour. The others as of 28 Dec: two-chain (two
  * forks, five owner transactions) 1007 s; v5 (four owner transactions, a guardian pause and its waits) 2386 s;
- * multipool 506 to 800 s, by the node, and up to two minutes more when a prepare is asked again (e2e-client.ts). */
-export const TIMEOUT_S: Record<string, number> = { overcap: 1200, multipool: 1800, 'two-chain': 2400, v5: 4800 }
+ * multipool 506 to 800 s, by the node, and up to two minutes more when a prepare is asked again (e2e-client.ts); v4 485 to
+ * 750 s, and cut at 900 on 29 Dec with every check passing, on a machine with a load of 50. */
+export const TIMEOUT_S: Record<string, number> = { overcap: 1200, multipool: 1800, 'two-chain': 2400, v4: 1800, v5: 4800 }
 
 export type SetName = 'smoke' | 'smoke+policy'
 
