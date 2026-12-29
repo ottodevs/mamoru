@@ -401,8 +401,28 @@ export type GuardianStep =
   | {
       kind: 'blocked'
       target: SafeTarget
-      reason: 'NOT_READ' | 'GUARD_SET' | 'NO_PASSKEY_OWNER' | 'THRESHOLD_NOT_ONE' | 'GUARDIAN_IS_OWNER' | 'OTHER_GUARDIANS' | 'RECOVERY_PENDING' | 'MODULE_STATE' | 'UNKNOWN_MODULE'
+      reason: GuardianPlanBlock
     }
+
+export type GuardianPlanBlock = 'NOT_READ' | 'GUARD_SET' | 'NO_PASSKEY_OWNER' | 'THRESHOLD_NOT_ONE' | 'GUARDIAN_IS_OWNER' | 'OTHER_GUARDIANS' | 'RECOVERY_PENDING' | 'MODULE_STATE' | 'UNKNOWN_MODULE'
+
+/**
+ * Why nothing can be set up on a Safe as it was read, or null. `want`: the guardians asked for (none yet: only what stops any).
+ * `signer`: the owner that would sign, null when nobody was named. What no approval can change comes first.
+ */
+export function guardianBlock(r: Extract<GuardianRead, { kind: 'safe' }>, o: { want: readonly Address[]; beside: readonly Address[]; signer: Address | null }, registry: Registry = baseRegistry): GuardianPlanBlock | null {
+  const among = (a: Address, list: readonly Address[]) => list.some((x) => isAddressEqual(x, a))
+  if (o.want.some((g) => among(g, r.owners))) return 'GUARDIAN_IS_OWNER'
+  if (r.requests.length) return 'RECOVERY_PENDING'
+  // A Safe module other than Safe7579 and one recovery module can act for the Safe outside the owners: not ours to vouch for.
+  if (unknownModules(r, registry)) return 'UNKNOWN_MODULE'
+  if (r.guardians.some((x) => !among(x, o.want) && !among(x, o.beside))) return 'OTHER_GUARDIANS'
+  // Guardians stored while the module is off, or a threshold that is not 1: a change we did not plan.
+  if (r.guardians.length ? !(r.moduleEnabled && r.guardianThreshold === 1n) : r.guardianThreshold !== 0n) return 'MODULE_STATE'
+  if (!isAddressEqual(r.guard, zeroAddress)) return 'GUARD_SET'
+  if (r.threshold !== 1n) return 'THRESHOLD_NOT_ONE'
+  return o.signer && !among(o.signer, r.owners) ? 'NO_PASSKEY_OWNER' : null
+}
 
 export type GuardianPlanOptions = {
   /** otto/mamoru#613: the owner that signs. Absent: the passkey the account was created with. */
@@ -434,19 +454,14 @@ export function planGuardian(targets: readonly SafeTarget[], reads: readonly Gua
     if (r.kind === 'unread') return blocked('NOT_READ')
     const setUp = recoveryModule(registry)
     if (r.kind === 'none') return { kind: 'at-deploy', target, calls: guardianChangeCalls(target.safe, { module: setUp, enable: true, add: want }, { registry }) }
-    if (want.some((g) => among(g, r.owners))) return blocked('GUARDIAN_IS_OWNER')
-    if (r.requests.length) return blocked('RECOVERY_PENDING')
-    // A Safe module other than Safe7579 and one recovery module can act for the Safe outside the owners: not ours to vouch for.
-    if (unknownModules(r, registry)) return blocked('UNKNOWN_MODULE')
-    if (r.guardians.some((x) => !among(x, want) && !among(x, opts.beside ?? []))) return blocked('OTHER_GUARDIANS')
-    // Guardians stored while the module is off, or a threshold that is not 1: a change we did not plan.
-    if (r.guardians.length ? !(r.moduleEnabled && r.guardianThreshold === 1n) : r.guardianThreshold !== 0n) return blocked('MODULE_STATE')
+    const block = guardianBlock(r, { want, beside: opts.beside ?? [], signer }, registry)
+    // A guard, a threshold or a signer stops an approval, not what the Safe holds already.
+    const signing = block === 'GUARD_SET' || block === 'THRESHOLD_NOT_ONE' || block === 'NO_PASSKEY_OWNER'
+    if (block && !signing) return blocked(block)
     const missing = want.filter((g) => !among(g, r.guardians))
     const next = r.moduleEnabled && longerModule(r.module, registry) ? opts.onSetUpModule?.[i] : undefined
     if (!missing.length && !next) return { kind: 'present', target }
-    if (!isAddressEqual(r.guard, zeroAddress)) return blocked('GUARD_SET')
-    if (r.threshold !== 1n) return blocked('THRESHOLD_NOT_ONE')
-    if (!among(signer, r.owners)) return blocked('NO_PASSKEY_OWNER')
+    if (block) return blocked(block)
     let change: GuardianChange = { module: r.moduleEnabled ? r.module : setUp, enable: !r.moduleEnabled, add: missing }
     if (next) {
       if (next.kind !== 'safe' || !isAddressEqual(next.module, setUp)) return blocked('NOT_READ')

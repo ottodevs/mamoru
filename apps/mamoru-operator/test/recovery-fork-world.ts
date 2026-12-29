@@ -64,6 +64,12 @@ export async function startFork(chain: ForkChain) {
     const hash = await pc.sendRawTransaction({ serializedTransaction: serialized })
     return { hash, receipt: await pc.waitForTransactionReceipt({ hash }) }
   }
+  /** The same as BridgeOut sends on Ethereum: the estimate and 30 % more, and nothing over `most`. */
+  const capped = (most: bigint): typeof send => async (tx, ...more) => {
+    const gas = ((await pc.estimateGas({ account: relayerKey.address, ...tx })) * 13n) / 10n
+    if (gas > most) throw new Error(`it would be given ${gas} gas, and may take ${most}`)
+    return send(tx, ...more)
+  }
   const read = async (safe: Address, at?: Address, reg = registry): Promise<SafeRead> => {
     const r = await readGuardian(pc as never, safe, reg, at)
     if (r.kind !== 'safe') throw new Error(`no Safe: ${JSON.stringify(r)}`)
@@ -80,7 +86,7 @@ export async function startFork(chain: ForkChain) {
     return getAddress(parseEventLogs({ abi: safeProxyFactoryAbi, logs: receipt.logs, eventName: 'ProxyCreation' })[0]!.args.proxy) as Address
   }
   const blocks = (seconds: number) => Math.ceil((seconds * 1000) / chain.blockTimeMs)
-  return { name: chain.name, chainId, registry, blocks, url, pc, relayer: relayerKey.address as Address, rpc, send, read, warp, createAccount, stop }
+  return { name: chain.name, chainId, registry, blocks, url, pc, relayer: relayerKey.address as Address, rpc, send, capped, read, warp, createAccount, stop }
 }
 
 function der(r: bigint, s: bigint): Uint8Array {

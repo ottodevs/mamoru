@@ -66,6 +66,12 @@ export async function resolveApprover(client: ChainReads, creation: Key, key: Ke
   }
 }
 
+/** Whether a new passkey can become a signer on this chain: the factory of their proxies is there, with the code it should have. Throws when not read. */
+export async function signerFactoryReady(client: Pick<PublicClient, 'getCode'>): Promise<boolean> {
+  const code = await client.getCode({ address: SIGNER_FACTORY })
+  return hasCode(code) && keccak256(code) === SIGNER_FACTORY_CODEHASH
+}
+
 /** The createSigner transaction of a signer to be created. Its target is the address whose code `resolveApprover` checked, or nothing is sent. */
 export function createSignerTx(signer: ApprovingSigner, registry: Registry): { to: Address; data: Hex } {
   const call = createSignerCall(signer.webauthn, registry)

@@ -1,5 +1,6 @@
 import type { AccountContext, Address, ReturnHomeStatus } from '@mamoru/domain'
-import { getAddress, type Hex } from 'viem'
+import { getAddress, isAddress, type Hex } from 'viem'
+import type { AccountSafeJson } from '@mamoru/account/guardian/every-safe'
 import { operatorSignature } from './server.ts'
 import type { ReleaseView } from './release.ts'
 import type { PeerAnnounceAnswer } from './readiness.ts'
@@ -95,6 +96,18 @@ export class RemotePeer {
       throw new RemotePeerError(status, typeof b?.code === 'string' ? b.code : `HTTP_${status}`, typeof b?.error === 'string' ? b.error : 'the operator on the other network refused')
     }
     return body
+  }
+
+  /**
+   * otto/mamoru#613 (spec 018 RC-10): what the account's Safe there holds, against the recovery file and the team's Safe its home has, and whether
+   * that operator recovers an account on every Safe. A read: a home with a guardian is not refused it.
+   */
+  async guardianSafe(remote: AccountContext, about: { role: 'remote' | 'v4-remote'; file: Address | null; team: Address | null }): Promise<{ safe: AccountSafeJson; recovers: boolean }> {
+    const { status, body } = await this.post(remote, 'guardian-safe', about)
+    const b = body as { safe?: AccountSafeJson; recovers?: unknown; code?: unknown } | null
+    const s = b?.safe
+    if (status !== 200 || !s || typeof s.safe !== 'string' || !isAddress(s.safe) || !Array.isArray(s.guardians)) throw new RemotePeerError(status, typeof b?.code === 'string' ? b.code : `HTTP_${status}`, 'the operator on the other network did not say what the Safe holds')
+    return { safe: s, recovers: b.recovers === true }
   }
 
   /**

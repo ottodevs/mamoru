@@ -16,7 +16,8 @@ import { getAddress, isAddress, isAddressEqual, keccak256, pad, toHex, type Hex,
 import type { Address, OwnerSignature } from '@mamoru/domain'
 import { address, safeAbi, type Registry } from '@mamoru/registry'
 import { approvalSignature, verifyApproval, type ApprovingSigner } from '@mamoru/account/passkey-owner'
-import { createSignerTx, execCall, resolveApprover, signerSeen, UNREAD, type Approver } from './approver.ts'
+import { createSignerTx, execCall, resolveApprover, signerFactoryReady, signerSeen, UNREAD, type Approver } from './approver.ts'
+import { accountSafe, type AccountSafeJson, type SafeChainId, type SafeRole } from '@mamoru/account/guardian/every-safe'
 import { execTransactionData, type SafeTx } from '@mamoru/account/safe'
 import { BackupOwnerError, safeTxHashOf, SENTINEL, verifyBackupProof, type BackupProof, type SafeTarget } from '@mamoru/account/backup-owner'
 import {
@@ -106,13 +107,19 @@ function spent(e: unknown): never {
 }
 
 /** otto/mamoru#594: 'remove' revokes the recovery file on the module, signed by the passkey. */
+/**
+ * otto/mamoru#613: most gas a change of the guardians may take on Ethereum, with the 30 % the relayer adds to the estimate. On a fork the
+ * file alone is 248k, and the file and the team's Safe with a move to another module 309k: more than an owner's there may.
+ */
+export const GUARDIAN_CHANGE_GAS = 500_000n
+
 export type GuardianAction = 'setup' | 'cancel' | 'remove'
 
 /**
  * A setup prepare body (from the Worker): the file's address, its signed challenge, the nonce and time the Worker issued.
  * `team: true` (otto/mamoru#615) asks for the team's Safe, with the file or alone, by name: its address is this side's own.
  */
-export type GuardianPrepareBody = { guardian?: unknown; proof?: unknown; nonce?: unknown; issuedAt?: unknown; team?: unknown }
+export type GuardianPrepareBody = { guardian?: unknown; proof?: unknown; nonce?: unknown; issuedAt?: unknown; team?: unknown; /** otto/mamoru#613: another Safe of the account, which takes the home's guardians. */ chainId?: unknown }
 
 /** What a setup was asked for: the recovery file (or a Safe the owner trusts), the team's Safe, or the file and the team. `proof`: what was checked of the first. */
 export type GuardianAsked = { file: Address | null; team: Address | null; proof: 'file' | 'safe' | null }
@@ -193,6 +200,9 @@ export function parseGuardian(raw: unknown, safe: Address, registry: Registry): 
 }
 
 type SafeNow = Extract<GuardianRead, { kind: 'safe' }>
+
+/** otto/mamoru#613: what the other Safes of an account take from its home: its recovery file and the team's Safe, one of them at least. */
+export type HomeGuardians = { file: Address | null; team: Address | null }
 const safeOf = (r: GuardianRead) => (r.kind === 'safe' ? r : null)
 
 /** One transaction cancels whatever waits on a module, so which request it was approved for is kept beside it. */
@@ -326,19 +336,71 @@ export class GuardianRelay {
     return { team: { offered, address: which?.address.toLowerCase() ?? null, on: !!on, keys: which ? (on && !this.counts(on.address) ? 1 : teamKeys(which)) : null }, ...(uncounted.length ? { uncountedGuardians: uncounted } : {}) }
   }
 
+  /** The Safe and its recovery, read now. */
+  look(safe: Address): Promise<GuardianRead> {
+    return this.read(safe)
+  }
+
+  /**
+   * What this Safe holds, read now, for the account's list (RC-10). `file`: the account's recovery file. `team`: the Safe of the team its
+   * home has or can be offered; without one, the one that is here.
+   */
+  async safeNow(safe: Address, at: { role: SafeRole; known: boolean; file: Address | null; team: Address | null; used?: (guardian: Address) => boolean }, seen?: GuardianRead): Promise<AccountSafeJson> {
+    const [read, factory] = await Promise.all([seen ?? this.read(safe), this.factoryReady().catch(() => null)])
+    if (read.kind === 'safe') await this.teamAsOfNow(read.guardians)
+    const team = at.team ?? (read.kind === 'safe' ? (teamOf(this.deps.team?.safes, read.guardians)?.address ?? null) : null)
+    const also = [...(at.file && at.used?.(at.file) ? (['FILE_USED'] as const) : []), ...(factory === false ? (['NO_PASSKEY_SIGNER'] as const) : factory === null ? (['NOT_READ'] as const) : [])]
+    return accountSafe({ chainId: this.deps.chainId as SafeChainId, safe, role: at.role, known: at.known, read, waitSeconds: await this.waitOf(read), names: { file: at.file, team }, also, registry: this.deps.registry })
+  }
+
+  /** A new passkey can be an owner on this chain, so a recovery can end here. */
+  private factoryReady(): Promise<boolean> {
+    return signerFactoryReady(this.deps.client)
+  }
+
   async prepareSetup(account: GuardianAccount, body: GuardianPrepareBody): Promise<GuardianToSign> {
     const turn = ++this.turns
     const safeGuardian = (body?.proof as { kind?: unknown } | undefined)?.kind === 'safe'
     const asked = this.askedOf(body, account, safeGuardian)
     if (asked.team) await this.teamStands(account.team!, true)
-    const guardian = (asked.file ?? asked.team)!
-    const read = await this.read(account.safe)
-    if (read.kind === 'unread') refuse(503, 'GUARDIAN_READ_UNAVAILABLE', 'your Safe could not be read just now: nothing was prepared, try again in a minute')
-    if (read.kind === 'none') refuse(409, 'GUARDIAN_SAFE_NOT_DEPLOYED', 'this Safe is not created yet: nothing to sign here')
-    const now = read as SafeNow
+    const now = await this.toSetUp(account.safe)
     const { signer } = await this.signerOf(account, now.owners)
     if (asked.file) await this.checkProof(account.safe, asked.file, body, now.owners)
     if (asked.file && asked.team && [asked.file, asked.team].some((g) => among(g, now.guardians))) refuse(409, 'GUARDIAN_PRESENT', 'one of the two is already a guardian here: ask for the other alone')
+    return this.holdSetup(turn, account, now, asked, signer, safeGuardian)
+  }
+
+  /**
+   * otto/mamoru#613 (spec 018 RC-11 to RC-14): the guardians of the account's home on another of its Safes. `home`: what the caller
+   * read there, never what a request says, so nothing is asked but the passkey. `used`: whether a guardian signed a recovery of this
+   * Safe that can still be sent (RC-14).
+   */
+  async prepareFollow(account: GuardianAccount, home: HomeGuardians, used: (guardian: Address) => boolean): Promise<GuardianToSign> {
+    const turn = ++this.turns
+    for (const g of [home.file, home.team]) if (g) parseGuardian(g, account.safe, this.deps.registry)
+    if (home.file && used(home.file)) refuse(409, 'GUARDIAN_FILE_USED', 'this recovery file already signed a recovery of this account here: make a new file')
+    if (!(await this.factoryReady().catch(() => refuse(503, 'GUARDIAN_READ_UNAVAILABLE', 'this network could not be read just now: nothing was prepared, try again in a minute')))) refuse(409, 'GUARDIAN_NO_PASSKEY_SIGNER', 'a new passkey cannot sign on this network yet, so a recovery could not end here')
+    if (home.team) await this.teamStands(account.team!, true)
+    const now = await this.toSetUp(account.safe)
+    const { signer } = await this.signerOf(account, now.owners)
+    // One of the two is here already: the other is what is missing.
+    const has = (g: Address | null) => !!g && among(g, now.guardians)
+    const one = home.file && home.team && has(home.file) !== has(home.team)
+    const asked: GuardianAsked = { file: one && has(home.file) ? null : home.file, team: one && has(home.team) ? null : home.team, proof: null }
+    return this.holdSetup(turn, account, now, asked, signer, false)
+  }
+
+  /** The Safe as it is now, for a set-up to be planned on it. */
+  private async toSetUp(safe: Address): Promise<SafeNow> {
+    const read = await this.read(safe)
+    if (read.kind === 'unread') refuse(503, 'GUARDIAN_READ_UNAVAILABLE', 'your Safe could not be read just now: nothing was prepared, try again in a minute')
+    if (read.kind === 'none') refuse(409, 'GUARDIAN_SAFE_NOT_DEPLOYED', 'this Safe is not created yet: nothing to sign here')
+    return read as SafeNow
+  }
+
+  /** Plans the set-up of what was `asked` on the Safe as just read, and holds it for the passkey. */
+  private async holdSetup(turn: number, account: GuardianAccount, now: SafeNow, asked: GuardianAsked, signer: ApprovingSigner, safeGuardian: boolean): Promise<GuardianToSign> {
+    const guardian = (asked.file ?? asked.team)!
     const beside = await this.besideOf(account, asked, now.guardians, safeGuardian)
     const step = await this.plan(account.safe, now, asked, beside, signer)
     if (step.kind === 'present') refuse(409, 'GUARDIAN_PRESENT', asked.file ? 'this recovery file is already the guardian here' : "the team's Safe is already a guardian here")

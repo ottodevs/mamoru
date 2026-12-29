@@ -93,13 +93,14 @@ import { approvalSignature, verifyApproval, type ApprovingSigner } from '@mamoru
 import { parsePasskeyKey, type RecoveryStateMessage } from '@mamoru/account/guardian/recovery'
 import { accountSetup, counterfactualAddress } from '@mamoru/account/recovery'
 import { webAuthnSigner } from '@mamoru/account/safe'
-import { GuardianRelay, NOT_OFFERED, type GuardianAccount, type GuardianDone, type GuardianPrepareBody, type GuardianToSign } from './guardian.ts'
-import { teamSafeAt, teamSafeFor, type TeamSafe } from '@mamoru/account/team-safe'
+import { GUARDIAN_CHANGE_GAS, GuardianRelay, NOT_OFFERED, type GuardianAccount, type GuardianDone, type GuardianPrepareBody, type GuardianToSign, type HomeGuardians } from './guardian.ts'
+import { teamKeys, teamOf, teamSafeAt, teamSafeFor, type TeamSafe } from '@mamoru/account/team-safe'
 import type { TeamSafeReads } from './team-safe.ts'
-import { readGuardian, readRecoveryWait, RecoveryModuleCodeError, recoveryModulePin, RECOVERY_MODULE, waitText, type GuardianClient, type GuardianRead, type GuardianStatusJson, type RecoveryRequest, setUpWaitSeconds } from '@mamoru/account/guardian'
+import { accountGuardians, accountSafe, type AccountGuardiansJson, type AccountSafeJson } from '@mamoru/account/guardian/every-safe'
+import { readGuardian, readRecoveryWait, RecoveryModuleCodeError, recoveryModulePin, RECOVERY_MODULE, waitText, type GuardianClient, type GuardianRead, type GuardianStatusJson, type RecoveryRequest, setUpWaitSeconds, socialRecoveryModuleAbi } from '@mamoru/account/guardian'
 import { alsoDenied, endInEvents, endKnown, landings, moduleProblem, openEntry, ownersAgainst, RECOVERY_EVENTS_UNMARKED_S, RecoveryEvents, RECOVERY_FINAL_ASK_MS, reportedEntry, stepWatch, undoEnd, watchedModule, watchMany, watchOne, type EndBlock, type RecoveriesView, type RecoveryEnd, type WatchedRecovery, type SafeModules, type WatchEvent, type WatchRead } from './recovery-watch.ts'
 import { prepareRemoteGuardian, remoteGuardianAtProvision, remoteGuardianHeld, RemoteGuardianError, submitRemoteGuardian, type RemoteGuardianPorts, type RemoteGuardianView } from './remote-guardian.ts'
-import { GuardianRecoveryRelay, RECOVERY_FINAL_LATE_MS, RECOVERY_NOT_BOUND_EVERY_MS, RECOVERY_OPEN_EVERY_S, RECOVERIES_AT_ONCE, RECOVERY_NONCE_LOST_MS, RECOVERY_PASS_LATE_EVERY_MS, RECOVERY_PASS_LATE_MS, RECOVERY_UNSETTLED_MS, type Finalize, type RecoveryPrepareBody, type RecoveryRecord, type RecoveryRequested, type RecoveryRetry, type RecoveryStep, type RecoveryToSign, type SeenAt, type TxStatus } from './guardian-recovery.ts'
+import { GuardianRecoveryRelay, RECOVERS_EVERY_SAFE, RECOVERY_FINAL_LATE_MS, RECOVERY_NOT_BOUND_EVERY_MS, RECOVERY_OPEN_EVERY_S, RECOVERIES_AT_ONCE, RECOVERY_NONCE_LOST_MS, RECOVERY_PASS_LATE_EVERY_MS, RECOVERY_PASS_LATE_MS, RECOVERY_UNSETTLED_MS, type Finalize, type RecoveryPrepareBody, type RecoveryRecord, type RecoveryRequested, type RecoveryRetry, type RecoveryStep, type RecoveryToSign, type SeenAt, type TxStatus } from './guardian-recovery.ts'
 import { endedStands, recoveryStands, type EndedRecovery, type RecoveryStands } from './recovery-progress.ts'
 import { witnessProblem, type RecoveryWitnesses } from './recovery-witnesses.ts'
 import { startOwnerMove, stepOwnerMove, type OwnerMove, type OwnerMovePorts, type Registration } from './owner-move.ts'
@@ -554,11 +555,15 @@ const REREGISTER_MS = 600_000
 /** otto/mamoru#348: Ethereum, the chain of a V4 home's sibling (CCTP domain 0). */
 const ETHEREUM_CHAIN_ID = 1
 
+/** otto/mamoru#613 (RC-13): the other Safes a home's set-up was judged for. */
+type GuardianReach = { safes: string }
+
 /** otto/mamoru#508: what the operator needs of BridgeOut to add an owner on the account's Safe on Ethereum. */
 export type SiblingBackupPort = {
   client: PublicClient
   relayer: () => Address
-  send: BackupRelayDeps['send']
+  /** `most`: the gas it may take, an owner's by default. */
+  send: (...a: [...Parameters<BackupRelayDeps['send']>, most?: bigint]) => ReturnType<BackupRelayDeps['send']>
   /** An owner transaction of the account's Safe on Ethereum may be signed or on its way. */
   busy(accountKey: string): Promise<boolean>
   /** otto/mamoru#613 (spec 018 RC-33): drops what is prepared there for the account and not submitted yet. */
@@ -567,6 +572,8 @@ export type SiblingBackupPort = {
   unsettled(accountKey: string, safe: Address, final: { hash: Hex; timestamp: bigint }): Promise<string | null>
   /** Spends the nonce of what this operator sent there for the account and the network lost, if there is one. */
   spendLost(accountKey: string): Promise<void>
+  /** Whether this operator ever sent anything there for the account: a Safe at its address is then one of ours (spec 018 RC-10). */
+  sentFor(accountKey: string): boolean
 }
 /** otto/mamoru#348: what the readiness step asks of the Monad operator. */
 type RemoteReadyPeer = NonNullable<NonNullable<OperatorConfig['remotePeers']>[number]>
@@ -947,7 +954,7 @@ export type OperatorConfig = {
    * (remote-peer.ts), by chain id. A v6 approval asks the remote one for its session key, commits to the Safe that gives,
    * and once it lands asks it to provision that Safe. Absent for a chain: no v6 approval is built for it.
    */
-  remotePeers?: Partial<Record<number, Pick<RemotePeer, 'key' | 'provision'> & Partial<Pick<RemotePeer, 'migrateV4' | 'release' | 'releaseStatus' | 'announce' | 'returnHomeStatus' | 'remoteGuardian'>>>>
+  remotePeers?: Partial<Record<number, Pick<RemotePeer, 'key' | 'provision'> & Partial<Pick<RemotePeer, 'migrateV4' | 'release' | 'releaseStatus' | 'announce' | 'returnHomeStatus' | 'remoteGuardian' | 'guardianSafe'>>>>
   /**
    * otto/mamoru#401, Base side: MamoruActionPolicyV3's depth (`_depthIn`) of `pool` on `chainId` over `bandTicks`, in its
    * budget token (token1 when `in1`), as the remote Safe's first swap will check it. A new remote Safe's cap is sized so
@@ -968,6 +975,8 @@ export type OperatorConfig = {
   oneAuthLogPage?: bigint
   /** otto/mamoru#293, Monad side: a read-only client of the home chain (Base), to check a home's V4 config before step 1. */
   homeClient?: PublicClient
+  /** otto/mamoru#613 (spec 018 RC-13): whether this operator recovers an account on every Safe it has. Absent: RECOVERS_EVERY_SAFE. */
+  recoversEverySafe?: boolean
   /**
    * otto/mamoru#523: a shadow operator (MAMORU_OPERATOR_SHADOW=1, shadow.ts). Its engines decide only (`decideOnly`), and
    * every loop that would send, sign, settle an owner op or ask a peer operator to act is not run: resume starts the
@@ -1638,6 +1647,7 @@ export class Operator {
    * may be signed or on its way (a sibling setup, a conversion, a move), so no owner add is prepared beside it.
    */
   siblingBackup: SiblingBackupPort | null = null
+  private siblingGuardianHeld: GuardianRelay | null = null
   /** otto/mamoru#507: the backup owner relay on this chain, made on first use. */
   private backupRelay: BackupOwnerRelay | null = null
   /** otto/mamoru#508: the relay of the same add on the account's Safe on Ethereum, made on first use. */
@@ -2323,6 +2333,13 @@ export class Operator {
     return { ctx: this.remoteGuardianCtx(acc, accountKey, target.address, target.spec, owners), peer }
   }
 
+  /** The registered V4 remote's own context, ready or not, for a read of what it holds. Null: it does not add up now (an owner move). */
+  private v4RemoteToRead(acc: AccountState): AccountContext | null {
+    const r = acc.oneAuth?.remote
+    const t = r?.accountKey && r.capUsd ? this.v4RemoteTarget(acc, r.sessionKey as Address, BigInt(r.capUsd)) : null
+    return r?.accountKey && t && isAddressEqual(t.address, r.address as Address) ? this.remoteGuardianCtx(acc, r.accountKey, t.address, t.spec) : null
+  }
+
   /** The context the remote's operator gets for a V4 remote: the home's keys (or the owner move's set), the remote's spec, the home's guardian. */
   private remoteGuardianCtx(acc: AccountState, accountKey: string, address: Address, spec: RemoteSpec, owners: readonly Address[] = this.boundOwners(acc)): AccountContext {
     return { accountKey, chainId: BRIDGE_MONAD_CHAIN_ID, address, owners: [...owners], saltNonce: acc.ctx.saltNonce, passkey: acc.ctx.passkey, remote: spec, ...(acc.ctx.guardian ? { guardian: acc.ctx.guardian } : {}) }
@@ -2539,7 +2556,7 @@ export class Operator {
       confirmations: 2n,
       client: port.client,
       relayer: port.relayer,
-      send: port.send,
+      send: (tx, onSigned) => port.send(tx, onSigned),
       sleep: this.pause,
       uncounted: (g) => this.cfg.teamSafe?.counts(g) === false,
       inFlight: {
@@ -2677,14 +2694,20 @@ export class Operator {
    */
   private async designCHomeOwners(ctx: AccountContext): Promise<Address[] | null> {
     const client = this.cfg.homeClient
-    if (!client || ctx.guardian) return null
+    const home = this.designCHome(ctx)
+    if (!client || !home) return null
     try {
-      const home = counterfactualAddress(accountSetup(ctx.owners as Address[], BigInt(ctx.saltNonce), webAuthnSigner(BigInt(ctx.passkey.x), BigInt(ctx.passkey.y), baseRegistry)), baseRegistry)
       const owners = (await client.readContract({ address: home, abi: safeAbi, functionName: 'getOwners' })) as Address[]
       return owners.length ? owners.map((o) => getAddress(o)) : null
     } catch {
       return null
     }
+  }
+
+  /** The address of a design-C account's home on Base, from the same keys. Null for a context that names a guardian: no such account has one. */
+  private designCHome(ctx: AccountContext): Address | null {
+    if (ctx.guardian) return null
+    return counterfactualAddress(accountSetup(ctx.owners as Address[], BigInt(ctx.saltNonce), webAuthnSigner(BigInt(ctx.passkey.x), BigInt(ctx.passkey.y), baseRegistry)), baseRegistry)
   }
 
   /**
@@ -2794,10 +2817,13 @@ export class Operator {
    * on its way there) would keep that Safe without a recovery method, so it is refused, fail closed, until that Safe can
    * take the guardian in the same flow. One owner-side change at a time.
    */
-  private guardianGate(acc: AccountState, teamAlone = false): { code: string; message: string } | null {
+  private guardianGate(acc: AccountState, teamAlone = false, reach?: GuardianReach): { code: string; message: string } | null {
     // A guardian set in the Safe's setup at creation: that is the account's recovery file already. The team's Safe can still join it.
-    if (acc.ctx.guardian && !teamAlone) return { code: 'GUARDIAN_PRESENT', message: 'your account already has a recovery file' }
+    // With every Safe in reach the chain says what the home holds (the relay), so a file that was removed is replaced (RC-14).
+    if (acc.ctx.guardian && !teamAlone && !reach) return { code: 'GUARDIAN_PRESENT', message: 'your account already has a recovery file' }
     if (acc.oneAuth?.ownerMove) return { code: 'GUARDIAN_BUSY', message: 'your account is still being updated after its last owner change: try again later' }
+    // otto/mamoru#613 (RC-13): the Safes that were read are still the account's, or the answer is about others.
+    if (reach) return reach.safes === this.otherSafesKey(acc) ? null : { code: 'GUARDIAN_BUSY', message: 'your account is being updated, try again in a minute' }
     if (this.otherChainSafe(acc)) {
       return { code: 'GUARDIAN_NOT_OFFERED_REMOTE', message: 'a recovery file cannot be set up yet for an account with a Safe on another network' }
     }
@@ -2812,6 +2838,230 @@ export class Operator {
   /** The same without the Ethereum sibling: the Safe on Monad the engine invests through (design C, or V4's remote), or its buckets. */
   private remoteSafe(acc: AccountState): boolean {
     return !!(acc.remote || acc.oneAuth?.remote || (this.onV4(acc) ? this.v4PolicyOf(acc) : this.enginePolicyOf(acc)).remoteBuckets?.length)
+  }
+
+  // ---- otto/mamoru#613 (spec 018 RC-10 to RC-14): the guardians on every Safe of the account -----------------------------
+
+  /** Whether this operator recovers an account on every Safe it has (RECOVERS_EVERY_SAFE). Without it no Safe but the home takes a guardian here. */
+  private get everySafe(): boolean {
+    return this.cfg.recoversEverySafe ?? RECOVERS_EVERY_SAFE
+  }
+
+  /** The account's Safes on Monad by this operator's records: its own there (design C), and the one that follows the home. */
+  private monadSafes(acc: AccountState): { role: 'remote' | 'v4-remote'; safe: Address; ctx: AccountContext | null }[] {
+    const own = this.designC(acc)
+    const v4 = acc.oneAuth?.remote
+    return [
+      ...(own ? [{ role: 'remote' as const, safe: getAddress(own.address) as Address, ctx: this.remoteContext(acc, own) }] : []),
+      // One that cannot be named to its operator now is listed as not read, never left out.
+      ...(v4 ? [{ role: 'v4-remote' as const, safe: getAddress(v4.address) as Address, ctx: this.v4RemoteToRead(acc) }] : []),
+    ]
+  }
+
+  /** By our records the account has a Safe besides its home, or anything of ours was ever sent to its address on Ethereum. */
+  private safeElsewhere(acc: AccountState): boolean {
+    return this.otherChainSafe(acc) || this.siblingKnown(acc)
+  }
+
+  private siblingKnown(acc: AccountState): boolean {
+    return !!this.siblingStarted?.(acc.accountKey) || !!this.siblingBackup?.sentFor(acc.accountKey)
+  }
+
+  /** Which other Safes the account has now, as one text: a set-up that was judged for these is not sent for others. */
+  private otherSafesKey(acc: AccountState): string {
+    return [acc.remote?.address, acc.oneAuth?.remote?.address, this.siblingKnown(acc) ? 'sibling' : undefined, acc.oneAuth?.ownerMove ? 'moving' : undefined].map((x) => x?.toLowerCase() ?? '-').join()
+  }
+
+  /** RC-14: `guardian` signed a recovery of this Safe that was not spent when it was last looked at. */
+  private readonly fileUsed = (acc: AccountState, chainId: number, safe: string) => (guardian: Address): boolean =>
+    !!acc.recoverySigned?.some((s) => s.chainId === chainId && s.safe.toLowerCase() === safe.toLowerCase() && s.guardian.toLowerCase() === guardian.toLowerCase())
+
+  /** RC-14: forgets the signed recoveries whose nonce moved on `chainId`, in a block that is final; one that cannot be read stays. */
+  private async dropSpent(acc: AccountState, chainId: number, client: Pick<PublicClient, 'readContract'>): Promise<void> {
+    const here = acc.recoverySigned?.filter((s) => s.chainId === chainId) ?? []
+    if (!here.length) return
+    const spent = await Promise.all(here.map((s) => client.readContract({ address: s.module as Address, abi: socialRecoveryModuleAbi, functionName: 'nonce', args: [s.safe as Address], blockTag: 'finalized' }).then((n) => (n as bigint) > BigInt(s.nonce), () => false)))
+    const gone = here.filter((_, i) => spent[i])
+    if (!gone.length) return
+    acc.recoverySigned = acc.recoverySigned!.filter((s) => !gone.includes(s))
+    if (!acc.recoverySigned.length) delete acc.recoverySigned
+    this.saveRecord(acc)
+  }
+
+  /**
+   * RC-10: the account's Safes, by this operator's records, and what each holds on its chain now: the home and the one on
+   * Ethereum read here, those on Monad by their operator. A Safe at the account's address on Ethereum that no record of ours
+   * names is listed as not ours. `recovers`: this operator and every one asked recover an account on all its Safes. Reads on
+   * three chains: only for a person who looks at it or approves.
+   */
+  async guardianSafes(ctx: AccountContext): Promise<AccountGuardiansJson & { recovers: boolean }> {
+    if (ctx.remote) throw new HttpError(409, 'GUARDIAN_NOT_OFFERED_REMOTE', 'ask from your account on Base')
+    const { acc, live } = this.account(ctx, { readOnly: true })
+    await this.dropSpent(acc, this.cfg.chainId, this.client)
+    // Its file is the one that was shown to be the account's. A key only found there is somebody's, and is listed as such.
+    const mine = (this.fileOf(acc) ?? null) as Address | null
+    const gone = (acc.guardianRemoved?.address ?? null) as Address | null
+    const offered = this.cfg.teamSafe?.offered(this.teamFor(acc)) ?? null
+    const read = await this.guardianRelay().look(live.safe)
+    const has = read.kind === 'safe' ? read.guardians : []
+    const homeTeam = teamOf(this.cfg.teamSafe?.safes, has) ?? offered
+    // One the home does not hold now is still looked for on the others: a file is gone when no Safe has it (RC-14).
+    const file = gone && !(mine && has.some((g) => isAddressEqual(g, mine))) ? gone : mine
+    const at = { file, team: homeTeam?.address ?? null }
+    const [home, others] = await Promise.all([this.guardianRelay().safeNow(live.safe, { role: 'home', known: true, ...at, used: this.fileUsed(acc, this.cfg.chainId, live.safe) }, read), this.guardianSafesElsewhere(acc, at)])
+    const safes = [home, ...others.safes]
+    const left = !!gone && safes.some((s) => s.known && (s.state === 'not-read' || s.guardians.some((g) => isAddressEqual(g.address, gone))))
+    if (gone && !left) {
+      delete acc.guardianRemoved
+      this.saveRecord(acc)
+    }
+    // The team's Safe is on another one alone: taken off the home first, or set up there by nobody we know.
+    const there = safes.flatMap((s) => (s.known ? s.guardians.filter((g) => g.kind === 'team') : []))[0]
+    const team = homeTeam ?? teamSafeAt(this.cfg.teamSafe?.safes, there?.address ?? '') ?? null
+    const on = teamOf(this.cfg.teamSafe?.safes, safes.flatMap((s) => s.guardians.map((g) => g.address)))
+    const account = accountGuardians(safes, { file, team: team?.address ?? null, teamOffered: !!offered && !on, teamKeys: team ? teamKeys(team) : null, teamCounts: !!team && !!this.cfg.teamSafe?.counts(team.address), createdWith: (acc.ctx.guardian ?? null) as Address | null, removing: left ? gone : null, waitSeconds: setUpWaitSeconds(this.cfg.registry) })
+    return { ...account, recovers: this.everySafe && others.recovers }
+  }
+
+  private async guardianSafesElsewhere(acc: AccountState, at: { file: Address | null; team: Address | null }): Promise<{ safes: AccountSafeJson[]; recovers: boolean }> {
+    const safe = getAddress(acc.ctx.address) as Address
+    const sibling = async (): Promise<AccountSafeJson | null> => {
+      const port = this.siblingBackup
+      const known = this.siblingKnown(acc)
+      if (!port) return known ? accountSafe({ chainId: ETHEREUM_CHAIN_ID, safe, role: 'sibling', known, read: { kind: 'unread', error: 'no Ethereum here' }, waitSeconds: null, names: at }) : null
+      await this.dropSpent(acc, ETHEREUM_CHAIN_ID, port.client)
+      const now = await this.siblingGuardianRelay().safeNow(safe, { role: 'sibling', known, ...at, used: this.fileUsed(acc, ETHEREUM_CHAIN_ID, safe) })
+      return known || now.state !== 'not-deployed' ? now : null
+    }
+    const monad = this.monadSafes(acc).map(async ({ role, safe: there, ctx }) => {
+      const answer = await ((ctx && this.cfg.remotePeers?.[BRIDGE_MONAD_CHAIN_ID]?.guardianSafe?.(ctx, { role, ...at })) || Promise.resolve(null)).catch((e: unknown) => (logErr(`[guardian] ${acc.accountKey.slice(0, 8)} the Safe on Monad was not read:`, e), null))
+      if (answer && answer.safe.chainId === BRIDGE_MONAD_CHAIN_ID && isAddressEqual(answer.safe.safe, there) && answer.safe.role === role) return { ...answer, safe: { ...answer.safe, known: true } }
+      return { recovers: false, safe: accountSafe({ chainId: BRIDGE_MONAD_CHAIN_ID, safe: there, role, known: true, read: { kind: 'unread', error: 'not answered' }, waitSeconds: null, names: at }) }
+    })
+    const [eth, ...rest] = await Promise.all([sibling(), ...monad])
+    return { safes: [...(eth ? [eth] : []), ...rest.map((r) => r!.safe)], recovers: rest.every((r) => r!.recovers) }
+  }
+
+  /** The home's operator asks (RemotePeer.guardianSafe): what the account's Safe on this chain holds, against the file its home has. */
+  async guardianSafeHere(ctx: AccountContext, body: { role?: unknown; file?: unknown; team?: unknown } | null): Promise<{ safe: AccountSafeJson; recovers: boolean }> {
+    const role = body?.role === 'v4-remote' ? 'v4-remote' : body?.role === 'remote' ? 'remote' : null
+    if (!ctx.remote || !role || isV4RemoteSpec(ctx.remote) !== (role === 'v4-remote')) throw new HttpError(400, 'BAD_REQUEST', 'not a Safe of this network')
+    const said = (v: unknown) => (typeof v === 'string' && isAddress(v, { strict: false }) ? (getAddress(v) as Address) : null)
+    const file = said(body?.file)
+    // The team's is one of this operator's own configuration, or it is a guardian like any other here.
+    const team = teamSafeAt(this.cfg.teamSafe?.safes, said(body?.team) ?? '')?.address ?? null
+    const { acc, live } = this.account(ctx, { readOnly: true })
+    await this.dropSpent(acc, this.cfg.chainId, this.client)
+    const safe = await this.guardianRelay().safeNow(live.safe, { role, known: true, file, team, used: this.fileUsed(acc, this.cfg.chainId, live.safe) })
+    const signed = role === 'v4-remote' && safe.state === 'not-deployed' && !!file && this.keptRemoteGuardian(live.safe)?.guardian.toLowerCase() === file.toLowerCase()
+    return { safe: signed ? { ...safe, signed: true } : safe, recovers: this.everySafe }
+  }
+
+  /**
+   * RC-13: whether the home of an account with other Safes may take a guardian: every operator involved recovers on all of
+   * them, and each was read and can hold one, so the file is never left on part of the account by us. Undefined: it has
+   * no other Safe, and nothing was read. A Safe with somebody else's guardian does not stop the others (RC-12).
+   */
+  private async guardianReach(acc: AccountState): Promise<GuardianReach | undefined> {
+    if (!this.everySafe) return undefined
+    const key = this.otherSafesKey(acc)
+    if (!this.safeElsewhere(acc)) return { safes: key }
+    const { safes, recovers } = await this.guardianSafesElsewhere(acc, { file: null, team: null })
+    const known = safes.filter((s) => s.known)
+    if (known.some((s) => s.state === 'not-read')) throw new HttpError(503, 'GUARDIAN_READ_UNAVAILABLE', 'your account on another network could not be read just now: nothing was prepared, try again in a minute')
+    if (!recovers || known.some((s) => s.blocked?.code === 'NO_PASSKEY_SIGNER')) return undefined
+    return { safes: key }
+  }
+
+  /** The relay of the Safe a guardian request is about, and what it needs to know of the home. */
+  private guardianTarget(ctx: AccountContext, chainId: unknown): 'home' | 'sibling' | 'remote' {
+    const there = 'this network does not take the recovery file through Mamoru yet'
+    if (ctx.remote) {
+      if (!this.everySafe || isV4RemoteSpec(ctx.remote)) throw new HttpError(409, 'GUARDIAN_NOT_OFFERED_REMOTE', 'set up the recovery file from your account on Base')
+      return 'remote'
+    }
+    if (chainId === undefined || chainId === null || chainId === this.cfg.chainId) return 'home'
+    if (chainId !== ETHEREUM_CHAIN_ID || this.cfg.chainId !== BASE_CHAIN_ID) throw new HttpError(400, 'BAD_REQUEST', 'that network is not one of your Safes')
+    if (!this.everySafe || !this.siblingBackup) throw new HttpError(409, 'GUARDIAN_NOT_OFFERED_REMOTE', there)
+    return 'sibling'
+  }
+
+  private guardianRelayOf(target: 'home' | 'sibling' | 'remote'): GuardianRelay {
+    return target === 'sibling' ? this.siblingGuardianRelay() : this.guardianRelay()
+  }
+
+  private siblingGuardianRelay(): GuardianRelay {
+    const port = this.siblingBackup
+    if (!port) throw new HttpError(409, 'GUARDIAN_NOT_OFFERED_REMOTE', 'your Safe on Ethereum cannot be reached through Mamoru right now')
+    this.siblingGuardianHeld ??= new GuardianRelay({
+      chainId: ETHEREUM_CHAIN_ID,
+      registry: ethereumRegistry,
+      client: port.client,
+      relayer: port.relayer,
+      send: (tx, onSigned) => port.send(tx, (hash) => onSigned?.(hash), GUARDIAN_CHANGE_GAS),
+      sleep: this.pause,
+      ...(this.cfg.teamSafe ? { team: this.cfg.teamSafe } : {}),
+    })
+    return this.siblingGuardianHeld
+  }
+
+  /**
+   * RC-11, RC-12: what another Safe of the account takes from its home, read there now: the recovery file and the team's Safe this
+   * account can be offered. A guardian nobody has shown to be the account's goes nowhere, and neither does anything beside one. The operator of Monad
+   * has no record of the home, so there the file is the one plain key it holds: the app and the browser compare it with the account's.
+   */
+  private async homeGuardians(acc: AccountState, target: 'sibling' | 'remote'): Promise<HomeGuardians> {
+    const unread = () => new HttpError(503, 'GUARDIAN_READ_UNAVAILABLE', 'your Safe on Base could not be read just now: nothing was prepared, try again in a minute')
+    const home = target === 'sibling' ? (getAddress(acc.ctx.address) as Address) : this.designCHome(acc.ctx)
+    const client = (target === 'sibling' ? this.client : this.cfg.homeClient) as unknown as GuardianClient | undefined
+    if (!home || !client) throw unread()
+    const r = await readGuardian(client, home, baseRegistry)
+    if (r.kind === 'unread') throw unread()
+    if (r.kind === 'none' || !r.guardians.length) throw new HttpError(409, 'GUARDIAN_HOME_FIRST', 'set it up on Base first')
+    if (r.requests.length) throw new HttpError(409, 'RECOVERY_PENDING', 'a recovery is waiting on your account on Base: cancel it first')
+    if (!r.moduleEnabled || r.recoveryModulesOn.length !== 1 || r.guardianThreshold !== 1n) throw new HttpError(409, 'GUARDIAN_BLOCKED', 'the recovery of your account on Base is not as Mamoru leaves it: nothing was prepared')
+    const keys = r.guardians.filter((g) => !this.isTeam(g))
+    const file = (target === 'sibling' ? (this.fileOf(acc) ?? null) : (keys[0] ?? null)) as Address | null
+    const code = target === 'remote' && file ? await client.getCode({ address: file }).catch(() => Promise.reject(unread())) : undefined
+    if (keys.length > 1 || (keys.length && !(file && isAddressEqual(keys[0]!, file))) || (code && code !== '0x')) throw new HttpError(409, 'GUARDIAN_BLOCKED', 'your account on Base has a recovery method that Mamoru does not know: remove it first')
+    // One of the team that is not offered any more stays where it is.
+    const offered = this.teamFor(acc)
+    const team = offered && r.guardians.some((g) => isAddressEqual(g, offered.address)) ? offered.address : null
+    if (!keys.length && !team) throw new HttpError(409, 'TEAM_NOT_OFFERED', NOT_OFFERED)
+    return { file: keys.length ? file : null, team }
+  }
+
+  /** Why a Safe that follows the home cannot change its guardians now, or null. */
+  private async guardianFollowGate(acc: AccountState, target: 'sibling' | 'remote'): Promise<{ code: string; message: string } | null> {
+    if (acc.oneAuth?.ownerMove) return { code: 'GUARDIAN_BUSY', message: 'your account is still being updated after its last owner change: try again later' }
+    if (target === 'sibling' && (await this.siblingBackup!.busy(acc.accountKey))) return { code: 'GUARDIAN_BUSY', message: 'your Safe on Ethereum is being updated right now: try again in a few minutes' }
+    return null
+  }
+
+  /** RC-11, RC-12: the home's guardians on another Safe of the account; the request names the Safe and nothing else. */
+  private async prepareGuardianFollow(acc: AccountState, live: LiveAccount, target: 'sibling' | 'remote'): Promise<GuardianToSign> {
+    const gate = await this.guardianFollowGate(acc, target)
+    if (gate) throw new HttpError(409, gate.code, gate.message)
+    const home = await this.homeGuardians(acc, target)
+    const chainId = target === 'sibling' ? ETHEREUM_CHAIN_ID : this.cfg.chainId
+    await this.dropSpent(acc, chainId, target === 'sibling' ? this.siblingBackup!.client : this.client)
+    return this.guardianRelayOf(target).prepareFollow(this.following(acc, live, home), home, this.fileUsed(acc, chainId, live.safe)).catch((e) => this.backupRefusal(e))
+  }
+
+  /** The account as the relay of a Safe that follows the home takes it. */
+  private following(acc: AccountState, live: LiveAccount, home: HomeGuardians): GuardianAccount {
+    const team = home.team ? this.teamFor(acc) : null
+    return { accountKey: acc.accountKey, safe: live.safe, webauthn: live.webauthn, approver: live.approver, ...(home.file ? { file: home.file } : {}), ...(team ? { team } : {}) }
+  }
+
+  /**
+   * The account as a removal takes it. A guardian nobody knows is no way back; the file that is being taken off every Safe is still
+   * one of those that hold it (RC-14). The operator of Monad has no record of whose they are, and counts each one.
+   */
+  private removing(acc: AccountState, live: LiveAccount, target: 'home' | 'sibling' | 'remote'): GuardianAccount {
+    const found = this.foundOn(acc)
+    const going = acc.guardianRemoved?.address.toLowerCase()
+    return { accountKey: acc.accountKey, safe: live.safe, webauthn: live.webauthn, approver: live.approver, ...(target === 'remote' ? {} : { found: (g: string) => found(g) && !(target === 'sibling' && g.toLowerCase() === going) }) }
   }
 
   private guardianRelay(): GuardianRelay {
@@ -2880,7 +3130,7 @@ export class Operator {
     const said = status.modulesNotRead === undefined && BigInt(status.nonce) > 0n
     const left = !!created && said && !acc.ctx.remote && !acc.creationFileLeft && !at.some((g) => isAddressEqual(g as Address, created as Address))
     if (left) acc.creationFileLeft = true
-    const on = created ? at.filter((g) => this.isTeam(g)) : at
+    const on = created && !acc.creationFileLeft ? at.filter((g) => this.isTeam(g)) : at
     const rec = acc.guardian
     // One that signed at Mamoru is recorded on any account, also on one created with another file.
     const there = !!rec && (rec.proof ? at : on).some((g) => isAddressEqual(g as Address, rec.address as Address))
@@ -2892,7 +3142,7 @@ export class Operator {
       if (!rec.pending) return left
       acc.guardian = { address: rec.address, at: new Date().toISOString(), ...(rec.proof ? { proof: rec.proof } : {}) }
     } else if (found) {
-      if (!rec && this.otherChainSafe(acc)) return left
+      if (!rec && !this.everySafe && this.otherChainSafe(acc)) return left
       acc.guardian = { address: getAddress(found), at: new Date().toISOString() }
     } else if (rec && (rec.pending || created)) {
       // The Safe spent that nonce on something else and holds no guardian: the setup can never land. Or the team's was removed.
@@ -2940,7 +3190,8 @@ export class Operator {
     if (changed || this.recordUnsaved.has(acc.accountKey)) this.saveRecord(acc)
     const foundGuardians = status.moduleEnabled ? status.guardians.filter(this.foundOn(acc)) : []
     // The team's Safe is offered only to an account that could take it now.
-    const team = status.team?.offered && this.guardianGate(acc, true) ? { team: { ...status.team, offered: false } } : {}
+    const reach = this.everySafe ? { safes: this.otherSafesKey(acc) } : undefined
+    const team = status.team?.offered && this.guardianGate(acc, true, reach) ? { team: { ...status.team, offered: false } } : {}
     const rec = acc.guardianRecovery
     return { ...status, ...team, foundGuardians, ...(rec?.state === 'taken' || rec?.taken || rec?.others ? { heldByOthers: true as const } : {}) }
   }
@@ -2967,18 +3218,22 @@ export class Operator {
   /** otto/mamoru#512: POST guardian/prepare. The Worker checked the file's proof against a nonce it issued and spent. */
   async prepareGuardian(ctx: AccountContext, body: GuardianPrepareBody): Promise<GuardianToSign> {
     this.assertLive()
+    const target = this.guardianTarget(ctx, body?.chainId)
     const { acc, live } = this.account(ctx, { readOnly: true })
-    if (ctx.remote) throw new HttpError(409, 'GUARDIAN_NOT_OFFERED_REMOTE', 'set up the recovery file from your account on Base')
-    const gate = this.guardianGate(acc, body?.team === true && body.guardian === undefined && body.proof === undefined)
+    if (target !== 'home') return this.prepareGuardianFollow(acc, live, target)
+    const reach = await this.guardianReach(acc)
+    if (body?.guardian !== undefined) await this.refuseUsedFile(acc, live.safe, body.guardian)
+    const gate = this.guardianGate(acc, body?.team === true && body.guardian === undefined && body.proof === undefined, reach)
     if (gate) throw new HttpError(409, gate.code, gate.message)
     return this.guardianRelay().prepareSetup(this.guardianAccount(acc, live), body).catch((e) => this.backupRefusal(e))
   }
 
   /** otto/mamoru#512: POST guardian. The passkey's signature over the held setup; the gate is asked again before the send. */
-  async submitGuardian(ctx: AccountContext, body: OwnerSignature & { team?: unknown }): Promise<GuardianDone> {
+  async submitGuardian(ctx: AccountContext, body: OwnerSignature & { team?: unknown; chainId?: unknown }): Promise<GuardianDone> {
     this.assertLive()
+    const target = this.guardianTarget(ctx, body?.chainId)
     const { acc, live } = this.account(ctx, { readOnly: true })
-    if (ctx.remote) throw new HttpError(409, 'GUARDIAN_NOT_OFFERED_REMOTE', 'set up the recovery file from your account on Base')
+    if (target !== 'home') return this.submitGuardianFollow(acc, live, target, 'setup', body)
     // Held from the gate to the confirmed setup: a remote registration or a sibling setup cannot start in between.
     const release = this.ownerSetLock(ctx.accountKey)
     if (!release) throw new HttpError(409, 'GUARDIAN_BUSY', 'your account is being updated, try again in a minute')
@@ -2989,7 +3244,9 @@ export class Operator {
       const { team, ...account } = this.guardianAccount(acc, live)
       if (asked?.team && !(team && isAddressEqual(asked.team, team.address))) throw new HttpError(409, 'TEAM_NOT_OFFERED', NOT_OFFERED)
       const teamAlone = !!asked?.team && asked.file === null && asked.proof === null
-      const gate = this.guardianGate(acc, teamAlone)
+      const reach = await this.guardianReach(acc)
+      if (asked?.file) await this.refuseUsedFile(acc, live.safe, asked.file)
+      const gate = this.guardianGate(acc, teamAlone, reach)
       if (gate) throw new HttpError(409, gate.code, gate.message)
       // Recorded as pending before the broadcast (fail closed): a send that errors may still land, and from then on no Safe
       // of the account on another chain may be set up. A status read clears it only when it can no longer land.
@@ -2997,7 +3254,7 @@ export class Operator {
         // The app asks the /ops flags before it passes the send on; creating a passkey's proxy takes longer than that. All three of
         // them (RC-50), and only for a set-up: a cancel and a removal never ask. With no settings source there is no switch here.
         if (this.cfg.opsFlags && !this.inScope(acc, 'guardian_recovery')) throw new HttpError(409, 'GUARDIAN_NOT_OFFERED', 'recovery cannot be set up for this account now')
-        const again = this.guardianGate(acc, teamAlone)
+        const again = this.guardianGate(acc, teamAlone, reach)
         if (again) throw new HttpError(409, again.code, again.message)
         // The account may have been taken off the list of the trial, or the settings gone old, while the checks of the send ran.
         if (asked?.team && this.teamFor(acc)?.address !== asked.team) throw new HttpError(409, 'TEAM_NOT_OFFERED', NOT_OFFERED)
@@ -3032,6 +3289,53 @@ export class Operator {
   }
 
   /**
+   * RC-14: a file whose signed recovery of this Safe can still be sent is not set up on it again, on an account with one Safe too.
+   * Nothing is read for an account whose file never signed one here, which is every account while recoveries are off.
+   */
+  private async refuseUsedFile(acc: AccountState, safe: Address, guardian: unknown): Promise<void> {
+    await this.dropSpent(acc, this.cfg.chainId, this.client)
+    if (typeof guardian === 'string' && isAddress(guardian, { strict: false }) && this.fileUsed(acc, this.cfg.chainId, safe)(getAddress(guardian) as Address)) throw new HttpError(409, 'GUARDIAN_FILE_USED', 'this recovery file already signed a recovery of this account that can still be sent: make a new file')
+  }
+
+  /** The passkey's signature over what was prepared for a Safe that follows the home: under the same lock as every owner change. */
+  private async submitGuardianFollow(acc: AccountState, live: LiveAccount, target: 'sibling' | 'remote', action: 'setup' | 'remove', body: OwnerSignature & { team?: unknown }): Promise<GuardianDone> {
+    const release = this.ownerSetLock(acc.accountKey)
+    if (!release) throw new HttpError(409, 'GUARDIAN_BUSY', 'your account is being updated, try again in a minute')
+    try {
+      const gate = await this.guardianFollowGate(acc, target)
+      if (gate) throw new HttpError(409, gate.code, gate.message)
+      const relay = this.guardianRelayOf(target)
+      const sent = (account: GuardianAccount, gateNow: () => void) => relay.submit(account, action, body, gateNow, gateNow).catch((e) => this.backupRefusal(e))
+      const moving = () => {
+        if (acc.oneAuth?.ownerMove) throw new HttpError(409, 'GUARDIAN_BUSY', 'your account is still being updated after its last owner change: try again later')
+      }
+      const done = action === 'remove' ? await sent(this.removing(acc, live, target), moving) : await this.followNow(acc, live, target, body, relay, moving, sent)
+      console.log(`[guardian] ${acc.accountKey.slice(0, 8)} ${live.safe} on ${done.chainId} guardian ${action === 'setup' ? 'set' : 'removed'}${done.txHash ? ` tx ${done.txHash}` : ''}`)
+      // Of this Safe alone: the account's record is about its home.
+      return done
+    } finally {
+      release()
+    }
+  }
+
+  /** The set-up on a Safe that follows the home: what was prepared is still what the home holds, and what this account can take. */
+  private async followNow(acc: AccountState, live: LiveAccount, target: 'sibling' | 'remote', body: { prepareId?: unknown; team?: unknown }, relay: GuardianRelay, moving: () => void, send: (account: GuardianAccount, gateNow: () => void) => Promise<GuardianDone>): Promise<GuardianDone> {
+    const asked = relay.askedFor(acc.accountKey, body?.prepareId)
+    const home = await this.homeGuardians(acc, target)
+    const same = (a: Address | null | undefined, b: Address | null) => !a || (!!b && isAddressEqual(a, b))
+    if (!same(asked?.file, home.file) || !same(asked?.team, home.team)) throw new HttpError(409, 'GUARDIAN_STALE', 'your account on Base is not as it was when this was prepared: approve again')
+    if (asked?.file && this.fileUsed(acc, target === 'sibling' ? ETHEREUM_CHAIN_ID : this.cfg.chainId, live.safe)(asked.file)) throw new HttpError(409, 'GUARDIAN_FILE_USED', 'this recovery file already signed a recovery of this account here: make a new file')
+    // otto/mamoru#615: the app says at the send too which Safe of the team this account can take.
+    const { team, ...account } = this.following(acc, live, home)
+    const agreed = team && typeof body?.team === 'string' && body.team.toLowerCase() === team.address.toLowerCase() ? { team } : {}
+    return send({ ...account, ...agreed }, () => {
+      moving()
+      if (this.cfg.opsFlags && !this.inScope(acc, 'guardian_recovery')) throw new HttpError(409, 'GUARDIAN_NOT_OFFERED', 'recovery cannot be set up for this account now')
+      if (asked?.team && this.teamFor(acc)?.address !== asked.team) throw new HttpError(409, 'TEAM_NOT_OFFERED', NOT_OFFERED)
+    })
+  }
+
+  /**
    * otto/mamoru#594: why the recovery file cannot be removed through Mamoru now, or null. Only from the home on Base, and
    * only on an account whose one Safe is that home: a Safe on another network may hold the same file (created with it, or
    * a V4 remote that took it) and would keep it, so it is refused, fail closed, until those are relayed too. Not a Safe of the
@@ -3042,31 +3346,49 @@ export class Operator {
    */
   private guardianRemoveGate(acc: AccountState, guardian: unknown): { code: string; message: string } | null {
     if (acc.oneAuth?.ownerMove) return { code: 'GUARDIAN_BUSY', message: 'your account is still being updated after its last owner change: try again later' }
-    if (this.otherChainSafe(acc) && !(typeof guardian === 'string' && isAddress(guardian, { strict: false }) && (this.isTeam(guardian) || this.foundOn(acc)(guardian)))) return { code: 'GUARDIAN_NOT_OFFERED_REMOTE', message: 'the recovery file cannot be removed yet from an account with a Safe on another network' }
+    // RC-14: with every Safe in reach each one is removed with its own approval, and it is removed when none holds it.
+    if (!this.everySafe && this.otherChainSafe(acc) && !(typeof guardian === 'string' && isAddress(guardian, { strict: false }) && (this.isTeam(guardian) || this.foundOn(acc)(guardian)))) return { code: 'GUARDIAN_NOT_OFFERED_REMOTE', message: 'the recovery file cannot be removed yet from an account with a Safe on another network' }
     return null
   }
 
   /** otto/mamoru#594: POST guardian/remove/prepare. The passkey removes the recovery file from the home Safe's module. */
-  async prepareGuardianRemove(ctx: AccountContext, body: { guardian?: unknown }): Promise<GuardianToSign> {
+  async prepareGuardianRemove(ctx: AccountContext, body: { guardian?: unknown; chainId?: unknown }): Promise<GuardianToSign> {
     this.assertLive()
+    const target = this.guardianTarget(ctx, body?.chainId)
     const { acc, live } = this.account(ctx, { readOnly: true })
-    if (ctx.remote) throw new HttpError(409, 'GUARDIAN_NOT_OFFERED_REMOTE', 'remove the recovery file from your account on Base')
-    const gate = this.guardianRemoveGate(acc, body?.guardian)
+    const gate = target === 'home' ? this.guardianRemoveGate(acc, body?.guardian) : await this.guardianFollowGate(acc, target)
     if (gate) throw new HttpError(409, gate.code, gate.message)
-    return this.guardianRelay().prepareRemove({ accountKey: ctx.accountKey, safe: live.safe, webauthn: live.webauthn, approver: live.approver, found: this.foundOn(acc) }, body).catch((e) => this.backupRefusal(e))
+    return this.guardianRelayOf(target).prepareRemove(this.removing(acc, live, target), body).catch((e) => this.backupRefusal(e))
   }
 
   /** otto/mamoru#594: POST guardian/remove. Under the owner-set lock, the gate asked again before the send. */
-  async submitGuardianRemove(ctx: AccountContext, body: OwnerSignature): Promise<GuardianDone> {
+  async submitGuardianRemove(ctx: AccountContext, body: OwnerSignature & { chainId?: unknown }): Promise<GuardianDone> {
     this.assertLive()
+    const target = this.guardianTarget(ctx, body?.chainId)
     const { acc, live } = this.account(ctx, { readOnly: true })
-    if (ctx.remote) throw new HttpError(409, 'GUARDIAN_NOT_OFFERED_REMOTE', 'remove the recovery file from your account on Base')
+    if (target !== 'home') return this.submitGuardianFollow(acc, live, target, 'remove', body)
     const release = this.ownerSetLock(ctx.accountKey)
     if (!release) throw new HttpError(409, 'GUARDIAN_BUSY', 'your account is being updated, try again in a minute')
     try {
       const gate = this.guardianRemoveGate(acc, this.guardianRelay().removalOf(ctx.accountKey, body?.prepareId))
       if (gate) throw new HttpError(409, gate.code, gate.message)
-      const done = await this.guardianRelay().submit({ accountKey: ctx.accountKey, safe: live.safe, webauthn: live.webauthn, approver: live.approver, found: this.foundOn(acc) }, 'remove', body).catch((e) => this.backupRefusal(e))
+      // RC-14: on an account with other Safes the removal of its file is on record before it is sent, so it is not taken for finished
+      // while another one still holds it, whatever becomes of this process.
+      const found = this.foundOn(acc)
+      const onSend = ({ guardian }: { guardian: Address | null }) => {
+        if (!guardian || !this.safeElsewhere(acc) || this.isTeam(guardian) || found(guardian)) return
+        const had = acc.guardianRemoved
+        acc.guardianRemoved = { address: guardian, at: new Date().toISOString() }
+        try {
+          this.store.save()
+        } catch (e) {
+          // Not on disk, not sent.
+          if (had) acc.guardianRemoved = had
+          else delete acc.guardianRemoved
+          throw e
+        }
+      }
+      const done = await this.guardianRelay().submit(this.removing(acc, live, 'home'), 'remove', body, onSend).catch((e) => this.backupRefusal(e))
       // The record follows the chain: no guardian left there, none recorded here, and the one that stays when one does.
       const none = done.status.state === 'deployed' ? !done.status.guardians.length : done.remaining === '0'
       if (none && acc.guardian) {
@@ -3277,6 +3599,12 @@ export class Operator {
     return ended && isAddressEqual(getAddress(ended.owner), owner) ? endedStands(ended, wait(ended.module)) : null
   }
 
+  /** RC-14: kept with the record of a request, before it is sent, and past the end of that record. */
+  private noteSigned(acc: AccountState, rec: RecoveryRecord): void {
+    const s = { chainId: rec.chainId, safe: rec.safe, module: rec.module ?? RECOVERY_MODULE, guardian: rec.guardian, nonce: rec.recoveryNonce }
+    if (!acc.recoverySigned?.some((x) => (Object.keys(s) as (keyof typeof s)[]).every((k) => x[k] === s[k]))) acc.recoverySigned = [...(acc.recoverySigned ?? []), s]
+  }
+
   /** otto/mamoru#497: POST guardian-recovery. The file's EIP-712 signature; the recovery hold is taken before any check and kept to the record. */
   async requestGuardianRecovery(ctx: AccountContext, body: { prepareId?: unknown; signature?: unknown }): Promise<RecoveryRequested> {
     this.assertLive()
@@ -3291,6 +3619,7 @@ export class Operator {
       // unknown still holds the owner-set lock, and the tick settles it from the chain. Read-only above: no write before
       // the file's signature checked out.
       const persist = (rec: RecoveryRecord) => {
+        this.noteSigned(acc, rec)
         const had = { rec: acc.guardianRecovery, done: acc.guardianRecoveryDone, known: !!this.store.state.accounts[ctx.accountKey] }
         // A finished recovery moves aside (never overwritten): it comes back if this one is cancelled.
         if (acc.guardianRecovery?.state === 'bound') acc.guardianRecoveryDone = acc.guardianRecovery
@@ -3396,7 +3725,7 @@ export class Operator {
       if (acc.guardianRecovery !== rec) return
       acc.gen = (acc.gen ?? 0) + 1
       for (const [id, p] of this.prepared) if (p.accountKey === acc.accountKey) this.prepared.delete(id)
-      for (const relay of [this.backupRelay, this.siblingRelay, this.guardianRelayHeld, this.recoveryRelay, this.siblingBackup]) relay?.forget(acc.accountKey)
+      for (const relay of [this.backupRelay, this.siblingRelay, this.guardianRelayHeld, this.siblingGuardianHeld, this.recoveryRelay, this.siblingBackup]) relay?.forget(acc.accountKey)
       const a = acc.armed
       if (!a) return
       // Handed to a provider before: that copy may have run while they were owners, and reconciliation says so.

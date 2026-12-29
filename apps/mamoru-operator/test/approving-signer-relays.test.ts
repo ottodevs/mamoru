@@ -21,6 +21,7 @@ import { factorySpec } from '../../../packages/scenarios/monad/webauthn-factory.
 import { SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
 import { BACKUP_CONFIRM_POLL_MS } from '../src/backup-owner.ts'
 import { ACROSS_SPOKE_POOL, BridgeOut, LOST_NONCE_RETRY_MS, L1_USDC, MAX_GAS_PRICE_WEI, USEROP_VERIFY_GAS, type AccountAbstraction } from '../src/bridge-out.ts'
+import { GUARDIAN_CHANGE_GAS } from '../src/guardian.ts'
 import { SIGNED_KEPT } from '../src/relayer.ts'
 import type { Operator, OperatorConfig } from '../src/operator.ts'
 import { RpcRefused } from '../src/paymaster.ts'
@@ -80,12 +81,14 @@ function ethereum(o: { owners?: Address[]; userOps?: boolean; dir?: string; rela
     notValid: 0,
     refusal: { code: -32507, detail: '' },
     gasPrice: 1_000_000n,
+    /** What the node says a send of the relayer takes. */
+    takes: 90_000n,
     /** What the bundler answers an estimate (null: it gives none, like the operator's own); it refuses by throwing. */
     measure: null as ((signature: Hex) => Record<string, bigint>) | null,
     /** Runs once, as BridgeOut reads the head under its lock: a change behind the check of the submit. */
     behind: null as (() => void) | null,
     asked: [] as string[],
-    sent: [] as { to: string; data: Hex }[],
+    sent: [] as { to: string; data: Hex; gas?: bigint }[],
     /** The nonce each had to have, if one. */
     only: [] as unknown[],
     ops: [] as { signature: Hex }[],
@@ -121,7 +124,7 @@ function ethereum(o: { owners?: Address[]; userOps?: boolean; dir?: string; rela
     },
     getBlock: async () => ({ number: 100n, hash: toHex(100n, { size: 32 }), timestamp: BigInt(Math.floor(Date.now() / 1000)) }),
     getTransactionCount: async (a: { address: string; blockHash?: Hex; requireCanonical?: boolean }) => (a.requireCanonical ? s.count(a.blockHash, a.address) : s.pending),
-    estimateGas: async () => 90_000n,
+    estimateGas: async () => s.takes,
     getLogs: async () => [],
     getTransactionReceipt: async () => s.receipt ?? Promise.reject(new Error('none')),
     getCode: async ({ address: a, blockHash }: { address: string; blockHash?: Hex }) => {
@@ -978,9 +981,9 @@ describe('RC-40, RC-41: a home that changed its owners, and no Safe on Ethereum 
           const at = asks(b.e)
           // Prepared and not sent: nothing to wait for.
           await quiet(() => r.prepare(b, ctx))
-          expect([r.name, await at(100n)]).toEqual([r.name, null])
+          expect([r.name, await at(100n), port.sentFor(ctx.accountKey)]).toEqual([r.name, null, false])
           await moved(r, b, nonce)
-          expect([r.name, s.sent.length]).toEqual([r.name, nonce])
+          expect([r.name, s.sent.length, port.sentFor(ctx.accountKey), port.sentFor('another')]).toEqual([r.name, nonce, true, false])
           // Two blocks of one height: it is in one of them. Only the state of the block that is asked about counts.
           s.count = (hash) => (hash === toHex(95n, { size: 32 }) ? nonce + 1 : nonce)
           for (let i = 0; i < 2; i++) {
@@ -1315,6 +1318,19 @@ describe('RC-40, RC-41: a home that changed its owners, and no Safe on Ethereum 
       e.s.codeAt = () => '0x'
       expect(await asks(e)(95n)).toBeNull()
     })
+  })
+
+  test('the relayer gives a change of the Safe there the estimate and 30 % more, and refuses what is over what that kind of change may take', async () => {
+    const e = ethereum()
+    const { send } = e.bo.backupPort()
+    const change = (takes: bigint, most?: bigint) => {
+      e.s.takes = takes
+      return quiet(() => send({ to: RELAYER, data: '0x5a7e' }, () => {}, most).then(({ hash }) => hash, (x: Error) => x.message)).then((r) => r.out)
+    }
+    const over = (n: number) => expect.stringContaining(`would take ${n} gas`)
+    // An owner's, and what a set-up of the file takes on a fork of Ethereum.
+    expect([await change(230_000n), await change(248_000n), await change(248_000n, GUARDIAN_CHANGE_GAS), await change(309_000n, GUARDIAN_CHANGE_GAS), await change(385_000n, GUARDIAN_CHANGE_GAS)]).toEqual([toHex(1n, { size: 32 }), over(248_000), toHex(2n, { size: 32 }), toHex(3n, { size: 32 }), over(385_000)])
+    expect(e.s.sent.map((t) => t.gas)).toEqual([299_000n, 322_400n, 401_700n])
   })
 
   test('RC-33: what is prepared there is dropped with the rest when a recovery ends, of that account alone', async () => {

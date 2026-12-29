@@ -249,6 +249,17 @@ export type AccountState = {
   teamGuardians?: string[]
   /** otto/mamoru#615: the home's Safe was seen without the file it was created with (`ctx.guardian`): that key there again is one that was found. */
   creationFileLeft?: true
+  /**
+   * otto/mamoru#613 (spec 018 RC-14): a file taken off the home while the account has other Safes. It is removed when none of
+   * them holds it: kept until every one was read without it.
+   */
+  guardianRemoved?: { address: string; at: string }
+  /**
+   * otto/mamoru#613 (spec 018 RC-14): each recovery a file signed for a Safe of this account, from before it was sent. While the
+   * module's nonce there is the signed one, anybody who has the signature can send it once that file is a guardian again, so
+   * that file is never set up again on that Safe. Dropped when the nonce is seen to have moved.
+   */
+  recoverySigned?: { chainId: number; safe: string; module: string; guardian: string; nonce: string }[]
   /** Registry trust calls already ran on this Safe (first activation). */
   trusted: boolean
   active: boolean

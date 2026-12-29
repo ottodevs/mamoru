@@ -292,7 +292,7 @@ function world(o: WorldOptions = {}) {
       throw new Error(functionName)
     },
   } as unknown as PublicClient
-  if (o.eth !== null) op.siblingBackup = { client: eth, spendLost: o.spendLost ?? (async () => {}), relayer: () => zeroAddress, send: async () => Promise.reject(new Error('unused')), busy: o.busy ?? (async () => false), forget: (k) => void forgotten.push(k), unsettled: async (_, safe, final) => (safe === getAddress(ctx.address) && final.hash === hashOf(7n) ? (o.unsettled ?? null) : 'another block, or another Safe') }
+  if (o.eth !== null) op.siblingBackup = { client: eth, spendLost: o.spendLost ?? (async () => {}), relayer: () => zeroAddress, send: async () => Promise.reject(new Error('unused')), busy: o.busy ?? (async () => false), forget: (k) => void forgotten.push(k), unsettled: async (_, safe, final) => (safe === getAddress(ctx.address) && final.hash === hashOf(7n) ? (o.unsettled ?? null) : 'another block, or another Safe'), sentFor: () => false }
   const acc: AccountState = { accountKey: ctx.accountKey, ctx, trusted: true, active: false, grants: [], revoked: [], managedTokenIds: [], depositsAfter: '0', historyFromBlock: '0', epoch: 0, ops: [], seq: 0 }
   state.accounts[ctx.accountKey] = acc
   return { op, acc, sent, told, o, forgotten, signed, beside, mine }
@@ -856,7 +856,7 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
   const added = getAddress(`0x${'5a7f'.repeat(10)}`) as Address
   const message = (state: 'home_ready' | 'bound'): RecoveryStateMessage => ({ accountKey: ctx.accountKey, chainId: 8453, safe: getAddress(ctx.address) as Address, newOwner: K3, state, block: Number(LATEST) })
   const due: Request = { guardiansApprovalCount: 1n, newThreshold: 1n, executeAfter: 2_000n, newOwners: [K3] }
-  type Inside = { prepared: Map<string, unknown>; guardianRelay(): Inside; guardianRecoveryRelay(): Inside; backupOwnerRelay(): Inside; siblingOwnerRelay(): Inside; reconcileSoon(a: AccountState): void }
+  type Inside = { prepared: Map<string, unknown>; guardianRelay(): Inside; siblingGuardianRelay(): Inside; guardianRecoveryRelay(): Inside; backupOwnerRelay(): Inside; siblingOwnerRelay(): Inside; reconcileSoon(a: AccountState): void }
   const armedBy = (acc: AccountState, more: Partial<NonNullable<AccountState['armed']>> = {}) => {
     acc.armed = { opId: 'op-1', tx: { nonce: 0n }, safeTxHash: '0x', signature: '0x', grants: [], ...more } as unknown as AccountState['armed']
     acc.ops = [{ opId: 'op-1', kind: 'activate', state: 'pending', code: 'ARMED', at: '', updatedAt: '' }] as unknown as AccountState['ops']
@@ -1026,7 +1026,7 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
   test('RCS-45, RC-34: what the lost signers signed or prepared goes, only of this account; the engine\'s permission stays', async () => {
     const w = ran()
     const op = w.op as unknown as Inside
-    const stores = [op, op.guardianRelay(), op.guardianRecoveryRelay(), op.backupOwnerRelay(), op.siblingOwnerRelay()]
+    const stores = [op, op.guardianRelay(), op.siblingGuardianRelay(), op.guardianRecoveryRelay(), op.backupOwnerRelay(), op.siblingOwnerRelay()]
     for (const s of stores) for (const k of [ctx.accountKey, 'other']) s.prepared.set(`p-${k}`, { accountKey: k })
     w.acc.active = true
     const grants = [{ grant: { policyId: 'x' } }] as unknown as AccountState['grants']
