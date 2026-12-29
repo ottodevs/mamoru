@@ -87,8 +87,8 @@ export type GuardianAction = 'setup' | 'cancel' | 'remove'
  */
 export type GuardianPrepareBody = { guardian?: unknown; proof?: unknown; nonce?: unknown; issuedAt?: unknown; team?: unknown }
 
-/** What a setup was asked for: the recovery file (or a Safe the owner trusts), the team's Safe, or the file and the team. */
-export type GuardianAsked = { file: Address | null; team: Address | null }
+/** What a setup was asked for: the recovery file (or a Safe the owner trusts), the team's Safe, or the file and the team. `proof`: what was checked of the first. */
+export type GuardianAsked = { file: Address | null; team: Address | null; proof: 'file' | 'safe' | null }
 
 export type GuardianToSign = {
   prepareId: string
@@ -142,7 +142,7 @@ export type GuardianRelayDeps = {
 export type GuardianAccount = {
   accountKey: string
   safe: Address
-  /** The recovery file Mamoru recorded for the account: the one guardian the team's Safe may join. */
+  /** The recovery file that signed for this account at Mamoru, or was in its creation: the one guardian the team's Safe may join. */
   file?: Address
   webauthn: { x: bigint; y: bigint }
   /** otto/mamoru#613: the key that approves, when the account may approve with any of its passkeys. Absent: `webauthn`, the creation passkey. */
@@ -287,12 +287,12 @@ export class GuardianRelay {
     const team = body?.team === true ? (this.deps.team?.safes.current?.address ?? refuse(409, 'TEAM_NOT_OFFERED', "the team's Safe is not offered as a guardian")) : null
     const file = team && body.guardian === undefined && body.proof === undefined ? null : parseGuardian(body?.guardian, safe, this.deps.registry)
     if (file && teamSafeAt(this.deps.team?.safes, file)) refuse(400, 'GUARDIAN_NOT_ALLOWED', 'this address cannot be the guardian of the account')
-    return { file, team }
+    return { file, team, proof: file ? (safeGuardian ? 'safe' : 'file') : null }
   }
 
   /**
    * otto/mamoru#615: the guardians that may stay beside what is asked for: the recovery file and the team's Safe can both be on,
-   * either one enough. The file is the one Mamoru recorded for the account, a plain key; the team's Safe is one of this
+   * either one enough. The file is the one that signed for this account at Mamoru, a plain key; the team's Safe is one of this
    * environment's, offered now or before. Anything else that is there is somebody else's and stops the setup (spec 018 RC-12), as a
    * Safe of the owner's own does beside the team.
    */

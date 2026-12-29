@@ -62,7 +62,7 @@ describe('the team as a guardian (#615)', () => {
     const w = today({ on: [] })
     const p = await w.guardian.prepareSetup(account, { ...(await setUpBody()), team: true })
     expect(p).toMatchObject({ guardian: FILE, guardians: [FILE, TEAM], enables: true, module: RECOVERY_MODULE, waitSeconds: 7 * DAY })
-    expect(w.guardian.askedFor('k', p.prepareId)).toEqual({ file: FILE, team: TEAM })
+    expect(w.guardian.askedFor('k', p.prepareId)).toEqual({ file: FILE, team: TEAM, proof: 'file' })
     expect([w.guardian.askedFor('other', p.prepareId), w.guardian.askedFor('k', 'x')]).toEqual([null, null])
     const { status } = await w.guardian.submit(account, 'setup', approve(live, p))
     expect(status).toMatchObject({ guardians: lower([TEAM, FILE]), guardianThreshold: '1', methods: { recovery: 2, ok: true } })
@@ -271,6 +271,8 @@ describe('the account record with the team on it, operator (#615)', () => {
     const add = async (body: Parameters<typeof op.prepareGuardian>[1]) => op.submitGuardian(acc.ctx, approve(live, await op.prepareGuardian(acc.ctx, body)))
     return { op, acc, w, add }
   }
+  /** On record as a file that signed for the account, by a setup that ran at nonce 1; the Safe is at 3. */
+  const proved = { address: FILE, at: 'then', proof: { kind: 'file' as const, nonce: '1' } }
   const codeOf = (p: Promise<unknown>) => p.then(() => 'ok', (e: { code?: string }) => e.code)
 
   test('the file on record is never replaced: neither the one set at creation nor a later one', async () => {
@@ -280,10 +282,10 @@ describe('the account record with the team on it, operator (#615)', () => {
     await created.op.guardianStatus(ctx)
     expect(created.acc.guardian).toBeUndefined()
     const later = operator(has(FILE))
-    later.acc.guardian = { address: FILE, at: 'then' }
+    later.acc.guardian = { ...proved }
     expect((await later.add({ team: true })).state).toBe('done')
     await later.op.guardianStatus(ctx)
-    expect(later.acc.guardian).toEqual({ address: FILE, at: 'then' })
+    expect(later.acc.guardian).toEqual(proved)
     // None on record and both on chain, the team first: the record is the file.
     const lost = operator(has(TEAM, FILE))
     await lost.op.guardianStatus(ctx)
@@ -292,9 +294,9 @@ describe('the account record with the team on it, operator (#615)', () => {
 
   test('a send that is lost leaves the file on record as it was', async () => {
     const d = operator({ ...has(FILE), send: 'refused' })
-    d.acc.guardian = { address: FILE, at: 'then' }
+    d.acc.guardian = { ...proved }
     expect(await codeOf(d.add({ team: true }))).toBe('GUARDIAN_SEND_FAILED')
-    expect(d.acc.guardian).toEqual({ address: FILE, at: 'then' })
+    expect(d.acc.guardian).toEqual(proved)
   })
 
   test('the team alone is recorded, pending before the send, so no Safe elsewhere is set up without it; the file takes its place', async () => {
@@ -315,7 +317,119 @@ describe('the account record with the team on it, operator (#615)', () => {
     expect([d.acc.guardian?.address, d.acc.guardian?.pending]).toEqual([TEAM, undefined])
     d.w.set({ send: undefined })
     expect((await d.add(await setUpBody())).state).toBe('done')
-    expect([d.acc.guardian?.address, d.acc.guardian?.pending]).toEqual([FILE, undefined])
+    expect(d.acc.guardian).toEqual({ address: FILE, at: expect.any(String), proof: { kind: 'file', nonce: '5' } })
+  })
+
+  describe('a guardian counts as the file only when it signed for the account at Mamoru', () => {
+    /** What the status says once the team's Safe was read, and whether the team can join. */
+    const seen = async (d: ReturnType<typeof operator>) => {
+      await d.w.teams!.read()
+      const s = await d.op.guardianStatus(ctx)
+      if (s.state !== 'deployed') throw new Error(s.state)
+      return { found: s.foundGuardians, offered: s.team!.offered, team: await codeOf(d.op.prepareGuardian(ctx, { team: true })) }
+    }
+    const refused = (...found: Address[]) => ({ found: lower(found), offered: false, team: 'GUARDIAN_BLOCKED' })
+    const known = { found: [], offered: true, team: 'ok' }
+    /** The guardians the Safe has now, as another app of the owner would leave them, by a transaction of the Safe. */
+    const outside = (d: ReturnType<typeof operator>, ...guardians: Address[]) => {
+      Object.assign(d.w.chain.held.get(RECOVERY_MODULE)!, { guardians, threshold: guardians.length ? 1n : 0n })
+      d.w.chain.nonce += 1n
+    }
+
+    test('the file that signed, once its setup ran', async () => {
+      const d = operator({ on: [] })
+      expect((await d.add(await setUpBody())).status).toMatchObject({ foundGuardians: [] })
+      expect(d.acc.guardian).toMatchObject({ address: FILE, proof: { kind: 'file', nonce: '3' } })
+      expect(d.acc.guardian).not.toHaveProperty('pending')
+      expect(await seen(d)).toEqual(known)
+    })
+
+    test('a key found on the Safe, on record as found: no team beside it, and no Safe elsewhere without a way back', async () => {
+      const d = operator(has(stranger))
+      // Before anybody read the status, and after.
+      expect(await codeOf(d.op.prepareGuardian(ctx, { team: true }))).toBe('GUARDIAN_BLOCKED')
+      expect(await seen(d)).toEqual(refused(stranger))
+      expect(d.acc.guardian).toEqual({ address: stranger, at: expect.any(String) })
+      expect(d.op.guardianBlocksRemote('k')).not.toBeNull()
+      expect(await seen(d)).toEqual(refused(stranger))
+    })
+
+    test('a key found while a setup is on its way: neither that key nor the file that did not land', async () => {
+      const d = operator({ on: [], send: 'refused' })
+      expect(await codeOf(d.add(await setUpBody()))).toBe('GUARDIAN_SEND_FAILED')
+      expect(d.acc.guardian).toMatchObject({ address: FILE, pending: { nonce: '3' } })
+      d.w.chain.modules.unshift(RECOVERY_MODULE)
+      Object.assign(d.w.chain.held.get(RECOVERY_MODULE)!, { guardians: [stranger], threshold: 1n })
+      // The setup can still land: it stays on record, and proves nothing yet.
+      expect(await seen(d)).toEqual(refused(stranger))
+      expect(d.acc.guardian).toMatchObject({ address: FILE, pending: { nonce: '3' } })
+      d.w.chain.nonce = 4n
+      expect(await seen(d)).toEqual(refused(stranger))
+      expect(d.acc.guardian).toEqual({ address: stranger, at: expect.any(String) })
+    })
+
+    test('a setup whose answer was lost: proved once its own address is on the Safe', async () => {
+      const d = operator({ on: [], send: 'lost' })
+      expect(await codeOf(d.add(await setUpBody()))).toBe('GUARDIAN_UNKNOWN')
+      expect(d.acc.guardian).toMatchObject({ address: FILE, pending: { nonce: '3' } })
+      outside(d, FILE)
+      d.w.chain.modules.unshift(RECOVERY_MODULE)
+      expect(await seen(d)).toEqual(known)
+      expect(d.acc.guardian).toEqual({ address: FILE, at: expect.any(String), proof: { kind: 'file', nonce: '3' } })
+    })
+
+    test('the file replaced outside Mamoru: the other key is one that was found, and the file is too if it comes back that way', async () => {
+      const d = operator(has(FILE))
+      d.acc.guardian = { ...proved }
+      expect(await seen(d)).toEqual(known)
+      outside(d, stranger, FILE)
+      expect(await seen(d)).toEqual(refused(stranger))
+      expect(d.acc.guardian).toEqual(proved)
+      outside(d, stranger)
+      expect(await seen(d)).toEqual(refused(stranger))
+      expect(d.acc.guardian).toEqual({ address: stranger, at: expect.any(String) })
+      outside(d, FILE)
+      expect(await seen(d)).toEqual(refused(FILE))
+      // Removed, and nothing in its place: still on record, so nothing is set up elsewhere, and no longer proved.
+      const gone = operator()
+      gone.acc.guardian = { ...proved }
+      expect(await seen(gone)).toEqual({ found: [], offered: true, team: 'ok' })
+      expect(gone.acc.guardian).toEqual({ address: FILE, at: 'then' })
+      outside(gone, FILE)
+      expect(await seen(gone)).toEqual(refused(FILE))
+    })
+
+    test('a node that is behind the setup takes nothing from it', async () => {
+      const d = operator({ on: [] })
+      const at = { ...proved, proof: { kind: 'file' as const, nonce: '3' } }
+      d.acc.guardian = { ...at }
+      await d.op.guardianStatus(ctx)
+      expect(d.acc.guardian).toEqual(at)
+    })
+
+    test('a record from before this was kept says nothing of where it comes from: found', async () => {
+      const d = operator(has(FILE))
+      d.acc.guardian = { address: FILE, at: 'then' }
+      expect(await seen(d)).toEqual(refused(FILE))
+      expect(d.acc.guardian).toEqual({ address: FILE, at: 'then' })
+      expect(d.op.guardianBlocksRemote('k')).not.toBeNull()
+    })
+
+    test("a Safe the owner chose here is known, and is not a file; the team's is known by its address", async () => {
+      const d = operator({ on: [] })
+      ;(d.w.guardian as unknown as { checkSafeGuardian: () => Promise<void> }).checkSafeGuardian = async () => {}
+      expect((await d.add({ guardian: contract, proof: { kind: 'safe' } })).status).toMatchObject({ foundGuardians: [] })
+      expect(d.acc.guardian).toMatchObject({ address: contract, proof: { kind: 'safe' } })
+      expect(await seen(d)).toEqual({ found: [], offered: false, team: 'GUARDIAN_BLOCKED' })
+      const team = operator({ on: [] })
+      expect((await team.add({ team: true })).status).toMatchObject({ foundGuardians: [] })
+      expect(team.acc.guardian).not.toHaveProperty('proof')
+      // Kept by a module that is off: a guardian of nothing.
+      expect((await seen(operator({ on: [], held: { [RECOVERY_MODULE]: { guardians: [stranger], threshold: 1n } } }))).found).toEqual([])
+      // Set at creation: known without a record.
+      expect((await seen(operator(has(FILE), { guardian: FILE }))).found).toEqual([])
+      expect((await seen(operator(has(stranger, FILE), { guardian: FILE }))).found).toEqual(lower([stranger]))
+    })
   })
 
   test('the file removed with the team left: the record is the team, and with nobody left there is none', async () => {

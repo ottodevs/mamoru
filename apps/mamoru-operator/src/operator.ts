@@ -2799,51 +2799,64 @@ export class Operator {
     return !!teamSafeAt(this.cfg.teamSafe?.safes, a)
   }
 
-  /** The account as its guardian relay takes it, with the recovery file Mamoru has on record: the one set at creation, or later. */
+  /**
+   * The account as its guardian relay takes it. Its file is the one set at creation, or the one that signed at Mamoru for the
+   * recorded setup, which the relay looks for on the Safe itself: never a key that was only found there.
+   */
   private guardianAccount(acc: AccountState, live: { safe: Address; webauthn: { x: bigint; y: bigint }; approver?: { x: bigint; y: bigint } }): GuardianAccount {
-    const file = acc.ctx.guardian ?? (acc.guardian && !this.isTeam(acc.guardian.address) ? acc.guardian.address : undefined)
+    const file = acc.ctx.guardian ?? (acc.guardian?.proof?.kind === 'file' ? acc.guardian.address : undefined)
     return { accountKey: acc.accountKey, safe: live.safe, webauthn: live.webauthn, approver: live.approver, ...(file ? { file: file as Address } : {}) }
   }
 
   /**
-   * The record follows the home's Safe as just read: it names the recovery file, or the team's Safe when that is the only
-   * guardian. Any record keeps a Safe on another network from being set up without a recovery method. One set at creation is in
-   * that Safe's own setup, so such an account needs none, and one that already has Safes elsewhere keeps them running.
+   * The record follows the home's Safe as just read. It names the guardian Mamoru set up while that one is there, else one found
+   * there, a key before the team's Safe. Any record keeps a Safe on another network from being set up without a recovery
+   * method. One set at creation is in that Safe's own setup, so such an account needs none, and one that already has Safes
+   * elsewhere keeps them running.
    */
   private recordGuardian(acc: AccountState, status: GuardianStatusJson): void {
     if (status.state !== 'deployed' || acc.ctx.guardian) return
     const on = status.moduleEnabled ? status.guardians : []
-    const file = on.find((g) => !this.isTeam(g))
-    const keep = file ?? on[0]
     const rec = acc.guardian
-    const ofTeam = !!rec && this.isTeam(rec.address)
-    /** A recorded setup that the Safe has not run, with its nonce unspent: it can still land. */
-    const open = !!rec?.pending && !(BigInt(status.nonce) > BigInt(rec.pending.nonce))
-    if (!keep) {
+    const there = !!rec && on.some((g) => isAddressEqual(g as Address, rec.address as Address))
+    // The Safe is not past the recorded setup: it can still land, or this read is from before it did. Nothing else that is there takes its place.
+    const setup = rec?.pending ?? rec?.proof
+    if (rec && !there && setup && BigInt(status.nonce) <= BigInt(setup.nonce)) return
+    const found = on.find((g) => !this.isTeam(g)) ?? on[0]
+    if (rec && there) {
+      if (!rec.pending) return
+      acc.guardian = { address: rec.address, at: new Date().toISOString(), ...(rec.proof ? { proof: rec.proof } : {}) }
+    } else if (found) {
+      if (!rec && this.otherChainSafe(acc)) return
+      acc.guardian = { address: getAddress(found), at: new Date().toISOString() }
+    } else if (rec?.pending) {
       // The Safe spent that nonce on something else and holds no guardian: the setup can never land.
-      if (!rec?.pending || open) return
       delete acc.guardian
-    } else {
-      if (this.otherChainSafe(acc)) return
-      // A file on its way beside the team's Safe stays on record until it is there or cannot be.
-      if (!file && open && !ofTeam) return
-      if (rec && !rec.pending && ofTeam === !file) return
-      acc.guardian = { address: getAddress(keep), at: new Date().toISOString() }
-    }
+    } else if (rec?.proof) {
+      // Gone from the Safe: if a key is there again, it is one that was found.
+      acc.guardian = { address: rec.address, at: rec.at }
+    } else return
     this.store.save()
+  }
+
+  /** A status of the home with what only this operator knows of it: its record follows it, and the panel is told by it. */
+  private told(acc: AccountState, status: GuardianStatusJson): GuardianStatusJson {
+    if (status.state !== 'deployed') return status
+    // A guardian found on chain that this operator did not record (a lost state, a setup outside Mamoru): recorded now,
+    // so no Safe on another chain is set up without it.
+    this.recordGuardian(acc, status)
+    const known = [acc.ctx.guardian, acc.guardian?.proof ? acc.guardian.address : undefined]
+    const foundGuardians = status.moduleEnabled ? status.guardians.filter((g) => !this.isTeam(g) && !known.some((k) => k && isAddressEqual(k as Address, g as Address))) : []
+    // The team's Safe is offered only to an account that could take it now.
+    const team = status.team?.offered && this.guardianGate(acc, true) ? { team: { ...status.team, offered: false } } : {}
+    const rec = acc.guardianRecovery
+    return { ...status, ...team, foundGuardians, ...(rec?.state === 'taken' || rec?.others ? { heldByOthers: true as const } : {}) }
   }
 
   /** otto/mamoru#512: GET guardian. The home Safe's guardian, module and any recovery under way, read from chain now. */
   async guardianStatus(ctx: AccountContext): Promise<GuardianStatusJson> {
     const { acc, live } = this.account(ctx, { readOnly: true })
-    const status = await this.guardianRelay().status(this.guardianAccount(acc, live))
-    // A guardian found on chain that this operator did not record (a lost state, a setup outside Mamoru): recorded now,
-    // so no Safe on another chain is set up without it.
-    this.recordGuardian(acc, status)
-    // The team's Safe is offered only to an account that could take it now.
-    if (status.state === 'deployed' && status.team?.offered && this.guardianGate(acc, true)) status.team = { ...status.team, offered: false }
-    const rec = acc.guardianRecovery
-    return status.state === 'deployed' && (rec?.state === 'taken' || rec?.others) ? { ...status, heldByOthers: true } : status
+    return this.told(acc, await this.guardianRelay().status(this.guardianAccount(acc, live)))
   }
 
   /** otto/mamoru#512: POST guardian/prepare. The Worker checked the file's proof against a nonce it issued and spent. */
@@ -2883,13 +2896,14 @@ export class Operator {
         gateNow()
         // The team's Safe never takes the place of a recovery file on record: the one set at creation, or later.
         if (teamAlone && (acc.ctx.guardian || acc.guardian)) return
-        acc.guardian = { address: getAddress(guardian!), at: new Date().toISOString(), pending: { nonce: nonce.toString() } }
+        const at = { nonce: nonce.toString() }
+        acc.guardian = { address: getAddress(guardian!), at: new Date().toISOString(), pending: at, ...(asked?.proof ? { proof: { kind: asked.proof, ...at } } : {}) }
         this.store.save()
       }
       const done = await this.guardianRelay().submit(this.guardianAccount(acc, live), 'setup', body, onSend, gateNow).catch((e) => this.backupRefusal(e))
-      this.recordGuardian(acc, done.status)
+      const status = this.told(acc, done.status)
       console.log(`[guardian] ${ctx.accountKey.slice(0, 8)} ${live.safe} guardian set${done.txHash ? ` tx ${done.txHash}` : ''}`)
-      return done
+      return { ...done, status }
     } finally {
       release()
     }
@@ -2932,9 +2946,10 @@ export class Operator {
       if (none && acc.guardian) {
         delete acc.guardian
         this.store.save()
-      } else this.recordGuardian(acc, done.status)
+      }
+      const status = this.told(acc, done.status)
       console.log(`[guardian] ${ctx.accountKey.slice(0, 8)} ${live.safe} recovery file removed${done.txHash ? ` tx ${done.txHash}` : ''}`)
-      return done
+      return { ...done, status }
     } finally {
       release()
     }
@@ -2968,7 +2983,7 @@ export class Operator {
     const live = this.cancelling(ctx)
     const done = await this.guardianRelay().submit({ accountKey: ctx.accountKey, safe: live.safe, webauthn: live.webauthn, approver: live.approver }, 'cancel', body).catch((e) => this.backupRefusal(e))
     console.log(`[guardian] ${ctx.accountKey.slice(0, 8)} ${live.safe} recovery cancelled${done.txHash ? ` tx ${done.txHash}` : ''}`)
-    return done
+    return { ...done, status: this.told(this.store.state.accounts[ctx.accountKey]!, done.status) }
   }
 
   /**

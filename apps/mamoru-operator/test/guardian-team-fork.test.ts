@@ -111,7 +111,7 @@ for (const chain of [FORK_BASE, FORK_ETHEREUM, FORK_MONAD]) {
         },
       )
     /** Why the module refuses its own call, in its words. */
-    const why = (tx: { to: Address; data: Hex }) => fork.pc.call({ account: fork.relayer, ...tx }).then(() => 'ok', (e: unknown) => (/SM: [^"\n.]*/.exec(e instanceof BaseError ? `${e.details} ${e.message}` : '') ?? [String(e)])[0]!.trim())
+    const why = (tx: { to: Address; data: Hex }) => fork.pc.call({ account: fork.relayer, ...tx }).then(() => 'ok', (e: unknown) => (/SM: [^"\n.]*/.exec(e instanceof BaseError ? `${e.details}\n${e.message}` : '') ?? [String(e)])[0]!.trim())
     const cancel = async () => {
       const c = await guardian.prepareCancel(account())
       expect((await guardian.submit(account(), 'cancel', approve(live, c))).status).toMatchObject({ request: null })
