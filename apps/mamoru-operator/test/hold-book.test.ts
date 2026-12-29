@@ -21,6 +21,15 @@ describe('dueOf (HB-10)', () => {
     // At or before the opening it was in the amount; after the block read it is not known yet.
     expect(dueOf(open(), [buy(100, 1_000), buy(131, 1_000)], 130)).toBe(3_000n * U)
   })
+  test('one buy in several rows of one hash is taken once, whichever of them says what it spent', () => {
+    const hash = `0x${'ab'.repeat(32)}` as `0x${string}`
+    const row = (o: Partial<StoredOp> = {}) => buy(110, 1_000, { userOpHash: hash, ...o })
+    const lost = { state: 'failed', lateIncluded: true } as const
+    expect(dueOf(open(), [row(lost), row({ ...lost, userOpHash: `0x${'AB'.repeat(32)}` }), row()], 130)).toBe(2_000n * U)
+    // The first of them says nothing of what it bought.
+    expect(dueOf(open(), [row({ ...lost, hold: undefined }), row(lost), row(lost)], 130)).toBe(2_000n * U)
+    expect(dueOf(open(), [row(), buy(111, 500, { userOpHash: `0x${'cd'.repeat(32)}` })], 130)).toBe(1_500n * U)
+  })
   test('a sale, a vault redeem and any other swap take nothing', () => {
     const sale = buy(110, 0, { tokenIn: 'cbBTC', tokenOut: 'USDC', amountIn: '1000000' })
     const redeem = at({ opId: 'eng-1-1-r-vault_redeem', block: 111, hold: true, amountIn: usd(500) })

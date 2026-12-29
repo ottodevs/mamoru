@@ -48,7 +48,10 @@ export const OWN = hashOf(0xabcdefn)
 export function world(over: { row?: Partial<StrategyRow> | null; acc?: Partial<AccountState> } = {}) {
   let row: StrategyRow | null = over.row === null ? null : { id: 5, env: 'prod', strategy: 'policy', policyId: V9, approvedAt: '2026-12-27T00:00:00Z', ...over.row }
   const op = new Operator({ chainId: 8453, registry: baseRegistry, live: true, rpcUrl: '', bundlerUrl: '', policy: V9_DEPLOYED, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, strategies: { strategyOf: () => row, heldChoiceOf: () => row && { id: row.id, strategy: row.strategy, policyId: row.policyId, kept: false } } } as never, {} as never, {} as never, { state: { accounts: {} }, save: () => {} } as never)
-  const chain = { owner: 0n, engine: 4n, safe: 10n, forks: new Map<bigint, string>(), time: (n: bigint) => BigInt(Math.floor(Date.now() / 1_000)) - BigInt(36 * DAY) + n, left: [9_000n * U, 45_000n * U] as [bigint, bigint], reads: 0, down: false, head: 1_000n, final: 900n, finalLag: 900, pages: [] as [bigint, bigint][], receipts: new Map<string, { blockNumber: bigint; blockHash: string; transactionHash: string; logs: unknown[] }>(), asked: [] as string[], providers: [(x) => x, (x) => x] as ((answer: any, method: string) => unknown)[] }
+  const born = BigInt(Math.floor(Date.now() / 1_000))
+  const chain = { owner: 0n, engine: 4n, safe: 10n, forks: new Map<bigint, string>(), time: (n: bigint) => born - BigInt(36 * DAY + 60) + n, left: [9_000n * U, 45_000n * U] as [bigint, bigint], reads: 0, down: false, head: 1_000n, final: 900n, finalLag: 900, pages: [] as [bigint, bigint][], receipts: new Map<string, { blockNumber: bigint; blockHash: string; transactionHash: string; logs: unknown[] }>(), asked: [] as string[], providers: [(x) => x, (x) => x] as ((answer: any, method: string, params: unknown[]) => unknown)[] }
+  /** The time each final block was served with. */
+  const finals = new Map<bigint, bigint>()
   const o = op as unknown as Record<string, never> & {
     client: unknown; store: { state: { accounts: Record<string, AccountState> } }; depositLooks: Map<string, unknown>; watchDeposits: unknown
     holdForReview(acc: AccountState, obs: Observation): Promise<Observation['hold'] | undefined>
@@ -67,8 +70,11 @@ export function world(over: { row?: Partial<StrategyRow> | null; acc?: Partial<A
   const hex = (x: unknown): unknown => (typeof x === 'bigint' || typeof x === 'number' ? toHex(x) : Array.isArray(x) ? x.map(hex) : x && typeof x === 'object' ? Object.fromEntries(Object.entries(x).map(([k, v]) => [k, hex(v)])) : x)
   /** One read as a provider answers it, for the two that are asked before an outcome is written. */
   const raw = (method: string, params: unknown[]): unknown => {
-    if (method === 'eth_getBlockByNumber') return { hash: chain.forks.get(BigInt(params[0] as Hex)) ?? hashOf(BigInt(params[0] as Hex)) }
-    if (method === 'eth_getTransactionReceipt') return hex(chain.receipts.get(params[0] as string)) ?? null
+    if (method === 'eth_getBlockByNumber') {
+      const n = params[0] === 'finalized' ? chain.final : BigInt(params[0] as Hex)
+      return hex({ number: n, hash: chain.forks.get(n) ?? hashOf(n), timestamp: finals.get(n) ?? chain.time(n) })
+    }
+    if (method === 'eth_getTransactionReceipt') return hex(chain.receipts.get((params[0] as string).toLowerCase())) ?? null
     const { args } = decodeFunctionData({ abi: entryPointV07Abi, data: (params[0] as { data: Hex }).data })
     const key = args![1] as bigint
     return encodeAbiParameters([{ type: 'uint256' }], [(key << 64n) + placeAt(key, BigInt(params[1] as Hex))])
@@ -77,16 +83,19 @@ export function world(over: { row?: Partial<StrategyRow> | null; acc?: Partial<A
     request: async ({ method, params: [read] }: { method: string; params: [{ method: string; params: unknown[] }] }) => {
       if (method !== TWO_PROVIDERS_METHOD) throw new Error(method)
       chain.asked.push(read.method)
-      return chain.providers.map((says) => says(raw(read.method, read.params), read.method))
+      return chain.providers.map((says) => says(raw(read.method, read.params), read.method, read.params))
     },
     getBlockNumber: async () => chain.head,
     getBlock: async (q?: { blockTag?: string; blockNumber?: bigint }) => {
       if (q) chain.reads++
       if (chain.down) throw new Error('rpc down')
       const now = BigInt(Math.floor(Date.now() / 1_000))
-      if (q?.blockTag === 'finalized') return { number: chain.final, hash: chain.forks.get(chain.final) ?? hashOf(chain.final), timestamp: now - BigInt(chain.finalLag) }
+      if (q?.blockTag === 'finalized') {
+        finals.set(chain.final, now - BigInt(chain.finalLag))
+        return { number: chain.final, hash: chain.forks.get(chain.final) ?? hashOf(chain.final), timestamp: finals.get(chain.final)! }
+      }
       // The first ones are from when the dead ops of `dead` were signed. `forks`: heights where this provider has another block.
-      return q?.blockNumber === undefined ? { number: chain.head, hash: hashOf(chain.head), timestamp: now } : { number: q.blockNumber, hash: chain.forks.get(q.blockNumber) ?? hashOf(q.blockNumber), timestamp: chain.time(q.blockNumber) }
+      return q?.blockNumber === undefined ? { number: chain.head, hash: hashOf(chain.head), timestamp: now } : { number: q.blockNumber, hash: chain.forks.get(q.blockNumber) ?? hashOf(q.blockNumber), timestamp: finals.get(q.blockNumber) ?? chain.time(q.blockNumber) }
     },
     getLogs: async (q: { args: { sender: string; userOpHash?: string }; fromBlock: bigint; toBlock: bigint }) => {
       chain.reads++
@@ -96,7 +105,7 @@ export function world(over: { row?: Partial<StrategyRow> | null; acc?: Partial<A
     },
     getTransactionReceipt: async ({ hash }: { hash: string }) => {
       chain.reads++
-      const r = chain.receipts.get(hash)
+      const r = chain.receipts.get(hash.toLowerCase())
       if (chain.down) throw new Error('rpc down')
       if (!r) throw new TransactionReceiptNotFoundError({ hash: hash as Hex })
       return r

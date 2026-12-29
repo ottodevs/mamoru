@@ -196,6 +196,25 @@ describe('no approval of a policy that holds a token while an engine op has no o
       expect(said === 'OWNER_OP_SETTLING').toBe(refused)
     }
   })
+  test('on such a policy already, a Start, a migration and a change to another such policy still wait, when prepared and when sent', async () => {
+    const V9B = `${V9}-b`
+    for (const [kind, to] of [['activate', V9], ['migrate-v4', V9], ['renew', V9B]] as const) {
+      const w = candidate(V9)
+      const holds = w.o.holds as (id: unknown) => boolean
+      w.o.holds = (id: unknown) => id === V9B || holds.call(w.o, id)
+      w.acc.ops.push(lost(60))
+      const op = w.op as unknown as Private
+      const live = { safe: SAFE, chainId: 8453 }
+      await expect(op.hold(w.acc, live, kind, [], [], { grants: grants(to) })).rejects.toMatchObject(HELD)
+      w.o.prepared.set('r', { accountKey: KEY, kind, expires: Date.now() + 60_000, policyId: to, grants: grants(to) } as never)
+      await expect(w.op.submit(CTX, kind, { prepareId: 'r' })).rejects.toMatchObject(HELD)
+      const stored = { opId: 'own-1-x', state: 'proposed', updatedAt: '' } as { opId: string; state: string; code?: string }
+      w.acc.ops.push(stored as never)
+      Object.assign(w.o, { reserveExpiredOwner: async () => false, approverForSend: async () => ({}), failOwner: (_a: unknown, o: object, code: string) => Object.assign(o, { state: 'failed', code }) })
+      await op.executeOwner(w.acc, live, { kind, accountKey: KEY, grants: grants(to), sponsorKind: 'renew', tx: { nonce: 10n } }, '0x', stored)
+      expect(stored).toMatchObject({ state: 'failed', code: 'OWNER_OP_SETTLING' })
+    }
+  })
   test('a younger one is refused as the operation it is, so there is no age at which it goes through', async () => {
     const w = candidate()
     w.acc.ops.push(lost(9))

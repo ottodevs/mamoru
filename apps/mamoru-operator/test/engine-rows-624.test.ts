@@ -42,7 +42,10 @@ function run() {
   }
   /** What a provider of its own answers, to the two that are asked before an outcome is written. */
   const raw = async ([{ method, params }]: [{ method: string; params: Hex[] }]) => {
-    if (method === 'eth_getBlockByNumber') return { hash: hashOf(BigInt(params[0]!)) }
+    if (method === 'eth_getBlockByNumber') {
+      const n = (params[0] as string) === 'finalized' ? chain.head : BigInt(params[0]!)
+      return { number: toHex(n), hash: hashOf(n), timestamp: toHex(time(n)) }
+    }
     const r = await receipt(params[0]!)
     return { ...r, blockNumber: toHex(r.blockNumber), logs: r.logs.map((l) => ({ ...l, blockNumber: toHex(l.blockNumber), logIndex: toHex(l.logIndex) })) }
   }

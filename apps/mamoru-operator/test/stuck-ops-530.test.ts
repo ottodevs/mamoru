@@ -51,7 +51,8 @@ function setup(ops: Partial<StoredOp>[], carried?: object[]) {
     request: async ({ params: [{ method, params }] }: { params: [{ method: string; params: Hex[] }] }) => {
       const r = receiptOf(chain.event ?? { block: 0n, success: true })
       const n = (x: bigint | number) => numberToHex(x)
-      const says = method === 'eth_getBlockByNumber' ? { hash: BLOCK }
+      const at = method !== 'eth_getBlockByNumber' ? 0n : (params[0] as string) === 'finalized' ? BigInt(chain.finalized) : BigInt(params[0]!)
+      const says = method === 'eth_getBlockByNumber' ? { number: n(at), hash: BLOCK, timestamp: n(at === chain.finalized ? FIN_TS : FIN_TS - (FIN - at) / 5n) }
         : method === 'eth_call' ? encodeAbiParameters([{ type: 'uint256' }], [nonceAt(BigInt(params[1]!))])
         : { ...r, blockNumber: n(r.blockNumber), logs: r.logs.map((l) => ({ ...l, blockNumber: n(l.blockNumber), logIndex: n(l.logIndex) })) }
       return [says, says]

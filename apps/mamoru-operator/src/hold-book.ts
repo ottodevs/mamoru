@@ -112,16 +112,22 @@ function spentBy(o: StoredOp): bigint {
   return o.quotedIn === undefined ? asked : min(asked, BigInt(o.quotedIn))
 }
 
-/** HB-10: what is left to buy at `atBlock`, never below zero: deposits, ops and cuts in block order, each once. */
+/**
+ * HB-10: what is left to buy at `atBlock`, never below zero: deposits, ops and cuts in block order, each once. A buy that is
+ * written in several rows (otto/mamoru#624: signed again and again, one landing) is the one of its hash.
+ */
 export function dueOf(open: HoldOpen, ops: readonly StoredOp[], atBlock: number): bigint {
   const events: { block: number; rank: number; add?: bigint; take?: bigint; cap?: bigint }[] = [
     ...open.added.filter((a) => a.block <= atBlock).map((a) => ({ block: a.block, rank: 0, add: BigInt(a.amount) })),
     ...(open.cuts ?? []).map((c) => ({ block: c.block, rank: 2, cap: BigInt(c.due) })),
   ]
+  const bought = new Set<string>()
   for (const o of ops) {
     if (!done(o) || o.block <= open.block || o.block > atBlock) continue
     const take = isOwner(o) ? BigInt(o.holdOut?.due ?? '0') : spentBy(o)
-    if (take > 0n) events.push({ block: o.block, rank: 1, take })
+    const op = (isEngine(o) && o.userOpHash?.toLowerCase()) || o.opId
+    if (take > 0n && !bought.has(op)) events.push({ block: o.block, rank: 1, take })
+    if (take > 0n) bought.add(op)
   }
   events.sort((a, b) => a.block - b.block || a.rank - b.rank)
   let due = BigInt(open.due)

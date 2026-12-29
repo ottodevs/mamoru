@@ -45,6 +45,19 @@ describe('one read of two trusted providers', () => {
     expect(failing.answer).toMatchObject({ error: { message: 'missing trie node' } })
     expect(failing.answer.result).toBeUndefined()
   })
+  test('one that does not answer gives its place to a third operator; what one answers is never changed for another', async () => {
+    const C = 'https://c-provider.com/v2/KEYD'
+    const down = { error: { code: 429, message: 'daily request count exceeded' } }
+    const by = (r: { answer: { result?: unknown[] }; asked: { url: string }[] }) => [r.answer.result, r.asked.map((x) => x.url)]
+    const trusted = [A2, B, C]
+    expect(by(await ask(RECEIPT, { trusted, says: { [A]: down } }))).toEqual([[{ by: C }, { by: B }], [A, B, C]])
+    expect(by(await ask(RECEIPT, { trusted, says: { [B]: down } }))).toEqual([[{ by: A }, { by: C }], [A, B, C]])
+    for (const result of [null, { by: 'another chain' }]) expect(by(await ask(RECEIPT, { trusted, says: { [B]: { result } } }))).toEqual([[{ by: A }, result], [A, B]])
+    // Two of the three down: one answer is left, and that is an error.
+    const alone = await ask(RECEIPT, { trusted, says: { [A]: down, [C]: down } })
+    expect(alone.answer.result).toBeUndefined()
+    expect(alone.answer.error?.message).toContain('daily request count')
+  })
   test('only the three reads an outcome rests on', async () => {
     for (const method of ['eth_sendRawTransaction', 'eth_getLogs', 'eth_getBalance', TWO_PROVIDERS_METHOD]) {
       const { answer, asked } = await ask({ method, params: [] }, { trusted: [B] })

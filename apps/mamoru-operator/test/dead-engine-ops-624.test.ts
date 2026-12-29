@@ -2,6 +2,7 @@
 // let go once the engine can no longer sign it; one signed, only by what the chain shows in two passes. hold-withdraw-618.test.ts
 // takes money out with them, strategy-move-618.test.ts keeps such an account off `70 / 30`.
 import { describe, expect, setSystemTime, spyOn, test } from 'bun:test'
+import { numberToHex } from 'viem'
 import { sessionNonceKey } from '@mamoru/account/sessions'
 import { SIGN_WITHIN_MS } from '@mamoru/scenarios/driver/journal.ts'
 import { dueOf, unknownOp, unsettledOps } from '../src/hold-book.ts'
@@ -27,6 +28,23 @@ const quiet = async <T>(f: () => Promise<T>) => {
     said.stop()
   }
 }
+/** All that `f` logs. */
+const logged = async (f: () => Promise<unknown>) => {
+  const [log, error] = [console.log, console.error]
+  const lines: string[] = []
+  console.log = (...a: unknown[]) => void lines.push(a.map(String).join(' '))
+  console.error = (...a: unknown[]) => void lines.push(`error ${a.map(String).join(' ')}`)
+  try {
+    await f()
+  } finally {
+    Object.assign(console, { log, error })
+  }
+  return lines
+}
+/** What is left of a search that did not hold together: why, and nothing it found. */
+const lost = (why: string, times = 1) => ({ of: expect.any(String), lost: { why: expect.stringContaining(why), times, at: expect.any(Number) } })
+/** A day goes by for it. */
+const aDay = (o: StoredOp) => void (o.stranded!.lost!.at -= 86_400_000)
 /** The account after `change`, asked in two passes. */
 const after = async (change: (w: World, sent: StoredOp) => void, own?: Parameters<World['dead']>[0]) => {
   const w = world()
@@ -152,7 +170,7 @@ describe('two passes before anything is written (point 1)', () => {
     w.chain.receipts.set('0xa40', real)
     expect(await quiet(w.look)).toBe(0)
     expect(sent).toMatchObject(untouched)
-    expect(sent.stranded).toEqual({})
+    expect(sent.stranded).toEqual(lost('found different ops'))
     expect(await w.settle()).toBe(1)
   })
   test('found again on another block: that one has to be found twice', async () => {
@@ -181,7 +199,7 @@ describe('two passes before anything is written (point 1)', () => {
     expect(await quiet(w.look)).toBe(0)
     // What that pass saw goes, and it starts over.
     expect(sent).toMatchObject(untouched)
-    expect(sent.stranded).toEqual({})
+    expect(sent.stranded).toEqual(lost('block 900 is not the one an earlier pass read'))
     expect(await w.settle()).toBe(1)
   })
   test('a restart loses none of it', async () => {
@@ -217,6 +235,11 @@ describe('a re-range whose position another op burned (point 2)', () => {
   test('a later op of that position that did not burn it does not hide the one that did (point 9)', async () => {
     const { sent } = await after((w) => void w.acc.ops.push(eng({ opId: 'eng-1-9-op-9-harvest', state: 'confirmed', tokenId: '77', block: 52, txHash: '0xa52' })))
     expect(sent.state).toBe('failed')
+  })
+  test('the receipt of a later op of that position is not found: the one that burned it still counts', async () => {
+    const { sent, w } = await after((w) => void w.acc.ops.push(eng({ opId: 'eng-1-9-op-9-rerange', state: 'confirmed', tokenId: '77', block: 60, txHash: '0xgone' })))
+    expect(w.chain.receipts.has('0xgone')).toBe(false)
+    expect(sent.code).toBe('RECON_UNINCLUDABLE')
   })
   test('it did land, before the burn, in its block or after it: counted with the nonce it took, however its hash is written', async () => {
     for (const at of [45, 51, 101]) {
@@ -273,6 +296,8 @@ describe('a re-range whose position another op burned (point 2)', () => {
       const { sent, n } = await after(change)
       expect(n).toBe(0)
       expect(sent).toMatchObject(untouched)
+      // Not known is not the same as nothing shows it.
+      expect(sent.outcome).toBeUndefined()
     }
   })
 })
@@ -374,7 +399,7 @@ describe('the search (point 3)', () => {
     await w.look()
     w.chain.forks.set(w.chain.final, hashOf(0xf1n))
     await quiet(w.look)
-    expect(sent.stranded).toEqual({})
+    expect(sent.stranded).toEqual(lost('is not the one an earlier pass read'))
   })
 })
 
@@ -408,8 +433,9 @@ describe('a page the provider lost (point 5)', () => {
       const found = without(w, own.at)
       expect(await quiet(w.settle)).toBe(0)
       expect(sent).toMatchObject(untouched)
-      expect(sent.stranded).toBeUndefined()
+      expect(sent.stranded).toEqual(lost('a page was lost', 2))
       found()
+      aDay(sent)
       expect(await w.settle()).toBe(1)
       expect(sent).toMatchObject({ code: 'EXEC_INNER_REVERT', block: own.at })
     }
@@ -427,6 +453,7 @@ describe('a page the provider lost (point 5)', () => {
     expect(await quiet(w.settle)).toBe(0)
     expect(sent).toMatchObject(untouched)
     found()
+    aDay(sent)
     expect(await w.settle()).toBe(1)
     expect(sent).toMatchObject({ code: 'EXEC_INNER_REVERT', block: 39, nonce: '125' })
   })
@@ -439,7 +466,55 @@ describe('a page the provider lost (point 5)', () => {
     expect(await quiet(w.settle)).toBe(0)
     expect(sent).toMatchObject(untouched)
     c.getLogs = read
+    aDay(sent)
     expect(await w.settle()).toBe(1)
+  })
+  test('the same page lost each time: searched later and later, up to a day, with one line and its outcome unknown; found, it goes on', async () => {
+    const w = world()
+    const sent = w.dead({ at: 45, success: false })
+    const found = without(w, 45)
+    const op = w.op as unknown as Operator
+    const start = Date.now()
+    setSystemTime(new Date(start))
+    const searched: number[] = []
+    let minute = 0
+    const tick = async () => {
+      w.chain.pages.length = 0
+      await op.settleStranded(w.acc, start + minute * 60_000)
+      if (w.chain.pages.length) searched.push(minute)
+      minute += 10
+    }
+    const lines = await logged(async () => {
+      while (minute < 5_500) await tick()
+    })
+    expect(searched).toEqual([0, 10, 30, 70, 150, 310, 630, 1_270, 2_550, 3_990, 5_430])
+    expect(lines).toHaveLength(2)
+    expect(lines[0]).toStartWith('error ')
+    expect(lines[1]).toContain('a page was lost, or the search began too late; so said a new search too')
+    expect(sent).toMatchObject({ ...untouched, outcome: 'unknown' })
+    found()
+    while (minute < 6_900) (w.chain.final++, w.chain.head++, await quiet(tick))
+    expect(sent).toMatchObject({ code: 'EXEC_INNER_REVERT', block: 45 })
+    expect(sent.stranded).toBeUndefined()
+    setSystemTime()
+  })
+  test('another reason, or another op in the row, counts from the start: searched again in ten minutes', async () => {
+    const w = world()
+    const sent = w.dead()
+    let found = without(w, 40)
+    expect(await quiet(w.settle)).toBe(0)
+    expect(sent.stranded).toEqual(lost('nonce 126 found after 124', 2))
+    found()
+    found = without(w, 52)
+    aDay(sent)
+    await quiet(w.look)
+    expect(sent.stranded).toEqual(lost('the last nonce found is 126', 1))
+    await quiet(w.look)
+    expect(sent.stranded).toEqual(lost('the last nonce found is 126', 2))
+    sent.userOpHash = hashOf(0x77n)
+    await quiet(w.look)
+    expect(sent.stranded).toEqual(lost('the last nonce found is 126', 1))
+    found()
   })
   test('no provider has the count before the first block: never written off, the log says why, and a landing still counts', async () => {
     const old = (w: World) => {
@@ -464,7 +539,7 @@ describe('a page the provider lost (point 5)', () => {
     // Served again: searched again from its start, this time with the count.
     served()
     expect(await quiet(w.look)).toBe(0)
-    expect(sent.stranded).toEqual({})
+    expect(sent.stranded).toEqual(lost('can be read now'))
     expect(await w.settle()).toBe(1)
     expect(sent).toMatchObject({ code: 'RECON_UNINCLUDABLE' })
     const landed = await after(old, { at: 101, success: false })
@@ -475,7 +550,7 @@ describe('a page the provider lost (point 5)', () => {
 describe('an outcome is what two passes and two providers say, whole', () => {
   const OWN_AT = { at: 101, success: false }
   /** What the second provider says otherwise of the read `method`. */
-  const other = (w: World, method: string, f: (answer: any) => unknown) => void (w.chain.providers[1] = (x, m) => (m === method ? f(structuredClone(x)) : x))
+  const other = (w: World, method: string, f: (answer: any, params: unknown[]) => unknown) => void (w.chain.providers[1] = (x, m, params) => (m === method ? f(structuredClone(x), params) : x))
   const tampered = (r: { logs: { topics: string[]; data: string; address: string; logIndex: string }[] }, f: (l: { topics: string[]; data: string; address: string; logIndex: string }) => void) => (r.logs.forEach(f), r)
 
   test('a log that is not the EntryPoint\'s, was removed or is of a block nobody asked for: the read is refused', async () => {
@@ -510,7 +585,7 @@ describe('an outcome is what two passes and two providers say, whole', () => {
       if (change === 'gone') w.chain.receipts.delete('0xb1')
       expect(await quiet(w.look)).toBe(0)
       expect(sent).toMatchObject(untouched)
-      expect(sent.stranded).toEqual({})
+      expect(sent.stranded).toEqual(lost('what an earlier pass read in 0xb1 is not there'))
     }
   })
   test('a first pass that saw it land, and it is on another block in the second: found there, from the start', async () => {
@@ -542,14 +617,25 @@ describe('an outcome is what two passes and two providers say, whole', () => {
     expect(sent).toMatchObject({ code: 'EXEC_INNER_REVERT', block: 51, txHash: '0xa51', lateIncluded: true })
   })
   test('the second provider does not have the block, the receipt or the count as the first: it waits, and is asked again', async () => {
-    const cases: [string, (answer: any) => unknown, Parameters<World['dead']>[0]?][] = [
-      ['eth_getBlockByNumber', () => ({ hash: hashOf(0xf1n) })],
+    /** The count at the end of the search, or at its start, `more` than it is. */
+    const count = (end: boolean, more: bigint) => (x: string, [, at]: unknown[]) => ((at !== '0x0') === end ? `0x${(BigInt(x) + more).toString(16).padStart(64, '0')}` : x)
+    const cases: [string, (answer: any, params: unknown[]) => unknown, Parameters<World['dead']>[0]?][] = [
+      ['eth_getBlockByNumber', (b) => ({ ...b, hash: hashOf(0xf1n) })],
+      // Only the block of the burn, or only the last one of the search.
+      ['eth_getBlockByNumber', (b, [n]) => (n === numberToHex(51) ? { ...b, hash: hashOf(0xf1n) } : b)],
+      ['eth_getBlockByNumber', (b, [n]) => (n === numberToHex(901) ? { ...b, hash: hashOf(0xf1n) } : b)],
+      ['eth_getBlockByNumber', (b, [n]) => (n === 'finalized' ? b : { ...b, number: '0x7' })],
+      ['eth_getBlockByNumber', (b) => ({ ...b, timestamp: numberToHex(BigInt(b.timestamp) + 1n) })],
       ['eth_getBlockByNumber', () => null],
       ['eth_getTransactionReceipt', () => null],
       ['eth_getTransactionReceipt', (r) => ({ ...r, blockHash: hashOf(0xf1n) })],
       ['eth_getTransactionReceipt', (r) => ({ ...r, logs: r.logs.slice(1) })],
-      ['eth_call', () => `0x${((sessionNonceKey(0) << 64n) | 129n).toString(16).padStart(64, '0')}`],
-      ['eth_getBlockByNumber', () => ({ hash: hashOf(0xf1n) }), OWN_AT],
+      ['eth_getTransactionReceipt', (r) => ({ ...r, transactionHash: hashOf(0x77n) })],
+      ['eth_getTransactionReceipt', (r) => ({ ...r, blockNumber: '0x32' })],
+      ['eth_call', count(true, 1n)],
+      ['eth_call', count(true, 1n << 64n)],
+      ['eth_call', count(false, 1n)],
+      ['eth_getBlockByNumber', (b) => ({ ...b, hash: hashOf(0xf1n) }), OWN_AT],
       ['eth_getTransactionReceipt', () => null, OWN_AT],
       ['eth_getTransactionReceipt', (r) => tampered(r, (l) => void (l.address = OTHER)), OWN_AT],
       ['eth_getTransactionReceipt', (r) => tampered(r, (l) => void (l.logIndex = '0x7')), OWN_AT],
@@ -564,6 +650,46 @@ describe('an outcome is what two passes and two providers say, whole', () => {
       expect(sent.stranded?.seen).toBeDefined()
       w.chain.providers[1] = (x) => x
       expect(await w.look()).toBe(1)
+    }
+  })
+  test('one of them does not have it as final yet: it waits for that block, says it once, and goes on by itself', async () => {
+    // Of a landing its own block, whatever comes after it; of an absence the last one of the search.
+    for (const [own, needs, code] of [[undefined, 901n, 'RECON_UNINCLUDABLE'], [OWN_AT, 101n, 'EXEC_INNER_REVERT']] as const) {
+      for (const which of [0, 1]) {
+        const w = world()
+        const sent = w.dead(own)
+        let final = needs - 1n
+        w.chain.providers[which] = (b: { number: string }, m, [n]) => (m === 'eth_getBlockByNumber' && n === 'finalized' ? { ...b, number: numberToHex(final) } : b)
+        const lines = await logged(async () => {
+          expect(await w.settle()).toBe(0)
+          for (let k = 0; k < 3; k++) expect(await w.look()).toBe(0)
+        })
+        expect(lines).toHaveLength(1)
+        expect(lines[0]).toContain(`it waits for two providers to have block ${needs} as final: kept, asked again`)
+        expect(sent).toMatchObject(untouched)
+        expect(sent.outcome).toBeUndefined()
+        final = needs
+        expect(await quiet(w.look)).toBe(1)
+        expect(sent.code).toBe(code)
+      }
+    }
+  })
+  test('hashes written in capitals by one of them, or in one of the passes, are the same hashes', async () => {
+    const loud = (r: { blockHash: string; transactionHash: string; logs: object[] }) => {
+      const h = { blockHash: upper(r.blockHash), transactionHash: upper(r.transactionHash) }
+      return { ...r, ...h, logs: r.logs.map((l) => ({ ...l, ...h })) }
+    }
+    // Block 106 has a letter in its hash.
+    for (const own of [undefined, { ...OWN_AT, at: 106 }]) {
+      for (const who of ['a provider', 'the second pass']) {
+        const w = world()
+        w.dead(own)
+        if (who === 'a provider') other(w, 'eth_getTransactionReceipt', loud)
+        await w.look()
+        w.later()
+        if (who === 'the second pass') for (const [tx, r] of w.chain.receipts) w.chain.receipts.set(tx, loud(r as never) as never)
+        expect(await w.look()).toBe(1)
+      }
     }
   })
   test('only one of them answers, or there is only one: nothing is written, with one line that says it', async () => {
@@ -602,6 +728,21 @@ describe('an outcome is what two passes and two providers say, whole', () => {
     expect(sent.stranded!.seen!.at).toBeGreaterThanOrEqual(began + 240_000)
     setSystemTime()
   })
+  test('they count from the first read of the pass: a final block that took four minutes to come is not taken off them', async () => {
+    const w = world()
+    const sent = w.dead()
+    const c = w.op.client as { getBlock: (q?: { blockTag?: string }) => Promise<unknown> }
+    const read = c.getBlock
+    const began = Date.now()
+    c.getBlock = async (q) => {
+      const b = await read(q)
+      if (q?.blockTag === 'finalized') setSystemTime(new Date(Date.now() + 240_000))
+      return b
+    }
+    await w.look()
+    expect(sent.stranded!.seen!.at).toBeGreaterThanOrEqual(began + 240_000)
+    setSystemTime()
+  })
   test('what a first pass said goes when a whole second one says something else', async () => {
     const w = world()
     const sent = w.dead()
@@ -634,18 +775,6 @@ describe('an outcome is what two passes and two providers say, whole', () => {
 })
 
 describe('one provider serves the final block', () => {
-  const logged = async (f: () => Promise<unknown>) => {
-    const [log, error] = [console.log, console.error]
-    const lines: string[] = []
-    console.log = (...a: unknown[]) => void lines.push(a.map(String).join(' '))
-    console.error = (...a: unknown[]) => void lines.push(`error ${a.map(String).join(' ')}`)
-    try {
-      await f()
-    } finally {
-      Object.assign(console, { log, error })
-    }
-    return lines
-  }
   test('it stands still: the second pass waits for as long as that takes, says it once, and goes on by itself', async () => {
     const w = world()
     const sent = w.dead()
@@ -693,7 +822,7 @@ describe('what a search was made for, and where it begins', () => {
     expect(sent).toMatchObject({ ...untouched, outcome: 'unknown' })
   })
   test('another hash, nonce or block of preparation: it starts over', async () => {
-    for (const change of [{ userOpHash: hashOf(0x77n) }, { nonce: '3', nonceKey: LANE }, { prepareBlock: '30' }] as Partial<StoredOp>[]) {
+    for (const change of [{ userOpHash: hashOf(0x77n) }, { nonce: '128', nonceKey: LANE }, { prepareBlock: '30' }] as Partial<StoredOp>[]) {
       const w = world()
       const sent = w.dead()
       await w.look()
@@ -716,13 +845,47 @@ describe('what a search was made for, and where it begins', () => {
       expect(w.chain.pages).toEqual([])
     }
   })
-  test('its nonce is spent and no op is found with it: a page was lost, not a proof', async () => {
-    const w = world()
-    const sent = w.dead()
-    Object.assign(sent, { nonce: '3', nonceKey: LANE })
-    expect(await quiet(w.settle)).toBe(0)
-    expect(sent).toMatchObject(untouched)
-    expect(sent.stranded).toBeUndefined()
+  test('its nonce was spent before the block it was prepared in: searched from the first one of the account, and what spent it is found', async () => {
+    for (const [own, nonce, says] of [[undefined, '125', { code: 'RECON_NONCE_CONSUMED_BY_OTHER' }], [{ at: 45, success: false }, '126', { code: 'EXEC_INNER_REVERT', block: 45 }]] as const) {
+      const w = world()
+      const sent = w.dead(own)
+      Object.assign(sent, { nonce, nonceKey: LANE, prepareBlock: '60' })
+      expect(await w.settle()).toBe(1)
+      expect(sent).toMatchObject(says)
+      expect(w.chain.pages).toEqual([[1n, 900n]])
+    }
+  })
+  test('spent before the first one of the account too: unknown, with that reason, and no page is asked for', async () => {
+    for (const prepareBlock of ['1', '60']) {
+      const w = world()
+      const sent = w.dead()
+      Object.assign(sent, { nonce: '3', nonceKey: LANE, prepareBlock })
+      const lines = await logged(async () => {
+        for (let k = 0; k < 3; k++) await w.settle()
+      })
+      expect(sent).toMatchObject({ ...untouched, outcome: 'unknown' })
+      expect(lines).toHaveLength(1)
+      expect(lines[0]).toContain('its nonce was spent before block 1, the first one known of its account')
+      expect(w.chain.pages).toEqual([])
+    }
+  })
+  test('a Start after it moved the first block of the account on: it is searched from the first one any row has', async () => {
+    // Its landing is before the Start, and before the block it has now.
+    const { sent } = await after((w, sent) => (Object.assign(w.acc, { historyFromBlock: '500' }), void (sent.code = 'BUNDLER_ACCEPTED')), { at: 45, success: false })
+    expect(sent).toMatchObject({ code: 'EXEC_INNER_REVERT', block: 45 })
+  })
+  test('no row has an older block than that Start, and it is older: never written off', async () => {
+    for (const code of ['BUNDLER_ACCEPTED', 'OP_SIGNED']) {
+      const { sent } = await after((w, sent) => {
+        w.acc.historyFromBlock = '500'
+        w.acc.ops = [sent, eng({ opId: 'eng-1-9-op-1-rerange', state: 'confirmed', step: 'rerange', tokenId: '77', block: 600, txHash: '0xa600' })]
+        for (const tx of ['0xa51', '0xa52']) w.chain.receipts.delete(tx)
+        w.receipt('0xa600', 600, w.chain.engine - 2n, { burns: '77' })
+        w.chain.engine--
+        sent.code = code
+      }, { at: 45, success: false })
+      expect(sent).toMatchObject({ state: 'submitted', code, outcome: 'unknown' })
+    }
   })
   test('the block it was prepared in when it is kept; the time of the row only while it says OP_SIGNED; else the first block of the account', async () => {
     const start = async (x: Partial<StoredOp>) => {

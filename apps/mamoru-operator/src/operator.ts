@@ -5493,7 +5493,7 @@ export class Operator {
   }
 
   private async hold(acc: AccountState, live: LiveAccount, kind: OwnerKind, calls: Parameters<typeof ownerSafeTx>[0], summary: string[], extra: Partial<Prepared> = {}): Promise<OwnerTxToSign> {
-    if (this.strandedForHold(acc, extra)) throw operationSettling()
+    if (this.strandedForHold(acc, kind, extra)) throw operationSettling()
     const { nonce, deployed } = await readSafeNonce(this.client, live.safe)
     const approver = await this.assertApprover(live)
     // otto/mamoru#163: an activation whose outcome is unresolved can still run while the Safe nonce is its own. One that
@@ -7960,7 +7960,7 @@ export class Operator {
       throw new HttpError(409, 'ONE_AUTH_NO_RENEWAL', 'this account runs on one approval that does not expire: there is nothing to renew')
     }
     // What was true of the account when it was prepared is asked again: a renewal or a bridge may have come in between.
-    if (this.strandedForHold(acc, p)) throw operationSettling()
+    if (this.strandedForHold(acc, kind, p)) throw operationSettling()
     if (p.strategyMove) await this.strategyMoveTarget(acc, p.policyId)
     else if (kind === 'renew' && p.policyId !== undefined && p.policyId !== this.renewTarget(acc)) {
       this.prepared.delete(p.prepareId)
@@ -8990,7 +8990,7 @@ export class Operator {
       if (p.tx.refund.baseGas < SAFE_PAID_BASE_GAS + (deployed ? 0n : DEPLOY_GAS) + SIGNER_CREATE_GAS) return this.failOwner(acc, op, 'SIGNER_NOT_IN_FEE')
     }
     // Under the account lock, right before anything is sent: what was true at submit may not be any more.
-    if (this.strandedForHold(acc, p)) return this.failOwner(acc, op, 'OWNER_OP_SETTLING')
+    if (this.strandedForHold(acc, p.kind, p)) return this.failOwner(acc, op, 'OWNER_OP_SETTLING')
     if (p.kind === 'renew') {
       await this.settleRenewals(acc)
       const no = this.renewRefusal(acc, op.opId)
@@ -12867,13 +12867,15 @@ export class Operator {
       .sort((a, b) => askedOf(a) - askedOf(b))
       .slice(0, STRANDED_PER_PASS)
     if (!rows.length) return 0
+    // The time of what is read, not of the pass: a search takes minutes, and its first read can.
+    const began = Date.now()
     const view = await finalView(this.client, this.cfg.chainId)
     const pages = { left: STRANDED_PAGES }
-    // The time of what is read, not of the pass: a search takes minutes.
-    const began = Date.now()
     const clock = () => at + Date.now() - began
     const both = (method: string, params: unknown[]) => this.client.request({ method: TWO_PROVIDERS_METHOD as never, params: [{ method, params }] as never }) as Promise<unknown[]>
     const lane = sessionNonceKey(ENGINE_NONCE_LANE, address('SmartSession', this.cfg.registry))
+    // Each Start moves historyFromBlock to its own block, past what the ones before it left unsettled.
+    const since = acc.ops.reduce((least, o) => (o.block !== undefined && BigInt(o.block) < least ? BigInt(o.block) : least), BigInt(acc.historyFromBlock))
     const looks: { opId: string; read: string; mark: Stranded; verdict: Verdict }[] = []
     for (const stored of rows) {
       if (pages.left <= 0) break
@@ -12883,7 +12885,7 @@ export class Operator {
       const look = { opId: row.opId, read: provedFrom(row, carried), mark: { ...row.stranded }, verdict: 'waits' as Verdict }
       looks.push(look)
       try {
-        look.verdict = await strandedVerdict({ client: this.client, both, registry: this.cfg.registry, chainId: this.cfg.chainId, view, account: acc.ctx.address as Address, since: BigInt(acc.historyFromBlock), lane, ops: [...acc.ops], row, carried, mark: look.mark, clock, pages })
+        look.verdict = await strandedVerdict({ client: this.client, both, registry: this.cfg.registry, chainId: this.cfg.chainId, view, account: acc.ctx.address as Address, since, lane, ops: [...acc.ops], row, carried, mark: look.mark, clock, pages })
       } catch (e) {
         logErr(`[engine ${acc.accountKey}] ${row.opId} stranded, not read from the chain: left as it is, asked again:`, e)
       }
@@ -12958,11 +12960,13 @@ export class Operator {
 
   /**
    * otto/mamoru#624: whether this approval would put the account on a policy that holds a token while an engine op of it has
-   * no outcome: that op would hold the whole account, its withdrawals too, and no age frees it (unsettledOps). One already on
-   * such a policy is held by it now, and renews: without its approval it would be held all the same, and not run.
+   * no outcome: that op would hold the whole account, its withdrawals too, and no age frees it (unsettledOps). A renewal of
+   * the policy it runs puts it on nothing: without that approval it would be held all the same, and not run. A Start, a
+   * migration and a change of strategy wait, whatever policy it had.
    */
-  private strandedForHold(acc: AccountState, p: Pick<Prepared, 'grants'>): boolean {
-    return this.holds(p.grants?.[0]?.grant.policyId) && !this.holds(acc.policyId) && acc.ops.some((o) => isStranded(o, Date.now()))
+  private strandedForHold(acc: AccountState, kind: OwnerKind, p: Pick<Prepared, 'grants'>): boolean {
+    const to = p.grants?.[0]?.grant.policyId
+    return this.holds(to) && !(kind === 'renew' && to === acc.policyId) && acc.ops.some((o) => isStranded(o, Date.now()))
   }
 
   /**

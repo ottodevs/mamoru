@@ -36,8 +36,8 @@ export const FLEET_ANCHOR_METHOD = 'mamoru_fleetAnchor'
 
 /**
  * otto/mamoru#624: one read asked of two trusted providers of different operators, each on its own, for what is written for
- * good (stranded.ts): `params: [{ method, params }]`, the answers of both as they came. With only one operator to ask, or one
- * of the two failing, an error. A fork (loopback upstream) is one node: its own answer.
+ * good (stranded.ts): `params: [{ method, params }]`, the answers of both as they came. With fewer than two operators that
+ * answer, an error. A fork (loopback upstream) is one node: its own answer.
  */
 export const TWO_PROVIDERS_METHOD = 'mamoru_twoProviders'
 const TWO_PROVIDERS_READS = new Set(['eth_getBlockByNumber', 'eth_getTransactionReceipt', 'eth_call'])
@@ -1482,12 +1482,18 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
     if (!local && second === undefined) throw Object.assign(new Error(`no second trusted provider of another operator ${what}`), { rpc: { code: -32603, message: `no independent trusted provider ${what}` } })
     return local ? [first] : [first, second!]
   }
-  /** otto/mamoru#624: TWO_PROVIDERS_METHOD. */
+  /**
+   * otto/mamoru#624: TWO_PROVIDERS_METHOD. One that does not answer gives its place to the next trusted provider of a third
+   * operator; what one does answer, null too, is never replaced by the answer of another.
+   */
   async function twoProviders(msg: Req): Promise<unknown> {
     try {
       const { method, params } = (msg.params?.[0] ?? {}) as { method?: unknown; params?: unknown }
       if (typeof method !== 'string' || !TWO_PROVIDERS_READS.has(method) || !Array.isArray(params)) return { jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'not a read two providers are asked for' } }
-      return { jsonrpc: '2.0', id: msg.id, result: await Promise.all(independent('to ask').map((u) => ask(u, method, params))) }
+      const places = independent('to ask').length
+      const left = trusted.filter((u, i) => trusted.findIndex((v) => sameOperator(u, v)) === i)
+      const answer = (): Promise<unknown> => ask(left.shift()!, method, params).catch((e) => (left.length ? answer() : Promise.reject(e)))
+      return { jsonrpc: '2.0', id: msg.id, result: await Promise.all(Array.from({ length: places }, answer)) }
     } catch (e) {
       return { jsonrpc: '2.0', id: msg.id, error: (e as any).rpc ?? { code: -32603, message: (e as Error).message.split('\n')[0] } }
     }
