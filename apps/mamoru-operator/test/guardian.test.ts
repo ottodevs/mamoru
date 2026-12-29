@@ -87,7 +87,9 @@ function world(o: Partial<Chain> & { sendFails?: 'before' | 'after'; simulate?: 
   const run = (data: Hex) => {
     const exec = decodeFunctionData({ abi: safeAbi, data })
     const to = getAddress(exec.args![0] as Address)
-    if (to === RECOVERY_MODULE && decodeFunctionData({ abi: socialRecoveryModuleAbi, data: exec.args![2] as Hex }).functionName === 'cancelRecovery') chain.request = null
+    const does = to === RECOVERY_MODULE ? decodeFunctionData({ abi: socialRecoveryModuleAbi, data: exec.args![2] as Hex }) : null
+    if (does?.functionName === 'cancelRecovery') chain.request = null
+    else if (does?.functionName === 'revokeGuardianWithThreshold') Object.assign(chain, { guardians: chain.guardians.filter((g) => g !== does.args![1]), threshold: does.args![2] })
     else {
       chain.enabled = true
       if (!chain.modules.includes(RECOVERY_MODULE)) chain.modules = [RECOVERY_MODULE, ...chain.modules]
@@ -249,33 +251,153 @@ describe('recovery file as guardian, operator relay (#512)', () => {
     return { there, go }
   }
 
-  test('one that read an earlier nonce of the Safe takes nobody\'s place: not a cancel the newer cancel\'s, nor a fresh removal\'s', async () => {
-    const w = world({ ...on, request, owners: [SIGNER, walletKey.address] })
-    const first = paused(w, 'signerOf')
-    const late = refusal(w.relay.prepareCancel(account))
-    await first.there
-    // The Safe did something else, and the recovery still waits.
-    w.chain.nonce = 4n
+  test('two reads that do not agree on the nonce: no cancel is refused, none ends another, and the chain says which one is good', async () => {
+    const waits = { ...on, request, owners: [SIGNER, walletKey.address] }
+    // A node was ahead when a set-up was asked for, half an hour of it, and then somebody opens a recovery.
+    const w = world({ nonce: 5n })
+    await w.relay.prepareSetup(account, await proofFor())
+    Object.assign(w.chain, { ...on, request, nonce: 4n })
     const c = await w.relay.prepareCancel(account)
-    first.go()
-    expect([await late, w.relay.held()]).toEqual(['GUARDIAN_STALE', 1])
-    expect((await send(w, account, c)).state).toBe('done')
-    // The other way round: the recovery was cancelled elsewhere, and a removal prepared since.
-    w.chain.request = request
-    const second = paused(w, 'signerOf')
-    const old = refusal(w.relay.prepareCancel(account))
-    await second.there
-    Object.assign(w.chain, { request: null, nonce: w.chain.nonce + 1n })
-    const r = await w.relay.prepareRemove(account, { guardian: fileKey.address })
-    second.go()
-    expect([await old, w.relay.held()]).toEqual(['GUARDIAN_STALE', 1])
-    w.chain.guardians = []
-    expect((await send(w, account, r)).state).toBe('done')
-    // Of another account it says nothing.
-    Object.assign(w.chain, { ...on, request, nonce: 9n })
-    await w.relay.prepareCancel(account)
+    expect([c.tx.nonce, w.relay.held()]).toEqual(['4', 2])
+    expect([(await send(w, account, c)).state, w.sent.length, w.chain.request]).toEqual(['done', 1, null])
+    // The owner holds a good one, and another tab asks a node that is ahead. Or the good one is the later, and the other was slow to come.
+    for (const [good, wrong] of [[5n, 6n], [6n, 5n]] as const) {
+      const x = world({ ...waits, nonce: good })
+      const mine = await x.relay.prepareCancel(account)
+      x.chain.nonce = wrong
+      const theirs = await x.relay.prepareCancel(account)
+      x.chain.nonce = good
+      expect([mine.prepareId === theirs.prepareId, x.relay.held()]).toEqual([false, 2])
+      expect(await refusal(send(x, account, theirs))).toBe('GUARDIAN_STALE')
+      expect([(await send(x, account, mine)).state, x.sent.length, x.chain.request]).toEqual(['done', 1, null])
+    }
+    // Two at most: the last one asked for, and the highest of the others.
+    const x = world(waits)
+    const ids: Record<string, string> = {}
+    for (const [nonce, left] of [[5n, [5]], [7n, [5, 7]], [6n, [6, 7]], [4n, [4, 7]], [7n, [4, 7]], [8n, [7, 8]]] as const) {
+      x.chain.nonce = nonce
+      const p = await x.relay.prepareCancel(account)
+      expect(ids[p.tx.nonce] === undefined || ids[p.tx.nonce] === p.prepareId).toBe(true)
+      ids[p.tx.nonce] = p.prepareId
+      const known = []
+      for (const [n, id] of Object.entries(ids)) if ((await refusal(x.relay.submit(account, 'cancel', assertion(other, `0x${'00'.repeat(32)}`, id)))) === 'BAD_SIGNATURE') known.push(Number(n))
+      expect([nonce, known, x.relay.held()]).toEqual([nonce, [...left], left.length])
+    }
+  })
+
+  test('a cancel that was slow to come ends no removal prepared since; a set-up or a removal that was, is told so by the Safe as it is then', async () => {
+    const w = world({ ...on, request, owners: [SIGNER, walletKey.address] })
+    const remove = () => w.relay.prepareRemove(account, { guardian: fileKey.address })
+    const slow = paused(w, 'signerOf')
+    const old = w.relay.prepareCancel(account)
+    await slow.there
+    // The recovery was cancelled elsewhere, and a removal prepared since.
+    Object.assign(w.chain, { request: null, nonce: 4n })
+    const r = await remove()
+    slow.go()
+    await old
+    expect(w.relay.held()).toBe(2)
+    expect([(await send(w, account, r)).state, w.sent.length, w.chain.guardians]).toEqual(['done', 1, []])
+
+    // A removal that read the Safe before it moved: the fresh one stays, and is the one that is sent.
+    Object.assign(w.chain, { ...on, nonce: 7n })
+    const late = paused(w, 'signerOf')
+    const stale = refusal(remove())
+    await late.there
     w.chain.nonce = 8n
-    expect(await refusal(w.relay.prepareCancel({ ...account, accountKey: 'acct-2' }))).toBe('OK')
+    const fresh = await remove()
+    late.go()
+    expect([await stale, w.relay.held()]).toEqual(['GUARDIAN_STALE', 2])
+    expect([(await send(w, account, fresh)).state, w.sent.length, w.chain.guardians]).toEqual(['done', 2, []])
+  })
+
+  test('what is held at a nonce the Safe does not have stops no set-up and no removal: the Safe is read again, and only what it says does', async () => {
+    const o: Parameters<typeof world>[0] = { nonce: 5n, owners: [SIGNER, walletKey.address] }
+    const w = world(o)
+    const ahead = await w.relay.prepareSetup(account, await proofFor())
+    // Not read again: nothing is prepared and what was held is held.
+    w.chain.nonce = 4n
+    const checked = paused(w, 'checkTeams')
+    const down = refusal(w.relay.prepareSetup(account, await proofFor()))
+    await checked.there
+    o.unread = true
+    checked.go()
+    expect([await down, w.relay.held()]).toEqual(['GUARDIAN_READ_UNAVAILABLE', 1])
+    o.unread = false
+    const p = await w.relay.prepareSetup(account, await proofFor())
+    expect([p.tx.nonce, w.relay.held(), await refusal(send(w, account, ahead))]).toEqual(['4', 1, 'PREPARE_NOT_FOUND'])
+    expect((await send(w, account, p)).state).toBe('done')
+    // Every cancel held at a nonce that is not the Safe's stays beside it, below or above.
+    for (const held of [[6n], [9n], [6n, 7n], [6n, 9n]]) {
+      const cancels = []
+      for (const nonce of held) {
+        Object.assign(w.chain, { ...on, request, nonce })
+        cancels.push(await w.relay.prepareCancel(account))
+      }
+      Object.assign(w.chain, { request: null, nonce: 8n })
+      const r = await w.relay.prepareRemove(account, { guardian: fileKey.address })
+      expect([r.tx.nonce, w.relay.held()]).toEqual(['8', held.length + 1])
+      for (const c of cancels) expect(await refusal(w.relay.submit(account, 'cancel', assertion(other, c.safeTxHash, c.prepareId)))).toBe('BAD_SIGNATURE')
+      w.relay.forget(account.accountKey)
+      expect(w.relay.held()).toBe(0)
+    }
+    // One that comes while the Safe is read again is asked about too.
+    Object.assign(w.chain, { ...on, request, nonce: 10n })
+    await w.relay.prepareCancel(account)
+    Object.assign(w.chain, { request: null, nonce: 9n })
+    const relay = w.relay as unknown as { read: (safe: Address) => Promise<unknown> }
+    const read = relay.read.bind(w.relay)
+    let reads = 0
+    relay.read = async (safe) => {
+      const r = await read(safe)
+      if (++reads !== 2) return r
+      Object.assign(w.chain, { request, nonce: 11n })
+      await w.relay.prepareCancel(account)
+      return r
+    }
+    expect(await refusal(w.relay.prepareRemove(account, { guardian: fileKey.address }))).toBe('RECOVERY_PENDING')
+  })
+
+  test('a Safe that is not read when it is sent spends nothing: the same approval goes a minute later; one whose time ends meanwhile does not', async () => {
+    const o: Parameters<typeof world>[0] = { ...on, owners: [SIGNER, walletKey.address] }
+    const cases = [['setup', { ...o, enabled: false, modules: [SAFE7579], guardians: [], threshold: 0n }], ['cancel', { ...o, request }], ['remove', o]] as const
+    for (const [action, at] of cases) {
+      const prepare = async (w: ReturnType<typeof world>) => (action === 'setup' ? w.relay.prepareSetup(account, await proofFor()) : action === 'cancel' ? w.relay.prepareCancel(account) : w.relay.prepareRemove(account, { guardian: fileKey.address }))
+      const node = { ...at } as NonNullable<Parameters<typeof world>[0]>
+      const w = world(node)
+      const p = await prepare(w)
+      node.unread = true
+      expect([action, await refusal(send(w, account, p)), w.relay.held(), w.sent.length]).toEqual([action, 'GUARDIAN_READ_UNAVAILABLE', 1, 0])
+      node.unread = false
+      expect([action, (await send(w, account, p)).state, w.sent.length]).toEqual([action, 'done', 1])
+      // Its time ends between the first look and the last, with nobody else there to clear it and with somebody.
+      for (const clears of [false, true]) {
+        const x = world({ ...at } as Parameters<typeof world>[0])
+        const q = await prepare(x)
+        const signer = paused(x, 'signerOf')
+        const sent = refusal(send(x, account, q))
+        await signer.there
+        x.tick((action === 'setup' ? GUARDIAN_SETUP_TTL_MS : GUARDIAN_PREPARE_TTL_MS) + 1)
+        if (clears) {
+          Object.assign(x.chain, { ...on, request })
+          await x.relay.prepareCancel({ ...account, accountKey: 'acct-2' })
+        }
+        signer.go()
+        expect([action, clears, await sent, x.sent.length]).toEqual([action, clears, clears ? 'PREPARE_NOT_FOUND' : 'PREPARE_EXPIRED', 0])
+      }
+      // A cancel that was asked for again meanwhile has its new time.
+      if (action !== 'cancel') continue
+      const y = world({ ...at } as Parameters<typeof world>[0])
+      const q = await prepare(y)
+      const signer = paused(y, 'signerOf')
+      y.tick(GUARDIAN_PREPARE_TTL_MS)
+      const sent = refusal(send(y, account, q))
+      await signer.there
+      await prepare(y)
+      y.tick(1)
+      signer.go()
+      expect([await sent, y.sent.length]).toEqual(['OK', 1])
+    }
   })
 
   test('whoever knows the id of a cancel and cannot sign it spends nothing; two good sends at once are one', async () => {
@@ -308,13 +430,13 @@ describe('recovery file as guardian, operator relay (#512)', () => {
     expect([again.prepareId, again.safeTxHash, again.expiresAt, w.relay.held()]).toEqual([c.prepareId, c.safeTxHash, new Date(T0 + 2 * GUARDIAN_PREPARE_TTL_MS - 1).toISOString(), 1])
     w.tick(GUARDIAN_PREPARE_TTL_MS - 1)
     expect((await send(w, account, c)).state).toBe('done')
-    // Not one the chain could not run any more: the Safe did something else since.
+    // One the chain could not run any more, since the Safe did something else, is another one, and the chain refuses it.
     Object.assign(w.chain, { request })
     const old = await w.relay.prepareCancel(account)
     w.chain.nonce += 1n
     const now = await w.relay.prepareCancel(account)
-    expect([now.prepareId === old.prepareId, w.relay.held()]).toEqual([false, 1])
-    expect([await refusal(send(w, account, old)), (await send(w, account, now)).state]).toEqual(['PREPARE_NOT_FOUND', 'done'])
+    expect([now.prepareId === old.prepareId, w.relay.held()]).toEqual([false, 2])
+    expect([await refusal(send(w, account, old)), (await send(w, account, now)).state]).toEqual(['GUARDIAN_STALE', 'done'])
   })
 
   test('a removal does not take the place of a cancel either, and gives its own up to one; the time of a cancel over, it can', async () => {
@@ -342,11 +464,13 @@ describe('recovery file as guardian, operator relay (#512)', () => {
     // Its own is not counted when an account prepares again with every place taken: that is the loop above.
     expect(w.relay.held()).toBe(GUARDIAN_MAX_PREPARED)
     expect(await refusal(w.relay.prepareSetup(who(-1), await proofFor()))).toBe('GUARDIAN_BUSY')
+    await expect(w.relay.prepareSetup(who(-1), await proofFor())).rejects.toThrow('30 minutes at most')
     // Every place for a removal too, and then both are full at once.
     Object.assign(w.chain, on)
     for (let i = 0; i < 2; i++) for (let n = 0; n < GUARDIAN_MAX_PREPARED; n++) await remove(1000 + n)
     expect(w.relay.held()).toBe(2 * GUARDIAN_MAX_PREPARED)
     expect(await refusal(remove(-1))).toBe('GUARDIAN_BUSY')
+    await expect(remove(-1)).rejects.toThrow(' 5 minutes at most')
     // One of the set-ups gives its place up to a removal only while there is one of those free.
     expect([await refusal(remove(0)), w.relay.held()]).toEqual(['GUARDIAN_BUSY', 2 * GUARDIAN_MAX_PREPARED])
     // Cancels have no limit: more than the places of the others, with both full.
