@@ -53,7 +53,7 @@ function assertion(key: SoftwarePasskey, safeTxHash: Hex, prepareId: string): Ow
 type Chain = { code: boolean; owners: Address[]; nonce: bigint; modules: Address[]; enabled: boolean; guardians: Address[]; threshold: bigint; request: { newOwners: Address[]; executeAfter: bigint } | null }
 
 /** A Safe and the module on a fake node. `send` runs a setup or a cancel the way the chain would (nonce + 1). */
-function world(o: Partial<Chain> & { sendFails?: 'before' | 'after' | 'undone'; simulate?: boolean; unread?: boolean } = {}) {
+function world(o: Partial<Chain> & { sendFails?: 'before' | 'lost' | 'after' | 'undone'; simulate?: boolean; unread?: boolean } = {}) {
   const chain: Chain = { code: true, owners: [SIGNER], nonce: 3n, modules: [SAFE7579], enabled: false, guardians: [], threshold: 0n, request: null, ...o }
   let now = T0
   const sent: Hex[] = []
@@ -110,11 +110,13 @@ function world(o: Partial<Chain> & { sendFails?: 'before' | 'after' | 'undone'; 
     relayer: () => RELAYER,
     now: () => now,
     send: async (tx, onSigned) => {
-      sent.push(tx.data)
       if (o.sendFails === 'before') throw new Error('provider refused')
+      // As the relayer does: signed, told, and right after that broadcast.
+      onSigned?.(`0x${'ab'.repeat(32)}`)
+      sent.push(tx.data)
+      if (o.sendFails === 'lost') throw new Error('no receipt')
       if (o.sendFails === 'undone') return { hash: `0x${'ab'.repeat(32)}`, receipt: { status: 'reverted', logs: [] } as unknown as TransactionReceipt }
       const log = run(tx.data)
-      onSigned?.(`0x${'ab'.repeat(32)}`)
       if (o.sendFails === 'after') throw new Error('receipt timed out')
       return { hash: `0x${'ab'.repeat(32)}`, receipt: { status: 'success', logs: [log] } as unknown as TransactionReceipt }
     },
@@ -783,7 +785,7 @@ function operator(o: Parameters<typeof world>[0] = {}) {
   const w = world(o)
   const deps = (w.relay as unknown as { deps: { client: PublicClient; send: Relayer['send'] } }).deps
   // The operator's relayer runs on the same fake chain.
-  const relayer = { address: RELAYER, send: (tx: { to: Address; data: Hex }) => deps.send(tx) } as unknown as Relayer
+  const relayer = { address: RELAYER, send: (tx: { to: Address; data: Hex }, _value: unknown, _gas: unknown, onSigned: () => void) => deps.send(tx, onSigned) } as unknown as Relayer
   const client = deps.client
   const state = { accounts: {} as Record<string, AccountState> }
   const store = { state, save: () => {} } as unknown as StateStore
@@ -853,10 +855,15 @@ describe('guardian gate and what it blocks after (#512)', () => {
   })
 
   test('a send that fails without landing leaves a pending record (fail closed); a status read clears it once the nonce moved on', async () => {
-    const { op, acc, w } = operator({ sendFails: 'before' })
+    // Before it was signed nothing can land, and there is nothing to record.
+    const unsent = operator({ sendFails: 'before' })
+    const u = await unsent.op.prepareGuardian(ctx, await gateBody())
+    expect(await unsent.op.submitGuardian(ctx, assertion(passkey, u.safeTxHash, u.prepareId)).then(() => 'OK', (e: HttpError) => e.code)).toBe('GUARDIAN_SEND_FAILED')
+    expect([unsent.acc.guardian, unsent.op.guardianBlocksRemote(ctx.accountKey)]).toEqual([undefined, null])
+    const { op, acc, w } = operator({ sendFails: 'lost' })
     const p = await op.prepareGuardian(ctx, await gateBody())
     const code = await op.submitGuardian(ctx, assertion(passkey, p.safeTxHash, p.prepareId)).then(() => 'OK', (e: HttpError) => e.code)
-    expect(code).toBe('GUARDIAN_SEND_FAILED')
+    expect(code).toBe('GUARDIAN_UNKNOWN')
     expect(acc.guardian).toMatchObject({ address: fileKey.address, pending: { nonce: '3' } })
     expect(op.guardianBlocksRemote(ctx.accountKey)).not.toBeNull()
     // Still nonce 3, no guardian: it could still land, the record stays.
@@ -883,10 +890,21 @@ describe('guardian gate and what it blocks after (#512)', () => {
     expect(code).toBe('GUARDIAN_NOT_OFFERED_REMOTE')
     expect(w.sent).toHaveLength(0)
     expect(acc.guardian).toBeUndefined()
+    // Also while the relayer waits for its turn, its gas and its fees: the last thing before the broadcast is the gate.
+    const late = operator()
+    const q = await late.op.prepareGuardian(ctx, await gateBody())
+    const deps = (late.w.relay as unknown as { deps: { send: (...a: unknown[]) => Promise<unknown> } }).deps
+    const send = deps.send
+    deps.send = async (...a) => {
+      late.op.siblingStarted = () => true
+      return send(...a)
+    }
+    expect(await late.op.submitGuardian(ctx, assertion(passkey, q.safeTxHash, q.prepareId)).then(() => 'OK', (e: HttpError) => e.code)).toBe('GUARDIAN_NOT_OFFERED_REMOTE')
+    expect([late.w.sent, late.acc.guardian]).toEqual([[], undefined])
   })
 
   test('a pending record does not strand the account: the setup can be tried again at the same nonce', async () => {
-    const { op, acc, w } = operator({ sendFails: 'before' })
+    const { op, acc, w } = operator({ sendFails: 'lost' })
     const p = await op.prepareGuardian(ctx, await gateBody())
     await op.submitGuardian(ctx, assertion(passkey, p.safeTxHash, p.prepareId)).catch(() => null)
     expect(acc.guardian?.pending).toBeDefined()
@@ -896,7 +914,7 @@ describe('guardian gate and what it blocks after (#512)', () => {
   })
 
   test('a pending record that landed late is confirmed by the status read', async () => {
-    const { op, acc, w } = operator({ sendFails: 'before' })
+    const { op, acc, w } = operator({ sendFails: 'lost' })
     const p = await op.prepareGuardian(ctx, await gateBody())
     await op.submitGuardian(ctx, assertion(passkey, p.safeTxHash, p.prepareId)).catch(() => null)
     Object.assign(w.chain, { enabled: true, modules: [RECOVERY_MODULE, SAFE7579], guardians: [fileKey.address], threshold: 1n, nonce: 4n })

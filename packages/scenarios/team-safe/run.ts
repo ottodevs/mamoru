@@ -2,7 +2,7 @@
 import { decodeFunctionResult, formatEther, isAddressEqual, keccak256, size, type Hex, type PublicClient } from 'viem'
 import type { Address } from '@mamoru/domain'
 import { entry, safeAbi, safeProxyFactoryAbi, type Registry } from '@mamoru/registry'
-import { COMPAT_HANDLER_141, COMPAT_HANDLER_141_CODEHASH, readTeamSafe, teamSafeConfig, type TeamSafe, type TeamSafeClient } from '@mamoru/account/team-safe'
+import { codeSaid, COMPAT_HANDLER_141, COMPAT_HANDLER_141_CODEHASH, readTeamSafe, teamSafeConfig, type TeamSafe, type TeamSafeClient } from '@mamoru/account/team-safe'
 import { proofMessage, unproven, type Args } from './args.ts'
 
 /** Something said here, shown whole. The text of any other error can carry the RPC's URL, and a URL can carry a key. */
@@ -18,13 +18,14 @@ type State = 'missing' | 'there' | 'grown'
 async function look({ registry, client }: Network, { safe, grown }: Args): Promise<State> {
   const id = await client.getChainId()
   if (id !== registry.chainId) fail(`chain id ${id}, expected ${registry.chainId}`)
-  const codeHash = async (a: Address) => keccak256((await client.getCode({ address: a })) ?? '0x')
+  const codeOf = async (a: Address) => codeSaid(a, await client.getCode({ address: a }))
+  const codeHash = async (a: Address) => keccak256(await codeOf(a))
   for (const name of ['SafeProxyFactory_141', 'SafeL2_141'] as const) {
     const pin = entry(name, registry)
     if ((await codeHash(pin.address)) !== pin.codeHash) fail(`${name} is not the pinned code`)
   }
   if ((await codeHash(COMPAT_HANDLER_141)) !== COMPAT_HANDLER_141_CODEHASH) fail(`the fallback handler at ${COMPAT_HANDLER_141} is not the pinned code`)
-  for (const o of (grown?.safe ?? safe).owners) if (size((await client.getCode({ address: o })) ?? '0x')) fail(`the signer ${o} has code there, delegated accounts included`)
+  for (const o of (grown?.safe ?? safe).owners) if (size(await codeOf(o))) fail(`the signer ${o} has code there, delegated accounts included`)
   const now = await readTeamSafe(client as unknown as TeamSafeClient, safe, registry)
   if (now.kind === 'ok') return 'there'
   if (now.kind === 'unread') fail(`could not be read: ${now.error}`)
@@ -42,8 +43,9 @@ async function look({ registry, client }: Network, { safe, grown }: Args): Promi
 
 /**
  * Every line to print. Every network is read first: one that could not have it stops the others too. What relies on a signer (the
- * transaction that adds them, the value that makes the Safe a way back of an account) is printed only once they have shown that they
- * can sign: with an address nobody holds, it would be a way back that never works, or a Safe lost for ever.
+ * transaction that creates the Safe with them or adds them, the value that makes it a way back of an account) is printed only once each
+ * signer in it has shown that they can sign: with an address nobody holds, it would be a way back that never works, or a Safe lost for
+ * ever.
  */
 export async function report(args: Args, networks: readonly Network[]): Promise<string[]> {
   const { safe, grown, second } = args
@@ -62,8 +64,12 @@ export async function report(args: Args, networks: readonly Network[]): Promise<
       const cost = gas === null ? 'not estimated' : `${gas}, about ${formatEther(gas * (await client.getGasPrice()))} of the network's coin now`
       out.push(`  ${title}`, ...(t.from ? [`  from   ${t.from}`] : []), `  to     ${t.to}`, '  value  0', `  data   ${t.data}`, `  gas    ${cost}`)
     }
-    if (state === 'missing') await tx('creates it; anybody can send it, and it gives them no power over it', safe.create)
-    if (!grown || state === 'grown' || silent.includes(second!)) continue
+    if (state === 'missing') {
+      const who = owners.filter((o) => silent.includes(o))
+      if (who.length) out.push(`  what creates it is printed once ${who.join(' and ')} signed the message below`)
+      else await tx('creates it; anybody can send it, and it gives them no power over it', safe.create)
+    }
+    if (!grown || state === 'grown' || silent.length) continue
     if (state === 'there') {
       const { data } = await client.call({ account: grown.send.from, to: grown.send.to, data: grown.send.data }).catch((e: Error) => fail(`${name}: adding the second signer would not run there: ${e.message?.split('\n')[0]}`))
       if (!data || decodeFunctionResult({ abi: safeAbi, functionName: 'execTransaction', data }) !== true) fail(`${name}: adding the second signer would not run there`)
@@ -77,7 +83,8 @@ export async function report(args: Args, networks: readonly Network[]): Promise<
     const who = t.owners.filter((o) => silent.includes(o))
     out.push('', `${every(state) ? `${has} on every network, so now` : `Once it ${has.slice(3)} on every network, and not before`}:`, who.length ? `(printed once ${who.join(' and ')} signed the message below)` : `${two ? 'MAMORU_TEAM_SAFE' : 'MAMORU_TEAM_SAFE_BETA'}=${teamSafeConfig(t)}`)
   }
-  if (!every('grown')) configured(safe, 'there', 'It is there')
+  // One that has grown does not go back, so with it on any network the value of before is for none.
+  if (!states.includes('grown')) configured(safe, 'there', 'It is there')
   if (grown) configured(grown.safe, 'grown', 'It has its second signer')
   if (new Set(states).size > 1) out.push('', 'The networks are not the same now. Until they are, and the value says what they have, it is offered to nobody new.')
   for (const who of silent) out.push('', `${who} has not shown that they can sign, so nothing that relies on it is printed. They sign this message with their own wallet, for --proof:`, proofMessage(safe, who))

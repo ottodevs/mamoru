@@ -93,8 +93,8 @@ import { approvalSignature, verifyApproval, type ApprovingSigner } from '@mamoru
 import { parsePasskeyKey, type RecoveryStateMessage } from '@mamoru/account/guardian/recovery'
 import { accountSetup, counterfactualAddress } from '@mamoru/account/recovery'
 import { webAuthnSigner } from '@mamoru/account/safe'
-import { GuardianRelay, type GuardianAccount, type GuardianDone, type GuardianPrepareBody, type GuardianToSign } from './guardian.ts'
-import { isOneKeyTeam, teamSafeAt, teamSafeFor } from '@mamoru/account/team-safe'
+import { GuardianRelay, NOT_OFFERED, type GuardianAccount, type GuardianDone, type GuardianPrepareBody, type GuardianToSign } from './guardian.ts'
+import { teamSafeAt, teamSafeFor, type TeamSafe } from '@mamoru/account/team-safe'
 import type { TeamSafeReads } from './team-safe.ts'
 import { readGuardian, readRecoveryWait, RECOVERY_MODULE, waitText, type GuardianClient, type GuardianRead, type GuardianStatusJson, type RecoveryRequest } from '@mamoru/account/guardian'
 import { moduleProblem, stepWatch, watchedModule, watchMany, watchOne, type RecoveriesView, type SafeModules, type WatchEvent, type WatchRead } from './recovery-watch.ts'
@@ -2482,7 +2482,7 @@ export class Operator {
       relayer: () => this.relayer.address,
       send: (tx, onSigned) => this.sendSigners(tx, onSigned),
       sleep: this.pause,
-      oneKey: (g) => isOneKeyTeam(this.cfg.teamSafe?.safes, g),
+      uncounted: (g) => this.cfg.teamSafe?.counts(g) === false,
       inFlight: {
         get: (k) => this.store.state.accounts[k]?.backupInFlight,
         set: (k, rec) => {
@@ -2524,7 +2524,7 @@ export class Operator {
       relayer: port.relayer,
       send: port.send,
       sleep: this.pause,
-      oneKey: (g) => isOneKeyTeam(this.cfg.teamSafe?.safes, g),
+      uncounted: (g) => this.cfg.teamSafe?.counts(g) === false,
       inFlight: {
         get: (k) => this.store.state.accounts[k]?.siblingBackupInFlight,
         set: (k, rec) => {
@@ -2722,6 +2722,8 @@ export class Operator {
         this.firstPasskeyGate(live, body.remove)
         await this.removalGate(acc)
       }
+      // otto/mamoru#615: what the team's Safe counts for, asked by the relay on whichever Safe this is, is from a read of the last minute.
+      if (body?.remove !== undefined) await this.cfg.teamSafe?.fresh()
       return await this.relayFor(target).prepare({ accountKey: ctx.accountKey, safe: live.safe, role: target, webauthn: live.webauthn, approver: live.approver }, body).catch((e) => this.backupRefusal(e))
     } finally {
       release()
@@ -2748,6 +2750,7 @@ export class Operator {
         this.firstPasskeyGate(live, body.namedRemove)
         await this.removalGate(acc)
       }
+      if (body?.namedRemove !== undefined) await this.cfg.teamSafe?.fresh()
       // otto/mamoru#508: the home's owners on Base once more, right before the send: a signer removed there since is not sent.
       // Accepted (narrowed, not closed): a removal on Base between this read and the broadcast, by the owner while their
       // own approval is being sent elsewhere (docs/backup-owner-in-flight.md).
@@ -2819,8 +2822,13 @@ export class Operator {
    */
   private guardianAccount(acc: AccountState, live: { safe: Address; webauthn: { x: bigint; y: bigint }; approver?: { x: bigint; y: bigint } }): GuardianAccount {
     const file = acc.ctx.guardian ?? (acc.guardian?.proof?.kind === 'file' ? acc.guardian.address : undefined)
-    const team = teamSafeFor(this.cfg.teamSafe?.safes, { beta: this.isBeta(acc), named: this.cfg.opsSettingsFresh?.() === true && this.inScope(acc, 'team_safe_trial') })
+    const team = this.teamFor(acc)
     return { accountKey: acc.accountKey, safe: live.safe, webauthn: live.webauthn, approver: live.approver, ...(file ? { file: file as Address } : {}), ...(team ? { team } : {}) }
+  }
+
+  /** otto/mamoru#615: the team's Safe this account can take by the settings of this moment, their age included. */
+  private teamFor(acc: AccountState): TeamSafe | null {
+    return teamSafeFor(this.cfg.teamSafe?.safes, { beta: this.isBeta(acc), named: this.cfg.opsSettingsFresh?.() === true && this.inScope(acc, 'team_safe_trial') })
   }
 
   /** An account of beta, by the last pull of the settings. One this operator cannot place (no pull yet) is not. */
@@ -2927,10 +2935,13 @@ export class Operator {
         if (this.cfg.opsFlags && !this.scoped(acc, 'guardian_recovery')) throw new HttpError(409, 'GUARDIAN_NOT_OFFERED', 'recovery cannot be set up for this account now')
         const again = this.guardianGate(acc, teamAlone)
         if (again) throw new HttpError(409, again.code, again.message)
+        // The account may have been taken off the list of the trial, or the settings gone old, while the checks of the send ran.
+        if (asked?.team && this.teamFor(acc)?.address !== asked.team) throw new HttpError(409, 'TEAM_NOT_OFFERED', NOT_OFFERED)
       }
       const onSend = ({ guardian, nonce }: { guardian: Address | null; nonce: bigint }) => {
-        // Asked again with no await before the record: a remote or sibling that started while the passkey's signature and
-        // the simulation were checked stops the setup here, before anything is broadcast.
+        // Asked again once the transaction is signed, with no await before the record nor between it and the broadcast: a remote
+        // or sibling that started while the passkey's signature, the simulation or the relayer's turn were waited for stops the
+        // setup here. After this it is out, and nothing takes it back.
         gateNow()
         // The team's Safe never takes the place of a recovery file on record: the one set at creation, or later.
         if (teamAlone && (acc.ctx.guardian || acc.guardian)) return
@@ -2953,12 +2964,12 @@ export class Operator {
   /**
    * otto/mamoru#594: why the recovery file cannot be removed through Mamoru now, or null. Only from the home on Base, and
    * only on an account whose one Safe is that home: a Safe on another network may hold the same file (created with it, or
-   * a V4 remote that took it) and would keep it, so it is refused, fail closed, until those are relayed too. Not the team's
-   * Safe that one key controls (otto/mamoru#615): it is only ever added to the home, and it can always go.
+   * a V4 remote that took it) and would keep it, so it is refused, fail closed, until those are relayed too. Not a Safe of the
+   * team (otto/mamoru#615): it is only ever added to the home, since what goes to the others is the file set at creation.
    */
   private guardianRemoveGate(acc: AccountState, guardian: unknown): { code: string; message: string } | null {
     if (acc.oneAuth?.ownerMove) return { code: 'GUARDIAN_BUSY', message: 'your account is still being updated after its last owner change: try again later' }
-    if (this.otherChainSafe(acc) && !(typeof guardian === 'string' && isOneKeyTeam(this.cfg.teamSafe?.safes, guardian))) return { code: 'GUARDIAN_NOT_OFFERED_REMOTE', message: 'the recovery file cannot be removed yet from an account with a Safe on another network' }
+    if (this.otherChainSafe(acc) && !(typeof guardian === 'string' && this.isTeam(guardian))) return { code: 'GUARDIAN_NOT_OFFERED_REMOTE', message: 'the recovery file cannot be removed yet from an account with a Safe on another network' }
     return null
   }
 

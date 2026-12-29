@@ -42,9 +42,9 @@ import {
   type GuardianStep,
   type RecoveryRequest,
 } from '@mamoru/account/guardian'
-import { isOneKeyTeam, readTeamSafe, teamKeys, teamOf, teamSafeAt, type TeamSafe, type TeamSafeClient } from '@mamoru/account/team-safe'
+import { readTeamSafe, teamKeys, teamOf, teamPeople, teamSafeAt, type TeamSafe, type TeamSafeClient } from '@mamoru/account/team-safe'
 import { guardiansThatCount } from '@mamoru/account/security'
-import { TEAM_SAFE_FRESH_MS, type TeamSafeReads } from './team-safe.ts'
+import type { TeamSafeReads } from './team-safe.ts'
 import { BackupOwnerRefusal, executed } from './backup-owner.ts'
 
 /** keccak256("fallback_manager.handler.address"): where a Safe keeps its fallback handler. */
@@ -89,7 +89,7 @@ const RECOVERY_WAITS = 'a recovery is waiting on this account: cancel it first'
 const NOT_KNOWN = 'that approval is not held any more: approve again'
 const NOT_WAITING = 'that recovery is not waiting any more: look at your account again'
 const STALE = 'your Safe is not as it was when this was prepared: approve again'
-const NOT_OFFERED = "the team's Safe is not offered as a guardian"
+export const NOT_OFFERED = "the team's Safe is not offered as a guardian"
 
 /**
  * What stops a send once its approval is spent and before the Safe's transaction leaves: the same reason, without what it says to do, and
@@ -228,11 +228,28 @@ export class GuardianRelay {
 
   /** The guardians of a read that are a way back into the account (`guardiansThatCount`). */
   private counted<T extends { guardians: readonly Address[]; guardianThreshold: bigint }>(r: T): T {
-    return guardiansThatCount(r, (g) => isOneKeyTeam(this.deps.team?.safes, g))
+    return guardiansThatCount(r, (g) => !this.counts(g as Address))
+  }
+
+  /** otto/mamoru#615: a Safe of the team counts by what it is now, any other guardian always. */
+  private counts(guardian: Address): boolean {
+    return this.deps.team?.counts(guardian) ?? true
+  }
+
+  /** What the team's Safe is can change between two of its reads: an account it matters to is answered by one of the last minute, or by the last there is. */
+  private async teamAsOfNow(guardians: readonly Address[], offered?: TeamSafe): Promise<void> {
+    if (this.deps.team && (offered || guardians.some((g) => teamSafeAt(this.deps.team!.safes, g)))) await this.deps.team.fresh()
+  }
+
+  /** The account rule for a removal: a guardian that does not count can always go, and one that does needs another way in to stay. */
+  private stillRecovers(r: SafeNow, guardian: Address): void {
+    const guardians = r.guardians.filter((g) => !isAddressEqual(g, guardian))
+    if (this.counts(guardian) && !guardianMethods(this.counted({ ...r, guardians, guardianThreshold: guardians.length ? 1n : 0n })).ok) refuse(409, 'GUARDIAN_LAST_METHOD', 'removing the recovery file would leave one way to sign and no way to recover: add another signer first')
   }
 
   /** A read as a status, its methods by the guardians that count. */
-  private async jsonOf(safe: Address, r: GuardianRead): Promise<GuardianStatusJson> {
+  private async jsonOf(safe: Address, r: GuardianRead, offered?: TeamSafe): Promise<GuardianStatusJson> {
+    if (r.kind === 'safe') await this.teamAsOfNow(r.guardians, offered)
     const json = guardianStatusJson(this.deps.chainId, safe, r, await this.waitOf(r), this.deps.registry)
     return json.state === 'deployed' && r.kind === 'safe' ? { ...json, methods: guardianMethods(this.counted(r)) } : json
   }
@@ -247,10 +264,8 @@ export class GuardianRelay {
   /** The guardian state of the account's Safe on this chain, read now. */
   async status(account: GuardianAccount): Promise<GuardianStatusJson> {
     const read = await this.read(account.safe)
-    const json = await this.jsonOf(account.safe, read)
+    const json = await this.jsonOf(account.safe, read, account.team)
     if (json.state !== 'deployed' || read.kind !== 'safe') return json
-    // It can change what it is between two of its reads: an account it matters to is told by one of the last minute.
-    if (this.deps.team && (account.team || read.guardians.some((g) => teamSafeAt(this.deps.team!.safes, g)))) await this.deps.team.read(TEAM_SAFE_FRESH_MS)
     const { independent, plain } = await this.guardianKinds(account.safe, read.guardians, read.owners)
     return { ...json, guardiansIndependent: independent, ...this.teamOn(account, read, plain) }
   }
@@ -259,17 +274,17 @@ export class GuardianRelay {
    * Security panel round 2: every guardian checked live now. A plain address (the recovery file's key) is independent;
    * a contract only when it passes the trusted Safe checks against the account's owners as they are now. Any read that
    * fails says no: the gauge never counts a recovery it could not check. The team's Safe has its own reads (team-safe.ts), on
-   * every network and against its own owners: the last of them counts, and an account of one of them is not independent of it. One
-   * that one key controls is no way back whatever it is now: the others decide, and with no other the answer is no.
+   * every network, and an account of one of its people is not independent of it. One that does not count is no way back: the others
+   * decide, and with no other the answer is no.
    */
   private async guardianKinds(safe: Address, guardians: readonly Address[], owners: readonly Address[]): Promise<{ independent: boolean; plain: Address[] }> {
-    let independent = !guardians.length || guardians.some((g) => !isOneKeyTeam(this.deps.team?.safes, g))
+    let independent = !guardians.length || guardians.some((g) => this.counts(g))
     const plain: Address[] = []
     for (const g of guardians) {
-      if (isOneKeyTeam(this.deps.team?.safes, g)) continue
+      if (!this.counts(g)) continue
       const team = teamSafeAt(this.deps.team?.safes, g)
       try {
-        if (team) independent &&= this.deps.team!.good(team) && !team.owners.some((o) => among(o, [safe, ...owners]))
+        if (team) independent &&= !teamPeople(team).some((o) => among(o, [safe, ...owners]))
         else {
           const code = await this.deps.client.getCode({ address: g })
           if (!code || code === '0x') plain.push(g)
@@ -286,14 +301,15 @@ export class GuardianRelay {
    * otto/mamoru#615: the team's Safe in a status. `on`: one of this environment's, offered now or before, is a guardian here, and
    * `address` is that one, the one that needs one key first. `offered`: this account could ask for it now, and its last read was good.
    */
-  private teamOn(account: GuardianAccount, r: SafeNow, plain: readonly Address[]): Pick<Extract<GuardianStatusJson, { state: 'deployed' }>, 'team'> {
+  private teamOn(account: GuardianAccount, r: SafeNow, plain: readonly Address[]): Pick<Extract<GuardianStatusJson, { state: 'deployed' }>, 'team' | 'uncountedGuardians'> {
     if (!this.deps.team) return {}
     const { safes } = this.deps.team
     const on = r.moduleEnabled ? teamOf(safes, r.guardians) : undefined
     const beside = r.guardians.every((g) => among(g, plain) && !!account.file && isAddressEqual(g, account.file)) && r.guardians.length <= 1
-    const offered = !!account.team && !on && beside && !r.requests.length && this.deps.team.good(account.team) && !account.team.owners.some((o) => among(o, [account.safe, ...r.owners]))
+    const offered = !!account.team && !on && beside && !r.requests.length && this.deps.team.good(account.team) && !teamPeople(account.team).some((o) => among(o, [account.safe, ...r.owners]))
     const which = on ?? account.team
-    return { team: { offered, address: which?.address.toLowerCase() ?? null, on: !!on, keys: which ? teamKeys(which) : null } }
+    const uncounted = r.guardians.filter((g) => !this.counts(g)).map((g) => g.toLowerCase())
+    return { team: { offered, address: which?.address.toLowerCase() ?? null, on: !!on, keys: which ? teamKeys(which) : null }, ...(uncounted.length ? { uncountedGuardians: uncounted } : {}) }
   }
 
   async prepareSetup(account: GuardianAccount, body: GuardianPrepareBody): Promise<GuardianToSign> {
@@ -360,9 +376,9 @@ export class GuardianRelay {
       if (!team) continue
       const r = await readTeamSafe(this.deps.client as unknown as TeamSafeClient, team, this.deps.registry)
       if (r.kind === 'unread') refuse(503, 'GUARDIAN_READ_UNAVAILABLE', "the team's Safe could not be read just now: nothing was sent, try again in a minute")
-      const own = team.owners.some((o) => among(o, [safe, ...accountOwners]))
+      const own = teamPeople(team).some((o) => among(o, [safe, ...accountOwners]))
       if (r.kind === 'ok' && !own) continue
-      console.error(`[guardian] the team's Safe ${team.address} on chain ${this.deps.chainId} is refused: ${r.kind === 'other' ? r.why : r.kind === 'none' ? 'nothing there' : 'an owner of the account is one of its owners'}`)
+      console.error(`[guardian] the team's Safe ${team.address} on chain ${this.deps.chainId} is refused: ${r.kind === 'other' ? r.why : r.kind === 'none' ? 'nothing there' : 'an owner of the account is or was one of its owners'}`)
       refuse(409, 'TEAM_NOT_SAFE', "the team's Safe is not as it should be on this network: nothing was sent")
     }
   }
@@ -430,6 +446,7 @@ export class GuardianRelay {
     if (!r) refuse(409, 'GUARDIAN_SAFE_NOT_DEPLOYED', 'this Safe is not created yet: nothing to sign here')
     await this.signerOf(account, r!.owners)
     if (r!.requests.length) refuse(409, 'RECOVERY_PENDING', `${RECOVERY_WAITS}, then try again`)
+    await this.teamAsOfNow(r!.guardians)
     const { tx, prev, remaining } = this.planRemoval(r!, guardian)
     return this.hold(turn, account, 'remove', guardian, tx, safeTxHashOf(account.safe, this.deps.chainId, tx), r!.module, { guardian, prev, remaining: remaining.toString() }, { prev, remaining })
   }
@@ -437,10 +454,8 @@ export class GuardianRelay {
   /** The removal of `guardian` from the Safe as it was read, by the account rule: with one way to sign, a way to recover stays. */
   private planRemoval(r: SafeNow, guardian: Address): { tx: SafeTx; prev: Address; remaining: bigint } {
     const prev = prevGuardianOf(r.guardians, guardian) ?? refuse(409, 'GUARDIAN_ABSENT', 'this recovery file is not on your account')
-    const rest = r.guardians.filter((g) => !isAddressEqual(g, guardian))
-    const remaining = BigInt(rest.length)
-    // otto/mamoru#615: the team's Safe that one key controls can always go, so it never counts as the one that stays.
-    if (!isOneKeyTeam(this.deps.team?.safes, guardian) && !guardianMethods(this.counted({ ...r, guardians: rest, guardianThreshold: remaining > 0n ? 1n : 0n })).ok) refuse(409, 'GUARDIAN_LAST_METHOD', 'removing the recovery file would leave one way to sign and no way to recover: add another signer first')
+    const remaining = BigInt(r.guardians.length - 1)
+    this.stillRecovers(r, guardian)
     const tx = revokeGuardianTx(prev, guardian, remaining, r.nonce, r.module)
     if (!isRevokeGuardianOnly(tx, prev, guardian, remaining, r.module)) throw new Error('guardian: the planned transaction is not the removal alone')
     return { tx, prev, remaining }
@@ -496,9 +511,10 @@ export class GuardianRelay {
    * signature can be sent again while its time lasts. Once it is spent nobody can use it again, whatever becomes of the send: with a
    * passkey whose proxy has to be created first, a wrong or a missing read after that costs the approval.
    *
-   * `gate` is asked right before it is spent, with nothing to wait for in between. `onSend` runs right before the transaction is
-   * broadcast, with the guardian and the Safe nonce it spends: from that moment the setup may land whatever the send answers, so the
-   * caller asks its gate again and records it (fail closed) before it can.
+   * `gate` is asked right before it is spent, with nothing to wait for in between. `onSend` runs once the transaction is
+   * signed and right before it is broadcast, with nothing to wait for in between, and with the guardian and the Safe nonce it spends:
+   * from that moment the setup may land whatever the send answers, so the caller asks its gate again and records it (fail closed) before it can. When it throws
+   * nothing leaves, and that is the answer.
    */
   async submit(account: GuardianAccount, action: GuardianAction, body: OwnerSignature, onSend?: (p: { guardian: Address | null; nonce: bigint }) => void, gate?: () => void): Promise<GuardianDone> {
     const good = (): Prepared => {
@@ -558,15 +574,20 @@ export class GuardianRelay {
     }
     let sent: { hash: Hex; receipt: TransactionReceipt } | null = null
     let hash: Hex | undefined
+    let refused: { why: unknown } | null = null
     try {
-      onSend?.({ guardian: held.guardian, nonce: held.tx.nonce })
-    } catch (e) {
-      spent(e)
-    }
-    try {
-      sent = await this.deps.send({ to: account.safe, data: exec }, (h) => (hash = h))
+      sent = await this.deps.send({ to: account.safe, data: exec }, (h) => {
+        try {
+          onSend?.({ guardian: held.guardian, nonce: held.tx.nonce })
+        } catch (why) {
+          refused = { why }
+          throw why
+        }
+        hash = h
+      })
       hash = sent.hash
     } catch (e) {
+      if (refused) spent((refused as { why: unknown }).why)
       // A send that errored may still have landed: the chain decides.
       console.error(`[guardian] ${account.accountKey.slice(0, 8)} ${action} send:`, e instanceof Error ? e.message.split('\n')[0] : String(e))
     }
@@ -608,7 +629,11 @@ export class GuardianRelay {
     if (held.action !== 'cancel' && now.requests.length) refuse(409, 'RECOVERY_PENDING', `${RECOVERY_WAITS}, then approve again`)
     if (held.action === 'cancel' && !now.request) refuse(409, 'NO_RECOVERY_PENDING', NOT_WAITING)
     if (now.nonce !== held.tx.nonce || (held.action === 'remove' && !isAddressEqual(now.module, held.module))) refuse(409, 'GUARDIAN_STALE', STALE)
-    if (held.action === 'remove' && safeTxHashOf(account.safe, this.deps.chainId, this.planRemoval(now, held.guardian!).tx) !== held.safeTxHash) refuse(409, 'GUARDIAN_STALE', STALE)
+    if (held.action === 'remove') {
+      // What stays may have stopped being a way back with no transaction of this Safe: the team's is another one.
+      await this.teamAsOfNow(now.guardians)
+      if (safeTxHashOf(account.safe, this.deps.chainId, this.planRemoval(now, held.guardian!).tx) !== held.safeTxHash) refuse(409, 'GUARDIAN_STALE', STALE)
+    }
     if (held.action !== 'setup') return
     // Still the one this account is offered.
     if (held.asked!.team && !(account.team && isAddressEqual(held.asked!.team, account.team.address))) refuse(409, 'TEAM_NOT_OFFERED', NOT_OFFERED)

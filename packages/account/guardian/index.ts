@@ -745,8 +745,8 @@ export type GuardianStatusJson =
       methods: GuardianMethods
       /**
        * Security panel round 2, the operator's live check now: every guardian is the recovery file's plain key or a trusted
-       * Safe that still passes its checks (owners outside the account, no contract owner, no module). One of the team that one key
-       * controls (`team.keys` 1) is not looked at, and with no other guardian the answer is false. Absent: not checked.
+       * Safe that still passes its checks (owners outside the account, no contract owner, no module). One of the team that does not
+       * count (`uncountedGuardians`) is not looked at, and with no other guardian the answer is false. Absent: not checked.
        */
       guardiansIndependent?: boolean
       /**
@@ -758,10 +758,15 @@ export type GuardianStatusJson =
       /** Spec 018 RC-38, from the operator's record: a recovery ended with owners Mamoru does not know as this account's. */
       heldByOthers?: true
       /**
+       * otto/mamoru#615: the guardians of the team that are no way back to count on, though each can recover the account: one that a single
+       * key can act for, one of before, and one that is not as it should be now or could not be read for a while. Absent: none is known.
+       */
+      uncountedGuardians?: string[]
+      /**
        * otto/mamoru#615: the team's Safe as a guardian. `offered`: this account can ask for it now, by name. `on`: it, or one the team
        * had before, is a guardian of this Safe, whatever is offered. `address`: that one, else the one that is offered. `keys`: how many
-       * people that Safe needs for certain, by how it was created; null with no address. With 1, one person alone can start a
-       * recovery, also after a second one was added. It can always be removed, and it counts in no `methods`.
+       * people it takes for certain to act for it; null with no address. Two only for one created with two owners that has sent nothing.
+       * With 1 nobody can rule out that one person alone starts a recovery, also after a second one was added.
        */
       team?: { offered: boolean; address: string | null; on: boolean; keys?: 1 | 2 | null }
     }

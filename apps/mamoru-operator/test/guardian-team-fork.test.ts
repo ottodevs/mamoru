@@ -8,7 +8,8 @@
 //    until it has the configuration of after, and nobody new gets it meanwhile. The account signs nothing and still has it. One
 //    of the two opens nothing any more; one that was already waiting goes on, and the passkey cancels it.
 //    The one for every account is created with the two: an account that has its file gets it by name, one with neither gets both
-//    in one approval, one guardian is enough, and one of the two people alone opens nothing.
+//    in one approval, one guardian is enough, and one of the two people alone opens nothing. Once the two leave it to one of them it
+//    is no way back that anything counts on, and it can go.
 // 3. The file alone opens a recovery and it finishes after the wait; the passkey cancels one.
 // 4. Both people of the team open one with no file; one of the two cannot; the passkey cancels it, and one that is not cancelled
 //    finishes. Mamoru has no relay for this yet: the call is sent as anybody could send it.
@@ -20,14 +21,14 @@
 //   PATH=$HOME/.foundry/bin:$PATH MAMORU_GUARDIAN_RECOVERY_FORK=1 bun test apps/mamoru-operator/test/guardian-team-fork.test.ts
 // RPC: BASE_FORK_RPC_URL, L1_RPC_URL, MONAD_RPC_URL (public nodes when unset). Nothing is broadcast but to the local anvil.
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { BaseError, concat, createWalletClient, encodeFunctionData, http, parseEther, type Hex } from 'viem'
+import { BaseError, concat, createWalletClient, encodeFunctionData, http, isAddressEqual, parseEther, type Hex } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { Address } from '@mamoru/domain'
 import { address, safeAbi } from '@mamoru/registry'
-import { backupOwnerChallenge } from '@mamoru/account/backup-owner'
+import { backupOwnerChallenge, safeTxHashOf } from '@mamoru/account/backup-owner'
 import { RECOVERY_MODULE, recoveryHash, recoveryTypedData, socialRecoveryModuleAbi } from '@mamoru/account/guardian'
 import { finalizeToPasskeyCall, recoveryPasskeyOwner, recoveryRequestMessage, requestToPasskeyCall } from '@mamoru/account/guardian/recovery'
-import { webAuthnSigner } from '@mamoru/account/safe'
+import { execTransactionData, webAuthnSigner } from '@mamoru/account/safe'
 import { SIGNER_FACTORY } from '@mamoru/account/passkey-owner'
 import { grownTeamSafe, readTeamSafe, teamSafe, teamSafeFor, type TeamSafeClient, type TeamSafes } from '@mamoru/account/team-safe'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
@@ -162,13 +163,13 @@ for (const chain of [FORK_BASE, FORK_ETHEREUM, FORK_MONAD]) {
       'not there yet: nobody can ask for it. Created by its first signer it is the Safe it should be, and an account takes it with one approval; that signer alone opens a recovery, and the passkey cancels it',
       async () => {
         const node = fork.pc as unknown as TeamSafeClient
-        expect(await readTeamSafe(node, ONE, chain.registry)).toEqual({ kind: 'none' })
+        expect(await readTeamSafe(node, ONE, chain.registry)).toMatchObject({ kind: 'none' })
         await start(before)
         expect(alerts).toEqual([expect.stringContaining('nothing is there')])
         expect(await told()).toMatchObject({ offered: false, on: false })
         expect(await code(guardian.prepareSetup(account(), { team: true }))).toBe('TEAM_NOT_SAFE')
         expect((await fork.send(ONE.create)).receipt.status).toBe('success')
-        expect(await readTeamSafe(node, ONE, chain.registry)).toEqual({ kind: 'ok' })
+        expect(await readTeamSafe(node, ONE, chain.registry)).toMatchObject({ kind: 'ok' })
         // The same address with somebody else in it is not theirs, and nor is what it will be later.
         expect(await readTeamSafe(node, { ...ONE, owners: [people[1].address] }, chain.registry)).toMatchObject({ kind: 'other' })
         expect(await readTeamSafe(node, TEAM, chain.registry)).toMatchObject({ kind: 'other' })
@@ -260,6 +261,21 @@ for (const chain of [FORK_BASE, FORK_ETHEREUM, FORK_MONAD]) {
         expect(q).toMatchObject({ guardians: [file.address, PAIR.address], enables: true })
         await guardian.submit(account(bare, false), 'setup', approve(live, q))
         expect(await guardiansOf(bare)).toEqual([now, 1n])
+
+        // Then its two people leave it to the first of them. Nothing of the accounts moved: from the next read on it is no way back.
+        expect(await told(filed)).toMatchObject({ on: true, keys: 2, independent: true })
+        const [owners, data] = [PAIR.owners, (prev: Address) => encodeFunctionData({ abi: safeAbi, functionName: 'removeOwner', args: [prev, people[1].address, 1n] })]
+        const leaves = { to: PAIR.address, value: 0n, data: data(isAddressEqual(owners[1]!, people[1].address) ? owners[0]! : '0x0000000000000000000000000000000000000001'), operation: 0 as const, nonce: 0n }
+        const signed = await Promise.all(owners.map((o) => people.find((p) => isAddressEqual(p.address, o))!.sign({ hash: safeTxHashOf(PAIR.address, fork.chainId, leaves) })))
+        expect((await fork.send({ to: PAIR.address, data: execTransactionData(leaves, concat(signed)) })).receipt.status).toBe('success')
+        expect(await simulated(await by([people[0]]))).toBe('ok')
+        expect(await told(filed)).toMatchObject({ on: true, keys: 2, independent: true })
+        expect(alerts.at(-1)).toContain('it is 1 of 1 with 1 transaction sent, and it should be 2 of 2 with 0 transactions sent')
+        expect(await guardian.status(account(filed, false))).toMatchObject({ uncountedGuardians: [PAIR.address.toLowerCase()], methods: { recovery: 1, ok: true } })
+        expect(await code(guardian.prepareRemove(account(filed, false), { guardian: file.address }))).toBe('GUARDIAN_LAST_METHOD')
+        const gone = await guardian.prepareRemove(account(filed, false), { guardian: PAIR.address })
+        await guardian.submit(account(filed, false), 'remove', approve(live, gone))
+        expect(await guardiansOf(filed)).toEqual([[file.address.toLowerCase()], 1n])
       },
       LONG,
     )

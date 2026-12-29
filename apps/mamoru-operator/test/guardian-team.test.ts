@@ -1,16 +1,17 @@
 import { describe, expect, test } from 'bun:test'
-import { getAddress, zeroAddress } from 'viem'
+import { getAddress, zeroAddress, type Hex } from 'viem'
 import type { AccountContext, Address } from '@mamoru/domain'
 import { POLICIES } from '@mamoru/policy'
 import { address, baseRegistry } from '@mamoru/registry'
 import { RECOVERY_MODULE } from '@mamoru/account/guardian'
-import { grownTeamSafe, teamSafe, type TeamSafe, type TeamSafes } from '@mamoru/account/team-safe'
+import { GUARD_STORAGE_SLOT } from '@mamoru/account/backup-owner'
+import { grownTeamSafe, readTeamSafe, teamSafe, type TeamSafe, type TeamSafes } from '@mamoru/account/team-safe'
 import { account, code, DAY, file, holding, live, LONG, recoverBody, SAFE, setUpBody, TEAM, TEAM_OWNERS, TEAM_SAFE, waiting, world, type Team, type World } from './guardian-world.ts'
 import { Operator, type OperatorConfig } from '../src/operator.ts'
 import type { Relayer } from '../src/relayer.ts'
 import type { AccountState, StateStore } from '../src/state.ts'
 import { operatorSignature, startServer } from '../src/server.ts'
-import { TEAM_SAFE_FRESH_MS, TeamSafeReads } from '../src/team-safe.ts'
+import { TEAM_SAFE_ANSWER_MS, TEAM_SAFE_FRESH_MS, TEAM_SAFE_GOOD_MS, TEAM_SAFE_READ_MS, TEAM_SAFE_WAIT_MS, TeamSafeReads } from '../src/team-safe.ts'
 import { approve } from './recovery-fork-world.ts'
 
 // otto/mamoru#615: the team's Safe as a guardian, asked for by name, beside the recovery file or alone. The same on forks, with a
@@ -203,7 +204,7 @@ describe('the team as a guardian (#615)', () => {
 describe("the reads of the team's Safe, and what the status says of it (#615)", () => {
   const status = async (w: ReturnType<typeof world>, a: Parameters<typeof w.guardian.status>[0] = recorded) => {
     const s = await w.guardian.status(a)
-    return s.state === 'deployed' ? { ...s.team, independent: s.guardiansIndependent } : s.state
+    return s.state === 'deployed' ? { ...s.team, independent: s.guardiansIndependent, ...(s.uncountedGuardians ? { uncounted: s.uncountedGuardians } : {}) } : s.state
   }
   const at = TEAM.toLowerCase()
 
@@ -235,47 +236,192 @@ describe("the reads of the team's Safe, and what the status says of it (#615)", 
     const now = today(has(TEAM, FILE))
     await now.teams!.read()
     expect(await status(now)).toEqual({ offered: false, address: at, on: true, keys: 2, independent: true })
-    // Read for whoever holds it, though they are offered none.
+    // One of before is named and is no way back to count on, however good it is: the file beside it is.
     const old = today({ ...has(TEAM, FILE), teams: before })
-    expect(await status(old, { ...recorded, team: undefined })).toEqual({ offered: false, address: at, on: true, keys: 2, independent: true })
+    expect(await status(old, { ...recorded, team: undefined })).toEqual({ offered: false, address: at, on: true, keys: 2, independent: true, uncounted: [at] })
+    expect(old.teams!.good(TEAM_SAFE)).toBe(true)
     const later = teamSafe(TEAM_OWNERS, 1n)
     expect(await code(today({ ...has(TEAM), teams: { current: later, beta: null, former: [TEAM_SAFE] } }).guardian.prepareSetup({ ...account, team: later }, { team: true }))).toBe('GUARDIAN_PRESENT')
-    // On, and not what it should be: still said, and not counted as a way back.
-    const bad = today({ ...has(TEAM, FILE), team: { modules: [stranger] } })
-    await bad.teams!.read()
-    expect(await status(bad)).toEqual({ offered: false, address: at, on: true, keys: 2, independent: false })
+    // On, and not what it should be: still said, and not counted as a way back. The file beside it is one as ever.
+    for (const [guardians, independent] of [[[TEAM, FILE], true], [[TEAM], false]] as const) {
+      const bad = today({ ...has(...guardians), team: { modules: [stranger] } })
+      await bad.teams!.read()
+      expect(await status(bad)).toEqual({ offered: false, address: at, on: true, keys: 2, independent, uncounted: [at] })
+    }
     // One of its two people signs for this account: no way back that does not depend on them.
     const own = today({ ...has(TEAM, FILE), owners: [SIGNER, TEAM_OWNERS[0]] })
     await own.teams!.read()
     expect(await status(own)).toEqual({ offered: false, address: at, on: true, keys: 2, independent: false })
   })
 
-  test('a change is one alert, and one more when it is as it should be again; a read that fails is one after three in a row', async () => {
+  test('a change is one alert, and one more when it is as it should be again; one that does not answer is one after three quarters of an hour', async () => {
     const w = withFile()
+    const later = (ms: number) => ((w.clock.now += ms), w.teams!.read())
     await w.teams!.read()
     expect(w.alerts).toEqual([])
     w.team!.modules = [stranger]
     await w.teams!.read()
     await w.teams!.read()
     expect(w.alerts).toEqual([expect.stringContaining(`${TEAM} on chain 8453: it has a module on`)])
+    expect(w.alerts[0]).toContain('Until it is as it should be it is offered to nobody, and no account that has it counts it as a way back')
+    // Not read for hours after that: what was said still stands.
     w.team!.unread = true
-    await w.teams!.read()
-    w.team!.unread = false
-    await w.teams!.read()
+    for (let i = 0; i < 8; i++) await later(TEAM_SAFE_READ_MS)
     expect(w.alerts).toHaveLength(1)
+    w.team!.unread = false
     w.team!.modules = []
     await w.teams!.read()
-    expect(w.alerts.slice(1)).toEqual([expect.stringContaining('as it should be again')])
+    expect(w.alerts.slice(1)).toEqual([expect.stringContaining('is as it should be again')])
+    // By the time and not by the count: a status can ask for a read every minute.
     w.team!.unread = true
-    for (let i = 0; i < 5; i++) await w.teams!.read()
-    expect(w.alerts.slice(2)).toEqual([expect.stringContaining('did not answer 3 times in a row')])
+    for (let i = 0; i < 44; i++) await later(60_000)
+    expect(w.alerts).toHaveLength(2)
+    await later(60_000)
+    await later(60_000)
+    expect(w.alerts.slice(2)).toEqual([expect.stringContaining('has not answered for 45 minutes: HTTP 503')])
     w.team!.unread = false
     await w.teams!.read()
-    expect(w.alerts).toHaveLength(4)
-    // One that was wrong from the first read says so at once.
+    expect(w.alerts.slice(3)).toEqual([expect.stringContaining('is as it should be again')])
+    // One that was wrong from the first read says so at once; one that never answered, after the same time.
     const bad = withFile({ team: null })
     await bad.teams!.read()
     expect(bad.alerts).toEqual([expect.stringContaining('nothing is there')])
+    const never = withFile({ team: { unread: true } })
+    await never.teams!.read()
+    never.clock.now += TEAM_SAFE_GOOD_MS
+    await never.teams!.read()
+    expect(never.alerts).toEqual([expect.stringContaining('has not answered for 45 minutes')])
+    // One of before was offered to nobody and counts for nobody already.
+    const old = withFile({ teams: before, team: { modules: [stranger] } })
+    await old.teams!.read()
+    expect(old.alerts).toEqual([expect.stringMatching(/it has a module on\. It is a guardian of the accounts that took it$/)])
+  })
+
+  test('good: as it was when it last answered, for three quarters of an hour; one that answers something else is not from that moment', async () => {
+    const w = withFile()
+    const good = () => [w.teams!.good(TEAM_SAFE), w.teams!.counts(TEAM), w.teams!.counts(FILE)]
+    expect(good()).toEqual([false, false, true])
+    await w.teams!.read()
+    expect(good()).toEqual([true, true, true])
+    w.team!.unread = true
+    w.clock.now += TEAM_SAFE_GOOD_MS - 1
+    await w.teams!.read()
+    expect(good()).toEqual([true, true, true])
+    // Not read is not a read: it gives it no more time.
+    w.clock.now += 1
+    expect(good()).toEqual([false, false, true])
+    Object.assign(w.team!, { unread: false, block: 101n })
+    await w.teams!.read()
+    expect(good()).toEqual([true, true, true])
+    w.team!.threshold = 1n
+    await w.teams!.read()
+    expect(good()).toEqual([false, false, true])
+    // Then it does not answer: what it said stands, and it is good again only when it says so.
+    w.team!.unread = true
+    await w.teams!.read()
+    expect(good()).toEqual([false, false, true])
+    Object.assign(w.team!, { unread: false, threshold: undefined })
+    await w.teams!.read()
+    expect(good()).toEqual([true, true, true])
+  })
+
+  test('an answer of a block before the last one, or with a word cut, is no answer', async () => {
+    const w = withFile({ team: { modules: [stranger], block: 200n } })
+    await w.teams!.read()
+    // A node behind still has it without the module.
+    Object.assign(w.team!, { modules: [], block: 199n })
+    await w.teams!.read()
+    expect(w.teams!.good(TEAM_SAFE)).toBe(false)
+    w.team!.block = 200n
+    await w.teams!.read()
+    expect(w.teams!.good(TEAM_SAFE)).toBe(true)
+    for (const slot of [GUARD_STORAGE_SLOT, `0x${'0'.repeat(64)}` as Hex]) {
+      for (const word of [undefined, '0x', '0x00', `0x${'0'.repeat(62)}`] as (Hex | undefined)[]) {
+        const x = withFile({ team: { words: { [slot]: word } } })
+        await x.teams!.read()
+        expect([slot, word, x.teams!.good(TEAM_SAFE), x.alerts]).toEqual([slot, word, false, []])
+      }
+    }
+    // The code of the Safe, or of one of its people, that does not come is not "no code".
+    for (const part of [{ code: null }, { ownerCode: null }, { handlerCode: null }] as unknown as Partial<Team>[]) {
+      const x = withFile({ team: part })
+      await x.teams!.read()
+      expect([part, x.teams!.good(TEAM_SAFE), x.alerts]).toEqual([part, false, []])
+    }
+  })
+
+  test('all of it is asked of one block, by its hash', async () => {
+    const node = (withFile().guardian as unknown as { deps: { client: Record<string, (a: Record<string, unknown>) => Promise<unknown>> } }).deps.client
+    const at: unknown[] = []
+    const says = (name: string) => (a: Record<string, unknown>) => (at.push([a.blockHash, a.requireCanonical]), node[name]!(a))
+    const client = { getBlock: node.getBlock, getCode: says('getCode'), getStorageAt: says('getStorageAt'), readContract: says('readContract') }
+    expect(await readTeamSafe(client as never, TEAM_SAFE)).toEqual({ kind: 'ok', block: 100n })
+    // Its code, its singleton's, its handler's and its two people's; three words; owners, threshold, modules and nonce.
+    expect(at).toEqual(Array(12).fill([`0x${'b0'.repeat(32)}`, true]))
+  })
+
+  describe('one pass at a time', () => {
+    /** Each pass waits at its first question, for its block, until it is let go with what the node says then. */
+    const held = () => {
+      const w = withFile()
+      const asked: ((block: bigint) => void)[] = []
+      const timers: { ms: number; ring: () => void }[] = []
+      const node = (w.guardian as unknown as { deps: { client: Record<string, unknown> } }).deps.client
+      const client = { ...node, getBlock: () => new Promise((done) => asked.push((number) => done({ number, hash: `0x${'b0'.repeat(32)}` }))) }
+      const alerts: string[] = []
+      const reads = new TeamSafeReads(teams, [{ chainId: 8453, client: client as never, registry: baseRegistry }], (t) => void alerts.push(t), () => w.clock.now, (ms) => new Promise((ring) => timers.push({ ms, ring })))
+      return { w, reads, asked, timers, alerts, ring: (ms: number) => timers.filter((t) => t.ms === ms).forEach((t) => t.ring()) }
+    }
+    const settled = () => new Promise((r) => setTimeout(r, 5))
+
+    test('whoever asks while one runs gets that one', async () => {
+      const h = held()
+      const [a, b, c] = [h.reads.read(), h.reads.read(), h.reads.read(TEAM_SAFE_FRESH_MS)]
+      expect([b === a, c === a, h.asked.length]).toEqual([true, true, 1])
+      h.asked[0]!(100n)
+      await a
+      expect([h.reads.good(TEAM_SAFE), h.asked.length]).toEqual([true, 1])
+      void h.reads.read()
+      expect(h.asked).toHaveLength(2)
+    })
+
+    test('two that end in reverse order: the first one, given up, says nothing when it comes at last', async () => {
+      const h = held()
+      const first = h.reads.read()
+      h.ring(TEAM_SAFE_ANSWER_MS)
+      await first
+      expect(h.reads.good(TEAM_SAFE)).toBe(false)
+      const second = h.reads.read()
+      h.w.team!.modules = [stranger]
+      h.asked[1]!(200n)
+      await second
+      expect(h.alerts).toHaveLength(1)
+      // What the first one was asked comes now, of a block before and of one after.
+      h.w.team!.modules = []
+      h.asked[0]!(300n)
+      await settled()
+      expect([h.reads.good(TEAM_SAFE), h.alerts.length]).toEqual([false, 1])
+    })
+
+    test('whoever waits for an answer waits three seconds at most, and is told by the last state', async () => {
+      const h = held()
+      const first = h.reads.read()
+      h.asked[0]!(100n)
+      await first
+      h.w.clock.now += TEAM_SAFE_FRESH_MS
+      let told = false
+      const waits = h.reads.fresh().then(() => (told = true))
+      await settled()
+      expect([told, h.asked.length]).toEqual([false, 2])
+      h.ring(TEAM_SAFE_WAIT_MS)
+      await waits
+      expect(h.reads.good(TEAM_SAFE)).toBe(true)
+      // And the read goes on: the next one finds it.
+      h.w.team!.modules = [stranger]
+      h.asked[1]!(101n)
+      await settled()
+      expect(h.reads.good(TEAM_SAFE)).toBe(false)
+    })
   })
 
   test('good on every network it is read on, or not good', async () => {
@@ -318,7 +464,7 @@ describe('the one of beta starts with one signer and grows to two, at the same a
     // With the same owners too: a transaction that is expected and was not sent.
     const swapped = teamSafe(TEAM_OWNERS, 0n, { owners: TEAM_OWNERS, nonce: 1n })
     expect(await code(withFile({ teams: { ...teams, current: swapped }, team: { nonce: 0n } }).guardian.prepareSetup({ ...recorded, team: swapped }, { team: true }))).toBe('TEAM_NOT_SAFE')
-    for (const x of [during, early]) expect(x[2][0]).toContain('It is offered to nobody until it is as it should be')
+    for (const x of [during, early]) expect(x[2][0]).toContain('Until it is as it should be it is offered to nobody')
   })
 
   test('an account that took it with one signer: before, during and after the change it is named, it counts for nothing and the file beside it does', async () => {
@@ -348,7 +494,7 @@ describe('the one of beta starts with one signer and grows to two, at the same a
     w.team!.nonce = 1n
     await w.teams!.read()
     expect(w.alerts).toEqual([expect.stringContaining(TEAM), expect.stringContaining(ONE.address)])
-    expect((await w.guardian.status({ ...recorded })).state === 'deployed' && (await status(w))).toMatchObject({ on: true, address: TEAM.toLowerCase(), independent: false })
+    expect((await w.guardian.status({ ...recorded })).state === 'deployed' && (await status(w))).toMatchObject({ on: true, address: TEAM.toLowerCase(), independent: true })
   })
 
   test('what an account is told is from a read of the last minute, one a minute however many ask', async () => {
@@ -498,6 +644,34 @@ describe('the account record with the team on it, operator (#615)', () => {
       }
     })
 
+    test('taken off the list, or the settings gone old, while the send waits for the chain: nothing leaves', async () => {
+      type Client = { call: (...a: unknown[]) => Promise<unknown> }
+      const ends: ((s: Settings) => void)[] = [(s) => (s.trial = ['other']), (s) => (s.beta = []), (s) => (s.fresh = false)]
+      for (const end of ends) {
+        for (const body of [{ team: true }, { ...(await setUpBody()), team: true }]) {
+          for (const where of ['simulation', 'send'] as const) {
+            const settings: Settings = { beta: ['k'], trial: ['k'] }
+            const d = operator({ on: [], teams: { ...teams, beta: ONE } }, {}, settings)
+            const p = await d.op.prepareGuardian(ctx, body)
+            const deps = (d.w.guardian as unknown as { deps: { client: Client; send: (...a: unknown[]) => Promise<unknown> } }).deps
+            const [at, name] = where === 'simulation' ? ([deps.client, 'call'] as const) : ([deps, 'send'] as const)
+            const real = (at as Record<string, (...a: unknown[]) => Promise<unknown>>)[name]!
+            // The node, or the relayer's turn, takes its time; the settings change; then it goes on.
+            let waiting = () => {}
+            let goOn = () => {}
+            const reached = new Promise<void>((r) => (waiting = r))
+            const paused = new Promise<void>((r) => (goOn = r))
+            Object.assign(at, { [name]: async (...a: unknown[]) => (waiting(), await paused, real(...a)) })
+            const sends = codeOf(d.op.submitGuardian(ctx, { ...approve(live, p), team: ONE.address }))
+            await reached
+            end(settings)
+            goOn()
+            expect([where, await sends, d.w.sent, d.acc.guardian, d.disk.guardian]).toEqual([where, 'TEAM_NOT_OFFERED', [], undefined, undefined])
+          }
+        }
+      }
+    })
+
     test("the app says at the send too which one the account can take: another one, or none, sends nothing; the file alone does not depend on it", async () => {
       for (const team of [undefined, null, TEAM, true, 'x', '']) {
         const d = operator({ on: [], teams: { ...teams, beta: ONE } }, {}, onTrial[0])
@@ -537,11 +711,19 @@ describe('the account record with the team on it, operator (#615)', () => {
       const d = operator({ ...has(FILE, ONE.address), teams: { ...teams, beta: ONE } })
       const file = await d.op.prepareGuardianRemove(ctx, { guardian: FILE })
       elsewhere(d)
-      for (const guardian of [FILE, TEAM, undefined]) expect(await codeOf(d.op.prepareGuardianRemove(ctx, { guardian }))).toBe('GUARDIAN_NOT_OFFERED_REMOTE')
+      for (const guardian of [FILE, stranger, undefined]) expect(await codeOf(d.op.prepareGuardianRemove(ctx, { guardian }))).toBe('GUARDIAN_NOT_OFFERED_REMOTE')
       expect([await codeOf(d.op.submitGuardianRemove(ctx, approve(live, file))), d.w.sent]).toEqual(['GUARDIAN_NOT_OFFERED_REMOTE', []])
       const p = await d.op.prepareGuardianRemove(ctx, { guardian: ONE.address })
       expect((await d.op.submitGuardianRemove(ctx, approve(live, p))).state).toBe('done')
       expect(d.w.chain.held.get(RECOVERY_MODULE)!.guardians).toEqual([FILE])
+      // Any Safe of the team is only ever on the home: the one for everybody and one of before go too, by the account rule as ever.
+      const old = teamSafe(TEAM_OWNERS, 9n)
+      const more = operator({ ...has(FILE, TEAM, old.address), owners: [SIGNER], teams: { ...teams, former: [old] } })
+      elsewhere(more)
+      for (const guardian of [old.address, TEAM]) expect((await more.op.submitGuardianRemove(ctx, approve(live, await more.op.prepareGuardianRemove(ctx, { guardian })))).state).toBe('done')
+      const last = operator({ ...has(TEAM), owners: [SIGNER] })
+      elsewhere(last)
+      expect(await codeOf(last.op.prepareGuardianRemove(ctx, { guardian: TEAM }))).toBe('GUARDIAN_LAST_METHOD')
     })
 
     test('it is no way back to count on: neither the methods of a status, nor its guardians, nor the removal of a signer do', async () => {
@@ -556,14 +738,56 @@ describe('the account record with the team on it, operator (#615)', () => {
       const one = { signing: 1, recovery: 1, ok: true }
       expect([await status(has(FILE)), await status(has(FILE, ONE.address)), await status(has(FILE, TEAM))]).toEqual([[true, one], [true, one], [true, { ...one, recovery: 2 }]])
       expect(await status({ ...has(FILE, ONE.address), team: { modules: [stranger] } })).toEqual([true, one])
+      // Nor with one of its people among the owners: the file is as independent as before. Of the one that counts, that says no.
+      const kin = async (team: Address, person: Address) => (await status({ ...has(FILE, team), owners: [SIGNER, person] }))[0]
+      expect([await kin(ONE.address, ONE.owners[0]!), await kin(TEAM, TEAM_OWNERS[0])]).toEqual([true, false])
       // The answer to a removal says it as the status does.
       const d = operator({ ...has(FILE, ONE.address), owners: [SIGNER, stranger], teams: { ...teams, beta: ONE } })
       const done = await d.op.submitGuardianRemove(ctx, approve(live, await d.op.prepareGuardianRemove(ctx, { guardian: FILE })))
       expect(done.status).toMatchObject({ guardians: [ONE.address.toLowerCase()], methods: { signing: 2, recovery: 0, ok: true } })
       // Both relays of the signers, on Base and on Ethereum, count with this operator's own configuration.
       Object.assign(d.op, { siblingBackup: {} })
-      const relays = d.op as unknown as Record<'backupOwnerRelay' | 'siblingOwnerRelay', () => { deps: { oneKey: (g: string) => boolean } }>
-      for (const of of ['backupOwnerRelay', 'siblingOwnerRelay'] as const) expect([ONE.address, TEAM, FILE].map((g) => relays[of]().deps.oneKey(g))).toEqual([true, false, false])
+      const relays = d.op as unknown as Record<'backupOwnerRelay' | 'siblingOwnerRelay', () => { deps: { uncounted: (g: string) => boolean } }>
+      for (const of of ['backupOwnerRelay', 'siblingOwnerRelay'] as const) expect([ONE.address, TEAM, FILE].map((g) => relays[of]().deps.uncounted(g))).toEqual([true, false, false])
+    })
+
+    test('one that is on and stops being as it should be: no removal counts on it from then on, prepared before or after, and it can go itself', async () => {
+      const go = (d: ReturnType<typeof operator>, p: Awaited<ReturnType<typeof d.op.prepareGuardianRemove>>) => codeOf(d.op.submitGuardianRemove(ctx, approve(live, p)))
+      for (const wrong of [{ threshold: 1n }, { modules: [stranger] }, { nonce: 1n }]) {
+        const d = operator({ ...has(FILE, TEAM), owners: [SIGNER] })
+        const held = await d.op.prepareGuardianRemove(ctx, { guardian: FILE })
+        Object.assign(d.op, { siblingBackup: {} })
+        const relays = d.op as unknown as Record<'backupOwnerRelay' | 'siblingOwnerRelay', () => { deps: { uncounted: (g: string) => boolean } }>
+        const signers = () => (['backupOwnerRelay', 'siblingOwnerRelay'] as const).map((of) => relays[of]().deps.uncounted(TEAM))
+        expect(signers()).toEqual([false, false])
+        // Its own two people signed something, and one of them is enough from now on: this account's Safe did not change.
+        Object.assign(d.w.team!, wrong)
+        d.w.clock.now += TEAM_SAFE_FRESH_MS
+        expect([await go(d, held), d.w.sent]).toEqual(['GUARDIAN_LAST_METHOD', []])
+        expect(await codeOf(d.op.prepareGuardianRemove(ctx, { guardian: FILE }))).toBe('GUARDIAN_LAST_METHOD')
+        expect(signers()).toEqual([true, true])
+        expect(await d.op.guardianStatus(ctx)).toMatchObject({ methods: { recovery: 1, ok: true }, uncountedGuardians: [TEAM.toLowerCase()] })
+        expect(await go(d, await d.op.prepareGuardianRemove(ctx, { guardian: TEAM }))).toBe('ok')
+        expect(d.w.chain.held.get(RECOVERY_MODULE)!.guardians).toEqual([FILE])
+      }
+    })
+
+    test('the removal of a signer, prepared and sent, asks for a read of the team of the last minute on whichever Safe it is', async () => {
+      const d = operator({ ...has(FILE, TEAM) })
+      let asked = 0
+      d.w.teams!.fresh = async () => void asked++
+      const relay = { prepare: async () => ({}), submit: async () => ({ owners: [] }), expectedOf: () => [SIGNER] }
+      Object.assign(d.op, { settleBackupInFlight: async () => null, backupGate: async () => null, followGate: async () => null, removalGate: async () => {}, relayFor: () => relay, backupTarget: (_: unknown, chainId?: number) => (chainId ? 'sibling' : 'home'), backupLanded: () => {} })
+      for (const chainId of [undefined, 1]) {
+        asked = 0
+        const at = { ...(chainId ? { chainId } : {}), intendedOwners: [SIGNER] }
+        await d.op.prepareBackupOwner(ctx, { ...at, remove: stranger } as never)
+        await d.op.submitBackupOwner(ctx, { ...at, namedRemove: stranger } as never)
+        expect([chainId, asked]).toEqual([chainId, 2])
+        await d.op.prepareBackupOwner(ctx, at as never)
+        await d.op.submitBackupOwner(ctx, { ...at, namedBackup: stranger } as never)
+        expect(asked).toBe(2)
+      }
     })
 
     test('of two that are on, the one that needs one key is the one that is named', async () => {
@@ -595,24 +819,29 @@ describe('the account record with the team on it, operator (#615)', () => {
     expect(lost.acc.guardian).toMatchObject({ address: FILE })
   })
 
-  test('a send that is lost leaves the file on record as it was', async () => {
-    const d = operator({ ...has(FILE), send: 'refused' })
-    d.acc.guardian = { ...proved }
-    expect(await codeOf(d.add({ team: true }))).toBe('GUARDIAN_SEND_FAILED')
-    expect(d.acc.guardian).toEqual(proved)
+  test('a send that is lost, or was never signed, leaves the file on record as it was', async () => {
+    for (const [send, answer] of [['refused', 'GUARDIAN_SEND_FAILED'], ['lost', 'GUARDIAN_UNKNOWN']] as const) {
+      const d = operator({ ...has(FILE), send })
+      d.acc.guardian = { ...proved }
+      expect(await codeOf(d.add({ team: true }))).toBe(answer)
+      expect(d.acc.guardian).toEqual(proved)
+    }
   })
 
   test('the team alone is recorded, pending before the send, so no Safe elsewhere is set up without it; the file takes its place', async () => {
     const d = operator({ on: [], send: 'refused' })
-    expect(await codeOf(d.add({ team: true }))).toBe('GUARDIAN_SEND_FAILED')
+    // Never signed: nothing can land, and there is nothing to record.
+    expect([await codeOf(d.add({ team: true })), d.acc.guardian]).toEqual(['GUARDIAN_SEND_FAILED', undefined])
+    d.w.set({ send: 'lost' })
+    expect(await codeOf(d.add({ team: true }))).toBe('GUARDIAN_UNKNOWN')
     expect(d.acc.guardian).toMatchObject({ address: TEAM, pending: { nonce: '3' } })
     expect(d.op.guardianBlocksRemote('k')).not.toBeNull()
     d.w.set({ send: undefined })
     expect((await d.add({ team: true })).state).toBe('done')
     expect([d.acc.guardian?.address, d.acc.guardian?.pending]).toEqual([TEAM, undefined])
     // The file on its way stays on record though only the team is there yet; one that can never land leaves the team.
-    d.w.set({ send: 'refused' })
-    expect(await codeOf(d.add(await setUpBody()))).toBe('GUARDIAN_SEND_FAILED')
+    d.w.set({ send: 'lost' })
+    expect(await codeOf(d.add(await setUpBody()))).toBe('GUARDIAN_UNKNOWN')
     await d.op.guardianStatus(ctx)
     expect(d.acc.guardian).toMatchObject({ address: FILE, pending: { nonce: '4' } })
     d.w.chain.nonce = 5n
@@ -658,8 +887,8 @@ describe('the account record with the team on it, operator (#615)', () => {
     })
 
     test('a key found while a setup is on its way: neither that key nor the file that did not land', async () => {
-      const d = operator({ on: [], send: 'refused' })
-      expect(await codeOf(d.add(await setUpBody()))).toBe('GUARDIAN_SEND_FAILED')
+      const d = operator({ on: [], send: 'lost' })
+      expect(await codeOf(d.add(await setUpBody()))).toBe('GUARDIAN_UNKNOWN')
       expect(d.acc.guardian).toMatchObject({ address: FILE, pending: { nonce: '3' } })
       d.w.chain.modules.unshift(RECOVERY_MODULE)
       Object.assign(d.w.chain.held.get(RECOVERY_MODULE)!, { guardians: [stranger], threshold: 1n })

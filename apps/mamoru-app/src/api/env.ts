@@ -87,13 +87,14 @@ export function walletConnectProjectId(env: Pick<Env, 'WALLETCONNECT_PROJECT_ID'
   return id && /^[0-9a-f]{32}$/i.test(id) ? id : undefined
 }
 
-/** otto/mamoru#615: the team's Safes of this environment, or null: none, or a value that cannot be read (logged, never offered). */
-export function teamSafes(env: Pick<Env, 'MAMORU_TEAM_SAFE' | 'MAMORU_TEAM_SAFE_BETA' | 'MAMORU_TEAM_SAFE_FORMER'>): TeamSafes | null {
+/** otto/mamoru#615: the team's Safes of this environment. Null: none is set. 'unread': one of the values cannot be read, which is logged and never taken for none. */
+export type TeamsKnown = TeamSafes | null | 'unread'
+export function teamSafes(env: Pick<Env, 'MAMORU_TEAM_SAFE' | 'MAMORU_TEAM_SAFE_BETA' | 'MAMORU_TEAM_SAFE_FORMER'>): TeamsKnown {
   try {
     return teamSafesFromEnv(env)
   } catch (e) {
     console.error(e instanceof Error ? e.message : String(e))
-    return null
+    return 'unread'
   }
 }
 

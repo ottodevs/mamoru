@@ -31,6 +31,7 @@ const networks = (shapes: Partial<Record<(typeof NAMES)[number], Partial<Shape>>
     const pinned: [Address, Hex][] = [[address('SafeProxyFactory_141', registry), SAFE_FACTORY_141_CODE], [address('SafeL2_141', registry), SAFE_L2_141_CODE], [COMPAT_HANDLER_141, COMPAT_HANDLER_141_CODE]]
     const client = {
       getChainId: async () => s.chainId,
+      getBlock: async () => ({ number: 100n, hash: `0x${'5a'.repeat(32)}` }),
       getCode: async ({ address: a }: { address: Address }) => {
         if (s.down) throw new Error('HTTP request failed.\n\nURL: https://node.example/a-key')
         const other = Object.entries(s.code).find(([x]) => isAddressEqual(x as Address, a))
@@ -57,15 +58,16 @@ const says = (text: string, line: string) => text.split('\n').includes(line)
 const [now, then] = [`MAMORU_TEAM_SAFE_BETA=${teamSafeConfig(SAFE)}`, `MAMORU_TEAM_SAFE_BETA=${teamSafeConfig(GROWN.safe)}`]
 
 describe('bun run team:safe, what it prints', () => {
-  test('one signer, nowhere yet: what creates it on each network, the value it will have and the message to sign', async () => {
+  test('one signer, nowhere yet: the message to sign, and once signed what creates it on each network and the value it will have', async () => {
     const text = await print([first.address])
-    expect([count(text, 'not there yet'), count(text, SAFE.create.data), count(text, `to     ${SAFE.create.to}`)]).toEqual([3, 3, 3])
+    expect([count(text, 'not there yet'), count(text, SAFE.create.data), count(text, `what creates it is printed once ${first.address} signed`)]).toEqual([3, 0, 3])
     expect(text).toContain(SAFE.address)
     expect(text).toContain('only for the accounts of beta named in its trial, also after it grows')
     // The value makes it a way back, so not before its signer has signed.
     expect(text).toContain(proofMessage(SAFE, first.address))
     expect(text).not.toContain('MAMORU_TEAM_SAFE')
     const signed = await print([first.address, ...(await prove(first))])
+    expect([count(signed, 'not there yet'), count(signed, SAFE.create.data), count(signed, `to     ${SAFE.create.to}`)]).toEqual([3, 3, 3])
     expect(signed.endsWith(`\nOnce it is there on every network, and not before:\n${now}`)).toBe(true)
     expect(signed).not.toContain('--proof')
     expect(signed).not.toContain('second')
@@ -80,6 +82,8 @@ describe('bun run team:safe, what it prints', () => {
       expect(text).toContain(proofMessage(SAFE, second.address))
       expect(text).not.toContain(GROWN.send.data)
     }
+    // Nor with the second alone: it is the first one who has to send it.
+    for (const shapes of [all(missing), all(one)]) expect(await print([first.address, '--second', second.address, ...(await prove(second))], shapes)).not.toContain('  data   ')
     args.push(...(await prove(second)))
     const before = await print(args)
     expect([count(before, SAFE.create.data), count(before, GROWN.send.data), count(before, 'later, once the Safe is there')]).toEqual([3, 3, 3])
@@ -97,10 +101,13 @@ describe('bun run team:safe, what it prints', () => {
     const mine = (who: typeof first) => who.signMessage({ message: proofMessage(pair, who.address) }).then((sig) => ['--proof', sig])
     const at = all({ at: pair.address })
     const text = await print(both, at)
-    expect([count(text, pair.create.data), count(text, 'has not shown that they can sign')]).toEqual([3, 2])
+    expect([count(text, pair.create.data), count(text, 'has not shown that they can sign')]).toEqual([0, 2])
     expect(text).toContain('with two signers, both needed: for every account')
-    expect(await print([...both, ...(await mine(first))], at)).not.toContain('MAMORU_TEAM_SAFE')
-    expect(await print([...both, ...(await mine(first)), ...(await mine(second))], at)).toContain(`Once it is there on every network, and not before:\nMAMORU_TEAM_SAFE=${teamSafeConfig(pair)}`)
+    const half = await print([...both, ...(await mine(first))], at)
+    expect([count(half, pair.create.data), count(half, `what creates it is printed once ${second.address} signed`), count(half, 'MAMORU_TEAM_SAFE')]).toEqual([0, 3, 0])
+    const text2 = await print([...both, ...(await mine(first)), ...(await mine(second))], at)
+    expect(count(text2, pair.create.data)).toBe(3)
+    expect(text2).toContain(`Once it is there on every network, and not before:\nMAMORU_TEAM_SAFE=${teamSafeConfig(pair)}`)
   })
 
   test('grown on every network: nothing left to send, and only the value of now', async () => {
@@ -115,6 +122,8 @@ describe('bun run team:safe, what it prints', () => {
     expect([count(text, SAFE.create.data), count(text, GROWN.send.data)]).toEqual([1, 2])
     expect(text).toContain('The networks are not the same now')
     expect(text).not.toContain('so now')
+    // The value of before is for no network any more: that one does not go back.
+    expect([says(text, now), says(text, then), count(text, 'Once it is there')]).toEqual([false, true, 0])
   })
 
   test('anything wrong on any network, the last one too: nothing is printed but that', async () => {
@@ -130,6 +139,7 @@ describe('bun run team:safe, what it prints', () => {
       [{ code: { [address('SafeProxyFactory_141', baseRegistry)]: undefined } }, 'SafeProxyFactory_141 is not the pinned code'],
       [{ code: { [address('SafeL2_141', baseRegistry)]: '0x6080' } }, 'SafeL2_141 is not the pinned code'],
       [{ code: { [first.address]: '0x6080' } }, 'has code there, delegated accounts included'],
+      [{ code: { [first.address]: null as never } }, `the code of ${first.address} did not come`],
       // An account that delegated its code (EIP-7702).
       [{ code: { [second.address]: `0xef0100${'5a'.repeat(20)}` } }, 'has code there, delegated accounts included'],
       [{ at: STRANGER }, 'the factory would create'],

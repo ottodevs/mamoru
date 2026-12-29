@@ -115,7 +115,7 @@ export type InFlightStore = {
   clear(accountKey: string): void
 }
 
-type Prepared = { prepareId: string; accountKey: string; safe: Address; backup: Address; tx: SafeTx; safeTxHash: Hex; owners: Address[]; expectedOwners: Address[]; expires: number; change: OwnerChange }
+type Prepared = { prepareId: string; accountKey: string; safe: Address; backup: Address; tx: SafeTx; safeTxHash: Hex; owners: Address[]; expectedOwners: Address[]; expires: number; change: OwnerChange; /** Of a removal: the Safe as it would be after it, for the account rule. */ left?: Parameters<typeof guardianMethods>[0] }
 
 const changeOf = (rec: { backup: Address; op?: 'remove' }) => ({ op: rec.op === 'remove' ? ('remove' as const) : ('add' as const), owner: rec.backup })
 
@@ -132,8 +132,8 @@ export type BackupRelayDeps = {
   send: (tx: { to: Address; data: Hex }, onSigned: (hash: Hex, nonce: number) => void) => Promise<{ hash: Hex; receipt: TransactionReceipt }>
   /** otto/mamoru#498: the persisted add in flight per account. */
   inFlight: InFlightStore
-  /** otto/mamoru#615: the guardian is the team's Safe that one key controls: no way back to count on when a signer goes. */
-  oneKey: (guardian: string) => boolean
+  /** otto/mamoru#615: the guardian is a Safe of the team that does not count now: no way back to count on when a signer goes. */
+  uncounted: (guardian: string) => boolean
   now?: () => number
   /** otto/mamoru#539: blocks under the head an add in flight is read at (default: BACKUP_CONFIRM_SECONDS of this chain). */
   confirmations?: bigint
@@ -268,19 +268,25 @@ export class BackupOwnerRelay {
     const rm = step as Extract<typeof step, { kind: 'remove' }>
     if (intended && !sameOwners(rm.expectedOwners, intended)) refuse(409, 'BACKUP_ORDER_MISMATCH', 'this Safe would not end with the same owners, in the same order, as your Safe on Base: nothing was prepared')
     // The account rule on this Safe after the removal: one method can be lost and the rest still sign or recover.
-    if (!guardianMethods(guardiansThatCount({ ...read, owners: rm.expectedOwners }, this.deps.oneKey)).ok) refuse(409, 'SIGNER_LAST_METHOD', 'removing this signer would leave this Safe with one way to sign and no way to recover: add another signer first')
+    const left = { ...read, owners: rm.expectedOwners }
+    this.stillRecovers(left)
     if (!isOwnerChangeOnly(rm.tx, account.safe, { op: 'remove', owner, prev: rm.prev })) throw new Error('backup-owner: the planned transaction is not the removal alone')
-    return this.hold(account, { op: 'remove', owner, prev: rm.prev }, rm.tx, rm.safeTxHash, read.owners, rm.expectedOwners)
+    return this.hold(account, { op: 'remove', owner, prev: rm.prev }, rm.tx, rm.safeTxHash, read.owners, rm.expectedOwners, left)
   }
 
-  private hold(account: BackupAccount, change: OwnerChange, tx: SafeTx, safeTxHash: Hex, owners: Address[], expectedOwners: Address[]): BackupOwnerToSign {
+  /** Asked at the prepare and at the send: the guardians on a Safe change only with its nonce, but the team's Safe can stop counting without it. */
+  private stillRecovers(left: Parameters<typeof guardianMethods>[0]): void {
+    if (!guardianMethods(guardiansThatCount(left, this.deps.uncounted)).ok) refuse(409, 'SIGNER_LAST_METHOD', 'removing this signer would leave this Safe with one way to sign and no way to recover: add another signer first')
+  }
+
+  private hold(account: BackupAccount, change: OwnerChange, tx: SafeTx, safeTxHash: Hex, owners: Address[], expectedOwners: Address[], left?: Prepared['left']): BackupOwnerToSign {
     this.sweep()
     if (this.prepared.size >= BACKUP_MAX_PREPARED) refuse(503, 'BACKUP_BUSY', 'too many approvals are waiting, try again in a minute')
     // One open prepare per account: a new one replaces the old (same nonce, the old signature would be stale anyway).
     for (const [id, p] of this.prepared) if (p.accountKey === account.accountKey) this.prepared.delete(id)
     const prepareId = toHex(randomBytes(16)).slice(2)
     const expires = this.now() + BACKUP_PREPARE_TTL_MS
-    this.prepared.set(prepareId, { prepareId, accountKey: account.accountKey, safe: account.safe, backup: change.owner, tx, safeTxHash, owners, expectedOwners, expires, change })
+    this.prepared.set(prepareId, { prepareId, accountKey: account.accountKey, safe: account.safe, backup: change.owner, tx, safeTxHash, owners, expectedOwners, expires, change, ...(left ? { left } : {}) })
     return {
       prepareId,
       safe: account.safe,
@@ -332,6 +338,7 @@ export class BackupOwnerRelay {
     const op = held.change.op === 'remove' ? { op: 'remove' as const } : {}
     if (changeLanded(cur.owners, held.change)) return { state: 'done', chainId: this.deps.chainId, safe: account.safe, backup: held.backup, owners: cur.owners, ...op }
     if (cur.nonce !== held.tx.nonce || !sameOwners(cur.owners, held.owners)) refuse(409, 'BACKUP_STALE', 'your Safe changed since this was prepared, tap again')
+    if (held.left) this.stillRecovers(held.left)
     const exec = execTransactionData(held.tx, signature!)
     await this.simulate(account.safe, exec, create)
     if (account.beforeSend) await account.beforeSend(held.expectedOwners)

@@ -5,6 +5,9 @@ import type { Address } from '@mamoru/domain'
 import { safeTxHashOf } from '@mamoru/account/backup-owner'
 import { guardianChangeTx, RECOVERY_MODULE, type GuardianChange } from '@mamoru/account/guardian'
 import { grownTeamSafe, teamSafe, teamSafeConfig } from '@mamoru/account/team-safe'
+import { accountSecurity, removalVerdict } from '@mamoru/account/security'
+import { statusForRules } from '../../src/api/accounts/guardian.ts'
+import type { Env } from '../../src/api/env.ts'
 import { harness, ORIGIN, PASSKEY_A, register, sessionCookie } from './helpers.ts'
 import { modulesAnswer, type OnModules } from './recovery-modules.ts'
 
@@ -50,7 +53,7 @@ async function world(o: { built?: Built; off?: string; config?: string | null; t
     return Response.json(url.endsWith('/prepare') ? (o.built ?? honest())(address, body) : { state: 'done', safe: address })
   }
   const config = o.config === undefined ? teamSafeConfig(NOW) : o.config
-  const h = harness(undefined, { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET: 'operator-secret-for-tests-only-0123456789', BASE_RPC_URLS: 'https://one.test/rpc,https://two.test/rpc', ...(config ? { MAMORU_TEAM_SAFE: config } : {}), ...(o.trial ? { MAMORU_TEAM_SAFE_BETA: o.trial } : {}), ...(o.former ? { MAMORU_TEAM_SAFE_FORMER: o.former } : {}) }, operatorFetch, chainFetch })
+  const h = harness(undefined, { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET: 'operator-secret-for-tests-only-0123456789', BASE_RPC_URLS: 'https://one.test/rpc,https://two.test/rpc', ...(config !== null ? { MAMORU_TEAM_SAFE: config } : {}), ...(o.trial !== undefined ? { MAMORU_TEAM_SAFE_BETA: o.trial } : {}), ...(o.former !== undefined ? { MAMORU_TEAM_SAFE_FORMER: o.former } : {}) }, operatorFetch, chainFetch })
   const flag = (f: string, on: number, accounts: string | null = null) => h.db.raw.query("INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES (?, ?, 't', 't', '2026-09-01T00:00:00Z', ?)").run(f, on, accounts)
   for (const f of ['guardian_recovery', 'recovery_alert_banner', 'approve_any_passkey', 'second_passkey_live']) if (f !== o.off) flag(f, 1)
   const res = await register(h, PASSKEY_A)
@@ -77,6 +80,8 @@ async function world(o: { built?: Built; off?: string; config?: string | null; t
     },
     raw: async () => h.app.request(`${ORIGIN}/api/accounts/${encodeURIComponent(acc.accountKey)}/guardian`, { headers: { cookie, origin: ORIGIN } }, h.env),
     acc,
+    env: h.env,
+    db: h.db,
     /** What the operator was told at the last send. */
     sent: () => seen.filter((x) => x.path === '/guardian').at(-1)?.body,
     beta: () => void h.db.raw.query("UPDATE accounts SET env = 'beta' WHERE account_key = ?").run(acc.accountKey),
@@ -172,7 +177,88 @@ describe("the team's Safe in the status (#615)", () => {
   })
 
   test('none configured, or a value that cannot be read: not offered, whatever the operator says', async () => {
-    for (const config of [null, TEAM, `${people[0]},${people[1]}`]) expect(await (await world({ config })).team({ ...offers(), guardians: [at] })).toEqual(none)
+    for (const config of [null, TEAM, `${people[0]},${people[1]}`]) {
+      const w = await world({ config })
+      for (const says of [offers(), { ...offers(), guardians: [at] }]) expect([config, await w.team(says)]).toEqual([config, none])
+      // Asked by name, and at the send, it is none too.
+      expect((await w.post('/prepare', { team: true })).body.code).toBe('TEAM_NOT_OFFERED')
+      await w.post('', { prepareId: 'p1' })
+      expect(w.sent()!.team).toBeNull()
+    }
+  })
+
+  test('of what the operator says and what is configured here, the one that trusts it less is right', async () => {
+    const mine = ONE.address.toLowerCase()
+    const [o, n] = [OLD.address.toLowerCase(), NOW.address.toLowerCase()]
+    const says = (address: string, keys: 1 | 2 | undefined, more: Body = {}) => ({ team: { offered: false, address, on: true, ...(keys ? { keys } : {}) }, ...more })
+    const all = async (w: Awaited<ReturnType<typeof world>>, body: Body) => {
+      await w.team(body)
+      const { team, uncountedGuardians } = ((await (await w.raw()).json()) as Body)
+      return [team, uncountedGuardians]
+    }
+    const on = (address: string, keys: 1 | 2) => ({ offered: false, address, on: true, keys })
+    // This side knows none, or not that one: what the operator says of it holds. With no word on its keys, it is one.
+    for (const config of [null, undefined]) {
+      const w = await world(config === null ? { config } : {})
+      for (const [keys, is] of [[1, 1], [2, 2], [undefined, 1]] as const) expect([keys, ...(await all(w, says(mine, keys, { guardians: [mine] })))]).toEqual([keys, on(mine, is), undefined])
+      expect(await all(w, says(getAddress(mine), 1, { guardians: [mine], uncountedGuardians: [getAddress(mine)] }))).toEqual([on(mine, 1), [mine]])
+      // Said to be on, and not among the guardians, or with the module off: it is not.
+      expect(await all(w, says(mine, 1, { guardians: [FILE.address.toLowerCase()] }))).toEqual([none, undefined])
+      expect(await all(w, says(mine, 1, { guardians: [mine], moduleEnabled: false }))).toEqual([none, undefined])
+    }
+    // Two keys here and one there, or one here and two there: one.
+    const w = await world({ trial: teamSafeConfig(ONE), former: teamSafeConfig(OLD) })
+    expect(await all(w, says(n, 1, { guardians: [n] }))).toEqual([on(n, 1), undefined])
+    expect(await all(w, says(mine, 2, { guardians: [mine] }))).toEqual([on(mine, 1), [mine]])
+    expect(await all(w, says(n, 2, { guardians: [n] }))).toEqual([on(n, 2), undefined])
+    // One of before counts for nobody, and one the operator read as wrong does not either.
+    expect(await all(w, says(o, 2, { guardians: [o] }))).toEqual([on(o, 2), [o]])
+    expect(await all(w, says(n, 2, { guardians: [n], uncountedGuardians: [n] }))).toEqual([on(n, 2), [n]])
+    // Another one that each names: the one that needs a single key.
+    for (const [a, b] of [[says(mine, 1), n], [says(n, 2), mine]] as const) expect((await all(w, { ...a, guardians: [mine, n, b] }))[0]).toEqual(on(mine, 1))
+  })
+
+  test('a value that cannot be read beside a Safe that is on: no guardian is counted on, whoever it is, and the one with one key can still go', async () => {
+    const mine = ONE.address.toLowerCase()
+    const [passkey, wallet, f] = ['0x94a4f6affbd8975951142c3999aeab7ecee555c2', `0x5a7e${'0f'.repeat(18)}`, FILE.address.toLowerCase()]
+    const quiet = console.error
+    const logged: string[] = []
+    console.error = (...a: unknown[]) => void logged.push(a.join(' '))
+    try {
+      // The operator reads all three; here one of before is broken, or the one of beta itself, or the one for everybody.
+      for (const [name, o] of [['MAMORU_TEAM_SAFE_FORMER', { trial: teamSafeConfig(ONE), former: `${teamSafeConfig(OLD)};` }], ['MAMORU_TEAM_SAFE_BETA', { trial: '' }], ['MAMORU_TEAM_SAFE', { config: `${teamSafeConfig(NOW)}/`, trial: teamSafeConfig(ONE) }]] as const) {
+        const w = await world(o)
+        const says = (guardians: string[], owners: string[], more: Body = {}) => ({ team: { offered: false, address: mine, on: true, keys: 1 }, uncountedGuardians: [mine], guardians, owners, guardianThreshold: '1', module: SEVEN, guardiansIndependent: true, methods: { signing: owners.length, recovery: 1, ok: true }, threshold: '1', modules: [], request: null, ...more })
+        const code = async (body: Body, target: { kind: 'owner' | 'recovery-file'; address: string }, others = false) => {
+          const env = { ...w.env, DB: w.db } as Env
+          const read = await statusForRules(env, { account_key: w.acc.accountKey, owners_json: JSON.stringify(owned) }, { status: 200, text: JSON.stringify({ state: 'deployed', moduleEnabled: true, ...body }), type: '' })
+          const v = removalVerdict(read!, passkey, target, others)
+          return [v.ok ? 'ok' : v.code, accountSecurity(read!, false).known && (accountSecurity(read!, false) as { recoveryFile: boolean }).recoveryFile]
+        }
+        const owned = [passkey, wallet]
+        for (const guardians of [[mine], [mine, f]]) {
+          expect([name, ...(await code(says(guardians, [passkey]), { kind: 'recovery-file', address: mine }))]).toEqual([name, 'ok', false])
+          // The last second signer stays, with and without the file and with a Safe on another network.
+          for (const others of [false, true]) expect([name, ...(await code(says(guardians, [wallet, passkey]), { kind: 'owner', address: wallet }, others))]).toEqual([name, 'SIGNER_LAST_METHOD', false])
+          // Nor does the file go from an account with one passkey, though the operator sent no word of the team.
+          if (guardians.length > 1) for (const more of [{}, { team: undefined, uncountedGuardians: undefined }]) expect([name, ...(await code(says(guardians, [passkey], more), { kind: 'recovery-file', address: f }))]).toEqual([name, 'SIGNER_LAST_METHOD', false])
+        }
+        // The status says the same, and offers nothing; by address nothing is taken, for it may be the team's.
+        expect(await w.team({ ...says([mine], [passkey]), team: { offered: true, address: mine, on: true, keys: 1 } })).toEqual({ offered: false, address: mine, on: true, keys: 1 })
+        expect(await (await w.raw()).json()).toMatchObject({ guardiansIndependent: false, uncountedGuardians: [mine] })
+        expect(await w.team({ ...offers(), guardians: [] })).toEqual(none)
+        expect((await w.post('/safe/prepare', { address: STRANGER })).body.code).toBe('GUARDIAN_NOT_OFFERED')
+        expect(w.seen).toEqual([])
+        // And the operator is asked for the removal of the one that has one key.
+        await w.team(says([mine], [passkey]))
+        await w.post('/remove/prepare', { guardian: ONE.address })
+        expect(w.seen.map((x) => x.path)).toEqual(['/guardian/remove/prepare'])
+        expect(logged.some((l) => l.includes(name))).toBe(true)
+        logged.length = 0
+      }
+    } finally {
+      console.error = quiet
+    }
   })
 
   test('on: the one of now or of before, whatever the switches and the operator say, and then not offered', async () => {

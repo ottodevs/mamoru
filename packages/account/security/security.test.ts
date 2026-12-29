@@ -328,6 +328,22 @@ describe("the team's Safe that one key controls is no way back to count on", () 
     for (const s of [team(2), team(undefined), team(1, FILE), { team: { offered: true, address: ONE, on: false, keys: 1 as const } }]) expect(said(status({ guardians: [ONE], ...s }))).toEqual([1, 'no-second-signer', true, true])
   })
 
+  test('one that the status names as uncounted is the same, whatever its keys: with one or several, and in any case', () => {
+    const uncountedGuardians = [getAddress(ONE)]
+    expect(said(status({ guardians: [ONE], ...team(2), uncountedGuardians }))).toEqual([0, 'single-method', false, false])
+    expect(said(status({ guardians: [FILE, ONE], ...team(2), uncountedGuardians }))).toEqual(said(status({ guardians: [FILE] })))
+    const [wallet, file, one] = [{ kind: 'owner', address: WALLET }, { kind: 'recovery-file', address: FILE }, { kind: 'recovery-file', address: ONE }] as const
+    expect(code(status({ owners: [WALLET, SIGNER], guardians: [ONE], ...team(2), uncountedGuardians }), wallet)).toBe('SIGNER_LAST_METHOD')
+    expect(code(status({ guardians: [FILE, ONE], ...team(2), uncountedGuardians }), file)).toBe('SIGNER_LAST_METHOD')
+    expect(code(status({ guardians: [ONE], ...team(2), uncountedGuardians }), one)).toBe('ok')
+    // Two of the team, of which a status names one: neither counts.
+    const both = { guardians: [FILE, ONE, WALLET], ...team(1), uncountedGuardians: [WALLET] }
+    expect(code(status(both), file)).toBe('SIGNER_LAST_METHOD')
+    for (const address of [ONE, WALLET]) expect(code(status(both), { kind: 'recovery-file', address })).toBe('ok')
+    // One that is not on the account any more changes nothing.
+    expect(said(status({ guardians: [FILE], uncountedGuardians }))).toEqual(said(status({ guardians: [FILE] })))
+  })
+
   test('removals: it never lets the last signer or the file go, and it can always go itself', () => {
     const [wallet, file, one] = [{ kind: 'owner', address: WALLET }, { kind: 'recovery-file', address: FILE }, { kind: 'recovery-file', address: getAddress(ONE) }] as const
     expect(code(status({ owners: [WALLET, SIGNER], guardians: [ONE], ...team(1) }), wallet)).toBe('SIGNER_LAST_METHOD')

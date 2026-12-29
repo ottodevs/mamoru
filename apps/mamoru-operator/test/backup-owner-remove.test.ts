@@ -15,6 +15,7 @@ const SIGNER = address('SafeWebAuthnSharedSigner', baseRegistry)
 const SAFE = getAddress(`0x${'5a'.repeat(20)}`) as Address
 const RELAYER = getAddress(`0x${'ee'.repeat(20)}`) as Address
 const ONE_KEY = getAddress(`0x5a7e${'c1'.repeat(18)}`) as Address
+const TEAM = getAddress(`0x5a7e${'c2'.repeat(18)}`) as Address
 const FILE = getAddress(`0x5a7e${'f1'.repeat(18)}`) as Address
 const passkey = new SoftwarePasskey(PASSKEY_SCALARS.a1)
 const wallet = privateKeyToAccount('0x8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffba').address
@@ -71,13 +72,15 @@ function world(o: { owners?: Address[]; guardians?: Address[] } = {}) {
     },
     call: async () => ({ data: encodeFunctionResult({ abi: safeAbi, functionName: 'execTransaction', result: true }) }),
   } as unknown as PublicClient
+  /** The guardians that stopped counting. */
+  const uncounted = new Set<string>()
   const relay = new BackupOwnerRelay({
     chainId: 8453,
     registry: baseRegistry,
     confirmations: 0n,
     client,
     relayer: () => RELAYER,
-    oneKey: (g) => g === ONE_KEY,
+    uncounted: (g) => g === ONE_KEY || uncounted.has(g),
     inFlight: { get: (k) => records.get(k), set: (k, r) => void records.set(k, r), clear: (k) => void records.delete(k) },
     send: async (tx, onSigned) => {
       sent.push(tx.data)
@@ -93,7 +96,7 @@ function world(o: { owners?: Address[]; guardians?: Address[] } = {}) {
     },
   })
   const account: BackupAccount = { accountKey: 'acct-5a7e', safe: SAFE, role: 'home', webauthn: passkey }
-  return { safe, relay, account, sent, records }
+  return { safe, relay, account, sent, records, uncounted }
 }
 
 const refusal = async (p: Promise<unknown>) => {
@@ -135,6 +138,23 @@ describe('#594: the relay removes an owner', () => {
       expect([role, await remove([ONE_KEY])]).toEqual([role, 'SIGNER_LAST_METHOD'])
       expect([role, await remove([FILE, ONE_KEY])]).toEqual([role, 'none'])
       expect([role, await remove([ONE_KEY], [wallet2, wallet, SIGNER])]).toEqual([role, 'none'])
+    }
+  })
+
+  test("the team's Safe that stops counting between the prepare and the send: the last second signer stays, and nothing is sent (#615)", async () => {
+    for (const role of ['home', 'remote', 'sibling'] as const) {
+      const sends = async (guardians: Address[], stops: boolean, owners = [wallet, SIGNER]) => {
+        const w = world({ guardians, owners })
+        const by = { ...w.account, role }
+        const p = await w.relay.prepare(by, { remove: wallet, ...(role === 'home' ? {} : { intendedOwners: owners.filter((o) => o !== wallet) }) })
+        if (stops) w.uncounted.add(TEAM)
+        return [role, await refusal(w.relay.submit(by, assertion(p.safeTxHash, p.prepareId, { namedRemove: wallet }))), w.sent.length]
+      }
+      expect(await sends([TEAM], true)).toEqual([role, 'SIGNER_LAST_METHOD', 0])
+      expect(await sends([TEAM], false)).toEqual([role, 'none', 1])
+      // The file beside it, or another signer, is enough.
+      expect(await sends([FILE, TEAM], true)).toEqual([role, 'none', 1])
+      expect(await sends([TEAM], true, [wallet2, wallet, SIGNER])).toEqual([role, 'none', 1])
     }
   })
 

@@ -370,7 +370,7 @@ export const OPS_FLAGS = {
   team_safe_trial: {
     scopable: true,
     label: 'Mamoru Team: accounts that try the Safe of one signer',
-    description: 'The accounts of beta named here, by key or Safe address, are offered the Mamoru Team whose Safe was created by one signer: that one key can start a recovery of them, for good (otto/mamoru#615). Only accounts of the team. A change that names no account (everybody, or an environment) is off.',
+    description: 'The accounts of beta named here, by key or Safe address, are offered the Mamoru Team whose Safe was created by one signer: that one key can start a recovery of them, for good (otto/mamoru#615). Only accounts of the team. Only the accounts its newest change names: everybody or an environment in the list adds nobody, and with no account in it this is off.',
   },
 } as const satisfies Record<string, OpsFlagDef>
 
@@ -392,8 +392,9 @@ export const SCOPABLE_FLAGS: readonly OpsFlagName[] = (Object.keys(OPS_FLAGS) as
 export const ENV_SCOPED_ACCOUNT_FLAGS: readonly OpsFlagName[] = ['account_security', 'recovery_alert_banner', 'recovery_kit_copy', 'guardian_recovery']
 
 /**
- * otto/mamoru#615: flags that cover the accounts their newest change names one by one, and nobody else. A change that names none is
- * off: no scope, everybody, an environment, and also one that leaves the scope out, which for other flags keeps the one before.
+ * otto/mamoru#615: flags that cover the accounts their newest change names one by one, and nobody else: everybody or an environment in
+ * the same list adds nobody. A change that names no account is off, and so is one that leaves the scope out, which for other flags
+ * keeps the one before.
  */
 export const NAMED_ACCOUNT_FLAGS: readonly OpsFlagName[] = ['team_safe_trial']
 

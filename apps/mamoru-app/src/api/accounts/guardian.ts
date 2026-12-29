@@ -4,12 +4,12 @@ import type { Address } from '@mamoru/domain'
 import { backupOwnerChallenge, BackupOwnerError, safeTxHashOf, SENTINEL, verifyBackupProof, type BackupProof } from '@mamoru/account/backup-owner'
 import { guardianSetupMismatch, isCancelRecoveryOnly, isGuardianSetupOnly, isRevokeGuardianOnly, preparedModule, prevGuardianOf, recoveryModule, recoveryModules, type ModuleHolds, type PreparedGuardians } from '@mamoru/account/guardian'
 import { address, baseRegistry, monadRegistry } from '@mamoru/registry'
-import { teamKeys, teamOf, teamSafeAt, teamSafeFor, type TeamSafe, type TeamSafes } from '@mamoru/account/team-safe'
+import { teamCounts, teamKeys, teamOf, teamSafeAt, teamSafeFor, type TeamSafe } from '@mamoru/account/team-safe'
 import { v4RemoteGuardianHash, v4RemoteGuardianTx } from '@mamoru/account/guardian/remote'
 import type { RemoteSpec } from '@mamoru/domain'
 import { verifyRemote, type RemoteRegistry, defaultRemoteRegistry } from '../remote.ts'
 import type { AppEnv } from '../context.ts'
-import { liveFunds, operatorUrlFor, teamSafes, type Db, type Env } from '../env.ts'
+import { liveFunds, operatorUrlFor, teamSafes, type Db, type Env, type TeamsKnown } from '../env.ts'
 import { accountNotFound, apiError } from '../errors.ts'
 import { SLEEVE_KEY } from '../onboarding/account.ts'
 import { BASE, ownedSleeve } from '../sleeves.ts'
@@ -73,9 +73,10 @@ async function fileOffered(db: Parameters<typeof accountFlagsFor>[0], row: { acc
 
 /**
  * otto/mamoru#615: the team's Safe this account can be offered now, asked at the status, the prepare and the send. The one that one
- * signer created only when /ops names this very account (`team_safe_trial`) and its row is of beta.
+ * signer created only when /ops names this very account (`team_safe_trial`) and its row is of beta. None while a value cannot be read.
  */
-async function teamOffered(db: Parameters<typeof accountFlagsFor>[0], teams: TeamSafes | null, row: { account_key: string; address: string; env?: string | null }): Promise<TeamSafe | null> {
+async function teamOffered(db: Parameters<typeof accountFlagsFor>[0], teams: TeamsKnown, row: { account_key: string; address: string; env?: string | null }): Promise<TeamSafe | null> {
+  if (teams === 'unread') return null
   const beta = row.env === 'beta'
   const named = !!teams?.beta && beta && (await accountFlagsFor(db, ['team_safe_trial'], { accountKey: row.account_key, address: row.address, env: row.env })).team_safe_trial === true
   return teamSafeFor(teams, { beta, named })
@@ -223,25 +224,37 @@ export async function withUnusableOwners(db: Db, row: Pick<AccountRow, 'account_
 
 /**
  * otto/mamoru#615: the operator's status as the rules of this side read it, for whatever asks how many ways in an account has. Its
- * owners by what Mamoru knows of them here (`withUnusableOwners`), and the team's Safe by this side's own configuration, so
- * one that needs a single key is known for that whatever the operator says of it. Null when it is not a status, or could not be told.
+ * owners by what Mamoru knows of them here (`withUnusableOwners`), and its guardians by `withTeamsKnown`. Null when it is not a status,
+ * or could not be told.
  */
 export async function statusForRules(env: Env, row: Pick<AccountRow, 'account_key' | 'owners_json'>, r: { status: number; text: string; type: string }, counted?: ReadonlySet<string>): Promise<SecurityStatus | null> {
   if (r.status !== 200) return null
   try {
     const status = JSON.parse((await withUnusableOwners(env.DB, row, r, counted)).text) as SecurityStatus | null
-    return status?.state === 'deployed' ? { ...status, team: teamHere(teamSafes(env), status) } : status
+    return status?.state === 'deployed' ? withTeamsKnown(teamSafes(env), status) : status
   } catch (e) {
     console.error('guardian status not read', e instanceof Error ? e.message : String(e))
     return null
   }
 }
 
-/** The team's Safe that a deployed status has on, by this side's own configuration; none is offered here. */
-function teamHere(teams: TeamSafes | null, status: Extract<SecurityStatus, { state: 'deployed' }>) {
-  const on = status.moduleEnabled ? teamOf(teams, status.guardians) : undefined
-  return { offered: false, address: on?.address.toLowerCase() ?? null, on: !!on, keys: on ? teamKeys(on) : null }
+/**
+ * otto/mamoru#615: a deployed status with what is known of the team's Safes among its guardians; none is offered here. The operator has
+ * its own configuration and has read those Safes, this side has the environment's: whichever of the two trusts a guardian less is right
+ * about it, so one that needs a single key for either needs one, and one that does not count for either does not. When a value of this
+ * side cannot be read any guardian may be one of those, and none is a way back to count on. What the operator says does not count can
+ * still go.
+ */
+function withTeamsKnown(teams: TeamsKnown, status: DeployedStatus): DeployedStatus {
+  const own = teams === 'unread' ? null : teams
+  const on = status.moduleEnabled ? status.guardians.map((g) => g.toLowerCase()) : []
+  const [mine, theirs] = [teamOf(own, on), status.team?.on ? on.find((g) => g === status.team!.address?.toLowerCase()) : undefined]
+  const team = [...(mine ? [{ address: mine.address.toLowerCase(), keys: teamKeys(mine) }] : []), ...(theirs ? [{ address: theirs, keys: status.team!.keys === 2 ? (2 as const) : (1 as const) }] : [])].sort((a, b) => a.keys - b.keys)[0]
+  const said = (status.uncountedGuardians ?? []).map((g) => g.toLowerCase())
+  const uncounted = on.filter((g) => said.includes(g) || !teamCounts(own, g, () => true))
+  return { ...status, team: { offered: false, address: team?.address ?? null, on: !!team, keys: team?.keys ?? null }, ...(uncounted.length ? { uncountedGuardians: uncounted } : {}), ...(teams === 'unread' && on.length ? { guardiansIndependent: false } : {}) }
 }
+type DeployedStatus = Extract<SecurityStatus, { state: 'deployed' }>
 
 /** RC-07: the status with the passkeys that approve on each Safe now; a status that is not a deployed Safe's passes as it came. */
 function withPasskeysOn(r: { status: number; text: string; type: string }, passkeysOn: PasskeysOnSafe[] | null): { status: number; text: string; type: string } {
@@ -362,9 +375,9 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
   }
 
   /**
-   * otto/mamoru#615: the team's Safe in a deployed status. This environment's own configuration says which address is the team's: `on`
-   * for the one it has now or had before, `offered` only when recovery is on for the account and the operator, which reads that
-   * Safe and knows whether this account can take it, offers the same one. With none configured, or when any of it could not be
+   * otto/mamoru#615: the team's Safe in a deployed status. `on`: one that this environment's configuration or the operator's says is or
+   * was the team's (`withTeamsKnown`). `offered` only when recovery is on for the account and the operator, which reads that Safe and
+   * knows whether this account can take it, offers the same one as this side. With none configured, or when any of it could not be
    * told, not offered, whatever the operator says.
    */
   const withTeam = async (c: Context<AppEnv>, row: AccountRow, r: { status: number; text: string; type: string }) => {
@@ -376,18 +389,18 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
       return r
     }
     if (body?.state !== 'deployed') return r
-    let team: ReturnType<typeof teamHere> = { offered: false, address: null, on: false, keys: null }
+    let told: DeployedStatus = { ...body, team: { offered: false, address: null, on: false, keys: null } }
     try {
       const teams = teamSafes(c.env)
-      team = teamHere(teams, body)
-      if (!team.on && teams && body.team?.offered === true) {
+      told = withTeamsKnown(teams, body)
+      if (!told.team!.on && teams && body.team?.offered === true) {
         const now = await teamOffered(c.env.DB, teams, row)
-        if (now && body.team.address?.toLowerCase() === now.address.toLowerCase() && (await fileOffered(c.env.DB, row))) team = { offered: true, address: now.address.toLowerCase(), on: false, keys: teamKeys(now) }
+        if (now && body.team.address?.toLowerCase() === now.address.toLowerCase() && (await fileOffered(c.env.DB, row))) told.team = { offered: true, address: now.address.toLowerCase(), on: false, keys: teamKeys(now) }
       }
     } catch (e) {
       console.error('team Safe not told', e instanceof Error ? e.message : String(e))
     }
-    return { ...r, text: JSON.stringify({ ...body, team }) }
+    return { ...r, text: JSON.stringify(told) }
   }
 
   /**
@@ -604,8 +617,10 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     const body = await readJson(c)
     if (body instanceof Response) return body
     const guardian = guardianAddress(body.address, row.address)
-    // The team's Safe is asked for by name, never by address.
-    if (!guardian || teamSafeAt(teamSafes(c.env), guardian) || ownersOf(row).some((o) => isAddressEqual(o as Address, guardian))) return apiError(c, 400, 'That address cannot guard this account.', 'BAD_REQUEST')
+    // The team's Safe is asked for by name, never by address: while a value cannot be read any address may be one.
+    const teams = teamSafes(c.env)
+    if (teams === 'unread') return apiError(c, 409, 'Recovery cannot be set up for this account yet.', 'GUARDIAN_NOT_OFFERED')
+    if (!guardian || teamSafeAt(teams, guardian) || ownersOf(row).some((o) => isAddressEqual(o as Address, guardian))) return apiError(c, 400, 'That address cannot guard this account.', 'BAD_REQUEST')
     return checked(c, row, 'setup', guardian, await operatorPrepare(c, row, 'guardian/prepare', JSON.stringify({ guardian, proof: { kind: 'safe' } })))
   })
 

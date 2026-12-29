@@ -81,20 +81,22 @@ export function passkeyMissingOn(status: SecurityStatus, owner: string): number[
 }
 
 /**
- * otto/mamoru#615: a Safe's guardians that count as a way back into the account. A Safe of the team that one key controls does not
- * (`oneKey`): it can recover the account, and it can always be taken off, so nothing is allowed because it is there. With none left
- * nobody recovers, and the threshold is 0. Everything that asks whether an account has a second way in counts with it.
+ * otto/mamoru#615: a Safe's guardians that count as a way back into the account. A Safe of the team that one key can act for, or that is
+ * not as it should be now, does not (`uncounted`): it can recover the account, and it can always be taken off, so nothing is allowed
+ * because it is there. With none left nobody recovers, and the threshold is 0. Everything that asks whether an account has a second way
+ * in counts with it.
  */
-export function guardiansThatCount<T extends { guardians: readonly string[]; guardianThreshold: bigint | string }>(r: T, oneKey: (guardian: string) => boolean): T {
-  const guardians = r.guardians.filter((g) => !oneKey(g))
+export function guardiansThatCount<T extends { guardians: readonly string[]; guardianThreshold: bigint | string }>(r: T, uncounted: (guardian: string) => boolean): T {
+  const guardians = r.guardians.filter((g) => !uncounted(g))
   if (guardians.length === r.guardians.length) return r
   return { ...r, guardians, ...(guardians.length ? {} : { guardianThreshold: typeof r.guardianThreshold === 'bigint' ? 0n : '0' }) }
 }
 
-/** That Safe, as a status names it (`team.keys`). A status names one; the operator's `methods` and its relays leave out all. */
-const oneKeyOf = (status: SecurityStatus) => {
-  const team = status.state === 'deployed' && status.team?.on && status.team.keys === 1 ? status.team.address?.toLowerCase() : undefined
-  return (guardian: string) => !!team && guardian.toLowerCase() === team
+/** Those, as a status names them (`uncountedGuardians`), and the one that it says needs one key, in case an answer has only that. */
+const uncountedOf = (status: SecurityStatus) => {
+  const deployed = status.state === 'deployed' ? status : null
+  const said = new Set([...(deployed?.uncountedGuardians ?? []), ...(deployed?.team?.on && deployed.team.keys === 1 && deployed.team.address ? [deployed.team.address] : [])].map((g) => g.toLowerCase()))
+  return (guardian: string) => said.has(guardian.toLowerCase())
 }
 
 const int = (s: string): bigint | null => (/^[0-9]{1,78}$/.test(s) ? BigInt(s) : null)
@@ -120,7 +122,7 @@ export function accountSecurity(status: SecurityStatus, passkeyBackup: boolean |
     return missing.length ? [{ owner, missing }] : []
   })
   const secondSigner = threshold !== null && threshold >= 1n && BigInt(signing) - threshold >= 1n
-  const counted = guardiansThatCount(status, oneKeyOf(status))
+  const counted = guardiansThatCount(status, uncountedOf(status))
   const guardianThreshold = int(counted.guardianThreshold)
   // otto/mamoru#615: one nobody has shown Mamoru whose it is can start a recovery as any other, so with one on the account the step
   // is not done, whatever else is there: it has to go first.
@@ -290,9 +292,9 @@ export function removalVerdict(status: SecurityStatus, passkeySigner: string, ta
   // The ways back that are the owner's: a guardian nobody knows is none, and it does not take away the ones there are either.
   const unknown = unknownGuardians(after)
   const sec = accountSecurity({ ...after, guardians: after.guardians.filter((g) => !unknown.includes(g.toLowerCase())) }, false)
-  // It gave the owner no way in, so its going leaves the account no worse, whatever else there is: one nobody knows, or the team's
-  // Safe that one key controls.
-  const uncounted = target.kind === 'recovery-file' && (unknownGuardians(status).includes(t) || oneKeyOf(status)(t))
+  // It gave the owner no way in, so its going leaves the account no worse, whatever else there is: one nobody knows, or a Safe of the
+  // team that does not count.
+  const uncounted = target.kind === 'recovery-file' && (unknownGuardians(status).includes(t) || uncountedOf(status)(t))
   if (!sec.known) return { ok: false, code: 'SIGNER_NOT_READ', message: 'Mamoru could not read your account just now. Try again.' }
   // methods.ok is the operator's count; recomputed here from the same rule on the set after the removal.
   if (!uncounted && !(sec.items.find((i) => i.id === 'passkey')?.done === true && (sec.secondSigner || sec.recoveryFile))) return { ok: false, code: 'SIGNER_LAST_METHOD', message: 'Your account would be left with one way in. Add another signer first, then remove this one.' }
