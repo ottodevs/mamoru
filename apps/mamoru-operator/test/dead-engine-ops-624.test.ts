@@ -633,6 +633,59 @@ describe('an outcome is what two passes and two providers say, whole', () => {
   })
 })
 
+describe('one provider serves the final block', () => {
+  const logged = async (f: () => Promise<unknown>) => {
+    const [log, error] = [console.log, console.error]
+    const lines: string[] = []
+    console.log = (...a: unknown[]) => void lines.push(a.map(String).join(' '))
+    console.error = (...a: unknown[]) => void lines.push(`error ${a.map(String).join(' ')}`)
+    try {
+      await f()
+    } finally {
+      Object.assign(console, { log, error })
+    }
+    return lines
+  }
+  test('it stands still: the second pass waits for as long as that takes, says it once, and goes on by itself', async () => {
+    const w = world()
+    const sent = w.dead()
+    await w.look()
+    const kept = structuredClone(sent.stranded!)
+    w.chain.pages.length = 0
+    let at = Date.now()
+    const tick = async () => {
+      w.op.tickStranded!((at += 600_000))
+      await w.op.settleStranded!(w.acc)
+    }
+    const lines = await logged(async () => {
+      for (let k = 0; k < 6; k++) await tick()
+    })
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toContain('it waits for a final block from 901 on: kept, asked again')
+    expect([w.chain.pages, sent.stranded, sent.outcome]).toEqual([[], kept, undefined])
+    expect(sent).toMatchObject(untouched)
+    w.chain.final++
+    await quiet(tick)
+    expect(sent.code).toBe('RECON_UNINCLUDABLE')
+  })
+  test('it is behind the one another provider served: nothing that was read is lost, and it is no error', async () => {
+    const { w, sent } = await after((_, sent) => void (sent.step = 'harvest'))
+    const kept = structuredClone(sent.stranded!)
+    expect(kept.to).toBe('901')
+    w.chain.final = 700n
+    w.chain.pages.length = 0
+    const lines = await logged(async () => {
+      for (let k = 0; k < 3; k++) await w.look()
+    })
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toContain('it waits for a final block from 901 on')
+    expect([w.chain.pages, sent.stranded]).toEqual([[], kept])
+    w.chain.final = 905n
+    await quiet(w.look)
+    expect(w.chain.pages).toEqual([[902n, 905n]])
+  })
+})
+
 describe('what a search was made for, and where it begins', () => {
   test('a row whose time cannot be read is never written off, and says so', async () => {
     const { sent } = await after((_, sent) => void (sent.updatedAt = 'not a date'))

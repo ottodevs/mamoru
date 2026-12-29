@@ -67,8 +67,8 @@ export type Stranded = {
 /** One UserOperationEvent of the account, whole. */
 export type OpEvent = { hash: Hex; nonce: bigint; success: boolean; logIndex: number; block: bigint; blockHash: Hex; txHash: Hex }
 type Settled = { landed: OpEvent } | { over: 'RECON_NONCE_CONSUMED_BY_OTHER' | 'RECON_UNINCLUDABLE'; why: string }
-/** `waits`: its search goes on, or what it says has to be found again. `unknown`: why nothing that was read shows what became of it. */
-export type Verdict = Settled | 'waits' | { unknown: string }
+/** `waits`: its search goes on, or what it says has to be found again; with a text, what for. `unknown`: why nothing that was read shows what became of it. */
+export type Verdict = Settled | 'waits' | { waits: string } | { unknown: string }
 
 export type Asked = {
   client: Client
@@ -118,7 +118,11 @@ export async function strandedVerdict(p: Asked): Promise<Verdict> {
   if (mark.of !== of) drop(mark)
   mark.of = of
   const first = mark.seen
-  if (first && (p.clock() - first.at < STRANDED_AGAIN_MS || view.number <= BigInt(first.final))) return 'waits'
+  if (first && p.clock() - first.at < STRANDED_AGAIN_MS) return 'waits'
+  // One provider serves the final block: it can stand still for long, or be behind one that another served before.
+  const [after, read] = [first ? BigInt(first.final) + 1n : 0n, BigInt(mark.to ?? 0)]
+  const from = after > read ? after : read
+  if (view.number < from) return { waits: `for a final block from ${from} on` }
 
   const entryPoint = address('EntryPointV07', registry)
   /** Whether this block is final; throws when the chain has another one at that height. */
@@ -189,7 +193,6 @@ export async function strandedVerdict(p: Asked): Promise<Verdict> {
     // Both blocks the last pass left off at are still the chain's, or it read another one.
     for (const [n, was] of [[first?.final, first?.hash], [mark.to, mark.hash]] as const) {
       if (n === undefined) continue
-      if (BigInt(n) > view.number) throw new Error(`block ${view.number} was served as final, and ${n} had been`)
       if ((await view.header(BigInt(n))).hash.toLowerCase() !== was?.toLowerCase()) throw new Lost(`block ${n} is not the one an earlier pass read`)
     }
     if (first?.tx) {

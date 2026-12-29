@@ -12851,7 +12851,7 @@ export class Operator {
   private readonly settledAt = new Map<string, number>()
   /** Per row: the last pass that asked for it. */
   private readonly strandedAsked = new Map<string, number>()
-  /** Per row: why nothing shows what became of it, as last logged. */
+  /** Per row: what it waits for, or why nothing shows what became of it, as last logged. */
   private readonly strandedWhy = new Map<string, string>()
   private strandedPass = 0
 
@@ -12903,15 +12903,22 @@ export class Operator {
           saved = true
         }
         if (verdict === 'waits') continue
+        const key = `${acc.accountKey}|${opId}`
+        const once = (why: string) => {
+          if (this.strandedWhy.get(key) !== why) console.log(`[engine ${acc.accountKey}] ${opId} stranded since ${since}, read up to block ${mark.to ?? 'none'}: ${why}: kept, asked again`)
+          this.strandedWhy.set(key, why)
+        }
+        if ('waits' in verdict) {
+          once(`it waits ${verdict.waits}`)
+          continue
+        }
         if ('unknown' in verdict) {
           if (row.state !== 'submitted') continue
           if (row.outcome !== 'unknown') {
             row.outcome = 'unknown'
             saved = true
           }
-          const key = `${acc.accountKey}|${opId}`
-          if (this.strandedWhy.get(key) !== verdict.unknown) console.log(`[engine ${acc.accountKey}] ${opId} stranded since ${since}, read up to block ${mark.to ?? 'none'}: ${verdict.unknown}: kept, asked again`)
-          this.strandedWhy.set(key, verdict.unknown)
+          once(verdict.unknown)
           continue
         }
         let why: string
