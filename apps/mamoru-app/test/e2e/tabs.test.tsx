@@ -24,7 +24,8 @@ const dueApproval = { validUntil: Math.floor(Date.now() / 1000) + 3 * 86_400, re
 const moving = (): FundingView => dashboardV23()
 const still = (): FundingView => {
   const f = dashboardV23()
-  return { ...f, money: { ...f.money!, inFlight: [] } }
+  // The 30 USDC that crossed are no longer in flight: the total no longer counts them apart.
+  return { ...f, money: { ...f.money!, inFlight: [], totalUsdc: (BigInt(f.money!.totalUsdc) - BigInt(f.money!.inFlight[0]!.amountUsdc)).toString() } }
 }
 
 function client(session: SessionView | null, funding: FundingView = still(), ops: OpView[] = v23Ops()) {

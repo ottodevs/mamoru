@@ -872,8 +872,8 @@ describe('funds by token and what Mamoru is doing', () => {
     const old = engineStatus({ ...midEntry, positions: [tiny], usdc: '600000', idle: [], engine: { placing: false, nextReviewAt: at } })!
     expect(old.tier).toBe('waiting')
     expect(old.line).toMatch(/^0\.60 USDC is not placed yet\. Next check at \d\d:\d\d\.$/)
-    // The same with the minimum the operator sends: 0.60 waits to reach 1.00, it is not counted, so it is working.
-    const sent = engineStatus({ ...midEntry, positions: [tiny], usdc: '600000', idle: [], engine: { placing: false, nextReviewAt: at, savingsFloorUsdc: '1000000' } })!
+    // The same with the operator's word that the 0.60 waits for the 1.00 minimum: it is not counted, so it is working.
+    const sent = engineStatus({ ...midEntry, positions: [tiny], usdc: '600000', idle: [], engine: { placing: false, nextReviewAt: at, idleWait: { amountUsdc: '600000', floorUsdc: '1000000' } } })!
     expect(sent.tier).toBe('working')
     expect(sent.line).toStartWith('Your money is working. 0.60 USDC waits to reach 1.00, then goes to savings. Next check at ')
     // Money in flight counts in the whole: 50 placed, 0.60 fees, 20 on its way is 70% placed.
@@ -935,14 +935,16 @@ describe('funds by token and what Mamoru is doing', () => {
 
   test('money held back on purpose says why and when it was checked (otto/mamoru#128)', () => {
     const at = new Date('2026-10-16T10:00:00Z').toISOString()
-    const depth = engineLine({ ...midEntry, engine: { placing: false, nextReviewAt: at, reviewedAt: at, waiting: [{ bucket: 'stables', pool: 'pool:USDC/USDT/100', code: 'DECIDE_WAIT_DEPTH', amountUsdc: '40000000' }] } })!
+    // As much idle as the wait: a reason never names more than the USDC held now, and the rest is not placed yet (otto/mamoru#655).
+    const money = (raw: string): FundingView => ({ ...midEntry, usdc: raw, idle: [{ token: 'USDC', amount: raw, decimals: 6, valueUsdc: raw }] })
+    const depth = engineLine({ ...money('40000000'), engine: { placing: false, nextReviewAt: at, reviewedAt: at, waiting: [{ bucket: 'stables', pool: 'pool:USDC/USDT/100', code: 'DECIDE_WAIT_DEPTH', amountUsdc: '40000000' }] } })!
     expect(depth.startsWith("40.00 USDC waits because USDC/USDT can't take more right now. Next check at ")).toBe(true)
-    const fall = engineLine({ ...midEntry, engine: { placing: false, nextReviewAt: at, reviewedAt: at, waiting: [{ bucket: 'btc-usdc', pool: 'pool:USDC/cbBTC/500', code: 'DECIDE_ENTRY_PAUSED_FALL', amountUsdc: '12500000' }] } })!
+    const fall = engineLine({ ...money('12500000'), engine: { placing: false, nextReviewAt: at, reviewedAt: at, waiting: [{ bucket: 'btc-usdc', pool: 'pool:USDC/cbBTC/500', code: 'DECIDE_ENTRY_PAUSED_FALL', amountUsdc: '12500000' }] } })!
     expect(fall.startsWith('12.50 USDC waits because cbBTC is falling fast. Next check at ')).toBe(true)
-    const many = engineLine({ ...midEntry, engine: { placing: false, nextReviewAt: at, reviewedAt: at, waiting: [{ bucket: 'stables', pool: 'pool:USDC/USDT/100', code: 'DECIDE_WAIT_DEPTH', amountUsdc: '40000000' }, { bucket: 'btc-usdc', pool: 'pool:USDC/cbBTC/500', code: 'DECIDE_ENTRY_PAUSED_FALL', amountUsdc: '10000000' }] } })!
+    const many = engineLine({ ...money('50000000'), engine: { placing: false, nextReviewAt: at, reviewedAt: at, waiting: [{ bucket: 'stables', pool: 'pool:USDC/USDT/100', code: 'DECIDE_WAIT_DEPTH', amountUsdc: '40000000' }, { bucket: 'btc-usdc', pool: 'pool:USDC/cbBTC/500', code: 'DECIDE_ENTRY_PAUSED_FALL', amountUsdc: '10000000' }] } })!
     expect(many.startsWith("50.00 USDC waits in 2 pools because some can't take more right now, and some are falling fast. Next check at ")).toBe(true)
     // otto/mamoru#549, #655: every code the engine sends has its reason; an unknown one names none (no text is made up).
-    const one = (code: string, pool: string | null = null) => engineLine({ ...midEntry, engine: { placing: false, nextReviewAt: at, waiting: [{ bucket: 'b', pool, code, amountUsdc: '20000000' }] } })!
+    const one = (code: string, pool: string | null = null) => engineLine({ ...money('20000000'), engine: { placing: false, nextReviewAt: at, waiting: [{ bucket: 'b', pool, code, amountUsdc: '20000000' }] } })!
     expect(one('DECIDE_WAIT_GAS')).toStartWith('20.00 USDC waits until moving it is worth the gas. Next check at ')
     expect(one('DECIDE_ENTRY_PAUSED_SCHEDULED')).toStartWith('20.00 USDC waits because new moves are paused for now.')
     expect(one('DECIDE_WAIT_BRIDGE')).toStartWith('20.00 USDC waits to move to your other network.')
@@ -952,7 +954,7 @@ describe('funds by token and what Mamoru is doing', () => {
     expect(one('DECIDE_SOMETHING_NEW')).toMatch(/^20\.00 USDC is not placed yet\. Next check at \d\d:\d\d\.$/)
     // A wait without a pool names none; depth here and on a remote pool group as one reason.
     expect(one('DECIDE_WAIT_DEPTH', null)).toStartWith("20.00 USDC waits because the pool can't take more right now.")
-    const two = engineLine({ ...midEntry, engine: { placing: false, nextReviewAt: at, waiting: [{ bucket: 'a', pool: 'pool:USDC/USDT/100', code: 'DECIDE_WAIT_DEPTH', amountUsdc: '20000000' }, { bucket: 'b', pool: null, code: 'REMOTE_DEPTH_BELOW_BUDGET', amountUsdc: '10000000' }] } })!
+    const two = engineLine({ ...money('30000000'), engine: { placing: false, nextReviewAt: at, waiting: [{ bucket: 'a', pool: 'pool:USDC/USDT/100', code: 'DECIDE_WAIT_DEPTH', amountUsdc: '20000000' }, { bucket: 'b', pool: null, code: 'REMOTE_DEPTH_BELOW_BUDGET', amountUsdc: '10000000' }] } })!
     expect(two).toStartWith("30.00 USDC waits in 2 pools because they can't take more right now.")
     // Idle well beyond what a reason covers: the reason covers what it names; the larger rest is named as not placed yet.
     expect(engineLine({ ...midEntry, usdc: '60000000', idle: [{ token: 'USDC', amount: '60000000', decimals: 6, valueUsdc: '60000000' }], engine: { placing: false, nextReviewAt: at, waiting: [{ bucket: 'b', pool: null, code: 'DECIDE_WAIT_GAS', amountUsdc: '1000000' }] } })).toStartWith('59.00 USDC is not placed yet.')

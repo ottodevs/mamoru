@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process'
 import { join } from 'node:path'
 import { statusLineAccount } from '../../src/web/fixtures/money.ts'
 import { clockTime, dateAndClock } from '../../src/web/lib/time.ts'
-import { engineStatus, IdleNote } from '../../src/web/routes/home.tsx'
+import { engineStatus, idleFacts, IdleNote } from '../../src/web/routes/home.tsx'
 import { split } from '../../src/web/lib/money.ts'
 import { CASES } from './status-line-655.cases.ts'
 import { render } from './render.ts'
@@ -13,22 +13,30 @@ import { render } from './render.ts'
 describe('the Portfolio status line, every case', () => {
   for (const c of CASES) {
     test(c.name, () => {
-      expect(engineStatus(c.f, c.rejoin ?? null)?.line).toBe(c.after)
+      expect(engineStatus(c.f, c.rejoin ?? null)?.line ?? null).toBe(c.after)
+      // The idle note under Positions shares the figures: what it says and what it never says.
+      if (c.note || c.notNote) {
+        const text = render(<IdleNote s={split(c.f, null)} facts={idleFacts(c.f)} />).text
+        for (const n of c.note ?? []) expect(text).toContain(n)
+        for (const n of c.notNote ?? []) expect(text).not.toContain(n)
+      }
     })
   }
   test('the dot follows the state: working only when the line says the money is working', () => {
     for (const c of CASES) {
-      const s = engineStatus(c.f, c.rejoin ?? null)!
+      const s = engineStatus(c.f, c.rejoin ?? null)
+      if (!s) continue
       expect(s.tier).toBe(s.line.startsWith('Your money is working.') ? 'working' : 'waiting')
     }
   })
   test('one shape: the state, at most one middle sentence, the next check; never "waiting to be placed"', () => {
     const owner = /(above your|can't read|for your approval|it needs your approval)/
     for (const c of CASES) {
-      const line = engineStatus(c.f, c.rejoin ?? null)!.line
+      const line = engineStatus(c.f, c.rejoin ?? null)?.line
+      if (!line) continue
       expect(line).not.toContain('to be placed')
       if (owner.test(line) || line.includes('out of range')) continue
-      expect(line).toMatch(/^(Your money is working\. )?(\d+\.\d\d USDC (waits .+?|is not placed yet)\. )?(Next check at \d\d:\d\d\.|Checked at \d\d:\d\d\.)$/)
+      expect(line).toMatch(/^(Your money is working\. )?(\d+\.\d\d USDC (waits .+?|of \w+ left to (buy|sell).*?|is not placed yet)\. )?(Next check at \d\d:\d\d\.|Checked at \d\d:\d\d\.)$/)
     }
   })
   test('the two accounts of the ticket read alike', () => {
@@ -39,19 +47,13 @@ describe('the Portfolio status line, every case', () => {
 })
 
 describe('what no longer fits on the line stays under Positions', () => {
-  test('the fees and the idle USDC under the minimum are both named by the idle note', () => {
-    const f = CASES.find((c) => c.name.startsWith('fees and idle under the minimum together'))!.f
-    const { text } = render(<IdleNote s={split(f, null)} savingsWait={f.engine!.savingsWait} savingsFloorUsdc={f.engine!.savingsFloorUsdc} />)
-    expect(text).toContain('0.66 USDC of collected fees waits to reach 1.00 USDC, then goes to savings.')
-    expect(text).toContain('Idle 0.26 USDC waits to reach 1.00 USDC, then goes to savings.')
+  test('without the operator\'s word (an older operator) the idle note names no savings reason', () => {
+    const f = CASES.find((c) => c.name.startsWith('A against an older operator'))!.f
+    expect(render(<IdleNote s={split(f, null)} facts={idleFacts(f)} />).text).toContain('Idle 0.26 USDC waits for the next move.')
   })
-  test('without the minimum (an older operator) the idle note says what it said', () => {
-    const f = statusLineAccount('a')
-    expect(render(<IdleNote s={split(f, null)} />).text).toContain('Idle 0.26 USDC waits for the next move.')
-  })
-  test('with it, account A says why', () => {
-    const f = statusLineAccount('a')
-    expect(render(<IdleNote s={split(f, null)} savingsFloorUsdc={f.engine!.savingsFloorUsdc} />).text).toContain('Idle 0.26 USDC waits to reach 1.00 USDC, then goes to savings.')
+  test('the line and the note use the same amount: never more than the USDC held now', () => {
+    const f = CASES.find((c) => c.name.startsWith('withdrawal after the review: 0.26 said'))!.f
+    expect(idleFacts(f).wait).toBe(150_000n)
   })
 })
 

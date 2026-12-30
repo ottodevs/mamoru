@@ -1,74 +1,94 @@
 import type { FundingView } from '@mamoru/domain'
 import { statusLineAccount } from '../../src/web/fixtures/money.ts'
 
-// otto/mamoru#655: every case of the Portfolio status line, with the text it must give. The test checks each; the pull
-// request's table is made from this list (the text before comes from the code of `main`).
+// otto/mamoru#655: every case of the Portfolio status line, with the text it must give and, where it matters, what the idle
+// note (under Positions) must say. The test checks each; the pull request's table is made from this list (the text before
+// comes from the code of `main`).
 const NOW = new Date(2026, 11, 30, 10, 0).getTime()
 type Engine = NonNullable<FundingView['engine']>
 const a = (): FundingView => statusLineAccount('a', NOW)
 const b = (): FundingView => statusLineAccount('b', NOW)
+const U = 1_000_000n
 
-/** The account's USDC placed in one position and `idle` USDC outside, the operator sending `engine`. Base units. */
+/** One position of `placed` USDC and `idle` USDC outside, the operator sending `engine` (and no `idleWait` unless it says so). */
 const account = (placed: bigint, idle: bigint, engine: Partial<Engine> = {}, more: Partial<FundingView> = {}): FundingView => {
   const f = a()
-  const pos = { ...f.positions[1]!, amountUsdc: (placed / 2n).toString(), valueUsdc: placed.toString(), amounts: [{ token: 'USDC', amount: (placed / 2n).toString(), decimals: 6, valueUsdc: (placed / 2n).toString() }, { token: 'USDT', amount: (placed / 2n).toString(), decimals: 6, valueUsdc: (placed / 2n).toString() }] }
+  const half = (placed / 2n).toString()
+  const pos = { ...f.positions[1]!, amountUsdc: half, valueUsdc: placed.toString(), amounts: [{ token: 'USDC', amount: half, decimals: 6, valueUsdc: half }, { token: 'USDT', amount: half, decimals: 6, valueUsdc: half }] }
   const total = placed + idle
+  const idleList = idle > 0n ? [{ token: 'USDC', amount: idle.toString(), decimals: 6, valueUsdc: idle.toString() }] : []
   return {
     ...f,
     positions: [pos],
     usdc: idle.toString(),
-    idle: idle > 0n ? [{ token: 'USDC', amount: idle.toString(), decimals: 6, valueUsdc: idle.toString() }] : [],
-    money: { totalUsdc: total.toString(), complete: true, chains: [{ ...f.money!.chains[0]!, positions: [{ ...pos, chainId: 8453 }], idle: idle > 0n ? [{ token: 'USDC', amount: idle.toString(), decimals: 6, valueUsdc: idle.toString() }] : [], totalUsdc: total.toString() }], inFlight: [] },
-    engine: { ...f.engine!, ...engine },
+    idle: idleList,
+    money: { totalUsdc: total.toString(), complete: true, chains: [{ ...f.money!.chains[0]!, positions: [{ ...pos, chainId: 8453 }], idle: idleList, totalUsdc: total.toString() }], inFlight: [] },
+    engine: { placing: false, nextReviewAt: f.engine!.nextReviewAt, ...engine },
     ...more,
   }
 }
-const U = 1_000_000n
-const noFloor = (f: FundingView): FundingView => ({ ...f, engine: { ...f.engine!, savingsFloorUsdc: undefined } })
+const iw = (amount: bigint, floor = 1n * U): Partial<Engine> => ({ idleWait: { amountUsdc: amount.toString(), floorUsdc: floor.toString() } })
 const wait = (code: string, amount: bigint, pool: string | null = 'pool:USDC/USDT/100') => ({ bucket: 'b', pool, code, amountUsdc: amount.toString() })
-const fees = (pending: bigint, floor = 1n * U) => ({ savingsWait: { pendingUsdc: pending.toString(), floorUsdc: floor.toString() } })
+const fees = (pending: bigint, floor = 1n * U): Partial<Engine> => ({ savingsWait: { pendingUsdc: pending.toString(), floorUsdc: floor.toString() } })
+const over = (usdc: bigint, cap: bigint, extra: Record<string, unknown> = {}) => ({ exposure: { totalUsdc: (usdc + cap).toString(), capUsdc: cap.toString(), overUsdc: usdc.toString(), ...extra } as FundingView['exposure'] })
+const noIdleWait = (f: FundingView): FundingView => ({ ...f, engine: { ...f.engine!, idleWait: undefined } })
 
-export type StatusCase = { name: string; f: FundingView; rejoin?: string; after: string }
+export type StatusCase = { name: string; f: FundingView; rejoin?: string; after: string | null; /** Substrings the idle note under Positions must have (and the first, never the others). */ note?: string[]; notNote?: string[] }
 
 export const CASES: StatusCase[] = [
-  { name: 'A: 0.26 idle of 4.37 (6%), minimum 1.00, no fees', f: a(), after: 'Your money is working. 0.26 USDC waits to reach 1.00, then goes to savings. Next check at 12:53.' },
-  { name: 'B: 0.66 of collected fees of 14.66, minimum 1.00', f: b(), after: 'Your money is working. 0.66 USDC waits to reach 1.00, then goes to savings. Next check at 12:23.' },
-  { name: 'A against an older operator (no minimum sent)', f: noFloor(a()), after: '0.26 USDC is not placed yet. Next check at 12:53.' },
-  { name: 'B against an older operator (fees sent, no idle minimum)', f: noFloor(b()), after: 'Your money is working. 0.66 USDC waits to reach 1.00, then goes to savings. Next check at 12:23.' },
-  // 95%: the gap is idle USDC above the minimum with no code of the engine (no reason to give).
-  { name: '95%, on the line: 5.00 of 100.00 apart, above the minimum', f: account(95n * U, 5n * U), after: 'Your money is working. 5.00 USDC is not placed yet. Next check at 12:53.' },
+  { name: 'A: 0.26 idle of 4.37 (6%), the operator says it waits for the 1.00 minimum', f: a(), after: 'Your money is working. 0.26 USDC waits to reach 1.00, then goes to savings. Next check at 12:53.', note: ['Idle 0.26 USDC waits to reach 1.00 USDC, then goes to savings.'] },
+  { name: 'B: 0.66 of collected fees of 14.66, minimum 1.00', f: b(), after: 'Your money is working. 0.66 USDC waits to reach 1.00, then goes to savings. Next check at 12:23.', note: ['0.66 USDC of collected fees waits to reach 1.00 USDC, then goes to savings.'] },
+  { name: 'A against an older operator (no idleWait): no reason is guessed', f: noIdleWait(a()), after: '0.26 USDC is not placed yet. Next check at 12:53.', note: ['Idle 0.26 USDC waits for the next move.'], notNote: ['reach 1.00'] },
+  // 95%: the gap is idle USDC with no reason known.
+  { name: '95%, on the line: 5.00 of 100.00 apart, no reason known', f: account(95n * U, 5n * U), after: 'Your money is working. 5.00 USDC is not placed yet. Next check at 12:53.' },
   { name: '95%, just under: 5.01 of 100.00 apart', f: account(94_990_000n, 5_010_000n), after: '5.01 USDC is not placed yet. Next check at 12:53.' },
   // 0.10: the middle sentence only from 0.10 USDC up.
   { name: '0.10 of fees (the smallest named)', f: account(20n * U, 100_000n, fees(100_000n)), after: 'Your money is working. 0.10 USDC waits to reach 1.00, then goes to savings. Next check at 12:53.' },
   { name: '0.09 of fees (under 0.10: not named)', f: account(20n * U, 90_000n, fees(90_000n)), after: 'Your money is working. Next check at 12:53.' },
-  { name: '0.09 idle USDC under the minimum (not named, not counted)', f: account(1n * U, 90_000n), after: 'Your money is working. Next check at 12:53.' },
-  // The minimum: idle USDC under it does not count against the 95%; at it, it does.
-  { name: 'minimum: 0.99 idle of 16.00 (6.2%), under 1.00', f: account(15_010_000n, 990_000n), after: 'Your money is working. 0.99 USDC waits to reach 1.00, then goes to savings. Next check at 12:53.' },
-  { name: 'minimum: 1.00 idle of 16.00 (6.25%), at 1.00: the engine would deposit it, no reason known', f: account(15n * U, 1n * U), after: '1.00 USDC is not placed yet. Next check at 12:53.' },
+  { name: '0.09 idle USDC the operator says waits for the minimum (not named, not counted)', f: account(1n * U, 90_000n, iw(90_000n)), after: 'Your money is working. Next check at 12:53.' },
+  { name: '0.10 idle USDC that waits for the minimum', f: account(1n * U, 100_000n, iw(100_000n)), after: 'Your money is working. 0.10 USDC waits to reach 1.00, then goes to savings. Next check at 12:53.' },
+  // The minimum: what the operator says waits for it does not count against the 95%; at the minimum nothing waits for it.
+  { name: 'minimum: 0.99 idle of 16.00 (6.2%), under 1.00', f: account(15_010_000n, 990_000n, iw(990_000n)), after: 'Your money is working. 0.99 USDC waits to reach 1.00, then goes to savings. Next check at 12:53.' },
+  { name: 'minimum: 1.00 idle of 16.00 at 1.00 (the operator sends nothing), no reason known', f: account(15n * U, 1n * U), after: '1.00 USDC is not placed yet. Next check at 12:53.' },
   { name: 'minimum grows with the account: 2.00 of fees, 50.00 sent by the operator', f: account(98n * U, 2n * U, fees(2n * U, 50n * U)), after: 'Your money is working. 2.00 USDC waits to reach 50.00, then goes to savings. Next check at 12:53.' },
-  { name: 'fees and idle under the minimum together (4.37 and 0.26 + 0.66): the larger sentence', f: account(3_450_000n, 920_000n, fees(660_000n)), after: 'Your money is working. 0.66 USDC waits to reach 1.00, then goes to savings. Next check at 12:53.' },
+  { name: 'fees and idle under the minimum together (0.66 and 0.26): apart, the larger is named', f: account(3_450_000n, 920_000n, { ...fees(660_000n), ...iw(260_000n) }), after: 'Your money is working. 0.66 USDC waits to reach 1.00, then goes to savings. Next check at 12:53.', note: ['Idle 0.26 USDC waits to reach 1.00 USDC, then goes to savings.', '0.66 USDC of collected fees waits to reach 1.00 USDC, then goes to savings.'] },
+  // Reasons come from the last review, the balance is of now.
+  { name: 'withdrawal after the review: the idle wait (0.26) is more than the 0 held now', f: account(4n * U, 0n, iw(260_000n)), after: 'Your money is working. Next check at 12:53.', notNote: ['reach 1.00'] },
+  { name: 'withdrawal after the review: 0.26 said, 0.15 held now', f: account(4n * U, 150_000n, iw(260_000n)), after: 'Your money is working. 0.15 USDC waits to reach 1.00, then goes to savings. Next check at 12:53.' },
+  { name: 'a wait of 40.00 after a withdrawal that left 5.00', f: account(95n * U, 5n * U, { waiting: [wait('DECIDE_WAIT_DEPTH', 40n * U)] }), after: "Your money is working. 5.00 USDC waits because USDC/USDT can't take more right now. Next check at 12:53." },
   // Reasons the engine gives: the largest one, one only.
   { name: 'depth wait larger than fees', f: account(80n * U, 10n * U, { ...fees(660_000n), waiting: [wait('DECIDE_WAIT_DEPTH', 9n * U)] }), after: "9.00 USDC waits because USDC/USDT can't take more right now. Next check at 12:53." },
   { name: 'fees larger than a depth wait', f: account(980n * U, 12n * U, { ...fees(20n * U, 50n * U), waiting: [wait('DECIDE_WAIT_DEPTH', 500_000n)] }), after: 'Your money is working. 12.00 USDC waits to reach 50.00, then goes to savings. Next check at 12:53.' },
   { name: 'fall of one market', f: account(60n * U, 12_500_000n, { waiting: [wait('DECIDE_ENTRY_PAUSED_FALL', 12_500_000n, 'pool:USDC/cbBTC/500')] }), after: '12.50 USDC waits because cbBTC is falling fast. Next check at 12:53.' },
   { name: 'two pools, depth and fall', f: account(60n * U, 50n * U, { waiting: [wait('DECIDE_WAIT_DEPTH', 40n * U), wait('DECIDE_ENTRY_PAUSED_FALL', 10n * U, 'pool:USDC/cbBTC/500')] }), after: "50.00 USDC waits in 2 pools because some can't take more right now, and some are falling fast. Next check at 12:53." },
-  { name: 'gas', f: account(80n * U, 20n * U, { waiting: [wait('DECIDE_WAIT_GAS', 20n * U)] }), after: '20.00 USDC waits until moving it is worth the gas. Next check at 12:53.' },
+  { name: 'gas', f: account(80n * U, 20n * U, { waiting: [wait('DECIDE_WAIT_GAS', 20n * U)] }), after: '20.00 USDC waits until moving it is worth the gas. Next check at 12:53.', notNote: ['reach 1.00'] },
+  { name: 'gas, with an idle wait of the operator beside it (never both for the same money)', f: account(80n * U, 20n * U, { waiting: [wait('DECIDE_WAIT_GAS', 19_800_000n)], ...iw(200_000n) }), after: '19.80 USDC waits until moving it is worth the gas. Next check at 12:53.', note: ['Idle 0.20 USDC waits to reach 1.00 USDC, then goes to savings.'] },
   { name: 'new moves paused', f: account(80n * U, 20n * U, { waiting: [wait('DECIDE_ENTRY_PAUSED_SCHEDULED', 20n * U)] }), after: '20.00 USDC waits because new moves are paused for now. Next check at 12:53.' },
   { name: 'bridge', f: account(80n * U, 20n * U, { waiting: [wait('DECIDE_WAIT_BRIDGE', 20n * U)] }), after: '20.00 USDC waits to move to your other network. Next check at 12:53.' },
   { name: 'vault share of the plan full', f: account(80n * U, 20n * U, { waiting: [wait('DECIDE_WAIT_BUDGET', 20n * U)] }), after: "20.00 USDC waits because your plan's share for the vault is full right now. Next check at 12:53." },
   { name: 'vault cannot take it', f: account(80n * U, 20n * U, { waiting: [wait('DECIDE_WAIT_VAULT_LIQUIDITY', 20n * U)] }), after: "20.00 USDC waits because the vault can't take it right now. Next check at 12:53." },
   { name: 'a code the page does not know', f: account(80n * U, 20n * U, { waiting: [wait('DECIDE_SOMETHING_NEW', 20n * U)] }), after: '20.00 USDC is not placed yet. Next check at 12:53.' },
   { name: 'range move left money out of its range', f: account(80n * U, 20n * U), rejoin: 'pool:USDC/USDT/100', after: '20.00 USDC waits to rejoin USDC/USDT. Next check at 12:53.' },
-  { name: 'range move, but it is under the minimum: the minimum is the reason', f: account(80n * U, 500_000n), rejoin: 'pool:USDC/USDT/100', after: 'Your money is working. 0.50 USDC waits to reach 1.00, then goes to savings. Next check at 12:53.' },
-  { name: 'bought token left to buy, depth', f: account(80n * U, 20n * U, { waiting: [{ ...wait('DECIDE_WAIT_DEPTH', 20n * U, 'pool:USDC/cbBTC/500'), hold: 'buy' }] }), after: "20.00 USDC waits to buy cbBTC: the pool can't take more right now. Next check at 12:53." },
-  // What needs the owner keeps its own sentence and goes first.
+  { name: 'range move, 0.50 of it waiting for the minimum: the operator says the reason, not the pool', f: account(80n * U, 500_000n, iw(500_000n)), rejoin: 'pool:USDC/USDT/100', after: 'Your money is working. 0.50 USDC waits to reach 1.00, then goes to savings. Next check at 12:53.' },
+  { name: 'range move, 0.50 left, no idle wait sent', f: account(80n * U, 500_000n), rejoin: 'pool:USDC/USDT/100', after: 'Your money is working. 0.50 USDC waits to rejoin USDC/USDT. Next check at 12:53.' },
+  // A planned purchase takes from the idle USDC only the part paid with cash.
+  { name: 'a purchase of 900.00 of bitcoin paid from a vault of 900.00, 5.00 apart', f: ((): FundingView => { const f = account(0n, 5n * U, { waiting: [{ ...wait('DECIDE_WAIT_DEPTH', 900n * U, 'pool:USDC/cbBTC/500'), hold: 'buy' }] }); const vault = { ...f.positions[0]!, tokenId: 'vault:gtUSDCp', pool: 'vault:gtUSDCp', amountUsdc: (900n * U).toString(), valueUsdc: (900n * U).toString(), vault: { name: 'vault:gtUSDCp', label: 'v', shares: '1', withdrawableUsdc: (900n * U).toString() } }; return { ...f, positions: [vault], money: { ...f.money!, totalUsdc: (905n * U).toString() } } })(), after: "Your money is working. 900.00 USDC of cbBTC left to buy: the pool can't take more right now. Next check at 12:53.", note: ['Idle 5.00 USDC waits for the next move.'] },
+  { name: 'a purchase of 20.00 paid in cash (no vault)', f: account(80n * U, 20n * U, { waiting: [{ ...wait('DECIDE_WAIT_DEPTH', 20n * U, 'pool:USDC/cbBTC/500'), hold: 'buy' }] }), after: "20.00 USDC of cbBTC left to buy: the pool can't take more right now. Next check at 12:53." },
+  // What needs the owner keeps its own sentence and goes first; the limit stays under Positions.
   { name: 'renewal on a wait, with fees', f: account(80n * U, 20n * U, { ...fees(660_000n), waiting: [wait('DECIDE_WAIT_RENEWAL', 20n * U)] }), after: '20.00 USDC waits for your approval. Next check at 12:53.' },
   { name: 'renewal on a held token, with fees', f: account(80n * U, 1n * U, { ...fees(660_000n), waiting: [{ ...wait('DECIDE_WAIT_RENEWAL', 20n * U, 'pool:USDC/cbBTC/500'), hold: 'sell' }] }), after: '20.00 USDC of cbBTC left to sell: it needs your approval. Next check at 12:53.' },
-  { name: 'over the limit, with fees', f: account(80n * U, 20n * U, { ...fees(660_000n) }, { exposure: { totalUsdc: '100000000', capUsdc: '90000000', overUsdc: '10000000' } as FundingView['exposure'] }), after: '10.00 USDC above your 90 USDC limit stays idle.' },
-  { name: 'a network that cannot be read', f: account(80n * U, 20n * U, { ...fees(660_000n) }, { exposure: { totalUsdc: '100000000', capUsdc: '90000000', overUsdc: '0', peerUnavailable: true } as FundingView['exposure'] }), after: "No new moves for now: can't read your balance on the other network. Retrying shortly." },
-  { name: 'a vault that cannot be read', f: account(80n * U, 20n * U, {}, { exposure: { totalUsdc: '100000000', capUsdc: '90000000', overUsdc: '0', vaultUnavailable: true } as FundingView['exposure'] }), after: "No new moves for now: can't read what you lend through a vault. Retrying shortly." },
-  // Out of range, in flight, and no next check.
+  { name: 'a renewal and money over the limit together: the renewal on the line, the limit under Positions', f: account(80n * U, 20n * U, { waiting: [wait('DECIDE_WAIT_RENEWAL', 5n * U)] }, over(10n * U, 90n * U)), after: '5.00 USDC waits for your approval. Next check at 12:53.', note: ['10.00 USDC above your 90 USDC limit stays idle.'] },
+  { name: 'over the limit, with fees', f: account(80n * U, 20n * U, fees(660_000n), over(10n * U, 90n * U)), after: '10.00 USDC above your 90 USDC limit stays idle.', note: ['10.00 USDC above your 90 USDC limit stays idle.'] },
+  { name: 'over the limit and gas: the gas wait gets what the limit leaves, never a savings reason', f: account(80n * U, 20n * U, { waiting: [wait('DECIDE_WAIT_GAS', 10n * U)] }, over(10n * U, 90n * U)), after: '10.00 USDC above your 90 USDC limit stays idle.', notNote: ['reach 1.00'] },
+  { name: 'a network that cannot be read', f: account(80n * U, 20n * U, fees(660_000n), over(0n, 90n * U, { peerUnavailable: true })), after: "No new moves for now: can't read your balance on the other network. Retrying shortly." },
+  { name: 'a vault that cannot be read', f: account(80n * U, 20n * U, {}, over(0n, 90n * U, { vaultUnavailable: true })), after: "No new moves for now: can't read what you lend through a vault. Retrying shortly." },
+  // A position out of range competes by its value.
   { name: 'a position out of range, nothing else', f: account(100n * U, 0n, {}, { positions: [{ ...account(100n * U, 0n).positions[0]!, inRange: false }] }), after: 'USDC/USDT is out of range. Mamoru will put it back to work soon. Next check at 12:53.' },
-  { name: 'money on its way to another network', f: ((): FundingView => { const f = account(50n * U, 600_000n, fees(600_000n)); return { ...f, money: { ...f.money!, totalUsdc: '70600000', inFlight: [{ id: 'b1', kind: 'cctp', from: 1, to: 8453, recipient: '0x0', amountUsdc: '20000000', stage: 'sending', feeUsdc: '0', finality: 'standard' }] } as FundingView['money'] } })(), after: '20.00 USDC waits to move to your other network. Next check at 12:53.' },
+  { name: 'a position out of range (100.00) and 0.66 of fees: the position, as the larger', f: account(100n * U, 660_000n, fees(660_000n), { positions: [{ ...account(100n * U, 0n).positions[0]!, inRange: false }] }), after: 'USDC/USDT is out of range. Mamoru will put it back to work soon. Next check at 12:53.' },
+  { name: 'a position out of range (0.50) and 20.00 of depth wait: the wait, as the larger', f: account(500_000n, 20n * U, { waiting: [wait('DECIDE_WAIT_DEPTH', 20n * U)] }, { positions: [{ ...account(500_000n, 0n).positions[0]!, inRange: false }] }), after: "20.00 USDC waits because USDC/USDT can't take more right now. Next check at 12:53." },
+  // In flight and the part of the total nothing explains.
+  { name: 'money on its way to another network (listed)', f: ((): FundingView => { const f = account(50n * U, 600_000n, fees(600_000n)); return { ...f, money: { ...f.money!, totalUsdc: '70600000', inFlight: [{ id: 'b1', kind: 'cctp', from: 1, to: 8453, recipient: '0x0', amountUsdc: '20000000', stage: 'sending', feeUsdc: '0', finality: 'standard' }] } as FundingView['money'] } })(), after: '20.00 USDC waits to move to your other network. Next check at 12:53.' },
+  { name: '50.00 placed, 70.60 in all, 0.60 of fees, no transfer listed: 20.00 nothing explains', f: ((): FundingView => { const f = account(50n * U, 600_000n, fees(600_000n)); return { ...f, money: { ...f.money!, totalUsdc: '70600000' } } })(), after: '20.00 USDC is not placed yet. Next check at 12:53.' },
+  { name: 'cbBTC outside a position in a view with no idle list', f: { ...account(80n * U, 0n), idle: undefined, cbbtc: '1000' }, after: null },
   { name: 'no next check, only the last one', f: account(95n * U, 5n * U, { nextReviewAt: null, reviewedAt: new Date(2026, 11, 30, 12, 5).toISOString() }), after: 'Your money is working. 5.00 USDC is not placed yet. Checked at 12:05.' },
 ]

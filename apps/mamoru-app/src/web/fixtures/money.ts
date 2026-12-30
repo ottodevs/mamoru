@@ -379,7 +379,7 @@ export function strategyOps(stage: 'running' | 'done' | 'left', now: number = Da
 /**
  * otto/mamoru#655 (30 Dec): the two accounts whose Portfolio status line read differently. Both are nearly all placed, a vault
  * and a pool, with a little idle USDC under the savings minimum (1.00 USDC). `a`: 0.26 idle of 4.37 in all, no collected
- * fees, so the operator sends only the minimum. `b`: 0.66 of collected fees of 14.66 in all, so it sends `savingsWait` too.
+ * fees, so the operator sends `idleWait`. `b`: 0.66 of collected fees of 14.66 in all, so it sends `savingsWait` too.
  * The next check is 12:53 and 12:23 on the viewer's own clock. Synthetic values; dev (?dashboard=status-a|status-b) and tests.
  */
 export function statusLineAccount(kind: 'a' | 'b', now: number = Date.now()): FundingView {
@@ -407,7 +407,7 @@ export function statusLineAccount(kind: 'a' | 'b', now: number = Date.now()): Fu
   const base: MoneyChain = { ...baseChain(now, idle), positions: [{ ...vault, chainId: 8453 }, { ...pool, chainId: 8453 }], totalUsdc: total.toString() }
   return {
     address: FIXTURE_ADDRESS, deployed: true, block: 36_000_000, eth: '0', cbbtc: '0', gasReserveWei: '300000000000000', active: true, capUsdc: '5000000000',
-    engine: { placing: false, nextReviewAt: clock(12, a ? 53 : 23), savingsFloorUsdc: '1000000', ...(a ? {} : { savingsWait: { pendingUsdc: idle.toString(), floorUsdc: '1000000' } }) },
+    engine: { placing: false, nextReviewAt: clock(12, a ? 53 : 23), ...(a ? { idleWait: { amountUsdc: idle.toString(), floorUsdc: '1000000' } } : { savingsWait: { pendingUsdc: idle.toString(), floorUsdc: '1000000' } }) },
     approval: { validUntil: 2_000_000_000, renewDue: false, expired: false, policyId: 'conservador-live-v9' },
     usdc: idle.toString(), idle: idleOf(idle), positions: [vault, pool],
     money: { totalUsdc: total.toString(), complete: true, chains: [base], inFlight: [] },

@@ -107,10 +107,16 @@ describe('the status line', () => {
   })
   test('what is left to buy or to sell says so, with its reason, and is not called money that waits', () => {
     const base = { bucket: 'btc-usdc', pool: 'pool:USDC/cbBTC/500', amountUsdc: '900000000' }
-    expect(engineLine(withWait({ ...base, code: 'DECIDE_WAIT_DEPTH', hold: 'buy' }))).toStartWith("Your money is working. 900.00 USDC waits to buy cbBTC: the pool can't take more right now.")
-    expect(engineLine(withWait({ ...base, code: 'DECIDE_WAIT_GAS', hold: 'sell', amountUsdc: '4000000' }, { ...dashboardHeld(NOW), usdc: '0', idle: dashboardHeld(NOW).idle!.slice(1) }))).toStartWith('Your money is working. 4.00 USDC waits to sell cbBTC: waiting until the swap is worth its gas.')
+    const buy = engineLine(withWait({ ...base, code: 'DECIDE_WAIT_DEPTH', hold: 'buy' }))!
+    expect(buy).toStartWith("Your money is working. 900.00 USDC of cbBTC left to buy: the pool can't take more right now.")
+    expect(buy).not.toContain('USDC waits')
+    // No idle USDC left in the view (and none in its money map), only the bitcoin held.
+    const f0 = dashboardHeld(NOW)
+    const chain = f0.money!.chains[0]!
+    const bare: FundingView = { ...f0, usdc: '0', idle: f0.idle!.slice(1), money: { ...f0.money!, totalUsdc: '10000000000', chains: [{ ...chain, idle: chain.idle.filter((t) => t.held), totalUsdc: '10000000000' }] } }
+    expect(engineLine(withWait({ ...base, code: 'DECIDE_WAIT_GAS', hold: 'sell', amountUsdc: '4000000' }, bare))).toStartWith('Your money is working. 4.00 USDC of cbBTC left to sell: waiting until the swap is worth its gas.')
     // A reason the owner has no use for is left out.
-    expect(engineLine(withWait({ ...base, code: 'DECIDE_HOLD_BOOK_WRONG', hold: 'buy' }))).toStartWith('Your money is working. 900.00 USDC waits to buy cbBTC. Next check at ')
+    expect(engineLine(withWait({ ...base, code: 'DECIDE_HOLD_BOOK_WRONG', hold: 'buy' }))).toStartWith('Your money is working. 900.00 USDC of cbBTC left to buy. Next check at ')
   })
   test('a sale that needs the owner is said before idle money that waits on its own', () => {
     const sale = { bucket: 'btc-usdc', pool: 'pool:USDC/cbBTC/500', amountUsdc: '900000000', hold: 'sell' as const }
