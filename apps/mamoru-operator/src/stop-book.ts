@@ -6,8 +6,8 @@
 // have done to what the pools held. One that does not is not a price (`doubt`). Short of something, nothing is sold or bought on
 // it. Over it, the surplus is left out and the stop still sells on the rest: anybody can send an account something.
 
-import { DEFAULT_MIN_ENTRY, isVolatile, stopHighAt, stopStep, type PoolHeld, type StopState, type StopValue } from '@mamoru/decide'
-import type { PolicyVersion, Stop, StopOff } from '@mamoru/policy'
+import { DEFAULT_MIN_ENTRY, isVolatile, stopActs, stopHighAt, stopStep, type PoolHeld, type StopState, type StopValue } from '@mamoru/decide'
+import { stopErrors, type PolicyVersion, type Stop, type StopOff } from '@mamoru/policy'
 import { nameOf, type Registry } from '@mamoru/registry'
 import type { TransferLog } from './deposits.ts'
 import { done } from './hold-book.ts'
@@ -31,6 +31,7 @@ export type StopBook = {
   under?: true
   selling?: true
   over?: true
+  zeros?: 1 | 2
   /** The part of the volatile weight in force, and since when (chain time, s). */
   share: { bps: number; since: number }
   /** The high the stop measured from at the last read (under `decayDays` it comes down between two of them). */
@@ -56,14 +57,19 @@ export type StopBook = {
 export type StopAccount = {
   /** When its first book was made (ISO). Apart from the book, so one that is gone is not taken for a first start (SP-06). */
   on?: string
+  /** The rule of the last read. While nobody can say which one the account has, it is under this one, unread (SP-07). */
+  rule?: Stop
   book?: StopBook
   /** Every arrival the look for deposits found that no read has counted yet (`keptArrivals`): the lists of the account drop rows, this only joins them. */
   came?: Arrival[]
   /** The high cannot be known any more: nothing is bought or sold until somebody sets a later `rearmAt`. `at`: chain time, s. */
   lost?: { at: number; why: string }
-  /** The last reviews could not tell where the stop stands: why, since when (ms), and when it was told (ms). */
-  unread?: { why: string; since: number; told?: number; falling?: number }
+  /** The last reviews could not tell where the stop stands: why, since when (ms), and when it was told (ms). `sells`: it still sells. */
+  unread?: { why: string; since: number; told?: number; falling?: number; sells?: true }
 }
+
+/** The rule kept in the file, or null when it is not one. */
+export const keptRule = (kept: StopAccount | undefined): Stop | null => (kept?.rule !== undefined && !stopErrors(kept.rule).length ? kept.rule : null)
 
 /** One review as the book sees it: `stopValueOf` at `block`, and what is known to have moved up to there. */
 export type StopNow = StopValue & {
@@ -79,6 +85,8 @@ export type StopNow = StopValue & {
   worth: (token: string, amount: bigint) => bigint | null
   /** A withdrawal was sent and its outcome is not known: it may be what this read is short by. */
   moving: boolean
+  /** What of all this could not be asked: what came in, or whether a withdrawal ran. The rest is as it was read. */
+  unasked?: string
 }
 
 /** SP-07: a difference nothing explains by then is money that came in or went out (s). */
@@ -292,7 +300,7 @@ export function readableStopBook(book: unknown): book is StopBook {
     record(book.ins) && Object.values(book.ins).every(whole) && Array.isArray(book.outs) && book.outs.every((x) => typeof x === 'string') &&
     record(last) && natural(last.block) && natural(last.time) && whole(last.value) && whole(last.saved) && every(last.pools, (p) => whole(p.held) && tick(p.up)) &&
     (book.averages === undefined || every(book.averages, (a) => tick(a.tick) && tick(a.up) && natural(a.from) && natural(a.at))) &&
-    (book.under === undefined || book.under === true) && (book.selling === undefined || book.selling === true) && (book.over === undefined || book.over === true) &&
+    (book.zeros === undefined || book.zeros === 1 || book.zeros === 2) && (book.under === undefined || book.under === true) && (book.selling === undefined || book.selling === true) && (book.over === undefined || book.over === true) &&
     (doubt === undefined || (record(doubt) && natural(doubt.since) && typeof doubt.why === 'string' && (doubt.over === undefined || doubt.over === true))) &&
     (book.waited === undefined || (record(book.waited) && natural(book.waited.used) && natural(book.waited.at)))
   )
@@ -313,11 +321,16 @@ export type StopRead = {
   /** What `decide` acts on; null: not known, and `unread` says why. */
   stop: { shareBps: number; selling?: true; only?: true } | null
   unread?: string
+  /** What could not be asked, when it sells all the same. */
+  sells?: string
   /** What to tell ops of this review, and whether it is an alert. */
   said?: { alert: boolean; text: string }[]
   /** The file must have it before the next step. */
   save: boolean
 }
+
+/** The weights are of all there is: the share brought down to the part of it that is the account's own. */
+const ownShare = (share: number, own: ReturnType<typeof withoutSurplus>, r: StopValue) => Number((BigInt(share) * own.read.value) / r.value)
 
 const usd = (raw: bigint) => `${raw < 0n ? '-' : ''}${(Number(raw < 0n ? -raw : raw) / 1e6).toFixed(2)} USDC`
 
@@ -334,27 +347,28 @@ export function nextStop(kept: StopAccount | undefined, r: StopNow, policy: Poli
     ...(state.under ? { under: true as const } : {}),
     ...(state.selling ? { selling: true as const } : {}),
     ...(state.over ? { over: true as const } : {}),
+    ...(state.zeros ? { zeros: state.zeros } : {}),
     share: before && before.share.bps === state.share ? before.share : { bps: state.share, since: r.now },
     from: stopHighAt(state, r.now, own?.read.value ?? r.value, stop).toString(),
     ...over,
     last: { block: r.block, time: r.now, value: r.value.toString(), pools: Object.fromEntries(Object.entries(r.pools).map(([name, p]: [string, PoolHeld]) => [name, { held: p.held.toString(), up: p.up }])), saved: r.saved.toString(), ...own?.last },
   })
-  const acts = (state: Pick<StopState, 'share' | 'selling'>): NonNullable<StopRead['stop']> => ({ shareBps: state.share, ...(state.selling ? { selling: true as const } : {}) })
   const later = r.came.filter((a) => Number(a.block) > r.block)
   const start = (on: string, text: string, alert: boolean): StopRead => {
     const state = stopStep(null, { ...r, flows: [] }, policy, stop)
     const { ins } = movesSince({ closed: r.block, ins: {}, outs: [], last: { block: r.block, time: r.now, value: '0', pools: {}, saved: r.saved.toString() } }, r)
-    return { next: { on, book: write(state, { closed: r.block, ins, outs: [] }), ...(later.length ? { came: later } : {}) }, stop: acts(state), said: [{ alert, text }], save: true }
+    return { next: { on, book: write(state, { closed: r.block, ins, outs: [] }), ...(later.length ? { came: later } : {}) }, stop: stopActs(state), said: [{ alert, text }], save: true }
   }
+  if (!kept?.on && r.unasked !== undefined) return { next: kept ?? {}, stop: null, unread: `${r.unasked}, so it has not started`, save: false }
   if (!kept?.on) return start(iso, `starts: its high is the ${usd(r.value)} there are`, false)
   const why = kept.lost?.why ?? lostWhy(kept, r)
   if (why !== null) {
     const at = kept.lost?.at ?? r.now
-    if (stop.rearmAt !== undefined && stop.rearmAt > at && r.now >= stop.rearmAt) return start(kept.on, `starts again at ${usd(r.value)}, because somebody asked for it after ${why}`, true)
+    if (r.unasked === undefined && stop.rearmAt !== undefined && stop.rearmAt > at && r.now >= stop.rearmAt) return start(kept.on, `starts again at ${usd(r.value)}, because somebody asked for it after ${why}`, true)
     // What came in is in the value it starts from: kept until then, a stranger's dust would only fill the file.
     const { came: _c, ...rest } = kept
     const next: StopAccount = { ...rest, lost: { at, why }, ...(later.length ? { came: later } : {}) }
-    return { next, stop: null, unread: `${why}, and nobody has started its high again`, save: !kept.lost, ...(kept.lost ? {} : { said: [{ alert: true, text: `has no high to measure from: ${why}. Nothing is bought or sold for it until a later stop.rearmAt starts it again` }] }) }
+    return { next, stop: null, unread: `${why}, and nobody has started its high again`, save: !kept.lost, ...(kept.lost ? {} : { said: [{ alert: true, text: `lost its high (${why}): nothing is bought or sold until a later stop.rearmAt starts it again` }] }) }
   }
   const book = kept.book!
   if (r.block < book.last.block) return { next: kept, stop: null, unread: 'this read is of an older block than the last one', save: false }
@@ -368,8 +382,8 @@ export function nextStop(kept: StopAccount | undefined, r: StopNow, policy: Poli
   const flow = sum(flows)
   // What it may have taken is not told from a fall by any price.
   const sent = r.moving && unexplained(book.last, { value: r.value, pools: book.last.pools }, flow) < 0n
-  const blind = moved.unread ? 'the receipt of a withdrawal of savings is not read yet' : sent ? 'a withdrawal is on its way' : odd < 0n ? `${usd(-odd)} less than the last read, the known movements and the prices explain` : null
-  const told = blind ?? (odd > 0n ? `${usd(odd)} more than the last read, the known movements and the prices explain` : null)
+  const blind = moved.unread ? 'the receipt of a withdrawal of savings is not read yet' : sent ? 'a withdrawal is on its way' : odd < 0n ? `${usd(-odd)} less than prices and movements explain` : null
+  const told = blind ?? (odd > 0n ? `${usd(odd)} more than prices and movements explain` : null)
   const over = blind === null && told !== null
   const was = book.doubt
   const since = was && !!was.over === over ? was.since : r.now
@@ -379,11 +393,20 @@ export function nextStop(kept: StopAccount | undefined, r: StopNow, policy: Poli
   const waits = told !== null && (over ? r.now - since : spent(since)) < DOUBT_SECONDS
   if (waits && !over) {
     // Told when it starts; a receipt not read yet or a withdrawal on its way is not news.
-    const said = (was && !was.over) || moved.unread || sent ? {} : { said: [{ alert: true, text: `cannot tell where it stands: ${told}. Nothing is bought or sold for it; in ${Math.ceil((DOUBT_SECONDS - spent(since)) / 60)} minutes it counts as money that moved` }] }
+    const said = (was && !was.over) || moved.unread || sent ? {} : { said: [{ alert: true, text: `buys and sells nothing: it has ${told}. In ${Math.ceil((DOUBT_SECONDS - spent(since)) / 60)} minutes that is money taken out` }] }
     return { next: { ...kept, book: { ...book, doubt: { since, why: told } } }, stop: null, unread: told, save: since !== was?.since, ...said }
   }
-  const prev: StopState = { high: BigInt(book.high), since: book.since, seen: BigInt(book.last.value), share: book.share.bps, ...(book.averages ? { averages: book.averages } : {}), ...(book.under ? { under: true } : {}), ...(book.selling ? { selling: true } : {}), ...(book.over ? { over: true } : {}) }
+  const prev: StopState = { high: BigInt(book.high), since: book.since, seen: BigInt(book.last.value), share: book.share.bps, ...(book.averages ? { averages: book.averages } : {}), ...(book.under ? { under: true } : {}), ...(book.selling ? { selling: true } : {}), ...(book.over ? { over: true } : {}), ...(book.zeros ? { zeros: book.zeros } : {}) }
   const own = odd > 0n ? withoutSurplus(book.last, r, flow, policy) : null
+  // SP-07: money that came in unseen only makes the account look better than it is, so a fall this read shows is one. It may sell
+  // on it, and only that stays: the high and the last read are the ones of the last whole read, which the next one is measured from.
+  if (r.unasked !== undefined) {
+    const state = stopStep(prev, { ...(own ? { ...r, ...own.read } : r), flows: told === null || own ? flows : [...flows, odd] }, policy, stop)
+    const { share, selling } = state.share > prev.share ? prev : state
+    const { selling: _s, over: _o, ...rest } = book
+    const next: StopBook = { ...rest, ...(selling ? { selling } : {}), ...(state.over ? { over: true as const } : {}), share: share === book.share.bps ? book.share : { bps: share, since: r.now } }
+    return { next: { ...kept, book: next }, stop: { ...stopActs({ share: own && selling ? ownShare(share, own, r) : share, selling, waits: state.waits }), only: true }, sells: r.unasked, save: share !== book.share.bps || !!selling !== !!book.selling }
+  }
   // Nothing explained it: money that moved, measured from what was there without it.
   const settles = told !== null && !waits
   const extra = !settles ? 0n : own ? r.value - own.read.value : odd
@@ -396,13 +419,12 @@ export function nextStop(kept: StopAccount | undefined, r: StopNow, policy: Poli
   const next = waits && own ? write(state, { ...left, doubt: { since, why: told, over: true } }, book, own) : write(state, left, book)
   const { lost: _l, came: _c, ...rest } = kept
   const said =
-    waits && !was?.over ? [{ alert: true, text: `holds ${told}. It still sells if the prices fall, without counting that; nothing is bought, and in ${DOUBT_SECONDS / 60} minutes it counts as money put in` }]
+    waits && !was?.over ? [{ alert: true, text: `buys nothing and still sells: it has ${told}. In ${DOUBT_SECONDS / 60} minutes that is money put in` }]
     : settled ? [{ alert: true, text: `reads again: nothing explained it in time, so ${extra === 0n ? 'that withdrawal counts whole, savings or not' : `${usd(extra < 0n ? -extra : extra)} count as money ${extra < 0n ? 'taken out' : 'put in'}`}; its high is ${usd(state.high)}` }]
     : undefined
   return {
     next: { ...rest, book: next, ...(later.length ? { came: later } : {}) },
-    // The weights are of all there is: the share is brought down to the part that is its own.
-    stop: waits && own ? { ...acts({ ...state, share: state.selling ? Number((BigInt(state.share) * own.read.value) / r.value) : state.share }), only: true } : acts(state),
+    stop: waits && own ? { ...stopActs({ ...state, share: state.selling ? ownShare(state.share, own, r) : state.share }), only: true } : stopActs(state),
     ...(said ? { said } : {}),
     save: was?.since !== next.doubt?.since || settled || flows.length > 0 || state.share !== book.share.bps || !!state.selling !== !!book.selling || Object.keys(moved.ins).length !== Object.keys(book.ins).length,
   }
@@ -423,6 +445,10 @@ export type StopReport =
       /** The part of the volatile weight in force (10000: all of it), and since when. */
       shareBps: number | null
       since: string | null
+      /** The pools are being sold down to that share. */
+      selling: boolean
+      /** The block time of the last read that added up: what all of this is of. */
+      readAt: string | null
       /**
        * The stop neither sells nor lets anything be bought: what it could not read, and since when. `lost`: until somebody starts it
        * again. `sells`: it only lets nothing be bought, and still sells.
@@ -446,6 +472,8 @@ export function stopReportOf(stop: Stop, kept: StopAccount | undefined): StopRep
     floorUsdc: book ? usdc((BigInt(book.from) * BigInt(stop.floorBps)) / 10_000n) : null,
     shareBps: book?.share.bps ?? null,
     since: book ? iso(book.share.since) : null,
-    ...(unread ? { unread: { why: unread.why, since: new Date(unread.since).toISOString(), ...(kept?.lost ? { lost: true as const } : {}) } } : over ? { unread: { why: over.why, since: iso(over.since), sells: true as const } } : {}),
+    selling: book?.selling === true,
+    readAt: book ? iso(book.last.time) : null,
+    ...(unread ? { unread: { why: unread.why, since: new Date(unread.since).toISOString(), ...(kept?.lost ? { lost: true as const } : {}), ...(unread.sells ? { sells: true as const } : {}) } } : over ? { unread: { why: over.why, since: iso(over.since), sells: true as const } } : {}),
   }
 }

@@ -319,17 +319,21 @@ describe('toStoredMetrics: authorizations (otto/mamoru#26)', () => {
 
   test('otto/mamoru#553: the automatic stop field by field, or why there is none; one that cannot be read never says there is none', () => {
     const of = (stop: unknown) => toStoredMetrics(rawMetrics({ authorizations: [{ ...AUTH, stop }] as never })).authorizations[0]!.stop
-    const stop = { off: null, floorBps: 8500, multiplier: 2, reentry: { decayDays: 30 }, highUsdc: 1000.5, highSince: '2026-12-28T01:00:00.000Z', floorUsdc: 850.42, shareBps: 2000, since: '2026-12-29T01:00:00.000Z' }
+    const stop = { off: null, floorBps: 8500, multiplier: 2, reentry: { decayDays: 30 }, highUsdc: 1000.5, highSince: '2026-12-28T01:00:00.000Z', floorUsdc: 850.42, shareBps: 2000, since: '2026-12-29T01:00:00.000Z', selling: true, readAt: '2026-12-29T02:00:00.000Z' }
     expect(of({ ...stop, high: '1', reentry: { decayDays: 30, x: 1 } })).toEqual(stop as never)
     for (const reentry of ['hand', 'ema']) expect(of({ ...stop, reentry })).toEqual({ ...stop, reentry } as never)
-    const early = { ...stop, highUsdc: null, highSince: null, floorUsdc: null, shareBps: null, since: null }
+    const early = { ...stop, highUsdc: null, highSince: null, floorUsdc: null, shareBps: null, since: null, selling: false, readAt: null }
     expect(of(early)).toEqual(early as never)
     const unread = { why: 'its book is gone', since: '2026-12-29T03:00:00.000Z', lost: true }
     expect(of({ ...stop, unread })).toEqual({ ...stop, unread } as never)
+    expect(of({ ...stop, unread: { why: 'x', since: unread.since, sells: true } })).toMatchObject({ unread: { why: 'x', since: unread.since, sells: true } } as never)
     expect(of({ ...stop, unread: { ...unread, lost: 'yes' } })).toEqual({ ...stop, unread: { why: unread.why, since: unread.since } } as never)
     expect(of({ ...stop, unread: { why: 7, since: stop.since } })).toEqual(stop as never)
-    for (const off of ['not-set', 'refused', 'vault', 'strategy-unknown', 'strategy-unlisted', 'damaged', 'unknown']) expect(of({ off, floorBps: 8500 })).toEqual({ off } as never)
+    for (const off of ['not-set', 'not-named', 'refused', 'vault', 'strategy-unknown', 'strategy-unlisted', 'damaged', 'unknown']) expect(of({ off, floorBps: 8500 })).toEqual({ off } as never)
     expect(of({ off: 'a reason from the future' })).toEqual({ off: 'unknown' })
+    // An operator that does not say whether it sells, nor when it last read.
+    const { selling: _s, readAt: _r, ...before } = stop
+    expect(of(before)).toEqual({ ...stop, selling: false, readAt: null } as never)
     // An older operator says nothing of it.
     for (const none of [undefined, null]) expect(of(none)).toBeNull()
     for (const bad of [7, {}, { ...stop, reentry: 'later' }, { ...stop, floorBps: '8500' }]) expect(of(bad)).toEqual({ off: null, unreadable: true })

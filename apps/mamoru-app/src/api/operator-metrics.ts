@@ -55,7 +55,7 @@ export type AuthorizationWire = {
 }
 
 /** Why an account has no automatic stop, as the operator says it; `unknown`: it could not tell, or in a word this Worker does not know. */
-const STOP_OFF = ['not-set', 'refused', 'vault', 'strategy-unknown', 'strategy-unlisted', 'damaged', 'unknown'] as const
+const STOP_OFF = ['not-set', 'not-named', 'refused', 'vault', 'strategy-unknown', 'strategy-unlisted', 'damaged', 'unknown'] as const
 /**
  * apps/mamoru-operator/src/stop-book.ts StopReport: the automatic stop of an account, its floor and the share in force; or why
  * there is none. `unreadable`: there is one, and this Worker cannot read its rule: never shown as no stop.
@@ -74,6 +74,9 @@ export type StopReportWire =
       floorUsdc: number | null
       shareBps: number | null
       since: string | null
+      selling: boolean
+      /** The last read that added up; null also from an operator that does not say. */
+      readAt: string | null
       /** It neither sells nor lets anything be bought; `lost`: until somebody starts its high again; `sells`: it only lets nothing be bought. */
       unread?: { why: string; since: string; lost?: true; sells?: true }
     }
@@ -354,6 +357,8 @@ function stopReport(v: unknown): StopReportWire | null {
     floorUsdc: num(o.floorUsdc),
     shareBps: num(o.shareBps),
     since: asIso(o.since),
+    selling: asBool(o.selling),
+    readAt: asIso(o.readAt),
     ...(since && typeof unread.why === 'string' ? { unread: { why: unread.why, since, ...(unread.lost === true ? { lost: true as const } : {}), ...(unread.sells === true ? { sells: true as const } : {}) } } : {}),
   }
 }

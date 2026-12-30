@@ -9,7 +9,7 @@ import { Engine, type EngineConfig, type ReviewResult } from './engine.ts'
 import { MemoryJournal } from './journal.ts'
 
 const OFF = withEngineSettings(conservadorLiveV2, DEFAULT_ENGINE_SETTINGS)
-const ON = withEngineSettings(conservadorLiveV2, { ...DEFAULT_ENGINE_SETTINGS, stop: { floorBps: 8500, multiplier: 2, reentry: 'hand' } })
+const ON = withEngineSettings(conservadorLiveV2, { ...DEFAULT_ENGINE_SETTINGS, stop: { floorBps: 8500, multiplier: 2, reentry: 'hand' } }, { stopNamed: true })
 const pool = (name: string, tick: number) => {
   const e = entry(name, baseRegistry)
   return { name, address: e.address, token0: e.token0!, token1: e.token1!, fee: e.fee!, tickSpacing: e.tickSpacing!, sqrtPriceX96: sqrtRatioAtTick(tick), tick, liquidity: 10n ** 22n, twapTick: tick, twapLiquidity: 10n ** 22n, identity: { factoryPool: e.address, token0: address(e.token0!, baseRegistry), token1: address(e.token1!, baseRegistry), fee: e.fee!, tickSpacing: e.tickSpacing! } }

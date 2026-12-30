@@ -441,7 +441,7 @@ export function capBaseUnits(s: EngineSettings): bigint | null {
  * `range.lazy`. A new object: the PolicyVersion that grants and `policyHash` are built from is never touched, and
  * `session` and `buckets` stay the same references (`Engine.retune` checks them).
  */
-export function withEngineSettings(p: PolicyVersion, s: EngineSettings): PolicyVersion {
+export function withEngineSettings(p: PolicyVersion, s: EngineSettings, { stopNamed = false }: { stopNamed?: boolean } = {}): PolicyVersion {
   let out = p
   // Off means off, even if a base policy ever carried its own depth, guards or lazy re-range.
   if (!s.depth && out.depth) out = { ...out, depth: undefined }
@@ -485,8 +485,9 @@ export function withEngineSettings(p: PolicyVersion, s: EngineSettings): PolicyV
   const exposure = volatileExposureOf(s)
   if (exposure < 10_000) out = { ...out, volatileExposureBps: exposure }
   else if (out.volatileExposureBps !== undefined) out = { ...out, volatileExposureBps: undefined }
-  // otto/mamoru#553: `stopRuleOf` decides, by what the strategy says first; a damaged one is none. No stop leaves no field, as above.
-  const { stop } = stopRuleOf(p, s.stop)
+  // otto/mamoru#553: `stopRuleOf` decides, by what the strategy says first; a damaged one is none, and so is one of an account
+  // the caller does not say is named. No stop leaves no field, as above.
+  const { stop } = stopRuleOf(p, s.stop, stopNamed)
   if (stop) out = { ...out, stop }
   else if (out.stop) out = { ...out, stop: undefined }
   if (s.guard.enabled) {

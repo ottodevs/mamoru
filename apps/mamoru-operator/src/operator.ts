@@ -6,7 +6,7 @@ import { address, baseRegistry, ethereumRegistry, uniswapV3PoolAbi, tokenMesseng
 import { uniswapV3, type UniswapV3 } from '@mamoru/uniswap-v3'
 import type { SnapshotTarget } from './snapshot.ts'
 import { BATCH_MAX_CALLS, Batch, contractRead, multicall3Of, poolStateCache, restoreHistoryCursor, senderNotEoa, type HistoryCursor, type ObserveInput, SIM_CALL_GAS, simulateCalls, SharedGuardReads, type SimCall, type SimCallResult } from '@mamoru/rpc'
-import { stopRuleOf, type StopRule, V9_CHOSEN_FROM, ENV_SCOPED_ACCOUNT_FLAGS, NAMED_ACCOUNT_FLAGS, MONAD_LAB_POLICIES, POLICIES, V8_MIGRATES_FROM, liveWmonUsdcMonadV6, sleeveEnginePolicy, v7EnginePolicy, USAGE_RENEW_BPS, V4_TX_GAS_TARGET, calibratedGasModel, fitPrefixBySimulation, budgetUsedBps, canonicalSettingsJson, capBaseUnits, computeCaps, estimateSessionGas, grantKey, instantiateGrant, maxGasCostPerOp, orderV4Keys, retargetToPolicy, splitV4Keys, v4BudgetCaps, v4PoolOf, v4PoolsOn, budgetIn1, withActionPolicy, withEngineSettings, withStrategy, GAS_CAPS_V2_BY_CHAIN, v4CapUsdOf, isOneAuthV4, ONE_AUTH_V4, ONE_AUTH_V4_REMOTE, oneAuthV4Lab, oneAuthV4Live, oneAuthV4RemoteMonad, V4_DOMAIN_BY_CHAIN, V4_MAX_ADMIT, withRegistryPools, registryPoolsKey, type OneAuthV4Deployment, type OpsFlagName, type RegistryPool, type PolicyVersion, type SessionGrant } from '@mamoru/policy'
+import { type Stop, type StopOff, stopRuleOf, type StopRule, V9_CHOSEN_FROM, ENV_SCOPED_ACCOUNT_FLAGS, NAMED_ACCOUNT_FLAGS, MONAD_LAB_POLICIES, POLICIES, V8_MIGRATES_FROM, liveWmonUsdcMonadV6, sleeveEnginePolicy, v7EnginePolicy, USAGE_RENEW_BPS, V4_TX_GAS_TARGET, calibratedGasModel, fitPrefixBySimulation, budgetUsedBps, canonicalSettingsJson, capBaseUnits, computeCaps, estimateSessionGas, grantKey, instantiateGrant, maxGasCostPerOp, orderV4Keys, retargetToPolicy, splitV4Keys, v4BudgetCaps, v4PoolOf, v4PoolsOn, budgetIn1, withActionPolicy, withEngineSettings, withStrategy, GAS_CAPS_V2_BY_CHAIN, v4CapUsdOf, isOneAuthV4, ONE_AUTH_V4, ONE_AUTH_V4_REMOTE, oneAuthV4Lab, oneAuthV4Live, oneAuthV4RemoteMonad, V4_DOMAIN_BY_CHAIN, V4_MAX_ADMIT, withRegistryPools, registryPoolsKey, type OneAuthV4Deployment, type OpsFlagName, type RegistryPool, type PolicyVersion, type SessionGrant } from '@mamoru/policy'
 import {
   LIVE_CAP_USDC,
   activationBatch,
@@ -80,7 +80,7 @@ import { bridgeLeftOf } from './bridge-left.ts'
 import { SpendHold, SPEND_HOLD_PROBE_MS, isSpend, spendDenialOf } from './window-hold.ts'
 import { clampHarvested, harvestedOf } from './harvested.ts'
 import { clearDoubt, closeBook, countDeposits, cutDue, doubtBook, dueOf, freshDeposits, holdWaits, inTheWay, lastHoldOp, movedSince, readableBook, safeAtOf, splitWithdrawal, takenNonces, unknownOp, unreadOwner, UNREAD_MS, unsettledOps, type Counters, type HoldBook, type HoldOut, type HoldSeen, type SafeAt } from './hold-book.ts'
-import { arrivalsOf, type Arrival, fallenSince, keptArrivals, nextStop, readableStopBook, savedBy, stopReportOf, type StopReport, tokensIn } from './stop-book.ts'
+import { arrivalsOf, type Arrival, fallenSince, keptArrivals, keptRule, nextStop, readableStopBook, savedBy, type StopAccount, stopReportOf, type StopReport, tokensIn } from './stop-book.ts'
 import { clampSavings, clipBooks, SAVINGS_ASSET, savingsObs, savingsOf, savingsOutOf, savingsView, type SavingsOut, type VaultRead } from './savings.ts'
 import { DEFAULT_SPONSOR, RESERVE_REFILLS_PER_DAY, SPONSOR_WINDOW_MS, activationRefusal, refillRefusal, monadSponsor, boundedSponsor, recentSponsored, sponsorRefusal, type SponsoredKind, type SponsorEntry, type SponsorPolicy } from './sponsorship.ts'
 import type { AccountState, ArmedActivation, RecoverySlot, RemoteSafeRecord, StateStore, StoredGrant, StoredOp } from './state.ts'
@@ -165,6 +165,10 @@ export type StrategyReport = { choice: HeldChoice | null; runs: 'vault' | 'polic
 const HOLD_WAIT_ALERT_MS = 86_400_000
 /** otto/mamoru#553 (SP-07): an automatic stop that cannot tell where it stands for this long is told to ops, once. */
 const STOP_UNREAD_ALERT_MS = 30 * 60_000
+/** Stands for a rule that is not in the file: nothing is measured with it, since the stop of that account is not read. */
+const STOP_WITHOUT_RULE: Stop = { floorBps: 9_500, multiplier: 1, reentry: 'hand' }
+/** Why nobody can say whether a stop that was on still is. */
+const stopNotKnown = (off: StopOff | null): string => (off === 'not-set' ? 'its settings are not known' : off === 'not-named' ? 'the list of accounts with a stop is not known' : off === 'damaged' ? 'its setting is damaged' : `its strategy is not known (${off})`)
 /** Its pools down by this much of the account meanwhile (bps): told at once, and again as often as this in the first hour, then hourly. */
 const STOP_FALLING_BPS = 50
 const STOP_FALLING_ALERT_MS = 10 * 60_000
@@ -947,7 +951,7 @@ const homeUnread = () => new HttpError(503, 'GUARDIAN_READ_UNAVAILABLE', 'your S
 
 const homeBlocked = () => new HttpError(409, 'GUARDIAN_BLOCKED', 'the recovery of your account on Base is not as Mamoru leaves it: nothing was prepared')
 
-type ScopedFlag = 'multichain_v6' | 'multichain_v6_new' | 'one_auth_v4' | 'vaults_v7' | 'base_v8' | 'strategies' | 'stables_lp_exit' | 'yield_fee' | 'engine_history_lean' | 'review_event_driven' | 'guardian_recovery' | 'approve_any_passkey' | 'team_guardian' | 'team_safe_trial'
+type ScopedFlag = 'automatic_stop' | 'multichain_v6' | 'multichain_v6_new' | 'one_auth_v4' | 'vaults_v7' | 'base_v8' | 'strategies' | 'stables_lp_exit' | 'yield_fee' | 'engine_history_lean' | 'review_event_driven' | 'guardian_recovery' | 'approve_any_passkey' | 'team_guardian' | 'team_safe_trial'
 
 /** An `HttpError` whose message can only ever be the fixed, closed-table text for `code` — see `SAFE_ERROR_MESSAGE` above. */
 export function safeHttpError(status: number, code: keyof typeof SAFE_ERROR_MESSAGE): HttpError {
@@ -1054,6 +1058,8 @@ export type OperatorConfig = {
   opsBetaAccounts?: () => readonly string[]
   /** otto/mamoru#615: the settings pull is recent. Asked by what a list that is no longer known must not go on giving (`team_safe_trial`). Absent: no. */
   opsSettingsFresh?: () => boolean
+  /** otto/mamoru#553: a pull was accepted, by this process or by the one that left the file on disk: an account no flag names is not named. Absent: not known. */
+  opsFlagsKnown?: () => boolean
   /** otto/mamoru#172: where the shared guard reads' fee history and fallback series survive a restart (`GuardReadsState`). Absent: memory only. */
   guardReadsState?: Pick<GuardReadsState, 'load' | 'update'>
   /** otto/mamoru#101 (shadow): file for the pool stats cache and its own 31-day TVL series. Absent: memory only. */
@@ -1953,16 +1959,25 @@ export class Operator {
     return { choice, runs: strategy ?? (choice ? 'policy' : 'none'), finished: !!choice && acc.strategyDone === choice.id, ...(acc.holdWait && acc.holdWait.code !== HOLD_NOT_FIXED ? { waits: { code: acc.holdWait.code, since: acc.holdWait.since } } : {}) }
   }
 
-  /** SP-02: the stop an account runs, or why none, by the policy and the settings of its next review. */
-  private stopRuleFor(acc: AccountState): StopRule {
-    return stopRuleOf(this.enginePolicyOf(acc), this.cfg.settings?.forAccount(acc.accountKey).settings.stop)
+  /**
+   * SP-02: the stop an account has, or why none, by its strategy, its settings and the flag that names it, as they are now.
+   * `known` false: one of them was not read, or says what this code cannot run, so it is no decision to turn a stop off.
+   */
+  private stopRuleFor(acc: AccountState, policy = this.chosenPolicyOf(acc)): StopRule & { known: boolean } {
+    const s = this.cfg.settings?.forAccount(acc.accountKey)
+    const r = stopRuleOf(policy, s?.settings.stop, this.inScope(acc, 'automatic_stop'))
+    const read = !!s && (s.versionId !== null || s.source === 'local')
+    const known = r.off === null || r.off === 'vault' || r.off === 'refused' || (r.off === 'not-set' && read) || (r.off === 'not-named' && this.cfg.opsFlagsKnown?.() === true)
+    return { ...r, known }
   }
 
   /** SP-09. A policy that cannot be built for one account must not take /metrics down for the rest. */
   private stopReport(acc: AccountState): StopReport {
     try {
-      const { stop, off } = this.stopRuleFor(acc)
-      return stop ? stopReportOf(stop, acc.stop) : { off }
+      const { stop } = this.enginePolicyOf(acc)
+      const { off, known } = this.stopRuleFor(acc)
+      if (!stop) return { off: off ?? 'unknown' }
+      return known || keptRule(acc.stop) ? stopReportOf(stop, acc.stop) : { off: 'unknown' }
     } catch {
       return { off: 'unknown' }
     }
@@ -6769,6 +6784,22 @@ export class Operator {
   }
 
   enginePolicyOf(acc: AccountState): PolicyVersion {
+    const p = this.chosenPolicyOf(acc)
+    // otto/mamoru#553 (spec 023 SP-07): its stop was on and nobody can say it is off: under the last rule, which `stopForReview`
+    // answers as not read, so it neither sells nor buys back. One object per rule, as the memos below.
+    if (!acc.stop?.on || p.stop || this.stopRuleFor(acc, p).known) return p
+    const rule = keptRule(acc.stop) ?? STOP_WITHOUT_RULE
+    const made = this.stopPolicies.get(p)
+    if (made && JSON.stringify(made.stop) === JSON.stringify(rule)) return made
+    const held = { ...p, stop: rule }
+    this.stopPolicies.set(p, held)
+    return held
+  }
+
+  private readonly stopPolicies = new WeakMap<PolicyVersion, PolicyVersion>()
+
+  /** The account's policy under its settings and what its owner chose. */
+  private chosenPolicyOf(acc: AccountState): PolicyVersion {
     const p = this.settingsPolicyOf(acc)
     if (!this.cfg.strategies) return p
     // otto/mamoru#617 (spec 019 ST-07): last, over every setting. One object per outcome, as the memos below.
@@ -6786,7 +6817,7 @@ export class Operator {
     // otto/mamoru#293: a V4 account's pools are MamoruRegistry's, read on chain (v4Engine), never the static template's.
     if (this.onV4(acc) && this.cfg.oneAuth && acc.grants[0]?.grant.oneAuthV4) {
       const v = this.v4Engine(acc).policy
-      return this.cfg.settings ? withEngineSettings(v, this.cfg.settings.forAccount(acc.accountKey).settings) : v
+      return this.cfg.settings ? withEngineSettings(v, this.cfg.settings.forAccount(acc.accountKey).settings, { stopNamed: this.inScope(acc, 'automatic_stop') }) : v
     }
     // otto/mamoru#347: a remote Safe's policy runs on target weights, outside its signed hash; #390: v7 with a 1 USDC vault floor.
     const p = this.withAccountBudgets(acc, sleeveEnginePolicy(v7EnginePolicy(this.policyOf(acc))))
@@ -6794,11 +6825,12 @@ export class Operator {
       // Spec 006: depth sizing and the guard come from the account's engine settings. Memoized per settings, so an
       // unchanged version hands every review the same policy object.
       const s = this.cfg.settings.forAccount(acc.accountKey).settings
+      const stopNamed = this.inScope(acc, 'automatic_stop')
       // A v4 account's policy carries its own budgets (withAccountBudgets): its signed cap is part of the key.
-      const key = `${p.policyId}@${p.version}${isV4(p) ? ` cap ${this.signedCapOf(acc)}` : ''} ${canonicalSettingsJson(s)}`
+      const key = `${p.policyId}@${p.version}${isV4(p) ? ` cap ${this.signedCapOf(acc)}` : ''}${stopNamed ? ' stop' : ''} ${canonicalSettingsJson(s)}`
       let d = this.settingsPolicies.get(key)
       if (!d) {
-        d = withEngineSettings(p, s)
+        d = withEngineSettings(p, s, { stopNamed })
         this.settingsPolicies.set(key, d)
       }
       return d
@@ -7116,24 +7148,29 @@ export class Operator {
   /**
    * otto/mamoru#553 (spec 023 SP-07): this review cannot tell where the automatic stop of the account stands, so `decide` gets
    * nothing and proposes only the way out. Told once when it lasts, and apart while the pools fall: then the account is not
-   * protected, and that hour costs most.
+   * protected, and that hour costs most. `obs` null: the review did not get as far as one. `sells`: it could not ask everything,
+   * and it still sells. An alert is cut at 160 characters: what it means for the account goes first in all of them.
    */
-  private stopNotRead(acc: AccountState, obs: Observation, why: string): null {
+  private stopNotRead(acc: AccountState, obs: Observation | null, why: string, sells = false): null {
+    // Stopped by its owner while this review was reading.
+    if (!acc.active) return null
     const now = Date.now()
     const who = `automatic stop of ${acc.accountKey.slice(0, 8)}`
-    const was = acc.stop?.unread
-    const unread = { ...was, why, since: was?.since ?? now }
+    const last = acc.stop?.unread
+    const was = !!last?.sells === sells ? last : undefined
+    const unread: NonNullable<StopAccount['unread']> = { ...was, why, since: was?.since ?? now, ...(sells ? { sells } : {}) }
     const age = now - unread.since
     if (unread.told === undefined && age > STOP_UNREAD_ALERT_MS) {
       unread.told = now
-      logErr('[alert]', `${who} cannot tell where it stands since ${new Date(unread.since).toISOString()} (${why}): it sells nothing and nothing is bought`)
+      const since = `${new Date(unread.since).toISOString().slice(0, 16)}Z`
+      logErr('[alert]', sells ? `${who} buys nothing since ${since}, and still sells: ${why}` : `${who} is not protecting this account since ${since}, and nothing is bought or sold: ${why}`)
     }
-    const book = acc.stop?.book
-    const ups = Object.fromEntries(obs.pools.flatMap((p) => (p.twapTick === null ? [] : [[p.name, p.token0 === this.policyOf(acc).savingsAsset ? -p.twapTick : p.twapTick]])))
+    const book = sells || !obs ? undefined : acc.stop?.book
+    const ups = Object.fromEntries((obs?.pools ?? []).flatMap((p) => (p.twapTick === null ? [] : [[p.name, p.token0 === this.policyOf(acc).savingsAsset ? -p.twapTick : p.twapTick]])))
     const fallen = readableStopBook(book) ? fallenSince(book.last, ups) : 0
     if (fallen >= STOP_FALLING_BPS && now - (unread.falling ?? 0) >= (age > 3_600_000 ? 3_600_000 : STOP_FALLING_ALERT_MS)) {
       unread.falling = now
-      logErr('[alert]', `${who}: the stop is not protecting this account now, for ${Math.round(age / 60_000)} minutes, and prices fall: its pools have lost ${(fallen / 100).toFixed(1)}% of the account since its last read (${why})`)
+      logErr('[alert]', `${who} is not protecting this account now, for ${Math.round(age / 60_000)} minutes, and prices took ${(fallen / 100).toFixed(1)}% of it: ${why}`)
     }
     acc.stop = { ...acc.stop, unread }
     if (!was || was.told !== unread.told || was.falling !== unread.falling) this.store.save()
@@ -7153,28 +7190,42 @@ export class Operator {
   private async readStop(acc: AccountState, obs: Observation): Promise<NonNullable<Observation['stop']> | null> {
     const policy = this.enginePolicyOf(acc)
     if (!policy.stop) return null
+    const { off, known } = this.stopRuleFor(acc)
+    if (!known) return this.stopNotRead(acc, obs, stopNotKnown(off))
     const block = Number(obs.block.number)
     const safe = acc.ctx.address as Address
     // Before any wait: the harvests the savings books of this very observation count.
     const saved = savedBy(acc.ops, this.cfg.registry, block)
     const value = stopValueOf(bucketObs(obs, policy), policy)
     if (value === null) return this.stopNotRead(acc, obs, 'a vault or a price of the account was not read')
-    // Without every deposit up to this block, one would be taken for a gain.
-    if (!(await this.depositsThrough(acc, safe, obs.block.number))) return this.stopNotRead(acc, obs, 'the deposits were not read up to this block')
-    // One prepared and never sent is not on its way: opening the withdraw screen changes nothing here.
-    const moving = unsettledOps(acc.ops, Date.now(), await this.safeAt(acc, obs.block.number)).some((o) => o.opId.startsWith('own-') && o.kind === 'transfer' && o.state !== 'proposed')
+    const at = acc.stop
+    // Without every deposit up to this block, one would be taken for a gain: it only sells then.
+    let unasked = (await this.depositsThrough(acc, safe, obs.block.number)) ? undefined : 'the deposits were not read up to this block'
+    let moving = false
+    try {
+      // One prepared and never sent is not on its way: opening the withdraw screen changes nothing here.
+      moving = unsettledOps(acc.ops, Date.now(), await this.safeAt(acc, obs.block.number)).some((o) => o.opId.startsWith('own-') && o.kind === 'transfer' && o.state !== 'proposed')
+    } catch (e) {
+      logErr(`[stop] ${acc.accountKey} nonce not read:`, e)
+      unasked ??= 'whether a withdrawal ran was not read'
+    }
+    // Stopped by its owner meanwhile: that account has no book.
+    if (!acc.active || acc.stop !== at) return null
     const look = this.depositLooks.get(acc.accountKey)
     const before = acc.stop
-    const r = nextStop(before, { ...value, safe: safe.toLowerCase(), block, now: Number(obs.block.timestamp), saved, ops: acc.ops, came: before?.came ?? [], arriving: look?.coming ?? usdcIn(look?.arriving ?? []), worth: (token, amount) => stopWorth(obs, policy, token, amount), moving }, policy, policy.stop, now())
+    const r = nextStop(before, { ...value, safe: safe.toLowerCase(), block, now: Number(obs.block.timestamp), saved, ops: acc.ops, came: before?.came ?? [], arriving: look?.coming ?? usdcIn(look?.arriving ?? []), worth: (token, amount) => stopWorth(obs, policy, token, amount), moving, ...(unasked ? { unasked } : {}) }, policy, policy.stop, now())
     const who = acc.accountKey.slice(0, 8)
-    acc.stop = r.next
+    // The file holds the rule from the first read under it.
+    const ruled = r.next.on !== undefined && JSON.stringify(r.next.rule) !== JSON.stringify(policy.stop)
+    acc.stop = ruled ? { ...r.next, rule: policy.stop } : r.next
     for (const x of r.said ?? []) {
       if (x.alert) logErr('[alert]', `automatic stop of ${who} ${x.text}`)
       else console.log(`[stop] ${who} ${x.text}, block ${block}`)
     }
     if (r.unread !== undefined) this.stopNotRead(acc, obs, r.unread)
-    else if (r.next.unread) {
-      const { unread: _read, ...rest } = r.next
+    else if (r.sells !== undefined) this.stopNotRead(acc, obs, r.sells, true)
+    else if (acc.stop.unread) {
+      const { unread: _read, ...rest } = acc.stop
       acc.stop = rest
     }
     const share = r.stop ? r.next.book!.share.bps : null
@@ -7182,7 +7233,7 @@ export class Operator {
     // A new high at every review of a rise is not worth a write each.
     const high = r.next.book && r.stop ? BigInt(r.next.book.high) : null
     const kept = this.stopSaved.get(acc.accountKey)
-    if (r.save || (r.stop !== null && before?.unread) || (high !== null && (!kept || high - kept.high >= kept.high / STOP_SAVE_RISE || Date.now() - kept.at >= STOP_SAVE_MS))) {
+    if (r.save || ruled || (r.stop !== null && r.sells === undefined && before?.unread) || (high !== null && (!kept || high - kept.high >= kept.high / STOP_SAVE_RISE || Date.now() - kept.at >= STOP_SAVE_MS))) {
       this.store.save()
       if (high !== null) this.stopSaved.set(acc.accountKey, { high, at: Date.now() })
     }
@@ -7200,24 +7251,21 @@ export class Operator {
   private readonly stopSaved = new Map<string, { high: bigint; at: number }>()
 
   /**
-   * SP-06: the high goes when somebody turned the stop off: a version of the settings that says so, or the owner's `vault`. Not
-   * when the settings or the choice of the account are only not known: there is no stop then, which is told, and its book stays.
+   * SP-06: the high goes when somebody turned the stop off: a version of the settings that says so, the flag that no longer
+   * names the account, or the owner's `vault`. Not when they are only not known: that is told, and its book and its rule stay.
    */
   private forgetStop(acc: AccountState): void {
     if (!acc.stop) return
-    const { off } = this.stopRuleFor(acc)
-    if (off === null) {
-      this.stopOffTold.delete(acc.accountKey)
-      return
-    }
-    const s = this.cfg.settings?.forAccount(acc.accountKey)
-    if (off === 'vault' || off === 'refused' || (off === 'not-set' && s && (s.versionId !== null || s.source === 'local'))) {
+    const { off, known } = this.stopRuleFor(acc)
+    if (known) this.stopOffTold.delete(acc.accountKey)
+    if (off === null) return
+    if (known) {
       delete acc.stop
       this.stopSaved.delete(acc.accountKey)
       this.store.save()
     } else if (acc.stop.on && !this.stopOffTold.has(acc.accountKey)) {
       this.stopOffTold.add(acc.accountKey)
-      logErr('[alert]', `automatic stop of ${acc.accountKey.slice(0, 8)} was on and is not running (${off}): it does not protect this account now, and its high is kept`)
+      logErr('[alert]', `automatic stop of ${acc.accountKey.slice(0, 8)} is not protecting this account now, and nothing is bought or sold: ${stopNotKnown(off)}. Its high is kept`)
     }
   }
 
@@ -7870,12 +7918,12 @@ export class Operator {
     const moves: string[] = []
     // otto/mamoru#438: the USDC minted to the Safe (never a deposit) and where this look started, for the flow cover.
     const mints: MintRow[] = []
-    // otto/mamoru#553 (SP-06): the other tokens its policy values, in the same request, only while its automatic stop is on.
-    const names = new Map(acc.stop?.on ? this.tokensOf(acc) : [])
     const tokens: Arrival[] = []
     const cursorBefore = w.cursor
     let rangeFrom: bigint | undefined
     try {
+      // otto/mamoru#553 (SP-06): the other tokens its policy values, in the same request, only while its automatic stop is on.
+      const names = new Map(acc.stop?.on ? this.tokensOf(acc) : [])
       const range = depositRange(w.cursor, head, DEPOSIT_PAGES_PER_PASS, this.toBlocks(DEPOSIT_BACKFILL_SECONDS))
       rangeFrom = range?.from
       let arriving: DepositRow[] | null = range ? null : []
@@ -7886,7 +7934,7 @@ export class Operator {
         for (let from = range.from; from <= range.to; from += DEPOSIT_LOOK_BLOCKS) {
           const to = from + DEPOSIT_LOOK_BLOCKS - 1n < range.to ? from + DEPOSIT_LOOK_BLOCKS - 1n : range.to
           const all = await readTransfersIn(this.client, names.size ? [usdc, ...names.keys()] as Address[] : usdc, safe, from, to)
-          const logs = names.size ? all.filter((l) => !names.has((l as { address?: string }).address?.toLowerCase() ?? '')) : all
+          const logs = names.size ? all.filter((l) => (l as { address?: string }).address?.toLowerCase() === usdc.toLowerCase()) : all
           const rows = depositsOf(logs, safe, this.cfg.registry, foundAt, ownTx)
           found.push(...rows.filter((d) => BigInt(d.block) <= line))
           const minted = mintsOf(logs, safe, foundAt, ownTx)
@@ -15170,6 +15218,10 @@ export class Operator {
       if (runner.stopped) return
       // Whether this review leaves the next one something to do at once.
       let more = false
+      // otto/mamoru#553 (spec 023 SP-07): a review that ended before the automatic stop was asked, which counts as not read.
+      const stopMissed = (why: string) => {
+        if (acc.stop?.on) safeMetrics(() => void this.stopNotRead(acc, null, why))
+      }
       runner.reviewing = true
       try {
       await this.lock(acc.accountKey).run(async () => {
@@ -15206,6 +15258,7 @@ export class Operator {
           else this.reviewHeldSince.delete(acc.accountKey)
           if (held.hold) {
             console.log(`[engine ${acc.accountKey}] owner tx pending, review held`)
+            stopMissed('a transaction prepared for its owner holds the reviews')
             return
           }
           // I1 (otto/mamoru#140): every grant the engine uses must read enabled, checked at least every
@@ -15214,6 +15267,7 @@ export class Operator {
             // Never acts on a grant set it could not verify: no review this tick, the check is tried again at the next.
             console.log(`[engine ${acc.accountKey}] grant check unavailable, review held (GRANT_CHECK_UNAVAILABLE)`)
             safeMetrics(() => this.engineHealth.record(acc.accountKey, false, 'GRANT_CHECK_UNAVAILABLE', classifyEngineError('GRANT_CHECK_UNAVAILABLE')))
+            stopMissed('its sessions could not be checked')
             more = true
             return
           }
@@ -15263,6 +15317,7 @@ export class Operator {
             // otto/mamoru#530: stale on the restart floor: the next review once it is past, over the RPC budget too.
             floorRetry(r.code, runner, Date.now(), this.cfg.reviewMs)
             safeMetrics(() => this.engineHealth.record(acc.accountKey, false, r.code, classifyEngineError(r.code, r.detail)))
+            stopMissed(`the account was not read (${r.code})`)
           } else {
             this.recordPeerView(acc, r.observation, r.op)
             const d = r.record.decision
@@ -15387,6 +15442,7 @@ export class Operator {
           // otto/mamoru#358: with the JSON-RPC methods of a request that failed (a Monad harvest timed out on an unknown read).
           logErr(`[engine ${acc.accountKey}] review error:`, thrownSummary(e))
           safeMetrics(() => this.engineHealth.record(acc.accountKey, false, 'REVIEW_ERROR', classifyEngineError('REVIEW_ERROR', e)))
+          stopMissed('the review failed')
           // otto/mamoru#454: a provider's transient error gets one quick follow-up (FOLLOW_UP_MS) instead of a whole review
           // period (5 min on Monad, past the redeploy's 4 min watch). Once per streak: a provider that keeps failing goes
           // back to the review period, and the error stays recorded either way.
@@ -15469,6 +15525,8 @@ export class Operator {
     if (j.live !== null || j.ops.some((o) => o.state === 'included')) return true
     if (runner.wantFull || (runner.followUps ?? 0) > 0 || runner.transientRetried || runner.floorPending || runner.floorAt !== undefined) return true
     if ((runner.waiting?.length ?? 0) > 0 || (runner.rangeHolds?.length ?? 0) > 0) return true
+    // otto/mamoru#553: a sale of the automatic stop is one operation a review, and one that is not read has to be asked again.
+    if (acc.stop && (acc.stop.unread || acc.stop.book?.selling || acc.stop.book?.doubt)) return true
     return runner.engine.cfg.release !== undefined || !!acc.oneAuth?.remote
   }
 

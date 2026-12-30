@@ -11,7 +11,7 @@ import { sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
 import { Operator } from '../src/operator.ts'
 import type { AccountState, StoredOp } from '../src/state.ts'
 import { ARRIVALS_KEPT, keptArrivals, movesSince, readableStopBook, tokensIn, type StopAccount, type StopBook, type StopReport, withoutSurplus } from '../src/stop-book.ts'
-import { alerts, BTC, DAY, KEY, SAFE, WETH } from './hold-world-618.ts'
+import { alerts as alertsOf, BTC, DAY, KEY, SAFE, WETH } from './hold-world-618.ts'
 import { ctx, quiet, sign, TO, world as ownerWorld } from './owner-world.ts'
 
 /** The first review: its chain time and its block. Base has 5 blocks a second, so 10 minutes to be final are 3,000. */
@@ -27,16 +27,26 @@ const STABLES = { ...WETH, name: 'pool:USDC/USDT/100', token0: 'USDC', token1: '
 const raw = (usdc: number) => BigInt(Math.round(usdc * 1e6))
 type Holds = { stable?: number; each?: number; usdc?: number; weth?: number; by?: number }
 
+/** What ops is told. A line is cut at 160 characters: none of these is. */
+const alerts = () => {
+  const said = alertsOf()
+  return { of: said.of, stop: () => { said.stop(); expect(said.of().filter((x) => x.includes('automatic stop') && x.endsWith('…'))).toEqual([]) } }
+}
 /** An account on v8 whose engine settings carry `stop` (`absent`: today's). */
 function world(stop: Stop | null | 'absent' = STOP) {
   const settingsOf = (s: Stop | null | 'absent'): EngineSettings => ({ ...DEFAULT_ENGINE_SETTINGS, ...(s === 'absent' ? {} : { stop: s }) })
   let resolved = { settings: settingsOf(stop), versionId: 1 as number | null, source: 'd1' }
   let choice: { id: number; strategy: string; policyId: string | null } | null = null
+  // The ops flag `automatic_stop` as the pull has it, and whether there was ever one.
+  const flags = { names: [KEY] as string[] | null, known: true }
+  let lost = false
   const state = { accounts: {} as Record<string, AccountState> }
   const disk = { file: '', saves: 0, fails: false }
+  /** `lost`: an operator started without the settings URL, on `MAMORU_DEPTH` alone. */
   const boot = () => {
     const op = new Operator(
-      { chainId: 8453, registry: baseRegistry, live: true, rpcUrl: '', bundlerUrl: '', policy: V8, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, settings: { forAccount: () => ({ ...resolved, override: [], accountCapUsdc: null }) } as never, strategies: { strategyOf: () => choice, heldChoiceOf: () => null } as never },
+      { chainId: 8453, registry: baseRegistry, live: true, rpcUrl: 'http://127.0.0.1:9/', bundlerUrl: 'http://127.0.0.1:9/', policy: V8, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, ...(lost ? { depth: { maxImpactBps: 30, maxShareBps: 500 } } : { settings: { forAccount: () => ({ ...resolved, override: [], accountCapUsdc: null }) } as never }),
+        opsFlags: () => ({ automatic_stop: true }), opsScopedFlags: () => (flags.known ? { automatic_stop: flags.names } : {}), opsFlagsKnown: () => flags.known, opsBetaAccounts: () => [KEY], strategies: { strategyOf: () => choice, heldChoiceOf: () => null } as never },
       {} as never, {} as never,
       { state, save: () => { if (disk.fails) throw new Error('disk full'); disk.saves++; disk.file = JSON.stringify(state) } } as never,
     )
@@ -102,7 +112,20 @@ function world(stop: Stop | null | 'absent' = STOP) {
   }
   let n = 0
   const log = (b: number, value: bigint, from: string, tx: string, logIndex = 0, token = 'USDC') => chain.logs.push({ address: address(token, baseRegistry), blockNumber: BigInt(b), blockTimestamp: BigInt(time), transactionHash: tx, logIndex, args: { from, to: SAFE, value } })
+  type Loop = { startLoop(a: AccountState): void; stopLoop(k: string): void; grantGate(): Promise<boolean>; prepared: Map<string, unknown>; reviewOpen(a: AccountState, r: unknown): boolean; runners: Map<string, { engine: { review(): Promise<unknown> } }> }
   return {
+    get loop() { return o as unknown as Loop },
+    /** The operator's own loop for a few rounds, with an engine whose review is `answer`. */
+    rounds: async (answer: () => Promise<unknown>, over: Partial<Loop> = {}) => {
+      const l = o as unknown as Loop
+      Object.assign(l, { grantGate: async () => true, ...over })
+      Object.assign(acc(), { sessionKey: `0x${'5'.repeat(64)}`, depositsAfter: '0', historyFromBlock: '0' })
+      l.startLoop(acc())
+      l.runners.get(KEY)!.engine.review = answer
+      await Bun.sleep(40)
+      l.stopLoop(KEY)
+    },
+    flags,
     get o() { return o }, get operator() { return op }, get acc() { return acc() }, get book() { return acc().stop!.book as StopBook }, get high() { return Number(acc().stop!.book!.high) / 1e6 }, get block() { return block },
     chain, disk, review, seen,
     /** `blocks` later; a review a minute apart is 300. */
@@ -134,7 +157,10 @@ function world(stop: Stop | null | 'absent' = STOP) {
       return row
     },
     /** The process dies: what comes back is the last file. */
-    crash: () => {
+    crash: (without: 'settings' | 'flags' | 'both' | null = null) => {
+      lost = without === 'settings'
+      if (without === 'both') resolved = { settings: settingsOf('absent'), versionId: null, source: 'default' }
+      flags.known = without === null
       state.accounts = (JSON.parse(disk.file) as typeof state).accounts
       ;({ op, o } = boot())
     },
@@ -186,30 +212,118 @@ describe('turning it on and off', () => {
     expect(x.acc.stop).toBeUndefined()
   })
 
-  test('settings or a choice that are only not known run no stop, say so once, and keep the high for when they are', async () => {
+  type W = ReturnType<typeof world>
+  const unknown: [string, string, (w: W) => void, (w: W) => void][] = [
+    ['no settings were ever read', 'its settings are not known', (w) => w.set('absent', { versionId: null, source: 'default' }), (w) => w.set(STOP)],
+    ['started again with the settings store out of reach', 'its settings are not known', (w) => w.crash('both'), (w) => ((w.flags.known = true), w.set(STOP))],
+    ['started again on MAMORU_DEPTH alone', 'its settings are not known', (w) => w.crash('settings'), (w) => w.crash()],
+    ['the local file has the stop and no list of accounts was ever read', 'the list of accounts with a stop is not known', (w) => (w.crash('flags'), w.set(STOP, { versionId: null, source: 'local' })), (w) => (w.flags.known = true)],
+    ['a choice from the future', 'its strategy is not known (strategy-unknown)', (w) => w.choose('a name from the future'), (w) => w.choose(null)],
+    ['numbers that are not right', 'its setting is damaged', (w) => w.set({ ...STOP, floorBps: 1 }), (w) => w.set(STOP)],
+  ]
+  test.each(unknown)('%s: an account with a stop neither buys back nor sells, under its last rule, and goes on from its high when they are known', async (_name, why, lose, find) => {
     const said = alerts()
     try {
-      const cases: [string, (w: ReturnType<typeof world>) => void, (w: ReturnType<typeof world>) => void][] = [
-        ['not-set', (w) => w.set('absent', { versionId: null, source: 'default' }), (w) => w.set(STOP)],
-        ['strategy-unknown', (w) => w.choose('a name from the future'), (w) => w.choose(null)],
-        ['damaged', (w) => w.set({ ...STOP, floorBps: 1 }), (w) => w.set(STOP)],
-      ]
-      for (const [off, lose, find] of cases) {
+      const w = world()
+      await w.review(SETTLED)
+      w.later()
+      expect((await w.review({ ...SETTLED, by: 0.3 })).share).toBe(0)
+      // All of it in Stable by now: without a stop the engine would buy 50 / 25 / 25.
+      w.later()
+      const { value } = await w.review({ ...SETTLED, by: 0.3 })
+      const kept = structuredClone(w.book)
+      const before = said.of().length
+      lose(w)
+      for (let i = 0; i < 3; i++) {
+        w.later()
+        expect(await w.review({ stable: value! })).toMatchObject(NOTHING)
+        // Nor does it sell.
+        expect(await w.review({ stable: 300, each: 300 })).toMatchObject(NOTHING)
+      }
+      expect(w.o.stopReport(w.acc)).toMatchObject({ off: null, floorBps: 8500, multiplier: 2, reentry: 'hand', shareBps: 0, unread: { why: expect.stringContaining(why) } })
+      expect(said.of().slice(before)).toEqual([expect.stringContaining(why)])
+      expect(said.of().at(-1)).toContain('is not protecting this account now, and nothing is bought or sold')
+      find(w)
+      w.later()
+      expect(await w.review({ stable: value! })).toMatchObject({ share: 0, kind: null })
+      expect([w.book.high, w.book.since]).toEqual([kept.high, kept.since])
+      expect(w.o.stopReport(w.acc)).not.toHaveProperty('unread')
+    } finally {
+      said.stop()
+    }
+  })
+
+  test('a last rule that cannot be read is no reason to trade; one that changed is the one kept', async () => {
+    const said = alerts()
+    try {
+      const w = world()
+      await w.review(SETTLED)
+      expect(w.acc.stop!.rule).toEqual(STOP)
+      w.set({ ...STOP, floorBps: 9000 })
+      w.later()
+      await w.review(SETTLED)
+      expect((JSON.parse(w.disk.file) as { accounts: Record<string, AccountState> }).accounts[KEY]!.stop!.rule).toEqual({ ...STOP, floorBps: 9000 })
+      w.crash('both')
+      for (const rule of [undefined, 'x', { ...STOP, multiplier: 0 }]) {
+        w.acc.stop!.rule = rule as never
+        w.later()
+        expect(await w.review({ stable: 1_000 })).toMatchObject(NOTHING)
+        expect(w.o.stopReport(w.acc)).toEqual({ off: 'unknown' })
+      }
+    } finally {
+      said.stop()
+    }
+  })
+
+  test('a setting alone turns nothing on: only an account the ops flag names, by key or Safe, and never everybody or an environment', async () => {
+    const plain = world('absent')
+    const holds = { stable: 300, each: 300, usdc: 100 }
+    const off = JSON.stringify((await plain.review(holds)).d, (_k, v) => (typeof v === 'bigint' ? String(v) : v))
+    for (const names of [[], null, ['beta', 'prod', '*'], ['5a7e0000-0000-4000-8000-00000000ffff']]) {
+      const w = world()
+      w.flags.names = names
+      const spy = spyOn(w.o, 'stopForReview')
+      const { saves } = w.disk
+      expect(JSON.stringify((await w.review(holds)).d, (_k, v) => (typeof v === 'bigint' ? String(v) : v))).toBe(off)
+      expect(spy).not.toHaveBeenCalled()
+      expect([w.acc.stop, w.disk.saves, w.o.stopReport(w.acc)]).toEqual([undefined, saves, { off: 'not-named' }])
+    }
+    for (const names of [[KEY], [SAFE.toLowerCase()]]) {
+      const w = world()
+      w.flags.names = names
+      expect(await w.review(holds)).toMatchObject({ share: 6000, kind: 'reduce' })
+    }
+  })
+
+  test('taken off the list, or out of the settings by the local file, it is turned off: the high is forgotten and it buys back', async () => {
+    const cases: ((w: W) => void)[] = [(w) => (w.flags.names = []), (w) => w.set('absent', { versionId: null, source: 'local' })]
+    for (const [i, off] of cases.entries()) {
+      const w = world()
+      await w.review(SETTLED)
+      w.later()
+      expect((await w.review({ ...SETTLED, by: 0.3 })).share).toBe(0)
+      off(w)
+      expect((await w.review({ stable: 780 })).kind).toBe('vault_redeem')
+      expect([w.acc.stop, w.o.stopReport(w.acc)]).toEqual([undefined, { off: i ? 'not-set' : 'not-named' }])
+    }
+  })
+
+  test('a Stop that lands while a review is reading leaves no book on the stopped account', async () => {
+    const said = alerts()
+    try {
+      for (const fails of [false, true]) {
         const w = world()
         await w.review(SETTLED)
-        const kept = structuredClone(w.book)
-        const before = said.of().length
-        lose(w)
-        for (let i = 0; i < 3; i++) {
-          w.later()
-          expect((await w.review(SETTLED)).stop).toBeNull()
-        }
-        expect(w.o.stopReport(w.acc)).toEqual({ off: off as never })
-        expect(said.of().slice(before)).toEqual([expect.stringContaining(`was on and is not running (${off})`)])
-        find(w)
         w.later()
-        expect((await w.review({ ...SETTLED, by: 0.9 })).share).toBeLessThan(6000)
-        expect([w.book.high, w.book.since]).toEqual([kept.high, kept.since])
+        const spy = spyOn(w.operator as unknown as { depositsThrough(): Promise<boolean> }, 'depositsThrough').mockImplementation(async () => {
+          w.acc.active = false
+          w.o.closeHoldBook(w.acc)
+          if (fails) throw new Error('rpc down')
+          return true
+        })
+        await w.review({ ...SETTLED, by: 0.8 })
+        spy.mockRestore()
+        expect('stop' in w.acc).toBe(false)
       }
     } finally {
       said.stop()
@@ -519,7 +633,7 @@ describe('money the book hears of late, or that a reorg takes back', () => {
       w.later()
       expect(await w.review({ stable: 1_000 })).toMatchObject({ stop: { only: true }, kind: null, reason: 'RISK_STOP_UNREAD' })
       expect(w.high).toBe(500)
-      expect(said.of()).toEqual([expect.stringContaining('500.00 USDC more than the last read')])
+      expect(said.of()).toEqual([expect.stringContaining('buys nothing and still sells: it has 500.00 USDC more than prices and movements explain')])
     } finally {
       said.stop()
     }
@@ -542,7 +656,7 @@ describe('a read that does not add up is not a price (SP-07)', () => {
         w.later(300, 300)
       }
       expect(said.of()).toHaveLength(1)
-      expect(said.of()[0]).toContain('200.00 USDC less than the last read')
+      expect(said.of()[0]).toContain('it has 200.00 USDC less than prices and movements explain. In 60 minutes that is money taken out')
       const a = await w.review(less)
       // The share is the one before: 60 % of the weight of what is left, whose pools are now over it.
       expect(a).toMatchObject({ share: 6000, kind: null })
@@ -645,13 +759,13 @@ describe('a read that does not add up is not a price (SP-07)', () => {
         w.later(300, 300)
         return w.review({ ...less, by })
       }
-      const bare = () => said.of().filter((s) => s.includes('the stop is not protecting this account now'))
+      const bare = () => said.of().filter((s) => s.includes('is not protecting this account now, for'))
       await minute(5, 1)
       await minute(10, 1.02)
       expect(bare()).toEqual([])
       await minute(15, 0.95)
       expect(bare()).toHaveLength(1)
-      expect(bare()[0]).toContain('for 10 minutes, and prices fall: its pools have lost 1.5% of the account')
+      expect(bare()[0]).toContain('for 10 minutes, and prices took 1.5% of it')
       await minute(20, 0.94)
       expect(bare()).toHaveLength(1)
       await minute(26, 0.85)
@@ -736,7 +850,7 @@ describe('more than is explained: left out, and the stop still sells (SP-07)', (
         expect(a).toMatchObject({ share: 0, stop: { selling: true, only: true }, d: { targets: expect.arrayContaining([{ bucket: 'stables', preference: 10_000 }]) } })
         expect(['reduce', 'enter_swap']).toContain(a.kind!)
         expect(w.book.share.bps).toBe(0)
-        expect(said.of().at(-1)).toContain('It still sells if the prices fall')
+        expect(said.of().at(-1)).toContain('buys nothing and still sells: it has ')
         expect(w.o.stopReport(w.acc)).toMatchObject({ shareBps: 0, unread: { sells: true } })
         // Sold, the USDC of it stays where it is.
         w.later()
@@ -1004,6 +1118,18 @@ describe('tokens that come in are read in the same request (SP-06)', () => {
     }
   })
 
+  test('a log that does not say of which token it is, or of one nobody asked for, is no USDC', async () => {
+    const w = world()
+    await w.review(SETTLED)
+    w.later()
+    const get = (w.o.client as { getLogs: (q: never) => Promise<object[]> }).getLogs
+    ;(w.o.client as { getLogs: unknown }).getLogs = async (q: never) => [...(await get(q)), { ...w.chain.logs.at(-1)!, address: undefined, transactionHash: '0xno' }, { ...w.chain.logs.at(-1)!, address: STRANGER, transactionHash: '0xother' }]
+    w.deposit(100)
+    await w.review({ ...SETTLED, usdc: 100 })
+    expect(Object.keys(w.book.ins)).toHaveLength(1)
+    expect(w.high).toBeCloseTo(1_100, 1)
+  })
+
   test("from a contract of the registry or in a transaction of the account's own it is not one", async () => {
     const said = alerts()
     try {
@@ -1200,7 +1326,7 @@ describe('the hour in which it may sell nothing (SP-07)', () => {
 })
 
 describe('what cannot be read (SP-07)', () => {
-  test('a vault, a price or the deposits not read, an older block, a failure inside: only the way out is proposed, and the book stays', async () => {
+  test('a vault or a price not read, an older block, a failure inside: only the way out is proposed, and the book stays', async () => {
     const said = alerts()
     try {
       const w = world()
@@ -1211,11 +1337,8 @@ describe('what cannot be read (SP-07)', () => {
       w.later()
       expect(await w.review(holds, { vaults: [] as never, vaultsUnread: [VAULT, 'vault:waBasUSDC'] as never })).toMatchObject(NOTHING)
       expect(await w.review(holds, { pools: w.seen(holds).pools.map((p) => (p.name === WETH.name ? { ...p, twapTick: null } : p)) })).toMatchObject(NOTHING)
-      w.chain.fails = true
-      expect(await w.review(holds)).toMatchObject(NOTHING)
-      w.chain.fails = false
-      const spy = spyOn(w.operator as unknown as { safeAt(): Promise<never> }, 'safeAt').mockImplementation(async () => { throw new Error('rpc down') })
-      expect(await w.review(holds)).toMatchObject(NOTHING)
+      const spy = spyOn(w.operator as unknown as { stopRuleFor(): never }, 'stopRuleFor').mockImplementationOnce(() => { throw new Error('inside') })
+      expect(await w.o.stopForReview(w.acc, w.seen(holds))).toBeNull()
       spy.mockRestore()
       // A provider that lags.
       w.later(-600)
@@ -1236,22 +1359,21 @@ describe('what cannot be read (SP-07)', () => {
     try {
       const w = world()
       await w.review({ stable: 1_000 })
-      w.chain.fails = true
+      const blind = { vaults: [] as never, vaultsUnread: [VAULT] as never }
       for (const minutes of [0, 10, 31, 40, 90]) {
         setSystemTime(new Date(start + minutes * 60_000))
         w.later()
-        expect(await w.review({ stable: 1_000 })).toMatchObject(NOTHING)
+        expect(await w.review({ stable: 1_000 }, blind)).toMatchObject(NOTHING)
         if (minutes === 40) w.crash()
       }
-      const lasting = () => said.of().filter((s) => s.includes('cannot tell where it stands since'))
+      const lasting = () => said.of().filter((s) => s.includes('is not protecting this account since'))
       expect(lasting()).toHaveLength(1)
       expect(lasting()[0]).toContain('automatic stop of 5a7e0618')
-      w.chain.fails = false
+      expect(lasting()[0]).toContain('and nothing is bought or sold: a vault or a price of the account was not read')
       w.later()
       await w.review({ stable: 1_000 })
-      w.chain.fails = true
       w.later()
-      await w.review({ stable: 1_000 })
+      await w.review({ stable: 1_000 }, blind)
       expect(lasting()).toHaveLength(1)
     } finally {
       said.stop()
@@ -1259,10 +1381,67 @@ describe('what cannot be read (SP-07)', () => {
     }
   })
 
+  test('a review that never got as far as the stop counts as not read, alert included, and the next whole one clears it', async () => {
+    const said = alerts()
+    const logs = spyOn(console, 'log').mockImplementation(() => {})
+    const start = Date.now()
+    const failed = async () => ({ kind: 'observation-failed', code: 'OBS_RPC_FAILED', detail: 'rpc down' })
+    const why = (w: W) => (w.o.stopReport(w.acc) as { unread?: { why: string } }).unread?.why
+    type W = ReturnType<typeof world>
+    try {
+      const w = world()
+      await w.review(SETTLED)
+      const book = structuredClone(w.book)
+      const readAt = new Date(T0 * 1000).toISOString()
+      expect(w.o.stopReport(w.acc)).toMatchObject({ readAt, selling: false })
+      await w.rounds(failed)
+      expect(why(w)).toBe('the account was not read (OBS_RPC_FAILED)')
+      expect(w.o.stopReport(w.acc)).toMatchObject({ readAt, shareBps: 6000 })
+      expect((JSON.parse(w.disk.file) as { accounts: Record<string, AccountState> }).accounts[KEY]!.stop!.unread!.why).toContain('OBS_RPC_FAILED')
+      setSystemTime(new Date(start + 31 * 60_000))
+      await w.rounds(failed)
+      expect(said.of().filter((x) => x.includes('is not protecting this account since'))).toEqual([expect.stringContaining('the account was not read (OBS_RPC_FAILED)')])
+      expect(w.book).toEqual(book)
+      w.later()
+      await w.review(SETTLED)
+      expect(why(w)).toBeUndefined()
+      // Every other way a review ends before it.
+      await w.rounds(async () => { throw new Error('rpc down') })
+      expect(why(w)).toBe('the review failed')
+      await w.rounds(failed, { grantGate: async () => false })
+      expect(why(w)).toBe('its sessions could not be checked')
+      w.loop.prepared.set('x', { accountKey: KEY, kind: 'transfer', expires: Date.now() + 600_000 })
+      await w.rounds(failed)
+      expect(why(w)).toBe('a transaction prepared for its owner holds the reviews')
+      // An account with no stop keeps nothing of it.
+      const x = world('absent')
+      await x.rounds(failed)
+      expect('stop' in x.acc).toBe(false)
+    } finally {
+      logs.mockRestore()
+      said.stop()
+      setSystemTime()
+    }
+  })
+
+  test('while it sells, or is not read, or does not add up, no quiet period stands in for its review', async () => {
+    const w = world()
+    await w.review(SETTLED)
+    const runner = { engine: { journal: { live: null, ops: [] }, cfg: {} } }
+    expect(w.loop.reviewOpen(w.acc, runner)).toBe(false)
+    const { stop } = w.acc
+    for (const x of [{ ...stop!, unread: { why: 'x', since: 1 } }, { ...stop!, book: { ...w.book, selling: true as const } }, { ...stop!, book: { ...w.book, doubt: { since: 1, why: 'x' } } }]) {
+      w.acc.stop = x
+      expect(w.loop.reviewOpen(w.acc, runner)).toBe(true)
+    }
+    delete w.acc.stop
+    expect(w.loop.reviewOpen(w.acc, runner)).toBe(false)
+  })
+
   test("the owner's own withdrawal and Stop do not ask it: both go through while it cannot be read and while its high is lost", async () => {
     for (const lost of [undefined, { at: T0, why: 'its book is gone' }]) {
       const stop: StopAccount = { on: '2026-12-29T00:00:00Z', unread: { why: 'x', since: 1 }, ...(lost ? { lost } : { book: { doubt: { since: T0, why: 'x' } } as never }) }
-      const w = ownerWorld(10_000_000n, { v8Policy: conservadorLiveV8, settings: { forAccount: () => ({ settings: { ...DEFAULT_ENGINE_SETTINGS, stop: STOP }, versionId: 1, source: 'd1', override: [], accountCapUsdc: null }) } as never })
+      const w = ownerWorld(10_000_000n, { v8Policy: conservadorLiveV8, settings: { forAccount: () => ({ settings: { ...DEFAULT_ENGINE_SETTINGS, stop: STOP }, versionId: 1, source: 'd1', override: [], accountCapUsdc: null }) } as never, opsScopedFlags: () => ({ automatic_stop: ['k'] }), opsFlagsKnown: () => true })
       w.chain.deployed = true
       const { acc } = (w.op as unknown as { account: (c: typeof ctx) => { acc: AccountState } }).account(ctx)
       acc.policyId = conservadorLiveV8.policyId
@@ -1276,6 +1455,167 @@ describe('what cannot be read (SP-07)', () => {
       expect((await quiet(() => w.op.submit(ctx, 'stop', sign(tx)))).out).toMatchObject({ kind: 'exit', state: 'confirmed' })
       expect(acc.active).toBe(false)
       expect(acc.stop).toBeUndefined()
+    }
+  })
+})
+
+describe('what came in, or whether a withdrawal ran, could not be asked (SP-07): it may sell, buys nothing and makes no high', () => {
+  type W = ReturnType<typeof world>
+  const nonce = (w: W) => spyOn(w.operator as unknown as { safeAt(): Promise<never> }, 'safeAt').mockImplementation(async () => { throw new Error('rpc down') })
+  const blinds: [string, string, (w: W) => () => void][] = [
+    ['the deposits', 'the deposits were not read up to this block', (w) => ((w.chain.fails = true), () => (w.chain.fails = false))],
+    ['the nonce', 'whether a withdrawal ran was not read', (w) => ((s) => () => s.mockRestore())(nonce(w))],
+  ]
+
+  test.each(blinds)('%s: a fall is sold as if they were read, and what it measures from stays', async (_name, why, fail) => {
+    const said = alerts()
+    try {
+      const w = world()
+      await w.review(SETTLED)
+      const { book } = structuredClone(w.acc.stop!) as { book: StopBook }
+      const back = fail(w)
+      w.later()
+      expect(await w.review({ ...SETTLED, by: 0.8 })).toMatchObject({ stop: { shareBps: 4500, selling: true, only: true }, kind: 'reduce' })
+      w.later()
+      expect(await w.review({ ...SETTLED, by: 0.3 })).toMatchObject({ stop: { shareBps: 0, selling: true, only: true }, kind: 'reduce' })
+      expect(w.book).toEqual({ ...book, selling: true, over: true, share: { bps: 0, since: T0 + 120 } })
+      expect(w.o.stopReport(w.acc)).toMatchObject({ shareBps: 0, selling: true, readAt: new Date(T0 * 1000).toISOString(), unread: { why, sells: true } })
+      // The process dies: the share it sells to is in the file.
+      w.crash()
+      expect(w.book.share.bps).toBe(0)
+      back()
+      w.later()
+      const a = await w.review({ ...SETTLED, by: 0.3 })
+      expect(a.stop).toEqual({ shareBps: 0, selling: true })
+      expect(w.high).toBeCloseTo(1_000, 1)
+      expect(w.o.stopReport(w.acc)).not.toHaveProperty('unread')
+    } finally {
+      said.stop()
+    }
+  })
+
+  test.each(blinds)('%s: a rise makes no high, the share does not go up and nothing is bought', async (_name, _why, fail) => {
+    const w = world({ ...STOP, rearmAt: T0 + 200 })
+    await w.review(SETTLED)
+    w.later()
+    await w.review({ ...SETTLED, by: 0.8 })
+    const at = structuredClone(w.book)
+    const back = fail(w)
+    // Also when its high was to start again meanwhile.
+    for (const by of [0.9, 1.1, 1.1]) {
+      w.later()
+      const a = await w.review({ ...SETTLED, by, usdc: 0 })
+      expect(a).toMatchObject({ share: 4500, stop: { only: true } })
+      expect([null, 'reduce', 'enter_swap']).toContain(a.kind)
+      if (a.d.proposal?.kind === 'enter_swap') expect(a.d.proposal.tokenOut).toBe('USDC')
+      expect([w.book.high, w.book.since, w.book.last, w.book.share]).toEqual([at.high, at.since, at.last, at.share])
+    }
+    back()
+    w.later()
+    await w.review({ ...SETTLED, by: 1.1 })
+    expect(w.book.since).toBe(w.block === 0 ? 0 : T0 + (w.block - B0) / 5)
+  })
+
+  test('money that came in unseen hides a fall only while it is unseen: known, the high is the one of an account that saw it at once', async () => {
+    const said = alerts()
+    try {
+      const run = async (blind: boolean) => {
+        const w = world()
+        await w.review(SETTLED)
+        w.later()
+        w.deposit(300)
+        w.chain.fails = blind
+        const a = await w.review({ ...SETTLED, by: 0.8, usdc: 300 })
+        w.chain.fails = false
+        w.later()
+        const b = await w.review({ ...SETTLED, by: 0.8, usdc: 300 })
+        return { a, b, high: w.high, share: w.book.share.bps, since: w.book.since, book: w.book }
+      }
+      const [seen, unseen] = [await run(false), await run(true)]
+      expect(seen.share).toBe(4500)
+      // More than the prices explain: left out, and it sells on the rest.
+      expect(unseen.a.stop).toMatchObject({ selling: true, only: true })
+      expect(unseen.a.kind).toBe('reduce')
+      expect([unseen.share, unseen.since, unseen.book.doubt]).toEqual([seen.share, seen.since, undefined])
+      expect(unseen.high).toBeCloseTo(seen.high, 3)
+    } finally {
+      said.stop()
+    }
+  })
+
+  test('short of something with the deposits unread: nothing is sold for the hour of any doubt, and then it may, with no high of its own', async () => {
+    const said = alerts()
+    try {
+      const w = world()
+      await w.review(SETTLED)
+      const { high } = w.book
+      w.chain.fails = true
+      const less = { stable: 400, each: 150 }
+      w.later(300, 60)
+      expect(await w.review(less)).toMatchObject(NOTHING)
+      w.later(300, 3_600)
+      // Over its share: two reads have to agree on it, as in any other.
+      expect((await w.review(less)).stop).toEqual({ shareBps: 6000, only: true })
+      w.later(300, 60)
+      expect(await w.review(less)).toMatchObject({ stop: { shareBps: 6000, selling: true, only: true }, kind: 'reduce' })
+      expect([w.book.high, w.book.closed]).toEqual([high, B0])
+      w.chain.fails = false
+      w.later(300, 60)
+      expect((await w.review(less)).stop).toEqual({ shareBps: 6000, selling: true })
+      expect(w.high).toBeCloseTo(700, 0)
+    } finally {
+      said.stop()
+    }
+  })
+
+  test('it does not start on a read like that, nor start again after its book was lost', async () => {
+    const said = alerts()
+    try {
+      const w = world()
+      w.chain.fails = true
+      expect(await w.review(SETTLED)).toMatchObject(NOTHING)
+      expect([w.acc.stop!.on, w.acc.stop!.book]).toEqual([undefined, undefined])
+      w.chain.fails = false
+      w.later()
+      expect((await w.review(SETTLED)).share).toBe(6000)
+      w.acc.stop!.book = undefined
+      w.later()
+      await w.review(SETTLED)
+      w.set({ ...STOP, rearmAt: T0 + 600 })
+      w.later(300, 900)
+      w.chain.fails = true
+      expect(await w.review(SETTLED)).toMatchObject(NOTHING)
+      w.chain.fails = false
+      w.later()
+      expect((await w.review(SETTLED)).share).toBe(6000)
+    } finally {
+      said.stop()
+    }
+  })
+
+  test('told once when it lasts, that it still sells; and apart if then it cannot tell anything', async () => {
+    const said = alerts()
+    const start = Date.now()
+    try {
+      const w = world()
+      await w.review(SETTLED)
+      w.chain.fails = true
+      for (const minutes of [0, 31, 60]) {
+        setSystemTime(new Date(start + minutes * 60_000))
+        w.later()
+        await w.review(SETTLED)
+      }
+      expect(said.of()).toEqual([expect.stringMatching(/buys nothing since .*, and still sells: the deposits were not read/)])
+      for (const minutes of [70, 101]) {
+        setSystemTime(new Date(start + minutes * 60_000))
+        w.later()
+        await w.review(SETTLED, { vaults: [] as never, vaultsUnread: [VAULT] as never })
+      }
+      expect(said.of()).toHaveLength(2)
+      expect(said.of()[1]).toContain('is not protecting this account since')
+    } finally {
+      said.stop()
+      setSystemTime()
     }
   })
 })
@@ -1315,7 +1655,7 @@ describe('a book that is gone or cannot be this one: no trade until somebody sta
         w.later()
         expect(await w.review(holds)).toMatchObject(NOTHING)
       }
-      expect(said.of()).toEqual([expect.stringContaining(`has no high to measure from: its book ${why}`)])
+      expect(said.of()).toEqual([expect.stringContaining(`lost its high (its book ${why}): nothing is bought or sold until a later stop.rearmAt`)])
       expect(w.o.stopReport(w.acc)).toMatchObject({ off: null, unread: { why: expect.stringContaining(why), lost: true } })
       // A date from before it was lost is not somebody's answer to it.
       w.set({ ...STOP, rearmAt: T0 - 1_000 })
@@ -1363,11 +1703,12 @@ describe('a book that is gone or cannot be this one: no trade until somebody sta
     await w.review({ stable: 500, each: 250 })
     expect(readableStopBook(w.book)).toBe(true)
     expect(Object.keys(w.book.averages!).sort()).toEqual([BTC.name, WETH.name].sort())
-    expect(readableStopBook({ ...w.book, under: true, selling: true, doubt: { since: T0, why: 'x', over: true }, waited: { used: 5, at: T0 }, ins: { '0xd': '5' } })).toBe(true)
+    expect(readableStopBook({ ...w.book, under: true, selling: true, zeros: 2, doubt: { since: T0, why: 'x', over: true }, waited: { used: 5, at: T0 }, ins: { '0xd': '5' } })).toBe(true)
     expect(readableStopBook({ ...w.book, waited: { used: -1, at: T0 } })).toBe(false)
     expect(readableStopBook({ ...w.book, doubt: { since: T0, why: 'x', over: false } })).toBe(false)
     expect(readableStopBook({ ...w.book, averages: { [WETH.name]: { tick: 1, from: T0, at: T0 } } })).toBe(false)
     expect(readableStopBook({ ...w.book, under: false })).toBe(false)
+    for (const zeros of [0, 3, true]) expect(readableStopBook({ ...w.book, zeros })).toBe(false)
   })
 })
 
@@ -1486,13 +1827,13 @@ describe('the report (SP-09)', () => {
   test('the floor, the share and since when; before the first review only the rule; and it names no address', async () => {
     const w = world()
     const rule = { off: null, floorBps: 8500, multiplier: 2, reentry: 'hand' }
-    expect(w.o.stopReport(w.acc) as never).toEqual({ ...rule, highUsdc: null, highSince: null, floorUsdc: null, shareBps: null, since: null } as never)
+    expect(w.o.stopReport(w.acc) as never).toEqual({ ...rule, highUsdc: null, highSince: null, floorUsdc: null, shareBps: null, since: null, selling: false, readAt: null } as never)
     await w.review(SETTLED)
     w.later(300, 600)
     await w.review({ ...SETTLED, by: 0.8 })
     w.later(300, 600)
     await w.review({ ...SETTLED, by: 0.801 })
-    expect(w.o.stopReport(w.acc) as never).toEqual({ ...rule, highUsdc: 999.99, highSince: new Date(T0 * 1000).toISOString(), floorUsdc: 849.99, shareBps: 4500, since: new Date((T0 + 600) * 1000).toISOString() } as never)
+    expect(w.o.stopReport(w.acc) as never).toEqual({ ...rule, highUsdc: 999.99, highSince: new Date(T0 * 1000).toISOString(), floorUsdc: 849.99, shareBps: 4500, since: new Date((T0 + 600) * 1000).toISOString(), selling: true, readAt: new Date((T0 + 1_200) * 1000).toISOString() } as never)
     const [row] = w.operator.authorizationsSnapshot()
     expect(row!.stop).toEqual(w.o.stopReport(w.acc))
     expect(JSON.stringify(row)).not.toContain(SAFE)

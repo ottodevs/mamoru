@@ -52,8 +52,11 @@ export const STRATEGY_STOP: Readonly<Record<string, StopDeclaration>> = {
 /** The fork twins of live policies: the only other ids that are one of the table. */
 const FORK_TWINS: Readonly<Record<string, string>> = Object.fromEntries(['v4', 'v5', 'v6', 'v7', 'v8', 'v9'].map((v) => [`conservador-lab-${v}`, `conservador-live-${v}`]))
 
-/** Why there is no stop: nobody set one, the strategy refuses it, the owner's `vault`, a strategy nobody knows or listed, or numbers that are not right. */
-export type StopOff = 'not-set' | 'refused' | 'vault' | 'strategy-unknown' | 'strategy-unlisted' | 'damaged'
+/**
+ * Why there is no stop: nobody set one, the ops flag `automatic_stop` does not name the account, the strategy refuses it, the
+ * owner's `vault`, a strategy nobody knows or listed, or numbers that are not right.
+ */
+export type StopOff = 'not-set' | 'not-named' | 'refused' | 'vault' | 'strategy-unknown' | 'strategy-unlisted' | 'damaged'
 export type StopRule = { stop: Stop; off: null } | { stop: null; off: StopOff }
 
 /** What is wrong with a stop's numbers, empty when nothing is. */
@@ -83,9 +86,10 @@ export function stopDeclarationOf(p: Pick<PolicyVersion, 'policyId' | 'strategy'
 /**
  * SP-02, SP-03: the stop `p` runs, or why it runs none: the only function that decides it, for every caller. The table says
  * whether there may be one, and nothing turns on what it refuses. Where there may be, the setting says which: its numbers, or
- * none for `null`; without a setting, the strategy's own. Numbers that are not right are no stop, wherever they come from.
+ * none for `null`; without a setting, the strategy's own. Numbers that are not right are no stop, wherever they come from. And
+ * the one there would be runs only on an account that is `named` (the ops flag `automatic_stop`): no setting is enough alone.
  */
-export function stopRuleOf(p: Pick<PolicyVersion, 'policyId' | 'strategy'>, setting: unknown, table: Readonly<Record<string, StopDeclaration>> = STRATEGY_STOP): StopRule {
+export function stopRuleOf(p: Pick<PolicyVersion, 'policyId' | 'strategy'>, setting: unknown, named: boolean, table: Readonly<Record<string, StopDeclaration>> = STRATEGY_STOP): StopRule {
   const none = (off: StopOff): StopRule => ({ stop: null, off })
   if (p.strategy === 'vault') return none('vault')
   if (p.strategy !== undefined) return none('strategy-unknown')
@@ -94,11 +98,12 @@ export function stopRuleOf(p: Pick<PolicyVersion, 'policyId' | 'strategy'>, sett
   if (declared === 'refused') return none('refused')
   const rule = setting === undefined ? (declared === 'admitted' ? null : declared) : setting
   if (rule === null) return none('not-set')
-  return stopErrors(rule).length ? none('damaged') : { stop: rule as Stop, off: null }
+  if (stopErrors(rule).length) return none('damaged')
+  return named ? { stop: rule as Stop, off: null } : none('not-named')
 }
 
 const reentryWords = ({ reentry: r, floorBps }: Stop): string =>
-  r === 'hand' ? 'only when somebody starts its high again' : r === 'ema' ? 'when every pool is back over its 7-day average' : `as its high comes down to the current value over ${r.decayDays} days. The floor comes down with it, so a fall that lasts can take more than ${(10_000 - floorBps) / 100}%`
+  r === 'hand' ? 'only when somebody starts its high again' : r === 'ema' ? 'when every pool is back over its 7-day average' : `as its high comes down to the current value over ${r.decayDays} days. The floor comes down with it, so the older the high the less it sees of a fall: ${r.decayDays / 2} days after a high only half of one, and a fall that lasts or comes late can take more than ${(10_000 - floorBps) / 100}%`
 
 /** SP-05: what a stop does and does not do, as numbers: `most` of the account in the pools at the high, and the fall of the pools between two reads that breaks the floor. */
 export function stopReach(stop: Stop): { mostPct: number; underPct: number; gapPct: number } {
@@ -108,7 +113,7 @@ export function stopReach(stop: Stop): { mostPct: number; underPct: number; gapP
 
 function ruleWords(stop: Stop): string {
   const { mostPct, underPct, gapPct } = stopReach(stop)
-  return `at each read, minutes apart, what the pools outside the Stable bucket hold over ${stop.multiplier} times what the account has above ${stop.floorBps / 100}% of its high is sold (${mostPct}% of the account at its high, or their own weight if that is less; nothing from about ${underPct}% under it). It acts at a read, not before: a fall of the pools between two reads is lost whole, and one of over ${gapPct}% goes through the floor. The account gets back in ${reentryWords(stop)}`
+  return `at each read, minutes apart, or up to an hour while prices are quiet, what the pools outside the Stable bucket hold over ${stop.multiplier} times what the account has above ${stop.floorBps / 100}% of its high is sold (${mostPct}% of the account at its high, or their own weight if that is less; nothing from about ${underPct}% under it). It acts at a read, not before: a fall of the pools between two reads is lost whole, and one of over ${gapPct}% goes through the floor. The account gets back in ${reentryWords(stop)}`
 }
 
 /**
@@ -119,8 +124,8 @@ export function stopChanges(from: unknown, to: unknown, table: Readonly<Record<s
   const groups = new Map<string, { ids: string[]; was: Stop | null; is: Stop | null }>()
   for (const id of Object.keys(table)) {
     if (id === 'vault') continue
-    const was = stopRuleOf({ policyId: id }, from, table).stop
-    const is = stopRuleOf({ policyId: id }, to, table).stop
+    const was = stopRuleOf({ policyId: id }, from, true, table).stop
+    const is = stopRuleOf({ policyId: id }, to, true, table).stop
     if (canonical(was) === canonical(is)) continue
     const key = `${canonical(was)} ${canonical(is)}`
     const g = groups.get(key)
@@ -128,7 +133,7 @@ export function stopChanges(from: unknown, to: unknown, table: Readonly<Record<s
     else groups.set(key, { ids: [id], was, is })
   }
   return [...groups.values()].flatMap(({ ids, was, is }) => {
-    const who = `on ${ids.join(', ')} (never 100% vault nor 70 / 30)`
+    const who = `for the accounts the ops flag automatic_stop names, on ${ids.join(', ')} (never 100% vault nor 70 / 30)`
     if (!is) return [`${who} the automatic stop turns off: an account it holds in Stable buys back into the pools at the current price, and the high of every account is forgotten`]
     if (!was) return [`${who} the automatic stop turns on: ${ruleWords(is)}. The high starts at today's value, whatever was lost before, and what the pools hold over the limit is sold now`]
     const out: string[] = []
