@@ -256,13 +256,14 @@ export type FundingView = {
   // code of the last review (DECIDE_WAIT_DEPTH: the pool cannot take more now; DECIDE_ENTRY_PAUSED_FALL: its market is
   // falling fast) and when that review ran. Absent when nothing waits.
   // `hold` on one (otto/mamoru#618): what is left to buy or to sell of the token the account holds, `amountUsdc` its worth.
+  // `keptUsdc` on a purchase (otto/mamoru#655): the USDC kept on the Safe for it; the rest of the purchase is paid from the vaults.
   // `rangeHolds` (otto/mamoru#223): out-of-range positions the engine leaves where they are, with the re-range code (DECIDE_RANGE_COOLDOWN / _WAIT / _WEEKLY_CAP / _EXIT_ONLY / _BELOW_COST / _NO_FEE_HISTORY).
   // `savingsWait` (otto/mamoru#549): harvested USDC (base units) waiting in the Safe until it reaches `floorUsdc`, the
   // smallest savings deposit into the Stable vault; it adds up with the next harvests. Absent when none waits.
   // `idleWait` (otto/mamoru#655): idle USDC (base units) the last review left only because it is under `floorUsdc`, the smallest
   // vault deposit: nothing else holds it (not pending savings, not a wait, not kept for a held token, not over the limit; the
   // vault takes a deposit now). Absent when no USDC waits for that, and from an older operator: the app then names no such reason.
-  engine?: { placing: boolean; nextReviewAt: string | null; waiting?: { bucket: string; pool: string | null; code: string; amountUsdc: string; hold?: 'buy' | 'sell' }[]; reviewedAt?: string | null; rangeHolds?: { tokenId: string; code: string }[]; savingsWait?: { pendingUsdc: string; floorUsdc: string }; idleWait?: { amountUsdc: string; floorUsdc: string } } | null
+  engine?: { placing: boolean; nextReviewAt: string | null; waiting?: { bucket: string; pool: string | null; code: string; amountUsdc: string; hold?: 'buy' | 'sell'; keptUsdc?: string }[]; reviewedAt?: string | null; rangeHolds?: { tokenId: string; code: string }[]; savingsWait?: { pendingUsdc: string; floorUsdc: string }; idleWait?: { amountUsdc: string; floorUsdc: string } } | null
   // The owner's approval of a running account: until when (unix seconds) the engine's grants are valid, whether the
   // renewal is due (inside the renewal window) and whether they already lapsed. Null or absent when not running.
   // `missing`: how many grants of its policy the account lacks (left out to fit Base's per-tx gas cap); the renew

@@ -234,8 +234,8 @@ describe('nothing but the owner sells it (HB-06, HB-12)', () => {
     const o = obs({ balances: raw, vaults: vaults(7_000n), ...book(0n, { coming: 600_000n }) })
     expect(holdReserved(o, V9)).toBe(600_000n)
     // 0.70 on the Safe, 0.60 of it for the buy: 0.10 is what waits for the minimum, and without the book all 0.70.
-    expect(idleWaitOf(o, V9, { ...decide(o, V9), proposal: null })).toEqual({ amount: 100_000n, floor: 1n * USDC })
-    expect(idleWaitOf({ ...o, hold: undefined }, V9, { ...decide(o, V9), proposal: null })).toEqual({ amount: 700_000n, floor: 1n * USDC })
+    expect(idleWaitOf(o, V9, { ...decide(o, V9), proposal: null, reason: 'DECIDE_IN_RANGE' })).toEqual({ amount: 100_000n, floor: 1n * USDC })
+    expect(idleWaitOf({ ...o, hold: undefined }, V9, { ...decide(o, V9), proposal: null, reason: 'DECIDE_IN_RANGE' })).toEqual({ amount: 700_000n, floor: 1n * USDC })
   })
   test('a book that says to wait buys nothing, and says why (HB-17)', () => {
     const o = obs({ balances: bal(3_000n), vaults: vaults(7_000n), ...book(3_000n * USDC, { wait: 'DECIDE_HOLD_BOOK_WRONG', reserve: false }) })

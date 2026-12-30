@@ -258,7 +258,7 @@ describe('no savings, no change', () => {
 
 describe('otto/mamoru#655: the idle USDC that waits for the smallest vault deposit (idleWaitOf)', () => {
   const usdc = (raw: bigint, over: Partial<Observation> = {}) => account(500n * USDC, 0n, 0n, { balances: { USDC: raw, USDT: 0n, cbBTC: 0n, WETH: 0n }, ...over })
-  const wait = (o: Observation, over: Partial<Parameters<typeof idleWaitOf>[2]> = {}) => idleWaitOf(o, V8, { ...decide(o, V8), ...over })
+  const wait = (o: Observation, over: Partial<Parameters<typeof idleWaitOf>[2]> = {}) => idleWaitOf(o, V8, { ...decide(o, V8), reason: 'DECIDE_IN_RANGE', ...over })
   const OK = { amount: 260_000n, floor: 1n * USDC }
 
   test('an account on its targets with 0.26 idle: that money waits for the 1.00 minimum, and the decision is untouched', () => {
@@ -283,10 +283,40 @@ describe('otto/mamoru#655: the idle USDC that waits for the smallest vault depos
     // 0.66 pending and 0.26 beside it: only the 0.26.
     expect(wait(usdc(920_000n, { savings: { pending: 660_000n, shares: {} } }))).toEqual(OK)
   })
+  test('the vault bucket\'s own wait is not kept aside by the comparison, as in allocate: with it the engine would deposit', () => {
+    // 1.10 free, a 0.20 wait of the vault bucket itself: spare is 1.10, at the minimum, so this is not the comparison that stopped it.
+    expect(wait(usdc(1_100_000n), { proposal: null, waiting: [{ bucket: 'stables', amount: 200_000n }] })).toBeNull()
+    // The same 0.20 on another bucket: spare is 0.90, and what is reported is 0.90 (nothing else named).
+    expect(wait(usdc(1_100_000n), { proposal: null, waiting: [{ bucket: 'weth-usdc', amount: 200_000n }] })).toEqual({ amount: 900_000n, floor: 1n * USDC })
+    // Under the minimum with the vault bucket's own wait: the wait is taken off what is reported.
+    expect(wait(usdc(900_000n), { proposal: null, waiting: [{ bucket: 'stables', amount: 200_000n }] })).toEqual({ amount: 700_000n, floor: 1n * USDC })
+  })
+  test('a decision that did not reach the comparison, or acted before it: nothing is said', () => {
+    const o = usdc(260_000n)
+    const d = decide(o, V8)
+    expect(idleWaitOf(o, V8, d)).toEqual(OK)
+    for (const reason of ['DECIDE_SLOT_BUSY', 'DECIDE_PAUSED', 'OBS_DEPOSIT_UNSAFE', 'RISK_DEPEG_PAIRED', 'DECIDE_WAIT_DEPTH', 'EHG_PRICE_DIVERGENCE', 'DECIDE_HARVEST', 'DECIDE_WAIT_BRIDGE'] as const) expect(idleWaitOf(o, V8, { ...d, reason })).toBeNull()
+    // And as `decide` itself ends: a busy slot, a pause.
+    const busy = usdc(260_000n, { slot: { opId: 'x', state: 'sent' } })
+    expect(idleWaitOf(busy, V8, decide(busy, V8))).toBeNull()
+    const paused = usdc(260_000n, { intents: { paused: true, exitRequested: false } })
+    expect(idleWaitOf(paused, V8, decide(paused, V8))).toBeNull()
+  })
+  test('a plan that does not allocate by target weights never reaches that comparison', () => {
+    const o = usdc(260_000n)
+    expect(idleWaitOf(o, { ...V8, allocation: undefined } as typeof V8, decide(o, V8))).toBeNull()
+  })
+  test('the limit is read as decide reads it: savings shares count as placed, so they add no room', () => {
+    const o = usdc(260_000n, { savings: { pending: 0n, shares: { 'vault:gtUSDCp': sharesOf(100n * USDC) } }, vaults: [vault('vault:gtUSDCp', 600n * USDC), vault('vault:waBasUSDC', 0n)] })
+    const placed = placedOf(o, V8)
+    // A limit that leaves 0.05 beyond everything placed, shares included: 0.05, not more.
+    const capped = { ...o, cap: { capUsdc: placed + 50_000n, elsewhereUsdc: 0n } }
+    expect(idleWaitOf(capped, V8, { ...decide(capped, V8), proposal: null, reason: 'DECIDE_IN_RANGE' })?.amount).toBe(50_000n)
+  })
   test('what a wait names is not counted (and never more than there is)', () => {
-    expect(wait(usdc(260_000n), { waiting: [{ amount: 260_000n }] })).toBeNull()
-    expect(wait(usdc(260_000n), { waiting: [{ amount: 100_000n }] })).toEqual({ amount: 160_000n, floor: 1n * USDC })
-    expect(wait(usdc(260_000n), { waiting: [{ amount: 40n * USDC }] })).toBeNull()
+    expect(wait(usdc(260_000n), { waiting: [{ bucket: 'weth-usdc', amount: 260_000n }] })).toBeNull()
+    expect(wait(usdc(260_000n), { waiting: [{ bucket: 'weth-usdc', amount: 100_000n }] })).toEqual({ amount: 160_000n, floor: 1n * USDC })
+    expect(wait(usdc(260_000n), { waiting: [{ bucket: 'weth-usdc', amount: 40n * USDC }] })).toBeNull()
   })
   test('above the account limit it is not savings minimum that holds it', () => {
     expect(wait(usdc(260_000n, { cap: { capUsdc: 900n * USDC, elsewhereUsdc: 0n } }))).toBeNull()

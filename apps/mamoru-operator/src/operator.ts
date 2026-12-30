@@ -54,7 +54,7 @@ import { buildMoneyMap, chainLegOf, returnRows, unreadLeg, type ReturnLeg } from
 import type { GuardReadsState } from './guard-reads-state.ts'
 import type { OpRecord } from '@mamoru/scenarios/driver/journal.ts'
 import type { BridgeLimit, Decision, Observation, PeerPositionObs, Proposal } from '@mamoru/decide'
-import { bucketValues, capRoomOf, DEFAULT_MIN_ENTRY, holdBacking, holdFloorOf, holdOpeningOf, idleWaitOf, RETURN_IDLE_BPS, savingsPending, sweepFloorOf } from '@mamoru/decide'
+import { bucketValues, capRoomOf, DEFAULT_MIN_ENTRY, holdBacking, holdFloorOf, holdOpeningOf, holdReserved, idleWaitOf, RETURN_IDLE_BPS, savingsPending, sweepFloorOf } from '@mamoru/decide'
 import { holdMoveDone, vaultMoveDone } from '@mamoru/decide/strategy-done'
 import { isTerminal } from '@mamoru/journal'
 import type { RpcBudget } from './budget.ts'
@@ -495,7 +495,15 @@ export function nextReview(more: boolean, followUps: number, overBudget: boolean
 export function sameWaiting(a: Runner['waiting'], b: Runner['waiting']): boolean {
   const xs = a ?? []
   const ys = b ?? []
-  return xs.length === ys.length && xs.every((w, i) => w.bucket === ys[i]!.bucket && w.pool === ys[i]!.pool && w.code === ys[i]!.code && w.amountUsdc === ys[i]!.amountUsdc && w.hold === ys[i]!.hold)
+  return xs.length === ys.length && xs.every((w, i) => w.bucket === ys[i]!.bucket && w.pool === ys[i]!.pool && w.code === ys[i]!.code && w.amountUsdc === ys[i]!.amountUsdc && w.hold === ys[i]!.hold && w.keptUsdc === ys[i]!.keptUsdc)
+}
+/**
+ * otto/mamoru#655: whether a review's `idleWait` is news for /funding: its amount changed. The floor follows the account's
+ * value at every review, and a move recorded for it would make the review gate run full reviews on a quiet account (RPC
+ * budget), as for `savingsWait`: the new floor is stored all the same, it just moves nothing.
+ */
+export function idleWaitMoved(prev: { amountUsdc: string } | null | undefined, next: { amountUsdc: string } | null): boolean {
+  return (prev?.amountUsdc ?? null) !== (next?.amountUsdc ?? null)
 }
 /** otto/mamoru#140 (part2 #9): the most a pending owner tx (prepared, not yet signed) holds engine review for. */
 export const REVIEW_HOLD_MAX_MS = 5 * 60_000
@@ -1254,7 +1262,7 @@ type Prepared = {
 /** otto/mamoru#430: the part of a Stop's builder input its plan chooses. */
 type StopPlan = Pick<StopInput, 'revokes' | 'positions' | 'deadline' | 'vaultExits' | 'swaps'>
 
-type Runner = { engine: Engine; timer: ReturnType<typeof setTimeout> | null; stopped: boolean; /** otto/mamoru#534: a review is running (from its timer or a fleet tick's kick). */ reviewing?: boolean; /** otto/mamoru#502: the last review asked for another at once: the next one is full, whatever the gate knows. */ wantFull?: boolean; /** otto/mamoru#534: starts the review now, in place of the timer. */ kick?: () => void; /** Quick follow-up reviews in a row (see FOLLOW_UP_MS), and how many of the last did nothing. */ followUps?: number; grace?: number; /** An engine op was unsettled when this loop started: the first tick sets the observation floor past the head. */ floorPending?: boolean; /** otto/mamoru#530: when (ms) the restart floor this loop set is past, until a review decides; the quick reviews it took, and the delay of the next one. */ floorAt?: number; floorRetries?: number; floorRetryMs?: number; /** When (ms) the next review is due. */ nextAt?: number; /** otto/mamoru#454: a quick follow-up was given for a transient RPC error since the last review that decided. */ transientRetried?: boolean; /** The provider's head was seen past the account's activation block. */ pastActivation?: boolean; /** When the last review that reached a decision started (ms); absent before the first. */ reviewedAt?: number; /** otto/mamoru#127, #128: buckets of the last decision whose savings wait, with why. */ waiting?: { bucket: string; pool: string | null; code: string; amountUsdc: string; hold?: 'buy' | 'sell' }[]; /** otto/mamoru#223: out-of-range positions the last decision does not re-range, with the re-range code. */ rangeHolds?: { tokenId: string; code: string }[]; /** otto/mamoru#549: harvested USDC waiting to reach the savings deposit's floor, from the last review. */ savingsWait?: { pendingUsdc: string; floorUsdc: string } | null; /** otto/mamoru#655: idle USDC (base units) the last review left only for being under the smallest vault deposit, with that minimum; reported only. */ idleWait?: { amountUsdc: string; floorUsdc: string } | null; /** The pending amount the last review saw, whatever the floor: only its change is news for /funding. */ savingsPending?: string; /** otto/mamoru#617: the choice the review under way runs for (Operator.strategyMoveOf). */ choice?: { id: number; strategy: 'vault' | 'policy' } | null; /** Since when the journal has had an operation left `included` (ms); absent when it has none. */ includedAt?: number; epoch: number; run: number; seen: Map<string, string>; alias: Map<string, string> }
+type Runner = { engine: Engine; timer: ReturnType<typeof setTimeout> | null; stopped: boolean; /** otto/mamoru#534: a review is running (from its timer or a fleet tick's kick). */ reviewing?: boolean; /** otto/mamoru#502: the last review asked for another at once: the next one is full, whatever the gate knows. */ wantFull?: boolean; /** otto/mamoru#534: starts the review now, in place of the timer. */ kick?: () => void; /** Quick follow-up reviews in a row (see FOLLOW_UP_MS), and how many of the last did nothing. */ followUps?: number; grace?: number; /** An engine op was unsettled when this loop started: the first tick sets the observation floor past the head. */ floorPending?: boolean; /** otto/mamoru#530: when (ms) the restart floor this loop set is past, until a review decides; the quick reviews it took, and the delay of the next one. */ floorAt?: number; floorRetries?: number; floorRetryMs?: number; /** When (ms) the next review is due. */ nextAt?: number; /** otto/mamoru#454: a quick follow-up was given for a transient RPC error since the last review that decided. */ transientRetried?: boolean; /** The provider's head was seen past the account's activation block. */ pastActivation?: boolean; /** When the last review that reached a decision started (ms); absent before the first. */ reviewedAt?: number; /** otto/mamoru#127, #128: buckets of the last decision whose savings wait, with why. */ waiting?: { bucket: string; pool: string | null; code: string; amountUsdc: string; hold?: 'buy' | 'sell'; /** otto/mamoru#655: on a purchase of the held token, the USDC kept on the Safe for it (HB-11). */ keptUsdc?: string }[]; /** otto/mamoru#223: out-of-range positions the last decision does not re-range, with the re-range code. */ rangeHolds?: { tokenId: string; code: string }[]; /** otto/mamoru#549: harvested USDC waiting to reach the savings deposit's floor, from the last review. */ savingsWait?: { pendingUsdc: string; floorUsdc: string } | null; /** otto/mamoru#655: idle USDC (base units) the last review left only for being under the smallest vault deposit, with that minimum; reported only. */ idleWait?: { amountUsdc: string; floorUsdc: string } | null; /** The pending amount the last review saw, whatever the floor: only its change is news for /funding. */ savingsPending?: string; /** otto/mamoru#617: the choice the review under way runs for (Operator.strategyMoveOf). */ choice?: { id: number; strategy: 'vault' | 'policy' } | null; /** Since when the journal has had an operation left `included` (ms); absent when it has none. */ includedAt?: number; epoch: number; run: number; seen: Map<string, string>; alias: Map<string, string> }
 
 /** otto/mamoru#617 (ST-15): whether an engine under `policy` decides for a choice of `strategy`. */
 const decidesOn = (policy: PolicyVersion, strategy: 'vault' | 'policy') => (strategy === 'vault' ? policy.strategy === 'vault' : policy.strategy === undefined && policy.hold !== undefined)
@@ -12590,7 +12598,7 @@ export class Operator {
             const pools = new Map<string, string | null>(this.enginePolicyOf(acc).buckets.map((b) => [b.id, b.pools[0] ?? null]))
             const waiting: NonNullable<Runner['waiting']> = (d.waiting ?? []).map((w) => ({ bucket: w.bucket, pool: pools.get(w.bucket) ?? null, code: w.code, amountUsdc: w.amount.toString() }))
             // otto/mamoru#618 (HB-19): and what is left to buy or to sell of the held token, under its own words.
-            if (d.holdWait) waiting.push({ bucket: d.holdWait.bucket, pool: this.policyOf(acc).hold?.pool ?? null, code: d.holdWait.code, amountUsdc: d.holdWait.amount.toString(), hold: this.enginePolicyOf(acc).strategy === 'vault' ? 'sell' : 'buy' })
+            if (d.holdWait) waiting.push({ bucket: d.holdWait.bucket, pool: this.policyOf(acc).hold?.pool ?? null, code: d.holdWait.code, amountUsdc: d.holdWait.amount.toString(), hold: this.enginePolicyOf(acc).strategy === 'vault' ? 'sell' : 'buy', keptUsdc: holdReserved(r.observation, this.enginePolicyOf(acc)).toString() })
             // otto/mamoru#135 follow-up: a new (or cleared) waiting reason is itself something /funding reports
             // (engineView), decided off this review's own observation of the chain (a deposit, a position). Without
             // this, that fresh decision could be paired with a balance /funding still answers from before it.
@@ -12621,7 +12629,7 @@ export class Operator {
               logErr(`[engine ${acc.accountKey}] idle wait:`, e)
             }
             // The balance /funding pairs it with must be as new as the review that said it (as for `waiting`).
-            if (JSON.stringify(idleWait) !== JSON.stringify(runner.idleWait ?? null)) this.fundingMoved(acc)
+            if (idleWaitMoved(runner.idleWait, idleWait)) this.fundingMoved(acc)
             runner.idleWait = idleWait
             safeMetrics(() => this.noteStrategyDone(acc, d, r.observation))
             safeMetrics(() => this.noteHoldWait(acc, d, r.observation.hold))
