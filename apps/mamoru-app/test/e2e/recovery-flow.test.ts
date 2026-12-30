@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { getAddress } from 'viem'
 import { FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
 import { progressFixture, RECOVERY_CASES } from '../../src/web/fixtures/recovery.ts'
-import { accountOf, accountOfKit, dayOf, forgetAttempt, isRecoveryFile, keepPasskey, keptPasskey, listOf, mayArrive, recoveryCopy, recoveryProblem, saveAttempt, savedAttempt, stillOut, strokeOf } from '../../src/web/lib/recovery-flow.ts'
+import { accountOf, accountOfKit, dayOf, endOf, forgetAttempt, isRecoveryFile, keepEnd, keepPasskey, keptPasskey, listOf, mayArrive, recoveryCopy, recoveryProblem, saveAttempt, savedAttempt, stillOut, strokeOf } from '../../src/web/lib/recovery-flow.ts'
 
 // otto/mamoru#497: what the recovery screens decide with no key, no prompt and no request.
 
@@ -86,6 +86,36 @@ describe('the attempt this device keeps', () => {
       expect(store.size).toBe(0)
     } finally {
       Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: before })
+    }
+  })
+  test('that it ended is kept with it, taken back when it waits again, and never of another one', () => {
+    const store = new Map<string, string>()
+    const before = globalThis.localStorage
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, writable: true, value: { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v), removeItem: (k: string) => void store.delete(k) } })
+    try {
+      const mine = { account: SAFE, attempt: 'one', passkey: { credentialId: 'id', x: '0x1', y: '0x2' } } as const
+      saveAttempt(mine)
+      expect(endOf(mine)).toBeNull()
+      for (const other of [{ account: SAFE, attempt: 'two' }, { account: '0x1111111111111111111111111111111111111111', attempt: 'one' }] as const) {
+        keepEnd(other, true)
+        expect(savedAttempt()).toEqual(mine)
+      }
+      keepEnd(mine, true)
+      expect(savedAttempt()).toEqual({ ...mine, ended: true })
+      expect(endOf(mine)).toMatchObject({ state: 'ended', readyAt: null, targets: [] })
+      expect(endOf({ account: SAFE, attempt: 'two' })).toBeNull()
+      expect(strokeOf(endOf(mine), Date.now())).toEqual([1, 1, 1, 0.07])
+      keepEnd(mine, false)
+      expect(savedAttempt()).toEqual(mine)
+      // Only what this page wrote counts.
+      store.set('mamoru.recovery', JSON.stringify({ ...mine, ended: 'yes' }))
+      expect(savedAttempt()).toEqual(mine)
+      // Forgotten: nothing comes back with an answer that arrives later.
+      forgetAttempt(mine)
+      keepEnd(mine, true)
+      expect(savedAttempt()).toBeNull()
+    } finally {
+      Object.defineProperty(globalThis, 'localStorage', { configurable: true, writable: true, value: before })
     }
   })
   test('forgetting one leaves another that was started since', () => {

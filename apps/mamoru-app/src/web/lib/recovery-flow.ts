@@ -96,6 +96,8 @@ export const recoveryCopy = {
   starting: 'Starting the recovery',
   kept: 'Your new passkey is kept.',
   stillOut: 'Your first request can still arrive, so keep your new passkey.',
+  onItsWay: 'Your first request is still on its way. Wait a few minutes and ask again. Keep your new passkey.',
+  notYours: 'If it is not yours, whoever still has a signer of the account opens Security and cancels it before the wait ends.',
 
   leaveTitle: (names: readonly string[]) => `${listOf(names)} ${names.length > 1 ? 'stay' : 'stays'} behind`,
   leaveWhy: { 'no-file': 'Your recovery file was not added there.', 'no-passkey-signer': 'A new passkey cannot sign there yet.', 'not-deployed': 'Your account is not set up there yet.' },
@@ -159,6 +161,8 @@ export function recoveryProblem(e: unknown, made: boolean, out = mayArrive(e)): 
   const code = codeOf(e)
   // The lost answer says all of it already.
   if (code === 'RECOVERY_UNKNOWN') return { at: 'passkey', text: 'The answer was lost, so the request may have arrived. Try again with the same passkey: only one can start.' }
+  // Refused because of a request that waits, and Mamoru said that it is this one: only then is it nobody else's.
+  if (code === 'RECOVERY_ON_ITS_WAY') return { at: 'passkey', text: recoveryCopy.onItsWay }
   const p = problemOf(code, made, (nothing, why) => (out ? why : nothing))
   const kept = made && ['file', 'password'].includes(p.at)
   return { at: p.at, text: out ? `${p.text} ${recoveryCopy.stillOut}` : `${p.text}${kept ? ` ${recoveryCopy.kept}` : ''}` }
@@ -179,7 +183,7 @@ function problemOf(code: string, made: boolean, say: (nothing: string, why: stri
   if (code === 'BUILD_MISMATCH') return { at: 'passkey', text: say('Mamoru prepared something other than this recovery, so the request was not signed. Reload the page and try again.', 'Mamoru prepared something other than this recovery, so this try was not signed. Reload the page and try again.') }
   if (code === 'RECOVERY_TARGET_REFUSED') return { at: 'passkey', text: say('One network could not take the request, so nothing was sent. Try again later.', 'One network could not take the request. Try again later.') }
   if (code === 'RECOVERY_STALE') return { at: 'passkey', text: say('The account changed meanwhile, so nothing was sent. Try again.', 'The account changed meanwhile. Try again.') }
-  if (code === 'RECOVERY_PENDING') return { at: 'passkey', text: 'A recovery of this account already waits, with another passkey.' }
+  if (code === 'RECOVERY_PENDING') return { at: 'passkey', text: `${say('A recovery of this account already waits, with another passkey.', 'A recovery of this account already waits, and it may be with another passkey.')} ${recoveryCopy.notYours}` }
   if (code === 'RECOVERY_NOT_OFFERED_MULTICHAIN') return { at: 'passkey', text: say('This account is on another network too, and Mamoru cannot recover all of it yet. Nothing was sent.', 'This account is on another network too, and Mamoru cannot recover all of it yet.') }
   if (code === 'RECOVERY_UNBOUND') return { at: 'passkey', text: 'This account was just recovered with a new passkey. Sign in with that one in a few minutes.' }
   if (code === 'RECOVERY_BUSY') return { at: 'passkey', text: say('The account is being updated, so nothing was sent. Try again in a few minutes.', 'The account is being updated. Try again in a few minutes.') }
@@ -238,7 +242,9 @@ function passkeyOf(v: Partial<NewPasskey> | null | undefined): NewPasskey | null
 
 // ---- the attempt this device started: opens the waiting screen again with no session. Kept from before its request leaves, with
 // the passkey it asks for, until it is refused, it opens the account, or the person forgets it.
-export type SavedAttempt = { account: Address; attempt: string; passkey?: NewPasskey }
+// `ended`: Mamoru said that it was cancelled. It keeps only the last recovery of an account, so once another one starts it has no
+// record of this one, which cannot arrive any more.
+export type SavedAttempt = { account: Address; attempt: string; passkey?: NewPasskey; ended?: true }
 const KEY = 'mamoru.recovery'
 /** Private mode: the page that is open still has it. */
 let unkept: SavedAttempt | null = null
@@ -247,15 +253,28 @@ export function savedAttempt(): SavedAttempt | null {
     const v = JSON.parse(localStorage.getItem(KEY) ?? 'null') as Partial<SavedAttempt> | null
     const account = typeof v?.account === 'string' ? accountOf(v.account) : null
     const passkey = passkeyOf(v?.passkey)
-    return account && typeof v?.attempt === 'string' && v.attempt ? { account, attempt: v.attempt, ...(passkey ? { passkey } : {}) } : unkept
+    return account && typeof v?.attempt === 'string' && v.attempt ? { account, attempt: v.attempt, ...(passkey ? { passkey } : {}), ...(v.ended === true ? { ended: true as const } : {}) } : unkept
   } catch {
     return unkept
   }
 }
+const isSaved = (a: SavedAttempt): SavedAttempt | null => {
+  const now = savedAttempt()
+  return now && now.attempt === a.attempt && now.account === a.account ? now : null
+}
+/** What is left to show of one that ended, in a page opened after Mamoru lost its record. */
+const ENDED: RecoveryProgress = { state: 'ended', startedAt: '', readyAt: null, targets: [], leftOut: [] }
+export const endOf = (a: SavedAttempt): RecoveryProgress | null => (isSaved(a)?.ended ? ENDED : null)
+/** How it stands now, as Mamoru says: a block that did not stay can take an end back. */
+export function keepEnd(a: SavedAttempt, ended: boolean): void {
+  const now = isSaved(a)
+  if (!now || !!now.ended === ended) return
+  const { ended: _, ...rest } = now
+  saveAttempt(ended ? { ...rest, ended: true } : rest)
+}
 /** Forgets this one, and not another that a second tab started since. `back`: what was saved before it, put back. */
 export function forgetAttempt(a: SavedAttempt, back: SavedAttempt | null = null): void {
-  const now = savedAttempt()
-  if (now && now.attempt === a.attempt && now.account === a.account) saveAttempt(back)
+  if (isSaved(a)) saveAttempt(back)
 }
 export function saveAttempt(a: SavedAttempt | null): void {
   unkept = null

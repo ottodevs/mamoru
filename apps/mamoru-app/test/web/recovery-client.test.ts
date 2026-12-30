@@ -138,7 +138,7 @@ describe('the client of the recovery screens, one Safe (#613)', () => {
     expect(steps()).toEqual([])
   })
 
-  const lostly = ['lost', refusal(504, 'RECOVERY_UNKNOWN'), refusal(503, 'RECOVERY_UNSETTLED'), refusal(503, 'RECOVERY_BUSY'), new Response('<html>', { status: 502 }), new Response('<html>', { status: 408 }), json(404, { error: 'not found' }), refusal(409, 'SOMETHING_ELSE'), new Response('', { status: 200 }), json(200, { state: 'requested', executeAfter: '0' }), ...[{ chainId: 1 }, { safe: owner }, { newOwner: SAFE }, { newOwner: undefined }].map((over) => json(200, { state: 'requested', chainId: 8453, safe: SAFE, newOwner: owner, executeAfter: '1796983200', ...over }))] as Reply[]
+  const lostly = ['lost', refusal(504, 'RECOVERY_UNKNOWN'), refusal(503, 'RECOVERY_UNSETTLED'), refusal(503, 'RECOVERY_BUSY'), new Response('<html>', { status: 502 }), new Response('<html>', { status: 408 }), json(404, { error: 'not found' }), refusal(409, 'SOMETHING_ELSE'), refusal(300, 'BAD_REQUEST'), new Response('', { status: 200 }), json(200, { state: 'requested', executeAfter: '0' }), ...[{ chainId: 1 }, { safe: owner }, { newOwner: SAFE }, { newOwner: undefined }].map((over) => json(200, { state: 'requested', chainId: 8453, safe: SAFE, newOwner: owner, executeAfter: '1796983200', ...over }))] as Reply[]
 
   test('the attempt and its passkey are kept on the device before the request leaves, and forgotten only when it is refused', async () => {
     const was = globalThis.fetch
@@ -152,6 +152,10 @@ describe('the client of the recovery screens, one Safe (#613)', () => {
     expect(await refused(start())).toBe('RECOVERY_BUSY')
     expect(atRequest).toEqual({ account: SAFE, attempt: calls.find((c) => c.path.endsWith('/request'))!.body.nonce, passkey: newPasskey })
     expect(savedAttempt()).toBeNull()
+    // From the first of the 4xx.
+    another()
+    instead.request = [refusal(400, 'BAD_SIGNATURE')]
+    expect([await refused(start()), savedAttempt()]).toEqual(['BAD_SIGNATURE', null])
     // Any other end of it is unknown, never "nothing was sent": it stays kept.
     for (const reply of lostly) {
       forgetAttempt(savedAttempt() ?? { account: SAFE, attempt: '' })
@@ -298,6 +302,65 @@ describe('the client of the recovery screens, one Safe (#613)', () => {
         expect([name, savedAttempt()]).toEqual([name, kept])
       }
     }
+  })
+
+  test('another one waits: only when Mamoru says that it is this same attempt is it told as its own, and never as calm otherwise', async () => {
+    const says = (state: string) => () => json(200, { ...waiting, state })
+    const none = () => refusal(404, 'RECOVERY_NOT_FOUND')
+    const maybe = `A recovery of this account already waits, and it may be with another passkey. ${recoveryCopy.notYours} ${recoveryCopy.stillOut}`
+    const other = `A recovery of this account already waits, with another passkey. ${recoveryCopy.notYours}`
+    const answers: [string, () => Reply, string][] = [
+      ['unsettled', says('unsettled'), recoveryCopy.onItsWay],
+      ['not found', none, maybe],
+      ['taken', says('taken'), maybe],
+      ['no answer', () => 'lost', maybe],
+      ['an error', () => refusal(503, 'RECOVERY_PROGRESS_UNAVAILABLE'), maybe],
+      // Its own cannot arrive any more, so the one that waits is not its own.
+      ['ended', says('ended'), other],
+      ['dropped', says('dropped'), other],
+    ]
+    for (const [name, answer, text] of answers) {
+      for (const before of [says('unsettled'), none]) {
+        for (const step of ['prepare', 'request'] as const) {
+          await settle()
+          another()
+          instead = { request: ['lost'] }
+          await refused(start())
+          const first = savedAttempt()
+          instead = { [step]: [refusal(409, 'RECOVERY_PENDING')], progress: [before(), answer()] }
+          const e = await start().then(() => null, (x: unknown) => x)
+          expect([name, step, recoveryProblem(e, true).text]).toEqual([name, step, text])
+          expect(recoveryProblem(e, true).text.includes('on its way')).toBe(name === 'unsettled')
+          // It stays kept, whatever is said.
+          expect([name, savedAttempt()]).toEqual([name, first])
+        }
+      }
+    }
+    // An account that is busy says nothing of a recovery that waits.
+    await settle()
+    another()
+    instead = { request: ['lost'] }
+    await refused(start())
+    instead = { request: [refusal(409, 'RECOVERY_BUSY')], progress: [none(), says('unsettled')()] }
+    expect(recoveryProblem(await start().then(() => null, (x: unknown) => x), true).text).toBe(`The account is being updated. Try again in a few minutes. ${recoveryCopy.stillOut}`)
+    // It is on its way or it waits: that is what the page shows.
+    for (const state of ['staging', 'waiting']) {
+      await settle()
+      another()
+      instead = { request: ['lost'] }
+      await refused(start())
+      const { attempt } = savedAttempt()!
+      instead = { prepare: [refusal(409, 'RECOVERY_PENDING')], progress: [none(), says(state)()] }
+      expect(await start()).toEqual({ attempt, progress: { ...waiting, state } as never })
+    }
+    // A first request has none of its own: it is another passkey's, and Mamoru is asked nothing more.
+    await settle()
+    another()
+    saveAttempt(null)
+    calls = []
+    instead = { prepare: [refusal(409, 'RECOVERY_PENDING')] }
+    expect(recoveryProblem(await start().then(() => null, (x: unknown) => x), true).text).toBe(other)
+    expect(steps()).not.toContain('progress')
   })
 
   test('refused: what was saved before this request left is put back, of another account too, and what was saved since stays', async () => {

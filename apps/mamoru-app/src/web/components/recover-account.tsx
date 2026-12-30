@@ -8,7 +8,7 @@ import type { Address } from '@mamoru/domain'
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { shortAddress } from '../lib/passkey.ts'
 import type { NewPasskey } from '../lib/guardian-recovery.ts'
-import { accountOf, accountOfKit, dayOf, forgetAttempt, isRecoveryFile, keepPasskey, keptPasskey, type LeftOutSafe, listOf, mayArrive, type RecoveryClient, recoveryCopy as copy, type RecoveryProblem, recoveryProblem, type RecoveryProgress, type RecoveryTarget, saveAttempt, savedAttempt, strokeOf } from '../lib/recovery-flow.ts'
+import { accountOf, accountOfKit, dayOf, endOf, forgetAttempt, isRecoveryFile, keepEnd, keepPasskey, keptPasskey, type LeftOutSafe, listOf, mayArrive, type RecoveryClient, recoveryCopy as copy, type RecoveryProblem, recoveryProblem, type RecoveryProgress, type RecoveryTarget, saveAttempt, savedAttempt, strokeOf } from '../lib/recovery-flow.ts'
 import { InkHead, type InkStep } from './ink-sheet.tsx'
 import { Modal } from './ui.tsx'
 import '../recover.css'
@@ -134,13 +134,20 @@ export function RecoverAccount({ client, offered, onClose, onSignIn, onSaved }: 
     let on = true
     let asking = false
     let over = !!progress && OVER.includes(progress.state)
+    /** That it ended, once seen: an answer that knows nothing of it does not undo it. */
+    let end = progress?.state === 'ended' ? progress : endOf({ account, attempt })
     const ask = async () => {
       // One question at a time, so an old answer never lands on a newer one.
       if (asking || over) return
       asking = true
       try {
-        const p = await client.progress(account, attempt)
+        const said = await client.progress(account, attempt)
         if (!on) return
+        if (said) {
+          end = said.state === 'ended' ? said : null
+          keepEnd({ account, attempt }, !!end)
+        }
+        const p = said ?? end
         setNow(Date.now())
         setUnread(p ? null : 'gone')
         setProgress(p)
@@ -548,17 +555,19 @@ export function RecoverAccount({ client, offered, onClose, onSignIn, onSaved }: 
       )
     ) : progress ? (
       <>
-        <ul className="rc-nets" aria-label="Networks">
-          {progress.targets.map((t) => (
-            <Network key={`${t.chainId}:${t.safe}`} t={t} ended={progress.state === 'ended'} onRecover={progress.state === 'split' && offered ? () => (setOne(t), go('file')) : undefined} />
-          ))}
-          {progress.leftOut.map((s) => (
-            <li key={`${s.chainId}:${s.safe}`} data-tone="no">
-              <b>{s.network}</b>
-              <span>{copy.net['left-behind']}</span>
-            </li>
-          ))}
-        </ul>
+        {progress.targets.length || progress.leftOut.length ? (
+          <ul className="rc-nets" aria-label="Networks">
+            {progress.targets.map((t) => (
+              <Network key={`${t.chainId}:${t.safe}`} t={t} ended={progress.state === 'ended'} onRecover={progress.state === 'split' && offered ? () => (setOne(t), go('file')) : undefined} />
+            ))}
+            {progress.leftOut.map((s) => (
+              <li key={`${s.chainId}:${s.safe}`} data-tone="no">
+                <b>{s.network}</b>
+                <span>{copy.net['left-behind']}</span>
+              </li>
+            ))}
+          </ul>
+        ) : null}
         {progress.state === 'waiting' && progress.readyAt ? <p className="rc-rest">{copy.waitNote}</p> : null}
         {unread ? <p className="ink-note">{copy[unread]}</p> : null}
         {canSignIn ? <div className="ink-flow">{signInButton}</div> : null}
@@ -580,7 +589,7 @@ export function RecoverAccount({ client, offered, onClose, onSignIn, onSaved }: 
     ) : unread === 'gone' ? (
       <>
         {asksAgain ? againButton : null}
-        {asksAgain || !restarts ? letGo : endButton}
+        {letGo}
       </>
     ) : null
 

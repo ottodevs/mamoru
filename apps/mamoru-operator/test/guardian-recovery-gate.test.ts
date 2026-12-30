@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { encodeAbiParameters, getAddress, keccak256, pad, toHex, TransactionNotFoundError, TransactionReceiptNotFoundError, zeroAddress, type Hex, type PublicClient } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
-import type { AccountContext, Address } from '@mamoru/domain'
+import { RECOVERY_REQUEST_REFUSALS, type AccountContext, type Address } from '@mamoru/domain'
 import { address, baseRegistry } from '@mamoru/registry'
 import { POLICIES } from '@mamoru/policy'
 import { RECOVERY_MODULE, recoveryTypedData } from '@mamoru/account/guardian'
@@ -497,6 +497,41 @@ describe('what the file can ask for after a first request, through the operator 
     expect(await w.op.requestGuardianRecovery(ctx, { prepareId: t.prepareId, signature })).toMatchObject({ state: 'requested', newOwner: owner.address, executeAfter: '2000' })
     expect([w.sent.length, w.acc.guardianRecovery]).toEqual([1, expect.objectContaining({ state: 'waiting', recoveryNonce: '0' })])
     expect(w.acc.guardianRecovery!.reported).toBeUndefined()
+  })
+
+  // The page and the Worker take the codes of that list for "nothing was sent", and forget the attempt.
+  test('once it was sent, whatever goes wrong has a code that does not say that nothing was sent', async () => {
+    const signature = await file.signTypedData(recoveryTypedData({ chainId: 8453, safe: ctx.address as Address, newOwners: [owner.address], nonce: 0n, module: RECOVERY_MODULE }))
+    const waits = (newOwners: Address[]) => ({ guardiansApprovalCount: 1n, newThreshold: 1n, executeAfter: 2_000n, newOwners })
+    const landed = (w: ReturnType<typeof world>) => Object.assign(w.o, { request: waits([owner.address]), moduleNonce: 1n })
+    const full = (w: ReturnType<typeof world>) => ((w.op as unknown as { store: StateStore }).store.save = () => { throw new Error('ENOSPC') })
+    const cases: [string, (w: ReturnType<typeof world>) => (() => object | void) | undefined][] = [
+      ['the send failed before it was signed', () => undefined],
+      ['it failed once signed', () => () => { throw new Error('the connection was closed') }],
+      ['it was mined and reverted', () => () => ({ status: 'reverted', logs: [] })],
+      ['mined, and the node that is asked is behind', () => () => {}],
+      ['mined, and nothing can be read', (w) => () => (landed(w), void (w.o.state = 'down'))],
+      ['another one waits in its place', (w) => () => void Object.assign(w.o, { request: waits([SIGNER]), moduleNonce: 1n })],
+      ['it was cancelled at once', (w) => () => void (w.o.moduleNonce = 1n)],
+      ['the account got other owners', (w) => () => void Object.assign(w.o, { chainOwners: [owner.address], moduleNonce: 1n })],
+      ['it waits, and that cannot be written down', (w) => () => (landed(w), void full(w))],
+    ]
+    for (const [name, lands] of cases) {
+      const w = world()
+      w.o.lands = lands(w) as never
+      const { prepareId } = await asked(w)
+      const e = await w.op.requestGuardianRecovery(ctx, { prepareId, signature }).then(() => null, (x: unknown) => x as HttpError)
+      expect([name, w.sent.length, e?.status, e?.code]).toEqual([name, 1, 503, 'RECOVERY_UNSETTLED'])
+      expect(RECOVERY_REQUEST_REFUSALS).not.toContain(e!.code)
+      // And what holds the account stays.
+      expect([name, w.acc.guardianRecovery?.state]).toEqual([name, 'sending'])
+    }
+    // Before it, the code is one of the list, and nothing left.
+    const w = world()
+    const { prepareId } = await asked(w)
+    w.o.moduleNonce = 1n
+    const before = await code(w.op.requestGuardianRecovery(ctx, { prepareId, signature }))
+    expect([before, RECOVERY_REQUEST_REFUSALS.includes(before), w.sent.length, w.acc.guardianRecovery]).toEqual(['RECOVERY_STALE', true, 0, undefined])
   })
 
   test('one that was cancelled: another can start as soon as the cancel is final, the same day and with any passkey, and not before', async () => {

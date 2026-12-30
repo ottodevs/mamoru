@@ -87,7 +87,7 @@ async function start({ account, file, password, newPasskey }: Parameters<Recover
     if (p && !AGAIN.includes(p.state)) return { attempt: before, progress: p }
     cleared = { attempt: before, at: Date.now(), out: !p || p.state === 'unsettled' }
   }
-  const out = !!before && cleared!.out
+  let out = !!before && cleared!.out
   const left: { now?: SavedAttempt; was?: SavedAttempt | null } = {}
   try {
     const challenge = await challengeOf(account)
@@ -115,15 +115,22 @@ async function start({ account, file, password, newPasskey }: Parameters<Recover
         leftOut: [],
       },
     }
-  } catch (e) {
+  } catch (failed) {
+    let e = failed
     const code = (e as { code?: unknown } | null)?.code
     if (code === 'RECOVERY_UNKNOWN') throw e
     // Refused: it never happens. What was saved before it left still can, of another account too; what was saved since stays.
     if (left.now) forgetAttempt(left.now, left.was)
     if (before && (code === 'RECOVERY_PENDING' || code === 'RECOVERY_BUSY')) {
-      // It may have arrived meanwhile: it is this same recovery.
+      // It may have arrived meanwhile: it is this same recovery. Unless Mamoru says so, what waits can be somebody else's.
+      const waits = code === 'RECOVERY_PENDING'
       const p = await progress(account, before).catch(() => null)
-      if (p && !AGAIN.includes(p.state)) return { attempt: before, progress: p }
+      if (p && !AGAIN.includes(p.state) && !(waits && p.state === 'taken')) return { attempt: before, progress: p }
+      if (p?.state === 'ended' || p?.state === 'dropped') out = false
+      if (p?.state === 'unsettled') {
+        out = true
+        if (waits) e = new RecoveryRequestError('RECOVERY_ON_ITS_WAY', 'The first request is still on its way.')
+      }
     }
     if (code !== 'RECOVERY_RATE_LIMITED') ahead(account).catch(() => undefined)
     throw out ? stillOut(e) : e

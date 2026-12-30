@@ -91,7 +91,7 @@ async function request(send: Post, body: unknown, asked: Pick<RecoveryStarted, '
   try {
     r = (await send('/api/recovery/request', body, REQUEST_MS)) as Partial<RecoveryStarted> | null
   } catch (e) {
-    if (e instanceof RecoveryRequestError && e.status !== undefined && e.status < 500 && RECOVERY_REQUEST_REFUSALS.includes(e.code)) throw e
+    if (e instanceof RecoveryRequestError && e.status !== undefined && e.status >= 400 && e.status < 500 && RECOVERY_REQUEST_REFUSALS.includes(e.code)) throw e
     throw unknown()
   }
   const same = (a: unknown, b: Address) => typeof a === 'string' && isAddress(a, { strict: false }) && isAddressEqual(a, b)

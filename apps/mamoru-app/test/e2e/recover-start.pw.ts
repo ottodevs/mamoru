@@ -131,6 +131,50 @@ test('a signer cancelled it: the page says so, and offers another one', async ({
   await expect(page.getByTestId('recover-again')).toBeVisible()
 })
 
+test('it was cancelled and another one started since: the page that saw the end keeps it, a reload too, and asks for nothing again', async ({ page }) => {
+  await page.clock.install()
+  await toStart(page, first.named, first.file)
+  await page.getByTestId('recover-start').click()
+  await expect(sheet(page)).toHaveAttribute('data-state', 'waiting')
+  await tell({ cancelled: true })
+  await page.clock.runFor(61_000)
+  await expect(sheet(page)).toHaveAttribute('data-state', 'ended')
+  // The block of that cancel did not stay: it waits, and then no record of it is not an end.
+  await tell({ cancelled: false })
+  await page.clock.runFor(61_000)
+  await expect(sheet(page)).toHaveAttribute('data-state', 'waiting')
+  await tell({ replaced: true })
+  await page.clock.runFor(61_000)
+  await expect(heading(page)).toHaveText('Not found')
+  await tell({ cancelled: true, replaced: false })
+  await page.clock.runFor(61_000)
+  await expect(sheet(page)).toHaveAttribute('data-state', 'ended')
+  const stopped = async () => {
+    await expect(sheet(page)).toHaveAttribute('data-state', 'ended')
+    await expect(heading(page)).toHaveText('Stopped')
+    await expect(sheet(page)).not.toContainText(/may still arrive|keep your new passkey|no record/)
+    await expect(page.getByTestId('recover-ask-again')).toHaveCount(0)
+  }
+  // Mamoru has the later one, and no record of this one.
+  await tell({ replaced: true })
+  const asked = async () => (await state()).bodies.filter((b) => b.includes('"attempt"')).length
+  const n = await asked()
+  await page.clock.runFor(61_000)
+  await expect.poll(asked).toBeGreaterThan(n)
+  await stopped()
+  await expect(page.getByTestId('recover-net-8453')).toBeVisible()
+  // Opened again: the end is what this device kept, with nothing of each network.
+  await back(page)
+  await stopped()
+  await expect(page.locator('[data-testid^="recover-net-"]')).toHaveCount(0)
+  await expect(page.getByTestId('recover-forget')).toBeVisible()
+  await back(page, 'https://beta.mamoru.lol/#recover')
+  await stopped()
+  await page.getByTestId('recover-again').click()
+  await expect(page.getByTestId('recover-address')).toBeVisible()
+  expect(await page.evaluate(() => localStorage.getItem('mamoru.recovery'))).toBeNull()
+})
+
 test('a wrong password is told at the file, before any passkey and with nothing sent', async ({ page }) => {
   await open(page)
   await page.getByTestId('recover-address').fill(first.named)
@@ -162,7 +206,7 @@ test('an account with a Safe elsewhere, or with a recovery that waits: said, and
   await expect(problem(page)).toContainText('on another network too')
   await tell({ refuse: 'RECOVERY_PENDING' })
   await page.getByTestId('recover-start').click()
-  await expect(problem(page)).toContainText('already waits, with another passkey')
+  await expect(problem(page)).toHaveText('A recovery of this account already waits, with another passkey. If it is not yours, whoever still has a signer of the account opens Security and cancels it before the wait ends.')
   expect((await state()).requests).toBe(0)
 })
 
@@ -229,6 +273,11 @@ test('the request may still land, or Mamoru has none: the same passkey asks for 
     await tell({ refuse: 'RECOVERY_NOT_OFFERED_MULTICHAIN' })
     await page.getByTestId('recover-start').click()
     await stillOut('This account is on another network too, and Mamoru cannot recover all of it yet.')
+    // One waits already: its own only when Mamoru says so.
+    await tell({ refuse: 'RECOVERY_PENDING' })
+    await page.getByTestId('recover-start').click()
+    if (how === 'sent') await expect(problem(page)).toHaveText('Your first request is still on its way. Wait a few minutes and ask again. Keep your new passkey.')
+    else await stillOut('A recovery of this account already waits, and it may be with another passkey. If it is not yours, whoever still has a signer of the account opens Security and cancels it before the wait ends.')
     await tell({ refuse: null })
     await page.getByTestId('recover-start').click()
     await expect(sheet(page)).toHaveAttribute('data-state', 'waiting')
@@ -258,6 +307,13 @@ test('what may still arrive can always be forgotten here, and it is said what th
   })
   await back(page, 'https://beta.mamoru.lol/#recover')
   await nothing()
+  // The same when Mamoru has no record of it.
+  await tell({ replaced: true })
+  await back(page, 'https://beta.mamoru.lol/#recover')
+  await expect(heading(page)).toHaveText('Not found')
+  await expect(page.getByTestId('recover-forget-why')).toHaveText('Forgetting it does not stop it. If it arrives later, only that passkey opens your account.')
+  await expect(page.getByTestId('recover-again')).toHaveCount(0)
+  await expect(page.getByTestId('recover-ask-again')).toHaveCount(0)
   await page.getByTestId('recover-forget').click()
   await expect(sheet(page)).toHaveCount(0)
   expect(await page.evaluate(() => localStorage.getItem('mamoru.recovery'))).toBeNull()

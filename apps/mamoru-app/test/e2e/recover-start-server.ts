@@ -23,8 +23,8 @@ const PASSWORD = 'a long password for the file'
 const file = await createRecoveryFile(PASSWORD, { n: 2 ** 12 })
 const other = await createRecoveryFile(PASSWORD, { n: 2 ** 12 })
 
-/** What the spec changes and reads. `refuse`: the operator's code at the prepare. `lose`: the answer to the request is lost, and the request too with 'all'. */
-const at = { refuse: null as string | null, lose: false as boolean | 'all', stands: null as Partial<RecoveryRecord> | null, cancelled: false }
+/** What the spec changes and reads. `replaced`: the operator keeps a later recovery of the account, and none of this one. `refuse`: its code at the prepare. `lose`: the answer to the request is lost, and the request too with 'all'. */
+const at = { refuse: null as string | null, lose: false as boolean | 'all', stands: null as Partial<RecoveryRecord> | null, cancelled: false, replaced: false }
 let record: RecoveryRecord | null = null
 let requests = 0
 const bodies: string[] = []
@@ -55,7 +55,7 @@ const operatorFetch = async (url: string, init?: RequestInit) => {
     return Response.json({ state: 'requested', chainId: 8453, safe, newOwner: record.owner, executeAfter })
   }
   if (what === 'guardian-recovery/progress') {
-    if (!record || !isAddressEqual(getAddress(record.owner), getAddress(body.newOwner as string))) return Response.json(null)
+    if (!record || at.replaced || !isAddressEqual(getAddress(record.owner), getAddress(body.newOwner as string))) return Response.json(null)
     return Response.json(at.cancelled ? endedStands({ ...record, how: 'cancelled' }, WAIT) : recoveryStands({ ...record, ...at.stands }, WAIT))
   }
   return Response.json({ error: 'not found' }, { status: 404 })
@@ -88,7 +88,7 @@ const server = Bun.serve({
         const change = (await req.json()) as { reset?: true; bound?: true } & Partial<typeof at>
         const { reset, bound, ...rest } = change
         if (reset) {
-          Object.assign(at, { refuse: null, lose: false, stands: null, cancelled: false })
+          Object.assign(at, { refuse: null, lose: false, stands: null, cancelled: false, replaced: false })
           record = null
           requests = 0
           bodies.length = 0
