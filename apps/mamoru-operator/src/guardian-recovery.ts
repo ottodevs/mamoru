@@ -225,6 +225,8 @@ export type RecoveryRecord = {
   /** When it became `home_ready`: one that is not bound after RECOVERY_FINAL_LATE_MS is reported, and again every day. */
   homeReadyAt?: string
   notBoundAt?: string
+  /** otto/mamoru#652: when ops was told that the passkey it linked is no owner of the home any more. Told once. */
+  unlinkedAt?: string
   /**
    * otto/mamoru#613 (spec 018 RC-23): the file's signature of this request, while it may still have to be sent: `staged` with it before any
    * network is asked, and sent again with no file. Dropped once a final block shows the signed nonce spent. Never logged, and in no answer.

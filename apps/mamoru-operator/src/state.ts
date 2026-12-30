@@ -249,6 +249,8 @@ export type AccountState = RecoverySlot & {
   recoveryWatch?: WatchedRecovery[]
   /** otto/mamoru#615: what the watch reported of the modules this Safe has on (recovery-watch.ts moduleProblem); kept so it is said once. */
   moduleProblem?: string
+  /** otto/mamoru#652: the same two of the account's Safe on another chain that this operator watches, by chain id: the one on Ethereum. */
+  recoveryWatchElsewhere?: Record<number, Pick<AccountState, 'recoveryWatch' | 'moduleProblem'>>
   accountKey: string
   ctx: AccountContext
   /**

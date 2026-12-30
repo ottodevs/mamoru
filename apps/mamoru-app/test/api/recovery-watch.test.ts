@@ -3,7 +3,12 @@ import { describe, expect, test } from 'bun:test'
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { getAddress } from 'viem'
-import type { Address } from '@mamoru/domain'
+import { ONE_AUTH_V4_REMOTE } from '@mamoru/policy'
+import { v4RemoteAccountKey, v4RemoteFromSpec } from '@mamoru/account/remote'
+import type { AccountContext, Address, RemoteSpec } from '@mamoru/domain'
+import { monadRegistry } from '@mamoru/registry'
+import { accountContext } from '../../src/api/accounts/operator.ts'
+import type { AccountRow } from '../../src/api/accounts/store.ts'
 import { memoryD1 } from './d1.ts'
 import { harness, ORIGIN, PASSKEY_A, PASSKEY_B, register, sessionCookie } from './helpers.ts'
 import { INFLIGHT_MAX_MS, type Alert, type Delivery } from '../../src/api/operator-link-watch.ts'
@@ -503,8 +508,8 @@ describe('watch health: a blind detector is alerted, once per outage, edited whe
     const env = { DB: db, OPERATOR_URL: 'https://op8453.test', OPERATOR_SECRET: 's'.repeat(40), MATTERMOST_URL: 'https://mm.test', MATTERMOST_BOT_TOKEN: 't', MATTERMOST_OPS_CHANNEL_ID: 'c' } as unknown as Env
     await runRecoveryWatch(env, fetcher, T0)
     await runRecoveryWatch(env, fetcher, at(BLIND_AFTER_MS))
-    expect(posts).toHaveLength(1)
-    expect(posts[0]).toContain('ciega en Base')
+    // The one of Base reads the Safes on Ethereum too: nobody watches either.
+    expect(posts.map((p) => /ciega en (\w+)/.exec(p)?.[1])).toEqual(['Base', 'Ethereum'])
   })
 })
 
@@ -560,5 +565,113 @@ describe('GET /api/accounts/<key>/recovery-requests (#512)', () => {
     const s = await setup('everyone')
     const r = await s.h.app.request(`${ORIGIN}/api/accounts/${encodeURIComponent(s.acc.accountKey)}/recovery-requests`, { headers: { origin: ORIGIN } }, s.h.env)
     expect(r.status).toBe(401)
+  })
+})
+
+describe('the Safes besides the home (#652)', () => {
+  const two = async () => {
+    const h = harness(() => T0)
+    const db = h.db as unknown as ReturnType<typeof memoryD1>
+    for (const p of [PASSKEY_A, PASSKEY_B]) await register(h, p)
+    const [a, b] = db.raw.query('SELECT * FROM accounts ORDER BY rowid').all() as (AccountRow & { user_id: string })[]
+    const home = async (r: AccountRow) => (await pendingRecoveriesOfUser(db, r.user_id)).map((x) => [x.chain, x.safe])
+    return { h, db, a: a!, b: b!, home }
+  }
+  const said = (chainId: number, requests: unknown[], passAt: string | null = T0.toISOString()) => ({ chainId, passAt, requests })
+  /** One run with what the operator of Base answers (`others`: what it says of other networks) and what the one of Monad does. */
+  const run = async (db: ReturnType<typeof memoryD1>, o: { others?: unknown; requests?: unknown[]; monad?: unknown[] }, now = T0) => {
+    const posts: string[] = []
+    const fetcher: OperatorFetch = async (url, init) => {
+      const u = String(url)
+      if (u.startsWith('https://mm.test')) return posts.push(String(init?.body)), Response.json({ id: `post${now.getTime()}-${posts.length}` })
+      const body = { generatedAt: now.toISOString(), ...(u.startsWith('https://op143') ? said(143, o.monad ?? [], now.toISOString()) : { ...said(8453, o.requests ?? [], now.toISOString()), ...(o.others === undefined ? {} : { others: o.others }) }) }
+      return Response.json(body)
+    }
+    await runRecoveryWatch({ DB: db, OPERATOR_URL: 'https://op8453.test', OPERATOR_URL_143: 'https://op143.test', OPERATOR_SECRET: 's'.repeat(40), MATTERMOST_URL: 'https://mm.test', MATTERMOST_BOT_TOKEN: 't', MATTERMOST_OPS_CHANNEL_ID: 'c' } as unknown as Env, fetcher, now)
+    return posts
+  }
+
+  test('one on Ethereum, that the operator of Base says: its card names the network, and only the owner of the home at that address sees it', async () => {
+    const { db, a, b, home } = await two()
+    const on = (accountKey: string, safe: string) => entry({ accountKey, safe, chainId: 1 })
+    const posts = await run(db, { others: [said(143, []), said(1, [on(a.account_key, a.address)])] })
+    expect([posts.length, posts[0]!.includes('en Ethereum el')]).toEqual([1, true])
+    expect([await home(a), await home(b)]).toEqual([[['Ethereum', a.address.toLowerCase()]], []])
+    // At another address than the home's it is told to ops, and nobody sees it.
+    const wrong = await two()
+    expect(await run(wrong.db, { others: [said(1, [on(wrong.a.account_key, wrong.b.address)])] })).toHaveLength(1)
+    expect([await wrong.home(wrong.a), await wrong.home(wrong.b)]).toEqual([[], []])
+  })
+
+  test('what an operator says of another network than the ones it watches is nothing: Ethereum from the one of Monad, or Monad from the one of Base', async () => {
+    const { db, a } = await two()
+    await run(db, { others: [said(1, []), said(143, [entry({ accountKey: a.account_key, safe: a.address, chainId: 143 })])] })
+    const fetcher: OperatorFetch = async () => Response.json({ ...said(143, []), others: [said(1, [entry({ accountKey: a.account_key, safe: a.address, chainId: 1 })])] })
+    await runRecoveryWatch({ DB: db, OPERATOR_URL_143: 'https://op143.test', OPERATOR_SECRET: 's'.repeat(40) } as unknown as Env, fetcher, T0)
+    expect(row(db)).toEqual([])
+  })
+
+  test('nobody watches Ethereum, or not since half an hour ago: ops is told, on its own card, and that it does again', async () => {
+    for (const [others, why] of [[undefined, 'the operator of Base does not watch it'], [[], 'does not watch it'], [[said(1, [], null)], 'no complete pass yet'], [[said(1, [])], `last complete pass at ${T0.toISOString()}`]] as const) {
+      const db = memoryD1()
+      const late = BLIND_AFTER_MS + 60_000
+      expect(await run(db, { others })).toEqual([])
+      await run(db, { others }, at(late))
+      const cards = await run(db, { others }, at(2 * late))
+      const all = db.raw.query('SELECT chain_id, bad_since IS NOT NULL AS bad, alert_state FROM recovery_watch_health ORDER BY chain_id').all()
+      expect(all).toEqual([{ chain_id: 1, bad: 1, alert_state: 'blind' }, { chain_id: 143, bad: 0, alert_state: null }, { chain_id: 8453, bad: 0, alert_state: null }])
+      const reason = db.raw.query('SELECT last_reason FROM recovery_watch_health WHERE chain_id = 1').get() as { last_reason: string }
+      expect([reason.last_reason.includes(why), cards.length <= 1]).toEqual([true, true])
+      const clear = await run(db, { others: [said(1, [], at(3 * late).toISOString())] }, at(3 * late))
+      expect(clear.map((p) => p.includes('de Ethereum recuperada'))).toEqual([true])
+    }
+  })
+
+  const ctxOf = (r: AccountRow) => accountContext(r) as AccountContext
+  const specOf = (home: string): RemoteSpec => ({ chainId: 143, policyId: ONE_AUTH_V4_REMOTE, sessionKey: `0x${'11'.repeat(20)}`, validAfter: 0, validUntil: 0, capUsdc: '1000000000', home: home as Address, homeDomain: 6 })
+  const follower = (r: AccountRow, owners = ctxOf(r).owners) => v4RemoteFromSpec({ ...ctxOf(r), owners }, specOf(r.address), monadRegistry, 8453).address
+  const on143 = (r: AccountRow, o: Partial<Record<string, unknown>> = {}) => entry({ accountKey: v4RemoteAccountKey(r.account_key, 143), safe: follower(r), chainId: 143, remote: specOf(r.address), ...o })
+
+  test('one on the Safe on Monad that follows the home: its owner sees it once the keys of the home give that very address, and nobody else', async () => {
+    const { db, a, b, home } = await two()
+    expect(await run(db, { others: [said(1, [])], monad: [on143(a)] })).toHaveLength(1)
+    expect([await home(a), await home(b)]).toEqual([[['Monad', follower(a).toLowerCase()]], []])
+    // Said again without it, it stays theirs; and the first time without it, it is theirs once it is said.
+    await run(db, { others: [said(1, [])], monad: [on143(a, { remote: undefined })] }, at(600_000))
+    expect([await home(a), await home(b)].map((l) => l.length)).toEqual([1, 0])
+    await run(db, { others: [said(1, [])], monad: [on143(b, { remote: undefined })] }, at(600_000))
+    expect(await home(b)).toEqual([])
+    await run(db, { others: [said(1, [])], monad: [on143(b)] }, at(1_200_000))
+    expect([await home(a), await home(b)].map((l) => l.length)).toEqual([1, 1])
+  })
+
+  test('one that the keys do not give, or that does not say what it was made of: its card, and nobody\'s Home', async () => {
+    const others = [said(1, [])]
+    const bad: ((a: AccountRow, b: AccountRow) => Partial<Record<string, unknown>>)[] = [
+      () => ({ remote: undefined }),
+      () => ({ remote: 'x' }),
+      () => ({ remote: null }),
+      (a) => ({ remote: { ...specOf(a.address), sessionKey: `0x${'12'.repeat(20)}` } }),
+      (a, b) => ({ accountKey: v4RemoteAccountKey(b.account_key, 143) }),
+      () => ({ accountKey: 'nobody@143.v4' }),
+      (_, b) => ({ safe: b.address }),
+    ]
+    for (const f of bad) {
+      const { db, a, b, home } = await two()
+      expect(await run(db, { others, monad: [on143(a, f(a, b))] })).toHaveLength(1)
+      expect([f.toString(), await home(a), await home(b)]).toEqual([f.toString(), [], []])
+    }
+  })
+
+  test('after a change of owners: the Safe made with the ones of now, and the one made with those of before', async () => {
+    const other = getAddress(`0x${'0b'.repeat(20)}`) as Address
+    for (const recorded of [true, false]) {
+      const { db, a, home } = await two()
+      const now = [...ctxOf(a).owners, other]
+      db.raw.query(`INSERT INTO account_owner_sets (account_key, backup, backup_kind, verified_at, owners_json, updated_at) VALUES (?, ?, 'wallet', 'x', ?, 'x')`).run(a.account_key, other, JSON.stringify(now))
+      const safe = follower(a, recorded ? now : ctxOf(a).owners)
+      await run(db, { others: [said(1, [])], monad: [on143(a, { safe })] })
+      expect(await home(a)).toEqual([['Monad', safe.toLowerCase()]])
+    }
   })
 })

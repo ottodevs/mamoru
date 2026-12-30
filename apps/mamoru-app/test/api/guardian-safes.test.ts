@@ -521,8 +521,6 @@ describe('a cancel that comes before the request is there (#613, RC-26)', () => 
     const END = 1_798_000_000
     const lands = (chainId: number, safe: string, end: number) =>
       w.raw.query("INSERT INTO recovery_requests_by_module (chain_id, safe, module, execute_after, account_key, started_at, new_owners, status, first_seen_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, '[]', 'pending', 'x', 'x')").run(chainId, safe.toLowerCase(), SEVEN, end, chainId === 143 ? remoteAccountKey(w.key, 143) : w.key)
-    // The banner lists the one on Ethereum from otto/mamoru#652 on.
-    const shown = (chainId: number, end: number) => (chainId === 1 ? [] : [[chainId, end]])
     const error = 'nothing was cancelled: the recovery of this Safe is still on its way to Ethereum. Cancel it again in a minute, once it waits there'
     for (const [i, [chainId, safe]] of ([[8453, w.home], [1, w.home], [143, SLEEVE]] as const).entries()) {
       for (const [status, code] of [[409, 'NO_RECOVERY_PENDING'], [502, 'GUARDIAN_SEND_FAILED'], [504, 'GUARDIAN_UNKNOWN']] as const) {
@@ -534,7 +532,7 @@ describe('a cancel that comes before the request is there (#613, RC-26)', () => 
       }
       expect([chainId, await w.listed()]).toEqual([chainId, []])
       lands(chainId, safe, END + i)
-      expect([chainId, await w.listed()]).toEqual([chainId, shown(chainId, END + i)])
+      expect([chainId, await w.listed()]).toEqual([chainId, [[chainId, END + i]]])
       // And the next one, of that same moment, is passed on: nothing here counts the ones that failed.
       const n = w.seen.length
       w.says(() => ({ state: 'done', action: 'cancel', cancelled: { module: SEVEN, executeAfter: String(END + i) }, status: { state: 'deployed', chainId, safe, request: null } }))

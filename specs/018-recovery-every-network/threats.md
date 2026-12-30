@@ -15,7 +15,7 @@ What changes against today's one-Safe recovery. The engine's own bounds (spec 01
 
 | Threat | Today | Here | Answer |
 |---|---|---|---|
-| Stolen file and password | can recover the one Safe after 7 days | the same on every Safe | the delay, the alert and the banner on every device, a cancel that works with every flag off (RC-26). The watch reads the home and the Safes on Monad. Not yet (otto/mamoru#652): it does not read the Safe on Ethereum, so nobody is told of a request there, and the banner does not show one on the Monad Safe that follows the home. Both are done before `guardian_recovery` is on for an account with either |
+| Stolen file and password | can recover the one Safe after 7 days | the same on every Safe | the delay, the alert and the banner on every device, a cancel that works with every flag off (RC-26); the watch reads every chain, the Safe on Ethereum too (otto/mamoru#652) |
 | The owner cancels on one network and believes it is over | not possible, one Safe | the others can be finalized by anyone | RC-27: Mamoru stops everywhere and shows the cancels left. On chain it cannot be prevented until each one is cancelled |
 | Someone with a stolen passkey cancels the real owner's recovery, again and again | possible | possible | a recovery does not beat a live stolen passkey. The answer is a second signer who removes it. The copy must not promise more |
 | A partial recovery leaves two owners | not possible | possible when a chain fails or someone cancels after the home | all checked and stored before the first send (RC-23), every target read before each finalize (RC-30), never reported as done (RC-31), the one left behind is recovered alone (RC-37) |
@@ -47,5 +47,5 @@ What changes against today's one-Safe recovery. The engine's own bounds (spec 01
 - After two providers denied an end of a recovery, a new passkey that is taken off the Safe again. If that is final before it is linked to the
   account, it is not linked: the account stays locked and ops is told, until a person looks. If it is mined and not final yet, or becomes final
   while the last answer about it is on its way, it is linked, as one that is taken off after the link is: it signs in to nothing and approves
-  nothing, for each of these reads the owners, and nobody is told.
+  nothing, for each of these reads the owners, and ops is told once (otto/mamoru#652).
 - Money sent to a network where the account has no Safe and its first set-up does not hold the guardian (RC-41).

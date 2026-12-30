@@ -5,7 +5,7 @@ import { createMemoryHistory, RouterProvider } from '@tanstack/react-router'
 import type { ReactElement } from 'react'
 import { ApiContext } from '../../src/web/api/client.ts'
 import { queryKeys } from '../../src/web/api/queries.ts'
-import { RecoveryNotice, recoveryBand, recoveryNoticeCopy, toldBy, WATCH_LAG_MS } from '../../src/web/components/recovery-notice.tsx'
+import { cancelOf, RecoveryNotice, recoveryBand, recoveryNoticeCopy, toCancel, toldBy, WATCH_LAG_MS } from '../../src/web/components/recovery-notice.tsx'
 import { fixtureClient, fixtureConfig, fixtureSession } from '../../src/web/fixtures/client.ts'
 import { FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
 import { dashboardV23, v23Ops } from '../../src/web/fixtures/money.ts'
@@ -17,9 +17,10 @@ import { loaded, preloadSigningCode } from '../../src/web/lib/signing-code.ts'
 import { render } from './render.ts'
 
 // otto/mamoru#512, behind the /ops flag recovery_alert_banner: Home's band for the recovery requests pending on the owner's Safes,
-// with the passkey's cancel when it is on the Base Safe.
+// with the passkey's cancel, on the Base Safe first and then on the account's others (#652).
 
 const base: RecoveryRequestView = { chainId: 8453, chain: 'Base', safe: FIXTURE_ADDRESS.toLowerCase(), module: '0x088f6cfd8bb1ddb1bb069ccb3fc1a98927d233f2', startedAt: '2026-12-05T10:00:00.000Z', executeAfter: '2099-12-12T10:00:00.000Z', ours: false }
+const ethereum: RecoveryRequestView = { ...base, chainId: 1, chain: 'Ethereum' }
 const monad: RecoveryRequestView = { ...base, chainId: 143, chain: 'Monad', safe: '0x4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e' }
 
 function providers(el: ReactElement, qc = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })) {
@@ -41,8 +42,9 @@ describe('the recovery band', () => {
     expect(html).toContain('data-testid="recovery-cancel"')
     expect(text).toContain(recoveryNoticeCopy.notMe)
   })
-  test('no cancel, and no word of one, where the app has none: another network, another Safe, an /ops view', () => {
-    for (const { html, text } of [band([monad]), band([{ ...base, safe: '0x1111111111111111111111111111111111111111' }]), band([base], null)]) {
+  test('no cancel, and no word of one, where the app has none: another Safe, an /ops view', () => {
+    const other = '0x1111111111111111111111111111111111111111'
+    for (const { html, text } of [band([{ ...ethereum, safe: other }]), band([{ ...base, safe: other }]), band([base], null), band([monad, ethereum], null)]) {
       expect(html).not.toContain('data-testid="recovery-cancel"')
       expect(text).not.toContain('cancel it now')
       expect(text).toContain('a new passkey takes over on ')
@@ -68,11 +70,39 @@ describe('the recovery band', () => {
     expect(text).toContain(recoveryNoticeCopy.sub(base.executeAfter, 'Base'))
     expect(text).toContain(recoveryNoticeCopy.on('Monad', sooner.executeAfter))
   })
-  test('one cancelled and another waiting: both lines, and no cancel for the one that has none', () => {
+  test('one cancelled and another waiting: both lines, and the cancel is of the one that waits', () => {
     const { html, text } = band([monad], FIXTURE_ADDRESS, [base])
     expect(text).toContain(recoveryNoticeCopy.offOn('Base'))
-    expect(text).toContain(recoveryNoticeCopy.subOnly('Monad', monad.executeAfter))
-    expect(html).not.toContain('data-testid="recovery-cancel"')
+    expect(text).toContain(recoveryNoticeCopy.sub(monad.executeAfter, 'Monad'))
+    expect([html.match(/data-testid="recovery-cancel"/g)?.length, text.includes(recoveryNoticeCopy.cancelOn('Monad'))]).toEqual([1, true])
+  })
+  test('one alone on another network: it says which, and its cancel does too (#652)', () => {
+    for (const r of [ethereum, monad]) {
+      const { html, text } = band([r])
+      expect([html.includes('data-testid="recovery-cancel"'), text.includes(recoveryNoticeCopy.sub(r.executeAfter, r.chain)), text.includes(recoveryNoticeCopy.cancelOn(r.chain))]).toEqual([true, true, true])
+    }
+  })
+  test('which one the button cancels: the one on Base, else the one that ends first; never one on a Safe that is not the account\'s (#652)', () => {
+    const [soon, late] = [{ ...ethereum, executeAfter: '2099-12-01T10:00:00.000Z' }, { ...monad, executeAfter: '2099-12-20T10:00:00.000Z' }]
+    const of = (l: RecoveryRequestView[], on: typeof FIXTURE_ADDRESS | null = FIXTURE_ADDRESS) => toCancel(l, on)
+    expect([of([soon, late, base]), of([late, soon]), of([late]), of([{ ...soon, safe: monad.safe }, late]), of([{ ...soon, safe: monad.safe }]), of([]), of([base], null)]).toEqual([base, soon, late, late, null, null, null])
+    // A network that Mamoru has no cancel for.
+    expect(of([{ ...base, chainId: 10 }])).toBeNull()
+  })
+  test('the tap prepares the cancel of that request, on its Safe, and the second one approves what was prepared (#652)', async () => {
+    const calls: unknown[][] = []
+    const fake = (name: string, r: unknown) => async (...a: unknown[]) => (calls.push([name, ...a.filter((x) => x !== fixtureClient)]), r)
+    const account = { prepareCancel: fake('prepareCancel', 'P'), approveCancel: fake('approveCancel', undefined) }
+    const safes = { prepareCancelOn: fake('prepareCancelOn', 'Q'), approveThere: fake('approveThere', undefined) }
+    const due = String(Date.parse(base.executeAfter) / 1000)
+    await (await cancelOf({ home: account } as never, fixtureClient, 'k', FIXTURE_ADDRESS, base))('cred')
+    await (await cancelOf({ there: safes } as never, fixtureClient, 'k', FIXTURE_ADDRESS, monad))('cred')
+    expect(calls).toEqual([
+      ['prepareCancel', 'k', FIXTURE_ADDRESS, { module: base.module, due }],
+      ['approveCancel', 'k', FIXTURE_ADDRESS, 'P', 'cred'],
+      ['prepareCancelOn', 'k', FIXTURE_ADDRESS, { chainId: 143, safe: monad.safe }, { module: monad.module, executeAfter: due }],
+      ['approveThere', 'k', 'Q', 'cred'],
+    ])
   })
   test('nothing waits any more: it says what was cancelled from here, never that the account is as it was', () => {
     const { text } = band([], FIXTURE_ADDRESS, [base])

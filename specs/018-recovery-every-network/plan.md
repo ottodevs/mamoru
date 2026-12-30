@@ -272,8 +272,7 @@ written, so an older version keeps the lock after a rollback.
    transaction that is mined and reverts is told, and after three of them nothing is sent until a person looks. A refusal
    that cannot change (another guardian, nonce spent) stops it: RC-27.
 7. **Cancel.** `prepareCancelRecovery` takes a target. The banner lists the Safes with a request waiting
-   and runs the cancels one after another. `recovery-watch.ts` reads today the home and the Safes on Monad: the one on
-   Ethereum is not read, and the banner lacks the Monad one that follows the home, until otto/mamoru#652. For a request that never
+   and runs the cancels one after another. `recovery-watch.ts` reads every Safe of the account (otto/mamoru#652). For a request that never
    landed, Multicall3 sends the kept request and the owner's `cancelRecovery` together (RC-28).
 8. **Finalize.** Before each one, the reads of RC-30, made by the operator that finalizes: a message from another
    operator makes it faster, never decides. Home, then the rest; the rest only after the home shows the new proxy.

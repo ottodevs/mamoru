@@ -1,22 +1,28 @@
 // otto/mamoru#512, #497, behind the /ops flag recovery_alert_banner: a recovery started on one of the owner's Safes, as the
 // operator's watch reported it. One band for all of them, the same as any other notice there, with the live passkey's cancel
-// (the same two steps as the Security panel, lib/account-security.ts prepareCancel + approveCancel). Every Safe has its own
-// request, and only the one on the Base Safe has its cancel here until the others get theirs (otto/mamoru#613). A cancel that went through is written back by the Worker, so
-// the request goes on the next read; the band then says so until the owner moves on.
+// (the same two steps as the Security panel, lib/account-security.ts prepareCancel + approveCancel; on the account's other Safes
+// those of lib/guardian-safes.ts, otto/mamoru#652). Every Safe has its own request: the button cancels one, first the one on the
+// Base Safe and then the one that ends first. A cancel that went through is written back by the Worker, so the request goes on the
+// next read; the band then says so until the owner moves on.
 import type { Address, RecoveryRequestView } from '@mamoru/domain'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { useApi } from '../api/client.ts'
+import { useApi, type ApiClient } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
-import type { ReadyCancel } from '../lib/account-security.ts'
 import { errorText } from '../lib/owner-flow.ts'
 import { listOf } from '../lib/recovery-flow.ts'
 import { storedCredential } from '../lib/passkey-sign.ts'
-import { inTime, loaded, loadAccountSecurityLib } from '../lib/signing-code.ts'
+import { inTime, loaded, loadAccountSecurityLib, loadGuardianSafesLib } from '../lib/signing-code.ts'
 import { SignBanner } from './sign-banner.tsx'
 
-type Lib = typeof import('../lib/account-security.ts')
-const lib = (): Promise<Lib> => loadAccountSecurityLib()
+type Lib = { home: typeof import('../lib/account-security.ts') } | { there: typeof import('../lib/guardian-safes.ts') }
+const HOME = 8453
+/** The code that cancels on that network. */
+const lib = async (chainId: number): Promise<Lib> => (chainId === HOME ? { home: await loadAccountSecurityLib() } : { there: await loadGuardianSafesLib() })
+const here = (chainId: number): Lib | null => {
+  const { account, safes } = loaded()
+  return chainId === HOME ? (account ? { home: account } : null) : safes ? { there: safes } : null
+}
 
 /** The day and the hour: it is a deadline to cancel. */
 const when = (iso: string) => {
@@ -30,12 +36,12 @@ const at = (iso: string) => (over(iso) ? 'At any moment' : `On ${when(iso)}`)
 export const recoveryNoticeCopy = {
   kicker: 'Account recovery',
   title: 'Someone is recovering your account.',
-  /** `chain` when more than one network waits: the date is the one of the network the button cancels. */
+  /** `chain` when more than one network waits, or one that is not Base: the date is the one of the network the button cancels. */
   sub: (executeAfter: string, chain?: string) => `${at(executeAfter)} a new passkey takes over${chain ? ` on ${chain}` : ''} and yours stops working${chain ? ' there' : ''}. If you did not start this, cancel it now.`,
-  /** No cancel from here: another network, or an account that is only looked at. */
+  /** No cancel from here: an account that is only looked at, or a Safe that is not its own. */
   subOnly: (chain: string, executeAfter: string) => `${at(executeAfter)} a new passkey takes over on ${chain} and the old ones stop working there.`,
   notMe: "It wasn't me: cancel",
-  /** More than one network: the button says which one it cancels. */
+  /** The same: the button says which one it cancels. */
   cancelOn: (chain: string) => `It wasn't me: cancel on ${chain}`,
   confirm: 'Confirm with passkey',
   preparing: 'Preparing',
@@ -55,7 +61,9 @@ export function useRecoveryRequests(accountKey: string | undefined) {
   return useQuery({ queryKey: queryKeys.recoveryRequests(accountKey ?? ''), queryFn: () => api.recoveryRequests(accountKey!), enabled: !!accountKey, staleTime: 60_000, refetchInterval: 5 * 60_000, retry: 1 })
 }
 
-type Flow = { kind: 'idle' } | { kind: 'busy'; what: string } | { kind: 'ready'; prepared: ReadyCancel } | { kind: 'error'; text: string }
+/** The passkey's approval of what was prepared, and its sending. */
+type Approve = (credentialId: string | undefined) => Promise<unknown>
+type Flow = { kind: 'idle' } | { kind: 'busy'; what: string } | { kind: 'ready'; approve: Approve } | { kind: 'error'; text: string }
 /** One request: another one on the same Safe has another date, or waits on another recovery module. A Worker from before a rollback names none. */
 const recoveryIdOf = (r: Omit<RecoveryRequestView, 'module'> & { module?: string }) => `${r.chainId}:${r.safe.toLowerCase()}:${r.module?.toLowerCase() ?? ''}:${r.executeAfter}`
 
@@ -78,8 +86,27 @@ export function toldBy(cancelled: readonly CancelledRequest[], waiting: readonly
   return cancelled.some(passed) ? cancelled.map((c) => (passed(c) ? { ...c, told: true } : c)) : cancelled
 }
 
+/** The one that the button cancels: on the Base Safe if it waits there, else the one that ends first. Which Safe is the account's on Monad is the Worker's to say. */
+export function toCancel(requests: readonly RecoveryRequestView[], cancelOn: Address | null): RecoveryRequestView | null {
+  if (!cancelOn) return null
+  const mine = requests.filter((r) => r.chainId === 143 || ((r.chainId === HOME || r.chainId === 1) && r.safe.toLowerCase() === cancelOn.toLowerCase()))
+  return mine.find((r) => r.chainId === HOME) ?? firstOf(mine)
+}
+const firstOf = (requests: readonly RecoveryRequestView[]) => requests.reduce<RecoveryRequestView | null>((a, r) => (!a || Date.parse(r.executeAfter) < Date.parse(a.executeAfter) ? r : a), null)
+
+/** What the first tap prepares, for that request and no other: the approval that the second one gives. */
+export async function cancelOf(m: Lib, api: ApiClient, accountKey: string, home: Address, request: RecoveryRequestView): Promise<Approve> {
+  const due = String(Math.floor(Date.parse(request.executeAfter) / 1000))
+  if ('home' in m) {
+    const prepared = await m.home.prepareCancel(api, accountKey, home, { module: request.module, due })
+    return (id) => m.home.approveCancel(api, accountKey, home, prepared, id)
+  }
+  const prepared = await m.there.prepareCancelOn(accountKey, home, { chainId: request.chainId as 1 | 143, safe: request.safe as Address }, { module: request.module as Address, executeAfter: due })
+  return (id) => m.there.approveThere(accountKey, prepared, id)
+}
+
 /**
- * `cancelOn`: the Base Safe's address when the viewer may act (the owner, not an /ops view): the request on it has the cancel.
+ * `cancelOn`: the Base Safe's address when the viewer may act (the owner, not an /ops view): the account's requests have the cancel.
  * `requests` and `off` as `recoveryBand` gives them. Home keeps what was cancelled: it outlives this band, which goes when
  * nothing waits.
  */
@@ -90,21 +117,24 @@ export function RecoveryNotice({ requests, off, accountKey, cancelOn, onCancelle
   const [step, setStep] = useState<{ of: string; flow: Flow }>({ of: '', flow: { kind: 'idle' } })
   const gate = useRef(0)
   // otto/mamoru#632: the code is usually here already (preloaded while idle): the first render starts with it, so SIGN is never drawn off for it.
-  const [mod, setMod] = useState<Lib | null>(() => loaded().account ?? null)
-  const target = requests.find((r) => !!cancelOn && r.chainId === 8453 && r.safe.toLowerCase() === cancelOn.toLowerCase()) ?? null
+  const target = toCancel(requests, cancelOn)
   const can = target !== null
+  const on = target?.chainId ?? HOME
+  const [got, setMod] = useState<Lib | null>(() => here(on))
+  // The code of another network's cancel says nothing of this one's.
+  const mod = got && 'home' in got === (on === HOME) ? got : here(on)
   const flow: Flow = target && step.of === recoveryIdOf(target) ? step.flow : { kind: 'idle' }
   useEffect(() => {
     if (!can) return
     let live = true
-    lib().then(
+    lib(on).then(
       (m) => live && setMod(m),
       () => undefined,
     )
     return () => {
       live = false
     }
-  }, [can])
+  }, [can, on])
   useLayoutEffect(() => () => void gate.current++, [])
   // Another request (or account) than the one a step was started for: what it was doing is no longer wanted, nor shown if that
   // request comes back. Before the paint, so code that lands in between starts nothing.
@@ -132,18 +162,16 @@ export function RecoveryNotice({ requests, off, accountKey, cancelOn, onCancelle
   const prepare = (request: RecoveryRequestView) =>
     cancelOn &&
     void run(request, recoveryNoticeCopy.preparing, async (live) => {
-      const m = mod ?? (await inTime(lib()))
+      const m = mod ?? (await inTime(lib(request.chainId)))
       setMod(m)
       // The request went, or the account changed, while the code came: no prepare goes out.
       if (!live()) return { kind: 'idle' }
-      return { kind: 'ready', prepared: await m.prepareCancel(api, accountKey, cancelOn, { module: request.module, due: String(Math.floor(Date.parse(request.executeAfter) / 1000)) }) }
+      return { kind: 'ready', approve: await cancelOf(m, api, accountKey, cancelOn, request) }
     })
-  const approve = (request: RecoveryRequestView, prepared: ReadyCancel) =>
-    mod &&
-    cancelOn &&
+  const approve = (request: RecoveryRequestView, sign: Approve) =>
     void run(request, recoveryNoticeCopy.waitingPasskey, async () => {
       try {
-        await mod.approveCancel(api, accountKey, cancelOn, prepared, credential)
+        await sign(credential)
         // Also when the band is gone or shows another request by now: this one was cancelled, and Home says it by its own name.
         onCancelled(request)
       } finally {
@@ -159,20 +187,22 @@ export function RecoveryNotice({ requests, off, accountKey, cancelOn, onCancelle
       <SignBanner testid="recovery-note" kicker={recoveryNoticeCopy.kicker} sentence={<span role="status">{recoveryNoticeCopy.cancelled(listOf([...new Set(off.map((r) => r.chain))]))}</span>} sub={recoveryNoticeCopy.after} label={recoveryNoticeCopy.security} onSign={onSecurity} btnTestid="recovery-security" icon={<path d="m5 11.5 4 4 8-9" />} />
     )
   // The date of the request the button cancels; with none, the first one that ends.
-  const first = target ?? requests.reduce((a, r) => (Date.parse(r.executeAfter) < Date.parse(a.executeAfter) ? r : a))
+  const first = target ?? firstOf(requests)!
   const lines = [...off.map((r) => ({ r, text: recoveryNoticeCopy.offOn(r.chain) })), ...requests.map((r) => ({ r, text: recoveryNoticeCopy.on(r.chain, r.executeAfter) }))]
+  // On Base alone it is the account; on another network, only what it has there.
+  const named = lines.length > 1 || first.chainId !== HOME
   return (
     <SignBanner
       testid="recovery-note"
       kicker={recoveryNoticeCopy.kicker}
       sentence={recoveryNoticeCopy.title}
-      sub={can ? recoveryNoticeCopy.sub(first.executeAfter, lines.length > 1 ? first.chain : undefined) : recoveryNoticeCopy.subOnly(first.chain, first.executeAfter)}
-      label={flow.kind === 'ready' ? recoveryNoticeCopy.confirm : lines.length > 1 && target ? recoveryNoticeCopy.cancelOn(target.chain) : recoveryNoticeCopy.notMe}
+      sub={can ? recoveryNoticeCopy.sub(first.executeAfter, named ? first.chain : undefined) : recoveryNoticeCopy.subOnly(first.chain, first.executeAfter)}
+      label={flow.kind === 'ready' ? recoveryNoticeCopy.confirm : named && target ? recoveryNoticeCopy.cancelOn(target.chain) : recoveryNoticeCopy.notMe}
       busy={flow.kind === 'busy' ? flow.what : null}
       disabled={!credential}
       btnTestid={flow.kind === 'ready' ? 'recovery-cancel-approve' : 'recovery-cancel'}
       icon={<path d="M11 6v6l3.5 2M11 2.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17Z" />}
-      {...(target ? { onSign: () => (flow.kind === 'ready' ? approve(target, flow.prepared) : prepare(target)) } : {})}
+      {...(target ? { onSign: () => (flow.kind === 'ready' ? approve(target, flow.approve) : prepare(target)) } : {})}
     >
       {lines.length > 1 || flow.kind === 'error' || (can && !credential) ? (
         <span className="grid gap-1">
