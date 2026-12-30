@@ -30,7 +30,9 @@ Set in the operator env file, read at boot. Labels are host-free: the provider's
   chain's own environment: `bun apps/mamoru-operator/scripts/recovery-providers.ts --safe 0x<a deployed Safe> --chain 8453`.
   What a provider calls final is measured seven times against its head, both in one batch where it takes one, and the middle
   answer counts: on Monad finality is two blocks of 0.4 s, and a provider whose nodes are not at one block is off by one or two.
-  The blocks it called final are asked for again after the wait, of it and of the others, and must be the same ones.
+  The blocks it called final are asked for again after the wait, of it and of the others, and must be the same ones. Each also
+  has to have the state of the final block, by its hash: how a recovery ended, a cancel included, is read there by two of them,
+  and one that keeps the state of its last blocks alone confirms nothing: the recovery then stays open and the account locked.
   The limit of it: dRPC is counted as one operator, and it is a router. It passes a request on to nodes of several companies and
   does not say which, so one of its answers can come from the company behind the upstream, or behind the other one that confirms.
   Two answers that agree are then one company twice. A provider that runs its own nodes would close that.

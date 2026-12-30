@@ -74,3 +74,10 @@ test('another request takes its place while the cancel is sent: a new alarm, and
   await lists(page, [])
   await expect(band(page)).toHaveCount(0)
 })
+
+test('otto/mamoru#615: the cancel is of the module its request waits on, not of the one Mamoru sets people up on', async ({ page }) => {
+  await home(page, { ...request(12), module: '0x9bacd92f4687db306d7ded5d4513a51ea05df25b' })
+  await approve(page)
+  await answer(page)
+  await expect(band(page)).toContainText('Cancelled on Base.')
+})

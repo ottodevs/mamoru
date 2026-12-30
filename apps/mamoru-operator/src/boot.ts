@@ -839,7 +839,7 @@ export async function bootOperator(o: BootOptions) {
   // `o.rpcUrl` is the proxy.
   const confirm = recoveryWitnesses({ upstream: o.rpcUrl, trusted: trustedUrls, operators: process.env.MAMORU_RPC_OPERATORS, setting: process.env.MAMORU_RECOVERY_WITNESSES, forked })
   // And who is asked what waits at a nonce of the relayer: every provider a send may have gone to, the public ones too.
-  const relayerPeers = noncePeers([o.rpcUrl, ...trustedUrls, ...fallbacksFromEnv(process.env, chain.chainId)])
+  const relayerPeers = noncePeers([o.rpcUrl, ...trustedUrls, ...fallbacksFromEnv(process.env, chain.chainId)], forked)
   const backfillHyper = forked ? null : hypersyncFromEnv(chain.chainId)
   const wideReader = (snapshotClient: { getBlock(args: { blockTag: 'finalized' }): Promise<{ number: bigint | null }> }): Pick<CoverSource, 'readWide' | 'finalized' | 'wideDead'> | undefined =>
     backfillHyper

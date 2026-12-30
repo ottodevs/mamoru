@@ -97,7 +97,7 @@ import { GuardianRelay, NOT_OFFERED, type GuardianAccount, type GuardianDone, ty
 import { teamSafeAt, teamSafeFor, type TeamSafe } from '@mamoru/account/team-safe'
 import type { TeamSafeReads } from './team-safe.ts'
 import { readGuardian, readRecoveryWait, RecoveryModuleCodeError, recoveryModulePin, RECOVERY_MODULE, waitText, type GuardianClient, type GuardianRead, type GuardianStatusJson, type RecoveryRequest, setUpWaitSeconds } from '@mamoru/account/guardian'
-import { moduleProblem, stepWatch, watchedModule, watchMany, watchOne, type RecoveriesView, type SafeModules, type WatchEvent, type WatchRead } from './recovery-watch.ts'
+import { endedForGood, moduleProblem, RECOVERY_FINAL_ASK_MS, stepWatch, watchedModule, watchMany, watchOne, type RecoveriesView, type SafeModules, type WatchEvent, type WatchRead } from './recovery-watch.ts'
 import { prepareRemoteGuardian, remoteGuardianAtProvision, remoteGuardianHeld, RemoteGuardianError, submitRemoteGuardian, type RemoteGuardianPorts, type RemoteGuardianView } from './remote-guardian.ts'
 import { GuardianRecoveryRelay, RECOVERY_FINAL_LATE_MS, RECOVERY_NOT_BOUND_EVERY_MS, RECOVERIES_AT_ONCE, RECOVERY_NONCE_LOST_MS, RECOVERY_PASS_LATE_EVERY_MS, RECOVERY_PASS_LATE_MS, RECOVERY_UNSETTLED_MS, type Finalize, type RecoveryPrepareBody, type RecoveryRecord, type RecoveryRequested, type RecoveryRetry, type RecoveryStep, type RecoveryToSign, type SeenAt, type TxStatus } from './guardian-recovery.ts'
 import { endedStands, recoveryStands, type EndedRecovery, type RecoveryStands } from './recovery-progress.ts'
@@ -2863,12 +2863,15 @@ export class Operator {
   private recordGuardian(acc: AccountState, status: Extract<GuardianStatusJson, { state: 'deployed' }>): boolean {
     const at = status.moduleEnabled ? status.guardians : []
     const created = acc.ctx.guardian
-    // A home holds its creation file from its first block. Once it is gone, a key there again is one that was found.
-    const left = !!created && !acc.ctx.remote && !acc.creationFileLeft && !at.some((g) => isAddressEqual(g as Address, created as Address))
+    // A home holds its creation file from its first block. Once it is gone, a key there again is one that was found. Taking it off is
+    // an owner's transaction, and every module has to have said what it holds.
+    const said = status.modulesNotRead === undefined && BigInt(status.nonce) > 0n
+    const left = !!created && said && !acc.ctx.remote && !acc.creationFileLeft && !at.some((g) => isAddressEqual(g as Address, created as Address))
     if (left) acc.creationFileLeft = true
     const on = created ? at.filter((g) => this.isTeam(g)) : at
     const rec = acc.guardian
-    const there = !!rec && on.some((g) => isAddressEqual(g as Address, rec.address as Address))
+    // One that signed at Mamoru is recorded on any account, also on one created with another file.
+    const there = !!rec && (rec.proof ? at : on).some((g) => isAddressEqual(g as Address, rec.address as Address))
     // The Safe is not past the recorded setup: it can still land, or this read is from before it did. Nothing else that is there takes its place.
     const setup = rec?.pending ?? rec?.proof
     if (rec && !there && setup && BigInt(status.nonce) <= BigInt(setup.nonce)) return left
@@ -3794,6 +3797,15 @@ export class Operator {
       logErr('[recovery-watch] batch:', e)
       return new Map<Address, WatchRead>()
     })
+    // One question for the final block a pass, and only when a request ended a short while ago.
+    let final: Promise<GuardianClient> | undefined
+    const atFinal = () => (final ??= (async (): Promise<GuardianClient> => {
+      const { number: blockNumber } = await this.client.getBlock({ blockTag: 'finalized' })
+      return {
+        readContract: (a) => this.client.readContract({ ...a, blockNumber } as Parameters<PublicClient['readContract']>[0]),
+        getCode: (a) => this.client.getCode({ ...a, blockNumber }),
+      }
+    })())
     for (const acc of Object.values(this.store.state.accounts)) {
       if (acc.ctx.chainId !== this.cfg.chainId) continue
       const safe = getAddress(acc.ctx.address) as Address
@@ -3835,6 +3847,14 @@ export class Operator {
           changed ||= step.changed
           events.push(...step.events)
         }
+        for (const e of next) {
+          if (e.status === 'pending' || e.final || now() - Date.parse(e.endedAt!) > RECOVERY_FINAL_ASK_MS) continue
+          const how = endedForGood(e, await atFinal().then((c) => readGuardian(c, safe, this.cfg.registry, watchedModule(e))).catch((): GuardianRead => ({ kind: 'none' })))
+          if (!how) continue
+          if (how !== e.status) events.push({ kind: how, entry: { ...e, status: how } })
+          Object.assign(e, { status: how, final: true })
+          changed = true
+        }
         if (!changed) continue
         if (next.length) acc.recoveryWatch = next
         else delete acc.recoveryWatch
@@ -3843,7 +3863,7 @@ export class Operator {
           const e = ev.entry
           const when = (s: string) => new Date(Number(s) * 1000).toISOString()
           const on = `on ${tag} chain ${e.chainId} module ${watchedModule(e)}`
-          if (ev.kind === 'started') logErr('[alert]', `recovery request ${on}${e.ours ? ' (relayed by Mamoru)' : ' (NOT relayed by Mamoru)'}: new owners ${e.newOwners.join(',')} after ${when(e.executeAfter)}; the live passkey can cancel until then`)
+          if (ev.kind === 'started' || ev.kind === 'waits again') logErr('[alert]', `recovery request ${ev.kind === 'started' ? '' : 'waits again (its end did not stay) '}${on}${e.ours ? ' (relayed by Mamoru)' : ' (NOT relayed by Mamoru)'}: new owners ${e.newOwners.join(',')} after ${when(e.executeAfter)}; the live passkey can cancel until then`)
           else logErr('[alert]', `recovery request ${on} (due ${when(e.executeAfter)}) ${ev.kind}`)
         }
         this.store.save()

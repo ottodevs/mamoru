@@ -183,7 +183,7 @@ export function SignersList({ accountKey, address, status, act, onChanged, guard
       if (!live()) return { kind: 'confirm', typed: '' }
       const ready =
         s.kind === 'recovery-file'
-          ? await m.prepareFileRemoval(api, accountKey, address, s.address as Address, status.state === 'deployed' ? (status.guardians as Address[]) : [])
+          ? await m.prepareFileRemoval(api, accountKey, address, s.address as Address, status.state === 'deployed' ? (status.guardians as Address[]) : [], status.state === 'deployed' ? status.module : null)
           : await m.prepareOwnerRemoval(api, accountKey, address, s.address as Address)
       return { kind: 'ready', ready }
     })

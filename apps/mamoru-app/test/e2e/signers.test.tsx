@@ -105,10 +105,10 @@ describe('#594: the browser checks a prepared removal again', () => {
   test('the recovery file: exactly the revoke of this guardian', () => {
     const tx = revokeGuardianTx(SENTINEL, FILE, 0n, 7n, RECOVERY_MODULE)
     const p: GuardianToSign = { prepareId: 'g', action: 'remove', safe: SAFE, chainId: 8453, safeTxHash: safeTxHashOf(SAFE, 8453, tx), tx: { to: tx.to, value: '0', data: tx.data, operation: 0, nonce: '7' }, guardian: FILE, expiresAt: 'x' }
-    expect(() => checkGuardianRemovePrepared(p, SAFE, FILE, [FILE])).not.toThrow()
-    expect(() => checkGuardianRemovePrepared({ ...p, guardian: WALLET }, SAFE, FILE, [FILE])).toThrow(NOT_CONFIRMED)
-    expect(() => checkGuardianRemovePrepared({ ...p, action: 'cancel' }, SAFE, FILE, [FILE])).toThrow(NOT_CONFIRMED)
-    expect(() => checkGuardianRemovePrepared(p, SAFE, FILE, [WALLET, FILE])).toThrow(NOT_CONFIRMED)
+    expect(() => checkGuardianRemovePrepared(p, SAFE, FILE, [FILE], RECOVERY_MODULE)).not.toThrow()
+    expect(() => checkGuardianRemovePrepared({ ...p, guardian: WALLET }, SAFE, FILE, [FILE], RECOVERY_MODULE)).toThrow(NOT_CONFIRMED)
+    expect(() => checkGuardianRemovePrepared({ ...p, action: 'cancel' }, SAFE, FILE, [FILE], RECOVERY_MODULE)).toThrow(NOT_CONFIRMED)
+    expect(() => checkGuardianRemovePrepared(p, SAFE, FILE, [WALLET, FILE], RECOVERY_MODULE)).toThrow(NOT_CONFIRMED)
   })
 
   test('the recovery file: on the module the owner was shown, and on no other one of the network (#615)', async () => {
@@ -117,12 +117,15 @@ describe('#594: the browser checks a prepared removal again', () => {
       const tx = revokeGuardianTx(SENTINEL, FILE, 0n, 7n, module)
       return { prepareId: 'g', action: 'remove', safe: SAFE, chainId: 8453, safeTxHash: safeTxHashOf(SAFE, 8453, tx), tx: { to: tx.to, value: '0', data: tx.data, operation: 0, nonce: '7' }, guardian: FILE, module, expiresAt: '2099-01-01T00:00:00Z' }
     }
-    const ask = (built: typeof RECOVERY_MODULE, shown?: string) => prepareFileRemoval({ guardianRemovePrepare: async () => on(built) }, 'k', SAFE, FILE, [FILE], shown)
+    const ask = (built: typeof RECOVERY_MODULE, shown: string | null | undefined) => prepareFileRemoval({ guardianRemovePrepare: async () => on(built) }, 'k', SAFE, FILE, [FILE], shown)
     expect(await ask(LONG, LONG.toLowerCase())).toMatchObject({ kind: 'recovery-file', module: LONG.toLowerCase() })
     await expect(ask(RECOVERY_MODULE, LONG.toLowerCase())).rejects.toThrow(NOT_CONFIRMED)
     await expect(ask(LONG, RECOVERY_MODULE)).rejects.toThrow(NOT_CONFIRMED)
-    // A page that was told no module, from an operator that says none.
-    expect(await ask(RECOVERY_MODULE)).not.toHaveProperty('module')
+    // A page that was told no module, by an operator from before: the 7-day one, the only one that operator knew.
+    for (const none of [undefined, null]) {
+      expect(await ask(RECOVERY_MODULE, none)).toMatchObject({ module: RECOVERY_MODULE })
+      await expect(ask(LONG, none)).rejects.toThrow(NOT_CONFIRMED)
+    }
     // Checked again at the last tap.
     const ready = { ...(await ask(LONG, LONG)), prepared: on(RECOVERY_MODULE) } as ReadyRemoval
     const never = async () => {

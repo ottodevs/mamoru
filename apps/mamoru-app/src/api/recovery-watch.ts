@@ -10,9 +10,10 @@
 // has no edit here, gets one plain message per state).
 //
 // The operator's answer is signed but its body is still untrusted input: every field is read one at a time and checked;
-// an entry that does not parse is dropped. A row's status only moves forward (pending -> cancelled | finalized), whatever
-// a later answer says. Prod and beta share D1 and both run the cron: every send is claimed first with a conditional
-// UPDATE (only the run that wins posts) and handed back when no channel took it, so the next tick retries. Never throws.
+// an entry that does not parse is dropped. An end (cancelled | finalized) that a final block showed is for good; before that, a
+// later read of the chain that shows the request waiting opens its row again, with its notice and its card. Prod and beta share
+// D1 and both run the cron: every send is claimed first with a conditional UPDATE (only the run that wins posts) and handed back
+// when no channel took it, so the next tick retries. The cards of the requests are of production alone (RECOVERY_ALERTS). Never throws.
 import { metricsSignature } from '@mamoru/operator-auth'
 import { SUPPORTED_CHAINS, type RecoveryRequestView } from '@mamoru/domain'
 import { RECOVERY_MODULE } from '@mamoru/account/guardian'
@@ -46,6 +47,8 @@ export type ReportedRecovery = {
   status: RecoveryStatus
   firstSeenAt: string
   endedAt: string | null
+  /** A final block showed the end. An operator from before never says it. */
+  final: boolean
   ours: boolean
   /** The operator's last successful read of the Safe (null before one this boot). */
   checkedAt: string | null
@@ -77,7 +80,7 @@ function reported(x: unknown, chainId: number): ReportedRecovery | null {
   if (typeof o.ours !== 'boolean') return null
   const checkedAt = o.checkedAt === undefined || o.checkedAt === null ? null : isoOrUndefined(o.checkedAt)
   if (checkedAt === undefined) return null
-  return { accountKey: o.accountKey, chainId, safe: o.safe.toLowerCase(), module: module.toLowerCase(), newOwners: (o.newOwners as string[]).map((a) => a.toLowerCase()), executeAfter, startedAt, status: o.status, firstSeenAt: o.firstSeenAt, endedAt, ours: o.ours, checkedAt }
+  return { accountKey: o.accountKey, chainId, safe: o.safe.toLowerCase(), module: module.toLowerCase(), newOwners: (o.newOwners as string[]).map((a) => a.toLowerCase()), executeAfter, startedAt, status: o.status, firstSeenAt: o.firstSeenAt, final: o.status !== 'pending' && o.final === true, endedAt, ours: o.ours, checkedAt }
 }
 
 /** GET /recoveries's body, checked. `requests` keeps the entries that parse; `dropped` counts the others (a health fault). */
@@ -124,26 +127,32 @@ export async function fetchRecoveries(operatorUrl: string, secret: string, fetch
   }
 }
 
+/** What is reported takes the place of what is kept: the row waits, or its end is not for good and this one says how it ended, or was read waiting after it. */
+const NEWER = `(recovery_requests_by_module.status = 'pending' OR (recovery_requests_by_module.ended_final = 0 AND (excluded.status <> 'pending' OR excluded.checked_at > recovery_requests_by_module.ended_at)))`
+
 /**
  * Upserts what one operator reported. A row's account never changes once written, and its start only while it is pending (the
- * operator dates it once it knows the module's wait); its status moves only from pending to an end, and `ours` only from 0 to 1.
+ * operator dates it once it knows the module's wait); `ours` moves only from 0 to 1. Its end stays once a final block showed it;
+ * until then what a later read of the chain shows takes its place, and one that waits again is shown again to its owner.
  */
 export async function storeRecoveries(db: Db, list: readonly ReportedRecovery[], now: Date): Promise<void> {
   const at = now.toISOString()
   for (const r of list) {
     await db
       .prepare(
-        `INSERT INTO recovery_requests_by_module (chain_id, safe, module, execute_after, account_key, started_at, new_owners, ours, status, first_seen_at, ended_at, updated_at, checked_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO recovery_requests_by_module (chain_id, safe, module, execute_after, account_key, started_at, new_owners, ours, status, first_seen_at, ended_at, ended_final, updated_at, checked_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(chain_id, safe, module, execute_after) DO UPDATE SET
            started_at = CASE WHEN recovery_requests_by_module.status = 'pending' THEN excluded.started_at ELSE recovery_requests_by_module.started_at END,
-           status = CASE WHEN recovery_requests_by_module.status = 'pending' THEN excluded.status ELSE recovery_requests_by_module.status END,
-           ended_at = CASE WHEN recovery_requests_by_module.status = 'pending' THEN excluded.ended_at ELSE recovery_requests_by_module.ended_at END,
+           status = CASE WHEN ${NEWER} THEN excluded.status ELSE recovery_requests_by_module.status END,
+           ended_at = CASE WHEN ${NEWER} THEN excluded.ended_at ELSE recovery_requests_by_module.ended_at END,
+           ended_final = MAX(recovery_requests_by_module.ended_final, excluded.ended_final),
+           cancel_claimed_at = CASE WHEN recovery_requests_by_module.status <> 'pending' AND excluded.status = 'pending' AND ${NEWER} THEN NULL ELSE recovery_requests_by_module.cancel_claimed_at END,
            ours = MAX(recovery_requests_by_module.ours, excluded.ours),
            checked_at = CASE WHEN excluded.status = 'pending' AND (recovery_requests_by_module.checked_at IS NULL OR excluded.checked_at > recovery_requests_by_module.checked_at) THEN excluded.checked_at ELSE recovery_requests_by_module.checked_at END,
            updated_at = excluded.updated_at`,
       )
-      .bind(r.chainId, r.safe, r.module, r.executeAfter, r.accountKey, r.startedAt, JSON.stringify(r.newOwners), r.ours ? 1 : 0, r.status, r.firstSeenAt, r.endedAt, at, r.status === 'pending' ? r.checkedAt : null)
+      .bind(r.chainId, r.safe, r.module, r.executeAfter, r.accountKey, r.startedAt, JSON.stringify(r.newOwners), r.ours ? 1 : 0, r.status, r.firstSeenAt, r.endedAt, r.final ? 1 : 0, at, r.status === 'pending' ? r.checkedAt : null)
       .run()
   }
 }
@@ -246,8 +255,17 @@ export async function alertOne(db: Db, row: RecoveryRow, notify: Notify, now: Da
   return sent.delivered
 }
 
-/** Every row whose card does not show its status yet, oldest first, a few per run. */
+/**
+ * Every row whose card does not show its status yet, oldest first, a few per run. A Worker from before files the requests in
+ * recovery_requests and sends its cards from there: what it sent for a request is that request's card, never sent again.
+ */
 export async function alertPending(db: Db, notify: Notify, now: Date): Promise<void> {
+  await db
+    .prepare(
+      `UPDATE recovery_requests_by_module SET (alert_state, alert_post_id) = (SELECT o.alert_state, o.alert_post_id FROM recovery_requests o WHERE o.chain_id = recovery_requests_by_module.chain_id AND o.safe = recovery_requests_by_module.safe AND o.execute_after = recovery_requests_by_module.execute_after)
+       WHERE alert_state IS NULL AND alert_inflight IS NULL AND EXISTS (SELECT 1 FROM recovery_requests o WHERE o.chain_id = recovery_requests_by_module.chain_id AND o.safe = recovery_requests_by_module.safe AND o.execute_after = recovery_requests_by_module.execute_after AND o.alert_state IS NOT NULL)`,
+    )
+    .run()
   const { results } = await db
     .prepare(
       `SELECT chain_id, safe, module, execute_after, account_key, started_at, new_owners, ours, status, alert_state, alert_post_id, alert_inflight
@@ -346,6 +364,8 @@ export async function runRecoveryWatch(env: Env, fetcher: OperatorFetch, now: Da
       console.error('recovery-watch: health failed', chainId, e instanceof Error ? e.message : String(e))
     }
   }
+  // One Worker tells: while the two run different versions, each would send a card of its own.
+  if (env.RECOVERY_ALERTS === 'off') return
   try {
     await alertPending(env.DB, notify, now)
   } catch (e) {

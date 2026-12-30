@@ -1429,6 +1429,44 @@ describe('the account record with the team on it, operator (#615)', () => {
     expect(remote.acc.creationFileLeft).toBeUndefined()
   })
 
+  test('otto/mamoru#613: the file of its creation left only by a read of every module, on a Safe that sent something', async () => {
+    const d = operator({ on: [] }, { guardian: FILE })
+    d.w.chain.nonce = 0n
+    const read = async () => (await d.op.guardianStatus(ctx), d.acc.creationFileLeft)
+    expect(await read()).toBeUndefined()
+    d.w.chain.nonce = 1n
+    const s = await d.w.guardian.status(account)
+    if (s.state !== 'deployed') throw new Error(s.state)
+    expect([d.op['recordGuardian'](d.acc, { ...s, modulesNotRead: [LONG] }), d.acc.creationFileLeft]).toEqual([false, undefined])
+    expect(await read()).toBe(true)
+  })
+
+  test('otto/mamoru#613: an account created with one file that took it off and set up another here: that one is known, and stays so', async () => {
+    const d = operator({ on: [] }, { guardian: stranger })
+    const now = async () => {
+      const s = await d.op.guardianStatus(ctx)
+      return s.state === 'deployed' ? [s.guardians, s.foundGuardians] : s.state
+    }
+    expect([await now(), d.acc.creationFileLeft]).toEqual([[[], []], true])
+    // As it is on record between the send and the block that has it.
+    d.acc.guardian = { address: FILE, at: 'then', pending: { nonce: d.w.chain.nonce.toString() }, proof: { kind: 'file', nonce: d.w.chain.nonce.toString() } } as never
+    const proof = d.acc.guardian!.proof
+    expect([await now(), d.acc.guardian?.proof]).toEqual([[[], []], proof])
+    d.w.chain.nonce += 1n
+    Object.assign(d.w.chain.held.get(RECOVERY_MODULE)!, { guardians: [FILE], threshold: 1n })
+    d.w.chain.modules.unshift(RECOVERY_MODULE)
+    for (let i = 0; i < 2; i++) expect([await now(), d.acc.guardian]).toEqual([[lower([FILE]), []], { address: FILE, at: expect.any(String), proof }])
+    // Beside a key nobody knows, it is still the one that is known.
+    Object.assign(d.w.chain.held.get(RECOVERY_MODULE)!, { guardians: [contract, FILE] })
+    expect([await now(), d.acc.guardian?.address]).toEqual([[lower([contract, FILE]), lower([contract])], FILE])
+    // Taken off too, and there again by another way: one that was found.
+    d.w.chain.nonce += 1n
+    Object.assign(d.w.chain.held.get(RECOVERY_MODULE)!, { guardians: [], threshold: 0n })
+    await now()
+    Object.assign(d.w.chain.held.get(RECOVERY_MODULE)!, { guardians: [FILE], threshold: 1n })
+    expect(await now()).toEqual([lower([FILE]), lower([FILE])])
+  })
+
   test('a setup stopped by the disk leaves the record as it was, in memory too', async () => {
     for (const was of [undefined, { ...proved, address: TEAM, proof: undefined }]) {
       const d = operator(was ? has(TEAM) : { on: [] })
