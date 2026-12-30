@@ -4,6 +4,7 @@ import type { AccountSafeJson } from '@mamoru/account/guardian/every-safe'
 import { operatorSignature } from './server.ts'
 import type { ReleaseView } from './release.ts'
 import type { PeerAnnounceAnswer } from './readiness.ts'
+import type { GuardianPhase } from './guardian.ts'
 import type { SafeForRecovery } from './guardian-recovery.ts'
 import type { AttemptWord, StageBody } from './recovery-attempt.ts'
 import type { RecoveryStands } from './recovery-progress.ts'
@@ -141,11 +142,12 @@ export class RemotePeer {
   }
 
   /**
-   * otto/mamoru#613 (spec 018 RC-11, RC-14): the guardians of the account's Safe there, set up or taken off. Its operator is told what
-   * the home holds and reads it itself. It makes no Safe. A home with a guardian is not refused it: this is how that
+   * otto/mamoru#613 (spec 018 RC-11, RC-14): the guardians of the account's Safe there, set up or taken off, and a recovery of it cancelled or
+   * closed (RC-26, RC-28). Its operator is told what the home holds and reads it itself. It makes no Safe. A home with a guardian is not
+   * refused it: this is how that
    * Safe gets the same one. Throws with the peer's code and words on anything but 200.
    */
-  async guardian(remote: AccountContext, phase: 'prepare' | 'submit' | 'remove/prepare' | 'remove', payload: unknown): Promise<unknown> {
+  async guardian(remote: AccountContext, phase: GuardianPhase, payload: unknown): Promise<unknown> {
     const { status, body } = await this.post(remote, phase === 'submit' ? 'guardian' : `guardian/${phase}`, payload)
     if (status === 200) return body
     const b = body as { code?: unknown; error?: unknown } | null

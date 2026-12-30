@@ -1,11 +1,12 @@
 // The world of the tests of a recovery on every Safe of an account (otto/mamoru#613): the two operators that keep it, which speak over
 // their real routes, over three networks that each keep their own Safe, module and blocks. The fork test gives them real ones.
 import { spyOn } from 'bun:test'
-import { encodeAbiParameters, encodeEventTopics, getAddress, isAddressEqual, keccak256, pad, toHex, TransactionNotFoundError, TransactionReceiptNotFoundError, type Hex, type PublicClient } from 'viem'
+import { decodeFunctionData, encodeAbiParameters, encodeEventTopics, encodeFunctionResult, getAddress, isAddressEqual, keccak256, pad, parseAbi, stringToHex, toHex, TransactionNotFoundError, TransactionReceiptNotFoundError, type Hex, type PublicClient } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { AccountContext, Address, RemoteSpec } from '@mamoru/domain'
-import { address, baseRegistry, monadRegistry } from '@mamoru/registry'
+import { address, baseRegistry, monadRegistry, safeAbi } from '@mamoru/registry'
 import { liveWmonUsdcMonadV6, POLICIES } from '@mamoru/policy'
+import { safeTxHashOf } from '@mamoru/account/backup-owner'
 import { recoveryTypedData, RECOVERY_MODULE, socialRecoveryModuleAbi } from '@mamoru/account/guardian'
 import { recoveryPasskeyOwner } from '@mamoru/account/guardian/recovery'
 import { everyRecoveryMessage, type RecoveryTargets } from '@mamoru/account/guardian/recovery-every'
@@ -39,6 +40,12 @@ export const monadCtx: AccountContext = { ...ctx, accountKey: 'k@143', chainId: 
 export const WEEK = 7 * 86_400
 export const LONG = getAddress('0x9BacD92F4687Db306D7ded5d4513a51EA05df25b') as Address
 
+const EXECUTION_SUCCESS = keccak256(stringToHex('ExecutionSuccess(bytes32,uint256)'))
+const aggregateAbi = parseAbi(['struct Call3 { address target; bool allowFailure; bytes callData; }', 'struct Result { bool success; bytes returnData; }', 'function aggregate3(Call3[] calls) payable returns (Result[] returnData)'])
+/** What the relayer sends, call by call. */
+export const callsOf = (tx: { to: Address; data: Hex }): { target: Address; allowFailure: boolean; callData: Hex }[] =>
+  isAddressEqual(tx.to, address('Multicall3', baseRegistry)) ? [...decodeFunctionData({ abi: aggregateAbi, data: tx.data }).args[0]] : [{ target: tx.to, allowFailure: false, callData: tx.data }]
+
 /** What the module says of a finalize. */
 const finalizedLog = (safe: Address, owner: Address, nonce: bigint) => ({
   address: RECOVERY_MODULE,
@@ -51,10 +58,10 @@ export type Net = ReturnType<typeof network>
 export function network(chainId: 8453 | 1 | 143, safe: Address) {
   const n = {
     chainId, safe, now: BigInt(Math.floor(Date.now() / 1000)), head: 1_000n, final: 990n, /** When the final block is from. */ finalAt: BigInt(Math.floor(Date.now() / 1000)), down: false, code: true, factory: true, money: 0n, noBalance: false, modules: [RECOVERY_MODULE] as Address[],
-    owners: [SIGNER] as Address[], guardians: [FILE] as Address[], threshold: 1n, nonce: 0n, request: null as { newOwners: Address[]; executeAfter: bigint } | null,
+    owners: [SIGNER] as Address[], guardians: [FILE] as Address[], threshold: 1n, nonce: 0n, /** Of the Safe itself; `nonce` is the module's. */ safeNonce: 0n, request: null as { newOwners: Address[]; executeAfter: bigint } | null, /** The nonce the file signed its request with. */ signedFor: 0n,
     /** What becomes of a transaction: mined; nowhere, its answer lost; mined, its answer lost; refused before it leaves; still in the pool; mined after something else took its nonce. */
     sends: 'mined' as 'mined' | 'lost' | 'late' | 'refused' | 'pool' | 'reverted', simulates: true,
-    sent: [] as Hex[], pool: new Set<Hex>(),
+    sent: [] as Hex[], /** What each of them was. */ txs: [] as { to: Address; data: Hex }[], pool: new Set<Hex>(),
   }
   const receipts = new Map<Hex, object>()
   const events: { address: Address; eventName: string; args: object; blockNumber: bigint; blockHash: Hex; transactionHash: Hex }[] = []
@@ -82,25 +89,42 @@ export function network(chainId: 8453 | 1 | 143, safe: Address) {
     getTransactionReceipt: async ({ hash }: { hash: Hex }) => receipts.get(hash) ?? Promise.reject(new TransactionReceiptNotFoundError({ hash })),
     getTransaction: async ({ hash }: { hash: Hex }) => (n.pool.has(hash) ? { hash } : Promise.reject(new TransactionNotFoundError({ hash }))),
     getLogs: async ({ fromBlock, toBlock }: { fromBlock: bigint; toBlock: bigint }) => (up(), events.filter((e) => e.blockNumber >= fromBlock && e.blockNumber <= toBlock)),
-    call: async () => (n.simulates ? { data: '0x' } : Promise.reject(new Error('execution reverted'))),
-    readContract: async ({ functionName, args, blockHash }: { functionName: string; args?: readonly unknown[]; blockHash?: Hex }) => {
+    call: async (tx: { to: Address; data: Hex }) => {
+      up()
+      const calls = callsOf(tx)
+      if (!n.simulates || (ofOwner(calls) && !runs(calls))) throw new Error('execution reverted')
+      if (!ofOwner(calls)) return { data: '0x' }
+      const ran = encodeFunctionResult({ abi: safeAbi, functionName: 'execTransaction', result: true })
+      return { data: calls.length === 1 ? ran : encodeFunctionResult({ abi: aggregateAbi, functionName: 'aggregate3', result: calls.map((_, i) => ({ success: true, returnData: i === calls.length - 1 ? ran : ('0x' as const) })) }) }
+    },
+    readContract: async ({ address: of, functionName, args, blockHash }: { address: Address; functionName: string; args?: readonly unknown[]; blockHash?: Hex }) => {
       up()
       const h = { ...heldAt(blockHash), ...sees() }
       switch (functionName) {
         case 'getOwners': return h.owners
         case 'getThreshold': return 1n
-        case 'nonce': return h.nonce
+        case 'nonce': return isAddressEqual(of, safe) ? n.safeNonce : h.nonce
         case 'getModulesPaginated': return [h.modules, '0x0000000000000000000000000000000000000001']
         case 'getStorageAt': return pad('0x00', { size: 32 })
         case 'isModuleEnabled': return h.modules.includes(args![0] as Address)
         case 'getGuardians': return h.guardians
         case 'threshold': return h.threshold
         case 'balanceOf': return 0n
-        case 'getRecoveryRequest': return h.request ? { guardiansApprovalCount: 1n, newThreshold: 1n, ...h.request } : { guardiansApprovalCount: 0n, newThreshold: 0n, executeAfter: 0n, newOwners: [] }
+        case 'getRecoveryRequest': return h.request && isAddressEqual(of, RECOVERY_MODULE) ? { guardiansApprovalCount: 1n, newThreshold: 1n, ...h.request } : { guardiansApprovalCount: 0n, newThreshold: 0n, executeAfter: 0n, newOwners: [] }
         default: throw new Error(functionName)
       }
     },
   }) as unknown as PublicClient
+  /** A transaction of the Safe, signed by an owner: the only ones here are a cancel, with the file's request before it or not. */
+  const ofOwner = (calls: ReturnType<typeof callsOf>) => isAddressEqual(calls.at(-1)!.target, safe)
+  const asked = (calls: ReturnType<typeof callsOf>) => calls.some((c) => isAddressEqual(c.target, RECOVERY_MODULE))
+  /** The module takes the request once, by its nonce, and cancels only what waits. */
+  const runs = (calls: ReturnType<typeof callsOf>) => {
+    const request = calls.find((c) => isAddressEqual(c.target, RECOVERY_MODULE))
+    if (!request) return !!n.request
+    const { functionName, args } = decodeFunctionData({ abi: socialRecoveryModuleAbi, data: request.callData })
+    return functionName === 'multiConfirmRecovery' && isAddressEqual(args[0], safe) && !n.request && n.guardians.some((g) => isAddressEqual(g, args[3][0]!.signer)) && n.signedFor === n.nonce
+  }
   /** One block more, with what it changes. */
   const mine = (change: Partial<Held>) => {
     n.head += 1n
@@ -109,18 +133,32 @@ export function network(chainId: 8453 | 1 | 143, safe: Address) {
     Object.assign(n, change)
   }
   /** An owner cancels the request that waits; the module says so. */
-  const cancel = () => {
-    mine({ request: null })
-    const nonce = n.nonce - 1n
-    events.push({ address: RECOVERY_MODULE, eventName: 'RecoveryCanceled', args: { wallet: safe, nonce }, blockNumber: n.head, blockHash: hashOf(n.head), transactionHash: toHex((0xcan << 64n) + n.head, { size: 32 }) })
+  const cancel = (tx: Hex = toHex((0xcan << 64n) + n.head, { size: 32 }), nonce = n.nonce) => {
+    mine({ request: null, nonce })
+    events.push({ address: RECOVERY_MODULE, eventName: 'RecoveryCanceled', args: { wallet: safe, nonce: nonce - 1n }, blockNumber: n.head, blockHash: hashOf(n.head), transactionHash: tx })
   }
   const send = async (tx: { to: Address; data: Hex }, onSigned?: (hash: Hex, nonce: number) => void, _only?: { nonce: number }) => {
     if (n.sends === 'refused') throw new Error('no gas for it')
     const hash = toHex((BigInt(chainId) << 128n) + BigInt(n.sent.length), { size: 32 })
     onSigned?.(hash, n.sent.length)
     n.sent.push(tx.data)
+    n.txs.push(tx)
     if (n.sends === 'pool') n.pool.add(hash)
     if (n.sends === 'lost' || n.sends === 'pool') throw new Error('the answer was lost')
+    const calls = callsOf(tx)
+    if (ofOwner(calls)) {
+      const ok = n.sends !== 'reverted' && runs(calls)
+      const [to, , data] = decodeFunctionData({ abi: safeAbi, data: calls.at(-1)!.callData }).args as unknown as readonly [Address, bigint, Hex]
+      const logs = ok ? [{ address: safe, topics: [EXECUTION_SUCCESS, safeTxHashOf(safe, chainId, { to, value: 0n, data, operation: 0, nonce: n.safeNonce })], data: '0x' }] : []
+      if (ok) {
+        n.safeNonce += 1n
+        cancel(hash, asked(calls) ? n.nonce + 1n : n.nonce)
+      } else mine({})
+      const receipt = { status: ok ? 'success' : 'reverted', transactionHash: hash, blockNumber: n.head, blockHash: hashOf(n.head), logs }
+      receipts.set(hash, receipt)
+      if (n.sends === 'late') throw new Error('the answer was lost')
+      return { hash, receipt }
+    }
     // One that waits with its time over is finalized by it; anything else it sends is a request.
     const done = n.request && n.request.executeAfter <= n.now && n.sends !== 'reverted' ? n.request : null
     mine(done ? { owners: done.newOwners, request: null } : { nonce: n.nonce + 1n, ...(n.sends === 'reverted' ? {} : { request: { newOwners: [K3], executeAfter: n.now + BigInt(WEEK) } }) })

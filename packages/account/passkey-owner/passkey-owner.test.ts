@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { concat, decodeFunctionData, encodeFunctionResult, getAddress, hexToBytes, numberToHex, pad, size, toHex, type Hex } from 'viem'
+import { concat, decodeFunctionData, encodeFunctionResult, getAddress, hexToBytes, numberToHex, pad, parseAbi, size, toHex, type Hex } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { Address } from '@mamoru/domain'
 import { address, baseRegistry, ethereumRegistry, monadRegistry, safeAbi } from '@mamoru/registry'
@@ -10,6 +10,7 @@ import { webAuthnSigner } from '../safe/index.ts'
 import { backupOwnerChallenge, planBackupOwner, planRemoveOwner, verifyBackupProof, type BackupProof, type SafeRead } from '../backup-owner/index.ts'
 import {
   afterCreateSigner,
+  inOneCall,
   approvalSignature,
   approves,
   approvingSigner,
@@ -277,6 +278,18 @@ describe('the approving signer (otto/mamoru#613, spec 018)', () => {
     for (const result of [[{ success: true, returnData: '0x' }, { success: false, returnData: '0x' }], [{ success: false, returnData: '0x' }, { success: true, returnData: '0xbb' }], [{ success: true, returnData: '0xbb' }]] as const) {
       expect(() => w.result(encodeFunctionResult({ abi, functionName: 'aggregate3', result }))).toThrow(/failed/)
     }
+  })
+
+  test('spec 018 RC-28: several calls in one, in order and with none that may fail; what each returned, or nothing when one did not succeed', () => {
+    const calls = [{ to: SAFE, data: '0x1234' as Hex }, { to: SIGNER, data: '0x' as Hex }, { to: SAFE, data: '0x56' as Hex }]
+    const w = inOneCall(calls, ethereumRegistry)
+    const abi = parseAbi(['struct Call3 { address target; bool allowFailure; bytes callData; }', 'struct Result { bool success; bytes returnData; }', 'function aggregate3(Call3[] calls) payable returns (Result[] returnData)'])
+    expect(w.to).toBe(address('Multicall3', ethereumRegistry))
+    expect(decodeFunctionData({ abi, data: w.data }).args[0]).toEqual(calls.map((c) => ({ target: c.to, allowFailure: false, callData: c.data })))
+    const answer = (...of: [boolean, Hex][]) => encodeFunctionResult({ abi, functionName: 'aggregate3', result: of.map(([success, returnData]) => ({ success, returnData })) })
+    expect(w.results(answer([true, '0xaa'], [true, '0x'], [true, '0xbb']))).toEqual(['0xaa', '0x', '0xbb'])
+    for (const bad of [answer([true, '0xaa'], [false, '0x'], [true, '0xbb']), answer([true, '0xaa'], [true, '0xbb']), answer([true, '0x'], [true, '0x'], [true, '0x'], [true, '0xbb'])]) expect(() => w.results(bad)).toThrow(/failed/)
+    for (const none of [undefined, '0x' as Hex]) expect(() => w.results(none)).toThrow()
   })
 
   test('RC-06: a Safe the creation passkey is no longer an owner of still plans its owner changes, for the passkey that is', () => {

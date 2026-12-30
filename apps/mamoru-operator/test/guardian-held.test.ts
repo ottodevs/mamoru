@@ -49,7 +49,7 @@ type Op = {
   created?: number
 }
 /** `last`: the owner's own cancel, once a run: how many were sent, how many of the others could be, and how many had their place taken. */
-const counted = { runs: 0, last: { sent: 0, stopped: 0, displaced: 0 }, full: 0, late: 0, sent: { setup: 0, cancel: 0, remove: 0 }, refused: {} as Record<string, number> }
+const counted = { runs: 0, last: { sent: 0, stopped: 0, displaced: 0 }, full: 0, late: 0, sent: { setup: 0, cancel: 0, remove: 0, close: 0 }, refused: {} as Record<string, number> }
 
 /** The same assertion each time: a run asks for the same few hashes, and signing is most of its time. */
 const signatures = new Map<string, OwnerSignature>()

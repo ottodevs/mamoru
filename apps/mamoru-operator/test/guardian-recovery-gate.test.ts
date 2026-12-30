@@ -3287,6 +3287,14 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
     // Its first transaction may still be mined: not before that is known.
     w.o.pendingTx = true
     expect(await retry()).toBeNull()
+    // Nor while an owner's close of it may be (RC-28), with no transaction of its own.
+    const { txHash } = w.acc.guardianRecovery!
+    delete w.acc.guardianRecovery!.txHash
+    expect(await retry()).not.toBeNull()
+    w.acc.guardianRecovery!.closes = [`0x${'cc'.repeat(32)}`]
+    expect(await retry()).toBeNull()
+    delete w.acc.guardianRecovery!.closes
+    w.acc.guardianRecovery!.txHash = txHash!
     w.o.pendingTx = false
     expect(await retry()).toEqual({ recoveryNonce: '0', guardian: file.address, owner: K3, module: RECOVERY_MODULE })
     // And if it lands again by itself, it waits again.

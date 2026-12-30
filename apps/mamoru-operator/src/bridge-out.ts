@@ -233,6 +233,9 @@ export const MAX_GAS_PRICE_WEI = 3_000_000_000n
 export const RELAYER_DEMAND_MS = 24 * 3_600_000
 /** Most the relayer spends on Ethereum per UTC day across all accounts: 0.005 ETH (~150 moves at today's prices). */
 export const DAILY_BUDGET_WEI = 5_000_000_000_000_000n
+/** How long what stops a recovery waits for another send on Ethereum to end, and how often it looks. The Worker waits 90 s for the whole answer. */
+export const STOP_TURN_MS = 45_000
+const STOP_POLL_MS = 250
 /** Moves one account may start per UTC day. */
 export const MOVES_PER_ACCOUNT_DAY = 3
 /** Gas the deploy and the owner transaction used on the fork, with margin: the gas limits sent, and the spend bound. */
@@ -862,12 +865,16 @@ export class BridgeOut {
     return (await res.json()) as AcrossQuote
   }
 
-  /** Refuses a send whose most expensive outcome would cross today's budget, the gas ceiling or the relayer's balance. */
-  private async affordable(gas: bigint): Promise<bigint> {
+  /**
+   * Refuses a send whose most expensive outcome would cross today's budget, the gas ceiling or the relayer's balance. One that stops a
+   * recovery (spec 018 RC-26) is charged to the day as any other, and is not held by what the others took of it nor by that ceiling: it may
+   * cost a day's budget by itself. Each needs a request that waits there and an approval of an owner.
+   */
+  private async affordable(gas: bigint, stops = false): Promise<bigint> {
     const price = await this.l1.getGasPrice()
-    if (price > MAX_GAS_PRICE_WEI) throw new HttpError(503, 'BRIDGE_GAS_HIGH', 'Ethereum gas is too high right now, try later')
     const bound = gas * price * 2n
-    if (this.committed() + bound > DAILY_BUDGET_WEI) throw new HttpError(503, 'BRIDGE_BUDGET', 'moves from Ethereum are paused for today, try tomorrow')
+    if (stops ? bound > DAILY_BUDGET_WEI : price > MAX_GAS_PRICE_WEI) throw new HttpError(503, 'BRIDGE_GAS_HIGH', 'Ethereum gas is too high right now, try later')
+    if (!stops && this.committed() + bound > DAILY_BUDGET_WEI) throw new HttpError(503, 'BRIDGE_BUDGET', 'moves from Ethereum are paused for today, try tomorrow')
     if ((await this.l1.getBalance({ address: this.relayer.address })) < bound) this.relayerEmpty()
     return bound
   }
@@ -877,8 +884,8 @@ export class BridgeOut {
    * the receipt keeps it charged; a receipt then replaces it with what the transaction really cost. One that failed before it was
    * signed cost nothing and can cost nothing any more, so its bound is given back: every move from Ethereum shares the day.
    */
-  private async charged(accountKey: string | null, tx: { to: Address; data: Hex; gas: bigint }, onSent?: (hash: Hex) => void, onSigned?: (hash: Hex, nonce: number) => void, only?: { nonce: number; beside: readonly Hex[]; lost?: true }): Promise<{ hash: Hex; receipt: TransactionReceipt }> {
-    const bound = await this.affordable(tx.gas)
+  private async charged(accountKey: string | null, tx: { to: Address; data: Hex; gas: bigint }, onSent?: (hash: Hex) => void, onSigned?: (hash: Hex, nonce: number) => void, only?: { nonce: number; beside: readonly Hex[]; lost?: true }, stops = false): Promise<{ hash: Hex; receipt: TransactionReceipt }> {
+    const bound = await this.affordable(tx.gas, stops)
     const day = this.day()
     this.spend(bound)
     let signed = false
@@ -1210,6 +1217,12 @@ export class BridgeOut {
     return this.lock.run(fn).finally(() => {
       this.inFlight = false
     })
+  }
+
+  /** spec 018 RC-26: what stops a recovery waits for the one that is being sent. Its owner approved it already, and would have to again. */
+  private async inTurn<T>(fn: () => Promise<T>): Promise<T> {
+    for (let left = STOP_TURN_MS; (this.inFlight || this.bundling.size > 0) && left > 0; left -= STOP_POLL_MS) await this.sleep(STOP_POLL_MS)
+    return this.exclusive(fn)
   }
 
   /** #180: hands the signed userOp to the bundler, then follows it by its hash. Nothing is spent by Mamoru. */
@@ -1817,7 +1830,7 @@ export class BridgeOut {
    * that Safe may be signed or on its way (a sibling setup or its prepare, a conversion, a move on the relayer path): its
    * Safe nonce is the one such an add would sign.
    */
-  backupPort(): { client: PublicClient; relayer: () => Address; witnesses: () => RecoveryWitnesses; send: (tx: { to: Address; data: Hex }, onSigned: (hash: Hex, nonce: number) => void, most?: bigint, turn?: () => Promise<void>, only?: { nonce: number; beside: readonly Hex[] }) => Promise<{ hash: Hex; receipt: TransactionReceipt }>; busy: (accountKey: string) => Promise<boolean>; forget: (accountKey: string) => void; unsettled: (accountKey: string, safe: Address, final: { hash: Hex; timestamp: bigint }) => Promise<string | null>; sentFor: (accountKey: string) => boolean; spendLost: (accountKey: string) => Promise<void> } {
+  backupPort(): { client: PublicClient; relayer: () => Address; witnesses: () => RecoveryWitnesses; send: (tx: { to: Address; data: Hex }, onSigned: (hash: Hex, nonce: number) => void, most?: bigint, turn?: () => Promise<void>, only?: { nonce: number; beside: readonly Hex[] }, stops?: boolean) => Promise<{ hash: Hex; receipt: TransactionReceipt }>; busy: (accountKey: string) => Promise<boolean>; forget: (accountKey: string) => void; unsettled: (accountKey: string, safe: Address, final: { hash: Hex; timestamp: bigint }) => Promise<string | null>; sentFor: (accountKey: string) => boolean; spendLost: (accountKey: string) => Promise<void> } {
     return {
       client: this.l1,
       witnesses: () => this.recoveryWitnesses,
@@ -1826,7 +1839,7 @@ export class BridgeOut {
       spendLost: (accountKey) => this.spendLost(accountKey),
       sentFor: (accountKey) => [this.journal.siblings, this.journal.routes, this.journal.converts, this.journal.onEthereum].some((of) => !!of?.[accountKey]),
       relayer: () => this.relayer.address,
-      send: (tx, onSigned, most, turn, only) => this.exclusive(() => this.sendSafeChange(tx, onSigned, most, turn, only)),
+      send: (tx, onSigned, most, turn, only, stops) => (stops ? this.inTurn(() => this.sendSafeChange(tx, onSigned, most, turn, only, stops)) : this.exclusive(() => this.sendSafeChange(tx, onSigned, most, turn, only))),
       busy: async (accountKey) => {
         const c = this.journal.siblings?.[accountKey]
         if (c && (c.state === 'sending' || c.state === 'unconfirmed')) return true
@@ -1875,14 +1888,14 @@ export class BridgeOut {
     })
   }
 
-  /** otto/mamoru#508: one change of the owners or, up to `most` gas, of the guardians, or a step of a recovery, on Ethereum from the relayer, charged to the day; `turn` is asked once nothing else is being sent, `onSigned` runs before the broadcast. `only`: Relayer.send. */
-  private async sendSafeChange(tx: { to: Address; data: Hex }, onSigned: (hash: Hex, nonce: number) => void, most = OWNER_ADD_GAS, turn?: () => Promise<void>, only?: { nonce: number; beside: readonly Hex[] }): Promise<{ hash: Hex; receipt: TransactionReceipt }> {
+  /** otto/mamoru#508: one change of the owners or, up to `most` gas, of the guardians, or a step of a recovery, on Ethereum from the relayer, charged to the day; `turn` is asked once nothing else is being sent, `onSigned` runs before the broadcast. `only`: Relayer.send. `stops`: affordable. */
+  private async sendSafeChange(tx: { to: Address; data: Hex }, onSigned: (hash: Hex, nonce: number) => void, most = OWNER_ADD_GAS, turn?: () => Promise<void>, only?: { nonce: number; beside: readonly Hex[] }, stops = false): Promise<{ hash: Hex; receipt: TransactionReceipt }> {
     this.wantRelayer()
     await turn?.()
     const est = await this.l1.estimateGas({ account: this.relayer.address, to: tx.to, data: tx.data })
     const gas = (est * 13n) / 10n
     if (gas > most) throw new Error(`${most === OWNER_ADD_GAS ? 'owner add' : 'the change'} would take ${est} gas`)
-    return this.charged(null, { ...tx, gas }, undefined, onSigned, only)
+    return this.charged(null, { ...tx, gas }, undefined, onSigned, only, stops)
   }
 
   /** otto/mamoru#507: the account has a sibling row on Ethereum in any state (set up, on its way, failed after a deploy), or a sibling approval waiting to be signed. */

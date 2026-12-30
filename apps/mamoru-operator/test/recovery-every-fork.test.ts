@@ -1,4 +1,4 @@
-// otto/mamoru#613 (spec 018 RC-20 to RC-27, RC-30, RC-31): one recovery on the three networks, on forks of Base, Ethereum and Monad with the contracts
+// otto/mamoru#613 (spec 018 RC-20 to RC-31): one recovery on the three networks, on forks of Base, Ethereum and Monad with the contracts
 // live there. The account is the one of `recovery-operators.ts`, its Safes made as onboarding makes them and given the file by the
 // passkey's approval; the two operators are the real ones and speak over their routes. Monad has no passkey factory yet, so the
 // repo's plan for it is replayed first.
@@ -8,8 +8,9 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
 import { hashTypedData, isAddressEqual, keccak256, type Hex } from 'viem'
 import type { Address } from '@mamoru/domain'
+import { addOwnerTx } from '@mamoru/account/backup-owner'
 import { cancelRecoveryTx, guardianSetupTx, revokeGuardianTx } from '@mamoru/account/guardian'
-import { passkeyOwner } from '@mamoru/account/passkey-owner'
+import { createSignerCall, passkeyOwner } from '@mamoru/account/passkey-owner'
 import { accountSetup } from '@mamoru/account/recovery'
 import { remoteInput, remoteSafe } from '@mamoru/account/remote'
 import { encodeWebAuthnSignature, safeContractSignature } from '@mamoru/account/live'
@@ -17,10 +18,11 @@ import { createProxyCall, execTransactionData, safeTxTypedData, webAuthnSigner, 
 import { RECOVERY_GAS } from '../src/guardian-recovery.ts'
 import type { OperatorConfig } from '../src/operator.ts'
 import { NOT_THERE_AGAIN_MS } from '../src/recovery-attempt.ts'
+import { sign } from './owner-world.ts'
 import { address, monadRegistry } from '@mamoru/registry'
 import { factorySpec, planFactory } from '../../../packages/scenarios/monad/webauthn-factory.ts'
 import { FORK_BASE, FORK_ETHEREUM, FORK_MONAD, startFork, type Fork } from './recovery-fork-world.ts'
-import { after, asks, ctx, FILE, fresh, HOME, K3, monadCtx, operators, ownClock, pass, passkey, quiet, quietly, realClock, REMOTE, SPEC, stopServers, type Operators } from './recovery-operators.ts'
+import { after, asks, ctx, FILE, fresh, HOME, K3, monadCtx, operators, ownClock, pass, passkey, quiet, quietly, realClock, REMOTE, second, SPEC, stopServers, words, type Operators } from './recovery-operators.ts'
 
 const RUN = process.env.MAMORU_GUARDIAN_RECOVERY_FORK === '1'
 const LONG = 600_000
@@ -242,4 +244,51 @@ describe.skipIf(!RUN)('a recovery on Base, Ethereum and Monad, on forks of the t
     },
     LONG,
   )
+
+  test(
+    'RC-26: a second signer cancels it on Ethereum through Mamoru, and it is over for all of them',
+    async () => {
+      const w = ops()
+      const by = { ...ctx, approver: words(second) }
+      const signer = passkeyOwner(second.x, second.y)
+      expect((await nets.eth.send(createSignerCall(signer.webauthn, nets.eth.registry))).receipt.status).toBe('success')
+      await approved(nets.eth, addOwnerTx(HOME, signer.address, 1n))
+      await start(w, await asks(await list(w)))
+      for (let i = 0; i < 2; i++) await pass(w)
+      gas = []
+      const p = await w.baseOp.op.prepareCancelRecovery(by, { chainId: 1 })
+      const done = await quietly(() => w.baseOp.op.submitCancelRecovery(by, { chainId: 1, ...sign(p as never, second) }))
+      used('a cancel')
+      expect([done.action, done.chainId, (await nets.eth.read(HOME)).request]).toEqual(['cancel', 1, null])
+      await settles(w, () => told(w)[0] === 'ended')
+      expect(told(w)).toEqual(['ended', ['waiting', 'cancelled', 'waiting']])
+    },
+    LONG,
+  )
+
+  for (const net of ['eth', 'monad'] as const)
+    test(
+      `RCS-54: a request that never landed on ${net} is closed by the owner, and what the file signed is good for nothing there`,
+      async () => {
+        const sends: Sends = { eth: true, monad: true, [net]: 'lost' }
+        const [w, f, i] = [ops(sends), nets[net], net === 'eth' ? 1 : 2]
+        const body = await asks(await list(w))
+        await start(w, body)
+        for (let j = 0; j < 2; j++) await pass(w)
+        await approved(nets.base, cancelRecoveryTx(1n, (await nets.base.read(HOME)).module))
+        await settles(w, () => told(w)[1][i] === 'open')
+        expect([told(w)[1][i], (await f.read(safeOn(f))).recoveryNonce]).toEqual(['open', 0n])
+        sends[net] = true
+        gas = []
+        const on = { chainId: f.chainId, safe: safeOn(f) }
+        const p = await w.baseOp.op.prepareCloseRecovery(ctx, on)
+        const done = await quietly(() => w.baseOp.op.submitCloseRecovery(ctx, { ...on, ...sign(p as never) }))
+        used('a close')
+        const { request, recoveryNonce, owners: held } = await f.read(safeOn(f))
+        expect([done.action, request, recoveryNonce, held]).toEqual(['close', null, 1n, [address('SafeWebAuthnSharedSigner', f.registry)]])
+        await settles(w, () => told(w)[1][i] === 'cancelled')
+        expect(told(w)[1][i]).toBe('cancelled')
+      },
+      LONG,
+    )
 })
