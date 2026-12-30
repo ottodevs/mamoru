@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { conservadorLiveV8, conservadorLiveV9, DEFAULT_ENGINE_SETTINGS, type EngineSettings, grantKey, type PolicyVersion, type Stop, v7EnginePolicy, withEngineSettings, withStrategy } from '@mamoru/policy'
 import { address, baseRegistry, entry } from '@mamoru/registry'
 import { sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
-import { bucketObs, canonicalJson, decide, positionValue, stopActs, stopHeldAt, stopHighAt, stopLimitAt, type StopRead, type StopState, stopStep, stopValueOf, stopWorth, weightTargets, type Observation, type PoolObs, type PositionObs, type Proposal, type VaultObs } from './index.ts'
+import { bucketObs, canonicalJson, decide, positionValue, stopActs, stopHeldAt, stopHighAt, stopLimitAt, type StopRead, type StopState, stopStep, stopValueOf, stopPricesOf, stopWorthAt, weightTargets, type Observation, type PoolObs, type PositionObs, type Proposal, type VaultObs } from './index.ts'
 import { stopSaleOf } from './rebalance/stop-sale.ts'
 import { amountsForLiquidity, inSavings } from './value.ts'
 
@@ -166,7 +166,7 @@ describe('the limit and the share in force (SP-05)', () => {
     expect(decide(r.o, ON).proposal).toBeNull()
   })
 
-  const read = (value: bigint, volatile: bigint, over: Partial<StopRead> = {}): StopRead => ({ value: value * USDC, volatile: volatile * USDC, pools: {}, now: 5, flows: [], ...over })
+  const read = (value: bigint, volatile: bigint, over: Partial<StopRead> = {}): StopRead => ({ value: value * USDC, volatile: volatile * USDC, ups: {}, now: 5, flows: [], ...over })
   const share = (s: StopState) => s.share
 
   test('the share does not flip at an edge: down only once the limit is a twentieth under it, up only once it is that much over the next step', () => {
@@ -220,9 +220,8 @@ describe('the limit and the share in force (SP-05)', () => {
     expect(valueOf(spiked)).toEqual(valueOf(o))
     const settled = settle(account(500n, 250n), high(1_000n))
     expect(review({ ...settled.o, pools: spiked.pools }, settled.state).state).toEqual(settled.state)
-    // A token that came in too, and only one of the policy's pools has a price here.
-    expect(stopWorth(spiked, ON, 'WETH', 10n ** 18n)).toBe(inSavings(WETH, 'WETH', 10n ** 18n, 'USDC'))
-    expect([stopWorth(o, ON, 'DAI', 1n), stopWorth({ ...o, pools: o.pools.map((p) => ({ ...p, twapTick: null })) }, ON, 'WETH', 1n)]).toEqual([null, null])
+    // And so is what an account is worth at the prices of another read (SP-06).
+    expect(stopWorthAt(spiked, stopPricesOf(spiked), ON)).toBe(valueOf(o).value)
     // While the block and the TWAP of a pool are apart nothing is sent there, as for every trade; the other pool is sold.
     const sold = { ...review(spiked, high(1_000n)).o, stop: { shareBps: 3000, selling: true as const } }
     expect(decide(sold, ON).proposal).toMatchObject({ kind: 'reduce', pool: BTC.name })
@@ -521,25 +520,30 @@ describe('where it stands is not known (SP-07): only the way out is proposed', (
     expect(decide({ ...o, intents: { paused: true, exitRequested: false } }, ON).reason).toBe('DECIDE_PAUSED')
   })
 
-  test('a vault or the TWAP of a pool with weight that was not read leaves no value; any other pool counts at its spot price without one', () => {
+  test('a vault or the TWAP of a pool with weight that was not read leaves no value; any other pool counts at its last TWAP, or not at all', () => {
     const o = account(500n, 250n)
     expect(stopValueOf({ ...o, vaults: o.vaults!.slice(1), vaultsUnread: ['vault:gtUSDCp'] }, ON)).toBeNull()
     const noTwap = (x: Observation, name: string): Observation => ({ ...x, pools: x.pools.map((p) => (p.name === name ? { ...p, twapTick: null } : p)) })
-    expect(stopValueOf(noTwap(o, WETH.name), ON)).toBeNull()
-    expect(stopValueOf(noTwap(o, POOLS[0]!.name), ON)!.value).toBe(valueOf(o).value)
-    // Anybody can send some of its token, or a position in it.
-    for (const usdt of [90_000n, 110_000n, 500n * USDC]) {
-      const sent = { ...o, balances: { ...o.balances, USDT: usdt } }
-      expect(stopValueOf(noTwap(sent, POOLS[0]!.name), ON)!.value).toBe(valueOf(sent).value)
+    const name = POOLS[0]!.name
+    for (const last of [undefined, stopPricesOf(o)]) expect(stopValueOf(noTwap(o, WETH.name), ON, last)).toBeNull()
+    expect(stopValueOf(noTwap(o, name), ON)!.value).toBe(valueOf(o).value)
+    // Anybody can send some of its token, or a position in it. Its spot price, which one block can move, is never asked.
+    const moved = (x: Observation) => ({ ...x, pools: x.pools.map((p) => (p.name === name ? { ...p, tick: p.tick + 9_000, sqrtPriceX96: sqrtRatioAtTick(p.tick + 9_000) } : p)) })
+    for (const sent of [{ ...o, balances: { ...o.balances, USDT: 500n * USDC } }, { ...o, positions: [...o.positions, position(POOLS[0]!, 9n, 100n * USDC)] }]) {
+      expect(valueOf(sent).value).toBeGreaterThan(valueOf(o).value + 99n * USDC)
+      for (const x of [noTwap(sent, name), moved(noTwap(sent, name))]) {
+        const bare = stopValueOf(x, ON)!
+        expect([bare.value, bare.volatile, bare.ups[name]]).toEqual([valueOf(o).value, valueOf(o).volatile, undefined])
+        expect(stopValueOf(x, ON, stopPricesOf(o))).toEqual(valueOf(sent))
+      }
     }
-    const given = { ...o, positions: [...o.positions, position(POOLS[0]!, 9n, 100n * USDC)] }
-    const bare = stopValueOf(noTwap(given, POOLS[0]!.name), ON)!
-    expect([bare.value, bare.volatile, bare.pools[POOLS[0]!.name]]).toEqual([valueOf(given).value, valueOf(o).volatile, undefined])
+    // A TWAP that was read is the one that counts, whatever the last was.
+    expect(stopPricesOf(o, { [name]: 700, 'pool:OTHER/USDC/500': 5 })).toEqual(stopPricesOf(o))
   })
 })
 
 describe('the high (SP-06)', () => {
-  const at = (now: number, value: bigint, flows: bigint[] = []): StopRead => ({ now, value: value * USDC, volatile: 0n, pools: {}, flows: flows.map((f) => f * USDC) })
+  const at = (now: number, value: bigint, flows: bigint[] = []): StopRead => ({ now, value: value * USDC, volatile: 0n, ups: {}, flows: flows.map((f) => f * USDC) })
   const step = (s: StopState | null, r: StopRead) => stopStep(s, r, ON, STOP)
 
   test('starts at the value, follows it up, stays when it falls', () => {
@@ -612,13 +616,13 @@ describe('the high (SP-06)', () => {
     let s: StopState = high(1_000n, 1000)
     let value = 880n * USDC
     const before = stopLimitAt(value, s.high, V8, STOP)
-    for (let i = 0; i < 10_000; i++) s = stopStep(s, { now: 1, value: (value += 10_000n), volatile: 0n, pools: {}, flows: [10_000n] }, ON, STOP)
+    for (let i = 0; i < 10_000; i++) s = stopStep(s, { now: 1, value: (value += 10_000n), volatile: 0n, ups: {}, flows: [10_000n] }, ON, STOP)
     expect(Math.abs(stopLimitAt(value, s.high, V8, STOP) - before)).toBeLessThanOrEqual(1)
   })
 })
 
 describe('the way back in (SP-08)', () => {
-  const read = (day: number, value: bigint, ups: [number, number] = [0, 0]): StopRead => ({ now: day * DAY, value: value * USDC, volatile: 0n, flows: [], pools: { [WETH.name]: { held: 0n, up: ups[0] }, [BTC.name]: { held: 0n, up: ups[1] } } })
+  const read = (day: number, value: bigint, ups: [number, number] = [0, 0]): StopRead => ({ now: day * DAY, value: value * USDC, volatile: 0n, flows: [], ups: { [WETH.name]: ups[0], [BTC.name]: ups[1] } })
 
   test('`hand`: never by itself; once for each time somebody asks', () => {
     const s = out(1_000n)
@@ -740,8 +744,8 @@ describe('the way back in (SP-08)', () => {
   })
 
   test('each pool is read as the price of its volatile token, whichever side it is on', () => {
-    const { pools } = stopValueOf(account(500n, 250n), V8)!
-    expect([pools[WETH.name]!.up, pools[BTC.name]!.up]).toEqual([WETH.twapTick!, -BTC.twapTick!])
+    const { ups } = stopValueOf(account(500n, 250n), V8)!
+    expect([ups[WETH.name], ups[BTC.name]]).toEqual([WETH.twapTick!, -BTC.twapTick!])
     expect(stopHeldAt(valueOf(account(500n, 250n)), V8)).toBe(10_000)
   })
 })

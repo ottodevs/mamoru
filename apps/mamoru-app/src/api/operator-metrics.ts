@@ -75,10 +75,10 @@ export type StopReportWire =
       shareBps: number | null
       since: string | null
       selling: boolean
-      /** The last read that added up; null also from an operator that does not say. */
+      /** The last read that counted; null also from an operator that does not say. */
       readAt: string | null
-      /** It neither sells nor lets anything be bought; `lost`: until somebody starts its high again; `sells`: it only lets nothing be bought. */
-      unread?: { why: string; since: string; lost?: true; sells?: true }
+      /** It neither sells nor lets anything be bought; `lost`: until somebody starts its high again. */
+      unread?: { why: string; since: string; lost?: true }
     }
 
 /** apps/mamoru-operator/src/operator.ts StrategyReport: what the owner chose, what the engine runs, and if it got there. */
@@ -359,7 +359,7 @@ function stopReport(v: unknown): StopReportWire | null {
     since: asIso(o.since),
     selling: asBool(o.selling),
     readAt: asIso(o.readAt),
-    ...(since && typeof unread.why === 'string' ? { unread: { why: unread.why, since, ...(unread.lost === true ? { lost: true as const } : {}), ...(unread.sells === true ? { sells: true as const } : {}) } } : {}),
+    ...(since && typeof unread.why === 'string' ? { unread: { why: unread.why, since, ...(unread.lost === true ? { lost: true as const } : {}) } } : {}),
   }
 }
 

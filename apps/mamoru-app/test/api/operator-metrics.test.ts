@@ -326,7 +326,6 @@ describe('toStoredMetrics: authorizations (otto/mamoru#26)', () => {
     expect(of(early)).toEqual(early as never)
     const unread = { why: 'its book is gone', since: '2026-12-29T03:00:00.000Z', lost: true }
     expect(of({ ...stop, unread })).toEqual({ ...stop, unread } as never)
-    expect(of({ ...stop, unread: { why: 'x', since: unread.since, sells: true } })).toMatchObject({ unread: { why: 'x', since: unread.since, sells: true } } as never)
     expect(of({ ...stop, unread: { ...unread, lost: 'yes' } })).toEqual({ ...stop, unread: { why: unread.why, since: unread.since } } as never)
     expect(of({ ...stop, unread: { why: 7, since: stop.since } })).toEqual(stop as never)
     for (const off of ['not-set', 'not-named', 'refused', 'vault', 'strategy-unknown', 'strategy-unlisted', 'damaged', 'unknown']) expect(of({ off, floorBps: 8500 })).toEqual({ off } as never)

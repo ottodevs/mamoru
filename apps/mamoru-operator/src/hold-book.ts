@@ -58,7 +58,7 @@ const isEngine = (o: StoredOp) => o.opId.startsWith('eng-')
 const isOwner = (o: StoredOp) => o.opId.startsWith('own-')
 const min = (a: bigint, b: bigint) => (a < b ? a : b)
 /** Landed and did its job: an op settled failed first and included later too, unless it reverted there. */
-export const done = (o: StoredOp): o is StoredOp & { block: number } => o.block !== undefined && (o.state === 'confirmed' || (o.lateIncluded === true && !o.lateReverted))
+const done = (o: StoredOp): o is StoredOp & { block: number } => o.block !== undefined && (o.state === 'confirmed' || (o.lateIncluded === true && !o.lateReverted))
 
 /** The Safe as the chain has it, for the owner ops whose outcome was never read. `signers`: the nonces changes of signers took. */
 export type SafeAt = { nonce: string; signers: readonly string[] }

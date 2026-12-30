@@ -22,47 +22,49 @@ const SOLD_BPS = 50
 export const isVolatile = (b: PolicyVersion['buckets'][number]) => b.id !== 'stables' && b.pools.length > 0 && !b.exitOptIn
 const volatileWeight = (policy: PolicyVersion): bigint => BigInt(policy.buckets.filter(isVolatile).reduce((s, b) => s + b.preference, 0))
 
-/** What an account holds in one pool, its idle token included (raw savings units, at the TWAP), and the TWAP as a tick that goes up with the price of the token. */
-export type PoolHeld = { held: bigint; up: number }
-/** SP-06: what the policy manages of the account, raw savings units; the part of it the stop cuts; and both by pool. */
-export type StopValue = { value: bigint; volatile: bigint; pools: Record<string, PoolHeld> }
+/** SP-06: what the policy manages of the account, raw savings units; the part of it the stop cuts; and the price of each pool as a tick that goes up with its token. */
+export type StopValue = { value: bigint; volatile: bigint; ups: Record<string, number> }
 
 /** The account with every pool at its TWAP: the price of one block neither makes a high nor sells. */
 export const atTwap = (obs: Observation): Observation => ({ ...obs, pools: obs.pools.map((p) => (p.twapTick === null ? p : { ...p, tick: p.twapTick, sqrtPriceX96: sqrtRatioAtTick(p.twapTick) })) })
 
+/** The TWAP of each pool of a read, by name; of one that has none now, the one of `last`. */
+export type StopPrices = Readonly<Record<string, number>>
+export const stopPricesOf = (obs: Pick<Observation, 'pools'>, last: StopPrices = {}): StopPrices =>
+  Object.fromEntries(obs.pools.flatMap((p) => { const tick = p.twapTick ?? last[p.name]; return tick === undefined ? [] : [[p.name, tick]] }))
+
+/** The account at `prices`. A pool without one is left out, with its token and its positions: a spot price is what one block says. */
+const pricedAt = (obs: Observation, prices: StopPrices): Observation => ({ ...obs, pools: obs.pools.flatMap((p) => { const tick = prices[p.name]; return tick === undefined ? [] : [{ ...p, tick, twapTick: tick, sqrtPriceX96: sqrtRatioAtTick(tick) }] }) })
+const poolsOf = (policy: PolicyVersion) => new Set<string>(policy.buckets.flatMap((b) => b.pools))
+
+/** What the policy manages of an account, whatever it holds, at `prices` (raw savings units). `obs`: without the savings layer (`bucketObs`). */
+export const stopWorthAt = (obs: Observation, prices: StopPrices, policy: PolicyVersion): bigint => bucketValues(pricedAt(obs, prices), policy, poolsOf(policy)).total
+
 /**
  * SP-06: the account as the stop reads it, or null when a part of it was not read. At the TWAP. `obs`: without the savings
- * layer (`bucketObs`). Only a pool with weight has to have one: anybody can send a token or a position of any other, so with no
- * TWAP that is counted at the spot price and never keeps the stop from seeing the rest.
+ * layer (`bucketObs`). Only a pool with weight has to have one now: anybody can send a token or a position of any other, so that
+ * is worth what its last TWAP says (`last`), or nothing without one, and never keeps the stop from seeing the rest.
  */
-export function stopValueOf(obs: Observation, policy: PolicyVersion): StopValue | null {
-  const names = new Set<string>(policy.buckets.flatMap((b) => b.pools))
+export function stopValueOf(obs: Observation, policy: PolicyVersion, last?: StopPrices): StopValue | null {
   const vaults = policy.buckets.flatMap((b) => b.vaults ?? [])
   if (vaults.some((v) => obs.vaultsUnread?.includes(v) || !obs.vaults?.some((x) => x.name === v))) return null
   const savings = policy.savingsAsset
   if (policy.buckets.some((b) => b.preference > 0 && b.pools.some((name) => (obs.pools.find((p) => p.name === name)?.twapTick ?? null) === null))) return null
-  const priced = atTwap(obs)
-  const { total, buckets } = bucketValues(priced, policy, names)
-  const pools: StopValue['pools'] = {}
+  const priced = pricedAt(obs, stopPricesOf(obs, last))
+  const { total, buckets } = bucketValues(priced, policy, poolsOf(policy))
+  const ups: StopValue['ups'] = {}
   let volatile = 0n
   const counted = new Set<string>()
   for (const b of policy.buckets) {
     const p = b.pools[0] ? priced.pools.find((x) => x.name === b.pools[0]) : undefined
-    if (!p || p.twapTick === null) continue
+    if (!p) continue
+    ups[p.name] = p.token0 === savings ? -p.tick : p.tick
     const token = volatileOf(p, savings)
     const idle = counted.has(token) ? 0n : inSavings(p, token, obs.balances[token] ?? 0n, savings)
     counted.add(token)
-    const held = (buckets.find((x) => x.bucket === b.id)?.value ?? 0n) + idle
-    pools[p.name] = { held, up: p.token0 === savings ? -p.twapTick : p.twapTick }
-    if (isVolatile(b)) volatile += held
+    if (isVolatile(b)) volatile += (buckets.find((x) => x.bucket === b.id)?.value ?? 0n) + idle
   }
-  return { value: total, volatile, pools }
-}
-
-/** What `amount` of a token of the policy's pools is worth in the account the stop reads (raw savings units), or null without a price. */
-export function stopWorth(obs: Observation, policy: PolicyVersion, token: string, amount: bigint): bigint | null {
-  const p = atTwap(obs).pools.find((x) => x.twapTick !== null && policy.buckets.some((b) => b.pools.includes(x.name as never)) && volatileOf(x, policy.savingsAsset) === token)
-  return p ? inSavings(p, token, amount, policy.savingsAsset) : null
+  return { value: total, volatile, ups }
 }
 
 /** What the stop lets the pools hold, bps of the volatile weight, rounded down once: multiplier x (value - floor), over 10000 where it cuts nothing. */
@@ -114,7 +116,7 @@ export type StopState = {
 export type StopRead = StopValue & { now: number; flows: readonly bigint[] }
 
 /** Whether nothing but dust was left at some point of `flows`: from there on it is another account. */
-export function stopEmptied(r: Pick<StopRead, 'value' | 'flows'>, policy: PolicyVersion): boolean {
+function stopEmptied(r: Pick<StopRead, 'value' | 'flows'>, policy: PolicyVersion): boolean {
   const dust = policy.minEntry ?? DEFAULT_MIN_ENTRY
   // Priced as now: what there was before each movement.
   let left = r.value - r.flows.reduce((s, f) => s + f, 0n)
@@ -122,7 +124,7 @@ export function stopEmptied(r: Pick<StopRead, 'value' | 'flows'>, policy: Policy
 }
 
 /** The TWAP of each pool the stop cuts. */
-const upsOf = (r: StopRead, policy: PolicyVersion): [string, number][] => policy.buckets.flatMap((b) => (isVolatile(b) && b.preference > 0 && r.pools[b.pools[0]!] ? [[b.pools[0]!, r.pools[b.pools[0]!]!.up] as [string, number]] : []))
+const upsOf = (r: StopRead, policy: PolicyVersion): [string, number][] => policy.buckets.flatMap((b) => (isVolatile(b) && b.preference > 0 && r.ups[b.pools[0]!] !== undefined ? [[b.pools[0]!, r.ups[b.pools[0]!]!] as [string, number]] : []))
 
 function averagesOf(before: StopState['averages'], now: number, ups: [string, number][]): NonNullable<StopState['averages']> {
   return Object.fromEntries(
