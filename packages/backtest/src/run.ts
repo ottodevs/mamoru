@@ -369,7 +369,7 @@ export function runBacktest(ds: Dataset, policy: PolicyVersion, config: SimConfi
       const read = stopValueOf(obs, policy)
       if (read) {
         const before: StopState | null = stopState
-        const after: StopState | null = config.stopRead ? config.stopRead(obs) : stopStep(before, { ...read, now: s.time, flows: stopFlows }, policy, policy.stop)
+        const after: StopState | null = config.stopRead ? config.stopRead(obs, ops) : stopStep(before, { ...read, now: s.time, flows: stopFlows }, policy, policy.stop)
         stopFlows = []
         if (after) {
           stopState = after

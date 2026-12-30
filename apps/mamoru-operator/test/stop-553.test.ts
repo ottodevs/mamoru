@@ -131,6 +131,11 @@ function world(stop: Stop | null | 'absent' = STOP) {
       acc().ops.push(row)
       return row
     },
+    /** An operation of the engine that landed `after` seconds after the last read that counted. */
+    engine: (after = 4, x: Partial<StoredOp> = {}) => {
+      const { last } = acc().stop!.book as StopBook
+      acc().ops.push({ opId: `eng-1-1-${++n}-swap`, kind: 'enter', state: 'confirmed', block: last.block + Math.round(((block - last.block) * after) / (time - last.time)), updatedAt: '', txHash: `0xc${n}`, ...x } as StoredOp)
+    },
     /** A harvest that put `usdc` in savings; `read`: its receipt was. */
     harvest: (usdc: number, read = true) => {
       const row = { opId: `eng-1-1-${++n}-harvest`, kind: 'harvest', step: 'harvest', state: 'confirmed', block, updatedAt: new Date().toISOString(), txHash: `0xe${n}`, savingsIn: true, ...(read ? { facts: { fees: [{ pool: WETH.name, fee0: '0', fee1: String(raw(usdc)) }] } } : {}) } as unknown as StoredOp
@@ -470,17 +475,61 @@ describe('many small movements are never a fall (SP-06)', () => {
     }
   })
 
-  test('what a swap of the engine costs, also next to a move of the price', async () => {
-    // 20 out of the pools and back in, for 0.1 each time: 10 in all, 1.1 % of the account.
+  test('what a swap of the engine costs, whatever the price does next to it', async () => {
+    // 25 of 300 out of the pools and back in, each at the price of the read before it, which then goes to `other` and back.
+    for (const other of [0.8, 0.808, 0.792]) {
+      const rooms: number[] = []
+      for (const cost of [0, 0.1]) {
+        let stable = 700
+        const { w } = await run((x, i) => {
+          x.engine()
+          stable += i % 2 ? 25 * 0.8 - cost : -25 * other - cost
+          return { stable, weth: 300 - (i % 2 ? 25 : 0), by: i % 2 ? other : 0.8 }
+        }, 60)
+        rooms.push(room(w))
+      }
+      // 6 USDC in all: 0.0064 of the high, were it a loss.
+      expect(Math.abs(rooms[1]! - rooms[0]!)).toBeLessThan(0.0001)
+    }
+    // 20 for 0.1 each time, 10 in all, 1.1 % of the account.
     const step = (i: number, by: number) => ({ stable: 700 + (i % 2 ? 20 : 0) - 0.1 * i, weth: 300 - (i % 2 ? 25 : 0), by })
     const flat = await run((_x, i) => step(i, 0.8))
     expect(flat.left).toBeCloseTo(930, 1)
     expect(room(flat.w)).toBeCloseTo(flat.before, 5)
-    // The price 1 % down and up with each. The cost can be inside of what the price did to the 20 that moved, 0.2, and is part of the
+    // With another wallet nobody told it, and the cost can be inside of what the price did to the 20 that moved, 0.2. It is part of the
     // loss then: half of them here. The limit SP-06 writes down.
     const moved = await run((_x, i) => step(i, i % 2 ? 0.792 : 0.8))
     expect(moved.left).toBeCloseTo(930, 1)
     expect(moved.before - room(moved.w)).toBeCloseTo(0.0048, 4)
+  })
+
+  test('a sale of the engine decided on the last read, and a fall after it: the fall is of what was left, and what the sale cost is not in it', async () => {
+    // With its receipt read, or still on its way for all this knows.
+    for (const [cost, how] of [[0, {}], [1, {}], [10, {}], [10, { state: 'submitted', block: undefined }]] as [number, Partial<StoredOp>][]) {
+      const w = world()
+      await w.review(LOOSE)
+      w.later()
+      w.engine(4, how)
+      // 150 of the 300 in the pools sold, and then a fifth of the other half.
+      await w.review({ stable: 850 - cost, weth: 150, by: 0.8 })
+      expect(1 - Number(w.book.last.value) / 1e6 / w.high).toBeCloseTo(0.03, 3)
+      expect(w.high).toBeCloseTo(1_000 * (1 - cost / 970), 0)
+    }
+  })
+
+  test('a way out that landed long after the last read that counted hides no fall', async () => {
+    for (const after of [301, 3_500]) {
+      const w = world()
+      await w.review(LOOSE)
+      for (let i = 0; i < 60; i++) {
+        w.later()
+        await w.review(LOOSE, { vaults: undefined })
+      }
+      w.engine(after)
+      // A fifth lost in that hour, and then all of it out.
+      expect(await w.review({ stable: 940, by: 0.8 })).toMatchObject({ stop: { shareBps: 3500 } })
+      expect([w.high, Number(w.book.last.value) / 1e6]).toEqual([expect.closeTo(1_000, 5), expect.closeTo(940, 5)])
+    }
   })
 
   test("the owner's withdrawal next to a sale and a fall, all between two reads: the fall is the one of the prices, whole", async () => {
@@ -492,6 +541,16 @@ describe('many small movements are never a fall (SP-06)', () => {
       if (how) w.withdraw(out, how)
       await w.review({ stable: 970 - out, by: 0.8 })
       expect(1 - Number(w.book.last.value) / 1e6 / w.high).toBeCloseTo(how ? 0.06 : 0.03, 4)
+    }
+    // The sale was the engine's own, on the last read: the prices did 3 %, and the rest is the withdrawal and what the sale cost.
+    for (const out of [0, 20, 200]) {
+      const w = world()
+      await w.review(LOOSE)
+      w.later()
+      w.engine()
+      if (out) w.withdraw(out)
+      await w.review({ stable: 850 - out - 1, weth: 150, by: 0.8 })
+      expect(1 - Number(w.book.last.value) / 1e6 / w.high).toBeCloseTo((0.2 * 150) / (1_000 - out), 3)
     }
     // With another wallet nobody told it: 20 more of the 30 there are between the two count as the price. The limit SP-06 writes down.
     const w = world()
@@ -607,16 +666,21 @@ describe('what is a price and what is not (SP-06)', () => {
   })
 
   // The limit SP-06 writes down: the floor goes down with it.
-  test('a vault that loses value is no price: at once or little by little the high and the floor go down with it, and nothing is sold for it', async () => {
+  test('a vault that loses value is no price: at once or little by little the high and the floor go down with it, and the share stays', async () => {
     const lose = async (reads: number) => {
       const w = world()
       await w.review(SETTLED)
+      const sold: number[] = []
       for (let i = 1; i <= reads; i++) {
         w.later()
         // 70 of the 700: 7 % of the account.
         const a = await w.review({ ...SETTLED, stable: 700 - (70 * i) / reads })
-        expect([a.share, a.d.proposal?.kind === 'reduce' && a.stop!.selling === true && reads === 1]).toEqual([6000, false])
+        expect(a.share).toBe(6000)
+        if (a.stop!.selling) sold.push(i)
       }
+      // What is left in the vault is less of the account: as after a withdrawal, the pools are sold down to the same share of it, from
+      // where they are 1/20 over it.
+      expect(sold[0] ?? null).toBe(reads === 1 ? null : 52)
       return w
     }
     for (const reads of [1, 70]) {
@@ -650,6 +714,15 @@ describe('what is a price and what is not (SP-06)', () => {
     expect(a.share).toBe(6000)
     // The high goes down with it: the floor is 0.85 of what was lost lower, and nothing else.
     expect(w.high).toBeCloseTo(700 + left, 1)
+    // Nobody touched it: out of its range by the price and back in, there is nothing to tell, and out of it at the read all it lost is a fall.
+    const y = world()
+    const still = range(300, 1)
+    await y.review({ stable: 700 }, still)
+    for (const by of [1, 0.9, 1, 0.9]) {
+      y.later()
+      await y.review({ stable: 700, by }, still)
+      expect([y.high, Number(y.book.last.value) / 1e6]).toEqual([expect.closeTo(1_000, 4), expect.closeTo(700 + (by === 1 ? 300 : Number(down) / 1e6), 4)])
+    }
     // Left and entered again with nothing lost, at another price: only the price counts.
     const x = world()
     await x.review({ stable: 700 }, range(300, 1))

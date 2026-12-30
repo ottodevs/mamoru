@@ -63,9 +63,9 @@ export type SimConfig = {
   withdrawals?: { at: number; shareBps: number }[]
   /**
    * otto/mamoru#649: who reads the automatic stop, in place of `stopStep` on the money this run knows it moved: the operator's own
-   * book, which is told nothing of it. Null: not read. Absent: the run and its hash are the ones of before.
+   * book, which is told of the engine's operations so far and of nothing else. Null: not read. Absent: the run and its hash are the ones of before.
    */
-  stopRead?: (obs: Observation) => StopState | null
+  stopRead?: (obs: Observation, ops: readonly OpEntry[]) => StopState | null
   /**
    * Lab (otto/mamoru#178): the harvest arm. `live` only measures what `decide` does; `savings` (A·k) and `compound` (B)
    * turn the engine's own harvest off and harvest by their rule (`harvest.ts`). Absent: nothing is measured and the

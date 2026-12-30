@@ -83,6 +83,18 @@ export function ownerMoved(ops: readonly StoredOp[], block: number, nowMs: numbe
   return unsettledOps(own, nowMs).length > 0 || movedSince(own, block)
 }
 
+/** The most a batch of the engine can land after the read it was decided on: its own deadline, the longer of the two it signs. */
+const ENGINE_LANDS_SECONDS = 300
+/**
+ * Whether the account's own operations since the last read that counted were decided on it, so they came before the prices moved. One
+ * that landed later was not: only a way out, while the stop is not read. One still on its way landed now at the latest.
+ */
+export function engineMoved(ops: readonly StoredOp[], last: { block: number; time: number }, obs: Observation): boolean {
+  const [block, now] = [Number(obs.block.number), Number(obs.block.timestamp)]
+  const landed = ops.flatMap((o) => (o.opId.startsWith('eng-') ? [o.block ?? (o.state === 'submitted' ? block : 0)] : [])).filter((b) => b > last.block && b <= block)
+  return landed.length > 0 && landed.every((b) => ((b - last.block) * (now - last.time)) / (block - last.block) <= ENGINE_LANDS_SECONDS)
+}
+
 /** A block this much older than the last one read is not a provider that lags: the book is from another chain state. */
 const BEHIND_SECONDS = 86_400
 /** SP-06: how much more than the prices explain is still a gain (fees, interest): 0.5 % of the account and the smallest entry. */
@@ -129,14 +141,16 @@ export const pricedSince = (last: StopBook['last'], obs: Observation, prices: St
  * None is ever a fall. Over both by the slack, money came in. What moved is measured from the lower of the two, so a fall next to it
  * is never made smaller.
  *
- * `known`: deposits seen, less what was put in savings. Taken off first, however small. `owner`: an operation of the owner may be
- * in between. Then all that is off the lower one is money, since with a sale next to it a withdrawal would fit between the two.
+ * `known`: deposits seen, less what was put in savings. Taken off first, however small. `engine`: the account's own operations moved
+ * it at once, so the second of the two is what the prices did, and what is missing from it is what they cost. `owner`: an operation of
+ * the owner may be in between. Then all that is off is money, since a withdrawal would fit between the two.
  */
-export function movesSince(last: StopBook['last'], obs: Observation, value: bigint, prices: StopPrices, known: bigint, owner: boolean, policy: PolicyVersion): bigint[] {
+export function movesSince(last: StopBook['last'], obs: Observation, value: bigint, prices: StopPrices, known: bigint, by: { owner: boolean; engine: boolean }, policy: PolicyVersion): bigint[] {
   const [still, atOnce] = pricedSince(last, obs, prices, policy)
   const [low, top] = still < atOnce ? [still, atOnce] : [atOnce, still]
   const own = value - known
-  const moved = owner || own < low || own > top + gainSlackOf(BigInt(last.value)) ? own - low : 0n
+  const least = by.engine ? atOnce : low
+  const moved = by.owner || own < least ? own - least : own > top + gainSlackOf(BigInt(last.value)) ? own - low : 0n
   return [known, moved].filter((x) => x !== 0n)
 }
 
@@ -237,7 +251,7 @@ export function nextStop(kept: StopAccount | undefined, r: StopNow, policy: Poli
 
   const { last, share, high: _h, from: _f, safe: _s, since, ...marks } = book!
   const known = depositsSince(r.obs, last.block, r.ops) - (r.saved - BigInt(last.saved))
-  const flows = movesSince(last, r.obs, value.value, prices, known, ownerMoved(r.ops, last.block, Date.parse(iso)), policy)
+  const flows = movesSince(last, r.obs, value.value, prices, known, { owner: ownerMoved(r.ops, last.block, Date.parse(iso)), engine: engineMoved(r.ops, last, r.obs) }, policy)
   const state = stopStep({ high: BigInt(book!.high), since, seen: BigInt(last.value), share: share.bps, ...marks }, { ...value, now, flows }, policy, stop)
   const moved = flows.reduce((s, f) => s + f, 0n) - known
   return {
