@@ -375,3 +375,41 @@ export function strategyOps(stage: 'running' | 'done' | 'left', now: number = Da
     out,
   ]
 }
+
+/**
+ * otto/mamoru#655 (30 Dec): the two accounts whose Portfolio status line read differently. Both are nearly all placed, a vault
+ * and a pool, with a little idle USDC under the savings minimum (1.00 USDC). `a`: 0.26 idle of 4.37 in all, no collected
+ * fees, so the operator sends only the minimum. `b`: 0.66 of collected fees of 14.66 in all, so it sends `savingsWait` too.
+ * The next check is 12:53 and 12:23 on the viewer's own clock. Synthetic values; dev (?dashboard=status-a|status-b) and tests.
+ */
+export function statusLineAccount(kind: 'a' | 'b', now: number = Date.now()): FundingView {
+  const day = new Date(now)
+  const clock = (h: number, m: number) => new Date(day.getFullYear(), day.getMonth(), day.getDate(), h, m).toISOString()
+  const a = kind === 'a'
+  const idle = a ? 260_000n : 660_000n
+  const vaultUsdc = a ? 2_000_000n : 7_000_000n
+  const poolUsdc = a ? 2_110_000n : 7_000_000n
+  const vault = {
+    tokenId: 'vault:gtUSDCp', pool: 'vault:gtUSDCp', liquidity: '1', inRange: true, amountUsdc: vaultUsdc.toString(), amountCbbtc: '0', valueUsdc: vaultUsdc.toString(),
+    amounts: [{ token: 'USDC', amount: vaultUsdc.toString(), decimals: 6, valueUsdc: vaultUsdc.toString() }],
+    vault: { name: 'vault:gtUSDCp', label: 'Morpho · Gauntlet USDC Prime', shares: '1', withdrawableUsdc: vaultUsdc.toString() },
+  } satisfies FundingView['positions'][number]
+  const half = (poolUsdc / 2n).toString()
+  const pool = {
+    tokenId: '5101', pool: 'pool:USDC/USDT/100', liquidity: '1', inRange: true, amountUsdc: half, amountCbbtc: '0', valueUsdc: poolUsdc.toString(),
+    range: { lower: -10, upper: 10, tick: 3 },
+    amounts: [
+      { token: 'USDC', amount: half, decimals: 6, valueUsdc: half },
+      { token: 'USDT', amount: half, decimals: 6, valueUsdc: half },
+    ],
+  } satisfies FundingView['positions'][number]
+  const total = idle + vaultUsdc + poolUsdc
+  const base: MoneyChain = { ...baseChain(now, idle), positions: [{ ...vault, chainId: 8453 }, { ...pool, chainId: 8453 }], totalUsdc: total.toString() }
+  return {
+    address: FIXTURE_ADDRESS, deployed: true, block: 36_000_000, eth: '0', cbbtc: '0', gasReserveWei: '300000000000000', active: true, capUsdc: '5000000000',
+    engine: { placing: false, nextReviewAt: clock(12, a ? 53 : 23), savingsFloorUsdc: '1000000', ...(a ? {} : { savingsWait: { pendingUsdc: idle.toString(), floorUsdc: '1000000' } }) },
+    approval: { validUntil: 2_000_000_000, renewDue: false, expired: false, policyId: 'conservador-live-v9' },
+    usdc: idle.toString(), idle: idleOf(idle), positions: [vault, pool],
+    money: { totalUsdc: total.toString(), complete: true, chains: [base], inFlight: [] },
+  }
+}

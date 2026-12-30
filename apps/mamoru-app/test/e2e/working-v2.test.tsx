@@ -73,7 +73,8 @@ describe('Working capital v2 (v23)', () => {
     const { f, w, s } = v23()
     const { html, text } = render(<Working f={w} s={s} pools={V23_POOLS} transfers={f.money!.inFlight} />)
     expect(html).toContain('data-testid="progress"')
-    expect(text).toMatch(/2\.40 USDC waiting to be placed\. Next try at /)
+    // otto/mamoru#655: one reason, the largest (the 30.00 on its way); the 2.40 idle stays under Positions.
+    expect(text).toMatch(/Your money is working\. 30\.00 USDC waits to move to your other network\. Next check at \d\d:\d\d\./)
     expect(html).toContain('class="progress-dot"')
     const note = html.slice(html.indexOf('data-testid="wc-note"'))
     expect(note).toContain('class="wc-note-k">Moving<')

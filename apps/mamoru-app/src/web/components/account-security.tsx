@@ -18,6 +18,7 @@ import type { CreatedPasskey, ReadyAdd, ReadyCancel, ReadyFollow } from '../lib/
 import type { GuardianToSign, ReadyGuardian, SetupChecked } from '../lib/guardian.ts'
 import type { SecondPasskey } from '../lib/second-passkey.ts'
 import { errorText } from '../lib/owner-flow.ts'
+import { dateAndClock } from '../lib/time.ts'
 import { shortAddress } from '../lib/passkey.ts'
 import { storedCredential } from '../lib/passkey-sign.ts'
 import { connectWithWalletConnect, useInjectedWallets, useWalletConnectId, walletChoices, type InjectedWallet } from '../lib/wallets.ts'
@@ -328,7 +329,7 @@ const walletError = (e: unknown) => {
 
 const whenOf = (unixSeconds: string) => {
   const ms = Number(unixSeconds) * 1000
-  return Number.isFinite(ms) ? new Date(ms).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : unixSeconds
+  return Number.isFinite(ms) ? dateAndClock(new Date(ms)) : unixSeconds
 }
 
 /** An operator refusal starts lowercase ("that address is not a Safe…"): shown as a sentence. */

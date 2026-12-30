@@ -103,20 +103,20 @@ describe('the status line', () => {
     const f = dashboardHeld(NOW)
     f.idle![0]!.valueUsdc = f.idle![0]!.amount = f.usdc = f.money!.chains[0]!.idle[0]!.valueUsdc = f.money!.chains[0]!.idle[0]!.amount = '400000'
     f.money!.totalUsdc = f.money!.chains[0]!.totalUsdc = '10000400000'
-    expect(engineStatus(f)).toMatchObject({ tier: 'working', line: expect.stringContaining('All your money is working.') })
+    expect(engineStatus(f)).toMatchObject({ tier: 'working', line: expect.stringContaining('Your money is working.') })
   })
   test('what is left to buy or to sell says so, with its reason, and is not called money that waits', () => {
     const base = { bucket: 'btc-usdc', pool: 'pool:USDC/cbBTC/500', amountUsdc: '900000000' }
-    expect(engineLine(withWait({ ...base, code: 'DECIDE_WAIT_DEPTH', hold: 'buy' }))).toStartWith("900.00 USDC of cbBTC left to buy: the pool can't take more right now.")
-    expect(engineLine(withWait({ ...base, code: 'DECIDE_WAIT_GAS', hold: 'sell', amountUsdc: '4000000' }, { ...dashboardHeld(NOW), usdc: '0', idle: dashboardHeld(NOW).idle!.slice(1) }))).toStartWith('4.00 USDC of cbBTC left to sell: waiting until the swap is worth its gas.')
+    expect(engineLine(withWait({ ...base, code: 'DECIDE_WAIT_DEPTH', hold: 'buy' }))).toStartWith("Your money is working. 900.00 USDC waits to buy cbBTC: the pool can't take more right now.")
+    expect(engineLine(withWait({ ...base, code: 'DECIDE_WAIT_GAS', hold: 'sell', amountUsdc: '4000000' }, { ...dashboardHeld(NOW), usdc: '0', idle: dashboardHeld(NOW).idle!.slice(1) }))).toStartWith('Your money is working. 4.00 USDC waits to sell cbBTC: waiting until the swap is worth its gas.')
     // A reason the owner has no use for is left out.
-    expect(engineLine(withWait({ ...base, code: 'DECIDE_HOLD_BOOK_WRONG', hold: 'buy' }))).toStartWith('900.00 USDC of cbBTC left to buy.')
+    expect(engineLine(withWait({ ...base, code: 'DECIDE_HOLD_BOOK_WRONG', hold: 'buy' }))).toStartWith('Your money is working. 900.00 USDC waits to buy cbBTC. Next check at ')
   })
   test('a sale that needs the owner is said before idle money that waits on its own', () => {
     const sale = { bucket: 'btc-usdc', pool: 'pool:USDC/cbBTC/500', amountUsdc: '900000000', hold: 'sell' as const }
     const f = { ...dashboardHeld(NOW), exposure: { ...dashboardHeld(NOW).exposure!, capUsdc: '15000000000', overUsdc: '12400000' } }
     expect(engineLine(withWait({ ...sale, code: 'DECIDE_WAIT_RENEWAL' }, f))).toStartWith('900.00 USDC of cbBTC left to sell: it needs your approval.')
-    expect(engineLine(withWait({ ...sale, code: 'DECIDE_WAIT_DEPTH' }, f))).not.toContain('left to sell')
+    expect(engineLine(withWait({ ...sale, code: 'DECIDE_WAIT_DEPTH' }, f))).not.toContain('to sell')
   })
 })
 
