@@ -25,6 +25,15 @@ if (early) queryClient.setQueryData(queryKeys.stats, early)
 const root = document.getElementById('root')
 if (!root) throw new Error('#root is missing from index.html')
 
+// otto/mamoru#634: beta only until it has been tried on an iPhone, where it changes what a finger touches on every button.
+if (import.meta.env.VITE_BETA === '1' || fixtures) {
+  import('./lib/haptics.ts').then(
+    (m) => m.startHaptics(),
+    // Not fetched: the page works the same, and nothing is felt.
+    () => undefined,
+  )
+}
+
 createRoot(root).render(
   <StrictMode>
     <ApiContext.Provider value={api}>
