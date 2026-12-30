@@ -298,8 +298,9 @@ describe('RC-09: unknown, removed and wrong are one answer', () => {
       expect([removed.status, removed.body, removed.cookie]).toEqual([503, AGAIN, null])
       w.chain[8453] = { owners: [K2.proxy, SHARED], nonce: 3n }
     }
-    // Nothing was decided, so nothing is kept.
+    // Nothing was decided, so nothing is kept; a wrong assertion is counted for the log, as with the providers up.
     expect([counters(), w.epoch(), w.kept()]).toEqual([before, 0, null])
+    expect(w.h.db.raw.query("SELECT count FROM auth_rate WHERE key LIKE 'cred:%'").all()).toEqual([{ count: 2 }, { count: 2 }])
     w.broken.clear()
     expect((await w.signIn(K1)).status).toBe(200)
   })
@@ -369,22 +370,44 @@ describe('RCS-72: an account whose signers never changed signs in as it did befo
   const ownerSet = (w: W, backup: string, owners: string[] | null, accountKey = w.id.accountKey) =>
     w.h.db.raw.query("INSERT INTO account_owner_sets (account_key, backup, backup_kind, verified_at, updated_at, owners_json) VALUES (?, ?, 'wallet', 'x', 'x', ?)").run(accountKey, backup, owners && JSON.stringify(owners))
 
-  test('with no provider answering, and with no chain read: by a sign-in, by a support link, and at the renewal of a day-old session', async () => {
+  test('with no provider answering: by a sign-in, by a support link, and at the renewal of a day-old session', async () => {
     const w = await plain()
     const k1 = await w.signIn(K1)
-    expect([k1.status, k1.cost.reads, (await w.session(k1.cookie!)).body.accountKey]).toEqual([200, [], w.id.accountKey])
+    expect([k1.status, (await w.session(k1.cookie!)).body.accountKey]).toEqual([200, w.id.accountKey])
     const link = await w.support(K1)
-    expect([link.status, (await w.session(link.cookie!)).status, w.reads]).toEqual([200, 200, []])
+    expect([link.status, (await w.session(link.cookie!)).status]).toEqual([200, 200])
+    await w.settled()
     w.pass(DAY + 1000)
     const s = await w.session(k1.cookie!)
-    expect([s.status, w.epoch(), s.setCookie?.split('=')[0]]).toEqual([200, 0, '__Host-mamoru_session'])
+    expect([s.status, w.epoch(), w.kept(), s.setCookie?.split('=')[0]]).toEqual([200, 0, null, '__Host-mamoru_session'])
   })
 
-  test('an unknown passkey, and a wrong one under its credential id, get the refusal of always after the same work', async () => {
+  test('nobody waits for a provider that never answers', async () => {
+    const w = await plain(false)
+    w.onRead(() => new Promise(() => {}))
+    expect([(await w.signIn(K1)).status, (await w.support(K1)).status]).toEqual([200, 200])
+  })
+
+  test('an unknown passkey, and a wrong one under its credential id, get the refusal of always after the same work, and no provider is asked', async () => {
     const w = await plain()
     const [unknown, wrong] = [await w.signIn(K3), await w.signIn(K3, { as: K1.credentialId })]
     for (const r of [unknown, wrong]) expect([r.status, r.body, r.cookie, r.cost]).toEqual([401, FAILED, null, unknown.cost])
+    expect((await w.support(K3, { as: K1.credentialId })).body).toEqual(FAILED)
+    await w.settled()
     expect(w.reads).toEqual([])
+  })
+
+  test('its owners read, after a sign-in, at a renewal and for the Security panel, and the same as ever: no record, and still nobody waits', async () => {
+    const w = await plain(false)
+    const k1 = await w.signIn(K1)
+    await w.settled()
+    expect(w.reads.sort()).toEqual(TWO)
+    w.pass(DAY + 1000)
+    expect([(await w.session(k1.cookie!)).status, (await w.guardian(k1.cookie!)).status, (await w.support(K1)).status]).toEqual([200, 200, 200])
+    await w.settled()
+    expect([w.epoch(), w.kept(), w.keptAt()]).toEqual([0, null, null])
+    w.broken.set('base-rpc', 'down')
+    expect((await w.signIn(K1)).status).toBe(200)
   })
 
   test('its set as it was created, with a second owner too, is no change', async () => {
@@ -392,8 +415,7 @@ describe('RCS-72: an account whose signers never changed signs in as it did befo
     // However its addresses are written.
     run(w, 'UPDATE accounts SET owners_json = ?', JSON.stringify([K2.proxy, SHARED]))
     ownerSet(w, K2.proxy.toLowerCase(), [K2.proxy.toLowerCase(), SHARED.toLowerCase()])
-    const k1 = await w.signIn(K1)
-    expect([k1.status, k1.cost.reads]).toEqual([200, []])
+    expect((await w.signIn(K1)).status).toBe(200)
   })
 
   test("another account's changes are not its own", async () => {
@@ -420,18 +442,16 @@ describe('RCS-72: an account whose signers never changed signs in as it did befo
   }
   for (const [what, change] of Object.entries(CHANGES))
     test(`RCS-73: from ${what} on, the chain decides: "try again" while it cannot be read, no renewal, and a first passkey that is gone stays out`, async () => {
-      const w = await plain(false)
+      const w = await plain()
       const cookie = (await w.signIn(K1)).cookie!
-      expect(w.reads).toEqual([])
+      await w.settled()
       change(w)
-      w.broken.set('base-rpc', 'down')
       expect([(await w.signIn(K1)).body, (await w.support(K1)).body]).toEqual([AGAIN, AGAIN])
       w.pass(DAY + 1000)
       const s = await w.session(cookie)
       expect([s.status, s.setCookie]).toEqual([200, null])
       w.broken.clear()
-      const k1 = await w.signIn(K1)
-      expect([k1.status, k1.cost.reads]).toEqual([200, TWO])
+      expect((await w.signIn(K1)).status).toBe(200)
       w.chain[8453] = { owners: [WALLET], nonce: 9n }
       expect((await w.signIn(K1)).body).toEqual(FAILED)
     })
@@ -440,10 +460,27 @@ describe('RCS-72: an account whose signers never changed signs in as it did befo
     const w = await plain(false)
     const wallet = privateKeyToAccount(`0x${'5a7e'.repeat(16)}`)
     const c = (await w.post('/backup-owner/challenge', { address: wallet.address, kind: 'wallet' })).body as { nonce: string; message: string }
-    expect((await w.signIn(K1)).cost.reads).toEqual([])
+    const down = async () => {
+      w.broken.set('base-rpc', 'down')
+      const r = await w.signIn(K1)
+      await w.settled()
+      w.broken.clear()
+      return r.status
+    }
+    expect(await down()).toBe(200)
     const p = await w.post('/backup-owner/prepare', { nonce: c.nonce, proof: { kind: 'wallet', address: wallet.address, message: c.message, signature: await wallet.signMessage({ message: c.message }) } })
-    expect(p.status).toBe(200)
-    expect((await w.signIn(K1)).cost.reads).toEqual(TWO)
+    expect([p.status, await down()]).toEqual([200, 503])
+  })
+
+  test('and so is the removal of one it was created with', async () => {
+    const w = await plain(false)
+    run(w, 'UPDATE accounts SET owners_json = ?', JSON.stringify([WALLET, SHARED]))
+    w.chain[8453] = { owners: [WALLET, SHARED], nonce: 3n }
+    expect((await w.signIn(K1)).status).toBe(200)
+    await w.settled()
+    expect((await w.post('/signers/remove/prepare', { owner: WALLET })).status).toBe(200)
+    w.broken.set('base-rpc', 'down')
+    expect((await w.signIn(K1)).body).toEqual(AGAIN)
   })
 
   test('a challenge of a recovery that names nobody yet is no change', async () => {
@@ -461,23 +498,43 @@ describe('RCS-72: an account whose signers never changed signs in as it did befo
     expect((await w.signIn(K1)).body).toEqual(AGAIN)
   })
 
-  test('RCS-74: its passkey removed outside Mamoru, which has no record of it: it signs in until its session is a day old, and then no more', async () => {
-    const w = await plain(false)
-    w.chain[8453] = { owners: [WALLET], nonce: 9n }
-    const k1 = await w.signIn(K1)
-    expect([k1.status, k1.cost.reads]).toEqual([200, []])
-    w.pass(DAY + 1000)
-    expect((await w.session(k1.cookie!)).status).toBe(401)
-    expect([w.epoch(), w.kept()]).toEqual([1, lower(WALLET)])
-    expect((await w.signIn(K1)).body).toEqual(FAILED)
-  })
+  for (const [by, enter] of Object.entries({ 'a sign-in': (w: W) => w.signIn(K1), 'a support link': (w: W) => w.support(K1) }))
+    test(`RCS-74: its passkey removed outside Mamoru, which has no record of it: ${by} is its last, and the session it opened ends`, async () => {
+      const w = await plain(false)
+      w.chain[8453] = { owners: [WALLET], nonce: 9n }
+      const k1 = await enter(w)
+      expect(k1.status).toBe(200)
+      await w.settled()
+      expect([(await w.session(k1.cookie!)).status, w.epoch(), w.kept()]).toEqual([401, 1, lower(WALLET)])
+      expect((await w.signIn(K1)).body).toEqual(FAILED)
+    })
 
-  test('the same, once the Security panel is opened', async () => {
-    const w = await plain(false)
+  test('the same while the chain cannot be read: its session ends at its first renewal after that, and not before', async () => {
+    const w = await plain()
     w.chain[8453] = { owners: [WALLET], nonce: 9n }
     const k1 = (await w.signIn(K1)).cookie!
-    expect((await w.guardian(k1)).status).toBe(200)
-    expect([(await w.session(k1)).status, (await w.signIn(K1)).body]).toEqual([401, FAILED])
+    await w.settled()
+    w.pass(DAY + 1000)
+    // One provider still has it as an owner and the other one does not: nothing is renewed on a guess.
+    w.broken.clear()
+    w.broken.set('base-rpc2', [SHARED])
+    const s = await w.session(k1)
+    expect([s.status, s.setCookie, w.epoch()]).toEqual([200, null, 0])
+    w.broken.clear()
+    expect([(await w.session(k1)).status, w.epoch(), (await w.signIn(K1)).body]).toEqual([401, 1, FAILED])
+  })
+
+  test('a database that fails after the answer changes nothing of it', async () => {
+    const w = await plain(false)
+    w.chain[8453] = { owners: [WALLET], nonce: 9n }
+    w.fail(/session_epoch = \(SELECT/)
+    const k1 = await w.signIn(K1)
+    await w.settled()
+    expect([k1.status, w.epoch()]).toEqual([200, 0])
+    w.fail(null)
+    await w.signIn(K1)
+    await w.settled()
+    expect([w.epoch(), (await w.session(k1.cookie!)).status]).toEqual([1, 401])
   })
 })
 

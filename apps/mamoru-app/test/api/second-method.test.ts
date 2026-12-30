@@ -15,6 +15,7 @@ import { ownerStateOf } from '@mamoru/account/one-auth'
 import { webAuthnSigner } from '@mamoru/account/safe'
 import { accountOwners, counterfactualAccount, passkeySigner, saltNonceOf } from '../../src/api/onboarding/account.ts'
 import { accountContext } from '../../src/api/accounts/operator.ts'
+import { SIGNERS_MOVED } from '../../src/api/accounts/session-owners.ts'
 import type { AccountRow } from '../../src/api/accounts/store.ts'
 import { RECOVERY_MODULE } from '@mamoru/account/guardian'
 import { harness, PASSKEY_A, PASSKEY_B, possessionProof, register, registrationProof, sessionCookie } from './helpers.ts'
@@ -59,6 +60,15 @@ async function prove(h: H, cookie: string, signer = BACKUP, kind = 'recovery-fil
 }
 
 describe('second method before the account exists (#495)', () => {
+  test('the owners it is created with are no change of signers (#660)', async () => {
+    for (const kind of ['wallet', 'recovery-file']) {
+      const h = on()
+      const { res } = await prove(h, sessionCookie(await pending(h)), BACKUP, kind)
+      expect([kind, res.status, count(h, 'account_owner_sets')]).toEqual([kind, 201, kind === 'wallet' ? 1 : 0])
+      expect(h.db.raw.query(`SELECT ${SIGNERS_MOVED} AS moved FROM accounts`).all()).toEqual([{ moved: 0 }])
+    }
+  })
+
   // #498 audit P1-2, owner's rule of 7 Dec: with the flag on, a signup that skips the second way in is refused, nothing written.
   for (const scope of ['*', 'prod']) {
     test(`flag on (${scope}): a signup without the second step is refused before anything is written`, async () => {

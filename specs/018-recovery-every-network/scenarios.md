@@ -29,9 +29,9 @@ Balances are test USDC.
 | RCS-15 | K1 and K2 are owners; one provider answers, or none | K1, K2 and a removed K1 sign in; so does an unknown credential, and someone with K1's credential id and a wrong assertion | "try again" for the three; the same refusal for the other two | RC-09 |
 | RCS-62 | the providers differ about a home and no two agree | its owner signs in; so does a removed K1 that none of them lists; someone sends the owner's credential id with a wrong assertion; an unknown one signs in | "try again" for the owner; the same refusal for the other three | RC-09 |
 | RCS-63 | K1 has an open session and is removed outside Mamoru, or Mamoru never got the answer of its removal | K2 signs in or opens the Security panel; or nobody does, and K1's session is a day old | K1's session ends then | RC-09 |
-| RCS-72 | Mamoru has no record of a change of the account's signers; no provider answers | K1 signs in, opens a support link, or comes back with a session that is a day old | it is in, with no chain read for a sign-in; the session is renewed | RC-09 |
+| RCS-72 | Mamoru has no record of a change of the account's signers; no provider answers, or one never does | K1 signs in, opens a support link, or comes back with a session that is a day old | it is in, and a sign-in waits for no provider; the session is renewed | RC-09 |
 | RCS-73 | the same account | an owner is added or removed, or a recovery names its new passkey; or one of these is seen on chain | from then on the chain decides who signs in, also once the owners are again the ones it was created with | RC-09 |
-| RCS-74 | the same account, and K1 is removed outside Mamoru | K1 signs in and its session gets a day old, or the Security panel is opened | it signs in at first; then its sessions end and it signs in no more | RC-09 |
+| RCS-74 | the same account, and K1 is removed outside Mamoru | K1 signs in, and signs in again | the first time it is in; its owners are read right after, its sessions end, and it signs in no more. While no provider answers, its session goes on, and its first renewal after that ends it | RC-09 |
 | RCS-16 | K1 was replaced by a recovery and is added again | K1 approves | its proxy signs; it executes | RC-03 |
 | RCS-14 | K1 and K2 sign in one after the other, each with its own counter | several times | neither is refused for the other's counter | RC-09 |
 

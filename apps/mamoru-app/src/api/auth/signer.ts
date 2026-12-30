@@ -17,8 +17,9 @@ import { DECOY_KEY } from './webauthn.ts'
 // installed, once the operator said that recovery is home ready (RC-33, recovery/state.ts). What the account's rows say only
 // names the candidate; the chain decides, for an account whose signers Mamoru has a record of changing (SIGNERS_MOVED).
 //
-// otto/mamoru#660: every other account has its creation owners, as far as Mamoru knows, and signs in with no chain read, as it
-// did before the flag: nobody who never used a second passkey or a recovery waits for a provider to sign in.
+// otto/mamoru#660: every other account has its creation owners, as far as Mamoru knows, and signs in as it did before the flag:
+// nobody who never used a second passkey or a recovery waits for a provider to sign in. Its owners are read once it is in
+// (lookLater), so a signer removed outside Mamoru gets one sign-in at most while the chain can be read.
 //
 // Nothing about a credential shows in the answer. For every request, whatever is wrong with it: one lookup over the three
 // tables, one account row, and one P-256 verification (owner-assertion.ts). An unknown credential, one of a removed signer,
@@ -92,6 +93,26 @@ export const tryAgain = (c: Context) => apiError(c, 503, 'Mamoru could not read 
  * that is gone loses its sessions now. Null: that could not be done, and no session is opened.
  */
 export const epochFor = async (db: Db, s: Signer): Promise<number | null> => (s.seen ? sessionsUnder(db, { ...s.row, epoch: s.epoch }, s.seen, true) : s.epoch)
+
+/**
+ * otto/mamoru#660: for a sign-in that asked no chain, after it: the owners are read, and a signer that is gone ends the
+ * account's sessions, the one just opened with them, and leaves a record (SIGNERS_MOVED), so the chain decides from then on.
+ * Nobody waits for it, and a read that fails decides nothing: the next sign-in, renewal or Security panel reads again.
+ */
+export function lookLater(c: Context<AppEnv>, s: Signer): void {
+  if (s.seen) return
+  const chainId = c.var.settings.chainId
+  const look = async () => {
+    const read = await readOwnersTwice(c.var.chainFetch, ownerRpcUrls(c.env, chainId), chainId, s.row.address, s.row.session_owners_block ?? 0)
+    if (read.kind === 'safe') await sessionsUnder(c.env.DB, { ...s.row, epoch: s.epoch }, read, false)
+  }
+  const later = look().catch((e) => console.error('owners not compared after a sign-in', e instanceof Error ? e.message : String(e)))
+  try {
+    c.executionCtx.waitUntil(later)
+  } catch {
+    // No ExecutionContext in this runtime (e.g. tests): it runs detached.
+  }
+}
 
 /** The key verifyOwner checks. Each passkey has its own signature counter: one that signs in never holds another back. */
 export const signingKey = (db: Db, s: Signer | null, decided: boolean): SigningKey | null => s && { x: s.x, y: s.y, count: s.count, advance: advanceSigner(db, s, decided) }

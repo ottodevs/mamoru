@@ -13,7 +13,7 @@ import { backupFlagsOf } from './webauthn.ts'
 import { ownCredentialState, recoveredAccount } from '../recovery/binding.ts'
 import { secondPasskeyLive } from '../accounts/approver.ts'
 import { sessionEpochOf } from '../accounts/session-owners.ts'
-import { epochFor, recordSignIn, signerOf, signingKey, tryAgain, type Signer } from './signer.ts'
+import { epochFor, lookLater, recordSignIn, signerOf, signingKey, tryAgain, type Signer } from './signer.ts'
 
 // Returning owner (otto/mamoru#6): a device without a session proves it holds the passkey that owns an account, and
 // gets the same device session onboarding gives. No new authority: owner transactions still need a passkey signature each.
@@ -128,6 +128,7 @@ async function signedIn(c: Context<AppEnv>, s: Signer, flags: ReturnType<typeof 
   const epoch = await epochFor(c.env.DB, s)
   if (epoch === null) return tryAgain(c)
   await recordSignIn(c.env.DB, s, flags, c.var.now().toISOString())
+  lookLater(c, s)
   const session = await c.var.auth.bind(c, s.row.user_id, epoch)
   c.set('accountKey', s.row.account_key)
   const passkey = passkeyFlagsView(seenWith(s.row, s.kind === 'creation', flags))

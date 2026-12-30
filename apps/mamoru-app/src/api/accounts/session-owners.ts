@@ -162,8 +162,8 @@ export async function sessionEpochOf(db: Db, userId: string): Promise<number> {
 /**
  * The epoch a session of `userId` needs to be renewed, once the owners of its home were read again. `epoch`: the one it
  * needs now, and the answer while the flag is off. Null: not known, so it is not renewed and goes on until its own end. Owners
- * that could not be read stop no renewal for an account whose signers never changed (SIGNERS_MOVED): it is renewed as before
- * the flag. This read is what finds a signer removed outside Mamoru there, and from then on the account has a record of it.
+ * that nobody could read stop no renewal for an account whose signers never changed (SIGNERS_MOVED): it is renewed as before
+ * the flag. Two providers that differ do: one of them may have seen a signer go.
  */
 export async function renewalEpoch(env: Env, fetcher: ChainFetch, chainId: number, userId: string, epoch: number): Promise<number | null> {
   try {
@@ -172,10 +172,7 @@ export async function renewalEpoch(env: Env, fetcher: ChainFetch, chainId: numbe
     let needed = epoch
     for (const h of homes) {
       const read = await readOwnersTwice(fetcher, ownerRpcUrls(env, chainId), chainId, h.address, h.session_owners_block ?? 0)
-      if (read.kind === 'unread') {
-        if (await signersMoved(env.DB, h.account_key)) return null
-        continue
-      }
+      if (read.kind === 'unread' && (read.differ || (await signersMoved(env.DB, h.account_key)))) return null
       const e = read.kind === 'safe' ? await sessionsUnder(env.DB, h, read, false) : h.epoch
       if (e === null) return null
       needed = Math.max(needed, e)

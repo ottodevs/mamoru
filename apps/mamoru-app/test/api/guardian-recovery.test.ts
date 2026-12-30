@@ -11,6 +11,7 @@ import { opsRequestSignature } from '@mamoru/operator-auth'
 import { createPrivateKey } from 'node:crypto'
 import { PASSKEY_SCALARS } from '../../../../packages/scenarios/webauthn/index.ts'
 import { harness, holdKey, ORIGIN, PASSKEY_A, PASSKEY_B, possessionProof, register } from './helpers.ts'
+import { SIGNERS_MOVED } from '../../src/api/accounts/session-owners.ts'
 import { modulesAnswer, type OnModules } from './recovery-modules.ts'
 
 // otto/mamoru#497: the Worker side of a recovery with the recovery file. No session: an account in scope of the /ops flag
@@ -180,8 +181,11 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     const c = await challenge(w)
     expect(c).toMatchObject({ account: getAddress(w.acc.address), chainIds: [8453], domain: BETA, rpId: BETA })
     expect(c.nonce).toHaveLength(43)
+    // otto/mamoru#660: on record as a change of signers from the prepare on, before the file can sign it; not by asking.
+    const moved = () => w.h.db.raw.query(`SELECT ${SIGNERS_MOVED} AS moved FROM accounts WHERE account_key = ?`).get(w.acc.accountKey)
+    expect(moved()).toEqual({ moved: 0 })
     const prep = await w.post('/prepare', await prepareBody(c))
-    expect(prep.status).toBe(200)
+    expect([prep.status, moved()]).toEqual([200, { moved: 1 }])
     const t = (await prep.json()) as { prepareId: string; recoveryHash: Hex }
     expect(t.recoveryHash).toBe(recoveryHash({ chainId: 8453, safe: getAddress(w.acc.address), newOwners: [owner], nonce: 0n, module: RECOVERY_MODULE }))
     expect(w.seen[0]!.path).toBe(`/api/accounts/${w.acc.accountKey}/guardian-recovery/prepare`)

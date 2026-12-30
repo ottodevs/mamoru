@@ -202,11 +202,13 @@ export function world(o: { providers?: number; env?: Record<string, string> } = 
     return Response.json(p.body ?? { opId: 'op1', state: 'submitted', by: signer.address })
   }
 
+  const later: Promise<unknown>[] = []
   const list = (host: string) => Array.from({ length: o.providers ?? 2 }, (_, i) => `https://${host}${i + 1}.test`).join(',')
   const h = harness(() => now, {
     env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_URL_143: 'https://operator-monad.test', OPERATOR_SECRET: 'operator-secret-for-tests-only-0123456789', BASE_RPC_URLS: list('base-rpc'), MONAD_RPC_URLS: list('monad-rpc'), ETH_RPC_URL: list('eth-rpc'), ...o.env },
     operatorFetch,
     chainFetch,
+    waitUntil: (p) => void later.push(p),
   })
   // Every statement the app prepares, in order: what a request costs in D1.
   const sql: string[] = []
@@ -245,6 +247,10 @@ export function world(o: { providers?: number; env?: Record<string, string> } = 
     /** A guardian paused Mamoru on the Safe. */
     pause(on: boolean) {
       paused = on
+    },
+    /** What the app went on doing after its answers is done. */
+    async settled() {
+      while (later.length) await later.shift()
     },
     /** What another request does while this one reads the chain. */
     onRead(f: typeof onRead) {

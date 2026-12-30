@@ -89,12 +89,13 @@ which can then do everything the first passkey did.
   on every Safe of the account, and not before.
 - **RC-09** Sign-in reads the home's owners, for the creation passkey too, when Mamoru has a record that they changed or
   that a change was asked for: an owner added or removed, a recovery, or owners it saw change on chain. Such a record is
-  written before the transaction can be signed, and the record of a change that was made is never taken back. Every other
-  account has its creation owners as far as Mamoru knows, and signs in with no chain read: who never used a second passkey or a
-  recovery never waits for a provider to sign in (otto/mamoru#660).
-  *Accepted:* an owner removed outside Mamoru, on an account with no record, still signs in until the Worker next reads
-  the owners there (the Security panel, or the daily renewal of a session). A session moves no money. What does is
-  checked against the chain every time: an approval by the operator, the choice of a strategy by the Worker.
+  written before the transaction can be signed, and once a change was made at least one record of it stays. Every other
+  account has its creation owners as far as Mamoru knows, and signs in as before the switch: who never used a second
+  passkey or a recovery never waits for a provider to sign in (otto/mamoru#660). Its owners are read once it is in, and an
+  owner that is gone leaves a record there and ends the account's sessions. A support link follows the same rule.
+  *Accepted:* an owner removed outside Mamoru, on an account with no record, signs in once more, or for as long as the
+  owners cannot be read. A session moves no money. What does is checked against the chain every time: an approval by the
+  operator, the choice of a strategy by the Worker.
   An unknown credential, a removed one and a wrong assertion get the same answer, and a credential named by two accounts
   signs in to neither. Two providers must give the same owners; a further one is asked only when the first two do not.
   When no two agree, or fewer than two answer, "try again" goes only to whoever proved to hold a passkey that may be an
@@ -106,10 +107,10 @@ which can then do everything the first passkey did.
   ends the sessions of an account that just added one. D1 itself refuses a credential id that another account, sign-up,
   second passkey or recovery already names.
   A signer that is gone ends the account's sessions and its open support links. When Mamoru made the removal and saw it
-  land, at once, except on the device that approved it. Otherwise when the Worker next reads the owners (a sign-in, the
+  land, at once, except on the device that approved it. Otherwise when the Worker next reads the owners (at a sign-in or right after it, the
   Security panel, or the daily renewal of a session), on every device. A session whose owners cannot be read at its
   renewal is not renewed: it goes on until its own end, 30 days after it was last issued. That of an account with no
-  record is renewed all the same.
+  record is renewed all the same when too few providers answered, and not when they differ.
 
 ### The file on every Safe
 

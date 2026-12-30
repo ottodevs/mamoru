@@ -14,7 +14,7 @@ import { backupFlagsOf, constantTimeEqual, sha256 } from './webauthn.ts'
 import { ownCredentialState } from '../recovery/binding.ts'
 import { secondPasskeyLive } from '../accounts/approver.ts'
 import { sessionEpochOf } from '../accounts/session-owners.ts'
-import { epochFor, recordSignIn, signerOf, signingKey, tryAgain } from './signer.ts'
+import { epochFor, lookLater, recordSignIn, signerOf, signingKey, tryAgain } from './signer.ts'
 
 // otto/mamoru#488: support sign-in link. A security key that keeps no resident passkey is invisible to the normal
 // sign-in, which asks the browser for any passkey of this site (allowCredentials: []). /ops issues a one-time link for
@@ -165,8 +165,10 @@ supportSignIn.post('/signin', async (c) => {
       .run()
     return tryAgain(c)
   }
-  if (signer) await recordSignIn(db, signer, backupFlagsOf(a.authenticatorData), now.toISOString())
-  else {
+  if (signer) {
+    await recordSignIn(db, signer, backupFlagsOf(a.authenticatorData), now.toISOString())
+    lookLater(c, signer)
+  } else {
     await markPasskeyVerified(db, account.passkey_credential_id, now.toISOString())
     await recordPasskeyFlags(db, account.passkey_credential_id, backupFlagsOf(a.authenticatorData))
   }
