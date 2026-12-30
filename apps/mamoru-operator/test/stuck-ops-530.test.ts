@@ -162,7 +162,7 @@ describe('otto/mamoru#530: a stranded row is settled only by its own event', () 
       expect(timeOf(from) <= signedFrom(330) && timeOf(from + 10_000n) > signedFrom(330)).toBe(true)
       // The page it is in is the last one: the second pass reads its receipt.
       expect(ranges.at(-1)![1]).toBeGreaterThanOrEqual(LANDED)
-      for (const [i, [lo, hi]] of ranges.entries()) expect(hi - lo < 10_000n && (i === 0 || lo === ranges[i - 1]![1] + 1n)).toBe(true)
+      for (const [i, [lo, hi]] of ranges.entries()) expect(hi - lo < 100_000n && (i === 0 || lo === ranges[i - 1]![1] + 1n)).toBe(true)
     }
   })
 
@@ -232,9 +232,9 @@ describe('otto/mamoru#530: a stranded row is settled only by its own event', () 
     expect(await w.settle()).toBe(1)
     expect(w.row(REJECTED)).toMatchObject({ state: 'failed', code: 'RECON_UNINCLUDABLE' })
     expect(w.acc.carried).toEqual([carried as never])
-    // From its own block, in the same pages as any other, twice.
-    const pages = [0n, 1n, 2n, 3n, 4n].map((i) => [65_551_900n + i * 10_000n, i === 4n ? FIN : 65_561_899n + i * 10_000n])
-    expect(w.chain.ranges).toEqual([...pages, ...pages, [FIN + 1n, FIN + 1n]] as never)
+    // From its own block, in one page as it takes less than one, twice.
+    const page = [65_551_900n, FIN]
+    expect(w.chain.ranges).toEqual([page, page, [FIN + 1n, FIN + 1n]] as never)
     for (const at of [65_551_899n, FIN, FIN + 1n]) expect(w.chain.reads).toContain(`getNonce@${at}`)
   })
 

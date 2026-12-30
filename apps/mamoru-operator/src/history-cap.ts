@@ -4,9 +4,10 @@
 // #367/#388 drew for the keyed fallback (the 10-block Alchemy plan), now drawn for every provider with a quota.
 //
 // Scope (review rounds 1 and 2 of #629, the smallest correct version):
-// - Base's main proxy only (historyCapFor). The Monad unit runs the same boot with other providers and other block
-//   times; it gets no cap until it is analysed on its own.
-// - Only the principal scan (HISTORY_PURPOSES): fixed 500k-block windows (principal-scan.ts SCAN_WINDOW_BLOCKS), 50
+// - The search for what became of a lost engine op (`stranded`, stranded.ts), on Base's and on Monad's main proxy, and on
+//   every provider there, with a quota or not. On 29 Dec it read 25 million blocks of Base 10,000 at a time: 34,000
+//   requests in two hours, and Infura's day was spent. It can wait: a refused page leaves the search where it was.
+// - The principal scan, on Base's main proxy only, on a provider with a quota: fixed 500k-block windows (principal-scan.ts SCAN_WINDOW_BLOCKS), 50
 //   requests each on Infura's 10,000, never narrowed on a refusal. Engine reviews, owner operations, reconciliation,
 //   bridges and every other decision or action path are never capped (an engine's closing read after a catch-up is
 //   history by this line). Neither are the display loops: the flow-cover backfill narrows its page on a refusal, and a
@@ -23,7 +24,7 @@
 // keeps its window and asks again at its next run. At the default cap a 500k-block window is wider than the whole window
 // (`too_wide`): the scan never reads one from Infura, and without HyperSync it waits (it is off by default,
 // MAMORU_PRINCIPAL_SCAN).
-import { BASE_CHAIN_ID } from '@mamoru/domain'
+import { BASE_CHAIN, MONAD_CHAIN } from '@mamoru/domain'
 import type { Component } from './metrics.ts'
 
 /** A range is history for a provider when it takes that provider more requests than this (TRUSTED_LOG_MAX_REQUESTS, #367). */
@@ -42,14 +43,17 @@ export const HISTORY_TOO_WIDE = 'more than the whole window'
  */
 export const HISTORY_CAPPED_CODE = -32002
 
-/** The purposes (/c/<component>) whose history reads are capped: the principal scan. Anything else is never capped. */
-export const HISTORY_PURPOSES: ReadonlySet<string> = new Set(['principal'])
-
-export function historyPurpose(component: string): boolean {
-  return HISTORY_PURPOSES.has(component)
+/**
+ * The purposes (/c/<component>) whose history reads are capped, and on which providers: those with a quota, or every one.
+ * Anything else is never capped.
+ */
+export type HistoryPurposes = Readonly<Record<string, 'quota' | 'every'>>
+export const HISTORY_PURPOSES: Readonly<Record<number, HistoryPurposes>> = {
+  [BASE_CHAIN.chainId]: { principal: 'quota', stranded: 'every' },
+  [MONAD_CHAIN.chainId]: { stranded: 'every' },
 }
 
-export type HistoryCapConfig = { requests: number; windowMs?: number }
+export type HistoryCapConfig = { requests: number; purposes: HistoryPurposes; windowMs?: number }
 export type HistoryTake = 'ok' | 'spent' | 'too_wide'
 
 /** Whether a range that takes a provider `requests` requests is history for it. */
@@ -61,17 +65,18 @@ export function isHistory(requests: bigint): boolean {
  * MAMORU_HISTORY_CAP: requests per purpose, per provider with a quota, per hour (0: such a provider is never asked for
  * history by those purposes). Unset or empty: HISTORY_CAP_REQUESTS. Anything but a whole number refuses the boot.
  */
-export function historyCapFromEnv(env: Record<string, string | undefined> = process.env): HistoryCapConfig {
+export function historyCapFromEnv(env: Record<string, string | undefined> = process.env): number {
   const v = env.MAMORU_HISTORY_CAP?.trim()
-  if (v === undefined || v === '') return { requests: HISTORY_CAP_REQUESTS }
+  if (v === undefined || v === '') return HISTORY_CAP_REQUESTS
   const n = Number(v)
   if (!/^\d+$/.test(v) || !Number.isSafeInteger(n)) throw new Error(`MAMORU_HISTORY_CAP must be a whole number of requests (got ${JSON.stringify(v.slice(0, 20))})`)
-  return { requests: n }
+  return n
 }
 
-/** The cap of the main proxy on `chainId`: Base only (MAMORU_HISTORY_CAP read and checked there); null on any other chain. */
+/** The cap of the main proxy on `chainId`: Base and Monad (MAMORU_HISTORY_CAP read and checked there); null on any other chain. */
 export function historyCapFor(chainId: number, env: Record<string, string | undefined> = process.env): HistoryCapConfig | null {
-  return chainId === BASE_CHAIN_ID ? historyCapFromEnv(env) : null
+  const purposes = HISTORY_PURPOSES[chainId]
+  return purposes ? { requests: historyCapFromEnv(env), purposes } : null
 }
 
 /** The chain of an error: a JSON-RPC error object, or a client error wrapping one at any depth. */
@@ -98,12 +103,20 @@ export function historyTooWide(e: unknown): boolean {
 export class HistoryCap {
   readonly requests: number
   readonly windowMs: number
+  readonly purposes: HistoryPurposes
   private readonly used = new Map<string, { window: number; n: bigint; told: boolean }>()
 
   constructor(cfg: HistoryCapConfig) {
     if (!Number.isSafeInteger(cfg.requests) || cfg.requests < 0) throw new Error('the history cap must be a whole number of requests')
     this.requests = cfg.requests
+    this.purposes = cfg.purposes
     this.windowMs = cfg.windowMs !== undefined && cfg.windowMs > 0 ? cfg.windowMs : HISTORY_CAP_WINDOW_MS
+  }
+
+  /** Whether a history range of `component` is capped on a provider: `quota` says whether that one has a quota. */
+  binds(component: Component, quota: () => boolean): boolean {
+    const on = Object.hasOwn(this.purposes, component) ? this.purposes[component] : undefined
+    return on === 'every' || (on === 'quota' && quota())
   }
 
   private entry(component: Component, provider: string, now: number) {

@@ -7,6 +7,7 @@ import { sessionNonceKey } from '@mamoru/account/sessions'
 import { SIGN_WITHIN_MS } from '@mamoru/scenarios/driver/journal.ts'
 import { dueOf, unknownOp, unsettledOps } from '../src/hold-book.ts'
 import { collapseFailed, Operator } from '../src/operator.ts'
+import { currentScope, scoped } from '../src/rpc-scope.ts'
 import type { StoredOp } from '../src/state.ts'
 import { finalView, STRANDED_AGAIN_MS, STRANDED_PAGES } from '../src/stranded.ts'
 import { PROPOSAL_STALE_MS } from '../src/yield-receipts.ts'
@@ -352,7 +353,7 @@ describe('the search (point 3)', () => {
   }
   const gaps = (pages: [bigint, bigint][]) => pages.filter(([lo], i) => i > 0 && lo !== pages[i - 1]![1] + 1n)
 
-  test('a deposit that lands days later is found: each pass goes on where the last one stopped, in pages the provider takes', async () => {
+  test('a deposit that lands days later is found: each pass goes on where the last one stopped, in pages HyperSync takes', async () => {
     const { w, sent } = long(30)
     sent.step = 'vault_deposit'
     const at = 25 * DAY * 5
@@ -361,10 +362,10 @@ describe('the search (point 3)', () => {
     let passes = 0
     while (!sent.stranded?.seen && passes++ < 10) expect(await w.look()).toBe(0)
     expect(passes).toBe(3)
-    expect(pages.length).toBe(Math.ceil((at + 1 - Number(pages[0]![0])) / 10_000))
+    expect(pages.length).toBe(Math.ceil((at + 1 - Number(pages[0]![0])) / 100_000))
     expect(pages.length).toBeGreaterThan(2 * STRANDED_PAGES)
     expect(gaps(pages)).toEqual([])
-    expect(pages.every(([lo, hi]) => hi - lo < 10_000n)).toBe(true)
+    expect(pages.every(([lo, hi]) => hi - lo < 100_000n)).toBe(true)
     // The pass that confirms it reads its receipt again, and searches nothing.
     const before = pages.length
     w.later()
@@ -416,6 +417,19 @@ describe('the search (point 3)', () => {
     const [from] = w.chain.pages[0]!
     expect(time(from)).toBeLessThanOrEqual(BigInt(signed) - 3_600n)
     expect(from).toBeGreaterThan(900_000n - 1_800n - 10_000n)
+  })
+  test('its reads are its own purpose, whoever asks for the pass: the cap on its history holds all of them', async () => {
+    const { w, sent } = long(2)
+    sent.step = 'vault_deposit'
+    const purposes = new Set<string | undefined>()
+    const c = w.op.client as unknown as Record<'getLogs' | 'getBlock' | 'request', (q: unknown) => Promise<unknown>>
+    for (const m of ['getLogs', 'getBlock', 'request'] as const) {
+      const read = c[m]
+      c[m] = (q) => (purposes.add(currentScope()), read(q))
+    }
+    for (const asker of ['http', 'operator'] as const) await scoped(asker, () => w.look())
+    expect(w.chain.pages.length).toBeGreaterThan(0)
+    expect([...purposes]).toEqual(['stranded'])
   })
   test('a page that fails leaves the ones before it searched', async () => {
     const { w, sent } = long(2)

@@ -21,12 +21,18 @@ const USER_OPERATION_EVENT = parseAbiItem('event UserOperationEvent(bytes32 inde
 export const STRANDED_SLACK_SECONDS = 3_600
 /** How long after a first pass said something another one may confirm it. */
 export const STRANDED_AGAIN_MS = 600_000
-/** eth_getLogs a pass sends at most, all its rows together: a month of Base takes four passes. */
-export const STRANDED_PAGES = 400
+/** eth_getLogs a pass sends at most, all its rows together. The history cap ends it before that without HyperSync. */
+export const STRANDED_PAGES = 40
 /** The longest a search that fails the same way each time is put off. */
 const LOST_WAIT_MS = 86_400_000
-/** Blocks per eth_getLogs, 1,000 unless listed: what the provider takes in one request (LOG_RANGE_BY_HOST, rpc-proxy.ts). */
-const LOG_CHUNK: Readonly<Record<number, bigint>> = { 8453: 10_000n, 143: 100n }
+/**
+ * Blocks per eth_getLogs, 1,000 unless listed: what HyperSync reads in one request within its time (measured 30 Dec for this
+ * event of one sender: about 18,000 blocks of Base a second, 35 million of Monad in nine). A provider needs ten requests for
+ * the one of Base, and more than its hour for the one of Monad: the history cap holds them (`stranded`, history-cap.ts).
+ */
+export const STRANDED_PAGE_BLOCKS: Readonly<Record<number, bigint>> = { 8453: 100_000n, 143: 1_000_000n }
+/** How close to the time an op was signed its search begins, in blocks: each halving is one block header. */
+const START_WITHIN = 10_000n
 /**
  * How far behind the head a final block is, at least. Base's was 922 to 1,328 s on three providers; its `safe` one, up to
  * 145 s. Monad's is two blocks, under a second. A lab chain (anvil, a fork) has no lag. Any other chain is refused.
@@ -236,7 +242,7 @@ export async function strandedVerdict(p: Asked): Promise<Verdict> {
     const not = await begun()
     return unknown(not === undefined ? why : `${why}; first count not confirmed by two providers: ${not}`)
   }
-  const chunk = LOG_CHUNK[p.chainId] ?? 1_000n
+  const chunk = STRANDED_PAGE_BLOCKS[p.chainId] ?? 1_000n
   const since = p.since || 1n
   const stored = Date.parse(row.updatedAt)
   // The time of a row moves with each change of its code: it is when it was signed only while it still says so.
@@ -246,8 +252,8 @@ export async function strandedVerdict(p: Asked): Promise<Verdict> {
     if (prepared !== undefined) return prepared
     let [lo, hi] = [since, view.number]
     if (Number.isNaN(signed) || Number((await view.header(lo)).timestamp) > signed) return lo
-    // By the time of the blocks, to less than a page: how many there are in an hour has changed.
-    while (hi - lo > chunk) {
+    // By the time of the blocks: how many there are in an hour has changed.
+    while (hi - lo > (chunk < START_WITHIN ? chunk : START_WITHIN)) {
       const mid = (lo + hi) / 2n
       if (Number((await view.header(mid)).timestamp) > signed) hi = mid
       else lo = mid

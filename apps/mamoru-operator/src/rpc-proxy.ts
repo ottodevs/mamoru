@@ -12,7 +12,7 @@ import { budgetWeights, type BudgetLeft } from './rpc-budget.ts'
 import { BlockClock, CLOCK_MS, CLOCK_TOLERANT, SAFE_HEADER_TTL_MS, TAG_CLOCK_MS, clockTag, type ClockStats } from './block-clock.ts'
 import { ChainTail, receiptsAgree, type ChainTailConfig, type TailStats } from './chain-tail.ts'
 import { SHADOW_REFUSAL, shadowRefuses } from './shadow.ts'
-import { HISTORY_CAPPED, HISTORY_CAPPED_CODE, HISTORY_PURPOSES, HISTORY_TOO_WIDE, HistoryCap, historyPurpose, isHistory, type HistoryCapConfig, type HistoryTake } from './history-cap.ts'
+import { HISTORY_CAPPED, HISTORY_CAPPED_CODE, HISTORY_TOO_WIDE, HistoryCap, isHistory, type HistoryCapConfig, type HistoryTake } from './history-cap.ts'
 
 type Req = { jsonrpc: '2.0'; id: unknown; method: string; params?: any[] }
 
@@ -809,7 +809,7 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
   if (historyCap) {
     const now = Date.now()
     const bound = logProviders.filter((p) => quotaBound(p.url, now))
-    console.log(`[rpc] ${proxyName}: history cap ${historyCap.requests} requests an hour for ${[...HISTORY_PURPOSES].join(', ')}, on ${bound.map((p) => labelOf(p.url)).join(', ') || 'no provider'}`)
+    console.log(`[rpc] ${proxyName}: history cap ${historyCap.requests} requests an hour for ${Object.entries(historyCap.purposes).map(([p, on]) => (on === 'every' ? `${p} on every provider` : `${p} on ${bound.map((b) => labelOf(b.url)).join(', ') || 'no provider'}`)).join('; ')}`)
     if (!local && !quotaBound(upstream, now)) console.warn(`[rpc] ${proxyName}: the upstream ${labelOf(upstream)} has no budget (MAMORU_RPC_MONTHLY_BUDGET): its history reads are not capped`)
     for (const p of bound) if (!Number.isFinite(p.logRange)) console.warn(`[rpc] ${proxyName}: ${labelOf(p.url)} has no known log range (MAMORU_LOG_RANGES): every range counts as one request there, never history`)
   }
@@ -1285,12 +1285,11 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
     let unwitnessed: any = null
     // The one request of a minute that asks a spent provider again (see `live`) is one pass, as in raw().
     const probing = order.length === 1 && allowed.every((x) => quota.down(x.p.url))
-    // otto/mamoru#608: for a capped purpose (the principal scan), a history range spends the window of a provider with a quota before
+    // otto/mamoru#608: for a capped purpose (history-cap.ts says which, and where), a history range spends the window of a provider before
     // that provider is asked (history-cap.ts). One whose window cannot take it ends the walk: the providers after it are
     // not asked, as the uncapped order asks them only when it fails, so the cap never moves a read to a provider that
     // order would not have accepted there. Nothing asked: refused, -32002. Providers asked before it: their own error.
     const component = caller.getStore() ?? 'unlabelled'
-    const capping = historyCap !== null && historyPurpose(component)
     const capAt = Date.now()
     let stopped: { label: string; why: Exclude<HistoryTake, 'ok'>; n: bigint; at: number } | null = null
     const tried = new Set<string>()
@@ -1304,9 +1303,9 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
           break
         }
         // Charged on every pass: each is that many requests.
-        if (capping && isHistory(x.n) && quotaBound(p.url, capAt)) {
+        if (historyCap?.binds(component, () => quotaBound(p.url, capAt)) && isHistory(x.n)) {
           const now = Date.now()
-          const took = historyCap!.take(component, label, x.n, now)
+          const took = historyCap.take(component, label, x.n, now)
           if (took !== 'ok') {
             // A second pass that stops at a provider already asked on the first is not a range the cap kept from it.
             if (!tried.has(p.url)) noteCapped(component, p.url, took, now)

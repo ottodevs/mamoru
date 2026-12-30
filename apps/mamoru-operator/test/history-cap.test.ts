@@ -1,16 +1,17 @@
-// otto/mamoru#608: the principal scan's history reads never drain a provider with a quota, the upstream included.
+// otto/mamoru#608: the history reads of the principal scan, and of the search for a lost engine op, never drain a provider.
 import { afterEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createPublicClient, http, type Address } from 'viem'
 import { baseRegistry } from '@mamoru/registry'
-import { RpcMetrics } from '../src/metrics.ts'
+import { COMPONENTS, RpcMetrics, type Component } from '../src/metrics.ts'
 import { BudgetBook } from '../src/rpc-budget.ts'
 import { CLOCK_TOLERANT } from '../src/block-clock.ts'
 import { startRpcProxy } from '../src/rpc-proxy.ts'
+import { STRANDED_PAGE_BLOCKS } from '../src/stranded.ts'
 import { scanStep, SCAN_VERSION, type PrincipalScan, type RawLog, type ScanDeps } from '../src/principal-scan.ts'
-import { HISTORY_CAP_REQUESTS, HISTORY_CAPPED, HISTORY_CAPPED_CODE, HISTORY_PURPOSES, HistoryCap, historyCapFor, historyCapFromEnv, historyCapped, historyPurpose, historyTooWide, isHistory } from '../src/history-cap.ts'
+import { HISTORY_CAP_REQUESTS, HISTORY_CAPPED, HISTORY_CAPPED_CODE, HISTORY_PURPOSES, HistoryCap, historyCapFor, historyCapFromEnv, historyCapped, historyTooWide, isHistory } from '../src/history-cap.ts'
 
 // Synthetic endpoints. UP: an upstream with a monthly budget (Base: infura.io in MAMORU_RPC_MONTHLY_BUDGET), 10 blocks a
 // request here. BEFORE: a keyless node with no known range, ordered before UP for a wide range (one request). AFTER: a
@@ -23,6 +24,8 @@ const KEYED = 'https://base-mainnet.g.alchemy.com/v2/test-key'
 const KEYED_IN_FALLBACKS = 'https://base-mainnet.g.alchemy.com/v2/other-test-key'
 const RANGES = { 'infura.io': 10, 'publicnode.com': 5 }
 const HEAD = 10_000_000
+const BASE = HISTORY_PURPOSES[8453]!
+const MONAD = HISTORY_PURPOSES[143]!
 /** A window no test run crosses (the cap's windows are clock-aligned: an hour could turn between two reads of a test). */
 const ONE_WINDOW = 2 ** 52
 
@@ -73,7 +76,7 @@ describe('the history cap (unit)', () => {
   })
 
   test('each purpose spends its own window on each provider; spent and wider-than-the-window are told apart; only a later window starts over', () => {
-    const cap = new HistoryCap({ requests: 10 })
+    const cap = new HistoryCap({ requests: 10, purposes: BASE })
     const t = Date.UTC(2026, 11, 21, 10, 15)
     expect(cap.take('principal', 'infura.io', 6n, t)).toBe('ok')
     expect(cap.take('principal', 'infura.io', 5n, t)).toBe('spent')
@@ -82,37 +85,50 @@ describe('the history cap (unit)', () => {
     // Wider than the whole window: no window ever takes it. Below 5 requests a window, every history range is.
     expect(cap.take('principal', 'infura.io', 11n, t)).toBe('too_wide')
     expect(cap.take('principal', 'infura.io', 11n, Date.UTC(2026, 11, 22))).toBe('too_wide')
-    expect(new HistoryCap({ requests: 0 }).take('principal', 'infura.io', 5n, t)).toBe('too_wide')
+    expect(new HistoryCap({ requests: 0, purposes: BASE }).take('principal', 'infura.io', 5n, t)).toBe('too_wide')
     expect(cap.until(t)).toBe(Date.UTC(2026, 11, 21, 11))
     expect(cap.take('principal', 'infura.io', 10n, Date.UTC(2026, 11, 21, 11))).toBe('ok')
     // A clock stepped back an hour does not hand the old window back.
     expect(cap.take('principal', 'infura.io', 1n, t)).toBe('spent')
     expect(cap.firstCapped('principal', 'infura.io', Date.UTC(2026, 11, 21, 11))).toBe(true)
     expect(cap.firstCapped('principal', 'infura.io', Date.UTC(2026, 11, 21, 11))).toBe(false)
-    expect(() => new HistoryCap({ requests: 2.5 })).toThrow()
-    expect(() => new HistoryCap({ requests: -1 })).toThrow()
+    expect(() => new HistoryCap({ requests: 2.5, purposes: BASE })).toThrow()
+    expect(() => new HistoryCap({ requests: -1, purposes: BASE })).toThrow()
   })
 
   test('MAMORU_HISTORY_CAP: a whole number, 0 allowed, unset is the default; anything else refuses the boot', () => {
-    expect(historyCapFromEnv({})).toEqual({ requests: HISTORY_CAP_REQUESTS })
-    expect(historyCapFromEnv({ MAMORU_HISTORY_CAP: '' })).toEqual({ requests: HISTORY_CAP_REQUESTS })
-    expect(historyCapFromEnv({ MAMORU_HISTORY_CAP: '0' })).toEqual({ requests: 0 })
-    expect(historyCapFromEnv({ MAMORU_HISTORY_CAP: ' 12 ' })).toEqual({ requests: 12 })
+    expect(historyCapFromEnv({})).toBe(HISTORY_CAP_REQUESTS)
+    expect(historyCapFromEnv({ MAMORU_HISTORY_CAP: '' })).toBe(HISTORY_CAP_REQUESTS)
+    expect(historyCapFromEnv({ MAMORU_HISTORY_CAP: '0' })).toBe(0)
+    expect(historyCapFromEnv({ MAMORU_HISTORY_CAP: ' 12 ' })).toBe(12)
     for (const v of ['-1', '2.5', '4O', 'many', '1e3']) expect(() => historyCapFromEnv({ MAMORU_HISTORY_CAP: v })).toThrow('MAMORU_HISTORY_CAP')
   })
 
-  test('review round 1 (P1): Base\'s main proxy only; the Monad unit and any other chain get no cap and do not read the knob', () => {
-    expect(historyCapFor(8453, {})).toEqual({ requests: HISTORY_CAP_REQUESTS })
-    expect(historyCapFor(143, {})).toBeNull()
-    expect(historyCapFor(1, {})).toBeNull()
-    expect(historyCapFor(143, { MAMORU_HISTORY_CAP: 'typo' })).toBeNull()
-    expect(() => historyCapFor(8453, { MAMORU_HISTORY_CAP: 'typo' })).toThrow()
+  test('the main proxies of Base and Monad read the knob; any other chain gets no cap', () => {
+    expect(historyCapFor(8453, {})).toEqual({ requests: HISTORY_CAP_REQUESTS, purposes: BASE })
+    expect(historyCapFor(143, {})).toEqual({ requests: HISTORY_CAP_REQUESTS, purposes: MONAD })
+    expect(historyCapFor(1, { MAMORU_HISTORY_CAP: 'typo' })).toBeNull()
+    for (const id of [8453, 143]) expect(() => historyCapFor(id, { MAMORU_HISTORY_CAP: 'typo' })).toThrow()
   })
 
-  test('review round 2 (P1): only the principal scan is capped; engine reviews, decision loops and the display loops (flow-cover) never are', () => {
-    expect([...HISTORY_PURPOSES]).toEqual(['principal'])
-    expect(historyPurpose('principal')).toBe(true)
-    for (const c of [...CLOCK_TOLERANT, 'engine', 'watcher', 'operator', 'relayer', 'armed', 'returns', 'oneauth', 'releases', 'bridge', 'http', 'review', 'reconcile', 'relayers', 'remotes', 'held', 'tail', 'fleet', 'recovery', 'unlabelled']) expect(historyPurpose(c)).toBe(false)
+  test('the principal scan is capped on Base where there is a quota, the search for a lost op on both chains and everywhere; no other loop ever is', () => {
+    expect([BASE, MONAD]).toEqual([{ principal: 'quota', stranded: 'every' }, { stranded: 'every' }])
+    const [base, monad] = [BASE, MONAD].map((purposes) => new HistoryCap({ requests: 10, purposes })) as [HistoryCap, HistoryCap]
+    const quota = [() => true, () => false]
+    expect(quota.map((q) => base.binds('principal', q))).toEqual([true, false])
+    expect(quota.map((q) => monad.binds('principal', q))).toEqual([false, false])
+    for (const cap of [base, monad]) expect(quota.map((q) => cap.binds('stranded', q))).toEqual([true, true])
+    const others = [...CLOCK_TOLERANT, ...COMPONENTS, 'unlabelled'].filter((c) => c !== 'principal' && c !== 'stranded') as Component[]
+    expect(others.length).toBeGreaterThan(20)
+    for (const c of others) for (const cap of [base, monad]) expect(cap.binds(c, () => true)).toBe(false)
+  })
+
+  test('a page of the search for a lost op is history for every provider that serves it: capped, and on Infura still within an hour', () => {
+    const cap = BigInt(HISTORY_CAP_REQUESTS)
+    const on = (chainId: number, range: bigint) => STRANDED_PAGE_BLOCKS[chainId]! / range
+    // Infura takes 10,000 blocks of Base a request, as drpc.org does; Monad's nodes 100, or 1,000.
+    expect(isHistory(on(8453, 10_000n)) && on(8453, 10_000n) * 4n <= cap).toBe(true)
+    for (const range of [100n, 1_000n]) expect(on(143, range)).toBeGreaterThan(cap)
   })
 
   test('a capped refusal is recognised by its code and words however deep a client wrapped it; the words alone, or a provider failure, are not one', () => {
@@ -132,7 +148,7 @@ describe('the proxy caps the principal scan\'s history on every provider with a 
   test('the scan is capped on the upstream, refused without an empty list and without asking the keyless node after it; every other loop never is', async () => {
     const c = chain()
     const metrics = new RpcMetrics(metricsDir())
-    const proxy = startRpcProxy(UP, { fetch: c.fetch, trusted: [], fallbacks: [AFTER], logRanges: RANGES, hypersync: null, budget, metrics, historyCap: { requests: 25, windowMs: ONE_WINDOW } })
+    const proxy = startRpcProxy(UP, { fetch: c.fetch, trusted: [], fallbacks: [AFTER], logRanges: RANGES, hypersync: null, budget, metrics, historyCap: { requests: 25, purposes: BASE, windowMs: ONE_WINDOW } })
     try {
       // 100 blocks at 10 a request: 10 requests, history. Two fit in 25.
       expect((await getLogs(proxy, 'principal', 1_000, 1_099)).result).toEqual([])
@@ -166,7 +182,7 @@ describe('the proxy caps the principal scan\'s history on every provider with a 
 
   test('review round 1 (P1): a range wider than the whole window is refused as such, never told to ask again later', async () => {
     const c = chain()
-    const proxy = startRpcProxy(UP, { fetch: c.fetch, trusted: [], fallbacks: [AFTER], logRanges: RANGES, hypersync: null, budget, historyCap: { requests: 5, windowMs: ONE_WINDOW } })
+    const proxy = startRpcProxy(UP, { fetch: c.fetch, trusted: [], fallbacks: [AFTER], logRanges: RANGES, hypersync: null, budget, historyCap: { requests: 5, purposes: BASE, windowMs: ONE_WINDOW } })
     try {
       const r = await getLogs(proxy, 'principal', 1_000, 1_099)
       expect(r.result).toBeUndefined()
@@ -182,7 +198,7 @@ describe('the proxy caps the principal scan\'s history on every provider with a 
 
   test('review round 1 (P1): keyless trust is unchanged: a node ordered before the capped upstream is asked as always, one after it never; its own failure is returned, not masked', async () => {
     const c = chain({ refuseLogs: [BEFORE] })
-    const proxy = startRpcProxy(UP, { fetch: c.fetch, trusted: [], fallbacks: [BEFORE, AFTER], logRanges: RANGES, hypersync: null, budget, historyCap: { requests: 15, windowMs: ONE_WINDOW } })
+    const proxy = startRpcProxy(UP, { fetch: c.fetch, trusted: [], fallbacks: [BEFORE, AFTER], logRanges: RANGES, hypersync: null, budget, historyCap: { requests: 15, purposes: BASE, windowMs: ONE_WINDOW } })
     try {
       // Uncapped order for 100 blocks: BEFORE (one request), UP (10), AFTER (20). BEFORE refuses, UP serves.
       expect((await getLogs(proxy, 'principal', 1_000, 1_099)).result).toEqual([])
@@ -205,7 +221,7 @@ describe('the proxy caps the principal scan\'s history on every provider with a 
     const c = chain({ down: [UP], refuseLogs: [AFTER] })
     const metrics = new RpcMetrics(metricsDir())
     // 10 requests fit once in 15, not twice.
-    const proxy = startRpcProxy(UP, { fetch: c.fetch, trusted: [], fallbacks: [AFTER], logRanges: RANGES, hypersync: null, budget, metrics, historyCap: { requests: 15, windowMs: ONE_WINDOW } })
+    const proxy = startRpcProxy(UP, { fetch: c.fetch, trusted: [], fallbacks: [AFTER], logRanges: RANGES, hypersync: null, budget, metrics, historyCap: { requests: 15, purposes: BASE, windowMs: ONE_WINDOW } })
     try {
       const r = await getLogs(proxy, 'principal', 1_000, 1_099)
       expect(r.result).toBeUndefined()
@@ -225,7 +241,7 @@ describe('the proxy caps the principal scan\'s history on every provider with a 
     const refusing = chain({ refuseLogs: [UP, BEFORE] })
     const metrics = new RpcMetrics(metricsDir())
     // No keyedLogMaxRequests: the cap alone keeps both keyed endpoints off the range. No range known for UP: one request.
-    const opts = { trusted: [KEYED], fallbacks: [KEYED_IN_FALLBACKS, BEFORE], logRanges: {}, hypersync: null, budget, metrics, historyCap: { requests: 5, windowMs: ONE_WINDOW } }
+    const opts = { trusted: [KEYED], fallbacks: [KEYED_IN_FALLBACKS, BEFORE], logRanges: {}, hypersync: null, budget, metrics, historyCap: { requests: 5, purposes: BASE, windowMs: ONE_WINDOW } }
     let proxy = startRpcProxy(UP, { ...opts, fetch: refusing.fetch })
     try {
       const r = await getLogs(proxy, 'principal', 1_000, 1_099)
@@ -258,16 +274,16 @@ describe('the proxy caps the principal scan\'s history on every provider with a 
     try {
       const c = chain()
       const metrics = new RpcMetrics(metricsDir(), new BudgetBook({ 'infura.io': 900_000 }, {}))
-      let proxy = startRpcProxy(UP, { fetch: c.fetch, trusted: [], fallbacks: [AFTER], logRanges: RANGES, hypersync: null, metrics, historyCap: { requests: 15, windowMs: ONE_WINDOW } })
+      let proxy = startRpcProxy(UP, { fetch: c.fetch, trusted: [], fallbacks: [AFTER], logRanges: RANGES, hypersync: null, metrics, historyCap: { requests: 15, purposes: BASE, windowMs: ONE_WINDOW } })
       try {
-        expect(lines.some((l) => l.includes('history cap 15 requests an hour for principal, on infura.io'))).toBe(true)
+        expect(lines.some((l) => l.includes('history cap 15 requests an hour for principal on infura.io; stranded on every provider'))).toBe(true)
         expect((await getLogs(proxy, 'principal', 1_000, 1_099)).result).toEqual([])
         expect(historyCapped((await getLogs(proxy, 'principal', 1_100, 1_199)).error)).toBe(true)
       } finally {
         proxy.stop()
       }
       const unbudgeted = new RpcMetrics(metricsDir(), new BudgetBook({}, {}))
-      proxy = startRpcProxy(UP, { fetch: c.fetch, trusted: [], fallbacks: [AFTER], logRanges: RANGES, hypersync: null, metrics: unbudgeted, historyCap: { requests: 15, windowMs: ONE_WINDOW } })
+      proxy = startRpcProxy(UP, { fetch: c.fetch, trusted: [], fallbacks: [AFTER], logRanges: RANGES, hypersync: null, metrics: unbudgeted, historyCap: { requests: 15, purposes: BASE, windowMs: ONE_WINDOW } })
       try {
         expect(lines.some((l) => l.includes('the upstream infura.io has no budget'))).toBe(true)
       } finally {
@@ -278,7 +294,7 @@ describe('the proxy caps the principal scan\'s history on every provider with a 
         return null
       }
       const t = chain()
-      proxy = startRpcProxy(UP, { fetch: t.fetch, trusted: [], fallbacks: [AFTER], logRanges: RANGES, hypersync: null, budget: throwing, historyCap: { requests: 5, windowMs: ONE_WINDOW } })
+      proxy = startRpcProxy(UP, { fetch: t.fetch, trusted: [], fallbacks: [AFTER], logRanges: RANGES, hypersync: null, budget: throwing, historyCap: { requests: 5, purposes: BASE, windowMs: ONE_WINDOW } })
       try {
         expect(historyCapped((await getLogs(proxy, 'principal', 1_000, 1_099)).error)).toBe(true)
         expect(t.logsCalls[UP] ?? 0).toBe(0)
@@ -288,6 +304,26 @@ describe('the proxy caps the principal scan\'s history on every provider with a 
     } finally {
       console.log = log
       console.warn = warn
+    }
+  })
+
+  test('the search for a lost op is capped on every provider, one with no quota too, and is told so; what is left of a window still serves', async () => {
+    const c = chain()
+    const proxy = startRpcProxy(UP, { fetch: c.fetch, trusted: [], fallbacks: [AFTER], logRanges: RANGES, hypersync: null, budget: null, historyCap: { requests: 25, purposes: MONAD, windowMs: ONE_WINDOW } })
+    try {
+      for (const from of [1_000, 1_100]) expect((await getLogs(proxy, 'stranded', from, from + 99)).result).toEqual([])
+      const capped = await getLogs(proxy, 'stranded', 1_200, 1_299)
+      expect(capped.result).toBeUndefined()
+      expect([historyCapped(capped.error), historyTooWide(capped.error)]).toEqual([true, false])
+      // A page as wide as the search asks for, with no HyperSync: refused whole, and nobody is asked.
+      const wide = await getLogs(proxy, 'stranded', 1_200, 101_199)
+      expect(historyTooWide(wide.error)).toBe(true)
+      expect(c.logsCalls).toEqual({ [UP]: 20 })
+      expect((await getLogs(proxy, 'stranded', 1_200, 1_249)).result).toEqual([])
+      expect((await getLogs(proxy, 'operator', 1_200, 1_299)).result).toEqual([])
+      expect(c.logsCalls).toEqual({ [UP]: 35 })
+    } finally {
+      proxy.stop()
     }
   })
 

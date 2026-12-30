@@ -12899,7 +12899,8 @@ export class Operator {
     const key = acc.accountKey
     const running = this.settling.get(key)
     if (running) return running
-    const pass = this.settlePass(acc, at).finally(() => this.settling.delete(key))
+    // Its own purpose, whoever asks: its history reads are capped, and a page over the cap waits (history-cap.ts).
+    const pass = scoped('stranded', () => this.settlePass(acc, at)).finally(() => this.settling.delete(key))
     this.settling.set(key, pass)
     return pass
   }
