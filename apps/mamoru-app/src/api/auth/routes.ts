@@ -66,8 +66,8 @@ signIn.post('/signin', async (c) => {
   if (await secondPasskeyLive(db)) {
     const { signer, unread } = await signerOf(c, credentialId)
     const { account, why } = await verifyOwner(db, a, { challenge: opened.challenge, origin, rpId }, signer?.row ?? null, signingKey(db, signer, !unread))
-    // Nobody is told apart while the owners cannot be read (signer.ts), and no failure is counted for anyone.
-    if (unread === 'all' || (unread === 'home' && !why)) return tryAgain(c)
+    // The owners cannot be read (signer.ts): only whoever holds the passkey is told, and anyone else is refused as always.
+    if (unread && !why) return tryAgain(c)
     if (why || !account) return signInRefused(c, a, !!signer, why)
     return signedIn(c, signer!, backupFlagsOf(authenticatorData))
   }

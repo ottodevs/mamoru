@@ -3,6 +3,7 @@ import { createHmac } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { zeroAddress } from 'viem'
+import { privateKeyToAccount } from 'viem/accounts'
 import type { Address } from '@mamoru/domain'
 import { metricsSignature } from '@mamoru/operator-auth'
 import { secondPasskeyLive } from '../../src/api/accounts/approver.ts'
@@ -20,7 +21,8 @@ import { approval, K1, K2, K3, SHARED, world, type Key } from './second-passkey-
 const guardianRecoveryFor = async (db: Parameters<typeof guardianRecoveryOffered>[0], account: Parameters<typeof accountFlagsFor>[2]) => (await guardianRecoveryOffered(db, account.env === 'beta' ? 'beta' : 'prod'))?.(account) ?? false
 
 // otto/mamoru#613 (spec 018 RC-08, RC-09), behind second_passkey_live: a passkey signs in when it is an owner of the home
-// Safe now. Unknown, removed and wrong get one answer after the same work; a removal ends the account's sessions.
+// Safe now. Unknown, removed and wrong get one answer; a removal ends the account's sessions. An account whose signers never
+// changed signs in with no chain read (otto/mamoru#660).
 
 type W = ReturnType<typeof world>
 const FAILED = { error: 'Sign-in failed.', code: 'AUTH_SIGNIN_FAILED' }
@@ -39,6 +41,8 @@ const removeK1 = (w: W) => (w.chain[8453] = { owners: [K2.proxy], nonce: 4n })
 const removeK2 = (w: W) => (w.chain[8453] = { owners: [SHARED], nonce: 4n })
 const DAY = 24 * 3600_000
 const WALLET = '0x5a7e00000000000000000000000000000000aaaa' as Address
+/** One read of the owners, by the two providers. */
+const TWO = ['base-rpc1.test eth_call', 'base-rpc2.test eth_call']
 const lower = (...owners: string[]) => owners.map((o) => o.toLowerCase()).sort()
 const m0056 = () => readFileSync(join(import.meta.dir, '../../../../migrations/d1/0056_credential_once_and_session_owners_block.sql'), 'utf8').split('\n')
 /** The query of the header of migration 0056, run before the file: every credential id that is named twice. */
@@ -266,8 +270,8 @@ describe('a recovery asked for twice with the same new passkey', () => {
   })
 })
 
-describe('RC-09: unknown, removed and wrong are one answer after one amount of work', () => {
-  test('same status, body, statements and chain reads', async () => {
+describe('RC-09: unknown, removed and wrong are one answer', () => {
+  test('same status, body and statements; the owners are read for the two that name an account whose signers changed', async () => {
     const w = await both()
     removeK1(w)
     const removed = await w.signIn(K1)
@@ -275,24 +279,27 @@ describe('RC-09: unknown, removed and wrong are one answer after one amount of w
     const wrong = await w.signIn(K3, { as: K2.credentialId })
     for (const r of [removed, unknown, wrong]) {
       expect([r.status, r.body, r.cookie]).toEqual([401, FAILED, null])
-      expect(r.cost).toEqual(unknown.cost)
+      expect(r.cost.statements).toBe(unknown.cost.statements)
     }
-    expect(unknown.cost.reads).toEqual(['base-rpc1.test eth_call', 'base-rpc2.test eth_call'])
+    expect([removed.cost.reads, wrong.cost.reads, unknown.cost.reads]).toEqual([TWO, TWO, []])
   })
 
-  test('RCS-15: with one provider or none answering, everyone gets the same "try again" and nobody is counted', async () => {
+  test('RCS-15: with one provider or none answering, whoever holds a passkey of the account is told to try again, removed or not; a wrong assertion and an unknown one get one refusal', async () => {
     const w = await both()
+    const counters = () => w.h.db.raw.query('SELECT (SELECT passkey_sign_count FROM accounts) AS k1, (SELECT sign_count FROM second_passkeys) AS k2').get()
+    const before = counters()
     for (const down of ['base-rpc', 'base-rpc2']) {
       w.broken.clear()
       w.broken.set(down, 'down')
-      const answers = [await w.signIn(K1), await w.signIn(K3), await w.signIn(K3, { as: K1.credentialId })]
-      for (const r of answers) expect([r.status, r.body, r.cookie, r.cost]).toEqual([503, AGAIN, null, answers[1]!.cost])
+      for (const r of [await w.signIn(K1, { signCount: 9 }), await w.signIn(K2, { signCount: 9 })]) expect([r.status, r.body, r.cookie]).toEqual([503, AGAIN, null])
+      for (const r of [await w.signIn(K3), await w.signIn(K3, { as: K1.credentialId }), await w.signIn(K3, { as: K2.credentialId })]) expect([r.status, r.body, r.cookie]).toEqual([401, FAILED, null])
       removeK1(w)
       const removed = await w.signIn(K1)
-      expect([removed.status, removed.body, removed.cost]).toEqual([503, AGAIN, answers[1]!.cost])
+      expect([removed.status, removed.body, removed.cookie]).toEqual([503, AGAIN, null])
       w.chain[8453] = { owners: [K2.proxy, SHARED], nonce: 3n }
     }
-    expect(w.h.db.raw.query("SELECT COUNT(*) AS n FROM auth_rate WHERE key LIKE 'cred:%'").get()).toEqual({ n: 0 })
+    // Nothing was decided, so nothing is kept.
+    expect([counters(), w.epoch(), w.kept()]).toEqual([before, 0, null])
     w.broken.clear()
     expect((await w.signIn(K1)).status).toBe(200)
   })
@@ -308,7 +315,7 @@ describe('RC-09: unknown, removed and wrong are one answer after one amount of w
     const unknown = await w.signIn(K3)
     expect([unknown.status, unknown.body]).toEqual([401, FAILED])
     // K1 is on no provider's list. K2 is, and this assertion is not its own.
-    for (const r of [await w.signIn(K1), await w.signIn(K3, { as: K1.credentialId }), await w.signIn(K3, { as: K2.credentialId })]) expect([r.status, r.body, r.cost]).toEqual([401, FAILED, unknown.cost])
+    for (const r of [await w.signIn(K1), await w.signIn(K3, { as: K1.credentialId }), await w.signIn(K3, { as: K2.credentialId })]) expect([r.status, r.body, r.cost.statements]).toEqual([401, FAILED, unknown.cost.statements])
     // K1 back on one provider that is behind: it may be an owner, so it is told to try again too.
     w.broken.set('base-rpc2', [K2.proxy, SHARED])
     expect((await w.signIn(K1)).body).toEqual(AGAIN)
@@ -345,6 +352,132 @@ describe('RC-09: unknown, removed and wrong are one answer after one amount of w
     w.flag('second_passkey_live')
     w.broken.set('base-rpc1', 'down')
     expect((await w.signIn(K1)).status).toBe(200)
+  })
+})
+
+describe('RCS-72: an account whose signers never changed signs in as it did before the flag', () => {
+  /** An account Mamoru never changed a signer of, with no provider answering. */
+  async function plain(down = true): Promise<W> {
+    const w = world()
+    await w.open()
+    w.flag('second_passkey_live')
+    w.flag('approve_any_passkey')
+    if (down) w.broken.set('base-rpc', 'down')
+    return w
+  }
+  const run = (w: W, sql: string, ...args: (string | number)[]) => w.h.db.raw.query(sql).run(...args)
+  const ownerSet = (w: W, backup: string, owners: string[] | null, accountKey = w.id.accountKey) =>
+    w.h.db.raw.query("INSERT INTO account_owner_sets (account_key, backup, backup_kind, verified_at, updated_at, owners_json) VALUES (?, ?, 'wallet', 'x', 'x', ?)").run(accountKey, backup, owners && JSON.stringify(owners))
+
+  test('with no provider answering, and with no chain read: by a sign-in, by a support link, and at the renewal of a day-old session', async () => {
+    const w = await plain()
+    const k1 = await w.signIn(K1)
+    expect([k1.status, k1.cost.reads, (await w.session(k1.cookie!)).body.accountKey]).toEqual([200, [], w.id.accountKey])
+    const link = await w.support(K1)
+    expect([link.status, (await w.session(link.cookie!)).status, w.reads]).toEqual([200, 200, []])
+    w.pass(DAY + 1000)
+    const s = await w.session(k1.cookie!)
+    expect([s.status, w.epoch(), s.setCookie?.split('=')[0]]).toEqual([200, 0, '__Host-mamoru_session'])
+  })
+
+  test('an unknown passkey, and a wrong one under its credential id, get the refusal of always after the same work', async () => {
+    const w = await plain()
+    const [unknown, wrong] = [await w.signIn(K3), await w.signIn(K3, { as: K1.credentialId })]
+    for (const r of [unknown, wrong]) expect([r.status, r.body, r.cookie, r.cost]).toEqual([401, FAILED, null, unknown.cost])
+    expect(w.reads).toEqual([])
+  })
+
+  test('its set as it was created, with a second owner too, is no change', async () => {
+    const w = await plain()
+    // However its addresses are written.
+    run(w, 'UPDATE accounts SET owners_json = ?', JSON.stringify([K2.proxy, SHARED]))
+    ownerSet(w, K2.proxy.toLowerCase(), [K2.proxy.toLowerCase(), SHARED.toLowerCase()])
+    const k1 = await w.signIn(K1)
+    expect([k1.status, k1.cost.reads]).toEqual([200, []])
+  })
+
+  test("another account's changes are not its own", async () => {
+    const w = await plain()
+    const other = '5a7e'.repeat(16)
+    run(w, "INSERT INTO account_owner_removals (account_key, owner, owners_before, state, named_at, updated_at) VALUES (?, ?, '[]', 'done', 'x', 'x')", other, WALLET)
+    ownerSet(w, WALLET, null, other)
+    w.second(K2, other)
+    w.recovery(K3, other)
+    run(w, "INSERT INTO recovery_requests (chain_id, safe, execute_after, account_key, started_at, new_owners, status, first_seen_at, updated_at) VALUES (8453, ?, 1, ?, 1, '[]', 'pending', 'x', 'x')", WALLET, other)
+    expect((await w.signIn(K1)).status).toBe(200)
+  })
+
+  const CHANGES: Record<string, (w: W) => unknown> = {
+    'an add that was prepared': (w) => ownerSet(w, WALLET, null),
+    'an add over the set it was created with': (w) => ownerSet(w, K2.proxy, [SHARED]),
+    'an owner set other than the one it was created with': (w) => ownerSet(w, SHARED, [SHARED, WALLET]),
+    'a second passkey': (w) => w.second(),
+    'a second passkey alone': (w) => (w.second(), run(w, 'DELETE FROM account_owner_sets')),
+    'a removal that was prepared': (w) => run(w, "INSERT INTO account_owner_removals (account_key, owner, owners_before, state, named_at, updated_at) VALUES (?, ?, '[]', 'named', 'x', 'x')", w.id.accountKey, WALLET),
+    'a recovery that named its new passkey': (w) => w.recovery(K2),
+    'a recovery seen on chain': (w) => run(w, "INSERT INTO recovery_requests (chain_id, safe, execute_after, account_key, started_at, new_owners, status, first_seen_at, updated_at) VALUES (8453, ?, 1, ?, 1, '[]', 'pending', 'x', 'x')", w.address.toLowerCase(), w.id.accountKey),
+    'owners that a reader saw change': (w) => run(w, 'UPDATE accounts SET session_owners = ?', JSON.stringify(lower(SHARED, WALLET))),
+  }
+  for (const [what, change] of Object.entries(CHANGES))
+    test(`RCS-73: from ${what} on, the chain decides: "try again" while it cannot be read, no renewal, and a first passkey that is gone stays out`, async () => {
+      const w = await plain(false)
+      const cookie = (await w.signIn(K1)).cookie!
+      expect(w.reads).toEqual([])
+      change(w)
+      w.broken.set('base-rpc', 'down')
+      expect([(await w.signIn(K1)).body, (await w.support(K1)).body]).toEqual([AGAIN, AGAIN])
+      w.pass(DAY + 1000)
+      const s = await w.session(cookie)
+      expect([s.status, s.setCookie]).toEqual([200, null])
+      w.broken.clear()
+      const k1 = await w.signIn(K1)
+      expect([k1.status, k1.cost.reads]).toEqual([200, TWO])
+      w.chain[8453] = { owners: [WALLET], nonce: 9n }
+      expect((await w.signIn(K1)).body).toEqual(FAILED)
+    })
+
+  test('the add of an owner through the app is on record before its passkey can sign it', async () => {
+    const w = await plain(false)
+    const wallet = privateKeyToAccount(`0x${'5a7e'.repeat(16)}`)
+    const c = (await w.post('/backup-owner/challenge', { address: wallet.address, kind: 'wallet' })).body as { nonce: string; message: string }
+    expect((await w.signIn(K1)).cost.reads).toEqual([])
+    const p = await w.post('/backup-owner/prepare', { nonce: c.nonce, proof: { kind: 'wallet', address: wallet.address, message: c.message, signature: await wallet.signMessage({ message: c.message }) } })
+    expect(p.status).toBe(200)
+    expect((await w.signIn(K1)).cost.reads).toEqual(TWO)
+  })
+
+  test('a challenge of a recovery that names nobody yet is no change', async () => {
+    const w = await plain()
+    run(w, "INSERT INTO guardian_recovery_challenges (nonce, account_key, issued_at, expires_at) VALUES (?, ?, 'x', 1)", 'n'.repeat(43), w.id.accountKey)
+    expect((await w.signIn(K1)).status).toBe(200)
+  })
+
+  test('an owner added and removed through Mamoru, back to the set it was created with: the chain goes on deciding', async () => {
+    const w = await both({ any: true })
+    expect((await removal(w, (await w.signIn(K1)).cookie!)).status).toBe(200)
+    expect(w.h.db.raw.query('SELECT (SELECT COUNT(*) FROM account_owner_sets) AS sets, (SELECT COUNT(*) FROM second_passkeys) AS keys').get()).toEqual({ sets: 0, keys: 0 })
+    run(w, 'UPDATE accounts SET session_owners = NULL')
+    w.broken.set('base-rpc', 'down')
+    expect((await w.signIn(K1)).body).toEqual(AGAIN)
+  })
+
+  test('RCS-74: its passkey removed outside Mamoru, which has no record of it: it signs in until its session is a day old, and then no more', async () => {
+    const w = await plain(false)
+    w.chain[8453] = { owners: [WALLET], nonce: 9n }
+    const k1 = await w.signIn(K1)
+    expect([k1.status, k1.cost.reads]).toEqual([200, []])
+    w.pass(DAY + 1000)
+    expect((await w.session(k1.cookie!)).status).toBe(401)
+    expect([w.epoch(), w.kept()]).toEqual([1, lower(WALLET)])
+    expect((await w.signIn(K1)).body).toEqual(FAILED)
+  })
+
+  test('the same, once the Security panel is opened', async () => {
+    const w = await plain(false)
+    w.chain[8453] = { owners: [WALLET], nonce: 9n }
+    const k1 = (await w.signIn(K1)).cookie!
+    expect((await w.guardian(k1)).status).toBe(200)
+    expect([(await w.session(k1)).status, (await w.signIn(K1)).body]).toEqual([401, FAILED])
   })
 })
 

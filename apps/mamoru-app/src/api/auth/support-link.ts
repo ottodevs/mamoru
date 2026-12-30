@@ -138,7 +138,7 @@ supportSignIn.post('/signin', async (c) => {
   const row = state ? (linked && !state.replaced && !state.ambiguous ? linked : null) : (signer?.row ?? null)
   const { account, why } = await verifyOwner(db, a, { challenge: opened.challenge, origin, rpId }, row, signer ? signingKey(db, signer, !read?.unread) : undefined)
   // The owners could not be read (signer.ts): the link keeps its attempts.
-  if (read?.unread === 'all' || (read?.unread === 'home' && !why)) return tryAgain(c)
+  if (read?.unread && !why) return tryAgain(c)
 
   // Spent in the same request that signs in: a second valid assertion for this link finds it used.
   const spent =

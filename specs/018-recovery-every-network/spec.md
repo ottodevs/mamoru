@@ -87,12 +87,20 @@ which can then do everything the first passkey did.
   network and Safe, not as one list for the account.
 - **RC-08** A passkey signs in when it is an owner of the home. It counts as a signing method once RC-02 to RC-06 hold
   on every Safe of the account, and not before.
-- **RC-09** Sign-in reads the home's owners for every credential, the creation passkey too. An unknown credential, a
-  removed one and a wrong assertion get the same answer, after the same work while the first two providers agree, and a
-  credential named by two accounts signs in to neither. Two providers must give the same owners; a further one is asked
-  only when the first two do not. When fewer than two answer, everyone gets the same "try again". When no two agree,
-  that is about one home, which an unknown credential does not have: "try again" goes only to whoever proved to hold a
-  passkey that at least one of them lists as an owner, and anyone else gets the refusal of an unknown credential. A home
+- **RC-09** Sign-in reads the home's owners, for the creation passkey too, when Mamoru has a record that they changed or
+  that a change was asked for: an owner added or removed, a recovery, or owners it saw change on chain. Such a record is
+  written before the transaction can be signed, and the record of a change that was made is never taken back. Every other
+  account has its creation owners as far as Mamoru knows, and signs in with no chain read: who never used a second passkey or a
+  recovery never waits for a provider to sign in (otto/mamoru#660).
+  *Accepted:* an owner removed outside Mamoru, on an account with no record, still signs in until the Worker next reads
+  the owners there (the Security panel, or the daily renewal of a session). A session moves no money. What does is
+  checked against the chain every time: an approval by the operator, the choice of a strategy by the Worker.
+  An unknown credential, a removed one and a wrong assertion get the same answer, and a credential named by two accounts
+  signs in to neither. Two providers must give the same owners; a further one is asked only when the first two do not.
+  When no two agree, or fewer than two answer, "try again" goes only to whoever proved to hold a passkey that may be an
+  owner: one that a provider lists, or any that the account names when too few answered. Anyone else gets the refusal of
+  an unknown credential. *Accepted:* the time of a refusal tells whoever knows a credential id that its account has such
+  a record; a credential id is a random value that no answer of Mamoru gives to someone else. A home
   not deployed yet has its creation owners. The owners kept with the account carry the block they were read at, and an
   answer from an earlier block counts as no answer: a provider that is behind neither lets a removed passkey back in nor
   ends the sessions of an account that just added one. D1 itself refuses a credential id that another account, sign-up,
@@ -100,7 +108,8 @@ which can then do everything the first passkey did.
   A signer that is gone ends the account's sessions and its open support links. When Mamoru made the removal and saw it
   land, at once, except on the device that approved it. Otherwise when the Worker next reads the owners (a sign-in, the
   Security panel, or the daily renewal of a session), on every device. A session whose owners cannot be read at its
-  renewal is not renewed: it goes on until its own end, 30 days after it was last issued.
+  renewal is not renewed: it goes on until its own end, 30 days after it was last issued. That of an account with no
+  record is renewed all the same.
 
 ### The file on every Safe
 

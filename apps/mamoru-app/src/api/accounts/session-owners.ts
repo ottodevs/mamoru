@@ -30,6 +30,23 @@ const HELD = 'SELECT account_key, user_id, address, owners_json, session_owners,
 
 export const heldOf = (db: Db, accountKey: string): Promise<Held | null> => db.prepare(`${HELD} account_key = ?`).bind(accountKey).first<Held>()
 
+/**
+ * SQL, of a row of `accounts`: Mamoru has a record that the home's signers changed, or that a change of them was asked for
+ * (otto/mamoru#660, spec 018 RC-09). Each is written before the transaction that makes the change can be signed: the add of
+ * an owner (account_owner_sets), a removal (account_owner_removals), a recovery (guardian_recovery_challenges); or once it
+ * was seen on chain, when it was made outside Mamoru: a recovery (recovery_requests) and an owner that came or went
+ * (session_owners). The set an account was created with has a row in account_owner_sets too, and that is no change. What is
+ * written another way than expected reads as a change: the chain is asked, and it decides.
+ */
+export const SIGNERS_MOVED = `(accounts.session_owners IS NOT NULL
+  OR EXISTS (SELECT 1 FROM account_owner_sets s WHERE s.account_key = accounts.account_key AND (instr(lower(accounts.owners_json), lower(s.backup)) = 0 OR lower(COALESCE(s.owners_json, accounts.owners_json)) != lower(accounts.owners_json)))
+  OR EXISTS (SELECT 1 FROM second_passkeys p WHERE p.account_key = accounts.account_key)
+  OR EXISTS (SELECT 1 FROM account_owner_removals r WHERE r.account_key = accounts.account_key)
+  OR EXISTS (SELECT 1 FROM guardian_recovery_challenges g WHERE g.account_key = accounts.account_key AND g.new_owner IS NOT NULL)
+  OR EXISTS (SELECT 1 FROM recovery_requests q WHERE q.account_key = accounts.account_key))`
+
+const signersMoved = async (db: Db, accountKey: string): Promise<boolean> => !!(await db.prepare(`SELECT ${SIGNERS_MOVED} AS moved FROM accounts WHERE account_key = ?`).bind(accountKey).first<{ moved: number }>())?.moved
+
 const setOf = (owners: readonly string[]): string[] => [...new Set(owners.map((o) => o.toLowerCase()))].sort()
 const keptSet = (h: Held): string[] => setOf(h.session_owners ? (JSON.parse(h.session_owners) as string[]) : ownersOf(h))
 /** Whether `owner` is in the set the open sessions were issued under. */
@@ -144,7 +161,9 @@ export async function sessionEpochOf(db: Db, userId: string): Promise<number> {
 
 /**
  * The epoch a session of `userId` needs to be renewed, once the owners of its home were read again. `epoch`: the one it
- * needs now, and the answer while the flag is off. Null: not known, so it is not renewed and goes on until its own end.
+ * needs now, and the answer while the flag is off. Null: not known, so it is not renewed and goes on until its own end. Owners
+ * that could not be read stop no renewal for an account whose signers never changed (SIGNERS_MOVED): it is renewed as before
+ * the flag. This read is what finds a signer removed outside Mamoru there, and from then on the account has a record of it.
  */
 export async function renewalEpoch(env: Env, fetcher: ChainFetch, chainId: number, userId: string, epoch: number): Promise<number | null> {
   try {
@@ -153,7 +172,10 @@ export async function renewalEpoch(env: Env, fetcher: ChainFetch, chainId: numbe
     let needed = epoch
     for (const h of homes) {
       const read = await readOwnersTwice(fetcher, ownerRpcUrls(env, chainId), chainId, h.address, h.session_owners_block ?? 0)
-      if (read.kind === 'unread') return null
+      if (read.kind === 'unread') {
+        if (await signersMoved(env.DB, h.account_key)) return null
+        continue
+      }
       const e = read.kind === 'safe' ? await sessionsUnder(env.DB, h, read, false) : h.epoch
       if (e === null) return null
       needed = Math.max(needed, e)
