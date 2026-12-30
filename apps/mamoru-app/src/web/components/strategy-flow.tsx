@@ -167,8 +167,8 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, from, onClose }
       check={shown}
       onRetry={() => void retry()}
       onLook={(s, now) => {
-        // Asked for a while ago: another one is on its way before the review shows it.
-        const old = s ? qc.getQueryData<Asked>(keyOf(s)) : undefined
+        // Asked for a while ago: another one is on its way before the review shows it. Not before: nobody may sign it.
+        const old = s && now ? qc.getQueryData<Asked>(keyOf(s)) : undefined
         if (old && !signing && Date.now() >= old.askedAt + RENEW_MS) void qc.resetQueries({ queryKey: keyOf(s), exact: true })
         setReview(s)
         setReviewing(now)

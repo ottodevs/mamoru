@@ -11,7 +11,7 @@ export const strategyNow: Mix = { vault: 5000, pools: 5000, bitcoin: 0, idle: 0 
 export const strategyVault: StrategyVault = { label: 'Morpho · Gauntlet USDC Prime', ratePct: 4.61 }
 
 const COSTS: Record<StrategyCost['state'], StrategyCost> = { ready: { state: 'ready', usdc: '1.84' }, loading: { state: 'loading' }, unavailable: { state: 'unavailable' } }
-/** `late`: what is signed is read once the page hears `bench-ready`. `warn`: it comes with something to read first. */
+/** `late`: what is signed is read once the page hears `bench-ready`. On `bench-cost` the cost is another one. `warn`: it comes with something to read first. */
 type Bench = { scene: StrategyScene; pick?: StrategyId; cost: StrategyCost['state']; refuse?: boolean; vault?: StrategyVault; late?: boolean; warn?: boolean }
 
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms))
@@ -22,6 +22,12 @@ export function StrategiesBench({ start = null }: { start?: Bench | null }) {
   /** What the stage asked for: approvals started, the ones it called off, and whether a browser would have shown the passkey. */
   const [asked, setAsked] = useState({ approvals: 0, aborted: 0, gesture: false })
   const [here, setHere] = useState(!start?.late)
+  const [dearer, setDearer] = useState(false)
+  useEffect(() => {
+    const more = () => setDearer(true)
+    window.addEventListener('bench-cost', more)
+    return () => window.removeEventListener('bench-cost', more)
+  }, [])
   useEffect(() => {
     if (here) return
     const come = () => setHere(true)
@@ -58,7 +64,7 @@ export function StrategiesBench({ start = null }: { start?: Bench | null }) {
         onKeep={() => undefined}
         now={strategyNow}
         vault={bench?.vault ?? strategyVault}
-        cost={COSTS[cost]}
+        cost={dearer && cost === 'ready' ? { state: 'ready', usdc: '2.10' } : COSTS[cost]}
         check={here ? { state: 'ready', of: 'bench', ...(bench?.warn ? { warning: strategiesCopy.review.pauseEnds } : {}) } : { state: 'loading' }}
         onRetry={() => {
           setCost('loading')

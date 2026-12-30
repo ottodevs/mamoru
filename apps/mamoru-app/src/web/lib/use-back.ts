@@ -28,7 +28,7 @@ const LOCK_PX = 10
 /** Let go past this part of the width, or this fast (px per ms), it goes back. */
 const FAR = 0.35
 const FAST = 0.4
-type Swipe = { id: number; x: number; y: number; on: boolean; dx: number; last: { x: number; t: number }; v: number }
+type Swipe = { el: HTMLElement; id: number; x: number; y: number; on: boolean; dx: number; last: { x: number; t: number }; v: number }
 
 /** What was under the finger and does not take a swipe: an approval is held there. */
 const HELD = '[data-hold]'
@@ -43,12 +43,19 @@ export function useSwipeBack(enabled: boolean, onBack: () => void) {
     swipe.current = null
     el.style.transition = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'none' : 'transform 260ms var(--e-out)'
     el.style.transform = ''
+    // Only for the way home: the step has a transition of its own for when it leaves.
+    setTimeout(() => (swipe.current ? undefined : (el.style.transition = '')), 300)
   }
+  // Turned off under a finger: the step goes home by itself.
+  useEffect(() => {
+    if (!enabled && swipe.current?.on) settle(swipe.current.el)
+    if (!enabled) swipe.current = null
+  }, [enabled])
   if (!enabled) return {}
   return {
     onPointerDown: (e: PointerEvent<HTMLElement>) => {
       if (e.pointerType !== 'touch' || !e.isPrimary || (e.target as Element).closest(HELD)) return
-      swipe.current = { id: e.pointerId, x: e.clientX, y: e.clientY, on: false, dx: 0, last: { x: e.clientX, t: e.timeStamp }, v: 0 }
+      swipe.current = { el: e.currentTarget, id: e.pointerId, x: e.clientX, y: e.clientY, on: false, dx: 0, last: { x: e.clientX, t: e.timeStamp }, v: 0 }
     },
     onPointerMove: (e: PointerEvent<HTMLElement>) => {
       const s = swipe.current
@@ -73,15 +80,20 @@ export function useSwipeBack(enabled: boolean, onBack: () => void) {
     onPointerUp: (e: PointerEvent<HTMLElement>) => {
       const s = swipe.current
       if (s?.id !== e.pointerId) return
+      if (!s.on) return void (swipe.current = null)
       const el = e.currentTarget
       // A finger that stopped before it was lifted has no speed left.
       const v = e.timeStamp - s.last.t > 80 ? 0 : s.v
-      if (!s.on || !(s.dx > el.clientWidth * FAR || (v > FAST && s.dx > LOCK_PX))) return settle(el)
+      if (!(s.dx > el.clientWidth * FAR || (v > FAST && s.dx > LOCK_PX))) return settle(el)
       swipe.current = null
       // It leaves from where the finger left it.
       el.style.transition = ''
       onBack()
     },
-    onPointerCancel: (e: PointerEvent<HTMLElement>) => (swipe.current?.id === e.pointerId ? settle(e.currentTarget) : undefined),
+    onPointerCancel: (e: PointerEvent<HTMLElement>) => {
+      if (swipe.current?.id !== e.pointerId) return
+      if (swipe.current.on) settle(e.currentTarget)
+      swipe.current = null
+    },
   }
 }

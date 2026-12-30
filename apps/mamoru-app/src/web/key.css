@@ -103,7 +103,7 @@
     opacity: 1;
   }
 }
-.k:not(:disabled):active .k-f {
+.k:not(:disabled, [data-off]):active .k-f {
   transform: translateY(var(--deep));
   transition: transform var(--t-press) var(--e-out);
 }

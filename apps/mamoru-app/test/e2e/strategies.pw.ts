@@ -194,6 +194,61 @@ test('pressed while it is still being read, it answers at once, and its time cou
   await expect(bench).toHaveAttribute('data-gesture', 'true')
 })
 
+test('what the review says changes under a hold: it lets go, and that cost is read before another one', async ({ page }) => {
+  await open(page, '?scene=review&pick=mix')
+  const bench = page.getByTestId('strategies-bench')
+  await page.waitForTimeout(700)
+  const b = (await button(page).boundingBox())!
+  await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2)
+  await page.mouse.down()
+  await expect(button(page)).toHaveAttribute('data-hold', 'full')
+  await page.evaluate(() => void window.dispatchEvent(new Event('bench-cost')))
+  await expect(page.getByText('≈ 2.10 USDC')).toBeVisible()
+  await expect(button(page)).toHaveAttribute('data-hold', 'idle')
+  await page.mouse.up()
+  await expect(bench).toHaveAttribute('data-approvals', '0')
+})
+
+test('a page that was busy hears the finger late: only the time it was held counts', async ({ page }) => {
+  await open(page, '?scene=review&pick=mix')
+  await page.waitForTimeout(700)
+  // An event is stamped when it is made: this finger leaves at once, and is heard after a second and a half.
+  const press = (late: boolean) =>
+    button(page).evaluate(async (b: HTMLElement, late) => {
+      const r = b.getBoundingClientRect()
+      const at = (type: string) =>
+        new PointerEvent(type, { bubbles: true, pointerId: 7, pointerType: 'touch', isPrimary: true, width: 20, height: 20, pressure: 0.5, clientX: r.x + r.width / 2, clientY: r.y + r.height / 2 })
+      const wait = () => new Promise((go) => setTimeout(go, 1500))
+      b.dispatchEvent(at('pointerdown'))
+      const early = at('pointerup')
+      await wait()
+      b.dispatchEvent(late ? early : at('pointerup'))
+    }, late)
+  const bench = page.getByTestId('strategies-bench')
+  await press(true)
+  await page.waitForTimeout(100)
+  await expect(bench).toHaveAttribute('data-approvals', '0')
+  await press(false)
+  await expect(bench).toHaveAttribute('data-approvals', '1')
+})
+
+test('a review that was left lets go of its hold, also when it comes back at once', async ({ page }) => {
+  await open(page, '?scene=review&pick=mix')
+  const bench = page.getByTestId('strategies-bench')
+  await page.waitForTimeout(700)
+  const b = (await button(page).boundingBox())!
+  await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2)
+  await page.mouse.down()
+  await expect(button(page)).toHaveAttribute('data-hold', 'full')
+  await page.getByTestId('strategies-back').evaluate((e: HTMLElement) => e.click())
+  await page.getByTestId('strategies-continue').evaluate((e: HTMLElement) => e.click())
+  await expect(stage(page)).toHaveAttribute('data-scene', 'review')
+  await expect(button(page)).toHaveAttribute('data-hold', 'idle')
+  await page.mouse.up()
+  await page.waitForTimeout(100)
+  await expect(bench).toHaveAttribute('data-approvals', '0')
+})
+
 test('what comes with a warning lets go of a press that was waiting for it', async ({ page }) => {
   await open(page, '?scene=review&pick=mix&late&warn')
   await page.waitForTimeout(700)

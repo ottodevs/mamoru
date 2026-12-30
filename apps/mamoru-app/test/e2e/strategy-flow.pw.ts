@@ -375,6 +375,10 @@ test('what is signed is asked for once a strategy is picked, once for each, and 
   await page.clock.fastForward('03:30')
   await page.waitForTimeout(300)
   expect(await asked()).toHaveLength(2)
+  // Closed and opened again on the choice, the old one is picked: still nothing, until its review.
+  await card('mix').click()
+  await page.waitForTimeout(400)
+  expect(await asked()).toHaveLength(2)
   // Too old to be signed: another one, and only that one.
   await page.getByTestId('strategies-continue').click()
   await expect(approve(page)).toBeEnabled()

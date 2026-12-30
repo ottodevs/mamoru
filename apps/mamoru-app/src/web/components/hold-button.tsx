@@ -27,24 +27,26 @@ type HoldButtonProps = {
   waiting: string | null
   /** There is nothing to approve, and nothing on its way. */
   disabled?: boolean
-  /** What it approves. A press over another one is let go: the owner reads it, and holds again. */
+  /** What it approves, as it is on screen. A press over another one is let go: the owner reads it, and holds again. */
   of?: string
+  /** Its scene is the one on stage. On its way out it lets go of any press, and coming back starts a new one. */
+  here?: boolean
   /** What it approves came with something to read before it: a press that was waiting for it is let go too. */
   caution?: boolean
   onApprove: () => void
   testid?: string
 }
 
-export function HoldButton({ label, more, letGo, short, busy, waiting, disabled = false, of = '', caution = false, onApprove, testid }: HoldButtonProps) {
+export function HoldButton({ label, more, letGo, short, busy, waiting, disabled = false, of = '', here = true, caution = false, onApprove, testid }: HoldButtonProps) {
   /** `early`: pressed before there was anything to approve. */
   const [state, setState] = useState<'idle' | 'early' | 'holding' | 'full' | 'short'>('idle')
   /** The press being held, and since when it counts. Gone as soon as it leaves the button: coming back does not take it up again. */
-  const press = useRef<{ id: number; since: number | null; x: number; y: number } | null>(null)
+  const press = useRef<{ id: number; since: number | null; x: number; y: number; down: number; heard: number } | null>(null)
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined)
   /** The last press came from a screen reader or a script, which cannot hold. */
   const pressed = useRef(false)
   /** What is on screen to approve now. Null: nothing. */
-  const live = disabled || waiting !== null ? null : of
+  const live = disabled || !here || waiting !== null ? null : of
   /** What was on screen when a key or a finger went down. Null when neither did (a screen reader just clicks). */
   const began = useRef<{ of: string | null } | null>(null)
   const was = useRef(live)
@@ -61,23 +63,44 @@ export function HoldButton({ label, more, letGo, short, busy, waiting, disabled 
     if (press.current) press.current.since = performance.now()
     to('holding', { state: 'full', ms: HOLD_MS })
   }
+  const frame = useRef(0)
+  /** Counts from the frame after the one that shows what is approved: nobody has read it before. */
+  const countOnceShown = () => {
+    const mine = press.current
+    frame.current = requestAnimationFrame(() => {
+      frame.current = requestAnimationFrame(() => (mine && press.current === mine ? count() : undefined))
+    })
+  }
+  /**
+   * How long it was held since it counts. A page that was busy hears a finger late, so the time between both events, as
+   * the browser stamped them, has a say too: the shorter one is the one that was held.
+   */
+  const heldFor = (p: { since: number; down: number; heard: number }, up: number) => Math.min(performance.now() - p.since, up - p.down - (p.since - p.heard))
   const cancel = () => {
+    cancelAnimationFrame(frame.current)
     press.current = null
     to('idle')
   }
-  useEffect(() => () => clearTimeout(timer.current), [])
+  useEffect(
+    () => () => {
+      clearTimeout(timer.current)
+      cancelAnimationFrame(frame.current)
+    },
+    [],
+  )
   // Before the browser can hear the finger leave.
   useLayoutEffect(() => {
     const before = was.current
     was.current = live
+    if (!here) return cancel()
     if (before === live) return
     if (live !== null) {
       if (shown.current !== null && shown.current !== live) swapped.current = performance.now()
       shown.current = live
     }
-    if (before === null && live !== null && !caution && press.current?.since === null) count()
+    if (before === null && live !== null && !caution && press.current?.since === null) countOnceShown()
     else cancel()
-  }, [live])
+  }, [live, here])
   /** A press that began over another one, or came as this one took its place, approves nothing. */
   const read = () => {
     const from = began.current
@@ -127,7 +150,7 @@ export function HoldButton({ label, more, letGo, short, busy, waiting, disabled 
         pressed.current = virtual(e)
         began.current = { of: live }
         if (off || e.button !== 0 || reducedMotion() || pressed.current) return
-        press.current = { id: e.pointerId, since: null, x: e.clientX, y: e.clientY }
+        press.current = { id: e.pointerId, since: null, x: e.clientX, y: e.clientY, down: e.timeStamp, heard: performance.now() }
         if (live !== null) count()
         else to('early')
       }}
@@ -136,9 +159,10 @@ export function HoldButton({ label, more, letGo, short, busy, waiting, disabled 
       onPointerUp={(e) => {
         const mine = press.current
         if (mine?.id !== e.pointerId) return
-        if (gone(e) || mine.since === null) return cancel()
+        const { since } = mine
+        if (gone(e) || since === null) return cancel()
         press.current = null
-        if (performance.now() - mine.since < HOLD_MS) return to('short', { state: 'idle', ms: 1400 })
+        if (heldFor({ ...mine, since }, e.timeStamp) < HOLD_MS) return to('short', { state: 'idle', ms: 1400 })
         to('idle')
         onApprove()
       }}

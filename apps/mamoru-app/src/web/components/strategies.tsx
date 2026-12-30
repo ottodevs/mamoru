@@ -157,7 +157,7 @@ function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce 
   /** One step back: from the review to the choice. The stage has nothing before the others, so there it closes. */
   const back = () => {
     if (scene !== 'review') leave()
-    // Under the passkey prompt, or with an approval on its way, the review stays: Close calls it off.
+    // Under the passkey prompt the review stays: Close calls it off.
     else if (!busy) go('choose')
   }
   useBrowserBack(back)
@@ -210,8 +210,10 @@ function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce 
   }, [refused])
 
   const ready = cost.state === 'ready' && check.state === 'ready'
+  /** Everything the review says, beside what is signed: a hold approves what was there when it began. */
+  const onScreen = pick && ready ? [check.of, cost.usdc, mixLine(now), mixLine(after[pick]), check.warning].join('|') : undefined
   const approve = async () => {
-    if (!pick || request.current || !ready) return
+    if (!pick || request.current || !ready || scene !== 'review' || closing) return
     const mine = new AbortController()
     request.current = mine
     setBusy(true)
@@ -414,7 +416,8 @@ function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce 
                 busy={sending ? copy.review.sending : busy ? copy.review.approving : null}
                 waiting={ready || cost.state === 'unavailable' ? null : copy.review.costLoading}
                 disabled={cost.state === 'unavailable'}
-                of={check.state === 'ready' ? check.of : undefined}
+                of={onScreen}
+                here={current && !closing}
                 caution={check.state === 'ready' && !!check.warning}
                 onApprove={() => void approve()}
                 testid="strategies-approve"
