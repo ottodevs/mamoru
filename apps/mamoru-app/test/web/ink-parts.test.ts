@@ -223,7 +223,7 @@ test('a job that fails settles, and holds nothing open', async () => {
 test('closed while the worker starts: it stops at once, with no timer and no canvas given', async () => {
   const end = new AbortController()
   const p = plainPainter({ gone: () => {}, free: () => {} }, false, end.signal)
-  await turns()
+  await started()
   expect(workers).toHaveLength(1)
   end.abort()
   expect(workers[0]!.dead).toBe(true)
@@ -234,7 +234,7 @@ test('closed while the worker starts: it stops at once, with no timer and no can
 
 test('a worker that fails to start leaves no timer', async () => {
   const p = plainPainter({ gone: () => {}, free: () => {} }, false, new AbortController().signal)
-  await turns()
+  await started()
   workers[0]!.onerror!()
   expect(timers.size).toBe(0)
   expect((await p).kind).toBe('plain')
@@ -244,7 +244,7 @@ test('a worker that fails to start leaves no timer', async () => {
 test('a worker that stops answering, or fails more than once, is given up once', async () => {
   const gone: boolean[] = []
   const p = plainPainter({ gone: (alone) => gone.push(alone), free: () => {} }, false, new AbortController().signal)
-  await turns()
+  await started()
   const w = workers[0]!
   w.onmessage!({ data: 'here' })
   const painter = await p
@@ -342,6 +342,7 @@ test('a graphics context that is lost while the engine is made is not taken for 
   expect(head.dataset.ink ?? 'none').toBe('none')
   workers[0]!.onmessage!({ data: 'here' })
   await draws(head)
+  expect(workers).toHaveLength(1)
   expect(head.dataset).toEqual({ ink: 'plain', inkWhy: 'lost' })
   st.destroy()
 })
