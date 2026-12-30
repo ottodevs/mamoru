@@ -25,11 +25,16 @@ describe('engineWireOf', () => {
     const kept = engineWireOf({ ...engine(), waiting: 'nope', savingsWait: { pendingUsdc: '1', floorUsdc: '2' }, vaultMinUsdc: '7' })!
     expect(kept.waiting).toBeUndefined()
     expect(kept.savingsWait).toEqual({ pendingUsdc: '1', floorUsdc: '2' })
-    expect(kept.vaultMinUsdc).toBe('7')
+    // A wait that was skipped (or a list that was cut) would leave its money to read as under the minimum: no minimum then.
+    expect(kept.vaultMinUsdc).toBeUndefined()
+    expect(engineWireOf({ ...engine(), vaultMinUsdc: '7' })!.vaultMinUsdc).toBe('7')
+    expect(engineWireOf({ ...engine(), waiting: [good, { ...good, code: 'bad code!' }], vaultMinUsdc: '7' })!.vaultMinUsdc).toBeUndefined()
   })
   test('at most 20 good waits are kept', () => {
     const many = Array.from({ length: 30 }, (_, i) => ({ bucket: 'b', pool: null, code: 'X', amountUsdc: String(i) }))
-    expect(engineWireOf({ ...engine(), waiting: many })!.waiting).toHaveLength(20)
+    const cutWire = engineWireOf({ ...engine(), waiting: many, vaultMinUsdc: '7' })!
+    expect(cutWire.waiting).toHaveLength(20)
+    expect(cutWire.vaultMinUsdc).toBeUndefined()
   })
 })
 

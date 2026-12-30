@@ -910,7 +910,7 @@ function basics(f: FundingView) {
   const sw = f.engine?.savingsWait
   const homeChain = f.money?.chains.find((c) => c.chainId === BASE_SLEEVE.chainId)
   const usdcNow = f.money ? (homeChain ? homeChain.idle.reduce((a, t) => a + (t.token === 'USDC' && !t.held ? BigInt(t.amount) : 0n), 0n) : 0n) : BigInt(f.usdc)
-  const swOk = !!sw && /^\d+$/.test(sw.pendingUsdc) && /^\d+$/.test(sw.floorUsdc)
+  const swOk = !!sw && /^\d+$/.test(sw.pendingUsdc) && /^\d+$/.test(sw.floorUsdc) && BigInt(sw.floorUsdc) > 0n
   const savRead = swOk ? BigInt(sw.pendingUsdc) : 0n
   const sav = savRead < usdcNow ? savRead : usdcNow
   const idleAll = idleValue(f)
@@ -927,7 +927,7 @@ function basics(f: FundingView) {
 
 type Wait = NonNullable<NonNullable<FundingView['engine']>['waiting']>[number]
 /** One chain's books for the accounting: its idle USDC, what its engine said, and what only Base has (`over`, the held token). */
-type ChainBooks = { chainId: number; usdc: bigint; sav: bigint; savFloor: bigint; vaultMin: bigint | null; over: bigint; waits: Wait[] }
+type ChainBooks = { chainId: number; idx: number; usdc: bigint; sav: bigint; savFloor: bigint; vaultMin: bigint | null; over: bigint; waits: Wait[] }
 const depthFall = (code: string) => (code === 'DECIDE_WAIT_DEPTH' || code === 'REMOTE_DEPTH_BELOW_BUDGET' ? 'depth' : code === 'DECIDE_ENTRY_PAUSED_FALL' ? 'fall' : null)
 const readable = (w: Wait) => /^\d+$/.test(w.amountUsdc) && BigInt(w.amountUsdc) >= MIN_ENTRY_USDC
 
@@ -939,8 +939,10 @@ const readable = (w: Wait) => /^\d+$/.test(w.amountUsdc) && BigInt(w.amountUsdc)
  * waits to reach it. `budget` is the money idle on every chain, every token: nothing takes more than is there now.
  */
 function accountChain(c: ChainBooks, budget: { v: bigint }, feesInBudget: boolean, step?: { cash: bigint; rejoin: (have: bigint, used: bigint) => bigint }) {
-  const sav = c.sav < c.usdc ? c.sav : c.usdc
-  if (feesInBudget) budget.v = budget.v > sav ? budget.v - sav : 0n
+  // Another network's fees are inside the budget: never more than is left of it, so nothing names money twice (the limit's).
+  const rawSav = c.sav < c.usdc ? c.sav : c.usdc
+  const sav = feesInBudget && budget.v < rawSav ? budget.v : rawSav
+  if (feesInBudget) budget.v -= sav
   let have = c.usdc > sav ? c.usdc - sav : 0n
   have = have > c.over ? have - c.over : 0n
   const start = have
@@ -953,19 +955,30 @@ function accountChain(c: ChainBooks, budget: { v: bigint }, feesInBudget: boolea
   const waits = c.waits.filter((w) => !w.hold && readable(w))
   const renewals = waits.filter((w) => w.code === 'DECIDE_WAIT_RENEWAL')
   const renewal = take(renewals.reduce((a, w) => a + BigInt(w.amountUsdc), 0n))
-  // A code the page has no words for takes nothing: its money stays in the USDC that is left, which is "not placed yet"
-  // from the minimum up and, under the minimum, waits to reach it.
-  const entries = waits.filter((w) => w.code !== 'DECIDE_WAIT_RENEWAL').map((w) => {
-    const why = whyOfWait(w.code, w.pool)
-    return { code: w.code, why, taken: why ? take(BigInt(w.amountUsdc)) : 0n }
-  })
+  // The waits take money by reason, in the order the reasons first appear (two waits of one reason are one, however many
+  // others lie between them); what a reason took is then shared among its waits in order. A code the page has no words for
+  // takes nothing: its money stays in the USDC that is left, which is "not placed yet" from the minimum up and, under the
+  // minimum, waits to reach it.
+  const others = waits.filter((w) => w.code !== 'DECIDE_WAIT_RENEWAL').map((w) => ({ w, why: whyOfWait(w.code, w.pool) }))
+  const groups = new Map<string, typeof others>()
+  for (const o of others) if (o.why) groups.set(o.why, [...(groups.get(o.why) ?? []), o])
+  const takenOf = new Map<(typeof others)[number], bigint>()
+  for (const g of groups.values()) {
+    let left = take(g.reduce((a, o) => a + BigInt(o.w.amountUsdc), 0n))
+    for (const o of g) {
+      const t = BigInt(o.w.amountUsdc) < left ? BigInt(o.w.amountUsdc) : left
+      takenOf.set(o, t)
+      left -= t
+    }
+  }
+  const entries = others.map((o) => ({ code: o.w.code, why: o.why, taken: takenOf.get(o) ?? 0n }))
   if (step) {
     take(step.cash)
     have -= step.rejoin(have, start - have)
   }
   const floor = c.vaultMin !== null && have > 0n && have < c.vaultMin ? have : 0n
   budget.v -= floor
-  return { chainId: c.chainId, sav, savFloor: c.savFloor, floor, vaultMin: c.vaultMin, renewal, renewalNamed: renewals.length > 0, entries }
+  return { chainId: c.chainId, idx: c.idx, sav, savFloor: c.savFloor, floor, vaultMin: c.vaultMin, renewal, renewalNamed: renewals.length > 0, entries }
 }
 
 /**
@@ -995,31 +1008,36 @@ function ledger(f: FundingView, rejoin: string | null) {
   // A purchase that waits for the owner: its cash is spoken for too, but its sentence is the line's owner line.
   const baseInit = homeAll > sav ? homeAll - sav : 0n
   const baseAfterOver = baseInit > overAmt ? baseInit - overAmt : 0n
+  let rejoinReason: { amount: bigint; text: string } | null = null
   const rejoinStep = (have: bigint, used: bigint): bigint => {
     if (rejoin === null) return 0n
     const rest = baseAfterOver > used ? baseAfterOver - used : 0n
     const r = rest < budget.v ? rest : budget.v
     budget.v -= r
-    if (r >= MIN_ENTRY_USDC) reasons.push({ amount: r, text: homeCopy.waits(usd(r), homeCopy.whyRejoin(pairOf(rejoin))) })
+    if (r >= MIN_ENTRY_USDC) rejoinReason = { amount: r, text: homeCopy.waits(usd(r), homeCopy.whyRejoin(pairOf(rejoin))) }
     return r < have ? r : have
   }
-  const books: ChainBooks[] = [{ chainId: BASE_SLEEVE.chainId, usdc: b.usdcNow, sav: b.sav, savFloor: b.savFloor, vaultMin: b.vaultMin, over: overAmt, waits: baseWaits }]
-  for (const c of f.money?.chains ?? []) {
+  const books: ChainBooks[] = [{ chainId: BASE_SLEEVE.chainId, idx: (f.money?.chains ?? []).findIndex((c) => c.chainId === BASE_SLEEVE.chainId), usdc: b.usdcNow, sav: b.sav, savFloor: b.savFloor, vaultMin: b.vaultMin, over: overAmt, waits: baseWaits }]
+  // A network's operator that could not be read is not quoted: the line says so (peerUnread) and the note says no reason either.
+  const chains = f.exposure?.peerUnavailable ? [] : f.money?.chains ?? []
+  for (const [idx, c] of chains.entries()) {
     if (c.chainId === BASE_SLEEVE.chainId || !c.engine) continue
     const usdc = c.idle.reduce((a, t) => a + (t.token === 'USDC' && !t.held ? BigInt(t.amount) : 0n), 0n)
     const sw = c.engine.savingsWait
     const pending = sw && /^\d+$/.test(sw.pendingUsdc) && /^\d+$/.test(sw.floorUsdc) ? BigInt(sw.pendingUsdc) : 0n
     const vm = c.engine.vaultMinUsdc
-    books.push({ chainId: c.chainId, usdc, sav: pending, savFloor: sw && /^\d+$/.test(sw.floorUsdc) ? BigInt(sw.floorUsdc) : 0n, vaultMin: vm !== undefined && /^\d+$/.test(vm) && BigInt(vm) > 0n ? BigInt(vm) : null, over: 0n, waits: c.engine.waiting ?? [] })
+    books.push({ chainId: c.chainId, idx, usdc, sav: pending, savFloor: sw && /^\d+$/.test(sw.floorUsdc) ? BigInt(sw.floorUsdc) : 0n, vaultMin: vm !== undefined && /^\d+$/.test(vm) && BigInt(vm) > 0n ? BigInt(vm) : null, over: 0n, waits: c.engine.waiting ?? [] })
   }
   const results = books.map((bk, i) => accountChain(bk, budget, i > 0, i === 0 ? { cash: holdBuyCash, rejoin: rejoinStep } : undefined))
-  // The waits, added up by reason over every chain, once. Several pools waiting on depth or a fall read as one sentence.
+  // The waits, added up by reason over every chain, once. Several pools waiting on depth or a fall read as one sentence; a
+  // pool that got no money is not counted in it.
   const all = results.flatMap((r) => r.entries)
+  const funded = all.filter((e) => e.taken > 0n)
   if (all.length > 1 && all.every((e) => depthFall(e.code) !== null)) {
     const kinds = new Set(all.map((e) => depthFall(e.code)))
     const why = kinds.size > 1 ? homeCopy.whyManyBoth : kinds.has('depth') ? homeCopy.whyManyDepth : homeCopy.whyManyFall
     const sum = all.reduce((a, e) => a + e.taken, 0n)
-    if (sum >= MIN_ENTRY_USDC) reasons.push({ amount: sum, text: homeCopy.waits(usd(sum), homeCopy.whyMany(all.length, why)) })
+    if (sum >= MIN_ENTRY_USDC) reasons.push({ amount: sum, text: homeCopy.waits(usd(sum), funded.length > 1 ? homeCopy.whyMany(funded.length, why) : funded[0]!.why!) })
   } else {
     const byWhy = new Map<string, bigint>()
     for (const e of all) if (e.why) byWhy.set(e.why, (byWhy.get(e.why) ?? 0n) + e.taken)
@@ -1030,17 +1048,20 @@ function ledger(f: FundingView, rejoin: string | null) {
     const trade = BigInt(hold.amountUsdc)
     reasons.push({ amount: trade, text: homeCopy.waitHold(hold.hold!, usd(trade), marketOf(hold.pool), holdWhy(hold.code)) })
   }
-  // Fees and floors: each chain has its own minimum.
-  const fees: { chainId: number; amount: bigint; min: bigint }[] = []
-  const floors: { chainId: number; amount: bigint; min: bigint }[] = []
+  // The order a tie is broken in: waits, the purchase, the rejoin, the floors, the fees (every chain's).
+  if (rejoinReason) reasons.push(rejoinReason)
+  const fees: { chainId: number; idx: number; amount: bigint; min: bigint }[] = []
+  const floors: { chainId: number; idx: number; amount: bigint; min: bigint }[] = []
+  for (const r of results) {
+    if (r.floor > 0n) {
+      floors.push({ chainId: r.chainId, idx: r.idx, amount: r.floor, min: r.vaultMin! })
+      if (r.floor >= MIN_ENTRY_USDC) reasons.push({ amount: r.floor, text: homeCopy.waits(usd(r.floor), homeCopy.whyFloor(usd(r.vaultMin!))) })
+    }
+  }
   for (const r of results) {
     if (r.sav > 0n && r.savFloor > 0n) {
-      fees.push({ chainId: r.chainId, amount: r.sav, min: r.savFloor })
+      fees.push({ chainId: r.chainId, idx: r.idx, amount: r.sav, min: r.savFloor })
       if (r.sav >= MIN_ENTRY_USDC) reasons.push({ amount: r.sav, text: homeCopy.waits(usd(r.sav), homeCopy.whyFloor(usd(r.savFloor))) })
-    }
-    if (r.floor > 0n) {
-      floors.push({ chainId: r.chainId, amount: r.floor, min: r.vaultMin! })
-      if (r.floor >= MIN_ENTRY_USDC) reasons.push({ amount: r.floor, text: homeCopy.waits(usd(r.floor), homeCopy.whyFloor(usd(r.vaultMin!))) })
     }
   }
   const renewalTaken = results.reduce((a, r) => a + r.renewal, 0n)
@@ -1061,7 +1082,7 @@ export function idleFacts(f: FundingView, rejoin: string | null = null) {
  * applies: placing, a reading missing, what only the owner ends (a renewal, then the limit), then the one shape of
  * otto/mamoru#655 (Ot, 30 Dec): `{state} {amount} USDC waits {why}. Next check at {HH:MM}.`
  *  - state: "Your money is working." with at least 95% of the money placed, nothing otherwise. What waits under a savings
- *    minimum (collected fees, Base's idle USDC under the smallest vault deposit) does not count against the 95%.
+ *    minimum (collected fees, each chain's idle USDC under its own smallest vault deposit) does not count against the 95%.
  *  - the middle sentence only from 0.10 USDC up, one only: the largest reason (the engine's waits, the minimum, rejoining a
  *    pool, money in flight, a token left to buy or sell, a position out of range by its value). Every idle amount is counted
  *    once (see `ledger`). What no reason covers, from 0.10 USDC up, is "not placed yet": the fact alone.
@@ -1081,7 +1102,7 @@ export function engineStatus(f: FundingView, rejoin: string | null = null): Engi
   const check = next ? homeCopy.nextCheck(next) : checked ? homeCopy.checkedAt(checked) : ''
   const joined = (...parts: string[]) => parts.filter(Boolean).join(' ')
   const waitsAll = f.engine.waiting ?? []
-  const holdOwner = waitsAll.find((w) => w.hold && BigInt(w.amountUsdc) >= MIN_ENTRY_USDC)
+  const holdOwner = waitsAll.find((w) => w.hold && readable(w))
   const L = ledger(f, rejoin)
   // Only the owner ends these, so they are said before anything that ends on its own; a renewal before the limit, which
   // stays under Positions (the idle note). A renewal of any network: never more than that network's USDC (and Base's less what
@@ -1171,12 +1192,13 @@ export function IdleNote({ s, monad = false, gasWei, facts }: { s: Split; monad?
   const rest = s.idle - sum(floorsShown) - sum(feesShown) - (overShown ? facts!.overAmt : 0n)
   const idleShown = rest >= DUST_USDC || unpriced.length > 0
   if (!idleShown && !gasLine && floorsShown.length === 0 && feesShown.length === 0 && !overShown) return null
-  const net = (many: boolean, chainId: number) => (many ? chainLabel(chainId) : undefined)
+  // A network's name only where the lines are of different networks (two legs of one network would repeat it for nothing).
+  const net = (xs: { chainId: number }[], chainId: number) => (new Set(xs.map((x) => x.chainId)).size > 1 ? chainLabel(chainId) : undefined)
   return (
     <div className="wc-idle" data-testid="idle-note">
       {floorsShown.map((x) => (
-        <p key={`floor-${x.chainId}`} className="wc-idle-l1" data-testid="idle-floor">
-          <MaskText text={homeCopy.idleFloor(usd(x.amount), usd(x.min), net(floorsShown.length > 1, x.chainId))} amount={usd(x.amount)} />
+        <p key={`floor-${x.chainId}-${x.idx}`} className="wc-idle-l1" data-testid="idle-floor">
+          <MaskText text={homeCopy.idleFloor(usd(x.amount), usd(x.min), net(floorsShown, x.chainId))} amount={usd(x.amount)} />
         </p>
       ))}
       {overShown ? (
@@ -1191,8 +1213,8 @@ export function IdleNote({ s, monad = false, gasWei, facts }: { s: Split; monad?
         </p>
       ) : null}
       {feesShown.map((x) => (
-        <p key={`fees-${x.chainId}`} className="wc-idle-l1" data-testid="savings-wait">
-          <MaskText text={homeCopy.savingsWait(usd(x.amount), usd(x.min), net(feesShown.length > 1, x.chainId))} amount={usd(x.amount)} />
+        <p key={`fees-${x.chainId}-${x.idx}`} className="wc-idle-l1" data-testid="savings-wait">
+          <MaskText text={homeCopy.savingsWait(usd(x.amount), usd(x.min), net(feesShown, x.chainId))} amount={usd(x.amount)} />
         </p>
       ))}
       {gasLine ? (

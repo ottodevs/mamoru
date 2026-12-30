@@ -212,22 +212,25 @@ export function engineWireOf(raw: unknown): EngineWire | undefined {
   if (typeof e.ageMs !== 'number' || !Number.isFinite(e.ageMs) || e.ageMs < 0 || e.ageMs > MAX_ENGINE_MS) return undefined
   if (e.dueInMs !== null && (typeof e.dueInMs !== 'number' || !Number.isFinite(e.dueInMs) || Math.abs(e.dueInMs) > MAX_ENGINE_MS)) return undefined
   const out: EngineWire = { ageMs: e.ageMs, dueInMs: e.dueInMs }
+  // A wait that was skipped or cut would leave its money to read as under the vault minimum: then no minimum is passed on.
+  let cut = e.waiting !== undefined && !Array.isArray(e.waiting)
   if (Array.isArray(e.waiting)) {
     const waiting: NonNullable<EngineWire['waiting']> = []
+    if (e.waiting.length > MAX_WAITING) cut = true
     for (const x of (e.waiting as unknown[]).slice(0, 200)) {
       if (waiting.length >= MAX_WAITING) break
       const w = x as Record<string, unknown> | null
-      if (!w || typeof w !== 'object' || typeof w.bucket !== 'string' || !WORDS.test(w.bucket) || typeof w.code !== 'string' || !WORDS.test(w.code) || typeof w.amountUsdc !== 'string' || !UINT.test(w.amountUsdc)) continue
-      if (w.pool !== null && (typeof w.pool !== 'string' || !WORDS.test(w.pool))) continue
-      if (w.hold !== undefined && w.hold !== 'buy' && w.hold !== 'sell') continue
-      if (w.keptUsdc !== undefined && (typeof w.keptUsdc !== 'string' || !UINT.test(w.keptUsdc))) continue
+      if (!w || typeof w !== 'object' || typeof w.bucket !== 'string' || !WORDS.test(w.bucket) || typeof w.code !== 'string' || !WORDS.test(w.code) || typeof w.amountUsdc !== 'string' || !UINT.test(w.amountUsdc)) { cut = true; continue }
+      if (w.pool !== null && (typeof w.pool !== 'string' || !WORDS.test(w.pool))) { cut = true; continue }
+      if (w.hold !== undefined && w.hold !== 'buy' && w.hold !== 'sell') { cut = true; continue }
+      if (w.keptUsdc !== undefined && (typeof w.keptUsdc !== 'string' || !UINT.test(w.keptUsdc))) { cut = true; continue }
       waiting.push({ bucket: w.bucket, pool: w.pool as string | null, code: w.code, amountUsdc: w.amountUsdc, ...(w.hold ? { hold: w.hold as 'buy' | 'sell' } : {}), ...(w.keptUsdc !== undefined ? { keptUsdc: w.keptUsdc as string } : {}) })
     }
     if (waiting.length) out.waiting = waiting
   }
   const sw = e.savingsWait as Partial<NonNullable<EngineWire['savingsWait']>> | null | undefined
   if (sw && typeof sw === 'object' && typeof sw.pendingUsdc === 'string' && UINT.test(sw.pendingUsdc) && typeof sw.floorUsdc === 'string' && UINT.test(sw.floorUsdc)) out.savingsWait = { pendingUsdc: sw.pendingUsdc, floorUsdc: sw.floorUsdc }
-  if (typeof e.vaultMinUsdc === 'string' && UINT.test(e.vaultMinUsdc)) out.vaultMinUsdc = e.vaultMinUsdc
+  if (!cut && typeof e.vaultMinUsdc === 'string' && UINT.test(e.vaultMinUsdc)) out.vaultMinUsdc = e.vaultMinUsdc
   return out
 }
 
