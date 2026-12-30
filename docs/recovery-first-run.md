@@ -63,11 +63,22 @@ If the page does not say until when it waits, the run is not left there.
 
 **To read the chain:** `getRecoveryRequest(safe)` on the module, and its new owners.
 
-- **Empty**: nothing waits there yet. Keep the passkey and the attempt, and do not make another passkey. Look at the record of the operator (above) and at its transaction, wait a few minutes and read again. Ask again, with the same passkey, only once that transaction is pending nowhere, or if there is no record. If the `owner` of the record is neither the address written down for this one nor the one of the rehearsal, somebody else has the file: stop the run, and cancel it as soon as it shows on chain. After half an hour of an empty answer with nothing pending, stop and look into it; still no other passkey.
+- **Empty**: nothing waits there yet. Keep the passkey and the attempt, and do not make another passkey. Look at the record of the operator (above) and at its transaction, wait a few minutes and read again. Ask again, with the same passkey, only once that transaction is pending nowhere, or if there is no record. If the `owner` of the record is neither the address written down for this one nor the one of the rehearsal, go to *If it is somebody else's*. After half an hour of an empty answer with nothing pending, stop and look into it; still no other passkey.
 - **The address written down for this one, alone**: it is this recovery. Ask for it again, or open the page again, until it shows it.
-- **Any other owner, or no address written down to compare with**: take it for somebody else's, who has the file and its password. Cancel it with the first passkey, from Home or Security, and **stop the run**. Anybody can finish that one when its wait ends, so if the cancel fails, withdraw the USDC with the first passkey, which can until then, and go on trying to cancel.
+- **Any other owner, or no address written down to compare with**: take it for somebody else's, and go to *If it is somebody else's*.
 
 **Never make another passkey** while the first request can still land: only the first one is accepted for it. The one exception is a definitive refusal: the page gives its reason, does not say that a request can still arrive, and after a reload it has no "See your recovery" that was not there before. That attempt never happens, and another try, with this passkey or with a new one, is a new start. "Already waits" is not one of those until the chain was read.
+
+## If it is somebody else's
+
+Whoever asked has the file and its password, and can ask again after every cancel. The run is over, but the account is not left alone until that file can do nothing:
+
+1. Cancel with the first passkey, from Home or Security, as soon as it shows on chain. If it fails, try again until it lands: anybody can finish that recovery when its wait ends.
+2. Withdraw all the USDC with the first passkey, at once, whether the cancel landed or not. It can until a recovery is finished.
+3. Add a second signer, and with it in, remove the file. Read the module on chain: the file is no longer in `getGuardians(safe)` and nothing waits in `getRecoveryRequest(safe)`.
+4. Until step 3 is seen on chain, read `getRecoveryRequest(safe)` at least once a day, and cancel whatever is there. Keep every credential until then.
+
+If step 3 cannot be done, the account stays empty and is not used again.
 
 ## Day 0, the rehearsal
 
@@ -86,19 +97,21 @@ If the page does not say until when it waits, the run is not left there.
 
     **If the cancel fails, read `getRecoveryRequest(safe)`:** what waits there is what will happen. If its new owner is one that was written down in step 10 or 12, and its credential answered `[true, true]` from its import, **that one is the real recovery.** Do not start another. Keep every credential and go on from step 16 with its T: all that follows applies to it. Try the cancel again until T minus 2 hours. **If one lands after all, the recovery has stopped:** leave the steps from 16 on, and come back to the checks of this step ("Stopped" on the page, nothing in `getRecoveryRequest(safe)`). Only then is step 14 next, and not if a try of step 12 was not refused: that ends the run.
 
-    If it is any other owner, do what *After each start* says for one. The run is over.
+    If it is any other owner, go to *If it is somebody else's*.
+
+    **If the page says "Stopped" and the module is not empty**, that is another request, made after the cancel: read its owner at once and go to *If it is somebody else's*.
 
 ## Day 0, the real one
 
 14. It can start as soon as the page of step 10 says "Stopped", the same day: with the cancel final the operator frees the account, and keeps of that one only how it ended, which is what its page reads, and the Worker does not count a recovery whose passkey is not an owner. Before that it is refused, `RECOVERY_PENDING`. The operator's test shows that a second one is **prepared** then, not that it is sent: this start is the first time that happens.
-15. In a clean browser with a new virtual authenticator, step 10 again with a new passkey: made, exported, imported in a clean browser and tried, and its new owner worked out and written down, all **before** "Start". Then start, and *After each start*. If it says that a recovery already waits, read `getRecoveryRequest(safe)` **at once**, before pressing again. Empty: either the cancel is not final for the operator yet or this one is on its way, so keep the passkey and the attempt, look at the record and its transaction, wait a few minutes and read again before each press; no other passkey. The address written down for this one: ask for it again until the page shows it. Any other: cancel with the first passkey and stop the run.
+15. In a clean browser with a new virtual authenticator, step 10 again with a new passkey: made, exported, imported in a clean browser and tried, and its new owner worked out and written down, all **before** "Start". Then start, and *After each start*. If it says that a recovery already waits, read `getRecoveryRequest(safe)` **at once**, before pressing again. Empty: either the cancel is not final for the operator yet or this one is on its way, so keep the passkey and the attempt, look at the record and its transaction, wait a few minutes and read again before each press; no other passkey. The address written down for this one: ask for it again until the page shows it. Any other: *If it is somebody else's*.
 16. Look at: the page says until when; `getRecoveryRequest(safe)` has the new owner that was written down, alone, and the same time; the operator printed `recovery requested by the recovery file`; the ops channel got its alert; Home, with the first passkey, shows the notice. Write down the time shown, **T**. The last hour to cancel is **T minus 2 hours**: a cancel needs a passkey, a send and a block, and this leaves time to try twice.
 
 ## Each day until it ends
 
 17. The page, opened again: `waiting`, the same time as on day 0. Home with the first passkey: the notice is still there. The operator: no line of `[guardian-recovery]` that says `not read` pass after pass, no `[alert]` on this account. On chain: the same request. If a deploy happened, look again right after it.
 18. The flags still name the account. `guardian_recovery` off means that Mamoru's operator does not finish it (RC-50); on again, it does at the next pass. **It is not a stop:** from T on anybody can finish it on chain.
-19. Day 6: steps 3 and 4 again. Then the new passkey: import its latest export in a clean browser and try it from the console, as *The credentials* says, with the public key kept on day 0. **If it does not answer `[true, true]`, cancel:** in a day it would be the only owner. Then decide. This is the day to cancel, if it has to be.
+19. Day 6: steps 3 and 4 again. Then the new passkey: import its latest export in a clean browser and try it from the console, as *The credentials* says, with the public key kept on day 0. **If it does not answer `[true, true]`, cancel:** in a day it would be the only owner. Withdraw all the USDC with the first passkey too, before anything else is tried, and if the cancel fails go on trying until it lands. Keep every credential, the first one too, until the cancel is final on chain. If it did answer, decide. This is the day to cancel, if it has to be.
 
 ## Day 7
 
