@@ -916,6 +916,21 @@ describe('Operator.tickRecoveryWatch (#512)', () => {
     expect(seen).toEqual([[], [11_500], [11_500, 14_000], [11_500, 14_000], [11_500, 14_000]])
   })
 
+  test('otto/mamoru#613: one that was denied is left out however its hash is written, and the pages go on after it', async () => {
+    const loud = (tx: string) => `0x${tx.slice(2).toUpperCase()}`
+    for (const [what, given, denied] of [['the node', loud, (tx: string) => tx], ['the list', (tx: string) => tx, loud]] as const) {
+      const end = event('RecoveryCanceled', 12_500)
+      const tx = end.transactionHash!
+      const ranges: number[] = []
+      const client = { getLogs: async ({ fromBlock, toBlock }: { fromBlock: bigint; toBlock: bigint }) => (ranges.push(Number(fromBlock)), [{ ...end, transactionHash: given(tx) }].filter((l) => l.blockNumber! >= fromBlock && l.blockNumber! <= toBlock)) } as unknown as PublicClient
+      const events = new RecoveryEvents(client, (s) => s * 5)
+      const ask = (list?: string[]) => (events.begin(), events.find({ module: RECOVERY_MODULE, safe: SAFE, of: 'k', from: async () => 10_000, to: 13_000, ...(list ? { denied: list } : {}) }, (all) => endOfNonce(all, { module: RECOVERY_MODULE, safe: SAFE, nonce: 0n })))
+      expect([what, await ask()]).toMatchObject([what, { found: { in: { block: 12_500 } } }])
+      ranges.length = 0
+      expect([what, await ask([denied(tx)]), ranges[0]]).toMatchObject([what, { why: 'no event of it in blocks 10000 to 13000', events: [] }, 13_000])
+    }
+  })
+
   test('otto/mamoru#613: one that was denied is asked for in its turn also while where to read from is not known', async () => {
     const events = new RecoveryEvents({} as PublicClient, (s) => s)
     const ask = () => (events.begin(), events.find({ module: RECOVERY_MODULE, safe: SAFE, of: 'k', from: async () => Promise.reject(new Error('no block')), to: 1, denied: ['0x1', '0x2'] }, () => null))

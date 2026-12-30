@@ -92,8 +92,9 @@ export const endKnown = (e: Pick<WatchedRecovery, 'endedAt' | 'foundAt'>): numbe
 
 /** How many denied ends are kept of one request, so that a search goes on past them. */
 export const RECOVERY_DENIED_KEPT = 50
-export const alsoDenied = (denied: readonly string[] = [], tx: string): string[] => [...denied.filter((x) => x !== tx), tx].slice(-RECOVERY_DENIED_KEPT)
+export const alsoDenied = (denied: readonly string[] = [], tx: string): string[] => [...denied.filter((x) => !sameTx(x, tx)), tx].slice(-RECOVERY_DENIED_KEPT)
 
+const sameTx = (a: string, b: string): boolean => a.toLowerCase() === b.toLowerCase()
 const firstLine = (e: unknown): string => (e instanceof Error ? e.message.split('\n')[0]! : String(e))
 
 /** The module's events about a request: that it landed, that it was cancelled, that it changed the owners. */
@@ -209,11 +210,11 @@ export class RecoveryEvents {
       }
       this.searches.set(key, s)
     }
-    const [denied, had] = [new Set(where.denied), s.found]
+    const [denied, had] = [new Set(where.denied?.map((x) => x.toLowerCase())), s.found]
     // One that falls out of that list, which keeps the last RECOVERY_DENIED_KEPT, is let in again when its page is read again, and asked for as any other: not before, so that the pages go on.
-    const kept = (l: ModuleEvent) => !denied.has(l.transactionHash ?? '')
+    const kept = (l: ModuleEvent) => !denied.has((l.transactionHash ?? '').toLowerCase())
     s.events = s.events.filter(kept)
-    if (had && !denied.has(had.tx)) this.back(s, had.block)
+    if (had && !denied.has(had.tx.toLowerCase())) this.back(s, had.block)
     delete s.found
     // Of what it holds from before, nothing counts after the blocks that are still to be read.
     const read = ({ next, events } = s!) => events.filter((l) => Number(l.blockNumber) < next)
