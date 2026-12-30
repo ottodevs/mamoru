@@ -60,11 +60,11 @@ export type ReadyGuardian = SetupChecked & { guardian: Address; asked: Address[]
  * on, with nothing in the transaction that says so. The Worker asks two providers what each module holds and refuses that
  * (`GuardiansAsked.holds`). Neither can it tell who is on the account already: `alongWith` compares with what the owner was shown.
  */
-export function checkPrepared(p: GuardianToSign, safe: Address, guardian: Address | readonly Address[]): SetupChecked {
+export function checkPrepared(p: GuardianToSign, safe: Address, guardian: Address | readonly Address[], chainId = 8453): SetupChecked {
   const want = typeof guardian === 'string' ? [guardian] : guardian
   const tx = { to: p.tx.to, value: 0n, data: p.tx.data, operation: p.tx.operation, nonce: BigInt(p.tx.nonce) }
-  // Base only: the same Safe address on another chain is another Safe, and these routes serve the Base home.
-  if (p.chainId !== 8453) throw new Error('Mamoru could not confirm what you are about to approve. Nothing was signed.')
+  // The same address on another network is another Safe: Base unless one of the account's others was asked for (guardian-safes.ts).
+  if (p.chainId !== chainId) throw new Error('Mamoru could not confirm what you are about to approve. Nothing was signed.')
   const registry = registryFor(p.chainId)
   const change = p.action === 'setup' ? preparedGuardianChange(tx, safe, p, registry) : 'not a setup'
   if (typeof change === 'string' || !want.length || guardianChangeProblem(change, { want }, registry) || preparedWaitMismatch(p, registry) || p.safe.toLowerCase() !== safe.toLowerCase() || safeTxHashOf(safe, p.chainId, tx).toLowerCase() !== p.safeTxHash.toLowerCase()) {
@@ -94,7 +94,7 @@ export function passkeyApprove(p: GuardianToSign, credentialId: string | undefin
   return signOwnerTx({ safe: p.safe, chainId: p.chainId, safeTxHash: p.safeTxHash, credentialIds: p.credentialIds, summary: [], expiresAt: p.expiresAt, prepareId: p.prepareId }, askedFor(p, credentialId))
 }
 
-async function call<T>(method: 'GET' | 'POST', accountKey: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+export async function call<T>(method: 'GET' | 'POST', accountKey: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const url = `/api/accounts/${encodeURIComponent(accountKey)}/guardian${path}`
   const res = await fetch(url, {
     method,
