@@ -240,7 +240,7 @@ function ethereum(o: { owners?: Address[]; userOps?: boolean; dir?: string; rela
   bo.sleep = async () => {}
   bo.siblingCapUsd = () => 1_000_000_000n
   bo.siblingInScope = () => true
-  bo.siblingMayStart = async () => {}
+  bo.siblingGuardians = async () => null
   return { bo, s, dir }
 }
 

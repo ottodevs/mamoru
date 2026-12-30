@@ -2,6 +2,7 @@ import { Hono, type Context } from 'hono'
 import type { AccountContext, Address, MigrateV4Input, MonadSellInput, RemoteSpec, ReturnHomeInput, StopInput } from '@mamoru/domain'
 import { buildMigrateV4 } from '@mamoru/account/one-auth'
 import { ownerAddsFor } from '@mamoru/account/backup-owner'
+import { guardianFollow, guardiansHeld, sameFollow, type GuardianFollow } from '@mamoru/account/guardian'
 import { buildMonadSell, buildReturnHome, monadSellDeadlineMismatch, monadSellLines, monadSellPrice, RETURN_HOME_WMON_DUST, returnHomeLines, summaryMismatch } from '@mamoru/account/return-home'
 import { buildStop, parseRefundPolicy, quoteFloorMismatch, refundMismatch, stopQuotes, stopSummaryMismatch, uncoveredSessions } from '@mamoru/account/stop'
 import { registryFor, type Registry } from '@mamoru/registry'
@@ -12,6 +13,7 @@ import { accountNotFound, apiError } from '../errors.ts'
 import { SLEEVE_KEY } from '../onboarding/account.ts'
 import { ownersOf, type AccountRow } from './store.ts'
 import { reconciledOwnerSet } from './owner-set.ts'
+import { ownerRpcUrls, readGuardiansTwice } from './safe-owners.ts'
 import { readStopChain } from './stop-reads.ts'
 import { readMonadSellChain, readReturnHomeChain, sessionSetMismatch } from './return-home-reads.ts'
 import { BASE, ownedSleeve } from '../sleeves.ts'
@@ -240,6 +242,7 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
     const why = (() => {
       const home = BigInt(input.home) !== 0n
       if (body.chainId !== input.chainId) return 'chain'
+      if (input.guardians && !sibling) return 'guardians'
       if (input.addOwners?.length && !sibling) return 'owners'
       if (sibling) {
         // The account's own address on Ethereum, its home that same account on Base.
@@ -276,7 +279,25 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
       if (sibling && hash.toLowerCase() !== (body.built?.safeTxHash ?? '').toLowerCase()) return 'hash'
       return null
     })()
-    return why ? refusedBuild(c, row, why) : null
+    if (why || !sibling) return why ? refusedBuild(c, row, why) : null
+    // otto/mamoru#613 (spec 018 RC-13): a sibling is set up with exactly the guardians the account's Safe on Base has. Both Safes are
+    // read here and the change is worked out again, whether or not the operator's answer has one: it does not get to say who can
+    // recover the account, nor to leave out that somebody should, or that the file of the creation should not any more.
+    try {
+      const want = await siblingFollow(c.env, row)
+      if (want === 'unread') return apiError(c, 503, 'Your recovery method could not be checked just now. Nothing was signed. Try again in a minute.', 'SIBLING_UNAVAILABLE')
+      return sameFollow(input.guardians, want) ? null : refusedBuild(c, row, 'guardians')
+    } catch (e) {
+      return refusedBuild(c, row, `guardians: ${e instanceof Error ? e.message : String(e)}`)
+    }
+  }
+  /** What leaves the account's Safe on Ethereum with the guardians of the one on Base, each said by two of the Worker's own providers. */
+  const siblingFollow = async (env: AppEnv['Bindings'], row: AccountRow): Promise<GuardianFollow | null | 'unread'> => {
+    if (!chain) return 'unread'
+    const [home, there] = await Promise.all([BASE, 1].map((id) => readGuardiansTwice(chain.fetch, ownerRpcUrls(env, id), id, row.address as Address)))
+    if (!home || !there || home.kind === 'unread' || there.kind === 'unread') return 'unread'
+    const held = (r: typeof home, id: number) => (r.kind === 'safe' ? guardiansHeld(r.modules, registryFor(id)) : null)
+    return guardianFollow(held(there, 1), held(home, BASE), (row.guardian ?? null) as Address | null, registryFor(1))
   }
   /**
    * otto/mamoru#428 (spec 014, step 1 of leaving Monad): a return home is passed on only when the Worker, with the same

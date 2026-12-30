@@ -125,16 +125,21 @@ Today `LiveAccount.webauthn` does two jobs: it derives the address and it is the
   Safe goes by that. The reach and the file are asked again when the send's turn comes, under the owner-set lock, for ten
   seconds at most: every other send of the relayer waits meanwhile. Past that nothing is sent (503), what had not been
   asked is not, and what answers later writes nothing.
-- `BridgeOut` asks one question before it makes the account's Safe on Ethereum for its set-up (`siblingMayStart`), at
-  the prepare, before the relayer pays for anything, and as the last thing before the send, under the owner-set lock. For
-  an account created with a file it reads the home by two providers. If the file left it, that Safe is not made, and one
-  that is there already is not enabled, nor its enable sent again, while two providers of Ethereum say that the file has
-  power there. One that Mamoru runs already is not asked. With two recovery modules on at home the file may be on the one
-  that is not read: that is kept as a doubt apart from the mark (`creationFileUnsure`), it stops the Safe on Monad as the
-  mark does, and the next read that settles it takes it away. A move of money and a conversion do not ask: the owner's money
-  leaves only through that Safe. On Monad only a Safe that is known to be there goes on; one on the record alone is
-  refused, and the operator there asks the rest, with the relay of those Safes. Its owner is told that Mamoru made none and
-  that nothing changed, never to try again.
+- `BridgeOut` asks what leaves the account's Safe on Ethereum with the guardians of its home (`siblingGuardians`) before
+  its set-up starts there: at the prepare, before the relayer pays for anything, as the last thing before that Safe is
+  made or enabled, under the owner-set lock, again once it is made, and before an enable is sent again. The home is read
+  by two providers. The files it adds are on the list before the enable is sent, as those of any other set-up.
+- Until every Safe is recovered that set-up adds none (`siblingMayStart`). If the file of the creation left the home, the
+  Safe is not made, and one that is there already is not enabled, nor its enable sent again, while two providers of
+  Ethereum say that the file has power there. One that Mamoru runs already is not asked.
+- With two recovery modules on at home the file may be on the one that is not read. That is kept as a doubt apart from
+  the mark (`creationFileUnsure`), by a status of one node too, and it stops the Safe on Monad as the mark does. The mark
+  takes its place once the file is known to have left. That it is there is said by two providers at a later nonce of the
+  home than the one of the doubt, because a read that began before can answer after.
+- A move of money and a conversion do not ask: the owner's money leaves only through that Safe (otto/mamoru#664). On
+  Monad only a Safe that is known to be there goes on; one on the record alone is refused, and the operator there asks
+  the rest, with the relay of those Safes. Its owner is told that Mamoru made none and that nothing changed, never to try
+  again.
 - The relayer pays for two changes of guardians a day per account on Ethereum, and only for a Safe Mamoru knows of.
 - The Safes on Monad are listed first and relayed after: until their relay is there an account with one is refused the
   set-up and the removal of its file, as today.

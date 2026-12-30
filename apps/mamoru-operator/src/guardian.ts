@@ -22,6 +22,8 @@ import { execTransactionData, type SafeTx } from '@mamoru/account/safe'
 import { BackupOwnerError, safeTxHashOf, SENTINEL, verifyBackupProof, type BackupProof, type SafeTarget } from '@mamoru/account/backup-owner'
 import {
   cancelRecoveryTx,
+  GuardianError,
+  guardianFollow,
   guardianStatusJson,
   guardianMethods,
   inPower,
@@ -39,6 +41,7 @@ import {
   recoveryWaits,
   type GuardianChange,
   type GuardianClient,
+  type GuardianFollow,
   type GuardianRead,
   type GuardianStatusJson,
   type GuardianStep,
@@ -343,6 +346,31 @@ export class GuardianRelay {
     return { team: { offered, address: which?.address.toLowerCase() ?? null, on: !!on, keys: which ? (on && !this.counts(on.address) ? 1 : teamKeys(which)) : null }, ...(uncounted.length ? { uncountedGuardians: uncounted } : {}) }
   }
 
+  /**
+   * Spec 018 RC-13: what leaves this Safe, as it is or as its set-up will create it, with the guardians of `home` as just read (null: not
+   * deployed), for the same transaction as something else its owner signs there. Null: nothing. `created`: the file in the account's own
+   * set-up.
+   */
+  async follow(safe: Address, home: SafeNow | null, created: Address | null): Promise<GuardianFollow | null> {
+    const unread = (): never => refuse(503, 'GUARDIAN_READ_UNAVAILABLE', 'your Safe could not be read just now: nothing was prepared, try again in a minute')
+    const read = await this.read(safe)
+    if (read.kind === 'unread') return unread()
+    let change: GuardianFollow | null
+    try {
+      change = guardianFollow(read.kind === 'safe' ? read : null, home, created, this.deps.registry)
+    } catch (e) {
+      if (e instanceof GuardianError) return refuse(409, 'GUARDIAN_BLOCKED', e.message)
+      throw e
+    }
+    const holds = home ? home.guardians : created ? [created] : []
+    if (holds.length && !(await this.factoryReady().catch(unread))) refuse(409, 'GUARDIAN_NO_PASSKEY_SIGNER', 'a new passkey cannot sign on this network yet')
+    for (const g of change?.add ?? []) parseGuardian(g, safe, this.deps.registry)
+    await this.checkTeams(holds, safe, read.kind === 'safe' ? read.owners : (home?.owners ?? []))
+    // Nobody signs for a module whose code is not the pinned one, or whose wait is not known.
+    if (change) await this.wait(change.module).catch(unread)
+    return change
+  }
+
   /** The Safe and its recovery, read now. */
   look(safe: Address): Promise<GuardianRead> {
     return this.read(safe)
@@ -627,8 +655,8 @@ export class GuardianRelay {
    * asks there again, before `onSend`, whether what stays is a way back, by the Safe as it was last read and the last there is of the team's. When either
    * throws nothing leaves, and that is the answer. `turn` is waited for once nothing else of the relayer is being sent, for what has to be
    * read again as late as that. A read that has begun is not stopped when its time is over (TURN_MS) or when another one refuses, and it can
-   * answer once this has, with the account free again: so a turn reads and writes nothing of the account, and what it has not begun when
-   * `over` is aborted it does not begin. `landed` is told the block where it ran.
+   * answer once this has, with the account free again: so a turn only reads, and writes nothing of the account. `over` is aborted then, for
+   * the turn that waits for one answer before it asks the rest: it does not begin the rest. `landed` is told the block where it ran.
    */
   async submit(account: GuardianAccount, action: GuardianAction, body: OwnerSignature, onSend?: (p: { guardian: Address | null; nonce: bigint }) => void, gate?: () => void, more: { turn?: (over: AbortSignal) => Promise<void>; landed?: (block: number) => void } = {}): Promise<GuardianDone> {
     const good = (): Prepared => {
