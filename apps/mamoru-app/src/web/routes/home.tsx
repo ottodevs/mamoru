@@ -201,6 +201,8 @@ export const homeCopy = {
   checkedAt: (time: string) => `Checked at ${time}.`,
   // Owner sentences: only the owner ends these, so each keeps its own words and goes first.
   waitRenewal: (amount: string) => `${amount} USDC waits for your approval.`,
+  // otto/mamoru#655: a renewal is due but the USDC it named is no longer there (less than 0.10 now): the owner still learns it.
+  waitRenewalNone: 'Mamoru waits for your approval.',
   // otto/mamoru#618 (spec 020): what is left to buy or to sell of the token the account holds, and why it waits.
   waitHold: (side: 'buy' | 'sell', amount: string, token: string, why: string | null) => `${amount} USDC of ${token} left to ${side}${why ? `: ${why}` : ''}.`,
   holdWhyDepth: "the pool can't take more right now",
@@ -958,16 +960,28 @@ export function engineStatus(f: FundingView, rejoin: string | null = null): Engi
   // stays under Positions (the idle note).
   if (hold?.code === 'DECIDE_WAIT_RENEWAL') return { line: joined(homeCopy.waitHold(hold.hold!, usd(BigInt(hold.amountUsdc)), marketOf(hold.pool), holdWhy(hold.code)), check), tier: 'waiting' }
   const renewal = waits.filter((w) => w.code === 'DECIDE_WAIT_RENEWAL')
-  if (renewal.length) return { line: joined(homeCopy.waitRenewal(usd(renewal.reduce((a, w) => a + BigInt(w.amountUsdc), 0n))), check), tier: 'waiting' }
+  if (renewal.length) {
+    // Never more than the USDC held now; when less than 0.10 is left the sentence stays, without the amount.
+    const named = renewal.reduce((a, w) => a + BigInt(w.amountUsdc), 0n)
+    const shown = named < idle ? named : idle
+    return { line: joined(shown >= MIN_ENTRY_USDC ? homeCopy.waitRenewal(usd(shown)) : homeCopy.waitRenewalNone, check), tier: 'waiting' }
+  }
   if (overAmt > 0n) return { line: homeCopy.overLimit(usd(overAmt), cap), tier: 'waiting' }
 
   // The reasons, each with its sentence and the amount it names; the largest is the line's one sentence. The money idle
   // now is one budget: each reason takes its part of it, and none names more than is there.
   const reasons: { amount: bigint; text: string }[] = []
   let budget = idle - overAmt
+  // What is left of the money on this chain (Base): every reason below names Base's money, so each takes from it as well, and
+  // only what is left there can rejoin a pool. No money map (an older operator): the view is the home chain's alone.
+  const homeChain = f.money?.chains.find((c) => c.chainId === BASE_SLEEVE.chainId)
+  const homeAll = f.money ? (homeChain ? homeChain.idle.reduce((a, t) => a + (t.held ? 0n : BigInt(t.valueUsdc)), 0n) : 0n) : idle + sav
+  let homeLeft = homeAll > sav ? homeAll - sav : 0n
+  homeLeft = homeLeft > overAmt ? homeLeft - overAmt : 0n
   const take = (a: bigint) => {
     const t = a < budget ? a : budget
     budget -= t
+    homeLeft = homeLeft > t ? homeLeft - t : 0n
     return t
   }
   const depthFall = (code: string) => (code === 'DECIDE_WAIT_DEPTH' || code === 'REMOTE_DEPTH_BELOW_BUDGET' ? 'depth' : code === 'DECIDE_ENTRY_PAUSED_FALL' ? 'fall' : null)
@@ -977,11 +991,15 @@ export function engineStatus(f: FundingView, rejoin: string | null = null): Engi
     const sum = take(waits.reduce((a, w) => a + BigInt(w.amountUsdc), 0n))
     if (sum >= MIN_ENTRY_USDC) reasons.push({ amount: sum, text: homeCopy.waits(usd(sum), homeCopy.whyMany(waits.length, why)) })
   } else {
+    // Two waits with the same reason are one: added up by reason, then compared.
+    const byWhy = new Map<string, bigint>()
     for (const w of waits) {
       const why = whyOfWait(w.code, w.pool)
       // A code the page has no words for takes nothing: its money stays in what is not placed yet.
-      if (!why) continue
-      const amount = take(BigInt(w.amountUsdc))
+      if (why) byWhy.set(why, (byWhy.get(why) ?? 0n) + BigInt(w.amountUsdc))
+    }
+    for (const [why, sum] of byWhy) {
+      const amount = take(sum)
       if (amount >= MIN_ENTRY_USDC) reasons.push({ amount, text: homeCopy.waits(usd(amount), why) })
     }
   }
@@ -989,8 +1007,11 @@ export function engineStatus(f: FundingView, rejoin: string | null = null): Engi
   // the idle USDC only the part paid with cash: what the vaults cannot pay (otto/mamoru#618).
   if (hold) {
     const trade = BigInt(hold.amountUsdc)
+    // The operator says how much of it is kept in cash (`keptUsdc`); an older one does not, and then the vaults are taken to
+    // pay first, as before.
     const vaultsPay = f.positions.filter((p) => p.vault).reduce((a, p) => a + BigInt(p.valueUsdc ?? p.amountUsdc), 0n)
-    if (hold.hold === 'buy') take(trade > vaultsPay ? trade - vaultsPay : 0n)
+    const cash = hold.keptUsdc !== undefined && /^\d+$/.test(hold.keptUsdc) ? BigInt(hold.keptUsdc) : trade > vaultsPay ? trade - vaultsPay : 0n
+    if (hold.hold === 'buy') take(cash < trade ? cash : trade)
     reasons.push({ amount: trade, text: homeCopy.waitHold(hold.hold!, usd(trade), marketOf(hold.pool), holdWhy(hold.code)) })
   }
   // What the operator says waits only for the smallest vault deposit, and the fees waiting for their own minimum.
@@ -999,10 +1020,8 @@ export function engineStatus(f: FundingView, rejoin: string | null = null): Engi
   if (sw && sav >= MIN_ENTRY_USDC) reasons.push({ amount: sav, text: homeCopy.waits(usd(sav), homeCopy.whyFloor(usd(savFloor))) })
   // The move is the account's own chain's (one sleeve's ops): it names the idle money only when that is where it sits.
   // No money map (an older operator): the view is the home chain's alone. A map without the home chain: nothing there.
-  if (rejoin !== null && budget >= MIN_ENTRY_USDC) {
-    const home = f.money?.chains.find((c) => c.chainId === BASE_SLEEVE.chainId)
-    const homeAll = f.money ? (home ? home.idle.reduce((a, t) => a + (t.held ? 0n : BigInt(t.valueUsdc)), 0n) : 0n) : idle + sav
-    const rejoining = take(homeAll > sav ? homeAll - sav : 0n)
+  if (rejoin !== null) {
+    const rejoining = take(homeLeft < budget ? homeLeft : budget)
     if (rejoining >= MIN_ENTRY_USDC) reasons.push({ amount: rejoining, text: homeCopy.waits(usd(rejoining), homeCopy.whyRejoin(pairOf(rejoin))) })
   }
   // What the money map lists in flight (only its rows; a gap the map does not explain is not called a transfer).
@@ -1011,12 +1030,14 @@ export function engineStatus(f: FundingView, rejoin: string | null = null): Engi
   // Any network's position out of range keeps the working state away; its hold code is read only on the account's own chain.
   // otto/mamoru#402: the precise codes DECIDE_RANGE_WAIT / _WEEKLY_CAP / _EXIT_ONLY read as the generic line, as on the row.
   // It competes by its value with the other reasons (otto/mamoru#655).
-  const out = f.positions.find((p) => !p.inRange && !p.vault)
+  const outs = f.positions.filter((p) => !p.inRange && !p.vault)
+  const valueOf = (p: FundingView['positions'][number]) => BigInt(p.valueUsdc ?? p.amountUsdc)
+  const out = outs.reduce<(typeof outs)[number] | undefined>((m, p) => (m === undefined || valueOf(p) > valueOf(m) ? p : m), undefined)
   if (out) {
     const code = holdsApply(out as { chainId?: number }, BASE_SLEEVE.chainId) ? f.engine.rangeHolds?.find((h) => h.tokenId === out.tokenId)?.code : undefined
     // EXIT_ONLY is named too: the generic line would promise a re-entry that is not planned.
     const shown = code && (RANGE_HOLD_COPY_CODES.has(code) || code === 'DECIDE_RANGE_EXIT_ONLY') ? code : undefined
-    reasons.push({ amount: BigInt(out.valueUsdc ?? out.amountUsdc), text: homeCopy.heldLine(pairOf(out.pool, out.amounts), shown) })
+    reasons.push({ amount: valueOf(out), text: homeCopy.heldLine(pairOf(out.pool, out.amounts), shown) })
   }
 
   // otto/mamoru#549 r2 (Ot, 8 Dec): working only with at least 95% of the money placed. The whole is the money map's
@@ -2596,7 +2617,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
             transfers={[]}
           />
           {/* No positions: what is idle, under the total (with positions it is under the table, on Positions). */}
-          {f && noPositions ? <IdleNote s={whole!.s} monad={hasMonad} gasWei={f.active ? f.eth : undefined} facts={idleFacts(f)} /> : null}
+          {f && noPositions ? <IdleNote s={whole!.s} monad={hasMonad} gasWei={f.active ? f.eth : undefined} facts={idleFacts(whole!.f)} /> : null}
           {engineShown ? <EngineLine line={maskText(engineShown)} tier={engineStatusShown!.tier} /> : null}
         </>
         )
@@ -2612,7 +2633,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
           <>
             {strategyRow}
             {noPositions ? (
-              <IdleNote s={whole!.s} monad={hasMonad} gasWei={f.active ? f.eth : undefined} facts={idleFacts(f)} />
+              <IdleNote s={whole!.s} monad={hasMonad} gasWei={f.active ? f.eth : undefined} facts={idleFacts(whole!.f)} />
             ) : (
               <Working plan={plan} rejoin={rejoin} f={whole!.f} poolReads={pools.data} monad={hasMonad} s={whole!.s} apy={apy.data} pools={vsShown.rows?.pools ?? null} savingsUsd={vsShown.rows?.savingsUsd ?? 0} firstDays={vsShown.rows?.apr.reason === 'first-30-days'} price={price} otherChainsUsdc={otherChainsUsdc} stuckInFrame onStart={null} />
             )}
