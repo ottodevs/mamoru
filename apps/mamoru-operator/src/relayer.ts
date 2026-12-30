@@ -154,7 +154,7 @@ export class Relayer {
      * first nonce that is missing.
      */
     only?: { nonce: number; beside: readonly Hex[]; lost?: true },
-    /** otto/mamoru#613: asked when its turn came, once whatever was sent before it ended. When it throws, nothing is signed or sent. */
+    /** otto/mamoru#613: asked when its turn came, once whatever was sent before it ended. When it throws, nothing is signed or sent. Every other send waits for it, so it has a time of its own (TURN_MS). */
     turn?: () => Promise<void>,
   ): Promise<{ hash: Hex; receipt: TransactionReceipt }> {
     if (this.refusal !== null) return Promise.reject(new ReasonError('CHAIN_UNSUPPORTED', this.refusal))

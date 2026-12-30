@@ -4,6 +4,7 @@ import { describe, expect, test } from 'bun:test'
 import type { Address } from '@mamoru/domain'
 import { address, baseRegistry } from '@mamoru/registry'
 import { RECOVERY_MODULE } from '@mamoru/account/guardian'
+import { BackupOwnerRefusal } from '../src/backup-owner.ts'
 import { GuardianRelay, type GuardianRelayDeps } from '../src/guardian.ts'
 import { account, file, live, SAFE, TEAM, TEAM_SAFE, world } from './guardian-world.ts'
 import { rawNode } from './raw-node.ts'
@@ -57,6 +58,44 @@ describe('a removal over the real relayer (#615)', () => {
       expect([lost.code, lost.left.length, lost.left[0]!.nonce]).toEqual(['GUARDIAN_UNKNOWN', 1, 41])
       expect(lost.message).toContain(lost.left[0]!.hash)
       expect(lost.message).not.toMatch(NOT_SENT)
+    } finally {
+      console.error = quiet
+    }
+  })
+
+  test('otto/mamoru#613: what it asks in its turn is over in time, with a provider that never answers, and the transaction of the next account goes out; what it refuses there is not signed', async () => {
+    const quiet = console.error
+    console.error = () => {}
+    const never = () => new Promise<never>(() => {})
+    try {
+      for (const [name, turn, allowed, want] of [
+        ['never', never, true, 'GUARDIAN_READ_UNAVAILABLE'],
+        ['refused', async () => {}, false, 'GUARDIAN_NOT_OFFERED'],
+        // Sent: the Safe of this test never shows it.
+        ['asked', async () => {}, true, 'GUARDIAN_UNKNOWN'],
+      ] as const) {
+        const chain = rawNode()
+        try {
+          const w = world({ registry: baseRegistry, owners: [address('SafeWebAuthnSharedSigner', baseRegistry), TEAM], held: { [RECOVERY_MODULE]: { guardians: [FILE], threshold: 1n } } })
+          const guardian = new GuardianRelay({ ...(w.guardian as unknown as { deps: GuardianRelayDeps }).deps, send: chain.send, turnMs: 50 })
+          const p = await guardian.prepareRemove(account, { guardian: FILE })
+          let [turned, reads, signed] = [false, 0, 0]
+          chain.node.reading = async () => void reads++
+          const gate = () => {
+            if (turned && !allowed) throw new BackupOwnerRefusal(409, want, 'not now')
+          }
+          const one = guardian.submit(account, 'remove', approve(live, p), () => void signed++, gate, { turn: () => ((turned = true), turn()) }).then(() => 'ok', (e: { code: string }) => e.code)
+          // Another account's, asked for meanwhile.
+          const next = Bun.sleep(5).then(() => chain.send({ to: TEAM, data: '0x' })).then(() => 'out')
+          const late = Bun.sleep(3_000).then(() => 'still waiting')
+          expect([name, await Promise.race([next, late]), await Promise.race([one, late])]).toEqual([name, 'out', want])
+          // Of the one that was refused nothing was read to send it, nothing was signed, and its nonce is the next one's.
+          const mine = name === 'asked' ? 1 : 0
+          expect([name, reads, signed, chain.raw.map((r) => r.nonce)]).toEqual([name, 1 + mine, mine, mine ? [41, 42] : [41]])
+        } finally {
+          chain.stop()
+        }
+      }
     } finally {
       console.error = quiet
     }

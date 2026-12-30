@@ -122,14 +122,16 @@ Today `LiveAccount.webauthn` does two jobs: it derives the address and it is the
   for a new file. A removal that failed changes nothing, because the file is still there. An account the operator never
   stored is stored with it right before the send; if the disk takes neither, nothing is sent.
 - A guardian on the list of a module that is off has no power there (`inPower`), and what asks whether a file is on a
-  Safe goes by that. The reach and the file are asked again when the send's turn comes, under the owner-set lock.
+  Safe goes by that. The reach and the file are asked again when the send's turn comes, under the owner-set lock, for ten
+  seconds at most: every other send of the relayer waits meanwhile. Past that nothing is sent (503).
 - `BridgeOut` asks one question before it makes the account's Safe on Ethereum for its set-up (`siblingMayStart`), at
   the prepare, before the relayer pays for anything, and as the last thing before the send, under the owner-set lock. For
   an account created with a file it reads the home by two providers. If the file left it, that Safe is not made, and one
   that is there already is not enabled, nor its enable sent again, while two providers of Ethereum say that the file has
   power there. One that Mamoru runs already is not asked. A move of money and a conversion do not ask: the owner's money
   leaves only through that Safe. On Monad only a Safe that is known to be there goes on; one on the record alone is
-  refused, and the operator there asks the rest, with the relay of those Safes.
+  refused, and the operator there asks the rest, with the relay of those Safes. Its owner is told that Mamoru made none and
+  that nothing changed, never to try again.
 - The relayer pays for two changes of guardians a day per account on Ethereum, and only for a Safe Mamoru knows of.
 - The Safes on Monad are listed first and relayed after: until their relay is there an account with one is refused the
   set-up and the removal of its file, as today.

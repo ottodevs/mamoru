@@ -27,5 +27,5 @@ export function rawNode() {
     waitForTransactionReceipt: async ({ hash }: { hash: Hex }) => ({ transactionHash: hash, status: 'success', blockNumber: 1n, logs: [] }),
   } as unknown as PublicClient
   const relayer = new Relayer(`0x${'11'.repeat(32)}`, client, `http://127.0.0.1:${server.port}`, 8453)
-  return { raw, node, send: (tx: { to: Address; data: Hex }, onSigned?: (hash: Hex, nonce: number) => void) => relayer.send(tx, undefined, undefined, onSigned), stop: () => server.stop(true) }
+  return { raw, node, send: (tx: { to: Address; data: Hex }, onSigned?: (hash: Hex, nonce: number) => void, turn?: () => Promise<void>) => relayer.send(tx, undefined, undefined, onSigned, undefined, turn), stop: () => server.stop(true) }
 }

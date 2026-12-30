@@ -70,10 +70,10 @@ export const witnessLine = (chains: readonly (readonly [chainId: number, w: Reco
 /** What one of them answered, or why it did not. `early`: it says that it cannot say so yet. */
 export type Said<T> = { operator: string; answer: T | null; why: string; early?: boolean }
 
-const within = <T>(ms: number, run: Promise<T>): Promise<T> => {
+export const within = <T>(ms: number, run: Promise<T>, why = () => new Error(`no answer in ${ms} ms`)): Promise<T> => {
   let timer: ReturnType<typeof setTimeout> | undefined
   const late = new Promise<never>((_, no) => {
-    timer = setTimeout(() => no(new Error(`no answer in ${ms} ms`)), ms)
+    timer = setTimeout(() => no(why()), ms)
   })
   return Promise.race([run, late]).finally(() => clearTimeout(timer))
 }
