@@ -56,8 +56,8 @@ export function useRecoveryRequests(accountKey: string | undefined) {
 }
 
 type Flow = { kind: 'idle' } | { kind: 'busy'; what: string } | { kind: 'ready'; prepared: ReadyCancel } | { kind: 'error'; text: string }
-/** One request: another one on the same Safe has another date, or waits on another recovery module. */
-const recoveryIdOf = (r: RecoveryRequestView) => `${r.chainId}:${r.safe.toLowerCase()}:${r.module.toLowerCase()}:${r.executeAfter}`
+/** One request: another one on the same Safe has another date, or waits on another recovery module. A Worker from before a rollback names none. */
+const recoveryIdOf = (r: Omit<RecoveryRequestView, 'module'> & { module?: string }) => `${r.chainId}:${r.safe.toLowerCase()}:${r.module?.toLowerCase() ?? ''}:${r.executeAfter}`
 
 /** One cancelled from this page: `at`, when the cancel went through; `told`, once the owner has gone on to Security or another request waited there. */
 export type CancelledRequest = { request: RecoveryRequestView; at: number; told: boolean }

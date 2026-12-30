@@ -32,6 +32,9 @@ describe("the team's Safes of the build", () => {
     const none = { offered: false, address: null, on: false, keys: null }
     const s = (address: string | null, on = false, keys: number | null = 1) => ({ state: 'deployed', guardians: [other], team: { offered: !on, address, on, keys } })
     for (const at of [known, known.toLowerCase()]) expect(withBuiltTeam(s(at, true, 2), built)).toEqual(s(at, true, 1))
+    // Made by two, and one alone has it now: the servers say so, and one it is.
+    const two = [{ address: known.toLowerCase(), keys: 2 as const }]
+    for (const [said, keys] of [[1, 1], [2, 2], [null, 2], [3, 2]]) expect(withBuiltTeam(s(known, true, said), two)).toEqual(s(known, true, keys))
     expect(withBuiltTeam(s(other), built)).toEqual({ ...s(null), team: none })
     // None in the build: nobody is the team.
     expect(withBuiltTeam(s(known), [])).toEqual({ ...s(null), team: none })

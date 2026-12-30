@@ -47,7 +47,7 @@ export class TeamSafeReads {
 
   constructor(
     readonly safes: TeamSafes,
-    /** The networks this operator serves: its own, and on Base Monad too. */
+    /** The networks this operator serves: its own, and on Base also Monad and Ethereum, each when it is read here (boot.ts). */
     readonly chains: TeamChain[],
     private readonly alert: (text: string) => void = (text) => logErr('[alert]', text),
     private readonly now: () => number = Date.now,

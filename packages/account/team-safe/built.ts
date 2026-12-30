@@ -24,6 +24,7 @@ export function withBuiltTeam<T extends { state: string }>(status: T, built: rea
   const at = team?.address?.toLowerCase()
   if (!team || !at) return status
   const known = built.find((b) => b.address === at)
-  if (known) return { ...status, team: { ...team, keys: known.keys } satisfies TeamInStatus }
+  // One key alone, when the servers say so of a Safe made by two: it is not as it should be. More than it was made with is said by nobody.
+  if (known) return { ...status, team: { ...team, keys: team.keys === 1 ? 1 : known.keys } satisfies TeamInStatus }
   return { ...status, team: { offered: false, address: null, on: false, keys: null } satisfies TeamInStatus, ...(team.on ? { foundGuardians: [...foundGuardians.filter((g) => g.toLowerCase() !== at), at] } : {}) }
 }
