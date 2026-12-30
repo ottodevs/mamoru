@@ -250,6 +250,11 @@ export type AccountState = {
   /** otto/mamoru#615: the home's Safe was seen without the file it was created with (`ctx.guardian`): that key there again is one that was found. */
   creationFileLeft?: true
   /**
+   * otto/mamoru#613 (spec 018 RC-14): whether that file is still on the home is not known: two recovery modules are on there, and it is not
+   * among the guardians of the one that is read. Not `creationFileLeft`, which stays for good: it goes with the next read that settles it.
+   */
+  creationFileUnsure?: true
+  /**
    * otto/mamoru#613 (spec 018 RC-14): the recovery files that each Safe of the account has had. Only added to. One that is here and is not
    * on that Safe now has left it: it may have signed a recovery that anybody who has it can send once the file is a guardian again, so it
    * is never set up again. `found`: nobody had shown Mamoru whose it was when it was taken off. `gone`: it was not there, or its module was
