@@ -872,8 +872,8 @@ describe('funds by token and what Mamoru is doing', () => {
     const old = engineStatus({ ...midEntry, positions: [tiny], usdc: '600000', idle: [], engine: { placing: false, nextReviewAt: at } })!
     expect(old.tier).toBe('waiting')
     expect(old.line).toMatch(/^0\.60 USDC is not placed yet\. Next check at \d\d:\d\d\.$/)
-    // The same with the operator's word that the 0.60 waits for the 1.00 minimum: it is not counted, so it is working.
-    const sent = engineStatus({ ...midEntry, positions: [tiny], usdc: '600000', idle: [], engine: { placing: false, nextReviewAt: at, idleWait: { amountUsdc: '600000', floorUsdc: '1000000' } } })!
+    // The same with the operator's vault minimum (1.00): the 0.60 is under it, cannot be placed, and is not counted, so it is working.
+    const sent = engineStatus({ ...midEntry, positions: [tiny], usdc: '600000', idle: [], engine: { placing: false, nextReviewAt: at, vaultMinUsdc: '1000000' } })!
     expect(sent.tier).toBe('working')
     expect(sent.line).toStartWith('Your money is working. 0.60 USDC waits to reach the 1.00 minimum. Next check at ')
     // Money in flight counts in the whole: 50 placed, 0.60 fees, 20 on its way is 70% placed.

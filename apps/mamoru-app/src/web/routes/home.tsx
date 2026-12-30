@@ -797,7 +797,7 @@ export function Working({ stuckInFrame = false, rejoin = null, f, s, apy, price 
           </ul>
         </>
       )}
-      <IdleNote s={s} monad={monad} gasWei={f.active ? f.eth : undefined} facts={idleFacts(f)} />
+      <IdleNote s={s} monad={monad} gasWei={f.active ? f.eth : undefined} facts={idleFacts(f, rejoin)} />
       {onStart ? (
         <div className="flex justify-end pt-4">
           <button type="button" className="act" onClick={() => onStart()}>
@@ -896,18 +896,17 @@ function idleValue(f: FundingView): bigint {
 }
 
 /**
- * otto/mamoru#655: the figures of the USDC the Safe holds that the status line and the idle note both name, worked out once
- * from the operator's view (`f.usdc` is the Safe of this operator's chain, never another network's money).
- *  - `sav`: collected fees waiting for the savings deposit's sweep minimum, never more than the USDC held now.
- *  - `wait`: idle USDC the last review left only for being under the smallest vault deposit (`engine.idleWait`), never more
- *    than what is held now beside the fees, and none without it: an older operator names no such reason.
+ * otto/mamoru#655: the figures of the money the status line and the idle note both name, worked out once from the operator's
+ * view. `usdc` is Base's idle USDC alone (USDC only: another token counts for `rejoin`, nothing else): the home chain's of the
+ * money map, nothing when the map has no home chain, the view's own `usdc` without a map.
+ *  - `sav`: collected fees waiting for the savings deposit's sweep minimum, never more than Base's USDC.
  *  - `over`: what stays idle above the account's limit, from 0.10 USDC.
+ *  - `vaultMin`: the smallest vault deposit of the plan (`engine.vaultMinUsdc`), or null (no vault, an older operator).
  */
-export function idleFacts(f: FundingView) {
+function basics(f: FundingView) {
   const sw = f.engine?.savingsWait
-  // The USDC of this operator's chain: a whole-money view (every network) sums `usdc` over them, and the review's figures are the home Safe's.
-  const home = f.money?.chains.find((c) => c.chainId === BASE_SLEEVE.chainId)
-  const usdcNow = f.money ? (home ? home.idle.reduce((a, t) => a + (t.token === 'USDC' && !t.held ? BigInt(t.amount) : 0n), 0n) : 0n) : BigInt(f.usdc)
+  const homeChain = f.money?.chains.find((c) => c.chainId === BASE_SLEEVE.chainId)
+  const usdcNow = f.money ? (homeChain ? homeChain.idle.reduce((a, t) => a + (t.token === 'USDC' && !t.held ? BigInt(t.amount) : 0n), 0n) : 0n) : BigInt(f.usdc)
   const swOk = !!sw && /^\d+$/.test(sw.pendingUsdc) && /^\d+$/.test(sw.floorUsdc)
   const savRead = swOk ? BigInt(sw.pendingUsdc) : 0n
   const sav = savRead < usdcNow ? savRead : usdcNow
@@ -916,32 +915,109 @@ export function idleFacts(f: FundingView) {
   const over = BigInt(f.exposure?.overUsdc ?? '0')
   const heldOver = over < idle ? over : idle
   const overAmt = heldOver >= MIN_ENTRY_USDC ? heldOver : 0n
-  const iw = f.engine?.idleWait
-  const iwOk = !!iw && /^\d+$/.test(iw.amountUsdc) && /^\d+$/.test(iw.floorUsdc) && BigInt(iw.floorUsdc) > 0n
-  const room = usdcNow > sav ? usdcNow - sav : 0n
-  const cap = (a: bigint, b: bigint) => (a < b ? a : b)
-  const wait = iwOk ? cap(cap(BigInt(iw.amountUsdc), room), idle > overAmt ? idle - overAmt : 0n) : 0n
-  return { usdcNow, sav, savFloor: swOk ? BigInt(sw.floorUsdc) : 0n, idleAll, idle, overAmt, wait, waitFloor: iwOk ? BigInt(iw.floorUsdc) : 0n, cap: f.exposure ? usdPlain(f.exposure.capUsdc) : '' }
+  // Every token of Base, valued (what a range move left out of its range), and the same without a map.
+  const homeAll = f.money ? (homeChain ? homeChain.idle.reduce((a, t) => a + (t.held ? 0n : BigInt(t.valueUsdc)), 0n) : 0n) : idleAll
+  const vm = f.engine?.vaultMinUsdc
+  const vaultMin = vm !== undefined && /^\d+$/.test(vm) && BigInt(vm) > 0n ? BigInt(vm) : null
+  return { usdcNow, sav, savFloor: swOk ? BigInt(sw.floorUsdc) : 0n, idleAll, idle, overAmt, homeChain, homeAll, vaultMin, cap: f.exposure ? usdPlain(f.exposure.capUsdc) : '' }
+}
+
+/**
+ * The accounting of the idle money, once: each reason takes its part of Base's idle USDC (less the pending savings and what is
+ * over the limit), in the order there is: the engine's waits (added up by reason), the cash kept for a purchase of the held
+ * token. A range move then takes the rest of Base (tokens too): it is rejoining, and does not wait for a minimum. What is
+ * left in USDC, above zero and under the smallest vault deposit, waits to reach it (`floorAmt`); at or above it, or without
+ * the field, it is not placed yet. Nothing names more than is there now; a renewal is the owner's and takes nothing.
+ */
+function ledger(f: FundingView, rejoin: string | null) {
+  const b = basics(f)
+  const { sav, idle, overAmt, homeAll, vaultMin } = b
+  const waitsAll = (f.engine?.waiting ?? []).filter((w) => w.code !== 'DECIDE_WAIT_RENEWAL')
+  // otto/mamoru#618 (spec 020 HB-19): what is left to buy or to sell of the held token.
+  const hold = waitsAll.find((w) => w.hold && BigInt(w.amountUsdc) >= MIN_ENTRY_USDC)
+  // otto/mamoru#128, #549: money held back on purpose says why, so a still account never looks stopped.
+  const waits = waitsAll.filter((w) => !w.hold && BigInt(w.amountUsdc) >= MIN_ENTRY_USDC)
+  const reasons: { amount: bigint; text: string }[] = []
+  const free = b.usdcNow > sav ? b.usdcNow - sav : 0n
+  let usdc = free > overAmt ? free - overAmt : 0n
+  let budget = idle - overAmt
+  let base = homeAll > sav ? homeAll - sav : 0n
+  base = base > overAmt ? base - overAmt : 0n
+  const take = (a: bigint) => {
+    const t = a < usdc ? (a < budget ? a : budget) : usdc < budget ? usdc : budget
+    usdc -= t
+    budget -= t
+    base = base > t ? base - t : 0n
+    return t
+  }
+  const depthFall = (code: string) => (code === 'DECIDE_WAIT_DEPTH' || code === 'REMOTE_DEPTH_BELOW_BUDGET' ? 'depth' : code === 'DECIDE_ENTRY_PAUSED_FALL' ? 'fall' : null)
+  if (waits.length > 1 && waits.every((w) => depthFall(w.code) !== null)) {
+    const kinds = new Set(waits.map((w) => depthFall(w.code)))
+    const why = kinds.size > 1 ? homeCopy.whyManyBoth : kinds.has('depth') ? homeCopy.whyManyDepth : homeCopy.whyManyFall
+    const sum = take(waits.reduce((a, w) => a + BigInt(w.amountUsdc), 0n))
+    if (sum >= MIN_ENTRY_USDC) reasons.push({ amount: sum, text: homeCopy.waits(usd(sum), homeCopy.whyMany(waits.length, why)) })
+  } else {
+    // Two waits with the same reason are one: added up by reason, then compared. A code the page has no words for takes
+    // nothing: its money stays in what is not placed yet.
+    const byWhy = new Map<string, bigint>()
+    for (const w of waits) {
+      const why = whyOfWait(w.code, w.pool)
+      if (why) byWhy.set(why, (byWhy.get(why) ?? 0n) + BigInt(w.amountUsdc))
+    }
+    for (const [why, sum] of byWhy) {
+      const amount = take(sum)
+      if (amount >= MIN_ENTRY_USDC) reasons.push({ amount, text: homeCopy.waits(usd(amount), why) })
+    }
+  }
+  // A purchase of the held token: its sentence is the trade's own (the amount is the trade, not idle money). It takes from
+  // the idle USDC only the cash kept for it: the operator says how much (`keptUsdc`); an older one does not, and then the
+  // vaults are taken to pay first.
+  if (hold) {
+    const trade = BigInt(hold.amountUsdc)
+    if (hold.hold === 'buy') {
+      const vaultsPay = f.positions.filter((p) => p.vault).reduce((a, p) => a + BigInt(p.valueUsdc ?? p.amountUsdc), 0n)
+      const cash = hold.keptUsdc !== undefined && /^\d+$/.test(hold.keptUsdc) ? BigInt(hold.keptUsdc) : trade > vaultsPay ? trade - vaultsPay : 0n
+      take(cash < trade ? cash : trade)
+    }
+    reasons.push({ amount: trade, text: homeCopy.waitHold(hold.hold!, usd(trade), marketOf(hold.pool), holdWhy(hold.code)) })
+  }
+  // A range move of the last hours took the rest of Base's money (tokens too) out of its range: it rejoins the pool.
+  if (rejoin !== null) {
+    const r = base < budget ? base : budget
+    budget -= r
+    usdc = usdc > r ? usdc - r : 0n
+    base -= r
+    if (r >= MIN_ENTRY_USDC) reasons.push({ amount: r, text: homeCopy.waits(usd(r), homeCopy.whyRejoin(pairOf(rejoin))) })
+  }
+  // The USDC that is left, under the smallest vault deposit, cannot be placed: it waits to reach it.
+  const floorAmt = vaultMin !== null && usdc > 0n && usdc < vaultMin ? usdc : 0n
+  budget -= floorAmt
+  if (floorAmt >= MIN_ENTRY_USDC) reasons.push({ amount: floorAmt, text: homeCopy.waits(usd(floorAmt), homeCopy.whyFloor(usd(vaultMin!))) })
+  if (f.engine?.savingsWait && sav >= MIN_ENTRY_USDC) reasons.push({ amount: sav, text: homeCopy.waits(usd(sav), homeCopy.whyFloor(usd(b.savFloor))) })
+  return { ...b, reasons, budget, floorAmt, hold, waits }
+}
+
+/** The figures the idle note under Positions names, the same as the status line's (`rejoin`: the pool of a recent range move). */
+export function idleFacts(f: FundingView, rejoin: string | null = null) {
+  const b = basics(f)
+  return { sav: b.sav, savFloor: b.savFloor, overAmt: b.overAmt, cap: b.cap, vaultMin: b.vaultMin, floorAmt: ledger(f, rejoin).floorAmt }
 }
 
 /**
  * What the engine of a running account says between operations, and its tier; null when it is not running. First that
  * applies: placing, a reading missing, what only the owner ends (a renewal, then the limit), then the one shape of
  * otto/mamoru#655 (Ot, 30 Dec): `{state} {amount} USDC waits {why}. Next check at {HH:MM}.`
- *  - state: "Your money is working." with at least 95% of the money placed, nothing otherwise. What waits under the
- *    savings minimum (collected fees, the idle USDC the operator says waits for the smallest vault deposit) does not count
- *    against the 95%.
- *  - the middle sentence only from 0.10 USDC up, one only: the largest reason (the engine's waits, the savings minimum,
- *    rejoining a pool, money in flight, a token left to buy or sell, a position out of range by its value). Every idle amount
- *    is counted once and never more than the USDC held now. What no reason covers, from 0.10 USDC up, is "not placed yet":
- *    the fact alone, no text made up for it.
+ *  - state: "Your money is working." with at least 95% of the money placed, nothing otherwise. What waits under a savings
+ *    minimum (collected fees, Base's idle USDC under the smallest vault deposit) does not count against the 95%.
+ *  - the middle sentence only from 0.10 USDC up, one only: the largest reason (the engine's waits, the minimum, rejoining a
+ *    pool, money in flight, a token left to buy or sell, a position out of range by its value). Every idle amount is counted
+ *    once (see `ledger`). What no reason covers, from 0.10 USDC up, is "not placed yet": the fact alone.
  * `rejoin`: the pool of a range move of the last hours, so money left out of its new range is named as rejoining it.
  */
 export function engineStatus(f: FundingView, rejoin: string | null = null): EngineStatus | null {
   if (!f.active || !f.engine) return null
-  // Under the smallest entry (10 cents) a remainder is rounding, never named as money on its way (otto/mamoru#194).
-  const { usdcNow, sav, savFloor, idleAll, idle, overAmt, wait, waitFloor, cap } = idleFacts(f)
-  const sw = f.engine.savingsWait
+  const b = basics(f)
+  const { usdcNow, sav, idleAll, idle, overAmt, cap } = b
   const putting = usdcNow - sav
   if (f.engine.placing) return { line: putting >= MIN_ENTRY_USDC ? homeCopy.putting(usd(putting)) : homeCopy.placing, tier: 'acting' }
   // otto/mamoru#212: past the cap (counted across networks) new money stays idle; gains on what is placed are kept.
@@ -952,83 +1028,21 @@ export function engineStatus(f: FundingView, rejoin: string | null = null): Engi
   const check = next ? homeCopy.nextCheck(next) : checked ? homeCopy.checkedAt(checked) : ''
   const joined = (...parts: string[]) => parts.filter(Boolean).join(' ')
   const waitsAll = f.engine.waiting ?? []
-  // otto/mamoru#618 (spec 020 HB-19): what is left to buy or to sell of the held token.
-  const hold = waitsAll.find((w) => w.hold && BigInt(w.amountUsdc) >= MIN_ENTRY_USDC)
-  // otto/mamoru#128, #549: money held back on purpose says why, so a still account never looks stopped.
-  const waits = waitsAll.filter((w) => !w.hold && BigInt(w.amountUsdc) >= MIN_ENTRY_USDC)
-  // What is left of the money on this chain (Base): every reason of the engine names Base's money, so none is limited by the
-  // money of every network together. No money map (an older operator): the view is the home chain's alone.
-  const homeChain = f.money?.chains.find((c) => c.chainId === BASE_SLEEVE.chainId)
-  const homeAll = f.money ? (homeChain ? homeChain.idle.reduce((a, t) => a + (t.held ? 0n : BigInt(t.valueUsdc)), 0n) : 0n) : idle + sav
-  const homeIdle = homeAll > sav ? homeAll - sav : 0n
+  const holdOwner = waitsAll.find((w) => w.hold && BigInt(w.amountUsdc) >= MIN_ENTRY_USDC)
   // Only the owner ends these, so they are said before anything that ends on its own; a renewal before the limit, which
   // stays under Positions (the idle note).
-  if (hold?.code === 'DECIDE_WAIT_RENEWAL') return { line: joined(homeCopy.waitHold(hold.hold!, usd(BigInt(hold.amountUsdc)), marketOf(hold.pool), holdWhy(hold.code)), check), tier: 'waiting' }
-  const renewal = waits.filter((w) => w.code === 'DECIDE_WAIT_RENEWAL')
+  if (holdOwner?.code === 'DECIDE_WAIT_RENEWAL') return { line: joined(homeCopy.waitHold(holdOwner.hold!, usd(BigInt(holdOwner.amountUsdc)), marketOf(holdOwner.pool), holdWhy(holdOwner.code)), check), tier: 'waiting' }
+  const renewal = waitsAll.filter((w) => !w.hold && w.code === 'DECIDE_WAIT_RENEWAL' && BigInt(w.amountUsdc) >= MIN_ENTRY_USDC)
   if (renewal.length) {
-    // Never more than the USDC held now; when less than 0.10 is left the sentence stays, without the amount.
+    // Never more than Base's USDC now; when less than 0.10 is left the sentence stays, without the amount.
     const named = renewal.reduce((a, w) => a + BigInt(w.amountUsdc), 0n)
-    const room = homeChain ? homeIdle : idle
+    const room = usdcNow > sav ? usdcNow - sav : 0n
     const shown = named < room ? named : room
     return { line: joined(shown >= MIN_ENTRY_USDC ? homeCopy.waitRenewal(usd(shown)) : homeCopy.waitRenewalNone, check), tier: 'waiting' }
   }
   if (overAmt > 0n) return { line: homeCopy.overLimit(usd(overAmt), cap), tier: 'waiting' }
 
-  // The reasons, each with its sentence and the amount it names; the largest is the line's one sentence. The money idle
-  // now is one budget: each reason takes its part of it, and none names more than is there.
-  const reasons: { amount: bigint; text: string }[] = []
-  let budget = idle - overAmt
-  // What is left of the money on this chain (Base): every reason below names Base's money, so each takes from it as well, and
-  // only what is left there can rejoin a pool. No money map (an older operator): the view is the home chain's alone.
-  let homeLeft = homeIdle > overAmt ? homeIdle - overAmt : 0n
-  // Never more than the USDC there is now where the reason is told: Base's when the map has the home chain, else all there is.
-  const take = (a: bigint) => {
-    const room = homeChain && homeLeft < budget ? homeLeft : budget
-    const t = a < room ? a : room
-    budget -= t
-    homeLeft = homeLeft > t ? homeLeft - t : 0n
-    return t
-  }
-  const depthFall = (code: string) => (code === 'DECIDE_WAIT_DEPTH' || code === 'REMOTE_DEPTH_BELOW_BUDGET' ? 'depth' : code === 'DECIDE_ENTRY_PAUSED_FALL' ? 'fall' : null)
-  if (waits.length > 1 && waits.every((w) => depthFall(w.code) !== null)) {
-    const kinds = new Set(waits.map((w) => depthFall(w.code)))
-    const why = kinds.size > 1 ? homeCopy.whyManyBoth : kinds.has('depth') ? homeCopy.whyManyDepth : homeCopy.whyManyFall
-    const sum = take(waits.reduce((a, w) => a + BigInt(w.amountUsdc), 0n))
-    if (sum >= MIN_ENTRY_USDC) reasons.push({ amount: sum, text: homeCopy.waits(usd(sum), homeCopy.whyMany(waits.length, why)) })
-  } else {
-    // Two waits with the same reason are one: added up by reason, then compared.
-    const byWhy = new Map<string, bigint>()
-    for (const w of waits) {
-      const why = whyOfWait(w.code, w.pool)
-      // A code the page has no words for takes nothing: its money stays in what is not placed yet.
-      if (why) byWhy.set(why, (byWhy.get(why) ?? 0n) + BigInt(w.amountUsdc))
-    }
-    for (const [why, sum] of byWhy) {
-      const amount = take(sum)
-      if (amount >= MIN_ENTRY_USDC) reasons.push({ amount, text: homeCopy.waits(usd(amount), why) })
-    }
-  }
-  // A purchase of the held token: its sentence is the trade's own (the amount is the trade, not idle money). It takes from
-  // the idle USDC only the part paid with cash: what the vaults cannot pay (otto/mamoru#618).
-  if (hold) {
-    const trade = BigInt(hold.amountUsdc)
-    // The operator says how much of it is kept in cash (`keptUsdc`); an older one does not, and then the vaults are taken to
-    // pay first, as before.
-    const vaultsPay = f.positions.filter((p) => p.vault).reduce((a, p) => a + BigInt(p.valueUsdc ?? p.amountUsdc), 0n)
-    const cash = hold.keptUsdc !== undefined && /^\d+$/.test(hold.keptUsdc) ? BigInt(hold.keptUsdc) : trade > vaultsPay ? trade - vaultsPay : 0n
-    if (hold.hold === 'buy') take(cash < trade ? cash : trade)
-    reasons.push({ amount: trade, text: homeCopy.waitHold(hold.hold!, usd(trade), marketOf(hold.pool), holdWhy(hold.code)) })
-  }
-  // What the operator says waits only for the smallest vault deposit, and the fees waiting for their own minimum.
-  const waitTaken = take(wait)
-  if (waitTaken >= MIN_ENTRY_USDC) reasons.push({ amount: waitTaken, text: homeCopy.waits(usd(waitTaken), homeCopy.whyFloor(usd(waitFloor))) })
-  if (sw && sav >= MIN_ENTRY_USDC) reasons.push({ amount: sav, text: homeCopy.waits(usd(sav), homeCopy.whyFloor(usd(savFloor))) })
-  // The move is the account's own chain's (one sleeve's ops): it names the idle money only when that is where it sits.
-  // No money map (an older operator): the view is the home chain's alone. A map without the home chain: nothing there.
-  if (rejoin !== null) {
-    const rejoining = take(homeLeft < budget ? homeLeft : budget)
-    if (rejoining >= MIN_ENTRY_USDC) reasons.push({ amount: rejoining, text: homeCopy.waits(usd(rejoining), homeCopy.whyRejoin(pairOf(rejoin))) })
-  }
+  const { reasons, budget, floorAmt, hold, waits } = ledger(f, rejoin)
   // What the money map lists in flight (only its rows; a gap the map does not explain is not called a transfer).
   const moving = (f.money?.inFlight ?? []).filter((t) => t.stage !== 'failed' && t.stage !== 'minted' && /^\d+$/.test(t.amountUsdc)).reduce((a, t) => a + BigInt(t.amountUsdc), 0n)
   if (moving >= MIN_ENTRY_USDC) reasons.push({ amount: moving, text: homeCopy.waits(usd(moving), homeCopy.whyBridge) })
@@ -1063,10 +1077,10 @@ export function engineStatus(f: FundingView, rejoin: string | null = null): Engi
   const reasonLine = plain ? homeCopy.notPlaced(usd(notPlaced)) : main ? main.text : ''
   // Nothing placed is no cruise: the panel says so on its own (nothingPlaced). A token without a price is a notice in the
   // tabs' frame; a few wei of a priced token value at 0 and are rounding, so value 0 alone is not read as unpriced here.
-  if (!main && !plain && (f.positions.length === 0 || unlisted) && idle < MIN_ENTRY_USDC && waits.length === 0) return null
+  if (!main && !plain && (f.positions.length === 0 || unlisted) && idle < MIN_ENTRY_USDC && waits.length === 0 && !hold) return null
   if (!main && !plain && unlisted) return null
-  // otto/mamoru#655 (Ot, 30 Dec): what waits under the savings minimum is not apart: it cannot be placed yet.
-  const exempt = sav + waitTaken
+  // otto/mamoru#655 (Ot, 30 Dec): what waits under a savings minimum is not apart: it cannot be placed yet.
+  const exempt = sav + floorAmt
   const apart = total - placed > exempt ? total - placed - exempt : 0n
   const working = f.positions.length > 0 && !out && !unlisted && apart * 100n <= total * 5n
   const line = joined(working ? homeCopy.mostlyWorking : '', reasonLine, check)
@@ -1098,21 +1112,20 @@ export function IdleNote({ s, monad = false, gasWei, facts }: { s: Split; monad?
   const gas = gasWei !== undefined && /^\d+$/.test(gasWei) ? formatUnits(gasWei, 'ETH') : null
   const gasLine = gasWei !== undefined ? homeCopy.gasReserve(gas, monad) : null
   // An unpriced token is named even when nothing priced is idle: it is money, just not counted yet.
-  // otto/mamoru#655: the same figures, and the same reasons, as the status line (idleFacts). Each part has its own line; a
-  // savings reason is told only for the money the operator says waits for it, never for money that waits for gas, an
-  // approval or the limit.
+  // otto/mamoru#655: the same figures, and the same reasons, as the status line (idleFacts). Each part has its own line; the
+  // minimum is told only for Base's USDC that is left under it, never for money that waits for gas, an approval or the limit.
   const sav = facts ? facts.sav : 0n
   const savShown = sav >= DUST_USDC
-  const floorShown = facts !== undefined && facts.wait >= DUST_USDC
+  const floorShown = facts !== undefined && facts.floorAmt >= DUST_USDC
   const overShown = facts !== undefined && facts.overAmt >= DUST_USDC
-  const rest = s.idle - sav - (floorShown ? facts!.wait : 0n) - (overShown ? facts!.overAmt : 0n)
+  const rest = s.idle - sav - (floorShown ? facts!.floorAmt : 0n) - (overShown ? facts!.overAmt : 0n)
   const idleShown = rest >= DUST_USDC || unpriced.length > 0
   if (!idleShown && !gasLine && !savShown && !floorShown && !overShown) return null
   return (
     <div className="wc-idle" data-testid="idle-note">
       {floorShown ? (
         <p className="wc-idle-l1" data-testid="idle-floor">
-          <MaskText text={homeCopy.idleFloor(usd(facts!.wait), usd(facts!.waitFloor))} amount={usd(facts!.wait)} />
+          <MaskText text={homeCopy.idleFloor(usd(facts!.floorAmt), usd(facts!.vaultMin!))} amount={usd(facts!.floorAmt)} />
         </p>
       ) : null}
       {overShown ? (
@@ -2622,7 +2635,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
             transfers={[]}
           />
           {/* No positions: what is idle, under the total (with positions it is under the table, on Positions). */}
-          {f && noPositions ? <IdleNote s={whole!.s} monad={hasMonad} gasWei={f.active ? f.eth : undefined} facts={idleFacts(whole!.f)} /> : null}
+          {f && noPositions ? <IdleNote s={whole!.s} monad={hasMonad} gasWei={f.active ? f.eth : undefined} facts={idleFacts(whole!.f, rejoin)} /> : null}
           {engineShown ? <EngineLine line={maskText(engineShown)} tier={engineStatusShown!.tier} /> : null}
         </>
         )
@@ -2638,7 +2651,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
           <>
             {strategyRow}
             {noPositions ? (
-              <IdleNote s={whole!.s} monad={hasMonad} gasWei={f.active ? f.eth : undefined} facts={idleFacts(whole!.f)} />
+              <IdleNote s={whole!.s} monad={hasMonad} gasWei={f.active ? f.eth : undefined} facts={idleFacts(whole!.f, rejoin)} />
             ) : (
               <Working plan={plan} rejoin={rejoin} f={whole!.f} poolReads={pools.data} monad={hasMonad} s={whole!.s} apy={apy.data} pools={vsShown.rows?.pools ?? null} savingsUsd={vsShown.rows?.savingsUsd ?? 0} firstDays={vsShown.rows?.apr.reason === 'first-30-days'} price={price} otherChainsUsdc={otherChainsUsdc} stuckInFrame onStart={null} />
             )}

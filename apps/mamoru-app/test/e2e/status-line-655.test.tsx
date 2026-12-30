@@ -16,7 +16,7 @@ describe('the Portfolio status line, every case', () => {
       expect(engineStatus(c.f, c.rejoin ?? null)?.line ?? null).toBe(c.after)
       // The idle note under Positions shares the figures: what it says and what it never says.
       if (c.note || c.notNote) {
-        const text = render(<IdleNote s={split(c.f, null)} facts={idleFacts(c.f)} />).text
+        const text = render(<IdleNote s={split(c.f, null)} facts={idleFacts(c.f, c.rejoin ?? null)} />).text
         for (const n of c.note ?? []) expect(text).toContain(n)
         for (const n of c.notNote ?? []) expect(text).not.toContain(n)
       }
@@ -47,13 +47,13 @@ describe('the Portfolio status line, every case', () => {
 })
 
 describe('what no longer fits on the line stays under Positions', () => {
-  test('without the operator\'s word (an older operator) the idle note names no savings reason', () => {
+  test('without the vault minimum (an older operator) the idle note names no minimum', () => {
     const f = CASES.find((c) => c.name.startsWith('A against an older operator'))!.f
     expect(render(<IdleNote s={split(f, null)} facts={idleFacts(f)} />).text).toContain('Idle 0.26 USDC waits for the next move.')
   })
-  test('the line and the note use the same amount: never more than the USDC held now', () => {
-    const f = CASES.find((c) => c.name.startsWith('withdrawal after the review: 0.26 said'))!.f
-    expect(idleFacts(f).wait).toBe(150_000n)
+  test('the line and the note use the same amount: Base\'s USDC left under the minimum', () => {
+    const f = CASES.find((c) => c.name.startsWith('a cap with 0.40 of room'))!.f
+    expect(idleFacts(f).floorAmt).toBe(400_000n)
   })
 })
 

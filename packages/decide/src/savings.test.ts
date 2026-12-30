@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { conservadorLiveV8, grantKey, v7EnginePolicy } from '@mamoru/policy'
 import { address, baseRegistry, entry } from '@mamoru/registry'
 import { sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
-import { allocate, bucketObs, decide, placedOf, harvestSaleOf, positionValue, reinvestRoomOf, idleWaitOf, savingsSweepOf, sweepFloorOf, type Observation, type PoolObs, type PositionObs, type VaultObs } from './index.ts'
+import { allocate, bucketObs, decide, harvestSaleOf, positionValue, reinvestRoomOf, savingsSweepOf, sweepFloorOf, type Observation, type PoolObs, type PositionObs, type VaultObs } from './index.ts'
 
 // otto/mamoru#413 (spec 012 savings-layer.md): harvested USDC is savings in the Stable vault, outside the bucket weights.
 // conservador-live-v8 as the engine runs it (Stable 50 in vaults / WETH-USDC 25 / USDC-cbBTC 25, vault floor 1 USDC).
@@ -253,119 +253,6 @@ describe('no savings, no change', () => {
     const e = decide({ ...o, savings: { pending: 0n, shares: {} } }, V8)
     expect(e.decisionId).toBe(d.decisionId)
     expect(e.proposal).toEqual(d.proposal)
-  })
-})
-
-describe('otto/mamoru#655: the idle USDC that waits for the smallest vault deposit (idleWaitOf)', () => {
-  const usdc = (raw: bigint, over: Partial<Observation> = {}) => account(500n * USDC, 0n, 0n, { balances: { USDC: raw, USDT: 0n, cbBTC: 0n, WETH: 0n }, ...over })
-  const wait = (o: Observation, over: Partial<Parameters<typeof idleWaitOf>[2]> = {}) => idleWaitOf(o, V8, { ...decide(o, V8), reason: 'DECIDE_IN_RANGE', ...over })
-  const OK = { amount: 260_000n, floor: 1n * USDC }
-
-  test('an account on its targets with 0.26 idle: that money waits for the 1.00 minimum, and the decision is untouched', () => {
-    const o = usdc(260_000n)
-    const d = decide(o, V8)
-    expect(d.proposal).toBeNull()
-    expect(wait(o)).toEqual(OK)
-    // Read-only: deciding again with the function's answer around changes nothing (same id, same record).
-    expect(decide(o, V8).decisionId).toBe(d.decisionId)
-  })
-  test('nothing: no idle USDC, or the minimum reached (the engine deposits it)', () => {
-    expect(wait(usdc(0n))).toBeNull()
-    expect(wait(usdc(1n * USDC), { proposal: null })).toBeNull()
-    expect(decide(usdc(1n * USDC), V8).proposal).toMatchObject({ kind: 'vault_deposit' })
-    expect(wait(usdc(5n * USDC))).toBeNull()
-  })
-  test('a decision that moves something this review: the money is being used, not waiting', () => {
-    expect(wait(usdc(260_000n), { proposal: { kind: 'vault_deposit' } })).toBeNull()
-  })
-  test('pending savings are not idle USDC for this: they have their own minimum', () => {
-    expect(wait(usdc(260_000n, { savings: { pending: 260_000n, shares: {} } }))).toBeNull()
-    // 0.66 pending and 0.26 beside it: only the 0.26.
-    expect(wait(usdc(920_000n, { savings: { pending: 660_000n, shares: {} } }))).toEqual(OK)
-  })
-  test('the vault bucket\'s own wait is not kept aside by the comparison, as in allocate: with it the engine would deposit', () => {
-    // 1.10 free, a 0.20 wait of the vault bucket itself: spare is 1.10, at the minimum, so this is not the comparison that stopped it.
-    expect(wait(usdc(1_100_000n), { proposal: null, waiting: [{ bucket: 'stables', amount: 200_000n }] })).toBeNull()
-    // The same 0.20 on another bucket: spare is 0.90, and what is reported is 0.90 (nothing else named).
-    expect(wait(usdc(1_100_000n), { proposal: null, waiting: [{ bucket: 'weth-usdc', amount: 200_000n }] })).toEqual({ amount: 900_000n, floor: 1n * USDC })
-    // Under the minimum with the vault bucket's own wait: the wait is taken off what is reported.
-    expect(wait(usdc(900_000n), { proposal: null, waiting: [{ bucket: 'stables', amount: 200_000n }] })).toEqual({ amount: 700_000n, floor: 1n * USDC })
-  })
-  test('a decision that did not reach the comparison, or acted before it: nothing is said', () => {
-    const o = usdc(260_000n)
-    const d = decide(o, V8)
-    expect(idleWaitOf(o, V8, d)).toEqual(OK)
-    for (const reason of ['DECIDE_SLOT_BUSY', 'DECIDE_PAUSED', 'OBS_DEPOSIT_UNSAFE', 'RISK_DEPEG_PAIRED'] as const) expect(idleWaitOf(o, V8, { ...d, reason })).toBeNull()
-    // A proposal the gate dropped ends with the gate's reason: the money was being used.
-    expect(idleWaitOf(o, V8, { ...d, reason: 'SESSION_MISSING', trail: [{ gate: 'ehg', verdict: 'NO_GO', reason: 'SESSION_MISSING' }] })).toBeNull()
-    // A purga step of a pool's row that says the same code as the hold is not a dropped proposal.
-    expect(idleWaitOf(o, V8, { ...d, reason: 'STRATEGY_PREFERENCE', trail: [{ gate: 'purga', verdict: 'NO_GO', reason: 'STRATEGY_PREFERENCE' }] })).toEqual(OK)
-    // `DECIDE_WAIT_DEPTH`: a depth cut of a proposal (no wait of depth beside it) did not reach it; a bucket's wait of depth did.
-    expect(idleWaitOf(o, V8, { ...d, reason: 'DECIDE_WAIT_DEPTH' })).toBeNull()
-    expect(idleWaitOf(o, V8, { ...d, reason: 'DECIDE_WAIT_DEPTH', waiting: [{ bucket: 'weth-usdc', code: 'DECIDE_WAIT_DEPTH', amount: 10_000n }] })).toEqual({ amount: 250_000n, floor: 1n * USDC })
-    // And as `decide` itself ends: a busy slot, a pause.
-    const busy = usdc(260_000n, { slot: { opId: 'x', state: 'sent' } })
-    expect(idleWaitOf(busy, V8, decide(busy, V8))).toBeNull()
-    const paused = usdc(260_000n, { intents: { paused: true, exitRequested: false } })
-    expect(idleWaitOf(paused, V8, decide(paused, V8))).toBeNull()
-  })
-  test('a plan that does not allocate by target weights never reaches that comparison', () => {
-    const o = usdc(260_000n)
-    expect(idleWaitOf(o, { ...V8, allocation: undefined } as typeof V8, decide(o, V8))).toBeNull()
-  })
-  test('the limit is read as decide reads it: savings shares count as placed, so they add no room', () => {
-    const o = usdc(260_000n, { savings: { pending: 0n, shares: { 'vault:gtUSDCp': sharesOf(100n * USDC) } }, vaults: [vault('vault:gtUSDCp', 600n * USDC), vault('vault:waBasUSDC', 0n)] })
-    const placed = placedOf(o, V8)
-    // A limit that leaves 0.05 beyond everything placed, shares included: 0.05, not more.
-    const capped = { ...o, cap: { capUsdc: placed + 50_000n, elsewhereUsdc: 0n } }
-    expect(idleWaitOf(capped, V8, { ...decide(capped, V8), proposal: null, reason: 'DECIDE_IN_RANGE' })?.amount).toBe(50_000n)
-  })
-  test('what a wait names is not counted (and never more than there is)', () => {
-    expect(wait(usdc(260_000n), { waiting: [{ bucket: 'weth-usdc', amount: 260_000n }] })).toBeNull()
-    expect(wait(usdc(260_000n), { waiting: [{ bucket: 'weth-usdc', amount: 100_000n }] })).toEqual({ amount: 160_000n, floor: 1n * USDC })
-    expect(wait(usdc(260_000n), { waiting: [{ bucket: 'weth-usdc', amount: 40n * USDC }] })).toBeNull()
-  })
-  test('above the account limit it is not savings minimum that holds it', () => {
-    expect(wait(usdc(260_000n, { cap: { capUsdc: 900n * USDC, elsewhereUsdc: 0n } }))).toBeNull()
-    // The limit leaves 0.05 of room: only that part could go.
-    expect(wait(usdc(260_000n, { cap: { capUsdc: placedOf(usdc(0n), V8) + 50_000n, elsewhereUsdc: 0n } }))).toEqual({ amount: 50_000n, floor: 1n * USDC })
-  })
-  test('a deposit still unsafe', () => {
-    expect(wait(usdc(260_000n, { deposits: [{ token: 'USDC', amount: 260_000n, safe: false } as never] }))).toBeNull()
-  })
-  test('the vault is unread', () => {
-    expect(wait(usdc(260_000n, { vaultsUnread: ['vault:gtUSDCp'] }))).toBeNull()
-  })
-  test('the vault bucket is held still (a fall, a schedule, a depeg)', () => {
-    for (const code of ['DECIDE_ENTRY_PAUSED_FALL', 'DECIDE_ENTRY_PAUSED_SCHEDULED', 'RISK_DEPEG_PAIRED'] as const) {
-      const o = usdc(260_000n)
-      const d = decide(o, V8)
-      expect(idleWaitOf(o, V8, { ...d, buckets: d.buckets.map((b) => (b.bucket === 'stables' ? { ...b, code } : b)) })).toBeNull()
-    }
-  })
-  test('the vault takes no deposit at all (its own limit)', () => {
-    expect(wait(usdc(260_000n, { vaults: [vault('vault:gtUSDCp', 500n * USDC, { maxDeposit: 0n }), vault('vault:waBasUSDC', 0n, { maxDeposit: 0n })] }))).toBeNull()
-  })
-  test('what the engine never looks at below the minimum does not matter: the vault ratio, the V4 room, the room under the drain line', () => {
-    expect(wait(usdc(260_000n, { budget: { room: 10n ** 12n, vaultRoom: 0n } }))).toEqual(OK)
-    // A vault bucket over its line (the drain side would redeem): still the comparison that stops 0.26.
-    expect(wait(account(700n * USDC, 0n, 0n, { balances: { USDC: 260_000n, USDT: 0n, cbBTC: 0n, WETH: 0n } }), { proposal: null })).toEqual(OK)
-  })
-  test('a small account in proportion (A of the ticket): half in the vault near its target, two pools in their band, 6% idle', () => {
-    // 4.56 in all: 2.20 in the vault, 1.05 in each pool, 0.26 idle (5.8%): every part within a tenth of its target.
-    const small = obs({
-      balances: { USDC: 262_600n, USDT: 0n, cbBTC: 0n, WETH: 0n },
-      positions: [position(WETH, 1n, 1_050_000n), position(BTC, 2n, 1_050_000n)],
-      vaults: [vault('vault:gtUSDCp', 2_200_000n), vault('vault:waBasUSDC', 0n)],
-    })
-    const d = decide(small, V8)
-    expect(d.proposal).toBeNull()
-    expect(idleWaitOf(small, V8, d)).toEqual({ amount: 262_600n, floor: 1n * USDC })
-  })
-  test('no vault in the plan (Monad)', () => {
-    const noVault = { ...V8, buckets: V8.buckets.filter((b) => !b.vaults?.length) } as typeof V8
-    const o = usdc(260_000n)
-    expect(idleWaitOf(o, noVault, { ...decide(o, V8), proposal: null })).toBeNull()
   })
 })
 
