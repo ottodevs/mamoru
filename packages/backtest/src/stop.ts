@@ -14,6 +14,8 @@ export type StopTrack = {
   changes: StopChange[]
   /** Times the high started again under itself: the way back in. */
   restarts: number
+  /** When each high was made, unix s. */
+  highs: number[]
   minShareBps: number
   /** The nearest the account came to its floor: (value - floor) / high, bps; under 0 it went through it. */
   nearestBps: number
@@ -32,7 +34,7 @@ export type StopTrack = {
   zeros: { time: number; emptied: number | null; back: number | null }[]
 }
 
-export const newStopTrack = (): StopTrack => ({ reads: 0, unread: 0, changes: [], restarts: 0, minShareBps: 10_000, nearestBps: 10_000, fallBps: 0, overLimitBps: 0, selling: 0, longestSale: 0, sale: 0, atZero: 0, zeros: [] })
+export const newStopTrack = (): StopTrack => ({ reads: 0, unread: 0, changes: [], restarts: 0, highs: [], minShareBps: 10_000, nearestBps: 10_000, fallBps: 0, overLimitBps: 0, selling: 0, longestSale: 0, sale: 0, atZero: 0, zeros: [] })
 
 const bps = (n: bigint, of: bigint) => (of === 0n ? 0 : Number((n * 10_000n) / of))
 
@@ -51,6 +53,7 @@ export function trackStop(t: StopTrack, r: StopValue, now: number, before: StopS
   if (state.selling) t.selling++
   t.longestSale = Math.max(t.longestSale, t.sale)
   if (before && state.since !== before.since && r.value < before.high) t.restarts++
+  if (state.since !== before?.since) t.highs.push(state.since)
   if (state.share !== before?.share) t.changes.push({ time: now, shareBps: state.share, high, floor, value: r.value, volatile: r.volatile })
   const zero = t.zeros.at(-1)
   if (state.share === 0) {

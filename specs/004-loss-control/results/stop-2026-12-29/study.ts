@@ -67,9 +67,21 @@ function volatileOf(ds: Dataset, i: number, ps: readonly { pool: string; liquidi
   return Number(usdc)
 }
 
-type Cell = { id: string; file: string; split: 'train' | 'test' | 'whole' | 'forced'; ticks?: (day: number) => number; from?: number; to?: number; fromTime?: string; toTime?: string }
-/** Five days flat, down `fall` ticks in `days`, then to `end` in 40 days, and there. */
-const forced = (id: string, fall: number, days: number, end: number): Cell => ({ id: `forced: ${id}`, file: '', split: 'forced', ticks: (day) => (day <= 5 ? 0 : day <= 5 + days ? (fall * (day - 5)) / days : fall + ((end - fall) * Math.min(40, day - 5 - days)) / 40) })
+type Cell = { id: string; file: string; split: 'train' | 'test' | 'whole' | 'forced'; ticks?: (day: number) => number; days?: number; fallAt?: number; from?: number; to?: number; fromTime?: string; toTime?: string }
+/** 10 % down, in ticks: the account stays under its high, so that one gets old. */
+const SLIP = -1_054
+/**
+ * Five days flat, down `fall` ticks in `days`, then to `end` in 40 days, and there. `age`: 10 % down in two days after the high,
+ * flat from there, and the fall starts so many days after the high.
+ */
+const forced = (id: string, fall: number, days: number, end: number, age = 0): Cell => {
+  const at = 5 + age
+  const base = age ? SLIP : 0
+  return {
+    id: `forced: ${id}${age ? `, ${age} days after the high` : ''}`, file: '', split: 'forced', days: age ? at + days + 45 : 90, fallAt: at,
+    ticks: (day) => (day <= at ? base * Math.min(1, Math.max(0, day - 5) / 2) : base + (day <= at + days ? (fall * (day - at)) / days : fall + ((end - fall) * Math.min(40, day - at - days)) / 40)),
+  }
+}
 const CELLS: Cell[] = [
   ...LAB_WINDOWS.filter((w) => w.id !== 'aug2024').map((w) => ({ id: w.id, file: w.file, split: w.split, from: windowBlocks(w).fromBlock, to: windowBlocks(w).toBlock })),
   ...['13', '20', '27'].map((d) => ({ id: `nov2026 from ${d} Nov`, file: 'base-2026-11-fall-10m.json', split: 'test' as const, fromTime: `2026-11-${d}T00:00:00Z` })),
@@ -87,22 +99,32 @@ const CELLS: Cell[] = [
   forced('three quarters in 20 days, then flat', 2 * HALF, 20, 2 * HALF),
   forced('three quarters in 12 hours, back up in 40 days', 2 * HALF, 0.5, 0),
   forced('three quarters in 12 hours, then flat', 2 * HALF, 0.5, 2 * HALF),
+  ...[45, 80].flatMap((age) => [
+    forced('half in 20 days, back up in 40 days', HALF, 20, 0, age),
+    forced('half in 20 days, then flat', HALF, 20, HALF, age),
+    forced('half in 12 hours, then flat', HALF, 0.5, HALF, age),
+    forced('three quarters in 20 days, back up in 40 days', 2 * HALF, 20, 0, age),
+    forced('three quarters in 20 days, then flat', 2 * HALF, 20, 2 * HALF, age),
+    forced('three quarters in 12 hours, then flat', 2 * HALF, 0.5, 2 * HALF, age),
+  ]),
 ]
 
-/** Both volatile tokens at `ticks(day)` from their start, with a wave of 2 % every three days, hourly for 90 days. No swap fees: only what the rule does. */
-const made = (ticks: (day: number) => number): Dataset =>
-  syntheticDataset({ samples: 2_160, step: 3_600, tick: (k, i) => { const d = Math.round(ticks(i / 24) + 200 * Math.sin((2 * Math.PI * i) / 72)); return k === 1 ? -d : k === 2 ? d : 0 } })
+/** Both volatile tokens at `ticks(day)` from their start, with a wave of 2 % every three days, hourly. No swap fees: only what the rule does. */
+const made = (ticks: (day: number) => number, days: number): Dataset =>
+  syntheticDataset({ samples: Math.round(24 * days), step: 3_600, tick: (k, i) => { const d = Math.round(ticks(i / 24) + 200 * Math.sin((2 * Math.PI * i) / 72)); return k === 1 ? -d : k === 2 ? d : 0 } })
 
 export type Row = { cell: string; split: Cell['split']; mode: 'vault' | 'lab'; flows: boolean; variant: string; days: number; returnPct: number; maxDrawdownPct: number; ops: number; volatileOps: number; gasUsdc: number; outOfPoolsPct: number; exposurePct: number; refused: number; endUsdc: number; labReturnPct: number; stop?: StopRow }
 /** What the stop itself read (`RunResult.stop`): percent of the high or of the account, times as ISO dates. */
-export type StopRow = { reads: number; unread: number; moves: number; restarts: number; minSharePct: number; nearestPct: number; fallPct: number; overLimitPct: number; sellingPct: number; longestSale: number; atZeroPct: number; zeros: { at: string; emptied: string | null; back: string | null }[] }
-const stopRow = (t: StopTrack): StopRow => {
+/** `highAgeDays`: how old the high was when a made fall started. */
+export type StopRow = { highAgeDays?: number; reads: number; unread: number; moves: number; restarts: number; minSharePct: number; nearestPct: number; fallPct: number; overLimitPct: number; sellingPct: number; longestSale: number; atZeroPct: number; zeros: { at: string; emptied: string | null; back: string | null }[] }
+const stopRow = (t: StopTrack, fall?: number): StopRow => {
   const at = (time: number | null) => (time === null ? null : new Date(time * 1000).toISOString().slice(0, 16))
-  return { reads: t.reads, unread: t.unread, moves: t.changes.length, restarts: t.restarts, minSharePct: t.minShareBps / 100, nearestPct: t.nearestBps / 100, fallPct: t.fallBps / 100, overLimitPct: t.overLimitBps / 100, sellingPct: Math.round((10_000 * t.selling) / Math.max(1, t.reads)) / 100, longestSale: t.longestSale, atZeroPct: Math.round((10_000 * t.atZero) / Math.max(1, t.reads)) / 100, zeros: t.zeros.map((z) => ({ at: at(z.time)!, emptied: at(z.emptied), back: at(z.back) })) }
+  const high = fall === undefined ? undefined : t.highs.filter((x) => x <= fall).at(-1)
+  return { ...(high === undefined ? {} : { highAgeDays: Math.round((10 * (fall! - high)) / DAY) / 10 }), reads: t.reads, unread: t.unread, moves: t.changes.length, restarts: t.restarts, minSharePct: t.minShareBps / 100, nearestPct: t.nearestBps / 100, fallPct: t.fallBps / 100, overLimitPct: t.overLimitBps / 100, sellingPct: Math.round((10_000 * t.selling) / Math.max(1, t.reads)) / 100, longestSale: t.longestSale, atZeroPct: Math.round((10_000 * t.atZero) / Math.max(1, t.reads)) / 100, zeros: t.zeros.map((z) => ({ at: at(z.time)!, emptied: at(z.emptied), back: at(z.back) })) }
 }
 
 function runCell(c: Cell, only?: string[]): Row[] {
-  const full = c.ticks ? made(c.ticks) : decodeDataset(JSON.parse(readFileSync(`${datasetsDir()}/${c.file}`, 'utf8')) as DatasetJson)
+  const full = c.ticks ? made(c.ticks, c.days!) : decodeDataset(JSON.parse(readFileSync(`${datasetsDir()}/${c.file}`, 'utf8')) as DatasetJson)
   const at = (iso?: string) => (iso ? Date.parse(iso) / 1000 : undefined)
   const own: Dataset = { ...full, samples: full.samples.filter((s) => (c.from === undefined || s.block >= c.from) && (c.to === undefined || s.block <= c.to) && (!c.fromTime || s.time >= at(c.fromTime)!) && (!c.toTime || s.time < at(c.toTime)!)) }
   const n = own.samples.length
@@ -138,13 +160,14 @@ function runCell(c: Cell, only?: string[]): Row[] {
           gas += spent
           const now = Number(r.series.value[i]!) + gas
           const f = flowAt.get(time) ?? { add: 0, keep: 1 }
+          // A withdrawal takes its share of the tokens, and gas is not paid with them: `now` is all of them.
           index *= 1 + (now / f.keep - f.add - spent - last) / last
           last = now
           high = Math.max(high, index)
           dd = Math.max(dd, 1 - index / high)
         })
         const round = (x: number) => Math.round(x * 1000) / 1000
-        rows.push({ cell: c.id, split: c.split, mode, flows, variant: v.name, days: round(r.metrics.days), returnPct: round((index - 1) * 100), maxDrawdownPct: round(dd * 100), ops: r.ops.filter((o) => o.ok).length, volatileOps: r.ops.filter((o) => o.ok && o.pool !== STABLES).length, gasUsdc: round(gas / 1e6), outOfPoolsPct: round((100 * out) / exposed.length), exposurePct: round((100 * r.series.value.reduce((s, v, i) => s + (exposed[i] ?? 0) / Number(v), 0)) / r.series.value.length), refused: r.metrics.refused, endUsdc: round(Number(r.metrics.end) / 1e6), labReturnPct: round(r.metrics.returnBps / 100), ...(r.stop ? { stop: stopRow(r.stop) } : {}) })
+        rows.push({ cell: c.id, split: c.split, mode, flows, variant: v.name, days: round(r.metrics.days), returnPct: round((index - 1) * 100), maxDrawdownPct: round(dd * 100), ops: r.ops.filter((o) => o.ok).length, volatileOps: r.ops.filter((o) => o.ok && o.pool !== STABLES).length, gasUsdc: round(gas / 1e6), outOfPoolsPct: round((100 * out) / exposed.length), exposurePct: round((100 * r.series.value.reduce((s, v, i) => s + (exposed[i] ?? 0) / Number(v), 0)) / r.series.value.length), refused: r.metrics.refused, endUsdc: round(Number(r.metrics.end) / 1e6), labReturnPct: round(r.metrics.returnBps / 100), ...(r.stop ? { stop: stopRow(r.stop, c.fallAt === undefined ? undefined : own.samples[0]!.time + c.fallAt * DAY) } : {}) })
       }
     }
   }

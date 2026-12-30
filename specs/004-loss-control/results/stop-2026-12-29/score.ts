@@ -73,6 +73,11 @@ for (const flows of [false, true]) {
   }
 }
 
+// Under `decay` the high comes down with time, so what a fall costs depends on how old it is when the fall starts.
+console.log('\n### How old the high was when the made fall started, days, plain\n')
+console.log(`| Cell | ${rules.join(' | ')} |\n|---|${rules.map(() => '---').join('|')}|`)
+for (const cell of new Set(forced.map((r) => r.cell))) console.log(`| ${cell.replace('forced: ', '')} | ${rules.map((v) => forced.find((r) => r.cell === cell && !r.flows && r.variant === v)!.stop!.highAgeDays!.toFixed(1)).join(' | ')} |`)
+
 // What the stop itself read (`Row.stop`), so that "reached its floor" is measured. A run with no stop has none.
 for (const [name, all] of [['85 % x2', rows], ['90 % x3, hourly', second], ['85 % x2, forced falls', forced]] as const) {
   const stops = all.filter((r) => r.stop && r.mode === 'vault')

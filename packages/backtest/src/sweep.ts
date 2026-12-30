@@ -108,7 +108,8 @@ export function policyOf(v: Variant): PolicyVersion {
   const plain = !v.overrides || Object.keys(v.overrides).length === 0
   if (plain && !v.engine) return v.name === v.policy || v.harvest ? base : { ...base, policyId: `${base.policyId}+${v.name}` }
   const set = plain ? base : applyOverrides(base, v.overrides!)
-  return { ...(v.engine ? withEngineSettings(set, engineSettingsOf(v)) : set), policyId: `${base.policyId}+${v.name}` }
+  // otto/mamoru#553: a run is of one account, and its variant asks for the stop or not.
+  return { ...(v.engine ? withEngineSettings(set, engineSettingsOf(v), { stopNamed: true }) : set), policyId: `${base.policyId}+${v.name}` }
 }
 
 /** The settings of a variant's `engine`: the defaults, then the keys given, refused unless the operator would accept them. */
