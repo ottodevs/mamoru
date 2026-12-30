@@ -14,7 +14,7 @@ import { fixtureClient } from '../../src/web/fixtures/client.ts'
 import { FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
 import { askedFor, noteApproval, passkeyHint, rememberCredential, signOwnerTx } from '../../src/web/lib/passkey-sign.ts'
 import { base64url } from '../../src/web/lib/passkey.ts'
-import { ownCall } from '../own-call.ts'
+import { notOurs, ownCall } from '../own-call.ts'
 import { render } from './render.ts'
 
 // otto/mamoru#613 (spec 018 RC-02, RC-07, RC-08): the browser's side of approving with a second passkey: which passkeys the
@@ -91,7 +91,7 @@ describe('the hint a prepare carries', () => {
       expect(passkeyHint('/api/session')).toEqual({})
       const seen: Record<string, string>[] = []
       const real = globalThis.fetch
-      globalThis.fetch = (async (path: string, init: RequestInit) => (ownCall(path) ? (seen.push(init.headers as Record<string, string>), Response.json(TX)) : real(path, init))) as unknown as typeof fetch
+      globalThis.fetch = (async (path: string, init: RequestInit) => (ownCall(path) ? (seen.push(init.headers as Record<string, string>), Response.json(TX)) : notOurs(path))) as unknown as typeof fetch
       try {
         await httpClient.activatePrepare('acct')
       } finally {
@@ -106,7 +106,7 @@ describe('the hint a prepare carries', () => {
       const of = (path: string) => passkeyHint(`/api/accounts/${path}`)['x-mamoru-passkey']
       const sent: string[] = []
       const real = globalThis.fetch
-      globalThis.fetch = (async (path: string, init: RequestInit) => (ownCall(path) ? (sent.push(path), Response.json({})) : real(path, init))) as unknown as typeof fetch
+      globalThis.fetch = (async (path: string) => (ownCall(path) ? (sent.push(path), Response.json({})) : notOurs(path))) as unknown as typeof fetch
       try {
         const sig = await signOwnerTx({ ...TX, credentialIds: [C2, C1] }, [C2, C1])
         expect(of('fee-acct/transfer/prepare')).toBe(C1)

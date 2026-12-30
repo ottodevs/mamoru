@@ -8,7 +8,7 @@ import { ApiRequestError } from '../../src/web/api/client.ts'
 import { approveCancel, checkCancelPrepared, NO_CREDENTIAL, NOT_CONFIRMED, prepareCancel } from '../../src/web/lib/account-security.ts'
 import { checkPrepared, type GuardianToSign } from '../../src/web/lib/guardian.ts'
 import { approveRemoval } from '../../src/web/lib/signers.ts'
-import { ownCall } from '../own-call.ts'
+import { notOurs, ownCall } from '../own-call.ts'
 
 // otto/mamoru#512: the browser checks a guardian prepare again before the passkey is asked.
 const SAFE = getAddress('0x5262a1b0c0ffee00000000000000000000025ed0')
@@ -221,7 +221,7 @@ describe('otto/mamoru#615: a set-up whose answer is lost is told as what the acc
     let n = 0
     let sends = 0
     try {
-      globalThis.fetch = (async (path: string, init?: RequestInit) => (!ownCall(path) ? real(path, init) : init?.method === 'POST' ? send(++sends) : reads[Math.min(n++, reads.length - 1)]!())) as unknown as typeof fetch
+      globalThis.fetch = (async (path: string, init?: RequestInit) => (!ownCall(path) ? notOurs(path) : init?.method === 'POST' ? send(++sends) : reads[Math.min(n++, reads.length - 1)]!())) as unknown as typeof fetch
       const error = await sendAndConfirm('k', ready, signature, 1).then(
         () => null,
         (e: Error) => e.message,
