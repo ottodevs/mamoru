@@ -20,8 +20,8 @@ type Node = {
   unknown?: { code: number; message: string; http?: number } | 'answers'
   /** It says that of every hash, its own head's included. */
   noHash?: true
-  /** It runs a call by hash in its latest block. */
-  ignoresHash?: true
+  /** It runs a call by hash in its latest block; `old`: only one by the hash of a block that is not among its last. */
+  ignoresHash?: true | 'old'
   /** It refuses several requests in one batch. */
   noBatch?: true
   /** Asked for the block it called final by its number, it has another one. */
@@ -62,7 +62,7 @@ const answer = (node: Node, url: string, method: string, params: unknown[]): { r
   if (method === 'eth_getCode') return { result: '0x6080' }
   if (method === 'eth_getTransactionCount') return { result: '0x7' }
   const { data } = params[0] as { data: Hex }
-  if (data === keccak256(toHex('getBlockNumber()')).slice(0, 10)) return { result: encodeAbiParameters([{ type: 'uint256' }], [node.ignoresHash || known < 0n || known > top ? HEAD : known]) }
+  if (data === keccak256(toHex('getBlockNumber()')).slice(0, 10)) return { result: encodeAbiParameters([{ type: 'uint256' }], [node.ignoresHash === true || (node.ignoresHash && known < HEAD - 32n) || known < 0n || known > top ? HEAD : known]) }
   return { result: encodeFunctionResult({ abi: safeAbi, functionName: 'getOwners', result: [SAFE] }) }
 }
 
@@ -143,8 +143,9 @@ describe('the check of the providers (#613, condition 7)', () => {
   }, SLOW)
 
   test('a provider that runs a call in its latest block, that calls its head final, or that is far behind, fails', async () => {
-    const [ignores, eager, slow] = await Promise.all([script([{ ignoresHash: true }]), script([{ final: HEAD }]), script([{ final: HEAD - 9_500n }])])
-    expect(failed(ignores.lines)).toEqual(['a call by hash runs in that block: it ran in another block', 'a call at a hash no block has is refused: not asked: it fails the same request for a block it has'])
+    const [ignores, old, eager, slow] = await Promise.all([script([{ ignoresHash: true }]), script([{ ignoresHash: 'old' }]), script([{ final: HEAD }]), script([{ final: HEAD - 9_500n }])])
+    expect(failed(ignores.lines)).toEqual(['a call by hash runs in that block: it ran in another block', 'a call at a hash no block has is refused: not asked: it fails the same request for a block it has', 'state and nonces of the final block by its hash: it ran in another block'])
+    expect(failed(old.lines)).toEqual(['state and nonces of the final block by its hash: it ran in another block'])
     // Base has a block every 200 ms: 1,500 of them are 5 minutes and 9,000 are 30.
     expect(failed(eager.lines)).toEqual(['finality is 0 blocks behind the head (0 to 0 in 7 asks): under 1500 in 7 of them: it calls blocks final that are not, or its nodes are not at one block'])
     expect(failed(slow.lines)).toEqual(['finality is 9500 blocks behind the head (9500 to 9500 in 7 asks): over 9000'])

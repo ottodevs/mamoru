@@ -195,8 +195,9 @@ export async function checkProvider(clients: Clients, chainId: number, safe: `0x
   if (now) {
     const final = { blockHash: now.final.hash, requireCanonical: true } as const
     await step('state and nonces of the final block by its hash', async () => {
-      const [code] = await Promise.all([client.getCode({ address: safe, ...final }), client.getTransactionCount({ address: safe, ...final }), number(now.final.hash)])
+      const [code, , ran] = await Promise.all([client.getCode({ address: safe, ...final }), client.getTransactionCount({ address: safe, ...final }), number(now.final.hash)])
       if (!code || code === '0x') throw new Said('no Safe there: name one deployed before it')
+      if (ran !== now.final.number) throw new Said('it ran in another block')
     })
   }
   await step('header of a block that old, by number', async () => {
