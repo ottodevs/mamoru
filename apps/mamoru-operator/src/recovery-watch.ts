@@ -134,8 +134,6 @@ type Search = {
   /** The pages it lacked the last time, and those kept for it in this pass. */
   lacks: number
   pages: number
-  /** The ends that two independent providers denied: all are left out here. Who asks keeps the last RECOVERY_DENIED_KEPT, for a restart. */
-  denied: Set<string>
   /** The end it found the last time. */
   found?: EndEvent
 }
@@ -202,18 +200,20 @@ export class RecoveryEvents {
     if (!s) {
       try {
         const from = await where.from()
-        s = { from, until: where.to, next: from, fresh: from, events: [], asked: 0, turn: 0, lacks: 1, pages: 0, denied: new Set() }
+        s = { from, until: where.to, next: from, fresh: from, events: [], asked: 0, turn: 0, lacks: 1, pages: 0 }
       } catch (e) {
         return { why: `where to read its events from is not known: ${firstLine(e)}`, events: [], again: where.denied?.[this.pass % where.denied.length] }
       }
       this.searches.set(key, s)
     }
-    const { denied, found: had } = s
-    for (const tx of where.denied ?? []) denied.add(tx)
+    const [denied, had] = [new Set(where.denied), s.found]
+    // For good: one that falls out of that list later is found again only when its page is read again, so that the pages go on.
+    const kept = (l: ModuleEvent) => !denied.has(l.transactionHash ?? '')
+    s.events = s.events.filter(kept)
     if (had && !denied.has(had.tx)) this.back(s, had.block)
     delete s.found
     // Of what it holds from before, nothing counts after the blocks that are still to be read.
-    const read = ({ next, events } = s!) => events.filter((l) => Number(l.blockNumber) < next && !denied.has(l.transactionHash ?? ''))
+    const read = ({ next, events } = s!) => events.filter((l) => Number(l.blockNumber) < next)
     const none = (why: string, events = read()) => ({ why, events, again: [...denied][this.pass % denied.size] })
     if (s.whole !== undefined && this.now() - s.whole >= Math.max(1, (s.until - s.from) / this.blocks(7200)) * RECOVERY_EVENTS_AGAIN_MS) {
       s.next = s.from
@@ -230,7 +230,7 @@ export class RecoveryEvents {
       s.turn = this.pass
       try {
         const page: readonly ModuleEvent[] = await this.client.getLogs({ address: where.module, events: RECOVERY_EVENTS, fromBlock: BigInt(start), toBlock: BigInt(end) })
-        const mine = page.filter((l) => isAddressEqual(l.address, where.module) && !!l.args?.wallet && isAddressEqual(l.args.wallet, where.safe))
+        const mine = page.filter((l) => isAddressEqual(l.address, where.module) && !!l.args?.wallet && isAddressEqual(l.args.wallet, where.safe) && kept(l))
         s.events = [...s.events.filter((l) => Number(l.blockNumber) < start), ...mine, ...s.events.filter((l) => Number(l.blockNumber) > end)]
       } catch (e) {
         return none(`its events were not read from block ${start} on: ${firstLine(e)}`)

@@ -3507,9 +3507,11 @@ export class Operator {
       if (rec.state === 'taken') rec.taken = true
       this.noteOthers(rec, step, tag)
       this.noteDisputed(rec, step, tag)
-      if (step.apart !== undefined && rec.denied) {
+      // Taken as what is seen, that block is not kept apart any more.
+      const apart = step.kind === 'seen' && step.seen.hash === rec.denied?.done?.hash ? null : step.apart
+      if (apart !== undefined && rec.denied) {
         const { done: _, ...denied } = rec.denied
-        rec.denied = step.apart ? { ...denied, done: step.apart } : denied
+        rec.denied = apart ? { ...denied, done: apart } : denied
         this.store.save()
       }
       if ('block' in step && step.block - (rec.openIn ?? 0) >= Number(this.toBlocks(RECOVERY_OPEN_EVERY_S))) {
