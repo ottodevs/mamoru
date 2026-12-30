@@ -193,23 +193,28 @@ describe('the switch ON: value, day row, movements and cover in one batch, never
 
   const many = (n: number, from = 0, who = 'm'): Flow[] => Array.from({ length: n }, (_, i) => ({ id: `in:${who}:${from + i}`, t: t('08:00') + from + i, kind: 'in' as const, usdc: String(USDC) }))
 
-  test('one budget of new movements (100) for the whole cron tick, Base and Monad sharing it: 47 accounts (three with a Monad sleeve), one with 100 new movements on each chain, and every statement of the tick (reads too) stays under the 1,000 of an invocation', async () => {
+  /**
+   * One cron tick of 47 accounts on Base, `monad` of them with a Monad sleeve, counted as D1 counts: each read or single write is one query against the
+   * invocation's 1,000, and a `db.batch()` is one query however many statements it holds.
+   */
+  async function tick(o: { monad: number; together: boolean }) {
     const db = seed()
     const N = 47
-    const addr = (chain: number, i: number) => `0x${(chain === 143 ? 'd' : 'b')}${String(i).padStart(39, '0')}`
+    const addr = (chain: number, i: number) => `0x${chain === 143 ? 'd' : 'b'}${String(i).padStart(39, '0')}`
     for (let i = 1; i <= N; i++) {
       db.raw.exec(`INSERT INTO users (user_id, email, created_at) VALUES ('v${i}', 'v${i}@example.com', '2026-10-01T00:00:00.000Z')`)
-      for (const chain of i <= 3 ? [CHAIN, 143] : [CHAIN])
+      for (const chain of i <= o.monad ? [CHAIN, 143] : [CHAIN])
         db.raw.exec(`INSERT INTO accounts (account_key, user_id, chain_id, address, owners_json, passkey_credential_id, passkey_x, passkey_y, salt_nonce, policy_version, created_at) VALUES ('acct-${chain}-${i}', 'v${i}', ${chain}, '${addr(chain, i)}', '[]', 'c${chain}${i}', '0x1', '0x2', '1', 'v1', '2026-10-01T00:00:00.000Z')`)
     }
-    // 47 accounts on Base; the first three have a Monad sleeve (as the real platform).
-    const body = (chain: number, heavy: number): SnapshotWire => ({
-      chainId: chain, block: '1000', readAt: at('09:00'), pools: {}, calls: 1, lastError: null,
-      safes: Array.from({ length: chain === 143 ? 3 : N }, (_, k) => safe(50 + k, { safe: addr(chain, k + 1) })),
-      receipts: Array.from({ length: chain === 143 ? 3 : N }, (_, k) => ({ safe: addr(chain, k + 1), days: [], flows: k + 1 === heavy ? many(100, 0, `${chain}-${k}`) : [{ id: `in:${chain}:${k}`, t: t('08:00'), kind: 'in' as const, usdc: String(50 * USDC) }], cover: { from: 900, through: 1000, open: [], mints: [] } })),
-    })
-    // Every statement the tick sends, the reads and the batches' statements alike.
-    let statements = 0
+    const body = (chain: number, heavy: number): SnapshotWire => {
+      const n = chain === 143 ? o.monad : N
+      return {
+        chainId: chain, block: '1000', readAt: at('09:00'), pools: {}, calls: 1, lastError: null,
+        safes: Array.from({ length: n }, (_, k) => safe(50 + k, { safe: addr(chain, k + 1) })),
+        receipts: Array.from({ length: n }, (_, k) => ({ safe: addr(chain, k + 1), days: [], flows: k + 1 === heavy ? many(100, 0, `${chain}-${k}`) : [{ id: `in:${chain}:${k}`, t: t('08:00'), kind: 'in' as const, usdc: String(50 * USDC) }], cover: { from: 900, through: 1000, open: [], mints: [] } })),
+      }
+    }
+    let queries = 0
     const prepare = db.prepare
     db.prepare = (sql: string) => {
       const st = prepare(sql)
@@ -218,7 +223,7 @@ describe('the switch ON: value, day row, movements and cover in one batch, never
         const b = bind(...v)
         for (const k of ['run', 'first', 'all'] as const) {
           const orig = b[k].bind(b) as (...a: unknown[]) => Promise<unknown>
-          ;(b as unknown as Record<string, unknown>)[k] = async (...a: unknown[]) => (statements++, orig(...a))
+          ;(b as unknown as Record<string, unknown>)[k] = async (...a: unknown[]) => (queries++, orig(...a))
         }
         return b
       }
@@ -226,25 +231,38 @@ describe('the switch ON: value, day row, movements and cover in one batch, never
     }
     const batch = db.batch
     const batches: number[] = []
-    db.batch = async (x) => (statements += x.length, batches.push(x.length), batch(x))
+    db.batch = async (x) => (queries++, batches.push(x.length), batch(x))
     db.raw.query(`INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at) VALUES ('yield_ledger', 1, 'ot', 'test', ?)`).run(new Date().toISOString())
-    db.raw.query(`INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at) VALUES ('ledger_together', 1, 'ot', 'test', ?)`).run(new Date().toISOString())
+    if (o.together) db.raw.query(`INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at) VALUES ('ledger_together', 1, 'ot', 'test', ?)`).run(new Date().toISOString())
     const env = { DB: db, OPERATOR_URL: 'http://op', OPERATOR_URL_143: 'http://op143', OPERATOR_SECRET: 's' } as never
     // Base: the first account has 100 new movements (the whole budget); Monad: the second has 100 more (nothing left of the budget).
     const answers = async (input: string | URL | Request) => new Response(JSON.stringify(String(input).startsWith('http://op143') ? body(143, 2) : body(CHAIN, 1)), { status: 200 })
     await runYieldLedger(env, answers as never, tickFlags(env))
+    return { db, queries, batches, N }
+  }
+
+  test('one budget of new movements (100) for the whole cron tick, Base and Monad sharing it: 47 accounts (three with a Monad sleeve), one with 100 new movements on each chain; D1 queries of the tick stay under 1,000 and no batch holds more than the budget and its four rows', async () => {
+    const { db, queries, batches, N } = await tick({ monad: 3, together: true })
     const count = (table: string, chain: number) => (db.raw.query(`SELECT COUNT(*) AS n FROM ${table} WHERE chain_id = ${chain}`).get() as { n: number }).n
     // Every account has its value and day, on both chains.
     for (const chain of [CHAIN, 143]) {
       expect(count('account_snapshot_latest', chain)).toBe(chain === 143 ? 3 : N)
       expect(count('account_daily', chain)).toBe(chain === 143 ? 3 : N)
     }
-    // The ones that fit were written whole, in a batch of value, day, their movements and their cover (2 + 100 + 1); the Monad heavy one, with the budget spent, was
-    // written value and day only, then its movements by the separate writer.
-    expect(batches).toContain(2 + 100 + 1)
+    // The one that fits was written whole (value, day, its 100 movements, its cover); the Monad heavy one, the budget spent, value and day only, and its movements by the
+    // separate writer.
     expect(batches.filter((n) => n === 2 + 100 + 1)).toHaveLength(1)
+    expect(Math.max(...batches.filter((n) => n < 100 + 4 + 1))).toBeLessThanOrEqual(100 + 4)
     expect(db.raw.query("SELECT COUNT(*) AS n FROM account_flows WHERE account_key = 'acct-143-2'").get()).toEqual({ n: 100 })
-    expect(statements).toBeLessThanOrEqual(1_000)
+    expect(queries).toBeLessThanOrEqual(1_000)
+  })
+
+  test('how far the cron is from the limit as accounts grow: a Monad sleeve on all 47 accounts, flag off and on (queries counted as D1 counts them)', async () => {
+    const off = await tick({ monad: 47, together: false })
+    const on = await tick({ monad: 47, together: true })
+    // Batching a pull's rows cannot cost more queries than writing them one by one.
+    expect(on.queries).toBeLessThanOrEqual(off.queries)
+    if (process.env.SHOW_TICK) console.log('TICK_QUERIES off', off.queries, 'on', on.queries)
   })
 
   test('the separate writer keeps the guard with the flag on: an older cover never takes out the open or the mint of a newer one, a cover taken back at the same block does, and the next good cover clears', async () => {

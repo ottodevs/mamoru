@@ -29,7 +29,7 @@ export const tickFlags = (env: Env): TickFlags => {
 
 export async function runYieldLedger(env: Env, fetcher: OperatorFetch = (input, init) => fetch(input, init), flags: TickFlags = tickFlags(env)): Promise<void> {
   if (!env.OPERATOR_URL || !env.OPERATOR_SECRET) return
-  // otto/mamoru#633: one budget of new movements for the whole tick, the Base pull and the Monad pull sharing it (a Worker invocation takes about a thousand statements).
+  // otto/mamoru#633: one budget of new movements for the whole tick, the Base pull and the Monad pull sharing it (a batch is one transaction with a time limit: no long history goes in with an account's value).
   const budget = { left: NEW_MOVEMENTS_PER_PULL }
   try {
     // Inside the try: a D1 read that fails skips this run like any other error, it never fails the cron.

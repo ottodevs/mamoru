@@ -285,9 +285,9 @@ export async function writeAccountSnapshot(db: Db, snapshot: SnapshotWire, now: 
      * the operator's cover are one D1 batch (a transaction): a reader sees all of one read or none, and a cover is never seen before the
      * value it is held to, nor movements before the value that holds them (a deposit the value lacks would read as a loss). Each upsert
      * takes only a block that is not older than the row's (the cover by the rule in flow-cover.ts).
-     * One budget of new movements for the whole pull (NEW_MOVEMENTS_PER_PULL): an account whose movements do not fit writes value and day
-     * only, and its movements and cover go through the separate writer after every account, as before; so no history, however long, uses
-     * up the invocation. A failure of the movements or the cover leaves value and day written, says so, and leaves the Safe to the separate
+     * One budget of new movements for the whole cron tick (NEW_MOVEMENTS_PER_PULL): an account whose movements do not fit writes value and day
+     * only, and its movements and cover go through the separate writer after every account, as before; so no long history rides in the same
+     * transaction as an account's value. A failure of the movements or the cover leaves value and day written, says so, and leaves the Safe to the separate
      * writer. Two receipts entries for one Safe also leave it to the separate writer (it writes both).
      */
     async function writeTogether(): Promise<boolean> {
@@ -349,9 +349,10 @@ export async function writeAccountSnapshot(db: Db, snapshot: SnapshotWire, now: 
 }
 
 /**
- * Most new movements that the writer behind `ledger_together` puts in batches in one cron tick, over all accounts and both chains together (D1 takes about a
- * thousand statements an invocation, and the Base and the Monad pulls share it, with all their other writers): an account that does not fit has its movements
- * and cover written by the separate writer after every account, as before.
+ * Most new movements that the writer behind `ledger_together` puts in batches in one cron tick, over all accounts and both chains together. One batch is one
+ * transaction: it holds the database while it runs and has a time limit, and an account's value and day row must not depend on a long history going in with
+ * them. An account whose movements do not fit what is left has its value and day written alone, and its movements and cover go through the separate writer
+ * after every account, as before. (This is not a count of D1 queries: a `db.batch()` is one query against the invocation's 1,000, however many statements it holds.)
  */
 export const NEW_MOVEMENTS_PER_PULL = 100
 
