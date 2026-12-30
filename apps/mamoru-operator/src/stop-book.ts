@@ -152,9 +152,9 @@ export function movesSince(book: Pick<StopBook, 'closed' | 'ins' | 'outs' | 'las
   // What the book keeps by transaction has a cap too: over it, the smallest wait to be final.
   const early = [...seen].filter(([, a]) => !a.final).sort(([x, a], [y, b]) => Number(counted(y)) - Number(counted(x)) || (b.worth > a.worth ? 1 : b.worth < a.worth ? -1 : 0))
   for (const [id] of early.slice(ARRIVALS_KEPT)) seen.delete(id)
-  const moves: { block: number; until?: number; amount: bigint; came?: true; own?: boolean }[] = []
+  const moves: { block: number; until?: number; amount: bigint; came?: true }[] = []
   // A reorg dropped it, or it turned out to be the account's own operation.
-  for (const [id, amount] of Object.entries(book.ins)) if (!seen.has(id)) moves.push({ block: -1, amount: -worth(id.split(':')[1], BigInt(amount)), came: true, own: own.has(id.split(':')[0]!) })
+  for (const [id, amount] of Object.entries(book.ins)) if (!seen.has(id)) moves.push({ block: -1, amount: -worth(id.split(':')[1], BigInt(amount)), came: true })
   const ins: StopBook['ins'] = {}
   for (const [id, a] of seen) {
     const before = counted(id) ? BigInt(book.ins[id]!) : a.block <= book.closed ? a.amount : 0n
@@ -174,7 +174,7 @@ export function movesSince(book: Pick<StopBook, 'closed' | 'ins' | 'outs' | 'las
   const saved = r.saved - BigInt(book.last.saved)
   if (saved > 0n) moves.push({ block: Number.MAX_SAFE_INTEGER, amount: -saved })
   const inOrder = (at: (m: (typeof moves)[number]) => number, first: 1 | -1) => [...moves].sort((a, b) => at(a) - at(b) || first * Number(b.amount - a.amount)).map((m) => m.amount)
-  const back = moves.reduce((s, m) => (m.came && !m.own && m.amount < 0n ? s - m.amount : s), 0n)
+  const back = moves.reduce((s, m) => (m.came && m.amount < 0n ? s - m.amount : s), 0n)
   return { flows: inOrder((m) => m.block, 1), late: inOrder((m) => m.until ?? m.block, -1), others: moves.filter((m) => !m.came).map((m) => m.amount), back, ins, outs, unread }
 }
 

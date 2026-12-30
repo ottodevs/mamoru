@@ -425,7 +425,7 @@ describe('money in and out (SP-06)', () => {
     w.later()
     w.deposit(1_000, { back: -5 })
     w.chain.head = w.block + 10
-    await w.review({ stable: 1_000 })
+    expect((await w.review({ stable: 1_000 })).stop).toEqual({ shareBps: 6000 })
     expect(w.high).toBe(1_000)
     w.later(10)
     await w.review({ stable: 1_000, usdc: 1_000 })
@@ -2081,6 +2081,13 @@ describe('what had to close before one account has it (otto/mamoru#649)', () => 
       }
       expect(read).toHaveBeenCalled()
       expect(x.high).toBeGreaterThan(1_010)
+      // Read, and past the nonce of that withdrawal for long: it is over, and what is missing is a fall.
+      const z = world()
+      await z.review(SETTLED)
+      z.later()
+      spyOn((z.o.client as { readContract(): Promise<bigint> }), 'readContract').mockImplementation(async () => 51n)
+      z.withdraw(35, { state: 'failed', code: 'OWNER_TX_ERROR', block: undefined, safeNonce: '50', pastAt: 1 })
+      expect(await z.review({ stable: 665, each: 150, by: 0.8 })).toMatchObject({ stop: { selling: true }, kind: 'reduce' })
       // Another operation of the owner is not a withdrawal: it holds nothing back.
       const y = world()
       await y.review(SETTLED)
@@ -2156,6 +2163,10 @@ describe('what had to close before one account has it (otto/mamoru#649)', () => 
           w.later()
           await w.review({ ...SETTLED, ...(usdc ? { usdc: 1_000 } : { weth: 1_000 }), by: 0.7 })
           w.chain.logs.length = 0
+          // A block it counted already says nothing yet, also to a process that starts now.
+          w.crash()
+          expect((await w.review({ ...SETTLED, by: 0.7 })).stop).toMatchObject({ only: true })
+          expect(w.acc.stop!.lost).toBeUndefined()
           w.later(1, 1)
           await lost(w, { ...SETTLED, by: 0.7 }, 'a reorg took back')
           expect(said.of().filter((x) => x.includes('lost its high (a reorg took back'))).toHaveLength(usdc ? 1 : 2)
@@ -2270,6 +2281,25 @@ describe('what had to close before one account has it (otto/mamoru#649)', () => 
     })
   })
 
+  // Not closed: two options for the owners are in the limits of the spec. This is what happens until they choose.
+  test('one pool with a wrong price, its spot right: the other pool is sold in part, never whole, and it is bought back two good reads later', async () => {
+    const w = world()
+    const wrong = (x: Holds, by: number): Partial<Observation> => ({ pools: w.seen(x).pools.map((p) => (p.name === WETH.name ? { ...p, twapTick: p.twapTick! + Math.round(Math.log(by) / Math.log(1.0001)) } : p)) })
+    await w.review(SETTLED)
+    w.later()
+    const a = await w.review(SETTLED, wrong(SETTLED, 0.5))
+    expect(a).toMatchObject({ stop: { shareBps: 4000, selling: true }, kind: 'reduce', d: { proposal: { pool: BTC.name } } })
+    w.later()
+    expect((await w.review(SETTLED)).stop).toEqual({ shareBps: 4000, only: true })
+    w.later()
+    expect((await w.review(SETTLED)).stop).toEqual({ shareBps: 6000 })
+    // An account at its high goes out whole only for a price nine tenths lower, so `hand` does not end by one pool alone.
+    const x = world()
+    await x.review(SETTLED)
+    x.later()
+    expect((await x.review(SETTLED, wrong(SETTLED, 0.1))).share).toBe(500)
+  })
+
   test('named, and its first reviews fail: reported as not read, told in half an hour across a restart, and it starts at the first whole one', async () => {
     const said = alerts()
     const logs = spyOn(console, 'log').mockImplementation(() => {})
@@ -2337,9 +2367,11 @@ describe('what had to close before one account has it (otto/mamoru#649)', () => 
       w.later()
       await w.review(SETTLED)
       expect(w.acc.stop!.unread).toBeDefined()
-      expect(w.loop.reviewOpen(w.acc, runner)).toBe(false)
-      w.set({ ...STOP, rearmAt: T0 + 3_600 })
-      expect(w.loop.reviewOpen(w.acc, runner)).toBe(true)
+      // Nor with a date from before it was lost, or one that has not come.
+      for (const [rearmAt, open] of [[undefined, false], [T0 + 60, false], [Math.floor(Date.now() / 1000) + 3_600, false], [T0 + 61, true]] as const) {
+        w.set({ ...STOP, ...(rearmAt ? { rearmAt } : {}) })
+        expect([rearmAt, w.loop.reviewOpen(w.acc, runner)]).toEqual([rearmAt, open])
+      }
       const x = world()
       await x.review(SETTLED)
       x.flags.known = false
