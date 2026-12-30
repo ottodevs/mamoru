@@ -930,7 +930,8 @@ function basics(f: FundingView) {
  * over the limit), in the order there is: the engine's waits (added up by reason), the cash kept for a purchase of the held
  * token. A range move then takes the rest of Base (tokens too): it is rejoining, and does not wait for a minimum. What is
  * left in USDC, above zero and under the smallest vault deposit, waits to reach it (`floorAmt`); at or above it, or without
- * the field, it is not placed yet. Nothing names more than is there now; a renewal is the owner's and takes nothing.
+ * the field, it is not placed yet. Nothing names more than is there now. A renewal is the owner's: its sentence is said by the
+ * line before this, and here it only takes its money, first of all, so that money is named once.
  */
 function ledger(f: FundingView, rejoin: string | null) {
   const b = basics(f)
@@ -1047,7 +1048,10 @@ export function engineStatus(f: FundingView, rejoin: string | null = null): Engi
   if (renewal.length) {
     // Never more than Base's USDC now; when less than 0.10 is left the sentence stays, without the amount.
     const named = renewal.reduce((a, w) => a + BigInt(w.amountUsdc), 0n)
-    const room = usdcNow > sav ? usdcNow - sav : 0n
+    // The engine's renewal (a purchase of the held token, its `due`) is not limited by the account's limit, so it can name money
+    // that is also over it: that part is the limit's, said under Positions, and is not counted twice.
+    const free = usdcNow > sav ? usdcNow - sav : 0n
+    const room = free > overAmt ? free - overAmt : 0n
     const shown = named < room ? named : room
     return { line: joined(shown >= MIN_ENTRY_USDC ? homeCopy.waitRenewal(usd(shown)) : homeCopy.waitRenewalNone, check), tier: 'waiting' }
   }
