@@ -56,13 +56,21 @@ describe('the app: a build goes out with what the Worker and the operators have,
     expect(builtRefused(code({}), both)).toBe('the build carries no Safe of the team, and there are some in the shell that deploys')
     for (const [built, shell] of [[both, {}], [{ MAMORU_TEAM_SAFE_BETA: BETA }, both], [both, { MAMORU_TEAM_SAFE_BETA: BETA }]] as TeamValues[][]) expect(builtRefused(code(built!), shell!)).toBe('the build carries other Safes of the team than the shell that deploys')
     expect(builtRefused([...code(both), ...code({ MAMORU_TEAM_SAFE_BETA: BETA })], both)).toContain('other Safes')
+    // Any other text with an address and a number after it is not one, and hides none.
+    const at = teamSafesForBuild({ MAMORU_TEAM_SAFE_BETA: BETA }).split(':')[0]!
+    const noise = [`"${at}:1000000"`, `"${at}:12"`, `"8453:${at}:1"`, `"${at}:1,143"`, `x=${at}:1`, `"0x${at.slice(2)}00:1"`]
+    for (const v of [{}, both]) expect(builtRefused([...code(v), ...noise], v)).toBeNull()
+    for (const q of ['"', "'", '`']) expect(builtRefused([`a=${q}${teamSafesForBuild(both)}${q}`, ...noise], {})).toContain('other Safes')
   })
 })
 
 describe('the operators: both values are read before the running one is stopped', () => {
-  test('one that cannot be read stops it, in whichever of the two it is, and so do two that differ; with none set nothing does', () => {
+  test('one that cannot be read stops it, in whichever of the two it is, and so do two that differ; with none set nothing does, but for one that cannot be asked', () => {
     expect(operatorsRefused(operators(both))).toBeNull()
-    for (const none of [operators({}), operators({ MAMORU_TEAM_SAFE: '' }, { MAMORU_TEAM_SAFE_BETA: ' ' }), [{ unit: 'mamoru-operator', problem: 'no answer' }], []]) expect(operatorsRefused(none)).toBeNull()
+    for (const none of [operators({}), operators({ MAMORU_TEAM_SAFE: '' }, { MAMORU_TEAM_SAFE_BETA: ' ' }), []]) expect(operatorsRefused(none)).toBeNull()
+    // Not known is not none, whatever the other one has: both, one alone, and one beside another that has none.
+    const mute = (unit: string) => ({ unit, problem: 'env file not readable' })
+    for (const ops of [[mute('mamoru-operator'), mute('mamoru-operator-monad')], [mute('mamoru-operator-monad')], [operators({})[0]!, mute('mamoru-operator-monad')], [operators(both)[0]!, mute('mamoru-operator-monad')]]) expect(operatorsRefused(ops)).toMatch(/^nobody knows which Safes of the team mamoru-operator(-monad)? would start with: env file not readable$/)
     for (const bad of [a, `${a},${b}`, `${EVERYBODY};${BETA}`, `${BETA}`, `${EVERYBODY}/${a},1,1`]) {
       expect(quotesNothing(operatorsRefused(operators({ MAMORU_TEAM_SAFE: bad }, {})), bad)).toBe("mamoru-operator would not start with its team's Safes: MAMORU_TEAM_SAFE cannot be read")
       expect(quotesNothing(operatorsRefused(operators({}, { MAMORU_TEAM_SAFE: bad })), bad)).toMatch(/^mamoru-operator-monad would not start/)
@@ -89,8 +97,17 @@ describe('the operators: both values are read before the running one is stopped'
   })
 })
 
-test('what the Worker has: the names of its secrets and of the vars of its config; an answer that is not a list is none', () => {
-  expect(namesOf('[{"name":"SESSION_SECRET","type":"secret_text"},{"name":"MAMORU_TEAM_SAFE","type":"secret_text"}]', '{ "vars": { "MAMORU_TEAM_SAFE_BETA": "x" } }')).toEqual(['SESSION_SECRET', 'MAMORU_TEAM_SAFE', 'MAMORU_TEAM_SAFE_BETA'])
-  expect(namesOf('[]', '// MAMORU_TEAM_SAFE is a secret')).toEqual([])
-  for (const answer of ['', 'error', '{}', '[1]', '[null]', '[{"name":1}]']) expect(namesOf(answer, '')).toBeNull()
+test('what the Worker has: the names of its secrets, and of the vars of the environment that is deployed and of no other; an answer or a config that cannot be read is none', () => {
+  const secrets = '[{"name":"SESSION_SECRET","type":"secret_text"},{"name":"MAMORU_TEAM_SAFE","type":"secret_text"}]'
+  const config = `{
+    // "MAMORU_TEAM_SAFE_FORMER": "in a comment",
+    "vars": { "MODE": "production", "MAMORU_TEAM_SAFE_FORMER": "x", },
+    "env": { "beta": { "vars": { "MAMORU_TEAM_SAFE_BETA": "y" } } },
+  }`
+  expect(namesOf(secrets, config, '')).toEqual(['SESSION_SECRET', 'MAMORU_TEAM_SAFE', 'MODE', 'MAMORU_TEAM_SAFE_FORMER'])
+  expect(namesOf(secrets, config, 'beta')).toEqual(['SESSION_SECRET', 'MAMORU_TEAM_SAFE', 'MAMORU_TEAM_SAFE_BETA'])
+  expect(namesOf('[]', '{ "env": { "beta": {} } }', 'beta')).toEqual([])
+  for (const answer of ['', 'error', '{}', '[1]', '[null]', '[{"name":1}]']) expect(namesOf(answer, '{}', '')).toBeNull()
+  // No such environment in it, or not a config.
+  for (const bad of ['', '{', 'null', '{ "env": {} }', '{}']) expect(namesOf('[]', bad, 'beta')).toBeNull()
 })

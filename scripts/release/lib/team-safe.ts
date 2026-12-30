@@ -1,7 +1,8 @@
 // otto/mamoru#615: the team's Safes are the same MAMORU_TEAM_SAFE* in four places: the app's Worker, its build (the browser takes no
 // other address for the team's) and the two operators. While any of them has one, a deploy that would leave another without it, with
-// another one, or with a value that cannot be read, is stopped before anything moves. While none has, nothing here stops a deploy for
-// what an operator's unit says. No value is ever printed: each names a signer, and a reason ends in a ticket.
+// another one, or with a value that cannot be read, is stopped before anything moves. While none has, what an operator's unit
+// says stops no deploy of the app; an operator is not restarted while one of the two cannot be asked, for that is not the same as none. No
+// value is ever printed: each names a signer, and a reason ends in a ticket.
 import { readFileSync } from 'node:fs'
 import { $ } from 'bun'
 import { teamSafeIds, teamSafesForBuild, teamSafesFromEnv } from '../../../packages/account/team-safe/index.ts'
@@ -52,10 +53,11 @@ const named = (operators: readonly OperatorTeam[]): boolean => operators.some((o
  * Safe that one key controls), so that is found out while the running one still runs: for both, since a value is set in both at once.
  */
 export function operatorsRefused(operators: readonly OperatorTeam[], asked = named(operators)): string | null {
+  for (const o of operators) if ('problem' in o) return `nobody knows which Safes of the team ${o.unit} would start with: ${o.problem}`
   if (!asked) return null
   for (const unit of OPERATOR_UNITS) if (!operators.some((o) => o.unit === unit)) return `${unit} is not on this machine, so nobody knows which Safes of the team it has`
   for (const o of operators) {
-    const why = 'problem' in o ? o.problem : unreadable(o.values)
+    const why = 'values' in o && unreadable(o.values)
     if (why) return `${o.unit} would not start with its team's Safes: ${why}`
   }
   const [one, ...others] = operators.flatMap((o) => ('values' in o ? [{ unit: o.unit, ids: idsOf(o.values) }] : []))
@@ -70,7 +72,7 @@ export function operatorsRefused(operators: readonly OperatorTeam[], asked = nam
 export function appRefused(o: { build: TeamValues; worker: readonly string[] | null; operators: readonly OperatorTeam[] }): string | null {
   const bad = unreadable(o.build)
   if (bad) return `this build's team Safes: ${bad}`
-  if (!o.worker) return "the names of the Worker's secrets could not be read, so nobody knows whether it has a Safe of the team"
+  if (!o.worker) return "the names of the Worker's secrets and vars could not be read, so nobody knows whether it has a Safe of the team"
   const [built, worker] = [has(o.build), TEAM_VARIABLES.filter((name) => o.worker!.includes(name))]
   if (!built.length && !worker.length && !named(o.operators)) return null
   const refused = operatorsRefused(o.operators, true)
@@ -83,10 +85,13 @@ export function appRefused(o: { build: TeamValues; worker: readonly string[] | n
   return null
 }
 
-/** Why what was built is not what these values say, or null: every Safe of the team that is written in its code. `scripts`: its files. */
+/**
+ * Why what was built is not what these values say, or null: every list of the team's Safes that is written in its code, whole and in its
+ * quotes, as vite puts it in. An address with something else after it is not one. `scripts`: its files.
+ */
 export function builtRefused(scripts: readonly string[], values: TeamValues): string | null {
   const want = teamSafesForBuild(values)
-  const found = new Set(scripts.flatMap((text) => text.match(/0x[0-9a-f]{40}:[12](?: 0x[0-9a-f]{40}:[12])*/g) ?? []))
+  const found = new Set(scripts.flatMap((text) => text.match(/(?<=["'`])0x[0-9a-f]{40}:[12](?: 0x[0-9a-f]{40}:[12])*(?=["'`])/g) ?? []))
   return found.size === (want ? 1 : 0) && (!want || found.has(want)) ? null : `the build carries ${found.size ? 'other Safes of the team than' : 'no Safe of the team, and there are some in'} the shell that deploys`
 }
 
@@ -117,12 +122,17 @@ export function operatorsHere(read: { show: (unit: string, p: string) => string;
   })
 }
 
-/** The names in the answer of `wrangler secret list`, and those among the vars of the config; null when it is not one. */
-export function namesOf(answer: string, config: string): string[] | null {
+/**
+ * The names in the answer of `wrangler secret list`, and those among the vars that this commit's config gives the environment that is
+ * deployed (wrangler does not hand the top ones down to it); null when one of the two cannot be read.
+ */
+export function namesOf(answer: string, config: string, env: WranglerEnv): string[] | null {
   try {
     const list = JSON.parse(answer.slice(answer.indexOf('['))) as unknown
     if (!Array.isArray(list) || !list.every((x) => typeof (x as { name?: unknown } | null)?.name === 'string')) return null
-    return [...list.map((x) => (x as { name: string }).name), ...TEAM_VARIABLES.filter((name) => new RegExp(`"${name}"\\s*:`).test(config))]
+    const all = Bun.JSONC.parse(config) as { vars?: object; env?: Record<string, { vars?: object } | undefined> }
+    const one = env ? all.env?.[env] : all
+    return one ? [...list.map((x) => (x as { name: string }).name), ...Object.keys(one.vars ?? {})] : null
   } catch {
     return null
   }
@@ -130,9 +140,10 @@ export function namesOf(answer: string, config: string): string[] | null {
 
 export const teamOf = (env: Record<string, string | undefined>): TeamValues => Object.fromEntries(TEAM_VARIABLES.flatMap((n) => (env[n] === undefined ? [] : [[n, env[n]!]])))
 
-/** Asked by both deploys of the app before they build. Reads the names of the Worker's secrets, never a value. */
-export async function appTeamProblem(appDir: string, env: WranglerEnv): Promise<string | null> {
+/** Asked by both deploys of the app before they build. Reads the names of the Worker's secrets, never a value. `sha`: the commit that goes out. */
+export async function appTeamProblem(appDir: string, env: WranglerEnv, sha: string): Promise<string | null> {
   const answer = await $`bunx wrangler secret list --format json --env ${env}`.cwd(appDir).env(childEnv()).quiet().nothrow()
-  const worker = answer.exitCode === 0 ? namesOf(answer.stdout.toString(), textOf(`${appDir}/wrangler.jsonc`) ?? '') : null
+  const config = await $`git show ${`${sha}:./wrangler.jsonc`}`.cwd(appDir).quiet().nothrow()
+  const worker = answer.exitCode === 0 && config.exitCode === 0 ? namesOf(answer.stdout.toString(), config.stdout.toString(), env) : null
   return appRefused({ build: teamOf(process.env), worker, operators: operatorsHere() })
 }
