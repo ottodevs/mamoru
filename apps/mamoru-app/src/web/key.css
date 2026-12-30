@@ -1,5 +1,4 @@
-/* otto/mamoru#634: the ink key. Its times and curves are press.css's. */
-@import "./press.css";
+/* otto/mamoru#634: the ink key. Its times and curves are press.css's, which main.tsx loads for the whole app. */
 
 /* A face over its edge. The button itself never moves, so a finger at its rim never falls off it. */
 .k {

@@ -16,17 +16,20 @@
  * The buttons that are not the key. Pressed, each moves and changes colour, so a tap is seen on the finger's side before what it
  * starts has painted. `translate`, not `transform`: a button that has one of its own keeps it.
  */
-:is(.act, .cta, .chipbtn, .ob-btn, .xfer-close, .log-out, .tr-btn, .tr-rep, .tr-pill, .tr-x, .approve-later) {
-  touch-action: manipulation;
+html {
+  /* Inherited, so a button that starts with `all: unset` has it too. */
   -webkit-tap-highlight-color: transparent;
+}
+html :is(.act, .cta, .chipbtn, .ob-btn, .xfer-close, .log-out, .tr-btn, .tr-rep, .tr-pill, .tr-x, .tr-eye, .tr-tabs button, .hist-chips button, .wc-sw > button, .hist-dl, .approve-later) {
+  touch-action: manipulation;
   user-select: none;
   -webkit-user-select: none;
 }
-:is(.act, .cta, .chipbtn, .ob-btn, .approve-later) {
+html :is(.act, .cta, .chipbtn, .ob-btn, .approve-later) {
   transition: translate var(--t-back) var(--e-back), background-color var(--t-hover) ease, color var(--t-hover) ease, border-color var(--t-hover) ease;
 }
-:is(.xfer-close, .tr-x, .log-out, .tr-rep, .tr-pill) {
-  transition: translate var(--t-back) var(--e-back), scale var(--t-back) var(--e-back), background-color var(--t-hover) ease, color var(--t-hover) ease;
+html :is(.xfer-close, .tr-x, .log-out, .tr-rep, .tr-pill) {
+  transition: translate var(--t-back) var(--e-back), background-color var(--t-hover) ease, color var(--t-hover) ease;
 }
 @media (hover: hover) and (pointer: fine) {
   :is(.act:not(.quiet), .cta):not(:disabled):hover {
@@ -37,10 +40,22 @@
     background: color-mix(in srgb, var(--color-ink) 7%, transparent);
   }
 }
-:is(.act, .cta, .chipbtn, .ob-btn, .approve-later, .log-out, .tr-rep, .tr-pill):not(:disabled):active {
+html :is(.act, .cta, .chipbtn, .ob-btn, .approve-later, .log-out, .tr-rep, .tr-pill):not(:disabled):active {
   translate: 0 2px;
   transition-duration: var(--t-press);
   transition-timing-function: var(--e-out);
+}
+/*
+ * What moves goes on taking the finger where it was: a mouse that did not move has to be let go over the same button, or the
+ * browser makes no click of it.
+ */
+html :is(.act, .cta, .chipbtn, .ob-btn, .approve-later, .log-out, .tr-rep, .tr-pill, .tr-btn) {
+  position: relative;
+}
+:is(.act, .cta, .chipbtn, .ob-btn, .approve-later, .log-out, .tr-rep, .tr-pill, .tr-btn):active::after {
+  content: '';
+  position: absolute;
+  inset: -5px 0 0;
 }
 :is(.act:not(.quiet), .cta, .ob-btn.solid):not(:disabled):active {
   background: var(--color-emerald);
@@ -50,34 +65,33 @@
   color: var(--color-ink);
   background: color-mix(in srgb, var(--color-ink) 15%, transparent);
 }
-:is(.xfer-close, .tr-x):active {
-  scale: 0.9;
+html :is(.xfer-close, .tr-x):active {
   color: var(--color-ink);
   background-color: color-mix(in srgb, var(--color-wash) 80%, transparent);
   transition-duration: var(--t-press);
   transition-timing-function: var(--e-out);
 }
 /*
- * Whatever else is a button: a filter, a word in a line, an icon. It takes a body for as long as it is pressed, and moves a pixel.
- * `html` twice over the element: some of them start with `all: unset`. The body is a shadow, so nothing around it moves.
+ * A word in a line, a filter, an icon: it takes a body for as long as it is pressed, and stays where it is. The body is a shadow,
+ * so nothing around it moves. `html`: most of them start with `all: unset`.
  */
-html :is(button, summary) {
-  touch-action: manipulation;
-  -webkit-tap-highlight-color: transparent;
-}
-html body :is(button, summary):where(:not(.k, .act, .cta, .chipbtn, .ob-btn, .tr-btn, .tr-pill, .xfer-close, .tr-x, .approve-later, .log-out, .tr-rep, .ink-act, .ink-alt, .ink-lk, .ink-tick, .ink-steps *, .sg-round, .panel-head, .live, .wc-open, .on, :disabled, [aria-disabled='true'])):active {
-  translate: 0 1px;
+html :is(.tr-eye, .tr-tabs button, .tr-bmenu button, .hist-chips button, .wc-sw > button, .hist-dl, .hist-more, .row-open, .infotip-btn, .sec-help, .sg-link, .ex-exit, .ink-x):not(.on, :disabled, [aria-disabled='true']):active {
   color: var(--color-ink);
   background-color: color-mix(in srgb, var(--color-ink) 11%, transparent);
   box-shadow: 0 0 0 5px color-mix(in srgb, var(--color-ink) 11%, transparent);
 }
-/* A pill has a body already. */
-html body :is(.tr-eye, .hist-chips button):active {
+/* These have a body already. */
+html :is(.tr-eye, .hist-chips button, .tr-bmenu button, .ink-x):not(.on):active {
   box-shadow: none;
 }
-/* The one that is on already answers too, and keeps its ink. */
-html body button.on:active {
-  translate: 0 1px;
+/* Any other button, whatever its colours and its place are: it fades a little. What has a pressed state of its own keeps that. */
+html :is(button, summary):where(:not(.k, .act, .cta, .chipbtn, .ob-btn, .tr-btn, .tr-pill, .tr-rep, .tr-x, .xfer-close, .approve-later, .log-out, .tr-eye, .tr-tabs *, .tr-bmenu *, .hist-chips :not(.on), .wc-sw > :not(.on), .hist-dl, .hist-more, .row-open, .infotip-btn, .sec-help, .sg-link, .sg-round, .ex-exit, .ink-x, .ink-act, .ink-alt, .ink-lk, .ink-tick, .ink-steps *, .panel-head, .live, .wc-open, :disabled, [aria-disabled='true'])):active {
+  opacity: 0.7;
+}
+/* The figure under it is as tall as its line and lay over the lower edge. */
+html .tr-eye {
+  position: relative;
+  z-index: 1;
 }
 /* A row that opens a sheet: the whole row, not the button that lies over it. */
 .wc-row-open:has(> .wc-open:active),
@@ -102,8 +116,9 @@ html body button.on:active {
   transition: translate var(--t-press) var(--e-out);
 }
 .main-tabs a:active {
-  translate: 0 1px;
   color: var(--color-ink);
+  background-color: color-mix(in srgb, var(--color-ink) 8%, transparent);
+  box-shadow: 0 0 0 6px color-mix(in srgb, var(--color-ink) 8%, transparent);
 }
 /* Small to the eye, 44 px to the finger wherever its neighbours leave room. */
 @media (pointer: coarse) {
@@ -124,6 +139,7 @@ html body button.on:active {
   .hist-chips button {
     --hit: -5px;
   }
+  /* Half of the gap on each side, so none lies over its neighbour (20 px here, 10 between the filters, 6 between the rates). */
   .tr-tabs button {
     --hit: -11px -10px;
   }
@@ -135,10 +151,12 @@ html body button.on:active {
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  :is(.act, .cta, .chipbtn, .ob-btn, .approve-later, .log-out, .tr-rep, .tr-pill, .xfer-close, .tr-x):active,
-  html body :is(button, summary, .main-tabs a):active,
+  html :is(.act, .cta, .chipbtn, .ob-btn, .approve-later, .log-out, .tr-rep, .tr-pill):not(:disabled):active,
   .tab-bar a:active svg {
-    translate: none !important;
-    scale: none !important;
+    translate: none;
+  }
+  html .tr-btn:not(:disabled):active,
+  html .tr-btn:not(:disabled):hover .ic {
+    transform: none;
   }
 }
