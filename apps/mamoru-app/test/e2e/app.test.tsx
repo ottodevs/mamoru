@@ -878,7 +878,7 @@ describe('funds by token and what Mamoru is doing', () => {
     expect(sent.line).toStartWith('Your money is working. 0.60 USDC waits to reach the 1.00 minimum. Next check at ')
     // Money in flight counts in the whole: 50 placed, 0.60 fees, 20 on its way is 70% placed.
     const hop = { id: 'b1', kind: 'bridge', from: 1, to: 8453, recipient: '0x0', amountUsdc: '20000000', stage: 'sending' }
-    const flying = { ...midEntry, positions: [placedPos], usdc: '600000', idle: [], money: { totalUsdc: '70600000', complete: true, chains: [], inFlight: [hop] }, engine: { placing: false, nextReviewAt: at, savingsWait: { pendingUsdc: '600000', floorUsdc: '1000000' } } } as unknown as FundingView
+    const flying = { ...midEntry, positions: [placedPos], usdc: '600000', idle: [], money: { totalUsdc: '70600000', complete: true, chains: [{ chainId: 8453, idle: [{ token: 'USDC', amount: '600000', decimals: 6, valueUsdc: '600000' }] }], inFlight: [hop] }, engine: { placing: false, nextReviewAt: at, savingsWait: { pendingUsdc: '600000', floorUsdc: '1000000' } } } as unknown as FundingView
     const fl = engineStatus(flying)!
     expect(fl.tier).toBe('waiting')
     expect(fl.line).toContain('20.00 USDC waits to move to your other network.')

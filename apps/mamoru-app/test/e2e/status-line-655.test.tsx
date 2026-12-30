@@ -51,9 +51,12 @@ describe('what no longer fits on the line stays under Positions', () => {
     const f = CASES.find((c) => c.name.startsWith('A against an older operator'))!.f
     expect(render(<IdleNote s={split(f, null)} facts={idleFacts(f)} />).text).toContain('Idle 0.26 USDC waits for the next move.')
   })
-  test('the line and the note use the same amount: Base\'s USDC left under the minimum', () => {
-    const f = CASES.find((c) => c.name.startsWith('a cap with 0.40 of room'))!.f
-    expect(idleFacts(f).floorAmt).toBe(400_000n)
+  test('the line and the note use the same amount: account A, read off the text and off the rendered note', () => {
+    const f = statusLineAccount('a')
+    const line = engineStatus(f)!.line.match(/(\d+\.\d\d) USDC waits to reach the 1\.00 minimum/)![1]
+    const note = render(<IdleNote s={split(f, null)} facts={idleFacts(f)} />).text.match(/Idle (\d+\.\d\d) USDC waits to reach the 1\.00 USDC minimum/)![1]
+    expect(note).toBe(line)
+    expect(line).toBe('0.26')
   })
 })
 

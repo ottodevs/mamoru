@@ -12590,7 +12590,20 @@ export class Operator {
             const pools = new Map<string, string | null>(this.enginePolicyOf(acc).buckets.map((b) => [b.id, b.pools[0] ?? null]))
             const waiting: NonNullable<Runner['waiting']> = (d.waiting ?? []).map((w) => ({ bucket: w.bucket, pool: pools.get(w.bucket) ?? null, code: w.code, amountUsdc: w.amount.toString() }))
             // otto/mamoru#618 (HB-19): and what is left to buy or to sell of the held token, under its own words.
-            if (d.holdWait) waiting.push({ bucket: d.holdWait.bucket, pool: this.policyOf(acc).hold?.pool ?? null, code: d.holdWait.code, amountUsdc: d.holdWait.amount.toString(), hold: this.enginePolicyOf(acc).strategy === 'vault' ? 'sell' : 'buy', keptUsdc: holdReserved(r.observation, this.enginePolicyOf(acc)).toString() })
+            if (d.holdWait) {
+              const hold = this.enginePolicyOf(acc).strategy === 'vault' ? 'sell' : 'buy'
+              // otto/mamoru#655: on a purchase, the USDC kept on the Safe for it (the page takes only that from the idle USDC). Reported
+              // only: absent when it cannot be read, and never on a sale.
+              let keptUsdc: string | undefined
+              if (hold === 'buy') {
+                try {
+                  keptUsdc = holdReserved(r.observation, this.enginePolicyOf(acc)).toString()
+                } catch (e) {
+                  logErr(`[engine ${acc.accountKey}] kept cash:`, e)
+                }
+              }
+              waiting.push({ bucket: d.holdWait.bucket, pool: this.policyOf(acc).hold?.pool ?? null, code: d.holdWait.code, amountUsdc: d.holdWait.amount.toString(), hold, ...(keptUsdc !== undefined ? { keptUsdc } : {}) })
+            }
             // otto/mamoru#135 follow-up: a new (or cleared) waiting reason is itself something /funding reports
             // (engineView), decided off this review's own observation of the chain (a deposit, a position). Without
             // this, that fresh decision could be paired with a balance /funding still answers from before it.
@@ -12612,10 +12625,11 @@ export class Operator {
             runner.savingsPending = pendingSav.toString()
             runner.savingsWait = savingsWait
             // otto/mamoru#655: the smallest vault deposit of the plan, so the app names it for the USDC under it. Reported only: it
-            // follows the account's value at every review, so it moves nothing (no fundingMoved) and no decision reads it.
+            // follows the plan and the gas cost of each review, so it moves nothing (no fundingMoved) and no decision reads it.
             try {
               runner.vaultMin = policy.buckets.some((x) => x.vaults?.length) ? vaultFloorOf(r.observation, policy).toString() : null
             } catch (e) {
+              runner.vaultMin = null
               logErr(`[engine ${acc.accountKey}] vault minimum:`, e)
             }
             safeMetrics(() => this.noteStrategyDone(acc, d, r.observation))

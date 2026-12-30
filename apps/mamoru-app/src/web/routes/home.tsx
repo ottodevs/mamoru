@@ -932,11 +932,13 @@ function basics(f: FundingView) {
 function ledger(f: FundingView, rejoin: string | null) {
   const b = basics(f)
   const { sav, idle, overAmt, homeAll, vaultMin } = b
-  const waitsAll = (f.engine?.waiting ?? []).filter((w) => w.code !== 'DECIDE_WAIT_RENEWAL')
+  const waitsAll = f.engine?.waiting ?? []
   // otto/mamoru#618 (spec 020 HB-19): what is left to buy or to sell of the held token.
   const hold = waitsAll.find((w) => w.hold && BigInt(w.amountUsdc) >= MIN_ENTRY_USDC)
-  // otto/mamoru#128, #549: money held back on purpose says why, so a still account never looks stopped.
-  const waits = waitsAll.filter((w) => !w.hold && BigInt(w.amountUsdc) >= MIN_ENTRY_USDC)
+  // otto/mamoru#128, #549: money held back on purpose says why, so a still account never looks stopped. A renewal is the
+  // owner's sentence, said by the line before this: here it only takes its money, first of all, so that money is named once.
+  const renewals = waitsAll.filter((w) => !w.hold && w.code === 'DECIDE_WAIT_RENEWAL' && BigInt(w.amountUsdc) >= MIN_ENTRY_USDC)
+  const waits = waitsAll.filter((w) => !w.hold && w.code !== 'DECIDE_WAIT_RENEWAL' && BigInt(w.amountUsdc) >= MIN_ENTRY_USDC)
   const reasons: { amount: bigint; text: string }[] = []
   const free = b.usdcNow > sav ? b.usdcNow - sav : 0n
   let usdc = free > overAmt ? free - overAmt : 0n
@@ -950,6 +952,15 @@ function ledger(f: FundingView, rejoin: string | null) {
     base = base > t ? base - t : 0n
     return t
   }
+  take(renewals.reduce((a, w) => a + BigInt(w.amountUsdc), 0n))
+  // The cash kept for a purchase that waits for the owner is spoken for too.
+  const holdCash = (h: NonNullable<typeof hold>) => {
+    const trade = BigInt(h.amountUsdc)
+    const vaultsPay = f.positions.filter((p) => p.vault).reduce((a, p) => a + BigInt(p.valueUsdc ?? p.amountUsdc), 0n)
+    const cash = h.keptUsdc !== undefined && /^\d+$/.test(h.keptUsdc) ? BigInt(h.keptUsdc) : trade > vaultsPay ? trade - vaultsPay : 0n
+    return cash < trade ? cash : trade
+  }
+  if (hold?.code === 'DECIDE_WAIT_RENEWAL' && hold.hold === 'buy') take(holdCash(hold))
   const depthFall = (code: string) => (code === 'DECIDE_WAIT_DEPTH' || code === 'REMOTE_DEPTH_BELOW_BUDGET' ? 'depth' : code === 'DECIDE_ENTRY_PAUSED_FALL' ? 'fall' : null)
   if (waits.length > 1 && waits.every((w) => depthFall(w.code) !== null)) {
     const kinds = new Set(waits.map((w) => depthFall(w.code)))
@@ -958,7 +969,8 @@ function ledger(f: FundingView, rejoin: string | null) {
     if (sum >= MIN_ENTRY_USDC) reasons.push({ amount: sum, text: homeCopy.waits(usd(sum), homeCopy.whyMany(waits.length, why)) })
   } else {
     // Two waits with the same reason are one: added up by reason, then compared. A code the page has no words for takes
-    // nothing: its money stays in what is not placed yet.
+    // nothing: its money stays in the USDC that is left, which is "not placed yet" from the minimum up and, under the
+    // minimum, waits to reach it.
     const byWhy = new Map<string, bigint>()
     for (const w of waits) {
       const why = whyOfWait(w.code, w.pool)
@@ -972,13 +984,9 @@ function ledger(f: FundingView, rejoin: string | null) {
   // A purchase of the held token: its sentence is the trade's own (the amount is the trade, not idle money). It takes from
   // the idle USDC only the cash kept for it: the operator says how much (`keptUsdc`); an older one does not, and then the
   // vaults are taken to pay first.
-  if (hold) {
+  if (hold && hold.code !== 'DECIDE_WAIT_RENEWAL') {
     const trade = BigInt(hold.amountUsdc)
-    if (hold.hold === 'buy') {
-      const vaultsPay = f.positions.filter((p) => p.vault).reduce((a, p) => a + BigInt(p.valueUsdc ?? p.amountUsdc), 0n)
-      const cash = hold.keptUsdc !== undefined && /^\d+$/.test(hold.keptUsdc) ? BigInt(hold.keptUsdc) : trade > vaultsPay ? trade - vaultsPay : 0n
-      take(cash < trade ? cash : trade)
-    }
+    if (hold.hold === 'buy') take(holdCash(hold))
     reasons.push({ amount: trade, text: homeCopy.waitHold(hold.hold!, usd(trade), marketOf(hold.pool), holdWhy(hold.code)) })
   }
   // A range move of the last hours took the rest of Base's money (tokens too) out of its range: it rejoins the pool.
