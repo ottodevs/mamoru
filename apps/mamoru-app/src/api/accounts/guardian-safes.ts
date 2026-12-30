@@ -1,7 +1,7 @@
 import { getAddress, isAddress, isAddressEqual, type Hex } from 'viem'
 import type { Address, RemoteSpec } from '@mamoru/domain'
 import { safeTxHashOf } from '@mamoru/account/backup-owner'
-import { guardianMethods, guardianSetupMismatch, isRevokeGuardianOnly, prevGuardianOf, type GuardianStatusJson, type ModuleHolds, type PreparedGuardians } from '@mamoru/account/guardian'
+import { guardianMethods, guardianSetupMismatch, isCancelRecoveryOnly, isRevokeGuardianOnly, preparedModule, prevGuardianOf, type GuardianStatusJson, type ModuleHolds, type PreparedGuardians } from '@mamoru/account/guardian'
 import { noWayBackThere, type AccountGuardiansJson } from '@mamoru/account/guardian/every-safe'
 import { teamCounts, teamKeys, teamSafeAt, type TeamSafes } from '@mamoru/account/team-safe'
 import type { SafeTx } from '@mamoru/account/safe'
@@ -110,6 +110,23 @@ export function statusThere(o: { safe: Address; chainId: ChainThere; read: WaysI
     foundGuardians: lower(guardians.filter((g) => !isTeam(g) && none(g, o.going))),
     uncountedGuardians: lower(guardians.filter((g) => isTeam(g) && none(g, o.going))),
   }
+}
+
+/**
+ * RC-26, RC-28: what a prepare that stops a recovery on `safe` must be: `cancelRecovery()` on a recovery module of that network, and
+ * nothing else. `module`: the one of the request the owner was shown; null, any of them. Nothing is read for it: a node that is down
+ * never stands between an owner and their cancel. Null when it is exactly that; otherwise why not.
+ */
+export function stopMismatch(o: { safe: Address; chainId: ChainThere; body: unknown; action: 'cancel' | 'close'; module: Address | null }): string | null {
+  const b = (o.body ?? {}) as Prepared
+  if (b.chainId !== o.chainId || !at(b.safe) || !isAddressEqual(at(b.safe)!, o.safe)) return 'another Safe'
+  if (b.action !== o.action) return 'another action'
+  const tx = preparedTx(b.tx)
+  if (!tx) return 'malformed tx'
+  const module = preparedModule(b.module, registryFor(o.chainId))
+  if (!module || (o.module && !isAddressEqual(module, o.module))) return 'another recovery module'
+  if (!isCancelRecoveryOnly(tx, module)) return 'not the cancel alone'
+  return typeof b.safeTxHash === 'string' && safeTxHashOf(o.safe, o.chainId, tx).toLowerCase() === b.safeTxHash.toLowerCase() ? null : 'safeTxHash'
 }
 
 /**

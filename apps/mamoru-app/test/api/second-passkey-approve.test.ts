@@ -632,7 +632,7 @@ describe('every route that asks for or sends an owner approval takes any passkey
   }
   const both2 = (path: string): Record<string, Drive> => ({ [`${path}/prepare`]: (w, hint) => w.post(`${path}/prepare`, { to: TO, amountUsdc: '1' }, { hint }), [path]: (w) => w.post(path, named) })
   const APPROVALS: Record<string, Drive> = {
-    ...Object.assign({}, ...['/activate', '/transfer', '/stop', '/renew', '/bridge-out', '/eth-convert', '/migrate-v4', '/ethereum-sibling', '/return-home', '/monad-sell', '/guardian/cancel'].map(both2)),
+    ...Object.assign({}, ...['/activate', '/transfer', '/stop', '/renew', '/bridge-out', '/eth-convert', '/migrate-v4', '/ethereum-sibling', '/return-home', '/monad-sell', '/guardian/cancel', '/guardian/close'].map(both2)),
     '/backup-owner/prepare': async (w, hint) => {
       w.h.db.raw.query('UPDATE account_owner_sets SET owners_json = ?').run(JSON.stringify([K2.proxy]))
       w.chain[8453] = { owners: [K2.proxy], nonce: 3n }

@@ -7,6 +7,7 @@ import { baseRegistry } from '@mamoru/registry'
 import { ApiRequestError } from '../../src/web/api/client.ts'
 import { approveCancel, checkCancelPrepared, NO_CREDENTIAL, NOT_CONFIRMED, prepareCancel } from '../../src/web/lib/account-security.ts'
 import { checkPrepared, type GuardianToSign } from '../../src/web/lib/guardian.ts'
+import { errorText } from '../../src/web/lib/owner-flow.ts'
 import { approveRemoval } from '../../src/web/lib/signers.ts'
 import { notOurs, ownCall } from '../own-call.ts'
 
@@ -302,6 +303,17 @@ describe('otto/mamoru#615: a cancel or a removal refused by a node that is behin
       expect(always.sent).toHaveLength(2)
     })
   }
+  test('a cancel that is refused is never one that went through: the page has its reason, and asks for the next with a prompt of its own', async () => {
+    for (const [status, code] of [[409, 'NO_RECOVERY_PENDING'], [409, 'GUARDIAN_STALE'], [502, 'GUARDIAN_SEND_FAILED'], [503, 'GUARDIAN_READ_UNAVAILABLE'], [504, 'GUARDIAN_UNKNOWN']] as const) {
+      const why = `nothing was cancelled (${code})`
+      let on = false
+      const o = { guardianCancel: async () => (on ? answer : Promise.reject(new ApiRequestError(status, { error: why, code }))) }
+      const tap = () => withPasskey(() => approveCancel(o, 'k', SAFE, cancel, 'AQ', Date.now(), 1).then(() => 'cancelled', (e: unknown) => errorText(e)))
+      expect([code, await tap()]).toEqual([code, { said: why, prompts: 1 }])
+      on = true
+      expect([code, await tap()]).toEqual([code, { said: 'cancelled', prompts: 1 }])
+    }
+  })
   test('an approval the operator says is used up is not sent again', async () => {
     const o = operator(9, 'NO_RECOVERY_PENDING', 'the cancel did not go through, and the approval is used up')
     expect((await withPasskey(() => runs.cancel(o))).said).toContain('used up')
