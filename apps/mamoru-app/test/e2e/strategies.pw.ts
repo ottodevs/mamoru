@@ -96,11 +96,12 @@ test('a refused approval stays on the review and can be tried again; a cost that
   await expect(page.getByTestId('strategies-approve')).toBeEnabled()
 })
 
-/** A finger down and up at once, however slow the machine is. */
+/** A finger down and up at once, however slow the machine is, and the click that a browser makes of it. */
 const tap = (page: Page) =>
   button(page).evaluate((b: HTMLElement) => {
     const r = b.getBoundingClientRect()
     for (const type of ['pointerdown', 'pointerup']) b.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: 7, pointerType: 'touch', isPrimary: true, width: 20, height: 20, pressure: 0.5, clientX: r.x + 80, clientY: r.y + 26 }))
+    b.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }))
   })
 
 test('the approval is held and let go: a tap, or letting go elsewhere, approves nothing', async ({ page }) => {
