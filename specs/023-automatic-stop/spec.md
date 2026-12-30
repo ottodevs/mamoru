@@ -284,6 +284,9 @@ The rule is worth it in falls deeper than those (three quarters in 20 days: -12.
   - **B. Leave it, and know its price.** 262 of those 264 cut. With 10,000 USDC the account ended between 0.54 % worse and 0.68 %
     better; with 1,000 USDC (132 more), between 0.31 % worse and 1.11 % better. Take the range and not an average: 8 of the 11
     windows end lower, and there selling early pays.
+  - Those numbers are of the published rule. With the stop read from the holdings, the 132 of `hand` with 10,000 USDC were run again:
+    A, the same 4 cut, and with right prices it held nothing back and cost nothing; B, 131 cut, as before, between 0.41 % worse and
+    0.67 % better (0.40 % and 0.68 % before). The choice is the same one. `ema` and 1,000 USDC were not run again.
   - Not an option: no cut at all while a pool's spot is over 1 % away. Anybody could hold the stop back with one push, and in real
     falls it moved the return between −1.42 and +1.10 points.
 
