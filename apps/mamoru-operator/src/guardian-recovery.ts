@@ -874,29 +874,32 @@ export class GuardianRecoveryRelay {
 
   /**
    * Why it is not known that the new passkey is an owner still, by two independent providers in a block that is final for them and not before `block`, or later
-   * than what is final already if that is after it. Null: it is, or no end of this attempt was denied. The end is taken by what one block showed, or its event,
-   * and it is linked to the account for what it opens now: so it is asked in each pass that takes the next step, and not once.
+   * than what is final already if that is after it. One that says no may have seen it taken off, which a block before that one does not show: a yes from there is
+   * no answer. Null: it is, or no end of this attempt was denied. The end is taken by what one block showed, or its event, and it is linked to the account for
+   * what it opens now: so it is asked in each pass that takes the next step, and not once.
    */
   async notOwner(rec: RecoveryRecord, block: number): Promise<string | null> {
     if (!rec.denied) return null
     if (this.deps.witnesses() === 'none') return 'whether the new passkey is an owner still is not known: nobody else is asked'
-    const still = await this.saidLater(rec, ['done', 'changed'], [], (rec.finalBlock ?? 0) > block ? rec.finalBlock : block - 1)
-    return 'why' in still ? `whether the new passkey is an owner still is not known: ${still.why}` : null
+    const after = Math.max(rec.denied.block, (rec.finalBlock ?? 0) > block ? rec.finalBlock! : block - 1)
+    const { yes, no, all } = await this.endSaid(rec, ['done', 'changed'], undefined, after, true)
+    if (yes.length >= WITNESSES_NEEDED && yes.length > no.length) return null
+    return `whether the new passkey is an owner still is not known: that it is, at a final block after ${after} and not before one where it is not, is not confirmed by ${WITNESSES_NEEDED} independent providers (${all})`
   }
 
   /**
-   * That it ended as one of `kinds` by two independent providers, and more than say otherwise, each in a block that is final for it and later than what is known,
-   * or than `from` when that is given: in the older of theirs, which the others have too.
+   * That it ended as one of `kinds` by two independent providers, and more than say otherwise, each in a block that is final for it and later than what is known:
+   * in the older of theirs, which the others have too.
    */
-  private async saidLater(rec: RecoveryRecord, kinds: SeenAt['kind'][], owners: Address[], from?: number): Promise<{ seen: SeenAt } | { why: string }> {
-    const after = Math.max(rec.denied?.block ?? 0, from ?? rec.finalBlock ?? 0)
+  private async saidLater(rec: RecoveryRecord, kinds: SeenAt['kind'][], owners: Address[]): Promise<{ seen: SeenAt } | { why: string }> {
+    const after = Math.max(rec.finalBlock ?? 0, rec.denied?.block ?? 0)
     const { yes, no, all } = await this.endSaid(rec, kinds, undefined, after)
     if (yes.length < WITNESSES_NEEDED || yes.length <= no.length) return { why: `that it is ${kinds.join(' or ')} at a final block after ${after} is not confirmed by ${WITNESSES_NEEDED} independent providers (${all})` }
     return { seen: this.seenAt(kinds[0]!, yes.map((y) => y.block).reduce((a, b) => (b.number < a.number ? b : a)), owners) }
   }
 
-  /** Who says that this recovery ended as one of `kinds`, each by its own reads: in `at`, or in the block each has as final, later than `after`. `disputed`: one answer is another end. */
-  private async endSaid(rec: RecoveryRecord, kinds: SeenAt['kind'][], at?: { number: bigint; hash: Hex }, after = 0): Promise<{ yes: { block: { number: bigint; hash: Hex } }[]; no: unknown[]; disputed: boolean; all: string }> {
+  /** Who says that this recovery ended as one of `kinds`, each by its own reads: in `at`, or in the block each has as final, later than `after`. `disputed`: one answer is another end. `undone`: it can be undone, so one that says it at a block before the latest that says otherwise says nothing. */
+  private async endSaid(rec: RecoveryRecord, kinds: SeenAt['kind'][], at?: { number: bigint; hash: Hex }, after = 0, undone = false): Promise<{ yes: { block: { number: bigint; hash: Hex } }[]; no: unknown[]; disputed: boolean; all: string }> {
     const safe = getAddress(rec.safe) as Address
     const module = getAddress(rec.module ?? RECOVERY_MODULE) as Address
     const said = await this.ask(this.deps.witnesses(), async (client) => {
@@ -911,8 +914,10 @@ export class GuardianRecoveryRelay {
       return { block, how: this.endedAs(rec, { owners, nonce, waits: request.executeAfter > 0n }) }
     })
     const answers = said.flatMap((s) => (s.answer ? [{ operator: s.operator, ...s.answer }] : []))
-    const { yes, no } = opinions(answers, (a) => (kinds as string[]).includes(a.how))
-    return { yes, no, disputed: answers.some((a) => !(kinds as string[]).includes(a.how)), all: said.map((s) => `${s.operator}: ${s.answer?.how ?? s.why}`).join(', ') }
+    const is = (a: { how: string }) => (kinds as string[]).includes(a.how)
+    const otherwise = answers.filter((a) => !is(a))
+    const { yes, no } = opinions(undone ? answers.filter((a) => !is(a) || otherwise.every((o) => o.block.number <= a.block.number)) : answers, is)
+    return { yes, no, disputed: otherwise.length > 0, all: said.map((s) => `${s.operator}: ${s.answer?.how ?? s.why}`).join(', ') }
   }
 
   /** This recovery done, whoever finished it, by two independent providers, each in a block that is final for it. Null: they do not say so. */

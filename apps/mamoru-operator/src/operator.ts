@@ -3800,7 +3800,7 @@ export class Operator {
       }
       const late = Date.now() - Date.parse(rec.homeReadyAt) > RECOVERY_FINAL_LATE_MS
       if (!late || (rec.notBoundAt && Date.now() - Date.parse(rec.notBoundAt) < RECOVERY_NOT_BOUND_EVERY_MS)) return
-      rec.notBoundAt = new Date().toISOString()
+      rec.notBoundAt = new Date(Date.now()).toISOString()
       const why = `${waits ?? 'the last look at the other Safes failed'}; home ready since ${rec.homeReadyAt}`
       if (rec.denied) logErr(`[alert] recovery on ${tag} not complete, account locked (${toLookAt(rec)}):`, why)
       else logErr('[alert]', `recovery on ${tag} not complete, account locked: ${why}`)
