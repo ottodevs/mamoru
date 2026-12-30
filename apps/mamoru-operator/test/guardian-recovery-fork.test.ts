@@ -45,9 +45,9 @@ import { GuardianRecoveryRelay, type Finalize, type RecoveryRecord } from '../sr
 const RUN = process.env.MAMORU_GUARDIAN_RECOVERY_FORK === '1'
 const LONG = 600_000
 
-const CHAINS: { name: string; env: string; fallback: string; registry: Registry; labChainId: number }[] = [
-  { name: 'Base', env: 'BASE_FORK_RPC_URL', fallback: 'https://mainnet.base.org', registry: baseRegistry, labChainId: 84_531_337 },
-  { name: 'Monad', env: 'MONAD_RPC_URL', fallback: 'https://rpc.monad.xyz', registry: monadRegistry, labChainId: 14_331_337 },
+const CHAINS: { name: string; env: string; fallback: string; registry: Registry; labChainId: number; blockTimeMs: number }[] = [
+  { name: 'Base', env: 'BASE_FORK_RPC_URL', fallback: 'https://mainnet.base.org', registry: baseRegistry, labChainId: 84_531_337, blockTimeMs: 200 },
+  { name: 'Monad', env: 'MONAD_RPC_URL', fallback: 'https://rpc.monad.xyz', registry: monadRegistry, labChainId: 14_331_337, blockTimeMs: 300 },
 ]
 
 const DOMAIN = 'app.mamoru.lol'
@@ -174,6 +174,7 @@ for (const chain of CHAINS) {
         registry: reg,
         client: pc,
         relayer: () => relayerAddr,
+        blocks: (seconds) => Math.ceil((seconds * 1000) / chain.blockTimeMs),
         witnesses: () => ['one', 'two'].map((operator) => ({ operator, client: pc })),
         send: async (tx, onSigned, only) => {
           if (failNextSend) {
@@ -288,7 +289,7 @@ for (const chain of CHAINS) {
         expect((await relay.advance(rec)).kind).toBe('wait')
         for (let r = await read(); (await pc.getBlock()).timestamp < r.request!.executeAfter; ) await warp(86_400n)
         // Not ours to send with the flag off (RC-50); then finalized, dropped by the chain, and finalized again (RCS-44).
-        expect(await relay.advance(rec, false)).toEqual({ kind: 'due' })
+        expect(await relay.advance(rec, false)).toEqual({ kind: 'due', block: expect.any(Number) as unknown as number })
         const point = await pc.request({ method: 'evm_snapshot', params: [] } as never)
         const kept: (Finalize | null)[] = []
         const once = await relay.advance(rec, true, (x) => kept.push(x))
@@ -316,7 +317,7 @@ for (const chain of CHAINS) {
         expect((await relay.advance({ ...rec, finalize: f! }, false, (x) => told.push(x))).kind).toBe('unread')
         expect(told).toEqual([{ ...f!, missed: { since: expect.any(String), times: 1 } }])
         const often = { ...f!, missed: { since: minutes(6), times: 6 } }
-        expect(await relay.advance({ ...rec, finalize: often }, false, () => {})).toEqual({ kind: 'due' })
+        expect(await relay.advance({ ...rec, finalize: often }, false, () => {})).toEqual({ kind: 'due', block: expect.any(Number) as unknown as number })
         // Sent again, and at the nonce of the first, which the chain gave back.
         const step = await relay.advance({ ...rec, finalize: often }, true, (x) => kept.push(x))
         if (step.kind !== 'seen') throw new Error(step.kind)

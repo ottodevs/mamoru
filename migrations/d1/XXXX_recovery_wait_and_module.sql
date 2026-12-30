@@ -19,7 +19,7 @@ CREATE TABLE IF NOT EXISTS recovery_requests_by_module (
   started_at INTEGER NOT NULL,         -- unix seconds: execute_after less the module's wait, or when it was first seen
   new_owners TEXT NOT NULL,            -- JSON array of lowercase addresses
   ours INTEGER NOT NULL DEFAULT 0,     -- 1 when Mamoru relayed it (the recovery file through the app)
-  status TEXT NOT NULL CHECK (status IN ('pending', 'cancelled', 'finalized')),
+  status TEXT NOT NULL CHECK (status IN ('pending', 'cancelled', 'finalized', 'dropped')), -- dropped: a reorganization took the block it was seen in
   first_seen_at TEXT NOT NULL,         -- ISO, the operator's first read of it
   ended_at TEXT,                       -- ISO, the operator's read that saw it end
   ended_final INTEGER NOT NULL DEFAULT 0, -- 1 once the block of that end is final: before it, a later read that shows it waiting opens the row again

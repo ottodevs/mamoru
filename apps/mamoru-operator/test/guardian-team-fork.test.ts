@@ -71,7 +71,7 @@ for (const chain of [FORK_BASE, FORK_ETHEREUM, FORK_MONAD]) {
     let alerts: string[] = []
     /** The operator with that configuration, its first read of the Safe done. */
     const start = async (teams: TeamSafes) => {
-      const deps = { chainId: fork.chainId, registry: chain.registry, client: fork.pc, relayer: () => fork.relayer, send: fork.send, witnesses: () => 'none' as const }
+      const deps = { chainId: fork.chainId, registry: chain.registry, client: fork.pc, relayer: () => fork.relayer, send: fork.send, blocks: fork.blocks, witnesses: () => 'none' as const }
       alerts = []
       reads = new TeamSafeReads(teams, [{ chainId: fork.chainId, client: fork.pc, registry: chain.registry }], (t) => void alerts.push(t))
       reads.compare(teamSafeIds(teams))
