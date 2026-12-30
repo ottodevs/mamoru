@@ -129,7 +129,7 @@ describe('the guardians of every Safe in the browser (#613)', () => {
     const off = await prepareRemoveOn('k', HOME, safe(143, 'remote', [FILE]), FILE)
     asked = answering({ state: 'done' })
     await sendThere('k', off, sig)
-    expect(asked).toEqual([['POST /remove', { ...sig, chainId: 143, safe: MONAD }]])
+    expect(asked).toEqual([['POST /remove', { ...sig, chainId: 143, safe: MONAD, guardian: FILE }]])
     answering(presign([FILE]))
     const first = (await prepareGuardianOn('k', HOME, safe(143, 'v4-remote', null), [FILE]))!
     asked = answering({ step: 'presigned' })

@@ -672,6 +672,9 @@ export class GuardianRelay {
       return refuse(410, 'PREPARE_EXPIRED', 'that approval expired, tap again')
     }
     const held = good()
+    // The app's rule for a removal was asked about the guardian it names: another one was prepared, and that answer says nothing of it.
+    const named = (body as { guardian?: unknown }).guardian
+    if (action === 'remove' && named !== undefined && !(typeof named === 'string' && isAddress(named, { strict: false }) && held.guardian && isAddressEqual(getAddress(named), held.guardian))) refuse(409, 'GUARDIAN_STALE', STALE)
     const same =
       action === 'setup'
         ? !!held.change && isGuardianChangeOnly(held.tx, account.safe, held.change, this.deps.registry)

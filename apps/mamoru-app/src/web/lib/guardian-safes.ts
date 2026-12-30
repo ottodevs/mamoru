@@ -94,7 +94,7 @@ export async function sendThere(accountKey: string, ready: ReadyThere, signature
     await sendApproval(() => call('POST', accountKey, '/remote', { authenticatorData, clientDataJSON, signature: signature.signature, credentialId, safeTxHash: ready.prepared.safeTxHash }, AbortSignal.timeout(120_000)))
     return { state: 'kept' }
   }
-  await sendApproval(() => call('POST', accountKey, ready.action === 'setup' ? '' : '/remove', { ...signature, chainId, safe }, AbortSignal.timeout(120_000)))
+  await sendApproval(() => call('POST', accountKey, ready.action === 'setup' ? '' : '/remove', { ...signature, chainId, safe, ...(ready.action === 'remove' ? { guardian: ready.guardian } : {}) }, AbortSignal.timeout(120_000)))
   return { state: 'done' }
 }
 

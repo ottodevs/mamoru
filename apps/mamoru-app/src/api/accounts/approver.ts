@@ -306,6 +306,20 @@ function approving(home: AccountRow, passkeys: readonly AccountPasskey[], read: 
 }
 
 /**
+ * otto/mamoru#613: the owners (lowercase) of one Safe of the account, read as `read`, that are a passkey able to approve there now.
+ * None while second passkeys do not approve. Null: the flags or the passkeys could not be read.
+ */
+export async function approvingThere(db: Db, home: AccountRow, read: OwnersRead): Promise<Set<string> | null> {
+  try {
+    const flags = await liveState(db)
+    return new Set(flags && approvesAny(flags, home) ? approving(home, await passkeysOf(db, home), read).map((p) => p.owner.toLowerCase()) : [])
+  } catch (e) {
+    console.error('approving passkeys of a Safe not read', e instanceof Error ? e.message : String(e))
+    return null
+  }
+}
+
+/**
  * RC-07: a prepared approval with `credentialIds`, the credentials that can approve on its Safe now, for the passkey prompt:
  * the one the operator just accepted, then every other one the Worker reads as an owner there. The Safe and its chain are
  * the answer's own. A read that fails leaves the accepted one alone, and never an answer unsent: what was prepared may
