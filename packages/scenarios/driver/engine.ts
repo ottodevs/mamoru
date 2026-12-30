@@ -348,6 +348,9 @@ export const CCTP_DOMAIN_BY_CHAIN: Readonly<Record<number, number>> = { 143: 15,
 /** decreaseLiquidity, and every swap SwapRouter02 has (exactInput(Single), exactOutput(Single), multicall with a deadline or not). */
 const DECREASE = '0x0c49ccbe'
 const SWAPS = new Set(['0x04e45aaf', '0xb858183f', '0x5023b4df', '0x09b81346', '0x5ae401dc', '0xac9650d8'])
+/** multicall(deadline, []): the on-chain expiry of a batch (`swapExpiry`). It carries no call, so it swaps nothing; V5 allows no other. */
+const EMPTY_DEADLINE = new RegExp(`^0x5ae401dc[0-9a-f]{64}${'0'.repeat(62)}40${'0'.repeat(64)}$`)
+const swaps = (data: string): boolean => SWAPS.has(data.slice(0, 10)) && !EMPTY_DEADLINE.test(data)
 
 /**
  * otto/mamoru#410: MamoruActionPolicyV5 measures the pool while the batch is validated, before any of it runs: with a
@@ -355,8 +358,8 @@ const SWAPS = new Set(['0x04e45aaf', '0xb858183f', '0x5023b4df', '0x09b81346', '
  * from the room read after the decrease.
  */
 export function assertDecreaseAlone(calls: readonly { callData: Hex }[]): void {
-  const has = (f: (selector: string) => boolean) => calls.some((c) => f(c.callData.slice(0, 10).toLowerCase()))
-  if (has((x) => x === DECREASE) && has((x) => SWAPS.has(x))) throw new ReasonError('SESSION_ACTION_POLICY_MISMATCH', 'a decrease and a swap in one operation: under MamoruActionPolicyV5 the swap is sent after it, on its own')
+  const data = calls.map((c) => c.callData.toLowerCase())
+  if (data.some((d) => d.startsWith(DECREASE)) && data.some(swaps)) throw new ReasonError('SESSION_ACTION_POLICY_MISMATCH', 'a decrease and a swap in one operation: under MamoruActionPolicyV5 the swap is sent after it, on its own')
 }
 
 /**
