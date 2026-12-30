@@ -246,21 +246,22 @@ test('the hold gathers the grains, and its share shows with them', async ({ page
 test('a slow machine gets a coarser drawing, in one loop that ends with the stage', async ({ page }) => {
   await page.addInitScript(() => {
     const real = window.requestAnimationFrame.bind(window)
-    const w = window as unknown as { asked: number; frames: number }
-    Object.assign(w, { asked: 0, frames: 0 })
+    const w = window as unknown as { asked: Set<number>; frames: number }
+    Object.assign(w, { asked: new Set(), frames: 0 })
     Object.defineProperty(window, 'devicePixelRatio', { get: () => 2 })
     // Every frame arrives 40 ms after it is asked for: 25 a second.
     window.requestAnimationFrame = (f) => {
-      w.asked++
-      return setTimeout(() => real((t) => (w.asked--, w.frames++, f(t))), 40) as unknown as number
+      const id = setTimeout(() => real((t) => (w.asked.delete(id) ? (w.frames++, f(t)) : undefined)), 40) as unknown as number
+      w.asked.add(id)
+      return id
     }
-    window.cancelAnimationFrame = (id) => (w.asked--, clearTimeout(id))
+    window.cancelAnimationFrame = (id) => void w.asked.delete(id)
   })
   await open(page, '?scene=choose')
   const detail = () => page.locator('canvas.sg-grains').evaluate((c: HTMLCanvasElement) => c.width / c.clientWidth)
   expect(await detail()).toBe(2)
   await expect.poll(detail, { timeout: 40_000 }).toBeLessThan(2)
-  const pending = () => page.evaluate(() => (window as unknown as { asked: number }).asked)
+  const pending = () => page.evaluate(() => (window as unknown as { asked: Set<number> }).asked.size)
   await page.waitForTimeout(500)
   expect(await pending()).toBeLessThanOrEqual(1)
   await page.getByRole('button', { name: 'Close', exact: true }).click()
