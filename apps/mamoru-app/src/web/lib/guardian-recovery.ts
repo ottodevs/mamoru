@@ -2,16 +2,20 @@
 // (its credential id and P-256 key); this file opens the recovery file with its password and, with the key held only inside
 // that one call, signs the request text (proof that the file is here, no session needed) and the module's EIP-712 request for
 // the new passkey's owner, after checking that what Mamoru prepared is exactly that request. The key is wiped when the call
-// returns (recovery-file.ts), before the request leaves. No UI here: the screens follow the agreed mockup, behind /ops guardian_recovery.
+// returns (recovery-file.ts), before the request leaves. An account with more than one Safe is recovered on all of them from that one
+// opening (`startEveryRecovery`, otto/mamoru#613). No UI here: the screens follow the agreed mockup, behind /ops guardian_recovery.
 import { secp256k1 } from '@noble/curves/secp256k1'
 import { getAddress, hashMessage, hexToBytes, isAddress, isAddressEqual, type Hex } from 'viem'
-import { RECOVERY_REQUEST_REFUSALS, type Address } from '@mamoru/domain'
+import { RECOVERY_REQUEST_REFUSALS, RECOVERY_START_REFUSALS, type Address } from '@mamoru/domain'
 import { preparedModule, preparedWaitMismatch, recoveryHash, recoveryModulePin } from '@mamoru/account/guardian'
 import { registryFor } from '@mamoru/registry'
 import { recoveryPasskeyOwner, recoveryRequestMessage } from '@mamoru/account/guardian/recovery'
+import { everyRecoveryMessage, fileProofMessage, recoveryTargetsOf } from '@mamoru/account/guardian/recovery-every'
+import { SAFE_NETWORKS } from '@mamoru/account/guardian/every-safe'
 import { parseKeystore, RecoveryFileError, withDecryptedKey, type Progress } from './recovery-file.ts'
 import { base64urlDecode, isPasskeyCancel } from './passkey-sign.ts'
 import { base64url } from './passkey.ts'
+import type { LeftOutSafe, RecoveryStart } from './recovery-flow.ts'
 
 export type NewPasskey = { credentialId: string; x: Hex; y: Hex }
 
@@ -81,12 +85,13 @@ export const post: Post = async (path, body, limitMs = STEP_MS) => {
   return data
 }
 
+const unknown = () => new RecoveryRequestError('RECOVERY_UNKNOWN', 'The answer was lost. The recovery may have started.')
+
 /**
  * The one step that sends. Anything but a refusal by one of our own codes is "maybe", a 4xx of whatever is in between too: the
  * request may have left, and saying that nothing was sent would have it asked for again.
  */
 async function request(send: Post, body: unknown, asked: Pick<RecoveryStarted, 'chainId' | 'safe' | 'newOwner'>): Promise<RecoveryStarted> {
-  const unknown = () => new RecoveryRequestError('RECOVERY_UNKNOWN', 'The answer was lost. The recovery may have started.')
   let r: Partial<RecoveryStarted> | null
   try {
     r = (await send('/api/recovery/request', body, REQUEST_MS)) as Partial<RecoveryStarted> | null
@@ -129,15 +134,11 @@ export function checkPrepared(t: RecoveryToSign, c: RecoveryChallenge, guardian:
 
 export const askChallenge = async (account: Address, send: Post = post): Promise<RecoveryChallenge> => (await send('/api/recovery/challenge', { account })) as RecoveryChallenge
 
-/**
- * Starts the recovery of `account` with the recovery file, for the new passkey. Opens the file here once; the wait
- * starts when this returns. `host` is the site the browser is on: a challenge for another site is refused. `challenge`: one
- * asked for before, so the prompt comes straight from the tap. `preparing`: it is used from here on. `sending`: its nonce, by
- * which how it stands is asked for afterwards, given right before the request leaves; the key is gone by then.
- */
-export async function startRecoveryWithFile(opts: { challenge?: RecoveryChallenge; preparing?: () => void; sending?: (attempt: string) => void; account: Address; file: unknown; password: string; newPasskey: NewPasskey; host?: string; post?: Post; assert?: (credentialId: string, nonce: string, rpId: string) => Promise<NewPasskeyAssertion> } & Progress): Promise<RecoveryStarted & { attempt: string; waitSeconds: number }> {
+type StartOptions = { challenge?: RecoveryChallenge; preparing?: () => void; sending?: (attempt: string) => void; account: Address; file: unknown; password: string; newPasskey: NewPasskey; host?: string; post?: Post; assert?: typeof assertNewPasskey } & Progress
+
+/** What both starts begin with: whose file it is, the owner the new passkey makes, and a challenge of this site for this account. */
+async function begin(opts: StartOptions): Promise<{ send: Post; guardian: Address; newOwner: Address; c: RecoveryChallenge }> {
   const send = opts.post ?? post
-  const assert = opts.assert ?? assertNewPasskey
   const ks = parseKeystore(opts.file)
   if (!ks.address) throw new RecoveryFileError('not-a-keystore', 'This file does not name its address.')
   const guardian = getAddress(`0x${ks.address.replace(/^0x/i, '')}`) as Address
@@ -145,9 +146,20 @@ export async function startRecoveryWithFile(opts: { challenge?: RecoveryChalleng
   const c = opts.challenge ?? (await askChallenge(opts.account, send))
   const host = opts.host ?? (globalThis as { location?: { host?: string } }).location?.host
   if (!host || c.domain !== host || !isAddressEqual(c.account, opts.account)) throw new RecoveryRequestError('BUILD_MISMATCH', 'The recovery request names another site or account. Nothing was signed.')
+  return { send, guardian, newOwner, c }
+}
+
+/**
+ * Starts the recovery of `account` with the recovery file, for the new passkey. Opens the file here once; the wait
+ * starts when this returns. `host` is the site the browser is on: a challenge for another site is refused. `challenge`: one
+ * asked for before, so the prompt comes straight from the tap. `preparing`: it is used from here on. `sending`: its nonce, by
+ * which how it stands is asked for afterwards, given right before the request leaves; the key is gone by then.
+ */
+export async function startRecoveryWithFile(opts: StartOptions): Promise<RecoveryStarted & { attempt: string; waitSeconds: number }> {
+  const { send, guardian, newOwner, c } = await begin(opts)
   const message = recoveryRequestMessage({ domain: c.domain, account: c.account, guardian, newOwner, chainIds: c.chainIds, waitSeconds: c.waitSeconds, nonce: c.nonce, issuedAt: c.issuedAt })
   // The new passkey signs the nonce first (one prompt), so the file is opened only for a passkey that works.
-  const assertion = await assert(opts.newPasskey.credentialId, c.nonce, c.rpId)
+  const assertion = await (opts.assert ?? assertNewPasskey)(opts.newPasskey.credentialId, c.nonce, c.rpId)
   const signed = await withDecryptedKey(
     opts.file,
     opts.password,
@@ -163,4 +175,42 @@ export async function startRecoveryWithFile(opts: { challenge?: RecoveryChalleng
   opts.sending?.(c.nonce)
   const { chainId, ...body } = signed
   return { ...(await request(send, { account: c.account, nonce: c.nonce, ...body }, { chainId, safe: c.account, newOwner })), attempt: c.nonce, waitSeconds: c.waitSeconds }
+}
+
+/**
+ * otto/mamoru#613 (spec 018 RC-20 to RC-23): the same for every Safe of the account, from one opening of the file. It signs first that
+ * it is held here, and the server says which Safes it recovers and which it leaves out; `leaveOut` is asked about those
+ * when one of them has money, with the file open, and false stops it. Then the browser builds the text that names each of them and the request of each target, for the owner it
+ * derived itself, and the file signs them. The rest is as in `startRecoveryWithFile`; it starts on every Safe, or on none.
+ */
+export async function startEveryRecovery(opts: StartOptions & { leaveOut: (safes: LeftOutSafe[]) => Promise<boolean> }): Promise<RecoveryStart> {
+  const { send, guardian, newOwner, c } = await begin(opts)
+  const assertion = await (opts.assert ?? assertNewPasskey)(opts.newPasskey.credentialId, c.nonce, c.rpId)
+  const signed = await withDecryptedKey(
+    opts.file,
+    opts.password,
+    async (key) => {
+      const said = { domain: c.domain, account: c.account, guardian, nonce: c.nonce, issuedAt: c.issuedAt }
+      const sign = (message: string) => ({ message, signature: signDigest(key, hashMessage(message)) })
+      opts.preparing?.()
+      const list = recoveryTargetsOf(await send('/api/recovery/targets', { account: c.account, nonce: c.nonce, guardian, proof: sign(fileProofMessage(said)) }), c.account)
+      if (!list) throw new RecoveryRequestError('BUILD_MISMATCH', 'Mamoru listed something other than the Safes of this account. The request was not signed.')
+      if (list.leftOut.some((s) => s.hasMoney) && !(await opts.leaveOut(list.leftOut.map((s) => ({ ...s, network: SAFE_NETWORKS[s.chainId] }))))) throw new RecoveryRequestError('RECOVERY_LEFT_OUT', 'The recovery was not started.')
+      return {
+        proof: sign(everyRecoveryMessage({ ...said, newOwner, ...list })),
+        requests: list.targets.map(({ chainId, safe, module, recoveryNonce }) => ({ chainId, safe, signature: signDigest(key, recoveryHash({ chainId, safe, newOwners: [newOwner], nonce: BigInt(recoveryNonce), module })) })),
+      }
+    },
+    opts,
+  )
+  opts.sending?.(c.nonce)
+  let r: Partial<RecoveryStart> | null
+  try {
+    r = (await send('/api/recovery/start', { account: c.account, nonce: c.nonce, newPasskey: { ...opts.newPasskey, assertion }, ...signed }, REQUEST_MS)) as Partial<RecoveryStart> | null
+  } catch (e) {
+    if (e instanceof RecoveryRequestError && RECOVERY_START_REFUSALS.includes(e.code)) throw e
+    throw unknown()
+  }
+  if (typeof r?.attempt !== 'string' || typeof r.progress?.state !== 'string' || !Array.isArray(r.progress.targets)) throw unknown()
+  return { attempt: r.attempt, progress: r.progress }
 }

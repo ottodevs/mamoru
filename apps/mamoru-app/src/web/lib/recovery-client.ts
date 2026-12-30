@@ -1,7 +1,8 @@
 // otto/mamoru#497: the recovery screens' real client (lib/recovery-flow.ts RecoveryClient), its own chunk: the passkey, the
 // file's key and the Worker's /api/recovery routes, none of it before somebody asks to recover an account.
 import { SUPPORTED_CHAINS, type Address } from '@mamoru/domain'
-import { askChallenge, post, RecoveryRequestError, startRecoveryWithFile, type NewPasskey, type RecoveryChallenge } from './guardian-recovery.ts'
+import { RECOVERS_EVERY_SAFE } from '@mamoru/account/guardian/recovery-every'
+import { askChallenge, post, RecoveryRequestError, startEveryRecovery, startRecoveryWithFile, type NewPasskey, type RecoveryChallenge } from './guardian-recovery.ts'
 import { base64url, createOwnerPasskey, labelPasskey, PasskeyError } from './passkey.ts'
 import { isPasskeyCancel } from './passkey-sign.ts'
 import { withDecryptedKey } from './recovery-file.ts'
@@ -76,8 +77,23 @@ async function progress(account: Address, attempt: string): Promise<RecoveryProg
   }
 }
 
+type StartWith = Parameters<typeof startRecoveryWithFile>[0]
 /** An account with one Safe, on Base: no Safe is ever left out, so `leaveOut` is not asked. */
-async function start({ account, file, password, newPasskey }: Parameters<RecoveryClient['start']>[0]): Promise<RecoveryStart> {
+async function startOne(o: StartWith): Promise<RecoveryStart> {
+  const s = await startRecoveryWithFile(o)
+  return {
+    attempt: s.attempt,
+    progress: {
+      state: 'waiting',
+      startedAt: new Date().toISOString(),
+      readyAt: s.executeAfter,
+      targets: [{ chainId: s.chainId, network: chainName(s.chainId), safe: s.safe, state: 'waiting', executeAfter: s.executeAfter, waitSeconds: s.waitSeconds }],
+      leftOut: [],
+    },
+  }
+}
+
+async function start({ account, file, password, newPasskey }: Parameters<RecoveryClient['start']>[0], send: (o: StartWith) => Promise<RecoveryStart>): Promise<RecoveryStart> {
   const before = sentWith(account, newPasskey)
   if (before && !(cleared?.attempt === before && good(cleared))) {
     // Not known is not "nothing was sent": nothing is asked for again until Mamoru says how that one stands.
@@ -92,7 +108,7 @@ async function start({ account, file, password, newPasskey }: Parameters<Recover
   const left: { now?: SavedAttempt; was?: SavedAttempt | null } = {}
   try {
     const challenge = await challengeOf(account)
-    const s = await startRecoveryWithFile({
+    const s = await send({
       account,
       file,
       password,
@@ -106,16 +122,9 @@ async function start({ account, file, password, newPasskey }: Parameters<Recover
         saveAttempt(left.now)
       },
     })
-    return {
-      attempt: s.attempt,
-      progress: {
-        state: 'waiting',
-        startedAt: new Date().toISOString(),
-        readyAt: s.executeAfter,
-        targets: [{ chainId: s.chainId, network: chainName(s.chainId), safe: s.safe, state: 'waiting', executeAfter: s.executeAfter, waitSeconds: s.waitSeconds }],
-        leftOut: [],
-      },
-    }
+    // It was running already, from before: that is the one to ask about.
+    if (left.now && s.attempt !== left.now.attempt) saveAttempt({ ...left.now, attempt: s.attempt })
+    return s
   } catch (failed) {
     let e = failed
     const code = (e as { code?: unknown } | null)?.code
@@ -138,13 +147,14 @@ async function start({ account, file, password, newPasskey }: Parameters<Recover
   }
 }
 
-// TODO(#613 C2, C3): `one`, and `start` for an account with more than one Safe, come with the recovery on every Safe. The server
-// refuses those accounts.
-export const recoveryClient: RecoveryClient = {
+/** `every`: a recovery of every Safe of the account; otherwise only one with one Safe is recovered, and the server refuses the others. */
+// TODO(#613 C3): `one` comes with the recovery of one Safe alone; until then nobody is offered it.
+export const recoveryClientOf = (every: boolean): RecoveryClient => ({
   createPasskey,
   check: ({ file, password }) => withDecryptedKey(file, password, () => undefined),
   ahead: (account) => void ahead(account).catch(() => undefined),
-  start,
+  start: (o) => start(o, every ? (w) => startEveryRecovery({ ...w, leaveOut: o.leaveOut }) : startOne),
   one: () => Promise.reject(new RecoveryRequestError('RECOVERY_UNAVAILABLE', 'Mamoru did not answer.')),
   progress,
-}
+})
+export const recoveryClient: RecoveryClient = recoveryClientOf(RECOVERS_EVERY_SAFE)

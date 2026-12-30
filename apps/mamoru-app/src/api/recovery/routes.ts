@@ -1,9 +1,11 @@
 import { Hono, type Context } from 'hono'
 import { getAddress, isAddress, isAddressEqual, toHex, type Hex } from 'viem'
-import { RECOVERY_REQUEST_REFUSALS, SUPPORTED_CHAINS, type Address, type RecoveryProgressView } from '@mamoru/domain'
+import { RECOVERY_REQUEST_REFUSALS, RECOVERY_START_REFUSALS, type Address, type RecoveryProgressView } from '@mamoru/domain'
 import { preparedModule, preparedWaitMismatch, recoveryHash, recoveryModule, setUpWaitSeconds } from '@mamoru/account/guardian'
 import { registryFor } from '@mamoru/registry'
-import { addressOrNull, parsePasskeyKey, RECOVERY_PROOF_MAX_AGE_MS, recoveryPasskeyOwner, verifyRecoveryRequestProof } from '@mamoru/account/guardian/recovery'
+import { addressOrNull, parsePasskeyKey, RECOVERY_PROOF_MAX_AGE_MS, recoveryPasskeyOwner, recoveryRequestSigner, verifyRecoveryRequestProof } from '@mamoru/account/guardian/recovery'
+import { SAFE_NETWORKS, type SafeChainId } from '@mamoru/account/guardian/every-safe'
+import { recoveryTargetsOf, verifyEveryRecovery, verifyFileProof, type RecoveryTargets } from '@mamoru/account/guardian/recovery-every'
 import type { AppEnv } from '../context.ts'
 import { liveFunds, operatorUrlFor } from '../env.ts'
 import { apiError } from '../errors.ts'
@@ -33,6 +35,13 @@ import { recoveryWaitOf } from './wait.ts'
 //
 // 4. progress: how it stands, for the device that holds the nonce of its challenge.
 //
+// Of every Safe of the account (spec 018 RC-20 to RC-23), from one opening of the file, 2 and 3 are:
+//
+// 2. targets: the file signs that it is held here, over the nonce. Then the operator of the home lists the Safes it recovers and those
+//    it leaves out, and the list is kept with the challenge.
+// 3. start: the file's text, which names every one of them, its request for each target, and the new passkey's proof. All of it is
+//    checked here against that list and by the operator against its own; it starts on every Safe, or on none.
+//
 // Only Base home accounts in the /ops flag `guardian_recovery` (default off), each on the site it was made on. While it names
 // nobody (on app: while it is not on for everyone) no recovery is asked for: a 404 after the IP's budget and the flags, and no
 // account and no chain is read. While it does, spec 018 RC-25: whoever has not shown the file of a named account gets, for any
@@ -56,6 +65,8 @@ type ChallengeRow = {
   prepare_id: string | null
   /** The wait the challenge said (otto/mamoru#615). Null: from before it was kept. */
   wait_seconds: number | null
+  /** The Safes the operator listed once the file was shown. */
+  targets_json: string | null
 }
 
 function randomNonce(): string {
@@ -89,7 +100,7 @@ export function recoveryPreparedMismatch(row: Pick<AccountRow, 'address' | 'chai
   return null
 }
 
-const chainName = (chainId: number) => SUPPORTED_CHAINS.find((c) => c.chainId === chainId)?.name ?? `chain ${chainId}`
+const chainName = (chainId: number) => SAFE_NETWORKS[chainId as SafeChainId] ?? `chain ${chainId}`
 const STATES: readonly RecoveryProgressView['state'][] = ['staging', 'unsettled', 'waiting', 'home_ready', 'bound', 'split', 'ended', 'taken', 'dropped']
 const TARGETS: readonly RecoveryProgressView['targets'][number]['state'][] = ['staged', 'sending', 'unsettled', 'waiting', 'done', 'cancelled', 'left-behind', 'taken', 'open']
 const unix = (v: unknown): v is string | null => v === null || (typeof v === 'string' && /^[0-9]{1,12}$/.test(v))
@@ -108,18 +119,25 @@ export function recoveryProgressView(said: unknown, bound: boolean): RecoveryPro
   }
   const state = p.state as RecoveryProgressView['state']
   const opens = state === 'home_ready' || state === 'bound' || state === 'split'
-  return { state: opens && !bound ? 'waiting' : state, startedAt: p.startedAt, readyAt: p.readyAt, targets, leftOut: [] }
+  const leftOut: RecoveryProgressView['leftOut'] = []
+  for (const t of (Array.isArray(p.leftOut) ? p.leftOut : []) as Record<string, unknown>[]) {
+    if (typeof t?.chainId !== 'number' || typeof t.safe !== 'string' || !isAddress(t.safe, { strict: false })) return null
+    leftOut.push({ chainId: t.chainId, network: chainName(t.chainId), safe: getAddress(t.safe) })
+  }
+  return { state: opens && !bound ? 'waiting' : state, startedAt: p.startedAt, readyAt: p.readyAt, targets, leftOut }
 }
 
-/** The operator refused the request, by one of the codes that mean that nothing was sent. */
-function refusedRequest(r: { status: number; text: string }): boolean {
-  if (r.status < 400 || r.status >= 500) return false
+const parsed = (text: string): unknown => {
   try {
-    return RECOVERY_REQUEST_REFUSALS.includes((JSON.parse(r.text) as { code?: string } | null)?.code ?? '')
+    return JSON.parse(text) as unknown
   } catch {
-    return false
+    return null
   }
 }
+
+/** The operator refused, by one of the codes that mean that nothing was sent. */
+const refusedBy = (r: { text: string }, codes: readonly string[]): boolean => codes.includes((parsed(r.text) as { code?: string } | null)?.code ?? '')
+const refusedRequest = (r: { status: number; text: string }): boolean => r.status >= 400 && r.status < 500 && refusedBy(r, RECOVERY_REQUEST_REFUSALS)
 
 export function recoveryRoutes(operatorFetch: OperatorFetch) {
   const routes = new Hono<AppEnv>()
@@ -184,6 +202,56 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
 
   const pass = (r: { status: number; text: string; type: string }) => new Response(r.text, { status: r.status, headers: { 'content-type': r.type, 'cache-control': 'no-store' } })
 
+  type Asked = { nonce: string; key: { x: Hex; y: Hex }; credentialId: string; assertion: unknown; proof: { message: unknown; signature: unknown }; newOwner: Address }
+  /** The nonce, the new passkey and the text the file signed, as a prepare and a start send them; otherwise a response. */
+  const askedWith = (c: Context<AppEnv>, body: Record<string, unknown>): Asked | Response => {
+    const np = body.newPasskey as { credentialId?: unknown; assertion?: unknown } | undefined
+    const key = parsePasskeyKey(np)
+    const proof = body.proof as { message?: unknown; signature?: unknown } | undefined
+    if (typeof body.nonce !== 'string' || !body.nonce || !key || typeof np?.credentialId !== 'string' || !CREDENTIAL.test(np.credentialId) || !proof || typeof proof !== 'object') return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
+    try {
+      const newOwner = recoveryPasskeyOwner(key.x, key.y).address
+      return { nonce: body.nonce, key: { x: toHex(key.x, { size: 32 }), y: toHex(key.y, { size: 32 }) }, credentialId: np.credentialId, assertion: np.assertion, proof: { message: proof.message, signature: proof.signature }, newOwner }
+    } catch {
+      return apiError(c, 400, 'The new passkey cannot sign for this account.', 'BAD_REQUEST')
+    }
+  }
+
+  /** The new passkey proves it signs: an assertion over the nonce by the key it names. An owner nobody holds is never asked for. */
+  const passkeySigned = async (c: Context<AppEnv>, a: Asked): Promise<boolean> => {
+    // The RP ID and origin are the sign-in's (auth/routes.ts `site`): the same one the challenge told the browser to use.
+    const { origin, rpId } = site(c)
+    // The id the authenticator answered with (rawId of the assertion) is the id named: the passkey that signs here is the one
+    // that will sign in. WebAuthn does not sign the id; the file's holder is the only one who could name a wrong one.
+    const asserted = (a.assertion as { credentialId?: unknown } | undefined)?.credentialId
+    return asserted === a.credentialId && (await newPasskeyProof(a.assertion, a.key, { challenge: a.nonce, origin, rpId }))
+  }
+
+  /** Why this passkey cannot be the new one of the account, for whoever holds its file; null when it can. */
+  const passkeyRefused = async (c: Context<AppEnv>, row: AccountRow, a: Asked): Promise<Response | null> => {
+    const db = c.env.DB
+    // A retry for the same new passkey keeps its credential id: one key, one id.
+    const otherId = await db.prepare('SELECT 1 AS x FROM guardian_recovery_challenges WHERE account_key = ? AND new_owner = ? AND nonce != ? AND credential_id != ? LIMIT 1').bind(row.account_key, a.newOwner, a.nonce, a.credentialId).first<{ x: number }>()
+    if (otherId) return apiError(c, 409, 'This passkey was named with another id. Start again with the passkey you created.', 'RECOVERY_PASSKEY_REFUSED')
+    // One credential, one account: never an account's own credential, never another account's recovery.
+    if (!(await credentialFree(db, row.account_key, a.credentialId, a.nonce)) || (await credentialOnSecondPasskey(db, a.credentialId))) return notThisPasskey(c)
+    return null
+  }
+  const notThisPasskey = (c: Context<AppEnv>) => apiError(c, 409, 'This passkey cannot be used for this recovery. Create a new one and start again.', 'RECOVERY_PASSKEY_REFUSED')
+
+  /** A finished recovery whose passkey is not bound yet comes first: its holder signs in (and can cancel what follows). */
+  const unboundFirst = async (c: Context<AppEnv>, row: AccountRow): Promise<Response | null> => {
+    const unbound = await unboundFinishedRecovery(c, row)
+    if (unbound === 'unknown') return unreadable(c)
+    return unbound ? apiError(c, 409, 'This account was just recovered to a new passkey. Sign in with that passkey in a few minutes.', 'RECOVERY_UNBOUND') : null
+  }
+  const unreadable = (c: Context<AppEnv>) => apiError(c, 503, 'The account could not be read just now. Try again in a minute.', 'CHAIN_UNREADABLE')
+  const notKnown = (c: Context<AppEnv>) => apiError(c, 404, 'That request is not known or was already used. Start again.', 'RECOVERY_CHALLENGE_NOT_FOUND')
+  const expired = (c: Context<AppEnv>) => apiError(c, 410, 'That request expired. Start again.', 'RECOVERY_CHALLENGE_EXPIRED')
+  const proofRefused = (c: Context<AppEnv>, e: unknown) => apiError(c, 400, e instanceof Error ? e.message : 'The signature does not check out.', 'RECOVERY_PROOF_REFUSED')
+  // No answer is not "nothing was sent": the operator may have sent the request after the wait gave up.
+  const unknown = (c: Context<AppEnv>) => apiError(c, 504, 'No answer arrived. The recovery may have started: do not start another one, and check again in a few minutes.', 'RECOVERY_UNKNOWN')
+
   routes.post('/challenge', async (c) => {
     const body = await readJson(c)
     if (body instanceof Response) return body
@@ -216,18 +284,11 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
     if (body instanceof Response) return body
     const a = await named(c, body)
     if (a instanceof Response) return a
-    const nonce = typeof body.nonce === 'string' ? body.nonce : ''
     const guardian = addressOrNull(body.guardian)
-    const np = body.newPasskey as { credentialId?: unknown } | undefined
-    const key = parsePasskeyKey(np)
-    const proof = body.proof as { message?: unknown; signature?: unknown } | undefined
-    if (!nonce || !guardian || !key || typeof np?.credentialId !== 'string' || !CREDENTIAL.test(np.credentialId) || !proof || typeof proof !== 'object') return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
-    let newOwner: Address
-    try {
-      newOwner = recoveryPasskeyOwner(key.x, key.y).address
-    } catch {
-      return apiError(c, 400, 'The new passkey cannot sign for this account.', 'BAD_REQUEST')
-    }
+    if (!guardian) return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
+    const asked = askedWith(c, body)
+    if (asked instanceof Response) return asked
+    const { nonce, newOwner, proof } = asked
     const now = c.var.now().getTime()
     const db = c.env.DB
     // Spent before anything else is looked at: one answer per nonce, right or wrong; another account's nonce is not found.
@@ -235,63 +296,42 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
       .prepare('UPDATE guardian_recovery_challenges SET used_at = ? WHERE nonce = ? AND account_key = ? AND used_at IS NULL RETURNING *')
       .bind(now, nonce, a.key)
       .first<ChallengeRow>()
-    if (!ch) return apiError(c, 404, 'That request is not known or was already used. Start again.', 'RECOVERY_CHALLENGE_NOT_FOUND')
-    if (ch.expires_at < now) return apiError(c, 410, 'That request expired. Start again.', 'RECOVERY_CHALLENGE_EXPIRED')
+    if (!ch) return notKnown(c)
+    if (ch.expires_at < now) return expired(c)
     // The text says the wait of its challenge, and no other; below it must still be the one of this account's module.
     const signedWait = ch.wait_seconds
-    if (signedWait === null) return apiError(c, 410, 'That request expired. Start again.', 'RECOVERY_CHALLENGE_EXPIRED')
+    if (signedWait === null) return expired(c)
     try {
-      await verifyRecoveryRequestProof({ message: proof.message, signature: proof.signature }, { domain: a.domain, account: a.safe, guardian, newOwner, chainIds: [BASE], waitSeconds: signedWait, nonce: ch.nonce, issuedAt: ch.issued_at }, now, RECOVERY_CHALLENGE_TTL_MS)
+      await verifyRecoveryRequestProof(proof, { domain: a.domain, account: a.safe, guardian, newOwner, chainIds: [BASE], waitSeconds: signedWait, nonce: ch.nonce, issuedAt: ch.issued_at }, now, RECOVERY_CHALLENGE_TTL_MS)
     } catch (e) {
-      return apiError(c, 400, e instanceof Error ? e.message : 'The signature does not check out.', 'RECOVERY_PROOF_REFUSED')
+      return proofRefused(c, e)
     }
-    // The new passkey proves it signs: an assertion over this nonce by the key it names. An owner nobody holds is never asked for.
-    const xy = { x: toHex(key.x, { size: 32 }), y: toHex(key.y, { size: 32 }) }
-    // The RP ID and origin are the sign-in's (auth/routes.ts `site`): the same one the challenge told the browser to use.
-    const { origin, rpId } = site(c)
-    // The id the authenticator answered with (rawId of the assertion) is the id named: the passkey that signs here is the one
-    // that will sign in. WebAuthn does not sign the id; the file's holder is the only one who could name a wrong one.
-    const asserted = (np as { assertion?: { credentialId?: unknown } }).assertion?.credentialId
-    if (asserted !== np.credentialId || !(await newPasskeyProof((np as { assertion?: unknown }).assertion, xy, { challenge: ch.nonce, origin, rpId }))) {
-      return apiError(c, 400, 'The new passkey did not sign this request. Start again.', 'RECOVERY_PASSKEY_REFUSED')
-    }
+    if (!(await passkeySigned(c, asked))) return apiError(c, 400, 'The new passkey did not sign this request. Start again.', 'RECOVERY_PASSKEY_REFUSED')
     // The file must be a guardian of this Safe now, on the module it has on, as two providers say (not the column, which can be
     // stale or absent): nothing about the new passkey is written for a file that cannot recover this account.
     const on = await recoveryOnSafe(c, { chain_id: BASE, address: a.safe })
-    if (on === 'unread') return apiError(c, 503, 'The account could not be read just now. Try again in a minute.', 'CHAIN_UNREADABLE')
+    if (on === 'unread') return unreadable(c)
     const { row } = a
     if (!row || on === 'none' || !on.guardians.some((g) => isAddressEqual(g, guardian))) return notOffered(c)
     // From here on whoever asks holds the file of this account.
     c.set('accountKey', row.account_key)
     // The account changed to a module with another wait since the challenge: the next one says it.
     if (on.waitSeconds !== signedWait) return apiError(c, 409, 'How long a recovery of this account waits has changed. Start again.', 'RECOVERY_STALE')
-    // A finished recovery whose passkey is not bound yet comes first: its holder signs in (and can cancel what follows).
-    const unbound = await unboundFinishedRecovery(c, row)
-    if (unbound === 'unknown') return apiError(c, 503, 'The account could not be read just now. Try again in a minute.', 'CHAIN_UNREADABLE')
-    if (unbound) return apiError(c, 409, 'This account was just recovered to a new passkey. Sign in with that passkey in a few minutes.', 'RECOVERY_UNBOUND')
-    // A retry for the same new passkey keeps its credential id: one key, one id.
-    const otherId = await db.prepare('SELECT 1 AS x FROM guardian_recovery_challenges WHERE account_key = ? AND new_owner = ? AND nonce != ? AND credential_id != ? LIMIT 1').bind(row.account_key, newOwner, ch.nonce, np.credentialId).first<{ x: number }>()
-    if (otherId) return apiError(c, 409, 'This passkey was named with another id. Start again with the passkey you created.', 'RECOVERY_PASSKEY_REFUSED')
-    // One credential, one account: never an account's own credential, never another account's recovery.
-    if (!(await credentialFree(db, row.account_key, np.credentialId, ch.nonce)) || (await credentialOnSecondPasskey(db, np.credentialId))) return apiError(c, 409, 'This passkey cannot be used for this recovery. Create a new one and start again.', 'RECOVERY_PASSKEY_REFUSED')
-    const forwarded = JSON.stringify({ guardian, newPasskey: xy, proof: { message: proof.message, signature: proof.signature }, nonce: ch.nonce, issuedAt: ch.issued_at, domain: a.domain })
+    const no = (await unboundFirst(c, row)) ?? (await passkeyRefused(c, row, asked))
+    if (no) return no
+    const forwarded = JSON.stringify({ guardian, newPasskey: asked.key, proof, nonce: ch.nonce, issuedAt: ch.issued_at, domain: a.domain })
     const r = await operatorPost(c, row, 'guardian-recovery/prepare', forwarded)
     if (r instanceof Response) return r
     if (r.status === 200) {
-      let parsed: unknown
-      try {
-        parsed = JSON.parse(r.text)
-      } catch {
-        parsed = null
-      }
-      const why = recoveryPreparedMismatch(row, guardian, newOwner, parsed, on.module)
+      const prepared = parsed(r.text)
+      const why = recoveryPreparedMismatch(row, guardian, newOwner, prepared, on.module)
       if (why) {
         console.error(`guardian-recovery prepare refused for ${row.account_key}: ${why}`)
         return apiError(c, 502, 'Mamoru could not confirm what you are about to sign. The request was not signed.', 'BUILD_MISMATCH')
       }
       // Written only now, the operator having answered: the new passkey, and the prepare the request must name.
-      const named = await nameNewPasskey(db, row.account_key, ch.nonce, { guardian, newOwner, credentialId: np.credentialId, x: xy.x, y: xy.y, prepareId: (parsed as { prepareId: string }).prepareId })
-      if (!named) return apiError(c, 409, 'This passkey cannot be used for this recovery. Create a new one and start again.', 'RECOVERY_PASSKEY_REFUSED')
+      const named = await nameNewPasskey(db, row.account_key, ch.nonce, { guardian, newOwner, credentialId: asked.credentialId, ...asked.key, prepareId: (prepared as { prepareId: string }).prepareId })
+      if (!named) return notThisPasskey(c)
     }
     return pass(r)
   })
@@ -311,24 +351,17 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
     if (!row) return notOffered(c)
     c.set('accountKey', row.account_key)
     const r = await operatorPost(c, row, 'guardian-recovery', JSON.stringify({ prepareId: body.prepareId, signature: body.signature }))
-    // No answer is not "nothing was sent": the operator may have sent the request after the wait gave up.
-    const unknown = () => apiError(c, 504, 'No answer arrived. The recovery may have started: do not start another one, and check again in a few minutes.', 'RECOVERY_UNKNOWN')
-    if (r instanceof Response) return r.status === 503 ? unknown() : r
+    if (r instanceof Response) return r.status === 503 ? unknown(c) : r
     // Only one of our own refusals says that nothing was sent. An error of the operator without its code may come after the send,
     // and a gateway in between that gave up (502, 504, 52x, a 408) knows nothing: unknown.
-    if (r.status !== 200 && !refusedRequest(r)) return unknown()
+    if (r.status !== 200 && !refusedRequest(r)) return unknown(c)
     if (r.status === 200) {
-      let done: { state?: unknown; chainId?: unknown; safe?: unknown; newOwner?: unknown; executeAfter?: unknown; txHash?: unknown } | null
-      try {
-        done = JSON.parse(r.text) as typeof done
-      } catch {
-        done = null
-      }
+      const done = parsed(r.text) as { state?: unknown; chainId?: unknown; safe?: unknown; newOwner?: unknown; executeAfter?: unknown; txHash?: unknown } | null
       const same = (a: unknown, b: string) => typeof a === 'string' && isAddress(a, { strict: false }) && isAddressEqual(a, b as Address)
       // Something was sent, and this answer does not say that it was this request: unknown, as no answer is.
       if (!done || done.state !== 'requested' || done.chainId !== row.chain_id || !same(done.safe, row.address) || !same(done.newOwner, ch.new_owner!) || typeof done.executeAfter !== 'string' || !/^[1-9][0-9]{0,11}$/.test(done.executeAfter)) {
         console.error(`guardian-recovery request answer for ${row.account_key} not recorded: it is not this request`)
-        return unknown()
+        return unknown(c)
       }
       try {
         await c.env.DB.prepare(
@@ -343,6 +376,106 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
       }
     }
     return pass(r)
+  })
+
+  /**
+   * otto/mamoru#613 (spec 018 RC-20, RC-25): the Safes a recovery by this file covers, and those it leaves out. The file signs first that
+   * it is held here: until it did, any address gets the same answers after the same reads. Answered once for each challenge.
+   */
+  routes.post('/targets', async (c) => {
+    const body = await readJson(c)
+    if (body instanceof Response) return body
+    const a = await named(c, body)
+    if (a instanceof Response) return a
+    const guardian = addressOrNull(body.guardian)
+    const proof = body.proof as { message?: unknown; signature?: unknown } | undefined
+    if (typeof body.nonce !== 'string' || !body.nonce || !guardian || !proof || typeof proof !== 'object') return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
+    const now = c.var.now().getTime()
+    const db = c.env.DB
+    const ch = await db.prepare('UPDATE guardian_recovery_challenges SET asked_at = ? WHERE nonce = ? AND account_key = ? AND asked_at IS NULL AND used_at IS NULL RETURNING *').bind(now, body.nonce, a.key).first<ChallengeRow>()
+    if (!ch) return notKnown(c)
+    if (ch.expires_at < now) return expired(c)
+    try {
+      await verifyFileProof({ message: proof.message, signature: proof.signature }, { domain: a.domain, account: a.safe, guardian, nonce: ch.nonce, issuedAt: ch.issued_at }, now)
+    } catch (e) {
+      return proofRefused(c, e)
+    }
+    const on = await recoveryOnSafe(c, { chain_id: BASE, address: a.safe })
+    if (on === 'unread') return unreadable(c)
+    const { row } = a
+    if (!row || on === 'none' || !on.guardians.some((g) => isAddressEqual(g, guardian))) return notOffered(c)
+    // From here on whoever asks holds the file of this account.
+    c.set('accountKey', row.account_key)
+    const unbound = await unboundFirst(c, row)
+    if (unbound) return unbound
+    const r = await operatorPost(c, row, 'guardian-recovery/targets', JSON.stringify({ guardian }))
+    if (r instanceof Response || r.status !== 200) return r instanceof Response ? r : pass(r)
+    const list = recoveryTargetsOf(parsed(r.text), a.safe)
+    if (!list || !isAddressEqual(list.targets[0]!.module, on.module)) {
+      console.error(`guardian-recovery targets refused for ${row.account_key}: ${list ? 'another recovery module than the home has on' : 'not a list of its Safes'}`)
+      return apiError(c, 502, 'Mamoru could not confirm which networks this recovery covers. Nothing was signed.', 'BUILD_MISMATCH')
+    }
+    // The home ends last, after the longest wait of them all: until then its passkey is not the account's.
+    const wait = Math.max(...list.targets.map((t) => t.waitSeconds))
+    await db.prepare('UPDATE guardian_recovery_challenges SET guardian = ?, wait_seconds = ?, targets_json = ? WHERE nonce = ?').bind(guardian, wait, JSON.stringify(list), ch.nonce).run()
+    return c.json(list, 200, { 'cache-control': 'no-store' })
+  })
+
+  /** Spec 018 RC-21 to RC-23: starts the recovery on every Safe of the list the file was shown, or on none. */
+  routes.post('/start', async (c) => {
+    const body = await readJson(c)
+    if (body instanceof Response) return body
+    const a = await named(c, body)
+    if (a instanceof Response) return a
+    const asked = askedWith(c, body)
+    if (asked instanceof Response) return asked
+    const { nonce, newOwner, proof } = asked
+    const now = c.var.now().getTime()
+    const db = c.env.DB
+    // One start for each list, right or wrong. Without a list the file was never shown for this challenge.
+    const ch = await db.prepare('UPDATE guardian_recovery_challenges SET used_at = ? WHERE nonce = ? AND account_key = ? AND used_at IS NULL AND targets_json IS NOT NULL RETURNING *').bind(now, nonce, a.key).first<ChallengeRow>()
+    const { row } = a
+    if (!ch || !row) return notKnown(c)
+    c.set('accountKey', row.account_key)
+    if (ch.expires_at < now) return expired(c)
+    const guardian = getAddress(ch.guardian!) as Address
+    const list = JSON.parse(ch.targets_json!) as RecoveryTargets
+    try {
+      await verifyEveryRecovery(proof, { domain: a.domain, account: a.safe, guardian, newOwner, nonce, issuedAt: ch.issued_at, ...list }, now)
+    } catch (e) {
+      return proofRefused(c, e)
+    }
+    // RC-21: a request for each target of the text, for this passkey and by this file. The operator checks them again on their chains.
+    const given = Array.isArray(body.requests) ? (body.requests as ({ chainId?: unknown; safe?: unknown; signature?: unknown } | null)[]) : []
+    const requests = await Promise.all(
+      list.targets.map(async (t) => {
+        const signature = given.find((r) => r?.chainId === t.chainId && addressOrNull(r.safe) === t.safe)?.signature
+        const signer = typeof signature === 'string' ? await recoveryRequestSigner({ chainId: t.chainId, safe: t.safe, newOwner, nonce: BigInt(t.recoveryNonce), module: t.module }, signature as Hex) : null
+        return signer && isAddressEqual(signer, guardian) ? { chainId: t.chainId, safe: t.safe, module: t.module, recoveryNonce: t.recoveryNonce, signature } : null
+      }),
+    )
+    if (given.length !== requests.length || requests.includes(null)) return apiError(c, 400, 'The recovery file did not sign the request of every network.', 'RECOVERY_PROOF_REFUSED')
+    if (!(await passkeySigned(c, asked))) return apiError(c, 400, 'The new passkey did not sign this request. Start again.', 'RECOVERY_PASSKEY_REFUSED')
+    const on = await recoveryOnSafe(c, { chain_id: BASE, address: a.safe })
+    if (on === 'unread') return unreadable(c)
+    if (on === 'none' || !on.guardians.some((g) => isAddressEqual(g, guardian))) return notOffered(c)
+    if (!isAddressEqual(on.module, list.targets[0]!.module)) return apiError(c, 409, 'The recovery of this account has changed. Start again.', 'RECOVERY_STALE')
+    const no = (await unboundFirst(c, row)) ?? (await passkeyRefused(c, row, asked))
+    if (no) return no
+    // Before the operator is asked: whatever becomes of its answer, the passkey of a recovery that starts is known here.
+    if (!(await nameNewPasskey(db, row.account_key, nonce, { guardian, newOwner, credentialId: asked.credentialId, ...asked.key, prepareId: '' }))) return notThisPasskey(c)
+    const r = await operatorPost(c, row, 'guardian-recovery/start', JSON.stringify({ guardian, newPasskey: asked.key, proof, nonce, issuedAt: ch.issued_at, domain: a.domain, requests }))
+    if (r instanceof Response) return unknown(c)
+    if (r.status !== 200) return refusedBy(r, RECOVERY_START_REFUSALS) ? pass(r) : unknown(c)
+    const said = parsed(r.text) as { attempt?: unknown; progress?: unknown } | null
+    // The same recovery asked for again goes on as the one it was: by the challenge of that one, of this account and this passkey.
+    const mine = typeof said?.attempt === 'string' && (await db.prepare('SELECT 1 AS x FROM guardian_recovery_challenges WHERE nonce = ? AND account_key = ? AND credential_id = ? AND passkey_x = ? AND passkey_y = ?').bind(said.attempt, row.account_key, asked.credentialId, asked.key.x, asked.key.y).first<{ x: number }>())
+    const progress = recoveryProgressView(said?.progress, false)
+    if (!mine || !progress) {
+      console.error(`guardian-recovery start answer for ${row.account_key} is not of this recovery`)
+      return unknown(c)
+    }
+    return c.json({ attempt: said!.attempt, progress }, 200, { 'cache-control': 'no-store' })
   })
 
   /**
@@ -372,19 +505,17 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
     const known = async (state: 'bound' | 'taken') => {
       const asked = await db.prepare('SELECT requested_at, execute_after FROM guardian_recoveries WHERE account_key = ? AND lower(new_owner) = ? ORDER BY requested_at DESC LIMIT 1').bind(row.account_key, at.new_owner.toLowerCase()).first<{ requested_at: string; execute_after: number }>()
       const executeAfter = asked ? String(asked.execute_after) : null
-      const target = { chainId: row.chain_id, safe: row.address, state: state === 'bound' ? 'done' : 'taken', executeAfter, waitSeconds: setUpWaitSeconds(registryFor(row.chain_id)) }
-      return c.json(recoveryProgressView({ state, startedAt: asked?.requested_at ?? new Date(at.used_at).toISOString(), readyAt: executeAfter, targets: [target] }, true), 200, { 'cache-control': 'no-store' })
+      const one = { targets: [{ chainId: row.chain_id, safe: row.address, waitSeconds: setUpWaitSeconds(registryFor(row.chain_id)) }], leftOut: [] }
+      const { targets, leftOut } = at.targets_json ? (JSON.parse(at.targets_json) as RecoveryTargets) : one
+      const ended = { state: state === 'bound' ? 'done' : 'taken', executeAfter }
+      return c.json(recoveryProgressView({ state, startedAt: asked?.requested_at ?? new Date(at.used_at).toISOString(), readyAt: executeAfter, targets: targets.map((t) => ({ ...t, ...ended })), leftOut }, true), 200, { 'cache-control': 'no-store' })
     }
     // A later recovery opened the account: this passkey does not any more, and nothing is told of that one.
     if (at.overtaken) return known('taken')
     const r = await operatorPost(c, row, 'guardian-recovery/progress', JSON.stringify({ newOwner: at.new_owner }))
     if (r instanceof Response) return r
-    let said: unknown
-    try {
-      said = r.status === 200 ? JSON.parse(r.text) : undefined
-    } catch {
-      said = undefined
-    }
+    // `null` is its answer, and not one that could not be read.
+    const said = r.status !== 200 ? undefined : r.text.trim() === 'null' ? null : (parsed(r.text) ?? undefined)
     if (said === null) return at.bound_at ? known('bound') : gone()
     const view = recoveryProgressView(said, !!at.bound_at)
     if (!view) return apiError(c, 503, 'How the recovery stands could not be read just now. Try again in a minute.', 'RECOVERY_PROGRESS_UNAVAILABLE')

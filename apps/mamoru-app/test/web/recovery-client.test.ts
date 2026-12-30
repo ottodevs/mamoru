@@ -3,7 +3,7 @@ import { getAddress, type Hex } from 'viem'
 import type { Address } from '@mamoru/domain'
 import { RECOVERY_MODULE, recoveryHash } from '@mamoru/account/guardian'
 import { recoveryPasskeyOwner } from '@mamoru/account/guardian/recovery'
-import { recoveryClient } from '../../src/web/lib/recovery-client.ts'
+import { recoveryClient, recoveryClientOf } from '../../src/web/lib/recovery-client.ts'
 import { createRecoveryFile, type KeystoreV3 } from '../../src/web/lib/recovery-file.ts'
 import { forgetAttempt, recoveryCopy, recoveryProblem, type RecoveryProgress, savedAttempt, saveAttempt } from '../../src/web/lib/recovery-flow.ts'
 import { notOurs, ownCall } from '../own-call.ts'
@@ -31,7 +31,7 @@ type Reply = Response | 'lost' | undefined
 const saved = { fetch: globalThis.fetch, location: Object.getOwnPropertyDescriptor(globalThis, 'location'), navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator'), key: Object.getOwnPropertyDescriptor(globalThis, 'PublicKeyCredential'), device: Object.getOwnPropertyDescriptor(globalThis, 'localStorage'), storage: Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage'), now: Date.now }
 let calls: { path: string; body: Record<string, unknown> }[]
 /** What a step says instead of the honest answer, once each. */
-let instead: Partial<Record<'challenge' | 'prepare' | 'request' | 'progress', Reply[]>>
+let instead: Partial<Record<'challenge' | 'prepare' | 'request' | 'progress' | 'targets' | 'start', Reply[]>>
 let prompts: string[]
 /** What this device keeps, as a page opened later finds it. */
 let device: Map<string, string>
@@ -83,6 +83,8 @@ beforeEach(() => {
     if (step === 'challenge') return json(200, { account: SAFE, chainIds: [8453], domain: 'beta.mamoru.lol', waitSeconds: 604_800, rpId: 'beta.mamoru.lol', nonce: String(nonces++).padStart(43, 'n'), issuedAt: '2026-12-04T10:00:00.000Z' })
     if (step === 'prepare') return json(200, { prepareId: 'ab'.repeat(16), chainId: 8453, safe: SAFE, guardian: body.guardian, newOwner: owner, recoveryNonce: '0', module: RECOVERY_MODULE, waitSeconds: 604_800, recoveryHash: recoveryHash({ chainId: 8453, safe: SAFE, newOwners: [owner], nonce: 0n, module: RECOVERY_MODULE }) })
     if (step === 'request') return json(200, { state: 'requested', chainId: 8453, safe: SAFE, newOwner: owner, executeAfter: '1796983200' })
+    if (step === 'targets') return json(200, { targets: [{ chainId: 8453, safe: SAFE, module: RECOVERY_MODULE, waitSeconds: 604_800, recoveryNonce: '0' }], leftOut: [{ chainId: 143, safe: owner, reason: 'no-file', hasMoney: true }] })
+    if (step === 'start') return json(200, { attempt: body.nonce, progress: waiting })
     return json(200, waiting)
   }) as unknown as typeof fetch
 })
@@ -459,6 +461,38 @@ describe('the client of the recovery screens, one Safe (#613)', () => {
     expect(await recoveryClient.progress(SAFE, 'a')).toBeNull()
     expect(await refused(recoveryClient.progress(SAFE, 'a'))).toBe('RECOVERY_UNAVAILABLE')
     expect(await refused(recoveryClient.progress(SAFE, 'a'))).toBe('BAD_REQUEST')
+  })
+
+  test('of every Safe: what is left out is asked, the attempt is kept as before, and one that was running already is the one kept', async () => {
+    let leave = true
+    const asked: unknown[] = []
+    const every = () => recoveryClientOf(true).start({ account: SAFE, file, password: PASSWORD, newPasskey, leaveOut: async (safes) => (asked.push(safes), leave) })
+    const s = await every()
+    expect([steps(), s.progress, prompts.length]).toEqual([['challenge', 'targets', 'start'], waiting, 1])
+    expect(asked).toEqual([[{ chainId: 143, network: 'Monad', safe: owner, reason: 'no-file', hasMoney: true }]])
+    expect(savedAttempt()).toEqual({ account: SAFE, attempt: s.attempt, passkey: newPasskey })
+    // Its answer is lost: the same passkey asks how it stands, and nothing more.
+    another()
+    instead.start = ['lost']
+    expect(await refused(every())).toBe('RECOVERY_UNKNOWN')
+    calls = []
+    expect((await every()).attempt).toBe(savedAttempt()!.attempt)
+    expect(steps()).toEqual(['progress'])
+    // Refused, or left at the question: nothing is kept of it.
+    another()
+    forgetAttempt(savedAttempt()!)
+    instead.start = [refusal(409, 'RECOVERY_TARGET_REFUSED')]
+    expect([await refused(every()), savedAttempt()]).toEqual(['RECOVERY_TARGET_REFUSED', null])
+    await settle()
+    leave = false
+    calls = []
+    expect([await refused(every()), savedAttempt()]).toEqual(['RECOVERY_LEFT_OUT', null])
+    expect(steps()).not.toContain('start')
+    await settle()
+    // The same recovery was running by an earlier challenge: that is the one this device asks about.
+    leave = true
+    instead.start = [json(200, { attempt: 'e'.repeat(43), progress: waiting })]
+    expect([(await every()).attempt, savedAttempt()?.attempt]).toEqual(['e'.repeat(43), 'e'.repeat(43)])
   })
 
   test('what each refusal of the server says, and on which screen', () => {
