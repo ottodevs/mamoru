@@ -3520,7 +3520,7 @@ export class Operator {
         delete rec.lostAt
         this.store.save()
       }
-      if ((rec.reported === 'unsaid' || rec.toldAt || rec.unknownAt) && step.kind !== 'unsaid' && step.kind !== 'unread') {
+      if ((rec.reported === 'unsaid' || rec.toldAt || rec.unknownAt) && step.kind !== 'unsaid' && step.kind !== 'unread' && step.kind !== 'held') {
         if (rec.reported === 'unsaid') delete rec.reported
         delete rec.toldAt
         delete rec.unknownAt
@@ -3532,6 +3532,7 @@ export class Operator {
         this.store.save()
       }
       if (step.kind === 'unread' || step.kind === 'unsaid') this.tellUnknown(rec, tag, step.why, step.kind === 'unsaid' ? step.owners : undefined)
+      else if (step.kind === 'held') this.tellUnknown(rec, tag, `block ${rec.seen!.block} is still not final`)
       switch (step.kind) {
         case 'unread':
           logErr(`[guardian-recovery] ${tag} chain ${rec.chainId}: not read, asked again in a minute:`, step.why)
@@ -3643,6 +3644,7 @@ export class Operator {
       }
     } catch (e) {
       logErr(`[guardian-recovery] ${tag}:`, e)
+      if (acc.guardianRecovery === rec) this.tellUnknown(rec, tag, 'the pass that asks for it failed, and the log says why')
     }
     if (acc.guardianRecovery === rec) this.noteLate(rec, tag)
   }
@@ -3658,9 +3660,10 @@ export class Operator {
     if (!first && (!since || Date.now() - Date.parse(since) < every)) return
     if (first) rec.reported = 'unsaid'
     rec.toldAt = new Date(Date.now()).toISOString()
-    this.store.save()
     if (first) logErr(`[alert] recovery on ${tag} chain ${rec.chainId}: account locked, asked again every minute; the owners are ${owners.map(shortAddress).join(',')} (${toLookAt(rec)}):`, `gone, and not known how it ended (${why})`)
     else logErr(`[alert] recovery on ${tag} chain ${rec.chainId}: still not known how it ended, account locked (${toLookAt(rec)}):`, why)
+    // After it: one that is not stored is told again by the next process, and one that is stored and was not told never is.
+    this.store.save()
   }
 
   /** What the record has of our finalizes. The report that one was late goes with the last of them: the next one has its own. */
@@ -3798,10 +3801,10 @@ export class Operator {
       const late = Date.now() - Date.parse(rec.homeReadyAt) > RECOVERY_FINAL_LATE_MS
       if (!late || (rec.notBoundAt && Date.now() - Date.parse(rec.notBoundAt) < RECOVERY_NOT_BOUND_EVERY_MS)) return
       rec.notBoundAt = new Date().toISOString()
-      this.store.save()
       const why = `${waits ?? 'the last look at the other Safes failed'}; home ready since ${rec.homeReadyAt}`
       if (rec.denied) logErr(`[alert] recovery on ${tag} not complete, account locked (${toLookAt(rec)}):`, why)
       else logErr('[alert]', `recovery on ${tag} not complete, account locked: ${why}`)
+      this.store.save()
       return
     }
     if (rec.state === 'done' && !rec.doneAt) {
@@ -3809,15 +3812,15 @@ export class Operator {
       rec.doneAt = new Date().toISOString()
       this.store.save()
     }
-    // Told with what to look at by the pass itself, which leaves nothing due: this is for one that failed before it could.
-    if (rec.toldAt || rec.unknownAt) return this.tellUnknown(rec, tag, 'the pass that asks for it failed, and the log says why')
+    // Told by the pass itself, with what to look at.
+    if (rec.toldAt || rec.unknownAt) return
     const since = rec.state === 'done' ? rec.doneAt : (rec.seen?.at ?? rec.finalize?.at)
     if (!since || rec.reported === 'not-final' || Date.now() - Date.parse(since) <= RECOVERY_FINAL_LATE_MS) return
     rec.reported = 'not-final'
     // Once denied, what cannot be read any more of the block that is kept may never be: told every day too.
     if (rec.denied) rec.toldAt = new Date(Date.now()).toISOString()
-    this.store.save()
     logErr('[alert]', `recovery on ${tag} chain ${rec.chainId}: ${rec.seen?.kind ?? (rec.state === 'done' ? 'done' : `finalize ${shortAddress(rec.finalize?.txs.at(-1) ?? '?')} sent`)} since ${since}, and the block that shows it is not known to be final yet: the account stays locked${rec.state === 'done' ? `, and the new passkey ${shortAddress(rec.owner)} cannot sign in` : ''}`)
+    this.store.save()
   }
 
   /** otto/mamoru#512: when the recovery watch last read every Safe it holds without a failure (GET /recoveries). */
