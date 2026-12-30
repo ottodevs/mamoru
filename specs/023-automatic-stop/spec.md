@@ -2,8 +2,8 @@
 
 Ticket: otto/mamoru#553. Related: #550 (the measure), #552 (exposure, spec 006), #617 (spec 019, the owner's choice), #618
 (spec 020, `70 / 30`), #101 (spec 004, the Lab's CPPI).
-Status: r3, 29 Dec 2026, after two reviews of r1 and one of r2's book. Built and **off for every strategy and every account**. Turning it on is a
-later decision.
+Status: r4, 30 Dec 2026, after two reviews of r1, one of r2's book and one of r3. Built and **off for every strategy and every
+account**. Turning it on is a later decision.
 
 **One sentence:** a strategy that has the stop lets its volatile pools hold `multiplier` times what the account is worth over a
 floor, the floor being a part of the highest value the account reached; at each read, what they hold over that is sold.
@@ -31,10 +31,15 @@ It uses the sessions already signed: it only asks for less of what the policy al
   canary, validated) gives the numbers. Absent: what the strategy says. Every change of it that changes the rule of any
   strategy is a risky one and is named in the confirmation, a `rearmAt` that is taken away included. The confirmation says
   what the stop does at a read, and the fall between two reads that goes through the floor.
+  - **The setting alone turns nothing on.** The ops flag `automatic_stop` names the accounts that may have one, one by one, by
+    account key or Safe (`NAMED_ACCOUNT_FLAGS`, as `team_safe_trial`): never everybody, never an environment, nobody today. A
+    stop of the strategy's own needs it too. The Worker takes the setting all the same, and the operator reports `not-named`.
+  - The newest change of the flag is the whole list. An account it no longer names has its stop turned off, as with `null`: the
+    high is forgotten and it buys back. To add one, write all of them.
 - **SP-03** One function decides, `stopRuleOf`, and it gives the rule or the reason there is none: **the table says whether
-  there may be a stop, and where there may be, the setting says which.** A setting never turns on a stop that the table
+  there may be a stop, the setting says which, and the flag says for whom.** A setting never turns on a stop that the table
   refuses; `null` turns off one the strategy has of its own. Numbers that are not right, and a strategy nobody knows, are no
-  stop, and the reason is said (SP-09).
+  stop, and the reason is said (SP-09). A caller that does not say the account is named gets none.
 - **SP-04** The owner's `vault` wins over both, as over every setting (spec 019 ST-07).
 
 ### The rule
@@ -55,7 +60,12 @@ It uses the sessions already signed: it only asks for less of what the policy al
     stays. A pool that cannot take a sale now keeps no other one waiting. Until it is done it is the only thing that sells.
   - While it sells, no USDC buys into what it cuts. A token already held may go back into its range: the other way, a sale
     that waits and a range that waits would hold each other.
-  - At share 0 the positions close whole, whatever their size. The sales go in the slices of `exposure`.
+  - At share 0 a position closes whole, unless it is worth less than the gas of closing it. The sales go in the slices of
+    `exposure`.
+  - **One low read is not carried on by a good one.** The first low read sells one operation. If the next read has room for a
+    higher share and the pools are not over its limit, nothing is sold or bought in it; the one after decides.
+  - With `exposure` set (spec 006), **the smaller of the two is in force, not their product**: both are a part of the same
+    weight.
 - **SP-06** The operator keeps, while the stop of an account is on and no longer (`AccountState.stop`), the high and a book of
   what moved. A deposit raises the high and a withdrawal lowers it in proportion, so neither is read as a gain or as a fall.
   - Every arrival of USDC, and of the other tokens in the pools of the policy, is recorded when the look for deposits finds it,
@@ -72,18 +82,23 @@ It uses the sessions already signed: it only asks for less of what the policy al
     others wait to be final, 10 minutes, as a surplus of SP-07.
   - Savings are apart. A withdrawal's part of them is what its receipt says was redeemed. A harvest that goes to savings left
     the part the policy manages.
-  - **No loss makes the high again, whatever its size.** Only a new high, an account that was emptied, and SP-08 do.
+  - **No fall of a price makes the high again, whatever its size.** Only a new high, an account that was emptied, and SP-08 do.
+    A vault that loses value is no price: over the slack of SP-07 it counts, after its hour, as money taken out, so it lowers
+    the high in proportion, and the floor with it.
   - It survives a restart. The file is written before the engine acts, on any change of the share and any movement, and on each
     0.1 % the high rises: a crash loses less than that of it. A file that cannot be written: the stop is not read.
   - The book is lost when it is missing, damaged, of another Safe or of another state of the chain, for an account whose stop
     was already on. Then nothing is bought or sold for it, ops is told, and it stays so until somebody sets a `rearmAt` later
     than that. A stop turned on for the first time is told apart from this and starts from the value there is.
-  - It is deleted when a stored settings version has no stop, by the owner's `vault`, by a refused strategy and by Stop. When
-    the settings or the choice are only not known, no stop runs, ops is told once, and the book is kept for when they are.
+  - It is deleted when a stored settings version has no stop, when the flag no longer names the account, by the owner's `vault`,
+    by a refused strategy and by Stop.
+  - **When the settings, the flag or the choice are only not known, nobody turned it off.** (No pull was ever accepted, the
+    operator started without the settings' URL, the setting is damaged, the choice is one this code does not know.) The last
+    rule is kept with the book. Under it the account is not read (`RISK_STOP_UNREAD`): it neither buys back nor sells, and ops
+    is told. When they are known it goes on from the same high.
 - **SP-07** A read is believed when it adds up: the last read, plus what is known to have moved, plus or minus what the prices
   can have done to what each pool held, plus or minus 1 % of the account and the smallest entry. One that does not add up is
-  not a price. Neither is one with a part that was not read (a vault, a TWAP, the deposits up to its block), or of an older
-  block than the last.
+  not a price. Neither is one with a part that was not read (a vault, a TWAP), or of an older block than the last.
   - **Not read is one rule, in `decide`** (`RISK_STOP_UNREAD`): only the way out in a depeg, an open release and the exit of a
     chain may be proposed. No sale, no entry, no re-range, no harvest. The owner's own withdrawal and Stop do not ask it.
   - **More than is explained never keeps it from selling.** The surplus is left out: the stop measures what was there at the
@@ -103,17 +118,32 @@ It uses the sessions already signed: it only asks for less of what the policy al
   - **While it is not read and the prices fall** (the pools have lost 0.5 % of the account since the last read that added up),
     ops gets another alert, apart: "the stop is not protecting this account now", with for how long and how much. It repeats
     every 10 minutes in the first hour and every hour after it.
-  - Any other reason not to read that lasts 30 minutes is told once.
+  - **The deposits up to the block, or the nonce that says whether a withdrawal ran, not read: it may sell, buys nothing, and
+    makes no high.** Money that came in unseen only makes the account look better than it is, so a fall that shows is one. The
+    share goes down as in any read and never up. Nothing else of that read is kept, so the next whole one is measured from
+    the last whole one. A stop does not start on such a read, nor start again.
+  - **A review that ends before the stop is asked counts as not read**, and its reason is kept: the account could not be
+    read, the review failed, its sessions could not be checked, a transaction prepared for its owner holds it. A review put off
+    by the RPC budget and a quiet period of the gate do not: `readAt` (SP-09) says how old the last read is.
+  - While it sells, is not read or does not add up, no quiet period of the gate stands in for a review.
+  - Any other reason not to read that lasts 30 minutes is told once: that the stop is not protecting the account, or that it
+    still sells and buys nothing.
 - **SP-08** The way back in is one parameter, `reentry`: `hand` (the high stays until `rearmAt` makes it again), `ema` (it is
   made again when every pool the stop cuts is back over its 7-day average, after one was under it), or `{ decayDays: N }` (it
   comes down to the current value over N days, and the floor with it: a fall that lasts can take more than the floor says from
   where the account was). `rearmAt` works with the three, once.
-  - With the three, a share over 0 goes up and down with the value, by itself. Under `hand` a share of 0 is the end: an
-    account that went out whole does not go back in until somebody starts its high again, however much its vault earns.
+  - With the three, a share over 0 goes up and down with the value, by itself. Under `hand` **a share of 0 at two reads in a row**
+    is the end: an account that went out whole does not go back in until somebody starts its high again, however much its
+    vault earns. One read at 0 and a good one after it are not: the share comes back at the read after that.
+  - **Under `decayDays` an old high sees less of a fall.** `d` days after a high the stop counts 1 − d/N of what the
+    account is under it: with 90 days, half of a fall 45 days after the high, a ninth 80 days after it. When the N days are
+    over, the high is the value there is. The words of the setting say it.
 - **SP-09** `GET /metrics`, in the row that reports the strategy, `stop`: `{ off: <reason> }` without one (`not-set`,
-  `refused`, `vault`, `strategy-unknown`, `strategy-unlisted`, `damaged`, or `unknown` when it could not tell). With one: the
-  numbers, the high and since when, the floor, the share in force and since when, and `unread`, why it is not read and since
-  when, with `lost` when it waits for somebody and `sells` when it is a surplus: nothing is bought, and it still sells. The Worker never takes a report it cannot read for no stop.
+  `not-named`, `refused`, `vault`, `strategy-unknown`, `strategy-unlisted`, `damaged`, or `unknown` when it could not tell).
+  With one: the numbers, the high and since when, the floor, the share in force and since when, `selling` (the pools are being sold down to
+  it), `readAt` (the block time of the last read that added up: all of this is of then), and `unread`, why it is not read and
+  since when, with `lost` when it waits for somebody and `sells` when nothing is bought and it still sells: a surplus, or
+  something it could not ask. The Worker never takes a report it cannot read for no stop.
 
 ### Off
 
@@ -128,7 +158,10 @@ It uses the sessions already signed: it only asks for less of what the policy al
   Its owner chooses another strategy, or somebody starts the high again.
 - **No block hash and no Safe nonce are read.** A reorg and a transaction made outside the app show as money that does not add
   up, which SP-07 already refuses. A nonce that moves alone (a signer changed) would blind the stop for nothing.
-- **`rearmAt` reaches every account of the setting.** For one account, a canary.
+- **`rearmAt` reaches every account of the setting**, and it is the only way out of a lost book. For one account: a canary with
+  that account alone, when the stop is in the version of the environment (one canary at a time: a newer one retires the older
+  one for every account). Or the flag: taken off it and named again, which starts it from the value there is; between the two it
+  has no stop and may buy back.
 
 ## The default way back in
 
@@ -168,22 +201,31 @@ The rule is worth it in falls deeper than those (three quarters in 20 days: -12.
 
   A stranger cannot start any of them, so neither can they start it again and again.
 - **A price read too low for one read sells.** What goes down needs one read, because the stop is for falls. What protects from
-  it: the TWAP is of 30 minutes, and nothing is sold in a pool whose spot price is over 1 % away from it, so both have to be
-  wrong together. A vault rate read too low is not a price: over the slack it is a difference of SP-07. One false exit from the
-  high sells the 30 % that is in the pools: 0.5 USDC of pool fees for an account of 1,000 (0.30 % in WETH, 0.05 % in cbBTC) and
-  as much to buy back, plus gas and slippage. Under `hand` the real cost is another: a share of 0 stays until somebody
-  starts the high again.
+  it: the TWAP is of 30 minutes, and nothing is sold in a pool whose spot price is over 1 % away from it, so at that read both
+  have to be wrong together. It sells one operation, and the next read decides (SP-05). Two wrong reads in a row are a fall: a
+  false exit from the high sells the 30 % that is in the pools, 0.5 USDC of pool fees for an account of 1,000 (0.30 % in WETH,
+  0.05 % in cbBTC) and as much to buy back, plus gas and slippage, and under `hand` that share of 0 stays until somebody starts
+  the high again. A vault rate read too low is not a price: over the slack it is a difference of SP-07.
 - **A price read too high for two reads or more is a price.** It makes a high, and the way back is a fall.
-- **A provider that does not answer blinds it**, with no limit of time: without the vaults, the prices or the deposits up to
-  the block there is no read. The account neither buys nor sells, and ops is told (SP-07).
-- An operator that runs without engine settings (`MAMORU_DEPTH` alone) runs no stop, a strategy's own included.
+- **A provider that does not answer blinds it**, with no limit of time: without the vaults or the prices there is no read. The
+  account neither buys nor sells, and ops is told (SP-07). Without the deposits or the nonce it only sells.
+- **What a sale leaves under its gas can decide for a later deposit.** An owner who then takes out the rest has an account of that
+  remainder. Over 0.10 USDC it is not an emptied one: it keeps its high, and a deposit starts as far under it.
+- An operator that runs without engine settings (`MAMORU_DEPTH` alone) turns no stop on, a strategy's own included. An account
+  that had one neither buys nor sells until they are back (SP-06).
 - An account with a bucket on another chain cannot have one: the remote bucket would keep its weight under a share of 0.
 
 ## Order to turn it on, and to go back
 
+0. **The /ops console has its own copy of the settings and does not know this one yet**: it neither names a change of `stop` in
+   the confirmation nor writes the accounts of a flag, and a version made from its form would leave `stop` out, which turns it
+   off. It learns the three first. A new canary is already compared with what every account it touches runs, the ones that
+   leave the old canary included.
 1. The Worker and the operator of an environment run this code before any settings version of it has `stop`: the ones before
-   refuse the whole version, and go on with the last one they accepted.
+   refuse the whole version, and go on with the last one they accepted. Every account reports `not-named` or `not-set`.
 2. `bun run operator:replay <sha> --unit mamoru-operator --dry-run` on the live state, once the commit is on main: the
    decisions of the accounts do not change with it off.
-3. One account by a canary, with `/metrics` watched: `share`, `unread`, `highSince`.
-4. To go back to code without it: first a version without `stop`, then the code. The accounts it held in Stable buy back.
+3. One account in the flag `automatic_stop`, with `/metrics` watched: `shareBps`, `selling`, `unread`, `readAt`, `highSince`.
+4. To go back to code without it, the Worker alone included: first nobody in the flag or a version without `stop`, then the
+   code. The accounts it held in Stable buy back. A Worker from before the flag names nobody, and the operator reads that as
+   turned off.
