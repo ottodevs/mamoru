@@ -27,8 +27,8 @@ FOUNDRY_ETH_RPC_URL=$MONAD_FORK_RPC_URL forge test --match-path test/DeployV5.t.
 
 | Chain | Init code hash | Address |
 |---|---|---|
-| Base (8453) | `0xa7def79b92a1e1989a86884b019317306e66a6eaf1810c9ae2b6830bfd54c98e` | `0x83788283ab34fE4aD4a7dF782Db98fdd42a9249c` |
-| Monad (143) | `0xa9b789fad3e26ed491e6a519c12d4a5d945b3caf99b8c0f4746ef95a708985f9` | `0x7441C1362f562F9BEB6829739661FD2601e777bD` |
+| Base (8453) | `0x0d8b09be91728e3117a6d7e2279297c8e89b58f327033e7cc98d17d0f977ea05` | `0x2B34c4A22BD193703CF81A5563bB5f8Adf6D197a` |
+| Monad (143) | `0xdea1270ff1eec17066f72c1605f9136684001dc5879328998b620e6b02713229` | `0xd5AC3a115b1b609346BC9f84B64F578E9C81F21b` |
 
 - The address has no code yet, on each chain: `cast code <address> --rpc-url <chain>` prints `0x`.
 - The relayer has the gas. The deployment took 7.0 million gas on a Base fork (the script's own checks included). Monad

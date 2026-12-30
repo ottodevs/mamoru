@@ -46,9 +46,10 @@ contract DeployMamoruActionPolicyV5 is Script {
     /// The longest TWAP window any Mamoru strategy signs (packages/policy): what `check` holds the pools to.
     uint16 public constant LONG_WINDOW = 1_800;
 
-    /// V3's deployer and guardian (DeployV3.s.sol). Salt nonces 1 to 5 are V1, MamoruGasPolicy, V2, V3 (and
-    /// the pause gate bound to V2) and the pause gate bound to V3; 5 and 6 were V4's second round, 7 and 8 are MamoruGasPolicyV2
-    /// and V4 (DeployV4.s.sol). A nonce used by another init code would not collide; a new one keeps the list readable.
+    /// V3's deployer and guardian (DeployV3.s.sol). The salt nonces the scripts name before this one: 1 V1; 2 MamoruGasPolicy;
+    /// 3 V2; 4 V3 and the pause gate bound to V2; 5 the pause gate bound to V3 and, in V4's second round, one of its two
+    /// contracts; 6 the other; 7 MamoruGasPolicyV2; 8 V4. Two init codes under one nonce do not collide (the address is made
+    /// of both); 9 is new so that the list stays readable.
     address public constant PINNED_DEPLOYER = 0x8F7D5E4F206a91c58132b8f88c629b45d8dcb5A0;
     address public constant PINNED_GUARDIAN = 0xA8E6EF87e612fA5c54668Cc1fF0aC809e1321FdD;
     uint96 public constant PINNED_NONCE = 9;
@@ -58,15 +59,15 @@ contract DeployMamoruActionPolicyV5 is Script {
     function expected(uint256 chainId) public pure returns (bytes32 initCodeHash, address policy, bytes32 around) {
         if (chainId == 8453) {
             return (
-                0xa7def79b92a1e1989a86884b019317306e66a6eaf1810c9ae2b6830bfd54c98e,
-                0x83788283ab34fE4aD4a7dF782Db98fdd42a9249c,
+                0x0d8b09be91728e3117a6d7e2279297c8e89b58f327033e7cc98d17d0f977ea05,
+                0x2B34c4A22BD193703CF81A5563bB5f8Adf6D197a,
                 0xed8c4be0fce000041621140d7183341a4a938dead607cdd00d4cfb7a38abdb21
             );
         }
         if (chainId == 143) {
             return (
-                0xa9b789fad3e26ed491e6a519c12d4a5d945b3caf99b8c0f4746ef95a708985f9,
-                0x7441C1362f562F9BEB6829739661FD2601e777bD,
+                0xdea1270ff1eec17066f72c1605f9136684001dc5879328998b620e6b02713229,
+                0xd5AC3a115b1b609346BC9f84B64F578E9C81F21b,
                 0xbbffa32b346aa9b425b993e90fe17c27d3e04d245270708eb6c04f53ec8e3d31
             );
         }

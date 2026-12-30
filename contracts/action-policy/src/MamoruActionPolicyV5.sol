@@ -198,8 +198,12 @@ contract MamoruV5Depth {
  *  - the operation: each swap, mint and increase is worth at most what moves the pool's live price N ticks, summed over
  *    every priced call of the account in the pool at the same block timestamp, so neither a batch nor a block can hold
  *    several of them side by side;
- *  - the flow: what those calls add up to over the last long TWAP window is at most what moves the price a whole band. So
- *    a session cannot walk a pool, and the averages the price range is made of, with its own trades faster than that;
+ *  - the flow: what those calls add up to over the last long TWAP window is at most what moves the price a whole band, so
+ *    that a session's own trades do not walk a pool, and the averages the price range is made of, faster than that;
+ *  - both are measured at validation. Liquidity that was in the pool then and is gone when the call runs (the account's own
+ *    decrease, or somebody else's operation before it in the bundle) was counted all the same: such a call can go to the
+ *    edge of the price range, and a session that repeats it walks the pool at the pace of the averages. At execution only
+ *    the swap's own limit and minimum hold;
  *  - the 24 h budget and the approval's total keep their own accounting and are never compared with the depth, so
  *    enabling does not depend on how much the pool holds at that moment;
  *  - an exit (a swap into the budget token) reads the live liquidity without the average, waits for no flow and no ring:
@@ -669,7 +673,7 @@ contract MamoruActionPolicyV5 is IActionPolicy {
     ///  - the operation: the value of this call plus that of every other priced call of the account in this pool at this
     ///    block timestamp is at most what moves the pool's live price DEPTH.impactTicks(bandTicks) ticks.
     ///  - the flow: the same over the last long TWAP window (`_moved`), against what moves it `bandTicks` ticks. An exit
-    ///    is counted, never refused by it.
+    ///    is counted, never refused by it. Like the operation's, on the liquidity there is at validation.
     ///  - the budget: the 24 h bucket and the approval's total (`_charge`), as V3. Neither is compared with the depth.
     /// @param down, up: the direction(s) whose depth counts: token0 sold, token1 sold. Mint and increase take both.
     /// @param exit: a swap into the budget token.
