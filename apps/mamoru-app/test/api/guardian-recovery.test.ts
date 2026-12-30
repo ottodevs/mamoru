@@ -46,7 +46,8 @@ async function world(opts: { flag?: 'scoped' | 'everyone' | 'off'; guardian?: Ad
     seen.push({ path, body })
     const ctx = JSON.parse(Buffer.from(String((init?.headers as Record<string, string>)['x-mamoru-account']), 'base64url').toString()) as { address: Address }
     const a = (path.endsWith('/guardian-recovery/prepare') ? answers.prepare : path.endsWith('/guardian-recovery/progress') ? answers.progress : answers.request)(ctx.address, body)
-    return Response.json(a.body, { status: a.status })
+    // A page of something in between is not JSON.
+    return typeof a.body === 'string' && a.body.startsWith('<') ? new Response(a.body, { status: a.status }) : Response.json(a.body, { status: a.status })
   }
   const at = { t: Date.parse('2026-12-04T10:00:00Z') }
   // The home Safe's owners as the Worker's own RPC read answers them (sign-in after a recovery reads them).
@@ -241,6 +242,16 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
       expect([over, r.status, ((await r.json()) as { code: string }).code]).toEqual([over, 504, 'RECOVERY_UNKNOWN'])
     }
     expect(w.h.db.raw.query('SELECT COUNT(*) AS n FROM guardian_recoveries').get()).toEqual({ n: 0 })
+    // Only our own refusals say that nothing was sent; a 4xx of whatever is in between, or without a code, does not.
+    const request = async (status: number, body: unknown) => {
+      w.answers.request = () => ({ status, body })
+      const r = await w.post('/request', { account: c.account, nonce: c.nonce, prepareId: 'ab'.repeat(16), signature: '0x00' }, '198.51.100.77')
+      return [r.status, ((await r.json()) as { code: string }).code]
+    }
+    for (const code of ['RECOVERY_PENDING', 'RECOVERY_BUSY', 'PREPARE_NOT_FOUND', 'BAD_SIGNATURE']) expect(await request(409, { error: 'no', code })).toEqual([409, code])
+    for (const [status, body] of [[408, '<html>'], [429, '<html>'], [404, { error: 'not found' }], [409, { error: 'no', code: 'SOMETHING_ELSE' }], [400, null], [503, { error: 'no', code: 'RECOVERY_UNSETTLED' }], [503, { error: 'no', code: 'RECOVERY_BUSY' }], [302, { code: 'RECOVERY_BUSY' }]] as const) {
+      expect([status, body, await request(status, body)]).toEqual([status, body, [504, 'RECOVERY_UNKNOWN']])
+    }
     // A request with a nonce no prepare spent is refused before the operator.
     const fresh = await challenge(w)
     expect((await w.post('/request', { account: fresh.account, nonce: fresh.nonce, prepareId: 'ab'.repeat(16), signature: '0x00' })).status).toBe(404)
@@ -507,6 +518,30 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
       // Its request's answer never came, so nothing else is known of it.
       w.h.db.raw.query('DELETE FROM guardian_recoveries').run()
       expect(await ask()).toEqual([200, over('2026-12-04T10:00:00.000Z', null)])
+    })
+
+    test('a later recovery opened the account: the one before does not any more, bound or not, and nothing is told of the later one', async () => {
+      const { w, c, say, ask } = await started()
+      const later = 'k'.repeat(43)
+      const bind = (nonce: string, at: string | null) => w.h.db.raw.query('UPDATE guardian_recovery_challenges SET bound_at = ? WHERE nonce = ?').run(at, nonce)
+      w.h.db.raw.query(`INSERT INTO guardian_recovery_challenges (nonce, account_key, issued_at, expires_at, used_at, new_owner, credential_id, passkey_x, passkey_y) VALUES (?, ?, 'x', 0, ?, ?, 'YW5vdGhlci1wYXNza2V5LWFsdG9nZXRoZXI', ?, ?)`).run(later, w.acc.accountKey, w.at.t + 86_400_000, stranger.address, PASSKEY_A.x, PASSKEY_A.y)
+      // The later one waits: this one is still the account's.
+      bind(c.nonce, '2026-12-11T10:30:00.000Z')
+      say(stands({ state: 'bound' }, { state: 'done' }))
+      expect((await ask())[1]).toMatchObject({ state: 'bound' })
+      bind(later, '2026-12-19T10:30:00.000Z')
+      w.seen.length = 0
+      const taken = { state: 'taken', startedAt: '2026-12-04T10:00:00.000Z', readyAt: '1796983200', targets: [{ chainId: 8453, network: 'Base', safe: getAddress(c.account), state: 'taken', executeAfter: '1796983200', waitSeconds: 604800 }], leftOut: [] }
+      for (const was of ['2026-12-11T10:30:00.000Z', null]) {
+        bind(c.nonce, was)
+        for (const body of [null, stands({ state: 'bound' }, { state: 'done' }), stands()]) {
+          say(body)
+          expect([was, body, await ask()]).toEqual([was, body, [200, taken]])
+        }
+      }
+      expect(w.seen).toEqual([])
+      say(stands({ state: 'bound' }, { state: 'done' }))
+      expect((await ask({ attempt: later }))[1]).toMatchObject({ state: 'bound' })
     })
 
     test('the operator has none: not found. It does not answer, or not in that shape: read again later', async () => {

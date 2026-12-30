@@ -14,7 +14,8 @@ import { createRecoveryFile } from '../../src/web/lib/recovery-file.ts'
 import { harness, PASSKEY_A, PASSKEY_B, register } from '../api/helpers.ts'
 import { modulesAnswer } from '../api/recovery-modules.ts'
 
-const HOST = 'beta.mamoru.lol'
+/** The site a request was for, as the spec says: beta, or app. */
+const HOST = 'x-test-host'
 const DIST = join(import.meta.dir, '../../dist')
 const WAIT = 7 * 86_400
 const PASSWORD = 'a long password for the file'
@@ -102,7 +103,7 @@ const server = Bun.serve({
     if (url.pathname.startsWith('/api/')) {
       const body = req.method === 'GET' ? undefined : await req.text()
       if (body) bodies.push(body)
-      return h.app.request(`https://${HOST}${url.pathname}${url.search}`, { method: req.method, headers: req.headers, ...(body === undefined ? {} : { body }) }, h.env)
+      return h.app.request(`https://${req.headers.get(HOST) ?? 'beta.mamoru.lol'}${url.pathname}${url.search}`, { method: req.method, headers: req.headers, ...(body === undefined ? {} : { body }) }, h.env)
     }
     const asset = Bun.file(join(DIST, url.pathname === '/' ? 'index.html' : url.pathname))
     return new Response((await asset.exists()) ? asset : Bun.file(join(DIST, 'index.html')))

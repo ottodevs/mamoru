@@ -5,7 +5,7 @@ import { askChallenge, post, RecoveryRequestError, startRecoveryWithFile, type N
 import { base64url, createOwnerPasskey, labelPasskey, PasskeyError } from './passkey.ts'
 import { isPasskeyCancel } from './passkey-sign.ts'
 import { withDecryptedKey } from './recovery-file.ts'
-import { forgetAttempt, saveAttempt, savedAttempt, type RecoveryClient, type RecoveryProgress, type RecoveryStart } from './recovery-flow.ts'
+import { forgetAttempt, saveAttempt, savedAttempt, stillOut, type RecoveryClient, type RecoveryProgress, type RecoveryStart, type SavedAttempt } from './recovery-flow.ts'
 
 const chainName = (chainId: number) => SUPPORTED_CHAINS.find((c) => c.chainId === chainId)?.name ?? `chain ${chainId}`
 
@@ -62,8 +62,8 @@ function sentWith(account: Address, p: NewPasskey): string | null {
 }
 /** Over, or never on chain as far as Mamoru knows: the same passkey may ask again. */
 const AGAIN: readonly RecoveryProgress['state'][] = ['ended', 'dropped', 'unsettled']
-/** That attempt let another request be made: the next tap does not ask it first. */
-let cleared: { attempt: string; at: number } | null = null
+/** That attempt let another request be made: the next tap does not ask it first. `out`: its request can still arrive. */
+let cleared: { attempt: string; at: number; out: boolean } | null = null
 
 async function progress(account: Address, attempt: string): Promise<RecoveryProgress | null> {
   try {
@@ -85,9 +85,10 @@ async function start({ account, file, password, newPasskey }: Parameters<Recover
       throw new RecoveryRequestError('RECOVERY_UNKNOWN', 'The recovery may have started.')
     })
     if (p && !AGAIN.includes(p.state)) return { attempt: before, progress: p }
-    cleared = { attempt: before, at: Date.now() }
+    cleared = { attempt: before, at: Date.now(), out: !p || p.state === 'unsettled' }
   }
-  let sent: string | null = null
+  const out = !!before && cleared!.out
+  const left: { now?: SavedAttempt; was?: SavedAttempt | null } = {}
   try {
     const challenge = await challengeOf(account)
     const s = await startRecoveryWithFile({
@@ -99,8 +100,9 @@ async function start({ account, file, password, newPasskey }: Parameters<Recover
       preparing: () => void early.delete(account),
       // Before it leaves, in what outlives this tab: whatever becomes of the answer, the page finds it, and its passkey.
       sending: (attempt) => {
-        sent = attempt
-        saveAttempt({ account, attempt, passkey: newPasskey })
+        left.was = savedAttempt()
+        left.now = { account, attempt, passkey: newPasskey }
+        saveAttempt(left.now)
       },
     })
     return {
@@ -116,16 +118,15 @@ async function start({ account, file, password, newPasskey }: Parameters<Recover
   } catch (e) {
     const code = (e as { code?: unknown } | null)?.code
     if (code === 'RECOVERY_UNKNOWN') throw e
-    // Refused: it never happens. The one before it still can.
-    if (before) saveAttempt({ account, attempt: before, passkey: newPasskey })
-    else if (sent) forgetAttempt({ account, attempt: sent })
+    // Refused: it never happens. What was saved before it left still can, of another account too; what was saved since stays.
+    if (left.now) forgetAttempt(left.now, left.was)
     if (before && (code === 'RECOVERY_PENDING' || code === 'RECOVERY_BUSY')) {
       // It may have arrived meanwhile: it is this same recovery.
       const p = await progress(account, before).catch(() => null)
       if (p && !AGAIN.includes(p.state)) return { attempt: before, progress: p }
     }
     if (code !== 'RECOVERY_RATE_LIMITED') ahead(account).catch(() => undefined)
-    throw e
+    throw out ? stillOut(e) : e
   }
 }
 

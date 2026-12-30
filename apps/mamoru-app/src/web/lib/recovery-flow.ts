@@ -95,6 +95,7 @@ export const recoveryCopy = {
   start: 'Start the recovery',
   starting: 'Starting the recovery',
   kept: 'Your new passkey is kept.',
+  stillOut: 'Your first request can still arrive, so keep your new passkey.',
 
   leaveTitle: (names: readonly string[]) => `${listOf(names)} ${names.length > 1 ? 'stay' : 'stays'} behind`,
   leaveWhy: { 'no-file': 'Your recovery file was not added there.', 'no-passkey-signer': 'A new passkey cannot sign there yet.', 'not-deployed': 'Your account is not set up there yet.' },
@@ -134,10 +135,11 @@ export const recoveryCopy = {
   droppedWhy: 'One network could not take the request, so nothing was sent anywhere.',
   again: 'Start again',
   forget: 'Forget it on this device',
+  forgetWhy: 'Forgetting it does not stop it. If it arrives later, only that passkey opens your account.',
   noAnswer: 'No answer',
   unread: 'Mamoru did not answer. This page asks again in a minute.',
   notFound: 'Not found',
-  gone: 'Mamoru has no record of the recovery this device started.',
+  gone: 'Mamoru has no record of the recovery this device started. It may still arrive, so keep your new passkey.',
 }
 
 /** What went wrong, and which screen can fix it. */
@@ -145,31 +147,45 @@ export type RecoveryProblem = { at: 'account' | 'file' | 'password' | 'passkey';
 
 const codeOf = (e: unknown): string => (typeof e === 'object' && e !== null && 'code' in e && typeof e.code === 'string' ? e.code : '')
 
-/** `made`: a new passkey is on this device already, so the text says it is kept. */
-export function recoveryProblem(e: unknown, made: boolean): RecoveryProblem {
+/** This try failed, and a request from before with the same passkey can still arrive. */
+export const stillOut = (e: unknown): Error => Object.assign(e instanceof Error ? e : new Error('unknown'), { out: true })
+export const mayArrive = (e: unknown): boolean => codeOf(e) === 'RECOVERY_UNKNOWN' || (e as { out?: unknown } | null)?.out === true
+
+/**
+ * `made`: a new passkey is on this device already, so the text says it is kept. `out`: an earlier request can still arrive, so the
+ * text says why this try failed, and never that nothing was sent.
+ */
+export function recoveryProblem(e: unknown, made: boolean, out = mayArrive(e)): RecoveryProblem {
   const code = codeOf(e)
-  const kept = made ? ` ${recoveryCopy.kept}` : ''
-  if (code === 'wrong-password') return { at: 'password', text: `The password does not open this file, or the file was changed.${kept}` }
-  if (['not-a-keystore', 'unsupported', 'too-costly', 'address-mismatch'].includes(code)) return { at: 'file', text: `${recoveryCopy.notAFile}${kept}` }
-  if (code === 'RECOVERY_NOT_OFFERED' || code === 'RECOVERY_NOT_GUARDIAN') return { at: 'file', text: `Mamoru cannot recover this account with a file now. Nothing was sent.${kept}` }
-  if (code === 'RECOVERY_LEFT_OUT') return { at: 'passkey', text: 'Nothing was sent.' }
-  if (code === 'PASSKEY_CANCELLED') return { at: 'passkey', text: made ? 'The passkey was not used, so nothing was started. Try again.' : 'No passkey was made and nothing was started. Try again.' }
-  if (code === 'RECOVERY_RATE_LIMITED') return { at: 'passkey', text: 'Too many attempts from this network. Wait a few minutes and try again. Nothing was sent.' }
-  if (code === 'RECOVERY_UNAVAILABLE' || code === 'OPERATOR_UNAVAILABLE') return { at: 'passkey', text: 'Mamoru did not answer, so nothing was sent. Try again.' }
-  if (code === 'RECOVERY_EXPIRED' || code === 'RECOVERY_CHALLENGE_EXPIRED') return { at: 'passkey', text: 'The request took too long, so nothing was sent. Try again.' }
+  // The lost answer says all of it already.
   if (code === 'RECOVERY_UNKNOWN') return { at: 'passkey', text: 'The answer was lost, so the request may have arrived. Try again with the same passkey: only one can start.' }
-  if (code === 'PASSKEY_UNSUPPORTED') return { at: 'passkey', text: 'No passkey Mamoru can use was made. Try another browser or another passkey manager.' }
-  if (code === 'PASSKEY_FAILED') return { at: 'passkey', text: made ? 'The new passkey could not sign, so nothing was started. Try again.' : 'The new passkey could not be made. Try again.' }
-  if (code === 'BUILD_MISMATCH') return { at: 'passkey', text: 'Mamoru prepared something other than this recovery, so the request was not signed. Reload the page and try again.' }
-  if (code === 'RECOVERY_TARGET_REFUSED') return { at: 'passkey', text: 'One network could not take the request, so nothing was sent. Try again later.' }
-  if (code === 'RECOVERY_STALE') return { at: 'passkey', text: 'The account changed meanwhile, so nothing was sent. Try again.' }
+  const p = problemOf(code, made, (nothing, why) => (out ? why : nothing))
+  const kept = made && ['file', 'password'].includes(p.at)
+  return { at: p.at, text: out ? `${p.text} ${recoveryCopy.stillOut}` : `${p.text}${kept ? ` ${recoveryCopy.kept}` : ''}` }
+}
+
+/** `say`: the text when nothing was sent, and the one when an earlier request can still arrive. */
+function problemOf(code: string, made: boolean, say: (nothing: string, why: string) => string): RecoveryProblem {
+  if (code === 'wrong-password') return { at: 'password', text: 'The password does not open this file, or the file was changed.' }
+  if (['not-a-keystore', 'unsupported', 'too-costly', 'address-mismatch'].includes(code)) return { at: 'file', text: recoveryCopy.notAFile }
+  if (code === 'RECOVERY_NOT_OFFERED' || code === 'RECOVERY_NOT_GUARDIAN') return { at: 'file', text: say('Mamoru cannot recover this account with a file now. Nothing was sent.', 'Mamoru cannot recover this account with a file now.') }
+  if (code === 'RECOVERY_LEFT_OUT') return { at: 'passkey', text: say('Nothing was sent.', 'You stopped here.') }
+  if (code === 'PASSKEY_CANCELLED') return { at: 'passkey', text: made ? say('The passkey was not used, so nothing was started. Try again.', 'The passkey was not used. Try again.') : 'No passkey was made and nothing was started. Try again.' }
+  if (code === 'RECOVERY_RATE_LIMITED') return { at: 'passkey', text: say('Too many attempts from this network. Wait a few minutes and try again. Nothing was sent.', 'Too many attempts from this network. Wait a few minutes and try again.') }
+  if (code === 'RECOVERY_UNAVAILABLE' || code === 'OPERATOR_UNAVAILABLE') return { at: 'passkey', text: say('Mamoru did not answer, so nothing was sent. Try again.', 'Mamoru did not answer. Try again.') }
+  if (code === 'RECOVERY_EXPIRED' || code === 'RECOVERY_CHALLENGE_EXPIRED') return { at: 'passkey', text: say('The request took too long, so nothing was sent. Try again.', 'This try took too long. Try again.') }
+  if (code === 'PASSKEY_UNSUPPORTED') return { at: 'passkey', text: made ? 'This browser cannot use your new passkey. Try another browser or another passkey manager.' : 'No passkey Mamoru can use was made. Try another browser or another passkey manager.' }
+  if (code === 'PASSKEY_FAILED') return { at: 'passkey', text: made ? say('The new passkey could not sign, so nothing was started. Try again.', 'The new passkey could not sign. Try again.') : 'The new passkey could not be made. Try again.' }
+  if (code === 'BUILD_MISMATCH') return { at: 'passkey', text: say('Mamoru prepared something other than this recovery, so the request was not signed. Reload the page and try again.', 'Mamoru prepared something other than this recovery, so this try was not signed. Reload the page and try again.') }
+  if (code === 'RECOVERY_TARGET_REFUSED') return { at: 'passkey', text: say('One network could not take the request, so nothing was sent. Try again later.', 'One network could not take the request. Try again later.') }
+  if (code === 'RECOVERY_STALE') return { at: 'passkey', text: say('The account changed meanwhile, so nothing was sent. Try again.', 'The account changed meanwhile. Try again.') }
   if (code === 'RECOVERY_PENDING') return { at: 'passkey', text: 'A recovery of this account already waits, with another passkey.' }
-  if (code === 'RECOVERY_NOT_OFFERED_MULTICHAIN') return { at: 'passkey', text: 'This account is on another network too, and Mamoru cannot recover all of it yet. Nothing was sent.' }
+  if (code === 'RECOVERY_NOT_OFFERED_MULTICHAIN') return { at: 'passkey', text: say('This account is on another network too, and Mamoru cannot recover all of it yet. Nothing was sent.', 'This account is on another network too, and Mamoru cannot recover all of it yet.') }
   if (code === 'RECOVERY_UNBOUND') return { at: 'passkey', text: 'This account was just recovered with a new passkey. Sign in with that one in a few minutes.' }
-  if (code === 'RECOVERY_BUSY') return { at: 'passkey', text: 'The account is being updated, so nothing was sent. Try again in a few minutes.' }
-  if (code === 'CHAIN_UNREADABLE' || code === 'RECOVERY_READ_UNAVAILABLE') return { at: 'passkey', text: 'The account could not be read, so nothing was sent. Try again in a minute.' }
+  if (code === 'RECOVERY_BUSY') return { at: 'passkey', text: say('The account is being updated, so nothing was sent. Try again in a few minutes.', 'The account is being updated. Try again in a few minutes.') }
+  if (code === 'CHAIN_UNREADABLE' || code === 'RECOVERY_READ_UNAVAILABLE') return { at: 'passkey', text: say('The account could not be read, so nothing was sent. Try again in a minute.', 'The account could not be read. Try again in a minute.') }
   // Never the message of an error: it may carry what it was given, the password included.
-  return { at: 'passkey', text: 'The recovery could not be started. Try again.' }
+  return { at: 'passkey', text: say('The recovery could not be started. Try again.', 'This try failed. Try again.') }
 }
 
 /** An account address as typed; null when it is not a full one. A checksum that does not match is a typing error. */
@@ -236,10 +252,10 @@ export function savedAttempt(): SavedAttempt | null {
     return unkept
   }
 }
-/** Forgets this one, and not another that a second tab started since. */
-export function forgetAttempt(a: SavedAttempt): void {
+/** Forgets this one, and not another that a second tab started since. `back`: what was saved before it, put back. */
+export function forgetAttempt(a: SavedAttempt, back: SavedAttempt | null = null): void {
   const now = savedAttempt()
-  if (now && now.attempt === a.attempt && now.account === a.account) saveAttempt(null)
+  if (now && now.attempt === a.attempt && now.account === a.account) saveAttempt(back)
 }
 export function saveAttempt(a: SavedAttempt | null): void {
   unkept = null

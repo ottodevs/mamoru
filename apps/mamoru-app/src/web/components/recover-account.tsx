@@ -8,7 +8,7 @@ import type { Address } from '@mamoru/domain'
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { shortAddress } from '../lib/passkey.ts'
 import type { NewPasskey } from '../lib/guardian-recovery.ts'
-import { accountOf, accountOfKit, dayOf, forgetAttempt, isRecoveryFile, keepPasskey, keptPasskey, type LeftOutSafe, listOf, type RecoveryClient, recoveryCopy as copy, type RecoveryProblem, recoveryProblem, type RecoveryProgress, type RecoveryTarget, saveAttempt, savedAttempt, strokeOf } from '../lib/recovery-flow.ts'
+import { accountOf, accountOfKit, dayOf, forgetAttempt, isRecoveryFile, keepPasskey, keptPasskey, type LeftOutSafe, listOf, mayArrive, type RecoveryClient, recoveryCopy as copy, type RecoveryProblem, recoveryProblem, type RecoveryProgress, type RecoveryTarget, saveAttempt, savedAttempt, strokeOf } from '../lib/recovery-flow.ts'
 import { InkHead, type InkStep } from './ink-sheet.tsx'
 import { Modal } from './ui.tsx'
 import '../recover.css'
@@ -87,6 +87,8 @@ export function RecoverAccount({ client, offered, onClose, onSignIn, onSaved }: 
   const [attempt, setAttempt] = useState<string | null>(saved?.attempt ?? null)
   const [progress, setProgress] = useState<RecoveryProgress | null>(null)
   const [unread, setUnread] = useState<'unread' | 'gone' | null>(saved || offered ? null : 'gone')
+  /** A request with the passkey in hand left, and it can still arrive: this one is a retry of it, not another recovery. */
+  const [out, setOut] = useState(false)
   /** One Safe left behind, recovered alone: the file again, no passkey. */
   const [one, setOne] = useState<RecoveryTarget | null>(null)
   const [now, setNow] = useState(() => Date.now())
@@ -181,7 +183,8 @@ export function RecoverAccount({ client, offered, onClose, onSignIn, onSaved }: 
     if (!a) return setProblem({ at: 'account', text: copy.addressWrong })
     // Another account: its own passkey, and nothing of the file given for the first one.
     if (a !== account) {
-      setMade(keptPasskey(a))
+      setMade(keptOf(a))
+      setOut(false)
       dropFile()
     }
     picks.current++
@@ -215,10 +218,12 @@ export function RecoverAccount({ client, offered, onClose, onSignIn, onSaved }: 
     // Done with: the file and its password do not stay in the page.
     dropFile()
     setOne(null)
+    setOut(false)
     go('wait')
   }
   const fail = (e: unknown, has: boolean) => {
     if (!live.current) return
+    setOut(mayArrive(e))
     const p = recoveryProblem(e, has)
     if (p.at === 'file' || p.at === 'password') go('file', p)
     else setProblem(p)
@@ -237,7 +242,7 @@ export function RecoverAccount({ client, offered, onClose, onSignIn, onSaved }: 
       await client.check({ file: file.json, password })
       if (live.current && n === fileReads.current) go('passkey')
     } catch (e) {
-      if (live.current) setProblem(recoveryProblem(e, !!made))
+      if (live.current) setProblem(recoveryProblem(e, !!made, out))
     } finally {
       if (live.current) setBusy(null)
     }
@@ -313,15 +318,18 @@ export function RecoverAccount({ client, offered, onClose, onSignIn, onSaved }: 
     setMade(null)
     setAccount(null)
     setOne(null)
+    setOut(false)
     go('account')
   }
-  /** What may still arrive is asked for as it was: the same account and the same passkey, and it stays kept until then. */
   const mine = savedAttempt()
-  const kept = account ? ((mine?.account === account ? mine.passkey : null) ?? keptPasskey(account)) : null
+  const keptOf = (a: Address) => (mine?.account === a ? mine.passkey : null) ?? keptPasskey(a)
+  const kept = account ? keptOf(account) : null
+  /** What may still arrive is asked for as it was: the same account and the same passkey, and it stays kept until then. */
   const askAgain = () => {
     setMade(kept)
     dropFile()
     setOne(null)
+    setOut(true)
     go('file')
   }
   const forget = () => {
@@ -333,6 +341,14 @@ export function RecoverAccount({ client, offered, onClose, onSignIn, onSaved }: 
     // The file and its password stay on their own step only.
     dropFile()
     setOne(null)
+    // A retry goes back to what it is a retry of, read again.
+    const sent = out ? savedAttempt() : null
+    if (sent && sent.account === account) {
+      setAttempt(sent.attempt)
+      setProgress(null)
+      setUnread(null)
+      return go('wait')
+    }
     go(one ? 'wait' : 'account')
   }
   // Closed in the middle of the question: the answer is no, and nothing is sent.
@@ -391,14 +407,27 @@ export function RecoverAccount({ client, offered, onClose, onSignIn, onSaved }: 
       </button>
     </div>
   )
-  // Not known to Mamoru, and it may still arrive: the same passkey asks again, or it is forgotten here. No new one is offered.
-  const asksAgain = !progress && offered && !!kept
+  // Not on chain or not known to Mamoru, and it may still arrive: the same passkey asks again. No new one is offered.
+  const asksAgain = offered && !!kept
   const endButton = (
     <div className="ink-acts">
-      <button type="button" className="ink-alt" onClick={restarts && !asksAgain ? again : forget} data-testid={restarts && !asksAgain ? 'recover-again' : 'recover-forget'}>
-        {restarts && !asksAgain ? copy.again : copy.forget}
+      <button type="button" className="ink-alt" onClick={restarts ? again : forget} data-testid={restarts ? 'recover-again' : 'recover-forget'}>
+        {restarts ? copy.again : copy.forget}
       </button>
     </div>
+  )
+  // It can still arrive: leaving it is always possible here, and said for what it is.
+  const letGo = (
+    <>
+      <p className="ink-note" data-testid="recover-forget-why">
+        {copy.forgetWhy}
+      </p>
+      <div className="ink-acts">
+        <button type="button" className="ink-alt" onClick={forget} data-testid="recover-forget">
+          {copy.forget}
+        </button>
+      </div>
+    </>
   )
 
   const screen =
@@ -540,13 +569,18 @@ export function RecoverAccount({ client, offered, onClose, onSignIn, onSaved }: 
             </a>
           </div>
         ) : null}
-        {progress.state === 'unsettled' && offered && kept ? <div className="ink-flow">{againButton}</div> : null}
+        {progress.state === 'unsettled' ? (
+          <div className="ink-flow">
+            {asksAgain ? againButton : null}
+            {letGo}
+          </div>
+        ) : null}
         {['dropped', 'ended', 'taken'].includes(progress.state) ? <div className="ink-flow">{endButton}</div> : null}
       </>
     ) : unread === 'gone' ? (
       <>
         {asksAgain ? againButton : null}
-        {endButton}
+        {asksAgain || !restarts ? letGo : endButton}
       </>
     ) : null
 

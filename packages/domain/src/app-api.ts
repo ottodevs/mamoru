@@ -99,6 +99,31 @@ export type RecoveryProgressView = {
   leftOut: { chainId: number; network: string; safe: string }[]
 }
 
+/**
+ * otto/mamoru#613: what POST /api/recovery/request answers (4xx) when it refused and nothing was sent, the operator's codes
+ * included. Any other answer that is not the request itself is `RECOVERY_UNKNOWN`: the request may have left.
+ */
+export const RECOVERY_REQUEST_REFUSALS: readonly string[] = [
+  'BAD_REQUEST',
+  'BODY_TOO_LARGE',
+  'RECOVERY_NOT_OFFERED',
+  'RECOVERY_RATE_LIMITED',
+  'RECOVERY_CHALLENGE_NOT_FOUND',
+  'OPERATOR_AUTH',
+  'ACCOUNT_BUSY',
+  'PREPARE_NOT_FOUND',
+  'PREPARE_EXPIRED',
+  'BAD_SIGNATURE',
+  'RECOVERY_BUSY',
+  'RECOVERY_STALE',
+  'RECOVERY_PENDING',
+  'RECOVERY_NOT_GUARDIAN',
+  'RECOVERY_ALREADY_OWNER',
+  'RECOVERY_SAFE_NOT_DEPLOYED',
+  'RECOVERY_NOT_OFFERED_MULTICHAIN',
+  'RECOVERY_SIMULATION_FAILED',
+]
+
 /** otto/mamoru#489: backupEligible false = device-bound (lost with the device); true + backedUp = synced by a password manager or platform. */
 export type PasskeyFlagsView = { backupEligible: boolean; backedUp: boolean; transports: string[] }
 

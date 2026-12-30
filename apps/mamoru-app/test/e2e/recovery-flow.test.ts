@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { getAddress } from 'viem'
 import { FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
 import { progressFixture, RECOVERY_CASES } from '../../src/web/fixtures/recovery.ts'
-import { accountOf, accountOfKit, dayOf, forgetAttempt, isRecoveryFile, keepPasskey, keptPasskey, listOf, recoveryCopy, recoveryProblem, saveAttempt, savedAttempt, strokeOf } from '../../src/web/lib/recovery-flow.ts'
+import { accountOf, accountOfKit, dayOf, forgetAttempt, isRecoveryFile, keepPasskey, keptPasskey, listOf, mayArrive, recoveryCopy, recoveryProblem, saveAttempt, savedAttempt, stillOut, strokeOf } from '../../src/web/lib/recovery-flow.ts'
 
 // otto/mamoru#497: what the recovery screens decide with no key, no prompt and no request.
 
@@ -46,7 +46,21 @@ describe('what went wrong', () => {
     }
     for (const e of [new Error('bad password hunter2'), coded('EIO', 'hunter2'), coded('RECOVERY_DECRYPT_FAILED', 'hunter2'), coded('PASSKEY_ODD', 'hunter2'), 'hunter2', null]) expect(recoveryProblem(e, false).text).toBe('The recovery could not be started. Try again.')
   })
+  test('with an earlier request that can still arrive, no failure says that nothing was sent, and each says to keep the passkey', () => {
+    const codes = ['wrong-password', 'not-a-keystore', 'RECOVERY_NOT_OFFERED', 'RECOVERY_NOT_GUARDIAN', 'RECOVERY_LEFT_OUT', 'PASSKEY_CANCELLED', 'PASSKEY_UNSUPPORTED', 'PASSKEY_FAILED', 'RECOVERY_RATE_LIMITED', 'RECOVERY_UNAVAILABLE', 'OPERATOR_UNAVAILABLE', 'RECOVERY_EXPIRED', 'RECOVERY_CHALLENGE_EXPIRED', 'BUILD_MISMATCH', 'RECOVERY_TARGET_REFUSED', 'RECOVERY_STALE', 'RECOVERY_PENDING', 'RECOVERY_NOT_OFFERED_MULTICHAIN', 'RECOVERY_UNBOUND', 'RECOVERY_BUSY', 'CHAIN_UNREADABLE', 'RECOVERY_READ_UNAVAILABLE', 'ANYTHING_ELSE']
+    for (const code of codes) {
+      const [first, retry] = [recoveryProblem(coded(code), true), recoveryProblem(coded(code), true, true)]
+      expect([code, first.text.includes(recoveryCopy.stillOut), retry.at]).toEqual([code, false, first.at])
+      expect(retry.text, code).toEndWith(` ${recoveryCopy.stillOut}`)
+      expect(retry.text, code).not.toMatch(/nothing|not started|could not be started|no passkey/i)
+      // The error itself says it, when it comes from the start.
+      expect(recoveryProblem(stillOut(coded(code)), true)).toEqual(retry)
+    }
+    expect([mayArrive(coded('RECOVERY_UNKNOWN')), mayArrive(stillOut('x')), mayArrive(coded('RECOVERY_STALE')), mayArrive(null)]).toEqual([true, true, false, false])
+    expect(recoveryProblem(coded('RECOVERY_UNKNOWN'), true, true)).toEqual(recoveryProblem(coded('RECOVERY_UNKNOWN'), true))
+  })
   test('a lost answer never says that nothing was sent', () => {
+    expect(recoveryProblem(coded('RECOVERY_UNKNOWN'), true).text).toStartWith('The answer was lost, so the request may have arrived.')
     expect(recoveryProblem(coded('RECOVERY_UNKNOWN'), true).text).not.toMatch(/nothing|not sent\b(?! twice)/i)
   })
 })
@@ -82,7 +96,13 @@ describe('the attempt this device keeps', () => {
       saveAttempt({ account: SAFE, attempt: 'two' })
       forgetAttempt({ account: SAFE, attempt: 'one' })
       expect(savedAttempt()?.attempt).toBe('two')
-      forgetAttempt({ account: SAFE, attempt: 'two' })
+      // What was there before it is put back in its place, and only then.
+      const before = { account: SAFE, attempt: 'zero' } as const
+      forgetAttempt({ account: SAFE, attempt: 'one' }, before)
+      expect(savedAttempt()?.attempt).toBe('two')
+      forgetAttempt({ account: SAFE, attempt: 'two' }, before)
+      expect(savedAttempt()).toEqual(before)
+      forgetAttempt(before)
       expect(savedAttempt()).toBeNull()
     } finally {
       Object.defineProperty(globalThis, 'localStorage', { configurable: true, writable: true, value: before })

@@ -1,6 +1,6 @@
 import { Hono, type Context } from 'hono'
 import { getAddress, isAddress, isAddressEqual, toHex, type Hex } from 'viem'
-import { SUPPORTED_CHAINS, type Address, type RecoveryProgressView } from '@mamoru/domain'
+import { RECOVERY_REQUEST_REFUSALS, SUPPORTED_CHAINS, type Address, type RecoveryProgressView } from '@mamoru/domain'
 import { preparedModule, preparedWaitMismatch, recoveryHash, recoveryModules, setUpWaitSeconds } from '@mamoru/account/guardian'
 import { registryFor } from '@mamoru/registry'
 import { addressOrNull, parsePasskeyKey, RECOVERY_PROOF_MAX_AGE_MS, recoveryPasskeyOwner, recoveryRequestMessage, verifyRecoveryRequestProof } from '@mamoru/account/guardian/recovery'
@@ -106,6 +106,16 @@ export function recoveryProgressView(said: unknown, bound: boolean): RecoveryPro
   const state = p.state as RecoveryProgressView['state']
   const opens = state === 'home_ready' || state === 'bound' || state === 'split'
   return { state: opens && !bound ? 'waiting' : state, startedAt: p.startedAt, readyAt: p.readyAt, targets, leftOut: [] }
+}
+
+/** The operator refused the request, by one of the codes that mean that nothing was sent. */
+function refusedRequest(r: { status: number; text: string }): boolean {
+  if (r.status < 400 || r.status >= 500) return false
+  try {
+    return RECOVERY_REQUEST_REFUSALS.includes((JSON.parse(r.text) as { code?: string } | null)?.code ?? '')
+  } catch {
+    return false
+  }
 }
 
 export function recoveryRoutes(operatorFetch: OperatorFetch) {
@@ -274,7 +284,7 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
       const why = recoveryPreparedMismatch(row, guardian, newOwner, parsed, on.module)
       if (why) {
         console.error(`guardian-recovery prepare refused for ${row.account_key}: ${why}`)
-        return apiError(c, 502, 'Mamoru could not confirm what you are about to sign. Nothing was signed.', 'BUILD_MISMATCH')
+        return apiError(c, 502, 'Mamoru could not confirm what you are about to sign. The request was not signed.', 'BUILD_MISMATCH')
       }
       // Written only now, the operator having answered: the new passkey, and the prepare the request must name.
       const named = await nameNewPasskey(db, row.account_key, ch.nonce, { guardian, newOwner, credentialId: np.credentialId, x: xy.x, y: xy.y, prepareId: (parsed as { prepareId: string }).prepareId })
@@ -301,9 +311,9 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
     // No answer is not "nothing was sent": the operator may have sent the request after the wait gave up.
     const unknown = () => apiError(c, 504, 'No answer arrived. The recovery may have started: do not start another one, and check again in a few minutes.', 'RECOVERY_UNKNOWN')
     if (r instanceof Response) return r.status === 503 ? unknown() : r
-    // A gateway between the Worker and the operator that gave up answers 502/504/52x: the same unknown.
-    // An operator error that is not one of its coded refusals (500) may come after the send: also unknown.
-    if (r.status === 500 || r.status === 502 || r.status === 504 || (r.status >= 520 && r.status <= 527)) return unknown()
+    // Only one of our own refusals says that nothing was sent. An error of the operator without its code may come after the send,
+    // and a gateway in between that gave up (502, 504, 52x, a 408) knows nothing: unknown.
+    if (r.status !== 200 && !refusedRequest(r)) return unknown()
     if (r.status === 200) {
       let done: { state?: unknown; chainId?: unknown; safe?: unknown; newOwner?: unknown; executeAfter?: unknown; txHash?: unknown } | null
       try {
@@ -355,6 +365,15 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
       if (await allow(db, await ipKey(c.var.settings.sessionSecret, ip, 'rcn'), RECOVERY_UNFOUND_PER_IP, c.var.now())) return gone()
       return apiError(c, 429, 'Too many recovery requests from this network. Wait a few minutes.', 'RECOVERY_RATE_LIMITED')
     }
+    // Told from what this Worker keeps: the operator keeps the last recovery of an account, and this Worker was told how it ended.
+    const known = async (state: 'bound' | 'taken') => {
+      const asked = await db.prepare('SELECT requested_at, execute_after FROM guardian_recoveries WHERE account_key = ? AND lower(new_owner) = ? ORDER BY requested_at DESC LIMIT 1').bind(row.account_key, at.new_owner.toLowerCase()).first<{ requested_at: string; execute_after: number }>()
+      const executeAfter = asked ? String(asked.execute_after) : null
+      const target = { chainId: row.chain_id, safe: row.address, state: state === 'bound' ? 'done' : 'taken', executeAfter, waitSeconds: setUpWaitSeconds(registryFor(row.chain_id)) }
+      return c.json(recoveryProgressView({ state, startedAt: asked?.requested_at ?? new Date(at.used_at).toISOString(), readyAt: executeAfter, targets: [target] }, true), 200, { 'cache-control': 'no-store' })
+    }
+    // A later recovery opened the account: this passkey does not any more, and nothing is told of that one.
+    if (at.overtaken) return known('taken')
     const r = await operatorPost(c, row, 'guardian-recovery/progress', JSON.stringify({ newOwner: at.new_owner }))
     if (r instanceof Response) return r
     let said: unknown
@@ -363,13 +382,7 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
     } catch {
       said = undefined
     }
-    if (said === null) {
-      if (!at.bound_at) return gone()
-      // The operator keeps the last recovery of an account; this Worker was told how this one ended.
-      const asked = await db.prepare('SELECT requested_at, execute_after FROM guardian_recoveries WHERE account_key = ? AND lower(new_owner) = ? ORDER BY requested_at DESC LIMIT 1').bind(row.account_key, at.new_owner.toLowerCase()).first<{ requested_at: string; execute_after: number }>()
-      const executeAfter = asked ? String(asked.execute_after) : null
-      said = { state: 'bound', startedAt: asked?.requested_at ?? new Date(at.used_at).toISOString(), readyAt: executeAfter, targets: [{ chainId: row.chain_id, safe: row.address, state: 'done', executeAfter, waitSeconds: setUpWaitSeconds(registryFor(row.chain_id)) }] }
-    }
+    if (said === null) return at.bound_at ? known('bound') : gone()
     const view = recoveryProgressView(said, !!at.bound_at)
     if (!view) return apiError(c, 503, 'How the recovery stands could not be read just now. Try again in a minute.', 'RECOVERY_PROGRESS_UNAVAILABLE')
     return c.json(view, 200, { 'cache-control': 'no-store' })

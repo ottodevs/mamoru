@@ -7,8 +7,8 @@ import { privateKeyToAccount } from 'viem/accounts'
 import type { AccountContext, Address } from '@mamoru/domain'
 import { address, baseRegistry } from '@mamoru/registry'
 import { POLICIES } from '@mamoru/policy'
-import { RECOVERY_MODULE } from '@mamoru/account/guardian'
-import { parseRecoveryState, RECOVERY_STATE_PATH, recoveryPasskeyOwner, type RecoveryStateMessage } from '@mamoru/account/guardian/recovery'
+import { RECOVERY_MODULE, recoveryTypedData } from '@mamoru/account/guardian'
+import { parseRecoveryState, RECOVERY_STATE_PATH, recoveryPasskeyOwner, recoveryRequestMessage, type RecoveryStateMessage } from '@mamoru/account/guardian/recovery'
 import { verifyOpsRequest } from '@mamoru/operator-auth'
 import { accountSetup, counterfactualAddress } from '@mamoru/account/recovery'
 import { webAuthnSigner } from '@mamoru/account/safe'
@@ -465,6 +465,49 @@ describe('recovery with the recovery file: gate, lock, tick (#497)', () => {
     await moved.op.tickGuardianRecoveries()
     await moved.op.tickGuardianRecoveries()
     expect(moved.acc.guardianRecovery).toBeUndefined()
+  })
+})
+
+describe('what the file can ask for after a first request, through the operator and its own relay (#613)', () => {
+  const another = new SoftwarePasskey(PASSKEY_SCALARS.a1)
+  const asked = async (w: ReturnType<typeof world>, p: SoftwarePasskey = fresh) => {
+    const relay = (w.op as unknown as { guardianRecoveryRelay: () => object }).guardianRecoveryRelay()
+    // The code of the passkey factory and of the module: read where there is some, in the fork test.
+    Object.assign(relay, { factoryReady: async () => true, wait: async () => 7 * 86_400 })
+    const [nonce, issuedAt, domain] = ['unit-nonce-613-0000000000', new Date().toISOString(), 'beta.mamoru.lol']
+    const text = recoveryRequestMessage({ domain, account: ctx.address as Address, guardian: file.address, newOwner: recoveryPasskeyOwner(p.x, p.y).address, chainIds: [8453], waitSeconds: 7 * 86_400, nonce, issuedAt })
+    return w.op.prepareGuardianRecovery(ctx, { guardian: file.address, newPasskey: { x: toHex(p.x, { size: 32 }), y: toHex(p.y, { size: 32 }) }, proof: { message: text, signature: await file.signMessage({ message: text }) }, nonce, issuedAt, domain })
+  }
+
+  test('one that was sent and never seen, reported: the same passkey asks for it again and it is sent; another passkey is refused', async () => {
+    const w = world()
+    w.acc.guardianRecovery = { ...record, state: 'sending', executeAfter: '0', txHash: `0x${'ee'.repeat(32)}`, reported: 'stale' }
+    expect(await code(asked(w, another))).toBe('RECOVERY_PENDING')
+    // Its transaction may still be mined: not yet, for nobody.
+    w.o.pendingTx = true
+    expect(await code(asked(w))).toBe('RECOVERY_PENDING')
+    w.o.pendingTx = false
+    const t = await asked(w)
+    expect(t).toMatchObject({ newOwner: owner.address, recoveryNonce: '0', guardian: file.address })
+    w.o.lands = () => {
+      w.o.request = { guardiansApprovalCount: 1n, newThreshold: 1n, executeAfter: 2_000n, newOwners: [owner.address] }
+      w.o.moduleNonce = 1n
+    }
+    const signature = await file.signTypedData(recoveryTypedData({ chainId: 8453, safe: ctx.address as Address, newOwners: [owner.address], nonce: 0n, module: RECOVERY_MODULE }))
+    expect(await w.op.requestGuardianRecovery(ctx, { prepareId: t.prepareId, signature })).toMatchObject({ state: 'requested', newOwner: owner.address, executeAfter: '2000' })
+    expect([w.sent.length, w.acc.guardianRecovery]).toEqual([1, expect.objectContaining({ state: 'waiting', recoveryNonce: '0' })])
+    expect(w.acc.guardianRecovery!.reported).toBeUndefined()
+  })
+
+  test('one that was cancelled: another can start as soon as the cancel is final, the same day and with any passkey, and not before', async () => {
+    const w = world({ moduleNonce: 1n })
+    w.acc.guardianRecovery = { ...record }
+    await w.op.tickGuardianRecoveries()
+    for (const p of [fresh, another]) expect(await code(asked(w, p))).toBe('RECOVERY_PENDING')
+    w.o.final = LATEST
+    await w.op.tickGuardianRecoveries()
+    expect(w.op.recoveryProgress(ctx, { newOwner: owner.address })).toMatchObject({ state: 'ended' })
+    for (const p of [fresh, another]) expect(await asked(w, p)).toMatchObject({ newOwner: recoveryPasskeyOwner(p.x, p.y).address, recoveryNonce: '1' })
   })
 })
 

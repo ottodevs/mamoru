@@ -5,7 +5,7 @@ import { RECOVERY_MODULE, recoveryHash } from '@mamoru/account/guardian'
 import { recoveryPasskeyOwner } from '@mamoru/account/guardian/recovery'
 import { recoveryClient } from '../../src/web/lib/recovery-client.ts'
 import { createRecoveryFile, type KeystoreV3 } from '../../src/web/lib/recovery-file.ts'
-import { forgetAttempt, recoveryProblem, type RecoveryProgress, savedAttempt, saveAttempt } from '../../src/web/lib/recovery-flow.ts'
+import { forgetAttempt, recoveryCopy, recoveryProblem, type RecoveryProgress, savedAttempt, saveAttempt } from '../../src/web/lib/recovery-flow.ts'
 
 // otto/mamoru#613: the client of the recovery screens against the Worker's routes, for an account with one Safe: what is asked
 // before the prompt, what a lost answer means, and that asking again with the same passkey is the same recovery. The server
@@ -138,7 +138,7 @@ describe('the client of the recovery screens, one Safe (#613)', () => {
     expect(steps()).toEqual([])
   })
 
-  const lostly = ['lost', refusal(504, 'RECOVERY_UNKNOWN'), refusal(503, 'RECOVERY_UNSETTLED'), new Response('<html>', { status: 502 }), new Response('', { status: 200 }), json(200, { state: 'requested', executeAfter: '0' }), ...[{ chainId: 1 }, { safe: owner }, { newOwner: SAFE }, { newOwner: undefined }].map((over) => json(200, { state: 'requested', chainId: 8453, safe: SAFE, newOwner: owner, executeAfter: '1796983200', ...over }))] as Reply[]
+  const lostly = ['lost', refusal(504, 'RECOVERY_UNKNOWN'), refusal(503, 'RECOVERY_UNSETTLED'), refusal(503, 'RECOVERY_BUSY'), new Response('<html>', { status: 502 }), new Response('<html>', { status: 408 }), json(404, { error: 'not found' }), refusal(409, 'SOMETHING_ELSE'), new Response('', { status: 200 }), json(200, { state: 'requested', executeAfter: '0' }), ...[{ chainId: 1 }, { safe: owner }, { newOwner: SAFE }, { newOwner: undefined }].map((over) => json(200, { state: 'requested', chainId: 8453, safe: SAFE, newOwner: owner, executeAfter: '1796983200', ...over }))] as Reply[]
 
   test('the attempt and its passkey are kept on the device before the request leaves, and forgotten only when it is refused', async () => {
     const was = globalThis.fetch
@@ -263,6 +263,63 @@ describe('the client of the recovery screens, one Safe (#613)', () => {
         expect([step, code, landed, r]).toEqual([step, code, landed, same ? { attempt: first.attempt, progress: waiting } : code])
         expect(savedAttempt()).toEqual(first)
       }
+    }
+  })
+
+  test('a retry that fails says why, that the first request can still arrive, and to keep the passkey; never that nothing was sent', async () => {
+    const said = (e: unknown) => recoveryProblem(e, true).text
+    const failures: [string, Partial<Record<'prepare' | 'request', Reply>> | 'closed' | 'password', string][] = [
+      ['prompt', 'closed', 'The passkey was not used. Try again.'],
+      ['password', 'password', 'The password does not open this file, or the file was changed.'],
+      ['network limit', { prepare: refusal(429, 'RECOVERY_RATE_LIMITED') }, 'Too many attempts from this network. Wait a few minutes and try again.'],
+      ['chain', { prepare: refusal(503, 'CHAIN_UNREADABLE') }, 'The account could not be read. Try again in a minute.'],
+      ['no answer', { prepare: 'lost' }, 'Mamoru did not answer. Try again.'],
+      ['not offered', { prepare: refusal(404, 'RECOVERY_NOT_OFFERED') }, 'Mamoru cannot recover this account with a file now.'],
+      ['the request itself', { request: refusal(409, 'RECOVERY_STALE') }, 'The account changed meanwhile. Try again.'],
+      ['one with no words of its own', { request: refusal(404, 'PREPARE_NOT_FOUND') }, 'This try failed. Try again.'],
+    ]
+    const get = navigator.credentials.get
+    for (const [name, how, why] of failures) {
+      for (const first of ['not known', 'unsettled', 'ended'] as const) {
+        await settle()
+        another()
+        instead = { request: ['lost'] }
+        await refused(start())
+        const kept = savedAttempt()
+        instead = { progress: [first === 'not known' ? refusal(404, 'RECOVERY_NOT_FOUND') : json(200, { ...waiting, state: first })] }
+        if (typeof how === 'object') for (const [step, reply] of Object.entries(how) as ['prepare' | 'request', Reply][]) instead[step] = [reply instanceof Response ? reply.clone() : reply]
+        if (how === 'closed') navigator.credentials.get = async () => { throw new DOMException('closed', 'NotAllowedError') }
+        const e = await start(how === 'password' ? 'not the password' : PASSWORD).then(() => null, (x: unknown) => x)
+        navigator.credentials.get = get
+        // One that ended cannot arrive any more: then it is as for any other try.
+        const text = said(e)
+        if (first === 'ended') expect([name, text.includes(recoveryCopy.stillOut)]).toEqual([name, false])
+        else expect([name, first, text]).toEqual([name, first, `${why} ${recoveryCopy.stillOut}`])
+        expect([name, savedAttempt()]).toEqual([name, kept])
+      }
+    }
+  })
+
+  test('refused: what was saved before this request left is put back, of another account too, and what was saved since stays', async () => {
+    const mine = { account: owner, attempt: 'of another account', passkey: { credentialId: 'another', x: X, y: Y } }
+    saveAttempt(mine)
+    instead.request = [refusal(409, 'RECOVERY_BUSY')]
+    expect(await refused(start())).toBe('RECOVERY_BUSY')
+    expect(savedAttempt()).toEqual(mine)
+    // Another tab saved its own while this one waited for the answer.
+    const was = globalThis.fetch
+    const theirs = { ...mine, attempt: 'of another tab' }
+    for (const over of [theirs, { ...theirs, account: SAFE }]) {
+      another()
+      saveAttempt(mine)
+      instead.request = [refusal(409, 'RECOVERY_BUSY')]
+      globalThis.fetch = (async (path: string, init: RequestInit) => {
+        if (path.endsWith('/request')) saveAttempt(over)
+        return was(path, init)
+      }) as unknown as typeof fetch
+      expect(await refused(start())).toBe('RECOVERY_BUSY')
+      expect(savedAttempt()).toEqual(over)
+      globalThis.fetch = was
     }
   })
 

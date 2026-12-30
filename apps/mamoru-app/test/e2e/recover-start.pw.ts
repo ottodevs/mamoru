@@ -44,9 +44,9 @@ test.beforeEach(async ({ page, context }) => {
   await context.route('**/*', async (route) => {
     const req = route.request()
     const url = new URL(req.url())
-    if (url.host !== 'beta.mamoru.lol') return route.abort()
+    if (!['beta.mamoru.lol', 'app.mamoru.lol'].includes(url.host)) return route.abort()
     const body = req.postDataBuffer()
-    const res = await fetch(`${base}${url.pathname}${url.search}`, { method: req.method(), headers: await req.allHeaders().then((h) => Object.fromEntries(Object.entries(h).filter(([k]) => !k.startsWith(':') && k !== 'host'))), ...(body ? { body: new Uint8Array(body) } : {}) })
+    const res = await fetch(`${base}${url.pathname}${url.search}`, { method: req.method(), headers: await req.allHeaders().then((h) => ({ ...Object.fromEntries(Object.entries(h).filter(([k]) => !k.startsWith(':') && k !== 'host')), 'x-test-host': url.host })), ...(body ? { body: new Uint8Array(body) } : {}) })
     return route.fulfill({ status: res.status, headers: Object.fromEntries(res.headers), body: Buffer.from(await res.arrayBuffer()) })
   })
   cdp = await context.newCDPSession(page)
@@ -185,6 +185,14 @@ test('the plain address shows no link to anybody while the flag names accounts o
   await expect(page.getByRole('button', { name: 'Recover your account' })).toHaveCount(0)
 })
 
+test('on app the address the team types is ignored', async ({ page }) => {
+  await page.goto('https://app.mamoru.lol/#recover')
+  await page.getByRole('button', { name: 'I already have an account' }).click()
+  await expect(page.getByRole('button', { name: 'Sign in with passkey' }).first()).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Recover your account' })).toHaveCount(0)
+  await expect(sheet(page)).toHaveCount(0)
+})
+
 test('the request may still land, or Mamoru has none: the same passkey asks for it again, from another tab too, and no other is offered', async ({ page }) => {
   const passkeys = async () => (await cdp.send('WebAuthn.getCredentials', { authenticatorId })).credentials.length
   for (const how of ['sent', 'not known'] as const) {
@@ -196,17 +204,62 @@ test('the request may still land, or Mamoru has none: the same passkey asks for 
     await expect(problem(page)).toContainText('The answer was lost')
     // The operator signed it, it is on no node, and it can still be sent by whoever has it.
     await tell({ lose: false, ...(how === 'sent' ? { stands: { state: 'sending', executeAfter: '0', reported: 'stale' } } : {}) })
+    const itsProgress = () => expect(heading(page)).toHaveText(how === 'sent' ? 'Not confirmed' : 'Not found')
+    // Back from here is to how it stands, not to the choice of an account.
+    await page.getByTestId('recover-back').click()
+    await page.getByTestId('recover-back').click()
+    await itsProgress()
     await page.evaluate(() => sessionStorage.clear())
     await back(page, 'https://beta.mamoru.lol/#recover')
     if (how === 'sent') await expect(sheet(page)).toHaveAttribute('data-state', 'unsettled')
-    await expect(heading(page)).toHaveText(how === 'sent' ? 'Not confirmed' : 'Not found')
+    await itsProgress()
+    await expect(page.getByTestId('recover-heading').locator('..')).toContainText('keep your new passkey')
     await expect(page.getByTestId('recover-again')).toHaveCount(0)
     await page.getByTestId('recover-ask-again').click()
+    await page.getByTestId('recover-back').click()
+    await itsProgress()
+    await page.getByTestId('recover-ask-again').click()
+    const stillOut = async (why: string) => {
+      await expect(problem(page)).toHaveText(`${why} Your first request can still arrive, so keep your new passkey.`)
+    }
+    await giveFile(page, first.file, 'not the password of it')
+    await stillOut('The password does not open this file, or the file was changed.')
     await giveFile(page, first.file, first.password)
     await expect(page.getByTestId('recover-create')).toHaveCount(0)
+    await tell({ refuse: 'RECOVERY_NOT_OFFERED_MULTICHAIN' })
+    await page.getByTestId('recover-start').click()
+    await stillOut('This account is on another network too, and Mamoru cannot recover all of it yet.')
+    await tell({ refuse: null })
     await page.getByTestId('recover-start').click()
     await expect(sheet(page)).toHaveAttribute('data-state', 'waiting')
     expect([how, await passkeys(), (await state()).requests]).toEqual([how, 1, how === 'sent' ? 2 : 1])
     await page.evaluate(() => localStorage.clear())
   }
+})
+
+test('what may still arrive can always be forgotten here, and it is said what that means', async ({ page }) => {
+  await tell({ lose: true })
+  await toStart(page, first.named, first.file)
+  await page.getByTestId('recover-start').click()
+  await expect(problem(page)).toContainText('The answer was lost')
+  await tell({ stands: { state: 'sending', executeAfter: '0', reported: 'stale' } })
+  // Nothing is offered at the plain address, and at the other one this device does not have the passkey's public part.
+  const nothing = async () => {
+    await expect(sheet(page)).toHaveAttribute('data-state', 'unsettled')
+    await expect(page.getByTestId('recover-ask-again')).toHaveCount(0)
+    await expect(page.getByTestId('recover-forget-why')).toHaveText('Forgetting it does not stop it. If it arrives later, only that passkey opens your account.')
+  }
+  await back(page)
+  await nothing()
+  await page.evaluate(() => {
+    sessionStorage.clear()
+    const { passkey: _, ...rest } = JSON.parse(localStorage.getItem('mamoru.recovery')!)
+    localStorage.setItem('mamoru.recovery', JSON.stringify(rest))
+  })
+  await back(page, 'https://beta.mamoru.lol/#recover')
+  await nothing()
+  await page.getByTestId('recover-forget').click()
+  await expect(sheet(page)).toHaveCount(0)
+  expect(await page.evaluate(() => localStorage.getItem('mamoru.recovery'))).toBeNull()
+  await expect(page.getByRole('button', { name: 'Recover your account' })).toBeVisible()
 })

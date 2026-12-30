@@ -5,7 +5,7 @@
 // returns (recovery-file.ts), before the request leaves. No UI here: the screens follow the agreed mockup, behind /ops guardian_recovery.
 import { secp256k1 } from '@noble/curves/secp256k1'
 import { getAddress, hashMessage, hexToBytes, isAddress, isAddressEqual, type Hex } from 'viem'
-import type { Address } from '@mamoru/domain'
+import { RECOVERY_REQUEST_REFUSALS, type Address } from '@mamoru/domain'
 import { preparedModule, preparedWaitMismatch, recoveryHash, recoveryModulePin } from '@mamoru/account/guardian'
 import { registryFor } from '@mamoru/registry'
 import { recoveryPasskeyOwner, recoveryRequestMessage } from '@mamoru/account/guardian/recovery'
@@ -82,8 +82,8 @@ export const post: Post = async (path, body, limitMs = STEP_MS) => {
 }
 
 /**
- * The one step that sends. Anything but a refusal of the server's own is "maybe": the request may have left, and saying that
- * nothing was sent would have it asked for again.
+ * The one step that sends. Anything but a refusal by one of our own codes is "maybe", a 4xx of whatever is in between too: the
+ * request may have left, and saying that nothing was sent would have it asked for again.
  */
 async function request(send: Post, body: unknown, asked: Pick<RecoveryStarted, 'chainId' | 'safe' | 'newOwner'>): Promise<RecoveryStarted> {
   const unknown = () => new RecoveryRequestError('RECOVERY_UNKNOWN', 'The answer was lost. The recovery may have started.')
@@ -91,7 +91,7 @@ async function request(send: Post, body: unknown, asked: Pick<RecoveryStarted, '
   try {
     r = (await send('/api/recovery/request', body, REQUEST_MS)) as Partial<RecoveryStarted> | null
   } catch (e) {
-    if (e instanceof RecoveryRequestError && e.status !== undefined && e.status < 500) throw e
+    if (e instanceof RecoveryRequestError && e.status !== undefined && e.status < 500 && RECOVERY_REQUEST_REFUSALS.includes(e.code)) throw e
     throw unknown()
   }
   const same = (a: unknown, b: Address) => typeof a === 'string' && isAddress(a, { strict: false }) && isAddressEqual(a, b)
