@@ -71,6 +71,9 @@ function teamSafes(): string {
   return execFileSync('bun', [new URL('../../packages/account/team-safe/for-build.ts', import.meta.url).pathname], { encoding: 'utf8' }).trim()
 }
 
+// The one of the fixtures (src/web/fixtures/client.ts). Never in a build, which refuses the fixtures.
+const FIXTURE_TEAM_SAFES = '0x15d34aaf54267db7d7c367839aaf71a00a2c6a65:1'
+
 // The SPA talks only to /api on its own origin. In dev that is `wrangler dev` on 8787,
 // or the origin in MAMORU_API_ORIGIN (e.g. https://app.mamoru.lol) to try the SPA against a deployed API.
 const API_ORIGIN = process.env.MAMORU_API_ORIGIN ?? 'http://localhost:8787'
@@ -81,7 +84,7 @@ export default defineConfig(({ command, mode }) => {
     throw new Error('VITE_FIXTURES=1 is dev only. Fixtures never ship in the production build.')
   }
   return {
-    define: { 'import.meta.env.VITE_APP_COMMIT': JSON.stringify(buildCommit()), 'import.meta.env.VITE_TEAM_SAFES': JSON.stringify(teamSafes()) },
+    define: { 'import.meta.env.VITE_APP_COMMIT': JSON.stringify(buildCommit()), 'import.meta.env.VITE_TEAM_SAFES': JSON.stringify(env.VITE_FIXTURES === '1' ? FIXTURE_TEAM_SAFES : teamSafes()) },
     plugins: [react(), tailwindcss(), walletConnectBundle(), ...(command === 'serve' && env.VITE_FIXTURES === '1' ? [replay()] : [])],
     build: { outDir: 'dist', emptyOutDir: true, sourcemap: false },
     server: {
