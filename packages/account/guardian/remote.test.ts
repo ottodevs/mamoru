@@ -162,6 +162,9 @@ describe('planV4RemoteGuardian and the bridge rule (#508)', () => {
     expect(remoteHoldsGuardian(held, r, [], FILE, reg)).toBe(false)
     expect(remoteHoldsGuardian({ kind: 'unread', error: 'x' }, r, [SIGNER], FILE, reg)).toBe(false)
     expect(planV4RemoteGuardian(r, [SIGNER], { kind: 'unread', error: 'x' }, FILE, reg)).toMatchObject({ kind: 'blocked', reason: 'NOT_READ' })
+    // One whose home has none holds none: also with the module still on, and not with one that is on besides it.
+    const none = { ...held, guardians: [], guardianThreshold: 0n } as GuardianRead
+    expect([bare, none, held, { ...none, recoveryModulesOn: [RECOVERY_MODULE, OTHER] } as GuardianRead].map((x) => remoteHoldsGuardian(x, r, [SIGNER], [], reg))).toEqual([true, true, false, false])
   })
 })
 

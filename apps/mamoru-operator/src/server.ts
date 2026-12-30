@@ -448,7 +448,7 @@ export function startServer(op: Operator, opts: { secret: string; hostname: stri
         case 'POST remote-key':
           return json(200, op.remoteKey(ctx))
         case 'POST provision':
-          return json(200, await op.provision(ctx))
+          return json(200, await op.provision(ctx, parse()))
         // otto/mamoru#507: a backup owner on the account's Safe (addOwnerWithThreshold(backup, 1), signed by the passkey).
         case 'POST backup-owner/prepare':
           return json(200, await op.prepareBackupOwner(ctx, parse()))
@@ -482,7 +482,7 @@ export function startServer(op: Operator, opts: { secret: string; hostname: stri
         case 'POST guardian/remote':
           return json(200, await op.submitRemoteGuardianFor(ctx, parse()))
         case 'POST remote-guardian/prepare':
-          return json(200, await op.prepareRemoteGuardianHere(ctx))
+          return json(200, await op.prepareRemoteGuardianHere(ctx, parse()))
         case 'POST remote-guardian':
           return json(200, await op.submitRemoteGuardianHere(ctx, parse()))
         // otto/mamoru#497: a recovery by the recovery file (guardian) for a new passkey; no session, the Worker checked the file's request.

@@ -6,7 +6,7 @@ import type { ReleaseView } from './release.ts'
 import type { PeerAnnounceAnswer } from './readiness.ts'
 
 /** What the remote operator answers a provision with: the Safe runs (`active`), or it is not provisioned yet and why. */
-export type RemoteProvision = { state: 'active'; address: Address; guardian?: 'held' | 'missing' | 'unknown' } | { state: 'pending'; code: string }
+export type RemoteProvision = { state: 'active'; address: Address; guardian?: 'held' | 'missing' | 'unknown'; /** otto/mamoru#613: the home's guardians that `guardian` is about, as that operator read them there. */ guardians?: Address[] } | { state: 'pending'; code: string }
 
 /**
  * otto/mamoru#251: the Base operator's client of the operator that runs the account's own Safe on another chain (Monad),
@@ -30,6 +30,12 @@ export class RemotePeerError extends Error {
   }
 }
 
+/**
+ * What a request to the operator of the other network is for: the session key of a Safe to be registered (`key`), the passkey's signature of
+ * its guardians (`sign`), the Safe itself (`create`), how one that cannot be made by it stands (`ask`), or the funds of an old one (`move`).
+ */
+export type RemoteStep = 'key' | 'sign' | 'create' | 'ask' | 'move'
+
 export class RemotePeer {
   constructor(
     readonly chainId: number,
@@ -41,15 +47,22 @@ export class RemotePeer {
   ) {}
 
   /**
-   * otto/mamoru#512: why the account of `accountKey` (its Base key) must get no Safe on this chain, or null. Set by boot to
-   * the Operator's guardianBlocksRemote: a home with a recovery guardian would leave that Safe without one.
+   * otto/mamoru#512, #613: asked before every request to this chain that a Safe of the account can come from, whoever makes it. Throws
+   * when the account of `accountKey` (its Base key) must get none; otherwise what its home holds, to be told with the request, or null
+   * when nothing has to be. Set by boot to the Operator's remoteMayStart.
    */
-  guard: ((accountKey: string, ctx: AccountContext) => string | null) | null = null
+  guard: ((accountKey: string, ctx: AccountContext, step: RemoteStep) => Promise<readonly Address[] | null>) | null = null
 
-  private refuseGuarded(ctx: AccountContext): void {
+  /** The Safes that asking for makes nothing of, by the last answer about each: it runs already, or it waits for its owner's signature. */
+  private readonly settled = new Set<string>()
+
+  /** The signatures of a Safe's owner sent there: how often one left or was answered, and how many have no answer yet. */
+  private readonly signing = new Map<string, { turns: number; out: number }>()
+
+  private async mayStart(ctx: AccountContext, step: RemoteStep): Promise<{ home?: readonly Address[] }> {
     // otto/mamoru#508: the context too, so the guard can tell a V4 remote that carries the guardian from any other Safe.
-    const why = this.guard?.(ctx.accountKey.split('@')[0]!, ctx)
-    if (why) throw new Error(`remote Safe on chain ${this.chainId} refused: ${why}`)
+    const home = await this.guard?.(ctx.accountKey.split('@')[0]!, ctx, step)
+    return home ? { home } : {}
   }
 
   private async post(ctx: AccountContext, route: string, payload: unknown = {}): Promise<{ status: number; body: unknown }> {
@@ -68,7 +81,7 @@ export class RemotePeer {
 
   /** The remote session key for the Base account of `base`. Throws when the peer does not give one. */
   async key(base: AccountContext): Promise<Address> {
-    this.refuseGuarded(base)
+    await this.mayStart(base, 'key')
     const { status, body } = await this.post(base, 'remote-key')
     const k = (body as { sessionKey?: unknown } | null)?.sessionKey
     if (status !== 200 || typeof k !== 'string') throw new Error(`remote operator of chain ${this.chainId} gave no session key (${status} ${(body as { code?: string } | null)?.code ?? ''})`)
@@ -77,10 +90,19 @@ export class RemotePeer {
 
   /** Asks the peer to provision the remote Safe of `remote` (its context: chain, address and spec). */
   async provision(remote: AccountContext): Promise<RemoteProvision> {
-    this.refuseGuarded(remote)
-    const { status, body } = await this.post(remote, 'provision')
-    const b = body as { state?: unknown; address?: unknown; code?: unknown; guardian?: unknown } | null
-    if (status === 200 && b?.state === 'active' && typeof b.address === 'string') return { state: 'active', address: getAddress(b.address), ...(b.guardian === 'held' || b.guardian === 'missing' || b.guardian === 'unknown' ? { guardian: b.guardian } : {}) }
+    const at = remote.address.toLowerCase()
+    const before = this.signing.get(at)?.turns
+    const said = await this.mayStart(remote, this.settled.has(at) ? 'ask' : 'create')
+    const { status, body } = await this.post(remote, 'provision', said)
+    const b = body as { state?: unknown; address?: unknown; code?: unknown; guardian?: unknown; guardians?: unknown } | null
+    const all = Array.isArray(b?.guardians) && b.guardians.every((g): g is string => typeof g === 'string' && isAddress(g, { strict: false })) ? { guardians: b.guardians.map((g) => getAddress(g)) } : {}
+    const runs = status === 200 && b?.state === 'active'
+    // That it waits for a signature can be from before one that was on its way since this request left.
+    const signing = this.signing.get(at)
+    const waits = b?.code === 'REMOTE_GUARDIAN_UNSIGNED' && !signing?.out && signing?.turns === before
+    if (runs || waits) this.settled.add(at)
+    else this.settled.delete(at)
+    if (runs && typeof b.address === 'string') return { state: 'active', address: getAddress(b.address), ...(b.guardian === 'held' || b.guardian === 'missing' || b.guardian === 'unknown' ? { guardian: b.guardian, ...all } : {}) }
     return { state: 'pending', code: typeof b?.code === 'string' ? b.code : `HTTP_${status}` }
   }
 
@@ -89,13 +111,41 @@ export class RemotePeer {
    * `submit` (`{ signature }`: kept for the deploy, or sent). Throws with the peer's code on anything but 200.
    */
   async remoteGuardian(remote: AccountContext, phase: 'prepare' | 'submit', payload: unknown = {}): Promise<unknown> {
-    this.refuseGuarded(remote)
-    const { status, body } = await this.post(remote, phase === 'prepare' ? 'remote-guardian/prepare' : 'remote-guardian', payload)
+    const said = await this.mayStart(remote, 'sign')
+    const send = () => this.post(remote, phase === 'prepare' ? 'remote-guardian/prepare' : 'remote-guardian', { ...(payload as object), ...said })
+    const { status, body } = await (phase === 'submit' ? this.signs(remote.address.toLowerCase(), send) : send())
     if (status !== 200) {
       const b = body as { code?: unknown; error?: unknown } | null
       throw new RemotePeerError(status, typeof b?.code === 'string' ? b.code : `HTTP_${status}`, typeof b?.error === 'string' ? b.error : 'the operator on the other network refused')
     }
     return body
+  }
+
+  /** From the signature on that Safe can be made, also when the answer is lost, and what was answered meanwhile is from before it. */
+  private async signs<T>(at: string, send: () => Promise<T>): Promise<T> {
+    const s = this.signing.get(at) ?? { turns: 0, out: 0 }
+    this.signing.set(at, s)
+    this.settled.delete(at)
+    s.turns++
+    s.out++
+    try {
+      return await send()
+    } finally {
+      s.turns++
+      s.out--
+    }
+  }
+
+  /**
+   * otto/mamoru#613 (spec 018 RC-11, RC-14): the guardians of the account's Safe there, set up or taken off. Its operator is told what
+   * the home holds and reads it itself. It makes no Safe. A home with a guardian is not refused it: this is how that
+   * Safe gets the same one. Throws with the peer's code and words on anything but 200.
+   */
+  async guardian(remote: AccountContext, phase: 'prepare' | 'submit' | 'remove/prepare' | 'remove', payload: unknown): Promise<unknown> {
+    const { status, body } = await this.post(remote, phase === 'submit' ? 'guardian' : `guardian/${phase}`, payload)
+    if (status === 200) return body
+    const b = body as { code?: unknown; error?: unknown } | null
+    throw new RemotePeerError(status, typeof b?.code === 'string' ? b.code : `HTTP_${status}`, typeof b?.error === 'string' ? b.error : '')
   }
 
   /**
@@ -129,7 +179,7 @@ export class RemotePeer {
    * `status` ({ done }). An HTTP error is thrown as one with its code, so the app shows it and never retries blindly.
    */
   async migrateV4(remote: AccountContext, phase: 'prepare' | 'submit' | 'status', body: unknown): Promise<unknown> {
-    if (phase !== 'status') this.refuseGuarded(remote)
+    if (phase !== 'status') await this.mayStart(remote, 'move')
     const route = phase === 'prepare' ? 'migrate-v4/prepare' : phase === 'submit' ? 'migrate-v4' : 'migrate-v4/status'
     const { status, body: res } = await this.post(remote, route, body)
     if (status !== 200) {

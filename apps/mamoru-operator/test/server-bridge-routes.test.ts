@@ -64,9 +64,11 @@ describe('bridge-out and eth-convert routes (#133, #211)', () => {
 describe('remote-key and provision routes (#251)', () => {
   test('both reach the operator with the context of the request', async () => {
     const seen: string[] = []
+    const bodies: unknown[] = []
     const op = {
       remoteKey: (c: AccountContext) => (seen.push(`key:${c.accountKey}`), { sessionKey: '0x00000000000000000000000000000000000000aa' }),
-      provision: async (c: AccountContext) => (seen.push(`provision:${c.accountKey}`), { state: 'active', address: c.address }),
+      provision: async (c: AccountContext, body: unknown) => (seen.push(`provision:${c.accountKey}`), bodies.push(body), { state: 'active', address: c.address }),
+      prepareRemoteGuardianHere: async (_c: AccountContext, body: unknown) => (bodies.push(body), { step: 'none' }),
     } as unknown as Operator
     const server = startServer(op, { secret: SECRET, hostname: '127.0.0.1', port: 0, rpcMetrics: { snapshot: () => ({ cumulative: {}, cuEstimateTotal: 0, last48h: [] }) } as never, gitSha: 'abc', bootedAt: Date.now(), bridgeOut: null })
     const base = `http://127.0.0.1:${server.port}`
@@ -78,6 +80,11 @@ describe('remote-key and provision routes (#251)', () => {
       expect(prov.status).toBe(200)
       expect(await prov.json()).toEqual({ state: 'active', address: CTX.address })
       expect(seen).toEqual(['key:acc-1', 'provision:acc-1'])
+      // otto/mamoru#613: with what the home holds, as the home's operator says it.
+      const named = { home: [CTX.address] }
+      for (const route of ['provision', 'remote-guardian/prepare']) await call(base, 'POST', `/api/accounts/acc-1/${route}`, JSON.stringify(named))
+      expect(bodies).toEqual([{}, named, named])
+      seen.pop()
       // Unsigned: refused before the operator is reached.
       const bad = await fetch(`${base}/api/accounts/acc-1/provision`, { method: 'POST', headers: { 'x-mamoru-account': header, 'x-mamoru-ts': '1', 'x-mamoru-sig': 'nope' }, body: '{}' })
       expect(bad.status).toBeGreaterThanOrEqual(400)

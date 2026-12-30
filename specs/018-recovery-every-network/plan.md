@@ -143,13 +143,24 @@ Today `LiveAccount.webauthn` does two jobs: it derives the address and it is the
   the mark (`creationFileUnsure`), by a status of one node too, and it stops the Safe on Monad as the mark does. The mark
   takes its place once the file is known to have left. That it is there is said by two providers at a later nonce of the
   home than the one of the doubt, because a read that began before can answer after.
-- A move of money and a conversion do not ask: the owner's money leaves only through that Safe (otto/mamoru#664). On
-  Monad only a Safe that is known to be there goes on; one on the record alone is refused, and the operator there asks
-  the rest, with the relay of those Safes. Its owner is told that Mamoru made none and that nothing changed, never to try
-  again.
+- A move of money and a conversion do not ask: the owner's money leaves only through that Safe (otto/mamoru#664).
 - The relayer pays for two changes of guardians a day per account on Ethereum, and only for a Safe Mamoru knows of.
-- The Safes on Monad are listed first and relayed after: until their relay is there an account with one is refused the
-  set-up and the removal of its file, as today.
+- Monad: the operator of the home sends the request to the one there with what the home holds by two providers. That one
+  reads the home itself, by its own node, and does nothing when it does not see the same. Its answer is about that Safe or
+  it is none. `GUARDIAN_UNKNOWN` when an approval went out and nothing came back.
+- Every Safe on Monad comes from one request, `RemotePeer.provision`, and each request there asks first (`remoteMayStart`).
+  Before the passkey signs the guardians of that Safe, and before it is made, the home is read by two providers: a file
+  taken off outside Mamoru leaves no mark. The read settles a doubt too. While it does not, nothing is signed for any other
+  Safe, one that is there included, and none is made by a home that shows less than its record: 503. When the last answer
+  of that operator was that the Safe runs or waits for its owner's signature, nothing can be made by asking, and nothing
+  is read. That answer does not count when a signature crossed it, and that operator uses no kept signature for a request
+  that does not say what the home holds. A node there that finds no Safe where there is one does no harm: what is signed
+  is of nonce 0, which that Safe takes only while no guardian was ever put on it or taken off.
+- A Safe there takes the guardians its home holds, whichever they are: the bare one is made without the file of the
+  creation when that one left. A signature kept for others is dropped, and never sent. One that is there and is not to take
+  that file keeps what it has.
+- Money goes to a Safe on Monad that was made after the home had a guardian only while it holds the same ones, read by
+  both operators. One at work from before keeps its money moving until its owner signs there.
 - Accounts with a remote named at creation and the file on the home only are found with a query and shown as "1 of 2".
 - A sibling set up after the file: the guardian calls go in the same Safe transaction as the sibling's own set-up, so
   no money reaches it before (RC-13). Its deployment without that transaction leaves it unfunded.

@@ -41,7 +41,7 @@ describe.skipIf(!RUN)('remote guardian steps on a Monad fork (#508)', () => {
 
   const remoteOf = (home: string): V4Remote =>
     v4Remote({ home: getAddress(home), owners: ownerStateOf([SIGNER], webAuthnSigner(passkey.x, passkey.y, reg), reg), domain: V4_DOMAIN_BY_CHAIN[143]!, homeDomain: V4_DOMAIN_BY_CHAIN[8453]!, sessionKey: '0x00000000000000000000000000000000005e55e5', capUsd: 2_500_000_000n, deployment: oneAuthV4Deployment(reg)!, registry: reg })
-  const target = (r: V4Remote) => ({ remote: r, owners: [SIGNER], guardian: file.address, registry: reg })
+  const target = (r: V4Remote) => ({ remote: r, owners: [SIGNER], guardians: [file.address], registry: reg })
   const sign = (key: SoftwarePasskey, r: V4Remote, v: { tx?: { to: Address; data: `0x${string}`; operation: 0 | 1; nonce: string } }) =>
     signSafeTxWithPasskey(key, r.address, 143, { to: v.tx!.to, value: 0n, data: v.tx!.data, operation: v.tx!.operation, nonce: BigInt(v.tx!.nonce) })
 
@@ -69,6 +69,7 @@ describe.skipIf(!RUN)('remote guardian steps on a Monad fork (#508)', () => {
     wc = createWalletClient({ transport: http(url, { timeout: 120_000 }), account: relayer })
     // The Operator's ports (remoteGuardianPorts), on this fork.
     ports = {
+      sending: () => {},
       read: (safe) => readGuardian(pc as never, safe, reg),
       preflight: async (call) => {
         await pc.call({ account: relayer, to: call.to, data: call.data })

@@ -215,3 +215,95 @@ describe('V4 remote moves to a new owner set (#508)', () => {
     expect(s.w.op.ownerMoves()).toMatchObject([{ account: 'k', step: 'draining', from: s.old.address, owners: 2 }])
   })
 })
+
+// otto/mamoru#613 (spec 018 RC-13): the account's guardians came after its creation, and every Safe is recovered.
+describe('the remote of a home with guardians on record', () => {
+  const FILE = getAddress(`0x5a7e${'f1'.repeat(18)}`) as Address
+  type Guarded = { cfg: OperatorConfig; homeHolds: () => Promise<Address[]> }
+  function guarded(home: Address[] = [FILE]) {
+    const s = setup()
+    const g = s.op as unknown as Guarded
+    g.cfg.recoversEverySafe = true
+    g.homeHolds = async () => home
+    s.acc.guardian = { address: FILE, at: '' }
+    const says: { guardian?: 'held' | 'missing' | 'unknown'; guardians?: Address[] } = {}
+    const peer = g.cfg.remotePeers![143] as unknown as { provision: (c: AccountContext) => Promise<unknown> }
+    peer.provision = async (c) => (s.provisioned.push(c), { state: 'active', address: c.address, ...says })
+    const bridges = async () => (await s.op.remoteOf(s.acc).remote!(1n)).ready
+    return { ...s, says, bridges, mark: () => s.acc.oneAuth?.remote?.guardian }
+  }
+
+  test('one that is not ready waits for them, and goes on waiting once it is ready', async () => {
+    const s = guarded()
+    s.chain.ready = false
+    Object.assign(s.says, { guardian: 'missing', guardians: [FILE] })
+    await s.tick()
+    expect(s.mark()).toMatchObject({ held: false, address: s.old.address })
+    expect(s.readiness).toEqual([])
+    s.chain.ready = true
+    await s.tick()
+    expect(await s.bridges()).toBe(false)
+    // An answer that names none, or others, is not about what this home holds.
+    Object.assign(s.says, { guardian: 'held', guardians: undefined })
+    await s.tick()
+    expect(await s.bridges()).toBe(false)
+    Object.assign(s.says, { guardians: [B] })
+    await s.tick()
+    expect(await s.bridges()).toBe(false)
+    Object.assign(s.says, { guardians: [FILE] })
+    await s.tick()
+    expect(await s.bridges()).toBe(true)
+    // Nothing more goes once the home's change.
+    ;(s.op as unknown as Guarded).homeHolds = async () => [FILE, B]
+    await s.tick()
+    expect(await s.bridges()).toBe(false)
+  })
+
+  test('it is proven ready only with them', async () => {
+    const s = guarded()
+    s.chain.ready = false
+    Object.assign(s.says, { guardian: 'held', guardians: [FILE] })
+    await s.tick()
+    expect(s.readiness.map((r) => r.address)).toEqual([s.old.address])
+  })
+
+  test('one at work before the file goes on, and is not asked', async () => {
+    const s = guarded()
+    await s.tick()
+    expect([await s.bridges(), s.provisioned.length, s.mark()]).toEqual([true, 0, undefined])
+  })
+
+  test('one whose record this operator lost, ready or not, is not taken for one from before the file', async () => {
+    const s = guarded()
+    delete s.acc.oneAuth!.remote
+    await s.tick()
+    expect(s.mark()).toMatchObject({ held: false, address: s.old.address })
+    expect(await s.bridges()).toBe(false)
+  })
+
+  test('an owner change: the new one is proven ready only with them, and gets nothing until a read of it says that it holds them', async () => {
+    const s = guarded()
+    s.sleeve.value = 0n
+    s.chain.owners = [B, SIGNER]
+    s.chain.ready = false
+    await s.tick()
+    s.chain.remote = s.next.address
+    Object.assign(s.says, { guardian: 'missing', guardians: [FILE] })
+    await s.tick()
+    expect(s.acc.oneAuth?.ownerMove?.step).toBe('provisioning')
+    expect(s.readiness).toEqual([])
+    Object.assign(s.says, { guardian: 'held' })
+    await s.tick()
+    expect(s.readiness.map((r) => r.address)).toEqual([s.next.address])
+    s.chain.ready = true
+    await s.tick()
+    expect(s.acc.oneAuth?.ownerMove).toBeUndefined()
+    expect(s.acc.oneAuth?.remote).toMatchObject({ address: s.next.address, ready: true, guardian: { held: false, address: s.next.address } })
+    expect(await s.bridges()).toBe(false)
+    await s.tick()
+    expect(await s.bridges()).toBe(true)
+    Object.assign(s.says, { guardian: 'missing' })
+    await s.tick()
+    expect(await s.bridges()).toBe(false)
+  })
+})

@@ -268,6 +268,14 @@ describe('an enable with the guardians of the home', () => {
     }
   })
 
+  test('one that ends while it was held back is not held any more', async () => {
+    for (const [ends, chain] of [['done', { enabled: true }], ['failed', { nonceFinal: 1n }]] as const) {
+      const m = with_({ guardians, held: true }, chain)
+      await m.bo.tick()
+      expect([m.journal().state, m.journal().held]).toEqual([ends, undefined])
+    }
+  })
+
   test('a row is done only once what that Safe has had is kept: until then each pass tells it again', async () => {
     for (const [stored, chain] of [[{}, { enabled: true }], [{ state: 'failed' }, { enabled: true }], [{}, { sendLands: true }]] as [Partial<StoredSibling>, Partial<Chain>][]) {
       const m = with_({ guardians, ...stored }, chain)
