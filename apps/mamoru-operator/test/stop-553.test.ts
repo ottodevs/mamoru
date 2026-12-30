@@ -2075,6 +2075,9 @@ describe('what had to close before one account has it (otto/mamoru#649)', () => 
       }
       expect(said.of()).toEqual([expect.stringContaining('is not protecting this account now, and nothing is bought or sold: the list of accounts with a stop is not known')])
       expect(w.o.stopReport(w.acc)).toMatchObject({ off: null, unread: { why: 'the list of accounts with a stop is not known' } })
+      // A review that fails meanwhile counts for it too.
+      await w.rounds(failed)
+      expect(w.o.stopReport(w.acc)).toMatchObject({ off: null, unread: { why: 'the account was not read (OBS_RPC_FAILED)' } })
       w.flags.served = true
       w.later()
       expect((await w.review({ ...SETTLED, by: 0.8 })).share).toBe(4500)
