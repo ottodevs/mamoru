@@ -833,15 +833,18 @@ export class HttpError extends Error {
   }
 }
 
-/** The operator on another network refused with a code of its own: nothing was sent there. A 4xx without one is of something in between, and says nothing. */
-const refusedThere = (e: unknown): boolean => e instanceof RemotePeerError && e.status >= 400 && e.status < 500 && !e.code.startsWith('HTTP_')
+/** The operator on another network refused with a code of its own: nothing was sent there. A 4xx without one is of something in between, and says nothing. `REMOTE_UNGUARDED`: it was not asked. */
+const refusedThere = (e: unknown): boolean => e instanceof RemotePeerError && (e.code === 'REMOTE_UNGUARDED' || (e.status >= 400 && e.status < 500 && !e.code.startsWith('HTTP_')))
+/** Refused there because of what the Safe has: a guardian, or a recovery that one started. That nothing was sent now does not say that it has none. */
+const MAY_HOLD = ['REMOTE_GUARDIAN_BLOCKED', 'GUARDIAN_BLOCKED', 'GUARDIAN_PRESENT', 'RECOVERY_PENDING']
+const refusedWithNone = (e: unknown): boolean => refusedThere(e) && !MAY_HOLD.includes((e as RemotePeerError).code)
 
-/** RC-14: the file of the creation is not known to be on the home: it left, or it may have. What is made from the account's set-up has it. */
 /** Whether the file of the creation left the home is not known. Once it is known to have, that is for good. */
 const creationFileInDoubt = (acc: AccountState): boolean => !acc.creationFileLeft && !!acc.creationFileUnsure
+/** RC-14: the file of the creation is not known to be on the home: it left, or it may have. What is made from the account's set-up has it. */
 const creationFileOff = (acc?: AccountState): boolean => !!(acc?.creationFileLeft || acc?.creationFileUnsure)
 
-/** otto/mamoru#613: a guardian on record that the home no longer shows, this long after it was written, was taken off outside Mamoru. */
+/** otto/mamoru#613: a guardian on record that the home has not shown for this long was taken off outside Mamoru. */
 const RECORD_GONE_MS = 10 * 60_000
 
 /** An approval as the operator of the Safe takes it: the network was for the home's, to find that one. */
@@ -2351,7 +2354,8 @@ export class Operator {
       // A home that is not made yet starts with it.
       if (home.kind === 'none' && acc.creationFileUnsure) throw unread()
       if (home.kind === 'none' || this.noteCreationFile(acc, home)) return
-      if (acc.creationFileUnsure) throw no()
+      // With one module on, this read is not later than the one that left the doubt: the next one can be.
+      if (acc.creationFileUnsure) throw two(home) ? no() : unread()
     }
     if (!made) throw no()
     const there = await now(acc, 'sibling')
@@ -2383,22 +2387,31 @@ export class Operator {
     return has && !acc.creationFileUnsure
   }
 
-  /** A doubt about it is settled by the home, or stays: asked where what is asked for could not go on with it. */
+  /**
+   * A doubt about it is settled by the home, or stays: asked where what is asked for could not go on with it. One that stays with one module
+   * on is for a later read, so that is what is said (503). With two of them on it lasts for as long as they are.
+   */
   private async askCreationFile(acc: AccountState): Promise<void> {
     const home = await this.guardiansConfirmed(acc, 'home')
     // It was read before: providers that find no Safe there are behind, and settle nothing.
     if (home.kind === 'none') throw homeUnread()
-    this.noteCreationFile(acc, home)
+    this.settleCreationFile(acc, home)
   }
 
-  /** It left the home, and that is for good: there is no doubt any more. */
+  private settleCreationFile(acc: AccountState, home: Extract<GuardianRead, { kind: 'safe' }>): void {
+    this.noteCreationFile(acc, home)
+    if (creationFileInDoubt(acc) && home.recoveryModulesOn.length < 2) throw homeUnread()
+  }
+
+  /** It left the home, and that is for good: there is no doubt any more, and a read that is not past the last one is from before (`guardiansLeft`). */
   private creationFileGone(acc: AccountState): true {
     acc.creationFileLeft = true
+    if (acc.creationFileUnsure) this.noteLeft(acc, acc.ctx.guardian!, BigInt(acc.creationFileUnsure.nonce ?? 0))
     delete acc.creationFileUnsure
     return true
   }
 
-  /** Whether the home has it is not known at this nonce: two recovery modules are on and it is not on the one that is read, or its removal spends it. Answers whether that is new. */
+  /** Whether the home has it is not known at this nonce: two recovery modules are on and it is not on the one that is read. Answers whether that is new. */
   private doubtCreationFile(acc: AccountState, nonce: bigint): boolean {
     if (acc.creationFileUnsure && nonce <= BigInt(acc.creationFileUnsure.nonce ?? 0)) return false
     acc.creationFileUnsure = { nonce: nonce.toString() }
@@ -2448,7 +2461,8 @@ export class Operator {
    * home cannot be read well enough. Before the passkey signs a guardian for it (`sign`) and before it can be made (`create`) the home is read by two independent
    * providers: a file taken off outside Mamoru leaves no mark, and that Safe would have it. The answer is what the home holds, for that
    * operator to be told with the request, an empty list too; null when no guardian of a home goes there. While RECOVERS_EVERY_SAFE is false
-   * only the one of the creation can, and it is told where a Safe is made.
+   * only the one of the creation can, and it is told where a Safe is made. A doubt about that one that stops any of them is asked of the home
+   * first: a pass is all that asks for some of these, and nothing else would end it.
    */
   async remoteMayStart(accountKey: string, ctx: AccountContext, step: RemoteStep): Promise<readonly Address[] | null> {
     const refuse = (why: string): never => {
@@ -2458,15 +2472,15 @@ export class Operator {
     const makes = step === 'create' && !(acc && this.madeOnMonad(acc, ctx))
     const reads = step === 'sign' || makes
     const blocked = this.guardianBlocksRemote(accountKey, ctx)
-    // Not for a doubt about the file of the creation, which this read settles or leaves.
-    if (blocked && !(reads && acc && creationFileInDoubt(acc))) refuse(blocked)
+    const doubt = !!blocked && !!acc && creationFileInDoubt(acc)
+    if (blocked && !doubt) refuse(blocked)
     // One that follows its home is made with what that holds, also when no guardian of it is on record.
     const follows = step === 'sign' || (!!ctx.remote && isV4RemoteSpec(ctx.remote))
-    if (!acc || !reads || !(acc.ctx.guardian || (this.everySafe && follows))) return null
+    if (!acc || !(doubt || (reads && (acc.ctx.guardian || (this.everySafe && follows))))) return null
     const home = await this.guardiansConfirmed(acc, 'home')
     // A V4 home exists: providers that say otherwise are behind.
     if (home.kind === 'none') throw homeUnread()
-    this.noteCreationFile(acc, home)
+    this.settleCreationFile(acc, home)
     const now = this.guardianBlocksRemote(accountKey, ctx)
     if (now) refuse(now)
     if (!this.everySafe) {
@@ -2535,20 +2549,29 @@ export class Operator {
     const { acc } = this.account(ctx)
     const signature = (body as { signature?: unknown } | null)?.signature
     if (typeof signature !== 'string' || !/^0x[0-9a-fA-F]*$/.test(signature)) throw new HttpError(400, 'BAD_REQUEST', 'signature must be hex')
-    const t = await this.remoteGuardianContext(acc)
-    if (!t?.peer.remoteGuardian) throw new HttpError(409, 'REMOTE_GUARDIAN_NOT_OFFERED', 'your account has no Safe on another network that takes the recovery file now')
-    const unmark = this.markGuardedRemote(acc, t.ctx.address)
-    return (await t.peer.remoteGuardian(t.ctx, 'submit', { signature }).catch((e) => {
-      // Refused here before anything left (remoteMayStart), or there with a code of its own.
-      if (e instanceof HttpError || refusedThere(e)) unmark()
-      return this.peerRefusalHttp(e)
-    })) as RemoteGuardianView & { txHash?: Hex }
+    // One at a time from before the mark until the answer, as in guardianOnMonad: that this one was refused says nothing of another one that landed.
+    const release = this.everySafe ? this.ownerSetLock(acc.accountKey) : () => {}
+    if (!release) throw new HttpError(409, 'GUARDIAN_BUSY', 'your account is being updated, try again in a minute')
+    try {
+      const t = await this.remoteGuardianContext(acc)
+      if (!t?.peer.remoteGuardian) throw new HttpError(409, 'REMOTE_GUARDIAN_NOT_OFFERED', 'your account has no Safe on another network that takes the recovery file now')
+      const unmark = this.markGuardedRemote(acc, t.ctx.address)
+      return (await t.peer.remoteGuardian(t.ctx, 'submit', { signature }).catch((e) => {
+        // Refused here before anything left (remoteMayStart), or there with a code of its own.
+        if (e instanceof HttpError || refusedWithNone(e)) unmark()
+        return this.peerRefusalHttp(e)
+      })) as RemoteGuardianView & { txHash?: Hex }
+    } finally {
+      release()
+    }
   }
 
   /**
    * RC-13: guardians are about to go on the account's Safe on Monad, and from here the money that goes to it waits for what it holds, as for
    * one created after the file (remoteGuardianFresh). On disk before the request leaves, or it does not: the answer can be lost, and that
-   * Safe has them then. Answers what takes it off again, for a request that was refused and sent nothing. One that is there stays.
+   * Safe has them then. Answers what takes it off again, for a request that was refused and sent nothing, and not for what that Safe has:
+   * no other one is out by then, for each holds the owner-set lock and a pass waits for it (oneAuthRemote). One that is there stays: it is
+   * of an earlier one, or of a read.
    */
   private markGuardedRemote(acc: AccountState, safe: string): () => void {
     const v4 = acc.oneAuth?.remote
@@ -3216,11 +3239,44 @@ export class Operator {
   private async guardiansConfirmed(acc: AccountState, target: 'home' | 'sibling'): Promise<Awaited<ReturnType<typeof guardiansNow>>> {
     const [chainId, registry, net] = target === 'home' ? [this.cfg.chainId, this.cfg.registry, { client: this.client, witnesses: this.cfg.recoveryWitnesses ?? [] }] : [ETHEREUM_CHAIN_ID, ethereumRegistry, this.siblingPort()]
     try {
-      return await guardiansNow(net, getAddress(acc.ctx.address) as Address, registry ?? baseRegistry, { after: acc.guardiansChangedAt?.[chainId], scrub: (t) => this.trustedText(t) })
+      const now = await guardiansNow(net, getAddress(acc.ctx.address) as Address, registry ?? baseRegistry, { after: acc.guardiansChangedAt?.[chainId], scrub: (t) => this.trustedText(t) })
+      if (target === 'home') this.pastEveryRemoval(acc, now)
+      return now
     } catch (e) {
       logErr(`[guardian] ${acc.accountKey.slice(0, 8)} nothing prepared or sent, chain ${chainId}:`, e)
       throw new HttpError(503, 'GUARDIAN_READ_UNAVAILABLE', `your Safe on ${SAFE_NETWORKS[chainId as keyof typeof SAFE_NETWORKS] ?? 'this network'} could not be read well enough just now: nothing was sent, try again in a minute`)
     }
+  }
+
+  /**
+   * RC-14: a read of the home says what it holds only once the home is past the nonce of every guardian that left it, or whose removal was
+   * sent (`guardiansLeft`): one that is not can be from before that, whoever agrees on it. Here and nowhere else, so that nothing on any
+   * network is made, signed for or set up by it. Throws when it is not.
+   */
+  private pastEveryRemoval(acc: AccountState, home: Exclude<GuardianRead, { kind: 'unread' }>): void {
+    const behind = acc.guardiansLeft?.find((g) => home.kind === 'none' || home.nonce <= BigInt(g.nonce))
+    if (behind) throw new Error(`the home is read ${home.kind === 'none' ? 'as not made' : `at nonce ${home.nonce}`}, and ${shortAddress(behind.address)} may have left it with nonce ${behind.nonce}`)
+    if (home.kind === 'safe' && this.noteMissing(acc, inPower(home), home.nonce)) this.saveRecord(acc)
+  }
+
+  /** RC-14: this guardian leaves the home with this nonce, or left it by then. Only raised, and nothing takes it off. Answers whether that is new. */
+  private noteLeft(acc: AccountState, guardian: string, nonce: bigint): boolean {
+    const was = acc.guardiansLeft ?? []
+    const at = was.find((g) => isAddressEqual(g.address as Address, guardian as Address))
+    if (at && nonce <= BigInt(at.nonce)) return false
+    acc.guardiansLeft = [...was.filter((g) => g !== at), { address: getAddress(guardian), nonce: nonce.toString() }]
+    return true
+  }
+
+  /**
+   * RC-14: a read of the home, by this operator's node or by two providers, that misses a guardian it had by our records: that one left before
+   * this nonce, whoever took it off, and what shows it at an earlier one is old. One node is enough: it only makes the next read wait.
+   */
+  private noteMissing(acc: AccountState, there: readonly string[], nonce: bigint): boolean {
+    if (acc.ctx.remote || nonce <= 0n) return false
+    const listed = (acc.filesHad ?? []).filter((f) => f.chainId === this.cfg.chainId && !f.gone && f.sent === undefined).map((f) => f.address)
+    const had = [...listed, ...(acc.teamGuardians ?? []), acc.guardian?.pending ? undefined : acc.guardian?.address, acc.creationFileLeft ? undefined : acc.ctx.guardian]
+    return had.filter((g) => g && !there.some((x) => isAddressEqual(x as Address, g as Address)) && this.noteLeft(acc, g, nonce - 1n)).length > 0
   }
 
   private siblingPort(): { client: PublicClient; witnesses: RecoveryWitnesses } & Pick<SiblingBackupPort, 'relayer' | 'send'> {
@@ -3258,8 +3314,10 @@ export class Operator {
       removing = this.leavingFile(acc, has, now.safes)
     }
     const { safes, recovers } = now
+    // Before the list says that one is gone.
+    const missing = read.kind === 'safe' && this.noteMissing(acc, has, read.nonce)
     const seen = safes.filter((s) => s.known && s.state === 'deployed').map((s) => this.noteFiles(acc, s.chainId, s.safe, s.guardians.map((g) => g.address), { whole: !s.partly, off: !s.module }))
-    if (seen.some(Boolean)) this.saveRecord(acc)
+    if (missing || seen.some(Boolean)) this.saveRecord(acc)
     // The team's Safe is on another one alone: taken off the home first, or set up there by nobody we know.
     const there = safes.flatMap((s) => (s.known ? s.guardians.filter((g) => g.kind === 'team') : []))[0]
     const team = homeTeam ?? teamSafeAt(this.cfg.teamSafe?.safes, there?.address ?? '') ?? null
@@ -3397,7 +3455,7 @@ export class Operator {
           : new HttpError(503, 'REMOTE_UNAVAILABLE', 'Mamoru on Monad is not reachable right now: nothing was prepared, try again in a few minutes')
       const unmark = phase === 'submit' && there.role === 'v4-remote' ? this.markGuardedRemote(acc, there.safe) : () => {}
       const answer = await this.cfg.remotePeers![BRIDGE_MONAD_CHAIN_ID]!.guardian!(approver ? { ...there.ctx, approver } : there.ctx, phase, { ...rest, ...goes }).catch((e: unknown): never => {
-        if (refusedThere(e)) unmark()
+        if (refusedWithNone(e)) unmark()
         // Its own words: they say whether the approval can be used again. A 502 or 503 it wrote says that too; anything else is no answer.
         if (e instanceof RemotePeerError && e.message && ((e.status >= 400 && e.status < 500) || ((e.status === 502 || e.status === 503) && !e.code.startsWith('HTTP_')))) throw new HttpError(e.status, e.code, e.message)
         logErr(`[guardian] ${acc.accountKey.slice(0, 8)} ${phase} on Monad:`, e)
@@ -3457,7 +3515,7 @@ export class Operator {
     if (!r.moduleEnabled || r.recoveryModulesOn.length !== 1 || r.guardianThreshold !== 1n) throw new HttpError(409, 'GUARDIAN_BLOCKED', 'the recovery of your account on Base is not as Mamoru leaves it: nothing was prepared')
     if (!named) {
       this.noteCreationFile(acc, r)
-      if (this.fileMayHaveLeft(acc, r)) throw homeUnread()
+      if (creationFileInDoubt(acc)) throw homeUnread()
     }
     const keys = r.guardians.filter((g) => !this.isTeam(g))
     const file = ((named ? named.find((g) => !this.isTeam(g)) : this.fileOf(acc)) ?? null) as Address | null
@@ -3469,15 +3527,6 @@ export class Operator {
     if (named && !sameGuardians(named, homeList(goes))) throw new HttpError(409, 'GUARDIAN_STALE', STALE_HOME)
     if (!keys.length && !team) throw new HttpError(409, 'TEAM_NOT_OFFERED', NOT_OFFERED)
     return goes
-  }
-
-  /**
-   * This read of the home can be from before a file that it shows left it: whether the one of the creation did is not known
-   * (noteCreationFile), or the removal of the one on record was sent, and the home is not past the nonce of that.
-   */
-  private fileMayHaveLeft(acc: AccountState, home: Extract<GuardianRead, { kind: 'safe' }>): boolean {
-    const leaving = acc.guardian?.leaving
-    return creationFileInDoubt(acc) || (!!leaving && home.nonce <= BigInt(leaving.nonce))
   }
 
   /** What the home's operator said the home holds (RemotePeer), or null when it said nothing that can be read. */
@@ -3575,9 +3624,9 @@ export class Operator {
   }
 
   /**
-   * The home as two providers just read it, for a Safe that follows it. It is not read while what they show can be from before something
-   * this operator knows: a file that left it, or that may have (RC-14, fileMayHaveLeft), or a guardian on record that is not there, whose
-   * set-up is on its way.
+   * The home as two providers just read it (guardiansConfirmed, which takes none from before a guardian left it), for a Safe that follows it.
+   * It is not read while whether the file of the creation left is not known, nor while a guardian on record is not there, whose set-up is on
+   * its way.
    */
   private homeKnown(acc: AccountState, r: Exclude<GuardianRead, { kind: 'unread' }>): Extract<GuardianRead, { kind: 'safe' }> | 'not-made' | 'not-read' | 'two-modules' {
     const recorded = acc.guardian?.address
@@ -3585,7 +3634,7 @@ export class Operator {
     // A file of the creation that was taken off elsewhere left no mark. This read leaves it.
     this.noteCreationFile(acc, r)
     if (r.recoveryModulesOn.length > 1) return 'two-modules'
-    return this.fileMayHaveLeft(acc, r) || (recorded && !r.guardians.some((g) => isAddressEqual(g, recorded as Address))) ? 'not-read' : r
+    return creationFileInDoubt(acc) || (recorded && !r.guardians.some((g) => isAddressEqual(g, recorded as Address))) ? 'not-read' : r
   }
 
   /** RC-14: that set-up is about to be sent with this change and this nonce of that Safe: its files are on the list, on disk, or nothing is sent. */
@@ -3738,17 +3787,17 @@ export class Operator {
     if (rec && !there && setup && BigInt(status.nonce) <= BigInt(setup.nonce)) return left
     const found = on.find((g) => !this.isTeam(g)) ?? on[0]
     if (rec && there) {
-      if (!rec.pending) return left
-      acc.guardian = { address: rec.address, at: new Date().toISOString(), ...(rec.proof ? { proof: rec.proof } : {}), ...(rec.leaving ? { leaving: rec.leaving } : {}) }
+      if (!rec.pending && !rec.gone) return left
+      acc.guardian = { address: rec.address, at: rec.pending ? new Date().toISOString() : rec.at, ...(rec.proof ? { proof: rec.proof } : {}) }
     } else if (found) {
       if (!rec && !this.everySafe && this.otherChainSafe(acc)) return left
       acc.guardian = { address: getAddress(found), at: new Date().toISOString() }
-    } else if (rec && (rec.pending || created || (this.everySafe && !this.isTeam(rec.address) && Date.now() - Date.parse(rec.at) > RECORD_GONE_MS))) {
+    } else if (rec && (rec.pending || created || (this.everySafe && !this.isTeam(rec.address) && rec.gone && Date.now() - Date.parse(rec.gone) > RECORD_GONE_MS))) {
       // The Safe spent that nonce on something else and holds no guardian: the setup can never land. Or the team's was removed.
       delete acc.guardian
-    } else if (rec?.proof) {
-      // Gone from the Safe: if a key is there again, it is one that was found.
-      acc.guardian = { address: rec.address, at: rec.at }
+    } else if (rec && (rec.proof || (this.everySafe && !rec.gone))) {
+      // Gone from the Safe: if a key is there again, it is one that was found. Since when is of the first read that missed it.
+      acc.guardian = { address: rec.address, at: rec.at, ...(this.everySafe ? { gone: new Date().toISOString() } : {}) }
     } else return left
     return true
   }
@@ -3812,7 +3861,7 @@ export class Operator {
     if (status.state !== 'deployed') return status
     // A guardian found on chain that this operator did not record (a lost state, a setup outside Mamoru): recorded now,
     // so no Safe on another chain is set up without it.
-    const changed = [this.recordGuardian(acc, status), this.recordTeam(acc, status), this.noteFiles(acc, this.cfg.chainId, acc.ctx.address, status.guardians, { whole: status.modulesNotRead === undefined, off: !status.moduleEnabled })].some(Boolean)
+    const changed = [this.noteMissing(acc, inPower(status), BigInt(status.nonce)), this.recordGuardian(acc, status), this.recordTeam(acc, status), this.noteFiles(acc, this.cfg.chainId, acc.ctx.address, status.guardians, { whole: status.modulesNotRead === undefined, off: !status.moduleEnabled })].some(Boolean)
     if (changed || this.recordUnsaved.has(acc.accountKey)) this.saveRecord(acc)
     const foundGuardians = inPower(status).filter(this.foundOn(acc))
     // The team's Safe is offered only to an account that could take it now.
@@ -4065,7 +4114,10 @@ export class Operator {
       // full disk stops only the removal of a file that no read has listed yet.
       const onSend = ({ guardian, nonce }: { guardian: Address | null; nonce: bigint }) => {
         this.keep(acc, () => !!guardian && this.noteFiles(acc, this.cfg.chainId, live.safe, [guardian]))
-        if (guardian) this.guardianLeaving(acc, guardian, nonce)
+        // RC-13: the last thing before it is broadcast, with the nonce it spends. Until the home is past that, a read that shows this guardian
+        // there may be from before it left (pastEveryRemoval). A disk that fails stops no removal: it is known in memory then, and
+        // written with the next save. It asks nobody to wait: the same removal can be approved again, with the same nonce.
+        if (guardian && this.noteLeft(acc, guardian, nonce)) this.saveRecord(acc)
       }
       const landed = (block: number) => {
         // Also when the Safe cannot be read after it: from here on no Safe is made on another network with that file.
@@ -4086,18 +4138,6 @@ export class Operator {
     } finally {
       release()
     }
-  }
-
-  /**
-   * RC-13: this guardian is about to leave the home with this nonce. Until the home is past it a read that shows it there may be from before
-   * it left (fileMayHaveLeft), and another Safe made or signed for by that read would have it. A disk that fails stops no removal: it is
-   * known in memory then, and written with the next save.
-   */
-  private guardianLeaving(acc: AccountState, guardian: Address, nonce: bigint): void {
-    const is = (g?: string) => !!g && isAddressEqual(g as Address, guardian)
-    if (acc.guardian && is(acc.guardian.address)) acc.guardian = { ...acc.guardian, leaving: { nonce: nonce.toString() } }
-    if (is(acc.ctx.guardian) && !acc.creationFileLeft) this.doubtCreationFile(acc, nonce)
-    this.saveRecord(acc)
   }
 
   /**
@@ -11933,7 +11973,9 @@ export class Operator {
     }
     // RC-14: refused by us, for as long as no Safe is known there, and not by a network that is down.
     const off = () => creationFileOff(acc) && this.guardianBlocksRemote(acc.accountKey, acc.ctx) !== null
-    if (needed && off() && creationFileInDoubt(acc)) await this.askCreationFile(acc)
+    // Also while its removal was sent and is not known to have run: the home is read, and one that is not past it is a 503.
+    const leaves = () => !acc.creationFileLeft && !this.everySafe && !this.madeOnMonad(acc, acc.ctx) && !!acc.ctx.guardian && !!acc.guardiansLeft?.some((g) => isAddressEqual(g.address as Address, acc.ctx.guardian as Address))
+    if (needed && ((off() && creationFileInDoubt(acc)) || leaves())) await this.askCreationFile(acc)
     if (needed && off()) throw new HttpError(409, 'REMOTE_NOT_OFFERED', 'Mamoru makes no Safe on Monad for your account now, so this was not started and nothing was changed')
     try {
       const key = getAddress(await peer.key(acc.ctx))
@@ -12608,7 +12650,11 @@ export class Operator {
     }
     const rec = acc.oneAuth?.remote
     if (!rec || rec.address.toLowerCase() !== now0.remote.toLowerCase() || rec.ready !== now0.ready || rec.capUsd !== now0.capUsd.toString()) {
-      acc.oneAuth = { ...acc.oneAuth, remote: { domain, address: now0.remote, sessionKey: now0.sessionKey, ready: now0.ready, capUsd: now0.capUsd.toString(), registeredAt: rec?.registeredAt ?? now(), accountKey: rec?.accountKey ?? (this.designC(acc) ? v4RemoteAccountKey(acc.accountKey, BRIDGE_MONAD_CHAIN_ID) : remoteAccountKey(acc.accountKey, BRIDGE_MONAD_CHAIN_ID)), ...(rec?.guardian && rec.address.toLowerCase() === now0.remote.toLowerCase() ? { guardian: rec.guardian } : {}) } }
+      // otto/mamoru#613: one that this operator did not have as ready waits for what the home holds (RC-13), and that is on disk with the
+      // same save as the first line that names it or calls it ready.
+      const same = rec?.address.toLowerCase() === now0.remote.toLowerCase()
+      const mark = same && rec?.guardian ? rec.guardian : this.everySafe && this.homeKnownToHold(acc) && !(same && rec?.ready) ? { held: false, at: now(), address: now0.remote } : null
+      acc.oneAuth = { ...acc.oneAuth, remote: { domain, address: now0.remote, sessionKey: now0.sessionKey, ready: now0.ready, capUsd: now0.capUsd.toString(), registeredAt: rec?.registeredAt ?? now(), accountKey: rec?.accountKey ?? (this.designC(acc) ? v4RemoteAccountKey(acc.accountKey, BRIDGE_MONAD_CHAIN_ID) : remoteAccountKey(acc.accountKey, BRIDGE_MONAD_CHAIN_ID)), ...(mark ? { guardian: mark } : {}) } }
       this.store.save()
       // The engine's remote leg is fixed when its loop starts (remoteOf): a remote that became ready, or stopped being
       // ready, restarts the loop so the bridge follows V4's readiness.
@@ -12624,8 +12670,11 @@ export class Operator {
     // outside the account lock (review r1 of #253, P2: it calls iris and the peer), from tickOneAuth.
     // otto/mamoru#508: a remote of an account with a recovery guardian is asked every pass (ready or not) whether it
     // holds it; the answer is what the bridge reads (remoteOf), and readiness is not proven without it.
-    const first = !rec || rec.address.toLowerCase() !== now0.remote.toLowerCase()
-    const guarded = this.guardedRemote(acc) || (first && this.everySafe && this.homeKnownToHold(acc))
+    // otto/mamoru#613: while a change of the account is on its way it is asked in the next pass. What its owner signed goes there under that
+    // lock, and one of them at a time is out: one that is refused takes off only the mark it wrote itself (markGuardedRemote).
+    if (this.everySafe && this.ownerSetHeld.has(acc.accountKey)) return
+    if (this.recordUnsaved.has(acc.accountKey)) this.saveRecord(acc)
+    const guarded = this.guardedRemote(acc)
     // otto/mamoru#613: remembered from before it is ready, so that nothing is sent to it once it is.
     if (guarded) this.markGuardedRemote(acc, now0.remote)
     if ((!now0.ready || guarded) && peer) {

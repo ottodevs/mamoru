@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, spyOn, test } from 'bun:test'
 import { getAddress, type Hex } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { AccountContext, Address } from '@mamoru/domain'
@@ -257,6 +257,78 @@ describe('the remote of a home with guardians on record', () => {
     ;(s.op as unknown as Guarded).homeHolds = async () => [FILE, B]
     await s.tick()
     expect(await s.bridges()).toBe(false)
+  })
+
+  test('a pass waits while a change of the account is on its way, and takes it up after it', async () => {
+    const s = guarded()
+    s.chain.ready = false
+    const release = s.w.op.ownerSetLock('k')!
+    await s.tick()
+    expect([s.provisioned.length, s.mark()]).toEqual([0, undefined])
+    release()
+    await s.tick()
+    expect([s.provisioned.length, s.mark()]).toMatchObject([1, { held: false, address: s.old.address }])
+    // Until every Safe is recovered it goes on as it did.
+    const today = guarded()
+    ;(today.op as unknown as Guarded).cfg.recoversEverySafe = false
+    today.chain.ready = false
+    expect(!!today.w.op.ownerSetLock('k')).toBe(true)
+    await today.tick()
+    expect(today.provisioned.length).toBe(1)
+  })
+
+  test('that it waits is written with the line that names it or calls it ready: a disk that fails leaves none that takes money', async () => {
+    const quiet = spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      for (const record of ['none', 'not ready'] as const) {
+        const s = guarded()
+        const store = (s.w.op as unknown as { store: { save: () => void } }).store
+        if (record === 'none') delete s.acc.oneAuth!.remote
+        else s.acc.oneAuth!.remote!.ready = false
+        const disk: unknown[] = []
+        store.save = () => {
+          disk.push(structuredClone(s.acc.oneAuth?.remote))
+          throw new Error('ENOSPC')
+        }
+        await s.tick()
+        expect([record, disk[0]]).toMatchObject([record, { address: s.old.address, ready: true, guardian: { held: false, address: s.old.address } }])
+        expect([record, await s.bridges()]).toEqual([record, false])
+      }
+    } finally {
+      quiet.mockRestore()
+    }
+  })
+
+  test('that line keeps the mark of that Safe, and gives none to one that waits for nothing', async () => {
+    const s0 = guarded()
+    const held = { held: true, at: '2026-01-01T00:00:00.000Z', address: s0.old.address }
+    const cases: [string, (s: ReturnType<typeof guarded>) => void, unknown][] = [
+      ['nothing at home', (s) => (delete s.acc.guardian, delete s.acc.oneAuth!.remote), undefined],
+      ['until every Safe is recovered', (s) => (((s.op as unknown as Guarded).cfg.recoversEverySafe = false), delete s.acc.oneAuth!.remote), undefined],
+      ['another Safe had it', (s) => Object.assign(s.acc.oneAuth!.remote!, { address: B, guardian: { ...held, address: B } }), { held: false, at: expect.any(String), address: s0.old.address }],
+      ['the same one', (s) => Object.assign(s.acc.oneAuth!.remote!, { capUsd: '1', guardian: held }), held],
+    ]
+    for (const [name, change, want] of cases) {
+      const s = guarded()
+      change(s)
+      const disk: { guardian?: unknown }[] = []
+      ;(s.w.op as unknown as { store: { save: () => void } }).store.save = () => void disk.push(structuredClone(s.acc.oneAuth!.remote!))
+      await s.tick()
+      expect([name, disk[0]?.guardian]).toEqual([name, want])
+    }
+  })
+
+  test('what a refusal could not write is written by the next pass', async () => {
+    const s = guarded()
+    const inside = s.w.op as unknown as { store: { save: () => void }; recordUnsaved: Set<string> }
+    let saves = 0
+    inside.store.save = () => void saves++
+    await s.tick()
+    expect(saves).toBe(0)
+    inside.recordUnsaved.add('k')
+    await s.tick()
+    await s.tick()
+    expect([saves, inside.recordUnsaved.size]).toEqual([1, 0])
   })
 
   test('it is proven ready only with them', async () => {
