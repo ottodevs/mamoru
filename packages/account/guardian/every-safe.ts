@@ -72,6 +72,8 @@ export type AccountSafeJson = {
   /** The recovery that waits here, on whichever module: of several, the one a person is shown first. */
   request: { module: Address; newOwners: Address[]; newThreshold: string; executeAfter: string } | null
   blocked: { code: GuardianBlockCode; message: string } | null
+  /** One of its recovery modules did not answer: a guardian that is not listed here may be on that one. */
+  partly?: true
 }
 
 /** The guardians the account's Safes are compared with: the recovery file (the home's, a plain key) and the team's Safe. */
@@ -135,6 +137,7 @@ export function accountSafe(o: AccountSafeInput): AccountSafeJson {
     holdsFile: holds('file'),
     holdsTeam: holds('team'),
     blocked: said ? guardianBlockOf(said) : null,
+    ...(r.modulesNotRead?.length ? { partly: true as const } : {}),
   }
 }
 

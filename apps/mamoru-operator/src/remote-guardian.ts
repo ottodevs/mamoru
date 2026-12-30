@@ -40,8 +40,8 @@ export type RemoteGuardianView = {
 }
 
 export type RemoteGuardianPorts = {
-  /** A transaction that sets the guardians is about to go out, with this nonce of the remote: it throws where that is not kept, and nothing is sent. */
-  sending: (nonce: bigint) => void
+  /** A transaction that sets the guardians is about to go out, with this nonce of the remote: it throws where they may not go there or that is not kept, and nothing is sent. */
+  sending: (nonce: bigint) => void | Promise<void>
   read(safe: Address): Promise<GuardianRead>
   /** eth_call from the relayer; throws when it would revert. */
   preflight(call: { to: Address; data: Hex }): Promise<void>
@@ -119,7 +119,7 @@ export async function submitRemoteGuardian(t: Target, signature: Hex, ports: Rem
     const keep = { ...named(t), remote: getAddress(t.remote.address), signature, at: new Date().toISOString() }
     return { keep, view: await prepareRemoteGuardian(t, ports, keep) }
   }
-  ports.sending(step.tx.nonce)
+  await ports.sending(step.tx.nonce)
   const sent = await ports.send(call)
   if (sent.status !== 'success') throw new RemoteGuardianError(502, 'REMOTE_GUARDIAN_SEND_FAILED', 'the change could not be sent just now: nothing changed, try again')
   return { txHash: sent.hash, view: await prepareRemoteGuardian(t, ports) }
@@ -149,7 +149,7 @@ export async function remoteGuardianAtProvision(t: Target, ports: RemoteGuardian
     throw new RemoteGuardianError(409, 'REMOTE_GUARDIAN_MISSING', 'the kept signature no longer sets the recovery file on the remote Safe: the owner signs again')
   }
   // Either way what the passkey signed spends the first nonce.
-  ports.sending(0n)
+  await ports.sending(0n)
   const sent = await ports.send(call)
   if (sent.status !== 'success') throw new RemoteGuardianError(502, 'REMOTE_GUARDIAN_SEND_FAILED', 'the remote Safe with its recovery file could not be sent just now: it is retried')
   const after = await ports.read(t.remote.address)

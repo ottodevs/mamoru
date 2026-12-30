@@ -49,7 +49,7 @@ export class RemotePeer {
   /**
    * otto/mamoru#512, #613: asked before every request to this chain that a Safe of the account can come from, whoever makes it. Throws
    * when the account of `accountKey` (its Base key) must get none; otherwise what its home holds, to be told with the request, or null
-   * when nothing has to be. Set by boot to the Operator's remoteMayStart.
+   * when nothing has to be. Set by boot to the Operator's remoteMayStart. Without it nothing is asked there.
    */
   guard: ((accountKey: string, ctx: AccountContext, step: RemoteStep) => Promise<readonly Address[] | null>) | null = null
 
@@ -61,7 +61,8 @@ export class RemotePeer {
 
   private async mayStart(ctx: AccountContext, step: RemoteStep): Promise<{ home?: readonly Address[] }> {
     // otto/mamoru#508: the context too, so the guard can tell a V4 remote that carries the guardian from any other Safe.
-    const home = await this.guard?.(ctx.accountKey.split('@')[0]!, ctx, step)
+    if (!this.guard) throw new RemotePeerError(503, 'REMOTE_UNGUARDED', 'nothing says whether this account may have a Safe on another network: nothing was asked there')
+    const home = await this.guard(ctx.accountKey.split('@')[0]!, ctx, step)
     return home ? { home } : {}
   }
 
