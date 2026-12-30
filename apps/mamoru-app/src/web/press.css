@@ -84,8 +84,8 @@ html :is(.tr-eye, .tr-tabs button, .tr-bmenu button, .hist-chips button, .wc-sw 
 html :is(.tr-eye, .hist-chips button, .tr-bmenu button, .ink-x):not(.on):active {
   box-shadow: none;
 }
-/* Any other button, whatever its colours and its place are: it fades a little. What has a pressed state of its own keeps that. */
-html :is(button, summary):where(:not(.k, .act, .cta, .chipbtn, .ob-btn, .tr-btn, .tr-pill, .tr-rep, .tr-x, .xfer-close, .approve-later, .log-out, .tr-eye, .tr-tabs *, .tr-bmenu *, .hist-chips :not(.on), .wc-sw > :not(.on), .hist-dl, .hist-more, .row-open, .infotip-btn, .sec-help, .sg-link, .sg-round, .ex-exit, .ink-x, .ink-act, .ink-alt, .ink-lk, .ink-tick, .ink-steps *, .panel-head, .live, .wc-open, :disabled, [aria-disabled='true'])):active {
+/* Any other button, and any link, whatever its colours and its place are: it fades a little. What has a pressed state of its own keeps that. */
+html :is(button, summary, a):where(:not(.main-tabs a, .tab-bar a, .k, .act, .cta, .chipbtn, .ob-btn, .tr-btn, .tr-pill, .tr-rep, .tr-x, .xfer-close, .approve-later, .log-out, .tr-eye, .tr-tabs :not(.on), .tr-bmenu :not(.on), .hist-chips :not(.on), .wc-sw > :not(.on), .hist-dl, .hist-more, .row-open, .infotip-btn, .sec-help, .sg-link, .sg-round, .ex-exit, .ink-x, .ink-act, .ink-alt, .ink-lk, .ink-tick, .ink-steps *, .panel-head, .live, .wc-open, :disabled, [aria-disabled='true'])):active {
   opacity: 0.7;
 }
 /* The figure under it is as tall as its line and lay over the lower edge. */

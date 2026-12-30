@@ -22,7 +22,7 @@
 .k-hit { position: absolute; inset: -1.5px; z-index: 2; }
 /* The face goes up under a mouse and down under a finger. What takes the tap covers where it was, so it is let go over the same one. */
 .sign-band[data-opens]:hover .k-hit { inset: -1.5px -4.5px -4.5px -1.5px; }
-.sign-band[data-opens] .sign-btn:active .k-hit { inset: -8px -1.5px -1.5px -8px; }
+.sign-band[data-opens] .sign-btn:active .k-hit { inset: -8px -4.5px -4.5px -8px; }
 [data-opens] .sign-btn:focus-visible { outline: none; }
 [data-opens] .sign-btn:focus-visible .k-hit { outline: 2px solid var(--color-emerald); outline-offset: 6px; }
 @media (hover: hover) and (pointer: fine) {
