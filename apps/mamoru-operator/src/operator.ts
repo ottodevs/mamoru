@@ -64,7 +64,7 @@ import { FUNDING_TAIL_MS, FundingTailWatch, type TailWatch } from './funding-tai
 import { ReviewGate, SharedSlot0, type FullView } from './review-gate.ts'
 import { coverAfterLook, mergeMints, mintsOf, type CoverAccount, type MintRow } from './flow-cover.ts'
 import { balanceMoves, DEPOSIT_BACKFILL_SECONDS, DEPOSIT_CONFIRM_SECONDS, DEPOSIT_LOOK_BLOCKS, DEPOSIT_PAGE_BLOCKS, depositId, depositOpView, depositRange, depositsOf, mergeDeposits, readTransfersIn, type DepositRow } from './deposits.ts'
-import { exposureOf, joinReads, totalOf, type ChainExposure, type Covered, type ExposureWire, type PeerExposure, type PeerRead } from './exposure.ts'
+import { exposureOf, joinReads, totalOf, type ChainExposure, type Covered, type EngineWire, type ExposureWire, type PeerExposure, type PeerRead } from './exposure.ts'
 import { closeCalls, planReduce, planVaultExit, routeOf, swapBackCalls, vaultExitCalls, type SwapBack, type VaultExit } from './unwind.ts'
 import { accepts, divergenceLeg, divergenceWarning, judgeSwap, staleAcceptance, type AcceptedSwap } from './divergence.ts'
 import { ONE_ACTION_GAS_UNITS, gasReserveAlertOverrideFromEnv, gasReserveAlertWei, reserveRefillWei } from './gas-reserve.ts'
@@ -916,7 +916,7 @@ export type OperatorConfig = {
    * otto/mamoru#212: the operators that run the same Safe address on the other chains (MAMORU_PEER_OPERATORS). The cap
    * counts what the account holds there too. Absent or empty: this chain alone.
    */
-  peers?: Pick<PeerExposure, 'configured' | 'read'>
+  peers?: Pick<PeerExposure, 'configured' | 'read'> & Partial<Pick<PeerExposure, 'engineOf'>>
 
   /**
    * otto/mamoru#215: the bridge leg to the accounts' Monad sleeves (boot.ts, only with MAMORU_MONAD_RPC_URL on Base). A v6
@@ -4252,6 +4252,28 @@ export class Operator {
       ...(homeCap !== undefined ? { capUsdc: homeCap.toString() } : {}),
       // otto/mamoru#391: a remote chain tells the home what this Safe's ops collected that owes the fee.
       ...(acc && this.cfg.chainId === BRIDGE_MONAD_CHAIN_ID ? { feeCollectedUsdc: yieldFee(acc.ops).collectedUsdc.toString() } : {}),
+      // otto/mamoru#659: what this engine said at its last review, for the other operator's screen. In memory: no read.
+      ...(acc ? this.engineWireOf(acc) : {}),
+    }
+  }
+
+  /**
+   * otto/mamoru#659: this engine's last review as a peer may show it: how long ago it ran and when the next is due (both on
+   * this clock), its waits, the fees under the sweep minimum and the vault minimum. Nothing when the account does not run
+   * here or has not reviewed yet (no `reviewedAt`): the peer then says no reason. Reported only, never read by a decision.
+   */
+  private engineWireOf(acc: AccountState): { engine?: EngineWire } {
+    const runner = acc.active ? this.runners.get(acc.accountKey) : undefined
+    if (!runner || runner.stopped || runner.reviewedAt === undefined) return {}
+    const now = Date.now()
+    return {
+      engine: {
+        ageMs: Math.max(0, now - runner.reviewedAt),
+        dueInMs: runner.nextAt === undefined ? null : runner.nextAt - now,
+        ...(runner.waiting?.length ? { waiting: runner.waiting } : {}),
+        ...(runner.savingsWait ? { savingsWait: runner.savingsWait } : {}),
+        ...(runner.vaultMin ? { vaultMinUsdc: runner.vaultMin } : {}),
+      },
     }
   }
 
@@ -5095,7 +5117,13 @@ export class Operator {
     const unread = missing.map((x) => unreadLeg({ chainId: BRIDGE_MONAD_CHAIN_ID, safe: x.safe, gasSymbol: 'MON', known: null }))
     // A past Safe a live read shows empty is forgotten.
     if (bridge) for (const l of legs) if (l.key.includes('#past:') && l.leg.read.at !== null) bridge.releaseRecipient(acc.accountKey, l.safe, { block: l.leg.read.block, stale: l.leg.read.stale, empty: l.leg.idle.length === 0 && l.leg.positions.every((p) => BigInt(p.valueUsdc ?? '0') === 0n) && !l.leg.partial })
-    return buildMoneyMap([home, ...legs.map((l) => l.leg), ...unread], inFlight)
+    // otto/mamoru#659: the reason a peer's engine gives for the idle money of its chain, when that peer said it lately (the
+    // answer /funding already holds: no call, no read). For the screen only; a stale or missing one is left out.
+    const peerEngine = (l: { safe: Address; leg: MoneyChain }): MoneyChain => {
+      const engine = this.cfg.peers?.engineOf?.(l.leg.chainId, l.safe)
+      return engine ? { ...l.leg, engine } : l.leg
+    }
+    return buildMoneyMap([home, ...legs.map(peerEngine), ...unread], inFlight)
   }
 
   /**

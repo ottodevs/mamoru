@@ -43,6 +43,12 @@ const twoNetworks = (placed: bigint, base: bigint, other: bigint, engine: Partia
   return { ...f, money: { ...f.money!, totalUsdc: (placed + base + other).toString(), chains: [{ ...chain, idle: idleOf(base) }, { ...chain, chainId: 143, positions: [], idle: idleOf(other), totalUsdc: other.toString() }] } }
 }
 
+/** `twoNetworks`, with the engine view the other network's operator gave (the home operator leaves it out when it is stale). */
+const withPeer = (f: FundingView, peer: { waiting?: Engine['waiting']; savingsWait?: Engine['savingsWait']; vaultMinUsdc?: string } | null): FundingView => ({
+  ...f,
+  money: { ...f.money!, chains: f.money!.chains.map((c) => (c.chainId === 143 && peer ? { ...c, engine: { ...peer, asOf: new Date(2026, 11, 30, 12, 40).toISOString() } } : c)) },
+})
+
 export type StatusCase = { name: string; f: FundingView; rejoin?: string; after: string | null; /** Substrings the idle note under Positions must have (and the first, never the others). */ note?: string[]; notNote?: string[] }
 
 export const CASES: StatusCase[] = [
@@ -117,6 +123,13 @@ export const CASES: StatusCase[] = [
   { name: 'a renewal of 40.00 and 0.05 held now: the sentence stays, without the amount', f: account(95n * U, 50_000n, { waiting: [wait('DECIDE_WAIT_RENEWAL', 40n * U)] }), after: 'Mamoru waits for your approval. Next check at 12:53.' },
   { name: 'a wait of 12.00 on Base, 2.00 left there after a withdrawal, 1.00 on another network: Base\'s money limits it', f: twoNetworks(80n * U, 2n * U, 1n * U, { waiting: [wait('DECIDE_WAIT_GAS', 12n * U)] }), after: 'Your money is working. 2.00 USDC waits until moving it is worth the gas. Next check at 12:53.' },
   { name: 'a renewal of 12.00 on Base, 2.00 left there, 1.00 on another network: Base\'s money limits it', f: twoNetworks(80n * U, 2n * U, 1n * U, { waiting: [wait('DECIDE_WAIT_RENEWAL', 12n * U)] }), after: '2.00 USDC waits for your approval. Next check at 12:53.' },
+  // otto/mamoru#659: the other network's idle money, by what its own operator said.
+  { name: 'Monad: 5.00 idle there, its operator says gas; Base has 2.00 under no reason', f: withPeer(twoNetworks(80n * U, 2n * U, 5n * U, {}), { waiting: [wait('DECIDE_WAIT_GAS', 5n * U, 'pool:WMON/USDC/3000')] }), after: '5.00 USDC waits until moving it is worth the gas. Next check at 12:53.' },
+  { name: 'Monad: the same 5.00 with 2.00 on Base, its view left out (stale, or an older peer): all 7.00 not placed yet', f: withPeer(twoNetworks(80n * U, 2n * U, 5n * U, {}), null), after: '7.00 USDC is not placed yet. Next check at 12:53.' },
+  { name: 'Monad: a wait of 12.00 said, 3.00 held there now: never more than it holds', f: withPeer(twoNetworks(80n * U, 0n, 3n * U, {}), { waiting: [wait('DECIDE_WAIT_DEPTH', 12n * U, 'pool:USDC/WMON/3000')] }), after: "Your money is working. 3.00 USDC waits because USDC/WMON can't take more right now. Next check at 12:53." },
+  { name: 'Monad: 0.40 idle under its 1.00 vault minimum, under Positions too', f: withPeer(twoNetworks(80n * U, 0n, 400_000n, {}), { vaultMinUsdc: U.toString() }), after: 'Your money is working. 0.40 USDC waits to reach the 1.00 minimum. Next check at 12:53.', note: ['Idle 0.40 USDC waits to reach the 1.00 USDC minimum.'] },
+  { name: 'Monad: 0.66 of collected fees under its sweep minimum, named under Positions', f: withPeer(twoNetworks(80n * U, 0n, 660_000n, {}), { savingsWait: { pendingUsdc: '660000', floorUsdc: U.toString() } }), after: 'Your money is working. 0.66 USDC waits to reach the 1.00 minimum. Next check at 12:53.', note: ['0.66 USDC of collected fees waits to reach 1.00 USDC, then goes to savings.'] },
+  { name: 'both networks: Base waits 3.00 for gas, Monad 5.00 for depth: the larger is the line', f: withPeer(twoNetworks(80n * U, 3n * U, 5n * U, { waiting: [wait('DECIDE_WAIT_GAS', 3n * U)] }), { waiting: [wait('DECIDE_WAIT_DEPTH', 5n * U, 'pool:USDC/WMON/3000')] }), after: "5.00 USDC waits because USDC/WMON can't take more right now. Next check at 12:53." },
   { name: 'cbBTC outside a position in a view with no idle list', f: { ...account(80n * U, 0n), idle: undefined, cbbtc: '1000' }, after: null },
   { name: 'no next check, only the last one', f: account(95n * U, 5n * U, { nextReviewAt: null, reviewedAt: new Date(2026, 11, 30, 12, 5).toISOString() }), after: 'Your money is working. 5.00 USDC is not placed yet. Checked at 12:05.' },
 ]

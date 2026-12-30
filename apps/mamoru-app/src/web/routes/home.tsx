@@ -1002,17 +1002,59 @@ function ledger(f: FundingView, rejoin: string | null) {
     if (r >= MIN_ENTRY_USDC) reasons.push({ amount: r, text: homeCopy.waits(usd(r), homeCopy.whyRejoin(pairOf(rejoin))) })
   }
   // The USDC that is left, under the smallest vault deposit, cannot be placed: it waits to reach it.
-  const floorAmt = vaultMin !== null && usdc > 0n && usdc < vaultMin ? usdc : 0n
-  budget -= floorAmt
-  if (floorAmt >= MIN_ENTRY_USDC) reasons.push({ amount: floorAmt, text: homeCopy.waits(usd(floorAmt), homeCopy.whyFloor(usd(vaultMin!))) })
+  const baseFloor = vaultMin !== null && usdc > 0n && usdc < vaultMin ? usdc : 0n
+  budget -= baseFloor
+  const floors: { amount: bigint; min: bigint }[] = baseFloor > 0n ? [{ amount: baseFloor, min: vaultMin! }] : []
+  if (baseFloor >= MIN_ENTRY_USDC) reasons.push({ amount: baseFloor, text: homeCopy.waits(usd(baseFloor), homeCopy.whyFloor(usd(vaultMin!))) })
   if (f.engine?.savingsWait && sav >= MIN_ENTRY_USDC) reasons.push({ amount: sav, text: homeCopy.waits(usd(sav), homeCopy.whyFloor(usd(b.savFloor))) })
-  return { ...b, reasons, budget, floorAmt, hold, waits }
+  // otto/mamoru#659: the other networks, each by what its own engine said lately (the operator leaves the view out when that
+  // review is overdue, or the peer runs older code: then its money is "not placed yet", as it was). The same sentences as Base,
+  // on that network's own idle USDC and never more than it holds now. No limit, no held token and no range move there.
+  const otherFees: { amount: bigint; min: bigint }[] = []
+  for (const c of f.money?.chains ?? []) {
+    if (c.chainId === BASE_SLEEVE.chainId || !c.engine) continue
+    let have = c.idle.reduce((a, t) => a + (t.token === 'USDC' && !t.held ? BigInt(t.amount) : 0n), 0n)
+    const takeC = (a: bigint) => {
+      const t = a < have ? (a < budget ? a : budget) : have < budget ? have : budget
+      have -= t
+      budget -= t
+      return t
+    }
+    const waitsC = (c.engine.waiting ?? []).filter((w) => !w.hold && BigInt(w.amountUsdc) >= MIN_ENTRY_USDC)
+    takeC(waitsC.filter((w) => w.code === 'DECIDE_WAIT_RENEWAL').reduce((a, w) => a + BigInt(w.amountUsdc), 0n))
+    const byWhyC = new Map<string, bigint>()
+    for (const w of waitsC) {
+      const why = w.code === 'DECIDE_WAIT_RENEWAL' ? null : whyOfWait(w.code, w.pool)
+      if (why) byWhyC.set(why, (byWhyC.get(why) ?? 0n) + BigInt(w.amountUsdc))
+    }
+    for (const [why, sum] of byWhyC) {
+      const amount = takeC(sum)
+      if (amount >= MIN_ENTRY_USDC) reasons.push({ amount, text: homeCopy.waits(usd(amount), why) })
+    }
+    const sw = c.engine.savingsWait
+    if (sw && /^\d+$/.test(sw.pendingUsdc) && /^\d+$/.test(sw.floorUsdc)) {
+      const fees = takeC(BigInt(sw.pendingUsdc))
+      if (fees > 0n) otherFees.push({ amount: fees, min: BigInt(sw.floorUsdc) })
+      if (fees >= MIN_ENTRY_USDC) reasons.push({ amount: fees, text: homeCopy.waits(usd(fees), homeCopy.whyFloor(usd(BigInt(sw.floorUsdc)))) })
+    }
+    const vmC = c.engine.vaultMinUsdc
+    const minC = vmC !== undefined && /^\d+$/.test(vmC) && BigInt(vmC) > 0n ? BigInt(vmC) : null
+    if (minC !== null && have > 0n && have < minC) {
+      const floorC = takeC(have)
+      floors.push({ amount: floorC, min: minC })
+      if (floorC >= MIN_ENTRY_USDC) reasons.push({ amount: floorC, text: homeCopy.waits(usd(floorC), homeCopy.whyFloor(usd(minC))) })
+    }
+  }
+  const floorAmt = floors.reduce((a, x) => a + x.amount, 0n)
+  const otherFeesAmt = otherFees.reduce((a, x) => a + x.amount, 0n)
+  return { ...b, reasons, budget, floorAmt, floors, otherFees, otherFeesAmt, hold, waits }
 }
 
 /** The figures the idle note under Positions names, the same as the status line's (`rejoin`: the pool of a recent range move). */
 export function idleFacts(f: FundingView, rejoin: string | null = null) {
   const b = basics(f)
-  return { sav: b.sav, savFloor: b.savFloor, overAmt: b.overAmt, cap: b.cap, vaultMin: b.vaultMin, floorAmt: ledger(f, rejoin).floorAmt }
+  const l = ledger(f, rejoin)
+  return { sav: b.sav, savFloor: b.savFloor, overAmt: b.overAmt, cap: b.cap, vaultMin: b.vaultMin, floorAmt: l.floorAmt, floors: l.floors, otherFees: l.otherFees, otherFeesAmt: l.otherFeesAmt }
 }
 
 /**
@@ -1057,7 +1099,7 @@ export function engineStatus(f: FundingView, rejoin: string | null = null): Engi
   }
   if (overAmt > 0n) return { line: homeCopy.overLimit(usd(overAmt), cap), tier: 'waiting' }
 
-  const { reasons, budget, floorAmt, hold, waits } = ledger(f, rejoin)
+  const { reasons, budget, floorAmt, otherFeesAmt, hold, waits } = ledger(f, rejoin)
   // What the money map lists in flight (only its rows; a gap the map does not explain is not called a transfer).
   const moving = (f.money?.inFlight ?? []).filter((t) => t.stage !== 'failed' && t.stage !== 'minted' && /^\d+$/.test(t.amountUsdc)).reduce((a, t) => a + BigInt(t.amountUsdc), 0n)
   if (moving >= MIN_ENTRY_USDC) reasons.push({ amount: moving, text: homeCopy.waits(usd(moving), homeCopy.whyBridge) })
@@ -1095,7 +1137,7 @@ export function engineStatus(f: FundingView, rejoin: string | null = null): Engi
   if (!main && !plain && (f.positions.length === 0 || unlisted) && idle < MIN_ENTRY_USDC && waits.length === 0 && !hold) return null
   if (!main && !plain && unlisted) return null
   // otto/mamoru#655 (Ot, 30 Dec): what waits under a savings minimum is not apart: it cannot be placed yet.
-  const exempt = sav + floorAmt
+  const exempt = sav + floorAmt + otherFeesAmt
   const apart = total - placed > exempt ? total - placed - exempt : 0n
   const working = f.positions.length > 0 && !out && !unlisted && apart * 100n <= total * 5n
   const line = joined(working ? homeCopy.mostlyWorking : '', reasonLine, check)
@@ -1131,18 +1173,19 @@ export function IdleNote({ s, monad = false, gasWei, facts }: { s: Split; monad?
   // minimum is told only for Base's USDC that is left under it, never for money that waits for gas, an approval or the limit.
   const sav = facts ? facts.sav : 0n
   const savShown = sav >= DUST_USDC
-  const floorShown = facts !== undefined && facts.floorAmt >= DUST_USDC
+  const floorsShown = (facts?.floors ?? []).filter((x) => x.amount >= DUST_USDC)
+  const feesShown = (facts?.otherFees ?? []).filter((x) => x.amount >= DUST_USDC)
   const overShown = facts !== undefined && facts.overAmt >= DUST_USDC
-  const rest = s.idle - sav - (floorShown ? facts!.floorAmt : 0n) - (overShown ? facts!.overAmt : 0n)
+  const rest = s.idle - sav - (facts?.floorAmt ?? 0n) - (facts?.otherFeesAmt ?? 0n) - (overShown ? facts!.overAmt : 0n)
   const idleShown = rest >= DUST_USDC || unpriced.length > 0
-  if (!idleShown && !gasLine && !savShown && !floorShown && !overShown) return null
+  if (!idleShown && !gasLine && !savShown && floorsShown.length === 0 && feesShown.length === 0 && !overShown) return null
   return (
     <div className="wc-idle" data-testid="idle-note">
-      {floorShown ? (
-        <p className="wc-idle-l1" data-testid="idle-floor">
-          <MaskText text={homeCopy.idleFloor(usd(facts!.floorAmt), usd(facts!.vaultMin!))} amount={usd(facts!.floorAmt)} />
+      {floorsShown.map((x) => (
+        <p key={`floor-${x.min}`} className="wc-idle-l1" data-testid="idle-floor">
+          <MaskText text={homeCopy.idleFloor(usd(x.amount), usd(x.min))} amount={usd(x.amount)} />
         </p>
-      ) : null}
+      ))}
       {overShown ? (
         <p className="wc-idle-l1" data-testid="idle-over">
           <MaskText text={homeCopy.overLimit(usd(facts!.overAmt), facts!.cap)} amount={usd(facts!.overAmt)} />
@@ -1154,6 +1197,11 @@ export function IdleNote({ s, monad = false, gasWei, facts }: { s: Split; monad?
           {homeCopy.idleWaits}
         </p>
       ) : null}
+      {feesShown.map((x) => (
+        <p key={`fees-${x.min}`} className="wc-idle-l1" data-testid="savings-wait-other">
+          <MaskText text={homeCopy.savingsWait(usd(x.amount), usd(x.min))} amount={usd(x.amount)} />
+        </p>
+      ))}
       {savShown ? (
         <p className="wc-idle-l1" data-testid="savings-wait">
           <MaskText text={homeCopy.savingsWait(usd(sav), usd(facts!.savFloor))} amount={usd(sav)} />

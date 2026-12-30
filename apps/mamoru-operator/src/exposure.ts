@@ -184,7 +184,62 @@ export function coversAsked(had: Covered | undefined, want: Covered | undefined)
  * What GET /internal/exposure/<address> answers. Amounts are base-unit strings. otto/mamoru#355: `releases` (a remote
  * Safe's operator) and `returns` (the home's), both optional: a peer on older code sends neither and ignores both.
  */
-export type ExposureWire = { chainId: number; address: string; block: string; idleUsdc: string; placedUsdc: string; active: boolean; releases?: ReleaseWire[]; returns?: string[]; capUsdc?: string; feeCollectedUsdc?: string }
+/**
+ * otto/mamoru#659: what a peer's engine said at its last review, for the screen only (never a decision, never a hash). `ageMs`:
+ * how long ago that review ran, on the peer's own clock; `dueInMs`: when its next one is due, from now (null: none scheduled).
+ * Optional on the wire: a peer on older code sends none, and a malformed one is dropped without failing the read.
+ */
+export type EngineWire = { ageMs: number; dueInMs: number | null; waiting?: { bucket: string; pool: string | null; code: string; amountUsdc: string; hold?: 'buy' | 'sell'; keptUsdc?: string }[]; savingsWait?: { pendingUsdc: string; floorUsdc: string }; vaultMinUsdc?: string }
+/** A peer's review more than this late is not shown as current (its engine may be stopped or stuck). */
+export const PEER_ENGINE_OVERDUE_MS = 60_000
+const MAX_WAITING = 20
+const WORDS = /^[A-Za-z0-9_:/.\-]{1,80}$/
+
+/** The engine part of a peer's answer, or undefined when absent or malformed (never throws: it must not fail the read). */
+export function engineWireOf(raw: unknown): EngineWire | undefined {
+  const e = raw as Partial<EngineWire> | null | undefined
+  if (!e || typeof e !== 'object') return undefined
+  if (typeof e.ageMs !== 'number' || !Number.isFinite(e.ageMs) || e.ageMs < 0) return undefined
+  if (e.dueInMs !== null && (typeof e.dueInMs !== 'number' || !Number.isFinite(e.dueInMs))) return undefined
+  const out: EngineWire = { ageMs: e.ageMs, dueInMs: e.dueInMs }
+  if (e.waiting !== undefined) {
+    if (!Array.isArray(e.waiting) || e.waiting.length > MAX_WAITING) return undefined
+    const waiting: NonNullable<EngineWire['waiting']> = []
+    for (const x of e.waiting as unknown[]) {
+      const w = x as Record<string, unknown> | null
+      if (!w || typeof w.bucket !== 'string' || !WORDS.test(w.bucket) || typeof w.code !== 'string' || !WORDS.test(w.code) || typeof w.amountUsdc !== 'string' || !UINT.test(w.amountUsdc)) return undefined
+      if (w.pool !== null && (typeof w.pool !== 'string' || !WORDS.test(w.pool))) return undefined
+      if (w.hold !== undefined && w.hold !== 'buy' && w.hold !== 'sell') return undefined
+      if (w.keptUsdc !== undefined && (typeof w.keptUsdc !== 'string' || !UINT.test(w.keptUsdc))) return undefined
+      waiting.push({ bucket: w.bucket, pool: w.pool as string | null, code: w.code, amountUsdc: w.amountUsdc, ...(w.hold ? { hold: w.hold as 'buy' | 'sell' } : {}), ...(w.keptUsdc !== undefined ? { keptUsdc: w.keptUsdc as string } : {}) })
+    }
+    out.waiting = waiting
+  }
+  if (e.savingsWait !== undefined) {
+    const sw = e.savingsWait as Partial<NonNullable<EngineWire['savingsWait']>> | null
+    if (!sw || typeof sw.pendingUsdc !== 'string' || !UINT.test(sw.pendingUsdc) || typeof sw.floorUsdc !== 'string' || !UINT.test(sw.floorUsdc)) return undefined
+    out.savingsWait = { pendingUsdc: sw.pendingUsdc, floorUsdc: sw.floorUsdc }
+  }
+  if (e.vaultMinUsdc !== undefined) {
+    if (typeof e.vaultMinUsdc !== 'string' || !UINT.test(e.vaultMinUsdc)) return undefined
+    out.vaultMinUsdc = e.vaultMinUsdc
+  }
+  return out
+}
+
+/**
+ * The view of a peer's engine as the screen may read it at `now`, or undefined when it must not be told as current: the peer's
+ * review is more than a minute overdue (or none is scheduled), so what it said may be old. `asOf`: when that review ran, by
+ * the age the peer gave and the time this operator has held the answer.
+ */
+export function peerEngineView(held: { at: number; wire: EngineWire }, now: number): (Omit<EngineWire, 'ageMs' | 'dueInMs'> & { asOf: string }) | undefined {
+  const elapsed = Math.max(0, now - held.at)
+  const { ageMs, dueInMs, ...view } = held.wire
+  if (dueInMs === null || dueInMs - elapsed < -PEER_ENGINE_OVERDUE_MS) return undefined
+  return { ...view, asOf: new Date(now - (ageMs + elapsed)).toISOString() }
+}
+
+export type ExposureWire = { chainId: number; address: string; block: string; idleUsdc: string; placedUsdc: string; active: boolean; releases?: ReleaseWire[]; returns?: string[]; capUsdc?: string; feeCollectedUsdc?: string; engine?: EngineWire }
 
 export type PeerRead = { ok: true; chains: ChainExposure[] } | { ok: false; chainId: number }
 
@@ -233,6 +288,12 @@ export class PeerExposure {
    */
   private readonly cache = new Map<string, CacheEntry[]>()
   private readonly inFlight = new Map<string, { covered?: Covered; p: Promise<PeerRead> }>()
+  /**
+   * otto/mamoru#659: the engine part of each peer's last answer, by chain and Safe, kept apart from the exposure: it is read by
+   * the money map for the screen, and no decision, total or hash ever sees it. When this operator received it (`at`) lets the
+   * age be told later; nothing here makes a call.
+   */
+  private readonly engines = new Map<string, { at: number; wire: EngineWire }>()
 
   constructor(
     readonly peers: readonly PeerOperator[],
@@ -260,6 +321,12 @@ export class PeerExposure {
       if (!best || c.done > best.done) best = c
     }
     return best?.value
+  }
+
+  /** What the peer on `chainId` said of its engine for `address` at its last answer, as the screen may read it now. */
+  engineOf(chainId: number, address: string): ReturnType<typeof peerEngineView> {
+    const held = this.engines.get(`${chainId}:${address.toLowerCase()}`)
+    return held ? peerEngineView(held, this.now()) : undefined
   }
 
   /** Keeps `e` beside the answers it does not supersede (see `cache`); at most CACHE_PER_SAFE, the oldest dropped. */
@@ -350,6 +417,11 @@ export class PeerExposure {
         console.log(`[peer] chain ${peer.chainId} exposure read malformed (releases, returns or cap)`)
         return null
       }
+      // The engine part is for the screen: a malformed one is dropped, the read stands; none clears what an older answer said.
+      const engine = engineWireOf(w.engine)
+      const engineKey = `${peer.chainId}:${address}`
+      if (engine) this.engines.set(engineKey, { at: this.now(), wire: engine })
+      else this.engines.delete(engineKey)
       return { chainId: peer.chainId, idleUsdc: BigInt(w.idleUsdc), placedUsdc: BigInt(w.placedUsdc), active: w.active, at: { safe: address, block: BigInt(w.block) }, ...lists, ...(w.capUsdc !== undefined ? { capUsdc: BigInt(w.capUsdc) } : {}), ...feeOf(peer.chainId, w) }
     } catch (e) {
       // Fixed text only: an error may quote the URL.
