@@ -9,10 +9,12 @@
 //
 // The chain decides every step. A read that fails changes nothing. A request that is gone ends its entry only when the
 // read is not behind it: the module's nonce moves when a request lands and never goes back, so a read whose nonce is below
-// the one seen with the request is a lagging node, not a cancel. Gone with the owners set to the request's new owners is
-// `finalized`; gone with any other owners is `cancelled`. An end is for good once a final block shows it (`final`): until then
-// the block that had it can still be dropped, and a later read that shows the request waiting opens its entry again.
-import { getAddress, isAddressEqual, type PublicClient } from 'viem'
+// the one seen with the request is a lagging node, not a cancel. How it ended is told by the module's own events for that Safe and
+// that request, and by nothing else: owners change after a finalize too, and look then like those of a cancel. Without those events
+// it is `ended`: gone, and not known how. That is told, asked again on every pass and never taken for a cancel. The owners can only
+// raise an alert of their own. An end is for good once the block of its event is final (`final`): until then that block can still be
+// replaced, and then its entry is open again.
+import { getAbiItem, getAddress, isAddressEqual, type Hex, type PublicClient } from 'viem'
 import { aggregateReads, contractRead, multicall3Of } from '@mamoru/rpc'
 import type { Address } from '@mamoru/domain'
 import { safeAbi, type Registry } from '@mamoru/registry'
@@ -21,6 +23,8 @@ import { RECOVERY_MODULE, recoveryModules, socialRecoveryModuleAbi, unknownModul
 
 /** How long an ended request stays listed (the Worker edits its alert and closes the banner from it). */
 export const RECOVERY_WATCH_KEEP_MS = 30 * 24 * 60 * 60_000
+
+export type EndBlock = { block: number; hash: string }
 
 /** One recovery request seen on chain for a Safe of an account. */
 export type WatchedRecovery = {
@@ -37,36 +41,80 @@ export type WatchedRecovery = {
   /** otto/mamoru#615: the recovery module it waits on (absent: an entry of a version that knew one). */
   module?: string
   firstSeenAt: string
-  status: 'pending' | 'cancelled' | 'finalized'
+  /** `ended`: it is gone from the chain, and its module's events have not said how yet. */
+  status: 'pending' | 'ended' | 'cancelled' | 'finalized'
   endedAt?: string
-  /** A final block shows the end: no later read opens it again. */
+  /** The owners the Safe had while it waited (absent: an entry of a version that did not keep them). */
+  owners?: string[]
+  /** The latest block when it was last seen to wait, and when it was first seen gone: its events are between the two. */
+  waitedIn?: number
+  goneIn?: number
+  /** The block of the event that says how it ended. */
+  endedIn?: EndBlock
+  /** That block is final: no later read opens it again, nor says another end. */
   final?: true
+  /** An end that was told of it, in a block that was replaced since, and when that was seen. */
+  undone?: { told: RecoveryEnd['how']; at: string }
   /** Mamoru relayed it (the recovery file through the app, guardian-recovery.ts): the account's own record names it. */
   ours: boolean
 }
 
-export type WatchEvent = { kind: 'started' | 'waits again' | 'cancelled' | 'finalized'; entry: WatchedRecovery }
+/** How a request ended, by an event of its module, and the block that holds it. */
+export type RecoveryEnd = { how: 'cancelled' | 'finalized'; in: EndBlock }
+
+export type WatchEvent = { kind: 'started' | 'waits again' | 'ended' | 'cancelled' | 'finalized'; entry: WatchedRecovery }
 
 const sameSet = (a: readonly string[], b: readonly string[]) =>
   a.length === b.length && a.every((x) => b.some((y) => isAddressEqual(x as Address, y as Address)))
 
 const sameRequest = (e: WatchedRecovery, r: RecoveryRequest) => e.executeAfter === r.executeAfter.toString() && e.newThreshold === r.newThreshold.toString() && sameSet(e.newOwners, r.newOwners)
 
-/** How an entry that is no longer on chain ended, from the Safe as read now. */
-function ending(e: WatchedRecovery, r: Extract<GuardianRead, { kind: 'safe' }>): 'cancelled' | 'finalized' {
-  return sameSet(r.owners, e.newOwners) && r.threshold.toString() === e.newThreshold ? 'finalized' : 'cancelled'
-}
+/** Still to be read: it waits, or it is gone and how it ended is not known. */
+export const openEntry = (e: Pick<WatchedRecovery, 'status'>): boolean => e.status === 'pending' || e.status === 'ended'
 
-/** How long after its end an entry is asked about at a final block: far more than a chain takes. A node that keeps no state that old never says. */
+/** How long after its end an entry's block is asked about: far more than a chain takes to have it final. */
 export const RECOVERY_FINAL_ASK_MS = 24 * 60 * 60_000
 
+/** The module's events about a request: that it landed, that it was cancelled, that it changed the owners. */
+export const RECOVERY_EVENTS = (['RecoveryExecuted', 'RecoveryCanceled', 'RecoveryFinalized'] as const).map((name) => getAbiItem({ abi: socialRecoveryModuleAbi, name }))
+
+/** Chain time on each side of where a request was last seen to wait and first seen gone, that its events are read in: a node can be behind another. */
+export const RECOVERY_EVENTS_MARGIN_S = 300
+/** The same, back from where it was seen gone, for one that a version from before kept without a mark of where it waited: more than an operator takes to be replaced. */
+export const RECOVERY_EVENTS_UNMARKED_S = 3600
+
+export type ModuleEvent = { address: Address; eventName?: string; args?: { wallet?: Address; nonce?: bigint; executeAfter?: bigint }; blockNumber: bigint | null; blockHash: Hex | null }
+
 /**
- * What the Safe, read at a final block, says of an entry that ended: how, for good. Null: that block is from before the end (or from
- * before the request), or it was not read.
+ * How `e` ended, by its module's events for this Safe and for its nonce; null when none of them says so. The module's nonce read with
+ * the request has moved past the request's own; the event of its landing, when it is among them, has it exactly.
  */
-export function endedForGood(e: WatchedRecovery, r: GuardianRead): 'cancelled' | 'finalized' | null {
-  if (r.kind !== 'safe' || r.recoveryNonce < BigInt(e.recoveryNonce) || (r.request && sameRequest(e, r.request))) return null
-  return ending(e, r)
+export function endInEvents(e: WatchedRecovery, events: readonly ModuleEvent[]): RecoveryEnd | null {
+  const mine = events.filter((l) => isAddressEqual(l.address, watchedModule(e)) && !!l.args?.wallet && isAddressEqual(l.args.wallet, e.safe as Address))
+  const landed = mine.filter((l) => l.eventName === 'RecoveryExecuted')
+  const mineLanded = landed.findLast((l) => l.args!.executeAfter === BigInt(e.executeAfter))
+  const own = mineLanded?.args!.nonce ?? BigInt(e.recoveryNonce) - 1n
+  // Another request landed with it: the nonce that was read with this one was of a later block, and that one's end is not this one's.
+  if (!mineLanded && landed.some((l) => l.args!.nonce === own)) return null
+  const end = mine.findLast((l) => l.args!.nonce === own && (l.eventName === 'RecoveryCanceled' || l.eventName === 'RecoveryFinalized'))
+  if (!end || end.blockNumber === null || end.blockHash === null) return null
+  return { how: end.eventName === 'RecoveryFinalized' ? 'finalized' : 'cancelled', in: { block: Number(end.blockNumber), hash: end.blockHash } }
+}
+
+/**
+ * What the owners say against the end its events tell, in words; null when nothing. It decides nothing: they are those of a block
+ * after it, and can have changed since.
+ */
+export function ownersAgainst(e: WatchedRecovery, how: RecoveryEnd['how'], r: Extract<GuardianRead, { kind: 'safe' }>): string | null {
+  if (how === 'cancelled') return sameSet(r.owners, e.newOwners) && r.threshold.toString() === e.newThreshold ? 'the Safe has the owners it asked for' : null
+  const is = (list: readonly string[]) => (o: string) => list.some((x) => isAddressEqual(x as Address, o as Address))
+  return e.owners?.some((o) => !is(e.newOwners)(o) && is(r.owners)(o)) ? 'an owner it takes out is on the Safe' : null
+}
+
+/** The block of its end is no longer the chain's: open again, until a read and its events say what is true now. */
+export function undoEnd(e: WatchedRecovery, nowMs: number): WatchedRecovery {
+  const { endedAt: _, endedIn: __, ...rest } = e
+  return { ...rest, status: 'pending', undone: { told: e.status as RecoveryEnd['how'], at: new Date(nowMs).toISOString() } }
 }
 
 /** The module an entry waits on. */
@@ -76,52 +124,61 @@ export const watchedModule = (e: Pick<WatchedRecovery, 'module'>): Address => ge
  * One read of one Safe, on one recovery module, against what the watch holds for it there. Pure: returns the entries to keep
  * and what changed. `ours` says whether a request on chain is the one the account's relayed record names. `waitOf`: the wait of a
  * module, in seconds, once its code was read; undefined before, or when it is not the pinned one. A date is put right once it is known.
+ * `head`: the latest block. How a request that is gone ended is not for a read to say: it is `ended` here, and its events tell.
+ * `stands`: the block of an entry's end was read just now and is the chain's.
  */
 export function stepWatch(
   prev: readonly WatchedRecovery[],
   read: GuardianRead,
-  at: { chainId: number; safe: Address; waitOf: (module: Address) => number | undefined; nowMs: number; ours: (r: RecoveryRequest) => boolean },
+  at: { chainId: number; safe: Address; waitOf: (module: Address) => number | undefined; nowMs: number; ours: (r: RecoveryRequest) => boolean; head?: number; stands?: (e: WatchedRecovery) => boolean },
 ): { next: WatchedRecovery[]; events: WatchEvent[]; changed: boolean } {
   const iso = new Date(at.nowMs).toISOString()
   let next = prev.map((e) => ({ ...e }))
   const events: WatchEvent[] = []
   let changed = false
   // Ended entries are dropped once old enough, whatever the read says.
-  const kept = next.filter((e) => e.status === 'pending' || !e.endedAt || at.nowMs - Date.parse(e.endedAt) < RECOVERY_WATCH_KEEP_MS)
+  const kept = next.filter((e) => openEntry(e) || !e.endedAt || at.nowMs - Date.parse(e.endedAt) < RECOVERY_WATCH_KEEP_MS)
   if (kept.length !== next.length) {
     next = kept
     changed = true
   }
   if (read.kind !== 'safe') return { next, events, changed }
   const here = (e: WatchedRecovery) => e.chainId === at.chainId && isAddressEqual(e.safe as Address, at.safe) && isAddressEqual(watchedModule(e), read.module)
-  const pending = next.find((e) => e.status === 'pending' && here(e))
   const req = read.request
   const wait = at.waitOf(read.module)
   const began = (due: bigint) => (wait === undefined ? undefined : due > BigInt(wait) ? due - BigInt(wait) : 0n)
-  if (pending && req && sameRequest(pending, req)) {
+  const open = next.filter((e) => openEntry(e) && here(e))
+  const waits = req && open.find((e) => sameRequest(e, req))
+  // The read must not be behind: it no longer shows a request, or shows another one, or one from before with the nonce of then.
+  if (open.some((e) => read.recoveryNonce < BigInt(e.recoveryNonce))) return { next, events, changed }
+  for (const e of open) {
+    if (e === waits || e.status === 'ended') continue
+    Object.assign(e, { status: 'ended', endedAt: iso, ...(at.head === undefined ? {} : { goneIn: at.head }) })
+    events.push({ kind: 'ended', entry: { ...e } })
+    changed = true
+  }
+  if (waits) {
     const ours = at.ours(req)
-    const startedAt = began(req.executeAfter)?.toString() ?? pending.startedAt
-    if (ours !== pending.ours || startedAt !== pending.startedAt) {
-      Object.assign(pending, { ours, startedAt })
+    const startedAt = began(req.executeAfter)?.toString() ?? waits.startedAt
+    // While it waits the nonce is one and the same: the lower one there was is of a node that was behind.
+    const recoveryNonce = read.recoveryNonce.toString()
+    const again = waits.status === 'ended' || !!waits.undone
+    if (again || ours !== waits.ours || startedAt !== waits.startedAt || recoveryNonce !== waits.recoveryNonce || (at.head ?? waits.waitedIn) !== waits.waitedIn || !sameSet(read.owners, waits.owners ?? [])) {
+      Object.assign(waits, { status: 'pending', ours, startedAt, recoveryNonce, owners: read.owners.map((o) => getAddress(o)), ...(at.head === undefined ? {} : { waitedIn: at.head }) })
+      for (const k of ['endedAt', 'goneIn', 'undone'] as const) delete waits[k]
+      if (again) events.push({ kind: 'waits again', entry: { ...waits } })
       changed = true
     }
     return { next, events, changed }
   }
-  if (pending) {
-    // The read must not be behind the request it no longer shows (or shows replaced).
-    if (read.recoveryNonce < BigInt(pending.recoveryNonce)) return { next, events, changed }
-    const how = ending(pending, read)
-    pending.status = how
-    pending.endedAt = iso
-    events.push({ kind: how, entry: { ...pending } })
-    changed = true
-  }
-  const was = req && next.find((e) => e.status !== 'pending' && here(e) && sameRequest(e, req))
+  const was = req && next.find((e) => !openEntry(e) && here(e) && sameRequest(e, req))
   if (was) {
-    // One request, one entry. Ended in a final block, this read is of a node that is behind.
-    if (was.final) return { next, events, changed }
-    was.status = 'pending'
-    delete was.endedAt
+    // One request, one entry. The block of its end is the chain's, or a version from before ended it: this read is of a node that is behind.
+    // Not when the nonce has moved: it is another one, made in the same second for the same owners.
+    if (read.recoveryNonce <= BigInt(was.recoveryNonce) && (was.final || !was.endedIn || at.stands?.(was))) return { next, events, changed }
+    Object.assign(was, { status: 'pending', recoveryNonce: read.recoveryNonce.toString() })
+    delete was.final
+    for (const k of ['endedAt', 'endedIn', 'goneIn'] as const) delete was[k]
     events.push({ kind: 'waits again', entry: { ...was } })
     return { next, events, changed: true }
   }
@@ -137,6 +194,8 @@ export function stepWatch(
       startedAt: startedAt.toString(),
       recoveryNonce: read.recoveryNonce.toString(),
       module: read.module,
+      owners: read.owners.map((o) => getAddress(o)),
+      ...(at.head === undefined ? {} : { waitedIn: at.head }),
       firstSeenAt: iso,
       status: 'pending',
       ours: at.ours(req),
@@ -232,5 +291,17 @@ export type RecoveriesView = {
   /** When the last full pass over every account ended; null before the first one. */
   passAt: string | null
   /** `checkedAt`: the last full read of that Safe on the entry's module that succeeded, this boot (null before one); for a pending entry it is when the chain last showed it pending. */
-  requests: (WatchedRecovery & { accountKey: string; checkedAt: string | null })[]
+  requests: ReportedEntry[]
+}
+export type ReportedEntry = Omit<WatchedRecovery, 'status' | 'waitedIn' | 'goneIn' | 'undone'> & { status: Exclude<WatchedRecovery['status'], 'ended'>; accountKey: string; checkedAt: string | null }
+
+/**
+ * An entry as the Worker is told it. One that is gone and not known how still waits for it: its notice and its card stay, dated by the
+ * last read that showed it waiting, which the Worker has. The date of an end that did not stay is what opens again a row it closed.
+ */
+export function reportedEntry(e: WatchedRecovery, accountKey: string, checkedAt: string | null): ReportedEntry {
+  const { waitedIn: _, goneIn: __, undone, status, endedAt, ...rest } = e
+  if (status === 'pending') return { ...rest, status, accountKey, checkedAt: undone?.at ?? checkedAt }
+  if (status === 'ended') return { ...rest, status: 'pending', accountKey, checkedAt: undone?.at ?? null }
+  return { ...rest, status, ...(endedAt === undefined ? {} : { endedAt }), accountKey, checkedAt }
 }

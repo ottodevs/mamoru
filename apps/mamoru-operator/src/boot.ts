@@ -1303,7 +1303,7 @@ export async function bootOperator(o: BootOptions) {
     }
     if (chainId === BASE_CHAIN_ID) teamSafe?.chains.push({ chainId: ETHEREUM_CHAIN_ID, client: l1 as unknown as PublicClient, registry: registryFor(ETHEREUM_CHAIN_ID) })
     const enabledFor = (accountKey: string) => settings?.forAccount(accountKey).settings.bridgeOut?.enabled === true
-    const l1Relayer = new Relayer(relayerKey, l1, l1Url, ETHEREUM_CHAIN_ID, o.shadow ? SHADOW_REFUSAL : null, noncePeers([o.l1RpcUrl, ...l1Trusted, ...l1Fallbacks]))
+    const l1Relayer = new Relayer(relayerKey, l1, l1Url, ETHEREUM_CHAIN_ID, o.shadow ? SHADOW_REFUSAL : null, noncePeers([o.l1RpcUrl, ...l1Trusted, ...l1Fallbacks], isLoopback(o.l1RpcUrl)))
     relayers.push(l1Relayer)
     // #180: with an ERC-20 paymaster the account pays its own gas in USDC. The operator bundles the userOp itself on a
     // second loopback bundler (no ERC-7562 factory-stake rule, so the Safe deploys in initCode): the relayer fronts

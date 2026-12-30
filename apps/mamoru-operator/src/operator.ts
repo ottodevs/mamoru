@@ -97,7 +97,7 @@ import { GuardianRelay, NOT_OFFERED, type GuardianAccount, type GuardianDone, ty
 import { teamSafeAt, teamSafeFor, type TeamSafe } from '@mamoru/account/team-safe'
 import type { TeamSafeReads } from './team-safe.ts'
 import { readGuardian, readRecoveryWait, RecoveryModuleCodeError, recoveryModulePin, RECOVERY_MODULE, waitText, type GuardianClient, type GuardianRead, type GuardianStatusJson, type RecoveryRequest, setUpWaitSeconds } from '@mamoru/account/guardian'
-import { endedForGood, moduleProblem, RECOVERY_FINAL_ASK_MS, stepWatch, watchedModule, watchMany, watchOne, type RecoveriesView, type SafeModules, type WatchEvent, type WatchRead } from './recovery-watch.ts'
+import { endInEvents, moduleProblem, openEntry, ownersAgainst, RECOVERY_EVENTS, RECOVERY_EVENTS_MARGIN_S, RECOVERY_EVENTS_UNMARKED_S, RECOVERY_FINAL_ASK_MS, reportedEntry, stepWatch, undoEnd, watchedModule, watchMany, watchOne, type RecoveriesView, type RecoveryEnd, type WatchedRecovery, type SafeModules, type WatchEvent, type WatchRead } from './recovery-watch.ts'
 import { prepareRemoteGuardian, remoteGuardianAtProvision, remoteGuardianHeld, RemoteGuardianError, submitRemoteGuardian, type RemoteGuardianPorts, type RemoteGuardianView } from './remote-guardian.ts'
 import { GuardianRecoveryRelay, RECOVERY_FINAL_LATE_MS, RECOVERY_NOT_BOUND_EVERY_MS, RECOVERIES_AT_ONCE, RECOVERY_NONCE_LOST_MS, RECOVERY_PASS_LATE_EVERY_MS, RECOVERY_PASS_LATE_MS, RECOVERY_UNSETTLED_MS, type Finalize, type RecoveryPrepareBody, type RecoveryRecord, type RecoveryRequested, type RecoveryRetry, type RecoveryStep, type RecoveryToSign, type SeenAt, type TxStatus } from './guardian-recovery.ts'
 import { endedStands, recoveryStands, type EndedRecovery, type RecoveryStands } from './recovery-progress.ts'
@@ -3797,20 +3797,18 @@ export class Operator {
       logErr('[recovery-watch] batch:', e)
       return new Map<Address, WatchRead>()
     })
+    // One question for the latest block a pass, and only while a request waits or is gone and not known how.
+    let head: Promise<number | undefined> | undefined
+    const headNow = () => (head ??= this.client.getBlockNumber({ cacheTime: 0 }).then(Number).catch(() => undefined))
     // One question for the final block a pass, and only when a request ended a short while ago.
-    let final: Promise<GuardianClient> | undefined
-    const atFinal = () => (final ??= (async (): Promise<GuardianClient> => {
-      const { number: blockNumber } = await this.client.getBlock({ blockTag: 'finalized' })
-      return {
-        readContract: (a) => this.client.readContract({ ...a, blockNumber } as Parameters<PublicClient['readContract']>[0]),
-        getCode: (a) => this.client.getCode({ ...a, blockNumber }),
-      }
-    })())
+    let final: Promise<bigint | null> | undefined
+    const finalNow = () => (final ??= this.client.getBlock({ blockTag: 'finalized' }).then((b) => b.number))
     for (const acc of Object.values(this.store.state.accounts)) {
       if (acc.ctx.chainId !== this.cfg.chainId) continue
       const safe = getAddress(acc.ctx.address) as Address
       const tag = `${acc.accountKey.slice(0, 8)} ${safe}`
-      const prev = acc.recoveryWatch ?? []
+      let next = acc.recoveryWatch ?? []
+      let changed = false
       let modules: SafeModules | null = null
       try {
         const first = batched.get(safe)
@@ -3822,10 +3820,31 @@ export class Operator {
           logErr('[recovery-watch]', `${tag}: whether a recovery waits was not read on ${unread.join(',')}`)
         }
         modules = first?.modules ?? alone?.modules ?? null
-        const pendingOn = prev.filter((e) => e.status === 'pending').map(watchedModule)
+        // First, whether the block that says how each one ended is still the chain's.
+        const stands = new Set<string>()
+        const key = (e: WatchedRecovery) => `${watchedModule(e)} ${e.executeAfter}`
+        for (const [i, e] of next.entries()) {
+          if (openEntry(e) || e.final || !e.endedIn || now() - Date.parse(e.endedAt!) > RECOVERY_FINAL_ASK_MS) continue
+          const { block, hash } = e.endedIn
+          // The final number first: a header read before it could be of a block that was replaced before that height was final.
+          const until = await finalNow().catch(() => null)
+          const there = await this.client.getBlock({ blockNumber: BigInt(block) }).then((b) => b.hash).catch(() => null)
+          if (there === null) {
+            complete = false
+            logErr('[recovery-watch]', `${tag}: block ${block}, where the recovery on ${watchedModule(e)} ended, was not read`)
+            continue
+          }
+          if (there === hash) stands.add(key(e))
+          if (there === hash && (until === null || until < BigInt(block))) continue
+          next = next.with(i, there === hash ? { ...e, final: true } : undoEnd(e, now()))
+          changed = true
+        }
+        const openOn = next.filter(openEntry).map(watchedModule)
         const reads: GuardianRead[] = []
+        const modulesToRead = new Set([...openOn, ...(first?.waiting ?? []), ...(alone?.waiting ?? [])])
+        const at = modulesToRead.size ? await headNow() : undefined
         // With one pending, its module is read in full whatever it holds now; a second request, on another module, is a request too.
-        for (const module of new Set([...pendingOn, ...(first?.waiting ?? []), ...(alone?.waiting ?? [])])) {
+        for (const module of modulesToRead) {
           const read = await readGuardian(this.client as unknown as GuardianClient, safe, this.cfg.registry, module)
           if (read.kind === 'unread') {
             complete = false
@@ -3834,26 +3853,36 @@ export class Operator {
           reads.push(read)
         }
         if (!reads.length) {
-          if (!prev.length) continue
+          if (!next.length) continue
           // Nothing waits and nothing was pending: only ended entries old enough are dropped.
           reads.push({ kind: 'none' })
         }
-        const events: WatchEvent[] = []
-        let next = prev
-        let changed = false
+        let events: WatchEvent[] = []
         for (const read of reads) {
-          const step = stepWatch(next, read, { chainId: this.cfg.chainId, safe, waitOf: (m) => (this.recoveryModulesKnown.has(getAddress(m)) ? recoveryModulePin(m, this.cfg.registry)?.waitSeconds : undefined), nowMs: now(), ours: (r) => this.relayedRecovery(acc, r) })
+          const where: Parameters<typeof stepWatch>[2] = { chainId: this.cfg.chainId, safe, waitOf: (m) => (this.recoveryModulesKnown.has(getAddress(m)) ? recoveryModulePin(m, this.cfg.registry)?.waitSeconds : undefined), nowMs: now(), ours: (r) => this.relayedRecovery(acc, r), head: at, stands: (e) => stands.has(key(e)) }
+          const step = stepWatch(next, read, where)
           next = step.next
           changed ||= step.changed
           events.push(...step.events)
         }
-        for (const e of next) {
-          if (e.status === 'pending' || e.final || now() - Date.parse(e.endedAt!) > RECOVERY_FINAL_ASK_MS) continue
-          const how = endedForGood(e, await atFinal().then((c) => readGuardian(c, safe, this.cfg.registry, watchedModule(e))).catch((): GuardianRead => ({ kind: 'none' })))
-          if (!how) continue
-          if (how !== e.status) events.push({ kind: how, entry: { ...e, status: how } })
-          Object.assign(e, { status: how, final: true })
+        const against: string[] = []
+        for (const [i, e] of next.entries()) {
+          if (e.status !== 'ended') continue
+          const end = await this.recoveryEnd(e)
+          if (typeof end === 'string') {
+            complete = false
+            logErr('[recovery-watch]', `${tag}: how the recovery on ${watchedModule(e)} (due ${e.executeAfter}) ended is not known: ${end}`)
+            continue
+          }
+          const { undone, ...rest } = e
+          const known: WatchedRecovery = { ...rest, status: end.how, endedIn: end.in }
+          next = next.with(i, known)
           changed = true
+          events = events.filter((ev) => ev.kind !== 'ended' || key(ev.entry) !== key(e))
+          if (undone?.told !== end.how) events.push({ kind: end.how, entry: known })
+          const read = reads.find((r) => r.kind === 'safe' && isAddressEqual(r.module, watchedModule(e))) as Extract<GuardianRead, { kind: 'safe' }> | undefined
+          const other = read && ownersAgainst(e, end.how, read)
+          if (other) against.push(`recovery request ${end.how} by its event, but ${other} (look at it on chain) on ${tag} chain ${e.chainId} module ${watchedModule(e)}`)
         }
         if (!changed) continue
         if (next.length) acc.recoveryWatch = next
@@ -3864,8 +3893,10 @@ export class Operator {
           const when = (s: string) => new Date(Number(s) * 1000).toISOString()
           const on = `on ${tag} chain ${e.chainId} module ${watchedModule(e)}`
           if (ev.kind === 'started' || ev.kind === 'waits again') logErr('[alert]', `recovery request ${ev.kind === 'started' ? '' : 'waits again (its end did not stay) '}${on}${e.ours ? ' (relayed by Mamoru)' : ' (NOT relayed by Mamoru)'}: new owners ${e.newOwners.join(',')} after ${when(e.executeAfter)}; the live passkey can cancel until then`)
+          else if (ev.kind === 'ended') logErr('[alert]', `recovery request gone, and not known how it ended (asked again on every pass; look at it on chain) ${on} (due ${when(e.executeAfter)})`)
           else logErr('[alert]', `recovery request ${on} (due ${when(e.executeAfter)}) ${ev.kind}`)
         }
+        for (const l of against) logErr('[alert]', l)
         this.store.save()
       } catch (e) {
         complete = false
@@ -3880,6 +3911,25 @@ export class Operator {
       }
     }
     if (complete) this.recoveryWatchPassAt = new Date(now()).toISOString()
+  }
+
+  /**
+   * otto/mamoru#613: how a request that is gone ended, by its module's own events, from where it was last seen to wait to where it was
+   * first seen gone. One question. A string: they do not say, and why.
+   */
+  private async recoveryEnd(e: WatchedRecovery): Promise<RecoveryEnd | string> {
+    try {
+      // Asked now: the read that no longer had it can be of a block after the one the pass began with.
+      const head = Number(await this.client.getBlockNumber({ cacheTime: 0 }))
+      const margin = Number(this.toBlocks(RECOVERY_EVENTS_MARGIN_S))
+      const gone = e.goneIn ?? head
+      const toBlock = Math.min(gone + margin, head)
+      const fromBlock = Math.max((e.waitedIn ?? gone - Number(this.toBlocks(RECOVERY_EVENTS_UNMARKED_S))) - margin, 0)
+      const events = await this.client.getLogs({ address: watchedModule(e), events: RECOVERY_EVENTS, fromBlock: BigInt(fromBlock), toBlock: BigInt(toBlock) })
+      return endInEvents(e, events) ?? `no event of it in blocks ${fromBlock} to ${toBlock}`
+    } catch (err) {
+      return `its events were not read: ${err instanceof Error ? err.message.split('\n')[0]! : String(err)}`
+    }
   }
 
   /** The registry's recovery modules whose code was read and is the pinned one, this boot. */
@@ -3924,7 +3974,7 @@ export class Operator {
 
   /** otto/mamoru#512: GET /recoveries. Every request the watch holds (pending and recently ended), with its account. */
   recoveriesView(now: () => number = Date.now): RecoveriesView {
-    const requests = Object.values(this.store.state.accounts).flatMap((acc) => (acc.recoveryWatch ?? []).map((e) => ({ ...e, accountKey: acc.accountKey, checkedAt: this.recoveryWatchChecked.get(`${acc.accountKey} ${watchedModule(e)}`) ?? null })))
+    const requests = Object.values(this.store.state.accounts).flatMap((acc) => (acc.recoveryWatch ?? []).map((e) => reportedEntry(e, acc.accountKey, this.recoveryWatchChecked.get(`${acc.accountKey} ${watchedModule(e)}`) ?? null)))
     return { chainId: this.cfg.chainId, generatedAt: new Date(now()).toISOString(), passAt: this.recoveryWatchPassAt, requests }
   }
 

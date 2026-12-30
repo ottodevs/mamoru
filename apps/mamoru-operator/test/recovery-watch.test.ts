@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { decodeFunctionData, encodeFunctionResult, getAddress, isAddressEqual, pad, toFunctionSelector, type Hex, type PublicClient } from 'viem'
+import { createPublicClient, custom, decodeFunctionData, encodeAbiParameters, encodeEventTopics, encodeFunctionResult, getAddress, isAddressEqual, keccak256, pad, toFunctionSelector, toHex, type Hex, type PublicClient } from 'viem'
 import type { AccountContext, Address } from '@mamoru/domain'
 import { address, baseRegistry, ethereumRegistry, monadRegistry, safeAbi, type Registry } from '@mamoru/registry'
 import { POLICIES } from '@mamoru/policy'
@@ -8,7 +8,7 @@ import { multicall3Abi } from '@mamoru/rpc'
 import { Operator, type OperatorConfig } from '../src/operator.ts'
 import type { Relayer } from '../src/relayer.ts'
 import type { AccountState, StateStore } from '../src/state.ts'
-import { moduleProblem, RECOVERY_FINAL_ASK_MS, RECOVERY_WATCH_KEEP_MS, stepWatch } from '../src/recovery-watch.ts'
+import { endInEvents, moduleProblem, ownersAgainst, RECOVERY_EVENTS, RECOVERY_FINAL_ASK_MS, RECOVERY_WATCH_KEEP_MS, stepWatch, undoEnd, type ModuleEvent } from '../src/recovery-watch.ts'
 import { teamSafe } from '@mamoru/account/team-safe'
 import { recoveryModuleCode } from '../../../packages/scenarios/recovery-module/index.ts'
 
@@ -41,8 +41,14 @@ function safeRead(o: { owners?: Address[]; request?: { executeAfter: bigint; new
   } as unknown as GuardianRead
 }
 
-const at = (nowMs = T0, ours = false, known = true) => ({ chainId: 8453, safe: SAFE, waitOf: (m: Address) => (known ? recoveryModulePin(m, baseRegistry)?.waitSeconds : undefined), nowMs, ours: () => ours })
+const at = (nowMs = T0, ours = false, known = true, head?: number) => ({ ...(head === undefined ? {} : { head }), chainId: 8453, safe: SAFE, waitOf: (m: Address) => (known ? recoveryModulePin(m, baseRegistry)?.waitSeconds : undefined), nowMs, ours: () => ours })
+const IN = { block: 100, hash: `0x${'aa'.repeat(32)}` }
 const started = () => stepWatch([], safeRead({ request: { executeAfter: DUE, newOwners: [NEW] } }), at()).next
+/** One that ended: what its event said, in a block that is not final yet. */
+const over = (how: 'cancelled' | 'finalized' = 'cancelled', nowMs = T0 + 60_000) => started().map((e) => ({ ...e, status: how, endedAt: new Date(nowMs).toISOString(), endedIn: IN }))
+type Named = 'RecoveryExecuted' | 'RecoveryCanceled' | 'RecoveryFinalized'
+/** An event of a recovery module about a request with this nonce; `started` was read with the module's nonce at 1, so its own is 0. */
+const event = (eventName: Named, n = 120, o: { nonce?: bigint; wallet?: Address; module?: Address; fork?: string; executeAfter?: bigint } = {}): ModuleEvent => ({ address: o.module ?? RECOVERY_MODULE, eventName, args: { wallet: o.wallet ?? SAFE, nonce: o.nonce ?? 0n, ...(eventName === 'RecoveryExecuted' ? { executeAfter: o.executeAfter ?? DUE } : {}) }, blockNumber: BigInt(n), blockHash: block(n, o.fork).hash })
 
 describe('stepWatch: one entry per request, the chain decides how it ends (#512)', () => {
   test('nothing waits and nothing is held: no change', () => {
@@ -84,37 +90,115 @@ describe('stepWatch: one entry per request, the chain decides how it ends (#512)
     expect(stepWatch(prev, { kind: 'none' }, at()).changed).toBe(false)
   })
 
-  test('gone with the owners unchanged: cancelled; gone with the new owners: finalized', () => {
-    const cancelled = stepWatch(started(), safeRead(), at(T0 + 60_000))
-    expect(cancelled.events.map((e) => e.kind)).toEqual(['cancelled'])
-    expect(cancelled.next[0]).toMatchObject({ status: 'cancelled', endedAt: new Date(T0 + 60_000).toISOString() })
-    const finalized = stepWatch(started(), safeRead({ owners: [NEW] }), at(T0 + 60_000))
-    expect(finalized.events.map((e) => e.kind)).toEqual(['finalized'])
-    expect(finalized.next[0]!.status).toBe('finalized')
-    const again = stepWatch(cancelled.next, safeRead(), at(T0 + 120_000))
-    expect(again.changed).toBe(false)
+  test('otto/mamoru#613: gone is ended and not known how, whatever the owners are; read again it says nothing more', () => {
+    const waits = stepWatch([], safeRead({ request: { executeAfter: DUE, newOwners: [NEW] } }), at(T0, false, true, 100)).next
+    for (const owners of [[OLD], [NEW], [OTHER]]) {
+      const s = stepWatch(waits, safeRead({ owners }), at(T0 + 60_000, false, true, 140))
+      expect(s.events.map((e) => e.kind)).toEqual(['ended'])
+      expect(s.next).toEqual([{ ...waits[0]!, status: 'ended', endedAt: new Date(T0 + 60_000).toISOString(), waitedIn: 100, goneIn: 140 }])
+      expect(stepWatch(s.next, safeRead({ owners }), at(T0 + 120_000, false, true, 180))).toEqual({ next: s.next, events: [], changed: false })
+    }
   })
 
-  test('otto/mamoru#613: seen to wait again after its end: the same entry, open again, until a final block showed that end', () => {
+  test('otto/mamoru#613: while it waits, where it was last seen moves on, and its nonce is the highest one read with it', () => {
+    const waits = (nonce: bigint) => safeRead({ nonce, request: { executeAfter: DUE, newOwners: [NEW] } })
+    let { next } = stepWatch([], waits(0n), at(T0, false, true, 100))
+    const step = (nonce: bigint, head?: number) => {
+      const s = stepWatch(next, waits(nonce), at(T0, false, true, head))
+      next = s.next
+      return [s.changed, s.events, next[0]!.recoveryNonce, next[0]!.waitedIn]
+    }
+    expect([step(1n, 100), step(0n, 100), step(1n, 130), step(1n)]).toEqual([
+      [true, [], '1', 100],
+      [false, [], '1', 100],
+      [true, [], '1', 130],
+      [false, [], '1', 130],
+    ])
+  })
+
+  test('otto/mamoru#613: how it ended is by its module, its Safe and its own nonce, in that event\'s block', () => {
+    const e = started()[0]!
+    const [cancelled, finalized] = [event('RecoveryCanceled'), event('RecoveryFinalized')]
+    expect(endInEvents(e, [cancelled])).toEqual({ how: 'cancelled', in: { block: 120, hash: block(120).hash } })
+    expect(endInEvents(e, [finalized])).toEqual({ how: 'finalized', in: { block: 120, hash: block(120).hash } })
+    expect(endInEvents({ ...e, module: undefined }, [finalized])?.how).toBe('finalized')
+    // None of these is about it.
+    const others = [event('RecoveryExecuted'), event('RecoveryCanceled', 120, { nonce: 1n }), event('RecoveryCanceled', 120, { wallet: OTHER }), event('RecoveryCanceled', 120, { module: FOURTEEN }), { ...cancelled, args: {} }, { ...cancelled, blockHash: null }, { ...cancelled, blockNumber: null }]
+    expect(endInEvents(e, [])).toBeNull()
+    for (const x of others) expect(endInEvents(e, [x])).toBeNull()
+    expect(endInEvents(e, [...others.slice(0, 4), finalized])?.how).toBe('finalized')
+    // Its nonce was read from a node that was behind, right after another one was cancelled: the event of its landing has the true one.
+    const landed = event('RecoveryExecuted', 119, { nonce: 1n })
+    const before = event('RecoveryCanceled', 118, { nonce: 0n })
+    expect(endInEvents(e, [before, landed])).toBeNull()
+    expect(endInEvents(e, [before, landed, event('RecoveryFinalized', 121, { nonce: 1n })])?.how).toBe('finalized')
+    // Its nonce was read from a later block than the request, after another one landed: that one's end is not this one's.
+    const ahead = { ...e, recoveryNonce: '2' }
+    expect(endInEvents(ahead, [finalized, event('RecoveryExecuted', 121, { nonce: 1n, executeAfter: DUE + 5n }), event('RecoveryCanceled', 122, { nonce: 1n })])).toBeNull()
+    // The landing of another request on the Safe says nothing of this one's.
+    expect(endInEvents(e, [event('RecoveryExecuted', 119, { nonce: 1n, executeAfter: DUE + 5n }), cancelled])?.how).toBe('cancelled')
+  })
+
+  test('otto/mamoru#613: the owners only say that something is to be looked at', () => {
+    const e = started()[0]!
+    const says = (how: 'cancelled' | 'finalized', owners: Address[], x = e) => ownersAgainst(x, how, safeRead({ owners }) as Extract<GuardianRead, { kind: 'safe' }>)
+    expect([says('cancelled', [OLD]), says('cancelled', [OTHER]), says('finalized', [NEW]), says('finalized', [OTHER])]).toEqual([null, null, null, null])
+    expect([says('cancelled', [NEW]), says('finalized', [OLD, NEW])]).toEqual(['the Safe has the owners it asked for', 'an owner it takes out is on the Safe'])
+    // An owner of before that is among the new ones is there after a finalize too, and one that kept no owners has none to compare.
+    expect([says('finalized', [NEW], { ...e, owners: [NEW] }), says('finalized', [OLD], { ...e, owners: undefined })]).toEqual([null, null])
+  })
+
+  test('otto/mamoru#613: seen to wait again after its end: open again, unless that end is known to stand', () => {
     const waiting = safeRead({ request: { executeAfter: DUE, newOwners: [NEW] } })
-    const { next } = stepWatch(started(), safeRead(), at(T0 + 60_000))
-    const back = stepWatch(next, waiting, at(T0 + 120_000))
-    expect(back.events.map((e) => e.kind)).toEqual(['waits again'])
-    expect(back.next).toEqual(started())
-    // A node that is behind says that it waits, for as long as it likes.
-    const good = next.map((e) => ({ ...e, final: true as const }))
-    expect(stepWatch(good, waiting, at(T0 + 120_000))).toEqual({ next: good, events: [], changed: false })
-    // Another request on the same Safe is another entry.
-    expect(stepWatch(good, safeRead({ nonce: 2n, request: { executeAfter: DUE + 60n, newOwners: [NEW] } }), at(T0 + 120_000)).next.map((e) => e.status)).toEqual(['cancelled', 'pending'])
+    const later = at(T0 + 120_000)
+    for (const ended of [over(), over('finalized')]) {
+      const back = stepWatch(ended, waiting, later)
+      expect(back.events.map((e) => e.kind)).toEqual(['waits again'])
+      expect(back.next).toEqual(started())
+      // A node that is behind says that it waits, for as long as it likes: the block of its end was asked for, or is final.
+      expect(stepWatch(ended, waiting, { ...later, stands: () => true })).toEqual({ next: ended, events: [], changed: false })
+      const good = ended.map((e) => ({ ...e, final: true as const }))
+      expect(stepWatch(good, waiting, later)).toEqual({ next: good, events: [], changed: false })
+      // The nonce has moved: it is another one, made in the same second for the same owners.
+      const moved = stepWatch(good, safeRead({ nonce: 2n, request: { executeAfter: DUE, newOwners: [NEW] } }), later)
+      expect([moved.events.map((e) => e.kind), moved.next]).toEqual([['waits again'], [{ ...started()[0]!, recoveryNonce: '2' }]])
+      // One that a version from before ended has no block to ask about: it stays as that version left it.
+      const before = ended.map(({ endedIn: _, ...e }) => e)
+      expect(stepWatch(before, waiting, later)).toEqual({ next: before, events: [], changed: false })
+      // Another request on the same Safe is another entry.
+      expect(stepWatch(good, safeRead({ nonce: 2n, request: { executeAfter: DUE + 60n, newOwners: [NEW] } }), later).next.map((e) => e.status)).toEqual([ended[0]!.status, 'pending'])
+      // The block of its end was replaced: open, and it is told only if it waits.
+      const undone = ended.map((e) => undoEnd(e, T0 + 90_000))
+      expect(undone).toEqual([{ ...started()[0]!, undone: { told: ended[0]!.status, at: new Date(T0 + 90_000).toISOString() } }])
+      const open = stepWatch(undone, waiting, later)
+      expect([open.events.map((e) => e.kind), open.next]).toEqual([['waits again'], started()])
+      expect(stepWatch(undone, safeRead(), later).next[0]).toMatchObject({ status: 'ended', undone: { told: ended[0]!.status } })
+    }
+    // Not known how it ended: the same.
+    const gone = stepWatch(started(), safeRead(), { ...at(T0 + 60_000), head: 140 }).next
+    const back = stepWatch(gone, waiting, later)
+    expect([back.events.map((e) => e.kind), back.next]).toEqual([['waits again'], started()])
   })
 
-  test('a request replaced by another: the first ends (cancelled), the second is a new pending entry', () => {
+  test('a request replaced by another: the first ends, the second is a new pending entry', () => {
     const s = stepWatch(started(), safeRead({ nonce: 2n, request: { executeAfter: DUE + 3600n, newOwners: [OTHER] } }), at(T0 + 60_000))
-    expect(s.events.map((e) => e.kind)).toEqual(['cancelled', 'started'])
+    expect(s.events.map((e) => e.kind)).toEqual(['ended', 'started'])
     expect(s.next.map((e) => [e.executeAfter, e.status])).toEqual([
-      [DUE.toString(), 'cancelled'],
+      [DUE.toString(), 'ended'],
       [(DUE + 3600n).toString(), 'pending'],
     ])
+  })
+
+  test('otto/mamoru#613: one that is gone and not known how, and another that waits on the same module: each is its own, read as often as it is', () => {
+    const second = safeRead({ nonce: 2n, request: { executeAfter: DUE + 3600n, newOwners: [OTHER] } })
+    const both = stepWatch(started(), second, at(T0 + 60_000)).next
+    expect(stepWatch(both, second, at(T0 + 120_000))).toEqual({ next: both, events: [], changed: false })
+    // The second is gone too; and a node from before it says nothing of either.
+    expect(stepWatch(both, safeRead({ nonce: 2n }), at(T0 + 120_000)).next.map((e) => e.status)).toEqual(['ended', 'ended'])
+    const first = safeRead({ nonce: 1n, request: { executeAfter: DUE, newOwners: [NEW] } })
+    expect(stepWatch(both, first, at(T0 + 120_000))).toEqual({ next: both, events: [], changed: false })
+    // The second waits, read with the nonce of a node that is behind.
+    expect(stepWatch(both, safeRead({ nonce: 1n, request: { executeAfter: DUE + 3600n, newOwners: [OTHER] } }), at(T0 + 120_000)).changed).toBe(false)
   })
 
   test('otto/mamoru#615: a request on the 14-day module started 14 days before it is due, and is one of its own beside the 7-day one', () => {
@@ -124,7 +208,7 @@ describe('stepWatch: one entry per request, the chain decides how it ends (#512)
     expect(long.next.map((e) => [e.module, e.status, Number(DUE) - Number(e.startedAt)])).toEqual([[RECOVERY_MODULE, 'pending', 7 * 86_400], [module, 'pending', 14 * 86_400]])
     // Each ends on a read of its own module only.
     const ended = stepWatch(long.next, safeRead({ module }), at(T0 + 60_000))
-    expect(ended.next.map((e) => e.status)).toEqual(['pending', 'cancelled'])
+    expect(ended.next.map((e) => e.status)).toEqual(['pending', 'ended'])
     // An entry of a version that knew one module is the 7-day one's.
     const old = started().map(({ module: _, ...e }) => e)
     expect(stepWatch(old, safeRead({ request }), at()).changed).toBe(false)
@@ -149,12 +233,14 @@ describe('stepWatch: one entry per request, the chain decides how it ends (#512)
     expect(stepWatch(right.next, read, at(T0 + 180_000, false, false)).changed).toBe(false)
   })
 
-  test('an ended entry is dropped after the keep window; a pending one never is', () => {
-    const ended = stepWatch(started(), safeRead(), at(T0)).next
+  test('an ended entry is dropped after the keep window; one that waits, or is not known how it ended, never is', () => {
+    const ended = over('cancelled', T0)
     expect(stepWatch(ended, safeRead(), at(T0 + RECOVERY_WATCH_KEEP_MS - 1)).changed).toBe(false)
     expect(stepWatch(ended, safeRead(), at(T0 + RECOVERY_WATCH_KEEP_MS + 1))).toMatchObject({ next: [], changed: true })
-    const pending = started()
-    expect(stepWatch(pending, safeRead({ request: { executeAfter: DUE, newOwners: [NEW] } }), at(T0 + 2 * RECOVERY_WATCH_KEEP_MS)).changed).toBe(false)
+    const [pending, gone] = [started(), stepWatch(started(), safeRead(), at(T0)).next]
+    const late = at(T0 + 2 * RECOVERY_WATCH_KEEP_MS)
+    expect(stepWatch(pending, safeRead({ request: { executeAfter: DUE, newOwners: [NEW] } }), late).changed).toBe(false)
+    expect(stepWatch(gone, safeRead(), late)).toEqual({ next: gone, events: [], changed: false })
   })
 })
 
@@ -172,29 +258,41 @@ describe('moduleProblem (#615)', () => {
 // ---- the operator's tick over the Safes it holds ---------------------------------------------------------------------
 
 type Waits = { executeAfter: bigint; newOwners: Address[] }
-/** What the final block shows when it is not what the latest one does; `null`: the node keeps no state that old. */
-type Past = { request?: Waits; chainOwners?: Address[]; moduleNonce?: bigint } | null
-const FINAL = 77n
+type Block = { number: bigint; hash: Hex }
+const block = (n: number, fork = 'a'): Block => ({ number: BigInt(n), hash: pad(`0x${fork}${n.toString(16)}`, { size: 32 }) })
+const HEAD = block(77)
 const SENTINEL = '0x0000000000000000000000000000000000000001' as Address
 
 /**
  * `on`: the module `request` is on; the others hold none. `also`: another request, on the 14-day module. `failing`: the modules
- * whose requests do not answer. `list`: the modules the Safe has on, or `fails`. `codes`: the code of each recovery module.
+ * whose requests do not answer. `head`: the latest block; `final`: the number of the final one (null: it does not say); `fork`: the chain's
+ * blocks are now those of another one (null: no header answers). `events`: what the modules said, or `fails`. `list`: the modules the Safe has on, or `fails`. `codes`: the code of each recovery module.
  */
-function world(o: { request?: Waits; on?: Address; also?: Waits; failing?: Address[]; list?: Address[] | 'fails'; more?: boolean; codes?: (a: Address) => Hex | undefined; chainOwners?: Address[]; guardians?: Address[]; moduleNonce?: bigint; past?: Past; down?: boolean; chain?: { chainId: number; registry: Registry } } = {}) {
+function world(o: { request?: Waits; on?: Address; also?: Waits; failing?: Address[]; list?: Address[] | 'fails'; more?: boolean; codes?: (a: Address) => Hex | undefined; chainOwners?: Address[]; guardians?: Address[]; moduleNonce?: bigint; head?: Block | null; final?: bigint | null; fork?: string | null; events?: ModuleEvent[] | 'fails'; down?: boolean; chain?: { chainId: number; registry: Registry } } = {}) {
   const calls: string[] = []
   const asked = new Set<Address>()
+  const ranges: [number, number][] = []
   const w = o
   const client = {
-    getBlock: async ({ blockTag }: { blockTag: string }) => {
-      calls.push(blockTag)
-      return { number: FINAL }
+    getBlockNumber: async () => {
+      calls.push('head')
+      if (w.head === null) throw new Error('HTTP 503')
+      return (w.head ?? HEAD).number
+    },
+    getBlock: async ({ blockTag, blockNumber }: { blockTag?: string; blockNumber: bigint }) => {
+      calls.push(blockTag ?? 'header')
+      if (blockTag ? w.final === null : w.fork === null) throw new Error('that block is not known')
+      return blockTag ? { number: w.final ?? HEAD.number } : block(Number(blockNumber), w.fork ?? undefined)
+    },
+    getLogs: async ({ address: module, fromBlock, toBlock }: { address: Address; fromBlock: bigint; toBlock: bigint }) => {
+      calls.push('getLogs')
+      ranges.push([Number(fromBlock), Number(toBlock)])
+      if (w.events === 'fails') throw new Error('HTTP 503')
+      return (w.events ?? []).filter((l) => isAddressEqual(l.address, module) && l.blockNumber! >= fromBlock && l.blockNumber! <= toBlock)
     },
     getCode: async ({ address: a }: { address: Address }) => (o.codes ?? recoveryModuleCode)(a) ?? '0x6080',
-    readContract: async ({ address: to, functionName, args, blockNumber }: { address: Address; functionName: string; args?: readonly unknown[]; blockNumber?: bigint }) => {
+    readContract: async ({ address: to, functionName, args }: { address: Address; functionName: string; args?: readonly unknown[] }) => {
       calls.push(functionName)
-      if (blockNumber !== undefined && (blockNumber !== FINAL || w.past === null)) throw new Error('missing trie node')
-      const o = blockNumber === undefined ? w : { ...w, ...w.past }
       if (functionName === 'getRecoveryRequest') asked.add(to)
       if (functionName === 'isModuleEnabled' && o.failing?.includes(args![0] as Address)) throw new Error('HTTP 503')
       if (o.down || (functionName === 'getRecoveryRequest' && o.failing?.includes(to))) throw new Error('HTTP 503')
@@ -232,7 +330,7 @@ function world(o: { request?: Waits; on?: Address; also?: Waits; failing?: Addre
   const ctx = { accountKey: 'acct-0001-recovery', chainId: cfg.chainId, address: SAFE, owners: [OLD], saltNonce: '1', passkey: { credentialId: 'c', x: '0x01', y: '0x02' } } as unknown as AccountContext
   const acc: AccountState = { accountKey: ctx.accountKey, ctx, trusted: true, active: false, grants: [], revoked: [], managedTokenIds: [], depositsAfter: '0', historyFromBlock: '0', epoch: 0, ops: [], seq: 0 }
   state.accounts[ctx.accountKey] = acc
-  return { op, acc, calls, asked, saves: () => saves, set: (n: typeof o) => Object.assign(o, n) }
+  return { op, acc, calls, asked, ranges, saves: () => saves, set: (n: typeof o) => Object.assign(o, n) }
 }
 
 function requestOn(o: { request?: Waits; on?: Address; also?: Waits }, module: Address) {
@@ -270,10 +368,13 @@ describe('Operator.tickRecoveryWatch (#512)', () => {
     expect(w.saves()).toBe(1)
     const view = w.op.recoveriesView(() => T0)
     expect(view.requests).toEqual([expect.objectContaining({ accountKey: 'acct-0001-recovery', safe: SAFE, status: 'pending', ours: false, executeAfter: DUE.toString(), checkedAt: new Date(T0).toISOString() })])
-    // Read again: no new save, no second entry.
+    // Read again: no second entry, and nothing new to keep but where it was last seen.
     await w.op.tickRecoveryWatch(() => T0 + 300_000)
     expect(w.saves()).toBe(1)
-    expect(w.acc.recoveryWatch).toHaveLength(1)
+    w.set({ head: block(90) })
+    await w.op.tickRecoveryWatch(() => T0 + 600_000)
+    expect([w.saves(), w.acc.recoveryWatch?.map((e) => e.waitedIn)]).toEqual([2, [90]])
+    expect(Object.keys(w.op.recoveriesView().requests[0]!)).not.toContain('waitedIn')
   })
 
   test('checkedAt: the last successful read of a pending Safe; a failed read leaves it', async () => {
@@ -298,65 +399,184 @@ describe('Operator.tickRecoveryWatch (#512)', () => {
   test('cancelled on chain: the entry ends, kept for the Worker to edit its alert', async () => {
     const w = world({ request: { executeAfter: DUE, newOwners: [NEW] } })
     await w.op.tickRecoveryWatch(() => T0)
-    w.set({ request: undefined })
+    w.set({ request: undefined, events: [event('RecoveryCanceled', 77)] })
     await w.op.tickRecoveryWatch(() => T0 + 300_000)
     expect(w.acc.recoveryWatch?.[0]).toMatchObject({ status: 'cancelled', endedAt: new Date(T0 + 300_000).toISOString() })
     expect(w.op.recoveriesView().requests[0]?.status).toBe('cancelled')
   })
 
-  test('otto/mamoru#613: an end is for good from a final block; before it the request can be seen to wait again, and it is alerted again', async () => {
-    const waits: Waits = { executeAfter: DUE, newOwners: [NEW] }
-    const w = world({ request: waits, past: { moduleNonce: 0n } })
+  const waiting: Waits = { executeAfter: DUE, newOwners: [NEW] }
+  /** A watch with a pass every five minutes, that saw the request wait: what each pass told ops, and what is kept of the request. */
+  async function watching(o: Parameters<typeof world>[0] = {}) {
+    const w = world({ request: waiting, head: block(100), final: 40n, ...o })
     let t = T0
-    const pass = () => logged(() => w.op.tickRecoveryWatch(() => (t += 300_000)))
-    const entry = () => w.acc.recoveryWatch!.map((e) => [e.status, e.final])
-    await pass()
-    // While nothing has ended, no block is asked for.
-    expect(w.calls).not.toContain('finalized')
-    w.set({ request: undefined })
-    // The final block is from before the request, then from before its end.
-    await pass()
-    w.set({ past: { request: waits } })
-    await pass()
-    expect(entry()).toEqual([['cancelled', undefined]])
-    expect(w.op.recoveriesView().requests[0]).toMatchObject({ status: 'cancelled' })
-    w.set({ request: waits })
-    expect((await pass()).filter((l) => l.startsWith('[alert]')).join()).toContain('recovery request waits again')
-    expect(entry()).toEqual([['pending', undefined]])
-    // It ends again, by the other door; the final block says which one it was.
-    w.set({ request: undefined, past: { chainOwners: [NEW] } })
-    const said = (await pass()).filter((l) => l.startsWith('[alert]')).join()
-    expect([said.includes('cancelled'), said.includes('finalized')]).toEqual([true, true])
-    expect(entry()).toEqual([['finalized', true]])
-    expect(w.op.recoveriesView().requests[0]).toMatchObject({ status: 'finalized', final: true })
+    const pass = async (n: Parameters<typeof w.set>[0] = {}) => {
+      w.set(n)
+      return (await logged(() => w.op.tickRecoveryWatch(() => (t += 300_000)))).filter((l) => l.startsWith('[alert]')).map((l) => /(waits again|not known how|but the Safe has|but an owner|cancelled$|finalized$|NOT relayed)/.exec(l)?.[1] ?? l)
+    }
+    expect(await pass()).toEqual(['NOT relayed'])
+    const entry = () => w.acc.recoveryWatch!.map((e) => [e.status, e.endedIn?.block, e.final])
+    return { ...w, pass, entry, count: (c: string) => w.calls.filter((x) => x === c).length }
+  }
+
+  const cancelled = (n: number, fork?: string) => event('RecoveryCanceled', n, { fork })
+  const finalized = (n: number, fork?: string) => event('RecoveryFinalized', n, { fork })
+
+  test('otto/mamoru#613: how a request ended is by its module\'s events, asked once when it is gone, and for good once that block is final', async () => {
+    const w = await watching()
+    // While nothing has ended, no event and no final block is asked for.
+    expect([w.count('getLogs'), w.count('finalized'), w.count('header')]).toEqual([0, 0, 0])
+    expect(await w.pass({ request: undefined, head: block(120), events: [cancelled(110)] })).toEqual(['cancelled'])
+    expect(w.entry()).toEqual([['cancelled', 110, undefined]])
+    // Five minutes of blocks on each side, and no further than there are.
+    expect(w.ranges).toEqual([[0, 120]])
+    expect(await w.pass({ final: 109n })).toEqual([])
+    expect(w.entry()).toEqual([['cancelled', 110, undefined]])
+    const saves = w.saves()
+    expect(await w.pass({ final: 110n })).toEqual([])
+    expect([w.entry(), w.saves()]).toEqual([[['cancelled', 110, true]], saves + 1])
+    expect(w.op.recoveriesView().requests[0]).toMatchObject({ status: 'cancelled', final: true })
     // From here on nobody is asked, and a node that is behind opens nothing.
-    const asked = w.calls.filter((c) => c === 'finalized').length
-    w.set({ request: waits })
-    await pass()
-    expect([entry(), w.calls.filter((c) => c === 'finalized').length]).toEqual([[['finalized', true]], asked])
+    const asked = w.count('finalized') + w.count('header')
+    expect(await w.pass({ request: waiting })).toEqual([])
+    expect([w.entry(), w.count('finalized') + w.count('header'), w.count('getLogs')]).toEqual([[['cancelled', 110, true]], asked, 1])
   })
 
-  test('otto/mamoru#613: a node with no state of the final block: the end stays open to a later read, and after a day it is asked no more', async () => {
-    const w = world({ request: { executeAfter: DUE, newOwners: [NEW] }, past: null })
-    await w.op.tickRecoveryWatch(() => T0)
-    w.set({ request: undefined })
-    await w.op.tickRecoveryWatch(() => T0 + 300_000)
-    const v = () => [w.acc.recoveryWatch?.[0]?.status, w.acc.recoveryWatch?.[0]?.final, w.op.recoveriesView().passAt, w.calls.filter((c) => c === 'finalized').length]
-    expect(v()).toEqual(['cancelled', undefined, new Date(T0 + 300_000).toISOString(), 1])
-    // Asked again on the next pass, with nothing else to read of the Safe; and no more after a day.
-    await w.op.tickRecoveryWatch(() => T0 + 600_000)
-    expect(v()[3]).toBe(2)
-    await w.op.tickRecoveryWatch(() => T0 + 300_000 + RECOVERY_FINAL_ASK_MS + 1)
-    expect(v()[3]).toBe(2)
-    // The final block passes the end on a later pass: that is kept, and told to nobody again.
-    const later = world({ request: { executeAfter: DUE, newOwners: [NEW] }, past: null })
-    await later.op.tickRecoveryWatch(() => T0)
-    later.set({ request: undefined })
-    await later.op.tickRecoveryWatch(() => T0 + 300_000)
-    later.set({ past: undefined })
-    const saves = later.saves()
-    expect((await logged(() => later.op.tickRecoveryWatch(() => T0 + 600_000))).filter((l) => l.startsWith('[alert]'))).toEqual([])
-    expect([later.acc.recoveryWatch?.[0]?.status, later.acc.recoveryWatch?.[0]?.final, later.saves()]).toEqual(['cancelled', true, saves + 1])
+  test('otto/mamoru#613: the events are read from where it was last seen to wait to where it was first seen gone', async () => {
+    const w = await watching({ head: block(10_000) })
+    await w.pass({ head: block(11_000) })
+    await w.pass({ request: undefined, head: block(12_000), events: [cancelled(10_600)] })
+    // Not among them: asked again of the same blocks, however far the chain goes.
+    await w.pass({ head: block(20_000), events: [cancelled(10_849), cancelled(12_151)] })
+    expect(w.ranges).toEqual([[10_850, 12_000], [10_850, 12_150]])
+    expect(await w.pass({ events: [cancelled(12_150)] })).toEqual(['cancelled'])
+    // One that a version from before kept has no such mark: the last hour.
+    const old = await watching({ head: block(10_000) })
+    delete old.acc.recoveryWatch![0]!.waitedIn
+    expect(await old.pass({ request: undefined, events: [cancelled(9_000)] })).toEqual(['cancelled'])
+    expect(old.ranges).toEqual([[8_050, 10_000]])
+  })
+
+  test('otto/mamoru#613: finalized, and an owner added or changed before the next pass: finalized', async () => {
+    // By the owners alone each of these could be a cancel: one from before is there, or nobody it asked for is.
+    for (const chainOwners of [[NEW], [NEW, OTHER], [OTHER]]) {
+      const w = await watching()
+      expect(await w.pass({ request: undefined, chainOwners, events: [finalized(100)] })).toEqual(['finalized'])
+      expect(w.entry()).toEqual([['finalized', 100, undefined]])
+    }
+    // The owner from before again: that is told, and decides nothing.
+    const back = await watching()
+    expect(await back.pass({ request: undefined, chainOwners: [NEW, OLD], events: [finalized(100)] })).toEqual(['finalized', 'but an owner'])
+    expect(back.entry()).toEqual([['finalized', 100, undefined]])
+    expect(await back.pass()).toEqual([])
+    // Nor when they look like those of a finalize.
+    const no = await watching()
+    expect(await no.pass({ request: undefined, chainOwners: [NEW], events: [cancelled(100)] })).toEqual(['cancelled', 'but the Safe has'])
+    expect(no.entry()).toEqual([['cancelled', 100, undefined]])
+  })
+
+  test('otto/mamoru#613: its events cannot be read, or do not say: ended and not known how, told once, asked on every pass, and never told as cancelled', async () => {
+    for (const events of ['fails' as const, [], [event('RecoveryExecuted', 60)]]) {
+      const w = await watching()
+      const seen = w.op.recoveriesView()
+      expect(await w.pass({ request: undefined, events })).toEqual(['not known how'])
+      expect(await w.pass()).toEqual([])
+      expect([w.entry(), w.count('getLogs')]).toEqual([[['ended', undefined, undefined]], 2])
+      // For the Worker it waits still, as of the last time it was seen to, and the watch has not made a whole pass.
+      const { requests, passAt } = w.op.recoveriesView()
+      expect(requests).toEqual([{ ...seen.requests[0]!, checkedAt: null }])
+      expect(passAt).toBe(seen.passAt)
+      expect(await w.pass({ events: [finalized(100)], chainOwners: [NEW] })).toEqual(['finalized'])
+      expect(w.entry()).toEqual([['finalized', 100, undefined]])
+      expect(w.op.recoveriesView().requests[0]).toMatchObject({ status: 'finalized' })
+      expect(w.op.recoveriesView().passAt! > passAt!).toBe(true)
+    }
+    // Known on a later pass, and the owners are looked at then too.
+    const late = await watching()
+    await late.pass({ request: undefined })
+    expect(await late.pass({ events: [cancelled(100)], chainOwners: [NEW] })).toEqual(['cancelled', 'but the Safe has'])
+    // The latest block is not known: the same.
+    const w = await watching()
+    expect(await w.pass({ request: undefined, head: null, events: [cancelled(100)] })).toEqual(['not known how'])
+    expect(await w.pass({ head: block(130) })).toEqual(['cancelled'])
+    // It waits after all.
+    const back = await watching()
+    await back.pass({ request: undefined })
+    expect(await back.pass({ request: waiting })).toEqual(['waits again'])
+    expect(back.entry()).toEqual([['pending', undefined, undefined]])
+  })
+
+  test('otto/mamoru#613: the block of the end is replaced: the request is read again, and its events say how it ended there', async () => {
+    const w = await watching()
+    await w.pass({ request: undefined, events: [cancelled(100)] })
+    const told = w.acc.recoveryWatch![0]!.endedAt!
+    // The chain has it waiting again.
+    expect(await w.pass({ request: waiting, head: block(101), fork: 'b', events: [] })).toEqual(['waits again'])
+    expect(w.entry()).toEqual([['pending', undefined, undefined]])
+    expect(w.op.recoveriesView().requests[0]!.checkedAt! > told).toBe(true)
+    // It ends there too, in another way.
+    expect(await w.pass({ request: undefined, events: [finalized(101, 'b')], chainOwners: [OTHER] })).toEqual(['finalized'])
+    // And that one is replaced: the same end is not told twice.
+    w.ranges.length = 0
+    expect(await w.pass({ fork: 'c', events: [finalized(102, 'c')], head: block(900) })).toEqual([])
+    // Still from where it was last seen to wait.
+    expect([w.entry(), w.ranges]).toEqual([[['finalized', 102, undefined]], [[0, 900]]])
+    const far = await watching({ head: block(10_000) })
+    await far.pass({ request: undefined, head: block(10_200), events: [cancelled(10_100)] })
+    await far.pass({ fork: 'b', head: block(13_000), events: [cancelled(10_300, 'b')] })
+    expect([far.entry(), far.ranges.at(-1)]).toEqual([[['cancelled', 10_300, undefined]], [9_850, 13_000]])
+    // Another one is, whichever it was.
+    expect(await w.pass({ fork: 'd', events: [cancelled(103, 'd')] })).toEqual(['cancelled'])
+    expect(await w.pass({ fork: 'e', events: [finalized(103, 'e')] })).toEqual(['finalized'])
+    // Nothing says it any more: not known, and the row that the Worker closed opens again.
+    const closed = w.acc.recoveryWatch![0]!.endedAt!
+    expect(await w.pass({ fork: 'f', events: 'fails' })).toEqual(['not known how'])
+    expect(w.op.recoveriesView().requests[0]).toMatchObject({ status: 'pending' })
+    expect(w.op.recoveriesView().requests[0]!.checkedAt! > closed).toBe(true)
+    // The same when the request could not be read again.
+    const deaf = await watching()
+    await deaf.pass({ request: undefined, events: [cancelled(100)] })
+    const shut = deaf.acc.recoveryWatch![0]!.endedAt!
+    expect(await deaf.pass({ fork: 'b', failing: [RECOVERY_MODULE] })).toEqual([])
+    expect([deaf.entry(), deaf.op.recoveriesView().requests[0]!.checkedAt! > shut]).toEqual([[['pending', undefined, undefined]], true])
+  })
+
+  test('otto/mamoru#613: a node that is behind shows it waiting: not open again while the block of its end is the chain\'s; it is when nobody can say', async () => {
+    const w = await watching()
+    await w.pass({ request: undefined, events: [finalized(100)] })
+    expect(await w.pass({ request: waiting })).toEqual([])
+    expect(w.entry()).toEqual([['finalized', 100, undefined]])
+    const passAt = w.op.recoveriesView().passAt
+    expect(await w.pass({ request: undefined, fork: null })).toEqual([])
+    expect([w.entry(), w.op.recoveriesView().passAt]).toEqual([[['finalized', 100, undefined]], passAt])
+    expect(await w.pass({ request: waiting })).toEqual(['waits again'])
+  })
+
+  test('otto/mamoru#613: a node that does not say what is final: the block of the end is asked for all the same, and after a day no more', async () => {
+    const w = await watching({ final: null })
+    await w.pass({ request: undefined, events: [cancelled(100)] })
+    const passAt = w.op.recoveriesView().passAt!
+    expect(await w.pass()).toEqual([])
+    expect([w.entry(), w.count('header')]).toEqual([[['cancelled', 100, undefined]], 1])
+    expect(w.op.recoveriesView().passAt! > passAt).toBe(true)
+    await w.op.tickRecoveryWatch(() => Date.parse(w.acc.recoveryWatch![0]!.endedAt!) + RECOVERY_FINAL_ASK_MS + 1)
+    expect(w.count('header')).toBe(1)
+  })
+
+  test('otto/mamoru#613: the events as a node gives them', async () => {
+    const e = started()[0]!
+    const raw = (eventName: Named, data: Hex) => ({ address: RECOVERY_MODULE.toLowerCase(), topics: [...encodeEventTopics({ abi: socialRecoveryModuleAbi, eventName }), pad(SAFE), ...(eventName === 'RecoveryCanceled' ? [] : [keccak256(pad(NEW))])], data, blockNumber: toHex(120), blockHash: block(120).hash, transactionHash: pad('0x01'), transactionIndex: '0x0', logIndex: '0x0', removed: false })
+    const word = (...v: bigint[]) => encodeAbiParameters(v.map(() => ({ type: 'uint256' as const })), v)
+    const asked: unknown[] = []
+    const how = async (...logs: unknown[]) => {
+      const request = async ({ method, params }: { method: string; params: unknown[] }) => (asked.push(method, params), logs)
+      return endInEvents(e, await createPublicClient({ transport: custom({ request } as never) }).getLogs({ address: RECOVERY_MODULE, events: RECOVERY_EVENTS, fromBlock: 1n, toBlock: 2n }))?.how
+    }
+    expect(await how(raw('RecoveryCanceled', word(0n)))).toBe('cancelled')
+    expect(await how(raw('RecoveryFinalized', word(1n, 0n)))).toBe('finalized')
+    // The landing of this one, by the time it is due.
+    expect(await how(raw('RecoveryCanceled', word(0n)), raw('RecoveryExecuted', word(1n, 1n, DUE, 1n)))).toBeUndefined()
+    expect(asked.slice(0, 2)).toEqual(['eth_getLogs', [expect.objectContaining({ address: RECOVERY_MODULE, topics: [[expect.any(String), expect.any(String), expect.any(String)]], fromBlock: '0x1', toBlock: '0x2' })]])
   })
 
   test('the RPC down: nothing changes and the pass is not complete', async () => {
@@ -377,7 +597,7 @@ describe('Operator.tickRecoveryWatch (#512)', () => {
     const w = world({ request: { executeAfter: DUE, newOwners: [NEW] }, on: FOURTEEN })
     await w.op.tickRecoveryWatch(() => T0)
     expect(w.op.recoveriesView().requests).toEqual([expect.objectContaining({ safe: SAFE, module: FOURTEEN, status: 'pending', ours: false, startedAt: (DUE - 14n * 86_400n).toString() })])
-    w.set({ request: undefined })
+    w.set({ request: undefined, events: [event('RecoveryFinalized', 77), event('RecoveryCanceled', 77, { module: FOURTEEN })] })
     await w.op.tickRecoveryWatch(() => T0 + 300_000)
     expect(w.acc.recoveryWatch?.[0]).toMatchObject({ module: FOURTEEN, status: 'cancelled' })
   })
@@ -405,7 +625,7 @@ describe('Operator.tickRecoveryWatch (#512)', () => {
     const w = world({ request: { executeAfter: DUE, newOwners: [NEW] }, also: { executeAfter: DUE + 9n, newOwners: [OTHER] } })
     await w.op.tickRecoveryWatch(() => T0)
     expect(w.acc.recoveryWatch?.map((e) => [e.module, e.status])).toEqual([[RECOVERY_MODULE, 'pending'], [FOURTEEN, 'pending']])
-    w.set({ request: undefined, also: undefined, failing: [RECOVERY_MODULE] })
+    w.set({ request: undefined, also: undefined, failing: [RECOVERY_MODULE], events: [event('RecoveryCanceled', 77, { module: FOURTEEN })] })
     await w.op.tickRecoveryWatch(() => T0 + 300_000)
     expect(w.op.recoveriesView().requests.map((e) => [e.module, e.status, e.checkedAt])).toEqual([[RECOVERY_MODULE, 'pending', new Date(T0).toISOString()], [FOURTEEN, 'cancelled', new Date(T0 + 300_000).toISOString()]])
     expect(w.op.recoveriesView().passAt).toBe(new Date(T0).toISOString())

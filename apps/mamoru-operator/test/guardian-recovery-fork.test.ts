@@ -295,8 +295,10 @@ for (const chain of CHAINS) {
         if (once.kind !== 'seen') throw new Error(once.kind)
         const finished: RecoveryRecord = { ...rec, state: 'done', seen: once.seen }
         expect(await relay.advance(finished)).toEqual({ kind: 'held' })
-        // Anyone else's look at that block: the same one, by its hash.
-        expect(await relay.advance(rec)).toEqual({ kind: 'seen', seen: { ...once.seen, at: expect.any(String) as unknown as string } })
+        expect(once.seen.tx).toBe(once.txHash!)
+        // The look of a record with no finalize of its own: the same block, by its hash, and no transaction.
+        const { tx: _tx, ...block } = once.seen
+        expect(await relay.advance(rec)).toEqual({ kind: 'seen', seen: { ...block, at: expect.any(String) as unknown as string } })
         expect(await pc.request({ method: 'evm_revert', params: [point] } as never) as unknown).toBe(true)
         expect((await read()).owners).toEqual([SIGNER])
         // No block of that number yet: not known. Then another one is there.

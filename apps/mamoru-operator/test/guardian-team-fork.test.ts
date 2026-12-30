@@ -144,14 +144,16 @@ for (const chain of [FORK_BASE, FORK_ETHEREUM, FORK_MONAD]) {
       )
     /** Why the module refuses its own call, in its words. */
     const why = (tx: { to: Address; data: Hex }) => fork.pc.call({ account: fork.relayer, ...tx }).then(() => 'ok', (e: unknown) => (/SM: [^"\n.]*/.exec(e instanceof BaseError ? `${e.details}\n${e.message}` : '') ?? [String(e)])[0]!.trim())
-    /** This network's operator with the account in its store, for its watch. */
+    /** This network's operator with the account in its store, for its watch. The fork's blocks are few: one on each side of what it asks the module. */
     const watching = () => {
       const { safe: at, ...a } = account()
       const ctx = { accountKey: a.accountKey, chainId: fork.chainId, address: at, owners: [SIGNER], saltNonce: '1', passkey: { credentialId: 'c', x: '0x01', y: '0x02' }, guardian: file.address } as unknown as AccountContext
       const acc = { accountKey: a.accountKey, ctx, trusted: true, active: false, grants: [], revoked: [], managedTokenIds: [], depositsAfter: '0', historyFromBlock: '0', epoch: 0, ops: [], seq: 0 } as AccountState
-      const cfg = { chainId: fork.chainId, registry: chain.registry, live: true, policy: POLICIES['conservador-live-v2']!, opsFlags: () => ({}), opsScopedFlags: () => ({}), teamSafe: reads } as unknown as OperatorConfig
+      const cfg = { chainId: fork.chainId, registry: chain.registry, live: true, policy: POLICIES['conservador-live-v2']!, opsFlags: () => ({}), opsScopedFlags: () => ({}), teamSafe: reads, blockTimeMs: 300_000 } as unknown as OperatorConfig
       return new Operator(cfg, fork.pc, { address: fork.relayer } as unknown as Relayer, { state: { accounts: { [a.accountKey]: acc } }, save: () => {} } as unknown as StateStore)
     }
+    /** One pass of it more: how each request stands, oldest first, by the events the module itself wrote. */
+    const pass = async (op: Operator) => (await op.tickRecoveryWatch(), op.recoveriesView().requests.map((r) => r.status))
     const cancel = async () => {
       const c = await guardian.prepareCancel(account())
       expect((await guardian.submit(account(), 'cancel', approve(live, c))).status).toMatchObject({ request: null })
@@ -324,10 +326,15 @@ for (const chain of [FORK_BASE, FORK_ETHEREUM, FORK_MONAD]) {
         const finalize = finalizeToPasskeyCall(safe, RECOVERY_MODULE, owner, chain.registry)
         expect(await simulated(finalize)).toBe('reverts')
         await cancel()
+        expect(await pass(seen)).toEqual(['cancelled'])
         const point = await fork.rpc('evm_snapshot')
+        // Not in the second of the first one: two that are due at the same one, for the same owner, are one request to the watch.
+        await fork.warp(5)
         expect((await fork.send(await byTeam(people))).receipt.status).toBe('success')
+        expect(await pass(seen)).toEqual(['cancelled', 'pending'])
         await fork.warp(WAIT)
         expect((await fork.send(finalize)).receipt.status).toBe('success')
+        expect(await pass(seen)).toEqual(['cancelled', 'finalized'])
         expect(await fork.read(safe)).toMatchObject({ owners: [owner.address], threshold: 1n, request: null })
         expect(await guardiansOf(safe)).toEqual([both, 1n])
         expect(await fork.rpc('evm_revert', [point])).toBe(true)
@@ -345,6 +352,8 @@ for (const chain of [FORK_BASE, FORK_ETHEREUM, FORK_MONAD]) {
           expect((await fork.send(approvedBy([await one[first](await nonce())]))).receipt.status).toBe('success')
           const waits = (await fork.read(safe)).request!
           expect(waits).toMatchObject({ approvals: 1n })
+          const seen = watching()
+          expect(await pass(seen)).toEqual(['pending'])
           expect(await why(approvedBy([await one[second](await nonce())]))).toBe('SM: not enough approvals for replacement')
           // Nor does the relay prepare one for the file.
           expect(await code(byFile())).toBe('RECOVERY_PENDING')
@@ -352,8 +361,11 @@ for (const chain of [FORK_BASE, FORK_ETHEREUM, FORK_MONAD]) {
           expect((await fork.send(approvedBy([await one.file(await nonce()), await one.team(await nonce())]))).receipt.status).toBe('success')
           const after = (await fork.read(safe)).request!
           expect([after.approvals, after.executeAfter - waits.executeAfter >= 86_400n]).toEqual([2n, true])
+          // The one that was replaced is over, and the module says so of it.
+          expect(await pass(seen)).toEqual(['cancelled', 'pending'])
           // The passkey stops this one as any other, and then either can open its own.
           await cancel()
+          expect(await pass(seen)).toEqual(['cancelled', 'cancelled'])
           expect(await simulated(approvedBy([await one[second](await nonce())]))).toBe('ok')
           expect(await fork.rpc('evm_revert', [point])).toBe(true)
         }
