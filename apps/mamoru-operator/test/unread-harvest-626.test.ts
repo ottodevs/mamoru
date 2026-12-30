@@ -1260,6 +1260,41 @@ describe('an owner leaves as if every harvest had been read', () => {
       expect([name, books(r.ops(x.w.acc)).vaults[VAULT]?.shares ?? 0n]).toEqual([name, shares * U * E12])
     }
   }, 30_000)
+  test('one of before the last Stop stays as it is, for the books of both operators are the same without it', async () => {
+    for (const at of [61, 70]) {
+      const { w, put, late, out } = (await quiet(async () => unsplit())).out
+      late.facts = stored(late, collect(0n, 400n * U))
+      // A deposit nobody has read, 400 shares by the rate of the one before it and 500 in truth: this split is an estimate.
+      const copy = (o: StoredOp, block: number, id: string) => ({ ...structuredClone(o), opId: id, block, txHash: h(block), userOpHash: h(1_000 + block) }) as StoredOp
+      const next = { ...copy(put, 55, 'eng-1-1-op-55-vault_deposit'), facts: undefined } as StoredOp
+      Object.assign(out, { block: at })
+      const stop = { opId: 'own-70-exit', kind: 'exit', state: 'confirmed', block: 70, txHash: h(70), updatedAt: '' } as StoredOp
+      // The Stop of before it, and two that are none: one that failed, and an exit of the engine.
+      const others = [copy(stop, 20, 'own-20-exit'), { ...copy(stop, 95, 'own-95-exit'), state: 'failed' }, copy(stop, 96, 'eng-1-1-op-96-exit')] as StoredOp[]
+      const read = (o: StoredOp, facts: OpFacts) => Object.assign(o, { facts: { ...facts, txHash: o.txHash!, block: `${o.block}` } })
+      const [first, more] = [harvest(75), harvest(85)]
+      Object.assign(first, { facts: stored(first, collect(0n, 400n * U)) })
+      Object.assign(more, { facts: stored(more, collect(0n, 300n * U)) })
+      const after = copy(out, 90, 'own-90-transfer')
+      const open = { ...copy(out, 0, 'own-91-transfer'), state: 'submitted', block: undefined, savingsUnsplit: { ...out.savingsUnsplit!, amount: `${100n * U}`, usdc: `${700n * U}` } } as StoredOp
+      w.acc.ops.push(next, stop, ...others, first, read(copy(put, 80, 'eng-1-1-op-80-vault_deposit'), put.facts!), more, after, open)
+      const before = structuredClone(w.acc.ops)
+      const r = rollback(w.acc)
+      expect([at, ...r.run('--write')]).toEqual([at, 0, '2 withdrawals split', ''])
+      const split = ({ savingsUnsplit: _, ...o }: StoredOp, pending: bigint, shares: Record<string, string>) => ({ ...o, savingsOut: { pending: `${pending}`, shares } })
+      expect(r.ops(w.acc)).toEqual([...before.slice(0, -2), split(after, 300n * U, {}), split(open, 0n, { [VAULT]: `${100n * U * E12}` })])
+      // As the older one reads the file, which knows no `savingsUnsplit`, at every block from the Stop on; and with that receipt read.
+      const older = (ops: StoredOp[]) => ops.map(({ savingsUnsplit: _, ...o }) => o as StoredOp)
+      const fold = (ops: StoredOp[], atBlock: number) => savingsOf(bookOps(ops, atBlock), baseRegistry, { atBlock })
+      const facts = { ...put.facts!, vaultFlows: [{ ...put.facts!.vaultFlows![0]!, shares: `${500n * U * E12}` }] } as OpFacts
+      for (const late of [false, true]) {
+        const file = r.ops(w.acc)
+        if (late) read(file.find((o) => o.opId === next.opId)!, facts)
+        for (let b = 70; b <= 100; b++) expect([at, b, fold(older(file), b)]).toEqual([at, b, fold(file, b)])
+        expect(fold(file, 100)).toMatchObject({ epoch: 'own-70-exit', pending: 0n, vaults: { [VAULT]: { shares: 400n * U * E12 } }, partial: false })
+      }
+    }
+  })
   test('nor is it split by books that the last review could not make', async () => {
     const o = harvest(50)
     o.facts = stored(o, collect(700n, 30n))

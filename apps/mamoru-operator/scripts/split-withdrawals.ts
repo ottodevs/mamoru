@@ -1,6 +1,7 @@
 // otto/mamoru#626, for a rollback: an operator from before it does not read `savingsUnsplit`, so a withdrawal that has it would
-// take nothing from the savings, and principal would be tagged as savings for good. This gives each such row the `savingsOut`
-// that the books give it now. From a checkout that has this file, with the operator stopped and before the older one starts:
+// take nothing from the savings, and principal would be tagged as savings for good. This gives each such row of after the last
+// Stop the `savingsOut` that the books give it now. From a checkout that has this file, with the operator stopped and before the
+// older one starts:
 //
 //   bun apps/mamoru-operator/scripts/split-withdrawals.ts <state dir>            says what it would write
 //   bun apps/mamoru-operator/scripts/split-withdrawals.ts <state dir> --write    writes it
@@ -21,7 +22,10 @@ const store = new StateStore(dir)
 const refused: string[] = []
 let split = 0
 for (const acc of Object.values(store.state.accounts)) {
-  const rows = acc.ops.filter((o) => o.savingsUnsplit && o.state !== 'failed')
+  // One of before the last Stop, or of its block, stays as it is: the Stop emptied the books after it, for the older one too.
+  const stops = acc.ops.filter((o) => o.opId.startsWith('own-') && o.kind === 'exit' && o.state === 'confirmed')
+  const stopped = Math.max(...stops.map((o) => o.block ?? -1))
+  const rows = acc.ops.filter((o) => o.savingsUnsplit && o.state !== 'failed' && (o.block ?? Infinity) > stopped)
   if (!rows.length) continue
   try {
     if (acc.ops.some((o) => (o.savingsIn || o.savings) && (o.state === 'submitted' || acc.carried?.some((c) => c.storedId === o.opId)))) throw new Error('how a harvest or a savings deposit ended is not known yet')
