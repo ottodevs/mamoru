@@ -1,7 +1,7 @@
 // otto/mamoru#553 (spec 023): the automatic stop as the operator runs it, review by review: the real look for deposits, the
 // operator's book and the engine together, over a chain that answers what a review needs. A restart starts from the last file
 // that was written. Off, nothing here runs (the last block).
-import { describe, expect, setSystemTime, spyOn, test } from 'bun:test'
+import { describe, expect, jest, setSystemTime, spyOn, test } from 'bun:test'
 import { bucketObs, positionValue, stopValueOf, type Observation, type PoolObs, type PositionObs } from '@mamoru/decide'
 import { conservadorLiveV8, DEFAULT_ENGINE_SETTINGS, type EngineSettings, grantKey, type Stop, V8_POOLS, withActionPolicy } from '@mamoru/policy'
 import { address, baseRegistry } from '@mamoru/registry'
@@ -2443,26 +2443,116 @@ describe('what had to close before one account has it (otto/mamoru#649)', () => 
     expect(w.high).toBeCloseTo(1_500, 0)
   })
 
-  test("the owner's withdrawal and Stop wait for the review that is reading, and what the stop asks in it has an end", async () => {
-    const w = ownerWorld(10_000_000n, { v8Policy: conservadorLiveV8, settings: { forAccount: () => ({ settings: { ...DEFAULT_ENGINE_SETTINGS, stop: STOP }, versionId: 1, source: 'd1', override: [], accountCapUsdc: null }) } as never, opsScopedFlags: () => ({ automatic_stop: ['k'] }) })
-    w.chain.deployed = true
-    const o = w.op as unknown as { account(c: typeof ctx): { acc: AccountState }; lock(k: string): { run<T>(f: () => Promise<T>): Promise<T> }; stopForReview(a: AccountState, x: Observation): Promise<unknown> }
-    const { acc } = o.account(ctx)
-    Object.assign(acc, { policyId: conservadorLiveV8.policyId, grants: [{ name: 'enter-swap', permissionId: `0x${'aa'.repeat(32)}`, grant: {} as never }] })
-    const asked: string[] = []
-    const never = (what: string) => () => (asked.push(what), new Promise(() => {}))
-    Object.assign(o, { holdDepositWaitMs: 60, watchDeposits: never('deposits'), safeAt: never('nonce') })
-    // As the loop does, in the turn of the account.
-    const review = () => o.lock('k').run(() => o.stopForReview(acc, world().seen(SETTLED)))
-    const [first, plan] = await Promise.all([review(), quiet(() => w.op.prepareTransfer(ctx, { to: TO, amountUsdc: '3000000' }))])
-    // Each is asked, once or twice: a timer may end a millisecond early, and what is left of the wait asks again.
-    expect([first, [...new Set(asked)].sort()]).toEqual([null, ['deposits', 'nonce']])
-    const [, sent] = await Promise.all([review(), quiet(() => w.op.submit(ctx, 'transfer', sign(plan.out.ownerTx)))])
-    expect(sent.out).toMatchObject({ kind: 'transfer', state: 'confirmed' })
-    const [, tx] = await Promise.all([review(), w.op.prepareStop(ctx)])
-    const [, stopped] = await Promise.all([review(), quiet(() => w.op.submit(ctx, 'stop', sign(tx)))])
-    expect(stopped.out).toMatchObject({ kind: 'exit', state: 'confirmed' })
-    expect([acc.active, acc.stop]).toEqual([false, undefined])
+  describe('while a review reads for the stop', () => {
+    const reading = () => {
+      const w = ownerWorld(10_000_000n, { v8Policy: conservadorLiveV8, settings: { forAccount: () => ({ settings: { ...DEFAULT_ENGINE_SETTINGS, stop: STOP }, versionId: 1, source: 'd1', override: [], accountCapUsdc: null }) } as never, opsScopedFlags: () => ({ automatic_stop: ['k'] }) })
+      w.chain.deployed = true
+      type Fn = (...a: never[]) => Promise<unknown>
+      const o = w.op as unknown as { account(c: typeof ctx): { acc: AccountState }; lock(k: string): { run<T>(f: () => Promise<T>): Promise<T> }; stopForReview(a: AccountState, x: Observation): Promise<unknown>; planTransfer: Fn; execute: Fn; planStop: Fn }
+      const { acc } = o.account(ctx)
+      Object.assign(acc, { policyId: conservadorLiveV8.policyId, grants: [{ name: 'enter-swap', permissionId: `0x${'aa'.repeat(32)}`, grant: {} as never }] })
+      const log: string[] = []
+      const never = (what: string) => () => (log.push(what), new Promise(() => {}))
+      Object.assign(o, { watchDeposits: never('deposits'), safeAt: never('nonce') })
+      const seen = world().seen(SETTLED)
+      return { w, o, acc, log, review: () => o.stopForReview(acc, seen) }
+    }
+
+    test('neither read answers: both are asked at once, and the review goes on 10 seconds later, not 20', async () => {
+      const { review, log } = reading()
+      const said = alerts()
+      jest.useFakeTimers({ now: T0 * 1_000 } as never)
+      try {
+        const turns = async () => {
+          for (let i = 0; i < 50; i++) await Promise.resolve()
+        }
+        const start = Date.now()
+        let ended: number | undefined
+        const r = review().finally(() => (ended = Date.now() - start))
+        await turns()
+        expect([...log].sort()).toEqual(['deposits', 'nonce'])
+        jest.advanceTimersByTime(9_999)
+        await turns()
+        expect(ended).toBeUndefined()
+        jest.advanceTimersByTime(1)
+        await turns()
+        expect(ended).toBe(10_000)
+        expect(await r).toBeNull()
+        // Nothing is asked again.
+        expect(log).toHaveLength(2)
+      } finally {
+        jest.useRealTimers()
+        said.stop()
+      }
+    })
+
+    // The limit SP-07 writes down: it is what a doubt costs, not what anybody wants.
+    test('a nonce that never answers, with a withdrawal sent, in a fall: nothing is sold for an hour, ops hears of the fall at once and of the silence after 30 minutes', async () => {
+      const w = world()
+      const said = alerts()
+      const start = Date.now()
+      try {
+        await w.review(SETTLED)
+        w.later()
+        w.o.holdDepositWaitMs = 5
+        let asked = 0
+        spyOn(w.o.client as { readContract(): Promise<bigint> }, 'readContract').mockImplementation(() => (asked++, new Promise(() => {})))
+        w.withdraw(100, { state: 'failed', code: 'OWNER_TX_ERROR', block: undefined, safeNonce: '50' })
+        const seen: unknown[] = []
+        for (let m = 0; m <= 60; m += 10) {
+          setSystemTime(new Date(start + m * 60_000))
+          const r = await w.review({ stable: 600, each: 150, by: 0.8 })
+          seen.push([m, r.kind, said.of().some((x) => x.includes('and prices took 6.0% of it')), said.of().some((x) => x.includes('no whole read since'))])
+          w.later(3_000)
+        }
+        expect(asked).toBe(7)
+        expect(seen).toEqual([
+          ...[0, 10, 20, 30].map((m) => [m, null, true, false]),
+          ...[40, 50].map((m) => [m, null, true, true]),
+          [60, 'reduce', true, true],
+        ])
+      } finally {
+        setSystemTime()
+        said.stop()
+      }
+    })
+
+    test("the owner's withdrawal and Stop start only when it ended", async () => {
+      const { w, o, acc, log, review } = reading()
+      Object.assign(o, { holdDepositWaitMs: 60 })
+      for (const step of ['planTransfer', 'execute', 'planStop'] as const) {
+        const was = o[step].bind(w.op)
+        o[step] = (...a) => (log.push(step), was(...a))
+      }
+      // As the loop does, in the turn of the account. The owner asks once the review is waiting for its reads.
+      const during = async <T,>(owner: () => Promise<T>) => {
+        log.length = 0
+        let asked!: () => void
+        const waiting = new Promise<void>((done) => (asked = done))
+        const r = o.lock('k').run(async () => {
+          const stop = review()
+          asked()
+          await stop
+          log.push('ended')
+        })
+        await waiting
+        const out = await owner()
+        await r
+        // Asked once or twice: a timer may end a millisecond early, and what is left of the wait asks again.
+        return { out, log: log.filter((x, i) => x !== 'deposits' || log.indexOf(x) === i) }
+      }
+      const plan = await during(() => quiet(() => w.op.prepareTransfer(ctx, { to: TO, amountUsdc: '3000000' })))
+      expect(plan.log).toEqual(['deposits', 'nonce', 'ended', 'planTransfer'])
+      const sent = await during(() => quiet(() => w.op.submit(ctx, 'transfer', sign(plan.out.out.ownerTx))))
+      expect(sent.log).toEqual(['deposits', 'nonce', 'ended', 'execute'])
+      expect(sent.out.out).toMatchObject({ kind: 'transfer', state: 'confirmed' })
+      const tx = await during(() => w.op.prepareStop(ctx))
+      expect(tx.log).toEqual(['deposits', 'nonce', 'ended', 'planStop'])
+      const stopped = await during(() => quiet(() => w.op.submit(ctx, 'stop', sign(tx.out))))
+      expect(stopped.log).toEqual(['deposits', 'nonce', 'ended', 'execute'])
+      expect(stopped.out.out).toMatchObject({ kind: 'exit', state: 'confirmed' })
+      expect([acc.active, acc.stop]).toEqual([false, undefined])
+    })
   })
 })
 

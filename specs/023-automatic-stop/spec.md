@@ -134,7 +134,8 @@ It uses the sessions already signed: it only asks for less of what the policy al
     money taken out: the high moves in proportion and the share stays. A withdrawal on its way is a doubt only while the account
     is lower than at the last read. Whether one is on its way is what the operator knows of it; the Safe's nonce is asked only
     when an operation of the owner has no outcome yet, and can only say that it is over. Not read, or not in 10 seconds, the
-    withdrawal is still on its way.
+    withdrawal is still on its way. **So with a withdrawal sent, a nonce that does not answer holds back the sale for up to
+    the hour below, whatever the fall.** Ops hears of the fall at once and of the silence after 30 minutes.
   - **That time is one hour for all of them together**, and it comes back at 1/24 of the time that passes. A doubt right after
     another has none, one an hour later has 2.5 minutes, one a day later all of it. In a day the stop is without selling for
     two hours at most, whatever the number of doubts, one read more for each. A surplus does not use it.
