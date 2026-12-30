@@ -28,7 +28,12 @@ export const stillGood = (a: Asked, now: number = Date.now()): boolean => now - 
 /** Asks the Worker whether the account may choose `strategy` now, and for what its owner has to sign. `move`: the first `70 / 30`. */
 export async function askToSign(api: ApiClient, accountKey: string, strategy: StrategyId, move: boolean): Promise<Asked> {
   const askedAt = Date.now()
-  if (!move) return { strategy, of: strategy, askedAt, challenge: await api.strategyChallenge(accountKey, choiceOf(strategy)) }
+  if (!move) {
+    const challenge = await api.strategyChallenge(accountKey, choiceOf(strategy))
+    // An empty list would let any passkey of this site answer, or the one on this device, which the server did not name.
+    if (!challenge.credentialIds.length) throw new Error(copy.review.failed)
+    return { strategy, of: strategy, askedAt, challenge }
+  }
   const { strategyMove, ...tx } = await api.strategyMovePrepare(accountKey, { policyId: MIX_POLICY })
   const line = copy.review.pauseEnds
   const pauseEnds = strategyMove?.pauseEnds === true

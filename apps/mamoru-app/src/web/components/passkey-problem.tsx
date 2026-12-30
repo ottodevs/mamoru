@@ -40,7 +40,7 @@ export function PasskeyProblemDialog({ problem, onClose, onRetry, step = 'securi
   const own = step === 'security' ? null : passkeyProblemCopy.steps[step]
   // The browser's own words never reach the screen: only this app's (a PasskeyError says what to do).
   const lead = leadOver ?? (cancelled ? (own?.cancelled ?? passkeyProblemCopy.cancelled) : (own?.failed ?? (problem?.kind === 'failed' && problem.message ? problem.message : passkeyProblemCopy.failedHint)))
-  const hint = hintOver ?? (problem?.kind === 'cancelled' && problem.others ? passkeyProblemCopy.othersHint : cancelled ? (step === 'create' || !own ? passkeyProblemCopy.cancelledHint : passkeyProblemCopy.stepHint) : problem?.kind === 'failed' && problem.plain && own ? problem.message : step === 'create' ? passkeyProblemCopy.createHint : own ? passkeyProblemCopy.stepFailedHint : passkeyProblemCopy.failedHint)
+  const hint = hintOver ?? (problem?.others ? passkeyProblemCopy.othersHint : cancelled ? (step === 'create' || !own ? passkeyProblemCopy.cancelledHint : passkeyProblemCopy.stepHint) : problem?.kind === 'failed' && problem.plain && own ? problem.message : step === 'create' ? passkeyProblemCopy.createHint : own ? passkeyProblemCopy.stepFailedHint : passkeyProblemCopy.failedHint)
   // The control that had the focus when this opened: the retry starts a prompt from it, and it may be busy (off) by then.
   // One tap runs the retry once, however fast the second one comes (the dialog goes on the next render).
   const tapped = useRef(false)

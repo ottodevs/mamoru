@@ -29,14 +29,14 @@ const [C1, C2] = ['Y3JlZGVudGlhbC1vbmUtMQ', 'Y3JlZGVudGlhbC10d28tMg'] as const
 const TX: OwnerTxToSign = { safe: FIXTURE_ADDRESS as Address, chainId: 8453, safeTxHash: `0x${'ab'.repeat(32)}`, summary: [], expiresAt: 'x', prepareId: 'p1' }
 
 /** A browser with storage and an authenticator that answers with the first credential asked for; `asked`: every prompt's ids. */
-async function browser(run: (asked: string[][]) => Promise<void> | void, answer: () => void = () => undefined) {
+async function browser(run: (asked: string[][]) => Promise<void> | void, answer: () => unknown = () => undefined) {
   const store = new Map<string, string>()
   const asked: string[][] = []
   const bytes = (s: string) => new TextEncoder().encode(s).buffer
   const get = async (o: { publicKey: { allowCredentials: { id: Uint8Array }[] } }) => {
     const ids = o.publicKey.allowCredentials.map((c) => base64url(c.id.buffer as ArrayBuffer))
     asked.push(ids)
-    answer()
+    if (answer() === null) return null
     return { id: ids[0] ?? 'picked', response: { authenticatorData: bytes('a'), clientDataJSON: bytes('c'), signature: bytes('s') } }
   }
   const fakes: Record<string, unknown> = {
@@ -109,6 +109,24 @@ describe('the passkey prompt', () => {
         if (close) throw new DOMException('closed', 'NotAllowedError')
       },
     )
+  })
+
+  test('failed when it asked for one alone, or answered with nothing: the next prompt has them all too', async () => {
+    const ends: [string, () => never | null, string][] = [
+      ['dW5rbm93bi1h', () => { throw new DOMException('no', 'UnknownError') }, 'no'],
+      ['bm90aGluZy1h', () => null, 'No passkey signature was returned. Try again.'],
+    ]
+    for (const [A, end, message] of ends) {
+      const tx = { ...TX, credentialIds: [A, 'c29tZS1vdGhlcg'] }
+      await browser(async () => {
+        const problem = passkeyProblemOf(await signOwnerTx(tx, askedFor(tx, A)).catch((e: unknown) => e))
+        expect(problem).toMatchObject({ kind: 'failed', message, others: true })
+        expect(render(<PasskeyProblemDialog problem={problem} step="sign" onClose={() => {}} onRetry={() => {}} />).text).toContain(passkeyProblemCopy.othersHint)
+        expect(askedFor(tx, A)).toEqual(tx.credentialIds)
+      }, end)
+    }
+    // The same one named twice is one: there is no other to offer.
+    expect(askedFor({ credentialIds: ['c2FtZQ', 'c2FtZQ'] }, 'c2FtZQ')).toEqual(['c2FtZQ'])
   })
 
   test('closed by the screen that asked, or with no other to offer: the next prompt is the same', async () => {
