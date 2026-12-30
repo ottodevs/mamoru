@@ -521,6 +521,7 @@ describe('the recovery file on the Monad remote', () => {
   async function open(set: Address[], o: Parameters<typeof both>[0] = { live: true, any: true }) {
     const w = await both({ ...o, owners: set })
     w.h.db.raw.query('UPDATE accounts SET guardian = ?').run(FILE)
+    w.guardians.push(FILE)
     w.answer((c) => (c.path === '/guardian/remote/prepare' ? { status: 200, body: remote(w, set) } : c.path === '/guardian/remote' ? { status: 200, body: { state: 'done' } } : null))
     return w
   }
@@ -595,10 +596,10 @@ describe('the recovery file on the Monad remote', () => {
     expect(await withCredentials(c, a, k1!, { chainId: 8453, safe: w.address })).toMatchObject({ credentialIds: [K1.credentialId, K2.credentialId] })
   })
 
-  test('flag off: as before', async () => {
+  test('flag off: as before, but for what the home holds, which two providers say', async () => {
     const w = await open([K2.proxy, SHARED], {})
     const p = await w.post('/guardian/remote/prepare', {}, { hint: K2.credentialId })
-    expect([p.status, 'credentialIds' in p.body, w.reads]).toEqual([200, false, []])
+    expect([p.status, 'credentialIds' in p.body, w.reads]).toEqual([200, false, ['base-rpc1.test eth_call', 'base-rpc2.test eth_call']])
     expect((await w.post('/guardian/remote', { signature: `0x${'ab'.repeat(65)}`, credentialId: K2.credentialId })).status).toBe(200)
     expect(posts(w).map((x) => 'approver' in x.ctx)).toEqual([false, false])
   })

@@ -130,16 +130,17 @@ type PreparedRemote = Prepared & { remote?: unknown; step?: unknown; offer?: { c
  * confirmed owner set (account_owner_sets, else the row's: V4 derives the remote from the home's owners, so after a
  * confirmed owner change it is the new set's remote); its guardians are exactly the ones the home holds now (`onHome`, as
  * two providers say, otto/mamoru#613), whatever it was created with; the transaction is exactly the guardian setup of that
- * remote (nonce 0 before it exists, else at its nonce) with its hash. `present` and `blocked` carry nothing to sign. Null
- * when it checks out; otherwise why not.
+ * remote (nonce 0 before it exists, else at its nonce) with its hash. `present` and `blocked` carry nothing to sign, and
+ * they are all that passes while the home was not read (`onHome` null). Null when it checks out; otherwise why not.
  */
-export function preparedRemoteGuardianMismatch(row: Pick<AccountRow, 'address' | 'chain_id'> & Parameters<typeof accountContext>[0], body: unknown, onHome: readonly Address[], registryOf: RemoteRegistry = defaultRemoteRegistry, owners?: readonly Address[]): string | null {
+export function preparedRemoteGuardianMismatch(row: Pick<AccountRow, 'address' | 'chain_id'> & Parameters<typeof accountContext>[0], body: unknown, onHome: readonly Address[] | null, registryOf: RemoteRegistry = defaultRemoteRegistry, owners?: readonly Address[]): string | null {
   if (typeof body !== 'object' || body === null) return 'no body'
   const b = body as PreparedRemote
-  if (!onHome.length) return 'no guardian'
+  if (onHome === null && b.step !== 'present' && b.step !== 'blocked') return 'a transaction for guardians that were not read'
+  if (onHome?.length === 0) return 'no guardian'
   const said = Array.isArray(b.guardians) ? (b.guardians as unknown[]) : [b.guardian]
   const guardians = said.flatMap((g) => (typeof g === 'string' && isAddress(g, { strict: false }) ? [getAddress(g) as Address] : []))
-  if (said.length !== onHome.length || !onHome.every((g) => guardians.some((x) => isAddressEqual(x, g)))) return 'another guardian'
+  if (onHome && (said.length !== onHome.length || !onHome.every((g) => guardians.some((x) => isAddressEqual(x, g))))) return 'another guardian'
   const o = b.offer
   if (!o || typeof o.address !== 'string' || !isAddress(o.address, { strict: false }) || typeof o.chainId !== 'number' || typeof o.spec !== 'object' || o.spec === null) return 'no remote'
   const ctx = { ...accountContext(row), ...(owners?.length ? { owners: owners.map((o) => getAddress(o)) } : {}) }
@@ -760,9 +761,10 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     } catch {
       parsed = null
     }
-    const home = await readGuardiansTwice(c.var.chainFetch, ownerRpcUrls(c.env, BASE), BASE, row.address)
-    if (home.kind === 'unread') return apiError(c, 503, 'Mamoru could not read your account just now. Nothing was prepared. Try again in a minute.', 'CHAIN_UNREADABLE')
-    const why = preparedRemoteGuardianMismatch(row, parsed, home.kind === 'safe' ? home.guardians : [], remoteRegistry, owners)
+    // Only for something to sign: the panel asks this while nothing is left to do there too.
+    const home = (parsed as { tx?: unknown } | null)?.tx === undefined ? null : await readGuardiansTwice(c.var.chainFetch, ownerRpcUrls(c.env, BASE), BASE, row.address)
+    if (home?.kind === 'unread') return apiError(c, 503, 'Mamoru could not read your account just now. Nothing was prepared. Try again in a minute.', 'CHAIN_UNREADABLE')
+    const why = preparedRemoteGuardianMismatch(row, parsed, home && (home.kind === 'safe' ? home.guardians : []), remoteRegistry, owners)
     if (why) {
       console.error(`guardian remote prepare refused for ${row.account_key}: ${why}`)
       return apiError(c, 502, 'Mamoru could not confirm what you are about to approve. Nothing was signed.', 'BUILD_MISMATCH')

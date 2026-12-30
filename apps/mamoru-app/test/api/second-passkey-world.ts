@@ -1,8 +1,8 @@
 import { createHash, sign } from 'node:crypto'
-import { decodeFunctionData, encodeFunctionData, encodeFunctionResult, getAddress, isAddressEqual, numberToHex, parseAbi, toHex, zeroAddress, type Hex } from 'viem'
+import { decodeFunctionData, encodeFunctionData, encodeFunctionResult, getAddress, isAddressEqual, numberToHex, parseAbi, toFunctionSelector, toHex, zeroAddress, type Hex } from 'viem'
 import type { AccountContext, Address, OwnerResponse, PasskeyOwner, SignInChallenge, StrategyMoveInput } from '@mamoru/domain'
 import { addOwnerTx, ownersAfterAdd, ownersAfterRemove, prevOwnerOf, removeOwnerTx, safeTxHashOf } from '@mamoru/account/backup-owner'
-import { cancelRecoveryTx, RECOVERY_MODULE } from '@mamoru/account/guardian'
+import { cancelRecoveryTx, RECOVERY_MODULE, recoveryModules, socialRecoveryModuleAbi } from '@mamoru/account/guardian'
 import { buildStrategyMove, strategyMoveKeys, strategyMoveLines } from '@mamoru/account/strategy-move'
 import { conservadorLiveV9 } from '@mamoru/policy'
 import { RECOVERY_STATE_PATH, type RecoveryStateMessage } from '@mamoru/account/guardian/recovery'
@@ -24,6 +24,8 @@ export const SHARED = address('SafeWebAuthnSharedSigner', baseRegistry) as Addre
 const MULTICALL3 = address('Multicall3', baseRegistry) as Address
 const NOW = new Date('2026-12-23T10:00:00Z')
 export const RP_ID = 'app.mamoru.lol'
+
+const IS_MODULE_ENABLED = toFunctionSelector('isModuleEnabled(address)')
 
 const multicallAbi = parseAbi([
   'struct Call3 { address target; bool allowFailure; bytes callData; }',
@@ -96,6 +98,8 @@ export function world(o: { providers?: number; env?: Record<string, string> } = 
   const elsewhere = new Set<string>()
   /** Chains with no passkey factory, whether the account has a Safe there or not. */
   const noFactory = new Set<number>()
+  /** What the 7-day module has for the account's Safe at home, on when there is anything. */
+  const guardians: Address[] = []
   /** The sessions SmartSession lists on the account's Safe; null: it does not say. */
   let sessions: Hex[] | null = null
   let paused = false
@@ -125,6 +129,17 @@ export function world(o: { providers?: number; env?: Record<string, string> } = 
       if (isAddressEqual(to, SIGNER_FACTORY)) return safe?.factory === false || noFactory.has(id) ? '0x' : encodeFunctionResult({ abi: signerFactoryAbi, functionName: 'SINGLETON', result: SIGNER_SINGLETON })
       if (sessions && isAddressEqual(to, address('SmartSession', baseRegistry) as Address)) return encodeFunctionResult({ abi: smartSessionV4Abi, functionName: 'getPermissionIDs', result: sessions })
       if (isAddressEqual(to, address('MamoruActionPolicyV3', baseRegistry) as Address)) return encodeFunctionResult({ abi: mamoruActionPolicyV2Abi, functionName: 'isPaused', result: paused })
+      if (id === 8453 && homeAddress && guardians.length) {
+        if (isAddressEqual(to, homeAddress) && data.startsWith(IS_MODULE_ENABLED)) return encodeFunctionResult({ abi: safeAbi, functionName: 'isModuleEnabled', result: data.toLowerCase().endsWith(RECOVERY_MODULE.slice(2).toLowerCase()) })
+        const module = recoveryModules(baseRegistry).find((m) => isAddressEqual(m.address, to))
+        if (module) {
+          const { functionName } = decodeFunctionData({ abi: socialRecoveryModuleAbi, data })
+          const on = module.address === RECOVERY_MODULE
+          if (functionName === 'getGuardians') return encodeFunctionResult({ abi: socialRecoveryModuleAbi, functionName, result: on ? guardians : [] })
+          if (functionName === 'threshold') return encodeFunctionResult({ abi: socialRecoveryModuleAbi, functionName, result: on ? 1n : 0n })
+          return encodeFunctionResult({ abi: socialRecoveryModuleAbi, functionName: 'getRecoveryRequest', result: { guardiansApprovalCount: 0n, newThreshold: 0n, executeAfter: 0n, newOwners: [] } })
+        }
+      }
       // Only the account's own Safe has code; any other address answers like an empty one.
       if (!owners || (homeAddress && !isAddressEqual(to, homeAddress) && !elsewhere.has(to.toLowerCase()))) return '0x'
       return data === encodeFunctionData({ abi: safeAbi, functionName: 'nonce' }) ? encodeFunctionResult({ abi: safeAbi, functionName: 'nonce', result: safe?.nonce ?? 0n }) : encodeFunctionResult({ abi: safeAbi, functionName: 'getOwners', result: owners })
@@ -228,6 +243,7 @@ export function world(o: { providers?: number; env?: Record<string, string> } = 
     h,
     chainFetch,
     chain,
+    guardians,
     elsewhere,
     noFactory,
     broken,
