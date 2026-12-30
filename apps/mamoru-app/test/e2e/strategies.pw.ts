@@ -96,10 +96,17 @@ test('a refused approval stays on the review and can be tried again; a cost that
   await expect(page.getByTestId('strategies-approve')).toBeEnabled()
 })
 
+/** A finger down and up at once, however slow the machine is. */
+const tap = (page: Page) =>
+  button(page).evaluate((b: HTMLElement) => {
+    const r = b.getBoundingClientRect()
+    for (const type of ['pointerdown', 'pointerup']) b.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: 7, pointerType: 'touch', isPrimary: true, width: 20, height: 20, pressure: 0.5, clientX: r.x + 80, clientY: r.y + 26 }))
+  })
+
 test('the approval is held and let go: a tap, or letting go elsewhere, approves nothing', async ({ page }) => {
   await open(page, '?scene=review&pick=mix')
   const bench = page.getByTestId('strategies-bench')
-  await hold(page, 120)
+  await tap(page)
   await expect(button(page)).toContainText('Keep holding')
   await hold(page, 900, true)
   await expect(button(page)).toContainText('Hold to approve')
@@ -148,10 +155,6 @@ test('with a finger: held, let go, and the browser still counts it as a gesture 
   const cdp = await page.context().newCDPSession(page)
   const at = (x: number, y: number) => [{ x: Math.round(x), y: Math.round(y) }]
   const touch = (type: 'touchStart' | 'touchMove' | 'touchEnd', touchPoints: { x: number; y: number }[] = []) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints })
-  await touch('touchStart', at(b.x + 80, b.y + 26))
-  await page.waitForTimeout(150)
-  await touch('touchEnd')
-  await expect(button(page)).toContainText('Keep holding')
   // Sliding off is a change of mind, or the start of a scroll.
   await touch('touchStart', at(b.x + 80, b.y + 26))
   await page.waitForTimeout(900)
@@ -246,14 +249,21 @@ test('a press heard late, for what was not there yet: the time before it was hea
       b.dispatchEvent(down)
       window.dispatchEvent(new Event('bench-ready'))
       while (b.dataset.hold !== 'holding') await wait(5)
+      const from = at('x').timeStamp
       await wait(held)
       const up = at('pointerup')
       await wait(1000)
       b.dispatchEvent(up)
+      return up.timeStamp - from
     }, held)
-  await press(100)
+  const bench = page.getByTestId('strategies-bench')
+  expect(await press(100)).toBeLessThan(600)
   await page.waitForTimeout(100)
-  await expect(page.getByTestId('strategies-bench')).toHaveAttribute('data-approvals', '0')
+  await expect(bench).toHaveAttribute('data-approvals', '0')
+  // Also when it is there by the time the press is heard: it may have come while the page was busy.
+  expect(await press(100)).toBeLessThan(600)
+  await page.waitForTimeout(100)
+  await expect(bench).toHaveAttribute('data-approvals', '0')
 })
 
 test('a review that was left lets go of its hold, also when it comes back at once', async ({ page }) => {

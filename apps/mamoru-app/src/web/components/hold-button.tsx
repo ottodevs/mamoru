@@ -73,8 +73,8 @@ export function HoldButton({ label, more, letGo, short, busy, waiting, disabled 
   }
   /**
    * How long it was held since it counts. A page that was busy hears a finger late, so the time between both events, as
-   * the browser stamped them, has a say too: the shorter one is the one that was held. `late`: how long a press that had
-   * to wait for its data was down before it was heard.
+   * the browser stamped them, has a say too: the shorter one is the one that was held. `late`: how long it was down
+   * before it was heard. What is on screen may have come in that time.
    */
   const heldFor = (p: { since: number; down: number; heard: number; late: number }, up: number) => Math.min(performance.now() - p.since, up - p.down - p.late - (p.since - p.heard))
   const cancel = () => {
@@ -151,7 +151,7 @@ export function HoldButton({ label, more, letGo, short, busy, waiting, disabled 
         pressed.current = virtual(e)
         began.current = { of: live }
         if (off || e.button !== 0 || reducedMotion() || pressed.current) return
-        press.current = { id: e.pointerId, since: null, x: e.clientX, y: e.clientY, down: e.timeStamp, heard: performance.now(), late: live === null ? Math.max(0, new Event('now').timeStamp - e.timeStamp) : 0 }
+        press.current = { id: e.pointerId, since: null, x: e.clientX, y: e.clientY, down: e.timeStamp, heard: performance.now(), late: Math.max(0, new Event('now').timeStamp - e.timeStamp) }
         if (live !== null) count()
         else to('early')
       }}
