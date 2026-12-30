@@ -1342,6 +1342,16 @@ describe('RCS-28: a file that was on a Safe of the account and left it', () => {
     // Listed and still there: nothing is said against it.
     expect((await w.base.op.guardianSafes(ctx)).safes.map((s) => s.blocked)).toEqual([null, null])
     outside(w.chains.sibling, [])
+    // One of its modules says that a recovery waits, and another does not answer: the file may be on that one.
+    const client = w.chains.sibling.client as unknown as { readContract: (a: { address: Address; functionName: string }) => Promise<unknown> }
+    const real = client.readContract
+    client.readContract = async (a) => {
+      if (a.functionName !== 'getRecoveryRequest') return real(a)
+      if (a.address !== RECOVERY_MODULE) throw new Error('HTTP 429')
+      return { guardiansApprovalCount: 1n, newThreshold: 1n, executeAfter: 9n, newOwners: [STRANGER] }
+    }
+    expect([await seen(), (await w.base.op.guardianSafes(ctx)).safes.map((s) => s.partly)]).toEqual([[at(8453), at(1)], [undefined, true]])
+    client.readContract = real
     expect(await seen()).toEqual([at(8453), at(1, { gone: true })])
     outside(w.chains.sibling, [FILE])
     expect(await seen()).toEqual([at(8453), at(1)])
@@ -1593,6 +1603,66 @@ describe('no Safe is made elsewhere for an account whose creation file left its 
     expect([guardians(x.chains.home), await offered(x)]).toEqual([[FIRST], OPEN])
   })
 
+  test('RC-13: from before its removal is sent until the home is past it, no Safe on Monad is signed for or made by a read that still shows it', async () => {
+    const v4 = { ...monadCtx, remote: { ...SPEC, policyId: 'one-auth-v4-remote', home: HOME, homeDomain: 6 } } as unknown as AccountContext
+    // The file of the creation, and one that was set since.
+    for (const first of [true, false]) {
+      const w = first ? created() : created({ on: { home: [FILE] } })
+      if (!first) w.base.acc.ctx = ctx
+      const file = first ? FIRST : FILE
+      const may = (step: 'create' | 'sign') => w.base.op.remoteMayStart('k', v4, step).then((r) => r, (e: HttpError) => e.code)
+      const remove = async () => code(w.base.op.submitGuardianRemove(ctx, approve(live, await w.base.op.prepareGuardianRemove(ctx, { guardian: file }))))
+      expect([first, await may('create'), await may('sign')]).toEqual([first, [file], [file]])
+      let disk = ''
+      // It is out, and nobody knows what became of it.
+      w.chains.home.set({ send: 'lost', landing: () => void (disk = w.base.disk.kept) })
+      expect([first, await remove()]).toEqual([first, 'GUARDIAN_UNKNOWN'])
+      const kept = JSON.parse(disk).k as AccountState
+      expect([first, kept.creationFileUnsure, kept.guardian?.leaving, kept.creationFileLeft]).toEqual([first, first ? { nonce: '3' } : undefined, first ? undefined : { nonce: '3' }, undefined])
+      const shut = async () => expect([first, await may('create'), await may('sign')]).toEqual([first, 'GUARDIAN_READ_UNAVAILABLE', 'GUARDIAN_READ_UNAVAILABLE'])
+      await shut()
+      // A look at the home that still shows it, and the next process, say the same.
+      await w.base.op.guardianStatus(ctx)
+      await shut()
+      w.restart()
+      w.inside()
+      await shut()
+      // Something else spent that nonce, and the file is there: it did not go.
+      w.chains.home.chain.nonce = 4n
+      expect([first, await may('create'), await may('sign'), w.base.acc.creationFileUnsure]).toEqual([first, [file], [file], undefined])
+      // Sent again, and it goes.
+      w.chains.home.set({ send: undefined, landing: undefined })
+      expect([first, await remove(), await may('create'), w.base.acc.creationFileLeft, w.base.acc.creationFileUnsure]).toEqual([first, 'OK', [], first ? true : undefined, undefined])
+    }
+    // Of one whose set-up is still on record as sent, a look at the home does not lose it.
+    const early = created({ on: { home: [FILE] } })
+    early.base.acc.ctx = ctx
+    early.base.acc.guardian = { address: FILE, at: '', pending: { nonce: '2' }, leaving: { nonce: '3' } }
+    await early.base.op.guardianStatus(ctx)
+    expect(early.base.acc.guardian).toEqual({ address: FILE, at: expect.any(String), leaving: { nonce: '3' } })
+    // A full disk stops no removal of a file that is on the list there: until the next save it is known in memory.
+    const full = created()
+    await full.base.op.guardianStatus(ctx)
+    full.chains.home.set({ send: 'lost' })
+    const p = approve(live, await full.base.op.prepareGuardianRemove(ctx, { guardian: FIRST }))
+    full.base.disk.full = true
+    expect([await code(full.base.op.submitGuardianRemove(ctx, p)), full.base.acc.creationFileUnsure]).toEqual(['GUARDIAN_UNKNOWN', { nonce: '3' }])
+    // Known to have left, and there again as one that was found: nothing is in doubt.
+    const back = created()
+    back.base.acc.creationFileLeft = true
+    back.chains.home.set({ send: 'lost' })
+    expect([await code(off(back)), back.base.acc.creationFileUnsure]).toEqual(['GUARDIAN_UNKNOWN', undefined])
+    // What is taken off beside it says nothing of it.
+    const other = created({ on: { home: [FIRST, OTHER.address as Address] } })
+    other.chains.home.set({ send: 'lost' })
+    expect([await code(other.base.op.submitGuardianRemove(ctx, approve(live, await other.base.op.prepareGuardianRemove(ctx, { guardian: OTHER.address })))), other.base.acc.creationFileUnsure, other.base.acc.guardian?.leaving]).toEqual(['GUARDIAN_UNKNOWN', undefined, undefined])
+    const beside = created({ on: { home: [FILE, OTHER.address as Address] } })
+    beside.base.acc.ctx = ctx
+    beside.base.acc.guardian = { address: FILE, at: 'then' }
+    beside.chains.home.set({ send: 'lost' })
+    expect([await code(beside.base.op.submitGuardianRemove(ctx, approve(live, await beside.base.op.prepareGuardianRemove(ctx, { guardian: OTHER.address })))), beside.base.acc.guardian]).toEqual(['GUARDIAN_UNKNOWN', { address: FILE, at: 'then' }])
+  })
+
   test('one taken off elsewhere, which nobody here has read, stops the one on Ethereum too: the home is read when it is made', async () => {
     const make = (w: World) => code(w.base.op.siblingMayStart(w.base.acc.ctx, false))
     const gone = (w: World) => void Object.assign(w.chains.home.chain.held.get(RECOVERY_MODULE)!, { guardians: [], threshold: 0n })
@@ -1786,7 +1856,14 @@ describe('no Safe is made elsewhere for an account whose creation file left its 
     const at = lost.base.op as unknown as typeof op
     at.v4PolicyOf = op.v4PolicyOf
     for (const x of lost.witnesses.home) x.client = { ...x.client, getCode: async () => undefined } as never
-    expect([await code(at.v4RemoteBinding(lost.base.acc)), lost.base.acc.creationFileUnsure, lost.base.acc.creationFileLeft]).toEqual(['REMOTE_NOT_OFFERED', { nonce: '3' }, undefined])
+    expect([await code(at.v4RemoteBinding(lost.base.acc)), await code(lost.base.op.prepareRemoteGuardianFor(ctx)), lost.base.acc.creationFileUnsure, lost.base.acc.creationFileLeft]).toEqual(['GUARDIAN_READ_UNAVAILABLE', 'GUARDIAN_READ_UNAVAILABLE', { nonce: '3' }, undefined])
+    // A doubt beside the mark that it left is none: it is refused with no read, and nobody is told to try again.
+    const both = await unsure()
+    both.base.acc.creationFileLeft = true
+    const inside = both.base.op as unknown as typeof op
+    inside.v4PolicyOf = op.v4PolicyOf
+    both.witnesses.home.length = 0
+    expect([await code(inside.v4RemoteBinding(both.base.acc)), await code(both.base.op.prepareRemoteGuardianFor(ctx))]).toEqual(['REMOTE_NOT_OFFERED', 'REMOTE_GUARDIAN_NOT_OFFERED'])
     // A read of the home that cannot be had settles nothing.
     const w2 = await unsure()
     const real = w2.witnesses.home.splice(1)

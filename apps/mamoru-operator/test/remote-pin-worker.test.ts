@@ -63,11 +63,13 @@ describe('#356 r3: the Worker asks the real Monad operator for the pinned remote
       // the key the Base operator pins is the one its own peer client is given by the Monad operator's server
       let pinned: Address | undefined
       const w = await worker(m.url, (b) => offer(home(b, pinned!)))
-      pinned = await new RemotePeer(143, m.url, SECRET).key(accountContext(w.base()))
+      const peer = new RemotePeer(143, m.url, SECRET)
+      peer.guard = async () => null
+      pinned = await peer.key(accountContext(w.base()))
       for (const route of ['activate', 'migrate-v4']) expect(await w.call(`/${route}/prepare`)).toMatchObject({ status: 200 })
       expect(w.seen.filter((s) => s === `POST ${m.url}/api/accounts/${w.base().account_key}/remote-key`)).toHaveLength(2)
       // stable: the server keeps the key it gave (Operator.remoteKey), whoever asks
-      expect(await new RemotePeer(143, m.url, SECRET).key(accountContext(w.base()))).toBe(pinned)
+      expect(await peer.key(accountContext(w.base()))).toBe(pinned)
     } finally {
       m.server.stop(true)
     }

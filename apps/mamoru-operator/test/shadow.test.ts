@@ -103,6 +103,7 @@ describe('an RPC proxy of a shadow', () => {
 describe('the peer client of a shadow', () => {
   test('a POST to another operator never leaves', async () => {
     const peer = new RemotePeer(143, 'http://127.0.0.1:1', 'secret', () => Promise.reject(new Error(SHADOW_REFUSAL)))
+    peer.guard = async () => null
     await expect(peer.provision({ accountKey: 'a', chainId: 143, address: TO } as unknown as AccountContext)).rejects.toThrow(SHADOW_REFUSAL)
   })
 })

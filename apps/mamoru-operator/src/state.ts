@@ -241,7 +241,8 @@ export type AccountState = {
    * guardian was found there, by an operator or before this was kept: nobody has shown Mamoru whose it is. An account created with
    * its file has a record only for the team's Safe beside it.
    */
-  guardian?: { address: string; at: string; pending?: { nonce: string }; proof?: { kind: 'file' | 'safe'; nonce: string } }
+  /** `leaving`: its removal from the home was sent, with this nonce of that Safe. A read that is not past it may be from before it went. */
+  guardian?: { address: string; at: string; pending?: { nonce: string }; proof?: { kind: 'file' | 'safe'; nonce: string }; leaving?: { nonce: string } }
   /**
    * otto/mamoru#615: the guardians on the home that are, or were when they were first seen, a Safe of the team. What says at the start
    * that one of them is in no MAMORU_TEAM_SAFE* any more (`teamSafesLost`).
@@ -251,9 +252,9 @@ export type AccountState = {
   creationFileLeft?: true
   /**
    * otto/mamoru#613 (spec 018 RC-14): whether that file is still on the home is not known: two recovery modules are on there, and it is not
-   * among the guardians of the one that is read. Not `creationFileLeft`, which stays for good: it goes with that mark, or when two providers
-   * read the file there after that. `nonce`: of the home, when it was last read so (absent: written before this was kept). What an older
-   * read shows does not end it.
+   * among the guardians of the one that is read; or its removal was sent. Not `creationFileLeft`, which stays for good: it goes with that
+   * mark, or when two providers read the file there after that. `nonce`: of the home, when it was last read so, or the one that the removal
+   * spends (absent: written before this was kept). What an older read shows does not end it.
    */
   creationFileUnsure?: { nonce?: string }
   /**

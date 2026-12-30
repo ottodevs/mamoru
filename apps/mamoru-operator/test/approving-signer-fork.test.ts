@@ -66,6 +66,8 @@ const P2 = passkeyOwner(K2.x, K2.y).address
 const P3 = passkeyOwner(K3.x, K3.y).address
 const wallet = privateKeyToAccount(toHex(0x5a7e0010n, { size: 32 }))
 const file = privateKeyToAccount(toHex(0x5a7e0011n, { size: 32 }))
+/** One that was taken off does not go on again (GUARDIAN_FILE_USED): each set-up after it has a new one. */
+const [file2, file3] = [0x5a7e0021n, 0x5a7e0022n].map((k) => privateKeyToAccount(toHex(k, { size: 32 }))) as [typeof file, typeof file]
 
 const words = (k: SoftwarePasskey) => ({ x: toHex(k.x, { size: 32 }), y: toHex(k.y, { size: 32 }) })
 const by = (c: AccountContext, k: SoftwarePasskey): AccountContext => (k === K1 ? c : { ...c, approver: words(k) })
@@ -287,12 +289,12 @@ describe.skipIf(!RUN)('the approving signer on a Base fork (#613)', () => {
     const p = await op.prepareBackupOwner(by(c, k), { remove: owner })
     expect(await mining(f, op.submitBackupOwner(by(c, k), { ...assertion(p, k), namedRemove: owner } as never))).toMatchObject({ state: 'done' })
   }
-  const setFile = async (c: AccountContext, k: SoftwarePasskey) => {
-    const p = await op.prepareGuardian(by(c, k), { guardian: file.address, ...(await proof(c.address, file, 'recovery-file')) } as never)
+  const setFile = async (c: AccountContext, k: SoftwarePasskey, who = file) => {
+    const p = await op.prepareGuardian(by(c, k), { guardian: who.address, ...(await proof(c.address, who, 'recovery-file')) } as never)
     expect(await op.submitGuardian(by(c, k), assertion(p, k))).toMatchObject({ state: 'done' })
   }
-  const removeFile = async (c: AccountContext, k: SoftwarePasskey) => {
-    const p = await op.prepareGuardianRemove(by(c, k), { guardian: file.address })
+  const removeFile = async (c: AccountContext, k: SoftwarePasskey, who = file) => {
+    const p = await op.prepareGuardianRemove(by(c, k), { guardian: who.address })
     expect(await op.submitGuardianRemove(by(c, k), assertion(p, k))).toMatchObject({ state: 'done' })
   }
   const askRecovery = async (c: AccountContext) => {
@@ -336,8 +338,9 @@ describe.skipIf(!RUN)('the approving signer on a Base fork (#613)', () => {
       expect(await refusal(op.submit(by(two, K2), 'transfer', assertion(ownerTx, K2)))).toBe('BAD_SIGNATURE')
       on = true
       await removeFile(two, K1)
-      await setFile(two, K1)
-      await removeFile(two, K2)
+      expect(await refusal(setFile(two, K1))).toBe('GUARDIAN_FILE_USED')
+      await setFile(two, K1, file2)
+      await removeFile(two, K2, file2)
       expect(await op.guardianStatus(two)).toMatchObject({ guardians: [] })
     },
     LONG,
@@ -346,7 +349,7 @@ describe.skipIf(!RUN)('the approving signer on a Base fork (#613)', () => {
   test(
     'RCS-05: K2 cannot remove itself, not even with a removal K1 prepared; once K1 removes it on chain it approves nothing',
     async () => {
-      await setFile(two, K1)
+      await setFile(two, K1, file3)
       expect(await refusal(op.prepareBackupOwner(by(two, K2), { remove: P2 }))).toBe('SIGNER_REMOVE_SELF')
       const p = await op.prepareBackupOwner(two, { remove: P2 })
       expect(await refusal(op.submitBackupOwner(by(two, K2), { ...assertion(p, K2), namedRemove: P2 } as never))).toBe('SIGNER_REMOVE_SELF')
@@ -357,7 +360,7 @@ describe.skipIf(!RUN)('the approving signer on a Base fork (#613)', () => {
       expect(await refusal(op.submit(by(two, K2), 'transfer', assertion(ownerTx, K2)))).toBe('SIGNER_NOT_OWNER')
       expect(await refusal(op.prepareTransfer(by(two, K2), { to: SINK, amountUsdc: '1000000' }))).toBe('SIGNER_NOT_OWNER')
       expect(await refusal(op.prepareCancelRecovery(by(two, K2)))).toBe('NO_RECOVERY_PENDING')
-      expect(await refusal(op.prepareGuardianRemove(by(two, K2), { guardian: file.address }))).toBe('SIGNER_NOT_OWNER')
+      expect(await refusal(op.prepareGuardianRemove(by(two, K2), { guardian: file3.address }))).toBe('SIGNER_NOT_OWNER')
       expect(await refusal(op.prepareBackupOwner(by(two, K2), { remove: SHARED }))).toBe('SIGNER_FIRST_PASSKEY')
       expect(await sends()).toBe(before)
       await withdraw(two, K1)

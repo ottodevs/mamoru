@@ -60,6 +60,11 @@ describe('one Safe', () => {
     expect(one('v4-remote', { kind: 'none' }, { signed: true })).toMatchObject({ state: 'not-deployed', signed: true, blocked: null })
   })
 
+  test('it says that one of its recovery modules did not answer, and nothing where all of them did', () => {
+    expect(one('sibling', holding([], { modulesNotRead: [STRANGER] })).partly).toBe(true)
+    for (const r of [holding([FILE]), holding([FILE], { modulesNotRead: [] })]) expect(one('sibling', r)).not.toHaveProperty('partly')
+  })
+
   test('whether a recovery can end there is every reason together, whichever is the one that is told', () => {
     const strange = { modules: [RECOVERY_MODULE, at('77')] }
     const requests = [{ module: RECOVERY_MODULE, newOwners: [STRANGER], newThreshold: 1n, executeAfter: 1n, approvals: 1n }]
