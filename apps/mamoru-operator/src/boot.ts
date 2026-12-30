@@ -784,6 +784,8 @@ export function assertShadowRelayers(relayers: readonly Pick<Relayer, 'refusal'>
 
 /** Starts the operator: relayer key, state, loopback bundler, HTTP server, and the engine loops that were active. */
 export async function bootOperator(o: BootOptions) {
+  /** Every timer set here: stop() clears them (otto/mamoru#643). */
+  const timers: ReturnType<typeof setTimeout>[] = []
   // otto/mamoru#523: a shadow refuses to start on a live state dir (or a link into one), a live port or a public
   // address, before it reads or opens anything.
   if (o.shadow) {
@@ -980,7 +982,7 @@ export async function bootOperator(o: BootOptions) {
     const bmTick = () => scoped('bridge', () => bm.tick())
     // otto/mamoru#523: the leg's tick mints on Monad and settles burns: a shadow keeps the journal (its engines read it) and never ticks.
     if (!o.shadow) {
-      setInterval(() => void bmTick(), 60_000)
+      timers.push(setInterval(() => void bmTick(), 60_000))
       void bmTick()
     }
     console.log(`[operator] bridge leg to Monad on (v6 accounts): ${bm.pendingCount()} burn(s) in flight, ${monadRelayer ? `mints from relayer ${monadRelayer.address} on Monad` : `no mints (${mintRefusal})`}`)
@@ -1026,7 +1028,7 @@ export async function bootOperator(o: BootOptions) {
         for (const r of rs) if (!r.ok) logErr('[alert]', `peer operator of chain ${r.chainId} ${r.why}: new placements and Starts wait until it answers (MAMORU_PEER_OPERATORS)`)
       })
     checkPeers()
-    setTimeout(checkPeers, 60_000).unref?.()
+    timers.push(setTimeout(checkPeers, 60_000).unref())
   }
   let retune = () => {}
   // otto/mamoru#129: reassigned once the snapshot loop exists (it needs `operator`, built below); the settings
@@ -1110,21 +1112,21 @@ export async function bootOperator(o: BootOptions) {
   for (const peer of Object.values(remotePeers)) peer.guard = (accountKey, ctx) => operator.guardianBlocksRemote(accountKey, ctx)
   // otto/mamoru#251: an account's own Safe on a remote chain is provisioned when its approval lands, and again every
   // minute until its operator reports it running (a deploy that failed, a peer that was down).
-  if (Object.keys(remotePeers).length) setInterval(() => void scoped('remotes', () => operator.tickRemotes()), 60_000).unref?.()
+  if (Object.keys(remotePeers).length) timers.push(setInterval(() => void scoped('remotes', () => operator.tickRemotes()), 60_000).unref())
   // otto/mamoru#277: each relayer's native balance is read on this minute tick, at most every 10 min (metrics.ts RELAYER_READ_MS).
-  setInterval(() => void scoped('relayers', () => operator.tickRelayers()), 60_000).unref?.()
+  timers.push(setInterval(() => void scoped('relayers', () => operator.tickRelayers()), 60_000).unref())
   // otto/mamoru#624: engine ops signed and never seen landing, of every account; each asked every ENGINE_OP_PENDING_MS.
-  setInterval(() => void scoped('operator', async () => operator.tickStranded()), 60_000).unref?.()
+  timers.push(setInterval(() => void scoped('operator', async () => operator.tickStranded()), 60_000).unref())
   // otto/mamoru#498: a backup owner add sent and not settled yet is read again every minute; the owner-set lock waits on it.
   let backupTick = false
-  setInterval(() => {
+  timers.push(setInterval(() => {
     if (backupTick) return
     backupTick = true
     void scoped('operator', () => operator.tickBackupInFlight()).finally(() => (backupTick = false))
-  }, 60_000).unref?.()
+  }, 60_000).unref())
   // otto/mamoru#497: recoveries this operator relayed: finalized after their 7-day wait, released once cancelled.
   // One pass at a time: the operator says so itself when one is still running.
-  setInterval(() => void scoped('recovery', () => operator.tickGuardianRecoveries()), 60_000).unref?.()
+  timers.push(setInterval(() => void scoped('recovery', () => operator.tickGuardianRecoveries()), 60_000).unref())
   // otto/mamoru#512: recovery requests on every Safe this operator holds (relayed by Mamoru or not), for the ops alert and
   // the owner's banner (GET /recoveries). Read only, every account; MAMORU_RECOVERY_WATCH_MS (default five minutes) against a wait of days.
   // otto/mamoru#615: the code and the wait of each recovery module of the registry first, now and on every pass until they are known.
@@ -1135,19 +1137,19 @@ export async function bootOperator(o: BootOptions) {
     watchTick = true
     void scoped('recovery', () => operator.tickRecoveryWatch()).finally(() => (watchTick = false))
   }
-  setTimeout(runWatch, 30_000).unref?.()
-  setInterval(runWatch, recoveryWatchMs).unref?.()
+  timers.push(setTimeout(runWatch, 30_000).unref())
+  timers.push(setInterval(runWatch, recoveryWatchMs).unref())
   // otto/mamoru#367: held-position history read between reviews (only engines with a history step: Monad).
   let heldTick = false
-  setInterval(() => {
+  timers.push(setInterval(() => {
     if (heldTick) return
     heldTick = true
     void scoped('held', () => operator.tickHeldHistory()).finally(() => (heldTick = false))
-  }, 60_000).unref?.()
+  }, 60_000).unref())
   // otto/mamoru#293: V4 homes register, provision and follow the readiness of their remote every minute.
-  if (oneAuth && chainId === BASE_CHAIN_ID) setInterval(() => void scoped('oneauth', () => operator.tickOneAuth()), 60_000).unref?.()
+  if (oneAuth && chainId === BASE_CHAIN_ID) timers.push(setInterval(() => void scoped('oneauth', () => operator.tickOneAuth()), 60_000).unref())
   // otto/mamoru#278: a V4 remote Safe's burn home is settled against the chain every minute.
-  if (oneAuth && chainId !== BASE_CHAIN_ID) setInterval(() => void scoped('releases', () => operator.tickReleases()), 60_000).unref?.()
+  if (oneAuth && chainId !== BASE_CHAIN_ID) timers.push(setInterval(() => void scoped('releases', () => operator.tickReleases()), 60_000).unref())
   // otto/mamoru#136 phase 1 + otto/mamoru#129: one read of every served Safe and its pools, with the yield-ledger
   // hold-value baseline always folded in, served on GET /snapshot. Always built when the chain supports it;
   // started and stopped by the `yield_ledger` ops flag (D1, set from /ops), not MAMORU_SNAPSHOT / MAMORU_YIELD_LEDGER
@@ -1335,7 +1337,7 @@ export async function bootOperator(o: BootOptions) {
     const boTick = () => scoped('bridge', () => bo.tick())
     // otto/mamoru#523: the tick sends on Ethereum and mints on Base: a shadow keeps the journal (the cap counts what is in flight) and never ticks.
     if (!o.shadow) {
-      setInterval(() => void boTick(), 60_000)
+      timers.push(setInterval(() => void boTick(), 60_000))
       void boTick()
     }
     if (aa) console.log(`[operator] bridge-out uses userOps on Ethereum: gas paid in USDC through the ${paymaster!.name} paymaster, bundled by the operator`)
@@ -1345,7 +1347,7 @@ export async function bootOperator(o: BootOptions) {
   // otto/mamoru#615: the team's Safe, read now and every quarter of an hour. Nothing runs without one.
   if (teamSafe) {
     void scoped('recovery', () => teamSafe.read())
-    setInterval(() => void scoped('recovery', () => teamSafe.read()), TEAM_SAFE_READ_MS).unref?.()
+    timers.push(setInterval(() => void scoped('recovery', () => teamSafe.read()), TEAM_SAFE_READ_MS).unref())
   }
   // otto/mamoru#523: every relayer this boot built refuses in a shadow, checked before anything serves or reviews.
   if (o.shadow) assertShadowRelayers(relayers)
@@ -1359,10 +1361,9 @@ export async function bootOperator(o: BootOptions) {
   // endpoint answers (bounded by the pull timeout; on failure the last-known-good or the defaults run, reported).
   await settings?.pull()
   syncYieldLedger()
-  let followTimer: ReturnType<typeof setInterval> | null = null
   if (shadowFollow) {
     if (!shadowFollow.tick()) console.log(`[shadow] could not take the live state before the engines resume: ${shadowFollow.stats.lastError}`)
-    followTimer = setInterval(() => shadowFollow.tick(), SHADOW_FOLLOW_MS)
+    timers.push(setInterval(() => shadowFollow.tick(), SHADOW_FOLLOW_MS))
     console.log(`[shadow] follows ${shadowFollow.liveFile} every ${SHADOW_FOLLOW_MS / 1000} s (read only)`)
   }
   operator.resume()
@@ -1372,7 +1373,7 @@ export async function bootOperator(o: BootOptions) {
     operator,
     url: `http://${server.hostname}:${server.port}`,
     stop: () => {
-      if (followTimer) clearInterval(followTimer)
+      for (const t of timers) clearTimeout(t)
       operator.shutdown()
       snapshot?.stop()
       monadSnapshot?.stop()
