@@ -976,7 +976,10 @@ function accountChain(c: ChainBooks, budget: { v: bigint }, feesInBudget: boolea
     take(step.cash)
     have -= step.rejoin(have, start - have)
   }
-  const floor = c.vaultMin !== null && have > 0n && have < c.vaultMin ? have : 0n
+  // What is left under the minimum is inside the budget too: another network's never names more than is left of it (Base's
+  // budget was already cut by what is over the limit).
+  const floorRaw = c.vaultMin !== null && have > 0n && have < c.vaultMin ? have : 0n
+  const floor = feesInBudget && budget.v < floorRaw ? budget.v : floorRaw
   budget.v -= floor
   return { chainId: c.chainId, idx: c.idx, sav, savFloor: c.savFloor, floor, vaultMin: c.vaultMin, renewal, renewalNamed: renewals.length > 0, entries }
 }
@@ -1024,7 +1027,7 @@ function ledger(f: FundingView, rejoin: string | null) {
     if (c.chainId === BASE_SLEEVE.chainId || !c.engine) continue
     const usdc = c.idle.reduce((a, t) => a + (t.token === 'USDC' && !t.held ? BigInt(t.amount) : 0n), 0n)
     const sw = c.engine.savingsWait
-    const pending = sw && /^\d+$/.test(sw.pendingUsdc) && /^\d+$/.test(sw.floorUsdc) ? BigInt(sw.pendingUsdc) : 0n
+    const pending = sw && /^\d+$/.test(sw.pendingUsdc) && /^\d+$/.test(sw.floorUsdc) && BigInt(sw.floorUsdc) > 0n ? BigInt(sw.pendingUsdc) : 0n
     const vm = c.engine.vaultMinUsdc
     books.push({ chainId: c.chainId, idx, usdc, sav: pending, savFloor: sw && /^\d+$/.test(sw.floorUsdc) ? BigInt(sw.floorUsdc) : 0n, vaultMin: vm !== undefined && /^\d+$/.test(vm) && BigInt(vm) > 0n ? BigInt(vm) : null, over: 0n, waits: c.engine.waiting ?? [] })
   }
@@ -1034,9 +1037,10 @@ function ledger(f: FundingView, rejoin: string | null) {
   const all = results.flatMap((r) => r.entries)
   const funded = all.filter((e) => e.taken > 0n)
   if (all.length > 1 && all.every((e) => depthFall(e.code) !== null)) {
-    const kinds = new Set(all.map((e) => depthFall(e.code)))
+    // The count and the reason come from the same list: the pools that got money.
+    const kinds = new Set(funded.map((e) => depthFall(e.code)))
     const why = kinds.size > 1 ? homeCopy.whyManyBoth : kinds.has('depth') ? homeCopy.whyManyDepth : homeCopy.whyManyFall
-    const sum = all.reduce((a, e) => a + e.taken, 0n)
+    const sum = funded.reduce((a, e) => a + e.taken, 0n)
     if (sum >= MIN_ENTRY_USDC) reasons.push({ amount: sum, text: homeCopy.waits(usd(sum), funded.length > 1 ? homeCopy.whyMany(funded.length, why) : funded[0]!.why!) })
   } else {
     const byWhy = new Map<string, bigint>()
@@ -1065,16 +1069,17 @@ function ledger(f: FundingView, rejoin: string | null) {
     }
   }
   const renewalTaken = results.reduce((a, r) => a + r.renewal, 0n)
+  const waitsAmt = all.reduce((a, e) => a + e.taken, 0n)
   const floorAmt = floors.reduce((a, x) => a + x.amount, 0n)
   const feesAmt = fees.reduce((a, x) => a + x.amount, 0n)
-  return { ...b, reasons, budget: budget.v, floorAmt, feesAmt, floors, fees, renewalTaken, renewalNamed: results.some((r) => r.renewalNamed), anyWait: all.length > 0 || results.some((r) => r.renewalNamed), hold }
+  return { ...b, reasons, budget: budget.v, floorAmt, feesAmt, waitsAmt, floors, fees, renewalTaken, renewalNamed: results.some((r) => r.renewalNamed), anyWait: all.length > 0 || results.some((r) => r.renewalNamed), hold }
 }
 
 /** The figures the idle note under Positions names, the same as the status line's (`rejoin`: the pool of a recent range move). */
 export function idleFacts(f: FundingView, rejoin: string | null = null) {
   const b = basics(f)
   const l = ledger(f, rejoin)
-  return { overAmt: b.overAmt, cap: b.cap, floors: l.floors, fees: l.fees, floorAmt: l.floorAmt, feesAmt: l.feesAmt }
+  return { overAmt: b.overAmt, cap: b.cap, floors: l.floors, fees: l.fees, floorAmt: l.floorAmt, feesAmt: l.feesAmt, waitsAmt: l.waitsAmt, renewalTaken: l.renewalTaken }
 }
 
 /**
