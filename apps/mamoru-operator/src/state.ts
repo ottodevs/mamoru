@@ -10,6 +10,7 @@ import type { BackupInFlight } from './backup-owner.ts'
 import type { DepositRow } from './deposits.ts'
 import type { FlowBackfillJob, FlowCover, MintRow } from './flow-cover.ts'
 import type { RecoveryRecord } from './guardian-recovery.ts'
+import type { EndedRecovery } from './recovery-progress.ts'
 import type { WatchedRecovery } from './recovery-watch.ts'
 import type { SponsorEntry } from './sponsorship.ts'
 import type { OpFacts } from './yield-receipts.ts'
@@ -221,6 +222,8 @@ export type AccountState = {
    * the attempt being cancelled never takes the finished one (and what the Worker is still to be told of it) with it.
    */
   guardianRecoveryDone?: RecoveryRecord
+  /** otto/mamoru#613: how the last one ended, for the device that asked for it. Nothing is decided from it. */
+  guardianRecoveryEnded?: EndedRecovery
   /**
    * otto/mamoru#512: recovery requests the watch saw on chain for this Safe (relayed by Mamoru or not), pending and recently
    * ended (recovery-watch.ts). Read by the Worker (GET /recoveries) for the ops alert and the owner's banner.

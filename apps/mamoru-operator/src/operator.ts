@@ -96,10 +96,11 @@ import { webAuthnSigner } from '@mamoru/account/safe'
 import { GuardianRelay, NOT_OFFERED, type GuardianAccount, type GuardianDone, type GuardianPrepareBody, type GuardianToSign } from './guardian.ts'
 import { teamSafeAt, teamSafeFor, type TeamSafe } from '@mamoru/account/team-safe'
 import type { TeamSafeReads } from './team-safe.ts'
-import { readGuardian, readRecoveryWait, RECOVERY_MODULE, waitText, type GuardianClient, type GuardianRead, type GuardianStatusJson, type RecoveryRequest } from '@mamoru/account/guardian'
+import { readGuardian, readRecoveryWait, RECOVERY_MODULE, recoveryModulePin, setUpWaitSeconds, waitText, type GuardianClient, type GuardianRead, type GuardianStatusJson, type RecoveryRequest } from '@mamoru/account/guardian'
 import { moduleProblem, stepWatch, watchedModule, watchMany, watchOne, type RecoveriesView, type SafeModules, type WatchEvent, type WatchRead } from './recovery-watch.ts'
 import { prepareRemoteGuardian, remoteGuardianAtProvision, remoteGuardianHeld, RemoteGuardianError, submitRemoteGuardian, type RemoteGuardianPorts, type RemoteGuardianView } from './remote-guardian.ts'
 import { GuardianRecoveryRelay, RECOVERY_FINAL_LATE_MS, RECOVERY_NOT_BOUND_EVERY_MS, RECOVERY_PASS_LATE_MS, RECOVERY_UNSETTLED_MS, type Finalize, type RecoveryPrepareBody, type RecoveryRecord, type RecoveryRequested, type RecoveryRetry, type RecoveryStep, type RecoveryToSign, type SeenAt, type TxStatus } from './guardian-recovery.ts'
+import { endedStands, recoveryStands, type EndedRecovery, type RecoveryStands } from './recovery-progress.ts'
 import { witnessProblem, type RecoveryWitnesses } from './recovery-witnesses.ts'
 import { startOwnerMove, stepOwnerMove, type OwnerMove, type OwnerMovePorts, type Registration } from './owner-move.ts'
 import { inputHashOf, type DecisionLog } from './decision-log.ts'
@@ -3188,6 +3189,22 @@ export class Operator {
     }
   }
 
+  /**
+   * otto/mamoru#613: POST guardian-recovery/progress. How the recovery to `newOwner` stands, by its record; null when there is
+   * none. The Worker asks it for whoever holds that attempt's id. By the passkey, not by the challenge: asking again with the
+   * same one is the same recovery (`retryableRecovery`). Behind no flag: one that runs is always shown.
+   */
+  recoveryProgress(ctx: AccountContext, body: { newOwner?: unknown }): RecoveryStands | null {
+    const { acc } = this.account(ctx, { readOnly: true })
+    if (typeof body?.newOwner !== 'string' || !isAddress(body.newOwner, { strict: false })) throw new HttpError(400, 'BAD_REQUEST', 'name the new passkey by its owner address')
+    const owner = body.newOwner
+    const wait = (module: string | undefined) => recoveryModulePin((module ?? RECOVERY_MODULE) as Address, this.cfg.registry)?.waitSeconds ?? setUpWaitSeconds(this.cfg.registry)
+    const rec = [acc.guardianRecovery, acc.guardianRecoveryDone].find((r) => r && isAddressEqual(getAddress(r.owner), owner))
+    if (rec) return recoveryStands(rec, wait(rec.module))
+    const ended = acc.guardianRecoveryEnded
+    return ended && isAddressEqual(getAddress(ended.owner), owner) ? endedStands(ended, wait(ended.module)) : null
+  }
+
   /** otto/mamoru#497: POST guardian-recovery. The file's EIP-712 signature; the recovery hold is taken before any check and kept to the record. */
   async requestGuardianRecovery(ctx: AccountContext, body: { prepareId?: unknown; signature?: unknown }): Promise<RecoveryRequested> {
     this.assertLive()
@@ -3586,6 +3603,7 @@ export class Operator {
   private recoveryEnded(acc: AccountState, rec: RecoveryRecord, seen: SeenAt, tag: string): void {
     if (seen.kind === 'cancelled') {
       console.log(`[guardian-recovery] ${tag} recovery cancelled on chain: ${acc.guardianRecoveryDone ? 'the finished one before it stays' : 'lock released'}`)
+      this.noteEnded(acc, rec, 'cancelled')
       this.endRecoveryAttempt(acc)
       this.store.save()
       return
@@ -3594,9 +3612,15 @@ export class Operator {
     // added after a cancel. Not a recovery to bind (RC-51), and an approving signer of the account is there (RC-38). The
     // finished one before it is not brought back: this one changed the owners after it.
     this.supersedeDone(acc, tag)
+    this.noteEnded(acc, rec, 'changed')
     this.endRecoveryAttempt(acc)
     this.store.save()
     logErr('[alert]', `${tag} chain ${rec.chainId}: no recovery waits and the owners are ${seen.owners.join(',')}, the new passkey ${rec.owner} among others: lock released, not bound; if that passkey does not sign in it has to be linked to the account by hand`)
+  }
+
+  private noteEnded(acc: AccountState, rec: RecoveryRecord, how: EndedRecovery['how']): void {
+    const { chainId, safe, owner, module, requestedAt, executeAfter } = rec
+    acc.guardianRecoveryEnded = { chainId, safe, owner, ...(module ? { module } : {}), requestedAt, executeAfter, how }
   }
 
   private supersedeDone(acc: AccountState, tag: string): void {

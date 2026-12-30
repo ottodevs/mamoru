@@ -180,7 +180,7 @@ export type RecoveryOnSafe = { module: Address; waitSeconds: number; guardians: 
  * otto/mamoru#615: the recovery module of the account's Safe, as two providers say. `none`: there is not exactly one on, so
  * nothing recovers it through Mamoru. `unread`: no two providers say the same.
  */
-export async function recoveryOnSafe(c: Context<AppEnv>, row: AccountRow): Promise<RecoveryOnSafe | 'none' | 'unread'> {
+export async function recoveryOnSafe(c: Context<AppEnv>, row: { chain_id: number; address: string }): Promise<RecoveryOnSafe | 'none' | 'unread'> {
   const read = await readGuardiansTwice(c.var.chainFetch, ownerRpcUrls(c.env, row.chain_id), row.chain_id, getAddress(row.address) as Address)
   if (read.kind === 'unread') return 'unread'
   const on = read.kind === 'safe' ? read.modules.filter((m) => m.on) : []

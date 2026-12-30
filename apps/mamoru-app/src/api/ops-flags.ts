@@ -146,6 +146,8 @@ export async function signinEnvHint(db: Db, env: 'prod' | 'beta', timeoutMs = 15
 /**
  * otto/mamoru#531, #520: the environment-scoped app flags /api/config carries, from one read: on for everyone, or on with
  * this environment in the flag's scope. A failed or slow read answers every flag off: never a reason for /api/config to fail.
+ * otto/mamoru#613: on beta `guardian_recovery` counts as soon as it names any account. Whoever recovers has no session, so the
+ * link is there for everybody or for nobody; the routes answer an account that is not named as a file that does not fit.
  */
 export async function envFlagsFor<F extends OpsFlagName>(db: Db, flags: readonly F[], env: 'prod' | 'beta', timeoutMs = 1500): Promise<Partial<Record<F, boolean>>> {
   try {
@@ -154,7 +156,8 @@ export async function envFlagsFor<F extends OpsFlagName>(db: Db, flags: readonly
     const late = new Promise<null>((resolve) => (timer = setTimeout(() => resolve(null), timeoutMs)))
     const state = await Promise.race([readOpsFlagState(db), late]).finally(() => clearTimeout(timer))
     if (!state) return {}
-    return Object.fromEntries(flags.map((f) => [f, state.flags[f] || (state.scopedFlags[f]?.includes(env) ?? false)])) as Partial<Record<F, boolean>>
+    const here = (f: F) => state.scopedFlags[f]?.includes(env) || (env === 'beta' && f === 'guardian_recovery' && !!state.scopedFlags[f]?.length)
+    return Object.fromEntries(flags.map((f) => [f, state.flags[f] || (here(f) ?? false)])) as Partial<Record<F, boolean>>
   } catch (e) {
     console.error('ops flags read failed', e instanceof Error ? e.message : String(e))
     return {}
@@ -206,18 +209,19 @@ export function scopedOn(state: OpsFlagState, flag: OpsFlagName, account: Accoun
 }
 
 /**
- * otto/mamoru#497: whether this account may start (and see) a recovery with its recovery file. On for everyone, or on with
- * the account's key or Safe address in its scope. A failed read answers false: closed.
+ * otto/mamoru#497: who may start a recovery with its recovery file, from one read of the flags: `everyone`, or those named by
+ * account key or Safe address. Null when it is offered to nobody, or the flags cannot be read: closed.
  */
-export async function guardianRecoveryFor(db: Db, account: AccountScopeRef): Promise<boolean> {
+export async function guardianRecoveryOffered(db: Db): Promise<((account: AccountScopeRef) => boolean) | null> {
   let state: OpsFlagState
   try {
     state = await readOpsFlagState(db)
   } catch (e) {
     console.error('ops flags read failed', e instanceof Error ? e.message : String(e))
-    return false
+    return null
   }
-  return scopedOn(state, 'guardian_recovery', account)
+  if (!state.flags.second_passkey_live || !(state.flags.guardian_recovery || state.scopedFlags.guardian_recovery?.length)) return null
+  return (account) => scopedOn(state, 'guardian_recovery', account)
 }
 
 export async function readOpsFlags(db: Db): Promise<Record<OpsFlagName, boolean>> {

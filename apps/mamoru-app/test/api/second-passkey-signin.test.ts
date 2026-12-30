@@ -12,10 +12,12 @@ import { heldOf, renewalEpoch, sessionsUnder } from '../../src/api/accounts/sess
 import type { AccountRow } from '../../src/api/accounts/store.ts'
 import { linkHash } from '../../src/api/auth/support-link.ts'
 import { ENGINE_SETTINGS_PATH, type EngineSettingsPayload } from '../../src/api/engine-settings.ts'
-import { accountFlagsFor, guardianRecoveryFor, readOpsFlagState } from '../../src/api/ops-flags.ts'
+import { accountFlagsFor, guardianRecoveryOffered, readOpsFlagState } from '../../src/api/ops-flags.ts'
 import { credentialFree, nameNewPasskey } from '../../src/api/recovery/binding.ts'
 import { register } from './helpers.ts'
 import { approval, K1, K2, K3, SHARED, world, type Key } from './second-passkey-world.ts'
+
+const guardianRecoveryFor = async (db: Parameters<typeof guardianRecoveryOffered>[0], account: Parameters<typeof accountFlagsFor>[2]) => (await guardianRecoveryOffered(db))?.(account) ?? false
 
 // otto/mamoru#613 (spec 018 RC-08, RC-09), behind second_passkey_live: a passkey signs in when it is an owner of the home
 // Safe now. Unknown, removed and wrong get one answer after the same work; a removal ends the account's sessions.

@@ -97,6 +97,29 @@ describe('config: signin_env_hint (otto/mamoru#531)', () => {
   })
 })
 
+describe('config: recovery (otto/mamoru#613)', () => {
+  test('the link of the sign-in card: on beta once the flag names any account, on app only for everyone, never without the second passkey', async () => {
+    const h = harness()
+    let t = 0
+    const flag = (name: string, enabled: 0 | 1, accounts: string | null) => h.db.raw.query("INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES (?, ?, 'ot', 'test', ?, ?)").run(name, enabled, `2026-12-04T02:00:${String(t++).padStart(2, '0')}Z`, accounts)
+    const link = async () => {
+      const at = async (host: string) => ((await (await h.app.request(`https://${host}/api/config`, {}, h.env)).json()) as AppConfig).recovery
+      return [await at('app.mamoru.lol'), await at('beta.mamoru.lol'), await at('mamoru-app.example.workers.dev')]
+    }
+    expect(await link()).toEqual([undefined, undefined, undefined])
+    flag('guardian_recovery', 1, '0x5a7e00000000000000000000000000000000beef')
+    expect(await link()).toEqual([undefined, undefined, undefined])
+    flag('second_passkey_live', 1, null)
+    expect(await link()).toEqual([undefined, true, undefined])
+    flag('guardian_recovery', 1, 'beta')
+    expect(await link()).toEqual([undefined, true, undefined])
+    flag('guardian_recovery', 1, '*')
+    expect(await link()).toEqual([true, true, undefined])
+    flag('guardian_recovery', 0, null)
+    expect(await link()).toEqual([undefined, undefined, undefined])
+  })
+})
+
 describe('config: visitor_example (otto/mamoru#520)', () => {
   let t = 0
   const flag = (h: ReturnType<typeof harness>, name: string, enabled: 0 | 1, accounts: string | null) =>

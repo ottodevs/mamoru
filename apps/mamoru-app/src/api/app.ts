@@ -122,7 +122,7 @@ export function createApp(options: AppOptions = {}) {
       if (f.visitor_example) config.visitorExample = true
       if (f.recovery_kit_copy) config.recoveryKitCopy = true
       if (f.second_method_required) config.secondMethodRequired = true
-      // TODO(#613 C3): `config.recovery` with guardian_recovery and second_passkey_live, when the routes its screens use land.
+      if (f.guardian_recovery && f.second_passkey_live) config.recovery = true
     }
     const wc = walletConnectProjectId(c.env)
     if (wc) config.walletConnectProjectId = wc

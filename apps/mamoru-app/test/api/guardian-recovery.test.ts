@@ -36,13 +36,13 @@ const honestRequest: Answer = (safe) => ({ status: 200, body: { state: 'requeste
 
 async function world(opts: { flag?: 'scoped' | 'everyone' | 'off'; guardian?: Address | null } = {}) {
   const seen: { path: string; body: Record<string, unknown> }[] = []
-  const answers = { prepare: honestPrepare, request: honestRequest }
+  const answers: { prepare: Answer; request: Answer; progress: Answer } = { prepare: honestPrepare, request: honestRequest, progress: () => ({ status: 200, body: null }) }
   const operatorFetch = async (url: string, init?: RequestInit) => {
     const path = url.slice(url.indexOf('/api/accounts/'))
     const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
     seen.push({ path, body })
     const ctx = JSON.parse(Buffer.from(String((init?.headers as Record<string, string>)['x-mamoru-account']), 'base64url').toString()) as { address: Address }
-    const a = (path.endsWith('/guardian-recovery/prepare') ? answers.prepare : answers.request)(ctx.address, body)
+    const a = (path.endsWith('/guardian-recovery/prepare') ? answers.prepare : path.endsWith('/guardian-recovery/progress') ? answers.progress : answers.request)(ctx.address, body)
     return Response.json(a.body, { status: a.status })
   }
   const at = { t: Date.parse('2026-12-04T10:00:00Z') }
@@ -105,15 +105,68 @@ async function prepareBody(c: Challenge, signer = file, over: Partial<{ newOwner
 }
 
 describe('recovery with the recovery file, Worker side (#497)', () => {
-  test('flag off, or an unknown account: the same 404, nothing issued', async () => {
+  test('flag off: every step is a 404 for any address, and nothing is issued', async () => {
     const w = await world({ flag: 'off' })
-    const res = await w.post('/challenge', { account: w.acc.address })
-    expect(res.status).toBe(404)
-    expect(((await res.json()) as { code: string }).code).toBe('RECOVERY_NOT_OFFERED')
-    const w2 = await world()
-    const other = await w2.post('/challenge', { account: stranger.address })
-    expect(other.status).toBe(404)
-    expect(((await other.json()) as { code: string }).code).toBe('RECOVERY_NOT_OFFERED')
+    for (const account of [w.acc.address, stranger.address]) {
+      for (const path of ['/challenge', '/prepare', '/request']) {
+        const res = await w.post(path, { account, nonce: 'n'.repeat(43), prepareId: 'ab'.repeat(16), signature: '0x00' })
+        expect([path, res.status, ((await res.json()) as { code: string }).code]).toEqual([path, 404, 'RECOVERY_NOT_OFFERED'])
+      }
+    }
+    expect(w.h.db.raw.query('SELECT COUNT(*) AS n FROM guardian_recovery_challenges').get()).toEqual({ n: 0 })
+  })
+
+  // Spec 018 RC-25. Whether an address is an account, is named by the flag, or has another file, is not told to whoever has not
+  // shown its file: the same answers, after the same reads of the chain and with the same rows written.
+  test('while the flag names one account, no step says which one it is', async () => {
+    const w = await world()
+    const unnamed = ((await (await register(w.h, PASSKEY_B)).json()) as { address: Address }).address
+    const rows = () => w.h.db.raw.query('SELECT COUNT(*) AS n FROM guardian_recovery_challenges').get()
+    const activity = () => w.h.db.raw.query("SELECT COUNT(*) AS n FROM account_activity").get()
+    // What each one's file is on chain: of the account that is named, another; of the two others, this very file.
+    const all: [unknown[], number, unknown][] = []
+    for (const [account, guardians] of [[w.acc.address, [stranger.address]], [unnamed, [file.address]], [getAddress('0x5a7e00000000000000000000000000000000beef'), [file.address]]] as [Address, Address[]][]) {
+      w.chain.modules = { [RECOVERY_MODULE.toLowerCase()]: { guardians } }
+      const ip = `192.0.${all.length + 2}.77`
+      const before = [w.chain.reads, activity()]
+      const said: [string, number, string][] = []
+      const ask = async (path: string, body: unknown) => {
+        const res = await w.post(path, body, ip)
+        const text = await res.text()
+        const c = JSON.parse(text) as Partial<Challenge>
+        said.push([path, res.status, text.replaceAll(c.nonce ?? '-', 'NONCE').replaceAll(c.account ?? '-', 'ACCOUNT')])
+        return c as Challenge
+      }
+      const c = await ask('/challenge', { account })
+      expect(c).toMatchObject({ account: getAddress(account), chainIds: [8453], domain: 'app.mamoru.lol', waitSeconds: 7 * 86_400 })
+      const good = await prepareBody(c)
+      await ask('/prepare', { ...good, nonce: 'n'.repeat(43) })
+      await ask('/prepare', good)
+      await ask('/prepare', good)
+      await ask('/prepare', await prepareBody(await ask('/challenge', { account }), stranger))
+      const wrongKey = await ask('/challenge', { account })
+      await ask('/prepare', await prepareBody(wrongKey, file, { assertion: await newAssertion('x'.repeat(43)) }))
+      await ask('/request', { account, nonce: c.nonce, prepareId: 'ab'.repeat(16), signature: '0x00' })
+      w.chain.modules = null
+      await ask('/challenge', { account })
+      all.push([said, w.chain.reads - (before[0] as number), activity()])
+      expect(activity()).toEqual(before[1])
+    }
+    expect(all[1]).toEqual(all[0]!)
+    expect(all[2]).toEqual(all[0]!)
+    expect((all[0]![0] as [string, number, string][]).map(([path, status, text]) => [path, status, (JSON.parse(text) as { code?: string }).code])).toEqual([
+      ['/challenge', 200, undefined],
+      ['/prepare', 404, 'RECOVERY_CHALLENGE_NOT_FOUND'],
+      ['/prepare', 404, 'RECOVERY_NOT_OFFERED'],
+      ['/prepare', 404, 'RECOVERY_CHALLENGE_NOT_FOUND'],
+      ['/challenge', 200, undefined],
+      ['/prepare', 400, 'RECOVERY_PROOF_REFUSED'],
+      ['/challenge', 200, undefined],
+      ['/prepare', 400, 'RECOVERY_PASSKEY_REFUSED'],
+      ['/request', 404, 'RECOVERY_CHALLENGE_NOT_FOUND'],
+      ['/challenge', 503, 'CHAIN_UNREADABLE'],
+    ])
+    expect([w.seen, rows()]).toEqual([[], { n: 9 }])
   })
 
   test('challenge -> prepare -> request, without a session; recorded with the new passkey', async () => {
@@ -218,7 +271,7 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
         // The challenge says the wait of new set-ups and nothing of why: it asks no proof.
         const c = await challenge(w)
         expect(c.waitSeconds).toBe(7 * 86_400)
-        expect(await codeOf(await w.post('/prepare', await prepareBody(c)))).toEqual([400, 'RECOVERY_PROOF_REFUSED'])
+        expect(await codeOf(await w.post('/prepare', await prepareBody(c)))).toEqual([404, 'RECOVERY_NOT_OFFERED'])
       }
       expect(w.seen).toEqual([])
     })
@@ -252,7 +305,7 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
       expect(await codeOf(await w.post('/prepare', await prepareBody({ ...(await challenge(w)), waitSeconds: 86_400 })))).toEqual([400, 'RECOVERY_PROOF_REFUSED'])
     })
 
-    test('nothing is read for an account that is not offered it', async () => {
+    test('nothing is read while it is offered to nobody', async () => {
       const w = await world({ flag: 'off' })
       expect((await w.post('/challenge', { account: w.acc.address })).status).toBe(404)
       expect((await w.post('/challenge', { account: stranger.address })).status).toBe(404)
@@ -260,13 +313,99 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     })
   })
 
-  test('scoped to one account: another registered account out of scope gets the 404', async () => {
+  test('scoped to one account: another registered account gets the 404 once its file has signed, and nothing reaches the operator', async () => {
     const w = await world()
     const res = await register(w.h, PASSKEY_B)
     const other = (await res.json()) as { address: Address }
-    const r = await w.post('/challenge', { account: other.address })
-    expect(r.status).toBe(404)
-    expect((await w.post('/challenge', { account: w.acc.address })).status).toBe(200)
+    const c = (await (await w.post('/challenge', { account: other.address })).json()) as Challenge
+    const r = await w.post('/prepare', await prepareBody(c))
+    expect([r.status, ((await r.json()) as { code: string }).code]).toEqual([404, 'RECOVERY_NOT_OFFERED'])
+    // The nonce is of the address it was asked for.
+    const cross = await w.post('/prepare', { ...(await prepareBody((await (await w.post('/challenge', { account: other.address })).json()) as Challenge)), account: w.acc.address })
+    expect(((await cross.json()) as { code: string }).code).toBe('RECOVERY_CHALLENGE_NOT_FOUND')
+    expect(w.seen).toEqual([])
+    expect((await w.post('/prepare', await prepareBody(await challenge(w)))).status).toBe(200)
+  })
+
+  test('turned off between the prepare and the request: nothing is sent', async () => {
+    const w = await world()
+    const c = await challenge(w)
+    expect((await w.post('/prepare', await prepareBody(c))).status).toBe(200)
+    const of = (accounts: string, enabled = 1) => w.h.db.raw.query("INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES ('guardian_recovery', ?, 'ot', 'test', '2026-12-04T00:00:00Z', ?)").run(enabled, accounts)
+    for (const [accounts, enabled] of [[w.acc.address.toLowerCase(), 0], [stranger.address.toLowerCase(), 1]] as const) {
+      of(accounts, enabled)
+      const r = await w.post('/request', { account: c.account, nonce: c.nonce, prepareId: 'ab'.repeat(16), signature: '0x00' })
+      expect([r.status, ((await r.json()) as { code: string }).code]).toEqual([404, 'RECOVERY_NOT_OFFERED'])
+    }
+    expect(w.seen.map((s) => s.path.split('/').slice(4).join('/'))).toEqual(['guardian-recovery/prepare'])
+  })
+
+  test('what the operator refuses once the file has signed reaches the page as it is: a Safe elsewhere, a recovery that waits', async () => {
+    const w = await world()
+    for (const code of ['RECOVERY_NOT_OFFERED_MULTICHAIN', 'RECOVERY_PENDING', 'RECOVERY_BUSY']) {
+      w.answers.prepare = () => ({ status: 409, body: { error: 'no', code } })
+      const r = await w.post('/prepare', await prepareBody(await challenge(w)))
+      expect([r.status, await r.json()]).toEqual([409, { error: 'no', code }])
+    }
+  })
+
+  describe('how it stands (spec 018 RC-24)', () => {
+    const stands = (over: object = {}, target: object = {}) => ({ state: 'waiting', startedAt: '2026-12-04T10:00:00.000Z', readyAt: '1796983200', targets: [{ chainId: 8453, safe: '0x', state: 'waiting', executeAfter: '1796983200', waitSeconds: 604800, ...target }], ...over })
+    async function started() {
+      const w = await world()
+      const c = await challenge(w)
+      expect((await w.post('/prepare', await prepareBody(c))).status).toBe(200)
+      expect((await w.post('/request', { account: c.account, nonce: c.nonce, prepareId: 'ab'.repeat(16), signature: '0x00' })).status).toBe(200)
+      w.seen.length = 0
+      const say = (body: unknown, status = 200) => void (w.answers.progress = (safe) => ({ status, body: typeof body === 'object' && body && 'targets' in body ? { ...body, targets: (body.targets as object[]).map((t) => ({ ...t, safe })) } : body }))
+      const ask = async (over: object = {}) => {
+        const r = await w.post('/progress', { account: c.account, attempt: c.nonce, ...over })
+        return [r.status, (await r.json()) as Record<string, unknown>] as const
+      }
+      return { w, c, say, ask }
+    }
+
+    test('told to whoever holds the nonce of its challenge, asked of the operator by the new passkey, with no flag', async () => {
+      const { w, c, say, ask } = await started()
+      say(stands())
+      w.h.db.raw.query("INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES ('guardian_recovery', 0, 'ot', 'test', '2026-12-04T00:00:00Z', '*')").run()
+      const [status, p] = await ask()
+      expect([status, p]).toEqual([200, { ...stands(), targets: [{ chainId: 8453, network: 'Base', safe: getAddress(c.account), state: 'waiting', executeAfter: '1796983200', waitSeconds: 604800 }], leftOut: [] }])
+      expect(w.seen).toEqual([{ path: `/api/accounts/${w.acc.accountKey}/guardian-recovery/progress`, body: { newOwner: owner } }])
+      // A page asks for days: it is not counted with the attempts of the network.
+      for (let i = 0; i < 25; i++) expect((await ask())[0]).toBe(200)
+    })
+
+    test('another attempt, another account, or one that named no passkey: not found, and the operator is not asked', async () => {
+      const { w, ask } = await started()
+      const unused = await challenge(w)
+      for (const over of [{ attempt: 'n'.repeat(43) }, { account: stranger.address }, { attempt: unused.nonce }]) expect(await ask(over)).toMatchObject([404, { code: 'RECOVERY_NOT_FOUND' }])
+      for (const over of [{ attempt: 7 }, { account: 'x' }]) expect((await ask(over))[0]).toBe(400)
+      expect(w.seen).toEqual([])
+    })
+
+    test('the operator has none: not found. It does not answer, or not in that shape: read again later', async () => {
+      const { say, ask } = await started()
+      say(null)
+      expect(await ask()).toMatchObject([404, { code: 'RECOVERY_NOT_FOUND' }])
+      for (const [body, status] of [[{ error: 'not found' }, 404], [stands(), 500], ['x', 200], [stands({ state: 'fine' }), 200], [stands({ targets: [] }), 200], [stands({ readyAt: 'soon' }), 200], [stands({}, { state: 'fine' }), 200], [stands({}, { chainId: '8453' }), 200]] as const) {
+        say(body, status)
+        expect([body, (await ask())[0]]).toEqual([body, 503])
+      }
+    })
+
+    test('it opens the account only once this Worker bound the new passkey', async () => {
+      const { w, c, say, ask } = await started()
+      for (const state of ['home_ready', 'bound'] as const) {
+        say(stands({ state }, { state: 'done' }))
+        w.h.db.raw.query('UPDATE guardian_recovery_challenges SET bound_at = NULL').run()
+        expect((await ask())[1]).toMatchObject({ state: 'waiting', targets: [{ state: 'done' }] })
+        w.h.db.raw.query("UPDATE guardian_recovery_challenges SET bound_at = 'then' WHERE nonce = ?").run(c.nonce)
+        expect((await ask())[1]).toMatchObject({ state })
+      }
+      say(stands({ state: 'ended' }, { state: 'cancelled' }))
+      expect((await ask())[1]).toMatchObject({ state: 'ended', targets: [{ state: 'cancelled' }] })
+    })
   })
 
   test('the request must name the prepare its nonce answered; no answer from the operator is not "nothing was sent"', async () => {
@@ -317,7 +456,9 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     expect((await w.post('/challenge', { account: w.acc.address })).status).toBe(404)
     w.secondPasskeys(true)
     w.h.db.raw.query("INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES ('approve_any_passkey', 0, 'ot', 'test', '2026-12-04T00:00:00Z', NULL)").run()
-    expect((await w.post('/challenge', { account: w.acc.address })).status).toBe(404)
+    // It is of each account, so this one is not named any more: said once its file has signed.
+    const r = await w.post('/prepare', await prepareBody(await challenge(w)))
+    expect([r.status, ((await r.json()) as { code: string }).code]).toEqual([404, 'RECOVERY_NOT_OFFERED'])
   })
 
   test('after the recovery, the new passkey signs in to the account once the operator says it is done; the first passkey no longer does', async () => {
@@ -568,7 +709,7 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     const w = await world({ guardian: null })
     w.chain.modules = { [RECOVERY_MODULE.toLowerCase()]: { guardians: [stranger.address] } }
     const refused = await w.post('/prepare', await prepareBody(await challenge(w)))
-    expect(refused.status).toBe(400)
+    expect([refused.status, ((await refused.json()) as { code: string }).code]).toEqual([404, 'RECOVERY_NOT_OFFERED'])
     expect(w.seen).toHaveLength(0)
     expect(w.h.db.raw.query('SELECT COUNT(*) AS n FROM guardian_recovery_challenges WHERE new_owner IS NOT NULL OR credential_id IS NOT NULL').get()).toEqual({ n: 0 })
     // Nobody can read the guardians: refused, nothing written.

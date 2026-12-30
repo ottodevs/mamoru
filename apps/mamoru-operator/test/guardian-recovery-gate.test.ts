@@ -468,6 +468,67 @@ describe('recovery with the recovery file: gate, lock, tick (#497)', () => {
   })
 })
 
+describe('how a recovery stands, for the page that asked for it (spec 018 RC-24)', () => {
+  const asks = (w: ReturnType<typeof world>, newOwner: unknown = owner.address) => w.op.recoveryProgress(ctx, { newOwner })
+  const target = (state: string, over: object = {}) => ({ chainId: 8453, safe: ctx.address, state, executeAfter: '2000', waitSeconds: 7 * 86_400, ...over })
+
+  test('every state of its record, with no flag on and no read of the chain', () => {
+    const w = world({ flags: {}, state: 'down', headers: 'down' })
+    expect(asks(w)).toBeNull()
+    const at = { startedAt: record.requestedAt, readyAt: '2000' }
+    const unsent = { ...at, readyAt: null }
+    for (const [over, want] of [
+      [{ state: 'sending', executeAfter: '0' }, { state: 'staging', ...unsent, targets: [target('sending', { executeAfter: null })] }],
+      // In doubt: nobody sends it again, and the signed request is still good.
+      [{ state: 'sending', executeAfter: '0', reported: 'stale' }, { state: 'ended', ...unsent, targets: [target('open', { executeAfter: null })] }],
+      [{ state: 'waiting' }, { state: 'waiting', ...at, targets: [target('waiting')] }],
+      [{ state: 'waiting', others: true }, { state: 'waiting', ...at, targets: [target('waiting')] }],
+      [{ state: 'done' }, { state: 'waiting', ...at, targets: [target('done')] }],
+      [{ state: 'home_ready' }, { state: 'home_ready', ...at, targets: [target('done')] }],
+      [{ state: 'bound' }, { state: 'bound', ...at, targets: [target('done')] }],
+      [{ state: 'taken' }, { state: 'taken', ...at, targets: [target('taken')] }],
+      [{ state: 'waiting', module: '0x9BacD92F4687Db306D7ded5d4513a51EA05df25b' }, { state: 'waiting', ...at, targets: [target('waiting', { waitSeconds: 14 * 86_400 })] }],
+    ] as [Partial<RecoveryRecord>, object][]) {
+      w.acc.guardianRecovery = { ...record, ...over }
+      expect([over, asks(w)]).toEqual([over, want] as never)
+    }
+  })
+
+  test('of the new passkey that is named, the finished one kept beside a newer one too, and of no other', async () => {
+    const w = world()
+    w.acc.guardianRecovery = { ...record }
+    w.acc.guardianRecoveryDone = { ...record, owner: SIGNER, state: 'bound' }
+    expect(asks(w, owner.address.toLowerCase())).toMatchObject({ state: 'waiting' })
+    expect(asks(w, SIGNER)).toMatchObject({ state: 'bound' })
+    expect(asks(w, file.address)).toBeNull()
+    for (const bad of [undefined, 7, 'x']) expect(await code((async () => asks(w, bad ?? null))())).toBe('BAD_REQUEST')
+  })
+
+  test('once it is cancelled for good its record and its lock are gone, and the page is still told so; the next one takes its place', async () => {
+    const w = world({ moduleNonce: 1n })
+    w.acc.guardianRecovery = { ...record }
+    await w.op.tickGuardianRecoveries()
+    expect(asks(w)).toMatchObject({ state: 'waiting' })
+    w.o.final = LATEST
+    await w.op.tickGuardianRecoveries()
+    expect(w.acc.guardianRecovery).toBeUndefined()
+    expect(w.op.ownerSetLock(ctx.accountKey)).not.toBeNull()
+    expect(asks(w)).toEqual({ state: 'ended', startedAt: record.requestedAt, readyAt: '2000', targets: [target('cancelled')] } as never)
+    expect(asks(w, SIGNER)).toBeNull()
+    w.acc.guardianRecovery = { ...record, executeAfter: '3000' }
+    expect(asks(w)).toMatchObject({ state: 'waiting', readyAt: '3000' })
+  })
+
+  test('the new passkey is an owner among others: signers this recovery did not ask for', async () => {
+    const w = world({ moduleNonce: 1n, chainOwners: [SIGNER, owner.address], final: LATEST })
+    w.acc.guardianRecovery = { ...record }
+    await errors(() => w.op.tickGuardianRecoveries())
+    await errors(() => w.op.tickGuardianRecoveries())
+    expect(w.acc.guardianRecovery).toBeUndefined()
+    expect(asks(w)).toMatchObject({ state: 'taken', targets: [target('taken')] } as never)
+  })
+})
+
 describe('the relay after the broadcast (#497)', () => {
   test('the hash is on disk before the read-back; a read-back that does not confirm is RECOVERY_UNSETTLED, never "nothing was sent"', async () => {
     const { GuardianRecoveryRelay } = await import('../src/guardian-recovery.ts')
