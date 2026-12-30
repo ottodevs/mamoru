@@ -631,6 +631,24 @@ describe('what goes from the home to Ethereum', () => {
   })
 })
 
+// The app asks its rule for a removal about the guardian the approval names, before it passes it on.
+test('an approval of a removal that names another guardian than the prepared one is not sent, on any Safe; the same one goes with its own', async () => {
+  const w = account({ sibling: true, remote: true, on: { home: [FILE], sibling: [FILE], remote: [FILE] } })
+  const safes = [
+    [w.base.op, ctx, 'home', {}],
+    [w.base.op, ctx, 'sibling', { chainId: 1 }],
+    [w.monad.op, monadCtx, 'remote', {}],
+  ] as const
+  for (const [op, who, name, there] of safes) {
+    w.chains[name].chain.owners = [...OWNERS, getAddress(`0x5a7e${'0b'.repeat(18)}`) as Address]
+    const p = await op.prepareGuardianRemove(who, { guardian: FILE, ...there })
+    const send = (guardian: unknown) => op.submitGuardianRemove(who, { ...approve(live, p), ...there, guardian } as never)
+    for (const guardian of [STRANGER, 'x', null, 7]) expect([name, guardian, await code(send(guardian))]).toEqual([name, guardian, 'GUARDIAN_STALE'])
+    expect(w.chains[name].sent).toEqual([])
+    expect(await send(FILE.toLowerCase())).toMatchObject({ state: 'done', action: 'remove' })
+  }
+})
+
 // Spec 018 RC-13, RC-40: the Safe on Ethereum starts from the account's own set-up, so with the file of its creation.
 describe('what a Safe made on Ethereum starts with', () => {
   const created = (o: Opts = {}) => {

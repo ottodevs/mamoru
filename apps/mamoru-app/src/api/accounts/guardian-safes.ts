@@ -1,7 +1,7 @@
 import { getAddress, isAddress, isAddressEqual, type Hex } from 'viem'
 import type { Address, RemoteSpec } from '@mamoru/domain'
 import { safeTxHashOf } from '@mamoru/account/backup-owner'
-import { guardianSetupMismatch, isRevokeGuardianOnly, prevGuardianOf, type ModuleHolds, type PreparedGuardians } from '@mamoru/account/guardian'
+import { guardianMethods, guardianSetupMismatch, isRevokeGuardianOnly, prevGuardianOf, type GuardianStatusJson, type ModuleHolds, type PreparedGuardians } from '@mamoru/account/guardian'
 import type { AccountGuardiansJson } from '@mamoru/account/guardian/every-safe'
 import { teamCounts, teamKeys, teamSafeAt, type TeamSafes } from '@mamoru/account/team-safe'
 import type { SafeTx } from '@mamoru/account/safe'
@@ -10,6 +10,7 @@ import type { Db, TeamsKnown } from '../env.ts'
 import { defaultRemoteRegistry, verifyRemote, type RemoteRegistry } from '../remote.ts'
 import { designCRow, ETHEREUM, MONAD } from './backup-owner.ts'
 import { accountContext } from './operator.ts'
+import type { WaysInAnswer } from './safe-owners.ts'
 import type { AccountRow } from './store.ts'
 
 // otto/mamoru#613 (spec 018 RC-10 to RC-14): what this side checks of an approval on one of the account's Safes other than its home.
@@ -69,6 +70,39 @@ export function guardiansToTake(home: readonly ModuleHolds[], team: Address | nu
   if (keys.length > 1) return 'the home has a guardian nobody knows'
   const want = [...keys, ...(team && among(team, on[0]!.guardians) ? [team] : [])]
   return want.length ? want : 'the home holds no guardian this account can take'
+}
+
+/**
+ * One Safe of the account as its rules read it (`removalVerdict`), from what two providers of its network say; the home's comes from its
+ * operator. A guardian that would stay after `going` is a way back only when it is the team's, or the one key the home holds now:
+ * whose any other is, nobody said here.
+ */
+export function statusThere(o: { safe: Address; chainId: ChainThere; read: Extract<WaysInAnswer, { kind: 'safe' }>; onHome: readonly Address[]; teams: TeamSafes | null; going: Address }): GuardianStatusJson {
+  const { read } = o
+  const on = read.modules.filter((h) => h.on)
+  const keys = o.onHome.filter((g) => !teamSafeAt(o.teams, g))
+  const known = (g: Address) => !!teamSafeAt(o.teams, g) || (keys.length === 1 && isAddressEqual(keys[0]!, g))
+  const guardians = on.length === 1 ? on[0]!.guardians : []
+  const guardianThreshold = on.length === 1 ? on[0]!.threshold : 0n
+  const lower = (a: readonly Address[]) => a.map((x) => x.toLowerCase())
+  return {
+    state: 'deployed',
+    chainId: o.chainId,
+    safe: o.safe.toLowerCase(),
+    owners: lower(read.owners),
+    threshold: read.threshold.toString(),
+    // What the rules do not ask, and nobody is shown.
+    nonce: '0',
+    recoveryNonce: '0',
+    moduleEnabled: on.length === 1,
+    module: on.length === 1 ? on[0]!.module.toLowerCase() : null,
+    guardians: lower(guardians),
+    guardianThreshold: guardianThreshold.toString(),
+    request: read.modules.some((h) => h.waits) ? { newOwners: [], newThreshold: '0', approvals: '0', executeAfter: '0' } : null,
+    methods: guardianMethods({ owners: read.owners, guardians, guardianThreshold, moduleEnabled: on.length === 1 } as Parameters<typeof guardianMethods>[0]),
+    guardiansIndependent: true,
+    foundGuardians: lower(guardians.filter((g) => !known(g) && !isAddressEqual(g, o.going))),
+  }
 }
 
 /**

@@ -60,12 +60,21 @@ async function atOnce(fetcher: ChainFetch, url: string, chainId: number, asked: 
   return { block: Number(BigInt(height.returnData)), said }
 }
 
+type Asked = { target: Address; callData: Hex }
+type Said = readonly { success: boolean; returnData: Hex }[]
+
+const ownersAsked = (safe: Address): Asked[] => [
+  { target: safe, callData: encodeFunctionData({ abi: safeAbi, functionName: 'getOwners' }) },
+  { target: SIGNER_FACTORY, callData: encodeFunctionData({ abi: signerFactoryAbi, functionName: 'SINGLETON' }) },
+]
+
 async function readOnce(fetcher: ChainFetch, url: string, chainId: number, safe: Address): Promise<OwnersAnswer> {
-  const { block, said } = await atOnce(fetcher, url, chainId, [
-    { target: safe, callData: encodeFunctionData({ abi: safeAbi, functionName: 'getOwners' }) },
-    { target: SIGNER_FACTORY, callData: encodeFunctionData({ abi: signerFactoryAbi, functionName: 'SINGLETON' }) },
-  ])
-  const [owners, singleton] = said as [(typeof said)[number], (typeof said)[number]]
+  const { block, said } = await atOnce(fetcher, url, chainId, ownersAsked(safe))
+  return ownersSaid(said, block)
+}
+
+function ownersSaid(said: Said, block: number): OwnersAnswer {
+  const [owners, singleton] = said as [Said[number], Said[number]]
   // An address with no code answers a call with success and no data.
   const factory = singleton.success && singleton.returnData !== '0x' && isAddressEqual(decodeFunctionResult({ abi: signerFactoryAbi, functionName: 'SINGLETON', data: singleton.returnData }), SIGNER_SINGLETON)
   if (!owners.success) throw new ReadError('no owners there')
@@ -98,31 +107,60 @@ export type GuardiansTwice = GuardiansAnswer | Unread<GuardiansAnswer>
  * that built it does not get to.
  */
 export function readGuardiansTwice(fetcher: ChainFetch, urls: readonly string[], chainId: number, safe: Address, since = 0): Promise<GuardiansTwice> {
-  const all = recoveryModules(registryFor(chainId)).map((m) => m.address)
-  const asks = (m: Address) => [
-    { target: safe, callData: encodeFunctionData({ abi: safeAbi, functionName: 'isModuleEnabled', args: [m] }) },
-    ...(['getGuardians', 'threshold', 'getRecoveryRequest'] as const).map((functionName) => ({ target: m, callData: encodeFunctionData({ abi: socialRecoveryModuleAbi, functionName, args: [safe] }) })),
-  ]
   return saidTwice<GuardiansAnswer>(
     'guardians',
     urls,
     chainId,
     async (url) => {
-      const { block, said } = await atOnce(fetcher, url, chainId, all.flatMap(asks))
-      const of = all.map((_, i) => said.slice(4 * i, 4 * i + 4))
-      // No code at an address answers a call with success and no data: at the Safe, there is none; at a module, no answer.
-      if (of.every(([on]) => on!.success && on!.returnData === '0x')) return { kind: 'none', block }
-      if (said.some((r) => !r.success || r.returnData === '0x')) throw new ReadError('no guardians there')
-      const modules = of.map(([on, guardians, threshold, request], i): ModuleHolds => ({
-        module: all[i]!,
-        on: decodeFunctionResult({ abi: safeAbi, functionName: 'isModuleEnabled', data: on!.returnData }) as boolean,
-        guardians: (decodeFunctionResult({ abi: socialRecoveryModuleAbi, functionName: 'getGuardians', data: guardians!.returnData }) as readonly string[]).map((g) => getAddress(g) as Address),
-        threshold: decodeFunctionResult({ abi: socialRecoveryModuleAbi, functionName: 'threshold', data: threshold!.returnData }) as bigint,
-        waits: (decodeFunctionResult({ abi: socialRecoveryModuleAbi, functionName: 'getRecoveryRequest', data: request!.returnData }) as { executeAfter: bigint }).executeAfter > 0n,
-      }))
-      return { kind: 'safe', guardians: guardiansOn(modules), modules, block }
+      const { block, said } = await atOnce(fetcher, url, chainId, modulesAsked(chainId, safe))
+      return modulesSaid(chainId, said, block)
     },
     since,
+  )
+}
+
+const modulesOf = (chainId: number) => recoveryModules(registryFor(chainId)).map((m) => m.address)
+
+const modulesAsked = (chainId: number, safe: Address): Asked[] =>
+  modulesOf(chainId).flatMap((m) => [
+    { target: safe, callData: encodeFunctionData({ abi: safeAbi, functionName: 'isModuleEnabled', args: [m] }) },
+    ...(['getGuardians', 'threshold', 'getRecoveryRequest'] as const).map((functionName) => ({ target: m, callData: encodeFunctionData({ abi: socialRecoveryModuleAbi, functionName, args: [safe] }) })),
+  ])
+
+function modulesSaid(chainId: number, said: Said, block: number): GuardiansAnswer {
+  const all = modulesOf(chainId)
+  const of = all.map((_, i) => said.slice(4 * i, 4 * i + 4))
+  // No code at an address answers a call with success and no data: at the Safe, there is none; at a module, no answer.
+  if (of.every(([on]) => on!.success && on!.returnData === '0x')) return { kind: 'none', block }
+  if (said.some((r) => !r.success || r.returnData === '0x')) throw new ReadError('no guardians there')
+  const modules = of.map(([on, guardians, threshold, request], i): ModuleHolds => ({
+    module: all[i]!,
+    on: decodeFunctionResult({ abi: safeAbi, functionName: 'isModuleEnabled', data: on!.returnData }) as boolean,
+    guardians: (decodeFunctionResult({ abi: socialRecoveryModuleAbi, functionName: 'getGuardians', data: guardians!.returnData }) as readonly string[]).map((g) => getAddress(g) as Address),
+    threshold: decodeFunctionResult({ abi: socialRecoveryModuleAbi, functionName: 'threshold', data: threshold!.returnData }) as bigint,
+    waits: (decodeFunctionResult({ abi: socialRecoveryModuleAbi, functionName: 'getRecoveryRequest', data: request!.returnData }) as { executeAfter: bigint }).executeAfter > 0n,
+  }))
+  return { kind: 'safe', guardians: guardiansOn(modules), modules, block }
+}
+
+/** A Safe's ways in, all of one block: its owners, how many have to sign, whether a second passkey can sign there, and what its recovery modules hold. */
+export type WaysInAnswer = ({ kind: 'safe'; owners: Address[]; threshold: bigint; guardians: Address[]; modules: ModuleHolds[] } | { kind: 'none' }) & { factory: boolean; block: number }
+
+/** otto/mamoru#613: the ways in of `safe` now, as readOwnersTwice reads its owners. For the rule of what can be taken off it. */
+export function readWaysInTwice(fetcher: ChainFetch, urls: readonly string[], chainId: number, safe: Address): Promise<WaysInAnswer | Unread<WaysInAnswer>> {
+  const asked = [{ target: safe, callData: encodeFunctionData({ abi: safeAbi, functionName: 'getThreshold' }) }, ...ownersAsked(safe), ...modulesAsked(chainId, safe)]
+  return saidTwice<WaysInAnswer>(
+    'ways in',
+    urls,
+    chainId,
+    async (url) => {
+      const { block, said } = await atOnce(fetcher, url, chainId, asked)
+      const [threshold, owners, held] = [said[0]!, ownersSaid(said.slice(1, 3), block), modulesSaid(chainId, said.slice(3), block)]
+      if (owners.kind === 'none' && held.kind === 'none') return owners
+      if (owners.kind === 'none' || held.kind === 'none' || !threshold.success || threshold.returnData === '0x') throw new ReadError('no owners there')
+      return { ...owners, guardians: held.guardians, modules: held.modules, threshold: decodeFunctionResult({ abi: safeAbi, functionName: 'getThreshold', data: threshold.returnData }) as bigint }
+    },
+    0,
   )
 }
 
