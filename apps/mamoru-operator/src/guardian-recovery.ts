@@ -891,7 +891,8 @@ export class GuardianRecoveryRelay {
     const after = Math.max(rec.denied.block, (rec.finalBlock ?? 0) > block ? rec.finalBlock! : block - 1)
     const { yes, no, all } = await this.endSaid(rec, ['done', 'changed'], undefined, after, true)
     if (yes.length >= WITNESSES_NEEDED && yes.length > no.length) return null
-    return `whether the new passkey is an owner still is not known: that it is, at a final block after ${after} and not before one where it is not, is not confirmed by ${WITNESSES_NEEDED} independent providers (${all})`
+    // Who says what, and from which block, first: an alert is cut, and it is who is ahead that has to be looked at.
+    return `whether the new passkey is an owner still is not known (${all}), at a final block after ${after}`
   }
 
   /**
@@ -924,7 +925,7 @@ export class GuardianRecoveryRelay {
     const is = (a: { how: string }) => (kinds as string[]).includes(a.how)
     const otherwise = answers.filter((a) => !is(a))
     const { yes, no } = opinions(undone ? answers.filter((a) => !is(a) || otherwise.every((o) => o.block.number <= a.block.number)) : answers, is)
-    return { yes, no, disputed: otherwise.length > 0, all: said.map((s) => `${s.operator}: ${s.answer?.how ?? s.why}`).join(', ') }
+    return { yes, no, disputed: otherwise.length > 0, all: said.map((s) => `${s.operator}: ${s.answer ? `${s.answer.how}@${s.answer.block.number}` : s.why}`).join(', ') }
   }
 
   /** This recovery done, whoever finished it, by two independent providers, each in a block that is final for it. Null: they do not say so. */
