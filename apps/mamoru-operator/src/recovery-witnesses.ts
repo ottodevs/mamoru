@@ -1,4 +1,7 @@
 import { createPublicClient, http, type PublicClient } from 'viem'
+import type { Address } from '@mamoru/domain'
+import type { Registry } from '@mamoru/registry'
+import { readGuardian, type GuardianClient, type GuardianRead } from '@mamoru/account/guardian'
 import { registrableDomain } from './rpc-proxy.ts'
 
 // otto/mamoru#613 (spec 018 RC-31): who confirms, each on its own, that the block that showed how a recovery ended is final.
@@ -54,6 +57,76 @@ export function witnessProblem(w: RecoveryWitnesses, unnamed: readonly string[] 
   if (have.length >= WITNESSES_NEEDED) return null
   return `recoveries cannot finish: ${have.length} of ${WITNESSES_NEEDED} independent providers${have.length ? ` (${have.join(', ')})` : ''}, see MAMORU_RPC_TRUSTED${unnamed.length ? `; not named in MAMORU_RPC_OPERATORS: ${unnamed.join(', ')}` : ''}`
 }
+
+/** What one of them answered, or why it did not. `early`: it says that it cannot say so yet. */
+export type Said<T> = { operator: string; answer: T | null; why: string; early?: boolean }
+
+const within = <T>(ms: number, run: Promise<T>): Promise<T> => {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const late = new Promise<never>((_, no) => {
+    timer = setTimeout(() => no(new Error(`no answer in ${ms} ms`)), ms)
+  })
+  return Promise.race([run, late]).finally(() => clearTimeout(timer))
+}
+
+/** Each of them asked the same thing on its own, within its time. Throws with too few. */
+export async function askWitnesses<T>(witnesses: RecoveryWitnesses, question: (client: PublicClient) => Promise<T>, o: { ms?: number; scrub?: (text: string) => string; early?: (e: unknown) => boolean } = {}): Promise<Said<T>[]> {
+  const problem = witnessProblem(witnesses)
+  if (problem) throw new Error(problem)
+  const scrub = o.scrub ?? ((t: string) => t)
+  return Promise.all(
+    (witnesses === 'none' ? [] : witnesses).map(async ({ operator, client }) => {
+      try {
+        return { operator, answer: await within(o.ms ?? WITNESS_MS, question(client)), why: '' }
+      } catch (e) {
+        const line = e instanceof Error ? e.message.split('\n')[0]! : String(e)
+        return { operator, answer: null, why: `no answer: ${scrub(line).slice(0, 120)}`, early: !!o.early?.(e) }
+      }
+    }),
+  )
+}
+
+/** Who says so and who says not, one answer of each. Two keys of one operator are one opinion, and none when they differ. */
+export const opinions = <T extends { operator: string }>(said: readonly T[], is: (s: T) => boolean): { yes: T[]; no: T[] } => {
+  const [yes, no] = [true, false].map((so) => new Map(said.flatMap((s) => (is(s) === so ? [[s.operator, s] as const] : [])))) as [Map<string, T>, Map<string, T>]
+  return { yes: [...yes.values()].filter((s) => !no.has(s.operator)), no: [...no.values()].filter((s) => !yes.has(s.operator)) }
+}
+
+/**
+ * What the Safe's guardians are now, by two independent providers that are more than those that say otherwise: for what cannot be left to one, which
+ * may be behind or lie. Each is asked at its last block, one of this last minute and not before `after`, the last change of them that is
+ * known here. Throws when they do not agree: nothing is known then.
+ */
+export async function guardiansNow(net: { client: PublicClient; witnesses: RecoveryWitnesses }, safe: Address, registry: Registry, o: { after?: number; scrub?: (text: string) => string } = {}): Promise<Exclude<GuardianRead, { kind: 'unread' }>> {
+  const read = async (client: PublicClient, fork = false) => {
+    const { number, hash, timestamp } = await client.getBlock()
+    if (number === null || !hash) throw new Error('its last block has no number or hash')
+    const age = Math.floor(Date.now() / 1000) - Number(timestamp)
+    if (!fork && age > GUARDIANS_NOW_MAX_AGE_S) throw new Error(`its last block is ${age} s old`)
+    if (o.after !== undefined && number < BigInt(o.after)) throw new Error(`its last block is ${number}, before ${o.after}`)
+    const c = client as unknown as GuardianClient
+    const at = { blockHash: hash, requireCanonical: true }
+    const r = await readGuardian({ getCode: (a) => c.getCode({ ...a, ...at }), readContract: (a) => c.readContract({ ...a, ...at }) }, safe, registry)
+    if (r.kind === 'unread') throw new Error(r.error)
+    return r
+  }
+  // A lab or a fork: the one node is all there is.
+  if (net.witnesses === 'none') return read(net.client, true)
+  const said = await askWitnesses(net.witnesses, (client) => read(client), { scrub: o.scrub })
+  const answers = said.flatMap((s) => (s.answer ? [{ operator: s.operator, answer: s.answer }] : []))
+  for (const word of new Set(answers.map((a) => guardiansWord(a.answer)))) {
+    const { yes, no } = opinions(answers, (a) => guardiansWord(a.answer) === word)
+    if (yes.length >= WITNESSES_NEEDED && yes.length > no.length) return yes[0]!.answer
+  }
+  throw new Error(`the guardians are not confirmed by ${WITNESSES_NEEDED} independent providers (${said.map((s) => `${s.operator}: ${s.answer ? guardiansWord(s.answer) : s.why}`).join(', ')})`)
+}
+
+/** How old the last block of a provider may be to say what is there now: five of Ethereum's. */
+export const GUARDIANS_NOW_MAX_AGE_S = 60
+
+/** What two of them have to say the same of. */
+const guardiansWord = (r: Exclude<GuardianRead, { kind: 'unread' }>): string =>
+  r.kind === 'none' ? 'no Safe' : [`${r.guardianThreshold} of ${r.guardians.toSorted().join('+') || 'none'}`, `on: ${r.recoveryModulesOn.toSorted().join('+') || 'none'}`, ...r.requests.map((q) => `waits: ${q.module} until ${q.executeAfter}`)].join(', ')
 
 /**
  * What the operator starts with. `upstream` is the provider's own URL, never the proxy's. MAMORU_RECOVERY_WITNESSES=none is for a fork alone (a loopback upstream): anywhere else, and with

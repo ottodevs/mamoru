@@ -23,6 +23,7 @@ import { Lock } from './lock.ts'
 import { HttpError } from './operator.ts'
 import { logErr, RELAYER_READ_MS, RelayerWatch, type RelayerBalance } from './metrics.ts'
 import { SIGNED_KEPT } from './relayer.ts'
+import type { RecoveryWitnesses } from './recovery-witnesses.ts'
 import { readinessMismatch, stepReady, userOpOutcome, type AnnounceAnswer, type OnSigned, type OpOutcome, type ReadyFlow, type ReadyPorts, type SendAnswer, type SentOp } from './readiness.ts'
 
 // Bridge-out (otto/mamoru#133, first instance of the routing layer). USDC that reached a Mamoru account's address on
@@ -1769,6 +1770,14 @@ export class BridgeOut {
    * order that leaves it with the home's owners in the home's order.
    */
   siblingHomeOwners: ((ctx: AccountContext) => Promise<Address[] | null>) | null = null
+  /**
+   * otto/mamoru#613 (spec 018 RC-14), set at boot (Operator.siblingMayStart): that Safe starts from the account's own set-up, so it is made
+   * only while the home has what that set-up creates. It refuses by throwing, also when that is not known, and so does not being set.
+   */
+  siblingMayStart: (ctx: AccountContext) => Promise<void> = () => Promise.reject(new HttpError(503, 'SIBLING_UNAVAILABLE', 'its recovery method is not known here'))
+
+  /** otto/mamoru#613: who else says what is on Ethereum, set at boot. None: what needs two of them is refused. */
+  recoveryWitnesses: RecoveryWitnesses = []
 
   /** otto/mamoru#508: the owners the sibling must add (call order), from the home's owners and the sibling's own (deployed) or created ones. */
   private async siblingAdds(ctx: AccountContext, safe: Address, deployed: boolean): Promise<Address[]> {
@@ -1791,15 +1800,16 @@ export class BridgeOut {
    * that Safe may be signed or on its way (a sibling setup or its prepare, a conversion, a move on the relayer path): its
    * Safe nonce is the one such an add would sign.
    */
-  backupPort(): { client: PublicClient; relayer: () => Address; send: (tx: { to: Address; data: Hex }, onSigned: (hash: Hex, nonce: number) => void, most?: bigint) => Promise<{ hash: Hex; receipt: TransactionReceipt }>; busy: (accountKey: string) => Promise<boolean>; forget: (accountKey: string) => void; unsettled: (accountKey: string, safe: Address, final: { hash: Hex; timestamp: bigint }) => Promise<string | null>; sentFor: (accountKey: string) => boolean; spendLost: (accountKey: string) => Promise<void> } {
+  backupPort(): { client: PublicClient; relayer: () => Address; witnesses: () => RecoveryWitnesses; send: (tx: { to: Address; data: Hex }, onSigned: (hash: Hex, nonce: number) => void, most?: bigint, turn?: () => Promise<void>) => Promise<{ hash: Hex; receipt: TransactionReceipt }>; busy: (accountKey: string) => Promise<boolean>; forget: (accountKey: string) => void; unsettled: (accountKey: string, safe: Address, final: { hash: Hex; timestamp: bigint }) => Promise<string | null>; sentFor: (accountKey: string) => boolean; spendLost: (accountKey: string) => Promise<void> } {
     return {
       client: this.l1,
+      witnesses: () => this.recoveryWitnesses,
       forget: (accountKey) => this.forget(accountKey),
       unsettled: (accountKey, safe, final) => this.unsettled(accountKey, safe, final),
       spendLost: (accountKey) => this.spendLost(accountKey),
       sentFor: (accountKey) => [this.journal.siblings, this.journal.routes, this.journal.converts, this.journal.onEthereum].some((of) => !!of?.[accountKey]),
       relayer: () => this.relayer.address,
-      send: (tx, onSigned, most) => this.exclusive(() => this.sendSafeChange(tx, onSigned, most)),
+      send: (tx, onSigned, most, turn) => this.exclusive(() => this.sendSafeChange(tx, onSigned, most, turn)),
       busy: async (accountKey) => {
         const c = this.journal.siblings?.[accountKey]
         if (c && (c.state === 'sending' || c.state === 'unconfirmed')) return true
@@ -1848,12 +1858,13 @@ export class BridgeOut {
     })
   }
 
-  /** otto/mamoru#508: one change of the owners or, up to `most` gas, of the guardians on Ethereum from the relayer, charged to the day; `onSigned` runs before the broadcast. */
-  private async sendSafeChange(tx: { to: Address; data: Hex }, onSigned: (hash: Hex, nonce: number) => void, most = OWNER_ADD_GAS): Promise<{ hash: Hex; receipt: TransactionReceipt }> {
+  /** otto/mamoru#508: one change of the owners or, up to `most` gas, of the guardians on Ethereum from the relayer, charged to the day; `turn` is asked once nothing else is being sent, `onSigned` runs before the broadcast. */
+  private async sendSafeChange(tx: { to: Address; data: Hex }, onSigned: (hash: Hex, nonce: number) => void, most = OWNER_ADD_GAS, turn?: () => Promise<void>): Promise<{ hash: Hex; receipt: TransactionReceipt }> {
     this.wantRelayer()
+    await turn?.()
     const est = await this.l1.estimateGas({ account: this.relayer.address, to: tx.to, data: tx.data })
     const gas = (est * 13n) / 10n
-    if (gas > most) throw new Error(`the change would take ${est} gas, more than it may`)
+    if (gas > most) throw new Error(`${most === OWNER_ADD_GAS ? 'owner add' : 'the change of guardians'} would take ${est} gas`)
     return this.charged(null, { ...tx, gas }, undefined, onSigned)
   }
 
@@ -1973,6 +1984,7 @@ export class BridgeOut {
     await this.assertHome(ctx, live, state.deployed)
     // otto/mamoru#508: after a backup owner on Base, the sibling adds it in this same Safe tx (same owners, same order).
     const addOwners = await this.siblingAdds(ctx, live.safe, state.deployed)
+    await this.siblingMayStart(ctx)
     const priv = this.siblingKey(ctx.accountKey)
     const sessionKey = privateKeyToAccount(priv).address
     const input: MigrateV4Input = { chainId: ETHEREUM_CHAIN_ID, safe: live.safe, safeNonce: state.nonce.toString(), step: 1, capUsdc: cap.toString(), sessionKey, generation: '1', admit: [], oldPermissionIds: [], removeIds: [], noncesBefore: [], home: live.safe, homeDomain: SIBLING_HOME_DOMAIN, ...(addOwners.length ? { addOwners } : {}) }
@@ -2024,6 +2036,8 @@ export class BridgeOut {
     const exec = execTransactionData(p.tx, signature)
     if (p.deployed) await this.simulate(p.live.safe, exec, create)
     if (create) await this.createFor(create, p, exec)
+    // The last thing asked before that Safe is made, still under the owner-set lock (submitSibling): a guardian can have left since the prepare.
+    await this.siblingMayStart(ctx)
     const c: StoredSibling = { id: p.prepareId, safe: p.live.safe, safeNonce: p.tx.nonce.toString(), safeTxHash: p.safeTxHash, permissionId: p.permissionId, sessionKey: p.sessionKey, capUsdc: p.capUsdc.toString(), fromBlock: head.toString(), state: 'sending', sentAt: new Date(this.now()).toISOString(), execData: exec, resends: 0, signedIds: [...new Set([...(this.journal.siblings?.[ctx.accountKey]?.signedIds ?? []), p.permissionId])], at: '' }
     this.installSibling(ctx.accountKey, c)
     try {

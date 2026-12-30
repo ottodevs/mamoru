@@ -7,7 +7,7 @@
 import { isAddressEqual } from 'viem'
 import type { Address } from '@mamoru/domain'
 import { baseRegistry, type Registry } from '@mamoru/registry'
-import { guardianBlock, type GuardianPlanBlock, type GuardianRead } from './index.ts'
+import { guardianBlock, unknownModules, type GuardianPlanBlock, type GuardianRead } from './index.ts'
 
 /** home: Base. sibling: the same address on Ethereum. remote: a Safe of its own on Monad. v4-remote: one there whose address follows the home's owners. */
 export type SafeRole = 'home' | 'sibling' | 'remote' | 'v4-remote'
@@ -23,7 +23,7 @@ export type GuardianBlockCode =
   | 'NO_PASSKEY_SIGNER'
   /** The home holds no guardian yet: the others follow it. */
   | 'HOME_FIRST'
-  /** This file signed a recovery of this Safe that can still be sent: it goes on again only as a new file. */
+  /** This file was taken off this Safe, and a recovery it signed before could still be sent: only a new file goes on. */
   | 'FILE_USED'
   /** The team's Safe is not as it should be on this network. */
   | 'TEAM_NOT_SAFE'
@@ -41,7 +41,7 @@ const WHY: Record<GuardianBlockCode, string> = {
   NOT_CREATED: 'Your account is not created here yet.',
   NO_PASSKEY_SIGNER: 'A new passkey cannot sign on this network yet.',
   HOME_FIRST: 'Set it up on Base first.',
-  FILE_USED: 'This recovery file already signed a recovery here that can still be sent. Make a new file.',
+  FILE_USED: 'This recovery file was taken off your account. Make a new file.',
   TEAM_NOT_SAFE: "The team's account cannot be checked here just now.",
 }
 export const guardianBlockOf = (code: GuardianBlockCode): { code: GuardianBlockCode; message: string } => ({ code, message: WHY[code] })
@@ -63,6 +63,12 @@ export type AccountSafeJson = {
   holdsTeam: boolean
   /** The passkey signed its guardians already; they go on with its creation. */
   signed?: true
+  /**
+   * Whether a recovery of this Safe can end with a new passkey in charge of it, by every reason and not by the one that `blocked` names:
+   * false where no new passkey can sign yet, and beside a module nobody knows, which acts without the owners. Null: not read. Such a Safe is not protected,
+   * whatever it holds.
+   */
+  ends: boolean | null
   /** The recovery that waits here, on whichever module: of several, the one a person is shown first. */
   request: { module: Address; newOwners: Address[]; newThreshold: string; executeAfter: string } | null
   blocked: { code: GuardianBlockCode; message: string } | null
@@ -79,8 +85,10 @@ export type AccountSafeInput = {
   read: GuardianRead
   waitSeconds: number | null
   names: GuardianNames
-  /** What stops a set-up here besides the state of the Safe itself (NO_PASSKEY_SIGNER, FILE_USED…), most important first. */
-  also?: readonly GuardianBlockCode[]
+  /** A new passkey can become a signer on this network. Null: not read. */
+  passkeys: boolean | null
+  /** The file was on this Safe once and left it (RC-14). */
+  fileLeft?: boolean
   signed?: boolean
   registry?: Registry
 }
@@ -98,19 +106,25 @@ function waits(r: GuardianRead): AccountSafeJson['request'] {
 export function accountSafe(o: AccountSafeInput): AccountSafeJson {
   const { read: r, names } = o
   const same = (a: Address, b: Address | null) => !!b && isAddressEqual(a, b)
-  const base = { chainId: o.chainId, network: SAFE_NETWORKS[o.chainId], safe: o.safe, role: o.role, known: o.known, module: null, waitSeconds: null, guardians: [], guardianThreshold: 0, holdsFile: false, holdsTeam: false, request: waits(r), ...(o.signed ? { signed: true as const } : {}) }
-  const also = o.also?.[0]
-  if (r.kind === 'unread') return { ...base, state: 'not-read', blocked: guardianBlockOf('NOT_READ') }
-  if (r.kind === 'none') return { ...base, state: 'not-deployed', blocked: also ? guardianBlockOf(also) : o.role === 'v4-remote' ? null : guardianBlockOf('NOT_CREATED') }
+  const registry = o.registry ?? baseRegistry
+  const ends = o.passkeys === false || (r.kind === 'safe' && !!unknownModules(r, registry)) ? false : r.kind === 'unread' ? null : o.passkeys
+  const base = { chainId: o.chainId, network: SAFE_NETWORKS[o.chainId], safe: o.safe, role: o.role, known: o.known, module: null, waitSeconds: null, guardians: [], guardianThreshold: 0, holdsFile: false, holdsTeam: false, ends, request: waits(r), ...(o.signed ? { signed: true as const } : {}) }
+  // Where no recovery can end nothing else matters, and what was not read is said when nothing else is known to stop a set-up.
+  const [first, last]: (GuardianBlockCode | null)[] = [o.passkeys === false ? 'NO_PASSKEY_SIGNER' : null, o.fileLeft ? 'FILE_USED' : ends === null ? 'NOT_READ' : null]
+  if (r.kind === 'unread') return { ...base, state: 'not-read', blocked: guardianBlockOf(first ?? 'NOT_READ') }
+  if (r.kind === 'none') {
+    const why = first ?? last ?? (o.role === 'v4-remote' ? null : 'NOT_CREATED')
+    return { ...base, state: 'not-deployed', blocked: why ? guardianBlockOf(why) : null }
+  }
   const guardians = r.guardians.map((address) => ({ address, kind: same(address, names.file) ? ('file' as const) : same(address, names.team) ? ('team' as const) : ('other' as const) }))
   const counts = r.moduleEnabled && r.recoveryModulesOn.length === 1 && r.guardianThreshold === 1n && guardians.every((g) => g.kind !== 'other') && !guardians.some((g) => r.owners.some((x) => isAddressEqual(x, g.address)))
   const holds = (kind: 'file' | 'team') => counts && guardians.some((g) => g.kind === kind)
   const want = [names.file, names.team].filter((g): g is Address => !!g)
-  const block = guardianBlock(r, { want, beside: [], signer: null }, o.registry ?? baseRegistry)
+  const block = guardianBlock(r, { want, beside: [], signer: null }, registry)
   const complete = want.length > 0 && (!names.file || holds('file')) && (!names.team || holds('team'))
   // With nothing left to set up, only what puts the account or its recovery at risk is said.
-  const risk = (c: GuardianBlockCode | null | undefined) => c === 'UNKNOWN_MODULE' || c === 'RECOVERY_PENDING' || c === 'NO_PASSKEY_SIGNER'
-  const said = [block, also].find((c) => !!c && (!complete || risk(c))) ?? null
+  const risk = (c: GuardianBlockCode) => c === 'UNKNOWN_MODULE' || c === 'RECOVERY_PENDING' || c === 'NO_PASSKEY_SIGNER' || c === 'NOT_READ'
+  const said = [first, block, last].find((c) => !!c && (!complete || risk(c))) ?? null
   return {
     ...base,
     state: 'deployed',
@@ -124,7 +138,7 @@ export function accountSafe(o: AccountSafeInput): AccountSafeJson {
   }
 }
 
-/** none: read everywhere and on no Safe. set: on every one, where a recovery can end. partial: anything else, a Safe that could not be read too. */
+/** none: read everywhere and on no Safe. set: on every one, and a recovery can end on each. partial: anything else, a Safe that could not be read too. */
 export type MethodState = 'none' | 'partial' | 'set'
 
 export type AccountGuardiansJson = {
@@ -132,7 +146,7 @@ export type AccountGuardiansJson = {
   safes: AccountSafeJson[]
   /** How many of them count: the ones in Mamoru's records. */
   of: number
-  /** `removing`: a file taken off the home that another Safe still holds, or may hold: its removal goes on there (RC-14). */
+  /** `on`: the Safes that hold it and where a recovery can end, as far as it was read. `removing`: a file that left the home and that another Safe still holds, or may hold: its removal goes on there (RC-14). */
   file: { address: Address | null; on: number; state: MethodState; removing: Address | null }
   /**
    * `address`: the one that is on a Safe, or the one offered. `counts`: it is a way back into the account; one that needs a single key, or
@@ -158,11 +172,10 @@ export function accountGuardians(safes: readonly AccountSafeJson[], o: GuardianN
   const list = [...safes].sort((a, b) => ORDER[a.role] - ORDER[b.role])
   const known = list.filter((s) => s.known)
   const method = (holds: (s: AccountSafeJson) => boolean, address: Address | null) => {
-    const on = known.filter(holds).length
+    const on = known.filter((s) => holds(s) && s.ends !== false).length
     const listed = !!address && known.some((s) => s.guardians.some((g) => isAddressEqual(g.address, address)))
     const read = known.every((s) => s.state !== 'not-read')
-    const ends = !known.some((s) => s.blocked?.code === 'NO_PASSKEY_SIGNER')
-    const state: MethodState = known.length > 0 && on === known.length && ends ? 'set' : on || listed || !read ? 'partial' : 'none'
+    const state: MethodState = known.length > 0 && known.every((s) => holds(s) && s.ends === true) ? 'set' : on || listed || !read ? 'partial' : 'none'
     return { address: state === 'none' ? null : address, on, state }
   }
   const left = (missing: (s: AccountSafeJson) => boolean) => known.filter((s) => !s.signed && !s.blocked && missing(s)).length
@@ -171,7 +184,8 @@ export function accountGuardians(safes: readonly AccountSafeJson[], o: GuardianN
     const here = known.filter((s) => s.chainId === chainId)
     const network = SAFE_NETWORKS[chainId]
     if (here.some((s) => s.blocked?.code === 'NO_PASSKEY_SIGNER')) uncovered.push({ chainId, network, reason: 'no-passkey-signer' })
-    else if (!here.length && !(chainId === 1 && o.file && o.createdWith && isAddressEqual(o.file, o.createdWith))) uncovered.push({ chainId, network, reason: 'no-safe' })
+    // One that somebody else created there is not the one its set-up repeats.
+    else if (!here.length && !(chainId === 1 && !list.some((s) => s.chainId === 1) && o.file && o.createdWith && isAddressEqual(o.file, o.createdWith))) uncovered.push({ chainId, network, reason: 'no-safe' })
   }
   const team = method((s) => s.holdsTeam, o.team)
   const shown = team.address ?? (o.teamOffered ? o.team : null)

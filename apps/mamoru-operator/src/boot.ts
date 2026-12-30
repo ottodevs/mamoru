@@ -21,6 +21,7 @@ import { writeRegistry } from './chain-writes.ts'
 import { makeScrubber, Operator, type OperatorConfig } from './operator.ts'
 import { readPoolDepth } from './remote-depth.ts'
 import { recoveryTeller } from './recovery-state.ts'
+import { RECOVERS_EVERY_SAFE } from './guardian-recovery.ts'
 import { recoveryWitnesses } from './recovery-witnesses.ts'
 import { noncePeers, Relayer } from './relayer.ts'
 import { BRIDGE_MONAD_CHAIN_ID, MonadBridge } from './bridge-monad.ts'
@@ -1262,6 +1263,8 @@ export async function bootOperator(o: BootOptions) {
     // A configured RPC on another chain is a misconfiguration and refuses the boot; one that is down is not.
     const l1Trusted = urlsFromEnv('MAMORU_L1_RPC_TRUSTED', '')
     const l1Fallbacks = urlsFromEnv('MAMORU_L1_RPC_FALLBACKS', L1_PUBLIC_FALLBACKS)
+    // Named from the provider's own URL, as for Base above.
+    const l1Confirm = recoveryWitnesses({ upstream: o.l1RpcUrl, trusted: l1Trusted, operators: process.env.MAMORU_RPC_OPERATORS, setting: process.env.MAMORU_RECOVERY_WITNESSES, forked: isLoopback(o.l1RpcUrl) })
     if ((await wrongChainCount([o.l1RpcUrl, ...l1Trusted], ETHEREUM_CHAIN_ID)) > 0)
       throw new Error('MAMORU_L1_RPC_URL or MAMORU_L1_RPC_TRUSTED names an RPC that is not on Ethereum Mainnet')
     l1Proxy = startRpcProxy(o.l1RpcUrl, {
@@ -1333,6 +1336,9 @@ export async function bootOperator(o: BootOptions) {
     bridgeOut = new BridgeOut(l1, l1Relayer, o.stateDir, fetch, Date.now, process.env.ACROSS_API_KEY, enabledFor, aa, chainId === BASE_CHAIN_ID ? { client, relayer } : null)
     guard = bridgeOut.bundlerGuard()
     const bo = bridgeOut
+    // otto/mamoru#613: said only once a recovery can need them here.
+    bo.recoveryWitnesses = l1Confirm.witnesses
+    if (l1Confirm.problem && RECOVERS_EVERY_SAFE && live && !o.shadow) logErr('[alert]', `on Ethereum, ${l1Confirm.problem.replace('MAMORU_RPC_TRUSTED', 'MAMORU_L1_RPC_TRUSTED')}`)
     // otto/mamoru#212: USDC on its way to Base counts toward the account's cap.
     operator.bridgeInFlight = (accountKey) => bo.inFlightUsdc(accountKey)
     // otto/mamoru#309: the sibling's C is the C a V4 home of the account signs on Base.
@@ -1343,6 +1349,7 @@ export async function bootOperator(o: BootOptions) {
     operator.siblingStarted = (accountKey) => bo.siblingStarted(accountKey)
     bo.ownerSetLock = (accountKey) => operator.ownerSetLock(accountKey)
     bo.siblingInScope = (ctx) => operator.siblingInScope(ctx)
+    bo.siblingMayStart = (ctx) => operator.siblingMayStart(ctx)
     wireHomeAndEthereum(bo, operator, chainId)
     operator.siblingHoldingsUsdc = (ctx) => bo.siblingHoldingsUsdc(ctx)
     // otto/mamoru#348 (A1): the home's announceReady to its sibling goes from its own session on Base (lane 1), and is read back there.

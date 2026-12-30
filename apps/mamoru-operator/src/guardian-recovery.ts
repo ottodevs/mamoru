@@ -34,7 +34,7 @@ import {
 import { SIGNER_FACTORY, SIGNER_FACTORY_CODEHASH, type PasskeyOwner } from '@mamoru/account/passkey-owner'
 import { BackupOwnerRefusal } from './backup-owner.ts'
 import { endOfNonce, RECOVERY_EVENTS, RecoveryEvents, type ModuleEvent, type RecoveryEnd } from './recovery-watch.ts'
-import { witnessProblem, WITNESSES_NEEDED, WITNESS_MS, type RecoveryWitnesses } from './recovery-witnesses.ts'
+import { askWitnesses, opinions, WITNESSES_NEEDED, type RecoveryWitnesses, type Said } from './recovery-witnesses.ts'
 
 /**
  * otto/mamoru#613 (spec 018 RC-13): whether this version recovers an account on every Safe it has. While it does not, no account
@@ -305,14 +305,6 @@ export type RecoveryRelayDeps = {
 export const FINALIZE_MISSES = 5
 export const FINALIZE_GONE_MS = 5 * 60_000
 
-const within = <T>(ms: number, run: Promise<T>): Promise<T> => {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const late = new Promise<never>((_, no) => {
-    timer = setTimeout(() => no(new Error(`no answer in ${ms} ms`)), ms)
-  })
-  return Promise.race([run, late]).finally(() => clearTimeout(timer))
-}
-
 /** The receipt of a transaction, or null when the node has none. A read that failed throws. */
 const receiptOf = async (client: PublicClient, hash: Hex): Promise<TransactionReceipt | null> => {
   try {
@@ -334,11 +326,6 @@ const receiptKey = (r: TransactionReceipt): string => JSON.stringify([r.transact
 const headerProblem = async (client: PublicClient, r: TransactionReceipt): Promise<string | null> => {
   const { hash } = await client.getBlock({ blockNumber: r.blockNumber })
   return hash?.toLowerCase() === r.blockHash.toLowerCase() ? null : `its receipt says block ${r.blockNumber}, ${r.blockHash}, and that block is ${hash}`
-}
-/** Who says so and who says not, one answer of each. Two keys of one operator are one opinion, and none when they differ. */
-const opinions = <T extends { operator: string }>(said: readonly T[], is: (s: T) => boolean): { yes: T[]; no: T[] } => {
-  const [yes, no] = [true, false].map((so) => new Map(said.flatMap((s) => (is(s) === so ? [[s.operator, s] as const] : [])))) as [Map<string, T>, Map<string, T>]
-  return { yes: [...yes.values()].filter((s) => !no.has(s.operator)), no: [...no.values()].filter((s) => !yes.has(s.operator)) }
 }
 /** Whether the node knows a transaction that has no receipt there. A read that failed throws. */
 const knows = async (client: PublicClient, hash: Hex): Promise<boolean> => {
@@ -390,19 +377,8 @@ export class GuardianRecoveryRelay {
     return { kind, block: Number(block.number), hash: block.hash, at: new Date(this.now()).toISOString(), owners }
   }
 
-  /** Each witness asked the same thing on its own, within its time: what it answered, or why it did not. Throws with too few. */
-  private async ask<T>(witnesses: RecoveryWitnesses, question: (client: PublicClient) => Promise<T>): Promise<{ operator: string; answer: T | null; why: string; early?: boolean }[]> {
-    const problem = witnessProblem(witnesses)
-    if (problem) throw new Error(problem)
-    return Promise.all(
-      (witnesses === 'none' ? [] : witnesses).map(async ({ operator, client }) => {
-        try {
-          return { operator, answer: await within(this.deps.witnessMs ?? WITNESS_MS, question(client)), why: '' }
-        } catch (e) {
-          return { operator, answer: null, why: `no answer: ${(this.deps.scrub ?? ((t) => t))(firstLine(e)).slice(0, 120)}`, early: e instanceof NotFinal }
-        }
-      }),
-    )
+  private ask<T>(witnesses: RecoveryWitnesses, question: (client: PublicClient) => Promise<T>): Promise<Said<T>[]> {
+    return askWitnesses(witnesses, question, { ms: this.deps.witnessMs, scrub: this.deps.scrub, early: (e) => e instanceof NotFinal })
   }
 
   /**

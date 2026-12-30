@@ -38,12 +38,13 @@ Balances are test USDC.
 |---|---|---|---|---|
 | RCS-20 | home, sibling and V4 remote | the file is set up | three Safes hold F with threshold 1; the prompt count matches what was said | RC-10, RC-11 |
 | RCS-21 | the person leaves after the home | they come back | "1 of 3"; the home is not asked again; the file does not count | RC-10, RC-11 |
-| RCS-22 | the sibling already has another guardian | set-up | shown, not overwritten, not counted | RC-12 |
+| RCS-22 | the sibling already has another guardian | set-up | shown, not overwritten, not counted; the home takes no file until that one is gone | RC-11, RC-12 |
 | RCS-23 | the file exists; a sibling is set up later | money is about to move there | the sibling holds F first | RC-13 |
 | RCS-24 | removal fails on Monad | removal | not reported as removed; it resumes | RC-14 |
 | RCS-26 | an account with a remote named at creation, F on the home only | the Security panel | "1 of 2"; F does not count | RC-10 |
 | RCS-27 | an account that can recover on Base today | it asks for a second network before E ships | the network is not added; the recovery still works | RC-13 |
-| RCS-28 | F was removed while a signed request is unspent | the same F is set up | refused; a new file is asked for | RC-14 |
+| RCS-28 | F was on a Safe of the account and was removed, through Mamoru or not | the same F is set up | refused, whether or not it is known to have signed anything; a new file is asked for | RC-14 |
+| RCS-29 | F is the file of the creation and was removed from the home; no Safe on another network yet | Mamoru would make one there | not offered, also when F was taken off outside Mamoru: its set-up would put F back | RC-14 |
 | RCS-25 | an account with a home only, F added after creation | set-up ends | the uncovered networks are named | RC-15 |
 
 ## Recovery

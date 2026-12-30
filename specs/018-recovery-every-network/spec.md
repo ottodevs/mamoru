@@ -109,14 +109,23 @@ which can then do everything the first passkey did.
   guardian, guardian threshold 1. Partial set-up reads "set up on 1 of 2 networks" and does not count. A Safe someone
   else deployed at the account's address is reported and changes nothing.
 - **RC-11** Set-up runs on the home first and then on each other Safe. The number of prompts is said before the first
-  one. It can be left and resumed; what is done is read from the chain.
+  one. It can be left and resumed; what is done is read from the chain. The home takes it only when each other Safe
+  could take the same: it was read, a recovery can end there, and nothing there stops the set-up. What goes from the
+  home to the others is what two independent providers show on it, each at a block of the last minute and not before
+  the last change that is known, when it is prepared and again right before it is sent.
 - **RC-12** A Safe with another guardian, or a second one, is shown as such and never counted or overwritten.
 - **RC-13** A Safe created on another network after the file exists holds the guardian before any money reaches it.
   This is the V4 remote rule of #508, extended to siblings. Today's refusals go away only when the recovery on every
   Safe ships too: an account that can recover today never loses it by adding a network.
-- **RC-14** Removing the file runs on every Safe and is reported as removed only when none holds it. A file that signed
-  a request still unspent (RC-28) is never set up again on that Safe: a replacement has a new key and goes on every
-  Safe.
+- **RC-14** Removing the file runs on every Safe and is reported as removed only when none holds it. A file that was on
+  a Safe of the account and is not there now is never set up again on any: it may have signed a request there that
+  anybody who has it can send once the file is a guardian again (RC-28), and no read can show that it did not. A
+  replacement has a new key and goes on every Safe. Each operator keeps the list of the files its Safes had, and only
+  adds to it, on disk before anything that changes guardians is sent. That a file is still there is taken from two
+  independent providers, never from one. An account whose creation file left its home gets no new Safe on another
+  network until a set-up can take that file off it: the same initializer would give it back its power there. That the
+  home still holds that file is read from two independent providers when such a Safe is made, since a file taken off
+  outside Mamoru leaves no record. A withdrawal of the person's own money is the exception (otto/mamoru#664).
 - **RC-15** The set-up says which networks the file does not cover: those where the account has no Safe yet and whose
   first set-up would not hold the guardian.
 
@@ -124,7 +133,9 @@ which can then do everything the first passkey did.
 
 - **RC-20** The file is opened once. In that opening it signs, first, a short proof of the account; then, once the list
   of Safes is back, the request text and one module request per Safe, all for the same new owner. The key leaves memory
-  after that. The new passkey is made before the password opens the file (none is made in RC-37).
+  after that. The new passkey is made before the password opens the file (none is made in RC-37). It signs only for the
+  Safes where it is a guardian at that moment: a signature for one that does not have it yet would become good the day
+  it is set up there, and the list of RC-14 would not refuse it.
 - **RC-21** The request text names every pair of network and Safe it covers. It also names each Safe left out. The
   browser builds the text and each request itself, from the passkey it just made, and never signs a hash it was given.
 - **RC-22** The targets are the Safes of RC-10 except V4 remotes (RC-35), fixed when the attempt starts. The operator
@@ -161,7 +172,7 @@ which can then do everything the first passkey did.
   up again. While one exists the attempt stays visible, the lock covers that Safe only, and the app offers to close it:
   the relayer sends the kept request and the owner's cancel in one transaction, under the same rule as a cancel
   (RC-26). If the file is no longer a guardian of that Safe, the kept request is deleted and the lock released; the
-  file's address and the nonce stay on record until the nonce moves (RC-14).
+  file stays on the account's list for good (RC-14), whatever becomes of the nonce.
 
 ### Finishing
 
