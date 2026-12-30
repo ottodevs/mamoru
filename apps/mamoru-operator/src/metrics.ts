@@ -316,7 +316,7 @@ export const COMPONENTS = ['engine', 'watcher', 'operator', 'relayer', 'snapshot
 export type Component = (typeof COMPONENTS)[number] | 'unlabelled'
 
 export function componentOf(pathname: string): Component {
-  const m = /^\/c\/([a-z]+)\/?$/.exec(pathname)
+  const m = /^\/c\/([a-z_]+)\/?$/.exec(pathname)
   return m && (COMPONENTS as readonly string[]).includes(m[1]!) ? (m[1] as Component) : 'unlabelled'
 }
 

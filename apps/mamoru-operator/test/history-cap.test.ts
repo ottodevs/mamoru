@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createPublicClient, http, type Address } from 'viem'
 import { baseRegistry } from '@mamoru/registry'
-import { COMPONENTS, RpcMetrics, type Component } from '../src/metrics.ts'
+import { componentOf, COMPONENTS, RpcMetrics, type Component } from '../src/metrics.ts'
 import { BudgetBook } from '../src/rpc-budget.ts'
 import { CLOCK_TOLERANT } from '../src/block-clock.ts'
 import { startRpcProxy } from '../src/rpc-proxy.ts'
@@ -131,6 +131,11 @@ describe('the history cap (unit)', () => {
     // Infura takes 10,000 blocks of Base a request, as drpc.org does; Monad's nodes 100, or 1,000.
     expect(isHistory(on(8453, 10_000n)) && on(8453, 10_000n) * 4n <= cap).toBe(true)
     for (const range of [100n, 1_000n]) expect(on(143, range)).toBeGreaterThan(cap)
+  })
+
+  test('the path of every purpose is read as that purpose: one that is not would never be capped', () => {
+    for (const c of COMPONENTS) expect(componentOf(`/c/${c}`)).toBe(c)
+    for (const c of Object.values(HISTORY_PURPOSES).flatMap((p) => Object.keys(p))) expect(COMPONENTS as readonly string[]).toContain(c)
   })
 
   test('the last blocks of a search have a count of their own, and every range of it counts, one of a single request too', () => {
@@ -351,6 +356,7 @@ describe('the proxy caps the principal scan\'s history on every provider with a 
       expect(historyCapped((await getLogs(proxy, 'stranded', 1_450, 1_459)).error)).toBe(true)
       expect(c.logsCalls).toEqual({ [UP]: 45 })
       expect((await getLogs(proxy, 'stranded_near', 2_000, 2_399)).result).toEqual([])
+      expect(historyCapped((await getLogs(proxy, 'stranded_near', 2_400, 2_499)).error)).toBe(true)
       expect((await getLogs(proxy, 'operator', 1_200, 1_299)).result).toEqual([])
       expect(c.logsCalls).toEqual({ [UP]: 95 })
     } finally {
