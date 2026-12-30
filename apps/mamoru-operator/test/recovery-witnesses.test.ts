@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
-import { independentOf, recoveryWitnesses, rpcOperators, WITNESS_MS, witnessClient, witnessProblem } from '../src/recovery-witnesses.ts'
+import { independentOf, recoveryWitnesses, rpcOperators, WITNESS_MS, witnessClient, witnessLine, witnessProblem } from '../src/recovery-witnesses.ts'
 
 // otto/mamoru#613 (spec 018 RC-31): which of the trusted providers may confirm that a recovery is final.
 
@@ -51,6 +51,15 @@ describe('who confirms a recovery (#613)', () => {
     } finally {
       server.stop(true)
     }
+  })
+
+  test('each start says how many independent providers each chain has, and who they are, for a deploy to look at it', () => {
+    const of = (trusted: string[]) => recoveryWitnesses({ upstream: 'https://rpc.third-node.test/synkey-e', trusted, forked: false, operators: 'third-node.test=third' }).witnesses
+    expect(witnessLine([[8453, of([ALCHEMY, QUICK, ALCHEMY_2])], [1, of([QUICK])], [143, of([])], [10, null], [31337, 'none']])).toBe('independent providers that confirm recoveries (2 needed): chain 8453: 2 (alchemy, quicknode); chain 1: 1 (quicknode); chain 143: 0; chain 10: no provider; chain 31337: its one node, a fork')
+    // The operator's own chain, and Ethereum too for the one of Base, once both are known.
+    const boot = readFileSync(new URL('../src/boot.ts', import.meta.url), 'utf8')
+    const said = boot.indexOf('console.log(`[operator] ${witnessLine([[chainId, confirm.witnesses], ...(chainId === BASE_CHAIN_ID ? [[ETHEREUM_CHAIN_ID, bridgeOut?.recoveryWitnesses ?? null]')
+    expect(said).toBeGreaterThan(boot.indexOf('bo.recoveryWitnesses = l1Confirm.witnesses'))
   })
 
   test('two are needed: the start says how many there are, and which domain has no name, within one log line and without a key', () => {

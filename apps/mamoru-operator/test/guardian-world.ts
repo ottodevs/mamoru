@@ -159,10 +159,10 @@ export function world(o: World = {}) {
 /** `team`: the one of the team it can be offered, when the operator has it. */
 export const account = { accountKey: 'k', safe: SAFE, team: TEAM_SAFE, webauthn: webAuthnSigner(live.x, live.y, baseRegistry) }
 export const code = (p: Promise<unknown>) => p.then(() => 'ok', (e: unknown) => (e instanceof BackupOwnerRefusal ? e.code : Promise.reject(e)))
-export const setUpBody = async () => {
+export const setUpBody = async (key = file) => {
   const [nonce, issuedAt] = ['n'.repeat(43), new Date(T0).toISOString()]
-  const message = backupOwnerChallenge({ account: SAFE, backup: file.address, nonce, issuedAt })
-  return { guardian: file.address, nonce, issuedAt, proof: { kind: 'recovery-file', address: file.address, message, signature: await file.signMessage({ message }) } }
+  const message = backupOwnerChallenge({ account: SAFE, backup: key.address, nonce, issuedAt })
+  return { guardian: key.address, nonce, issuedAt, proof: { kind: 'recovery-file', address: key.address, message, signature: await key.signMessage({ message }) } }
 }
 export const recoverBody = async (waitSeconds: number) => {
   const [nonce, issuedAt] = ['r'.repeat(43), new Date(T0).toISOString()]

@@ -971,7 +971,7 @@ describe('guardian gate and what it blocks after (#512)', () => {
     for (const [remaining, stays] of [['0', false], ['1', true], [undefined, true]] as const) {
       const { op, acc } = operator()
       acc.guardian = { address: fileKey.address, at: '' }
-      ;(op as unknown as { guardianRelay: () => unknown }).guardianRelay = () => ({ removalOf: () => null, submit: async () => ({ state: 'done', action: 'remove', status: { state: 'not-read' }, ...(remaining ? { remaining } : {}) }) })
+      ;(op as unknown as { guardianRelay: () => unknown }).guardianRelay = () => ({ removalOf: () => fileKey.address, submit: async () => ({ state: 'done', action: 'remove', status: { state: 'not-read' }, ...(remaining ? { remaining } : {}) }) })
       await op.submitGuardianRemove(ctx, {} as never)
       expect(!!acc.guardian).toBe(stays)
     }

@@ -601,6 +601,24 @@ describe('what the file can ask for after a first request, through the operator 
     expect([before, RECOVERY_REQUEST_REFUSALS.includes(before), w.sent.length, w.acc.guardianRecovery]).toEqual(['RECOVERY_STALE', true, 0, undefined])
   })
 
+  test('one that cannot be written down before it is sent is not sent, and nothing of it stays on the account, the list of its files included', async () => {
+    const w = world()
+    const { prepareId } = await asked(w)
+    const signature = await file.signTypedData(recoveryTypedData({ chainId: 8453, safe: ctx.address as Address, newOwners: [owner.address], nonce: 0n, module: RECOVERY_MODULE }))
+    const store = (w.op as unknown as { store: StateStore }).store
+    store.save = () => { throw new Error('ENOSPC') }
+    w.acc.filesHad = [{ address: SIGNER, chainId: 1, safe: ctx.address, gone: true }]
+    const before = structuredClone(w.acc.filesHad)
+    await expect(w.op.requestGuardianRecovery(ctx, { prepareId, signature })).rejects.toThrow('ENOSPC')
+    expect([w.sent.length, w.acc.guardianRecovery, w.acc.filesHad]).toEqual([0, undefined, before])
+    store.save = () => {}
+    delete w.acc.filesHad
+    const again = await asked(w)
+    store.save = () => { throw new Error('ENOSPC') }
+    await expect(w.op.requestGuardianRecovery(ctx, { prepareId: again.prepareId, signature })).rejects.toThrow('ENOSPC')
+    expect(w.acc).not.toHaveProperty('filesHad')
+  })
+
   test('one that was cancelled: another can start as soon as the cancel is final, the same day and with any passkey, and not before', async () => {
     const w = world({ moduleNonce: 1n })
     w.acc.guardianRecovery = { ...record }

@@ -24,6 +24,7 @@ import {
   cancelRecoveryTx,
   guardianStatusJson,
   guardianMethods,
+  inPower,
   isCancelRecoveryOnly,
   isGuardianChangeOnly,
   isRevokeGuardianOnly,
@@ -327,7 +328,7 @@ export class GuardianRelay {
   private teamOn(account: GuardianAccount, r: SafeNow, plain: readonly Address[]): Pick<Extract<GuardianStatusJson, { state: 'deployed' }>, 'team' | 'uncountedGuardians'> {
     if (!this.deps.team) return {}
     const { safes } = this.deps.team
-    const on = r.moduleEnabled ? teamOf(safes, r.guardians) : undefined
+    const on = teamOf(safes, inPower(r))
     const beside = r.guardians.every((g) => among(g, plain) && !!account.file && isAddressEqual(g, account.file)) && r.guardians.length <= 1
     const now = this.deps.team.offered(account.team)
     const offered = !!now && !on && beside && !r.requests.length && !teamPeople(now).some((o) => among(o, [account.safe, ...r.owners]))
@@ -345,11 +346,11 @@ export class GuardianRelay {
    * What this Safe holds, read now, for the account's list (RC-10). `file`: the account's recovery file. `team`: the Safe of the team its
    * home has or can be offered; without one, the one that is here.
    */
-  async safeNow(safe: Address, at: { role: SafeRole; known: boolean; file: Address | null; team: Address | null; /** Whether this Safe has had the file (RC-14). */ had?: (file: Address) => boolean }, seen?: GuardianRead): Promise<AccountSafeJson> {
+  async safeNow(safe: Address, at: { role: SafeRole; known: boolean; file: Address | null; team: Address | null; /** Whether this Safe, at that nonce, has had the file (RC-14). */ had?: (file: Address, nonce: bigint) => boolean }, seen?: GuardianRead): Promise<AccountSafeJson> {
     const [read, passkeys] = await Promise.all([seen ?? this.read(safe), this.factoryReady().catch(() => null)])
     if (read.kind === 'safe') await this.teamAsOfNow(read.guardians)
     const team = at.team ?? (read.kind === 'safe' ? (teamOf(this.deps.team?.safes, read.guardians)?.address ?? null) : null)
-    const fileLeft = !!at.file && read.kind === 'safe' && !among(at.file, read.guardians) && !!at.had?.(at.file)
+    const fileLeft = !!at.file && read.kind === 'safe' && !among(at.file, inPower(read)) && !!at.had?.(at.file, read.nonce)
     return accountSafe({ chainId: this.deps.chainId as SafeChainId, safe, role: at.role, known: at.known, read, waitSeconds: await this.waitOf(read), names: { file: at.file, team }, passkeys, fileLeft, registry: this.deps.registry })
   }
 
@@ -480,6 +481,12 @@ export class GuardianRelay {
   askedFor(accountKey: string, prepareId: unknown): GuardianAsked | null {
     const p = typeof prepareId === 'string' ? this.prepared.get(prepareId) : undefined
     return p && p.accountKey === accountKey && p.action === 'setup' ? (p.asked ?? null) : null
+  }
+
+  /** The nonce of the Safe that a held approval spends: the Safe runs it at no other. */
+  spends(accountKey: string, prepareId: unknown): bigint | undefined {
+    const p = typeof prepareId === 'string' ? this.prepared.get(prepareId) : undefined
+    return p?.accountKey === accountKey ? p.tx.nonce : undefined
   }
 
   /** The guardian that a held removal takes off, or null for one that is not known. */

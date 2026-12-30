@@ -252,10 +252,11 @@ export type AccountState = {
   /**
    * otto/mamoru#613 (spec 018 RC-14): the recovery files that each Safe of the account has had. Only added to. One that is here and is not
    * on that Safe now has left it: it may have signed a recovery that anybody who has it can send once the file is a guardian again, so it
-   * is never set up again. `found`: nobody had shown Mamoru whose it was when it was taken off. `gone`: it was not there when that Safe
-   * was last read, for what is shown while it cannot be read; what may be set up never depends on it.
+   * is never set up again. `found`: nobody had shown Mamoru whose it was when it was taken off. `gone`: it was not there, or its module was
+   * off, when that Safe was last read, for what is shown while it cannot be read; what may be set up never depends on it. `sent`: nobody has
+   * seen it there, and its set-up was sent with this nonce of the Safe: it was there once the Safe is past it, and never before.
    */
-  filesHad?: { address: string; chainId: number; safe: string; found?: true; gone?: true }[]
+  filesHad?: { address: string; chainId: number; safe: string; found?: true; gone?: true; sent?: string }[]
   /** otto/mamoru#613: by network, the block of the last change of guardians that this operator sent there and saw run: an earlier block shows what was before. */
   guardiansChangedAt?: Record<string, number>
   /** otto/mamoru#613: the changes of guardians that the relayer paid for on Ethereum on one day (UTC). */

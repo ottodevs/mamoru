@@ -154,9 +154,12 @@ export class Relayer {
      * first nonce that is missing.
      */
     only?: { nonce: number; beside: readonly Hex[]; lost?: true },
+    /** otto/mamoru#613: asked when its turn came, once whatever was sent before it ended. When it throws, nothing is signed or sent. */
+    turn?: () => Promise<void>,
   ): Promise<{ hash: Hex; receipt: TransactionReceipt }> {
     if (this.refusal !== null) return Promise.reject(new ReasonError('CHAIN_UNSUPPORTED', this.refusal))
     return this.lock.run(async () => {
+      await turn?.()
       const wallet = createWalletClient({ account: this.account, chain: this.chain, transport: http(this.rpcUrl, { timeout: 60_000 }) })
       // Base rejects a tx over 2^24 gas (EIP-7825): the 30% margin must not push a fitting estimate over the cap.
       // otto/mamoru#61: on a gas-limit chain the margin is 10% and the cap is that chain's (relayerGasProfile).

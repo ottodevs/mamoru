@@ -58,6 +58,15 @@ export function witnessProblem(w: RecoveryWitnesses, unnamed: readonly string[] 
   return `recoveries cannot finish: ${have.length} of ${WITNESSES_NEEDED} independent providers${have.length ? ` (${have.join(', ')})` : ''}, see MAMORU_RPC_TRUSTED${unnamed.length ? `; not named in MAMORU_RPC_OPERATORS: ${unnamed.join(', ')}` : ''}`
 }
 
+/** Said at each start, for whoever deploys it: how many independent providers each chain has, and who they are. */
+export const witnessLine = (chains: readonly (readonly [chainId: number, w: RecoveryWitnesses | null])[]): string =>
+  `independent providers that confirm recoveries (${WITNESSES_NEEDED} needed): ${chains
+    .map(([chainId, w]) => {
+      const who = Array.isArray(w) ? [...new Set((w as Exclude<RecoveryWitnesses, 'none'>).map((x) => x.operator))] : []
+      return `chain ${chainId}: ${w === null ? 'no provider' : w === 'none' ? 'its one node, a fork' : `${who.length}${who.length ? ` (${who.join(', ')})` : ''}`}`
+    })
+    .join('; ')}`
+
 /** What one of them answered, or why it did not. `early`: it says that it cannot say so yet. */
 export type Said<T> = { operator: string; answer: T | null; why: string; early?: boolean }
 
@@ -124,9 +133,9 @@ export async function guardiansNow(net: { client: PublicClient; witnesses: Recov
 /** How old the last block of a provider may be to say what is there now: five of Ethereum's. */
 export const GUARDIANS_NOW_MAX_AGE_S = 60
 
-/** What two of them have to say the same of. */
+/** What two of them have to say the same of: the nonce says whether a set-up that was sent has run, and the modules that are on whether any of the guardians has power. */
 const guardiansWord = (r: Exclude<GuardianRead, { kind: 'unread' }>): string =>
-  r.kind === 'none' ? 'no Safe' : [`${r.guardianThreshold} of ${r.guardians.toSorted().join('+') || 'none'}`, `on: ${r.recoveryModulesOn.toSorted().join('+') || 'none'}`, ...r.requests.map((q) => `waits: ${q.module} until ${q.executeAfter}`)].join(', ')
+  r.kind === 'none' ? 'no Safe' : [`nonce ${r.nonce}`, `${r.guardianThreshold} of ${r.guardians.toSorted().join('+') || 'none'}`, `on: ${r.recoveryModulesOn.toSorted().join('+') || 'none'}`, ...r.requests.map((q) => `waits: ${q.module} until ${q.executeAfter}`)].join(', ')
 
 /**
  * What the operator starts with. `upstream` is the provider's own URL, never the proxy's. MAMORU_RECOVERY_WITNESSES=none is for a fork alone (a loopback upstream): anywhere else, and with
