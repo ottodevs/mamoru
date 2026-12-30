@@ -409,7 +409,8 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
 
   /**
    * A 200 prepare passes only when it is exactly what was asked for. What a setup rests on (which module is on, who is on each,
-   * whether a recovery waits) is read here by two providers: the operator that says so is the one being checked.
+   * whether a recovery waits) is read here by two providers: the operator that says so is the one being checked. A Safe that has something
+   * to sign is there: providers that find none are behind, and that is "not read", as everywhere below.
    */
   const checked = async (c: Context<AppEnv>, row: AccountRow, action: 'setup' | 'cancel' | 'remove', guardian: Address | null, p: PreparedAs, seen: SeenOnAccount = {}, beside: readonly Address[] = []) => {
     const { r } = p
@@ -424,8 +425,8 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     let known = seen
     if (action === 'setup') {
       const read = await readGuardiansTwice(c.var.chainFetch, ownerRpcUrls(c.env, row.chain_id), row.chain_id, row.address)
-      if (read.kind === 'unread') return apiError(c, 503, 'Mamoru could not read your account just now. Nothing was prepared. Try again in a minute.', 'CHAIN_UNREADABLE')
-      known = { holds: read.kind === 'safe' ? read.modules : [] }
+      if (read.kind !== 'safe') return apiError(c, 503, 'Mamoru could not read your account just now. Nothing was prepared. Try again in a minute.', 'CHAIN_UNREADABLE')
+      known = { holds: read.modules }
     }
     const why = preparedGuardianMismatch(row, action, guardian, parsed, known, beside)
     if (why) {
@@ -452,10 +453,11 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
       const safe = named ?? ((at.chainId === ETHEREUM ? row.address : (await designCRow(c.env.DB, row))?.address) as Address | undefined)
       if (!safe || (at.chainId === ETHEREUM && !isAddressEqual(safe, row.address))) return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
       const [home, read] = await Promise.all([readGuardiansTwice(c.var.chainFetch, ownerRpcUrls(c.env, BASE), BASE, row.address), readWaysInTwice(c.var.chainFetch, ownerRpcUrls(c.env, at.chainId), at.chainId, safe)])
-      const counted = home.kind === 'unread' || read.kind !== 'safe' ? null : await approvingThere(c.env.DB, row, read)
-      if (read.kind !== 'safe' || !counted) return unread()
+      if (home.kind !== 'safe' || read.kind !== 'safe') return unread()
+      const counted = await approvingThere(c.env.DB, row, read)
+      if (!counted) return unread()
       const teams = teamSafes(c.env)
-      const said = statusThere({ safe, chainId: at.chainId, read, onHome: home.kind === 'safe' ? home.guardians : [], teams: teams === 'unread' ? null : teams, going: guardian })
+      const said = statusThere({ safe, chainId: at.chainId, read, onHome: home.guardians, teams: teams === 'unread' ? null : teams, going: guardian })
       status = await statusForRules(c.env, row, { status: 200, type: 'application/json', text: JSON.stringify(said) }, counted)
     }
     if (!status || status.state !== 'deployed') return unread()
@@ -498,15 +500,15 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     if (rule && !isAddressEqual(rule.safe, there)) return refuse('another Safe than the one that was named')
     const read = async (chain: ChainThere | typeof BASE, address: Address) => readGuardiansTwice(c.var.chainFetch, ownerRpcUrls(c.env, chain), chain, address)
     const [home, held] = await Promise.all([action === 'setup' ? read(BASE, row.address) : null, read(chainId, there)])
-    if (home?.kind === 'unread' || held.kind === 'unread') return apiError(c, 503, 'Mamoru could not read your account just now. Nothing was prepared. Try again in a minute.', 'CHAIN_UNREADABLE')
-    const about = { safe: there, chainId, body: parsed, there: held.kind === 'safe' ? held.modules : [] }
+    if ((home && home.kind !== 'safe') || held.kind !== 'safe') return apiError(c, 503, 'Mamoru could not read your account just now. Nothing was prepared. Try again in a minute.', 'CHAIN_UNREADABLE')
+    const about = { safe: there, chainId, body: parsed, there: held.modules }
     if (guardian) {
       const why = mismatchThere({ ...about, action: 'remove', guardian })
       return why ? refuse(why) : pass(await answerWithCredentials(c, p.a, p.by, p.r))
     }
     const teams = teamSafes(c.env)
-    const take = home?.kind === 'safe' ? guardiansToTake(home.modules, (await teamOffered(c.env.DB, teams, row))?.address ?? null, teams === 'unread' ? null : teams) : 'no home'
-    const why = typeof take === 'string' ? take : mismatchThere({ ...about, action: 'setup', take, onHome: home?.kind === 'safe' ? home.guardians : [] })
+    const take = home ? guardiansToTake(home.modules, (await teamOffered(c.env.DB, teams, row))?.address ?? null, teams === 'unread' ? null : teams) : 'no home'
+    const why = typeof take === 'string' ? take : mismatchThere({ ...about, action: 'setup', take, onHome: home?.guardians ?? [] })
     return why ? refuse(why) : pass(await answerWithCredentials(c, p.a, p.by, p.r))
   }
 
@@ -643,8 +645,9 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
   /**
    * otto/mamoru#613 (spec 018 RC-14): an account created with its recovery file has one while its home holds it, as two providers say; once
    * it was taken off, another one can be set up. The refusal, or null for none. Nothing is read for an account created with none, nor
-   * where no file is offered. The file is there from the first block of that Safe, so any read of the Safe without it is of after it
-   * was taken off: no block has to be asked for. Not known is no refusal for good: later.
+   * where no file is offered. That Safe was made with the file, so any read of the Safe without it is of after it was taken off, and
+   * no block has to be asked for: an old one can only show the file and refuse. That rests on one thing, that the Safe was made with that
+   * file, as `guardianFollow` does. One that is not made yet will have it. Not known is no refusal for good: later.
    */
   const holdsCreationFile = async (c: Context<AppEnv>, row: AccountRow): Promise<Response | null> => {
     const { guardian } = row
@@ -781,8 +784,8 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     }
     // Only for something to sign: the panel asks this while nothing is left to do there too.
     const home = (parsed as { tx?: unknown } | null)?.tx === undefined ? null : await readGuardiansTwice(c.var.chainFetch, ownerRpcUrls(c.env, BASE), BASE, row.address)
-    if (home?.kind === 'unread') return apiError(c, 503, 'Mamoru could not read your account just now. Nothing was prepared. Try again in a minute.', 'CHAIN_UNREADABLE')
-    const why = preparedRemoteGuardianMismatch(row, parsed, home && (home.kind === 'safe' ? home.guardians : []), remoteRegistry, owners)
+    if (home && home.kind !== 'safe') return apiError(c, 503, 'Mamoru could not read your account just now. Nothing was prepared. Try again in a minute.', 'CHAIN_UNREADABLE')
+    const why = preparedRemoteGuardianMismatch(row, parsed, home && home.guardians, remoteRegistry, owners)
     if (why) {
       console.error(`guardian remote prepare refused for ${row.account_key}: ${why}`)
       return apiError(c, 502, 'Mamoru could not confirm what you are about to approve. Nothing was signed.', 'BUILD_MISMATCH')
