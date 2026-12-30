@@ -1,8 +1,11 @@
+import { writeFile } from 'node:fs/promises'
 import { chromium, expect, test, type Browser, type BrowserContext, type Locator, type Page } from '@playwright/test'
 
 // otto/mamoru#656: the ink of the Security panel looks and moves the same whatever the browser draws it with. Each way of drawing
 // it is forced in turn and its picture compared with the engine's, at the same moments of the same motion: at rest, thinned, with
-// the charge in it, in the dusk, under the seal and with the mark printed. A bar of flat blocks fails every one of them.
+// the charge in it, in the dusk, under the seal and with the mark printed. Four flat blocks in its place fail every one of them: the
+// first test of each size checks that too.
+// The pictures stay in Playwright's output folder, by name.
 // Runs by hand against the fixture dev server, like responsive.pw.ts (CI runs no browser). With a graphics card, faster:
 // INK_GL_ARGS='--use-angle=gl-egl --ignore-gpu-blocklist'.
 test.skip(process.env.MAMORU_FIXTURE_SERVER !== '1', 'needs the fixture dev server (see responsive.pw.ts)')
@@ -122,36 +125,76 @@ async function run(page: Page, ms: number): Promise<void> {
     })
   }
 }
-const shot = async (page: Page): Promise<string> => {
+type Box = readonly [x: number, y: number, w: number, h: number]
+/** The head as it is on the screen, and where in it the stroke and the seal are. */
+type Shot = { png: string; wide: number; parts: Box[] }
+async function shot(page: Page): Promise<Shot> {
   const b = (await head(page).boundingBox())!
-  return (await page.screenshot({ clip: { ...b, y: Math.max(0, b.y), height: 360 } })).toString('base64')
+  const clip = { ...b, y: Math.max(0, b.y), height: 360 }
+  const parts = await page.evaluate(
+    ([x, y]) => ['.ink-bar', '.ink-seal'].map((q) => document.querySelector(q)!.getBoundingClientRect()).map((r) => [r.x - x!, r.y - y!, r.width, r.height] as const),
+    [clip.x, clip.y],
+  )
+  return { png: (await page.screenshot({ clip })).toString('base64'), wide: clip.width, parts }
 }
-/** How far two pictures are, 0 to 255: on average, and where they differ most, in squares of 12 px. */
-async function apart(page: Page, a: string, b: string): Promise<{ mean: number; most: number }> {
+/** The same moment as it was before otto/mamoru#656 for whoever had no engine: a flat block a step, and nothing else. */
+async function blocks(page: Page): Promise<Shot> {
+  const style = await page.addStyleTag({
+    content: '.ink-canvas,.ink-light{visibility:hidden!important}.ink-bar{background:repeating-linear-gradient(90deg,#1c1d1b 0 calc(25% - 8px),#0000 calc(25% - 8px) 25%) center/100% 44px no-repeat!important}',
+  })
+  const s = await shot(page)
+  await style.evaluate((e: HTMLElement) => e.remove())
+  return s
+}
+/**
+ * How far two pictures are, 0 to 255: on average and where they differ most, in squares of 12 px, and in how light they are as a
+ * whole. With `smoke` the squares are those of the stroke and the seal: smoke is a fluid, as much of it and never in the same place.
+ */
+type Apart = { mean: number; most: number; tone: number }
+async function apart(page: Page, a: Shot, b: Shot, smoke = false): Promise<Apart> {
   return page.evaluate(
-    async ([a, b]) => {
+    async ({ pngs, parts, wide }) => {
       const cells = async (s: string) => {
         const image = await createImageBitmap(await (await fetch(`data:image/png;base64,${s}`)).blob())
-        const c = new OffscreenCanvas(Math.round(image.width / 12), Math.round(image.height / 12))
+        const side = (12 * image.width) / wide
+        const c = new OffscreenCanvas(Math.round(image.width / side), Math.round(image.height / side))
         const x = c.getContext('2d')!
         x.imageSmoothingQuality = 'high'
         x.drawImage(image, 0, 0, c.width, c.height)
-        return x.getImageData(0, 0, c.width, c.height).data
+        return x.getImageData(0, 0, c.width, c.height)
       }
-      const [p, q] = [await cells(a!), await cells(b!)]
-      const d = Array.from({ length: p.length / 4 }, (_, i) => (Math.abs(p[i * 4]! - q[i * 4]!) + Math.abs(p[i * 4 + 1]! - q[i * 4 + 1]!) + Math.abs(p[i * 4 + 2]! - q[i * 4 + 2]!)) / 3)
-      return { mean: d.reduce((x, y) => x + y, 0) / d.length, most: Math.max(...d) }
+      const [p, q] = [await cells(pngs[0]!), await cells(pngs[1]!)]
+      const light = (m: ImageData) => m.data.reduce((n, v, i) => (i % 4 < 3 ? n + v : n), 0) / (m.data.length * 0.75)
+      const within = (i: number) => {
+        const [x, y] = [((i % p.width) + 0.5) * 12, (((i / p.width) | 0) + 0.5) * 12]
+        return !parts || parts.some(([l, t, w, h]) => x > l && x < l + w && y > t && y < t + h)
+      }
+      const d = Array.from({ length: p.data.length / 4 }, (_, i) => [0, 1, 2].reduce((n, k) => n + Math.abs(p.data[i * 4 + k]! - q.data[i * 4 + k]!) / 3, 0)).filter((_, i) => within(i))
+      return { mean: d.reduce((x, y) => x + y, 0) / d.length, most: Math.max(...d), tone: Math.abs(light(p) - light(q)) }
     },
-    [a, b],
+    { pngs: [a.png, b.png], parts: smoke ? a.parts : null, wide: a.wide },
   )
 }
 
-/** The moments compared, and how far a picture may be there. Smoke is a fluid: the same kind of smoke, never the same smoke. */
-const MOMENTS = { rest: [1, 14], thinned: [1, 14], charge: [3, 60], dusk: [6, 90], seal: [5, 80], printed: [1.5, 20] } as const
+/** The moments compared, how far a picture may be there (`Apart`, in its order), and whether there is smoke.
+ * Measured on a loaded machine: without WebGL 0.3, 2 and 0.3 with no smoke and 3.5, 48 and 8 with it; flat blocks 13 to 75, 188 to 208 and 4 to 31. */
+const MOMENTS = {
+  rest: { max: [1, 14, 1], smoke: false },
+  thinned: { max: [1, 14, 1], smoke: false },
+  charge: { max: [8, 90, 12], smoke: true },
+  dusk: { max: [8, 90, 12], smoke: true },
+  seal: { max: [8, 90, 14], smoke: true },
+  printed: { max: [1.5, 20, 1], smoke: false },
+} as const
 type Moment = keyof typeof MOMENTS
-async function moments(name: string, size: Size, baseURL: string): Promise<Record<Moment, string>> {
+const over = (k: Moment, d: Apart) => (['mean', 'most', 'tone'] as const).filter((n, i) => d[n] >= MOMENTS[k].max[i]!).map((n) => `${n} ${d[n].toFixed(2)}`)
+async function moments(name: string, size: Size, baseURL: string, flat?: Partial<Record<Moment, Shot>>): Promise<Record<Moment, Shot>> {
   const way = WAYS[name]!
-  const out = {} as Record<Moment, string>
+  const out = {} as Record<Moment, Shot>
+  const take = async (k: Moment, page: Page) => {
+    out[k] = await shot(page)
+    if (flat) flat[k] = await blocks(page)
+  }
   const one = async (query: string, play: (page: Page) => Promise<void>) => {
     const { page, context } = await start(way, size, baseURL)
     const wrong: string[] = []
@@ -164,45 +207,56 @@ async function moments(name: string, size: Size, baseURL: string): Promise<Recor
   }
   await one('security=waiting', async (page) => {
     await run(page, 400)
-    out.thinned = await shot(page)
+    await take('thinned', page)
   })
   await one('security=l1&offer', async (page) => {
     await run(page, 3000)
-    out.rest = await shot(page)
+    await take('rest', page)
     await press(page.getByTestId('ink-step-passkey-backup').getByRole('button'))
     await run(page, 400)
     await press(page.locator('.ink-tick'))
     await run(page, 760)
-    out.charge = await shot(page)
+    await take('charge', page)
   })
   await one('security=l2&offer', async (page) => {
     await run(page, 2400)
     await press(page.locator('.ink-tick'))
     await run(page, 1720)
-    out.dusk = await shot(page)
+    await take('dusk', page)
     await run(page, 1560)
-    out.seal = await shot(page)
+    await take('seal', page)
     await run(page, 2400)
-    out.printed = await shot(page)
+    await take('printed', page)
   })
   return out
 }
 
+const keep = (k: Moment, what: string, s: Shot) => writeFile(test.info().outputPath(`${k}, ${what}.png`), s.png, 'base64')
+
 for (const size of ['desktop', 'phone'] as const) {
-  let engine: Record<Moment, string>
-  test(`the engine draws, to compare with (${size})`, async ({ baseURL }) => {
-    engine = await moments('engine', size, baseURL!)
+  let engine: Record<Moment, Shot>
+  test(`the engine draws, and flat blocks are not taken for it (${size})`, async ({ baseURL }) => {
+    const flat = {} as Record<Moment, Shot>
+    engine = await moments('engine', size, baseURL!, flat)
+    const page = await without.newPage()
+    for (const k of Object.keys(MOMENTS) as Moment[]) {
+      const wrong = over(k, await apart(page, engine[k], flat[k], MOMENTS[k].smoke))
+      if (process.env.INK_REPORT) console.log(size, 'flat blocks', k, ...wrong)
+      await keep(k, 'flat blocks', flat[k])
+      expect.soft(wrong, k).not.toEqual([])
+    }
+    await page.close()
   })
   for (const name of Object.keys(WAYS).slice(1))
     test(`${name}: the same picture as the engine (${size})`, async ({ baseURL }) => {
       const got = await moments(name, size, baseURL!)
       const page = await without.newPage()
-      for (const [k, [mean, most]] of Object.entries(MOMENTS) as [Moment, readonly [number, number]][]) {
-        const d = await apart(page, engine[k], got[k])
-        if (process.env.INK_REPORT) console.log(size, name, k, d.mean.toFixed(2), d.most.toFixed(0))
-        for (const [what, s] of [['engine', engine[k]], [name, got[k]]] as const) await test.info().attach(`${k}: ${what}`, { body: Buffer.from(s, 'base64'), contentType: 'image/png' })
-        expect.soft(d.mean, `${k}, on average`).toBeLessThan(mean)
-        expect.soft(d.most, `${k}, where they differ most`).toBeLessThan(most)
+      for (const k of Object.keys(MOMENTS) as Moment[]) {
+        const d = await apart(page, engine[k], got[k], MOMENTS[k].smoke)
+        if (process.env.INK_REPORT) console.log(size, name, k, d.mean.toFixed(2), d.most.toFixed(0), d.tone.toFixed(2))
+        await keep(k, 'engine', engine[k])
+        await keep(k, name, got[k])
+        expect.soft(over(k, d), k).toEqual([])
       }
       await page.close()
     })
@@ -216,9 +270,7 @@ for (const size of ['desktop', 'phone'] as const) {
     await expect(head(page)).toHaveAttribute('data-ink-why', 'lost')
     await expect(page.locator('.ink-canvas')).toHaveCount(2)
     await run(page, 2800)
-    const d = await apart(page, engine.rest, await shot(page))
-    expect(d.mean).toBeLessThan(MOMENTS.rest[0])
-    expect(d.most).toBeLessThan(MOMENTS.rest[1])
+    expect(over('rest', await apart(page, engine.rest, await shot(page)))).toEqual([])
     await context.close()
   })
 
@@ -228,9 +280,9 @@ for (const size of ['desktop', 'phone'] as const) {
       await open(page, 'security=l1&offer', WAYS[name]!.ink)
       await run(page, 80)
       const first = await shot(page)
-      expect((await apart(page, engine.rest, first)).most, name).toBeLessThan(MOMENTS.rest[1])
+      expect(over('rest', await apart(page, engine.rest, first)), name).toEqual([])
       await run(page, 1000)
-      expect(await apart(page, first, await shot(page)), name).toEqual({ mean: 0, most: 0 })
+      expect(await apart(page, first, await shot(page)), name).toEqual({ mean: 0, most: 0, tone: 0 })
       await context.close()
     }
   })

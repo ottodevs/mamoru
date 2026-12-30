@@ -118,7 +118,10 @@ export class PlainInk {
   private level = 0
   /** Pixels worked out in one go, by what they last here. */
   private piece = 1024
-  private took = 0
+  /** What a frame takes, a running average. It starts from what is well in time, so that one slow frame alone changes nothing. */
+  private took = SLOW / 2
+  /** This frame made its grids or its pixel lists anew: it takes longer once, and says nothing of the next. */
+  private built = false
   private lit = false
   private dots: { ink: Plate; dim: Plate; bright: Plate } | null = null
   private seals: { fine: Plate; soft: Plate } | null = null
@@ -156,6 +159,7 @@ export class PlainInk {
     if (!w || !h) return
     if (this.base.width !== w || this.base.height !== h) for (const c of [this.base, this.light]) [c.width, c.height] = [w, h]
     const smoky = isSmoky(s)
+    this.built = false
     const f = yield* this.grids(s, LEVELS[this.level]![1])
     if (smoky) yield* this.smoke(s, f, dt)
     const sheet = yield* this.sheet(s, last ? 1 : LEVELS[this.level]![0])
@@ -163,13 +167,13 @@ export class PlainInk {
     const seal = sealed(s) ? yield* this.seal(s, sheet.end) : null
     yield
     this.compose(s, sheet, smoky, lit, sparks, seal)
-    const took = performance.now() - t0
-    this.took = this.took ? this.took * 0.75 + took * 0.25 : took
-    if (!last && this.took > SLOW && this.level < LEVELS.length - 1) {
+    if (last) this.took = SLOW / 2
+    if (last || this.built) return
+    this.took = this.took * 0.75 + (performance.now() - t0) * 0.25
+    if (this.took > SLOW && this.level < LEVELS.length - 1) {
       this.level++
-      this.took = 0
+      this.took = SLOW / 2
     }
-    if (last) this.took = 0
   }
 
   /** One piece: the next ones are longer or shorter, by how this one went. */
@@ -197,6 +201,7 @@ export class PlainInk {
     const key = [s.W, s.H].join()
     const had = this.fluid?.key === key ? this.fluid : null
     if (had?.wider === wider) return had
+    this.built = true
     let end = START
     const make = (w: number, h: number): Field => {
       // Four pixels at a time: a whole number of fours, and a cell more on every side that repeats the edge.
@@ -323,6 +328,7 @@ export class PlainInk {
     const key = [s.R * scale, s.W, s.H, s.T, s.B, s.N].join()
     const had = [this.whole, this.moving].find((x) => x?.key === key)
     if (had) return had
+    this.built = true
     // The whole one first in memory: a moving one of another scale is written after it.
     if (scale < 1 && !this.whole) yield* this.sheet(s, 1)
     const made = yield* this.bake(s, key, s.R * scale, scale < 1 ? this.whole!.end : this.fluid!.end)
