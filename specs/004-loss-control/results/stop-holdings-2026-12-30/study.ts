@@ -1,10 +1,11 @@
 // otto/mamoru#649 (spec 023 SP-06): the runs of ../stop-2026-12-29 again, with the stop read by the operator's own book, which works out
 // from the account's holdings what moved. The published rule was told. Results: ../stop-holdings-2026-12-30.md.
 //
-//   bun specs/004-loss-control/results/stop-holdings-2026-12-30/study.ts --out <file.json> [--jobs 4] [--only <variant,...>]
+//   bun specs/004-loss-control/results/stop-holdings-2026-12-30/study.ts --out <file.json> [--jobs 4] [--only <variant,...>] [--cells '<id|id>']
 //   bun specs/004-loss-control/results/stop-holdings-2026-12-30/study.ts --tables <file.json>
-//   bun specs/004-loss-control/results/stop-holdings-2026-12-30/study.ts --starts <file.json> --cells <id,...> [--moved 12]
+//   bun specs/004-loss-control/results/stop-holdings-2026-12-30/study.ts --starts <file.json> --cells '<id|id>' [--moved 12]
 //     Both rules from starts a sample apart: how much of a difference between two runs is only where they start.
+//   bun specs/004-loss-control/results/stop-holdings-2026-12-30/study.ts --pairs <file.json>
 import { readFileSync, writeFileSync } from 'node:fs'
 import { operatorStop, type LabStop } from '../../../../apps/mamoru-operator/test/lab-stop.ts'
 import { decodeDataset, type DatasetJson } from '../../../../packages/backtest/src/dataset.ts'
@@ -15,18 +16,42 @@ const arg = (name: string) => { const i = process.argv.indexOf(`--${name}`); ret
 const only = (arg('only') ?? 'hand,ema,decay-90').split(',')
 type Row = Published & { seen: LabStop; feesPct: number }
 
+const pairs = arg('pairs')
+if (pairs !== undefined) {
+  const rows = JSON.parse(readFileSync(pairs, 'utf8')) as (Row & { start: number; told: boolean })[]
+  console.log('| Window | Way back | Money | Told, points | Holdings, points | Difference: mean (each start) | Starts lower, higher |')
+  for (const k of new Set(rows.filter((r) => r.variant !== 'none').map((r) => `${r.cell}|${r.variant}|${r.flows}`))) {
+    const of = (told: boolean) => rows.filter((r) => r.told === told && `${r.cell}|${r.variant}|${r.flows}` === k).sort((a, b) => a.start - b.start).map((r) => r.returnPct)
+    const [told, held] = [of(true), of(false)]
+    const d = held.map((x, i) => x - told[i]!)
+    const [cell, variant, flows] = k.split('|')
+    console.log(`| ${cell} | ${variant} | ${flows === 'true' ? 'in and out' : 'none'} | ${Math.min(...told).toFixed(2)} to ${Math.max(...told).toFixed(2)} | ${Math.min(...held).toFixed(2)} to ${Math.max(...held).toFixed(2)} | ${(d.reduce((n, x) => n + x, 0) / d.length).toFixed(3)} (${d.map((x) => x.toFixed(2)).join(', ')}) | ${d.filter((x) => x < -0.0005).length}, ${d.filter((x) => x > 0.0005).length} |`)
+  }
+  // What the stop saves and what this reading costs, side by side: means of the starts, in points and in USDC for each 1,000.
+  const mean = (cell: string, variant: string, flows: boolean, told: boolean) => { const x = rows.filter((r) => r.cell === cell && r.variant === variant && r.flows === flows && r.told === told); return x.reduce((n, r) => n + r.returnPct, 0) / x.length }
+  const both = (x: number) => `${x.toFixed(2)} (${(10 * x).toFixed(1)})`
+  console.log('\n| Window | Way back | Money | Without the stop | Told | Holdings | The stop saves | This reading costs |')
+  for (const k of new Set(rows.filter((r) => r.variant !== 'none' && rows.some((x) => x.variant === 'none' && x.cell === r.cell)).map((r) => `${r.cell}|${r.variant}|${r.flows}`))) {
+    const [cell, variant, f] = k.split('|') as [string, string, string]
+    const [none, told, held] = [mean(cell, 'none', f === 'true', true), mean(cell, variant, f === 'true', true), mean(cell, variant, f === 'true', false)]
+    console.log(`| ${cell} | ${variant} | ${f === 'true' ? 'in and out' : 'none'} | ${[none, told, held, held - none, held - told].map(both).join(' | ')} |`)
+  }
+  process.exit(0)
+}
 const tables = arg('tables')
 if (tables !== undefined) {
   const told = new Map(['runs-85x2.json', 'runs-forced.json'].flatMap((f) => (JSON.parse(readFileSync(`${import.meta.dir}/../stop-2026-12-29/${f}`, 'utf8')) as Published[]).filter((r) => r.mode === 'vault').map((r) => [`${r.cell}|${r.variant}|${r.flows}`, r] as const)))
   const rows = (JSON.parse(readFileSync(tables, 'utf8')) as Row[]).map((r) => ({ ...r, told: told.get(`${r.cell}|${r.variant}|${r.flows}`)! }))
   const out = (...xs: (string | number)[]) => console.log(`| ${xs.map((x) => (typeof x === 'number' ? x.toFixed(2) : x)).join(' | ')} |`)
   const range = (xs: number[]) => `${Math.min(...xs).toFixed(3)} to ${Math.max(...xs).toFixed(3)}`
+  const mean = (xs: number[]) => xs.reduce((n, x) => n + x, 0) / xs.length
+  const signed = (xs: number[]) => `${mean(xs).toFixed(3)} (${range(xs)})`
   type R = (typeof rows)[number]
   const by = { ret: (r: R) => r.returnPct - r.told.returnPct, fall: (r: R) => r.maxDrawdownPct - r.told.maxDrawdownPct }
-  out('Runs', 'Number', 'The same end to the cent', 'Return, points', 'Deepest fall, points', 'The same lowest share', 'Out as cost, bps of the account', 'Largest gain of a read, % of the slack')
+  out('Runs', 'Number', 'The same end to the cent', 'Return, points: mean and range', 'Deepest fall, points', 'The same lowest share', 'Out as cost, bps of the account', 'Largest gain of a read, % of the slack')
   for (const [name, is] of [['recorded', (r: R) => r.split !== 'forced'], ['made', (r: R) => r.split === 'forced']] as const) for (const v of only) {
     const x = rows.filter((r) => is(r) && r.variant === v)
-    if (x.length) out(`${name}, ${v}`, String(x.length), String(x.filter((r) => Math.abs(r.endUsdc - r.told.endUsdc) < 0.01).length), range(x.map(by.ret)), range(x.map(by.fall)), String(x.filter((r) => r.stop!.minSharePct === r.told.stop!.minSharePct).length), range(x.map((r) => r.seen.out)), range(x.map((r) => 100 * r.seen.ofSlack)))
+    if (x.length) out(`${name}, ${v}`, String(x.length), String(x.filter((r) => Math.abs(r.endUsdc - r.told.endUsdc) < 0.01).length), signed(x.map(by.ret)), signed(x.map(by.fall)), String(x.filter((r) => r.stop!.minSharePct === r.told.stop!.minSharePct).length), range(x.map((r) => r.seen.out)), range(x.map((r) => 100 * r.seen.ofSlack)))
   }
   console.log(`\n${rows.length} runs, ${rows.reduce((s, r) => s + r.stop!.reads, 0)} reads, ${rows.reduce((s, r) => s + r.stop!.unread, 0)} not read, ${rows.reduce((s, r) => s + r.seen.over, 0)} with money that nobody moved.`)
   for (const [name, f] of Object.entries(by)) {
@@ -55,7 +80,7 @@ if (cell !== undefined) {
   process.exit(0)
 }
 const starts = arg('starts')
-const ids = arg('cells')?.split(',')
+const ids = arg('cells')?.split('|')
 type Job = { name: string; args: string[] }
 const jobs: Job[] = CELLS.flatMap((c, i) => {
   if (ids && !ids.includes(c.id)) return []

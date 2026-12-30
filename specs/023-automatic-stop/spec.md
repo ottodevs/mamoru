@@ -233,8 +233,32 @@ The rule is worth it in falls deeper than those (three quarters in 20 days: -12.
     by more than 15 % of the account with a floor of 85 %. In an account of 940 under a high
     of 1,000: 30 USDC in ten steps, 27 lower; 400 in a hundred, 76. At its high there is no such gap: the high goes up with it.
 - **What the account's own swaps cost is not in the fall the stop sees**, by the rule above, and the distance between the spot price a
-  sale got and the TWAP is in that cost: up to 0.25 % of the account in a window of the Lab. The published runs
-  count it as a loss.
+  sale got and the TWAP is in that cost: up to 0.42 % of the account in a Lab window of 313 days. The high comes down by it, and the
+  floor by 85 % of it, so the share can go down a step later. The published runs count it as a loss.
+- **In a slow fall that costs money: 0.2 to 0.4 points of return.** Three windows were run again from eight starts an hour apart. In
+  this one it costs at most of them: 1 December 2025 to 7 February 2026, 85 % x2, no money in or out, the mean of the eight. In
+  points, and in USDC for each 1,000:
+
+  | | `hand` | `ema` | `decayDays: 90` |
+  |---|---|---|---|
+  | Without the stop | −9.61 (−96.1) | −9.61 (−96.1) | −9.61 (−96.1) |
+  | With it, told what moved: the published rule | −4.12 (−41.2) | −4.84 (−48.4) | −4.14 (−41.4) |
+  | With it, as the operator reads it | −4.36 (−43.6) | −4.84 (−48.4) | −4.49 (−44.9) |
+  | **What the stop saves** | +5.24 (+52.4) | +4.76 (+47.6) | +5.11 (+51.1) |
+  | **What reading it from the holdings costs** | −0.24 (−2.4) | 0.00 (0.0) | −0.36 (−3.6) |
+  | The same in the worst of the eight starts | −0.93 (−9.3) | 0.00 (0.0) | −0.64 (−6.4) |
+  | All 22 recorded windows, mean: saves | +2.41 (+24.1) | +2.21 (+22.1) | +2.38 (+23.8) |
+  | All 22 recorded windows, mean: costs | −0.01 (−0.1) | +0.03 (+0.3) | +0.03 (+0.3) |
+  | One run of those 22, the ends of its cost | −0.69 to +1.29 (−6.9 to +12.9) | −0.05 to +0.93 (−0.5 to +9.3) | −1.24 to +2.43 (−12.4 to +24.3) |
+  | The 21 made falls, mean: saves | +19.10 (+191.0) | +18.52 (+185.2) | +16.34 (+163.4) |
+  | The 21 made falls, mean: costs | −0.02 (−0.2) | 0.00 (0.0) | 0.00 (0.0) |
+
+  It is that cost and nothing else: with it counted as a fall, the 16 runs of `hand` and `decayDays: 90` behind this table end as
+  the published ones to the cent. **What it buys**: the operator cannot tell what a swap cost from money that left with another
+  wallet beside the swap. In four of the same eight starts the 30 % that goes out half way falls in the interval of a swap. Counted
+  as a fall, it takes the share to 0 and everything is sold. Under `hand` the account stays out for the rest, 34 days, and under
+  `decayDays: 90` for 31. That window kept falling, so there it ends 6 points higher by luck; in a rise it would miss it. The runs:
+  `results/stop-holdings-2026-12-30.md` in spec 004.
 - **What a stranger can do to it.** Nothing they send keeps it from selling, nor from buying. Up to 0.5 % of the account and 0.10 USDC
   a read it is a gain, and the case above: it costs them all of it, and the account keeps it. As the token that is falling, sent in
   the same interval as the fall, it makes the fall look larger, so the stop acts sooner.
