@@ -17,7 +17,7 @@
 // uncharged. See vaultGrowth below for the basis rules.
 
 import type { StoredOp } from './state.ts'
-import { distinctFees, FACTS_VERSION, needsFacts, type VaultFlow } from './yield-receipts.ts'
+import { distinctFees, FACTS_VERSION, needsFacts, txOf, type OpFacts, type VaultFlow } from './yield-receipts.ts'
 
 /** 10 % of the yield, in basis points. */
 export const YIELD_FEE_BPS = 1_000n
@@ -44,7 +44,14 @@ export type YieldFee = {
   owedUsdc: bigint
   /** The part of owedUsdc that is vault growth: the withdrawal records it (StoredOp.feeVaultUsdc) so the next one knows the split. */
   owedVaultUsdc: bigint
+  /** otto/mamoru#646: the ops left out, for what they say cannot be read. */
+  unread: string[]
 }
+
+const uint = (v: unknown): boolean => typeof v === 'string' && /^\d+$/.test(v)
+/** otto/mamoru#646: what the fee reads of an op's facts is there, and its amounts are numbers. */
+const readable = (f: OpFacts): boolean =>
+  typeof f.at === 'string' && Array.isArray(f.fees) && f.fees.every((x) => !!x && (x.usdc === undefined || uint(x.usdc))) && (f.vaultFlows ?? []).every((x) => uint(x.shares) && uint(x.assets))
 
 /**
  * A withdrawal whose fee counts as paid: any not failed. A withdrawal op exists only once the owner signed it (submit,
@@ -184,34 +191,48 @@ export function vaultGrowth(ops: readonly StoredOp[], input: VaultFeeInput): big
  * `remoteUsdc` (otto/mamoru#391): what the account's remote Safes collected that owes the fee, as their operator answers
  * it (already priced, feeable and since `from` there). Added to the base here; charged only at home, so `chargedUsdc`
  * (this Safe's withdrawals) covers both.
+ *
+ * otto/mamoru#646: an op whose facts cannot be read is left out, with every copy of its transaction, for a copy can be what
+ * keeps it from being charged. What it holds stays owed and is not let go: the fee is worked out from every op each time, so
+ * the first withdrawal after the row is repaired pays it. When it is what a withdrawal paid that cannot be read, nothing is
+ * owed until it can: the owner never pays the same yield twice.
  */
 export function yieldFee(ops: readonly StoredOp[], bps: bigint = YIELD_FEE_BPS, from: string = YIELD_FEE_FROM, remoteUsdc: bigint = 0n, vault?: VaultFeeInput): YieldFee {
   const since = Date.parse(from)
   let collectedUsdc = remoteUsdc > 0n ? remoteUsdc : 0n
   let unpriced = 0
   let chargedUsdc = 0n
+  const bad = ops.filter((op) => op.facts && !readable(op.facts))
+  const badTx = new Set(bad.map(txOf))
+  const rows = ops.filter((op) => !bad.includes(op) && !(txOf(op) && badTx.has(txOf(op))))
   // otto/mamoru#423: a collect read on several stored ops is charged once.
-  for (const { facts, fee, feeable } of distinctFees(ops).fees) {
+  for (const { facts, fee, feeable } of distinctFees(rows).fees) {
     if (!feeable || !(Date.parse(facts.at) >= since)) continue
     if (fee.usdc === undefined) unpriced++
     else collectedUsdc += BigInt(fee.usdc)
   }
   let chargedVault = 0n
+  let paidKnown = true
   for (const op of ops) {
-    if (op.kind !== 'transfer' || !op.feeUsdc || !charged(op)) continue
+    if (op.kind !== 'transfer' || op.feeUsdc === undefined || !charged(op)) continue
+    if (!uint(op.feeUsdc) || !(op.feeVaultUsdc === undefined || uint(op.feeVaultUsdc))) {
+      paidKnown = false
+      if (!bad.includes(op)) bad.push(op)
+      continue
+    }
     chargedUsdc += BigInt(op.feeUsdc)
     // Withdrawals before the vault fee carry no split: all of what they charged was for collected fees.
     if (op.feeVaultUsdc) chargedVault += BigInt(op.feeVaultUsdc)
   }
   if (chargedVault > chargedUsdc) chargedVault = chargedUsdc
-  const vaultGrowthUsdc = vault ? vaultGrowth(ops, vault) : 0n
+  const vaultGrowthUsdc = vault ? vaultGrowth(rows, vault) : 0n
   const feeCollected = (collectedUsdc * bps) / 10_000n
   const feeVault = (vaultGrowthUsdc * bps) / 10_000n
   // High-water per component: a vault that drops out of reconciliation (or loses value) lowers only its own figure, so
   // it never makes the fee already paid on it stand against collected fees, and the other way round.
   const owedCollected = feeCollected > chargedUsdc - chargedVault ? feeCollected - (chargedUsdc - chargedVault) : 0n
   const owedVault = feeVault > chargedVault ? feeVault - chargedVault : 0n
-  const left = owedCollected + owedVault
+  const left = paidKnown ? owedCollected + owedVault : 0n
   const owed = left >= YIELD_FEE_MIN ? left : 0n
-  return { collectedUsdc, vaultGrowthUsdc, unpriced, feeUsdc: feeCollected + feeVault, chargedUsdc, owedUsdc: owed, owedVaultUsdc: owed > 0n ? owedVault : 0n }
+  return { collectedUsdc, vaultGrowthUsdc, unpriced, feeUsdc: feeCollected + feeVault, chargedUsdc, owedUsdc: owed, owedVaultUsdc: owed > 0n ? owedVault : 0n, unread: bad.map((op) => op.opId) }
 }

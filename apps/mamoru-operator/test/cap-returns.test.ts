@@ -25,6 +25,7 @@ import type { Relayer } from '../src/relayer.ts'
 import { applySettle, beforeSign, cancelRelease, releaseView, requestRelease, releasesToCount } from '../src/release.ts'
 import { RETURN_KEEP_MS, RETURN_LISTED, ReturnHome, type ReturnEntry, type ReturnPeer } from '../src/return-home.ts'
 import type { AccountState, StateStore } from '../src/state.ts'
+import { quiet } from './owner-world.ts'
 
 const SECRET = 'test-operator-secret'
 const USDC = 1_000_000n
@@ -228,6 +229,24 @@ describe('Rowan returns 20 USDC home: the account total on both operators (otto/
     // A new return later: the burned release moves to the finished ones on Monad and is still listed, never counted twice.
     expect(requestRelease(s.monadAcc, { id: 'ret-next', amount: '1' }, s.iso()).state).toBe('open')
     expect(all(await s.totals(), TRUE)).toBe(true)
+  })
+
+  test('otto/mamoru#646: a row that cannot be read is left out of the fee base Monad reports, and the rest of its answer stands', async () => {
+    const at = '2026-11-10T00:00:00.000Z'
+    const op = (opId: string, x: object, y: object = {}) => ({ opId, kind: 'reduce', state: 'confirmed', updatedAt: at, txHash: `0x${opId}`, facts: { at, gasWei: '1', feeable: true, fees: [{ tokenId: '1', pool: 'pool:WMON/USDC/3000', fee0: '1', fee1: '1', usdc: '3000000' }], ...x }, ...y }) as unknown as AccountState['ops'][number]
+    const answer = async (...ops: AccountState['ops']) => {
+      const s = setup()
+      s.monadAcc.ops.push(...ops)
+      return (await quiet(() => s.monad.exposureFor(REMOTE))).out
+    }
+    const whole = await answer(op('eng-1', {}))
+    expect(whole.feeCollectedUsdc).toBe('3000000')
+    expect(await answer(op('eng-1', {}), op('eng-2', { fees: undefined }))).toEqual(whole)
+    // Nothing of it can be worked out: it says nothing of the fee, and the home charges none for it.
+    const { feeCollectedUsdc: _, ...rest } = whole
+    expect(await answer(op('eng-1', {}, { txHash: 7 }))).toEqual(rest)
+    // The home charges the fee itself, and reports no base of its own.
+    expect(await setup().base.exposureFor(HOME)).not.toHaveProperty('feeCollectedUsdc')
   })
 
   test('the Monad answer reports the release with id, amount and burn block; nothing of it is in its idle', async () => {
