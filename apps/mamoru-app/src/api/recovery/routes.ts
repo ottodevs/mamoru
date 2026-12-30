@@ -1,15 +1,17 @@
 import { Hono, type Context } from 'hono'
-import { getAddress, isAddress, isAddressEqual, toHex, type Hex } from 'viem'
-import { RECOVERY_REQUEST_REFUSALS, RECOVERY_START_REFUSALS, type Address, type RecoveryProgressView } from '@mamoru/domain'
+import { getAddress, isAddress, isAddressEqual, recoverAddress, toHex, type Hex } from 'viem'
+import { RECOVERY_ALONE_REFUSALS, RECOVERY_REQUEST_REFUSALS, RECOVERY_START_REFUSALS, type Address, type RecoveryProgressView } from '@mamoru/domain'
 import { preparedModule, preparedWaitMismatch, recoveryHash, recoveryModule, setUpWaitSeconds } from '@mamoru/account/guardian'
 import { registryFor } from '@mamoru/registry'
 import { addressOrNull, parsePasskeyKey, RECOVERY_PROOF_MAX_AGE_MS, recoveryPasskeyOwner, recoveryRequestSigner, verifyRecoveryRequestProof } from '@mamoru/account/guardian/recovery'
 import { SAFE_NETWORKS, type SafeChainId } from '@mamoru/account/guardian/every-safe'
+import { aloneRecoveryOf, aloneRequestHash, askedAloneOf, verifyAloneRecovery, type AloneRecovery } from '@mamoru/account/guardian/recovery-alone'
 import { recoveryTargetsOf, verifyEveryRecovery, verifyFileProof, type RecoveryTargets } from '@mamoru/account/guardian/recovery-every'
 import type { AppEnv } from '../context.ts'
 import { liveFunds, operatorUrlFor } from '../env.ts'
 import { apiError } from '../errors.ts'
 import { envOfHostname } from '../accounts/env-of-host.ts'
+import { passkeysOf } from '../accounts/approver.ts'
 import type { AccountRow } from '../accounts/store.ts'
 import { accountContext, base64url, MAX_BODY_BYTES, OPERATOR_TIMEOUT_MS, operatorSignature, type OperatorFetch } from '../accounts/operator.ts'
 import { allow, ipKey, RECOVERY_PER_IP, RECOVERY_UNFOUND_PER_IP } from '../auth/rate-limit.ts'
@@ -379,12 +381,10 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
   })
 
   /**
-   * otto/mamoru#613 (spec 018 RC-20, RC-25): the Safes a recovery by this file covers, and those it leaves out. The file signs first that
-   * it is held here: until it did, any address gets the same answers after the same reads. Answered once for each challenge.
+   * RC-25: whose file it is, before anything is said of the account. The file signs that it is held here, and two providers say that it is
+   * a guardian of the home now: until then any address gets the same answers after the same reads. Answered once for each challenge.
    */
-  routes.post('/targets', async (c) => {
-    const body = await readJson(c)
-    if (body instanceof Response) return body
+  const fileHeld = async (c: Context<AppEnv>, body: Record<string, unknown>) => {
     const a = await named(c, body)
     if (a instanceof Response) return a
     const guardian = addressOrNull(body.guardian)
@@ -407,7 +407,17 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
     // From here on whoever asks holds the file of this account.
     c.set('accountKey', row.account_key)
     const unbound = await unboundFirst(c, row)
-    if (unbound) return unbound
+    return unbound ?? { safe: a.safe, row, ch, guardian, on }
+  }
+
+  /** otto/mamoru#613 (spec 018 RC-20): the Safes a recovery by this file covers, and those it leaves out. */
+  routes.post('/targets', async (c) => {
+    const body = await readJson(c)
+    if (body instanceof Response) return body
+    const a = await fileHeld(c, body)
+    if (a instanceof Response) return a
+    const { row, ch, guardian, on } = a
+    const db = c.env.DB
     const r = await operatorPost(c, row, 'guardian-recovery/targets', JSON.stringify({ guardian }))
     if (r instanceof Response || r.status !== 200) return r instanceof Response ? r : pass(r)
     const list = recoveryTargetsOf(parsed(r.text), a.safe)
@@ -439,7 +449,9 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
     c.set('accountKey', row.account_key)
     if (ch.expires_at < now) return expired(c)
     const guardian = getAddress(ch.guardian!) as Address
-    const list = JSON.parse(ch.targets_json!) as RecoveryTargets
+    const list = recoveryTargetsOf(parsed(ch.targets_json!), a.safe)
+    // Asked for one Safe alone.
+    if (!list) return notKnown(c)
     try {
       await verifyEveryRecovery(proof, { domain: a.domain, account: a.safe, guardian, newOwner, nonce, issuedAt: ch.issued_at, ...list }, now)
     } catch (e) {
@@ -473,6 +485,75 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
     const progress = recoveryProgressView(said?.progress, false)
     if (!mine || !progress) {
       console.error(`guardian-recovery start answer for ${row.account_key} is not of this recovery`)
+      return unknown(c)
+    }
+    return c.json({ attempt: said!.attempt, progress }, 200, { 'cache-control': 'no-store' })
+  })
+
+  /** The keys of the account's passkeys: an owner that is one has its signer made where that Safe is. It is one by its address, which the operator works out. */
+  const keysOf = async (c: Context<AppEnv>, row: AccountRow) => (await passkeysOf(c.env.DB, row)).map(({ x, y }) => ({ x, y }))
+
+  /**
+   * Spec 018 RC-37: one Safe that a recovery left behind, for the same file: what its request is signed for, and the owners that the home
+   * has now, which will be its own. The browser reads those from the chain itself and signs nothing for others.
+   */
+  routes.post('/alone', async (c) => {
+    const body = await readJson(c)
+    if (body instanceof Response) return body
+    const safe = addressOrNull(body.account)
+    const asked = safe && askedAloneOf(body.target, safe)
+    if (!asked) return apiError(c, 400, 'Name the account, and the one that was left behind by its network and address.', 'BAD_REQUEST')
+    const a = await fileHeld(c, body)
+    if (a instanceof Response) return a
+    const { row, ch, guardian } = a
+    const r = await operatorPost(c, row, 'guardian-recovery/alone', JSON.stringify({ guardian, target: asked, passkeys: await keysOf(c, row) }))
+    if (r instanceof Response || r.status !== 200) return r instanceof Response ? r : pass(r)
+    const alone = aloneRecoveryOf(parsed(r.text), asked)
+    if (!alone) {
+      console.error(`guardian-recovery alone refused for ${row.account_key}: not that Safe and the owners of its home`)
+      return apiError(c, 502, 'Mamoru could not confirm what this recovery changes. Nothing was signed.', 'BUILD_MISMATCH')
+    }
+    await c.env.DB.prepare('UPDATE guardian_recovery_challenges SET guardian = ?, wait_seconds = ?, targets_json = ? WHERE nonce = ?').bind(guardian, alone.target.waitSeconds, JSON.stringify({ alone }), ch.nonce).run()
+    return c.json(alone, 200, { 'cache-control': 'no-store' })
+  })
+
+  /** Starts it. No passkey is made or named: the answer is the whole recovery, under the attempt that left this Safe behind. */
+  routes.post('/alone/start', async (c) => {
+    const body = await readJson(c)
+    if (body instanceof Response) return body
+    const a = await named(c, body)
+    if (a instanceof Response) return a
+    const p = body.proof as { message?: unknown; signature?: unknown } | undefined
+    if (typeof body.nonce !== 'string' || !body.nonce || typeof body.signature !== 'string' || !/^0x[0-9a-fA-F]{130}$/.test(body.signature) || !p || typeof p !== 'object') return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
+    const proof = { message: p.message, signature: p.signature }
+    const now = c.var.now().getTime()
+    const db = c.env.DB
+    const ch = await db.prepare('UPDATE guardian_recovery_challenges SET used_at = ? WHERE nonce = ? AND account_key = ? AND used_at IS NULL AND targets_json IS NOT NULL RETURNING *').bind(now, body.nonce, a.key).first<ChallengeRow>()
+    const { row } = a
+    // As it was checked when it was kept.
+    const alone = (parsed(ch?.targets_json ?? '') as { alone?: AloneRecovery } | null)?.alone
+    if (!ch || !row || !alone) return notKnown(c)
+    c.set('accountKey', row.account_key)
+    if (ch.expires_at < now) return expired(c)
+    const guardian = getAddress(ch.guardian!) as Address
+    try {
+      await verifyAloneRecovery(proof, { domain: a.domain, account: a.safe, guardian, nonce: ch.nonce, issuedAt: ch.issued_at, ...alone }, now)
+    } catch (e) {
+      return proofRefused(c, e)
+    }
+    const signer = await recoverAddress({ hash: aloneRequestHash(alone), signature: body.signature as Hex }).catch(() => null)
+    if (!signer || !isAddressEqual(signer, guardian)) return apiError(c, 400, 'The recovery file did not sign this request.', 'RECOVERY_PROOF_REFUSED')
+    const on = await recoveryOnSafe(c, { chain_id: BASE, address: a.safe })
+    if (on === 'unread') return unreadable(c)
+    if (on === 'none' || !on.guardians.some((g) => isAddressEqual(g, guardian))) return notOffered(c)
+    const r = await operatorPost(c, row, 'guardian-recovery/alone/start', JSON.stringify({ guardian, proof, nonce: ch.nonce, issuedAt: ch.issued_at, domain: a.domain, ...alone, signature: body.signature, passkeys: await keysOf(c, row) }))
+    if (r instanceof Response) return unknown(c)
+    if (r.status !== 200) return refusedBy(r, RECOVERY_ALONE_REFUSALS) ? pass(r) : unknown(c)
+    const said = parsed(r.text) as { attempt?: unknown; progress?: unknown } | null
+    const at = typeof said?.attempt === 'string' ? await attemptOf(db, said.attempt) : null
+    const progress = at?.account_key === row.account_key ? recoveryProgressView(said!.progress, !!at.bound_at) : null
+    if (!progress) {
+      console.error(`guardian-recovery alone answer for ${row.account_key} is not of a recovery of this account`)
       return unknown(c)
     }
     return c.json({ attempt: said!.attempt, progress }, 200, { 'cache-control': 'no-store' })

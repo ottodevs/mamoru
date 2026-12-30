@@ -4,6 +4,7 @@
 // is in lib/guardian-recovery.ts, loaded when the owner starts.
 import { getAddress, isAddress } from 'viem'
 import type { Address } from '@mamoru/domain'
+import type { OwnerSet } from '@mamoru/account/guardian/recovery-alone'
 import type { NewPasskey } from './guardian-recovery.ts'
 
 export type RecoveryTarget = {
@@ -39,8 +40,11 @@ export type RecoveryClient = {
   /** The passkey step is on screen: what `start` needs from the server first, so its prompt comes straight from the tap. */
   ahead?: (account: Address) => void
   start: (o: { account: Address; file: unknown; password: string; newPasskey: NewPasskey; leaveOut: (safes: LeftOutSafe[]) => Promise<boolean> }) => Promise<RecoveryStart>
-  /** One Safe left behind, alone: no new passkey, the home's owners. It answers with the whole recovery, under the same attempt. */
-  one: (o: { account: Address; target: { chainId: number; safe: Address }; file: unknown; password: string }) => Promise<RecoveryStart>
+  /**
+   * One Safe left behind, alone: no new passkey, the home's owners. It answers with the whole recovery, under the same attempt.
+   * `owners`: asked with those owners, as the browser read them from Base, before anything is signed; false stops it.
+   */
+  one: (o: { account: Address; target: { chainId: number; safe: Address }; file: unknown; password: string; owners?: (set: OwnerSet) => Promise<boolean> }) => Promise<RecoveryStart>
   progress: (account: Address, attempt: string) => Promise<RecoveryProgress | null>
 }
 
@@ -188,6 +192,11 @@ function problemOf(code: string, made: boolean, say: (nothing: string, why: stri
   if (code === 'RECOVERY_UNBOUND') return { at: 'passkey', text: 'This account was just recovered with a new passkey. Sign in with that one in a few minutes.' }
   if (code === 'RECOVERY_BUSY') return { at: 'passkey', text: say('The account is being updated, so nothing was sent. Try again in a few minutes.', 'The account is being updated. Try again in a few minutes.') }
   if (code === 'CHAIN_UNREADABLE' || code === 'RECOVERY_READ_UNAVAILABLE') return { at: 'passkey', text: say('The account could not be read, so nothing was sent. Try again in a minute.', 'The account could not be read. Try again in a minute.') }
+  // Of one Safe alone.
+  if (code === 'RECOVERY_ONE_UNKNOWN') return { at: 'passkey', text: 'The answer was lost, so the request may have arrived. If it did, this page shows it in a few minutes.' }
+  if (code === 'RECOVERY_HOME_FIRST') return { at: 'passkey', text: 'Your account on Base is not recovered yet, so nothing was sent. Try again when it is.' }
+  if (code === 'RECOVERY_NOT_BEHIND') return { at: 'passkey', text: 'This account has the new owners already, or a recovery of it runs. Nothing was sent.' }
+  if (code === 'RECOVERY_OWNERS_DIFFER') return { at: 'passkey', text: 'Mamoru named other owners than your account has, so the request was not signed. Try again in a few minutes, and contact support if it happens again.' }
   // Never the message of an error: it may carry what it was given, the password included.
   return { at: 'passkey', text: say('The recovery could not be started. Try again.', 'This try failed. Try again.') }
 }

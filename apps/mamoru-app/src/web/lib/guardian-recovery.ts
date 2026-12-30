@@ -3,13 +3,14 @@
 // that one call, signs the request text (proof that the file is here, no session needed) and the module's EIP-712 request for
 // the new passkey's owner, after checking that what Mamoru prepared is exactly that request. The key is wiped when the call
 // returns (recovery-file.ts), before the request leaves. An account with more than one Safe is recovered on all of them from that one
-// opening (`startEveryRecovery`, otto/mamoru#613). No UI here: the screens follow the agreed mockup, behind /ops guardian_recovery.
+// opening (`startEveryRecovery`, otto/mamoru#613), and one that stayed behind alone (`recoverOneSafe`). No UI here: the screens follow the agreed mockup, behind /ops guardian_recovery.
 import { secp256k1 } from '@noble/curves/secp256k1'
 import { getAddress, hashMessage, hexToBytes, isAddress, isAddressEqual, type Hex } from 'viem'
-import { RECOVERY_REQUEST_REFUSALS, RECOVERY_START_REFUSALS, type Address } from '@mamoru/domain'
+import { RECOVERY_ALONE_REFUSALS, RECOVERY_REQUEST_REFUSALS, RECOVERY_START_REFUSALS, type Address } from '@mamoru/domain'
 import { preparedModule, preparedWaitMismatch, recoveryHash, recoveryModulePin } from '@mamoru/account/guardian'
 import { registryFor } from '@mamoru/registry'
 import { recoveryPasskeyOwner, recoveryRequestMessage } from '@mamoru/account/guardian/recovery'
+import { aloneRecoveryMessage, aloneRecoveryOf, aloneRequestHash, askedAloneOf, sameOwnerSet, type OwnerSet } from '@mamoru/account/guardian/recovery-alone'
 import { everyRecoveryMessage, fileProofMessage, recoveryTargetsOf } from '@mamoru/account/guardian/recovery-every'
 import { SAFE_NETWORKS } from '@mamoru/account/guardian/every-safe'
 import { parseKeystore, RecoveryFileError, withDecryptedKey, type Progress } from './recovery-file.ts'
@@ -136,18 +137,20 @@ export const askChallenge = async (account: Address, send: Post = post): Promise
 
 type StartOptions = { challenge?: RecoveryChallenge; preparing?: () => void; sending?: (attempt: string) => void; account: Address; file: unknown; password: string; newPasskey: NewPasskey; host?: string; post?: Post; assert?: typeof assertNewPasskey } & Progress
 
-/** What both starts begin with: whose file it is, the owner the new passkey makes, and a challenge of this site for this account. */
-async function begin(opts: StartOptions): Promise<{ send: Post; guardian: Address; newOwner: Address; c: RecoveryChallenge }> {
+/** What every start begins with: whose file it is, and a challenge of this site for this account. */
+async function opening(opts: Pick<StartOptions, 'post' | 'file' | 'challenge' | 'account' | 'host'>): Promise<{ send: Post; guardian: Address; c: RecoveryChallenge }> {
   const send = opts.post ?? post
   const ks = parseKeystore(opts.file)
   if (!ks.address) throw new RecoveryFileError('not-a-keystore', 'This file does not name its address.')
   const guardian = getAddress(`0x${ks.address.replace(/^0x/i, '')}`) as Address
-  const newOwner = recoveryPasskeyOwner(BigInt(opts.newPasskey.x), BigInt(opts.newPasskey.y)).address
   const c = opts.challenge ?? (await askChallenge(opts.account, send))
   const host = opts.host ?? (globalThis as { location?: { host?: string } }).location?.host
   if (!host || c.domain !== host || !isAddressEqual(c.account, opts.account)) throw new RecoveryRequestError('BUILD_MISMATCH', 'The recovery request names another site or account. Nothing was signed.')
-  return { send, guardian, newOwner, c }
+  return { send, guardian, c }
 }
+
+/** With the owner that the new passkey makes. */
+const begin = async (opts: StartOptions) => ({ newOwner: recoveryPasskeyOwner(BigInt(opts.newPasskey.x), BigInt(opts.newPasskey.y)).address, ...(await opening(opts)) })
 
 /**
  * Starts the recovery of `account` with the recovery file, for the new passkey. Opens the file here once; the wait
@@ -204,13 +207,58 @@ export async function startEveryRecovery(opts: StartOptions & { leaveOut: (safes
     opts,
   )
   opts.sending?.(c.nonce)
+  return started(send, '/api/recovery/start', { account: c.account, nonce: c.nonce, newPasskey: { ...opts.newPasskey, assertion }, ...signed }, RECOVERY_START_REFUSALS)
+}
+
+/** The step that sends: only one of our own refusals says that nothing was, and only a whole answer that it was. */
+async function started(send: Post, path: string, body: unknown, refusals: readonly string[]): Promise<RecoveryStart> {
   let r: Partial<RecoveryStart> | null
   try {
-    r = (await send('/api/recovery/start', { account: c.account, nonce: c.nonce, newPasskey: { ...opts.newPasskey, assertion }, ...signed }, REQUEST_MS)) as Partial<RecoveryStart> | null
+    r = (await send(path, body, REQUEST_MS)) as Partial<RecoveryStart> | null
   } catch (e) {
-    if (e instanceof RecoveryRequestError && RECOVERY_START_REFUSALS.includes(e.code)) throw e
+    if (e instanceof RecoveryRequestError && refusals.includes(e.code)) throw e
     throw unknown()
   }
   if (typeof r?.attempt !== 'string' || typeof r.progress?.state !== 'string' || !Array.isArray(r.progress.targets)) throw unknown()
   return { attempt: r.attempt, progress: r.progress }
+}
+
+export type AloneOptions = Pick<StartOptions, 'challenge' | 'preparing' | 'account' | 'file' | 'password' | 'host' | 'post'> &
+  Progress & {
+    target: { chainId: number; safe: Address }
+    /** Asked with the owners that Safe will have, before anything is signed for it. False stops it. */
+    owners?: (set: OwnerSet) => Promise<boolean>
+    /** The home's owners as its chain says. */
+    read?: (account: Address) => Promise<OwnerSet>
+  }
+
+/**
+ * otto/mamoru#613 (spec 018 RC-37): one Safe that a recovery left behind, alone: the file gives it the owners that the home has. They
+ * are read here, from the chain itself, and nothing is signed when Mamoru names others.
+ */
+export async function recoverOneSafe(opts: AloneOptions): Promise<RecoveryStart> {
+  const asked = askedAloneOf(opts.target, opts.account)
+  if (!asked) throw new RecoveryRequestError('BUILD_MISMATCH', 'That is not an account a recovery can leave behind.')
+  const { send, guardian, c } = await opening(opts)
+  // Before the file is opened: without them there is nothing to sign.
+  const home = await (opts.read ?? (async (a: Address) => (await import('./home-owners.ts')).homeOwners(a)))(c.account).catch(() => {
+    throw new RecoveryRequestError('CHAIN_UNREADABLE', 'The owners of your account could not be read. Nothing was sent.')
+  })
+  const signed = await withDecryptedKey(
+    opts.file,
+    opts.password,
+    async (key) => {
+      const said = { domain: c.domain, account: c.account, guardian, nonce: c.nonce, issuedAt: c.issuedAt }
+      const sign = (message: string) => ({ message, signature: signDigest(key, hashMessage(message)) })
+      opts.preparing?.()
+      const alone = aloneRecoveryOf(await send('/api/recovery/alone', { account: c.account, nonce: c.nonce, guardian, target: asked, proof: sign(fileProofMessage(said)) }), asked)
+      if (!alone) throw new RecoveryRequestError('BUILD_MISMATCH', 'Mamoru answered about something other than this account. The request was not signed.')
+      // Changed a few minutes ago, or not the home's at all: either way they are not what the chain says.
+      if (!sameOwnerSet(alone, home)) throw new RecoveryRequestError('RECOVERY_OWNERS_DIFFER', 'Mamoru named other owners than your account has. The request was not signed.')
+      if (opts.owners && !(await opts.owners(home))) throw new RecoveryRequestError('RECOVERY_LEFT_OUT', 'The recovery was not started.')
+      return { proof: sign(aloneRecoveryMessage({ ...said, ...alone })), signature: signDigest(key, aloneRequestHash(alone)) }
+    },
+    opts,
+  )
+  return started(send, '/api/recovery/alone/start', { account: c.account, nonce: c.nonce, ...signed }, RECOVERY_ALONE_REFUSALS)
 }

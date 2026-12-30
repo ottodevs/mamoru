@@ -34,7 +34,7 @@ export async function world(opts: { flag?: 'scoped' | 'everyone' | 'off'; guardi
   const seen: { path: string; body: Record<string, unknown> }[] = []
   const down: Answer = () => ({ status: 503, body: 'down' })
   /** By the last word of the route; the request's own is `guardian-recovery`. */
-  const answers: Record<'prepare' | 'request' | 'progress' | 'targets' | 'start', Answer> = { prepare: honestPrepare, request: honestRequest, progress: () => ({ status: 200, body: null }), targets: down, start: down }
+  const answers: Record<'prepare' | 'request' | 'progress' | 'targets' | 'alone' | 'start', Answer> = { prepare: honestPrepare, request: honestRequest, progress: () => ({ status: 200, body: null }), targets: down, alone: down, start: down }
   const operatorFetch = async (url: string, init?: RequestInit) => {
     const path = url.slice(url.indexOf('/api/accounts/'))
     const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
