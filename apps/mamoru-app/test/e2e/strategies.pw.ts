@@ -2,7 +2,7 @@ import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, test, type Page } from '@playwright/test'
 
-// otto/mamoru#617 (spec 019): the strategies stage in a browser, from the notice to the close. Runs against the fixture dev
+// otto/mamoru#617, #661 (spec 019): the strategies stage in a browser, from the notice to the close. Runs against the fixture dev
 // server (nothing is signed or sent): `VITE_FIXTURES=1 vite --port <p>`, then
 // `MAMORU_FIXTURE_SERVER=1 MAMORU_BASE_URL=http://localhost:<p> bun run e2e strategies`.
 const SHOTS = process.env.MAMORU_SHOTS_DIR
@@ -15,6 +15,8 @@ const open = async (page: Page, query = '') => {
   if (!query) await page.getByTestId('strategies-open').click()
   await expect(stage(page)).toBeVisible()
 }
+/** The scene on screen: it scrolls by itself, under the buttons at its foot. */
+const SCENE = '.sg-words:not([data-out]) > .sg-scene'
 const card = (page: Page, s: 'vault' | 'mix') => page.locator(`[data-card="${s}"] label`)
 const button = (page: Page) => page.getByTestId('strategies-approve')
 /** Presses the approval with a mouse for `ms`, and lets go (`away`: off the button). */
@@ -34,8 +36,13 @@ test('from the notice to the close, and back to where it was opened', async ({ p
   await expect(page.getByRole('heading', { name: 'Introducing Mamoru Strategies' })).toBeFocused()
   await page.getByTestId('strategies-start').click()
   await expect(page.getByRole('heading', { name: 'Choose your strategy' })).toBeFocused()
-  await expect(page.getByTestId('strategies-continue')).toBeDisabled()
+  // Going on with nothing picked says what is missing, until it is there.
+  await page.getByTestId('strategies-continue').click()
+  await expect(page.getByTestId('strategies-continue')).toHaveText('Pick one first')
+  await expect(page.locator(SCENE).getByRole('status')).toHaveText('Pick one first')
+  await expect(stage(page)).toHaveAttribute('data-scene', 'choose')
   await card(page, 'mix').click()
+  await expect(page.getByTestId('strategies-continue')).toHaveText('Continue')
   await page.getByTestId('strategies-continue').click()
   await expect(page.getByRole('heading', { name: 'Ready when you are' })).toBeFocused()
   await hold(page)
@@ -121,8 +128,7 @@ test('a stage that scrolls under a hold approves nothing', async ({ page }) => {
   await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2)
   await page.mouse.down()
   await expect(button(page)).toContainText('Let go to approve')
-  const moved = await page.evaluate(() => {
-    const d = document.querySelector('dialog.sg')!
+  const moved = await page.locator(SCENE).evaluate((d) => {
     const from = d.scrollTop
     d.scrollBy(0, from > 8 ? -6 : 6)
     return Math.abs(d.scrollTop - from)
@@ -174,24 +180,63 @@ test('a hold at the very edge of the button counts', async ({ page, isMobile }) 
   await expect(page.getByTestId('strategies-bench')).toHaveAttribute('data-approvals', '1')
 })
 
-test('on a phone the second strategy moves down with its stones when the first one opens', async ({ page, isMobile }) => {
-  test.skip(!isMobile, 'one column')
+test('before a choice both are drawn, and a tap on a drawing picks it', async ({ page }) => {
   await open(page, '?scene=choose')
-  await page.waitForTimeout(1800)
-  const during = await card(page, 'vault').evaluate(async (label: HTMLElement) => {
-    label.click()
-    const at = (q: string) => Number.parseFloat(getComputedStyle(document.querySelector(q)!).translate.split(' ')[1] ?? '0')
-    const seen: number[][] = []
-    const end = performance.now() + 700
-    while (performance.now() < end) {
-      await new Promise((r) => requestAnimationFrame(r))
-      seen.push([at('[data-card="mix"]'), at('[data-stone="mix-large"]'), at('[data-stone="mix-small"]')])
+  await expect(page.locator('.sg-two .is-core').first()).toHaveCSS('opacity', '1')
+  await page.locator('[data-choose="mix"]').click()
+  await expect(stage(page)).toHaveAttribute('data-pick', 'mix')
+  await expect(page.getByRole('radio', { name: /70 \/ 30/ })).toBeChecked()
+  // From here the list changes it: the drawing is of the one picked.
+  await expect(page.locator('[data-fig="mix"] .is-ring')).toHaveCSS('opacity', '1')
+  await expect(page.locator('.sg-two .is-core').first()).toHaveCSS('opacity', '0')
+  await card(page, 'vault').click()
+  await expect(stage(page)).toHaveAttribute('data-pick', 'vault')
+})
+
+/** The pixels of each tone on the canvas: the vault's green and bitcoin's ink. */
+const inks = (page: Page) =>
+  page.locator('canvas.sg-grains').evaluate((c: HTMLCanvasElement) => {
+    const { data } = c.getContext('2d')!.getImageData(0, 0, c.width, c.height)
+    let [vault, bitcoin] = [0, 0]
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i + 3]! < 200) continue
+      if (Math.hypot(data[i]! - 47, data[i + 1]! - 93, data[i + 2]! - 80) < 20) vault++
+      else if (Math.hypot(data[i]! - 15, data[i + 1]! - 15, data[i + 2]! - 14) < 20) bitcoin++
     }
-    return seen
+    return { vault, bitcoin, share: vault / (vault + bitcoin) }
   })
-  for (const [words, large, small] of during) expect([large, small]).toEqual([words, words])
-  expect(during.some(([y]) => y! > 5 && y! < 100)).toBe(true)
-  expect(during.at(-1)![0]).toBeGreaterThan(80)
+
+test('the drawing itself is 70 / 30, and with less motion it is one still picture', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await open(page, '?scene=choose&pick=mix')
+  await expect(async () => {
+    const seen = await inks(page)
+    expect(seen.vault).toBeGreaterThan(5000)
+    expect(seen.share).toBeGreaterThan(0.68)
+    expect(seen.share).toBeLessThan(0.72)
+  }).toPass()
+  const picture = () => page.locator('canvas.sg-grains').evaluate((c: HTMLCanvasElement) => c.toDataURL())
+  const before = await picture()
+  await page.waitForTimeout(400)
+  expect(await picture()).toBe(before)
+  await card(page, 'vault').click()
+  await expect(async () => expect((await inks(page)).bitcoin).toBe(0)).toPass()
+})
+
+test('the hold gathers the grains, and its share shows with them', async ({ page }) => {
+  await open(page, '?scene=review&pick=mix')
+  const tag = page.locator('[data-words="review"] .is-ring')
+  await expect(tag).toHaveCSS('opacity', '0')
+  await page.waitForTimeout(700)
+  const b = (await button(page).boundingBox())!
+  await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2)
+  await page.mouse.down()
+  await expect(tag).toHaveCSS('opacity', '1')
+  // Let go elsewhere: they are loose again, and the share goes.
+  await page.mouse.move(b.x + b.width / 2, b.y - 40)
+  await page.mouse.up()
+  await expect(tag).toHaveCSS('opacity', '0')
+  await expect(page.getByTestId('strategies-bench')).toHaveAttribute('data-approvals', '0')
 })
 
 test('fast hands: back and forth leaves one scene on stage; closing while it asks for the passkey ends it', async ({ page }) => {
@@ -250,58 +295,64 @@ test('reduced motion: every scene, and nothing moves', async ({ page }) => {
   await expect(stage(page)).toHaveCount(0)
 })
 
-for (const [width, height] of [[320, 568], [390, 664], [701, 900], [1280, 648]] as const) {
-  test(`${width}x${height}: a vault with a long name fits its sheet, and the actions stay under it`, async ({ page }) => {
-    await page.setViewportSize({ width, height })
-    for (const pick of ['vault', 'mix']) {
-      for (const query of ['', '&unread']) {
-        await open(page, `?scene=choose&pick=${pick}&vault=${encodeURIComponent('Somewhere Finance · Steakhouse High Yield Instant USDC Reserve')}${query}`)
-        const box = (q: string) => page.locator(q).evaluate((el) => el.getBoundingClientRect().toJSON() as DOMRect)
-        // Once it has opened.
-        await expect(async () => {
-          const [sheet, inner, foot, soon] = [await box('.sg-card[data-on] .sg-sheet'), await box(`[data-sheet="${pick}"]`), await box('.sg-foot'), await box('.sg-soon')]
-          expect(inner.bottom, `${pick}${query}`).toBeLessThanOrEqual(sheet.bottom)
-          expect(sheet.bottom - inner.bottom).toBeLessThan(16)
-          expect(sheet.bottom).toBeLessThanOrEqual(foot.top)
-          expect(soon.bottom).toBeLessThanOrEqual(width < 1000 ? foot.top : Infinity)
-        }).toPass({ timeout: 10_000 })
+/** Words out of their box or of the screen, one thing over another, and the way on out of reach. */
+const wrong = (page: Page, action: string) =>
+  page.evaluate(
+    ([scene, action]) => {
+      const s = document.querySelector<HTMLElement>(scene!)!
+      const out: string[] = []
+      if (s.scrollWidth > s.clientWidth + 1) out.push('scrolls sideways')
+      const seen = (e: Element) => {
+        const c = getComputedStyle(e)
+        return c.visibility !== 'hidden' && Number(c.opacity) > 0.5 && e.getBoundingClientRect().width > 1
       }
-    }
-  })
-}
+      for (const e of s.querySelectorAll<HTMLElement>('h2, p, label, .sg-name, .sg-line, dt, dd, button, .sg-tag')) {
+        if (!seen(e)) continue
+        const r = e.getBoundingClientRect()
+        if (r.left < -1 || r.right > innerWidth + 1) out.push(`off the screen: ${e.textContent}`)
+        if (e.clientWidth && e.scrollWidth > e.clientWidth + 1) out.push(`cut: ${e.textContent}`)
+      }
+      const title = s.querySelector('h2')!.getBoundingClientRect()
+      const cards = s.querySelector('.sg-cards, .sg-rows')?.getBoundingClientRect()
+      for (const e of s.querySelectorAll('.sg-tag')) {
+        const r = e.getBoundingClientRect()
+        const over = (b?: DOMRect) => b && r.left < b.right - 1 && b.left < r.right - 1 && r.top < b.bottom - 1 && b.top < r.bottom - 1
+        if (seen(e) && s.scrollTop === 0 && (over(title) || over(cards))) out.push(`a share over the words: ${e.textContent}`)
+      }
+      // The introduction and the close have no foot: with large words on a short screen their button is a scroll away.
+      const button = document.querySelector(`[data-testid="${action}"]`)!
+      if (document.documentElement.style.fontSize && !button.closest('.sg-foot')) button.scrollIntoView({ block: 'nearest' })
+      const go = button.getBoundingClientRect()
+      if (go.top < 0 || go.bottom > innerHeight + 1 || go.left < 0 || go.right > innerWidth) out.push('the way on is out of reach')
+      return out
+    },
+    [SCENE, action],
+  )
 
-for (const [width, height] of [[320, 568], [360, 640], [380, 620], [390, 553], [390, 664], [390, 844], [701, 900], [768, 1024], [1024, 768], [1280, 648], [1440, 900]] as const) {
-  test(`${width}x${height}: nothing is cut and the way on is in reach`, async ({ page }) => {
-    await page.setViewportSize({ width, height })
-    for (const [name, query, action] of [
-      ['intro', '?scene=intro', 'strategies-start'],
-      ['choose', '?scene=choose', 'strategies-continue'],
-      ['choose-vault', '?scene=choose&pick=vault', 'strategies-continue'],
-      ['choose-mix', '?scene=choose&pick=mix', 'strategies-continue'],
-      ['review-vault', '?scene=review&pick=vault', 'strategies-approve'],
-      ['review-mix', '?scene=review&pick=mix', 'strategies-approve'],
-      ['done', '?scene=done&pick=mix', 'strategies-finish'],
-    ] as const) {
-      await open(page, query)
-      await page.waitForTimeout(900) // the sheet has opened
-      const found = await page.evaluate(() => {
-        const d = document.querySelector('dialog.sg')!
-        const box = (q: string) => d.querySelector(q)?.getBoundingClientRect()
-        // Words outside their box, or wider than it. The sheet's height is written in the stylesheet: its words must fit.
-        const cut = [...d.querySelectorAll('.sg-card label, .sg-review, .sg-title, .sg-card[data-on] .sg-sheet')].filter((el) => el.scrollWidth > el.clientWidth + 1 || (el.matches('label, .sg-sheet') && el.scrollHeight > el.clientHeight + 1))
-        // One thing over the next: the sheets and the strategies to come over the actions, the words of one strategy over the other's.
-        const foot = box('.sg-foot')?.top ?? Infinity
-        const over = ['.sg-card[data-on] .sg-sheet', '.sg-soon'].filter((q) => (box(q)?.bottom ?? 0) > foot + 1)
-        const [vault, mix] = [box('[data-card="vault"]'), box('[data-card="mix"] label')]
-        if (vault && mix && vault.right > mix.left + 1 && vault.bottom > mix.top + 1) over.push('vault over mix')
-        return { wide: d.scrollWidth - d.clientWidth, cut: cut.map((el) => el.className || el.tagName), over }
-      })
-      expect(found, name).toEqual({ wide: 0, cut: [], over: [] })
-      await expect(page.getByTestId(action), name).toBeInViewport({ ratio: 1 })
-      if (SHOTS) {
-        await page.waitForTimeout(2600)
-        await mkdir(SHOTS, { recursive: true })
-        await page.screenshot({ path: join(SHOTS, `${width}x${height}-${name}.png`) })
+const SIZES = [[320, 568], [360, 640], [390, 553], [390, 844], [430, 932], [568, 320], [844, 390], [701, 900], [768, 1024], [1024, 768], [1280, 648], [1440, 900]] as const
+for (const [name, query, action] of [
+  ['intro', '?scene=intro', 'strategies-start'],
+  ['choose', '?scene=choose', 'strategies-continue'],
+  ['choose-vault', '?scene=choose&pick=vault', 'strategies-continue'],
+  ['choose-mix', '?scene=choose&pick=mix', 'strategies-continue'],
+  ['choose, a vault with a long name', `?scene=choose&pick=mix&vault=${encodeURIComponent('Somewhere Finance · Steakhouse High Yield Instant USDC Reserve')}`, 'strategies-continue'],
+  ['review-vault', '?scene=review&pick=vault', 'strategies-approve'],
+  ['review-mix', '?scene=review&pick=mix', 'strategies-approve'],
+  ['done', '?scene=done&pick=mix', 'strategies-finish'],
+] as const) {
+  test(`${name}: nothing is cut and the way on is in reach, on every screen and with the text twice as large`, async ({ page, isMobile }) => {
+    test.skip(isMobile, 'it sets its own sizes')
+    await open(page, query)
+    await page.waitForTimeout(900) // the shares are in the drawing
+    for (const text of ['', '200%']) {
+      await page.evaluate((size) => void (document.documentElement.style.fontSize = size), text)
+      for (const [width, height] of SIZES) {
+        await page.setViewportSize({ width, height })
+        await expect(async () => expect(await wrong(page, action), `${width}x${height} ${text}`).toEqual([])).toPass({ timeout: 6000 })
+        if (SHOTS) {
+          await mkdir(SHOTS, { recursive: true })
+          await page.screenshot({ path: join(SHOTS, `${width}x${height}${text ? '-large' : ''}-${name}.png`) })
+        }
       }
     }
   })

@@ -4,6 +4,7 @@
 /** `vault`: all the USDC lent. `mix`: 70 % lent, 30 % held as cbBTC (`70 / 30`). */
 export type StrategyId = 'vault' | 'mix'
 export const STRATEGIES: readonly StrategyId[] = ['vault', 'mix']
+export type StrategyScene = 'intro' | 'choose' | 'review' | 'done'
 
 /** What the change costs (swaps and network fees). Without a figure there is nothing to approve (ST-13). */
 export type StrategyCost = { state: 'loading' } | { state: 'ready'; usdc: string } | { state: 'unavailable' }
@@ -49,21 +50,22 @@ export const strategiesCopy = {
   close: 'Close',
   notice: { kicker: 'Mamoru Strategies', sentence: 'Now you choose how your capital works.', open: 'Take a look' },
   intro: { title: 'Introducing Mamoru Strategies', line: 'Pick one and relax.', go: 'Meet the first two', later: 'Not now' },
-  choose: { title: 'Choose your strategy', soon: 'More on the way', keep: 'Keep my pools', go: 'Continue' },
+  choose: { title: 'Choose your strategy', soon: 'More on the way', keep: 'Keep my pools', go: 'Continue', /** On `Continue`, when it is pressed with nothing picked. */ first: 'Pick one first' },
   of: {
     vault: { name: '100% vault', line: 'USDC earning interest.' },
-    mix: { name: '70 / 30', line: '70% USDC earning interest, 30% bitcoin.' },
+    mix: { name: '70 / 30', line: '70% USDC earning interest, 30%\u00a0bitcoin.' },
   } satisfies Record<StrategyId, { name: string; line: string }>,
-  /** What opens under the strategy that is picked. */
-  sheet: {
-    chain: 'Base',
+  /** Written in the drawing, beside its share. */
+  drawn: { vault: 'USDC', bitcoin: 'bitcoin' },
+  /** Under the choice, once one is picked: the same rows for both. */
+  facts: {
     rate: 'Rate, 30 days',
-    rateOf: rate,
+    rateOn: { vault: 'on 100%', mix: 'on 70%' } satisfies Record<StrategyId, string>,
+    lent: 'Lent in',
+    bitcoin: 'Bitcoin',
+    held: { vault: 'None', mix: '30% cbBTC, held' } satisfies Record<StrategyId, string>,
     /** True of every vault a strategy uses (@mamoru/policy). One short of cash can make a withdrawal wait: the review says what it risks. */
     lock: ['Lock-up', 'None'],
-    lent: (v: StrategyVault) => ['70%', v.label.split(' · ').at(-1), v.ratePct === null ? null : rate(v.ratePct)].filter(Boolean).join(' · '),
-    held: '30% · cbBTC, held',
-    trades: "No trading. Bitcoin's price moves the mix.",
   },
   review: {
     title: 'Ready when you are',
@@ -110,3 +112,15 @@ export const strategiesCopy = {
 
 /** What the owner gives up and risks, once, right above the approval. */
 export const reviewNote = (s: StrategyId, now: Mix, after: Mix = MIX_OF[s]): string => `${now.pools > after.pools ? `${strategiesCopy.review.pools} ` : ''}${strategiesCopy.review.risk[s]}`
+
+export type StrategyFact = { label: string; value: string; /** What the value is counted on. */ on?: string }
+/** The rows of a strategy. A rate that was not read is left out of both, so they still read across. */
+export function strategyFacts(s: StrategyId, vault: StrategyVault): StrategyFact[] {
+  const t = strategiesCopy.facts
+  return [
+    ...(vault.ratePct === null ? [] : [{ label: t.rate, value: rate(vault.ratePct), on: t.rateOn[s] }]),
+    { label: t.lent, value: vault.label.split(' · ').at(-1)! },
+    { label: t.bitcoin, value: t.held[s] },
+    { label: t.lock[0]!, value: t.lock[1]! },
+  ]
+}

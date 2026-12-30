@@ -1,61 +1,60 @@
-// otto/mamoru#617 (spec 019; the stones, option A of 27 Dec 2026): an owner chooses the strategy of the account. One
-// full-screen stage and four scenes: introduction, choice, review, close. The two stones of the mark never leave the stage:
-// they part to become the two strategies, and the one chosen goes on to the review and the close. Its facts open only once
-// it is picked. Only `data-scene` and `data-pick` change; every place and every movement is in strategies.css.
+// otto/mamoru#617, #661 (spec 019): an owner chooses the strategy of the account. One full-screen stage and four scenes:
+// introduction, choice, review, close. Under their words a thousand grains draw the capital (strategy-grains.tsx): they go
+// around the introduction, split into the two strategies, become the one picked, and the approval gathers them into it. Its
+// facts show only once it is picked. Each scene leaves room for the drawing (`Art`); every place is in strategies.css.
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { TURN } from '../lib/grains.ts'
 import { useScrollLock } from '../lib/scroll-lock.ts'
-import { MIX_OF, mixLine, mixParts, reviewNote, STRATEGIES, strategiesCopy as copy, type Mix, type StrategyCheck, type StrategyCost, type StrategyId, type StrategyVault } from '../lib/strategies.ts'
+import { MIX_OF, mixLine, mixParts, reviewNote, STRATEGIES, strategiesCopy as copy, strategyFacts, type Mix, type StrategyCheck, type StrategyCost, type StrategyId, type StrategyScene, type StrategyVault } from '../lib/strategies.ts'
 import { HoldButton } from './hold-button.tsx'
 import { reducedMotion } from './motion.tsx'
+import { StrategyGrains } from './strategy-grains.tsx'
 import '../strategies.css'
 
-export type StrategyScene = 'intro' | 'choose' | 'review' | 'done'
 const SCENES: readonly StrategyScene[] = ['intro', 'choose', 'review', 'done']
 
 /** How long the words of a scene take to go, and the stage to close (strategies.css, `data-out` and `data-closing`). */
 const OUT_MS = 180
-const SEAL = '/seal-mamoru.png'
-
-/** The mark's two stones (its vector, y up). Their sizes in strategies.css make the small one 30 % of the ink of the pair. */
-export const STONES = {
-  large: {
-    box: '7 7 851 1021',
-    path: 'M3780 10279 c-979 -30 -2030 -310 -2512 -672 -627 -469 -991 -1218 -1123 -2307 -219 -1819 80 -3923 749 -5258 318 -635 762 -1149 1279 -1478 620 -396 1424 -562 2186 -453 924 133 1683 746 2438 1969 1054 1707 1446 2548 1663 3570 136 643 155 1265 54 1816 -151 828 -556 1493 -1174 1931 -120 85 -388 237 -565 320 -849 399 -1889 594 -2995 562z',
-  },
-  small: {
-    box: '706 446 346 574',
-    path: 'M8780 5862 c0 -215 -126 -954 -244 -1427 -139 -561 -214 -784 -842 -2507 -640 -1756 -633 -1738 -610 -1743 264 -58 765 -23 1140 80 1229 337 2180 1514 2287 2830 87 1079 -692 2406 -1633 2779 -90 35 -98 34 -98 -12z',
-  },
-}
-
-/** Shapes pressed into the paper, with no ink yet: the strategies to come. */
-const RELIEF = [
-  'M52 8C92 2 132 26 140 66C148 108 116 142 74 143C34 144 8 112 10 72C12 38 24 13 52 8Z',
-  'M70 14C112 10 144 40 142 76C140 116 100 134 62 130C28 126 6 102 12 66C17 36 38 17 70 14Z',
-  'M60 6C104 0 126 34 134 78C142 120 112 146 72 145C30 144 10 118 14 78C18 40 28 10 60 6Z',
-]
-
-function Stone({ role, shape }: { role: 'vault' | 'mix-large' | 'mix-small'; shape: keyof typeof STONES }) {
+/** The share of each part, written in the drawing: the grains leave room for it. The rows say it to who does not see it. */
+function Figure({ of, onPick }: { of: StrategyId; /** One of the two before a choice: a tap on it picks it. */ onPick?: () => void }) {
+  const [core, ring] = mixParts(MIX_OF[of])
+  const side = onPick !== undefined
   return (
-    <span className={`sg-stone is-${shape}`} data-stone={role}>
-      <i className="sg-shade" />
-      <span className="sg-lift">
-        <svg viewBox={STONES[shape].box}>
-          <path transform="translate(0,1036) scale(.1,-.1)" d={STONES[shape].path} />
-        </svg>
+    <div className="sg-fig" {...(side ? { 'data-choose': of, onClick: onPick } : { 'data-fig': of })}>
+      <span className="sg-tag is-core">
+        <b>{core!.pct}%</b>
+        {side ? null : <span>{copy.drawn.vault}</span>}
       </span>
-    </span>
+      {ring ? (
+        <span className="sg-tag is-ring">
+          <b>{ring.pct}%</b>
+          {side ? null : <span>{copy.drawn.bitcoin}</span>}
+        </span>
+      ) : null}
+    </div>
   )
 }
-
-/** Interest, falling on the stone grain by grain: five on the vault, three on `70 / 30`. */
-const Grains = ({ of, n }: { of: StrategyId; n: number }) => (
-  <span className="sg-grains" data-grains={of}>
-    {Array.from({ length: n }, (_, i) => (
-      <i key={i} />
-    ))}
-  </span>
+/** The room a scene leaves for the drawing. */
+const Art = ({ children }: { children: ReactNode }) => (
+  <div className="sg-art" aria-hidden="true">
+    {children}
+  </div>
 )
+
+/** The same picture at the size of an icon: ninety grains, as paths. */
+const MINI = 90
+const grainPaths = (from: number, to: number, out: number): string =>
+  Array.from({ length: to - from }, (_, n) => {
+    const i = from + n
+    const r = 2.05 * Math.sqrt(i + 0.5) + out
+    return `M${(r * Math.cos(i * TURN) - 1.45).toFixed(1)} ${(r * Math.sin(i * TURN)).toFixed(1)}a1.45 1.45 0 1 0 2.9 0a1.45 1.45 0 1 0-2.9 0`
+  }).join('')
+const MINIS = Object.fromEntries(
+  STRATEGIES.map((s) => {
+    const lent = (MINI * MIX_OF[s].vault) / 10_000
+    return [s, { vault: grainPaths(0, lent, 0), bitcoin: grainPaths(lent, MINI, 1.6) }]
+  }),
+) as Record<StrategyId, { vault: string; bitcoin: string }>
 
 function MixBar({ mix }: { mix: Mix }) {
   return (
@@ -65,74 +64,6 @@ function MixBar({ mix }: { mix: Mix }) {
       ))}
     </span>
   )
-}
-
-/** What opens under the strategy that is picked: where the capital goes, at what rate, on what terms. */
-function Sheet({ of, vault }: { of: StrategyId; vault: StrategyVault }) {
-  const t = copy.sheet
-  if (of === 'mix')
-    return (
-      <>
-        <MixBar mix={MIX_OF.mix} />
-        <span className="sg-chips">
-          <span className="sg-chip is-lent">{t.lent(vault)}</span> <span className="sg-chip">{t.held}</span>
-        </span>
-        <span className="sg-trades">{t.trades}</span>
-      </>
-    )
-  const facts = [...(vault.ratePct === null ? [] : [[t.rate, t.rateOf(vault.ratePct)]]), t.lock]
-  return (
-    <>
-      <span className="sg-chips">
-        <span className="sg-chip is-lent">{vault.label}</span> <span className="sg-chip">{t.chain}</span>
-      </span>
-      <span className="sg-facts">
-        {facts.map(([label, value]) => (
-          <span key={label}>
-            <small>{label}</small> <b>{value}</b>
-          </span>
-        ))}
-      </span>
-    </>
-  )
-}
-
-/** A sheet opens to the height of its own words, whatever the vault is called and however they wrap (`--fit-*`). */
-function useSheetFit(ref: { readonly current: HTMLElement | null }, scene: StrategyScene): void {
-  useLayoutEffect(() => {
-    const el = ref.current
-    const sheets = el && scene === 'choose' ? [...el.querySelectorAll<HTMLElement>('[data-sheet]')] : []
-    if (!el || !sheets.length) return
-    const fit = () => {
-      for (const s of sheets) el.style.setProperty(`--fit-${s.dataset.sheet}`, `${s.offsetHeight}px`)
-    }
-    fit()
-    const seen = new ResizeObserver(fit)
-    for (const s of sheets) seen.observe(s)
-    return () => seen.disconnect()
-  }, [ref, scene])
-}
-
-/** The light follows the mouse: the stones lean a little and their shadows fall away from it. Not on touch. */
-function useLight(ref: { readonly current: HTMLElement | null }): void {
-  useEffect(() => {
-    const el = ref.current
-    if (!el || reducedMotion()) return
-    let frame = 0
-    const move = (e: PointerEvent) => {
-      if (e.pointerType !== 'mouse') return
-      cancelAnimationFrame(frame)
-      frame = requestAnimationFrame(() => {
-        el.style.setProperty('--lx', String(1 - (2 * e.clientX) / window.innerWidth))
-        el.style.setProperty('--ly', String(1 - (2 * e.clientY) / window.innerHeight))
-      })
-    }
-    el.addEventListener('pointermove', move, { passive: true })
-    return () => {
-      cancelAnimationFrame(frame)
-      el.removeEventListener('pointermove', move)
-    }
-  }, [ref])
 }
 
 export type StrategiesProps = {
@@ -193,8 +124,9 @@ function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce 
   const [closing, setClosing] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  /** `Continue` was pressed with nothing picked: it says so until one is. */
+  const [first, setFirst] = useState(false)
   const title = useRef<HTMLHeadingElement>(null)
-  const stage = useRef<HTMLDivElement>(null)
   const costLine = useRef<HTMLElement>(null)
   const alert = useRef<HTMLParagraphElement>(null)
   /** The approval in flight. A ref, not state: a second tap reads it before the first has rendered. */
@@ -203,14 +135,13 @@ function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce 
   const close = useRef(onClose)
   close.current = onClose
   const titleId = useId()
-  const sheetId = useId()
-  useLight(dialog)
-  useSheetFit(stage, scene)
+  const factsId = useId()
 
   const go = (to: StrategyScene) => {
     setLeaving(reducedMotion() ? null : scene)
     setScene(to)
     setError(null)
+    setFirst(false)
   }
   useEffect(() => {
     if (!leaving) return
@@ -220,9 +151,9 @@ function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce 
 
   // Each scene starts at its title: a screen reader reads it, and Enter approves nothing by accident.
   useEffect(() => {
-    dialog.current?.scrollTo(0, 0)
+    title.current?.closest('.sg-scene')?.scrollTo(0, 0)
     title.current?.focus({ preventScroll: true })
-  }, [scene, dialog])
+  }, [scene])
 
   const leave = useCallback(() => {
     request.current?.abort()
@@ -255,11 +186,6 @@ function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce 
     return () => review.current?.(null)
   }, [reviewed])
 
-  // The seal is stamped the moment the close shows: its image is fetched during the review.
-  useEffect(() => {
-    if (scene === 'review') new Image().src = SEAL
-  }, [scene])
-
   // Read again, the approval that nobody answered turned out to be taken.
   const settled = check.state === 'taken' && scene === 'review'
   useEffect(() => {
@@ -290,53 +216,85 @@ function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce 
     else setError(r.message)
   }
 
+  const choose = (s: StrategyId) => {
+    setPick(s)
+    setFirst(false)
+  }
   const heading = (text: string, current: boolean) => (
-    <h2 className="sg-in d1" ref={current ? title : undefined} tabIndex={-1} id={current ? titleId : undefined}>
+    <h2 ref={current ? title : undefined} tabIndex={-1} id={current ? titleId : undefined}>
       {text}
     </h2>
   )
   const words: Record<StrategyScene, (current: boolean) => ReactNode> = {
     intro: (current) => (
-      <div className="sg-title">
-        {heading(copy.intro.title, current)}
-        <p className="sg-in d2">{copy.intro.line}</p>
-        <div className="sg-go sg-in d3">
-          <button type="button" className="sign-btn" onClick={() => go('choose')} data-testid="strategies-start">
-            {copy.intro.go}
-          </button>
-          <button type="button" className="sg-link" onClick={leave}>
-            {copy.intro.later}
-          </button>
+      <div className="sg-scene is-intro">
+        <div className="sg-title">
+          {heading(copy.intro.title, current)}
+          <p>{copy.intro.line}</p>
+          <div className="sg-go">
+            <button type="button" className="sign-btn" onClick={() => go('choose')} data-testid="strategies-start">
+              {copy.intro.go}
+            </button>
+            <button type="button" className="sg-link" onClick={leave}>
+              {copy.intro.later}
+            </button>
+          </div>
         </div>
       </div>
     ),
     choose: (current) => (
       <form
+        className="sg-scene is-split"
+        data-first={first || undefined}
         onSubmit={(e) => {
           e.preventDefault()
-          if (pick && !same) go('review')
+          if (!pick) setFirst(true)
+          else if (!same) go('review')
         }}
       >
-        <div className="sg-title">{heading(copy.choose.title, current)}</div>
-        <div role="radiogroup" aria-labelledby={current ? titleId : undefined}>
+        {heading(copy.choose.title, current)}
+        <Art>
+          <div className="sg-two">
+            {STRATEGIES.map((s) => (
+              <Figure key={s} of={s} onPick={() => choose(s)} />
+            ))}
+          </div>
           {STRATEGIES.map((s) => (
-            <div key={s} className="sg-card" data-card={s} data-on={pick === s || undefined}>
-              <label>
-                <input type="radio" name="strategy" value={s} className="sr-only" checked={pick === s} onChange={() => setPick(s)} aria-describedby={pick === s && current ? sheetId : undefined} />
-                <span className="sg-name">{copy.of[s].name}</span> <span className="sg-line">{copy.of[s].line}</span>
-              </label>
-              <div className="sg-sheet" id={pick === s && current ? sheetId : undefined} aria-hidden={pick !== s}>
-                <div data-sheet={s}>
-                  <Sheet of={s} vault={vault} />
-                </div>
-              </div>
-            </div>
+            <Figure key={s} of={s} />
           ))}
+        </Art>
+        <div className="sg-body">
+          <div className="sg-cards" role="radiogroup" aria-labelledby={current ? titleId : undefined}>
+            {STRATEGIES.map((s) => (
+              <div key={s} data-card={s}>
+                <label>
+                  <input type="radio" name="strategy" value={s} className="sr-only" checked={pick === s} onChange={() => choose(s)} aria-describedby={pick === s && current ? factsId : undefined} />
+                  <svg className="sg-mini" viewBox="-24 -24 48 48" aria-hidden="true">
+                    <path data-part="vault" d={MINIS[s].vault} />
+                    <path data-part="bitcoin" d={MINIS[s].bitcoin} />
+                  </svg>
+                  <span className="sg-name">{copy.of[s].name}</span> <span className="sg-line">{copy.of[s].line}</span>
+                  <i className="sg-dot" />
+                </label>
+              </div>
+            ))}
+          </div>
+          <p className="sg-soon">{copy.choose.soon}</p>
+          {/* Before a choice they only keep their room. */}
+          <dl className="sg-facts" id={current ? factsId : undefined} aria-hidden={pick === null}>
+            {strategyFacts(pick ?? 'mix', vault).map(({ label, value, on }) => (
+              <div key={label}>
+                <dt>{label}</dt>{' '}
+                <dd key={pick}>
+                  {value} {on ? <small>{on}</small> : null}
+                </dd>
+              </div>
+            ))}
+          </dl>
         </div>
-        <p className="sg-soon">{copy.choose.soon}</p>
-        <div className="sg-foot sg-in d2">
-          <button type="submit" className="sign-btn" disabled={!pick || same} data-testid="strategies-continue">
-            {!same ? copy.choose.go : pick === inForce ? copy.current : copy.confirming}
+        <div className="sg-foot">
+          <button type="submit" className="sign-btn" disabled={same} data-testid="strategies-continue">
+            {first ? copy.choose.first : !same ? copy.choose.go : pick === inForce ? copy.current : copy.confirming}
           </button>
           {onKeep ? (
             <button
@@ -351,70 +309,78 @@ function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce 
               {copy.choose.keep}
             </button>
           ) : null}
+          <p className="sr-only" role="status">
+            {first ? copy.choose.first : ''}
+          </p>
         </div>
       </form>
     ),
     review: (current) =>
       pick ? (
-        <div className="sg-review">
+        <div className="sg-scene is-split">
           {heading(copy.review.title, current)}
-          <dl className="sg-rows">
-            {([['now', now], ['after', after[pick]]] as const).map(([when, mix]) => (
-              <div key={when} className="sg-in d2">
-                <dt>{copy.review[when]}</dt>
+          <Art>
+            <Figure of={pick} />
+          </Art>
+          <div className="sg-body">
+            <dl className="sg-rows">
+              {([['now', now], ['after', after[pick]]] as const).map(([when, mix]) => (
+                <div key={when}>
+                  <dt>{copy.review[when]}</dt>
+                  <dd>
+                    <MixBar mix={mix} />
+                    <span className="sg-mix">{mixLine(mix)}</span>
+                  </dd>
+                </div>
+              ))}
+              <div>
+                <dt>{copy.review.cost}</dt>
                 <dd>
-                  <MixBar mix={mix} />
-                  <span className="sg-mix">{mixLine(mix)}</span>
+                  <span role="status" ref={current ? costLine : undefined} tabIndex={-1}>
+                    {cost.state === 'ready' ? copy.review.costOf(cost.usdc) : cost.state === 'loading' ? copy.review.costLoading : copy.review.costUnavailable}
+                  </span>
+                  {cost.state === 'unavailable' ? (
+                    <button
+                      type="button"
+                      className="sg-link"
+                      onClick={() => {
+                        // The button goes while the cost is read again: the focus stays on the line that will say it.
+                        costLine.current?.focus()
+                        onRetry()
+                      }}
+                    >
+                      {copy.review.retry}
+                    </button>
+                  ) : null}
                 </dd>
               </div>
-            ))}
-            <div className="sg-in d3">
-              <dt>{copy.review.cost}</dt>
-              <dd>
-                <span role="status" ref={current ? costLine : undefined} tabIndex={-1}>
-                  {cost.state === 'ready' ? copy.review.costOf(cost.usdc) : cost.state === 'loading' ? copy.review.costLoading : copy.review.costUnavailable}
-                </span>
-                {cost.state === 'unavailable' ? (
-                  <button
-                    type="button"
-                    className="sg-link"
-                    onClick={() => {
-                      // The button goes while the cost is read again: the focus stays on the line that will say it.
-                      costLine.current?.focus()
-                      onRetry()
-                    }}
-                  >
-                    {copy.review.retry}
-                  </button>
-                ) : null}
-              </dd>
-            </div>
-            <div className="sg-in d3">
-              <dt>{copy.review.later[0]}</dt>
-              <dd>{copy.review.later[1]}</dd>
-            </div>
-          </dl>
-          <p className="sg-note sg-in d3">{reviewNote(pick, now, after[pick])}</p>
-          {check.state === 'ready' && check.warning ? (
-            <p className="sg-note sg-warn" role="status" data-testid="strategies-warning">
-              {check.warning}.
-            </p>
-          ) : null}
-          {(check.state === 'ready' || check.state === 'loading') && check.terms ? (
-            <details className="sg-terms sg-in d3" data-testid="strategies-terms">
-              <summary>{copy.review.terms}</summary>
-              {check.terms.length ? (
-                <ul>
-                  {check.terms.map((line, i) => (
-                    <li key={i}>{line}.</li>
-                  ))}
-                </ul>
-              ) : (
-                <p>{copy.review.costLoading}</p>
-              )}
-            </details>
-          ) : null}
-          <div className="sg-acts sg-in d3">
+              <div>
+                <dt>{copy.review.later[0]}</dt>
+                <dd>{copy.review.later[1]}</dd>
+              </div>
+            </dl>
+            <p className="sg-note">{reviewNote(pick, now, after[pick])}</p>
+            {check.state === 'ready' && check.warning ? (
+              <p className="sg-note sg-warn" role="status" data-testid="strategies-warning">
+                {check.warning}.
+              </p>
+            ) : null}
+            {(check.state === 'ready' || check.state === 'loading') && check.terms ? (
+              <details className="sg-terms" data-testid="strategies-terms">
+                <summary>{copy.review.terms}</summary>
+                {check.terms.length ? (
+                  <ul>
+                    {check.terms.map((line, i) => (
+                      <li key={i}>{line}.</li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p>{copy.review.costLoading}</p>
+                )}
+              </details>
+            ) : null}
+          </div>
+          <div className="sg-foot">
             {error || check.state === 'refused' ? (
               <p className="sg-error" role="alert" ref={current ? alert : undefined} tabIndex={-1}>
                 {check.state === 'refused' ? check.message : error}
@@ -443,60 +409,38 @@ function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce 
         </div>
       ) : null,
     done: (current) => (
-      <div className="sg-title">
-        {heading(copy.done.title, current)}
-        <p className="sg-in d2">{copy.done.line}</p>
-        <div className="sg-go sg-in d3">
-          <button type="button" className="sign-btn" onClick={leave} data-testid="strategies-finish">
-            {copy.done.go[from]}
-          </button>
+      <div className="sg-scene is-done">
+        <Art>
+          <Figure of={pick ?? 'mix'} />
+        </Art>
+        <div className="sg-title">
+          {heading(copy.done.title, current)}
+          <p>{copy.done.line}</p>
+          <div className="sg-go">
+            <button type="button" className="sign-btn" onClick={leave} data-testid="strategies-finish">
+              {copy.done.go[from]}
+            </button>
+          </div>
         </div>
       </div>
     ),
   }
 
   return (
-    <div ref={stage} className="sg-stage" data-scene={scene} data-pick={pick ?? 'none'} data-closing={closing || undefined} inert={closing}>
+    <div className="sg-stage" data-scene={scene} data-pick={pick ?? 'none'} data-closing={closing || undefined} inert={closing}>
+      <StrategyGrains scene={scene} pick={pick} now={now} busy={busy || sending} />
       <button type="button" className="sg-close" onClick={leave} aria-label={copy.close}>
         <svg width="16" height="16" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" aria-hidden="true">
           <path d="M2 2l10 10M12 2L2 12" />
         </svg>
       </button>
-      <div className="sg-box">
-        <div aria-hidden="true">
-          <div className="sg-relief">
-            {RELIEF.map((d, i) => (
-              <svg key={i} viewBox="0 0 150 150">
-                <path d={d} />
-              </svg>
-            ))}
+      {SCENES.map((s) =>
+        s === scene || s === leaving ? (
+          <div key={s} className="sg-words" data-words={s} data-out={s !== scene || undefined} inert={s !== scene}>
+            {words[s](s === scene)}
           </div>
-          {scene === 'done' ? (
-            <div className="sg-water">
-              <svg className="sg-ripples" viewBox="-1 -1 2 2">
-                <circle r="1" />
-                <circle r="1" />
-              </svg>
-            </div>
-          ) : null}
-          {STRATEGIES.map((s) => (
-            <i key={s} className="sg-ring" data-ring={s} />
-          ))}
-          <Stone role="vault" shape="large" />
-          <Stone role="mix-large" shape="large" />
-          <Stone role="mix-small" shape="small" />
-          <Grains of="vault" n={5} />
-          <Grains of="mix" n={3} />
-          {scene === 'done' ? <img className="sg-seal" src={SEAL} width={64} height={64} alt="" /> : null}
-        </div>
-        {SCENES.map((s) =>
-          s === scene || s === leaving ? (
-            <div key={s} className="sg-words" data-words={s} data-out={s !== scene || undefined} inert={s !== scene}>
-              {words[s](s === scene)}
-            </div>
-          ) : null,
-        )}
-      </div>
+        ) : null,
+      )}
     </div>
   )
 }

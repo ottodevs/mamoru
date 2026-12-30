@@ -99,16 +99,20 @@ owner picks another.
   good when the owner chooses or taps `Keep my pools`. That tap is stored per account on the server, apart from the
   choices, and is not one. Leaving the stage before the approval (ST-11) keeps the notice.
 - **ST-11** The flow is one full-screen stage with four scenes: the introduction (strategies exist, more to come), the
-  choice, the review and the farewell. The choice shows each strategy with one line, the shapes of the ones to come and
-  `Keep my pools`. The facts of a strategy open only once it is picked: the vault by name, its rate of the last 30 days as the
-  app reads it (left out when it was not read) and its terms; for `70 / 30`, the two parts and that nothing is traded. The
+  choice, the review and the farewell. The choice shows each strategy with one line, says that more are on the way where
+  there is room for it, and offers `Keep my pools`. The facts of a strategy show only once it is picked, in the same rows and the same
+  order for both: the rate of the last 30 days as the app reads it and the part of the capital it is on (left out of both when
+  it was not read), the vault by name, the bitcoin held, and the lock-up. The
   review shows the mix now and after, the cost, where to change it later, that the pools close for good when there are
   any, what can go wrong in one line, and the approval. The approval is held and let go; a keyboard, a screen reader and
   reduced motion press it once. Every scene can be left without choosing. From `Change` (ST-14) it opens on the choice,
-  and `Keep my pools` is there only while the account has made no choice. Nothing is picked beforehand. The two stones of
-  the mark carry the meaning and stay on stage from the first scene to the last: one for `100% vault`, two for `70 / 30`,
-  where the small one covers 30 % of the ink. With reduced motion the scenes change with no movement. The stage works by
-  keyboard and at 320 px wide.
+  and `Keep my pools` is there only while the account has made no choice. Nothing is picked beforehand; `Continue` pressed
+  with nothing picked says so. A drawing carries the meaning from the first scene to the last (otto/mamoru#661): a thousand
+  grains are the whole capital, each one takes the same area, and the shares are written in it, `70%` in the middle and `30%`
+  beside the ring. Both strategies are drawn before one is picked. The review starts from the mix of today, and the hold
+  gathers the grains into the strategy. No part of the Mamoru mark is used to express a strategy or a share. Every share in
+  the drawing is also in the words. With reduced motion there is one still drawing for each scene. The stage works by
+  keyboard, at 320 px wide, on a phone on its side and with the text at 200 %.
 - **ST-12** No screen calls a strategy temporary or provisional, promises a date for the next ones, or promises a
   result. The vault is "safer", never "safe" or "without risk". The `70 / 30` review says that the mix moves with the price
   of bitcoin.

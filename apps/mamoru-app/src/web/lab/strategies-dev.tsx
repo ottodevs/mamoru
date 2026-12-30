@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { StrategiesNotice, StrategyRow } from '../components/strategies-notice.tsx'
-import { Strategies, type StrategyScene } from '../components/strategies.tsx'
-import { STRATEGIES, strategiesCopy, type Mix, type StrategyCost, type StrategyId, type StrategyVault } from '../lib/strategies.ts'
+import { Strategies } from '../components/strategies.tsx'
+import { STRATEGIES, strategiesCopy, type Mix, type StrategyCost, type StrategyId, type StrategyScene, type StrategyVault } from '../lib/strategies.ts'
 
 // otto/mamoru#617: the strategies stage with fixture data, in the component catalogue and, with VITE_FIXTURES=1, alone at
 // /dev/strategies. There, ?scene=choose&pick=mix opens it on one scene (strategies.pw.ts uses it). Nothing is signed or sent.
