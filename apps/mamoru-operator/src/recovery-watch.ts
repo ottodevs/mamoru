@@ -56,8 +56,13 @@ export type WatchedRecovery = {
   endedIn?: EndEvent
   /** That event is final, by two independent providers: no later read opens it again, nor says another end. */
   final?: true
-  /** The transaction of an end that two independent providers do not have: not taken again until they do. */
-  denied?: string
+  /** When that event was found: the day it has to be confirmed in starts then, however long the request was gone. */
+  foundAt?: string
+  /**
+   * The transactions of ends that two independent providers do not have, the last RECOVERY_DENIED_KEPT of them. From the first one on, no end is taken from
+   * this operator's node alone, one that fell out of here neither.
+   */
+  denied?: string[]
   /** That it was seen to wait after its end was final was told, once. */
   after?: true
   /** An end that was told of it, in a block that was replaced since, and when that was seen. */
@@ -79,8 +84,17 @@ const sameRequest = (e: WatchedRecovery, r: RecoveryRequest) => e.executeAfter =
 /** Still to be read: it waits, or it is gone and how it ended is not known. */
 export const openEntry = (e: Pick<WatchedRecovery, 'status'>): boolean => e.status === 'pending' || e.status === 'ended'
 
-/** How long after its end an entry's block is asked about: far more than a chain takes to have it final. */
+/** How long after its end was found an entry's block is asked about: far more than a chain takes to have it final. */
 export const RECOVERY_FINAL_ASK_MS = 24 * 60 * 60_000
+
+/** Since when its end is known, and not only that it was gone. */
+export const endKnown = (e: Pick<WatchedRecovery, 'endedAt' | 'foundAt'>): number => Date.parse(e.foundAt ?? e.endedAt!)
+
+/** How many denied ends are kept of one request, so that a search goes on past them. */
+export const RECOVERY_DENIED_KEPT = 50
+export const alsoDenied = (denied: readonly string[] = [], tx: string): string[] => [...denied.filter((x) => x !== tx), tx].slice(-RECOVERY_DENIED_KEPT)
+
+const firstLine = (e: unknown): string => (e instanceof Error ? e.message.split('\n')[0]! : String(e))
 
 /** The module's events about a request: that it landed, that it was cancelled, that it changed the owners. */
 export const RECOVERY_EVENTS = (['RecoveryExecuted', 'RecoveryCanceled', 'RecoveryFinalized'] as const).map((name) => getAbiItem({ abi: socialRecoveryModuleAbi, name }))
@@ -93,35 +107,62 @@ export const RECOVERY_EVENTS_UNMARKED_S = 3600
 /** Blocks one question for events spans, which every provider of these chains takes, and how many of them one pass makes, for all its searches. */
 export const RECOVERY_EVENTS_PAGE = 1_000
 export const RECOVERY_EVENTS_PAGES = 25
-/** How often a search that got to its end without what it looks for is made again from its start: what a node left out is asked for again. */
+/**
+ * How long after a search got to its end without what it looks for the blocks from its start to the first one that no longer had the request are read again, for
+ * what a node left out: the event is in no later one, so this does not grow with time. After half of what they span when that is more than an hour.
+ */
 export const RECOVERY_EVENTS_AGAIN_MS = 60 * 60_000
+/** Passes after which a search that nobody asks for is forgotten. */
+const RECOVERY_EVENTS_FORGET = 60
 
 export type ModuleEvent = { address: Address; eventName?: string; args?: { wallet?: Address; nonce?: bigint; executeAfter?: bigint }; blockNumber: bigint | null; blockHash: Hex | null; transactionHash: Hex | null }
 
-type Search = { from: number; next: number; events: ModuleEvent[]; /** When it last got to its end. */ whole?: number; asked: number; turn: number }
+type Search = {
+  from: number
+  /** The block that no longer had the request when this was first asked for. */
+  until: number
+  next: number
+  /** Where the new blocks go on from: RECOVERY_EVENTS_MARGIN_S before the last one that was read. */
+  fresh: number
+  /** In the order of their blocks, and only of those that were read since the search last went back over them. */
+  events: ModuleEvent[]
+  /** When it got to its end, all of it read. */
+  whole?: number
+  /** The last pass that it was asked in, and the last one that asked a page for it, whether it came or not. */
+  asked: number
+  turn: number
+  /** The pages it lacked the last time, and those kept for it in this pass. */
+  lacks: number
+  pages: number
+}
 
 /**
- * The events of a Safe on a recovery module, a page at a time, and RECOVERY_EVENTS_PAGES of them a pass whoever asks. A search that does
- * not get to its end goes on after its last good page the next time. One that did is asked for the blocks since, and all of it again
- * after RECOVERY_EVENTS_AGAIN_MS.
+ * The events of a Safe on a recovery module, a page at a time, RECOVERY_EVENTS_PAGES of them a pass for everyone who asks here. One queue: a pass
+ * begins by dealing its pages one by one among the searches of the last one that lacked some, whoever has waited longest first, and new ones have the rest.
+ * So who asks first gets no more. A search goes on after its last good page.
  */
 export class RecoveryEvents {
   private readonly searches = new Map<string, Search>()
-  private pass = 1
   private left = RECOVERY_EVENTS_PAGES
-  /** `blocks`: how many this chain makes in that many seconds. */
+  /** Which pass it is. What is asked one at a time takes its turn by it. */
+  pass = 0
+  /** `blocks`: how many this chain makes in that many seconds, a whole number of each. */
   constructor(private readonly client: Pick<PublicClient, 'getLogs' | 'getBlock'>, private readonly blocks: (seconds: number) => number, private readonly now: () => number = Date.now) {}
 
-  /** A new pass: its pages, and without the searches that nobody asks for any more. */
   begin(): void {
-    for (const [key, s] of this.searches) if (this.now() - s.asked > RECOVERY_EVENTS_AGAIN_MS) this.searches.delete(key)
+    const queue = [...this.searches.values()].filter((s) => s.asked === this.pass).sort((a, b) => a.turn - b.turn)
     this.pass++
     this.left = RECOVERY_EVENTS_PAGES
-  }
-
-  /** The pass that last read a page for it, 0 for none: the one that has waited longest goes first. */
-  turn(key: string): number {
-    return this.searches.get(key)?.turn ?? 0
+    for (const [key, s] of this.searches) {
+      s.pages = 0
+      if (this.pass - s.asked > RECOVERY_EVENTS_FORGET) this.searches.delete(key)
+    }
+    const lacks = (s: Search) => s.pages < s.lacks
+    for (let i = 0; this.left > 0 && queue.some(lacks); i = (i + 1) % queue.length) {
+      if (!lacks(queue[i]!)) continue
+      queue[i]!.pages++
+      this.left--
+    }
   }
 
   /** The margin before a block. */
@@ -132,55 +173,67 @@ export class RecoveryEvents {
   /** A block from before that time less the margin, looked for back from `to` by the time of what is there. */
   async before(ms: number, to: { block: number; time: number }): Promise<number> {
     let { block, time } = to
+    const since = Math.floor(ms / 1000) - RECOVERY_EVENTS_MARGIN_S
     for (let i = 0; i < 20; i++) {
-      const late = time - (ms / 1000 - RECOVERY_EVENTS_MARGIN_S)
-      if (late <= 0 || block === 0) return block
-      block = Math.max(block - this.blocks(Math.max(late, RECOVERY_EVENTS_MARGIN_S)), 0)
+      if (time <= since || block === 0) return block
+      block = Math.max(block - this.blocks(Math.max(time - since, RECOVERY_EVENTS_MARGIN_S)), 0)
       time = Number((await this.client.getBlock({ blockNumber: BigInt(block) })).timestamp)
     }
     throw new Error(`no block from before ${new Date(ms).toISOString()} was found`)
   }
 
   /**
-   * What `pick` finds in the events of a Safe on a module, up to the block `to`, or why nothing, with the ones that were read. `key`: whose search it
-   * is. `from`: asked for when it starts.
+   * The end that `pick` finds in the events of a Safe on a module, up to the block `to`, or why none, with the events that were read. `of`: the request
+   * it is for, and where it was last seen to wait. `from`: asked for when it starts. Asked again after it found one, which did not stay then, it goes on from a little before that one.
    */
-  async find<T extends object>(key: string, of: { module: Address; safe: Address; from: () => Promise<number>; to: number }, pick: (events: readonly ModuleEvent[]) => T | null): Promise<{ found: T } | { why: string; events: readonly ModuleEvent[] }> {
-    const said = (e: unknown) => (e instanceof Error ? e.message.split('\n')[0]! : String(e))
+  async find(where: { module: Address; safe: Address; of: string; from: () => Promise<number>; to: number }, pick: (events: readonly ModuleEvent[]) => RecoveryEnd | null): Promise<{ found: RecoveryEnd } | { why: string; events: readonly ModuleEvent[] }> {
+    const key = `${where.safe} ${where.module} ${where.of}`
     let s = this.searches.get(key)
-    if (!s || (s.whole !== undefined && this.now() - s.whole >= RECOVERY_EVENTS_AGAIN_MS)) {
+    if (!s) {
       try {
-        const from = await of.from()
-        s = { from, next: from, events: [], asked: 0, turn: s?.turn ?? 0 }
+        const from = await where.from()
+        s = { from, until: where.to, next: from, fresh: from, events: [], asked: 0, turn: 0, lacks: 1, pages: 0 }
       } catch (e) {
-        return { why: `where to read its events from is not known: ${said(e)}`, events: [] }
+        return { why: `where to read its events from is not known: ${firstLine(e)}`, events: [] }
       }
       this.searches.set(key, s)
     }
-    s.asked = this.now()
-    // The last blocks once more: a node can be behind on them, and a reorg changes them.
-    if (s.whole !== undefined) s.next = Math.max(s.from, this.margin(s.next))
-    s.events = s.events.filter((l) => Number(l.blockNumber) < s!.next)
-    while (s.next <= of.to) {
-      if (this.left <= 0) return { why: `its events are read up to block ${s.next - 1} of ${of.to}, and the rest in the next passes`, events: s.events }
-      this.left--
-      const end = Math.min(s.next + RECOVERY_EVENTS_PAGE - 1, of.to)
-      try {
-        const page: readonly ModuleEvent[] = await this.client.getLogs({ address: of.module, events: RECOVERY_EVENTS, fromBlock: BigInt(s.next), toBlock: BigInt(end) })
-        s.events.push(...page.filter((l) => isAddressEqual(l.address, of.module) && !!l.args?.wallet && isAddressEqual(l.args.wallet, of.safe)))
-      } catch (e) {
-        return { why: `its events were not read from block ${s.next} on: ${said(e)}`, events: s.events }
-      }
-      s.next = end + 1
-      s.turn = this.pass
-      const found = pick(s.events)
-      if (found) {
-        this.searches.delete(key)
-        return { found }
-      }
+    if (s.whole !== undefined && this.now() - s.whole >= Math.max(1, (s.until - s.from) / this.blocks(7200)) * RECOVERY_EVENTS_AGAIN_MS) {
+      const { until } = s
+      s.next = s.from
+      s.events = s.events.filter((l) => Number(l.blockNumber) > until)
+      delete s.whole
     }
-    s.whole ??= this.now()
-    return { why: `no event of it in blocks ${s.from} to ${of.to}`, events: s.events }
+    s.asked = this.pass
+    while (s.next <= where.to) {
+      const start = s.next
+      const end = Math.min(start + RECOVERY_EVENTS_PAGE - 1, where.to)
+      s.lacks = Math.ceil((where.to - start + 1) / RECOVERY_EVENTS_PAGE)
+      if (s.pages > 0) s.pages--
+      else if (this.left > 0) this.left--
+      else return { why: `its events are read up to block ${start - 1} of ${where.to}, and the rest in the next passes`, events: s.events }
+      s.turn = this.pass
+      try {
+        const page: readonly ModuleEvent[] = await this.client.getLogs({ address: where.module, events: RECOVERY_EVENTS, fromBlock: BigInt(start), toBlock: BigInt(end) })
+        const mine = page.filter((l) => isAddressEqual(l.address, where.module) && !!l.args?.wallet && isAddressEqual(l.args.wallet, where.safe))
+        s.events = [...s.events.filter((l) => Number(l.blockNumber) < start), ...mine, ...s.events.filter((l) => Number(l.blockNumber) > end)]
+      } catch (e) {
+        return { why: `its events were not read from block ${start} on: ${firstLine(e)}`, events: s.events }
+      }
+      const { events } = s
+      const found = pick(events)
+      s.next = end < s.until ? end + 1 : Math.max(end + 1, s.fresh)
+      if (!found && end < where.to) continue
+      // From a little before the end, or the last block, the next time: a node can be behind there, and a reorg changes it. What was read from there
+      // on is read again before it counts: the margin can be longer than a page.
+      s.next = s.fresh = Math.max(s.from, this.margin(found ? found.in.block : end + 1))
+      s.events = events.filter((l) => Number(l.blockNumber) < s.next)
+      s.lacks = found ? 0 : 1
+      if (found) return { found }
+      s.whole ??= this.now()
+      return { why: `no event of it in blocks ${s.from} to ${where.to}`, events }
+    }
+    return { why: `no event of it in blocks ${s.from} to ${where.to}`, events: s.events }
   }
 }
 
@@ -225,7 +278,7 @@ export function ownersAgainst(e: WatchedRecovery, how: RecoveryEnd['how'], r: Ex
 
 /** Its end does not stand, by the chain or by who else was asked: open again, until a read and its events say what is true now. */
 export function undoEnd(e: WatchedRecovery, nowMs: number): WatchedRecovery {
-  const { endedAt: _, endedIn: __, ...rest } = e
+  const { endedAt: _, endedIn: __, foundAt: ___, ...rest } = e
   return { ...rest, status: 'pending', undone: { told: e.status as RecoveryEnd['how'], at: new Date(nowMs).toISOString() } }
 }
 
@@ -250,7 +303,7 @@ export function stepWatch(
   const events: WatchEvent[] = []
   let changed = false
   // Ended entries are dropped once old enough, whatever the read says.
-  const kept = next.filter((e) => openEntry(e) || !e.endedAt || at.nowMs - Date.parse(e.endedAt) < RECOVERY_WATCH_KEEP_MS)
+  const kept = next.filter((e) => openEntry(e) || !e.endedAt || at.nowMs - endKnown(e) < RECOVERY_WATCH_KEEP_MS)
   if (kept.length !== next.length) {
     next = kept
     changed = true
@@ -311,7 +364,7 @@ export function stepWatch(
       }
     }
     Object.assign(was, { status: 'pending', recoveryNonce: read.recoveryNonce.toString(), ...(seenIn ? { waitedIn: seenIn } : {}) })
-    for (const k of ['endedAt', 'endedIn', 'final', 'after'] as const) delete was[k]
+    for (const k of ['endedAt', 'endedIn', 'foundAt', 'final', 'after'] as const) delete was[k]
     events.push({ kind: 'waits again', entry: { ...was } })
     return { next, events, changed: true }
   }
@@ -426,14 +479,14 @@ export type RecoveriesView = {
   /** `checkedAt`: the last full read of that Safe on the entry's module that succeeded, this boot (null before one); for a pending entry it is when the chain last showed it pending. */
   requests: ReportedEntry[]
 }
-export type ReportedEntry = Omit<WatchedRecovery, 'status' | 'waitedIn' | 'undone' | 'denied' | 'after'> & { status: Exclude<WatchedRecovery['status'], 'ended'>; accountKey: string; checkedAt: string | null }
+export type ReportedEntry = Omit<WatchedRecovery, 'status' | 'waitedIn' | 'undone' | 'denied' | 'after' | 'foundAt'> & { status: Exclude<WatchedRecovery['status'], 'ended'>; accountKey: string; checkedAt: string | null }
 
 /**
  * An entry as the Worker is told it. One that is gone and not known how still waits for it: its notice and its card stay, dated by the
  * last read that showed it waiting, which the Worker has. The date of an end that did not stay is what opens again a row it closed.
  */
 export function reportedEntry(e: WatchedRecovery, accountKey: string, checkedAt: string | null): ReportedEntry {
-  const { waitedIn: _, denied: __, after: ___, undone, status, endedAt, ...rest } = e
+  const { waitedIn: _, denied: __, after: ___, foundAt: ____, undone, status, endedAt, ...rest } = e
   if (status === 'pending') return { ...rest, status, accountKey, checkedAt: undone?.at ?? checkedAt }
   if (status === 'ended') return { ...rest, status: 'pending', accountKey, checkedAt: undone?.at ?? null }
   return { ...rest, status, ...(endedAt === undefined ? {} : { endedAt }), accountKey, checkedAt }

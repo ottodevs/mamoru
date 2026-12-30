@@ -33,7 +33,7 @@ import {
 } from '@mamoru/account/guardian/recovery'
 import { SIGNER_FACTORY, SIGNER_FACTORY_CODEHASH, type PasskeyOwner } from '@mamoru/account/passkey-owner'
 import { BackupOwnerRefusal } from './backup-owner.ts'
-import { endOfNonce, RECOVERY_EVENTS, RecoveryEvents, type ModuleEvent } from './recovery-watch.ts'
+import { endOfNonce, RECOVERY_EVENTS, RecoveryEvents, type ModuleEvent, type RecoveryEnd } from './recovery-watch.ts'
 import { witnessProblem, WITNESSES_NEEDED, WITNESS_MS, type RecoveryWitnesses } from './recovery-witnesses.ts'
 
 /** How long a prepared request can be signed by the file. */
@@ -188,8 +188,13 @@ export type RecoveryRecord = {
   finalBlock?: number
   /** RC-33: the last state the Worker answered it applied; told again on every pass until it is this record's. */
   told?: RecoveredState
-  /** What two independent providers said last that a final block does not show (`deniedKey`): not taken again, whatever it is, before two of them say it. */
-  denied?: string
+  /**
+   * That two independent providers said of an end of this attempt that a final block does not show it: from then on none is taken from this operator's node
+   * alone. `block`: the highest such block. `cancels`: the transactions of the cancels among them (`alsoDenied`), which the search goes on past.
+   */
+  denied?: { block: number; cancels: string[] }
+  /** That others hold the Safe was final, by two independent providers. Whatever is seen after it, they say as well at a later final block, or it is still so. */
+  taken?: true
   /** When an end that nothing settled was last told: one that they denied, or one with no event. Told again every day, until the chain says more. */
   toldAt?: string
   /** A request in doubt already reported to ops (kept across restarts, so the alert is sent once). */
@@ -313,8 +318,6 @@ const headerProblem = async (client: PublicClient, r: TransactionReceipt): Promi
   const { hash } = await client.getBlock({ blockNumber: r.blockNumber })
   return hash?.toLowerCase() === r.blockHash.toLowerCase() ? null : `its receipt says block ${r.blockNumber}, ${r.blockHash}, and that block is ${hash}`
 }
-/** Which block, and what it showed, for one that two independent providers deny. */
-export const deniedKey = (s: Pick<SeenAt, 'kind' | 'hash'>): string => `${s.kind} ${s.hash}`
 /** Whether the node knows a transaction that has no receipt there. A read that failed throws. */
 const knows = async (client: PublicClient, hash: Hex): Promise<boolean> => {
   try {
@@ -601,8 +604,8 @@ export class GuardianRecoveryRelay {
    * our own, by its receipt, before the head. A block that is finally another one sends the record back to the start: a
    * finalize it took with it, and that is mined nowhere else, is sent again. While one has no outcome the Safe is read in the
    * very block where its nonce was seen unspent, so what is there is not its doing, and that only sends it again, or shows the
-   * recovery done: that it was cancelled, or that others hold the Safe, ends nothing until the nonce is spent and final. What two
-   * providers denied is not taken again from this operator's node alone: the rest is asked instead.
+   * recovery done: that it was cancelled, or that others hold the Safe, ends nothing until the nonce is spent and final. Once two
+   * providers denied an end, none is taken from this operator's node alone (`take`).
    *
    * `keep`: what the record has to say of our finalizes from now on, on disk when it returns; null once none of them can be
    * mined any more. Called with a new one before it leaves (a throw there sends nothing).
@@ -661,17 +664,13 @@ export class GuardianRecoveryRelay {
     // ended. The new passkey may have been the one owner before, and a node far behind still shows that.
     const how = this.endedAs(rec, { owners: r.owners, nonce: r.recoveryNonce, waits: !!r.request })
     const landed = how !== 'before'
-    const take = async (step: RecoveryStep): Promise<RecoveryStep> => {
-      const no = step.kind === 'seen' ? await this.stillDenied(rec, step.seen) : null
-      return no === null || step.kind !== 'seen' ? step : { kind: 'unread', why: `that it is ${step.seen.kind} in block ${step.seen.block} was denied: ${no}` }
-    }
-    if (how === 'done') return take({ kind: 'seen', seen: this.seenAt('done', block, r.owners) })
+    if (how === 'done') return this.take(rec, { kind: 'seen', seen: this.seenAt('done', block, r.owners) })
     if (plan.kind === 'none' || plan.kind === 'done') {
       const has = (o: string) => r.owners.some((x) => isAddressEqual(x, getAddress(o)))
       const known = has(rec.owner) || rec.ownersBefore.some(has)
       if (landed && again) return { kind: 'unread', why: `nothing is settled before the nonce ${again.nonce} of our finalize ${again.txs.at(-1)} is spent: in block ${block.number} no request waits and the owners are ${r.owners.join(',')}`, ...(known ? {} : { others: r.owners }) }
       if (how === 'cancelled') return this.cancelledAt(rec, block, r.owners)
-      if (how !== 'before' && how !== 'waits') return take({ kind: 'seen', seen: this.seenAt(how, block, r.owners) })
+      if (how !== 'before' && how !== 'waits') return this.take(rec, { kind: 'seen', seen: this.seenAt(how, block, r.owners) })
       const at = Number(block.number)
       const others = known ? {} : { others: r.owners }
       // With the nonce unmoved this read is behind the request (a lagging node, a reorg) or the request never landed: a
@@ -707,7 +706,7 @@ export class GuardianRecoveryRelay {
       },
       again && { nonce: again.nonce, beside: again.txs as Hex[] },
     )
-    return take(await this.mined(rec, sent.hash, sent.receipt))
+    return this.take(rec, await this.mined(rec, sent.hash, sent.receipt))
   }
 
   /** `minedAt` of a receipt of this operator's own node, once that node has the block the receipt names at its number. */
@@ -749,28 +748,48 @@ export class GuardianRecoveryRelay {
 
   /** Cancelled by the module's own event, in the block of that event. The owners alone do not say it: they are those of now, not of the end. */
   private async cancelledAt(rec: RecoveryRecord, block: Head, owners: Address[]): Promise<RecoveryStep> {
-    const [safe, module, nonce] = [getAddress(rec.safe) as Address, getAddress(rec.module ?? RECOVERY_MODULE) as Address, BigInt(rec.recoveryNonce)]
-    const cancel = (events: readonly ModuleEvent[], denied: boolean): SeenAt | null => {
-      const end = endOfNonce(events.filter((l) => l.eventName === 'RecoveryCanceled' && !!l.blockHash && (rec.denied === deniedKey({ kind: 'cancelled', hash: l.blockHash })) === denied), { module, safe, nonce })
-      return end && { ...this.seenAt('cancelled', { number: BigInt(end.in.block), hash: end.in.hash as Hex }, owners), tx: end.in.tx }
-    }
+    const of = { safe: getAddress(rec.safe) as Address, module: getAddress(rec.module ?? RECOVERY_MODULE) as Address, nonce: BigInt(rec.recoveryNonce) }
+    const seen = (end: RecoveryEnd): SeenAt => ({ ...this.seenAt('cancelled', { number: BigInt(end.in.block), hash: end.in.hash as Hex }, owners), tx: end.in.tx })
     // A record of a version that kept no such block had not ended when it was asked for.
     const from = async () => (rec.openIn !== undefined ? this.events.margin(rec.openIn) : this.events.before(Date.parse(rec.requestedAt), { block: Number(block.number), time: Number(block.timestamp) }))
-    const said = await this.events.find(`${safe} ${module} ${nonce}`, { module, safe, from, to: Number(block.number) }, (events) => cancel(events, false))
-    let seen = 'found' in said ? said.found : null
-    if (!seen && 'events' in said) {
-      // The one that two providers denied, asked apart.
-      seen = cancel(said.events, true)
-      const no = seen && (await this.stillDenied(rec, seen))
-      const other = endOfNonce(said.events, { module, safe, nonce })
-      if (!seen || no) return { kind: 'unsaid', owners, why: no ? `the event of a cancel in block ${seen!.block} is not confirmed: ${no}` : other ? `its event in block ${other.in.block} says that it was ${other.how}` : said.why }
+    const said = await this.endByEvents(this.events, { ...of, of: `${of.nonce} ${rec.openIn}`, from, to: Number(block.number) }, rec.denied?.cancels, (events) => endOfNonce(events.filter((l) => l.eventName === 'RecoveryCanceled'), of))
+    if ('why' in said) {
+      if (said.no) return { kind: 'denied', seen: seen(said.no), why: said.why }
+      const other = endOfNonce(said.events, of)
+      return { kind: 'unsaid', owners, why: other ? `its event in block ${other.in.block} says that it was ${other.how}` : said.why }
     }
     // Others held it at a later block than any cancel of this one, and that is final: who holds it now is for two providers to say.
-    if (rec.state === 'taken' && this.deps.witnesses() !== 'none') {
-      const { yes, no, all } = await this.endSaid(rec, 'cancelled', undefined, rec.finalBlock)
-      if (yes.length < WITNESSES_NEEDED || yes.length <= no.length) return { kind: 'unread', why: `others held it at block ${rec.finalBlock}, and that an owner from before is back at a later final one is not confirmed by ${WITNESSES_NEEDED} independent providers (${all})` }
+    if ((rec.taken || rec.state === 'taken') && this.deps.witnesses() !== 'none') {
+      const back = await this.saidLater(rec, 'cancelled', owners)
+      if ('why' in back) return { kind: 'unread', why: `others held it at block ${rec.finalBlock}, and that an owner from before is back is not known: ${back.why}` }
     }
-    return { kind: 'seen', seen: seen! }
+    return { kind: 'seen', seen: seen(said.found) }
+  }
+
+  /**
+   * How a request ended by its events, as `find`, past those that two independent providers did not have (`denied`). From the first of these on none
+   * is taken before two of them have it: the one just found, or one of those, in turns. `no`: they do not have the one just found.
+   */
+  async endByEvents(search: RecoveryEvents, where: Parameters<RecoveryEvents['find']>[0], denied: readonly string[] | undefined, pick: Parameters<RecoveryEvents['find']>[1]): Promise<{ found: RecoveryEnd } | { why: string; events: readonly ModuleEvent[]; no?: RecoveryEnd }> {
+    const but = (events: readonly ModuleEvent[]) => events.filter((l) => !denied?.includes(l.transactionHash ?? ''))
+    const said = await search.find(where, (events) => pick(but(events)))
+    if (!denied) return said
+    const no = 'found' in said ? said.found : undefined
+    const rest = 'found' in said ? { why: `two independent providers do not have the event of its end in block ${said.found.in.block}`, events: [] } : { why: said.why, events: but(said.events) }
+    const tx = no?.in.tx ?? denied[search.pass % denied.length]
+    try {
+      const found = tx && pick((await this.toldEvents(tx as Hex, no && BigInt(no.in.block))) ?? [])
+      return found ? { found } : { ...rest, ...(no ? { no } : {}) }
+    } catch (e) {
+      return { ...rest, why: `${rest.why}: ${firstLine(e)}` }
+    }
+  }
+
+  /** The modules' events in a transaction, by the receipt that two independent providers give of it; null: they have none. Throws while that is not known. */
+  async toldEvents(tx: Hex, final?: bigint): Promise<ModuleEvent[] | null> {
+    const { receipt, why } = await this.toldBy([tx], final)
+    if (why !== null) throw new Error(why)
+    return receipt ? (parseEventLogs({ abi: RECOVERY_EVENTS, logs: receipt.logs }) as unknown as ModuleEvent[]) : null
   }
 
   /**
@@ -803,9 +822,25 @@ export class GuardianRecoveryRelay {
     return said.kind === seen.kind && said.hash.toLowerCase() === seen.hash.toLowerCase() ? null : `the receipt of our finalize ${receipt.transactionHash} is another one at ${WITNESSES_NEEDED} independent providers: ${said.kind} in block ${said.block}`
   }
 
-  /** Null: this can be taken, for what comes next to confirm. Why not: two providers denied that very block, and two do not say it now. */
-  private async stillDenied(rec: RecoveryRecord, seen: SeenAt): Promise<string | null> {
-    return rec.denied === deniedKey(seen) ? this.denied(rec, seen).catch(firstLine) : null
+  /**
+   * What this operator's node shows, as it can be taken: as it is while no end of this attempt was denied, and from then on only what two independent providers
+   * say as well. The receipt, in a block that is final for them; or that the Safe is so at a later final block, for the head is another block each time.
+   */
+  private async take(rec: RecoveryRecord, step: RecoveryStep): Promise<RecoveryStep> {
+    if (step.kind !== 'seen' || !rec.denied) return step
+    const { kind, block, tx, owners } = step.seen
+    const later = tx ? null : await this.saidLater(rec, kind, owners as Address[])
+    if (later && 'seen' in later) return { ...step, seen: later.seen }
+    const why = later ? later.why : await this.denied(rec, step.seen).catch(firstLine)
+    return why === null ? step : { kind: 'unread', why: `that it is ${kind} in block ${block} is not taken from this node alone, for an end of it was denied before: ${why}` }
+  }
+
+  /** That it ended as `kind` by two independent providers, and more than say otherwise, each in a block that is final for it and later than what is known: in the older of theirs, which the others have too. */
+  private async saidLater(rec: RecoveryRecord, kind: SeenAt['kind'], owners: Address[]): Promise<{ seen: SeenAt } | { why: string }> {
+    const after = Math.max(rec.finalBlock ?? 0, rec.denied?.block ?? 0)
+    const { yes, no, all } = await this.endSaid(rec, kind, undefined, after)
+    if (yes.length < WITNESSES_NEEDED || yes.length <= no.length) return { why: `that it is ${kind} at a final block after ${after} is not confirmed by ${WITNESSES_NEEDED} independent providers (${all})` }
+    return { seen: this.seenAt(kind, yes.map((y) => y.block).reduce((a, b) => (b.number < a.number ? b : a)), owners) }
   }
 
   /** Who says that this recovery ended as `kind`, each by its own reads: in `at`, or in the block each has as final, later than `after`. `yes` has those. */
@@ -831,12 +866,8 @@ export class GuardianRecoveryRelay {
   /** This recovery done, whoever finished it, by two independent providers, each in a block that is final for it. Null: they do not say so. */
   private async doneSomewhere(rec: RecoveryRecord): Promise<RecoveryStep | null> {
     if (this.deps.witnesses() === 'none') return null
-    const { yes } = await this.endSaid(rec, 'done').catch(() => ({ yes: [] }))
-    if (yes.length < WITNESSES_NEEDED) return null
-    // The older of them: whoever has the later one has it as well.
-    const { block } = yes.reduce((a, b) => (b.block.number < a.block.number ? b : a))
-    const seen = this.seenAt('done', block, [getAddress(rec.owner) as Address])
-    return (await this.stillDenied(rec, seen)) === null ? { kind: 'seen', seen } : null
+    const said = await this.saidLater(rec, 'done', [getAddress(rec.owner) as Address]).catch(() => null)
+    return said && 'seen' in said ? { kind: 'seen', seen: said.seen } : null
   }
 
   /** The latest block, whole: a state is asked of it by its hash. */
@@ -860,13 +891,14 @@ export class GuardianRecoveryRelay {
     const { missed, spent, ...rest } = f
     // What one did before the block that is final already is under it. It is not dropped for that: whoever says so can be wrong.
     const tells = (r: TransactionReceipt) => r.blockNumber >= BigInt(rec.finalBlock ?? 0)
-    /** Whether they denied the receipt that this operator's node has of one of them. */
+    /** Whether this operator's node is alone with the receipt that it has of one of them (`take`). */
     let alone = false
     for (const hash of txs) {
       const receipt = await ownReceipt(this.deps.client, hash)
       if (!receipt || !tells(receipt)) continue
-      const step = await this.mined(rec, hash, receipt)
-      if (step.kind !== 'seen' || (await this.stillDenied(rec, step.seen)) === null) return step
+      const mined = await this.mined(rec, hash, receipt)
+      const step = await this.take(rec, mined)
+      if (mined.kind !== 'seen' || step.kind === 'seen') return step
       alone = true
     }
     const base = alone && missed ? { ...rest, missed } : rest
