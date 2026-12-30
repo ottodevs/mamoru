@@ -145,7 +145,7 @@ export function strategyGate(operatorFetch: OperatorFetch) {
     const { origin, rpId } = site(c)
     // The same credential, as a sign-in reads it: its key and its counter. And the Safe's owners as two providers say now,
     // which a sign-in asks for only when they changed: this is about money, so it always does.
-    const { signer, unread } = await signerOf(c, a.credentialId, true)
+    const { signer, unread } = await signerOf(c, a.credentialId, 'always')
     const notRead = () => apiError(c, 503, 'Mamoru could not read who approves for your account just now. Nothing changed. Try again.', 'SIGNER_NOT_READ')
     if (unread) return notRead()
     if (!signer || signer.row.account_key !== row.account_key) return cannotApprove(c)

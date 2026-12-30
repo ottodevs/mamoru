@@ -62,9 +62,9 @@ signIn.post('/signin', async (c) => {
 
   // From here on every request does the same work whatever is wrong with it (owner-assertion.ts): the account row is
   // read and verifyOwner runs, and the outcome is decided at the end.
-  // otto/mamoru#613 (spec 018 RC-09), behind the /ops flag second_passkey_live: the home's owners decide, for every passkey.
+  // otto/mamoru#613 (spec 018 RC-09), behind the /ops flag second_passkey_live: the home's owners decide, for every passkey (signer.ts: once they changed).
   if (await secondPasskeyLive(db)) {
-    const { signer, unread } = await signerOf(c, credentialId)
+    const { signer, unread } = await signerOf(c, credentialId, 'once changed')
     const { account, why } = await verifyOwner(db, a, { challenge: opened.challenge, origin, rpId }, signer?.row ?? null, signingKey(db, signer, !unread))
     // The owners cannot be read (signer.ts): only whoever holds the passkey is told, and anyone else is refused as always.
     if (unread && !why) return tryAgain(c)

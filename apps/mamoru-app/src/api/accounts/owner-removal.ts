@@ -127,9 +127,9 @@ export async function settleRemoval(env: Env, fetcher: ChainFetch | undefined, r
     return s
   }
   // otto/mamoru#660: the row may be the account's only record that its signers changed (SIGNERS_MOVED), so what two providers
-  // just said is kept before it goes.
+  // just said is kept before it goes. With no block it is one provider's word (homeNow), and that ends nothing.
   try {
-    const held = (await secondPasskeyLive(env.DB)) ? await heldOf(env.DB, row.account_key) : null
+    const held = home.block ? await heldOf(env.DB, row.account_key) : null
     if (held && (await sessionsUnder(env.DB, held, home, false)) === null) return { state: 'unsettled', why: 'the owners of the home could not be kept' }
   } catch (e) {
     console.error(`owners of ${row.account_key} not kept: ${e instanceof Error ? e.message : String(e)}`)

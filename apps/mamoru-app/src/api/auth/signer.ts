@@ -18,13 +18,13 @@ import { DECOY_KEY } from './webauthn.ts'
 // names the candidate; the chain decides, for an account whose signers Mamoru has a record of changing (SIGNERS_MOVED).
 //
 // otto/mamoru#660: every other account has its creation owners, as far as Mamoru knows, and signs in as it did before the flag:
-// nobody who never used a second passkey or a recovery waits for a provider to sign in. Its owners are read once it is in
+// nobody whose signers never changed waits for a provider to sign in. Its owners are read once it is in
 // (lookLater), so a signer removed outside Mamoru gets one sign-in at most while the chain can be read.
 //
 // Nothing about a credential shows in the answer. For every request, whatever is wrong with it: one lookup over the three
 // tables, one account row, and one P-256 verification (owner-assertion.ts). An unknown credential, one of a removed signer,
-// and one two accounts name all end as "no row", the same path and the same refusal, and none of them writes anything about
-// an account. When the owners could not be read, "try again" goes only to whoever proved to hold a passkey that may be an
+// and one two accounts name all end in the same refusal, and none of them writes anything about an account but the count of
+// refusals under a credential id that exists, which only the log reads. When the owners could not be read, "try again" goes only to whoever proved to hold a passkey that may be an
 // owner: one that a provider lists, or any that the account names when fewer than two answered. Anyone else gets the refusal
 // an unknown credential gets. The time tells one thing, to whoever knows a credential id: that this account's signers changed.
 
@@ -40,10 +40,10 @@ export type Signer = Pick<Named, 'kind' | 'x' | 'y' | 'count' | 'nonce'> & { row
 /**
  * The account `credentialId` signs in to, or null. `unread`: no two providers said the same about its home: `signer` is then
  * who the credential may be of, with nothing decided. The session epoch is read before the owners: a signer removed in
- * between ends the session this sign-in opens. `always`: the owners are read for this account whatever its records say, for
- * what is more than a sign-in.
+ * between ends the session this sign-in opens. `ask`: whether the owners are read for any account, or only for one with a
+ * record of a change (and for one whose creation owners do not have the passkey, which nobody expects).
  */
-export async function signerOf(c: Context<AppEnv>, credentialId: string, always = false): Promise<{ signer: Signer | null; unread: boolean }> {
+export async function signerOf(c: Context<AppEnv>, credentialId: string, ask: 'always' | 'once changed'): Promise<{ signer: Signer | null; unread: boolean }> {
   const db = c.env.DB
   const chainId = c.var.settings.chainId
   const { results } = await db
@@ -62,7 +62,6 @@ export async function signerOf(c: Context<AppEnv>, credentialId: string, always 
     .prepare(`SELECT accounts.*, (SELECT MAX(session_epoch) FROM accounts u WHERE u.user_id = accounts.user_id) AS user_epoch, ${SIGNERS_MOVED} AS moved FROM accounts WHERE account_key = ? AND chain_id = ? AND remote_json IS NULL`)
     .bind(named?.account_key ?? '', chainId)
     .first<AccountRow & { user_epoch: number; moved: number }>()
-  const read = account && (always || account.moved) ? await readOwnersTwice(c.var.chainFetch, ownerRpcUrls(c.env, chainId), chainId, account.address, account.session_owners_block ?? 0) : null
 
   // The signer is derived with or without an account, from the decoy key when there is none.
   const creation = proofKey(account ? { x: account.passkey_x, y: account.passkey_y } : DECOY_KEY)
@@ -73,6 +72,7 @@ export async function signerOf(c: Context<AppEnv>, credentialId: string, always 
     const signer = creation && key ? approvingSigner(creation, key, owners, baseRegistry) : null
     return !!signer && approves(signer, owners)
   }
+  const read = account && (ask === 'always' || account.moved || !owns(null)) ? await readOwnersTwice(c.var.chainFetch, ownerRpcUrls(c.env, chainId), chainId, account.address, account.session_owners_block ?? 0) : null
   // When no two agree, one that lists it is enough to say "try again", and no more than that; so is that too few answered.
   const eligible = read?.kind === 'unread' ? !read.differ || read.differ.some(owns) : owns(read)
   if (!named || !account || !eligible) {
@@ -97,7 +97,8 @@ export const epochFor = async (db: Db, s: Signer): Promise<number | null> => (s.
 /**
  * otto/mamoru#660: for a sign-in that asked no chain, after it: the owners are read, and a signer that is gone ends the
  * account's sessions, the one just opened with them, and leaves a record (SIGNERS_MOVED), so the chain decides from then on.
- * Nobody waits for it, and a read that fails decides nothing: the next sign-in, renewal or Security panel reads again.
+ * Nobody waits for it, and a read that fails decides nothing: the next sign-in, renewal or Security panel reads again. The
+ * session goes too when the one that is gone is another signer: the next sign-in opens one that stays.
  */
 export function lookLater(c: Context<AppEnv>, s: Signer): void {
   if (s.asked) return

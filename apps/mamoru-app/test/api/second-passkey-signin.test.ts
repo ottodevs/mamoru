@@ -537,6 +537,36 @@ describe('RCS-72: an account whose signers never changed signs in as it did befo
       expect((await w.signIn(K1)).body).toEqual(FAILED)
     })
 
+  test('another owner removed outside Mamoru: whoever is still one is signed out once, and the next session stays', async () => {
+    const w = await plain(false)
+    run(w, 'UPDATE accounts SET owners_json = ?', JSON.stringify([SHARED, WALLET]))
+    const first = await w.signIn(K1)
+    await w.settled()
+    const again = await w.signIn(K1)
+    await w.settled()
+    expect([first.status, (await w.session(first.cookie!)).status, w.epoch(), again.status, (await w.session(again.cookie!)).status]).toEqual([200, 401, 1, 200, 200])
+  })
+
+  test('creation owners that do not have its passkey: the chain decides, as it did', async () => {
+    const w = await plain(false)
+    run(w, 'UPDATE accounts SET owners_json = ?', JSON.stringify([WALLET]))
+    expect((await w.signIn(K1)).status).toBe(200)
+    w.chain[8453] = { owners: [WALLET], nonce: 9n }
+    expect((await w.signIn(K1)).body).toEqual(FAILED)
+  })
+
+  test("a removal dropped on one provider's word, the flag being off, ends no session", async () => {
+    const w = await plain(false)
+    run(w, 'UPDATE accounts SET owners_json = ?', JSON.stringify([SHARED, WALLET]))
+    run(w, "INSERT INTO account_owner_removals (account_key, owner, owners_before, state, named_at, updated_at) VALUES (?, ?, ?, 'named', 'x', 'x')", w.id.accountKey, WALLET, JSON.stringify([SHARED, WALLET]))
+    w.chain[8453] = { owners: [WALLET, K2.proxy], nonce: 9n }
+    // Off when the owners are read, on right after.
+    w.flag('second_passkey_live', false)
+    w.onRead(async () => w.flag('second_passkey_live'))
+    const row = w.h.db.raw.query('SELECT * FROM accounts').get() as AccountRow
+    expect([(await settleRemoval(w.h.env, w.chainFetch, row, 'x')).state, w.epoch(), w.kept()]).toEqual(['none', 0, null])
+  })
+
   test('the same while the chain cannot be read: its session ends at its first renewal after that, and not before', async () => {
     const w = await plain()
     w.chain[8453] = { owners: [WALLET], nonce: 9n }

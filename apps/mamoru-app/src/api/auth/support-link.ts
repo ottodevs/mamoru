@@ -129,7 +129,7 @@ supportSignIn.post('/signin', async (c) => {
   const linked = 'why' in live ? null : constantTimeEqual(live.account.passkey_credential_id, a.credentialId) ? live.account : null
   // otto/mamoru#613 (spec 018 RC-09), behind second_passkey_live: the same rule as sign-in, read whatever the link says.
   const ownersDecide = await secondPasskeyLive(db)
-  const read = ownersDecide ? await signerOf(c, a.credentialId) : null
+  const read = ownersDecide ? await signerOf(c, a.credentialId, 'once changed') : null
   const signer = read?.signer && linked?.account_key === read.signer.row.account_key ? read.signer : null
   // otto/mamoru#497: the same eligibility as sign-in: a passkey a recovery replaced, or an id a recovery also names, never
   // signs in. One statement whatever the outcome, after the epoch its session gets: a home ready that lands in between ends it.

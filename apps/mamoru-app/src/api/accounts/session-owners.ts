@@ -32,9 +32,9 @@ export const heldOf = (db: Db, accountKey: string): Promise<Held | null> => db.p
 
 /**
  * SQL, of a row of `accounts`: Mamoru has a record that the home's signers changed, or that a change of them was asked for
- * (otto/mamoru#660, spec 018 RC-09). Each is written before the transaction that makes the change can be signed: the add of
- * an owner (account_owner_sets), a removal (account_owner_removals), a recovery (guardian_recovery_challenges); or once it
- * was seen on chain, when it was made outside Mamoru: a recovery (recovery_requests) and an owner that came or went
+ * (otto/mamoru#660, spec 018 RC-09). Each is written before Mamoru relays the transaction that makes the change: the add of
+ * an owner (account_owner_sets), a removal (account_owner_removals), a recovery (guardian_recovery_challenges); once a passkey
+ * was added (second_passkeys); or once it was seen on chain, when it was made outside Mamoru: a recovery (recovery_requests) and an owner that came or went
  * (session_owners). The set an account was created with has a row in account_owner_sets too, and that is no change. What is
  * written another way than expected reads as a change: the chain is asked, and it decides.
  */

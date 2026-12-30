@@ -89,12 +89,13 @@ which can then do everything the first passkey did.
   on every Safe of the account, and not before.
 - **RC-09** Sign-in reads the home's owners, for the creation passkey too, when Mamoru has a record that they changed or
   that a change was asked for: an owner added or removed, a recovery, or owners it saw change on chain. Such a record is
-  written before the transaction can be signed, and with the switch on, once a change was made at least one record of it stays.
-  Every other account has its creation owners as far as Mamoru knows, and signs in as before the switch: who never used a second
-  passkey or a recovery never waits for a provider to sign in (otto/mamoru#660). Its owners are read once it is in, and an
+  written before Mamoru relays the transaction, and with the switch on, once a change was made at least one record of it stays.
+  Every other account has its creation owners as far as Mamoru knows, and signs in as before the switch: who never changed a
+  signer or used a recovery never waits for a provider to sign in (otto/mamoru#660). Its owners are read once it is in, and an
   owner that is gone leaves a record there and ends the account's sessions. A support link follows the same rule.
   *Accepted:* an owner removed outside Mamoru, on an account with no record, signs in once more, or for as long as the
-  owners cannot be read. A session moves no money. What does is checked against the chain every time: an approval by the
+  owners cannot be read. An owner that is still one is signed out once with it, and signs in again; a support link that was
+  used for that is spent. A session moves no money. What does is checked against the chain every time: an approval by the
   operator, the choice of a strategy by the Worker.
   An unknown credential, a removed one and a wrong assertion get the same answer, and a credential named by two accounts
   signs in to neither. Two providers must give the same owners; a further one is asked only when the first two do not.
