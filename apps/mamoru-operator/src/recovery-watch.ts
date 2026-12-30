@@ -18,7 +18,7 @@
 // there (`final`): until then the block can still be replaced, or be wrong, and then its entry is open again.
 import { getAbiItem, getAddress, isAddressEqual, type Hex, type PublicClient } from 'viem'
 import { aggregateReads, contractRead, multicall3Of } from '@mamoru/rpc'
-import type { Address } from '@mamoru/domain'
+import type { Address, RemoteSpec } from '@mamoru/domain'
 import { safeAbi, type Registry } from '@mamoru/registry'
 import { SENTINEL } from '@mamoru/account/backup-owner'
 import { RECOVERY_MODULE, recoveryModules, socialRecoveryModuleAbi, unknownModules, type GuardianRead, type RecoveryRequest } from '@mamoru/account/guardian'
@@ -423,9 +423,9 @@ const watched = (registry: Registry): Address[] => registry.recoveryModules.map(
 /**
  * What the watch reads of a Safe every pass. `waiting`: the recovery modules that hold a request for it. `unread`: the ones that
  * did not answer, about which nothing is said: the others stand without them. `modules`: the first page of what the Safe has on,
- * or null when it did not say (a Safe that is not deployed says nothing).
+ * or null when it did not say (a Safe that is not deployed says nothing). `owners`: only of a Safe whose owners were asked for too.
  */
-export type WatchRead = { waiting: Address[]; unread: Address[]; modules: SafeModules | null }
+export type WatchRead = { waiting: Address[]; unread: Address[]; modules: SafeModules | null; owners?: readonly Address[] }
 export type SafeModules = { modules: Address[]; moreModules: boolean }
 
 /** The first page of a Safe's modules, as long as readSafe's. */
@@ -434,6 +434,8 @@ const page = (r: unknown): SafeModules => {
   const [modules, next] = r as readonly [readonly Address[], Address]
   return { modules: modules.map((m) => getAddress(m)), moreModules: BigInt(next) > 1n }
 }
+
+const ownersOf = (safe: Address) => ({ address: safe, abi: safeAbi, functionName: 'getOwners' }) as const
 
 /** One Safe on its own, one call per read. Never throws: each read that failed is only its own. */
 export async function watchOne(client: Pick<PublicClient, 'readContract'>, safe: Address, registry: Registry, asked: readonly Address[] = watched(registry)): Promise<WatchRead> {
@@ -448,15 +450,16 @@ export async function watchOne(client: Pick<PublicClient, 'readContract'>, safe:
  * otto/mamoru#607: the same for many Safes in Multicall3 batches (one eth_call per ~100 reads instead of one per read), so one
  * more module is one more read in the same request. What failed or did not decode is `unread` for that Safe and that module
  * alone; when the batch itself fails, or the registry has no Multicall3, the map is empty: the caller then reads what is missing
- * on its own with `watchOne`, so a batch can only save requests, never answer differently.
+ * on its own with `watchOne`, so a batch can only save requests, never answer differently. `owned`: whose owners are asked for too; those
+ * are never worth a request of their own, so without the batch they wait for the next pass.
  */
-export async function watchMany(client: PublicClient, safes: readonly Address[], registry: Registry): Promise<Map<Address, WatchRead>> {
+export async function watchMany(client: PublicClient, safes: readonly Address[], registry: Registry, owned: readonly Address[] = []): Promise<Map<Address, WatchRead>> {
   const out = new Map<Address, WatchRead>()
   const mc3 = multicall3Of(registry)
   const modules = watched(registry)
   if (!mc3 || !safes.length) return out
   const each = modules.length + 1
-  const reads = safes.flatMap((safe) => [contractRead(client, modulesOf(safe)), ...modules.map((m) => contractRead(client, requestOn(safe, m)))])
+  const reads = [...safes.flatMap((safe) => [contractRead(client, modulesOf(safe)), ...modules.map((m) => contractRead(client, requestOn(safe, m)))]), ...owned.map((safe) => contractRead(client, ownersOf(safe)))]
   let settled
   try {
     settled = await aggregateReads(client, mc3, undefined, reads)
@@ -467,10 +470,12 @@ export async function watchMany(client: PublicClient, safes: readonly Address[],
   }
   safes.forEach((safe, i) => {
     const [list, ...mine] = settled.slice(i * each, (i + 1) * each)
+    const has = owned.includes(safe) ? settled[safes.length * each + owned.indexOf(safe)] : undefined
     out.set(safe, {
       waiting: modules.filter((_, k) => mine[k]?.ok && waits((mine[k] as { value: unknown }).value)),
       unread: modules.filter((_, k) => !mine[k]?.ok),
       modules: list?.ok ? page((list as { value: unknown }).value) : null,
+      ...(has?.ok ? { owners: has.value as readonly Address[] } : {}),
     })
   })
   return out
@@ -499,15 +504,18 @@ export type RecoveriesView = {
   passAt: string | null
   /** `checkedAt`: the last full read of that Safe on the entry's module that succeeded, this boot (null before one); for a pending entry it is when the chain last showed it pending. */
   requests: ReportedEntry[]
+  /** otto/mamoru#652: the same of each other network that this operator watches. One that is not here is not watched by it. */
+  others?: Pick<RecoveriesView, 'chainId' | 'passAt' | 'requests'>[]
 }
-export type ReportedEntry = Omit<WatchedRecovery, 'status' | 'waitedIn' | 'undone' | 'denied' | 'after' | 'foundAt'> & { status: Exclude<WatchedRecovery['status'], 'ended'>; accountKey: string; checkedAt: string | null }
+export type ReportedEntry = Omit<WatchedRecovery, 'status' | 'waitedIn' | 'undone' | 'denied' | 'after' | 'foundAt'> & { status: Exclude<WatchedRecovery['status'], 'ended'>; accountKey: string; checkedAt: string | null; /** What the Safe that follows an account's home was made of: it has no row, and the Worker works out whose it is. */ remote?: RemoteSpec }
 
 /**
  * An entry as the Worker is told it. One that is gone and not known how still waits for it: its notice and its card stay, dated by the
  * last read that showed it waiting, which the Worker has. The date of an end that did not stay is what opens again a row it closed.
  */
-export function reportedEntry(e: WatchedRecovery, accountKey: string, checkedAt: string | null): ReportedEntry {
-  const { waitedIn: _, denied: __, after: ___, foundAt: ____, undone, status, endedAt, ...rest } = e
+export function reportedEntry(e: WatchedRecovery, accountKey: string, checkedAt: string | null, remote?: RemoteSpec): ReportedEntry {
+  const { waitedIn: _, denied: __, after: ___, foundAt: ____, undone, status, endedAt, ...own } = e
+  const rest = { ...own, ...(remote ? { remote } : {}) }
   if (status === 'pending') return { ...rest, status, accountKey, checkedAt: undone?.at ?? checkedAt }
   if (status === 'ended') return { ...rest, status: 'pending', accountKey, checkedAt: undone?.at ?? null }
   return { ...rest, status, ...(endedAt === undefined ? {} : { endedAt }), accountKey, checkedAt }

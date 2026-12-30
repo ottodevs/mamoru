@@ -6,10 +6,12 @@
 
 type AccountSecurityLib = typeof import('./account-security.ts')
 type GuardianLib = typeof import('./guardian.ts')
+type GuardianSafesLib = typeof import('./guardian-safes.ts')
 type SignersLib = typeof import('./signers.ts')
 
 let account: AccountSecurityLib | undefined
 let guardian: GuardianLib | undefined
+let safes: GuardianSafesLib | undefined
 let signers: SignersLib | undefined
 
 /**
@@ -25,6 +27,8 @@ const asked = <T>(load: () => Promise<T>, keep: (m: T) => T): Promise<T> =>
 // Every screen loads through these, so `loaded()` is filled whichever asked first.
 export const loadAccountSecurityLib = (): Promise<AccountSecurityLib> => asked(() => import('./account-security.ts'), (m) => (account = m))
 export const loadGuardianLib = (): Promise<GuardianLib> => asked(() => import('./guardian.ts'), (m) => (guardian = m))
+/** The same for the account's Safes besides its home: asked for only by what shows one of them. */
+export const loadGuardianSafesLib = (): Promise<GuardianSafesLib> => asked(() => import('./guardian-safes.ts'), (m) => (safes = m))
 export const loadSignersLib = (): Promise<SignersLib> => asked(() => import('./signers.ts'), (m) => (signers = m))
 
 /** How long a screen waits for its code before it offers the reload. The code may still land after it. */
@@ -36,7 +40,7 @@ export function inTime<T>(load: Promise<T>, ms: number = SLOW_CODE_MS): Promise<
 }
 
 /** What has arrived so far, for a first render that already has it. */
-export const loaded = (): { account: AccountSecurityLib | undefined; guardian: GuardianLib | undefined; signers: SignersLib | undefined } => ({ account, guardian, signers })
+export const loaded = (): { account: AccountSecurityLib | undefined; guardian: GuardianLib | undefined; safes: GuardianSafesLib | undefined; signers: SignersLib | undefined } => ({ account, guardian, safes, signers })
 
 /**
  * Asks for what the account's screens run; never throws (the screen that needs a failed one asks again). `panel`: the account has

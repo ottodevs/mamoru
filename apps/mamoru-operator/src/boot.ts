@@ -31,7 +31,7 @@ import { BridgeOut, ETHEREUM_CHAIN_ID, L1_BUNDLER_TIMEOUT_MS, L1_HANDLE_OPS_GAS,
 import { L1Bundler, paymasterFromEnv } from './paymaster.ts'
 import { QuotaBook } from './quota.ts'
 import { historyCapFor } from './history-cap.ts'
-import { fallbacksFromEnv, HYPERSYNC_LABEL, L1_PUBLIC_FALLBACKS, isLoopback, labelProviders, registrableDomain, sameUrlKey, MONAD_PUBLIC_FALLBACKS, proveChain, routersFromEnv, startRpcProxy, trustedFromEnv, urlsFromEnv, wrongChainCount } from './rpc-proxy.ts'
+import { fallbacksFromEnv, HYPERSYNC_LABEL, L1_PUBLIC_FALLBACKS, isLoopback, labelProviders, registrableDomain, sameUrlKey, MONAD_PUBLIC_FALLBACKS, proveChain, routersFromEnv, startRpcProxy, trustedFromEnv, urlsFromEnv, weightsFromEnv, wrongChainCount, type RpcProxyOptions } from './rpc-proxy.ts'
 import { hypersyncDead, hypersyncFromEnv, sharedLimiter } from './hypersync.ts'
 import { chainTailFromEnv } from './chain-tail.ts'
 import { startServer } from './server.ts'
@@ -752,6 +752,29 @@ export function assertWritePolicy(policy: PolicyVersion, registry: Registry, cha
 const SIDE_PROVIDER_TIMEOUT_MS = 8_000
 const SIDE_CLIENT_TIMEOUT_MS = 60_000
 /**
+ * otto/mamoru#652: the proxy that only the watch of the accounts' Safes on Ethereum reads through: the l1 provider, then the trusted ones,
+ * and the public ones once none of those answers, so that one account out of its quota does not leave the watch blind. A proxy of its
+ * own: what a public node says never reaches a cache that a move from Ethereum reads, and nothing is signed or sent on it. Its name is
+ * that of the other one, for they are the same providers: each has one name and one state of its quota.
+ */
+export function ethereumWatchProxy(o: { upstream: string; trusted: readonly string[]; fallbacks: readonly string[] } & Pick<RpcProxyOptions, 'fetch' | 'metrics' | 'quota' | 'shadow'>): ReturnType<typeof startRpcProxy> {
+  const { upstream, trusted, fallbacks, ...rest } = o
+  return startRpcProxy(upstream, {
+    trusted: [...trusted, ...fallbacks],
+    fallbacks: [],
+    weights: { ...weightsFromEnv(), ...Object.fromEntries(fallbacks.map((u) => [registrableDomain(new URL(u).hostname).toLowerCase(), 0])) },
+    logRanges: {},
+    chunkLogs: false,
+    providerTimeoutMs: SIDE_PROVIDER_TIMEOUT_MS,
+    headLag: 0n,
+    idleTimeoutSec: SIDE_IDLE_TIMEOUT_SEC,
+    chainId: ETHEREUM_CHAIN_ID,
+    name: 'l1',
+    ...rest,
+  })
+}
+
+/**
  * What BridgeOut and the operator ask each other about an account's owners, on Base only: elsewhere the operator's own chain
  * is not the home, and the home's address read there would answer the owners the account was created with. Unset, BridgeOut
  * takes the home as not read and refuses where it decides (spec 018 RC-40, RC-41).
@@ -1176,6 +1199,15 @@ export async function bootOperator(o: BootOptions) {
   }
   setTimeout(runWatch, 30_000).unref?.()
   setInterval(runWatch, recoveryWatchMs).unref?.()
+  // otto/mamoru#652: the accounts' Safes on Ethereum, on their own: a provider of Ethereum that hangs does not hold the watch of Base.
+  let ethereumTick = false
+  const runEthereumWatch = () => {
+    if (ethereumTick) return
+    ethereumTick = true
+    void scoped('ethwatch', () => operator.tickRecoveryWatchEthereum()).finally(() => (ethereumTick = false))
+  }
+  setTimeout(runEthereumWatch, 45_000).unref?.()
+  setInterval(runEthereumWatch, recoveryWatchMs).unref?.()
   // otto/mamoru#367: held-position history read between reviews (only engines with a history step: Monad).
   let heldTick = false
   setInterval(() => {
@@ -1284,6 +1316,7 @@ export async function bootOperator(o: BootOptions) {
   // an alert, not a stop: bridge-out is built all the same, so moves in flight keep counting toward the cap and its
   // minute tick finishes them once Ethereum answers again. A wrong chain still refuses the boot.
   let l1Proxy: ReturnType<typeof startRpcProxy> | null = null
+  let l1WatchProxy: ReturnType<typeof startRpcProxy> | null = null
   if (o.l1RpcUrl) {
     // A configured RPC on another chain is a misconfiguration and refuses the boot; one that is down is not.
     const l1Trusted = urlsFromEnv('MAMORU_L1_RPC_TRUSTED', '')
@@ -1378,6 +1411,11 @@ export async function bootOperator(o: BootOptions) {
     bo.siblingGuardiansSent = (accountKey, change, nonce) => operator.siblingGuardiansSent(accountKey, change, nonce)
     bo.siblingGuardiansSet = (accountKey, change) => operator.siblingGuardiansSet(accountKey, change)
     wireHomeAndEthereum(bo, operator, chainId)
+    if (operator.siblingBackup) {
+      l1WatchProxy = ethereumWatchProxy({ upstream: o.l1RpcUrl, trusted: l1Trusted, fallbacks: isLoopback(o.l1RpcUrl) ? [] : l1Fallbacks, metrics: rpcMetrics, quota, ...(o.shadow ? { shadow: true } : {}) })
+      const l1Watch = createPublicClient({ transport: http(`${l1WatchProxy.url}c/ethwatch`, { timeout: SIDE_CLIENT_TIMEOUT_MS, retryCount: 0 }) })
+      operator.watchEthereum(l1Watch as unknown as PublicClient, operator.siblingBackup)
+    }
     operator.siblingHoldingsUsdc = (ctx) => bo.siblingHoldingsUsdc(ctx)
     // otto/mamoru#348 (A1): the home's announceReady to its sibling goes from its own session on Base (lane 1), and is read back there.
     if (chainId === BASE_CHAIN_ID && oneAuth) bo.home = { announce: (accountKey, onSigned) => operator.announceSiblingHome(accountKey, onSigned), outcome: (op) => operator.lane1Outcome(op) }
@@ -1432,6 +1470,7 @@ export async function bootOperator(o: BootOptions) {
       bundler?.stop()
       proxy.stop()
       l1Proxy?.stop()
+      l1WatchProxy?.stop()
       monadProxy?.stop()
       rpcMetrics.persist()
     },
