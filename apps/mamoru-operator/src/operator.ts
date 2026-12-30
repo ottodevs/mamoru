@@ -4375,7 +4375,7 @@ export class Operator {
       const before = Object.keys(acc.harvestedCut ?? {}).map((token) => ({ token, block: at, held: '0' }))
       const { harvested, cuts } = clampHarvested(rows, this.cfg.registry, { block: at, balances }, [...(acc.harvestedCuts ?? []), ...before])
       const savings = booked ? clampSavings(rows, this.cfg.registry, { block: at, usdc: balances[SAVINGS_ASSET], vaults: (vaults ?? []).map((v) => ({ name: v.name, shares: v.shares, assets: v.assets })) }, acc.savingsCuts) : undefined
-      const kept = (h?: unknown[], s?: SavingsCuts) => JSON.stringify([h ?? [], s?.cuts ?? []])
+      const kept = (h?: unknown[], s?: SavingsCuts) => JSON.stringify([h ?? [], s?.cuts.length ? s : []])
       if (before.length || kept(cuts, savings?.cuts ?? acc.savingsCuts) !== kept(acc.harvestedCuts, acc.savingsCuts)) {
         Object.assign(acc, { harvestedCuts: cuts }, savings && { savingsCuts: savings.cuts })
         delete acc.harvestedCut

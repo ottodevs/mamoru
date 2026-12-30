@@ -441,6 +441,21 @@ describe('a dip lowers for good all that was harvested up to it: what the Safe h
       expect(w.saves()).toBe(saves)
     }
   })
+  test('the last Stop is on the stored balances as soon as its block is known, with nothing else to write', async () => {
+    const stop = (n: number) => ({ opId: `own-${n}-exit`, kind: 'exit', state: 'confirmed', block: n, txHash: h(n), updatedAt: '' }) as StoredOp
+    const o = harvest(50)
+    o.facts = stored(o, collect(700n, 30n))
+    const w = setup([o])
+    await w.review(100, holds(700n, 10n))
+    expect([w.acc.savingsCuts, w.saves()]).toEqual([{ epoch: '', cuts: [{ block: 100, usdc: '10' }] }, 1])
+    w.acc.ops.push(stop(40))
+    for (const _ of [1, 2]) await w.review(100, holds(700n, 10n))
+    expect([w.acc.savingsCuts, w.saves()]).toEqual([{ epoch: 'own-40-exit', cuts: [{ block: 100, usdc: '10' }] }, 2])
+    // With no balance stored there is nothing to put it on.
+    const none = setup([stop(40), o])
+    await none.review(100, holds(700n, 30n))
+    expect([none.acc.savingsCuts, none.saves()]).toEqual([undefined, 0])
+  })
   test('a sale that may have landed is no dip', async () => {
     const o = harvest(50)
     o.facts = stored(o, collect(700n, 30n))
@@ -564,7 +579,7 @@ describe('books that cannot be made', () => {
       const late = stop(undefined)
       const w = setup([o, stop(70)], { cfg: { chainId, registry: registryFor(chainId) } })
       w.acc.harvestedCuts = [60, 72].map((block) => ({ token: 'WETH', block, held: '5' }))
-      w.acc.savingsCuts = { epoch: '', cuts: [60, 72].map((block) => ({ block, usdc: '5' })) }
+      w.acc.savingsCuts = { epoch: 'own-70-exit', cuts: [60, 72].map((block) => ({ block, usdc: '5' })) }
       const now = () => [w.acc.harvestedCuts!.map((c) => c.block), w.acc.savingsCuts!.cuts.map((c) => c.block), w.acc.booksFloor, w.saves()]
       // However far behind the one before it, while nothing has gone.
       for (const block of [70 + back - 1, 65, 70 + back - 1]) {
@@ -1107,47 +1122,47 @@ describe('an owner leaves as if every harvest had been read', () => {
   const VAULT = 'vault:gtUSDCp'
   const [U, E12] = [1_000_000n, 10n ** 12n]
   const vault = { name: VAULT, shares: 900n * U * E12, assets: 900n * U, maxWithdraw: 900n * U, maxDeposit: 10n ** 30n, maxRedeem: 900n * U * E12 }
-  const unsplit = () => {
-    const [first, put, late] = [harvest(40), harvest(45), harvest(50)]
+  const unsplit = (at = { first: 40, put: 45, late: 50, out: 61 }) => {
+    const [first, put, late] = [harvest(at.first), harvest(at.put), harvest(at.late)]
     first.facts = stored(first, collect(0n, 400n * U))
-    Object.assign(put, { opId: 'eng-1-1-op-45-vault_deposit', kind: 'enter', step: 'vault_deposit', savings: true, savingsIn: undefined, tokenIn: 'USDC', tokenOut: VAULT, amountIn: `${400n * U}` })
+    Object.assign(put, { opId: `eng-1-1-op-${at.put}-vault_deposit`, kind: 'enter', step: 'vault_deposit', savings: true, savingsIn: undefined, tokenIn: 'USDC', tokenOut: VAULT, amountIn: `${400n * U}` })
     put.facts = { ...stored(put, []), vaultFlows: [{ vault: VAULT, kind: 'deposit', assets: `${400n * U}`, shares: `${400n * U * E12}`, logIndex: 1 }] } as OpFacts
     const w = setup([first, put, late])
     w.acc.booksUnmade = { since: Date.now() }
-    const split = w.op.savingsOutFor(w.acc, { block: 60n, usdc: 1_000n * U, vaults: [vault] }, 300n * U)
-    const out = { opId: 'own-61-transfer', kind: 'transfer', state: 'confirmed', block: 61, txHash: h(61), updatedAt: '', ...split } as StoredOp
+    const split = w.op.savingsOutFor(w.acc, { block: BigInt(at.out - 1), usdc: 1_000n * U, vaults: [vault] }, 300n * U)
+    const out = { opId: `own-${at.out}-transfer`, kind: 'transfer', state: 'confirmed', block: at.out, txHash: h(at.out), updatedAt: '', ...split } as StoredOp
     w.acc.ops.push(out)
-    return { w, late, out }
+    return { w, first, put, late, out }
+  }
+  // v8 with nothing for the vault: what it holds of the bucket goes.
+  const v8 = withEngineSettings(v7EnginePolicy(conservadorLiveV8), DEFAULT_ENGINE_SETTINGS)
+  const policy = { ...v8, buckets: v8.buckets.map((b) => ({ ...b, preference: b.id === 'stables' || b.id === 'stables-lp' ? 0 : 5_000 })) }
+  const obs = {
+    chainId: 8453, block: { number: 100n, hash: h(100), timestamp: BigInt(T) }, safeBlock: { number: 98n, hash: h(98) },
+    account: { address: SAFE, deployed: true, nonceKey: 0n, nonce: 0n }, native: 10n ** 17n,
+    sessions: policy.session.grants.map((g, i) => ({ grant: grantKey(g), permissionId: h(i + 1), validUntil: T + 1_000_000, active: true })),
+    balances: { USDC: 700n * U, USDT: 0n, cbBTC: 0n, WETH: 0n }, positions: [], pools: POOLS, vaults: [vault, { ...vault, name: 'vault:waBasUSDC', shares: 0n, assets: 0n, maxWithdraw: 0n, maxRedeem: 0n }],
+    ethPrice: { pool: WETH.name, sqrtPriceX96: WETH.sqrtPriceX96, token0: 'WETH' }, gas: { maxFeePerGas: 2_000_000n, opGasUnits: 5_100_000n },
+    deposits: [], intents: { paused: false, exitRequested: false }, slot: null,
+  } as unknown as Observation
+  /** What the review at `block` redeems, with its books as the engine passes them on. */
+  const redeemed = async (w: ReturnType<typeof setup>, block: number) => {
+    const { unread, harvested, savings } = (await quiet(() => w.op.booksForReview(w.acc, obs.balances, obs.vaults!, BigInt(block)))).out
+    const p = decide({ ...obs, ...(unread ? { harvestUnread: true } : {}), ...(harvested ? { harvested } : {}), ...(savings === null ? { savingsUnknown: true } : { savings }) } as Observation, policy).proposal
+    return { unread, savings, takes: p?.kind === 'vault_redeem' ? p.assets : p }
   }
   test('while a harvest of before it is unread its split can change, so no savings of a vault are redeemed as if they were its own', async () => {
     const { w, late } = (await quiet(async () => unsplit())).out
-    // v8 with nothing for the vault: what it holds of the bucket goes.
-    const v8 = withEngineSettings(v7EnginePolicy(conservadorLiveV8), DEFAULT_ENGINE_SETTINGS)
-    const policy = { ...v8, buckets: v8.buckets.map((b) => ({ ...b, preference: b.id === 'stables' || b.id === 'stables-lp' ? 0 : 5_000 })) }
-    const obs = {
-      chainId: 8453, block: { number: 100n, hash: h(100), timestamp: BigInt(T) }, safeBlock: { number: 98n, hash: h(98) },
-      account: { address: SAFE, deployed: true, nonceKey: 0n, nonce: 0n }, native: 10n ** 17n,
-      sessions: policy.session.grants.map((g, i) => ({ grant: grantKey(g), permissionId: h(i + 1), validUntil: T + 1_000_000, active: true })),
-      balances: { USDC: 700n * U, USDT: 0n, cbBTC: 0n, WETH: 0n }, positions: [], pools: POOLS, vaults: [vault, { ...vault, name: 'vault:waBasUSDC', shares: 0n, assets: 0n, maxWithdraw: 0n, maxRedeem: 0n }],
-      ethPrice: { pool: WETH.name, sqrtPriceX96: WETH.sqrtPriceX96, token0: 'WETH' }, gas: { maxFeePerGas: 2_000_000n, opGasUnits: 5_100_000n },
-      deposits: [], intents: { paused: false, exitRequested: false }, slot: null,
-    } as unknown as Observation
-    /** What the review at `block` redeems, with its books as the engine passes them on. */
-    const redeemed = async (block: number) => {
-      const { unread, harvested, savings } = (await quiet(() => w.op.booksForReview(w.acc, obs.balances, obs.vaults!, BigInt(block)))).out
-      const p = decide({ ...obs, ...(unread ? { harvestUnread: true } : {}), ...(harvested ? { harvested } : {}), ...(savings === null ? { savingsUnknown: true } : { savings }) } as Observation, policy).proposal
-      return { unread, savings, takes: p?.kind === 'vault_redeem' ? p.assets : p }
-    }
-    expect(await redeemed(100)).toEqual({ unread: true, savings: null, takes: null })
+    expect(await redeemed(w, 100)).toEqual({ unread: true, savings: null, takes: null })
     // With the split as it is without that receipt, 300 of savings would go with the bucket's 500.
     expect(decide({ ...obs, harvestUnread: true, savings: { pending: 0n, shares: { [VAULT]: 100n * U * E12 } } }, policy).proposal).toMatchObject({ kind: 'vault_redeem', assets: 800n * U })
     // A Stop after it leaves nothing to split; the receipt settles it: the 300 were those of the Safe.
     w.acc.ops.push({ opId: 'own-70-exit', kind: 'exit', state: 'confirmed', block: 70, txHash: h(70), updatedAt: '' } as StoredOp)
-    expect(await redeemed(100)).toMatchObject({ unread: true, savings: undefined })
+    expect(await redeemed(w, 100)).toMatchObject({ unread: true, savings: undefined })
     w.acc.ops.pop()
     pass(HARVEST_RETRY_MS)
     w.lands(late, collect(0n, 300n * U))
-    expect(await redeemed(101)).toEqual({ unread: false, savings: { pending: 0n, shares: { [VAULT]: 400n * U * E12 } }, takes: 500n * U })
+    expect(await redeemed(w, 101)).toEqual({ unread: false, savings: { pending: 0n, shares: { [VAULT]: 400n * U * E12 } }, takes: 500n * U })
   })
   test('that is so of a harvest or a sale that can be before it, and of no other', async () => {
     for (const [x, unknown] of [[{}, true], [{ block: undefined, txHash: undefined }, true], [{ block: 61 }, true], [{ block: 62 }, false], [{ savingsIn: undefined }, false], [{ step: 'enter_swap', tokenIn: 'WETH', amountIn: '1' }, true]] as const) {
@@ -1160,46 +1175,82 @@ describe('an owner leaves as if every harvest had been read', () => {
       expect(await savings()).not.toBeNull()
     }
   })
-  test('for a rollback the script writes the split of each as the books give it, and leaves those of an account that has none', async () => {
-    const { w, out } = (await quiet(async () => unsplit())).out
+  test('one of before a Stop has no part in it: the bucket goes, with that harvest still unread', async () => {
+    const left = { pending: 0n, shares: { [VAULT]: 100n * U * E12 } }
+    for (const [block, savings, takes] of [[50, left, 800n * U], [60, left, 800n * U], [61, null, null], [undefined, null, null]] as const) {
+      const { w, late } = (await quiet(async () => unsplit({ first: 70, put: 75, late: 50, out: 90 }))).out
+      w.acc.ops.push({ opId: 'own-60-exit', kind: 'exit', state: 'confirmed', block: 60, txHash: h(60), updatedAt: '' } as StoredOp)
+      Object.assign(late, { block })
+      expect([block, await redeemed(w, 100)]).toEqual([block, { unread: true, savings, takes }])
+    }
+  })
+  /** The state file of these accounts, and the rollback script run on it. */
+  const rollback = (...accs: AccountState[]) => {
     const dir = mkdtempSync(join(tmpdir(), 'split-626-'))
     const store = new StateStore(dir)
-    // One more of 200, signed and not landed, and one that failed; 350 of shares held at a review before both; and an account with a row nobody can read.
-    const open = { ...out, opId: 'own-62-transfer', state: 'submitted', block: undefined, savingsUnsplit: { ...out.savingsUnsplit!, amount: `${200n * U}`, usdc: `${700n * U}` } } as StoredOp
+    for (const a of accs) store.state.accounts[a.accountKey] = a
+    store.save()
+    return {
+      file: () => readFileSync(store.file, 'utf8'),
+      ops: (a: AccountState) => new StateStore(dir).state.accounts[a.accountKey]!.ops,
+      /** Its exit code, what it says, and the first line of why not. */
+      run: (...args: string[]) => {
+        const r = Bun.spawnSync(['bun', join(import.meta.dir, '../scripts/split-withdrawals.ts'), dir, ...args])
+        return [r.exitCode, r.stdout.toString().trim(), r.stderr.toString().split('\n')[0]]
+      },
+      /** The file with this done to it, as the operator would leave it. */
+      edit: (f: () => void) => (f(), store.save()),
+    }
+  }
+  const books = (ops: StoredOp[], cuts?: AccountState['savingsCuts']) => savingsOf(bookOps(ops, 100), baseRegistry, { atBlock: 100, cuts })
+  test('for a rollback a script writes the split of each as the books give it', async () => {
+    const { w, late, out } = (await quiet(async () => unsplit())).out
+    late.facts = stored(late, collect(0n, 300n * U))
+    // One more of 380, signed and not landed, and one that failed; 350 of shares held at a review before both; and a copy of an op that is no savings, still watched.
+    w.acc.carried = [{ storedId: 'eng-1-1-op-30-enter_mint' }] as never
+    const open = { ...out, opId: 'own-62-transfer', state: 'submitted', block: undefined, savingsUnsplit: { ...out.savingsUnsplit!, amount: `${380n * U}`, usdc: `${700n * U}` } } as StoredOp
     w.acc.ops.push(open, { ...open, opId: 'own-63-transfer', state: 'failed' })
     w.acc.savingsCuts = { epoch: '', cuts: [{ block: 55, shares: { [VAULT]: `${350n * U * E12}` } }] }
-    const other = structuredClone({ ...w.acc, accountKey: '5a7e6261' })
-    other.ops[0]!.facts!.fees[0]!.fee1 = 'x'
-    Object.assign(store.state.accounts, { [w.acc.accountKey]: w.acc, [other.accountKey]: other })
-    store.save()
-    const run = (...args: string[]) => {
-      const r = Bun.spawnSync(['bun', join(import.meta.dir, '../scripts/split-withdrawals.ts'), dir, ...args])
-      return [r.exitCode, r.stdout.toString().trim(), r.stderr.toString().split(':')[0]]
-    }
-    const file = () => readFileSync(store.file, 'utf8')
-    const before = file()
-    expect(run()).toEqual([1, '2 withdrawals split (nothing written), 2 left; in 1 accounts a harvest of before one is unread, and counts as nothing', '5a7e6261'])
-    expect(file()).toBe(before)
-    expect(run('--write')).toEqual([1, '2 withdrawals split, 2 left; in 1 accounts a harvest of before one is unread, and counts as nothing', '5a7e6261'])
-    const at = (key: string) => new StateStore(dir).state.accounts[key]!
-    const shares = (n: bigint) => ({ savingsOut: { pending: '0', shares: { [VAULT]: `${n * U * E12}` } } })
-    const { savingsUnsplit: _, ...row } = out
-    const { savingsUnsplit: __, ...openRow } = open
-    expect(at(w.acc.accountKey)).toEqual({ ...w.acc, ops: [...w.acc.ops.slice(0, 3), { ...row, ...shares(300n) }, { ...openRow, ...shares(50n) }, w.acc.ops[5]!] })
-    expect(at(other.accountKey)).toEqual(other)
-    // The books are the same with either, and there is nothing left to do once the other can be made; one that takes nothing says nothing.
-    const books = (a: AccountState) => savingsOf(bookOps(a.ops, 100), baseRegistry, { atBlock: 100, cuts: a.savingsCuts })
-    expect(books(at(w.acc.accountKey))).toEqual({ ...books(w.acc), unsplit: undefined })
-    const next = new StateStore(dir)
-    const acc = next.state.accounts[other.accountKey]!
-    acc.ops[0]!.facts!.fees[0]!.fee1 = '0'
-    acc.ops.splice(1, 1)
-    next.save()
-    expect(run('--write')).toEqual([0, '2 withdrawals split, 0 left; in 1 accounts a harvest of before one is unread, and counts as nothing', ''])
-    expect(at(other.accountKey).ops.filter((o) => o.savingsOut || o.savingsUnsplit).map((o) => o.state)).toEqual(['failed'])
-    expect(run('--write')).toEqual([0, '0 withdrawals split, 0 left; in 0 accounts a harvest of before one is unread, and counts as nothing', ''])
-    for (const bad of [['--writ'], []] as const) expect(Bun.spawnSync(['bun', join(import.meta.dir, '../scripts/split-withdrawals.ts'), bad.length ? dir : join(dir, 'none'), ...bad]).exitCode).toBe(1)
+    const [r, before] = [rollback(w.acc), structuredClone(w.acc.ops)]
+    const file = r.file()
+    expect([r.run(), r.file()]).toEqual([[0, '2 withdrawals split (nothing written)', ''], file])
+    expect(r.run('--write')).toEqual([0, '2 withdrawals split', ''])
+    const as = ({ savingsUnsplit: _, ...o }: StoredOp, pending: bigint, shares: Record<string, string>) => ({ ...o, savingsOut: { pending: `${pending}`, shares } })
+    expect(r.ops(w.acc)).toEqual([...before.slice(0, 3), as(out, 300n * U, {}), as(open, 0n, { [VAULT]: `${350n * U * E12}` }), before[5]!])
+    expect(books(r.ops(w.acc), w.acc.savingsCuts)).toEqual(books(before, w.acc.savingsCuts))
+    expect(r.run('--write')).toEqual([0, '0 withdrawals split', ''])
+    expect(r.run('--writ')[0]).toBe(1)
+    expect(Bun.spawnSync(['bun', join(import.meta.dir, '../scripts/split-withdrawals.ts'), join(tmpdir(), 'none-626')]).exitCode).toBe(1)
   })
+  test('it writes nothing for any account while the split of one can still change, and says which; once that is read it is the right one', async () => {
+    const good = (await quiet(async () => unsplit())).out
+    good.w.acc.accountKey = '5a7e6261'
+    good.late.facts = stored(good.late, collect(0n, 300n * U))
+    type W = Awaited<ReturnType<typeof unsplit>>
+    const read = (o: StoredOp, usdc: bigint) => Object.assign(o, { state: 'confirmed', block: 50, facts: stored({ ...o, block: 50 }, collect(0n, usdc)) })
+    const [harvested, deposited, ended] = ['the receipt of a harvest of before one is not read yet', 'the receipt of a savings deposit is not read yet', 'how a harvest or a savings deposit ended is not known yet']
+    const cases: [name: string, why: string, make: (x: W) => () => void, shares: bigint][] = [
+      ['an unread harvest', harvested, ({ late }) => () => read(late, 300n * U), 400n],
+      ['one with no block', harvested, ({ late }) => (delete late.block, () => read(late, 300n * U)), 400n],
+      ['one that may have landed', ended, ({ late }) => (Object.assign(late, { state: 'submitted', block: undefined }), () => read(late, 300n * U)), 400n],
+      ['one that failed and may land again', ended, ({ w, late }) => (Object.assign(late, { state: 'failed', block: undefined }), (w.acc.carried = [{ storedId: late.opId }] as never), () => (delete w.acc.carried, read(late, 300n * U))), 400n],
+      ['the first savings deposit', deposited, ({ w, put, late }) => { const { facts } = put; w.acc.ops = w.acc.ops.filter((o) => o !== late); delete put.facts; return () => void (put.facts = facts) }, 100n],
+      ['one that may have landed', ended, ({ w, put, late }) => { const { facts } = put; w.acc.ops = w.acc.ops.filter((o) => o !== late); delete put.facts; put.state = 'submitted'; return () => void Object.assign(put, { facts, state: 'confirmed' }) }, 100n],
+      ['books that cannot be made', 'Failed to parse String to BigInt', ({ first, late }) => { read(late, 300n * U); const [fee] = first.facts!.fees; const was = fee!.fee1; fee!.fee1 = 'x'; return () => void (fee!.fee1 = was) }, 400n],
+    ]
+    for (const [name, why, make, shares] of cases) {
+      const x = (await quiet(async () => unsplit())).out
+      const settle = make(x)
+      const r = rollback(structuredClone(good.w.acc), x.w.acc)
+      const before = r.file()
+      const [code, said, first] = r.run('--write')
+      expect([name, code, said, r.file()]).toEqual([name, 1, '', before])
+      expect(first).toStartWith(`5a7e6260: 1 not split: ${why}`)
+      r.edit(settle)
+      expect([name, ...r.run('--write')]).toEqual([name, 0, '2 withdrawals split', ''])
+      expect([name, books(r.ops(x.w.acc)).vaults[VAULT]?.shares]).toEqual([name, shares * U * E12])
+    }
+  }, 30_000)
   test('nor is it split by books that the last review could not make', async () => {
     const o = harvest(50)
     o.facts = stored(o, collect(700n, 30n))

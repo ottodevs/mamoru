@@ -112,6 +112,7 @@ export function savingsOf(ops: readonly StoredOp[], registry: Registry, opts: { 
   let partial = false
   let unpriced = false
   let unsplit = false
+  let stopped = -1
   // The last rate each vault's own receipts showed: prices a deposit not read yet when the read has no rate for it.
   const lastRate = new Map<string, { shares: bigint; assets: bigint }>()
   for (const e of events) {
@@ -130,6 +131,7 @@ export function savingsOf(ops: readonly StoredOp[], registry: Registry, opts: { 
         partial = false
         unpriced = false
         unsplit = false
+        stopped = op.block!
         continue
       }
       let out = op.savingsOut
@@ -138,7 +140,8 @@ export function savingsOf(ops: readonly StoredOp[], registry: Registry, opts: { 
         const read = vaults.map((v) => ({ name: v.name, shares: BigInt(v.shares), assets: BigInt(v.assets) }))
         out = savingsOutOf(clipBooks(books, BigInt(usdc), read), BigInt(amount), read)
         opts.splits?.set(op.opId, out)
-        if (unreadHarvests(ops, op.block!).some((h) => h.savingsIn)) unsplit = true
+        // What came before the last Stop went with it.
+        if (anyBetween(unreadHarvests(ops, op.block!), stopped, op.block!, (h) => h.savingsIn === true)) unsplit = true
       }
       takePending(books, BigInt(out?.pending ?? 0))
       for (const [vault, s] of Object.entries(out?.shares ?? {})) takeShares(books, vault, BigInt(s))

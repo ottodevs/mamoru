@@ -5,7 +5,8 @@
 //   bun apps/mamoru-operator/scripts/split-withdrawals.ts <state dir>            says what it would write
 //   bun apps/mamoru-operator/scripts/split-withdrawals.ts <state dir> --write    writes it
 //
-// It ends with 1 when a row is left because the books of its account cannot be made: repair what they say, and run it again.
+// All or nothing: with one account whose split can still change, or whose books cannot be made, it writes nothing, names it and
+// ends with 1. A split written too early stays wrong after the receipt, and savings of a vault are redeemed as if they were not.
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { baseRegistry } from '@mamoru/registry'
@@ -17,25 +18,29 @@ import { StateStore } from '../src/state.ts'
 const [dir, write] = process.argv.slice(2)
 if (!dir || !existsSync(join(dir, 'accounts.json')) || (write !== undefined && write !== '--write')) throw new Error('usage: split-withdrawals.ts <state dir> [--write]')
 const store = new StateStore(dir)
-let [split, unread, left] = [0, 0, 0]
+const refused: string[] = []
+let split = 0
 for (const acc of Object.values(store.state.accounts)) {
   const rows = acc.ops.filter((o) => o.savingsUnsplit && o.state !== 'failed')
   if (!rows.length) continue
   try {
+    if (acc.ops.some((o) => (o.savingsIn || o.savings) && (o.state === 'submitted' || acc.carried?.some((c) => c.storedId === o.opId)))) throw new Error('how a harvest or a savings deposit ended is not known yet')
     const splits = new Map<string, SavingsOut | undefined>()
     // One that has not landed yet lands after all there is.
-    const books = savingsOf(bookOps(acc.ops.map((o) => (rows.includes(o) ? { ...o, state: 'confirmed', block: o.block ?? Number.MAX_SAFE_INTEGER } : o)), Number.MAX_SAFE_INTEGER), baseRegistry, { cuts: acc.savingsCuts, splits })
+    const { unsplit, unpriced } = savingsOf(bookOps(acc.ops.map((o) => (rows.includes(o) ? { ...o, state: 'confirmed', block: o.block ?? Number.MAX_SAFE_INTEGER } : o)), Number.MAX_SAFE_INTEGER), baseRegistry, { cuts: acc.savingsCuts, splits })
+    if (unsplit || unpriced) throw new Error(`the receipt of ${unsplit ? 'a harvest of before one' : 'a savings deposit'} is not read yet`)
     for (const o of rows) {
       o.savingsOut = splits.get(o.opId)
       delete o.savingsUnsplit
     }
     split += rows.length
-    if (books.unsplit) unread++
   } catch (e) {
-    left += rows.length
-    console.error(`${acc.accountKey.slice(0, 8)}: ${rows.length} left, the books cannot be made: ${thrownSummary(e)}`)
+    refused.push(`${acc.accountKey.slice(0, 8)}: ${rows.length} not split: ${thrownSummary(e)}`)
   }
 }
+if (refused.length) {
+  console.error(`${refused.join('\n')}\nNothing is written. Start this operator again until it has read what is missing (or repair the row that is no number), stop it and run this again, or do not roll back.`)
+  process.exit(1)
+}
 if (write && split) store.save()
-console.log(`${split} withdrawals split${write ? '' : ' (nothing written)'}, ${left} left; in ${unread} accounts a harvest of before one is unread, and counts as nothing`)
-process.exit(left ? 1 : 0)
+console.log(`${split} withdrawals split${write ? '' : ' (nothing written)'}`)
