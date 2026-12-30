@@ -6,6 +6,7 @@ import { recoveryPasskeyOwner } from '@mamoru/account/guardian/recovery'
 import { recoveryClient } from '../../src/web/lib/recovery-client.ts'
 import { createRecoveryFile, type KeystoreV3 } from '../../src/web/lib/recovery-file.ts'
 import { forgetAttempt, recoveryCopy, recoveryProblem, type RecoveryProgress, savedAttempt, saveAttempt } from '../../src/web/lib/recovery-flow.ts'
+import { ownCall } from '../own-call.ts'
 
 // otto/mamoru#613: the client of the recovery screens against the Worker's routes, for an account with one Safe: what is asked
 // before the prompt, what a lost answer means, and that asking again with the same passkey is the same recovery. The server
@@ -68,6 +69,7 @@ beforeEach(() => {
     },
   })
   globalThis.fetch = (async (path: string, init: RequestInit) => {
+    if (!ownCall(path)) return saved.fetch(path, init)
     const body = JSON.parse(String(init.body)) as Record<string, unknown>
     calls.push({ path, body })
     asked = true
@@ -181,6 +183,7 @@ describe('the client of the recovery screens, one Safe (#613)', () => {
     const was = globalThis.fetch
     const held: [string, boolean][] = []
     globalThis.fetch = (async (path: string, init: RequestInit) => {
+      if (!ownCall(path)) return was(path, init)
       held.push([path.split('/').at(-1)!, out.some((b) => b.some((v) => v !== 0))])
       return was(path, init)
     }) as unknown as typeof fetch
@@ -201,6 +204,7 @@ describe('the client of the recovery screens, one Safe (#613)', () => {
     AbortSignal.timeout = ((n: number) => ((ms = n), real.call(AbortSignal, n))) as typeof AbortSignal.timeout
     const was = globalThis.fetch
     globalThis.fetch = (async (path: string, init: RequestInit) => {
+      if (!ownCall(path)) return was(path, init)
       expect(init.signal).toBeInstanceOf(AbortSignal)
       limits.push([path.split('/').at(-1)!, ms])
       if (path.endsWith('/request')) throw new DOMException('timed out', 'TimeoutError')

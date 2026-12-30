@@ -4,6 +4,7 @@ import type { Address } from '@mamoru/domain'
 import { safeTxHashOf } from '@mamoru/account/backup-owner'
 import { guardianChangeTx, RECOVERY_MODULE } from '@mamoru/account/guardian'
 import { alongWith, approveGuardianSetup, checkPrepared, prepareTeamGuardian, type GuardianToSign } from '../../src/web/lib/guardian.ts'
+import { ownCall } from '../own-call.ts'
 
 // otto/mamoru#615: the team's Safe as a guardian, in the browser: only the address the owner was shown, while it is offered, and an
 // approval that adds that one (and the file, when both were asked for) and nobody else.
@@ -25,6 +26,7 @@ afterEach(() => void (globalThis.fetch = real))
 function answering(status: unknown, prepared: GuardianToSign | null = null) {
   const asked: [string, unknown][] = []
   globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    if (!ownCall(url)) return real(url, init)
     asked.push([`${init?.method} ${String(url).split('/guardian')[1]}`, init?.body ? JSON.parse(String(init.body)) : null])
     return Response.json(init?.method === 'GET' ? status : prepared)
   }) as typeof fetch
