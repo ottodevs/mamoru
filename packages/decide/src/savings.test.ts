@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { conservadorLiveV8, grantKey, v7EnginePolicy } from '@mamoru/policy'
 import { address, baseRegistry, entry } from '@mamoru/registry'
 import { sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
-import { allocate, bucketObs, decide, harvestSaleOf, positionValue, reinvestRoomOf, savingsSweepOf, sweepFloorOf, type Observation, type PoolObs, type PositionObs, type VaultObs } from './index.ts'
+import { allocate, bucketObs, decide, harvestSaleOf, positionValue, reinvestRoomOf, savingsDepositFloorOf, savingsSweepOf, sweepFloorOf, type Observation, type PoolObs, type PositionObs, type VaultObs } from './index.ts'
 
 // otto/mamoru#413 (spec 012 savings-layer.md): harvested USDC is savings in the Stable vault, outside the bucket weights.
 // conservador-live-v8 as the engine runs it (Stable 50 in vaults / WETH-USDC 25 / USDC-cbBTC 25, vault floor 1 USDC).
@@ -253,6 +253,15 @@ describe('no savings, no change', () => {
     const e = decide({ ...o, savings: { pending: 0n, shares: {} } }, V8)
     expect(e.decisionId).toBe(d.decisionId)
     expect(e.proposal).toEqual(d.proposal)
+  })
+})
+
+describe('otto/mamoru#655: the deposit floor the app reports', () => {
+  test('the vault floor (1 USDC), whatever the account size; null when the plan has no savings vault', () => {
+    const big = obs({ balances: { USDC: 0n, USDT: 0n, cbBTC: 0n, WETH: 0n }, positions: [position(WETH, 1n, 25_000n * USDC), position(BTC, 2n, 25_000n * USDC)], vaults: [vault('vault:gtUSDCp', 50_000n * USDC), vault('vault:waBasUSDC', 0n)] })
+    expect(savingsDepositFloorOf(big, V8)).toBe(1n * USDC)
+    expect(sweepFloorOf(big, V8) > 1n * USDC).toBe(true)
+    expect(savingsDepositFloorOf(big, { ...V8, buckets: V8.buckets.map((b) => ({ ...b, vaults: [] })) })).toBeNull()
   })
 })
 
