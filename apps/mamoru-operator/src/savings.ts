@@ -9,7 +9,8 @@
 // - a savings deposit (`savings`) moves its assets from pending to its vault: the shares its Deposit minted, at a basis
 //   of the assets. Before its receipt is read, its shares are counted at the vault rate of the read (`rates`), so the
 //   bucket never sees them as its own money in the meantime;
-// - a withdrawal stored with `savingsOut` (computed at prepare, savings first) takes that off, never more than held;
+// - a withdrawal stored with `savingsOut` (computed at prepare, savings first) takes that off, never more than held; one
+//   with `savingsUnsplit` is split here, by the same rule;
 // - a Stop (owner `exit`) empties the books and starts a new epoch;
 // - a cap (a read that held less than the books, `clampSavings`) holds them to what that read held, at its block.
 // Ops stored before this code carry none of these flags and count for nothing: no backfill. Every subtraction lowers a
@@ -18,14 +19,14 @@
 import type { Observation } from '@mamoru/decide'
 import type { AccountSavings } from '@mamoru/domain'
 import type { Registry } from '@mamoru/registry'
-import { anyBetween, BACK_BLOCKS } from './harvested.ts'
+import { anyBetween, unreadHarvests } from './harvested.ts'
 import type { StoredOp } from './state.ts'
 
 /** The savings asset the books count (fee sides, `usdcNet`, the clamp). An account keeps books only when its policy's is this. */
 export const SAVINGS_ASSET = 'USDC'
 
 export type SavingsBooks = {
-  /** The opId of the Stop that last emptied the books; '' before any. Cuts belong to one epoch. */
+  /** The opId of the Stop that last emptied the books; '' before any. */
   epoch: string
   /** Raw USDC in the Safe tagged savings, not deposited yet. */
   pending: bigint
@@ -39,12 +40,15 @@ export type SavingsBooks = {
 
 /** Stored on a withdrawal at prepare (SAV-R5): what it takes from the books when it confirms. Raw units. */
 export type SavingsOut = { pending: string; shares: Record<string, string> }
+/** Stored instead when the books could not be made then (otto/mamoru#626): the amount, and what was held, to split it with once they can. */
+export type SavingsUnsplit = { amount: bigint; usdc: bigint; vaults: VaultRead[] }
 
 /**
  * A read that held less than the books (review of #395): what it held, at its block. Applied as a cap after every op of
  * that block (`pending = min(pending, usdc)`, `shares = min(shares, held)`), so it is idempotent and holds whatever
  * history lands late: an op that lowers the books makes it a no-op (nothing counted twice), an op that does not touch
- * them leaves it in force, an inflow at or before the block was already in what the read held. Kept per epoch.
+ * them leaves it in force, an inflow at or before the block was already in what the read held. A Stop leaves nothing for
+ * those before it to hold. `epoch` is read only by an operator from before otto/mamoru#626.
  */
 export type SavingsCut = { block: number; usdc?: string; shares?: Record<string, string> }
 export type SavingsCuts = { epoch: string; cuts: SavingsCut[] }
@@ -95,7 +99,7 @@ export function savingsOf(ops: readonly StoredOp[], registry: Registry, opts: { 
     if (op.state !== 'confirmed' || op.block === undefined) continue
     if (opts.atBlock !== undefined && op.block > opts.atBlock) continue
     const stop = op.opId.startsWith('own-') && op.kind === 'exit'
-    const relevant = stop || (op.opId.startsWith('own-') && !!op.savingsOut) || (op.opId.startsWith('eng-') && (op.savingsIn || op.savings))
+    const relevant = stop || (op.opId.startsWith('own-') && !!(op.savingsOut ?? op.savingsUnsplit)) || (op.opId.startsWith('eng-') && (op.savingsIn || op.savings))
     if (relevant) events.push({ block: op.block, rank: rankOf(op), seq: seq++, op })
   }
   // A cut is taken at a read, after every op of its block. One of a later block says nothing of this one (otto/mamoru#626).
@@ -108,8 +112,6 @@ export function savingsOf(ops: readonly StoredOp[], registry: Registry, opts: { 
   const lastRate = new Map<string, { shares: bigint; assets: bigint }>()
   for (const e of events) {
     if (e.cut) {
-      // Caps of another epoch (before the last Stop) do not apply.
-      if ((opts.cuts?.epoch ?? '') !== books.epoch) continue
       if (e.cut.usdc !== undefined && books.pending > BigInt(e.cut.usdc)) books.pending = BigInt(e.cut.usdc)
       for (const [vault, held] of Object.entries(e.cut.shares ?? {})) {
         const v = books.vaults[vault]
@@ -125,8 +127,9 @@ export function savingsOf(ops: readonly StoredOp[], registry: Registry, opts: { 
         unpriced = false
         continue
       }
-      takePending(books, BigInt(op.savingsOut!.pending))
-      for (const [vault, s] of Object.entries(op.savingsOut!.shares)) takeShares(books, vault, BigInt(s))
+      const out = op.savingsOut ?? savingsOutOf(clipBooks(books, op.savingsUnsplit!.usdc, op.savingsUnsplit!.vaults), op.savingsUnsplit!.amount, op.savingsUnsplit!.vaults)
+      takePending(books, BigInt(out?.pending ?? 0))
+      for (const [vault, s] of Object.entries(out?.shares ?? {})) takeShares(books, vault, BigInt(s))
       continue
     }
     if (op.savingsIn && op.step === 'harvest') {
@@ -191,34 +194,27 @@ export function savingsOf(ops: readonly StoredOp[], registry: Registry, opts: { 
  * The spec's clamp made persistent: the books never above what the Safe holds (`usdc`, the vaults' shares). A read that
  * holds less is stored as a cap at its block, so the books stay down when the balance comes back (a later deposit is
  * never tagged savings). Returns the books after it and the caps to store (the caller saves them when changed).
- * `unsure` (otto/mamoru#626): a harvest or its sale is unread, so pending may be more than the books say and what the Safe
- * holds is stored whatever they say, but where it says nothing (as clampHarvested): one no lower than a cap before it, with no
- * harvest and no sale of one that can lie between them. A cap goes when an equal one follows it and no savings can have been
- * spent between them. Caps of a later block than this read's stay as they are.
+ * otto/mamoru#626: while a harvest or its sale is unread the books may be more than they say, and what the Safe holds is
+ * stored whatever they say, but where it says nothing (as clampHarvested): no lower than a cap before it, with no op that can
+ * lie between them and add to that part. A cap goes only when a Stop emptied the books after it, by `old`.
  */
-export function clampSavings(ops: readonly StoredOp[], registry: Registry, read: { block: number; usdc: bigint | undefined; vaults: readonly VaultRead[] }, stored?: SavingsCuts, unsure = false): { books: SavingsBooks; cuts: SavingsCuts } {
-  // Caps from before the last Stop are dropped: it emptied what they applied to. Those of a read after it hold, whichever Stop was the last known then.
-  const { epoch } = savingsOf(ops, registry, { atBlock: read.block })
-  const stop = ops.find((o) => o.opId === epoch)?.block ?? 0
-  const all = (stored?.cuts ?? []).filter((c) => c.block >= stop)
-  const first = savingsOf(ops, registry, { atBlock: read.block, rates: read.vaults, cuts: { epoch, cuts: all } })
-  const upTo = all.filter((c) => c.block <= read.block)
-  const cut: SavingsCut = { block: read.block }
-  const told = () => upTo.some((c) => c.usdc !== undefined && BigInt(c.usdc) <= read.usdc! && !anyBetween(ops, c.block, read.block, (o) => o.savingsIn === true))
-  // A balance the read did not return is no sign the USDC left (review of #395): no cap from a missing entry.
-  if (read.usdc !== undefined && (first.pending > read.usdc || (unsure && !told()))) cut.usdc = read.usdc.toString()
-  for (const [vault, v] of Object.entries(first.vaults)) {
-    // A vault this read did not return (unread, or not read at all) is no sign its shares left.
-    const r = read.vaults.find((x) => x.name === vault)
-    if (r && v.shares > r.shares) (cut.shares ??= {})[vault] = r.shares.toString()
+export function clampSavings(ops: readonly StoredOp[], registry: Registry, read: { block: number; old: number; usdc: bigint | undefined; vaults: readonly VaultRead[] }, stored?: SavingsCuts): { books: SavingsBooks; cuts: SavingsCuts } {
+  const unsure = unreadHarvests(ops, read.block).length > 0
+  const kept = (stored?.cuts ?? []).filter((c) => !anyBetween(ops, c.block, read.old, (o) => o.block !== undefined && o.opId.startsWith('own-') && o.kind === 'exit'))
+  const made = (cuts: SavingsCut[]) => {
+    const books = savingsOf(ops, registry, { atBlock: read.block, rates: read.vaults, cuts: { epoch: '', cuts } })
+    return { books, cuts: { epoch: books.epoch, cuts } }
   }
-  if (cut.usdc === undefined && !cut.shares) return { books: first, cuts: { epoch, cuts: all } }
-  const kept = upTo.filter((c, i) => {
-    const next = upTo[i + 1]
-    return c.shares || !next || next.usdc !== c.usdc || next.block > read.block - BACK_BLOCKS || anyBetween(ops, c.block, next.block, (o) => o.savings === true || o.savingsOut !== undefined)
-  })
-  const cuts = { epoch, cuts: [...kept, cut, ...all.filter((c) => c.block > read.block)] }
-  return { books: savingsOf(ops, registry, { atBlock: read.block, rates: read.vaults, cuts }), cuts }
+  const first = made(kept)
+  const cut: SavingsCut = { block: read.block }
+  const caps = (tagged: bigint, held: bigint, of: (c: SavingsCut) => string | undefined, adds: (o: StoredOp) => boolean) =>
+    tagged > held || (unsure && !kept.some((c) => c.block <= read.block && of(c) !== undefined && BigInt(of(c)!) <= held && !anyBetween(ops, c.block, read.block, adds)))
+  // A balance the read did not return is no sign the USDC left (review of #395), nor is a vault it did not that its shares did.
+  if (read.usdc !== undefined && caps(first.books.pending, read.usdc, (c) => c.usdc, (o) => o.savingsIn === true)) cut.usdc = read.usdc.toString()
+  for (const { name, shares } of read.vaults) {
+    if (caps(first.books.vaults[name]?.shares ?? 0n, shares, (c) => c.shares?.[name], (o) => o.savings === true)) (cut.shares ??= {})[name] = shares.toString()
+  }
+  return cut.usdc === undefined && !cut.shares ? first : made([...kept, cut])
 }
 
 /**

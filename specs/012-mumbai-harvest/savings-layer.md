@@ -40,13 +40,15 @@ Derived at every review from the account's stored ops (as `harvested.ts` does), 
   `-= ` assets of each savings deposit;
 - `shares[vault] += ` the deposit's minted shares, `basis += ` its assets; a deposit whose receipt is not read yet is
   counted at the vault rate of the review (so the drain band never sees it as bucket money);
-- a confirmed withdrawal subtracts its stored `savingsOut`; a confirmed Stop resets the books (new epoch);
-- clamps: `pending ≤ USDC held`, `shares ≤ shares held`; what a clamp takes is stored per epoch (like
-  `harvestedCuts`: what was held at a block) so a later deposit never re-tags as savings. While a harvest or its sale is
-  unread the USDC held is stored whether it dips or not, unless one stored before says as much (otto/mamoru#626). A clamp
+- a confirmed withdrawal subtracts its stored `savingsOut`; a confirmed Stop resets the books. One prepared while the books
+  could not be made stores what the split needs instead (`savingsUnsplit`), and the books make it once they can be;
+- clamps: `pending ≤ USDC held`, `shares ≤ shares held`; what was held is stored at its block (like `harvestedCuts`) so a
+  later deposit never re-tags as savings. While a harvest or its sale is unread it is stored whether it dips or not, unless
+  one stored before says as much, and it goes only once a Stop has emptied the books after it (otto/mamoru#626). A clamp
   lowers basis pro rata;
 - books that cannot be made are unknown, not empty (`Observation.savingsUnknown`, otto/mamoru#626): a vault is not
-  redeemed for the weight of its bucket until they can be, for part of it may be savings.
+  redeemed for the weight of its bucket until they can be, for part of it may be savings. So are those of a review far
+  behind the furthest one, and of an account with the balances of thousands of reviews kept.
 
 Savings + bucket is always the account: the books are a partition of balances already counted, never an addition.
 

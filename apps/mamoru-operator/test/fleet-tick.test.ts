@@ -366,7 +366,7 @@ describe('the engine with a fleet tick (otto/mamoru#534)', () => {
     if (savedLag === undefined) delete process.env.MAMORU_HEAD_LAG
     else process.env.MAMORU_HEAD_LAG = savedLag
   })
-  const engineOn = (rpcUrl: string, hooks: Pick<ConstructorParameters<typeof Engine>[0], 'onObserved' | 'fleetObserve' | 'harvested' | 'savings' | 'decideOnly'>) => {
+  const engineOn = (rpcUrl: string, hooks: Pick<ConstructorParameters<typeof Engine>[0], 'onObserved' | 'fleetObserve' | 'books' | 'decideOnly'>) => {
     const e = new Engine(
       { mode: 'live', chainId: 8453, signingChainIds: [8453], rpcUrl, bundlerUrl: 'http://127.0.0.1:9/', policy, account: ACCOUNT, sessionKey, nonceLane: 0, depositsAfter: 800n, historyFromBlock: 800n, sessions: sessions(), catchUpBlocks: 50n, ...hooks },
       { waitBlock: async () => {} },
@@ -416,22 +416,20 @@ describe('the engine with a fleet tick (otto/mamoru#534)', () => {
       const o = r.observation
       return { ...('harvested' in o ? { harvested: o.harvested } : {}), ...('harvestUnread' in o ? { harvestUnread: o.harvestUnread } : {}), ...('savings' in o ? { savings: o.savings } : {}), ...('savingsUnknown' in o ? { savingsUnknown: o.savingsUnknown } : {}) }
     }
-    const harvested = () => ({ WETH: { amount: 20n, since: 5 } })
+    const books = () => ({ harvested: { WETH: { amount: 20n, since: 5 } } })
     const known = { harvested: { WETH: { amount: 9n, since: 5 } } }
-    expect(await said({ harvested })).toEqual(known)
-    expect(await said({ harvested, harvestUnread: async () => false })).toEqual(known)
-    expect(await said({ harvested, harvestUnread: async () => true })).toEqual({ ...known, harvestUnread: true })
-    expect(await said({ harvested: () => null, harvestUnread: async () => false })).toEqual({})
+    expect(await said({ books })).toEqual(known)
+    expect(await said({ books, harvestUnread: async () => false })).toEqual(known)
+    expect(await said({ books, harvestUnread: async () => true })).toEqual({ ...known, harvestUnread: true })
+    expect(await said({ books: () => ({ harvested: null, savings: undefined }), harvestUnread: async () => false })).toEqual({})
     const savings = { pending: 1n, shares: {} }
-    expect(await said({ savings: () => savings })).toEqual({ savings })
-    expect(await said({ savings: () => undefined })).toEqual({})
-    expect(await said({ savings: () => null, harvestUnread: async () => true })).toEqual({ harvestUnread: true, savingsUnknown: true })
+    expect(await said({ books: () => ({ ...books(), savings }) })).toEqual({ ...known, savings })
+    expect(await said({ books: () => ({ harvested: null, savings: null }), harvestUnread: async () => true })).toEqual({ harvestUnread: true, savingsUnknown: true })
     const order: string[] = []
     await said({
       harvestUnread: async (block) => { await Bun.sleep(5); order.push(`read ${block === seen.block.number}`); return false },
-      harvested: () => (order.push('harvested'), {}),
-      savings: () => void order.push('savings'),
+      books: (balances, vaults, block) => (order.push(`books ${block === seen.block.number} ${balances.WETH} ${vaults === seen.vaults}`), books()),
     })
-    expect(order).toEqual(['read true', 'harvested', 'savings'])
+    expect(order).toEqual(['read true', 'books true 9 true'])
   })
 })

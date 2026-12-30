@@ -6,13 +6,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { sessionNonceKey } from '@mamoru/account/sessions'
 import { conservadorLiveV8 } from '@mamoru/policy'
-import { address, baseRegistry, entryPointV07Abi } from '@mamoru/registry'
+import { address, baseRegistry, entryPointV07Abi, registryFor } from '@mamoru/registry'
 import { encodeAbiParameters, encodeEventTopics, parseAbi, TransactionReceiptNotFoundError, type Address, type Hex, type Log } from 'viem'
-import { HARVEST_ALERT_MS, HARVEST_RETRY_MS, HARVEST_SETTLED_MS, HarvestReads } from '../src/harvest-reads.ts'
+import { BOOKS_KEPT, HARVEST_ALERT_MS, HARVEST_RETRY_MS, HARVEST_SETTLED_MS, HarvestReads } from '../src/harvest-reads.ts'
 import { bookOps, harvestedOf, unreadHarvests } from '../src/harvested.ts'
 import { collapseFailed, Operator } from '../src/operator.ts'
 import type { Relayer } from '../src/relayer.ts'
-import { StateStore, type AccountState, type StoredOp } from '../src/state.ts'
+import { parseState, StateStore, type AccountState, type StoredOp } from '../src/state.ts'
 import { savingsOf } from '../src/savings.ts'
 import { FACTS_PER_TICK, factsFromLogs, receiptRefusal, type OpFacts } from '../src/yield-receipts.ts'
 import { ctx, quiet, sign, TO, world } from './owner-world.ts'
@@ -65,18 +65,17 @@ function setup(ops: StoredOp[], x: { carried?: { storedId: string; nonce: bigint
   const op = new Operator({ chainId: 8453, registry: baseRegistry } as never, client as never, { address: OTHER } as unknown as Relayer, store) as unknown as {
     harvestReads: HarvestReads
     savingsBooked(a: AccountState): boolean
-    harvestedForReview(a: AccountState, b: object, block: bigint): object | null
-    savingsForReview(a: AccountState, b: object, v: unknown[], block: bigint): { pending: bigint } | null | undefined
+    booksForReview(a: AccountState, b: object, v: unknown[], block: bigint): { harvested: object | null; savings?: { pending: bigint } | null }
     savingsFigure(key: string, read: object, block: number): { pendingUsdc: string } | undefined
-    savingsOutFor(a: AccountState, r: object, amount: bigint): { pending: string } | undefined
+    savingsOutFor(a: AccountState, r: object, amount: bigint): Pick<StoredOp, 'savingsOut' | 'savingsUnsplit'>
     runners: Map<string, object>
     stopLoop(key: string): void
   }
   op.savingsBooked = () => true
-  if (limitMs !== undefined) op.harvestReads = new HarvestReads(client as never, baseRegistry, 0, store.save, limitMs)
+  if (limitMs !== undefined) op.harvestReads = new HarvestReads(client as never, baseRegistry, 0, store.save, () => 9_000, limitMs)
   const lines: string[] = []
   return {
-    acc, chain, op, lines, client, saves: () => saves,
+    acc, chain, op, lines, client, store, saves: () => saves,
     /** A receipt whose logs are those of this op, its own event last. */
     lands: (o: StoredOp, logs: Log[], y: { block?: number; sender?: Address; hash?: Hex; tx?: Hex } = {}) => receipts.set(o.txHash!, { transactionHash: y.tx ?? (o.txHash as Hex), blockNumber: BigInt(y.block ?? o.block!), logs: [...logs, userOp(y.hash ?? (o.userOpHash as Hex), y.sender)] }),
     /** What one review knows, in the engine's order: the receipts, then the two books made of them. */
@@ -84,8 +83,7 @@ function setup(ops: StoredOp[], x: { carried?: { storedId: string; nonce: bigint
       const said = spyOn(console, 'error').mockImplementation((l: string) => void lines.push(l))
       try {
         const unread = await op.harvestReads.read(acc, block)
-        const harvested = op.harvestedForReview(acc, bal, BigInt(block))
-        const savings = op.savingsForReview(acc, bal, [], BigInt(block))
+        const { harvested, savings } = op.booksForReview(acc, bal, [], BigInt(block))
         return { unread, harvested, pending: savings === null ? 'unknown' : (savings?.pending ?? 0n) }
       } finally {
         said.mockRestore()
@@ -321,7 +319,7 @@ describe('rows that are the same operation count once', () => {
     const logs = collect(700n, 30n)
     w.lands(a, logs)
     await w.review()
-    const said = () => [w.op.savingsFigure(w.acc.accountKey, { usdc: 10n ** 9n, vaults: [] }, 100)?.pendingUsdc, w.op.savingsOutFor(w.acc, { block: 100n, vaults: [], usdc: 10n ** 9n }, 50n)?.pending]
+    const said = () => [w.op.savingsFigure(w.acc.accountKey, { usdc: 10n ** 9n, vaults: [] }, 100)?.pendingUsdc, w.op.savingsOutFor(w.acc, { block: 100n, vaults: [], usdc: 10n ** 9n }, 50n).savingsOut?.pending]
     expect(said()).toEqual(['0', undefined])
     a.facts = stored(a, logs)
     b.facts = stored(b, logs)
@@ -394,7 +392,7 @@ describe('a dip lowers for good all that was harvested up to it: what the Safe h
     // The figure and the split of a withdrawal say the same once the ledger has it.
     o.facts = stored(o, collect(700n, 30n))
     expect(w.op.savingsFigure(w.acc.accountKey, { usdc: 10n ** 9n, vaults: [] }, 101)?.pendingUsdc).toBe('10')
-    expect(w.op.savingsOutFor(w.acc, { block: 101n, vaults: [], usdc: 10n ** 9n }, 50n)?.pending).toBe('10')
+    expect(w.op.savingsOutFor(w.acc, { block: 101n, vaults: [], usdc: 10n ** 9n }, 50n).savingsOut?.pending).toBe('10')
   })
   test('while one waits, the same balance is stored once; with all of them read nothing is stored', async () => {
     const [a, b] = [harvest(50), harvest(55, { txHash: undefined })]
@@ -408,6 +406,18 @@ describe('a dip lowers for good all that was harvested up to it: what the Safe h
     const saves = w.saves()
     for (const block of [103, 104]) expect(await w.review(block)).toEqual(known(700n, 30n))
     expect(w.saves()).toBe(saves)
+  })
+  test('what one review takes off both books is one write', async () => {
+    const o = harvest(50)
+    o.facts = stored(o, collect(700n, 30n))
+    const w = setup([o])
+    expect(await w.review(100, holds(200n, 10n))).toEqual(known(200n, 10n))
+    expect([w.acc.harvestedCuts?.length, w.acc.savingsCuts?.cuts.length, w.saves()]).toEqual([1, 1, 1])
+    // Of one book alone too, and nothing when there is nothing new.
+    for (const [bal, saves] of [[holds(200n, 9n), 2], [holds(100n, 9n), 3], [holds(100n, 9n), 3]] as const) {
+      await w.review(101, bal)
+      expect(w.saves()).toBe(saves)
+    }
   })
   test('a sale that may have landed is no dip', async () => {
     const o = harvest(50)
@@ -476,7 +486,7 @@ describe('books that cannot be made', () => {
   test('nothing is known of the harvests nor of the savings, nothing is placed, and no cut is stored; the review goes on', async () => {
     const { d, w } = broken()
     for (const block of [100, 101]) expect(await w.review(block, { WETH: 200n, USDC: 10n })).toEqual({ unread: true, harvested: null, pending: 'unknown' })
-    expect([w.acc.harvestedCuts, w.acc.savingsCuts, w.saves()]).toEqual([undefined, undefined, 0])
+    expect([w.acc.harvestedCuts, w.acc.savingsCuts]).toEqual([undefined, undefined])
     expect(w.lines).toEqual([expect.stringContaining('the books of its harvests cannot be made, nothing is placed and nothing of them is sold until they can: ')])
     d.facts = stored(d, collect(1n, 1n))
     expect(await w.review(102)).toEqual(known(701n, 31n))
@@ -492,6 +502,61 @@ describe('books that cannot be made', () => {
     // An account whose policy keeps no savings has none, whatever cannot be made.
     w.op.savingsBooked = () => false
     expect(await w.review()).toEqual({ unread: true, harvested: null, pending: 0n })
+  })
+  test('since when is stored on the account, so a restart does not put its alert off; three writes from the first to the last', async () => {
+    const { d, w } = broken()
+    const good = d.facts!.fees[0]!.fee1
+    const start = (T + 5_000) * 1_000
+    const alerts = () => w.lines.filter((l) => l.startsWith('[alert]')).length
+    for (const [ms, unmade, sent, saves] of [[0, { since: start }, 0, 1], [1, { since: start }, 0, 1], [HARVEST_ALERT_MS - 1, { since: start }, 0, 1], [HARVEST_ALERT_MS, { since: start, told: true }, 1, 2], [9 * HARVEST_ALERT_MS, { since: start, told: true }, 1, 2]] as const) {
+      setSystemTime(new Date(start + ms))
+      w.op.harvestReads.forget(w.acc.accountKey)
+      await w.review()
+      expect([w.acc.booksUnmade, alerts(), w.saves()]).toEqual([unmade, sent, saves])
+    }
+    d.facts!.fees = [{ ...d.facts!.fees[0]!, fee0: '1', fee1: good }]
+    expect((await w.review()).unread).toBe(false)
+    expect([w.acc.booksUnmade, w.saves()]).toEqual([undefined, 3])
+  })
+  test('a review too far behind the furthest one has none, for a balance kept for it can be gone', async () => {
+    for (const [chainId, back] of [[8453, 9_000], [143, 6_000]] as const) {
+      const o = harvest(50_000)
+      o.facts = stored(o, collect(700n, 30n))
+      const w = setup([o])
+      const op = new Operator({ chainId, registry: registryFor(chainId) } as never, w.client as never, { address: OTHER } as unknown as Relayer, w.store) as unknown as typeof w.op
+      w.op.harvestReads = op.harvestReads
+      const at = 100_000
+      expect((await w.review(at)).unread).toBe(false)
+      expect(w.acc.booksBlock).toBe(at)
+      expect((await w.review(at - back)).unread).toBe(false)
+      expect(await w.review(at - back - 1)).toEqual({ unread: true, harvested: null, pending: 'unknown' })
+      expect(w.lines.at(-1)).toContain('too far behind one of')
+      // It is the furthest one that counts, and not the last.
+      expect([w.acc.booksBlock, (await w.review(at - back + 1)).unread, w.acc.booksBlock]).toEqual([at, false, at])
+    }
+  })
+  test('and a balance is kept for as long as one can read behind what emptied its book', async () => {
+    const o = harvest(50)
+    o.facts = stored(o, collect(700n, 30n))
+    const w = setup([o, { opId: 'own-70-exit', kind: 'exit', state: 'confirmed', block: 70, txHash: h(70), updatedAt: '' } as StoredOp])
+    w.acc.harvestedCuts = [{ token: 'WETH', block: 60, held: '5' }]
+    w.acc.savingsCuts = { epoch: '', cuts: [{ block: 60, usdc: '5' }] }
+    for (const [at, kept, saves] of [[70 + 8_999, 1, 0], [70 + 9_000, 0, 1]] as const) {
+      expect((await w.review(at)).unread).toBe(false)
+      expect([w.acc.harvestedCuts.length, w.acc.savingsCuts.cuts.length, w.acc.booksBlock, w.saves()]).toEqual([kept, kept, at, saves])
+    }
+  })
+  test('nor does one with the balances of too many reviews', async () => {
+    const o = harvest(50)
+    o.facts = stored(o, collect(700n, 30n))
+    const kept = (n: number) => Array.from({ length: n }, (_, i) => ['WETH', 'cbBTC'].map((token) => ({ token, block: 60 + i, held: '5' }))).flat()
+    for (const [n, unread] of [[BOOKS_KEPT, false], [BOOKS_KEPT + 1, true]] as const) {
+      const [w, v] = [setup([o]), setup([o])]
+      w.acc.harvestedCuts = kept(n)
+      v.acc.savingsCuts = { epoch: '', cuts: Array.from({ length: n }, (_, i) => ({ block: 60 + i, usdc: '5' })) }
+      for (const x of [w, v]) expect((await x.review(100_000)).unread).toBe(unread)
+      expect(w.lines.length).toBe(unread ? 1 : 0)
+    }
   })
   test('one line for each reason, one alert after an hour, and again from the start once they could be made', async () => {
     const { d, w } = broken()
@@ -865,7 +930,7 @@ test('what is stored while a harvest is unread is the same after a restart: its 
   const w = setup([o], { carried: [{ storedId: o.opId, nonce: (lane << 64n) | 9n }] })
   const store = new StateStore(dir)
   store.state.accounts[w.acc.accountKey] = w.acc
-  w.op.harvestReads = new HarvestReads(w.client as never, baseRegistry, 0, () => store.save())
+  w.op.harvestReads = new HarvestReads(w.client as never, baseRegistry, 0, () => store.save(), () => 9_000)
   // Of its three copies only the one that is still watched may have landed: it is on a lane of its own.
   Object.assign(w.client, { readContract: async ({ args }: { args: [Address, bigint] }) => (args[1] === lane ? (lane << 64n) | 10n : 0n) })
   expect((await w.review(100, { WETH: 200n, USDC: 10n })).unread).toBe(true)
@@ -884,8 +949,8 @@ test('what is stored while a harvest is unread is the same after a restart: its 
 
 describe('an owner leaves as if every harvest had been read', () => {
   /** An account with a position, idle cbBTC and a harvest nobody has read; with `waits`, a review has said so. */
-  const account = async (waits: boolean) => {
-    const w = world(5_000_000n, { v8Policy: conservadorLiveV8 })
+  const account = async (waits: boolean, cfg: object = {}) => {
+    const w = world(5_000_000n, { v8Policy: conservadorLiveV8, ...cfg })
     w.chain.deployed = true
     w.chain.positions = [{ tokenId: 7n, liquidity: 1_000_000_000n }]
     w.knobs.idle = { cbBTC: 5_000_000n }
@@ -906,18 +971,58 @@ describe('an owner leaves as if every harvest had been read', () => {
     expect(tx!.stop!.swaps.length).toBeGreaterThan(0)
     expect([tx!.safeTxHash, tx!.summary]).toEqual([plain!.safeTxHash, plain!.summary])
   })
-  test('with books that cannot be made, both go: a withdrawal then takes nothing from the savings, which later reviews keep within what is left', async () => {
-    const out = async (broken: boolean) => {
-      const { w, acc } = await account(true)
+  test('with books that cannot be made, both go; once they can, the withdrawal has taken from the savings what it would have', async () => {
+    const VAULT = 'vault:gtUSDCp'
+    const E18 = 10n ** 18n
+    /** 2 USDC of savings in the Safe and, with `shares`, 4 of the 9 USDC in the vault. */
+    const out = async (broken: boolean, shares: boolean, amountUsdc: string, pays = false) => {
+      const { w, acc } = await account(true, pays ? { opsFlags: () => ({ yield_fee: true }), opsScopedFlags: () => ({ yield_fee: null }) } : {})
+      // 10 % of the 2 USDC it collected.
+      if (pays) acc.ops[0]!.facts = { ...acc.ops[0]!.facts!, at: '2026-11-05T10:00:00.000Z', feeable: true, fees: [{ ...acc.ops[0]!.facts!.fees[0]!, usdc: '2000000' }] }
+      const read = { usdc: 5_000_000n, vaults: shares ? [{ name: VAULT, shares: 9n * E18, assets: 9_000_000n }] : [] }
+      if (shares) {
+        const d = { opId: 'eng-1-1-op-45-vault_deposit', kind: 'enter', step: 'vault_deposit', state: 'confirmed', savings: true, block: 45, txHash: h(45), userOpHash: h(1_045), tokenIn: 'USDC', tokenOut: VAULT, amountIn: '4000000', updatedAt: '' } as unknown as StoredOp
+        acc.ops.push({ ...d, facts: { ...stored(d, []), vaultFlows: [{ vault: VAULT, kind: 'deposit', assets: '4000000', shares: `${4n * E18}`, logIndex: 1 }] } as OpFacts })
+        acc.ops[0]!.facts!.fees[0]!.fee1 = '6000000'
+        const readOf = w.op as unknown as { readOf(...a: unknown[]): Promise<object> }
+        const real = readOf.readOf.bind(w.op)
+        readOf.readOf = async (...a) => ({ ...(await real(...a)), usdc: read.usdc, vaults: [{ ...read.vaults[0]!, maxWithdraw: 0n }] })
+      }
+      const fee = acc.ops[0]!.facts!.fees[0]!.fee1
       if (broken) acc.ops[0]!.facts!.fees[0]!.fee1 = 'x'
-      const plan = (await quiet(() => w.op.prepareTransfer(ctx, { to: TO, amountUsdc: '5500000' }))).out
+      const plan = (await quiet(() => w.op.prepareTransfer(ctx, { to: TO, amountUsdc }))).out
       await quiet(() => w.op.submit(ctx, 'transfer', sign(plan.ownerTx)))
-      const stop = (await quiet(() => w.op.prepareStop(ctx))).out.stop
-      return { hash: plan.ownerTx.safeTxHash, summary: plan.ownerTx.summary, reduce: plan.reduce, stop, savingsOut: acc.ops.find((o) => o.kind === 'transfer')!.savingsOut }
+      const stop = shares ? undefined : (await quiet(() => w.op.prepareStop(ctx))).out.stop
+      const row = acc.ops.find((o) => o.kind === 'transfer')!
+      expect([row.savingsOut !== undefined, row.savingsUnsplit !== undefined]).toEqual([!broken, broken])
+      expect(collapseFailed([row])[0]).not.toHaveProperty('savingsUnsplit')
+      // It lands, and somebody repairs the row.
+      Object.assign(row, { state: 'confirmed', block: 2_000 })
+      acc.ops[0]!.facts!.fees[0]!.fee1 = fee
+      const kept = parseState(JSON.stringify(acc, (_, v) => (typeof v === 'bigint' ? { $big: `${v}` } : v))) as unknown as AccountState
+      const books = savingsOf(bookOps(kept.ops, 3_000), baseRegistry, { atBlock: 3_000 })
+      return { hash: plan.ownerTx.safeTxHash, summary: plan.ownerTx.summary, reduce: plan.reduce, stop, pending: books.pending, shares: books.vaults[VAULT]?.shares ?? 0n }
     }
-    const [plain, broken] = [await out(false), await out(true)]
-    expect(plain.savingsOut?.pending).toBe('2000000')
-    expect(broken).toEqual({ ...plain, savingsOut: undefined })
+    for (const [shares, amount, left] of [[false, '1500000', [500_000n, 0n]], [false, '5500000', [0n, 0n]], [true, '1500000', [500_000n, 4n * E18]], [true, '3000000', [0n, 3n * E18]]] as const) {
+      const plain = await out(false, shares, amount)
+      expect([plain.pending, plain.shares]).toEqual([...left])
+      expect(await out(true, shares, amount)).toEqual(plain)
+    }
+    // What pays Mamoru's fee leaves the savings too.
+    const paid = await out(false, false, '1500000', true)
+    expect(paid.pending).toBe(300_000n)
+    expect(await out(true, false, '1500000', true)).toEqual(paid)
+  })
+  test('nor is it split by books that the last review could not make', async () => {
+    const o = harvest(50)
+    o.facts = stored(o, collect(700n, 30n))
+    const w = setup([o])
+    const read = { block: 101n, vaults: [{ name: 'vault:gtUSDCp', shares: 3n, assets: 3n, maxWithdraw: 3n }], usdc: 100n }
+    expect(w.op.savingsOutFor(w.acc, read, 50n)).toEqual({ savingsOut: { pending: '30', shares: {} } })
+    w.acc.booksUnmade = { since: 1 }
+    expect((await quiet(async () => w.op.savingsOutFor(w.acc, read, 50n))).out).toEqual({ savingsUnsplit: { amount: 50n, usdc: 100n, vaults: [{ name: 'vault:gtUSDCp', shares: 3n, assets: 3n }] } })
+    w.op.savingsBooked = () => false
+    expect(w.op.savingsOutFor(w.acc, read, 50n)).toEqual({})
   })
   test('a withdrawal, from the savings first and from its position after them', async () => {
     for (const [amountUsdc, unwinds] of [['1000000', 0], ['5500000', 1]] as const) {

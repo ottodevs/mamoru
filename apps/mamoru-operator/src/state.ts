@@ -19,7 +19,7 @@ import type { RemoteGuardianSignature } from './remote-guardian.ts'
 import type { ReleaseState } from './release.ts'
 import type { Counters, HoldBook, HoldOut } from './hold-book.ts'
 import type { HarvestedCut } from './harvested.ts'
-import type { SavingsCuts, SavingsOut } from './savings.ts'
+import type { SavingsCuts, SavingsOut, SavingsUnsplit } from './savings.ts'
 import type { Stranded } from './stranded.ts'
 import type { AnnounceRecord } from './readiness.ts'
 
@@ -95,11 +95,12 @@ export type StoredOp = OpView & {
   /**
    * otto/mamoru#413 (spec 012 savings-layer.md), engine ops stored by the savings code: `savingsIn` on a harvest or a
    * harvest sale (its USDC is savings), `savings` on a savings deposit (its shares are tagged savings). Owner withdrawal:
-   * `savingsOut`, what it takes from the savings books when it confirms (computed at prepare). savings.ts reads them.
+   * `savingsOut`, what it takes from the savings books when it confirms (computed at prepare), or `savingsUnsplit`. savings.ts reads them.
    */
   savingsIn?: true
   savings?: true
   savingsOut?: SavingsOut
+  savingsUnsplit?: SavingsUnsplit
   /**
    * otto/mamoru#618 (spec 020, hold-book.ts): `hold` on an engine op of the held layer (OpView). `holdOut` on a withdrawal: what it takes from what was left to buy. `holdFrom` on the approval of a policy with
    * `hold`: the account's operation counters before it was sent. `nonce`: an engine op's place on its nonce lane (the low
@@ -208,8 +209,11 @@ export type AccountState = {
    */
   harvestedCuts?: HarvestedCut[]
   harvestedCut?: Record<string, { since: number; cut: string }>
-  /** otto/mamoru#413: what reads with a balance below the savings books took off, per epoch (savings.ts clampSavings). */
+  /** otto/mamoru#413: what reads with a balance below the savings books took off (savings.ts clampSavings). */
   savingsCuts?: SavingsCuts
+  /** otto/mamoru#626: the furthest block a review made both books at (written with the next save: one that drops a cut is), and since when (ms) none could, `told` once alerted (harvest-reads.ts). */
+  booksBlock?: number
+  booksUnmade?: { since: number; told?: true }
   /** otto/mamoru#618 (spec 020): what is left to buy of the token its policy holds (hold-book.ts). Absent: never on such a policy. */
   holdBook?: HoldBook
   /** Spec 006: the cap (base units) the account's current grants were sized for, from its last confirmed activation or renewal. Absent: LIVE_CAP_USDC. */

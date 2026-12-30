@@ -50,7 +50,6 @@ const ALLOWED: Record<string, string> = {
   WINDOW_BLOCKS: 'default without a chain; syncOnce uses WINDOW_SECONDS',
   SNAPSHOT_RETENTION_BLOCKS: 'default without a chain; syncOnce uses SNAPSHOT_RETENTION_SECONDS',
   VOUCHED_BLOCKS_PER_RUN: 'a count of blocks per run, not a duration',
-  BACK_BLOCKS: 'a distance between the blocks of two reviews, far past what a provider is behind by on any chain (#626)',
 }
 
 function files(dir: string): string[] {
