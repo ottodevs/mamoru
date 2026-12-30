@@ -412,6 +412,28 @@ describe('money in and out (SP-06)', () => {
     }
   })
 
+  test('a token sent in a hundred small steps to an account under its high: the floor misses less than came in and less than 15 % of the account, and nothing at the high', async () => {
+    for (const [by, under] of [[0.8, true], [1, false]] as const) {
+      const w = world()
+      const at = { stable: 700, weth: 300 }
+      await w.review(at)
+      w.later()
+      const { value } = await w.review({ ...at, by })
+      const should = 0.85 * w.high
+      for (let i = 1; i <= 100; i++) {
+        w.later()
+        // 4 each time, as WETH at the price there is.
+        expect((await w.review({ stable: 700, weth: 300 + (4 * i) / by, by })).share).toBeGreaterThan(0)
+      }
+      const [last, came] = [Number(w.book.last.value) / 1e6, 400]
+      expect(last).toBeCloseTo(value! + came, 0)
+      const missed = (should * last) / value! - 0.85 * w.high
+      expect(missed).toBeLessThan(Math.min(came, 0.15 * last))
+      // At its high only the last of them, which the next read has to confirm.
+      expect(missed).toBeCloseTo(under ? 76 : 0.85 * 4, 0)
+    }
+  })
+
   test("what an operation of the account's own brought to the Safe is no deposit, nor one that was in the last read", async () => {
     const w = world()
     await w.review({ stable: 1_000 })
@@ -583,6 +605,67 @@ describe('many small movements are never a fall (SP-06)', () => {
       if (!gain) expect(room(w)).toBeCloseTo(before, 5)
     }
   })
+})
+
+describe('against a ledger that knows everything (SP-06)', () => {
+  test('sixty random histories of prices, money and trades: the distance to the floor is the one of the ledger, which was told each movement and its order', async () => {
+    let seed = 649
+    const rnd = () => {
+      seed = (seed + 0x6d2b79f5) | 0
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed)
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+      return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296
+    }
+    let [late, soon, moved] = [0, 0, 0]
+    for (let k = 0; k < 60; k++) {
+      const w = world()
+      // `units` of WETH at `by`. It starts 10 % under its high, so no read makes a new one.
+      let [stable, usdc, units, by] = [700, 0, 300, 1]
+      await w.review({ stable, weth: units })
+      by = 0.67
+      const value = () => stable + usdc + units * by
+      let high = 1_000
+      const flow = (x: number) => ((high *= (value() + x) / value()), (usdc += x), moved++)
+      w.later()
+      await w.review({ stable, weth: units, by })
+      for (let i = 0; i < 20; i++) {
+        w.later()
+        const what = Math.floor(rnd() * 7)
+        const move = () => (by *= 1 + (rnd() - 0.5) * 0.02)
+        const first = rnd() < 0.5
+        if (what === 1) {
+          // The engine trades on the last read, and the prices move after it.
+          w.engine()
+          const [x, cost] = [rnd() * 40 * (rnd() < 0.5 ? 1 : -1), rnd()]
+          units -= x / by
+          stable += x
+          flow(-cost)
+        }
+        if (!first) move()
+        // Up to 5 % out through Mamoru or with another wallet; up to 20 % in, seen or not.
+        const out = -Math.min(rnd() * 0.05 * value(), stable + usdc)
+        if (what === 2) w.withdraw(-out), flow(out)
+        if (what === 3) flow(out)
+        if (what === 4 || what === 5) {
+          const x = value() * (0.01 + rnd() * 0.19)
+          if (what === 4) w.deposit(x)
+          flow(x)
+        }
+        if (usdc < 0) (stable += usdc), (usdc = 0)
+        if (first) move()
+        const { value: read } = await w.review({ stable, usdc, weth: units, by })
+        expect(read!).toBeCloseTo(value(), 1)
+        const off = read! / w.high - value() / high
+        late = Math.max(late, off)
+        soon = Math.max(soon, -off)
+      }
+    }
+    expect(moved).toBeGreaterThan(600)
+    // Of the high, with the floor at 0.85 of it. What is left is the order of a price and a movement in one interval, which the account
+    // does not say; money that came in is measured so that it errs towards Stable.
+    expect(late).toBeLessThan(0.0005)
+    expect(soon).toBeLessThan(0.001)
+  }, 60_000)
 })
 
 describe('savings are outside (SP-06)', () => {

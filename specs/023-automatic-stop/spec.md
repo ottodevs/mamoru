@@ -2,7 +2,8 @@
 
 Ticket: otto/mamoru#553, and otto/mamoru#649 for what had to close before one account has it. Related: #550 (the measure), #552
 (exposure, spec 006), #617 (spec 019, the owner's choice), #618 (spec 020, `70 / 30`), #101 (spec 004, the Lab's CPPI).
-Status: r5, 30 Dec 2026, after two reviews of r1, one of r2's book, one of r3 and two of r4. Built and **off for every strategy
+Status: r6, 30 Dec 2026, after two reviews of r1, one of r2's book, one of r3, two of r4 and two of r5: SP-06 and SP-07 are a
+simpler rule than the one those reviews read, on what the account itself holds. Built and **off for every strategy
 and every account**. Turning it on is a later decision.
 
 **One sentence:** a strategy that has the stop lets its volatile pools hold `multiplier` times what the account is worth over a
@@ -67,39 +68,41 @@ It uses the sessions already signed: it only asks for less of what the policy al
     `exposure`.
   - **One low read is not carried on by a good one.** The first low read sells one operation. If the next read has room for a
     higher share and the pools are not over its limit, nothing is sold or bought in it; the one after decides. A read is one
-    that counts (SP-07): the same block again, or one with a part that was not asked, decides nothing.
+    that counts (SP-07): the same block again, an older one, or one with a part missing, decides nothing.
   - With `exposure` set (spec 006), **the smaller of the two is in force, not their product**: both are a part of the same
     weight.
-- **SP-06** The operator keeps, while the stop of an account is on and no longer (`AccountState.stop`), the high and a book of
-  what moved. A deposit raises the high and a withdrawal lowers it in proportion, so neither is read as a gain or as a fall.
-  - Every arrival of USDC, and of the other tokens in the pools of the policy, is recorded when the look for deposits finds it,
-    apart from the lists that drop rows, and counted once, by transaction and token, at the price of the read. Every withdrawal
-    is counted once, by operation, whenever its block becomes known. They are taken in the order of the chain: an account emptied
-    between two reads starts a new high with what comes in next, and what dust lost on the way says nothing of it.
-  - **What only every read since then, made again, could answer is not guessed: the book is lost**, as below. Two cases. A reorg
-    took back money that was counted, over the slack of SP-07: the high went up with it at one price and would come down without
-    it at another. And money that went out and money that came in where either may have been first (one block, or rows joined to
-    save room), when one order empties the account and the other does not. The second needs a withdrawal of all there is, so
-    nobody else can start it. A deposit that a reorg only moves to another block is the same one.
-  - The other tokens are asked for in the same `eth_getLogs` as USDC, which takes a list, and only while the stop of the account
-    is on. No request is added.
-  - What came in is not money put in when the account is short by the same: the owner bought or sold with another wallet.
-  - **Anybody can send a thousand small transfers.** One transaction is one row. Under 0.10 USDC it is not counted and stays in
-    the slack of SP-07. The file keeps 200 rows of an account: over that the rest is joined, one row for each token, and nothing
-    is lost. Of the ones that are not final yet a review counts 200, first the ones counted before and then the largest; the
-    others wait to be final, 10 minutes, as a surplus of SP-07.
-  - Savings are apart. A withdrawal's part of them is what its receipt says was redeemed. A harvest that goes to savings left
-    the part the policy manages.
-  - **No fall of a price makes the high again, whatever its size.** Only a new high, an account that was emptied, and SP-08 do.
-    A vault that loses value is no price: over the slack of SP-07 it counts, after its hour, as money taken out, so it lowers
-    the high in proportion, and the floor with it.
-  - It survives a restart. The file is written before the engine acts, on any change of the share, of the zeros of `hand` and
-    any movement, and on each 0.1 % the high rises: a crash loses less than that of it. A file that cannot be written: the stop
-    is not read.
-  - The book is lost when it is missing, damaged, of another Safe or of another state of the chain, for an account whose stop
-    was already on, and in the two cases above. Then nothing is bought or sold for it, ops is told, and it stays so until
-    somebody sets a `rearmAt` later than that. A stop turned on for the first time is told apart from this and starts from the
-    value there is.
+- **SP-06** The operator keeps, while the stop of an account is on and no longer (`AccountState.stop`), the high, and of the last
+  read what the account held, at which prices and what it was worth. **The account itself says what moved.** Nobody is asked who
+  moved it, when or in which block: every answer to that can come late, be missing, or be taken back.
+  - Two values are what the prices alone can have made of the account since then: with what it held, if nothing moved until now, and
+    with what it holds, if it all moved at once. While it holds the same they are one number, and what it lost is a fall. When what
+    it holds changed, a value between the two is a price too.
+  - **Under the lower one, money went out, whatever took it and however little**: a withdrawal through Mamoru or with another
+    wallet, a fee, what a swap cost. The high goes down in proportion. So small movements never add up to a fall.
+  - **Over the higher one it is a gain, up to 0.5 % of the account and 0.10 USDC**: fees and interest. More than that is money that
+    came in, and raises the high in proportion. What moved is measured from the lower of the two, so money that comes in next to a
+    fall does not make the fall smaller.
+  - What is known is taken off first, to the cent: the deposits of USDC that the observation read up to its own block, but for what
+    the account's own operations brought to the Safe, and what the harvests put in savings. Savings are apart. A harvest whose
+    receipt is read a review late shows first as money out and then as money in, and the high ends where it was.
+  - **The account's own operations are never a loss.** The engine decides them on a read that counts and they land at once, so the
+    second value is what the prices did, and what is missing from it is what they cost. One that landed more than 300 s after that
+    read (its batch cannot be that late) is a way out taken while the stop was not read: it hides no fall.
+  - **Nor are the owner's.** With one of them sent or landed since the last read, all that is off the lower value (the second one,
+    when the engine traded too) is money. A withdrawal that was only prepared changes nothing: that is the screen left open.
+  - **No fall of a price makes the high again, whatever its size.** Only a new high, an account that was emptied, and SP-08 do. An
+    account is empty when a read finds it worth nothing.
+  - A pool with no weight in the policy and no TWAP counts at the last one that was read, and at nothing if there never was one:
+    never at its spot price, which one block can move. Its first TWAP is money that came in, not a rise.
+  - It survives a restart. The file is written before the engine acts, on any change of the share, of the zeros of `hand` and of a
+    sale, and on each 0.1 % the high rises, else every 10 minutes. The next read works the rest out again from an older one. A file that cannot be written:
+    the stop is not read.
+  - The book is lost when it is missing, damaged, of another Safe or of another state of the chain, for an account whose stop was
+    already on. Then nothing is bought or sold for it, ops is told, and it stays so until somebody sets a `rearmAt` later than that.
+    A stop turned on for the first time is told apart from this and starts from the value there is. No movement of money and no reorg
+    loses a book.
+  - **A book from before otto/mamoru#649** has no holdings, so it cannot be read: it is a lost one, as above. What else that version
+    kept beside it (`came`) is dropped at the first review. No environment has one: the stop has never been on.
   - It is deleted when a stored settings version has no stop, when the flag no longer names the account, by the owner's `vault`,
     by a refused strategy and by Stop.
   - **When the settings, the flag or the choice are only not known, nobody turned it off.** (No pull was ever accepted, the
@@ -107,51 +110,25 @@ It uses the sessions already signed: it only asks for less of what the policy al
     had no list of accounts: a Worker from before the flag, or one that could not read its table.) The last
     rule is kept with the book. Under it the account is not read (`RISK_STOP_UNREAD`): it neither buys back nor sells, and ops
     is told. When they are known it goes on from the same high.
-- **SP-07** A read is believed when it adds up: the last read, plus what is known to have moved, plus or minus what the prices
-  can have done to what each pool held, plus or minus 1 % of the account and the smallest entry. One that does not add up is
-  not a price. Neither is one with a part that was not read (a vault, the TWAP of a pool with weight), or of an older block than
-  the last, or than something the book counted.
-  - **A read counts once, by its block, and only when it is whole.** Whole: the vaults, the prices and what came in up to its
-    block. Any other may take the share down on the fall it shows and sell, and a sale in hand goes on while that read asks for
-    it too. Of the rest only how long a doubt has lasted stays: no high, no zero of `hand`, no step up, nothing of the "two in a
-    row" of SP-05, and nothing is bought. The next read that counts is measured from the last one that did. So a block read
-    again, by a retry or after a restart, confirms nothing, and neither does a read whose deposits did not come. Such a read
-    does not say that the ones before and after it disagree either: two whole zeros around it are two in a row.
-  - A pool with no weight in the policy needs no TWAP: without one, what the account has of it counts at the spot price. Anybody
-    can send a token of such a pool or a position in it, and that must not decide whether the stop sees the rest.
+- **SP-07** **A read counts when it is whole and of a later block than the last one that did.** Whole: every vault, and the TWAP
+  of every pool with weight. Any other changes nothing: no high, no share, no zero of `hand`, no sale, nothing of the "two in a row"
+  of SP-05, and the next one that counts is measured from the last one that did. So a block read again, by a retry or after a
+  restart, confirms nothing, and a read of an older one gives nothing back.
+  - The stop asks the chain nothing of its own: no nonce, no receipt, no transfers. It has no waits and no hour in which it does not
+    sell. What it needs is in the observation, or that review does not count.
   - **Not read is one rule, in `decide`** (`RISK_STOP_UNREAD`): only the way out in a depeg, an open release and the exit of a
     chain may be proposed. No sale, no entry, no re-range, no harvest. The owner's own withdrawal and Stop do not ask it.
-  - **More than is explained never keeps it from selling.** The surplus is left out: the stop measures what was there at the
-    last read, less what the prices took from it, with the high as it was, and may sell on that. Nothing is bought. If nothing
-    explains it in an hour it counts as money put in: the high moves in proportion and the share stays. A surplus no larger
-    than what the prices could have done is not told from them, and counts as value: the account does have that money.
-  - Pool by pool, so the surplus is not in the fall: a pool that holds what its price allows counts as read; in one that holds
-    more, what was there fell as its token did. That is more than a position in range loses, up to twice, so it errs towards
-    Stable, for that pool and that hour.
-  - **Less than is explained, a withdrawal on its way, or one whose receipt is not read: not read, and nothing is sold.** The
-    first is told to ops at once. The other two are what a withdrawal always does for some minutes, and are told only if they
-    last, as any other reason below. A receipt that comes later explains it. If nothing has when its time is over, it counts as
-    money taken out: the high moves in proportion and the share stays. A withdrawal on its way is a doubt only while the account
-    is lower than at the last read. Whether one is on its way is what the operator knows of it; the Safe's nonce is asked only
-    when an operation of the owner has no outcome yet, and can only say that it is over. Not read, or not in 10 seconds, the
-    withdrawal is still on its way. **So with a withdrawal sent, a nonce that does not answer holds back the sale for up to
-    the hour below, whatever the fall.** Ops hears of the fall at once and of the silence after 30 minutes.
-  - **That time is one hour for all of them together**, and it comes back at 1/24 of the time that passes. A doubt right after
-    another has none, one an hour later has 2.5 minutes, one a day later all of it. In a day the stop is without selling for
-    two hours at most, whatever the number of doubts, one read more for each. A surplus does not use it.
-  - **While it is not read and the prices fall** (the pools have lost 0.5 % of the account since the last read that added up),
-    ops gets another alert, apart: "the stop is not protecting this account now", with for how long and how much. It repeats
-    every 10 minutes in the first hour and every hour after it.
-  - **The deposits up to the block not read: a read that does not count, and it may sell.** Money that came in unseen only makes
-    the account look better than it is, so a fall that shows is one. A stop does not start on such a read, nor start again.
+  - **While it is not read and the prices fall** (they took 0.5 % of the account since the last read that counted), ops gets an alert
+    of its own: "the stop is not protecting this account now", with for how long and how much. It repeats every 10 minutes in the
+    first hour and every hour after it.
+  - **30 minutes without a read that counts are told, whatever the reasons were and however they changed**: that the stop is not
+    protecting the account.
   - **A review that ends before the stop is asked counts as not read**, and its reason is kept: the account could not be
     read, the review failed, its sessions could not be checked, a transaction prepared for its owner holds it. A review put off
     by the RPC budget and a quiet period of the gate do not: `readAt` (SP-09) says how old the last read is. It counts so from
     the moment the account is named: one whose first reviews all fail has no high yet, and is reported and told as any other.
-  - While it sells, is not read or does not add up, no quiet period of the gate stands in for a review. One that waits for a
-    person (a lost book, a rule or a list that is not known) has its quiet periods until there is something to do.
-  - **30 minutes without a read that counts are told, whatever the reasons were and however they changed**: once that the stop is
-    not protecting the account, and once, apart, that it still sells and buys nothing.
+  - While it sells or is not read, no quiet period of the gate stands in for a review. One that waits for a person (a lost book, a
+    rule or a list that is not known) has its quiet periods until there is something to do.
 - **SP-08** The way back in is one parameter, `reentry`: `hand` (the high stays until `rearmAt` makes it again), `ema` (it is
   made again when every pool the stop cuts is back over its 7-day average, after one was under it), or `{ decayDays: N }` (it
   comes down to the current value over N days, and the floor with it: a fall that lasts can take more than the floor says from
@@ -167,9 +144,8 @@ It uses the sessions already signed: it only asks for less of what the policy al
   `not-named`, `refused`, `vault`, `strategy-unknown`, `strategy-unlisted`, `damaged`, or `unknown` when it could not tell).
   With one: the numbers, the high and since when, the floor, the share in force and since when, `selling` (the pools are being
   sold down to it), `readAt` (the block time of the last read that counted: all of this is of then), and `unread`, why the last
-  one did not and since when none has, with `lost` when it waits for somebody and `sells` when nothing is bought and it still
-  sells: a surplus, the deposits not read, or a block it counted already. The Worker never takes a report it cannot read for no
-  stop.
+  one did not and since when none has, with `lost` when it waits for somebody. The Worker never takes a report it cannot read for
+  no stop.
 
 ### Off
 
@@ -182,12 +158,13 @@ It uses the sessions already signed: it only asks for less of what the policy al
 - **A deposit into an account at its floor waits in Stable** with the rest. It raises the high in proportion, so the account is
   as far under it as before. New money that bought in would make the owner's old loss part of a new purchase nobody asked for.
   Its owner chooses another strategy, or somebody starts the high again.
-- **No block hash is read, and no nonce to look for transactions made outside the app.** A reorg and such a transaction show as
-  money that does not add up, which SP-07 already refuses. A nonce that moves alone (a signer changed) would blind the stop for
-  nothing. The one time the nonce is asked is for an operation of the app whose outcome is not known (SP-07).
-- **A book that would need a replay is lost, not repaired.** The exact high after a reorg, or of an account that may have been
-  emptied inside a block, needs every read and price since then. Until somebody sets a `rearmAt` the account holds what it holds
-  and does not trade. It is rare, it is told at once, and a wrong high would move money by itself.
+- **The holdings explain the account, not a list of what moved.** r2 to r5 recorded every transfer and every operation and tried to
+  add them up to the balance. Each source of that sum can be late, partial or undone by a reorg, and each review found another way
+  for a real fall to be held back, or for a wrong high. What the account holds is read whole, in one block, or not at all. What that
+  rule cannot tell is written in the limits below.
+- **No slack downwards, and one upwards.** A slack downwards would add small withdrawals and costs up to a fall. Without one upwards
+  fees would be money that came in: tried in the Lab next to the engine's operations, it made up to 8.3 % of deposits nobody made,
+  and runs that end up to 0.76 % lower.
 - **`rearmAt` reaches every account of the setting**, and it is the only way out of a lost book. For one account: a canary with
   that account alone, when the stop is in the version of the environment (one canary at a time: a newer one retires the older
   one for every account). Or the flag: taken off it and named again, which starts it from the value there is; between the two it
@@ -227,24 +204,48 @@ The rule is worth it in falls deeper than those (three quarters in 20 days: -12.
   freeze, without relayer gas or with a session used up. A crash of minutes is over before it sells.
 - **It sells low and buys back higher** in a fall that turns, and holds less in a rise: 2.04 % against 3.37 % in the week of the
   Lab that went up. That is its price.
-- **Money that leaves by another way, under 1 % of the account and 0.10 USDC per read, passes as a fall.** The high stays where
-  it was, so the share is lower than it should be: 1 % taken so is 2 points of the account less in the pools with multiplier
-  2. It errs towards Stable. Over that, the stop is not read for up to an hour.
-- **What a stranger can do to it.** Nothing they send keeps it from selling (SP-07). Sent in a way no transfer read explains
-  (vault shares, a position), over the slack of 1 % and 0.10 USDC, it keeps the account from buying for an hour, each time. It
-  costs them, and the account keeps it: over 10.10 USDC an hour for an account of 1,000, over 500.10 for one of 50,000.
-- **What can keep it from selling for that one hour**, and who can cause it:
-  - less than is explained: the owner with another wallet, a vault that lost value or a read that is wrong. Not a stranger:
-    nothing they send lowers what an account has, but in a pool without a TWAP (below);
-  - a withdrawal on its way: only with the owner's signature;
-  - a receipt not read: the provider, after a withdrawal the owner signed.
-
-  A stranger cannot start any of them, so neither can they start it again and again.
+- **What the rule on the holdings gives up.** It reads an account, not its history, so it cannot tell these. Each has its test:
+  - **A deposit that a reorg takes back after the prices moved.** The high went up with it at one price and comes down without it at
+    another. An account of 1,000 with 300 in the pools gets 1,000; the pools fall 30 %; the deposit is gone and somebody sends 50.
+    The high is 1,005 where it should be 1,055, and the floor 42 lower: the 210 left in the pools have to fall 50 % before the
+    account is at its floor, not 30 %. It takes a reorg of the deposit's block after a read, a fall in between, and it can only lower
+    the high by what that fall made of the money that was never there.
+  - **An account emptied and filled again between two reads is the same account.** Nobody saw it empty, so it keeps its high in
+    proportion. Under `hand`, if it was out at a share of 0, it stays out until a person sets `rearmAt`.
+  - **A loss that is not a price is money out.** A vault that loses value, at once or in many steps: the high goes down with it and
+    the floor too, and the share stays. An account of 1,000 with 700 in a vault that loses a tenth has its high at 930 and its floor
+    at 790, not 850. The stop does not sell for it, but for what the pools are then over the same share of a smaller account. The
+    stop is for the prices of the pools; a depeg has its own way out.
+  - **A range left and entered again between two reads, and the price back where it was.** Nothing says there was a fall. With 300 in a
+    range of 6 % each side, 10 % down and back in five minutes with the range moved in between leaves 5 to 25 less, and the high goes
+    down by that. The engine moves a range once a review, so it takes the owner's hand. A position nobody touched has no such case:
+    what it is worth depends on the price alone, inside of its range and out of it.
+- **The order of a price and a movement inside one interval is not known.** Against a ledger that was told everything, in random
+  histories of 20 reads with a movement of up to 5 % out or 20 % in at most of them, the distance to the floor is at most 0.04 % of the
+  high too long, and 0.08 % too short.
+- **Small movements in steps.** Those the operator knows are never a loss, however many: a hundred withdrawals through Mamoru of 4 USDC
+  each, fifty harvests, sixty swaps leave the distance to the floor as it was. Of the others, the worst case is:
+  - money that goes out with another wallet: never a loss either, at any size, while the account holds the rest as it was. Next to a
+    trade with another wallet in the same interval, up to what the price moved in that interval on what was traded counts as a fall: 1.5
+    USDC a read for 300 traded and a move of 0.5 %. It errs towards Stable;
+  - money that comes in as something else than USDC, or that no read saw, up to 0.5 % of the account and 0.10 USDC a read: a gain.
+    An account under its high takes it for a recovery, so **the floor is lower than it should be by at most what came in**, and never
+    by more than 15 % of the account with a floor of 85 %. In an account of 940 under a high
+    of 1,000: 30 USDC in ten steps, 27 lower; 400 in a hundred, 76. At its high there is no such gap: the high goes up with it.
+- **What the account's own swaps cost is not in the fall the stop sees**, by the rule above, and the distance between the spot price a
+  sale got and the TWAP is in that cost: LABOUT. The published runs count it as a loss.
+- **What a stranger can do to it.** Nothing they send keeps it from selling, nor from buying. Up to 0.5 % of the account and 0.10 USDC
+  a read it is a gain, and the case above: it costs them all of it, and the account keeps it. As the token that is falling, sent in
+  the same interval as the fall, it makes the fall look larger, so the stop acts sooner.
+- **What can keep it from selling** is only a read that does not count: a vault or a TWAP that does not answer, a provider that is
+  behind, a review that fails. There is no limit of time to it: while it lasts the account neither buys nor sells, ops is told in 30
+  minutes, and at once when the prices fall (SP-07).
 - **A price read too low for one read sells.** What goes down needs one read, because the stop is for falls. It sells one
   operation, and the next read decides (SP-05). Two wrong reads in a row are a fall: a false exit from the high sells the 30 %
   that is in the pools, 0.5 USDC of pool fees for an account of 1,000 (0.30 % in WETH, 0.05 % in cbBTC) and as much to buy
   back, plus gas and slippage, and under `hand` that share of 0 stays until somebody starts the high again. A vault rate read
-  too low is not a price: over the slack it is a difference of SP-07.
+  too low is not a price: it is money out, and in again at the next read, and the high ends where it was, or up to that much lower when it was
+  under 0.5 %.
 - **One pool's wrong price sells the other pool.** Nothing is sold in a pool whose spot price is over 1 % away from its TWAP, so
   the pool that is read wrong is safe. The share is of the whole account, and the healthy pool passes its own gate: it is sold
   down to the new share. One TWAP 25 % too low takes a share of 60 % to about 45 %, one 50 % too low to about 30 %. At 85 % x2 it
@@ -265,13 +266,6 @@ The rule is worth it in falls deeper than those (three quarters in 20 days: -12.
   minutes, its spot right, at three moments of 11 recorded windows. Right prices: 19 recorded cells, each with `hand` and one of
   `ema` and `decay-90`. In the made falls spot and TWAP never part by 1 %, so they say nothing of A.
 - **A price read too high for two reads or more is a price.** It makes a high, and the way back is a fall.
-- **A provider that does not answer blinds it**, with no limit of time: without the vaults or the prices there is no read. The
-  account neither buys nor sells, and ops is told (SP-07). Without the deposits it only sells.
-- **The owner waits for the review that is reading.** A withdrawal and a Stop take their turn after it, as with every review. What
-  the stop asks in it ends in 10 seconds, answered or not.
-- **A pool with no weight and no TWAP counts at its spot price**, which one block can move. Whoever sent the account over the
-  slack in its token can push that pool down at a read, and the account is short of something: nothing is sold for the hour of
-  SP-07. It costs them what they sent and the push. It takes a pool whose oracle does not answer.
 - **What a sale leaves under its gas can decide for a later deposit.** An owner who then takes out the rest has an account of that
   remainder. Over 0.10 USDC it is not an emptied one: it keeps its high, and a deposit starts as far under it.
 - **What is worth less than its gas can keep a sale open.** At a share of 0 it stays in the account, and over 0.02 % of the

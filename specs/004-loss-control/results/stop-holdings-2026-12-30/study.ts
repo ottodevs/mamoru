@@ -1,46 +1,42 @@
-// otto/mamoru#649 (spec 023 SP-06): the windows of ../stop-2026-12-29 again, with the stop read by the operator's own book, which
-// works out from the account's holdings what moved. The published rule was told. Results: ../stop-holdings-2026-12-30.md.
+// otto/mamoru#649 (spec 023 SP-06): the runs of ../stop-2026-12-29 again, with the stop read by the operator's own book, which works out
+// from the account's holdings what moved. The published rule was told. Results: ../stop-holdings-2026-12-30.md.
 //
 //   bun specs/004-loss-control/results/stop-holdings-2026-12-30/study.ts --out <file.json> [--jobs 4] [--only <variant,...>]
+//   bun specs/004-loss-control/results/stop-holdings-2026-12-30/study.ts --tables <file.json>
 import { readFileSync, writeFileSync } from 'node:fs'
-import { operatorStop } from '../../../../apps/mamoru-operator/test/lab-stop.ts'
-import { decodeDataset, type DatasetJson } from '../../../../packages/backtest/src/dataset.ts'
-import { runBacktest } from '../../../../packages/backtest/src/run.ts'
-import { policyOf } from '../../../../packages/backtest/src/sweep.ts'
-import type { Dataset } from '../../../../packages/backtest/src/types.ts'
-import { datasetsDir } from '../../../../packages/backtest/src/windows.ts'
-import { asVault, CELLS, made, VARIANTS, type Row as Published } from '../stop-2026-12-29/study.ts'
+import { operatorStop, type LabStop } from '../../../../apps/mamoru-operator/test/lab-stop.ts'
+import { CELLS, runCell, type Row as Published } from '../stop-2026-12-29/study.ts'
 
-const DEPOSIT = 10_000n * 1_000_000n
 const arg = (name: string) => { const i = process.argv.indexOf(`--${name}`); return i < 0 ? undefined : process.argv[i + 1] }
-const round = (x: number, n = 1000) => Math.round(x * n) / n
-
-/** `told`: the published run. Bps of the account; `gainOfSlackPct`: the most a read gained beside the prices, of what still is a gain. */
-type Row = { cell: string; variant: string; flows: boolean; reads: number; endUsdc: number; toldEndUsdc: number; nearestPct: number; toldNearestPct: number; minSharePct: number; toldMinSharePct: number; ops: number; toldOps: number; outBps: number; lostBps: number; gainBps: number; gainOfSlackPct: number; over: number; feesPct: number }
-
-function runCell(i: number, only: string[]): Row[] {
-  const c = CELLS[i]!
-  const published = ['runs-85x2.json', 'runs-forced.json'].flatMap((f) => JSON.parse(readFileSync(`${import.meta.dir}/../stop-2026-12-29/${f}`, 'utf8')) as Published[])
-  const at = (iso?: string) => (iso ? Date.parse(iso) / 1000 : undefined)
-  const full = c.ticks ? made(c.ticks, c.days!) : decodeDataset(JSON.parse(readFileSync(`${datasetsDir()}/${c.file}`, 'utf8')) as DatasetJson)
-  const own: Dataset = { ...full, samples: full.samples.filter((s) => (c.from === undefined || s.block >= c.from) && (c.to === undefined || s.block <= c.to) && (!c.fromTime || s.time >= at(c.fromTime)!) && (!c.toTime || s.time < at(c.toTime)!)) }
-  const ds = asVault(own)
-  const n = ds.samples.length
-  const moves = { topUps: [Math.floor(n / 4), Math.floor((3 * n) / 4)].map((k) => ({ at: k, amount: DEPOSIT / 4n })), withdrawals: [{ at: Math.floor(n / 2), shareBps: 3000 }] }
-  const moved = new Set([...moves.topUps, ...moves.withdrawals].map((m) => ds.samples[m.at]!.time))
-  return only.flatMap((variant) => [false, true].map((flows): Row => {
-    const policy = policyOf(VARIANTS.find((v) => v.name === variant)!)
-    const book = operatorStop(policy, flows ? moved : new Set())
-    const r = runBacktest(ds, policy, { deposit: DEPOSIT, reviewEvery: 1, sessions: 'enforce', sessionRenewal: 'renewed', capUsdc: DEPOSIT, ...(flows ? moves : {}), stopRead: book.read })
-    const told = published.find((p) => p.cell === c.id && p.variant === variant && p.mode === 'vault' && p.flows === flows)!
-    return { cell: c.id, variant, flows, reads: r.stop!.reads, endUsdc: round(Number(r.metrics.end) / 1e6), toldEndUsdc: told.endUsdc, nearestPct: r.stop!.nearestBps / 100, toldNearestPct: told.stop!.nearestPct, minSharePct: r.stop!.minShareBps / 100, toldMinSharePct: told.stop!.minSharePct, ops: r.ops.filter((o) => o.ok).length, toldOps: told.ops, outBps: round(book.seen.out), lostBps: round(book.seen.lost), gainBps: round(book.seen.gain), gainOfSlackPct: round(book.seen.ofSlack * 100, 10), over: book.seen.over, feesPct: round((100 * Number(r.metrics.fees)) / Number(DEPOSIT)) }
-  }))
-}
-
 const only = (arg('only') ?? 'hand,ema,decay-90').split(',')
+type Row = Published & { seen: LabStop; feesPct: number }
+
+const tables = arg('tables')
+if (tables !== undefined) {
+  const told = new Map(['runs-85x2.json', 'runs-forced.json'].flatMap((f) => (JSON.parse(readFileSync(`${import.meta.dir}/../stop-2026-12-29/${f}`, 'utf8')) as Published[]).filter((r) => r.mode === 'vault').map((r) => [`${r.cell}|${r.variant}|${r.flows}`, r] as const)))
+  const rows = (JSON.parse(readFileSync(tables, 'utf8')) as Row[]).map((r) => ({ ...r, told: told.get(`${r.cell}|${r.variant}|${r.flows}`)! }))
+  const out = (...xs: (string | number)[]) => console.log(`| ${xs.map((x) => (typeof x === 'number' ? x.toFixed(2) : x)).join(' | ')} |`)
+  const range = (xs: number[]) => `${Math.min(...xs).toFixed(3)} to ${Math.max(...xs).toFixed(3)}`
+  type R = (typeof rows)[number]
+  const by = { ret: (r: R) => r.returnPct - r.told.returnPct, fall: (r: R) => r.maxDrawdownPct - r.told.maxDrawdownPct }
+  out('Runs', 'Number', 'The same end to the cent', 'Return, points', 'Deepest fall, points', 'The same lowest share', 'Out as cost, bps of the account', 'Largest gain of a read, % of the slack')
+  for (const [name, is] of [['recorded', (r: R) => r.split !== 'forced'], ['made', (r: R) => r.split === 'forced']] as const) for (const v of only) {
+    const x = rows.filter((r) => is(r) && r.variant === v)
+    if (x.length) out(`${name}, ${v}`, String(x.length), String(x.filter((r) => Math.abs(r.endUsdc - r.told.endUsdc) < 0.01).length), range(x.map(by.ret)), range(x.map(by.fall)), String(x.filter((r) => r.stop!.minSharePct === r.told.stop!.minSharePct).length), range(x.map((r) => r.seen.out)), range(x.map((r) => 100 * r.seen.ofSlack)))
+  }
+  console.log(`\n${rows.length} runs, ${rows.reduce((s, r) => s + r.stop!.reads, 0)} reads, ${rows.reduce((s, r) => s + r.stop!.unread, 0)} not read, ${rows.reduce((s, r) => s + r.seen.over, 0)} with money that nobody moved.`)
+  for (const [name, f] of Object.entries(by)) {
+    const x = [...rows].sort((a, b) => f(a) - f(b))
+    console.log(`\n${name}, the ends:`)
+    for (const r of [...x.slice(0, 4), ...x.slice(-4)]) out(f(r).toFixed(3), r.cell, r.variant, r.flows ? 'with money in and out' : '', r.returnPct, r.told.returnPct, r.maxDrawdownPct, r.told.maxDrawdownPct, r.stop!.minSharePct, r.told.stop!.minSharePct)
+  }
+  console.log('\nThe most fees a day, `hand`, no money in or out: % of the deposit a day, and in all; the largest gain of a read in bps, and of the slack in %; cost in bps; operations')
+  for (const r of rows.filter((x) => x.variant === 'hand' && !x.flows).sort((a, b) => b.feesPct / b.days - a.feesPct / a.days).slice(0, 8)) out(r.cell, (r.feesPct / r.days).toFixed(3), r.feesPct, r.seen.gain, 100 * r.seen.ofSlack, r.seen.out, String(r.ops))
+  process.exit(0)
+}
 const cell = arg('cell')
 if (cell !== undefined) {
-  await Bun.write(Bun.stdout, JSON.stringify(runCell(Number(cell), only)))
+  await Bun.write(Bun.stdout, JSON.stringify(runCell(CELLS[Number(cell)]!, only, operatorStop)))
   process.exit(0)
 }
 const cells = CELLS.map((_, i) => i)
