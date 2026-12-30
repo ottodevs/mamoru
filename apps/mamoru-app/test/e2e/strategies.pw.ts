@@ -228,15 +228,48 @@ test('the hold gathers the grains, and its share shows with them', async ({ page
   const tag = page.locator('[data-words="review"] .is-ring')
   await expect(tag).toHaveCSS('opacity', '0')
   await page.waitForTimeout(700)
+  // Today there is no bitcoin in the account, nor in the drawing.
+  expect((await inks(page)).bitcoin).toBe(0)
   const b = (await button(page).boundingBox())!
   await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2)
   await page.mouse.down()
   await expect(tag).toHaveCSS('opacity', '1')
+  await expect(async () => expect((await inks(page)).share).toBeCloseTo(0.7, 1)).toPass()
   // Let go elsewhere: they are loose again, and the share goes.
   await page.mouse.move(b.x + b.width / 2, b.y - 40)
   await page.mouse.up()
   await expect(tag).toHaveCSS('opacity', '0')
+  await expect(async () => expect((await inks(page)).bitcoin).toBe(0)).toPass()
   await expect(page.getByTestId('strategies-bench')).toHaveAttribute('data-approvals', '0')
+})
+
+test('a slow machine gets a coarser drawing, in one loop that ends with the stage', async ({ page }) => {
+  await page.addInitScript(() => {
+    const real = window.requestAnimationFrame.bind(window)
+    const w = window as unknown as { asked: number; frames: number }
+    Object.assign(w, { asked: 0, frames: 0 })
+    Object.defineProperty(window, 'devicePixelRatio', { get: () => 2 })
+    // Every frame arrives 40 ms after it is asked for: 25 a second.
+    window.requestAnimationFrame = (f) => {
+      w.asked++
+      return setTimeout(() => real((t) => (w.asked--, w.frames++, f(t))), 40) as unknown as number
+    }
+    window.cancelAnimationFrame = (id) => (w.asked--, clearTimeout(id))
+  })
+  await open(page, '?scene=choose')
+  const detail = () => page.locator('canvas.sg-grains').evaluate((c: HTMLCanvasElement) => c.width / c.clientWidth)
+  expect(await detail()).toBe(2)
+  await expect.poll(detail, { timeout: 40_000 }).toBeLessThan(2)
+  const pending = () => page.evaluate(() => (window as unknown as { asked: number }).asked)
+  await page.waitForTimeout(500)
+  expect(await pending()).toBeLessThanOrEqual(1)
+  await page.getByRole('button', { name: 'Close', exact: true }).click()
+  await expect(stage(page)).toHaveCount(0)
+  await page.waitForTimeout(300)
+  const frames = () => page.evaluate(() => (window as unknown as { frames: number }).frames)
+  const after = await frames()
+  await page.waitForTimeout(500)
+  expect(await frames()).toBe(after)
 })
 
 test('fast hands: back and forth leaves one scene on stage; closing while it asks for the passkey ends it', async ({ page }) => {
@@ -301,6 +334,9 @@ const wrong = (page: Page, action: string) =>
     ([scene, action]) => {
       const s = document.querySelector<HTMLElement>(scene!)!
       const out: string[] = []
+      s.scrollTop = 0
+      // The review as the hold ends: its shares are in the drawing.
+      s.querySelector<HTMLElement>('.sg-art')?.style.setProperty('--hold', '1')
       if (s.scrollWidth > s.clientWidth + 1) out.push('scrolls sideways')
       const seen = (e: Element) => {
         const c = getComputedStyle(e)
@@ -317,12 +353,14 @@ const wrong = (page: Page, action: string) =>
       for (const e of s.querySelectorAll('.sg-tag')) {
         const r = e.getBoundingClientRect()
         const over = (b?: DOMRect) => b && r.left < b.right - 1 && b.left < r.right - 1 && r.top < b.bottom - 1 && b.top < r.bottom - 1
-        if (seen(e) && s.scrollTop === 0 && (over(title) || over(cards))) out.push(`a share over the words: ${e.textContent}`)
+        if (seen(e) && (over(title) || over(cards))) out.push(`a share over the words: ${e.textContent}`)
       }
-      // The introduction and the close have no foot: with large words on a short screen their button is a scroll away.
+      // The choice keeps its button in sight. The others may be a scroll away on a short screen or with large words, and the
+      // approval is under everything it says.
       const button = document.querySelector(`[data-testid="${action}"]`)!
-      if (document.documentElement.style.fontSize && !button.closest('.sg-foot')) button.scrollIntoView({ block: 'nearest' })
+      if (action !== 'strategies-continue') button.scrollIntoView({ block: 'nearest' })
       const go = button.getBoundingClientRect()
+      for (const e of s.querySelectorAll('.sg-note, .sg-terms')) if (e.getBoundingClientRect().bottom > go.top) out.push(`under the approval: ${e.textContent}`)
       if (go.top < 0 || go.bottom > innerHeight + 1 || go.left < 0 || go.right > innerWidth) out.push('the way on is out of reach')
       return out
     },

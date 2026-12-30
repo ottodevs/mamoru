@@ -3,7 +3,8 @@
  *
  * The canvas fills the stage and draws where a scene leaves room (`.sg-art`). Two arrangements: the drawing over the words
  * when the stage is tall, beside them when it is wide. Nothing is placed by hand: when the words grow or the screen is
- * short the scene scrolls, and its buttons stay at the foot. Text is in rem, so it follows the reader's size.
+ * short the scene scrolls. The buttons of the choice stay at the foot; the approval comes after what it says, never over it.
+ * Text is in rem, so it follows the reader's size.
  */
 .sg {
   --settle: cubic-bezier(0.22, 1, 0.36, 1);
@@ -451,7 +452,7 @@ label:has(:checked) > .sg-dot::after {
   margin-top: 8px;
 }
 
-/* The buttons are always in sight: they stay at the bottom while the rest scrolls behind them. */
+/* The buttons of the choice are always in sight: they stay at the bottom while the rest scrolls behind them. */
 .sg-foot {
   position: sticky;
   z-index: 2;
@@ -463,6 +464,10 @@ label:has(:checked) > .sg-dot::after {
   margin-top: auto;
   padding: 14px 0 max(14px, env(safe-area-inset-bottom));
   background: linear-gradient(transparent, var(--color-ground) 12px);
+}
+/* The approval is reached after the risk, the warning and the terms: held over them, they would not have been read. */
+[data-words="review"] .sg-foot {
+  position: static;
 }
 .sg-foot .sign-btn {
   flex: 1 1 13rem;
@@ -764,6 +769,7 @@ label:has(:checked) > .sg-dot::after {
     background: GrayText;
   }
   .sg-mini {
+    forced-color-adjust: none;
     fill: LinkText;
   }
   .sg-mini [data-part="bitcoin"] {

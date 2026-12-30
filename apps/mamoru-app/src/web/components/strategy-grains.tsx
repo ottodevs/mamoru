@@ -106,7 +106,7 @@ function grainField(stage: HTMLElement, canvas: HTMLCanvasElement) {
   }
   const tick = (now: number) => {
     raf = 0
-    if (!size.w) return
+    if (!size.w || off.signal.aborted) return
     const gap = last === null ? 0 : (now - last) / 1000
     if (last !== null && gap < FRAME_S) {
       raf = requestAnimationFrame(tick)
@@ -120,15 +120,20 @@ function grainField(stage: HTMLElement, canvas: HTMLCanvasElement) {
     }
     gather(gap, dt)
     paint(dt)
-    if (!less.matches) raf = requestAnimationFrame(tick)
+    // One loop, whatever asked for a frame meanwhile.
+    if (!less.matches && !raf) raf = requestAnimationFrame(tick)
   }
 
-  const resize = () => {
-    size = { w: stage.clientWidth, h: stage.clientHeight }
-    if (!size.w || !size.h) return
+  /** As many pixels as the detail asks for. It leaves the canvas empty: a frame has to follow. */
+  const sharpen = () => {
     density = Math.min(DETAIL[detail]!, devicePixelRatio || 1)
     canvas.width = Math.round(size.w * density)
     canvas.height = Math.round(size.h * density)
+  }
+  const resize = () => {
+    size = { w: stage.clientWidth, h: stage.clientHeight }
+    if (!size.w || !size.h) return
+    sharpen()
     // A new size is not a movement: everything is in its place already, in this same frame.
     grains.fresh = true
     place()
@@ -137,7 +142,7 @@ function grainField(stage: HTMLElement, canvas: HTMLCanvasElement) {
   }
 
   // A slow drawing gets coarser before it gets slower. When that does not help (a phone saving battery holds every page at
-  // 30 frames), the detail comes back.
+  // 30 frames), the detail comes back. It runs inside a frame, before it is painted.
   let detail = 0
   let seen = 0
   let mean = 0
@@ -151,11 +156,11 @@ function grainField(stage: HTMLElement, canvas: HTMLCanvasElement) {
     if (before && mean > before.mean * 0.86) {
       settled = true
       detail = before.detail
-      resize()
+      sharpen()
     } else if (mean > 0.0235 && detail < DETAIL.length - 1 && (devicePixelRatio || 1) > 1) {
       before = { mean, detail: before?.detail ?? detail }
       detail++
-      resize()
+      sharpen()
     } else before = null
   }
 
@@ -169,6 +174,7 @@ function grainField(stage: HTMLElement, canvas: HTMLCanvasElement) {
   const dress = () => {
     const probe = stage.appendChild(document.createElement('i'))
     probe.style.transition = 'none'
+    probe.style.setProperty('forced-color-adjust', 'none')
     for (const k of Object.keys(INKS) as (keyof Inks)[]) {
       probe.style.color = INKS[k][forced.matches ? 1 : 0]
       const [r = 0, g = 0, b = 0] = getComputedStyle(probe).color.match(/[\d.]+/g)?.map(Number) ?? []
