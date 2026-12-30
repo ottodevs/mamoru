@@ -97,9 +97,9 @@ import { GuardianRelay, NOT_OFFERED, type GuardianAccount, type GuardianDone, ty
 import { teamSafeAt, teamSafeFor, type TeamSafe } from '@mamoru/account/team-safe'
 import type { TeamSafeReads } from './team-safe.ts'
 import { readGuardian, readRecoveryWait, RecoveryModuleCodeError, recoveryModulePin, RECOVERY_MODULE, waitText, type GuardianClient, type GuardianRead, type GuardianStatusJson, type RecoveryRequest, setUpWaitSeconds } from '@mamoru/account/guardian'
-import { endInEvents, landings, moduleProblem, openEntry, ownersAgainst, RECOVERY_EVENTS, RECOVERY_EVENTS_UNMARKED_S, RecoveryEvents, RECOVERY_FINAL_ASK_MS, reportedEntry, stepWatch, undoEnd, watchedModule, watchMany, watchOne, type EndBlock, type ModuleEvent, type RecoveriesView, type RecoveryEnd, type WatchedRecovery, type SafeModules, type WatchEvent, type WatchRead } from './recovery-watch.ts'
+import { alsoDenied, endInEvents, endKnown, landings, moduleProblem, openEntry, ownersAgainst, RECOVERY_EVENTS_UNMARKED_S, RecoveryEvents, RECOVERY_FINAL_ASK_MS, reportedEntry, stepWatch, undoEnd, watchedModule, watchMany, watchOne, type EndBlock, type RecoveriesView, type RecoveryEnd, type WatchedRecovery, type SafeModules, type WatchEvent, type WatchRead } from './recovery-watch.ts'
 import { prepareRemoteGuardian, remoteGuardianAtProvision, remoteGuardianHeld, RemoteGuardianError, submitRemoteGuardian, type RemoteGuardianPorts, type RemoteGuardianView } from './remote-guardian.ts'
-import { deniedKey, GuardianRecoveryRelay, RECOVERY_FINAL_LATE_MS, RECOVERY_NOT_BOUND_EVERY_MS, RECOVERY_OPEN_EVERY_S, RECOVERIES_AT_ONCE, RECOVERY_NONCE_LOST_MS, RECOVERY_PASS_LATE_EVERY_MS, RECOVERY_PASS_LATE_MS, RECOVERY_UNSETTLED_MS, type Finalize, type RecoveryPrepareBody, type RecoveryRecord, type RecoveryRequested, type RecoveryRetry, type RecoveryStep, type RecoveryToSign, type SeenAt, type TxStatus } from './guardian-recovery.ts'
+import { GuardianRecoveryRelay, RECOVERY_FINAL_LATE_MS, RECOVERY_NOT_BOUND_EVERY_MS, RECOVERY_OPEN_EVERY_S, RECOVERIES_AT_ONCE, RECOVERY_NONCE_LOST_MS, RECOVERY_PASS_LATE_EVERY_MS, RECOVERY_PASS_LATE_MS, RECOVERY_UNSETTLED_MS, type Finalize, type RecoveryPrepareBody, type RecoveryRecord, type RecoveryRequested, type RecoveryRetry, type RecoveryStep, type RecoveryToSign, type SeenAt, type TxStatus } from './guardian-recovery.ts'
 import { endedStands, recoveryStands, type EndedRecovery, type RecoveryStands } from './recovery-progress.ts'
 import { witnessProblem, type RecoveryWitnesses } from './recovery-witnesses.ts'
 import { startOwnerMove, stepOwnerMove, type OwnerMove, type OwnerMovePorts, type Registration } from './owner-move.ts'
@@ -2937,7 +2937,7 @@ export class Operator {
     // The team's Safe is offered only to an account that could take it now.
     const team = status.team?.offered && this.guardianGate(acc, true) ? { team: { ...status.team, offered: false } } : {}
     const rec = acc.guardianRecovery
-    return { ...status, ...team, foundGuardians, ...(rec?.state === 'taken' || rec?.others ? { heldByOthers: true as const } : {}) }
+    return { ...status, ...team, foundGuardians, ...(rec?.state === 'taken' || rec?.taken || rec?.others ? { heldByOthers: true as const } : {}) }
   }
 
   /**
@@ -3503,6 +3503,8 @@ export class Operator {
       })
       // Released by ops, or asked for again, while the chain was read.
       if (acc.guardianRecovery !== rec || rec.seen !== kept) return
+      // Kept with whatever it becomes below: what one node shows next does not undo what two providers said.
+      if (rec.state === 'taken') rec.taken = true
       this.noteOthers(rec, step, tag)
       this.noteDisputed(rec, step, tag)
       if ('block' in step && step.block - (rec.openIn ?? 0) >= Number(this.toBlocks(RECOVERY_OPEN_EVERY_S))) {
@@ -3540,8 +3542,6 @@ export class Operator {
           const { kind, block, owners } = step.seen
           // Held by others and final already: followed all the same, unsaid, so that no older block can show what was before it.
           rec.seen = step.seen
-          // Two providers denied this very block, and say it now.
-          if (rec.denied === deniedKey(step.seen)) delete rec.denied
           if (kind === 'failed') {
             this.store.save()
             logErr('[alert]', `recovery on ${tag} chain ${rec.chainId}: our finalize ${shortAddress(step.txHash!)} was mined in block ${block} and did not finish it (${step.why}); the Safe is read again once that block is final, account locked`)
@@ -3562,10 +3562,14 @@ export class Operator {
         case 'denied':
           // Either way what that block showed is not so. A finalize of ours stays on the record: what it did is asked for again.
           logErr('[alert]', step.kind === 'denied' ? `recovery on ${tag} chain ${rec.chainId}: block ${step.seen.block} is final and does not show it ${step.seen.kind}, by who else was asked (${step.why}): read again from the start, account locked` : `recovery on ${tag} chain ${rec.chainId}: a reorg dropped block ${step.seen.block}, which showed it ${step.seen.kind}: read again from the start`)
-          if (step.kind === 'denied') Object.assign(rec, { denied: deniedKey(step.seen), toldAt: new Date().toISOString() })
+          if (step.kind === 'denied') {
+            const { kind, block, tx } = step.seen
+            rec.denied = { block: Math.max(block, rec.denied?.block ?? 0), cancels: kind === 'cancelled' && tx ? alsoDenied(rec.denied?.cancels, tx) : (rec.denied?.cancels ?? []) }
+            rec.toldAt = new Date().toISOString()
+          }
           this.settled(rec)
           if (rec.state === 'done') {
-            rec.state = 'waiting'
+            rec.state = rec.taken ? 'taken' : 'waiting'
             delete rec.doneAt
           }
           this.store.save()
@@ -3597,7 +3601,7 @@ export class Operator {
           break
         case 'unsettled':
           // It waited on chain, and is not there with the signed nonce unspent: a reorg took it, or this node is behind.
-          if (rec.state !== 'waiting' && rec.state !== 'done') break
+          if (rec.taken || (rec.state !== 'waiting' && rec.state !== 'done')) break
           rec.lostAt ??= new Date().toISOString()
           if (Date.now() - Date.parse(rec.lostAt) > RECOVERY_UNSETTLED_MS) {
             // As a request whose send is in doubt: kept with its lock, and the file may ask for the same recovery again once the
@@ -3684,6 +3688,7 @@ export class Operator {
     if (rec.state === state) return waits
     rec.state = state
     rec.finalBlock = Math.max(rec.finalBlock ?? 0, block)
+    delete rec.taken
     if (state === 'home_ready') rec.homeReadyAt = new Date().toISOString()
     else delete rec.notBoundAt
     this.settled(rec)
@@ -3858,7 +3863,7 @@ export class Operator {
         const deniedNow = new Set<string>()
         const key = watchKey
         for (const [i, e] of next.entries()) {
-          if (openEntry(e) || e.final || !e.endedIn || now() - Date.parse(e.endedAt!) > RECOVERY_FINAL_ASK_MS) continue
+          if (openEntry(e) || e.final || !e.endedIn || now() - endKnown(e) > RECOVERY_FINAL_ASK_MS) continue
           const { block, hash } = e.endedIn
           // The final number first: a header read before it could be of a block that was replaced before that height was final.
           const until = await finalNow().catch(() => null)
@@ -3877,7 +3882,7 @@ export class Operator {
           }
           if (said) next = next.with(i, { ...e, final: true })
           else {
-            next = next.with(i, { ...undoEnd(e, now()), ...(there === hash ? { denied: e.endedIn.tx } : {}) })
+            next = next.with(i, { ...undoEnd(e, now()), ...(there === hash ? { denied: alsoDenied(e.denied, e.endedIn.tx) } : {}) })
             if (there === hash) deniedNow.add(key(e))
             if (there === hash) against.push(`recovery request on ${tag} chain ${e.chainId} module ${shortAddress(watchedModule(e))}: two independent providers do not have the event of its end (${e.status}, block ${block}): open again, look at it on chain`)
           }
@@ -3929,22 +3934,18 @@ export class Operator {
         }
       }
     }
-    // Whoever has waited longest for a page first.
-    const turn = (p: WatchPass) => Math.min(...p.next.filter((e) => e.status === 'ended').map((e) => this.watchEvents.turn(`${p.acc.ctx.address} ${watchKey(e)}`)))
-    for (const pass of gone.sort((a, b) => turn(a) - turn(b))) {
-      try {
-        if (!(await this.searchEnds(pass))) complete = false
-        this.keepWatch(pass)
-      } catch (e) {
-        complete = false
-        logErr(`[recovery-watch] ${pass.tag}:`, e)
+    // Each on its own: what was read of a Safe is told and kept, whatever fails in the search.
+    for (const pass of gone) {
+      for (const step of [() => this.searchEnds(pass, now), async () => (this.keepWatch(pass), true)]) {
+        const whole = await step().catch((e) => (logErr(`[recovery-watch] ${pass.tag}:`, e), false))
+        complete &&= whole
       }
     }
     if (complete) this.recoveryWatchPassAt = new Date(now()).toISOString()
   }
 
   /** How each request of a Safe that is gone ended, by its module's events. False: of one of them they do not say it. */
-  private async searchEnds(p: WatchPass): Promise<boolean> {
+  private async searchEnds(p: WatchPass, now: () => number): Promise<boolean> {
     const { tag } = p
     let complete = true
     for (const [i, e] of p.next.entries()) {
@@ -3958,7 +3959,7 @@ export class Operator {
         continue
       }
       const { undone, ...rest } = end.entry
-      const known: WatchedRecovery = { ...rest, ...('how' in end ? { status: end.how, endedIn: end.in } : { status: 'dropped' }) }
+      const known: WatchedRecovery = { ...rest, foundAt: new Date(now()).toISOString(), ...('how' in end ? { status: end.how, endedIn: end.in } : { status: 'dropped' }) }
       Object.assign(p, { next: p.next.with(i, known), changed: true, events: p.events.filter((ev) => ev.kind !== 'ended' || watchKey(ev.entry) !== watchKey(e)) })
       if (undone?.told !== known.status) p.events.push({ kind: known.status as 'cancelled' | 'finalized' | 'dropped', entry: known })
       const other = of && 'how' in end && ownersAgainst(e, end.how, of.read as Extract<GuardianRead, { kind: 'safe' }>)
@@ -4019,35 +4020,26 @@ export class Operator {
    * independent providers say it landed with, when a version from before read another one.
    */
   private async recoveryEnd(e: WatchedRecovery, block: EndBlock & { time: number }): Promise<WatchEnd> {
-    const [module, safe, search] = [watchedModule(e), getAddress(e.safe) as Address, this.watchEvents]
+    const [module, safe, search, relay] = [watchedModule(e), getAddress(e.safe) as Address, this.watchEvents, this.guardianRecoveryRelay()]
     const from = async () => (e.waitedIn ? search.margin(e.waitedIn.block) : search.before(Date.parse(e.firstSeenAt), block))
-    const but = (events: readonly ModuleEvent[], tx?: string | null) => events.filter((l) => l.transactionHash !== e.denied && l.transactionHash !== tx)
-    const said = await search.find(`${e.safe} ${watchKey(e)}`, { module, safe, from, to: block.block }, (events) => endInEvents(e, but(events)))
+    const said = await relay.endByEvents(search, { module, safe, of: `${e.executeAfter} ${e.waitedIn?.block}`, from, to: block.block }, e.denied, (events) => endInEvents(e, events))
     if ('found' in said) return { ...said.found, entry: e }
+    const { why, events, no } = said
+    if (no) return { why, entry: { ...e, denied: alsoDenied(e.denied, no.in.tx) } }
     try {
-      // The one that two providers did not have: taken only once they do.
-      const end = e.denied ? endInEvents(e, (await this.toldEvents(e.denied as Hex)) ?? []) : null
-      if (end) return { ...end, entry: e }
-      const { as, other } = landings(e, but(said.events))
+      const { as, other } = landings(e, events)
       if (as && !e.waitedIn) {
-        const told = this.cfg.recoveryWitnesses === 'none' ? [as] : await this.toldEvents(as.transactionHash!)
+        const told = this.cfg.recoveryWitnesses === 'none' ? [as] : await relay.toldEvents(as.transactionHash!)
         const landed = told && landings(e, told).as
         const entry = landed ? { ...e, recoveryNonce: (landed.args!.nonce! + 1n).toString(), waitedIn: { block: Number(landed.blockNumber), hash: landed.blockHash! } } : e
-        const how = endInEvents(entry, landed ? but(said.events) : but(said.events, as.transactionHash))
-        return how ? { ...how, entry } : { why: said.why, entry }
+        const how = endInEvents(entry, landed ? events : events.filter((l) => l.transactionHash !== as.transactionHash))
+        return how && !e.denied ? { ...how, entry } : { why, entry }
       }
       if (other) return { why: 'another request landed with the nonce it was read with', entry: e, dropped: !!e.waitedIn && (await this.seenOffChain(e, block)) }
-      return { why: as ? `an event says that it landed with the nonce ${as.args!.nonce}, and it was read with ${BigInt(e.recoveryNonce) - 1n}` : said.why, entry: e }
+      return { why: as ? `an event says that it landed with the nonce ${as.args!.nonce}, and it was read with ${BigInt(e.recoveryNonce) - 1n}` : why, entry: e }
     } catch (err) {
-      return { why: `${said.why}; ${err instanceof Error ? err.message.split('\n')[0]! : String(err)}`, entry: e }
+      return { why: `${why}; ${err instanceof Error ? err.message.split('\n')[0]! : String(err)}`, entry: e }
     }
-  }
-
-  /** The modules' events in a transaction, by the receipt that two independent providers give of it; null: they have none. Throws while that is not known. */
-  private async toldEvents(tx: Hex, final?: bigint): Promise<ModuleEvent[] | null> {
-    const { receipt, why } = await this.guardianRecoveryRelay().toldBy([tx], final)
-    if (why !== null) throw new Error(why)
-    return receipt ? (parseEventLogs({ abi: RECOVERY_EVENTS, logs: receipt.logs }) as unknown as ModuleEvent[]) : null
   }
 
   /** Whether two independent providers have the event that ended an entry, each by the receipt of its transaction in a block that is final for it. A string: not known. */
@@ -4055,7 +4047,7 @@ export class Operator {
     const { tx, block, hash } = e.endedIn!
     if (this.cfg.recoveryWitnesses === 'none') return true
     try {
-      const end = endInEvents(e, (await this.toldEvents(tx as Hex, BigInt(block))) ?? [])
+      const end = endInEvents(e, (await this.guardianRecoveryRelay().toldEvents(tx as Hex, BigInt(block))) ?? [])
       return !!end && end.how === e.status && end.in.hash === hash
     } catch (err) {
       return err instanceof Error ? err.message.split('\n')[0]! : String(err)
@@ -4104,7 +4096,8 @@ export class Operator {
     if (problem) acc.moduleProblem = problem
     else delete acc.moduleProblem
     // Told before it is saved: a save that fails costs a repeat after a restart, never the alert.
-    logErr('[alert]', problem ? `${tag} chain ${this.cfg.chainId} has ${problem}. A module acts for the Safe without its owners, and "no recovery waits" says nothing of these` : `${tag} chain ${this.cfg.chainId}: the modules on the Safe are the ones Mamoru knows again`)
+    // Kept whole, for it is compared; a whole address is redacted from the log.
+    logErr('[alert]', problem ? `${tag} chain ${this.cfg.chainId} has ${problem.replace(/0x[0-9a-fA-F]{40}/g, shortAddress)}. A module acts for the Safe without its owners, and "no recovery waits" says nothing of these` : `${tag} chain ${this.cfg.chainId}: the modules on the Safe are the ones Mamoru knows again`)
     this.store.save()
   }
 
