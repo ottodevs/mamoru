@@ -2721,6 +2721,15 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
       expect([await w.pass(0), await w.pass(59), await w.pass(61), await w.pass(62), await w.pass(60 + day), await w.pass(61 + day), await w.pass(62 + day)]).toEqual([[], [], [first], [], [], [held], []])
       for (const x of w.o.witnesses as Witness[]) x.pruned = true
       expect([await w.pass(60 + 2 * day, { final: 205n }), await w.pass(61 + 2 * day), await w.pass(62 + 2 * day)]).toEqual([[], [gone], []])
+      // The pass in which the next one is due throws, and the ones beside it do not: said by that one, and of it alone.
+      const relay = (w.op as unknown as { guardianRecoveryRelay(): { advance: (...a: unknown[]) => unknown } }).guardianRecoveryRelay()
+      const { advance } = relay
+      relay.advance = async () => {
+        throw new Error('no')
+      }
+      const failed = await w.pass(61 + 3 * day)
+      relay.advance = advance
+      expect([failed, await w.pass(62 + 3 * day), await w.pass(61 + 4 * day)]).toEqual([[expect.stringMatching(/account locked \(runbook: .*\): the pass that asks for it failed, and the log says why/)], [], [gone]])
 
       // Each of the three that write that they were told: the disk is full in that pass, and in no other.
       late.min = 0
@@ -2736,7 +2745,7 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
         }
         expect([says, await x.pass(61), full]).toEqual([says, [expect.stringContaining(says)], 1])
         store.save = save
-        expect([says, await x.pass(62), (await x.pass(61 + day)).length]).toEqual([says, [], 1])
+        expect([says, await x.pass(62), await x.pass(59 + day), (await x.pass(61 + day)).length]).toEqual([says, [], [], 1])
       }
     } finally {
       clock.mockRestore()
@@ -2762,6 +2771,46 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
     delete keys.owners
     await split.pass()
     expect(split.acc.guardianRecovery?.state).toBe('bound')
+    // Taken off in the next block, by one that has it as final already: what the others say of the block before is no answer, at home ready and at bound.
+    const home = (): Partial<RecoveryRecord> => ({ state: 'home_ready', told: 'home_ready', homeReadyAt: ago(0), finalBlock: 200 })
+    for (const [what, rec] of [['done', kept], ['home_ready', home]] as const) {
+      for (const beside of [[], [{ operator: 'one', final: 200n }]] as Witness[][]) {
+        for (const [ends, owners] of [['bound', [K3, added]], [what, [added]]] as const) {
+          const late: Witness[] = [{ operator: 'two', final: 200n }, { operator: 'three', final: 200n }]
+          const x = among({ finished: [{ at: 200n }], final: 200n, witnesses: [{ operator: 'one', final: 201n, owners: [added] }, ...beside, ...late] }, rec())
+          x.o.past!.set(hashOf(200n), { owners: [K3, added], nonce: 1n })
+          x.o.past!.set(hashOf(201n), { owners: [...owners], nonce: 1n })
+          for (let i = 0; i < 2; i++) await x.pass()
+          expect([what, ends, beside.length, x.acc.guardianRecovery?.state, x.told]).toEqual([what, ends, beside.length, what, []])
+          // They have it too: they outvote it, or say the same.
+          for (const l of late) l.final = 201n
+          for (let i = 0; i < 2; i++) await x.pass()
+          expect([what, ends, beside.length, x.acc.guardianRecovery?.state]).toEqual([what, ends, beside.length, ends])
+        }
+      }
+    }
+    // As many say no, and one of those at a block before: it is a no all the same.
+    const [older, off] = [{ operator: 'two', final: 200n, owners: [added] }, { operator: 'one', final: 201n, owners: [added] }] as [Witness, Witness]
+    const even = among({ finished: [{ at: 200n }], final: 201n, witnesses: [off, older, { operator: 'three' }, { operator: 'four' }] }, kept())
+    even.o.past!.set(hashOf(201n), { owners: [K3, added], nonce: 1n })
+    for (let i = 0; i < 2; i++) await even.pass()
+    expect([even.at(), even.told]).toEqual([['done', 'done', 200, false], []])
+    delete older.owners
+    older.final = 201n
+    await even.pass()
+    expect(even.acc.guardianRecovery?.state).toBe('bound')
+    // An end was denied at a later block than the one of its own: only what is final after that says it.
+    const denied = among({ finished: [{ at: 200n }] }, { ...kept(), denied: { block: 205, ends: [] } })
+    denied.o.past!.set(hashOf(206n), { owners: [K3, added], nonce: 1n })
+    for (let i = 0; i < 2; i++) await denied.pass()
+    expect([denied.at(), denied.told]).toEqual([['done', 'done', 200, false], []])
+    await denied.pass({ final: 206n })
+    expect(denied.acc.guardianRecovery?.state).toBe('bound')
+    // How it ended is not undone, as being an owner is: there an answer from before the one that says otherwise counts.
+    const others: Partial<Witness> = { final: 203n, owners: [stranger] }
+    const taken = among({ chainOwners: [stranger], witnesses: [{ operator: 'one', ...others }, { operator: 'two', ...others }, { operator: 'three', final: 205n }] })
+    await taken.pass()
+    expect(taken.at()).toEqual(['waiting', 'taken', 203, false])
     // Nobody else to ask.
     const alone = among({ finished: [{ at: 200n }] }, kept())
     ;(alone.op.cfg as { recoveryWitnesses?: unknown }).recoveryWitnesses = 'none'
