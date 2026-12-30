@@ -55,7 +55,7 @@ if (!target.ok) {
   process.exit(1)
 }
 // otto/mamoru#615: never a browser that does not know the team's Safe the Worker or the operators have.
-const team = await appTeamProblem(stableAppDir, 'beta')
+const team = await appTeamProblem(stableAppDir, 'beta', sha)
 if (team) {
   console.error(`refusing: ${team}`)
   process.exit(1)

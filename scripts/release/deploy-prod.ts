@@ -79,7 +79,7 @@ if (!target.ok) refuse(target.reason)
 const soak = soakVerdict(records, sha, new Date(), soakOptions)
 if (!soak.ok) refuse(soak.reason)
 // otto/mamoru#615: never a browser that does not know the team's Safe the Worker or the operators have.
-const team = await appTeamProblem(stableAppDir, '')
+const team = await appTeamProblem(stableAppDir, '', sha)
 if (team) refuse(team)
 console.log(`deploying ${sha.slice(0, 7)}: on beta without interruption for ${(Math.floor(soak.hours! * 100) / 100).toFixed(2)} h (asked: ${soakOptions.minHours} h)${soakOptions.hotfix ? `, hotfix: ${soakOptions.hotfix}` : ''}`)
 if (main! !== sha) console.log(`note: origin/main is ahead at ${main!.slice(0, 7)}. Those commits are NOT in this release.`)
