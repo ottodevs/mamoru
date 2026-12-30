@@ -11,7 +11,7 @@ import { address, baseRegistry, monadRegistry, registryFor } from '@mamoru/regis
 import { passkeyOwnerAddress, SIGNER_SINGLETON } from '@mamoru/account/passkey-owner'
 import { webAuthnSigner } from '@mamoru/account/safe'
 import { SoftwarePasskey, PASSKEY_SCALARS } from '../../../../packages/scenarios/webauthn/index.ts'
-import { guardiansToTake, withTeamThere } from '../../src/api/accounts/guardian-safes.ts'
+import { guardiansToTake, mismatchThere, safeThere, withTeamThere } from '../../src/api/accounts/guardian-safes.ts'
 import { harness, ORIGIN, PASSKEY_A, PASSKEY_B, register, sessionCookie } from './helpers.ts'
 import { modulesAnswer, type OnModules } from './recovery-modules.ts'
 
@@ -24,6 +24,7 @@ const [FILE, STRANGER, SLEEVE] = [at('f1'), at('0e'), at('51')]
 const NOW = teamSafe([at('a1'), at('a2')], 1n)
 const OLD = teamSafe([at('a1'), at('a2')])
 const SEVEN = RECOVERY_MODULE.toLowerCase()
+const LONG = '0x9bacd92f4687db306d7ded5d4513a51ea05df25b'
 const on = (...guardians: Address[]): OnModules => ({ [SEVEN]: { guardians } })
 
 const [OWNERS, THRESHOLD, FACTORY] = ['getOwners()', 'getThreshold()', 'SINGLETON()'].map((f) => toFunctionSelector(f)) as [Hex, Hex, Hex]
@@ -270,6 +271,33 @@ describe('a removal on another Safe of the account (#613)', () => {
     expect(w.seen).toHaveLength(n)
   })
 
+  test('the answer is about the Safe that was named, also when the other one is the account\'s too', async () => {
+    const w = await world()
+    w.sleeve()
+    w.chain[143] = on(FILE)
+    w.signers[143] = { owners: [SHARED, WALLET] }
+    const ask = (safe: Address) => w.prepared({ chainId: 143, safe, guardian: FILE }, (c: Ctx) => ({ ...removal(follower(c), 143, SENTINEL, FILE, 0n), offer: { chainId: 143, address: follower(c), spec: specOf(c.address) } }), '/remove/prepare')
+    let own!: Address
+    await w.prepared({ chainId: 143, guardian: FILE }, (c: Ctx) => ((own = follower(c)), {}), '/remove/prepare')
+    expect([await ask(own), await ask(SLEEVE)]).toEqual([200, 'BUILD_MISMATCH'])
+  })
+
+  test('a recovery that waits in a module that is off holds it too', async () => {
+    const w = await world()
+    w.chain[1] = { [SEVEN]: { guardians: [FILE] }, [LONG]: { guardians: [], on: false, waits: true } }
+    expect(await w.prepared({ chainId: 1, guardian: FILE }, removal(w.home, 1, SENTINEL, FILE, 0n), '/remove/prepare')).toBe('RECOVERY_PENDING')
+  })
+
+  test('each check of an answer by itself, whatever the ones before it asked', async () => {
+    const w = await world()
+    const good = removal(w.home, 1, SENTINEL, FILE, 0n)
+    const row = w.raw.query('SELECT * FROM accounts WHERE account_key = ?').get(w.key) as never
+    expect([await safeThere(null as never, row, 1, good, []), await safeThere(null as never, row, 1, { ...good, chainId: 143 }, [])]).toEqual([w.home, null])
+    const there = (waits = false) => [{ module: RECOVERY_MODULE, on: true, guardians: [FILE], threshold: 1n, waits } as ModuleHolds]
+    const why = (body: unknown, holds = there()) => mismatchThere({ safe: w.home, chainId: 1, body, there: holds, action: 'remove', guardian: FILE })
+    expect([why(good), why({ ...good, chainId: 143 }), why({ ...good, safe: STRANGER }), why({ ...good, safe: undefined }), why(good, there(true))]).toEqual([null, 'another Safe', 'another Safe', 'another Safe', 'a recovery waits there'])
+  })
+
   test('the approvals name their Safe all the way to the operator', async () => {
     const w = await world()
     w.chain[1] = on(FILE)
@@ -326,8 +354,10 @@ describe('the last way back stays, on every Safe of the account (#613, #594)', (
     for (const [there, home, want] of [
       [[NOW.address, FILE], [NOW.address], [200, 200]],
       [[OLD.address, FILE], [OLD.address], LAST],
+      [[NOW.address, FILE], [NOW.address, FILE], [200, 200]],
       [[STRANGER, FILE], [FILE], LAST],
       [[STRANGER, FILE], [STRANGER], [200, 200]],
+      [[STRANGER, FILE], [NOW.address, STRANGER], [200, 200]],
       [[STRANGER, FILE], [STRANGER, FILE], LAST],
     ] as const) {
       const x = await with_(one, [...there], [...home])
