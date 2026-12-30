@@ -1,0 +1,42 @@
+// otto/mamoru#649 (spec 023 SP-11): the automatic stop beside histories whose truth is known. The long run is by hand:
+// stop-oracle.run.ts.
+import { expect, test } from 'bun:test'
+import { historyOf, NONE, play, shortest, told, type History, type Step } from './stop-oracle.ts'
+
+/** Null, or what broke and the history that breaks it. */
+const broken = async (h: History, seen = { ...NONE }) => {
+  const f = await play(h, seen)
+  return f && `${f.rule}, step ${f.step}: ${f.said}\n${told(h)}`
+}
+
+const READ: Step = { do: 'read', how: 'whole', seconds: 60 }
+
+/** The shortest history of each thing that this found, in the code of `d0374fa4f` or on the way from it. */
+const FOUND: [string, History][] = [
+  ['a deposit that was seen, beside a fall and a withdrawal', { reentry: 'hand', stable: 700, weth: 300, each: 0, owed: 8, steps: [READ, { do: 'out', part: 0.5, how: 'mamoru' }, { do: 'edge', limit: 95 }, { do: 'in', part: 4, how: 'seen' }, READ] }],
+  ['the receipt of a harvest, late, at `hand` with a share of 0', { reentry: 'hand', stable: 700, weth: 300, each: 0, owed: 200, steps: [{ do: 'harvest', part: 1, late: true }, READ, { do: 'trade', who: 'engine', part: 'share', cost: 0 }, { do: 'edge', limit: 48 }, READ, READ, { do: 'out', part: 0.95, how: 'sent' }, READ, { do: 'receipt' }, READ] }],
+  ['a read that could not be written, of an account that was emptied', { reentry: 'hand', stable: 700, weth: 300, each: 0, owed: 200, steps: [READ, { do: 'edge', limit: 4772 }, { do: 'disk', fails: true }, { do: 'out', part: 1, how: 'other' }, READ, { do: 'in', part: 0.3, how: 'seen' }, { do: 'disk', fails: false }, READ] }],
+  ['all of it in a token with no price, out for good', { reentry: 'hand', stable: 700, weth: 300, each: 0, owed: 200, steps: [{ do: 'usdt', back: false }, READ, { do: 'edge', limit: 24 }, READ, { do: 'price', ticks: -3000 }, { do: 'read', how: 'again', seconds: 60 }, { do: 'out', part: 1, how: 'sent' }, READ] }],
+  ['the same, taken out through Mamoru', { reentry: 'hand', stable: 700, weth: 300, each: 0, owed: 200, steps: [READ, { do: 'usdt', back: false }, { do: 'price', ticks: -8000 }, READ, READ, { do: 'out', part: 1, how: 'mamoru' }, READ] }],
+  ['a restart after a read that nothing had written', { reentry: 'ema', stable: 700, weth: 300, each: 0, owed: 200, steps: [READ, { do: 'edge', limit: 2355 }, READ, { do: 'edge', limit: 463 }, READ, { do: 'price', ticks: 140 }, READ, { do: 'crash' }, READ] }],
+  ['a second zero, while the share in force is not one', { reentry: 'hand', stable: 700, weth: 300, each: 0, owed: 200, steps: [READ, { do: 'edge', limit: 507 }, READ, { do: 'trade', who: 'engine', part: 'share', cost: 0 }, READ, { do: 'price', ticks: -100 }, READ, { do: 'reverted' }, { do: 'read', how: 'again', seconds: 60 }] }],
+  ['the engine trades, the price falls and somebody sells', { reentry: 'hand', stable: 700, weth: 300, each: 0, owed: 200, steps: [READ, { do: 'trade', who: 'engine', part: 'share', cost: 0 }, { do: 'edge', limit: 331 }, { do: 'trade', who: 'other', part: -0.2, cost: 0.0041404046514071525 }, READ] }],
+  ['the same, at a share that should be 0', { reentry: 'ema', stable: 700, weth: 300, each: 0, owed: 0, steps: [{ do: 'read', how: 'behind', seconds: 60 }, { do: 'price', ticks: -4000 }, READ, { do: 'trade', who: 'engine', part: -0.04, cost: 0.003902287708595395 }, { do: 'edge', limit: 447 }, { do: 'trade', who: 'other', part: -0.3, cost: 0.00041611190768890086 }, READ] }],
+  ['the engine sells on its way out, after a read that did not count', { reentry: 'ema', stable: 700, weth: 300, each: 0, owed: 0, steps: [{ do: 'read', how: 'again', seconds: 60 }, { do: 'read', how: 'behind', seconds: 60 }, { do: 'edge', limit: 484 }, { do: 'trade', who: 'exit', part: -0.3, cost: 0.003058706060051918 }, READ] }],
+  ['a sale whose hash nobody has yet, beside WETH that somebody sent and a rise', { reentry: 'ema', stable: 831, weth: 169, each: 0, owed: 0, steps: [{ do: 'token', part: 0.04 }, READ, { do: 'trade', who: 'engine', part: 0.09604972200468187, cost: 0 }, { do: 'edge', limit: 357 }, { do: 'trade', who: 'other', part: -0.08, cost: 0.0011500270990654827 }, { do: 'price', ticks: -1000 }, READ, { do: 'trade', who: 'engine', part: -0.1, cost: 0.0006348197227343917, late: true }, { do: 'price', ticks: 4000 }, { do: 'token', part: 0.13 }, READ] }],
+  ['a restart after a rise and a withdrawal', { reentry: 'hand', stable: 700, weth: 300, each: 166, owed: 0, steps: [READ, { do: 'edge', limit: 272 }, READ, READ, { do: 'price', ticks: 5000 }, { do: 'out', part: 0.8, how: 'mamoru' }, READ, { do: 'price', ticks: -6000 }, { do: 'crash' }, READ] }],
+]
+for (const [name, h] of FOUND) test(`found: ${name}`, async () => expect(await broken(h)).toBeNull())
+
+test('histories at random: the share and the high are the ones of the truth, it never buys at a true 0 and never opens `hand` by itself', async () => {
+  const seen = { ...NONE }
+  for (let seed = 1; seed <= 250; seed++) {
+    const h = historyOf(seed)
+    const f = await play(h, seen)
+    if (f) throw new Error(`seed ${seed}: ${await broken((await shortest(h, f)).history)}`)
+  }
+  // They reach what the rules are about.
+  expect(seen.counted).toBeGreaterThan(1_500)
+  expect(seen.zeros).toBeGreaterThan(200)
+  expect(seen.locked).toBeGreaterThan(80)
+}, 180_000)
