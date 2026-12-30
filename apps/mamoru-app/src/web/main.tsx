@@ -7,6 +7,7 @@ import { queryKeys } from './api/queries.ts'
 import { applyPreferences } from './lib/preferences.ts'
 import { buildRouter } from './router.tsx'
 import './styles.css'
+import './press.css'
 
 // Statically false in `vite build` (the config refuses VITE_FIXTURES there), so the fixture chunk is never emitted.
 const fixtures = import.meta.env.VITE_FIXTURES === '1'

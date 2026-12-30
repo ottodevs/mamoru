@@ -1,16 +1,5 @@
-/*
- * otto/mamoru#634: the ink key, and how everything that can be pressed answers. The face goes down in 90 ms and comes back
- * with a little of its own weight. Transitions, not keyframes, wherever somebody can change their mind half way.
- */
-:root {
-  --t-press: 90ms;
-  --t-hover: 180ms;
-  --t-back: 420ms;
-  --e-out: cubic-bezier(0.23, 1, 0.32, 1);
-  --e-in-out: cubic-bezier(0.77, 0, 0.175, 1);
-  /* A spring, damping .62 and response .26 s: 8 % over, once. */
-  --e-back: linear(0, 0.064, 0.216, 0.403, 0.589, 0.753, 0.883, 0.978, 1.038, 1.071, 1.083, 1.08, 1.069, 1.054, 1.038, 1.024, 1.012, 1.004, 0.998, 0.995, 0.993, 0.993, 0.994, 0.995, 0.996, 0.998, 1);
-}
+/* otto/mamoru#634: the ink key. Its times and curves are press.css's. */
+@import "./press.css";
 
 /* A face over its edge. The button itself never moves, so a finger at its rim never falls off it. */
 .k {
@@ -111,15 +100,21 @@
   outline: 2px solid var(--color-emerald);
   outline-offset: 4px;
 }
+.k:disabled[data-run] {
+  cursor: progress;
+}
+.k:disabled[data-run] .k-f {
+  transform: translateY(var(--deep));
+}
 /* Nothing to do with it now: paper, and flat. */
-.k:is(:disabled, [data-off]) {
+.k:is(:disabled:not([data-run]), [data-off]) {
   color: var(--color-muted);
   cursor: default;
 }
-.k:is(:disabled, [data-off])::before {
+.k:is(:disabled:not([data-run]), [data-off])::before {
   background: var(--color-wash);
 }
-.k:is(:disabled, [data-off]) .k-f {
+.k:is(:disabled:not([data-run]), [data-off]) .k-f {
   background: var(--color-ground);
   border-color: var(--color-wash);
 }

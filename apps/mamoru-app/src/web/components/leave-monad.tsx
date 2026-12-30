@@ -26,7 +26,7 @@ export function LeaveMonadFlow({ baseKey, monadKey, home, view, steps, open, set
   const flow = useLeaveMonad(baseKey, monadKey, home, steps, open)
   return (
     <>
-      {pos ? <SignBanner testid="leave-monad" sentence={leaveMonadCopy.cardTitle} sub={leaveMonadCopy.cardBody} onSign={() => setOpen(true)} pos={pos} /> : null}
+      {pos ? <SignBanner opens testid="leave-monad" sentence={leaveMonadCopy.cardTitle} sub={leaveMonadCopy.cardBody} onSign={() => setOpen(true)} pos={pos} /> : null}
       <Modal open={open} onClose={() => setOpen(false)} title={leaveMonadCopy.title}>
         <div className="grid gap-3" data-testid="leave-monad-screen">
           <ol className="m-0 grid gap-1 pl-5 text-[0.95rem]">

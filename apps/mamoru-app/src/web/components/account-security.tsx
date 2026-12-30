@@ -12,7 +12,8 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { ApiRequestError, useApi, type ApiClient } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
-import { inTime, loaded, loadAccountSecurityLib, loadGuardianLib, signingCodeFailed } from '../lib/signing-code.ts'
+import { whenIdle } from '../lib/lazy.tsx'
+import { connectionNow, inTime, loaded, loadAccountSecurityLib, loadGuardianLib, preloadSigningCode, shouldPreload, signingCodeFailed } from '../lib/signing-code.ts'
 import { useSigningCode } from '../lib/use-signing-code.ts'
 import type { CreatedPasskey, ReadyAdd, ReadyCancel, ReadyFollow } from '../lib/account-security.ts'
 import type { GuardianToSign, ReadyGuardian, SetupChecked } from '../lib/guardian.ts'
@@ -264,10 +265,13 @@ export const securityNoticeText = (sec: Known): string =>
   sec.reason === 'held-by-others' ? securityCopy.noteHeld : sec.recoveryWaiting ? securityCopy.noteWaiting : sec.reason === 'unknown-module' ? securityCopy.noteModule : sec.reason === 'unknown-guardian' ? securityCopy.noteGuardian : securityNotice(sec) === 'urgent' ? securityCopy.noteUrgent : securityNotice(sec) === 'soft' ? securityCopy.noteSoft : securityCopy.noteBackup
 
 /** The notice above the page, in the one format of that place (otto/mamoru#470's band): it opens the panel. */
-export function SecurityNotice({ sec, onOpen }: { sec: Known; onOpen: () => void }) {
+export function SecurityNotice({ sec, onOpen, act = true }: { sec: Known; onOpen: () => void; /** False for an /ops view: its panel runs nothing. */ act?: boolean }) {
   useEffect(preloadInk, [])
+  // otto/mamoru#634: the panel is one tap away, so its code does not wait for the slowest first read of the page (nav.tsx does).
+  useEffect(() => (act && shouldPreload({ accountKey: 'shown', needed: true, fetching: 0, ...connectionNow() }) ? whenIdle(() => void preloadSigningCode(true), 1000) : undefined), [act])
   return (
     <SignBanner
+      opens
       testid="security-note"
       kicker={securityCopy.noteKicker}
       sentence={securityNoticeText(sec)}

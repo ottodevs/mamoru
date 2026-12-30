@@ -7,7 +7,7 @@ import { SignBanner, type BannerPos } from './sign-banner.tsx'
 /** The notice on Portfolio, in the place and the colour of the signature band. It asks for no signature: no lock. */
 export function StrategiesNotice({ onOpen, pos = null }: { onOpen: () => void; pos?: BannerPos | null }) {
   const { kicker, sentence, open } = strategiesCopy.notice
-  return <SignBanner testid="strategies-notice" kicker={kicker} sentence={sentence} label={open} onSign={onOpen} btnTestid="strategies-open" pos={pos} icon={<path d="M11 19v-6M11 13 5 7M11 13l6-6M5 11V7h4M13 7h4v4" />} />
+  return <SignBanner opens testid="strategies-notice" kicker={kicker} sentence={sentence} label={open} onSign={onOpen} btnTestid="strategies-open" pos={pos} icon={<path d="M11 19v-6M11 13 5 7M11 13l6-6M5 11V7h4M13 7h4v4" />} />
 }
 
 /** ST-14, on Positions: the strategy in force, the change while it runs, and the way to choose another one. */

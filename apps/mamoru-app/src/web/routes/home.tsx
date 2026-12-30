@@ -1829,7 +1829,7 @@ export function approvalTitle(approval: NonNullable<FundingView['approval']>): s
 export function ApprovalRow({ approval, onOpen, pos = null }: { approval: NonNullable<FundingView['approval']>; onOpen: () => void; /** otto/mamoru#470: its place among the signatures waiting. */ pos?: BannerPos | null }) {
   const monad = approval.upgrade === true && isMultichainTarget(approval.upgradePolicy) && !isVaultMove(approval) && !approval.renewDue && !approval.expired && !approval.usage && !approval.paused
   // otto/mamoru#470: the NEEDS YOUR SIGNATURE band; SIGN opens today's dialog for the case (the Monad one shows what changes).
-  return <SignBanner testid="renew" sentence={approvalTitle(approval)} sub={monad ? homeCopy.upgradeMonadNote : homeCopy.renewNote} onSign={onOpen} pos={pos} />
+  return <SignBanner opens testid="renew" sentence={approvalTitle(approval)} sub={monad ? homeCopy.upgradeMonadNote : homeCopy.renewNote} onSign={onOpen} pos={pos} />
 }
 
 /**
@@ -2440,7 +2440,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const leaveCard = f && monadSleeve && baseAddress ? <LeaveMonadCard baseKey={accountKey} monadKey={monadSleeve.accountKey} home={baseAddress} view={leave} pos={signs && signFirst === 'leave' ? signPos : null} /> : null
 
   const strategiesNotice = notice === 'strategies' && tab === 'portfolio' ? <StrategiesNotice onOpen={() => setStage('portfolio')} /> : null
-  const securityNote = (notice === 'security' || notice === 'backup') && security.sec?.known ? <SecurityNotice sec={security.sec} onOpen={openSecurityPanel} /> : null
+  const securityNote = (notice === 'security' || notice === 'backup') && security.sec?.known ? <SecurityNotice sec={security.sec} onOpen={openSecurityPanel} act={sessionData?.readOnly !== true} /> : null
   const strategyAt = choosable && !ops.isPending ? strategyNow(strategyView, f, opList) : null
   // The history is not polled between two steps of a change: each reading of the account asks for it again until it ends.
   const changing = !!strategyAt && strategyAt.state !== 'set'

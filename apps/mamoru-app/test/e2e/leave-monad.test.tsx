@@ -74,7 +74,7 @@ describe('C1: the Home card', () => {
     expect(count(html, 'data-testid="leave-monad"')).toBe(1)
     expect(text).toContain('Bring your Monad funds to Base')
     expect(text).toContain('Mamoru has moved your Monad position to USDC. Approve to bring it to your Safe on Base and put it to work in USDC/cbBTC.')
-    expect(html).toMatch(/<button[^>]*class="sign-btn"[^>]*>Sign<\/button>/)
+    expect(html).toMatch(/<button[^>]*class="k sign-btn"[^>]*><span class="k-f">Sign<\/span>/)
   })
 
   test('while its Base step is still to sign, the plain renewal row is not shown beside it: one screen for the move', async () => {

@@ -36,6 +36,7 @@ import { historyEntries, type Move } from '../lib/moves.ts'
 import { activePlan } from '../lib/plan.ts'
 import { History, IdleNote, Working } from '../routes/home.tsx'
 import { StatsBody } from '../routes/stats.tsx'
+import { Key } from '../components/key.tsx'
 import { Section, Spec, States } from './kitchen-kit.tsx'
 import { StrategiesBench } from './strategies-dev.tsx'
 
@@ -92,11 +93,12 @@ function Buttons() {
           ]}
         />
       </Spec>
-      <Spec name=".sign-btn" file="sign-banner.css · SignBanner" note="48px, 14px mono caps. Focus ring is ink, not emerald.">
+      <Spec name=".k" file="key.css · Key (otto/mamoru#634)" note="The ink key: 52px over a 4px edge, down in 90 ms, back in 420 ms with 8% of its own weight. At work it stays down.">
         <States
           rows={[
-            ['default', <button key="a" type="button" className="sign-btn" style={{ marginLeft: 0 }}>Sign</button>],
-            ['disabled', <button key="b" type="button" className="sign-btn" style={{ marginLeft: 0 }} disabled>Preparing</button>],
+            ['default', <Key key="a">Sign</Key>],
+            ['at work', <Key key="b" run disabled>Preparing</Key>],
+            ['disabled', <Key key="c" disabled>Sign</Key>],
           ]}
         />
       </Spec>
