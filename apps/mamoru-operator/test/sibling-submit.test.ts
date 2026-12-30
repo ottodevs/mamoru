@@ -314,8 +314,8 @@ describe('sibling submit (a test A1 stack pinned on Ethereum)', () => {
     const FILE = getAddress(`0x5a7e${'f1'.repeat(18)}`) as Address
     const follow: GuardianFollow = { module: RECOVERY_MODULE, enable: true, drop: [], add: [FILE] }
     for (const [name, change, full, want] of [
-      ['kept', follow, false, [2, 'done', [['k', [FILE], 0n, 1]]]],
-      ['not kept', follow, true, [1, 'failed', [['k', [FILE], 0n, 1]]]],
+      ['kept', follow, false, [2, 'done', [['k', follow, 0n, 1]]]],
+      ['not kept', follow, true, [1, 'failed', [['k', follow, 0n, 1]]]],
       ['none', null, false, [2, 'done', []]],
     ] as const) {
       const w = world({})
@@ -329,6 +329,25 @@ describe('sibling submit (a test A1 stack pinned on Ethereum)', () => {
       w.setHash(p.safeTxHash)
       await w.bo.submitSibling(ctx, sign(p)).catch(() => {})
       expect([name, w.sent.length, w.journal().state, kept]).toEqual([name, want[0], want[1], [...want[2]] as unknown[]])
+    }
+  }))
+
+  test('otto/mamoru#613: an earlier enable that is seen to have run is done only once its files are kept', pinned(async () => {
+    const follow: GuardianFollow = { module: RECOVERY_MODULE, enable: true, drop: [], add: [getAddress(`0x5a7e${'f1'.repeat(18)}`) as Address] }
+    const id = `0x${'aa'.repeat(32)}` as Hex
+    for (const full of [true, false]) {
+      const w = world({ state: 'failed', permissionId: id, guardians: follow })
+      const l1 = (w.bo as unknown as { l1: { getCode: () => Promise<Hex>; readContract: (a: { functionName: string }) => Promise<unknown> } }).l1
+      const real = l1.readContract
+      l1.getCode = async () => '0x6080'
+      l1.readContract = async (a) => (a.functionName === 'getPermissionIDs' ? [id] : real(a))
+      const kept: unknown[] = []
+      w.bo.siblingGuardiansSet = (...a) => {
+        kept.push([...a, w.journal().state])
+        if (full) throw new Error('ENOSPC')
+      }
+      const said = await w.bo.prepareSibling(ctx).then(() => 'OK', (e) => (e instanceof HttpError ? e.code : (e as Error).message))
+      expect([full, said, w.journal().state, kept]).toEqual([full, full ? 'ENOSPC' : 'SIBLING_IN_PROGRESS', full ? 'failed' : 'done', [['k', follow, 0, 'failed']]])
     }
   }))
 

@@ -265,7 +265,7 @@ describe('one-authorization prepares are rebuilt by the Worker (#311)', () => {
     const holds = (...guardians: `0x${string}`[]): OnModules => ({ [KEY]: { guardians } })
     const held = (...guardians: `0x${string}`[]): GuardiansHeld => ({ module: RECOVERY_MODULE, moduleEnabled: true, recoveryModulesOn: [RECOVERY_MODULE], guardians, guardianThreshold: guardians.length ? 1n : 0n, requests: [] })
     /** The change an honest operator works out for a home that holds `named`, with no Safe on Ethereum yet. */
-    const change = (named: `0x${string}`[], created: `0x${string}` | null = null) => guardianFollow(null, held(...named), created, registryFor(1))
+    const change = (named: `0x${string}`[], created: `0x${string}` | null = null) => guardianFollow('not-made', held(...named), created, registryFor(1))
     const adding = (guardians: GuardianFollow | null, over: (b: AccountRow) => MigrateV4Input = sibling) => (b: AccountRow) => {
       const o = offer({ ...over(b), ...(guardians ? { guardians } : {}) })
       return { ...o, built: { input: o.input, safeTxHash: o.safeTxHash } }
@@ -298,6 +298,13 @@ describe('one-authorization prepares are rebuilt by the Worker (#311)', () => {
       // Nothing to say: the home has none, or is as its creation left it, deployed or not.
       expect(await asked(adding(null), {})).toEqual(OK)
       for (const on of [holds(LEFT), 'none' as const]) expect(await asked(adding(null), { created: LEFT, holds: on })).toEqual(OK)
+    })
+
+    test('the file of the creation does not go back on a Safe that is there without it, whoever says the home has it', async () => {
+      const back: GuardianFollow = { module: RECOVERY_MODULE, enable: false, drop: [], add: [LEFT] }
+      for (const on of [holds(LEFT), 'none' as const]) for (const named of [back, { ...back, enable: true }, null]) expect([on, named, await asked(adding(named), { created: LEFT, holds: on, there: holds() })]).toEqual([on, named, NO])
+      // Another one does.
+      expect(await asked(adding({ ...back, add: [FILE] }), { created: LEFT, holds: holds(FILE), there: holds() })).toEqual(OK)
     })
 
     test('a Safe that cannot be read, or of which two nodes say different things: nothing is passed on, with or without a change in it', async () => {

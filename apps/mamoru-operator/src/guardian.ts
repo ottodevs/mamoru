@@ -347,25 +347,25 @@ export class GuardianRelay {
   }
 
   /**
-   * Spec 018 RC-13: what leaves this Safe, as it is or as its set-up will create it, with the guardians of `home` as just read (null: not
-   * deployed), for the same transaction as something else its owner signs there. Null: nothing. `created`: the file in the account's own
-   * set-up.
+   * Spec 018 RC-13: what leaves this Safe, as it is or as its set-up will create it, with the guardians of `home` as just read, for the same
+   * transaction as something else its owner signs there. Null: nothing. `created`: the file in the account's own set-up. `made`: this Safe
+   * is known to be there, so a node that finds none is behind.
    */
-  async follow(safe: Address, home: SafeNow | null, created: Address | null): Promise<GuardianFollow | null> {
+  async follow(safe: Address, { made, home, created }: { made: boolean; home: SafeNow | 'not-made' | 'not-read'; created: Address | null }): Promise<GuardianFollow | null> {
     const unread = (): never => refuse(503, 'GUARDIAN_READ_UNAVAILABLE', 'your Safe could not be read just now: nothing was prepared, try again in a minute')
     const read = await this.read(safe)
-    if (read.kind === 'unread') return unread()
     let change: GuardianFollow | null
     try {
-      change = guardianFollow(read.kind === 'safe' ? read : null, home, created, this.deps.registry)
+      change = guardianFollow(read.kind === 'safe' ? read : read.kind === 'none' && !made ? 'not-made' : 'not-read', home, created, this.deps.registry)
     } catch (e) {
-      if (e instanceof GuardianError) return refuse(409, 'GUARDIAN_BLOCKED', e.message)
+      if (e instanceof GuardianError) return e.code === 'NOT_READ' ? unread() : refuse(409, 'GUARDIAN_BLOCKED', e.message)
       throw e
     }
-    const holds = home ? home.guardians : created ? [created] : []
+    const at = typeof home === 'object' ? home : null
+    const holds = at ? at.guardians : created ? [created] : []
     if (holds.length && !(await this.factoryReady().catch(unread))) refuse(409, 'GUARDIAN_NO_PASSKEY_SIGNER', 'a new passkey cannot sign on this network yet')
     for (const g of change?.add ?? []) parseGuardian(g, safe, this.deps.registry)
-    await this.checkTeams(holds, safe, read.kind === 'safe' ? read.owners : (home?.owners ?? []))
+    await this.checkTeams(holds, safe, read.kind === 'safe' ? read.owners : (at?.owners ?? []))
     // Nobody signs for a module whose code is not the pinned one, or whose wait is not known.
     if (change) await this.wait(change.module).catch(unread)
     return change

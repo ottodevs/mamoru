@@ -37,7 +37,7 @@ function make(stored: Partial<StoredSibling>, chain: Chain, now: () => number) {
       throw new Error(functionName)
     },
     getCode: async () => '0x6080',
-    getLogs: async () => (chain.execLog === 'none' ? [] : [{ topics: [chain.execLog === 'success' ? SUCCESS : FAILURE, HASH], data: '0x', transactionHash: TX }]),
+    getLogs: async () => (chain.execLog === 'none' ? [] : [{ topics: [chain.execLog === 'success' ? SUCCESS : FAILURE, HASH], data: '0x', transactionHash: TX, blockNumber: 42n }]),
     getTransaction: async ({ hash }: { hash: Hex }) => {
       if (chain.pending) return { hash }
       throw new TransactionNotFoundError({ hash })
@@ -59,9 +59,12 @@ function make(stored: Partial<StoredSibling>, chain: Chain, now: () => number) {
       return { hash: TX, receipt: { status: chain.sendLands ? 'success' : 'reverted', blockNumber: 77n, logs: chain.sendLands ? [{ address: SAFE, topics: [SUCCESS, HASH], data: '0x' }] : [], gasUsed: 1n, effectiveGasPrice: 1n } as never }
     },
   }
-  const bo = new BridgeOut(l1 as never, relayer, dir, fetch, now, undefined, () => true)
-  bo.siblingGuardians = async () => null
-  return { bo, sent, journal: () => JSON.parse(readFileSync(join(dir, 'bridge-out.json'), 'utf8')).siblings.k as StoredSibling }
+  const start = () => {
+    const bo = new BridgeOut(l1 as never, relayer, dir, fetch, now, undefined, () => true)
+    bo.siblingGuardians = async () => null
+    return bo
+  }
+  return { bo: start(), /** Another process, from what the disk has. */ start, sent, journal: () => JSON.parse(readFileSync(join(dir, 'bridge-out.json'), 'utf8')).siblings.k as StoredSibling }
 }
 
 const base: Chain = { enabled: false, nonceFinal: 0n, receipt: 'none', execLog: 'none', finalized: 50n, sendLands: false }
@@ -182,7 +185,7 @@ describe('an enable with the guardians of the home', () => {
     const same = with_({ guardians }, { sendLands: true })
     same.bo.siblingGuardians = async ({ accountKey }) => (accountKey === 'k' ? { ...guardians } : null)
     await same.bo.tick()
-    expect([same.sent.length, same.journal().state, same.set]).toEqual([1, 'done', [['k', [FILE], 77]]])
+    expect([same.sent.length, same.journal().state, same.set]).toEqual([1, 'done', [['k', guardians, 77]]])
     // The file was taken off, another took its place, or nobody could read it: nothing leaves, and nothing is counted.
     for (const now of [async () => null, async () => ({ ...guardians, add: [SAFE] }), async () => Promise.reject(new Error('later'))]) {
       const m = with_({ guardians }, { sendLands: true })
@@ -213,6 +216,9 @@ describe('an enable with the guardians of the home', () => {
       const refuses = (status: number, code: string) => () => Promise.reject(new HttpError(status, code, 'no'))
       expect(await pass(refuses(503, 'SIBLING_UNAVAILABLE'), 2)).toEqual([])
       expect(await pass(refuses(409, 'SIBLING_FILE_THERE'), 3)).toEqual(['SIBLING_FILE_THERE'])
+      // Another process knows that ops was told.
+      m.bo = m.start()
+      expect(await pass(refuses(409, 'SIBLING_FILE_THERE'), 2)).toEqual([])
       expect(await pass(async () => null, 2)).toEqual([])
       // It may go, and what it needs to go is not there.
       ;(m.bo as unknown as { l1: { call: () => Promise<unknown> } }).l1.call = async () => Promise.reject(new Error('refused'))
@@ -224,11 +230,40 @@ describe('an enable with the guardians of the home', () => {
     }
   })
 
+  test('a row is done only once what that Safe has had is kept: until then each pass tells it again', async () => {
+    for (const [stored, chain] of [[{}, { enabled: true }], [{ state: 'failed' }, { enabled: true }], [{}, { sendLands: true }]] as [Partial<StoredSibling>, Partial<Chain>][]) {
+      const m = with_({ guardians, ...stored }, chain)
+      m.bo.siblingGuardians = async () => guardians
+      const states: string[] = []
+      let full = true
+      m.bo.siblingGuardiansSet = () => {
+        states.push(m.journal().state)
+        if (full) throw new Error('ENOSPC')
+      }
+      await m.bo.tick()
+      const waits = m.journal().state
+      full = false
+      await m.bo.tick()
+      expect([stored, chain, waits, new Set(states), m.journal().state]).toEqual([stored, chain, stored.state ?? 'unconfirmed', new Set([stored.state ?? 'unconfirmed']), 'done'])
+    }
+  })
+
+  test('while the session is not listed yet each pass says the block where it ran, and no later one', async () => {
+    const chain = { ...base, execLog: 'success' as const }
+    const m = with_({ guardians }, chain, () => T0 + 60_000)
+    const live = (m.bo as unknown as { l1: { getBlock: () => Promise<unknown> } }).l1
+    for (const number of [50n, 60n]) {
+      live.getBlock = async () => ({ number, timestamp: 0n })
+      await m.bo.tick()
+    }
+    expect(m.set).toEqual([['k', guardians, 42], ['k', guardians, 42]])
+  })
+
   test('that Safe has had them from when it is seen to have run, however that is seen', async () => {
     const seen: [Partial<StoredSibling>, Partial<Chain>, unknown[]][] = [
-      [{ guardians }, { enabled: true }, [['k', [FILE], 0]]],
-      [{ guardians, state: 'failed' }, { enabled: true }, [['k', [FILE], 0]]],
-      [{ guardians }, { execLog: 'success' }, [['k', [FILE], 50]]],
+      [{ guardians }, { enabled: true }, [['k', guardians, 0]]],
+      [{ guardians, state: 'failed' }, { enabled: true }, [['k', guardians, 0]]],
+      [{ guardians }, { execLog: 'success' }, [['k', guardians, 42]]],
       [{ guardians }, { execLog: 'failure' }, []],
       [{ guardians }, { nonceFinal: 1n }, []],
     ]

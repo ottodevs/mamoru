@@ -84,7 +84,7 @@ describe.skipIf(!RUN)('the account’s Safe on Ethereum with its home’s guardi
       async () => {
         const setup = accountSetup([address('SafeWebAuthnSharedSigner', reg)], 613_000n + BigInt(i), webAuthnSigner(passkey.x, passkey.y, reg), reg, [], c.created ?? undefined)
         const safe = counterfactualAddress(setup, reg) as Address
-        const guardians = guardianFollow(null, c.home, c.created, reg)
+        const guardians = guardianFollow('not-made', c.home, c.created, reg)
         expect(guardians).not.toBeNull()
         expect((await send(createProxyCall(setup, reg), DEPLOY_GAS)).status).toBe('success')
 

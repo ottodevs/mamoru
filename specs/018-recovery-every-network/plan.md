@@ -128,7 +128,14 @@ Today `LiveAccount.webauthn` does two jobs: it derives the address and it is the
 - `BridgeOut` asks what leaves the account's Safe on Ethereum with the guardians of its home (`siblingGuardians`) before
   its set-up starts there: at the prepare, before the relayer pays for anything, as the last thing before that Safe is
   made or enabled, under the owner-set lock, again once it is made, and before an enable is sent again. The home is read
-  by two providers. The files it adds are on the list before the enable is sent, as those of any other set-up.
+  by two providers. The files it adds, and the one it takes off, are on the list before the enable is sent, as those of
+  any other set-up, and the row of that set-up says "done" only after what it did is on the list.
+- Each of the two Safes is one of three things there: what it holds, not made, or not read (`SafeKnown`), and
+  `guardianFollow` cannot be asked without saying which. Not made starts with the account's own set-up. Not read is a
+  503: a Safe known to be there that a node does not find, a home that shows less than the record, or one whose file of
+  the creation is in doubt.
+- A Safe that is there was made with the file of the creation. Without it now, it was taken off there, and no set-up
+  puts it back, whatever the home has: `guardianFollow` refuses it, for the operator and for the Worker (RC-14).
 - Until every Safe is recovered that set-up adds none (`siblingMayStart`). If the file of the creation left the home, the
   Safe is not made, and one that is there already is not enabled, nor its enable sent again, while two providers of
   Ethereum say that the file has power there. One that Mamoru runs already is not asked.

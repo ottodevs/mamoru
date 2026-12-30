@@ -182,16 +182,23 @@ export function guardiansHeld(holds: readonly ModuleHolds[], registry: Registry 
 }
 
 /**
- * What a Safe needs to hold the guardians `home` has, as it is (`now`) or will start; null for either is one not deployed, which
- * starts with the account's own set-up: `created`, the file in it, or none. The answer is null when it needs nothing: it has them on one
- * module that is on, each enough alone, and no request waits. The same two reads give the same answer to whoever asks. Throws where
- * another guardian, a request, or a module that is not as Mamoru leaves it stops it, on either.
+ * A Safe of the account as whoever asks knows it: what it holds, that it is not there yet, or that nobody can say. A read that finds no
+ * code is one of the last two, and which one is for whoever read it: it is never taken for a Safe that will start as it was made.
  */
-export function guardianFollow(now: GuardiansHeld | null, home: GuardiansHeld | null, created: Address | null, registry: Registry = baseRegistry): GuardianFollow | null {
+export type SafeKnown = GuardiansHeld | 'not-made' | 'not-read'
+
+/**
+ * What a Safe needs to hold the guardians `home` has, as it is (`now`) or will start: one that is not made starts with the account's own
+ * set-up, which has `created`, the file in it, or none. The answer is null when it needs nothing: it has them on one module that is on,
+ * each enough alone, and no request waits. The same two reads give the same answer to whoever asks. Throws where another guardian, a
+ * request, or a module that is not as Mamoru leaves it stops it, on either, and `NOT_READ` where one of them is not known.
+ */
+export function guardianFollow(now: SafeKnown, home: SafeKnown, created: Address | null, registry: Registry = baseRegistry): GuardianFollow | null {
+  if (now === 'not-read' || home === 'not-read') throw new GuardianError('NOT_READ', 'What a Safe of the account holds is not known now.')
   const among = (a: Address, list: readonly Address[]) => list.some((x) => isAddressEqual(x, a))
   // On the module the account's own set-up names.
   const start: GuardiansHeld = { module: created ? RECOVERY_MODULE : recoveryModule(registry), moduleEnabled: !!created, recoveryModulesOn: created ? [RECOVERY_MODULE] : [], guardians: created ? [created] : [], guardianThreshold: created ? 1n : 0n, requests: [] }
-  const [at, from] = [now ?? start, home ?? start]
+  const [at, from] = [now === 'not-made' ? start : now, home === 'not-made' ? start : home]
   for (const [held, whose] of [[from, "the account's Safe on Base"], [at, 'that Safe']] as const) {
     if (held.requests.length) throw new GuardianError('BAD_GUARDIAN', `A recovery waits on ${whose}.`)
     // The module keeps its list while it is off, so the right names there are not yet a guardian that can do anything.
@@ -201,6 +208,8 @@ export function guardianFollow(now: GuardiansHeld | null, home: GuardiansHeld | 
   // In an order of their own: a module lists the last one first.
   const add = from.guardians.filter((g) => !among(g, at.guardians)).map((g) => getAddress(g)).sort()
   if (!gone.length && !add.length) return null
+  // RC-14: a Safe that is there was made with that file, so where it is not on it now it was taken off, and it goes on none again.
+  if (created && among(created, add)) throw new GuardianError('BAD_GUARDIAN', "The file of the account's creation was taken off that Safe.")
   if (gone.some((g) => !created || !isAddressEqual(g, created))) throw new GuardianError('BAD_GUARDIAN', 'That Safe has a guardian its home does not have.')
   return { module: getAddress(at.module), enable: !at.moduleEnabled, drop: gone.map((g) => ({ prev: getAddress(prevGuardianOf(at.guardians, g)!), guardian: getAddress(g), threshold: from.guardians.length ? 1 : 0 })), add }
 }

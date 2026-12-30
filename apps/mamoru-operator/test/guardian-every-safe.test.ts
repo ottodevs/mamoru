@@ -6,7 +6,7 @@ import type { AccountContext, Address, RemoteSpec } from '@mamoru/domain'
 import { address, baseRegistry, monadRegistry } from '@mamoru/registry'
 import { liveWmonUsdcMonadV6, POLICIES } from '@mamoru/policy'
 import { remoteInput, remoteSafe } from '@mamoru/account/remote'
-import { RECOVERY_MODULE } from '@mamoru/account/guardian'
+import { RECOVERY_MODULE, type GuardianFollow } from '@mamoru/account/guardian'
 import { backupOwnerChallenge } from '@mamoru/account/backup-owner'
 import { accountSetup, counterfactualAddress } from '@mamoru/account/recovery'
 import { webAuthnSigner } from '@mamoru/account/safe'
@@ -561,6 +561,15 @@ describe('what a Safe made on Ethereum starts with', () => {
     return w
   }
   const starts = (w: World, at = { made: false, nonce: 0n }) => w.base.op.siblingGuardians(w.base.acc.ctx, at)
+  /** Two providers and this operator's own find no Safe there. */
+  const unmade = (w: World, net: 'home' | 'sibling' = 'home') => {
+    for (const c of new Set([w.chains[net].client, ...w.witnesses[net].map((x) => x.client)])) {
+      const real = c.getCode
+      c.getCode = (async (a: Parameters<typeof real>[0]) => (isAddressEqual(a.address, HOME) ? undefined : real(a))) as never
+    }
+  }
+  /** What a set-up changes there. */
+  const change = (add: Address[], drop: Address[] = []): GuardianFollow => ({ module: RECOVERY_MODULE, enable: false, drop: drop.map((guardian) => ({ prev: getAddress(`0x${'0'.repeat(39)}1`) as Address, guardian, threshold: 1 })), add })
   const plainAccount = (o: Opts = {}) => {
     const w = account(o)
     ;(w.base.op as unknown as { oneAuthOnly: () => boolean }).oneAuthOnly = () => true
@@ -587,6 +596,9 @@ describe('what a Safe made on Ethereum starts with', () => {
     // What is on record is not there yet: its set-up is on its way, or that node is behind.
     const late = plainAccount({ on: { home: [] } })
     late.base.acc.guardian = { address: FILE, at: '2026-12-01T00:00:00.000Z' }
+    expect(await code(starts(late))).toBe('SIBLING_UNAVAILABLE')
+    // Nor is a home that no node finds.
+    unmade(late)
     expect(await code(starts(late))).toBe('SIBLING_UNAVAILABLE')
   })
 
@@ -633,6 +645,73 @@ describe('what a Safe made on Ethereum starts with', () => {
     delete none.base.acc.creationFileUnsure
     none.base.acc.creationFileLeft = true
     expect(await code(starts(none))).toBe('SIBLING_UNAVAILABLE')
+  })
+
+  test('every Safe is recovered: a file that left the Safe on Ethereum is not put back there, with the home made or not, and one node does not say that it is there', async () => {
+    const at = { made: true, nonce: 3n }
+    for (const home of ['made', 'not made']) {
+      const w = created({ ...two, on: { home: [STRANGER], sibling: [] } })
+      if (home === 'not made') unmade(w)
+      expect([home, await code(starts(w, at)), w.base.acc.filesHad]).toEqual([home, 'SIBLING_NOT_OFFERED', undefined])
+      // This operator's own node is behind, and shows it: it needs nothing there, and two others say that it left.
+      const own = w.chains.sibling.client
+      for (const x of w.witnesses.sibling) x.client = { ...own }
+      const real = own.readContract
+      own.readContract = (async (a: { functionName: string }) => (a.functionName === 'getGuardians' ? [STRANGER] : real(a as never))) as never
+      expect([home, (await code(starts(w, at))) === 'OK']).toEqual([home, false])
+      const there = created({ ...two, on: { home: [STRANGER], sibling: [STRANGER] } })
+      if (home === 'not made') unmade(there)
+      expect([home, await starts(there, at)]).toEqual([home, null])
+    }
+  })
+
+  test('every Safe is recovered: while a doubt about the home stays, what an older read shows of it is not known', async () => {
+    const w = created({ on: { home: [STRANGER] } })
+    for (const [nonce, want] of [['5', 'SIBLING_UNAVAILABLE'], ['3', 'SIBLING_UNAVAILABLE'], ['2', 'OK']] as const) {
+      w.chains.home.chain.nonce = 3n
+      w.base.acc.creationFileUnsure = { nonce }
+      expect([nonce, await code(starts(w)), w.base.acc.creationFileUnsure as unknown]).toEqual([nonce, want, want === 'OK' ? undefined : { nonce }])
+    }
+    expect([w.base.acc.creationFileLeft, w.base.disk.saves]).toEqual([undefined, 1])
+  })
+
+  test('every Safe is recovered: one that is there and that no node finds is not read, and is not taken for one that starts anew', async () => {
+    const w = created({ on: { home: [] } })
+    expect((await starts(w))?.drop.map((d) => d.guardian)).toEqual([STRANGER])
+    expect(await code(starts(w, { made: true, nonce: 0n }))).toBe('SIBLING_UNAVAILABLE')
+    // Found, it is as it is: what the file asked for in between is there.
+    const asked = created({ ...two, on: { home: [], sibling: [STRANGER] } })
+    const held = asked.chains.sibling.chain.held.get(RECOVERY_MODULE)!
+    asked.chains.sibling.chain.held.set(RECOVERY_MODULE, { ...held, request: { approvals: 1n, newThreshold: 1n, executeAfter: 9_999_999_999n, newOwners: [FILE] } } as never)
+    expect(await code(starts(asked, { made: true, nonce: 3n }))).toBe('SIBLING_NOT_OFFERED')
+  })
+
+  test('what a read says of the file of the creation is on disk, or it is not known and the next read says it again', async () => {
+    const kept = (w: World) => (({ creationFileLeft: left, creationFileUnsure: unsure }) => ({ left, unsure }))(JSON.parse(w.base.disk.kept).k ?? {})
+    const now = (w: World) => ({ left: w.base.acc.creationFileLeft, unsure: w.base.acc.creationFileUnsure })
+    const several = (w: World) => {
+      w.chains.home.chain.modules = [...w.chains.home.chain.modules, LONG]
+      w.chains.home.chain.held.set(LONG, { ...holding, guardians: [STRANGER] } as never)
+    }
+    const cases: [string, Address[], (w: World) => void, ReturnType<typeof now>, ReturnType<typeof now>, string][] = [
+      ['it left', [], () => {}, { left: undefined, unsure: undefined }, { left: true, unsure: undefined }, 'OK'],
+      ['it may have left', [], several, { left: undefined, unsure: undefined }, { left: undefined, unsure: { nonce: '3' } }, 'SIBLING_NOT_OFFERED'],
+      ['it did not', [STRANGER], (w) => void (w.base.acc.creationFileUnsure = { nonce: '1' }), { left: undefined, unsure: { nonce: '1' } }, { left: undefined, unsure: undefined }, 'OK'],
+    ]
+    for (const [name, home, change, before, after, want] of cases)
+      for (const recovers of [true, false]) {
+        const w = created({ recovers, on: { home } })
+        w.chains.home.chain.nonce = 3n
+        change(w)
+        w.base.disk.full = true
+        const spy = spyOn(console, 'error').mockImplementation(() => {})
+        const full = await code(starts(w))
+        spy.mockRestore()
+        expect([name, recovers, full, now(w)]).toEqual([name, recovers, recovers ? 'SIBLING_UNAVAILABLE' : 'GUARDIAN_READ_UNAVAILABLE', before])
+        w.base.disk.full = false
+        // Until every operator recovers every Safe one whose file left is not made there at all.
+        expect([name, recovers, await code(starts(w)), now(w), kept(w)]).toEqual([name, recovers, recovers || name === 'it did not' ? want : 'SIBLING_NOT_OFFERED', after, after])
+      }
   })
 
   test('every Safe is recovered: what Ethereum cannot say, or cannot take, stops it', async () => {
@@ -701,7 +780,7 @@ describe('what a Safe made on Ethereum starts with', () => {
 
   test('a file whose set-up was sent there goes again with the same nonce, and not once that Safe is past it', async () => {
     const w = plainAccount({ ...two, on: { home: [FILE] } })
-    w.base.op.siblingGuardiansSent('k', [FILE], 3n)
+    w.base.op.siblingGuardiansSent('k', change([FILE]), 3n)
     const sent = [{ address: FILE, chainId: 1, safe: HOME, sent: '3' }]
     expect([w.base.acc.filesHad, JSON.parse(w.base.disk.kept).k?.filesHad]).toEqual([sent, sent])
     // The same one: that Safe runs it once, and nobody else is asked.
@@ -716,20 +795,41 @@ describe('what a Safe made on Ethereum starts with', () => {
   test('what is not on disk is not sent, nor for an account that is not known here', () => {
     const w = plainAccount({ on: { home: [FILE] } })
     w.base.disk.full = true
-    expect(() => w.base.op.siblingGuardiansSent('k', [FILE], 0n)).toThrow('ENOSPC')
+    expect(() => w.base.op.siblingGuardiansSent('k', change([FILE]), 0n)).toThrow('ENOSPC')
     expect(w.base.acc.filesHad).toBeUndefined()
-    expect(() => w.base.op.siblingGuardiansSent('another', [FILE], 0n)).toThrow('not known here')
+    expect(() => w.base.op.siblingGuardiansSent('another', change([FILE]), 0n)).toThrow('not known here')
     // Nothing is added: there is nothing to keep.
-    w.base.op.siblingGuardiansSent('k', [], 0n)
+    w.base.op.siblingGuardiansSent('k', change([]), 0n)
     expect(w.base.disk.saves).toBe(0)
   })
 
   test('once that set-up ran, the Safe has had what it put there, from the block where it ran', async () => {
     const w = plainAccount({ on: { home: [FILE] } })
-    w.base.op.siblingGuardiansSet('k', [FILE], 900)
+    w.base.op.siblingGuardiansSet('k', change([FILE]), 900)
     expect([w.base.acc.filesHad, w.base.acc.guardiansChangedAt]).toEqual([[{ address: FILE, chainId: 1, safe: HOME }], { 1: 900 }])
-    w.base.op.siblingGuardiansSet('another', [FILE], 901)
+    w.base.op.siblingGuardiansSet('another', change([FILE]), 901)
     expect(w.base.acc.guardiansChangedAt).toEqual({ 1: 900 })
+    // Told again on each pass while its row waits: nothing is written for it.
+    const { saves } = w.base.disk
+    for (const block of [900, 0, 42]) w.base.op.siblingGuardiansSet('k', change([FILE]), block)
+    expect([w.base.disk.saves, w.base.acc.guardiansChangedAt]).toEqual([saves, { 1: 900 }])
+  })
+
+  test('what that set-up did is on disk with or without its block, or it is not told as kept; the file it takes off is on the list too', async () => {
+    const [mine, there] = [{ address: FILE, chainId: 1, safe: HOME }, { address: STRANGER, chainId: 1, safe: HOME }]
+    const w = created({ on: { home: [FILE] } })
+    const disk = () => (({ filesHad, guardiansChangedAt }) => [filesHad, guardiansChangedAt])(JSON.parse(w.base.disk.kept).k ?? {})
+    w.base.op.siblingGuardiansSent('k', change([FILE], [STRANGER]), 0n)
+    // On that Safe until it runs.
+    expect(disk()).toEqual([[there, { ...mine, sent: '0' }], undefined])
+    w.base.disk.full = true
+    for (const block of [0, 900]) expect(() => w.base.op.siblingGuardiansSet('k', change([FILE], [STRANGER]), block)).toThrow('ENOSPC')
+    expect([w.base.acc.filesHad, w.base.acc.guardiansChangedAt]).toEqual([[there, { ...mine, sent: '0' }], undefined])
+    w.base.disk.full = false
+    w.base.op.siblingGuardiansSet('k', change([FILE], [STRANGER]), 0)
+    expect(disk()).toEqual([[{ ...there, gone: true }, mine], undefined])
+    w.base.op.siblingGuardiansSet('k', change([FILE], [STRANGER]), 900)
+    expect(disk()).toEqual([[{ ...there, gone: true }, mine], { 1: 900 }])
   })
 })
 
@@ -1528,7 +1628,7 @@ describe('no Safe is made elsewhere for an account whose creation file left its 
     }
     // Whether it is there is what BridgeOut saw, and it gets here.
     const boot = readFileSync(new URL('../src/boot.ts', import.meta.url), 'utf8')
-    for (const line of ['bo.siblingGuardians = (account, at) => operator.siblingGuardians(account, at)', 'bo.siblingGuardiansSent = (accountKey, added, nonce) => operator.siblingGuardiansSent(accountKey, added, nonce)']) expect(boot).toContain(line)
+    for (const line of ['bo.siblingGuardians = (account, at) => operator.siblingGuardians(account, at)', 'bo.siblingGuardiansSent = (accountKey, change, nonce) => operator.siblingGuardiansSent(accountKey, change, nonce)', 'bo.siblingGuardiansSet = (accountKey, change, block) => operator.siblingGuardiansSet(accountKey, change, block)']) expect(boot).toContain(line)
     // With two recovery modules on, what the second one holds is on no read: it could be that file.
     const both = world([], [])
     both.chains.sibling.chain.modules = [...both.chains.sibling.chain.modules, LONG]

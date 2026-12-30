@@ -2344,16 +2344,19 @@ export class Operator {
    */
   private noteCreationFile(acc: AccountState, home: Extract<GuardianRead, { kind: 'safe' }>): boolean {
     const has = inPower(home).some((g) => isAddressEqual(g, acc.ctx.guardian as Address))
-    const doubt = acc.creationFileUnsure
-    if (has) {
-      if (!doubt) return true
-      if (home.nonce <= BigInt(doubt.nonce ?? 0)) return false
-      delete acc.creationFileUnsure
-    } else if (home.recoveryModulesOn.length > 1) {
-      if (!this.doubtCreationFile(acc, home.nonce)) return false
-    } else this.creationFileGone(acc)
-    this.saveRecord(acc)
-    return has
+    try {
+      this.keep(acc, () => {
+        if (!has) return home.recoveryModulesOn.length > 1 ? this.doubtCreationFile(acc, home.nonce) : this.creationFileGone(acc)
+        if (!acc.creationFileUnsure || home.nonce <= BigInt(acc.creationFileUnsure.nonce ?? 0)) return false
+        delete acc.creationFileUnsure
+        return true
+      })
+    } catch (e) {
+      // Nothing of it stays in memory, so the next read tries again, and until then nothing goes by this one.
+      logErr(`[alert] whether the home of ${acc.accountKey.slice(0, 8)} still has the file of its creation is not on disk:`, e)
+      throw new HttpError(503, 'GUARDIAN_READ_UNAVAILABLE', 'your recovery method could not be checked just now: nothing was prepared, try again in a minute')
+    }
+    return has && !acc.creationFileUnsure
   }
 
   /** It left the home, and that is for good: there is no doubt any more. */
@@ -3256,42 +3259,65 @@ export class Operator {
       throw new HttpError(404, 'SIBLING_NOT_OFFERED', 'Mamoru on Ethereum is not available for this account yet')
     }
     const created = (acc.ctx.guardian ?? null) as Address | null
-    const r = await this.guardiansConfirmed(acc, 'home').catch(refused)
-    const home = r.kind === 'safe' ? r : null
-    const among = (g: string, list: readonly Address[]) => list.some((x) => isAddressEqual(x, g as Address))
-    // RC-14: a file of the creation that was taken off elsewhere left no mark. This read leaves it.
-    if (home && created && !acc.creationFileLeft) this.noteCreationFile(acc, home)
+    const home = await this.guardiansConfirmed(acc, 'home')
+      .then((r) => this.homeKnown(acc, r))
+      .catch(refused)
     // The guardians of one module are read: what a second one holds is not known, so nothing goes by it.
-    if (home && home.recoveryModulesOn.length > 1) return notOffered('two recovery modules are on at home')
-    // What is on record is not there: its set-up is on its way, or those nodes are behind.
-    if ((acc.guardian && !(home && among(acc.guardian.address, home.guardians))) || (!home && creationFileOff(acc))) throw unread()
-    if (home?.guardians.length) {
+    if (home === 'two-modules') return notOffered('two recovery modules are on at home')
+    // The file that Safe would be left with: a home that is not made yet has the one of the creation.
+    let file = home === 'not-made' ? created : null
+    if (typeof home === 'object' && home.guardians.length) {
       const goes = await this.homeGuardians(acc, home).catch(refused)
       if (home.guardians.some((g) => ![goes.file, goes.team].some((x) => x && isAddressEqual(x, g)))) return notOffered("the team's Safe there is not offered any more")
-      await this.refuseLeftFile(acc, goes.file, ['sibling'], nonce).catch(refused)
+      file = goes.file
     }
+    await this.refuseLeftFile(acc, file, ['sibling'], nonce).catch(refused)
     return this.siblingGuardianRelay()
-      .follow(getAddress(acc.ctx.address) as Address, home, created)
+      .follow(getAddress(acc.ctx.address) as Address, { made, home, created })
       .catch(refused)
   }
 
-  /** RC-14: that set-up is about to be sent with these guardians and this nonce of that Safe: they are on its list, on disk, or nothing is sent. */
-  siblingGuardiansSent(accountKey: string, guardians: readonly Address[], nonce: bigint): void {
+  /**
+   * The home as two providers just read it, for a Safe that follows it. It is not read while what they show can be from before something
+   * this operator knows: a file of the creation that left it, or that may have (RC-14, noteCreationFile), or a guardian on record that is
+   * not there, whose set-up is on its way.
+   */
+  private homeKnown(acc: AccountState, r: Exclude<GuardianRead, { kind: 'unread' }>): Extract<GuardianRead, { kind: 'safe' }> | 'not-made' | 'not-read' | 'two-modules' {
+    const recorded = acc.guardian?.address
+    if (r.kind === 'none') return recorded || creationFileOff(acc) ? 'not-read' : 'not-made'
+    // A file of the creation that was taken off elsewhere left no mark. This read leaves it.
+    if (acc.ctx.guardian && !acc.creationFileLeft) this.noteCreationFile(acc, r)
+    if (r.recoveryModulesOn.length > 1) return 'two-modules'
+    return acc.creationFileUnsure || (recorded && !r.guardians.some((g) => isAddressEqual(g, recorded as Address))) ? 'not-read' : r
+  }
+
+  /** RC-14: that set-up is about to be sent with this change and this nonce of that Safe: its files are on the list, on disk, or nothing is sent. */
+  siblingGuardiansSent(accountKey: string, change: GuardianFollow, nonce: bigint): void {
     const acc = this.store.state.accounts[accountKey]
     if (!acc) throw new Error('the account of this set-up is not known here')
     this.keep(acc, () => {
       const was = acc.filesHad
-      for (const g of guardians) this.noteSent(acc, ETHEREUM_CHAIN_ID, acc.ctx.address, g, nonce)
+      // The one it takes off is there until then.
+      this.noteFiles(acc, ETHEREUM_CHAIN_ID, acc.ctx.address, change.drop.map((d) => d.guardian))
+      for (const g of change.add) this.noteSent(acc, ETHEREUM_CHAIN_ID, acc.ctx.address, g, nonce)
       return acc.filesHad !== was
     })
   }
 
-  /** RC-14: the set-up of the Safe on Ethereum ran in `block` with these guardians: that Safe has had them. */
-  siblingGuardiansSet(accountKey: string, guardians: readonly Address[], block: number): void {
+  /**
+   * RC-14: the set-up of the Safe on Ethereum ran with this change, in `block` where it is known: that Safe has had the files it put there, and
+   * the one it took off left. It throws where that cannot be kept, and is told again: whoever keeps the set-up says it is done only after.
+   */
+  siblingGuardiansSet(accountKey: string, change: GuardianFollow, block: number): void {
     const acc = this.store.state.accounts[accountKey]
     if (!acc) return
-    this.noteFiles(acc, ETHEREUM_CHAIN_ID, acc.ctx.address, guardians)
-    this.guardiansChanged(acc, ETHEREUM_CHAIN_ID, block)
+    this.keep(acc, () => {
+      const [had, at] = [acc.filesHad, acc.guardiansChangedAt?.[ETHEREUM_CHAIN_ID] ?? 0]
+      this.noteFiles(acc, ETHEREUM_CHAIN_ID, acc.ctx.address, change.add)
+      this.noteFiles(acc, ETHEREUM_CHAIN_ID, acc.ctx.address, change.drop.map((d) => d.guardian), { off: true })
+      if (block > at) acc.guardiansChangedAt = { ...acc.guardiansChangedAt, [ETHEREUM_CHAIN_ID]: block }
+      return acc.filesHad !== had || block > at
+    })
   }
 
   /** What stops a change of the guardians on Ethereum that this process knows without reading anything, or null. */
