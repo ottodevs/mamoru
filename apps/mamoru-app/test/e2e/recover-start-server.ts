@@ -1,0 +1,107 @@
+// otto/mamoru#613: what recover-start.pw.ts opens in a browser: the built app and this repo's own Worker on an empty database, for
+// beta.mamoru.lol, with one account that `guardian_recovery` names. The chain and the operator are stand-ins: the operator holds
+// one request as the relay does, checks who signed it, and tells how it stands by the operator's own code.
+//   bun apps/mamoru-app/test/e2e/recover-start-server.ts   (prints its port; needs `vite build`)
+import { join } from 'node:path'
+import { encodeFunctionResult, getAddress, isAddressEqual, recoverTypedDataAddress, type Hex } from 'viem'
+import type { Address } from '@mamoru/domain'
+import { RECOVERY_MODULE, recoveryHash, recoveryTypedData } from '@mamoru/account/guardian'
+import { recoveryPasskeyOwner } from '@mamoru/account/guardian/recovery'
+import { safeAbi } from '@mamoru/registry'
+import { endedStands, recoveryStands } from '../../../mamoru-operator/src/recovery-progress.ts'
+import type { RecoveryRecord } from '../../../mamoru-operator/src/guardian-recovery.ts'
+import { createRecoveryFile } from '../../src/web/lib/recovery-file.ts'
+import { harness, PASSKEY_A, PASSKEY_B, register } from '../api/helpers.ts'
+import { modulesAnswer } from '../api/recovery-modules.ts'
+
+const HOST = 'beta.mamoru.lol'
+const DIST = join(import.meta.dir, '../../dist')
+const WAIT = 7 * 86_400
+const PASSWORD = 'a long password for the file'
+
+const file = await createRecoveryFile(PASSWORD, { n: 2 ** 12 })
+const other = await createRecoveryFile(PASSWORD, { n: 2 ** 12 })
+
+/** What the spec changes and reads. `refuse`: the operator's code at the prepare. `lose`: the request is taken and its answer lost. */
+const at = { refuse: null as string | null, lose: false, stands: null as Partial<RecoveryRecord> | null, cancelled: false }
+let record: RecoveryRecord | null = null
+let requests = 0
+const bodies: string[] = []
+
+const operatorFetch = async (url: string, init?: RequestInit) => {
+  const ctx = JSON.parse(Buffer.from((init!.headers as Record<string, string>)['x-mamoru-account']!, 'base64url').toString()) as { address: Address }
+  const safe = getAddress(ctx.address)
+  const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+  const what = url.split('/').slice(6).join('/')
+  if (what === 'guardian-recovery/prepare') {
+    if (at.refuse) return Response.json({ error: 'refused', code: at.refuse }, { status: 409 })
+    if (record) return Response.json({ error: 'waits', code: 'RECOVERY_PENDING' }, { status: 409 })
+    const np = body.newPasskey as { x: Hex; y: Hex }
+    const owner = recoveryPasskeyOwner(BigInt(np.x), BigInt(np.y)).address
+    held = { owner, x: np.x, y: np.y, guardian: body.guardian as string, challenge: body.nonce as string }
+    return Response.json({ prepareId: 'ab'.repeat(16), chainId: 8453, safe, guardian: body.guardian, newOwner: owner, recoveryNonce: '0', module: RECOVERY_MODULE, waitSeconds: WAIT, recoveryHash: recoveryHash({ chainId: 8453, safe, newOwners: [owner], nonce: 0n, module: RECOVERY_MODULE }) })
+  }
+  if (what === 'guardian-recovery') {
+    requests++
+    const signer = await recoverTypedDataAddress({ ...recoveryTypedData({ chainId: 8453, safe, newOwners: [getAddress(held!.owner) as Address], nonce: 0n, module: RECOVERY_MODULE }), signature: body.signature as Hex })
+    if (!isAddressEqual(signer, file.address)) return Response.json({ error: 'not signed by the file', code: 'BAD_SIGNATURE' }, { status: 400 })
+    const executeAfter = String(Math.floor(Date.now() / 1000) + WAIT)
+    record = { ...held!, chainId: 8453, safe, recoveryNonce: '0', module: RECOVERY_MODULE, ownersBefore: [], requestedAt: new Date().toISOString(), state: 'waiting', executeAfter }
+    if (at.lose) throw new Error('the connection was closed')
+    return Response.json({ state: 'requested', chainId: 8453, safe, newOwner: record.owner, executeAfter })
+  }
+  if (what === 'guardian-recovery/progress') {
+    if (!record || !isAddressEqual(getAddress(record.owner), getAddress(body.newOwner as string))) return Response.json(null)
+    return Response.json(at.cancelled ? endedStands({ ...record, how: 'cancelled' }, WAIT) : recoveryStands({ ...record, ...at.stands }, WAIT))
+  }
+  return Response.json({ error: 'not found' }, { status: 404 })
+}
+let held: Pick<RecoveryRecord, 'owner' | 'x' | 'y' | 'guardian' | 'challenge'> | null = null
+
+const chainFetch = async (_url: string, init: RequestInit) => {
+  const req = JSON.parse(String(init.body)) as { id: number; method: string; params: [{ data: Hex }] }
+  if (req.method !== 'eth_call') return new Response('down', { status: 503 })
+  const result = modulesAnswer(req.params[0].data, { [RECOVERY_MODULE.toLowerCase()]: { guardians: [file.address] } }) ?? encodeFunctionResult({ abi: safeAbi, functionName: 'getOwners', result: [file.address] })
+  return Response.json({ jsonrpc: '2.0', id: req.id, result })
+}
+
+const h = harness(() => new Date(), { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET: 'operator-secret-for-tests-only-0123456789', BASE_RPC_URLS: 'https://one.test,https://two.test' }, operatorFetch, chainFetch })
+const account = async (p: typeof PASSKEY_A) => ((await (await register(h, p)).json()) as { address: Address }).address
+const named = await account(PASSKEY_A)
+const unnamed = await account(PASSKEY_B)
+for (const [flag, accounts] of [['second_passkey_live', null], ['approve_any_passkey', named.toLowerCase()], ['guardian_recovery', named.toLowerCase()]] as const) {
+  h.db.raw.query("INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES (?, 1, 'ot', 'test', '2026-12-04T00:00:00Z', ?)").run(flag, accounts)
+}
+
+const server = Bun.serve({
+  port: 0,
+  hostname: '127.0.0.1',
+  async fetch(req) {
+    const url = new URL(req.url)
+    if (url.pathname === '/__test') {
+      if (req.method === 'POST') {
+        const change = (await req.json()) as { reset?: true; bound?: true } & Partial<typeof at>
+        const { reset, bound, ...rest } = change
+        if (reset) {
+          Object.assign(at, { refuse: null, lose: false, stands: null, cancelled: false })
+          record = null
+          requests = 0
+          bodies.length = 0
+          h.db.raw.query('DELETE FROM guardian_recovery_challenges').run()
+          h.db.raw.query('DELETE FROM auth_rate').run()
+        }
+        if (bound) h.db.raw.query("UPDATE guardian_recovery_challenges SET bound_at = 'then' WHERE new_owner IS NOT NULL").run()
+        Object.assign(at, rest)
+      }
+      return Response.json({ named, unnamed, password: PASSWORD, file: file.keystore, other: other.keystore, record, requests, bodies })
+    }
+    if (url.pathname.startsWith('/api/')) {
+      const body = req.method === 'GET' ? undefined : await req.text()
+      if (body) bodies.push(body)
+      return h.app.request(`https://${HOST}${url.pathname}${url.search}`, { method: req.method, headers: req.headers, ...(body === undefined ? {} : { body }) }, h.env)
+    }
+    const asset = Bun.file(join(DIST, url.pathname === '/' ? 'index.html' : url.pathname))
+    return new Response((await asset.exists()) ? asset : Bun.file(join(DIST, 'index.html')))
+  },
+})
+console.log(`port ${server.port}`)

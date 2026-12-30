@@ -49,22 +49,49 @@ export async function assertNewPasskey(credentialId: string, nonce: string, rpId
   return { credentialId: base64url(got.rawId), authenticatorData: base64url(r.authenticatorData), clientDataJSON: base64url(r.clientDataJSON), signature: base64url(r.signature) }
 }
 
-/** A recovery step the server refused, with its code. */
+/** A recovery step the server refused, with its code. `status`: of its answer; none when there was none. */
 export class RecoveryRequestError extends Error {
   constructor(
     readonly code: string,
     message: string,
+    readonly status?: number,
   ) {
     super(message)
     this.name = 'RecoveryRequestError'
   }
 }
 
-const post: Post = async (path, body) => {
-  const res = await fetch(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), credentials: 'same-origin' })
-  const data = (await res.json().catch(() => ({}))) as { error?: string; code?: string }
-  if (!res.ok) throw new RecoveryRequestError(data.code ?? `HTTP_${res.status}`, data.error ?? 'The recovery could not be started.')
+/** No answer, or one of a gateway in between: only for a step that sends nothing (`request` tells it apart). */
+const unavailable = (status?: number) => new RecoveryRequestError('RECOVERY_UNAVAILABLE', 'Mamoru did not answer. Nothing was sent.', status)
+
+export const post: Post = async (path, body) => {
+  let res: Response
+  try {
+    res = await fetch(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), credentials: 'same-origin' })
+  } catch {
+    throw unavailable()
+  }
+  const data = (await res.json().catch(() => null)) as { error?: string; code?: string } | null
+  if (!res.ok) throw data?.code || res.status < 500 ? new RecoveryRequestError(data?.code ?? `HTTP_${res.status}`, data?.error ?? 'The recovery could not be started.', res.status) : unavailable(res.status)
+  if (data === null) throw unavailable()
   return data
+}
+
+/**
+ * The one step that sends. Anything but a refusal of the server's own is "maybe": the request may have left, and saying that
+ * nothing was sent would have it asked for again.
+ */
+async function request(send: Post, body: unknown): Promise<RecoveryStarted> {
+  const unknown = () => new RecoveryRequestError('RECOVERY_UNKNOWN', 'The answer was lost. The recovery may have started.')
+  let r: Partial<RecoveryStarted> | null
+  try {
+    r = (await send('/api/recovery/request', body)) as Partial<RecoveryStarted> | null
+  } catch (e) {
+    if (e instanceof RecoveryRequestError && e.status !== undefined && e.status < 500) throw e
+    throw unknown()
+  }
+  if (r?.state !== 'requested' || typeof r.executeAfter !== 'string' || !/^[1-9][0-9]{0,11}$/.test(r.executeAfter)) throw unknown()
+  return r as RecoveryStarted
 }
 
 /** 65 bytes r ‖ s ‖ v (27/28) over a 32-byte digest, with the key `recovery-file.ts` hands over. */
@@ -93,18 +120,22 @@ export function checkPrepared(t: RecoveryToSign, c: RecoveryChallenge, guardian:
   if (!ok) throw new RecoveryRequestError('BUILD_MISMATCH', 'Mamoru prepared something other than this recovery. Nothing was signed.')
 }
 
+export const askChallenge = async (account: Address, send: Post = post): Promise<RecoveryChallenge> => (await send('/api/recovery/challenge', { account })) as RecoveryChallenge
+
 /**
  * Starts the recovery of `account` with the recovery file, for the new passkey. Opens the file once; the wait
- * starts when this returns. `host` is the site the browser is on: a challenge for another site is refused.
+ * starts when this returns. `host` is the site the browser is on: a challenge for another site is refused. `challenge`: one
+ * asked for before, so the prompt comes straight from the tap. `sending`: its nonce, by which how it stands is asked for
+ * afterwards, given right before the request leaves.
  */
-export async function startRecoveryWithFile(opts: { account: Address; file: unknown; password: string; newPasskey: NewPasskey; host?: string; post?: Post; assert?: (credentialId: string, nonce: string, rpId: string) => Promise<NewPasskeyAssertion> } & Progress): Promise<RecoveryStarted> {
+export async function startRecoveryWithFile(opts: { challenge?: RecoveryChallenge; sending?: (attempt: string) => void; account: Address; file: unknown; password: string; newPasskey: NewPasskey; host?: string; post?: Post; assert?: (credentialId: string, nonce: string, rpId: string) => Promise<NewPasskeyAssertion> } & Progress): Promise<RecoveryStarted & { attempt: string; waitSeconds: number }> {
   const send = opts.post ?? post
   const assert = opts.assert ?? assertNewPasskey
   const ks = parseKeystore(opts.file)
   if (!ks.address) throw new RecoveryFileError('not-a-keystore', 'This file does not name its address.')
   const guardian = getAddress(`0x${ks.address.replace(/^0x/i, '')}`) as Address
   const newOwner = recoveryPasskeyOwner(BigInt(opts.newPasskey.x), BigInt(opts.newPasskey.y)).address
-  const c = (await send('/api/recovery/challenge', { account: opts.account })) as RecoveryChallenge
+  const c = opts.challenge ?? (await askChallenge(opts.account, send))
   const host = opts.host ?? (globalThis as { location?: { host?: string } }).location?.host
   if (!host || c.domain !== host || !isAddressEqual(c.account, opts.account)) throw new RecoveryRequestError('BUILD_MISMATCH', 'The recovery request names another site or account. Nothing was signed.')
   const message = recoveryRequestMessage({ domain: c.domain, account: c.account, guardian, newOwner, chainIds: c.chainIds, waitSeconds: c.waitSeconds, nonce: c.nonce, issuedAt: c.issuedAt })
@@ -118,7 +149,8 @@ export async function startRecoveryWithFile(opts: { account: Address; file: unkn
       const t = (await send('/api/recovery/prepare', { account: c.account, nonce: c.nonce, guardian, newPasskey: { ...opts.newPasskey, assertion }, proof })) as RecoveryToSign
       checkPrepared(t, c, guardian, newOwner)
       const signature = signDigest(key, t.recoveryHash)
-      return (await send('/api/recovery/request', { account: c.account, nonce: c.nonce, prepareId: t.prepareId, signature })) as RecoveryStarted
+      opts.sending?.(c.nonce)
+      return { ...(await request(send, { account: c.account, nonce: c.nonce, prepareId: t.prepareId, signature })), attempt: c.nonce, waitSeconds: c.waitSeconds }
     },
     opts,
   )

@@ -146,7 +146,7 @@ export function recoveryProblem(e: unknown, made: boolean): RecoveryProblem {
   const kept = made ? ` ${recoveryCopy.kept}` : ''
   if (code === 'wrong-password') return { at: 'password', text: `The password does not open this file, or the file was changed.${kept}` }
   if (['not-a-keystore', 'unsupported', 'too-costly', 'address-mismatch'].includes(code)) return { at: 'file', text: `${recoveryCopy.notAFile}${kept}` }
-  if (code === 'RECOVERY_NOT_OFFERED') return { at: 'file', text: `This file does not recover this account. Check the file and the account, then try again.` }
+  if (code === 'RECOVERY_NOT_OFFERED' || code === 'RECOVERY_NOT_GUARDIAN') return { at: 'file', text: `This file does not recover this account. Check the file and the account, then try again.` }
   if (code === 'RECOVERY_LEFT_OUT') return { at: 'passkey', text: 'Nothing was sent.' }
   if (code === 'PASSKEY_CANCELLED') return { at: 'passkey', text: made ? 'The passkey was not used, so nothing was started. Try again.' : 'No passkey was made and nothing was started. Try again.' }
   if (code === 'RECOVERY_RATE_LIMITED') return { at: 'passkey', text: 'Too many attempts from this network. Wait a few minutes and try again. Nothing was sent.' }
@@ -159,6 +159,10 @@ export function recoveryProblem(e: unknown, made: boolean): RecoveryProblem {
   if (code === 'RECOVERY_TARGET_REFUSED') return { at: 'passkey', text: 'One network could not take the request, so nothing was sent. Try again later.' }
   if (code === 'RECOVERY_STALE') return { at: 'passkey', text: 'The account changed meanwhile, so nothing was sent. Try again.' }
   if (code === 'RECOVERY_PENDING') return { at: 'passkey', text: 'A recovery of this account already waits, with another passkey.' }
+  if (code === 'RECOVERY_NOT_OFFERED_MULTICHAIN') return { at: 'passkey', text: 'This account is on another network too, and Mamoru cannot recover all of it yet. Nothing was sent.' }
+  if (code === 'RECOVERY_UNBOUND') return { at: 'passkey', text: 'This account was just recovered with a new passkey. Sign in with that one in a few minutes.' }
+  if (code === 'RECOVERY_BUSY') return { at: 'passkey', text: 'The account is being updated, so nothing was sent. Try again in a few minutes.' }
+  if (code === 'CHAIN_UNREADABLE' || code === 'RECOVERY_READ_UNAVAILABLE') return { at: 'passkey', text: 'The account could not be read, so nothing was sent. Try again in a minute.' }
   // Never the message of an error: it may carry what it was given, the password included.
   return { at: 'passkey', text: 'The recovery could not be started. Try again.' }
 }
