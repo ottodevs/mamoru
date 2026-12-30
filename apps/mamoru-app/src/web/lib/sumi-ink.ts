@@ -353,3 +353,8 @@ export interface Painter {
 }
 /** Why a painter could not be had, or stopped: one word for the page. */
 export class InkOff extends Error {}
+
+/** The seal's face as the processor's painter takes it: cells across and down. */
+export const FACE = [208, 256] as const
+/** A frame's scene as it goes to that painter: no dots but what the sparks are drawn from. */
+export type Frame = { s: Scene; sparks: Float32Array; dt: number; last: boolean }

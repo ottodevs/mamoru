@@ -4,15 +4,14 @@
 //
 // Each pixel close to the stroke is worked out; around it, where there is only halo and mist, one in every few. The light the
 // ink gives in the dusk is added to the page, which a canvas that covers cannot do: it goes on a second one that adds.
+import { loadFieldsJs } from './ink-parts.ts'
 import { BAKED, LAYOUT, MODULE } from './sumi-fields.ts'
-import { bodyOf, bornIn, flow, inkUniforms, isSmoky, makeGrids, PASSES, reach, sealBoxes, sealed, sealUniforms, smokeDusk, type Grid, type Grids, type Place, type Scene, type Uniforms, type Vec4 } from './sumi-ink.ts'
+import { bodyOf, bornIn, FACE, flow, inkUniforms, isSmoky, makeGrids, PASSES, reach, sealBoxes, sealed, sealUniforms, smokeDusk, type Frame, type Grid, type Grids, type Place, type Scene, type Uniforms, type Vec4 } from './sumi-ink.ts'
 
 type Canvas = OffscreenCanvas | HTMLCanvasElement
 type Ctx = OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D
 type Fn = keyof typeof LAYOUT | 'pack'
 type Field = Grid & { p: number }
-/** A frame's scene as it goes to the worker: no dots but what the sparks are drawn from. */
-export type Frame = { s: Scene; sparks: Float32Array; dt: number; last: boolean }
 
 // ---- the memory and the functions over it
 
@@ -23,8 +22,7 @@ const PLACES: Partial<Record<Fn, readonly number[]>> = { strokeBake: [0, 1, 3], 
 /** The textures of each pass, in the order its shader names them, as its function takes them. */
 const TEXTURES = Object.fromEntries(Object.entries(PASSES).map(([k, text]) => [k, [...text.matchAll(/uniform sampler2D ([^;]+);/g)].flatMap((m) => m[1]!.split(','))])) as Record<keyof typeof PASSES, string[]>
 const UNIFORMS = 0
-/** The seal's face: cells across and down, after the uniforms. */
-export const FACE = [208, 256] as const
+/** The seal's face, after the uniforms. */
 const FACE_AT = 64
 const START = FACE_AT + (FACE[0] + 8) * (FACE[1] + 2) * 2
 
@@ -49,7 +47,7 @@ export async function compute(): Promise<Compute> {
     return c
   } catch {
     // No WebAssembly, or not with four numbers at a time: the same functions as plain JS, slower.
-    const f = (await import('./sumi-fields-js.ts')) as unknown as Record<string, (m: Float32Array, ...a: number[]) => void>
+    const f = (await loadFieldsJs()) as unknown as Record<string, (m: Float32Array, ...a: number[]) => void>
     const c: Compute = {
       m: new Float32Array(START),
       d: new Uint32Array(START),
@@ -219,27 +217,29 @@ export class PlainInk {
     const was = had && this.c.m.slice(START, had.out)
     this.c.m.fill(0, START, room)
     const { f, out } = all(wider)
-    if (had && was) for (const k of ['vel', 'dye', 'pr'] as const) this.refill(f[k][0], had.f[k][0], was)
+    if (had && was) for (const k of ['vel', 'dye', 'pr'] as const) yield* this.refill(f[k][0], had.f[k][0], was)
     yield
     const { w, h } = f.dye[0]
     return (this.fluid = { key, wider, f, dusty: false, plate: new Plate(this.make, w, h), light: new Plate(this.make, w, h), out, end: room })
   }
   /** What `from` holds, in a grid of other cells. */
-  private refill(to: Field, from: Field, was: Float32Array): void {
+  private *refill(to: Field, from: Field, was: Float32Array): Generator<void> {
     const { m } = this.c
-    const at = (g: Field, k: number, x: number, y: number) => g.p + k * (g.w + 8) * (g.h + 2) + (y + 1) * (g.w + 8) + x + 4
-    for (let y = 0; y < to.h; y++) {
-      const v = Math.min(from.h - 1, Math.max(0, ((y + 0.5) * from.h) / to.h - 0.5))
-      for (let x = 0; x < to.w; x++) {
-        const u = Math.min(from.w - 1, Math.max(0, ((x + 0.5) * from.w) / to.w - 0.5))
-        const [i, j, a, b] = [u | 0, v | 0, u % 1, v % 1]
-        for (const k of [0, 1]) {
-          const q = at(from, k, i, j) - START
-          const s = from.w + 8
-          m[at(to, k, x, y)] = (was[q]! * (1 - a) + was[q + 1]! * a) * (1 - b) + (was[q + s]! * (1 - a) + was[q + s + 1]! * a) * b
+    const [ts, fs] = [to.w + 8, from.w + 8]
+    for (let k = 0; k < 2; k++)
+      for (let y = 0; y < to.h; y++) {
+        if (y % 8 === 7) yield
+        const v = Math.min(from.h - 1, Math.max(0, ((y + 0.5) * from.h) / to.h - 0.5))
+        const b = v % 1
+        const row = from.p - START + (k * (from.h + 2) + (v | 0) + 1) * fs + 4
+        const out = to.p + (k * (to.h + 2) + y + 1) * ts + 4
+        for (let x = 0; x < to.w; x++) {
+          const u = Math.min(from.w - 1, Math.max(0, ((x + 0.5) * from.w) / to.w - 0.5))
+          const a = u % 1
+          const q = row + (u | 0)
+          m[out + x] = (was[q]! * (1 - a) + was[q + 1]! * a) * (1 - b) + (was[q + fs]! * (1 - a) + was[q + fs + 1]! * a) * b
         }
       }
-    }
     this.edge(to, 2)
   }
   private *smoke(s: Scene, d: NonNullable<PlainInk['fluid']>, dt: number): Generator<void> {
@@ -333,48 +333,61 @@ export class PlainInk {
   private *bake(s: Place, key: string, r: number, start: number): Generator<void, Sheet> {
     const { B, T, N, W, H } = s
     let end = start
-    const list = (points: { x: Float32Array; y: Float32Array; n: number; to: Int32Array | null }, plate: Plate): List => {
-      const n = Math.ceil(points.n / 4) * 4
-      const l: List = { n, at: end, baked: end + n * 2, out: end + n * (2 + BAKED), to: points.to, plate, light: new Plate(this.make, plate.w, plate.h) }
+    const canvas = [Math.round(W * r), Math.round(H * r)] as const
+    // The rows of each column that are near the stroke, and the smallest box that has them all.
+    const ends = Array.from({ length: canvas[0] }, (_, x) => {
+      const [a, b] = bodyOf(s, (x + 0.5) / r)
+      return [Math.max(0, Math.ceil(a * r - 0.5)), Math.min(canvas[1], Math.floor(b * r - 0.5) + 1)] as const
+    })
+    const has = (e: readonly [number, number]) => e[1] > e[0]
+    const x0 = Math.max(0, ends.findIndex(has))
+    const x1 = Math.max(x0 + 1, ends.findLastIndex(has) + 1)
+    const box = ends.slice(x0, x1).filter(has)
+    const y0 = Math.min(...box.map((e) => e[0]), canvas[1] - 1)
+    const [bw, bh] = [x1 - x0, Math.max(1, ...box.map((e) => e[1] - y0))]
+    const list = (count: number, to: Int32Array | null, w: number, h: number): List => {
+      const n = Math.ceil(count / 4) * 4
+      const l: List = { n, at: end, baked: end + n * 2, out: end + n * (2 + BAKED), to, plate: new Plate(this.make, w, h), light: new Plate(this.make, w, h) }
       end = l.out + n * 5
       this.c.reserve(end)
-      const { m } = this.c
-      for (let i = 0; i < n; i++) {
-        const j = l.at + (i >> 2) * 8 + (i & 3)
-        const k = Math.min(i, points.n - 1)
-        m[j] = points.x[k]! / W
-        m[j + 4] = 1 - points.y[k]! / H
-      }
       return l
     }
-    const canvas = [Math.round(W * r), Math.round(H * r)] as const
-    // The pixels near the stroke, row by row, inside the smallest box that has them all.
-    const ends = Array.from({ length: canvas[0] }, (_, x) => bodyOf(s, (x + 0.5) / r))
-    const in_ = ends.map(([a, b], x) => (b > a ? x : -1)).filter((x) => x >= 0)
-    const [x0, x1] = [in_[0] ?? 0, (in_.at(-1) ?? 0) + 1]
-    const y0 = Math.max(0, Math.floor(Math.min(...ends.slice(x0, x1).map((e) => e[0])) * r))
-    const y1 = Math.min(canvas[1], Math.ceil(Math.max(...ends.slice(x0, x1).map((e) => e[1])) * r))
-    const [bw, bh] = [Math.max(1, x1 - x0), Math.max(1, y1 - y0)]
-    const near = { x: new Float32Array(bw * bh), y: new Float32Array(bw * bh), to: new Int32Array(bw * bh + 4), n: 0 }
-    const mask = new Plate(this.make, bw, bh)
-    for (let y = 0; y < bh; y++)
-      for (let x = 0; x < bw; x++) {
-        const cy = (y + y0 + 0.5) / r
-        const e = ends[x + x0]!
-        if (cy < e[0] || cy > e[1]) continue
-        near.x[near.n] = (x + x0 + 0.5) / r
-        near.y[near.n] = cy
-        near.to[near.n++] = y * bw + x
-        mask.d[y * bw + x] = 0xff000000
-      }
-    near.to.fill(near.to[near.n - 1]!, near.n)
-    mask.show()
+    const put = (l: List, i: number, x: number, y: number) => {
+      const j = l.at + (i >> 2) * 8 + (i & 3)
+      this.c.m[j] = x / W
+      this.c.m[j + 4] = 1 - y / H
+    }
+    const count = box.reduce((n, e) => n + e[1] - e[0], 0)
+    const near = list(count, new Int32Array(count + 4), bw, bh)
     yield
     const [fw, fh] = [Math.ceil(W / FAR / 4) * 4, Math.ceil(H / FAR)]
-    const far = { x: new Float32Array(fw * fh), y: new Float32Array(fw * fh), to: null, n: fw * fh }
-    for (let i = 0; i < far.n; i++) [far.x[i], far.y[i]] = [((i % fw) + 0.5) * FAR, (((i / fw) | 0) + 0.5) * FAR]
-    const sheet: Sheet = { key, near: list(near, new Plate(this.make, bw, bh)), mask, box: [x0 / canvas[0], y0 / canvas[1], bw / canvas[0], bh / canvas[1]], far: list(far, new Plate(this.make, fw, fh)), end: 0 }
-    sheet.end = end
+    const far = list(fw * fh, null, fw, fh)
+    yield
+    const mask = new Plate(this.make, bw, bh)
+    let n = 0
+    let last: [number, number] = [0, 0]
+    for (let y = 0; y < bh; y++) {
+      if (y % 8 === 7) yield
+      for (let x = 0; x < bw; x++) {
+        const e = ends[x + x0]!
+        if (y + y0 < e[0] || y + y0 >= e[1]) continue
+        put(near, n, ...(last = [(x + x0 + 0.5) / r, (y + y0 + 0.5) / r]))
+        near.to![n++] = y * bw + x
+        mask.d[y * bw + x] = 0xff000000
+      }
+    }
+    // Fours: the last one again, to fill the last four.
+    for (; n < near.n; n++) {
+      put(near, n, ...last)
+      near.to![n] = near.to![count - 1]!
+    }
+    yield
+    mask.show()
+    for (let y = 0; y < fh; y++) {
+      if (y % 16 === 15) yield
+      for (let x = 0; x < fw; x++) put(far, y * fw + x, (x + 0.5) * FAR, (y + 0.5) * FAR)
+    }
+    const sheet: Sheet = { key, near, mask, box: [x0 / canvas[0], y0 / canvas[1], bw / canvas[0], bh / canvas[1]], far, end }
     for (const l of [sheet.near, sheet.far])
       for (let i = 0; i < l.n; ) {
         const n = Math.min(this.piece, l.n - i)

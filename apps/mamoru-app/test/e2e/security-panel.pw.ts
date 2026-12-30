@@ -1,7 +1,7 @@
 import { expect, test, type Page } from '@playwright/test'
 
 // otto/mamoru#616: the Security panel in a browser: the steps, the tick that ends them and the seal. Runs against the fixture
-// dev server, like responsive.pw.ts, with a graphics context or without one (the stroke is then painted in CSS).
+// dev server, like responsive.pw.ts, with a graphics context or without one (ink-ladder.pw.ts compares the two pictures).
 test.skip(process.env.MAMORU_FIXTURE_SERVER !== '1', 'needs the fixture dev server (see responsive.pw.ts)')
 
 const panel = (page: Page) => page.getByTestId('security-panel')
@@ -19,7 +19,7 @@ for (const [name, contextOff] of [['with WebGL', false], ['without WebGL', true]
       await page.addInitScript(() => {
         const get = HTMLCanvasElement.prototype.getContext
         HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, kind: string, ...rest: unknown[]) {
-          return kind === 'webgl2' ? null : (get as (...a: unknown[]) => unknown).call(this, kind, ...rest)
+          return kind.startsWith('webgl') ? null : (get as (...a: unknown[]) => unknown).call(this, kind, ...rest)
         } as typeof get
       })
     await open(page, 'security=l2&offer')

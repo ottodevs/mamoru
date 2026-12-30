@@ -53,6 +53,23 @@ const walletConnectBundle = (): Plugin => ({
   },
 })
 
+// otto/mamoru#656: the ink of the Security panel, each part whole in a file whose name does not change (dist/ink/, loaded by
+// src/web/lib/ink-parts.ts): a tab opened before a deploy still finds it, and without the app's chunks.
+const inkBundle = (): Plugin => ({
+  name: 'mamoru-ink-bundle',
+  apply: 'build',
+  async closeBundle() {
+    for (const [i, name] of ['sumi-stage', 'sumi-plain', 'sumi-plain-worker', 'sumi-plain-draw', 'sumi-fields-js'].entries())
+      await viteBuild({
+        configFile: false,
+        publicDir: false,
+        logLevel: 'warn',
+        define: { 'import.meta.env.VITE_APP_COMMIT': JSON.stringify(buildCommit()) },
+        build: { outDir: 'dist/ink', emptyOutDir: i === 0, sourcemap: false, minify: true, lib: { entry: `src/web/lib/${name}.ts`, formats: ['es'], fileName: () => `${name}.js` } },
+      })
+  },
+})
+
 // otto/mamoru#545: the commit this build is made from, shown in Settings → Version. The release scripts build inside a git
 // worktree of the sha they deploy (scripts/release/lib/snapshot.ts), so this is that sha. `dev` when git cannot answer.
 function buildCommit(): string {
@@ -74,7 +91,7 @@ export default defineConfig(({ command, mode }) => {
   }
   return {
     define: { 'import.meta.env.VITE_APP_COMMIT': JSON.stringify(buildCommit()) },
-    plugins: [react(), tailwindcss(), walletConnectBundle(), ...(command === 'serve' && env.VITE_FIXTURES === '1' ? [replay()] : [])],
+    plugins: [react(), tailwindcss(), walletConnectBundle(), inkBundle(), ...(command === 'serve' && env.VITE_FIXTURES === '1' ? [replay()] : [])],
     build: { outDir: 'dist', emptyOutDir: true, sourcemap: false },
     server: {
       // The API refuses POSTs from a foreign Origin, so the proxy presents the API's own origin.

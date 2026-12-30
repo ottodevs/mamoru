@@ -43,14 +43,14 @@ class GlPainter implements Painter {
   private drawFace: ((w: number) => HTMLCanvasElement) | null = null
   private fb: Grids<Tex> | null = null
   private p: Place | null = null
-  private wait: ReturnType<typeof setTimeout> | undefined
+  private left = false
   private readonly lost = (e: Event) => {
     e.preventDefault()
-    this.wait ??= setTimeout(this.gone, LOST_MS)
+    // Whoever draws next is asked for now: it may take a moment, and there is nothing on this canvas.
+    if (!this.left) this.gone()
+    this.left = true
   }
   private readonly back = () => {
-    clearTimeout(this.wait)
-    this.wait = undefined
     try {
       this.build()
       this.fb = null
@@ -58,11 +58,11 @@ class GlPainter implements Painter {
       if (this.drawFace) this.face(this.drawFace)
       this.redraw()
     } catch {
-      this.gone()
+      // The other painter is on its way.
     }
   }
 
-  /** `gone`: the context was lost and did not come back; `redraw`: it did, with nothing on it. */
+  /** `gone`: the context was lost, another painter is needed; `redraw`: it came back before that, with nothing on it. */
   constructor(kind: 'webgl2' | 'webgl', private readonly gone: () => void, private readonly redraw: () => void) {
     this.kind = kind
     this.two = kind === 'webgl2'
@@ -87,7 +87,6 @@ class GlPainter implements Painter {
   }
 
   destroy(): void {
-    clearTimeout(this.wait)
     this.canvas.removeEventListener('webglcontextlost', this.lost)
     this.canvas.removeEventListener('webglcontextrestored', this.back)
     this.drop()
@@ -302,9 +301,6 @@ class GlPainter implements Painter {
     return true
   }
 }
-
-/** How long a lost context is waited for: a driver that restarts gives it back in about a second. */
-const LOST_MS = 2000
 
 /** The best graphics context there is. `why` gets a word for each thing that was not. */
 export function glPainter(why: string[], gone: () => void, redraw: () => void): Painter {

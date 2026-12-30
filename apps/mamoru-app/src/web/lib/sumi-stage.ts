@@ -3,6 +3,7 @@
 // a painter does (otto/mamoru#656), on a graphics context (sumi-gl.ts) or, where the browser gives none, on the processor
 // (sumi-plain.ts, its own chunk). Both draw the same formulas (sumi-ink.ts), and one can take over from the other halfway. Canvases
 // lie over the panel's header: they are drawn on only while something moves, and at rest the last frame stays.
+import { insist, inTurns, loadPlain } from './ink-parts.ts'
 import { glPainter } from './sumi-gl.ts'
 import type { Dot, Painter, Scene, Vec4 } from './sumi-ink.ts'
 
@@ -53,14 +54,23 @@ function mask(w: number): HTMLCanvasElement {
   return c
 }
 
-/** The mark the seal leaves on the paper, uneven as a hand prints it: `seed` picks the print, `lean` where it pressed. */
+/** The last print asked for on each canvas: an older one that is not done yet is dropped. */
+const prints = new WeakMap<HTMLCanvasElement, object>()
+/** The mark the seal leaves on the paper, uneven as a hand prints it: `seed` picks the print, `lean` where it pressed. A few milliseconds at a time: it is under the seal meanwhile. */
 export function printSeal(out: HTMLCanvasElement, wcss: number, seed: number, lean: readonly [number, number] = [0.05, -0.04]): void {
   if (!wcss) return
+  const me = {}
+  prints.set(out, me)
+  void inTurns(print(out, wcss, seed, lean), () => prints.get(out) !== me)
+}
+function* print(out: HTMLCanvasElement, wcss: number, seed: number, lean: readonly [number, number]): Generator<void> {
   const R = Math.min(Math.max(window.devicePixelRatio || 1, 2), 3)
   const w = Math.round(wcss * R)
   const src = mask(w)
+  yield
   const h = src.height
   const a = src.getContext('2d')!.getImageData(0, 0, w, h).data
+  yield
   const o = new ImageData(w, h)
   const d = o.data
   const hs = (x: number, y: number) => {
@@ -78,7 +88,8 @@ export function printSeal(out: HTMLCanvasElement, wcss: number, seed: number, le
   }
   const at = (x: number, y: number) => (x < 0 || y < 0 || x >= w || y >= h ? 0 : a[((y | 0) * w + (x | 0)) * 4 + 3]! / 255)
   const k = 104 / w
-  for (let y = 0; y < h; y++)
+  for (let y = 0; y < h; y++) {
+    if (y % 4 === 3) yield
     for (let x = 0; x < w; x++) {
       const u = x * k
       const v = y * k
@@ -100,12 +111,11 @@ export function printSeal(out: HTMLCanvasElement, wcss: number, seed: number, le
       d[i + 2] = 46 - 18 * pool
       d[i + 3] = 255 * al
     }
+  }
   out.width = w
   out.height = h
   out.getContext('2d')!.putImageData(o, 0, 0)
 }
-
-const wait = (ms: number) => new Promise<void>((go) => setTimeout(go, ms))
 
 export class SumiStage implements Scene {
   /** Resolves once there is something to draw with. What the stage is told before that is kept, not shown. */
@@ -187,18 +197,17 @@ export class SumiStage implements Scene {
 
   /** The painter that needs no graphics context. Its code is asked for only here, and again while it does not come. */
   private async plain(alone = false): Promise<void> {
-    for (let ms = 1000; !this.over; ms = Math.min(ms * 2, 15_000)) {
-      try {
-        const { plainPainter } = await import('./sumi-plain.ts')
-        const p = await plainPainter(() => void this.plain(true), alone)
-        if (this.over) return p.destroy()
-        return this.use(p)
-      } catch {
-        if (this.why.at(-1) !== 'chunk') this.why.push('chunk')
+    const p = await insist(
+      async () => (await loadPlain()).plainPainter(() => void this.plain(true), alone),
+      () => this.over,
+      () => {
+        this.why.push('chunk')
         this.say()
-        await wait(ms)
-      }
-    }
+      },
+    )
+    if (!p) return
+    if (this.over) p.destroy()
+    else this.use(p)
   }
   /** `p` draws from here on, whatever is moving. */
   private use(p: Painter): void {

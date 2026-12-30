@@ -1,7 +1,9 @@
 // otto/mamoru#616: the head of an ink sheet: a word in the serif, one line under it, and the stroke that fills a segment per
-// step (lib/sumi-stage.ts, its own chunk). Without WebGL2 the same segments are painted in CSS; with reduced motion the
+// step (lib/sumi-stage.ts, loaded with it). The stroke looks and moves the same whatever the browser draws it with, and how it
+// is drawn is on the head as `data-ink`, with what was missing as `data-ink-why` (otto/mamoru#656). With reduced motion the
 // stroke changes with no movement. It draws what `steps` says and decides nothing.
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent, type ReactNode } from 'react'
+import { insist, loadStage } from '../lib/ink-parts.ts'
 import type { SumiStage } from '../lib/sumi-stage.ts'
 import '../ink-sheet.css'
 
@@ -9,9 +11,8 @@ import '../ink-sheet.css'
 export type InkStep = { id: string; name: string; label: string; done: boolean | number }
 
 const EASE = 'cubic-bezier(.23,1,.32,1)'
-const engine = () => import('../lib/sumi-stage.ts')
-/** The engine's chunk, ahead of the tap that opens a sheet. */
-export const preloadInk = (): void => void engine().catch(() => undefined)
+/** The ink's code, ahead of the tap that opens a sheet. */
+export const preloadInk = (): void => void loadStage().catch(() => undefined)
 
 const lessMotion = () => typeof matchMedia !== 'undefined' && matchMedia('(prefers-reduced-motion: reduce)').matches
 const full = (steps: readonly InkStep[]) => steps.every((s) => s.done === true)
@@ -62,16 +63,21 @@ export function InkHead({ title, onClose, heading, why, risk = false, steps, at,
 
   const sheet = () => root.current?.closest<HTMLElement>('[data-ink-sheet]') ?? null
   const stamp = async () => {
-    const { printSeal } = await engine()
-    if (mark.current && print.current) printSeal(print.current, mark.current.offsetWidth, 11)
+    const ink = await loadStage().catch(() => null)
+    if (ink && mark.current && print.current) ink.printSeal(print.current, mark.current.offsetWidth, 11)
   }
 
   useEffect(() => {
     let live = true
     const open = async () => {
-      const { SumiStage: Stage } = await engine()
-      if (!live || !root.current || !bar.current || !mark.current) return
-      const st = new Stage({
+      // Until it comes, the words and the steps are there with no stroke.
+      const ink = await insist(
+        loadStage,
+        () => !live,
+        () => void (root.current && (root.current.dataset.inkWhy = 'chunk')),
+      )
+      if (!ink || !live || !root.current || !bar.current || !mark.current) return
+      const st = new ink.SumiStage({
         head: root.current,
         bar: bar.current,
         mark: mark.current,
@@ -98,6 +104,7 @@ export function InkHead({ title, onClose, heading, why, risk = false, steps, at,
       setInked(true)
       if (done || w || lessMotion()) st.settle(to, { glow: done, wash: w })
       else st.pour(to, { ms: 520, stagger: 110 })
+      if (done) void stamp()
     }
     void open()
     // The words on the seal are drawn in the serif: again once it is here.

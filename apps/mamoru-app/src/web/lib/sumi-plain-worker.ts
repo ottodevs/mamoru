@@ -1,5 +1,6 @@
 // otto/mamoru#656: the ink on the processor, off the page's own thread.
-import { compute, PlainInk, type Frame } from './sumi-plain-draw.ts'
+import type { Frame } from './sumi-ink.ts'
+import { compute, PlainInk } from './sumi-plain-draw.ts'
 
 export type ToWorker = { base: OffscreenCanvas; light: OffscreenCanvas } | 'forget' | { face: Float32Array } | Frame
 const page = self as unknown as { postMessage(m: string): void; onmessage: ((e: MessageEvent<ToWorker>) => void) | null }
