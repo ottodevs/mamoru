@@ -112,6 +112,14 @@ test('what the Worker has: the names of its secrets, and of the vars of the envi
   for (const bad of ['', '{', 'null', '{ "env": {} }', '{}']) expect(namesOf('[]', bad, 'beta')).toBeNull()
 })
 
+test('both deploys ask from the root of the repository, each for its own environment and for the commit that goes out', async () => {
+  for (const [script, env] of [['deploy-beta', 'beta'], ['deploy-prod', '']]) {
+    const text = await Bun.file(new URL(`../${script}.ts`, import.meta.url)).text()
+    expect(text).toContain("const root = new URL('../../', import.meta.url).pathname\n")
+    expect([script, text.match(/appTeamProblem\(.*?\)/g)]).toEqual([script, [`appTeamProblem(root, '${env}', sha)`]])
+  }
+})
+
 test('the config is that of the commit that goes out, from the root of the repository; one that git does not give is said as that, not as the Worker\'s names', async () => {
   const root = new URL('../../../', import.meta.url).pathname
   const of = await configOf(root, 'HEAD')
