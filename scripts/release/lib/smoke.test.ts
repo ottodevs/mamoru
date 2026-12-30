@@ -16,6 +16,14 @@ describe('smokeTest', () => {
     const r = await smokeTest('https://x', { get: site(res('console.log(1)', 'text/javascript'), res('{"chainId":8453}', 'application/json')) })
     expect(r.ok).toBe(true)
   })
+  it('says how many RPC addresses the Worker has, and does not judge it', async () => {
+    const said = async (config: string) => {
+      const r = await smokeTest('https://x', { get: site(res('console.log(1)', 'text/javascript'), res(config, 'application/json')) })
+      return [r.ok, r.checks.at(-1)!.detail]
+    }
+    expect(await said('{"chainReads":{"1":{"addresses":2,"domains":2},"8453":{"addresses":1,"domains":1}}}')).toEqual([true, '200 application/json; RPC addresses chain 1: 2 of 2 domains, chain 8453: 1 of 1 domains'])
+    expect(await said('{}')).toEqual([true, '200 application/json'])
+  })
   it('fails when the asset is the HTML fallback', async () => {
     const r = await smokeTest('https://x', { get: site(res(html, 'text/html'), res('{}', 'application/json')) })
     expect(r.ok).toBe(false)

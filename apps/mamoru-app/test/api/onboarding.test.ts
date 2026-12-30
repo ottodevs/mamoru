@@ -24,7 +24,23 @@ describe('config', () => {
     expect(res.status).toBe(200)
     expect((await res.json()) as AppConfig).toEqual({
       mode: 'production', chainId: 8453, banner: { kind: 'simulation', text: PRODUCTION_BANNER }, fundsGate: 'closed', dryRun: true,
+      chainReads: { 1: { addresses: 2, domains: 2 }, 143: { addresses: 0, domains: 0 }, 8453: { addresses: 0, domains: 0 } },
     })
+  })
+
+  test('otto/mamoru#613: how many RPC addresses two answers can come from, as they are used, and nothing else of them', async () => {
+    const h = harness()
+    const env = {
+      ...h.env,
+      // Not https, twice the same, a fourth one: none of them is asked.
+      BASE_RPC_URLS: 'https://base.one.test/key-1, http://two.test/rpc https://base.one.test/key-1,https://eu.one.test/key-2,https://three.test/x,https://four.test/x',
+      MONAD_RPC_URLS: 'https://one.test/key-3',
+      ETHEREUM_RPC_URLS: 'https://one.test/key-4',
+      ETH_RPC_URL: 'https://one.test/key-4',
+    }
+    const body = await (await h.app.request('https://app.mamoru.lol/api/config', {}, env)).text()
+    expect((JSON.parse(body) as AppConfig).chainReads).toEqual({ 1: { addresses: 1, domains: 1 }, 143: { addresses: 1, domains: 1 }, 8453: { addresses: 3, domains: 2 } })
+    expect(body).not.toMatch(/\.test|key-/)
   })
 
   test('refuses to serve without CORE_DRY_RUN=true', async () => {

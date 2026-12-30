@@ -89,7 +89,9 @@ async function smokeOnce(baseUrl: string, opts: SmokeOptions): Promise<SmokeResu
 
   const api = await get(`${base}/api/config`)
   const config = /json/i.test(api.headers.get('content-type') ?? '') ? await api.json().catch(() => null) : null
-  checks.push({ name: 'GET /api/config is 200 JSON (health route)', ok: api.status === 200 && !!config && typeof config === 'object', detail: `${api.status} ${api.headers.get('content-type') ?? ''}` })
+  // otto/mamoru#613: said and not judged: what needs two addresses refuses by itself without them.
+  const reads = Object.entries((config as { chainReads?: Record<string, { addresses?: unknown; domains?: unknown }> } | null)?.chainReads ?? {}).map(([id, n]) => `chain ${id}: ${n?.addresses} of ${n?.domains} domains`)
+  checks.push({ name: 'GET /api/config is 200 JSON (health route)', ok: api.status === 200 && !!config && typeof config === 'object', detail: [`${api.status} ${api.headers.get('content-type') ?? ''}`, ...(reads.length ? [`RPC addresses ${reads.join(', ')}`] : [])].join('; ') })
 
   return { ok: checks.every((c) => c.ok), checks }
 }

@@ -23,6 +23,7 @@ import { pools } from './pools/routes.ts'
 import { operatorRoutes, type OperatorFetch } from './accounts/operator.ts'
 import { backupOwnerRoutes } from './accounts/backup-owner.ts'
 import { guardianRoutes } from './accounts/guardian.ts'
+import { ownerRpcCounts } from './accounts/safe-owners.ts'
 import { passkeyRef, passkeyRoutes, passkeyBackupTicked } from './accounts/passkeys.ts'
 import { recoveryRoutes } from './recovery/routes.ts'
 import { recoveryStateRoutes } from './recovery/state.ts'
@@ -111,6 +112,7 @@ export function createApp(options: AppOptions = {}) {
       banner: { kind: 'simulation', text: PRODUCTION_BANNER },
       fundsGate: 'closed',
       dryRun: true,
+      chainReads: ownerRpcCounts(c.env),
     }
     // Live funds: the operator moves funds; the engine Worker stays read-only (CORE_DRY_RUN unchanged).
     const config: AppConfig = liveFunds(c.env) ? { ...base, banner: { kind: 'live', text: LIVE_BANNER }, fundsGate: 'live', dryRun: false, capUsdc: LIVE_CAP_USDC } : base

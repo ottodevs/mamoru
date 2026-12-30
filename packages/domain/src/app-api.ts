@@ -22,6 +22,11 @@ export type AppConfig = {
   recovery?: true
   /** otto/mamoru#593: the public WalletConnect (Reown) project id, for a wallet on a phone. Absent = only injected wallets. */
   walletConnectProjectId?: string
+  /**
+   * otto/mamoru#613: by chain id, how many RPC addresses this Worker has for what two of them have to agree on, and of how many domains.
+   * With fewer than two that is refused. For whoever deploys: the secrets with the addresses cannot be read back.
+   */
+  chainReads?: Record<string, { addresses: number; domains: number }>
 }
 
 // GET /api/session -> 200 SessionView | 401

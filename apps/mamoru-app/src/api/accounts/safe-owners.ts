@@ -51,6 +51,19 @@ export function ownerRpcUrls(env: Env, chainId: number): string[] {
   return [...new Map(urls.map((u) => [new URL(u).href, u])).values()]
 }
 
+/**
+ * otto/mamoru#613: the same pool in numbers, as the reads below use it: addresses, and the domains they are of. Two addresses of one
+ * domain pass as two here, and are one opinion. Nothing of an address is said.
+ */
+export function ownerRpcCounts(env: Env): Record<string, { addresses: number; domains: number }> {
+  return Object.fromEntries(
+    [1, 143, 8453].map((chainId) => {
+      const urls = ownerRpcUrls(env, chainId).slice(0, MAX_PROVIDERS)
+      return [chainId, { addresses: urls.length, domains: new Set(urls.map((u) => new URL(u).hostname.split('.').slice(-2).join('.'))).size }]
+    }),
+  )
+}
+
 /** `asked` in one call, with the block it ran in; a provider on another chain is not an answer. */
 async function atOnce(fetcher: ChainFetch, url: string, chainId: number, asked: readonly { target: Address; callData: Hex }[]): Promise<{ block: number; said: readonly { success: boolean; returnData: Hex }[] }> {
   const calls = [{ target: MULTICALL3, callData: encodeFunctionData({ abi: multicallAbi, functionName: 'getChainId' }) }, { target: MULTICALL3, callData: encodeFunctionData({ abi: multicallAbi, functionName: 'getBlockNumber' }) }, ...asked].map((c) => ({ ...c, allowFailure: true }))
