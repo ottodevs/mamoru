@@ -4039,7 +4039,7 @@ export class Operator {
     rec.state = state
     rec.finalBlock = Math.max(rec.finalBlock ?? 0, block)
     delete rec.taken
-    if (state === 'home_ready') rec.homeReadyAt = new Date().toISOString()
+    if (state === 'home_ready') rec.homeReadyAt = new Date(Date.now()).toISOString()
     else delete rec.notBoundAt
     this.settled(rec)
     // An earlier recovery's passkey is no owner any more: nothing is left to tell of it.
@@ -4122,7 +4122,7 @@ export class Operator {
     if (rec.state === 'home_ready') {
       if (!rec.homeReadyAt) {
         // Left by a version that did not write it: counted from now.
-        rec.homeReadyAt = new Date().toISOString()
+        rec.homeReadyAt = new Date(Date.now()).toISOString()
         this.store.save()
       }
       const late = Date.now() - Date.parse(rec.homeReadyAt) > RECOVERY_FINAL_LATE_MS
@@ -4136,7 +4136,7 @@ export class Operator {
     }
     if (rec.state === 'done' && !rec.doneAt) {
       // Left by a version that did not write it: counted from now, or it would never be late.
-      rec.doneAt = new Date().toISOString()
+      rec.doneAt = new Date(Date.now()).toISOString()
       this.store.save()
     }
     // Told by the pass itself, with what to look at.

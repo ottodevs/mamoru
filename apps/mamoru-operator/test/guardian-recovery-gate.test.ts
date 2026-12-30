@@ -2434,10 +2434,30 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
       const held = async (n: WorldOptions) => [await w.pass(n), w.acc.guardianRecovery?.state, w.told.length, w.op.ownerSetLock(ctx.accountKey)]
       expect(await held({ eth: 'none', head: 220n, final: 220n, chainOwners: [added] })).toEqual([[], 'home_ready', 1, null])
       late.min = 61
-      expect(await held({})).toEqual([[expect.stringMatching(/not complete, account locked \(runbook: .*the new passkey is .*\): whether the new passkey is an owner still is not known/)], 'home_ready', 1, null])
+      expect(await held({})).toEqual([[expect.stringMatching(/not complete, account locked \(runbook: .*the new passkey is .*\): whether the new passkey is an owner still is not known \(one: taken@220, two: taken@220\)/)], 'home_ready', 1, null])
       await w.pass({ chainOwners: [K3, added] })
       expect([w.acc.guardianRecovery?.state, w.told.length]).toEqual(['bound', 2])
       expect(w.op.ownerSetLock(ctx.accountKey)).not.toBeNull()
+
+      // Which block each of them answers from, for who is ahead to be seen.
+      late.min = 0
+      const apart = among({ final: 220n, witnesses: [{ operator: 'one', final: 205n }, { operator: 'two', final: 200n }] }, { state: 'home_ready', told: 'home_ready', homeReadyAt: ago(61), finalBlock: 199 })
+      apart.o.past!.set(hashOf(205n), { owners: [added], nonce: 1n })
+      apart.o.past!.set(hashOf(200n), { owners: [K3, added], nonce: 1n })
+      expect(await apart.pass()).toEqual([expect.stringContaining('is not known (one: taken@205, two: changed@200), at a final block after 198; home ready since')])
+
+      // Since when is by the clock that says when it is late.
+      late.min = 600
+      const seen: RecoveryRecord['seen'] = { kind: 'done', block: 200, hash: hashOf(200n), tx: THEIRS, at: ago(0), owners: [K3] }
+      const dated = [
+        ['homeReadyAt', among({ finished: [{ at: 200n }], eth: 'down' }), 2],
+        ['homeReadyAt', among({ eth: 'down' }, { state: 'home_ready', told: 'home_ready', finalBlock: 200 }), 1],
+        ['doneAt', among({ finished: [{ at: 200n }], final: 190n }, { state: 'done', seen }), 1],
+      ] as const
+      for (const [key, x, passes] of dated) {
+        for (let i = 0; i < passes; i++) await x.pass()
+        expect([key, Date.now() - Date.parse(x.acc.guardianRecovery![key]!) < 60_000]).toEqual([key, true])
+      }
     } finally {
       clock.mockRestore()
     }
