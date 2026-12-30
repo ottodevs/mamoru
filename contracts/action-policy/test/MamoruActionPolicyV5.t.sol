@@ -475,6 +475,31 @@ contract MamoruActionPolicyV5Test is V5Fixture {
         assertEq(left, uint256(budget) * 12 hours / 1 days);
     }
 
+    /// The budget of the Safe on Monad: 1.5 x its cap refilled over two days. SECURITY.md "The worst day": at most 2.25 x the cap
+    /// in the first 24 hours, however it is spent.
+    function test_budgetOverTwoDays() public {
+        uint128 cap;
+        {
+            _enable(BAND, false, 1e30);
+            cap = uint128(_depth(true, false) / 2);
+        }
+        MamoruActionPolicyV5.Init memory i = _init(address(pool), BAND, false, 2, cap * 3 / 2, cap * 10);
+        i.budgetWindow = 2 days;
+        _enable(account, ID, i);
+        uint256 spent = uint256(cap) * 3 / 2;
+        assertEq(_swap(true, spent), 0, "it starts full");
+        for (uint256 h; h < 24; h++) {
+            vm.warp(vm.getBlockTimestamp() + 1 hours);
+            (uint256 left,) = policy.budgetLeft(account, address(pool));
+            assertApproxEqAbs(left, uint256(cap) * 3 / 2 / 48, 2, "a 48th of it an hour");
+            assertEq(_swap(true, left + 1), 1);
+            assertEq(_swap(true, left), 0);
+            spent += left;
+        }
+        assertApproxEqAbs(spent, uint256(cap) * 9 / 4, 50);
+        assertLe(spent, uint256(cap) * 9 / 4);
+    }
+
     /// A refusal by either limit changes neither account of it.
     function test_refusalChargesNothing() public {
         _enable(BAND, false, 2_000e6);
