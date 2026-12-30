@@ -295,7 +295,14 @@ describe('otto/mamoru#655: the idle USDC that waits for the smallest vault depos
     const o = usdc(260_000n)
     const d = decide(o, V8)
     expect(idleWaitOf(o, V8, d)).toEqual(OK)
-    for (const reason of ['DECIDE_SLOT_BUSY', 'DECIDE_PAUSED', 'OBS_DEPOSIT_UNSAFE', 'RISK_DEPEG_PAIRED', 'DECIDE_WAIT_DEPTH', 'EHG_PRICE_DIVERGENCE', 'DECIDE_HARVEST', 'DECIDE_WAIT_BRIDGE'] as const) expect(idleWaitOf(o, V8, { ...d, reason })).toBeNull()
+    for (const reason of ['DECIDE_SLOT_BUSY', 'DECIDE_PAUSED', 'OBS_DEPOSIT_UNSAFE', 'RISK_DEPEG_PAIRED'] as const) expect(idleWaitOf(o, V8, { ...d, reason })).toBeNull()
+    // A proposal the gate dropped ends with the gate's reason: the money was being used.
+    expect(idleWaitOf(o, V8, { ...d, reason: 'SESSION_MISSING', trail: [{ gate: 'ehg', verdict: 'NO_GO', reason: 'SESSION_MISSING' }] })).toBeNull()
+    // A purga step of a pool's row that says the same code as the hold is not a dropped proposal.
+    expect(idleWaitOf(o, V8, { ...d, reason: 'STRATEGY_PREFERENCE', trail: [{ gate: 'purga', verdict: 'NO_GO', reason: 'STRATEGY_PREFERENCE' }] })).toEqual(OK)
+    // `DECIDE_WAIT_DEPTH`: a depth cut of a proposal (no wait of depth beside it) did not reach it; a bucket's wait of depth did.
+    expect(idleWaitOf(o, V8, { ...d, reason: 'DECIDE_WAIT_DEPTH' })).toBeNull()
+    expect(idleWaitOf(o, V8, { ...d, reason: 'DECIDE_WAIT_DEPTH', waiting: [{ bucket: 'weth-usdc', code: 'DECIDE_WAIT_DEPTH', amount: 10_000n }] })).toEqual({ amount: 250_000n, floor: 1n * USDC })
     // And as `decide` itself ends: a busy slot, a pause.
     const busy = usdc(260_000n, { slot: { opId: 'x', state: 'sent' } })
     expect(idleWaitOf(busy, V8, decide(busy, V8))).toBeNull()

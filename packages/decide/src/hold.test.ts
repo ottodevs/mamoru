@@ -237,6 +237,14 @@ describe('nothing but the owner sells it (HB-06, HB-12)', () => {
     expect(idleWaitOf(o, V9, { ...decide(o, V9), proposal: null, reason: 'DECIDE_IN_RANGE' })).toEqual({ amount: 100_000n, floor: 1n * USDC })
     expect(idleWaitOf({ ...o, hold: undefined }, V9, { ...decide(o, V9), proposal: null, reason: 'DECIDE_IN_RANGE' })).toEqual({ amount: 700_000n, floor: 1n * USDC })
   })
+  test('otto/mamoru#655: an account with the vault and the held token and no pool position: 0.50 idle waits for the minimum', () => {
+    const o = obs({ balances: { USDC: 500_000n, USDT: 0n, cbBTC: btc(3_000n), WETH: 0n }, vaults: vaults(7_000n), ...book(0n) })
+    const d = decide(o, V9)
+    expect(d.proposal).toBeNull()
+    // Its real review ends in the code of a bucket, not in `DECIDE_IN_RANGE`: allocate still ran and stopped at the comparison.
+    expect(d.reason).not.toBe('DECIDE_IN_RANGE')
+    expect(idleWaitOf(o, V9, d)).toEqual({ amount: 500_000n, floor: 1n * USDC })
+  })
   test('a book that says to wait buys nothing, and says why (HB-17)', () => {
     const o = obs({ balances: bal(3_000n), vaults: vaults(7_000n), ...book(3_000n * USDC, { wait: 'DECIDE_HOLD_BOOK_WRONG', reserve: false }) })
     const d = decide(o, V9)

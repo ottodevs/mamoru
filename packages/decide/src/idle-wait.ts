@@ -11,25 +11,13 @@ import type { Observation } from './types.ts'
 import { bucketVaults } from './value.ts'
 
 /**
- * What a hold of `decide` may say and still have reached the comparison below: only these hold reasons come out of
- * `holdReason()` after `allocate` ran and proposed nothing. Every other end (a busy slot, a pause, an unsafe deposit, a
- * depeg, a gate's NO GO, a depth cut, a bridge, a release, a chain being left) did not get there, or acted on the money.
+ * Ends of `decide` that did not reach the comparison below, by their reason: a busy slot and a pause end before `allocate`
+ * acts, an unsafe deposit and a depeg stop it. Every other hold comes out of `holdReason()` after `allocate` ran and proposed
+ * nothing, whatever its code (`STRATEGY_PREFERENCE` for an account with no pool position, a wait, a range hold). Two ends
+ * can carry a code a hold also carries, and are told apart by something else (see `idleWaitOf`).
  */
-const REACHED = new Set<ReasonCode>([
-  'DECIDE_IN_RANGE',
-  'DECIDE_NO_CAPITAL',
-  'OBS_POSITION_OUT_OF_RANGE',
-  'DECIDE_RANGE_COOLDOWN',
-  'DECIDE_RANGE_WAIT',
-  'DECIDE_RANGE_WEEKLY_CAP',
-  'DECIDE_RANGE_EXIT_ONLY',
-  'DECIDE_RANGE_BELOW_COST',
-  'DECIDE_RANGE_NO_FEE_HISTORY',
-  'DECIDE_WAIT_GAS',
-  'DECIDE_WAIT_BUDGET',
-  'DECIDE_WAIT_VAULT_LIQUIDITY',
-  'DECIDE_ENTRY_PAUSED_SCHEDULED',
-])
+const BEFORE = new Set<ReasonCode>(['DECIDE_SLOT_BUSY', 'DECIDE_PAUSED', 'OBS_DEPOSIT_UNSAFE', 'RISK_DEPEG_PAIRED'])
+const DEPTH = new Set<ReasonCode>(['DECIDE_WAIT_DEPTH', 'REMOTE_DEPTH_BELOW_BUDGET'])
 
 /**
  * otto/mamoru#655: the idle USDC the last review left because of one comparison, `spare >= vaultMin` in `allocate` (the
@@ -41,16 +29,20 @@ const REACHED = new Set<ReasonCode>([
  * The amount reported is what no one else names: not pending savings (their own minimum), not named by any wait, not kept
  * for a held token's purchase and not above the account's limit. The books and the cap are read as `decide` reads them (the
  * cap on the observation with its savings counted as placed, so no room looks larger than it is). Null when the decision did
- * not reach the comparison (`REACHED`), anything moves, a deposit is still unsafe, the plan does not allocate by target
+ * not reach the comparison (`BEFORE`, a dropped proposal), anything moves, a deposit is still unsafe, the plan does not allocate by target
  * weights or has no vault bucket, or that bucket is held still (a fall, a schedule, a depeg), paused, unread, or has no vault
  * that takes a deposit of the minimum.
  */
 export function idleWaitOf(
   observation: Observation,
   policy: PolicyVersion,
-  d: { proposal: unknown; reason: ReasonCode; buckets: { bucket: string; code: ReasonCode }[]; waiting?: { bucket: string; amount: bigint }[] },
+  d: { proposal: unknown; reason: ReasonCode; trail?: { gate: string; verdict: string; reason: ReasonCode }[]; buckets: { bucket: string; code: ReasonCode }[]; waiting?: { bucket: string; code?: ReasonCode; amount: bigint }[] },
 ): { amount: bigint; floor: bigint } | null {
-  if (d.proposal || !REACHED.has(d.reason) || policy.allocation !== 'target-weights' || observation.deposits.some((x) => !x.safe)) return null
+  if (d.proposal || BEFORE.has(d.reason) || observation.slot || observation.intents.paused || policy.allocation !== 'target-weights' || observation.deposits.some((x) => !x.safe)) return null
+  // A proposal the preliminary gate dropped ends with the gate's own reason: the money was being used, not waiting.
+  if (d.trail?.some((g) => g.gate === 'ehg' && g.verdict !== 'GO' && g.reason === d.reason)) return null
+  // `DECIDE_WAIT_DEPTH` is also what a proposal cut to nothing by its pool's room ends with: without a wait of depth beside it, it is that.
+  if (d.reason === 'DECIDE_WAIT_DEPTH' && !(d.waiting ?? []).some((w) => w.code !== undefined && DEPTH.has(w.code))) return null
   const principal = principalObs(observation)
   const obs = bucketObs(principal, policy)
   const b = policy.buckets.find((x) => x.vaults?.length)
