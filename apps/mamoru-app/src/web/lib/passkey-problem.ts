@@ -2,17 +2,17 @@
 import { useCallback, useEffect, useRef, useSyncExternalStore } from 'react'
 import { PasskeyError } from './passkey.ts'
 import { readLock } from './lock.ts'
-import { cameFromPrompt, isPasskeyCancel } from './passkey-sign.ts'
+import { cameFromPrompt, canAskWider, isPasskeyCancel } from './passkey-sign.ts'
 
 /** What the dialog shows: a closed prompt, or a passkey that failed. `plain`: the message is the app's own wording. */
-export type PasskeyProblem = { kind: 'cancelled' } | { kind: 'failed'; message: string; plain?: true; /** Trying again cannot help (this browser has no passkeys). */ final?: true }
+export type PasskeyProblem = { kind: 'cancelled'; /** Another passkey of the account can approve too, and the next prompt offers it. */ others?: true } | { kind: 'failed'; message: string; plain?: true; /** Trying again cannot help (this browser has no passkeys). */ final?: true }
 
 /** Which ceremony stopped: it words what did not happen. `security` is the Security panel's own dialog. */
 export type PasskeyStep = 'create' | 'signin' | 'sign' | 'security'
 
 /** A closed or failed passkey prompt (the browser's NotAllowedError/AbortError, or this app's PasskeyError), or null for any other error. */
 export function passkeyProblemOf(e: unknown): PasskeyProblem | null {
-  if (isPasskeyCancel(e)) return { kind: 'cancelled' }
+  if (isPasskeyCancel(e)) return { kind: 'cancelled', ...(canAskWider(e) ? { others: true as const } : {}) }
   if (e instanceof PasskeyError) return { kind: 'failed', message: e.message, plain: true, ...(/does not support passkeys/.test(e.message) ? { final: true as const } : {}) }
   if (e instanceof DOMException && ['InvalidStateError', 'SecurityError', 'NotSupportedError', 'UnknownError', 'ConstraintError'].includes(e.name)) return { kind: 'failed', message: e.message, ...(e.name === 'NotSupportedError' ? { final: true as const } : {}) }
   return null

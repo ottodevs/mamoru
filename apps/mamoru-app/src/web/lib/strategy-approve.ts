@@ -42,7 +42,7 @@ export async function askToSign(api: ApiClient, accountKey: string, strategy: St
 export const signWithPasskey = (accountKey: string, asked: Asked, signal: AbortSignal): Promise<Proof> =>
   'tx' in asked
     ? assertPasskey(hexToBytes(asked.tx.safeTxHash) as BufferSource, askedFor(asked.tx, storedCredential(accountKey)), { timeout: PROMPT_MS, signal })
-    : assertPasskey(base64urlDecode(asked.challenge.challenge) as BufferSource, asked.challenge.credentialIds, { timeout: PROMPT_MS, signal })
+    : assertPasskey(base64urlDecode(asked.challenge.challenge) as BufferSource, askedFor(asked.challenge, storedCredential(accountKey)), { timeout: PROMPT_MS, signal })
 
 /** The answer itself says that the choice was not taken. Anything else (none, a proxy's) may have come after it was. */
 const saidNo = (e: unknown): e is ApiRequestError => e instanceof ApiRequestError && !!e.code && e.code !== 'OPERATOR_ERROR' && (e.status < 500 || e.status === 503)

@@ -12,8 +12,10 @@ import { passkeyAddedFlow, passkeyPendingText, recoveryFacts, SecurityPanelBody,
 import { deviceSigner, PASSKEY_SIGNER, SignersList, signersCopy } from '../../src/web/components/signers.tsx'
 import { fixtureClient } from '../../src/web/fixtures/client.ts'
 import { FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
-import { askedFor, noteApproval, passkeyHint, rememberCredential, signOwnerTx } from '../../src/web/lib/passkey-sign.ts'
+import { askedFor, assertPasskey, noteApproval, passkeyHint, rememberCredential, signOwnerTx } from '../../src/web/lib/passkey-sign.ts'
+import { passkeyProblemCopy, PasskeyProblemDialog } from '../../src/web/components/passkey-problem.tsx'
 import { base64url } from '../../src/web/lib/passkey.ts'
+import { passkeyProblemOf } from '../../src/web/lib/passkey-problem.ts'
 import { notOurs, ownCall } from '../own-call.ts'
 import { render } from './render.ts'
 
@@ -27,13 +29,14 @@ const [C1, C2] = ['Y3JlZGVudGlhbC1vbmUtMQ', 'Y3JlZGVudGlhbC10d28tMg'] as const
 const TX: OwnerTxToSign = { safe: FIXTURE_ADDRESS as Address, chainId: 8453, safeTxHash: `0x${'ab'.repeat(32)}`, summary: [], expiresAt: 'x', prepareId: 'p1' }
 
 /** A browser with storage and an authenticator that answers with the first credential asked for; `asked`: every prompt's ids. */
-async function browser(run: (asked: string[][]) => Promise<void> | void) {
+async function browser(run: (asked: string[][]) => Promise<void> | void, answer: () => void = () => undefined) {
   const store = new Map<string, string>()
   const asked: string[][] = []
   const bytes = (s: string) => new TextEncoder().encode(s).buffer
   const get = async (o: { publicKey: { allowCredentials: { id: Uint8Array }[] } }) => {
     const ids = o.publicKey.allowCredentials.map((c) => base64url(c.id.buffer as ArrayBuffer))
     asked.push(ids)
+    answer()
     return { id: ids[0] ?? 'picked', response: { authenticatorData: bytes('a'), clientDataJSON: bytes('c'), signature: bytes('s') } }
   }
   const fakes: Record<string, unknown> = {
@@ -69,6 +72,64 @@ describe('the passkey prompt', () => {
       expect(await signOwnerTx(tx, askedFor(tx, C1))).toMatchObject({ prepareId: 'p1', credentialId: C2 })
       expect(asked).toEqual([[C2]])
     }))
+
+  // otto/mamoru#634: given several, a browser offers whichever it likes, also one that this device does not have.
+  test('several can approve: asks for the one this device uses, and for all of them when it uses none', () => {
+    const [A, B, C] = ['ZGV2aWNlLWE', 'ZGV2aWNlLWI', 'ZGV2aWNlLWM']
+    const of = (credentialIds: string[], stored?: string) => askedFor({ credentialIds }, stored)
+    expect(of([A!, B!], A)).toEqual([A!])
+    expect(of([B!, A!], A)).toEqual([A!])
+    expect(of([A!, B!])).toEqual([A!, B!])
+    // Signed in with one that cannot approve there.
+    expect(of([A!, B!], C)).toEqual([A!, B!])
+    // The last to approve on this page goes before the one it signed in with, but not before the one it was prepared for.
+    noteApproval('/api/accounts/device/transfer', JSON.stringify({ prepareId: 'p', credentialId: B }))
+    expect(of([C!, B!, A!], A)).toEqual([B!])
+    expect(of([A!, B!], A)).toEqual([A!])
+  })
+
+  test('closed when it asked for one alone: it says that there are others, and the next prompt has them all', async () => {
+    const [A, B] = ['Y2xvc2VkLWE', 'Y2xvc2VkLWI'] as const
+    const tx = { ...TX, credentialIds: [A, B] }
+    let close = true
+    await browser(
+      async (asked) => {
+        const problem = passkeyProblemOf(await signOwnerTx(tx, askedFor(tx, A)).catch((e: unknown) => e))
+        expect(problem).toEqual({ kind: 'cancelled', others: true })
+        expect(render(<PasskeyProblemDialog problem={problem} step="sign" onClose={() => {}} onRetry={() => {}} />).text).toContain(passkeyProblemCopy.othersHint)
+        // Every one was there this time: there is nothing more to offer.
+        expect(passkeyProblemOf(await signOwnerTx(tx, askedFor(tx, A)).catch((e: unknown) => e))).toEqual({ kind: 'cancelled' })
+        close = false
+        await signOwnerTx(tx, askedFor(tx, A))
+        // Answered with it: it is the one used here again.
+        await signOwnerTx(tx, askedFor(tx, A))
+        expect(asked).toEqual([[A], [A, B], [A, B], [A]])
+      },
+      () => {
+        if (close) throw new DOMException('closed', 'NotAllowedError')
+      },
+    )
+  })
+
+  test('closed by the screen that asked, or with no other to offer: the next prompt is the same', async () => {
+    const [A, B] = ['bGVmdC1h', 'bGVmdC1i'] as const
+    const off = new AbortController()
+    await browser(
+      async () => {
+        off.abort()
+        const asks = () => askedFor({ credentialIds: [A, B] }, A)
+        const e = await assertPasskey(new Uint8Array(32), asks(), { timeout: 1, signal: off.signal }).catch((x: unknown) => x)
+        expect(passkeyProblemOf(e)).toEqual({ kind: 'cancelled' })
+        expect(asks()).toEqual([A])
+        const only = await signOwnerTx(TX, askedFor({ credentialIds: [B] }, B)).catch((x: unknown) => x)
+        expect(passkeyProblemOf(only)).toEqual({ kind: 'cancelled' })
+        expect(askedFor({ credentialIds: [A, B] }, B)).toEqual([B])
+      },
+      () => {
+        throw new DOMException('closed', 'AbortError')
+      },
+    )
+  })
 
   test('every prompt over a prepared transaction asks through askedFor', () => {
     const web = join(import.meta.dir, '../../src/web')

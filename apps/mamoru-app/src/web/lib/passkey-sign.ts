@@ -20,12 +20,29 @@ export function storedCredential(accountKey: string): string | undefined {
   }
 }
 
+/** The lists that leave out a passkey that could approve too. */
+const narrowed = new WeakSet<readonly string[]>()
+/** Asked for alone, and its prompt was closed: the owner may want another one, so the next prompt asks for all of them. */
+const closedAlone = new Set<string>()
+
 /**
- * otto/mamoru#613 (spec 018 RC-07): the credentials a passkey prompt asks for: the ones the prepare says can approve on its
- * Safe, or, from a Worker that names none, the one this device signed in with.
+ * otto/mamoru#613 (spec 018 RC-07): the credentials a passkey prompt asks for, out of the ones the prepare says can approve
+ * on its Safe; from a Worker that names none, the one this device signed in with.
+ *
+ * otto/mamoru#634: only one of them, when it is the one used here: the last to approve on this page, or `stored`. A browser
+ * that is given several offers whichever it likes, in no order, also one that this device does not have. The first one named
+ * goes before any other of the two: the transaction was prepared for it.
  */
 export function askedFor(prepared: Pick<OwnerTxToSign, 'credentialIds'>, stored: string | undefined): string[] {
-  return prepared.credentialIds?.length ? prepared.credentialIds : stored ? [stored] : []
+  const all = prepared.credentialIds ?? []
+  if (!all.length) return stored ? [stored] : []
+  const used = [...approvedWith.values()].reverse()
+  const here = (id: string) => used.includes(id) || id === stored
+  const mine = here(all[0]!) ? all[0]! : (used.find((id) => all.includes(id)) ?? all.find(here))
+  if (all.length === 1 || !mine || closedAlone.has(mine)) return all
+  const one = [mine]
+  narrowed.add(one)
+  return one
 }
 
 /** A Safe on another network has its home's key and `@<chain>`; the device keeps what it knows under the home's. */
@@ -116,6 +133,10 @@ export const isPromptCancel = (e: unknown): boolean => isPasskeyCancel(e) && ((e
 
 export const cameFromPrompt = (e: unknown): boolean => !!e && typeof e === 'object' && fromPrompt.has(e)
 
+/** A closed prompt that asked for one passkey while another could have approved: the next one asks for all. */
+const couldWiden = new WeakSet<object>()
+export const canAskWider = (e: unknown): boolean => !!e && typeof e === 'object' && couldWiden.has(e)
+
 /** The owner closed the passkey prompt or it timed out. Not an error worth alarming about. */
 export function isPasskeyCancel(e: unknown): boolean {
   return e instanceof DOMException && (e.name === 'NotAllowedError' || e.name === 'AbortError')
@@ -140,7 +161,7 @@ export function assertPasskey(challenge: BufferSource, credentialIds: readonly s
     if (typeof PublicKeyCredential === 'undefined' || !navigator.credentials) {
       throw new PasskeyError('This browser does not support passkeys. Open Mamoru in the browser that holds your owner passkey.')
     }
-    const assertion = (await navigator.credentials.get({
+    const prompt = navigator.credentials.get({
       publicKey: {
         challenge,
         allowCredentials: credentialIds.map((id) => ({ type: 'public-key' as const, id: base64urlDecode(id) as BufferSource })),
@@ -149,8 +170,17 @@ export function assertPasskey(challenge: BufferSource, credentialIds: readonly s
         timeout: opts.timeout,
       },
       ...(opts.signal ? { signal: opts.signal } : {}),
+    })
+    const assertion = (await prompt.catch((e: unknown) => {
+      // Closed by the owner, not by the screen that asked.
+      if (narrowed.has(credentialIds) && isPasskeyCancel(e) && !opts.signal?.aborted) {
+        closedAlone.add(credentialIds[0]!)
+        couldWiden.add(e as object)
+      }
+      throw e
     })) as PublicKeyCredential | null
     if (!assertion) throw new PasskeyError('No passkey signature was returned. Try again.')
+    closedAlone.delete(assertion.id)
     const r = assertion.response as AuthenticatorAssertionResponse
     return { credentialId: assertion.id, authenticatorData: base64url(r.authenticatorData), clientDataJSON: base64url(r.clientDataJSON), signature: base64url(r.signature) }
   })
