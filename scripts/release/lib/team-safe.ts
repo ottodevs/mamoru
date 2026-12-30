@@ -140,10 +140,17 @@ export function namesOf(answer: string, config: string, env: WranglerEnv): strin
 
 export const teamOf = (env: Record<string, string | undefined>): TeamValues => Object.fromEntries(TEAM_VARIABLES.flatMap((n) => (env[n] === undefined ? [] : [[n, env[n]!]])))
 
+/** The Worker's config in that commit, or why git does not give it. */
+export async function configOf(root: string, sha: string): Promise<{ config: string } | { problem: string }> {
+  const r = await $`git show ${`${sha}:apps/mamoru-app/wrangler.jsonc`}`.cwd(root).quiet().nothrow()
+  return r.exitCode === 0 ? { config: r.stdout.toString() } : { problem: `git does not give the Worker's config of ${sha.slice(0, 7)}: ${r.stderr.toString().trim().split('\n')[0]}` }
+}
+
 /** Asked by both deploys of the app before they build. Reads the names of the Worker's secrets, never a value. `sha`: the commit that goes out. */
-export async function appTeamProblem(appDir: string, env: WranglerEnv, sha: string): Promise<string | null> {
-  const answer = await $`bunx wrangler secret list --format json --env ${env}`.cwd(appDir).env(childEnv()).quiet().nothrow()
-  const config = await $`git show ${`${sha}:./wrangler.jsonc`}`.cwd(appDir).quiet().nothrow()
-  const worker = answer.exitCode === 0 && config.exitCode === 0 ? namesOf(answer.stdout.toString(), config.stdout.toString(), env) : null
+export async function appTeamProblem(root: string, env: WranglerEnv, sha: string): Promise<string | null> {
+  const of = await configOf(root, sha)
+  if ('problem' in of) return of.problem
+  const answer = await $`bunx wrangler secret list --format json --env ${env}`.cwd(`${root}/apps/mamoru-app`).env(childEnv()).quiet().nothrow()
+  const worker = answer.exitCode === 0 ? namesOf(answer.stdout.toString(), of.config, env) : null
   return appRefused({ build: teamOf(process.env), worker, operators: operatorsHere() })
 }
