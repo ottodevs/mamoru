@@ -670,6 +670,11 @@ export type MigrateV4Input = {
    * first, so the sibling ends with the home's owners in the home's order. Absent or empty: none.
    */
   addOwners?: Hex0x[]
+  /**
+   * otto/mamoru#613 (spec 018 RC-13), the Ethereum sibling only: what leaves it with the guardians its home on Base has
+   * (packages/account/guardian GuardianFollow), before any money moves through it. Absent: it needs nothing.
+   */
+  guardians?: { module: Hex0x; enable: boolean; drop: { prev: Hex0x; guardian: Hex0x; threshold: 0 | 1 }[]; add: Hex0x[] }
   // otto/mamoru#356, step 0 only (required there): the one remote the V4 session's key may register, pinned in the
   // session (the CCTP domain and the remote session key the remote chain's operator gave); null: none.
   remote?: { domain: number; sessionKey: Hex0x } | null

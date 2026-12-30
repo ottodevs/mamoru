@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, spyOn, test } from 'bun:test'
 import { getAddress, zeroAddress, toHex, type Hex } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { AccountContext, Address } from '@mamoru/domain'
@@ -1440,7 +1440,31 @@ describe('the account record with the team on it, operator (#615)', () => {
     const s = await d.w.guardian.status(account)
     if (s.state !== 'deployed') throw new Error(s.state)
     expect([d.op['recordGuardian'](d.acc, { ...s, modulesNotRead: [LONG] }), d.acc.creationFileLeft]).toEqual([false, undefined])
+    // With two recovery modules on it may be on the one that is not read: that is a doubt, on disk, and no mark.
+    const marks = async () => (await d.op.guardianStatus(ctx), [d.acc.creationFileLeft, d.acc.creationFileUnsure])
+    const { chain } = d.w
+    const [mods, first] = [[...chain.modules], chain.held.get(RECOVERY_MODULE)!]
+    chain.modules = [RECOVERY_MODULE, LONG, ...mods]
+    Object.assign(chain.held.get(LONG)!, { guardians: [FILE], threshold: 1n })
+    const saves = spyOn(d.op as never, 'saveRecord')
+    expect([await marks(), saves.mock.calls.length, await marks(), saves.mock.calls.length]).toEqual([[undefined, { nonce: '1' }], 1, [undefined, { nonce: '1' }], 1])
+    chain.nonce = 2n
+    expect([await marks(), saves.mock.calls.length]).toEqual([[undefined, { nonce: '2' }], 2])
+    expect(d.op.guardianBlocksRemote('k', d.acc.ctx)).toContain('is not known to be on its Safe on Base')
+    // One node that shows it does not end the doubt. With one recovery module, whatever else is on, it left.
+    Object.assign(first, { guardians: [FILE], threshold: 1n })
+    chain.nonce = 3n
+    expect(await marks()).toEqual([undefined, { nonce: '2' }])
+    Object.assign(first, { guardians: [], threshold: 0n })
+    chain.modules = [RECOVERY_MODULE, stranger, ...mods]
+    expect(await marks()).toEqual([true, undefined])
+    chain.modules = mods
     expect(await read()).toBe(true)
+    // What is new is told once, for whoever writes it.
+    const e = operator({ on: [] }, { guardian: FILE })
+    const gone = await e.w.guardian.status(account)
+    if (gone.state !== 'deployed') throw new Error(gone.state)
+    expect([e.op['recordGuardian'](e.acc, gone), e.acc.creationFileLeft, e.op['recordGuardian'](e.acc, gone)]).toEqual([true, true, false])
   })
 
   test('otto/mamoru#613: an account created with one file that took it off and set up another here: that one is known, and stays so', async () => {

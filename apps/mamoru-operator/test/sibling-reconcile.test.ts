@@ -1,12 +1,14 @@
 // otto/mamoru#309 (b), review r1 of #227 and the security review of its fix: an unfinished sibling enable is never
 // failed by the clock alone (a signed Safe tx with no deadline stays valid while its nonce is unspent), never left stuck
 // (resent, bounded), and decided terminally only at Ethereum's finalized block.
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, spyOn, test } from 'bun:test'
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { TransactionNotFoundError, TransactionReceiptNotFoundError, type Hex } from 'viem'
+import { RECOVERY_MODULE, type GuardianFollow } from '@mamoru/account/guardian'
 import { BridgeOut, SIBLING_RESENDS, UNCONFIRMED_GIVEUP_MS, type StoredSibling } from '../src/bridge-out.ts'
+import { HttpError } from '../src/operator.ts'
 
 const SAFE = '0x0000000000000000000000000000000000000aaa' as const
 const TX = `0x${'ab'.repeat(32)}` as Hex
@@ -54,11 +56,11 @@ function make(stored: Partial<StoredSibling>, chain: Chain, now: () => number) {
       if (chain.sendThrowsAfterSign) throw new Error('provider accepted it, then the call timed out')
       onSent?.(TX)
       if (chain.sendLands) chain.enabled = true
-      return { hash: TX, receipt: { status: chain.sendLands ? 'success' : 'reverted', logs: chain.sendLands ? [{ address: SAFE, topics: [SUCCESS, HASH], data: '0x' }] : [], gasUsed: 1n, effectiveGasPrice: 1n } as never }
+      return { hash: TX, receipt: { status: chain.sendLands ? 'success' : 'reverted', blockNumber: 77n, logs: chain.sendLands ? [{ address: SAFE, topics: [SUCCESS, HASH], data: '0x' }] : [], gasUsed: 1n, effectiveGasPrice: 1n } as never }
     },
   }
   const bo = new BridgeOut(l1 as never, relayer, dir, fetch, now, undefined, () => true)
-  bo.siblingMayStart = async () => {}
+  bo.siblingGuardians = async () => null
   return { bo, sent, journal: () => JSON.parse(readFileSync(join(dir, 'bridge-out.json'), 'utf8')).siblings.k as StoredSibling }
 }
 
@@ -140,11 +142,11 @@ describe('sibling resend guards (security review of #227)', () => {
   test('otto/mamoru#613: it is asked whether Mamoru may still start there before a resend: refused or not known, nothing goes and nothing is counted', async () => {
     let now = T0 + UNCONFIRMED_GIVEUP_MS + 1
     const m = make({ l1Tx: TX }, { ...base, sendLands: true }, () => now)
-    const asked: [string, boolean][] = []
-    m.bo.siblingMayStart = async (a, made) => (asked.push([a.accountKey, made]), Promise.reject(new Error('the file that left the home is there')))
+    const asked: [string, boolean, bigint][] = []
+    m.bo.siblingGuardians = async (a, { made, nonce }) => (asked.push([a.accountKey, made, nonce]), Promise.reject(new Error('the file that left the home is there')))
     await m.bo.tick()
-    expect([m.sent, m.journal().resends ?? 0, m.journal().state, asked]).toEqual([[], 0, 'unconfirmed', [['k', true]]])
-    m.bo.siblingMayStart = async () => {}
+    expect([m.sent, m.journal().resends ?? 0, m.journal().state, asked]).toEqual([[], 0, 'unconfirmed', [['k', true, 0n]]])
+    m.bo.siblingGuardians = async () => null
     now += 60_000
     await m.bo.tick()
     expect([m.sent.length, m.journal().state]).toEqual([1, 'done'])
@@ -162,6 +164,79 @@ describe('sibling resend guards (security review of #227)', () => {
     await m.bo.tick()
     expect(m.sent).toEqual([])
     expect(m.journal().state).toBe('unconfirmed')
+  })
+})
+
+// otto/mamoru#613 (spec 018 RC-13, RC-14): what an enable that also changes the guardians there does later than its send.
+describe('an enable with the guardians of the home', () => {
+  const FILE = '0x5A7ef1f1f1f1f1f1f1f1f1f1f1f1f1f1F1F1F1F1' as const
+  const guardians: GuardianFollow = { module: RECOVERY_MODULE, enable: true, drop: [], add: [FILE] }
+  const with_ = (stored: Partial<StoredSibling>, chain: Partial<Chain>, now: () => number = () => T0 + UNCONFIRMED_GIVEUP_MS + 1) => {
+    const m = make({ l1Tx: TX, ...stored }, { ...base, ...chain }, now)
+    const set: unknown[] = []
+    m.bo.siblingGuardiansSet = (...a) => void set.push(a)
+    return { ...m, set }
+  }
+
+  test('sent again only while the home still has them; not known is not yet', async () => {
+    const same = with_({ guardians }, { sendLands: true })
+    same.bo.siblingGuardians = async ({ accountKey }) => (accountKey === 'k' ? { ...guardians } : null)
+    await same.bo.tick()
+    expect([same.sent.length, same.journal().state, same.set]).toEqual([1, 'done', [['k', [FILE], 77]]])
+    // The file was taken off, another took its place, or nobody could read it: nothing leaves, and nothing is counted.
+    for (const now of [async () => null, async () => ({ ...guardians, add: [SAFE] }), async () => Promise.reject(new Error('later'))]) {
+      const m = with_({ guardians }, { sendLands: true })
+      m.bo.siblingGuardians = now
+      await m.bo.tick()
+      expect([m.sent, m.journal().state, m.journal().resends ?? 0, m.set]).toEqual([[], 'unconfirmed', 0, []])
+    }
+    // One that changes none goes only while it needs none.
+    for (const [now, want] of [[null, [1, 'done']], [guardians, [0, 'unconfirmed']]] as const) {
+      const none = with_({}, { sendLands: true })
+      none.bo.siblingGuardians = async () => now
+      await none.bo.tick()
+      expect([none.sent.length, none.journal().state, none.set]).toEqual([...want, []])
+    }
+  })
+
+  test('while it is held back ops is told once, not each minute, and again if it is held a second time; a read that failed is no reason', async () => {
+    const said: string[] = []
+    const log = spyOn(console, 'error').mockImplementation((line: string) => void (line.includes('[alert]') && said.push(line)))
+    try {
+      let now = T0 + UNCONFIRMED_GIVEUP_MS + 1
+      const m = with_({ guardians }, { sendLands: true }, () => now)
+      const pass = async (answer: () => Promise<GuardianFollow | null>, times = 1) => {
+        m.bo.siblingGuardians = answer
+        for (let i = 0; i < times; i++, now += 60_000) await m.bo.tick()
+        return said.splice(0).map((l) => l.split('is not sent again: ')[1])
+      }
+      const refuses = (status: number, code: string) => () => Promise.reject(new HttpError(status, code, 'no'))
+      expect(await pass(refuses(503, 'SIBLING_UNAVAILABLE'), 2)).toEqual([])
+      expect(await pass(refuses(409, 'SIBLING_FILE_THERE'), 3)).toEqual(['SIBLING_FILE_THERE'])
+      expect(await pass(async () => null, 2)).toEqual([])
+      // It may go, and what it needs to go is not there.
+      ;(m.bo as unknown as { l1: { call: () => Promise<unknown> } }).l1.call = async () => Promise.reject(new Error('refused'))
+      expect(await pass(async () => guardians)).toEqual([])
+      expect(await pass(async () => null, 2)).toEqual(['the recovery of the account changed since it was signed'])
+      expect([m.sent, m.journal().resends ?? 0]).toEqual([[], 0])
+    } finally {
+      log.mockRestore()
+    }
+  })
+
+  test('that Safe has had them from when it is seen to have run, however that is seen', async () => {
+    const seen: [Partial<StoredSibling>, Partial<Chain>, unknown[]][] = [
+      [{ guardians }, { enabled: true }, [['k', [FILE], 0]]],
+      [{ guardians, state: 'failed' }, { enabled: true }, [['k', [FILE], 0]]],
+      [{ guardians }, { execLog: 'success' }, [['k', [FILE], 50]]],
+      [{ guardians }, { execLog: 'failure' }, []],
+      [{ guardians }, { nonceFinal: 1n }, []],
+    ]
+    for (const [stored, chain, set] of seen) {
+      const m = with_(stored, chain, () => T0 + 60_000)
+      await m.bo.tick()
+      expect([stored.state, chain, m.set]).toEqual([stored.state, chain, set])
+    }
   })
 })
 

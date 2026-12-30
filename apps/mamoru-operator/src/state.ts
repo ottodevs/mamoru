@@ -251,9 +251,11 @@ export type AccountState = {
   creationFileLeft?: true
   /**
    * otto/mamoru#613 (spec 018 RC-14): whether that file is still on the home is not known: two recovery modules are on there, and it is not
-   * among the guardians of the one that is read. Not `creationFileLeft`, which stays for good: it goes with the next read that settles it.
+   * among the guardians of the one that is read. Not `creationFileLeft`, which stays for good: it goes with that mark, or when two providers
+   * read the file there after that. `nonce`: of the home, when it was last read so (absent: written before this was kept). What an older
+   * read shows does not end it.
    */
-  creationFileUnsure?: true
+  creationFileUnsure?: { nonce?: string }
   /**
    * otto/mamoru#613 (spec 018 RC-14): the recovery files that each Safe of the account has had. Only added to. One that is here and is not
    * on that Safe now has left it: it may have signed a recovery that anybody who has it can send once the file is a guardian again, so it

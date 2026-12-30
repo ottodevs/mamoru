@@ -13,6 +13,7 @@ import { accountSetup, counterfactualAddress } from '@mamoru/account/recovery'
 import { webAuthnSigner } from '@mamoru/account/safe'
 import { buildMigrateV4 } from '@mamoru/account/one-auth'
 import { P256_N } from '@mamoru/account/live'
+import { RECOVERY_MODULE, type GuardianFollow } from '@mamoru/account/guardian'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
 import { BridgeOut, type StoredSibling } from '../src/bridge-out.ts'
 import { HttpError } from '../src/operator.ts'
@@ -85,9 +86,9 @@ function world(prior?: Partial<StoredSibling>) {
   ;(bo as unknown as { l1: { getBalance: () => Promise<bigint> } }).l1.getBalance = async () => 55_000_000_000_000_000n
   bo.siblingCapUsd = () => 1_000_000_000n
   bo.siblingInScope = () => true
-  const unset = bo.siblingMayStart
-  bo.siblingMayStart = async () => {}
-  return { bo, sent, unset, journal: () => JSON.parse(readFileSync(join(dir, 'bridge-out.json'), 'utf8')).siblings.k as StoredSibling, setHash: (h: Hex) => { sentHash = h } }
+  const unset = bo.siblingGuardians
+  bo.siblingGuardians = async () => null
+  return { bo, sent, unset, /** The approval was asked for: from here on, what the test changes. */ asked: false, journal: () => JSON.parse(readFileSync(join(dir, 'bridge-out.json'), 'utf8')).siblings.k as StoredSibling, setHash: (h: Hex) => { sentHash = h } }
 }
 
 describe('#243 / #348: the ethereum sibling with and without V4 pinned on Ethereum', () => {
@@ -182,6 +183,57 @@ describe('sibling submit (a test A1 stack pinned on Ethereum)', () => {
     expect(w.sent).toEqual([])
   }))
 
+  // Spec 018 RC-13.
+  test('otto/mamoru#613: the guardians of the home go in the same transaction, and are asked for again before each send', pinned(async () => {
+    const [FILE, OLD] = [getAddress(`0x5a7e${'f1'.repeat(18)}`) as Address, getAddress(`0x5a7e${'01'.repeat(18)}`) as Address]
+    const follow: GuardianFollow = { module: RECOVERY_MODULE, enable: false, drop: [{ prev: '0x0000000000000000000000000000000000000001', guardian: OLD, threshold: 1 }], add: [FILE] }
+    const failed = async (p: Promise<unknown>) => ((await p.then(() => null, (e) => e)) as HttpError | null)?.code
+    const w = world({})
+    w.bo.siblingGuardians = async () => follow
+    const p = await w.bo.prepareSibling(ctx)
+    expect(p.built.input.guardians).toEqual(follow)
+    expect(p.summary.slice(0, 2)).toEqual([expect.stringContaining(`Sets ${FILE} to recover`), expect.stringContaining(`Takes ${OLD} away`)])
+    expect(buildMigrateV4(p.built.input, ethereumRegistry).safeTxHash).toBe(p.safeTxHash)
+    // Not read now is not a reason to prepare one without them.
+    w.bo.siblingGuardians = async () => Promise.reject(new HttpError(503, 'SIBLING_UNAVAILABLE', 'later'))
+    expect(await failed(w.bo.prepareSibling(ctx))).toBe('SIBLING_UNAVAILABLE')
+    // None is needed: the same transaction as always, and nothing said of it.
+    w.bo.siblingGuardians = async () => null
+    const plain = await w.bo.prepareSibling(ctx)
+    expect([plain.built.input.guardians, plain.summary.some((l) => /recover/.test(l))]).toEqual([undefined, false])
+    // An operator that was not told where to read them does not take it for none.
+    w.bo.siblingGuardians = w.unset
+    expect(await failed(w.bo.prepareSibling(ctx))).toBe('SIBLING_UNAVAILABLE')
+    // What they are is asked before the first transaction, and again once the Safe is there: only the same ones let it go on.
+    const unread = () => Promise.reject(new HttpError(503, 'SIBLING_UNAVAILABLE', 'later'))
+    const waits = () => Promise.reject(new HttpError(404, 'SIBLING_NOT_OFFERED', 'a recovery waits'))
+    const cases: [string, GuardianFollow | null, () => Promise<GuardianFollow | null>, string][] = [
+      ['one was added', null, async () => follow, 'BRIDGE_STALE'],
+      ['it was taken off', follow, async () => null, 'BRIDGE_STALE'],
+      ['it is another one', follow, async () => ({ ...follow, add: [OLD], drop: [] }), 'BRIDGE_STALE'],
+      ['not read, with some', follow, unread, 'SIBLING_UNAVAILABLE'],
+      ['not read, with none', null, unread, 'SIBLING_UNAVAILABLE'],
+      ['the old one asked for something', follow, waits, 'SIBLING_NOT_OFFERED'],
+      ['none on both sides', null, async () => null, 'OK'],
+      ['the same ones', follow, async () => ({ ...follow }), 'OK'],
+    ]
+    for (const [name, first, then, want] of cases) {
+      for (const sent of [0, 1]) {
+        const x = world({})
+        x.bo.siblingGuardians = async () => (x.asked && x.sent.length >= sent ? then() : first)
+        const q = await x.bo.prepareSibling(ctx)
+        x.setHash(q.safeTxHash)
+        x.asked = true
+        const got = (await failed(x.bo.submitSibling(ctx, sign(q)))) ?? 'OK'
+        // Once it is deployed the approval is dropped: the row says so, and the second transaction never leaves.
+        expect([name, sent, got, x.sent.length]).toEqual([name, sent, want === 'OK' ? 'OK' : sent ? 'SIBLING_FAILED' : want, want === 'OK' ? 2 : sent])
+        // What the row keeps of them is what the same signature is sent again for.
+        if (want === 'OK') expect([name, x.journal().guardians]).toEqual([name, first ?? undefined])
+        if (sent && want !== 'OK') expect([name, x.journal().state, x.journal().l1Tx]).toEqual([name, 'failed', undefined])
+      }
+    }
+  }))
+
   // Spec 018 RC-14.
   test('otto/mamoru#613: made only while the home has what its set-up creates: asked at the prepare, and again under the lock as the last thing before', pinned(async () => {
     const failed = async (p: Promise<unknown>) => ((await p.then(() => null, (e) => e)) as HttpError | null)?.code ?? 'OK'
@@ -192,7 +244,7 @@ describe('sibling submit (a test A1 stack pinned on Ethereum)', () => {
       const p = await w.bo.prepareSibling(ctx)
       const held: string[] = []
       w.bo.ownerSetLock = (k) => (held.push(`${k} taken`), () => void held.push(`${k} let go`))
-      w.bo.siblingMayStart = async (c, made) => (held.push(`${c.accountKey} asked`), (say ?? w.unset)(c, made))
+      w.bo.siblingGuardians = async (c, at) => (held.push(`${c.accountKey} asked`), (say ?? w.unset)(c, at))
       expect(await failed(w.bo.prepareSibling(ctx))).toBe(want)
       expect([await failed(w.bo.submitSibling(ctx, sign(p))), w.sent, w.journal()]).toEqual([want, [], before])
       expect(held).toEqual(['k asked', 'k taken', 'k asked', 'k let go'])
@@ -205,12 +257,13 @@ describe('sibling submit (a test A1 stack pinned on Ethereum)', () => {
       const l1 = (w.bo as unknown as { l1: { getCode: () => Promise<Hex>; readContract: (a: { functionName: string }) => Promise<unknown> } }).l1
       const read = l1.readContract
       l1.getCode = async () => '0x60'
-      l1.readContract = async (a) => (a.functionName === 'getOwners' ? [...owners] : a.functionName === 'getThreshold' ? 1n : read(a))
-      const asked: [string, boolean][] = []
+      l1.readContract = async (a) => (a.functionName === 'getOwners' ? [...owners] : a.functionName === 'getThreshold' ? 1n : a.functionName === 'nonce' ? 4n : read(a))
+      const asked: [string, boolean, bigint][] = []
       const says = (ok: boolean) =>
-        void (w.bo.siblingMayStart = async (c, made) => {
-          asked.push([c.accountKey, made])
+        void (w.bo.siblingGuardians = async (c, { made, nonce }) => {
+          asked.push([c.accountKey, made, nonce])
           if (!ok) throw new HttpError(409, 'SIBLING_FILE_THERE', 'no')
+          return null
         })
       says(true)
       return { ...w, asked, says }
@@ -218,7 +271,7 @@ describe('sibling submit (a test A1 stack pinned on Ethereum)', () => {
     const w = there()
     const p = await w.bo.prepareSibling(ctx)
     w.setHash(p.safeTxHash)
-    expect([(await w.bo.submitSibling(ctx, sign(p))).state, w.sent, w.asked]).toEqual(['done', [ctx.address], [['k', true], ['k', true]]])
+    expect([(await w.bo.submitSibling(ctx, sign(p))).state, w.sent, w.asked]).toEqual(['done', [ctx.address], [['k', true, 4n], ['k', true, 4n]]])
     const no = there()
     const q = await no.bo.prepareSibling(ctx)
     const before = no.journal()
@@ -244,14 +297,38 @@ describe('sibling submit (a test A1 stack pinned on Ethereum)', () => {
       inside.approval = async (...a) => ({ ...(await approval(...a)), create: {} })
       inside.createFor = async () => void seen.push('signer')
       inside.relayer.send = async (tx, ...a) => (seen.push(tx.to.toLowerCase() === ctx.address.toLowerCase() ? 'enabled' : 'made'), send(tx, ...a))
-      w.bo.siblingMayStart = async (_, made) => {
+      w.bo.siblingGuardians = async (_, { made }) => {
         seen.push(made ? 'asked there' : 'asked')
         if (!left.shift()) throw new HttpError(404, 'SIBLING_NOT_OFFERED', 'no')
+        return null
       }
       const got = await w.bo.submitSibling(ctx, sign(p)).then(() => 'OK', (e) => (e as HttpError).code)
       expect([got, seen]).toEqual([want, [...order]])
       // Made and not enabled: it can be asked for again, and then it is one that is there.
       expect([want, w.journal().state]).toEqual([want, want === 'OK' ? 'done' : 'failed'])
+    }
+  }))
+
+  // Spec 018 RC-14.
+  test('otto/mamoru#613: the guardians it adds are kept with its nonce before its enable is sent, or it is not sent', pinned(async () => {
+    const FILE = getAddress(`0x5a7e${'f1'.repeat(18)}`) as Address
+    const follow: GuardianFollow = { module: RECOVERY_MODULE, enable: true, drop: [], add: [FILE] }
+    for (const [name, change, full, want] of [
+      ['kept', follow, false, [2, 'done', [['k', [FILE], 0n, 1]]]],
+      ['not kept', follow, true, [1, 'failed', [['k', [FILE], 0n, 1]]]],
+      ['none', null, false, [2, 'done', []]],
+    ] as const) {
+      const w = world({})
+      const kept: unknown[] = []
+      w.bo.siblingGuardians = async () => change
+      w.bo.siblingGuardiansSent = (...a) => {
+        kept.push([...a, w.sent.length])
+        if (full) throw new Error('ENOSPC')
+      }
+      const p = await w.bo.prepareSibling(ctx)
+      w.setHash(p.safeTxHash)
+      await w.bo.submitSibling(ctx, sign(p)).catch(() => {})
+      expect([name, w.sent.length, w.journal().state, kept]).toEqual([name, want[0], want[1], [...want[2]] as unknown[]])
     }
   }))
 

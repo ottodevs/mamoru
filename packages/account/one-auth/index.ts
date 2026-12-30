@@ -16,6 +16,7 @@ import { address, moduleRegistryAbi, multiSendCallOnlyAbi, safeAbi, safeProxyFac
 import { encodeGasCapsV2, encodeInitV4, GAS_CAPS_V2_BY_CHAIN, oneAuthV4Deployment, V4_CHAIN_BY_DOMAIN, V4_HOME_CHAINS, type GasCapsV2, type InitV4, type OneAuthV4Deployment } from '@mamoru/policy'
 import { accountSetup, counterfactualAddress, SAFE_PROXY_141_CREATION_CODE } from '../recovery/index.ts'
 import { multiSendCallOnly, OPERATION_DELEGATECALL, safeTxTypedData, type MultiSendCall, type SafeSetup, type WebAuthnSigner } from '../safe/index.ts'
+import { guardianFollowCalls } from '../guardian/change.ts'
 import { ATTESTATION_SCHEMA_UID, ownableValidatorInitData, permissionIdOf, uniActionRules, type SmartSessionStruct } from '../sessions/index.ts'
 
 // otto/mamoru#348: the one builder (and validator) of a V4 session batch, A1 shape.
@@ -518,13 +519,16 @@ export function buildMigrateV4(input: MigrateV4Input, registry: Registry): { saf
     }
   }
   const ownerCalls = adds.map((o) => ({ to: getAddress(input.safe), value: 0n, data: encodeFunctionData({ abi: safeAbi, functionName: 'addOwnerWithThreshold', args: [o, 1n] }) }))
+  // otto/mamoru#613 (RC-13): the home's guardians on the sibling, in the transaction that opens it to moves.
+  if (input.guardians && (input.step !== 1 || !isAddressEqual(getAddress(input.home), safe))) throw new Error('buildMigrateV4: guardians are set only on the Ethereum sibling')
+  const guardianCalls = input.guardians ? guardianFollowCalls(safe, input.guardians, registry) : []
   const extra = (input.transfers ?? []).map((t) => {
     if (!registry.entries.some((e) => e.kind === 'token' && isAddressEqual(e.address, t.token))) throw new Error(`buildMigrateV4: ${t.token} is not a token of the ${registry.chain} registry`)
     return { to: getAddress(t.token), value: 0n, data: encodeFunctionData({ abi: erc20TransferAbi, functionName: 'transfer', args: [getAddress(input.moveTo!), dec(t.amount, 'amount')] }) }
   })
   const nonce = dec(input.safeNonce, 'safeNonce')
   const attestData = keccak256(encodeAbiParameters([{ type: 'string' }, { type: 'address' }, { type: 'uint256' }], ['mamoru.v4.attest', safe, nonce]))
-  const tx = migrationTx({ account: safe, remove: input.removeIds, revoke: input.oldPermissionIds, noncesBefore: input.noncesBefore.map((n) => dec(n, 'noncesBefore')), session, deployment, attestData, extra: [...ownerCalls, ...extra], registry })
+  const tx = migrationTx({ account: safe, remove: input.removeIds, revoke: input.oldPermissionIds, noncesBefore: input.noncesBefore.map((n) => dec(n, 'noncesBefore')), session, deployment, attestData, extra: [...ownerCalls, ...guardianCalls, ...extra], registry })
   const safeTx: WireSafeTx = { to: tx.to, value: '0', data: tx.data, operation: tx.operation, safeTxGas: '0', baseGas: '0', gasPrice: '0', gasToken: ZERO, refundReceiver: ZERO, nonce: nonce.toString() }
   const safeTxHash = hashTypedData(safeTxTypedData(safe, input.chainId, { to: tx.to, value: 0n, data: tx.data, operation: tx.operation, nonce }))
   return { safeTx, safeTxHash, calls: tx.calls, permissionId: tx.permissionId }

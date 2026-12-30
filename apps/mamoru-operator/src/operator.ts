@@ -97,7 +97,7 @@ import { GUARDIAN_CHANGE_GAS, GuardianRelay, NOT_OFFERED, type GuardianAccount, 
 import { teamKeys, teamOf, teamSafeAt, teamSafeFor, type TeamSafe } from '@mamoru/account/team-safe'
 import type { TeamSafeReads } from './team-safe.ts'
 import { accountGuardians, accountSafe, type AccountGuardiansJson, type AccountSafeJson } from '@mamoru/account/guardian/every-safe'
-import { inPower, readGuardian, readRecoveryWait, RecoveryModuleCodeError, recoveryModulePin, RECOVERY_MODULE, waitText, type GuardianClient, type GuardianRead, type GuardianStatusJson, type RecoveryRequest, setUpWaitSeconds, socialRecoveryModuleAbi } from '@mamoru/account/guardian'
+import { inPower, readGuardian, readRecoveryWait, RecoveryModuleCodeError, recoveryModulePin, RECOVERY_MODULE, waitText, type GuardianClient, type GuardianRead, type GuardianStatusJson, type RecoveryRequest, setUpWaitSeconds, socialRecoveryModuleAbi, type GuardianFollow } from '@mamoru/account/guardian'
 import { alsoDenied, endInEvents, endKnown, landings, moduleProblem, openEntry, ownersAgainst, RECOVERY_EVENTS_UNMARKED_S, RecoveryEvents, RECOVERY_FINAL_ASK_MS, reportedEntry, stepWatch, undoEnd, watchedModule, watchMany, watchOne, type EndBlock, type RecoveriesView, type RecoveryEnd, type WatchedRecovery, type SafeModules, type WatchEvent, type WatchRead } from './recovery-watch.ts'
 import { prepareRemoteGuardian, remoteGuardianAtProvision, remoteGuardianHeld, RemoteGuardianError, submitRemoteGuardian, type RemoteGuardianPorts, type RemoteGuardianView } from './remote-guardian.ts'
 import { GuardianRecoveryRelay, RECOVERS_EVERY_SAFE, RECOVERY_FINAL_LATE_MS, RECOVERY_NOT_BOUND_EVERY_MS, RECOVERY_OPEN_EVERY_S, RECOVERIES_AT_ONCE, RECOVERY_NONCE_LOST_MS, RECOVERY_PASS_LATE_EVERY_MS, RECOVERY_PASS_LATE_MS, RECOVERY_UNSETTLED_MS, type Finalize, type RecoveryPrepareBody, type RecoveryRecord, type RecoveryRequested, type RecoveryRetry, type RecoveryStep, type RecoveryToSign, type SeenAt, type TxStatus } from './guardian-recovery.ts'
@@ -2295,10 +2295,10 @@ export class Operator {
   /** #309 / #333: the account may have a V4 sibling on Ethereum: it is in the one-authorization scope (BridgeOut asks). */
   siblingInScope(ctx: AccountContext): boolean {
     const acc = this.store.state.accounts[ctx.accountKey]
-    // otto/mamoru#512: no Ethereum sibling for a home with a recovery guardian relayed after creation (it would hold none).
-    // A guardian set in the setup at creation is in the sibling's own setup (the same initializer), so it is carried.
-    // One whose creation file left the home has its own gate, before Mamoru starts there (siblingMayStart): one it runs goes on.
-    return !!acc && this.oneAuthOnly(acc) && !acc.guardian
+    // otto/mamoru#512: no Ethereum sibling for a home with a recovery guardian relayed after creation (it would hold none), until its set-up
+    // can add it (siblingGuardians). One set in the setup at creation is in the sibling's own setup (the same initializer), so it is carried.
+    // One whose creation file left the home has its own gate, before Mamoru starts there (siblingGuardians): one it runs goes on.
+    return !!acc && this.oneAuthOnly(acc) && (!acc.guardian || this.everySafe)
   }
 
   /**
@@ -2307,6 +2307,7 @@ export class Operator {
    * leaves one, and that Safe is not made. When the read cannot tell, that is kept too (`creationFileUnsure`), for Monad, which asks no
    * provider. One that is there (`made`) is not made here, and Mamoru starts on it only if that file has no power
    * there either, by two providers of Ethereum. Asked only of an account created with a file, before Mamoru is let in there: one it runs already goes on.
+   * It is the answer while a set-up adds no guardian there (siblingGuardians).
    */
   async siblingMayStart({ accountKey }: { accountKey: string }, made: boolean): Promise<void> {
     const no = () => new HttpError(404, 'SIBLING_NOT_OFFERED', 'Mamoru on Ethereum is not available for this account yet')
@@ -2325,23 +2326,48 @@ export class Operator {
     if (!acc.creationFileLeft) {
       const home = await now(acc, 'home')
       // A home that is not made yet starts with it.
-      if (home.kind === 'none') return
-      const keep = (mark: 'creationFileLeft' | 'creationFileUnsure' | null) => {
-        delete acc.creationFileUnsure
-        if (mark) acc[mark] = true
-        this.saveRecord(acc)
-      }
-      if (has(home)) return acc.creationFileUnsure && keep(null)
-      if (two(home)) {
-        keep('creationFileUnsure')
-        throw no()
-      }
-      keep('creationFileLeft')
+      if (home.kind === 'none' && acc.creationFileUnsure) throw unread()
+      if (home.kind === 'none' || this.noteCreationFile(acc, home)) return
+      if (acc.creationFileUnsure) throw no()
     }
     if (!made) throw no()
     const there = await now(acc, 'sibling')
     if (there.kind === 'none') throw unread()
     if (has(there) || two(there)) throw new HttpError(409, 'SIBLING_FILE_THERE', 'Mamoru did not start on Ethereum for your account, and nothing was changed there')
+  }
+
+  /**
+   * RC-14: whether the home, as two providers read it, has the file of the creation. That it left is kept for good, for what asks nobody
+   * (guardianBlocksRemote). The guardians of one module are read, so with two of them on it may be on the other: that is kept until a
+   * later read settles it. Which one is later goes by the Safe's nonce and not by which answers last: a module that goes on or off and a
+   * file that is taken off spend one each, and not every caller holds the owner-set lock.
+   */
+  private noteCreationFile(acc: AccountState, home: Extract<GuardianRead, { kind: 'safe' }>): boolean {
+    const has = inPower(home).some((g) => isAddressEqual(g, acc.ctx.guardian as Address))
+    const doubt = acc.creationFileUnsure
+    if (has) {
+      if (!doubt) return true
+      if (home.nonce <= BigInt(doubt.nonce ?? 0)) return false
+      delete acc.creationFileUnsure
+    } else if (home.recoveryModulesOn.length > 1) {
+      if (!this.doubtCreationFile(acc, home.nonce)) return false
+    } else this.creationFileGone(acc)
+    this.saveRecord(acc)
+    return has
+  }
+
+  /** It left the home, and that is for good: there is no doubt any more. */
+  private creationFileGone(acc: AccountState): true {
+    acc.creationFileLeft = true
+    delete acc.creationFileUnsure
+    return true
+  }
+
+  /** Two recovery modules are on at the home at this nonce, and the file is not on the one that is read. Answers whether that is new. */
+  private doubtCreationFile(acc: AccountState, nonce: bigint): boolean {
+    if (acc.creationFileUnsure && nonce <= BigInt(acc.creationFileUnsure.nonce ?? 0)) return false
+    acc.creationFileUnsure = { nonce: nonce.toString() }
+    return true
   }
 
   /**
@@ -3192,8 +3218,8 @@ export class Operator {
    * and the team's Safe this account can be offered. A guardian nobody has shown to be the account's goes nowhere, and neither does
    * anything beside one.
    */
-  private async homeGuardians(acc: AccountState): Promise<HomeGuardians> {
-    const r = await this.guardiansConfirmed(acc, 'home')
+  private async homeGuardians(acc: AccountState, read?: Exclude<GuardianRead, { kind: 'unread' }>): Promise<HomeGuardians> {
+    const r = read ?? (await this.guardiansConfirmed(acc, 'home'))
     if (r.kind === 'none' || !r.guardians.length) throw new HttpError(409, 'GUARDIAN_HOME_FIRST', 'set it up on Base first')
     if (r.requests.length) throw new HttpError(409, 'RECOVERY_PENDING', 'a recovery is waiting on your account on Base: cancel it first')
     if (!r.moduleEnabled || r.recoveryModulesOn.length !== 1 || r.guardianThreshold !== 1n) throw new HttpError(409, 'GUARDIAN_BLOCKED', 'the recovery of your account on Base is not as Mamoru leaves it: nothing was prepared')
@@ -3205,6 +3231,67 @@ export class Operator {
     const team = offered && r.guardians.some((g) => isAddressEqual(g, offered.address)) ? offered.address : null
     if (!keys.length && !team) throw new HttpError(409, 'TEAM_NOT_OFFERED', NOT_OFFERED)
     return { file: keys.length ? file : null, team }
+  }
+
+  /**
+   * RC-13: what leaves the account's Safe on Ethereum with the guardians its home has, read on both now. It goes in the
+   * transaction that sets that Safe up, so no money passes through a Safe without them. Null: nothing to add. Asked at the
+   * prepare, and again under the owner-set lock before each send. What the home has goes by two independent providers. `made`:
+   * that Safe is there already. `nonce`: the one of it that the set-up spends.
+   */
+  async siblingGuardians({ accountKey }: { accountKey: string }, { made, nonce }: { made: boolean; nonce: bigint }): Promise<GuardianFollow | null> {
+    // Until every operator recovers every Safe a set-up adds none and takes none off.
+    if (!this.everySafe) return this.siblingMayStart({ accountKey }, made).then(() => null)
+    const acc = this.store.state.accounts[accountKey]
+    if (!acc || !this.siblingInScope(acc.ctx)) throw new HttpError(404, 'SIBLING_NOT_OFFERED', 'Mamoru on Ethereum is not available for this account yet')
+    const tag = `${acc.accountKey.slice(0, 8)} ${acc.ctx.address}`
+    const unread = () => new HttpError(503, 'SIBLING_UNAVAILABLE', 'your recovery method could not be read just now, try again in a minute')
+    const refused = (e: unknown): never => {
+      const known = e instanceof HttpError || e instanceof BackupOwnerRefusal
+      if (known && e.status !== 503) return notOffered(e.message)
+      throw known ? unread() : e
+    }
+    const notOffered = (why: string): never => {
+      logErr(`[guardian] ${tag}: no set-up on Ethereum, which would not have the guardians of its home:`, why)
+      throw new HttpError(404, 'SIBLING_NOT_OFFERED', 'Mamoru on Ethereum is not available for this account yet')
+    }
+    const created = (acc.ctx.guardian ?? null) as Address | null
+    const r = await this.guardiansConfirmed(acc, 'home').catch(refused)
+    const home = r.kind === 'safe' ? r : null
+    const among = (g: string, list: readonly Address[]) => list.some((x) => isAddressEqual(x, g as Address))
+    // RC-14: a file of the creation that was taken off elsewhere left no mark. This read leaves it.
+    if (home && created && !acc.creationFileLeft) this.noteCreationFile(acc, home)
+    // The guardians of one module are read: what a second one holds is not known, so nothing goes by it.
+    if (home && home.recoveryModulesOn.length > 1) return notOffered('two recovery modules are on at home')
+    // What is on record is not there: its set-up is on its way, or those nodes are behind.
+    if ((acc.guardian && !(home && among(acc.guardian.address, home.guardians))) || (!home && creationFileOff(acc))) throw unread()
+    if (home?.guardians.length) {
+      const goes = await this.homeGuardians(acc, home).catch(refused)
+      if (home.guardians.some((g) => ![goes.file, goes.team].some((x) => x && isAddressEqual(x, g)))) return notOffered("the team's Safe there is not offered any more")
+      await this.refuseLeftFile(acc, goes.file, ['sibling'], nonce).catch(refused)
+    }
+    return this.siblingGuardianRelay()
+      .follow(getAddress(acc.ctx.address) as Address, home, created)
+      .catch(refused)
+  }
+
+  /** RC-14: that set-up is about to be sent with these guardians and this nonce of that Safe: they are on its list, on disk, or nothing is sent. */
+  siblingGuardiansSent(accountKey: string, guardians: readonly Address[], nonce: bigint): void {
+    const acc = this.store.state.accounts[accountKey]
+    if (!acc) throw new Error('the account of this set-up is not known here')
+    this.keep(acc, () => {
+      const was = acc.filesHad
+      for (const g of guardians) this.noteSent(acc, ETHEREUM_CHAIN_ID, acc.ctx.address, g, nonce)
+      return acc.filesHad !== was
+    })
+  }
+
+  /** RC-14: the set-up of the Safe on Ethereum ran in `block` with these guardians: that Safe has had them. */
+  siblingGuardiansSet(accountKey: string, guardians: readonly Address[], block: number): void {
+    const acc = this.store.state.accounts[accountKey]
+    if (!acc) return
+    this.noteFiles(acc, ETHEREUM_CHAIN_ID, acc.ctx.address, guardians)
+    this.guardiansChanged(acc, ETHEREUM_CHAIN_ID, block)
   }
 
   /** What stops a change of the guardians on Ethereum that this process knows without reading anything, or null. */
@@ -3315,8 +3402,9 @@ export class Operator {
     // A home holds its creation file from its first block. Once it is gone, a key there again is one that was found. Taking it off is
     // an owner's transaction, and every module has to have said what it holds.
     const said = status.modulesNotRead === undefined && BigInt(status.nonce) > 0n
-    const left = !!created && said && !acc.ctx.remote && !acc.creationFileLeft && !at.some((g) => isAddressEqual(g as Address, created as Address))
-    if (left) acc.creationFileLeft = true
+    const off = !!created && said && !acc.ctx.remote && !acc.creationFileLeft && !at.some((g) => isAddressEqual(g as Address, created as Address))
+    // With a second recovery module on it may be on that one (noteCreationFile). This is the word of one node, so it takes no doubt away.
+    const left = off && (status.moduleProblem?.several ? this.doubtCreationFile(acc, BigInt(status.nonce)) : this.creationFileGone(acc))
     const on = created && !(this.everySafe && acc.creationFileLeft) ? at.filter((g) => this.isTeam(g)) : at
     const rec = acc.guardian
     // One that signed at Mamoru is recorded on any account, also on one created with another file.
@@ -3646,7 +3734,7 @@ export class Operator {
       const onSend = ({ guardian }: { guardian: Address | null }) => this.keep(acc, () => !!guardian && this.noteFiles(acc, this.cfg.chainId, live.safe, [guardian]))
       const landed = (block: number) => {
         // Also when the Safe cannot be read after it: from here on no Safe is made on another network with that file.
-        if (acc.ctx.guardian && isAddressEqual(going, acc.ctx.guardian as Address)) acc.creationFileLeft = true
+        if (acc.ctx.guardian && isAddressEqual(going, acc.ctx.guardian as Address)) this.creationFileGone(acc)
         this.guardiansChanged(acc, this.cfg.chainId, block)
       }
       const done = await this.guardianRelay().submit(this.removing(acc, live, 'home'), 'remove', body, onSend, undefined, { landed }).catch((e) => this.backupRefusal(e))
