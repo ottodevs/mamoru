@@ -62,7 +62,9 @@ Set in the operator env file, read at boot. Labels are host-free: the provider's
   nothing was asked, the request fails with JSON-RPC -32002, `history read capped for <purpose> on <label> until
   <hour>` (spent for now) or `... more than the whole window ...; never read from it`. When providers before it were
   asked and failed, their own error is returned. Never an empty list: the scan and the search stay where they were
-  and ask again at their next run. One journal line per provider per hour; `/metrics` `rpc.historyCapped` counts the ranges the cap kept from a
+  and ask again at their next run. The search asks for a page that was refused as too wide, or that failed, ten times
+  narrower, down to 1,000 blocks; so its ranges of four requests or fewer are counted too, 40 an hour on each provider,
+  apart from its history and whatever the setting. A fork on this machine is never capped. One journal line per provider per hour; `/metrics` `rpc.historyCapped` counts the ranges the cap kept from a
   provider. The windows live in memory: a restart opens new ones.
 - **Spread.** A read pinned to a block, and `eth_blockNumber`, start at a trusted provider drawn by weight among those
   not cooling. A read pinned to block N starts only at a provider that has shown block N (its head, or a block it

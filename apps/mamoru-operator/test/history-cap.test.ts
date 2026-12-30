@@ -11,7 +11,7 @@ import { CLOCK_TOLERANT } from '../src/block-clock.ts'
 import { startRpcProxy } from '../src/rpc-proxy.ts'
 import { STRANDED_PAGE_BLOCKS } from '../src/stranded.ts'
 import { scanStep, SCAN_VERSION, type PrincipalScan, type RawLog, type ScanDeps } from '../src/principal-scan.ts'
-import { HISTORY_CAP_REQUESTS, HISTORY_CAPPED, HISTORY_CAPPED_CODE, HISTORY_PURPOSES, HistoryCap, historyCapFor, historyCapFromEnv, historyCapped, historyTooWide, isHistory } from '../src/history-cap.ts'
+import { HISTORY_CAP_REQUESTS, HISTORY_CAPPED, HISTORY_CAPPED_CODE, HISTORY_PURPOSES, HistoryCap, NEAR_CAP_REQUESTS, historyCapFor, historyCapFromEnv, historyCapped, historyTooWide, isHistory } from '../src/history-cap.ts'
 
 // Synthetic endpoints. UP: an upstream with a monthly budget (Base: infura.io in MAMORU_RPC_MONTHLY_BUDGET), 10 blocks a
 // request here. BEFORE: a keyless node with no known range, ordered before UP for a wide range (one request). AFTER: a
@@ -89,7 +89,7 @@ describe('the history cap (unit)', () => {
     expect(cap.until(t)).toBe(Date.UTC(2026, 11, 21, 11))
     expect(cap.take('principal', 'infura.io', 10n, Date.UTC(2026, 11, 21, 11))).toBe('ok')
     // A clock stepped back an hour does not hand the old window back.
-    expect(cap.take('principal', 'infura.io', 1n, t)).toBe('spent')
+    expect(cap.take('principal', 'infura.io', 5n, t)).toBe('spent')
     expect(cap.firstCapped('principal', 'infura.io', Date.UTC(2026, 11, 21, 11))).toBe(true)
     expect(cap.firstCapped('principal', 'infura.io', Date.UTC(2026, 11, 21, 11))).toBe(false)
     expect(() => new HistoryCap({ requests: 2.5, purposes: BASE })).toThrow()
@@ -115,12 +115,14 @@ describe('the history cap (unit)', () => {
     expect([BASE, MONAD]).toEqual([{ principal: 'quota', stranded: 'every' }, { stranded: 'every' }])
     const [base, monad] = [BASE, MONAD].map((purposes) => new HistoryCap({ requests: 10, purposes })) as [HistoryCap, HistoryCap]
     const quota = [() => true, () => false]
-    expect(quota.map((q) => base.binds('principal', q))).toEqual([true, false])
-    expect(quota.map((q) => monad.binds('principal', q))).toEqual([false, false])
-    for (const cap of [base, monad]) expect(quota.map((q) => cap.binds('stranded', q))).toEqual([true, true])
+    expect(quota.map((q) => base.binds('principal', 5n, q))).toEqual([true, false])
+    expect(quota.map((q) => monad.binds('principal', 5n, q))).toEqual([false, false])
+    // What is no history is counted for the search alone.
+    expect(base.binds('principal', 4n, () => true)).toBe(false)
+    for (const cap of [base, monad]) for (const n of [1n, 5n]) expect(quota.map((q) => cap.binds('stranded', n, q))).toEqual([true, true])
     const others = [...CLOCK_TOLERANT, ...COMPONENTS, 'unlabelled'].filter((c) => c !== 'principal' && c !== 'stranded') as Component[]
     expect(others.length).toBeGreaterThan(20)
-    for (const c of others) for (const cap of [base, monad]) expect(cap.binds(c, () => true)).toBe(false)
+    for (const c of others) for (const cap of [base, monad]) expect(cap.binds(c, 5n, () => true)).toBe(false)
   })
 
   test('a page of the search for a lost op is history for every provider that serves it: capped, and on Infura still within an hour', () => {
@@ -129,6 +131,17 @@ describe('the history cap (unit)', () => {
     // Infura takes 10,000 blocks of Base a request, as drpc.org does; Monad's nodes 100, or 1,000.
     expect(isHistory(on(8453, 10_000n)) && on(8453, 10_000n) * 4n <= cap).toBe(true)
     for (const range of [100n, 1_000n]) expect(on(143, range)).toBeGreaterThan(cap)
+  })
+
+  test('ranges that are no history have their own count: neither starves the other, and a cap of 0 leaves them', () => {
+    const cap = new HistoryCap({ requests: 10, purposes: MONAD })
+    const t = Date.UTC(2026, 11, 30, 10)
+    expect(cap.take('stranded', 'infura.io', 10n, t)).toBe('ok')
+    for (let i = 0; i < NEAR_CAP_REQUESTS / 4; i++) expect(cap.take('stranded', 'infura.io', 4n, t)).toBe('ok')
+    expect([1n, 5n].map((n) => cap.take('stranded', 'infura.io', n, t))).toEqual(['spent', 'spent'])
+    expect(cap.take('stranded', 'infura.io', 1n, t + 3_600_000)).toBe('ok')
+    const none = new HistoryCap({ requests: 0, purposes: MONAD })
+    expect([5n, 4n].map((n) => none.take('stranded', 'infura.io', n, t))).toEqual(['too_wide', 'ok'])
   })
 
   test('a capped refusal is recognised by its code and words however deep a client wrapped it; the words alone, or a provider failure, are not one', () => {
@@ -322,6 +335,36 @@ describe('the proxy caps the principal scan\'s history on every provider with a 
       expect((await getLogs(proxy, 'stranded', 1_200, 1_249)).result).toEqual([])
       expect((await getLogs(proxy, 'operator', 1_200, 1_299)).result).toEqual([])
       expect(c.logsCalls).toEqual({ [UP]: 35 })
+      // The last blocks of one that waits are served with that window spent, and have an end of their own.
+      for (let i = 0; i < NEAR_CAP_REQUESTS; i++) expect((await getLogs(proxy, 'stranded', 2_000 + i, 2_000 + i)).result).toEqual([])
+      expect(historyCapped((await getLogs(proxy, 'stranded', 2_100, 2_100)).error)).toBe(true)
+      expect(c.logsCalls).toEqual({ [UP]: 35 + NEAR_CAP_REQUESTS })
+    } finally {
+      proxy.stop()
+    }
+  })
+
+  test('a fork on this machine is no provider: its reads are not counted', async () => {
+    const c = chain()
+    const proxy = startRpcProxy('http://127.0.0.1:18545', { fetch: c.fetch, trusted: [], fallbacks: [], logRanges: {}, hypersync: null, budget: null, historyCap: { requests: 0, purposes: BASE, windowMs: ONE_WINDOW } })
+    try {
+      for (let i = 0; i < NEAR_CAP_REQUESTS + 5; i++) expect((await getLogs(proxy, 'stranded', 1_000, 2_000)).result).toEqual([])
+    } finally {
+      proxy.stop()
+    }
+  })
+
+  test('with HyperSync away, the search on Monad still reads faster than the chain grows, from one node of 1,000 blocks a request', async () => {
+    const c = chain()
+    const proxy = startRpcProxy('https://rpc2.monad.xyz', { fetch: c.fetch, trusted: [], fallbacks: ['https://monad-mainnet.drpc.org'], logRanges: { 'monad.xyz': 1_000, 'drpc.org': 10 }, hypersync: null, budget: null, historyCap: { ...historyCapFor(143, {})!, windowMs: ONE_WINDOW } })
+    try {
+      // The page and the two narrower ones it goes down by (stranded.ts).
+      const [page, tenth, hundredth] = [1, 10, 100].map((by) => Number(STRANDED_PAGE_BLOCKS[143]) / by) as [number, number, number]
+      for (const n of [page, tenth]) expect(historyTooWide((await getLogs(proxy, 'stranded', 1, n)).error)).toBe(true)
+      let read = 0
+      while ((await getLogs(proxy, 'stranded', read + 1, read + hundredth)).result) read += hundredth
+      expect(read).toBe(40_000)
+      expect(read).toBeGreaterThan(3 * (3_600 / 0.3))
     } finally {
       proxy.stop()
     }

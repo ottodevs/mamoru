@@ -6,6 +6,7 @@ import { numberToHex } from 'viem'
 import { sessionNonceKey } from '@mamoru/account/sessions'
 import { SIGN_WITHIN_MS } from '@mamoru/scenarios/driver/journal.ts'
 import { dueOf, unknownOp, unsettledOps } from '../src/hold-book.ts'
+import { HISTORY_CAPPED, HISTORY_CAPPED_CODE, HISTORY_TOO_WIDE } from '../src/history-cap.ts'
 import { collapseFailed, Operator } from '../src/operator.ts'
 import { currentScope, scoped } from '../src/rpc-scope.ts'
 import type { StoredOp } from '../src/state.ts'
@@ -445,6 +446,42 @@ describe('the search (point 3)', () => {
     const done = w.chain.pages.length
     await w.look()
     expect(w.chain.pages[done]![0]).toBe(w.chain.pages[done - 1]![1] + 1n)
+  })
+  test('a page refused as too wide, or that no node serves whole, is asked again in narrower ones: what landed is found', async () => {
+    for (const why of [{ code: HISTORY_CAPPED_CODE, message: `${HISTORY_CAPPED}: 1000 requests, ${HISTORY_TOO_WIDE} of 40` }, { code: -32000, message: 'block range is too wide' }]) {
+      const { w, sent } = long(0.5)
+      const at = Number(w.chain.final) - 500
+      w.receipt('0xb1', at, w.chain.engine++, { hash: OWN })
+      const c = w.op.client as { getLogs: (q: { fromBlock: bigint; toBlock: bigint }) => Promise<unknown> }
+      const read = c.getLogs
+      const refused: bigint[] = []
+      c.getLogs = async (q) => {
+        const span = q.toBlock - q.fromBlock + 1n
+        if (span > 10_000n) throw (refused.push(span), Object.assign(new Error(why.message), why))
+        return read(q)
+      }
+      for (let i = 0; i < 12 && !sent.stranded?.seen; i++) await w.look()
+      w.later()
+      expect(await w.look()).toBe(1)
+      expect(sent).toMatchObject({ state: 'confirmed', block: at })
+      expect(refused.length).toBeGreaterThan(0)
+      expect(gaps(w.chain.pages)).toEqual([])
+    }
+  })
+  test('one refused because the hour is spent is not asked again in that pass, nor one of 1,000 blocks', async () => {
+    const spent = Object.assign(new Error(`${HISTORY_CAPPED} for stranded on infura.io until 12:00`), { code: HISTORY_CAPPED_CODE })
+    for (const [e, asked] of [[spent, 1], [new Error('no provider'), 3]] as const) {
+      const { w, sent } = long(2)
+      const c = w.op.client as { getLogs: (q: { fromBlock: bigint; toBlock: bigint }) => Promise<unknown> }
+      const spans: bigint[] = []
+      c.getLogs = async (q) => {
+        spans.push(q.toBlock - q.fromBlock + 1n)
+        throw e
+      }
+      expect(await quiet(w.look)).toBe(0)
+      expect(spans).toEqual([100_000n, 10_000n, 1_000n].slice(0, asked))
+      expect(sent).toMatchObject(untouched)
+    }
   })
   test('where it stopped is not on the chain any more: it starts over', async () => {
     const { w, sent } = long(2)

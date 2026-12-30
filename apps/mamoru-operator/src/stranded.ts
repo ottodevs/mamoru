@@ -13,6 +13,7 @@
 import { concat, encodeFunctionData, formatLog, isAddressEqual, isHash, keccak256, numberToHex, parseAbiItem, parseEventLogs, stringToHex, TransactionReceiptNotFoundError, zeroAddress, type Address, type Hex, type Log, type PublicClient, type RpcLog } from 'viem'
 import { address, entryPointV07Abi, nonfungiblePositionManagerAbi, type Registry } from '@mamoru/registry'
 import type { OpRecord } from '@mamoru/scenarios/driver/journal.ts'
+import { historyCapped, historyTooWide } from './history-cap.ts'
 import type { StoredOp } from './state.ts'
 
 const USER_OPERATION_EVENT = parseAbiItem('event UserOperationEvent(bytes32 indexed userOpHash, address indexed sender, address indexed paymaster, uint256 nonce, bool success, uint256 actualGasCost, uint256 actualGasUsed)')
@@ -28,9 +29,16 @@ const LOST_WAIT_MS = 86_400_000
 /**
  * Blocks per eth_getLogs, 1,000 unless listed: what HyperSync reads in one request within its time (measured 30 Dec for this
  * event of one sender: about 18,000 blocks of Base a second, 35 million of Monad in nine). A provider needs ten requests for
- * the one of Base, and more than its hour for the one of Monad: the history cap holds them (`stranded`, history-cap.ts).
+ * the one of Base, and more than its hour for the one of Monad: the history cap holds them (`stranded`, history-cap.ts), and
+ * the search goes on with narrower ones.
  */
 export const STRANDED_PAGE_BLOCKS: Readonly<Record<number, bigint>> = { 8453: 100_000n, 143: 1_000_000n }
+/**
+ * The narrowest page. One that fails is asked again ten times narrower, down to this: with HyperSync away the cap refuses a wide
+ * one for ever, and a node may serve in parts what it refuses whole. At 10,000 blocks a node of 1,000 a request reads 40,000 of
+ * Monad an hour under the cap, and the chain makes 12,000.
+ */
+const LEAST_PAGE = 1_000n
 /** How close to the time an op was signed its search begins, in blocks: each halving is one block header. */
 const START_WITHIN = 10_000n
 /**
@@ -242,7 +250,7 @@ export async function strandedVerdict(p: Asked): Promise<Verdict> {
     const not = await begun()
     return unknown(not === undefined ? why : `${why}; first count not confirmed by two providers: ${not}`)
   }
-  const chunk = STRANDED_PAGE_BLOCKS[p.chainId] ?? 1_000n
+  let chunk = STRANDED_PAGE_BLOCKS[p.chainId] ?? LEAST_PAGE
   const since = p.since || 1n
   const stored = Date.parse(row.updatedAt)
   // The time of a row moves with each change of its code: it is when it was signed only while it still says so.
@@ -309,7 +317,12 @@ export async function strandedVerdict(p: Asked): Promise<Verdict> {
         p.pages.left--
         const stop = firstFinal !== undefined && done.to < firstFinal ? firstFinal : view.number
         const next = { to: done.to + chunk < stop ? done.to + chunk : stop, lanes: { ...done.lanes }, logs: done.logs }
-        const page = await client.getLogs({ address: entryPoint, event: USER_OPERATION_EVENT, args: { sender: p.account }, fromBlock: done.to + 1n, toBlock: next.to, strict: true })
+        const page = await client.getLogs({ address: entryPoint, event: USER_OPERATION_EVENT, args: { sender: p.account }, fromBlock: done.to + 1n, toBlock: next.to, strict: true }).catch((e) => {
+          // A provider's hour is spent: the next one takes this same page.
+          if (next.to - done.to <= LEAST_PAGE || (historyCapped(e) && !historyTooWide(e))) throw e
+          chunk = (next.to - done.to) / 10n > LEAST_PAGE ? (next.to - done.to) / 10n : LEAST_PAGE
+        })
+        if (!page) continue
         for (const l of page.toSorted((a, b) => Number(a.blockNumber - b.blockNumber) || a.logIndex - b.logIndex)) {
           if (!isAddressEqual(l.address, entryPoint) || l.removed || !isAddressEqual(l.args.sender, p.account)) throw new Error(`UserOperationEvent of ${l.args.sender} by ${l.address}, not asked for`)
           if (l.blockNumber <= done.to || l.blockNumber > next.to || !(await settled(l))) throw new Error(`a log of block ${l.blockNumber}, asked from ${done.to + 1n} to ${next.to}`)

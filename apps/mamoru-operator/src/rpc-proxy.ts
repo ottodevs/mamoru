@@ -442,9 +442,9 @@ export type RpcProxyOptions = {
   /**
    * otto/mamoru#608: the history cap (history-cap.ts). A provider with a quota (a budget in the counters, #601, or a keyed
    * fallback), wherever it sits (upstream, trusted, fallback), spends at most this many requests on history ranges per
-   * capped purpose (HISTORY_PURPOSES: the principal scan) per window; one that cannot take a range ends the walk over the providers,
+   * capped purpose (HISTORY_PURPOSES) per window, and the search for a lost op on any provider; one that cannot take a range ends the walk over the providers,
    * and the read fails (never an empty list). Absent or null: no cap (the side proxies, tests). The boot passes
-   * historyCapFor(chain) to the main proxy: Base only.
+   * historyCapFor(chain) to the main proxy: Base and Monad. A loopback upstream (a fork) is never capped.
    */
   historyCap?: HistoryCapConfig | null
   /** Review of #398: an eth_getLogs request's deadline (default LOGS_REQUEST_MS, 50 s). */
@@ -810,7 +810,7 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
     const now = Date.now()
     const bound = logProviders.filter((p) => quotaBound(p.url, now))
     console.log(`[rpc] ${proxyName}: history cap ${historyCap.requests} requests an hour for ${Object.entries(historyCap.purposes).map(([p, on]) => (on === 'every' ? `${p} on every provider` : `${p} on ${bound.map((b) => labelOf(b.url)).join(', ') || 'no provider'}`)).join('; ')}`)
-    if (!local && !quotaBound(upstream, now)) console.warn(`[rpc] ${proxyName}: the upstream ${labelOf(upstream)} has no budget (MAMORU_RPC_MONTHLY_BUDGET): its history reads are not capped`)
+    if (!local && !quotaBound(upstream, now)) console.warn(`[rpc] ${proxyName}: the upstream ${labelOf(upstream)} has no budget (MAMORU_RPC_MONTHLY_BUDGET): history reads capped by quota are not capped on it`)
     for (const p of bound) if (!Number.isFinite(p.logRange)) console.warn(`[rpc] ${proxyName}: ${labelOf(p.url)} has no known log range (MAMORU_LOG_RANGES): every range counts as one request there, never history`)
   }
   async function post(url: string, body: unknown, timeoutMs = providerTimeoutMs): Promise<{ status: number; json: any; retryAfter: string | null }> {
@@ -1303,7 +1303,7 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
           break
         }
         // Charged on every pass: each is that many requests.
-        if (historyCap?.binds(component, () => quotaBound(p.url, capAt)) && isHistory(x.n)) {
+        if (!(local && p.url === upstream) && historyCap?.binds(component, x.n, () => quotaBound(p.url, capAt))) {
           const now = Date.now()
           const took = historyCap.take(component, label, x.n, now)
           if (took !== 'ok') {

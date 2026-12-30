@@ -6,7 +6,9 @@
 // Scope (review rounds 1 and 2 of #629, the smallest correct version):
 // - The search for what became of a lost engine op (`stranded`, stranded.ts), on Base's and on Monad's main proxy, and on
 //   every provider there, with a quota or not. On 29 Dec it read 25 million blocks of Base 10,000 at a time: 34,000
-//   requests in two hours, and Infura's day was spent. It can wait: a refused page leaves the search where it was.
+//   requests in two hours, and Infura's day was spent. It can wait: a refused page leaves the search where it was. It
+//   narrows a page that is refused, so its ranges that are no history are counted too, NEAR_CAP_REQUESTS an hour, apart: the
+//   last blocks of a withdrawal that waits are never behind an old search, and no narrowing steps around the cap.
 // - The principal scan, on Base's main proxy only, on a provider with a quota: fixed 500k-block windows (principal-scan.ts SCAN_WINDOW_BLOCKS), 50
 //   requests each on Infura's 10,000, never narrowed on a refusal. Engine reviews, owner operations, reconciliation,
 //   bridges and every other decision or action path are never capped (an engine's closing read after a catch-up is
@@ -31,6 +33,8 @@ import type { Component } from './metrics.ts'
 export const HISTORY_RANGE_REQUESTS = 4n
 /** Requests a provider with a quota may spend on history per purpose per window, by default (MAMORU_HISTORY_CAP). */
 export const HISTORY_CAP_REQUESTS = 40
+/** And on ranges that are no history, for a purpose capped on every provider. Fixed: at MAMORU_HISTORY_CAP=0 it is all it has. */
+export const NEAR_CAP_REQUESTS = 40
 /** The window the cap counts in: a clock hour. */
 export const HISTORY_CAP_WINDOW_MS = 3_600_000
 /** The words every capped refusal carries. */
@@ -94,7 +98,7 @@ export function historyCapped(e: unknown): boolean {
   return links.some((x) => x.code === HISTORY_CAPPED_CODE) && says(links, HISTORY_CAPPED)
 }
 
-/** Whether it is one a later window takes (spent for now), not one wider than any window. */
+/** Whether it is one wider than any window, not one a later window takes (spent for now). */
 export function historyTooWide(e: unknown): boolean {
   return historyCapped(e) && says(chainOf(e), HISTORY_TOO_WIDE)
 }
@@ -113,10 +117,10 @@ export class HistoryCap {
     this.windowMs = cfg.windowMs !== undefined && cfg.windowMs > 0 ? cfg.windowMs : HISTORY_CAP_WINDOW_MS
   }
 
-  /** Whether a history range of `component` is capped on a provider: `quota` says whether that one has a quota. */
-  binds(component: Component, quota: () => boolean): boolean {
+  /** Whether a range of `requests` requests of `component` is capped on a provider: `quota` says whether that one has a quota. */
+  binds(component: Component, requests: bigint, quota: () => boolean): boolean {
     const on = Object.hasOwn(this.purposes, component) ? this.purposes[component] : undefined
-    return on === 'every' || (on === 'quota' && quota())
+    return on === 'every' || (on === 'quota' && isHistory(requests) && quota())
   }
 
   private entry(component: Component, provider: string, now: number) {
@@ -128,11 +132,12 @@ export class HistoryCap {
     return e
   }
 
-  /** Spends `n` history requests of `component` on `provider` when they fit; otherwise spends nothing and says why. */
+  /** Spends `n` requests of `component` on `provider`, history or not, when they fit; otherwise spends nothing and says why. */
   take(component: Component, provider: string, n: bigint, now: number = Date.now()): HistoryTake {
-    if (n > BigInt(this.requests)) return 'too_wide'
-    const e = this.entry(component, provider, now)
-    if (e.n + n > BigInt(this.requests)) return 'spent'
+    const most = BigInt(isHistory(n) ? this.requests : NEAR_CAP_REQUESTS)
+    if (n > most) return 'too_wide'
+    const e = this.entry(component, isHistory(n) ? provider : `${provider} near`, now)
+    if (e.n + n > most) return 'spent'
     e.n += n
     return 'ok'
   }
