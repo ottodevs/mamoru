@@ -37,7 +37,7 @@ function latest(db: Db, chain: number, key: string, block: number, readAt = '202
   // A pull writes the day row of the read together with the latest row (otto/mamoru#633: the net is whole only when they agree): the newest
   // day row is brought to the read's day and block, as it carries on (the same close).
   const day = readAt.slice(0, 10)
-  const newest = db.raw.query(`SELECT * FROM account_daily WHERE chain_id = ${chain} AND account_key = '${key}' ORDER BY day DESC LIMIT 1`).get() as Record<string, number | string> | null
+  const newest = db.raw.query(`SELECT * FROM account_daily WHERE chain_id = ${chain} AND account_key = '${key}' ORDER BY day DESC LIMIT 1`).get() as { day: string; address: string; block_close: number; total_close_usdc: number; idle_close_usdc: number; lp_close_usdc: number; fees_close_usdc: number } | null
   if (!newest) return
   if (newest.day === day) db.raw.exec(`UPDATE account_daily SET block_close = ${block} WHERE chain_id = ${chain} AND account_key = '${key}' AND day = '${day}'`)
   else if (newest.day < day)
