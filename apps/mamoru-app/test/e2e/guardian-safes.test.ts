@@ -81,6 +81,8 @@ describe('the guardians of every Safe in the browser (#613)', () => {
     await expect(prepareGuardianOn('k', HOME, { ...safe(1, 'sibling', []), state: 'not-read' }, [FILE])).rejects.toThrow('could not read')
     await expect(prepareGuardianOn('k', HOME, safe(1, 'sibling', null), [FILE])).rejects.toThrow('not created')
     await expect(prepareRemoveOn('k', HOME, safe(8453, 'home', [FILE]), FILE)).rejects.toThrow(NO)
+    // Named the home of the account, on another network.
+    await expect(prepareGuardianOn('k', HOME, { ...safe(1, 'sibling', []), role: 'home' }, [FILE])).rejects.toThrow(NO)
     await expect(prepareRemoveOn('k', HOME, safe(1, 'sibling', [TEAM]), FILE)).rejects.toThrow('not a recovery method')
     expect(asked).toEqual([])
   })
@@ -112,7 +114,7 @@ describe('the guardians of every Safe in the browser (#613)', () => {
     expect(await prepareRemoveOn('k', HOME, target, FILE)).toMatchObject({ action: 'remove', guardian: FILE })
     expect(asked).toEqual([['POST /remove/prepare', { chainId: 143, safe: MONAD, guardian: FILE }]])
     const good = removal(143, MONAD, TEAM, FILE, 1n)
-    for (const bad of [removal(143, MONAD, SENTINEL, TEAM, 1n), removal(143, MONAD, TEAM, FILE, 0n), removal(143, MONAD, SENTINEL, FILE, 1n), removal(1, MONAD, TEAM, FILE, 1n), removal(143, OTHER, TEAM, FILE, 1n), { ...good, module: undefined }, { ...good, module: OTHER }, { ...good, guardian: TEAM }, { ...good, safeTxHash: `0x${'00'.repeat(32)}` }, setup(143, MONAD, [FILE])]) {
+    for (const bad of [removal(143, MONAD, SENTINEL, TEAM, 1n), removal(143, MONAD, TEAM, FILE, 0n), removal(143, MONAD, SENTINEL, FILE, 1n), removal(1, MONAD, TEAM, FILE, 1n), removal(143, OTHER, TEAM, FILE, 1n), { ...good, safe: OTHER }, { ...good, chainId: 1 }, { ...good, module: undefined }, { ...good, module: OTHER }, { ...good, guardian: TEAM }, { ...good, safeTxHash: `0x${'00'.repeat(32)}` }, setup(143, MONAD, [FILE])]) {
       answering(bad)
       await expect(prepareRemoveOn('k', HOME, target, FILE)).rejects.toThrow(NO)
     }

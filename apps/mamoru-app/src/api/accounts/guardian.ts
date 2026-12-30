@@ -453,7 +453,7 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
       if (!safe || (at.chainId === ETHEREUM && !isAddressEqual(safe, row.address))) return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
       const [home, read] = await Promise.all([readGuardiansTwice(c.var.chainFetch, ownerRpcUrls(c.env, BASE), BASE, row.address), readWaysInTwice(c.var.chainFetch, ownerRpcUrls(c.env, at.chainId), at.chainId, safe)])
       const counted = home.kind === 'unread' || read.kind !== 'safe' ? null : await approvingThere(c.env.DB, row, read)
-      if (home.kind === 'unread' || read.kind !== 'safe' || !counted) return unread()
+      if (read.kind !== 'safe' || !counted) return unread()
       const teams = teamSafes(c.env)
       const said = statusThere({ safe, chainId: at.chainId, read, onHome: home.kind === 'safe' ? home.guardians : [], teams: teams === 'unread' ? null : teams, going: guardian })
       status = await statusForRules(c.env, row, { status: 200, type: 'application/json', text: JSON.stringify(said) }, counted)

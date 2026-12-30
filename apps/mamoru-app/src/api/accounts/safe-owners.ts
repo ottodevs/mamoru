@@ -144,9 +144,9 @@ function modulesSaid(chainId: number, said: Said, block: number): GuardiansAnswe
 }
 
 /** A Safe's ways in, all of one block: its owners, how many have to sign, whether a second passkey can sign there, and what its recovery modules hold. */
-export type WaysInAnswer = ({ kind: 'safe'; owners: Address[]; threshold: bigint; guardians: Address[]; modules: ModuleHolds[] } | { kind: 'none' }) & { factory: boolean; block: number }
+export type WaysInAnswer = { kind: 'safe'; owners: Address[]; threshold: bigint; guardians: Address[]; modules: ModuleHolds[]; factory: boolean; block: number }
 
-/** otto/mamoru#613: the ways in of `safe` now, as readOwnersTwice reads its owners. For the rule of what can be taken off it. */
+/** otto/mamoru#613: the ways in of `safe` now, as readOwnersTwice reads its owners: unread too when there is no Safe there. For the rule of what can be taken off it. */
 export function readWaysInTwice(fetcher: ChainFetch, urls: readonly string[], chainId: number, safe: Address): Promise<WaysInAnswer | Unread<WaysInAnswer>> {
   const asked = [{ target: safe, callData: encodeFunctionData({ abi: safeAbi, functionName: 'getThreshold' }) }, ...ownersAsked(safe), ...modulesAsked(chainId, safe)]
   return saidTwice<WaysInAnswer>(
@@ -156,7 +156,6 @@ export function readWaysInTwice(fetcher: ChainFetch, urls: readonly string[], ch
     async (url) => {
       const { block, said } = await atOnce(fetcher, url, chainId, asked)
       const [threshold, owners, held] = [said[0]!, ownersSaid(said.slice(1, 3), block), modulesSaid(chainId, said.slice(3), block)]
-      if (owners.kind === 'none' && held.kind === 'none') return owners
       if (owners.kind === 'none' || held.kind === 'none' || !threshold.success || threshold.returnData === '0x') throw new ReadError('no owners there')
       return { ...owners, guardians: held.guardians, modules: held.modules, threshold: decodeFunctionResult({ abi: safeAbi, functionName: 'getThreshold', data: threshold.returnData }) as bigint }
     },

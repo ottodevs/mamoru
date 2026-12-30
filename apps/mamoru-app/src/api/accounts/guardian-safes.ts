@@ -77,7 +77,7 @@ export function guardiansToTake(home: readonly ModuleHolds[], team: Address | nu
  * operator. A guardian that would stay after `going` is a way back only when it is the team's, or the one key the home holds now:
  * whose any other is, nobody said here.
  */
-export function statusThere(o: { safe: Address; chainId: ChainThere; read: Extract<WaysInAnswer, { kind: 'safe' }>; onHome: readonly Address[]; teams: TeamSafes | null; going: Address }): GuardianStatusJson {
+export function statusThere(o: { safe: Address; chainId: ChainThere; read: WaysInAnswer; onHome: readonly Address[]; teams: TeamSafes | null; going: Address }): GuardianStatusJson {
   const { read } = o
   const on = read.modules.filter((h) => h.on)
   const keys = o.onHome.filter((g) => !teamSafeAt(o.teams, g))
