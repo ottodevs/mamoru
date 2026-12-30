@@ -478,8 +478,12 @@ describe('the search (point 3)', () => {
         spans.push(q.toBlock - q.fromBlock + 1n)
         throw e
       }
-      expect(await quiet(w.look)).toBe(0)
-      expect(spans).toEqual([100_000n, 10_000n, 1_000n].slice(0, asked))
+      const said = (await logged(w.look)).join()
+      // Spent, it is a wait and no error, said once.
+      expect(said).toContain(e === spent ? 'it waits for a provider with room for its next blocks under the history cap: kept' : 'error')
+      if (e === spent) expect([said.includes('error'), await logged(w.look)]).toEqual([false, []])
+      expect(spans.slice(0, asked)).toEqual([100_000n, 10_000n, 1_000n].slice(0, asked))
+      expect(spans).toHaveLength(e === spent ? 2 : asked)
       expect(sent).toMatchObject(untouched)
     }
   })

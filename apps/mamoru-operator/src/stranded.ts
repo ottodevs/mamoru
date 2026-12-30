@@ -342,6 +342,8 @@ export async function strandedVerdict(p: Asked): Promise<Verdict> {
       }
     } catch (e) {
       if (!(e instanceof Lost)) await keep()
+      // Not a read that failed: the search goes on when there is room for it.
+      if (historyCapped(e)) return { waits: 'for a provider with room for its next blocks under the history cap' }
       throw e
     }
     await keep()
