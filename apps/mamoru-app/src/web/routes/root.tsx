@@ -1,7 +1,7 @@
 import { Link, Outlet } from '@tanstack/react-router'
 import { Suspense, useEffect, useRef, useState } from 'react'
 import { useApi } from '../api/client.ts'
-import { queryKeys, useSession } from '../api/queries.ts'
+import { dropAccountReads, queryKeys, useSession } from '../api/queries.ts'
 import { useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { lazyPreload } from '../lib/lazy.tsx'
 import { lockGate, onForeignLockChange, useLock, type ForeignLockChange } from '../lib/lock.ts'
@@ -74,11 +74,11 @@ function LockGate() {
  */
 export async function afterForeignLockChange(qc: QueryClient, change: ForeignLockChange): Promise<void> {
   if (change === 'locked') {
-    qc.removeQueries({ predicate: (q) => q.queryKey[0] !== queryKeys.session[0] && q.queryKey[0] !== queryKeys.config[0] })
+    dropAccountReads(qc, [queryKeys.session[0], queryKeys.config[0]])
     return
   }
   await qc.cancelQueries()
-  qc.removeQueries({ predicate: (q) => q.queryKey[0] !== queryKeys.session[0] && q.queryKey[0] !== queryKeys.config[0] })
+  dropAccountReads(qc, [queryKeys.session[0], queryKeys.config[0]])
   // Reset, not remove: the mounted session reader goes back to "not read yet" (nothing paints) and reads again.
   await qc.resetQueries({ queryKey: queryKeys.session })
 }

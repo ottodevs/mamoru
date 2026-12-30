@@ -25,7 +25,7 @@ function seed() {
 type Db = ReturnType<typeof seed>
 function daily(db: Db, day: string, chain: number, key: string, total: number, blockOpen: number, o: { lp?: number; fees?: number } = {}) {
   db.raw.exec(
-    `INSERT INTO account_daily (day, chain_id, address, account_key, env, block_open, block_close, total_open_usdc, total_close_usdc, idle_close_usdc, lp_close_usdc, fees_open_usdc, fees_close_usdc)
+    `INSERT OR REPLACE INTO account_daily (day, chain_id, address, account_key, env, block_open, block_close, total_open_usdc, total_close_usdc, idle_close_usdc, lp_close_usdc, fees_open_usdc, fees_close_usdc)
      VALUES ('${day}', ${chain}, '${key}', '${key}', 'prod', ${blockOpen}, ${blockOpen + 10}, ${total}, ${total}, 0, ${o.lp ?? total}, 0, ${o.fees ?? 0})`,
   )
 }
@@ -34,7 +34,16 @@ function latest(db: Db, chain: number, key: string, block: number, readAt = '202
     `INSERT INTO account_snapshot_latest (chain_id, address, account_key, env, block, read_at, deployed, idle_usdc, lp_usdc, fees_usdc, owed_usdc, total_usdc, positions_json, updated_at)
      VALUES (${chain}, '${key}', '${key}', 'prod', ${block}, '${readAt}', 1, 0, 0, 0, 0, 0, '[]', '${readAt}')`,
   )
+  // A pull writes the day row of the read together with the latest row (otto/mamoru#633: the net is whole only when they agree): the newest
+  // day row is brought to the read's day and block, as it carries on (the same close).
+  const day = readAt.slice(0, 10)
+  const newest = db.raw.query(`SELECT * FROM account_daily WHERE chain_id = ${chain} AND account_key = '${key}' ORDER BY day DESC LIMIT 1`).get() as Record<string, number | string> | null
+  if (!newest) return
+  if (newest.day === day) db.raw.exec(`UPDATE account_daily SET block_close = ${block} WHERE chain_id = ${chain} AND account_key = '${key}' AND day = '${day}'`)
+  else if (newest.day < day)
+    db.raw.exec(`INSERT OR REPLACE INTO account_daily (day, chain_id, address, account_key, env, block_open, block_close, total_open_usdc, total_close_usdc, idle_close_usdc, lp_close_usdc, fees_open_usdc, fees_close_usdc) VALUES ('${day}', ${chain}, '${newest.address}', '${key}', 'prod', ${newest.block_close}, ${block}, ${newest.total_close_usdc}, ${newest.total_close_usdc}, ${newest.idle_close_usdc}, ${newest.lp_close_usdc}, ${newest.fees_close_usdc}, ${newest.fees_close_usdc})`)
 }
+
 function flow(db: Db, chain: number, key: string, id: string, kind: 'in' | 'out' | 'gap', at: string, usdc: number) {
   db.raw.exec(`INSERT INTO account_flows (chain_id, account_key, flow_id, kind, t_s, usd, updated_at) VALUES (${chain}, '${key}', '${id}', '${kind}', ${Date.parse(at) / 1000}, ${usdc * USDC}, '${at}')`)
 }
@@ -172,6 +181,7 @@ describe('net deposited complete: replayed beta accounts (otto/mamoru#438 follow
     db.raw.exec(`UPDATE account_daily SET total_close_usdc = ${1100 * USDC} WHERE chain_id = 8453 AND day = '2026-11-05'`)
     daily(db, '2026-11-06', 8453, 'base-u1', 1500 * USDC, 600)
     db.raw.exec(`UPDATE account_snapshot_latest SET block = 700 WHERE chain_id = 8453`)
+    db.raw.exec(`UPDATE account_daily SET block_close = 700 WHERE chain_id = 8453 AND day = '2026-11-06'`) // the day row of the same read
     const baseMint = { block: 605, t: Date.parse('2026-11-06T10:30:00.000Z') / 1000, usdc: String(400 * USDC) }
     await cover(db, 8453, S1, { from: 50, through: 700, open: [], mints: [baseMint] })
     const mintMonad = { block: 7000, t: Date.parse('2026-11-05T12:00:00.000Z') / 1000, usdc: String(400 * USDC) }

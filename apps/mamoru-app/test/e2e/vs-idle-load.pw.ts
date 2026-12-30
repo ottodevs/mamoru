@@ -201,3 +201,20 @@ test('offline after a wait: the skeleton still ends at the limit, by the clock a
   await page.clock.runFor(1_000)
   await expect(page.getByTestId('fig-skeleton')).toHaveCount(0)
 })
+
+test('a movement inside the span: the whole answer stays, the page does not ask every 20 s (the next pull clears it), no skeleton', async ({ page }) => {
+  await page.clock.install()
+  await page.goto('/?bench&vsidlewait=1,3,movement')
+  await expect(page.getByTestId('vs-idle-toggle')).toBeVisible({ timeout: 10_000 })
+  await page.waitForTimeout(1_800)
+  const figure = await page.getByTestId('vs-idle-net').innerText()
+  const counted = () => page.evaluate(() => (window as unknown as { __vsIdleReads?: number }).__vsIdleReads ?? 0)
+  await page.clock.fastForward(5 * 60_000 + 1_000)
+  await page.clock.runFor(2_000)
+  await expect.poll(counted).toBeGreaterThan(1)
+  const after = await counted()
+  await page.clock.runFor(60_000)
+  expect(await counted()).toBe(after) // no 20 s poll
+  await expect(page.getByTestId('fig-skeleton')).toHaveCount(0)
+  expect(await page.getByTestId('vs-idle-net').innerText()).toBe(figure)
+})

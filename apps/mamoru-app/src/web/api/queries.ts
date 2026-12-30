@@ -271,13 +271,19 @@ export const VS_IDLE_WAIT_LIMIT_MS = 3 * 60_000
  * nothing lives apart from the QueryClient: every purge of the cache, a lock, a sign-out, another tab's, takes it with the query):
  * the last WHOLE answer and when it was read, and the run of `wait` answers (when it began, when it was last seen).
  */
+/** What every lock and sign-out removes: every cached read but the named first keys (the session; the config where the page stays). The held vs-idle answer is the query's own data, so it goes with them. */
+export function dropAccountReads(qc: QueryClient, keep: readonly string[]): void {
+  qc.removeQueries({ predicate: (q) => !keep.includes(q.queryKey[0] as string) })
+}
+
 export type VsIdleEnvelope = { answer: VsIdleView; whole?: { data: VsIdleView; at: number }; since?: number; seen?: number }
 /** The cache may hold the bare answer (the example account sets it so): that is an envelope with nothing kept. */
 export const envelopeOf = (d: VsIdleEnvelope | VsIdleView | undefined): VsIdleEnvelope | undefined => (d === undefined ? undefined : 'answer' in d ? d : { answer: d })
 
 /** The envelope after a read ends: a whole answer is kept and ends the run; a `wait` keeps the last whole one and counts (or restarts: a silence longer than two polls ends a run). */
 export function vsIdleNext(prev: VsIdleEnvelope | undefined, answer: VsIdleView, now: number): VsIdleEnvelope {
-  if (!answer.wait) return { answer, whole: { data: answer, at: now } }
+  // Only an answer with its net is kept as the whole one: an n/a answer with no `wait` between must not push out the good one.
+  if (!answer.wait) return { answer, ...(answer.breakdown?.netUsd != null ? { whole: { data: answer, at: now } } : prev?.whole ? { whole: prev.whole } : {}) }
   const sameRun = prev?.since !== undefined && now - (prev.seen ?? now) <= VS_IDLE_SAY_AGE_MS
   return { answer, ...(prev?.whole ? { whole: prev.whole } : {}), since: sameRun ? prev!.since! : now, seen: now }
 }
@@ -301,7 +307,8 @@ export function vsIdleQuery(api: Pick<ApiClient, 'vsIdle'>, accountKey: string |
     refetchInterval: (q: { state: { status: string; error: unknown; data?: VsIdleEnvelope | VsIdleView } }) => {
       if (q.state.status === 'error') return !vsIdleFinal(q.state.error) ? VS_IDLE_RETRY_MS : 5 * 60_000
       const env = envelopeOf(q.state.data)
-      return env?.answer.wait && Date.now() - (env.since ?? Date.now()) < VS_IDLE_WAIT_LIMIT_MS ? VS_IDLE_BEHIND_MS : 5 * 60_000
+      // Only a cover on its way is asked again in 20 s; a movement inside the span clears with the next pull (the normal poll).
+      return env?.answer.wait === 'cover-behind' && Date.now() - (env.since ?? Date.now()) < VS_IDLE_WAIT_LIMIT_MS ? VS_IDLE_BEHIND_MS : 5 * 60_000
     },
     // Only the same account's answer stands in (the benchmarks flag changed); another account's figures never do.
     placeholderData: <T,>(prev: T | undefined, prevQuery?: { queryKey: readonly unknown[] }) => (accountKey !== undefined && prevQuery?.queryKey[1] === accountKey ? prev : undefined),
@@ -379,6 +386,8 @@ export function vsIdleHeld<Q extends { data: VsIdleView | undefined; dataUpdated
   if (!q.data?.wait) return q
   const whole = env?.whole
   if (whole && now - whole.at < VS_IDLE_MAX_OLD_MS) return { ...q, data: whole.data, dataUpdatedAt: whole.at }
+  // A movement inside the span: no skeleton, the answer as it is (n/a) at once; it clears with the next pull.
+  if (q.data.wait === 'movement') return q
   const left = VS_IDLE_WAIT_LIMIT_MS - (now - (env?.since ?? now))
   return left > 0 ? { ...q, netComing: true, waitLeftMs: left } : q
 }

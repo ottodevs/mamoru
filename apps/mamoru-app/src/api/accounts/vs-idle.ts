@@ -42,7 +42,7 @@ import { sleevesOfUser } from './store.ts'
 import { loadWorked } from './worked.ts'
 import { COVERAGE_MIN, coverage, sampledIntervals, sampledShare, type Interval } from './sampled.ts'
 import { loadPoolEarnings, type PoolEarning } from './pool-earnings.ts'
-import { loadValueSeriesDetail, type Flow, type NetDeposited } from './value-series.ts'
+import { loadValueSeriesDetail, type Flow, type NetDeposited, type WaitReason } from './value-series.ts'
 
 /** Mamoru's yield fee, 10 %. Mirrors the operator's rule (apps/mamoru-operator/src/yield-fee.ts); read here, never charged here. */
 export const MAMORU_FEE_BPS = 1_000n
@@ -78,8 +78,8 @@ export type VsIdleView = {
   /** The first day with a value. */
   since: string | null
   /** Rows in USDC (2 decimals), signed: yield (collected, vault growth and uncollected fees) +, price move ±, costs -, Mamoru fee -. Price move and net are null while the baseline is not complete. */
-  /** otto/mamoru#633: the net is missing only because the operator's cover has not caught up with the last read; ask again shortly (a reason, not a text). */
-  wait?: 'cover-behind'
+  /** otto/mamoru#633: the net is missing only because the operator's cover has not caught up with the last read; ask again shortly (a reason, not a text): 'cover-behind' asks again in 20 s, 'movement' (a deposit or withdrawal inside the read's span) clears with the next pull. */
+  wait?: WaitReason
   breakdown: { feesUsd: number; priceMoveUsd: number | null; costsUsd: number; mamoruFeeUsd: number; netUsd: number | null } | null
   /** Uncollected fees inside the total value, shown apart from `breakdown`. */
   pendingUsd: number

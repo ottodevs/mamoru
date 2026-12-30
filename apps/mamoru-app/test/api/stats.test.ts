@@ -40,6 +40,20 @@ function daily(db: Db, day: string, chain: number, key: string, o: { total: numb
   )
 }
 
+/**
+ * A pull writes the day row of a read with its latest row (otto/mamoru#633: a net deposited is whole only when the newest day row is of the day and block of
+ * the latest row): the newest day row of the Safe is carried to the read's day and block, as the next pull would.
+ */
+function carried(db: Db, chain: number, key: string) {
+  const last = db.raw.query(`SELECT block, read_at FROM account_snapshot_latest WHERE chain_id = ${chain} AND account_key = '${key}'`).get() as { block: number; read_at: string }
+  const newest = db.raw.query(`SELECT * FROM account_daily WHERE chain_id = ${chain} AND account_key = '${key}' ORDER BY day DESC LIMIT 1`).get() as Record<string, number | string> | null
+  const day = last.read_at.slice(0, 10)
+  if (!newest) return
+  if (newest.day === day) db.raw.exec(`UPDATE account_daily SET block_close = ${last.block} WHERE chain_id = ${chain} AND account_key = '${key}' AND day = '${day}'`)
+  else
+    db.raw.exec(`INSERT INTO account_daily (day, chain_id, address, account_key, env, block_open, block_close, total_open_usdc, total_close_usdc, idle_close_usdc, lp_close_usdc, fees_open_usdc, fees_close_usdc) VALUES ('${day}', ${chain}, '${newest.address}', '${key}', 'prod', 1, ${last.block}, ${newest.total_close_usdc}, ${newest.total_close_usdc}, ${newest.idle_close_usdc}, ${newest.lp_close_usdc}, ${newest.fees_close_usdc}, ${newest.fees_close_usdc})`)
+}
+
 /** n owners, each with a Base account (idle 100, LP 200, vault 300) and the first three a Monad sleeve (idle 50). */
 function platform(n: number) {
   const db = memoryD1()
@@ -84,6 +98,7 @@ describe('GET /api/stats v2', () => {
       account(db, `key-${i}`, `u${i}`, 8453, addr(i))
       latest(db, 8453, `key-${i}`, { idle: 610 * USDC, lp: 0, vault: 0 })
       daily(db, '2026-11-05', 8453, `key-${i}`, { total: 600 * USDC, idle: 600 * USDC, lp: 0 })
+      carried(db, 8453, `key-${i}`)
       db.raw.exec(`INSERT INTO account_flows (chain_id, account_key, flow_id, kind, t_s, usd, updated_at) VALUES (8453, 'key-${i}', 'in:${i}', 'in', ${Date.parse('2026-11-05T01:00:00.000Z') / 1000}, ${600 * USDC}, 'x')`)
     }
     // No cover yet (the operator's backfill has not run): withheld, the rest is published.
@@ -106,6 +121,7 @@ describe('GET /api/stats v2', () => {
         latest(db, 8453, `key-${i}`, { idle: 610 * USDC, lp: 0, vault: 0 })
         daily(db, '2026-11-05', 8453, `key-${i}`, { total: usd * USDC, idle: 0, lp: 0 })
         if (out[k]) daily(db, '2026-11-06', 8453, `key-${i}`, { total: 10 * USDC, idle: 0, lp: 0 })
+        carried(db, 8453, `key-${i}`)
         const at = Date.parse('2026-11-05T01:00:00.000Z') / 1000
         db.raw.exec(`INSERT INTO account_flows (chain_id, account_key, flow_id, kind, t_s, usd, updated_at) VALUES (8453, 'key-${i}', 'in:${i}', 'in', ${at}, ${usd * USDC}, 'x')`)
         if (out[k]) db.raw.exec(`INSERT INTO account_flows (chain_id, account_key, flow_id, kind, t_s, usd, updated_at) VALUES (8453, 'key-${i}', 'out:${i}', 'out', ${at + 86_400}, ${out[k]! * USDC}, 'x')`)

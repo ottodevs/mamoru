@@ -53,10 +53,10 @@ import type {
 export type VsIdleView = {
   asOf: string | null
   totalUsd: number | null
-  netDeposited: { usd: number; status: 'complete' | 'partial' | 'none'; since?: string; wait?: 'cover-behind' }
+  netDeposited: { usd: number; status: 'complete' | 'partial' | 'none'; since?: string; wait?: 'cover-behind' | 'movement' }
   since: string | null
   /** otto/mamoru#633: the net is missing only because the operator's cover has not caught up with the last read: ask again shortly. */
-  wait?: 'cover-behind'
+  wait?: 'cover-behind' | 'movement'
   breakdown: { feesUsd: number; priceMoveUsd: number | null; costsUsd: number; mamoruFeeUsd: number; netUsd: number | null } | null
   pendingUsd: number
   /** Per pool or vault: earned (net, USDC) and APR 30d (null: n/a). */

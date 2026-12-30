@@ -56,13 +56,16 @@ const LP_DRIFT = 100
 /** Raw USDC under one cent: an empty chain (value-series.ts EMPTY). Leading rows under it are not the first valued day. */
 export const EMPTY_USDC = 10_000
 /** Seconds before a chain's latest read within which a flow may still be in a later block (block time vs the operator's clock). */
-const READ_SKEW_S = 60
 /**
- * The snapshot reads the chain head at the START of a read (operator snapshot.ts: getBlockNumber) and stamps `read_at` at its END, and the
- * loop never starts a read inside the one before (default 5 minutes apart). So a block the read holds is at most that far, and a block time
- * of two seconds, before `read_at`: a movement dated inside it may be after the block the value is of (otto/mamoru#633).
+ * How far before a read's `read_at` a movement may be dated and still be missing from the value of an older read that a Worker puts back.
+ * The snapshot reads the chain head at the START of a read and stamps `read_at` at its END (operator snapshot.ts: getBlockNumber ... new
+ * Date()); the loop starts a read one interval (default 5 minutes, MAMORU_SNAPSHOT_MS) after the one before ended, and a read never outlasts its
+ * interval. A value of the read before can therefore lack a movement dated from that read's block to this read's end: at most one interval
+ * (between the starts) plus the time of this read plus the time of that one, under 2 intervals; plus 60 s for the operator's clock against
+ * the block's time (the 60 s that were here) and the block time. 2 x 300 + 60 = 660 s: the figure may wait about 11 minutes after a
+ * deposit or a withdrawal, never show it as a loss or a gain.
  */
-export const READ_SPAN_S = 5 * 60 + 2
+export const READ_SPAN_S = 2 * 300 + 60
 
 /**
  * The first row with value (close of at least one cent) of a chain's daily rows in day order: rows before it hold
@@ -118,15 +121,15 @@ export function coverComplete(chains: readonly ChainValue[], flows: readonly Cov
     if (open.length) return { complete: false, why: `open:${c.chainId}:${open[0]}` }
     if (row.from_block > c.firstBlock) return { complete: false, why: `cover-late:${c.chainId}` }
     if (row.through_block === null || c.latestBlock === null || row.through_block < c.latestBlock) return { complete: false, why: `cover-behind:${c.chainId}` }
-    // A cover through exactly the block read vouches for no movement dated after that read: one whose time is inside the read's span may be in a
-    // later block, which a writer that put this value back (an older block) after another wrote the flow would leave in the books: a false loss.
-    if (row.through_block === c.latestBlock && c.latestT !== null && flows.some((f) => f.chain_id === c.chainId && (f.kind === 'in' || f.kind === 'out') && f.t_s >= c.latestT! - READ_SPAN_S)) return { complete: false, why: `flows-after-read:${c.chainId}` }
+    // A cover at the block read, or past it, vouches for no movement dated inside the span before that read (READ_SPAN_S): a value put back
+    // from an older read may lack it while the flows hold it (a loss), or hold what the flows lack (a gain). One whose time is inside the
+    // span counts as after, whatever the cover says.
+    const after = (t: number) => c.latestT === null || t >= c.latestT - READ_SPAN_S
+    if (flows.some((f) => f.chain_id === c.chainId && (f.kind === 'in' || f.kind === 'out') && after(f.t_s))) return { complete: false, why: `flows-after-read:${c.chainId}` }
     if (row.through_block > c.latestBlock) {
       if (c.placedNow >= EMPTY_USDC) return { complete: false, why: `cover-unread:${c.chainId}` }
-      // A flow is dated by its block's time, the read by the operator's clock: one within READ_SKEW_S of the read may be
-      // in a later block, so it counts as after. A mint carries its block, compared exactly.
-      const after = (t: number) => c.latestT === null || t >= c.latestT - READ_SKEW_S
-      if (flows.some((f) => f.chain_id === c.chainId && (f.kind === 'in' || f.kind === 'out') && after(f.t_s)) || mints.some((m) => m.block > c.latestBlock! || after(m.t))) return { complete: false, why: `flows-after-read:${c.chainId}` }
+      // A mint carries its block, compared exactly.
+      if (mints.some((m) => m.block > c.latestBlock! || after(m.t))) return { complete: false, why: `flows-after-read:${c.chainId}` }
     }
     if (mints.length && !bridges) return { complete: false, why: `bridges-unknown:${c.chainId}` }
     const used = new Set<CoverBridge>()

@@ -4,10 +4,10 @@
 // It opens a card anchored under the button, in the floating-card look of REPORT and the breakdown (.tr-card).
 import type { AppConfig, Hex0x, SessionView } from '@mamoru/domain'
 import { useNavigate } from '@tanstack/react-router'
-import { useQueryClient } from '@tanstack/react-query'
+import { useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { useEffect, useId, useRef, useState, type ComponentType } from 'react'
 import { useApi } from '../api/client.ts'
-import { queryKeys, useSignInChallenge } from '../api/queries.ts'
+import { dropAccountReads, queryKeys, useSignInChallenge } from '../api/queries.ts'
 import { clearLockHeld, credentialAccepted, lockAccount, readLock, unlockOutcome, webMutex, type LockRecord, type LockStore, type Mutex } from '../lib/lock.ts'
 import { storedCredential } from '../lib/passkey-sign.ts'
 import { buildInfo, LANGUAGES, setPreference, THEMES, usePreferences } from '../lib/preferences.ts'
@@ -111,14 +111,27 @@ export const HIDDEN_SETTINGS_SECTIONS: readonly SettingsSection[] = [
   { id: 'theme', label: settingsCopy.theme, Control: ThemeSetting },
 ]
 
-/** Locks this device for the account: the lock first, then every cached read of the account goes (the session stays). */
+/**
+ * Locks this device for the account: the lock first, then every cached read of the account goes (the session stays). Its reads in flight
+ * are cancelled first, so one that ends later writes nothing back.
+ */
+export async function lockNow(qc: QueryClient, accountKey: string, done: () => void, lock: (key: string) => Promise<boolean> = lockAccount): Promise<void> {
+  if (!(await lock(accountKey))) return showToast({ text: settingsCopy.lockFailed })
+  done()
+  await qc.cancelQueries()
+  dropAccountReads(qc, [queryKeys.session[0], queryKeys.config[0]])
+}
+
+/** Nothing cached from before the lock (or from a wrong passkey's session) survives the unlock. */
+export async function clearForUnlock(qc: QueryClient, session: SessionView | null): Promise<void> {
+  await qc.cancelQueries()
+  dropAccountReads(qc, [queryKeys.config[0]])
+  qc.setQueryData(queryKeys.session, session)
+}
+
 function useLockNow(accountKey: string, done: () => void) {
   const qc = useQueryClient()
-  return async () => {
-    if (!(await lockAccount(accountKey))) return showToast({ text: settingsCopy.lockFailed })
-    done()
-    qc.removeQueries({ predicate: (q) => q.queryKey[0] !== queryKeys.session[0] && q.queryKey[0] !== queryKeys.config[0] })
-  }
+  return () => lockNow(qc, accountKey, done)
 }
 
 /** otto/mamoru#493 (account_security): what Settings > Security needs; absent, the card has no Security entry. */
@@ -300,11 +313,7 @@ export function LockScreen({ lock }: { lock: LockRecord }) {
         signIn: (accept) => signInWithPasskey(api, challenge, known ? [known] : [], beta, accept),
         signOut: () => api.signOut(),
         // Nothing cached from before the lock (or from a wrong passkey's session) survives the unlock.
-        beforeClear: async (s) => {
-          await qc.cancelQueries()
-          qc.removeQueries({ predicate: (q) => q.queryKey[0] !== queryKeys.config[0] })
-          qc.setQueryData(queryKeys.session, s)
-        },
+        beforeClear: (s) => clearForUnlock(qc, s),
       })
       if (result === 'unlocked') {
         void qc.invalidateQueries({ queryKey: queryKeys.session })

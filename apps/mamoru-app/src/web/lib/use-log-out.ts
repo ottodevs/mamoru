@@ -1,7 +1,7 @@
 import { useNavigate } from '@tanstack/react-router'
 import { useMutation, useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { ApiRequestError, useApi } from '../api/client.ts'
-import { queryKeys } from '../api/queries.ts'
+import { dropAccountReads, queryKeys } from '../api/queries.ts'
 import { showToast } from '../components/toast.tsx'
 import { clearLock } from './lock.ts'
 
@@ -49,5 +49,5 @@ export async function afterSignOut(qc: QueryClient, toSignIn: () => Promise<unkn
   qc.setQueryData(queryKeys.session, null)
   await unlock()
   await toSignIn()
-  qc.removeQueries({ predicate: (q) => q.queryKey[0] !== queryKeys.session[0] })
+  dropAccountReads(qc, [queryKeys.session[0]])
 }

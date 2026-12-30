@@ -408,8 +408,10 @@ function securityStatus(): GuardianStatusJson {
     ...(wallet ? { ownerKinds: { [FIXTURE_WALLET.toLowerCase()]: param('pkpending') ? 'passkey' : 'wallet' } } : {}),
   } as GuardianStatusJson
 }
-// &vsidlewait=<a>,<b> (otto/mamoru#633): its first a reads answer whole, the next b say the cover is behind (`wait`, no net), then it answers whole.
-const vsIdleWait = liveGate && typeof location !== 'undefined' ? (new URLSearchParams(location.search).get('vsidlewait') ?? '').split(',').map(Number) : []
+// &vsidlewait=<a>,<b>[,movement] (otto/mamoru#633): its first a reads answer whole, the next b say the cover is behind (`wait`; with `movement`, that a movement is inside the read's span, no net), then it answers whole.
+const vsIdleWaitParts = liveGate && typeof location !== 'undefined' ? (new URLSearchParams(location.search).get('vsidlewait') ?? '').split(',') : []
+const vsIdleWaitKind = vsIdleWaitParts[2] === 'movement' ? ('movement' as const) : ('cover-behind' as const)
+const vsIdleWait = vsIdleWaitParts.slice(0, 2).map(Number)
 let vsIdleWaitReads = 0
 const vsIdleWaiting = (): boolean => vsIdleWait.length === 2 && vsIdleWait.every(Number.isFinite) && vsIdleWaitReads++ >= vsIdleWait[0]! && vsIdleWaitReads <= vsIdleWait[0]! + vsIdleWait[1]!
 /** otto/mamoru#632: browser checks count the prepares the app sent (a tap kept for its code sends none once the owner left). */
@@ -742,7 +744,7 @@ export const fixtureClient: ApiClient = {
       pools: rowan === 'v23' ? [...V23_POOLS, ...(param('twovaults') ? V23_TWO_VAULT_POOLS : [])] : [],
       // ?bench (otto/mamoru#519): the /ops flag vs_benchmarks on: the pill's select with ETH, BTC and mix.
       ...(benchmarks && param('bench') ? { benchmarks: fixtureBenchmarks(vsIdleFixture(param('vsidle') && new URLSearchParams(location.search).get('vsidle') === 'down')), ...fixtureMixUnavailable() } : {}),
-    }, vsIdleDelayMs).then((v) => (vsIdleWaiting() ? { ...v, wait: 'cover-behind' as const, netDeposited: { ...v.netDeposited, status: 'partial' as const }, breakdown: v.breakdown ? { ...v.breakdown, netUsd: null } : null } : v)),
+    }, vsIdleDelayMs).then((v) => (vsIdleWaiting() ? { ...v, wait: vsIdleWaitKind, netDeposited: { ...v.netDeposited, status: 'partial' as const }, breakdown: v.breakdown ? { ...v.breakdown, netUsd: null } : null } : v)),
   yieldLedger: () =>
     delay({
       asOf: new Date().toISOString(),

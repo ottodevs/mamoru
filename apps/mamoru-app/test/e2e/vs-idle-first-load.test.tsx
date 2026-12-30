@@ -1,6 +1,9 @@
 import { describe, expect, test } from 'bun:test'
 import { QueryClient, QueryObserver } from '@tanstack/react-query'
 import { ApiRequestError } from '../../src/web/api/client.ts'
+import { afterSignOut } from '../../src/web/lib/use-log-out.ts'
+import { afterForeignLockChange } from '../../src/web/routes/root.tsx'
+import { clearForUnlock, lockNow } from '../../src/web/components/settings-menu.tsx'
 import { envelopeOf, VS_IDLE_BEHIND_MS, VS_IDLE_RETRY_MS, VS_IDLE_WAIT_LIMIT_MS, vsIdleHeld, vsIdleNext, type VsIdleEnvelope, VS_IDLE_MAX_OLD_MS, VS_IDLE_SAY_AGE_MS, vsIdleComing, vsIdleNextChange, vsIdleOldSince, vsIdleQuery, vsIdleShown } from '../../src/web/api/queries.ts'
 import { TopRow } from '../../src/web/components/top-row.tsx'
 import { vsIdleFixture } from '../../src/web/fixtures/client.ts'
@@ -269,6 +272,26 @@ describe('an answer that waits for the cover', () => {
     expect(envelopeOf(whole)).toEqual({ answer: whole }) // the example account's bare answer
   })
 
+  test('only an answer with its net is kept as the whole one: an n/a answer with no wait in between does not push the good one out', () => {
+    const good = vsIdleNext(undefined, whole, 1_000)
+    const na = { ...whole, breakdown: whole.breakdown ? { ...whole.breakdown, netUsd: null } : null } as unknown as typeof v
+    const after = vsIdleNext(good, na, 2_000)
+    expect(after.whole).toEqual({ data: whole, at: 1_000 })
+    expect(after.answer).toBe(na)
+    expect(after.since).toBeUndefined()
+  })
+
+  test('a movement inside the span: the whole answer stays; with none the answer shows at once (n/a), no skeleton and no 20 s poll', () => {
+    const movement = { ...waiting, wait: 'movement' as const } as unknown as typeof waiting
+    const e = env({ answer: movement, whole: { data: whole, at: 1_000 }, since: 2_000, seen: 2_000 })
+    expect((vsIdleHeld(read(movement) as never, e, 60_000) as unknown as { data: unknown }).data).toBe(whole)
+    const none = vsIdleHeld(read(movement) as never, env({ answer: movement, since: 2_000, seen: 2_000 }), 60_000) as unknown as { data: unknown; netComing?: boolean }
+    expect(none.data).toEqual(movement)
+    expect(none.netComing).toBeUndefined()
+    const opts = vsIdleQuery({ vsIdle: async () => v } as never, 'k')
+    expect(opts.refetchInterval({ state: { status: 'success', error: null, data: env({ answer: movement, since: Date.now() }) } })).toBe(5 * 60_000)
+  })
+
   test('with a whole answer before it: that one, figure, rows and chart together, as old as it is', () => {
     const e = env({ answer: waiting, whole: { data: whole, at: 1_000 }, since: 2_000, seen: 2_000 })
     const held = vsIdleHeld(read(waiting, { dataUpdatedAt: 2_000 }) as never, e, 60_000) as unknown as { data: typeof v; dataUpdatedAt: number; netComing?: boolean }
@@ -303,13 +326,14 @@ describe('an answer that waits for the cover', () => {
 describe('what the page keeps of vs-idle leaves with the cache', () => {
   const waiting = { ...v, wait: 'cover-behind' as const } as typeof v
   const ours = (qc: QueryClient) => qc.getQueryCache().findAll({ queryKey: ['vs-idle'] })
-  // The three purges in the code, as they are written there (root.tsx lock changed in another tab, settings-menu useLockNow and
-  // LockScreen's beforeClear, use-log-out afterSignOut).
-  const purges: [string, (qc: QueryClient) => Promise<void>][] = [
-    ['lock from this tab (useLockNow)', async (qc) => { await qc.cancelQueries(); qc.removeQueries({ predicate: (q) => q.queryKey[0] !== 'config' && q.queryKey[0] !== 'session' }) }],
-    ['lock from another tab', async (qc) => { await qc.cancelQueries(); qc.removeQueries({ predicate: (q) => q.queryKey[0] !== 'config' && q.queryKey[0] !== 'session' }) }],
-    ['unlock from another tab (no cancel first)', async (qc) => { qc.removeQueries({ predicate: (q) => q.queryKey[0] !== 'config' && q.queryKey[0] !== 'session' }) }],
-    ['sign-out', async (qc) => { await qc.cancelQueries(); qc.removeQueries({ predicate: (q) => q.queryKey[0] !== 'session' }) }],
+  // The purges the app has, the real functions: this tab's lock (settings-menu lockNow), another tab's lock and unlock (root afterForeignLockChange),
+  // the unlock's clear (clearForUnlock) and the sign-out (use-log-out afterSignOut).
+  const purges: [string, (qc: QueryClient) => Promise<unknown>][] = [
+    ['lock from this tab (lockNow)', (qc) => lockNow(qc, 'acct-a', () => undefined, async () => true)],
+    ['lock from another tab (afterForeignLockChange locked)', (qc) => afterForeignLockChange(qc, 'locked')],
+    ['unlock from another tab (afterForeignLockChange unlocked)', (qc) => afterForeignLockChange(qc, 'unlocked')],
+    ['unlock here (clearForUnlock)', (qc) => clearForUnlock(qc, null)],
+    ['sign-out (afterSignOut)', (qc) => afterSignOut(qc, async () => undefined, () => undefined)],
   ]
   for (const [name, purge] of purges) {
     test(`${name}: with a held answer, none of it stays`, async () => {
@@ -340,8 +364,7 @@ describe('what the page keeps of vs-idle leaves with the cache', () => {
     const qc = new QueryClient()
     const a = vsIdleQuery({ vsIdle: async () => v } as never, 'acct-a')
     await qc.fetchQuery({ ...a, staleTime: 0 } as never)
-    await qc.cancelQueries()
-    qc.removeQueries({ predicate: (q) => q.queryKey[0] !== 'session' })
+    await afterSignOut(qc, async () => undefined, () => undefined)
     let step = 0
     const b = vsIdleQuery({ vsIdle: async () => (step++ === 0 ? waiting : waiting) } as never, 'acct-b')
     await qc.fetchQuery({ ...b, staleTime: 0 } as never)
