@@ -10,7 +10,8 @@
 // The chain decides every step. A read that fails changes nothing. Each is made in one block, by its hash, and a request that is
 // gone ends its entry only when that read is not behind it: the module's nonce moves when a request lands and never goes back, so
 // one below the nonce seen with the request is of an older block, not a cancel. Unless the block where the request was seen is no
-// longer the chain's: then it is `dropped`, for it never landed on this one. How it ended is told by the module's own events for that Safe and
+// longer the chain's: then it is `dropped`, for it never landed on this one. With the nonce that was seen with it, another request has to
+// have landed there with it: one that landed has an event of its end. How it ended is told by the module's own events for that Safe and
 // that request, and by nothing else: owners change after a finalize too, and look then like those of a cancel. Without those events
 // it is `ended`: gone, and not known how. That is told, asked again on every pass and never taken for a cancel. The owners can only
 // raise an alert of their own. An end is for good once the block of its event is final and two independent providers have that event
@@ -39,7 +40,7 @@ export type WatchedRecovery = {
   executeAfter: string
   /** Unix seconds, when the request landed: `executeAfter` less the wait of the module it is on, or when it was first seen while that wait is not known (`waitOf`). */
   startedAt: string
-  /** The module's nonce read with the request, in the block `waitedIn` (already moved past the request's own). */
+  /** The module's nonce read with the request, in the block `waitedIn` (already moved past the request's own). No event changes it while there is such a block. */
   recoveryNonce: string
   /** otto/mamoru#615: the recovery module it waits on (absent: an entry of a version that knew one). */
   module?: string
@@ -65,8 +66,8 @@ export type WatchedRecovery = {
   ours: boolean
 }
 
-/** How a request ended, by an event of its module, the block that holds it, and the request's own nonce there. */
-export type RecoveryEnd = { how: 'cancelled' | 'finalized'; in: EndEvent; nonce: bigint }
+/** How a request ended, by an event of its module, and the block that holds it. */
+export type RecoveryEnd = { how: 'cancelled' | 'finalized'; in: EndEvent }
 
 export type WatchEvent = { kind: 'started' | 'waits again' | 'ended' | 'cancelled' | 'finalized' | 'dropped' | 'waits after its end'; entry: WatchedRecovery }
 
@@ -86,38 +87,100 @@ export const RECOVERY_EVENTS = (['RecoveryExecuted', 'RecoveryCanceled', 'Recove
 
 /** Chain time before the block where a request was last seen to wait, that its events are read from: a reorg can put them earlier. */
 export const RECOVERY_EVENTS_MARGIN_S = 300
-/** The same, back from where it was seen gone, for one that a version from before kept without a mark of where it waited: more than an operator takes to be replaced. */
+/** Chain time after which a nonce that a version from before read, and kept without its block, was never this chain's: more than an operator takes to be replaced. */
 export const RECOVERY_EVENTS_UNMARKED_S = 3600
 
-/** Blocks one question for events spans, which every provider of these chains takes, and how many of them one search makes. */
+/** Blocks one question for events spans, which every provider of these chains takes, and how many of them one pass makes, for all its searches. */
 export const RECOVERY_EVENTS_PAGE = 1_000
 export const RECOVERY_EVENTS_PAGES = 25
+/** How often a search that got to its end without what it looks for is made again from its start: what a node left out is asked for again. */
+export const RECOVERY_EVENTS_AGAIN_MS = 60 * 60_000
 
 export type ModuleEvent = { address: Address; eventName?: string; args?: { wallet?: Address; nonce?: bigint; executeAfter?: bigint }; blockNumber: bigint | null; blockHash: Hex | null; transactionHash: Hex | null }
 
+type Search = { from: number; next: number; events: ModuleEvent[]; /** When it last got to its end. */ whole?: number; asked: number; turn: number }
+
 /**
- * The events of the recovery modules, a page at a time. A search longer than RECOVERY_EVENTS_PAGES goes on where it stopped the next
- * time it is made, and from the start once it got to the end: what a node left out is asked for again.
+ * The events of a Safe on a recovery module, a page at a time, and RECOVERY_EVENTS_PAGES of them a pass whoever asks. A search that does
+ * not get to its end goes on after its last good page the next time. One that did is asked for the blocks since, and all of it again
+ * after RECOVERY_EVENTS_AGAIN_MS.
  */
 export class RecoveryEvents {
-  private readonly next = new Map<string, number>()
-  constructor(private readonly client: Pick<PublicClient, 'getLogs'>) {}
+  private readonly searches = new Map<string, Search>()
+  private pass = 1
+  private left = RECOVERY_EVENTS_PAGES
+  /** `blocks`: how many this chain makes in that many seconds. */
+  constructor(private readonly client: Pick<PublicClient, 'getLogs' | 'getBlock'>, private readonly blocks: (seconds: number) => number, private readonly now: () => number = Date.now) {}
 
-  /** What `pick` finds in the events of `module` in these blocks, or why nothing; `none`: all of them were read. `key`: whose search it is. */
-  async find<T extends object>(key: string, module: Address, from: number, to: number, pick: (events: readonly ModuleEvent[]) => T | null): Promise<{ found: T } | { why: string; none?: true }> {
-    const most = RECOVERY_EVENTS_PAGE * RECOVERY_EVENTS_PAGES
-    const start = to - from < most ? from : Math.min(this.next.get(key) ?? from, to)
-    const end = Math.min(to, start + most - 1)
-    const events: ModuleEvent[] = []
-    try {
-      for (let a = start; a <= end; a += RECOVERY_EVENTS_PAGE) events.push(...(await this.client.getLogs({ address: module, events: RECOVERY_EVENTS, fromBlock: BigInt(a), toBlock: BigInt(Math.min(a + RECOVERY_EVENTS_PAGE - 1, end)) })))
-    } catch (e) {
-      return { why: `its events were not read: ${e instanceof Error ? e.message.split('\n')[0]! : String(e)}` }
+  /** A new pass: its pages, and without the searches that nobody asks for any more. */
+  begin(): void {
+    for (const [key, s] of this.searches) if (this.now() - s.asked > RECOVERY_EVENTS_AGAIN_MS) this.searches.delete(key)
+    this.pass++
+    this.left = RECOVERY_EVENTS_PAGES
+  }
+
+  /** The pass that last read a page for it, 0 for none: the one that has waited longest goes first. */
+  turn(key: string): number {
+    return this.searches.get(key)?.turn ?? 0
+  }
+
+  /** The margin before a block. */
+  margin(block: number): number {
+    return Math.max(block - this.blocks(RECOVERY_EVENTS_MARGIN_S), 0)
+  }
+
+  /** A block from before that time less the margin, looked for back from `to` by the time of what is there. */
+  async before(ms: number, to: { block: number; time: number }): Promise<number> {
+    let { block, time } = to
+    for (let i = 0; i < 20; i++) {
+      const late = time - (ms / 1000 - RECOVERY_EVENTS_MARGIN_S)
+      if (late <= 0 || block === 0) return block
+      block = Math.max(block - this.blocks(Math.max(late, RECOVERY_EVENTS_MARGIN_S)), 0)
+      time = Number((await this.client.getBlock({ blockNumber: BigInt(block) })).timestamp)
     }
-    const found = pick(events)
-    if (found || end === to) this.next.delete(key)
-    else this.next.set(key, end + 1)
-    return found ? { found } : { why: `no event of it in blocks ${start} to ${end}`, ...(start === from && end === to ? { none: true as const } : {}) }
+    throw new Error(`no block from before ${new Date(ms).toISOString()} was found`)
+  }
+
+  /**
+   * What `pick` finds in the events of a Safe on a module, up to the block `to`, or why nothing, with the ones that were read. `key`: whose search it
+   * is. `from`: asked for when it starts.
+   */
+  async find<T extends object>(key: string, of: { module: Address; safe: Address; from: () => Promise<number>; to: number }, pick: (events: readonly ModuleEvent[]) => T | null): Promise<{ found: T } | { why: string; events: readonly ModuleEvent[] }> {
+    const said = (e: unknown) => (e instanceof Error ? e.message.split('\n')[0]! : String(e))
+    let s = this.searches.get(key)
+    if (!s || (s.whole !== undefined && this.now() - s.whole >= RECOVERY_EVENTS_AGAIN_MS)) {
+      try {
+        const from = await of.from()
+        s = { from, next: from, events: [], asked: 0, turn: s?.turn ?? 0 }
+      } catch (e) {
+        return { why: `where to read its events from is not known: ${said(e)}`, events: [] }
+      }
+      this.searches.set(key, s)
+    }
+    s.asked = this.now()
+    // The last blocks once more: a node can be behind on them, and a reorg changes them.
+    if (s.whole !== undefined) s.next = Math.max(s.from, this.margin(s.next))
+    s.events = s.events.filter((l) => Number(l.blockNumber) < s!.next)
+    while (s.next <= of.to) {
+      if (this.left <= 0) return { why: `its events are read up to block ${s.next - 1} of ${of.to}, and the rest in the next passes`, events: s.events }
+      this.left--
+      const end = Math.min(s.next + RECOVERY_EVENTS_PAGE - 1, of.to)
+      try {
+        const page: readonly ModuleEvent[] = await this.client.getLogs({ address: of.module, events: RECOVERY_EVENTS, fromBlock: BigInt(s.next), toBlock: BigInt(end) })
+        s.events.push(...page.filter((l) => isAddressEqual(l.address, of.module) && !!l.args?.wallet && isAddressEqual(l.args.wallet, of.safe)))
+      } catch (e) {
+        return { why: `its events were not read from block ${s.next} on: ${said(e)}`, events: s.events }
+      }
+      s.next = end + 1
+      s.turn = this.pass
+      const found = pick(s.events)
+      if (found) {
+        this.searches.delete(key)
+        return { found }
+      }
+    }
+    s.whole ??= this.now()
+    return { why: `no event of it in blocks ${s.from} to ${of.to}`, events: s.events }
   }
 }
 
@@ -125,21 +188,29 @@ export class RecoveryEvents {
 export function endOfNonce(events: readonly ModuleEvent[], of: { module: Address; safe: Address; nonce: bigint }): RecoveryEnd | null {
   const end = events.findLast((l) => isAddressEqual(l.address, of.module) && !!l.args?.wallet && isAddressEqual(l.args.wallet, of.safe) && l.args.nonce === of.nonce && (l.eventName === 'RecoveryCanceled' || l.eventName === 'RecoveryFinalized'))
   if (!end || end.blockNumber === null || end.blockHash === null || end.transactionHash === null) return null
-  return { how: end.eventName === 'RecoveryFinalized' ? 'finalized' : 'cancelled', in: { block: Number(end.blockNumber), hash: end.blockHash, tx: end.transactionHash }, nonce: of.nonce }
+  return { how: end.eventName === 'RecoveryFinalized' ? 'finalized' : 'cancelled', in: { block: Number(end.blockNumber), hash: end.blockHash, tx: end.transactionHash } }
 }
 
 /**
- * How `e` ended, by its module's events for this Safe and for its nonce; null when none of them says so. The module's nonce read with
- * the request has moved past the request's own; the event of its landing, when it is among them, has it exactly.
+ * What the landings of a Safe's requests say of the nonce that `e` was read with. `other`: another request landed with it. `as`: `e` landed, with
+ * another one. Neither once one of them is `e` with it.
+ */
+export function landings(e: WatchedRecovery, events: readonly ModuleEvent[]): { other: boolean; as?: ModuleEvent } {
+  const own = BigInt(e.recoveryNonce) - 1n
+  const landed = events.filter((l) => l.eventName === 'RecoveryExecuted' && isAddressEqual(l.address, watchedModule(e)) && !!l.args?.wallet && isAddressEqual(l.args.wallet, e.safe as Address))
+  const its = landed.filter((l) => l.args!.executeAfter === BigInt(e.executeAfter))
+  if (its.some((l) => l.args!.nonce === own)) return { other: false }
+  return { other: landed.some((l) => l.args!.nonce === own), ...(its.length ? { as: its.at(-1)! } : {}) }
+}
+
+/**
+ * How `e` ended, by its module's events for this Safe and for the nonce it was read with; null when none of them says so, or when another
+ * request landed with that nonce. A landing of `e` with another nonce changes nothing of one read in a block. A version from
+ * before could read the nonce of a later block: then nothing is said until that landing is confirmed.
  */
 export function endInEvents(e: WatchedRecovery, events: readonly ModuleEvent[]): RecoveryEnd | null {
-  const mine = events.filter((l) => isAddressEqual(l.address, watchedModule(e)) && !!l.args?.wallet && isAddressEqual(l.args.wallet, e.safe as Address))
-  const landed = mine.filter((l) => l.eventName === 'RecoveryExecuted')
-  const mineLanded = landed.findLast((l) => l.args!.executeAfter === BigInt(e.executeAfter))
-  const own = mineLanded?.args!.nonce ?? BigInt(e.recoveryNonce) - 1n
-  // Another request landed with it: the nonce that was read with this one was of a later block, and that one's end is not this one's.
-  if (!mineLanded && landed.some((l) => l.args!.nonce === own)) return null
-  return endOfNonce(events, { module: watchedModule(e), safe: getAddress(e.safe), nonce: own })
+  const { other, as } = landings(e, events)
+  return other || (as && !e.waitedIn) ? null : endOfNonce(events, { module: watchedModule(e), safe: getAddress(e.safe), nonce: BigInt(e.recoveryNonce) - 1n })
 }
 
 /**
@@ -224,17 +295,20 @@ export function stepWatch(
   }
   const was = req && next.find((e) => !openEntry(e) && here(e) && sameRequest(e, req))
   if (was) {
-    // One request, one entry. The block of its end is the chain's, or a version from before ended it: it does not wait after that.
+    // One request, one entry. The block of its end is the chain's: it does not wait after that. A version from before had its end from the owners
+    // and from one provider: that it waits later says that it had not ended.
     // Not when the nonce has moved: it is another one, made in the same second for the same owners. Nor one that was dropped: it landed again.
     if (was.status !== 'dropped' && read.recoveryNonce <= BigInt(was.recoveryNonce) && (was.final || !was.endedIn || at.stands?.(was))) {
       const after = !!at.block && (was.endedIn ? at.block.block > was.endedIn.block : at.block.time * 1000 > Date.parse(was.endedAt ?? iso))
       // This read is of an older block, or its end is not for good yet, and then who has it is asked.
       if (!after || (was.endedIn && !was.final)) return { next, events, changed, behind: true }
       if (was.after) return { next, events, changed }
-      // Both cannot be: a person has to look.
-      was.after = true
-      events.push({ kind: 'waits after its end', entry: { ...was } })
-      return { next, events, changed: true }
+      if (was.endedIn) {
+        // Both cannot be: a person has to look.
+        was.after = true
+        events.push({ kind: 'waits after its end', entry: { ...was } })
+        return { next, events, changed: true }
+      }
     }
     Object.assign(was, { status: 'pending', recoveryNonce: read.recoveryNonce.toString(), ...(seenIn ? { waitedIn: seenIn } : {}) })
     for (const k of ['endedAt', 'endedIn', 'final', 'after'] as const) delete was[k]
