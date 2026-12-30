@@ -68,6 +68,11 @@ describe('Worker check of the remote guardian prepare (#508)', () => {
     expect(preparedRemoteGuardianMismatch(row, { ...presign(), step: 'present' }, [FILE])).toBe('a transaction where none is signed')
     expect(preparedRemoteGuardianMismatch(row, { ...presign(), step: 'other' }, [FILE])).toBe('another step')
     expect(preparedRemoteGuardianMismatch(row, null, [FILE])).toBe('no body')
+    // The home was not read: what says that there is nothing to sign passes, and nothing else.
+    const { tx: _, safeTxHash: __, ...bare } = presign()
+    expect(preparedRemoteGuardianMismatch(row, { ...bare, step: 'present' }, null)).toBeNull()
+    expect(preparedRemoteGuardianMismatch(row, { ...presign(), step: 'present' }, null)).toBe('a transaction where none is signed')
+    for (const step of ['presign', 'setup', 'other']) expect(preparedRemoteGuardianMismatch(row, { ...presign(), step }, null)).toBe('a transaction for guardians that were not read')
   })
 })
 
