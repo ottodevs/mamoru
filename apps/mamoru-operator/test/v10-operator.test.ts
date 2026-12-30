@@ -238,7 +238,7 @@ describe('the engine sizes to V5\'s bound', () => {
     expect(priv(w.op).opRoomFor(running(w, v8))).toEqual({})
   })
 
-  test('a pool whose room cannot be read has none this review: what V5 would refuse is not sent blind', async () => {
+  test('a pool whose room cannot be read takes no buy and no mint this review; its sales are left to their simulation', async () => {
     const w = world(0n, cfg({}, {}))
     priv(w.op).client.readContract = async (a) => {
       if (String(a.args![1]).toLowerCase() === registryAddress('pool:WETH/USDC/3000', baseRegistry).toLowerCase()) throw new Error('rpc down')
@@ -246,7 +246,7 @@ describe('the engine sizes to V5\'s bound', () => {
     }
     const { out } = await quiet(() => priv(w.op).opRoomFor(running(w, v10)).opRoom!(100n))
     const by = Object.fromEntries(out!.map((r) => [r.pool, r]))
-    expect(by['pool:WETH/USDC/3000']).toEqual({ pool: 'pool:WETH/USDC/3000', room: 0n, sale: 0n, provide: 0n })
+    expect(by['pool:WETH/USDC/3000']).toEqual({ pool: 'pool:WETH/USDC/3000', room: 0n, sale: null, provide: 0n })
     expect(by['pool:USDC/cbBTC/500']!.room).toBe(80n)
   })
 })

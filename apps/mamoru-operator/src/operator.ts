@@ -4808,7 +4808,7 @@ export class Operator {
     let sized = this.v4Sized.get(key)
     if (!sized) {
       const pools = v4PoolsOn(p.sourceChainId).filter((v) => p.buckets.some((b) => b.pools.includes(v.pool)))
-      sized = withActionPolicy(p, ap.address, pools, { caps: v4BudgetCaps(p, cap), ...(ap.gasPolicy ? { gasPolicy: ap.gasPolicy } : {}), ...(ap.bandFactorBps !== undefined ? { bandFactorBps: ap.bandFactorBps } : {}), ...(ap.twapShortWindowSeconds !== undefined ? { twapShortWindowSeconds: ap.twapShortWindowSeconds } : {}), ...(ap.contractVersion ? { contractVersion: ap.contractVersion as 2 | 3 | 5 } : {}), ...(ap.pauseGate ? { pauseGate: ap.pauseGate } : {}) })
+      sized = withActionPolicy(p, ap.address, pools, { caps: v4BudgetCaps(p, cap), ...(ap.gasPolicy ? { gasPolicy: ap.gasPolicy } : {}), ...(ap.bandFactorBps !== undefined ? { bandFactorBps: ap.bandFactorBps } : {}), ...(ap.twapShortWindowSeconds !== undefined ? { twapShortWindowSeconds: ap.twapShortWindowSeconds } : {}), ...(ap.contractVersion ? { contractVersion: ap.contractVersion as 2 | 3 | 5 } : {}), ...(ap.pauseGate ? { pauseGate: ap.pauseGate } : {}), ...(ap.pauseGateOf ? { pauseGateOf: ap.pauseGateOf } : {}) })
       this.v4Sized.set(key, sized)
     }
     return sized
@@ -9975,9 +9975,10 @@ export class Operator {
               try {
                 return { pool: p.pool.name, ...(await v5OpRoom(this.client as never, v5, acc.ctx.address as Address, p.pool, p.in1, block)) }
               } catch (e) {
-                // Without it the engine could send what V5 refuses: its swaps and mints there wait for the next review.
+                // Without it the engine could send what V5 refuses: its buys and mints there wait for the next review. A sale
+                // does not (`sale` null): it is the way out of the other token, and the op's simulation says whether V5 takes it.
                 unread(p.pool.name, e)
-                return { pool: p.pool.name, room: 0n, sale: 0n, provide: 0n }
+                return { pool: p.pool.name, room: 0n, sale: null, provide: 0n }
               }
             }),
           ),

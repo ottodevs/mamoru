@@ -22,6 +22,7 @@ export function fitOpRoom(p: Proposal, obs: Observation, savings: RegistryName, 
   if (p.kind !== 'enter_swap' && p.kind !== 'enter_mint' && p.kind !== 'increase_liquidity') return p
   const rooms = obs.opRoom?.find((r) => r.pool === p.pool)
   if (rooms === undefined) return p
+  if (rooms.sale === null && p.kind === 'enter_swap' && p.tokenIn !== savings) return p
   const room = p.kind !== 'enter_swap' ? (rooms.provide ?? rooms.room) : p.tokenIn !== savings ? (rooms.sale ?? rooms.room) : rooms.room
   const pool = obs.pools.find((x) => x.name === p.pool)
   if (!pool) return p

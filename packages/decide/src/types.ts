@@ -123,9 +123,10 @@ export type Observation = {
    * band (I2), and MamoruActionPolicyV5 one that would move the price over a tenth of its band. Read by the operator with a
    * margin. Absent, or a pool not listed: no such bound (and the observation hashes as before).
    * V5 has one for each kind of op: `room` is then a buy's, `sale` a swap's back into savings, `provide` a mint's or
-   * increase's. Absent: `room` for all three.
+   * increase's. Absent: `room` for all three. `sale` null: the bound could not be read; the sale is left as it is and its
+   * simulation says whether the policy takes it, so a failed read never holds the way out of the other token.
    */
-  opRoom?: { pool: RegistryName; room: bigint; sale?: bigint; provide?: bigint }[]
+  opRoom?: { pool: RegistryName; room: bigint; sale?: bigint | null; provide?: bigint }[]
   /** Block timestamp of the last confirmed re-range, for the policy cooldown. Absent or null: none yet. */
   lastRerangeAt?: bigint | null
   /**
