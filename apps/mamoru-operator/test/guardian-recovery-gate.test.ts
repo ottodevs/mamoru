@@ -3269,7 +3269,7 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
     w.o.state = 'down'
     expect([await run(), w.acc.guardianRecovery?.state]).toEqual([[], 'waiting'])
     w.o.state = undefined
-    expect(await run()).toEqual([expect.stringMatching(/it waited on chain and is gone since 30 min, its nonce unspent; account locked, the file can ask for the same one again/)])
+    expect(await run()).toEqual([expect.stringMatching(/gone from the chain for 30 min, nonce unspent; account locked, the file can ask for it again/)])
     expect([w.acc.guardianRecovery, w.op.ownerSetLock(ctx.accountKey), await run()]).toEqual([expect.objectContaining({ state: 'sending', executeAfter: '0' }), null, []])
     // Its first transaction may still be mined: not before that is known.
     w.o.pendingTx = true

@@ -95,6 +95,15 @@ export const RECOVERIES_AT_ONCE = 8
  */
 export const RECOVERY_NONCE_LOST_MS = 6 * 60 * 60_000
 
+/** Ethereum's blocks: the package of the chains has none of it. */
+export const ETHEREUM_BLOCK_SECONDS = 12
+
+/**
+ * Most gas a recovery's request, or its end, may take on Ethereum, with the 30 % the relayer adds to the estimate. On a fork the request is 309k
+ * with the new passkey's signer made in it.
+ */
+export const RECOVERY_GAS = 600_000n
+
 /** How much of the chain the mark of where a request had not ended yet may be behind, so that it is not written on every pass. */
 export const RECOVERY_OPEN_EVERY_S = 300
 
@@ -170,7 +179,7 @@ export type RecoveryRecord = {
    * `bound`: that block is final (RC-31), on the home, on every Safe of the account. `taken`: the request landed and the
    * owners are none this account had (RC-38), and the block that shows it is final too.
    */
-  state: 'sending' | 'waiting' | 'done' | RecoveredState | 'taken'
+  state: 'sending' | 'waiting' | 'done' | 'recovered' | RecoveredState | 'taken'
   /** Unix seconds, from the module; '0' while sending. */
   executeAfter: string
   txHash?: string
@@ -355,9 +364,14 @@ export class GuardianRecoveryRelay {
   /** The modules' own events, for this relay and for the watch. */
   readonly events: RecoveryEvents
 
+  /** This chain's blocks in that many seconds. */
+  blocks(seconds: number): number {
+    return this.deps.blocks?.(seconds) ?? Math.ceil((seconds * 1000) / chainOf(this.deps.chainId).blockTimeMs)
+  }
+
   constructor(private readonly deps: RecoveryRelayDeps) {
     this.now = deps.now ?? Date.now
-    this.events = new RecoveryEvents(deps.client, (seconds) => (deps.blocks ?? ((s: number) => Math.ceil((s * 1000) / chainOf(deps.chainId).blockTimeMs)))(seconds), () => this.now())
+    this.events = new RecoveryEvents(deps.client, (seconds) => this.blocks(seconds), () => this.now())
     this.wait = recoveryWaits(deps.client as unknown as GuardianClient, deps.registry)
   }
 

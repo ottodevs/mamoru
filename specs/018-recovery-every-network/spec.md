@@ -132,7 +132,9 @@ which can then do everything the first passkey did.
   left there: until it is off, whoever has it can recover that Safe. One that the home still holds stays while it is
   the last way back there. What the home holds is read for it, never taken from a record. While it cannot be read none
   that would stay there is a way back: the removal goes only where the signers are enough without it, and otherwise the
-  answer is to try again.
+  answer is to try again. With two recovery modules on at the home it is the same, since what the second one holds is
+  not read, but the answer is that it is the last way in: a minute does not end that. A Safe of the team that does not
+  count is no way back anywhere, so it goes in every case.
 - **RC-15** The set-up says which networks the file does not cover: those where the account has no Safe yet and whose
   first set-up would not hold the guardian.
 

@@ -1043,6 +1043,12 @@ describe('taking it off', () => {
     w.chains[net].chain.owners = signers
     return w
   }
+  /** What the home's recovery module holds from now on. */
+  const homeHolds = (w: World, g: Address[]) => {
+    const module = w.chains.home.chain.held.get(RECOVERY_MODULE)
+    if (!module) throw new Error('that home has no recovery module')
+    Object.assign(module, { guardians: g, threshold: g.length ? 1n : 0n })
+  }
   const asks = (w: World, at: object, guardian: Address) => w.base.op.prepareGuardianRemove(ctx, { ...at, guardian })
   const sends = (w: World, at: object, p: Awaited<ReturnType<typeof asks>>) => w.base.op.submitGuardianRemove(ctx, { ...approve(live, p), ...at })
 
@@ -1104,11 +1110,9 @@ describe('taking it off', () => {
         expect([net, await why(asks(w, at, goes))]).toEqual([net, UNREAD])
         up()
         // One that was approved while the home held none of them, and is sent now: not read, no; read, by what the home holds, and that approval is still good.
-        const module = w.chains.home.chain.held.get(RECOVERY_MODULE)!
-        const holds = (g: Address[]) => void Object.assign(module, { guardians: g, threshold: g.length ? 1n : 0n })
-        holds([])
+        homeHolds(w, [])
         const p = await asks(w, at, goes)
-        holds(home)
+        homeHolds(w, home)
         down()
         expect([net, held, await why(sends(w, at, p)), w.chains[net].sent]).toEqual([net, held, UNREAD, []])
         up()
@@ -1125,24 +1129,25 @@ describe('taking it off', () => {
       w.chains.home.client.getCode = (async (a: Parameters<typeof real>[0]) => (isAddressEqual(a.address, HOME) ? Promise.reject(new Error('HTTP 503')) : real(a))) as never
       expect([net, await code(asks(w, at, FILE)), await code(asks(w, at, TEAM).then((p) => sends(w, at, p))), guardians(w.chains[net])]).toEqual([net, 'GUARDIAN_READ_UNAVAILABLE', 'OK', [FILE]])
     }
-    // With two recovery modules on the home, what the second one holds was not read: it is not said to be of a minute.
+    // With two recovery modules on the home, what the second one holds was not read: it is not said to be of a minute. Nor does the team's Safe stay by what
+    // the first one holds.
     for (const [net, at] of THERE)
-      for (const [home, held] of [[[], [FILE]], [[FILE], [FILE, Y]], [[FILE], [FILE, TEAM]]] as [Address[], Address[]][]) {
+      for (const [home, held] of [[[], [FILE]], [[FILE], [FILE, Y]], [[FILE], [FILE, TEAM]], [[FILE, TEAM], [FILE, TEAM]]] as [Address[], Address[]][]) {
         const with_ = (signers: Address[]) => {
           const w = last({ on: { home, [net]: held } }, net, signers)
           const { chain } = w.chains.home
           const one = [...chain.modules]
           chain.held.set(LONG, { ...holding, guardians: [FILE] } as never)
-          return { w, two: (on: boolean) => void (chain.modules = on ? [...one, LONG] : one), module: chain.held.get(RECOVERY_MODULE) }
+          return { w, two: (on: boolean) => void (chain.modules = on ? [...one, LONG] : one), on: () => [RECOVERY_MODULE, LONG].filter((m) => chain.modules.includes(m)).length }
         }
-        const { w, two, module } = with_([...OWNERS])
+        const { w, two, on } = with_([...OWNERS])
         two(true)
-        expect([net, held, await code(asks(w, at, FILE))]).toEqual([net, held, 'GUARDIAN_LAST_METHOD'])
+        expect([net, held, on(), await code(asks(w, at, FILE))]).toEqual([net, held, 2, 'GUARDIAN_LAST_METHOD'])
         two(false)
-        if (module) Object.assign(module, { guardians: [], threshold: 0n })
+        homeHolds(w, [])
         const p = await asks(w, at, FILE)
         two(true)
-        if (module && home.length) Object.assign(module, { guardians: home, threshold: 1n })
+        homeHolds(w, home)
         expect([net, held, await code(sends(w, at, p)), w.chains[net].sent]).toEqual([net, held, 'GUARDIAN_LAST_METHOD', []])
         const x = with_([...OWNERS, SECOND])
         x.two(true)
