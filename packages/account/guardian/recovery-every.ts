@@ -21,7 +21,7 @@ import { addressOrNull, RECOVERY_PROOF_MAX_AGE_MS } from './recovery.ts'
  * network takes a recovery file: the file would bring back a part of it. The operators ask one another, so one that is behind keeps it
  * closed for the accounts it has a Safe of. The browser starts a recovery this way once it does: the operators are deployed before it.
  */
-export const RECOVERS_EVERY_SAFE = false
+export const RECOVERS_EVERY_SAFE = true
 
 /** Why a Safe is left out of a recovery. */
 export type LeftOutWhy = 'no-file' | 'no-passkey-signer' | 'not-deployed'

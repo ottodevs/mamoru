@@ -44,7 +44,7 @@ type Internals = {
 function operator(onV4 = true) {
   const state = { accounts: {} as Record<string, AccountState> }
   const store = { state, save: () => {} } as unknown as StateStore
-  const cfg = { chainId: 8453, registry: baseRegistry, blockTimeMs: 2_000, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1 } as OperatorConfig
+  const cfg = { chainId: 8453, recoversEverySafe: false, registry: baseRegistry, blockTimeMs: 2_000, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1 } as OperatorConfig
   const op = new Operator(cfg, {} as PublicClient, { address: SIGNER } as unknown as Relayer, store)
   const acc: AccountState = { accountKey: ctx.accountKey, ctx, trusted: true, active: true, grants: [], revoked: [], managedTokenIds: [], depositsAfter: '0', historyFromBlock: '0', epoch: 0, ops: [], seq: 0 }
   state.accounts[ctx.accountKey] = acc
@@ -146,7 +146,7 @@ describe('remote guardian, remote side refusals (#508)', () => {
   function monad(o: { oneAuth?: boolean; key?: boolean } = {}) {
     const state = { accounts: {} as Record<string, AccountState>, ...(o.key === false ? {} : { remoteKeys: { k: KEY } }) }
     const store = { state, save: () => {} } as unknown as StateStore
-    const cfg = { chainId: 143, registry: monadRegistry, blockTimeMs: 400, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, ...(o.oneAuth === false ? {} : { oneAuth: oneAuthV4Deployment(monadRegistry)! }) } as OperatorConfig
+    const cfg = { chainId: 143, recoversEverySafe: false, registry: monadRegistry, blockTimeMs: 400, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, ...(o.oneAuth === false ? {} : { oneAuth: oneAuthV4Deployment(monadRegistry)! }) } as OperatorConfig
     return new Operator(cfg, { readContract: async () => { throw new Error('no chain here') }, getCode: async () => { throw new Error('no chain here') } } as unknown as PublicClient, { address: SIGNER } as unknown as Relayer, store)
   }
   const code = (p: Promise<unknown>) => p.then(() => 'OK', (e: HttpError) => e.code)

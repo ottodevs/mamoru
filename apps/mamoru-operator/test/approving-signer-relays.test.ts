@@ -772,7 +772,8 @@ describe('RC-04: what is checked right before the send, by itself', () => {
     const setup = row('set up the recovery file')
     const g = await uncreated(setup)
     g.w.knobs.afterSim = () => (g.w.op.siblingStarted = () => true)
-    expect(await nothing(setup, g)).toEqual({ status: 409, code: 'GUARDIAN_NOT_OFFERED_REMOTE' })
+    // The account has one Safe more than when it was prepared.
+    expect(await nothing(setup, g)).toEqual({ status: 409, code: 'GUARDIAN_BUSY' })
     expect(g.w.state.accounts.k!.guardian).toBeUndefined()
     const follow = row('add a signer on the Safe on Ethereum')
     const f = await uncreated(follow)

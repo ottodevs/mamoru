@@ -5,7 +5,7 @@
 import { join } from 'node:path'
 import { encodeFunctionResult, getAddress, isAddressEqual, recoverTypedDataAddress, type Hex } from 'viem'
 import type { Address } from '@mamoru/domain'
-import { RECOVERY_MODULE, recoveryHash, recoveryTypedData } from '@mamoru/account/guardian'
+import { RECOVERY_MODULE, recoveryTypedData } from '@mamoru/account/guardian'
 import { recoveryPasskeyOwner } from '@mamoru/account/guardian/recovery'
 import { safeAbi } from '@mamoru/registry'
 import { endedStands, recoveryStands } from '../../../mamoru-operator/src/recovery-progress.ts'
@@ -23,7 +23,7 @@ const PASSWORD = 'a long password for the file'
 const file = await createRecoveryFile(PASSWORD, { n: 2 ** 12 })
 const other = await createRecoveryFile(PASSWORD, { n: 2 ** 12 })
 
-/** What the spec changes and reads. `replaced`: the operator keeps a later recovery of the account, and none of this one. `refuse`: its code at the prepare, and `then` what changes with it. `lose`: the answer to the request is lost, and the request too with 'all'. */
+/** What the spec changes and reads. `replaced`: the operator keeps a later recovery of the account, and none of this one. `refuse`: its code when its Safes are asked for, and `then` what changes with it. `lose`: the answer to the request is lost, and the request too with 'all'. */
 const at = { refuse: null as string | null, lose: false as boolean | 'all', stands: null as Partial<RecoveryRecord> | null, cancelled: false, replaced: false, then: null as object | null }
 let record: RecoveryRecord | null = null
 let requests = 0
@@ -34,28 +34,30 @@ const operatorFetch = async (url: string, init?: RequestInit) => {
   const safe = getAddress(ctx.address)
   const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
   const what = url.split('/').slice(6).join('/')
-  if (what === 'guardian-recovery/prepare') {
+  // As the operator: one that is on chain waits, and one that is not is asked for again by its own passkey alone.
+  const waits = () => Response.json({ error: 'waits', code: 'RECOVERY_PENDING' }, { status: 409 })
+  if (what === 'guardian-recovery/targets') {
     if (at.refuse) {
       Object.assign(at, at.then)
       return Response.json({ error: 'refused', code: at.refuse }, { status: 409 })
     }
-    const np = body.newPasskey as { x: Hex; y: Hex }
-    const owner = recoveryPasskeyOwner(BigInt(np.x), BigInt(np.y)).address
-    // As the relay: one that is not on chain is asked for again by its own passkey alone.
-    if (record && !(at.stands?.state === 'sending' && isAddressEqual(getAddress(record.owner), owner))) return Response.json({ error: 'waits', code: 'RECOVERY_PENDING' }, { status: 409 })
-    held = { owner, x: np.x, y: np.y, guardian: body.guardian as string, challenge: body.nonce as string }
-    return Response.json({ prepareId: 'ab'.repeat(16), chainId: 8453, safe, guardian: body.guardian, newOwner: owner, recoveryNonce: '0', module: RECOVERY_MODULE, waitSeconds: WAIT, recoveryHash: recoveryHash({ chainId: 8453, safe, newOwners: [owner], nonce: 0n, module: RECOVERY_MODULE }) })
+    if (record && at.stands?.state !== 'sending') return waits()
+    return Response.json({ targets: [{ chainId: 8453, safe, module: RECOVERY_MODULE, waitSeconds: WAIT, recoveryNonce: '0' }], leftOut: [] })
   }
-  if (what === 'guardian-recovery') {
+  if (what === 'guardian-recovery/start') {
+    const { x, y } = body.newPasskey as { x: Hex; y: Hex }
+    const owner = recoveryPasskeyOwner(BigInt(x), BigInt(y)).address
+    if (record && !(at.stands?.state === 'sending' && isAddressEqual(getAddress(record.owner), owner))) return waits()
     if (at.lose === 'all') throw new Error('the connection was closed')
     requests++
-    const signer = await recoverTypedDataAddress({ ...recoveryTypedData({ chainId: 8453, safe, newOwners: [getAddress(held!.owner) as Address], nonce: 0n, module: RECOVERY_MODULE }), signature: body.signature as Hex })
+    const [asked] = body.requests as { signature: Hex }[]
+    const signer = await recoverTypedDataAddress({ ...recoveryTypedData({ chainId: 8453, safe, newOwners: [owner], nonce: 0n, module: RECOVERY_MODULE }), signature: asked!.signature })
     if (!isAddressEqual(signer, file.address)) return Response.json({ error: 'not signed by the file', code: 'BAD_SIGNATURE' }, { status: 400 })
     const executeAfter = String(Math.floor(Date.now() / 1000) + WAIT)
-    record = { ...held!, chainId: 8453, safe, recoveryNonce: '0', module: RECOVERY_MODULE, ownersBefore: [], requestedAt: new Date().toISOString(), state: 'waiting', executeAfter }
+    record = { owner, x, y, guardian: body.guardian as string, challenge: body.nonce as string, chainId: 8453, safe, recoveryNonce: '0', module: RECOVERY_MODULE, ownersBefore: [], requestedAt: new Date().toISOString(), state: 'waiting', executeAfter }
     at.stands = null
     if (at.lose) throw new Error('the connection was closed')
-    return Response.json({ state: 'requested', chainId: 8453, safe, newOwner: record.owner, executeAfter })
+    return Response.json({ attempt: record.challenge, progress: recoveryStands(record, WAIT) })
   }
   if (what === 'guardian-recovery/progress') {
     if (!record || at.replaced || !isAddressEqual(getAddress(record.owner), getAddress(body.newOwner as string))) return Response.json(null)
@@ -63,7 +65,6 @@ const operatorFetch = async (url: string, init?: RequestInit) => {
   }
   return Response.json({ error: 'not found' }, { status: 404 })
 }
-let held: Pick<RecoveryRecord, 'owner' | 'x' | 'y' | 'guardian' | 'challenge'> | null = null
 
 const chainFetch = async (_url: string, init: RequestInit) => {
   const req = JSON.parse(String(init.body)) as { id: number; method: string; params: [{ data: Hex }] }

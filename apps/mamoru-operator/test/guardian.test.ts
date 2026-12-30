@@ -842,7 +842,7 @@ function operator(o: Parameters<typeof world>[0] = {}) {
   const client = deps.client
   const state = { accounts: {} as Record<string, AccountState> }
   const store = { state, save: () => {} } as unknown as StateStore
-  const cfg = { chainId: 8453, registry: baseRegistry, blockTimeMs: 2_000, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, recoveryWitnesses: twoLike(() => client) } as OperatorConfig
+  const cfg = { chainId: 8453, recoversEverySafe: false, registry: baseRegistry, blockTimeMs: 2_000, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, recoveryWitnesses: twoLike(() => client) } as OperatorConfig
   const op = new Operator(cfg, client, relayer, store)
   const acc: AccountState = { accountKey: ctx.accountKey, ctx, trusted: true, active: true, grants: [], revoked: [], managedTokenIds: [], depositsAfter: '0', historyFromBlock: '0', epoch: 0, ops: [], seq: 0 }
   state.accounts[ctx.accountKey] = acc
@@ -976,13 +976,13 @@ describe('guardian gate and what it blocks after (#512)', () => {
     expect(acc.guardian?.pending).toBeUndefined()
   })
 
-  test('a guardian found on chain on an account that already runs a Safe elsewhere is not recorded: those Safes keep running', async () => {
+  test('a guardian found on chain on an account that already runs a Safe elsewhere is on record as on any other', async () => {
     const { op, acc, w } = operator()
     acc.remote = { chainId: 143, address: getAddress(`0x${'4e'.repeat(20)}`) as Hex, spec: { chainId: 143, policyId: 'x', sessionKey: zeroAddress, validAfter: 0, validUntil: 1, capUsdc: '0' }, permissionIds: [] }
     Object.assign(w.chain, { enabled: true, modules: [RECOVERY_MODULE, SAFE7579], guardians: [fileKey.address], threshold: 1n })
     await op.guardianStatus(ctx)
-    expect(acc.guardian).toBeUndefined()
-    expect(op.guardianBlocksRemote(ctx.accountKey)).toBeNull()
+    expect(acc.guardian).toEqual({ address: fileKey.address, at: expect.any(String) })
+    expect(op.guardianBlocksRemote(ctx.accountKey)).not.toBeNull()
   })
 
   test('a guardian set at creation does not block the Ethereum sibling (its setup carries it); a relayed one does', async () => {
@@ -994,20 +994,9 @@ describe('guardian gate and what it blocks after (#512)', () => {
     expect(op.siblingInScope(ctx)).toBe(false)
   })
 
-  test('otto/mamoru#615: a removal that ran and could not be read after it takes the record with it; one that leaves a guardian does not', async () => {
-    for (const [remaining, stays] of [['0', false], ['1', true], [undefined, true]] as const) {
-      const { op, acc } = operator()
-      acc.guardian = { address: fileKey.address, at: '' }
-      ;(op as unknown as { guardianRelay: () => unknown }).guardianRelay = () => ({ removalOf: () => fileKey.address, submit: async () => ({ state: 'done', action: 'remove', status: { state: 'not-read' }, ...(remaining ? { remaining } : {}) }) })
-      await op.submitGuardianRemove(ctx, {} as never)
-      expect(!!acc.guardian).toBe(stays)
-    }
-  })
-
-  test('otto/mamoru#615: with every Safe recovered it takes the record with it once two providers do not show that guardian', async () => {
+  test('otto/mamoru#615: a removal takes the record with it once two providers do not show that guardian', async () => {
     for (const [what, shown, stays] of [['gone', [], false], ['there', [fileKey.address], true], ['not read', null, true]] as const) {
       const { op, acc, w } = operator({ enabled: true, modules: [RECOVERY_MODULE, SAFE7579], guardians: [...(shown ?? [])], threshold: BigInt(shown?.length ?? 0), unread: !shown })
-      ;(op as unknown as { cfg: OperatorConfig }).cfg.recoversEverySafe = true
       acc.guardian = { address: fileKey.address, at: '' }
       ;(op as unknown as { guardianRelay: () => unknown }).guardianRelay = () => ({ removalOf: () => fileKey.address, submit: async (_a: unknown, _b: unknown, _c: unknown, onSend: (o: { guardian: string; nonce: bigint }) => void) => (onSend({ guardian: fileKey.address, nonce: w.chain.nonce - 1n }), { state: 'done', action: 'remove', status: { state: 'not-read' }, remaining: '0' }) })
       await op.submitGuardianRemove(ctx, {} as never)

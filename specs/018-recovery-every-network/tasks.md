@@ -34,9 +34,9 @@ touch who can sign, sign in or recover), recorded with `bun run verdict`.
 - **T8 Gates and pilot.** RC-50. RCS-61. First gate: the audit of T1 and T2 under #498, then `second_passkey_live`,
   which stays on, and `approve_any_passkey` for the team's accounts, then everyone. Second gate: the audit of T3 to T7
   and the checklist of #497, then `guardian_recovery`: first for accounts named by their key; then, with
-  `RECOVERS_EVERY_SAFE` true on every operator, for the team's accounts and everyone. Until that constant is true one node
-  can take a guardian off the record (plan, section D). Must not: turn either on in production without the owner's GO, or
-  open `guardian_recovery` to an account that is not named while the constant is false.
+  `RECOVERS_EVERY_SAFE` true on every operator, for the team's accounts and everyone. On an operator
+  from before that, one node can take a guardian off the record. Must not: turn either on in production without the owner's
+  GO, or open `guardian_recovery` to an account that is not named while an operator runs with the constant false.
 
 T1 and T2 ship to production with their flag off and do not wait for the rest: they do not depend on the file. T3 closes
 the gap that makes today's recovery useless on Base. T1 to T3 do not wait for spec 017.
