@@ -3,13 +3,13 @@
 // the operator: how much of a change is the prices, and how much is money that moved.
 //
 // The account says it. The book keeps what it held at the last read and at which prices, so the next one can work out what the
-// prices alone did to it (`movesSince`). Less than that is money that went out, more is money that came in. Nobody is asked who
+// prices alone did to it (`flowSince`). Less than that is money that went out, more is money that came in. Nobody is asked who
 // moved it, when or in which block: every answer to that can be late, missing or taken back.
 
-import { DEFAULT_MIN_ENTRY, stopActs, stopHighAt, stopPricesOf, stopStep, stopValueOf, stopWorthAt, type Observation, type StopPrices, type StopState } from '@mamoru/decide'
+import { DEFAULT_MIN_ENTRY, isVolatile, stopActs, stopHighAt, stopPricesOf, stopStep, stopValueOf, stopWorthAt, type Observation, type StopPrices, type StopState } from '@mamoru/decide'
 import { stopErrors, type PolicyVersion, type Stop, type StopOff } from '@mamoru/policy'
 import type { Registry } from '@mamoru/registry'
-import { movedSince, unsettledOps } from './hold-book.ts'
+import { done, movedSince, unsettledOps } from './hold-book.ts'
 import { savingsOf } from './savings.ts'
 import type { StoredOp } from './state.ts'
 
@@ -71,10 +71,13 @@ export type StopNow = {
 /** Everything the harvests ever put in savings, by `atBlock`. A receipt read late counts when it is read, as in the savings books. */
 export const savedBy = (ops: readonly StoredOp[], registry: Registry, atBlock: number): bigint => savingsOf(ops.filter((o) => o.savingsIn), registry, { atBlock }).pending
 
-/** The USDC that came in after `block`, as the observation itself read it, but for what the account's own operations brought to the Safe. */
+/**
+ * The USDC that came in after `block` and up to the read, as the observation itself read it, but for what the account's own operations
+ * brought to the Safe. Its log may go further than its balances: what they do not have yet is of the next read.
+ */
 function depositsSince(obs: Observation, block: number, ops: readonly StoredOp[]): bigint {
   const own = new Set(ops.map((o) => o.txHash?.toLowerCase()))
-  return obs.deposits.reduce((s, d) => (d.block > BigInt(block) && !own.has(d.txHash.toLowerCase()) ? s + d.amount : s), 0n)
+  return obs.deposits.reduce((s, d) => (d.block > BigInt(block) && d.block <= obs.block.number && !own.has(d.txHash.toLowerCase()) ? s + d.amount : s), 0n)
 }
 
 /** Whether an operation its owner signed may have moved money after `block`. One prepared and never sent does not: that is the withdraw screen left open. */
@@ -83,16 +86,41 @@ export function ownerMoved(ops: readonly StoredOp[], block: number, nowMs: numbe
   return unsettledOps(own, nowMs).length > 0 || movedSince(own, block)
 }
 
-/** The most a batch of the engine can land after the read it was decided on: its own deadline, the longer of the two it signs. */
-const ENGINE_LANDS_SECONDS = 300
 /**
- * Whether the account's own operations since the last read that counted were decided on it, so they came before the prices moved. One
- * that landed later was not: only a way out, while the stop is not read. One still on its way landed now at the latest.
+ * The operations of the engine that landed after the last read. They were decided on it and land at once, so before the prices moved.
+ * One that reverted moved nothing. One still on its way has landed, for the interval it was sent in and for no other: a row that
+ * nobody settles stays for days.
  */
-export function engineMoved(ops: readonly StoredOp[], last: { block: number; time: number }, obs: Observation): boolean {
-  const [block, now] = [Number(obs.block.number), Number(obs.block.timestamp)]
-  const landed = ops.flatMap((o) => (o.opId.startsWith('eng-') ? [o.block ?? (o.state === 'submitted' ? block : 0)] : [])).filter((b) => b > last.block && b <= block)
-  return landed.length > 0 && landed.every((b) => ((b - last.block) * (now - last.time)) / (block - last.block) <= ENGINE_LANDS_SECONDS)
+export const engineOps = (ops: readonly StoredOp[], last: Pick<StopBook['last'], 'block' | 'time'>): StoredOp[] =>
+  ops.filter((o) => o.opId.startsWith('eng-') && (done(o) ? o.block > last.block : o.state === 'submitted' && (o.block ?? Infinity) > last.block && Date.parse(o.updatedAt) >= last.time * 1_000))
+
+/** What the engine bought and what it sold since the last read, by token: what its quotes said. A landing written in several rows is one. */
+function tradedSince(ops: readonly StoredOp[], last: StopBook['last'], asset: string): Pick<Known, 'bought' | 'sold'> {
+  const swaps = engineOps(ops, last).filter((o) => o.amountIn && o.amountOut && o.tokenIn && o.tokenOut && o.step === 'enter_swap')
+  const [bought, sold]: Record<string, bigint>[] = [{}, {}]
+  for (const o of new Map(swaps.map((x) => [x.userOpHash?.toLowerCase() || x.opId, x])).values()) {
+    if (o.tokenOut !== asset) bought![o.tokenOut!] = (bought![o.tokenOut!] ?? 0n) + BigInt(o.amountOut!)
+    if (o.tokenIn !== asset) sold![o.tokenIn!] = (sold![o.tokenIn!] ?? 0n) + BigInt(o.quotedIn ?? o.amountIn!)
+  }
+  return { bought: bought!, sold: sold! }
+}
+
+/**
+ * What the withdrawals made here since the last read took out of what the policy manages: the account had that much less at some
+ * moment, whatever came in after. Savings are apart, and one that took savings nobody can price says nothing.
+ */
+function paidSince(ops: readonly StoredOp[], last: StopBook['last'], obs: Observation): bigint {
+  const rate = (name: string) => (obs.vaults ?? []).find((v) => v.name === name && v.shares > 0n)
+  return ops.reduce((sum, o) => {
+    if (!o.opId.startsWith('own-') || o.kind !== 'transfer' || !o.amountUsdc || !done(o) || o.block <= last.block || BigInt(o.block) > obs.block.number) return sum
+    let left = BigInt(o.amountUsdc) + BigInt(o.feeUsdc ?? '0') - BigInt(o.savingsOut?.pending ?? '0')
+    for (const [name, shares] of Object.entries(o.savingsOut?.shares ?? {})) {
+      const v = rate(name)
+      if (!v) return sum
+      left -= (BigInt(shares) * v.assets) / v.shares
+    }
+    return left > 0n ? sum + left : sum
+  }, 0n)
 }
 
 /** A block this much older than the last one read is not a provider that lags: the book is from another chain state. */
@@ -119,44 +147,84 @@ const holding = (obs: Observation, held: StopHoldings): Observation => ({
 })
 
 /**
- * What an account worth `was` at the last read is worth by the move of the prices alone, had it held what `obs` holds. A pool that
- * had no price then is left out of both sides: its first one is no rise.
+ * What the operator knows that moved since the last read: the USDC that came in and that went to savings, what withdrawals made here
+ * paid out, and the tokens the engine bought and sold.
  */
-function byPrices(was: bigint, obs: Observation, then: StopPrices, now: StopPrices, policy: PolicyVersion): bigint {
-  const before = stopWorthAt(obs, then, policy)
-  return before > 0n ? (was * stopWorthAt(obs, Object.fromEntries(Object.keys(then).map((k) => [k, now[k]!])), policy)) / before : was
+export type Known = { came: bigint; saved: bigint; paid: bigint; bought: Record<string, bigint>; sold: Record<string, bigint> }
+export const NOTHING: Known = { came: 0n, saved: 0n, paid: 0n, bought: {}, sold: {} }
+
+/**
+ * SP-06: what the prices alone can have made of an account since the last read.
+ * - `still`: with what it held then, if nothing moved until now.
+ * - `atOnce`: with what it holds now, if it all moved at once, before them.
+ * - `least`: the least of every order there can have been. A movement may have come before the prices or after, so a fall was on the
+ *   most it held in the pools beside the smallest account it was, and a rise was a part of the largest one.
+ * While it holds the same they are one. A pool that had no price then moved nothing: its first one is no rise. `taken`: the pools hold
+ * less than the engine had left in them, so something else took from them.
+ */
+export function pricedSince(last: StopBook['last'], obs: Observation, prices: StopPrices, known: Known, policy: PolicyVersion): { still: bigint; atOnce: bigint; least: bigint; taken: boolean } {
+  const was = BigInt(last.value)
+  const now = Object.fromEntries(Object.keys(last.prices).map((k) => [k, prices[k]!]))
+  // The cash (idle, in the vaults, in fees not collected yet) and the rest, which is what a price moves.
+  const asset = policy.savingsAsset
+  const cut = policy.buckets.filter(isVolatile).flatMap((b) => b.pools as readonly string[])
+  const tokens = new Set<string>(obs.pools.flatMap((p) => (cut.includes(p.name) ? [p.token0, p.token1] : [])))
+  // Without the stable ones, which are in the pools and as good as cash.
+  const risky = (o: Observation): Observation => ({ ...o, balances: Object.fromEntries(Object.entries(o.balances).filter(([t]) => tokens.has(t))) as Observation['balances'], positions: o.positions.filter((p) => cut.includes(p.pool ?? '')) })
+  const parts = (o: Observation) => {
+    const fees = (p: Observation['positions'][number]) => { const pool = o.pools.find((x) => x.name === p.pool); return { ...p, ...(pool?.token0 === asset ? { collectable0: 0n } : pool?.token1 === asset ? { collectable1: 0n } : {}) } }
+    const pools: Observation = { ...o, balances: { ...o.balances, [asset]: 0n }, vaults: [], positions: o.positions.map(fees) }
+    const rest = stopWorthAt(pools, last.prices, policy)
+    return { rest, cash: stopWorthAt(o, last.prices, policy) - rest, by: stopWorthAt(pools, now, policy) - rest, risk: stopWorthAt(risky(pools), last.prices, policy) }
+  }
+  const then = holding(obs, last.held)
+  const swapped = (by: Record<string, bigint>, sign: bigint) => parts({ ...then, balances: { ...then.balances, ...Object.fromEntries(Object.entries(by).map(([t, x]) => [t, (then.balances[t as never] ?? 0n) + sign * x])) } })
+  // What it held then, what it holds now, and in between: with all that the engine bought, and without all that it sold.
+  const [a, b, c, d] = [parts(then), parts(obs), swapped(known.bought, 1n), swapped(known.sold, -1n)]
+  const net = c.rest + d.rest - a.rest
+  const [min, max] = [(p: bigint, q: bigint) => (p < q ? p : q), (p: bigint, q: bigint) => (p > q ? p : q)]
+  const on = (by: bigint, base: bigint) => (base > 0n ? was + (was * by) / base : was)
+  const left = max(0n, b.cash - known.came)
+  // With what has its first price now.
+  const full = stopWorthAt(obs, prices, policy) - b.by + known.saved
+  // What it sold missed a rise, at most all of it: more than it held then is something that came in.
+  const x = [a, b, c, a.by > 0n ? { ...a, by: max(0n, d.by) } : a].reduce((p, q) => (q.by < p.by ? q : p))
+  const still = on(a.by, a.rest + a.cash)
+  const atOnce = on(b.by, b.by < 0n ? b.rest + left : full)
+  // The smallest account: no more than it was less what was paid out, for what came in may have come after; no less than what fell of
+  // it, nor than what of it the prices move; and else the smaller of the two, for cash that became another token is still there.
+  const small = max(max(x.risk, -x.by), min(was - known.paid, max(x.rest + min(left, max(0n, a.cash - (c.rest - a.rest))), b.rest + left)))
+  const worst = on(x.by, x.by < 0n ? small : max(was + known.came, full))
+  return { still, atOnce, least: [still, atOnce, worst].reduce(min), taken: c.rest !== d.rest && b.rest + gainSlackOf(was) < net }
 }
 
 /**
- * SP-06: the two values the prices alone can have made of the account since the last read: with what it held then, if nothing moved
- * until now, and with what it holds now, if it all moved at once. While it holds the same they are one.
- */
-export const pricedSince = (last: StopBook['last'], obs: Observation, prices: StopPrices, policy: PolicyVersion): [still: bigint, atOnce: bigint] =>
-  [byPrices(BigInt(last.value), holding(obs, last.held), last.prices, prices, policy), byPrices(BigInt(last.value), obs, last.prices, prices, policy)]
-
-/**
- * SP-06: what came in (over 0) and went out (under 0) since the last read, in what this one is worth. Between the two values of
- * `pricedSince` the change is a gain or a loss. Under both, money went out, whatever took it: a withdrawal, a fee, what a swap cost.
- * None is ever a fall. Over both by the slack, money came in. What moved is measured from the lower of the two, so a fall next to it
- * is never made smaller.
+ * SP-06: what came in (over 0) or went out (under 0) since the last read, in what this one is worth. One number: the order of what
+ * moved is not known, and no part of it says that the account was empty in between.
  *
- * `known`: deposits seen, less what was put in savings. Taken off first, however small. `engine`: the account's own operations moved
- * it at once, so the second of the two is what the prices did, and what is missing from it is what they cost. `owner`: an operation of
- * the owner may be in between. Then all that is off is money, since a withdrawal would fit between the two.
+ * It is measured from the least that the prices can have left (`pricedSince`), so a fall is never made smaller by what moved beside
+ * it. Under it, money went out, whatever took it: a withdrawal, a fee, what a swap cost. None is ever a fall. Over it, up to the slack,
+ * it is a gain, and more is money that came in. Beside something that is known to have moved there is no gain.
+ *
+ * `by.engine`: the account's own operations moved it at once, so `atOnce` is what the prices did, and what is off it, up to the slack,
+ * is what they cost. More than that is something else that moved, and the least counts. So it does with an operation of the owner
+ * beside them, and when it is not sure (`by.unsure`): a review in between did not count, so what the engine did then may have come
+ * after the prices moved; or what came in may be what the engine sold for.
  */
-export function movesSince(last: StopBook['last'], obs: Observation, value: bigint, prices: StopPrices, known: bigint, by: { owner: boolean; engine: boolean }, policy: PolicyVersion): bigint[] {
-  const [still, atOnce] = pricedSince(last, obs, prices, policy)
-  const [low, top] = still < atOnce ? [still, atOnce] : [atOnce, still]
-  const own = value - known
-  const least = by.engine ? atOnce : low
-  const moved = by.owner || own < least ? own - least : own > top + gainSlackOf(BigInt(last.value)) ? own - low : 0n
-  return [known, moved].filter((x) => x !== 0n)
+export function flowSince(last: StopBook['last'], obs: Observation, value: bigint, prices: StopPrices, known: Known, by: { owner: boolean; engine: boolean; unsure: boolean }, policy: PolicyVersion): bigint {
+  const { atOnce, least, taken } = pricedSince(last, obs, prices, known, policy)
+  const slack = gainSlackOf(BigInt(last.value))
+  const own = value - known.came + known.saved
+  const traded = by.engine && !by.unsure && !by.owner && !taken && own >= atOnce - slack && own <= atOnce + slack
+  const from = traded ? atOnce : least
+  const money = by.owner || known.came !== 0n || known.saved !== 0n || own < from || own > from + slack
+  return money ? value - from : 0n
 }
 
 /** How much of the account the prices took since the last read, bps: what a stop that cannot read is not acting on. */
 export function fallenSince(last: StopBook['last'], obs: Observation, policy: PolicyVersion): number {
   const was = BigInt(last.value)
-  return was > 0n ? Math.max(0, Number(((was - pricedSince(last, obs, stopPricesOf(obs, last.prices), policy)[0]) * 10_000n) / was)) : 0
+  return was > 0n ? Math.max(0, Number(((was - pricedSince(last, obs, stopPricesOf(obs, last.prices), NOTHING, policy).still) * 10_000n) / was)) : 0
 }
 
 const whole = (v: unknown): v is string => typeof v === 'string' && /^\d{1,60}$/.test(v)
@@ -201,8 +269,8 @@ export type StopRead = {
   said?: { alert: boolean; text: string }
   /** What moved that nobody told, when it is more than fees and interest: raw USDC, under 0 when it went out. */
   moved?: bigint
-  /** The file must have it before the next step. */
-  save: boolean
+  /** With no answer: what changed all the same, and the file must have. One with an answer is always written. */
+  save?: true
 }
 
 export const usd = (raw: bigint) => `${raw < 0n ? '-' : ''}${(Number(raw < 0n ? -raw : raw) / 1e6).toFixed(2)} USDC`
@@ -222,7 +290,13 @@ export function nextStop(kept: StopAccount | undefined, r: StopNow, policy: Poli
   const book = kept?.on && why === null ? kept.book! : null
   const prices = stopPricesOf(r.obs, book?.last.prices)
   const value = stopValueOf(r.obs, policy, book?.last.prices)
-  if (value === null) return { next: same, stop: null, unread: 'a vault or a price of the account was not read', save: false }
+  const asked = kept?.lost !== undefined && stop.rearmAt !== undefined && stop.rearmAt > kept.lost.at && now >= stop.rearmAt
+  // Before what this read says of the account: it is lost whether that is whole or not.
+  if (why !== null && !asked) {
+    const lost = kept!.lost ? {} : { save: true as const, said: { alert: true, text: `lost its high (${why}): nothing is bought or sold until a later stop.rearmAt starts it again` } }
+    return { next: { ...same, lost: kept!.lost ?? { at: now, why } }, stop: null, unread: `${why}, and nobody has started its high again`, ...lost }
+  }
+  if (value === null) return { next: same, stop: null, unread: 'a vault or a price of the account was not read' }
 
   const write = (state: StopState): StopBook => ({
     safe,
@@ -238,27 +312,25 @@ export function nextStop(kept: StopAccount | undefined, r: StopNow, policy: Poli
     last: { block, time: now, value: value.value.toString(), saved: r.saved.toString(), held: holdingsOf(r.obs, policy), prices },
   })
   const start = (on: string, text: string, alert: boolean): StopRead => {
-    const state = stopStep(null, { ...value, now, flows: [] }, policy, stop)
-    return { next: { on, book: write(state), ...(same.rule ? { rule: same.rule } : {}), ...(same.unread ? { unread: same.unread } : {}) }, stop: stopActs(state), said: { alert, text }, save: true }
+    const state = stopStep(null, { ...value, now, flow: 0n }, policy, stop)
+    return { next: { on, book: write(state), ...(same.rule ? { rule: same.rule } : {}), ...(same.unread ? { unread: same.unread } : {}) }, stop: stopActs(state), said: { alert, text } }
   }
   if (!kept?.on) return start(iso, `starts: its high is the ${usd(value.value)} there are`, false)
-  if (why !== null) {
-    if (stop.rearmAt !== undefined && stop.rearmAt > (kept.lost?.at ?? now) && now >= stop.rearmAt) return start(kept.on, `starts again at ${usd(value.value)}, because somebody asked for it after ${why}`, true)
-    return { next: { ...same, lost: kept.lost ?? { at: now, why } }, stop: null, unread: `${why}, and nobody has started its high again`, save: !kept.lost, ...(kept.lost ? {} : { said: { alert: true, text: `lost its high (${why}): nothing is bought or sold until a later stop.rearmAt starts it again` } }) }
-  }
-  if (block <= book!.last.block) return { next: same, stop: null, unread: block === book!.last.block ? 'this block was counted already' : 'this read is of an older block than the last one', save: false }
+  if (why !== null) return start(kept.on, `starts again at ${usd(value.value)}, because somebody asked for it after ${why}`, true)
+  if (block <= book!.last.block) return { next: same, stop: null, unread: block === book!.last.block ? 'this block was counted already' : 'this read is of an older block than the last one' }
 
   const { last, share, high: _h, from: _f, safe: _s, since, ...marks } = book!
-  const known = depositsSince(r.obs, last.block, r.ops) - (r.saved - BigInt(last.saved))
-  const flows = movesSince(last, r.obs, value.value, prices, known, { owner: ownerMoved(r.ops, last.block, Date.parse(iso)), engine: engineMoved(r.ops, last, r.obs) }, policy)
-  const state = stopStep({ high: BigInt(book!.high), since, seen: BigInt(last.value), share: share.bps, ...marks }, { ...value, now, flows }, policy, stop)
-  const moved = flows.reduce((s, f) => s + f, 0n) - known
+  const known: Known = { came: depositsSince(r.obs, last.block, r.ops), saved: r.saved - BigInt(last.saved), paid: paidSince(r.ops, last, r.obs), ...tradedSince(r.ops, last, policy.savingsAsset) }
+  const landed = engineOps(r.ops, last)
+  // What came in beside one whose hash nobody has yet may be what that one sold for.
+  const unsure = kept.unread !== undefined || (known.came > 0n && landed.some((o) => !o.txHash))
+  const flow = flowSince(last, r.obs, value.value, prices, known, { owner: ownerMoved(r.ops, last.block, Date.parse(iso)), engine: landed.length > 0, unsure }, policy)
+  const state = stopStep({ high: BigInt(book!.high), since, seen: BigInt(last.value), share: share.bps, ...marks }, { ...value, now, flow }, policy, stop)
+  const moved = flow - known.came + known.saved
   return {
     next: { ...same, book: write(state) },
     stop: stopActs(state),
     ...((moved < 0n ? -moved : moved) > gainSlackOf(BigInt(last.value)) ? { moved } : {}),
-    // The rest of a book the next read works out again from an older one.
-    save: state.share !== share.bps || !!state.selling !== !!marks.selling || state.zeros !== marks.zeros,
   }
 }
 

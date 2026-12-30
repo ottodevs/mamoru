@@ -67,8 +67,8 @@ const high = (usdc: bigint, share = 6000): StopState => ({ high: usdc * USDC, si
 /** Under `hand`, after two reads that left nothing in the pools. */
 const out = (usdc: bigint): StopState => ({ ...high(usdc, 0), zeros: 2 })
 /** One review as the operator and the Lab make it: the read, the state after it, and the observation `decide` gets. */
-function review(o: Observation, prev: StopState | null, p: PolicyVersion = ON, flows: readonly bigint[] = [], now = 1): { o: Observation; state: StopState } {
-  const state = stopStep(prev, { ...stopValueOf(bucketObs(o, p), p)!, now, flows }, p, p.stop!)
+function review(o: Observation, prev: StopState | null, p: PolicyVersion = ON, flow = 0n, now = 1): { o: Observation; state: StopState } {
+  const state = stopStep(prev, { ...stopValueOf(bucketObs(o, p), p)!, now, flow }, p, p.stop!)
   return { state, o: { ...o, stop: stopActs(state) } }
 }
 const allowed = new Set(V8.session.grants.map(grantKey))
@@ -166,7 +166,7 @@ describe('the limit and the share in force (SP-05)', () => {
     expect(decide(r.o, ON).proposal).toBeNull()
   })
 
-  const read = (value: bigint, volatile: bigint, over: Partial<StopRead> = {}): StopRead => ({ value: value * USDC, volatile: volatile * USDC, ups: {}, now: 5, flows: [], ...over })
+  const read = (value: bigint, volatile: bigint, over: Partial<StopRead> = {}): StopRead => ({ value: value * USDC, volatile: volatile * USDC, ups: {}, now: 5, flow: 0n, ...over })
   const share = (s: StopState) => s.share
 
   test('the share does not flip at an edge: down only once the limit is a twentieth under it, up only once it is that much over the next step', () => {
@@ -452,7 +452,7 @@ describe('going to Stable', () => {
 
   test('a deposit into an account at its floor goes to Stable and waits there', () => {
     const o = account(850n, 0n, { balances: { USDC: 100n * USDC, USDT: 0n, cbBTC: 0n, WETH: 0n } })
-    const r = review(o, high(1_000n, 0), ON, [100n * USDC])
+    const r = review(o, high(1_000n, 0), ON, 100n * USDC)
     expect(r.state.share).toBe(0)
     expect(decide(r.o, ON).proposal).toMatchObject({ kind: 'vault_deposit', bucket: 'stables', assets: 100n * USDC })
   })
@@ -541,13 +541,22 @@ describe('where it stands is not known (SP-07): only the way out is proposed', (
         expect(stopValueOf(x, ON, stopPricesOf(o))).toEqual(valueOf(sent))
       }
     }
+    // With nothing else in it the account is not empty: what it is worth is not known.
+    const alone = (over: Partial<Observation>) => obs({ vaults: vaults(0n), ...over })
+    const usdt = { balances: { USDC: 5n, USDT: 500n * USDC, cbBTC: 0n, WETH: 0n } }
+    for (const over of [usdt, { positions: [position(POOLS[0]!, 9n, 100n * USDC)] }, { positions: [{ ...position(POOLS[0]!, 9n, 100n * USDC), liquidity: 0n, collectable0: 4n }] }, { positions: [{ ...position(POOLS[0]!, 9n, 100n * USDC), liquidity: 0n, collectable1: 4n }] }]) {
+      expect(stopValueOf(noTwap(alone(over), name), ON)).toBeNull()
+      expect(stopValueOf(alone(over), ON)).not.toBeNull()
+    }
+    expect(stopValueOf(noTwap(alone({}), name), ON)).toMatchObject({ value: 0n })
+    expect(stopValueOf(noTwap(alone(usdt), name), ON, stopPricesOf(o))!.value).toBeGreaterThan(499n * USDC)
     // A TWAP that was read is the one that counts, whatever the last was.
     expect(stopPricesOf(o, { [name]: 700, 'pool:OTHER/USDC/500': 5 })).toEqual(stopPricesOf(o))
   })
 })
 
 describe('the high (SP-06)', () => {
-  const at = (now: number, value: bigint, flows: bigint[] = []): StopRead => ({ now, value: value * USDC, volatile: 0n, ups: {}, flows: flows.map((f) => f * USDC) })
+  const at = (now: number, value: bigint, flow = 0n): StopRead => ({ now, value: value * USDC, volatile: 0n, ups: {}, flow: flow * USDC })
   const step = (s: StopState | null, r: StopRead) => stopStep(s, r, ON, STOP)
 
   test('starts at the value, follows it up, stays when it falls', () => {
@@ -563,34 +572,36 @@ describe('the high (SP-06)', () => {
   test('money in or out moves it in proportion: the share is the one before, also at the floor and after a loss of any size', () => {
     for (const before of [950n, 850n, 600n, 300n, 40n]) {
       const same = step(high(1_000n, 0), at(5, before)).share
-      for (const flows of [[500n], [10_000n], [-before / 2n], [-(before - 1n)], [300n, -200n], [-20n, 700n, -100n]]) {
-        const s = step(high(1_000n, 0), at(5, before + flows.reduce((a, b) => a + b, 0n), flows))
+      for (const flow of [500n, 10_000n, -before / 2n, -(before - 1n)]) {
+        const s = step(high(1_000n, 0), at(5, before + flow, flow))
         expect(s.since).toBe(0)
         expect(s.share).toBe(same)
       }
     }
-    expect(step(high(1_000n), at(5, 1_400n, [500n])).high).toBe(1_555_555_556n)
+    expect(step(high(1_000n), at(5, 1_400n, 500n)).high).toBe(1_555_555_556n)
   })
 
-  test('in their order: taking all of it out and putting it back is another account, the other way round is the same one', () => {
-    expect(step(high(1_000n, 0), at(5, 850n, [-850n, 850n]))).toMatchObject({ high: 850n * USDC, since: 5, share: 6000 })
-    expect(step(high(1_000n, 0), at(5, 850n, [850n, -850n]))).toMatchObject({ high: 1_000n * USDC, since: 0, share: 0 })
-    // Emptied, then twice.
-    expect(step(high(1_000n, 0), at(5, 400n, [-850n, 100n, 300n]))).toMatchObject({ high: 400n * USDC, since: 5 })
+  test('only an account that a read finds empty, or that was before what moved, is another one: what went out and came back between two reads is not', () => {
+    expect(step(high(1_000n, 0), at(5, 850n))).toMatchObject({ high: 1_000n * USDC, since: 0, share: 0 })
+    expect(step(high(1_000n, 0), at(5, 400n, 400n))).toMatchObject({ high: 400n * USDC, since: 5, share: 6000 })
+    const emptied = step(high(1_000n, 0), at(5, 0n, -850n))
+    expect(step(emptied, at(6, 400n, 400n))).toMatchObject({ high: 400n * USDC, since: 6, share: 6000 })
+    // Not one with little left.
+    expect(step(high(1_000n, 0), at(5, 402n, 400n))).toMatchObject({ since: 0, share: 0 })
   })
 
   test('what goes up needs two reads in a row, and the lower one counts: a price read too high once and back does nothing', () => {
     for (const by of [1.02, 1.1, 1.5, 3]) {
       const o = account(700n, 150n)
-      const a = review(o, null, ON, [], 10)
-      const b = review(priced(o, by), a.state, ON, [], 20)
-      const c = review(o, b.state, ON, [], 30)
+      const a = review(o, null, ON, 0n, 10)
+      const b = review(priced(o, by), a.state, ON, 0n, 20)
+      const c = review(o, b.state, ON, 0n, 30)
       expect([b.state.share, c.state.share]).toEqual([6000, 6000])
       expect(b.state.high).toBe(a.state.high)
       expect([c.state.high, c.state.selling]).toEqual([a.state.high, undefined])
       expect(decide(c.o, ON).proposal).toBeNull()
       // Two reads of it are a price.
-      const twice = review(priced(o, by), b.state, ON, [], 30)
+      const twice = review(priced(o, by), b.state, ON, 0n, 30)
       expect(twice.state.high).toBe(valueOf(priced(o, by)).value)
     }
     // The share too, with money that came in between: from 3000, 960 of 1,000 allow 4000.
@@ -598,10 +609,10 @@ describe('the high (SP-06)', () => {
     const up = step(low, at(5, 960n))
     expect(up.share).toBe(3000)
     expect(step(up, at(6, 1_100n)).share).toBe(4000)
-    expect(step(low, at(5, 1_920n, [960n])).share).toBe(3000)
+    expect(step(low, at(5, 1_920n, 960n)).share).toBe(3000)
     // In proportion: what goes out with the read does not make the one before look smaller.
-    expect(step({ ...high(1_000n, 3000), seen: 960n * USDC }, at(5, 480n, [-480n])).share).toBe(4000)
-    expect(step(high(1_000n), at(5, 1_600n, [500n]))).toMatchObject({ high: (1_000n * USDC * 1_600n + 1_099n) / 1_100n, share: 6000 })
+    expect(step({ ...high(1_000n, 3000), seen: 960n * USDC }, at(5, 480n, -480n)).share).toBe(4000)
+    expect(step(high(1_000n), at(5, 1_600n, 500n))).toMatchObject({ high: (1_000n * USDC * 1_600n + 1_099n) / 1_100n, share: 6000 })
     // What goes down needs one.
     expect(step(high(1_000n), at(5, 900n)).share).toBe(2000)
   })
@@ -609,24 +620,24 @@ describe('the high (SP-06)', () => {
   test('dust left behind says nothing of the next deposit', () => {
     const dust = { ...at(5, 0n), value: 4_800n }
     const left = stopStep({ high: 6_000n, since: 0, seen: 6_000n, share: 6000 }, dust, ON, STOP)
-    const next = stopStep(left, { ...at(6, 0n), value: 4_800n + 1_000n * USDC, flows: [1_000n * USDC] }, ON, STOP)
+    const next = stopStep(left, { ...at(6, 0n), value: 4_800n + 1_000n * USDC, flow: 1_000n * USDC }, ON, STOP)
     expect(next).toMatchObject({ high: 1_000n * USDC + 4_800n, since: 6, share: 6000 })
     // Nothing left, and nothing before a deposit, too.
-    expect(step(high(1_000n), at(5, 0n, [-900n]))).toEqual({ high: 0n, since: 5, seen: 0n, share: 10_000 })
-    expect(step({ high: 0n, since: 5, seen: 0n, share: 10_000 }, at(6, 300n, [300n]))).toMatchObject({ high: 300n * USDC, since: 6 })
+    expect(step(high(1_000n), at(5, 0n, -900n))).toEqual({ high: 0n, since: 5, seen: 0n, share: 10_000 })
+    expect(step({ high: 0n, since: 5, seen: 0n, share: 10_000 }, at(6, 300n, 300n))).toMatchObject({ high: 300n * USDC, since: 6 })
   })
 
   test('ten thousand small transfers do not move the share: each one rounds against the pools by a unit', () => {
     let s: StopState = high(1_000n, 1000)
     let value = 880n * USDC
     const before = stopLimitAt(value, s.high, V8, STOP)
-    for (let i = 0; i < 10_000; i++) s = stopStep(s, { now: 1, value: (value += 10_000n), volatile: 0n, ups: {}, flows: [10_000n] }, ON, STOP)
+    for (let i = 0; i < 10_000; i++) s = stopStep(s, { now: 1, value: (value += 10_000n), volatile: 0n, ups: {}, flow: 10_000n }, ON, STOP)
     expect(Math.abs(stopLimitAt(value, s.high, V8, STOP) - before)).toBeLessThanOrEqual(1)
   })
 })
 
 describe('the way back in (SP-08)', () => {
-  const read = (day: number, value: bigint, ups: [number, number] = [0, 0]): StopRead => ({ now: day * DAY, value: value * USDC, volatile: 0n, flows: [], ups: { [WETH.name]: ups[0], [BTC.name]: ups[1] } })
+  const read = (day: number, value: bigint, ups: [number, number] = [0, 0]): StopRead => ({ now: day * DAY, value: value * USDC, volatile: 0n, flow: 0n, ups: { [WETH.name]: ups[0], [BTC.name]: ups[1] } })
 
   test('`hand`: never by itself; once for each time somebody asks', () => {
     const s = out(1_000n)
@@ -646,13 +657,27 @@ describe('the way back in (SP-08)', () => {
   })
 
   test('`hand`: after two zeros no value lets it back in, only somebody or an account that was emptied; after one it does', () => {
-    const at = (s: StopState, stop: Stop = STOP, flows: bigint[] = []) => [1, 2, 3].reduce((x, d) => stopStep(x, { ...read(d, 1_200n), flows: d === 1 ? flows : [] }, ON, stop), s)
+    const at = (s: StopState, stop: Stop = STOP, flow = 0n) => [1, 2, 3].reduce((x, d) => stopStep(x, { ...read(d, 1_200n), flow: d === 1 ? flow : 0n }, ON, stop), s)
     expect(at(out(1_000n))).toEqual({ ...out(1_000n), seen: 1_200n * USDC })
     expect(at({ ...out(1_000n), zeros: 1 })).toMatchObject({ high: 1_200n * USDC, share: 6000 })
     expect(at(out(1_000n), { ...STOP, rearmAt: 2 * DAY })).toMatchObject({ high: 1_200n * USDC, share: 6000 })
-    expect(at(out(1_000n), STOP, [-900n * USDC, 1_200n * USDC])).toMatchObject({ high: 1_200n * USDC, share: 6000 })
+    expect(at(out(1_000n), STOP, 1_200n * USDC)).toMatchObject({ high: 1_200n * USDC, share: 6000 })
     // Not `hand` any more: the rule there is now decides.
     expect(at(out(1_000n), { ...STOP, reentry: { decayDays: 90 } })).toMatchObject({ high: 1_200n * USDC, share: 6000 })
+  })
+
+  test('`hand`: a read that leaves the share where it is, over 0, is no zero, however little its limit is', () => {
+    // 860.6 of 1,000 allow 488: under the first step, and not a twentieth under the 500 in force.
+    const at = { ...read(1, 0n), value: 860_600_000n }
+    expect(stopLimitAt(at.value, 1_000n * USDC, ON, STOP)).toBe(492)
+    let s: StopState = high(1_000n, 500)
+    for (let i = 0; i < 4; i++) expect(s = stopStep(s, at, ON, STOP)).toMatchObject({ share: 500 })
+    expect(s.zeros).toBeUndefined()
+    // It follows its value up again.
+    expect([1, 2].reduce((x) => stopStep(x, read(2, 960n), ON, STOP), s)).toMatchObject({ share: 4000 })
+    // At 0 the same limit is one, and the second closes it.
+    const zero = stopStep(high(1_000n, 0), at, ON, STOP)
+    expect([zero.zeros, stopStep(zero, at, ON, STOP).zeros]).toEqual([1, 2])
   })
 
   test('`hand`: one read too low sells nothing at the next good one and takes nothing for good; two in a row do', () => {

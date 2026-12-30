@@ -5,7 +5,7 @@ import { stopPricesOf, stopValueOf, type Observation, type StopState } from '@ma
 import type { PolicyVersion } from '@mamoru/policy'
 import type { OpEntry } from '../../../packages/backtest/src/types.ts'
 import type { StoredOp } from '../src/state.ts'
-import { engineMoved, gainSlackOf, movesSince, nextStop, pricedSince, type StopAccount } from '../src/stop-book.ts'
+import { engineOps, flowSince, gainSlackOf, nextStop, NOTHING, pricedSince, type StopAccount } from '../src/stop-book.ts'
 
 /** Parts of the account, in bps; the slack is the one of each read. */
 export type LabStop = {
@@ -30,8 +30,8 @@ export function operatorStop(policy: PolicyVersion, moves: ReadonlySet<number> =
     const { value } = stopValueOf(obs, policy)!
     const was = Number(last.value)
     const bps = (x: bigint) => (Number(x) / was) * 10_000
-    const [still, atOnce] = pricedSince(last, obs, prices, policy)
-    const [flow = 0n] = movesSince(last, obs, value, prices, 0n, { owner: false, engine: engineMoved(ops, last, obs) }, policy)
+    const { still, atOnce } = pricedSince(last, obs, prices, NOTHING, policy)
+    const flow = flowSince(last, obs, value, prices, NOTHING, { owner: false, engine: engineOps(ops, last).length > 0, unsure: false }, policy)
     if (flow < 0n) seen.out -= bps(flow)
     else if (flow > 0n) seen.over++
     // The Lab trades at the prices of the last read, so what is under `atOnce` is what the trade cost.

@@ -54,7 +54,7 @@ import { buildMoneyMap, chainLegOf, returnRows, unreadLeg, type ReturnLeg } from
 import type { GuardReadsState } from './guard-reads-state.ts'
 import type { OpRecord } from '@mamoru/scenarios/driver/journal.ts'
 import type { BridgeLimit, Decision, Observation, PeerPositionObs, Proposal } from '@mamoru/decide'
-import { bucketObs, bucketValues, capRoomOf, DEFAULT_MIN_ENTRY, holdBacking, holdFloorOf, holdOpeningOf, holdReserved, RETURN_IDLE_BPS, savingsPending, stopValueOf, sweepFloorOf, vaultFloorOf } from '@mamoru/decide'
+import { bucketObs, bucketValues, capRoomOf, DEFAULT_MIN_ENTRY, holdBacking, holdFloorOf, holdOpeningOf, holdReserved, RETURN_IDLE_BPS, savingsPending, sweepFloorOf, vaultFloorOf } from '@mamoru/decide'
 import { holdMoveDone, vaultMoveDone } from '@mamoru/decide/strategy-done'
 import { isTerminal } from '@mamoru/journal'
 import type { RpcBudget } from './budget.ts'
@@ -172,9 +172,6 @@ const stopNotKnown = (off: StopOff | null): string => (off === 'not-set' ? 'its 
 /** Its pools down by this much of the account meanwhile (bps): told at once, and again as often as this in the first hour, then hourly. */
 const STOP_FALLING_BPS = 50
 const STOP_FALLING_ALERT_MS = 10 * 60_000
-/** otto/mamoru#553 (SP-06): what the file may be behind by, as a rise of the high (1/1000) and as an age. */
-const STOP_SAVE_RISE = 1_000n
-const STOP_SAVE_MS = 10 * 60_000
 const RELAYER_BALANCE_CACHE_MS = 60_000
 /**
  * otto/mamoru#412: the gas one engine bundle may take, for the relayer check before an op opens. Above the largest bundle
@@ -7145,28 +7142,34 @@ export class Operator {
   /**
    * otto/mamoru#553 (spec 023 SP-07): this review cannot tell where the automatic stop of the account stands, so `decide` gets
    * nothing and proposes only the way out. Told once when it lasts, and apart while the pools fall: then the account is not
-   * protected, and that hour costs most. `obs` null: the review did not get as far as one. How long is since a read last counted,
-   * whatever the reasons were. An alert is cut at 160 characters: what it means for the account goes first in all of them.
+   * protected, and that hour costs most. `obs` null: the review did not get as far as one. How long is since a read last counted, by
+   * its block, whatever the reasons were. An alert is cut at 160 characters: what it means for the account goes first in all of them.
+   * Neither of them waits for the disk: a file that cannot be written is one of the reasons.
    */
-  private stopNotRead(acc: AccountState, obs: Observation | null, why: string): null {
+  private stopNotRead(acc: AccountState, obs: Observation | null, why: string, save = false): null {
     const now = Date.now()
     const who = `automatic stop of ${acc.accountKey.slice(0, 8)}`
     const was = acc.stop?.unread
-    const unread: NonNullable<StopAccount['unread']> = { ...(was ?? { since: now }), why }
+    const read = readableStopBook(acc.stop?.book) ? acc.stop.book.last : null
+    const unread: NonNullable<StopAccount['unread']> = { ...(was ?? { since: Math.min(now, read ? read.time * 1_000 : now) }), why }
     const age = now - unread.since
     if (unread.told === undefined && age > STOP_UNREAD_ALERT_MS) {
       unread.told = now
       logErr('[alert]', `${who} is not protecting this account (no whole read since ${new Date(unread.since).toISOString().slice(0, 16)}Z), no trades: ${why}`)
     }
-    const book = obs ? acc.stop?.book : undefined
-    const policy = this.enginePolicyOf(acc)
-    const fallen = readableStopBook(book) ? fallenSince(book.last, obs!, policy) : 0
+    let fallen = 0
+    if (obs && read) safeMetrics(() => void (fallen = fallenSince(read, obs, this.enginePolicyOf(acc))))
     if (fallen >= STOP_FALLING_BPS && now - (unread.falling ?? 0) >= (age > 3_600_000 ? 3_600_000 : STOP_FALLING_ALERT_MS)) {
       unread.falling = now
       logErr('[alert]', `${who} is not protecting this account now, for ${Math.round(age / 60_000)} minutes, and prices took ${(fallen / 100).toFixed(1)}% of it: ${why}`)
     }
     acc.stop = { ...acc.stop, unread }
-    if (!was || was.told !== unread.told || was.falling !== unread.falling) this.store.save()
+    if (save || !was || was.told !== unread.told || was.falling !== unread.falling)
+      try {
+        this.store.save()
+      } catch (e) {
+        logErr(`[stop] ${acc.accountKey} not written:`, e)
+      }
     return null
   }
 
@@ -7193,30 +7196,30 @@ export class Operator {
     const who = acc.accountKey.slice(0, 8)
     // The file holds the rule from the first read under it.
     const ruled = r.next.on !== undefined && JSON.stringify(r.next.rule) !== JSON.stringify(policy.stop)
-    acc.stop = ruled ? { ...r.next, rule: policy.stop } : r.next
-    if (r.said?.alert) logErr('[alert]', `automatic stop of ${who} ${r.said.text}`)
-    else if (r.said) console.log(`[stop] ${who} ${r.said.text}, block ${block}`)
+    const next = ruled ? { ...r.next, rule: policy.stop } : r.next
     if (r.stop === null) {
-      if (r.save) this.store.save()
-      return this.stopNotRead(acc, obs, r.unread!)
+      acc.stop = next
+      if (r.said) logErr('[alert]', `automatic stop of ${who} ${r.said.text}`)
+      return this.stopNotRead(acc, obs, r.unread!, r.save ?? ruled)
     }
-    const { unread, ...rest } = acc.stop
+    const { unread, ...rest } = next
     acc.stop = rest
     const book = r.next.book!
+    // Every one, before anything is done on it: a restart goes on from the last read there was.
+    try {
+      this.store.save()
+    } catch (e) {
+      // One that was not written did not happen: the next is measured from the last one that did.
+      if (before) acc.stop = before
+      else delete acc.stop
+      throw e
+    }
+    if (r.said?.alert) logErr('[alert]', `automatic stop of ${who} ${r.said.text}`)
+    else if (r.said) console.log(`[stop] ${who} ${r.said.text}, block ${block}`)
     if (r.moved) console.log(`[stop] ${who} ${usd(r.moved)} moved that the prices do not explain: high ${usd(BigInt(book.from))}, block ${block}`)
     if (book.share.bps !== before?.book?.share?.bps) console.log(`[stop] ${who} at ${book.share.bps / 100}% of its volatile weight: ${usd(BigInt(book.last.value))}, high ${usd(BigInt(book.from))}, block ${block}`)
-    // A new high at every review of a rise is not worth a write each.
-    const high = BigInt(book.high)
-    const kept = this.stopSaved.get(acc.accountKey)
-    if (r.save || ruled || unread || !kept || high - kept.high >= kept.high / STOP_SAVE_RISE || Date.now() - kept.at >= STOP_SAVE_MS) {
-      this.store.save()
-      this.stopSaved.set(acc.accountKey, { high, at: Date.now() })
-    }
     return r.stop
   }
-
-  /** The high last written to the file, and when (ms). */
-  private readonly stopSaved = new Map<string, { high: bigint; at: number }>()
 
   /**
    * SP-06: the high goes when somebody turned the stop off: a version of the settings that says so, the flag that no longer
@@ -7229,7 +7232,6 @@ export class Operator {
     if (off === null) return
     if (known) {
       delete acc.stop
-      this.stopSaved.delete(acc.accountKey)
       this.store.save()
     } else if (acc.stop.on && !this.stopOffTold.has(acc.accountKey)) {
       this.stopOffTold.add(acc.accountKey)
@@ -15484,13 +15486,15 @@ export class Operator {
 
   /**
    * otto/mamoru#553: a sale of the automatic stop is one operation a review, and one that is not read has to be asked again. Not one
-   * that waits for a person, until they did it: a list or a setting that is not known, or a high that nobody has started again.
+   * that waits for a person, until they did it: a list or a setting that is not known, or a high that nobody has started again. Each
+   * of those is asked once, so that it is told, and so is a stop that was turned off, so that its high goes.
    */
   private stopOpen(acc: AccountState): boolean {
     if (!acc.stop) return false
     const { stop, known } = this.stopRuleFor(acc)
-    if (!known) return false
-    if (acc.stop.lost) return stop?.rearmAt !== undefined && stop.rearmAt > acc.stop.lost.at && Date.now() >= stop.rearmAt * 1_000
+    if (!known) return acc.stop.on !== undefined && !this.stopOffTold.has(acc.accountKey)
+    if (!stop) return true
+    if (acc.stop.lost) return stop.rearmAt !== undefined && stop.rearmAt > acc.stop.lost.at && Date.now() >= stop.rearmAt * 1_000
     return !!(acc.stop.unread || acc.stop.book?.selling)
   }
 

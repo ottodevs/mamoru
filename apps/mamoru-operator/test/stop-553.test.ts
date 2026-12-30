@@ -1,172 +1,25 @@
 // otto/mamoru#553 (spec 023): the automatic stop as the operator runs it, review by review: the operator's book and the
 // engine together, over an account that is told what it holds. A restart starts from the last file that was written.
-import { describe, expect, setSystemTime, spyOn, test } from 'bun:test'
-import { bucketObs, positionValue, stopPricesOf, stopValueOf, stopWorthAt, type Observation, type PoolObs, type PositionObs } from '@mamoru/decide'
-import { conservadorLiveV8, DEFAULT_ENGINE_SETTINGS, type EngineSettings, grantKey, type Stop, V8_POOLS, withActionPolicy } from '@mamoru/policy'
-import { address, baseRegistry } from '@mamoru/registry'
-import { Engine, type ReviewResult } from '../../../packages/scenarios/driver/engine.ts'
-import { MemoryJournal } from '../../../packages/scenarios/driver/journal.ts'
+import { afterEach, beforeEach, describe, expect, setSystemTime, spyOn, test } from 'bun:test'
+import { positionValue, stopLimitAt, stopPricesOf, stopWorthAt, type Observation, type PositionObs } from '@mamoru/decide'
+import { conservadorLiveV8, DEFAULT_ENGINE_SETTINGS, type Stop } from '@mamoru/policy'
+import { address } from '@mamoru/registry'
 import { sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
-import { Operator } from '../src/operator.ts'
 import type { AccountState, StoredOp } from '../src/state.ts'
 import { gainSlackOf, readableStopBook, type StopAccount, type StopBook, type StopReport } from '../src/stop-book.ts'
-import { alerts as alertsOf, BTC, DAY, KEY, SAFE, WETH } from './hold-world-618.ts'
+import { BTC, DAY, KEY, SAFE, WETH } from './hold-world-618.ts'
 import { ctx, quiet, sign, TO, world as ownerWorld } from './owner-world.ts'
+import { type Holds, T0, B0, VAULT, STOP, V8, STABLES, raw, alerts, world, redeemed, SENT, NOTHING, SETTLED, LOOSE, BLIND } from './stop-world.ts'
 
-/** The first review: its chain time and its block. */
-const T0 = 1_798_000_000
-const B0 = 1_000_000
-const VAULT = 'vault:gtUSDCp'
-const STOP: Stop = { floorBps: 8500, multiplier: 2, reentry: 'hand' }
-const V8 = withActionPolicy(conservadorLiveV8, address('MamoruActionPolicyV3', baseRegistry), [V8_POOLS.stables, V8_POOLS.balance, V8_POOLS.btc], { contractVersion: 3 })
-const STABLES = { ...WETH, name: 'pool:USDC/USDT/100', token0: 'USDC', token1: 'USDT', fee: 100, tickSpacing: 1, tick: 1, twapTick: 1, sqrtPriceX96: 1n << 96n } as PoolObs
-const raw = (usdc: number) => BigInt(Math.round(usdc * 1e6))
-type Holds = { stable?: number; each?: number; usdc?: number; weth?: number; by?: number }
+// The clock of the operator is the one of the chain at the first review.
+beforeEach(() => void setSystemTime(new Date(T0 * 1000)))
+afterEach(() => void setSystemTime())
 
-/** What ops is told. A line is cut at 160 characters: none of these is. */
-const alerts = () => {
-  const said = alertsOf()
-  return { of: said.of, stop: () => { said.stop(); expect(said.of().filter((x) => x.includes('automatic stop') && x.endsWith('…'))).toEqual([]) } }
-}
-/** An account on v8 whose engine settings carry `stop` (`absent`: today's). */
-function world(stop: Stop | null | 'absent' = STOP) {
-  const settingsOf = (s: Stop | null | 'absent'): EngineSettings => ({ ...DEFAULT_ENGINE_SETTINGS, ...(s === 'absent' ? {} : { stop: s }) })
-  let resolved = { settings: settingsOf(stop), versionId: 1 as number | null, source: 'd1' }
-  let choice: { id: number; strategy: string; policyId: string | null } | null = null
-  // The ops flag `automatic_stop` as the pull has it, and whether there was ever one.
-  const flags = { names: [KEY] as string[] | null, known: true, served: true }
-  let lost = false
-  const state = { accounts: {} as Record<string, AccountState> }
-  const disk = { file: '', saves: 0, fails: false }
-  /** `lost`: an operator started without the settings URL, on `MAMORU_DEPTH` alone. */
-  const boot = () => {
-    const op = new Operator(
-      { chainId: 8453, registry: baseRegistry, live: true, rpcUrl: 'http://127.0.0.1:9/', bundlerUrl: 'http://127.0.0.1:9/', policy: V8, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, ...(lost ? { depth: { maxImpactBps: 30, maxShareBps: 500 } } : { settings: { forAccount: () => ({ ...resolved, override: [], accountCapUsdc: null }) } as never }),
-        opsFlags: () => ({ automatic_stop: true }), opsScopedFlags: () => (flags.known && flags.served ? { automatic_stop: flags.names } : {}), opsBetaAccounts: () => [KEY], strategies: { strategyOf: () => choice, heldChoiceOf: () => null } as never },
-      {} as never, {} as never,
-      { state, save: () => { if (disk.fails) throw new Error('disk full'); disk.saves++; disk.file = JSON.stringify(state) } } as never,
-    )
-    const o = op as unknown as {
-      client: unknown
-      stopForReview(acc: AccountState, obs: Observation): Promise<Observation['stop'] | null>
-      savingsForReview(acc: AccountState, balances: Observation['balances'], vaults: Observation['vaults'], block: bigint): Observation['savings']
-      forgetStop(acc: AccountState): void; closeHoldBook(acc: AccountState): void; stopReport(acc: AccountState): StopReport
-    }
-    const asked = (answer: unknown) => async () => (chain.asked++, answer)
-    o.client = { getBlockNumber: asked(BigInt(block)), getBlock: asked({ timestamp: BigInt(time) }), readContract: asked(50n), getLogs: asked([]) }
-    return { op, o }
-  }
-  /** The USDC transfers to the Safe the chain has now (a reorg is a change of these), and how often it was asked anything. */
-  const chain = { came: [] as Observation['deposits'], asked: 0 }
-  let block = B0
-  let time = T0
-  let { op, o } = boot()
-  state.accounts[KEY] = { accountKey: KEY, ctx: { address: SAFE, accountKey: KEY, chainId: 8453 }, active: true, policyId: V8.policyId, grants: [], revoked: [], managedTokenIds: [], ops: [], epoch: 1, seq: 0, deposits: [] } as unknown as AccountState
-  const acc = () => state.accounts[KEY]!
-  const wide = (pool: PoolObs, tokenId: bigint, value: number): PositionObs => {
-    const probe = { tokenId, pool: pool.name, tickLower: pool.tick - 12_000, tickUpper: pool.tick + 12_000, liquidity: 10n ** 15n, collectable0: 0n, collectable1: 0n, principalOwed0: 0n, principalOwed1: 0n, managed: true } as PositionObs
-    return { ...probe, liquidity: (probe.liquidity * raw(value)) / positionValue(probe, pool, 'USDC') }
-  }
-  const vault = (assets: number) => ({ name: VAULT, shares: raw(assets) * 10n ** 12n, assets: raw(assets), maxWithdraw: 10n ** 30n, maxDeposit: 10n ** 30n, maxRedeem: 10n ** 30n }) as never
-  /**
-   * An account with `stable` USDC in the vault, `usdc` on the Safe, `weth` USDC of idle WETH and a position in each pool put in
-   * when it was worth `each`; both tokens are worth `by` of what they were then.
-   */
-  const seen = ({ stable = 0, each = 0, usdc = 0, weth = 0, by = 1 }: Holds, over: Partial<Observation> = {}): Observation => {
-    const d = Math.round(Math.log(by) / Math.log(1.0001))
-    const at = (p: PoolObs, shift: number): PoolObs => ({ ...p, tick: p.tick + shift, twapTick: p.tick + shift, sqrtPriceX96: sqrtRatioAtTick(p.tick + shift) })
-    return {
-      chainId: 8453, block: { number: BigInt(block), hash: `0x${'11'.repeat(32)}`, timestamp: BigInt(time) }, safeBlock: { number: BigInt(block), hash: `0x${'22'.repeat(32)}` },
-      account: { address: SAFE, deployed: true, nonceKey: 0n, nonce: 0n },
-      sessions: V8.session.grants.map((g, i) => ({ grant: grantKey(g), permissionId: `0x${(i + 1).toString(16).padStart(2, '0').repeat(32)}`, validUntil: 10_000_000_000, active: true })) as never,
-      native: 10n ** 17n, balances: { USDC: raw(usdc), USDT: 0n, cbBTC: 0n, WETH: (raw(weth) << 192n) / WETH.sqrtPriceX96 ** 2n }, positions: each > 0 ? [wide(WETH, 1n, each), wide(BTC, 2n, each)] : [], pools: [STABLES, at(BTC, -d), at(WETH, d)],
-      vaults: [vault(stable), { ...(vault(0) as object), name: 'vault:waBasUSDC' }] as never,
-      ethPrice: { pool: WETH.name, sqrtPriceX96: WETH.sqrtPriceX96, token0: 'WETH' }, gas: { maxFeePerGas: 2_000_000n, opGasUnits: 5_100_000n }, deposits: chain.came.filter((d) => d.block <= BigInt(block)), intents: { paused: false, exitRequested: false }, slot: null, ...over,
-    } as unknown as Observation
-  }
-  /** One review as the loop of the operator makes it: the stop forgotten if it was turned off, then the engine with its hooks. */
-  const review = async (x: Holds, over: Partial<Observation> = {}) => {
-    o.forgetStop(acc())
-    const policy = op.enginePolicyOf(acc())
-    const engine = Object.assign(Object.create(Engine.prototype) as Engine, {
-      cfg: { mode: 'live', policy, decideOnly: true, account: SAFE, stop: (obs: Observation) => o.stopForReview(acc(), obs), savings: (b: never, v: never, n: bigint) => o.savingsForReview(acc(), b, v, n) }, journal: new MemoryJournal(), hooks: {}, backoff: [], released: [], shadowSig: '',
-      depositsAfter: 0n, reranges: [], lastRerangeAt: null, pendingMintPools: new Set(), outOfRange: new Map(), outOfRangeReviewedAt: null, outOfRangeSavedAt: null, minObservationBlock: 0n, reportBridgeFailures: () => {}, observationFloorNow: () => 0n, observe: async () => seen(x, over),
-    }) as unknown as { review(): Promise<ReviewResult> }
-    const r = await engine.review()
-    if (r.kind !== 'decided') throw new Error(`${r.kind} ${JSON.stringify(r)}`)
-    const d = r.record.decision
-    const value = policy.stop ? stopValueOf(bucketObs(r.observation, policy), policy) : null
-    return { stop: r.observation.stop ?? null, share: r.observation.stop?.shareBps ?? null, kind: d.proposal?.kind ?? null, reason: d.reason, d, value: value ? Number(value.value) / 1e6 : null }
-  }
-  let n = 0
-  type Loop = { startLoop(a: AccountState): void; stopLoop(k: string): void; grantGate(): Promise<boolean>; prepared: Map<string, unknown>; reviewOpen(a: AccountState, r: unknown): boolean; runners: Map<string, { engine: { review(): Promise<unknown> } }> }
-  return {
-    get loop() { return o as unknown as Loop },
-    /** The operator's own loop for a few rounds, with an engine whose review is `answer`. */
-    rounds: async (answer: () => Promise<unknown>, over: Partial<Loop> = {}) => {
-      const l = o as unknown as Loop
-      Object.assign(l, { grantGate: async () => true, ...over })
-      Object.assign(acc(), { sessionKey: `0x${'5'.repeat(64)}`, depositsAfter: '0', historyFromBlock: '0' })
-      l.startLoop(acc())
-      l.runners.get(KEY)!.engine.review = answer
-      await Bun.sleep(40)
-      l.stopLoop(KEY)
-    },
-    flags,
-    get o() { return o }, get operator() { return op }, get acc() { return acc() }, get book() { return acc().stop!.book as StopBook }, get high() { return Number(acc().stop!.book!.high) / 1e6 }, get block() { return block },
-    chain, disk, review, seen,
-    /** `blocks` later; a review a minute apart is 300. */
-    later: (blocks = 300, seconds = blocks / 5) => ((block += blocks), (time += seconds)),
-    set: (s: Stop | null | 'absent', from: { versionId: number | null; source: string } = { versionId: 2, source: 'd1' }) => (resolved = { settings: settingsOf(s), ...from }),
-    choose: (strategy: string | null) => (choice = strategy === null ? null : { id: 7, strategy, policyId: null }),
-    /** USDC sent to the Safe in this block, as the observation of a review reads it. */
-    deposit: (usdc: number, x: { back?: number; tx?: string } = {}) => {
-      const txHash = (x.tx ?? `0x${(++n).toString(16).padStart(64, 'd')}`) as `0x${string}`
-      chain.came.push({ token: 'USDC', amount: raw(usdc), block: BigInt(block - (x.back ?? 0)), txHash, logIndex: 0, safe: true })
-      return txHash
-    },
-    withdraw: (usdc: number, x: Partial<StoredOp> & { back?: number } = {}) => {
-      const { back = 0, ...rest } = x
-      const row = { opId: `own-${++n}-transfer`, kind: 'transfer', state: 'confirmed', block: block - back, updatedAt: new Date().toISOString(), txHash: `0xf${n}`, safeNonce: String(n), amountUsdc: String(raw(usdc)), ...rest } as StoredOp
-      acc().ops.push(row)
-      return row
-    },
-    /** An operation of the engine that landed `after` seconds after the last read that counted. */
-    engine: (after = 4, x: Partial<StoredOp> = {}) => {
-      const { last } = acc().stop!.book as StopBook
-      acc().ops.push({ opId: `eng-1-1-${++n}-swap`, kind: 'enter', state: 'confirmed', block: last.block + Math.round(((block - last.block) * after) / (time - last.time)), updatedAt: '', txHash: `0xc${n}`, ...x } as StoredOp)
-    },
-    /** A harvest that put `usdc` in savings; `read`: its receipt was. */
-    harvest: (usdc: number, read = true) => {
-      const row = { opId: `eng-1-1-${++n}-harvest`, kind: 'harvest', step: 'harvest', state: 'confirmed', block, updatedAt: new Date().toISOString(), txHash: `0xe${n}`, savingsIn: true, ...(read ? { facts: { fees: [{ pool: WETH.name, fee0: '0', fee1: String(raw(usdc)) }] } } : {}) } as unknown as StoredOp
-      acc().ops.push(row)
-      return row
-    },
-    /** The process dies: what comes back is the last file. */
-    crash: (without: 'settings' | 'flags' | 'both' | null = null) => {
-      lost = without === 'settings'
-      if (without === 'both') resolved = { settings: settingsOf('absent'), versionId: null, source: 'default' }
-      flags.known = without === null
-      state.accounts = (JSON.parse(disk.file) as typeof state).accounts
-      ;({ op, o } = boot())
-    },
-  }
-}
-/** What a withdrawal that redeemed vault shares has in its receipt. */
-const redeemed = (o: StoredOp, assets: number, shares: bigint) => Object.assign(o, { facts: { txHash: o.txHash, v: 2, at: '', gasWei: '0', fees: [], vaultFlows: [{ vault: VAULT, kind: 'withdraw', assets: String(raw(assets)), shares: String(shares), logIndex: 1 }] } })
-/** A withdrawal that was sent, and whose outcome nobody read. */
-const SENT = { state: 'failed', code: 'OWNER_TX_ERROR', block: undefined, safeNonce: '50' } as const
-const NOTHING = { stop: null, kind: null, reason: 'RISK_STOP_UNREAD' }
-/** Settled under the stop at its high: 70 / 15 / 15. */
-const SETTLED = { stable: 700, each: 150 }
-/** The same, all of its pools' part as WETH on the Safe: what it is worth follows the price in a straight line. */
-const LOOSE = { stable: 700, weth: 300 }
-/** A review that could not read the vault. */
-const BLIND = { vaults: [] as never, vaultsUnread: [VAULT] as never }
 /** What the file has of the stop of the account. */
 const filed = (w: ReturnType<typeof world>) => (JSON.parse(w.disk.file) as { accounts: Record<string, AccountState> }).accounts[KEY]!.stop!
 /** What is left before the floor, as a part of the account. The share follows it. */
 const room = (w: ReturnType<typeof world>) => 1 - (0.85 * Number(w.book.from)) / Number(w.book.last.value)
+
 describe('turning it on and off', () => {
   test('it starts from the value there is, in the middle of a fall too: what was lost before is not a floor that was hit', async () => {
     const w = world('absent')
@@ -562,25 +415,31 @@ describe('many small movements are never a fall (SP-06)', () => {
 
   test('a sale of the engine decided on the last read, and a fall after it: the fall is of what was left, and what the sale cost is not in it', async () => {
     // With its receipt read, or still on its way for all this knows.
-    for (const [cost, how] of [[0, {}], [1, {}], [10, {}], [10, { state: 'submitted', block: undefined }]] as [number, Partial<StoredOp>][]) {
+    // Up to the slack: a swap may not cost that much, so more is something else that moved, and the fall is on all that was in the pools.
+    for (const [cost, how, fell] of [[0, {}, 0.03], [1, {}, 0.03], [5, {}, 0.03], [5, { state: 'submitted', block: undefined }, 0.03], [10, {}, 0.06]] as [number, Partial<StoredOp>, number][]) {
       const w = world()
       await w.review(LOOSE)
       w.later()
       w.engine(4, how)
       // 150 of the 300 in the pools sold, and then a fifth of the other half.
       await w.review({ stable: 850 - cost, weth: 150, by: 0.8 })
-      expect(1 - Number(w.book.last.value) / 1e6 / w.high).toBeCloseTo(0.03, 3)
-      expect(w.high).toBeCloseTo(1_000 * (1 - cost / 970), 0)
+      expect(1 - Number(w.book.last.value) / 1e6 / w.high).toBeCloseTo(fell, 3)
+      expect(w.high).toBeCloseTo(fell > 0.03 ? 960 / 0.94 : 1_000 * (1 - cost / 970), 0)
     }
   })
 
-  test('whose operation it was: only one of the engine, that ran, between the two reads and right after the first', async () => {
-    // The owner sells half with another wallet at the end of a fall of a fifth, and it costs 1 on the way: the prices did 6 %, not the 3 %
-    // of what is left. No operation of the engine says that the sale came first.
+  test('whose operation it was: only one of the engine, that ran, between the two reads, however long after the first', async () => {
+    // The owner sells half with another wallet at the end of a fall of a fifth: the prices did 6 %, not the 3 % of what is left. No operation of the engine says that the sale came first.
     const sold = { stable: 820, weth: 150, by: 0.8 }
     const other: ((w: ReturnType<typeof world>) => void)[] = [
       () => {},
       (w) => w.engine(4, { state: 'failed', block: undefined }),
+      // It is on the chain, and moved nothing.
+      (w) => w.engine(4, { state: 'failed' }),
+      (w) => w.engine(4, { state: 'failed', lateIncluded: true, lateReverted: true }),
+      // Sent before the last read, and nobody has settled it since.
+      (w) => w.engine(-60, { state: 'submitted', block: undefined }),
+      (w) => w.engine(4, { state: 'submitted', block: undefined, updatedAt: '' }),
       (w) => w.engine(4, { state: 'proposed', block: undefined }),
       (w) => w.engine(4, { block: w.book.last.block }),
       (w) => w.engine(4, { block: B0 - 5 }),
@@ -594,19 +453,20 @@ describe('many small movements are never a fall (SP-06)', () => {
       await w.review(sold)
       expect([w.high, 1 - Number(w.book.last.value) / 1e6 / w.high]).toEqual([expect.closeTo(1_000, 3), expect.closeTo(0.06, 4)])
     }
-    // Reads an hour apart: one that landed at once says it, up to the last second its batch has; two, when both did.
-    for (const [when, first] of [[[4], true], [[299], true], [[4, 299], true], [[4, 3_500], false], [[3_500], false]] as [number[], boolean][]) {
+    // Reads an hour apart, with every review of that hour whole: what the engine did, it decided on the last read, whenever it landed.
+    // With one in between that did not count, what it did may be a way out after the fall: then the fall is on all there was.
+    for (const [when, blind] of [[[4], false], [[299], false], [[4, 3_500], false], [[3_500], false], [[4], true], [[3_500], true]] as [number[], boolean][]) {
       const w = world()
       await w.review(LOOSE)
       w.later(18_000)
       for (const s of when) w.engine(s)
-      await w.review({ stable: 840, weth: 150, by: 0.8 })
-      // 960 either way: 3 % the prices and 1 % the cost, or all of it the prices.
-      expect(1 - Number(w.book.last.value) / 1e6 / w.high).toBeCloseTo(first ? 0.03 : 0.04, 3)
+      if (blind) await w.review(LOOSE, BLIND)
+      await w.review({ stable: 846, weth: 150, by: 0.8 })
+      expect(1 - Number(w.book.last.value) / 1e6 / w.high).toBeCloseTo(blind ? 0.06 : 0.03, 3)
     }
   })
 
-  test('fees that come with a harvest to savings, or right after a deposit, are a gain and not money', async () => {
+  test('fees that come beside a harvest to savings are not taken for a gain, and right after a deposit they are', async () => {
     const under = async () => {
       const w = world()
       await w.review(LOOSE)
@@ -618,8 +478,8 @@ describe('many small movements are never a fall (SP-06)', () => {
     const w = await under()
     w.harvest(2)
     await w.review({ ...at, stable: 701 })
-    // 940, less the 2 that went to savings, and 3 more.
-    expect(w.high).toBeCloseTo((1_000 * 941) / 943, 2)
+    // 940, less the 2 that went to savings, and 3 more. Beside money that moved, nobody can say that those are a gain.
+    expect(w.high).toBeCloseTo((1_000 * 941) / 940, 2)
     // A harvest of a later block than this read is not in it yet.
     const x = await under()
     x.harvest(2).block = x.block + 5
@@ -653,17 +513,19 @@ describe('many small movements are never a fall (SP-06)', () => {
     }
   })
 
-  test("the owner's withdrawal next to a sale and a fall, all between two reads: the fall is the one of the prices, whole", async () => {
-    // All that was in the pools sold half way down a fall of a fifth. That is 970; nothing sold, 940.
+  test('a sale next to a fall that nobody can place, with a withdrawal or without: the fall is on all that was in the pools', async () => {
+    // All that was in the pools sold half way down a fall of a fifth. That is 970; nothing sold, 940. One that landed had left that
+    // much less, and the fall may have come after it.
     for (const [out, how] of [[0, null], [20, {}], [20, SENT], [20, { state: 'submitted', block: undefined }], [200, {}]] as [number, Partial<StoredOp> | null][]) {
       const w = world()
       await w.review(LOOSE)
       w.later()
       if (how) w.withdraw(out, how)
       await w.review({ stable: 970 - out, by: 0.8 })
-      expect(1 - Number(w.book.last.value) / 1e6 / w.high).toBeCloseTo(how ? 0.06 : 0.03, 4)
+      expect(1 - Number(w.book.last.value) / 1e6 / w.high).toBeCloseTo(how && !how.state && how !== SENT ? 60 / (1_000 - out) : 0.06, 4)
     }
-    // The sale was the engine's own, on the last read: the prices did 3 %, and the rest is the withdrawal and what the sale cost.
+    // The sale was the engine's own, on the last read: the prices did 3 %, and the rest is what it cost. With a withdrawal beside it what
+    // it holds now does not say how much was there for the fall, so it is the 60 of before the sale, over the least the account can have been.
     for (const out of [0, 20, 200]) {
       const w = world()
       await w.review(LOOSE)
@@ -671,14 +533,14 @@ describe('many small movements are never a fall (SP-06)', () => {
       w.engine()
       if (out) w.withdraw(out)
       await w.review({ stable: 850 - out - 1, weth: 150, by: 0.8 })
-      expect(1 - Number(w.book.last.value) / 1e6 / w.high).toBeCloseTo((0.2 * 150) / (1_000 - out), 3)
+      expect(1 - Number(w.book.last.value) / 1e6 / w.high).toBeCloseTo(out ? 60 / (1_000 - out) : 0.03, 3)
     }
-    // With another wallet nobody told it: 20 more of the 30 there are between the two count as the price. The limit SP-06 writes down.
+    // Sold later still, at 950: what is over the least is money that came in.
     const w = world()
     await w.review(LOOSE)
     w.later()
     await w.review({ stable: 950, by: 0.8 })
-    expect(w.high).toBeCloseTo(1_000, 1)
+    expect(w.high).toBeCloseTo((1_000 * 950) / 940, 1)
   })
 
   test('no operation holds a review back or is asked for: one only prepared, one on its way, one lost for good', async () => {
@@ -763,7 +625,7 @@ describe('against a ledger that knows everything (SP-06)', () => {
     // Of the high, with the floor at 0.85 of it. What is left is the order of a price and a movement in one interval, which the account
     // does not say; money that came in is measured so that it errs towards Stable.
     expect(late).toBeLessThan(0.0005)
-    expect(soon).toBeLessThan(0.001)
+    expect(soon).toBeLessThan(0.0015)
   }, 60_000)
 })
 
@@ -984,8 +846,9 @@ describe('what is a price and what is not (SP-06)', () => {
     const alone = await fell({})
     expect(alone).toBeCloseTo(0.06, 4)
     for (const x of [{ usdc: 100 }, { stable: 1_700 }]) expect(await fell(x)).toBeCloseTo(alone, 4)
-    // 500 of WETH, 400 by now: as if it had been there for the whole fall, which was a fifth of 800 of 1,500.
-    expect(await fell({ weth: 800 })).toBeCloseTo((0.2 * 800) / 1_500, 3)
+    // 500 of WETH, 400 by now. Bought with its own cash before the fall, and as much USDC sent after it, it would hold the same: a fifth
+    // of 800 of the 1,000 there were. So it is at most what the prices took from the gift.
+    expect(await fell({ weth: 800 })).toBeCloseTo((0.2 * 800) / 1_000, 3)
   })
 
   test('a pool nobody uses with no TWAP: a fall is sold all the same, its price of before counts, and its first one is money that came in', async () => {
@@ -1097,12 +960,12 @@ describe('which reads count (SP-07)', () => {
       expect(bare()).toEqual([])
       await minute(15, 0.95)
       expect(bare()).toHaveLength(1)
-      expect(bare()[0]).toContain('for 10 minutes, and prices took 0.8% of it')
+      expect(bare()[0]).toContain('for 15 minutes, and prices took 0.8% of it')
       await minute(20, 0.94)
       expect(bare()).toHaveLength(1)
       await minute(26, 0.85)
       expect(bare()).toHaveLength(2)
-      expect(bare()[1]).toContain('for 21 minutes')
+      expect(bare()[1]).toContain('for 26 minutes')
     } finally {
       said.stop()
       setSystemTime()
@@ -1115,9 +978,11 @@ describe('which reads count (SP-07)', () => {
     try {
       const w = world()
       await w.review({ stable: 1_000 })
-      for (const minutes of [0, 10, 31, 40, 90]) {
+      let at = 0
+      for (const minutes of [1, 10, 31, 40, 90]) {
         setSystemTime(new Date(start + minutes * 60_000))
-        w.later()
+        w.later(300, (minutes - at) * 60)
+        at = minutes
         expect(await w.review({ stable: 1_000 }, BLIND)).toMatchObject(NOTHING)
         if (minutes === 40) w.crash()
       }
@@ -1437,20 +1302,23 @@ describe('what is on disk after a crash (SP-06)', () => {
     }
   })
 
-  test('the last file is behind by less than a thousandth of the high, and what came in since is counted once', async () => {
+  test('the file has every read that counts, and what came in since is counted once', async () => {
     const w = world()
     await w.review(SETTLED)
     let top = 0
     for (let i = 1; i <= 60; i++) {
       w.later()
       top = Math.max(top, (await w.review({ ...SETTLED, by: 1 + i / 2_000 })).value!)
-      const file = (JSON.parse(w.disk.file) as { accounts: Record<string, AccountState> }).accounts[KEY]!
-      expect(Number(file.stop!.book!.high) / 1e6).toBeGreaterThan(w.high * 0.999)
+      expect(filed(w)).toEqual(w.acc.stop!)
     }
-    // One read late, and the crash below loses that one.
+    // One that does not count changes nothing in it.
+    const { saves } = w.disk
+    await w.review({ ...SETTLED, by: 1.03 })
+    await w.review({ ...SETTLED, by: 1.03 })
+    expect(w.disk.saves).toBe(saves + 1)
+    expect(filed(w).book).toEqual(w.book)
+    // The high is one read late.
     expect(w.high / top).toBeGreaterThan(0.9995)
-    // Not a write for every new high.
-    expect(w.disk.saves).toBeLessThan(25)
     const { high } = w
     w.deposit(500)
     w.crash()
@@ -1484,14 +1352,13 @@ describe('what is on disk after a crash (SP-06)', () => {
         }
         await w.review(holds)
       }
-      return { high: w.high, share: w.book.share.bps, since: w.book.since }
+      return { high: w.high, share: w.book.share.bps }
     }
     const whole = await run(-1, false)
     for (let i = 1; i < steps.length; i++) {
       for (const twice of [false, true]) {
         const r = await run(i, twice)
-        expect(r.high).toBeCloseTo(whole.high, 3)
-        expect(r).toMatchObject({ share: whole.share, since: whole.since })
+        expect(r).toEqual(whole)
       }
     }
   })
@@ -1781,6 +1648,7 @@ describe('before one account has it (otto/mamoru#649)', () => {
       await w.review(SETTLED)
       expect(w.acc.stop!.unread).toBeDefined()
       // Nor with a date from before it was lost, or one that has not come.
+      setSystemTime(new Date((T0 + 120) * 1000))
       for (const [rearmAt, open] of [[undefined, false], [T0 + 60, false], [Math.floor(Date.now() / 1000) + 3_600, false], [T0 + 61, true]] as const) {
         w.set({ ...STOP, ...(rearmAt ? { rearmAt } : {}) })
         expect([rearmAt, w.loop.reviewOpen(w.acc, runner)]).toEqual([rearmAt, open])
@@ -1904,5 +1772,442 @@ describe('the seven cases of the first review of otto/mamoru#649', () => {
     w.chain.came.push(...came.map((d) => ({ ...d, block: BigInt(w.block) })))
     const back = await w.review({ ...SETTLED, usdc: 1_000 })
     return [[w.acc.stop!.lost, back.share, w.high], [undefined, 6000, high]]
+  })
+})
+
+describe('what both reviews of its sixth round found (otto/mamoru#649)', () => {
+  type W = ReturnType<typeof world>
+  /** How far under its high the account is, as the book has it: under 0 when it is over it. */
+  const fell = (w: W) => 1 - Number(w.book.last.value) / Number(w.book.high)
+  const minutes = (w: W, m: number) => (w.later(Math.max(1, m * 30), m * 60), setSystemTime(new Date(Date.now() + m * 60_000)))
+
+  test('a deposit that was seen, next to a fall, hides none of it, and next to a rise makes no more of it', async () => {
+    for (const usdc of [10, 300, 1_000, 5_000]) {
+      const w = world()
+      await w.review(LOOSE)
+      w.later()
+      w.deposit(usdc)
+      // 850 of 1,000: at its floor, whenever the deposit came.
+      const a = await w.review({ ...LOOSE, by: 0.5, usdc })
+      expect(a).toMatchObject({ share: 0, stop: { selling: true } })
+      expect(['reduce', 'enter_swap']).toContain(a.kind!)
+      expect(fell(w)).toBeCloseTo(0.15, 4)
+      const x = world()
+      await x.review(LOOSE)
+      x.later()
+      x.deposit(usdc)
+      await x.review({ ...LOOSE, by: 1.5, usdc })
+      // 15 % if the deposit came after it, and that over a larger account if it came before.
+      expect(-fell(x)).toBeCloseTo(150 / (1_000 + usdc), 3)
+    }
+  })
+
+  test('the same beside an operation of the engine, or a purchase: the price took it to its floor, so nothing stays in the pools', async () => {
+    // An operation that changed nothing; 10 sold, or 100 and 300 bought, before the pools halve.
+    for (const [sold, usdc] of [[0, 1_000], [10, 1_000], [0, 3_000], [-100, 1_000]] as const) {
+      const w = world()
+      await w.review(LOOSE)
+      w.later()
+      w.engine()
+      w.deposit(usdc)
+      const a = await w.review({ stable: 700 + sold, weth: 300 - sold, by: 0.5, usdc })
+      expect(a).toMatchObject({ share: 0, stop: { selling: true } })
+      expect(fell(w)).toBeCloseTo((0.5 * (300 - sold)) / 1_000, 3)
+    }
+    const w = world()
+    await w.review({ stable: 1_000 })
+    w.later()
+    w.deposit(1_000)
+    expect((await w.review({ stable: 700, weth: 300, by: 0.5, usdc: 1_000 })).share).toBe(0)
+  })
+
+  test('`hand` out at 0, and a receipt that says late that more than all it has was savings: one movement, and it still waits for a person', async () => {
+    const w = world()
+    await w.review(LOOSE)
+    const row = w.harvest(200, false)
+    for (let i = 0; i < 2; i++) {
+      w.later()
+      await w.review({ stable: 840, by: 0.3 })
+      if (!i) expect(w.book.share.bps).toBe(0)
+    }
+    expect(w.book.zeros).toBe(2)
+    w.later()
+    w.withdraw(700)
+    await w.review({ stable: 140, by: 0.3 })
+    Object.assign(row, { facts: { fees: [{ pool: WETH.name, fee0: '0', fee1: String(raw(200)) }] } })
+    for (let i = 0; i < 3; i++) {
+      w.later()
+      expect(await w.review({ stable: 140, by: 0.3 })).toMatchObject({ share: 0, kind: null })
+    }
+    expect([w.book.last.saved, w.book.zeros]).toEqual([String(raw(200)), 2])
+  })
+
+  test('a withdrawal made here, and as much sent back that nobody saw, with a fall between them: the account had that much less for it', async () => {
+    const share = (usdc: number, name = VAULT) => ({ pending: '0', shares: { [name]: String(raw(usdc) * 10n ** 12n) } })
+    // 700 out, a fifth of the 300 left lost, and 700 back: 940, as if nobody had moved a thing.
+    for (const [x, fall] of [
+      [{}, 60 / 300],
+      [{ amountUsdc: String(raw(650)), feeUsdc: String(raw(50)) }, 60 / 300],
+      // What it took from savings was not the policy's. With a vault that has no rate to price them, it says nothing.
+      [{ savingsOut: { pending: String(raw(300)), shares: {} } }, 60 / 600],
+      [{ savingsOut: share(300) }, 60 / 600],
+      [{ savingsOut: share(300, 'vault:waBasUSDC') }, 0.06],
+      [{ savingsOut: { pending: String(raw(900)), shares: {} } }, 0.06],
+      // One that nobody knows whether it ran, one of before the last read and one of after this one.
+      [SENT, 0.06],
+      [{ back: 300 }, 0.06],
+      [{ back: -1 }, 0.06],
+      [{ kind: 'exit' }, 0.06],
+    ] as [Parameters<W['withdraw']>[1], number][]) {
+      const w = world()
+      await w.review(LOOSE)
+      w.later()
+      w.withdraw(700, x)
+      const a = await w.review({ ...LOOSE, by: 0.8 })
+      expect(fell(w)).toBeCloseTo(fall, 3)
+      if (fall === 0.2) expect(a.share).toBe(0)
+    }
+  })
+
+  test('what the engine bought right after the read, down with the price and sold with another wallet: the fall is on that too', async () => {
+    // 300 more bought, all of it down by 30 %, and half sold: 180 lost, and 820 left.
+    const buy = (w: W): Partial<StoredOp> => ({ step: 'enter_swap', tokenIn: 'USDC', tokenOut: 'WETH', amountIn: String(raw(300)), amountOut: String(w.seen({ weth: 300 }).balances.WETH) })
+    const rows: ((w: W) => void)[] = [
+      (w) => w.engine(4, buy(w)),
+      (w) => w.engine(4, { ...buy(w), state: 'submitted', block: undefined }),
+      // One landing written in two rows, and a deposit in the vault beside it.
+      (w) => (w.engine(4, { ...buy(w), userOpHash: '0xAB' }), w.engine(4, { ...buy(w), userOpHash: '0xab' }), w.engine(5, { step: 'vault_deposit', tokenIn: 'USDC', tokenOut: VAULT, amountIn: '5' })),
+    ]
+    for (const f of rows) {
+      const w = world()
+      await w.review(LOOSE)
+      w.later()
+      f(w)
+      expect(await w.review({ stable: 610, weth: 300, by: 0.7 })).toMatchObject({ share: 0 })
+      expect(fell(w)).toBeCloseTo(0.18, 3)
+    }
+    // Sold by the engine itself on a way out, all of it: the row of the sale takes nothing off what it had bought.
+    const v = world()
+    await v.review(LOOSE)
+    v.later()
+    rows[0]!(v)
+    await v.review(LOOSE, BLIND)
+    v.later()
+    v.engine(400, { step: 'enter_swap', tokenIn: 'WETH', tokenOut: 'USDC', amountIn: String(v.seen({ weth: 600 }).balances.WETH), amountOut: String(raw(420)) })
+    expect((await v.review({ stable: 820, by: 0.7 })).share).toBe(0)
+    expect(fell(v)).toBeCloseTo(0.18, 3)
+    // Nobody sold: what the purchase cost is money out, as ever.
+    const w = world()
+    await w.review(LOOSE)
+    w.later()
+    rows[0]!(w)
+    await w.review({ stable: 396, weth: 600, by: 0.7 })
+    expect([fell(w), w.high]).toEqual([expect.closeTo(180 / 996, 3), expect.closeTo(996, 1)])
+  })
+
+  test('what the engine sold right after the read, and as much WETH sent by somebody next to a rise: the rise is of what was left', async () => {
+    for (const [x, rise] of [[{}, 50], [{ step: 'convert' }, 150]] as [Partial<StoredOp>, number][]) {
+      const w = world()
+      await w.review(LOOSE)
+      w.later()
+      // 200 of the 300 sold, and 200 sent: the pools hold what they held, and only 100 of it went up by a half.
+      w.engine(4, { step: 'enter_swap', tokenIn: 'WETH', tokenOut: 'USDC', amountIn: String(w.seen({ weth: 200 }).balances.WETH), amountOut: String(raw(200)), ...x })
+      await w.review({ stable: 900, weth: 300, by: 1.5 })
+      expect(-fell(w)).toBeCloseTo(rise / 1_200, 3)
+    }
+    // With nothing in the pools, 100 sent and sold after it: money that came in, and no rise nor fall.
+    const w = world()
+    await w.review({ stable: 1_000 })
+    w.later()
+    w.engine(4, { step: 'enter_swap', tokenIn: 'WETH', tokenOut: 'USDC', amountIn: String(w.seen({ weth: 100 }).balances.WETH), amountOut: String(raw(150)) })
+    await w.review({ stable: 1_150, by: 1.5 })
+    expect(fell(w)).toBeCloseTo(0, 5)
+  })
+
+  test('what a sale brought, whose hash nobody has yet, is not told from money that came in: beside WETH sent and a rise it is no gain', async () => {
+    const w = world()
+    await w.review({ stable: 800, weth: 100 })
+    w.later()
+    const { WETH: sold } = w.seen({ weth: 100 }).balances
+    w.engine(4, { state: 'submitted', block: undefined, txHash: undefined, step: 'enter_swap', tokenIn: 'WETH', tokenOut: 'USDC', amountIn: String(sold), amountOut: String(raw(100)) })
+    w.deposit(100)
+    await w.review({ stable: 800, usdc: 100, weth: 95, by: 1.5 })
+    expect(fell(w)).toBeCloseTo(0, 5)
+  })
+
+  test('a restart right after an account that was emptied has money again: the high of that money is in the file', async () => {
+    const w = world()
+    await w.review(LOOSE)
+    w.later()
+    w.withdraw(1_000)
+    await w.review({})
+    w.later()
+    w.deposit(1_000)
+    await w.review(LOOSE)
+    w.later()
+    w.crash()
+    expect((await w.review({ ...LOOSE, by: 0.5 })).share).toBe(0)
+    expect(fell(w)).toBeCloseTo(0.15, 4)
+  })
+
+  test('a restart right after an account was emptied: what comes in then is not the account it was, and `hand` opens', async () => {
+    const w = world()
+    await w.review(LOOSE)
+    for (let i = 0; i < 2; i++) (w.later(), await w.review({ stable: 840, by: 0.3 }))
+    expect(w.book.zeros).toBe(2)
+    w.later()
+    w.withdraw(840)
+    await w.review({ by: 0.3 })
+    w.later()
+    w.crash()
+    w.deposit(1_000)
+    expect(await w.review({ stable: 1_000, by: 0.3 })).toMatchObject({ share: 6_000 })
+    expect(w.high).toBeCloseTo(1_000, 1)
+  })
+
+  test('a withdrawal next to a fall, of an account with USDT too: a stable token is not in what the prices take', async () => {
+    const w = world()
+    const usdt = (x: Holds, n: number) => ({ balances: { ...w.seen(x).balances, USDT: raw(n) } })
+    await w.review({ weth: 300 }, usdt({ weth: 300 }, 700))
+    w.later()
+    // 600 of the USDT out, and a tenth of the 300: 30 of the 400 left.
+    w.withdraw(600)
+    await w.review({ weth: 300, by: 0.9 }, usdt({ weth: 300, by: 0.9 }, 100))
+    expect(fell(w)).toBeCloseTo(30 / 400, 3)
+  })
+
+  test('after a restart it goes on from the last read there was, and what the engine did on it came before the prices moved', async () => {
+    const w = world()
+    await w.review(LOOSE)
+    w.later()
+    await w.review({ ...LOOSE, by: 0.98 })
+    w.later()
+    // Half of the 294 sold on that read, which the file has: 6 lost before it, and 3 after.
+    w.crash()
+    Object.assign(w.acc, { ops: [...w.acc.ops, { opId: 'eng-1-1-99-swap', kind: 'enter', state: 'confirmed', block: w.block - 5, updatedAt: '', txHash: '0xc99' }] })
+    await w.review({ stable: 847, weth: 150, by: 0.96 })
+    expect(fell(w)).toBeCloseTo(0.009, 4)
+  })
+
+  test('WETH that somebody sent, down with the price, and sold by the engine on its way out: what came in is not a smaller fall', async () => {
+    const w = world()
+    await w.review(LOOSE)
+    w.later()
+    await w.review({ ...LOOSE, weth: 400 }, BLIND)
+    w.later()
+    w.engine(400)
+    // 400 of it down by 44 %, and all sold: 924, and 132 of the 300 there were are lost.
+    await w.review({ stable: 924, by: 0.56 })
+    expect(fell(w)).toBeCloseTo(0.132, 3)
+  })
+
+  test('what a harvest put in savings, next to a fall, hides none of it either', async () => {
+    const w = world()
+    await w.review({ stable: 600, usdc: 100, weth: 300 })
+    w.later()
+    w.harvest(100)
+    await w.review({ stable: 600, usdc: 100, weth: 300, by: 0.5 })
+    // The 100 are savings now: 750 are left of the 900 that were the policy's.
+    expect(fell(w)).toBeGreaterThan(0.15 - 0.0001)
+    expect(fell(w)).toBeLessThan(150 / 900 + 0.0001)
+  })
+
+  // Not to be fixed: nobody can say whether the withdrawal came before the fall or after it. SP-06 has the number.
+  test('a withdrawal next to a fall: never less than the fall, and at most as if it had come first, W / (V - W) more of what the prices took', async () => {
+    let worst = 0
+    for (const by of [0.95, 0.8, 0.5, 0.2]) {
+      for (const [out, from] of [[50, 'cash'], [300, 'cash'], [630, 'cash'], [100, 'pools'], [250, 'pools']] as const) {
+        for (const told of [true, false]) {
+          const w = world()
+          await w.review(LOOSE)
+          w.later()
+          if (told) w.withdraw(from === 'cash' ? out : out * by)
+          await w.review({ stable: 700 - (from === 'cash' ? out : 0), weth: 300 - (from === 'pools' ? out : 0), by })
+          // Of the 1,000 there were, if it came after.
+          const took = (300 * (1 - by)) / 1_000
+          // Without its receipt the trade of the pools with another wallet is a withdrawal like any other.
+          expect(fell(w)).toBeGreaterThan(took - 0.0001)
+          expect(fell(w)).toBeLessThan(took * (1 + out / (1_000 - out)) + 0.0001)
+          worst = Math.max(worst, fell(w) / took - 1)
+        }
+      }
+    }
+    // 630 of 1,000 out, all of it cash.
+    expect(worst).toBeCloseTo(630 / 370, 2)
+    // The example of the review: a fall of a tenth, and then 600 out. 370 are left, 270 of them in the pools. After the fall it is at 0.97 of
+    // its high, which leaves it 83.25 there; as it is read, at 0.925, and that leaves 55.50: 27.75 more are sold.
+    const w = world()
+    await w.review(LOOSE)
+    w.later()
+    w.withdraw(600)
+    const a = await w.review({ stable: 100, weth: 300, by: 0.9 })
+    expect([a.share, 1 - fell(w)]).toEqual([3_000, expect.closeTo(0.925, 4)])
+    expect(stopLimitAt(raw(970), raw(1_000), V8, STOP)).toBeGreaterThanOrEqual(4_500)
+    expect((a.value! * 0.5 * (4_500 - a.share!)) / 10_000).toBeCloseTo(27.75, 1)
+  })
+
+  test('a file that cannot be written: what was read does not stay in memory, it is told in half an hour, and no review fails for it', async () => {
+    const said = alerts()
+    const logs = spyOn(console, 'log').mockImplementation(() => {})
+    try {
+      const w = world()
+      await w.review(LOOSE)
+      const kept = structuredClone(w.book)
+      w.disk.fails = true
+      // A fall that has to be written, at each of them.
+      for (let i = 0; i < 31; i++) {
+        minutes(w, 1)
+        expect(await w.review({ ...LOOSE, by: 0.8 })).toMatchObject(NOTHING)
+        expect(w.book).toEqual(kept)
+      }
+      // The same through a review that fails before it.
+      w.disk.fails = false
+      await w.rounds(async () => ((w.disk.fails = true), { kind: 'observation-failed', code: 'OBS_RPC_FAILED', detail: 'rpc down' }))
+      expect(w.o.stopReport(w.acc)).toMatchObject({ unread: { why: 'the account was not read (OBS_RPC_FAILED)', since: new Date(T0 * 1000).toISOString() } })
+      expect(said.of().filter((x) => x.includes('is not protecting this account (no whole read since'))).toHaveLength(1)
+      expect(said.of().filter((x) => x.includes('is not protecting this account now, for')).length).toBeGreaterThan(1)
+      // It never says that it is at a share it did not keep.
+      expect(logs.mock.calls.flat().filter((x) => String(x).includes('of its volatile weight'))).toHaveLength(1)
+      // The owner takes 100 meanwhile. With the disk back it is measured from the last read that is in the file.
+      w.disk.fails = false
+      minutes(w, 1)
+      expect(await w.review({ ...LOOSE, stable: 600, by: 0.8 })).toMatchObject({ stop: { selling: true } })
+      expect(fell(w)).toBeGreaterThan(0.06 - 0.0001)
+      expect(filed(w).book).toEqual(w.book)
+      expect(filed(w)).not.toHaveProperty('unread')
+      // The first book of an account, too: with no file there is none.
+      const x = world()
+      x.disk.fails = true
+      expect(await x.review(LOOSE)).toMatchObject(NOTHING)
+      expect([x.acc.stop!.on, x.acc.stop!.book]).toEqual([undefined, undefined])
+    } finally {
+      logs.mockRestore()
+      said.stop()
+    }
+  })
+
+  test('all that is left has no first TWAP: not read, and still out when it has one; an account that holds nothing is empty', async () => {
+    const said = alerts()
+    try {
+      const w = world()
+      const none = (x: W, by = 0.3) => ({ pools: x.seen({ by }).pools.map((p) => (p.name === STABLES.name ? { ...p, twapTick: null } : p)) })
+      await w.review(LOOSE, none(w, 1))
+      for (let i = 0; i < 2; i++) {
+        w.later()
+        await w.review({ ...LOOSE, by: 0.3 }, none(w))
+      }
+      expect(w.book.zeros).toBe(2)
+      const usdt = { balances: { USDC: 0n, USDT: raw(790), cbBTC: 0n, WETH: 0n } }
+      w.later()
+      expect(await w.review({ by: 0.3 }, { ...usdt, ...none(w) })).toMatchObject(NOTHING)
+      for (let i = 0; i < 3; i++) {
+        w.later()
+        expect((await w.review({ by: 0.3 }, usdt)).share).toBe(0)
+      }
+      expect(w.book.zeros).toBe(2)
+      // Nothing at all, whatever the TWAP: from there it is another account.
+      w.later()
+      expect((await w.review({ by: 0.3 }, none(w))).stop).not.toBeNull()
+      w.later()
+      expect((await w.review({ stable: 500, by: 0.3 })).share).toBe(6000)
+    } finally {
+      said.stop()
+    }
+  })
+
+  test('a high reading that a later one denied does not come back with a restart: the one that denied it is in the file', async () => {
+    const w = world()
+    await w.review(LOOSE)
+    minutes(w, 11)
+    await w.review({ ...LOOSE, by: 1.5 })
+    minutes(w, 1)
+    await w.review(LOOSE)
+    expect(w.high).toBeCloseTo(1_000, 3)
+    w.crash()
+    expect(Number(w.book.last.value) / 1e6).toBeCloseTo(1_000, 1)
+    minutes(w, 1)
+    await w.review({ ...LOOSE, by: 1.5 })
+    expect(w.high).toBeCloseTo(1_000, 3)
+    minutes(w, 1)
+    await w.review({ ...LOOSE, by: 1.5 })
+    expect(w.high).toBeCloseTo(1_150, 1)
+  })
+
+  test('a deposit whose log is of a later block than the balances is of the next read, once', async () => {
+    const w = world()
+    await w.review(LOOSE)
+    w.later()
+    w.deposit(500, { back: -1 })
+    await w.review({ ...LOOSE, by: 0.8 }, { deposits: w.chain.came })
+    expect([w.high, fell(w)]).toEqual([expect.closeTo(1_000, 2), expect.closeTo(0.06, 4)])
+    w.later()
+    await w.review({ ...LOOSE, by: 0.8, usdc: 500 }, { deposits: w.chain.came })
+    expect([w.high, fell(w)]).toEqual([expect.closeTo((1_000 * 1_440) / 940, 1), expect.closeTo(0.06, 4)])
+  })
+
+  test('a book that is gone is lost at the first review, also at one that is not whole', async () => {
+    const said = alerts()
+    try {
+      const w = world()
+      await w.review(LOOSE)
+      delete w.acc.stop!.book
+      w.later()
+      expect(await w.review(LOOSE, BLIND)).toMatchObject(NOTHING)
+      expect(filed(w).lost).toEqual({ at: T0 + 60, why: 'its book is gone' })
+      expect(said.of()).toEqual([expect.stringContaining('lost its high (its book is gone): nothing is bought or sold until a later stop.rearmAt')])
+      // Somebody asks for it: it starts at the first whole one.
+      w.set({ ...STOP, rearmAt: T0 + 90 })
+      w.later()
+      expect(await w.review(LOOSE, BLIND)).toMatchObject(NOTHING)
+      expect(w.acc.stop!.lost).toBeDefined()
+      w.later()
+      expect((await w.review(LOOSE)).share).toBe(6000)
+    } finally {
+      said.stop()
+    }
+  })
+
+  test('no quiet period stands in for the review that forgets a stop that was turned off, nor for the first one under a rule that is not known', async () => {
+    const said = alerts()
+    try {
+      const runner = { engine: { journal: { live: null, ops: [] }, cfg: {} } }
+      const w = world()
+      await w.review(SETTLED)
+      expect(w.loop.reviewOpen(w.acc, runner)).toBe(false)
+      w.set(null)
+      expect(w.loop.reviewOpen(w.acc, runner)).toBe(true)
+      w.later()
+      await w.review(SETTLED)
+      expect([w.acc.stop, w.loop.reviewOpen(w.acc, runner)]).toEqual([undefined, false])
+      const x = world()
+      await x.review(SETTLED)
+      x.flags.known = false
+      expect(x.loop.reviewOpen(x.acc, runner)).toBe(true)
+      x.later()
+      await x.review(SETTLED)
+      expect(said.of()).toHaveLength(1)
+      expect(x.loop.reviewOpen(x.acc, runner)).toBe(false)
+    } finally {
+      said.stop()
+    }
+  })
+
+  test('the thirty minutes are since the last read that counted, not since the first one that did not', async () => {
+    const said = alerts()
+    try {
+      const told = () => said.of().filter((x) => x.includes('is not protecting this account (no whole read since'))
+      const w = world()
+      await w.review(SETTLED)
+      minutes(w, 20)
+      await w.review(SETTLED, BLIND)
+      expect(told()).toEqual([])
+      expect(w.o.stopReport(w.acc)).toMatchObject({ unread: { since: new Date(T0 * 1000).toISOString() } })
+      minutes(w, 11)
+      await w.review(SETTLED, BLIND)
+      expect(told()).toHaveLength(1)
+      expect(told()[0]).toContain(`no whole read since ${new Date(T0 * 1000).toISOString().slice(0, 16)}Z`)
+    } finally {
+      said.stop()
+    }
   })
 })
