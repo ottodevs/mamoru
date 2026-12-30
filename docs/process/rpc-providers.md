@@ -29,7 +29,7 @@ Set in the operator env file, read at boot. Labels are host-free: the provider's
   provider: `MAMORU_RPC_OPERATORS=infura.io=infura,drpc.live=drpc`, and a restart. Check it, and every other chain, with that
   chain's own environment: `bun apps/mamoru-operator/scripts/recovery-providers.ts --safe 0x<a deployed Safe> --chain 8453`.
   What a provider calls final is measured seven times against its head, both in one batch where it takes one, and the middle
-  answer counts: on Monad finality is two blocks of 0.4 s, and a provider whose nodes are not at one block is off by one or two.
+  answer counts: on Monad finality is two blocks of 0.3 s, and a provider whose nodes are not at one block is off by one or two.
   The last three different blocks it called final are asked for again after the wait, of it and of the others, and must be the same
   ones. A cancel, and a finalize of ours, are confirmed by the receipt of their transaction: two of them give it, with the module's
   event, in the same block. An end without a transaction of ours to ask for (someone else finalized it, or others hold the Safe) is

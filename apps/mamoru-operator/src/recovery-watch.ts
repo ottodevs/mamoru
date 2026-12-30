@@ -124,7 +124,7 @@ type Search = {
   next: number
   /** Where the new blocks go on from: RECOVERY_EVENTS_MARGIN_S before the last one that was read. */
   fresh: number
-  /** In the order of their blocks, and only of those that were read since the search last went back over them. */
+  /** In the order of their blocks. Only those before `next` count: the search can have gone back over the others. */
   events: ModuleEvent[]
   /** When it got to its end, all of it read. */
   whole?: number
@@ -134,6 +134,10 @@ type Search = {
   /** The pages it lacked the last time, and those kept for it in this pass. */
   lacks: number
   pages: number
+  /** The ends that two independent providers denied: all are left out here. Who asks keeps the last RECOVERY_DENIED_KEPT, for a restart. */
+  denied: Set<string>
+  /** The end it found the last time. */
+  found?: EndEvent
 }
 
 /**
@@ -165,6 +169,11 @@ export class RecoveryEvents {
     }
   }
 
+  /** The next page is from a little before that block. The margin can be longer than a page: what is after it counts again once it is read. */
+  private back(s: Search, block: number): void {
+    s.next = s.fresh = Math.max(s.from, this.margin(block))
+  }
+
   /** The margin before a block. */
   margin(block: number): number {
     return Math.max(block - this.blocks(RECOVERY_EVENTS_MARGIN_S), 0)
@@ -184,24 +193,30 @@ export class RecoveryEvents {
 
   /**
    * The end that `pick` finds in the events of a Safe on a module, up to the block `to`, or why none, with the events that were read. `of`: the request
-   * it is for, and where it was last seen to wait. `from`: asked for when it starts. Asked again after it found one, which did not stay then, it goes on from a little before that one.
+   * it is for, and where it was last seen to wait. `from`: asked for when it starts. Asked again after it found one, which did not stay then, it goes on from a
+   * little before that one; not for one of `denied`, which are left out: it goes on after the page it had read. `again`: one of those denied, each in its turn.
    */
-  async find(where: { module: Address; safe: Address; of: string; from: () => Promise<number>; to: number }, pick: (events: readonly ModuleEvent[]) => RecoveryEnd | null): Promise<{ found: RecoveryEnd } | { why: string; events: readonly ModuleEvent[] }> {
+  async find(where: { module: Address; safe: Address; of: string; from: () => Promise<number>; to: number; denied?: readonly string[] }, pick: (events: readonly ModuleEvent[]) => RecoveryEnd | null): Promise<{ found: RecoveryEnd } | { why: string; events: readonly ModuleEvent[]; again?: string }> {
     const key = `${where.safe} ${where.module} ${where.of}`
     let s = this.searches.get(key)
     if (!s) {
       try {
         const from = await where.from()
-        s = { from, until: where.to, next: from, fresh: from, events: [], asked: 0, turn: 0, lacks: 1, pages: 0 }
+        s = { from, until: where.to, next: from, fresh: from, events: [], asked: 0, turn: 0, lacks: 1, pages: 0, denied: new Set() }
       } catch (e) {
-        return { why: `where to read its events from is not known: ${firstLine(e)}`, events: [] }
+        return { why: `where to read its events from is not known: ${firstLine(e)}`, events: [], again: where.denied?.[this.pass % where.denied.length] }
       }
       this.searches.set(key, s)
     }
+    const { denied, found: had } = s
+    for (const tx of where.denied ?? []) denied.add(tx)
+    if (had && !denied.has(had.tx)) this.back(s, had.block)
+    delete s.found
+    // Of what it holds from before, nothing counts after the blocks that are still to be read.
+    const read = ({ next, events } = s!) => events.filter((l) => Number(l.blockNumber) < next && !denied.has(l.transactionHash ?? ''))
+    const none = (why: string, events = read()) => ({ why, events, again: [...denied][this.pass % denied.size] })
     if (s.whole !== undefined && this.now() - s.whole >= Math.max(1, (s.until - s.from) / this.blocks(7200)) * RECOVERY_EVENTS_AGAIN_MS) {
-      const { until } = s
       s.next = s.from
-      s.events = s.events.filter((l) => Number(l.blockNumber) > until)
       delete s.whole
     }
     s.asked = this.pass
@@ -211,29 +226,31 @@ export class RecoveryEvents {
       s.lacks = Math.ceil((where.to - start + 1) / RECOVERY_EVENTS_PAGE)
       if (s.pages > 0) s.pages--
       else if (this.left > 0) this.left--
-      else return { why: `its events are read up to block ${start - 1} of ${where.to}, and the rest in the next passes`, events: s.events }
+      else return none(`its events are read up to block ${start - 1} of ${where.to}, and the rest in the next passes`)
       s.turn = this.pass
       try {
         const page: readonly ModuleEvent[] = await this.client.getLogs({ address: where.module, events: RECOVERY_EVENTS, fromBlock: BigInt(start), toBlock: BigInt(end) })
         const mine = page.filter((l) => isAddressEqual(l.address, where.module) && !!l.args?.wallet && isAddressEqual(l.args.wallet, where.safe))
         s.events = [...s.events.filter((l) => Number(l.blockNumber) < start), ...mine, ...s.events.filter((l) => Number(l.blockNumber) > end)]
       } catch (e) {
-        return { why: `its events were not read from block ${start} on: ${firstLine(e)}`, events: s.events }
+        return none(`its events were not read from block ${start} on: ${firstLine(e)}`)
       }
-      const { events } = s
-      const found = pick(events)
       s.next = end < s.until ? end + 1 : Math.max(end + 1, s.fresh)
-      if (!found && end < where.to) continue
-      // From a little before the end, or the last block, the next time: a node can be behind there, and a reorg changes it. What was read from there
-      // on is read again before it counts: the margin can be longer than a page.
-      s.next = s.fresh = Math.max(s.from, this.margin(found ? found.in.block : end + 1))
-      s.events = events.filter((l) => Number(l.blockNumber) < s.next)
-      s.lacks = found ? 0 : 1
-      if (found) return { found }
+      const events = read()
+      const found = pick(events)
+      // A node can be behind at the last block, and a reorg changes it.
+      if (end === where.to) this.back(s, end + 1)
+      if (found) {
+        s.found = found.in
+        s.lacks = 0
+        return { found }
+      }
+      if (end < where.to) continue
+      s.lacks = 1
       s.whole ??= this.now()
-      return { why: `no event of it in blocks ${s.from} to ${where.to}`, events }
+      return none(`no event of it in blocks ${s.from} to ${where.to}`, events)
     }
-    return { why: `no event of it in blocks ${s.from} to ${where.to}`, events: s.events }
+    return none(`no event of it in blocks ${s.from} to ${where.to}`)
   }
 }
 
