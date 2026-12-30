@@ -3507,11 +3507,8 @@ export class Operator {
       if (rec.state === 'taken') rec.taken = true
       this.noteOthers(rec, step, tag)
       this.noteDisputed(rec, step, tag)
-      // Taken as what is seen, that block is not kept apart any more.
-      const apart = step.kind === 'seen' && step.seen.hash === rec.denied?.done?.hash ? null : step.apart
-      if (apart !== undefined && rec.denied) {
-        const { done: _, ...denied } = rec.denied
-        rec.denied = apart ? { ...denied, done: apart } : denied
+      if (step.apart && rec.denied) {
+        rec.denied = { ...rec.denied, done: step.apart }
         this.store.save()
       }
       if ('block' in step && step.block - (rec.openIn ?? 0) >= Number(this.toBlocks(RECOVERY_OPEN_EVERY_S))) {
@@ -3549,6 +3546,8 @@ export class Operator {
           const { kind, block, owners } = step.seen
           // Held by others and final already: followed all the same, unsaid, so that no older block can show what was before it.
           rec.seen = step.seen
+          // Followed as what is seen from here on, in the same save, and not kept apart any more.
+          if (rec.denied?.done) rec.denied = { ...rec.denied, done: rec.denied.done.filter((at) => at.hash !== step.seen.hash) }
           if (kind === 'failed') {
             this.store.save()
             logErr('[alert]', `recovery on ${tag} chain ${rec.chainId}: our finalize ${shortAddress(step.txHash!)} was mined in block ${block} and did not finish it (${step.why}); the Safe is read again once that block is final, account locked`)
@@ -3571,7 +3570,7 @@ export class Operator {
           logErr('[alert]', step.kind === 'denied' ? `recovery on ${tag} chain ${rec.chainId}: block ${step.seen.block} is final and does not show it ${step.seen.kind}, by who else was asked (${step.why}): read again from the start, account locked` : `recovery on ${tag} chain ${rec.chainId}: a reorg dropped block ${step.seen.block}, which showed it ${step.seen.kind}: read again from the start`)
           if (step.kind === 'denied') {
             const { kind, block, tx } = step.seen
-            rec.denied = { block: Math.max(block, rec.denied?.block ?? 0), cancels: kind === 'cancelled' && tx ? alsoDenied(rec.denied?.cancels, tx) : (rec.denied?.cancels ?? []) }
+            rec.denied = { ...rec.denied, block: Math.max(block, rec.denied?.block ?? 0), cancels: kind === 'cancelled' && tx ? alsoDenied(rec.denied?.cancels, tx) : (rec.denied?.cancels ?? []) }
             rec.toldAt = new Date().toISOString()
           }
           this.settled(rec)

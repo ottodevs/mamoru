@@ -71,6 +71,8 @@ export const RECOVERY_UNSETTLED_MS = 30 * 60_000
 
 /** How long what a block showed of a recovery may wait for that block to be final (minutes on Base) before it is reported. */
 export const RECOVERY_FINAL_LATE_MS = 60 * 60_000
+/** How many blocks that show a recovery done are kept to be settled (`denied.done`): the first ones, so that a node that is wrong takes the place of none. */
+export const RECOVERY_DONE_KEPT = 5
 
 /**
  * A pass over the recoveries that takes this long is reported, and again every hour: the next ones are skipped until it ends.
@@ -195,8 +197,11 @@ export type RecoveryRecord = {
   denied?: {
     block: number
     cancels: string[]
-    /** The first block after it where this operator's node shows it done by somebody else's finalize: asked for once it is final, for the owners can change before. */
-    done?: SeenAt
+    /**
+     * Blocks after it where this operator's node shows it done by somebody else's finalize, for the owners can change before they are final: the first one, and
+     * another while that node does not say that one of these is the chain's. Each stays until two independent providers say what it is, RECOVERY_DONE_KEPT at most.
+     */
+    done?: SeenAt[]
   }
   /** That others hold the Safe was final, by two independent providers. Whatever is seen after it, they say as well at a later final block, or it is still so. */
   taken?: true
@@ -614,18 +619,21 @@ export class GuardianRecoveryRelay {
    * very block where its nonce was seen unspent, so what is there is not its doing, and that only sends it again, or shows the
    * recovery done: that it was cancelled, or that others hold the Safe, ends nothing until the nonce is spent and final. Once two
    * providers denied an end, none is taken from this operator's node alone (`take`), and a block that shows it done by somebody else is kept apart until
-   * they can say so of that very block. `apart`: that block, to be kept, or the one that takes its place once a reorg took it; null once they say that it does not show it.
+   * they can say so of that very block, or that it is not the chain's. `apart`: those that are kept from now on, when they are others than before.
    *
    * `keep`: what the record has to say of our finalizes from now on, on disk when it returns; null once none of them can be
    * mined any more. Called with a new one before it leaves (a throw there sends nothing).
    */
-  async advance(rec: RecoveryRecord, send = true, keep: (finalize: Finalize | null) => void = () => {}): Promise<RecoveryStep & { apart?: SeenAt | null }> {
-    const apart = rec.seen ? undefined : rec.denied?.done
-    if (!apart) return this.look(rec, send, keep)
-    const why = await this.keptBlock(apart).then(({ kind }) => (kind === 'final' ? this.denied(rec, apart) : kind === 'held' ? undefined : kind)).catch(() => undefined)
-    if (why === null) return { kind: 'seen', seen: apart }
-    const step = await this.look(rec, send, keep)
-    return why === undefined ? step : { ...step, apart: step.apart ?? null }
+  async advance(rec: RecoveryRecord, send = true, keep: (finalize: Finalize | null) => void = () => {}): Promise<RecoveryStep & { apart?: SeenAt[] }> {
+    const kept = (!rec.seen && rec.denied?.done) || []
+    const left: SeenAt[] = []
+    for (const at of kept) {
+      const why = await this.keptBlock(at).then(({ kind }) => (kind === 'final' ? this.denied(rec, at) : kind === 'held' ? undefined : kind)).catch(() => undefined)
+      if (why === null) return { kind: 'seen', seen: at }
+      if (why === undefined) left.push(at)
+    }
+    const { apart, ...step } = await this.look(rec, send, keep)
+    return apart || left.length < kept.length ? { ...step, apart: [...left, ...(apart ? [apart] : [])].slice(0, RECOVERY_DONE_KEPT) } : step
   }
 
   private async look(rec: RecoveryRecord, send: boolean, keep: (finalize: Finalize | null) => void): Promise<RecoveryStep & { apart?: SeenAt }> {
@@ -785,9 +793,6 @@ export class GuardianRecoveryRelay {
     return { kind: 'seen', seen: seen(said.found) }
   }
 
-  /** Since when all there is to say of an end is that it is not final yet, by the search for it. */
-  private readonly earlySince = new Map<string, number>()
-
   /**
    * How a request ended by its events, as `find`, past those that two independent providers did not have (`denied`). From the first of these on none
    * is taken before two of them have it in a block that is final for them: the one just found, or one of those, in turns. `no`: they do not have the one
@@ -797,8 +802,8 @@ export class GuardianRecoveryRelay {
     const said = await search.find(where, pick)
     if (!where.denied) return said
     const key = `${where.safe} ${where.module} ${where.of}`
-    const since = this.earlySince.get(key) ?? this.now()
-    this.earlySince.delete(key)
+    const since = search.early.get(key)?.since ?? this.now()
+    search.early.delete(key)
     const no = 'found' in said ? said.found : undefined
     const tx = 'found' in said ? said.found.in.tx : said.again
     const rest = 'found' in said ? { why: `two independent providers do not have the event of its end in block ${said.found.in.block}`, events: [] } : { why: said.why, events: said.events }
@@ -807,7 +812,7 @@ export class GuardianRecoveryRelay {
       return found ? { found } : { ...rest, ...(no ? { no } : {}) }
     } catch (e) {
       if (e instanceof NotFinal) {
-        this.earlySince.set(key, since)
+        search.early.set(key, { since, asked: search.pass })
         return { ...rest, why: `the event of its end in ${no ? `block ${no.in.block}` : tx} is not final yet for two independent providers: ${firstLine(e)}`, ...(this.now() - since < RECOVERY_FINAL_LATE_MS ? { early: true } : {}) }
       }
       return { ...rest, why: `${no ? `whether two independent providers have the event of its end in block ${no.in.block} is not known` : rest.why}: ${firstLine(e)}` }
@@ -860,13 +865,13 @@ export class GuardianRecoveryRelay {
     const { kind, block, tx, owners } = step.seen
     const later = tx ? null : await this.saidLater(rec, kind, owners as Address[])
     // Done in a block that they have as final too, and they did not say whether it was: this can be what came after it.
-    const first = kind !== 'done' && later && 'seen' in later && rec.denied.done && later.seen.block >= rec.denied.done.block ? rec.denied.done : null
+    const first = kind !== 'done' && later && 'seen' in later ? rec.denied.done?.find((at) => later.seen.block >= at.block) : undefined
     if (later && 'seen' in later && !first) return { ...step, seen: later.seen }
     const why = first ? `whether block ${first.block} showed it done is not known yet` : later && 'why' in later ? later.why : await this.denied(rec, step.seen).catch(firstLine)
     if (why === null) return step
-    // By this node a reorg took the one that is kept: what shows it now is on the chain that is left. A read that fails says nothing of it.
-    const gone = (kept: SeenAt) => this.deps.client.getBlock({ blockNumber: BigInt(kept.block) }).then(({ hash }) => !!hash && hash !== kept.hash, () => false)
-    const apart = kind === 'done' && !tx && block > Math.max(rec.finalBlock ?? 0, rec.denied.block) && (!rec.denied.done || (await gone(rec.denied.done)))
+    // While this node says that none of those kept is the chain's, or does not say it, the one that shows it now can be the only one that is.
+    const stands = (at: SeenAt) => at.hash === step.seen.hash || this.deps.client.getBlock({ blockNumber: BigInt(at.block) }).then(({ hash }) => hash === at.hash, () => false)
+    const apart = kind === 'done' && !tx && block > Math.max(rec.finalBlock ?? 0, rec.denied.block) && !(await Promise.all((rec.denied.done ?? []).map(stands))).includes(true)
     return { kind: 'unread', why: `that it is ${kind} in block ${block} is not taken from this node alone, for an end of it was denied before: ${why}`, ...(apart ? { apart: step.seen } : {}) }
   }
 

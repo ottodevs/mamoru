@@ -146,6 +146,8 @@ type Search = {
 export class RecoveryEvents {
   private readonly searches = new Map<string, Search>()
   private left = RECOVERY_EVENTS_PAGES
+  /** Since when all there is to say of an end is that it is not final yet, and the last pass that said so: forgotten as the searches are. */
+  readonly early = new Map<string, { since: number; asked: number }>()
   /** Which pass it is. What is asked one at a time takes its turn by it. */
   pass = 0
   /** `blocks`: how many this chain makes in that many seconds, a whole number of each. */
@@ -159,6 +161,7 @@ export class RecoveryEvents {
       s.pages = 0
       if (this.pass - s.asked > RECOVERY_EVENTS_FORGET) this.searches.delete(key)
     }
+    for (const [key, { asked }] of this.early) if (this.pass - asked > RECOVERY_EVENTS_FORGET) this.early.delete(key)
     const lacks = (s: Search) => s.pages < s.lacks
     for (let i = 0; this.left > 0 && queue.some(lacks); i = (i + 1) % queue.length) {
       if (!lacks(queue[i]!)) continue
