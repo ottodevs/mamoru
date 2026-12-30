@@ -39,7 +39,7 @@ export function InkHead({ title, onClose, heading, why, risk = false, steps, at,
   const line = useRef<HTMLParagraphElement>(null)
   const stage = useRef<SumiStage | null>(null)
   const sealed = seal && !wash && full(steps)
-  const [paint, setPaint] = useState<'none' | 'ink' | 'flat'>('none')
+  const [inked, setInked] = useState(false)
   // While the last step plays, the head keeps the words of before until the ink lights, and the seal its place until it lands.
   const [held, setHeld] = useState<{ heading: string; why: ReactNode } | null>(null)
   const [unlit, setUnlit] = useState(false)
@@ -53,7 +53,7 @@ export function InkHead({ title, onClose, heading, why, risk = false, steps, at,
   if (prev.key !== key || prev.heading !== heading) {
     setPrev({ key, ...now })
     if (prev.key !== key) {
-      const plays = paint === 'ink' && sealed && !prev.wash && gains(prev.steps, steps).length === 1 && !lessMotion()
+      const plays = inked && sealed && !prev.wash && gains(prev.steps, steps).length === 1 && !lessMotion()
       setHeld(plays ? { heading: prev.heading, why: prev.why } : null)
       setUnlit(plays)
       setUnstamped(plays)
@@ -68,47 +68,38 @@ export function InkHead({ title, onClose, heading, why, risk = false, steps, at,
 
   useEffect(() => {
     let live = true
-    // A canvas for each stage, made here and not by React: its graphics context goes back with it when the sheet closes.
-    const canvas = document.createElement('canvas')
-    canvas.className = 'ink-canvas'
-    canvas.setAttribute('aria-hidden', 'true')
-    engine().then(
-      ({ SumiStage: Stage }) => {
-        if (!live || !root.current || !bar.current || !mark.current) return
-        root.current.append(canvas)
-        try {
-          stage.current = new Stage({
-            canvas,
-            bar: bar.current,
-            mark: mark.current,
-            markCanvas: print.current,
-            on: {
-              dusk: () => dusk.current?.animate([{ opacity: 0 }, { opacity: 0.66, offset: 0.3, easing: 'linear' }, { opacity: 0.66, offset: 0.6, easing: 'cubic-bezier(.45,0,.55,1)' }, { opacity: 0 }], { duration: 2700, easing: 'cubic-bezier(.45,0,.55,1)' }),
-              ignite: () => {
-                setUnlit(false)
-                sheet()?.animate([{ transform: 'none' }, { transform: 'translateY(-3px) scale(1.006)', offset: 0.14 }, { transform: 'none' }], { duration: 620, easing: EASE })
-              },
-              reveal: () => setHeld(null),
-              stamp: () => {
-                setUnstamped(false)
-                sheet()?.animate([{ transform: 'none', easing: 'cubic-bezier(.2,.9,.3,1)' }, { transform: 'translateY(5px) scale(.986)', offset: 0.14 }, { transform: 'translateY(5px) scale(.987)', offset: 0.46, easing: 'cubic-bezier(.5,0,.2,1)' }, { transform: 'translateY(-1px) scale(1.0015)', offset: 0.76 }, { transform: 'none' }], { duration: 640 })
-              },
-            },
-          })
-        } catch {
-          canvas.remove()
-          setPaint('flat')
-          return
-        }
-        const { steps: s, wash: w, sealed: done } = latest.current
-        const to = s.map((x) => x.done)
-        drawn.current = latest.current
-        setPaint('ink')
-        if (done || w || lessMotion()) stage.current.settle(to, { glow: done, wash: w })
-        else stage.current.pour(to, { ms: 520, stagger: 110 })
-      },
-      () => live && setPaint('flat'),
-    )
+    const open = async () => {
+      const { SumiStage: Stage } = await engine()
+      if (!live || !root.current || !bar.current || !mark.current) return
+      const st = new Stage({
+        head: root.current,
+        bar: bar.current,
+        mark: mark.current,
+        markCanvas: print.current,
+        on: {
+          dusk: () => dusk.current?.animate([{ opacity: 0 }, { opacity: 0.66, offset: 0.3, easing: 'linear' }, { opacity: 0.66, offset: 0.6, easing: 'cubic-bezier(.45,0,.55,1)' }, { opacity: 0 }], { duration: 2700, easing: 'cubic-bezier(.45,0,.55,1)' }),
+          ignite: () => {
+            setUnlit(false)
+            sheet()?.animate([{ transform: 'none' }, { transform: 'translateY(-3px) scale(1.006)', offset: 0.14 }, { transform: 'none' }], { duration: 620, easing: EASE })
+          },
+          reveal: () => setHeld(null),
+          stamp: () => {
+            setUnstamped(false)
+            sheet()?.animate([{ transform: 'none', easing: 'cubic-bezier(.2,.9,.3,1)' }, { transform: 'translateY(5px) scale(.986)', offset: 0.14 }, { transform: 'translateY(5px) scale(.987)', offset: 0.46, easing: 'cubic-bezier(.5,0,.2,1)' }, { transform: 'translateY(-1px) scale(1.0015)', offset: 0.76 }, { transform: 'none' }], { duration: 640 })
+          },
+        },
+      })
+      stage.current = st
+      await st.ready
+      if (!live) return
+      const { steps: s, wash: w, sealed: done } = latest.current
+      const to = s.map((x) => x.done)
+      drawn.current = latest.current
+      setInked(true)
+      if (done || w || lessMotion()) st.settle(to, { glow: done, wash: w })
+      else st.pour(to, { ms: 520, stagger: 110 })
+    }
+    void open()
     // The words on the seal are drawn in the serif: again once it is here.
     const serif = () => {
       if (!live) return
@@ -120,7 +111,6 @@ export function InkHead({ title, onClose, heading, why, risk = false, steps, at,
       live = false
       stage.current?.destroy()
       stage.current = null
-      canvas.remove()
     }
   }, [])
 
@@ -176,7 +166,7 @@ export function InkHead({ title, onClose, heading, why, risk = false, steps, at,
   const stamped = sealed && !unstamped
   const n = steps.length
   return (
-    <header className="ink-head" ref={root} data-flat={paint === 'flat' || undefined}>
+    <header className="ink-head" ref={root}>
       <h2 className="ink-title" tabIndex={-1} data-title="">
         {title}
       </h2>
@@ -194,11 +184,7 @@ export function InkHead({ title, onClose, heading, why, risk = false, steps, at,
       <p className="ink-why" ref={line}>
         {shown.why}
       </p>
-      <div className="ink-bar" ref={bar} aria-hidden="true">
-        {steps.map((s, i) => (
-          <i key={s.id} data-on={s.done === true || undefined} style={{ '--at': i / n, '--part': Number(s.done) } as CSSProperties} />
-        ))}
-      </div>
+      <div className="ink-bar" ref={bar} aria-hidden="true" />
       <ol className="ink-steps" aria-label="Steps" style={{ '--n': n } as CSSProperties}>
         {steps.map((s, i) => (
           <li key={s.id} style={{ '--at': i / n } as CSSProperties} data-done={s.done === true} data-testid={`ink-step-${s.id}`}>
