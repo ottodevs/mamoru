@@ -75,7 +75,7 @@ for (const chain of [FORK_BASE, FORK_ETHEREUM, FORK_MONAD]) {
       alerts = []
       reads = new TeamSafeReads(teams, [{ chainId: fork.chainId, client: fork.pc, registry: chain.registry }], (t) => void alerts.push(t))
       reads.compare(teamSafeIds(teams))
-      guardian = new GuardianRelay({ ...deps, send: chain === FORK_ETHEREUM ? fork.capped(GUARDIAN_CHANGE_GAS) : fork.send, team: reads })
+      guardian = new GuardianRelay({ ...deps, send: (tx, onSigned) => (chain === FORK_ETHEREUM ? fork.capped(GUARDIAN_CHANGE_GAS) : fork.send)(tx, onSigned), team: reads })
       recovery = new GuardianRecoveryRelay({ ...deps, teamSafes: teams })
       await reads.read()
     }

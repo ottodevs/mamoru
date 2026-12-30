@@ -85,7 +85,9 @@ function world(prior?: Partial<StoredSibling>) {
   ;(bo as unknown as { l1: { getBalance: () => Promise<bigint> } }).l1.getBalance = async () => 55_000_000_000_000_000n
   bo.siblingCapUsd = () => 1_000_000_000n
   bo.siblingInScope = () => true
-  return { bo, sent, journal: () => JSON.parse(readFileSync(join(dir, 'bridge-out.json'), 'utf8')).siblings.k as StoredSibling, setHash: (h: Hex) => { sentHash = h } }
+  const unset = bo.siblingMayStart
+  bo.siblingMayStart = async () => {}
+  return { bo, sent, unset, journal: () => JSON.parse(readFileSync(join(dir, 'bridge-out.json'), 'utf8')).siblings.k as StoredSibling, setHash: (h: Hex) => { sentHash = h } }
 }
 
 describe('#243 / #348: the ethereum sibling with and without V4 pinned on Ethereum', () => {
@@ -178,6 +180,23 @@ describe('sibling submit (a test A1 stack pinned on Ethereum)', () => {
     home = null
     expect(((await w.bo.prepareSibling(ctx).then(() => null, (e) => e)) as HttpError).code).toBe('SIBLING_UNAVAILABLE')
     expect(w.sent).toEqual([])
+  }))
+
+  // Spec 018 RC-14.
+  test('otto/mamoru#613: made only while the home has what its set-up creates: asked at the prepare, and again under the lock as the last thing before', pinned(async () => {
+    const failed = async (p: Promise<unknown>) => ((await p.then(() => null, (e) => e)) as HttpError | null)?.code ?? 'OK'
+    const refuses = (status: number, code: string) => async () => Promise.reject(new HttpError(status, code, 'no'))
+    for (const [say, want] of [[refuses(404, 'SIBLING_NOT_OFFERED'), 'SIBLING_NOT_OFFERED'], [refuses(503, 'SIBLING_UNAVAILABLE'), 'SIBLING_UNAVAILABLE'], [null, 'SIBLING_UNAVAILABLE']] as const) {
+      const w = world({})
+      const before = w.journal()
+      const p = await w.bo.prepareSibling(ctx)
+      const held: string[] = []
+      w.bo.ownerSetLock = (k) => (held.push(`${k} taken`), () => void held.push(`${k} let go`))
+      w.bo.siblingMayStart = async (c) => (held.push(`${c.accountKey} asked`), (say ?? w.unset)(c))
+      expect(await failed(w.bo.prepareSibling(ctx))).toBe(want)
+      expect([await failed(w.bo.submitSibling(ctx, sign(p))), w.sent, w.journal()]).toEqual([want, [], before])
+      expect(held).toEqual(['k asked', 'k taken', 'k asked', 'k let go'])
+    }
   }))
 
   test('a live row blocks the send path itself, not only the prepare', pinned(async () => {

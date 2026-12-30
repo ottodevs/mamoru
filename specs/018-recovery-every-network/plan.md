@@ -115,7 +115,18 @@ Today `LiveAccount.webauthn` does two jobs: it derives the address and it is the
 - `guardianGate` stops refusing when each other Safe has a relay that can take the guardian and every operator reports
   the capability of E, never on the flag alone (RC-13). It also looks at a remote named at creation, as `recoveryGate`
   does. It reads the guardian of each Safe on chain instead of `ctx.guardian`, which today refuses a second set-up
-  after a removal. State `guardian` becomes a list per Safe.
+  after a removal. State `guardian` stays about the home. `filesHad` lists the files each Safe has had (RC-14): it is
+  written when a read or a receipt shows one there, before a removal is sent, and at boot from the records of before. A
+  set-up that never landed leaves nothing on it, and a removal that failed changes nothing, because the file is still
+  there. An account the operator never stored is stored with it right before the send; if the disk takes neither, nothing
+  is sent.
+- `BridgeOut` asks one question before it makes the account's Safe on Ethereum for its set-up (`siblingMayStart`), at
+  the prepare and as the last thing before the send, under the owner-set lock. For an account created with a file it
+  reads the home by two providers. A move of money and a conversion do not ask: the owner's money leaves only through
+  that Safe. On Monad the operator there asks it, with the relay of those Safes.
+- The relayer pays for two changes of guardians a day per account on Ethereum, and only for a Safe Mamoru knows of.
+- The Safes on Monad are listed first and relayed after: until their relay is there an account with one is refused the
+  set-up and the removal of its file, as today.
 - Accounts with a remote named at creation and the file on the home only are found with a query and shown as "1 of 2".
 - A sibling set up after the file: the guardian calls go in the same Safe transaction as the sibling's own set-up, so
   no money reaches it before (RC-13). Its deployment without that transaction leaves it unfunded.

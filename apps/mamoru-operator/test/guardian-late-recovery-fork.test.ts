@@ -47,7 +47,7 @@ describe.skipIf(!RUN)('a recovery nobody could see yet, and a module that is off
   const accountOf = (safe: Address): GuardianAccount => ({ accountKey: `late-${safe}`, safe, webauthn: webAuthnSigner(live.x, live.y, FORK_BASE.registry) })
   const relays = (registry: Registry) => {
     const deps = { chainId: fork.chainId, registry, client: fork.pc, relayer: () => fork.relayer, blocks: fork.blocks, witnesses: () => 'none' as const }
-    const send: Fork['send'] = async (tx, onSigned) => {
+    const send = async (tx: Parameters<Fork['send']>[0], onSigned?: Parameters<Fork['send']>[1]) => {
       const late = before
       before = null
       await late?.()

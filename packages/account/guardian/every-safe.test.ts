@@ -14,7 +14,7 @@ const PASSKEY = address('SafeWebAuthnSharedSigner', baseRegistry)
 type SafeState = Extract<GuardianRead, { kind: 'safe' }>
 const holding = (guardians: Address[], over: Partial<SafeState> = {}): SafeState => ({ kind: 'safe', owners: [PASSKEY], threshold: 1n, nonce: 3n, guard: zeroAddress, modules: guardians.length ? [RECOVERY_MODULE] : [], module: RECOVERY_MODULE, moduleEnabled: guardians.length > 0, recoveryModulesOn: guardians.length ? [RECOVERY_MODULE] : [], guardians, guardianThreshold: guardians.length ? 1n : 0n, recoveryNonce: 0n, request: null, requests: [], ...over }) as SafeState
 const ID: Record<SafeRole, SafeChainId> = { home: 8453, sibling: 1, remote: 143, 'v4-remote': 143 }
-const one = (role: SafeRole, read: GuardianRead, over: Partial<AccountSafeInput> = {}): AccountSafeJson => accountSafe({ chainId: ID[role], safe: SAFE, role, known: true, read, waitSeconds: 604_800, names: { file: FILE, team: null }, ...over })
+const one = (role: SafeRole, read: GuardianRead, over: Partial<AccountSafeInput> = {}): AccountSafeJson => accountSafe({ chainId: ID[role], safe: SAFE, role, known: true, read, waitSeconds: 604_800, names: { file: FILE, team: null }, passkeys: true, ...over })
 const all = (safes: AccountSafeJson[], over: Partial<Parameters<typeof accountGuardians>[1]> = {}) => accountGuardians(safes, { file: FILE, team: null, teamOffered: false, teamKeys: null, teamCounts: false, createdWith: null, removing: null, waitSeconds: 604_800, ...over })
 
 describe('one Safe', () => {
@@ -43,9 +43,9 @@ describe('one Safe', () => {
   test('what stops a set-up is said while there is something to set up; what puts a recovery at risk, always', () => {
     expect(one('sibling', holding([], { threshold: 2n })).blocked?.code).toBe('THRESHOLD_NOT_ONE')
     expect(one('sibling', holding([FILE], { threshold: 2n })).blocked).toBeNull()
-    expect(one('sibling', holding([]), { also: ['FILE_USED'] }).blocked?.code).toBe('FILE_USED')
-    expect(one('sibling', holding([FILE]), { also: ['FILE_USED'] }).blocked).toBeNull()
-    expect(one('remote', holding([FILE]), { also: ['NO_PASSKEY_SIGNER'] })).toMatchObject({ holdsFile: true, blocked: { code: 'NO_PASSKEY_SIGNER' } })
+    expect(one('sibling', holding([]), { fileLeft: true }).blocked?.code).toBe('FILE_USED')
+    expect(one('sibling', holding([FILE]), { fileLeft: true }).blocked).toBeNull()
+    expect(one('sibling', holding([STRANGER]), { fileLeft: true }).blocked?.code).toBe('OTHER_GUARDIANS')
     const requests = [{ module: RECOVERY_MODULE, newOwners: [STRANGER], newThreshold: 1n, executeAfter: 1_800_000_000n, approvals: 1n }]
     const said = { module: RECOVERY_MODULE, newOwners: [STRANGER], newThreshold: '1', executeAfter: '1800000000' }
     expect(one('home', holding([FILE], { requests }))).toMatchObject({ holdsFile: true, blocked: { code: 'RECOVERY_PENDING' }, request: said })
@@ -58,6 +58,32 @@ describe('one Safe', () => {
     expect(one('remote', { kind: 'unread', error: 'HTTP 429' })).toMatchObject({ state: 'not-read', holdsFile: false, blocked: { code: 'NOT_READ' } })
     expect(one('remote', { kind: 'none' })).toMatchObject({ state: 'not-deployed', blocked: { code: 'NOT_CREATED' } })
     expect(one('v4-remote', { kind: 'none' }, { signed: true })).toMatchObject({ state: 'not-deployed', signed: true, blocked: null })
+  })
+
+  test('whether a recovery can end there is every reason together, whichever is the one that is told', () => {
+    const strange = { modules: [RECOVERY_MODULE, at('77')] }
+    const requests = [{ module: RECOVERY_MODULE, newOwners: [STRANGER], newThreshold: 1n, executeAfter: 1n, approvals: 1n }]
+    const unread = { kind: 'unread', error: 'x' } as const
+    const cases: [string, GuardianRead, Partial<AccountSafeInput>, boolean | null, string | undefined][] = [
+      ['all well', holding([FILE]), {}, true, undefined],
+      ['no passkey can sign there', holding([FILE]), { passkeys: false }, false, 'NO_PASSKEY_SIGNER'],
+      ['the same, and another guardian', holding([STRANGER]), { passkeys: false }, false, 'NO_PASSKEY_SIGNER'],
+      ['the same, not created', { kind: 'none' }, { passkeys: false }, false, 'NO_PASSKEY_SIGNER'],
+      ['the same, not read', unread, { passkeys: false }, false, 'NO_PASSKEY_SIGNER'],
+      ['the factory not read', holding([FILE]), { passkeys: null }, null, 'NOT_READ'],
+      ['the factory not read, and another guardian', holding([STRANGER]), { passkeys: null }, null, 'OTHER_GUARDIANS'],
+      ['the factory not read, not created', { kind: 'none' }, { passkeys: null }, null, 'NOT_READ'],
+      ['the Safe not read', unread, {}, null, 'NOT_READ'],
+      ['a module nobody knows', holding([FILE], strange), {}, false, 'UNKNOWN_MODULE'],
+      ['the same, behind another reason', holding([FILE], { ...strange, requests }), {}, false, 'RECOVERY_PENDING'],
+      ['the same, the factory not read', holding([FILE], strange), { passkeys: null }, false, 'UNKNOWN_MODULE'],
+      ['a recovery waits', holding([FILE], { requests }), {}, true, 'RECOVERY_PENDING'],
+    ]
+    for (const [name, read, over, ends, blocked] of cases) {
+      const s = one('sibling', read, over)
+      expect([name, s.ends, s.blocked?.code]).toEqual([name, ends, blocked])
+      expect([name, all([one('home', holding([FILE])), s]).file]).toEqual([name, { address: FILE, on: s.holdsFile && ends !== false ? 2 : 1, state: s.holdsFile && ends ? 'set' : 'partial', removing: null }])
+    }
   })
 })
 
@@ -84,8 +110,8 @@ describe('the account', () => {
   test('a Safe somebody else created is listed and does not count; one where a recovery cannot end does not let the account count', () => {
     const others = one('sibling', holding([]), { known: false })
     expect(all([one('home', holding([FILE])), others])).toMatchObject({ of: 1, file: { on: 1, state: 'set' }, prompts: { file: 0 }, safes: [{ role: 'home' }, { role: 'sibling', known: false }] })
-    const monad = all([one('home', holding([FILE])), one('remote', holding([FILE]), { also: ['NO_PASSKEY_SIGNER'] })])
-    expect(monad).toMatchObject({ file: { on: 2, state: 'partial' } })
+    const monad = all([one('home', holding([FILE])), one('remote', holding([FILE]), { passkeys: false })])
+    expect(monad).toMatchObject({ file: { on: 1, state: 'partial' } })
     expect(monad.uncovered).toContainEqual({ chainId: 143, network: 'Monad', reason: 'no-passkey-signer' })
   })
 
@@ -100,6 +126,8 @@ describe('the account', () => {
     expect(all(home).uncovered).toEqual([{ chainId: 1, network: 'Ethereum', reason: 'no-safe' }, { chainId: 143, network: 'Monad', reason: 'no-safe' }])
     expect(all(home, { createdWith: FILE }).uncovered.map((u) => u.chainId)).toEqual([143])
     expect(all(home, { createdWith: STRANGER }).uncovered.map((u) => u.chainId)).toEqual([1, 143])
+    // Where somebody else has created it the account's own set-up can never run.
+    expect(all([...home, one('sibling', holding([]), { known: false })], { createdWith: FILE }).uncovered.map((u) => u.chainId)).toEqual([1, 143])
   })
 
   test('the file and the team in the same approvals: one per Safe that lacks either', () => {

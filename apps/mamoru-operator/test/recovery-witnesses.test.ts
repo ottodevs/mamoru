@@ -34,6 +34,9 @@ describe('who confirms a recovery (#613)', () => {
     const boot = readFileSync(new URL('../src/boot.ts', import.meta.url), 'utf8')
     const [read, proxied] = [boot.indexOf('recoveryWitnesses({ upstream: o.rpcUrl'), boot.indexOf('o = { ...o, rpcUrl: via(')]
     expect([read > 0, proxied > read]).toEqual([true, true])
+    // The same for Ethereum, whose own are the ones its relayer's side is given.
+    const [there, proxiedThere, given] = [boot.indexOf('recoveryWitnesses({ upstream: o.l1RpcUrl, trusted: l1Trusted'), boot.indexOf('startRpcProxy(o.l1RpcUrl'), boot.indexOf('bo.recoveryWitnesses = l1Confirm.witnesses')]
+    expect([there > 0, proxiedThere > there, given > there]).toEqual([true, true, true])
     // Put after it, the start would say so: nobody runs a loopback address.
     expect(recoveryWitnesses({ upstream: 'http://127.0.0.1:9/p/engine', trusted: [ALCHEMY, QUICK], forked: false }).problem).toContain('for the upstream')
   })

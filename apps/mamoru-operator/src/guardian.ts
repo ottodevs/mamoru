@@ -166,7 +166,7 @@ export type GuardianRelayDeps = {
   client: PublicClient
   relayer: () => Address
   /** `onSigned` runs with the hash before anything leaves: a send that throws without it sent nothing. */
-  send: (tx: { to: Address; data: Hex }, onSigned?: (hash: Hex) => void) => Promise<{ hash: Hex; receipt: TransactionReceipt }>
+  send: (tx: { to: Address; data: Hex }, onSigned?: (hash: Hex) => void, /** Asked, and waited for, once nothing else of the relayer is being sent. */ turn?: () => Promise<void>) => Promise<{ hash: Hex; receipt: TransactionReceipt }>
   now?: () => number
   sleep?: (ms: number) => Promise<void>
   /** otto/mamoru#615: the team's Safe of this environment and its last reads. Absent: nobody can ask for one. */
@@ -345,12 +345,12 @@ export class GuardianRelay {
    * What this Safe holds, read now, for the account's list (RC-10). `file`: the account's recovery file. `team`: the Safe of the team its
    * home has or can be offered; without one, the one that is here.
    */
-  async safeNow(safe: Address, at: { role: SafeRole; known: boolean; file: Address | null; team: Address | null; used?: (guardian: Address) => boolean }, seen?: GuardianRead): Promise<AccountSafeJson> {
-    const [read, factory] = await Promise.all([seen ?? this.read(safe), this.factoryReady().catch(() => null)])
+  async safeNow(safe: Address, at: { role: SafeRole; known: boolean; file: Address | null; team: Address | null; /** Whether this Safe has had the file (RC-14). */ had?: (file: Address) => boolean }, seen?: GuardianRead): Promise<AccountSafeJson> {
+    const [read, passkeys] = await Promise.all([seen ?? this.read(safe), this.factoryReady().catch(() => null)])
     if (read.kind === 'safe') await this.teamAsOfNow(read.guardians)
     const team = at.team ?? (read.kind === 'safe' ? (teamOf(this.deps.team?.safes, read.guardians)?.address ?? null) : null)
-    const also = [...(at.file && at.used?.(at.file) ? (['FILE_USED'] as const) : []), ...(factory === false ? (['NO_PASSKEY_SIGNER'] as const) : factory === null ? (['NOT_READ'] as const) : [])]
-    return accountSafe({ chainId: this.deps.chainId as SafeChainId, safe, role: at.role, known: at.known, read, waitSeconds: await this.waitOf(read), names: { file: at.file, team }, also, registry: this.deps.registry })
+    const fileLeft = !!at.file && read.kind === 'safe' && !among(at.file, read.guardians) && !!at.had?.(at.file)
+    return accountSafe({ chainId: this.deps.chainId as SafeChainId, safe, role: at.role, known: at.known, read, waitSeconds: await this.waitOf(read), names: { file: at.file, team }, passkeys, fileLeft, registry: this.deps.registry })
   }
 
   /** A new passkey can be an owner on this chain, so a recovery can end here. */
@@ -371,14 +371,12 @@ export class GuardianRelay {
   }
 
   /**
-   * otto/mamoru#613 (spec 018 RC-11 to RC-14): the guardians of the account's home on another of its Safes. `home`: what the caller
-   * read there, never what a request says, so nothing is asked but the passkey. `used`: whether a guardian signed a recovery of this
-   * Safe that can still be sent (RC-14).
+   * otto/mamoru#613 (spec 018 RC-11 to RC-13): the guardians of the account's home on another of its Safes. `home`: what the caller
+   * read there, never what a request says, so nothing is asked but the passkey.
    */
-  async prepareFollow(account: GuardianAccount, home: HomeGuardians, used: (guardian: Address) => boolean): Promise<GuardianToSign> {
+  async prepareFollow(account: GuardianAccount, home: HomeGuardians): Promise<GuardianToSign> {
     const turn = ++this.turns
     for (const g of [home.file, home.team]) if (g) parseGuardian(g, account.safe, this.deps.registry)
-    if (home.file && used(home.file)) refuse(409, 'GUARDIAN_FILE_USED', 'this recovery file already signed a recovery of this account here: make a new file')
     if (!(await this.factoryReady().catch(() => refuse(503, 'GUARDIAN_READ_UNAVAILABLE', 'this network could not be read just now: nothing was prepared, try again in a minute')))) refuse(409, 'GUARDIAN_NO_PASSKEY_SIGNER', 'a new passkey cannot sign on this network yet, so a recovery could not end here')
     if (home.team) await this.teamStands(account.team!, true)
     const now = await this.toSetUp(account.safe)
@@ -614,9 +612,10 @@ export class GuardianRelay {
    * signed and right before it is broadcast, with nothing to wait for in between, and with the guardian and the Safe nonce it spends:
    * from that moment the setup may land whatever the send answers, so the caller asks its gate again and records it (fail closed) before it can. A removal
    * asks there again, before `onSend`, whether what stays is a way back, by the Safe as it was last read and the last there is of the team's. When either
-   * throws nothing leaves, and that is the answer.
+   * throws nothing leaves, and that is the answer. `turn` is waited for once nothing else of the relayer is being sent, for what has to be
+   * read again as late as that. `landed` is told the block where it ran.
    */
-  async submit(account: GuardianAccount, action: GuardianAction, body: OwnerSignature, onSend?: (p: { guardian: Address | null; nonce: bigint }) => void, gate?: () => void): Promise<GuardianDone> {
+  async submit(account: GuardianAccount, action: GuardianAction, body: OwnerSignature, onSend?: (p: { guardian: Address | null; nonce: bigint }) => void, gate?: () => void, more: { turn?: () => Promise<void>; landed?: (block: number) => void } = {}): Promise<GuardianDone> {
     const good = (): Prepared => {
       const p = body && typeof body.prepareId === 'string' ? this.prepared.get(body.prepareId) : undefined
       if (!p || p.accountKey !== account.accountKey || p.action !== action || !isAddressEqual(p.safe, account.safe)) return refuse(404, 'PREPARE_NOT_FOUND', NOT_KNOWN)
@@ -690,7 +689,10 @@ export class GuardianRelay {
           throw why
         }
         hash = h
-      })
+      }, more.turn && (() => more.turn!().catch((why: unknown) => {
+        refused = { why }
+        throw why
+      })))
       hash = sent.hash
     } catch (e) {
       if (refused) spent((refused as { why: unknown }).why)
@@ -704,6 +706,7 @@ export class GuardianRelay {
     // there: a new one may have started right after it, which is the next to cancel, and the status shows it. A setup or a removal is
     // done when the Safe shows it, or when it ran and the Safe is not read.
     const ran = !!sent && executed(sent.receipt, account.safe, held.safeTxHash)
+    if (ran) more.landed?.(Number(sent!.receipt.blockNumber))
     if (!(r && action !== 'cancel' ? has(r) : ran)) {
       const undone = sent?.receipt.status === 'reverted'
       const what = action === 'cancel' ? 'the cancel' : 'this change'

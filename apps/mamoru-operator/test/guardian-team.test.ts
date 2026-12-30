@@ -1340,14 +1340,14 @@ describe('the account record with the team on it, operator (#615)', () => {
       d.disk.full = false
       await d.op.guardianStatus(ctx)
       expect(d.disk.guardian).toBeUndefined()
-      const sent = d.w.sent.length
-      d.disk.full = true
+      const e = plain({ on: [] })
+      e.disk.full = true
       const said: string[] = []
       const error = console.error
       console.error = (...a: unknown[]) => void said.push(a.join(' '))
-      await expect(d.add(await setUpBody())).rejects.toMatchObject({ code: 'GUARDIAN_SEND_FAILED', message: 'this could not be finished. This was not sent, and the approval is used up: approve again' })
+      await expect(e.add(await setUpBody())).rejects.toMatchObject({ code: 'GUARDIAN_SEND_FAILED', message: 'this could not be finished. This was not sent, and the approval is used up: approve again' })
       console.error = error
-      expect([d.w.sent.length, said.filter((l) => l.includes('ENOSPC')).length]).toEqual([sent, 1])
+      expect([e.w.sent.length, said.filter((l) => l.includes('ENOSPC')).length]).toEqual([0, 1])
     })
   })
 
@@ -1466,9 +1466,9 @@ describe('the account record with the team on it, operator (#615)', () => {
     await now()
     Object.assign(d.w.chain.held.get(RECOVERY_MODULE)!, { guardians: [FILE], threshold: 1n })
     expect(await now()).toEqual([lower([FILE]), lower([FILE])])
-    // A record that says nothing of how it was shown does not make it known.
+    // A record that says nothing of how it was shown does not make it known, and goes.
     d.acc.guardian = { address: FILE, at: 'then' }
-    expect([await now(), kept()?.proof]).toEqual([[lower([FILE]), lower([FILE])], undefined])
+    expect([await now(), kept()]).toEqual([[lower([FILE]), lower([FILE])], undefined])
   })
 
   test('a setup stopped by the disk leaves the record as it was, in memory too', async () => {

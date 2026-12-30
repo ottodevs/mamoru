@@ -113,13 +113,14 @@ export function world(o: World = {}) {
     else throw new Error(functionName)
   }
   const sent: Address[] = []
-  const send = async (tx: { to: Address; data: Hex }, onSigned?: (hash: Hex, nonce: number) => void) => {
+  const send = async (tx: { to: Address; data: Hex }, onSigned?: (hash: Hex, nonce: number) => void, turn?: () => Promise<void>) => {
     if (o.send === 'refused') {
       o.landing?.()
       throw new Error('no gas for it')
     }
     const hash = `0x${'ab'.repeat(32)}` as Hex
     await o.queued?.()
+    await turn?.()
     // As the relayer does: signed, told, and right after that broadcast. When it throws nothing leaves.
     onSigned?.(hash, 7)
     sent.push(getAddress(tx.to) as Address)
@@ -142,14 +143,14 @@ export function world(o: World = {}) {
       }
       chain.nonce += 1n
     }
-    return { hash, receipt: { status: 'success', logs } as unknown as TransactionReceipt }
+    return { hash, receipt: { status: 'success', blockNumber: head, logs } as unknown as TransactionReceipt }
   }
   const deps = { chainId: o.chainId ?? 8453, registry, client, relayer: () => getAddress(`0x${'ee'.repeat(20)}`) as Address, now: () => T0, send, witnesses: () => 'none' as const, ...(o.teams ? { teamSafes: o.teams } : {}) }
   const alerts: string[] = []
   const teams = o.teams ? new TeamSafeReads(o.teams, [{ chainId: o.chainId ?? 8453, client, registry }], (t) => (o.alert?.(), void alerts.push(t)), () => clock.now) : null
   // The app has the same ones.
   teams?.compare(teamSafeIds(o.teams))
-  const recovery = new GuardianRecoveryRelay(deps)
+  const recovery = new GuardianRecoveryRelay({ ...deps, send: (tx, onSigned) => send(tx, onSigned) })
   // The passkey factory's code-hash check needs its code (the fork tests run it); stubbed here.
   ;(recovery as unknown as { factoryReady: () => Promise<boolean> }).factoryReady = async () => true
   return { client, send, chain, team, teams, alerts, clock, asked, codes, sent, guardian: new GuardianRelay({ ...deps, ...(teams ? { team: teams } : {}) }), recovery, set: (n: World) => Object.assign(o, n) }

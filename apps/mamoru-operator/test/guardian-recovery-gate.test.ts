@@ -292,7 +292,7 @@ function world(o: WorldOptions = {}) {
       throw new Error(functionName)
     },
   } as unknown as PublicClient
-  if (o.eth !== null) op.siblingBackup = { client: eth, spendLost: o.spendLost ?? (async () => {}), relayer: () => zeroAddress, send: async () => Promise.reject(new Error('unused')), busy: o.busy ?? (async () => false), forget: (k) => void forgotten.push(k), unsettled: async (_, safe, final) => (safe === getAddress(ctx.address) && final.hash === hashOf(7n) ? (o.unsettled ?? null) : 'another block, or another Safe'), sentFor: () => false }
+  if (o.eth !== null) op.siblingBackup = { client: eth, spendLost: o.spendLost ?? (async () => {}), relayer: () => zeroAddress, send: async () => Promise.reject(new Error('unused')), busy: o.busy ?? (async () => false), forget: (k) => void forgotten.push(k), unsettled: async (_, safe, final) => (safe === getAddress(ctx.address) && final.hash === hashOf(7n) ? (o.unsettled ?? null) : 'another block, or another Safe'), sentFor: () => false, witnesses: () => 'none' }
   const acc: AccountState = { accountKey: ctx.accountKey, ctx, trusted: true, active: false, grants: [], revoked: [], managedTokenIds: [], depositsAfter: '0', historyFromBlock: '0', epoch: 0, ops: [], seq: 0 }
   state.accounts[ctx.accountKey] = acc
   return { op, acc, sent, told, o, forgotten, signed, beside, mine }

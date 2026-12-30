@@ -70,7 +70,7 @@ for (const chain of [FORK_BASE, FORK_ETHEREUM]) {
     beforeAll(async () => {
       fork = await startFork(chain)
       const deps = { chainId: fork.chainId, registry: later, client: fork.pc, relayer: () => fork.relayer, send: fork.send, blocks: fork.blocks, witnesses: () => 'none' as const }
-      guardian = new GuardianRelay({ ...deps, send: chain === FORK_ETHEREUM ? fork.capped(GUARDIAN_CHANGE_GAS) : fork.send })
+      guardian = new GuardianRelay({ ...deps, send: (tx, onSigned) => (chain === FORK_ETHEREUM ? fork.capped(GUARDIAN_CHANGE_GAS) : fork.send)(tx, onSigned) })
       recovery = new GuardianRecoveryRelay(deps)
       safe = await fork.createAccount(live, 0x615an, file.address)
       expect(await fork.read(safe, undefined, later)).toMatchObject({ module: RECOVERY_MODULE, recoveryModulesOn: [RECOVERY_MODULE], owners: [SIGNER], guardians: [file.address], guardianThreshold: 1n })

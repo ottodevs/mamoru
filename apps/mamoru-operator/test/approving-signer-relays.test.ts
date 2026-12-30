@@ -240,6 +240,7 @@ function ethereum(o: { owners?: Address[]; userOps?: boolean; dir?: string; rela
   bo.sleep = async () => {}
   bo.siblingCapUsd = () => 1_000_000_000n
   bo.siblingInScope = () => true
+  bo.siblingMayStart = async () => {}
   return { bo, s, dir }
 }
 
@@ -1331,6 +1332,24 @@ describe('RC-40, RC-41: a home that changed its owners, and no Safe on Ethereum 
     // An owner's, and what a set-up of the file takes on a fork of Ethereum.
     expect([await change(230_000n), await change(248_000n), await change(248_000n, GUARDIAN_CHANGE_GAS), await change(309_000n, GUARDIAN_CHANGE_GAS), await change(385_000n, GUARDIAN_CHANGE_GAS)]).toEqual([toHex(1n, { size: 32 }), over(248_000), toHex(2n, { size: 32 }), toHex(3n, { size: 32 }), over(385_000)])
     expect(e.s.sent.map((t) => t.gas)).toEqual([299_000n, 322_400n, 401_700n])
+  })
+
+  test('a change of the guardians there is asked about once more while nothing else can be sent, and before its gas: what throws then sends nothing', async () => {
+    const e = ethereum()
+    const { send } = e.bo.backupPort()
+    const seen: string[] = []
+    const tx = (data: Hex, turn?: () => Promise<void>) => send({ to: RELAYER, data }, () => seen.push(data), GUARDIAN_CHANGE_GAS, turn).then(({ hash }) => hash, (x: Error) => x.message)
+    let go = () => {}
+    const first = tx('0x5a01', () => new Promise((done) => (go = done)))
+    // Another one does not go before it, nor is it asked about.
+    expect(await tx('0x5a02', async () => void seen.push('turn of the second'))).toContain('another move from Ethereum is being sent')
+    expect([seen, e.s.sent.length]).toEqual([[], 0])
+    go()
+    expect((await quiet(() => first)).out).toBe(toHex(1n, { size: 32 }))
+    // One that is refused then: its gas, which would be too much, is not asked for.
+    e.s.takes = 10n ** 9n
+    expect(await tx('0x5a03', async () => Promise.reject(new Error('another file is on Base now')))).toBe('another file is on Base now')
+    expect([seen, e.s.sent.length]).toEqual([['0x5a01'], 1])
   })
 
   test('RC-33: what is prepared there is dropped with the rest when a recovery ends, of that account alone', async () => {
