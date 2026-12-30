@@ -102,6 +102,12 @@ export type Observation = {
    */
   savings?: { pending: bigint; shares: Partial<Record<RegistryName, bigint>> }
   /**
+   * otto/mamoru#626: the account keeps savings books and they could not be made (`harvestUnread` is set with it): how much of
+   * its vaults is savings is not known, so none of them is redeemed for its bucket's weight. Absent: `savings` says what
+   * there is, and the observation hashes as before.
+   */
+  savingsUnknown?: true
+  /**
    * otto/mamoru#618 (spec 020): the held layer of a policy with `hold`. `left`: what the signed limits of its pool still
    * let through, in raw savings units, as the contract counts them and less the operator's margin. `due`: USDC left to
    * buy (HB-07); null while the amount of a change of strategy is not fixed yet (`holdOpeningOf`), absent when there is

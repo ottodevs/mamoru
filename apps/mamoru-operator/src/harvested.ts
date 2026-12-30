@@ -68,20 +68,34 @@ export function bookOps(ops: readonly StoredOp[], atBlock: number, early: (o: St
  */
 export type HarvestedCut = { token: string; block: number; held: string }
 
+/** How far behind the last review the next one may read (a provider that is behind): no stored balance goes on the word of anything newer. */
+export const BACK_BLOCKS = 1_000
+
+/** Whether one of `rows` that is `what` is, or can be as it has no block, after block `from` and not after `to`. */
+export const anyBetween = (rows: readonly StoredOp[], from: number, to: number, what: (o: StoredOp) => boolean): boolean => rows.some((o) => !(o.block !== undefined && (o.block <= from || o.block > to)) && what(o))
+
 function tokensOf(pool: string | undefined, registry: Registry): string[] {
   const e = pool ? registry.entries.find((x) => x.name === pool) : undefined
   return e?.token0 && e.token1 ? [e.token0, e.token1] : []
 }
 
-/** `atBlock`: only ops at or before the block the balances were read at count, so a harvest the read predates is not clamped away. */
+/** migrate-v4 step 1 acts on the account's Safe on another chain and is confirmed without a block here: not this Safe. */
+const ofThisSafe = (o: StoredOp): boolean => (o.opId.startsWith('eng-') || o.opId.startsWith('own-')) && !(o.kind === 'migrate-v4' && o.migrateStep === 1)
+
+/** Whether an op leaves nothing of what was harvested of the token before it. */
+const empties = (o: StoredOp, token: string, registry: Registry): boolean => ofThisSafe(o) && (o.opId.startsWith('own-') || (!(o.tokenIn && o.amountIn) && MINTS.has(o.step ?? '') && tokensOf(o.pool, registry).includes(token)))
+
+/**
+ * `atBlock`: only ops at or before the block the balances were read at count, so a harvest the read predates is not clamped
+ * away; and only cuts at or before it, for a review can read an older block than the one before it did.
+ */
 export function harvestedOf(ops: readonly StoredOp[], registry: Registry, atBlock?: number, cuts: readonly HarvestedCut[] = []): Harvested | null {
-  // migrate-v4 step 1 acts on the account's Safe on another chain and is confirmed without a block here: not this Safe.
-  const confirmed = ops.filter((o) => (o.opId.startsWith('eng-') || o.opId.startsWith('own-')) && o.state === 'confirmed' && !(o.kind === 'migrate-v4' && o.migrateStep === 1) && !(atBlock !== undefined && o.block !== undefined && o.block > atBlock))
+  const confirmed = ops.filter((o) => ofThisSafe(o) && o.state === 'confirmed' && !(atBlock !== undefined && o.block !== undefined && o.block > atBlock))
   if (confirmed.some((o) => o.block === undefined && !bringsHarvest(o))) return null
   // A sale of a harvest with no block goes last, where it takes the most off: what is left stays the least there is.
   // A cut goes after every op of its block, those last ones too: they are in what this very read held.
   const placed = (yes: boolean) => confirmed.flatMap((op) => ((op.block !== undefined) === yes ? [{ block: op.block ?? atBlock ?? Number.MAX_SAFE_INTEGER, op }] : []))
-  const events: { block: number; op?: StoredOp; cut?: HarvestedCut }[] = [...placed(true), ...placed(false), ...cuts.map((cut) => ({ block: cut.block, cut }))]
+  const events: { block: number; op?: StoredOp; cut?: HarvestedCut }[] = [...placed(true), ...placed(false), ...cuts.flatMap((cut) => (atBlock !== undefined && cut.block > atBlock ? [] : [{ block: cut.block, cut }]))]
   events.sort((a, b) => a.block - b.block)
   const out = new Map<string, { amount: bigint; since: number }>()
   const leave = (token: string, amount: bigint) => {
@@ -130,25 +144,35 @@ export function unreadHarvests(rows: readonly StoredOp[], atBlock: number): Stor
 /**
  * The spec's rule made persistent: harvested = min(harvested, balance) at every observation. A read that holds less of a token
  * is stored as a cut at its block, so principal that comes back later is never sold as harvested. While a harvest is unread, or
- * an op has no place in the order, nobody can say whether a balance is less: each one is stored then.
- * Returns the observation's value and the cuts to store (the caller saves them when they changed).
+ * an op has no place in the order, nobody can say whether a balance is less: each one is stored then, but for those that say
+ * nothing. The books are the same as with every balance there was, wherever an op with no block turns out to be:
+ * - one that is no lower than one before it, with no harvest that can lie between them, is not stored;
+ * - one goes when an equal one follows it and nothing between them can have taken any of the token, or when an op of the owner
+ *   or a mint with the token left nothing of what was before it; each only once BACK_BLOCKS old, and as another is stored.
+ * Returns the observation's value and the cuts to store (the caller saves them when they changed). Those of a later block, from
+ * a review that read further than this one, stay as they are.
  */
 export function clampHarvested(rows: readonly StoredOp[], registry: Registry, read: { block: number; balances: Partial<Record<RegistryName, bigint>> }, stored: readonly HarvestedCut[] = []): { harvested: Harvested | null; cuts: HarvestedCut[] } {
   const derived = harvestedOf(rows, registry, read.block, stored)
-  // An op of the owner, or a mint with the token, left nothing of what was there before it.
-  const ends = (o: StoredOp, c: HarvestedCut) => o.block !== undefined && o.block > c.block && o.block <= read.block && (o.opId.startsWith('own-') || (MINTS.has(o.step ?? '') && tokensOf(o.pool, registry).includes(c.token)))
-  let cuts = stored.filter((c) => !rows.some((o) => ends(o, c)))
   // What a sale takes off is on its row, read or not: only its place can be missing.
   const unsure = derived === null || unreadHarvests(rows, read.block).some((o) => o.step === 'harvest' || o.block === undefined)
-  const tokens = new Set(unsure ? rows.flatMap((o) => (o.step === 'harvest' ? tokensOf(o.pool, registry) : [])) : Object.keys(derived))
-  for (const token of tokens) {
+  // The pool on its row, and those its receipt names.
+  const harvestOf = new Map(rows.filter((o) => o.step === 'harvest').map((o) => [o, new Set([o.pool, ...(o.facts?.fees ?? []).map((f) => f.pool)].flatMap((p) => tokensOf(p, registry)))]))
+  const old = read.block - BACK_BLOCKS
+  let cuts = stored.filter((c) => c.block <= read.block)
+  for (const token of unsure ? new Set([...harvestOf.values()].flatMap((x) => [...x])) : Object.keys(derived)) {
     const held = read.balances[token as RegistryName]
     // A token the read did not return is not a dip.
     if (token === SAVINGS || held === undefined || (!unsure && derived![token as RegistryName]!.amount <= held)) continue
-    // One that is no lower says nothing more than this one, unless some of the token was sold in between.
-    const sales = rows.filter((o) => o.tokenIn === token)
-    cuts = cuts.filter((c) => c.token !== token || BigInt(c.held) < held || sales.some((o) => (o.block === undefined ? BigInt(c.held) !== held : o.block > c.block)))
-    cuts.push({ token, block: read.block, held: held.toString() })
+    const of = cuts.filter((c) => c.token === token)
+    if (of.some((c) => BigInt(c.held) <= held && !anyBetween(rows, c.block, read.block, (o) => o.step === 'harvest' && (!o.facts || harvestOf.get(o)!.has(token))))) continue
+    const gone = new Set(of.filter((c, i) => {
+      const next = of[i + 1]
+      const same = next?.held === c.held && next.block <= old && !anyBetween(rows, c.block, next.block, (o) => o.tokenIn === token || empties(o, token, registry))
+      return same || rows.some((o) => o.block !== undefined && o.block > c.block && o.block <= old && empties(o, token, registry))
+    }))
+    cuts = [...cuts.filter((c) => !gone.has(c)), { token, block: read.block, held: held.toString() }]
   }
+  cuts = [...cuts, ...stored.filter((c) => c.block > read.block)]
   return { harvested: harvestedOf(rows, registry, read.block, cuts), cuts }
 }

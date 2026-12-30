@@ -268,9 +268,9 @@ export function reduceOf(obs: Observation, policy: PolicyVersion, policyPools: R
       const drift = BigInt(lab?.driftBps?.[b.bucket] ?? DRIFT_BPS)
       const credit = credited ? 0n : held
       credited = true
-      // otto/mamoru#626: no entry goes with a harvest unread, and the savings books may be missing: what is over can be
-      // savings. Unless the bucket is being left; the other buckets' reduce goes on.
-      if (obs.harvestUnread && policy.buckets.some((x) => x.id === b.bucket && x.preference > 0)) continue
+      // otto/mamoru#626: with the savings books unknown, what is over its weight can be savings and not the bucket's: it
+      // stays where it is, a bucket being left too. The other buckets' reduce goes on.
+      if (obs.savingsUnknown) continue
       const stable = b.value + credit
       if (stable * 10_000n <= b.target * 10_000n + total * drift) continue
       const over = stable - b.target

@@ -414,7 +414,7 @@ describe('the engine with a fleet tick (otto/mamoru#534)', () => {
       const r = await engineOn(served.url, { decideOnly: true, fleetObserve: async () => ({ ...seen, balances: { ...seen.balances, WETH: 9n } }), ...hooks }).review()
       if (r.kind !== 'decided') throw new Error(r.kind)
       const o = r.observation
-      return { ...('harvested' in o ? { harvested: o.harvested } : {}), ...('harvestUnread' in o ? { harvestUnread: o.harvestUnread } : {}) }
+      return { ...('harvested' in o ? { harvested: o.harvested } : {}), ...('harvestUnread' in o ? { harvestUnread: o.harvestUnread } : {}), ...('savings' in o ? { savings: o.savings } : {}), ...('savingsUnknown' in o ? { savingsUnknown: o.savingsUnknown } : {}) }
     }
     const harvested = () => ({ WETH: { amount: 20n, since: 5 } })
     const known = { harvested: { WETH: { amount: 9n, since: 5 } } }
@@ -422,6 +422,10 @@ describe('the engine with a fleet tick (otto/mamoru#534)', () => {
     expect(await said({ harvested, harvestUnread: async () => false })).toEqual(known)
     expect(await said({ harvested, harvestUnread: async () => true })).toEqual({ ...known, harvestUnread: true })
     expect(await said({ harvested: () => null, harvestUnread: async () => false })).toEqual({})
+    const savings = { pending: 1n, shares: {} }
+    expect(await said({ savings: () => savings })).toEqual({ savings })
+    expect(await said({ savings: () => undefined })).toEqual({})
+    expect(await said({ savings: () => null, harvestUnread: async () => true })).toEqual({ harvestUnread: true, savingsUnknown: true })
     const order: string[] = []
     await said({
       harvestUnread: async (block) => { await Bun.sleep(5); order.push(`read ${block === seen.block.number}`); return false },

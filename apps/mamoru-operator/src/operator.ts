@@ -4378,9 +4378,10 @@ export class Operator {
     return harvested
   }
 
-  /** otto/mamoru#413: the savings books for a review (Observation.savings), storing any cut a balance below them takes. */
-  private savingsForReview(acc: AccountState, balances: Observation['balances'], vaults: Observation['vaults'], block: bigint): Observation['savings'] | undefined {
-    if (!this.savingsBooked(acc) || this.harvestReads.failed(acc)) return undefined
+  /** otto/mamoru#413: the savings books for a review (Observation.savings), storing any cut a balance below them takes. Null: they could not be made. */
+  private savingsForReview(acc: AccountState, balances: Observation['balances'], vaults: Observation['vaults'], block: bigint): Observation['savings'] | null | undefined {
+    if (!this.savingsBooked(acc)) return undefined
+    if (this.harvestReads.failed(acc)) return null
     const read = { block: Number(block), usdc: balances[SAVINGS_ASSET], vaults: (vaults ?? []).map((v) => ({ name: v.name, shares: v.shares, assets: v.assets })) }
     const rows = this.harvestReads.books(acc, read.block)
     const { books, cuts } = clampSavings(rows, this.cfg.registry, read, acc.savingsCuts, unreadHarvests(rows, read.block).length > 0)
@@ -4673,9 +4674,15 @@ export class Operator {
   private savingsOutFor(acc: AccountState, r: Pick<SafeRead, 'block' | 'vaults' | 'usdc'>, amount: bigint): SavingsOut | undefined {
     if (!this.savingsBooked(acc)) return undefined
     const vaults = (r.vaults ?? []).map((v) => ({ name: v.name, shares: v.shares, assets: v.assets }))
-    // Within what this read holds (review of #395): a split never assigns more pending than the idle USDC there is.
-    const books = clipBooks(savingsOf(bookOps(acc.ops, Number(r.block)), this.cfg.registry, { atBlock: Number(r.block), rates: vaults, cuts: acc.savingsCuts }), r.usdc, vaults)
-    return savingsOutOf(books, amount, vaults)
+    try {
+      // Within what this read holds (review of #395): a split never assigns more pending than the idle USDC there is.
+      const books = clipBooks(savingsOf(bookOps(acc.ops, Number(r.block)), this.cfg.registry, { atBlock: Number(r.block), rates: vaults, cuts: acc.savingsCuts }), r.usdc, vaults)
+      return savingsOutOf(books, amount, vaults)
+    } catch (e) {
+      // otto/mamoru#626: books that cannot be made hold no owner's money. What stays tagged is never more than a later review finds there.
+      logErr(`[owner ${acc.accountKey}] a withdrawal takes nothing from the savings books, they cannot be made:`, thrownSummary(e))
+      return undefined
+    }
   }
 
   policyOf(acc: AccountState): PolicyVersion {

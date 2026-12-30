@@ -59,6 +59,8 @@ function obs(over: Partial<Observation> = {}): Observation {
 const hold = (due: bigint) => ({ hold: { left: { window: 9_000n * USDC, total: 45_000n * USDC }, due: due * USDC, reserve: true } })
 const harvested = (WETH_: bigint) => ({ harvested: { WETH: { amount: WETH_, since: 100_000 - 200 * HOUR } } })
 const unread = { harvestUnread: true as const }
+/** Neither the harvests nor the savings are known. */
+const noBooks = { ...unread, savingsUnknown: true as const }
 
 describe('less risk never waits for a receipt', () => {
   const same = (o: Observation, p: PolicyVersion, tokenIn: string) => {
@@ -205,10 +207,13 @@ test('a cut bucket keeps of its idle token what the gap to its cut weight takes,
     return takes ?? { tickLower: base - half, tickUpper: base + half + s }
   }
   const dollars = (x: bigint) => Number(x) / Number(USDC)
-  const n = { cases: 0, held: 0, sold: 0, reduced: 0, all: 0, lopsided: 0 }
+  const n = { cases: 0, held: 0, sold: 0, redeemed: 0, reduced: 0, all: 0, lopsided: 0 }
   for (const p of policies) for (const usdc of [0n, 75n, 400n]) for (const w of [0n, 40n, 300n]) for (const b of [0n, 40n, 300n]) for (const positions of places) for (const v of [0n, 500n]) {
     const o = obs({ sessions, balances: bal(usdc, weth(w), btc(b)), positions, vaults: vaults(v), ...(p === V9 ? hold(0n) : {}) })
-    const [read, d] = [decide(o, p).proposal, decide({ ...o, ...unread }, p).proposal]
+    const [read, known, d] = [{}, unread, noBooks].map((x) => decide({ ...o, ...x }, p).proposal)
+    // What is over the weight of a vault is redeemed as ever while the savings are known; nothing else asks for them.
+    if (known?.kind === 'vault_redeem') n.redeemed++
+    expect(known).toEqual(known?.kind === 'vault_redeem' ? read : d)
     const seen = outsideHold(holdSeen(o, p), p)
     const policy = weightedPolicy(seen, p) ?? p
     const cut = policy.buckets.filter((x) => x.preference === 0 || x.preference < p.buckets.find((y) => y.id === x.id)!.preference).map((x) => x.id as string)
@@ -243,7 +248,7 @@ test('a cut bucket keeps of its idle token what the gap to its cut weight takes,
     if (all) n.all++
     else if (Math.abs(of.share - 0.5) > 0.2) n.lopsided++
   }
-  for (const k of ['held', 'sold', 'lopsided'] as const) expect(n[k]).toBeGreaterThan(100)
+  for (const k of ['held', 'sold', 'redeemed', 'lopsided'] as const) expect(n[k]).toBeGreaterThan(100)
   for (const k of ['all', 'reduced'] as const) expect(n[k]).toBeGreaterThan(5)
 }, 60_000)
 
@@ -284,33 +289,46 @@ describe('what leaves, or lowers the risk after a loss, is the same step as with
     'the owner stops it': [obs({ balances: bal(300n), intents: { paused: true, exitRequested: false } }), V8, null, 'DECIDE_PAUSED'],
     'a chain that is left: its position': [obs(), gone, { kind: 'reduce', tokenId: 1n, burn: true }],
     'a chain that is left: its token': [obs(loose), gone, { kind: 'enter_swap', tokenIn: 'WETH', tokenOut: 'USDC' }],
+    'a chain that is left: its vault stays, with the savings in it': [obs({ positions: [], vaults: vaults(900n) }), gone, null, 'DECIDE_CHAIN_EXIT_DONE'],
     'a staged exit after a fall: its position': [obs(stage(1)), staged, { kind: 'reduce', tokenId: 1n }],
     'a staged exit after a fall: its token': [obs({ ...stage(3), ...loose, positions: [position(BTC, 2n, 250n)], vaults: vaults(650n) }), staged, { kind: 'enter_swap', tokenIn: 'WETH', tokenOut: 'USDC' }],
     'the exit of a coin off its peg': [obs(off), depeg, { kind: 'reduce', tokenId: 3n }],
     'more in a position than its weight': [obs({ positions: [position(WETH, 1n, 900n), position(BTC, 2n, 250n)] }), V8, { kind: 'reduce', tokenId: 1n }],
   }
-  for (const [name, [o, p, step, reason]] of Object.entries(cases)) test(name, () => {
-    const [read, d] = [decide(o, p), decide({ ...o, ...unread }, p)]
+  for (const [state, missing] of [['', unread], [', with no books at all', noBooks]] as const) for (const [name, [o, p, step, reason]] of Object.entries(cases)) test(`${name}${state}`, () => {
+    const [read, d] = [decide(o, p), decide({ ...o, ...missing }, p)]
     if (step) expect(d.proposal).toMatchObject(step)
     else expect([d.proposal, d.reason]).toEqual([null, reason as never])
     expect([d.proposal, d.reason]).toEqual([read.proposal, read.reason])
   })
 })
 
-test('with no savings book beside it, the savings in the vault are not taken for money of its bucket', () => {
-  // 400 of the 900 in the vault are savings; without the book the bucket looks 400 over its weight.
-  const o = obs({ vaults: vaults(900n) })
+describe('the vault goes down to its weight without the savings in it, and not at all while nobody can say how much they are', () => {
   const savings = { savings: { pending: 0n, shares: { 'vault:gtUSDCp': 400n * USDC * 10n ** 12n } } }
-  expect(decide({ ...o, ...savings }, V8).proposal).toBeNull()
-  expect(decide(o, V8).proposal).toMatchObject({ kind: 'vault_redeem' })
-  expect(decide({ ...o, ...unread }, V8).proposal).toBeNull()
-  // The vault comes first, and never holds back what is over its weight beside it.
-  const over = { ...o, vaults: vaults(1_500n), positions: [position(WETH, 1n, 900n)] }
-  expect(decide(over, V8).proposal).toMatchObject({ kind: 'vault_redeem' })
-  expect(decide({ ...over, ...unread }, V8).proposal).toMatchObject({ kind: 'reduce', tokenId: 1n })
-  // A vault its policy leaves is left.
-  const left = { ...V8, buckets: V8.buckets.map((b) => ({ ...b, preference: b.id === 'stables' ? 0 : 5_000 })) }
-  expect(decide({ ...o, ...unread }, left).proposal).toMatchObject({ kind: 'vault_redeem' })
+  const weighing = (stables: number) => ({ ...V8, buckets: V8.buckets.map((b) => ({ ...b, preference: b.id === 'stables' ? stables : b.id === 'stables-lp' ? 0 : (10_000 - stables) / 2 })) })
+  /** What a review takes out of the vault, in USDC. */
+  const redeemed = (o: Observation, p: PolicyVersion) => {
+    const d = decide(o, p).proposal
+    expect(d?.kind ?? 'vault_redeem').toBe('vault_redeem')
+    return d?.kind === 'vault_redeem' ? Number(d.assets / USDC) : 0
+  }
+  // 900 in the vault, 400 of them savings, and 250 in each pool: its bucket has 500 of 1,000.
+  const o = obs({ vaults: vaults(900n) })
+  test.each([['its weight', 5_000, 0], ['lowered from 50 % to 20 %', 2_000, 300], ['left', 0, 500]])('%s', (_, weight, takes) => {
+    const p = weighing(weight)
+    expect([{}, unread].map((x) => redeemed({ ...o, ...savings, ...x }, p))).toEqual([takes, takes])
+    expect(decide({ ...o, ...noBooks }, p)).toMatchObject({ proposal: null, reason: 'DECIDE_WAIT_HARVEST_READ' })
+    // Taken for an account with no savings, those 400 would go with it.
+    expect(redeemed(o, p)).toBeGreaterThan(takes + 100)
+  })
+  test('it never holds back what is over its weight beside it', () => {
+    const over = { ...o, vaults: vaults(1_500n), positions: [position(WETH, 1n, 900n)] }
+    expect(decide({ ...over, ...unread }, V8).proposal).toMatchObject({ kind: 'vault_redeem' })
+    const d = decide({ ...over, ...noBooks }, V8).proposal
+    expect(d).toMatchObject({ kind: 'reduce', tokenId: 1n })
+    // 300 of its 900 are over a quarter of 2,400.
+    expect(Number(((d as { liquidity: bigint }).liquidity * 900_000n) / over.positions[0]!.liquidity) / 1_000).toBeCloseTo(300, 1)
+  })
 })
 
 test('the decision says so whatever it does; what is known of the harvests is still sold', () => {

@@ -5,7 +5,7 @@
 //
 // What cannot be read is unknown, never nothing: the review places nothing (Observation.harvestUnread) for as long as it
 // takes. Each op it waits for says why, once, and one it has waited an hour for is an alert. So does an account whose books
-// cannot be made at all: its reviews then sell and deposit nothing of its harvests either.
+// cannot be made at all: its reviews then sell and deposit nothing of its harvests either, and redeem no vault for its weight.
 import { sessionNonceKey } from '@mamoru/account/sessions'
 import { address, entryPointV07Abi, type Registry } from '@mamoru/registry'
 import { thrownSummary } from '@mamoru/scenarios/driver/engine.ts'

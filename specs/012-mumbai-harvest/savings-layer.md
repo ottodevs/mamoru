@@ -43,7 +43,10 @@ Derived at every review from the account's stored ops (as `harvested.ts` does), 
 - a confirmed withdrawal subtracts its stored `savingsOut`; a confirmed Stop resets the books (new epoch);
 - clamps: `pending ≤ USDC held`, `shares ≤ shares held`; what a clamp takes is stored per epoch (like
   `harvestedCuts`: what was held at a block) so a later deposit never re-tags as savings. While a harvest or its sale is
-  unread the USDC held is stored at every review, dip or not (otto/mamoru#626). A clamp lowers basis pro rata.
+  unread the USDC held is stored whether it dips or not, unless one stored before says as much (otto/mamoru#626). A clamp
+  lowers basis pro rata;
+- books that cannot be made are unknown, not empty (`Observation.savingsUnknown`, otto/mamoru#626): a vault is not
+  redeemed for the weight of its bucket until they can be, for part of it may be savings.
 
 Savings + bucket is always the account: the books are a partition of balances already counted, never an addition.
 

@@ -66,7 +66,7 @@ function setup(ops: StoredOp[], x: { carried?: { storedId: string; nonce: bigint
     harvestReads: HarvestReads
     savingsBooked(a: AccountState): boolean
     harvestedForReview(a: AccountState, b: object, block: bigint): object | null
-    savingsForReview(a: AccountState, b: object, v: unknown[], block: bigint): { pending: bigint } | undefined
+    savingsForReview(a: AccountState, b: object, v: unknown[], block: bigint): { pending: bigint } | null | undefined
     savingsFigure(key: string, read: object, block: number): { pendingUsdc: string } | undefined
     savingsOutFor(a: AccountState, r: object, amount: bigint): { pending: string } | undefined
     runners: Map<string, object>
@@ -84,7 +84,9 @@ function setup(ops: StoredOp[], x: { carried?: { storedId: string; nonce: bigint
       const said = spyOn(console, 'error').mockImplementation((l: string) => void lines.push(l))
       try {
         const unread = await op.harvestReads.read(acc, block)
-        return { unread, harvested: op.harvestedForReview(acc, bal, BigInt(block)), pending: op.savingsForReview(acc, bal, [], BigInt(block))?.pending ?? 0n }
+        const harvested = op.harvestedForReview(acc, bal, BigInt(block))
+        const savings = op.savingsForReview(acc, bal, [], BigInt(block))
+        return { unread, harvested, pending: savings === null ? 'unknown' : (savings?.pending ?? 0n) }
       } finally {
         said.mockRestore()
       }
@@ -398,8 +400,10 @@ describe('a dip lowers for good all that was harvested up to it: what the Safe h
     const [a, b] = [harvest(50), harvest(55, { txHash: undefined })]
     a.facts = stored(a, collect(700n, 30n))
     const w = setup([a, b])
-    for (const block of [100, 101, 102]) await w.review(block, holds(900n, 90n))
-    expect([w.acc.harvestedCuts, w.acc.savingsCuts?.cuts]).toEqual([[cut(102, 900n)], [{ block: 102, usdc: '90' }]])
+    const writes = []
+    for (const block of [100, 101, 102]) writes.push((await w.review(block, holds(900n, 90n)), w.saves()))
+    expect([w.acc.harvestedCuts, w.acc.savingsCuts?.cuts]).toEqual([[cut(100, 900n)], [{ block: 100, usdc: '90' }]])
+    expect([writes[1]! > 0, writes[1]! - writes[0]!, writes[2]! - writes[1]!]).toEqual([true, 0, 0])
     w.acc.ops = [a]
     const saves = w.saves()
     for (const block of [103, 104]) expect(await w.review(block)).toEqual(known(700n, 30n))
@@ -411,7 +415,9 @@ describe('a dip lowers for good all that was harvested up to it: what the Safe h
     const s = sale(60, 500n, { state: 'submitted', block: undefined, txHash: undefined, nonce: '7', nonceKey: '3' })
     const w = setup([o, s])
     w.chain.nonce = (3n << 64n) | 8n
-    for (const block of [100, 101]) expect(await w.review(block, holds(200n))).toEqual(has(200n, 30n, true))
+    expect(await w.review(100, holds(200n))).toEqual(has(200n, 30n, true))
+    // The same balance again: it may have landed between the two, with as much of principal after it.
+    expect(await w.review(101, holds(200n))).toEqual({ unread: true, harvested: {}, pending: 30n })
     // It did, before those two.
     Object.assign(s, { state: 'confirmed', block: 60, txHash: h(60) })
     w.lands(s, [paid(9n)])
@@ -467,9 +473,9 @@ describe('books that cannot be made', () => {
     d.facts.fees = [{ ...d.facts.fees[0]!, fee0: 'x' }]
     return { d, w: setup([o, d]) }
   }
-  test('nothing is known of the harvests, nothing is placed, and no cut is stored; the review goes on', async () => {
+  test('nothing is known of the harvests nor of the savings, nothing is placed, and no cut is stored; the review goes on', async () => {
     const { d, w } = broken()
-    for (const block of [100, 101]) expect(await w.review(block, { WETH: 200n, USDC: 10n })).toEqual({ unread: true, harvested: null, pending: 0n })
+    for (const block of [100, 101]) expect(await w.review(block, { WETH: 200n, USDC: 10n })).toEqual({ unread: true, harvested: null, pending: 'unknown' })
     expect([w.acc.harvestedCuts, w.acc.savingsCuts, w.saves()]).toEqual([undefined, undefined, 0])
     expect(w.lines).toEqual([expect.stringContaining('the books of its harvests cannot be made, nothing is placed and nothing of them is sold until they can: ')])
     d.facts = stored(d, collect(1n, 1n))
@@ -482,6 +488,9 @@ describe('books that cannot be made', () => {
     w.lands(w.acc.ops[0]!, collect(700n, 30n))
     w.acc.savingsCuts = { epoch: '', cuts: [{ block: 60, usdc: 'x' }] }
     d.facts = stored(d, collect(1n, 1n))
+    expect(await w.review()).toEqual({ unread: true, harvested: null, pending: 'unknown' })
+    // An account whose policy keeps no savings has none, whatever cannot be made.
+    w.op.savingsBooked = () => false
     expect(await w.review()).toEqual({ unread: true, harvested: null, pending: 0n })
   })
   test('one line for each reason, one alert after an hour, and again from the start once they could be made', async () => {
@@ -896,6 +905,19 @@ describe('an owner leaves as if every harvest had been read', () => {
     expect(tx!.stop).toMatchObject({ positions: [{ tokenId: '7' }] })
     expect(tx!.stop!.swaps.length).toBeGreaterThan(0)
     expect([tx!.safeTxHash, tx!.summary]).toEqual([plain!.safeTxHash, plain!.summary])
+  })
+  test('with books that cannot be made, both go: a withdrawal then takes nothing from the savings, which later reviews keep within what is left', async () => {
+    const out = async (broken: boolean) => {
+      const { w, acc } = await account(true)
+      if (broken) acc.ops[0]!.facts!.fees[0]!.fee1 = 'x'
+      const plan = (await quiet(() => w.op.prepareTransfer(ctx, { to: TO, amountUsdc: '5500000' }))).out
+      await quiet(() => w.op.submit(ctx, 'transfer', sign(plan.ownerTx)))
+      const stop = (await quiet(() => w.op.prepareStop(ctx))).out.stop
+      return { hash: plan.ownerTx.safeTxHash, summary: plan.ownerTx.summary, reduce: plan.reduce, stop, savingsOut: acc.ops.find((o) => o.kind === 'transfer')!.savingsOut }
+    }
+    const [plain, broken] = [await out(false), await out(true)]
+    expect(plain.savingsOut?.pending).toBe('2000000')
+    expect(broken).toEqual({ ...plain, savingsOut: undefined })
   })
   test('a withdrawal, from the savings first and from its position after them', async () => {
     for (const [amountUsdc, unwinds] of [['1000000', 0], ['5500000', 1]] as const) {

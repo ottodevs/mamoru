@@ -575,9 +575,10 @@ export type EngineConfig = {
   /**
    * otto/mamoru#413 (spec 012 savings-layer.md): the account's savings books at every review, given the balances and the
    * vaults just read (the operator keeps what a balance below them took off; savings.ts clampSavings). Decide clips them
-   * to what is held again (`Observation.savings`). Undefined: no savings, set as absent. Absent: none (Monad).
+   * to what is held again (`Observation.savings`). Undefined: no savings, set as absent. Null: not known
+   * (`Observation.savingsUnknown`, otto/mamoru#626). Absent: none (Monad).
    */
-  savings?: (balances: Observation['balances'], vaults: Observation['vaults'], block: bigint) => Observation['savings'] | undefined
+  savings?: (balances: Observation['balances'], vaults: Observation['vaults'], block: bigint) => Observation['savings'] | null | undefined
   /**
    * otto/mamoru#618 (spec 020): what the operator's book says is left to buy of the token the policy holds, for this very
    * observation (its savings books included). Asked last, only for a policy with `hold`; a throw means nothing is bought in
@@ -1246,7 +1247,7 @@ export class Engine {
     obs = { ...obs, lastRerangeAt: this.lastRerangeAt, ...(recent.length ? { recentReranges: recent } : {}), ...this.cfg.peerPositions?.(), ...shadowInputsOf(this.cfg.policy, this.cfg), ...(cap ? { cap: { ...cap, reinvestUsdc: this.reinvestOf(obs) } } : {}), ...(this.cfg.exitOptIn?.() === true ? { exitOptIn: true } : {}), ...((await this.cfg.harvestUnread?.(obs.block.number)) === true ? { harvestUnread: true } : {}), ...harvestedObs(this.cfg.harvested?.(obs.balances, obs.block.number), obs.balances) }
     // otto/mamoru#413: the savings books, read after the balances and vaults they are kept within.
     const books = this.cfg.savings?.(obs.balances, obs.vaults, obs.block.number)
-    if (books) obs = { ...obs, savings: books }
+    if (books !== undefined) obs = { ...obs, ...(books === null ? { savingsUnknown: true } : { savings: books }) }
     if (this.cfg.policy.hold && this.cfg.hold) {
       try {
         const hold = await this.cfg.hold(obs)
