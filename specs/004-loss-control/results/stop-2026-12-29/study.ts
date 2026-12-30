@@ -41,7 +41,7 @@ export const VARIANTS: Variant[] = [
 ]
 
 /** The stables pool as a vault: always at 1, deep, and its fees worth VAULT_RATE a year on the policy's 40-tick range. */
-function asVault(ds: Dataset): Dataset {
+export function asVault(ds: Dataset): Dataset {
   const k = ds.pools.indexOf(STABLES)
   const perLiquidity = 2 * (1 - 1.0001 ** -10)
   const t0 = ds.samples[0]!.time
@@ -82,7 +82,7 @@ const forced = (id: string, fall: number, days: number, end: number, age = 0): C
     ticks: (day) => (day <= at ? base * Math.min(1, Math.max(0, day - 5) / 2) : base + (day <= at + days ? (fall * (day - at)) / days : fall + ((end - fall) * Math.min(40, day - at - days)) / 40)),
   }
 }
-const CELLS: Cell[] = [
+export const CELLS: Cell[] = [
   ...LAB_WINDOWS.filter((w) => w.id !== 'aug2024').map((w) => ({ id: w.id, file: w.file, split: w.split, from: windowBlocks(w).fromBlock, to: windowBlocks(w).toBlock })),
   ...['13', '20', '27'].map((d) => ({ id: `nov2026 from ${d} Nov`, file: 'base-2026-11-fall-10m.json', split: 'test' as const, fromTime: `2026-11-${d}T00:00:00Z` })),
   ...['2024-10-01', '2024-12-01'].map((d) => ({ id: `hourly ${d} to 2025-03-31`, file: HOURLY, split: 'train' as const, fromTime: `${d}T00:00:00Z`, toTime: '2025-04-01T00:00:00Z' })),
@@ -110,7 +110,7 @@ const CELLS: Cell[] = [
 ]
 
 /** Both volatile tokens at `ticks(day)` from their start, with a wave of 2 % every three days, hourly. No swap fees: only what the rule does. */
-const made = (ticks: (day: number) => number, days: number): Dataset =>
+export const made = (ticks: (day: number) => number, days: number): Dataset =>
   syntheticDataset({ samples: Math.round(24 * days), step: 3_600, tick: (k, i) => { const d = Math.round(ticks(i / 24) + 200 * Math.sin((2 * Math.PI * i) / 72)); return k === 1 ? -d : k === 2 ? d : 0 } })
 
 export type Row = { cell: string; split: Cell['split']; mode: 'vault' | 'lab'; flows: boolean; variant: string; days: number; returnPct: number; maxDrawdownPct: number; ops: number; volatileOps: number; gasUsdc: number; outOfPoolsPct: number; exposurePct: number; refused: number; endUsdc: number; labReturnPct: number; stop?: StopRow }

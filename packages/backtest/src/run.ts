@@ -368,11 +368,14 @@ export function runBacktest(ds: Dataset, policy: PolicyVersion, config: SimConfi
       // The operator's own steps (`stopForReview`): the same read, the same state, the same share in `decide`.
       const read = stopValueOf(obs, policy)
       if (read) {
-        const before = stopState
-        stopState = stopStep(before, { ...read, now: s.time, flows: stopFlows }, policy, policy.stop)
+        const before: StopState | null = stopState
+        const after: StopState | null = config.stopRead ? config.stopRead(obs) : stopStep(before, { ...read, now: s.time, flows: stopFlows }, policy, policy.stop)
         stopFlows = []
-        obs.stop = stopActs(stopState)
-        trackStop(stopTrack, read, s.time, before, stopState, policy.stop)
+        if (after) {
+          stopState = after
+          obs.stop = stopActs(after)
+          trackStop(stopTrack, read, s.time, before, after, policy.stop)
+        } else stopTrack.unread++
       } else stopTrack.unread++
     }
     if (obs && lab) driftStep(lab, obs, policy)
