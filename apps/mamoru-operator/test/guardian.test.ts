@@ -863,7 +863,7 @@ describe('guardian gate and what it blocks after (#512)', () => {
     const peer = new RemotePeer(143, 'http://127.0.0.1:1', 's', async () => {
       throw new Error('never asked')
     })
-    peer.guard = (k) => op.guardianBlocksRemote(k)
+    peer.guard = (k, c, step) => op.remoteMayStart(k, c, step)
     await expect(peer.key(ctx)).rejects.toThrow('recovery guardian')
     await expect(peer.provision({ ...ctx, accountKey: `${ctx.accountKey}@143` })).rejects.toThrow('recovery guardian')
     await expect(peer.migrateV4({ ...ctx, accountKey: `${ctx.accountKey}@143` }, 'prepare', {})).rejects.toThrow('recovery guardian')

@@ -81,7 +81,7 @@ describe('remote guardian, home side (#508)', () => {
     const peer = new RemotePeer(143, 'http://127.0.0.1:1', 's', async () => {
       throw new Error('never asked')
     })
-    peer.guard = (k, x) => c.op.guardianBlocksRemote(k, x)
+    peer.guard = (k, x, step) => c.op.remoteMayStart(k, x, step)
     await expect(peer.remoteGuardian(remote, 'prepare')).rejects.toThrow('recovery guardian')
     await expect(peer.migrateV4(remote, 'prepare', {})).rejects.toThrow('recovery guardian')
   })

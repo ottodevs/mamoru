@@ -124,7 +124,7 @@ export type GuardianAction = 'setup' | 'cancel' | 'remove'
  * A setup prepare body (from the Worker): the file's address, its signed challenge, the nonce and time the Worker issued.
  * `team: true` (otto/mamoru#615) asks for the team's Safe, with the file or alone, by name: its address is this side's own.
  */
-export type GuardianPrepareBody = { guardian?: unknown; proof?: unknown; nonce?: unknown; issuedAt?: unknown; team?: unknown; /** otto/mamoru#613: another Safe of the account, which takes the home's guardians. */ chainId?: unknown }
+export type GuardianPrepareBody = { guardian?: unknown; proof?: unknown; nonce?: unknown; issuedAt?: unknown; team?: unknown; /** otto/mamoru#613: another Safe of the account, which takes the home's guardians. */ chainId?: unknown; /** Which one, where it has two (Monad). */ safe?: unknown }
 
 /** What a setup was asked for: the recovery file (or a Safe the owner trusts), the team's Safe, or the file and the team. `proof`: what was checked of the first. */
 export type GuardianAsked = { file: Address | null; team: Address | null; proof: 'file' | 'safe' | null }
@@ -482,6 +482,11 @@ export class GuardianRelay {
     if (others.length !== 1 || !account.file || !isAddressEqual(others[0]!, account.file)) return []
     const code = await this.deps.client.getCode({ address: others[0]! }).catch((): never => refuse(503, 'GUARDIAN_READ_UNAVAILABLE', 'your Safe could not be read just now: nothing was sent, try again in a minute'))
     return !code || code === '0x' ? others : []
+  }
+
+  /** Whether the team's Safe is as it should be on this network, read now: for an approval that this relay does not hold. */
+  teamHere(team: TeamSafe): Promise<void> {
+    return this.teamStands(team, true)
   }
 
   /**

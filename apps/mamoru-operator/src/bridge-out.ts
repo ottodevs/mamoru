@@ -2295,6 +2295,7 @@ export class BridgeOut {
     const cur = this.journal.siblings?.[accountKey]
     if (cur && cur.id !== c.id) return
     c.at = new Date(this.now()).toISOString()
+    if (c.state === 'done' || c.state === 'failed') delete c.held
     this.journal.siblings = { ...(this.journal.siblings ?? {}), [accountKey]: c }
     this.save()
   }

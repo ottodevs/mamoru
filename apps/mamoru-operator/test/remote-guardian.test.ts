@@ -9,7 +9,7 @@ import { RECOVERY_MODULE, type GuardianRead } from '@mamoru/account/guardian'
 import { v4RemoteGuardianDeploy, v4RemoteGuardianExec, v4RemoteGuardianHash } from '@mamoru/account/guardian/remote'
 import { webAuthnSigner } from '@mamoru/account/safe'
 import { ownerStateOf, v4Remote } from '@mamoru/account/one-auth'
-import { prepareRemoteGuardian, remoteGuardianAtProvision, remoteGuardianHeld, RemoteGuardianError, submitRemoteGuardian, type RemoteGuardianPorts, type RemoteGuardianSignature } from '../src/remote-guardian.ts'
+import { prepareRemoteGuardian, remoteGuardianAtProvision, remoteGuardianHeld, RemoteGuardianError, sameGuardians, submitRemoteGuardian, type RemoteGuardianPorts, type RemoteGuardianSignature } from '../src/remote-guardian.ts'
 
 const reg = monadRegistry
 const SIGNER = address('SafeWebAuthnSharedSigner', reg)
@@ -17,7 +17,7 @@ const FILE = getAddress('0x00000000000000000000000000000000000f11e0') as Address
 const SIG = `0x${'ab'.repeat(300)}` as Hex
 const w = webAuthnSigner(0x1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff00n, 0x0a1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeffn, reg)
 const remote = v4Remote({ home: '0x0000000000000000000000000000000000A11CE0', owners: ownerStateOf([SIGNER], w, reg), domain: V4_DOMAIN_BY_CHAIN[143]!, homeDomain: V4_DOMAIN_BY_CHAIN[8453]!, sessionKey: '0x00000000000000000000000000000000005e55e5', capUsd: 1_000_000_000n, deployment: oneAuthV4Deployment(reg)!, registry: reg })
-const t = { remote, owners: [SIGNER], guardian: FILE, registry: reg }
+const t = { remote, owners: [SIGNER], guardians: [FILE], registry: reg }
 
 const safe = (over: Partial<Extract<GuardianRead, { kind: 'safe' }>> = {}): GuardianRead => ({
   kind: 'safe',
@@ -40,12 +40,18 @@ const safe = (over: Partial<Extract<GuardianRead, { kind: 'safe' }>> = {}): Guar
 const held = safe({ nonce: 1n, modules: [RECOVERY_MODULE, address('Safe7579', reg)], moduleEnabled: true, guardians: [FILE], guardianThreshold: 1n })
 
 /** A node: `reads` answered in order (the last one repeats); preflights and sends recorded; a send moves the chain to `after`. */
-function ports(reads: GuardianRead[], o: { preflightFails?: boolean; sendStatus?: 'success' | 'reverted'; after?: GuardianRead } = {}) {
+function ports(reads: GuardianRead[], o: { preflightFails?: boolean; sendStatus?: 'success' | 'reverted'; after?: GuardianRead; disk?: 'full' } = {}) {
   const queue = [...reads]
   const preflights: { to: Address; data: Hex }[] = []
   const sends: { to: Address; data: Hex }[] = []
+  /** What had been sent when each was announced, and its nonce. */
+  const sending: [number, bigint][] = []
   let sent = false
   const p: RemoteGuardianPorts = {
+    sending: (nonce) => {
+      if (o.disk === 'full') throw new Error('ENOSPC')
+      sending.push([sends.length, nonce])
+    },
     read: async () => (sent && o.after ? o.after : queue.length > 1 ? queue.shift()! : queue[0]!),
     preflight: async (call) => {
       preflights.push(call)
@@ -57,7 +63,7 @@ function ports(reads: GuardianRead[], o: { preflightFails?: boolean; sendStatus?
       return { hash: `0x${'77'.repeat(32)}`, status: o.sendStatus ?? 'success' }
     },
   }
-  return { p, preflights, sends }
+  return { p, preflights, sends, sending }
 }
 const code = (e: unknown) => (e instanceof RemoteGuardianError ? e.code : String(e))
 const keptSig: RemoteGuardianSignature = { guardian: FILE, remote: remote.address, signature: SIG, at: '' }
@@ -132,6 +138,29 @@ describe('remote guardian, remote side (#508)', () => {
     expect(await remoteGuardianAtProvision(t, ports([{ kind: 'none' }], { after: safe({ nonce: 1n }) }).p, keptSig).catch(code)).toBe('REMOTE_GUARDIAN_MISSING')
     expect(await remoteGuardianAtProvision(t, ports([{ kind: 'none' }], { sendStatus: 'reverted' }).p, keptSig).catch(code)).toBe('REMOTE_GUARDIAN_SEND_FAILED')
     expect(await remoteGuardianAtProvision(t, ports([{ kind: 'unread', error: 'x' }]).p, keptSig).catch(code)).toBe('REMOTE_GUARDIAN_UNREADABLE')
+  })
+
+  // otto/mamoru#613 (RC-14): what is sent there is on the list of that Safe before it goes.
+  test('it is said right before each send, with the nonce that it spends; where that is not kept nothing goes', async () => {
+    const sets = (o: Parameters<typeof ports>[1]) => {
+      const [d, n, b] = [ports([safe({ nonce: 2n })], o), ports([{ kind: 'none' }], o), ports([safe()], o)]
+      return [[d, submitRemoteGuardian(t, SIG, d.p)], [n, remoteGuardianAtProvision(t, n.p, keptSig)], [b, remoteGuardianAtProvision(t, b.p, keptSig)]] as const
+    }
+    const nonces = [2n, 0n, 0n]
+    for (const [i, [p, done]] of sets({ after: held }).entries()) {
+      await done
+      expect([i, p.sending, p.sends.length]).toEqual([i, [[0, nonces[i]!]], 1])
+    }
+    for (const [i, [p, done]] of sets({ disk: 'full' }).entries()) expect([i, await done.then(() => 'OK', (e: Error) => e.message), p.sends.length]).toEqual([i, 'ENOSPC', 0])
+    // One that is only kept is not sent.
+    const kept = ports([{ kind: 'none' }])
+    await submitRemoteGuardian(t, SIG, kept.p)
+    expect(kept.sending).toEqual([])
+  })
+
+  test('the same guardians, however each list writes and orders them', () => {
+    const [a, b] = [`0x5A7E${'aB'.repeat(18)}`, `0x5a7e${'cd'.repeat(18)}`]
+    expect([sameGuardians([a, b], [b, a.toLowerCase()]), sameGuardians([a], [a, b]), sameGuardians([a], [b])]).toEqual([true, false, false])
   })
 
   test('held: the bridge rule on a fresh read', async () => {

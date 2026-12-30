@@ -41,9 +41,13 @@ const listOf = (g: Guardians): Address[] => (typeof g === 'string' ? [g as Addre
 /** Longest signature the relay forwards (a passkey contract signature is a few hundred bytes): no calldata padding at our cost. */
 export const MAX_REMOTE_GUARDIAN_SIGNATURE_BYTES = 2048
 
-/** The V4 remote's owner Safe transaction that enables the module and adds `guardian`, or each of them (threshold 1): nonce 0, the remote just deployed. */
+/**
+ * The V4 remote's owner Safe transaction that enables the module and adds `guardian`, or each of them (threshold 1): nonce 0, the
+ * remote just deployed. Always in the order of their addresses, not in the one they are given in: the home lists its own by when
+ * they were added, and a signature kept for the same ones has to stay good.
+ */
 export function v4RemoteGuardianTx(remote: Pick<V4Remote, 'address'>, owners: readonly Address[], guardian: Guardians, registry: Registry = monadRegistry): SafeTx {
-  return guardianChangeTx(getAddress(remote.address), { module: recoveryModule(registry), enable: true, add: listOf(guardian) }, 0n, { owners, registry })
+  return guardianChangeTx(getAddress(remote.address), { module: recoveryModule(registry), enable: true, add: listOf(guardian).sort((a, b) => (a.toLowerCase() < b.toLowerCase() ? -1 : 1)) }, 0n, { owners, registry })
 }
 
 /**
@@ -157,7 +161,8 @@ export function planV4RemoteGuardian(remote: Pick<V4Remote, 'address' | 'chainId
  * owners are still exactly the set `owners` at threshold 1 (a finalized recovery leaves the guardian listed but changes
  * the owners). Compared as sets: Safe's addOwner prepends, so order differs between chains for the same owners (V4's
  * readiness checks the exact order itself, through the owners hash). `read` carries no address: the caller reads
- * `remote.address` and nothing else.
+ * `remote.address` and nothing else. With no guardian (the home holds none, or none any more): that no one there can open a
+ * recovery, on the module that is on.
  */
 export function remoteHoldsGuardian(read: GuardianRead, remote: Pick<V4Remote, 'address' | 'chainId'>, owners: readonly Address[], guardian: Guardians, registry: Registry = monadRegistry): boolean {
   if (registry.chainId !== remote.chainId) return false
@@ -165,6 +170,7 @@ export function remoteHoldsGuardian(read: GuardianRead, remote: Pick<V4Remote, '
   const want = new Set(owners.map((o) => o.toLowerCase()))
   const got = new Set(read.owners.map((o) => o.toLowerCase()))
   if (!want.size || want.size !== owners.length || got.size !== read.owners.length || got.size !== want.size || [...got].some((o) => !want.has(o))) return false
+  if (!listOf(guardian).length) return !read.recoveryModulesOn.length || (read.recoveryModulesOn.length === 1 && read.moduleEnabled && !read.guardians.length)
   const [step] = planGuardian([{ chainId: remote.chainId, safe: getAddress(remote.address), role: 'remote' }], [read], guardian, registry)
   return step?.kind === 'present'
 }
