@@ -1,6 +1,6 @@
 import { overCap, PRODUCTION_BANNER, type AppConfig, type BridgeOutView, type EthereumSiblingView, type FundingView, type Hex0x, type OpView, type OwnerResponse, type OwnerTxToSign, type PriceDivergenceWarning, type RecoveryRequestsView, type SessionView, type SleeveView, type TransferPlan, type TransferRequest, type WithdrawAsset } from '@mamoru/domain'
 import type { GuardianStatusJson } from '@mamoru/account/guardian'
-import { ApiRequestError, type ApiClient } from '../api/client.ts'
+import { ApiRequestError, type ApiClient, type VsIdleView } from '../api/client.ts'
 import { emptyAccount, FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from './empty-account.ts'
 import { poolsResponse } from './pools.ts'
 import { rowanAfterMove } from './rowan-after.ts'
@@ -232,12 +232,10 @@ let vsIdleFailsFor = liveGate && typeof location !== 'undefined' ? Number(new UR
 /** One vs-idle read: marked (a browser check counts them: switching the benchmark token must make none); true when it is to fail. */
 const vsIdleReadFails = (): boolean => {
   if (typeof performance !== 'undefined') performance.mark?.('fixture:vs-idle')
-  if (vsIdleFailAfter) {
-    // Counted apart from the performance mark: a browser check that fakes the clock still reads it.
-    const w = globalThis as { __vsIdleReads?: number }
-    w.__vsIdleReads = (w.__vsIdleReads ?? 0) + 1
-    if (vsIdleAnswers-- <= 0) return vsIdleFailsFor-- > 0
-  }
+  // Counted apart from the performance mark: a browser check that fakes the clock still reads it.
+  const w = globalThis as { __vsIdleReads?: number }
+  w.__vsIdleReads = (w.__vsIdleReads ?? 0) + 1
+  if (vsIdleFailAfter && vsIdleAnswers-- <= 0) return vsIdleFailsFor-- > 0
   return vsIdleFailsLeft-- > 0
 }
 // ?renewdue (dev only): a running account whose approval ends in 10 days. Home asks for the renewal on arrival (#148).
@@ -410,6 +408,10 @@ function securityStatus(): GuardianStatusJson {
     ...(wallet ? { ownerKinds: { [FIXTURE_WALLET.toLowerCase()]: param('pkpending') ? 'passkey' : 'wallet' } } : {}),
   } as GuardianStatusJson
 }
+// &vsidlewait=<a>,<b> (otto/mamoru#633): its first a reads answer whole, the next b say the cover is behind (`wait`, no net), then it answers whole.
+const vsIdleWait = liveGate && typeof location !== 'undefined' ? (new URLSearchParams(location.search).get('vsidlewait') ?? '').split(',').map(Number) : []
+let vsIdleWaitReads = 0
+const vsIdleWaiting = (): boolean => vsIdleWait.length === 2 && vsIdleWait.every(Number.isFinite) && vsIdleWaitReads++ >= vsIdleWait[0]! && vsIdleWaitReads <= vsIdleWait[0]! + vsIdleWait[1]!
 /** otto/mamoru#632: browser checks count the prepares the app sent (a tap kept for its code sends none once the owner left). */
 const bump = (name: string): void => {
   const w = globalThis as { __fixtureCalls?: Record<string, number> }
@@ -733,14 +735,14 @@ export const fixtureClient: ApiClient = {
     return { blob: new Blob(['%PDF-1.4\n% fixture\n'], { type: 'application/pdf' }), filename: `mamoru-report-${q.from}-${q.to}.pdf` }
   },
   vsIdle: (_k, benchmarks) =>
-    vsIdleReadFails() ? later(null, vsIdleDelayMs).then(() => Promise.reject(new ApiRequestError(503, null))) : later({
+    vsIdleReadFails() ? later(null, vsIdleDelayMs).then(() => Promise.reject(new ApiRequestError(503, null))) : later<VsIdleView>({
       ...(liveGate && typeof location !== 'undefined' && new URLSearchParams(location.search).get('vsidle') === 'partial' ? vsIdlePartial() : vsIdleFixture(liveGate && typeof location !== 'undefined' && new URLSearchParams(location.search).get('vsidle') === 'down')),
       savingsUsd: rowan === 'v23' ? V23_SAVINGS_USD : 0,
       // &twovaults (otto/mamoru#469): a second Stable vault (Aave) beside Morpho; the savings figure shows once.
       pools: rowan === 'v23' ? [...V23_POOLS, ...(param('twovaults') ? V23_TWO_VAULT_POOLS : [])] : [],
       // ?bench (otto/mamoru#519): the /ops flag vs_benchmarks on: the pill's select with ETH, BTC and mix.
       ...(benchmarks && param('bench') ? { benchmarks: fixtureBenchmarks(vsIdleFixture(param('vsidle') && new URLSearchParams(location.search).get('vsidle') === 'down')), ...fixtureMixUnavailable() } : {}),
-    }, vsIdleDelayMs),
+    }, vsIdleDelayMs).then((v) => (vsIdleWaiting() ? { ...v, wait: 'cover-behind' as const, netDeposited: { ...v.netDeposited, status: 'partial' as const }, breakdown: v.breakdown ? { ...v.breakdown, netUsd: null } : null } : v)),
   yieldLedger: () =>
     delay({
       asOf: new Date().toISOString(),

@@ -389,7 +389,7 @@ export function BenchPicker({ value: asked, options, onPick }: { value: Bench; o
  * Total value, vs. idle USDC with its breakdown, the two APRs, and the chart; `total` is what Total value shows (the
  * caller picks the figure), `under` what goes under the deposited line (past reading, transfers, scope notes).
  */
-export function TopRow({ v, loading = false, total, totalPast = false, under, mamoruAprPct }: { v: VsIdleView | null | undefined; /** otto/mamoru#519: the vs-idle read has no answer yet: skeletons, not n/a. */ loading?: boolean; total: ReactNode; totalPast?: boolean; under?: ReactNode; mamoruAprPct: number | null }) {
+export function TopRow({ v, loading = false, netComing = false, total, totalPast = false, under, mamoruAprPct }: { v: VsIdleView | null | undefined; /** otto/mamoru#519: the vs-idle read has no answer yet: skeletons, not n/a. */ loading?: boolean; /** otto/mamoru#633: the figures that depend on the net are on their way (the operator's cover has not caught up): skeletons for those, the rest as it is. */ netComing?: boolean; total: ReactNode; totalPast?: boolean; under?: ReactNode; mamoruAprPct: number | null }) {
   const sinceLabel = useSinceLabel()
   const [period, setPeriod] = useState<Period>('ALL')
   const [open, setOpen] = useState(false)
@@ -435,7 +435,7 @@ export function TopRow({ v, loading = false, total, totalPast = false, under, ma
           {/* otto/mamoru#481: until the operator vouches for every flow, the net deposited is the one figure not known. */}
           {v ? (
             <p className="tr-dep" data-testid="deposited">
-              {topRowCopy.deposited} <b>{complete ? <Fig text={num(v.netDeposited.usd)} /> : topRowCopy.na}</b>
+              {topRowCopy.deposited} <b>{complete ? <Fig text={num(v.netDeposited.usd)} /> : netComing ? <FigSkeleton className="tr-sk-apr" /> : topRowCopy.na}</b>
             </p>
           ) : null}
           {under}
@@ -447,7 +447,7 @@ export function TopRow({ v, loading = false, total, totalPast = false, under, ma
             <p className="tr-lbl sm">{topRowCopy.vsIdle}</p>
           )}
           <div className="tr-pw" ref={wrap}>
-            <Pill p={p} loading={waiting} open={open} onToggle={() => setOpen((o) => !o)} cardId={cardId} />
+            <Pill p={p} loading={waiting || netComing} open={open} onToggle={() => setOpen((o) => !o)} cardId={cardId} />
             {open && p ? (
               <div id={cardId}>
                 <BreakdownCard p={p} deposited={v!.netDeposited.usd} onClose={() => setOpen(false)} bench={sel} />

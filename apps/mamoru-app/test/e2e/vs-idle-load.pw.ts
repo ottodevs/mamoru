@@ -131,3 +131,73 @@ test('failing for good: past 30 minutes the pill is n/a, and no note', async ({ 
   await expect(page.getByTestId('vs-idle-net')).toHaveText('n/a')
   await expect(page.getByTestId('vs-idle-old')).toHaveCount(0)
 })
+
+// otto/mamoru#633: the answer says the cover is behind the last read (`wait`): the last whole answer stays, whole, and the page asks again in 20 s.
+test('the cover behind the last read: the whole answer stays, the page asks again in 20 s, and the next whole one replaces it', async ({ page }) => {
+  await page.clock.install()
+  await page.goto('/?bench&vsidlewait=1,2')
+  await expect(page.getByTestId('vs-idle-toggle')).toBeVisible({ timeout: 10_000 })
+  await page.waitForTimeout(1_800)
+  const figure = await page.getByTestId('vs-idle-net').innerText()
+  const counted = () => page.evaluate(() => (window as unknown as { __vsIdleReads?: number }).__vsIdleReads ?? 0)
+  const before = await counted()
+  // The 5-minute poll answers "cover behind": the figure is the whole one from before, no n/a, no skeleton, no age note yet.
+  await page.clock.fastForward(5 * 60_000 + 1_000)
+  await page.clock.runFor(2_000)
+  await expect.poll(counted).toBeGreaterThan(before)
+  await expect(page.getByTestId('vs-idle-toggle')).toBeVisible()
+  expect(await page.getByTestId('vs-idle-net').innerText()).toBe(figure)
+  await expect(page.getByTestId('vs-idle-old')).toHaveCount(0)
+  // 20 s later it asks again (not 5 minutes later), still behind; and 20 s after that, whole again.
+  const mid = await counted()
+  await page.clock.runFor(21_000)
+  await expect.poll(counted).toBeGreaterThan(mid)
+  await expect(page.getByTestId('vs-idle-toggle')).toBeVisible()
+  const last = await counted()
+  await page.clock.runFor(21_000)
+  await expect.poll(counted).toBeGreaterThan(last)
+  await expect(page.getByTestId('vs-idle-toggle')).toBeVisible()
+  await expect(page.getByTestId('vs-idle')).not.toContainText('n/a')
+})
+
+test('the cover behind on the first read: skeletons for what depends on the net, the APR stays; then the figure', async ({ page }) => {
+  await page.clock.install()
+  await page.goto('/?bench&vsidlewait=0,1')
+  // The pill and the deposited line are on their way; the APR of the same answer is there.
+  await expect(page.getByTestId('fig-skeleton')).toHaveCount(2)
+  await expect(page.getByTestId('vs-idle')).not.toContainText('n/a')
+  await expect(page.getByTestId('vs-idle-apr')).toContainText('%')
+  await page.clock.runFor(21_000)
+  await expect(page.getByTestId('vs-idle-toggle')).toBeVisible({ timeout: 10_000 })
+  await expect(page.getByTestId('fig-skeleton')).toHaveCount(0)
+})
+
+test('the cover behind for good: the skeleton ends at the run\'s limit by the clock, and the answer shows as it is', async ({ page }) => {
+  await page.clock.install()
+  await page.goto('/?bench&vsidlewait=0,100')
+  await expect(page.getByTestId('fig-skeleton')).toHaveCount(2)
+  await page.clock.fastForward(3 * 60_000 + 5_000)
+  await page.clock.runFor(1_000)
+  await expect(page.getByTestId('fig-skeleton')).toHaveCount(0)
+  await expect(page.getByTestId('vs-idle-net')).toHaveText('n/a')
+})
+
+test('back after an hour in the gap: the whole answer has expired, so the net shows skeletons for a new run, never n/a at once', async ({ page }) => {
+  await page.clock.install()
+  await page.goto('/?bench&vsidlewait=1,1000')
+  await expect(page.getByTestId('vs-idle-toggle')).toBeVisible({ timeout: 10_000 })
+  await page.clock.fastForward(61 * 60_000)
+  await page.clock.runFor(2_000)
+  await expect(page.getByTestId('fig-skeleton')).toHaveCount(2)
+  await expect(page.getByTestId('vs-idle-net')).not.toHaveText('n/a')
+})
+
+test('offline after a wait: the skeleton still ends at the limit, by the clock alone', async ({ page, context }) => {
+  await page.clock.install()
+  await page.goto('/?bench&vsidlewait=0,1000')
+  await expect(page.getByTestId('fig-skeleton')).toHaveCount(2)
+  await context.setOffline(true)
+  await page.clock.fastForward(3 * 60_000 + 5_000)
+  await page.clock.runFor(1_000)
+  await expect(page.getByTestId('fig-skeleton')).toHaveCount(0)
+})

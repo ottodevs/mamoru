@@ -23,7 +23,7 @@
 // cent is empty: a missing day of it is not partial, and its old read does not hold `asOf` back or make the series stale.
 import type { Db } from '../env.ts'
 import { sleevesOfUser } from './store.ts'
-import { bridgesOf, coverComplete, coversOf, firstValued, type ChainValue } from '../flow-cover.ts'
+import { bridgesOf, coverComplete, coversOf, EMPTY_USDC, firstValued, type ChainValue } from '../flow-cover.ts'
 
 export const VALUE_STALE_MS = 30 * 60 * 1000
 /** Raw USDC under one cent: an empty chain (a left sleeve's dust). */
@@ -33,7 +33,8 @@ const MONAD = 143
 
 export type ValuePoint = { day: string; usd: number; partial?: true; /** Net deposited USDC at the end of this UTC day; absent when no flow is known. */ deposited?: number }
 /** otto/mamoru#380: `usd` is the net deposited now (USDC sent minus withdrawn). `since`: the day of the first flow known. */
-export type NetDeposited = { usd: number; status: 'complete' | 'partial' | 'none'; since?: string }
+/** `wait`: partial only because the operator's cover is behind the last read (it lands within minutes): the pull writes both together, but a Worker that still has the old writer can leave the gap (otto/mamoru#633). */
+export type NetDeposited = { usd: number; status: 'complete' | 'partial' | 'none'; since?: string; wait?: 'cover-behind' }
 export type ValueSeriesView = {
   /** Oldest latest read among the chains that have one (ISO), null before the first read. */
   asOf: string | null
@@ -85,11 +86,57 @@ export async function loadValueSeries(db: Db, userId: string, now: Date): Promis
  * The series plus, per day, the uncollected fees inside each day's total (account_daily.fees_close_usdc, carried the
  * same way, raw USDC): vs-idle.ts takes them out of a total, since pending fees are shown apart, not as earned.
  */
-export async function loadValueSeriesDetail(db: Db, userId: string, now: Date): Promise<{ view: ValueSeriesView; pending: Map<string, number>; flows: Flow[] }> {
-  const pending = new Map<string, number>()
+type Detail = { view: ValueSeriesView; pending: Map<string, number>; flows: Flow[] }
+
+/** How long after a read's row was written the figure may still be waiting for the rest of its pull (the Worker pulls every 10 minutes). */
+const FRESH_MS = 10 * 60_000
+
+/**
+ * What a pull writes, as one string: each Safe's latest read, its cover and its flows, and the day row of that read. A reader that finds
+ * it changed across its own reads has mixed two pulls (the old value with the new flows and cover): it reads again, once.
+ */
+async function writeStamp(db: Db, sleeves: readonly { chain_id: number; account_key: string }[]): Promise<string> {
+  const parts: unknown[] = []
+  for (const s of sleeves) {
+    const one = async (sql: string) => {
+      try {
+        return await db.prepare(sql).bind(s.chain_id, s.account_key).first<Record<string, unknown>>()
+      } catch (e) {
+        if (!/no such table/i.test(e instanceof Error ? e.message : String(e))) throw e
+        return null
+      }
+    }
+    parts.push(
+      await one('SELECT block, read_at, updated_at FROM account_snapshot_latest WHERE chain_id = ? AND account_key = ?'),
+      await one('SELECT through_block, from_block, updated_at FROM account_flow_cover WHERE chain_id = ? AND account_key = ?'),
+      await one('SELECT COUNT(*) AS n, MAX(updated_at) AS at FROM account_flows WHERE chain_id = ? AND account_key = ?'),
+      await one('SELECT day, block_close, total_close_usdc FROM account_daily WHERE chain_id = ? AND account_key = ? ORDER BY day DESC LIMIT 1'),
+    )
+  }
+  return JSON.stringify(parts)
+}
+
+export async function loadValueSeriesDetail(db: Db, userId: string, now: Date): Promise<Detail> {
   const sleeves = await sleevesOfUser(db, userId)
+  // otto/mamoru#633: the rows are read in separate queries, and a pull that commits between them gives the value of one read with the
+  // flows and cover of another. Read again if they moved; if they moved twice, the answer is partial and says it is on its way.
+  let last: Detail | null = null
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const before = await writeStamp(db, sleeves)
+    last = await readValueSeries(db, sleeves, now)
+    if ((await writeStamp(db, sleeves)) === before) return last
+  }
+  const v = last!.view.netDeposited
+  if (v.status !== 'none') last!.view.netDeposited = { ...v, status: 'partial', wait: 'cover-behind' }
+  return last!
+}
+
+async function readValueSeries(db: Db, sleeves: Awaited<ReturnType<typeof sleevesOfUser>>, now: Date): Promise<Detail> {
+  const pending = new Map<string, number>()
   const perChain: { chainId: number; byDay: Map<string, Close>; readAt: string | null }[] = []
   const valued: ChainValue[] = []
+  let dayBehind = false
+  let fresh = false
   for (const s of sleeves) {
     const rows = (await db
       .prepare('SELECT day, total_close_usdc, fees_close_usdc, lp_close_usdc, block_open, block_close FROM account_daily WHERE chain_id = ? AND account_key = ? ORDER BY day')
@@ -97,9 +144,9 @@ export async function loadValueSeriesDetail(db: Db, userId: string, now: Date): 
       .all<{ day: string; total_close_usdc: number; fees_close_usdc: number; lp_close_usdc: number; block_open: number; block_close: number }>()).results
     if (!rows.length) continue
     const last = await db
-      .prepare('SELECT read_at, block FROM account_snapshot_latest WHERE chain_id = ? AND account_key = ?')
+      .prepare('SELECT read_at, block, updated_at, total_usdc FROM account_snapshot_latest WHERE chain_id = ? AND account_key = ?')
       .bind(s.chain_id, s.account_key)
-      .first<{ read_at: string; block: number }>()
+      .first<{ read_at: string; block: number; updated_at: string | null; total_usdc: number }>()
     perChain.push({
       chainId: s.chain_id,
       byDay: new Map(rows.map((r) => [r.day, { total: r.total_close_usdc, fees: r.fees_close_usdc ?? 0, block: r.block_close }])),
@@ -108,6 +155,11 @@ export async function loadValueSeriesDetail(db: Db, userId: string, now: Date): 
     // otto/mamoru#438: the cover is held to the first row with value; a sleeve's rows from before it was funded hold nothing.
     const first = firstValued(rows)!
     const readT = last ? Date.parse(last.read_at) / 1000 : NaN
+    // Today's close has to be of the block that is vouched for: a pull writes the latest row and the day row apart on the old writer.
+    const newest = rows[rows.length - 1]!
+    // (A Safe that holds nothing and left gets no day row any more: its latest read goes on, the day row stays.)
+    if (last && last.total_usdc >= EMPTY_USDC && newest.day === last.read_at.slice(0, 10) && newest.block_close !== last.block) dayBehind = true
+    if (last?.updated_at && now.getTime() - Date.parse(last.updated_at) < FRESH_MS) fresh = true
     valued.push({
       chainId: s.chain_id,
       firstDay: first.day,
@@ -168,7 +220,27 @@ export async function loadValueSeriesDetail(db: Db, userId: string, now: Date): 
   const netDeposited = applyFlows(points, flows)
   // otto/mamoru#438: complete only on the operator's word for every chain with value (flow-cover.ts).
   for (const v of valued) v.placedNow = placedOn.get(v.chainId) ?? 0
-  if (netDeposited.status === 'partial' && coverComplete(valued, flows, await coversOf(db, sleeves), await bridgesOf(db, sleeves)).complete) netDeposited.status = 'complete'
+  if (netDeposited.status === 'partial') {
+    const covers = await coversOf(db, sleeves)
+    const bridges = await bridgesOf(db, sleeves)
+    const cover = coverComplete(valued, flows, covers, bridges)
+    if (cover.complete && !dayBehind) netDeposited.status = 'complete'
+    else if (fresh) {
+      // Missing only because its pull is not whole yet (the latest row, its day row, its flows or its cover are of different reads), and
+      // that row was written minutes ago: it lands with the next write. Only the chain the reason names is held to what it will be, so a
+      // cover that is unread or flows after the read on another chain are not hidden behind it.
+      const why = cover.why ?? ''
+      const chain = Number(why.split(':')[1])
+      const held = (patch: Partial<ChainValue>) => coverComplete(valued.map((v) => (v.chainId === chain ? { ...v, ...patch } : v)), flows, covers, bridges).complete
+      const comes = why.startsWith('cover-behind:')
+        ? held({ latestBlock: covers.get(chain)?.through_block ?? null })
+        : why.startsWith('flows-after-read:')
+          ? held({ latestT: Number.MAX_SAFE_INTEGER }) // the movement is dated inside the read's span; the next read puts it behind
+          : why.startsWith('first-day-unexplained:') // production's close, put back over a newer one, leaves the first day short for a moment
+      if ((dayBehind && (cover.complete || comes)) || (comes && !dayBehind)) netDeposited.wait = 'cover-behind'
+    }
+  }
+
 
   // An empty sleeve (left, or never refilled) is not read any more and says nothing about freshness. Base always counts.
   const live = perChain.filter((c) => c.chainId === BASE || (placedOn.get(c.chainId) ?? 0) >= EMPTY)

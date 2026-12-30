@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { QueryClient, QueryObserver } from '@tanstack/react-query'
 import { ApiRequestError } from '../../src/web/api/client.ts'
-import { VS_IDLE_MAX_OLD_MS, VS_IDLE_SAY_AGE_MS, vsIdleComing, vsIdleNextChange, vsIdleOldSince, vsIdleQuery, vsIdleShown } from '../../src/web/api/queries.ts'
+import { envelopeOf, VS_IDLE_BEHIND_MS, VS_IDLE_RETRY_MS, VS_IDLE_WAIT_LIMIT_MS, vsIdleHeld, vsIdleNext, type VsIdleEnvelope, VS_IDLE_MAX_OLD_MS, VS_IDLE_SAY_AGE_MS, vsIdleComing, vsIdleNextChange, vsIdleOldSince, vsIdleQuery, vsIdleShown } from '../../src/web/api/queries.ts'
 import { TopRow } from '../../src/web/components/top-row.tsx'
 import { vsIdleFixture } from '../../src/web/fixtures/client.ts'
 import { render } from './render.ts'
@@ -34,7 +34,7 @@ describe('vs. idle on the first load after a reload (#519 round 2)', () => {
     const qc = new QueryClient()
     const r = await watch(qc, fast(vsIdleQuery(api as never, 'k', true)), (x) => x.status !== 'pending')
     expect(r.status).toBe('success')
-    expect(r.data).toEqual(v)
+    expect(envelopeOf(r.data as never)?.answer).toEqual(v)
     expect(calls).toBe(2)
     qc.clear()
   })
@@ -60,7 +60,7 @@ describe('vs. idle on the first load after a reload (#519 round 2)', () => {
     await new Promise((r) => setTimeout(r, 10))
     const r = obs.getCurrentResult()
     expect(second).toBe(true)
-    expect(r.data).toEqual(v)
+    expect(envelopeOf(r.data as never)?.answer).toEqual(v)
     expect(r.isPlaceholderData).toBe(true)
     unsub()
     qc.clear()
@@ -101,7 +101,7 @@ describe('switching the benchmark token (#519 round 2, Ot)', () => {
     expect(opts.queryKey).toEqual(['vs-idle', 'k', 'benchmarks'])
     await qc.fetchQuery(opts as never)
     expect(reads).toBe(1)
-    const got = qc.getQueryData(opts.queryKey) as typeof answer
+    const got = envelopeOf(qc.getQueryData(opts.queryKey) as never)!.answer as typeof answer
     expect(got.benchmarks!.map((b) => b.asset).sort()).toEqual(['BTC', 'ETH', 'mix'])
     // Every token's pill comes from that one answer.
     const p = periodView(got, 'ALL')!
@@ -149,10 +149,10 @@ describe('the pill after a failed refetch (#633)', () => {
     const r = obs.getCurrentResult()
     // The cause: TanStack keeps `data` next to the error, and `isError` is true.
     expect(r.isError).toBe(true)
-    expect(r.data).toEqual(v)
-    expect(vsIdleShown(r)).toEqual(v)
+    expect(envelopeOf(r.data as never)?.answer).toEqual(v)
+    expect(vsIdleShown({ ...r, data: envelopeOf(r.data as never)?.answer })).toEqual(v)
     // Rendered from what the page now passes, the pill is there, not n/a.
-    const { html, text } = render(<TopRow v={vsIdleShown(r) as typeof v | null} loading={false} total="1,039.16" mamoruAprPct={null} />)
+    const { html, text } = render(<TopRow v={vsIdleShown({ ...r, data: envelopeOf(r.data as never)?.answer }) as typeof v | null} loading={false} total="1,039.16" mamoruAprPct={null} />)
     expect(html).toContain('data-testid="vs-idle-toggle"')
     expect(text).not.toContain('n/a')
     unsub()
@@ -222,7 +222,7 @@ describe('how long the last good answer stands (#633)', () => {
     for (let i = 0; i < 4; i++) {
       await obs.refetch()
       const r = obs.getCurrentResult()
-      expect(vsIdleShown(r)).toEqual(v)
+      expect(vsIdleShown({ ...r, data: envelopeOf(r.data as never)?.answer })).toEqual(v)
       expect(vsIdleOldSince(r)).not.toBeNull()
     }
     await obs.refetch()
@@ -231,5 +231,122 @@ describe('how long the last good answer stands (#633)', () => {
     expect(vsIdleOldSince(ok)).toBeNull()
     unsub()
     qc.clear()
+  })
+})
+
+// otto/mamoru#633: an answer that waits for the operator's cover is not shown; the last whole one stays, whole. All that the page keeps
+// of it is in the query's own data (the QueryClient), so every purge takes it away.
+describe('an answer that waits for the cover', () => {
+  const whole = v
+  const waiting = { ...v, wait: 'cover-behind' as const, breakdown: v.breakdown ? { ...v.breakdown, netUsd: null } : null } as unknown as typeof v & { wait: 'cover-behind' }
+  const read = (data: typeof v | undefined, extra: Record<string, unknown> = {}) => ({ data, dataUpdatedAt: 5_000, ...extra })
+  const env = (e: Partial<VsIdleEnvelope> & { answer: typeof v }): VsIdleEnvelope => e as VsIdleEnvelope
+
+  test('it is asked again in 20 s within the limit, not at the 5-minute poll; a whole answer or an error keeps its own pace', () => {
+    const opts = vsIdleQuery({ vsIdle: async () => v } as never, 'k')
+    expect(opts.refetchInterval({ state: { status: 'success', error: null, data: env({ answer: waiting, since: Date.now() }) } })).toBe(VS_IDLE_BEHIND_MS)
+    expect(opts.refetchInterval({ state: { status: 'success', error: null, data: env({ answer: waiting, since: Date.now() - VS_IDLE_WAIT_LIMIT_MS - 1 }) } })).toBe(5 * 60_000)
+    expect(opts.refetchInterval({ state: { status: 'success', error: null, data: env({ answer: whole }) } })).toBe(5 * 60_000)
+    // The error state is read first: a 404 never polls at 20 s, another failure at the retry pace.
+    const waitingEnv = env({ answer: waiting, since: Date.now() })
+    expect(opts.refetchInterval({ state: { status: 'error', error: new ApiRequestError(404, null), data: waitingEnv } })).toBe(5 * 60_000)
+    expect(opts.refetchInterval({ state: { status: 'error', error: new ApiRequestError(503, null), data: waitingEnv } })).toBe(VS_IDLE_RETRY_MS)
+  })
+
+  test('the envelope: a whole answer is kept and ends a run; a wait keeps the last whole one; a silence of more than two polls restarts the count', () => {
+    const w1 = vsIdleNext(undefined, whole, 1_000)
+    expect(w1.whole).toEqual({ data: whole, at: 1_000 })
+    expect(w1.since).toBeUndefined()
+    const a = vsIdleNext(w1, waiting, 2_000)
+    expect(a).toMatchObject({ answer: waiting, whole: w1.whole, since: 2_000, seen: 2_000 })
+    const b = vsIdleNext(a, waiting, 22_000)
+    expect(b.since).toBe(2_000) // the same run
+    const c = vsIdleNext(b, waiting, 22_000 + 5 * 60_000)
+    expect(c.since).toBe(2_000) // a 5-minute poll after the limit is the same run: no new skeleton every five minutes
+    const d = vsIdleNext(c, waiting, 22_000 + 5 * 60_000 + 61 * 60_000)
+    expect(d.since).toBe(22_000 + 5 * 60_000 + 61 * 60_000) // a tab back after an hour: a new run
+    expect(vsIdleNext(d, whole, 99_000).since).toBeUndefined() // a whole answer ends it
+    expect(envelopeOf(whole)).toEqual({ answer: whole }) // the example account's bare answer
+  })
+
+  test('with a whole answer before it: that one, figure, rows and chart together, as old as it is', () => {
+    const e = env({ answer: waiting, whole: { data: whole, at: 1_000 }, since: 2_000, seen: 2_000 })
+    const held = vsIdleHeld(read(waiting, { dataUpdatedAt: 2_000 }) as never, e, 60_000) as unknown as { data: typeof v; dataUpdatedAt: number; netComing?: boolean }
+    expect(held.data).toBe(whole)
+    expect(held.data.breakdown?.netUsd).not.toBeNull()
+    expect(held.dataUpdatedAt).toBe(1_000)
+    expect(held.netComing).toBeUndefined()
+  })
+
+  test('with none: only what depends on the net is on its way, for the run\'s limit, ended by the clock; the rest of the answer shows; after it, the answer', () => {
+    const e = env({ answer: waiting, since: 1_000, seen: 1_000 })
+    const soon = vsIdleHeld(read(waiting) as never, e, 1_000 + 60_000) as unknown as { data: unknown; netComing?: boolean; waitLeftMs?: number }
+    expect(soon.data).toEqual(waiting)
+    expect(soon.netComing).toBe(true)
+    expect(soon.waitLeftMs).toBe(VS_IDLE_WAIT_LIMIT_MS - 60_000)
+    expect(vsIdleNextChange(soon as never, 1_000 + 60_000)).toBe(VS_IDLE_WAIT_LIMIT_MS - 60_000 + 50)
+    const late = vsIdleHeld(read(waiting) as never, e, 1_000 + VS_IDLE_WAIT_LIMIT_MS + 1) as unknown as { data: typeof waiting; netComing?: boolean }
+    expect(late.data).toEqual(waiting)
+    expect(late.netComing).toBeUndefined()
+  })
+
+  test('a whole answer that has expired counts as none: a tab back after an hour in the gap shows skeletons for the net, never n/a at once', () => {
+    const e = env({ answer: waiting, whole: { data: whole, at: 1_000 }, since: 1_000 + VS_IDLE_MAX_OLD_MS + 10, seen: 1_000 + VS_IDLE_MAX_OLD_MS + 10 })
+    const back = vsIdleHeld(read(waiting) as never, e, 1_000 + VS_IDLE_MAX_OLD_MS + 20) as unknown as { data: unknown; netComing?: boolean }
+    expect(back.data).toEqual(waiting)
+    expect(back.netComing).toBe(true)
+  })
+})
+
+// The purges the app has (a lock in this tab, a lock or unlock from another tab, a sign-out and a sign-in with another account) remove the
+// queries; the held answer and the start of a wait are the query's own data, so they go with it, and a read that ends later writes nothing.
+describe('what the page keeps of vs-idle leaves with the cache', () => {
+  const waiting = { ...v, wait: 'cover-behind' as const } as typeof v
+  const ours = (qc: QueryClient) => qc.getQueryCache().findAll({ queryKey: ['vs-idle'] })
+  // The three purges in the code, as they are written there (root.tsx lock changed in another tab, settings-menu useLockNow and
+  // LockScreen's beforeClear, use-log-out afterSignOut).
+  const purges: [string, (qc: QueryClient) => Promise<void>][] = [
+    ['lock from this tab (useLockNow)', async (qc) => { await qc.cancelQueries(); qc.removeQueries({ predicate: (q) => q.queryKey[0] !== 'config' && q.queryKey[0] !== 'session' }) }],
+    ['lock from another tab', async (qc) => { await qc.cancelQueries(); qc.removeQueries({ predicate: (q) => q.queryKey[0] !== 'config' && q.queryKey[0] !== 'session' }) }],
+    ['unlock from another tab (no cancel first)', async (qc) => { qc.removeQueries({ predicate: (q) => q.queryKey[0] !== 'config' && q.queryKey[0] !== 'session' }) }],
+    ['sign-out', async (qc) => { await qc.cancelQueries(); qc.removeQueries({ predicate: (q) => q.queryKey[0] !== 'session' }) }],
+  ]
+  for (const [name, purge] of purges) {
+    test(`${name}: with a held answer, none of it stays`, async () => {
+      const qc = new QueryClient()
+      let step = 0
+      const opts = vsIdleQuery({ vsIdle: async () => (step++ === 0 ? v : waiting) } as never, 'acct-a')
+      await qc.fetchQuery({ ...opts, staleTime: 0 } as never)
+      await qc.fetchQuery({ ...opts, staleTime: 0 } as never)
+      const held = envelopeOf(qc.getQueryData(opts.queryKey) as VsIdleEnvelope)
+      expect(held?.whole?.data).toEqual(v) // the held answer is there ...
+      await purge(qc)
+      expect(ours(qc)).toHaveLength(0) // ... and nothing of it is, after
+    })
+    test(`${name}: with a read under way, its late end writes nothing back`, async () => {
+      const qc = new QueryClient()
+      let release!: (x: typeof v) => void
+      const opts = vsIdleQuery({ vsIdle: () => new Promise<typeof v>((r) => (release = r)) } as never, 'acct-a')
+      const reading = qc.fetchQuery({ ...opts, staleTime: 0 } as never).catch(() => undefined)
+      await new Promise((r) => setTimeout(r, 5))
+      await purge(qc)
+      release(waiting) // the read ends after the purge
+      await reading
+      await new Promise((r) => setTimeout(r, 5))
+      expect(ours(qc)).toHaveLength(0)
+    })
+  }
+  test('sign out and in with another account: nothing of the first is held for the second', async () => {
+    const qc = new QueryClient()
+    const a = vsIdleQuery({ vsIdle: async () => v } as never, 'acct-a')
+    await qc.fetchQuery({ ...a, staleTime: 0 } as never)
+    await qc.cancelQueries()
+    qc.removeQueries({ predicate: (q) => q.queryKey[0] !== 'session' })
+    let step = 0
+    const b = vsIdleQuery({ vsIdle: async () => (step++ === 0 ? waiting : waiting) } as never, 'acct-b')
+    await qc.fetchQuery({ ...b, staleTime: 0 } as never)
+    const e = envelopeOf(qc.getQueryData(b.queryKey) as VsIdleEnvelope)
+    expect(e?.whole).toBeUndefined() // the first account's whole answer never stands in for the second's
+    expect(ours(qc).map((q) => q.queryKey[1])).toEqual(['acct-b'])
   })
 })

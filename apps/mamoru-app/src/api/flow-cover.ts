@@ -57,6 +57,12 @@ const LP_DRIFT = 100
 export const EMPTY_USDC = 10_000
 /** Seconds before a chain's latest read within which a flow may still be in a later block (block time vs the operator's clock). */
 const READ_SKEW_S = 60
+/**
+ * The snapshot reads the chain head at the START of a read (operator snapshot.ts: getBlockNumber) and stamps `read_at` at its END, and the
+ * loop never starts a read inside the one before (default 5 minutes apart). So a block the read holds is at most that far, and a block time
+ * of two seconds, before `read_at`: a movement dated inside it may be after the block the value is of (otto/mamoru#633).
+ */
+export const READ_SPAN_S = 5 * 60 + 2
 
 /**
  * The first row with value (close of at least one cent) of a chain's daily rows in day order: rows before it hold
@@ -112,6 +118,9 @@ export function coverComplete(chains: readonly ChainValue[], flows: readonly Cov
     if (open.length) return { complete: false, why: `open:${c.chainId}:${open[0]}` }
     if (row.from_block > c.firstBlock) return { complete: false, why: `cover-late:${c.chainId}` }
     if (row.through_block === null || c.latestBlock === null || row.through_block < c.latestBlock) return { complete: false, why: `cover-behind:${c.chainId}` }
+    // A cover through exactly the block read vouches for no movement dated after that read: one whose time is inside the read's span may be in a
+    // later block, which a writer that put this value back (an older block) after another wrote the flow would leave in the books: a false loss.
+    if (row.through_block === c.latestBlock && c.latestT !== null && flows.some((f) => f.chain_id === c.chainId && (f.kind === 'in' || f.kind === 'out') && f.t_s >= c.latestT! - READ_SPAN_S)) return { complete: false, why: `flows-after-read:${c.chainId}` }
     if (row.through_block > c.latestBlock) {
       if (c.placedNow >= EMPTY_USDC) return { complete: false, why: `cover-unread:${c.chainId}` }
       // A flow is dated by its block's time, the read by the operator's clock: one within READ_SKEW_S of the read may be
