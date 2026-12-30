@@ -115,7 +115,7 @@ export const RECOVERY_EVENTS_AGAIN_MS = 60 * 60_000
 /** Passes after which a search that nobody asks for is forgotten. */
 const RECOVERY_EVENTS_FORGET = 60
 
-export type ModuleEvent = { address: Address; eventName?: string; args?: { wallet?: Address; nonce?: bigint; executeAfter?: bigint }; blockNumber: bigint | null; blockHash: Hex | null; transactionHash: Hex | null }
+export type ModuleEvent = { address: Address; eventName?: string; args?: { wallet?: Address; nonce?: bigint; executeAfter?: bigint }; blockNumber: bigint | null; blockHash: Hex | null; transactionHash: Hex | null; topics: readonly Hex[]; data: Hex }
 
 type Search = {
   from: number

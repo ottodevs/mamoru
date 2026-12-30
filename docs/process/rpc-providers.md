@@ -50,20 +50,25 @@ Set in the operator env file, read at boot. Labels are host-free: the provider's
   that nonce is spent in a final block, so after an hour it is an `[alert]`. Then: any other transaction of that relayer spends
   the nonce. With the key gone, anyone can call `finalizeRecovery(safe)` on the recovery module, and the recovery is found done.
 - **A recovery whose end nobody settles** (otto/mamoru#613). Its request is gone and the module's events do not say how it ended, or
-  two providers deny the block that this operator's node shows. It is asked again every minute, the account stays locked, and an
-  `[alert]` says so on the first pass and once a day. A search of the events reads pages of 1,000 blocks, from five minutes before the
+  two providers deny the block that this operator's node shows. From such a denial on, that the new passkey is an owner among others
+  says nothing of the end: the event does, by two providers. It is asked again every minute, the account stays locked, and an
+  `[alert]` says so, with the reason and the block to look from: on the first pass when no event says it, after an hour when the providers
+  do not, and once a day. A search of the events reads pages of 1,000 blocks, from five minutes before the
   last block where the request was seen. All the recoveries together have 25 pages a pass, a minute each, and the watch has 25 of its
   own for each of its passes. They are shared out among the searches that lack some. A search that got to its end reads the new blocks and the five
   minutes before them. Once an hour it also reads again from its start to the first block that no longer had the request, for its event is
   in no later one (less often when that is more than two hours of blocks: after half of them). Look at the Safe in an
   explorer, not through this operator's provider: the module's events for it (`RecoveryExecuted`, `RecoveryCanceled`,
-  `RecoveryFinalized`), `getRecoveryRequest(safe)`, `nonce(safe)` and `getOwners()`. If another provider has the event, change the
+  `RecoveryFinalized`, `NonceInvalidated`), `getRecoveryRequest(safe)`, `nonce(safe)` and `getOwners()`. After a `NonceInvalidated`, which
+  only the Safe itself can cause, the event of the end carries a higher nonce than the one that the file signed: it is that end all the same, and
+  the operator does not take it. If another provider has the event, change the
   order of the operator's providers and restart: the search begins again and finds it in the next pass, or in as many as it needs at 25
   pages each when it is long. If it was cancelled and nobody serves the event, release the
   record: `POST /recovery-release/<account key>` on the operator's local port with the body `{ "reason": "<why, 8 characters or
   more>" }`, signed as the request in [hold-book.md](../hold-book.md). It is refused while a request waits on chain or its transaction is on
   its way. It frees the account for the owners it has now and the app is told nothing of the end, so never do it for one that was
-  finalized: the new passkey would not sign in by itself (`force` is for that, and then the passkey is linked by hand).
+  finalized: the new passkey would not sign in by itself (`force` is for that, and then the passkey is linked by hand, only when
+  `getOwners()` still has it).
 - **What was sent to Ethereum for an account** (otto/mamoru#613). A recovery is complete only once nothing sent there can still
   create a Safe of the lost passkey. `stateDir/bridge-out.json` keeps for that, under `onEthereum`, the highest nonce each
   relayer address signed for the account, and each userOp its owner signed that a later one does not cover. Keep the file when

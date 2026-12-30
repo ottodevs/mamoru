@@ -40,4 +40,7 @@ What changes against today's one-Safe recovery. The engine's own bounds (spec 01
 
 - Losing the file and every signer. There is no other way in, and the copy says so.
 - A person whose only signer is stolen, not lost. See the third row.
+- A Safe that calls `invalidateNonce` on the recovery module outside Mamoru while a request waits. The event of its end then carries another
+  nonce and does not say that it is the end of that request. Where only the event can say it, the account stays locked and ops is told, until a
+  person looks. Nothing is freed or linked by it.
 - Money sent to a network where the account has no Safe and its first set-up does not hold the guardian (RC-41).

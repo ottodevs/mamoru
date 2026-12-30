@@ -358,6 +358,11 @@ const UNREAD_ON_ETHEREUM = 'whether the account has a Safe on Ethereum could not
 
 /** One request of a Safe, among the ones the watch keeps of it. */
 const watchKey = (e: WatchedRecovery): string => `${watchedModule(e)} ${e.executeAfter}`
+
+/** What a person has to look at when nobody settles how a recovery ended. Of ours, no word of it from a provider: it goes where a line is not cut. */
+const toLookAt = (rec: RecoveryRecord): string =>
+  `runbook: "A recovery whose end nobody settles"; look at another provider for the recovery module's events of this Safe ${rec.openIn === undefined ? `since ${rec.requestedAt}` : `from block ${rec.openIn} on`}, and for its owners: the new passkey is ${shortAddress(rec.owner)}`
+
 /** What one pass of the watch found of a Safe, until it is told and kept. */
 type WatchPass = { acc: AccountState; tag: string; next: WatchedRecovery[]; changed: boolean; events: WatchEvent[]; against: string[]; deniedNow: Set<string>; reads: { read: GuardianRead; block?: EndBlock & { time: number } }[] }
 /** How a request that is gone ended, or why that is not known. */
@@ -3507,10 +3512,6 @@ export class Operator {
       if (rec.state === 'taken') rec.taken = true
       this.noteOthers(rec, step, tag)
       this.noteDisputed(rec, step, tag)
-      if (step.apart && rec.denied) {
-        rec.denied = { ...rec.denied, done: step.apart }
-        this.store.save()
-      }
       if ('block' in step && step.block - (rec.openIn ?? 0) >= Number(this.toBlocks(RECOVERY_OPEN_EVERY_S))) {
         rec.openIn = step.block
         this.store.save()
@@ -3519,16 +3520,23 @@ export class Operator {
         delete rec.lostAt
         this.store.save()
       }
-      if ((rec.reported === 'unsaid' || rec.toldAt) && step.kind !== 'unsaid' && step.kind !== 'unread') {
+      if ((rec.reported === 'unsaid' || rec.toldAt || rec.unknownAt) && step.kind !== 'unsaid' && step.kind !== 'unread') {
         if (rec.reported === 'unsaid') delete rec.reported
         delete rec.toldAt
+        delete rec.unknownAt
+        this.store.save()
+      }
+      // After a denial nothing that was seen is kept, so nothing else says since when it is so.
+      if (step.kind === 'unread' && rec.denied && !rec.seen && !rec.finalize && !rec.unknownAt) {
+        rec.unknownAt = new Date().toISOString()
         this.store.save()
       }
       // An end that nothing settles, and an account locked by it, is told again every day.
-      if (rec.toldAt && 'why' in step && Date.now() - Date.parse(rec.toldAt) >= RECOVERY_NOT_BOUND_EVERY_MS) {
+      const untold = rec.toldAt ? Date.now() - Date.parse(rec.toldAt) >= RECOVERY_NOT_BOUND_EVERY_MS : step.kind === 'unread' && !!rec.unknownAt && Date.now() - Date.parse(rec.unknownAt) >= RECOVERY_FINAL_LATE_MS
+      if (untold && 'why' in step) {
         rec.toldAt = new Date().toISOString()
         this.store.save()
-        logErr('[alert]', `recovery on ${tag} chain ${rec.chainId}: still not known how it ended, account locked (runbook: "A recovery whose end nobody settles"): ${step.why}`)
+        logErr(`[alert] recovery on ${tag} chain ${rec.chainId}: still not known how it ended, account locked (${toLookAt(rec)}):`, step.why)
       }
       switch (step.kind) {
         case 'unread':
@@ -3546,8 +3554,6 @@ export class Operator {
           const { kind, block, owners } = step.seen
           // Held by others and final already: followed all the same, unsaid, so that no older block can show what was before it.
           rec.seen = step.seen
-          // Followed as what is seen from here on, in the same save, and not kept apart any more.
-          if (rec.denied?.done) rec.denied = { ...rec.denied, done: rec.denied.done.filter((at) => at.hash !== step.seen.hash) }
           if (kind === 'failed') {
             this.store.save()
             logErr('[alert]', `recovery on ${tag} chain ${rec.chainId}: our finalize ${shortAddress(step.txHash!)} was mined in block ${block} and did not finish it (${step.why}); the Safe is read again once that block is final, account locked`)
@@ -3570,7 +3576,9 @@ export class Operator {
           logErr('[alert]', step.kind === 'denied' ? `recovery on ${tag} chain ${rec.chainId}: block ${step.seen.block} is final and does not show it ${step.seen.kind}, by who else was asked (${step.why}): read again from the start, account locked` : `recovery on ${tag} chain ${rec.chainId}: a reorg dropped block ${step.seen.block}, which showed it ${step.seen.kind}: read again from the start`)
           if (step.kind === 'denied') {
             const { kind, block, tx } = step.seen
-            rec.denied = { ...rec.denied, block: Math.max(block, rec.denied?.block ?? 0), cancels: kind === 'cancelled' && tx ? alsoDenied(rec.denied?.cancels, tx) : (rec.denied?.cancels ?? []) }
+            // What became of a finalize of ours is asked for by its own hash, not among the events.
+            const event = tx && kind !== 'failed' && !rec.finalize?.txs.includes(tx)
+            rec.denied = { block: Math.max(block, rec.denied?.block ?? 0), ends: event ? alsoDenied(rec.denied?.ends, tx) : (rec.denied?.ends ?? []) }
             rec.toldAt = new Date().toISOString()
           }
           this.settled(rec)
@@ -3635,7 +3643,7 @@ export class Operator {
           if (rec.reported !== 'unsaid') {
             Object.assign(rec, { reported: 'unsaid', toldAt: new Date().toISOString() })
             this.store.save()
-            logErr('[alert]', `recovery on ${tag} chain ${rec.chainId}: gone, and not known how it ended (${step.why}); the owners are ${step.owners.map(shortAddress).join(',')}; account locked, asked again every minute, look at it on chain`)
+            logErr(`[alert] recovery on ${tag} chain ${rec.chainId}: account locked, asked again every minute; the owners are ${step.owners.map(shortAddress).join(',')} (${toLookAt(rec)}):`, `gone, and not known how it ended (${step.why})`)
           }
           break
         case 'foreign':

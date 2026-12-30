@@ -2,7 +2,7 @@ import { describe, expect, spyOn, test } from 'bun:test'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { encodeAbiParameters, getAddress, keccak256, pad, toHex, TransactionNotFoundError, TransactionReceiptNotFoundError, zeroAddress, type Hex, type PublicClient } from 'viem'
+import { encodeAbiParameters, getAddress, keccak256, pad, parseEventLogs, toHex, TransactionNotFoundError, TransactionReceiptNotFoundError, zeroAddress, type Hex, type PublicClient } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import { RECOVERY_REQUEST_REFUSALS, type AccountContext, type Address } from '@mamoru/domain'
 import { address, baseRegistry } from '@mamoru/registry'
@@ -21,7 +21,7 @@ import type { AccountState, StateStore } from '../src/state.ts'
 import { RECOVERY_FINAL_LATE_MS, type GuardianRecoveryRelay, type RecoveryRecord } from '../src/guardian-recovery.ts'
 import { recoveryTeller } from '../src/recovery-state.ts'
 import { shortAddress } from '../src/metrics.ts'
-import { alsoDenied, RECOVERY_DENIED_KEPT, RECOVERY_EVENTS_AGAIN_MS, RecoveryEvents } from '../src/recovery-watch.ts'
+import { alsoDenied, RECOVERY_DENIED_KEPT, RECOVERY_EVENTS, RECOVERY_EVENTS_AGAIN_MS, RecoveryEvents, type ModuleEvent } from '../src/recovery-watch.ts'
 
 // otto/mamoru#497: which accounts the operator relays a recovery for, the owner-set lock while one waits, and what the
 // minute tick does with a recovery it relayed (the chain decides; the relay itself is in guardian-recovery-fork.test.ts).
@@ -56,9 +56,11 @@ const hashOf = (n: bigint, fork = 0xan): Hex => toHex((fork << 64n) + n, { size:
 /**
  * `past`: what the Safe held in each block it was read in, for the witnesses; of the head, what it holds, and of any other, what it
  * held before the recovery. `mined`: the finalize that was, with its receipt. `cancels`: the module's event for each nonce that was spent by a
- * cancel, with the block it is in; the head it was first asked for at unless said, and null when there is none.
+ * cancel, with the block it is in; the head it was first asked for at unless said, and null when there is none. `finished`: the finalizes that
+ * somebody else sent, with what the module's event says over the usual; `alone`: this operator's own node gives it and nobody else has it.
  */
-type WorldOptions = { cancels?: Map<string, bigint | null>; /** Cancels of its nonce that this operator's own node gives and nobody else has: the block and the transaction. */ alone?: [bigint, Hex][]; past?: Map<string, Past>; mined?: Record<string, unknown>; final?: bigint; hashes?: Record<string, Hex>; headers?: 'down'; afterFinalized?: () => void; state?: 'down'; lands?: () => object | void; eth?: 'none' | 'down' | { owners: Address[]; threshold?: bigint } | null; live?: boolean; blocks?: string[]; flags?: Record<string, boolean>; approveScope?: string[]; tell?: (m: RecoveryStateMessage) => void; shadow?: boolean; at?: Array<string | undefined>; request?: Request; chainOwners?: Address[]; now?: bigint; moduleNonce?: bigint; flag?: boolean; scope?: string[]; beta?: string[]; receipt?: 'reverted' | 'rpc-down'; guardians?: Address[]; pendingTx?: boolean; provisioned?: unknown[]; busy?: () => Promise<boolean>; witnesses?: Witness[] | 'none' | null; finalize?: 'gone' | 'pending' | 'reverted' | 'rpc-down'; unsettled?: string; head?: bigint; count?: number; /** The nonces of relayers other than this one. */ counts?: Record<string, number>; relayer?: Address; /** The state of blocks a node still has besides the head, by hash. */ states?: Record<Hex, Partial<WorldOptions>>; afterCount?: () => void; spendLost?: () => Promise<void>; landsAfter?: number; noCode?: boolean; txSeq?: Array<'landed' | 'reverted' | 'pending' | 'absent' | 'error'> }
+type Finished = { at: bigint; tx?: Hex; log?: Parameters<typeof finalizedLog>[0]; alone?: true }
+type WorldOptions = { cancels?: Map<string, bigint | null>; /** Cancels of its nonce that this operator's own node gives and nobody else has: the block and the transaction. */ alone?: [bigint, Hex][]; finished?: Finished[]; past?: Map<string, Past>; mined?: Record<string, unknown>; final?: bigint; hashes?: Record<string, Hex>; headers?: 'down'; afterFinalized?: () => void; state?: 'down'; lands?: () => object | void; eth?: 'none' | 'down' | { owners: Address[]; threshold?: bigint } | null; live?: boolean; blocks?: string[]; flags?: Record<string, boolean>; approveScope?: string[]; tell?: (m: RecoveryStateMessage) => void; shadow?: boolean; at?: Array<string | undefined>; request?: Request; chainOwners?: Address[]; now?: bigint; moduleNonce?: bigint; flag?: boolean; scope?: string[]; beta?: string[]; receipt?: 'reverted' | 'rpc-down'; guardians?: Address[]; pendingTx?: boolean; provisioned?: unknown[]; busy?: () => Promise<boolean>; witnesses?: Witness[] | 'none' | null; finalize?: 'gone' | 'pending' | 'reverted' | 'rpc-down'; unsettled?: string; head?: bigint; count?: number; /** The nonces of relayers other than this one. */ counts?: Record<string, number>; relayer?: Address; /** The state of blocks a node still has besides the head, by hash. */ states?: Record<Hex, Partial<WorldOptions>>; afterCount?: () => void; spendLost?: () => Promise<void>; landsAfter?: number; noCode?: boolean; txSeq?: Array<'landed' | 'reverted' | 'pending' | 'absent' | 'error'> }
 
 /**
  * One provider asked on its own: what it says of the finalized block, of a header and of a finalize, the chain's own unless
@@ -124,6 +126,9 @@ const finalizedLog = (over: { safe?: string; owner?: string; module?: Address; n
 const cancelTx = (nonce: bigint): Hex => toHex((0xcan << 64n) + nonce, { size: 32 })
 const canceledLog = (nonce: bigint) => ({ address: RECOVERY_MODULE, topics: [keccak256(toHex('RecoveryCanceled(address,uint256)')), pad(ctx.address)], data: encodeAbiParameters([{ type: 'uint256' }], [nonce]) })
 
+/** The transaction of a finalize that somebody else sent. */
+const THEIRS: Hex = `0x${'fe'.repeat(32)}`
+
 /** What a witness says of the cancel of the first request when it has it in another block. */
 const cancelReceiptAt = (n: bigint) => ({ blockNumber: n, blockHash: hashOf(n), logs: [{ ...canceledLog(0n), blockNumber: n, blockHash: hashOf(n), transactionHash: cancelTx(0n) }] })
 
@@ -147,7 +152,10 @@ function world(o: WorldOptions = {}) {
       return at === null ? [] : [{ address: RECOVERY_MODULE, eventName: 'RecoveryCanceled', args: { wallet: ctx.address, nonce }, blockNumber: at, blockHash: header(at, 0n).hash, transactionHash: cancelTx(nonce) }]
     })
   const cancelReceipt = (hash: Hex) => cancelled().filter((e) => e.transactionHash === hash).map((e) => ({ status: 'success', transactionHash: hash, blockNumber: e.blockNumber, blockHash: e.blockHash, logs: [{ ...canceledLog(e.args.nonce), blockNumber: e.blockNumber, blockHash: e.blockHash, transactionHash: hash }] }))[0]
-  const receiptOf = (hash: Hex) => cancelReceipt(hash) ?? (!o.mined || o.mined.transactionHash !== hash || o.finalize === 'gone' || o.finalize === 'pending' ? null : o.finalize === 'reverted' ? { ...o.mined, status: 'reverted', logs: [] } : o.mined)
+  /** What somebody else finalized, in the blocks of the chain as it is now, as a node gives it. */
+  const finished = () => (o.finished ?? []).map((f) => ({ ...f, tx: f.tx ?? THEIRS, log: { ...finalizedLog(f.log), blockNumber: f.at, blockHash: header(f.at, 0n).hash, transactionHash: f.tx ?? THEIRS } }))
+  const finishedReceipt = (hash: Hex) => finished().filter((f) => f.tx === hash && !f.alone).map((f) => ({ status: 'success', transactionHash: hash, blockNumber: f.at, blockHash: f.log.blockHash, logs: [f.log] }))[0]
+  const receiptOf = (hash: Hex) => cancelReceipt(hash) ?? finishedReceipt(hash) ?? (!o.mined || o.mined.transactionHash !== hash || o.finalize === 'gone' || o.finalize === 'pending' ? null : o.finalize === 'reverted' ? { ...o.mined, status: 'reverted', logs: [] } : o.mined)
   const header = (number: bigint, timestamp: bigint) => ({ number, hash: o.hashes?.[String(number)] ?? hashOf(number), timestamp })
   const past = (hash: Hex): Past => o.past!.get(hash) ?? (hash === header(head(), 0n).hash ? { owners: o.chainOwners ?? owners, nonce: o.moduleNonce ?? 0n, request: o.request } : { owners, nonce: 0n })
   /** What is asked of one block is asked by its hash, and refused unless that is the head of the chain now. */
@@ -173,7 +181,7 @@ function world(o: WorldOptions = {}) {
     },
     getBlockNumber: async () => 12n,
     getLogs: async ({ fromBlock, toBlock }: { fromBlock: bigint; toBlock: bigint }) =>
-      [...(o.alone ?? []).map(([blockNumber, transactionHash]) => ({ address: RECOVERY_MODULE, eventName: 'RecoveryCanceled', args: { wallet: ctx.address, nonce: BigInt(record.recoveryNonce) }, blockNumber, blockHash: hashOf(blockNumber), transactionHash })), ...cancelled()]
+      [...(o.alone ?? []).map(([blockNumber, transactionHash]) => ({ address: RECOVERY_MODULE, eventName: 'RecoveryCanceled', args: { wallet: ctx.address, nonce: BigInt(record.recoveryNonce) }, blockNumber, blockHash: hashOf(blockNumber), transactionHash })), ...cancelled(), ...(parseEventLogs({ abi: RECOVERY_EVENTS, logs: finished().map((f) => f.log) as never }) as unknown as ModuleEvent[]).map((l) => ({ ...l, blockNumber: l.blockNumber! }))]
         .filter((e) => e.blockNumber >= fromBlock && e.blockNumber <= toBlock)
         .sort((a, b) => Number(a.blockNumber - b.blockNumber)),
     getTransactionReceipt: async ({ hash }: { hash: Hex }) => {
@@ -2218,7 +2226,7 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
     const seen = []
     for (let i = 0; i < 6; i++) seen.push(await tick())
     expect(seen).toEqual([[[], 300], [['block 300 is final and does not show it cancelled'], undefined], [['block 1300 is final and does not show it cancelled'], undefined], [['not known how it ended'], undefined], [[], undefined], [[], 60_050]])
-    expect([w.acc.guardianRecovery?.denied, w.op.ownerSetLock(ctx.accountKey)]).toEqual([{ block: 1_300, cancels: [cancelTx(8n), cancelTx(9n)] }, null])
+    expect([w.acc.guardianRecovery?.denied, w.op.ownerSetLock(ctx.accountKey)]).toEqual([{ block: 1_300, ends: [cancelTx(8n), cancelTx(9n)] }, null])
     await tick()
     expect(w.acc.guardianRecovery).toBeUndefined()
     expect(w.op.ownerSetLock(ctx.accountKey)).not.toBeNull()
@@ -2231,16 +2239,16 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
 
   test('RC-31: a cancel that fell out of the list of the denied ones is not trusted again, nor is any other: two providers are asked of each', async () => {
     const w = world({ moduleNonce: 1n, final: LATEST, cancels: new Map([['0', null]]), alone: [[95n, cancelTx(8n)]] })
-    w.acc.guardianRecovery = { ...record, openIn: 90, denied: { block: 97, cancels: [] } }
+    w.acc.guardianRecovery = { ...record, openIn: 90, denied: { block: 97, ends: [] } }
     for (let i = 0; i < 3; i++) {
       await alerts(() => w.op.tickGuardianRecoveries())
-      expect([w.acc.guardianRecovery?.seen, w.acc.guardianRecovery?.denied, w.op.ownerSetLock(ctx.accountKey)]).toEqual([undefined, { block: 97, cancels: [cancelTx(8n)] }, null])
+      expect([w.acc.guardianRecovery?.seen, w.acc.guardianRecovery?.denied, w.op.ownerSetLock(ctx.accountKey)]).toEqual([undefined, { block: 97, ends: [cancelTx(8n)] }, null])
     }
     // It is not known what they have: neither taken nor denied.
     const down = world({ moduleNonce: 1n, final: LATEST, cancels: new Map([['0', null]]), alone: [[95n, cancelTx(8n)]], witnesses: [{ operator: 'one' }, { operator: 'two', down: 'HTTP 503' }] })
-    down.acc.guardianRecovery = { ...record, openIn: 90, denied: { block: 95, cancels: [] } }
+    down.acc.guardianRecovery = { ...record, openIn: 90, denied: { block: 95, ends: [] } }
     await alerts(() => down.op.tickGuardianRecoveries())
-    expect([down.acc.guardianRecovery?.seen, down.acc.guardianRecovery?.denied]).toEqual([undefined, { block: 95, cancels: [] }])
+    expect([down.acc.guardianRecovery?.seen, down.acc.guardianRecovery?.denied]).toEqual([undefined, { block: 95, ends: [] }])
     // As many as are kept, and the last ones.
     let kept: string[] | undefined
     for (let i = 0; i < RECOVERY_DENIED_KEPT + 2; i++) kept = alsoDenied(kept, cancelTx(BigInt(i)))
@@ -2270,14 +2278,14 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
       w.acc.guardianRecovery = { ...record, openIn: 200 }
       const tick = async () => (await alerts(() => w.op.tickGuardianRecoveries())).filter((l) => l.includes('does not show it cancelled')).length
       for (let i = 0; i < 60; i++) await tick()
-      const { cancels } = w.acc.guardianRecovery!.denied!
-      expect([cancels.length, cancels.includes(cancelTx(0n)), new Set(cancels).size]).toEqual([RECOVERY_DENIED_KEPT, false, RECOVERY_DENIED_KEPT])
+      const { ends } = w.acc.guardianRecovery!.denied!
+      expect([ends.length, ends.includes(cancelTx(0n)), new Set(ends).size]).toEqual([RECOVERY_DENIED_KEPT, false, RECOVERY_DENIED_KEPT])
       // They still have none of them: once more each, and it goes on.
       late.ms = RECOVERY_EVENTS_AGAIN_MS + 60_000
       const again = []
       for (let i = 0; i < 60; i++) again.push(await tick())
       expect([again.reduce((a, b) => a + b), again.slice(-5)]).toEqual([1, [0, 0, 0, 0, 0]])
-      w.acc.guardianRecovery!.denied!.cancels = cancels
+      w.acc.guardianRecovery!.denied!.ends = ends
       w.o.cancels!.set('0', 350n)
       late.ms *= 2
       expect(await passes(w)).toBeLessThanOrEqual(3)
@@ -2287,9 +2295,9 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
   })
 
   test('RC-31: after a denial, a true cancel that is not final yet for two providers is waited for, by the block of its receipt, and nobody is told; one that they denied before too', async () => {
-    const cancelled = (o: WorldOptions, cancels: Hex[] = []) => {
+    const cancelled = (o: WorldOptions, ends: Hex[] = []) => {
       const w = world({ moduleNonce: 1n, head: 130n, final: 110n, cancels: new Map([['0', 120n]]), ...o })
-      w.acc.guardianRecovery = { ...record, openIn: 90, denied: { block: 97, cancels } }
+      w.acc.guardianRecovery = { ...record, openIn: 90, denied: { block: 97, ends } }
       return { ...w, pass: async () => [(await errors(() => w.op.tickGuardianRecoveries())).map((l) => /^\[alert\].*not known how|not final yet for two|do not have/.exec(l)?.[0].slice(0, 7) ?? l), (w.acc.guardianRecovery as RecoveryRecord | undefined)?.seen?.block] }
     }
     const witnesses = (): Witness[] => [{ operator: 'one' }, { operator: 'two' }]
@@ -2311,9 +2319,9 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
     }
     // One that they do not have is not denied before they have its block as final.
     const no = cancelled({ witnesses: witnesses().map((x) => ({ ...x, receipt: null })) })
-    expect([await no.pass(), no.acc.guardianRecovery?.denied?.cancels]).toEqual([[['not fin'], undefined], []])
+    expect([await no.pass(), no.acc.guardianRecovery?.denied?.ends]).toEqual([[['not fin'], undefined], []])
     no.o.final = 120n
-    expect([await no.pass(), no.acc.guardianRecovery?.denied?.cancels]).toEqual([[['do not '], undefined], [cancelTx(0n)]])
+    expect([await no.pass(), no.acc.guardianRecovery?.denied?.ends]).toEqual([[['do not '], undefined], [cancelTx(0n)]])
     // One that has it not final, and nobody else that says so, or two that have it in two blocks, is not known: told once.
     for (const [what, ...two] of [
       ['one does not answer', {}, { down: 'HTTP 503' }],
@@ -2325,153 +2333,245 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
     }
   })
 
-  test('RC-31: after a denial, a recovery that somebody else finished is bound by the block that showed it, whatever the new passkey adds before that block is final', async () => {
-    const after = async (o: WorldOptions = {}) => {
-      const w = world({ moduleNonce: 1n, chainOwners: [K3], head: 200n, final: 190n, ...o })
-      w.acc.guardianRecovery = { ...record, openIn: 90, denied: { block: 100, cancels: [] } }
-      const pass = () => alerts(() => w.op.tickGuardianRecoveries())
-      const at = () => [w.acc.guardianRecovery?.state, w.acc.guardianRecovery?.seen?.kind, w.acc.guardianRecovery?.denied?.done?.map((x) => x.block)]
-      // Kept, and not taken: nobody is told of it, and nothing moves.
-      expect([await pass(), at(), w.told, w.op.ownerSetLock(ctx.accountKey)]).toEqual([[], ['waiting', undefined, [Number(w.o.head)]], [], null])
-      // Two blocks on the new passkey adds another, and goes on. The first block is what counts.
-      const both = { owners: [K3, added], nonce: 1n }
-      for (const [head, chainOwners] of [[201n, [K3]], [202n, both.owners]] as const) {
-        Object.assign(w.o, { head, chainOwners })
-        expect([await pass(), at()]).toEqual([[], ['waiting', undefined, [Number(o.head ?? 200n)]]])
+  /** After a denial, and two blocks on: the new passkey is an owner with one that it added. What the module says of the end is for each test. */
+  const among = (o: WorldOptions = {}, rec: Partial<RecoveryRecord> = {}) => {
+    const w = world({ moduleNonce: 1n, chainOwners: [K3, added], head: 210n, final: 205n, cancels: new Map([['0', null]]), ...o })
+    for (const n of [203n, 205n]) w.o.past!.set(hashOf(n), { owners: [K3, added], nonce: 1n })
+    w.acc.guardianRecovery = { ...record, openIn: 90, denied: { block: 100, ends: [] }, ...rec }
+    const pass = async (n: WorldOptions = {}) => (Object.assign(w.o, n), alerts(() => w.op.tickGuardianRecoveries()))
+    const at = (): unknown[] => [w.acc.guardianRecovery?.state, w.acc.guardianRecovery?.seen?.kind, w.acc.guardianRecovery?.seen?.block, w.op.ownerSetLock(ctx.accountKey) !== null]
+    return { ...w, pass, at }
+  }
+  const HELD: unknown[] = ['waiting', undefined, undefined, false]
+
+  test('RC-31: after a denial, a recovery that somebody else finished is done in the block of the module\'s own event, whoever the new passkey added since', async () => {
+    const w = among({ finished: [{ at: 200n }], final: 190n })
+    // Not final yet: nobody is told, and nothing of it is on disk.
+    for (let i = 0; i < 3; i++) expect([await w.pass(), w.at(), w.acc.guardianRecovery!.denied]).toEqual([[], HELD, { block: 100, ends: [] }])
+    const again = restarted(w, w.o)
+    const next = () => alerts(() => again.op.tickGuardianRecoveries())
+    await next()
+    again.o.final = 205n
+    expect([await next(), again.acc.guardianRecovery?.seen]).toMatchObject([[expect.stringMatching(/recovery finalized .*finalized by someone else/)], { kind: 'done', block: 200, hash: hashOf(200n), tx: THEIRS, owners: [K3] }])
+    expect(again.op.ownerSetLock(ctx.accountKey)).toBeNull()
+    await next()
+    expect([again.acc.guardianRecovery, again.told]).toMatchObject([{ state: 'bound', told: 'bound', finalBlock: 200 }, [{ ...message('bound'), block: 200 }]])
+    expect(again.op.ownerSetLock(ctx.accountKey)).not.toBeNull()
+
+    // However many times a reorg moves it, before it is final: it is where the chain has it.
+    const moved = among({ final: 190n })
+    for (let n = 193n; n <= 200n; n++) expect([n, await moved.pass({ finished: [{ at: n }], hashes: { [String(n)]: hashOf(n, 0xbn) } }), moved.at()]).toEqual([n, [], HELD])
+    await moved.pass({ final: 205n })
+    expect(moved.acc.guardianRecovery?.seen).toMatchObject({ kind: 'done', block: 200, hash: hashOf(200n, 0xbn), tx: THEIRS })
+    // One that is dropped once it was followed is looked for again, and it is where it went.
+    await moved.pass({ finished: [{ at: 199n }], hashes: { '200': hashOf(200n, 0xcn) } })
+    expect(moved.at()).toEqual(HELD)
+    await moved.pass()
+    expect(moved.at()).toEqual(['done', 'done', 199, false])
+  })
+
+  test('RC-31: after a denial, the event of a finalize that two providers do not have, or that says another thing at them, is left out for good and the true one is taken', async () => {
+    const other = `0x${'f1'.repeat(32)}` as Hex
+    const w = among({ finished: [{ at: 200n }, { at: 202n, tx: other, alone: true }] })
+    expect(await w.pass()).toEqual([expect.stringContaining('block 202 is final and does not show it done')])
+    expect([w.at(), w.acc.guardianRecovery!.denied]).toEqual([HELD, { block: 202, ends: [other] }])
+    await w.pass()
+    expect(w.at()).toEqual(['done', 'done', 200, false])
+    // Their receipt of it is of a finalize for other owners.
+    const receipt = { blockNumber: 200n, blockHash: hashOf(200n), logs: [{ ...finalizedLog({ owner: added }), blockNumber: 200n, blockHash: hashOf(200n), transactionHash: THEIRS }] }
+    const false_ = among({ finished: [{ at: 200n }], witnesses: ['one', 'two'].map((operator) => ({ operator, knows: 'receipt' as const, receipt })) })
+    expect(await false_.pass()).toEqual([expect.stringContaining('block 200 is final and does not show it done')])
+    for (let i = 0; i < 3; i++) await false_.pass()
+    expect([false_.at(), false_.acc.guardianRecovery!.denied]).toEqual([HELD, { block: 200, ends: [THEIRS] }])
+    // One of them alone has it.
+    const one = among({ finished: [{ at: 200n }], witnesses: [{ operator: 'one' }, { operator: 'two', receipt: null }] })
+    for (let i = 0; i < 3; i++) await one.pass()
+    expect([one.at(), one.acc.guardianRecovery!.denied]).toEqual([HELD, { block: 100, ends: [] }])
+    // It was denied while they did not have it, and they do now: asked again, in its turn.
+    const late = among({ finished: [{ at: 200n }] }, { denied: { block: 100, ends: [other, THEIRS] } })
+    for (let i = 0; i < 3; i++) await late.pass()
+    expect(late.acc.guardianRecovery).toMatchObject({ state: 'bound', finalBlock: 200 })
+  })
+
+  test('RC-31: after a denial, a finalize of ours is taken by its receipt, and one that they do not have takes nothing off the list of the events that they denied', async () => {
+    const ours: Partial<RecoveryRecord> = { finalize: { txs: [FINALIZE], from: RELAYER, nonce: NONCE, at: ago(0) }, denied: { block: 100, ends: [THEIRS] } }
+    const mined = { status: 'success', transactionHash: FINALIZE, blockNumber: 200n, blockHash: hashOf(200n), logs: [finalizedLog()] } as unknown as NonNullable<WorldOptions['mined']>
+    const w = among({ mined, chainOwners: [K3] }, ours)
+    w.o.past!.set(hashOf(205n), { owners: [K3], nonce: 1n })
+    await w.pass()
+    expect(w.acc.guardianRecovery!.seen).toMatchObject({ kind: 'done', block: 200, tx: FINALIZE })
+    const no = among({ mined, chainOwners: [K3], witnesses: ['one', 'two'].map((operator) => ({ operator, receipt: null })) }, { ...ours, state: 'done', doneAt: ago(0), seen: { kind: 'done', block: 200, hash: hashOf(200n), tx: FINALIZE, at: ago(0), owners: [K3] } })
+    expect(await no.pass()).toEqual([expect.stringContaining('block 200 is final and does not show it done')])
+    expect(no.acc.guardianRecovery!.denied).toEqual({ block: 200, ends: [THEIRS] })
+  })
+
+  test('RC-31: after a denial, that the new passkey is an owner among others ends nothing by itself, whoever says it: held, and told with why, until the module\'s event is there', async () => {
+    const no = 'no event of it in blocks 0 to 210'
+    for (const [what, finished, why] of [
+      ['no event', [], no],
+      ['another wallet', [{ at: 200n, log: { safe: stranger } }], no],
+      ['another nonce', [{ at: 200n, log: { nonce: 1n } }], no],
+      ['another module', [{ at: 200n, log: { module: file.address } }], no],
+      ['other owners', [{ at: 200n, log: { owner: added } }], 'its event in block 200 says that it was finalized for other owners'],
+    ] as [string, Finished[], string][]) {
+      const w = among({ finished })
+      expect([what, await w.pass()]).toEqual([what, [expect.stringContaining(`gone, and not known how it ended (${why})`)]])
+      for (let i = 0; i < 3; i++) expect([what, await w.pass(), w.at(), w.told]).toEqual([what, [], HELD, []])
+      w.acc.guardianRecovery!.toldAt = ago(25 * 60)
+      expect([what, await w.pass()]).toEqual([what, [expect.stringMatching(/still not known how it ended, account locked/)]])
+      // Its event, once a node has it.
+      await w.pass({ finished: [{ at: 201n }] })
+      expect([what, w.at()]).toEqual([what, ['done', 'done', 201, false]])
+    }
+    // Nor from the denial on, however many times two of them say so.
+    const witnesses: Witness[] = ['one', 'two'].map((operator) => ({ operator, owners }))
+    const w = among({ witnesses, final: 210n }, { denied: undefined })
+    delete w.acc.guardianRecovery!.denied
+    await w.pass()
+    expect(w.at()).toEqual(['waiting', 'changed', 210, false])
+    expect(await w.pass()).toEqual([expect.stringContaining('block 210 is final and does not show it changed')])
+    expect(w.acc.guardianRecovery?.denied as unknown).toEqual({ block: 210, ends: [] })
+    for (const x of witnesses) delete x.owners
+    for (let i = 0; i < 3; i++) await w.pass({ head: 220n + BigInt(i), final: 220n + BigInt(i) })
+    expect(w.at()).toEqual(HELD)
+    // A cancel of it, and its new passkey put there by hand: cancelled.
+    w.o.cancels!.set('0', 95n)
+    await w.pass()
+    expect(w.at()).toEqual(['waiting', 'cancelled', 95, false])
+    await w.pass()
+    expect([w.acc.guardianRecovery, w.acc.guardianRecoveryEnded?.how, w.op.ownerSetLock(ctx.accountKey) !== null, w.told] as unknown[]).toEqual([undefined, 'cancelled', true, []])
+  })
+
+  test('RC-31: after a denial, a new passkey that is no owner any more is not linked, though the recovery was finished', async () => {
+    const finished: Finished[] = [{ at: 200n }]
+    // By this operator's node: what it is by its owners stays what it is.
+    const back = among({ finished, chainOwners: [SIGNER] })
+    expect(await back.pass()).toEqual([expect.stringContaining('its event in block 200 says that it was finalized)')])
+    for (let i = 0; i < 3; i++) await back.pass()
+    expect([back.at(), back.told]).toEqual([HELD, []])
+    const gone = among({ finished, chainOwners: [stranger] })
+    gone.o.past!.set(hashOf(205n), { owners: [stranger], nonce: 1n })
+    for (let i = 0; i < 3; i++) await gone.pass()
+    expect([gone.acc.guardianRecovery?.state, gone.op.ownerSetLock(ctx.accountKey), gone.told]).toEqual(['taken', null, []])
+    // By two providers, or by one of them, at a final block after it: neither done nor told before an hour.
+    for (const others of [[added], [SIGNER], [stranger]] as Address[][]) {
+      const witnesses: Witness[] = [{ operator: 'one', owners: others }, { operator: 'two', owners: others }]
+      const w = among({ finished, witnesses })
+      for (let i = 0; i < 2; i++) expect([others, await w.pass(), w.at()]).toEqual([others, [], HELD])
+      delete witnesses[0]!.owners
+      expect([others, await w.pass(), w.at()]).toEqual([others, [], HELD])
+      delete witnesses[1]!.owners
+      await w.pass()
+      expect([others, w.at()]).toEqual([others, ['done', 'done', 200, false]])
+    }
+    // Alone it is one too.
+    const alone = among({ finished, witnesses: [{ operator: 'one', owners: [K3] }, { operator: 'two' }] })
+    await alone.pass()
+    expect(alone.at()).toEqual(['done', 'done', 200, false])
+    // What they read is of a block after the event, and after the last one that is final already.
+    const has = { owners: [K3, added], nonce: 1n }
+    const in_ = among({ finished, witnesses: [{ operator: 'one', final: 200n, ...has }, { operator: 'two', final: 200n, ...has }] })
+    await in_.pass()
+    expect(in_.at()).toEqual(['done', 'done', 200, false])
+    const before = among({ finished, witnesses: [{ operator: 'one' }, { operator: 'two', pruned: true }, { operator: 'three', final: 199n, ...has }] })
+    for (let i = 0; i < 2; i++) expect([await before.pass(), before.at()]).toEqual([[], HELD])
+    const held = among({ finished, final: 203n }, { state: 'taken', finalBlock: 203 })
+    await held.pass()
+    expect(held.at()).toEqual(['taken', undefined, undefined, false])
+    await held.pass({ final: 205n })
+    expect(held.at()).toEqual(['done', 'done', 200, false])
+    await held.pass()
+    expect(held.acc.guardianRecovery).toMatchObject({ state: 'bound', finalBlock: 203 })
+    // Others held it after a cancel: two providers say that they do not any more, whoever of the known ones does.
+    const freed = among({ cancels: new Map([['0', 95n]]), final: 203n }, { state: 'taken', finalBlock: 203 })
+    await freed.pass()
+    expect(freed.at()).toEqual(['taken', undefined, undefined, false])
+    for (let i = 0; i < 2; i++) await freed.pass({ final: 205n })
+    expect([freed.acc.guardianRecovery, freed.acc.guardianRecoveryEnded?.how]).toEqual([undefined, 'cancelled'])
+  })
+
+  test('RC-31: what is held after a denial says why, and what a person has to look at: at once when no event says how it ended, after an hour when they do not say it, and once a day', async () => {
+    const [real, late] = [Date.now, { min: 0 }]
+    const clock = spyOn(Date, 'now').mockImplementation(() => real() + late.min * 60_000)
+    const look = [`from block 90 on`, `the new passkey is ${shortAddress(K3)}`, 'runbook: "A recovery whose end nobody settles"']
+    try {
+      const w = among()
+      const [line] = await w.pass()
+      for (const x of [...look, 'account locked', `the owners are ${[K3, added].map(shortAddress).join(',')}`, 'no event of it in blocks 0 to 210']) expect(line).toContain(x)
+      // One from before that kept no such block.
+      const old = among({}, { openIn: undefined })
+      expect((await old.pass()).join()).toContain(`since ${record.requestedAt}`)
+      const quiet = (o: WorldOptions = {}, rec: Partial<RecoveryRecord> = {}) => {
+        const x = among({ witnesses: [{ operator: 'one' }, { operator: 'two', down: 'HTTP 503' }], ...o }, rec)
+        return { ...x, pass: async (min: number, n: WorldOptions = {}) => ((late.min = min), x.pass(n)) }
       }
-      w.o.past!.set(hashOf(205n), both)
-      Object.assign(w.o, { head: 210n, final: 205n })
-      return { ...w, pass, at }
+      for (const [what, o, why] of [
+        ['done by its owners', { chainOwners: [K3] }, 'that it is done in block 210 is not taken from this node alone'],
+        ['taken by its owners', { chainOwners: [stranger] }, 'that it is taken in block 210 is not taken from this node alone'],
+      ] as [string, WorldOptions, string][]) {
+        late.min = 0
+        const x = quiet(o)
+        const said = async (...mins: number[]) => {
+          const out: string[] = []
+          for (const min of mins) out.push(...(await x.pass(min)).filter((l) => l.includes('not known how it ended')))
+          return out
+        }
+        expect([what, await said(0, 30, 59)]).toEqual([what, []])
+        const told = await said(60)
+        expect([what, told]).toEqual([what, [expect.stringContaining(why)]])
+        for (const l of look) expect(told[0]).toContain(l)
+        expect([what, (await said(61, 24 * 60 - 1)).length, (await said(24 * 60)).length]).toEqual([what, 0, 1])
+        // The hour is of one stretch: the request that waits again ends it.
+        const y = quiet(o)
+        await y.pass(0)
+        expect(y.acc.guardianRecovery!.unknownAt).toBeString()
+        await y.pass(40, { request: due, now: 500n, chainOwners: owners })
+        expect([what, y.acc.guardianRecovery!.unknownAt]).toEqual([what, undefined])
+        // It is counted from the first pass that did not know.
+        late.min = 0
+        const z = quiet(o, { unknownAt: ago(61) })
+        expect([what, (await z.pass(0)).length]).toEqual([what, 1])
+      }
+      // What is followed has its own report, and so has a finalize of ours: one each.
+      late.min = 0
+      const seen = quiet({ chainOwners: [K3] }, { state: 'done', doneAt: ago(0), seen: { kind: 'done', block: 200, hash: hashOf(200n), at: ago(0), owners: [K3] } })
+      const ours = quiet({ chainOwners: [K3] }, { finalize: { txs: [FINALIZE], from: RELAYER, nonce: NONCE, at: ago(0) } })
+      // And nothing is written of one that nobody denied.
+      const none_ = quiet({ state: 'down' })
+      delete none_.acc.guardianRecovery!.denied
+      for (const min of [0, 61, 62]) expect([min, (await seen.pass(min)).length, (await ours.pass(min)).length, await none_.pass(min)]).toEqual([min, min === 61 ? 1 : 0, min === 61 ? 1 : 0, []])
+      expect([seen, ours, none_].map((x) => x.acc.guardianRecovery!.unknownAt)).toEqual([undefined, undefined, undefined])
+    } finally {
+      clock.mockRestore()
     }
-    const w = await after()
-    expect([(await w.pass()).length, w.at()]).toEqual([1, ['done', 'done', []]])
-    await w.pass()
-    expect([w.acc.guardianRecovery, w.told]).toMatchObject([{ state: 'bound', told: 'bound', finalBlock: 200 }, [{ ...message('bound'), block: 200 }]])
-    expect(w.op.ownerSetLock(ctx.accountKey)).not.toBeNull()
-    // While they have that block as final and do not say what the Safe held in it, nothing that came after it ends this.
-    const unread = await after()
-    const was = unread.o.past!.get(hashOf(200n))!
-    unread.o.past!.set(hashOf(200n), { get owners(): Address[] { throw new Error('missing trie node') }, nonce: 1n })
-    for (let i = 0; i < 3; i++) expect([await unread.pass(), unread.at(), unread.op.ownerSetLock(ctx.accountKey)]).toEqual([[], ['waiting', undefined, [200]], null])
-    // Unless it is the same.
-    const alone = { owners: [K3], nonce: 1n }
-    const other = restarted(unread, { chainOwners: alone.owners, past: new Map(unread.o.past).set(hashOf(205n), alone) })
-    await alerts(() => other.op.tickGuardianRecoveries())
-    expect([other.acc.guardianRecovery?.seen, other.acc.guardianRecovery?.denied?.done?.map((x) => x.block)]).toMatchObject([{ kind: 'done', block: 205 }, [200]])
-    unread.o.past!.set(hashOf(200n), was)
-    for (let i = 0; i < 2; i++) await unread.pass()
-    expect(unread.acc.guardianRecovery).toMatchObject({ state: 'bound', finalBlock: 200 })
-    // It was not so in it, or a reorg took it: forgotten, and what is there now is what it is. So it is when that block is one nobody has yet.
-    for (const [how, o, change] of [
-      ['not so', {}, (x: WorldOptions) => void x.past!.set(hashOf(200n), { owners, nonce: 1n })],
-      ['a reorg', {}, (x: WorldOptions) => void (x.hashes = { '200': hashOf(999n) })],
-      ['of a block that is far on', { head: 9_000n }, () => {}],
-    ] as [string, WorldOptions, (x: WorldOptions) => void][]) {
-      const x = await after(o)
-      change(x.o)
-      for (let i = 0; i < 4 && x.acc.guardianRecovery; i++) await x.pass()
-      expect([how, x.acc.guardianRecovery, x.acc.guardianRecoveryEnded?.how, x.told]).toEqual([how, undefined, 'changed', []])
-    }
-    // Of the block that they denied, or of one that is final already, nothing is kept; nor of one that shows anything else.
-    for (const [block, over, chainOwners] of [[100, {}, [K3]], [99, { finalBlock: 100 }, [K3]], [99, {}, [K3, added]]] as [number, Partial<RecoveryRecord>, Address[]][]) {
-      const same = world({ moduleNonce: 1n, chainOwners, final: 90n })
-      same.acc.guardianRecovery = { ...record, openIn: 90, denied: { block, cancels: [] }, ...over }
-      await alerts(() => same.op.tickGuardianRecoveries())
-      expect([block, same.acc.guardianRecovery.denied]).toEqual([block, { block, cancels: [] }])
-    }
-    // Nor of a finalize of ours, which stays on the record.
-    const ours = finalizes({ head: 110n, final: 105n })
-    ours.acc.guardianRecovery!.denied = { block: 100, cancels: [] }
-    await alerts(() => ours.op.tickGuardianRecoveries())
-    expect([ours.sent.length, ours.acc.guardianRecovery!.finalize?.txs, ours.acc.guardianRecovery!.denied]).toEqual([1, [FINALIZE], { block: 100, cancels: [] }])
   })
 
-  test('RC-31: after a denial, the block that shows it done on the chain that a reorg left is kept beside the first one, and each is asked for before what came after it', async () => {
-    const both = { owners: [K3, added], nonce: 1n }
-    const start = async (o: WorldOptions = {}) => {
-      const w = world({ moduleNonce: 1n, chainOwners: [K3], head: 200n, final: 190n, ...o })
-      w.acc.guardianRecovery = { ...record, openIn: 90, denied: { block: 100, cancels: [] } }
-      const pass = async (n: WorldOptions = {}) => (Object.assign(w.o, n), await alerts(() => w.op.tickGuardianRecoveries()), [w.acc.guardianRecovery?.state, w.acc.guardianRecovery?.denied?.done?.map((x) => x.block)])
-      expect(await pass()).toEqual(['waiting', [200]])
-      const { client } = w.op as unknown as { client: { getBlock: (a?: { blockNumber?: bigint }) => Promise<unknown> } }
-      const { getBlock } = client
-      /** This node gives no header of those blocks. */
-      const down = (...of: bigint[]) => void (client.getBlock = async (a) => (a?.blockNumber !== undefined && of.includes(a.blockNumber) ? Promise.reject(new Error('HTTP 503')) : getBlock(a)))
-      return { ...w, pass, down }
+  test('otto/mamoru#613: a recovery that nobody denied asks as much as it did before, and ends as it did', async () => {
+    const run = async (o: WorldOptions, steps: WorldOptions[]) => {
+      const asked: Record<'one' | 'two', string[]> = { one: [], two: [] }
+      const w = world({ witnesses: (['one', 'two'] as const).map((operator) => ({ operator, asked: asked[operator] })), ...o })
+      w.o.lands = () => void Object.assign(w.o, { chainOwners: [K3], request: none, moduleNonce: 1n })
+      w.acc.guardianRecovery = { ...record, openIn: 90 }
+      const own: Record<string, number> = {}
+      const { client } = w.op as unknown as { client: Record<string, (...a: unknown[]) => unknown> }
+      for (const [k, f] of Object.entries(client)) client[k] = (...a) => ((own[k] = (own[k] ?? 0) + 1), f(...a))
+      for (const s of steps) await alerts(async () => (Object.assign(w.o, s), await w.op.tickGuardianRecoveries()))
+      return { own, asked: [asked.one.length, asked.two.length], how: w.acc.guardianRecoveryEnded?.how ?? w.acc.guardianRecovery?.state }
     }
-    const reorg = { '200': hashOf(200n, 0xbn) }
-    const w = await start()
-    // Finality is still behind, so nobody can say anything of either.
-    expect(await w.pass({ hashes: reorg, head: 201n })).toEqual(['waiting', [200, 201]])
-    expect(w.acc.guardianRecovery!.denied!.done!.map((x) => x.hash)).toEqual([hashOf(200n), hashOf(201n)])
-    // On the same chain no other one is.
-    expect(await w.pass({ head: 202n })).toEqual(['waiting', [200, 201]])
-    expect(await w.pass({ head: 203n, chainOwners: both.owners })).toEqual(['waiting', [200, 201]])
-    w.o.past!.set(hashOf(205n), both)
-    expect([await w.pass({ head: 210n, final: 205n }), w.acc.guardianRecovery?.seen?.block, w.told]).toEqual([['done', [200]], 201, []])
-    // While that one is followed the other is not asked for.
-    await w.pass()
-    expect([w.acc.guardianRecovery, w.acc.guardianRecoveryEnded]).toMatchObject([{ state: 'bound', finalBlock: 201, denied: { done: [{ block: 200 }] } }, undefined])
-    // The one that is left can be at the same height, or under it.
-    for (const head of [200n, 199n]) {
-      const x = await start()
-      expect(await x.pass({ hashes: reorg, head })).toEqual(['waiting', [200, Number(head)]])
-      expect(x.acc.guardianRecovery!.denied!.done![1]!.hash).toBe(head === 200n ? reorg['200'] : hashOf(199n))
-    }
-    // Two providers say that it is gone in the pass that sees the other: the other alone is kept.
-    const said = await start()
-    expect(await said.pass({ hashes: reorg, head: 201n, final: 200n })).toEqual(['waiting', [201]])
-
-    // This node does not give the first one while the reorg takes it: the other is kept too, and not lost to the owner that is added after it.
-    const unread = await start()
-    unread.down(200n)
-    expect(await unread.pass({ hashes: reorg, head: 201n })).toEqual(['waiting', [200, 201]])
-    expect(await unread.pass({ head: 202n, chainOwners: both.owners })).toEqual(['waiting', [200, 201]])
-    unread.down()
-    unread.o.past!.set(hashOf(205n), both)
-    expect([await unread.pass({ head: 210n, final: 205n }), unread.acc.guardianRecovery?.seen?.block]).toEqual([['done', [200]], 201])
-    await unread.pass()
-    expect([unread.acc.guardianRecovery, unread.acc.guardianRecoveryEnded]).toMatchObject([{ state: 'bound', finalBlock: 201 }, undefined])
-    // With either of them not known, nothing that came after it ends this.
-    for (const open of [200, 201]) {
-      const x = await start()
-      x.down(200n)
-      await x.pass({ hashes: reorg, head: 201n })
-      x.o.past!.set(hashOf(205n), both)
-      x.o.past!.set(hashOf(201n), { owners, nonce: 1n })
-      x.down(BigInt(open))
-      expect([open, await x.pass({ head: 210n, final: 205n, chainOwners: both.owners }), x.acc.guardianRecovery?.seen]).toEqual([open, ['waiting', [open]], undefined])
-      expect([open, await x.pass(), x.acc.guardianRecovery?.seen]).toEqual([open, ['waiting', [open]], undefined])
-      x.down()
-      for (let i = 0; i < 4 && x.acc.guardianRecovery; i++) await x.pass()
-      expect([open, x.acc.guardianRecovery, x.acc.guardianRecoveryEnded?.how]).toEqual([open, undefined, 'changed'])
-    }
-    // That node gives none of them for long: the first ones stay, each once.
-    const many = await start()
-    many.down(...Array.from({ length: 10 }, (_, i) => 200n + BigInt(i)))
-    for (const n of [200n, 201n, 201n, 202n, 203n, 204n, 205n]) await many.pass({ head: n })
-    expect(many.acc.guardianRecovery!.denied!.done!.map((x) => x.block)).toEqual([200, 201, 202, 203, 204])
-  })
-
-  test('RC-31: after a denial, a block that is kept is not lost to a stop of the operator, nor to another denial', async () => {
-    const w = world({ moduleNonce: 1n, chainOwners: [K3], head: 200n, final: 190n })
-    w.acc.guardianRecovery = { ...record, openIn: 90, denied: { block: 100, cancels: [] }, reported: 'unsaid', toldAt: new Date().toISOString() }
-    await alerts(() => w.op.tickGuardianRecoveries())
-    // In every state that is on disk it is one or the other.
-    const { store } = w.op as unknown as { store: { save: () => void } }
-    const { save } = store
-    const disk: [number | undefined, number[] | undefined][] = []
-    store.save = () => (disk.push([w.acc.guardianRecovery?.seen?.block, w.acc.guardianRecovery?.denied?.done?.map((x) => x.block)]), save.call(store))
-    Object.assign(w.o, { head: 210n, final: 205n })
-    await alerts(() => w.op.tickGuardianRecoveries())
-    expect(disk.length).toBeGreaterThan(1)
-    for (const [seen, done] of disk) expect([seen, done]).toEqual(seen === undefined ? [undefined, [200]] : [200, []])
-    // One more cancel that two providers do not have.
-    const no = world({ moduleNonce: 1n, head: 201n, final: 200n, past: new Map([[hashOf(200n), { get owners(): Address[] { throw new Error('missing trie node') }, nonce: 1n }]]), cancels: new Map([['0', null]]), alone: [[195n, cancelTx(1n)]] })
-    const done = [{ kind: 'done' as const, block: 200, hash: hashOf(200n), at: new Date().toISOString(), owners: [K3] }]
-    no.acc.guardianRecovery = { ...record, openIn: 90, denied: { block: 100, cancels: [], done } }
-    await alerts(() => no.op.tickGuardianRecoveries())
-    expect(no.acc.guardianRecovery.denied).toEqual({ block: 195, cancels: [cancelTx(1n)], done })
+    const final: WorldOptions = { final: LATEST }
+    expect({
+      ours: await run({ request: { ...due, executeAfter: 5_000n } }, [{}, { now: 6_000n }, {}, final]),
+      theirs: await run({ chainOwners: [K3], moduleNonce: 1n }, [{}, {}, final]),
+      among: await run({ chainOwners: [K3, added], moduleNonce: 1n }, [{}, {}, final]),
+      cancelled: await run({ moduleNonce: 1n }, [{}, {}, final]),
+      taken: await run({ chainOwners: [stranger], moduleNonce: 1n }, [{}, {}, final]),
+    }).toEqual({
+      ours: { own: { call: 1, getBlock: 7, getCode: 2, readContract: 20 }, asked: [5, 5], how: 'bound' },
+      theirs: { own: { getBlock: 5, getCode: 1, readContract: 10 }, asked: [6, 6], how: 'bound' },
+      among: { own: { getBlock: 5, getCode: 1, readContract: 10 }, asked: [6, 6], how: 'changed' },
+      cancelled: { own: { getBlock: 5, getCode: 1, getLogs: 1, readContract: 10 }, asked: [5, 5], how: 'cancelled' },
+      taken: { own: { getBlock: 5, getCode: 1, readContract: 10 }, asked: [6, 6], how: 'taken' },
+    })
   })
 
   test('RC-31: after a denial, an end that is not final yet for an hour is not known, and told: whichever it is each time, and not before when anything else was said of it meanwhile', async () => {
@@ -2480,7 +2580,7 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
     try {
       const cancelled = (o: WorldOptions = {}) => {
         const w = world({ moduleNonce: 1n, head: 130n, final: 110n, cancels: new Map([['0', 120n]]), ...o })
-        w.acc.guardianRecovery = { ...record, openIn: 90, denied: { block: 97, cancels: [] } }
+        w.acc.guardianRecovery = { ...record, openIn: 90, denied: { block: 97, ends: [] } }
         const pass = async (min: number, n: WorldOptions = {}) => {
           late.min = min
           Object.assign(w.o, n)
@@ -2532,8 +2632,8 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
   })
 
   test('RC-31: no end that two providers denied is taken again on this node\'s word, whatever it is, with a new block each time: once two of them say it, it is', async () => {
-    const others = { cancelled: { receipt: null }, changed: { owners }, taken: { owners }, done: { owners } }
-    for (const [how, chainOwners] of [['cancelled', owners], ['changed', [added, K3]], ['taken', [stranger]], ['done', [K3]]] as [keyof typeof others, Address[]][]) {
+    const others = { cancelled: { receipt: null }, taken: { owners }, done: { owners } }
+    for (const [how, chainOwners] of [['cancelled', owners], ['taken', [stranger]], ['done', [K3]]] as [keyof typeof others, Address[]][]) {
       const witnesses: Witness[] = ['one', 'two'].map((operator) => ({ operator, ...others[how] }))
       const w = world({ chainOwners, moduleNonce: 1n, witnesses, final: LATEST, head: LATEST })
       w.acc.guardianRecovery = { ...record, openIn: 90 }
@@ -2585,7 +2685,7 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
     // Nor while nobody answers. No cancel is among what they denied.
     for (const x of witnesses) x.down = 'HTTP 503'
     await alerts(() => w.op.tickGuardianRecoveries())
-    expect([w.acc.guardianRecovery?.seen, w.acc.guardianRecovery?.denied]).toEqual([undefined, { block: 100, cancels: [] }])
+    expect([w.acc.guardianRecovery?.seen, w.acc.guardianRecovery?.denied]).toEqual([undefined, { block: 100, ends: [] }])
   })
 
   test('RC-38: held by others for good, it stays so whatever this node shows next: a recovery done that is denied, or that a reorg drops, frees no lock by a cancel from before', async () => {
@@ -2656,7 +2756,7 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
     const no: Witness = { operator: 'one', owners }
     for (const [what, o, first] of [
       ['no event', { cancels: new Map([['0', null]]) }, 'not known how it ended'],
-      ['denied', { chainOwners: [added, K3], witnesses: [no, { ...no, operator: 'two' }], final: LATEST }, 'does not show it changed'],
+      ['denied', { chainOwners: [added, K3], cancels: new Map([['0', null]]), witnesses: [no, { ...no, operator: 'two' }], final: LATEST }, 'does not show it changed'],
     ] as [string, WorldOptions, string][]) {
       const w = world({ moduleNonce: 1n, ...o })
       w.acc.guardianRecovery = { ...record, openIn: 90 }
@@ -2665,7 +2765,7 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
       expect([what, said.length, await tick(), typeof w.acc.guardianRecovery!.toldAt]).toEqual([what, 1, [], 'string'])
       for (const [hours, times] of [[23, 0], [25, 1], [0, 0]] as const) {
         if (hours) w.acc.guardianRecovery!.toldAt = ago(hours * 60)
-        expect([what, hours, await tick()]).toEqual([what, hours, Array(times).fill(expect.stringContaining('account locked (runbook: "A recovery whose end nobody settles")'))])
+        expect([what, hours, await tick()]).toEqual([what, hours, Array(times).fill(expect.stringContaining('account locked (runbook: "A recovery whose end nobody settles"'))])
       }
       w.acc.guardianRecovery!.toldAt = ago(25 * 60)
       Object.assign(w.o, { request: due, now: 500n })
