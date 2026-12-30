@@ -26,8 +26,9 @@ export function recoveryStands(rec: RecoveryRecord, waitSeconds: number): Recove
       return rec.reported ? stands(rec, 'unsettled', 'unsettled', waitSeconds) : stands(rec, 'staging', 'sending', waitSeconds)
     case 'waiting':
       return stands(rec, 'waiting', 'waiting', waitSeconds)
-    // A block shows it, and that block can still be dropped.
+    // A block shows it, and that block can still be dropped; or it is final, on a Safe that is not the home, which does not say how the account is.
     case 'done':
+    case 'recovered':
       return stands(rec, 'waiting', 'done', waitSeconds)
     case 'home_ready':
     case 'bound':
@@ -38,3 +39,12 @@ export function recoveryStands(rec: RecoveryRecord, waitSeconds: number): Recove
 }
 
 export const endedStands = (e: EndedRecovery, waitSeconds: number): RecoveryStands => (e.how === 'cancelled' ? stands(e, 'ended', 'cancelled', waitSeconds) : stands(e, 'taken', 'taken', waitSeconds))
+
+/** RC-24: the account's recovery is the home's, with a line for each of its other Safes; one date for all, the latest, known once every request is on chain. */
+export function withOthers(home: RecoveryStands, others: RecoveryStands[]): RecoveryStands {
+  if (!others.length) return home
+  const targets = [home, ...others].flatMap((s) => s.targets)
+  const open = targets.some((t) => t.state === 'staged' || t.state === 'sending' || t.state === 'unsettled')
+  const dates = targets.map((t) => t.executeAfter).filter((d) => d !== null)
+  return { ...home, readyAt: open || !dates.length ? null : dates.reduce((a, b) => (BigInt(a) > BigInt(b) ? a : b)), targets }
+}

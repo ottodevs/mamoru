@@ -194,7 +194,27 @@ export type ArmedActivation = {
   reserveDeadline?: string
 }
 
-export type AccountState = {
+/**
+ * What a recovery leaves of one Safe of an account: the attempt that runs, the last finished one while a newer attempt runs, and how
+ * the last one that ended did. An account has them itself, for its Safe on the chain of the operator that keeps it.
+ */
+export type RecoverySlot = {
+  /**
+   * otto/mamoru#497: a recovery this operator relayed (the recovery file, guardian of the 7-day module, for a new passkey
+   * owner): kept until the chain shows it cancelled. Until it is `bound` the owner set is locked (ownerSetLock): no Safe on
+   * another chain is set up and no owner is added, so every chain keeps one owner set.
+   */
+  guardianRecovery?: RecoveryRecord
+  /**
+   * otto/mamoru#497: the account's last finished recovery while a newer attempt runs in `guardianRecovery`. Kept apart so
+   * the attempt being cancelled never takes the finished one (and what the Worker is still to be told of it) with it.
+   */
+  guardianRecoveryDone?: RecoveryRecord
+  /** otto/mamoru#613: how the last one ended, for the device that asked for it. Nothing is decided from it. */
+  guardianRecoveryEnded?: EndedRecovery
+}
+
+export type AccountState = RecoverySlot & {
   /** otto/mamoru#617 (spec 019 ST-08): the id of the last choice of strategy the account got to (`vaultMoveDone`, `holdMoveDone`). */
   strategyDone?: number
   /** otto/mamoru#618 (spec 020 HB-19): since when what is left to buy or to sell of the held token waits, under which choice, and why now. */
@@ -212,18 +232,10 @@ export type AccountState = {
   /** Spec 006: the cap (base units) the account's current grants were sized for, from its last confirmed activation or renewal. Absent: LIVE_CAP_USDC. */
   signedCapUsdc?: string
   /**
-   * otto/mamoru#497: a recovery this operator relayed (the recovery file, guardian of the 7-day module, for a new passkey
-   * owner): kept until the chain shows it cancelled. Until it is `bound` the owner set is locked (ownerSetLock): no Safe on
-   * another chain is set up and no owner is added, so every chain keeps one owner set.
+   * otto/mamoru#613 (spec 018, T5): the same for the account's Safe on another chain that this operator sends on, by chain id: the one on
+   * Ethereum, kept by the home's operator. Apart from the account's own, so a version from before this reads the home's as it always did.
    */
-  guardianRecovery?: RecoveryRecord
-  /**
-   * otto/mamoru#497: the account's last finished recovery while a newer attempt runs in `guardianRecovery`. Kept apart so
-   * the attempt being cancelled never takes the finished one (and what the Worker is still to be told of it) with it.
-   */
-  guardianRecoveryDone?: RecoveryRecord
-  /** otto/mamoru#613: how the last one ended, for the device that asked for it. Nothing is decided from it. */
-  guardianRecoveryEnded?: EndedRecovery
+  recoveryElsewhere?: Record<number, RecoverySlot>
   /**
    * otto/mamoru#512: recovery requests the watch saw on chain for this Safe (relayed by Mamoru or not), pending and recently
    * ended (recovery-watch.ts). Read by the Worker (GET /recoveries) for the ops alert and the owner's banner.

@@ -1817,7 +1817,7 @@ export class BridgeOut {
    * that Safe may be signed or on its way (a sibling setup or its prepare, a conversion, a move on the relayer path): its
    * Safe nonce is the one such an add would sign.
    */
-  backupPort(): { client: PublicClient; relayer: () => Address; witnesses: () => RecoveryWitnesses; send: (tx: { to: Address; data: Hex }, onSigned: (hash: Hex, nonce: number) => void, most?: bigint, turn?: () => Promise<void>) => Promise<{ hash: Hex; receipt: TransactionReceipt }>; busy: (accountKey: string) => Promise<boolean>; forget: (accountKey: string) => void; unsettled: (accountKey: string, safe: Address, final: { hash: Hex; timestamp: bigint }) => Promise<string | null>; sentFor: (accountKey: string) => boolean; spendLost: (accountKey: string) => Promise<void> } {
+  backupPort(): { client: PublicClient; relayer: () => Address; witnesses: () => RecoveryWitnesses; send: (tx: { to: Address; data: Hex }, onSigned: (hash: Hex, nonce: number) => void, most?: bigint, turn?: () => Promise<void>, only?: { nonce: number; beside: readonly Hex[] }) => Promise<{ hash: Hex; receipt: TransactionReceipt }>; busy: (accountKey: string) => Promise<boolean>; forget: (accountKey: string) => void; unsettled: (accountKey: string, safe: Address, final: { hash: Hex; timestamp: bigint }) => Promise<string | null>; sentFor: (accountKey: string) => boolean; spendLost: (accountKey: string) => Promise<void> } {
     return {
       client: this.l1,
       witnesses: () => this.recoveryWitnesses,
@@ -1826,7 +1826,7 @@ export class BridgeOut {
       spendLost: (accountKey) => this.spendLost(accountKey),
       sentFor: (accountKey) => [this.journal.siblings, this.journal.routes, this.journal.converts, this.journal.onEthereum].some((of) => !!of?.[accountKey]),
       relayer: () => this.relayer.address,
-      send: (tx, onSigned, most, turn) => this.exclusive(() => this.sendSafeChange(tx, onSigned, most, turn)),
+      send: (tx, onSigned, most, turn, only) => this.exclusive(() => this.sendSafeChange(tx, onSigned, most, turn, only)),
       busy: async (accountKey) => {
         const c = this.journal.siblings?.[accountKey]
         if (c && (c.state === 'sending' || c.state === 'unconfirmed')) return true
@@ -1875,14 +1875,14 @@ export class BridgeOut {
     })
   }
 
-  /** otto/mamoru#508: one change of the owners or, up to `most` gas, of the guardians on Ethereum from the relayer, charged to the day; `turn` is asked once nothing else is being sent, `onSigned` runs before the broadcast. */
-  private async sendSafeChange(tx: { to: Address; data: Hex }, onSigned: (hash: Hex, nonce: number) => void, most = OWNER_ADD_GAS, turn?: () => Promise<void>): Promise<{ hash: Hex; receipt: TransactionReceipt }> {
+  /** otto/mamoru#508: one change of the owners or, up to `most` gas, of the guardians, or a step of a recovery, on Ethereum from the relayer, charged to the day; `turn` is asked once nothing else is being sent, `onSigned` runs before the broadcast. `only`: Relayer.send. */
+  private async sendSafeChange(tx: { to: Address; data: Hex }, onSigned: (hash: Hex, nonce: number) => void, most = OWNER_ADD_GAS, turn?: () => Promise<void>, only?: { nonce: number; beside: readonly Hex[] }): Promise<{ hash: Hex; receipt: TransactionReceipt }> {
     this.wantRelayer()
     await turn?.()
     const est = await this.l1.estimateGas({ account: this.relayer.address, to: tx.to, data: tx.data })
     const gas = (est * 13n) / 10n
-    if (gas > most) throw new Error(`${most === OWNER_ADD_GAS ? 'owner add' : 'the change of guardians'} would take ${est} gas`)
-    return this.charged(null, { ...tx, gas }, undefined, onSigned)
+    if (gas > most) throw new Error(`${most === OWNER_ADD_GAS ? 'owner add' : 'the change'} would take ${est} gas`)
+    return this.charged(null, { ...tx, gas }, undefined, onSigned, only)
   }
 
   /** otto/mamoru#507: the account has a sibling row on Ethereum in any state (set up, on its way, failed after a deploy), or a sibling approval waiting to be signed. */

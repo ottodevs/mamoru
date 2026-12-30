@@ -44,6 +44,7 @@ const ALLOWED: Record<string, string> = {
   HEAD_LAG_MS: 'milliseconds per chain, turned into its blocks by headLagBlocks (#529)',
   FINAL_LAG_SECONDS: 'seconds per chain, compared with block times (#624)',
   HEAD_LAG_FALLBACK: 'a chain without a block time: no duration to convert (#529)',
+  ETHEREUM_BLOCK_SECONDS: 'the seconds of one block, that turn a wait into a count of them (#613)',
   // Ethereum sibling scan: chain 1, not an engine chain.
   SIBLING_SCAN_LAG: 'Ethereum only',
   // Stats sync on the engine: block windows of the pool history, labelled per chain.
