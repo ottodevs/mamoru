@@ -22,12 +22,12 @@ const storable = (f: FlowWire) => Number.isFinite(f.t) && typeof f.usdc === 'str
 
 /**
  * The same upsert for the writer behind `ledger_together`, with one rule for which cover stands (otto/mamoru#633): when both rows have a
- * `through_block`, the one that is not older wins (the same block replaces: a cover taken back at the same block, its `open` or its mints
- * cleared, is the newer word); when either has none, the pull that started later wins (`updated_at` is the pull's own time). An older pull
+ * `through_block`, the newer block wins; at the same block, or when either has none, the pull that started later wins (`updated_at` is the pull's own
+ * time: a cover taken back at the same block, its `open` or its mints cleared, is the newer word, and an older pull of the same block that ends late is not). An older pull
  * that ends late never takes out an `open` or a mint that a newer one wrote.
  */
-const UPSERT_FORWARD = `${UPSERT} WHERE (excluded.through_block IS NOT NULL AND account_flow_cover.through_block IS NOT NULL AND excluded.through_block >= account_flow_cover.through_block)
-  OR ((excluded.through_block IS NULL OR account_flow_cover.through_block IS NULL) AND excluded.updated_at >= account_flow_cover.updated_at)`
+const UPSERT_FORWARD = `${UPSERT} WHERE excluded.through_block > account_flow_cover.through_block
+  OR ((excluded.through_block IS NULL OR account_flow_cover.through_block IS NULL OR excluded.through_block = account_flow_cover.through_block) AND excluded.updated_at >= account_flow_cover.updated_at)`
 
 /**
  * The cover row of one account as a statement, or null when it is not to be written: a malformed cover, or one whose flows writeFlows

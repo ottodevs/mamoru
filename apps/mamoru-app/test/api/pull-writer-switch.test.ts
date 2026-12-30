@@ -273,6 +273,25 @@ describe('the switch ON: value, day row, movements and cover in one batch, never
     expect(off.raw.query('SELECT through_block, open_json FROM account_flow_cover').all()).toEqual([{ through_block: 1000, open_json: '[]' }])
   })
 
+  test('same block, two answers: the pull that started later stands, however late the earlier one ends (through the batch and through the separate writer)', async () => {
+    const answer = (through: number, open: string[], safes: SnapshotWire['safes']) => {
+      const p = pull(through, at('09:00'), 100, [flowA], through, { safes })
+      ;(p.receipts![0] as { cover: unknown }).cover = { from: 900, through, open, mints: [] }
+      return p
+    }
+    const sequence = async (safes: SnapshotWire['safes']) => {
+      const db = seed()
+      const go = (p: SnapshotWire, hhmm: string) => pullYieldLedger(db, 'http://op', 's', fetcher(p), new Date(`${DAY}T${hhmm}:00Z`), ON)
+      await go(answer(900, ['gap'], safes), '09:05') // pull 2 takes the cover back at block 900 with its open
+      await go(answer(900, [], safes), '09:00') // pull 1 started earlier, read the same block, and ends late
+      return db.raw.query('SELECT through_block, open_json FROM account_flow_cover').all()
+    }
+    // Through the batch: the Safe is read (in `safes`).
+    expect(await sequence([safe(100)])).toEqual([{ through_block: 900, open_json: '["gap"]' }])
+    // Through the separate writer: a Safe that is in `receipts` and not in `safes` (the operator sends those for a Safe that left).
+    expect(await sequence([])).toEqual([{ through_block: 900, open_json: '["gap"]' }])
+  })
+
   test('a Safe that left: its older cover never takes out the open that made the figure partial', async () => {
     const db = seed()
     const left = (through: number, open: string[], updated: string) => {
