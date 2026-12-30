@@ -197,9 +197,9 @@ describe('the switch ON: value, day row, movements and cover in one batch, never
    * One cron tick of 47 accounts on Base, `monad` of them with a Monad sleeve, counted as D1 counts: each read or single write is one query against the
    * invocation's 1,000, and a `db.batch()` is one query however many statements it holds.
    */
-  async function tick(o: { monad: number; together: boolean }) {
+  async function tick(o: { monad: number; together: boolean; base?: number }) {
     const db = seed()
-    const N = 47
+    const N = o.base ?? 47
     const addr = (chain: number, i: number) => `0x${chain === 143 ? 'd' : 'b'}${String(i).padStart(39, '0')}`
     for (let i = 1; i <= N; i++) {
       db.raw.exec(`INSERT INTO users (user_id, email, created_at) VALUES ('v${i}', 'v${i}@example.com', '2026-10-01T00:00:00.000Z')`)
@@ -252,7 +252,11 @@ describe('the switch ON: value, day row, movements and cover in one batch, never
     // The one that fits was written whole (value, day, its 100 movements, its cover); the Monad heavy one, the budget spent, value and day only, and its movements by the
     // separate writer.
     expect(batches.filter((n) => n === 2 + 100 + 1)).toHaveLength(1)
-    expect(Math.max(...batches.filter((n) => n < 100 + 4 + 1))).toBeLessThanOrEqual(100 + 4)
+    // No batch of the tick holds more than the budget and its four rows (value, day, cover, and one more): the separate writer's flows batch is the one that is not
+    // bounded by it, so it is named here: it carries the movements that did not fit (the Monad heavy account's 100), and nothing else is that large.
+    const big = batches.filter((n) => n > 100 + 4)
+    expect(big).toEqual([]) // the 100 movements of the Monad heavy account go in a batch of exactly 100
+    expect(batches.filter((n) => n >= 100)).toEqual(expect.arrayContaining([100, 2 + 100 + 1]))
     expect(db.raw.query("SELECT COUNT(*) AS n FROM account_flows WHERE account_key = 'acct-143-2'").get()).toEqual({ n: 100 })
     expect(queries).toBeLessThanOrEqual(1_000)
   })
@@ -356,37 +360,44 @@ describe('the switch ON: value, day row, movements and cover in one batch, never
     expect(db.raw.query('SELECT account_key FROM account_flow_cover').all()).toEqual([{ account_key: 'acct-b' }])
   })
 
-  test('an account lookup that throws also holds the Safe: no cover for it from the separate writer', async () => {
+  test('an account lookup that throws also holds the Safe: no cover for it from the separate writer; a second Safe that works is written whole', async () => {
     const db = seed()
+    const second = '0x00000000000000000000000000000000000000b2'
+    db.raw.exec(`INSERT INTO accounts (account_key, user_id, chain_id, address, owners_json, passkey_credential_id, passkey_x, passkey_y, salt_nonce, policy_version, created_at) VALUES ('acct-b', 'u1', ${CHAIN}, '${second}', '[]', 'c2', '0x1', '0x2', '1', 'v1', '2026-10-01T00:00:00.000Z')`)
     const prepare = db.prepare
     db.prepare = (sql: string) => {
-      if (/SELECT account_key, env, is_test FROM accounts/.test(sql)) {
-        const st = prepare(sql)
-        let n = 0
-        const bind = st.bind.bind(st)
-        st.bind = (...v) => {
-          const b = bind(...v)
-          const first = b.first.bind(b)
-          // The first lookup (the snapshot's) throws once; the later ones (the writers') answer.
-          b.first = (async () => {
-            if (n++ === 0) throw new Error('D1 lookup failed')
-            return first()
-          }) as typeof b.first
-          return b
-        }
-        return st
+      const st = prepare(sql)
+      if (!/SELECT account_key, env, is_test FROM accounts/.test(sql)) return st
+      const bind = st.bind.bind(st)
+      st.bind = (...v) => {
+        const b = bind(...v)
+        const first = b.first.bind(b)
+        // The snapshot's own lookup of the first Safe throws (once); every other lookup, the writers' too, answers.
+        b.first = (async () => {
+          if (v.includes(SAFE) && !lookedUp.has(SAFE)) {
+            lookedUp.add(SAFE)
+            throw new Error('D1 lookup failed')
+          }
+          return first()
+        }) as typeof b.first
+        return b
       }
-      return prepare(sql)
+      return st
     }
+    const lookedUp = new Set<string>()
+    const body = pull(1000, at('09:00'), 100, [flowA])
+    body.safes.push({ ...safe(70), safe: second })
+    ;(body.receipts as unknown[]).push({ safe: second, days: [], flows: [flowB], cover: { from: 900, through: 1000, open: [], mints: [] } })
     const err = console.error
     console.error = () => undefined
     try {
-      await pullYieldLedger(db, 'http://op', 's', fetcher(pull(1000, at('09:00'), 100, [flowA])), NOW, ON).catch(() => undefined)
+      await pullYieldLedger(db, 'http://op', 's', fetcher(body), NOW, ON).catch(() => undefined)
     } finally {
       console.error = err
     }
-    expect(rows(db).latest).toHaveLength(0)
-    expect(rows(db).cover).toHaveLength(0)
+    // The first Safe has no value and no cover (the separate writer leaves it alone: held); the second is whole.
+    expect(db.raw.query('SELECT account_key FROM account_snapshot_latest').all()).toEqual([{ account_key: 'acct-b' }])
+    expect(db.raw.query('SELECT account_key FROM account_flow_cover').all()).toEqual([{ account_key: 'acct-b' }])
   })
 
   test('a batch of nothing but value and day is not tried twice when it fails (no movements, no cover)', async () => {
