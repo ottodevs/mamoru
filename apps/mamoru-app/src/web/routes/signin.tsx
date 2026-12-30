@@ -98,6 +98,12 @@ export function SignInCard({ busy, waiting, problem, remembered, onSignIn, onRem
   )
 }
 
+/**
+ * otto/mamoru#613: on beta, while the flag names accounts one by one, nobody is shown the link: the team opens this address,
+ * https://beta.mamoru.lol/#recover, and finds it on the card. It gives nothing by itself: the server answers as for any address.
+ */
+const openedForRecovery = () => typeof location !== 'undefined' && location.hostname === 'beta.mamoru.lol' && location.hash === '#recover'
+
 /** Signs a returning owner in with the passkey, then hands the session to the app. */
 export function SignIn({ onDone, onCreate, onClose }: { onDone: () => void; onCreate: () => void; onClose?: () => void }) {
   const api = useApi()
@@ -143,7 +149,8 @@ export function SignIn({ onDone, onCreate, onClose }: { onDone: () => void; onCr
   runRef.current = run
 
   // otto/mamoru#497: over the card, which stays under it. An attempt of this device is offered whatever the flag says now.
-  const offered = useConfig().data?.recovery === true
+  const [team] = useState(openedForRecovery)
+  const offered = useConfig().data?.recovery === true || team
   const [recover, setRecover] = useState<RecoveryClient | null>(null)
   const [recovering, setRecovering] = useState(() => savedAttempt() !== null)
   const [opening, setOpening] = useState(false)

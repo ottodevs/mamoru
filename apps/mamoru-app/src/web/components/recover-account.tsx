@@ -204,7 +204,8 @@ export function RecoverAccount({ client, offered, onClose, onSignIn, onSaved }: 
   }
 
   const started = (a: Address, s: { attempt: string; progress: RecoveryProgress }) => {
-    saveAttempt({ account: a, attempt: s.attempt })
+    const passkey = made ?? savedAttempt()?.passkey
+    saveAttempt({ account: a, attempt: s.attempt, ...(passkey ? { passkey } : {}) })
     onSaved()
     if (!live.current) return
     setAttempt(s.attempt)
@@ -314,6 +315,15 @@ export function RecoverAccount({ client, offered, onClose, onSignIn, onSaved }: 
     setOne(null)
     go('account')
   }
+  /** What may still arrive is asked for as it was: the same account and the same passkey, and it stays kept until then. */
+  const mine = savedAttempt()
+  const kept = account ? ((mine?.account === account ? mine.passkey : null) ?? keptPasskey(account)) : null
+  const askAgain = () => {
+    setMade(kept)
+    dropFile()
+    setOne(null)
+    go('file')
+  }
   const forget = () => {
     if (account && attempt) forgetAttempt({ account, attempt })
     onClose()
@@ -343,6 +353,8 @@ export function RecoverAccount({ client, offered, onClose, onSignIn, onSaved }: 
               : [copy.steps.wait, '']
             : progress.state === 'staging' || (progress.state === 'waiting' && !progress.readyAt)
               ? [copy.sending, copy.sendingWhy]
+              : progress.state === 'unsettled'
+                ? [copy.unsettled, copy.unsettledWhy]
               : progress.state === 'waiting'
                 ? [dayText(progress.readyAt!), day && day.day > 1 ? copy.dayWhy(day.day, day.days) : copy.waitWhy]
                 : progress.state === 'home_ready'
@@ -372,10 +384,19 @@ export function RecoverAccount({ client, offered, onClose, onSignIn, onSaved }: 
   )
   // Nothing more comes for this attempt: another one where it can help, or the sign-in card without it.
   const restarts = offered && progress?.state !== 'taken'
+  const againButton = (
+    <div className="ink-acts">
+      <button type="button" className="ink-act" onClick={askAgain} data-testid="recover-ask-again">
+        {copy.askAgain}
+      </button>
+    </div>
+  )
+  // Not known to Mamoru, and it may still arrive: the same passkey asks again, or it is forgotten here. No new one is offered.
+  const asksAgain = !progress && offered && !!kept
   const endButton = (
     <div className="ink-acts">
-      <button type="button" className="ink-alt" onClick={restarts ? again : forget} data-testid={restarts ? 'recover-again' : 'recover-forget'}>
-        {restarts ? copy.again : copy.forget}
+      <button type="button" className="ink-alt" onClick={restarts && !asksAgain ? again : forget} data-testid={restarts && !asksAgain ? 'recover-again' : 'recover-forget'}>
+        {restarts && !asksAgain ? copy.again : copy.forget}
       </button>
     </div>
   )
@@ -519,10 +540,14 @@ export function RecoverAccount({ client, offered, onClose, onSignIn, onSaved }: 
             </a>
           </div>
         ) : null}
+        {progress.state === 'unsettled' && offered && kept ? <div className="ink-flow">{againButton}</div> : null}
         {['dropped', 'ended', 'taken'].includes(progress.state) ? <div className="ink-flow">{endButton}</div> : null}
       </>
     ) : unread === 'gone' ? (
-      endButton
+      <>
+        {asksAgain ? againButton : null}
+        {endButton}
+      </>
     ) : null
 
   const canBack = !busy && !leave && (at === 'file' || at === 'passkey')

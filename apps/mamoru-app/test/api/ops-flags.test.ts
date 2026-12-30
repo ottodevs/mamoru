@@ -3,7 +3,7 @@ import { accountFlagsFor, depositFirstFor, guardianRecoveryOffered, parseScope, 
 import { allFlagsOff } from '@mamoru/policy'
 import { memoryD1 } from './d1.ts'
 
-const guardianRecoveryFor = async (db: Parameters<typeof guardianRecoveryOffered>[0], account: Parameters<typeof accountFlagsFor>[2]) => (await guardianRecoveryOffered(db))?.(account) ?? false
+const guardianRecoveryFor = async (db: Parameters<typeof guardianRecoveryOffered>[0], account: Parameters<typeof accountFlagsFor>[2]) => (await guardianRecoveryOffered(db, account.env === 'beta' ? 'beta' : 'prod'))?.(account) ?? false
 
 function insert(db: ReturnType<typeof memoryD1>, flag: string, enabled: 0 | 1, createdAt = '2026-10-18T00:00:00Z') {
   db.raw.query(`INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at) VALUES (?, ?, ?, ?, ?)`).run(flag, enabled, 'ot', 'test', createdAt)

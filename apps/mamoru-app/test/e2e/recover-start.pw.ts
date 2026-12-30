@@ -56,15 +56,18 @@ test.beforeEach(async ({ page, context }) => {
   }))
 })
 
+// While the flag names accounts one by one nobody is shown the link: the team types this address.
 async function open(page: Page): Promise<void> {
-  await page.goto('https://beta.mamoru.lol/')
+  await page.goto('about:blank')
+  await page.goto('https://beta.mamoru.lol/#recover')
   await page.getByRole('button', { name: 'I already have an account' }).click()
   await page.getByRole('button', { name: 'Recover your account' }).click()
   await expect(sheet(page)).toBeVisible()
 }
-/** The page opened again, by whoever has no session: the recovery this device started. */
-async function back(page: Page): Promise<void> {
-  await page.reload()
+/** The page opened again, by whoever has no session and at the plain address: the recovery this device started. */
+async function back(page: Page, address = 'https://beta.mamoru.lol/'): Promise<void> {
+  await page.goto('about:blank')
+  await page.goto(address)
   await page.getByRole('button', { name: 'I already have an account' }).click()
   await page.getByRole('button', { name: 'See your recovery' }).click()
 }
@@ -122,6 +125,9 @@ test('a signer cancelled it: the page says so, and offers another one', async ({
   await tell({ cancelled: true })
   await back(page)
   await expect(sheet(page)).toHaveAttribute('data-state', 'ended')
+  // Another one is offered only where a recovery is.
+  await expect(page.getByTestId('recover-forget')).toBeVisible()
+  await back(page, 'https://beta.mamoru.lol/#recover')
   await expect(page.getByTestId('recover-again')).toBeVisible()
 })
 
@@ -144,7 +150,7 @@ test('an account the flag does not name, and a file that is not its guardian: th
     said.push(await problem(page).textContent())
     await page.evaluate(() => sessionStorage.clear())
   }
-  expect(said[0]).toContain('This file does not recover this account')
+  expect(said[0]).toContain('Mamoru cannot recover this account with a file now. Nothing was sent.')
   expect(said[1]).toBe(said[0])
   expect((await state()).requests).toBe(0)
 })
@@ -170,4 +176,37 @@ test('the answer to the request is lost: starting again finds the same recovery,
   await expect(sheet(page)).toHaveAttribute('data-state', 'waiting')
   expect((await state()).requests).toBe(1)
   expect(await page.evaluate(() => localStorage.getItem('mamoru.recovery'))).toContain(record!.challenge)
+})
+
+test('the plain address shows no link to anybody while the flag names accounts one by one', async ({ page }) => {
+  await page.goto('https://beta.mamoru.lol/')
+  await page.getByRole('button', { name: 'I already have an account' }).click()
+  await expect(page.getByRole('button', { name: 'Sign in with passkey' }).first()).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Recover your account' })).toHaveCount(0)
+})
+
+test('the request may still land, or Mamoru has none: the same passkey asks for it again, from another tab too, and no other is offered', async ({ page }) => {
+  const passkeys = async () => (await cdp.send('WebAuthn.getCredentials', { authenticatorId })).credentials.length
+  for (const how of ['sent', 'not known'] as const) {
+    first = await tell({ reset: true })
+    await cdp.send('WebAuthn.clearCredentials', { authenticatorId })
+    await tell({ lose: how === 'sent' ? true : 'all' })
+    await toStart(page, first.named, first.file)
+    await page.getByTestId('recover-start').click()
+    await expect(problem(page)).toContainText('The answer was lost')
+    // The operator signed it, it is on no node, and it can still be sent by whoever has it.
+    await tell({ lose: false, ...(how === 'sent' ? { stands: { state: 'sending', executeAfter: '0', reported: 'stale' } } : {}) })
+    await page.evaluate(() => sessionStorage.clear())
+    await back(page, 'https://beta.mamoru.lol/#recover')
+    if (how === 'sent') await expect(sheet(page)).toHaveAttribute('data-state', 'unsettled')
+    await expect(heading(page)).toHaveText(how === 'sent' ? 'Not confirmed' : 'Not found')
+    await expect(page.getByTestId('recover-again')).toHaveCount(0)
+    await page.getByTestId('recover-ask-again').click()
+    await giveFile(page, first.file, first.password)
+    await expect(page.getByTestId('recover-create')).toHaveCount(0)
+    await page.getByTestId('recover-start').click()
+    await expect(sheet(page)).toHaveAttribute('data-state', 'waiting')
+    expect([how, await passkeys(), (await state()).requests]).toEqual([how, 1, how === 'sent' ? 2 : 1])
+    await page.evaluate(() => localStorage.clear())
+  }
 })

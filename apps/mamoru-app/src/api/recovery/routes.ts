@@ -10,12 +10,12 @@ import { apiError } from '../errors.ts'
 import { envOfHostname } from '../accounts/env-of-host.ts'
 import type { AccountRow } from '../accounts/store.ts'
 import { accountContext, base64url, MAX_BODY_BYTES, OPERATOR_TIMEOUT_MS, operatorSignature, type OperatorFetch } from '../accounts/operator.ts'
-import { allow, ipKey, RECOVERY_PER_IP } from '../auth/rate-limit.ts'
+import { allow, ipKey, RECOVERY_PER_IP, RECOVERY_UNFOUND_PER_IP } from '../auth/rate-limit.ts'
 import { site } from '../auth/routes.ts'
 import { guardianRecoveryOffered } from '../ops-flags.ts'
 import { verifyOpsRequest } from '@mamoru/operator-auth'
 import { BASE } from '../sleeves.ts'
-import { credentialFree, credentialOnSecondPasskey, nameNewPasskey, newPasskeyProof, recoveryOnSafe, unboundFinishedRecovery } from './binding.ts'
+import { attemptOf, credentialFree, credentialOnSecondPasskey, nameNewPasskey, newPasskeyProof, recoveryOnSafe, unboundFinishedRecovery } from './binding.ts'
 
 // otto/mamoru#497: a recovery with the recovery file, which is a guardian of the account's recovery module
 // (otto/mamoru#512): after the module's wait a NEW passkey (its SafeWebAuthnSignerProxy, #496) becomes the owner, unless the live
@@ -32,8 +32,9 @@ import { credentialFree, credentialOnSecondPasskey, nameNewPasskey, newPasskeyPr
 //
 // 4. progress: how it stands, for the device that holds the nonce of its challenge.
 //
-// Only Base home accounts in the /ops flag `guardian_recovery` (default off). While it names nobody all of it is closed, and
-// nothing is read. While it names somebody, spec 018 RC-25: whoever has not shown the file of a named account gets, for any
+// Only Base home accounts in the /ops flag `guardian_recovery` (default off), each on the site it was made on. While it names
+// nobody (on app: while it is not on for everyone) no recovery is asked for: a 404 after the IP's budget and the flags, and no
+// account and no chain is read. While it does, spec 018 RC-25: whoever has not shown the file of a named account gets, for any
 // address, the same answers after the same reads. A challenge says nothing of the address; "not offered" comes after the
 // file's text, the same for an address Mamoru does not know, an account that is not named, and a file that is not its guardian.
 
@@ -63,6 +64,8 @@ function randomNonce(): string {
 }
 
 const CREDENTIAL = /^[A-Za-z0-9_-]{16,1024}$/
+/** What `randomNonce` makes. */
+const NONCE = /^[A-Za-z0-9_-]{43}$/
 
 /** What the operator's prepare must be, rebuilt here: on `on`, the module two providers say the Safe has on, with its wait. Null when it is exactly that; otherwise why not. */
 export function recoveryPreparedMismatch(row: Pick<AccountRow, 'address' | 'chain_id'>, guardian: Address, newOwner: Address, body: unknown, on: Address): string | null {
@@ -84,8 +87,8 @@ export function recoveryPreparedMismatch(row: Pick<AccountRow, 'address' | 'chai
 }
 
 const chainName = (chainId: number) => SUPPORTED_CHAINS.find((c) => c.chainId === chainId)?.name ?? `chain ${chainId}`
-const STATES: readonly RecoveryProgressView['state'][] = ['staging', 'waiting', 'home_ready', 'bound', 'split', 'ended', 'taken', 'dropped']
-const TARGETS: readonly RecoveryProgressView['targets'][number]['state'][] = ['staged', 'sending', 'waiting', 'done', 'cancelled', 'left-behind', 'taken', 'open']
+const STATES: readonly RecoveryProgressView['state'][] = ['staging', 'unsettled', 'waiting', 'home_ready', 'bound', 'split', 'ended', 'taken', 'dropped']
+const TARGETS: readonly RecoveryProgressView['targets'][number]['state'][] = ['staged', 'sending', 'unsettled', 'waiting', 'done', 'cancelled', 'left-behind', 'taken', 'open']
 const unix = (v: unknown): v is string | null => v === null || (typeof v === 'string' && /^[0-9]{1,12}$/.test(v))
 
 /**
@@ -130,13 +133,14 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
    */
   const named = async (c: Context<AppEnv>, body: Record<string, unknown>): Promise<{ safe: Address; key: string; row: AccountRow | null; domain: string } | Response> => {
     const host = new URL(c.req.url).host
-    if (!envOfHostname(new URL(c.req.url).hostname)) return notOffered(c)
+    const env = envOfHostname(new URL(c.req.url).hostname)
+    if (!env) return notOffered(c)
     const db = c.env.DB
     const ip = c.req.header('cf-connecting-ip') ?? 'unknown'
     if (!(await allow(db, await ipKey(c.var.settings.sessionSecret, ip, 'rcv'), RECOVERY_PER_IP, c.var.now()))) return apiError(c, 429, 'Too many recovery requests from this network. Wait a few minutes.', 'RECOVERY_RATE_LIMITED')
     const safe = addressOrNull(body.account)
     if (!safe) return apiError(c, 400, 'Name the account by its address.', 'BAD_REQUEST')
-    const offered = await guardianRecoveryOffered(db)
+    const offered = await guardianRecoveryOffered(db, env)
     if (!offered) return notOffered(c)
     const row = await db.prepare('SELECT * FROM accounts WHERE lower(address) = ? AND chain_id = ? AND remote_json IS NULL').bind(safe.toLowerCase(), BASE).first<AccountRow>()
     return { safe, key: row?.account_key ?? safe.toLowerCase(), row: row && offered({ accountKey: row.account_key, address: row.address, env: row.env }) ? row : null, domain: host }
@@ -180,8 +184,9 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
     const now = c.var.now().getTime()
     const db = c.env.DB
     // Swept for every account: unspent challenges, and spent ones that never named a passkey (a refused or failed prepare).
-    // One that named a passkey is kept (the sign-in after the recovery reads it, even when the request's answer never came).
-    await db.prepare('DELETE FROM guardian_recovery_challenges WHERE new_owner IS NULL AND expires_at < ?').bind(now - RECOVERY_CHALLENGE_TTL_MS).run()
+    // One that named a passkey is kept (the sign-in after the recovery reads it, even when the request's answer never came), also
+    // when a later one took the name over: its own request can still land, and the page may ask by it.
+    await db.prepare('DELETE FROM guardian_recovery_challenges WHERE new_owner IS NULL AND credential_id IS NULL AND expires_at < ?').bind(now - RECOVERY_CHALLENGE_TTL_MS).run()
     // No cap per account: anyone can name an account, so a cap there would let a stranger lock its owner out of recovery.
     // The IP bucket above bounds how many challenges anyone can hold.
     const nonce = randomNonce()
@@ -247,7 +252,7 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
     c.set('accountKey', row.account_key)
     // The account changed to a module with another wait since the challenge: the next one says it.
     if (on.waitSeconds !== signedWait) return apiError(c, 409, 'How long a recovery of this account waits has changed. Start again.', 'RECOVERY_STALE')
-    // A finished recovery whose passkey never signed in comes first: its holder signs in (and can cancel what follows).
+    // A finished recovery whose passkey is not bound yet comes first: its holder signs in (and can cancel what follows).
     const unbound = await unboundFinishedRecovery(c, row)
     if (unbound === 'unknown') return apiError(c, 503, 'The account could not be read just now. Try again in a minute.', 'CHAIN_UNREADABLE')
     if (unbound) return apiError(c, 409, 'This account was just recovered to a new passkey. Sign in with that passkey in a few minutes.', 'RECOVERY_UNBOUND')
@@ -300,16 +305,25 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
     // An operator error that is not one of its coded refusals (500) may come after the send: also unknown.
     if (r.status === 500 || r.status === 502 || r.status === 504 || (r.status >= 520 && r.status <= 527)) return unknown()
     if (r.status === 200) {
+      let done: { state?: unknown; chainId?: unknown; safe?: unknown; newOwner?: unknown; executeAfter?: unknown; txHash?: unknown } | null
       try {
-        const done = JSON.parse(r.text) as { state?: unknown; chainId?: unknown; safe?: unknown; newOwner?: unknown; executeAfter?: unknown; txHash?: unknown }
-        if (done.state === 'requested' && done.chainId === row.chain_id && typeof done.safe === 'string' && isAddressEqual(done.safe as Address, row.address) && typeof done.newOwner === 'string' && isAddressEqual(done.newOwner as Address, ch.new_owner as Address) && typeof done.executeAfter === 'string' && /^[0-9]{1,15}$/.test(done.executeAfter)) {
-          await c.env.DB.prepare(
-            `INSERT INTO guardian_recoveries (account_key, chain_id, safe, guardian, new_owner, credential_id, passkey_x, passkey_y, execute_after, tx_hash, requested_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
-          )
-            .bind(row.account_key, row.chain_id, row.address, ch.guardian, ch.new_owner, ch.credential_id, ch.passkey_x, ch.passkey_y, Number(done.executeAfter), typeof done.txHash === 'string' ? (done.txHash as Hex) : null, c.var.now().toISOString())
-            .run()
-        } else console.error(`guardian-recovery request answer for ${row.account_key} not recorded: it is not this request`)
+        done = JSON.parse(r.text) as typeof done
+      } catch {
+        done = null
+      }
+      const same = (a: unknown, b: string) => typeof a === 'string' && isAddress(a, { strict: false }) && isAddressEqual(a, b as Address)
+      // Something was sent, and this answer does not say that it was this request: unknown, as no answer is.
+      if (!done || done.state !== 'requested' || done.chainId !== row.chain_id || !same(done.safe, row.address) || !same(done.newOwner, ch.new_owner!) || typeof done.executeAfter !== 'string' || !/^[1-9][0-9]{0,11}$/.test(done.executeAfter)) {
+        console.error(`guardian-recovery request answer for ${row.account_key} not recorded: it is not this request`)
+        return unknown()
+      }
+      try {
+        await c.env.DB.prepare(
+          `INSERT INTO guardian_recoveries (account_key, chain_id, safe, guardian, new_owner, credential_id, passkey_x, passkey_y, execute_after, tx_hash, requested_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
+        )
+          .bind(row.account_key, row.chain_id, row.address, ch.guardian, ch.new_owner, ch.credential_id, ch.passkey_x, ch.passkey_y, Number(done.executeAfter), typeof done.txHash === 'string' ? (done.txHash as Hex) : null, c.var.now().toISOString())
+          .run()
       } catch (e) {
         // A record, not a gate: the request is on chain either way, and the chain is what every reader trusts.
         console.error(`guardian-recovery not recorded for ${row.account_key}: ${e instanceof Error ? e.message : String(e)}`)
@@ -320,22 +334,28 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
 
   /**
    * otto/mamoru#613 (spec 018 RC-24): how a recovery stands. `attempt` is the nonce of the challenge it was asked with, 32 random
-   * bytes that only that device and Mamoru have: it is what answers, and any other pair of address and attempt gets one "not
-   * found". Behind no flag, so one that runs is never hidden, and with no IP budget: a page asks once a minute for days. The
-   * operator answers from its record, and is asked only for an attempt that is known here.
+   * bytes that only that device and Mamoru have: whoever has it can read this and nothing more, and any other pair of address and
+   * attempt gets one "not found". Behind no flag, so one that runs is never hidden. A page asks once a minute for days: what is
+   * found is not counted, what is not is, by IP. The operator answers from its record, and is asked only for an attempt that is
+   * known here, by that attempt's own passkey.
    */
   routes.post('/progress', async (c) => {
     const body = await readJson(c)
     if (body instanceof Response) return body
     const safe = addressOrNull(body.account)
-    const attempt = typeof body.attempt === 'string' ? body.attempt : ''
+    const attempt = typeof body.attempt === 'string' && NONCE.test(body.attempt) ? body.attempt : null
     if (!safe || !attempt) return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
     const gone = () => apiError(c, 404, 'Mamoru has no record of that recovery.', 'RECOVERY_NOT_FOUND')
+    if (!envOfHostname(new URL(c.req.url).hostname)) return gone()
     const db = c.env.DB
-    const ch = await db.prepare('SELECT account_key, new_owner, bound_at FROM guardian_recovery_challenges WHERE nonce = ? AND new_owner IS NOT NULL').bind(attempt).first<{ account_key: string; new_owner: string; bound_at: string | null }>()
-    const row = ch && (await db.prepare('SELECT * FROM accounts WHERE account_key = ? AND lower(address) = ? AND chain_id = ? AND remote_json IS NULL').bind(ch.account_key, safe.toLowerCase(), BASE).first<AccountRow>())
-    if (!row) return gone()
-    const r = await operatorPost(c, row, 'guardian-recovery/progress', JSON.stringify({ newOwner: ch.new_owner }))
+    const at = await attemptOf(db, attempt)
+    const row = at && (await db.prepare('SELECT * FROM accounts WHERE account_key = ? AND lower(address) = ? AND chain_id = ? AND remote_json IS NULL').bind(at.account_key, safe.toLowerCase(), BASE).first<AccountRow>())
+    if (!row) {
+      const ip = c.req.header('cf-connecting-ip') ?? 'unknown'
+      if (await allow(db, await ipKey(c.var.settings.sessionSecret, ip, 'rcn'), RECOVERY_UNFOUND_PER_IP, c.var.now())) return gone()
+      return apiError(c, 429, 'Too many recovery requests from this network. Wait a few minutes.', 'RECOVERY_RATE_LIMITED')
+    }
+    const r = await operatorPost(c, row, 'guardian-recovery/progress', JSON.stringify({ newOwner: at.new_owner }))
     if (r instanceof Response) return r
     let said: unknown
     try {
@@ -343,8 +363,14 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
     } catch {
       said = undefined
     }
-    if (said === null) return gone()
-    const view = recoveryProgressView(said, !!ch.bound_at)
+    if (said === null) {
+      if (!at.bound_at) return gone()
+      // The operator keeps the last recovery of an account; this Worker was told how this one ended.
+      const asked = await db.prepare('SELECT requested_at, execute_after FROM guardian_recoveries WHERE account_key = ? AND lower(new_owner) = ? ORDER BY requested_at DESC LIMIT 1').bind(row.account_key, at.new_owner.toLowerCase()).first<{ requested_at: string; execute_after: number }>()
+      const executeAfter = asked ? String(asked.execute_after) : null
+      said = { state: 'bound', startedAt: asked?.requested_at ?? new Date(at.used_at).toISOString(), readyAt: executeAfter, targets: [{ chainId: row.chain_id, safe: row.address, state: 'done', executeAfter, waitSeconds: setUpWaitSeconds(registryFor(row.chain_id)) }] }
+    }
+    const view = recoveryProgressView(said, !!at.bound_at)
     if (!view) return apiError(c, 503, 'How the recovery stands could not be read just now. Try again in a minute.', 'RECOVERY_PROGRESS_UNAVAILABLE')
     return c.json(view, 200, { 'cache-control': 'no-store' })
   })

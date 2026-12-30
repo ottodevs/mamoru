@@ -86,15 +86,16 @@ export type RecoveryRequestsView = { requests: RecoveryRequestView[] }
 
 /**
  * otto/mamoru#613 (spec 018 RC-24): a recovery with the recovery file, for the device that asked for it. No session.
+ * `unsettled`: the request was signed and is not known to be on chain; it can still be, so nothing has ended.
  * POST /api/recovery/progress  body: { account, attempt } -> RecoveryProgressView | 404 RECOVERY_NOT_FOUND
  */
 export type RecoveryProgressView = {
-  state: 'staging' | 'waiting' | 'home_ready' | 'bound' | 'split' | 'ended' | 'taken' | 'dropped'
+  state: 'staging' | 'unsettled' | 'waiting' | 'home_ready' | 'bound' | 'split' | 'ended' | 'taken' | 'dropped'
   startedAt: string
   /** The latest of every wait, unix seconds; null until every request is on chain. */
   readyAt: string | null
   /** The account's Safes, home first. */
-  targets: { chainId: number; network: string; safe: string; state: 'staged' | 'sending' | 'waiting' | 'done' | 'cancelled' | 'left-behind' | 'taken' | 'open'; executeAfter: string | null; waitSeconds: number }[]
+  targets: { chainId: number; network: string; safe: string; state: 'staged' | 'sending' | 'unsettled' | 'waiting' | 'done' | 'cancelled' | 'left-behind' | 'taken' | 'open'; executeAfter: string | null; waitSeconds: number }[]
   leftOut: { chainId: number; network: string; safe: string }[]
 }
 

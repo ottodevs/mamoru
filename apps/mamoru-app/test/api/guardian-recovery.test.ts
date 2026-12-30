@@ -34,6 +34,9 @@ const honestPrepare: Answer = (safe, body) => {
 }
 const honestRequest: Answer = (safe) => ({ status: 200, body: { state: 'requested', chainId: 8453, safe, newOwner: owner, executeAfter: '1796983200', txHash: `0x${'cd'.repeat(32)}` } })
 
+// Beta, where the flag may name accounts one by one: the accounts here are made on it and the recoveries asked on it.
+const BETA = 'beta.mamoru.lol'
+
 async function world(opts: { flag?: 'scoped' | 'everyone' | 'off'; guardian?: Address | null } = {}) {
   const seen: { path: string; body: Record<string, unknown> }[] = []
   const answers: { prepare: Answer; request: Answer; progress: Answer } = { prepare: honestPrepare, request: honestRequest, progress: () => ({ status: 200, body: null }) }
@@ -66,6 +69,8 @@ async function world(opts: { flag?: 'scoped' | 'everyone' | 'off'; guardian?: Ad
   const h = harness(() => new Date(at.t), { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET, BASE_RPC_URLS: 'https://one.test,https://two.test' }, operatorFetch, chainFetch })
   const res = await register(h, PASSKEY_A)
   const acc = (await res.json()) as { accountKey: string; address: Address }
+  // Every account of this database: the site it was made on.
+  h.db.raw.exec("UPDATE accounts SET env = 'beta'; CREATE TRIGGER made_on_beta AFTER INSERT ON accounts BEGIN UPDATE accounts SET env = 'beta' WHERE account_key = NEW.account_key; END")
   const guardian = opts.guardian === undefined ? file.address : opts.guardian
   if (guardian) h.db.raw.query('UPDATE accounts SET guardian = ? WHERE account_key = ?').run(guardian, acc.accountKey)
   const flag = opts.flag ?? 'scoped'
@@ -76,14 +81,14 @@ async function world(opts: { flag?: 'scoped' | 'everyone' | 'off'; guardian?: Ad
   const secondPasskeys = (on: boolean) => set('second_passkey_live', on)
   secondPasskeys(true)
   /** The operator's word that the account's recovery to `newOwner` is done, signed as it signs it. */
-  const told = async (newOwner: Address = owner) => {
-    const body = JSON.stringify({ accountKey: acc.accountKey, chainId: 8453, safe: acc.address, newOwner, state: 'bound', block: 100 })
+  const told = async (newOwner: Address = owner, nonce?: string) => {
+    const body = JSON.stringify({ accountKey: acc.accountKey, chainId: 8453, safe: acc.address, newOwner, state: 'bound', block: 100, ...(nonce ? { nonce } : {}) })
     const ts = Math.floor(at.t / 1000)
     const sig = await opsRequestSignature(OPERATOR_SECRET, RECOVERY_STATE_PATH, body, ts)
     return h.app.request(`${ORIGIN}${RECOVERY_STATE_PATH}`, { method: 'POST', body, headers: { origin: ORIGIN, 'content-type': 'application/json', 'x-mamoru-sig': sig, 'x-mamoru-ts': String(ts) } }, h.env)
   }
   // No cookie anywhere below: whoever recovers has no session.
-  const post = (path: string, body: unknown, ip = '203.0.113.7') => h.app.request(`${ORIGIN}/api/recovery${path}`, { method: 'POST', body: JSON.stringify(body), headers: { origin: ORIGIN, 'content-type': 'application/json', 'cf-connecting-ip': ip } }, h.env)
+  const post = (path: string, body: unknown, ip = '203.0.113.7', host = BETA) => h.app.request(`https://${host}/api/recovery${path}`, { method: 'POST', body: JSON.stringify(body), headers: { origin: `https://${host}`, 'content-type': 'application/json', 'cf-connecting-ip': ip } }, h.env)
   return { h, seen, at, answers, acc, post, chain, told, secondPasskeys }
 }
 
@@ -95,7 +100,7 @@ async function challenge(w: Awaited<ReturnType<typeof world>>): Promise<Challeng
 }
 /** The new passkey's assertion over `challenge` (PASSKEY_B's key: the new passkey's coordinates are B's). */
 async function newAssertion(challenge: string, shape: Parameters<typeof possessionProof>[2] = {}, credentialId = NEW.credentialId) {
-  const p = await possessionProof(PASSKEY_B, { challenge, token: '' } as unknown as SignInChallenge, shape)
+  const p = await possessionProof(PASSKEY_B, { challenge, token: '' } as unknown as SignInChallenge, { rpId: BETA, origin: `https://${BETA}`, ...shape })
   return { credentialId, authenticatorData: p.authenticatorData, clientDataJSON: p.clientDataJSON, signature: p.signature }
 }
 async function prepareBody(c: Challenge, signer = file, over: Partial<{ newOwner: Address; domain: string; assertion: unknown }> = {}) {
@@ -138,7 +143,7 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
         return c as Challenge
       }
       const c = await ask('/challenge', { account })
-      expect(c).toMatchObject({ account: getAddress(account), chainIds: [8453], domain: 'app.mamoru.lol', waitSeconds: 7 * 86_400 })
+      expect(c).toMatchObject({ account: getAddress(account), chainIds: [8453], domain: BETA, waitSeconds: 7 * 86_400 })
       const good = await prepareBody(c)
       await ask('/prepare', { ...good, nonce: 'n'.repeat(43) })
       await ask('/prepare', good)
@@ -172,14 +177,14 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
   test('challenge -> prepare -> request, without a session; recorded with the new passkey', async () => {
     const w = await world()
     const c = await challenge(w)
-    expect(c).toMatchObject({ account: getAddress(w.acc.address), chainIds: [8453], domain: 'app.mamoru.lol', rpId: 'app.mamoru.lol' })
+    expect(c).toMatchObject({ account: getAddress(w.acc.address), chainIds: [8453], domain: BETA, rpId: BETA })
     expect(c.nonce).toHaveLength(43)
     const prep = await w.post('/prepare', await prepareBody(c))
     expect(prep.status).toBe(200)
     const t = (await prep.json()) as { prepareId: string; recoveryHash: Hex }
     expect(t.recoveryHash).toBe(recoveryHash({ chainId: 8453, safe: getAddress(w.acc.address), newOwners: [owner], nonce: 0n, module: RECOVERY_MODULE }))
     expect(w.seen[0]!.path).toBe(`/api/accounts/${w.acc.accountKey}/guardian-recovery/prepare`)
-    expect(w.seen[0]!.body).toMatchObject({ guardian: file.address, newPasskey: { x: NEW.x.toLowerCase(), y: NEW.y.toLowerCase() }, nonce: c.nonce, issuedAt: c.issuedAt, domain: 'app.mamoru.lol' })
+    expect(w.seen[0]!.body).toMatchObject({ guardian: file.address, newPasskey: { x: NEW.x.toLowerCase(), y: NEW.y.toLowerCase() }, nonce: c.nonce, issuedAt: c.issuedAt, domain: BETA })
     const sig = `0x${'11'.repeat(65)}` as Hex
     const req = await w.post('/request', { account: c.account, nonce: c.nonce, prepareId: t.prepareId, signature: sig })
     expect(req.status).toBe(200)
@@ -205,7 +210,7 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     const w = await world()
     for (const [body, code] of [
       [await prepareBody(await challenge(w), stranger), 'RECOVERY_PROOF_REFUSED'],
-      [await prepareBody(await challenge(w), file, { domain: 'beta.mamoru.lol' }), 'RECOVERY_PROOF_REFUSED'],
+      [await prepareBody(await challenge(w), file, { domain: 'app.mamoru.lol' }), 'RECOVERY_PROOF_REFUSED'],
       [await prepareBody(await challenge(w), file, { newOwner: stranger.address }), 'RECOVERY_PROOF_REFUSED'],
     ] as const) {
       const res = await w.post('/prepare', body)
@@ -218,7 +223,7 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     expect(w.seen).toHaveLength(0)
   })
 
-  test('an operator prepare that is not this request is refused (502); a request answer for another owner is not recorded', async () => {
+  test('an operator prepare that is not this request is refused (502); an answer that is not of this request is unknown (504), and not recorded', async () => {
     const w = await world()
     w.answers.prepare = (safe, body) => {
       const a = honestPrepare(safe, body)
@@ -228,10 +233,13 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     expect(bad.status).toBe(502)
     expect(((await bad.json()) as { code: string }).code).toBe('BUILD_MISMATCH')
     w.answers.prepare = honestPrepare
-    w.answers.request = (safe) => ({ status: 200, body: { ...(honestRequest(safe, {}).body as object), newOwner: stranger.address } })
     const c = await challenge(w)
     expect((await w.post('/prepare', await prepareBody(c))).status).toBe(200)
-    expect((await w.post('/request', { account: c.account, nonce: c.nonce, prepareId: 'ab'.repeat(16), signature: '0x00' })).status).toBe(200)
+    for (const over of [{ newOwner: stranger.address }, { newOwner: undefined }, { safe: stranger.address }, { chainId: 1 }, { state: 'waiting' }, { executeAfter: '0' }, { executeAfter: 1796983200 }, { executeAfter: undefined }, null]) {
+      w.answers.request = (safe) => ({ status: 200, body: over && { ...(honestRequest(safe, {}).body as object), ...over } })
+      const r = await w.post('/request', { account: c.account, nonce: c.nonce, prepareId: 'ab'.repeat(16), signature: '0x00' })
+      expect([over, r.status, ((await r.json()) as { code: string }).code]).toEqual([over, 504, 'RECOVERY_UNKNOWN'])
+    }
     expect(w.h.db.raw.query('SELECT COUNT(*) AS n FROM guardian_recoveries').get()).toEqual({ n: 0 })
     // A request with a nonce no prepare spent is refused before the operator.
     const fresh = await challenge(w)
@@ -327,6 +335,41 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     expect((await w.post('/prepare', await prepareBody(await challenge(w)))).status).toBe(200)
   })
 
+  // The operators and the database are of both sites; an account is of the one it was made on.
+  test('on app it is offered only while the flag is on for everyone, and each site recovers only the accounts made on it', async () => {
+    const w = await world()
+    const APP = 'app.mamoru.lol'
+    w.chain.owners = [stranger.address]
+    const made = (env: 'prod' | 'beta') => void w.h.db.raw.query('UPDATE accounts SET env = ?').run(env)
+    const flagged = (accounts: string) => w.h.db.raw.query("INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES ('guardian_recovery', 1, 'ot', 'test', '2026-12-04T00:00:00Z', ?)").run(accounts)
+    let n = 0
+    const at = async (host: string) => {
+      const ip = `198.18.${n++}.1`
+      const r = await w.post('/challenge', { account: w.acc.address }, ip, host)
+      if (r.status !== 200) return [r.status]
+      const c = (await r.json()) as Challenge
+      expect([c.domain, c.rpId]).toEqual([host, host])
+      const p = await w.post('/prepare', await prepareBody(c, file, { assertion: await newAssertion(c.nonce, { rpId: host, origin: `https://${host}` }) }), ip, host)
+      return [r.status, p.status, ((await p.json()) as { code?: string }).code]
+    }
+    const refused = [200, 404, 'RECOVERY_NOT_OFFERED']
+    // Named by its address: whatever site it is of, app says nothing of it, and reads nothing.
+    const reads = w.chain.reads
+    for (const env of ['prod', 'beta'] as const) {
+      made(env)
+      expect([env, await at(APP)]).toEqual([env, [404]])
+    }
+    expect([w.chain.reads, w.h.db.raw.query('SELECT COUNT(*) AS n FROM guardian_recovery_challenges').get()]).toEqual([reads, { n: 0 }])
+    made('prod')
+    expect(await at(BETA)).toEqual(refused)
+    flagged('*')
+    expect(await at(BETA)).toEqual(refused)
+    expect(await at(APP)).toEqual([200, 200, undefined])
+    made('beta')
+    expect(await at(APP)).toEqual(refused)
+    expect(await at(BETA)).toEqual([200, 200, undefined])
+  })
+
   test('turned off between the prepare and the request: nothing is sent', async () => {
     const w = await world()
     const c = await challenge(w)
@@ -380,8 +423,90 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
       const { w, ask } = await started()
       const unused = await challenge(w)
       for (const over of [{ attempt: 'n'.repeat(43) }, { account: stranger.address }, { attempt: unused.nonce }]) expect(await ask(over)).toMatchObject([404, { code: 'RECOVERY_NOT_FOUND' }])
-      for (const over of [{ attempt: 7 }, { account: 'x' }]) expect((await ask(over))[0]).toBe(400)
+      for (const over of [{ attempt: 7 }, { attempt: 'n'.repeat(42) }, { attempt: `${'n'.repeat(42)}%` }, { attempt: 'n'.repeat(5000) }, { account: 'x' }]) expect((await ask(over))[0]).toBe(400)
       expect(w.seen).toEqual([])
+    })
+
+    test('what is not found is counted by IP, on our sites only; a page with a real attempt neither spends it nor is stopped by it', async () => {
+      const { w, c, say, ask } = await started()
+      say(stands())
+      const wrong = (ip: string, host?: string) => w.post('/progress', { account: c.account, attempt: 'n'.repeat(43) }, ip, host)
+      for (let i = 0; i < 70; i++) expect((await ask())[0]).toBe(200)
+      for (let i = 0; i < 60; i++) expect((await wrong('203.0.113.7')).status).toBe(404)
+      const over = await wrong('203.0.113.7')
+      expect([over.status, ((await over.json()) as { code: string }).code]).toEqual([429, 'RECOVERY_RATE_LIMITED'])
+      expect([(await ask())[0], (await wrong('198.18.9.9')).status]).toEqual([200, 404])
+      // It is not the budget of starting one.
+      expect((await w.post('/challenge', { account: c.account })).status).toBe(200)
+      // Another host: the same answer for a real attempt as for any, and nothing asked.
+      w.seen.length = 0
+      const elsewhere = await w.post('/progress', { account: c.account, attempt: c.nonce }, '203.0.113.7', 'mamoru-app.example.workers.dev')
+      expect([elsewhere.status, w.seen]).toEqual([404, []])
+    })
+
+    // The name of the passkey moves to the last prepare that was answered (nameNewPasskey); the request of the one before can
+    // still be on its way.
+    test('the first request lands after a retry took the name of its passkey: its page finds it, and its passkey opens the account', async () => {
+      const w = await world()
+      w.chain.owners = [stranger.address]
+      const [first, retry] = [await challenge(w), await challenge(w)]
+      expect((await w.post('/prepare', await prepareBody(first))).status).toBe(200)
+      w.answers.request = () => {
+        throw new Error('timeout')
+      }
+      expect((await w.post('/request', { account: first.account, nonce: first.nonce, prepareId: 'ab'.repeat(16), signature: '0x00' })).status).toBe(504)
+      // The retry stops here: nothing is asked for with it.
+      expect((await w.post('/prepare', await prepareBody(retry))).status).toBe(200)
+      const names = () => w.h.db.raw.query('SELECT nonce, new_owner IS NOT NULL AS named FROM guardian_recovery_challenges WHERE credential_id IS NOT NULL ORDER BY rowid').values()
+      expect(names()).toEqual([[first.nonce, 0], [retry.nonce, 1]])
+      // Days go by, and other challenges, which sweep what named nothing.
+      w.at.t += 8 * 86_400_000
+      await challenge(w)
+      expect(names()).toEqual([[first.nonce, 0], [retry.nonce, 1]])
+      w.seen.length = 0
+      w.answers.progress = (safe) => ({ status: 200, body: stands({}, { safe }) })
+      const at = async (nonce: string) => {
+        const r = await w.post('/progress', { account: first.account, attempt: nonce })
+        return [r.status, ((await r.json()) as { state?: string }).state]
+      }
+      expect([await at(first.nonce), await at(retry.nonce)]).toEqual([[200, 'waiting'], [200, 'waiting']])
+      expect(w.seen.map((s) => s.body)).toEqual([{ newOwner: owner }, { newOwner: owner }])
+      // It is final, and the operator names the challenge that it was asked with.
+      w.chain.owners = [owner]
+      expect((await w.told(owner, first.nonce)).status).toBe(200)
+      w.answers.progress = (safe) => ({ status: 200, body: stands({ state: 'bound' }, { state: 'done', safe }) })
+      expect([await at(first.nonce), await at(retry.nonce)]).toEqual([[200, 'bound'], [200, 'bound']])
+      w.secondPasskeys(false)
+      const ch = (await (await w.h.post('/api/auth/challenge', {})).json()) as SignInChallenge
+      const p = await possessionProof(PASSKEY_B, ch)
+      expect((await w.h.request('/api/auth/signin', { method: 'POST', body: JSON.stringify({ ...p, credentialId: NEW.credentialId }), headers: { 'content-type': 'application/json', origin: ORIGIN } })).status).toBe(200)
+      // The row that has the name now is of the same key, or it is another recovery.
+      w.h.db.raw.query('UPDATE guardian_recovery_challenges SET passkey_x = ? WHERE nonce = ?').run(PASSKEY_A.x, retry.nonce)
+      expect(await at(first.nonce)).toEqual([404, undefined])
+    })
+
+    test('an attempt says how its own passkey stands, never the recovery of another that came after it', async () => {
+      const { w, c, ask } = await started()
+      // The operator's record is now of a recovery to another passkey: it has none for this one.
+      w.answers.progress = (safe, body) => ({ status: 200, body: body.newOwner === stranger.address ? stands({ state: 'ended' }, { state: 'cancelled', safe }) : null })
+      const later = 'k'.repeat(43)
+      w.h.db.raw.query(`INSERT INTO guardian_recovery_challenges (nonce, account_key, issued_at, expires_at, used_at, new_owner, credential_id, passkey_x, passkey_y) VALUES (?, ?, 'x', 0, 1, ?, 'YW5vdGhlci1wYXNza2V5LWFsdG9nZXRoZXI', ?, ?)`).run(later, w.acc.accountKey, stranger.address, PASSKEY_A.x, PASSKEY_A.y)
+      expect(await ask()).toMatchObject([404, { code: 'RECOVERY_NOT_FOUND' }])
+      expect(await ask({ attempt: later })).toMatchObject([200, { state: 'ended' }])
+      expect(w.seen.map((s) => s.body.newOwner)).toEqual([owner, stranger.address])
+      expect(c.nonce).not.toBe(later)
+    })
+
+    test('the operator keeps the last one only: one that opened the account is still said to have, from what this Worker keeps', async () => {
+      const { w, c, say, ask } = await started()
+      say(null)
+      expect((await ask())[0]).toBe(404)
+      w.h.db.raw.query("UPDATE guardian_recovery_challenges SET bound_at = '2026-12-11T10:30:00.000Z' WHERE nonce = ?").run(c.nonce)
+      const over = (startedAt: string, executeAfter: string | null) => ({ state: 'bound', startedAt, readyAt: executeAfter, targets: [{ chainId: 8453, network: 'Base', safe: getAddress(c.account), state: 'done', executeAfter, waitSeconds: 604800 }], leftOut: [] })
+      expect(await ask()).toEqual([200, over('2026-12-04T10:00:00.000Z', '1796983200')])
+      // Its request's answer never came, so nothing else is known of it.
+      w.h.db.raw.query('DELETE FROM guardian_recoveries').run()
+      expect(await ask()).toEqual([200, over('2026-12-04T10:00:00.000Z', null)])
     })
 
     test('the operator has none: not found. It does not answer, or not in that shape: read again later', async () => {
@@ -405,6 +530,8 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
       }
       say(stands({ state: 'ended' }, { state: 'cancelled' }))
       expect((await ask())[1]).toMatchObject({ state: 'ended', targets: [{ state: 'cancelled' }] })
+      say(stands({ state: 'unsettled', readyAt: null }, { state: 'unsettled', executeAfter: null }))
+      expect((await ask())[1]).toMatchObject({ state: 'unsettled', targets: [{ state: 'unsettled' }] })
     })
   })
 
@@ -566,7 +693,7 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     w.secondPasskeys(true)
     const c2 = await challenge(w)
     const message = recoveryRequestMessage({ domain: c2.domain, account: c2.account, guardian: file.address, newOwner: ownerC, chainIds: c2.chainIds, waitSeconds: c2.waitSeconds, nonce: c2.nonce, issuedAt: c2.issuedAt })
-    const a = await possessionProof(C, { challenge: c2.nonce, token: '' } as unknown as SignInChallenge)
+    const a = await possessionProof(C, { challenge: c2.nonce, token: '' } as unknown as SignInChallenge, { rpId: BETA, origin: `https://${BETA}` })
     const prep = await w.post('/prepare', { account: c2.account, nonce: c2.nonce, guardian: file.address, newPasskey: { ...C, assertion: { credentialId: C.credentialId, authenticatorData: a.authenticatorData, clientDataJSON: a.clientDataJSON, signature: a.signature } }, proof: { message, signature: await file.signMessage({ message }) } })
     expect(prep.status).toBe(200)
     w.chain.owners = [ownerC]

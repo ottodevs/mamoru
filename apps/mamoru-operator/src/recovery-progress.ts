@@ -21,8 +21,9 @@ function stands(r: Pick<RecoveryRecord, 'chainId' | 'safe' | 'requestedAt' | 'ex
 export function recoveryStands(rec: RecoveryRecord, waitSeconds: number): RecoveryStands {
   switch (rec.state) {
     case 'sending':
-      // In doubt for good: nothing is sent again by itself, and the file can ask for the same recovery once more.
-      return rec.reported ? stands(rec, 'ended', 'open', waitSeconds) : stands(rec, 'staging', 'sending', waitSeconds)
+      // Reported: nothing is sent again by itself, and nothing has ended. What was signed can still land, with its passkey, and the
+      // file can ask for the same recovery once more (retryableRecovery).
+      return rec.reported ? stands(rec, 'unsettled', 'unsettled', waitSeconds) : stands(rec, 'staging', 'sending', waitSeconds)
     case 'waiting':
       return stands(rec, 'waiting', 'waiting', waitSeconds)
     // A block shows it, and that block can still be dropped.

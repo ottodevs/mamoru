@@ -1,6 +1,7 @@
 // otto/mamoru#497: what the recovery screens need, with no key, no prompt and no request of their own: the shape of an
-// attempt, which screen it shows, what a failure says and where, and the attempt this device started (public data: an
-// account address and an id). The work is in lib/guardian-recovery.ts, loaded when the owner starts.
+// attempt, which screen it shows, what a failure says and where, and the attempt this device started (an account address, the
+// public key of its new passkey, and an id: whoever has that id can read how the recovery stands, and nothing more). The work
+// is in lib/guardian-recovery.ts, loaded when the owner starts.
 import { getAddress, isAddress } from 'viem'
 import type { Address } from '@mamoru/domain'
 import type { NewPasskey } from './guardian-recovery.ts'
@@ -9,14 +10,15 @@ export type RecoveryTarget = {
   chainId: number
   network: string
   safe: Address
-  state: 'staged' | 'sending' | 'waiting' | 'done' | 'cancelled' | 'left-behind' | 'taken' | 'open'
+  state: 'staged' | 'sending' | 'unsettled' | 'waiting' | 'done' | 'cancelled' | 'left-behind' | 'taken' | 'open'
   /** Unix seconds, once the request is on chain. */
   executeAfter: string | null
   waitSeconds: number
 }
 
 export type RecoveryProgress = {
-  state: 'staging' | 'waiting' | 'home_ready' | 'bound' | 'split' | 'ended' | 'taken' | 'dropped'
+  /** `unsettled`: signed and not known to be on chain. It can still be: nothing has ended. */
+  state: 'staging' | 'unsettled' | 'waiting' | 'home_ready' | 'bound' | 'split' | 'ended' | 'taken' | 'dropped'
   startedAt: string
   /** The one date for the person: the latest of every wait, unix seconds. Null until every request is on chain. */
   readyAt: string | null
@@ -106,9 +108,12 @@ export const recoveryCopy = {
   sendingWhy: 'The wait starts when it is on every network. Stay on this page for the minute or two it takes.',
   waitWhy: 'Your new passkey works by this day. A passkey or signer the account has now can cancel before.',
   dayWhy: (day: number, days: number) => `Day ${day} of ${days}. A passkey or signer the account has now can cancel before.`,
+  unsettled: 'Not confirmed',
+  unsettledWhy: 'The request was sent and has not arrived yet. It still can, so keep your new passkey.',
+  askAgain: 'Ask for it again',
   waitNote: 'You can close this page: Mamoru finishes the recovery by itself. Nothing else changes meanwhile.',
   until: (when: string) => `Until ${when}`,
-  net: { staged: 'Not sent yet', sending: 'Sending', waiting: 'Waiting', done: 'New passkey in', cancelled: 'Cancelled', 'left-behind': 'Left behind', taken: 'Other signers', open: 'Never sent' },
+  net: { staged: 'Not sent yet', sending: 'Sending', unsettled: 'May still start', waiting: 'Waiting', done: 'New passkey in', cancelled: 'Cancelled', 'left-behind': 'Left behind', taken: 'Other signers', open: 'Never sent' },
   someReady: (n: number, of: number) => `${n} of ${of} networks`,
   readyWhy: 'Your new passkey opens your account. The other networks are finishing.',
   splitWhy: 'Your new passkey opens your account. The rest still needs you.',
@@ -146,16 +151,16 @@ export function recoveryProblem(e: unknown, made: boolean): RecoveryProblem {
   const kept = made ? ` ${recoveryCopy.kept}` : ''
   if (code === 'wrong-password') return { at: 'password', text: `The password does not open this file, or the file was changed.${kept}` }
   if (['not-a-keystore', 'unsupported', 'too-costly', 'address-mismatch'].includes(code)) return { at: 'file', text: `${recoveryCopy.notAFile}${kept}` }
-  if (code === 'RECOVERY_NOT_OFFERED' || code === 'RECOVERY_NOT_GUARDIAN') return { at: 'file', text: `This file does not recover this account. Check the file and the account, then try again.` }
+  if (code === 'RECOVERY_NOT_OFFERED' || code === 'RECOVERY_NOT_GUARDIAN') return { at: 'file', text: `Mamoru cannot recover this account with a file now. Nothing was sent.${kept}` }
   if (code === 'RECOVERY_LEFT_OUT') return { at: 'passkey', text: 'Nothing was sent.' }
   if (code === 'PASSKEY_CANCELLED') return { at: 'passkey', text: made ? 'The passkey was not used, so nothing was started. Try again.' : 'No passkey was made and nothing was started. Try again.' }
   if (code === 'RECOVERY_RATE_LIMITED') return { at: 'passkey', text: 'Too many attempts from this network. Wait a few minutes and try again. Nothing was sent.' }
   if (code === 'RECOVERY_UNAVAILABLE' || code === 'OPERATOR_UNAVAILABLE') return { at: 'passkey', text: 'Mamoru did not answer, so nothing was sent. Try again.' }
   if (code === 'RECOVERY_EXPIRED' || code === 'RECOVERY_CHALLENGE_EXPIRED') return { at: 'passkey', text: 'The request took too long, so nothing was sent. Try again.' }
-  if (code === 'RECOVERY_UNKNOWN') return { at: 'passkey', text: 'The answer was lost, so the request may have arrived. Try again: it is not sent twice.' }
+  if (code === 'RECOVERY_UNKNOWN') return { at: 'passkey', text: 'The answer was lost, so the request may have arrived. Try again with the same passkey: only one can start.' }
   if (code === 'PASSKEY_UNSUPPORTED') return { at: 'passkey', text: 'No passkey Mamoru can use was made. Try another browser or another passkey manager.' }
   if (code === 'PASSKEY_FAILED') return { at: 'passkey', text: made ? 'The new passkey could not sign, so nothing was started. Try again.' : 'The new passkey could not be made. Try again.' }
-  if (code === 'BUILD_MISMATCH') return { at: 'passkey', text: 'Mamoru prepared something other than this recovery, so nothing was signed. Reload the page and try again.' }
+  if (code === 'BUILD_MISMATCH') return { at: 'passkey', text: 'Mamoru prepared something other than this recovery, so the request was not signed. Reload the page and try again.' }
   if (code === 'RECOVERY_TARGET_REFUSED') return { at: 'passkey', text: 'One network could not take the request, so nothing was sent. Try again later.' }
   if (code === 'RECOVERY_STALE') return { at: 'passkey', text: 'The account changed meanwhile, so nothing was sent. Try again.' }
   if (code === 'RECOVERY_PENDING') return { at: 'passkey', text: 'A recovery of this account already waits, with another passkey.' }
@@ -210,16 +215,25 @@ export const isRecoveryFile = (json: unknown): boolean => typeof json === 'objec
 /** Names in a sentence: "Monad", "Ethereum and Monad". */
 export const listOf = (names: readonly string[]): string => (names.length < 2 ? (names[0] ?? '') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`)
 
-// ---- the attempt this device started: opens the waiting screen again with no session.
-export type SavedAttempt = { account: Address; attempt: string }
+/** A passkey as it was kept: whole, or none. */
+function passkeyOf(v: Partial<NewPasskey> | null | undefined): NewPasskey | null {
+  return typeof v?.credentialId === 'string' && typeof v.x === 'string' && typeof v.y === 'string' ? { credentialId: v.credentialId, x: v.x, y: v.y } : null
+}
+
+// ---- the attempt this device started: opens the waiting screen again with no session. Kept from before its request leaves, with
+// the passkey it asks for, until it is refused, it opens the account, or the person forgets it.
+export type SavedAttempt = { account: Address; attempt: string; passkey?: NewPasskey }
 const KEY = 'mamoru.recovery'
+/** Private mode: the page that is open still has it. */
+let unkept: SavedAttempt | null = null
 export function savedAttempt(): SavedAttempt | null {
   try {
     const v = JSON.parse(localStorage.getItem(KEY) ?? 'null') as Partial<SavedAttempt> | null
     const account = typeof v?.account === 'string' ? accountOf(v.account) : null
-    return account && typeof v?.attempt === 'string' && v.attempt ? { account, attempt: v.attempt } : null
+    const passkey = passkeyOf(v?.passkey)
+    return account && typeof v?.attempt === 'string' && v.attempt ? { account, attempt: v.attempt, ...(passkey ? { passkey } : {}) } : unkept
   } catch {
-    return null
+    return unkept
   }
 }
 /** Forgets this one, and not another that a second tab started since. */
@@ -228,11 +242,12 @@ export function forgetAttempt(a: SavedAttempt): void {
   if (now && now.attempt === a.attempt && now.account === a.account) saveAttempt(null)
 }
 export function saveAttempt(a: SavedAttempt | null): void {
+  unkept = null
   try {
     if (a) localStorage.setItem(KEY, JSON.stringify(a))
     else localStorage.removeItem(KEY)
   } catch {
-    // Private mode: the page that is open still shows it.
+    unkept = a
   }
 }
 
@@ -241,8 +256,7 @@ export function saveAttempt(a: SavedAttempt | null): void {
 const PASSKEY = 'mamoru.recovery.passkey:'
 export function keptPasskey(account: Address): NewPasskey | null {
   try {
-    const v = JSON.parse(sessionStorage.getItem(PASSKEY + account) ?? 'null') as Partial<NewPasskey> | null
-    return typeof v?.credentialId === 'string' && typeof v.x === 'string' && typeof v.y === 'string' ? { credentialId: v.credentialId, x: v.x, y: v.y } : null
+    return passkeyOf(JSON.parse(sessionStorage.getItem(PASSKEY + account) ?? 'null') as Partial<NewPasskey> | null)
   } catch {
     return null
   }

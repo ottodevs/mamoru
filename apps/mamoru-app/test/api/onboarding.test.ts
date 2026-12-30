@@ -98,7 +98,7 @@ describe('config: signin_env_hint (otto/mamoru#531)', () => {
 })
 
 describe('config: recovery (otto/mamoru#613)', () => {
-  test('the link of the sign-in card: on beta once the flag names any account, on app only for everyone, never without the second passkey', async () => {
+  test('the link of the sign-in card: only while the flag is on for everyone (on beta, for every account of beta), never without the second passkey', async () => {
     const h = harness()
     let t = 0
     const flag = (name: string, enabled: 0 | 1, accounts: string | null) => h.db.raw.query("INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES (?, ?, 'ot', 'test', ?, ?)").run(name, enabled, `2026-12-04T02:00:${String(t++).padStart(2, '0')}Z`, accounts)
@@ -109,8 +109,12 @@ describe('config: recovery (otto/mamoru#613)', () => {
     expect(await link()).toEqual([undefined, undefined, undefined])
     flag('guardian_recovery', 1, '0x5a7e00000000000000000000000000000000beef')
     expect(await link()).toEqual([undefined, undefined, undefined])
+    flag('guardian_recovery', 1, '*')
+    expect(await link()).toEqual([undefined, undefined, undefined])
+    flag('guardian_recovery', 1, '0x5a7e00000000000000000000000000000000beef')
     flag('second_passkey_live', 1, null)
-    expect(await link()).toEqual([undefined, true, undefined])
+    // It names one account: nobody is shown a link that opens nothing for them.
+    expect(await link()).toEqual([undefined, undefined, undefined])
     flag('guardian_recovery', 1, 'beta')
     expect(await link()).toEqual([undefined, true, undefined])
     flag('guardian_recovery', 1, '*')

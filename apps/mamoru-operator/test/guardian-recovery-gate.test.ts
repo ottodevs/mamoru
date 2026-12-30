@@ -479,8 +479,8 @@ describe('how a recovery stands, for the page that asked for it (spec 018 RC-24)
     const unsent = { ...at, readyAt: null }
     for (const [over, want] of [
       [{ state: 'sending', executeAfter: '0' }, { state: 'staging', ...unsent, targets: [target('sending', { executeAfter: null })] }],
-      // In doubt: nobody sends it again, and the signed request is still good.
-      [{ state: 'sending', executeAfter: '0', reported: 'stale' }, { state: 'ended', ...unsent, targets: [target('open', { executeAfter: null })] }],
+      // In doubt: nobody sends it again by itself, the signed request is still good, and nothing has ended.
+      [{ state: 'sending', executeAfter: '0', reported: 'stale' }, { state: 'unsettled', ...unsent, targets: [target('unsettled', { executeAfter: null })] }],
       [{ state: 'waiting' }, { state: 'waiting', ...at, targets: [target('waiting')] }],
       [{ state: 'waiting', others: true }, { state: 'waiting', ...at, targets: [target('waiting')] }],
       [{ state: 'done' }, { state: 'waiting', ...at, targets: [target('done')] }],

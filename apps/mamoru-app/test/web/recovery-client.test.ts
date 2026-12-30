@@ -5,7 +5,7 @@ import { RECOVERY_MODULE, recoveryHash } from '@mamoru/account/guardian'
 import { recoveryPasskeyOwner } from '@mamoru/account/guardian/recovery'
 import { recoveryClient } from '../../src/web/lib/recovery-client.ts'
 import { createRecoveryFile, type KeystoreV3 } from '../../src/web/lib/recovery-file.ts'
-import { recoveryProblem, type RecoveryProgress } from '../../src/web/lib/recovery-flow.ts'
+import { forgetAttempt, recoveryProblem, type RecoveryProgress, savedAttempt, saveAttempt } from '../../src/web/lib/recovery-flow.ts'
 
 // otto/mamoru#613: the client of the recovery screens against the Worker's routes, for an account with one Safe: what is asked
 // before the prompt, what a lost answer means, and that asking again with the same passkey is the same recovery. The server
@@ -24,11 +24,16 @@ beforeAll(async () => {
 })
 
 type Reply = Response | 'lost' | undefined
-const saved = { fetch: globalThis.fetch, location: Object.getOwnPropertyDescriptor(globalThis, 'location'), navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator'), key: Object.getOwnPropertyDescriptor(globalThis, 'PublicKeyCredential'), storage: Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage'), now: Date.now }
+const saved = { fetch: globalThis.fetch, location: Object.getOwnPropertyDescriptor(globalThis, 'location'), navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator'), key: Object.getOwnPropertyDescriptor(globalThis, 'PublicKeyCredential'), device: Object.getOwnPropertyDescriptor(globalThis, 'localStorage'), storage: Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage'), now: Date.now }
 let calls: { path: string; body: Record<string, unknown> }[]
 /** What a step says instead of the honest answer, once each. */
 let instead: Partial<Record<'challenge' | 'prepare' | 'request' | 'progress', Reply[]>>
 let prompts: string[]
+/** What this device keeps, as a page opened later finds it. */
+let device: Map<string, string>
+/** The prompt comes straight from the tap or it is refused: nothing was asked of the server since. */
+let strict: boolean
+let asked: boolean
 let nonces: number
 let passkeys = 0
 let newPasskey: { credentialId: string; x: Hex; y: Hex }
@@ -41,16 +46,20 @@ beforeEach(() => {
   calls = []
   instead = {}
   prompts = []
+  strict = asked = false
   nonces = 0
   another()
-  const kept = new Map<string, string>()
-  define('sessionStorage', { getItem: (k: string) => kept.get(k) ?? null, setItem: (k: string, v: string) => void kept.set(k, v), removeItem: (k: string) => void kept.delete(k) })
+  const kept = (m: Map<string, string>) => ({ getItem: (k: string) => m.get(k) ?? null, setItem: (k: string, v: string) => void m.set(k, v), removeItem: (k: string) => void m.delete(k) })
+  device = new Map()
+  define('localStorage', kept(device))
+  define('sessionStorage', kept(new Map()))
   define('location', { host: 'beta.mamoru.lol', hostname: 'beta.mamoru.lol' })
   define('PublicKeyCredential', class {})
   const bytes = new Uint8Array([1])
   define('navigator', {
     credentials: {
       get: async (o: { publicKey: { challenge: Uint8Array } }) => {
+        if (strict && asked) throw new DOMException('not from the tap', 'NotAllowedError')
         prompts.push(Buffer.from(o.publicKey.challenge).toString('base64url'))
         return { rawId: Buffer.from(newPasskey.credentialId, 'base64url'), response: { authenticatorData: bytes, clientDataJSON: bytes, signature: bytes } }
       },
@@ -59,6 +68,7 @@ beforeEach(() => {
   globalThis.fetch = (async (path: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body)) as Record<string, unknown>
     calls.push({ path, body })
+    asked = true
     const step = path.split('/').at(-1) as keyof typeof instead
     const other = instead[step]?.shift()
     if (other === 'lost') throw new TypeError('Failed to fetch')
@@ -72,7 +82,7 @@ beforeEach(() => {
 afterEach(() => {
   globalThis.fetch = saved.fetch
   Date.now = saved.now
-  for (const [name, d] of [['location', saved.location], ['navigator', saved.navigator], ['PublicKeyCredential', saved.key], ['sessionStorage', saved.storage]] as const) {
+  for (const [name, d] of [['location', saved.location], ['navigator', saved.navigator], ['PublicKeyCredential', saved.key], ['sessionStorage', saved.storage], ['localStorage', saved.device]] as const) {
     if (d) Object.defineProperty(globalThis, name, d)
     else Reflect.deleteProperty(globalThis, name)
   }
@@ -81,6 +91,8 @@ afterEach(() => {
 const start = (password = PASSWORD) => recoveryClient.start({ account: SAFE, file, password, newPasskey, leaveOut: async () => { throw new Error('nothing is left out of an account with one Safe') } })
 const refused = async (p: Promise<unknown>) => p.then(() => 'ok', (e: { code?: string }) => e.code ?? String(e))
 const steps = () => calls.map((c) => c.path.split('/').at(-1))
+/** What was asked for the next tap goes out by itself. */
+const settle = () => new Promise((r) => setTimeout(r, 5))
 
 describe('the client of the recovery screens, one Safe (#613)', () => {
   test('the prompt comes from the tap: its challenge was asked for when the passkey screen opened', async () => {
@@ -115,50 +127,195 @@ describe('the client of the recovery screens, one Safe (#613)', () => {
     instead.prepare = [refusal(404, 'RECOVERY_NOT_OFFERED'), refusal(409, 'RECOVERY_PENDING'), refusal(409, 'RECOVERY_NOT_OFFERED_MULTICHAIN'), 'lost', new Response('<html>', { status: 502 })]
     for (const code of ['RECOVERY_NOT_OFFERED', 'RECOVERY_PENDING', 'RECOVERY_NOT_OFFERED_MULTICHAIN', 'RECOVERY_UNAVAILABLE', 'RECOVERY_UNAVAILABLE']) expect(await refused(start())).toBe(code)
     expect(steps()).not.toContain('request')
+    expect(savedAttempt()).toBeNull()
+    await settle()
     // A wrong password: told at the file's own step, and nothing leaves if it is tried here.
     calls = []
     expect(await refused(recoveryClient.check({ file, password: 'not the password' }))).toBe('wrong-password')
     expect(steps()).toEqual([])
+    // Its challenge was not used by it: the one that waits is still good.
     expect(await refused(start('not the password'))).toBe('wrong-password')
-    expect(steps()).toEqual(['challenge'])
+    expect(steps()).toEqual([])
   })
 
-  test('the request was refused: said as it is. Any other end of it is unknown, never "nothing was sent"', async () => {
+  const lostly = ['lost', refusal(504, 'RECOVERY_UNKNOWN'), refusal(503, 'RECOVERY_UNSETTLED'), new Response('<html>', { status: 502 }), new Response('', { status: 200 }), json(200, { state: 'requested', executeAfter: '0' }), ...[{ chainId: 1 }, { safe: owner }, { newOwner: SAFE }, { newOwner: undefined }].map((over) => json(200, { state: 'requested', chainId: 8453, safe: SAFE, newOwner: owner, executeAfter: '1796983200', ...over }))] as Reply[]
+
+  test('the attempt and its passkey are kept on the device before the request leaves, and forgotten only when it is refused', async () => {
+    const was = globalThis.fetch
+    let atRequest: unknown
+    globalThis.fetch = (async (path: string, init: RequestInit) => {
+      if (path.endsWith('/request')) atRequest = JSON.parse(device.get('mamoru.recovery') ?? 'null')
+      else if (path.endsWith('/prepare')) expect(savedAttempt()).toBeNull()
+      return was(path, init)
+    }) as unknown as typeof fetch
     instead.request = [refusal(409, 'RECOVERY_BUSY')]
     expect(await refused(start())).toBe('RECOVERY_BUSY')
-    for (const reply of ['lost', refusal(504, 'RECOVERY_UNKNOWN'), refusal(503, 'RECOVERY_UNSETTLED'), new Response('<html>', { status: 502 }), new Response('', { status: 200 }), json(200, { state: 'requested', executeAfter: '0' })] as const) {
+    expect(atRequest).toEqual({ account: SAFE, attempt: calls.find((c) => c.path.endsWith('/request'))!.body.nonce, passkey: newPasskey })
+    expect(savedAttempt()).toBeNull()
+    // Any other end of it is unknown, never "nothing was sent": it stays kept.
+    for (const reply of lostly) {
+      forgetAttempt(savedAttempt() ?? { account: SAFE, attempt: '' })
       another()
       instead.request = [reply]
       expect(await refused(start())).toBe('RECOVERY_UNKNOWN')
+      expect(savedAttempt()).toEqual(atRequest as never)
     }
   })
 
-  test('its answer was lost: the second start with the same passkey is the same attempt, with no prompt and no second request', async () => {
+  test('the key is gone before the request leaves', async () => {
+    // Every buffer the browser's cipher gives while the file opens: the key is one of them.
+    const out: Uint8Array[] = []
+    const subtle = crypto.subtle
+    const real = { encrypt: subtle.encrypt, decrypt: subtle.decrypt }
+    const keep = (f: 'encrypt' | 'decrypt') => async (...a: unknown[]) => {
+      const r = (await (real[f] as (...x: unknown[]) => Promise<ArrayBuffer>).apply(subtle, a)) as ArrayBuffer
+      out.push(new Uint8Array(r))
+      return r
+    }
+    const was = globalThis.fetch
+    const held: [string, boolean][] = []
+    globalThis.fetch = (async (path: string, init: RequestInit) => {
+      held.push([path.split('/').at(-1)!, out.some((b) => b.some((v) => v !== 0))])
+      return was(path, init)
+    }) as unknown as typeof fetch
+    Object.assign(subtle, { encrypt: keep('encrypt'), decrypt: keep('decrypt') })
+    try {
+      await start()
+    } finally {
+      Reflect.deleteProperty(subtle, 'encrypt')
+      Reflect.deleteProperty(subtle, 'decrypt')
+    }
+    expect(held).toEqual([['challenge', false], ['prepare', true], ['request', false]])
+  })
+
+  test('every step has a limit, and the limit of the request is not "nothing was sent"', async () => {
+    const limits: [string, number][] = []
+    const real = AbortSignal.timeout
+    let ms = 0
+    AbortSignal.timeout = ((n: number) => ((ms = n), real.call(AbortSignal, n))) as typeof AbortSignal.timeout
+    const was = globalThis.fetch
+    globalThis.fetch = (async (path: string, init: RequestInit) => {
+      expect(init.signal).toBeInstanceOf(AbortSignal)
+      limits.push([path.split('/').at(-1)!, ms])
+      if (path.endsWith('/request')) throw new DOMException('timed out', 'TimeoutError')
+      return was(path, init)
+    }) as unknown as typeof fetch
+    try {
+      expect(await refused(start())).toBe('RECOVERY_UNKNOWN')
+      expect(await start()).toMatchObject({ progress: { state: 'waiting' } })
+    } finally {
+      AbortSignal.timeout = real
+    }
+    // The Worker gives the operator 90 seconds: its own answer comes first.
+    expect(limits).toEqual([['challenge', 45_000], ['prepare', 45_000], ['request', 120_000], ['progress', 45_000]])
+  })
+
+  test('its answer was lost: the second start with the same passkey is the same attempt, with no prompt and no second request, in another tab too', async () => {
     instead.request = ['lost']
     expect(await refused(start())).toBe('RECOVERY_UNKNOWN')
     const attempt = calls.at(-1)!.body.nonce as string
     calls = []
     prompts = []
+    // What is of the tab alone is gone.
+    ;(globalThis.sessionStorage as unknown as { getItem: () => null }).getItem = () => null
     expect(await start()).toEqual({ attempt, progress: waiting })
     expect([calls, prompts]).toEqual([[{ path: '/api/recovery/progress', body: { account: SAFE, attempt } }], []])
     // How it stands is not known either: nothing is asked for again.
     calls = []
-    instead.progress = ['lost', refusal(503, 'RECOVERY_PROGRESS_UNAVAILABLE'), json(200, {})]
-    for (let i = 0; i < 3; i++) expect(await refused(start())).toBe('RECOVERY_UNKNOWN')
-    expect(steps()).toEqual(['progress', 'progress', 'progress'])
+    instead.progress = ['lost', refusal(503, 'RECOVERY_PROGRESS_UNAVAILABLE'), json(200, {}), refusal(429, 'RECOVERY_RATE_LIMITED')]
+    for (let i = 0; i < 4; i++) expect(await refused(start())).toBe('RECOVERY_UNKNOWN')
+    expect(steps()).toEqual(['progress', 'progress', 'progress', 'progress'])
+    expect(savedAttempt()?.attempt).toBe(attempt)
+    // What is kept of another account is not of this one.
+    saveAttempt({ account: owner, attempt, passkey: newPasskey })
+    calls = []
+    expect((await start()).attempt).not.toBe(attempt)
+    expect(steps()).not.toContain('progress')
   })
 
-  test('Mamoru has no record of it, or it is over: the same passkey starts another one', async () => {
-    for (const reply of [refusal(404, 'RECOVERY_NOT_FOUND'), json(200, { ...waiting, state: 'ended' })]) {
+  test('Mamoru has no record of it, it may still land, or it is over: the same passkey asks for it again', async () => {
+    for (const reply of [refusal(404, 'RECOVERY_NOT_FOUND'), json(200, { ...waiting, state: 'unsettled' }), json(200, { ...waiting, state: 'ended' })]) {
       another()
       instead.request = ['lost']
       expect(await refused(start())).toBe('RECOVERY_UNKNOWN')
-      const first = calls.at(-1)!.body.nonce
+      const first = calls.at(-1)!.body.nonce as string
       calls = []
       instead.progress = [reply]
       const s = await start()
       expect(steps()).toEqual(['progress', 'challenge', 'prepare', 'request'])
-      expect(s.attempt).not.toBe(first as string)
+      expect(s.attempt).not.toBe(first)
+      expect(savedAttempt()).toEqual({ account: SAFE, attempt: s.attempt, passkey: newPasskey })
+    }
+  })
+
+  test('asked again and refused: the first one stays kept, and if it is what waits, that is the answer', async () => {
+    for (const [step, code] of [['prepare', 'RECOVERY_PENDING'], ['request', 'RECOVERY_BUSY'], ['request', 'RECOVERY_STALE'], ['prepare', 'RECOVERY_RATE_LIMITED']] as const) {
+      for (const landed of [true, false]) {
+        await settle()
+        another()
+        instead = { request: ['lost'] }
+        expect(await refused(start())).toBe('RECOVERY_UNKNOWN')
+        const first = savedAttempt()!
+        const none = () => refusal(404, 'RECOVERY_NOT_FOUND')
+        instead = { [step]: [refusal(409, code)], progress: landed ? [none()] : [none(), none()] }
+        const same = landed && (code === 'RECOVERY_PENDING' || code === 'RECOVERY_BUSY')
+        const r = await start().catch((e: { code: string }) => e.code)
+        expect([step, code, landed, r]).toEqual([step, code, landed, same ? { attempt: first.attempt, progress: waiting } : code])
+        expect(savedAttempt()).toEqual(first)
+      }
+    }
+  })
+
+  test('the storage of the browser refuses: the page that is open still knows its attempt', async () => {
+    define('localStorage', { getItem: () => null, setItem: () => { throw new Error('full') }, removeItem: () => undefined })
+    instead.request = ['lost']
+    expect(await refused(start())).toBe('RECOVERY_UNKNOWN')
+    const attempt = calls.at(-1)!.body.nonce as string
+    expect(await start()).toEqual({ attempt, progress: waiting })
+    saveAttempt(null)
+    expect(savedAttempt()).toBeNull()
+  })
+
+  // Safari may refuse a prompt that did not come straight from the tap.
+  test('a browser that wants the prompt straight from the tap: whatever went wrong before, no more than one tap is lost', async () => {
+    strict = true
+    const t = Date.now()
+    let later = 0
+    Date.now = () => t + later
+    const tap = async () => {
+      asked = false
+      return refused(start())
+    }
+    const opened = async () => {
+      forgetAttempt(savedAttempt() ?? { account: SAFE, attempt: '' })
+      another()
+      later += 6 * 60_000
+      calls = []
+      instead = {}
+      recoveryClient.ahead!(SAFE)
+      await settle()
+    }
+    const NOT_THE_TAP = 'PASSKEY_CANCELLED'
+    const cases: Record<string, [() => void | Promise<void>, string[]]> = {
+      'as it goes': [() => undefined, ['ok']],
+      'the early challenge failed': [async () => { later += 6 * 60_000; instead.challenge = ['lost']; recoveryClient.ahead!(SAFE); await settle() }, [NOT_THE_TAP, 'ok']],
+      'it is old': [() => void (later += 6 * 60_000), [NOT_THE_TAP, 'ok']],
+      'the prepare was refused': [() => void (instead.prepare = [refusal(503, 'CHAIN_UNREADABLE')]), ['CHAIN_UNREADABLE', 'ok']],
+      'the prepare was lost': [() => void (instead.prepare = ['lost']), ['RECOVERY_UNAVAILABLE', 'ok']],
+      'the request was refused': [() => void (instead.request = [refusal(409, 'RECOVERY_BUSY')]), ['RECOVERY_BUSY', 'ok']],
+      'its answer was lost, and Mamoru has none': [() => void (instead = { request: ['lost'], progress: [refusal(404, 'RECOVERY_NOT_FOUND'), refusal(404, 'RECOVERY_NOT_FOUND')] }), ['RECOVERY_UNKNOWN', NOT_THE_TAP, 'ok']],
+      'its answer was lost, and it may still land': [() => void (instead = { request: ['lost'], progress: [json(200, { ...waiting, state: 'unsettled' }), json(200, { ...waiting, state: 'unsettled' })] }), ['RECOVERY_UNKNOWN', NOT_THE_TAP, 'ok']],
+      'its answer was lost, and it waits': [() => void (instead = { request: ['lost'] }), ['RECOVERY_UNKNOWN', 'ok']],
+    }
+    for (const [name, [before, want]] of Object.entries(cases)) {
+      await opened()
+      await before()
+      const got: string[] = []
+      for (const _ of want) {
+        got.push(await tap())
+        await settle()
+      }
+      expect([name, got]).toEqual([name, want])
     }
   })
 
@@ -174,6 +331,8 @@ describe('the client of the recovery screens, one Safe (#613)', () => {
     const at = (code: string) => recoveryProblem({ code }, true)
     expect(at('RECOVERY_NOT_GUARDIAN')).toEqual(at('RECOVERY_NOT_OFFERED'))
     expect(at('RECOVERY_NOT_OFFERED').at).toBe('file')
+    // The file is not blamed: the server does not tell why.
+    expect(at('RECOVERY_NOT_OFFERED').text).toContain('Mamoru cannot recover this account with a file now. Nothing was sent.')
     const other = at('SOMETHING_ELSE').text
     for (const code of ['RECOVERY_NOT_OFFERED_MULTICHAIN', 'RECOVERY_UNBOUND', 'RECOVERY_BUSY', 'CHAIN_UNREADABLE', 'RECOVERY_READ_UNAVAILABLE', 'RECOVERY_PENDING']) {
       expect([code, at(code).at, at(code).text === other]).toEqual([code, 'passkey', false])

@@ -77,7 +77,7 @@ test('the file of another account goes back to the file, and the passkey waits f
   await expect(page.getByTestId('recover-error')).toContainText('No passkey was made')
   await page.getByTestId('recover-create').click()
   await page.getByTestId('recover-start').click()
-  await expect(page.getByTestId('recover-error')).toContainText('This file does not recover this account')
+  await expect(page.getByTestId('recover-error')).toContainText('Mamoru cannot recover this account with a file now')
   await page.getByTestId('recover-password').fill('the right one')
   await page.getByTestId('recover-use-file').click()
   await page.getByTestId('recover-start').click()
@@ -190,10 +190,10 @@ test('closed while it starts, or while it asks: the sheet closes, and what was s
 
 for (const width of [320, 390])
   test(`every state fits ${width} px`, async ({ page }) => {
-    // Eleven states, two page loads each.
+    // Twelve of them, two page loads each.
     test.setTimeout(300_000)
     await page.setViewportSize({ width, height: 700 })
-    for (const state of ['staging', 'waiting', 'day9', 'home_ready', 'split', 'bound', 'ended', 'taken', 'dropped', 'gone', 'unread']) {
+    for (const state of ['staging', 'unsettled', 'waiting', 'day9', 'home_ready', 'split', 'bound', 'ended', 'taken', 'dropped', 'gone', 'unread']) {
       await page.goto('/?fresh&signin=true&recover=flow')
       await page.evaluate((account) => localStorage.setItem('mamoru.recovery', JSON.stringify({ account, attempt: 'fixture' })), ACCOUNT)
       await page.goto(`/?fresh&signin=true&recover=${state}`)

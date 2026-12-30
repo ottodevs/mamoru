@@ -5,7 +5,7 @@ import { askChallenge, post, RecoveryRequestError, startRecoveryWithFile, type N
 import { base64url, createOwnerPasskey, labelPasskey, PasskeyError } from './passkey.ts'
 import { isPasskeyCancel } from './passkey-sign.ts'
 import { withDecryptedKey } from './recovery-file.ts'
-import type { RecoveryClient, RecoveryProgress, RecoveryStart } from './recovery-flow.ts'
+import { forgetAttempt, saveAttempt, savedAttempt, type RecoveryClient, type RecoveryProgress, type RecoveryStart } from './recovery-flow.ts'
 
 const chainName = (chainId: number) => SUPPORTED_CHAINS.find((c) => c.chainId === chainId)?.name ?? `chain ${chainId}`
 
@@ -29,43 +29,41 @@ async function createPasskey(account: Address): Promise<NewPasskey> {
   }
 }
 
-/** Of the ten minutes the text of a challenge is good, how long one asked for early is still used: the prompt and the file come after. */
-const EARLY_MS = 5 * 60_000
+/** Of the ten minutes the text of a challenge is good, how long one is still used: the prompt and the file come after it. */
+const GOOD_MS = 5 * 60_000
+const good = (e: { at: number } | undefined | null) => !!e && Date.now() - e.at < GOOD_MS
+
+// What the prompt needs first is kept until it is used. A browser may refuse a prompt that did not come straight from the tap:
+// whatever one tap had to ask for, the next one has.
 const early = new Map<Address, { at: number; challenge: Promise<RecoveryChallenge> }>()
-const fresh = (e: { at: number } | undefined) => !!e && Date.now() - e.at < EARLY_MS
-function ahead(account: Address): void {
-  if (fresh(early.get(account))) return
+function ahead(account: Address): Promise<RecoveryChallenge> {
+  const kept = early.get(account)
+  if (kept && good(kept)) return kept.challenge
   const asked = { at: Date.now(), challenge: askChallenge(account) }
   early.set(account, asked)
-  // The start asks again, and says what is wrong.
   asked.challenge.catch(() => void (early.get(account) === asked && early.delete(account)))
+  return asked.challenge
 }
-/** Single use, as the server takes it. */
-async function challengeOf(account: Address): Promise<RecoveryChallenge | undefined> {
-  const e = early.get(account)
-  early.delete(account)
-  return fresh(e) ? e!.challenge.catch(() => undefined) : undefined
+async function challengeOf(account: Address): Promise<RecoveryChallenge> {
+  const had = good(early.get(account))
+  try {
+    return await ahead(account)
+  } catch (e) {
+    // The one asked for before the tap failed: once more, to say what is wrong now.
+    if (!had) throw e
+    return ahead(account)
+  }
 }
 
-// The attempt a new passkey was last sent with, public data as the passkey kept beside it (recovery-flow.ts): when its answer
-// was lost, the second start finds it by this and is that same one.
-const SENT = 'mamoru.recovery.sent:'
-const sent = new Map<string, string>()
-function keepSent(p: NewPasskey, attempt: string): void {
-  sent.set(p.credentialId, attempt)
-  try {
-    sessionStorage.setItem(SENT + p.credentialId, attempt)
-  } catch {
-    // No storage: this page still has it.
-  }
+/** The attempt that `p` was last sent with from this device: when its answer was lost, the next start finds it by this. */
+function sentWith(account: Address, p: NewPasskey): string | null {
+  const a = savedAttempt()
+  return a?.passkey?.credentialId === p.credentialId && a.account === account ? a.attempt : null
 }
-function sentWith(p: NewPasskey): string | null {
-  try {
-    return sent.get(p.credentialId) ?? sessionStorage.getItem(SENT + p.credentialId)
-  } catch {
-    return null
-  }
-}
+/** Over, or never on chain as far as Mamoru knows: the same passkey may ask again. */
+const AGAIN: readonly RecoveryProgress['state'][] = ['ended', 'dropped', 'unsettled']
+/** That attempt let another request be made: the next tap does not ask it first. */
+let cleared: { attempt: string; at: number } | null = null
 
 async function progress(account: Address, attempt: string): Promise<RecoveryProgress | null> {
   try {
@@ -80,25 +78,54 @@ async function progress(account: Address, attempt: string): Promise<RecoveryProg
 
 /** An account with one Safe, on Base: no Safe is ever left out, so `leaveOut` is not asked. */
 async function start({ account, file, password, newPasskey }: Parameters<RecoveryClient['start']>[0]): Promise<RecoveryStart> {
-  const before = sentWith(newPasskey)
-  if (before) {
+  const before = sentWith(account, newPasskey)
+  if (before && !(cleared?.attempt === before && good(cleared))) {
     // Not known is not "nothing was sent": nothing is asked for again until Mamoru says how that one stands.
     const p = await progress(account, before).catch(() => {
       throw new RecoveryRequestError('RECOVERY_UNKNOWN', 'The recovery may have started.')
     })
-    if (p && p.state !== 'ended' && p.state !== 'dropped') return { attempt: before, progress: p }
+    if (p && !AGAIN.includes(p.state)) return { attempt: before, progress: p }
+    cleared = { attempt: before, at: Date.now() }
   }
-  const challenge = await challengeOf(account)
-  const s = await startRecoveryWithFile({ account, file, password, newPasskey, ...(challenge ? { challenge } : {}), sending: (attempt) => keepSent(newPasskey, attempt) })
-  return {
-    attempt: s.attempt,
-    progress: {
-      state: 'waiting',
-      startedAt: new Date().toISOString(),
-      readyAt: s.executeAfter,
-      targets: [{ chainId: s.chainId, network: chainName(s.chainId), safe: s.safe, state: 'waiting', executeAfter: s.executeAfter, waitSeconds: s.waitSeconds }],
-      leftOut: [],
-    },
+  let sent: string | null = null
+  try {
+    const challenge = await challengeOf(account)
+    const s = await startRecoveryWithFile({
+      account,
+      file,
+      password,
+      newPasskey,
+      challenge,
+      preparing: () => void early.delete(account),
+      // Before it leaves, in what outlives this tab: whatever becomes of the answer, the page finds it, and its passkey.
+      sending: (attempt) => {
+        sent = attempt
+        saveAttempt({ account, attempt, passkey: newPasskey })
+      },
+    })
+    return {
+      attempt: s.attempt,
+      progress: {
+        state: 'waiting',
+        startedAt: new Date().toISOString(),
+        readyAt: s.executeAfter,
+        targets: [{ chainId: s.chainId, network: chainName(s.chainId), safe: s.safe, state: 'waiting', executeAfter: s.executeAfter, waitSeconds: s.waitSeconds }],
+        leftOut: [],
+      },
+    }
+  } catch (e) {
+    const code = (e as { code?: unknown } | null)?.code
+    if (code === 'RECOVERY_UNKNOWN') throw e
+    // Refused: it never happens. The one before it still can.
+    if (before) saveAttempt({ account, attempt: before, passkey: newPasskey })
+    else if (sent) forgetAttempt({ account, attempt: sent })
+    if (before && (code === 'RECOVERY_PENDING' || code === 'RECOVERY_BUSY')) {
+      // It may have arrived meanwhile: it is this same recovery.
+      const p = await progress(account, before).catch(() => null)
+      if (p && !AGAIN.includes(p.state)) return { attempt: before, progress: p }
+    }
+    if (code !== 'RECOVERY_RATE_LIMITED') ahead(account).catch(() => undefined)
+    throw e
   }
 }
 
@@ -107,7 +134,7 @@ async function start({ account, file, password, newPasskey }: Parameters<Recover
 export const recoveryClient: RecoveryClient = {
   createPasskey,
   check: ({ file, password }) => withDecryptedKey(file, password, () => undefined),
-  ahead,
+  ahead: (account) => void ahead(account).catch(() => undefined),
   start,
   one: () => Promise.reject(new RecoveryRequestError('RECOVERY_UNAVAILABLE', 'Mamoru did not answer.')),
   progress,

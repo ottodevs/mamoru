@@ -15,11 +15,13 @@ export const LINK_MAX_ATTEMPTS = 5
 export const ONBOARDING_PER_IP = 10
 /** otto/mamoru#497: recovery requests (challenge, prepare, request) one IP bucket may make per window. */
 export const RECOVERY_PER_IP = 20
+/** otto/mamoru#613: questions about a recovery there is none of. A page that has one asks for days and never counts. */
+export const RECOVERY_UNFOUND_PER_IP = 60
 
 const hex = (bytes: Uint8Array) => Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
 
 /** The bucket an IP falls in, keyed by the server secret so buckets cannot be targeted. Two IPs may share one. */
-export async function ipKey(secret: string, ip: string, scope: 'ip' | 'onb' | 'rcv' = 'ip'): Promise<string> {
+export async function ipKey(secret: string, ip: string, scope: 'ip' | 'onb' | 'rcv' | 'rcn' = 'ip'): Promise<string> {
   const h = await sha256(`mamoru:signin:rate:v1\n${secret}\n${ip}`)
   return `${scope}:${(((h[0]! << 24) | (h[1]! << 16) | (h[2]! << 8) | h[3]!) >>> 0) % SIGNIN_LIMITS.ipBuckets}`
 }

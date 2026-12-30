@@ -22,8 +22,8 @@ const PASSWORD = 'a long password for the file'
 const file = await createRecoveryFile(PASSWORD, { n: 2 ** 12 })
 const other = await createRecoveryFile(PASSWORD, { n: 2 ** 12 })
 
-/** What the spec changes and reads. `refuse`: the operator's code at the prepare. `lose`: the request is taken and its answer lost. */
-const at = { refuse: null as string | null, lose: false, stands: null as Partial<RecoveryRecord> | null, cancelled: false }
+/** What the spec changes and reads. `refuse`: the operator's code at the prepare. `lose`: the answer to the request is lost, and the request too with 'all'. */
+const at = { refuse: null as string | null, lose: false as boolean | 'all', stands: null as Partial<RecoveryRecord> | null, cancelled: false }
 let record: RecoveryRecord | null = null
 let requests = 0
 const bodies: string[] = []
@@ -35,18 +35,21 @@ const operatorFetch = async (url: string, init?: RequestInit) => {
   const what = url.split('/').slice(6).join('/')
   if (what === 'guardian-recovery/prepare') {
     if (at.refuse) return Response.json({ error: 'refused', code: at.refuse }, { status: 409 })
-    if (record) return Response.json({ error: 'waits', code: 'RECOVERY_PENDING' }, { status: 409 })
     const np = body.newPasskey as { x: Hex; y: Hex }
     const owner = recoveryPasskeyOwner(BigInt(np.x), BigInt(np.y)).address
+    // As the relay: one that is not on chain is asked for again by its own passkey alone.
+    if (record && !(at.stands?.state === 'sending' && isAddressEqual(getAddress(record.owner), owner))) return Response.json({ error: 'waits', code: 'RECOVERY_PENDING' }, { status: 409 })
     held = { owner, x: np.x, y: np.y, guardian: body.guardian as string, challenge: body.nonce as string }
     return Response.json({ prepareId: 'ab'.repeat(16), chainId: 8453, safe, guardian: body.guardian, newOwner: owner, recoveryNonce: '0', module: RECOVERY_MODULE, waitSeconds: WAIT, recoveryHash: recoveryHash({ chainId: 8453, safe, newOwners: [owner], nonce: 0n, module: RECOVERY_MODULE }) })
   }
   if (what === 'guardian-recovery') {
+    if (at.lose === 'all') throw new Error('the connection was closed')
     requests++
     const signer = await recoverTypedDataAddress({ ...recoveryTypedData({ chainId: 8453, safe, newOwners: [getAddress(held!.owner) as Address], nonce: 0n, module: RECOVERY_MODULE }), signature: body.signature as Hex })
     if (!isAddressEqual(signer, file.address)) return Response.json({ error: 'not signed by the file', code: 'BAD_SIGNATURE' }, { status: 400 })
     const executeAfter = String(Math.floor(Date.now() / 1000) + WAIT)
     record = { ...held!, chainId: 8453, safe, recoveryNonce: '0', module: RECOVERY_MODULE, ownersBefore: [], requestedAt: new Date().toISOString(), state: 'waiting', executeAfter }
+    at.stands = null
     if (at.lose) throw new Error('the connection was closed')
     return Response.json({ state: 'requested', chainId: 8453, safe, newOwner: record.owner, executeAfter })
   }
@@ -69,6 +72,7 @@ const h = harness(() => new Date(), { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'htt
 const account = async (p: typeof PASSKEY_A) => ((await (await register(h, p)).json()) as { address: Address }).address
 const named = await account(PASSKEY_A)
 const unnamed = await account(PASSKEY_B)
+h.db.raw.exec("UPDATE accounts SET env = 'beta'")
 for (const [flag, accounts] of [['second_passkey_live', null], ['approve_any_passkey', named.toLowerCase()], ['guardian_recovery', named.toLowerCase()]] as const) {
   h.db.raw.query("INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES (?, 1, 'ot', 'test', '2026-12-04T00:00:00Z', ?)").run(flag, accounts)
 }

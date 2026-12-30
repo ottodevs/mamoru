@@ -17,7 +17,7 @@ import { credentialFree, nameNewPasskey } from '../../src/api/recovery/binding.t
 import { register } from './helpers.ts'
 import { approval, K1, K2, K3, SHARED, world, type Key } from './second-passkey-world.ts'
 
-const guardianRecoveryFor = async (db: Parameters<typeof guardianRecoveryOffered>[0], account: Parameters<typeof accountFlagsFor>[2]) => (await guardianRecoveryOffered(db))?.(account) ?? false
+const guardianRecoveryFor = async (db: Parameters<typeof guardianRecoveryOffered>[0], account: Parameters<typeof accountFlagsFor>[2]) => (await guardianRecoveryOffered(db, account.env === 'beta' ? 'beta' : 'prod'))?.(account) ?? false
 
 // otto/mamoru#613 (spec 018 RC-08, RC-09), behind second_passkey_live: a passkey signs in when it is an owner of the home
 // Safe now. Unknown, removed and wrong get one answer after the same work; a removal ends the account's sessions.
@@ -106,7 +106,7 @@ describe('flag off: sign-in is what it was', () => {
   test('on without a part of them is one reading for everyone: no recovery with a file is offered, and the operators are sent it off', async () => {
     const w = await both({ any: true })
     w.flag('guardian_recovery')
-    const ref = { accountKey: w.id.accountKey, address: w.address }
+    const ref = { accountKey: w.id.accountKey, address: w.address, env: 'prod' }
     const served = async () => {
       const sig = await metricsSignature(w.h.env.OPERATOR_SECRET!, 'GET', ENGINE_SETTINGS_PATH, Math.floor(w.now().getTime() / 60_000))
       return ((await (await w.h.request(ENGINE_SETTINGS_PATH, { headers: { 'x-mamoru-sig': sig } })).json()) as EngineSettingsPayload).flags
