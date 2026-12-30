@@ -67,14 +67,23 @@ test.afterAll(async () => {
   await without?.close()
 })
 
-/** A page where chance is the same every time, and which tells when the worker is done with a frame. */
+/** A page where chance is the same every time, and which tells when a frame is drawn: by the worker, or by the page itself, whose jobs hold a channel open until they end. */
 async function start(way: Way, size: Size, baseURL: string, more: Parameters<Browser['newContext']>[0] = {}): Promise<{ page: Page; context: BrowserContext }> {
   const context = await (way.gl ? withGl : without).newContext({ ...SIZES[size], baseURL, ...more })
   const page = await context.newPage()
   await page.addInitScript(() => {
     let seed = 1
     Math.random = () => (seed = (seed * 16807) % 2147483647) / 2147483647
-    const w = Object.assign(window, { inkSent: 0, inkDone: 0 })
+    const w = Object.assign(window, { inkSent: 0, inkDone: 0, inkJobs: new Set<MessagePort>() })
+    window.MessageChannel = class extends MessageChannel {
+      constructor() {
+        super()
+        const p = this.port1
+        const close = p.close.bind(p)
+        p.close = () => (w.inkJobs.delete(p), close())
+        w.inkJobs.add(p)
+      }
+    }
     const Real = window.Worker
     window.Worker = class extends Real {
       constructor(url: string | URL, options?: WorkerOptions) {
@@ -91,6 +100,7 @@ async function start(way: Way, size: Size, baseURL: string, more: Parameters<Bro
   await page.clock.install()
   return { page, context }
 }
+type InkPage = { inkSent: number; inkDone: number; inkJobs: Set<MessagePort>; at?: Map<Animation, number> }
 const head = (page: Page) => page.locator('.ink-head')
 /** A click from inside: with the clock stopped there are no frames for Playwright to see that a button holds still. */
 const press = (l: Locator) => l.evaluate((e: HTMLElement) => e.click(), undefined, { timeout: 15_000 })
@@ -103,6 +113,8 @@ async function open(page: Page, query: string, ink: string): Promise<void> {
     await expect(review).toBeVisible({ timeout: 50 })
   }).toPass({ timeout: 60_000 })
   await page.clock.pauseAt(new Date(Date.now() + 3_600_000))
+  // The channels the page keeps for itself, all open by now, are no jobs of the ink.
+  await page.evaluate(() => (window as unknown as InkPage).inkJobs.clear())
   await press(review)
   await expect(head(page)).toHaveAttribute('data-ink', ink, { timeout: 60_000 })
 }
@@ -111,7 +123,7 @@ async function run(page: Page, ms: number): Promise<void> {
   for (let t = 0; t < ms; t += 40) {
     await page.clock.runFor(40)
     await page.evaluate(async () => {
-      const w = window as unknown as { inkSent: number; inkDone: number; at?: Map<Animation, number> }
+      const w = window as unknown as InkPage
       const at = (w.at ??= new Map<Animation, number>())
       for (const a of document.getAnimations()) {
         a.pause()
@@ -119,10 +131,15 @@ async function run(page: Page, ms: number): Promise<void> {
         a.currentTime = /breathe/.test((a as CSSAnimation).animationName ?? '') ? 0 : at.get(a)!
       }
       const c = new MessageChannel()
+      w.inkJobs.delete(c.port1)
       const turn = () => new Promise((go) => ((c.port1.onmessage = go), c.port2.postMessage(0)))
-      // The same turns whatever draws, for the page to answer a click and to draw a frame of its own; more while the worker has one.
-      for (let i = 0; i < 80 || (i < 50_000 && w.inkSent > w.inkDone); i++) await turn()
+      // The same turns whatever draws, for the page to answer a click; more while a frame is being drawn.
+      for (let i = 0; i < 80 || (i < 2000 && (w.inkSent > w.inkDone || w.inkJobs.size)); i++) await turn()
+      c.port1.close()
     })
+    // And as long as a busy machine takes. The time is kept here: the page's own clock stands still.
+    const left = () => page.evaluate(() => (({ inkSent, inkDone, inkJobs }) => ({ worker: inkSent - inkDone, page: inkJobs.size }))(window as unknown as InkPage))
+    await expect.poll(left, { message: 'frames of the ink that are still being drawn', intervals: [20], timeout: 60_000 }).toEqual({ worker: 0, page: 0 })
   }
 }
 type Box = readonly [x: number, y: number, w: number, h: number]

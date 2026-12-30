@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, mock, test } from 'bun:test'
+import { afterEach, beforeEach, expect, mock, setDefaultTimeout, test } from 'bun:test'
 import { insist, inTurns, kept, url } from '../../src/web/lib/ink-parts.ts'
 import { bodyOf, makeGrids, type Frame, type Place, type Scene } from '../../src/web/lib/sumi-ink.ts'
 import * as draw from '../../src/web/lib/sumi-plain-draw.ts'
@@ -8,15 +8,25 @@ import { SumiStage } from '../../src/web/lib/sumi-stage.ts'
 // otto/mamoru#656: how the ink's parts are loaded, swapped and let go when something fails. CI runs no browser: what they touch of
 // one is stood in for here, and test/e2e/ink-ladder.pw.ts sees the same in a real one.
 
+// A limit is here to catch a test that hangs: longer than `until` waits, so that it is the one to say what did not come.
+setDefaultTimeout(30_000)
+
 const { compute, PlainInk } = draw
 const { plainPainter } = plain
 // The files of the build, from the source.
 mock.module(url('sumi-plain'), () => plain)
 mock.module(url('sumi-plain-draw'), () => draw)
 
-/** Turns of the event loop, for what waits on messages and promises. */
+/** Turns of the event loop: enough for promises that are settled already, which all run in the first. For anything that is loaded, compiled or drawn, `until`. */
 const turns = async (n = 20) => {
   for (let i = 0; i < n; i++) await new Promise((go) => setImmediate(go))
+}
+/** Until `is`, for as long as a busy machine takes: 200 turns are over in 4 ms, before the thread that compiles has had one. */
+const until = async (is: () => boolean, what: string) => {
+  const end = performance.now() + 20_000
+  do await turns(1)
+  while (!is() && performance.now() < end)
+  if (!is()) throw new Error(`20 s and it did not come: ${what}`)
 }
 /** Timers that wait to be told, in the order they were set. */
 let timers = new Map<number, { f: () => void; ms: number }>()
@@ -114,6 +124,21 @@ class FakeWorker {
   }
 }
 let frames: ((t: number) => void)[] = []
+/** The ends of every channel made, and those still open. A job in turns holds one for as long as it has work left. */
+let ends = 0
+let open = new Set<MessagePort>()
+const idle = () => !open.size
+class Channel extends MessageChannel {
+  constructor() {
+    super()
+    for (const p of [this.port1, this.port2]) {
+      const close = p.close.bind(p)
+      p.close = () => (open.delete(p), close())
+      open.add(p)
+      ends++
+    }
+  }
+}
 const nothing = class {
   observe() {}
   unobserve() {}
@@ -124,6 +149,7 @@ const stands: Record<string, unknown> = {
   window: { devicePixelRatio: 1 },
   HTMLCanvasElement: El,
   Worker: FakeWorker,
+  MessageChannel: Channel,
   ResizeObserver: nothing,
   IntersectionObserver: nothing,
   getComputedStyle: () => ({ getPropertyValue: () => '34' }),
@@ -140,7 +166,7 @@ const g = globalThis as Record<string, unknown>
 const had = new Map(Object.keys(stands).map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]))
 beforeEach(() => {
   for (const [k, v] of Object.entries(stands)) Object.defineProperty(g, k, { value: v, configurable: true, writable: true })
-  ;[timers, workers, frames, handed, penFails, gl] = [new Map(), [], [], 0, false, () => null]
+  ;[timers, workers, frames, handed, penFails, gl, ends, open] = [new Map(), [], [], 0, false, () => null, 0, new Set()]
 })
 afterEach(() => {
   for (const [k, d] of had) d ? Object.defineProperty(g, k, d) : delete g[k]
@@ -169,6 +195,7 @@ test('a part that did not come is asked for anew, and after enough times no more
   const got = insist(kept(async () => ((asked++), Promise.reject(new TypeError('text/html is not a module')))), () => false, () => failed++)
   let end: unknown = 'still asking'
   void got.then((x) => (end = x))
+  // Many more rounds than it asks in. Nothing here is loaded: between two timers there are only promises.
   for (let i = 0; i < 60; i++) {
     await turns(3)
     for (const { ms } of [...timers.values()]) fire(ms)
@@ -180,31 +207,17 @@ test('a part that did not come is asked for anew, and after enough times no more
 })
 
 test('a job that fails settles, and holds nothing open', async () => {
-  const closed: unknown[] = []
-  const Real = MessageChannel
-  g.MessageChannel = class extends Real {
-    constructor() {
-      super()
-      for (const p of [this.port1, this.port2]) {
-        const close = p.close.bind(p)
-        p.close = () => (closed.push(p), close())
-      }
-    }
-  }
-  try {
-    let end: unknown = 'never'
-    void inTurns(
-      (function* () {
-        yield
-        throw new Error('out of memory')
-      })(),
-    ).then((x) => (end = x))
-    await turns()
-    expect(end).toBe(false)
-    expect(closed).toHaveLength(2)
-  } finally {
-    g.MessageChannel = Real
-  }
+  let end: unknown = 'never'
+  void inTurns(
+    (function* () {
+      yield
+      throw new Error('out of memory')
+    })(),
+  ).then((x) => (end = x))
+  await until(() => end !== 'never', 'the end of the job')
+  expect(end).toBe(false)
+  expect(ends).toBe(2)
+  expect(idle()).toBe(true)
 })
 
 test('closed while the worker starts: it stops at once, with no timer and no canvas given', async () => {
@@ -256,40 +269,42 @@ const stage = () => {
   const st = new SumiStage({ head, bar, mark, markCanvas: print, on: { reveal: () => cues.push('reveal'), stamp: () => cues.push('stamp') } } as unknown as ConstructorParameters<typeof SumiStage>[0])
   return { st, head, cues }
 }
-/** Frames of the screen, 40 ms each, for as long as one is asked for; how many there were. */
+const started = (n = 1) => until(() => workers.length === n, `worker ${n}, after the part that starts it`)
+const draws = (head: El) => until(() => head.dataset.ink === 'plain', 'the painter on the processor')
+/** Frames of the screen, 40 ms each, for as long as one is asked for; how many there were. Each is drawn to its end before the next: nothing asks for one after that. */
 let clock = 0
 const play = async (most: number): Promise<number> => {
-  for (let n = 0; n < most; n++) {
+  for (let n = 0; ; n++) {
+    await until(idle, 'the end of what the page draws')
     const now = frames
-    if (!now.length) return n
+    if (n === most || !now.length) return n
     frames = []
     for (const f of now) f((clock += 40))
-    await turns(4)
   }
-  return most
 }
 
 test('opened, closed and opened again while the worker starts: one worker lives, and nothing is said of the first', async () => {
   const a = stage()
-  await turns()
+  await started()
   a.st.destroy()
   const b = stage()
-  await turns()
+  await started(2)
   expect(workers.map((w) => w.dead)).toEqual([true, false])
-  expect(a.head.kids).toHaveLength(2)
-  expect(a.head.dataset.inkWhy).toBeUndefined()
   workers[1]!.onmessage!({ data: 'here' })
-  await turns()
+  await draws(b.head)
   expect(b.head.dataset).toEqual({ ink: 'plain', inkWhy: 'no-webgl2 no-webgl' })
+  // Long enough for the first: it went the way the second did, and set off before it.
+  expect(a.head.kids).toHaveLength(2)
+  expect(a.head.dataset).toEqual({})
   b.st.destroy()
   expect(workers[1]!.dead).toBe(true)
 })
 
 test('a worker that takes a frame and says nothing: the stage waits without asking for frames', async () => {
-  const { st } = stage()
-  await turns()
+  const { st, head } = stage()
+  await started()
   workers[0]!.onmessage!({ data: 'here' })
-  await turns()
+  await draws(head)
   // The first frame is taken and never done; what comes after it finds the painter busy.
   await play(3)
   st.settle([1, 1, 0, 0])
@@ -304,10 +319,9 @@ test('a worker that takes a frame and says nothing: the stage waits without aski
 
 test('drawing on the page fails: no more frames than the timeline has, its words and its mark still come, and the page can say why', async () => {
   const { st, head, cues } = stage()
-  await turns()
+  await started()
   workers[0]!.onerror!()
-  await turns(200)
-  expect(head.dataset.ink).toBe('plain')
+  await draws(head)
   await play(20)
   penFails = true
   st.settle([1, 1, 1, 0])
@@ -323,11 +337,11 @@ test('a graphics context that is lost while the engine is made is not taken for 
   const lost = new Proxy({}, { get: (_, k) => (k === 'isContextLost' ? () => true : /^[A-Z0-9_]+$/.test(String(k)) ? 1 : k === 'createProgram' || k === 'createShader' ? () => ({}) : () => null), has: () => true })
   gl = () => lost
   const { st, head } = stage()
-  await turns()
+  // An engine that is taken says so in the stage's constructor, and then no worker is ever asked for.
+  await started()
   expect(head.dataset.ink ?? 'none').toBe('none')
-  expect(workers).toHaveLength(1)
   workers[0]!.onmessage!({ data: 'here' })
-  await turns()
+  await draws(head)
   expect(head.dataset).toEqual({ ink: 'plain', inkWhy: 'lost' })
   st.destroy()
 })
