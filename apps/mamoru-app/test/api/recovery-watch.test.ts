@@ -127,6 +127,25 @@ describe('storeRecoveries + alertPending (#512)', () => {
     }
   })
 
+  test('otto/mamoru#613: dropped by a reorganization: off the Home and off the pending ones, its card says that nobody cancelled it, and it opens again if it lands again', async () => {
+    const h = harness(() => T0)
+    const db = h.db as unknown as ReturnType<typeof memoryD1>
+    const { accountKey, address } = (await (await register(h, PASSKEY_A)).json()) as { accountKey: string; address: string }
+    const { user_id } = db.raw.query('SELECT user_id FROM accounts').get() as { user_id: string }
+    const r = recorder()
+    const say = async (o: Partial<Record<string, unknown>>, ms: number) => {
+      await storeRecoveries(db, parsed({ accountKey, safe: address, ...o }), at(ms))
+      await alertPending(db, r.notify, at(ms))
+      return [(db.raw.query('SELECT status FROM recovery_requests_by_module').get() as { status: string }).status, (await pendingRecoveriesOfUser(db, user_id)).length, r.sent.length] as unknown[]
+    }
+    const iso = (ms: number) => at(ms).toISOString()
+    expect(await say({ checkedAt: iso(0) }, 0)).toEqual(['pending', 1, 1])
+    expect(await say({ status: 'dropped', endedAt: iso(300_000) }, 300_000)).toEqual(['dropped', 0, 2])
+    expect([r.sent[1]!.editPostId, r.sent[1]!.chat!.includes('no quedó en la cadena'), /se canceló|cancelada|completada/.test(r.sent[1]!.chat!), r.sent[1]!.telegram!.includes('Nobody cancelled it')]).toEqual(['p1', true, false, true])
+    expect(await say({ checkedAt: iso(600_000) }, 600_000)).toEqual(['pending', 1, 3])
+    expect(await say({ status: 'cancelled', endedAt: iso(900_000) }, 900_000)).toEqual(['cancelled', 0, 4])
+  })
+
   test('an end whose block is final never moves; ours only goes from 0 to 1', async () => {
     const db = memoryD1()
     await storeRecoveries(db, parsed({ ours: true }), at(0))

@@ -32,7 +32,9 @@ const UINT = /^[0-9]{1,20}$/
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/
 const ACCOUNT_KEY = /^[0-9A-Za-z@._-]{1,80}$/
 
-export type RecoveryStatus = 'pending' | 'cancelled' | 'finalized'
+/** `dropped`: a reorganization took the block it was seen in, and it does not wait there. Nobody cancelled it, and what asked for it may still arrive. */
+export type RecoveryStatus = 'pending' | 'cancelled' | 'finalized' | 'dropped'
+const STATUSES: readonly unknown[] = ['pending', 'cancelled', 'finalized', 'dropped'] satisfies RecoveryStatus[]
 
 /** One request as the operator reports it, checked. */
 export type ReportedRecovery = {
@@ -72,7 +74,8 @@ function reported(x: unknown, chainId: number): ReportedRecovery | null {
   const executeAfter = Number(o.executeAfter)
   const startedAt = Number(o.startedAt)
   if (!Number.isSafeInteger(executeAfter) || executeAfter <= 0 || !Number.isSafeInteger(startedAt) || startedAt > executeAfter) return null
-  if (o.status !== 'pending' && o.status !== 'cancelled' && o.status !== 'finalized') return null
+  if (!STATUSES.includes(o.status)) return null
+  const status = o.status as RecoveryStatus
   if (typeof o.firstSeenAt !== 'string' || !ISO.test(o.firstSeenAt) || Number.isNaN(Date.parse(o.firstSeenAt))) return null
   const endedAt = o.endedAt === undefined || o.endedAt === null ? null : typeof o.endedAt === 'string' && ISO.test(o.endedAt) && !Number.isNaN(Date.parse(o.endedAt)) ? o.endedAt : undefined
   if (endedAt === undefined) return null
@@ -80,7 +83,7 @@ function reported(x: unknown, chainId: number): ReportedRecovery | null {
   if (typeof o.ours !== 'boolean') return null
   const checkedAt = o.checkedAt === undefined || o.checkedAt === null ? null : isoOrUndefined(o.checkedAt)
   if (checkedAt === undefined) return null
-  return { accountKey: o.accountKey, chainId, safe: o.safe.toLowerCase(), module: module.toLowerCase(), newOwners: (o.newOwners as string[]).map((a) => a.toLowerCase()), executeAfter, startedAt, status: o.status, firstSeenAt: o.firstSeenAt, final: o.status !== 'pending' && o.final === true, endedAt, ours: o.ours, checkedAt }
+  return { accountKey: o.accountKey, chainId, safe: o.safe.toLowerCase(), module: module.toLowerCase(), newOwners: (o.newOwners as string[]).map((a) => a.toLowerCase()), executeAfter, startedAt, status, firstSeenAt: o.firstSeenAt, final: o.status !== 'pending' && o.final === true, endedAt, ours: o.ours, checkedAt }
 }
 
 /** GET /recoveries's body, checked. `requests` keeps the entries that parse; `dropped` counts the others (a health fault). */
@@ -214,6 +217,12 @@ export function recoveryAlert(row: Pick<RecoveryRow, 'chain_id' | 'safe' | 'acco
     return {
       chat: card('✅', 'Recuperación cancelada', `La recuperación de la cuenta \`${key}\` en ${chain}, iniciada el ${utc(row.started_at)}, se canceló; los dueños no cambiaron.`, facts, 'nada'),
       telegram: `Mamoru: the recovery of account ${key} on ${chain} (started ${utc(row.started_at)}) was cancelled.`,
+    }
+  }
+  if (row.status === 'dropped') {
+    return {
+      chat: card('↩️', 'Recuperación que no quedó en la cadena', `La recuperación de la cuenta \`${key}\` en ${chain}, iniciada el ${utc(row.started_at)}, ya no está en la cadena: una reorganización quitó su bloque. Nadie la canceló y puede volver a entrar.`, facts, 'nada, si vuelve a entrar este aviso cambia'),
+      telegram: `Mamoru: the recovery of account ${key} on ${chain} (started ${utc(row.started_at)}) is no longer on chain: a reorganization took its block. Nobody cancelled it, and it can land again.`,
     }
   }
   return {

@@ -12,10 +12,11 @@ import { startForkProxy } from '../../../packages/scenarios/proxy/index.ts'
 import { assertLabChainId, assertNoKeyInArgv, sanitizedEnv } from '../../../packages/scenarios/fork/anvil.ts'
 import type { SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
 
-export type ForkChain = { name: string; env: string; fallback: string; registry: Registry; labChainId: number }
-export const FORK_BASE: ForkChain = { name: 'Base', env: 'BASE_FORK_RPC_URL', fallback: 'https://mainnet.base.org', registry: baseRegistry, labChainId: 84_531_337 }
-export const FORK_ETHEREUM: ForkChain = { name: 'Ethereum', env: 'L1_RPC_URL', fallback: 'https://ethereum-rpc.publicnode.com', registry: ethereumRegistry, labChainId: 11_331_337 }
-export const FORK_MONAD: ForkChain = { name: 'Monad', env: 'MONAD_RPC_URL', fallback: 'https://rpc.monad.xyz', registry: monadRegistry, labChainId: 14_331_337 }
+/** `blockTimeMs`: of the chain the fork is of. The lab chain id has none, and what the relay looks back is in seconds. */
+export type ForkChain = { name: string; env: string; fallback: string; registry: Registry; labChainId: number; blockTimeMs: number }
+export const FORK_BASE: ForkChain = { name: 'Base', env: 'BASE_FORK_RPC_URL', fallback: 'https://mainnet.base.org', registry: baseRegistry, labChainId: 84_531_337, blockTimeMs: 200 }
+export const FORK_ETHEREUM: ForkChain = { name: 'Ethereum', env: 'L1_RPC_URL', fallback: 'https://ethereum-rpc.publicnode.com', registry: ethereumRegistry, labChainId: 11_331_337, blockTimeMs: 12_000 }
+export const FORK_MONAD: ForkChain = { name: 'Monad', env: 'MONAD_RPC_URL', fallback: 'https://rpc.monad.xyz', registry: monadRegistry, labChainId: 14_331_337, blockTimeMs: 300 }
 
 /** anvil's first dev account (public test key). */
 const relayerKey = privateKeyToAccount('0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80')
@@ -78,7 +79,8 @@ export async function startFork(chain: ForkChain) {
     const { receipt } = await send(call)
     return getAddress(parseEventLogs({ abi: safeProxyFactoryAbi, logs: receipt.logs, eventName: 'ProxyCreation' })[0]!.args.proxy) as Address
   }
-  return { name: chain.name, chainId, registry, url, pc, relayer: relayerKey.address as Address, rpc, send, read, warp, createAccount, stop }
+  const blocks = (seconds: number) => Math.ceil((seconds * 1000) / chain.blockTimeMs)
+  return { name: chain.name, chainId, registry, blocks, url, pc, relayer: relayerKey.address as Address, rpc, send, read, warp, createAccount, stop }
 }
 
 function der(r: bigint, s: bigint): Uint8Array {

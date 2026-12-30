@@ -69,7 +69,7 @@ for (const chain of [FORK_BASE, FORK_ETHEREUM]) {
 
     beforeAll(async () => {
       fork = await startFork(chain)
-      const deps = { chainId: fork.chainId, registry: later, client: fork.pc, relayer: () => fork.relayer, send: fork.send, witnesses: () => 'none' as const }
+      const deps = { chainId: fork.chainId, registry: later, client: fork.pc, relayer: () => fork.relayer, send: fork.send, blocks: fork.blocks, witnesses: () => 'none' as const }
       guardian = new GuardianRelay(deps)
       recovery = new GuardianRecoveryRelay(deps)
       safe = await fork.createAccount(live, 0x615an, file.address)
