@@ -3264,6 +3264,8 @@ export class Operator {
       .catch(refused)
     // The guardians of one module are read: what a second one holds is not known, so nothing goes by it.
     if (home === 'two-modules') return notOffered('two recovery modules are on at home')
+    // Nothing goes by it, so that Safe is not asked.
+    if (home === 'not-read') throw unread()
     // The file that Safe would be left with: a home that is not made yet has the one of the creation.
     let file = home === 'not-made' ? created : null
     if (typeof home === 'object' && home.guardians.length) {

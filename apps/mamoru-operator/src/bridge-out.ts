@@ -2211,7 +2211,8 @@ export class BridgeOut {
 
   /**
    * otto/mamoru#613: whether this enable stays here: the guardians it leaves there are not the home's any more, or Mamoru may not start there.
-   * It is asked each pass and ops is told once, until it is let go. Not known throws, and is asked again.
+   * It is asked each pass and ops is told once, until it is let go: once that is on the row on disk, and where it cannot be written the next
+   * pass tries again. Not known throws, and is asked again.
    */
   private async resendHeld(accountKey: string, c: StoredSibling): Promise<boolean> {
     const why = await this.siblingGuardians({ accountKey }, { made: true, nonce: BigInt(c.safeNonce) }).then(
@@ -2221,13 +2222,16 @@ export class BridgeOut {
         throw e
       },
     )
-    if (!why && c.held) {
-      delete c.held
-      this.save()
-    } else if (why && !c.held) {
-      c.held = true
-      logErr(`[alert] bridge-out sibling ${accountKey.slice(0, 8)}: the enable of ${c.safe} is not sent again: ${why}`, undefined)
-      this.save()
+    if (!!why !== !!c.held) {
+      const row = (held: boolean) => void (held ? (c.held = true) : delete c.held)
+      row(!!why)
+      try {
+        this.save()
+      } catch (e) {
+        row(!why)
+        throw e
+      }
+      if (why) logErr(`[alert] bridge-out sibling ${accountKey.slice(0, 8)}: the enable of ${c.safe} is not sent again: ${why}`, undefined)
     }
     return !!why
   }

@@ -307,6 +307,15 @@ describe('one-authorization prepares are rebuilt by the Worker (#311)', () => {
       expect(await asked(adding({ ...back, add: [FILE] }), { created: LEFT, holds: holds(FILE), there: holds() })).toEqual(OK)
     })
 
+    test('one that signs a later nonce is there: providers that find no Safe have not read it, and it does not start as it was created', async () => {
+      const later = (b: AccountRow) => ({ ...sibling(b), safeNonce: '1' })
+      const there = guardianFollow(held(), held(FILE), null, registryFor(1))
+      expect(await asked(adding(there, later), { holds: holds(FILE), there: holds() })).toEqual(OK)
+      for (const named of [change([FILE]), there, null]) expect([named, await asked(adding(named, later), { holds: holds(FILE), there: 'none' })]).toEqual([named, UNREAD])
+      // The home says for itself whether it is made.
+      expect(await asked(adding(null, later), { created: LEFT, holds: 'none', there: holds(LEFT) })).toEqual(OK)
+    })
+
     test('a Safe that cannot be read, or of which two nodes say different things: nothing is passed on, with or without a change in it', async () => {
       for (const named of [change([FILE]), null])
         for (const reads of [{ holds: null }, { holds: holds(FILE), there: null }, { holds: holds(FILE), second: { holds: holds() } }, { holds: holds(FILE), second: { there: holds(OTHER) } }] as Reads[]) expect([named, reads, await asked(adding(named), reads)]).toEqual([named, reads, UNREAD])
