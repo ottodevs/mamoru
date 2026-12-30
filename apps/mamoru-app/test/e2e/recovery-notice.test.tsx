@@ -102,6 +102,7 @@ describe('what the band shows after a cancel from the page', () => {
   })
   test('from a Worker before a rollback, which names no module: shown, and told apart by the date (#613)', () => {
     const [old, later] = [base, again].map(({ module: _, ...r }) => r as RecoveryRequestView)
+    expect(() => recoveryBand([old!, later!], [{ ...done, request: old! }], at + 1_000)).not.toThrow()
     expect(recoveryBand([old!, later!], [{ ...done, request: old! }], at + 1_000)).toEqual({ waiting: [later!], off: [] })
     expect(toldBy([done], [later!])).toEqual([{ ...done, told: true }])
   })

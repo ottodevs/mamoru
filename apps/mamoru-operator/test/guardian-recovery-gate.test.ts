@@ -2717,6 +2717,10 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
       late.min = 0
       const told = failing({ reported: 'unsaid', toldAt: ago(0) })
       expect([await told.pass(60), await told.pass(day - 1), await told.pass(day), await told.pass(day + 1)]).toEqual([[], [], [failed], []])
+      // With a finalize of ours that is late as well: its own report says nothing beside that one, and keeps none of its days.
+      late.min = 0
+      const both_ = failing({ reported: 'unsaid', toldAt: ago(0), finalize: { txs: [FINALIZE], from: RELAYER, nonce: NONCE, at: ago(120) } })
+      expect([await both_.pass(0), await both_.pass(60), await both_.pass(day), await both_.pass(day + 1)]).toEqual([[], [], [failed], []])
       // No event says it on the first pass of a day in which it was due anyway: told once.
       const once = quiet({ witnesses: [{ operator: 'one' }, { operator: 'two' }] }, { unknownAt: ago(0), toldAt: ago(0) })
       late.min = 0
