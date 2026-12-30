@@ -153,6 +153,8 @@ try {
   class ForkPimlico implements Erc20Paymaster {
     readonly name = 'fork-pimlico'
     tamper: Tamper = {}
+    /** One expiry for what is signed and what is sent: a second may pass between the two. */
+    private until = Math.floor(Date.now() / 1000) + 3600
     readonly quoted: GasPrice = { paymaster: pm, token: L1_USDC, exchangeRate: rate, postOpGas: 60_000n }
     private config(sig: Hex): Hex {
       const t = this.tamper
@@ -160,7 +162,7 @@ try {
       return concat([
         numberToHex((1 << 1) | 1, { size: 1 }), // ERC-20 mode, any bundler
         numberToHex(flags, { size: 1 }),
-        numberToHex(Math.floor(Date.now() / 1000) + 3600, { size: 6 }),
+        numberToHex(this.until, { size: 6 }),
         numberToHex(0, { size: 6 }),
         L1_USDC,
         numberToHex(this.quoted.postOpGas, { size: 16 }),
@@ -181,6 +183,7 @@ try {
       return this.fields(this.config(`0x${'11'.repeat(65)}`))
     }
     async data(op: UserOperation<'0.7'>) {
+      this.until = Math.floor(Date.now() / 1000) + 3600
       const draft = { ...op, ...this.fields(this.config(`0x${'11'.repeat(65)}`)) }
       const hash = await l1.readContract({ address: pm, abi: pmAbi, functionName: 'getHash', args: [1, toPackedUserOperation(draft)] })
       const sig = await PM_SIGNER.signMessage({ message: { raw: hash } })
