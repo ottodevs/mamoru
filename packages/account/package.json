@@ -22,6 +22,7 @@
     "./guardian/remote": "./guardian/remote.ts",
     "./guardian/recovery": "./guardian/recovery.ts",
     "./guardian/recovery-every": "./guardian/recovery-every.ts",
+    "./guardian/recovery-alone": "./guardian/recovery-alone.ts",
     "./passkey-owner": "./passkey-owner/index.ts",
     "./security": "./security/index.ts",
     "./team-safe": "./team-safe/index.ts",

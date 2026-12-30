@@ -1,7 +1,7 @@
 // The world of the tests of a recovery on every Safe of an account (otto/mamoru#613): the two operators that keep it, which speak over
 // their real routes, over three networks that each keep their own Safe, module and blocks. The fork test gives them real ones.
 import { spyOn } from 'bun:test'
-import { decodeFunctionData, encodeAbiParameters, encodeEventTopics, encodeFunctionResult, getAddress, isAddressEqual, keccak256, pad, parseAbi, stringToHex, toHex, TransactionNotFoundError, TransactionReceiptNotFoundError, type Hex, type PublicClient } from 'viem'
+import { concat, decodeFunctionData, encodeAbiParameters, encodeEventTopics, encodeFunctionResult, getAddress, isAddressEqual, keccak256, pad, parseAbi, stringToHex, toHex, TransactionNotFoundError, TransactionReceiptNotFoundError, type Hex, type PublicClient } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { AccountContext, Address, RemoteSpec } from '@mamoru/domain'
 import { address, baseRegistry, monadRegistry, safeAbi } from '@mamoru/registry'
@@ -9,6 +9,7 @@ import { liveWmonUsdcMonadV6, POLICIES } from '@mamoru/policy'
 import { safeTxHashOf } from '@mamoru/account/backup-owner'
 import { recoveryTypedData, RECOVERY_MODULE, socialRecoveryModuleAbi } from '@mamoru/account/guardian'
 import { recoveryPasskeyOwner } from '@mamoru/account/guardian/recovery'
+import { aloneRecoveryMessage, type AloneRecovery } from '@mamoru/account/guardian/recovery-alone'
 import { everyRecoveryMessage, type RecoveryTargets } from '@mamoru/account/guardian/recovery-every'
 import { accountSetup, counterfactualAddress } from '@mamoru/account/recovery'
 import { remoteInput, remoteSafe } from '@mamoru/account/remote'
@@ -47,18 +48,18 @@ export const callsOf = (tx: { to: Address; data: Hex }): { target: Address; allo
   isAddressEqual(tx.to, address('Multicall3', baseRegistry)) ? [...decodeFunctionData({ abi: aggregateAbi, data: tx.data }).args[0]] : [{ target: tx.to, allowFailure: false, callData: tx.data }]
 
 /** What the module says of a finalize. */
-const finalizedLog = (safe: Address, owner: Address, nonce: bigint) => ({
+const finalizedLog = (safe: Address, owners: readonly Address[], threshold: bigint, nonce: bigint) => ({
   address: RECOVERY_MODULE,
-  topics: [...encodeEventTopics({ abi: socialRecoveryModuleAbi, eventName: 'RecoveryFinalized' }), pad(safe), keccak256(pad(owner))],
-  data: encodeAbiParameters([{ type: 'uint256' }, { type: 'uint256' }], [1n, nonce]),
+  topics: [...encodeEventTopics({ abi: socialRecoveryModuleAbi, eventName: 'RecoveryFinalized' }), pad(safe), keccak256(concat(owners.map((o) => pad(o))))],
+  data: encodeAbiParameters([{ type: 'uint256' }, { type: 'uint256' }], [threshold, nonce]),
 })
 
 export type Net = ReturnType<typeof network>
 /** One network with one Safe of the account. */
 export function network(chainId: 8453 | 1 | 143, safe: Address) {
   const n = {
-    chainId, safe, now: BigInt(Math.floor(Date.now() / 1000)), head: 1_000n, final: 990n, /** When the final block is from. */ finalAt: BigInt(Math.floor(Date.now() / 1000)), down: false, code: true, factory: true, money: 0n, noBalance: false, modules: [RECOVERY_MODULE] as Address[],
-    owners: [SIGNER] as Address[], guardians: [FILE] as Address[], threshold: 1n, nonce: 0n, /** Of the Safe itself; `nonce` is the module's. */ safeNonce: 0n, request: null as { newOwners: Address[]; executeAfter: bigint } | null, /** The nonce the file signed its request with. */ signedFor: 0n,
+    chainId, safe, now: BigInt(Math.floor(Date.now() / 1000)), head: 1_000n, final: 990n, /** When the final block is from. */ finalAt: BigInt(Math.floor(Date.now() / 1000)), down: false, code: true, factory: true, money: 0n, noBalance: false, /** Those with no code there. */ bare: [] as Address[], modules: [RECOVERY_MODULE] as Address[],
+    owners: [SIGNER] as Address[], guardians: [FILE] as Address[], threshold: 1n, nonce: 0n, /** Of the Safe itself; `nonce` is the module's. */ safeNonce: 0n, /** How many of its owners sign. */ needs: 1n, request: null as { newOwners: Address[]; executeAfter: bigint; newThreshold?: bigint } | null, /** The nonce the file signed its request with. */ signedFor: 0n,
     /** What becomes of a transaction: mined; nowhere, its answer lost; mined, its answer lost; refused before it leaves; still in the pool; mined after something else took its nonce. */
     sends: 'mined' as 'mined' | 'lost' | 'late' | 'refused' | 'pool' | 'reverted', simulates: true,
     sent: [] as Hex[], /** What each of them was. */ txs: [] as { to: Address; data: Hex }[], pool: new Set<Hex>(),
@@ -69,7 +70,7 @@ export function network(chainId: 8453 | 1 | 143, safe: Address) {
   const up = () => {
     if (n.down) throw new Error('HTTP 503')
   }
-  type Held = Pick<typeof n, 'owners' | 'guardians' | 'threshold' | 'nonce' | 'request' | 'modules'>
+  type Held = Pick<typeof n, 'needs' | 'owners' | 'guardians' | 'threshold' | 'nonce' | 'request' | 'modules'>
   /** What the Safe held in every block under this one; from the last of them on, what `n` says. */
   const before: { under: bigint; held: Held }[] = []
   const heldAt = (hash?: Hex): Held => (hash && before.find((b) => (BigInt(hash) & ((1n << 64n) - 1n)) < b.under)?.held) || n
@@ -83,7 +84,7 @@ export function network(chainId: 8453 | 1 | 143, safe: Address) {
       return { number, hash: hashOf(number), timestamp: a?.blockTag === 'finalized' ? finalAt : n.now }
     },
     getBlockNumber: async () => n.head,
-    getCode: async ({ address: a }: { address: Address }) => (up(), isAddressEqual(a, safe) && !n.code ? undefined : (recoveryModuleCode(a) ?? '0x6080')),
+    getCode: async ({ address: a }: { address: Address }) => (up(), (isAddressEqual(a, safe) && !n.code) || n.bare.some((b) => isAddressEqual(a, b)) ? undefined : (recoveryModuleCode(a) ?? '0x6080')),
     getBalance: async () => (up(), n.noBalance ? Promise.reject(new Error('HTTP 503')) : n.money),
     getTransactionCount: async () => n.sent.length,
     getTransactionReceipt: async ({ hash }: { hash: Hex }) => receipts.get(hash) ?? Promise.reject(new TransactionReceiptNotFoundError({ hash })),
@@ -102,7 +103,7 @@ export function network(chainId: 8453 | 1 | 143, safe: Address) {
       const h = { ...heldAt(blockHash), ...sees() }
       switch (functionName) {
         case 'getOwners': return h.owners
-        case 'getThreshold': return 1n
+        case 'getThreshold': return h.needs
         case 'nonce': return isAddressEqual(of, safe) ? n.safeNonce : h.nonce
         case 'getModulesPaginated': return [h.modules, '0x0000000000000000000000000000000000000001']
         case 'getStorageAt': return pad('0x00', { size: 32 })
@@ -128,8 +129,8 @@ export function network(chainId: 8453 | 1 | 143, safe: Address) {
   /** One block more, with what it changes. */
   const mine = (change: Partial<Held>) => {
     n.head += 1n
-    const { owners, guardians, threshold, nonce, request, modules } = n
-    before.push({ under: n.head, held: { owners, guardians, threshold, nonce, request, modules } })
+    const { needs, owners, guardians, threshold, nonce, request, modules } = n
+    before.push({ under: n.head, held: { needs, owners, guardians, threshold, nonce, request, modules } })
     Object.assign(n, change)
   }
   /** An owner cancels the request that waits; the module says so. */
@@ -161,8 +162,10 @@ export function network(chainId: 8453 | 1 | 143, safe: Address) {
     }
     // One that waits with its time over is finalized by it; anything else it sends is a request.
     const done = n.request && n.request.executeAfter <= n.now && n.sends !== 'reverted' ? n.request : null
-    mine(done ? { owners: done.newOwners, request: null } : { nonce: n.nonce + 1n, ...(n.sends === 'reverted' ? {} : { request: { newOwners: [K3], executeAfter: n.now + BigInt(WEEK) } }) })
-    const receipt = { status: n.sends === 'reverted' ? 'reverted' : 'success', transactionHash: hash, blockNumber: n.head, blockHash: hashOf(n.head), logs: done ? [finalizedLog(safe, done.newOwners[0]!, n.nonce - 1n)] : [] }
+    const asks = done || n.sends === 'reverted' ? undefined : decodeFunctionData({ abi: socialRecoveryModuleAbi, data: calls[0]!.callData })
+    const [, newOwners, newThreshold] = (asks?.functionName === 'multiConfirmRecovery' ? asks.args : []) as readonly [Address?, Address[]?, bigint?]
+    mine(done ? { owners: done.newOwners, needs: done.newThreshold ?? 1n, request: null } : { nonce: n.nonce + 1n, ...(newOwners ? { request: { newOwners, newThreshold: newThreshold!, executeAfter: n.now + BigInt(WEEK) } } : {}) })
+    const receipt = { status: n.sends === 'reverted' ? 'reverted' : 'success', transactionHash: hash, blockNumber: n.head, blockHash: hashOf(n.head), logs: done ? [finalizedLog(safe, done.newOwners, done.newThreshold ?? 1n, n.nonce - 1n)] : [] }
     receipts.set(hash, receipt)
     if (n.sends === 'late') throw new Error('the answer was lost')
     return { hash, receipt }
@@ -299,6 +302,18 @@ export async function asks(list: RecoveryTargets, over: { account?: Address; key
       }),
   )
   return { guardian: key.address, newPasskey: words(pass), proof: { message, signature: await key.signMessage({ message }) }, nonce: said.nonce, issuedAt: said.issuedAt, domain: said.domain, requests }
+}
+
+let alones = 0
+/** What the browser sends for one Safe alone, once the file signed it. */
+export async function asksAlone(a: AloneRecovery, passkeys: { x: Hex; y: Hex }[], over: { nonce?: string; request?: Partial<AloneRecovery>; key?: typeof file } = {}) {
+  const key = over.key ?? file
+  const said = { domain: 'app.mamoru.lol', account: HOME, guardian: key.address as Address, nonce: over.nonce ?? `alone-${String(++alones).padStart(14, '0')}`, issuedAt: new Date(Date.now()).toISOString() }
+  const message = aloneRecoveryMessage({ ...said, ...a })
+  const r = { ...a, ...over.request }
+  const signature = await key.signTypedData(recoveryTypedData({ chainId: r.target.chainId, safe: r.target.safe, newOwners: r.owners, newThreshold: BigInt(r.threshold), nonce: BigInt(r.target.recoveryNonce), module: r.target.module }))
+  const { account: _account, ...rest } = said
+  return { ...rest, proof: { message, signature: await key.signMessage({ message }) }, ...a, signature: signature as Hex, passkeys }
 }
 export const quietly = async <T>(f: () => Promise<T>): Promise<T> => {
   const spies = [spyOn(console, 'error').mockImplementation(() => {}), spyOn(console, 'log').mockImplementation(() => {})]

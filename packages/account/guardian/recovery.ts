@@ -18,11 +18,17 @@
 //    `finalizeToPasskeyCall` (createSigner again, a no-op when the proxy exists, then `finalizeRecovery`).
 //
 // Pure builders and checks; nothing here signs with a key or sends anything.
-import { encodeAbiParameters, encodeEventTopics, encodeFunctionData, getAddress, isAddress, isAddressEqual, keccak256, pad, parseAbi, recoverMessageAddress, recoverTypedDataAddress, type Hex } from 'viem'
+import { concat, encodeAbiParameters, encodeEventTopics, encodeFunctionData, getAddress, isAddress, isAddressEqual, keccak256, pad, parseAbi, recoverMessageAddress, recoverTypedDataAddress, type Hex } from 'viem'
 import type { Address } from '@mamoru/domain'
 import { address, baseRegistry, type Registry } from '@mamoru/registry'
 import { createSignerCall, passkeyOwner, type PasskeyOwner } from '../passkey-owner/index.ts'
+import type { OwnerSet } from './recovery-alone.ts'
 import { checkPasskey, finalizeRecoveryCall, GuardianError, recoveryRequestCall, recoveryTypedData, socialRecoveryModuleAbi, waitText, type GuardianRead, type RecoveryRequest } from './index.ts'
+
+/** Who a recovery leaves a Safe with: a new passkey alone, or the owners of the account's home in the order that the file signed (RC-37). */
+export type NewOwners = Address | OwnerSet
+const setOf = (to: NewOwners): OwnerSet => (typeof to === 'string' ? { owners: [to], threshold: 1 } : to)
+const inOrder = (a: readonly Address[], b: readonly Address[]) => a.length === b.length && a.every((o, i) => isAddressEqual(o, b[i]!))
 
 /** How long the file's signed request text is good for (the Worker's challenge lives as long). */
 export const RECOVERY_PROOF_MAX_AGE_MS = 10 * 60_000
@@ -108,10 +114,11 @@ export async function verifyRecoveryRequestProof(proof: { message: unknown; sign
 }
 
 /** Who signed the module's EIP-712 request for these parameters (an EOA: the recovery file). Null when unreadable. */
-export async function recoveryRequestSigner(p: { chainId: number; safe: Address; newOwner: Address; nonce: bigint; module: Address }, signature: Hex): Promise<Address | null> {
+export async function recoveryRequestSigner(p: { chainId: number; safe: Address; newOwner: NewOwners; nonce: bigint; module: Address }, signature: Hex): Promise<Address | null> {
   try {
     if (!/^0x[0-9a-fA-F]{130}$/.test(signature)) return null
-    return await recoverTypedDataAddress({ ...recoveryTypedData({ chainId: p.chainId, safe: p.safe, newOwners: [p.newOwner], nonce: p.nonce, module: p.module }), signature })
+    const { owners, threshold } = setOf(p.newOwner)
+    return await recoverTypedDataAddress({ ...recoveryTypedData({ chainId: p.chainId, safe: p.safe, newOwners: owners, newThreshold: BigInt(threshold), nonce: p.nonce, module: p.module }), signature })
   } catch {
     return null
   }
@@ -129,43 +136,66 @@ const aggregate = (registry: Registry, calls: { to: Address; data: Hex }[]): { t
  * signature], true)` then `createSigner(new passkey)`, through Multicall3, neither allowed to fail. Anyone may send it
  * (both calls are permissionless); the module checks the file's signature itself.
  */
-export function requestToPasskeyCall(p: { chainId: number; safe: Address; owner: PasskeyOwner; guardian: Address; signature: Hex; guardians: readonly Address[]; nonce: bigint; module: Address; registry?: Registry }): { to: Address; data: Hex } {
+export const requestToPasskeyCall = ({ owner, ...p }: Omit<RequestCall, 'to' | 'signers'> & { owner: PasskeyOwner }): { to: Address; data: Hex } => requestToOwnersCall({ ...p, to: owner.address, signers: [owner] })
+
+type RequestCall = { chainId: number; safe: Address; to: NewOwners; signers: readonly PasskeyOwner[]; guardian: Address; signature: Hex; guardians: readonly Address[]; nonce: bigint; module: Address; registry?: Registry }
+
+/** The same for any owners. `signers`: those of them that are passkeys, each made on that chain with it. */
+export function requestToOwnersCall({ to, signers, ...p }: RequestCall): { to: Address; data: Hex } {
   const registry = p.registry ?? baseRegistry
-  checkPasskey(p.owner.webauthn)
-  if (!isAddressEqual(passkeyOwner(p.owner.webauthn.x, p.owner.webauthn.y, registry).address, p.owner.address)) throw new GuardianError('BAD_PASSKEY', 'The new owner is not this passkey.')
-  const request = recoveryRequestCall({ chainId: p.chainId, safe: p.safe, newOwners: [p.owner.address], nonce: p.nonce, guardian: p.guardian, signature: p.signature, guardians: p.guardians, module: p.module, registry })
-  return aggregate(registry, [request, createSignerCall(p.owner.webauthn, registry)])
+  const { owners, threshold } = setOf(to)
+  checkSigners(signers, owners, registry)
+  const request = recoveryRequestCall({ ...p, newOwners: owners, newThreshold: BigInt(threshold), registry })
+  return aggregate(registry, [request, ...signers.map((s) => createSignerCall(s.webauthn, registry))])
+}
+
+function checkSigners(signers: readonly PasskeyOwner[], owners: readonly Address[] | null, registry: Registry): void {
+  for (const { webauthn, address: at } of signers) {
+    checkPasskey(webauthn)
+    if (!isAddressEqual(passkeyOwner(webauthn.x, webauthn.y, registry).address, at) || (owners && !owners.some((o) => isAddressEqual(o, at)))) throw new GuardianError('BAD_PASSKEY', 'The new owner is not this passkey.')
+  }
 }
 
 /** After the wait: `createSigner` (a no-op once the proxy exists) then `finalizeRecovery`, both or neither. */
-export function finalizeToPasskeyCall(safe: Address, module: Address, owner: PasskeyOwner, registry: Registry = baseRegistry): { to: Address; data: Hex } {
-  checkPasskey(owner.webauthn)
-  return aggregate(registry, [createSignerCall(owner.webauthn, registry), finalizeRecoveryCall(safe, module)])
+export const finalizeToPasskeyCall = (safe: Address, module: Address, owner: PasskeyOwner, registry: Registry = baseRegistry): { to: Address; data: Hex } => finalizeWithSignersCall(safe, module, [owner], registry)
+
+/** The same for any owners, with those of them that are passkeys. */
+export function finalizeWithSignersCall(safe: Address, module: Address, signers: readonly PasskeyOwner[], registry: Registry = baseRegistry): { to: Address; data: Hex } {
+  checkSigners(signers, null, registry)
+  return aggregate(registry, [...signers.map((s) => createSignerCall(s.webauthn, registry)), finalizeRecoveryCall(safe, module)])
 }
 
 /**
- * The logs of a finalize say that `module` left this Safe with this one owner, threshold 1, by the request signed with
+ * The logs of a finalize say that `module` left this Safe with these owners (one alone: threshold 1), by the request signed with
  * `nonce`: it says so once it changed the owners. True of the block that holds the transaction whatever is done to the Safe
  * after it, in that block too, and needs no state of that block.
  */
-export function finalizedToPasskey(logs: readonly { address: Address; topics: readonly Hex[]; data: Hex }[], safe: Address, owner: Address, nonce: bigint, module: Address): boolean {
+export function finalizedToPasskey(logs: readonly { address: Address; topics: readonly Hex[]; data: Hex }[], safe: Address, to: NewOwners, nonce: bigint, module: Address): boolean {
+  const { owners, threshold } = setOf(to)
   const [event] = encodeEventTopics({ abi: socialRecoveryModuleAbi, eventName: 'RecoveryFinalized' })
   // An indexed array is in the topics as the hash of its elements, each in one word.
-  const topics = [event, pad(safe), keccak256(pad(owner))].map((t) => String(t).toLowerCase())
+  const topics = [event, pad(safe), keccak256(concat(owners.map((o) => pad(o))))].map((t) => String(t).toLowerCase())
   // The threshold and the nonce of the request.
-  const data = encodeAbiParameters([{ type: 'uint256' }, { type: 'uint256' }], [1n, nonce])
+  const data = encodeAbiParameters([{ type: 'uint256' }, { type: 'uint256' }], [BigInt(threshold), nonce])
   return logs.some((l) => isAddressEqual(l.address, module) && l.topics.length === 3 && topics.every((t, i) => l.topics[i]!.toLowerCase() === t) && l.data.toLowerCase() === data)
 }
 
-/** The pending request is exactly the one for this owner: one new owner, threshold 1. */
-export function isRequestFor(request: RecoveryRequest | null, owner: Address): boolean {
-  return !!request && request.newOwners.length === 1 && isAddressEqual(request.newOwners[0]!, owner) && request.newThreshold === 1n
+/** The pending request is exactly the one for these owners, in the order that was signed; for one alone, threshold 1. */
+export function isRequestFor(request: RecoveryRequest | null, to: NewOwners): boolean {
+  const { owners, threshold } = setOf(to)
+  return !!request && inOrder(request.newOwners, owners) && request.newThreshold === BigInt(threshold)
+}
+
+/** The Safe has these owners and no other, in any order, and as many of them sign. */
+export function hasOwners(r: { owners: readonly Address[]; threshold: bigint }, to: NewOwners): boolean {
+  const { owners, threshold } = setOf(to)
+  return r.threshold === BigInt(threshold) && r.owners.length === owners.length && owners.every((o) => r.owners.some((x) => isAddressEqual(o, x)))
 }
 
 export type RecoveryPlan =
-  /** The owner set is exactly [the new passkey], threshold 1: the recovery is done here. */
+  /** The owner set is exactly the new one: the recovery is done here. */
   | { kind: 'done' }
-  /** No request and the passkey is not the owner: cancelled (or never landed). */
+  /** No request and those are not the owners: cancelled (or never landed). */
   | { kind: 'none' }
   /** Our request, still in its wait. */
   | { kind: 'wait'; executeAfter: bigint }
@@ -175,11 +205,11 @@ export type RecoveryPlan =
   | { kind: 'foreign'; newOwners: Address[]; executeAfter: bigint }
 
 /** What the operator does next for one Safe and one recovery, from a fresh read and the chain's `now` (seconds). */
-export function planRecovery(r: Extract<GuardianRead, { kind: 'safe' }>, owner: Address, now: bigint): RecoveryPlan {
-  if (r.owners.length === 1 && isAddressEqual(r.owners[0]!, owner) && r.threshold === 1n) return { kind: 'done' }
+export function planRecovery(r: Extract<GuardianRead, { kind: 'safe' }>, to: NewOwners, now: bigint): RecoveryPlan {
+  if (hasOwners(r, to)) return { kind: 'done' }
   const req = r.request
   if (!req) return { kind: 'none' }
-  if (!isRequestFor(req, owner)) return { kind: 'foreign', newOwners: req.newOwners, executeAfter: req.executeAfter }
+  if (!isRequestFor(req, to)) return { kind: 'foreign', newOwners: req.newOwners, executeAfter: req.executeAfter }
   return now >= req.executeAfter ? { kind: 'finalize', executeAfter: req.executeAfter } : { kind: 'wait', executeAfter: req.executeAfter }
 }
 

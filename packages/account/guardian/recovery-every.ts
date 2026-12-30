@@ -34,6 +34,14 @@ export type RecoveryTargets = { targets: RecoveryTarget[]; leftOut: RecoveryLeft
 
 const REASONS: readonly LeftOutWhy[] = ['no-file', 'no-passkey-signer', 'not-deployed']
 
+/** One target as it travels. Null: not a recovery module of that network, not the wait that it has, or no nonce. */
+export function recoveryTargetAt(at: { chainId: SafeChainId; safe: Address }, x: Record<string, unknown> | null): RecoveryTarget | null {
+  const module = addressOrNull(x?.module)
+  const pin = module && recoveryModulePin(module, registryFor(at.chainId))
+  if (!pin || x!.waitSeconds !== pin.waitSeconds || typeof x!.recoveryNonce !== 'string' || !/^[0-9]{1,30}$/.test(x!.recoveryNonce)) return null
+  return { ...at, module: pin.address, waitSeconds: pin.waitSeconds, recoveryNonce: x!.recoveryNonce }
+}
+
 /**
  * The list as it travels, for whoever gives it on or signs from it: null when it is not one. The home is the first target and is the
  * account; the Safe on Ethereum has the account's address; no Safe is named twice; each module is a recovery module of its network and
@@ -53,10 +61,9 @@ export function recoveryTargetsOf(raw: unknown, account: Address): RecoveryTarge
   const targets: RecoveryTarget[] = []
   for (const x of r.targets as (Record<string, unknown> | null)[]) {
     const at = place(x)
-    const module = addressOrNull(x?.module)
-    const pin = at && module && recoveryModulePin(module, registryFor(at.chainId))
-    if (!pin || x!.waitSeconds !== pin.waitSeconds || typeof x!.recoveryNonce !== 'string' || !/^[0-9]{1,30}$/.test(x!.recoveryNonce)) return null
-    targets.push({ ...at, module: pin.address, waitSeconds: pin.waitSeconds, recoveryNonce: x!.recoveryNonce })
+    const target = at && recoveryTargetAt(at, x)
+    if (!target) return null
+    targets.push(target)
   }
   if (targets[0]!.chainId !== 8453 || !isAddressEqual(targets[0]!.safe, account)) return null
   const leftOut: RecoveryLeftOut[] = []
@@ -73,7 +80,7 @@ const NONCE = /^[A-Za-z0-9_-]{16,64}$/
 const bad = (why: string): never => {
   throw new GuardianError('BAD_OWNERS', why)
 }
-const checkSite = (t: { domain: string; nonce: string }) => {
+export const checkSite = (t: { domain: string; nonce: string }) => {
   if (!DOMAIN.test(t.domain)) bad('bad domain')
   if (!NONCE.test(t.nonce)) bad('bad nonce')
 }
@@ -130,7 +137,7 @@ export function everyRecoveryMessage(t: EveryRecoveryText): string {
 }
 
 /** `message` is exactly `want()`, it is recent and `guardian` signed it. Throws GuardianError('BAD_GUARDIAN') otherwise. */
-async function verify(proof: { message: unknown; signature: unknown }, want: () => string, t: { guardian: Address; issuedAt: string }, now: number): Promise<void> {
+export async function verifyText(proof: { message: unknown; signature: unknown }, want: () => string, t: { guardian: Address; issuedAt: string }, now: number): Promise<void> {
   const refuse = (why: string): never => {
     throw new GuardianError('BAD_GUARDIAN', why)
   }
@@ -148,5 +155,5 @@ async function verify(proof: { message: unknown; signature: unknown }, want: () 
   if (!isAddressEqual(signer, t.guardian)) refuse('The request was not signed by this recovery file.')
 }
 
-export const verifyFileProof = (proof: { message: unknown; signature: unknown }, t: FileProofText, now: number): Promise<void> => verify(proof, () => fileProofMessage(t), t, now)
-export const verifyEveryRecovery = (proof: { message: unknown; signature: unknown }, t: EveryRecoveryText, now: number): Promise<void> => verify(proof, () => everyRecoveryMessage(t), t, now)
+export const verifyFileProof = (proof: { message: unknown; signature: unknown }, t: FileProofText, now: number): Promise<void> => verifyText(proof, () => fileProofMessage(t), t, now)
+export const verifyEveryRecovery = (proof: { message: unknown; signature: unknown }, t: EveryRecoveryText, now: number): Promise<void> => verifyText(proof, () => everyRecoveryMessage(t), t, now)
