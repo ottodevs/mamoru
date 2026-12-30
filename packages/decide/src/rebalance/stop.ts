@@ -32,19 +32,15 @@ export const atTwap = (obs: Observation): Observation => ({ ...obs, pools: obs.p
 
 /**
  * SP-06: the account as the stop reads it, or null when a part of it was not read. At the TWAP. `obs`: without the savings
- * layer (`bucketObs`). A pool the policy does not weigh and the account is not in needs no price, nor does dust of its token:
- * anybody can send that.
+ * layer (`bucketObs`). Only a pool with weight has to have one: anybody can send a token or a position of any other, so with no
+ * TWAP that is counted at the spot price and never keeps the stop from seeing the rest.
  */
 export function stopValueOf(obs: Observation, policy: PolicyVersion): StopValue | null {
   const names = new Set<string>(policy.buckets.flatMap((b) => b.pools))
   const vaults = policy.buckets.flatMap((b) => b.vaults ?? [])
   if (vaults.some((v) => obs.vaultsUnread?.includes(v) || !obs.vaults?.some((x) => x.name === v))) return null
   const savings = policy.savingsAsset
-  const used = (name: string): boolean => {
-    const p = obs.pools.find((x) => x.name === name)
-    return policy.buckets.some((b) => b.pools.includes(name as never) && b.preference > 0) || obs.positions.some((x) => x.pool === name && x.liquidity > 0n) || (!!p && inSavings(p, volatileOf(p, savings), obs.balances[volatileOf(p, savings)] ?? 0n, savings) >= DEFAULT_MIN_ENTRY)
-  }
-  if ([...names].some((name) => used(name) && (obs.pools.find((p) => p.name === name)?.twapTick ?? null) === null)) return null
+  if (policy.buckets.some((b) => b.preference > 0 && b.pools.some((name) => (obs.pools.find((p) => p.name === name)?.twapTick ?? null) === null))) return null
   const priced = atTwap(obs)
   const { total, buckets } = bucketValues(priced, policy, names)
   const pools: StopValue['pools'] = {}
@@ -108,7 +104,7 @@ export type StopState = {
   waits?: true
   /** At this read the pools held more than the limit. */
   over?: true
-  /** `hand` only: how many reads in a row left nothing in the pools, up to two. From the second the share stays at 0. */
+  /** `hand` only: how many reads in a row left nothing in the pools, up to two. From the second it waits for a person. */
   zeros?: 1 | 2
   /** `ema` only: the 7-day average per pool, and whether one was under it since the high. */
   averages?: Record<string, PoolAverage>
@@ -116,6 +112,14 @@ export type StopState = {
 }
 /** `flows`: what came in (over 0) and went out (under 0) since the last step, in order, already in `value`. */
 export type StopRead = StopValue & { now: number; flows: readonly bigint[] }
+
+/** Whether nothing but dust was left at some point of `flows`: from there on it is another account. */
+export function stopEmptied(r: Pick<StopRead, 'value' | 'flows'>, policy: PolicyVersion): boolean {
+  const dust = policy.minEntry ?? DEFAULT_MIN_ENTRY
+  // Priced as now: what there was before each movement.
+  let left = r.value - r.flows.reduce((s, f) => s + f, 0n)
+  return left < dust || r.flows.some((f) => (left += f) < dust)
+}
 
 /** The TWAP of each pool the stop cuts. */
 const upsOf = (r: StopRead, policy: PolicyVersion): [string, number][] => policy.buckets.flatMap((b) => (isVolatile(b) && b.preference > 0 && r.pools[b.pools[0]!] ? [[b.pools[0]!, r.pools[b.pools[0]!]!.up] as [string, number]] : []))
@@ -136,20 +140,16 @@ export const movedHigh = (high: bigint, before: bigint, after: bigint): bigint =
  * SP-06, SP-08: the high after this read. Money in or out moves it in proportion. It starts again from the current value when
  * that is over it, when there is none, when the account was emptied on the way (what a dust remainder lost says nothing of
  * the next deposit), and when `reentry` or `rearmAt` says so. `low`: the value this read and the one before agree on. Only that
- * makes a high: a price read too high once would make one that the next read has fallen from.
+ * makes a high: a price read too high once would make one that the next read has fallen from. After two zeros of `hand` no
+ * value makes one: only `rearmAt`, or an account that was emptied.
  */
 function highStep(prev: StopState | null, r: StopRead, low: bigint, policy: PolicyVersion, stop: Stop): Omit<StopState, 'share' | 'selling' | 'waits' | 'over' | 'zeros' | 'seen'> & { fresh: 'start' | 'again' | null } {
   const ups = upsOf(r, policy)
   const averages = stop.reentry === 'ema' ? averagesOf(prev?.averages, r.now, ups) : undefined
   const fresh = (how: 'start' | 'again') => ({ high: low, since: r.now, fresh: how, ...(averages ? { averages } : {}) })
-  const dust = policy.minEntry ?? DEFAULT_MIN_ENTRY
-  // Priced as now: what there was before each movement.
-  let left = r.value - r.flows.reduce((s, f) => s + f, 0n)
-  const before = left
-  const emptied = left < dust || r.flows.some((f) => (left += f) < dust)
-  if (!prev || prev.high <= 0n || emptied) return fresh('start')
-  const high = r.flows.length ? movedHigh(prev.high, before, r.value) : prev.high
-  if (low >= high) return fresh('again')
+  if (!prev || prev.high <= 0n || stopEmptied(r, policy)) return fresh('start')
+  const high = r.flows.length ? movedHigh(prev.high, r.value - r.flows.reduce((s, f) => s + f, 0n), r.value) : prev.high
+  if (low >= high && prev.zeros !== 2) return fresh('again')
   if (stop.rearmAt !== undefined && prev.since < stop.rearmAt && r.now >= stop.rearmAt) return fresh('again')
   if (typeof stop.reentry === 'object' && r.now - prev.since >= stop.reentry.decayDays * DAY) return fresh('again')
   if (!averages) return { high, since: prev.since, fresh: null }
@@ -167,8 +167,8 @@ function highStep(prev: StopState | null, r: StopRead, low: bigint, policy: Poli
  * SP-05: the state after this read. The share goes down as soon as the limit is 1/20 under it. It goes up only once the limit
  * of two reads in a row is that much over the next step, so neither a price at an edge nor one read too high flips it; a new
  * high takes it to its own step. `hand`: after two reads in a row that leave it at 0 it does not move until the high starts
- * again. The pools are sold to their target when the share went down, and when they hold that much over the limit at two reads
- * in a row however they got there: it is no fall that did it, and a price read too high does.
+ * again (`highStep`). The pools are sold to their target when the share went down, and when they hold that much over the limit
+ * at two reads in a row however they got there: it is no fall that did it, and a price read too high does.
  */
 export function stopStep(prev: StopState | null, r: StopRead, policy: PolicyVersion, stop: Stop): StopState {
   // What this read and the last one agree on, with the money that moved in proportion, as the high.

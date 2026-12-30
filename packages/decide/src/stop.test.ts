@@ -521,17 +521,20 @@ describe('where it stands is not known (SP-07): only the way out is proposed', (
     expect(decide({ ...o, intents: { paused: true, exitRequested: false } }, ON).reason).toBe('DECIDE_PAUSED')
   })
 
-  test('a vault or a TWAP that was not read leaves no value; the TWAP of a pool nobody uses does not matter', () => {
+  test('a vault or the TWAP of a pool with weight that was not read leaves no value; any other pool counts at its spot price without one', () => {
     const o = account(500n, 250n)
     expect(stopValueOf({ ...o, vaults: o.vaults!.slice(1), vaultsUnread: ['vault:gtUSDCp'] }, ON)).toBeNull()
     const noTwap = (x: Observation, name: string): Observation => ({ ...x, pools: x.pools.map((p) => (p.name === name ? { ...p, twapTick: null } : p)) })
     expect(stopValueOf(noTwap(o, WETH.name), ON)).toBeNull()
     expect(stopValueOf(noTwap(o, POOLS[0]!.name), ON)!.value).toBe(valueOf(o).value)
-    // Nor does a unit of it that somebody sent; what is worth something needs its price.
-    const sent = (usdt: bigint) => noTwap({ ...o, balances: { ...o.balances, USDT: usdt } }, POOLS[0]!.name)
-    expect(stopValueOf(sent(90_000n), ON)).not.toBeNull()
-    expect(stopValueOf(sent(110_000n), ON)).toBeNull()
-    expect(stopValueOf(noTwap({ ...o, positions: [...o.positions, position(POOLS[0]!, 9n, 100n * USDC)] }, POOLS[0]!.name), ON)).toBeNull()
+    // Anybody can send some of its token, or a position in it.
+    for (const usdt of [90_000n, 110_000n, 500n * USDC]) {
+      const sent = { ...o, balances: { ...o.balances, USDT: usdt } }
+      expect(stopValueOf(noTwap(sent, POOLS[0]!.name), ON)!.value).toBe(valueOf(sent).value)
+    }
+    const given = { ...o, positions: [...o.positions, position(POOLS[0]!, 9n, 100n * USDC)] }
+    const bare = stopValueOf(noTwap(given, POOLS[0]!.name), ON)!
+    expect([bare.value, bare.volatile, bare.pools[POOLS[0]!.name]]).toEqual([valueOf(given).value, valueOf(o).volatile, undefined])
   })
 })
 
@@ -632,6 +635,16 @@ describe('the way back in (SP-08)', () => {
     expect(stopStep(high(1_000n, 0), read(0, 880n), ON, { ...STOP, reentry: { decayDays: 30 } }).share).toBe(1000)
     // One that did not go out whole follows its value.
     expect(stopStep(high(1_000n, 500), read(90, 900n), ON, STOP).share).toBe(2000)
+  })
+
+  test('`hand`: after two zeros no value lets it back in, only somebody or an account that was emptied; after one it does', () => {
+    const at = (s: StopState, stop: Stop = STOP, flows: bigint[] = []) => [1, 2, 3].reduce((x, d) => stopStep(x, { ...read(d, 1_200n), flows: d === 1 ? flows : [] }, ON, stop), s)
+    expect(at(out(1_000n))).toEqual({ ...out(1_000n), seen: 1_200n * USDC })
+    expect(at({ ...out(1_000n), zeros: 1 })).toMatchObject({ high: 1_200n * USDC, share: 6000 })
+    expect(at(out(1_000n), { ...STOP, rearmAt: 2 * DAY })).toMatchObject({ high: 1_200n * USDC, share: 6000 })
+    expect(at(out(1_000n), STOP, [-900n * USDC, 1_200n * USDC])).toMatchObject({ high: 1_200n * USDC, share: 6000 })
+    // Not `hand` any more: the rule there is now decides.
+    expect(at(out(1_000n), { ...STOP, reentry: { decayDays: 90 } })).toMatchObject({ high: 1_200n * USDC, share: 6000 })
   })
 
   test('`hand`: one read too low sells nothing at the next good one and takes nothing for good; two in a row do', () => {

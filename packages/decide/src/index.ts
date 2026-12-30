@@ -39,7 +39,7 @@ export { allocate, reusablePosition, vaultFloorOf, DEFAULT_INCREASE_TOLERANCE_BP
 export { depthOf, twapFloor, type Depth } from './depth/index.ts'
 export { MAX_FEE_APR_BPS, outOfRangeSinceOf, rerangeWorth, RERANGE_OPS, withOutOfRangeSince, type RerangeWorth } from './rebalance/lazy.ts'
 export { weightTargets } from './rebalance/weights.ts'
-export { isVolatile, movedHigh, stopActs, stopHeldAt, stopHighAt, stopLimitAt, stopShareOf, stopStep, STOP_STEP_BPS, stopUnread, stopValueOf, stopWorth, type PoolHeld, type StopRead, type StopState, type StopValue } from './rebalance/stop.ts'
+export { isVolatile, movedHigh, stopActs, stopEmptied, stopHeldAt, stopHighAt, stopLimitAt, stopShareOf, stopStep, STOP_STEP_BPS, stopUnread, stopValueOf, stopWorth, type PoolHeld, type StopRead, type StopState, type StopValue } from './rebalance/stop.ts'
 export { depegExitOf, depeggedPool, pegDeviationBps, pegStep, PEG_CLEAR, type PegState } from './guard/depeg.ts'
 export { fallFromBps, stageStep, thirdsOut, type StageInput, type StageState } from './rebalance/staged.ts'
 export { amountsOf, bucketValues, mergeOf, MERGES_PER_DAY, positionValue, rerangeOf, reduceOf, vaultRedeemOf, EDGE_BPS, DRIFT_BPS } from './rerange/index.ts'
