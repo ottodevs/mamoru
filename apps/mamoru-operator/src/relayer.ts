@@ -1,8 +1,9 @@
-import { createWalletClient, defineChain, http, keccak256, parseAbi, type Chain, type Hex, type PublicClient, type TransactionReceipt } from 'viem'
+import { createPublicClient, createWalletClient, defineChain, http, keccak256, parseAbi, type Chain, type Hex, type PublicClient, type TransactionReceipt } from 'viem'
 import { privateKeyToAccount, type PrivateKeyAccount } from 'viem/accounts'
 import { ReasonError, chainOf, isChainId, type Address } from '@mamoru/domain'
 import { Lock } from './lock.ts'
 import { logErr } from './metrics.ts'
+import { isLoopback, registrableDomain } from './rpc-proxy.ts'
 
 /** Per-tx gas cap on Base (EIP-7825). */
 const TX_GAS_CAP = 16_777_216n
@@ -32,6 +33,22 @@ export function relayerGasProfile(chainId: number): { cap: bigint; margin: { num
   return { cap: TX_GAS_CAP, margin: { num: 13n, den: 10n }, l1Fee: true, native: 'ETH' }
 }
 
+/**
+ * otto/mamoru#613: who is asked, each at its own URL, whether something of the relayer's waits at a nonce: one node, or the
+ * proxy in front of them all, answers for its own pool alone. One client for each provider. `none`: a lab or a fork, where the
+ * one node is all there is.
+ */
+export type NoncePeers = readonly PublicClient[] | 'none'
+/** How many of them have to answer. */
+const PEERS_NEEDED = 2
+const PEER_MS = 5_000
+
+export function noncePeers(urls: readonly string[]): NoncePeers {
+  if (urls.some(isLoopback)) return 'none'
+  const byProvider = new Map(urls.map((url) => [registrableDomain(new URL(url).hostname), url]))
+  return [...byProvider.values()].map((url) => createPublicClient({ transport: http(url, { timeout: PEER_MS, retryCount: 0 }) }) as PublicClient)
+}
+
 /** The relayer EOA: pays gas for Safe deploys, owner execTransactions, top-ups and handleOps bundles. One send at a time. */
 export class Relayer {
   readonly account: PrivateKeyAccount
@@ -54,6 +71,8 @@ export class Relayer {
      * relayer of a shadow operator (otto/mamoru#523, SHADOW_REFUSAL), which boot checks before it returns.
      */
     readonly refusal: string | null = null,
+    /** Without them nothing is sent at a nonce this process did not sign itself, nor at one that is to be spent. */
+    private readonly peers: NoncePeers = [],
   ) {
     this.account = privateKeyToAccount(key)
     this.gas = relayerGasProfile(chainId)
@@ -68,6 +87,14 @@ export class Relayer {
     this.signed.delete(nonce)
     this.signed.set(nonce, hash)
     if (this.signed.size > SIGNED_KEPT) this.signed.delete(this.signed.keys().next().value!)
+  }
+
+  /** Throws unless more than one provider was asked and says that nothing of the relayer's waits at `nonce` or after it. */
+  private async nothingWaits(nonce: number): Promise<void> {
+    if (this.peers === 'none') return
+    const counts = (await Promise.allSettled(this.peers.map((c) => c.getTransactionCount({ address: this.account.address, blockTag: 'pending' })))).flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []))
+    if (counts.some((n) => n > nonce)) throw new Error(`relayer: a provider has a transaction with nonce ${nonce} already: not sent`)
+    if (counts.length < PEERS_NEEDED) throw new Error(`relayer: ${counts.length} of ${PEERS_NEEDED} providers say what waits at nonce ${nonce}: not sent`)
   }
 
   /**
@@ -117,9 +144,11 @@ export class Relayer {
     /**
      * otto/mamoru#613: this nonce and no other, beside the transactions that had it before (`beside`): one of them all is mined
      * at most. Refused when something else has it, by what this process signed or by what a node has waiting there: it would
-     * take the place of a transaction of another account.
+     * take the place of a transaction of another account. What this process does not remember signing (it started since) is
+     * asked of more than one provider. `lost`: whatever had it is given up, so nobody may have it waiting, and it must be the
+     * first nonce that is missing.
      */
-    only?: { nonce: number; beside: readonly Hex[] },
+    only?: { nonce: number; beside: readonly Hex[]; lost?: true },
   ): Promise<{ hash: Hex; receipt: TransactionReceipt }> {
     if (this.refusal !== null) return Promise.reject(new ReasonError('CHAIN_UNSUPPORTED', this.refusal))
     return this.lock.run(async () => {
@@ -137,6 +166,8 @@ export class Relayer {
         const other = this.signed.get(only.nonce)
         if (other && !only.beside.includes(other)) throw new Error(`relayer: nonce ${only.nonce} was signed for something else since, ${other}: not sent`)
         if (counted > only.nonce) throw new Error(`relayer: a node has a transaction with nonce ${only.nonce} already: not sent`)
+        if (only.lost && counted < only.nonce) throw new Error(`relayer: nonce ${counted} is missing before ${only.nonce}: not sent`)
+        if (only.lost || !other) await this.nothingWaits(only.nonce)
       }
       const nonce = only?.nonce ?? (last && Date.now() - last.at < LAST_SENT_MS && counted <= last.nonce ? last.nonce + 1 : counted)
       const sent = () => {
