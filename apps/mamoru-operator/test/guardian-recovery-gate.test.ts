@@ -1745,7 +1745,11 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
     // Bound once the new passkey is an owner at a final block later than the one that they denied.
     for (let i = 0; i < 3; i++) await alerts(() => failed.op.tickGuardianRecoveries())
     expect([failed.sent.length, failed.acc.guardianRecovery?.state]).toEqual([1, 'done'])
-    Object.assign(failed.o, { head: LATEST + 1n, final: LATEST + 1n, chainOwners: [K3], moduleNonce: 1n, request: none })
+    // It is, for both of them, in the block that they denied, and that is not enough.
+    Object.assign(failed.o, { chainOwners: [K3], moduleNonce: 1n, request: none })
+    for (let i = 0; i < 3; i++) await alerts(() => failed.op.tickGuardianRecoveries())
+    expect([failed.sent.length, failed.acc.guardianRecovery?.state]).toEqual([1, 'done'])
+    failed.o.head = failed.o.final = LATEST + 1n
     await alerts(() => failed.op.tickGuardianRecoveries())
     expect([failed.sent.length, failed.acc.guardianRecovery?.state]).toEqual([1, 'bound'])
     // Someone else's finalize: the Safe, as each of them reads it in the block that was kept.
@@ -2257,6 +2261,7 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
     let kept: string[] | undefined
     for (let i = 0; i < RECOVERY_DENIED_KEPT + 2; i++) kept = alsoDenied(kept, cancelTx(BigInt(i)))
     expect([kept!.length, kept![0], alsoDenied(kept, cancelTx(5n)).filter((x) => x === cancelTx(5n)).length]).toEqual([RECOVERY_DENIED_KEPT, cancelTx(2n), 1])
+    expect(alsoDenied(['0xAB', '0xcd'], '0xab')).toEqual(['0xcd', '0xab'])
   })
 
   test('RC-31: more false cancels than are kept of the denied ones hold back no true one, pages on or before them, nor one of them that they have later', async () => {
@@ -2413,7 +2418,7 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
       const q = among({ mined, final: 190n, witnesses: [{ operator: 'one', final: 205n, asked }, { operator: 'two', final: 205n }] }, { finalize })
       await q.pass()
       const count = async (n: WorldOptions) => ((asked.length = 0), await q.pass(n), [q.acc.guardianRecovery?.state, asked.filter((x) => x === 'finalized').length])
-      expect([await count({}), await count({ final: 205n })]).toEqual([['done', 0], ['bound', 3]])
+      expect([await count({}), await count({ final: 205n })]).toEqual([['done', 0], ['bound', 4]])
 
       // Home ready, and bound later: the same.
       late.min = 0
@@ -2429,6 +2434,42 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
       expect(w.op.ownerSetLock(ctx.accountKey)).not.toBeNull()
     } finally {
       clock.mockRestore()
+    }
+  })
+
+  test('RC-31: after a denial, the last question before the account is opened to the new passkey is whether it is an owner: a removal that is final while Ethereum is read, or a move from there, is seen', async () => {
+    for (const [eth, state] of [['none', 'bound'], ['down', 'home_ready']] as const) {
+      for (const during of ['eth', 'busy'] as const) {
+        const start = () => {
+          const w = among({ finished: [{ at: 200n }] })
+          return { ...w, first: w.pass() }
+        }
+        // Removed at the head, and that becomes final while the account's other Safe is asked for.
+        const removed: WorldOptions = { head: 220n, chainOwners: [added] }
+        const w = start()
+        await w.first
+        expect([w.at(), w.told]).toEqual([['done', 'done', 200, false], []])
+        let asked = 0
+        const lands = () => {
+          asked++
+          if (w.o.final! < 220n) w.o.final = 220n
+        }
+        if (during === 'eth') Object.defineProperty(w.o, 'eth', { configurable: true, get: () => (lands(), eth) })
+        else w.o.eth = eth
+        const busy = w.op.siblingBackup as unknown as { busy: () => Promise<boolean> }
+        if (during === 'busy') busy.busy = async () => (lands(), false)
+        await w.pass(removed)
+        expect([during, state, asked > 0, w.at(), w.told]).toEqual([during, state, true, ['done', 'done', 200, false], []])
+        // An owner again, and that is final: opened to it.
+        await w.pass({ head: 230n, final: 230n, chainOwners: [K3] })
+        expect([during, state, w.acc.guardianRecovery?.state, w.told]).toEqual([during, state, state, [{ ...message(state), block: 200 }]])
+        // The limit: removed and not final yet, so it is linked. Whoever reads the final blocks sees a removal that came after.
+        const early = start()
+        await early.first
+        early.o.eth = eth
+        await early.pass(removed)
+        expect([during, state, early.acc.guardianRecovery?.state, early.told]).toEqual([during, state, state, [{ ...message(state), block: 200 }]])
+      }
     }
   })
 
@@ -2587,7 +2628,7 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
         const told = await said(60)
         expect([what, told]).toEqual([what, [expect.stringContaining(why)]])
         for (const l of look) expect(told[0]).toContain(l)
-        expect([what, (await said(61, 24 * 60 - 1)).length, (await said(24 * 60)).length]).toEqual([what, 0, 1])
+        expect([what, (await said(61, 24 * 60 + 59)).length, (await said(24 * 60 + 60)).length]).toEqual([what, 0, 1])
         // The hour is of one stretch: the request that waits again ends it.
         const y = quiet(o)
         await y.pass(0)
@@ -2615,13 +2656,37 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
         expect([what, said]).toEqual([what, [[], [], [expect.stringContaining('not known how it ended')], [], [expect.stringContaining('not known how it ended')]]])
         for (const l of look) expect(said[2]![0]).toContain(l)
       }
-      // A pass that fails before it can say it: that it is late is said then, once.
+      // A pass that fails before it can say it: said all the same, in its hour and every day.
       late.min = 0
-      const fails = quiet({ chainOwners: [K3] }, { unknownAt: ago(0), finalize: { txs: [FINALIZE], from: RELAYER, nonce: NONCE, at: ago(120) } })
-      ;(fails.op as unknown as { guardianRecoveryRelay(): { advance: unknown } }).guardianRecoveryRelay().advance = async () => {
-        throw new Error('no')
+      const failing = (rec: Partial<RecoveryRecord>) => {
+        const x = quiet({ chainOwners: [K3] }, rec)
+        ;(x.op as unknown as { guardianRecoveryRelay(): { advance: unknown } }).guardianRecoveryRelay().advance = async () => {
+          throw new Error('no')
+        }
+        return x
       }
-      expect([await fails.pass(0), await fails.pass(59), await fails.pass(60), await fails.pass(61)]).toEqual([[], [], [expect.stringContaining('is not known to be final yet')], []])
+      const fails = failing({ unknownAt: ago(0), finalize: { txs: [FINALIZE], from: RELAYER, nonce: NONCE, at: ago(120) } })
+      const failed = expect.stringMatching(/still not known how it ended, account locked \(runbook: .*the new passkey is .*\): the pass that asks for it failed/)
+      const day = 24 * 60
+      expect([await fails.pass(0), await fails.pass(59), await fails.pass(60), await fails.pass(61), await fails.pass(59 + day), await fails.pass(60 + day), await fails.pass(61 + day)]).toEqual([[], [], [failed], [], [], [failed], []])
+      // Told at once, for no event said it, and every pass fails since.
+      late.min = 0
+      const told = failing({ reported: 'unsaid', toldAt: ago(0) })
+      expect([await told.pass(60), await told.pass(day - 1), await told.pass(day), await told.pass(day + 1)]).toEqual([[], [], [failed], []])
+      // No event says it on the first pass of a day in which it was due anyway: told once.
+      const once = quiet({ witnesses: [{ operator: 'one' }, { operator: 'two' }] }, { unknownAt: ago(0), toldAt: ago(0) })
+      late.min = 0
+      expect([await once.pass(day), await once.pass(day + 1)]).toEqual([[expect.stringMatching(/account locked, asked again every minute; the owners are .*gone, and not known how it ended/)], []])
+      // The state of the block that is kept is on no node any more, so it is never known to be final: told after an hour, and every day with what to look at.
+      late.min = 0
+      const pruned = () => quiet({ witnesses: [{ operator: 'one', pruned: true }, { operator: 'two', pruned: true }] }, { state: 'done', doneAt: ago(0), seen: { kind: 'done', block: 200, hash: hashOf(200n), at: ago(0), owners: [K3] } })
+      const gone = pruned()
+      // Of one that nobody denied, once and no more, as before.
+      const never = pruned()
+      delete never.acc.guardianRecovery!.denied
+      expect([(await never.pass(61)).length, await never.pass(60 + day), await never.pass(61 + day)]).toEqual([1, [], []])
+      late.min = 0
+      expect([await gone.pass(0), await gone.pass(59), await gone.pass(61), await gone.pass(62), await gone.pass(60 + day), await gone.pass(61 + day)]).toEqual([[], [], [expect.stringContaining('is not known to be final yet')], [], [], [expect.stringMatching(/still not known how it ended, account locked \(runbook: .*missing trie node/)]])
       // What is followed has its own report, and so has a finalize of ours: one each.
       late.min = 0
       const seen = quiet({ chainOwners: [K3] }, { state: 'done', doneAt: ago(0), seen: { kind: 'done', block: 200, hash: hashOf(200n), at: ago(0), owners: [K3] } })
@@ -2649,7 +2714,7 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
       return { own, asked: [asked.one.length, asked.two.length], how: w.acc.guardianRecoveryEnded?.how ?? w.acc.guardianRecovery?.state }
     }
     const final: WorldOptions = { final: LATEST }
-    // These are what 4b82c2bb9 asked, the last version without the rule of the events.
+    // Measured on 4b82c2bb9, the last version without the rule of the events, all six: this test passes on its source.
     expect({
       ours: await run({ request: { ...due, executeAfter: 5_000n } }, [{}, { now: 6_000n }, {}, final]),
       theirs: await run({ chainOwners: [K3], moduleNonce: 1n }, [{}, {}, final]),

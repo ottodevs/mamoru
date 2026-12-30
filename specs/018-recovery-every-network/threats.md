@@ -43,4 +43,7 @@ What changes against today's one-Safe recovery. The engine's own bounds (spec 01
 - A Safe that calls `invalidateNonce` on the recovery module outside Mamoru while a request waits. The event of its end then carries another
   nonce and does not say that it is the end of that request. Where only the event can say it, the account stays locked and ops is told, until a
   person looks. Nothing is freed or linked by it.
+- After two providers denied an end of a recovery, a new passkey that is taken off the Safe again. If that is final before it is linked to the
+  account, it is not linked: the account stays locked and ops is told, until a person looks. If it is mined and not final yet, it is linked, as
+  one that is taken off after the link is: it signs in to nothing and approves nothing, for each of these reads the owners, and nobody is told.
 - Money sent to a network where the account has no Safe and its first set-up does not hold the guardian (RC-41).

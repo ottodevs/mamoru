@@ -3531,13 +3531,7 @@ export class Operator {
         rec.unknownAt = new Date().toISOString()
         this.store.save()
       }
-      // An end that nothing settles, and an account locked by it, is told again every day.
-      const untold = rec.toldAt ? Date.now() - Date.parse(rec.toldAt) >= RECOVERY_NOT_BOUND_EVERY_MS : step.kind === 'unread' && !!rec.unknownAt && Date.now() - Date.parse(rec.unknownAt) >= RECOVERY_FINAL_LATE_MS
-      if (untold && 'why' in step) {
-        rec.toldAt = new Date().toISOString()
-        this.store.save()
-        logErr(`[alert] recovery on ${tag} chain ${rec.chainId}: still not known how it ended, account locked (${toLookAt(rec)}):`, step.why)
-      }
+      if (step.kind === 'unread' || step.kind === 'unsaid') this.tellUnknown(rec, tag, step.why, step.kind === 'unsaid' ? step.owners : undefined)
       switch (step.kind) {
         case 'unread':
           logErr(`[guardian-recovery] ${tag} chain ${rec.chainId}: not read, asked again in a minute:`, step.why)
@@ -3638,14 +3632,6 @@ export class Operator {
             logErr('[alert]', `recovery request for ${tag} chain ${rec.chainId}: ${why}; the file's signature stays valid until the module nonce moves, so the record and the owner-set lock are kept until the module nonce moves`)
           }
           break
-        case 'unsaid':
-          // Not a cancel until the module says so: a finished one whose passkey put an owner from before back looks the same.
-          if (rec.reported !== 'unsaid') {
-            Object.assign(rec, { reported: 'unsaid', toldAt: new Date().toISOString() })
-            this.store.save()
-            logErr(`[alert] recovery on ${tag} chain ${rec.chainId}: account locked, asked again every minute; the owners are ${step.owners.map(shortAddress).join(',')} (${toLookAt(rec)}):`, `gone, and not known how it ended (${step.why})`)
-          }
-          break
         case 'foreign':
           if (!this.recoveryForeignSeen.has(`${acc.accountKey}:${step.executeAfter}`)) {
             this.recoveryForeignSeen.add(`${acc.accountKey}:${step.executeAfter}`)
@@ -3659,6 +3645,22 @@ export class Operator {
       logErr(`[guardian-recovery] ${tag}:`, e)
     }
     if (acc.guardianRecovery === rec) this.noteLate(rec, tag)
+  }
+
+  /**
+   * An end that nothing settles, and an account locked by it: told an hour after it is not known, and then every day. `owners`: its request is gone and no event
+   * of the module says how, which is told at once the first time. That is not a cancel until the module says so: a finished one whose passkey put an owner from
+   * before back looks the same.
+   */
+  private tellUnknown(rec: RecoveryRecord, tag: string, why: string, owners?: readonly string[]): void {
+    const first = !!owners && rec.reported !== 'unsaid'
+    const [since, every] = rec.toldAt ? [rec.toldAt, RECOVERY_NOT_BOUND_EVERY_MS] : [rec.unknownAt, RECOVERY_FINAL_LATE_MS]
+    if (!first && (!since || Date.now() - Date.parse(since) < every)) return
+    if (first) rec.reported = 'unsaid'
+    rec.toldAt = new Date(Date.now()).toISOString()
+    this.store.save()
+    if (first) logErr(`[alert] recovery on ${tag} chain ${rec.chainId}: account locked, asked again every minute; the owners are ${owners.map(shortAddress).join(',')} (${toLookAt(rec)}):`, `gone, and not known how it ended (${why})`)
+    else logErr(`[alert] recovery on ${tag} chain ${rec.chainId}: still not known how it ended, account locked (${toLookAt(rec)}):`, why)
   }
 
   /** What the record has of our finalizes. The report that one was late goes with the last of them: the next one has its own. */
@@ -3698,11 +3700,12 @@ export class Operator {
       await this.siblingBackup?.spendLost(acc.accountKey).catch((e) => logErr(`[guardian-recovery] ${tag}: a nonce the network lost on Ethereum could not be spent:`, e))
       if (acc.guardianRecovery !== rec) return null
     }
-    // Home ready was a while ago, and this links it for good.
-    if (!waits && rec.state === 'home_ready') waits = await this.guardianRecoveryRelay().notOwner(rec, block)
-    if (acc.guardianRecovery !== rec) return null
     const state = waits ? 'home_ready' : 'bound'
     if (rec.state === state) return waits
+    // Either one opens the account to the new passkey, and it was all read a while ago: nothing is waited for between this answer and the write.
+    const gone = await this.guardianRecoveryRelay().notOwner(rec, block)
+    if (acc.guardianRecovery !== rec) return null
+    if (gone) return gone
     rec.state = state
     rec.finalBlock = Math.max(rec.finalBlock ?? 0, block)
     delete rec.taken
@@ -3806,11 +3809,13 @@ export class Operator {
       rec.doneAt = new Date().toISOString()
       this.store.save()
     }
-    // After a denial it is told with what to look at, in the hour: this is only for a pass that failed before it could be.
-    if (rec.toldAt || (rec.unknownAt && Date.now() - Date.parse(rec.unknownAt) < RECOVERY_FINAL_LATE_MS)) return
+    // Told with what to look at by the pass itself, which leaves nothing due: this is for one that failed before it could.
+    if (rec.toldAt || rec.unknownAt) return this.tellUnknown(rec, tag, 'the pass that asks for it failed, and the log says why')
     const since = rec.state === 'done' ? rec.doneAt : (rec.seen?.at ?? rec.finalize?.at)
     if (!since || rec.reported === 'not-final' || Date.now() - Date.parse(since) <= RECOVERY_FINAL_LATE_MS) return
     rec.reported = 'not-final'
+    // Once denied, what cannot be read any more of the block that is kept may never be: told every day too.
+    if (rec.denied) rec.toldAt = new Date(Date.now()).toISOString()
     this.store.save()
     logErr('[alert]', `recovery on ${tag} chain ${rec.chainId}: ${rec.seen?.kind ?? (rec.state === 'done' ? 'done' : `finalize ${shortAddress(rec.finalize?.txs.at(-1) ?? '?')} sent`)} since ${since}, and the block that shows it is not known to be final yet: the account stays locked${rec.state === 'done' ? `, and the new passkey ${shortAddress(rec.owner)} cannot sign in` : ''}`)
   }
