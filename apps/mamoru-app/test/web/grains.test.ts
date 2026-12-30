@@ -43,9 +43,9 @@ describe('the shares are areas', () => {
     expect(share).toBeCloseTo(0.7, 10)
   })
   test('a still disc stays in its room, its ring included', () => {
-    for (const [w, h] of [[288, 150], [390, 300], [560, 640], [144, 150]] as const) {
-      const d = discIn({ x: 0, y: 0, w, h }, GRAINS)
-      expect(radiusOf(d, GRAINS - 1) + d.R * 0.05 + d.step).toBeLessThanOrEqual(Math.min(w, h) / 2)
+    for (const [w, h, n] of [[288, 150, GRAINS], [390, 300, GRAINS], [560, 640, GRAINS], [144, 150, HALF], [195, 300, HALF]] as const) {
+      const d = discIn({ x: 0, y: 0, w, h }, n)
+      expect(radiusOf(d, n - 1) + d.R * 0.05 + d.step).toBeLessThanOrEqual(Math.min(w, h) / 2)
     }
   })
   test('the words of the introduction keep the grains out', () => {

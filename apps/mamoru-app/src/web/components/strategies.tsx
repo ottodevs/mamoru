@@ -390,7 +390,10 @@ function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce 
         <Art />
         <div className="sg-title">
           {heading(copy.done.title, current)}
-          <p>{copy.done.line}</p>
+          <p>
+            {pick ? `${copy.done.yours(pick)} ` : null}
+            {copy.done.line}
+          </p>
           <div className="sg-go">
             <button type="button" className="sign-btn" onClick={leave} data-testid="strategies-finish">
               {copy.done.go[from]}

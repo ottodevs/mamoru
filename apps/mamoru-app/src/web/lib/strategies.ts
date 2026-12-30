@@ -105,7 +105,7 @@ export const strategiesCopy = {
   /** After an answer that did not say, or one that says it is too late (ST-03). */
   unsure: 'Mamoru did not answer. Your choice may have gone through.',
   unsaved: 'Your approval went through, but your choice does not show yet.',
-  done: { title: 'Done.', line: 'Mamoru takes it from here.', go: { portfolio: 'Back to Portfolio', positions: 'Back to Positions' } },
+  done: { title: 'Done.', yours: (of: StrategyId) => `Your strategy is ${of === 'mix' ? '70\u00a0/\u00a030' : '100%\u00a0vault'}.`, line: 'Mamoru takes it from here.', go: { portfolio: 'Back to Portfolio', positions: 'Back to Positions' } },
 }
 
 /** What the owner gives up and risks, once, right above the approval. */

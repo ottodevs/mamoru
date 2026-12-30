@@ -46,7 +46,9 @@ describe('the scenes', () => {
     expect(html).toMatch(/<canvas class="sg-grains" aria-hidden="true">/)
     const art = /<div class="sg-art" aria-hidden="true">.*?(?=<div class="sg-body">)/.exec(html)![0]
     expect(art.replace(/<[^>]+>/g, '')).toBe('')
-    expect(html.replace(art, '')).toContain('70% USDC earning interest, 30%\u00a0bitcoin.')
+    for (const said of ['100% vault', 'USDC earning interest.', '70% USDC earning interest, 30%\u00a0bitcoin.']) expect(html.replace(art, '')).toContain(said)
+    expect(at({ initial: { scene: 'done', pick: 'mix' } }).text).toContain('Done. Your strategy is 70 / 30. Mamoru takes it from here.')
+    expect(at({ initial: { scene: 'done', pick: 'vault' } }).text).toContain('Done. Your strategy is 100% vault. Mamoru takes it from here.')
   })
   test('review: the mix now and after, the cost, what can go wrong and one approval', () => {
     const { text } = at({ initial: { scene: 'review', pick: 'mix' } })

@@ -182,21 +182,27 @@ test('a hold at the very edge of the button counts', async ({ page, isMobile }) 
 
 test('before a choice both are drawn, and a tap on a drawing picks it', async ({ page }) => {
   await open(page, '?scene=choose')
-  // The vault's on the left has no bitcoin in it; the other one has 150 grains of the 1,000.
-  await expect(async () => expect((await inks(page)).share).toBeCloseTo(0.85, 1)).toPass()
+  await expect(async () => {
+    const [vault, mix] = [await inks(page, '[data-choose="vault"]'), await inks(page, '[data-choose="mix"]')]
+    expect(vault.vault).toBeGreaterThan(1000)
+    expect(vault.bitcoin).toBe(0)
+    expect(Math.abs(mix.share - 0.7)).toBeLessThan(0.03)
+  }).toPass()
   await page.locator('[data-choose="mix"]').click()
   await expect(stage(page)).toHaveAttribute('data-pick', 'mix')
   await expect(page.getByRole('radio', { name: /70 \/ 30/ })).toBeChecked()
   // From here the list changes it: the drawing is of the one picked.
-  await expect(async () => expect((await inks(page)).share).toBeCloseTo(0.7, 1)).toPass()
+  await expect(async () => expect(Math.abs((await inks(page)).share - 0.7)).toBeLessThan(0.03)).toPass()
   await card(page, 'vault').click()
   await expect(stage(page)).toHaveAttribute('data-pick', 'vault')
 })
 
-/** The pixels of each tone on the canvas: the vault's green and bitcoin's ink. */
-const inks = (page: Page) =>
-  page.locator('canvas.sg-grains').evaluate((c: HTMLCanvasElement) => {
-    const { data } = c.getContext('2d')!.getImageData(0, 0, c.width, c.height)
+/** The pixels of each tone on the canvas, or on the part of it under `room`: the vault's green and bitcoin's ink. */
+const inks = (page: Page, room = 'canvas.sg-grains') =>
+  page.locator('canvas.sg-grains').evaluate((c: HTMLCanvasElement, room) => {
+    const [all, r] = [c.getBoundingClientRect(), document.querySelector(room)!.getBoundingClientRect()]
+    const k = c.width / all.width
+    const { data } = c.getContext('2d')!.getImageData((r.left - all.left) * k, (r.top - all.top) * k, r.width * k, r.height * k)
     let [vault, bitcoin] = [0, 0]
     for (let i = 0; i < data.length; i += 4) {
       if (data[i + 3]! < 200) continue
@@ -204,7 +210,7 @@ const inks = (page: Page) =>
       else if (Math.hypot(data[i]! - 15, data[i + 1]! - 15, data[i + 2]! - 14) < 20) bitcoin++
     }
     return { vault, bitcoin, share: vault / (vault + bitcoin) }
-  })
+  }, room)
 
 test('the drawing itself is 70 / 30, and with less motion it is one still picture', async ({ page }) => {
   await page.emulateMedia({ reducedMotion: 'reduce' })
@@ -231,7 +237,7 @@ test('the hold gathers the grains, and letting go elsewhere loosens them', async
   const b = (await button(page).boundingBox())!
   await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2)
   await page.mouse.down()
-  await expect(async () => expect((await inks(page)).share).toBeCloseTo(0.7, 1)).toPass()
+  await expect(async () => expect(Math.abs((await inks(page)).share - 0.7)).toBeLessThan(0.03)).toPass()
   await page.mouse.move(b.x + b.width / 2, b.y - 40)
   await page.mouse.up()
   await expect(async () => expect((await inks(page)).bitcoin).toBe(0)).toPass()
@@ -344,8 +350,11 @@ const wrong = (page: Page, action: string) =>
       }
       // The room of the drawing: large enough to be one, and with nothing over it.
       const art = s.querySelector('.sg-art')?.getBoundingClientRect()
-      if (art && Math.min(art.width, art.height) < 90) out.push(`no room for the drawing: ${art.width}x${art.height}`)
-      for (const e of art ? s.querySelectorAll('h2, .sg-cards, .sg-rows') : []) {
+      for (const e of s.querySelectorAll('[data-fig], [data-choose]')) {
+        const r = e.getBoundingClientRect()
+        if (Math.min(r.width, r.height) < 90) out.push(`no room for the drawing: ${r.width}x${r.height}`)
+      }
+      for (const e of art ? s.querySelectorAll('h2, .sg-title > *, .sg-body > *') : []) {
         const r = e.getBoundingClientRect()
         if (seen(e) && r.left < art!.right - 1 && art!.left < r.right - 1 && r.top < art!.bottom - 1 && art!.top < r.bottom - 1) out.push(`words over the drawing: ${e.textContent}`)
       }

@@ -109,7 +109,7 @@ owner picks another.
   and `Keep my pools` is there only while the account has made no choice. Nothing is picked beforehand; `Continue` pressed
   with nothing picked says so. A drawing carries the meaning from the first scene to the last (otto/mamoru#661): a thousand
   grains are the whole capital, each one takes the same area, and the words beside it say the shares: none is written in the
-  drawing. Both strategies are drawn before one is picked. The review starts from the mix of today, and the hold
+  drawing, and the close names the strategy. Both strategies are drawn before one is picked. The review starts from the mix of today, and the hold
   gathers the grains into the strategy. No part of the Mamoru mark is used to express a strategy or a share. The words of the
   choice and the review say every share too. The approval comes after the risk, the warning and the terms, never over them.
   With reduced motion there is one still drawing for each scene. The stage works by keyboard, at 320 px wide, on a phone on
