@@ -55,8 +55,6 @@ export const strategiesCopy = {
     vault: { name: '100% vault', line: 'USDC earning interest.' },
     mix: { name: '70 / 30', line: '70% USDC earning interest, 30%\u00a0bitcoin.' },
   } satisfies Record<StrategyId, { name: string; line: string }>,
-  /** Written in the drawing, beside its share. */
-  drawn: { vault: 'USDC', bitcoin: 'bitcoin' },
   /** Under the choice, once one is picked: the same rows for both. */
   facts: {
     rate: 'Rate, 30 days',

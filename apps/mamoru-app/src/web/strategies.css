@@ -175,7 +175,7 @@
   cursor: default;
 }
 
-/* ---------- The drawing, and the shares written in it ---------- */
+/* ---------- The room of the drawing ---------- */
 .sg-art,
 .sg-two {
   display: grid;
@@ -188,63 +188,12 @@
 .sg-two {
   grid-template-columns: 1fr 1fr;
 }
-.sg-fig {
-  position: relative;
-  container-type: size;
-  display: grid;
-  place-items: center;
-}
-.sg-two .sg-fig {
+[data-choose] {
   cursor: pointer;
-}
-.sg-tag {
-  display: grid;
-  justify-items: center;
-  line-height: 1.08;
-  white-space: nowrap;
-  pointer-events: none;
-}
-.sg-tag b {
-  font-weight: 400;
-  font-size: min(clamp(1.1rem, 8.6cqmin, 2.6rem), 15cqmin);
-  letter-spacing: -0.01em;
-}
-.sg-tag span {
-  font-size: min(clamp(0.8rem, 3.9cqmin, 1.12rem), 9cqmin);
-  color: var(--quiet);
-}
-/* Beside each other they stay small: the same shares are in the list, at the size the reader asked for. */
-.sg-two .sg-tag b {
-  font-size: clamp(15px, 10.5cqmin, 27px);
-}
-/* Up and right of the ring. `--R`: the radius of the disc, which strategy-grains.tsx sets. */
-.sg-tag.is-ring {
-  position: absolute;
-  left: calc(50% + var(--R, 80px) * 0.76);
-  bottom: calc(50% + var(--R, 80px) * 0.72);
-  width: max-content;
-  justify-items: start;
-}
-/* The choice holds the two of them and each one alone: only the ones that are drawn now have their figures. They wait for
-   the grains to arrive. */
-[data-words="choose"] .sg-tag {
-  opacity: 0;
-  transition: opacity 0.22s ease;
-  animation: sg-fade 0.3s 0.45s ease backwards;
-}
-[data-pick="none"] [data-words="choose"] .sg-two .sg-tag,
-[data-pick="vault"] [data-words="choose"] [data-fig="vault"] .sg-tag,
-[data-pick="mix"] [data-words="choose"] [data-fig="mix"] .sg-tag {
-  opacity: 1;
-  transition-delay: 0.22s;
 }
 .sg-stage:not([data-pick="none"]) .sg-two,
 [data-words="choose"] [data-fig] {
   pointer-events: none;
-}
-/* The review starts from what the account has today: the shares show as the hold gathers the grains. */
-[data-words="review"] .sg-tag {
-  opacity: calc((var(--hold, 0) - 0.78) * 4.6);
 }
 
 /* ---------- Choice ---------- */

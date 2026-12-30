@@ -41,11 +41,11 @@ describe('the scenes', () => {
     expect(rows(null)).toEqual([['Lent in', 'Bitcoin', 'Lock-up'], ['Lent in', 'Bitcoin', 'Lock-up']])
     expect(strategyFacts('mix', { label: 'Somewhere · Another Vault', ratePct: 3.25 }).slice(0, 2)).toEqual([{ label: 'Rate, 30 days', value: '3.3%', on: 'on 70%' }, { label: 'Lent in', value: 'Another Vault' }])
   })
-  test('the drawing is not read: every share in it is said in words too', () => {
+  test('the drawing is not read and has no words: every share in it is said beside it', () => {
     const { html } = at({ initial: { scene: 'choose' } })
     expect(html).toMatch(/<canvas class="sg-grains" aria-hidden="true">/)
     const art = /<div class="sg-art" aria-hidden="true">.*?(?=<div class="sg-body">)/.exec(html)![0]
-    expect([...art.matchAll(/<b>(\d+)%<\/b>/g)].map((m) => Number(m[1]))).toEqual([100, 70, 30, 100, 70, 30])
+    expect(art.replace(/<[^>]+>/g, '')).toBe('')
     expect(html.replace(art, '')).toContain('70% USDC earning interest, 30%\u00a0bitcoin.')
   })
   test('review: the mix now and after, the cost, what can go wrong and one approval', () => {

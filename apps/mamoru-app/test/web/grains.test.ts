@@ -4,8 +4,6 @@ import type { StrategyId } from '../../src/web/lib/strategies.ts'
 
 // otto/mamoru#661, spec 019 ST-11: the drawing says 70 / 30 because the grains take 70 and 30 % of it.
 const room = { x: 0, y: 0, w: 390, h: 300 }
-const core = { w: 80, h: 46 }
-const ring = { w: 62, h: 44 }
 const area = (r: number, hole: number) => r * r - hole * hole
 
 /** What a frame draws: the colour of each grain, and where. */
@@ -28,7 +26,7 @@ function drawn(over: Partial<Frame>, from = { vault: 5900, pools: 4100, bitcoin:
   } as unknown as CanvasRenderingContext2D
   const g = new Grains()
   g.from(from)
-  g.places = { words: null, one: discIn(room, core, over.pick === 'mix' ? ring : null, GRAINS), vault: discIn({ ...room, w: 195 }, core, ring, HALF), mix: discIn({ ...room, x: 195, w: 195 }, core, ring, HALF) }
+  g.places = { words: null, one: discIn(room, GRAINS), vault: discIn({ ...room, w: 195 }, HALF), mix: discIn({ ...room, x: 195, w: 195 }, HALF) }
   g.draw(c, { scene: 'choose', pick: null, hover: null, still: true, hold: 0, t: 0, dt: 0, stage: { w: 390, h: 300 }, scroll: 0, pointer: { x: 0, y: 0, on: false }, ...over })
   // Each grain is two curves, there and back.
   return seen.filter((_, i) => i % 2 === 0)
@@ -38,18 +36,16 @@ const byColour = (of: Seen[]): Seen[][] => [...new Set(of.map((g) => g.colour))]
 const count = (of: Seen[]) => byColour(of).map((g) => g.length)
 
 describe('the shares are areas', () => {
-  test.each([core, { w: 20, h: 10 }, { w: 180, h: 90 }])('whatever the figure in the middle takes (%o)', (figure) => {
-    const d = discIn(room, figure, ring, GRAINS)
+  test.each([[390, 300], [120, 90], [900, 700]])('in a room of any size (%i x %i)', (w, h) => {
+    const d = discIn({ x: 0, y: 0, w, h }, GRAINS)
     // From the edge of the hole to the middle of two grains, 700 and the last.
     const share = area(radiusOf(d, 699.5), d.hole) / area(radiusOf(d, 999.5), d.hole)
     expect(share).toBeCloseTo(0.7, 10)
   })
-  test('a disc and the figure of its ring stay in their room', () => {
-    for (const [w, h] of [[288, 150], [390, 300], [560, 640], [250, 150]] as const) {
-      const d = discIn({ x: 0, y: 0, w, h }, core, ring, GRAINS)
-      expect(d.R * 0.76 + ring.w).toBeLessThanOrEqual(w / 2 + 0.001)
-      expect(d.R * 0.72 + ring.h).toBeLessThanOrEqual(h / 2 + 0.001)
-      expect(d.hole).toBeLessThan(d.R)
+  test('a still disc stays in its room, its ring included', () => {
+    for (const [w, h] of [[288, 150], [390, 300], [560, 640], [144, 150]] as const) {
+      const d = discIn({ x: 0, y: 0, w, h }, GRAINS)
+      expect(radiusOf(d, GRAINS - 1) + d.R * 0.05 + d.step).toBeLessThanOrEqual(Math.min(w, h) / 2)
     }
   })
   test('the words of the introduction keep the grains out', () => {

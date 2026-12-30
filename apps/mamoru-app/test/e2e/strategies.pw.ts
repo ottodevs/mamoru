@@ -182,13 +182,13 @@ test('a hold at the very edge of the button counts', async ({ page, isMobile }) 
 
 test('before a choice both are drawn, and a tap on a drawing picks it', async ({ page }) => {
   await open(page, '?scene=choose')
-  await expect(page.locator('.sg-two .is-core').first()).toHaveCSS('opacity', '1')
+  // The vault's on the left has no bitcoin in it; the other one has 150 grains of the 1,000.
+  await expect(async () => expect((await inks(page)).share).toBeCloseTo(0.85, 1)).toPass()
   await page.locator('[data-choose="mix"]').click()
   await expect(stage(page)).toHaveAttribute('data-pick', 'mix')
   await expect(page.getByRole('radio', { name: /70 \/ 30/ })).toBeChecked()
   // From here the list changes it: the drawing is of the one picked.
-  await expect(page.locator('[data-fig="mix"] .is-ring')).toHaveCSS('opacity', '1')
-  await expect(page.locator('.sg-two .is-core').first()).toHaveCSS('opacity', '0')
+  await expect(async () => expect((await inks(page)).share).toBeCloseTo(0.7, 1)).toPass()
   await card(page, 'vault').click()
   await expect(stage(page)).toHaveAttribute('data-pick', 'vault')
 })
@@ -223,22 +223,17 @@ test('the drawing itself is 70 / 30, and with less motion it is one still pictur
   await expect(async () => expect((await inks(page)).bitcoin).toBe(0)).toPass()
 })
 
-test('the hold gathers the grains, and its share shows with them', async ({ page }) => {
+test('the hold gathers the grains, and letting go elsewhere loosens them', async ({ page }) => {
   await open(page, '?scene=review&pick=mix')
-  const tag = page.locator('[data-words="review"] .is-ring')
-  await expect(tag).toHaveCSS('opacity', '0')
   await page.waitForTimeout(700)
   // Today there is no bitcoin in the account, nor in the drawing.
   expect((await inks(page)).bitcoin).toBe(0)
   const b = (await button(page).boundingBox())!
   await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2)
   await page.mouse.down()
-  await expect(tag).toHaveCSS('opacity', '1')
   await expect(async () => expect((await inks(page)).share).toBeCloseTo(0.7, 1)).toPass()
-  // Let go elsewhere: they are loose again, and the share goes.
   await page.mouse.move(b.x + b.width / 2, b.y - 40)
   await page.mouse.up()
-  await expect(tag).toHaveCSS('opacity', '0')
   await expect(async () => expect((await inks(page)).bitcoin).toBe(0)).toPass()
   await expect(page.getByTestId('strategies-bench')).toHaveAttribute('data-approvals', '0')
 })
@@ -336,25 +331,23 @@ const wrong = (page: Page, action: string) =>
       const s = document.querySelector<HTMLElement>(scene!)!
       const out: string[] = []
       s.scrollTop = 0
-      // The review as the hold ends: its shares are in the drawing.
-      s.querySelector<HTMLElement>('.sg-art')?.style.setProperty('--hold', '1')
       if (s.scrollWidth > s.clientWidth + 1) out.push('scrolls sideways')
       const seen = (e: Element) => {
         const c = getComputedStyle(e)
         return c.visibility !== 'hidden' && Number(c.opacity) > 0.5 && e.getBoundingClientRect().width > 1
       }
-      for (const e of s.querySelectorAll<HTMLElement>('h2, p, label, .sg-name, .sg-line, dt, dd, button, .sg-tag')) {
+      for (const e of s.querySelectorAll<HTMLElement>('h2, p, label, .sg-name, .sg-line, dt, dd, button')) {
         if (!seen(e)) continue
         const r = e.getBoundingClientRect()
         if (r.left < -1 || r.right > innerWidth + 1) out.push(`off the screen: ${e.textContent}`)
         if (e.clientWidth && e.scrollWidth > e.clientWidth + 1) out.push(`cut: ${e.textContent}`)
       }
-      const title = s.querySelector('h2')!.getBoundingClientRect()
-      const cards = s.querySelector('.sg-cards, .sg-rows')?.getBoundingClientRect()
-      for (const e of s.querySelectorAll('.sg-tag')) {
+      // The room of the drawing: large enough to be one, and with nothing over it.
+      const art = s.querySelector('.sg-art')?.getBoundingClientRect()
+      if (art && Math.min(art.width, art.height) < 90) out.push(`no room for the drawing: ${art.width}x${art.height}`)
+      for (const e of art ? s.querySelectorAll('h2, .sg-cards, .sg-rows') : []) {
         const r = e.getBoundingClientRect()
-        const over = (b?: DOMRect) => b && r.left < b.right - 1 && b.left < r.right - 1 && r.top < b.bottom - 1 && b.top < r.bottom - 1
-        if (seen(e) && (over(title) || over(cards))) out.push(`a share over the words: ${e.textContent}`)
+        if (seen(e) && r.left < art!.right - 1 && art!.left < r.right - 1 && r.top < art!.bottom - 1 && art!.top < r.bottom - 1) out.push(`words over the drawing: ${e.textContent}`)
       }
       // The choice keeps its button in sight. The others may be a scroll away on a short screen or with large words, and the
       // approval is under everything it says.

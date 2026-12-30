@@ -108,8 +108,8 @@ owner picks another.
   reduced motion press it once. Every scene can be left without choosing. From `Change` (ST-14) it opens on the choice,
   and `Keep my pools` is there only while the account has made no choice. Nothing is picked beforehand; `Continue` pressed
   with nothing picked says so. A drawing carries the meaning from the first scene to the last (otto/mamoru#661): a thousand
-  grains are the whole capital, each one takes the same area, and the shares are written in it, `70%` in the middle and `30%`
-  beside the ring. Both strategies are drawn before one is picked. The review starts from the mix of today, and the hold
+  grains are the whole capital, each one takes the same area, and the words beside it say the shares: none is written in the
+  drawing. Both strategies are drawn before one is picked. The review starts from the mix of today, and the hold
   gathers the grains into the strategy. No part of the Mamoru mark is used to express a strategy or a share. The words of the
   choice and the review say every share too. The approval comes after the risk, the warning and the terms, never over them.
   With reduced motion there is one still drawing for each scene. The stage works by keyboard, at 320 px wide, on a phone on

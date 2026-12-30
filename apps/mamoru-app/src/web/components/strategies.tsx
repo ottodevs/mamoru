@@ -15,29 +15,11 @@ const SCENES: readonly StrategyScene[] = ['intro', 'choose', 'review', 'done']
 
 /** How long the words of a scene take to go, and the stage to close (strategies.css, `data-out` and `data-closing`). */
 const OUT_MS = 180
-/** The share of each part, written in the drawing: the grains leave room for it. The rows say it to who does not see it. */
-function Figure({ of, onPick }: { of: StrategyId; /** One of the two before a choice: a tap on it picks it. */ onPick?: () => void }) {
-  const [core, ring] = mixParts(MIX_OF[of])
-  const side = onPick !== undefined
-  return (
-    <div className="sg-fig" {...(side ? { 'data-choose': of, onClick: onPick } : { 'data-fig': of })}>
-      <span className="sg-tag is-core">
-        <b>{core!.pct}%</b>
-        {side ? null : <span>{copy.drawn.vault}</span>}
-      </span>
-      {ring ? (
-        <span className="sg-tag is-ring">
-          <b>{ring.pct}%</b>
-          {side ? null : <span>{copy.drawn.bitcoin}</span>}
-        </span>
-      ) : null}
-    </div>
-  )
-}
-/** The room a scene leaves for the drawing. */
-const Art = ({ children }: { children: ReactNode }) => (
+/** The room a scene leaves for the drawing, `data-fig` for the strategy that is picked. The words say every share in it. */
+const Art = ({ children }: { children?: ReactNode }) => (
   <div className="sg-art" aria-hidden="true">
     {children}
+    <div data-fig />
   </div>
 )
 
@@ -256,12 +238,9 @@ function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce 
         <Art>
           <div className="sg-two">
             {STRATEGIES.map((s) => (
-              <Figure key={s} of={s} onPick={() => choose(s)} />
+              <div key={s} data-choose={s} onClick={() => choose(s)} />
             ))}
           </div>
-          {STRATEGIES.map((s) => (
-            <Figure key={s} of={s} />
-          ))}
         </Art>
         <div className="sg-body">
           <div className="sg-cards" role="radiogroup" aria-labelledby={current ? titleId : undefined}>
@@ -319,9 +298,7 @@ function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce 
       pick ? (
         <div className="sg-scene is-split">
           {heading(copy.review.title, current)}
-          <Art>
-            <Figure of={pick} />
-          </Art>
+          <Art />
           <div className="sg-body">
             <dl className="sg-rows">
               {([['now', now], ['after', after[pick]]] as const).map(([when, mix]) => (
@@ -410,9 +387,7 @@ function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce 
       ) : null,
     done: (current) => (
       <div className="sg-scene is-done">
-        <Art>
-          <Figure of={pick ?? 'mix'} />
-        </Art>
+        <Art />
         <div className="sg-title">
           {heading(copy.done.title, current)}
           <p>{copy.done.line}</p>

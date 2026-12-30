@@ -1,7 +1,6 @@
 // otto/mamoru#661 (spec 019 ST-11): the picture of a strategy. A thousand grains are the whole capital, always the same
 // thousand: only their order changes. They sit the way seeds do in a flower head, and every grain takes the same area, so 700
-// and 300 are 70 % and 30 % of the drawing whatever room the figure in the middle needs. Interest is born beside that figure
-// and pushes the rest out. No part of the mark is in it. The canvas, its size and its frames are components/strategy-grains.tsx.
+// and 300 are 70 % and 30 % of the drawing. Interest is born in the middle and pushes the rest out. No part of the mark is in it. The canvas, its size and its frames are components/strategy-grains.tsx.
 import { MIX_OF, mixParts, type Mix, type StrategyId, type StrategyScene } from './strategies.ts'
 
 export const GRAINS = 1000
@@ -25,11 +24,10 @@ const smooth = (k: number) => k * k * (3 - 2 * k)
 /** The same number for the same grain, every time. */
 const seed = (i: number, k = 1) => (((Math.sin(i * 12.9898 * k + 78.233) * 43758.5453) % 1) + 1) % 1
 
-/** The largest disc that fits a room with its figure in the middle and, when it has one, the figure beside its ring. */
-export function discIn(room: Room, core: Size, ring: Size | null, n: number): Disc {
-  const beside = ring ? Math.min((room.w / 2 - ring.w) / 0.76, (room.h / 2 - ring.h) / 0.72) : Infinity
-  const R = Math.max(24, Math.min((Math.min(room.w, room.h) / 2) * 0.87, beside))
-  const hole = Math.min(R * 0.62, Math.hypot(core.w, core.h) / 2 + R * 0.045)
+/** The largest disc that fits a room, with some air around it for bitcoin's ring to move. */
+export function discIn(room: Room, n: number): Disc {
+  const R = Math.max(24, (Math.min(room.w, room.h) / 2) * 0.87)
+  const hole = R * 0.045
   return { x: room.x + room.w / 2, y: room.y + room.h / 2, w: room.w, R, hole, n, step: Math.sqrt((R * R * 0.93 - hole * hole) / n) }
 }
 /** How far from the middle the grain that comes after `rank` others sits. */
@@ -139,12 +137,11 @@ export class Grains {
           z = clamp(rank / 5, 0.25, 1) * (works ? clamp((lent - rank) / 14, 0.2, 1) : 1)
           tone = inks.vault
         } else {
-          // Bitcoin's ring opens and closes, and not evenly. It stays calm where its figure is written.
+          // Bitcoin's ring opens and closes, and not evenly.
           a = j * TURN
           const out = (j - lent) / (d.n - lent)
-          const calm = Math.exp(-((Math.atan2(Math.sin(a + 0.75), Math.cos(a + 0.75)) / 0.28) ** 2))
-          const gust = still ? 0 : (1 - calm) * (Math.sin(a * 3 + t * 0.7) * 0.5 + Math.sin(a * 5 - t * 1.1 + 2) * 0.32 + wind) * (works ? 1 : 0.25)
-          const gap = still && scene === 'review' ? 0 : 0.05 + 0.07 * (gust - 0.6 * calm) * (0.25 + out)
+          const gust = still ? 0 : (Math.sin(a * 3 + t * 0.7) * 0.5 + Math.sin(a * 5 - t * 1.1 + 2) * 0.32 + wind) * (works ? 1 : 0.25)
+          const gap = still && scene === 'review' ? 0 : 0.05 + 0.07 * gust * (0.25 + out)
           r = radiusOf(d, j) + d.R * gap
           tone = inks.bitcoin
         }

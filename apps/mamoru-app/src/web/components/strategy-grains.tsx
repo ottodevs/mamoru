@@ -1,8 +1,8 @@
 // otto/mamoru#661: the canvas under the words of the strategies stage. It draws the grains (lib/grains.ts) where the scene on
-// screen left room for them, and says nothing by itself: every figure in the drawing is text of the scene.
+// screen left room for them, and says nothing by itself: the words of the scene do.
 import { useLayoutEffect, useRef } from 'react'
 import { clearingFor, discIn, GRAINS, Grains, HALF, type Disc, type Inks, type Room } from '../lib/grains.ts'
-import { STRATEGIES, type Mix, type StrategyId, type StrategyScene } from '../lib/strategies.ts'
+import { type Mix, type StrategyId, type StrategyScene } from '../lib/strategies.ts'
 import { HOLD_MS } from './hold-button.tsx'
 
 type View = { scene: StrategyScene; pick: StrategyId | null; /** Where the capital is today. */ now: Mix; /** The approval was given, and is on its way. */ busy: boolean }
@@ -48,35 +48,21 @@ function grainField(stage: HTMLElement, canvas: HTMLCanvasElement) {
     return r.width ? { x: r.left - s.left, y: r.top - s.top + scroll, w: r.width, h: r.height } : null
   }
   const topNow = () => roomOf(find('.sg-art') ?? find('.sg-title'))?.y
-  const sizeOf = (el: HTMLElement) => ({ w: el.offsetWidth, h: el.offsetHeight })
 
-  /** The disc of a figure. `beside`: whose ring counts for its size, so that two next to each other are the same. */
-  const disc = (fig: HTMLElement | null, beside: HTMLElement | null, n: number): Disc | null => {
-    const room = roomOf(fig)
-    const core = fig?.querySelector<HTMLElement>('.is-core')
-    if (!fig || !room || !core) return null
-    const ring = beside?.querySelector<HTMLElement>('.is-ring')
-    const d = discIn(room, sizeOf(core), ring ? sizeOf(ring) : null, n)
-    // Where the figure of the ring goes (strategies.css).
-    fig.style.setProperty('--R', `${d.R}px`)
-    return d
+  const disc = (q: string, n: number): Disc | null => {
+    const room = roomOf(find(q))
+    return room && discIn(room, n)
   }
   const place = () => {
     if (!view) return
     const p = grains.places
     if (view.scene === 'intro') {
       const [title, headline] = [roomOf(find('.sg-title')), find('h2')]
-      if (title && headline) p.words = clearingFor(title, sizeOf(headline), size)
+      if (title && headline) p.words = clearingFor(title, { w: headline.offsetWidth, h: headline.offsetHeight }, size)
     } else {
-      // Both, also the one that is not drawn: the figure beside its ring keeps to the room.
-      for (const s of STRATEGIES) {
-        const fig = find(`[data-fig="${s}"]`)
-        const d = disc(fig, fig, GRAINS)
-        if (d && s === (view.pick ?? 'mix')) p.one = d
-      }
-      const mix = find('[data-choose="mix"]')
-      p.vault = disc(find('[data-choose="vault"]'), mix, HALF) ?? p.vault
-      p.mix = disc(mix, mix, HALF) ?? p.mix
+      p.one = disc('[data-fig]', GRAINS) ?? p.one
+      p.vault = disc('[data-choose="vault"]', HALF) ?? p.vault
+      p.mix = disc('[data-choose="mix"]', HALF) ?? p.mix
     }
     top = topNow() ?? 0
   }
@@ -91,12 +77,10 @@ function grainField(stage: HTMLElement, canvas: HTMLCanvasElement) {
   /** The approval gathers the grains as it is held, by the clock: a slow machine takes the same time. */
   const gather = (gap: number, dt: number) => {
     if (view?.scene !== 'review') return
-    const was = hold
     const held = find('.sg-hold')?.dataset.hold
     if (less.matches) hold = view.busy ? 1 : 0
     else if (held === 'full') hold = 1
     else hold = view.busy || held === 'holding' ? Math.min(1, hold + (gap * 1000) / HOLD_MS) : Math.max(0, hold - dt * 3.2)
-    if (hold !== was) find('.sg-art')?.style.setProperty('--hold', hold.toFixed(3))
   }
 
   const wake = () => {
@@ -230,7 +214,7 @@ function grainField(stage: HTMLElement, canvas: HTMLCanvasElement) {
   forced.addEventListener('change', dress, on)
   watchDensity()
   sizes.observe(stage)
-  // The figures are measured: once more when the real typeface arrives.
+  // The headline is measured: once more when the real typeface arrives.
   void document.fonts?.ready.then(() => (off.signal.aborted ? undefined : resize()))
 
   let watched: Element[] = []
