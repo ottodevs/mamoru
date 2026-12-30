@@ -20,7 +20,7 @@ import { pinTestA1 } from '../../../packages/account/one-auth/pin-fixture.ts'
 import { factorySpec } from '../../../packages/scenarios/monad/webauthn-factory.ts'
 import { SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
 import { BACKUP_CONFIRM_POLL_MS } from '../src/backup-owner.ts'
-import { ACROSS_SPOKE_POOL, BridgeOut, LOST_NONCE_RETRY_MS, L1_USDC, MAX_GAS_PRICE_WEI, USEROP_VERIFY_GAS, type AccountAbstraction } from '../src/bridge-out.ts'
+import { ACROSS_SPOKE_POOL, BridgeOut, DAILY_BUDGET_WEI, LOST_NONCE_RETRY_MS, L1_USDC, MAX_GAS_PRICE_WEI, USEROP_VERIFY_GAS, type AccountAbstraction, STOP_TURN_MS } from '../src/bridge-out.ts'
 import { GUARDIAN_CHANGE_GAS } from '../src/guardian.ts'
 import { SIGNED_KEPT } from '../src/relayer.ts'
 import type { Operator, OperatorConfig } from '../src/operator.ts'
@@ -1350,6 +1350,52 @@ describe('RC-40, RC-41: a home that changed its owners, and no Safe on Ethereum 
     e.s.takes = 10n ** 9n
     expect(await tx('0x5a03', async () => Promise.reject(new Error('another file is on Base now')))).toBe('another file is on Base now')
     expect([seen, e.s.sent.length]).toEqual([['0x5a01'], 1])
+  })
+
+  test('RC-26: what stops a recovery there is held neither by the day nor by the price of any other send, and waits for the one that is being sent', async () => {
+    const e = ethereum()
+    const port = e.bo.backupPort()
+    const day = e.bo as unknown as { spend(wei: bigint): void; committed(): bigint }
+    const tx = (data: Hex, stops?: boolean, turn?: () => Promise<void>) => quiet(() => port.send({ to: RELAYER, data }, () => {}, GUARDIAN_CHANGE_GAS, turn, undefined, stops).then(({ hash }) => hash, (x: Error) => x.message)).then((r) => r.out)
+    const sent = () => e.s.sent.map((s) => s.data)
+    // Dearer than any other send may be.
+    e.s.gasPrice = MAX_GAS_PRICE_WEI + 1n
+    expect(await tx('0x5a01')).toContain('gas is too high')
+    expect(await tx('0x5a02', true)).toBe(toHex(1n, { size: 32 }))
+    // The others took all of the day.
+    day.spend(DAILY_BUDGET_WEI)
+    e.s.gasPrice = 1_000_000n
+    expect(await tx('0x5a03')).toContain('paused for today')
+    const before = day.committed()
+    expect(await tx('0x5a04', true)).toBe(toHex(2n, { size: 32 }))
+    // It is on the day's bill all the same.
+    expect(day.committed()).toBeGreaterThan(before)
+    // More than a whole day for one: 117,000 gas, and twice its price.
+    e.s.gasPrice = DAILY_BUDGET_WEI / 234_000n + 1n
+    expect(await tx('0x5a05', true)).toContain('gas is too high')
+    e.s.gasPrice -= 1n
+    expect(await tx('0x5a06', true)).toBe(toHex(3n, { size: 32 }))
+    expect(sent()).toEqual(['0x5a02', '0x5a04', '0x5a06'])
+
+    const f = ethereum()
+    Object.assign(port, f.bo.backupPort())
+    let go = () => {}
+    let polls = 0
+    f.bo.sleep = async () => void (++polls === 3 && go())
+    const first = tx('0x5b01', false, () => new Promise((done) => (go = done)))
+    expect(await tx('0x5b02', true)).toBe(toHex(2n, { size: 32 }))
+    expect([await first, polls >= 3, f.s.sent.map((s) => s.data)]).toEqual([toHex(1n, { size: 32 }), true, ['0x5b01', '0x5b02']])
+    // One that does not end: it is refused, and not for good.
+    polls = 3
+    const stuck = tx('0x5b03', false, () => new Promise((done) => (go = done)))
+    expect(await tx('0x5b04', true)).toContain('another move from Ethereum is being sent')
+    expect(polls).toBe(3 + STOP_TURN_MS / 250)
+    // Anything else is told at once, as before.
+    expect(await tx('0x5b04')).toContain('another move from Ethereum is being sent')
+    expect(polls).toBe(3 + STOP_TURN_MS / 250)
+    go()
+    await stuck
+    expect(await tx('0x5b05', true)).toBe(toHex(4n, { size: 32 }))
   })
 
   test('RC-33: what is prepared there is dropped with the rest when a recovery ends, of that account alone', async () => {

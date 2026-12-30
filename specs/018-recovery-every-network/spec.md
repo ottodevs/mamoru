@@ -180,7 +180,10 @@ which can then do everything the first passkey did.
 ### Cancelling
 
 - **RC-26** The cancel covers every Safe with a request waiting, whoever started it. Any approving signer of the Safe
-  can make it. From the first audit on (RC-50) it depends on no flag.
+  can make it. From the first audit on (RC-50) it depends on no flag. One that comes before its request is
+  on chain cancels nothing: it says so, says to cancel again, and leaves nothing written as cancelled. The next one goes
+  out with no wait of ours. On Ethereum what the relayer may spend in a day, its gas ceiling and another account's
+  transaction in front do not hold it back; one cancel alone never spends more than a day's budget.
 - **RC-27** Until the home finalizes, an owner's act on any target ends the attempt: a cancel, or a change of the file
   that leaves its request impossible to send. Mamoru sends and finalizes nothing more for it on any network, except to
   close a request (RC-28), and offers the cancels that are left. Each Safe with a request waiting on chain keeps its

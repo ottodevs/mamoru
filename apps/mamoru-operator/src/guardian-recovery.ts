@@ -16,7 +16,7 @@ import { erc20Abi, getAddress, isAddressEqual, keccak256, parseEventLogs, toHex,
 import { chainOf, type Address } from '@mamoru/domain'
 import { safeAbi, type Registry } from '@mamoru/registry'
 import { teamSafeAt, type TeamSafes } from '@mamoru/account/team-safe'
-import { readGuardian, RECOVERY_MODULE, recoveryHash, recoveryModules, recoveryWaits, socialRecoveryModuleAbi, type GuardianClient, type GuardianRead } from '@mamoru/account/guardian'
+import { readGuardian, RECOVERY_MODULE, recoveryHash, recoveryRequestCall, recoveryModules, recoveryWaits, socialRecoveryModuleAbi, type GuardianClient, type GuardianRead } from '@mamoru/account/guardian'
 import {
   addressOrNull,
   finalizedToPasskey,
@@ -31,6 +31,7 @@ import {
   verifyRecoveryRequestProof,
   type RecoveredState,
 } from '@mamoru/account/guardian/recovery'
+import type { Closing } from './guardian.ts'
 import type { LeftOutWhy, RecoveryLeftOut, RecoveryTarget } from '@mamoru/account/guardian/recovery-every'
 import type { SafeChainId } from '@mamoru/account/guardian/every-safe'
 import { SIGNER_FACTORY, SIGNER_FACTORY_CODEHASH, type PasskeyOwner } from '@mamoru/account/passkey-owner'
@@ -246,6 +247,8 @@ export type RecoveryRecord = {
   free?: true
   /** It was seen on chain once. A reorg can take it out and the chain can come back to it: that it is not there is never that nobody sent it. */
   onChain?: true
+  /** RC-28: the transactions in which an owner's cancel left right behind this request, both or neither. What the file signed is public with them. */
+  closes?: string[]
   /**
    * RC-38: no owner is one the account had, and either the request never landed or the block that shows it is not final yet:
    * said to the person and, once, to ops.
@@ -256,6 +259,12 @@ export type RecoveryRecord = {
 /** RC-31: the home shows the new passkey alone, and that is final. */
 export type HomeState = RecoveredState | 'split'
 export const isHomeState = (state: RecoveryRecord['state']): state is HomeState => state === 'home_ready' || state === 'bound' || state === 'split'
+
+/** What the file signed is known to somebody else: this operator sent it, by itself or with its cancel, or it was seen on chain. */
+export const hasLeft = (r: Pick<RecoveryRecord, 'txHash' | 'onChain' | 'closes'>): boolean => !!r.txHash || !!r.onChain || !!r.closes?.length
+
+/** The transactions of this operator that carried what the file signed: the last one of the request by itself, and each close (RC-28). */
+export const carriers = (r: Pick<RecoveryRecord, 'txHash' | 'closes'>): Hex[] => [r.txHash, ...(r.closes ?? [])].filter((h) => !!h) as Hex[]
 
 /** RC-27: the signed nonce was spent by something else, or the file is no longer a guardian there. */
 export type RecoveryStop = 'spent' | 'not-guardian'
@@ -591,17 +600,19 @@ export class GuardianRecoveryRelay {
     const later = (why: string): KeptStep => ({ kind: 'later', why })
     const safe = getAddress(rec.safe) as Address
     const module = getAddress(rec.module!) as Address
+    const { closes } = rec
     try {
       const status = rec.txHash ? await this.txStatus(rec.txHash as Hex) : 'absent'
       // One that landed is there, whatever the module shows: a node behind would have it sent, and paid for, a second time.
       if (status === 'pending' || status === 'landed') return { kind: 'there' }
+      for (const hash of rec.closes ?? []) if ((await this.txStatus(hash as Hex)) === 'pending') return { kind: 'there' }
       const r = await this.read(safe, undefined, module)
       if (r.kind !== 'safe') return later(r.kind === 'none' ? 'the Safe reads as not deployed' : r.error)
       if (r.recoveryNonce !== BigInt(rec.recoveryNonce)) {
         // A node behind the one that was asked when it was signed; or its own transaction, which landed.
         if (r.recoveryNonce < BigInt(rec.recoveryNonce)) return later('the module nonce reads as older than the one it was signed with')
         if (isRequestFor(r.request, getAddress(rec.owner))) rec.onChain = true
-        return rec.txHash || rec.onChain ? { kind: 'there' } : later('something else used the nonce it was signed with')
+        return hasLeft(rec) ? { kind: 'there' } : later('something else used the nonce it was signed with')
       }
       // Its answer was lost, and this is the first that is known of it. Counted with the nonce unspent: after an earlier one of ours landed, it reverts and nothing is wrong.
       if (status === 'reverted' && rec.reverts?.last !== rec.txHash) return { kind: 'reverted', hash: rec.txHash! }
@@ -612,6 +623,8 @@ export class GuardianRecoveryRelay {
       const call = this.keptCall(rec, now.guardians)
       await this.simulate(call, 'RECOVERY_SIMULATION_FAILED')
       const { hash, receipt } = await this.deps.send(call, (hash) => {
+        // No lock keeps an owner's close out (RC-28): with one on its way, the request by itself would be there with nothing to cancel it.
+        if (rec.closes !== closes) throw new Error('an owner closed it while the chain was read')
         const { state, txHash } = rec
         Object.assign(rec, { state: 'sending', txHash: hash })
         try {
@@ -678,7 +691,7 @@ export class GuardianRecoveryRelay {
     // That node is behind what was read when it was signed: it says nothing of it.
     if (r.recoveryNonce < BigInt(rec.recoveryNonce)) return null
     if (r.recoveryNonce === BigInt(rec.recoveryNonce)) {
-      const never = !!rec.over && !rec.txHash && !rec.onChain && from > Date.parse(rec.over)
+      const never = !!rec.over && !hasLeft(rec) && from > Date.parse(rec.over)
       if (never && !asked) return 'unsent'
       if (this.recovers(r, file)) return null
       // And it is none now: put back since, what it signed is good again.
@@ -686,10 +699,25 @@ export class GuardianRecoveryRelay {
       return now.recoveryNonce === BigInt(rec.recoveryNonce) && !this.recovers(now, file) ? 'not-guardian' : null
     }
     if (asked || (r.owners.length === 1 && isAddressEqual(r.owners[0]!, owner))) return 'landed'
-    if (!rec.txHash) return 'spent'
-    const receipt = await receiptOf(client, rec.txHash as Hex)
-    if (receipt) return receipt.status === 'success' ? 'landed' : 'spent'
-    return (await knows(client, rec.txHash as Hex)) ? null : 'spent'
+    // Of the ones that carried it one landed, or none did and something else used the nonce: not while a node still has one with no receipt.
+    let waits = false
+    for (const hash of carriers(rec)) {
+      const receipt = await receiptOf(client, hash)
+      if (receipt?.status === 'success') return 'landed'
+      if (!receipt && (await knows(client, hash))) waits = true
+    }
+    return waits ? null : 'spent'
+  }
+
+  /** RC-28: what closes a request that is kept: the file's request by itself, with no signer made for the new passkey, which gets nothing. */
+  closing(rec: RecoveryRecord): Closing {
+    const [module, guardian, recoveryNonce] = [getAddress(rec.module!) as Address, getAddress(rec.guardian) as Address, BigInt(rec.recoveryNonce)]
+    return {
+      module,
+      guardian,
+      recoveryNonce,
+      request: (guardians) => recoveryRequestCall({ chainId: rec.chainId, safe: getAddress(rec.safe), newOwners: [getAddress(rec.owner)], nonce: recoveryNonce, guardian, signature: rec.kept as Hex, guardians, module, registry: this.deps.registry }),
+    }
   }
 
   /** `retry`: a request of this account still `sending` with no signed transaction: allowed again, for the same new passkey, while its signed nonce is unspent. */

@@ -21,7 +21,7 @@ import { addressOrNull, parsePasskeyKey, recoveryPasskeyOwner, RECOVERY_PROOF_MA
 import { verifyEveryRecovery, type EveryRecoveryText, type RecoveryLeftOut, type RecoveryTarget, type RecoveryTargets } from '@mamoru/account/guardian/recovery-every'
 import type { PasskeyOwner } from '@mamoru/account/passkey-owner'
 import { BackupOwnerRefusal } from './backup-owner.ts'
-import { isHomeState, type GuardianRecoveryRelay, type HomeState, type RecoveryRecord, type SafeForRecovery } from './guardian-recovery.ts'
+import { hasLeft, isHomeState, type GuardianRecoveryRelay, type HomeState, type RecoveryRecord, type SafeForRecovery } from './guardian-recovery.ts'
 import { safeStands, type AskedSafe, type NetReader, type SafeStands } from './recovery-ready.ts'
 import { attemptStands, endedStands, recoveryStands, type RecoveryStands } from './recovery-progress.ts'
 import { keepFor, withSigned } from './recovery-signed.ts'
@@ -319,6 +319,7 @@ export class RecoveryAttempts {
       // An id is one attempt's, of one account, or the answer to who asks for it would be about another. Nothing is awaited from here to the write.
       if (ids.some((b) => b.id === ask.nonce) || this.deps.usedElsewhere(acc, ask.nonce)) return refuse(409, 'RECOVERY_STALE', 'this request was used already: start again')
       // On disk before another operator holds anything: whatever happens to this process, there is somebody to ask.
+      for (const { rec } of own) this.stillUnsent(this.slot(acc, rec.chainId))
       this.stored(acc, () => {
         acc.recoveryAttempt = attempt
         for (const { rec } of own) this.put(acc, this.slot(acc, rec.chainId), rec)
@@ -371,6 +372,15 @@ export class RecoveryAttempts {
       }
       throw e
     }
+  }
+
+  /**
+   * The lock was taken over records that nobody had sent (`everyStartHold`), and it keeps out neither an owner's close nor whoever holds what the
+   * file signed. Asked again right before a new record takes the place of one, with nothing awaited in between: one that left stays on record.
+   */
+  private stillUnsent(at: RecoverySlot): void {
+    const had = at.guardianRecovery
+    if (had?.kept && !had.stopped && hasLeft(had) && had.state !== 'bound' && had.state !== 'split') refuse(409, 'RECOVERY_BUSY', 'the last try was sent or closed just now: try again in a few minutes')
   }
 
   private put(acc: AccountState, at: RecoverySlot, rec: RecoveryRecord): void {
@@ -634,6 +644,7 @@ export class RecoveryAttempts {
       if (now.kind !== 'target' || now.waitSeconds !== mine.waitSeconds) return refuse(409, 'RECOVERY_STALE', 'the account changed since this was signed, start again')
       const rec = await relay.stage(safe, { guardian: ask.guardian, owner: ask.owner, signature: request.signature, challenge: ask.nonce, target: request })
       rec.home = account
+      this.stillUnsent(acc)
       this.stored(acc, () => this.put(acc, acc, rec))
       return { attempt: ask.nonce }
     } finally {
@@ -848,6 +859,8 @@ export class RecoveryAttempts {
       const tag = `${acc.accountKey.slice(0, 8)} ${shortAddress(rec.safe)} on ${netOf(chainId)}`
       const over = await this.deps.relay(chainId)?.keptOver(rec).catch((e: unknown) => void console.log(`[guardian-recovery] ${tag}: whether its request can still land is not known: ${firstLine(e)}`))
       if (!over || at.guardianRecovery !== rec) continue
+      // An owner's close holds no lock, and can have gone out while the providers were asked: what the file signed is public from then on.
+      if (over === 'unsent' && hasLeft(rec)) continue
       const never = over !== 'unsent' && over !== 'landed' && (rec.state === 'staged' || rec.state === 'sending')
       let said = () => {}
       this.stored(acc, () => {

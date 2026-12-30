@@ -1,7 +1,7 @@
 // otto/mamoru#613 (spec 018 RC-24): how a recovery this operator relayed stands, for the device that asked for it. From the
 // record alone, with no read of the chain: a page that is open asks once a minute, with no session.
 import type { RecoveryProgressView } from '@mamoru/domain'
-import type { RecoveryRecord } from './guardian-recovery.ts'
+import { hasLeft, type RecoveryRecord } from './guardian-recovery.ts'
 import type { AttemptTarget, RecoveryAttempt } from './recovery-attempt.ts'
 
 /** How the account's last recovery ended without a new owner alone: the record itself is dropped then, and its lock with it. */
@@ -20,7 +20,7 @@ function stands(r: Pick<RecoveryRecord, 'chainId' | 'safe' | 'requestedAt' | 'ex
 }
 
 /** Of an attempt that ended, and this operator never sent it nor saw it on chain. */
-export const neverLeft = (r: RecoveryRecord): boolean => !!r.over && r.state === 'sending' && !r.txHash && !r.onChain
+export const neverLeft = (r: RecoveryRecord): boolean => !!r.over && r.state === 'sending' && !hasLeft(r)
 
 export function recoveryStands(rec: RecoveryRecord, waitSeconds: number): RecoveryStands {
   // RC-27: it is not sent any more, and either what was signed can never land or nothing of it was sent.
@@ -29,6 +29,8 @@ export function recoveryStands(rec: RecoveryRecord, waitSeconds: number): Recove
     case 'staged':
       return stands(rec, 'staging', 'staged', waitSeconds)
     case 'sending':
+      // RC-28: signed, sent once, not there, and nothing sends it again from here: anyone still can, until an owner closes it.
+      if (rec.over && rec.kept) return stands(rec, 'unsettled', 'open', waitSeconds)
       // Reported: nothing is sent again by itself, and nothing has ended. What was signed can still land, with its passkey, and the
       // file can ask for the same recovery once more (retryableRecovery).
       return rec.reported ? stands(rec, 'unsettled', 'unsettled', waitSeconds) : stands(rec, 'staging', 'sending', waitSeconds)

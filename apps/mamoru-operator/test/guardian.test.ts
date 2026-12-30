@@ -13,7 +13,7 @@ import { recoveryModuleCode } from '../../../packages/scenarios/recovery-module/
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
 import { UNREAD } from '../src/approver.ts'
 import { BackupOwnerRefusal } from '../src/backup-owner.ts'
-import { GUARDIAN_MAX_OWN, GUARDIAN_MAX_PREPARED, GUARDIAN_PREPARE_TTL_MS, GUARDIAN_SETUP_TTL_MS, GuardianRelay, type GuardianAccount } from '../src/guardian.ts'
+import { GUARDIAN_MAX_OWN, GUARDIAN_MAX_PREPARED, GUARDIAN_PREPARE_TTL_MS, GUARDIAN_SETUP_TTL_MS, GuardianRelay, type GuardianAccount, type GuardianAction } from '../src/guardian.ts'
 import { HttpError, Operator, type OperatorConfig } from '../src/operator.ts'
 import { RemotePeer } from '../src/remote-peer.ts'
 import type { Relayer } from '../src/relayer.ts'
@@ -242,7 +242,7 @@ describe('recovery file as guardian, operator relay (#512)', () => {
 
   const on = { enabled: true, modules: [RECOVERY_MODULE, SAFE7579], guardians: [fileKey.address], threshold: 1n }
   const request = { newOwners: [walletKey.address], executeAfter: 9_999n }
-  const send = (w: ReturnType<typeof world>, a: GuardianAccount, p: { action: 'setup' | 'cancel' | 'remove'; safeTxHash: Hex; prepareId: string }) => w.relay.submit(a, p.action, assertion(passkey, p.safeTxHash, p.prepareId))
+  const send = (w: ReturnType<typeof world>, a: GuardianAccount, p: { action: GuardianAction; safeTxHash: Hex; prepareId: string }) => w.relay.submit(a, p.action, assertion(passkey, p.safeTxHash, p.prepareId))
 
   /** The next call of that step waits there, with the chain read already: `there` once it is, `go` lets it on. */
   const paused = (w: ReturnType<typeof world>, step: 'checkTeams' | 'signerOf' | 'simulate') => {
@@ -262,7 +262,7 @@ describe('recovery file as guardian, operator relay (#512)', () => {
   }
 
   /** Each held one that the owner could still send, by its id. */
-  const isHeld = async (w: ReturnType<typeof world>, a: GuardianAccount, p: { action: 'setup' | 'cancel' | 'remove'; prepareId: string }) => (await refusal(w.relay.submit(a, p.action, assertion(other, `0x${'00'.repeat(32)}`, p.prepareId)))) === 'BAD_SIGNATURE'
+  const isHeld = async (w: ReturnType<typeof world>, a: GuardianAccount, p: { action: GuardianAction; prepareId: string }) => (await refusal(w.relay.submit(a, p.action, assertion(other, `0x${'00'.repeat(32)}`, p.prepareId)))) === 'BAD_SIGNATURE'
   /** What a node says of the Safe for the next reads, and then as it is again. */
   const wrong = async <T>(w: ReturnType<typeof world>, says: Partial<Chain>, ask: () => Promise<T>): Promise<T> => {
     const is = Object.fromEntries(Object.keys(says).map((k) => [k, w.chain[k as keyof Chain]]))
@@ -469,7 +469,7 @@ describe('recovery file as guardian, operator relay (#512)', () => {
       }
       const fate = `the cancel ${sendFails === 'undone' ? 'was sent and did not go through' : 'was not sent'}, and the approval is used up`
       expect(await said({})).toEqual(['GUARDIAN_SEND_FAILED', `the recovery still waits: ${fate}. Approve again now`, 'PREPARE_NOT_FOUND'])
-      expect(await said({ request: null })).toEqual(['NO_RECOVERY_PENDING', `that recovery is not waiting any more: ${fate}. Look at your account again`, 'PREPARE_NOT_FOUND'])
+      expect(await said({ request: null })).toEqual(['NO_RECOVERY_PENDING', `no recovery waits there, by what was read just now: ${fate}. If your account still shows one, cancel it again in a minute`, 'PREPARE_NOT_FOUND'])
     }
     // It left, and no receipt came back: the chain shows none, which may be this one or the end of the recovery.
     const w = world({ ...waits, sendFails: 'after' })
@@ -495,7 +495,7 @@ describe('recovery file as guardian, operator relay (#512)', () => {
     const cases: ['setup' | 'cancel' | 'remove', string, string, (w: ReturnType<typeof world>, o: NonNullable<Parameters<typeof world>[0]>) => void, ((p: unknown) => void)?][] = [
       ['setup', 'RECOVERY_PENDING', 'a recovery is waiting on this account: cancel it first', (w) => (w.chain.request = request)],
       ['remove', 'RECOVERY_PENDING', 'a recovery is waiting on this account: cancel it first', (w) => (w.chain.request = request)],
-      ['cancel', 'NO_RECOVERY_PENDING', 'that recovery is not waiting any more: look at your account again', (w) => (w.chain.request = null)],
+      ['cancel', 'NO_RECOVERY_PENDING', 'nothing was cancelled: no recovery waits there, by what was read just now. If your account still shows one, cancel it again in a minute', (w) => (w.chain.request = null)],
       ['cancel', 'GUARDIAN_STALE', 'your Safe is not as it was when this was prepared', (w) => (w.chain.nonce += 1n)],
       ['remove', 'GUARDIAN_LAST_METHOD', 'removing the recovery file would leave one way to sign and no way to recover: add another signer first', (w) => (w.chain.owners = [theirProxy])],
       ['setup', 'GUARDIAN_READ_UNAVAILABLE', 'your Safe could not be read just now', (_, o) => (o.unread = true)],
@@ -531,6 +531,32 @@ describe('recovery file as guardian, operator relay (#512)', () => {
       const a = creates(w, 'real')
       const p = await w.relay.prepareSetup(a, await proofFor())
       await expect(w.relay.submit(a, 'setup', assertion(other, p.safeTxHash, p.prepareId))).rejects.toMatchObject({ code: 'SIGNER_CREATE_FAILED', message: 'your passkey could not be made ready on this network. This was not sent, and the approval is used up: approve again' })
+    } finally {
+      console.error = error
+    }
+  })
+
+  test('RC-26: only what stops a recovery says so to whoever sends it, the signer of its passkey included', async () => {
+    const error = console.error
+    console.error = () => {}
+    try {
+      const signs = [SIGNER, theirProxy]
+      for (const [action, o, prepare, stops] of [
+        ['cancel', { ...waits, owners: signs }, async (w: ReturnType<typeof world>, a: GuardianAccount) => w.relay.prepareCancel(a), true],
+        ['setup', { owners: signs }, async (w: ReturnType<typeof world>, a: GuardianAccount) => w.relay.prepareSetup(a, await proofFor()), false],
+        ['remove', { ...waits, request: null, owners: signs }, async (w: ReturnType<typeof world>, a: GuardianAccount) => w.relay.prepareRemove(a, { guardian: fileKey.address }), false],
+      ] as const)
+        for (const made of [true, false]) {
+          const w = world({ ...o, owners: [...o.owners] })
+          const deps = (w.relay as unknown as { deps: { send: (...a: unknown[]) => Promise<unknown> } }).deps
+          const send = deps.send
+          const asked: unknown[] = []
+          deps.send = async (...a) => (asked.push(!!a[3]), made ? send(...a) : Promise.reject(new Error('provider refused')))
+          const a = made ? account : creates(w, 'real')
+          const p = await prepare(w, a)
+          const done = await w.relay.submit(a, action, assertion(made ? passkey : other, p.safeTxHash, p.prepareId)).then(() => 'done', (e: BackupOwnerRefusal) => e.code)
+          expect([action, made, done, asked]).toEqual([action, made, made ? 'done' : 'SIGNER_CREATE_FAILED', [stops]])
+        }
     } finally {
       console.error = error
     }

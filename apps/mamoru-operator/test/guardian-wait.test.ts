@@ -295,7 +295,7 @@ describe('what the owner is told of a send (#615)', () => {
     const gone = world({ on: [LONG], held: { [LONG]: waiting } })
     const c = await gone.guardian.prepareCancel(account, { module: LONG })
     gone.chain.held.get(LONG)!.request = null
-    await expect(gone.guardian.submit(account, 'cancel', approve(live, c))).rejects.toMatchObject({ status: 409, code: 'NO_RECOVERY_PENDING', message: 'that recovery is not waiting any more: look at your account again' })
+    await expect(gone.guardian.submit(account, 'cancel', approve(live, c))).rejects.toMatchObject({ status: 409, code: 'NO_RECOVERY_PENDING', message: 'nothing was cancelled: no recovery waits there, by what was read just now. If your account still shows one, cancel it again in a minute' })
     // Nothing was sent and the approval is held: it goes when the read was wrong.
     expect([gone.sent, gone.guardian.held()]).toEqual([[], 1])
     gone.chain.held.get(LONG)!.request = waiting.request
