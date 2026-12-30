@@ -31,7 +31,7 @@ export async function askToSign(api: ApiClient, accountKey: string, strategy: St
   if (!move) {
     const challenge = await api.strategyChallenge(accountKey, choiceOf(strategy))
     // An empty list would let any passkey of this site answer, or the one on this device, which the server did not name.
-    if (!challenge.credentialIds.length) throw new Error(copy.review.failed)
+    if (!challenge.credentialIds?.length) throw new Error(copy.review.failed)
     return { strategy, of: strategy, askedAt, challenge }
   }
   const { strategyMove, ...tx } = await api.strategyMovePrepare(accountKey, { policyId: MIX_POLICY })

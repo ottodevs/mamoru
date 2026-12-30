@@ -178,14 +178,15 @@ export function assertPasskey(challenge: BufferSource, credentialIds: readonly s
       },
       ...(opts.signal ? { signal: opts.signal } : {}),
     })
+    // By the owner, the browser or the passkey: not by the screen that asked.
+    const over = (e: unknown) => (opts.signal?.aborted ? e : ended(credentialIds, e))
     const assertion = await got.then(
       (c) => {
-        if (!c) throw ended(credentialIds, new PasskeyError('No passkey signature was returned. Try again.'))
+        if (!c) throw over(new PasskeyError('No passkey signature was returned. Try again.'))
         return c as PublicKeyCredential
       },
       (e: unknown) => {
-        // By the owner, the browser or the passkey: not by the screen that asked.
-        throw opts.signal?.aborted ? e : ended(credentialIds, e)
+        throw over(e)
       },
     )
     endedAlone.delete(assertion.id)

@@ -147,6 +147,16 @@ describe('the passkey prompt', () => {
         throw new DOMException('closed', 'AbortError')
       },
     )
+    // Also when the browser answers a prompt that was called off with nothing at all.
+    await browser(
+      async () => {
+        const asks = () => askedFor({ credentialIds: [A, B] }, A)
+        const e = await assertPasskey(new Uint8Array(32), asks(), { timeout: 1, signal: off.signal }).catch((x: unknown) => x)
+        expect(passkeyProblemOf(e)).not.toHaveProperty('others')
+        expect(asks()).toEqual([A])
+      },
+      () => null,
+    )
   })
 
   test('every prompt over a prepared transaction asks through askedFor', () => {
