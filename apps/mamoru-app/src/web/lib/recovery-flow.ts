@@ -97,7 +97,7 @@ export const recoveryCopy = {
   kept: 'Your new passkey is kept.',
   stillOut: 'Your first request can still arrive, so keep your new passkey.',
   onItsWay: 'Your first request is still on its way. Wait a few minutes and ask again. Keep your new passkey.',
-  notYours: 'If it is not yours, whoever still has a signer of the account opens Security and cancels it before the wait ends.',
+  notYours: 'If it is not yours, whoever still has a signer of the account signs in and cancels it, in Home or in Security, before the wait ends.',
 
   leaveTitle: (names: readonly string[]) => `${listOf(names)} ${names.length > 1 ? 'stay' : 'stays'} behind`,
   leaveWhy: { 'no-file': 'Your recovery file was not added there.', 'no-passkey-signer': 'A new passkey cannot sign there yet.', 'not-deployed': 'Your account is not set up there yet.' },
@@ -265,9 +265,15 @@ const isSaved = (a: SavedAttempt): SavedAttempt | null => {
 /** What is left to show of one that ended, in a page opened after Mamoru lost its record. */
 const ENDED: RecoveryProgress = { state: 'ended', startedAt: '', readyAt: null, targets: [], leftOut: [] }
 export const endOf = (a: SavedAttempt): RecoveryProgress | null => (isSaved(a)?.ended ? ENDED : null)
+const STILL: readonly RecoveryTarget['state'][] = ['waiting', 'open', 'sending', 'unsettled']
+/** Cancelled, on every network: where it waits, or may, it can still be finished. */
+export const isEnd = (p: RecoveryProgress | null): boolean => p?.state === 'ended' && !p.targets.some((t) => STILL.includes(t.state))
+/** Its request cannot arrive any more: cancelled, never sent, or the account went to another. */
+export const isSpent = (p: RecoveryProgress | null): boolean => isEnd(p) || p?.state === 'dropped' || p?.state === 'taken'
 /** How it stands now, as Mamoru says: a block that did not stay can take an end back. */
-export function keepEnd(a: SavedAttempt, ended: boolean): void {
+export function keepEnd(a: SavedAttempt, p: RecoveryProgress): void {
   const now = isSaved(a)
+  const ended = isEnd(p)
   if (!now || !!now.ended === ended) return
   const { ended: _, ...rest } = now
   saveAttempt(ended ? { ...rest, ended: true } : rest)

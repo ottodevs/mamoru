@@ -41,6 +41,8 @@ const another = () => void (newPasskey = { credentialId: Buffer.from(`a new pass
 const define = (name: string, value: unknown) => Object.defineProperty(globalThis, name, { value, configurable: true, writable: true })
 const json = (status: number, body: unknown) => Response.json(body, { status })
 const refusal = (status: number, code: string) => json(status, { error: 'no', code })
+/** What /progress says of an attempt; one that ended is cancelled on its network. */
+const stands = (state: string, on = state === 'ended' ? 'cancelled' : 'waiting') => json(200, { ...waiting, state, targets: [{ ...waiting.targets[0], state: on }] })
 
 beforeEach(() => {
   calls = []
@@ -284,13 +286,13 @@ describe('the client of the recovery screens, one Safe (#613)', () => {
     ]
     const get = navigator.credentials.get
     for (const [name, how, why] of failures) {
-      for (const first of ['not known', 'unsettled', 'ended'] as const) {
+      for (const first of ['not known', 'unsettled', 'ended', 'ended, and open on a network'] as const) {
         await settle()
         another()
         instead = { request: ['lost'] }
         await refused(start())
         const kept = savedAttempt()
-        instead = { progress: [first === 'not known' ? refusal(404, 'RECOVERY_NOT_FOUND') : json(200, { ...waiting, state: first })] }
+        instead = { progress: [first === 'not known' ? refusal(404, 'RECOVERY_NOT_FOUND') : first === 'ended, and open on a network' ? stands('ended', 'open') : stands(first)] }
         if (typeof how === 'object') for (const [step, reply] of Object.entries(how) as ['prepare' | 'request', Reply][]) instead[step] = [reply instanceof Response ? reply.clone() : reply]
         if (how === 'closed') navigator.credentials.get = async () => { throw new DOMException('closed', 'NotAllowedError') }
         const e = await start(how === 'password' ? 'not the password' : PASSWORD).then(() => null, (x: unknown) => x)
@@ -299,28 +301,30 @@ describe('the client of the recovery screens, one Safe (#613)', () => {
         const text = said(e)
         if (first === 'ended') expect([name, text.includes(recoveryCopy.stillOut)]).toEqual([name, false])
         else expect([name, first, text]).toEqual([name, first, `${why} ${recoveryCopy.stillOut}`])
-        expect([name, savedAttempt()]).toEqual([name, kept])
+        expect([name, savedAttempt()]).toEqual([name, first === 'ended' ? { ...kept!, ended: true } : kept])
       }
     }
   })
 
   test('another one waits: only when Mamoru says that it is this same attempt is it told as its own, and never as calm otherwise', async () => {
-    const says = (state: string) => () => json(200, { ...waiting, state })
+    const says = (state: string) => () => stands(state)
     const none = () => refusal(404, 'RECOVERY_NOT_FOUND')
+    const ended = says('ended')
     const maybe = `A recovery of this account already waits, and it may be with another passkey. ${recoveryCopy.notYours} ${recoveryCopy.stillOut}`
     const other = `A recovery of this account already waits, with another passkey. ${recoveryCopy.notYours}`
     const answers: [string, () => Reply, string][] = [
       ['unsettled', says('unsettled'), recoveryCopy.onItsWay],
       ['not found', none, maybe],
-      ['taken', says('taken'), maybe],
       ['no answer', () => 'lost', maybe],
       ['an error', () => refusal(503, 'RECOVERY_PROGRESS_UNAVAILABLE'), maybe],
       // Its own cannot arrive any more, so the one that waits is not its own.
-      ['ended', says('ended'), other],
+      ['ended', ended, other],
       ['dropped', says('dropped'), other],
+      ['taken', says('taken'), other],
     ]
     for (const [name, answer, text] of answers) {
-      for (const before of [says('unsettled'), none]) {
+      // What was said before the try decides nothing.
+      for (const before of [says('unsettled'), none, ended, says('dropped')]) {
         for (const step of ['prepare', 'request'] as const) {
           await settle()
           another()
@@ -331,8 +335,11 @@ describe('the client of the recovery screens, one Safe (#613)', () => {
           const e = await start().then(() => null, (x: unknown) => x)
           expect([name, step, recoveryProblem(e, true).text]).toEqual([name, step, text])
           expect(recoveryProblem(e, true).text.includes('on its way')).toBe(name === 'unsettled')
-          // It stays kept, whatever is said.
-          expect([name, savedAttempt()]).toEqual([name, first])
+          // It stays kept, whatever is said, and that it ended too: once another one starts, Mamoru does not know it.
+          expect([name, savedAttempt()]).toEqual([name, { ...first!, ...(name === 'ended' || (before === ended && !['unsettled', 'dropped', 'taken'].includes(name)) ? { ended: true } : {}) }])
+          // Another failure a minute later says the same of it.
+          instead = { prepare: [refusal(503, 'RECOVERY_READ_UNAVAILABLE')] }
+          expect([name, step, recoveryProblem(await start().then(() => null, (x: unknown) => x), true).text.endsWith(recoveryCopy.stillOut)]).toEqual([name, step, text !== other])
         }
       }
     }

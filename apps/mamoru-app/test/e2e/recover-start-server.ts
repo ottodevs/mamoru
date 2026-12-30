@@ -23,8 +23,8 @@ const PASSWORD = 'a long password for the file'
 const file = await createRecoveryFile(PASSWORD, { n: 2 ** 12 })
 const other = await createRecoveryFile(PASSWORD, { n: 2 ** 12 })
 
-/** What the spec changes and reads. `replaced`: the operator keeps a later recovery of the account, and none of this one. `refuse`: its code at the prepare. `lose`: the answer to the request is lost, and the request too with 'all'. */
-const at = { refuse: null as string | null, lose: false as boolean | 'all', stands: null as Partial<RecoveryRecord> | null, cancelled: false, replaced: false }
+/** What the spec changes and reads. `replaced`: the operator keeps a later recovery of the account, and none of this one. `refuse`: its code at the prepare, and `then` what changes with it. `lose`: the answer to the request is lost, and the request too with 'all'. */
+const at = { refuse: null as string | null, lose: false as boolean | 'all', stands: null as Partial<RecoveryRecord> | null, cancelled: false, replaced: false, then: null as object | null }
 let record: RecoveryRecord | null = null
 let requests = 0
 const bodies: string[] = []
@@ -35,7 +35,10 @@ const operatorFetch = async (url: string, init?: RequestInit) => {
   const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
   const what = url.split('/').slice(6).join('/')
   if (what === 'guardian-recovery/prepare') {
-    if (at.refuse) return Response.json({ error: 'refused', code: at.refuse }, { status: 409 })
+    if (at.refuse) {
+      Object.assign(at, at.then)
+      return Response.json({ error: 'refused', code: at.refuse }, { status: 409 })
+    }
     const np = body.newPasskey as { x: Hex; y: Hex }
     const owner = recoveryPasskeyOwner(BigInt(np.x), BigInt(np.y)).address
     // As the relay: one that is not on chain is asked for again by its own passkey alone.
@@ -88,7 +91,7 @@ const server = Bun.serve({
         const change = (await req.json()) as { reset?: true; bound?: true } & Partial<typeof at>
         const { reset, bound, ...rest } = change
         if (reset) {
-          Object.assign(at, { refuse: null, lose: false, stands: null, cancelled: false, replaced: false })
+          Object.assign(at, { refuse: null, lose: false, stands: null, cancelled: false, replaced: false, then: null })
           record = null
           requests = 0
           bodies.length = 0

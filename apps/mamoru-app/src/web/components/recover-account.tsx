@@ -8,7 +8,7 @@ import type { Address } from '@mamoru/domain'
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { shortAddress } from '../lib/passkey.ts'
 import type { NewPasskey } from '../lib/guardian-recovery.ts'
-import { accountOf, accountOfKit, dayOf, endOf, forgetAttempt, isRecoveryFile, keepEnd, keepPasskey, keptPasskey, type LeftOutSafe, listOf, mayArrive, type RecoveryClient, recoveryCopy as copy, type RecoveryProblem, recoveryProblem, type RecoveryProgress, type RecoveryTarget, saveAttempt, savedAttempt, strokeOf } from '../lib/recovery-flow.ts'
+import { accountOf, accountOfKit, dayOf, endOf, forgetAttempt, isEnd, isRecoveryFile, keepEnd, keepPasskey, keptPasskey, type LeftOutSafe, listOf, mayArrive, type RecoveryClient, recoveryCopy as copy, type RecoveryProblem, recoveryProblem, type RecoveryProgress, type RecoveryTarget, saveAttempt, savedAttempt, strokeOf } from '../lib/recovery-flow.ts'
 import { InkHead, type InkStep } from './ink-sheet.tsx'
 import { Modal } from './ui.tsx'
 import '../recover.css'
@@ -135,7 +135,7 @@ export function RecoverAccount({ client, offered, onClose, onSignIn, onSaved }: 
     let asking = false
     let over = !!progress && OVER.includes(progress.state)
     /** That it ended, once seen: an answer that knows nothing of it does not undo it. */
-    let end = progress?.state === 'ended' ? progress : endOf({ account, attempt })
+    let end = isEnd(progress) ? progress : endOf({ account, attempt })
     const ask = async () => {
       // One question at a time, so an old answer never lands on a newer one.
       if (asking || over) return
@@ -144,8 +144,8 @@ export function RecoverAccount({ client, offered, onClose, onSignIn, onSaved }: 
         const said = await client.progress(account, attempt)
         if (!on) return
         if (said) {
-          end = said.state === 'ended' ? said : null
-          keepEnd({ account, attempt }, !!end)
+          end = isEnd(said) ? said : null
+          keepEnd({ account, attempt }, said)
         }
         const p = said ?? end
         setNow(Date.now())

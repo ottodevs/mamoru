@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { getAddress } from 'viem'
 import { FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
 import { progressFixture, RECOVERY_CASES } from '../../src/web/fixtures/recovery.ts'
-import { accountOf, accountOfKit, dayOf, endOf, forgetAttempt, isRecoveryFile, keepEnd, keepPasskey, keptPasskey, listOf, mayArrive, recoveryCopy, recoveryProblem, saveAttempt, savedAttempt, stillOut, strokeOf } from '../../src/web/lib/recovery-flow.ts'
+import { accountOf, accountOfKit, dayOf, endOf, forgetAttempt, isEnd, isRecoveryFile, isSpent, keepEnd, keepPasskey, keptPasskey, listOf, mayArrive, recoveryCopy, recoveryProblem, type RecoveryProgress, saveAttempt, savedAttempt, stillOut, strokeOf } from '../../src/web/lib/recovery-flow.ts'
 
 // otto/mamoru#497: what the recovery screens decide with no key, no prompt and no request.
 
@@ -95,24 +95,31 @@ describe('the attempt this device keeps', () => {
     try {
       const mine = { account: SAFE, attempt: 'one', passkey: { credentialId: 'id', x: '0x1', y: '0x2' } } as const
       saveAttempt(mine)
+      const ended: RecoveryProgress = { state: 'ended', startedAt: '', readyAt: null, targets: [{ chainId: 8453, network: 'Base', safe: SAFE, state: 'cancelled', executeAfter: null, waitSeconds: 604_800 }], leftOut: [] }
       expect(endOf(mine)).toBeNull()
+      // Not while one network still has it, or may.
+      for (const state of ['waiting', 'open', 'sending', 'unsettled'] as const) {
+        const p: RecoveryProgress = { ...ended, targets: [ended.targets[0]!, { ...ended.targets[0]!, chainId: 1, state }] }
+        keepEnd(mine, p)
+        expect([state, savedAttempt(), isEnd(p), isSpent(p)]).toEqual([state, mine, false, false])
+      }
       for (const other of [{ account: SAFE, attempt: 'two' }, { account: '0x1111111111111111111111111111111111111111', attempt: 'one' }] as const) {
-        keepEnd(other, true)
+        keepEnd(other, ended)
         expect(savedAttempt()).toEqual(mine)
       }
-      keepEnd(mine, true)
+      keepEnd(mine, ended)
       expect(savedAttempt()).toEqual({ ...mine, ended: true })
       expect(endOf(mine)).toMatchObject({ state: 'ended', readyAt: null, targets: [] })
       expect(endOf({ account: SAFE, attempt: 'two' })).toBeNull()
       expect(strokeOf(endOf(mine), Date.now())).toEqual([1, 1, 1, 0.07])
-      keepEnd(mine, false)
+      keepEnd(mine, { ...ended, state: 'waiting' })
       expect(savedAttempt()).toEqual(mine)
       // Only what this page wrote counts.
       store.set('mamoru.recovery', JSON.stringify({ ...mine, ended: 'yes' }))
       expect(savedAttempt()).toEqual(mine)
       // Forgotten: nothing comes back with an answer that arrives later.
       forgetAttempt(mine)
-      keepEnd(mine, true)
+      keepEnd(mine, ended)
       expect(savedAttempt()).toBeNull()
     } finally {
       Object.defineProperty(globalThis, 'localStorage', { configurable: true, writable: true, value: before })

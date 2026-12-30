@@ -5,7 +5,7 @@ import { askChallenge, post, RecoveryRequestError, startRecoveryWithFile, type N
 import { base64url, createOwnerPasskey, labelPasskey, PasskeyError } from './passkey.ts'
 import { isPasskeyCancel } from './passkey-sign.ts'
 import { withDecryptedKey } from './recovery-file.ts'
-import { forgetAttempt, saveAttempt, savedAttempt, stillOut, type RecoveryClient, type RecoveryProgress, type RecoveryStart, type SavedAttempt } from './recovery-flow.ts'
+import { forgetAttempt, isSpent, keepEnd, saveAttempt, savedAttempt, stillOut, type RecoveryClient, type RecoveryProgress, type RecoveryStart, type SavedAttempt } from './recovery-flow.ts'
 
 const chainName = (chainId: number) => SUPPORTED_CHAINS.find((c) => c.chainId === chainId)?.name ?? `chain ${chainId}`
 
@@ -84,8 +84,9 @@ async function start({ account, file, password, newPasskey }: Parameters<Recover
     const p = await progress(account, before).catch(() => {
       throw new RecoveryRequestError('RECOVERY_UNKNOWN', 'The recovery may have started.')
     })
+    if (p) keepEnd({ account, attempt: before }, p)
     if (p && !AGAIN.includes(p.state)) return { attempt: before, progress: p }
-    cleared = { attempt: before, at: Date.now(), out: !p || p.state === 'unsettled' }
+    cleared = { attempt: before, at: Date.now(), out: !isSpent(p) }
   }
   let out = !!before && cleared!.out
   const left: { now?: SavedAttempt; was?: SavedAttempt | null } = {}
@@ -125,12 +126,12 @@ async function start({ account, file, password, newPasskey }: Parameters<Recover
       // It may have arrived meanwhile: it is this same recovery. Unless Mamoru says so, what waits can be somebody else's.
       const waits = code === 'RECOVERY_PENDING'
       const p = await progress(account, before).catch(() => null)
+      if (p) keepEnd({ account, attempt: before }, p)
       if (p && !AGAIN.includes(p.state) && !(waits && p.state === 'taken')) return { attempt: before, progress: p }
-      if (p?.state === 'ended' || p?.state === 'dropped') out = false
-      if (p?.state === 'unsettled') {
-        out = true
-        if (waits) e = new RecoveryRequestError('RECOVERY_ON_ITS_WAY', 'The first request is still on its way.')
-      }
+      // By this answer and not by the one from before the try: with none, it can still arrive. The next try says the same.
+      out = !isSpent(p)
+      if (cleared?.attempt === before) cleared.out = out
+      if (waits && p?.state === 'unsettled') e = new RecoveryRequestError('RECOVERY_ON_ITS_WAY', 'The first request is still on its way.')
     }
     if (code !== 'RECOVERY_RATE_LIMITED') ahead(account).catch(() => undefined)
     throw out ? stillOut(e) : e
