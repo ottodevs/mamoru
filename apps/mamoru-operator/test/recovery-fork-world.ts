@@ -1,6 +1,6 @@
 // One local fork of Base, Ethereum or Monad with what the recovery fork tests need: accounts created as onboarding creates
 // them, a relayer that signs before it broadcasts (as the Relayer does), time that can be moved, and the passkey's approvals.
-// Lab chain ids, never the real ones. The upstream goes through the loopback fork proxy, never in argv.
+// Lab chain ids and not the real ones, but where what is signed names several chains by theirs. The upstream goes through the loopback fork proxy, never in argv.
 import { createPublicClient, createWalletClient, getAddress, http, keccak256, parseEventLogs, type Hex, type PublicClient, type TransactionReceipt, type WalletClient } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { Address, OwnerSignature } from '@mamoru/domain'
@@ -24,11 +24,12 @@ const relayerKey = privateKeyToAccount('0xac0974bec39a17e36ba4a6b4d238ff944bacb4
 export type SafeRead = Extract<GuardianRead, { kind: 'safe' }>
 export type Fork = Awaited<ReturnType<typeof startFork>>
 
-export async function startFork(chain: ForkChain) {
-  const chainId = chain.labChainId
+/** `ownId`: with the id of the chain it is of, for what is signed for several of them at once. Everything goes to this anvil all the same. */
+export async function startFork(chain: ForkChain, ownId = false) {
+  const chainId = ownId ? chain.registry.chainId : chain.labChainId
   const registry = chain.registry
   if (!process.env[chain.env]) process.env[chain.env] = chain.fallback
-  assertLabChainId(chainId)
+  if (!ownId) assertLabChainId(chainId)
   const proxy = startForkProxy(chain.env)
   const s = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
   const port = s.port as number

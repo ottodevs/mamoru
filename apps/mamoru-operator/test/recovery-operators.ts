@@ -1,0 +1,247 @@
+// The world of the tests of a recovery on every Safe of an account (otto/mamoru#613): the two operators that keep it, which speak over
+// their real routes, over three networks that each keep their own Safe, module and blocks. The fork test gives them real ones.
+import { spyOn } from 'bun:test'
+import { getAddress, isAddressEqual, pad, toHex, TransactionNotFoundError, TransactionReceiptNotFoundError, type Hex, type PublicClient } from 'viem'
+import { privateKeyToAccount } from 'viem/accounts'
+import type { AccountContext, Address, RemoteSpec } from '@mamoru/domain'
+import { address, baseRegistry, monadRegistry } from '@mamoru/registry'
+import { liveWmonUsdcMonadV6, POLICIES } from '@mamoru/policy'
+import { recoveryTypedData, RECOVERY_MODULE } from '@mamoru/account/guardian'
+import { recoveryPasskeyOwner } from '@mamoru/account/guardian/recovery'
+import { everyRecoveryMessage, type RecoveryTargets } from '@mamoru/account/guardian/recovery-every'
+import { accountSetup, counterfactualAddress } from '@mamoru/account/recovery'
+import { remoteInput, remoteSafe } from '@mamoru/account/remote'
+import { webAuthnSigner } from '@mamoru/account/safe'
+import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
+import { recoveryModuleCode } from '../../../packages/scenarios/recovery-module/index.ts'
+import { Operator, type OperatorConfig } from '../src/operator.ts'
+import { decisionAsker } from '../src/recovery-attempt.ts'
+import { neverLeft } from '../src/recovery-progress.ts'
+import { RemotePeer } from '../src/remote-peer.ts'
+import type { Relayer } from '../src/relayer.ts'
+import { startServer } from '../src/server.ts'
+import type { RecoveryWitnesses } from '../src/recovery-witnesses.ts'
+import type { AccountState, StateStore } from '../src/state.ts'
+
+export const SECRET = 'operator-secret-for-tests-only-0123456789'
+const SIGNER = address('SafeWebAuthnSharedSigner', baseRegistry)
+export const [passkey, fresh, second] = [PASSKEY_SCALARS.a1, PASSKEY_SCALARS.a2, `0x3f${PASSKEY_SCALARS.a2.slice(4)}` as const].map((k) => new SoftwarePasskey(k)) as [SoftwarePasskey, SoftwarePasskey, SoftwarePasskey]
+export const K3 = recoveryPasskeyOwner(fresh.x, fresh.y).address
+export const file = privateKeyToAccount('0x3b1f7c9e2d5a4f60c8e9b2a17d4c6e5f0a9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d')
+export const FILE = file.address as Address
+export const other = privateKeyToAccount(`0x5a7e${'42'.repeat(30)}`)
+export const words = (k: SoftwarePasskey) => ({ x: toHex(k.x, { size: 32 }), y: toHex(k.y, { size: 32 }) })
+export const ctx: AccountContext = { accountKey: 'k', chainId: 8453, address: counterfactualAddress(accountSetup([SIGNER], 7n, webAuthnSigner(passkey.x, passkey.y))), owners: [SIGNER], saltNonce: '7', passkey: { credentialId: 'unit', ...words(passkey) } }
+export const SPEC: RemoteSpec = { chainId: 143, policyId: liveWmonUsdcMonadV6.policyId, sessionKey: `0x${'11'.repeat(20)}`, validAfter: 1_790_000_000, validUntil: 1_821_536_000, capUsdc: '50000000' }
+export const HOME = getAddress(ctx.address) as Address
+export const REMOTE = getAddress(remoteSafe(remoteInput(ctx, SPEC, monadRegistry)).address) as Address
+export const monadCtx: AccountContext = { ...ctx, accountKey: 'k@143', chainId: 143, address: REMOTE, remote: SPEC }
+export const WEEK = 7 * 86_400
+export const LONG = getAddress('0x9BacD92F4687Db306D7ded5d4513a51EA05df25b') as Address
+
+export type Net = ReturnType<typeof network>
+/** One network with one Safe of the account. */
+export function network(chainId: 8453 | 1 | 143, safe: Address) {
+  const n = {
+    chainId, safe, now: BigInt(Math.floor(Date.now() / 1000)), head: 1_000n, final: 990n, /** When the final block is from. */ finalAt: BigInt(Math.floor(Date.now() / 1000)), down: false, code: true, factory: true, money: 0n, noBalance: false, modules: [RECOVERY_MODULE] as Address[],
+    owners: [SIGNER] as Address[], guardians: [FILE] as Address[], threshold: 1n, nonce: 0n, request: null as { newOwners: Address[]; executeAfter: bigint } | null,
+    /** What becomes of a transaction: mined; nowhere, its answer lost; mined, its answer lost; refused before it leaves; still in the pool; mined after something else took its nonce. */
+    sends: 'mined' as 'mined' | 'lost' | 'late' | 'refused' | 'pool' | 'reverted', simulates: true,
+    sent: [] as Hex[], pool: new Set<Hex>(),
+  }
+  const receipts = new Map<Hex, object>()
+  const hashOf = (b: bigint) => toHex((BigInt(chainId) << 64n) + b, { size: 32 })
+  const up = () => {
+    if (n.down) throw new Error('HTTP 503')
+  }
+  type Held = Pick<typeof n, 'owners' | 'guardians' | 'threshold' | 'nonce' | 'request' | 'modules'>
+  /** What the Safe held in every block under this one; from the last of them on, what `n` says. */
+  const before: { under: bigint; held: Held }[] = []
+  const heldAt = (hash?: Hex): Held => (hash && before.find((b) => (BigInt(hash) & ((1n << 64n) - 1n)) < b.under)?.held) || n
+  /** `sees`: what this provider has that the chain does not. */
+  const provider = (sees: () => Partial<Held> & { down?: boolean; final?: bigint; finalAt?: bigint } = () => ({})) => ({
+    getBlock: async (a?: { blockTag?: string; blockNumber?: bigint }) => {
+      up()
+      if (sees().down) throw new Error('HTTP 503')
+      const { final, finalAt } = { ...n, ...sees() }
+      const number = a?.blockNumber ?? (a?.blockTag === 'finalized' ? final : n.head)
+      return { number, hash: hashOf(number), timestamp: a?.blockTag === 'finalized' ? finalAt : n.now }
+    },
+    getBlockNumber: async () => n.head,
+    getCode: async ({ address: a }: { address: Address }) => (up(), isAddressEqual(a, safe) && !n.code ? undefined : (recoveryModuleCode(a) ?? '0x6080')),
+    getBalance: async () => (up(), n.noBalance ? Promise.reject(new Error('HTTP 503')) : n.money),
+    getTransactionCount: async () => n.sent.length,
+    getTransactionReceipt: async ({ hash }: { hash: Hex }) => receipts.get(hash) ?? Promise.reject(new TransactionReceiptNotFoundError({ hash })),
+    getTransaction: async ({ hash }: { hash: Hex }) => (n.pool.has(hash) ? { hash } : Promise.reject(new TransactionNotFoundError({ hash }))),
+    getLogs: async () => [],
+    call: async () => (n.simulates ? { data: '0x' } : Promise.reject(new Error('execution reverted'))),
+    readContract: async ({ functionName, args, blockHash }: { functionName: string; args?: readonly unknown[]; blockHash?: Hex }) => {
+      up()
+      const h = { ...heldAt(blockHash), ...sees() }
+      switch (functionName) {
+        case 'getOwners': return h.owners
+        case 'getThreshold': return 1n
+        case 'nonce': return h.nonce
+        case 'getModulesPaginated': return [h.modules, '0x0000000000000000000000000000000000000001']
+        case 'getStorageAt': return pad('0x00', { size: 32 })
+        case 'isModuleEnabled': return h.modules.includes(args![0] as Address)
+        case 'getGuardians': return h.guardians
+        case 'threshold': return h.threshold
+        case 'balanceOf': return 0n
+        case 'getRecoveryRequest': return h.request ? { guardiansApprovalCount: 1n, newThreshold: 1n, ...h.request } : { guardiansApprovalCount: 0n, newThreshold: 0n, executeAfter: 0n, newOwners: [] }
+        default: throw new Error(functionName)
+      }
+    },
+  }) as unknown as PublicClient
+  /** One block more, with what it changes. */
+  const mine = (change: Partial<Held>) => {
+    n.head += 1n
+    const { owners, guardians, threshold, nonce, request, modules } = n
+    before.push({ under: n.head, held: { owners, guardians, threshold, nonce, request, modules } })
+    Object.assign(n, change)
+  }
+  const send = async (tx: { to: Address; data: Hex }, onSigned?: (hash: Hex, nonce: number) => void, _only?: { nonce: number }) => {
+    if (n.sends === 'refused') throw new Error('no gas for it')
+    const hash = toHex((BigInt(chainId) << 128n) + BigInt(n.sent.length), { size: 32 })
+    onSigned?.(hash, n.sent.length)
+    n.sent.push(tx.data)
+    if (n.sends === 'pool') n.pool.add(hash)
+    if (n.sends === 'lost' || n.sends === 'pool') throw new Error('the answer was lost')
+    mine({ nonce: n.nonce + 1n, ...(n.sends === 'reverted' ? {} : { request: { newOwners: [K3], executeAfter: n.now + BigInt(WEEK) } }) })
+    const receipt = { status: n.sends === 'reverted' ? 'reverted' : 'success', transactionHash: hash, blockNumber: n.head, blockHash: hashOf(n.head), logs: [] }
+    receipts.set(hash, receipt)
+    if (n.sends === 'late') throw new Error('the answer was lost')
+    return { hash, receipt }
+  }
+  /** Its latest block is final, and from after all that was done. */
+  const settle = () => void Object.assign(n, { final: n.head, finalAt: BigInt(Math.ceil(Date.now() / 1000)) + 1n })
+  return { n, client: provider(), provider, send, mine, settle }
+}
+
+const servers: { stop: (now: boolean) => void }[] = []
+export const stopServers = () => void servers.splice(0).forEach((s) => s.stop(true))
+
+type Opts = { sibling?: boolean; monad?: boolean; every?: boolean; monadEvery?: boolean; /** Who confirms what is final, on every network; none is a lab. */ witnesses?: (net: 'base' | 'eth' | 'monad') => RecoveryWitnesses }
+/** What an operator reads and sends with on one network. */
+type Port = { client: PublicClient; send: (tx: { to: Address; data: Hex }, onSigned?: (hash: Hex, nonce: number) => void, only?: { nonce: number }) => Promise<unknown>; relayer?: Address }
+
+/** The two operators over three networks, made up or forked: the one of Base, which sends on Ethereum too, and the one of Monad. */
+export function operators(nets: { base: Port; eth: Port; monad: Port }, home: AccountContext, there: AccountContext, o: Opts = {}) {
+  const flags = { base: true, monad: true }
+  const line = { down: false, /** Answers that never arrive, by the last part of their route. */ lost: new Set<string>(), asked: [] as string[] }
+  const operator = (net: Port, c: AccountContext, over: Partial<OperatorConfig>, on: () => boolean) => {
+    const acc: AccountState = { accountKey: c.accountKey, ctx: c, trusted: true, active: false, grants: [], revoked: [], managedTokenIds: [], depositsAfter: '0', historyFromBlock: '0', epoch: 0, ops: [], seq: 0 }
+    const state = { accounts: { [c.accountKey]: acc } as Record<string, AccountState> }
+    const disk = { full: false, saves: 0, /** Fails from this save on. */ at: Infinity }
+    const save = () => {
+      disk.saves++
+      if (disk.full || disk.saves >= disk.at) throw new Error('ENOSPC')
+    }
+    const relayer = { address: net.relayer ?? `0x${'7'.repeat(40)}`, send: (tx: { to: Address; data: Hex }, _a: unknown, _b: unknown, onSigned?: (hash: Hex, nonce: number) => void, only?: { nonce: number }) => net.send(tx, onSigned, only) } as unknown as Relayer
+    const cfg = {
+      chainId: c.chainId, registry: c.chainId === 143 ? monadRegistry : baseRegistry, ...(c.chainId === 143 ? { chainWrites: [143] } : {}), blockTimeMs: 200, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, recoveryWitnesses: o.witnesses?.(c.chainId === 143 ? 'monad' : 'base') ?? 'none',
+      opsFlags: () => ({ guardian_recovery: on(), second_passkey_live: true, approve_any_passkey: true }), opsScopedFlags: () => ({ guardian_recovery: on() ? null : [], approve_any_passkey: null }), ...over,
+    } as unknown as OperatorConfig
+    return { op: new Operator(cfg, net.client, relayer, { state, save } as unknown as StateStore), acc, disk, state }
+  }
+  const serve = (op: Operator) => {
+    const server = startServer(op, { secret: SECRET, hostname: '127.0.0.1', port: 0, rpcMetrics: { snapshot: () => ({}) } as never, gitSha: 'x', bootedAt: 0 })
+    servers.push(server)
+    return `http://127.0.0.1:${server.port}`
+  }
+  const monad = operator(nets.monad, there, { recoversEverySafe: o.monadEvery ?? true }, () => flags.monad)
+  const between = async (url: string, init: RequestInit) => {
+    const route = url.split('/').at(-1)!
+    line.asked.push(route)
+    if (line.down) throw new Error('ECONNREFUSED')
+    const res = await fetch(url, init)
+    if (line.lost.has(route)) throw new Error('timeout')
+    return res
+  }
+  const base = operator(nets.base, home, { recoversEverySafe: o.every ?? true, remotePeers: { 143: new RemotePeer(143, serve(monad.op), SECRET, between) } }, () => flags.base)
+  base.op.siblingBackup = {
+    client: nets.eth.client, relayer: () => nets.eth.relayer ?? `0x${'8'.repeat(40)}`, witnesses: () => o.witnesses?.('eth') ?? 'none', send: nets.eth.send.bind(nets.eth),
+    busy: async () => false, forget: () => {}, unsettled: async () => null, spendLost: async () => {}, sentFor: () => o.sibling ?? true,
+  } as unknown as typeof base.op.siblingBackup
+  if (o.monad ?? true) base.acc.remote = { chainId: 143, address: there.address as Hex, spec: SPEC, permissionIds: [] }
+  const homeUrl = serve(base.op)
+  const asker = decisionAsker(homeUrl, SECRET)
+  const homeDown = { it: false }
+  ;(monad.op.cfg as { askRecoveryDecision?: unknown }).askRecoveryDecision = (attempt: string) => (homeDown.it ? Promise.reject(new Error('ECONNREFUSED')) : asker(attempt))
+  /** How each request is: `over` for one of an attempt that ended before it left. */
+  const slots = (): (string | undefined)[] => [base.acc.guardianRecovery, base.acc.recoveryElsewhere?.[1]?.guardianRecovery, monad.acc.guardianRecovery].map((r) => (r && neverLeft(r) ? 'over' : r?.state))
+  const locked = () => [base.op, monad.op].map((op, i) => {
+    const release = op.ownerSetLock(i ? 'k@143' : 'k')
+    release?.()
+    return !release
+  })
+  return { baseOp: base, monadOp: monad, homeUrl, flags, line, homeDown, slots, locked, /** The accounts whose lock the test took. */ mine: new Set<string>() }
+}
+export type Operators = ReturnType<typeof operators>
+
+export function world(o: Opts = {}) {
+  const nets = { base: network(8453, HOME), eth: network(1, HOME), monad: network(143, REMOTE) }
+  // What it sends with is replaced by some tests.
+  const w = operators({ base: { client: nets.base.client, send: (...a) => nets.base.send(...a) }, eth: { client: nets.eth.client, send: (...a) => nets.eth.send(...a) }, monad: { client: nets.monad.client, send: (...a) => nets.monad.send(...a) } }, ctx, monadCtx, o)
+  // Its code hash is checked on the forks.
+  for (const [op, chainId, net] of [[w.baseOp.op, 8453, nets.base], [w.baseOp.op, 1, nets.eth], [w.monadOp.op, 143, nets.monad]] as const) {
+    const relay = (op as unknown as { recoveryRelayOf(c: number): { factoryHere: () => Promise<boolean> } }).recoveryRelayOf(chainId)
+    relay.factoryHere = async () => (net.n.down ? Promise.reject(new Error('HTTP 503')) : net.n.factory)
+  }
+  return { ...nets, ...w, sent: () => [nets.base.n.sent.length, nets.eth.n.sent.length, nets.monad.n.sent.length] }
+}
+export type World = ReturnType<typeof world>
+
+/** The attempts write what they do on their own: until what the last call left is done, however slow a node makes it. What the test holds itself is not waited for. */
+export const quiet = async (w: Operators, most = 120_000) => {
+  const held = () => [w.baseOp.op, w.monadOp.op].flatMap((op) => [...(op as unknown as { ownerSetHeld: Set<string> }).ownerSetHeld]).filter((k) => !w.mine.has(k))
+  for (const until = performance.now() + most; held().length; await Bun.sleep(1)) if (performance.now() > until) throw new Error(`still at work after ${most} ms: ${held().join(', ')}`)
+}
+const LATER = { now: 0 }
+const real = Date.now
+/** Before the operators are made: they keep the clock they were given. */
+export const ownClock = () => void ((LATER.now = 0), (Date.now = () => real() + LATER.now))
+export const realClock = () => void (Date.now = real)
+/** So much later, for both operators. */
+export const after = (ms: number) => void (LATER.now += ms)
+/** One pass of each operator, and what they said to ops. */
+export const pass = async (w: Operators, ops: ('base' | 'monad')[] = ['base', 'monad']) => {
+  const err = spyOn(console, 'error').mockImplementation(() => {})
+  const log = spyOn(console, 'log').mockImplementation(() => {})
+  try {
+    for (const o of ops) await w[`${o}Op`].op.tickGuardianRecoveries()
+    await quiet(w)
+    return err.mock.calls.map((c) => c.map(String).join(' ')).filter((l) => l.includes('[alert]'))
+  } finally {
+    err.mockRestore()
+    log.mockRestore()
+  }
+}
+
+let ids = 0
+/** What the browser sends: the file's text for `list` and one request for each of its targets. */
+export async function asks(list: RecoveryTargets, over: { account?: Address; key?: typeof file; passkey?: SoftwarePasskey; owner?: Address; nonce?: string; text?: Partial<RecoveryTargets>; skip?: number; swap?: number; later?: number } = {}) {
+  const key = over.key ?? file
+  const pass = over.passkey ?? fresh
+  const newOwner = over.owner ?? recoveryPasskeyOwner(pass.x, pass.y).address
+  const said = { domain: 'app.mamoru.lol', account: over.account ?? HOME, guardian: key.address as Address, newOwner, nonce: over.nonce ?? `attempt-${String(++ids).padStart(12, '0')}`, issuedAt: new Date(Date.now()).toISOString() }
+  const message = everyRecoveryMessage({ ...said, ...list, ...over.text })
+  const requests = await Promise.all(
+    list.targets
+      .filter((t) => t.chainId !== over.skip)
+      .map(async (t) => {
+        const recoveryNonce = t.chainId === over.later ? String(BigInt(t.recoveryNonce) + 1n) : t.recoveryNonce
+        const signature = await key.signTypedData(recoveryTypedData({ chainId: t.chainId, safe: t.safe, newOwners: [t.chainId === over.swap ? (other.address as Address) : newOwner], nonce: BigInt(recoveryNonce), module: t.module }))
+        return { chainId: t.chainId, safe: t.safe, module: t.module, recoveryNonce, signature }
+      }),
+  )
+  return { guardian: key.address, newPasskey: words(pass), proof: { message, signature: await key.signMessage({ message }) }, nonce: said.nonce, issuedAt: said.issuedAt, domain: said.domain, requests }
+}
+export const quietly = async <T>(f: () => Promise<T>): Promise<T> => {
+  const spies = [spyOn(console, 'error').mockImplementation(() => {}), spyOn(console, 'log').mockImplementation(() => {})]
+  try {
+    return await f()
+  } finally {
+    for (const s of spies) s.mockRestore()
+  }
+}
