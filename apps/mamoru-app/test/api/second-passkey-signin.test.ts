@@ -433,6 +433,7 @@ describe('RCS-72: an account whose signers never changed signs in as it did befo
     'an add that was prepared': (w) => ownerSet(w, WALLET, null),
     'an add over the set it was created with': (w) => ownerSet(w, K2.proxy, [SHARED]),
     'an owner set other than the one it was created with': (w) => ownerSet(w, SHARED, [SHARED, WALLET]),
+    'an owner set nobody confirmed': (w) => ownerSet(w, SHARED, null),
     'a second passkey': (w) => w.second(),
     'a second passkey alone': (w) => (w.second(), run(w, 'DELETE FROM account_owner_sets')),
     'a removal that was prepared': (w) => run(w, "INSERT INTO account_owner_removals (account_key, owner, owners_before, state, named_at, updated_at) VALUES (?, ?, '[]', 'named', 'x', 'x')", w.id.accountKey, WALLET),
@@ -496,6 +497,33 @@ describe('RCS-72: an account whose signers never changed signs in as it did befo
     run(w, 'UPDATE accounts SET session_owners = NULL')
     w.broken.set('base-rpc', 'down')
     expect((await w.signIn(K1)).body).toEqual(AGAIN)
+  })
+
+  test('a removal that can no longer run, because the home changed outside Mamoru, leaves that change on record when it is dropped', async () => {
+    const w = await plain(false)
+    run(w, 'UPDATE accounts SET owners_json = ?', JSON.stringify([SHARED, WALLET]))
+    w.chain[8453] = { owners: [SHARED, WALLET], nonce: 3n }
+    const k1 = (await w.signIn(K1)).cookie!
+    await w.settled()
+    expect((await w.post('/signers/remove/prepare', { owner: WALLET })).status).toBe(200)
+    // WALLET, which was to go, put K2 in the place of K1.
+    w.chain[8453] = { owners: [WALLET, K2.proxy], nonce: 9n }
+    const settle = () => settleRemoval(w.h.env, w.chainFetch, w.h.db.raw.query('SELECT * FROM accounts').get() as AccountRow, 'x')
+    const named = () => (w.h.db.raw.query('SELECT COUNT(*) AS n FROM account_owner_removals').get() as { n: number }).n
+    w.fail(/session_epoch = \(SELECT/)
+    expect([(await settle()).state, named(), w.epoch()]).toEqual(['unsettled', 1, 0])
+    w.fail(null)
+    expect([(await settle()).state, named(), w.epoch(), w.kept()]).toEqual(['none', 0, 1, lower(WALLET, K2.proxy)])
+    expect([(await w.session(k1)).status, (await w.signIn(K1)).body]).toEqual([401, FAILED])
+  })
+
+  test('a home with a record that is not deployed yet is read once, not again after the sign-in', async () => {
+    const w = await plain(false)
+    w.chain[8453] = null
+    w.second()
+    expect((await w.signIn(K1)).status).toBe(200)
+    await w.settled()
+    expect(w.reads.sort()).toEqual(TWO)
   })
 
   for (const [by, enter] of Object.entries({ 'a sign-in': (w: W) => w.signIn(K1), 'a support link': (w: W) => w.support(K1) }))

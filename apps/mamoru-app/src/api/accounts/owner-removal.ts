@@ -8,7 +8,7 @@ import { secondPasskeyLive } from './approver.ts'
 import { readSafeOwners } from './owner-set.ts'
 import { ownersOf, type AccountRow } from './store.ts'
 import { ownerRpcUrls, readOwnersTwice } from './safe-owners.ts'
-import { endedByRemoval, heldOf, raised, type Seen } from './session-owners.ts'
+import { endedByRemoval, heldOf, raised, sessionsUnder, type Seen } from './session-owners.ts'
 
 // otto/mamoru#594: the owner removal an account is making (account_owner_removals), and the records that follow it once
 // the home Safe shows it: account_owner_sets (the set every other Safe follows) and second_passkeys (a passkey's key).
@@ -125,6 +125,15 @@ export async function settleRemoval(env: Env, fetcher: ChainFetch | undefined, r
     const s = await record()
     if (s.state === 'done') console.error(`owner removal of ${row.account_key} recorded, the home Safe holds ${chain.join(',')}`)
     return s
+  }
+  // otto/mamoru#660: the row may be the account's only record that its signers changed (SIGNERS_MOVED), so what two providers
+  // just said is kept before it goes.
+  try {
+    const held = (await secondPasskeyLive(env.DB)) ? await heldOf(env.DB, row.account_key) : null
+    if (held && (await sessionsUnder(env.DB, held, home, false)) === null) return { state: 'unsettled', why: 'the owners of the home could not be kept' }
+  } catch (e) {
+    console.error(`owners of ${row.account_key} not kept: ${e instanceof Error ? e.message : String(e)}`)
+    return { state: 'unsettled', why: 'the owners of the home could not be kept' }
   }
   await env.DB.prepare("DELETE FROM account_owner_removals WHERE account_key = ? AND state = 'named' AND lower(owner) = ?").bind(row.account_key, r.owner.toLowerCase()).run()
   console.error(`owner removal of ${row.account_key} dropped: it can no longer run, the home Safe holds ${chain.join(',')}`)

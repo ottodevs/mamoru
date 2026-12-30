@@ -89,8 +89,8 @@ which can then do everything the first passkey did.
   on every Safe of the account, and not before.
 - **RC-09** Sign-in reads the home's owners, for the creation passkey too, when Mamoru has a record that they changed or
   that a change was asked for: an owner added or removed, a recovery, or owners it saw change on chain. Such a record is
-  written before the transaction can be signed, and once a change was made at least one record of it stays. Every other
-  account has its creation owners as far as Mamoru knows, and signs in as before the switch: who never used a second
+  written before the transaction can be signed, and with the switch on, once a change was made at least one record of it stays.
+  Every other account has its creation owners as far as Mamoru knows, and signs in as before the switch: who never used a second
   passkey or a recovery never waits for a provider to sign in (otto/mamoru#660). Its owners are read once it is in, and an
   owner that is gone leaves a record there and ends the account's sessions. A support link follows the same rule.
   *Accepted:* an owner removed outside Mamoru, on an account with no record, signs in once more, or for as long as the

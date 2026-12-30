@@ -39,7 +39,7 @@ export const heldOf = (db: Db, accountKey: string): Promise<Held | null> => db.p
  * written another way than expected reads as a change: the chain is asked, and it decides.
  */
 export const SIGNERS_MOVED = `(accounts.session_owners IS NOT NULL
-  OR EXISTS (SELECT 1 FROM account_owner_sets s WHERE s.account_key = accounts.account_key AND (instr(lower(accounts.owners_json), lower(s.backup)) = 0 OR lower(COALESCE(s.owners_json, accounts.owners_json)) != lower(accounts.owners_json)))
+  OR EXISTS (SELECT 1 FROM account_owner_sets s WHERE s.account_key = accounts.account_key AND (instr(lower(accounts.owners_json), lower(s.backup)) = 0 OR lower(COALESCE(s.owners_json, '')) != lower(accounts.owners_json)))
   OR EXISTS (SELECT 1 FROM second_passkeys p WHERE p.account_key = accounts.account_key)
   OR EXISTS (SELECT 1 FROM account_owner_removals r WHERE r.account_key = accounts.account_key)
   OR EXISTS (SELECT 1 FROM guardian_recovery_challenges g WHERE g.account_key = accounts.account_key AND g.new_owner IS NOT NULL)

@@ -33,9 +33,9 @@ type Named = { kind: 'creation' | 'second' | 'recovery'; account_key: string; x:
 /**
  * `row`: the account, whose passkey fields are the passkey it was created with, whoever signs. `credentialId`, `x`, `y`,
  * `count`: the passkey that signs in. `epoch`: the user's, read before the owners. `seen`: the home's owners, as two
- * providers said; null when it is not deployed, when they did not agree, or when they were not asked.
+ * providers said; null when it is not deployed, when they did not agree, or when they were not asked (`asked`).
  */
-export type Signer = Pick<Named, 'kind' | 'x' | 'y' | 'count' | 'nonce'> & { row: AccountRow; credentialId: string; epoch: number; seen: Seen | null }
+export type Signer = Pick<Named, 'kind' | 'x' | 'y' | 'count' | 'nonce'> & { row: AccountRow; credentialId: string; epoch: number; seen: Seen | null; asked: boolean }
 
 /**
  * The account `credentialId` signs in to, or null. `unread`: no two providers said the same about its home: `signer` is then
@@ -81,7 +81,7 @@ export async function signerOf(c: Context<AppEnv>, credentialId: string, always 
   }
   const { user_epoch, moved: _, ...row } = account
   const { kind, x, y, count, nonce } = named
-  return { signer: { kind, x, y, count, nonce, credentialId, row, epoch: user_epoch, seen: read?.kind === 'safe' ? read : null }, unread: read?.kind === 'unread' }
+  return { signer: { kind, x, y, count, nonce, credentialId, row, epoch: user_epoch, seen: read?.kind === 'safe' ? read : null, asked: !!read }, unread: read?.kind === 'unread' }
 }
 
 /** RC-09: the answer when the owners could not be read, for whoever proved to hold a passkey that may be one of them. */
@@ -100,7 +100,7 @@ export const epochFor = async (db: Db, s: Signer): Promise<number | null> => (s.
  * Nobody waits for it, and a read that fails decides nothing: the next sign-in, renewal or Security panel reads again.
  */
 export function lookLater(c: Context<AppEnv>, s: Signer): void {
-  if (s.seen) return
+  if (s.asked) return
   const chainId = c.var.settings.chainId
   const look = async () => {
     const read = await readOwnersTwice(c.var.chainFetch, ownerRpcUrls(c.env, chainId), chainId, s.row.address, s.row.session_owners_block ?? 0)
