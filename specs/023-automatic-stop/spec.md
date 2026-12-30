@@ -133,7 +133,8 @@ It uses the sessions already signed: it only asks for less of what the policy al
     last, as any other reason below. A receipt that comes later explains it. If nothing has when its time is over, it counts as
     money taken out: the high moves in proportion and the share stays. A withdrawal on its way is a doubt only while the account
     is lower than at the last read. Whether one is on its way is what the operator knows of it; the Safe's nonce is asked only
-    when an operation of the owner has no outcome yet, and can only say that it is over. Not read, or not in 10 seconds, the withdrawal is still on its way.
+    when an operation of the owner has no outcome yet, and can only say that it is over. Not read, or not in 10 seconds, the
+    withdrawal is still on its way.
   - **That time is one hour for all of them together**, and it comes back at 1/24 of the time that passes. A doubt right after
     another has none, one an hour later has 2.5 minutes, one a day later all of it. In a day the stop is without selling for
     two hours at most, whatever the number of doubts, one read more for each. A surplus does not use it.
@@ -238,12 +239,30 @@ The rule is worth it in falls deeper than those (three quarters in 20 days: -12.
   - a receipt not read: the provider, after a withdrawal the owner signed.
 
   A stranger cannot start any of them, so neither can they start it again and again.
-- **A price read too low for one read sells.** What goes down needs one read, because the stop is for falls. What protects from
-  it: the TWAP is of 30 minutes, and nothing is sold in a pool whose spot price is over 1 % away from it, so at that read both
-  have to be wrong together. It sells one operation, and the next read decides (SP-05). Two wrong reads in a row are a fall: a
-  false exit from the high sells the 30 % that is in the pools, 0.5 USDC of pool fees for an account of 1,000 (0.30 % in WETH,
-  0.05 % in cbBTC) and as much to buy back, plus gas and slippage, and under `hand` that share of 0 stays until somebody starts
-  the high again. A vault rate read too low is not a price: over the slack it is a difference of SP-07.
+- **A price read too low for one read sells.** What goes down needs one read, because the stop is for falls. It sells one
+  operation, and the next read decides (SP-05). Two wrong reads in a row are a fall: a false exit from the high sells the 30 %
+  that is in the pools, 0.5 USDC of pool fees for an account of 1,000 (0.30 % in WETH, 0.05 % in cbBTC) and as much to buy
+  back, plus gas and slippage, and under `hand` that share of 0 stays until somebody starts the high again. A vault rate read
+  too low is not a price: over the slack it is a difference of SP-07.
+- **One pool's wrong price sells the other pool.** Nothing is sold in a pool whose spot price is over 1 % away from its TWAP, so
+  the pool that is read wrong is safe. The share is of the whole account, and the healthy pool passes its own gate: it is sold
+  down to the new share. One TWAP 25 % too low takes a share of 60 % to about 45 %, one 50 % too low to about 30 %. At 85 % x2 it
+  cannot take it to 0 unless it reads 85 % too low or more (55 % at 90 % x3), so it does not leave a `hand` account waiting.
+  **Not closed: the owners choose** before the first account.
+  - **A. Count the higher price when they differ.** A pool whose spot is over 1 % above its TWAP counts at its spot price in what
+    lowers the share, never in the high nor in what raises it. Of 264 wrong prices in the Lab, 6 still cut. With right prices it
+    held back 4 cuts in 136,886 reads and cost 0.012 points of return at most. Its cost is a new way to hold the stop back:
+    whoever pushes a pool's spot up by more than 1 %, and keeps it there at each read, hides as much of a fall as they push. It is
+    also a second price in the rule.
+  - **B. Leave it, and know its price.** 262 of those 264 cut. With 10,000 USDC the account ended between 0.54 % worse and 0.68 %
+    better; with 1,000 USDC (132 more), between 0.31 % worse and 1.11 % better. Take the range and not an average: 8 of the 11
+    windows end lower, and there selling early pays.
+  - Not an option: no cut at all while a pool's spot is over 1 % away. Anybody could hold the stop back with one push, and in real
+    falls it moved the return between −1.42 and +1.10 points.
+
+  Measured on this rule at 85 % x2, `hand` and `ema` (1,000 USDC: `hand` only): one pool's TWAP 25 or 50 % too low for 30
+  minutes, its spot right, at three moments of 11 recorded windows. Right prices: 19 recorded cells, each with `hand` and one of
+  `ema` and `decay-90`. In the made falls spot and TWAP never part by 1 %, so they say nothing of A.
 - **A price read too high for two reads or more is a price.** It makes a high, and the way back is a fall.
 - **A provider that does not answer blinds it**, with no limit of time: without the vaults or the prices there is no read. The
   account neither buys nor sells, and ops is told (SP-07). Without the deposits it only sells.
