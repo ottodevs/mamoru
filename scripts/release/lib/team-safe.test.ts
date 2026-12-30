@@ -1,6 +1,6 @@
 // otto/mamoru#615: no deploy leaves the browser, the Worker or an operator without the team's Safe that the others have.
 import { describe, expect, test } from 'bun:test'
-import { appRefused, builtRefused, namesOf, operatorsHere, operatorsRefused, teamValues, type OperatorTeam, type TeamValues } from './team-safe.ts'
+import { appRefused, builtRefused, configOf, namesOf, operatorsHere, operatorsRefused, teamValues, type OperatorTeam, type TeamValues } from './team-safe.ts'
 import { teamSafesForBuild } from '../../../packages/account/team-safe/index.ts'
 
 // anvil's public test accounts.
@@ -110,4 +110,12 @@ test('what the Worker has: the names of its secrets, and of the vars of the envi
   for (const answer of ['', 'error', '{}', '[1]', '[null]', '[{"name":1}]']) expect(namesOf(answer, '{}', '')).toBeNull()
   // No such environment in it, or not a config.
   for (const bad of ['', '{', 'null', '{ "env": {} }', '{}']) expect(namesOf('[]', bad, 'beta')).toBeNull()
+})
+
+test('the config is that of the commit that goes out, from the root of the repository; one that git does not give is said as that, not as the Worker\'s names', async () => {
+  const root = new URL('../../../', import.meta.url).pathname
+  const of = await configOf(root, 'HEAD')
+  expect('config' in of && of.config).toContain('"env"')
+  const none = await configOf(root, '0'.repeat(40))
+  expect('problem' in none && none.problem).toMatch(/^git does not give the Worker's config of 0000000: fatal/)
 })
