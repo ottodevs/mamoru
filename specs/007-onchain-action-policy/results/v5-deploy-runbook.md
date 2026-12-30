@@ -90,7 +90,8 @@ it out), `packages/account/remote/remote.test.ts`, `apps/mamoru-operator/test/v1
 `apps/mamoru-app/test/api/stop-reads.test.ts`.
 
 Deploy the Worker and the operators with that commit **before** touching the flag. With the entry pinned and the flag off,
-nothing is offered and no live account changes.
+nothing is offered and no live account changes. The Worker too: it reads a guardian's pause on the policy of the session that
+SmartSession has enabled (`stop-reads.ts`), and an older one would keep asking V3 for an account on V5.
 
 ## 5. Switch it on, one account at a time
 
@@ -102,7 +103,7 @@ The flag is `per_op_depth` in /ops (D1 `ops_flags`), scoped to accounts. In scop
 | a new one that would start on v8 (`base_v8` in scope too) | starts on v10 |
 | on v2 to v7 | nothing new: v8 first, as today |
 | on v9 (`70 / 30`) | nothing: v9 runs on V3 |
-| whose approval creates a Safe on Monad (v6, v7) | that Safe is set up on V5 (`live-wmon-usdc-monad-v7`), with the whole bridge total as its cap |
+| whose approval creates a Safe on Monad (v6, v7) | that Safe is set up on V5 (`live-wmon-usdc-monad-v7`): a budget of 1.5 x its cap refilled over 2 days, 10 x in all. Its cap is the bridge total, or the pool's depth over the band divided by 1.5 when that is less |
 
 A Safe already on Monad keeps the policy its address commits to.
 
@@ -122,7 +123,7 @@ A Safe already on Monad keeps the policy its address commits to.
 
 - Flag off: nobody else is offered v10. Accounts already on it keep running, on V5; they are not moved back.
 - To stop one account: the guardian's `pause(safe)` on **V5's** address (V3's pause does not reach an account on V5), or the
-  owner's Stop.
+  owner's Stop. The repo has no script for the pause, on V3 either: it is one transaction from the guardian's key.
 - Do not take the registry entry out while an account runs on v10: the operator refuses to boot, naming it.
 - There is no path from v10 back to v8 in the app. If one is needed, it is a new policy id on V3 and an owner signature.
 

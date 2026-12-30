@@ -30,7 +30,7 @@ One block timestamp is not one block: Base makes five blocks a second and Monad 
 | Liquidity removed just before | The live liquidity counts where it is under the mean. Removed **between** validation and execution: next section. |
 | Spot pushed in the same block | Swap, mint and increase refuse a spot outside the TWAP range (V3's M-2). Inside it, the walk starts at the pushed price, still under the mean. |
 | Splitting: many small calls in one batch, one userOp or several userOps of one timestamp | SmartSession validates every call of a batch before executing any, so the depth is the same for all of them: V5 sums them in storage. |
-| Splitting over time: the largest operation at every timestamp, to walk the pool and the averages the range is made of | The flow: a band every long window. See "The walk". |
+| Splitting over time: the largest operation at every timestamp, to walk the pool and the averages the range is made of | The flow: a band every long window, on the liquidity there is at validation. See "The promise is about validation" and "The walk". |
 | A pool with no liquidity, or an accumulator that did not move | depth 0: every buy and mint is refused. |
 | An oracle that can lose its history | Buys and mints need `slot0.observationCardinality` (what the ring holds) **over** the long window's seconds: the pool writes at most one observation a second, so 1,801 always reach back 1,800 s and 1,800 do not when one is written at this very second (`test_ringUnderAWriteEverySecond`). V3 read `observationCardinalityNext`, which anyone can raise without the pool having grown. Slots allocated and not yet written: `observe` refuses (`OLD`), and `opRoom` answers 0. Long windows over 65,534 s, which no ring can hold, are refused at enable. |
 | Rounding | Down at every step of the depth, up in the value. A swap's minimum is at least 1. Fuzzed against the pool's own swap math (`testFuzz_*` in `test/MamoruActionPolicyV5.t.sol`); on live pools a swap of the full room moves the price under N ticks (`test/V5DepthFork.t.sol`). |
@@ -38,13 +38,13 @@ One block timestamp is not one block: Base makes five blocks a second and Monad 
 
 ## The promise is about validation
 
-V5 is a SmartSession policy: it reads the pool while the operation is validated and cannot look again when the swap runs (the call goes straight to the router). What holds at execution is the swap's own price limit and minimum, the farthest V5 lets through: the edge of the range. So N ticks is what one account moves the price **when nothing else touches the pool in between**, and these are the ways something can:
+V5 is a SmartSession policy: it reads the pool while the operation is validated and cannot look again when the swap runs (the call goes straight to the router). What holds at execution is the swap's own price limit and minimum, the farthest V5 lets through: the edge of the range. So N ticks is what one operation moves the price, and a band every long window what an account's buys move it, **when nothing else touches the pool in between**. Both are measured then, the flow as much as the operation, and these are the ways something can:
 
-- **The account's own decrease, in the same operation.** Validation counts the liquidity the decrease then takes away. A key can use the order: with the account holding 99 % of a pool, a decrease, a collect and a sale of 9 % of the depth read before moved the price 89 ticks, inside the 100 of the range; sized over it, the whole operation reverts (`test_inOneOperationTheDepthIsTheOneBefore`, through the real EntryPoint). The engine never builds that batch under V5 (`assertDecreaseAlone`): it sends the swap in a later operation sized from `opRoom` read after the decrease (`test_inTwoOperationsTheBoundHolds`).
-- **Somebody else's operation first in the bundle.** Liquidity up to the mean, flash-minted before validation and burned before the victim's swap runs, does the same.
+- **The account's own decrease, before the swap.** In the same operation, or in two of the same bundle: the EntryPoint validates every operation of a bundle before it runs any. Validation counts the liquidity the decrease then takes away. A key can use the order: with the account holding 99 % of a pool, a decrease, a collect and a sale of 9 % of the depth read before moved the price 89 ticks, inside the 100 of the range; sized over it, the whole operation reverts (`test_inOneOperationTheDepthIsTheOneBefore`, through the real EntryPoint). The engine never builds that batch under V5 (`assertDecreaseAlone`): it sends the swap in a later operation sized from `opRoom` read after the decrease (`test_inTwoOperationsTheBoundHolds`).
+- **Somebody else's operation first in the bundle.** Liquidity up to the mean, flash-minted before validation and burned before the victim's swap runs, does the same. A key that is its own bundler can do it with liquidity that stands in the pool: out before its buy runs, back in after it, in every bundle. The mean and the flow have counted it, the buy goes to the edge of the range, and the flow stops nothing: next, "The walk".
 - **Several accounts.** See below.
 
-In all of them the loss per unit is that of the range, not of N ticks.
+In all of them the loss per unit is that of the range, not of N ticks. The policy's own mint and increase run their checks again at execution (the spot inside the range); a swap has only its limit and its minimum.
 
 ## The worst day
 
@@ -67,7 +67,16 @@ An account with a 10,000 USDC cap on conservador-live-v10 (sizes and pools as of
 | USDC/USDT 0.01 % | 25,000 | 50,000 | 50,000 | 0.19 % + 0.01 % | 100 USDC |
 | Together | | | | | **533 USDC, 5.3 % of the cap** |
 
-For the whole approval (the totals, up to a year): 510 + 573 + 100 = 1,183 USDC. It is an upper bound: it takes a counterparty at the far edge for every unit, while the averages stand still at the other.
+For the whole approval (the totals, up to a year): 510 + 573 + 100 = 1,183 USDC, 11.8 % of the cap. It is an upper bound: it takes a counterparty at the far edge for every unit, while the averages stand still at the other.
+
+The Safe on Monad (`live-wmon-usdc-monad-v7`) has one pool, WMON/USDC 0.3 %, and a cap of its own: what may cross to it, at most the depth of the band over 1.5 when the approval is prepared (`fitRemote`). For a cap of 1,000 USDC there:
+
+| Budget | perWindow | total | First 24 h, at most | width + fee | First day | Whole approval |
+|---|---|---|---|---|---|---|
+| 1.5 x the cap, refilled over 2 days | 1,500 | 10,000 | 2,250 | 1.99 % + 0.30 % | **52 USDC, 5.2 % of the cap** | **229 USDC, 22.9 %** |
+| v6's, 3 x the cap over 1 day | 3,000 | 10,000 | 6,000 | the same | 137 USDC, 13.7 % | 229 USDC, 22.9 % |
+
+The first day is what Base has. The whole approval is twice Base's, because the total is 10 times the cap and not 5: a key needs 11 days to spend it (2.3 with v6's budget), and an honest account needs it, as one entry of the whole cap and its exit charge 2.0 x the cap and each re-range about 1.5. What the smaller budget costs: right after an entry of the whole cap the bucket is empty, and selling the WMON of that position takes up to 16 hours of refill, in pieces. The decrease never waits.
 
 **A failed execution spends the budget.** The charge is made at validation and nothing gives it back (T6 L-2, V3's). A key can empty the bucket, and with time the total, with swaps whose own minimum cannot be met, at the price of their gas; then exits wait for the refill, or for the owner once the total is gone. It takes nothing, and a key that wants to do it with real swaps already can.
 
@@ -78,10 +87,11 @@ The range follows the pool's own averages, so a key that trades in one direction
 Measured on a real pool with nobody else trading and a budget that stops nothing, with the most V5 takes sent at every timestamp for an hour (`test_walkForAnHour_*`):
 
 - **Buys: 201 ticks in the hour.** The flow holds them to a band each long window. Without it the same session moves about four bands an hour (0.11 ticks a second).
+- **Buys with the pool's liquidity out while they run: 463 ticks in the hour** (`test_walkForAnHour_liquidityOutBetweenValidationAndExecution`, through the real EntryPoint). A stranger to the account holds 99 % of the pool; each bundle takes it out after validation, runs the buy and puts it back: 99 ticks in the first bundle, 193 in 20 minutes, 330 in 40. The flow refused none of the 666 buys: they sold 478 tokens, where it allows 10,244 every half hour. So here the distance is not what the budget pays for, and the rest of the budget can then be spent at the price reached. What it takes: capital standing in the pool for the long window, and between bundles that capital is back in at the wrong price, for any arbitrage to take. Here nobody else trades.
 - **Exits: 459 ticks in the hour.** The flow does not stop an exit; the pace is that of the averages and the distance is what the budget pays for: about `bandTicks x spent / depth(bandTicks)`.
 - **Exits with a budget V3 would accept** (perWindow at most the depth over the band): 102 ticks.
 
-With real budgets the distance is small where the pool is deep: 10,000 USDC in USDC/cbBTC (107,000 USDC over the band, median of 28 days) is a tenth of a band. In WMON/USDC (4,000 USDC over the band) a 1,000 USDC cap signs a 3,000 USDC bucket: up to 6,000 USDC and one band and a half on the first day.
+With real budgets the distance is small where the pool is deep: 10,000 USDC in USDC/cbBTC (107,000 USDC over the band, median of 28 days) is a tenth of a band. In WMON/USDC (4,115 USDC over the band at the median, 1,561 at the 1st percentile) a 1,000 USDC cap lets through 2,250 USDC on the first day: half a band at the median. The cap being at most the depth over 1.5, it is a band and a half at most at the depth the approval was prepared on, which adds up to 1.7 % of the cap to the first day.
 
 ## Several accounts
 
@@ -136,6 +146,8 @@ What the engine really sent on Base in those 28 days, each operation against the
 ## Validation gas
 
 `_priced` reads `slot0`, `liquidity`, `tickSpacing`, `observe` and the ticks inside the band. Measured on a Base fork with real userOps (`test/V5SetupFork.t.sol`): `swapBounds` plus `checkAction` of a swap 374k to 418k gas; a whole `handleOps` 690k (swap) and 1.27M (mint), under MamoruGasPolicy's 3M `verificationGasLimit`. Two calls in the same batch pay it twice.
+
+On Monad, with its own gas prices and the live pool (block 134,990,000, `V5UserOpGasMonad`), the least `verificationGasLimit` an operation validates with is 638k for a swap (approve, swap) and 698k for a mint (approve, approve, mint), against the 3M of `MONAD_GAS_CAPS`. The first read of the pool costs 18,830 gas there.
 
 ## Deployment
 
