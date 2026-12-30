@@ -12,7 +12,7 @@ const operators = (v: TeamValues, w = v): OperatorTeam[] => [{ unit: 'mamoru-ope
 
 /** No reason holds what a value holds: a signer's address, or a piece of one. */
 const quotesNothing = (why: string | null, ...values: string[]) => {
-  for (const v of values) for (const piece of v.split(/[,;/\s]+/)) if (piece.length > 3) expect(why?.toLowerCase()).not.toContain(piece.toLowerCase())
+  for (const v of values) for (const piece of v.split(/[,;/\s]+/)) if (piece.length > 3) expect((why ?? '').toLowerCase()).not.toContain(piece.toLowerCase())
   return why
 }
 
@@ -45,7 +45,7 @@ describe('the app: a build goes out with what the Worker and the operators have,
     expect(asks({ MAMORU_TEAM_SAFE: `${a},${a.slice(0, 30)},1`, MAMORU_TEAM_SAFE_BETA: 'nothing' }, [])).toBe("this build's team Safes: MAMORU_TEAM_SAFE and MAMORU_TEAM_SAFE_BETA cannot be read")
     expect(asks({ ...both, MAMORU_TEAM_SAFE_FORMER: BETA }, [])).toBe("this build's team Safes: two of MAMORU_TEAM_SAFE, MAMORU_TEAM_SAFE_BETA, MAMORU_TEAM_SAFE_FORMER name one Safe")
     expect(asks(both, operators(both), null)).toContain('could not be read')
-    expect(asks(both, [operators(both)[0]!, { unit: 'mamoru-operator-monad', problem: 'env file not readable' }])).toContain('env file not readable')
+    expect(asks(both, [operators(both)[0]!, { unit: 'mamoru-operator-monad', problem: 'env file not readable' }]) ?? 'it goes out').toContain('env file not readable')
     // Not known is not the same as none.
     expect(asks({}, [operators({})[0]!, { unit: 'mamoru-operator-monad', problem: 'env file not readable' }], ['MAMORU_TEAM_SAFE'])).toContain('env file not readable')
     expect(asks(both, operators(both).slice(0, 1))).toBe('mamoru-operator-monad is not on this machine, so nobody knows which Safes of the team it has')
@@ -123,7 +123,7 @@ test('both deploys ask from the root of the repository, each for its own environ
 test('the config is that of the commit that goes out, from the root of the repository; one that git does not give is said as that, not as the Worker\'s names', async () => {
   const root = new URL('../../../', import.meta.url).pathname
   const of = await configOf(root, 'HEAD')
-  expect('config' in of && of.config).toContain('"env"')
+  expect('config' in of ? of.config : of.problem).toContain('"env"')
   const none = await configOf(root, '0'.repeat(40))
-  expect('problem' in none && none.problem).toMatch(/^git does not give the Worker's config of 0000000: fatal/)
+  expect('problem' in none ? none.problem : 'no problem').toMatch(/^git does not give the Worker's config of 0000000: fatal/)
 })
