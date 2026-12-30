@@ -192,10 +192,66 @@ describe('sibling submit (a test A1 stack pinned on Ethereum)', () => {
       const p = await w.bo.prepareSibling(ctx)
       const held: string[] = []
       w.bo.ownerSetLock = (k) => (held.push(`${k} taken`), () => void held.push(`${k} let go`))
-      w.bo.siblingMayStart = async (c) => (held.push(`${c.accountKey} asked`), (say ?? w.unset)(c))
+      w.bo.siblingMayStart = async (c, made) => (held.push(`${c.accountKey} asked`), (say ?? w.unset)(c, made))
       expect(await failed(w.bo.prepareSibling(ctx))).toBe(want)
       expect([await failed(w.bo.submitSibling(ctx, sign(p))), w.sent, w.journal()]).toEqual([want, [], before])
       expect(held).toEqual(['k asked', 'k taken', 'k asked', 'k let go'])
+    }
+  }))
+
+  test('otto/mamoru#613: of one that is there it is asked whether Mamoru may start on it, at the prepare and right before its enable', pinned(async () => {
+    const there = () => {
+      const w = world({})
+      const l1 = (w.bo as unknown as { l1: { getCode: () => Promise<Hex>; readContract: (a: { functionName: string }) => Promise<unknown> } }).l1
+      const read = l1.readContract
+      l1.getCode = async () => '0x60'
+      l1.readContract = async (a) => (a.functionName === 'getOwners' ? [...owners] : a.functionName === 'getThreshold' ? 1n : read(a))
+      const asked: [string, boolean][] = []
+      const says = (ok: boolean) =>
+        void (w.bo.siblingMayStart = async (c, made) => {
+          asked.push([c.accountKey, made])
+          if (!ok) throw new HttpError(409, 'SIBLING_FILE_THERE', 'no')
+        })
+      says(true)
+      return { ...w, asked, says }
+    }
+    const w = there()
+    const p = await w.bo.prepareSibling(ctx)
+    w.setHash(p.safeTxHash)
+    expect([(await w.bo.submitSibling(ctx, sign(p))).state, w.sent, w.asked]).toEqual(['done', [ctx.address], [['k', true], ['k', true]]])
+    const no = there()
+    const q = await no.bo.prepareSibling(ctx)
+    const before = no.journal()
+    no.says(false)
+    for (const p of [no.bo.prepareSibling(ctx), no.bo.submitSibling(ctx, sign(q))]) expect(await p.then(() => 'OK', (e) => (e as HttpError).code)).toBe('SIBLING_FILE_THERE')
+    expect([no.sent, no.journal()]).toEqual([[], before])
+  }))
+
+  test("otto/mamoru#613: it is asked before the relayer pays for the passkey's signer there, once more after it, and of that Safe once it is there", pinned(async () => {
+    for (const [answers, want, order] of [
+      [[true, true, true], 'OK', ['asked', 'signer', 'asked', 'made', 'asked there', 'enabled']],
+      [[false], 'SIBLING_NOT_OFFERED', ['asked']],
+      [[true, false], 'SIBLING_NOT_OFFERED', ['asked', 'signer', 'asked']],
+      [[true, true, false], 'SIBLING_FAILED', ['asked', 'signer', 'asked', 'made', 'asked there']],
+    ] as const) {
+      const w = world({})
+      const p = await w.bo.prepareSibling(ctx)
+      w.setHash(p.safeTxHash)
+      const seen: string[] = []
+      const left: boolean[] = [...answers]
+      const inside = w.bo as unknown as { approval: (...a: unknown[]) => Promise<{ signature: Hex; create: unknown }>; createFor: () => Promise<void>; relayer: { send: (tx: { to: Hex }, ...a: unknown[]) => Promise<unknown> } }
+      const [approval, send] = [inside.approval.bind(w.bo), inside.relayer.send]
+      inside.approval = async (...a) => ({ ...(await approval(...a)), create: {} })
+      inside.createFor = async () => void seen.push('signer')
+      inside.relayer.send = async (tx, ...a) => (seen.push(tx.to.toLowerCase() === ctx.address.toLowerCase() ? 'enabled' : 'made'), send(tx, ...a))
+      w.bo.siblingMayStart = async (_, made) => {
+        seen.push(made ? 'asked there' : 'asked')
+        if (!left.shift()) throw new HttpError(404, 'SIBLING_NOT_OFFERED', 'no')
+      }
+      const got = await w.bo.submitSibling(ctx, sign(p)).then(() => 'OK', (e) => (e as HttpError).code)
+      expect([got, seen]).toEqual([want, [...order]])
+      // Made and not enabled: it can be asked for again, and then it is one that is there.
+      expect([want, w.journal().state]).toEqual([want, want === 'OK' ? 'done' : 'failed'])
     }
   }))
 

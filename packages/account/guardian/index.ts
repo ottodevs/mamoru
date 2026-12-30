@@ -406,6 +406,9 @@ export type GuardianStep =
 
 export type GuardianPlanBlock = 'NOT_READ' | 'GUARD_SET' | 'NO_PASSKEY_OWNER' | 'THRESHOLD_NOT_ONE' | 'GUARDIAN_IS_OWNER' | 'OTHER_GUARDIANS' | 'RECOVERY_PENDING' | 'MODULE_STATE' | 'UNKNOWN_MODULE'
 
+/** The guardians that have power on a Safe now: a module that is off keeps its list, and nobody on it can do anything until it is turned on again. */
+export const inPower = <A extends string>(r: { moduleEnabled: boolean; guardians: readonly A[] }): readonly A[] => (r.moduleEnabled ? r.guardians : [])
+
 /**
  * Why nothing can be set up on a Safe as it was read, or null. `want`: the guardians asked for (none yet: only what stops any).
  * `signer`: the owner that would sign, null when nobody was named. What no approval can change comes first.

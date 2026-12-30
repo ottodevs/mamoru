@@ -1772,9 +1772,10 @@ export class BridgeOut {
   siblingHomeOwners: ((ctx: AccountContext) => Promise<Address[] | null>) | null = null
   /**
    * otto/mamoru#613 (spec 018 RC-14), set at boot (Operator.siblingMayStart): that Safe starts from the account's own set-up, so it is made
-   * only while the home has what that set-up creates. It refuses by throwing, also when that is not known, and so does not being set.
+   * only while the home has what that set-up creates, and one that is there (`made`) is let in only without a file that left the home. It
+   * refuses by throwing, also when that is not known, and so does not being set.
    */
-  siblingMayStart: (ctx: AccountContext) => Promise<void> = () => Promise.reject(new HttpError(503, 'SIBLING_UNAVAILABLE', 'its recovery method is not known here'))
+  siblingMayStart: (account: { accountKey: string }, made: boolean) => Promise<void> = () => Promise.reject(new HttpError(503, 'SIBLING_UNAVAILABLE', 'its recovery method is not known here'))
 
   /** otto/mamoru#613: who else says what is on Ethereum, set at boot. None: what needs two of them is refused. */
   recoveryWitnesses: RecoveryWitnesses = []
@@ -1984,7 +1985,7 @@ export class BridgeOut {
     await this.assertHome(ctx, live, state.deployed)
     // otto/mamoru#508: after a backup owner on Base, the sibling adds it in this same Safe tx (same owners, same order).
     const addOwners = await this.siblingAdds(ctx, live.safe, state.deployed)
-    await this.siblingMayStart(ctx)
+    await this.siblingMayStart(ctx, state.deployed)
     const priv = this.siblingKey(ctx.accountKey)
     const sessionKey = privateKeyToAccount(priv).address
     const input: MigrateV4Input = { chainId: ETHEREUM_CHAIN_ID, safe: live.safe, safeNonce: state.nonce.toString(), step: 1, capUsdc: cap.toString(), sessionKey, generation: '1', admit: [], oldPermissionIds: [], removeIds: [], noncesBefore: [], home: live.safe, homeDomain: SIBLING_HOME_DOMAIN, ...(addOwners.length ? { addOwners } : {}) }
@@ -2035,9 +2036,13 @@ export class BridgeOut {
     if (state.deployed !== p.deployed || state.nonce !== p.tx.nonce) throw new HttpError(409, 'BRIDGE_STALE', 'your Safe on Ethereum changed, tap again')
     const exec = execTransactionData(p.tx, signature)
     if (p.deployed) await this.simulate(p.live.safe, exec, create)
-    if (create) await this.createFor(create, p, exec)
-    // The last thing asked before that Safe is made, still under the owner-set lock (submitSibling): a guardian can have left since the prepare.
-    await this.siblingMayStart(ctx)
+    // Asked before the relayer pays for anything, and the last thing before that Safe is made, or its enable goes to one that is there, still
+    // under the owner-set lock (submitSibling): a guardian can have left since the prepare.
+    await this.siblingMayStart(ctx, p.deployed)
+    if (create) {
+      await this.createFor(create, p, exec)
+      await this.siblingMayStart(ctx, p.deployed)
+    }
     const c: StoredSibling = { id: p.prepareId, safe: p.live.safe, safeNonce: p.tx.nonce.toString(), safeTxHash: p.safeTxHash, permissionId: p.permissionId, sessionKey: p.sessionKey, capUsdc: p.capUsdc.toString(), fromBlock: head.toString(), state: 'sending', sentAt: new Date(this.now()).toISOString(), execData: exec, resends: 0, signedIds: [...new Set([...(this.journal.siblings?.[ctx.accountKey]?.signedIds ?? []), p.permissionId])], at: '' }
     this.installSibling(ctx.accountKey, c)
     try {
@@ -2048,6 +2053,8 @@ export class BridgeOut {
           this.writeSibling(ctx.accountKey, c)
         })
         if (r.receipt.status !== 'success') throw new Error('deploy reverted')
+        // It took a while: the file it was made with may have left the home since.
+        await this.siblingMayStart(ctx, true)
         await this.simulate(p.live.safe, exec)
       }
       const est = await this.l1.estimateGas({ account: this.relayer.address, to: p.live.safe, data: exec })
@@ -2189,6 +2196,7 @@ export class BridgeOut {
       // Overlapping ticks (review r3 of #227): another resend may have gone out meanwhile: then this one is not sent.
       const now = this.journal.siblings?.[accountKey]
       if (!now || now.id !== c.id || now.l1Tx !== seen.l1Tx || now.sentAt !== seen.sentAt) return
+      await this.siblingMayStart({ accountKey }, true)
       await this.simulate(c.safe, data)
       const est = await this.l1.estimateGas({ account: this.relayer.address, to: c.safe, data })
       const gas = (est * 13n) / 10n

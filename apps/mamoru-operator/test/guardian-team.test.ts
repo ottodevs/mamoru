@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { getAddress, zeroAddress, toHex, type Hex } from 'viem'
+import { privateKeyToAccount } from 'viem/accounts'
 import type { AccountContext, Address } from '@mamoru/domain'
 import { POLICIES } from '@mamoru/policy'
 import { address, baseRegistry, monadRegistry } from '@mamoru/registry'
@@ -1156,7 +1157,7 @@ describe('the account record with the team on it, operator (#615)', () => {
     d.w.set({ send: undefined })
     expect((await d.add({ team: true })).state).toBe('done')
     expect([d.acc.guardian?.address, d.acc.guardian?.pending]).toEqual([TEAM, undefined])
-    // The file on its way stays on record though only the team is there yet; one that can never land leaves the team.
+    // The file on its way stays on record though only the team is there yet; one that did not land leaves the team, and a new file goes beside it.
     d.w.set({ send: 'lost' })
     expect(await codeOf(d.add(await setUpBody()))).toBe('GUARDIAN_UNKNOWN')
     await d.op.guardianStatus(ctx)
@@ -1165,8 +1166,9 @@ describe('the account record with the team on it, operator (#615)', () => {
     await d.op.guardianStatus(ctx)
     expect([d.acc.guardian?.address, d.acc.guardian?.pending]).toEqual([TEAM, undefined])
     d.w.set({ send: undefined })
-    expect((await d.add(await setUpBody())).state).toBe('done')
-    expect(d.acc.guardian).toEqual({ address: FILE, at: expect.any(String), proof: { kind: 'file', nonce: '5' } })
+    const another = privateKeyToAccount(`0x5a7e${'42'.repeat(30)}`)
+    expect((await d.add(await setUpBody(another))).state).toBe('done')
+    expect(d.acc.guardian).toEqual({ address: another.address, at: expect.any(String), proof: { kind: 'file', nonce: '5' } })
   })
 
   describe('a guardian counts as the file only when it signed for the account at Mamoru', () => {

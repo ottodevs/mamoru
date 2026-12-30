@@ -22,7 +22,7 @@ import { makeScrubber, Operator, type OperatorConfig } from './operator.ts'
 import { readPoolDepth } from './remote-depth.ts'
 import { recoveryTeller } from './recovery-state.ts'
 import { RECOVERS_EVERY_SAFE } from './guardian-recovery.ts'
-import { recoveryWitnesses } from './recovery-witnesses.ts'
+import { recoveryWitnesses, witnessLine } from './recovery-witnesses.ts'
 import { noncePeers, Relayer } from './relayer.ts'
 import { BRIDGE_MONAD_CHAIN_ID, MonadBridge } from './bridge-monad.ts'
 import { ReturnHome } from './return-home.ts'
@@ -1349,7 +1349,7 @@ export async function bootOperator(o: BootOptions) {
     operator.siblingStarted = (accountKey) => bo.siblingStarted(accountKey)
     bo.ownerSetLock = (accountKey) => operator.ownerSetLock(accountKey)
     bo.siblingInScope = (ctx) => operator.siblingInScope(ctx)
-    bo.siblingMayStart = (ctx) => operator.siblingMayStart(ctx)
+    bo.siblingMayStart = (account, made) => operator.siblingMayStart(account, made)
     wireHomeAndEthereum(bo, operator, chainId)
     operator.siblingHoldingsUsdc = (ctx) => bo.siblingHoldingsUsdc(ctx)
     // otto/mamoru#348 (A1): the home's announceReady to its sibling goes from its own session on Base (lane 1), and is read back there.
@@ -1364,6 +1364,8 @@ export async function bootOperator(o: BootOptions) {
     if (bo.pendingCctp() > 0) console.log(`[operator] bridge-out: ${bo.pendingCctp()} CCTP move(s) to finish on Base`)
     console.log(`[operator] bridge-out from Ethereum available (on per account from /ops), relayer ${relayer.address} (${wei ?? 'unknown'} wei on Ethereum)`)
   }
+  // otto/mamoru#613: what is confirmed by two providers fails for everybody without them, so a deploy looks at this line.
+  console.log(`[operator] ${witnessLine([[chainId, confirm.witnesses], ...(chainId === BASE_CHAIN_ID ? [[ETHEREUM_CHAIN_ID, bridgeOut?.recoveryWitnesses ?? null] as const] : [])])}`)
   // otto/mamoru#615: the team's Safe, read now and every quarter of an hour. Nothing runs without one.
   if (teamSafe) {
     void scoped('recovery', () => teamSafe.read())

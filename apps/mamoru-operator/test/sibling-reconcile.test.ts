@@ -58,6 +58,7 @@ function make(stored: Partial<StoredSibling>, chain: Chain, now: () => number) {
     },
   }
   const bo = new BridgeOut(l1 as never, relayer, dir, fetch, now, undefined, () => true)
+  bo.siblingMayStart = async () => {}
   return { bo, sent, journal: () => JSON.parse(readFileSync(join(dir, 'bridge-out.json'), 'utf8')).siblings.k as StoredSibling }
 }
 
@@ -133,6 +134,20 @@ describe('sibling resend guards (security review of #227)', () => {
     await m.bo.tick()
     expect(m.sent.length).toBe(1)
     expect(m.journal().state).toBe('done')
+  })
+
+  // Spec 018 RC-14.
+  test('otto/mamoru#613: it is asked whether Mamoru may still start there before a resend: refused or not known, nothing goes and nothing is counted', async () => {
+    let now = T0 + UNCONFIRMED_GIVEUP_MS + 1
+    const m = make({ l1Tx: TX }, { ...base, sendLands: true }, () => now)
+    const asked: [string, boolean][] = []
+    m.bo.siblingMayStart = async (a, made) => (asked.push([a.accountKey, made]), Promise.reject(new Error('the file that left the home is there')))
+    await m.bo.tick()
+    expect([m.sent, m.journal().resends ?? 0, m.journal().state, asked]).toEqual([[], 0, 'unconfirmed', [['k', true]]])
+    m.bo.siblingMayStart = async () => {}
+    now += 60_000
+    await m.bo.tick()
+    expect([m.sent.length, m.journal().state]).toEqual([1, 'done'])
   })
 
   test('a resend above the gas ceiling is never sent', async () => {

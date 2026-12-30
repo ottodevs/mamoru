@@ -116,14 +116,20 @@ Today `LiveAccount.webauthn` does two jobs: it derives the address and it is the
   the capability of E, never on the flag alone (RC-13). It also looks at a remote named at creation, as `recoveryGate`
   does. It reads the guardian of each Safe on chain instead of `ctx.guardian`, which today refuses a second set-up
   after a removal. State `guardian` stays about the home. `filesHad` lists the files each Safe has had (RC-14): it is
-  written when a read or a receipt shows one there, before a removal is sent, and at boot from the records of before. A
-  set-up that never landed leaves nothing on it, and a removal that failed changes nothing, because the file is still
-  there. An account the operator never stored is stored with it right before the send; if the disk takes neither, nothing
-  is sent.
+  written when a read shows one there, before a set-up or a removal is sent, and at boot from the records of before. A
+  set-up is listed with the Safe's nonce it was sent with, and counts once the Safe is past it, whoever reads it and
+  whatever became of the answer: one that never left can be sent again, and one whose nonce went to something else asks
+  for a new file. A removal that failed changes nothing, because the file is still there. An account the operator never
+  stored is stored with it right before the send; if the disk takes neither, nothing is sent.
+- A guardian on the list of a module that is off has no power there (`inPower`), and what asks whether a file is on a
+  Safe goes by that. The reach and the file are asked again when the send's turn comes, under the owner-set lock.
 - `BridgeOut` asks one question before it makes the account's Safe on Ethereum for its set-up (`siblingMayStart`), at
-  the prepare and as the last thing before the send, under the owner-set lock. For an account created with a file it
-  reads the home by two providers. A move of money and a conversion do not ask: the owner's money leaves only through
-  that Safe. On Monad the operator there asks it, with the relay of those Safes.
+  the prepare, before the relayer pays for anything, and as the last thing before the send, under the owner-set lock. For
+  an account created with a file it reads the home by two providers. If the file left it, that Safe is not made, and one
+  that is there already is not enabled, nor its enable sent again, while two providers of Ethereum say that the file has
+  power there. One that Mamoru runs already is not asked. A move of money and a conversion do not ask: the owner's money
+  leaves only through that Safe. On Monad only a Safe that is known to be there goes on; one on the record alone is
+  refused, and the operator there asks the rest, with the relay of those Safes.
 - The relayer pays for two changes of guardians a day per account on Ethereum, and only for a Safe Mamoru knows of.
 - The Safes on Monad are listed first and relayed after: until their relay is there an account with one is refused the
   set-up and the removal of its file, as today.

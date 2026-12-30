@@ -46,7 +46,7 @@ Balances are test USDC.
 | RCS-24 | removal fails on Monad | removal | not reported as removed; it resumes | RC-14 |
 | RCS-26 | an account with a remote named at creation, F on the home only | the Security panel | "1 of 2"; F does not count | RC-10 |
 | RCS-27 | an account that can recover on Base today | it asks for a second network before E ships | the network is not added; the recovery still works | RC-13 |
-| RCS-28 | F was on a Safe of the account and was removed, through Mamoru or not | the same F is set up | refused, whether or not it is known to have signed anything; a new file is asked for | RC-14 |
+| RCS-28 | F was on a Safe of the account and was removed, or its module was turned off, through Mamoru or not, also when nobody had read it there | the same F is set up | refused, whether or not it is known to have signed anything; a new file is asked for | RC-14 |
 | RCS-29 | F is the file of the creation and was removed from the home; no Safe on another network yet | Mamoru would make one there | not offered, also when F was taken off outside Mamoru: its set-up would put F back | RC-14 |
 | RCS-25 | an account with a home only, F added after creation | set-up ends | the uncovered networks are named | RC-15 |
 

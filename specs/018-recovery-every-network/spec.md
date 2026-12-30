@@ -128,15 +128,17 @@ which can then do everything the first passkey did.
 - **RC-13** A Safe created on another network after the file exists holds the guardian before any money reaches it.
   This is the V4 remote rule of #508, extended to siblings. Today's refusals go away only when the recovery on every
   Safe ships too: an account that can recover today never loses it by adding a network.
-- **RC-14** Removing the file runs on every Safe and is reported as removed only when none holds it. A file that was on
-  a Safe of the account and is not there now is never set up again on any: it may have signed a request there that
-  anybody who has it can send once the file is a guardian again (RC-28), and no read can show that it did not. A
-  replacement has a new key and goes on every Safe. Each operator keeps the list of the files its Safes had, and only
-  adds to it, on disk before anything that changes guardians is sent. That a file is still there is taken from two
-  independent providers, never from one. An account whose creation file left its home gets no new Safe on another
-  network until a set-up can take that file off it: the same initializer would give it back its power there. That the
-  home still holds that file is read from two independent providers when such a Safe is made, since a file taken off
-  outside Mamoru leaves no record. A withdrawal of the person's own money is the exception (otto/mamoru#664).
+- **RC-14** Removing the file runs on every Safe and is reported as removed only when none holds it. A file that was
+  on a Safe of the account and has no power there now, taken off or with its module turned off, is never set up again
+  on any: it may have signed a request there that anybody who has it can send once the file is a guardian again
+  (RC-28), and no read can show that it did not. A replacement has a new key and goes on every Safe. Each operator
+  keeps the list of the files its Safes had, and only adds to it, on disk before anything that changes guardians is
+  sent. A set-up is on it from its send, and counts once the Safe is past the nonce it was sent with. That a file is
+  still there is taken from two independent providers, never from one. An account whose creation file left its home
+  gets no new Safe on another network until a set-up can take that file off it: the same initializer would give it
+  back its power there. Nor does Mamoru start on one that is there already while that file has power on it. That the
+  home still holds the file is read from two independent providers then, since a file taken off outside Mamoru leaves
+  no record. A withdrawal of the person's own money is the exception (otto/mamoru#664).
 - **RC-15** The set-up says which networks the file does not cover: those where the account has no Safe yet and whose
   first set-up would not hold the guardian.
 

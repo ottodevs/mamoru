@@ -242,6 +242,23 @@ describe('the relayer does not reuse the nonce of a transaction a provider just 
     expect([nonces, calls.filter((m) => m === 'eth_sendRawTransaction').length]).toEqual([[41, 42], 2])
   })
 
+  test('otto/mamoru#613: `turn` is asked once the send before it ended, and before anything is signed; when it throws nothing is, and the next one goes on', async () => {
+    nonces.length = 0
+    calls.length = 0
+    const r = relayer(() => 41)
+    const order: string[] = []
+    const send = (name: string, turn?: () => Promise<void>) => r.send({ to: TO, value: 1n }, undefined, undefined, (_, n) => void order.push(`${name} signed ${n}`), undefined, turn).then(() => void order.push(`${name} ended`))
+    const turn = (name: string, stops = false) => async () => {
+      order.push(`${name} asked`)
+      await Bun.sleep(5)
+      if (stops) throw new Error('not now')
+    }
+    const all = await Promise.allSettled([send('a'), send('b', turn('b', true)), send('c', turn('c'))])
+    expect(all.map((x) => x.status)).toEqual(['fulfilled', 'rejected', 'fulfilled'])
+    expect(order).toEqual(['a signed 41', 'a ended', 'b asked', 'c asked', 'c signed 42', 'c ended'])
+    expect([nonces, calls.filter((m) => m === 'eth_sendRawTransaction').length]).toEqual([[41, 42], 2])
+  })
+
   test('after two minutes the count alone decides, so a dropped transaction leaves no gap for good', async () => {
     nonces.length = 0
     const r = relayer(() => 41)
