@@ -1,8 +1,9 @@
 import { describe, expect, test } from 'bun:test'
+import type { PublicClient } from 'viem'
 import { POLICIES } from '@mamoru/policy'
 import type { AccountContext } from '@mamoru/domain'
 import { monadRegistry } from '@mamoru/registry'
-import { assertBaseOnlyFeatures, assertV4Resolvable, gitShaOnce, recoveryTellerFor, resolveNamedPolicy, resolveV4Policy, resolveV5Policy, syncYieldLedgerFlag, wireHomeAndEthereum } from '../src/boot.ts'
+import { assertBaseOnlyFeatures, assertV4Resolvable, gitShaOnce, recoveryReadersFor, recoveryTellerFor, resolveNamedPolicy, resolveV4Policy, resolveV5Policy, syncYieldLedgerFlag, wireHomeAndEthereum } from '../src/boot.ts'
 import type { BridgeOut } from '../src/bridge-out.ts'
 import type { Operator, SiblingBackupPort } from '../src/operator.ts'
 
@@ -188,6 +189,27 @@ describe('what BridgeOut and the operator ask each other about owners (otto/mamo
     // And BridgeOut itself is refused at boot off Base.
     expect(() => assertBaseOnlyFeatures(monadRegistry, {}, { l1RpcUrl: 'https://eth.example.com' })).toThrow('Base only')
   })
+})
+
+// otto/mamoru#613 (spec 018 RC-30): who says how a recovery stands on the network that the other operator sends on.
+test('the operator of Base asks Monad of its own provider and two independent ones; the one of Monad asks Base of the one it has', () => {
+  const client = {} as PublicClient
+  const operators = 'up.example=up,one.example=one,two.example=two'
+  const monad = { client, upstream: 'https://up.example/k', trusted: ['https://one.example', 'https://two.example', 'https://up.example/2'] }
+  const base = recoveryReadersFor({ chainId: 8453, monad, operators })
+  expect(Object.keys(base.readers)).toEqual(['143'])
+  expect(base.problem).toBeNull()
+  expect(base.readers[143]!.client).toBe(client)
+  expect((base.readers[143]!.witnesses as readonly { operator: string }[]).map((x) => x.operator)).toEqual(['one', 'two'])
+  // Too few of them is said, and the reader says it again to whoever asks for a recovery.
+  const few = recoveryReadersFor({ chainId: 8453, monad: { ...monad, trusted: ['https://one.example'] }, operators })
+  expect([few.problem?.includes('1 of 2'), few.readers[143]!.witnesses.length]).toEqual([true, 1])
+  for (const none of [undefined, { ...monad, client: null }, { ...monad, upstream: undefined }]) expect(recoveryReadersFor({ chainId: 8453, monad: none, operators })).toEqual({ readers: {}, problem: null })
+  // On a fork the one node is all there is, there alone.
+  expect(recoveryReadersFor({ chainId: 8453, monad: { client, upstream: 'http://127.0.0.1:1', trusted: [] }, setting: 'none' }).readers[143]!.witnesses).toBe('none')
+  expect(() => recoveryReadersFor({ chainId: 8453, monad, setting: 'none' })).toThrow('MAMORU_RECOVERY_WITNESSES')
+  expect(recoveryReadersFor({ chainId: 143, monad, home: client, operators })).toEqual({ readers: { 8453: { client, witnesses: 'none' } }, problem: null })
+  expect(recoveryReadersFor({ chainId: 143, monad, operators })).toEqual({ readers: {}, problem: null })
 })
 
 describe('who tells the app that a recovery finished (otto/mamoru#613, spec 018 RC-33)', () => {

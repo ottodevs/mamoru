@@ -566,6 +566,19 @@ describe('what the file can ask for after a first request, through the operator 
     expect(w.acc.guardianRecovery!.reported).toBeUndefined()
   })
 
+  test('one that finished before it is kept beside it, whole or on part of its networks', async () => {
+    const signature = await file.signTypedData(recoveryTypedData({ chainId: 8453, safe: ctx.address as Address, newOwners: [owner.address], nonce: 0n, module: RECOVERY_MODULE }))
+    for (const state of ['bound', 'split'] as const) {
+      const w = world()
+      const done: RecoveryRecord = { ...record, owner: SIGNER, state, told: state, onChain: true }
+      w.acc.guardianRecovery = { ...done }
+      const t = await asked(w)
+      w.o.lands = () => void Object.assign(w.o, { request: { guardiansApprovalCount: 1n, newThreshold: 1n, executeAfter: 2_000n, newOwners: [owner.address] }, moduleNonce: 1n })
+      await w.op.requestGuardianRecovery(ctx, { prepareId: t.prepareId, signature })
+      expect(w.acc).toMatchObject({ guardianRecovery: { state: 'waiting' }, guardianRecoveryDone: done })
+    }
+  })
+
   // The page and the Worker take the codes of that list for "nothing was sent", and forget the attempt.
   test('once it was sent, whatever goes wrong has a code that does not say that nothing was sent', async () => {
     const signature = await file.signTypedData(recoveryTypedData({ chainId: 8453, safe: ctx.address as Address, newOwners: [owner.address], nonce: 0n, module: RECOVERY_MODULE }))

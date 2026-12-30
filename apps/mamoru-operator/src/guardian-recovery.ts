@@ -174,10 +174,11 @@ export type RecoveryRecord = {
   requestedAt: string
   /**
    * `done`: a block shows the new passkey as the one owner and is not final yet (a reorg can take it back). `home_ready`,
-   * `bound`: that block is final (RC-31), on the home, on every Safe of the account. `taken`: the request landed and the
-   * owners are none this account had (RC-38), and the block that shows it is final too.
+   * `bound`: that block is final (RC-31), on the home, on every Safe of the account. `split`: on the home, and Mamoru finishes nothing
+   * more on the others, of which some stay as they were. `taken`: the request landed and the owners are none this account had (RC-38),
+   * and the block that shows it is final too.
    */
-  state: 'staged' | 'sending' | 'waiting' | 'done' | 'recovered' | RecoveredState | 'taken'
+  state: 'staged' | 'sending' | 'waiting' | 'done' | 'recovered' | HomeState | 'taken'
   /** Unix seconds, from the module; '0' while sending. */
   executeAfter: string
   txHash?: string
@@ -201,7 +202,7 @@ export type RecoveryRecord = {
    */
   finalBlock?: number
   /** RC-33: the last state the Worker answered it applied; told again on every pass until it is this record's. */
-  told?: RecoveredState
+  told?: HomeState
   /**
    * That two independent providers said of an end of this attempt that a final block does not show it: from then on none is taken from this operator's node
    * alone, and that others share the Safe is none. `block`: the highest such block. `ends`: the transactions of the module's events among them (`alsoDenied`),
@@ -234,6 +235,10 @@ export type RecoveryRecord = {
   stopped?: RecoveryStop
   /** RC-27: when the attempt it is part of ended, or was dropped: Mamoru does not send it again nor finalize it. */
   over?: string
+  /** The account it is of, by its address on Base, on the operator of another network: what that one shows is read before this is finalized (RC-30). */
+  home?: string
+  /** RC-32: the home's operator said that the account is bound or split: nothing but this request holds the lock here. */
+  free?: true
   /** It was seen on chain once. A reorg can take it out and the chain can come back to it: that it is not there is never that nobody sent it. */
   onChain?: true
   /**
@@ -242,6 +247,10 @@ export type RecoveryRecord = {
    */
   others?: true
 }
+
+/** RC-31: the home shows the new passkey alone, and that is final. */
+export type HomeState = RecoveredState | 'split'
+export const isHomeState = (state: RecoveryRecord['state']): state is HomeState => state === 'home_ready' || state === 'bound' || state === 'split'
 
 /** RC-27: the signed nonce was spent by something else, or the file is no longer a guardian there. */
 export type RecoveryStop = 'spent' | 'not-guardian'
@@ -311,6 +320,9 @@ class NotFinal extends Error {}
 export type RecoveryRetry = { recoveryNonce: string; guardian: string; owner: string; module: string }
 
 export type RecoveryRequested = { state: 'requested'; chainId: number; safe: Address; newOwner: Address; executeAfter: string; txHash?: Hex; record: RecoveryRecord }
+
+/** Whether a finalize may leave: asked only once the wait of this request is over, when it takes reads of its own (RC-30). */
+export type MaySend = boolean | (() => Promise<boolean>)
 
 /** The latest block a node gave. */
 type Head = { number: bigint; hash: Hex; timestamp: bigint }
@@ -816,7 +828,7 @@ export class GuardianRecoveryRelay {
    * `keep`: what the record has to say of our finalizes from now on, on disk when it returns; null once none of them can be
    * mined any more. Called with a new one before it leaves, which `leaves` says (a throw there sends nothing).
    */
-  async advance(rec: RecoveryRecord, send = true, keep: (finalize: Finalize | null, leaves?: true) => void = () => {}): Promise<RecoveryStep> {
+  async advance(rec: RecoveryRecord, send: MaySend = true, keep: (finalize: Finalize | null, leaves?: true) => void = () => {}): Promise<RecoveryStep> {
     const safe = getAddress(rec.safe) as Address
     const module = getAddress(rec.module ?? RECOVERY_MODULE) as Address
     // What is asked about is what is answered for, whatever the record says once the chain has answered. A cancel kept by a version that
@@ -898,7 +910,7 @@ export class GuardianRecoveryRelay {
     }
     if (plan.kind === 'foreign') return plan
     if (plan.kind === 'wait') return { kind: 'wait', executeAfter: plan.executeAfter, block: Number(block.number) }
-    if (!send) return { kind: 'due', block: Number(block.number) }
+    if (!(typeof send === 'function' ? await send() : send)) return { kind: 'due', block: Number(block.number) }
     // Another key's nonce would leave two that can both be mined. Anyone can finalize, so a person can end this one.
     if (again && !isAddressEqual(this.signerOf(again), this.deps.relayer())) return { kind: 'unread', why: `our finalize ${again.txs.at(-1)} was signed by the relayer ${this.signerOf(again)} and has no outcome yet: this one, ${this.deps.relayer()}, sends none beside it` }
     const owner = recoveryPasskeyOwner(BigInt(rec.x), BigInt(rec.y), this.deps.registry)

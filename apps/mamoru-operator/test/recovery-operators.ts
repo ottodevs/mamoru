@@ -1,12 +1,12 @@
 // The world of the tests of a recovery on every Safe of an account (otto/mamoru#613): the two operators that keep it, which speak over
 // their real routes, over three networks that each keep their own Safe, module and blocks. The fork test gives them real ones.
 import { spyOn } from 'bun:test'
-import { getAddress, isAddressEqual, pad, toHex, TransactionNotFoundError, TransactionReceiptNotFoundError, type Hex, type PublicClient } from 'viem'
+import { encodeAbiParameters, encodeEventTopics, getAddress, isAddressEqual, keccak256, pad, toHex, TransactionNotFoundError, TransactionReceiptNotFoundError, type Hex, type PublicClient } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { AccountContext, Address, RemoteSpec } from '@mamoru/domain'
 import { address, baseRegistry, monadRegistry } from '@mamoru/registry'
 import { liveWmonUsdcMonadV6, POLICIES } from '@mamoru/policy'
-import { recoveryTypedData, RECOVERY_MODULE } from '@mamoru/account/guardian'
+import { recoveryTypedData, RECOVERY_MODULE, socialRecoveryModuleAbi } from '@mamoru/account/guardian'
 import { recoveryPasskeyOwner } from '@mamoru/account/guardian/recovery'
 import { everyRecoveryMessage, type RecoveryTargets } from '@mamoru/account/guardian/recovery-every'
 import { accountSetup, counterfactualAddress } from '@mamoru/account/recovery'
@@ -39,6 +39,13 @@ export const monadCtx: AccountContext = { ...ctx, accountKey: 'k@143', chainId: 
 export const WEEK = 7 * 86_400
 export const LONG = getAddress('0x9BacD92F4687Db306D7ded5d4513a51EA05df25b') as Address
 
+/** What the module says of a finalize. */
+const finalizedLog = (safe: Address, owner: Address, nonce: bigint) => ({
+  address: RECOVERY_MODULE,
+  topics: [...encodeEventTopics({ abi: socialRecoveryModuleAbi, eventName: 'RecoveryFinalized' }), pad(safe), keccak256(pad(owner))],
+  data: encodeAbiParameters([{ type: 'uint256' }, { type: 'uint256' }], [1n, nonce]),
+})
+
 export type Net = ReturnType<typeof network>
 /** One network with one Safe of the account. */
 export function network(chainId: 8453 | 1 | 143, safe: Address) {
@@ -50,6 +57,7 @@ export function network(chainId: 8453 | 1 | 143, safe: Address) {
     sent: [] as Hex[], pool: new Set<Hex>(),
   }
   const receipts = new Map<Hex, object>()
+  const events: { address: Address; eventName: string; args: object; blockNumber: bigint; blockHash: Hex; transactionHash: Hex }[] = []
   const hashOf = (b: bigint) => toHex((BigInt(chainId) << 64n) + b, { size: 32 })
   const up = () => {
     if (n.down) throw new Error('HTTP 503')
@@ -73,7 +81,7 @@ export function network(chainId: 8453 | 1 | 143, safe: Address) {
     getTransactionCount: async () => n.sent.length,
     getTransactionReceipt: async ({ hash }: { hash: Hex }) => receipts.get(hash) ?? Promise.reject(new TransactionReceiptNotFoundError({ hash })),
     getTransaction: async ({ hash }: { hash: Hex }) => (n.pool.has(hash) ? { hash } : Promise.reject(new TransactionNotFoundError({ hash }))),
-    getLogs: async () => [],
+    getLogs: async ({ fromBlock, toBlock }: { fromBlock: bigint; toBlock: bigint }) => (up(), events.filter((e) => e.blockNumber >= fromBlock && e.blockNumber <= toBlock)),
     call: async () => (n.simulates ? { data: '0x' } : Promise.reject(new Error('execution reverted'))),
     readContract: async ({ functionName, args, blockHash }: { functionName: string; args?: readonly unknown[]; blockHash?: Hex }) => {
       up()
@@ -100,6 +108,12 @@ export function network(chainId: 8453 | 1 | 143, safe: Address) {
     before.push({ under: n.head, held: { owners, guardians, threshold, nonce, request, modules } })
     Object.assign(n, change)
   }
+  /** An owner cancels the request that waits; the module says so. */
+  const cancel = () => {
+    mine({ request: null })
+    const nonce = n.nonce - 1n
+    events.push({ address: RECOVERY_MODULE, eventName: 'RecoveryCanceled', args: { wallet: safe, nonce }, blockNumber: n.head, blockHash: hashOf(n.head), transactionHash: toHex((0xcan << 64n) + n.head, { size: 32 }) })
+  }
   const send = async (tx: { to: Address; data: Hex }, onSigned?: (hash: Hex, nonce: number) => void, _only?: { nonce: number }) => {
     if (n.sends === 'refused') throw new Error('no gas for it')
     const hash = toHex((BigInt(chainId) << 128n) + BigInt(n.sent.length), { size: 32 })
@@ -107,21 +121,23 @@ export function network(chainId: 8453 | 1 | 143, safe: Address) {
     n.sent.push(tx.data)
     if (n.sends === 'pool') n.pool.add(hash)
     if (n.sends === 'lost' || n.sends === 'pool') throw new Error('the answer was lost')
-    mine({ nonce: n.nonce + 1n, ...(n.sends === 'reverted' ? {} : { request: { newOwners: [K3], executeAfter: n.now + BigInt(WEEK) } }) })
-    const receipt = { status: n.sends === 'reverted' ? 'reverted' : 'success', transactionHash: hash, blockNumber: n.head, blockHash: hashOf(n.head), logs: [] }
+    // One that waits with its time over is finalized by it; anything else it sends is a request.
+    const done = n.request && n.request.executeAfter <= n.now && n.sends !== 'reverted' ? n.request : null
+    mine(done ? { owners: done.newOwners, request: null } : { nonce: n.nonce + 1n, ...(n.sends === 'reverted' ? {} : { request: { newOwners: [K3], executeAfter: n.now + BigInt(WEEK) } }) })
+    const receipt = { status: n.sends === 'reverted' ? 'reverted' : 'success', transactionHash: hash, blockNumber: n.head, blockHash: hashOf(n.head), logs: done ? [finalizedLog(safe, done.newOwners[0]!, n.nonce - 1n)] : [] }
     receipts.set(hash, receipt)
     if (n.sends === 'late') throw new Error('the answer was lost')
     return { hash, receipt }
   }
   /** Its latest block is final, and from after all that was done. */
-  const settle = () => void Object.assign(n, { final: n.head, finalAt: BigInt(Math.ceil(Date.now() / 1000)) + 1n })
-  return { n, client: provider(), provider, send, mine, settle }
+  const settle = () => void Object.assign(n, { final: n.head, finalAt: [BigInt(Math.ceil(Date.now() / 1000)) + 1n, n.now].reduce((a, b) => (a > b ? a : b)) })
+  return { n, client: provider(), provider, send, mine, cancel, settle }
 }
 
 const servers: { stop: (now: boolean) => void }[] = []
 export const stopServers = () => void servers.splice(0).forEach((s) => s.stop(true))
 
-type Opts = { sibling?: boolean; monad?: boolean; every?: boolean; monadEvery?: boolean; /** Who confirms what is final, on every network; none is a lab. */ witnesses?: (net: 'base' | 'eth' | 'monad') => RecoveryWitnesses }
+type Opts = { sibling?: boolean; monad?: boolean; every?: boolean; monadEvery?: boolean; /** Who confirms what is final, on every network; none is a lab. */ witnesses?: (net: 'base' | 'eth' | 'monad') => RecoveryWitnesses; /** A network that the operator of the other one does not read. */ unread?: 'base' | 'monad' }
 /** What an operator reads and sends with on one network. */
 type Port = { client: PublicClient; send: (tx: { to: Address; data: Hex }, onSigned?: (hash: Hex, nonce: number) => void, only?: { nonce: number }) => Promise<unknown>; relayer?: Address }
 
@@ -149,7 +165,9 @@ export function operators(nets: { base: Port; eth: Port; monad: Port }, home: Ac
     servers.push(server)
     return `http://127.0.0.1:${server.port}`
   }
-  const monad = operator(nets.monad, there, { recoversEverySafe: o.monadEvery ?? true }, () => flags.monad)
+  // Each reads the network of the other too, by itself (RC-30).
+  const reader = (net: 'base' | 'monad') => (o.unread === net ? {} : { recoveryReaders: { [net === 'base' ? 8453 : 143]: { client: nets[net].client, witnesses: (net === 'monad' && o.witnesses?.('monad')) || ('none' as const) } } })
+  const monad = operator(nets.monad, there, { recoversEverySafe: o.monadEvery ?? true, ...reader('base') }, () => flags.monad)
   const between = async (url: string, init: RequestInit) => {
     const route = url.split('/').at(-1)!
     line.asked.push(route)
@@ -158,7 +176,7 @@ export function operators(nets: { base: Port; eth: Port; monad: Port }, home: Ac
     if (line.lost.has(route)) throw new Error('timeout')
     return res
   }
-  const base = operator(nets.base, home, { recoversEverySafe: o.every ?? true, remotePeers: { 143: new RemotePeer(143, serve(monad.op), SECRET, between) } }, () => flags.base)
+  const base = operator(nets.base, home, { recoversEverySafe: o.every ?? true, ...reader('monad'), remotePeers: { 143: new RemotePeer(143, serve(monad.op), SECRET, between) } }, () => flags.base)
   base.op.siblingBackup = {
     client: nets.eth.client, relayer: () => nets.eth.relayer ?? `0x${'8'.repeat(40)}`, witnesses: () => o.witnesses?.('eth') ?? 'none', send: nets.eth.send.bind(nets.eth),
     busy: async () => false, forget: () => {}, unsettled: async () => null, spendLost: async () => {}, sentFor: () => o.sibling ?? true,
@@ -216,6 +234,13 @@ export const pass = async (w: Operators, ops: ('base' | 'monad')[] = ['base', 'm
     err.mockRestore()
     log.mockRestore()
   }
+}
+
+/** What was done until now is final on every network, and both operators look. */
+export const goesFinal = async (w: World) => {
+  for (const net of [w.base, w.eth, w.monad]) net.settle()
+  await pass(w)
+  return pass(w)
 }
 
 let ids = 0

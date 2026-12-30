@@ -766,6 +766,18 @@ export function wireHomeAndEthereum(bo: Pick<BridgeOut, 'backupPort' | 'approver
 }
 
 /**
+ * Spec 018 RC-30: who tells this operator how a recovery stands on the network that the other one sends on. Monad, on the operator of Base: by
+ * its own provider there and two independent ones, because the home is finalized on that word. Base, on the one of Monad: by the one provider it
+ * has there. Anyone can finalize a request whose time is over, so on that word hangs only which of the two goes first.
+ */
+export function recoveryReadersFor(o: { chainId: number; monad?: { client: PublicClient | null; upstream?: string; trusted: readonly string[] }; home?: PublicClient; operators?: string; setting?: string }): { readers: NonNullable<OperatorConfig['recoveryReaders']>; problem: string | null } {
+  if (o.chainId !== BASE_CHAIN_ID) return { readers: o.home ? { [BASE_CHAIN_ID]: { client: o.home, witnesses: 'none' } } : {}, problem: null }
+  if (!o.monad?.client || !o.monad.upstream) return { readers: {}, problem: null }
+  const { witnesses, problem } = recoveryWitnesses({ upstream: o.monad.upstream, trusted: o.monad.trusted, operators: o.operators, setting: o.setting, forked: isLoopback(o.monad.upstream) })
+  return { readers: { [BRIDGE_MONAD_CHAIN_ID]: { client: o.monad.client, witnesses } }, problem }
+}
+
+/**
  * otto/mamoru#613 (spec 018 RC-33): who tells the app Worker that a recovery finished: the live operator alone. A shadow, a
  * lab operator that is not live, or a live one on a fork (a loopback upstream) can hold a copy of the live state, and what
  * its chain says is not true of the real accounts: on a fork only a Worker that is itself local is told.
@@ -1007,6 +1019,14 @@ export async function bootOperator(o: BootOptions) {
   // otto/mamoru#293, Monad side: the home chain read before a design-C Safe's step 1 (its home migrated on Base).
   const homeRpcUrl = process.env.MAMORU_HOME_RPC_URL
   const homeClient = oneAuth && chainId !== BASE_CHAIN_ID && homeRpcUrl ? createPublicClient({ transport: http(homeRpcUrl, { timeout: 15_000 }) }) : undefined
+  const recoveryRead = recoveryReadersFor({
+    chainId,
+    monad: { client: monadClient, upstream: o.monadRpcUrl, trusted: urlsFromEnv('MAMORU_MONAD_RPC_TRUSTED', '') },
+    home: homeClient ?? (chainId !== BASE_CHAIN_ID && homeRpcUrl ? createPublicClient({ transport: http(homeRpcUrl, { timeout: 15_000 }) }) : undefined),
+    operators: process.env.MAMORU_RPC_OPERATORS,
+    setting: process.env.MAMORU_RECOVERY_WITNESSES,
+  })
+  if (recoveryRead.problem && live && !o.shadow) logErr('[alert]', `Monad: ${recoveryRead.problem}`)
   // otto/mamoru#278: a V4 home's returns from its Safe on Monad, minted here by the relayer (a live, writing operator only).
   const monadV4 = (): { v4: Address; usdc: Address } | null => {
     try {
@@ -1090,6 +1110,7 @@ export async function bootOperator(o: BootOptions) {
       ...knobs,
       trustedClients: trustedParsed.map(({ label, client }) => ({ label, client })),
       recoveryWitnesses: confirm.witnesses,
+      recoveryReaders: recoveryRead.readers,
       // Built once from the trusted URLs, here: a function, so no dump of the config carries the tokens.
       trustedScrub: makeScrubber(trustedParsed.map((t) => t.url)),
       ...(strategies ? { strategies } : {}),
