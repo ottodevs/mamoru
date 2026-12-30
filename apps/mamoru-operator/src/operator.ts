@@ -2316,17 +2316,20 @@ export class Operator {
     const created = acc.ctx.guardian as Address | undefined
     if (!created) return
     const has = (r: Awaited<ReturnType<typeof now>>) => r.kind === 'safe' && inPower(r).some((g) => isAddressEqual(g, created))
+    // The guardians of one module are read. With two of them on, what the other one holds is not known: no way of Mamoru's leaves a Safe so.
+    const two = (r: Awaited<ReturnType<typeof now>>) => r.kind === 'safe' && r.recoveryModulesOn.length > 1
     if (!acc.creationFileLeft) {
       const home = await now(acc, 'home')
       // A home that is not made yet starts with it.
       if (home.kind === 'none' || has(home)) return
+      if (two(home)) throw no()
       acc.creationFileLeft = true
       this.saveRecord(acc)
     }
     if (!made) throw no()
     const there = await now(acc, 'sibling')
     if (there.kind === 'none') throw unread()
-    if (has(there)) throw new HttpError(409, 'SIBLING_FILE_THERE', 'the recovery file you took off can still recover your Safe on Ethereum: take it off there first')
+    if (has(there) || two(there)) throw new HttpError(409, 'SIBLING_FILE_THERE', 'Mamoru did not start on Ethereum for your account, and nothing was changed there')
   }
 
   /**
@@ -2495,6 +2498,17 @@ export class Operator {
   }
 
   /**
+   * One owner-side change at a time: the remote's move to the last one ends first, or null. One that waits for a Safe on Monad that is
+   * not made, since the file of the creation left the home (guardianBlocksRemote), does not end by itself, so nobody is told to try again.
+   */
+  private ownerMoving(acc: AccountState, code: 'BACKUP_BUSY' | 'GUARDIAN_BUSY'): { code: string; message: string } | null {
+    const move = acc.oneAuth?.ownerMove
+    if (!move) return null
+    if (acc.creationFileLeft && move.step !== 'draining') return { code, message: 'after its last owner change Mamoru made no new Safe on Monad for your account, so this cannot be done yet: your money is on Base and nothing was changed' }
+    return { code, message: 'your account is still being updated after its last owner change: try again later' }
+  }
+
+  /**
    * otto/mamoru#507, #508: why this account cannot get a backup owner through Mamoru now, or null. Explicit, fail closed:
    * - the remote's move to the last owner change still running (one change at a time);
    * - a design-C Safe on another chain: its owners would have to change in the same order, not relayed yet;
@@ -2505,7 +2519,8 @@ export class Operator {
    */
   private async backupGate(acc: AccountState): Promise<{ code: string; message: string } | null> {
     // otto/mamoru#508: one owner change at a time: the remote's move to the last one finishes first.
-    if (acc.oneAuth?.ownerMove) return { code: 'BACKUP_BUSY', message: 'your account is still being updated after its last owner change: try again later' }
+    const moving = this.ownerMoving(acc, 'BACKUP_BUSY')
+    if (moving) return moving
     if (acc.remote) {
       // otto/mamoru#508: a design-C Safe on Monad follows the home with the same add, relayed by the Monad operator once
       // the home has it (the Worker refuses a new add on Base while that Safe is behind). Only once it runs: a Safe still
@@ -2724,7 +2739,8 @@ export class Operator {
    * (never added, or removed since) is not added anywhere else.
    */
   private async followGate(acc: AccountState, ctx: AccountContext, target: 'remote' | 'sibling', owners: Address[] | null): Promise<{ code: string; message: string } | null> {
-    if (acc.oneAuth?.ownerMove) return { code: 'BACKUP_BUSY', message: 'your account is still being updated after its last owner change: try again later' }
+    const moving = this.ownerMoving(acc, 'BACKUP_BUSY')
+    if (moving) return moving
     if (target === 'sibling') {
       if (!this.siblingBackup) return { code: 'BACKUP_NOT_OFFERED_SIBLING', message: 'your Safe on Ethereum cannot take a signer through Mamoru yet' }
       if (await this.siblingBackup.busy(acc.accountKey)) return { code: 'BACKUP_BUSY', message: 'your Safe on Ethereum is being updated right now: try again in a few minutes' }
@@ -2864,7 +2880,8 @@ export class Operator {
     // A guardian set in the Safe's setup at creation: that is the account's recovery file already. The team's Safe can still join it.
     // With every Safe in reach the chain says what the home holds (the relay), so a file that was removed is replaced (RC-14).
     if (acc.ctx.guardian && !teamAlone && !reach) return { code: 'GUARDIAN_PRESENT', message: 'your account already has a recovery file' }
-    if (acc.oneAuth?.ownerMove) return { code: 'GUARDIAN_BUSY', message: 'your account is still being updated after its last owner change: try again later' }
+    const moving = this.ownerMoving(acc, 'GUARDIAN_BUSY')
+    if (moving) return moving
     // otto/mamoru#613 (RC-13): the Safes that were read are still the account's, or the answer is about others.
     if (reach) return reach.safes === this.otherSafesKey(acc) ? null : { code: 'GUARDIAN_BUSY', message: 'your account is being updated, try again in a minute' }
     if (this.safeElsewhere(acc)) {
@@ -3180,7 +3197,8 @@ export class Operator {
 
   /** What stops a change of the guardians on Ethereum that this process knows without reading anything, or null. */
   private guardianFollowStop(acc: AccountState): { code: string; message: string } | null {
-    if (acc.oneAuth?.ownerMove) return { code: 'GUARDIAN_BUSY', message: 'your account is still being updated after its last owner change: try again later' }
+    const moving = this.ownerMoving(acc, 'GUARDIAN_BUSY')
+    if (moving) return moving
     const today = acc.ethereumGuardianSends
     if (today?.day === new Date().toISOString().slice(0, 10) && today.sent >= ETHEREUM_GUARDIAN_SENDS_A_DAY) return { code: 'GUARDIAN_BUSY', message: 'your recovery on Ethereum was changed twice today already: go on tomorrow' }
     return null
@@ -3207,8 +3225,8 @@ export class Operator {
 
   /** The account as the relay of a Safe that follows the home takes it. */
   private following(acc: AccountState, live: LiveAccount, home: HomeGuardians): GuardianAccount {
+    // The home's is named only while this account is offered it (homeGuardians).
     const team = home.team ? this.teamFor(acc) : null
-    if (home.team && !team) throw new HttpError(409, 'TEAM_NOT_OFFERED', NOT_OFFERED)
     return { accountKey: acc.accountKey, safe: live.safe, webauthn: live.webauthn, approver: live.approver, ...(home.file ? { file: home.file } : {}), ...(team ? { team } : {}) }
   }
 
@@ -3449,8 +3467,7 @@ export class Operator {
       }
       // RC-13, RC-14: the other Safes and the file itself are read again as late as that, under the lock: what held it before may have changed them.
       const turn = async () => {
-        reach = await reached()
-        await notLeft()
+        ;[reach] = await Promise.all([reached(), notLeft()])
       }
       const onSend = ({ guardian, nonce }: { guardian: Address | null; nonce: bigint }) => {
         // Asked again once the transaction is signed, with no await before the record nor between it and the broadcast: a remote
@@ -3573,7 +3590,8 @@ export class Operator {
    * knows. What either can do on this Safe ends, whatever is on another.
    */
   private guardianRemoveGate(acc: AccountState, guardian: unknown): { code: string; message: string } | null {
-    if (acc.oneAuth?.ownerMove) return { code: 'GUARDIAN_BUSY', message: 'your account is still being updated after its last owner change: try again later' }
+    const moving = this.ownerMoving(acc, 'GUARDIAN_BUSY')
+    if (moving) return moving
     if (this.canAlwaysGo(acc, guardian)) return null
     // RC-14: with every Safe in reach each one is removed with its own approval, and it is removed when none holds it. One on Monad is not relayed yet.
     // Until then it is as it was before: `otherChainSafe` does not know of a Safe on Ethereum that a withdrawal made and no set-up of
@@ -11465,6 +11483,8 @@ export class Operator {
       if (needed) throw unreachable()
       return null
     }
+    // RC-14: refused by us, for as long as no Safe is known there, and not by a network that is down.
+    if (needed && acc.creationFileLeft && this.guardianBlocksRemote(acc.accountKey, acc.ctx)) throw new HttpError(409, 'REMOTE_NOT_OFFERED', 'Mamoru makes no Safe on Monad for your account now, so this was not started and nothing was changed')
     try {
       const key = getAddress(await peer.key(acc.ctx))
       // A zero key would be pinned for good (V4 refuses it: BadBridge(5)); it counts as no answer.

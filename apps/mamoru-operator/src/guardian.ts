@@ -47,6 +47,7 @@ import {
 import { readTeamSafe, teamKeys, teamOf, teamPeople, teamSafeAt, type TeamSafe } from '@mamoru/account/team-safe'
 import { guardiansThatCount } from '@mamoru/account/security'
 import type { TeamSafeReads } from './team-safe.ts'
+import { within } from './recovery-witnesses.ts'
 import { BackupOwnerRefusal, executed } from './backup-owner.ts'
 
 /** keccak256("fallback_manager.handler.address"): where a Safe keeps its fallback handler. */
@@ -161,6 +162,9 @@ export type GuardianDone = { state: 'done'; action: GuardianAction; chainId: num
 
 type Prepared = { prepareId: string; /** Which request it was, of all: the order is by when each was asked for. */ turn: number; action: GuardianAction; accountKey: string; safe: Address; guardian: Address | null; tx: SafeTx; safeTxHash: Hex; expires: number; /** The recovery module it is about. */ module: Address; /** A trusted Safe, checked again right before the send. */ safeGuardian?: boolean; /** setup only: what was asked for, what it does, and the guardians the Safe has once it landed. */ asked?: GuardianAsked; change?: GuardianChange; holds?: Address[]; /** remove only. */ prev?: Address; remaining?: bigint; /** cancel only: the request it stops, as read for it. */ stops?: { executeAfter: bigint; recoveryNonce: bigint } }
 
+/** otto/mamoru#613: the longest that all that is asked in a send's turn keeps every other send of the relayer waiting, whatever it reads. Past it nothing is signed. */
+export const TURN_MS = 10_000
+
 export type GuardianRelayDeps = {
   chainId: number
   registry: Registry
@@ -170,6 +174,8 @@ export type GuardianRelayDeps = {
   send: (tx: { to: Address; data: Hex }, onSigned?: (hash: Hex) => void, /** Asked, and waited for, once nothing else of the relayer is being sent. */ turn?: () => Promise<void>) => Promise<{ hash: Hex; receipt: TransactionReceipt }>
   now?: () => number
   sleep?: (ms: number) => Promise<void>
+  /** TURN_MS, shorter in a test. */
+  turnMs?: number
   /** otto/mamoru#615: the team's Safe of this environment and its last reads. Absent: nobody can ask for one. */
   team?: TeamSafeReads
 }
@@ -696,7 +702,7 @@ export class GuardianRelay {
           throw why
         }
         hash = h
-      }, more.turn && (() => more.turn!().catch((why: unknown) => {
+      }, more.turn && (() => within(this.deps.turnMs ?? TURN_MS, more.turn!().then(() => gate?.()), () => new BackupOwnerRefusal(503, 'GUARDIAN_READ_UNAVAILABLE', 'your Safes could not be read in time just now: nothing was sent, try again in a minute')).catch((why: unknown) => {
         refused = { why }
         throw why
       })))
