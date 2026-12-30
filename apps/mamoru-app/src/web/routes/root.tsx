@@ -74,6 +74,8 @@ function LockGate() {
  */
 export async function afterForeignLockChange(qc: QueryClient, change: ForeignLockChange): Promise<void> {
   if (change === 'locked') {
+    // Every read in flight is cancelled first, then the account's reads go: a rejection or a slow step later leaves nothing behind.
+    await qc.cancelQueries()
     dropAccountReads(qc, [queryKeys.session[0], queryKeys.config[0]])
     return
   }

@@ -83,7 +83,7 @@ const MINT_FEE_MAX = 100
  * the positions' principal and accrued fees in that close), its latest read (block, unix seconds) and what it places on
  * the series' last day (after the transfers between the owner's Safes, value-series.ts bridgeMoves; raw USDC).
  */
-export type ChainValue = { chainId: number; firstDay: string; firstBlock: number; firstCloseBlock: number; firstClose: number; firstLp: number; firstFees: number; latestBlock: number | null; latestT: number | null; placedNow: number }
+export type ChainValue = { chainId: number; firstDay: string; firstBlock: number; firstCloseBlock: number; firstClose: number; firstLp: number; firstFees: number; latestBlock: number | null; latestT: number | null; placedNow: number; /** The latest row's total (raw USDC). */ latestTotal?: number }
 export type CoverRow = { chain_id: number; from_block: number; through_block: number | null; open_json: string; mints_json: string }
 export type CoverFlow = { kind: 'in' | 'out' | 'gap'; t_s: number; usd: number; chain_id: number }
 export type CoverBridge = { direction: 'out' | 'home'; amount_usdc: number; state: string; burn_at: string | null; burn_block: number | null; minted_block: number | null }
@@ -125,11 +125,16 @@ export function coverComplete(chains: readonly ChainValue[], flows: readonly Cov
     // from an older read may lack it while the flows hold it (a loss), or hold what the flows lack (a gain). One whose time is inside the
     // span counts as after, whatever the cover says.
     const after = (t: number) => c.latestT === null || t >= c.latestT - READ_SPAN_S
-    if (flows.some((f) => f.chain_id === c.chainId && (f.kind === 'in' || f.kind === 'out') && after(f.t_s))) return { complete: false, why: `flows-after-read:${c.chainId}` }
+    // A chain that is empty by its latest row and by what it places, and no longer read after its withdrawal, would stay inside the span for good
+    // (and keep the owner's other chains with it): a withdrawal dated at or before its last read is in that empty read. One later than it needs a
+    // deposit or a mint before it, and those are not excused.
+    const empty = c.latestTotal !== undefined && c.latestTotal < EMPTY_USDC && c.placedNow < EMPTY_USDC
+    const counts = (f: CoverFlow) => !(empty && f.kind === 'out' && c.latestT !== null && f.t_s <= c.latestT)
+    if (flows.some((f) => f.chain_id === c.chainId && (f.kind === 'in' || f.kind === 'out') && after(f.t_s) && counts(f))) return { complete: false, why: `flows-after-read:${c.chainId}` }
     if (row.through_block > c.latestBlock) {
       if (c.placedNow >= EMPTY_USDC) return { complete: false, why: `cover-unread:${c.chainId}` }
       // A mint carries its block, compared exactly.
-      if (mints.some((m) => m.block > c.latestBlock! || after(m.t))) return { complete: false, why: `flows-after-read:${c.chainId}` }
+      if (mints.some((m) => m.block > c.latestBlock!)) return { complete: false, why: `flows-after-read:${c.chainId}` }
     }
     if (mints.length && !bridges) return { complete: false, why: `bridges-unknown:${c.chainId}` }
     const used = new Set<CoverBridge>()

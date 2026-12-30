@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { SnapshotLoop, snapshotIntervalMs, type Snapshot } from '../src/snapshot.ts'
+import { SNAPSHOT_MAX_READ_MS, SnapshotLoop, snapshotIntervalMs, type Snapshot } from '../src/snapshot.ts'
 
 const snap = (block: bigint): Snapshot => ({ chainId: 8453, block, readAt: new Date(0).toISOString(), pools: {}, safes: [], calls: 1 })
 const settle = () => new Promise((r) => setTimeout(r, 5))
@@ -36,6 +36,28 @@ describe('SnapshotLoop (otto/mamoru#136)', () => {
     loop.stop()
     expect(loop.current?.block).toBe(7n)
     expect(loop.lastError).toBe('boom')
+  })
+
+  test('a read that took longer than the bound the app counts on is not published: the one before stays and lastError says so (otto/mamoru#633)', async () => {
+    let n = 0
+    const loop = new SnapshotLoop(
+      async () => {
+        n++
+        if (n === 2) await new Promise((r) => setTimeout(r, 40))
+        if (n > 2) await new Promise(() => undefined) // frozen after the long one: what stands is what the long one left
+        return snap(BigInt(n))
+      },
+      1,
+      () => false,
+      60_000,
+      15,
+    )
+    loop.start()
+    await until(() => n >= 2 && loop.lastError !== null)
+    loop.stop()
+    expect(loop.lastError).toContain('not published')
+    expect(loop.current?.block).toBe(1n)
+    expect(SNAPSHOT_MAX_READ_MS).toBe(300_000)
   })
 
   test('over the RPC budget it waits slowMs between reads', async () => {

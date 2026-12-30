@@ -360,6 +360,20 @@ describe('what the page keeps of vs-idle leaves with the cache', () => {
       expect(ours(qc)).toHaveLength(0)
     })
   }
+  test('a sign-out whose unlock or navigation fails or is slow: the account\'s reads are already gone and cancelled (nothing is left behind)', async () => {
+    const qc = new QueryClient()
+    let release!: (x: typeof v) => void
+    const opts = vsIdleQuery({ vsIdle: () => new Promise<typeof v>((r) => (release = r)) } as never, 'acct-a')
+    const reading = qc.fetchQuery({ ...opts, staleTime: 0 } as never).catch(() => undefined)
+    await new Promise((r) => setTimeout(r, 5))
+    let seenAtUnlock = -1
+    await afterSignOut(qc, async () => { throw new Error('navigation failed') }, () => { seenAtUnlock = ours(qc).length }).catch(() => undefined)
+    expect(seenAtUnlock).toBe(0) // before the unlock ran, the reads were already cancelled and dropped
+    release(waiting)
+    await reading
+    expect(ours(qc)).toHaveLength(0)
+  })
+
   test('sign out and in with another account: nothing of the first is held for the second', async () => {
     const qc = new QueryClient()
     const a = vsIdleQuery({ vsIdle: async () => v } as never, 'acct-a')

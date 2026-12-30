@@ -744,7 +744,7 @@ export const fixtureClient: ApiClient = {
       pools: rowan === 'v23' ? [...V23_POOLS, ...(param('twovaults') ? V23_TWO_VAULT_POOLS : [])] : [],
       // ?bench (otto/mamoru#519): the /ops flag vs_benchmarks on: the pill's select with ETH, BTC and mix.
       ...(benchmarks && param('bench') ? { benchmarks: fixtureBenchmarks(vsIdleFixture(param('vsidle') && new URLSearchParams(location.search).get('vsidle') === 'down')), ...fixtureMixUnavailable() } : {}),
-    }, vsIdleDelayMs).then((v) => (vsIdleWaiting() ? { ...v, wait: vsIdleWaitKind, netDeposited: { ...v.netDeposited, status: 'partial' as const }, breakdown: v.breakdown ? { ...v.breakdown, netUsd: null } : null } : v)),
+    }, vsIdleDelayMs).then((v) => (vsIdleWaiting() ? { ...v, wait: ((globalThis as { __vsIdleWait?: string }).__vsIdleWait = vsIdleWaitKind), netDeposited: { ...v.netDeposited, status: 'partial' as const }, breakdown: v.breakdown ? { ...v.breakdown, netUsd: null } : null } : v)),
   yieldLedger: () =>
     delay({
       asOf: new Date().toISOString(),

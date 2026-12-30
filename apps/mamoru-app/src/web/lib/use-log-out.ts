@@ -47,7 +47,12 @@ export function noSessionToEnd(e: unknown, session: unknown): boolean {
 export async function afterSignOut(qc: QueryClient, toSignIn: () => Promise<unknown>, unlock: () => unknown = () => clearLock()): Promise<void> {
   await qc.cancelQueries({ queryKey: queryKeys.session })
   qc.setQueryData(queryKeys.session, null)
+  // Every read in flight is cancelled and the account's reads dropped before the unlock and the navigation: a rejection or a slow step
+  // there leaves nothing of the account behind (and none ends later and writes back).
+  await qc.cancelQueries()
+  dropAccountReads(qc, [queryKeys.session[0]])
   await unlock()
   await toSignIn()
+  // What the navigation itself started.
   dropAccountReads(qc, [queryKeys.session[0]])
 }

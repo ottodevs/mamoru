@@ -212,6 +212,8 @@ test('a movement inside the span: the whole answer stays, the page does not ask 
   await page.clock.fastForward(5 * 60_000 + 1_000)
   await page.clock.runFor(2_000)
   await expect.poll(counted).toBeGreaterThan(1)
+  // The answer that came carries the reason "movement" (not the cover's).
+  expect(await page.evaluate(() => (window as unknown as { __vsIdleWait?: string }).__vsIdleWait)).toBe('movement')
   const after = await counted()
   await page.clock.runFor(60_000)
   expect(await counted()).toBe(after) // no 20 s poll

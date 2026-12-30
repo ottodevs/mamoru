@@ -104,6 +104,7 @@ async function writeStamp(db: Db, sleeves: readonly { chain_id: number; account_
     'SELECT COUNT(*) AS n, MAX(updated_at) AS at FROM account_flows WHERE chain_id = ? AND account_key = ?',
     'SELECT day, block_close, total_close_usdc FROM account_daily WHERE chain_id = ? AND account_key = ? ORDER BY day DESC LIMIT 1',
   ]
+  if (sleeves.length === 0) return '[]'
   const statements = sleeves.flatMap((s) => sql.map((q) => db.prepare(q).bind(s.chain_id, s.account_key)))
   try {
     // One round trip for all of them (a batch is one transaction: the stamp is of one moment, which separate reads are not).
@@ -184,6 +185,7 @@ async function readValueSeries(db: Db, sleeves: Awaited<ReturnType<typeof sleeve
       firstFees: first.fees_close_usdc ?? 0,
       latestBlock: last?.block ?? null,
       latestT: Number.isFinite(readT) ? Math.floor(readT) : null,
+      latestTotal: last?.total_usdc ?? 0,
       placedNow: 0, // set from the last point below
     })
   }
@@ -252,15 +254,16 @@ async function readValueSeries(db: Db, sleeves: Awaited<ReturnType<typeof sleeve
       const chain = Number(why.split(':')[1])
       const freshOf = (c: number) => rowsOf.get(c)?.fresh === true
       const held = (patch: Partial<ChainValue>) => coverComplete(valued.map((v) => (v.chainId === chain ? { ...v, ...patch } : v)), flows, covers, bridges).complete
-      if (behind.length) {
-        // (a) fails on a chain: the pull wrote its latest row and not yet its day row (or the reverse). Waits when every such chain is fresh
-        // and the cover, once caught up, would vouch; the first day short for a moment (production's close over a newer one) is this too.
-        const caught = cover.complete || why.startsWith('first-day-unexplained:') || (why.startsWith('cover-behind:') && held({ latestBlock: covers.get(chain)?.through_block ?? null })) || (why.startsWith('flows-after-read:') && held({ latestT: Number.MAX_SAFE_INTEGER }))
+      const named = freshOf(chain)
+      if (why.startsWith('flows-after-read:') && named && held({ latestT: Number.MAX_SAFE_INTEGER })) {
+        // A movement in the span blocks by itself (a day row behind or not): it clears with the next pull.
+        netDeposited.wait = 'movement'
+      } else if (behind.length) {
+        // (a) fails on a chain: the pull wrote its latest row and not yet its day row (or the reverse). Waits when every such chain is fresh and the cover,
+        // once caught up, would vouch; the first day short for a moment (production's close over a newer one) is this too, on a chain that is behind.
+        const caught = cover.complete || (why.startsWith('first-day-unexplained:') && behind.some(([c]) => c === chain)) || (why.startsWith('cover-behind:') && named && held({ latestBlock: covers.get(chain)?.through_block ?? null }))
         if (caught && behind.every(([c]) => freshOf(c))) netDeposited.wait = 'cover-behind'
-      } else if (freshOf(chain)) {
-        if (why.startsWith('cover-behind:') && held({ latestBlock: covers.get(chain)?.through_block ?? null })) netDeposited.wait = 'cover-behind'
-        else if (why.startsWith('flows-after-read:') && held({ latestT: Number.MAX_SAFE_INTEGER })) netDeposited.wait = 'movement'
-      }
+      } else if (named && why.startsWith('cover-behind:') && held({ latestBlock: covers.get(chain)?.through_block ?? null })) netDeposited.wait = 'cover-behind'
     }
   }
 
