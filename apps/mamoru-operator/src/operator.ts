@@ -7160,7 +7160,7 @@ export class Operator {
     }
     const book = obs ? acc.stop?.book : undefined
     const policy = this.enginePolicyOf(acc)
-    const fallen = readableStopBook(book) ? fallenSince(book.last, bucketObs(obs!, policy), policy) : 0
+    const fallen = readableStopBook(book) ? fallenSince(book.last, obs!, policy) : 0
     if (fallen >= STOP_FALLING_BPS && now - (unread.falling ?? 0) >= (age > 3_600_000 ? 3_600_000 : STOP_FALLING_ALERT_MS)) {
       unread.falling = now
       logErr('[alert]', `${who} is not protecting this account now, for ${Math.round(age / 60_000)} minutes, and prices took ${(fallen / 100).toFixed(1)}% of it: ${why}`)

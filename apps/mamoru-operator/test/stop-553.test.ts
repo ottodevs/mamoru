@@ -163,6 +163,8 @@ const SETTLED = { stable: 700, each: 150 }
 const LOOSE = { stable: 700, weth: 300 }
 /** A review that could not read the vault. */
 const BLIND = { vaults: [] as never, vaultsUnread: [VAULT] as never }
+/** What the file has of the stop of the account. */
+const filed = (w: ReturnType<typeof world>) => (JSON.parse(w.disk.file) as { accounts: Record<string, AccountState> }).accounts[KEY]!.stop!
 /** What is left before the floor, as a part of the account. The share follows it. */
 const room = (w: ReturnType<typeof world>) => 1 - (0.85 * Number(w.book.from)) / Number(w.book.last.value)
 describe('turning it on and off', () => {
@@ -468,6 +470,30 @@ describe('money in and out (SP-06)', () => {
 })
 
 describe('many small movements are never a fall (SP-06)', () => {
+  test('the log says what moved that nobody told, in or out, and neither a deposit it saw nor a small fee', async () => {
+    const said: string[] = []
+    const spy = spyOn(console, 'log').mockImplementation((...a: unknown[]) => void said.push(a.join(' ')))
+    const moved = () => said.splice(0).flatMap((x) => /(\S+ USDC) moved that/.exec(x)?.[1] ?? [])
+    try {
+      const w = world()
+      await w.review(LOOSE)
+      w.later()
+      await w.review({ ...LOOSE, stable: 600 })
+      expect(moved()).toEqual(['-100.00 USDC'])
+      w.later()
+      w.deposit(500)
+      await w.review({ ...LOOSE, stable: 600, usdc: 500 })
+      w.later()
+      await w.review({ ...LOOSE, stable: 600, usdc: 498 })
+      expect(moved()).toEqual([])
+      w.later()
+      await w.review({ stable: 600, weth: 400, usdc: 498 })
+      expect(moved()).toEqual(['100.00 USDC'])
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
   /** An account 6 % under its high, and then 100 reviews; `step` says what it holds at each, and what was done. */
   const run = async (step: (w: ReturnType<typeof world>, i: number) => Holds, reads = 100) => {
     const w = world()
@@ -753,6 +779,21 @@ describe('savings are outside (SP-06)', () => {
     expect(w.high).toBeCloseTo(high, 3)
   })
 
+  test('savings put in the vault move nothing either: what the vault paid in the same interval is a gain', async () => {
+    const w = world()
+    await w.review(LOOSE)
+    w.later()
+    await w.review({ ...LOOSE, by: 0.8 })
+    w.later()
+    w.harvest(40)
+    await w.review({ ...LOOSE, by: 0.8, usdc: 40 })
+    w.later()
+    const flow = { vault: VAULT, kind: 'deposit', assets: String(raw(40)), shares: String(raw(40) * 10n ** 12n), logIndex: 1 }
+    w.acc.ops.push({ opId: 'eng-1-1-99-deposit', kind: 'vault', state: 'confirmed', block: w.block, updatedAt: '', txHash: '0xe98', savings: true, facts: { txHash: '0xe98', v: 2, at: '', gasWei: '0', fees: [], vaultFlows: [flow] } } as unknown as StoredOp)
+    expect((await w.review({ stable: 743, weth: 300, by: 0.8 })).value).toBeCloseTo(943, 1)
+    expect(w.high).toBeCloseTo(1_000, 2)
+  })
+
   test('the last savings shares redeemed, or some of them: the high ends where it was, once its receipt is read', async () => {
     const S = 10n ** 12n
     // 300 of the 1,000 in the vault are savings.
@@ -773,6 +814,16 @@ describe('savings are outside (SP-06)', () => {
 })
 
 describe('what is a price and what is not (SP-06)', () => {
+  test('a closed range that still held its tokens, collected and sold after a fall: the fall is one', async () => {
+    const w = world()
+    const { liquidity: _, ...range } = w.seen(SETTLED).positions[0]!
+    await w.review({ stable: 700 }, { positions: [{ ...range, liquidity: 0n, collectable0: (raw(300) << 192n) / WETH.sqrtPriceX96 ** 2n }] as never })
+    expect(w.high).toBeCloseTo(1_000, 2)
+    w.later()
+    await w.review({ stable: 700, usdc: 240, by: 0.8 })
+    expect(w.high).toBeCloseTo(1_000, 2)
+  })
+
   test('a book made of an account is worth, at its own prices, what the account was, whatever it holds', async () => {
     const w = world()
     const sent = { tokenId: 9n, pool: STABLES.name, tickLower: -10, tickUpper: 10, liquidity: 1_000_000n, collectable0: 5n, collectable1: 7n, principalOwed0: 0n, principalOwed1: 0n, managed: false } as PositionObs
@@ -1014,6 +1065,7 @@ describe('which reads count (SP-07)', () => {
       const spy = spyOn(w.operator as unknown as { stopRuleFor(): never }, 'stopRuleFor').mockImplementationOnce(() => { throw new Error('inside') })
       expect(await w.o.stopForReview(w.acc, w.seen(holds))).toBeNull()
       spy.mockRestore()
+      expect(w.o.stopReport(w.acc)).toMatchObject({ unread: { why: 'the review of the stop failed' } })
       // A provider that lags.
       w.later(-600)
       expect(await w.review(holds)).toMatchObject(NOTHING)
@@ -1268,6 +1320,8 @@ describe('a book that is gone or cannot be this one: no trade until somebody sta
     ['cannot be read', (b) => ({ ...b, last: { ...b.last, prices: { x: 9e9 } } })],
     ['cannot be read', (b) => ({ ...b, last: { ...b.last, held: undefined } })],
     ['cannot be read', (b) => ({ ...b, last: { ...b.last, held: { ...b.last.held, positions: [{ ...b.last.held.positions[0]!, liquidity: 5 }] } } })],
+    ['cannot be read', (b) => ({ ...b, last: { ...b.last, held: { ...b.last.held, balances: { USDC: '-5' } } } })],
+    ['cannot be read', (b) => ({ ...b, last: { ...b.last, held: { ...b.last.held, vaults: { [VAULT]: 5 } } } })],
     ['cannot be read', good({ averages: { x: { tick: null, from: 0, at: 0 } } })],
     ['is of another Safe', good({ safe: '0x00000000000000000000000000000000000000bb' })],
     ['is of another state of the chain', good({ since: 9_000_000_000 })],
@@ -1332,7 +1386,7 @@ describe('a book that is gone or cannot be this one: no trade until somebody sta
     const w = world({ ...STOP, reentry: 'ema' })
     await w.review({ stable: 500, each: 250 })
     expect(readableStopBook(w.book)).toBe(true)
-    expect(Object.keys(w.book.averages!).sort()).toEqual([BTC.name, WETH.name].sort())
+    expect(Object.keys(w.book.averages ?? {}).sort()).toEqual([BTC.name, WETH.name].sort())
     expect(readableStopBook({ ...w.book, under: true, selling: true, over: true, zeros: 2 })).toBe(true)
     expect(readableStopBook({ ...w.book, averages: { [WETH.name]: { tick: 1, from: T0, at: T0 } } })).toBe(false)
     for (const mark of ['under', 'selling', 'over']) expect(readableStopBook({ ...w.book, [mark]: false })).toBe(false)
@@ -1341,6 +1395,48 @@ describe('a book that is gone or cannot be this one: no trade until somebody sta
 })
 
 describe('what is on disk after a crash (SP-06)', () => {
+  test('since when it is not read, until it is; and the end of a sale', async () => {
+    const w = world()
+    await w.review(LOOSE)
+    w.later()
+    await w.review(LOOSE, BLIND)
+    expect(filed(w).unread).toMatchObject({ why: 'a vault or a price of the account was not read' })
+    // One at a time: whatever else is written in the same review would hide the one that is not.
+    w.later()
+    await w.review(LOOSE)
+    expect(filed(w)).not.toHaveProperty('unread')
+    w.later()
+    await w.review({ ...LOOSE, by: 0.8 })
+    expect(filed(w).book).toMatchObject({ share: { bps: 3500 }, selling: true })
+    w.later()
+    await w.review({ stable: 776, weth: 205, by: 0.8 })
+    expect(w.book.share.bps).toBe(3500)
+    expect(filed(w).book).not.toHaveProperty('selling')
+  })
+
+  test('a high lost while nothing could be read: written at once with that date, which stays, and a later `rearmAt` that came late still counts', async () => {
+    const said = alerts()
+    try {
+      const w = world()
+      await w.review(LOOSE)
+      w.later()
+      await w.review(LOOSE, BLIND)
+      w.later()
+      delete w.acc.stop!.book
+      await w.review(LOOSE)
+      expect(filed(w).lost).toEqual({ at: T0 + 120, why: 'its book is gone' })
+      for (let i = 0; i < 2; i++) {
+        w.later()
+        expect(await w.review(LOOSE)).toMatchObject(NOTHING)
+      }
+      w.set({ ...STOP, rearmAt: T0 + 150 })
+      w.later()
+      expect((await w.review(LOOSE)).share).toBe(6000)
+    } finally {
+      said.stop()
+    }
+  })
+
   test('the last file is behind by less than a thousandth of the high, and what came in since is counted once', async () => {
     const w = world()
     await w.review(SETTLED)
@@ -1451,6 +1547,23 @@ describe('the way back in, over reviews (SP-08)', () => {
   })
 })
 
+describe('the way back in by the average, over reviews (SP-08)', () => {
+  test('`ema`: days under it, then two reads over it, and the high is made again there', async () => {
+    const w = world({ ...STOP, reentry: 'ema' })
+    await w.review(LOOSE)
+    for (let d = 1; d <= 3; d++) {
+      w.later(300, DAY)
+      await w.review({ ...LOOSE, by: 0.8 })
+    }
+    w.later()
+    await w.review({ ...LOOSE, by: 0.92 })
+    expect(w.high).toBeCloseTo(1_000, 2)
+    w.later()
+    expect((await w.review({ ...LOOSE, by: 0.92 })).share).toBe(6000)
+    expect(w.high).toBeCloseTo(976, 0)
+  })
+})
+
 describe('`hand` after a share of 0 (SP-08)', () => {
   test('one read at 0 comes back, two in a row do not, and the file remembers which it was', async () => {
     for (const lows of [1, 2]) {
@@ -1516,6 +1629,18 @@ describe('`hand` after a share of 0 (SP-08)', () => {
 })
 
 describe('the report (SP-09)', () => {
+  test('under `decayDays` the high and the floor are the ones of now, half way down after half of the days', async () => {
+    const w = world({ ...STOP, reentry: { decayDays: 10 } })
+    await w.review(LOOSE)
+    w.later()
+    await w.review({ ...LOOSE, by: 0.8 })
+    w.later(300, 5 * DAY - 60)
+    await w.review({ ...LOOSE, by: 0.8 })
+    const report = w.o.stopReport(w.acc) as Extract<StopReport, { off: null }>
+    expect(report.highUsdc).toBeCloseTo(970, 1)
+    expect(report.floorUsdc).toBeCloseTo(824.5, 1)
+  })
+
   test('the floor, the share and since when; before the first review only the rule; and it names no address', async () => {
     const w = world()
     const rule = { off: null, floorBps: 8500, multiplier: 2, reentry: 'hand' }

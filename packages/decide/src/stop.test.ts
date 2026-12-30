@@ -352,6 +352,7 @@ describe('it is a limit: what the pools hold after each read (SP-05)', () => {
     expect(stopValueOf(o, cut)!.volatile).toBeGreaterThan(330n * USDC)
     // And its own token, that no other pool sells, waits there.
     const only = { ...cut, buckets: [...cut.buckets.filter((b) => !b.pools.includes(WETH.name as never)), both.buckets.at(-1)!] }
+    expect(() => sale(o, only)).not.toThrow()
     expect(sale(o, only)).toMatchObject({ proposal: null, waits: [left.name] })
   })
 
