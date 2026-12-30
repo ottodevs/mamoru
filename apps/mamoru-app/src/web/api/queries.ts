@@ -275,6 +275,10 @@ export const VS_IDLE_WAIT_LIMIT_MS = 3 * 60_000
 export function dropAccountReads(qc: QueryClient, keep: readonly string[]): void {
   qc.removeQueries({ predicate: (q) => !keep.includes(q.queryKey[0] as string) })
 }
+/** The reads in flight that a purge is about to drop, and no others: the ones it keeps (the session, the config) must finish, or nothing would start them again. */
+export function cancelAccountReads(qc: QueryClient, keep: readonly string[]): Promise<void> {
+  return qc.cancelQueries({ predicate: (q) => !keep.includes(q.queryKey[0] as string) })
+}
 
 export type VsIdleEnvelope = { answer: VsIdleView; whole?: { data: VsIdleView; at: number }; since?: number; seen?: number }
 /** The cache may hold the bare answer (the example account sets it so): that is an envelope with nothing kept. */

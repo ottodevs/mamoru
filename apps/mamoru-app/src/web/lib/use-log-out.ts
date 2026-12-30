@@ -1,7 +1,7 @@
 import { useNavigate } from '@tanstack/react-router'
 import { useMutation, useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { ApiRequestError, useApi } from '../api/client.ts'
-import { dropAccountReads, queryKeys } from '../api/queries.ts'
+import { cancelAccountReads, dropAccountReads, queryKeys } from '../api/queries.ts'
 import { showToast } from '../components/toast.tsx'
 import { clearLock } from './lock.ts'
 
@@ -49,7 +49,7 @@ export async function afterSignOut(qc: QueryClient, toSignIn: () => Promise<unkn
   qc.setQueryData(queryKeys.session, null)
   // Every read in flight is cancelled and the account's reads dropped before the unlock and the navigation: a rejection or a slow step
   // there leaves nothing of the account behind (and none ends later and writes back).
-  await qc.cancelQueries()
+  await cancelAccountReads(qc, [queryKeys.session[0]])
   dropAccountReads(qc, [queryKeys.session[0]])
   await unlock()
   await toSignIn()

@@ -54,7 +54,10 @@ describe('SnapshotLoop (otto/mamoru#136)', () => {
     )
     loop.start()
     await until(() => n >= 2 && loop.lastError !== null)
+    // The loop goes on: a third tick starts after the read that was too long.
+    await until(() => n >= 3)
     loop.stop()
+    expect(n).toBeGreaterThanOrEqual(3)
     expect(loop.lastError).toContain('not published')
     expect(loop.current?.block).toBe(1n)
     expect(SNAPSHOT_MAX_READ_MS).toBe(300_000)

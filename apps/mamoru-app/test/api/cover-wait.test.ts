@@ -44,6 +44,8 @@ const w = {
 }
 /** What a reader may see: the net is not known (null), or it is the true one (both reads are worth what was deposited: a net of zero). */
 const sound = (n: number | null | undefined) => n == null || Math.abs(n) <= 0.01
+const bridgeRow = (db: Db, id: string, direction: 'out' | 'home', usdc: number, state: string, burnBlock: number | null, mintedBlock: number | null) =>
+  db.raw.exec(`INSERT INTO yield_ledger_bridges (id, direction, account_key, env, amount_usdc, state, burn_block, burn_at, minted_block, minted_at, updated_at) VALUES ('${id}', '${direction}', 'base-u1', 'prod', ${usdc * USDC}, '${state}', ${burnBlock ?? 'NULL'}, NULL, ${mintedBlock ?? 'NULL'}, NULL, '${iso(D0, '09:00')}')`)
 const series = async (db: Db, now = NOW) => (await loadValueSeries(db, 'u1', now)).netDeposited
 const net = async (db: Db, now = NOW) => (await loadVsIdle(db, 'u1', now)).breakdown?.netUsd
 
@@ -272,6 +274,45 @@ describe('a Safe that left', () => {
     w.cover(db, 143, 'monad-u1', 9000, 6000)
     expect((await series(db, LATER)).status).toBe('complete')
   })
+  test('the excuse is not given while a transfer towards the emptied chain is not minted at or before the block read, or when the transfers are unknown', async () => {
+    const emptied = () => {
+      const db = seed()
+      funded(db)
+      inOrder(db, { ...X2, total: 100 })
+      w.day(db, 143, 'monad-u1', DM, 40 * USDC, 7000, 7010)
+      w.flow(db, 143, 'monad-u1', 'in:m', 'in', unix(DM, '09:00'), 40)
+      w.flow(db, 143, 'monad-u1', 'out:m', 'out', unix(D0, '08:57'), 40)
+      w.latest(db, 143, 'monad-u1', 9000, iso(D0, '09:00'), 0, iso(D0, '09:01'))
+      w.day(db, 143, 'monad-u1', D0, 0, 8000, 9000)
+      w.cover(db, 143, 'monad-u1', 9000, 6000)
+      return db
+    }
+    // Base to Monad: a transfer that Monad has not minted yet (burned on Base, minted after the block its read holds, or not at all): a mint and its withdrawal
+    // inside one read would be excused with the burn already out of Base: a false gain.
+    for (const [state, minted] of [['burned', null], ['minted', 9500]] as const) {
+      const db = emptied()
+      bridgeRow(db, 'b-out', 'out', 40, state, 450, minted)
+      expect((await series(db, LATER)).status).toBe('partial')
+    }
+    // Home to an empty Base: the Base chain is the empty one, towards it a transfer not minted at or before its block.
+    const home = seed()
+    funded(home)
+    w.day(home, 8453, 'base-u1', D0, 0, 400, 500)
+    w.flow(home, 8453, 'base-u1', 'out:b', 'out', unix(D0, '08:57'), 100)
+    w.latest(home, 8453, 'base-u1', 500, iso(D0, '09:00'), 0, iso(D0, '09:01'))
+    w.cover(home, 8453, 'base-u1', 500)
+    bridgeRow(home, 'b-home', 'home', 40, 'burned', 8700, null)
+    expect((await series(home, LATER)).status).toBe('partial')
+    // The same emptied network with its transfers minted at or before the block read, and with no transfer at all, keeps the figure.
+    const done = emptied()
+    bridgeRow(done, 'b-old', 'out', 40, 'minted', 450, 7000)
+    expect((await series(done, LATER)).status).toBe('complete')
+    expect((await series(emptied(), LATER)).status).toBe('complete')
+    // Unknown transfers (the table cannot be read): no excuse.
+    const unknown = emptied()
+    unknown.raw.exec('DROP TABLE yield_ledger_bridges')
+    expect((await series(unknown, LATER)).status).toBe('partial')
+  })
   test('a deposit into that emptied Safe after its last read, dust with a deposit inside the span, and a stale day row are still refused', async () => {
     const make = () => {
       const db = seed()
@@ -303,18 +344,80 @@ describe('a Safe that left', () => {
     w.cover(db, 8453, 'base-u1', 700)
     expect(await series(db)).toMatchObject({ status: 'partial', wait: 'movement' })
   })
-  test('a cover behind waits only when the chain the reason names is fresh too; the first day short only for a chain that is behind', async () => {
+  test('a movement waits only when every chain that is behind is fresh', async () => {
     const db = seed()
-    funded(db)
-    inOrder(db, { ...Y2, written: iso(D0, '17:58') }) // Base is fresh ...
-    w.cover(db, 8453, 'base-u1', 500) // ... and its cover is behind
+    inOrder(db, Y)
+    w.latest(db, 8453, 'base-u1', 700, iso(D0, '09:10'), 150 * USDC, iso(D0, '17:59')) // Base: latest moved on, its day row did not; fresh
+    w.cover(db, 8453, 'base-u1', 700)
+    // A second chain whose day row is behind its latest row and whose rows are hours old.
     w.day(db, 143, 'monad-u1', D0, 40 * USDC, 8000, 8010)
-    w.latest(db, 143, 'monad-u1', 9000, iso(D0, '09:00'), 40 * USDC, iso(D0, '08:00')) // Monad's row is hours old
-    w.day(db, 143, 'monad-u1', D0, 40 * USDC, 8000, 9000)
+    w.latest(db, 143, 'monad-u1', 9000, iso(D0, '08:00'), 40 * USDC, iso(D0, '08:01'))
     w.flow(db, 143, 'monad-u1', 'in:m', 'in', unix(DM, '09:00'), 40)
-    w.cover(db, 143, 'monad-u1', 8500, 6000) // Monad's cover is behind, and it is the one the reason names first? (base is first in order)
+    w.cover(db, 143, 'monad-u1', 9000, 6000)
     const s = await series(db)
     expect(s.status).toBe('partial')
+    expect(s.wait).toBeUndefined()
+    w.latest(db, 143, 'monad-u1', 9000, iso(D0, '08:00'), 40 * USDC, iso(D0, '17:59')) // fresh now
+    expect((await series(db)).wait).toBe('movement')
+  })
+  test('a cover behind waits only when the chain the reason names is fresh: the stale named chain does not wait, the fresh one does', async () => {
+    const make = (monadWritten: string) => {
+      const db = seed()
+      funded(db)
+      inOrder(db, { ...X2, written: iso(D0, '17:58') }) // Base: whole and fresh
+      w.flow(db, 143, 'monad-u1', 'in:m', 'in', unix(DM, '09:00'), 40)
+      w.day(db, 143, 'monad-u1', DM, 40 * USDC, 7000, 7010)
+      w.day(db, 143, 'monad-u1', D0, 40 * USDC, 8000, 9000)
+      w.latest(db, 143, 'monad-u1', 9000, iso(D0, '08:55'), 40 * USDC, monadWritten)
+      w.cover(db, 143, 'monad-u1', 8500, 6000) // Monad's cover is behind: the reason names Monad
+      return db
+    }
+    const stale = await series(make(iso(D0, '08:00')))
+    expect(stale.status).toBe('partial')
+    expect(stale.wait).toBeUndefined() // Monad's rows are hours old: it is not coming, whatever Base's rows say
+    expect((await series(make(iso(D0, '17:59')))).wait).toBe('cover-behind')
+  })
+  test('the first day short waits only for a chain that is behind: with its rows in agreement it is not coming', async () => {
+    // The account's first day closes at 100 with no flow recorded for it.
+    const rows = (db: Db) => {
+      w.day(db, 8453, 'base-u1', DM, 100 * USDC, 300, 310)
+      inOrder(db, { ...X2, written: iso(D0, '17:58') })
+    }
+    const agree = seed()
+    rows(agree)
+    w.flow(agree, 8453, 'base-u1', 'in:z', 'in', unix(D0, '03:00'), 5) // some flow, so that a net exists to be short
+    const s1 = await series(agree)
+    expect(s1.status).toBe('partial')
+    expect(s1.wait).toBeUndefined()
+    const behind = seed()
+    rows(behind)
+    w.flow(behind, 8453, 'base-u1', 'in:z', 'in', unix(D0, '03:00'), 5)
+    w.latest(behind, 8453, 'base-u1', 600, iso(D0, '09:05'), 100 * USDC, iso(D0, '17:59')) // latest moved on, the day row is behind
+    w.cover(behind, 8453, 'base-u1', 600)
+    expect((await series(behind)).wait).toBe('cover-behind')
+  })
+  test('a mint dated inside the span whose block is at or before the read is not refused (a mint is compared by its block)', async () => {
+    const make = (mintT: string) => {
+      const db = seed()
+      const bridge = (id: string, direction: 'out' | 'home', usdc: number, burnBlock: number, burnAt: string | null, mintedBlock: number) => db.raw.exec(`INSERT INTO yield_ledger_bridges (id, direction, account_key, env, amount_usdc, state, burn_block, burn_at, minted_block, minted_at, updated_at) VALUES ('${id}', '${direction}', 'base-u1', 'prod', ${usdc * USDC}, 'minted', ${burnBlock}, ${burnAt === null ? 'NULL' : `'${burnAt}'`}, ${mintedBlock}, NULL, '2026-11-05T12:00:00.000Z')`)
+      w.day(db, 8453, 'base-u1', '2026-11-04', 1000 * USDC, 100, 110)
+      w.day(db, 8453, 'base-u1', '2026-11-05', 1100 * USDC, 300, 310)
+      w.day(db, 8453, 'base-u1', D0, 1500 * USDC, 600, 700)
+      w.latest(db, 8453, 'base-u1', 700, iso(D0, '17:55'), 1500 * USDC, iso(D0, '17:56'))
+      w.flow(db, 8453, 'base-u1', 'in:0xa:0', 'in', unix('2026-11-04', '09:00'), 1000)
+      w.flow(db, 8453, 'base-u1', 'in:0xb:0', 'in', unix('2026-11-05', '09:00'), 500)
+      w.day(db, 143, 'monad-u1', D0, 400 * USDC, 8000, 8010) // Monad's first day is the 6th: its mint explains it
+      w.latest(db, 143, 'monad-u1', 9000, iso(D0, '09:00'), 0, iso(D0, '17:56'))
+      bridge('b1', 'out', 400, 350, `${D0}T06:00:00.000Z`, 7000)
+      bridge('b2', 'home', 400, 9100, null, 605)
+      const cover = (chain: number, key: string, from: number, through: number, mint: { block: number; t: number }) => db.raw.exec(`INSERT OR REPLACE INTO account_flow_cover (chain_id, account_key, from_block, through_block, open_json, mints_json, updated_at) VALUES (${chain}, '${key}', ${from}, ${through}, '[]', '[{"block":${mint.block},"t":${mint.t},"usdc":"${400 * USDC}"}]', '${iso(D0, '17:56')}')`)
+      cover(8453, 'base-u1', 50, 700, { block: 605, t: unix(D0, '10:30') })
+      // Monad's cover is vouched past its read (9000): its mint (block 7000) is dated by `mintT`, inside the span before the read at 09:00 or long before it.
+      cover(143, 'monad-u1', 6000, 12000, { block: 7000, t: unix(D0, mintT) })
+      return db
+    }
+    expect((await series(make('08:58'))).status).toBe('complete') // inside the span, its block 7000 is before the read at 9000
+    expect((await series(make('05:00'))).status).toBe('complete')
   })
   test('no Safes at all: the answer at once, with no batch of nothing', async () => {
     const db = seed()
@@ -339,12 +442,12 @@ describe('a Safe that left', () => {
 })
 
 describe('a reader paused across a commit', () => {
-  /** Runs `commit` when the reader starts the n-th read of the day rows (two sleeves: two reads an attempt), and counts those reads. */
+  /** Runs `commit` when the reader starts the n-th read of flows (after its day rows and latest rows, before its cover: two sleeves, two reads an attempt), and counts those reads. */
   function pausing(db: Db, commit: (n: number) => void, at: number[]) {
     const reads = { n: 0 }
     const prepare = db.prepare
     db.prepare = (sql: string) => {
-      if (/FROM account_daily WHERE chain_id = \? AND account_key = \? ORDER BY day$/.test(sql.trim().replace(/\s+/g, ' ')) && /total_close_usdc, fees_close_usdc/.test(sql)) {
+      if (/FROM account_flows WHERE chain_id = \? AND account_key = \? ORDER BY/.test(sql)) {
         reads.n++
         if (at.includes(reads.n)) commit(reads.n)
       }

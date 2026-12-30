@@ -374,6 +374,27 @@ describe('what the page keeps of vs-idle leaves with the cache', () => {
     expect(ours(qc)).toHaveLength(0)
   })
 
+  test('another tab locks while the first session and config reads are on their way: they finish (the tab ends in the lock screen, not blank), the vs-idle read is cancelled', async () => {
+    const qc = new QueryClient()
+    let session!: (x: unknown) => void
+    let config!: (x: unknown) => void
+    const sessionRead = qc.fetchQuery({ queryKey: ['session'], queryFn: () => new Promise((r) => (session = r)) })
+    const configRead = qc.fetchQuery({ queryKey: ['config'], queryFn: () => new Promise((r) => (config = r)) })
+    let release!: (x: typeof v) => void
+    const opts = vsIdleQuery({ vsIdle: () => new Promise<typeof v>((r) => (release = r)) } as never, 'acct-a')
+    const reading = qc.fetchQuery({ ...opts, staleTime: 0 } as never).catch(() => undefined)
+    await new Promise((r) => setTimeout(r, 5))
+    await afterForeignLockChange(qc, 'locked')
+    session({ accountKey: 'acct-a' })
+    config({ envHint: null })
+    expect(await sessionRead).toEqual({ accountKey: 'acct-a' }) // not cancelled: nothing would start it again
+    expect(await configRead).toEqual({ envHint: null })
+    release(waiting)
+    await reading
+    expect(qc.getQueryData(['session']) as unknown).toEqual({ accountKey: 'acct-a' })
+    expect(ours(qc)).toHaveLength(0)
+  })
+
   test('sign out and in with another account: nothing of the first is held for the second', async () => {
     const qc = new QueryClient()
     const a = vsIdleQuery({ vsIdle: async () => v } as never, 'acct-a')

@@ -128,7 +128,10 @@ export function coverComplete(chains: readonly ChainValue[], flows: readonly Cov
     // A chain that is empty by its latest row and by what it places, and no longer read after its withdrawal, would stay inside the span for good
     // (and keep the owner's other chains with it): a withdrawal dated at or before its last read is in that empty read. One later than it needs a
     // deposit or a mint before it, and those are not excused.
-    const empty = c.latestTotal !== undefined && c.latestTotal < EMPTY_USDC && c.placedNow < EMPTY_USDC
+    // The block of a read is from its START, `latestT` from its end: a mint and the withdrawal of it inside one read would be excused with the burn already out
+    // of the other chain, a false gain. So no excuse while a transfer towards this chain is not minted at or before the block read, or when the transfers are unknown.
+    const towards = bridges === null || bridges.some((b) => legs(b).dst === c.chainId && b.state !== 'failed' && (b.minted_block === null || b.minted_block > c.latestBlock!))
+    const empty = c.latestTotal !== undefined && c.latestTotal < EMPTY_USDC && c.placedNow < EMPTY_USDC && !towards
     const counts = (f: CoverFlow) => !(empty && f.kind === 'out' && c.latestT !== null && f.t_s <= c.latestT)
     if (flows.some((f) => f.chain_id === c.chainId && (f.kind === 'in' || f.kind === 'out') && after(f.t_s) && counts(f))) return { complete: false, why: `flows-after-read:${c.chainId}` }
     if (row.through_block > c.latestBlock) {

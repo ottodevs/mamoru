@@ -1,7 +1,7 @@
 import { Link, Outlet } from '@tanstack/react-router'
 import { Suspense, useEffect, useRef, useState } from 'react'
 import { useApi } from '../api/client.ts'
-import { dropAccountReads, queryKeys, useSession } from '../api/queries.ts'
+import { cancelAccountReads, dropAccountReads, queryKeys, useSession } from '../api/queries.ts'
 import { useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { lazyPreload } from '../lib/lazy.tsx'
 import { lockGate, onForeignLockChange, useLock, type ForeignLockChange } from '../lib/lock.ts'
@@ -75,7 +75,7 @@ function LockGate() {
 export async function afterForeignLockChange(qc: QueryClient, change: ForeignLockChange): Promise<void> {
   if (change === 'locked') {
     // Every read in flight is cancelled first, then the account's reads go: a rejection or a slow step later leaves nothing behind.
-    await qc.cancelQueries()
+    await cancelAccountReads(qc, [queryKeys.session[0], queryKeys.config[0]])
     dropAccountReads(qc, [queryKeys.session[0], queryKeys.config[0]])
     return
   }

@@ -7,7 +7,7 @@ import { useNavigate } from '@tanstack/react-router'
 import { useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { useEffect, useId, useRef, useState, type ComponentType } from 'react'
 import { useApi } from '../api/client.ts'
-import { dropAccountReads, queryKeys, useSignInChallenge } from '../api/queries.ts'
+import { cancelAccountReads, dropAccountReads, queryKeys, useSignInChallenge } from '../api/queries.ts'
 import { clearLockHeld, credentialAccepted, lockAccount, readLock, unlockOutcome, webMutex, type LockRecord, type LockStore, type Mutex } from '../lib/lock.ts'
 import { storedCredential } from '../lib/passkey-sign.ts'
 import { buildInfo, LANGUAGES, setPreference, THEMES, usePreferences } from '../lib/preferences.ts'
@@ -118,13 +118,13 @@ export const HIDDEN_SETTINGS_SECTIONS: readonly SettingsSection[] = [
 export async function lockNow(qc: QueryClient, accountKey: string, done: () => void, lock: (key: string) => Promise<boolean> = lockAccount): Promise<void> {
   if (!(await lock(accountKey))) return showToast({ text: settingsCopy.lockFailed })
   done()
-  await qc.cancelQueries()
+  await cancelAccountReads(qc, [queryKeys.session[0], queryKeys.config[0]])
   dropAccountReads(qc, [queryKeys.session[0], queryKeys.config[0]])
 }
 
 /** Nothing cached from before the lock (or from a wrong passkey's session) survives the unlock. */
 export async function clearForUnlock(qc: QueryClient, session: SessionView | null): Promise<void> {
-  await qc.cancelQueries()
+  await cancelAccountReads(qc, [queryKeys.config[0]])
   dropAccountReads(qc, [queryKeys.config[0]])
   qc.setQueryData(queryKeys.session, session)
 }

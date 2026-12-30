@@ -255,7 +255,7 @@ async function readValueSeries(db: Db, sleeves: Awaited<ReturnType<typeof sleeve
       const freshOf = (c: number) => rowsOf.get(c)?.fresh === true
       const held = (patch: Partial<ChainValue>) => coverComplete(valued.map((v) => (v.chainId === chain ? { ...v, ...patch } : v)), flows, covers, bridges).complete
       const named = freshOf(chain)
-      if (why.startsWith('flows-after-read:') && named && held({ latestT: Number.MAX_SAFE_INTEGER })) {
+      if (why.startsWith('flows-after-read:') && named && behind.every(([c]) => freshOf(c)) && held({ latestT: Number.MAX_SAFE_INTEGER })) {
         // A movement in the span blocks by itself (a day row behind or not): it clears with the next pull.
         netDeposited.wait = 'movement'
       } else if (behind.length) {
