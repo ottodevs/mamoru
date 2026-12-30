@@ -27,8 +27,9 @@ for (const acc of Object.values(store.state.accounts)) {
     if (acc.ops.some((o) => (o.savingsIn || o.savings) && (o.state === 'submitted' || acc.carried?.some((c) => c.storedId === o.opId)))) throw new Error('how a harvest or a savings deposit ended is not known yet')
     const splits = new Map<string, SavingsOut | undefined>()
     // One that has not landed yet lands after all there is.
-    const { unsplit, unpriced } = savingsOf(bookOps(acc.ops.map((o) => (rows.includes(o) ? { ...o, state: 'confirmed', block: o.block ?? Number.MAX_SAFE_INTEGER } : o)), Number.MAX_SAFE_INTEGER), baseRegistry, { cuts: acc.savingsCuts, splits })
-    if (unsplit || unpriced) throw new Error(`the receipt of ${unsplit ? 'a harvest of before one' : 'a savings deposit'} is not read yet`)
+    const { unsplit, partial } = savingsOf(bookOps(acc.ops.map((o) => (rows.includes(o) ? { ...o, state: 'confirmed', block: o.block ?? Number.MAX_SAFE_INTEGER } : o)), Number.MAX_SAFE_INTEGER), baseRegistry, { cuts: acc.savingsCuts, splits })
+    // `partial`: the books rest on an estimate, if only of the shares that a deposit minted.
+    if (unsplit || partial) throw new Error('what a harvest, its sale or a savings deposit brought is not read yet')
     for (const o of rows) {
       o.savingsOut = splits.get(o.opId)
       delete o.savingsUnsplit

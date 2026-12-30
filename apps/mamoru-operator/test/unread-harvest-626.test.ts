@@ -1228,14 +1228,23 @@ describe('an owner leaves as if every harvest had been read', () => {
     good.late.facts = stored(good.late, collect(0n, 300n * U))
     type W = Awaited<ReturnType<typeof unsplit>>
     const read = (o: StoredOp, usdc: bigint) => Object.assign(o, { state: 'confirmed', block: 50, facts: stored({ ...o, block: 50 }, collect(0n, usdc)) })
-    const [harvested, deposited, ended] = ['the receipt of a harvest of before one is not read yet', 'the receipt of a savings deposit is not read yet', 'how a harvest or a savings deposit ended is not known yet']
+    const [unread, ended] = ['what a harvest, its sale or a savings deposit brought is not read yet', 'how a harvest or a savings deposit ended is not known yet']
     const cases: [name: string, why: string, make: (x: W) => () => void, shares: bigint][] = [
-      ['an unread harvest', harvested, ({ late }) => () => read(late, 300n * U), 400n],
-      ['one with no block', harvested, ({ late }) => (delete late.block, () => read(late, 300n * U)), 400n],
+      ['an unread harvest', unread, ({ late }) => () => read(late, 300n * U), 400n],
+      ['one with no block', unread, ({ late }) => (delete late.block, () => read(late, 300n * U)), 400n],
       ['one that may have landed', ended, ({ late }) => (Object.assign(late, { state: 'submitted', block: undefined }), () => read(late, 300n * U)), 400n],
       ['one that failed and may land again', ended, ({ w, late }) => (Object.assign(late, { state: 'failed', block: undefined }), (w.acc.carried = [{ storedId: late.opId }] as never), () => (delete w.acc.carried, read(late, 300n * U))), 400n],
-      ['the first savings deposit', deposited, ({ w, put, late }) => { const { facts } = put; w.acc.ops = w.acc.ops.filter((o) => o !== late); delete put.facts; return () => void (put.facts = facts) }, 100n],
+      ['the first savings deposit', unread, ({ w, put, late }) => { const { facts } = put; w.acc.ops = w.acc.ops.filter((o) => o !== late); delete put.facts; return () => void (put.facts = facts) }, 100n],
       ['one that may have landed', ended, ({ w, put, late }) => { const { facts } = put; w.acc.ops = w.acc.ops.filter((o) => o !== late); delete put.facts; put.state = 'submitted'; return () => void Object.assign(put, { facts, state: 'confirmed' }) }, 100n],
+      // 400 shares by the rate of the one before it, and 500 in truth, all of them taken out.
+      ['a savings deposit after a loss of the vault', unread, ({ w, put, late, out }) => {
+        read(late, 400n * U)
+        const next = { ...put, opId: 'eng-1-1-op-55-vault_deposit', block: 55, txHash: h(55), userOpHash: h(1_055), facts: undefined } as StoredOp
+        const facts = { ...put.facts!, txHash: h(55), block: '55', vaultFlows: [{ ...put.facts!.vaultFlows![0]!, shares: `${500n * U * E12}` }] }
+        w.acc.ops.push({ opId: 'own-47-exit', kind: 'exit', state: 'confirmed', block: 47, txHash: h(47), updatedAt: '' } as StoredOp, next)
+        out.savingsUnsplit = { amount: `${400n * U}`, usdc: `${1_000n * U}`, vaults: [{ name: VAULT, shares: `${500n * U * E12}`, assets: `${400n * U}` }] }
+        return () => void (next.facts = facts)
+      }, 0n],
       ['books that cannot be made', 'Failed to parse String to BigInt', ({ first, late }) => { read(late, 300n * U); const [fee] = first.facts!.fees; const was = fee!.fee1; fee!.fee1 = 'x'; return () => void (fee!.fee1 = was) }, 400n],
     ]
     for (const [name, why, make, shares] of cases) {
@@ -1248,7 +1257,7 @@ describe('an owner leaves as if every harvest had been read', () => {
       expect(first).toStartWith(`5a7e6260: 1 not split: ${why}`)
       r.edit(settle)
       expect([name, ...r.run('--write')]).toEqual([name, 0, '2 withdrawals split', ''])
-      expect([name, books(r.ops(x.w.acc)).vaults[VAULT]?.shares]).toEqual([name, shares * U * E12])
+      expect([name, books(r.ops(x.w.acc)).vaults[VAULT]?.shares ?? 0n]).toEqual([name, shares * U * E12])
     }
   }, 30_000)
   test('nor is it split by books that the last review could not make', async () => {
