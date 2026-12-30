@@ -360,8 +360,7 @@ test('what is signed is asked for once a strategy is picked, once for each, and 
   await page.waitForTimeout(400)
   expect(await asked()).toEqual([])
   // On the way to another one it is not asked about.
-  await card('vault').click()
-  await card('mix').click()
+  await page.evaluate(() => (['vault', 'mix'] as const).forEach((s) => document.querySelector<HTMLElement>(`[data-card="${s}"] label`)!.click()))
   await expect.poll(asked).toEqual(['move-prepare'])
   await card('vault').click()
   await expect.poll(asked).toEqual(['move-prepare', 'challenge:vault'])
