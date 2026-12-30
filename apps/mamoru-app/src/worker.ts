@@ -7,7 +7,7 @@ import { pullOperatorMetrics } from './api/operator-metrics.ts'
 import { runOperatorLinkWatch } from './api/operator-link-watch.ts'
 import { runRecoveryWatch } from './api/recovery-watch.ts'
 import { refreshStatsView } from './api/stats/routes.ts'
-import { pullWorkedSamples, pullYieldLedger, type OperatorFetch } from './api/yield-ledger.ts'
+import { NEW_MOVEMENTS_PER_PULL, pullWorkedSamples, pullYieldLedger, type OperatorFetch } from './api/yield-ledger.ts'
 
 // mamoru-app Worker (plan §19.1): /api/* runs here first; everything else is the SPA from ASSETS.
 const app = createApp()
@@ -29,12 +29,14 @@ export const tickFlags = (env: Env): TickFlags => {
 
 export async function runYieldLedger(env: Env, fetcher: OperatorFetch = (input, init) => fetch(input, init), flags: TickFlags = tickFlags(env)): Promise<void> {
   if (!env.OPERATOR_URL || !env.OPERATOR_SECRET) return
+  // otto/mamoru#633: one budget of new movements for the whole tick, the Base pull and the Monad pull sharing it (a Worker invocation takes about a thousand statements).
+  const budget = { left: NEW_MOVEMENTS_PER_PULL }
   try {
     // Inside the try: a D1 read that fails skips this run like any other error, it never fails the cron.
     const state = await flags.read()
     if (!state.flags.yield_ledger) return
     // otto/mamoru#633: read once, here, for the whole pull; unreadable counts as off (readOpsFlagState throws before this line).
-    await pullYieldLedger(env.DB, env.OPERATOR_URL, env.OPERATOR_SECRET, fetcher, new Date(), state.flags.ledger_together === true)
+    await pullYieldLedger(env.DB, env.OPERATOR_URL, env.OPERATOR_SECRET, fetcher, new Date(), state.flags.ledger_together === true, budget)
   } catch (e) {
     console.error('yield-ledger: cron run failed', e instanceof Error ? e.message : String(e))
   }
@@ -43,7 +45,7 @@ export async function runYieldLedger(env: Env, fetcher: OperatorFetch = (input, 
   try {
     const monadUrl = operatorUrlFor(env, 143)
     const state = monadUrl ? await flags.read() : null
-    if (monadUrl && state?.flags.yield_ledger) await pullWorkedSamples(env.DB, 143, monadUrl, env.OPERATOR_SECRET, fetcher, new Date(), state.flags.ledger_together === true)
+    if (monadUrl && state?.flags.yield_ledger) await pullWorkedSamples(env.DB, 143, monadUrl, env.OPERATOR_SECRET, fetcher, new Date(), state.flags.ledger_together === true, budget)
   } catch (e) {
     console.error('yield-ledger: monad worked samples run failed', e instanceof Error ? e.message : String(e))
   }

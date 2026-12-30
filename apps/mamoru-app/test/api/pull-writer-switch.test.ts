@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { memoryD1 } from './d1.ts'
+import { runYieldLedger, tickFlags } from '../../src/worker.ts'
 import { pullYieldLedger, type OperatorFetch, type SafeWire, type SnapshotWire } from '../../src/api/yield-ledger.ts'
 
 // otto/mamoru#633: the writer that puts an account's snapshot, day row, flows and cover in one batch is behind the ops flag
@@ -190,53 +191,60 @@ describe('the switch ON: value, day row, movements and cover in one batch, never
     expect(db.raw.query('SELECT COUNT(*) AS n FROM account_daily').get()).toEqual({ n: 1 })
   })
 
-  /** A D1 that takes at most `max` statements in one invocation (about a thousand on the real one): past it every batch is refused. */
-  function invocation(db: ReturnType<typeof memoryD1>, max: number) {
-    const state = { statements: 0 }
-    const batch = db.batch
-    db.batch = async (s) => {
-      state.statements += s.length
-      if (state.statements > max) throw new Error('D1: too many statements in one invocation')
-      return batch(s)
-    }
-    return state
-  }
   const many = (n: number, from = 0, who = 'm'): Flow[] => Array.from({ length: n }, (_, i) => ({ id: `in:${who}:${from + i}`, t: t('08:00') + from + i, kind: 'in' as const, usdc: String(USDC) }))
 
-  test('one budget of new movements for the whole pull (800): an account that does not fit writes value and day only and goes to the separate writer', async () => {
+  test('one budget of new movements (100) for the whole cron tick, Base and Monad sharing it: 47 accounts (three with a Monad sleeve), one with 100 new movements on each chain, and every statement of the tick (reads too) stays under the 1,000 of an invocation', async () => {
     const db = seed()
-    const second = '0x00000000000000000000000000000000000000b2'
-    db.raw.exec(`INSERT INTO accounts (account_key, user_id, chain_id, address, owners_json, passkey_credential_id, passkey_x, passkey_y, salt_nonce, policy_version, created_at) VALUES ('acct-b', 'u1', ${CHAIN}, '${second}', '[]', 'c2', '0x1', '0x2', '1', 'v1', '2026-10-01T00:00:00.000Z')`)
-    const body = pull(1000, at('09:00'), 100, many(300, 0, 'a'))
-    body.safes.push({ ...safe(50), safe: second })
-    ;(body.receipts as unknown[]).push({ safe: second, days: [], flows: many(300, 0, 'b'), cover: { from: 900, through: 1000, open: [], mints: [] } })
-    // A third account with a long history: it does not fit what is left of the budget (800 - 300 - 300 = 200).
-    const third = '0x00000000000000000000000000000000000000b3'
-    db.raw.exec(`INSERT INTO accounts (account_key, user_id, chain_id, address, owners_json, passkey_credential_id, passkey_x, passkey_y, salt_nonce, policy_version, created_at) VALUES ('acct-c', 'u1', ${CHAIN}, '${third}', '[]', 'c3', '0x1', '0x2', '1', 'v1', '2026-10-01T00:00:00.000Z')`)
-    body.safes.push({ ...safe(70), safe: third })
-    ;(body.receipts as unknown[]).push({ safe: third, days: [], flows: many(1700, 0, 'c'), cover: { from: 900, through: 1000, open: [], mints: [] } })
-    const log = recording(db)
-    const state = invocation(db, 1_000)
-    const err = console.error
-    console.error = () => undefined
-    try {
-      await pullYieldLedger(db, 'http://op', 's', fetcher(body), NOW, ON).catch(() => undefined)
-    } finally {
-      console.error = err
+    const N = 47
+    const addr = (chain: number, i: number) => `0x${(chain === 143 ? 'd' : 'b')}${String(i).padStart(39, '0')}`
+    for (let i = 1; i <= N; i++) {
+      db.raw.exec(`INSERT INTO users (user_id, email, created_at) VALUES ('v${i}', 'v${i}@example.com', '2026-10-01T00:00:00.000Z')`)
+      for (const chain of i <= 3 ? [CHAIN, 143] : [CHAIN])
+        db.raw.exec(`INSERT INTO accounts (account_key, user_id, chain_id, address, owners_json, passkey_credential_id, passkey_x, passkey_y, salt_nonce, policy_version, created_at) VALUES ('acct-${chain}-${i}', 'v${i}', ${chain}, '${addr(chain, i)}', '[]', 'c${chain}${i}', '0x1', '0x2', '1', 'v1', '2026-10-01T00:00:00.000Z')`)
     }
-    // Every account has its value and day row, whatever happened to the long history (which the separate writer could not put in one batch either: as today).
-    expect(db.raw.query('SELECT COUNT(*) AS n FROM account_snapshot_latest').get()).toEqual({ n: 3 })
-    expect(db.raw.query('SELECT COUNT(*) AS n FROM account_daily').get()).toEqual({ n: 3 })
-    expect(state.statements).toBeLessThanOrEqual(1_000 + 1_700) // (the refused ones count; the point is the combined batches below)
-    const kind = (sql: string) => (/account_snapshot_latest/.test(sql) ? 'latest' : /INTO account_daily/.test(sql) ? 'daily' : /INTO account_flows/.test(sql) ? 'flows' : /account_flow_cover/.test(sql) ? 'cover' : 'other')
-    const batches = log.filter((x): x is { batch: Rec[] } => 'batch' in x).map((b) => b.batch.map((q) => kind(q.sql)))
-    // The two accounts that fit went in whole (value, day, their movements, cover); the third in a batch of value and day only.
-    const whole = batches.filter((b) => b.includes('latest') && b.includes('cover'))
-    expect(whole).toHaveLength(2)
-    expect(whole.every((b) => b.length === 2 + 300 + 1)).toBe(true)
-    expect(batches.some((b) => b.length === 2 && b[0] === 'latest' && b[1] === 'daily')).toBe(true)
-    // The first two are committed (their movements and cover are not sent again by the separate writer); the third's cover was not written (its movements failed).
-    expect(db.raw.query("SELECT account_key FROM account_flow_cover ORDER BY account_key").all()).toEqual([{ account_key: 'acct-b' }, { account_key: KEY }].sort((x, y) => x.account_key.localeCompare(y.account_key)))
+    // 47 accounts on Base; the first three have a Monad sleeve (as the real platform).
+    const body = (chain: number, heavy: number): SnapshotWire => ({
+      chainId: chain, block: '1000', readAt: at('09:00'), pools: {}, calls: 1, lastError: null,
+      safes: Array.from({ length: chain === 143 ? 3 : N }, (_, k) => safe(50 + k, { safe: addr(chain, k + 1) })),
+      receipts: Array.from({ length: chain === 143 ? 3 : N }, (_, k) => ({ safe: addr(chain, k + 1), days: [], flows: k + 1 === heavy ? many(100, 0, `${chain}-${k}`) : [{ id: `in:${chain}:${k}`, t: t('08:00'), kind: 'in' as const, usdc: String(50 * USDC) }], cover: { from: 900, through: 1000, open: [], mints: [] } })),
+    })
+    // Every statement the tick sends, the reads and the batches' statements alike.
+    let statements = 0
+    const prepare = db.prepare
+    db.prepare = (sql: string) => {
+      const st = prepare(sql)
+      const bind = st.bind.bind(st)
+      st.bind = (...v) => {
+        const b = bind(...v)
+        for (const k of ['run', 'first', 'all'] as const) {
+          const orig = b[k].bind(b) as (...a: unknown[]) => Promise<unknown>
+          ;(b as unknown as Record<string, unknown>)[k] = async (...a: unknown[]) => (statements++, orig(...a))
+        }
+        return b
+      }
+      return st
+    }
+    const batch = db.batch
+    const batches: number[] = []
+    db.batch = async (x) => (statements += x.length, batches.push(x.length), batch(x))
+    db.raw.query(`INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at) VALUES ('yield_ledger', 1, 'ot', 'test', ?)`).run(new Date().toISOString())
+    db.raw.query(`INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at) VALUES ('ledger_together', 1, 'ot', 'test', ?)`).run(new Date().toISOString())
+    const env = { DB: db, OPERATOR_URL: 'http://op', OPERATOR_URL_143: 'http://op143', OPERATOR_SECRET: 's' } as never
+    // Base: the first account has 100 new movements (the whole budget); Monad: the second has 100 more (nothing left of the budget).
+    const answers = async (input: string | URL | Request) => new Response(JSON.stringify(String(input).startsWith('http://op143') ? body(143, 2) : body(CHAIN, 1)), { status: 200 })
+    await runYieldLedger(env, answers as never, tickFlags(env))
+    const count = (table: string, chain: number) => (db.raw.query(`SELECT COUNT(*) AS n FROM ${table} WHERE chain_id = ${chain}`).get() as { n: number }).n
+    // Every account has its value and day, on both chains.
+    for (const chain of [CHAIN, 143]) {
+      expect(count('account_snapshot_latest', chain)).toBe(chain === 143 ? 3 : N)
+      expect(count('account_daily', chain)).toBe(chain === 143 ? 3 : N)
+    }
+    // The ones that fit were written whole, in a batch of value, day, their movements and their cover (2 + 100 + 1); the Monad heavy one, with the budget spent, was
+    // written value and day only, then its movements by the separate writer.
+    expect(batches).toContain(2 + 100 + 1)
+    expect(batches.filter((n) => n === 2 + 100 + 1)).toHaveLength(1)
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM account_flows WHERE account_key = 'acct-143-2'").get()).toEqual({ n: 100 })
+    expect(statements).toBeLessThanOrEqual(1_000)
   })
 
   test('the separate writer keeps the guard with the flag on: an older cover never takes out the open or the mint of a newer one, a cover taken back at the same block does, and the next good cover clears', async () => {
@@ -304,14 +312,54 @@ describe('the switch ON: value, day row, movements and cover in one batch, never
     expect(db.raw.query('SELECT through_block, open_json FROM account_flow_cover').all()).toEqual([{ through_block: 2000, open_json: '["0xopen"]' }])
   })
 
-  test('if value and day cannot be written either, the separate writer does not write that Safe\'s cover (a cover ahead of its value)', async () => {
+  test('if value and day cannot be written either, the separate writer does not write that Safe\'s cover (a cover ahead of its value); a second Safe that works is written whole', async () => {
     const db = seed()
+    const second = '0x00000000000000000000000000000000000000b2'
+    db.raw.exec(`INSERT INTO accounts (account_key, user_id, chain_id, address, owners_json, passkey_credential_id, passkey_x, passkey_y, salt_nonce, policy_version, created_at) VALUES ('acct-b', 'u1', ${CHAIN}, '${second}', '[]', 'c2', '0x1', '0x2', '1', 'v1', '2026-10-01T00:00:00.000Z')`)
+    recording(db)
     const batch = db.batch
+    // The first Safe's value is refused (every batch that holds its latest row); the second's goes in.
     db.batch = async (s) => {
-      if (s.some((x) => /account_snapshot_latest/.test(((x as unknown as { rec?: Rec }).rec?.sql ?? '')))) throw new Error('D1 refused the value')
+      const first = s.some((x) => /account_snapshot_latest/.test(((x as unknown as { rec?: Rec }).rec?.sql ?? '')) && (x as unknown as { rec: Rec }).rec.values.includes(SAFE))
+      if (first) throw new Error('D1 refused the value')
       return batch(s)
     }
-    recording(db)
+    const body = pull(1000, at('09:00'), 100, [flowA])
+    body.safes.push({ ...safe(70), safe: second })
+    ;(body.receipts as unknown[]).push({ safe: second, days: [], flows: [flowB], cover: { from: 900, through: 1000, open: [], mints: [] } })
+    const err = console.error
+    console.error = () => undefined
+    try {
+      await pullYieldLedger(db, 'http://op', 's', fetcher(body), NOW, ON).catch(() => undefined)
+    } finally {
+      console.error = err
+    }
+    expect(db.raw.query('SELECT account_key FROM account_snapshot_latest').all()).toEqual([{ account_key: 'acct-b' }])
+    expect(db.raw.query('SELECT account_key FROM account_flow_cover').all()).toEqual([{ account_key: 'acct-b' }])
+  })
+
+  test('an account lookup that throws also holds the Safe: no cover for it from the separate writer', async () => {
+    const db = seed()
+    const prepare = db.prepare
+    db.prepare = (sql: string) => {
+      if (/SELECT account_key, env, is_test FROM accounts/.test(sql)) {
+        const st = prepare(sql)
+        let n = 0
+        const bind = st.bind.bind(st)
+        st.bind = (...v) => {
+          const b = bind(...v)
+          const first = b.first.bind(b)
+          // The first lookup (the snapshot's) throws once; the later ones (the writers') answer.
+          b.first = (async () => {
+            if (n++ === 0) throw new Error('D1 lookup failed')
+            return first()
+          }) as typeof b.first
+          return b
+        }
+        return st
+      }
+      return prepare(sql)
+    }
     const err = console.error
     console.error = () => undefined
     try {
@@ -321,6 +369,31 @@ describe('the switch ON: value, day row, movements and cover in one batch, never
     }
     expect(rows(db).latest).toHaveLength(0)
     expect(rows(db).cover).toHaveLength(0)
+  })
+
+  test('a batch of nothing but value and day is not tried twice when it fails (no movements, no cover)', async () => {
+    const db = seed()
+    const log = recording(db)
+    const batch = db.batch
+    let tries = 0
+    db.batch = async (s) => {
+      if (s.some((x) => /account_snapshot_latest/.test(((x as unknown as { rec?: Rec }).rec?.sql ?? '')))) {
+        tries++
+        throw new Error('D1 refused')
+      }
+      return batch(s)
+    }
+    const body = pull(1000, at('09:00'), 100, [])
+    ;(body.receipts as unknown[]).length = 0
+    const err = console.error
+    console.error = () => undefined
+    try {
+      await pullYieldLedger(db, 'http://op', 's', fetcher(body), NOW, ON).catch(() => undefined)
+    } finally {
+      console.error = err
+    }
+    expect(tries).toBe(1)
+    expect(log.length).toBeGreaterThan(0)
   })
 
   test('two receipts entries for one Safe go to the separate writer (it writes both); a null entry and a cover with no movements cost nothing', async () => {
@@ -357,7 +430,6 @@ describe('the switch ON: value, day row, movements and cover in one batch, never
   })
 })
 
-import { runYieldLedger, tickFlags } from '../../src/worker.ts'
 import { loadVsIdle } from '../../src/api/accounts/vs-idle.ts'
 
 describe('the switch is one row of the shared D1, read once at the start of each pull', () => {

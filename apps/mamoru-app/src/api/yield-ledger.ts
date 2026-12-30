@@ -219,6 +219,8 @@ export async function writeAccountSnapshot(db: Db, snapshot: SnapshotWire, now: 
     } catch (e) {
       failed++
       lastError = e
+      // With `together`, a Safe whose write failed anywhere (its account lookup too) is left alone by the separate writer: no cover ahead of its value.
+      if (together && typeof safe.safe === 'string') held.add(safe.safe.toLowerCase())
       console.error('yield-ledger: account snapshot not written', JSON.stringify({ chainId: snapshot.chainId, error: e instanceof Error ? e.message : String(e) }))
     }
   }
@@ -322,13 +324,16 @@ export async function writeAccountSnapshot(db: Db, snapshot: SnapshotWire, now: 
         }
       }
       if (planned) {
+        // Spent before the batch is tried: one that fails has used it (it was sent).
+        budget.left -= moves.length
         try {
           await run([...moves, ...(cover ? [cover] : [])])
-          budget.left -= moves.length
           committed.add(address)
           return true
         } catch (e) {
           console.error('yield-ledger: movements and cover not written with the snapshot', e instanceof Error ? e.message : String(e))
+          // Nothing but value and day in it: the same batch again would fail the same way.
+          if (moves.length === 0 && !cover) throw e
         }
       }
       // The movements or the cover could not go in with it: value and day alone, as the writer that was (a failure here is the pull's, as before).
@@ -344,10 +349,11 @@ export async function writeAccountSnapshot(db: Db, snapshot: SnapshotWire, now: 
 }
 
 /**
- * Most new movements that the writer behind `ledger_together` puts in batches in one pull, over all accounts together (D1 takes about a thousand statements an
- * invocation, and the pull does much else): an account that does not fit has its movements and cover written by the separate writer after every account.
+ * Most new movements that the writer behind `ledger_together` puts in batches in one cron tick, over all accounts and both chains together (D1 takes about a
+ * thousand statements an invocation, and the Base and the Monad pulls share it, with all their other writers): an account that does not fit has its movements
+ * and cover written by the separate writer after every account, as before.
  */
-export const NEW_MOVEMENTS_PER_PULL = 800
+export const NEW_MOVEMENTS_PER_PULL = 100
 
 /** 10% of collected_usd, readiness for otto/mamoru#108: stored so it can decide with real numbers, never charged by this writer or anything that reads it. */
 export const FEE_ON_YIELD_BPS = 1_000
@@ -597,10 +603,10 @@ export async function writeReceipts(db: Db, snapshot: SnapshotWire, now: Date): 
 }
 
 /** One cron tick: pull the operator's snapshot and write everything it can. No-op, never throws, when the operator answers nothing (loop off, not reachable, or no read yet). */
-export async function pullYieldLedger(db: Db, operatorUrl: string, operatorSecret: string, fetcher: OperatorFetch, now: Date, together = false): Promise<{ accounts: number; positions: number } | null> {
+export async function pullYieldLedger(db: Db, operatorUrl: string, operatorSecret: string, fetcher: OperatorFetch, now: Date, together = false, budget?: { left: number }): Promise<{ accounts: number; positions: number } | null> {
   const read = await fetchSnapshot(operatorUrl, operatorSecret, fetcher)
   if (!read) return null
-  const accounts = await writeAccountSnapshot(db, read, now, new Map(), together)
+  const accounts = await writeAccountSnapshot(db, read, now, new Map(), together, budget)
   const snapshot = withoutLeft(read)
   const positions = await writeYieldLedger(db, snapshot, now)
   await writeWorkedSamples(db, snapshot, now)
@@ -679,10 +685,10 @@ async function writeFlowsSafely(db: Db, snapshot: SnapshotWire, now: Date, toget
  * registry. Only the hold-value yield ledger (writeYieldLedger) is Base-bound and stays on `pullYieldLedger`. Null
  * when the operator answers nothing (loop off, 404, not reachable) or answers for another chain than `chainId`.
  */
-export async function pullWorkedSamples(db: Db, chainId: number, operatorUrl: string, operatorSecret: string, fetcher: OperatorFetch, now: Date, together = false): Promise<{ accounts: number; rows: number } | null> {
+export async function pullWorkedSamples(db: Db, chainId: number, operatorUrl: string, operatorSecret: string, fetcher: OperatorFetch, now: Date, together = false, budget?: { left: number }): Promise<{ accounts: number; rows: number } | null> {
   const read = await fetchSnapshot(operatorUrl, operatorSecret, fetcher)
   if (!read || read.chainId !== chainId) return null
-  const written = await writeAccountSnapshot(db, read, now, new Map(), together)
+  const written = await writeAccountSnapshot(db, read, now, new Map(), together, budget)
   const snapshot = withoutLeft(read)
   const samples = await writeWorkedSamples(db, snapshot, now)
   await writeReceipts(db, snapshot, now)
