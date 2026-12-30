@@ -1781,6 +1781,8 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
       ['one says so', [{ operator: 'one' }, { operator: 'two', count: NONCE }], 'open'],
       ['one says so and one does not know', [{ operator: 'one' }, { operator: 'two', pruned: true }], 'open'],
       ['two keys of one', [{ operator: 'one' }, { operator: 'one' }, { operator: 'two', pruned: true }], 'open'],
+      ['two keys of one that differ, and one that says so', [{ operator: 'one' }, { operator: 'one', count: NONCE }, { operator: 'two' }], 'open'],
+      ['two keys of one that differ, and one that denies it', [{ operator: 'one', count: NONCE }, { operator: 'one' }, { operator: 'two', count: NONCE }], 'open'],
       // Each says all of it or counts for none: the count of one that does not have the block as final is not the second.
       ['the second count is of one that has another block there', [{ operator: 'one' }, { operator: 'two', pruned: true }, { operator: 'three', hash: hashOf(999n) }], 'open'],
       ['the second count is of one that is behind', [{ operator: 'one' }, { operator: 'two', pruned: true }, { operator: 'three', final: LATEST - 1n }], 'open'],
@@ -2112,6 +2114,10 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
       for (const [what, witnesses, alerts] of [
         ['one has no state of that block', [{ operator: 'one' }, { operator: 'two', pruned: true }], [0, 0]],
         ['two keys of one', [{ operator: 'one' }, { operator: 'one' }, { operator: 'two', pruned: true }], [0, 0]],
+        ['two keys of one say another thing, and one agrees', [{ operator: 'one', ...another }, { operator: 'one', ...another }, { operator: 'two' }], [1, 0]],
+        ['two keys of one that differ, and one that agrees', [{ operator: 'one' }, { operator: 'one', ...another }, { operator: 'two' }], [1, 0]],
+        ['two keys of one that differ, and one that says another thing', [{ operator: 'one', ...another }, { operator: 'one' }, { operator: 'two', ...another }], [1, 0]],
+        ['two keys of one that differ, and nobody else', [{ operator: 'one', ...another }, { operator: 'one' }, { operator: 'two', pruned: true }], [1, 0]],
         ['two have it as final, and one of the two that can read it does not', [{ operator: 'one' }, { operator: 'two', pruned: true }, { operator: 'three', final: LATEST - 1n }], [0, 0]],
         ['other owners', [{ operator: 'one' }, { operator: 'two', ...another }], [1, 0]],
         ['one alone says another thing', [{ operator: 'one', ...another }, { operator: 'two', pruned: true }], [1, 0]],
@@ -2699,6 +2705,71 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
     } finally {
       clock.mockRestore()
     }
+  })
+
+  test('RC-31: after a denial, a block that is not final for long is told every day, also once its state is on no node any more; and an alert that could not be kept was told all the same', async () => {
+    const [real, late, day] = [Date.now, { min: 0 }, 24 * 60]
+    const clock = spyOn(Date, 'now').mockImplementation(() => real() + late.min * 60_000)
+    const done = (): Partial<RecoveryRecord> => ({ state: 'done', doneAt: ago(0), seen: { kind: 'done', block: 200, hash: hashOf(200n), at: ago(0), owners: [K3] } })
+    const quiet = (o: WorldOptions, rec: Partial<RecoveryRecord>) => {
+      const w = among({ witnesses: [{ operator: 'one' }, { operator: 'two' }], ...o }, rec)
+      return { ...w, pass: async (min: number, n: WorldOptions = {}) => ((late.min = min), w.pass(n)) }
+    }
+    try {
+      const w = quiet({ final: 190n }, done())
+      const [first, [held, gone]] = [expect.stringContaining('is not known to be final yet'), ['block 200 is still not final', '.*missing trie node'].map((why) => expect.stringMatching(new RegExp(`still not known how it ended, account locked \\(runbook: .*the new passkey is .*\\): ${why}`)))]
+      expect([await w.pass(0), await w.pass(59), await w.pass(61), await w.pass(62), await w.pass(60 + day), await w.pass(61 + day), await w.pass(62 + day)]).toEqual([[], [], [first], [], [], [held], []])
+      for (const x of w.o.witnesses as Witness[]) x.pruned = true
+      expect([await w.pass(60 + 2 * day, { final: 205n }), await w.pass(61 + 2 * day), await w.pass(62 + 2 * day)]).toEqual([[], [gone], []])
+
+      // Each of the three that write that they were told: the disk is full in that pass, and in no other.
+      late.min = 0
+      const [end, block, home] = [quiet({ witnesses: [{ operator: 'one' }, { operator: 'two', down: 'HTTP 503' }], chainOwners: [K3] }, { unknownAt: ago(0) }), quiet({ final: 190n }, done()), quiet({ eth: 'down' }, { state: 'home_ready', finalBlock: 200, homeReadyAt: ago(0) })]
+      for (const [x, says] of [[end, 'still not known how it ended'], [block, 'is not known to be final yet'], [home, 'not complete, account locked']] as const) {
+        expect([says, await x.pass(0), await x.pass(59)]).toEqual([says, [], []])
+        const { store } = x.op as unknown as { store: { save: () => void } }
+        const save = store.save
+        let full = 0
+        store.save = () => {
+          full++
+          throw new Error('ENOSPC')
+        }
+        expect([says, await x.pass(61), full]).toEqual([says, [expect.stringContaining(says)], 1])
+        store.save = save
+        expect([says, await x.pass(62), (await x.pass(61 + day)).length]).toEqual([says, [], 1])
+      }
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
+  test('RC-31: after a denial, the new passkey is an owner by the block that its end is taken from, or by a later one, and by one provider, or with nobody else to ask, it is not known', async () => {
+    const w = among({ finished: [{ at: 200n }], final: 200n, eth: 'down' })
+    w.o.past!.set(hashOf(200n), { owners: [K3, added], nonce: 1n })
+    await w.pass()
+    expect(w.at()).toEqual(['done', 'done', 200, false])
+    // The block is final and it is the last one that is, for this node and for both of them: home ready in that pass, and bound in the next.
+    await w.pass()
+    expect(w.acc.guardianRecovery).toMatchObject({ state: 'home_ready', finalBlock: 200 })
+    await w.pass({ eth: 'none' })
+    expect(w.acc.guardianRecovery).toMatchObject({ state: 'bound', finalBlock: 200 })
+    const kept = (): Partial<RecoveryRecord> => ({ state: 'done', doneAt: ago(0), seen: { kind: 'done', block: 200, hash: hashOf(200n), tx: THEIRS, at: ago(0), owners: [K3] } })
+    // By one of them alone: the other has two keys, and they differ.
+    const keys: Witness = { operator: 'one', owners: [added] }
+    const split = among({ finished: [{ at: 200n }], witnesses: [{ operator: 'one' }, keys, { operator: 'two' }] }, kept())
+    for (let i = 0; i < 3; i++) await split.pass()
+    expect([split.at(), split.told]).toEqual([['done', 'done', 200, false], []])
+    delete keys.owners
+    await split.pass()
+    expect(split.acc.guardianRecovery?.state).toBe('bound')
+    // Nobody else to ask.
+    const alone = among({ finished: [{ at: 200n }] }, kept())
+    ;(alone.op.cfg as { recoveryWitnesses?: unknown }).recoveryWitnesses = 'none'
+    for (let i = 0; i < 2; i++) await alone.pass()
+    expect([alone.at(), alone.told]).toEqual([['done', 'done', 200, false], []])
+    delete alone.acc.guardianRecovery!.denied
+    await alone.pass()
+    expect(alone.acc.guardianRecovery?.state).toBe('bound')
   })
 
   test('otto/mamoru#613: a recovery that nobody denied asks as much as it did before, and ends as it did', async () => {
