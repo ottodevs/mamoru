@@ -3526,8 +3526,8 @@ export class Operator {
         delete rec.unknownAt
         this.store.save()
       }
-      // After a denial nothing that was seen is kept, so nothing else says since when it is so.
-      if (step.kind === 'unread' && rec.denied && !rec.seen && !rec.finalize && !rec.unknownAt) {
+      // What is followed until its block is final has its own report (noteLate); nothing else says since when the rest is so.
+      if (step.kind === 'unread' && rec.denied && (step.final || (!rec.seen && !rec.finalize)) && !rec.unknownAt) {
         rec.unknownAt = new Date().toISOString()
         this.store.save()
       }
@@ -3577,9 +3577,9 @@ export class Operator {
           if (step.kind === 'denied') {
             const { kind, block, tx } = step.seen
             // What became of a finalize of ours is asked for by its own hash, not among the events.
-            const event = tx && kind !== 'failed' && !rec.finalize?.txs.includes(tx)
+            const event = tx && kind !== 'failed' && !rec.finalize?.txs.some((x) => x.toLowerCase() === tx.toLowerCase())
             rec.denied = { block: Math.max(block, rec.denied?.block ?? 0), ends: event ? alsoDenied(rec.denied?.ends, tx) : (rec.denied?.ends ?? []) }
-            rec.toldAt = new Date().toISOString()
+            rec.unknownAt = new Date().toISOString()
           }
           this.settled(rec)
           if (rec.state === 'done') {
@@ -3698,6 +3698,9 @@ export class Operator {
       await this.siblingBackup?.spendLost(acc.accountKey).catch((e) => logErr(`[guardian-recovery] ${tag}: a nonce the network lost on Ethereum could not be spent:`, e))
       if (acc.guardianRecovery !== rec) return null
     }
+    // Home ready was a while ago, and this links it for good.
+    if (!waits && rec.state === 'home_ready') waits = await this.guardianRecoveryRelay().notOwner(rec, block)
+    if (acc.guardianRecovery !== rec) return null
     const state = waits ? 'home_ready' : 'bound'
     if (rec.state === state) return waits
     rec.state = state
@@ -3793,7 +3796,9 @@ export class Operator {
       if (!late || (rec.notBoundAt && Date.now() - Date.parse(rec.notBoundAt) < RECOVERY_NOT_BOUND_EVERY_MS)) return
       rec.notBoundAt = new Date().toISOString()
       this.store.save()
-      logErr('[alert]', `recovery on ${tag} not complete, account locked: ${waits ?? 'the last look at the other Safes failed'}; home ready since ${rec.homeReadyAt}`)
+      const why = `${waits ?? 'the last look at the other Safes failed'}; home ready since ${rec.homeReadyAt}`
+      if (rec.denied) logErr(`[alert] recovery on ${tag} not complete, account locked (${toLookAt(rec)}):`, why)
+      else logErr('[alert]', `recovery on ${tag} not complete, account locked: ${why}`)
       return
     }
     if (rec.state === 'done' && !rec.doneAt) {
@@ -3801,6 +3806,8 @@ export class Operator {
       rec.doneAt = new Date().toISOString()
       this.store.save()
     }
+    // After a denial it is told with what to look at, in the hour: this is only for a pass that failed before it could be.
+    if (rec.toldAt || (rec.unknownAt && Date.now() - Date.parse(rec.unknownAt) < RECOVERY_FINAL_LATE_MS)) return
     const since = rec.state === 'done' ? rec.doneAt : (rec.seen?.at ?? rec.finalize?.at)
     if (!since || rec.reported === 'not-final' || Date.now() - Date.parse(since) <= RECOVERY_FINAL_LATE_MS) return
     rec.reported = 'not-final'

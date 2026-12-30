@@ -210,7 +210,7 @@ export class RecoveryEvents {
       this.searches.set(key, s)
     }
     const [denied, had] = [new Set(where.denied), s.found]
-    // For good: one that falls out of that list later is found again only when its page is read again, so that the pages go on.
+    // One that falls out of that list, which keeps the last RECOVERY_DENIED_KEPT, is let in again when its page is read again, and asked for as any other: not before, so that the pages go on.
     const kept = (l: ModuleEvent) => !denied.has(l.transactionHash ?? '')
     s.events = s.events.filter(kept)
     if (had && !denied.has(had.tx)) this.back(s, had.block)

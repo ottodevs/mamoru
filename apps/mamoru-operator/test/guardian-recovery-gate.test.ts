@@ -1742,7 +1742,11 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
     await alerts(() => settle(failed))
     await alerts(() => failed.op.tickGuardianRecoveries())
     expect([failed.sent.length, failed.acc.guardianRecovery?.seen?.kind, failed.acc.guardianRecovery?.finalize?.txs]).toEqual([1, undefined, [FINALIZE]])
+    // Bound once the new passkey is an owner at a final block later than the one that they denied.
     for (let i = 0; i < 3; i++) await alerts(() => failed.op.tickGuardianRecoveries())
+    expect([failed.sent.length, failed.acc.guardianRecovery?.state]).toEqual([1, 'done'])
+    Object.assign(failed.o, { head: LATEST + 1n, final: LATEST + 1n, chainOwners: [K3], moduleNonce: 1n, request: none })
+    await alerts(() => failed.op.tickGuardianRecoveries())
     expect([failed.sent.length, failed.acc.guardianRecovery?.state]).toEqual([1, 'bound'])
     // Someone else's finalize: the Safe, as each of them reads it in the block that was kept.
     for (const [what, witnesses, bound] of [
@@ -2370,7 +2374,65 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
     expect(moved.at()).toEqual(['done', 'done', 199, false])
   })
 
-  test('RC-31: after a denial, the event of a finalize that two providers do not have, or that says another thing at them, is left out for good and the true one is taken', async () => {
+  test('RC-31: after a denial, the new passkey is read as an owner again in the pass that links it, at home ready and at bound: one that was removed since is not linked', async () => {
+    const mined = { status: 'success', transactionHash: FINALIZE, blockNumber: 200n, blockHash: hashOf(200n), logs: [finalizedLog()] } as unknown as NonNullable<WorldOptions['mined']>
+    const finalize = { txs: [FINALIZE], from: RELAYER, nonce: NONCE, at: ago(0) }
+    const [real, late] = [Date.now, { min: 0 }]
+    const clock = spyOn(Date, 'now').mockImplementation(() => real() + late.min * 60_000)
+    try {
+      for (const [what, o, rec] of [
+        ['the event', { finished: [{ at: 200n }] }, {}],
+        ['the receipt of ours', { mined }, { finalize }],
+        ['its owners', { chainOwners: [K3], final: 210n }, {}],
+      ] as [string, WorldOptions, Partial<RecoveryRecord>][]) {
+        late.min = 0
+        const two: Witness = { operator: 'two' }
+        const w = among({ ...o, witnesses: [{ operator: 'one' }, two] }, rec)
+        await w.pass()
+        const block = w.acc.guardianRecovery!.seen!.block
+        const done: unknown[] = ['done', 'done', block, false]
+        expect([what, w.at(), w.told]).toEqual([what, done, []])
+        // Removed before the next pass, and that is final too.
+        expect([what, await w.pass({ head: 220n, final: 220n, chainOwners: [added] }), w.at(), w.told]).toEqual([what, [], done, []])
+        // Told as the rest of what is held, once, and not as a block that is not final.
+        late.min = 61
+        const said = [await w.pass(), await w.pass()]
+        expect([what, said]).toEqual([what, [[expect.stringMatching(/not known how it ended, account locked \(runbook: .*the new passkey is .*\): it was done in block \d+, and whether/)], []]])
+        // Nor while one of them alone says that it is.
+        two.owners = [added]
+        await w.pass({ chainOwners: [K3, added] })
+        expect([what, w.at(), w.told]).toEqual([what, done, []])
+        delete two.owners
+        await w.pass()
+        expect([what, w.acc.guardianRecovery?.state, w.told.length]).toEqual([what, 'bound', 1])
+      }
+
+      // Asked once in the pass that takes the step, after the block and the receipt, and not while the block is not final yet.
+      late.min = 0
+      const asked: string[] = []
+      const q = among({ mined, final: 190n, witnesses: [{ operator: 'one', final: 205n, asked }, { operator: 'two', final: 205n }] }, { finalize })
+      await q.pass()
+      const count = async (n: WorldOptions) => ((asked.length = 0), await q.pass(n), [q.acc.guardianRecovery?.state, asked.filter((x) => x === 'finalized').length])
+      expect([await count({}), await count({ final: 205n })]).toEqual([['done', 0], ['bound', 3]])
+
+      // Home ready, and bound later: the same.
+      late.min = 0
+      const w = among({ finished: [{ at: 200n }], eth: 'down' })
+      for (let i = 0; i < 2; i++) await w.pass()
+      expect([w.acc.guardianRecovery?.state, w.told]).toEqual(['home_ready', [message('home_ready')].map((m) => ({ ...m, block: 200 }))])
+      const held = async (n: WorldOptions) => [await w.pass(n), w.acc.guardianRecovery?.state, w.told.length, w.op.ownerSetLock(ctx.accountKey)]
+      expect(await held({ eth: 'none', head: 220n, final: 220n, chainOwners: [added] })).toEqual([[], 'home_ready', 1, null])
+      late.min = 61
+      expect(await held({})).toEqual([[expect.stringMatching(/not complete, account locked \(runbook: .*the new passkey is .*\): whether the new passkey is an owner still is not known/)], 'home_ready', 1, null])
+      await w.pass({ chainOwners: [K3, added] })
+      expect([w.acc.guardianRecovery?.state, w.told.length]).toEqual(['bound', 2])
+      expect(w.op.ownerSetLock(ctx.accountKey)).not.toBeNull()
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
+  test('RC-31: after a denial, the event of a finalize that two providers do not have, or that says another thing at them, is left out and the true one is taken', async () => {
     const other = `0x${'f1'.repeat(32)}` as Hex
     const w = among({ finished: [{ at: 200n }, { at: 202n, tx: other, alone: true }] })
     expect(await w.pass()).toEqual([expect.stringContaining('block 202 is final and does not show it done')])
@@ -2403,6 +2465,11 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
     const no = among({ mined, chainOwners: [K3], witnesses: ['one', 'two'].map((operator) => ({ operator, receipt: null })) }, { ...ours, state: 'done', doneAt: ago(0), seen: { kind: 'done', block: 200, hash: hashOf(200n), tx: FINALIZE, at: ago(0), owners: [K3] } })
     expect(await no.pass()).toEqual([expect.stringContaining('block 200 is final and does not show it done')])
     expect(no.acc.guardianRecovery!.denied).toEqual({ block: 200, ends: [THEIRS] })
+    // However a provider writes its hash.
+    const upper = `0x${FINALIZE.slice(2).toUpperCase()}`
+    const loud = among({ mined, chainOwners: [K3], witnesses: ['one', 'two'].map((operator) => ({ operator, receipt: null })) }, { ...ours, state: 'done', doneAt: ago(0), seen: { kind: 'done', block: 200, hash: hashOf(200n), tx: upper, at: ago(0), owners: [K3] } })
+    await loud.pass()
+    expect(loud.acc.guardianRecovery!.denied).toEqual({ block: 200, ends: [THEIRS] })
   })
 
   test('RC-31: after a denial, that the new passkey is an owner among others ends nothing by itself, whoever says it: held, and told with why, until the module\'s event is there', async () => {
@@ -2532,6 +2599,29 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
         const z = quiet(o, { unknownAt: ago(61) })
         expect([what, (await z.pass(0)).length]).toEqual([what, 1])
       }
+      // The alert of the denial does not take the place of this one: an hour after it, and not a day.
+      const both: Witness[] = ['one', 'two'].map((operator) => ({ operator, owners }))
+      const d = quiet({ witnesses: both, chainOwners: [K3], final: 210n })
+      // One of ours too, and in place of the report that it is late, which says nothing of what to look at.
+      const mined = { status: 'success', transactionHash: FINALIZE, blockNumber: 200n, blockHash: hashOf(200n), logs: [finalizedLog()] } as unknown as NonNullable<WorldOptions['mined']>
+      const f = quiet({ witnesses: both.map((x) => ({ ...x, receipt: null })), chainOwners: [K3], mined }, { finalize: { txs: [FINALIZE], from: RELAYER, nonce: NONCE, at: ago(180) } })
+      for (const [what, x, block] of [['theirs', d, 210], ['ours', f, 200]] as const) {
+        delete x.acc.guardianRecovery!.denied
+        late.min = 0
+        await x.pass(0)
+        expect([what, await x.pass(0)]).toEqual([what, [expect.stringContaining(`block ${block} is final and does not show it done`)]])
+        Object.assign(x.o.witnesses![1]!, { down: 'HTTP 503' })
+        const said = [await x.pass(1), await x.pass(59), await x.pass(60), await x.pass(61), await x.pass(24 * 60 + 60)]
+        expect([what, said]).toEqual([what, [[], [], [expect.stringContaining('not known how it ended')], [], [expect.stringContaining('not known how it ended')]]])
+        for (const l of look) expect(said[2]![0]).toContain(l)
+      }
+      // A pass that fails before it can say it: that it is late is said then, once.
+      late.min = 0
+      const fails = quiet({ chainOwners: [K3] }, { unknownAt: ago(0), finalize: { txs: [FINALIZE], from: RELAYER, nonce: NONCE, at: ago(120) } })
+      ;(fails.op as unknown as { guardianRecoveryRelay(): { advance: unknown } }).guardianRecoveryRelay().advance = async () => {
+        throw new Error('no')
+      }
+      expect([await fails.pass(0), await fails.pass(59), await fails.pass(60), await fails.pass(61)]).toEqual([[], [], [expect.stringContaining('is not known to be final yet')], []])
       // What is followed has its own report, and so has a finalize of ours: one each.
       late.min = 0
       const seen = quiet({ chainOwners: [K3] }, { state: 'done', doneAt: ago(0), seen: { kind: 'done', block: 200, hash: hashOf(200n), at: ago(0), owners: [K3] } })
@@ -2547,11 +2637,11 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
   })
 
   test('otto/mamoru#613: a recovery that nobody denied asks as much as it did before, and ends as it did', async () => {
-    const run = async (o: WorldOptions, steps: WorldOptions[]) => {
+    const run = async (o: WorldOptions, steps: WorldOptions[], rec: Partial<RecoveryRecord> = {}, theirs: Partial<Witness> = {}) => {
       const asked: Record<'one' | 'two', string[]> = { one: [], two: [] }
-      const w = world({ witnesses: (['one', 'two'] as const).map((operator) => ({ operator, asked: asked[operator] })), ...o })
+      const w = world({ witnesses: (['one', 'two'] as const).map((operator) => ({ operator, asked: asked[operator], ...theirs })), ...o })
       w.o.lands = () => void Object.assign(w.o, { chainOwners: [K3], request: none, moduleNonce: 1n })
-      w.acc.guardianRecovery = { ...record, openIn: 90 }
+      w.acc.guardianRecovery = { ...record, openIn: 90, ...rec }
       const own: Record<string, number> = {}
       const { client } = w.op as unknown as { client: Record<string, (...a: unknown[]) => unknown> }
       for (const [k, f] of Object.entries(client)) client[k] = (...a) => ((own[k] = (own[k] ?? 0) + 1), f(...a))
@@ -2559,18 +2649,22 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
       return { own, asked: [asked.one.length, asked.two.length], how: w.acc.guardianRecoveryEnded?.how ?? w.acc.guardianRecovery?.state }
     }
     const final: WorldOptions = { final: LATEST }
+    // These are what 4b82c2bb9 asked, the last version without the rule of the events.
     expect({
       ours: await run({ request: { ...due, executeAfter: 5_000n } }, [{}, { now: 6_000n }, {}, final]),
       theirs: await run({ chainOwners: [K3], moduleNonce: 1n }, [{}, {}, final]),
       among: await run({ chainOwners: [K3, added], moduleNonce: 1n }, [{}, {}, final]),
       cancelled: await run({ moduleNonce: 1n }, [{}, {}, final]),
       taken: await run({ chainOwners: [stranger], moduleNonce: 1n }, [{}, {}, final]),
+      // Others held it, an owner from before is back by this node and by the event of a cancel, and two see the new passkey among others: not known.
+      back: await run({ moduleNonce: 1n, ...final }, [{}, {}, {}], { state: 'taken', finalBlock: 92 }, { owners: [K3, added] }),
     }).toEqual({
       ours: { own: { call: 1, getBlock: 7, getCode: 2, readContract: 20 }, asked: [5, 5], how: 'bound' },
       theirs: { own: { getBlock: 5, getCode: 1, readContract: 10 }, asked: [6, 6], how: 'bound' },
       among: { own: { getBlock: 5, getCode: 1, readContract: 10 }, asked: [6, 6], how: 'changed' },
       cancelled: { own: { getBlock: 5, getCode: 1, getLogs: 1, readContract: 10 }, asked: [5, 5], how: 'cancelled' },
       taken: { own: { getBlock: 5, getCode: 1, readContract: 10 }, asked: [6, 6], how: 'taken' },
+      back: { own: { getBlock: 3, getCode: 3, getLogs: 3, readContract: 30 }, asked: [12, 12], how: 'taken' },
     })
   })
 

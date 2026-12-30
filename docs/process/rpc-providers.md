@@ -51,7 +51,8 @@ Set in the operator env file, read at boot. Labels are host-free: the provider's
   the nonce. With the key gone, anyone can call `finalizeRecovery(safe)` on the recovery module, and the recovery is found done.
 - **A recovery whose end nobody settles** (otto/mamoru#613). Its request is gone and the module's events do not say how it ended, or
   two providers deny the block that this operator's node shows. From such a denial on, that the new passkey is an owner among others
-  says nothing of the end: the event does, by two providers. It is asked again every minute, the account stays locked, and an
+  says nothing of the end: the event does, by two providers. It is linked only if they read it as an owner in that pass, and again
+  when the account's last Safe is ready: one that was removed since stays as it is until a person has looked. It is asked again every minute, the account stays locked, and an
   `[alert]` says so, with the reason and the block to look from: on the first pass when no event says it, after an hour when the providers
   do not, and once a day. A search of the events reads pages of 1,000 blocks, from five minutes before the
   last block where the request was seen. All the recoveries together have 25 pages a pass, a minute each, and the watch has 25 of its

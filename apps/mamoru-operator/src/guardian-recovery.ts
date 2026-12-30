@@ -199,9 +199,9 @@ export type RecoveryRecord = {
   }
   /** That others hold the Safe was final, by two independent providers. Whatever is seen after it, they say as well at a later final block, or it is still so. */
   taken?: true
-  /** When an end that nothing settled was last told: one that they denied, or one with no event. Told again every day, until the chain says more. */
+  /** When an end that nothing settled was last told, with what to look at. Told again every day, until the chain says more. */
   toldAt?: string
-  /** After a denial, since when how it stands is not known and nobody was told: that is told after RECOVERY_FINAL_LATE_MS. */
+  /** After a denial, since when how it stands is not known and nobody was told what to look at: that is told after RECOVERY_FINAL_LATE_MS. */
   unknownAt?: string
   /** A request in doubt already reported to ops (kept across restarts, so the alert is sent once). */
   reported?: 'stale' | 'reverted' | 'void' | 'unsaid' | 'not-final'
@@ -221,7 +221,8 @@ export type RecoveryStep =
    * Not known: the chain did not answer, or not enough providers agree on what it says. `disputed`: what each said, when one of
    * them has another block. `others`: the owners the Safe shows, none of them one the account had, while that settles nothing.
    */
-  | { kind: 'unread'; why: string; disputed?: string; others?: Address[] }
+  /** `final`: the block that shows how it ended is final, and what is not known is another thing. */
+  | { kind: 'unread'; why: string; disputed?: string; others?: Address[]; final?: true }
   /**
    * The signed nonce is unspent, so the request may still land. `unsettled`: not on chain yet, not old enough to report.
    * `reverted`: its own transaction was mined and reverted (anyone can resend it). `void`: the file is no longer a guardian, or
@@ -631,6 +632,8 @@ export class GuardianRecoveryRelay {
         const { kind, disputed } = await this.keptBlock(seen)
         const why = kind === 'final' ? await this.denied(rec, seen) : null
         if (why !== null) return { kind: 'denied', seen, why }
+        const gone = kind === 'final' && seen.kind === 'done' ? await this.notOwner(rec, seen.block) : null
+        if (gone !== null) return { kind: 'unread', why: `it was done in block ${seen.block}, and ${gone}`, final: true, ...(disputed ? { disputed } : {}) }
         return kind === 'held' ? { kind } : { kind, seen, ...(disputed ? { disputed } : {}) }
       } catch (e) {
         const disputed = (e as { disputed?: string }).disputed
@@ -775,15 +778,14 @@ export class GuardianRecoveryRelay {
       const other = endOfNonce(said.events, of)
       return { kind: 'unsaid', owners, why: other ? `its event in block ${other.in.block} says that it was ${other.how}${among ? ' for other owners' : ''}` : said.why }
     }
-    // It is linked to the account for what it opens: an owner still, by what they say of a final block that is not before that one.
     if (said.found.how === 'finalized') {
-      const still = await this.saidLater(rec, ['done', 'changed'], owners, said.found.in.block - 1)
-      if ('why' in still) return { kind: 'unread', why: `it was finalized in block ${said.found.in.block}, and whether the new passkey is an owner still is not known: ${still.why}` }
-      return { kind: 'seen', seen: seen(said.found) }
+      const gone = await this.notOwner(rec, said.found.in.block)
+      return gone === null ? { kind: 'seen', seen: seen(said.found) } : { kind: 'unread', why: `it was finalized in block ${said.found.in.block}, and ${gone}` }
     }
     // Others held it at a later block than any cancel of this one, and that is final: who holds it now is for two providers to say.
     if ((rec.taken || rec.state === 'taken') && this.deps.witnesses() !== 'none') {
-      const back = await this.saidLater(rec, ['cancelled', 'changed'], owners)
+      // That the new passkey is an owner too says nothing against the event of a cancel, once the events decide.
+      const back = await this.saidLater(rec, rec.denied ? ['cancelled', 'changed'] : ['cancelled'], owners)
       if ('why' in back) return { kind: 'unread', why: `others held it at block ${rec.finalBlock}, and that an owner from before is back is not known: ${back.why}` }
     }
     return { kind: 'seen', seen: seen(said.found) }
@@ -863,6 +865,17 @@ export class GuardianRecoveryRelay {
     if (later && 'seen' in later) return { ...step, seen: later.seen }
     const why = later ? later.why : await this.denied(rec, step.seen).catch(firstLine)
     return why === null ? step : { kind: 'unread', why: `that it is ${kind} in block ${block} is not taken from this node alone, for an end of it was denied before: ${why}` }
+  }
+
+  /**
+   * Why it is not known that the new passkey is an owner still, by two independent providers in a block that is final for them and not before `block`. Null: it
+   * is, or no end of this attempt was denied. The end is taken by what one block showed, or its event, and it is linked to the account for what it opens now:
+   * so it is asked in each pass that takes the next step, and not once.
+   */
+  async notOwner(rec: RecoveryRecord, block: number): Promise<string | null> {
+    if (!rec.denied || this.deps.witnesses() === 'none') return null
+    const still = await this.saidLater(rec, ['done', 'changed'], [], block - 1)
+    return 'why' in still ? `whether the new passkey is an owner still is not known: ${still.why}` : null
   }
 
   /**
