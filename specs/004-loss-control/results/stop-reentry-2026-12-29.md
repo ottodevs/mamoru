@@ -11,7 +11,8 @@ measured too: "Before and after" has both.
 1. **On recorded prices the data does not tell `hand` and `decay-90` apart.** The rule written before the runs picks `decay-90`
    (floor 85 %, multiplier 2): TRAIN return, mean of the two runs, -1.64 % against -1.75 % of `hand`. The 0.11 points come from
    two hourly windows that overlap, the noise is up to 0.5, and with the first version the same rule picked `hand`. On TEST
-   `hand` has the least drawdown of the seven and the best return, in both runs.
+   `hand` has the least drawdown of the seven in both runs. It has the best return at 90 % x3, and at 85 % x2 with flows; plain,
+   at 85 % x2, `decay-60` makes -3.09 % against its -3.21 %.
 2. **In made falls `hand` is the better of the two, and the older the high the more.** It loses less in 38 of 42 runs, and in
    the other four it loses 0.41 points more at most. Its loss hardly depends on the age of the high: three quarters lost in 20
    days cost it 12.6, 13.0 and 12.9 % with a high of 1, 46 and 81 days. The same fall costs `decay-90` 14.6, 21.6 and 24.1 %: its
@@ -168,6 +169,8 @@ high, a ninth 80 days after it. Return / drawdown / lowest share, 85 % x2, plain
 
 - **`hand` sees all of the fall whatever the age**: its high was 46 and 81 days old when it started, and it loses as with a new
   one, 0.9 points more at most. It still loses least of the seven in the eight falls that do not come back.
+- **An old high goes further through the floor when the fall is of hours.** With three quarters lost in 12 hours, 80 days after the
+  high, `hand` got to 0.59 % of the high under its floor and `ema` to 1.96 %; with a new high, 0.07 % both.
 - **`decay-90` lets the pools hold more on the way down.** With three quarters lost in 12 hours it never got to 0: its share was
   20 % at the lowest with a high of 46 days and 50 % with one of 81, and it lost 4.4 and 6.2 points more than `hand`. In 20 days,
   8.7 and 11.2 more.

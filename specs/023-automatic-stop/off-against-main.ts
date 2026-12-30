@@ -150,6 +150,7 @@ if (wants('review')) {
     out.push(json(r), json({ ...journal }))
   }
   console.log = quiet
+  // Two rows a review: what it answered and what it wrote.
   group('review', out, kinds)
 }
 
