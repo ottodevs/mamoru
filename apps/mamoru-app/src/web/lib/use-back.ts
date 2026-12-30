@@ -39,12 +39,15 @@ const HELD = '[data-hold]'
  */
 export function useSwipeBack(enabled: boolean, onBack: () => void) {
   const swipe = useRef<Swipe | null>(null)
+  const settling = useRef<ReturnType<typeof setTimeout>>(undefined)
+  useEffect(() => () => clearTimeout(settling.current), [])
   const settle = (el: HTMLElement) => {
     swipe.current = null
     el.style.transition = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'none' : 'transform 260ms var(--e-out)'
     el.style.transform = ''
     // Only for the way home: the step has a transition of its own for when it leaves.
-    setTimeout(() => (swipe.current ? undefined : (el.style.transition = '')), 300)
+    clearTimeout(settling.current)
+    settling.current = setTimeout(() => (swipe.current?.on ? undefined : (el.style.transition = '')), 300)
   }
   // Turned off under a finger: the step goes home by itself.
   useEffect(() => {

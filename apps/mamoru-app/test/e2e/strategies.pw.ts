@@ -232,6 +232,30 @@ test('a page that was busy hears the finger late: only the time it was held coun
   await expect(bench).toHaveAttribute('data-approvals', '1')
 })
 
+test('a press heard late, for what was not there yet: the time before it was heard does not count', async ({ page }) => {
+  await open(page, '?scene=review&pick=mix&late')
+  await page.waitForTimeout(700)
+  const press = (held: number) =>
+    button(page).evaluate(async (b: HTMLElement, held) => {
+      const r = b.getBoundingClientRect()
+      const at = (type: string) =>
+        new PointerEvent(type, { bubbles: true, pointerId: 7, pointerType: 'touch', isPrimary: true, width: 20, height: 20, pressure: 0.5, clientX: r.x + r.width / 2, clientY: r.y + r.height / 2 })
+      const wait = (ms: number) => new Promise((go) => setTimeout(go, ms))
+      const down = at('pointerdown')
+      await wait(1000)
+      b.dispatchEvent(down)
+      window.dispatchEvent(new Event('bench-ready'))
+      while (b.dataset.hold !== 'holding') await wait(5)
+      await wait(held)
+      const up = at('pointerup')
+      await wait(1000)
+      b.dispatchEvent(up)
+    }, held)
+  await press(100)
+  await page.waitForTimeout(100)
+  await expect(page.getByTestId('strategies-bench')).toHaveAttribute('data-approvals', '0')
+})
+
 test('a review that was left lets go of its hold, also when it comes back at once', async ({ page }) => {
   await open(page, '?scene=review&pick=mix')
   const bench = page.getByTestId('strategies-bench')

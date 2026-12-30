@@ -41,7 +41,7 @@ export function HoldButton({ label, more, letGo, short, busy, waiting, disabled 
   /** `early`: pressed before there was anything to approve. */
   const [state, setState] = useState<'idle' | 'early' | 'holding' | 'full' | 'short'>('idle')
   /** The press being held, and since when it counts. Gone as soon as it leaves the button: coming back does not take it up again. */
-  const press = useRef<{ id: number; since: number | null; x: number; y: number; down: number; heard: number } | null>(null)
+  const press = useRef<{ id: number; since: number | null; x: number; y: number; down: number; heard: number; late: number } | null>(null)
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined)
   /** The last press came from a screen reader or a script, which cannot hold. */
   const pressed = useRef(false)
@@ -73,9 +73,10 @@ export function HoldButton({ label, more, letGo, short, busy, waiting, disabled 
   }
   /**
    * How long it was held since it counts. A page that was busy hears a finger late, so the time between both events, as
-   * the browser stamped them, has a say too: the shorter one is the one that was held.
+   * the browser stamped them, has a say too: the shorter one is the one that was held. `late`: how long a press that had
+   * to wait for its data was down before it was heard.
    */
-  const heldFor = (p: { since: number; down: number; heard: number }, up: number) => Math.min(performance.now() - p.since, up - p.down - (p.since - p.heard))
+  const heldFor = (p: { since: number; down: number; heard: number; late: number }, up: number) => Math.min(performance.now() - p.since, up - p.down - p.late - (p.since - p.heard))
   const cancel = () => {
     cancelAnimationFrame(frame.current)
     press.current = null
@@ -150,7 +151,7 @@ export function HoldButton({ label, more, letGo, short, busy, waiting, disabled 
         pressed.current = virtual(e)
         began.current = { of: live }
         if (off || e.button !== 0 || reducedMotion() || pressed.current) return
-        press.current = { id: e.pointerId, since: null, x: e.clientX, y: e.clientY, down: e.timeStamp, heard: performance.now() }
+        press.current = { id: e.pointerId, since: null, x: e.clientX, y: e.clientY, down: e.timeStamp, heard: performance.now(), late: live === null ? Math.max(0, new Event('now').timeStamp - e.timeStamp) : 0 }
         if (live !== null) count()
         else to('early')
       }}
