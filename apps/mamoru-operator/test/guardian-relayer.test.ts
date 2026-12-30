@@ -84,7 +84,7 @@ describe('a removal over the real relayer (#615)', () => {
           const gate = () => {
             if (turned && !allowed) throw new BackupOwnerRefusal(409, want, 'not now')
           }
-          const one = guardian.submit(account, 'remove', approve(live, p), () => void signed++, gate, { turn: () => ((turned = true), turn()) }).then(() => 'ok', (e: { code: string }) => e.code)
+          const one = guardian.submit(account, 'remove', approve(live, p), () => void signed++, gate, () => ((turned = true), turn())).then(() => 'ok', (e: { code: string }) => e.code)
           // Another account's, asked for meanwhile.
           const next = Bun.sleep(5).then(() => chain.send({ to: TEAM, data: '0x' })).then(() => 'out')
           const late = Bun.sleep(3_000).then(() => 'still waiting')

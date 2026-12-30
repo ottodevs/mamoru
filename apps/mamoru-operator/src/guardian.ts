@@ -661,9 +661,9 @@ export class GuardianRelay {
    * throws nothing leaves, and that is the answer. `turn` is waited for once nothing else of the relayer is being sent, for what has to be
    * read again as late as that. A read that has begun is not stopped when its time is over (TURN_MS) or when another one refuses, and it can
    * answer once this has, with the account free again: so a turn only reads, and writes nothing of the account. `over` is aborted then, for
-   * the turn that waits for one answer before it asks the rest: it does not begin the rest. `landed` is told the block where it ran.
+   * the turn that waits for one answer before it asks the rest: it does not begin the rest.
    */
-  async submit(account: GuardianAccount, action: GuardianAction, body: OwnerSignature, onSend?: (p: { guardian: Address | null; nonce: bigint }) => void, gate?: () => void, more: { turn?: (over: AbortSignal) => Promise<void>; landed?: (block: number) => void } = {}): Promise<GuardianDone> {
+  async submit(account: GuardianAccount, action: GuardianAction, body: OwnerSignature, onSend?: (p: { guardian: Address | null; nonce: bigint }) => void, gate?: () => void, turn?: (over: AbortSignal) => Promise<void>): Promise<GuardianDone> {
     const good = (): Prepared => {
       const p = body && typeof body.prepareId === 'string' ? this.prepared.get(body.prepareId) : undefined
       if (!p || p.accountKey !== account.accountKey || p.action !== action || !isAddressEqual(p.safe, account.safe)) return refuse(404, 'PREPARE_NOT_FOUND', NOT_KNOWN)
@@ -738,7 +738,7 @@ export class GuardianRelay {
           throw why
         }
         hash = h
-      }, more.turn && (() => within(this.deps.turnMs ?? TURN_MS, more.turn!(over.signal).then(() => gate?.()), () => new BackupOwnerRefusal(503, 'GUARDIAN_READ_UNAVAILABLE', 'your Safes could not be read in time just now: nothing was sent, try again in a minute')).catch((why: unknown) => {
+      }, turn && (() => within(this.deps.turnMs ?? TURN_MS, turn(over.signal).then(() => gate?.()), () => new BackupOwnerRefusal(503, 'GUARDIAN_READ_UNAVAILABLE', 'your Safes could not be read in time just now: nothing was sent, try again in a minute')).catch((why: unknown) => {
         over.abort()
         refused = { why }
         throw why
@@ -756,7 +756,6 @@ export class GuardianRelay {
     // there: a new one may have started right after it, which is the next to cancel, and the status shows it. A setup or a removal is
     // done when the Safe shows it, or when it ran and the Safe is not read.
     const ran = !!sent && executed(sent.receipt, account.safe, held.safeTxHash)
-    if (ran) more.landed?.(Number(sent!.receipt.blockNumber))
     if (!(r && action !== 'cancel' ? has(r) : ran)) {
       const undone = sent?.receipt.status === 'reverted'
       const what = action === 'cancel' ? 'the cancel' : 'this change'

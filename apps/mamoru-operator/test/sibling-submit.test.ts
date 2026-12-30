@@ -347,7 +347,7 @@ describe('sibling submit (a test A1 stack pinned on Ethereum)', () => {
         if (full) throw new Error('ENOSPC')
       }
       const said = await w.bo.prepareSibling(ctx).then(() => 'OK', (e) => (e instanceof HttpError ? e.code : (e as Error).message))
-      expect([full, said, w.journal().state, kept]).toEqual([full, full ? 'ENOSPC' : 'SIBLING_IN_PROGRESS', full ? 'failed' : 'done', [['k', follow, 0, 'failed']]])
+      expect([full, said, w.journal().state, kept]).toEqual([full, full ? 'ENOSPC' : 'SIBLING_IN_PROGRESS', full ? 'failed' : 'done', [['k', follow, 'failed']]])
     }
   }))
 

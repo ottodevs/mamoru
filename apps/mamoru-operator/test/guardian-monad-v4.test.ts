@@ -336,7 +336,7 @@ describe('the operator on Monad', () => {
 })
 
 describe('the operator of the home', () => {
-  type Inside = { guardedRemote(a: AccountState): boolean; homeKnownToHold(a: AccountState): boolean; heldAsHome(a: AccountState, r: RemoteProvision): Promise<boolean | null>; onV4(a: AccountState): boolean; recordGuardian(a: AccountState, s: unknown): boolean; noteMissing(a: AccountState, there: string[], nonce: bigint): boolean; homeKnown(a: AccountState, r: unknown): unknown; monadSafes(a: AccountState): { role: string; safe: Address; ctx: AccountContext | null }[]; v4RemoteTarget(a: AccountState, k: Address, c: bigint, o?: readonly Address[]): { address: Address } }
+  type Inside = { guardedRemote(a: AccountState): boolean; homeKnownToHold(a: AccountState): boolean; heldAsHome(a: AccountState, r: RemoteProvision): Promise<boolean | null>; onV4(a: AccountState): boolean; noteHome(a: AccountState, r: object): boolean; recordTeam(a: AccountState, there: string[], nonce: bigint): boolean; noteMove(a: AccountState, chainId: number, g: string, nonce: bigint, by: string): void; pastEveryMove(a: AccountState, chainId: number, r: unknown): void; settleHome(a: AccountState, r: unknown): boolean; homeKnown(a: AccountState, r: unknown): unknown; monadSafes(a: AccountState): { role: string; safe: Address; ctx: AccountContext | null }[]; v4RemoteTarget(a: AccountState, k: Address, c: bigint, o?: readonly Address[]): { address: Address } }
   function base(o: { home?: Address[]; every?: boolean; down?: boolean; acc?: Partial<AccountState> } = {}) {
     const home = world(safeWith(o.home, { safe: HOME, teams, ...(o.down ? { unread: [RECOVERY_MODULE] } : {}) }))
     const s = side(8453, home, { recoveryWitnesses: 'none', ...(o.every === false ? { recoversEverySafe: false } : {}) })
@@ -543,68 +543,163 @@ describe('the operator of the home', () => {
     expect([await off.submit(), off.mark(), off.disk.mark]).toEqual(['OK', undefined, 'nothing written'])
   })
 
-  test('a file taken off outside Mamoru stops counting as the home\'s, but not from a read right after it was set', () => {
-    const none = { state: 'deployed', moduleEnabled: false, guardians: [], nonce: '9' }
-    const left = (over: Partial<AccountState>, every = true) => {
-      const { i, acc } = base({ acc: over, every })
-      i.recordGuardian(acc, none)
-      return acc.guardian
+  /** As two providers agree on the home, which this operator's own node does not have to show. */
+  const agreed = (guardians: Address[], nonce: bigint, over: object = {}) => ({ kind: 'safe', guardians, moduleEnabled: true, module: RECOVERY_MODULE, recoveryModulesOn: [RECOVERY_MODULE], guardianThreshold: 1n, requests: [], nonce, ...over })
+  const ago = (ms: number) => new Date(Date.now() - ms).toISOString()
+  type Move = NonNullable<AccountState['guardianMoves']>[number]
+  const move = (by: Move['by'], address: string, nonce: string, ms = 0): Move => ({ chainId: 8453, address, nonce, at: ago(ms), by })
+  const moves = (acc: AccountState, by: Move['by']) => (acc.guardianMoves ?? []).filter((m) => m.by === by).map(({ address, nonce }) => ({ address, nonce }))
+  /** What a read of two providers does to the account: nothing, when it is not past every move. */
+  const agree = (i: Inside, acc: AccountState, read: object) => {
+    try {
+      i.pastEveryMove(acc, 8453, read)
+    } catch {
+      return 'not past it'
     }
-    const old = { address: FILE, at: '2026-01-01T00:00:00.000Z' }
-    const ago = (ms: number) => new Date(Date.now() - ms).toISOString()
-    // From the first read that misses it, however long it was there: that one can be of a node that is behind.
-    expect(left({ guardian: old })).toEqual({ ...old, gone: expect.any(String) })
-    expect(left({ guardian: { ...old, gone: ago(9 * 60_000) } })).toEqual({ ...old, gone: expect.any(String) })
-    expect(left({ guardian: { ...old, gone: ago(11 * 60_000) } })).toBeUndefined()
-    expect(left({ guardian: old }, false)).toEqual(old)
-    // Until every Safe is recovered it stays for good, so since when is not kept: it would count from then the day they all are.
-    expect(left({ guardian: { ...old, proof: { kind: 'file', nonce: '3' } } }, false)).toEqual(old)
-    const since0 = { ...old, gone: ago(11 * 60_000) }
-    expect(left({ guardian: since0 }, false)).toEqual(since0)
-    // The time is of the first one, and a read that shows it there ends it.
-    const { i, acc } = base({ acc: { guardian: { ...old, proof: { kind: 'file', nonce: '3' } } } })
-    i.recordGuardian(acc, none)
-    const since = acc.guardian!.gone
-    expect(acc.guardian).toEqual({ ...old, gone: expect.any(String) })
-    const spy = spyOn(Date, 'now').mockImplementation(() => Date.parse(since!) + 60_000)
-    i.recordGuardian(acc, none)
-    spy.mockRestore()
-    expect(acc.guardian!.gone).toBe(since!)
-    expect([i.recordGuardian(acc, { ...none, moduleEnabled: true, guardians: [FILE] }), acc.guardian]).toEqual([true, old])
+    return i.settleHome(acc, read)
+  }
+  /** One look of this operator's own node. */
+  const seen = (guardians: Address[], nonce: bigint) => ({ guardians, moduleEnabled: true, nonce })
+
+  test('the record of a guardian that is not on the home any more goes by two providers, never by one node, and not by a read that can be from before its set-up', () => {
+    const file = { kind: 'file' as const, nonce: '3' }
+    const old = { address: FILE, at: ago(60 * 60_000) }
+    const cases: [string, NonNullable<AccountState['guardian']>, nonce: bigint, stays: boolean, over?: object, moved?: Move][] = [
+      ['found', old, 9n, false],
+      ['set up, and the home is past that', { ...old, proof: file }, 4n, false, {}, move('setup', FILE, '3')],
+      ['set up, and they are not past it', { ...old, proof: file }, 3n, true, {}, move('setup', FILE, '3', 119_000)],
+      ['set up a moment ago, and they are behind', { ...old, proof: file }, 2n, true, {}, move('setup', FILE, '3', 60_000)],
+      ['the same with nothing that shows whose it is', old, 2n, true, {}, move('setup', FILE, '3', 60_000)],
+      ['set up with a nonce that the home never had', { ...old, proof: { ...file, nonce: '1000000000' } }, 5n, false, {}, move('setup', FILE, '1000000000', 120_000)],
+      ['on its way', { ...old, pending: { nonce: '3' }, proof: file }, 3n, true],
+      ['its nonce went to something else', { ...old, pending: { nonce: '3' }, proof: file }, 4n, false],
+      ['two modules on: it may be on the other', old, 9n, true, { recoveryModulesOn: [RECOVERY_MODULE, STRANGER] }],
+    ]
+    for (const every of [true, false])
+      for (const [name, guardian, nonce, stays, over, moved] of cases) {
+        const acc0 = { guardian, ...(moved ? { guardianMoves: [moved] } : {}) }
+        // This node, whatever it says and however often.
+        const alone = base({ acc: structuredClone(acc0), every })
+        for (const none of [9n, 1_000_000_000n]) alone.i.noteHome(alone.acc, { ...seen([], none), moduleEnabled: false })
+        expect([name, alone.acc.guardian]).toEqual([name, guardian])
+        const { i, acc } = base({ acc: acc0, every })
+        agree(i, acc, agreed([], nonce, over))
+        expect([every, name, acc.guardian]).toEqual([every, name, stays ? guardian : undefined])
+        expect([every, name, moves(acc, 'two')]).toEqual([every, name, stays ? [] : [{ address: FILE, nonce: String(nonce - 1n) }]])
+      }
+    // One that is there stays as it is, and nothing is written for it.
+    const { i, acc } = base({ acc: { guardian: old } })
+    expect([agree(i, acc, agreed([FILE, TEAM], 9n)), acc.guardian, acc.guardianMoves]).toEqual([false, old, undefined])
+    // One that nobody recorded is on it from then on, a key before the team's Safe.
+    const none = base()
+    expect([agree(none.i, none.acc, agreed([TEAM, STRANGER], 9n)), none.acc.guardian, moves(none.acc, 'two')]).toEqual([true, { address: STRANGER, at: expect.any(String) }, [{ address: STRANGER, nonce: '8' }]])
   })
 
-  test('RC-14: what a read of the home misses is noted as gone by then: what the home had, and nothing that is elsewhere or was only sent', () => {
+  test('RC-14: what a read of the home misses: what the home had, and nothing that is elsewhere, was only sent, or that nobody has shown to be of the account', () => {
     const listed = (o: object) => [{ address: STRANGER, chainId: 8453, safe: HOME, ...o }]
-    const cases: [string, Partial<AccountState>, string[], nonce?: bigint][] = [
-      ['nothing on record', {}, []],
-      ['the one on record', { guardian: on }, [FILE]],
-      ['one whose set-up is on its way', { guardian: { ...on, pending: { nonce: '9' } } }, []],
-      ['the team', { teamGuardians: [TEAM.toLowerCase()] }, [TEAM]],
-      ['one of the list', { filesHad: listed({}) }, [STRANGER]],
-      ['one that the list says is gone', { filesHad: listed({ gone: true }) }, []],
-      ['one that was only sent', { filesHad: listed({ sent: '4' }) }, []],
-      ['one of another Safe', { filesHad: listed({ chainId: 1 }) }, []],
-      ['the file of the creation', { ctx: { ...ctx, guardian: FILE } }, [FILE]],
-      ['one that is known to have left', { ctx: { ...ctx, guardian: FILE }, creationFileLeft: true }, []],
-      ['a home that did nothing yet', { guardian: on }, [], 0n],
+    const mine = { ...on, proof: { kind: 'file' as const, nonce: '1' } }
+    const made = { ctx: { ...ctx, guardian: FILE } }
+    // `one`: what a look of this node alone makes the next reads wait for. `two`: what is off the record once two providers do not show it.
+    const cases: [string, Partial<AccountState>, one: string[], two: string[], nonce?: bigint][] = [
+      ['nothing on record', {}, [], []],
+      ['the file on record', { guardian: mine }, [FILE], [FILE]],
+      ['one that was found', { guardian: on }, [], [FILE]],
+      ['one whose set-up is on its way', { guardian: { ...mine, pending: { nonce: '5' } }, filesHad: [{ address: FILE, chainId: 8453, safe: HOME, sent: '5' }] }, [], []],
+      ['one whose set-up can not land any more', { guardian: { ...mine, pending: { nonce: '4' } }, filesHad: [{ address: FILE, chainId: 8453, safe: HOME, sent: '4' }] }, [FILE], [FILE]],
+      ['the team', { teamGuardians: [TEAM.toLowerCase()] }, [TEAM], []],
+      ['the team, on record too', { teamGuardians: [TEAM.toLowerCase()], guardian: { address: TEAM, at: '' } }, [TEAM], [TEAM]],
+      ['one of the list', { filesHad: listed({}) }, [STRANGER], []],
+      ['one of the list that nobody has shown to be of the account', { filesHad: listed({ found: true }) }, [], []],
+      ['one that the list says is gone', { filesHad: listed({ gone: true }) }, [], []],
+      ['one of another Safe', { filesHad: listed({ chainId: 1 }) }, [], []],
+      ['the file of the creation', made, [FILE], []],
+      ['one that is known to have left', { ...made, creationFileLeft: true }, [], []],
       // The operator on Monad: what its Safe has is no home's.
-      ['a Safe that follows a home', { ctx: rctx, guardian: on }, []],
+      ['a Safe that follows a home', { ctx: rctx, guardian: mine }, [FILE], []],
     ]
-    for (const [name, acc, want, nonce] of cases) {
-      const w = base({ acc })
-      expect([name, w.i.noteMissing(w.acc, [], nonce ?? 5n), w.acc.guardiansLeft]).toEqual([name, want.length > 0, want.length ? want.map((address) => ({ address, nonce: '4' })) : undefined])
+    const as = (of: string[]) => of.map((address) => ({ address, nonce: '4' }))
+    for (const [name, acc, one, two, nonce = 5n] of cases) {
+      const w = base({ acc: structuredClone(acc) })
+      w.i.noteHome(w.acc, seen([], nonce))
+      expect([name, moves(w.acc, 'look'), w.acc.guardianMoves?.length ?? 0, w.acc.guardian]).toEqual([name, as(one), one.length, acc.guardian])
+      const v = base({ acc: structuredClone(acc) })
+      agree(v.i, v.acc, agreed([], nonce))
+      expect([name, moves(v.acc, 'two'), v.acc.guardianMoves?.length ?? 0]).toEqual([name, as(two), two.length])
     }
-    // Those that are there are not; each one that goes has its own, and a later read raises it and never lowers it.
-    const w = base({ acc: { guardian: on, teamGuardians: [TEAM.toLowerCase()] } })
-    expect([w.i.noteMissing(w.acc, [FILE, TEAM], 5n), w.acc.guardiansLeft]).toEqual([false, undefined])
-    w.i.noteMissing(w.acc, [FILE], 5n)
-    w.acc.teamGuardians = undefined
-    for (const [nonce, file, changed] of [[7n, '6', true], [6n, '6', false], [7n, '6', false], [8n, '7', true]] as const)
-      expect([nonce, w.i.noteMissing(w.acc, [], nonce), w.acc.guardiansLeft]).toEqual([nonce, changed, [{ address: TEAM, nonce: '4' }, { address: FILE, nonce: file }]])
-    // The nonce of a doubt goes with it when an older read of one node ends it.
-    const old = base({ acc: { ctx: { ...ctx, guardian: FILE }, creationFileUnsure: { nonce: '8' } } })
-    old.i.recordGuardian(old.acc, { state: 'deployed', moduleEnabled: true, guardians: [], nonce: '5' })
-    expect([old.acc.creationFileLeft, old.acc.creationFileUnsure, old.acc.guardiansLeft]).toEqual([true, undefined, [{ address: FILE, nonce: '8' }]])
+  })
+
+  test('RC-14: what one node says is of the first time: with the same nonce or another it starts no second wait, until this node shows that guardian again once the first one ended', () => {
+    const w = base({ acc: { guardian: { ...on, proof: { kind: 'file', nonce: '1' } }, teamGuardians: [TEAM.toLowerCase()] } })
+    const look = (guardians: Address[], nonce: bigint) => (w.i.noteHome(w.acc, seen(guardians, nonce)), w.acc.guardianMoves?.map((m) => [m.address, m.nonce]) ?? [])
+    const age = (ms: number) => void (w.acc.guardianMoves = w.acc.guardianMoves!.map((m) => ({ ...m, at: ago(ms) })))
+    expect(look([FILE, TEAM], 5n)).toEqual([])
+    expect(look([FILE], 5n)).toEqual([[TEAM, '4']])
+    // It goes on, comes back and goes, all while the first wait lasts.
+    for (const nonce of [5n, 1_000_000_000n, 2n]) for (const g of [[FILE], [FILE, TEAM], [FILE]]) expect([nonce, g, look(g, nonce)]).toEqual([nonce, g, [[TEAM, '4']]])
+    // Each guardian has its own.
+    expect(look([], 6n)).toEqual([[TEAM, '4'], [FILE, '5']])
+    // It ended, and this node never showed them again: the same goes on, and it holds nothing.
+    age(120_000)
+    expect(look([], 9n)).toEqual([[TEAM, '4'], [FILE, '5']])
+    // It shows one of them again, which can leave from here on.
+    expect(look([TEAM], 9n)).toEqual([[FILE, '5']])
+    expect(look([], 9n)).toEqual([[FILE, '5'], [TEAM, '8']])
+    // One that came back while it waited, and that nobody looked at since, too, once the same time has gone by again.
+    age(0)
+    look([FILE, TEAM], 9n)
+    age(239_000)
+    look([FILE], 11n)
+    expect(w.acc.guardianMoves!.find((m) => m.address === TEAM)!.nonce).toBe('8')
+    w.i.recordTeam(w.acc, [FILE, TEAM], 11n)
+    age(240_000)
+    w.i.recordTeam(w.acc, [FILE], 11n)
+    expect(w.acc.guardianMoves!.find((m) => m.address === TEAM)!.nonce).toBe('10')
+  })
+
+  test('RC-14: of each kind the last move of a guardian on a Safe is kept, and of the removals each nonce', () => {
+    const w = base()
+    const steps: [Move['by'], string, bigint, chainId?: number][] = [
+      ['removal', FILE, 7n],
+      ['removal', FILE, 7n],
+      // A node that was wrong about the nonce of the first one.
+      ['removal', FILE, 5n],
+      ['setup', FILE, 3n],
+      ['setup', FILE, 6n],
+      ['two', FILE, 6n],
+      ['two', FILE, 8n],
+      ['setup', TEAM, 9n],
+      ['setup', FILE, 2n, 1],
+    ]
+    for (const [by, g, nonce, chainId = 8453] of steps) w.i.noteMove(w.acc, chainId, g, nonce, by)
+    expect(w.acc.guardianMoves!.map((m) => [m.by, m.address, m.nonce, m.chainId])).toEqual([
+      ['removal', FILE, '7', 8453],
+      ['removal', FILE, '5', 8453],
+      ['setup', FILE, '6', 8453],
+      ['two', FILE, '8', 8453],
+      ['setup', TEAM, '9', 8453],
+      ['setup', FILE, '2', 1],
+    ])
+  })
+
+  test('RC-14: which reads can be from before a move: not past its nonce for two minutes, and at the very nonce of a removal for as long as that one can run', () => {
+    const past = (moved: Move, read: object, chainId = 8453) => {
+      const w = base({ acc: { guardianMoves: [moved] } })
+      try {
+        w.i.pastEveryMove(w.acc, chainId, read)
+        return true
+      } catch {
+        return false
+      }
+    }
+    for (const by of ['removal', 'setup', 'look', 'two'] as const)
+      for (const [ms, held] of [[0, true], [119_000, true], [121_000, false]] as const) {
+        const m = move(by, FILE, '5', ms)
+        const at = [by, ms]
+        expect([at, past(m, agreed([], 4n)), past(m, agreed([], 5n)), past(m, agreed([], 6n))]).toEqual([at, !held, !held && by !== 'removal', true])
+        // A Safe that is not made yet, by them.
+        expect([at, past(m, { kind: 'none' })]).toEqual([at, !held && by !== 'removal'])
+        expect([at, past(m, agreed([], 4n), 1)]).toEqual([at, true])
+      }
   })
 
   test('RC-14: with a doubt about the file of the creation, a read of the home that is not past it says nothing of what that holds', () => {
@@ -859,7 +954,7 @@ describe('before a Safe is made on Monad, two providers say what the home holds'
       const go = () => (door === 'provision' ? w.peer.provision(w.at) : w[door]())
       expect([door, (await w.read(go))[0]]).toEqual([door, 'REMOTE_GUARDIAN_NOT_OFFERED'])
       expect([door, w.acc.creationFileLeft, w.saves.n > 0, w.asked, w.m.sent]).toEqual([door, true, true, [], []])
-      expect([door, w.acc.guardiansLeft]).toEqual([door, [{ address: FILE, nonce: String(w.home.chain.nonce - 1n) }]])
+      expect([door, w.acc.guardianMoves]).toEqual([door, [{ chainId: 8453, by: 'two', address: FILE, nonce: String(w.home.chain.nonce - 1n), at: expect.any(String) }]])
       // Known now: not read again, and no key is asked for one.
       expect([door, await w.read(go), await w.read(() => w.peer.key(made)), w.asked]).toEqual([door, ['REMOTE_GUARDIAN_NOT_OFFERED', 0], ['REMOTE_GUARDIAN_NOT_OFFERED', 0], []])
     }
@@ -947,8 +1042,8 @@ describe('before a Safe is made on Monad, two providers say what the home holds'
       w.home.chain.modules = [...on, LONG]
       gone(w)
       expect([door, (await w.read(go))[0], w.asked]).toEqual([door, 'REMOTE_GUARDIAN_NOT_OFFERED', []])
-      // The same block again: nothing changed.
-      expect([door, await w.read(go), w.asked]).toEqual([door, ['REMOTE_GUARDIAN_NOT_OFFERED', 2], []])
+      // The home did nothing since: nobody is asked again.
+      expect([door, await w.read(go), w.asked]).toEqual([door, ['REMOTE_GUARDIAN_NOT_OFFERED', 0], []])
       w.home.chain.modules = on
       Object.assign(w.home.chain.held.get(RECOVERY_MODULE)!, file)
       w.home.chain.nonce += 1n
@@ -993,7 +1088,7 @@ describe('before a Safe is made on Monad, two providers say what the home holds'
       w.home.chain.held.get(RECOVERY_MODULE)!.guardians = [FILE]
       w.home.chain.nonce -= 1n
       w.acc.creationFileLeft = undefined
-      expect([door, w.acc.guardiansLeft, (await w.read(() => may(w, 'create')))[0]]).toEqual([door, [{ address: FILE, nonce: String(w.home.chain.nonce) }], 'GUARDIAN_READ_UNAVAILABLE'])
+      expect([door, w.acc.guardianMoves, (await w.read(() => may(w, 'create')))[0]]).toEqual([door, [{ chainId: 8453, by: 'two', address: FILE, nonce: String(w.home.chain.nonce), at: expect.any(String) }], 'GUARDIAN_READ_UNAVAILABLE'])
     }
     // The money of one that is there never stopped for it, and nothing is read.
     const there = pair({ every: false })
@@ -1046,12 +1141,26 @@ describe('before a Safe is made on Monad, two providers say what the home holds'
     }
   })
 
-  test('a home with less than its record is not read: no Safe is made by it', async () => {
-    const w = pair({ created: false })
-    await w.sign()
-    w.asked.length = 0
-    gone(w)
-    expect([(await w.read(() => w.peer.provision(w.at)))[0], w.asked, w.m.sent]).toEqual(['GUARDIAN_READ_UNAVAILABLE', [], []])
+  test('a home with less than its record, by a read that is not past its set-up, is not read: no Safe is made by it', async () => {
+    const ago = (ms: number) => new Date(Date.now() - ms).toISOString()
+    const cases: [string, by: bigint, at: string, read: boolean][] = [
+      ['at the nonce of the set-up', 0n, ago(60_000), false],
+      ['before it, a moment after it ran', 1n, ago(60_000), false],
+      ['before it, when it can not be from before that any more', 1n, ago(120_000), true],
+      ['past it', -1n, ago(0), true],
+    ]
+    for (const [name, by, at, read] of cases) {
+      const w = pair({ created: false })
+      await w.sign()
+      w.asked.length = 0
+      gone(w)
+      const nonce = String(w.home.chain.nonce + by)
+      w.acc.guardian = { ...w.acc.guardian!, proof: { kind: 'file', nonce } }
+      w.acc.guardianMoves = [{ chainId: 8453, by: 'setup', address: FILE, nonce, at }]
+      const [says] = await w.read(() => w.peer.provision(w.at))
+      // Past it that file left the home, so the Safe on Monad is made with none.
+      expect([name, says === 'GUARDIAN_READ_UNAVAILABLE', w.asked, w.m.sent.length, !!w.acc.guardian]).toEqual([name, !read, read ? [['provision', { home: [] }]] : [], read ? 1 : 0, !read])
+    }
   })
 
   test('a Safe that is there keeps what it has: with every Safe not recovered yet, the passkey does not put on it a file that left the home', async () => {
