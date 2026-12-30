@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, spyOn, test } from 'bun:test'
 import { createPublicClient, custom, decodeFunctionData, encodeAbiParameters, encodeEventTopics, encodeFunctionResult, getAddress, isAddressEqual, keccak256, pad, toFunctionSelector, toHex, TransactionNotFoundError, TransactionReceiptNotFoundError, type Hex, type PublicClient } from 'viem'
 import type { AccountContext, Address } from '@mamoru/domain'
 import { address, baseRegistry, ethereumRegistry, monadRegistry, safeAbi, type Registry } from '@mamoru/registry'
@@ -856,35 +856,39 @@ describe('Operator.tickRecoveryWatch (#512)', () => {
   })
 
   test('otto/mamoru#613: what is read again counts for nothing until it is, whatever it goes back for', async () => {
-    let [now, fails, held]: [number, boolean, ModuleEvent[]] = [T0, false, []]
-    let pages = 0
-    const client = { getLogs: async ({ fromBlock, toBlock }: { fromBlock: bigint; toBlock: bigint }) => {
-      if (pages++ && fails) throw new Error('no answer')
-      return held.filter((l) => l.blockNumber! >= fromBlock && l.blockNumber! <= toBlock)
-    } } as unknown as PublicClient
-    const events = new RecoveryEvents(client, (s) => s * 5, () => now)
-    const ask = async () => {
-      events.begin()
-      pages = 0
-      const said = await events.find({ module: RECOVERY_MODULE, safe: SAFE, of: 'k', from: async () => 10_000, to: 13_000 }, (all) => endOfNonce(all, { module: RECOVERY_MODULE, safe: SAFE, nonce: 0n }))
-      return 'found' in said ? said.found.in.block : said.events.map((l) => Number(l.blockNumber))
+    // Whether the blocks that had none when it was first asked are those of now, or fewer.
+    for (const first of [13_000, 11_000]) {
+      let [now, fails, held]: [number, boolean, ModuleEvent[]] = [T0, false, []]
+      let pages = 0
+      const client = { getLogs: async ({ fromBlock, toBlock }: { fromBlock: bigint; toBlock: bigint }) => {
+        if (pages++ && fails) throw new Error('no answer')
+        return held.filter((l) => l.blockNumber! >= fromBlock && l.blockNumber! <= toBlock)
+      } } as unknown as PublicClient
+      const events = new RecoveryEvents(client, (s) => s * 5, () => now)
+      const ask = async (to = 13_000) => {
+        events.begin()
+        pages = 0
+        const said = await events.find({ module: RECOVERY_MODULE, safe: SAFE, of: 'k', from: async () => 10_000, to }, (all) => endOfNonce(all, { module: RECOVERY_MODULE, safe: SAFE, nonce: 0n }))
+        return 'found' in said ? said.found.in.block : said.events.map((l) => Number(l.blockNumber))
+      }
+      if (first < 13_000) await ask(first)
+      // The last blocks, after none was found: 1,500 of them, so two pages, and only the first comes. What it held is in the first block of the second.
+      held = [event('RecoveryExecuted', 11_300), event('RecoveryExecuted', 12_501)]
+      expect(await ask()).toEqual([11_300, 12_501])
+      ;[fails, held] = [true, []]
+      expect([await ask(), pages]).toEqual([[11_300], 2])
+      // All of it, an hour after it was whole.
+      ;[fails, held] = [false, [event('RecoveryExecuted', 12_501)]]
+      expect(await ask()).toEqual([11_300, 12_501])
+      now += 3_600_000
+      ;[fails, held] = [true, []]
+      expect([await ask(), pages]).toEqual([[], 2])
+      // From a little before an end that was found: what was there beside it too.
+      ;[fails, held] = [false, [event('RecoveryExecuted', 12_500), event('RecoveryCanceled', 12_501)]]
+      expect(await ask()).toBe(12_501)
+      ;[fails, held] = [true, []]
+      expect([await ask(), pages]).toEqual([[], 2])
     }
-    // The last blocks, after none was found: 1,500 of them, so two pages, and only the first comes.
-    held = [event('RecoveryExecuted', 11_300), event('RecoveryExecuted', 12_900)]
-    expect(await ask()).toEqual([11_300, 12_900])
-    ;[fails, held] = [true, []]
-    expect([await ask(), pages]).toEqual([[11_300], 2])
-    // All of it, an hour after it was whole.
-    ;[fails, held] = [false, [event('RecoveryExecuted', 12_900)]]
-    expect(await ask()).toEqual([11_300, 12_900])
-    now += 3_600_000
-    ;[fails, held] = [true, []]
-    expect([await ask(), pages]).toEqual([[], 2])
-    // From a little before an end that was found: what was there beside it too.
-    ;[fails, held] = [false, [event('RecoveryExecuted', 12_500), event('RecoveryCanceled', 12_900)]]
-    expect(await ask()).toBe(12_900)
-    ;[fails, held] = [true, []]
-    expect([await ask(), pages]).toEqual([[], 2])
   })
 
   test('otto/mamoru#613: what was read again after an hour is as the node says it now, and in the order of the blocks', async () => {
@@ -906,8 +910,35 @@ describe('Operator.tickRecoveryWatch (#512)', () => {
     held = [event('RecoveryExecuted', 11_500)]
     now += 3_600_000
     seen.length = 0
+    // Until those in between are read, the one after them says nothing: not to who looks for the end, nor to who asked when the pages are over.
+    expect([await ask(20_100, 1), seen]).toEqual([[], [[]]])
     expect(await ask(20_100)).toEqual([11_500, 14_000])
-    expect(seen).toEqual([[14_000], [11_500, 14_000], [11_500, 14_000], [11_500, 14_000], [11_500, 14_000]])
+    expect(seen).toEqual([[], [11_500], [11_500, 14_000], [11_500, 14_000], [11_500, 14_000]])
+  })
+
+  test('otto/mamoru#613: one that was denied is asked for in its turn also while where to read from is not known', async () => {
+    const events = new RecoveryEvents({} as PublicClient, (s) => s)
+    const ask = () => (events.begin(), events.find({ module: RECOVERY_MODULE, safe: SAFE, of: 'k', from: async () => Promise.reject(new Error('no block')), to: 1, denied: ['0x1', '0x2'] }, () => null))
+    expect([await ask(), await ask()]).toMatchObject([{ why: 'where to read its events from is not known: no block', again: '0x2' }, { again: '0x1' }])
+  })
+
+  test('otto/mamoru#613: while it is read again, a request with the nonce of a later one is not given the end of that one', async () => {
+    let clock = Date.now()
+    const now = spyOn(Date, 'now').mockImplementation(() => clock)
+    const w = await watching({ moduleNonce: 2n, head: block(10_000) })
+    // Of a version from before: with no block, and the nonce of the request that came after it.
+    Object.assign(w.acc.recoveryWatch![0]!, { waitedIn: undefined, firstSeenAt: new Date(T0 - 4_000_000).toISOString() })
+    const later = event('RecoveryExecuted', 9_990, { nonce: 1n, executeAfter: DUE + 60n })
+    expect(await w.pass({ request: undefined, head: block(10_010), events: [later] })).toEqual(['not known how'])
+    expect(w.ranges.length).toBeGreaterThan(1)
+    // That one is cancelled, in a later block than the first one that had none, and than what is read each time.
+    const events = [later, event('RecoveryCanceled', 10_500, { nonce: 1n })]
+    for (const again of [false, true]) {
+      if (again) clock += 3_600_000
+      w.ranges.length = 0
+      expect([again, await w.pass({ head: block(11_000), final: 11_000n, events }), w.entry(), w.ranges.length]).toEqual([again, [], [['ended', undefined, undefined]], again ? 4 : 2])
+    }
+    now.mockRestore()
   })
 
   test('otto/mamoru#613: what is read again of a request that stays gone is from its start to the first block that did not have it, however old it is, and after half of what that spans when it is more than an hour', async () => {
@@ -1013,6 +1044,14 @@ describe('Operator.tickRecoveryWatch (#512)', () => {
     for (let i = 0; i < 3; i++) expect([await w.pass(), w.entry()]).toEqual([[], [['ended', undefined, undefined]]])
     expect(await w.pass({ final: 40_000n })).toEqual(['finalized'])
     expect([await w.pass(), w.entry()]).toEqual([[], [['finalized', 39_000, true]]])
+    // One that is not final yet for them is waited for, and nobody is told; one that they do not say anything of is not known. So is one that they denied.
+    for (const [denied, down] of [[no(98), false], [cancelled(110), false], [no(98), true]] as const) {
+      const waits = await watching()
+      waits.acc.recoveryWatch![0]!.denied = [denied.transactionHash!]
+      const lines = await logged(async () => expect(await waits.pass({ request: undefined, head: block(120), final: down ? 110n : 100n, events: [cancelled(110)], ...(down ? { witnesses: null } : {}) })).toEqual(down ? ['not known how'] : []))
+      expect([denied.blockNumber, down, lines, waits.entry()]).toEqual([denied.blockNumber, down, [], [['ended', undefined, undefined]]])
+      expect(await waits.pass({ final: 110n, witnesses: undefined })).toEqual(['cancelled'])
+    }
     // Each of those that they did not have is asked for in its turn, and counts once they have it.
     const late = await watching({ head: block(10_000) })
     await late.pass({ request: undefined, head: block(40_000), final: 40_000n, events: events.slice(0, 2), witnesses: [] })

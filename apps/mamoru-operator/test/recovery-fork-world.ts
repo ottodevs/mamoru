@@ -16,7 +16,7 @@ import type { SoftwarePasskey } from '../../../packages/scenarios/webauthn/index
 export type ForkChain = { name: string; env: string; fallback: string; registry: Registry; labChainId: number; blockTimeMs: number }
 export const FORK_BASE: ForkChain = { name: 'Base', env: 'BASE_FORK_RPC_URL', fallback: 'https://mainnet.base.org', registry: baseRegistry, labChainId: 84_531_337, blockTimeMs: 200 }
 export const FORK_ETHEREUM: ForkChain = { name: 'Ethereum', env: 'L1_RPC_URL', fallback: 'https://ethereum-rpc.publicnode.com', registry: ethereumRegistry, labChainId: 11_331_337, blockTimeMs: 12_000 }
-export const FORK_MONAD: ForkChain = { name: 'Monad', env: 'MONAD_RPC_URL', fallback: 'https://rpc.monad.xyz', registry: monadRegistry, labChainId: 14_331_337, blockTimeMs: 400 }
+export const FORK_MONAD: ForkChain = { name: 'Monad', env: 'MONAD_RPC_URL', fallback: 'https://rpc.monad.xyz', registry: monadRegistry, labChainId: 14_331_337, blockTimeMs: 300 }
 
 /** anvil's first dev account (public test key). */
 const relayerKey = privateKeyToAccount('0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80')

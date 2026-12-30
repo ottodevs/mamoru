@@ -361,7 +361,7 @@ const watchKey = (e: WatchedRecovery): string => `${watchedModule(e)} ${e.execut
 /** What one pass of the watch found of a Safe, until it is told and kept. */
 type WatchPass = { acc: AccountState; tag: string; next: WatchedRecovery[]; changed: boolean; events: WatchEvent[]; against: string[]; deniedNow: Set<string>; reads: { read: GuardianRead; block?: EndBlock & { time: number } }[] }
 /** How a request that is gone ended, or why that is not known. */
-type WatchEnd = { entry: WatchedRecovery } & (RecoveryEnd | { why: string; dropped?: boolean })
+type WatchEnd = { entry: WatchedRecovery } & (RecoveryEnd | { why: string; dropped?: boolean; early?: true })
 /** otto/mamoru#498: a backup add sent and still unsettled this long is alerted (once per boot); its lock stays. */
 const BACKUP_IN_FLIGHT_ALERT_MS = 30 * 60_000
 /** otto/mamoru#456: a V4 home whose remote is registered, ready and settled is read by tickOneAuth this often (else every minute). */
@@ -3507,6 +3507,11 @@ export class Operator {
       if (rec.state === 'taken') rec.taken = true
       this.noteOthers(rec, step, tag)
       this.noteDisputed(rec, step, tag)
+      if (step.apart !== undefined && rec.denied) {
+        const { done: _, ...denied } = rec.denied
+        rec.denied = step.apart ? { ...denied, done: step.apart } : denied
+        this.store.save()
+      }
       if ('block' in step && step.block - (rec.openIn ?? 0) >= Number(this.toBlocks(RECOVERY_OPEN_EVERY_S))) {
         rec.openIn = step.block
         this.store.save()
@@ -3955,6 +3960,8 @@ export class Operator {
       if (end.entry !== e) Object.assign(p, { next: p.next.with(i, end.entry), changed: true })
       if ('why' in end && !end.dropped) {
         complete = false
+        // Known, and not final yet for who else has to say it: nobody has to look.
+        if (end.early) p.events = p.events.filter((ev) => ev.kind !== 'ended' || watchKey(ev.entry) !== watchKey(e))
         logErr('[recovery-watch]', `${tag}: how the recovery on ${shortAddress(watchedModule(e))} (due ${e.executeAfter}) ended is not known: ${end.why}`)
         continue
       }
@@ -4022,10 +4029,11 @@ export class Operator {
   private async recoveryEnd(e: WatchedRecovery, block: EndBlock & { time: number }): Promise<WatchEnd> {
     const [module, safe, search, relay] = [watchedModule(e), getAddress(e.safe) as Address, this.watchEvents, this.guardianRecoveryRelay()]
     const from = async () => (e.waitedIn ? search.margin(e.waitedIn.block) : search.before(Date.parse(e.firstSeenAt), block))
-    const said = await relay.endByEvents(search, { module, safe, of: `${e.executeAfter} ${e.waitedIn?.block}`, from, to: block.block }, e.denied, (events) => endInEvents(e, events))
+    const said = await relay.endByEvents(search, { module, safe, of: `${e.executeAfter} ${e.waitedIn?.block}`, from, to: block.block, denied: e.denied }, (events) => endInEvents(e, events))
     if ('found' in said) return { ...said.found, entry: e }
-    const { why, events, no } = said
+    const { why, events, no, early } = said
     if (no) return { why, entry: { ...e, denied: alsoDenied(e.denied, no.in.tx) } }
+    if (early) return { why, entry: e, early }
     try {
       const { as, other } = landings(e, events)
       if (as && !e.waitedIn) {
