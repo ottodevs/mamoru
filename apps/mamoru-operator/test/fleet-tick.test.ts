@@ -405,7 +405,7 @@ describe('the engine with a fleet tick (otto/mamoru#534)', () => {
     expect(noted).toBe(1)
   })
 
-  test('otto/mamoru#626: a harvest not read goes to the engine beside what is known, and is asked before the books made of it', async () => {
+  test('otto/mamoru#626: a harvest not read goes to the engine beside what is known', async () => {
     const c = chain()
     const served = c.serve()
     stops.push(served.stop)
@@ -416,20 +416,17 @@ describe('the engine with a fleet tick (otto/mamoru#534)', () => {
       const o = r.observation
       return { ...('harvested' in o ? { harvested: o.harvested } : {}), ...('harvestUnread' in o ? { harvestUnread: o.harvestUnread } : {}), ...('savings' in o ? { savings: o.savings } : {}), ...('savingsUnknown' in o ? { savingsUnknown: o.savingsUnknown } : {}) }
     }
-    const books = () => ({ harvested: { WETH: { amount: 20n, since: 5 } } })
+    const books = async () => ({ harvested: { WETH: { amount: 20n, since: 5 } } })
     const known = { harvested: { WETH: { amount: 9n, since: 5 } } }
     expect(await said({ books })).toEqual(known)
-    expect(await said({ books, harvestUnread: async () => false })).toEqual(known)
-    expect(await said({ books, harvestUnread: async () => true })).toEqual({ ...known, harvestUnread: true })
-    expect(await said({ books: () => ({ harvested: null, savings: undefined }), harvestUnread: async () => false })).toEqual({})
+    expect(await said({ books: async () => ({ ...(await books()), unread: false }) })).toEqual(known)
+    expect(await said({ books: async () => ({ ...(await books()), unread: true }) })).toEqual({ ...known, harvestUnread: true })
+    expect(await said({ books: async () => ({ unread: false, harvested: null, savings: undefined }) })).toEqual({})
     const savings = { pending: 1n, shares: {} }
-    expect(await said({ books: () => ({ ...books(), savings }) })).toEqual({ ...known, savings })
-    expect(await said({ books: () => ({ harvested: null, savings: null }), harvestUnread: async () => true })).toEqual({ harvestUnread: true, savingsUnknown: true })
-    const order: string[] = []
-    await said({
-      harvestUnread: async (block) => { await Bun.sleep(5); order.push(`read ${block === seen.block.number}`); return false },
-      books: (balances, vaults, block) => (order.push(`books ${block === seen.block.number} ${balances.WETH} ${vaults === seen.vaults}`), books()),
-    })
-    expect(order).toEqual(['read true', 'books true 9 true'])
+    expect(await said({ books: async () => ({ ...(await books()), savings }) })).toEqual({ ...known, savings })
+    expect(await said({ books: async () => ({ unread: true, harvested: null, savings: null }) })).toEqual({ harvestUnread: true, savingsUnknown: true })
+    const given: unknown[] = []
+    await said({ books: (balances, vaults, block) => (given.push(block === seen.block.number, balances.WETH, vaults === seen.vaults), books()) })
+    expect(given).toEqual([true, 9n, true])
   })
 })

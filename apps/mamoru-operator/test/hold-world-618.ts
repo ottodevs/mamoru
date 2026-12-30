@@ -30,7 +30,7 @@ function pool(name: string, tick: number): PoolObs {
 }
 export const BTC = pool('pool:USDC/cbBTC/500', -69_080)
 export const WETH = pool('pool:WETH/USDC/3000', -193_380)
-const POOLS = [pool('pool:USDC/USDT/100', 1), BTC, WETH]
+export const POOLS = [pool('pool:USDC/USDT/100', 1), BTC, WETH]
 /** cbBTC (8 decimals) worth `usdc` at the pool's price. */
 export const btc = (usdc: bigint) => (usdc * U * BTC.sqrtPriceX96 ** 2n) >> 192n
 const vault = (name: string, assets: bigint) => ({ name, shares: assets * 10n ** 12n, assets, maxWithdraw: assets, maxDeposit: 10n ** 30n, maxRedeem: assets * 10n ** 12n }) as never

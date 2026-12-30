@@ -1643,7 +1643,6 @@ export class Operator {
   /** otto/mamoru#212: the peer operators' read each running engine reviews with (taken right before the review). */
   private readonly enginePeers = new Map<string, PeerRead>()
   private readonly harvestReads: HarvestReads
-  private readonly booksBack = () => Number(this.toBlocks(BOOKS_BACK_SECONDS))
 
   constructor(
     readonly cfg: OperatorConfig,
@@ -1654,7 +1653,7 @@ export class Operator {
     // otto/mamoru#445: a block-time override that is not a positive integer stops the boot, not the first settlement.
     if (cfg.blockTimeMs !== undefined) void this.blockMs
     this.v3 = uniswapV3(cfg.registry)
-    this.harvestReads = new HarvestReads(client, cfg.registry, ENGINE_NONCE_LANE, () => store.save(), this.booksBack)
+    this.harvestReads = new HarvestReads(client, cfg.registry, ENGINE_NONCE_LANE, () => store.save(), () => Number(this.toBlocks(BOOKS_BACK_SECONDS)))
     this.tailWatch = cfg.fundingTail
       ? new FundingTailWatch(cfg.fundingTail, cfg.chainId, safeBalanceContracts(cfg.registry), (key) => this.accountMoved(key))
       : null
@@ -4366,25 +4365,25 @@ export class Operator {
 
   /**
    * An account's books for a review: the harvested volatile (otto/mamoru#107, Observation.harvested) and, where it keeps them,
-   * the savings (#413, Observation.savings). What the balances just read take off either is stored, in one write. Null: not known.
+   * the savings (#413, Observation.savings). What the balances just read take off either is stored, in one write. Null: not
+   * known. `unread` (otto/mamoru#626): what some harvest brought is not.
    */
-  private booksForReview(acc: AccountState, balances: Observation['balances'], vaults: Observation['vaults'], block: bigint): { harvested: Observation['harvested'] | null; savings?: Observation['savings'] | null } {
-    const booked = this.savingsBooked(acc)
-    if (acc.booksUnmade) return { harvested: null, ...(booked ? { savings: null } : {}) }
-    const at = Number(block)
-    const read = { block: at, old: at - this.booksBack() }
-    const rows = this.harvestReads.books(acc, at)
-    // A cut from before otto/mamoru#626 has no block: nothing harvested up to now is sold after it.
-    const before = Object.keys(acc.harvestedCut ?? {}).map((token) => ({ token, block: at, held: '0' }))
-    const { harvested, cuts } = clampHarvested(rows, this.cfg.registry, { ...read, balances }, [...(acc.harvestedCuts ?? []), ...before])
-    const savings = booked ? clampSavings(rows, this.cfg.registry, { ...read, usdc: balances[SAVINGS_ASSET], vaults: (vaults ?? []).map((v) => ({ name: v.name, shares: v.shares, assets: v.assets })) }, acc.savingsCuts) : undefined
-    const kept = (h?: unknown[], s?: SavingsCuts) => JSON.stringify([h ?? [], s?.cuts ?? []])
-    if (before.length || kept(cuts, savings?.cuts ?? acc.savingsCuts) !== kept(acc.harvestedCuts, acc.savingsCuts)) {
-      Object.assign(acc, { harvestedCuts: cuts }, savings && { savingsCuts: savings.cuts })
-      delete acc.harvestedCut
-      this.store.save()
-    }
-    return { harvested, ...(savings ? { savings: savingsObs(savings.books) } : {}) }
+  private async booksForReview(acc: AccountState, balances: Observation['balances'], vaults: Observation['vaults'], block: bigint): Promise<{ unread: boolean; harvested: Observation['harvested'] | null; savings?: Observation['savings'] | null }> {
+    const [at, booked] = [Number(block), this.savingsBooked(acc)]
+    const { unread, made } = await this.harvestReads.read(acc, at, (rows) => {
+      // A cut from before otto/mamoru#626 has no block: nothing harvested up to now is sold after it.
+      const before = Object.keys(acc.harvestedCut ?? {}).map((token) => ({ token, block: at, held: '0' }))
+      const { harvested, cuts } = clampHarvested(rows, this.cfg.registry, { block: at, balances }, [...(acc.harvestedCuts ?? []), ...before])
+      const savings = booked ? clampSavings(rows, this.cfg.registry, { block: at, usdc: balances[SAVINGS_ASSET], vaults: (vaults ?? []).map((v) => ({ name: v.name, shares: v.shares, assets: v.assets })) }, acc.savingsCuts) : undefined
+      const kept = (h?: unknown[], s?: SavingsCuts) => JSON.stringify([h ?? [], s?.cuts ?? []])
+      if (before.length || kept(cuts, savings?.cuts ?? acc.savingsCuts) !== kept(acc.harvestedCuts, acc.savingsCuts)) {
+        Object.assign(acc, { harvestedCuts: cuts }, savings && { savingsCuts: savings.cuts })
+        delete acc.harvestedCut
+        this.store.save()
+      }
+      return { harvested, ...(savings ? { savings: savingsObs(savings.books) } : {}) }
+    })
+    return { unread, ...(made ?? { harvested: null, ...(booked ? { savings: null } : {}) }) }
   }
 
   /** otto/mamoru#618: the id of the newest choice of this account's owner, 0 without one. */
@@ -4680,7 +4679,7 @@ export class Operator {
       return savingsOut ? { savingsOut } : {}
     } catch (e) {
       logErr(`[owner ${acc.accountKey}] what a withdrawal takes from the savings is not known until their books can be made:`, thrownSummary(e))
-      return { savingsUnsplit: { amount, usdc: r.usdc, vaults } }
+      return { savingsUnsplit: { amount: `${amount}`, usdc: `${r.usdc}`, vaults: vaults.map((v) => ({ name: v.name, shares: `${v.shares}`, assets: `${v.assets}` })) } }
     }
   }
 
@@ -12388,8 +12387,6 @@ export class Operator {
         cap: (observedBlock) => this.engineCap(acc, observedBlock),
         // otto/mamoru#210: v7's USDC/USDT is wound down only for an account in the `stables_lp_exit` scope (opt-in).
         exitOptIn: () => this.inScope(acc, 'stables_lp_exit'),
-        // otto/mamoru#626: before the two books below it, which are made of what it reads.
-        harvestUnread: (block) => this.harvestReads.read(acc, Number(block)),
         // otto/mamoru#107 (spec 012 HT5), #413 (savings-layer.md): both books, from the stored ops at every review. A balance
         // below them is stored (acc.harvestedCuts, acc.savingsCuts), so a dip lowers them for good (coordinator, #318).
         books: (balances, vaults, block) => this.booksForReview(acc, balances, vaults, block),

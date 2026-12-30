@@ -1,13 +1,14 @@
 import { describe, expect, test } from 'bun:test'
 import { encodeAbiParameters, encodeEventTopics, parseAbi, type Address, type Hex, type Log } from 'viem'
 import { address, baseRegistry, type Registry } from '@mamoru/registry'
-import { clampSavings as clamp, clipBooks, savingsObs, savingsOf, savingsOutOf, savingsView, type SavingsCuts, type VaultRead } from '../src/savings.ts'
+import { clampSavings as clamp, clipBooks, keptCaps, savingsObs, savingsOf, savingsOutOf, savingsView, type SavingsCuts, type VaultRead } from '../src/savings.ts'
 import type { StoredOp } from '../src/state.ts'
 import { factsFromLogs } from '../src/yield-receipts.ts'
 
 /** A review in the tests drops nothing of the last BACK blocks. */
 const BACK = 1_000
-const clampSavings = (ops: readonly StoredOp[], registry: Registry, read: { block: number; usdc: bigint | undefined; vaults: readonly VaultRead[] }, cuts?: SavingsCuts) => clamp(ops, registry, { ...read, old: read.block - BACK }, cuts)
+const clampSavings = (ops: readonly StoredOp[], registry: Registry, read: { block: number; usdc: bigint | undefined; vaults: readonly VaultRead[] }, cuts?: SavingsCuts) =>
+  clamp(ops, registry, read, cuts && { ...cuts, cuts: keptCaps(ops, read.block - BACK, cuts.cuts) })
 
 // otto/mamoru#413 (spec 012 savings-layer.md): the savings books, derived from the stored ops.
 const POOL = 'pool:WETH/USDC/500'
@@ -253,6 +254,8 @@ describe('clampSavings: never above what the Safe holds, and kept down', () => {
     for (const [usdc, left] of [[50n, 5n], [1n, 1n]] as const) {
       const seen = at(90, usdc, { epoch: 'own-97', cuts: [cap(100, 200n)] }, stopped)
       expect(seen.books.pending).toBe(left * USDC)
+      // Under the label of the last Stop: an operator from before otto/mamoru#626 reads those of no other.
+      expect(seen.cuts.epoch).toBe('own-97')
       const books = savingsOf(stopped, baseRegistry, { atBlock: 110, cuts: seen.cuts })
       expect(savingsOutOf(books, 500n * USDC, [])).toEqual({ pending: `${200n * USDC}`, shares: {} })
     }
@@ -267,7 +270,7 @@ describe('clampSavings: never above what the Safe holds, and kept down', () => {
       const row = { opId: 'own-12', kind: 'transfer', state: 'confirmed', updatedAt: at(12), block: 12 } as StoredOp
       const books = (x: Partial<StoredOp>) => savingsOf([...ops, { ...row, ...x }, harvest(20, 7n * USDC)], baseRegistry, { atBlock: 30 })
       const then = books({ savingsOut: split })
-      expect(books({ savingsUnsplit: { amount: amount * USDC, usdc: usdc * USDC, vaults: held.vaults } })).toEqual(then)
+      expect(books({ savingsUnsplit: { amount: `${amount * USDC}`, usdc: `${usdc * USDC}`, vaults: held.vaults.map((v) => ({ name: v.name, shares: `${v.shares}`, assets: `${v.assets}` })) } })).toEqual(then)
       expect(then.pending < 407n * USDC).toBe(amount > 0n)
       expect((then.vaults[VAULT]?.shares ?? 0n) < sharesFor(100n * USDC)).toBe(amount === 450n || amount === 2_000n || usdc === 200n)
     }

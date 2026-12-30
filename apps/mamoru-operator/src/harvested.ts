@@ -138,28 +138,30 @@ export function unreadHarvests(rows: readonly StoredOp[], atBlock: number): Stor
   return rows.filter((o) => bringsHarvest(o) && !o.facts && !(o.block !== undefined && o.block > atBlock))
 }
 
+/** The cuts to keep: one goes only when an op of the owner or a mint with the token left nothing of what was before it, by `old`. No review before `old` has books after that (harvest-reads.ts). */
+export const keptCuts = (rows: readonly StoredOp[], registry: Registry, old: number, stored: readonly HarvestedCut[]): HarvestedCut[] =>
+  stored.filter((c) => !anyBetween(rows, c.block, old, (o) => o.block !== undefined && empties(o, c.token, registry)))
+
 /**
  * The spec's rule made persistent: harvested = min(harvested, balance) at every observation. A read that holds less of a token
  * is stored as a cut at its block, so principal that comes back later is never sold as harvested. While a harvest is unread, or
  * an op has no place in the order, nobody can say whether a balance is less, nor of which token: each one read is stored then,
- * but for one that is no lower than one before it with no harvest that can lie between them, which says nothing.
- * One goes only when an op of the owner or a mint with the token left nothing of what was before it, by `old`: no review of a
- * block before that has books (harvest-reads.ts).
+ * but for one that is no lower than one before it with no harvest that can lie between them, which says nothing. Of one block
+ * the lowest is stored.
  * Returns the observation's value and the cuts to store (the caller saves them when they changed). Those of a later block, from
  * a review that read further than this one, stay as they are.
  */
-export function clampHarvested(rows: readonly StoredOp[], registry: Registry, read: { block: number; old: number; balances: Partial<Record<RegistryName, bigint>> }, stored: readonly HarvestedCut[] = []): { harvested: Harvested | null; cuts: HarvestedCut[] } {
+export function clampHarvested(rows: readonly StoredOp[], registry: Registry, read: { block: number; balances: Partial<Record<RegistryName, bigint>> }, stored: readonly HarvestedCut[] = []): { harvested: Harvested | null; cuts: HarvestedCut[] } {
   const derived = harvestedOf(rows, registry, read.block, stored)
   // What a sale takes off is on its row, read or not: only its place can be missing.
   const unsure = derived === null || unreadHarvests(rows, read.block).some((o) => o.step === 'harvest' || o.block === undefined)
-  const kept = stored.filter((c) => !anyBetween(rows, c.block, read.old, (o) => o.block !== undefined && empties(o, c.token, registry)))
-  const cuts = [...kept]
+  let cuts = [...stored]
   for (const [token, held] of Object.entries(read.balances) as [RegistryName, bigint | undefined][]) {
     // A token the read did not return is not a dip.
     if (token === SAVINGS || held === undefined || (!unsure && (derived![token]?.amount ?? 0n) <= held)) continue
     const brings = (o: StoredOp) => o.step === 'harvest' && (!o.facts || o.facts.fees.some((f) => tokensOf(f.pool, registry).includes(token)))
-    if (kept.some((c) => c.token === token && c.block <= read.block && BigInt(c.held) <= held && !anyBetween(rows, c.block, read.block, brings))) continue
-    cuts.push({ token, block: read.block, held: held.toString() })
+    if (stored.some((c) => c.token === token && c.block <= read.block && BigInt(c.held) <= held && (c.block === read.block || !anyBetween(rows, c.block, read.block, brings)))) continue
+    cuts = [...cuts.filter((c) => c.token !== token || c.block !== read.block), { token, block: read.block, held: held.toString() }]
   }
   return { harvested: harvestedOf(rows, registry, read.block, cuts), cuts }
 }

@@ -11,9 +11,9 @@ import { address, entryPointV07Abi, type Registry } from '@mamoru/registry'
 import { thrownSummary } from '@mamoru/scenarios/driver/engine.ts'
 import { TransactionReceiptNotFoundError, type Address, type Hex, type PublicClient } from 'viem'
 import { withTimeout } from './bridge-monad.ts'
-import { bookOps, bringsHarvest, harvestedOf, harvestKey, unreadHarvests } from './harvested.ts'
+import { bookOps, bringsHarvest, harvestKey, keptCuts, unreadHarvests } from './harvested.ts'
 import { logErr } from './metrics.ts'
-import { savingsOf } from './savings.ts'
+import { keptCaps } from './savings.ts'
 import type { AccountState, StoredOp } from './state.ts'
 import { FACTS_PER_TICK, factsOfReceipt, receiptRefusal, type OpFacts } from './yield-receipts.ts'
 
@@ -24,9 +24,11 @@ export const HARVEST_RETRY_MS = 5_000
 /** What a block younger than this says is read again at each review: another block can still take its place. */
 export const HARVEST_SETTLED_MS = 600_000
 export const HARVEST_ALERT_MS = 3_600_000
-/** A review this much of chain time behind the furthest one has no books: a balance kept for it can be gone. No less than HARVEST_SETTLED_MS, for what one goes with is settled by then. */
+/** An account whose books cannot be made is an alert again after this. */
+export const BOOKS_ALERT_AGAIN_MS = 24 * 3_600_000
+/** What was held is kept this long, in blocks of the configured time, after an op left nothing it says anything of: a review can read that far behind. No less than HARVEST_SETTLED_MS, for that op is settled by then. */
 export const BOOKS_BACK_SECONDS = (3 * HARVEST_SETTLED_MS) / 1_000
-/** Nor has one with the balances of more reviews than this kept: a harvest has had no block for weeks, and somebody has to look. An account at work keeps two a day (Dec 2026). */
+/** An account with the balances of more reviews than this kept has no books: a harvest has had no block for weeks, and somebody has to look. One at work keeps two a day (Dec 2026). */
 export const BOOKS_KEPT = 5_000
 
 const REFUSED = {
@@ -61,7 +63,7 @@ export class HarvestReads {
   constructor(private readonly client: ReadChain, private readonly registry: Registry, private readonly lane: number, private readonly save: () => void, private readonly back: () => number, private readonly limitMs = HARVEST_READ_MS) {}
 
   /** The account's ops as the review that just read them counts them. */
-  books(acc: AccountState, atBlock: number): StoredOp[] {
+  private books(acc: AccountState, atBlock: number): StoredOp[] {
     const kept = this.kept.get(acc.accountKey)
     return bookOps(landed(acc.ops, kept?.out), atBlock, (o) => kept?.early.get(harvestKey(o))?.facts)
   }
@@ -73,41 +75,49 @@ export class HarvestReads {
 
   /**
    * Reads the receipts of the harvests up to `atBlock` that the ledger has not stored, FACTS_PER_TICK a review at most, the
-   * one tried longest ago first. True while what any of them brought is not known. Never throws: an exit is in the same review.
-   * Books that cannot be made are `acc.booksUnmade`: nothing is known of them, and no cut comes from this review.
+   * one tried longest ago first, and has `make` make the books of what they say. `unread` while what any of them brought is not
+   * known. Never throws: an exit is in the same review. Books that cannot be made are `acc.booksUnmade`, and `made` is absent:
+   * nothing is known of them.
    */
-  async read(acc: AccountState, atBlock: number): Promise<boolean> {
+  async read<T>(acc: AccountState, atBlock: number, make: (rows: StoredOp[]) => T): Promise<{ unread: boolean; made?: T }> {
     const kept: Kept = this.kept.get(acc.accountKey) ?? { early: new Map(), refused: new Map(), tried: new Map(), reading: new Set(), counting: new Set(), said: new Map(), out: new Map() }
     this.kept.set(acc.accountKey, kept)
     try {
-      const furthest = acc.booksBlock ?? 0
-      if (atBlock < furthest - this.back()) throw new Error(`this review is of block ${atBlock}, too far behind one of ${furthest}`)
-      acc.booksBlock = Math.max(furthest, atBlock)
-      for (const cuts of [acc.harvestedCuts, acc.savingsCuts?.cuts]) if (new Set(cuts?.map((c) => c.block)).size > BOOKS_KEPT) throw new Error(`the balances of more than ${BOOKS_KEPT} reviews are kept`)
+      if (atBlock < (acc.booksFloor ?? 0)) throw new Error(`this review is of block ${atBlock}, and what was held before ${acc.booksFloor} is not kept any more`)
       const unread = await this.receipts(acc, kept, atBlock)
-      // Both books are made once here, so what this review asks of them next does not throw.
       const rows = this.books(acc, atBlock)
-      harvestedOf(rows, this.registry, atBlock, acc.harvestedCuts)
-      savingsOf(rows, this.registry, { atBlock, cuts: acc.savingsCuts })
+      this.drop(acc, rows, atBlock - this.back())
+      for (const cuts of [acc.harvestedCuts, acc.savingsCuts?.cuts]) if (new Set(cuts?.map((c) => c.block)).size > BOOKS_KEPT) throw new Error(`the balances of more than ${BOOKS_KEPT} reviews are kept`)
+      const made = make(rows)
       delete kept.unmade
       if (acc.booksUnmade) {
         delete acc.booksUnmade
         this.save()
       }
-      return unread
+      return { unread, made }
     } catch (e) {
       const why = thrownSummary(e)
       if (kept.unmade !== kindOf(why)) logErr(`[engine ${acc.accountKey}] the books of its harvests cannot be made, nothing is placed and nothing of them is sold until they can:`, why)
       kept.unmade = kindOf(why)
-      const { since, told } = acc.booksUnmade ?? { since: Date.now() }
-      const due = !told && Date.now() - since >= HARVEST_ALERT_MS
-      if (due) logErr(`[alert] ${acc.accountKey.slice(0, 8)} places nothing: the books of its harvests cannot be made after ${HARVEST_ALERT_MS / 60_000} min:`, why)
+      const now = Date.now()
+      const { since, told } = acc.booksUnmade ?? { since: now }
+      const due = told === undefined ? now - since >= HARVEST_ALERT_MS : now - told >= BOOKS_ALERT_AGAIN_MS
+      if (due) logErr(`[alert] ${acc.accountKey.slice(0, 8)} places nothing: the books of its harvests cannot be made after ${Math.floor((now - since) / 60_000)} min:`, why)
       if (due || !acc.booksUnmade) {
-        acc.booksUnmade = { since, ...(due ? { told: true } : {}) }
+        acc.booksUnmade = { since, ...(due ? { told: now } : {}) }
         this.save()
       }
-      return true
+      return { unread: true }
     }
+  }
+
+  /** Drops what was held before an op that left nothing of it, by `old`; no review before `old` has books from then on. In one save, for either without the other gives a wrong book. */
+  private drop(acc: AccountState, rows: StoredOp[], old: number): void {
+    const [cuts, caps] = [acc.harvestedCuts ?? [], acc.savingsCuts?.cuts ?? []]
+    const [harvestedCuts, savingsCaps] = [keptCuts(rows, this.registry, old, cuts), keptCaps(rows, old, caps)]
+    if (harvestedCuts.length === cuts.length && savingsCaps.length === caps.length) return
+    Object.assign(acc, { harvestedCuts, booksFloor: Math.max(acc.booksFloor ?? 0, old) }, acc.savingsCuts && { savingsCuts: { ...acc.savingsCuts, cuts: savingsCaps } })
+    this.save()
   }
 
   private async receipts(acc: AccountState, kept: Kept, atBlock: number): Promise<boolean> {

@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { baseRegistry } from '@mamoru/registry'
-import { bringsHarvest, clampHarvested, harvestedOf, unreadHarvests, type HarvestedCut } from '../src/harvested.ts'
-import { clampSavings, savingsOf, type SavingsCuts } from '../src/savings.ts'
+import { bringsHarvest, clampHarvested as clampKept, harvestedOf, keptCuts, unreadHarvests, type HarvestedCut } from '../src/harvested.ts'
+import { clampSavings, keptCaps, savingsOf, type SavingsCuts } from '../src/savings.ts'
 import type { StoredOp } from '../src/state.ts'
 
 const POOL = 'pool:WETH/USDC/500'
@@ -50,8 +50,9 @@ describe('harvestedOf (spec 012 HT5, HRV-R1/R2, HRV-S21, S25)', () => {
 describe('clampHarvested (coordinator, #318): min(harvested, balance) kept, so a dip lowers it for good', () => {
   /** A review here drops nothing of the last BACK blocks. */
   const BACK = 1_000
-  const read = (block: number, WETH?: bigint) => ({ block, old: block - BACK, balances: WETH === undefined ? {} : { WETH } })
-  const clamp = (rows: StoredOp[], block: number, held: bigint | undefined, cuts: HarvestedCut[] = []) => clampHarvested(rows, baseRegistry, read(block, held), cuts)
+  const read = (block: number, WETH?: bigint) => ({ block, balances: WETH === undefined ? {} : { WETH } })
+  const clampHarvested = (rows: StoredOp[], x: ReturnType<typeof read> | { block: number; balances: Record<string, bigint | undefined> }, cuts: HarvestedCut[] = []) => clampKept(rows, baseRegistry, x as ReturnType<typeof read>, keptCuts(rows, baseRegistry, x.block - BACK, cuts))
+  const clamp = (rows: StoredOp[], block: number, held: bigint | undefined, cuts: HarvestedCut[] = []) => clampHarvested(rows, read(block, held), cuts)
   const cut = (block: number, held: bigint) => ({ token: 'WETH', block, held: `${held}` })
   const unread = (n: number, x: Partial<StoredOp> = {}) => op(n, 'harvest', x)
   const sale = (n: number, amountIn: bigint, x: Partial<StoredOp> = {}) => op(n, 'enter_swap', { tokenIn: 'WETH', amountIn: `${amountIn}`, ...x })
@@ -86,7 +87,7 @@ describe('clampHarvested (coordinator, #318): min(harvested, balance) kept, so a
     // A sale that is not read is on its row: its token is known.
     expect(clamp([harvest(1, 10n), sale(2, 4n, { savingsIn: true })], 6, 8n)).toEqual({ harvested: has(6n), cuts: [] })
     // Never of a token the read did not return.
-    for (const balances of [{}, { WETH: undefined }]) expect(clampHarvested([unread(1)], baseRegistry, { ...read(6), balances }).cuts).toEqual([])
+    for (const balances of [{}, { WETH: undefined }]) expect(clampHarvested([unread(1)], { block: 6, balances }).cuts).toEqual([])
   })
   /** The cuts left after reads of these balances. */
   const kept = (rows: StoredOp[], reads: [number, bigint][], from: HarvestedCut[] = []) => reads.reduce((cuts, [block, held]) => clamp(rows, block, held, cuts).cuts, from)
@@ -125,7 +126,7 @@ describe('clampHarvested (coordinator, #318): min(harvested, balance) kept, so a
   })
   test('while it waits the balances stored are those of every token read, for its receipt can name any; each by itself', () => {
     const rows = [unread(1), { ...harvest(2, 0n), facts: { ...harvest(2, 0n).facts!, fees: [{ tokenId: '2', pool: 'pool:USDC/cbBTC/500', fee0: '4', fee1: '4' }] } }]
-    const cutsOf = (rows: StoredOp[], block: number, from: HarvestedCut[] = []) => clampHarvested(rows, baseRegistry, { ...read(block), balances: { USDC: 5n, WETH: 3n, cbBTC: 2n, EURC: 0n } }, from).cuts
+    const cutsOf = (rows: StoredOp[], block: number, from: HarvestedCut[] = []) => clampHarvested(rows, { block, balances: { USDC: 5n, WETH: 3n, cbBTC: 2n, EURC: 0n } }, from).cuts
     const all = [['WETH', '3'], ['cbBTC', '2'], ['EURC', '0']]
     expect(cutsOf(rows, 6).map((c) => [c.token, c.held])).toEqual(all)
     expect(cutsOf(rows, 7, [{ token: 'cbBTC', block: 6, held: '2' }, cut(6, 4n)]).slice(2).map((c) => [c.token, c.held])).toEqual([['WETH', '3'], ['EURC', '0']])
@@ -134,18 +135,18 @@ describe('clampHarvested (coordinator, #318): min(harvested, balance) kept, so a
     // With all of it read, only a balance below the book.
     expect(cutsOf([rows[1]!], 6).map((c) => [c.token, c.held])).toEqual([['cbBTC', '2']])
     // A harvest of a pool nobody expected: 200 held before 500 of principal came in.
-    const dip = clampHarvested([unread(50)], baseRegistry, { ...read(100), balances: { WETH: 0n, cbBTC: 200n } })
+    const dip = clampHarvested([unread(50)], { block: 100, balances: { WETH: 0n, cbBTC: 200n } })
     const btc = { ...harvest(50, 0n), facts: { ...harvest(50, 0n).facts!, fees: [{ tokenId: '2', pool: 'pool:USDC/cbBTC/500', fee0: '0', fee1: '700' }] } }
-    expect(clampHarvested([btc], baseRegistry, { ...read(110), balances: { WETH: 0n, cbBTC: 700n } }, dip.cuts).harvested).toEqual({ cbBTC: { amount: 200n, since: 1050 } })
+    expect(clampHarvested([btc], { block: 110, balances: { WETH: 0n, cbBTC: 700n } }, dip.cuts).harvested).toEqual({ cbBTC: { amount: 200n, since: 1050 } })
   })
 })
 
 const big = (_: string, v: unknown) => (typeof v === 'bigint' ? `${v}` : v)
-/** The blocks of the histories below are this far apart, and no review has books of more than two of them behind the furthest one. */
+/** The blocks of the histories below are this far apart, and what was held is kept for one of them after an op left nothing of it. */
 const STEP = 400
 /**
- * Every way the rows can turn out: each one with no block at each it can be in, each one not read with nothing and with something
- * in its receipt. A savings deposit only at its own block.
+ * The ways the rows can turn out: each one with no block at each of the blocks above it can be in (a savings deposit only at its
+ * own), each one not read with 0 and with 4 in its receipt.
  */
 function* everyWay(rows: StoredOp[], after: ReadonlyMap<string, number>, upTo: number): Generator<StoredOp[]> {
   const i = rows.findIndex((o) => o.block === undefined || (!o.facts && bringsHarvest(o)))
@@ -159,7 +160,7 @@ function* everyWay(rows: StoredOp[], after: ReadonlyMap<string, number>, upTo: n
 }
 
 test('no stored balance is missed: both books are those of every balance there was, wherever an op with no block turns out to be', () => {
-  const n = { reviews: 0, back: 0, unread: 0, lost: 0, absent: 0, ways: 0, capped: 0, shares: 0, dropped: 0, stops: 0, beforeStop: 0, unsplit: 0 }
+  const n = { reviews: 0, back: 0, unread: 0, lost: 0, absent: 0, ways: 0, capped: 0, shares: 0, dropped: 0, refused: 0, stops: 0, beforeStop: 0, unsplit: 0, unknown: 0, compared: 0 }
   const vault = 'vault:gtUSDCp'
   for (let seed = 1; seed <= 500; seed++) {
     let x = seed * 7_919
@@ -175,8 +176,8 @@ test('no stored balance is missed: both books are those of every balance there w
     const every: { block: number; w: bigint; u: bigint; v: bigint }[] = []
     // The newest block read by a review that found the op not in yet: it is in none up to there.
     const after = new Map<string, number>()
-    // Where shares last left with no op to say so.
-    let left = 0
+    // Where shares last left with no op to say so, and the first block a review still has books of.
+    let [left, floor] = [0, 0]
     const books = (rows: StoredOp[], block: number, kept: boolean) => {
       const h = harvestedOf(rows, baseRegistry, block, kept ? cuts : every.map((c) => ({ token: 'WETH', block: c.block, held: `${c.w}` })))
       const v = held[block / STEP]![2]
@@ -219,7 +220,7 @@ test('no stored balance is missed: both books are those of every balance there w
         } else {
           // A withdrawal, split when it was prepared or not.
           const shares = depositing() ? 0n : some() % (v + 1n)
-          const split = rnd(2) ? { savingsOut: { pending: `${out}`, shares: { [vault]: `${shares}` } } } : (n.unsplit++, { savingsUnsplit: { amount: out + shares, usdc: u, vaults: [{ name: vault, shares: v, assets: v }] } })
+          const split = rnd(2) ? { savingsOut: { pending: `${out}`, shares: { [vault]: `${shares}` } } } : (n.unsplit++, { savingsUnsplit: { amount: `${out + shares}`, usdc: `${u}`, vaults: [{ name: vault, shares: `${v}`, assets: `${v}` }] } })
           add(op(here, undefined, { opId: `own-${here}`, kind: 'transfer', ...split }))
           v -= shares
         }
@@ -238,18 +239,26 @@ test('no stored balance is missed: both books are those of every balance there w
       held.push([w, u, v])
       if (!rnd(4)) continue
       // A review can read an older block than the one before it.
-      const block = rnd(4) ? here : Math.max(1, now - 1 - rnd(2)) * STEP
+      const block = rnd(4) ? here : Math.max(1, now - 1 - rnd(4)) * STEP
+      if (block < floor) {
+        n.refused++
+        continue
+      }
       const rows = ops.flatMap(({ o, placed, read, absent }) => (placed <= now ? [{ ...o, facts: read <= now ? o.facts : undefined }] : o.block! <= block && !absent ? [{ ...o, block: undefined, facts: undefined }] : []))
       for (const { o } of ops) if (!rows.some((r) => r.opId === o.opId)) after.set(o.opId, Math.max(block, after.get(o.opId)!))
       const [hw, hu, hv] = held[block / STEP]!
       every.push({ block, w: hw, u: hu, v: hv })
-      const read = { block, old: block - 2 * STEP }
-      const a = clampHarvested(rows, baseRegistry, { ...read, balances: { WETH: hw, USDC: hu } }, cuts)
-      const b = clampSavings(rows, baseRegistry, { ...read, usdc: hu, vaults: [{ name: vault, shares: hv, assets: hv }] }, savings)
+      const old = block - STEP
+      const kept = { cuts: keptCuts(rows, baseRegistry, old, cuts), caps: keptCaps(rows, old, savings?.cuts ?? []) }
+      if (kept.cuts.length + kept.caps.length < cuts.length + (savings?.cuts.length ?? 0)) {
+        floor = Math.max(floor, old)
+        n.dropped++
+      }
+      const a = clampKept(rows, baseRegistry, { block, balances: { WETH: hw, USDC: hu } }, kept.cuts)
+      const b = clampSavings(rows, baseRegistry, { block, usdc: hu, vaults: [{ name: vault, shares: hv, assets: hv }] }, { epoch: '', cuts: kept.caps })
       // What is of a later block is not touched.
       const later = (l: readonly { block: number }[] = []) => JSON.stringify(l.filter((c) => c.block > block))
       expect([later(a.cuts), later(b.cuts.cuts)]).toEqual([later(cuts), later(savings?.cuts)])
-      if (cuts.some((c) => !a.cuts.includes(c)) || savings?.cuts.some((c) => !b.cuts.cuts.includes(c))) n.dropped++
       ;[cuts, savings] = [a.cuts, b.cuts]
       n.reviews++
       if (block < here) n.back++
@@ -261,13 +270,23 @@ test('no stored balance is missed: both books are those of every balance there w
       if (savings.cuts.at(-1)?.shares) n.shares++
       expect(JSON.stringify([a.harvested, b.books.pending, b.books.vaults], big)).toBe(books(rows, block, true))
       same(rows, block, now)
-      for (const way of everyWay(rows, after, block)) same(way, block, now)
-      // As it was, with the absent ones too, at every block a review can still read.
-      for (let b = Math.max(STEP, ...every.map((c) => c.block - 2 * STEP)); b <= here; b += STEP) same(ops.map(({ o }) => o), b, now)
+      // What it says of the vault is all the savings there can be in it, or it says that it does not know. Not of a deposit with no
+      // block, which is in no book until it has one.
+      const known = !b.books.unsplit && !rows.some((o) => o.savings && o.block === undefined)
+      if (b.books.unsplit) n.unknown++
+      for (const way of everyWay(rows, after, block)) {
+        same(way, block, now)
+        if (!known) continue
+        const [most, now_] = [savingsOf(way, baseRegistry, { atBlock: block, cuts: savings }).vaults[vault]?.shares ?? 0n, b.books.vaults[vault]?.shares ?? 0n]
+        if (most > now_) expect([seed, now, block, most]).toEqual([seed, now, block, now_])
+        n.compared++
+      }
+      // As it was, with the absent ones too, at every block that still has books.
+      for (let b = Math.max(STEP, floor); b <= here; b += STEP) same(ops.map(({ o }) => o), b, now)
     }
   }
   // What they went through, so that none of it is said without being there.
-  const least = { reviews: 5_000, back: 1_000, unread: 2_000, lost: 1_500, absent: 500, ways: 40_000, capped: 1_500, shares: 1_000, dropped: 250, stops: 150, beforeStop: 20, unsplit: 100 }
+  const least = { reviews: 5_000, back: 1_000, unread: 2_000, lost: 1_500, absent: 500, ways: 40_000, capped: 1_500, shares: 1_000, dropped: 250, refused: 20, stops: 150, beforeStop: 20, unsplit: 100, unknown: 100, compared: 20_000 }
   for (const [k, m] of Object.entries(least)) expect([k, n[k as keyof typeof n] >= m]).toEqual([k, true])
 }, 60_000)
 
@@ -277,7 +296,7 @@ describe('round 3 (Opus): a stale read never cuts for good', () => {
     expect(harvestedOf([harvest(10, 10n)], baseRegistry, 5)).toEqual({})
   })
   test('a token missing from the balances read grows no cut', () => {
-    expect(clampHarvested([harvest(1, 10n)], baseRegistry, { block: 5, old: 0, balances: {} })).toEqual({ harvested: { WETH: { amount: 10n, since: 1001 } }, cuts: [] })
+    expect(clampKept([harvest(1, 10n)], baseRegistry, { block: 5, balances: {} })).toEqual({ harvested: { WETH: { amount: 10n, since: 1001 } }, cuts: [] })
   })
 })
 

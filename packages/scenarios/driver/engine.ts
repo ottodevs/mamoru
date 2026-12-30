@@ -561,19 +561,16 @@ export type EngineConfig = {
    */
   exitOptIn?: () => boolean
   /**
-   * otto/mamoru#626: reads what the harvests up to `block` brought, before `books`, which are made of it. True while some of it
-   * is not known (`Observation.harvestUnread`): they are then the least there is.
-   */
-  harvestUnread?: (block: bigint) => Promise<boolean>
-  /**
    * The account's books at every review, given the balances and the vaults just read (the operator keeps what a balance below
    * them took off; harvested.ts, savings.ts). Each is clipped to what is held again. Absent: none.
+   * - `unread` (otto/mamoru#626): what some harvest up to `block` brought is not known (`Observation.harvestUnread`): the two
+   *   below are then the least there is.
    * - `harvested` (otto/mamoru#107, spec 012 HRV-R1): the harvested volatile not sold yet, per token (`Observation.harvested`).
    *   Null: not known, set as absent so nothing is sold.
    * - `savings` (otto/mamoru#413, spec 012 savings-layer.md; `Observation.savings`). Undefined: none (Monad). Null: not known
    *   (`Observation.savingsUnknown`, otto/mamoru#626).
    */
-  books?: (balances: Observation['balances'], vaults: Observation['vaults'], block: bigint) => { harvested: Observation['harvested'] | null; savings?: Observation['savings'] | null }
+  books?: (balances: Observation['balances'], vaults: Observation['vaults'], block: bigint) => Promise<{ unread?: boolean; harvested: Observation['harvested'] | null; savings?: Observation['savings'] | null }>
   /**
    * otto/mamoru#618 (spec 020): what the operator's book says is left to buy of the token the policy holds, for this very
    * observation (its savings books included). Asked last, only for a policy with `hold`; a throw means nothing is bought in
@@ -1239,10 +1236,10 @@ export class Engine {
     const cap = await this.cfg.cap?.(obs.block.number)
     const weekAgo = obs.block.timestamp - 7n * 86_400n
     const recent = this.reranges.filter((r) => r.at > weekAgo)
-    obs = { ...obs, lastRerangeAt: this.lastRerangeAt, ...(recent.length ? { recentReranges: recent } : {}), ...this.cfg.peerPositions?.(), ...shadowInputsOf(this.cfg.policy, this.cfg), ...(cap ? { cap: { ...cap, reinvestUsdc: this.reinvestOf(obs) } } : {}), ...(this.cfg.exitOptIn?.() === true ? { exitOptIn: true } : {}), ...((await this.cfg.harvestUnread?.(obs.block.number)) === true ? { harvestUnread: true } : {}) }
-    // otto/mamoru#107, #413: read after the balances and vaults they are kept within, and after the harvests they are made of.
-    const { harvested, savings } = this.cfg.books?.(obs.balances, obs.vaults, obs.block.number) ?? {}
-    obs = { ...obs, ...harvestedObs(harvested, obs.balances), ...(savings === null ? { savingsUnknown: true } : savings ? { savings } : {}) }
+    obs = { ...obs, lastRerangeAt: this.lastRerangeAt, ...(recent.length ? { recentReranges: recent } : {}), ...this.cfg.peerPositions?.(), ...shadowInputsOf(this.cfg.policy, this.cfg), ...(cap ? { cap: { ...cap, reinvestUsdc: this.reinvestOf(obs) } } : {}), ...(this.cfg.exitOptIn?.() === true ? { exitOptIn: true } : {}) }
+    // otto/mamoru#107, #413: read after the balances and vaults they are kept within.
+    const { unread, harvested, savings } = (await this.cfg.books?.(obs.balances, obs.vaults, obs.block.number)) ?? {}
+    obs = { ...obs, ...(unread ? { harvestUnread: true } : {}), ...harvestedObs(harvested, obs.balances), ...(savings === null ? { savingsUnknown: true } : savings ? { savings } : {}) }
     if (this.cfg.policy.hold && this.cfg.hold) {
       try {
         const hold = await this.cfg.hold(obs)

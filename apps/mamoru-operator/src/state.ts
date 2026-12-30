@@ -211,9 +211,9 @@ export type AccountState = {
   harvestedCut?: Record<string, { since: number; cut: string }>
   /** otto/mamoru#413: what reads with a balance below the savings books took off (savings.ts clampSavings). */
   savingsCuts?: SavingsCuts
-  /** otto/mamoru#626: the furthest block a review made both books at (written with the next save: one that drops a cut is), and since when (ms) none could, `told` once alerted (harvest-reads.ts). */
-  booksBlock?: number
-  booksUnmade?: { since: number; told?: true }
+  /** otto/mamoru#626 (harvest-reads.ts): the first block both books can be made at, since a cut or a cap was dropped, and since when (ms) none could be, `told` when it was last an alert. */
+  booksFloor?: number
+  booksUnmade?: { since: number; told?: number }
   /** otto/mamoru#618 (spec 020): what is left to buy of the token its policy holds (hold-book.ts). Absent: never on such a policy. */
   holdBook?: HoldBook
   /** Spec 006: the cap (base units) the account's current grants were sized for, from its last confirmed activation or renewal. Absent: LIVE_CAP_USDC. */
