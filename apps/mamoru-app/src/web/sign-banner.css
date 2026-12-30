@@ -20,9 +20,10 @@
 [data-opens] .sign-btn::before, [data-opens] .sign-btn::after { content: none; }
 [data-opens] .k-f { box-shadow: 0 var(--deep) 0 #000; transition: transform var(--t-back) var(--e-back), box-shadow var(--t-back) var(--e-back); }
 .k-hit { position: absolute; inset: -1.5px; z-index: 2; }
-/* The face goes up under a mouse and down under a finger. What takes the tap covers where it was, so it is let go over the same one. */
-.sign-band[data-opens]:hover .k-hit { inset: -1.5px -4.5px -4.5px -1.5px; }
-.sign-band[data-opens] .sign-btn:active .k-hit { inset: -8px -4.5px -4.5px -8px; }
+/* The face goes up under a mouse and down under a finger. What takes the tap covers its shadow and wherever it was, so it is let
+   go over the same one. */
+.sign-band[data-opens] .k-hit { inset: -1.5px -7.5px -7.5px -1.5px; }
+.sign-band[data-opens] .sign-btn:active .k-hit { inset: -8px -7.5px -7.5px -8px; }
 [data-opens] .sign-btn:focus-visible { outline: none; }
 [data-opens] .sign-btn:focus-visible .k-hit { outline: 2px solid var(--color-emerald); outline-offset: 6px; }
 @media (hover: hover) and (pointer: fine) {
@@ -37,6 +38,7 @@
   .sign-band[data-opens]::before, .sign-band[data-opens] .sign-face, [data-opens] .sign-btn .k-f { transition: none !important; }
   .sign-band[data-opens]:hover::before { transform: translate(4px, 4px); }
   .sign-band[data-opens]:hover .sign-face, .sign-band[data-opens]:has(.sign-btn:active) .sign-face, [data-opens]:hover .sign-btn:not(:disabled, :active) .k-f { transform: none; }
+  [data-opens]:hover .sign-btn:not(:disabled, :active) .k-f { box-shadow: 0 var(--deep) 0 var(--color-emerald); }
 }
 @media (max-width: 759px) {
   .sign-band { margin: 0 0 14px; }

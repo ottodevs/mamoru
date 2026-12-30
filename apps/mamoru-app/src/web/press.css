@@ -20,8 +20,11 @@ html {
   /* Inherited, so a button that starts with `all: unset` has it too. */
   -webkit-tap-highlight-color: transparent;
 }
-html :is(.act, .cta, .chipbtn, .ob-btn, .xfer-close, .log-out, .tr-btn, .tr-rep, .tr-pill, .tr-x, .tr-eye, .tr-tabs button, .hist-chips button, .wc-sw > button, .hist-dl, .approve-later) {
+/* Two quick taps are two taps, not a zoom. `:root` as well: many start with `all: unset`. The seal is dragged, and says so itself. */
+html:root :is(button, summary):where(:not(.ink-seal)) {
   touch-action: manipulation;
+}
+html :is(.act, .cta, .chipbtn, .ob-btn, .xfer-close, .log-out, .tr-btn, .tr-rep, .tr-pill, .tr-x, .tr-eye, .tr-tabs button, .hist-chips button, .wc-sw > button, .hist-dl, .approve-later) {
   user-select: none;
   -webkit-user-select: none;
 }
@@ -55,7 +58,7 @@ html :is(.act, .cta, .chipbtn, .ob-btn, .approve-later, .log-out, .tr-rep, .tr-p
 :is(.act, .cta, .chipbtn, .ob-btn, .approve-later, .log-out, .tr-rep, .tr-pill, .tr-btn):active::after {
   content: '';
   position: absolute;
-  inset: -5px 0 0;
+  inset: -5px -2px 0;
 }
 :is(.act:not(.quiet), .cta, .ob-btn.solid):not(:disabled):active {
   background: var(--color-emerald);
