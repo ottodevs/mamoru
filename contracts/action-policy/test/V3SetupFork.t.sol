@@ -234,6 +234,11 @@ abstract contract V3SetupBase is Test {
     address attacker = makeAddr("attacker");
     uint256 nowTs;
 
+    /// The contract under test. V5SetupFork.t.sol overrides it: V5's ABI is a superset of V3's.
+    function _newPolicy(bytes memory args) internal virtual returns (MamoruActionPolicyV3) {
+        return MamoruActionPolicyV3(deployCode("MamoruActionPolicyV3.sol:MamoruActionPolicyV3", args));
+    }
+
     function _deployCommon() internal {
         gasPolicy = deployCode("out/MamoruGasPolicy.sol/MamoruGasPolicy.json");
         setupInit = new SetupInit(SMART_SESSION);
@@ -569,9 +574,7 @@ abstract contract BaseV3Fixture is V3SetupBase {
         vm.createSelectFork(vm.envOr("BASE_FORK_RPC_URL", string("https://mainnet.base.org")), FORK_BLOCK);
         address[] memory vaults = new address[](2);
         (vaults[0], vaults[1]) = (GT_USDCP, WA_BAS_USDC);
-        v3 = new MamoruActionPolicyV3(
-            SMART_SESSION, NPM, ROUTER, FACTORY, GUARDIAN, vaults, TOKEN_MESSENGER, USDC, DOMAIN_MONAD
-        );
+        v3 = _newPolicy(abi.encode(SMART_SESSION, NPM, ROUTER, FACTORY, GUARDIAN, vaults, TOKEN_MESSENGER, USDC, DOMAIN_MONAD));
         _deployCommon();
     }
 
@@ -641,7 +644,7 @@ contract V3SetupGasBase is BaseV3Fixture {
         _measure("Base: T0 V3-shaped 9 (Uniswap only), V3", _uniNine(), 2, true);
     }
 
-    function test_gas_t0Parity_uniswapNine_V2() public {
+    function test_gas_t0Parity_uniswapNine_V2() public virtual {
         // Harness check: the same 9 with V2 in the policy's place, as T0 ran them (T0: 13,053,503 / 15,338,113). The
         // grants only use selectors V2 and V3 share, and V2's Init is the same encoding.
         v3 = MamoruActionPolicyV3(
@@ -902,8 +905,8 @@ contract V3SetupGasMonad is V3SetupBase {
 
     function setUp() public {
         vm.createSelectFork(vm.envOr("MONAD_FORK_RPC_URL", string("https://rpc.monad.xyz")), FORK_BLOCK);
-        v3 = new MamoruActionPolicyV3(
-            SMART_SESSION, NPM, ROUTER, FACTORY, address(0x6A2d1A9), new address[](0), address(0), address(0), 0
+        v3 = _newPolicy(
+            abi.encode(SMART_SESSION, NPM, ROUTER, FACTORY, address(0x6A2d1A9), new address[](0), address(0), address(0), uint32(0))
         );
         _deployCommon();
         // DeployMonad.s.sol (PR #139) raises the ring to 1,800 before any enable; the fork block predates it.
@@ -971,7 +974,7 @@ contract V3SetupModeBase is BaseV3Fixture {
 
     /// A perWindow the pool's in-band depth cannot cover: refused at a normal enable (M-5), accepted in setup mode,
     /// and then every swap is refused until a renewal, because the deferred M-5 runs at the first priced use.
-    function test_setupModeDefersM5ToFirstUse() public {
+    function test_setupModeDefersM5ToFirstUse() public virtual {
         Pool memory p = _eth();
         p.perWindow = type(uint128).max / 2;
         p.total = type(uint128).max / 2;
@@ -986,7 +989,7 @@ contract V3SetupModeBase is BaseV3Fixture {
     }
 
     /// A normal config in setup mode: the first swap runs the deferred checks, passes, and clears them.
-    function test_setupModePassesAtFirstUseWhenLiveStateIsFine() public {
+    function test_setupModePassesAtFirstUseWhenLiveStateIsFine() public virtual {
         _init(bytes32(uint256(1)), abi.encode(uint256(3), _initOf(_eth())));
         uint256 g = gasleft();
         assertEq(_swapCheck(bytes32(uint256(1)), 100e6), 0, "first swap: deferred checks pass");
@@ -1063,7 +1066,7 @@ contract V3SetupModeBase is BaseV3Fixture {
 
     /// While the deferred checks fail (perWindow over the pool's depth): swap, mint and increase are refused; decrease
     /// and collect of an admitted position pass (exits are never locked, LeftClaw M-6).
-    function test_deferredRefusesSwapMintIncreaseNeverExits() public {
+    function test_deferredRefusesSwapMintIncreaseNeverExits() public virtual {
         _setupInit(bytes32(uint256(1)), _cfg(type(uint128).max / 2));
         (uint256 tokenId, uint128 liq) = _ownerMint();
         assertEq(_swapCheck(bytes32(uint256(1)), 100e6), 1, "swap waits");
@@ -1081,7 +1084,7 @@ contract V3SetupModeBase is BaseV3Fixture {
     }
 
     /// When the live state is fine: the first mint runs the deferred checks and clears them; increase then passes.
-    function test_firstMintClearsDeferralThenIncreasePasses() public {
+    function test_firstMintClearsDeferralThenIncreasePasses() public virtual {
         _setupInit(bytes32(uint256(1)), _cfg(300e6));
         (uint256 tokenId,) = _ownerMint();
         uint256 g = gasleft();

@@ -1,9 +1,9 @@
 // otto/mamoru#401: what a remote Safe's MamoruActionPolicyV3 checks at its first swap or mint, read the same way.
 import { describe, expect, test } from 'bun:test'
 import type { Address } from 'viem'
-import { V4_POOLS_MONAD, liveWmonUsdcMonadV6, v4BudgetCaps } from '@mamoru/policy'
+import { V4_POOLS_MONAD, liveWmonUsdcMonadV6, liveWmonUsdcMonadV7, v4BudgetCaps } from '@mamoru/policy'
 import { sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
-import { V4_DEPTH_MULTIPLE, V4_MAX_DEPTH_STEPS, depthShortOf, fitRemoteCap, readPoolDepth, v4OpRoom, type DepthClient } from '../src/remote-depth.ts'
+import { V4_DEPTH_MULTIPLE, V4_MAX_DEPTH_STEPS, depthShortOf, fitRemoteCap, readPoolDepth, v4OpRoom, type DepthClient, REMOTE_DEPTH_FIT_V5_BPS } from '../src/remote-depth.ts'
 
 const POLICY = '0x00000000000000000000000000000000000000a3' as Address
 const ACCOUNT = '0x5A7E000000000000000000000000000000000055' as Address
@@ -75,6 +75,15 @@ describe("a new remote Safe's cap fits its pool (otto/mamoru#401)", () => {
     expect(windowAt(c + 1n) > 3_700_000_000n).toBe(true)
     expect(fitRemoteCap(5_000_000_000n, 40_000_000_000n, windowAt)).toBe(5_000_000_000n)
     expect(fitRemoteCap(5_000_000_000n, 0n, windowAt)).toBe(0n)
+  })
+
+  // otto/mamoru#410: at the median depth of 28 days, and at its 1st percentile. 449 USDC still goes in at both.
+  test('on V5 its budget of 1.5x the cap fits the whole depth: 4,115 USDC deep, a cap of 2,743.33; 1,561, one of 1,040.66', () => {
+    const v7 = (c: bigint) => v4BudgetCaps(liveWmonUsdcMonadV7, c)[V4_POOLS_MONAD.growth.caps.budgetWindow]!
+    expect(v7(1_000_000_000n)).toBe(1_500_000_000n)
+    expect(fitRemoteCap(5_000_000_000n, 4_115_000_000n, v7, REMOTE_DEPTH_FIT_V5_BPS)).toBe(2_743_333_333n)
+    expect(fitRemoteCap(5_000_000_000n, 1_561_000_000n, v7, REMOTE_DEPTH_FIT_V5_BPS)).toBe(1_040_666_666n)
+    expect(fitRemoteCap(449_000_000n, 1_561_000_000n, v7, REMOTE_DEPTH_FIT_V5_BPS)).toBe(449_000_000n)
   })
 })
 

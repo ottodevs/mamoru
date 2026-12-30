@@ -66,7 +66,8 @@ describe('the V4 session', () => {
       expect(oneAuthV4Deployment(r), r.chain).toEqual(t8)
       for (const a of t7) expect(r.entries.some((e) => e.address === a), `${r.chain} ${a}`).toBe(false)
       expect(r.entries.some((e) => e.name === 'MamoruRegistry'), r.chain).toBe(false)
-      expect(r.undeployed, r.chain).toEqual([])
+      // Nothing of this stack waits for a deployment (MamoruActionPolicyV5, #410, is another contract).
+      expect(r.undeployed.filter((n) => n !== 'MamoruActionPolicyV5'), r.chain).toEqual([])
     }
     // A1's deploy script predicts none of T7's addresses: T8 lands at new ones.
     for (const a of t7) expect(script.includes(a)).toBe(false)

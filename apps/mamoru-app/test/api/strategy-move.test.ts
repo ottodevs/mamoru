@@ -124,6 +124,13 @@ describe('one signature (ST-03, HB-03)', () => {
   }
 })
 
+test('an account on v10 (v8 on MamoruActionPolicyV5, otto/mamoru#410) chooses it the same way', async () => {
+  runs = 'conservador-live-v10'
+  const tx = await asked()
+  expect((await send(signed(K1, tx))).status).toBe(200)
+  expect((await view()).choice).toMatchObject(HOLD)
+})
+
 describe('who may (H-12, ST-16, ST-17)', () => {
   test('the flag, the policy the account runs, the policy asked for and a session', async () => {
     const tx = await asked()

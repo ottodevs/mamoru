@@ -219,6 +219,11 @@ export type PolicyVersion = {
   session: {
     validitySeconds: number
     renewalWindowSeconds: number
+    /**
+     * otto/mamoru#410: the seconds each pool's budget refills over (MamoruActionPolicy.Init.budgetWindow), signed into every
+     * Init of this policy. Absent: BUDGET_WINDOW_SECONDS, a day (v4-grants.ts), and the policy hashes as before.
+     */
+    budgetWindowSeconds?: number
     caps: CapFormula[]
     grants: GrantTemplate[]
   }
@@ -318,9 +323,10 @@ export type PolicyVersion = {
     /**
      * otto/mamoru#151: which MamoruActionPolicy contract `address` is. 2 = MamoruActionPolicyV2 (increase, the guardian
      * pause, the swap deadline): the engine reads `isPaused` before it prepares an op and waits (POLICY_PAUSED) instead
-     * of sending one the policy refuses. Absent: the deployed V1, which has no pause.
+     * of sending one the policy refuses. Absent: the deployed V1, which has no pause. 5 = MamoruActionPolicyV5
+     * (otto/mamoru#410): V3 with a bound on each priced op against the pool's depth.
      */
-    contractVersion?: 2 | 3 | 4
+    contractVersion?: 2 | 3 | 4 | 5
     /**
      * otto/mamoru#293 (contractVersion 4): each pool's TWAP windows as MamoruRegistry states them (V4 reads them per pool
      * at every use). Absent for a pool: `execution.twapWindowSeconds` and `twapShortWindowSeconds`, as before.
@@ -331,6 +337,11 @@ export type PolicyVersion = {
      * policy of every `requiresPauseGate` grant. Never a registry entry or a constant (same discipline as `address`).
      */
     pauseGate?: Address
+    /**
+     * otto/mamoru#410: the policy `pauseGate` answers for, its `ACTION_POLICY()` as read on chain. Needed with
+     * contractVersion 5: no approval is built on V5 with a gate bound to another policy, or to one nobody read.
+     */
+    pauseGateOf?: Address
   }
 }
 

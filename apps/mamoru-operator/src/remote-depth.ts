@@ -14,6 +14,7 @@ const POOL_ABI = parseAbi([
   'function slot0() view returns (uint160 sqrtPriceX96, int24 tick, uint16 observationIndex, uint16 observationCardinality, uint16 observationCardinalityNext, uint8 feeProtocol, bool unlocked)',
   'function liquidity() view returns (uint128)',
   'function tickSpacing() view returns (int24)',
+  'function observe(uint32[] secondsAgos) view returns (int56[] tickCumulatives, uint160[] secondsPerLiquidityCumulativeX128s)',
   'function ticks(int24 tick) view returns (uint128 liquidityGross, int128 liquidityNet, uint256 feeGrowthOutside0X128, uint256 feeGrowthOutside1X128, int56 tickCumulativeOutside, uint160 secondsPerLiquidityOutsideX128, uint32 secondsOutside, bool initialized)',
 ])
 
@@ -75,6 +76,12 @@ export async function depthShortOf(client: DepthClient, policy: Address, account
 
 /** Share of the pool's depth a new remote Safe's daily budget may take: the check runs at its first swap, days later maybe. */
 export const REMOTE_DEPTH_FIT_BPS = 5_000n
+/**
+ * otto/mamoru#410: the same for a Safe on MamoruActionPolicyV5, which has no such check: here it bounds what a stolen key can
+ * do, not what V3 would refuse. The budget is what pays for moving a thin pool (SECURITY.md "The walk"), so it is at most the
+ * whole depth of the band when the approval is prepared.
+ */
+export const REMOTE_DEPTH_FIT_V5_BPS = 10_000n
 
 /**
  * The largest cap at most `cap` whose daily budget (`windowAt(c)`, linear in the cap: the signed formulas) fits
@@ -97,7 +104,7 @@ export function fitRemoteCap(cap: bigint, depth: bigint, windowAt: (cap: bigint)
 export const V4_DEPTH_MULTIPLE = 20n
 /** MamoruV4Helper.MAX_DEPTH_STEPS: V4's depth walk stops after this many tick boundaries per direction. */
 export const V4_MAX_DEPTH_STEPS = 64
-/** Share of V4's per-op bound the engine sizes to: the depth is read before inclusion and the value at the band edge. */
+/** Share of V4's and V5's per-op bound the engine sizes to: the depth is read before inclusion and the value at the band edge. */
 export const OP_ROOM_BPS = 8_000n
 
 /**
@@ -107,4 +114,20 @@ export const OP_ROOM_BPS = 8_000n
 export async function v4OpRoom(client: DepthClient, pool: DepthPool, band: number, in1: boolean, blockNumber?: bigint): Promise<bigint> {
   const depth = await readPoolDepth(client, pool, band, in1, blockNumber, V4_MAX_DEPTH_STEPS)
   return (depth * OP_ROOM_BPS) / (10_000n * V4_DEPTH_MULTIPLE)
+}
+
+const V5_ABI = parseAbi(['function opRoom(address account, address pool) view returns (uint256 down, uint256 up, uint256 provide)'])
+
+/**
+ * otto/mamoru#410: the same under MamoruActionPolicyV5, asked of the policy itself for this account: `opRoom` is what one
+ * more priced call may be worth now with every limit in it (the depth, what the account moved in this timestamp and in the
+ * last long window, the day's budget, the approval's total), and 0 when it would refuse any size. By kind of op: `room` for
+ * a buy (the savings asset sold), `sale` for a swap back into it, `provide` for a mint or increase. With OP_ROOM_BPS of
+ * margin. Per account and at `blockNumber`: an account's own decrease changes it, so it is never shared nor kept.
+ */
+export async function v5OpRoom(client: DepthClient, policy: Address, account: Address, pool: DepthPool, in1: boolean, blockNumber?: bigint): Promise<{ room: bigint; sale: bigint; provide: bigint }> {
+  const at = blockNumber === undefined ? {} : { blockNumber }
+  const [down, up, provide] = (await client.readContract({ address: policy, abi: V5_ABI, functionName: 'opRoom', args: [account, pool.address], ...at })) as readonly [bigint, bigint, bigint]
+  const cut = (x: bigint) => (x * OP_ROOM_BPS) / 10_000n
+  return { room: cut(in1 ? up : down), sale: cut(in1 ? down : up), provide: cut(provide) }
 }

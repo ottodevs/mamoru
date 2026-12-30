@@ -4,18 +4,18 @@
 // which positions the policy admitted. `prepareCalls`/`withAdmission` are private; reached with a cast, like
 // engine-v4-bounds.test.ts.
 import { describe, expect, test } from 'bun:test'
-import { decodeFunctionData, encodeFunctionResult, toFunctionSelector, zeroAddress, type Hex } from 'viem'
+import { decodeFunctionData, encodeFunctionData, encodeFunctionResult, keccak256, toFunctionSelector, zeroAddress, type AbiFunction, type Hex } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { ReasonError, type Address } from '@mamoru/domain'
 import type { Observation, Proposal } from '@mamoru/decide'
-import { POLICIES, computeCaps, conservadorLabV4, conservadorLabV5, conservadorLiveV5, grantKeyFor, instantiateGrant, retargetToPolicy, withActionPolicy, V4_POOLS, type PolicyVersion, type SessionGrant } from '@mamoru/policy'
+import { POLICIES, computeCaps, conservadorLabV4, conservadorLabV5, conservadorLabV7, conservadorLiveV5, conservadorLiveV7, grantKeyFor, instantiateGrant, retargetToPolicy, withActionPolicy, V4_POOLS, type PolicyVersion, type SessionGrant } from '@mamoru/policy'
 import { precheck, SessionLedger } from '@mamoru/account/precheck'
 import { executeCallData, useModeSignature } from '@mamoru/account/sessions'
 import { convertKey } from '../../decide/src/rerange/index.ts'
-import { address, entry, erc20Abi, mamoruActionPolicyV2Abi, swapRouter02Abi, baseRegistry } from '@mamoru/registry'
+import { address, entry, erc20Abi, erc4626Abi, mamoruActionPolicyV2Abi, nonfungiblePositionManagerAbi, swapRouter02Abi, tokenMessengerV2Abi, baseRegistry } from '@mamoru/registry'
 import type { Execution } from '@mamoru/account/safe'
 import { FakeChain, Revert } from '../../rpc/test/fake-chain.ts'
-import { Engine, V4_SWAP_SIZE_DOWN_STEPS, type EngineSession } from './engine.ts'
+import { Engine, V4_SWAP_SIZE_DOWN_STEPS, assertDecreaseAlone, type EngineSession } from './engine.ts'
 
 const ACCOUNT = '0x00000000000000000000000000000000000000aa' as Address
 const POOL = 'pool:USDC/cbBTC/500'
@@ -233,3 +233,104 @@ describe('v5 converts go through the merged manage-any session (#189)', () => {
   })
 })
 
+// MamoruActionPolicyV5 measures the pool before the batch runs. The contract's side, through the EntryPoint, is
+// contracts/action-policy/test/V5SetupFork.t.sol (V5DecreaseThenSwapBase).
+describe('MamoruActionPolicyV5 (otto/mamoru#410): a decrease and a swap never share an operation', () => {
+  const call = (signature: string) => ({ callData: `${toFunctionSelector(signature)}${'00'.repeat(64)}` as Hex })
+  const DECREASE = call('function decreaseLiquidity((uint256,uint128,uint256,uint256,uint256))')
+  const COLLECT = call('function collect((uint256,address,uint128,uint128))')
+  const SWAPS = ['exactInputSingle((address,address,uint24,address,uint256,uint256,uint160))', 'exactInput((bytes,address,uint256,uint256))', 'exactOutputSingle((address,address,uint24,address,uint256,uint256,uint160))', 'exactOutput((bytes,address,uint256,uint256))', 'multicall(uint256,bytes[])', 'multicall(bytes[])'].map((s) => call(`function ${s}`))
+
+  const deadline = (calls: Hex[]) => ({ callData: encodeFunctionData({ abi: swapRouter02Abi, functionName: 'multicall', args: [1_790_002_000n, calls] }) })
+  test('the empty deadline call is not a swap; the same call with anything in it is', () => {
+    assertDecreaseAlone([deadline([]), DECREASE, COLLECT])
+    assertDecreaseAlone([DECREASE, deadline([])])
+    expect(() => assertDecreaseAlone([DECREASE, deadline([SWAPS[0]!.callData])])).toThrow('the swap is sent after it')
+    expect(() => assertDecreaseAlone([DECREASE, { callData: `${deadline([]).callData}00` }])).toThrow('the swap is sent after it')
+    expect(() => assertDecreaseAlone([deadline([]), SWAPS[0]!, DECREASE])).toThrow('the swap is sent after it')
+  })
+
+  test('every swap the router has, in either order; each on its own, and a decrease with its collect, go', () => {
+    for (const swap of SWAPS) {
+      expect(() => assertDecreaseAlone([DECREASE, COLLECT, swap])).toThrow('the swap is sent after it')
+      expect(() => assertDecreaseAlone([swap, DECREASE])).toThrow('the swap is sent after it')
+      assertDecreaseAlone([COLLECT, swap])
+    }
+    assertDecreaseAlone([DECREASE, COLLECT])
+  })
+
+  test('prepareCalls holds a V5 batch to it, and no other version\'s', async () => {
+    const mixed = { calls: [{ target: ACCOUNT, value: 0n, ...DECREASE }, { target: ACCOUNT, value: 0n, ...SWAPS[0]! }], expiresAt: null }
+    const prepare = (policy: PolicyVersion) =>
+      withEngine(policy, async (e) => {
+        const x = e as unknown as { prepareCallsOf: () => Promise<unknown>; prepareCalls: (...a: unknown[]) => Promise<unknown> }
+        x.prepareCallsOf = async () => mixed
+        return x.prepareCalls({}, 1n, 1n, session('manage-any'))
+      })
+    const on5 = withActionPolicy(conservadorLabV5, POLICY_V2, Object.values(V4_POOLS), { contractVersion: 5 })
+    await expect(prepare(on5)).rejects.toThrow('SESSION_ACTION_POLICY_MISMATCH')
+    expect(await prepare(V5)).toEqual(mixed)
+  })
+
+  // The guard throws and nothing plans again, so no kind may ever trip it: an account whose decrease does not prepare cannot
+  // leave its positions through the session. Each kind with the calls it makes, under the grants its account signs.
+  test('every kind of proposal prepares under V5, with a swap and a decrease never together', async () => {
+    const VAULT = 'vault:gtUSDCp'
+    const REMOTE = '0x5a7e000000000000000000000000000000000143' as Address
+    const vault = entry(VAULT, baseRegistry)
+    // The fake vault's code is not the pinned one: this registry pins the fake's.
+    const registry = { ...baseRegistry, entries: baseRegistry.entries.map((e) => (e.name === VAULT ? { ...e, codeHash: keccak256('0x6001') } : e)) }
+    // The last policy with every kind in it: vaults, three pools and the bridge to the remote Safe.
+    const policy = withActionPolicy(conservadorLabV7, POLICY_V2, Object.values(V4_POOLS), { contractVersion: 5 })
+    const caps = computeCaps(conservadorLiveV7, 10_000n * 1_000_000n, { USDT: { num: 1n, den: 1n }, cbBTC: { num: 1n, den: 100_000n }, WETH: { num: 1n, den: 3_000n } })
+    const granted = (key: string): EngineSession => {
+      const g = instantiateGrant(conservadorLiveV7, key, { account: ACCOUNT, sessionKey: sessionKey.address, chainId: 8453, salt: `0x${'03'.repeat(32)}`, validAfter: 0, validUntil: 2_000_000_000, caps, remoteAccount: REMOTE })
+      return { name: key, grant: g.requiresPauseGate ? g : retargetToPolicy(g, POLICY_V2), permissionId: keccak256(`0x${Buffer.from(key).toString('hex')}`) }
+    }
+    const key = `manage-any:${POOL}` as const
+    const SWAP = ['multicall', 'approve', 'exactInputSingle']
+    const OUT = ['decreaseLiquidity', 'collect']
+    const kinds: Record<Proposal['kind'], [p: Proposal, calls: string[]][]> = {
+      enter_swap: [
+        [{ kind: 'enter_swap', grant: key as never, pool: POOL, tokenIn: 'USDC', tokenOut: 'cbBTC', fee: 500, amountIn: 1_000_000n }, SWAP],
+        [{ kind: 'enter_swap', grant: key as never, pool: POOL, tokenIn: 'cbBTC', tokenOut: 'USDC', fee: 500, amountIn: 50_000n }, SWAP],
+      ],
+      enter_mint: [[{ kind: 'enter_mint', grant: key, pool: POOL, tickLower: -600, tickUpper: 600, amount0Desired: 1_000_000n, amount1Desired: 1_000_000n }, ['approve', 'approve', 'mint']]],
+      increase_liquidity: [[increase(7n), ['approve', 'approve', 'increase']]],
+      rerange: [[{ kind: 'rerange', grant: key, pool: POOL, tokenId: 7n, liquidity: 1n, why: 'out', tickLower: -600, tickUpper: 600 }, [...OUT, 'burn']]],
+      reduce: [
+        [{ kind: 'reduce', grant: key, pool: POOL, tokenId: 7n, liquidity: 10n }, OUT],
+        [{ kind: 'reduce', grant: key, pool: POOL, tokenId: 7n, liquidity: 10n ** 30n, burn: true }, [...OUT, 'burn']],
+      ],
+      harvest: [[{ kind: 'harvest', grant: key, pool: POOL, tokenId: 7n, fees0: 1n, fees1: 1n, convert: null }, ['collect']]],
+      vault_deposit: [[{ kind: 'vault_deposit', grant: `vault-supply:${VAULT}`, bucket: 'stables', pool: VAULT, vault: VAULT, assets: 1_000_000n }, ['approve', 'deposit']]],
+      vault_redeem: [[{ kind: 'vault_redeem', grant: `vault-supply:${VAULT}`, bucket: 'stables', pool: VAULT, vault: VAULT, shares: 10n ** 18n, assets: 1_000_000n }, ['redeem']]],
+      bridge_out: [[{ kind: 'bridge_out', grant: 'bridge-out', bucket: 'growth', chainId: 143, pool: 'pool:WMON/USDC/3000', amount: 1_000_000n }, ['approve', 'depositForBurn']]],
+    }
+    const names = [swapRouter02Abi, erc20Abi, nonfungiblePositionManagerAbi, mamoruActionPolicyV2Abi, erc4626Abi, tokenMessengerV2Abi].flatMap((abi) => (abi as readonly { type: string; name?: string }[]).filter((x) => x.type === 'function')) as AbiFunction[]
+    const nameOf = (c: Execution) => names.find((f) => c.callData.startsWith(toFunctionSelector(f)))?.name
+
+    const chain = new FakeChain()
+    chain.code.set(ACCOUNT.toLowerCase(), '0x6001')
+    chain.code.set(vault.address.toLowerCase(), '0x6001')
+    chain.contracts.set(vault.address.toLowerCase(), (data: Hex) => encodeFunctionResult({ abi: erc4626Abi, functionName: decodeFunctionData({ abi: erc4626Abi, data }).functionName, result: 10n ** 18n } as never))
+    policyAt(chain, { admitted: new Set([7n]), paused: false })
+    chain.addPosition(ACCOUNT, 7n, POOL)
+    const rpc = chain.serve()
+    try {
+      const e = new Engine(
+        { mode: 'live', chainId: 8453, signingChainIds: [8453], rpcUrl: rpc.url, bundlerUrl: 'http://127.0.0.1:9/', policy, registry, account: ACCOUNT, sessionKey, nonceLane: 0, depositsAfter: 800n, historyFromBlock: 800n, sessions: [granted('bridge-out')] },
+        { waitBlock: async () => {} },
+      )
+      for (const [kind, cases] of Object.entries(kinds)) {
+        for (const [p, calls] of cases) {
+          expect(p.kind as string).toBe(kind)
+          const out = await prepare(e, p, granted(p.grant))
+          expect({ kind, calls: out.calls.map(nameOf) }).toEqual({ kind, calls })
+        }
+      }
+    } finally {
+      rpc.stop()
+    }
+  })
+})

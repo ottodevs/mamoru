@@ -363,7 +363,9 @@ export function allocate(obs: Observation, policy: PolicyVersion, unsafeDeposit:
       }
       // otto/mamoru#410: no larger than one op the action policy lets through (V4 I2: the pool's band depth over
       // DEPTH_MULTIPLE); the rest of the bucket goes in at later reviews, as increases of the same position.
-      const opRoom = obs.opRoom?.find((x) => x.pool === pool.name)?.room
+      // V5's room for a mint is never over the one for the swap before it, so it sizes both.
+      const rooms = obs.opRoom?.find((x) => x.pool === pool.name)
+      const opRoom = rooms?.provide ?? rooms?.room
       if (opRoom !== undefined && opRoom < size) {
         size = opRoom < entryMin ? 0n : opRoom
         if (size === 0n) {

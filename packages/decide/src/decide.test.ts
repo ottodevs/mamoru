@@ -459,6 +459,11 @@ describe('each priced op fits the per-op room the policy allows', () => {
     expect(fitOpRoom(mint, monadObs({ ...base, opRoom: room(5_000_000n) }), 'USDC', floors)).toBeNull()
     // Even one that fits: a pool that thin takes no op until it refills.
     expect(fitOpRoom({ ...sale, amountIn: 1n }, monadObs({ ...base, opRoom: room(1_000n) }), 'USDC', { entry: 100_000n, sale: 100_000n })).toBeNull()
+    // A bound nobody could read (V5's `opRoom`) holds a buy and a mint, never the sale: its simulation decides.
+    const unread = monadObs({ ...base, opRoom: [{ pool: MONAD_POOL, room: 0n, sale: null, provide: 0n }] })
+    expect(fitOpRoom(sale, unread, 'USDC', floors)).toBe(sale)
+    expect(fitOpRoom({ ...sale, tokenIn: 'USDC', tokenOut: 'WMON', amountIn: 1_000_000n }, unread, 'USDC', floors)).toBeNull()
+    expect(fitOpRoom(mint, unread, 'USDC', floors)).toBeNull()
     expect(fitOpRoom(mint, monadObs({ ...base, opRoom: [{ pool: 'pool:WETH/USDC/500', room: 1n }] }), 'USDC', { entry: 100_000n, sale: 100_000n })).toBe(mint)
   })
 

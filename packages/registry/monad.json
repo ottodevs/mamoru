@@ -261,7 +261,12 @@
       "codeHash": "0xa25cf797c2f5afbaf601a82a0a52932ff43b4fc30a47ff082b793585b94afa1a"
     }
   ],
-  "undeployed": [],
+  "undeployed": [
+    {
+      "name": "MamoruActionPolicyV5",
+      "address": null
+    }
+  ],
   "retired": [
     {
       "name": "MamoruRegistry",

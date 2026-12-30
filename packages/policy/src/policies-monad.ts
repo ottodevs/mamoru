@@ -2,7 +2,7 @@ import { pairGrants } from './grants.ts'
 import { conservadorV1 } from './policies.ts'
 import { INCREASE_TOLERANCE_BPS, conservadorLiveV5 } from './policies-v4.ts'
 import type { PolicyVersion } from './types.ts'
-import { manageAnyV3Only, v4CapFormulas, V4_POOLS_MONAD, type V4Usage } from './v4-grants.ts'
+import { BUDGET_WINDOW_SECONDS, manageAnyV3Only, v4CapFormulas, V4_POOLS_MONAD, type V4Usage } from './v4-grants.ts'
 
 /**
  * otto/mamoru#65: the Monad lab policy. One pair, WMON/USDC 0.30% on Uniswap V3 (the sleeve of
@@ -98,6 +98,28 @@ export const liveWmonUsdcMonadV6: PolicyVersion = {
 export const labWmonUsdcMonadV6: PolicyVersion = { ...liveWmonUsdcMonadV6, policyId: 'lab-wmon-usdc-monad-v6', chain: 'fork' }
 
 /**
+ * otto/mamoru#410: liveWmonUsdcMonadV6 on MamoruActionPolicyV5 (`monadV7Deployed`, contractVersion 5). WMON/USDC holds about
+ * 4,000 USDC within its band, so V3 refused every swap of a Safe whose daily budget was above that, however small the swap.
+ * Another id because the policy's hash salts the sessions a remote Safe's address commits to.
+ *
+ * Its budget is 1.5 x the cap refilled over two days, not v6's 3 x over one: V5 no longer holds the budget to the pool's
+ * depth, and in a pool this thin the budget is what a stolen key can take. The first day lets through 2.25 x the cap
+ * instead of 6 (5.2 % of the cap against 13.7 %, contracts/action-policy/SECURITY.md "The worst day"). An entry of the
+ * whole cap still goes in at once and can come out again within the day (its sale waits for the refill). The total per approval is v6's, 10 x.
+ */
+export const liveWmonUsdcMonadV7: PolicyVersion = {
+  ...liveWmonUsdcMonadV6,
+  policyId: 'live-wmon-usdc-monad-v7',
+  session: {
+    ...liveWmonUsdcMonadV6.session,
+    budgetWindowSeconds: 2 * BUDGET_WINDOW_SECONDS,
+    caps: liveWmonUsdcMonadV6.session.caps.map((f) => (f.name === V4_POOLS_MONAD.growth.caps.budgetWindow ? { ...f, bpsOfDeposit: 15_000 } : f)),
+  },
+}
+
+const SLEEVE_ENGINE_IDS: ReadonlySet<string> = new Set([liveWmonUsdcMonadV6.policyId, labWmonUsdcMonadV6.policyId, liveWmonUsdcMonadV7.policyId])
+
+/**
  * otto/mamoru#347: how the engine runs a remote Safe's money. Every bridge brings the Safe new USDC, so it allocates on
  * target weights as Base does since v2: an entry tops up the held position (#171) instead of stopping at the first one.
  * `first-entry`, inherited from conservadorV1, left every bridge after the first idle (24.77 USDC on 2 Nov 2026). Kept
@@ -109,7 +131,7 @@ const sleeveEngines = new WeakMap<PolicyVersion, PolicyVersion>()
 
 /** `p` as the engine runs it: a remote Safe's policy with SLEEVE_ENGINE, any other policy unchanged. Same object per `p`. */
 export function sleeveEnginePolicy(p: PolicyVersion): PolicyVersion {
-  if (p.policyId !== liveWmonUsdcMonadV6.policyId && p.policyId !== labWmonUsdcMonadV6.policyId) return p
+  if (!SLEEVE_ENGINE_IDS.has(p.policyId)) return p
   let e = sleeveEngines.get(p)
   if (!e) {
     e = { ...p, ...SLEEVE_ENGINE }

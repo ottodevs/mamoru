@@ -126,6 +126,17 @@ export const OPS_FLAGS = {
     description: 'Starts on conservadorLiveV8 and offers every v2-v7 account the move to it: v7 without the Monad bucket, 15 % USDC/cbBTC, no bridge to Monad (otto/mamoru#428). Scopable to accounts.',
   },
   /**
+   * otto/mamoru#410, default off: approvals on MamoruActionPolicyV5, which bounds each swap and mint by the pool's depth
+   * instead of asking the daily budget to fit it. In scope and where the chain's registry pins V5: a Start that would take
+   * v8 takes conservadorLiveV10, a v8 account is offered the renewal to it, and a new Safe on Monad is set up on
+   * liveWmonUsdcMonadV7. An account that already runs one of them keeps it with the flag off. Scopable to accounts.
+   */
+  per_op_depth: {
+    scopable: true,
+    label: 'Per-trade depth limit (v10)',
+    description: 'Starts on conservadorLiveV10 and offers every v8 account the renewal to it: v8 on MamoruActionPolicyV5, each trade bounded by the pool depth. New Safes on Monad use the same contract (otto/mamoru#410). Needs V5 pinned in the registry. Scopable to accounts.',
+  },
+  /**
    * otto/mamoru#210, default off: for a v7 account in scope, the engine winds down its old USDC/USDT positions (the
    * exit-only `stables-lp` bucket) in full; out of scope they are held as they are. Ot has not decided between an
    * automatic and an opt-in migration: until then it is opt-in, per account.

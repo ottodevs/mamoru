@@ -1,7 +1,7 @@
 import { Hono, type Context } from 'hono'
 import type { Address, FundingView, MoneyMap, StrategyChallenge, StrategyChoiceView, StrategyView } from '@mamoru/domain'
 import { accountSecurity } from '@mamoru/account/security'
-import { conservadorLiveV7, conservadorLiveV8, conservadorLiveV9, strategyCovers, V9_CHOSEN_FROM } from '@mamoru/policy'
+import { conservadorLiveV7, conservadorLiveV8, conservadorLiveV9, strategyCovers, V9_CHOSEN_FROM, conservadorLiveV10 } from '@mamoru/policy'
 import type { AppEnv } from '../context.ts'
 import type { Db } from '../env.ts'
 import { accountNotFound, apiError } from '../errors.ts'
@@ -31,7 +31,7 @@ import type { AccountRow } from './store.ts'
 
 const BASE = 8453
 /** ST-02: the policies `100% vault` is offered on, those that hold Stable in vaults. */
-const OFFERED_ON: ReadonlySet<string> = new Set([conservadorLiveV7, conservadorLiveV8, conservadorLiveV9].filter(strategyCovers).map((p) => p.policyId))
+const OFFERED_ON: ReadonlySet<string> = new Set([conservadorLiveV7, conservadorLiveV8, conservadorLiveV9, conservadorLiveV10].filter(strategyCovers).map((p) => p.policyId))
 
 /** The policy `70 / 30` is (otto/mamoru#618), the only one a choice may name. */
 export const HOLD_POLICY = conservadorLiveV9.policyId

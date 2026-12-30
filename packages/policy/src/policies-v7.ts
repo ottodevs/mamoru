@@ -70,8 +70,8 @@ export const conservadorLabV7: PolicyVersion = { ...conservadorLiveV7, policyId:
 // after 7 days): half the ops and about half the gas of 10x or 20x, same savings captured.
 const V7_ENGINE = { vaultMinDeposit: 1_000_000n, harvestSaleFactorBps: 500_000 } as const satisfies Partial<PolicyVersion>
 const v7Engines = new WeakMap<PolicyVersion, PolicyVersion>()
-/** otto/mamoru#428, #618: v8 and v9 keep v7's Stable vaults, so their engine runs with the same floor. */
-const V7_ENGINE_IDS: ReadonlySet<string> = new Set([conservadorLiveV7.policyId, conservadorLabV7.policyId, 'conservador-live-v8', 'conservador-lab-v8', 'conservador-live-v9', 'conservador-lab-v9'])
+/** otto/mamoru#428, #618, #410: v8, v9 and v10 keep v7's Stable vaults, so their engine runs with the same floor. */
+const V7_ENGINE_IDS: ReadonlySet<string> = new Set([conservadorLiveV7.policyId, conservadorLabV7.policyId, 'conservador-live-v8', 'conservador-lab-v8', 'conservador-live-v9', 'conservador-lab-v9', 'conservador-live-v10', 'conservador-lab-v10'])
 
 /** `p` as the engine runs it: a v7 policy with V7_ENGINE, any other policy unchanged. Same object per `p`. */
 export function v7EnginePolicy(p: PolicyVersion): PolicyVersion {

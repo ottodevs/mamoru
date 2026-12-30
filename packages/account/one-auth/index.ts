@@ -34,6 +34,8 @@ export function v4HomeSessionSalt(generation: bigint): Hex {
 /** SmartSession's own views and calls the migration uses (deployed 0x00000000002B0eCf..., used by the contracts' fork tests). */
 export const smartSessionV4Abi = parseAbi([
   'function getPermissionIDs(address account) view returns (bytes32[])',
+  'function getEnabledActions(address account, bytes32 permissionId) view returns (bytes32[])',
+  'function getActionPolicies(address account, bytes32 permissionId, bytes32 actionId) view returns (address[])',
   'function getNonce(bytes32 permissionId, address account) view returns (uint256)',
   'function revokeEnableSignature(bytes32 permissionId)',
   'function isPermissionEnabled(bytes32 permissionId, address account) view returns (bool)',

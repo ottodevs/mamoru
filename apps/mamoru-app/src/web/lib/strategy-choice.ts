@@ -1,7 +1,7 @@
 // otto/mamoru#617 (spec 019 ST-10, ST-13, ST-14): what the app says of an account's strategy, read from what the operator
 // and the Worker answer. The words of the flow are lib/strategies.ts; what is wired to it is components/strategy-flow.tsx.
 import type { FundingView, OpView, StrategyChoice, StrategyChoiceView, StrategyView } from '@mamoru/domain'
-import { conservadorLiveV7, conservadorLiveV8, conservadorLiveV9 } from '@mamoru/policy'
+import { conservadorLiveV10, conservadorLiveV7, conservadorLiveV8, conservadorLiveV9 } from '@mamoru/policy'
 import { DUST_USDC, MIN_ENTRY_USDC } from './money.ts'
 import { stepOf } from './moves.ts'
 import { vaultLabel } from './positions.ts'
@@ -9,7 +9,7 @@ import type { Mix, StrategyId, StrategyVault } from './strategies.ts'
 
 /** The policy `70 / 30` is, and the ones an owner can choose from (ST-02): those that hold Stable in vaults. */
 export const MIX_POLICY = conservadorLiveV9.policyId
-const VAULT_POLICIES = [conservadorLiveV7, conservadorLiveV8, conservadorLiveV9]
+const VAULT_POLICIES = [conservadorLiveV7, conservadorLiveV8, conservadorLiveV9, conservadorLiveV10]
 const JUST_MS = 2 * 60_000
 const FIRST_STEP_MS = 60 * 60_000
 /** How far apart the clocks of the Worker and the operator may be. */

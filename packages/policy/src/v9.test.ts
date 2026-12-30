@@ -71,8 +71,8 @@ describe('conservador-live-v9 (otto/mamoru#618, spec 020): 70 / 30', () => {
     expect(caps[V9_POOLS.btc.caps.budgetTotal]).toBe(CAP * 3n)
   })
 
-  test('HB-03: chosen from v7 and v8 only, and never an update of an earlier version', () => {
-    expect([...V9_CHOSEN_FROM].sort()).toEqual(['conservador-lab-v7', 'conservador-lab-v8', 'conservador-live-v7', 'conservador-live-v8'])
+  test('HB-03: chosen from v7, v8 and v10 (v8 on the per-operation depth, #410) only, and never an update of an earlier version', () => {
+    expect([...V9_CHOSEN_FROM].sort()).toEqual(['conservador-lab-v10', 'conservador-lab-v7', 'conservador-lab-v8', 'conservador-live-v10', 'conservador-live-v7', 'conservador-live-v8'])
     expect(V8_MIGRATES_FROM.has(conservadorLiveV9.policyId)).toBe(false)
     expect(POLICIES[conservadorLiveV9.policyId]).toBeUndefined()
   })

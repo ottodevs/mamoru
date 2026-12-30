@@ -344,12 +344,30 @@ const ETH_PRICE_POOL = 'pool:WETH/USDC/3000'
  * home domain on chain). A chain not listed here is never bridged to, nor the engine's own chain.
  */
 export const CCTP_DOMAIN_BY_CHAIN: Readonly<Record<number, number>> = { 143: 15, 8453: 6 }
+
+/** decreaseLiquidity, and every swap SwapRouter02 has (exactInput(Single), exactOutput(Single), multicall with a deadline or not). */
+const DECREASE = '0x0c49ccbe'
+const SWAPS = new Set(['0x04e45aaf', '0xb858183f', '0x5023b4df', '0x09b81346', '0x5ae401dc', '0xac9650d8'])
+/** multicall(deadline, []): the on-chain expiry of a batch (`swapExpiry`). It carries no call, so it swaps nothing; V5 allows no other. */
+const EMPTY_DEADLINE = new RegExp(`^0x5ae401dc[0-9a-f]{64}${'0'.repeat(62)}40${'0'.repeat(64)}$`)
+const swaps = (data: string): boolean => SWAPS.has(data.slice(0, 10)) && !EMPTY_DEADLINE.test(data)
+
+/**
+ * otto/mamoru#410: MamoruActionPolicyV5 measures the pool while the batch is validated, before any of it runs: with a
+ * decrease in front, a swap is sized on liquidity that is gone when it executes. The swap goes in a later operation, sized
+ * from the room read after the decrease.
+ */
+export function assertDecreaseAlone(calls: readonly { callData: Hex }[]): void {
+  const data = calls.map((c) => c.callData.toLowerCase())
+  if (data.some((d) => d.startsWith(DECREASE)) && data.some(swaps)) throw new ReasonError('SESSION_ACTION_POLICY_MISMATCH', 'a decrease and a swap in one operation: under MamoruActionPolicyV5 the swap is sent after it, on its own')
+}
+
 /**
  * otto/mamoru#251: MamoruActionPolicyV3 keeps every V2 path as it is (increase, the guardian pause, the swap deadline, the
- * exit range without the anchor), so whatever the engine does for V2 it does for V3.
+ * exit range without the anchor), so whatever the engine does for V2 it does for V3. V5 (otto/mamoru#410) keeps V3's.
  */
 function atLeastV2(ap: PolicyVersion['actionPolicy'] | undefined): ap is NonNullable<PolicyVersion['actionPolicy']> {
-  return ap?.contractVersion === 2 || ap?.contractVersion === 3 || ap?.contractVersion === 4
+  return ap?.contractVersion === 2 || ap?.contractVersion === 3 || ap?.contractVersion === 4 || ap?.contractVersion === 5
 }
 
 /**
@@ -625,7 +643,8 @@ export type EngineConfig = {
   /**
    * otto/mamoru#410: the most one priced op in each pool may be worth for the account's action policy
    * (`Observation.opRoom`), read at every review. A read that fails leaves the field absent (ops are not cut; the
-   * rejection backoff still bounds them). Absent: never read (an account not on MamoruActionPolicyV4).
+   * rejection backoff still bounds them). Absent: never read (an account on neither MamoruActionPolicyV4 nor V5; V5's
+   * reader answers 0 for a pool it could not read, so the op waits).
    */
   opRoom?: (block: bigint) => Promise<NonNullable<Observation['opRoom']>>
   /**
@@ -2463,6 +2482,7 @@ export class Engine {
    */
   private async prepareCalls(p: Proposal, blockNumber: bigint, timestamp: bigint, session: EngineSession): Promise<Prepared> {
     const prepared = await this.prepareCallsOf(p, blockNumber, timestamp, session)
+    if (this.cfg.policy.actionPolicy?.contractVersion === 5) assertDecreaseAlone(prepared.calls)
     if (!isV4Policy(this.cfg.policy.actionPolicy)) return prepared
     const dead = a1ExpiresAt(timestamp)
     return { ...prepared, expiresAt: prepared.expiresAt === null || prepared.expiresAt > dead ? dead : prepared.expiresAt }
