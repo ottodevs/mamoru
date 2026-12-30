@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, test, setDefaultTimeout } from 'bun:test'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -6,6 +6,9 @@ import { componentOf, cuFor, RpcMetrics } from '../src/metrics.ts'
 import { labelProviders, providerWords, startRpcProxy } from '../src/rpc-proxy.ts'
 import { scoped, scopedHttp } from '../src/rpc-scope.ts'
 import { createPublicClient } from 'viem'
+
+// A limit is here to catch a test that hangs: these take seconds of their own, and several times that on a loaded machine.
+setDefaultTimeout(30_000)
 
 /** 40 lowercase-hex chars, the shape of a QuickNode endpoint token (and most other provider API keys). */
 const QUICKNODE_TOKEN = 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2'

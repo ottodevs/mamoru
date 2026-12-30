@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeAll, beforeEach, describe, expect, test, setDefaultTimeout } from 'bun:test'
 import { getAddress, type Hex } from 'viem'
 import type { Address } from '@mamoru/domain'
 import { RECOVERY_MODULE, recoveryHash } from '@mamoru/account/guardian'
@@ -7,6 +7,9 @@ import { recoveryClient } from '../../src/web/lib/recovery-client.ts'
 import { createRecoveryFile, type KeystoreV3 } from '../../src/web/lib/recovery-file.ts'
 import { forgetAttempt, recoveryCopy, recoveryProblem, type RecoveryProgress, savedAttempt, saveAttempt } from '../../src/web/lib/recovery-flow.ts'
 import { notOurs, ownCall } from '../own-call.ts'
+
+// A limit is here to catch a test that hangs: these take seconds of their own, and several times that on a loaded machine.
+setDefaultTimeout(30_000)
 
 // otto/mamoru#613: the client of the recovery screens against the Worker's routes, for an account with one Safe: what is asked
 // before the prompt, what a lost answer means, and that asking again with the same passkey is the same recovery. The server

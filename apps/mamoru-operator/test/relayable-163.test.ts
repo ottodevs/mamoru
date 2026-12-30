@@ -1,10 +1,13 @@
 // otto/mamoru#163: a reverted owner activation (GS013) leaves its Safe nonce unspent, and the owner's signature can be
 // relayed by anyone until something else takes that nonce. It is never closed on the revert alone.
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, test, setDefaultTimeout } from 'bun:test'
 import { keccak256, stringToHex, type Hex, type TransactionReceipt } from 'viem'
 import type { Operator } from '../src/operator.ts'
 import type { AccountState, StoredOp } from '../src/state.ts'
 import { SAFE, ctx, quiet, sign, world } from './owner-world.ts'
+
+// A limit is here to catch a test that hangs: these take seconds of their own, and several times that on a loaded machine.
+setDefaultTimeout(30_000)
 
 const EXECUTION_SUCCESS = keccak256(stringToHex('ExecutionSuccess(bytes32,uint256)'))
 type Prep = { prepared: Map<string, { tx: { nonce: bigint }; revokes?: Hex[] }> }

@@ -1,5 +1,8 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, test, setDefaultTimeout } from 'bun:test'
 import { ALL_DOWN_ALERT_MS, OutageWatch } from '../src/rpc-proxy.ts'
+
+// A limit is here to catch a test that hangs: these take seconds of their own, and several times that on a loaded machine.
+setDefaultTimeout(30_000)
 
 // otto/mamoru#444: one page when no provider of a proxy has answered for ALL_DOWN_ALERT_MS while asked, one recovery.
 function capture(run: () => void): string[] {

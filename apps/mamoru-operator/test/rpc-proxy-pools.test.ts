@@ -1,5 +1,8 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, test, setDefaultTimeout } from 'bun:test'
 import { L1_PUBLIC_FALLBACKS, MONAD_PUBLIC_FALLBACKS, startRpcProxy, urlsFromEnv, wrongChainCount } from '../src/rpc-proxy.ts'
+
+// A limit is here to catch a test that hangs: these take seconds of their own, and several times that on a loaded machine.
+setDefaultTimeout(30_000)
 
 // otto/mamoru#285: Ethereum and the Monad leg are never served by one RPC alone.
 describe('per-chain pools (otto/mamoru#285)', () => {

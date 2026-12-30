@@ -1,7 +1,7 @@
 // otto/mamoru#15: a Safe with enough USDC buys its own gas reserve inside the activation the owner signs. The relayer
 // then sends no top-up and reserves only the deploy and exec gas against the daily activation budget (sponsorship.ts);
 // its top-up stays, within that budget, for the starts that cannot buy their own reserve.
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, test, setDefaultTimeout } from 'bun:test'
 import { encodeFunctionData, type Hex, type TransactionReceipt } from 'viem'
 import { baseRegistry, address, swapRouter02Abi } from '@mamoru/registry'
 import { POLICIES } from '@mamoru/policy'
@@ -10,6 +10,9 @@ import type { Operator } from '../src/operator.ts'
 import { DEFAULT_SPONSOR } from '../src/sponsorship.ts'
 import type { AccountState } from '../src/state.ts'
 import { SAFE, ctx, quiet, sign, world } from './owner-world.ts'
+
+// A limit is here to catch a test that hangs: these take seconds of their own, and several times that on a loaded machine.
+setDefaultTimeout(30_000)
 
 type Privates = { fireArmed(a: AccountState, usdc: bigint): Promise<void>; reconcileOwner(a: AccountState): Promise<void>; relayerBalanceCache: null; startLoop(a: AccountState): void }
 const priv = (op: Operator) => op as unknown as Privates

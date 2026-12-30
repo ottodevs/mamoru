@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, test, setDefaultTimeout } from 'bun:test'
 import {
   createRecoveryFile,
   encryptKeystore,
@@ -12,6 +12,9 @@ import {
   withDecryptedKey,
   type KeystoreV3,
 } from '../../src/web/lib/recovery-file.ts'
+
+// A limit is here to catch a test that hangs: these take seconds of their own, and several times that on a loaded machine.
+setDefaultTimeout(30_000)
 
 // The Web3 Secret Storage test vectors as go-ethereum tests them (accounts/keystore/testdata/v3_test_vector.json,
 // "wikipage_test_vector_*"). The scrypt vector now on ethereum.org (salt 2571…) does not reproduce its own derived key with

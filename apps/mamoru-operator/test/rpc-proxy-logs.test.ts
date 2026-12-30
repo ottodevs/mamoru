@@ -1,9 +1,12 @@
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, test, setDefaultTimeout } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { RpcMetrics } from '../src/metrics.ts'
 import { logRangeOf, logRangesFromEnv, startRpcProxy } from '../src/rpc-proxy.ts'
+
+// A limit is here to catch a test that hangs: these take seconds of their own, and several times that on a loaded machine.
+setDefaultTimeout(30_000)
 
 const ALCHEMY = 'https://base-mainnet.g.alchemy.com/v2/test-key'
 const PUBLICNODE = 'https://base-rpc.publicnode.com'

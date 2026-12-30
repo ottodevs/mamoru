@@ -1,9 +1,12 @@
 // otto/mamoru#406: every rerange setting the sweep takes changes what the run does, through the production `decide`.
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, test, setDefaultTimeout } from 'bun:test'
 import { conservadorLabGeometryV1, type EngineSettings } from '@mamoru/policy'
 import { syntheticDataset } from './fixtures.ts'
 import { runBacktest } from './run.ts'
 import { engineSettingsOf, policyOf, type Variant } from './sweep.ts'
+
+// A limit is here to catch a test that hangs: these take seconds of their own, and several times that on a loaded machine.
+setDefaultTimeout(30_000)
 
 const SLOW = 120_000
 /** The risk bucket alone: the stables pool and WETH/USDC at their live 90/10 weights, no BTC pool. */

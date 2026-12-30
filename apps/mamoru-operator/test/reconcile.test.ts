@@ -1,9 +1,12 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, test, setDefaultTimeout } from 'bun:test'
 import { keccak256, stringToHex, type PublicClient, type TransactionReceipt } from 'viem'
 import type { AccountContext } from '@mamoru/domain'
 import { Operator } from '../src/operator.ts'
 import type { Relayer } from '../src/relayer.ts'
 import type { AccountState, StateStore } from '../src/state.ts'
+
+// A limit is here to catch a test that hangs: these take seconds of their own, and several times that on a loaded machine.
+setDefaultTimeout(30_000)
 
 const SAFE = `0x${'5'.repeat(40)}` as const
 const RELAYER = `0x${'7'.repeat(40)}` as const

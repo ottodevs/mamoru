@@ -1,5 +1,8 @@
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, test, setDefaultTimeout } from 'bun:test'
 import { BASE_PUBLIC_FALLBACKS, fallbacksFromEnv, proveChain, L1_PUBLIC_FALLBACKS, MONAD_PUBLIC_FALLBACKS, startRpcProxy, trustedFromEnv } from '../src/rpc-proxy.ts'
+
+// A limit is here to catch a test that hangs: these take seconds of their own, and several times that on a loaded machine.
+setDefaultTimeout(30_000)
 
 const PRIMARY = 'https://base-mainnet.g.alchemy.com/v2/test-key'
 const saved = process.env.MAMORU_RPC_FALLBACKS
