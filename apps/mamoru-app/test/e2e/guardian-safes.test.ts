@@ -27,8 +27,8 @@ const removal = (chainId: number, safe: Address, prev: Address, guardian: Addres
 }
 const presign = (g: Address[], more = {}) => ({ chainId: 143, remote: MONAD, guardian: g[0], guardians: g, step: 'presign', tx: json(v4RemoteGuardianTx({ address: MONAD }, [OWNER], g, monadRegistry)), safeTxHash: v4RemoteGuardianHash({ address: MONAD, chainId: 143 }, [OWNER], g, monadRegistry), ...more })
 
-/** One Safe as the operator reads it. `g` null: it is not created. */
-const safe = (chainId: 8453 | 1 | 143, role: SafeRole, g: Address[] | null, team: Address | null = TEAM): AccountSafeJson =>
+/** One Safe as the operator reads it. `g` null: it is not created. `passkeys`: a new one can sign there. */
+const safe = (chainId: 8453 | 1 | 143, role: SafeRole, g: Address[] | null, team: Address | null = TEAM, passkeys = true): AccountSafeJson =>
   accountSafe({
     chainId,
     safe: chainId === 143 ? MONAD : HOME,
@@ -36,6 +36,7 @@ const safe = (chainId: 8453 | 1 | 143, role: SafeRole, g: Address[] | null, team
     known: true,
     waitSeconds: 604_800,
     names: { file: FILE, team },
+    passkeys,
     registry: registryFor(chainId),
     read: g ? { kind: 'safe', owners: [OWNER], threshold: 1n, nonce: 2n, guard: `0x${'0'.repeat(40)}`, modules: [RECOVERY_MODULE], module: RECOVERY_MODULE, moduleEnabled: true, recoveryModulesOn: [RECOVERY_MODULE], guardians: g, guardianThreshold: 1n, requests: [], request: null } as never : { kind: 'none' },
   })
@@ -152,6 +153,15 @@ describe('the team on every Safe, only when this build knows it (#613, #615)', (
     expect(asked).toEqual([['GET /safes', null]])
     expect(withBuiltTeamThere(both, [{ ...BUILT[0]!, keys: 1 }]).team.keys).toBe(1)
     expect(withBuiltTeamThere({ ...both, team: { ...both.team, keys: 1 } }, BUILT).team.keys).toBe(1)
+  })
+
+  test('a Safe that holds the file and where no recovery can end is not covered, whether or not this build knows the team', () => {
+    const b = account([safe(8453, 'home', [FILE, TEAM]), safe(143, 'v4-remote', [FILE, TEAM], TEAM, false)])
+    for (const built of [BUILT, []]) {
+      const a = withBuiltTeamThere(b, built)
+      expect([a.safes[1]!.ends, a.file.state, a.uncovered.map((u) => u.reason)]).toEqual([false, 'partial', b.uncovered.map((u) => u.reason)])
+    }
+    expect(b.uncovered).toContainEqual(expect.objectContaining({ chainId: 143, reason: 'no-passkey-signer' }))
   })
 
   test('one it does not know is a guardian nobody knows: the Safe that has it holds nothing that counts', () => {

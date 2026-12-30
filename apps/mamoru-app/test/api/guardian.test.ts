@@ -325,6 +325,7 @@ describe('recovery file as guardian, Worker side (#512)', () => {
     const w = world()
     const o = await w.owner()
     w.h.db.raw.query('UPDATE accounts SET guardian = ? WHERE account_key = ?').run(fileKey.address, o.accountKey)
+    w.chain.on = { [RECOVERY_MODULE.toLowerCase()]: { guardians: [fileKey.address] } }
     expect(await code(await o.post('/challenge', { address: strangerKey.address }))).toBe('GUARDIAN_PRESENT')
     expect(await code(await o.post('/prepare', { nonce: 'x', proof: {} }))).toBe('GUARDIAN_PRESENT')
     // (its address no longer rebuilds with the guardian written after the fact; the routes refuse before the operator)

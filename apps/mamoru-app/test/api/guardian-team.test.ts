@@ -342,6 +342,23 @@ describe("asking for the team's Safe, by name (#615)", () => {
     expect(w.seen).toHaveLength(2)
   })
 
+  test('otto/mamoru#613: another file goes on an account created with one once two providers say that its home does not hold it', async () => {
+    const other = getAddress(`0x5a7e${'0'.repeat(35)}1`) as Address
+    const w = await world()
+    w.db.raw.query('UPDATE accounts SET guardian = ? WHERE account_key = ?').run(other, w.acc.accountKey)
+    const asks = async () => [(await w.post('/challenge', { address: FILE.address })).body.code, (await w.post('/prepare', { nonce: 'x', proof: {} })).body.code, (await w.post('/safe/prepare', { address: OLD.address })).body.code]
+    w.chain.on = { [SEVEN]: { guardians: [other] } }
+    expect([await asks(), w.seen]).toEqual([Array(3).fill('GUARDIAN_PRESENT'), []])
+    w.chain.on = {}
+    expect((await w.post('/prepare', await w.proof())).status).toBe(200)
+    expect(w.seen.map((s) => s.body.guardian)).toEqual([FILE.address])
+    // One provider alone is not enough to say that it left, and where no file is offered nobody is asked.
+    w.env.BASE_RPC_URLS = 'https://one.test/rpc'
+    expect(await asks()).toEqual(Array(3).fill('CHAIN_UNREADABLE'))
+    w.flag('guardian_recovery', 0)
+    expect([await asks(), w.seen.length]).toEqual([Array(3).fill('GUARDIAN_PRESENT'), 1])
+  })
+
   test('not configured, or recovery not on for the account: refused, and the operator is not asked', async () => {
     for (const config of [null, 'none']) {
       const w = await world({ config })

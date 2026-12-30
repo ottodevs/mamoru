@@ -11,7 +11,7 @@ import { ethereumTakeover, otherChainCopy, WrongNetwork } from '../../src/web/co
 import { fixtureClient, fixtureConfig, fixtureFunding, fixtureSession } from '../../src/web/fixtures/client.ts'
 import { FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
 import { poolsResponse } from '../../src/web/fixtures/pools.ts'
-import { nextPart, oneApprovalCopy, type PreparedPart } from '../../src/web/lib/one-approval.ts'
+import { ethereumNote, nextPart, oneApprovalCopy, type PreparedPart } from '../../src/web/lib/one-approval.ts'
 import { buildRouter } from '../../src/web/router.tsx'
 import { render } from './render.ts'
 
@@ -132,6 +132,12 @@ describe('Start as the one approval (#311)', () => {
     const { html } = await home(client({ state: 'none', offered: false }))
     expect(html).toContain('data-testid="start"')
     expect(html).not.toContain('data-approval="one"')
+  })
+
+  test('the Ethereum part that cannot be prepared: said as later only when it can be, and not at all when it is not needed', () => {
+    const said = (code?: string) => ethereumNote(new ApiRequestError(409, { error: 'x', ...(code ? { code } : {}) }))
+    expect(['SIBLING_NOT_OFFERED', 'SIBLING_FILE_THERE', 'SIBLING_UNAVAILABLE', undefined].map(said)).toEqual([null, oneApprovalCopy.ethereumFile, oneApprovalCopy.ethereumLater, oneApprovalCopy.ethereumLater])
+    expect(ethereumNote(new Error('SIBLING_NOT_OFFERED'))).toBe(oneApprovalCopy.ethereumLater)
   })
 
   test('the parts go Base, then Ethereum; the next one is the first not signed', () => {
