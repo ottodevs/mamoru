@@ -14,6 +14,7 @@ import type { RpcMetrics } from './metrics.ts'
 import { HttpError, type Operator } from './operator.ts'
 import { EXPOSURE_PATH, parseExposurePath } from './exposure.ts'
 import { SHADOW_REFUSAL } from './shadow.ts'
+import { RECOVERY_DECISION_PATH } from './recovery-attempt.ts'
 
 /**
  * The old (pre-#140) 3-line payload has no `ts` segment, so it is just `${method} ${path}\n${header}\n${body}`
@@ -68,7 +69,7 @@ function decodeContext(header: string): AccountContext {
 // release, release/status, release/cancel (#278, #354): a V4 remote Safe's return home, asked by its home's operator
 // (RemotePeer), signed like every other account route. Before #354 they were dispatched but not listed here, so a
 // return-home release got the generic 404.
-const ROUTE = /^\/api\/accounts\/([^/]+)\/(funding|ops|withdraw-assets|activate\/prepare|activate|transfer\/prepare|transfer|stop\/prepare|stop|renew\/prepare|renew|strategy-move\/prepare|strategy-move|bridge-out\/prepare|bridge-out|eth-convert\/prepare|eth-convert|ethereum-sibling\/prepare|ethereum-sibling|remote-key|provision|remote-announce|release\/status|release\/cancel|release|migrate-v4\/prepare|migrate-v4\/status|migrate-v4|return-home\/prepare|return-home\/fence|return-home\/status|return-home|monad-sell\/prepare|monad-sell|one-auth-key|one-auth-start|backup-owner\/prepare|backup-owner|guardian\/cancel\/prepare|guardian\/cancel|guardian\/safes|guardian\/remove\/prepare|guardian\/remove|guardian\/remote\/prepare|guardian\/remote|guardian\/prepare|guardian|guardian-safe|remote-guardian\/prepare|remote-guardian|guardian-recovery\/prepare|guardian-recovery|guardian-recovery\/progress)$/
+const ROUTE = /^\/api\/accounts\/([^/]+)\/(funding|ops|withdraw-assets|activate\/prepare|activate|transfer\/prepare|transfer|stop\/prepare|stop|renew\/prepare|renew|strategy-move\/prepare|strategy-move|bridge-out\/prepare|bridge-out|eth-convert\/prepare|eth-convert|ethereum-sibling\/prepare|ethereum-sibling|remote-key|provision|remote-announce|release\/status|release\/cancel|release|migrate-v4\/prepare|migrate-v4\/status|migrate-v4|return-home\/prepare|return-home\/fence|return-home\/status|return-home|monad-sell\/prepare|monad-sell|one-auth-key|one-auth-start|backup-owner\/prepare|backup-owner|guardian\/cancel\/prepare|guardian\/cancel|guardian\/safes|guardian\/remove\/prepare|guardian\/remove|guardian\/remote\/prepare|guardian\/remote|guardian\/prepare|guardian|guardian-safe|recovery-safe|recovery-stage|recovery-decide|recovery-stands|guardian-recovery\/targets|guardian-recovery\/start|remote-guardian\/prepare|remote-guardian|guardian-recovery\/prepare|guardian-recovery|guardian-recovery\/progress)$/
 
 // Amounts are base-unit strings on the wire; a bigint that slips into a view is sent as its decimal string.
 const wire = (_k: string, v: unknown) => (typeof v === 'bigint' ? v.toString() : v)
@@ -237,6 +238,12 @@ export function startServer(op: Operator, opts: { secret: string; hostname: stri
       } finally {
         admission.leave('other')
       }
+    }
+    if (url.pathname.startsWith(RECOVERY_DECISION_PATH)) {
+      // otto/mamoru#613 (spec 018 RC-23): an operator that holds a request asks what the home's decided of its attempt. Signed like the exposure reads.
+      if (req.method !== 'GET') return json(405, { error: 'method not allowed' })
+      if (!(await verifyMetricsSignature(opts.secret, 'GET', url.pathname, req.headers.get('x-mamoru-sig')))) return json(401, { error: 'unauthorized', code: 'OPERATOR_AUTH' })
+      return json(200, { decision: op.recoveryDecision(url.pathname.slice(RECOVERY_DECISION_PATH.length)) })
     }
     if (url.pathname.startsWith('/hold-book/')) {
       // otto/mamoru#618 (spec 020 HB-17): ops puts an account's hold book in doubt, or clears it with what was left to buy.
@@ -494,6 +501,19 @@ export function startServer(op: Operator, opts: { secret: string; hostname: stri
           return json(200, op.recoveryProgress(ctx, parse()))
         case 'POST guardian-recovery':
           return json(200, await op.requestGuardianRecovery(ctx, parse()))
+        // otto/mamoru#613 (spec 018 RC-20 to RC-23): the recovery of every Safe, asked by the Worker of the home's operator, and what that one asks here.
+        case 'POST guardian-recovery/targets':
+          return json(200, await op.recoveryTargets(ctx, parse()))
+        case 'POST guardian-recovery/start':
+          return json(200, await op.startRecovery(ctx, parse()))
+        case 'POST recovery-safe':
+          return json(200, await op.recoverySafeHere(ctx, parse()))
+        case 'POST recovery-stage':
+          return json(200, await op.stageRecoveryHere(ctx, parse()))
+        case 'POST recovery-decide':
+          return json(200, await op.decideRecoveryHere(ctx, parse()))
+        case 'POST recovery-stands':
+          return json(200, op.recoveryStandsHere(ctx, parse()))
         // otto/mamoru#348 (A1): the home's operator asks this one to prove the account's V4 remote Safe here ready to its home.
         case 'POST remote-announce':
           return json(200, await op.announceRemote(ctx, parse()))

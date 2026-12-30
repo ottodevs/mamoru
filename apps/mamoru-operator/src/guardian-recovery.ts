@@ -12,7 +12,7 @@
 // decides every step: a cancelled request (any owner may cancel during the wait) ends the record; a request for other
 // owners is never finalized here.
 import { randomBytes } from 'node:crypto'
-import { getAddress, isAddressEqual, keccak256, parseEventLogs, toHex, TransactionNotFoundError, TransactionReceiptNotFoundError, type Hex, type PublicClient, type TransactionReceipt } from 'viem'
+import { erc20Abi, getAddress, isAddressEqual, keccak256, parseEventLogs, toHex, TransactionNotFoundError, TransactionReceiptNotFoundError, type Hex, type PublicClient, type TransactionReceipt } from 'viem'
 import { chainOf, type Address } from '@mamoru/domain'
 import { safeAbi, type Registry } from '@mamoru/registry'
 import { teamSafeAt, type TeamSafes } from '@mamoru/account/team-safe'
@@ -31,8 +31,11 @@ import {
   verifyRecoveryRequestProof,
   type RecoveredState,
 } from '@mamoru/account/guardian/recovery'
+import type { LeftOutWhy, RecoveryLeftOut, RecoveryTarget } from '@mamoru/account/guardian/recovery-every'
+import type { SafeChainId } from '@mamoru/account/guardian/every-safe'
 import { SIGNER_FACTORY, SIGNER_FACTORY_CODEHASH, type PasskeyOwner } from '@mamoru/account/passkey-owner'
 import { BackupOwnerRefusal } from './backup-owner.ts'
+import { logErr, shortAddress } from './metrics.ts'
 import { endOfNonce, RECOVERY_EVENTS, RecoveryEvents, type ModuleEvent, type RecoveryEnd } from './recovery-watch.ts'
 import { askWitnesses, opinions, WITNESSES_NEEDED, type RecoveryWitnesses, type Said } from './recovery-witnesses.ts'
 
@@ -179,7 +182,7 @@ export type RecoveryRecord = {
    * `bound`: that block is final (RC-31), on the home, on every Safe of the account. `taken`: the request landed and the
    * owners are none this account had (RC-38), and the block that shows it is final too.
    */
-  state: 'sending' | 'waiting' | 'done' | 'recovered' | RecoveredState | 'taken'
+  state: 'staged' | 'sending' | 'waiting' | 'done' | 'recovered' | RecoveredState | 'taken'
   /** Unix seconds, from the module; '0' while sending. */
   executeAfter: string
   txHash?: string
@@ -225,11 +228,47 @@ export type RecoveryRecord = {
   homeReadyAt?: string
   notBoundAt?: string
   /**
+   * otto/mamoru#613 (spec 018 RC-23): the file's signature of this request, while it may still have to be sent: `staged` with it before any
+   * network is asked, and sent again with no file. Dropped once a final block shows the signed nonce spent. Never logged, and in no answer.
+   */
+  kept?: string
+  /** RC-23: how often it was sent or refused since, and when it may be tried again: longer each time. */
+  tries?: number
+  tryAt?: string
+  /** RC-27: why it is not sent any more: something that does not change by itself. */
+  stopped?: RecoveryStop
+  /** RC-27: when the attempt it is part of ended, or was dropped: Mamoru does not send it again nor finalize it. */
+  over?: string
+  /** It was seen on chain once. A reorg can take it out and the chain can come back to it: that it is not there is never that nobody sent it. */
+  onChain?: true
+  /**
    * RC-38: no owner is one the account had, and either the request never landed or the block that shows it is not final yet:
    * said to the person and, once, to ops.
    */
   others?: true
 }
+
+/** RC-27: the signed nonce was spent by something else, or the file is no longer a guardian there. */
+export type RecoveryStop = 'spent' | 'not-guardian'
+
+/** How a request that is kept is over, by `keptOver`. */
+export type KeptEnd = 'landed' | 'unsent' | RecoveryStop
+
+/** otto/mamoru#613 (spec 018 RC-22): what one Safe of the account is to a recovery by one file, as its chain says now. */
+export type SafeForRecovery =
+  | ({ kind: 'target' } & RecoveryTarget)
+  | ({ kind: 'left-out' } & RecoveryLeftOut)
+  /** It holds the file, and no recovery can start there now: neither a target nor one to leave out. */
+  | { kind: 'refused'; chainId: SafeChainId; safe: Address; why: 'waits' | 'guardians' }
+  | { kind: 'unread'; chainId: SafeChainId; safe: Address }
+
+/** What became of a request that is kept, when it was about to be sent. */
+export type KeptStep =
+  | { kind: 'sent' }
+  /** On chain already, or its transaction still pending: the record is followed. */
+  | { kind: 'there' }
+  /** Not now: it is tried again. */
+  | { kind: 'later'; why: string }
 
 /** What one pass of the tick found (and did) for a relayed recovery. */
 export type RecoveryStep =
@@ -381,8 +420,8 @@ export class GuardianRecoveryRelay {
    * be kept under the hash of the other. A node without that block, or for which it is no longer the chain's, refuses.
    * `module`: what the Safe holds on that one, whichever it has on.
    */
-  read(safe: Address, hash?: Hex, module?: Address): Promise<GuardianRead> {
-    const c = this.deps.client as unknown as GuardianClient
+  read(safe: Address, hash?: Hex, module?: Address, client = this.deps.client): Promise<GuardianRead> {
+    const c = client as unknown as GuardianClient
     const at = { blockHash: hash, requireCanonical: true }
     return readGuardian(hash === undefined ? c : { getCode: (a) => c.getCode({ ...a, ...at }), readContract: (a) => c.readContract({ ...a, ...at }) }, safe, this.deps.registry, module)
   }
@@ -444,14 +483,173 @@ export class GuardianRecoveryRelay {
     throw Object.assign(new Error(`it is not confirmed by ${WITNESSES_NEEDED} independent providers (${all})`), hashes.size > 1 || !hashes.has(kept.hash) ? { disputed: all } : {})
   }
 
-  /** The passkey factory holds its pinned code on this chain: the new owner can be created here. */
-  private async factoryReady(): Promise<boolean> {
+  /** The passkey factory holds its pinned code on this chain: the new owner can be created here. Throws when nobody says. */
+  private async factoryHere(): Promise<boolean> {
+    const code = await this.deps.client.getCode({ address: SIGNER_FACTORY })
+    return !!code && code !== '0x' && keccak256(code) === SIGNER_FACTORY_CODEHASH
+  }
+
+  private factoryReady(): Promise<boolean> {
+    return this.factoryHere().catch(() => false)
+  }
+
+  /**
+   * RC-22: what this Safe is to a recovery by `guardian`. A target holds the file, alone or beside the team's Safe, waits for nothing
+   * and can have a new passkey as its owner; it carries what its request is signed for. One that does not hold the file, or where no new
+   * passkey can sign, is left out.
+   */
+  async standing(safe: Address, guardian: Address): Promise<SafeForRecovery> {
+    const at = { chainId: this.deps.chainId as SafeChainId, safe }
     try {
-      const code = await this.deps.client.getCode({ address: SIGNER_FACTORY })
-      return !!code && code !== '0x' && keccak256(code) === SIGNER_FACTORY_CODEHASH
-    } catch {
-      return false
+      const [r, factory] = await Promise.all([this.read(safe), this.factoryHere()])
+      if (r.kind === 'unread') throw new Error(r.error)
+      const out = async (reason: LeftOutWhy): Promise<SafeForRecovery> => ({ kind: 'left-out', ...at, reason, hasMoney: await this.hasMoney(safe) })
+      if (r.kind === 'none') return await out('not-deployed')
+      if (!factory) return await out('no-passkey-signer')
+      // Two of them on is nothing Mamoru did, and the file can be a guardian on either.
+      if (r.recoveryModulesOn.length > 1) return { kind: 'refused', ...at, why: 'guardians' }
+      if (!r.moduleEnabled || !r.guardians.some((g) => isAddressEqual(g, guardian))) return await out('no-file')
+      if (r.requests.length) return { kind: 'refused', ...at, why: 'waits' }
+      if (!this.recovers(r, guardian)) return { kind: 'refused', ...at, why: 'guardians' }
+      return { kind: 'target', ...at, module: r.module, waitSeconds: await this.wait(r.module), recoveryNonce: r.recoveryNonce.toString() }
+    } catch (e) {
+      logErr(`[guardian-recovery] ${shortAddress(safe)} on chain ${this.deps.chainId} was not read:`, firstLine(e))
+      return { kind: 'unread', ...at }
     }
+  }
+
+  /** The Safe holds the network's own coin, a token, a vault's share or a position that Mamoru knows; also when that could not be read. */
+  private async hasMoney(safe: Address): Promise<boolean> {
+    const { client, registry } = this.deps
+    const holds = registry.entries.filter((e) => e.kind === 'token' || e.kind === 'vault' || e.name === 'NonfungiblePositionManager')
+    try {
+      const all = await Promise.all([client.getBalance({ address: safe }), ...holds.map((e) => client.readContract({ address: e.address, abi: erc20Abi, functionName: 'balanceOf', args: [safe] }))])
+      return all.some((n) => n > 0n)
+    } catch {
+      return true
+    }
+  }
+
+  /**
+   * RC-23: one target checked before any network is asked: the file signed this request for this owner, on the module and with the nonce
+   * the Safe has now, and the chain takes it. What is given back is to be stored; nothing is sent.
+   */
+  async stage(safe: Address, ask: { guardian: Address; owner: PasskeyOwner; signature: Hex; challenge: string; target: Pick<RecoveryTarget, 'module' | 'recoveryNonce'> }): Promise<RecoveryRecord> {
+    const module = getAddress(ask.target.module) as Address
+    const nonce = BigInt(ask.target.recoveryNonce)
+    const signer = await recoveryRequestSigner({ chainId: this.deps.chainId, safe, newOwner: ask.owner.address, nonce, module }, ask.signature)
+    if (!signer || !isAddressEqual(signer, ask.guardian)) refuse(400, 'BAD_SIGNATURE', 'the recovery file did not sign this request')
+    const r = await this.checked({ accountKey: '', safe }, ask.guardian, ask.owner)
+    if (r.recoveryNonce !== nonce || !isAddressEqual(r.module, module)) refuse(409, 'RECOVERY_STALE', 'the account changed since this was signed, start again')
+    const record: RecoveryRecord = {
+      chainId: this.deps.chainId,
+      safe,
+      guardian: ask.guardian,
+      owner: ask.owner.address,
+      ...words(ask.owner),
+      recoveryNonce: nonce.toString(),
+      module,
+      challenge: ask.challenge,
+      ownersBefore: r.owners.map((o) => getAddress(o)),
+      requestedAt: new Date(this.now()).toISOString(),
+      state: 'staged',
+      executeAfter: '0',
+      kept: ask.signature,
+    }
+    await this.simulate(this.keptCall(record, r.guardians), 'RECOVERY_SIMULATION_FAILED')
+    return record
+  }
+
+  private keptCall(rec: RecoveryRecord, guardians: readonly Address[]): { to: Address; data: Hex } {
+    const owner = recoveryPasskeyOwner(BigInt(rec.x), BigInt(rec.y), this.deps.registry)
+    return requestToPasskeyCall({ chainId: rec.chainId, safe: getAddress(rec.safe), owner, guardian: getAddress(rec.guardian), signature: rec.kept as Hex, guardians, nonce: BigInt(rec.recoveryNonce), module: getAddress(rec.module!), registry: this.deps.registry })
+  }
+
+  /**
+   * RC-23: sends a request that is kept, for the first time or again, after the same checks. `keep` looks if it may still leave, and
+   * stores what changes in the record, before the transaction does (a throw there sends nothing). Whether it landed is not decided
+   * here: `advance` follows it.
+   */
+  async sendKept(rec: RecoveryRecord, keep: () => void): Promise<KeptStep> {
+    const later = (why: string): KeptStep => ({ kind: 'later', why })
+    const safe = getAddress(rec.safe) as Address
+    const module = getAddress(rec.module!) as Address
+    try {
+      if (rec.txHash && (await this.txPending(rec.txHash as Hex))) return { kind: 'there' }
+      const r = await this.read(safe, undefined, module)
+      if (r.kind !== 'safe') return later(r.kind === 'none' ? 'the Safe reads as not deployed' : r.error)
+      if (r.recoveryNonce !== BigInt(rec.recoveryNonce)) {
+        // A node behind the one that was asked when it was signed; or its own transaction, which landed.
+        if (r.recoveryNonce < BigInt(rec.recoveryNonce)) return later('the module nonce reads as older than the one it was signed with')
+        if (isRequestFor(r.request, getAddress(rec.owner))) rec.onChain = true
+        return rec.txHash || rec.onChain ? { kind: 'there' } : later('something else used the nonce it was signed with')
+      }
+      if (!this.recovers(r, getAddress(rec.guardian) as Address)) return later('the file is not a guardian there now')
+      if (!(await this.factoryHere())) return later('a new passkey cannot be made the owner on this network yet')
+      const call = this.keptCall(rec, r.guardians)
+      await this.simulate(call, 'RECOVERY_SIMULATION_FAILED')
+      await this.deps.send(call, (hash) => {
+        const { state, txHash } = rec
+        Object.assign(rec, { state: 'sending', txHash: hash })
+        try {
+          keep()
+        } catch (e) {
+          rec.state = state
+          if (txHash) rec.txHash = txHash
+          else delete rec.txHash
+          throw e
+        }
+      })
+      return { kind: 'sent' }
+    } catch (e) {
+      return later(firstLine(e))
+    }
+  }
+
+  /** One approval by this file is enough for the module to take a request, and whoever else is a guardian is a Safe of the team. */
+  private recovers(r: Extract<GuardianRead, { kind: 'safe' }>, guardian: Address): boolean {
+    return r.moduleEnabled && r.guardianThreshold === 1n && this.holds(r.guardians, guardian)
+  }
+
+  /**
+   * What became of a request that is kept, in blocks that are final: `landed`, its nonce was used by it; `spent`, by something else;
+   * `not-guardian`, the file no longer recovers that Safe (RC-28); `unsent`, its attempt ended before that block (RC-27), nobody had sent
+   * it by then and nobody does from here. Each of them lets go of the Safe or of what was kept, so two independent providers say it, and
+   * more than say otherwise: one node can be behind, or wrong. Null: it can still land, or it is there in a block that is not final yet.
+   */
+  async keptOver(rec: RecoveryRecord): Promise<KeptEnd | null> {
+    const own = await this.keptIn(rec, this.deps.client)
+    if (own === 'unsent') {
+      const now = await this.read(getAddress(rec.safe) as Address, undefined, getAddress(rec.module!) as Address)
+      if (now.kind !== 'safe') throw new Error(now.kind === 'none' ? 'the Safe reads as not deployed' : now.error)
+      if (now.recoveryNonce !== BigInt(rec.recoveryNonce)) return null
+    }
+    const witnesses = this.deps.witnesses()
+    if (own === null || witnesses === 'none') return own
+    const said = await this.ask(witnesses, (client) => this.keptIn(rec, client))
+    const { yes, no } = opinions(said.filter((s) => !s.why), (s) => s.answer === own)
+    if (yes.length >= WITNESSES_NEEDED && yes.length > no.length) return own
+    throw new Error(`that it is ${own} is not confirmed by ${WITNESSES_NEEDED} independent providers (${said.map((s) => `${s.operator}: ${s.why || (s.answer ?? 'it can still land')}`).join(', ')})`)
+  }
+
+  /** The same, by one provider, in the block that it has as final. */
+  private async keptIn(rec: RecoveryRecord, client: PublicClient): Promise<KeptEnd | null> {
+    const { hash, timestamp } = await client.getBlock({ blockTag: 'finalized' })
+    if (!hash) throw new Error('the finalized block has no hash')
+    const r = await this.read(getAddress(rec.safe) as Address, hash, getAddress(rec.module!) as Address, client)
+    if (r.kind !== 'safe') throw new Error(r.kind === 'none' ? 'the Safe reads as not deployed' : r.error)
+    const owner = getAddress(rec.owner) as Address
+    const asked = isRequestFor(r.request, owner)
+    if (r.recoveryNonce <= BigInt(rec.recoveryNonce)) {
+      const never = !!rec.over && !rec.txHash && !rec.onChain && Number(timestamp) * 1000 > Date.parse(rec.over)
+      if (never && !asked && r.recoveryNonce === BigInt(rec.recoveryNonce)) return 'unsent'
+      return this.recovers(r, getAddress(rec.guardian) as Address) ? null : 'not-guardian'
+    }
+    if (asked || (r.owners.length === 1 && isAddressEqual(r.owners[0]!, owner))) return 'landed'
+    if (!rec.txHash) return 'spent'
+    const receipt = await receiptOf(client, rec.txHash as Hex)
+    if (receipt) return receipt.status === 'success' ? 'landed' : 'spent'
+    return (await knows(client, rec.txHash as Hex)) ? null : 'spent'
   }
 
   /** `retry`: a request of this account still `sending` with no signed transaction: allowed again, for the same new passkey, while its signed nonce is unspent. */
@@ -530,7 +728,7 @@ export class GuardianRecoveryRelay {
     if (read.kind === 'unread') refuse(503, 'RECOVERY_READ_UNAVAILABLE', 'the account could not be read just now: nothing was prepared, try again in a minute')
     if (read.kind === 'none') refuse(409, 'RECOVERY_SAFE_NOT_DEPLOYED', 'this account has no Safe on this network')
     const r = read as Extract<GuardianRead, { kind: 'safe' }>
-    if (!r.moduleEnabled || r.recoveryModulesOn.length > 1 || r.guardianThreshold !== 1n || !this.holds(r.guardians, guardian)) refuse(409, 'RECOVERY_NOT_GUARDIAN', 'this recovery file cannot recover this account')
+    if (r.recoveryModulesOn.length > 1 || !this.recovers(r, guardian)) refuse(409, 'RECOVERY_NOT_GUARDIAN', 'this recovery file cannot recover this account')
     if (r.requests.length) refuse(409, 'RECOVERY_PENDING', 'a recovery is already waiting on this account')
     if (r.owners.some((o) => isAddressEqual(o, owner.address))) refuse(409, 'RECOVERY_ALREADY_OWNER', 'this passkey already signs for this account')
     return r
@@ -621,9 +819,9 @@ export class GuardianRecoveryRelay {
    * how it ended: the module's event does (`endedAt`).
    *
    * `keep`: what the record has to say of our finalizes from now on, on disk when it returns; null once none of them can be
-   * mined any more. Called with a new one before it leaves (a throw there sends nothing).
+   * mined any more. Called with a new one before it leaves, which `leaves` says (a throw there sends nothing).
    */
-  async advance(rec: RecoveryRecord, send = true, keep: (finalize: Finalize | null) => void = () => {}): Promise<RecoveryStep> {
+  async advance(rec: RecoveryRecord, send = true, keep: (finalize: Finalize | null, leaves?: true) => void = () => {}): Promise<RecoveryStep> {
     const safe = getAddress(rec.safe) as Address
     const module = getAddress(rec.module ?? RECOVERY_MODULE) as Address
     // What is asked about is what is answered for, whatever the record says once the chain has answered. A cancel kept by a version that
@@ -717,7 +915,7 @@ export class GuardianRecoveryRelay {
       (hash, nonce) => {
         if (again && again.nonce !== nonce) throw new Error(`guardian-recovery: a second finalize was signed with nonce ${nonce} and not ${again.nonce}: not sent`)
         // Signed again with the fees of before it is the same transaction.
-        keep({ txs: [...new Set([...(again?.txs ?? []), hash])], from: again ? this.signerOf(again) : this.deps.relayer(), nonce, at: again?.at ?? new Date(this.now()).toISOString() })
+        keep({ txs: [...new Set([...(again?.txs ?? []), hash])], from: again ? this.signerOf(again) : this.deps.relayer(), nonce, at: again?.at ?? new Date(this.now()).toISOString() }, true)
       },
       again && { nonce: again.nonce, beside: again.txs as Hex[] },
     )

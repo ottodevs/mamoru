@@ -4,6 +4,9 @@ import type { AccountSafeJson } from '@mamoru/account/guardian/every-safe'
 import { operatorSignature } from './server.ts'
 import type { ReleaseView } from './release.ts'
 import type { PeerAnnounceAnswer } from './readiness.ts'
+import type { SafeForRecovery } from './guardian-recovery.ts'
+import type { AttemptWord, StageBody } from './recovery-attempt.ts'
+import type { RecoveryStands } from './recovery-progress.ts'
 
 /** What the remote operator answers a provision with: the Safe runs (`active`), or it is not provisioned yet and why. */
 export type RemoteProvision = { state: 'active'; address: Address; guardian?: 'held' | 'missing' | 'unknown'; /** otto/mamoru#613: the home's guardians that `guardian` is about, as that operator read them there. */ guardians?: Address[] } | { state: 'pending'; code: string }
@@ -159,6 +162,35 @@ export class RemotePeer {
     const s = b?.safe
     if (status !== 200 || !s || typeof s.safe !== 'string' || !isAddress(s.safe) || !Array.isArray(s.guardians)) throw new RemotePeerError(status, typeof b?.code === 'string' ? b.code : `HTTP_${status}`, 'the operator on the other network did not say what the Safe holds')
     return { safe: s, recovers: b.recovers === true }
+  }
+
+  /** otto/mamoru#613 (spec 018 RC-22, RC-23): the account's Safe there in a recovery of every Safe. A home with a guardian is not refused it. */
+  private async recovery(remote: AccountContext, path: string, payload: unknown): Promise<unknown> {
+    const { status, body } = await this.post(remote, path, payload)
+    if (status === 200) return body
+    const b = body as { code?: unknown; error?: unknown } | null
+    throw new RemotePeerError(status, typeof b?.code === 'string' ? b.code : `HTTP_${status}`, typeof b?.error === 'string' ? b.error : 'the operator on the other network refused')
+  }
+
+  async recoverySafe(remote: AccountContext, guardian: Address): Promise<SafeForRecovery> {
+    const s = (await this.recovery(remote, 'recovery-safe', { guardian })) as SafeForRecovery | null
+    if (!s || typeof s.safe !== 'string' || !isAddress(s.safe, { strict: false }) || !['target', 'left-out', 'refused', 'unread'].includes(s.kind)) throw new RemotePeerError(502, 'HTTP_502', 'the operator on the other network did not say what its Safe is')
+    return s
+  }
+
+  async recoveryStage(remote: AccountContext, stage: StageBody): Promise<void> {
+    const b = (await this.recovery(remote, 'recovery-stage', stage)) as { attempt?: unknown } | null
+    if (b?.attempt !== stage.nonce) throw new RemotePeerError(502, 'HTTP_502', 'the operator on the other network did not say that it has the request')
+  }
+
+  async recoveryDecide(remote: AccountContext, attempt: string, decision: AttemptWord): Promise<'has-it' | 'unknown'> {
+    const b = (await this.recovery(remote, 'recovery-decide', { attempt, decision })) as { attempt?: unknown; has?: unknown } | null
+    if (b?.attempt !== attempt || (b.has !== 'has-it' && b.has !== 'unknown')) throw new RemotePeerError(502, 'HTTP_502', 'the operator on the other network did not say that it has the decision')
+    return b.has
+  }
+
+  async recoveryStands(remote: AccountContext, attempt: string): Promise<RecoveryStands['targets'][number] | null> {
+    return (await this.recovery(remote, 'recovery-stands', { attempt })) as RecoveryStands['targets'][number] | null
   }
 
   /**

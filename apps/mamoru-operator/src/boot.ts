@@ -47,6 +47,7 @@ import { ReplayLog } from './replay-log.ts'
 import { PrincipalScanLoop, scanStart, type PrincipalScan, type RawLog, type ScanDeps } from './principal-scan.ts'
 import { LiveStateFollower, liveStateDirs, liveStateFileOf, SHADOW_FOLLOW_MS, SHADOW_REFUSAL, shadowBootRefusal, shadowStateRoot, shadowSwitches } from './shadow.ts'
 import { PeerExposure, parsePeerOperators } from './exposure.ts'
+import { decisionAsker } from './recovery-attempt.ts'
 
 /** otto/mamoru#343: the Monad snapshot loop reads every 5 minutes (RPC budget, otto/mamoru#285); the worked reader tolerates gaps up to 25. */
 const MONAD_SNAPSHOT_MS = 5 * 60_000
@@ -998,6 +999,7 @@ export async function bootOperator(o: BootOptions) {
   // otto/mamoru#212: the operators of the other chains, read for the account's total across chains.
   const peerList = parsePeerOperators(o.peerOperators, chainId)
   const peers = peerList.length ? new PeerExposure(peerList, o.secret) : null
+  const homeOperator = peerList.find((p) => p.chainId === BASE_CHAIN_ID)
   // otto/mamoru#251: the operators of v6's remote chains provision each account's own Safe there (Base only, v6 offered).
   // otto/mamoru#293: the V4 stack of this chain, only when its registry file pins all four contracts (none of V4 otherwise).
   const oneAuth = oneAuthV4Deployment(registry) ?? undefined
@@ -1106,6 +1108,8 @@ export async function bootOperator(o: BootOptions) {
       ...(bridgeMonad ? { bridgeMonad } : {}),
       ...(remoteDepth ? { remoteDepth } : {}),
       ...(Object.keys(remotePeers).length ? { remotePeers } : {}),
+      // otto/mamoru#613 (spec 018 RC-23): who decides of a recovery that has a request here.
+      ...(chainId !== BASE_CHAIN_ID && homeOperator ? { askRecoveryDecision: decisionAsker(homeOperator.url, o.secret) } : {}),
       ...(oneAuth ? { oneAuth } : {}),
       ...(homeClient ? { homeClient } : {}),
       ...(returnHome ? { returnHome } : {}),

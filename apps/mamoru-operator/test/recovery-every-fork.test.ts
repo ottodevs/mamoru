@@ -1,0 +1,162 @@
+// otto/mamoru#613 (spec 018 RC-20 to RC-27): one recovery on the three networks, on forks of Base, Ethereum and Monad with the contracts
+// live there. The account is the one of `recovery-operators.ts`, its Safes made as onboarding makes them and given the file by the
+// passkey's approval; the two operators are the real ones and speak over their routes. Monad has no passkey factory yet, so the
+// repo's plan for it is replayed first.
+//
+// The file signs one text and one request for each network, by their real ids, so each fork runs at its own (nothing is sent but to
+// the local anvils). Run: PATH=$HOME/.foundry/bin:$PATH MAMORU_GUARDIAN_RECOVERY_FORK=1 bun test apps/mamoru-operator/test/recovery-every-fork.test.ts
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
+import { isAddressEqual, type Hex } from 'viem'
+import type { Address } from '@mamoru/domain'
+import { cancelRecoveryTx, guardianSetupTx, revokeGuardianTx } from '@mamoru/account/guardian'
+import { accountSetup } from '@mamoru/account/recovery'
+import { remoteInput, remoteSafe } from '@mamoru/account/remote'
+import { createProxyCall, execTransactionData, webAuthnSigner, type SafeTx } from '@mamoru/account/safe'
+import { address, monadRegistry } from '@mamoru/registry'
+import { factorySpec, planFactory } from '../../../packages/scenarios/monad/webauthn-factory.ts'
+import { signSafeTxWithPasskey } from '../../../packages/scenarios/webauthn/index.ts'
+import { FORK_BASE, FORK_ETHEREUM, FORK_MONAD, startFork, type Fork } from './recovery-fork-world.ts'
+import { after, asks, ctx, FILE, HOME, K3, monadCtx, operators, ownClock, pass, passkey, quiet, quietly, realClock, REMOTE, SPEC, stopServers, type Operators } from './recovery-operators.ts'
+
+const RUN = process.env.MAMORU_GUARDIAN_RECOVERY_FORK === '1'
+const LONG = 600_000
+const SIGNER_FACTORY = '0xF7488fFbe67327ac9f37D5F722d83Fc900852Fbf' as const
+
+describe.skipIf(!RUN)('a recovery on Base, Ethereum and Monad, on forks of the three (RC-23)', () => {
+  let nets: { base: Fork; eth: Fork; monad: Fork }
+  let clean: Hex[]
+  const forks = () => [nets.base, nets.eth, nets.monad]
+  const safeOn = (f: Fork): Address => (f === nets.monad ? REMOTE : HOME)
+  const approved = async (f: Fork, tx: SafeTx) => {
+    const { receipt } = await f.send({ to: safeOn(f), data: execTransactionData(tx, signSafeTxWithPasskey(passkey, safeOn(f), f.chainId, tx)) })
+    expect(receipt.status).toBe('success')
+  }
+  const snapshot = async () => (clean = await Promise.all(forks().map((f) => f.rpc('evm_snapshot') as Promise<Hex>)))
+  /** The final block is after all that was done: anvil's is 64 behind. */
+  const final = (w: Operators) => Promise.all(forks().map((f) => f.rpc('anvil_mine', ['0x50']))).then(() => pass(w))
+  /** The new owner of the request that waits on each, and in how many days it can end. */
+  const waiting = () =>
+    Promise.all(
+      forks().map(async (f) => {
+        const [{ request, owners }, { timestamp }] = [await f.read(safeOn(f)), await f.pc.getBlock()]
+        expect(owners).toEqual([address('SafeWebAuthnSharedSigner', f.registry)])
+        return request && request.newOwners.length === 1 && isAddressEqual(request.newOwners[0]!, K3) ? Math.round(Number(request.executeAfter - timestamp) / 86_400) : null
+      }),
+    )
+
+  beforeAll(async () => {
+    const [base, eth, monad] = await Promise.all([startFork(FORK_BASE, true), startFork(FORK_ETHEREUM, true), startFork(FORK_MONAD, true)])
+    nets = { base, eth, monad }
+    for (const step of planFactory(factorySpec(), ((await monad.pc.getCode({ address: SIGNER_FACTORY })) ?? '0x') as Hex).steps) expect((await monad.send(step)).receipt.status).toBe('success')
+    for (const f of forks()) {
+      const setup = f === monad ? remoteSafe(remoteInput(ctx, SPEC, monadRegistry)).setup : accountSetup([address('SafeWebAuthnSharedSigner', f.registry)], BigInt(ctx.saltNonce), webAuthnSigner(passkey.x, passkey.y, f.registry), f.registry)
+      expect((await f.send(createProxyCall(setup, f.registry))).receipt.status).toBe('success')
+      await approved(f, guardianSetupTx(safeOn(f), FILE, 0n, { registry: f.registry }))
+      expect(await f.read(safeOn(f))).toMatchObject({ guardians: [FILE], guardianThreshold: 1n, request: null })
+    }
+    await snapshot()
+  }, LONG)
+  afterAll(async () => {
+    await Promise.all(Object.values(nets ?? {}).map((f) => f.stop()))
+  })
+  beforeEach(ownClock)
+  afterEach(async () => {
+    realClock()
+    stopServers()
+    await Promise.all(forks().map((f, i) => f.rpc('evm_revert', [clean[i]])))
+    await snapshot()
+  })
+
+  /** The operators with these ports: `sends` false on one that refuses to send. */
+  const ops = (sends = { eth: true, monad: true }) => {
+    const port = (f: Fork, on: () => boolean) => ({ client: f.pc, relayer: f.relayer, send: async (...a: Parameters<Fork['send']>) => (on() ? f.send(...a) : Promise.reject(new Error('no gas for it'))) })
+    return operators({ base: port(nets.base, () => true), eth: port(nets.eth, () => sends.eth), monad: port(nets.monad, () => sends.monad) }, ctx, monadCtx)
+  }
+  const list = (w: Operators) => w.baseOp.op.recoveryTargets(ctx, { guardian: FILE })
+  const start = (w: Operators, body: unknown) =>
+    quietly(async () => {
+      const said = await w.baseOp.op.startRecovery(ctx, body)
+      await quiet(w)
+      return said
+    })
+
+  test(
+    'RCS-31: one opening of the file, a request that waits on each of the three, and what was kept to send goes once they are final',
+    async () => {
+      const w = ops()
+      const targets = await list(w)
+      expect([targets.targets.map((t) => [t.chainId, t.safe]), targets.leftOut]).toEqual([[[8453, HOME], [1, HOME], [143, REMOTE]], []])
+      await start(w, await asks(targets))
+      for (let i = 0; i < 2; i++) await pass(w)
+      expect(await waiting()).toEqual(targets.targets.map((t) => Math.round(t.waitSeconds / 86_400)))
+      expect(w.slots()).toEqual(['waiting', 'waiting', 'waiting'])
+      expect(w.locked()).toEqual([true, true])
+      expect(w.baseOp.op.recoveryProgress(ctx, { newOwner: K3 })?.targets.map((t) => [t.chainId, t.state])).toEqual([[8453, 'waiting'], [1, 'waiting'], [143, 'waiting']])
+      const records = () => [w.baseOp.acc.guardianRecovery, w.baseOp.acc.recoveryElsewhere?.[1]?.guardianRecovery, w.monadOp.acc.guardianRecovery]
+      expect(records().map((r) => !!r?.kept)).toEqual([true, true, true])
+      await final(w)
+      expect(records().map((r) => !!r?.kept)).toEqual([false, false, false])
+    },
+    LONG,
+  )
+
+  test(
+    'one network without the file is left out by its name, and nothing is sent there',
+    async () => {
+      const [w, f] = [ops(), nets.eth]
+      const before = await f.pc.getBlockNumber()
+      const { module } = await f.read(HOME)
+      // Taken off there by its owner.
+      await approved(f, revokeGuardianTx('0x0000000000000000000000000000000000000001', FILE, 0n, 1n, module))
+      const targets = await list(w)
+      expect([targets.targets.map((t) => t.chainId), targets.leftOut]).toEqual([[8453, 143], [{ chainId: 1, safe: HOME, reason: 'no-file', hasMoney: false }]])
+      await start(w, await asks(targets))
+      await pass(w)
+      expect((await waiting()).map((d) => d !== null)).toEqual([true, false, true])
+      expect(w.slots()).toEqual(['waiting', undefined, 'waiting'])
+      expect(await f.pc.getBlockNumber()).toBe(before + 1n)
+    },
+    LONG,
+  )
+
+  test(
+    'one whose request did not leave has it later, and the date is the one of its own network',
+    async () => {
+      const sends = { eth: true, monad: false }
+      const w = ops(sends)
+      await start(w, await asks(await list(w)))
+      await pass(w)
+      expect((await waiting()).map((d) => d !== null)).toEqual([true, true, false])
+      sends.monad = true
+      after(3_600_000)
+      for (let i = 0; i < 2; i++) await pass(w)
+      expect((await waiting()).map((d) => d !== null)).toEqual([true, true, true])
+      expect(w.slots()).toEqual(['waiting', 'waiting', 'waiting'])
+    },
+    LONG,
+  )
+
+  test(
+    'RC-27: the old passkey cancels it on Base, the attempt is over for all of them, and after the wait nothing is finalized on any',
+    async () => {
+      const w = ops()
+      await start(w, await asks(await list(w)))
+      for (let i = 0; i < 2; i++) await pass(w)
+      const { module } = await nets.base.read(HOME)
+      await approved(nets.base, cancelRecoveryTx(1n, module))
+      for (let i = 0; i < 2; i++) await pass(w)
+      await final(w)
+      for (let i = 0; i < 2; i++) await pass(w)
+      expect((await waiting()).map((d) => d !== null)).toEqual([false, true, true])
+      expect(w.baseOp.acc.recoveryAttempt?.ended).toBeDefined()
+      expect(w.baseOp.op.recoveryProgress(ctx, { newOwner: K3 })?.targets.map((t) => t.state)).toEqual(['cancelled', 'waiting', 'waiting'])
+      await Promise.all(forks().map((f) => f.warp(20 * 86_400)))
+      after(20 * 86_400_000)
+      for (let i = 0; i < 3; i++) await pass(w)
+      for (const f of forks()) expect((await f.read(safeOn(f))).owners).toEqual([address('SafeWebAuthnSharedSigner', f.registry)])
+      // The Safe of Base is free again, and the ones where a request waits are not.
+      expect([w.baseOp.acc.guardianRecovery, w.monadOp.acc.guardianRecovery?.state]).toEqual([undefined, 'waiting'])
+    },
+    LONG,
+  )
+})

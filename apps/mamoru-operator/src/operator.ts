@@ -96,12 +96,14 @@ import { webAuthnSigner } from '@mamoru/account/safe'
 import { GUARDIAN_CHANGE_GAS, GuardianRelay, NOT_OFFERED, type GuardianAccount, type GuardianDone, type GuardianPrepareBody, type GuardianToSign, type HomeGuardians } from './guardian.ts'
 import { teamKeys, teamOf, teamSafeAt, teamSafeFor, type TeamSafe } from '@mamoru/account/team-safe'
 import type { TeamSafeReads } from './team-safe.ts'
-import { accountGuardians, accountSafe, noWayBackThere, SAFE_NETWORKS, type AccountGuardiansJson, type AccountSafeJson } from '@mamoru/account/guardian/every-safe'
+import { accountGuardians, accountSafe, noWayBackThere, SAFE_NETWORKS, type AccountGuardiansJson, type AccountSafeJson, type SafeChainId } from '@mamoru/account/guardian/every-safe'
+import type { RecoveryTargets } from '@mamoru/account/guardian/recovery-every'
 import { inPower, readGuardian, readRecoveryWait, RecoveryModuleCodeError, recoveryModulePin, RECOVERY_MODULE, waitText, type GuardianClient, type GuardianRead, type GuardianStatusJson, type RecoveryRequest, setUpWaitSeconds, socialRecoveryModuleAbi, type GuardianFollow } from '@mamoru/account/guardian'
 import { alsoDenied, endInEvents, endKnown, landings, moduleProblem, openEntry, ownersAgainst, RECOVERY_EVENTS_UNMARKED_S, RecoveryEvents, RECOVERY_FINAL_ASK_MS, reportedEntry, stepWatch, undoEnd, watchedModule, watchMany, watchOne, type EndBlock, type RecoveriesView, type RecoveryEnd, type WatchedRecovery, type SafeModules, type WatchEvent, type WatchRead } from './recovery-watch.ts'
 import { keptFor, prepareRemoteGuardian, remoteGuardianAtProvision, remoteGuardianHeld, RemoteGuardianError, sameGuardians, signedFor, submitRemoteGuardian, type RemoteGuardianPorts, type RemoteGuardianTarget, type RemoteGuardianView } from './remote-guardian.ts'
-import { ETHEREUM_BLOCK_SECONDS, GuardianRecoveryRelay, RECOVERS_EVERY_SAFE, RECOVERY_FINAL_LATE_MS, RECOVERY_GAS, RECOVERY_NOT_BOUND_EVERY_MS, RECOVERY_OPEN_EVERY_S, RECOVERIES_AT_ONCE, RECOVERY_NONCE_LOST_MS, RECOVERY_PASS_LATE_EVERY_MS, RECOVERY_PASS_LATE_MS, RECOVERY_UNSETTLED_MS, type Finalize, type RecoveryPrepareBody, type RecoveryRecord, type RecoveryRequested, type RecoveryRetry, type RecoveryStep, type RecoveryToSign, type SeenAt, type TxStatus } from './guardian-recovery.ts'
-import { endedStands, recoveryStands, withOthers, type EndedRecovery, type RecoveryStands } from './recovery-progress.ts'
+import { ETHEREUM_BLOCK_SECONDS, GuardianRecoveryRelay, RECOVERS_EVERY_SAFE, RECOVERY_FINAL_LATE_MS, RECOVERY_GAS, RECOVERY_NOT_BOUND_EVERY_MS, RECOVERY_OPEN_EVERY_S, RECOVERIES_AT_ONCE, RECOVERY_NONCE_LOST_MS, RECOVERY_PASS_LATE_EVERY_MS, RECOVERY_PASS_LATE_MS, RECOVERY_UNSETTLED_MS, type Finalize, type RecoveryPrepareBody, type RecoveryRecord, type RecoveryRequested, type RecoveryRetry, type RecoveryStep, type RecoveryToSign, type SafeForRecovery, type SeenAt, type TxStatus } from './guardian-recovery.ts'
+import { endedStands, neverLeft, recoveryStands, withOthers, type EndedRecovery, type RecoveryStands } from './recovery-progress.ts'
+import { RecoveryAttempts, type AttemptDecision } from './recovery-attempt.ts'
 import { GUARDIANS_NOW_MAX_AGE_S, guardiansNow, witnessProblem, type RecoveryWitnesses } from './recovery-witnesses.ts'
 import { startOwnerMove, stepOwnerMove, type OwnerMove, type OwnerMovePorts, type Registration } from './owner-move.ts'
 import { inputHashOf, type DecisionLog } from './decision-log.ts'
@@ -1006,7 +1008,7 @@ export type OperatorConfig = {
    * (remote-peer.ts), by chain id. A v6 approval asks the remote one for its session key, commits to the Safe that gives,
    * and once it lands asks it to provision that Safe. Absent for a chain: no v6 approval is built for it.
    */
-  remotePeers?: Partial<Record<number, Pick<RemotePeer, 'key' | 'provision'> & Partial<Pick<RemotePeer, 'migrateV4' | 'release' | 'releaseStatus' | 'announce' | 'returnHomeStatus' | 'remoteGuardian' | 'guardianSafe' | 'guardian'>>>>
+  remotePeers?: Partial<Record<number, Pick<RemotePeer, 'key' | 'provision'> & Partial<Pick<RemotePeer, 'migrateV4' | 'release' | 'releaseStatus' | 'announce' | 'returnHomeStatus' | 'remoteGuardian' | 'guardianSafe' | 'guardian' | 'recoverySafe' | 'recoveryStage' | 'recoveryDecide' | 'recoveryStands'>>>>
   /**
    * otto/mamoru#401, Base side: MamoruActionPolicyV3's depth (`_depthIn`) of `pool` on `chainId` over `bandTicks`, in its
    * budget token (token1 when `in1`), as the remote Safe's first swap will check it. A new remote Safe's cap is sized so
@@ -1029,6 +1031,8 @@ export type OperatorConfig = {
   homeClient?: PublicClient
   /** otto/mamoru#613 (spec 018 RC-13): whether this operator recovers an account on every Safe it has. Absent: RECOVERS_EVERY_SAFE. */
   recoversEverySafe?: boolean
+  /** otto/mamoru#613 (spec 018 RC-23): on Monad, asks the operator of the homes what it decided of an attempt. Absent: nobody to ask. */
+  askRecoveryDecision?: (attempt: string) => Promise<AttemptDecision>
   /**
    * otto/mamoru#523: a shadow operator (MAMORU_OPERATOR_SHADOW=1, shadow.ts). Its engines decide only (`decideOnly`), and
    * every loop that would send, sign, settle an owner op or ask a peer operator to act is not run: resume starts the
@@ -2709,13 +2713,13 @@ export class Operator {
   }
 
   /**
-   * The recovery records that hold the owner-set lock, of whichever Safe of the account: all but one that is `bound` and that the app was told of. Until it was,
+   * The recovery records that hold the owner-set lock, of whichever Safe of the account: all but one that can never land any more, and one that is `bound` and that the app was told of. Until it was,
    * the passkey that recovery installed does not sign in, so it could not cancel the next one, and the Worker would learn of
    * the two in the wrong order.
    */
   private openRecoveries(acc: AccountState | undefined): RecoveryRecord[] {
     if (!acc) return []
-    return this.recoverySlots(acc).flatMap(({ at }) => [at.guardianRecovery, at.guardianRecoveryDone]).filter((r) => r !== undefined).filter((r) => r.state !== 'bound' || r.told !== 'bound')
+    return this.recoverySlots(acc).flatMap(({ at }) => [at.guardianRecovery, at.guardianRecoveryDone]).filter((r) => r !== undefined).filter((r) => !r.stopped && (r.state !== 'bound' || r.told !== 'bound'))
   }
 
   /** otto/mamoru#613 (spec 018, T5): where the recovery of each Safe of the account that this operator sends for is kept, its own chain's first. */
@@ -4460,7 +4464,8 @@ export class Operator {
    */
   private async retryableRecovery(acc: AccountState): Promise<RecoveryRetry | null> {
     const r = acc.guardianRecovery
-    if (!r || r.state !== 'sending' || r.chainId !== this.cfg.chainId) return null
+    // One that is kept is sent again by itself (recovery-attempt.ts).
+    if (!r || r.state !== 'sending' || r.kept || r.chainId !== this.cfg.chainId) return null
     // Its transaction, when one was signed, must be pending nowhere: never mined (dropped, replaced) or mined and reverted.
     // The signed request is single use (the module's nonce), so sending it again can never start two recoveries.
     if (r.txHash && (await this.guardianRecoveryRelay().txPending(r.txHash as Hex).catch(() => true))) return null
@@ -4549,6 +4554,17 @@ export class Operator {
     return null
   }
 
+  /**
+   * Spec 018 RC-23: the hold for a recovery of every Safe. An attempt that ended with nothing of it sent keeps its records until that is final on
+   * each chain (`keptOver`), about 20 minutes. The file can ask again before that: the new records take their place under the same lock, and
+   * each chain is asked first if a recovery waits there.
+   */
+  private async everyStartHold(acc: AccountState): Promise<(() => void) | null> {
+    const open = this.openRecoveries(acc)
+    if (open.length && open.every(neverLeft) && !acc.backupInFlight && !acc.siblingBackupInFlight) return this.recoveryRetryHold(acc.accountKey)
+    return (await this.recoveryStartHold(acc))?.release ?? null
+  }
+
   async prepareGuardianRecovery(ctx: AccountContext, body: RecoveryPrepareBody): Promise<RecoveryToSign> {
     this.assertLive()
     const { acc, live } = this.account(ctx, { readOnly: true })
@@ -4573,9 +4589,10 @@ export class Operator {
     const { acc } = this.account(ctx, { readOnly: true })
     if (typeof body?.newOwner !== 'string' || !isAddress(body.newOwner, { strict: false })) throw new HttpError(400, 'BAD_REQUEST', 'name the new passkey by its owner address')
     const owner = body.newOwner
+    const attempt = acc.recoveryAttempt
+    if (attempt && isAddressEqual(getAddress(attempt.owner), owner)) return this.recoveryAttempts().progress(acc, attempt)
     const [home, ...others] = this.recoverySlots(acc).map(({ chainId, at }) => {
-      const registry = chainId === this.cfg.chainId ? this.cfg.registry : ethereumRegistry
-      const wait = (module: string | undefined) => recoveryModulePin((module ?? RECOVERY_MODULE) as Address, registry)?.waitSeconds ?? setUpWaitSeconds(registry)
+      const wait = (module: string | undefined) => this.recoveryWait(chainId, module)
       const rec = [at.guardianRecovery, at.guardianRecoveryDone].find((r) => r && isAddressEqual(getAddress(r.owner), owner))
       if (rec) return recoveryStands(rec, wait(rec.module))
       const ended = at.guardianRecoveryEnded
@@ -4583,6 +4600,117 @@ export class Operator {
     })
     return home ? withOthers(home, others.filter((o) => o !== null)) : null
   }
+
+  /** How long the module of a recovery makes it wait; none named: today's. */
+  private recoveryWait(chainId: number, module: string | undefined): number {
+    const registry = chainId === this.cfg.chainId ? this.cfg.registry : ethereumRegistry
+    return recoveryModulePin((module ?? RECOVERY_MODULE) as Address, registry)?.waitSeconds ?? setUpWaitSeconds(registry)
+  }
+
+  // ---- otto/mamoru#613 (spec 018 RC-20 to RC-28): a recovery of every Safe of the account (recovery-attempt.ts) ---------
+
+  private recoveryAttempts(): RecoveryAttempts {
+    const peer = this.cfg.remotePeers?.[BRIDGE_MONAD_CHAIN_ID]
+    return (this.attemptsHeld ??= new RecoveryAttempts({
+      chainId: this.cfg.chainId as SafeChainId,
+      registry: this.cfg.registry,
+      save: (acc) => {
+        const known = !!this.store.state.accounts[acc.accountKey]
+        this.store.state.accounts[acc.accountKey] ??= acc
+        try {
+          this.store.save()
+        } catch (e) {
+          if (!known) delete this.store.state.accounts[acc.accountKey]
+          throw e
+        }
+      },
+      relay: (chainId) => this.recoveryRelayOf(chainId),
+      peer: peer?.recoverySafe && peer.recoveryStage && peer.recoveryDecide && peer.recoveryStands ? (peer as RemotePeer) : null,
+      // RC-22: by this operator's records, and never what the Worker says. A V4 remote follows the owners of its home by itself (RC-35).
+      safes: (acc) => ({
+        own: [{ chainId: this.cfg.chainId as SafeChainId, safe: getAddress(acc.ctx.address) as Address }, ...(this.siblingKnown(acc) ? [{ chainId: ETHEREUM_CHAIN_ID as SafeChainId, safe: getAddress(acc.ctx.address) as Address }] : [])],
+        elsewhere: this.monadSafes(acc).flatMap(({ role, safe, ctx }) => (role === 'remote' ? [{ chainId: BRIDGE_MONAD_CHAIN_ID as SafeChainId, safe, ctx }] : [])),
+      }),
+      hold: (accountKey) => this.recoveryRetryHold(accountKey),
+      sends: (acc) => this.everySafe && this.inScope(acc, 'guardian_recovery'),
+      end: (at) => this.endRecoveryAttempt(at),
+      noteFile: (acc, rec) => void this.noteFiles(acc, rec.chainId, rec.safe, [rec.guardian]),
+      wait: (chainId, module) => this.recoveryWait(chainId, module),
+      askHome: this.cfg.askRecoveryDecision ?? null,
+    }))
+  }
+  private attemptsHeld: RecoveryAttempts | null = null
+
+  /** Why no recovery of every Safe starts here now: the switch, and what it takes to follow one to its end. */
+  private everyRecoveryAsked(ctx: AccountContext, there = false): AccountState {
+    this.assertLive()
+    // A V4 remote is not one of the Safes a recovery is about.
+    if (there !== !!ctx.remote || (ctx.remote && isV4RemoteSpec(ctx.remote))) throw new HttpError(400, 'BAD_REQUEST', 'not a Safe that is recovered here')
+    const { acc } = this.account(ctx, { readOnly: true })
+    const off = new HttpError(409, 'RECOVERY_NOT_OFFERED', 'no recovery with a recovery file is offered for this account')
+    if (!this.everySafe || !this.inScope(acc, 'guardian_recovery')) throw off
+    const cannot = !there && !this.siblingBackup ? 'Ethereum is not read here (MAMORU_L1_RPC_URL)' : witnessProblem(this.cfg.recoveryWitnesses ?? [])
+    if (cannot) {
+      logErr(`[guardian-recovery] ${ctx.accountKey.slice(0, 8)} ${shortAddress(ctx.address)}: a recovery was asked for and refused:`, cannot)
+      throw off
+    }
+    if (acc.oneAuth?.ownerMove) throw new HttpError(409, 'RECOVERY_BUSY', 'your account is still being updated after its last owner change: try again later')
+    return acc
+  }
+
+  /** POST guardian-recovery/targets, asked by the Worker once the file proved that it is held: the Safes a recovery by it covers now, and those it leaves out. */
+  async recoveryTargets(ctx: AccountContext, body: { guardian?: unknown } | null): Promise<RecoveryTargets> {
+    const acc = this.everyRecoveryAsked(ctx)
+    if (typeof body?.guardian !== 'string' || !isAddress(body.guardian, { strict: false })) throw new HttpError(400, 'BAD_REQUEST', 'the recovery file is not an address')
+    return this.recoveryAttempts().targets(acc, getAddress(body.guardian) as Address).catch((e) => this.backupRefusal(e))
+  }
+
+  /** POST guardian-recovery/start: the recovery the file signed, on every Safe of the account or on none. */
+  async startRecovery(ctx: AccountContext, body: unknown): Promise<{ attempt: string; progress: RecoveryStands }> {
+    const acc = this.everyRecoveryAsked(ctx)
+    const started = await this.recoveryAttempts().start(acc, body, () => this.everyStartHold(acc)).catch((e) => this.backupRefusal(e))
+    this.recoveryGoesOn(acc)
+    if (!this.siblingKnown(acc)) void this.noteStrangeSafe(acc)
+    return started
+  }
+
+  /** What may leave does so now, and not at the next pass. */
+  private recoveryGoesOn(acc: AccountState): void {
+    void this.recoveryAttempts().run(acc).catch((e) => logErr(`[guardian-recovery] ${acc.accountKey.slice(0, 8)}:`, e))
+  }
+
+  /** RC-10, RCS-37: a Safe at the account's address on Ethereum that Mamoru did not make is said, and changes nothing. */
+  private async noteStrangeSafe(acc: AccountState): Promise<void> {
+    if ((await this.onEthereum(acc, null)) === 'others') logErr('[alert]', `recovery on ${acc.accountKey.slice(0, 8)} ${shortAddress(acc.ctx.address)}: there is a Safe at its address on Ethereum that is not in the records of Mamoru; the recovery goes on without it`)
+  }
+
+  /** The operator of the home asks: what the account's Safe here is to a recovery by that file. */
+  async recoverySafeHere(ctx: AccountContext, body: { guardian?: unknown } | null): Promise<SafeForRecovery> {
+    return this.recoveryAttempts().safeHere(this.everyRecoveryAsked(ctx, true), body).catch((e) => this.backupRefusal(e))
+  }
+
+  async stageRecoveryHere(ctx: AccountContext, body: unknown): Promise<{ attempt: string }> {
+    const acc = this.everyRecoveryAsked(ctx, true)
+    return this.recoveryAttempts().stageHere(acc, body, () => this.everyStartHold(acc)).catch((e) => this.backupRefusal(e))
+  }
+
+  /** Behind no flag: a decision is taken in whatever was turned off since. What may be sent is asked again when it is sent. */
+  async decideRecoveryHere(ctx: AccountContext, body: { attempt?: unknown; decision?: unknown } | null): Promise<{ attempt: string; has: 'has-it' | 'unknown' }> {
+    const { acc } = this.account(ctx, { readOnly: true })
+    const said = await this.recoveryAttempts().decideHere(acc, body).catch((e) => this.backupRefusal(e))
+    this.recoveryGoesOn(acc)
+    return said
+  }
+
+  recoveryStandsHere(ctx: AccountContext, body: { attempt?: unknown } | null): RecoveryStands['targets'][number] | null {
+    return this.recoveryAttempts().standsHere(this.account(ctx, { readOnly: true }).acc, body)
+  }
+
+  /** What this operator decided of an attempt, for the one of another chain that holds a request of it. */
+  recoveryDecision(attempt: string): AttemptDecision {
+    return this.recoveryAttempts().decisionOf(Object.values(this.store.state.accounts).find((a) => a.recoveryAttempt?.id === attempt)?.recoveryAttempt)
+  }
+
 
   /** otto/mamoru#497: POST guardian-recovery. The file's EIP-712 signature; the recovery hold is taken before any check and kept to the record. */
   async requestGuardianRecovery(ctx: AccountContext, body: { prepareId?: unknown; signature?: unknown }): Promise<RecoveryRequested> {
@@ -4681,8 +4809,10 @@ export class Operator {
       if (untold.length && !force) throw new HttpError(409, 'RECOVERY_NOT_TOLD', `the app does not know yet that this account was recovered (${untold.map((x) => x.state).join(', ')}): nothing released; with "force": true it is released, and the new passkey then never signs in by itself`)
       const released: string[] = []
       if (at.guardianRecovery && !finished(at.guardianRecovery)) {
-        released.push(at.guardianRecovery.state)
+        const had = at.guardianRecovery
+        released.push(had.state)
         this.endRecoveryAttempt(at)
+        this.recoveryAttempts().released(acc!, had)
       }
       if (all) {
         for (const x of [at.guardianRecovery, at.guardianRecoveryDone]) if (x) released.push(x.state)
@@ -4774,13 +4904,14 @@ export class Operator {
     const pass = (this.recoveryPass = { since: Date.now(), at: new Set<string>(), told: null })
     for (const chainId of new Set([this.cfg.chainId, ETHEREUM_CHAIN_ID])) this.recoveryRelayOf(chainId)?.events.begin()
     // The Safes of one account one after another, the home first: what the others do depends on it.
-    const left = Object.values(this.store.state.accounts).filter((acc) => this.recoverySlots(acc).some(({ at }) => at.guardianRecovery))
+    const attempts = this.recoveryAttempts()
+    const left = Object.values(this.store.state.accounts).filter((acc) => this.recoverySlots(acc).some(({ at }) => at.guardianRecovery) || attempts.wants(acc))
     const follow = async () => {
       for (let acc = left.shift(); acc; acc = left.shift()) {
         const who = `${acc.accountKey.slice(0, 8)} ${shortAddress(acc.ctx.address)}`
         pass.at.add(who)
         // Each on its own: a finished one is told to the app whatever fails in what follows it.
-        const steps = [...this.recoverySlots(acc).map(({ chainId, at }) => () => this.followRecovery(acc, chainId, at)), () => this.tellRecovery(acc)]
+        const steps = [() => attempts.run(acc), ...this.recoverySlots(acc).map(({ chainId, at }) => () => this.followRecovery(acc, chainId, at)), () => this.tellRecovery(acc)]
         for (const step of steps) await step().catch((e) => logErr(`[guardian-recovery] ${who}:`, e))
         pass.at.delete(who)
       }
@@ -4806,7 +4937,8 @@ export class Operator {
   /** `at`: where the recovery of the Safe on `chainId` is kept. */
   private async followRecovery(acc: AccountState, chainId: number, at: RecoverySlot): Promise<void> {
     const rec = at.guardianRecovery
-    if (!rec || rec.chainId !== chainId || rec.state === 'bound' || rec.state === 'recovered') return
+    // Stored and not sent, or never to be sent: there is nothing of it on chain.
+    if (!rec || rec.chainId !== chainId || rec.state === 'bound' || rec.state === 'recovered' || rec.state === 'staged' || rec.stopped) return
     const isHome = chainId === this.cfg.chainId && !acc.ctx.remote
     // A request being relayed right now holds the owner-set lock: its own path writes the record.
     if (this.ownerSetHeld.has(acc.accountKey)) return
@@ -4821,9 +4953,11 @@ export class Operator {
       const kept = rec.seen
       const relay = this.recoveryRelayOf(chainId)
       if (!relay) return logErr(`[guardian-recovery] ${tag} chain ${chainId}:`, 'not followed, that network is not read here')
-      const step = await relay.advance(rec, this.inScope(acc, 'guardian_recovery') && (isHome || this.homeRecovered(acc, rec)), (finalize) => {
+      const step = await relay.advance(rec, this.inScope(acc, 'guardian_recovery') && !rec.over && (isHome ? !this.recoveryAttempts().others(acc, rec) : this.homeRecovered(acc, rec)), (finalize, leaves) => {
         // Released by ops, or asked for again, while the chain was read: what follows is not for this record, nor is it sent.
         if (at.guardianRecovery !== rec || rec.seen !== kept) throw new Error('the recovery changed while the chain was read')
+        // Its attempt ended meanwhile (RC-27). One that went out before is followed to its end all the same.
+        if (leaves && rec.over) throw new Error('its attempt ended while the chain was read')
         // On disk before it leaves, as the request is: its receipt says what it did even if this process never sees it land.
         const had = rec.finalize
         this.setFinalize(rec, finalize)
@@ -4836,7 +4970,9 @@ export class Operator {
       })
       // Released by ops, or asked for again, while the chain was read.
       if (at.guardianRecovery !== rec || rec.seen !== kept) return
-      // Kept with whatever it becomes below: what one node shows next does not undo what two providers said.
+      // Both kept with whatever it becomes below. The request is on chain, or was:
+      if (rec.kept && (step.kind === 'wait' || step.kind === 'due' || step.kind === 'seen')) rec.onChain = true
+      // and what one node shows next does not undo what two providers said.
       if (rec.state === 'taken') rec.taken = true
       this.noteOthers(rec, step, tag)
       this.noteDisputed(rec, step, tag)
@@ -4946,7 +5082,7 @@ export class Operator {
             Object.assign(rec, { state: 'sending', executeAfter: '0', reported: 'stale' })
             delete rec.lostAt
             delete rec.doneAt
-            logErr('[alert]', `recovery request for ${tag} chain ${rec.chainId}: gone from the chain for ${RECOVERY_UNSETTLED_MS / 60_000} min, nonce unspent; account locked, the file can ask for it again${rec.txHash ? ` (tx ${shortAddress(rec.txHash)})` : ''}`)
+            logErr('[alert]', `recovery request for ${tag} chain ${rec.chainId}: gone from the chain for ${RECOVERY_UNSETTLED_MS / 60_000} min, nonce unspent; account locked, ${rec.kept ? 'it is sent again' : 'the file can ask for it again'}${rec.txHash ? ` (tx ${shortAddress(rec.txHash)})` : ''}`)
           }
           this.store.save()
           break
@@ -4954,7 +5090,8 @@ export class Operator {
         case 'reverted':
         case 'void':
           // Reported once (the mark is on the record, so a restart does not report it again); a revert can follow a stale.
-          if (rec.reported !== step.kind) {
+          // One that is kept is sent again by itself, or says why not (recovery-attempt.ts).
+          if (rec.reported !== step.kind && (!rec.kept || rec.over)) {
             rec.reported = step.kind
             this.store.save()
             const why = step.kind === 'void' ? `the file ${shortAddress(rec.guardian)} is no longer a guardian there (or the module is off); it would sign again once it is` : step.kind === 'reverted' ? `its transaction ${shortAddress(rec.txHash!)} reverted` : `not seen on chain after ${RECOVERY_UNSETTLED_MS / 60_000} min${rec.txHash ? ` (tx ${shortAddress(rec.txHash)} not mined)` : ' (no transaction hash recorded)'}`
@@ -4972,7 +5109,7 @@ export class Operator {
       }
     } catch (e) {
       logErr(`[guardian-recovery] ${tag}:`, e)
-      if (acc.guardianRecovery === rec) this.tellUnknown(rec, tag, 'the pass that asks for it failed, and the log says why')
+      if (at.guardianRecovery === rec) this.tellUnknown(rec, tag, 'the pass that asks for it failed, and the log says why')
     }
     if (at.guardianRecovery === rec) this.noteLate(rec, tag)
   }
@@ -5110,8 +5247,8 @@ export class Operator {
   }
 
   private noteEnded(at: RecoverySlot, rec: RecoveryRecord, how: EndedRecovery['how']): void {
-    const { chainId, safe, owner, module, requestedAt, executeAfter } = rec
-    at.guardianRecoveryEnded = { chainId, safe, owner, ...(module ? { module } : {}), requestedAt, executeAfter, how }
+    const { chainId, safe, owner, module, challenge, requestedAt, executeAfter } = rec
+    at.guardianRecoveryEnded = { chainId, safe, owner, ...(module ? { module } : {}), ...(challenge ? { challenge } : {}), requestedAt, executeAfter, how }
   }
 
   private supersedeDone(at: RecoverySlot, tag: string): void {

@@ -10,6 +10,7 @@ import type { BackupInFlight } from './backup-owner.ts'
 import type { DepositRow } from './deposits.ts'
 import type { FlowBackfillJob, FlowCover, MintRow } from './flow-cover.ts'
 import type { RecoveryRecord } from './guardian-recovery.ts'
+import type { RecoveryAttempt } from './recovery-attempt.ts'
 import type { EndedRecovery } from './recovery-progress.ts'
 import type { WatchedRecovery } from './recovery-watch.ts'
 import type { SponsorEntry } from './sponsorship.ts'
@@ -236,6 +237,8 @@ export type AccountState = RecoverySlot & {
    * Ethereum, kept by the home's operator. Apart from the account's own, so a version from before this reads the home's as it always did.
    */
   recoveryElsewhere?: Record<number, RecoverySlot>
+  /** otto/mamoru#613 (spec 018 RC-23): the last recovery of every Safe of the account that was started here, on the home's operator. Its requests are in the slots. */
+  recoveryAttempt?: RecoveryAttempt
   /**
    * otto/mamoru#512: recovery requests the watch saw on chain for this Safe (relayed by Mamoru or not), pending and recently
    * ended (recovery-watch.ts). Read by the Worker (GET /recoveries) for the ops alert and the owner's banner.

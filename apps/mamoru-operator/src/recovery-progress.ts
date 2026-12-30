@@ -2,24 +2,32 @@
 // record alone, with no read of the chain: a page that is open asks once a minute, with no session.
 import type { RecoveryProgressView } from '@mamoru/domain'
 import type { RecoveryRecord } from './guardian-recovery.ts'
+import type { AttemptTarget, RecoveryAttempt } from './recovery-attempt.ts'
 
 /** How the account's last recovery ended without a new owner alone: the record itself is dropped then, and its lock with it. */
-export type EndedRecovery = Pick<RecoveryRecord, 'chainId' | 'safe' | 'owner' | 'module' | 'requestedAt' | 'executeAfter'> & {
+export type EndedRecovery = Pick<RecoveryRecord, 'chainId' | 'safe' | 'owner' | 'module' | 'challenge' | 'requestedAt' | 'executeAfter'> & {
   /** `changed`: no request waits and the owners are others, the new passkey among them. */
   how: 'cancelled' | 'changed'
 }
 
 type Target = RecoveryProgressView['targets'][number]
 /** Without the network's name, which is the Worker's to write. */
-export type RecoveryStands = Omit<RecoveryProgressView, 'targets' | 'leftOut'> & { targets: Omit<Target, 'network'>[] }
+export type RecoveryStands = Omit<RecoveryProgressView, 'targets' | 'leftOut'> & { targets: Omit<Target, 'network'>[]; leftOut?: { chainId: number; safe: string }[] }
 
 function stands(r: Pick<RecoveryRecord, 'chainId' | 'safe' | 'requestedAt' | 'executeAfter'>, state: RecoveryProgressView['state'], target: Target['state'], waitSeconds: number): RecoveryStands {
   const executeAfter = r.executeAfter === '0' ? null : r.executeAfter
   return { state, startedAt: r.requestedAt, readyAt: executeAfter, targets: [{ chainId: r.chainId, safe: r.safe, state: target, executeAfter, waitSeconds }] }
 }
 
+/** Of an attempt that ended, and this operator never sent it nor saw it on chain. */
+export const neverLeft = (r: RecoveryRecord): boolean => !!r.over && r.state === 'sending' && !r.txHash && !r.onChain
+
 export function recoveryStands(rec: RecoveryRecord, waitSeconds: number): RecoveryStands {
+  // RC-27: it is not sent any more, and either what was signed can never land or nothing of it was sent.
+  if (rec.stopped || neverLeft(rec)) return stands(rec, 'unsettled', 'left-behind', waitSeconds)
   switch (rec.state) {
+    case 'staged':
+      return stands(rec, 'staging', 'staged', waitSeconds)
     case 'sending':
       // Reported: nothing is sent again by itself, and nothing has ended. What was signed can still land, with its passkey, and the
       // file can ask for the same recovery once more (retryableRecovery).
@@ -47,4 +55,17 @@ export function withOthers(home: RecoveryStands, others: RecoveryStands[]): Reco
   const open = targets.some((t) => t.state === 'staged' || t.state === 'sending' || t.state === 'unsettled')
   const dates = targets.map((t) => t.executeAfter).filter((d) => d !== null)
   return { ...home, readyAt: open || !dates.length ? null : dates.reduce((a, b) => (BigInt(a) > BigInt(b) ? a : b)), targets }
+}
+
+/**
+ * RC-24: an attempt on every Safe, with what its other operators said last of theirs. Before its decision, and until every operator was
+ * told of it, it is being set up; dropped, nothing was sent anywhere; ended (RC-27), Mamoru sends nothing more for it.
+ */
+export function attemptStands(a: RecoveryAttempt, own: RecoveryStands[]): RecoveryStands {
+  // Of one that is over, what has no record never left: that Safe is as it was.
+  const state = a.ended || a.decision === 'drop' ? 'left-behind' : 'staged'
+  const line = (t: AttemptTarget, said?: RecoveryStands['targets'][number]): RecoveryStands => ({ state: 'staging', startedAt: a.startedAt, readyAt: null, targets: [said ?? { chainId: t.chainId, safe: t.safe, state, executeAfter: null, waitSeconds: t.waitSeconds }] })
+  const [home, ...rest] = a.own.map((t) => own.find((s) => s.targets[0]!.chainId === t.chainId) ?? line(t))
+  const all = withOthers(home!, [...rest, ...a.peers.map((p) => line(p, p.stands))])
+  return { ...all, state: a.decision === 'drop' ? 'dropped' : a.ended ? 'ended' : all.state, leftOut: a.leftOut }
 }
