@@ -3,7 +3,7 @@ import { getAddress, isAddress, isAddressEqual, zeroAddress, type Hex } from 'vi
 import type { Address } from '@mamoru/domain'
 import { backupOwnerChallenge, BackupOwnerError, safeTxHashOf, SENTINEL, verifyBackupProof, type BackupProof } from '@mamoru/account/backup-owner'
 import { guardianSetupMismatch, isCancelRecoveryOnly, isGuardianSetupOnly, isRevokeGuardianOnly, preparedModule, prevGuardianOf, recoveryModule, recoveryModules, type ModuleHolds } from '@mamoru/account/guardian'
-import { address, baseRegistry, monadRegistry } from '@mamoru/registry'
+import { address, baseRegistry, monadRegistry, registryFor } from '@mamoru/registry'
 import { teamCounts, teamKeys, teamOf, teamSafeAt, teamSafeFor, type TeamSafe } from '@mamoru/account/team-safe'
 import { v4RemoteGuardianHash, v4RemoteGuardianTx } from '@mamoru/account/guardian/remote'
 import type { RemoteSpec } from '@mamoru/domain'
@@ -15,7 +15,7 @@ import { accountNotFound, apiError } from '../errors.ts'
 import { SLEEVE_KEY } from '../onboarding/account.ts'
 import { BASE, ownedSleeve } from '../sleeves.ts'
 import { ownersOf, type AccountRow } from './store.ts'
-import { ANOTHER_NONCE, guardiansToTake, isChainThere, lastMethodThere, mismatchThere, preparedTx, safeThere, statusThere, withTeamThere, type ChainThere, type Prepared } from './guardian-safes.ts'
+import { ANOTHER_NONCE, guardiansToTake, isChainThere, lastMethodThere, mismatchThere, preparedTx, safeThere, statusThere, stopMismatch, withTeamThere, type ChainThere, type Prepared } from './guardian-safes.ts'
 import { ownerSetRow } from './owner-set.ts'
 import { CREDENTIAL_ID, knownSecondPasskeys, provenSigners } from './passkeys.ts'
 import { approvalSignature, approvingSigner, passkeyOwner, proofKey } from '@mamoru/account/passkey-owner'
@@ -89,7 +89,7 @@ async function teamOffered(db: Parameters<typeof accountFlagsFor>[0], teams: Tea
 /**
  * What the account has, for the check of a prepare. `holds`, of a setup: what every recovery module holds for the Safe, as two
  * providers say. `module`, of a cancel: the one of the request the owner was shown, or 'any' when their page knew it by its end
- * alone, which it then compares itself; of a removal, the one the Safe has on, and `guardians`, the ones on it, in its order. `nonce`, of
+ * alone, which it then compares itself, and of a close, which nobody is shown; of a removal, the one the Safe has on, and `guardians`, the ones on it, in its order. `nonce`, of
  * a setup and of a removal: the one the Safe's next transaction spends, as two providers say. An approval of a later one would still be
  * good after others have run, and could bring back what they took off.
  */
@@ -99,7 +99,7 @@ export type SeenOnAccount = { holds?: readonly ModuleHolds[]; module?: Address |
  * What the operator's prepare must be, rebuilt here. Null when it is exactly that; otherwise why not. `beside`: of a setup, what
  * was asked for with `guardian` (the team's Safe, otto/mamoru#615).
  */
-export function preparedGuardianMismatch(row: Pick<AccountRow, 'address' | 'chain_id'>, action: 'setup' | 'cancel' | 'remove', guardian: Address | null, body: unknown, seen: SeenOnAccount, beside: readonly Address[] = []): string | null {
+export function preparedGuardianMismatch(row: Pick<AccountRow, 'address' | 'chain_id'>, action: 'setup' | 'cancel' | 'close' | 'remove', guardian: Address | null, body: unknown, seen: SeenOnAccount, beside: readonly Address[] = []): string | null {
   if (typeof body !== 'object' || body === null) return 'no body'
   const b = body as Prepared
   if (typeof b.safe !== 'string' || !isAddress(b.safe, { strict: false }) || !isAddressEqual(b.safe, row.address)) return 'another Safe'
@@ -107,11 +107,11 @@ export function preparedGuardianMismatch(row: Pick<AccountRow, 'address' | 'chai
   if (b.action !== action) return 'another action'
   const tx = preparedTx(b.tx)
   if (!tx) return 'malformed tx'
-  // Nothing that a read says stops the cancel of a recovery, so its nonce is not compared.
-  if (action !== 'cancel' && tx.nonce !== seen.nonce) return ANOTHER_NONCE
+  // Nothing that a read says stops the cancel of a recovery, nor the close of one, so their nonce is not compared.
+  if (action !== 'cancel' && action !== 'close' && tx.nonce !== seen.nonce) return ANOTHER_NONCE
   const module = preparedModule(b.module, baseRegistry)
   if (!module) return 'not a recovery module'
-  const want = seen.module !== 'any' ? seen.module : action === 'cancel' ? module : undefined
+  const want = seen.module !== 'any' ? seen.module : action === 'cancel' || action === 'close' ? module : undefined
   if (action !== 'setup' && !(want && isAddressEqual(module, want))) return 'another recovery module'
   if (action === 'setup') {
     if (!guardian || typeof b.guardian !== 'string' || !isAddress(b.guardian, { strict: false }) || !isAddressEqual(b.guardian, guardian)) return 'another guardian'
@@ -437,7 +437,7 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
    * one being checked. A Safe that has something
    * to sign is there: providers that find none are behind, and that is "not read", as everywhere below.
    */
-  const checked = async (c: Context<AppEnv>, row: AccountRow, action: 'setup' | 'cancel' | 'remove', guardian: Address | null, p: PreparedAs, seen: SeenOnAccount = {}, beside: readonly Address[] = []) => {
+  const checked = async (c: Context<AppEnv>, row: AccountRow, action: 'setup' | 'cancel' | 'close' | 'remove', guardian: Address | null, p: PreparedAs, seen: SeenOnAccount = {}, beside: readonly Address[] = []) => {
     const { r } = p
     if (r instanceof Response) return r
     if (r.status !== 200) return pass(r)
@@ -448,7 +448,7 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
       parsed = null
     }
     let known = seen
-    if (action !== 'cancel') {
+    if (action !== 'cancel' && action !== 'close') {
       const read = await readGuardiansAtNonceTwice(c.var.chainFetch, ownerRpcUrls(c.env, row.chain_id), row.chain_id, row.address)
       if (read.kind !== 'safe') return apiError(c, 503, NOT_READ, 'CHAIN_UNREADABLE')
       known = action === 'setup' ? { holds: read.modules, nonce: read.nonce } : { ...seen, nonce: read.nonce }
@@ -494,6 +494,75 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     return apiError(c, 409, at !== 'home' && verdict.code === 'SIGNER_LAST_METHOD' ? lastMethodThere(at.chainId) : verdict.message, verdict.code)
   }
 
+  /** What the operator prepared for a Safe on another network: which one of the account's it is, or the answer when it is none, or no prepare. */
+  const aboutThere = async (c: Context<AppEnv>, row: AccountRow, action: string, chainId: ChainThere, p: PreparedAs) => {
+    if (p.r instanceof Response) return p.r
+    if (p.r.status !== 200) return pass(p.r)
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(p.r.text)
+    } catch {
+      parsed = null
+    }
+    const refuse = (why: string) => unconfirmed(c, row, `${action} on ${chainId}`, why)
+    const there = await safeThere(c.env.DB, row, chainId, parsed, (await ownerSetRow(c.env.DB, row))?.recorded ?? ownersOf(row), remoteRegistry)
+    return there ? { r: p.r, parsed, refuse, there } : refuse('not a Safe of the account')
+  }
+
+  /**
+   * RC-26, RC-28: where a recovery is stopped: the home when no network is named; on another one, the Safe the owner was shown. `module`:
+   * the one of the request they were shown (otto/mamoru#615), so that with two the one they cancel is that one; absent, their page knows
+   * it by its end alone, which it compares. Null: it is not one of those.
+   */
+  const stopAt = (body: Record<string, unknown>): { chainId: typeof BASE | ChainThere; safe?: Address; module?: Address } | null => {
+    const chainId = body.chainId === undefined || body.chainId === BASE ? BASE : isChainThere(body.chainId) ? body.chainId : null
+    const safe = typeof body.safe === 'string' && isAddress(body.safe, { strict: false }) ? (getAddress(body.safe) as Address) : undefined
+    if (chainId === null || (safe === undefined && (body.safe !== undefined || chainId !== BASE))) return null
+    const module = body.module === undefined ? undefined : preparedModule(body.module, registryFor(chainId))
+    return module === null ? null : { chainId, ...(safe ? { safe } : {}), ...(module ? { module } : {}) }
+  }
+
+  /**
+   * RC-26, RC-28: the prepare that stops a recovery on one Safe of the account: `cancel`, the request that waits there; `close`, the one
+   * its file signed that never got there. The owner signs the same for both, a cancel, and it is passed on only when it is that alone.
+   */
+  const prepareStop = async (c: Context<AppEnv>, action: 'cancel' | 'close') => {
+    const row = await ownBaseRow(c)
+    if (row instanceof Response) return row
+    const body = await readJson(c)
+    if (body instanceof Response) return body
+    const on = stopAt(body)
+    if (!on) return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
+    const { chainId, safe, module } = on
+    const asked = { ...(chainId === BASE ? {} : { chainId }), ...(safe ? { safe } : {}), ...(module ? { module } : {}) }
+    const p = await operatorPrepare(c, row, `guardian/${action}/prepare`, JSON.stringify(asked), 'cancel')
+    if (chainId === BASE) return checked(c, row, action, null, p, { module: module ?? 'any' })
+    const a = await aboutThere(c, row, action, chainId, p)
+    if (a instanceof Response) return a
+    const why = isAddressEqual(a.there, safe!) ? stopMismatch({ safe: a.there, chainId, body: a.parsed, action, module: module ?? null }) : 'another Safe than the one that was named'
+    return why ? a.refuse(why) : pass(await answerWithCredentials(c, p.a, p.by, a.r))
+  }
+
+  /** Its approval, sent. The request that a cancel stopped goes from Home at once: advisory, only the watch's next read of the chain ends it, or shows it again. */
+  const sendStop = async (c: Context<AppEnv>, action: 'cancel' | 'close') => {
+    const row = await ownBaseRow(c)
+    if (row instanceof Response) return row
+    const body = await readJson(c)
+    if (body instanceof Response) return body
+    const on = stopAt(body)
+    if (!on) return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
+    const r = await operatorSend(c, row, `guardian/${action}`, JSON.stringify(body), body.credentialId, 'cancel')
+    if (r instanceof Response) return r
+    if (r.status === 200 && action === 'cancel') {
+      try {
+        await claimCancelled(c.env.DB, JSON.parse(r.text), { chainId: on.chainId, safe: on.safe ?? row.address }, c.var.now())
+      } catch (e) {
+        console.error('recovery requests not updated after the cancel', e instanceof Error ? e.message : String(e))
+      }
+    }
+    return pass(r)
+  }
+
   /**
    * otto/mamoru#613 (spec 018 RC-11, RC-14): a set-up or a removal on the account's Safe on another network. Asked of the home's
    * operator, and passed on only when it is exactly what two providers of each network say it has to be. A set-up names nobody: the
@@ -510,17 +579,9 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     const safe = rule?.safe ?? body.safe
     const asked = { chainId, ...(safe !== undefined ? { safe } : {}), ...(guardian ? { guardian } : {}) }
     const p = await operatorPrepare(c, row, action === 'setup' ? 'guardian/prepare' : 'guardian/remove/prepare', JSON.stringify(asked), 'owner', rule?.owners)
-    if (p.r instanceof Response) return p.r
-    if (p.r.status !== 200) return pass(p.r)
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(p.r.text)
-    } catch {
-      parsed = null
-    }
-    const refuse = (why: string) => unconfirmed(c, row, `${action} on ${chainId}`, why)
-    const there = await safeThere(c.env.DB, row, chainId, parsed, (await ownerSetRow(c.env.DB, row))?.recorded ?? ownersOf(row), remoteRegistry)
-    if (!there) return refuse('not a Safe of the account')
+    const a = await aboutThere(c, row, action, chainId, p)
+    if (a instanceof Response) return a
+    const { r, parsed, refuse, there } = a
     if (safe !== undefined && !isAddressEqual(safe as Address, there)) return refuse('another Safe than the one that was named')
     const about = { safe: there, chainId, body: parsed }
     let why: string | null
@@ -533,7 +594,7 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
       const take = guardiansToTake(home.modules, (await teamOffered(c.env.DB, teams, row))?.address ?? null, teams)
       why = typeof take === 'string' ? take : mismatchThere({ ...about, there: held.modules, nonce: held.nonce, action: 'setup', take, onHome: home.guardians })
     }
-    return why ? refuse(why) : pass(await answerWithCredentials(c, p.a, p.by, p.r))
+    return why ? refuse(why) : pass(await answerWithCredentials(c, p.a, p.by, r))
   }
 
   // Security panel round 2 (#496): the key and credential id of a second passkey on the account's Safe, kept to sign in and
@@ -873,36 +934,11 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     return r instanceof Response ? r : pass(r)
   })
 
-  routes.post('/:accountKey/guardian/cancel/prepare', async (c) => {
-    const row = await ownBaseRow(c)
-    if (row instanceof Response) return row
-    const body = await readJson(c)
-    if (body instanceof Response) return body
-    // otto/mamoru#615: the recovery module of the request the owner was shown, so that with two the one they cancel is that one.
-    // Absent: the page knows it by its end alone. The operator takes the one that waits, and the page compares its end.
-    const module = body.module === undefined ? undefined : preparedModule(body.module, baseRegistry)
-    if (module === null) return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
-    return checked(c, row, 'cancel', null, await operatorPrepare(c, row, 'guardian/cancel/prepare', JSON.stringify(module ? { module } : {}), 'cancel'), { module: module ?? 'any' })
-  })
-
-  routes.post('/:accountKey/guardian/cancel', async (c) => {
-    const row = await ownBaseRow(c)
-    if (row instanceof Response) return row
-    const body = await readJson(c)
-    if (body instanceof Response) return body
-    const r = await operatorSend(c, row, 'guardian/cancel', JSON.stringify(body), body.credentialId, 'cancel')
-    if (r instanceof Response) return r
-    // otto/mamoru#512: the request that this cancel stopped goes from Home at once. Advisory: only the watch's next read of the
-    // chain ends it, or shows it again if still pending.
-    if (r.status === 200) {
-      try {
-        await claimCancelled(c.env.DB, JSON.parse(r.text), { chainId: row.chain_id, safe: row.address }, c.var.now())
-      } catch (e) {
-        console.error('recovery requests not updated after the cancel', e instanceof Error ? e.message : String(e))
-      }
-    }
-    return pass(r)
-  })
+  // No flag, and nothing else the account holds, stands before these four: an owner can always stop a recovery (RC-26, RC-50).
+  routes.post('/:accountKey/guardian/cancel/prepare', (c) => prepareStop(c, 'cancel'))
+  routes.post('/:accountKey/guardian/cancel', (c) => sendStop(c, 'cancel'))
+  routes.post('/:accountKey/guardian/close/prepare', (c) => prepareStop(c, 'close'))
+  routes.post('/:accountKey/guardian/close', (c) => sendStop(c, 'close'))
 
   /**
    * otto/mamoru#594: the passkey removes the recovery file (or a trusted Safe) from the module on the Base home. Refused,

@@ -1,13 +1,14 @@
 // otto/mamoru#613 (spec 018 RC-10 to RC-15): the guardians on every Safe of an account, in the browser. The home goes first
 // (guardian.ts); then each other Safe takes what the home holds, one approval each, in the order they come in. A set-up that stopped
-// half way goes on from what `accountGuardians` reads: there is nothing else to remember.
+// half way goes on from what `accountGuardians` reads: there is nothing else to remember. A recovery is stopped on each Safe where it is,
+// the home too (RC-26, RC-28).
 import type { Address, Hex, OwnerSignature } from '@mamoru/domain'
 import { getAddress, isAddressEqual } from 'viem'
 import { safeTxHashOf } from '@mamoru/account/backup-owner'
-import { isRevokeGuardianOnly, preparedModule, prevGuardianOf } from '@mamoru/account/guardian'
+import { isCancelRecoveryOnly, isRevokeGuardianOnly, preparedModule, prevGuardianOf } from '@mamoru/account/guardian'
 import { accountGuardians as joined, guardianBlockOf, type AccountGuardiansJson, type AccountSafeJson } from '@mamoru/account/guardian/every-safe'
-import { registryFor } from '@mamoru/registry'
 import { BUILT_TEAM_SAFES, type BuiltTeamSafe } from '@mamoru/account/team-safe/built'
+import { registryFor } from '@mamoru/registry'
 import { call, checkPrepared, passkeyApprove, type GuardianToSign, type SetupChecked } from './guardian.ts'
 import { sendApproval } from './owner-flow.ts'
 
@@ -34,8 +35,18 @@ export const accountGuardians = async (accountKey: string, signal?: AbortSignal,
 
 type Target = Pick<AccountSafeJson, 'chainId' | 'safe' | 'role' | 'state' | 'guardians'>
 
-/** An approval on one of the account's other Safes, checked here and ready for the passkey. `creates`: that Safe is not there yet and gets its guardians with its creation. */
-export type ReadyThere = { target: Target; prepared: GuardianToSign; creates: boolean } & ({ action: 'setup'; asked: Address[]; checked: SetupChecked } | { action: 'remove'; guardian: Address })
+/** A Safe where a recovery is stopped: one of `accountGuardians`, a request of the banner or a network of the recovery's progress. */
+type StopTarget = Pick<AccountSafeJson, 'chainId' | 'safe'>
+
+/**
+ * An approval on one of the account's other Safes, checked here and ready for the passkey. `creates`: that Safe is not there yet and gets
+ * its guardians with its creation. One that stops a recovery is on any Safe of the account.
+ */
+export type ReadyThere = { prepared: GuardianToSign; creates: boolean } & (
+  | { action: 'setup'; target: Target; asked: Address[]; checked: SetupChecked }
+  | { action: 'remove'; target: Target; guardian: Address }
+  | { action: 'cancel' | 'close'; target: StopTarget; module: Address }
+)
 
 /** The Safe on Ethereum is at the home's address. Which one is the account's on Monad is the Worker's to say, from its keys. */
 function targetOf(home: Address, t: Target): void {
@@ -82,6 +93,40 @@ export async function prepareRemoveOn(accountKey: string, home: Address, target:
   return { target, action: 'remove', guardian: getAddress(guardian) as Address, prepared: p, creates: false }
 }
 
+/**
+ * RC-26: the cancel of the recovery that waits on `target`, which may be the home: that one and no other. `request`: the one its owner
+ * was shown (`AccountSafeJson.request`): the module it waits on and the unix second it ends at, which a later one does not have.
+ */
+export async function prepareCancelOn(accountKey: string, home: Address, target: StopTarget, request: { module: Address; executeAfter: string }): Promise<ReadyThere> {
+  stopsOn(home, target)
+  const module = preparedModule(request.module, registryFor(target.chainId))
+  if (!module) throw new Error(UNCONFIRMED)
+  const ready = await prepareStop(accountKey, home, target, 'cancel', { module })
+  if (!isAddressEqual(ready.module, module) || Number(ready.prepared.executeAfter) !== Number(request.executeAfter)) throw new Error(UNCONFIRMED)
+  return ready
+}
+
+/**
+ * RC-28: closes what a recovery left signed on `target` and never got there (its progress says `open`, or `unsettled` while it goes on):
+ * Mamoru sends it and its cancel in one transaction, so nobody can send it later. What the owner signs is the cancel.
+ */
+export const prepareCloseOn = (accountKey: string, home: Address, target: StopTarget): Promise<ReadyThere & { module: Address }> => prepareStop(accountKey, home, target, 'close', {})
+
+/** Which one is the account's on Monad is the Worker's to say, from its keys. */
+function stopsOn(home: Address, { chainId, safe }: StopTarget): void {
+  if (![8453, 1, 143].includes(chainId) || (chainId !== 143 && !isAddressEqual(safe, home))) throw new Error(UNCONFIRMED)
+}
+
+async function prepareStop(accountKey: string, home: Address, target: StopTarget, action: 'cancel' | 'close', named: { module?: Address }): Promise<Extract<ReadyThere, { action: 'cancel' | 'close' }>> {
+  const { chainId, safe } = target
+  stopsOn(home, target)
+  const p = await call<GuardianToSign>('POST', accountKey, `/${action}/prepare`, { chainId, safe, ...named })
+  const tx = { to: p.tx.to, value: 0n, data: p.tx.data, operation: p.tx.operation, nonce: BigInt(p.tx.nonce) }
+  const module = preparedModule(p.module, registryFor(chainId))
+  if (p.action !== action || p.chainId !== chainId || !isAddressEqual(p.safe, safe) || !module || p.tx.value !== '0' || !isCancelRecoveryOnly(tx, module) || safeTxHashOf(safe, chainId, tx).toLowerCase() !== p.safeTxHash.toLowerCase()) throw new Error(UNCONFIRMED)
+  return { target, action, module, prepared: p, creates: false }
+}
+
 /** The passkey's approval of a checked one. Nothing leaves the browser. */
 export const signThere = (ready: ReadyThere, credentialId: string | undefined): Promise<OwnerSignature> => passkeyApprove(ready.prepared, credentialId)
 
@@ -96,7 +141,7 @@ export async function sendThere(accountKey: string, ready: ReadyThere, signature
     await sendApproval(() => call('POST', accountKey, '/remote', { authenticatorData, clientDataJSON, signature: signature.signature, credentialId, safeTxHash: ready.prepared.safeTxHash }, AbortSignal.timeout(120_000)))
     return { state: 'kept' }
   }
-  await sendApproval(() => call('POST', accountKey, ready.action === 'setup' ? '' : '/remove', { ...signature, chainId, safe, ...(ready.action === 'remove' ? { guardian: ready.guardian } : {}) }, AbortSignal.timeout(120_000)))
+  await sendApproval(() => call('POST', accountKey, ready.action === 'setup' ? '' : `/${ready.action}`, { ...signature, chainId, safe, ...(ready.action === 'remove' ? { guardian: ready.guardian } : {}) }, AbortSignal.timeout(120_000)))
   return { state: 'done' }
 }
 

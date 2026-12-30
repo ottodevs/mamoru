@@ -2,7 +2,7 @@ import { describe, expect, spyOn, test } from 'bun:test'
 import { decodeFunctionData, decodeFunctionResult, encodeAbiParameters, encodeFunctionData, encodeFunctionResult, getAddress, hexToBytes, numberToHex, parseAbi, toFunctionSelector, type Hex } from 'viem'
 import type { Address } from '@mamoru/domain'
 import { safeTxHashOf, SENTINEL } from '@mamoru/account/backup-owner'
-import { guardianChangeTx, revokeGuardianTx, RECOVERY_MODULE, type GuardianChange, type ModuleHolds } from '@mamoru/account/guardian'
+import { cancelRecoveryTx, guardianChangeTx, revokeGuardianTx, RECOVERY_MODULE, type GuardianChange, type ModuleHolds } from '@mamoru/account/guardian'
 import { v4RemoteGuardianHash, v4RemoteGuardianTx } from '@mamoru/account/guardian/remote'
 import { remoteAccountKey, v4RemoteFromSpec } from '@mamoru/account/remote'
 import { teamSafe, teamSafeConfig } from '@mamoru/account/team-safe'
@@ -51,6 +51,8 @@ const shifted = <T extends { safe: Address; chainId: number; tx: ReturnType<type
   const tx = { ...p.tx, nonce: (BigInt(p.tx.nonce) + BigInt(by)).toString() }
   return { ...p, tx, safeTxHash: safeTxHashOf(p.safe, p.chainId, { to: tx.to, data: tx.data, operation: tx.operation, value: 0n, nonce: BigInt(tx.nonce) }) }
 }
+const stop = (action: 'cancel' | 'close', safe: Address, chainId: number, module: string = RECOVERY_MODULE, tx = cancelRecoveryTx(3n, getAddress(module) as Address)) =>
+  ({ prepareId: 'p1', action, safe, chainId, safeTxHash: safeTxHashOf(safe, chainId, tx), tx: json(tx), guardian: null, module: getAddress(module), executeAfter: '1798000000', expiresAt: 'x' })
 /** What a browser gives for an approval of `hash` by the account's passkey. */
 const assertion = (hash: Hex) => {
   const b64 = (b: Uint8Array) => Buffer.from(b).toString('base64url')
@@ -131,6 +133,11 @@ async function world(o: { off?: string; teams?: 'not read' } = {}) {
     key: acc.accountKey,
     says: (f: typeof answers.it) => void (answers.it = f),
     get: (p: string) => req('GET', p),
+    /** What the banner shows (recovery_alert_banner). */
+    listed: async () => {
+      const r = await h.app.request(`${ORIGIN}/api/accounts/${encodeURIComponent(acc.accountKey)}/recovery-requests`, { headers: { cookie } }, h.env)
+      return ((await r.json()) as { requests: { chainId: number; executeAfter: string }[] }).requests.map((x) => [x.chainId, Date.parse(x.executeAfter) / 1000])
+    },
     post: (p: string, b: unknown = {}) => req('POST', p, b),
     /** The status and code of a prepare the operator answers with `a`. */
     prepared: async (b: Body, a: unknown | ((c: Ctx) => unknown), path = '/prepare') => {
@@ -384,6 +391,146 @@ describe('a removal on another Safe of the account (#613)', () => {
 })
 
 const SIG = { prepareId: 'p1', authenticatorData: 'AA', clientDataJSON: 'AA', signature: 'AA' }
+
+describe('a recovery that is stopped on another Safe of the account (#613, RC-26, RC-28)', () => {
+  const STOPS = ['cancel', 'close'] as const
+  /** The same for the Safe on Monad that follows the home, with what the operator adds so that it can be told whose it is. */
+  const following = (action: 'cancel' | 'close') => (c: Ctx) => ({ ...stop(action, follower(c), 143), offer: { chainId: 143, address: follower(c), spec: specOf(c.address) } })
+
+  test('its cancel, on the Safe that was named, whatever the flags say and with every node down', async () => {
+    const w = await world()
+    w.raw.query("INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at) SELECT DISTINCT flag, 0, 't', 't', 'y' FROM ops_flag_changes").run()
+    w.chain[8453] = w.chain[1] = w.chain[143] = null
+    for (const action of STOPS) {
+      const path = `/${action}/prepare`
+      expect(await w.prepared({ chainId: 1, safe: w.home.toLowerCase() }, stop(action, w.home, 1), path)).toBe(200)
+      expect(w.seen.at(-1)).toEqual({ path, body: { chainId: 1, safe: w.home } })
+      expect(await w.prepared({ chainId: 1, safe: w.home, module: LONG, guardian: FILE }, stop(action, w.home, 1, LONG), path)).toBe(200)
+      expect(w.seen.at(-1)!.body).toEqual({ chainId: 1, safe: w.home, module: getAddress(LONG) })
+      let remote: Address
+      await w.prepared({ chainId: 143, safe: STRANGER }, (c: Ctx) => ((remote = follower(c)), {}), path)
+      expect(await w.prepared({ chainId: 143, safe: remote! }, following(action), path)).toBe(200)
+      // At home, named or not.
+      for (const at of [{}, { chainId: 8453 }, { chainId: 8453, safe: w.home }]) {
+        expect(await w.prepared(at, stop(action, w.home, 8453), path)).toBe(200)
+        expect(w.seen.at(-1)!.body).toEqual('safe' in at ? { safe: w.home } : {})
+      }
+    }
+  })
+
+  test('refused: another Safe, another network, the other of the two, another module, anything beside the cancel, another hash', async () => {
+    const w = await world()
+    w.sleeve()
+    for (const action of STOPS) {
+      const path = `/${action}/prepare`
+      const other = action === 'cancel' ? 'close' : 'cancel'
+      const good = stop(action, w.home, 1)
+      const no: [string, Body, unknown][] = [
+        ['another Safe', { chainId: 1, safe: w.home }, stop(action, STRANGER, 1)],
+        ['a stranger that was named', { chainId: 1, safe: STRANGER }, stop(action, STRANGER, 1)],
+        ['the other Safe of the account', { chainId: 143, safe: SLEEVE }, following(action)],
+        ['another network', { chainId: 1, safe: w.home }, stop(action, w.home, 8453)],
+        ['the other stop', { chainId: 1, safe: w.home }, stop(other, w.home, 1)],
+        ['a module that was not shown', { chainId: 1, safe: w.home, module: LONG }, good],
+        ['a module that network has not', { chainId: 143, safe: SLEEVE }, stop(action, SLEEVE, 143, LONG)],
+        ['no recovery module', { chainId: 1, safe: w.home }, { ...good, module: STRANGER }],
+        ['a cancel of another module', { chainId: 1, safe: w.home }, { ...good, module: getAddress(LONG) }],
+        ['a removal', { chainId: 1, safe: w.home }, { ...removal(w.home, 1, SENTINEL, FILE, 0n), action }],
+        ['value', { chainId: 1, safe: w.home }, { ...good, tx: { ...good.tx, value: '1' } }],
+        ['another hash', { chainId: 1, safe: w.home }, { ...good, safeTxHash: `0x${'00'.repeat(32)}` }],
+        ['no hash', { chainId: 1, safe: w.home }, { ...good, safeTxHash: undefined }],
+        ['no transaction', { chainId: 1, safe: w.home }, { ...good, tx: null }],
+        ['nothing', { chainId: 1, safe: w.home }, null],
+        ['at home, another Safe', { safe: STRANGER }, stop(action, STRANGER, 8453)],
+        ['at home, the other stop', {}, stop(other, w.home, 8453)],
+      ]
+      for (const [why, body, answer] of no) expect([action, why, await w.prepared(body, answer, path)]).toEqual([action, why, 'BUILD_MISMATCH'])
+      expect(await w.prepared({ chainId: 143, safe: SLEEVE }, stop(action, SLEEVE, 143), path)).toBe(200)
+      // What the operator refuses is told as it says it.
+      expect(await w.prepared({ chainId: 1, safe: w.home }, Response.json({ error: 'x', code: 'NO_RECOVERY_TO_CLOSE' }, { status: 409 }), path)).toBe('NO_RECOVERY_TO_CLOSE')
+    }
+  })
+
+  test('a request that does not say which Safe, network or module does not reach the operator, before the approval or with it', async () => {
+    const w = await world()
+    for (const action of STOPS)
+      for (const body of [{ chainId: 1 }, { chainId: 143 }, { chainId: 10, safe: w.home }, { chainId: '1', safe: w.home }, { chainId: null, safe: w.home }, { chainId: 1, safe: 'x' }, { chainId: 1, safe: null }, { safe: 'x' }, { safe: null }, { chainId: 1, safe: w.home, module: STRANGER }, { chainId: 1, safe: w.home, module: null }, { chainId: 143, safe: w.home, module: LONG }])
+        for (const path of [`/${action}/prepare`, `/${action}`]) expect([path, body, (await w.post(path, { ...SIG, ...body })).body.code]).toEqual([path, body, 'BAD_REQUEST'])
+    expect(w.seen).toEqual([])
+  })
+
+  test('the approval names its Safe all the way; a cancel takes the request of that Safe from Home and no other, and a close takes none', async () => {
+    const w = await world()
+    const END = 1_798_000_000
+    for (const [chainId, safe] of [[8453, w.home], [1, w.home], [143, SLEEVE]] as const)
+      w.raw.query("INSERT INTO recovery_requests_by_module (chain_id, safe, module, execute_after, account_key, started_at, new_owners, status, first_seen_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, '[]', 'pending', 'x', 'x')").run(chainId, safe.toLowerCase(), SEVEN, END, w.key)
+    const gone = () => w.raw.query('SELECT chain_id AS c FROM recovery_requests_by_module WHERE cancel_claimed_at IS NOT NULL ORDER BY c').all().map((r) => (r as { c: number }).c)
+    const done = (chainId: number, safe: Address) => ({ state: 'done', action: 'cancel', cancelled: { module: SEVEN, executeAfter: String(END) }, status: { state: 'deployed', chainId, safe, request: null } })
+    w.says(() => done(1, w.home))
+    expect((await w.post('/close', { ...SIG, chainId: 1, safe: w.home })).status).toBe(200)
+    expect([w.seen.at(-1), gone()]).toEqual([{ path: '/close', body: { ...SIG, chainId: 1, safe: w.home } }, []])
+    // An answer about another Safe takes nothing off.
+    for (const [at, a] of [[{ chainId: 1, safe: w.home }, done(8453, w.home)], [{}, done(1, w.home)], [{ chainId: 143, safe: SLEEVE }, done(143, w.home)]] as const) {
+      w.says(() => a)
+      expect((await w.post('/cancel', { ...SIG, ...at })).status).toBe(200)
+    }
+    expect(gone()).toEqual([])
+    for (const status of [502, 503, 504, 409]) {
+      w.says(() => Response.json(done(1, w.home), { status }))
+      expect((await w.post('/cancel', { ...SIG, chainId: 1, safe: w.home })).status).not.toBe(200)
+      expect([status, gone()]).toEqual([status, []])
+    }
+    const each = [[1, w.home], [143, SLEEVE], [8453, w.home]] as const
+    for (const [i, [chainId, safe]] of each.entries()) {
+      w.says(() => done(chainId, safe))
+      expect((await w.post('/cancel', { ...SIG, chainId, safe })).status).toBe(200)
+      expect([w.seen.at(-1), gone()]).toEqual([{ path: '/cancel', body: { ...SIG, chainId, safe } }, each.slice(0, i + 1).map(([c]) => c).sort((a, b) => a - b)])
+    }
+  })
+})
+
+describe('a cancel that comes before the request is there (#613, RC-26)', () => {
+  test('its reason reaches the person as the operator says it, nothing is kept as cancelled, and the request is in the banner from when it lands', async () => {
+    const w = await world()
+    w.sleeve()
+    const END = 1_798_000_000
+    const lands = (chainId: number, safe: string, end: number) =>
+      w.raw.query("INSERT INTO recovery_requests_by_module (chain_id, safe, module, execute_after, account_key, started_at, new_owners, status, first_seen_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, '[]', 'pending', 'x', 'x')").run(chainId, safe.toLowerCase(), SEVEN, end, chainId === 143 ? remoteAccountKey(w.key, 143) : w.key)
+    // The banner lists the one on Ethereum from otto/mamoru#652 on.
+    const shown = (chainId: number, end: number) => (chainId === 1 ? [] : [[chainId, end]])
+    const error = 'nothing was cancelled: the recovery of this Safe is still on its way to Ethereum. Cancel it again in a minute, once it waits there'
+    for (const [i, [chainId, safe]] of ([[8453, w.home], [1, w.home], [143, SLEEVE]] as const).entries()) {
+      for (const [status, code] of [[409, 'NO_RECOVERY_PENDING'], [502, 'GUARDIAN_SEND_FAILED'], [504, 'GUARDIAN_UNKNOWN']] as const) {
+        w.says(() => Response.json({ error, code }, { status }))
+        for (const path of ['/cancel/prepare', '/cancel']) {
+          const r = await w.post(path, { ...SIG, chainId, safe })
+          expect([chainId, path, r.status, r.body.code, r.body.error]).toEqual([chainId, path, status, code, error])
+        }
+      }
+      expect([chainId, await w.listed()]).toEqual([chainId, []])
+      lands(chainId, safe, END + i)
+      expect([chainId, await w.listed()]).toEqual([chainId, shown(chainId, END + i)])
+      // And the next one, of that same moment, is passed on: nothing here counts the ones that failed.
+      const n = w.seen.length
+      w.says(() => ({ state: 'done', action: 'cancel', cancelled: { module: SEVEN, executeAfter: String(END + i) }, status: { state: 'deployed', chainId, safe, request: null } }))
+      expect([(await w.post('/cancel', { ...SIG, chainId, safe })).status, w.seen.length]).toEqual([200, n + 1])
+      expect([chainId, await w.listed()]).toEqual([chainId, []])
+    }
+  })
+})
+
+describe('who stops a recovery on another Safe (#613, RC-26)', () => {
+  test('any passkey of the account, whether or not a second one approves anything else yet', async () => {
+    const w = await world({ off: 'approve_any_passkey' })
+    w.raw.query("INSERT INTO second_passkeys (account_key, proxy, credential_id, x, y, created_at) VALUES (?, ?, ?, ?, ?, 'x')").run(w.key, STRANGER.toLowerCase(), PASSKEY_B.credentialId, PASSKEY_B.x, PASSKEY_B.y)
+    const body = { ...SIG, credentialId: PASSKEY_B.credentialId, chainId: 1, safe: w.home }
+    w.says(() => ({ state: 'done' }))
+    for (const path of ['/cancel', '/close']) {
+      expect((await w.post(path, body)).status).toBe(200)
+      expect(w.seen.at(-1)).toEqual({ path, body })
+    }
+  })
+})
 
 describe('the last way back stays, on every Safe of the account (#613, #594)', () => {
   /** The file alone on Ethereum, or on the account's own Safe on Monad (`net`), and who signs there. */

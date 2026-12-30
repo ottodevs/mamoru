@@ -17,7 +17,7 @@ import { parseKeystore, type Progress } from './recovery-file.ts'
 /** What the Worker answers a guardian or cancel prepare with (the operator's GuardianToSign). */
 export type GuardianToSign = {
   prepareId: string
-  action: 'setup' | 'cancel' | 'remove'
+  action: 'setup' | 'cancel' | 'close' | 'remove'
   safe: Address
   chainId: number
   safeTxHash: Hex

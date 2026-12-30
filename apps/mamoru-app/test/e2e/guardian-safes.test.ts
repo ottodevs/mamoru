@@ -2,11 +2,11 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { getAddress } from 'viem'
 import type { Address, OwnerSignature } from '@mamoru/domain'
 import { safeTxHashOf, SENTINEL } from '@mamoru/account/backup-owner'
-import { guardianChangeTx, guardianSetupTx, revokeGuardianTx, RECOVERY_MODULE, type GuardianChange } from '@mamoru/account/guardian'
+import { cancelRecoveryTx, guardianChangeTx, guardianSetupTx, revokeGuardianTx, RECOVERY_MODULE, type GuardianChange } from '@mamoru/account/guardian'
 import { accountGuardians as joined, accountSafe, type AccountSafeJson, type SafeRole } from '@mamoru/account/guardian/every-safe'
 import { v4RemoteGuardianHash, v4RemoteGuardianTx } from '@mamoru/account/guardian/remote'
 import { monadRegistry, registryFor } from '@mamoru/registry'
-import { accountGuardians, prepareGuardianOn, prepareRemoveOn, sendThere, withBuiltTeamThere } from '../../src/web/lib/guardian-safes.ts'
+import { accountGuardians, prepareCancelOn, prepareCloseOn, prepareGuardianOn, prepareRemoveOn, sendThere, withBuiltTeamThere } from '../../src/web/lib/guardian-safes.ts'
 
 // otto/mamoru#613 (spec 018 RC-10 to RC-14): the guardians on every Safe of the account, in the browser. What the passkey is asked for on
 // another network is exactly what its owner sees missing there, on that Safe, whatever the Worker answers.
@@ -151,6 +151,57 @@ describe('the guardians of every Safe in the browser (#613)', () => {
     expect(asked).toEqual([['POST /remote', { ...assertion, safeTxHash: first.prepared.safeTxHash }]])
     answering({ message: 'no', code: 'GUARDIAN_BUSY' }, 409)
     await expect(sendThere('k', there, sig)).rejects.toMatchObject({ code: 'GUARDIAN_BUSY' })
+  })
+})
+
+describe('a recovery that is stopped on each Safe (#613, RC-26, RC-28)', () => {
+  const LONG = getAddress('0x9bacd92f4687db306d7ded5d4513a51ea05df25b') as Address
+  const END = '1798000000'
+  const stop = (action: string, chainId: number, safe: Address, module: Address = RECOVERY_MODULE, more = {}) => {
+    const tx = cancelRecoveryTx(2n, module)
+    return { prepareId: 'p', action, safe, chainId, safeTxHash: safeTxHashOf(safe, chainId, tx), tx: json(tx), guardian: null, module, executeAfter: END, expiresAt: 'x', ...more }
+  }
+  const EACH = [[8453, HOME], [1, HOME], [143, MONAD]] as const
+  const ask = (action: string, target: { chainId: 8453 | 1 | 143; safe: Address }, module: Address = RECOVERY_MODULE) =>
+    action === 'cancel' ? prepareCancelOn('k', HOME, target, { module, executeAfter: END }) : prepareCloseOn('k', HOME, target)
+
+  test('on the home and on the others: the cancel alone, by its network and Safe, and its approval goes there', async () => {
+    const sig = { prepareId: 'p', authenticatorData: 'AA', clientDataJSON: 'BB', signature: 'CC', credentialId: 'c' } as OwnerSignature
+    for (const action of ['cancel', 'close'])
+      for (const [chainId, safe] of EACH) {
+        let asked = answering(stop(action, chainId, safe))
+        const ready = await ask(action, { chainId, safe })
+        expect(ready).toMatchObject({ action, target: { chainId, safe }, module: RECOVERY_MODULE, creates: false })
+        expect(asked).toEqual([[`POST /${action}/prepare`, { chainId, safe, ...(action === 'cancel' ? { module: RECOVERY_MODULE } : {}) }]])
+        asked = answering({ state: 'done' })
+        expect(await sendThere('k', ready, sig)).toEqual({ state: 'done' })
+        expect(asked).toEqual([[`POST /${action}`, { ...sig, chainId, safe }]])
+      }
+    answering(stop('cancel', 1, HOME, LONG))
+    expect(await ask('cancel', { chainId: 1, safe: HOME }, LONG.toLowerCase() as Address)).toMatchObject({ module: LONG })
+  })
+
+  test('refused: another recovery than the one that was shown, another Safe, network or module, the other stop, anything beside the cancel', async () => {
+    const target = { chainId: 1 as const, safe: HOME }
+    for (const action of ['cancel', 'close']) {
+      const good = stop(action, 1, HOME)
+      for (const bad of [stop(action, 1, OTHER), stop(action, 8453, HOME), stop(action === 'cancel' ? 'close' : 'cancel', 1, HOME), { ...good, safe: OTHER }, { ...good, chainId: 8453 }, { ...good, module: LONG }, { ...good, module: OTHER }, { ...good, tx: { ...good.tx, value: '1' } }, { ...good, safeTxHash: `0x${'00'.repeat(32)}` }, { ...removal(1, HOME, SENTINEL, FILE, 0n), action, executeAfter: END }]) {
+        answering(bad)
+        await expect(ask(action, target)).rejects.toThrow(NO)
+      }
+      // No request leaves for a Safe that is not at the home's address where it has to be, nor for a network Mamoru is not on.
+      const asked = answering(good)
+      for (const no of [{ chainId: 8453, safe: OTHER }, { chainId: 1, safe: OTHER }, { chainId: 10, safe: HOME }]) await expect(ask(action, no as typeof target)).rejects.toThrow(NO)
+      expect(asked).toEqual([])
+    }
+    // One that ends at another time, or waits on the other module, is another recovery.
+    for (const bad of [stop('cancel', 1, HOME, RECOVERY_MODULE, { executeAfter: '1798000001' }), stop('cancel', 1, HOME, RECOVERY_MODULE, { executeAfter: undefined }), stop('cancel', 1, HOME, LONG)]) {
+      answering(bad)
+      await expect(ask('cancel', target)).rejects.toThrow(NO)
+    }
+    const asked = answering(stop('cancel', 143, MONAD, LONG))
+    await expect(ask('cancel', { chainId: 143, safe: MONAD }, LONG)).rejects.toThrow(NO)
+    expect(asked).toEqual([])
   })
 })
 
