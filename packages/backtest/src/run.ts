@@ -1,6 +1,6 @@
 import { keccak256, stringToHex } from 'viem'
 import type { Hex } from '@mamoru/domain'
-import { amountsOf, canonicalJson, decide, depegExitOf, depeggedPool, pegDeviationBps, pegStep, PEG_CLEAR, stageStep, stopStep, stopValueOf, type Observation, type Proposal, type StopState } from '@mamoru/decide'
+import { amountsOf, canonicalJson, decide, depegExitOf, depeggedPool, pegDeviationBps, pegStep, PEG_CLEAR, stageStep, stopActs, stopStep, stopValueOf, type Observation, type Proposal, type StopState } from '@mamoru/decide'
 import { computeCaps, grantKey, policyHash, usageLimitFor, type Caps, type GrantTemplate, type PolicyVersion, type Price } from '@mamoru/policy'
 import { baseRegistry, entry, type RegistryEntry, type RegistryName } from '@mamoru/registry'
 import { sqrtRatioAtTick, token0InToken1, token1InToken0 } from '@mamoru/uniswap-v3/quote'
@@ -371,7 +371,7 @@ export function runBacktest(ds: Dataset, policy: PolicyVersion, config: SimConfi
         const before = stopState
         stopState = stopStep(before, { ...read, now: s.time, flows: stopFlows }, policy, policy.stop)
         stopFlows = []
-        obs.stop = { shareBps: stopState.share, ...(stopState.selling ? { selling: true as const } : {}) }
+        obs.stop = stopActs(stopState)
         trackStop(stopTrack, read, s.time, before, stopState, policy.stop)
       } else stopTrack.unread++
     }

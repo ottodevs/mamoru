@@ -104,8 +104,12 @@ export type StopState = {
   share: number
   /** The pools are being sold down to that share. Until they are there, no band holds a sale back. */
   selling?: true
+  /** There is a sale in hand, and this read has room for what is left of it: which of the two is wrong, the next one says. */
+  waits?: true
   /** At this read the pools held more than the limit. */
   over?: true
+  /** `hand` only: how many reads in a row left nothing in the pools, up to two. From the second the share stays at 0. */
+  zeros?: 1 | 2
   /** `ema` only: the 7-day average per pool, and whether one was under it since the high. */
   averages?: Record<string, PoolAverage>
   under?: true
@@ -134,7 +138,7 @@ export const movedHigh = (high: bigint, before: bigint, after: bigint): bigint =
  * the next deposit), and when `reentry` or `rearmAt` says so. `low`: the value this read and the one before agree on. Only that
  * makes a high: a price read too high once would make one that the next read has fallen from.
  */
-function highStep(prev: StopState | null, r: StopRead, low: bigint, policy: PolicyVersion, stop: Stop): Omit<StopState, 'share' | 'selling' | 'over' | 'seen'> & { fresh: 'start' | 'again' | null } {
+function highStep(prev: StopState | null, r: StopRead, low: bigint, policy: PolicyVersion, stop: Stop): Omit<StopState, 'share' | 'selling' | 'waits' | 'over' | 'zeros' | 'seen'> & { fresh: 'start' | 'again' | null } {
   const ups = upsOf(r, policy)
   const averages = stop.reentry === 'ema' ? averagesOf(prev?.averages, r.now, ups) : undefined
   const fresh = (how: 'start' | 'again') => ({ high: low, since: r.now, fresh: how, ...(averages ? { averages } : {}) })
@@ -162,9 +166,9 @@ function highStep(prev: StopState | null, r: StopRead, low: bigint, policy: Poli
 /**
  * SP-05: the state after this read. The share goes down as soon as the limit is 1/20 under it. It goes up only once the limit
  * of two reads in a row is that much over the next step, so neither a price at an edge nor one read too high flips it; a new
- * high takes it to its own step. `hand`: from 0 it does not move until the high starts again. The pools are sold to their target
- * when the share went down, and when they hold that much over the limit at two reads in a row however they got there: it is no
- * fall that did it, and a price read too high does.
+ * high takes it to its own step. `hand`: after two reads in a row that leave it at 0 it does not move until the high starts
+ * again. The pools are sold to their target when the share went down, and when they hold that much over the limit at two reads
+ * in a row however they got there: it is no fall that did it, and a price read too high does.
  */
 export function stopStep(prev: StopState | null, r: StopRead, policy: PolicyVersion, stop: Stop): StopState {
   // What this read and the last one agree on, with the money that moved in proportion, as the high.
@@ -177,12 +181,21 @@ export function stopStep(prev: StopState | null, r: StopRead, policy: PolicyVers
   const near = (x: number) => Math.floor((x * (10_000 - STOP_SLACK_BPS)) / 10_000)
   // A start is a move from no stop at all.
   const was = fresh === 'start' || !prev ? 10_000 : prev.share
-  const share = fresh || limit < near(was) ? step(limit) : stop.reentry === 'hand' && was === 0 ? 0 : Math.max(was, step(near(limitAt(low))))
+  const kept = fresh ? undefined : prev?.zeros
+  const zeros = stop.reentry !== 'hand' ? undefined : kept === 2 ? 2 : step(limit) > 0 ? undefined : kept === 1 ? 2 : 1
+  const share = fresh || limit < near(was) ? step(limit) : zeros === 2 ? 0 : Math.max(was, step(near(limitAt(low))))
   const held = stopHeldAt(r, policy)
   const over = near(held) > limit
-  const selling = held > share && (share < was || (over && prev?.over === true) || (prev?.selling === true && held > share + SOLD_BPS))
-  return { ...state, seen: r.value, share, ...(selling ? { selling: true as const } : {}), ...(over ? { over: true as const } : {}) }
+  // Two reads that agree on a higher share end the sale that was in hand.
+  const goesOn = prev?.selling === true && share === was && held > share + SOLD_BPS
+  const selling = held > share && (share < was || (over && prev?.over === true) || goesOn)
+  // One read too low took the share down: this one does not agree, so what is left is not sold on that one alone.
+  const waits = goesOn && !over && zeros !== 2 && step(near(limit)) > share
+  return { ...state, seen: r.value, share, ...(selling ? { selling: true as const } : {}), ...(waits ? { waits: true as const } : {}), ...(over ? { over: true as const } : {}), ...(zeros ? { zeros } : {}) }
 }
+
+/** What `decide` acts on after a read (`Observation.stop`). */
+export const stopActs = (s: { share: number; selling?: true | undefined; waits?: true | undefined }): NonNullable<Observation['stop']> => ({ shareBps: s.share, ...(s.waits ? { only: true as const } : s.selling ? { selling: true as const } : {}) })
 
 /** The high the stop measures from now: under `decayDays`, on its way down to the current value. */
 export function stopHighAt(s: Pick<StopState, 'high' | 'since'>, now: number, value: bigint, stop: Stop): bigint {

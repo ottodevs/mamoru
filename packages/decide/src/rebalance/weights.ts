@@ -18,9 +18,10 @@ const SCALE = 1_000_000
  *   current weight kept inside the band (see `VolTarget`); no volatility: 1.
  * - cppi: all volatile buckets share scale = min(1, multiplier * cushion / (account value * volatile share)), with
  *   cushion = value - floorBps of max(peak, value).
- * - stop (#553): the share of it the operator or the Lab keeps (`stopStep`), the rule of cppi in steps and at the TWAP.
+ * - stop (#553): the share of it the operator or the Lab keeps (`stopStep`), the rule of cppi in steps and at the TWAP. With
+ *   volatileExposureBps, the smaller of the two: the share is measured on the whole weight, so times it nobody asked for less.
  * - stagedExit: times (3 - thirds out) / 3, the thirds the engine reports in `guard.stages`.
- * - volatileExposureBps (#552): times that share of 10000, on top of the others; 0 leaves every pool bucket at 0.
+ * - volatileExposureBps (#552): times that share of 10000, on top of the others but the stop; 0 leaves every pool bucket at 0.
  *   "Volatile" is what it is for the rules above: every bucket with a pool whose id is not `stables`.
  */
 /**
@@ -73,7 +74,7 @@ export function weightTargets(obs: Observation, policy: PolicyVersion): PolicyVe
     }
   }
   // Not known: `decide` proposes nothing then (`stopUnread`), whatever these say.
-  if (policy.stop) cppiScale = Math.min(cppiScale, (stopShareOf(obs) ?? 10_000) * (SCALE / 10_000))
+  if (policy.stop) cppiScale = Math.min(cppiScale, Math.min(stopShareOf(obs) ?? 10_000, exposure ?? 10_000) * (SCALE / 10_000))
   let freed = 0
   const out = policy.buckets.map((b) => {
     if (b.id === 'stables' || !b.pools[0]) return { ...b }
@@ -98,7 +99,7 @@ export function weightTargets(obs: Observation, policy: PolicyVersion): PolicyVe
     const out3 = policy.stagedExit ? Math.max(0, Math.min(3, obs.guard?.stages?.[b.id] ?? 0)) : 0
     const ruled = Math.floor((b.preference * Math.min(scale, SCALE) * (3 - out3)) / (SCALE * 3))
     // Only when set: without it the preference is the one the Lab rules gave, to the unit.
-    const preference = exposure === null ? ruled : Math.floor((ruled * exposure) / 10_000)
+    const preference = exposure === null || policy.stop ? ruled : Math.floor((ruled * exposure) / 10_000)
     freed += b.preference - preference
     return { ...b, preference }
   })
