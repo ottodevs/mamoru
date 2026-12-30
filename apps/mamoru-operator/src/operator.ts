@@ -6,7 +6,7 @@ import { address, baseRegistry, ethereumRegistry, uniswapV3PoolAbi, tokenMesseng
 import { uniswapV3, type UniswapV3 } from '@mamoru/uniswap-v3'
 import type { SnapshotTarget } from './snapshot.ts'
 import { BATCH_MAX_CALLS, Batch, contractRead, multicall3Of, poolStateCache, restoreHistoryCursor, senderNotEoa, SIM_CALL_GAS, simulateCalls, SharedGuardReads, type HistoryCursor, type ObserveInput, type SimCall, type SimCallResult } from '@mamoru/rpc'
-import { V9_CHOSEN_FROM, ENV_SCOPED_ACCOUNT_FLAGS, NAMED_ACCOUNT_FLAGS, MONAD_LAB_POLICIES, POLICIES, V8_MIGRATES_FROM, liveWmonUsdcMonadV6, sleeveEnginePolicy, v7EnginePolicy, USAGE_RENEW_BPS, V4_TX_GAS_TARGET, calibratedGasModel, fitPrefixBySimulation, budgetUsedBps, canonicalSettingsJson, capBaseUnits, computeCaps, estimateSessionGas, grantKey, instantiateGrant, maxGasCostPerOp, orderV4Keys, retargetToPolicy, splitV4Keys, v4BudgetCaps, v4PoolOf, v4PoolsOn, budgetIn1, withActionPolicy, withEngineSettings, withStrategy, GAS_CAPS_V2_BY_CHAIN, v4CapUsdOf, isOneAuthV4, ONE_AUTH_V4, ONE_AUTH_V4_REMOTE, oneAuthV4Lab, oneAuthV4Live, oneAuthV4RemoteMonad, V4_DOMAIN_BY_CHAIN, V4_MAX_ADMIT, withRegistryPools, registryPoolsKey, V10_MIGRATES_FROM, liveWmonUsdcMonadV7, type OneAuthV4Deployment, type OpsFlagName, type RegistryPool, type PolicyVersion, type SessionGrant } from '@mamoru/policy'
+import { BUDGET_WINDOW_SECONDS, V9_CHOSEN_FROM, ENV_SCOPED_ACCOUNT_FLAGS, NAMED_ACCOUNT_FLAGS, MONAD_LAB_POLICIES, POLICIES, V8_MIGRATES_FROM, liveWmonUsdcMonadV6, sleeveEnginePolicy, v7EnginePolicy, USAGE_RENEW_BPS, V4_TX_GAS_TARGET, calibratedGasModel, fitPrefixBySimulation, budgetUsedBps, canonicalSettingsJson, capBaseUnits, computeCaps, estimateSessionGas, grantKey, instantiateGrant, maxGasCostPerOp, orderV4Keys, retargetToPolicy, splitV4Keys, v4BudgetCaps, v4PoolOf, v4PoolsOn, budgetIn1, withActionPolicy, withEngineSettings, withStrategy, GAS_CAPS_V2_BY_CHAIN, v4CapUsdOf, isOneAuthV4, ONE_AUTH_V4, ONE_AUTH_V4_REMOTE, oneAuthV4Lab, oneAuthV4Live, oneAuthV4RemoteMonad, V4_DOMAIN_BY_CHAIN, V4_MAX_ADMIT, withRegistryPools, registryPoolsKey, V10_MIGRATES_FROM, liveWmonUsdcMonadV7, type OneAuthV4Deployment, type OpsFlagName, type RegistryPool, type PolicyVersion, type SessionGrant } from '@mamoru/policy'
 import {
   LIVE_CAP_USDC,
   activationBatch,
@@ -86,7 +86,7 @@ import { DEFAULT_SPONSOR, RESERVE_REFILLS_PER_DAY, SPONSOR_WINDOW_MS, activation
 import type { AccountState, ArmedActivation, RemoteSafeRecord, StateStore, StoredGrant, StoredOp } from './state.ts'
 import { poolDepthFor, type PoolDepthCache } from './pool-depth.ts'
 import { livePoolStats, monadPoolStats, type PoolStatsCache } from './pool-stats.ts'
-import { depthShortOf, fitRemoteCap, v4OpRoom, v5OpRoom } from './remote-depth.ts'
+import { depthShortOf, fitRemoteCap, REMOTE_DEPTH_FIT_BPS, REMOTE_DEPTH_FIT_V5_BPS, v4OpRoom, v5OpRoom } from './remote-depth.ts'
 import { BackupOwnerRefusal, BackupOwnerRelay, type BackupOwnerDone, type BackupOwnerToSign, type BackupPrepareBody, type BackupRelayDeps, type BackupSubmitBody } from './backup-owner.ts'
 import { createSignerTx, execCall, NOT_OWNER, ownersNow, resolveApprover, SIGNER_CREATE_GAS, signerSeen, type Approver, type ApproverCheck } from './approver.ts'
 import { followerState, ownerAddsFor, readSafe as readOwners, type OwnerClient } from '@mamoru/account/backup-owner'
@@ -6389,6 +6389,8 @@ export class Operator {
    */
   private v4Lines(stored: StoredGrant[], policy: PolicyVersion, cap: bigint): string[] {
     const budgets = v4BudgetCaps(policy, cap)
+    const days = (policy.session.budgetWindowSeconds ?? BUDGET_WINDOW_SECONDS) / 86_400
+    const every = days === 1 ? 'a day' : `every ${days} days`
     const pools = [...new Set(stored.map((g) => g.grant.pool).filter((x): x is NonNullable<typeof x> => !!x))]
     const lines = pools.map((pool) => {
       const spec = v4PoolOf(pool, policy.sourceChainId)
@@ -6397,7 +6399,7 @@ export class Operator {
       const anchor = spec.anchor ? ` and within ${(spec.anchor.band / 100).toFixed(2)}% of 1:1` : ''
       const day = budgets[spec.caps.budgetWindow] ?? 0n
       const total = budgets[spec.caps.budgetTotal] ?? 0n
-      return `In ${poolLabel(pool, this.cfg.registry)}: swaps, new positions and withdrawals only within ${band} of the 30- and 5-minute average price${anchor}; swaps and new positions worth at most ${fmtUsdc(day)} USDC a day and ${fmtUsdc(total)} USDC in total on this approval`
+      return `In ${poolLabel(pool, this.cfg.registry)}: swaps, new positions and withdrawals only within ${band} of the 30- and 5-minute average price${anchor}; swaps and new positions worth at most ${fmtUsdc(day)} USDC ${every} and ${fmtUsdc(total)} USDC in total on this approval`
     })
     // otto/mamoru#210: the vault-family grants (MamoruActionPolicyV3 decides every rule, the vaults are its constructor's).
     const vaults = [...new Set(stored.map((g) => g.grant.vault).filter((x): x is NonNullable<typeof x> => !!x))]
@@ -11839,11 +11841,13 @@ export class Operator {
    * MamoruActionPolicyV3 checks the depth at the first swap or mint, and refuses every one while the budget is above it.
    * The cap is part of the Safe's setup, so of its address: it is fixed here, once, and kept with the approval. A depth
    * that cannot be read fails closed (nothing is prepared); no reader configured: the bridge total, as before.
-   * otto/mamoru#410: V5 has no such check (each op is measured against the pool), so a Safe on it keeps the bridge total.
+   * otto/mamoru#410: V5 has no such check (each op is measured against the pool), but its budget is what a stolen key can move
+   * a thin pool with, so it fits REMOTE_DEPTH_FIT_V5_BPS of the depth.
    */
   private async fitRemote(acc: AccountState, chainId: number, remotePolicy: PolicyVersion, bridged: bigint): Promise<bigint> {
     const read = this.cfg.remoteDepth
-    if (!read || remotePolicy.actionPolicy?.contractVersion === 5) return bridged
+    if (!read) return bridged
+    const fit = remotePolicy.actionPolicy?.contractVersion === 5 ? REMOTE_DEPTH_FIT_V5_BPS : REMOTE_DEPTH_FIT_BPS
     const name = chainOf(chainId).name
     let cap = bridged
     const pools = remotePolicy.buckets.flatMap((b) => b.pools).map((n) => v4PoolOf(n, chainId))
@@ -11856,7 +11860,7 @@ export class Operator {
         logErr(`[remote] ${acc.accountKey} depth of ${p.pool} on chain ${chainId}:`, e)
         throw new HttpError(503, 'REMOTE_UNAVAILABLE', `Mamoru on ${name} is not reachable right now: nothing was changed, try again in a few minutes`)
       }
-      const fitted = fitRemoteCap(cap, depth, (c) => v4BudgetCaps(remotePolicy, c)[p.caps.budgetWindow] ?? 0n)
+      const fitted = fitRemoteCap(cap, depth, (c) => v4BudgetCaps(remotePolicy, c)[p.caps.budgetWindow] ?? 0n, fit)
       if (fitted < cap) console.log(`[remote] ${acc.accountKey}: ${p.pool} on chain ${chainId} is ${fmtUsdc(depth)} deep; the Safe there is sized at ${fmtUsdc(fitted)} USDC, not ${fmtUsdc(cap)}`)
       cap = fitted
     }

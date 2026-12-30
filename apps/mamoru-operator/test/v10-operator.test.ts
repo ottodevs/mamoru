@@ -7,7 +7,9 @@ import { privateKeyToAccount } from 'viem/accounts'
 import type { AccountContext, Address } from '@mamoru/domain'
 import type { Observation } from '@mamoru/decide'
 import { address as registryAddress, baseRegistry, monadRegistry, smartSessionAbi } from '@mamoru/registry'
-import { decodeMamoruInitAny, grantKey } from '@mamoru/policy'
+import { decodeMamoruInitAny, grantKey, type PolicyVersion } from '@mamoru/policy'
+import { monadV6Deployed, monadV7Deployed } from '@mamoru/account/remote'
+import { v4DeploymentOf } from '@mamoru/account/sessions'
 import { sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
 import { assertV4Resolvable, resolveNamedPolicy, resolveRemoteV7Policy, resolveV10Policy, resolveV5Policy, resolveV6Policy, resolveV7Policy, resolveV8Policy, resolveV9Policy } from '../src/boot.ts'
 import type { Operator, OperatorConfig } from '../src/operator.ts'
@@ -33,6 +35,9 @@ type Privates = {
   client: { readContract: (a: { address: string; functionName: string; args?: readonly unknown[] }) => Promise<unknown> }
   opRoomFor(a: AccountState): { opRoom?: (block: bigint) => Promise<NonNullable<Observation['opRoom']>> }
   policyOf(a: AccountState): { policyId: string; actionPolicy?: { address: string } }
+  signedCapOf(a: AccountState): bigint
+  withAccountBudgets(a: AccountState, p: PolicyVersion): PolicyVersion
+  v4Lines(g: StoredGrant[], p: PolicyVersion, cap: bigint): string[]
   v4Context(...a: unknown[]): Promise<{ generation: bigint }>
 }
 const priv = (op: Operator) => op as unknown as Privates
@@ -251,6 +256,30 @@ describe('the engine sizes to V5\'s bound', () => {
   })
 })
 
+describe('the engine\'s copy of the budget an account signed', () => {
+  test('keeps the policy, its gate and what the gate reads, and the budget window of the sleeve', () => {
+    const w = world(0n, cfg({}, {}))
+    const acc = running(w, v10)
+    acc.signedCapUsdc = '1000000000'
+    const GATE = `0x${'6a'.repeat(20)}` as Address
+    const gated = { ...v10, actionPolicy: { ...v10.actionPolicy!, pauseGate: GATE, pauseGateOf: V5_FAKE } }
+    const sized = priv(w.op).withAccountBudgets(acc, gated).actionPolicy!
+    expect(sized).toMatchObject({ address: V5_FAKE, contractVersion: 5, pauseGate: GATE, pauseGateOf: V5_FAKE })
+    // Read by the approval's builder: a gate that lost what it reads would be refused there.
+    expect(v4DeploymentOf({ ...v10, actionPolicy: sized })!.pauseGate).toBe(GATE)
+    const sleeve = monadV7Deployed(withPinnedV5(withPinnedV3()))
+    const cap = priv(w.op).signedCapOf(acc)
+    expect(priv(w.op).withAccountBudgets(acc, sleeve).actionPolicy!.budgetsByPool!['pool:WMON/USDC/3000']).toEqual({ windowSeconds: 172_800, in1: true, perWindow: (cap * 3n) / 2n, total: cap * 10n })
+  })
+
+  test('the owner reads the window that is signed: every 2 days for the sleeve, a day for the rest', () => {
+    const w = world(0n, cfg({}, {}, { registry: withPinnedV5(withPinnedV3()) }))
+    const line = (p: PolicyVersion) => priv(w.op).v4Lines([{ name: 'manage-any', grant: { pool: 'pool:WMON/USDC/3000', userOp: { usageLimit: 1 } } } as never], p, 1_000_000_000n)[0]!
+    expect(line(monadV7Deployed(withPinnedV5(withPinnedV3())))).toMatch(/worth at most 1,?500(\.00)? USDC every 2 days and 10,?000(\.00)? USDC in total/)
+    expect(line(monadV6Deployed(withPinnedV3()))).toMatch(/worth at most 3,?000(\.00)? USDC a day and/)
+  })
+})
+
 describe('a new Safe on Monad', () => {
   const SESSION_KEY = privateKeyToAccount(FIXTURE_SESSION_KEY).address
   const peer = { key: async (_: AccountContext): Promise<Address> => SESSION_KEY, provision: async (c: AccountContext) => ({ state: 'active' as const, address: c.address as Address }) }
@@ -262,9 +291,9 @@ describe('a new Safe on Monad', () => {
     return (await quiet(() => w.op.prepareRenew(ctx))).out!.remote!
   }
 
-  test('in scope with V5 pinned there: on V5, with the whole bridge total; otherwise on V3, cut to the pool\'s depth, as today', async () => {
+  test('in scope with V5 pinned there: on V5, its two-day budget cut to the whole of the pool\'s depth; otherwise on V3, as today', async () => {
     const on = await prepare({ per_op_depth: ['k'] })
-    expect(on.spec).toMatchObject({ chainId: 143, policyId: 'live-wmon-usdc-monad-v7', capUsdc: '50000000' })
+    expect(on.spec).toMatchObject({ chainId: 143, policyId: 'live-wmon-usdc-monad-v7', capUsdc: '40000000' })
     for (const off of [await prepare({}), await prepare({ per_op_depth: ['other'] }), await prepare({ per_op_depth: ['k'] }, withPinnedV3())]) {
       expect(off.spec).toMatchObject({ policyId: 'live-wmon-usdc-monad-v6', capUsdc: '10000000' })
       expect(off.address).not.toBe(on.address)

@@ -698,7 +698,7 @@ export function withActionPolicy(
         return v
       }
       budgetsByPool[p.pool] = {
-        windowSeconds: opts.budgetWindowSeconds ?? BUDGET_WINDOW_SECONDS,
+        windowSeconds: opts.budgetWindowSeconds ?? policy.session.budgetWindowSeconds ?? BUDGET_WINDOW_SECONDS,
         in1: budgetIn1(p),
         perWindow: need(p.caps.budgetWindow),
         total: need(p.caps.budgetTotal),

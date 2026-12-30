@@ -28,7 +28,7 @@ export function monadV6Deployed(registry: Registry = monadRegistry): PolicyVersi
 }
 
 /**
- * otto/mamoru#410: `liveWmonUsdcMonadV7`, the same on MamoruActionPolicyV5. Fails (POLICY_TARGET_NOT_IN_REGISTRY) while the
+ * otto/mamoru#410: `liveWmonUsdcMonadV7`, on MamoruActionPolicyV5 with its own budget. Fails (POLICY_TARGET_NOT_IN_REGISTRY) while the
  * Monad registry does not pin V5, so nobody is offered a Safe on it before it is on chain.
  */
 export function monadV7Deployed(registry: Registry = monadRegistry): PolicyVersion {

@@ -341,7 +341,7 @@ export function toSmartSession(grant: SessionGrant, policies?: SessionPolicies, 
 }
 
 /** Spec 007 T7: the two deployed policies and the gas caps a v4 approval enables its sessions with. */
-export type V4Deployment = { actionPolicy: Address; gasPolicy: Address; gasCaps: GasCaps; pauseGate?: Address }
+export type V4Deployment = { actionPolicy: Address; gasPolicy: Address; gasCaps: GasCaps; pauseGate?: Address; /** The policy's own budget window (`session.budgetWindowSeconds`). Absent: a day. */ budgetWindow?: number }
 
 /** The deployment a v4 PolicyVersion names (`withActionPolicy(..., { gasPolicy })`), or null (v2/v3, or no gas policy). */
 export function v4DeploymentOf(policy: PolicyVersion): V4Deployment | null {
@@ -352,7 +352,7 @@ export function v4DeploymentOf(policy: PolicyVersion): V4Deployment | null {
   if (ap.pauseGate && ap.contractVersion === 5 && !(ap.pauseGateOf && isAddressEqual(ap.pauseGateOf, ap.address))) {
     throw new ReasonError('SESSION_ACTION_POLICY_MISMATCH', `${policy.policyId}: MamoruPauseGate ${ap.pauseGate} is bound to ${ap.pauseGateOf ?? 'a policy nobody read'}, not to MamoruActionPolicyV5 ${ap.address}`)
   }
-  return { actionPolicy: ap.address, gasPolicy: ap.gasPolicy.address, gasCaps: ap.gasPolicy.caps, ...(ap.pauseGate && (ap.contractVersion === 2 || ap.contractVersion === 3 || ap.contractVersion === 5) ? { pauseGate: ap.pauseGate } : {}) }
+  return { actionPolicy: ap.address, gasPolicy: ap.gasPolicy.address, gasCaps: ap.gasPolicy.caps, ...(ap.pauseGate && (ap.contractVersion === 2 || ap.contractVersion === 3 || ap.contractVersion === 5) ? { pauseGate: ap.pauseGate } : {}), ...(policy.session.budgetWindowSeconds !== undefined ? { budgetWindow: policy.session.budgetWindowSeconds } : {}) }
 }
 
 /**
@@ -388,7 +388,7 @@ export function v4PoliciesFor(
     const spec = v4PoolOf(g.pool, registry.chainId)
     if (!spec) mismatch(g, 'no v4 pool parameters for this pool')
     const admit = firstOfPool.get(g.pool!) === i ? [...(admitByPool[g.pool!] ?? [])] : []
-    const init = mamoruInitFor(spec, generation, budgetCaps, { admit })
+    const init = mamoruInitFor(spec, generation, budgetCaps, { admit, ...(d.budgetWindow !== undefined ? { budgetWindow: d.budgetWindow } : {}) })
     // otto/mamoru#251: sessions committed in a Safe setup take V3's setup mode (no live reads at the enable).
     return { policy: d.actionPolicy, initData: opts.atSetup ? encodeMamoruInitAtSetup(init) : encodeMamoruInit(init), gas, expected: { actionPolicy: d.actionPolicy, gasPolicy: d.gasPolicy } }
   }

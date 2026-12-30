@@ -101,11 +101,13 @@ describe('a remote Safe on MamoruActionPolicyV5 (otto/mamoru#410)', () => {
     expect(code(() => remotePolicyFor({ chainId: 143, policyId: 'live-wmon-usdc-monad-v7' }, monadRegistry))).toBe('POLICY_TARGET_NOT_IN_REGISTRY')
   })
 
-  test('the same grant and Init as on V3, with V5 the only action policy: another Safe', () => {
+  test('the same grant as on V3, with V5 the only action policy and its own budget: another Safe', () => {
     expect(r.address).not.toBe(v6.address)
     expect(r.permissionIds).not.toEqual(v6.permissionIds)
-    const inits = (x: typeof r) => x.sessions.flatMap((s) => s.actions.map((a) => a.actionPolicies.map((p) => p.initData)))
-    expect(inits(r)).toEqual(inits(v6))
+    const inits = (x: typeof r) => x.sessions.flatMap((s) => s.actions.flatMap((a) => a.actionPolicies.map((p) => decodeMamoruInitAny(p.initData).init)))
+    expect(inits(v6).length).toBeGreaterThan(0)
+    for (const i of inits(v6)) expect([i.budgetWindow, i.perWindow]).toEqual([86_400, input.capUsdc * 3n])
+    expect(inits(r)).toEqual(inits(v6).map((i) => ({ ...i, budgetWindow: 172_800, perWindow: (input.capUsdc * 3n) / 2n })))
     for (const s of r.sessions) for (const a of s.actions) expect(a.actionPolicies.map((p) => p.policy)).toEqual([V5_FAKE])
     expect(r.grants.flatMap((g) => g.actions.map((a) => a.targetAddress))).not.toContain(V3_MONAD_PINNED)
   })

@@ -219,6 +219,11 @@ export type PolicyVersion = {
   session: {
     validitySeconds: number
     renewalWindowSeconds: number
+    /**
+     * otto/mamoru#410: the seconds each pool's budget refills over (MamoruActionPolicy.Init.budgetWindow), signed into every
+     * Init of this policy. Absent: BUDGET_WINDOW_SECONDS, a day (v4-grants.ts), and the policy hashes as before.
+     */
+    budgetWindowSeconds?: number
     caps: CapFormula[]
     grants: GrantTemplate[]
   }

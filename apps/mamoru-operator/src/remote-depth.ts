@@ -76,6 +76,12 @@ export async function depthShortOf(client: DepthClient, policy: Address, account
 
 /** Share of the pool's depth a new remote Safe's daily budget may take: the check runs at its first swap, days later maybe. */
 export const REMOTE_DEPTH_FIT_BPS = 5_000n
+/**
+ * otto/mamoru#410: the same for a Safe on MamoruActionPolicyV5, which has no such check: here it bounds what a stolen key can
+ * do, not what V3 would refuse. The budget is what pays for moving a thin pool (SECURITY.md "The walk"), so it is at most the
+ * whole depth of the band when the approval is prepared.
+ */
+export const REMOTE_DEPTH_FIT_V5_BPS = 10_000n
 
 /**
  * The largest cap at most `cap` whose daily budget (`windowAt(c)`, linear in the cap: the signed formulas) fits
