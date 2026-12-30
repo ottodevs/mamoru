@@ -230,6 +230,44 @@ describe('an enable with the guardians of the home', () => {
     }
   })
 
+  test('that ops was told, and that it was let go, is on disk before anything goes by it: a save that fails is tried again', async () => {
+    const said: string[] = []
+    const log = spyOn(console, 'error').mockImplementation((line: string) => void (line.includes('is not sent again') && said.push(line)))
+    try {
+      let now = T0 + UNCONFIRMED_GIVEUP_MS + 1
+      const m = with_({ guardians }, { sendLands: true }, () => now)
+      const disk = (full: boolean) => {
+        const bo = m.bo as unknown as { save?: () => void }
+        if (!full) delete bo.save
+        else bo.save = () => { throw new Error('ENOSPC') }
+      }
+      const pass = async (answer: GuardianFollow | null) => {
+        m.bo.siblingGuardians = async () => answer
+        await m.bo.tick()
+        now += 60_000
+        return [said.splice(0).length, m.journal().held, m.sent.length]
+      }
+      disk(true)
+      // Held: ops is not told yet. Told once there is room, and not again by the next process.
+      expect([await pass(null), await pass(null)]).toEqual([[0, undefined, 0], [0, undefined, 0]])
+      disk(false)
+      expect([await pass(null), await pass(null)]).toEqual([[1, true, 0], [0, true, 0]])
+      m.bo = m.start()
+      expect(await pass(null)).toEqual([0, true, 0])
+      // Let go: it does not leave while the disk says that it is held, and held still it is the same as before, here and in the next process.
+      disk(true)
+      expect([await pass(guardians), await pass(guardians)]).toEqual([[0, true, 0], [0, true, 0]])
+      disk(false)
+      expect(await pass(null)).toEqual([0, true, 0])
+      disk(true)
+      expect(await pass(guardians)).toEqual([0, true, 0])
+      m.bo = m.start()
+      expect([await pass(null), await pass(guardians)]).toEqual([[0, true, 0], [0, undefined, 1]])
+    } finally {
+      log.mockRestore()
+    }
+  })
+
   test('a row is done only once what that Safe has had is kept: until then each pass tells it again', async () => {
     for (const [stored, chain] of [[{}, { enabled: true }], [{ state: 'failed' }, { enabled: true }], [{}, { sendLands: true }]] as [Partial<StoredSibling>, Partial<Chain>][]) {
       const m = with_({ guardians, ...stored }, chain)

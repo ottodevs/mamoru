@@ -597,9 +597,14 @@ describe('what a Safe made on Ethereum starts with', () => {
     const late = plainAccount({ on: { home: [] } })
     late.base.acc.guardian = { address: FILE, at: '2026-12-01T00:00:00.000Z' }
     expect(await code(starts(late))).toBe('SIBLING_UNAVAILABLE')
-    // Nor is a home that no node finds.
+    // Nor is a home that no node finds. The Safe on Ethereum is not asked for it.
     unmade(late)
-    expect(await code(starts(late))).toBe('SIBLING_UNAVAILABLE')
+    let asked = 0
+    for (const x of [late.chains.sibling, ...late.witnesses.sibling]) {
+      const client = x.client as unknown as Record<string, (...a: unknown[]) => unknown>
+      for (const [name, call] of Object.entries(client)) if (typeof call === 'function') client[name] = (...a) => (asked++, call(...a))
+    }
+    expect([await code(starts(late)), asked]).toEqual(['SIBLING_UNAVAILABLE', 0])
   })
 
   test('until then what stops it is what stopped it before, for one that is there too', async () => {

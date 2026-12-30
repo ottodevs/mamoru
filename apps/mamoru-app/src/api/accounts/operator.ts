@@ -284,17 +284,20 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
     // read here and the change is worked out again, whether or not the operator's answer has one: it does not get to say who can
     // recover the account, nor to leave out that somebody should, or that the file of the creation should not any more.
     try {
-      return sameFollow(input.guardians, await siblingFollow(c.env, row)) ? null : refusedBuild(c, row, 'guardians')
+      return sameFollow(input.guardians, await siblingFollow(c.env, row, BigInt(input.safeNonce) > 0n)) ? null : refusedBuild(c, row, 'guardians')
     } catch (e) {
       if (e instanceof GuardianError && e.code === 'NOT_READ') return apiError(c, 503, 'Your recovery method could not be checked just now. Nothing was signed. Try again in a minute.', 'SIBLING_UNAVAILABLE')
       return refusedBuild(c, row, `guardians: ${e instanceof Error ? e.message : String(e)}`)
     }
   }
-  /** What leaves the account's Safe on Ethereum with the guardians of the one on Base, each said by two of the Worker's own providers. */
-  const siblingFollow = async (env: AppEnv['Bindings'], row: AccountRow): Promise<GuardianFollow | null> => {
+  /**
+   * What leaves the account's Safe on Ethereum with the guardians of the one on Base, each said by two of the Worker's own providers. `made`:
+   * what is signed spends a later nonce than the first, so that Safe is there, and providers that find none have not read it.
+   */
+  const siblingFollow = async (env: AppEnv['Bindings'], row: AccountRow, made: boolean): Promise<GuardianFollow | null> => {
     const known = async (id: number): Promise<SafeKnown> => {
       const r = chain ? await readGuardiansTwice(chain.fetch, ownerRpcUrls(env, id), id, row.address as Address) : null
-      return r?.kind === 'safe' ? guardiansHeld(r.modules, registryFor(id)) : r?.kind === 'none' ? 'not-made' : 'not-read'
+      return r?.kind === 'safe' ? guardiansHeld(r.modules, registryFor(id)) : r?.kind === 'none' && !(made && id === 1) ? 'not-made' : 'not-read'
     }
     const [home, there] = await Promise.all([known(BASE), known(1)])
     return guardianFollow(there, home, (row.guardian ?? null) as Address | null, registryFor(1))
