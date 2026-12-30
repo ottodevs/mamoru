@@ -190,36 +190,142 @@ describe('the switch ON: value, day row, movements and cover in one batch, never
     expect(db.raw.query('SELECT COUNT(*) AS n FROM account_daily').get()).toEqual({ n: 1 })
   })
 
-  test('over 800 new movements: value and day first, then the movements, then the cover; a failure on the way leaves value and day', async () => {
+  /** A D1 that takes at most `max` statements in one invocation (about a thousand on the real one): past it every batch is refused. */
+  function invocation(db: ReturnType<typeof memoryD1>, max: number) {
+    const state = { statements: 0 }
+    const batch = db.batch
+    db.batch = async (s) => {
+      state.statements += s.length
+      if (state.statements > max) throw new Error('D1: too many statements in one invocation')
+      return batch(s)
+    }
+    return state
+  }
+  const many = (n: number, from = 0, who = 'm'): Flow[] => Array.from({ length: n }, (_, i) => ({ id: `in:${who}:${from + i}`, t: t('08:00') + from + i, kind: 'in' as const, usdc: String(USDC) }))
+
+  test('one budget of new movements for the whole pull (800): an account that does not fit writes value and day only and goes to the separate writer', async () => {
     const db = seed()
+    const second = '0x00000000000000000000000000000000000000b2'
+    db.raw.exec(`INSERT INTO accounts (account_key, user_id, chain_id, address, owners_json, passkey_credential_id, passkey_x, passkey_y, salt_nonce, policy_version, created_at) VALUES ('acct-b', 'u1', ${CHAIN}, '${second}', '[]', 'c2', '0x1', '0x2', '1', 'v1', '2026-10-01T00:00:00.000Z')`)
+    const body = pull(1000, at('09:00'), 100, many(300, 0, 'a'))
+    body.safes.push({ ...safe(50), safe: second })
+    ;(body.receipts as unknown[]).push({ safe: second, days: [], flows: many(300, 0, 'b'), cover: { from: 900, through: 1000, open: [], mints: [] } })
+    // A third account with a long history: it does not fit what is left of the budget (800 - 300 - 300 = 200).
+    const third = '0x00000000000000000000000000000000000000b3'
+    db.raw.exec(`INSERT INTO accounts (account_key, user_id, chain_id, address, owners_json, passkey_credential_id, passkey_x, passkey_y, salt_nonce, policy_version, created_at) VALUES ('acct-c', 'u1', ${CHAIN}, '${third}', '[]', 'c3', '0x1', '0x2', '1', 'v1', '2026-10-01T00:00:00.000Z')`)
+    body.safes.push({ ...safe(70), safe: third })
+    ;(body.receipts as unknown[]).push({ safe: third, days: [], flows: many(1700, 0, 'c'), cover: { from: 900, through: 1000, open: [], mints: [] } })
     const log = recording(db)
-    const many: Flow[] = Array.from({ length: 1700 }, (_, i) => ({ id: `in:m:${i}`, t: t('08:00') + i, kind: 'in' as const, usdc: String(USDC) }))
-    await pullYieldLedger(db, 'http://op', 's', fetcher(pull(1000, at('09:00'), 1700, many)), NOW, ON)
-    const kind = (sql: string) => (/account_snapshot_latest/.test(sql) ? 'latest' : /INTO account_daily/.test(sql) ? 'daily' : /INTO account_flows/.test(sql) ? 'flows' : /account_flow_cover/.test(sql) ? 'cover' : 'other')
-    const mine = log
-      .filter((x): x is { batch: Rec[] } => 'batch' in x)
-      .map((b) => b.batch.map((s) => kind(s.sql)))
-      .filter((k) => k.some((x) => x !== 'other'))
-    expect(mine[0]).toEqual(['latest', 'daily']) // value and day row first (the cover is behind: partial)
-    const middle = mine.slice(1, -1)
-    expect(middle.length).toBeGreaterThanOrEqual(2)
-    expect(middle.every((b) => b.length <= 800 && b.every((x) => x === 'flows'))).toBe(true)
-    expect(mine.at(-1)).toEqual(['cover']) // the cover last
-    expect(rows(db).flows).toHaveLength(1700)
-    // A failure in the middle of the history: value and day are in, the rest goes to the separate writer.
-    const db2 = seed()
-    withRec(db2)
-    let n = 0
-    refusing(db2, (s) => s.some((q) => /INSERT INTO account_flows/.test(q)) && ++n === 2)
+    const state = invocation(db, 1_000)
     const err = console.error
     console.error = () => undefined
     try {
-      await pullYieldLedger(db2, 'http://op', 's', fetcher(pull(1000, at('09:00'), 1700, many)), NOW, ON)
+      await pullYieldLedger(db, 'http://op', 's', fetcher(body), NOW, ON).catch(() => undefined)
     } finally {
       console.error = err
     }
-    expect(rows(db2).latest).toHaveLength(1)
-    expect(rows(db2).daily).toHaveLength(1)
+    // Every account has its value and day row, whatever happened to the long history (which the separate writer could not put in one batch either: as today).
+    expect(db.raw.query('SELECT COUNT(*) AS n FROM account_snapshot_latest').get()).toEqual({ n: 3 })
+    expect(db.raw.query('SELECT COUNT(*) AS n FROM account_daily').get()).toEqual({ n: 3 })
+    expect(state.statements).toBeLessThanOrEqual(1_000 + 1_700) // (the refused ones count; the point is the combined batches below)
+    const kind = (sql: string) => (/account_snapshot_latest/.test(sql) ? 'latest' : /INTO account_daily/.test(sql) ? 'daily' : /INTO account_flows/.test(sql) ? 'flows' : /account_flow_cover/.test(sql) ? 'cover' : 'other')
+    const batches = log.filter((x): x is { batch: Rec[] } => 'batch' in x).map((b) => b.batch.map((q) => kind(q.sql)))
+    // The two accounts that fit went in whole (value, day, their movements, cover); the third in a batch of value and day only.
+    const whole = batches.filter((b) => b.includes('latest') && b.includes('cover'))
+    expect(whole).toHaveLength(2)
+    expect(whole.every((b) => b.length === 2 + 300 + 1)).toBe(true)
+    expect(batches.some((b) => b.length === 2 && b[0] === 'latest' && b[1] === 'daily')).toBe(true)
+    // The first two are committed (their movements and cover are not sent again by the separate writer); the third's cover was not written (its movements failed).
+    expect(db.raw.query("SELECT account_key FROM account_flow_cover ORDER BY account_key").all()).toEqual([{ account_key: 'acct-b' }, { account_key: KEY }].sort((x, y) => x.account_key.localeCompare(y.account_key)))
+  })
+
+  test('the separate writer keeps the guard with the flag on: an older cover never takes out the open or the mint of a newer one, a cover taken back at the same block does, and the next good cover clears', async () => {
+    const withCover = (through: number | undefined, open: string[], updated: string) => {
+      const p = pull(through ?? 1000, at('09:00'), 100, [flowA], through, { safes: [] }) // no Safe read: the separate writer alone writes its cover
+      ;(p.receipts![0] as { cover: unknown }).cover = { from: 900, ...(through === undefined ? {} : { through }), open, mints: [] }
+      return [p, new Date(`${DAY}T${updated}:00Z`)] as const
+    }
+    const db = seed()
+    const cover = () => db.raw.query('SELECT through_block, open_json FROM account_flow_cover').all()
+    const run = async (through: number | undefined, open: string[], updated: string) => {
+      const [p, at2] = withCover(through, open, updated)
+      await pullYieldLedger(db, 'http://op', 's', fetcher(p), at2, ON)
+    }
+    await run(1000, [], '09:00')
+    await run(1100, ['0xopen'], '09:05') // a newer pull: its open stands
+    await run(1000, [], '09:10') // an older block, a later pull: it never takes the open out
+    expect(cover()).toEqual([{ through_block: 1100, open_json: '["0xopen"]' }])
+    await run(1100, [], '09:15') // taken back at the same block: the newer word
+    expect(cover()).toEqual([{ through_block: 1100, open_json: '[]' }])
+    // A cover with no through block: the later pull wins, both ways; the next good one clears it.
+    await run(undefined, ['0xother'], '09:20')
+    expect(cover()).toEqual([{ through_block: null, open_json: '["0xother"]' }])
+    await run(undefined, [], '09:10') // an older pull that ends late: refused
+    expect(cover()).toEqual([{ through_block: null, open_json: '["0xother"]' }])
+    await run(1200, [], '09:25') // the next good cover clears it
+    expect(cover()).toEqual([{ through_block: 1200, open_json: '[]' }])
+    // With the flag off it is the writer that was: the later pull replaces whatever is there.
+    const off = seed()
+    const [p1, t1] = withCover(1100, ['0xopen'], '09:05')
+    const [p2, t2] = withCover(1000, [], '09:10')
+    await pullYieldLedger(off, 'http://op', 's', fetcher(p1), t1)
+    await pullYieldLedger(off, 'http://op', 's', fetcher(p2), t2)
+    expect(off.raw.query('SELECT through_block, open_json FROM account_flow_cover').all()).toEqual([{ through_block: 1000, open_json: '[]' }])
+  })
+
+  test('a Safe that left: its older cover never takes out the open that made the figure partial', async () => {
+    const db = seed()
+    const left = (through: number, open: string[], updated: string) => {
+      const p = pull(through, at('09:00'), 0, [flowA], through, { safes: [safe(0, { active: false, armed: false })] })
+      ;(p.receipts![0] as { cover: unknown }).cover = { from: 900, through, open, mints: [] }
+      return pullYieldLedger(db, 'http://op', 's', fetcher(p), new Date(`${DAY}T${updated}:00Z`), ON)
+    }
+    await left(2000, ['0xopen'], '09:05')
+    await left(1500, [], '09:10')
+    expect(db.raw.query('SELECT through_block, open_json FROM account_flow_cover').all()).toEqual([{ through_block: 2000, open_json: '["0xopen"]' }])
+  })
+
+  test('if value and day cannot be written either, the separate writer does not write that Safe\'s cover (a cover ahead of its value)', async () => {
+    const db = seed()
+    const batch = db.batch
+    db.batch = async (s) => {
+      if (s.some((x) => /account_snapshot_latest/.test(((x as unknown as { rec?: Rec }).rec?.sql ?? '')))) throw new Error('D1 refused the value')
+      return batch(s)
+    }
+    recording(db)
+    const err = console.error
+    console.error = () => undefined
+    try {
+      await pullYieldLedger(db, 'http://op', 's', fetcher(pull(1000, at('09:00'), 100, [flowA])), NOW, ON).catch(() => undefined)
+    } finally {
+      console.error = err
+    }
+    expect(rows(db).latest).toHaveLength(0)
+    expect(rows(db).cover).toHaveLength(0)
+  })
+
+  test('two receipts entries for one Safe go to the separate writer (it writes both); a null entry and a cover with no movements cost nothing', async () => {
+    const db = seed()
+    const log = recording(db)
+    const two = pull(1000, at('09:00'), 100, [flowA])
+    ;(two.receipts as unknown[]).push({ safe: SAFE, days: [], flows: [flowB], cover: { from: 900, through: 1000, open: [], mints: [] } })
+    await pullYieldLedger(db, 'http://op', 's', fetcher(two), NOW, ON)
+    expect(rows(db).latest).toHaveLength(1)
+    expect(rows(db).flows.map((f) => (f as { flow_id: string }).flow_id).sort()).toEqual([flowA.id, flowB.id].sort())
+    // A null entry among the receipts: the value and day are written first, as the writer that was did (the later receipts writer then fails the pull, as it always did).
+    const withNull = seed()
+    const nul = pull(1000, at('09:00'), 100, [flowA])
+    ;(nul.receipts as unknown[]).unshift(null)
+    await pullYieldLedger(withNull, 'http://op', 's', fetcher(nul), NOW, ON).catch(() => undefined)
+    expect(rows(withNull).latest).toHaveLength(1)
+    expect(rows(withNull).daily).toHaveLength(1)
+    // A cover and no movements: no SELECT of the known ones for it.
+    const only = seed()
+    const log2 = recording(only)
+    const coverOnly = pull(1000, at('09:00'), 100, [])
+    await pullYieldLedger(only, 'http://op', 's', fetcher(coverOnly), NOW, ON)
+    expect(log2.filter((x) => !('batch' in x) && /FROM account_flows/.test(x.sql))).toHaveLength(0)
+    expect(log.length).toBeGreaterThan(0)
   })
 
   test('Safes that left (withoutLeft) keep their receipts: the batch takes them from the read as the separate writer took them', async () => {

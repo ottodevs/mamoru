@@ -20,8 +20,14 @@ function valid(c: FlowCoverWire | undefined): c is FlowCoverWire {
 /** The flows writeFlows stores (flows-ledger.ts): a dated row, in/out with a positive amount, gap with none. */
 const storable = (f: FlowWire) => Number.isFinite(f.t) && typeof f.usdc === 'string' && /^\d+$/.test(f.usdc) && (f.kind === 'gap' ? BigInt(f.usdc) === 0n : (f.kind === 'in' || f.kind === 'out') && BigInt(f.usdc) > 0n)
 
-/** The same upsert for the writer behind `ledger_together`: a cover of an older block never takes the place of a newer one (otto/mamoru#633). */
-const UPSERT_FORWARD = `${UPSERT} WHERE COALESCE(excluded.through_block, -1) >= COALESCE(account_flow_cover.through_block, -1)`
+/**
+ * The same upsert for the writer behind `ledger_together`, with one rule for which cover stands (otto/mamoru#633): when both rows have a
+ * `through_block`, the one that is not older wins (the same block replaces: a cover taken back at the same block, its `open` or its mints
+ * cleared, is the newer word); when either has none, the pull that started later wins (`updated_at` is the pull's own time). An older pull
+ * that ends late never takes out an `open` or a mint that a newer one wrote.
+ */
+const UPSERT_FORWARD = `${UPSERT} WHERE (excluded.through_block IS NOT NULL AND account_flow_cover.through_block IS NOT NULL AND excluded.through_block >= account_flow_cover.through_block)
+  OR ((excluded.through_block IS NULL OR account_flow_cover.through_block IS NULL) AND excluded.updated_at >= account_flow_cover.updated_at)`
 
 /**
  * The cover row of one account as a statement, or null when it is not to be written: a malformed cover, or one whose flows writeFlows
@@ -34,7 +40,7 @@ export function coverStatement(db: Db, chainId: number, accountKey: string, r: {
 }
 
 /** Replaces the cover row of every account of the snapshot that carries one. Call only after its flows were written. */
-export async function writeCover(db: Db, snapshot: { chainId: number; receipts?: { safe: string; cover?: FlowCoverWire; flows?: FlowWire[] }[] }, now: Date, resolve: Resolve): Promise<number> {
+export async function writeCover(db: Db, snapshot: { chainId: number; receipts?: { safe: string; cover?: FlowCoverWire; flows?: FlowWire[] }[] }, now: Date, resolve: Resolve, together = false): Promise<number> {
   const stmts = []
   for (const r of snapshot.receipts ?? []) {
     // A malformed cover is not written, nor one whose flows writeFlows would have skipped (it would vouch for a flow D1
@@ -43,7 +49,7 @@ export async function writeCover(db: Db, snapshot: { chainId: number; receipts?:
     const account = await resolve(snapshot.chainId, r.safe.toLowerCase())
     if (!account) continue
     const c = r.cover
-    stmts.push(db.prepare(UPSERT).bind(snapshot.chainId, account.accountKey, c.from, c.through ?? null, JSON.stringify(c.open), JSON.stringify(c.mints), now.toISOString()))
+    stmts.push(db.prepare(together ? UPSERT_FORWARD : UPSERT).bind(snapshot.chainId, account.accountKey, c.from, c.through ?? null, JSON.stringify(c.open), JSON.stringify(c.mints), now.toISOString()))
   }
   if (stmts.length) await db.batch(stmts)
   return stmts.length
