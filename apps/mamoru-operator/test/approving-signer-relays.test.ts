@@ -85,6 +85,8 @@ function ethereum(o: { owners?: Address[]; userOps?: boolean; dir?: string; rela
     behind: null as (() => void) | null,
     asked: [] as string[],
     sent: [] as { to: string; data: Hex }[],
+    /** The nonce each had to have, if one. */
+    only: [] as unknown[],
     ops: [] as { signature: Hex }[],
     estimated: [] as { signature: Hex }[],
     sims: [] as string[],
@@ -177,12 +179,13 @@ function ethereum(o: { owners?: Address[]; userOps?: boolean; dir?: string; rela
   }
   const relayer = {
     address: o.relayer ?? RELAYER,
-    send: async (tx: { to: Address; data: Hex }, onSent?: (h: Hex) => void, _?: unknown, onSigned?: (h: Hex, n: number) => void) => {
+    send: async (tx: { to: Address; data: Hex }, onSent?: (h: Hex) => void, _?: unknown, onSigned?: (h: Hex, n: number) => void, only?: unknown) => {
       const create = tx.to.toLowerCase() === SIGNER_FACTORY.toLowerCase()
       s.order.push(create ? 'createSigner' : 'send')
       if (create && s.createThrows) throw new Error('nonce too low')
       if (s.unsigned) throw new Error('HTTP 503')
       s.sent.push(tx)
+      s.only.push(only)
       const hash = toHex(s.sent.length, { size: 32 })
       onSigned?.(hash, s.nonceOf ?? s.sent.length)
       onSent?.(hash)
@@ -997,7 +1000,7 @@ describe('RC-40, RC-41: a home that changed its owners, and no Safe on Ethereum 
     })
   })
 
-  test('a nonce the network lost is spent by the relayer sending itself nothing: only where no node has one waiting there, from the day\'s budget, and never one of another key', async () => {
+  test('a nonce the network lost is spent by the relayer sending itself nothing, at that nonce and no other: where the node asked has none waiting there, from the day\'s budget, and never one of another key', async () => {
     await pinned(async () => {
       const r = row('convert ETH on Ethereum')
       const b = on(r, [SHARED])
@@ -1017,14 +1020,26 @@ describe('RC-40, RC-41: a home that changed its owners, and no Safe on Ethereum 
       // A node has it, waiting or mined.
       s.pending = 42
       expect(await spend()).toEqual([null, []])
-      // Nobody has it, nor maybe the one before it. It is of no account, and changes nothing of what was sent for this one.
+      // The node has none. It is of no account, and changes nothing of what was sent for this one. The relayer is told which nonce,
+      // and what it may take the place of: what this process signed at it for the account, and its own tries since.
       const { onEthereum, spent } = disk()
-      for (const [pending, nonceOf] of [[40, 40], [41, 43]] as const) {
-        Object.assign(s, { pending, nonceOf })
+      s.pending = 41
+      const hash = (n: number) => toHex(n, { size: 32 })
+      for (const hashes of [[hash(1)], [hash(1), hash(2)]]) {
         expect(await spend()).toEqual([null, [itself]])
+        expect(s.only.at(-1)).toEqual({ nonce: 41, beside: hashes, lost: true })
       }
       expect(disk().onEthereum).toEqual(onEthereum)
       expect(BigInt(disk().spent.wei)).toBeGreaterThan(BigInt(spent.wei))
+      // Another process remembers none of it, and says so.
+      const later = ethereum({ dir: b.e.dir })
+      Object.assign(later.s, { pending: 41, nonceOf: 41 })
+      expect([await spend(later), later.s.only]).toEqual([[null, [itself]], [{ nonce: 41, beside: [], lost: true }]])
+      // One more of the account, at a later nonce: what was signed at the earlier one is not beside it.
+      Object.assign(b.e.s, { nonceOf: 44 })
+      await moved(r, b, 3)
+      s.pending = 44
+      expect([await spend(), s.only.at(-1)]).toEqual([[null, [itself]], { nonce: 44, beside: [hash(4)], lost: true }])
       expect(await spend(b.e, 'another account')).toEqual([null, []])
       // Not while another send is under way, which may be signing that nonce: the next pass asks again.
       let free = () => {}
@@ -1068,6 +1083,21 @@ describe('RC-40, RC-41: a home that changed its owners, and no Safe on Ethereum 
       await quiet(() => refusal(b.e.bo.backupPort().spendLost(ctx.accountKey)))
       expect(b.e.s.sent).toEqual([])
       expect(wei(b.e)).toBeGreaterThan(0n)
+      // Mined after midnight: the same. What it did not spend of its bound was the day before's.
+      const mined = on(r, [SHARED])
+      Object.assign(mined.e.bo, { now: () => now })
+      Object.assign(mined.e.s, { nonceOf: 41, pending: 41 })
+      const day = mined.e.bo as unknown as { onEthereum: (k: string, next: () => object) => void; spend: (wei: bigint) => void; relayer: { send: (...a: unknown[]) => Promise<unknown> } }
+      day.onEthereum(ctx.accountKey, () => ({ sent: { [RELAYER]: 41 } }))
+      const { send } = day.relayer
+      day.relayer.send = async (...a) => {
+        const sent = await send(...a)
+        now += 24 * 60 * 60_000
+        day.spend(10n ** 15n)
+        return sent
+      }
+      expect((await quiet(() => refusal(mined.e.bo.backupPort().spendLost(ctx.accountKey)))).out).toBeNull()
+      expect([mined.e.s.sent.length, wei(mined.e)]).toEqual([1, 10n ** 15n])
     })
   })
 

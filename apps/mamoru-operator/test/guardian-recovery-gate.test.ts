@@ -51,28 +51,34 @@ const LATEST = 100n
 const FINAL = 90n
 const hashOf = (n: bigint, fork = 0xan): Hex => toHex((fork << 64n) + n, { size: 32 })
 
-type WorldOptions = { final?: bigint; hashes?: Record<string, Hex>; headers?: 'down'; afterFinalized?: () => void; state?: 'down'; lands?: () => object | void; eth?: 'none' | 'down' | { owners: Address[]; threshold?: bigint } | null; live?: boolean; blocks?: string[]; flags?: Record<string, boolean>; approveScope?: string[]; tell?: (m: RecoveryStateMessage) => void; shadow?: boolean; at?: Array<string | undefined>; request?: Request; chainOwners?: Address[]; now?: bigint; moduleNonce?: bigint; flag?: boolean; scope?: string[]; beta?: string[]; receipt?: 'reverted' | 'rpc-down'; guardians?: Address[]; pendingTx?: boolean; provisioned?: unknown[]; busy?: () => Promise<boolean>; witnesses?: Witness[] | 'none' | null; finalize?: 'gone' | 'pending' | 'reverted' | 'rpc-down'; unsettled?: string; head?: bigint; count?: number; /** The nonces of relayers other than this one. */ counts?: Record<string, number>; relayer?: Address; /** The state of blocks a node still has besides the head, by hash. */ states?: Record<Hex, Partial<WorldOptions>>; afterCount?: () => void; spendLost?: () => Promise<void>; landsAfter?: number; noCode?: boolean; txSeq?: Array<'landed' | 'reverted' | 'pending' | 'absent' | 'error'> }
+/**
+ * `past`: what the Safe held in each block it was read in, for the witnesses; of the head, what it holds, and of any other, what it
+ * held before the recovery. `mined`: the finalize that was, with its receipt.
+ */
+type WorldOptions = { past?: Map<string, Past>; mined?: Record<string, unknown>; final?: bigint; hashes?: Record<string, Hex>; headers?: 'down'; afterFinalized?: () => void; state?: 'down'; lands?: () => object | void; eth?: 'none' | 'down' | { owners: Address[]; threshold?: bigint } | null; live?: boolean; blocks?: string[]; flags?: Record<string, boolean>; approveScope?: string[]; tell?: (m: RecoveryStateMessage) => void; shadow?: boolean; at?: Array<string | undefined>; request?: Request; chainOwners?: Address[]; now?: bigint; moduleNonce?: bigint; flag?: boolean; scope?: string[]; beta?: string[]; receipt?: 'reverted' | 'rpc-down'; guardians?: Address[]; pendingTx?: boolean; provisioned?: unknown[]; busy?: () => Promise<boolean>; witnesses?: Witness[] | 'none' | null; finalize?: 'gone' | 'pending' | 'reverted' | 'rpc-down'; unsettled?: string; head?: bigint; count?: number; /** The nonces of relayers other than this one. */ counts?: Record<string, number>; relayer?: Address; /** The state of blocks a node still has besides the head, by hash. */ states?: Record<Hex, Partial<WorldOptions>>; afterCount?: () => void; spendLost?: () => Promise<void>; landsAfter?: number; noCode?: boolean; txSeq?: Array<'landed' | 'reverted' | 'pending' | 'absent' | 'error'> }
 
 /**
  * One provider asked on its own: what it says of the finalized block, of a header and of a finalize, the chain's own unless
- * said. `knows`: it has the receipt, or the transaction alone, of a finalize that nobody else has. It knows no other question.
+ * said. `knows`: it has the receipt, or the transaction alone, of a finalize that nobody else has. Of a state it knows the owners,
+ * the module's nonce and the relayer's, of any block by its hash. It knows no other question.
  */
-type Witness = { operator: string; final?: bigint; hash?: Hex; down?: string; hangs?: true; asked?: string[]; knows?: 'receipt' | 'tx'; /** What it says of that receipt, over the usual. */ receipt?: object }
-const witness = (w: Witness, chain: { final: () => bigint; hash: (n: bigint) => Hex; receipt: (hash: Hex) => unknown }) => ({
+type Witness = { operator: string; final?: bigint; hash?: Hex; down?: string; hangs?: true; asked?: string[]; knows?: 'receipt' | 'tx'; /** What it says of that receipt, over the usual; null: it has none. */ receipt?: object | null; owners?: Address[]; nonce?: bigint; count?: number; pruned?: true }
+type Past = { owners: Address[]; nonce: bigint }
+const witness = (w: Witness, chain: { final: () => bigint; hash: (n: bigint) => Hex; receipt: (hash: Hex) => unknown; past: (hash: Hex) => Past; count: () => number }) => ({
   operator: w.operator,
   client: {
     getBlock: async (a?: { blockTag?: string; blockNumber?: bigint }) => {
       w.asked?.push(a?.blockTag ?? String(a?.blockNumber))
       if (w.hangs) await new Promise(() => {})
       if (w.down) throw new Error(w.down)
-      if (a?.blockTag === 'finalized') return { number: w.final ?? chain.final(), hash: hashOf(FINAL) }
+      if (a?.blockTag === 'finalized') return { number: w.final ?? chain.final(), hash: chain.hash(w.final ?? chain.final()) }
       if (a?.blockNumber === undefined) throw new Error('only the finalized block and a header are asked of a witness')
       return { number: a.blockNumber, hash: w.hash ?? chain.hash(a.blockNumber) }
     },
     getTransactionReceipt: async ({ hash }: { hash: Hex }) => {
       w.asked?.push('receipt')
       if (w.down) throw new Error(w.down)
-      const r = w.knows === 'receipt' ? { status: 'success', transactionHash: hash, blockNumber: LATEST, blockHash: chain.hash(LATEST), logs: [finalizedLog()], ...w.receipt } : chain.receipt(hash)
+      const r = w.knows === 'receipt' ? { status: 'success', transactionHash: hash, blockNumber: LATEST, blockHash: chain.hash(LATEST), logs: [finalizedLog()], ...w.receipt } : w.receipt === null ? null : chain.receipt(hash)
       if (!r) throw new TransactionReceiptNotFoundError({ hash })
       return r
     },
@@ -80,6 +86,20 @@ const witness = (w: Witness, chain: { final: () => bigint; hash: (n: bigint) => 
       if (w.down) throw new Error(w.down)
       if (w.knows !== 'tx') throw new TransactionNotFoundError({ hash })
       return { hash }
+    },
+    getTransactionCount: async (a: { address: Address; blockHash?: Hex; requireCanonical?: boolean }) => {
+      w.asked?.push('count')
+      if (w.down ?? w.pruned) throw new Error(w.down ?? 'missing trie node')
+      if (!a.blockHash || !a.requireCanonical) throw new Error('a state is asked of a witness in one block, by its hash')
+      return w.count ?? chain.count()
+    },
+    readContract: async ({ functionName, ...a }: { functionName: string; blockHash?: Hex; requireCanonical?: boolean }) => {
+      w.asked?.push(functionName)
+      if (w.down ?? w.pruned) throw new Error(w.down ?? 'missing trie node')
+      if (!a.blockHash || !a.requireCanonical) throw new Error('a state is asked of a witness in one block, by its hash')
+      if (functionName === 'getOwners') return w.owners ?? chain.past(a.blockHash).owners
+      if (functionName === 'nonce') return w.nonce ?? chain.past(a.blockHash).nonce
+      throw new Error(functionName)
     },
   } as unknown as PublicClient,
 })
@@ -97,6 +117,7 @@ const finalizedLog = (over: { safe?: string; owner?: string; module?: Address; n
 })
 
 function world(o: WorldOptions = {}) {
+  o.past ??= new Map()
   const sent: unknown[] = []
   const told: RecoveryStateMessage[] = []
   let receipts = 0
@@ -104,10 +125,10 @@ function world(o: WorldOptions = {}) {
   const signed: { hash: Hex; nonce: number }[] = []
   /** What each send that had to have a nonce was sent beside. */
   const beside: (readonly Hex[])[] = []
-  let mined: Record<string, unknown> | undefined
   const head = () => o.head ?? LATEST
-  const receiptOf = (hash: Hex) => (!mined || mined.transactionHash !== hash || o.finalize === 'gone' || o.finalize === 'pending' ? null : o.finalize === 'reverted' ? { ...mined, status: 'reverted', logs: [] } : mined)
+  const receiptOf = (hash: Hex) => (!o.mined || o.mined.transactionHash !== hash || o.finalize === 'gone' || o.finalize === 'pending' ? null : o.finalize === 'reverted' ? { ...o.mined, status: 'reverted', logs: [] } : o.mined)
   const header = (number: bigint, timestamp: bigint) => ({ number, hash: o.hashes?.[String(number)] ?? hashOf(number), timestamp })
+  const past = (hash: Hex): Past => o.past!.get(hash) ?? (hash === header(head(), 0n).hash ? { owners: o.chainOwners ?? owners, nonce: o.moduleNonce ?? 0n } : { owners, nonce: 0n })
   /** What is asked of one block is asked by its hash, and refused unless that is the head of the chain now. */
   type At = { blockNumber?: bigint; blockHash?: Hex; requireCanonical?: boolean }
   const stateAt = (a: At): Partial<WorldOptions> => {
@@ -169,6 +190,7 @@ function world(o: WorldOptions = {}) {
       const there = stateAt(at)
       switch (functionName) {
         case 'getOwners':
+          if (at.blockHash) o.past!.set(at.blockHash, { owners: there.chainOwners ?? owners, nonce: there.moduleNonce ?? 0n })
           return there.chainOwners ?? owners
         case 'getThreshold':
           return 1n
@@ -193,7 +215,7 @@ function world(o: WorldOptions = {}) {
   } as unknown as PublicClient
   /** One of them is mined, at the head: its nonce is spent there. */
   const mine = (hash: Hex) => {
-    mined = { status: 'success', transactionHash: hash, blockNumber: head(), blockHash: header(head(), 0n).hash, logs: [finalizedLog()] }
+    o.mined = { status: 'success', transactionHash: hash, blockNumber: head(), blockHash: header(head(), 0n).hash, logs: [finalizedLog()] }
     o.count = NONCE + 1
   }
   const relayer = {
@@ -207,13 +229,13 @@ function world(o: WorldOptions = {}) {
       onSigned?.(hash, nonce)
       signed.push({ hash, nonce })
       mine(hash)
-      Object.assign(mined!, o.lands() ?? {})
-      return { hash, receipt: mined }
+      Object.assign(o.mined!, o.lands() ?? {})
+      return { hash, receipt: o.mined }
     },
   } as unknown as Relayer
   const state = { accounts: {} as Record<string, AccountState> }
   const store = { state, save: () => {} } as unknown as StateStore
-  const cfg = { chainId: 8453, registry: baseRegistry, blockTimeMs: 200, live: o.live ?? true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, ...(o.provisioned ? { remotePeers: { 143: { provision: async (x: unknown) => (o.provisioned!.push(x), { state: 'pending' }) } } } : {}), opsFlags: () => o.flags ?? { second_passkey_live: true }, opsScopedFlags: () => ({ approve_any_passkey: o.approveScope ?? [ctx.accountKey], ...(o.flag === false ? {} : { guardian_recovery: o.scope ?? [ctx.accountKey] }) }), tellRecovery: async (m: RecoveryStateMessage) => (o.tell?.(m), void told.push(m)), ...(o.shadow ? { shadow: true } : {}), ...(o.witnesses === null ? {} : { recoveryWitnesses: o.witnesses === 'none' ? 'none' : (o.witnesses ?? [{ operator: 'one' }, { operator: 'two' }]).map((w) => witness(w, { final: () => (o.headers === 'down' ? 0n : (o.final ?? FINAL)), hash: (n) => header(n, 0n).hash, receipt: receiptOf })) }), ...(o.beta ? { opsBetaAccounts: () => o.beta } : {}) } as unknown as OperatorConfig
+  const cfg = { chainId: 8453, registry: baseRegistry, blockTimeMs: 200, live: o.live ?? true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, ...(o.provisioned ? { remotePeers: { 143: { provision: async (x: unknown) => (o.provisioned!.push(x), { state: 'pending' }) } } } : {}), opsFlags: () => o.flags ?? { second_passkey_live: true }, opsScopedFlags: () => ({ approve_any_passkey: o.approveScope ?? [ctx.accountKey], ...(o.flag === false ? {} : { guardian_recovery: o.scope ?? [ctx.accountKey] }) }), tellRecovery: async (m: RecoveryStateMessage) => (o.tell?.(m), void told.push(m)), ...(o.shadow ? { shadow: true } : {}), ...(o.witnesses === null ? {} : { recoveryWitnesses: o.witnesses === 'none' ? 'none' : (o.witnesses ?? [{ operator: 'one' }, { operator: 'two' }]).map((w) => witness(w, { final: () => (o.headers === 'down' ? 0n : (o.final ?? FINAL)), hash: (n) => header(n, 0n).hash, receipt: receiptOf, past, count: () => o.count ?? NONCE })) }), ...(o.beta ? { opsBetaAccounts: () => o.beta } : {}) } as unknown as OperatorConfig
   const op = new Operator(cfg, client, relayer, store)
   // Ethereum, where the account has no Safe unless the test says so.
   const forgotten: string[] = []
@@ -1589,7 +1611,7 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
     await pass()
     const { cfg } = w.op as unknown as { cfg: OperatorConfig }
     const both = cfg.recoveryWitnesses as { operator: string; client: PublicClient }[]
-    cfg.recoveryWitnesses = [...both, witness({ operator: 'three', knows: 'receipt' }, { final: () => LATEST, hash: () => hashOf(LATEST, 0xbn), receipt: () => null })]
+    cfg.recoveryWitnesses = [...both, witness({ operator: 'three', knows: 'receipt' }, { final: () => LATEST, hash: () => hashOf(LATEST, 0xbn), receipt: () => null, past: () => ({ owners, nonce: 0n }), count: () => NONCE + 1 })]
     await pass()
     expect([w.sent.length, w.acc.guardianRecovery?.finalize?.txs]).toEqual([0, [FINALIZE]])
     cfg.recoveryWitnesses = both
@@ -1624,6 +1646,124 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
       expect([what, (await alerts(() => settle(later))).join()]).toEqual([what, expect.stringContaining('held by others')])
       expect([what, w.sent.length, later.sent.length, later.acc.guardianRecovery?.state, later.told]).toEqual([what, 1, 0, 'taken', []])
     }
+  })
+
+  test('what this operator\'s own node says of the end is not enough: two independent providers say it too, of the receipt or of the Safe in that block', async () => {
+    const two = (...w: Partial<Witness>[]): Witness[] => w.map((x, i) => ({ operator: ['one', 'two', 'three'][i]!, ...x }))
+    // The receipt of ours: nobody else has it; it reverted for them; it is of another block; one alone has it.
+    const reverted = { knows: 'receipt' as const, receipt: { status: 'reverted', logs: [] } }
+    for (const [what, witnesses, said] of [
+      ['nobody has it', two({ receipt: null }, { receipt: null }), /2 independent providers have no receipt/],
+      ['it reverted for them', two(reverted, reverted), /is another one at 2 independent providers: failed in block 100/],
+      ['it did something else for them', two({ knows: 'receipt', receipt: { logs: [] } }, { knows: 'receipt', receipt: { logs: [] } }), /is another one at/],
+      ['one has it', two({ knows: 'receipt' }, { receipt: null }), /its receipt is known to one/],
+    ] as [string, Witness[], RegExp][]) {
+      const w = finalizes({ witnesses })
+      await alerts(() => w.op.tickGuardianRecoveries())
+      expect([what, w.acc.guardianRecovery]).toMatchObject([what, { state: 'done', seen: { kind: 'done', block: 100, tx: FINALIZE } }])
+      w.o.final = LATEST
+      const lines = await errors(() => w.op.tickGuardianRecoveries())
+      expect([what, lines.join()]).toEqual([what, expect.stringMatching(said)])
+      expect([what, w.acc.guardianRecovery?.state, w.told, w.op.ownerSetLock(ctx.accountKey), w.sent.length]).toEqual([what, 'done', [], null, 1])
+      // They have it by the next pass.
+      const next = restarted(w, { witnesses: two({}, {}) })
+      await alerts(() => next.op.tickGuardianRecoveries())
+      expect([what, next.acc.guardianRecovery?.state, next.told, next.sent]).toEqual([what, 'bound', [message('bound')], []])
+    }
+    // A finalize that did not fail for anybody else is not forgotten, so none is sent beside it.
+    const failed = finalizes({ witnesses: two({ knows: 'receipt' }, { knows: 'receipt' }), lands: () => ({ status: 'reverted', logs: [] }) })
+    await alerts(() => settle(failed))
+    await alerts(() => failed.op.tickGuardianRecoveries())
+    expect([failed.sent.length, failed.acc.guardianRecovery?.seen?.kind, failed.acc.guardianRecovery?.finalize?.txs]).toEqual([1, 'failed', [FINALIZE]])
+    // Someone else's finalize: the Safe, as each of them reads it in the block that was kept.
+    for (const [what, witnesses, bound] of [
+      ['they agree', two({}, {}), true],
+      ['one has no old states', two({}, { pruned: true }), false],
+      ['one has none, and there is a third', two({}, { pruned: true }, {}), true],
+      ['the owners are others for one', two({}, { owners }), false],
+      ['for one of three', two({}, { owners }, {}), true],
+      ['two keys of one operator', [{ operator: 'one' }, { operator: 'one' }, { operator: 'two', pruned: true }], false],
+      ['K3 is not alone', two({ owners: [K3, added] }, { owners: [K3, added] }), false],
+      ['the request has not landed', two({ nonce: 0n }, { nonce: 0n }), false],
+    ] as [string, Witness[], boolean][]) {
+      const w = ran({ witnesses })
+      await alerts(() => settle(w))
+      await alerts(() => w.op.tickGuardianRecoveries())
+      expect([what, w.acc.guardianRecovery?.state, w.told]).toEqual([what, bound ? 'bound' : 'done', bound ? [message('bound')] : []])
+    }
+  })
+
+  test('the relayer\'s nonce is spent for one node alone: nothing is forgotten, and no other finalize is signed', async () => {
+    const spent = (witnesses: Witness[]) => {
+      const w = nobodyKnows({ count: NONCE + 1, final: LATEST, witnesses })
+      return { w, pass: () => alerts(() => w.op.tickGuardianRecoveries()) }
+    }
+    const kept = { txs: [FINALIZE], from: RELAYER, nonce: NONCE, at: expect.any(String) }
+    for (const [what, witnesses, says] of [
+      ['two deny it', [{ operator: 'one', count: NONCE }, { operator: 'two', count: NONCE }], 'denied'],
+      ['one says so', [{ operator: 'one' }, { operator: 'two', count: NONCE }], 'open'],
+      ['one says so and one does not know', [{ operator: 'one' }, { operator: 'two', pruned: true }], 'open'],
+      ['two keys of one', [{ operator: 'one' }, { operator: 'one' }, { operator: 'two', pruned: true }], 'open'],
+    ] as [string, Witness[], string][]) {
+      const { w, pass } = spent(witnesses)
+      await pass()
+      expect([what, w.acc.guardianRecovery?.finalize?.spent]).toEqual([what, { block: 100, hash: hashOf(LATEST) }])
+      const said = (await errors(pass)).join()
+      expect([what, w.acc.guardianRecovery?.finalize, w.sent]).toEqual([what, says === 'denied' ? kept : { ...kept, spent: { block: 100, hash: hashOf(LATEST) } }, []])
+      expect([what, said]).toEqual([what, expect.stringContaining(`spent in block 100 is ${says === 'denied' ? 'denied' : 'not confirmed'} by 2`)])
+    }
+    const { w, pass } = spent([{ operator: 'one' }, { operator: 'two' }])
+    await pass()
+    w.o.finalize = undefined
+    await pass()
+    expect([w.signed, w.acc.guardianRecovery?.state]).toEqual([[{ hash: FINALIZE, nonce: NONCE + 1 }], 'done'])
+  })
+
+  test('someone else finishes it while ours still waits: two providers that show it in a final block are enough, and ours is left to its nonce', async () => {
+    const waits = (o: WorldOptions = {}) => {
+      const w = finalizes({ finalize: 'pending', request: none, moduleNonce: 1n, chainOwners: [K3], ...o })
+      w.acc.guardianRecovery!.finalize = { txs: [FINALIZE], from: RELAYER, nonce: NONCE, at: ago(6) }
+      return w
+    }
+    for (const o of [{}, { state: 'down' as const }, { finalize: 'rpc-down' as const }]) {
+      const w = waits(o)
+      // Done at the head, and not in what is final.
+      await alerts(() => w.op.tickGuardianRecoveries())
+      expect([o, w.acc.guardianRecovery?.state, w.acc.guardianRecovery?.seen]).toEqual([o, 'waiting', undefined])
+      await alerts(() => settle(w))
+      expect([o, w.acc.guardianRecovery]).toMatchObject([o, { state: 'done', seen: { kind: 'done', block: 100, hash: hashOf(LATEST) } }])
+      expect(w.acc.guardianRecovery?.seen).not.toHaveProperty('tx')
+      await alerts(() => w.op.tickGuardianRecoveries())
+      expect([o, w.acc.guardianRecovery, w.told, w.sent]).toMatchObject([o, { state: 'bound', finalize: { txs: [FINALIZE], nonce: NONCE } }, [message('bound')], []])
+    }
+    // Two that are not at one block: the older one is kept, and the later one has it as well.
+    const apart = waits({ final: LATEST, witnesses: [{ operator: 'one', final: LATEST + 3n, owners: [K3], nonce: 1n }, { operator: 'two' }] })
+    await alerts(() => apart.op.tickGuardianRecoveries())
+    expect(apart.acc.guardianRecovery?.seen).toMatchObject({ kind: 'done', block: 100, hash: hashOf(LATEST) })
+    for (const [what, o] of [
+      ['one alone', { witnesses: [{ operator: 'one' }, { operator: 'two', pruned: true }] }],
+      ['two keys of one', { witnesses: [{ operator: 'one' }, { operator: 'one' }, { operator: 'two', owners }] }],
+      ['the request is still there', { witnesses: [{ operator: 'one', nonce: 0n }, { operator: 'two', nonce: 0n }] }],
+      ['K3 among others', { chainOwners: [K3, added] }],
+    ] as [string, WorldOptions][]) {
+      const w = waits({ final: LATEST, ...o })
+      await alerts(() => settle(w))
+      expect([what, w.acc.guardianRecovery?.state, w.acc.guardianRecovery?.seen, w.sent]).toEqual([what, 'waiting', undefined, []])
+    }
+    // Ours left a minute ago: it is waited for, and nobody is asked for more.
+    const asked: string[] = []
+    const early = waits({ final: LATEST, witnesses: [{ operator: 'one', asked }, { operator: 'two' }] })
+    early.acc.guardianRecovery!.finalize!.at = ago(1)
+    await alerts(() => early.op.tickGuardianRecoveries())
+    expect([asked, early.acc.guardianRecovery?.seen]).toEqual([[], undefined])
+  })
+
+  test('a finalize kept by a version that did not say who signed it: this relayer\'s, sent again at its nonce once nobody knows it', async () => {
+    const w = nobodyKnows()
+    delete w.acc.guardianRecovery!.finalize!.from
+    expect((await errors(() => w.op.tickGuardianRecoveries())).join()).not.toContain('undefined')
+    expect(w.signed).toEqual([{ hash: FINALIZE, nonce: NONCE }])
+    expect(w.acc.guardianRecovery).toMatchObject({ state: 'done', finalize: { txs: [FINALIZE], from: RELAYER, nonce: NONCE } })
   })
 
   test('our finalize ran after someone else\'s: the recovery is found on the Safe, and is bound', async () => {

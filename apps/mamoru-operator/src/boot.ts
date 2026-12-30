@@ -22,7 +22,7 @@ import { makeScrubber, Operator, type OperatorConfig } from './operator.ts'
 import { readPoolDepth } from './remote-depth.ts'
 import { recoveryTeller } from './recovery-state.ts'
 import { recoveryWitnesses } from './recovery-witnesses.ts'
-import { Relayer } from './relayer.ts'
+import { noncePeers, Relayer } from './relayer.ts'
 import { BRIDGE_MONAD_CHAIN_ID, MonadBridge } from './bridge-monad.ts'
 import { ReturnHome } from './return-home.ts'
 import { CCTP_DOMAIN_MONAD, MESSAGE_TRANSMITTER_V2 } from './cctp.ts'
@@ -30,7 +30,7 @@ import { BridgeOut, ETHEREUM_CHAIN_ID, L1_BUNDLER_TIMEOUT_MS, L1_HANDLE_OPS_GAS,
 import { L1Bundler, paymasterFromEnv } from './paymaster.ts'
 import { QuotaBook } from './quota.ts'
 import { historyCapFor } from './history-cap.ts'
-import { HYPERSYNC_LABEL, L1_PUBLIC_FALLBACKS, isLoopback, labelProviders, registrableDomain, sameUrlKey, MONAD_PUBLIC_FALLBACKS, proveChain, routersFromEnv, startRpcProxy, trustedFromEnv, urlsFromEnv, wrongChainCount } from './rpc-proxy.ts'
+import { fallbacksFromEnv, HYPERSYNC_LABEL, L1_PUBLIC_FALLBACKS, isLoopback, labelProviders, registrableDomain, sameUrlKey, MONAD_PUBLIC_FALLBACKS, proveChain, routersFromEnv, startRpcProxy, trustedFromEnv, urlsFromEnv, wrongChainCount } from './rpc-proxy.ts'
 import { hypersyncDead, hypersyncFromEnv, sharedLimiter } from './hypersync.ts'
 import { chainTailFromEnv } from './chain-tail.ts'
 import { startServer } from './server.ts'
@@ -838,6 +838,8 @@ export async function bootOperator(o: BootOptions) {
   // otto/mamoru#613: who confirms that a recovery is final, told apart from the provider behind the proxy: from here on
   // `o.rpcUrl` is the proxy.
   const confirm = recoveryWitnesses({ upstream: o.rpcUrl, trusted: trustedUrls, operators: process.env.MAMORU_RPC_OPERATORS, setting: process.env.MAMORU_RECOVERY_WITNESSES, forked })
+  // And who is asked what waits at a nonce of the relayer: every provider a send may have gone to, the public ones too.
+  const relayerPeers = noncePeers([o.rpcUrl, ...trustedUrls, ...fallbacksFromEnv(process.env, chain.chainId)])
   const backfillHyper = forked ? null : hypersyncFromEnv(chain.chainId)
   const wideReader = (snapshotClient: { getBlock(args: { blockTag: 'finalized' }): Promise<{ number: bigint | null }> }): Pick<CoverSource, 'readWide' | 'finalized' | 'wideDead'> | undefined =>
     backfillHyper
@@ -924,7 +926,7 @@ export async function bootOperator(o: BootOptions) {
   const refusal = writeRefusal(registry, writes.on ? { chainId, optIn: writes.optIn } : undefined)
   // otto/mamoru#523: every relayer of a shadow carries SHADOW_REFUSAL, checked once they all exist (below).
   const relayers: Relayer[] = []
-  const relayer = new Relayer(relayerKey, relayerClient, via('relayer'), chainId, o.shadow ? SHADOW_REFUSAL : refusal)
+  const relayer = new Relayer(relayerKey, relayerClient, via('relayer'), chainId, o.shadow ? SHADOW_REFUSAL : refusal, relayerPeers)
   relayers.push(relayer)
   // otto/mamoru#215: the bridge leg of v6 accounts (Base operator only, assertBaseOnlyFeatures). The mints on Monad are
   // sent by this same relayer key in its own nonce space there (as on Ethereum for bridge-out): not the Monad
@@ -1258,11 +1260,13 @@ export async function bootOperator(o: BootOptions) {
   let l1Proxy: ReturnType<typeof startRpcProxy> | null = null
   if (o.l1RpcUrl) {
     // A configured RPC on another chain is a misconfiguration and refuses the boot; one that is down is not.
-    if ((await wrongChainCount([o.l1RpcUrl, ...urlsFromEnv('MAMORU_L1_RPC_TRUSTED', '')], ETHEREUM_CHAIN_ID)) > 0)
+    const l1Trusted = urlsFromEnv('MAMORU_L1_RPC_TRUSTED', '')
+    const l1Fallbacks = urlsFromEnv('MAMORU_L1_RPC_FALLBACKS', L1_PUBLIC_FALLBACKS)
+    if ((await wrongChainCount([o.l1RpcUrl, ...l1Trusted], ETHEREUM_CHAIN_ID)) > 0)
       throw new Error('MAMORU_L1_RPC_URL or MAMORU_L1_RPC_TRUSTED names an RPC that is not on Ethereum Mainnet')
     l1Proxy = startRpcProxy(o.l1RpcUrl, {
-      trusted: urlsFromEnv('MAMORU_L1_RPC_TRUSTED', ''),
-      fallbacks: urlsFromEnv('MAMORU_L1_RPC_FALLBACKS', L1_PUBLIC_FALLBACKS),
+      trusted: l1Trusted,
+      fallbacks: l1Fallbacks,
       logRanges: {},
       chunkLogs: false,
       trustedLogsOnly: true,
@@ -1299,7 +1303,7 @@ export async function bootOperator(o: BootOptions) {
     }
     if (chainId === BASE_CHAIN_ID) teamSafe?.chains.push({ chainId: ETHEREUM_CHAIN_ID, client: l1 as unknown as PublicClient, registry: registryFor(ETHEREUM_CHAIN_ID) })
     const enabledFor = (accountKey: string) => settings?.forAccount(accountKey).settings.bridgeOut?.enabled === true
-    const l1Relayer = new Relayer(relayerKey, l1, l1Url, ETHEREUM_CHAIN_ID, o.shadow ? SHADOW_REFUSAL : null)
+    const l1Relayer = new Relayer(relayerKey, l1, l1Url, ETHEREUM_CHAIN_ID, o.shadow ? SHADOW_REFUSAL : null, noncePeers([o.l1RpcUrl, ...l1Trusted, ...l1Fallbacks]))
     relayers.push(l1Relayer)
     // #180: with an ERC-20 paymaster the account pays its own gas in USDC. The operator bundles the userOp itself on a
     // second loopback bundler (no ERC-7562 factory-stake rule, so the Safe deploys in initCode): the relayer fronts

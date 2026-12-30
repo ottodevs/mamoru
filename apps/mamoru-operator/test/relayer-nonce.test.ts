@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from 'bun:test'
 import { parseTransaction, type Hex, type PublicClient } from 'viem'
-import { Relayer } from '../src/relayer.ts'
+import { noncePeers, Relayer, type NoncePeers } from '../src/relayer.ts'
 
 // A JSON-RPC stub that takes any raw transaction and remembers the nonce it carried.
 const nonces: number[] = []
@@ -32,7 +32,7 @@ const server = Bun.serve({
 afterAll(() => server.stop(true))
 
 /** A provider whose pending count is whatever `count` says: a lagging node repeats an old one. */
-function relayer(count: () => number, order?: string[], l1Fee: () => Promise<bigint> = async () => 0n) {
+function relayer(count: () => number, order?: string[], l1Fee: () => Promise<bigint> = async () => 0n, peers: NoncePeers = 'none') {
   const client = {
     readContract: async ({ functionName }: { functionName: string }) => (functionName === 'getL1Fee' ? l1Fee() : null),
     estimateGas: async () => 21_000n,
@@ -40,7 +40,7 @@ function relayer(count: () => number, order?: string[], l1Fee: () => Promise<big
     getTransactionCount: async () => count(),
     waitForTransactionReceipt: async ({ hash }: { hash: Hex }) => ({ transactionHash: hash, status: 'success', blockNumber: 1n, logs: [] }),
   } as unknown as PublicClient
-  return new Relayer(`0x${'11'.repeat(32)}`, client, `http://127.0.0.1:${server.port}`, 8453)
+  return new Relayer(`0x${'11'.repeat(32)}`, client, `http://127.0.0.1:${server.port}`, 8453, null, peers)
 }
 const TO = `0x${'22'.repeat(20)}` as const
 
@@ -115,6 +115,79 @@ describe('the relayer does not reuse the nonce of a transaction a provider just 
     // The one that replaces a stuck transaction has its nonce from then on.
     await other.cancel(41, { maxFeePerGas: 1n, maxPriorityFeePerGas: 1n })
     await expect(other.send({ to: TO, value: 1n }, undefined, undefined, undefined, beside(41, ...own))).rejects.toThrow('something else since')
+  })
+
+  /** The hash of an ordinary send, as it was signed. */
+  const signs = async (r: Relayer) => {
+    let hash: Hex | undefined
+    await r.send({ to: TO, value: 1n }, undefined, undefined, (h) => void (hash = h))
+    return hash!
+  }
+
+  /** Providers that answer that many, or do not answer; `asked` is how often. */
+  const providers = (...counts: (number | 'down')[]) => {
+    const p = { asked: 0, list: counts.map((n) => ({ getTransactionCount: async (a: { address: string; blockTag: string }) => {
+      p.asked++
+      expect(a.blockTag).toBe('pending')
+      if (n === 'down') throw new Error('HTTP 503 at https://provider.example.com/v1/some-key')
+      return n
+    } }) as unknown as PublicClient) }
+    return p
+  }
+
+  test('otto/mamoru#613: what this process does not remember signing is asked of more than one provider, and any that has something there stops it', async () => {
+    nonces.length = 0
+    const only = beside(41, `0x${'ab'.repeat(32)}`)
+    for (const [counts, why] of [
+      [[41, 41], null],
+      // One that is behind has nothing there either.
+      [[41, 40, 'down'], null],
+      [[41, 42], 'a provider has a transaction with nonce 41 already'],
+      [['down', 43, 41, 41], 'a provider has a transaction with nonce 41 already'],
+      [[41, 'down'], '1 of 2 providers say what waits at nonce 41'],
+      [['down', 'down'], '0 of 2 providers say'],
+      [[], '0 of 2 providers say'],
+    ] as [(number | 'down')[], string | null][]) {
+      const p = providers(...counts)
+      // The node it reads has nothing there: it is the one that is behind.
+      const r = relayer(() => 41, undefined, undefined, p.list)
+      const before = nonces.length
+      const said = await r.send({ to: TO, value: 1n }, undefined, undefined, undefined, only).then(() => null, (e: Error) => e.message)
+      expect([counts, said]).toEqual([counts, why === null ? null : expect.stringContaining(why)])
+      expect(said ?? '').not.toContain('some-key')
+      expect([counts, nonces.slice(before), p.asked]).toEqual([counts, why === null ? [41] : [], counts.length])
+    }
+    // It remembers: nobody else is asked, and an ordinary send asks nobody ever.
+    const p = providers(99, 99)
+    const r = relayer(() => 41, undefined, undefined, p.list)
+    await r.send({ to: TO, value: 1n }, undefined, undefined, undefined, beside(41, await signs(r)))
+    expect(p.asked).toBe(0)
+  })
+
+  test('otto/mamoru#613: a nonce given up for lost is asked of them even when this process signed it, and only while it is the first one that is missing', async () => {
+    nonces.length = 0
+    let n = 41
+    const waiting = providers(41, 42)
+    const r = relayer(() => n, undefined, undefined, waiting.list)
+    const hash = await signs(r)
+    const spend = (of: Relayer, ...hashes: Hex[]) => of.send({ to: TO, value: 0n }, undefined, undefined, undefined, { ...beside(41, ...hashes), lost: true }).then(() => null, (e: Error) => e.message)
+    expect(await spend(r, hash)).toContain('a provider has a transaction with nonce 41 already')
+    const quiet = relayer(() => n, undefined, undefined, providers(41, 41).list)
+    const own = await signs(quiet)
+    // Of another account.
+    expect(await spend(quiet)).toContain('was signed for something else since')
+    n = 40
+    expect(await spend(quiet, own)).toContain('nonce 40 is missing before 41')
+    n = 42
+    expect(await spend(quiet, own)).toContain('a node has a transaction with nonce 41 already')
+    n = 41
+    expect([await spend(quiet, own), nonces]).toEqual([null, [41, 41, 41]])
+  })
+
+  test('otto/mamoru#613: one client for each provider that a send may have gone to; on a fork the one node is all there is', () => {
+    const urls = ['https://a.example.com/key', 'https://b.example.com/other', 'https://rpc.example.net/']
+    expect((noncePeers(urls) as PublicClient[]).map((c) => new URL((c.transport as unknown as { url: string }).url).hostname)).toEqual(['b.example.com', 'rpc.example.net'])
+    expect(noncePeers(['http://127.0.0.1:8545', ...urls])).toBe('none')
   })
 
   test('otto/mamoru#613: the same nonce sent again counts as the last one for two minutes more', async () => {
