@@ -2018,6 +2018,7 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
       for (const [what, witnesses, alerts] of [
         ['one has no state of that block', [{ operator: 'one' }, { operator: 'two', pruned: true }], [0, 0]],
         ['two keys of one', [{ operator: 'one' }, { operator: 'one' }, { operator: 'two', pruned: true }], [0, 0]],
+        ['two have it as final, and one of the two that can read it does not', [{ operator: 'one' }, { operator: 'two', pruned: true }, { operator: 'three', final: LATEST - 1n }], [0, 0]],
         ['other owners', [{ operator: 'one' }, { operator: 'two', ...another }], [1, 0]],
         ['as many say another thing', [{ operator: 'one' }, { operator: 'two' }, { operator: 'three', ...another }, { operator: 'four', ...another }], [1, 0]],
         ['the request has not landed', [{ operator: 'one' }, { operator: 'two', nonce: 0n }], [1, 0]],

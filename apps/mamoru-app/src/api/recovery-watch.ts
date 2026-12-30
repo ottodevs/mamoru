@@ -10,7 +10,7 @@
 // has no edit here, gets one plain message per state).
 //
 // The operator's answer is signed but its body is still untrusted input: every field is read one at a time and checked;
-// an entry that does not parse is dropped. An end (cancelled | finalized) that a final block showed is for good; before that, a
+// an entry that does not parse is dropped. An end (cancelled | finalized) whose block is final is for good; before that, a
 // later read of the chain that shows the request waiting opens its row again, with its notice and its card. Prod and beta share
 // D1 and both run the cron: every send is claimed first with a conditional UPDATE (only the run that wins posts) and handed back
 // when no channel took it, so the next tick retries. The cards of the requests are of production alone (RECOVERY_ALERTS). Never throws.
@@ -47,7 +47,7 @@ export type ReportedRecovery = {
   status: RecoveryStatus
   firstSeenAt: string
   endedAt: string | null
-  /** A final block showed the end. An operator from before never says it. */
+  /** The block where it ended is final. An operator from before never says it. */
   final: boolean
   ours: boolean
   /** The operator's last successful read of the Safe (null before one this boot). */
@@ -127,12 +127,18 @@ export async function fetchRecoveries(operatorUrl: string, secret: string, fetch
   }
 }
 
-/** What is reported takes the place of what is kept: the row waits, or its end is not for good and this one says how it ended, or was read waiting after it. */
-const NEWER = `(recovery_requests_by_module.status = 'pending' OR (recovery_requests_by_module.ended_final = 0 AND (excluded.status <> 'pending' OR excluded.checked_at > recovery_requests_by_module.ended_at)))`
+/**
+ * What is reported takes the place of what is kept: the row waits, or its end is not for good and this one was read waiting after it, or
+ * says how it ended. That a finalized one was cancelled is taken only once it is for good: until then it is the one to look at.
+ */
+const NEWER = `(recovery_requests_by_module.status = 'pending' OR (recovery_requests_by_module.ended_final = 0 AND CASE
+  WHEN excluded.status = 'pending' THEN excluded.checked_at > recovery_requests_by_module.ended_at
+  WHEN excluded.status = 'cancelled' AND recovery_requests_by_module.status = 'finalized' THEN excluded.ended_final = 1
+  ELSE 1 END))`
 
 /**
  * Upserts what one operator reported. A row's account never changes once written, and its start only while it is pending (the
- * operator dates it once it knows the module's wait); `ours` moves only from 0 to 1. Its end stays once a final block showed it;
+ * operator dates it once it knows the module's wait); `ours` moves only from 0 to 1. Its end stays once its block is final;
  * until then what a later read of the chain shows takes its place, and one that waits again is shown again to its owner.
  */
 export async function storeRecoveries(db: Db, list: readonly ReportedRecovery[], now: Date): Promise<void> {
@@ -260,11 +266,11 @@ export async function alertOne(db: Db, row: RecoveryRow, notify: Notify, now: Da
  * recovery_requests and sends its cards from there: what it sent for a request is that request's card, never sent again.
  */
 export async function alertPending(db: Db, notify: Notify, now: Date): Promise<void> {
+  // Those rows name no module and stand for the 7-day one, as in the migration. The same request has the same new owners too.
+  const same = `FROM recovery_requests o WHERE o.chain_id = recovery_requests_by_module.chain_id AND o.safe = recovery_requests_by_module.safe AND o.execute_after = recovery_requests_by_module.execute_after AND o.new_owners = recovery_requests_by_module.new_owners`
   await db
-    .prepare(
-      `UPDATE recovery_requests_by_module SET (alert_state, alert_post_id) = (SELECT o.alert_state, o.alert_post_id FROM recovery_requests o WHERE o.chain_id = recovery_requests_by_module.chain_id AND o.safe = recovery_requests_by_module.safe AND o.execute_after = recovery_requests_by_module.execute_after)
-       WHERE alert_state IS NULL AND alert_inflight IS NULL AND EXISTS (SELECT 1 FROM recovery_requests o WHERE o.chain_id = recovery_requests_by_module.chain_id AND o.safe = recovery_requests_by_module.safe AND o.execute_after = recovery_requests_by_module.execute_after AND o.alert_state IS NOT NULL)`,
-    )
+    .prepare(`UPDATE recovery_requests_by_module SET (alert_state, alert_post_id) = (SELECT o.alert_state, o.alert_post_id ${same}) WHERE module = ? AND alert_state IS NULL AND alert_inflight IS NULL AND EXISTS (SELECT 1 ${same})`)
+    .bind(RECOVERY_MODULE.toLowerCase())
     .run()
   const { results } = await db
     .prepare(

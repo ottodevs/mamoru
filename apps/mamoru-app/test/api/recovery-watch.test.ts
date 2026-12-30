@@ -47,6 +47,10 @@ function recorder(deliver = true) {
   return { sent, notify }
 }
 
+/** The row that the Worker from before kept of a request, with what it knew of its card. */
+const old = (db: ReturnType<typeof memoryD1>, state: string | null, post: string | null, newOwners = [NEW]) =>
+  db.raw.query(`INSERT OR REPLACE INTO recovery_requests (chain_id, safe, execute_after, account_key, started_at, new_owners, ours, status, first_seen_at, updated_at, alert_state, alert_post_id) VALUES (8453, ?, ?, 'acct-1', ?, ?, 0, 'pending', 'a', 'b', ?, ?)`).run(SAFE, DUE, START, JSON.stringify(newOwners), state, post)
+
 const row = (db: ReturnType<typeof memoryD1>) => db.raw.query('SELECT status, ended_at, ours, alert_state, alert_post_id, alert_inflight FROM recovery_requests_by_module').all()
 
 describe('parseRecoveries (#512)', () => {
@@ -123,7 +127,7 @@ describe('storeRecoveries + alertPending (#512)', () => {
     }
   })
 
-  test('an end that a final block showed never moves; ours only goes from 0 to 1', async () => {
+  test('an end whose block is final never moves; ours only goes from 0 to 1', async () => {
     const db = memoryD1()
     await storeRecoveries(db, parsed({ ours: true }), at(0))
     await storeRecoveries(db, parsed({ status: 'cancelled', endedAt: '2026-12-07T10:00:00.000Z', final: true }), at(1))
@@ -134,7 +138,7 @@ describe('storeRecoveries + alertPending (#512)', () => {
     }
   })
 
-  test('otto/mamoru#613: an end that no final block showed yet, and a later read that shows it waiting: its row, its notice and its card are open again', async () => {
+  test('otto/mamoru#613: an end whose block is not final yet, and a later read that shows it waiting: its row, its notice and its card are open again', async () => {
     const h = harness(() => T0)
     const db = h.db as unknown as ReturnType<typeof memoryD1>
     const res = await register(h, PASSKEY_A)
@@ -165,8 +169,7 @@ describe('storeRecoveries + alertPending (#512)', () => {
     const db = memoryD1()
     const r = recorder()
     await storeRecoveries(db, parsed(), at(0))
-    const old = (state: string | null, post: string | null) => db.raw.query(`INSERT OR REPLACE INTO recovery_requests (chain_id, safe, execute_after, account_key, started_at, new_owners, ours, status, first_seen_at, updated_at, alert_state, alert_post_id) VALUES (8453, ?, ?, 'acct-1', ?, '[]', 0, 'pending', 'a', 'b', ?, ?)`).run(SAFE, DUE, START, state, post)
-    old('pending', 'theirs')
+    old(db, 'pending', 'theirs')
     await alertPending(db, r.notify, at(0))
     expect([r.sent.length, row(db)]).toEqual([0, [{ status: 'pending', ended_at: null, ours: 0, alert_state: 'pending', alert_post_id: 'theirs', alert_inflight: null }]])
     await storeRecoveries(db, parsed({ status: 'cancelled', endedAt: '2026-12-07T10:00:00.000Z' }), at(1))
@@ -174,9 +177,43 @@ describe('storeRecoveries + alertPending (#512)', () => {
     expect([r.sent.length, r.sent[0]!.editPostId]).toEqual([1, 'theirs'])
     // It filed the request and sent nothing: this one does.
     db.raw.exec('UPDATE recovery_requests_by_module SET alert_state = NULL, alert_post_id = NULL')
-    old(null, null)
+    old(db, null, null)
     await alertPending(db, r.notify, at(2))
     expect([r.sent.length, r.sent[1]!.editPostId ?? null]).toEqual([2, null])
+  })
+
+  test('otto/mamoru#613: that card is of a request on the module that Worker knew: one of the same second on another module, or with other new owners, gets its own', async () => {
+    const db = memoryD1()
+    const r = recorder()
+    old(db, 'pending', 'theirs')
+    for (const module of [SEVEN, LONG]) await storeRecoveries(db, parsed({ module }), at(0))
+    await alertPending(db, r.notify, at(0))
+    expect(r.sent.map((a) => a.editPostId ?? null)).toEqual([null])
+    expect(db.raw.query('SELECT module, alert_post_id AS card FROM recovery_requests_by_module ORDER BY module').all()).toEqual([{ module: SEVEN, card: 'theirs' }, { module: LONG, card: 'p1' }])
+    // Not that request, for all that it is due in the same second.
+    const other = memoryD1()
+    const o = recorder()
+    old(other, 'pending', 'theirs', [SAFE])
+    await storeRecoveries(other, parsed(), at(0))
+    await alertPending(other, o.notify, at(0))
+    expect([o.sent.map((a) => a.editPostId ?? null), other.raw.query('SELECT alert_post_id AS card FROM recovery_requests_by_module').get()]).toEqual([[null], { card: 'p1' }])
+  })
+
+  test('otto/mamoru#613: a finalized one is not told as cancelled until that is for good', async () => {
+    const db = memoryD1()
+    const now = () => db.raw.query('SELECT status, ended_at, ended_final FROM recovery_requests_by_module').get()
+    const [first, then] = ['2026-12-07T10:00:00.000Z', '2026-12-07T10:20:00.000Z']
+    await storeRecoveries(db, parsed(), at(0))
+    await storeRecoveries(db, parsed({ status: 'finalized', endedAt: first }), at(1))
+    await storeRecoveries(db, parsed({ status: 'cancelled', endedAt: then }), at(2))
+    expect(now()).toEqual({ status: 'finalized', ended_at: first, ended_final: 0 })
+    await storeRecoveries(db, parsed({ status: 'cancelled', endedAt: then, final: true }), at(3))
+    expect(now()).toEqual({ status: 'cancelled', ended_at: then, ended_final: 1 })
+    // The other way round it is taken at once: it is the one its owner has to look at.
+    const d = memoryD1()
+    await storeRecoveries(d, parsed({ status: 'cancelled', endedAt: first }), at(1))
+    await storeRecoveries(d, parsed({ status: 'finalized', endedAt: then }), at(2))
+    expect(d.raw.query('SELECT status, ended_final FROM recovery_requests_by_module').get()).toEqual({ status: 'finalized', ended_final: 0 })
   })
 
   test('a request that ended before any card was delivered gets one card in its end state', async () => {

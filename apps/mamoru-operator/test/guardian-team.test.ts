@@ -1449,22 +1449,26 @@ describe('the account record with the team on it, operator (#615)', () => {
     }
     expect([await now(), d.acc.creationFileLeft]).toEqual([[[], []], true])
     // As it is on record between the send and the block that has it.
-    d.acc.guardian = { address: FILE, at: 'then', pending: { nonce: d.w.chain.nonce.toString() }, proof: { kind: 'file', nonce: d.w.chain.nonce.toString() } } as never
-    const proof = d.acc.guardian!.proof
-    expect([await now(), d.acc.guardian?.proof]).toEqual([[[], []], proof])
+    const kept = () => d.acc.guardian
+    const proof = { kind: 'file' as const, nonce: d.w.chain.nonce.toString() }
+    d.acc.guardian = { address: FILE, at: 'then', pending: { nonce: proof.nonce }, proof }
+    expect([await now(), kept()?.proof]).toEqual([[[], []], proof])
     d.w.chain.nonce += 1n
     Object.assign(d.w.chain.held.get(RECOVERY_MODULE)!, { guardians: [FILE], threshold: 1n })
     d.w.chain.modules.unshift(RECOVERY_MODULE)
-    for (let i = 0; i < 2; i++) expect([await now(), d.acc.guardian]).toEqual([[lower([FILE]), []], { address: FILE, at: expect.any(String), proof }])
+    for (let i = 0; i < 2; i++) expect([await now(), kept()]).toEqual([[lower([FILE]), []], { address: FILE, at: expect.any(String), proof }])
     // Beside a key nobody knows, it is still the one that is known.
     Object.assign(d.w.chain.held.get(RECOVERY_MODULE)!, { guardians: [contract, FILE] })
-    expect([await now(), d.acc.guardian?.address]).toEqual([[lower([contract, FILE]), lower([contract])], FILE])
+    expect([await now(), kept()?.address]).toEqual([[lower([contract, FILE]), lower([contract])], FILE])
     // Taken off too, and there again by another way: one that was found.
     d.w.chain.nonce += 1n
     Object.assign(d.w.chain.held.get(RECOVERY_MODULE)!, { guardians: [], threshold: 0n })
     await now()
     Object.assign(d.w.chain.held.get(RECOVERY_MODULE)!, { guardians: [FILE], threshold: 1n })
     expect(await now()).toEqual([lower([FILE]), lower([FILE])])
+    // A record that says nothing of how it was shown does not make it known, and goes.
+    d.acc.guardian = { address: FILE, at: 'then' }
+    expect([await now(), kept()]).toEqual([[lower([FILE]), lower([FILE])], undefined])
   })
 
   test('a setup stopped by the disk leaves the record as it was, in memory too', async () => {

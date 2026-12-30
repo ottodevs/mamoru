@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS recovery_requests_by_module (
   status TEXT NOT NULL CHECK (status IN ('pending', 'cancelled', 'finalized')),
   first_seen_at TEXT NOT NULL,         -- ISO, the operator's first read of it
   ended_at TEXT,                       -- ISO, the operator's read that saw it end
-  ended_final INTEGER NOT NULL DEFAULT 0, -- 1 once a final block showed that end: before it, a later read that shows it waiting opens the row again
+  ended_final INTEGER NOT NULL DEFAULT 0, -- 1 once the block of that end is final: before it, a later read that shows it waiting opens the row again
   updated_at TEXT NOT NULL,            -- ISO, the Worker's last write
   checked_at TEXT,                     -- ISO, the operator's last successful read that still showed it pending
   cancel_claimed_at TEXT,              -- ISO, the owner's cancel answered done: hidden from Home until a later read shows it pending
