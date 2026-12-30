@@ -259,10 +259,12 @@ describe('turning it on and off', () => {
       const w = world()
       await w.review(SETTLED)
       expect(w.acc.stop!.rule).toEqual(STOP)
-      w.set({ ...STOP, floorBps: 9000 })
+      // Nothing else of this review is worth a write.
+      const next: Stop = { ...STOP, reentry: { decayDays: 365 } }
+      w.set(next)
       w.later()
       await w.review(SETTLED)
-      expect((JSON.parse(w.disk.file) as { accounts: Record<string, AccountState> }).accounts[KEY]!.stop!.rule).toEqual({ ...STOP, floorBps: 9000 })
+      expect((JSON.parse(w.disk.file) as { accounts: Record<string, AccountState> }).accounts[KEY]!.stop!.rule).toEqual(next)
       w.crash('both')
       for (const rule of [undefined, 'x', { ...STOP, multiplier: 0 }]) {
         w.acc.stop!.rule = rule as never
@@ -1820,6 +1822,27 @@ describe('the way back in, over reviews (SP-08)', () => {
     h.later(300, DAY)
     expect((await h.review({ stable: left })).share).toBe(6000)
     expect(h.high).toBe(left)
+  })
+})
+
+describe('`hand` after a share of 0 (SP-08)', () => {
+  test('one read at 0 comes back, two in a row do not, and the file remembers which it was', async () => {
+    for (const lows of [1, 2]) {
+      const w = world()
+      await w.review(SETTLED)
+      for (let i = 0; i < lows; i++) {
+        w.later()
+        expect((await w.review({ ...SETTLED, by: 0.3 })).share).toBe(0)
+        w.crash()
+      }
+      expect(w.book.zeros).toBe(lows as never)
+      const shares: (number | null)[] = []
+      for (let i = 0; i < 3; i++) {
+        w.later()
+        shares.push((await w.review({ ...SETTLED, by: 0.98 })).share)
+      }
+      expect(shares).toEqual(lows === 1 ? [0, 5500, 5500] : [0, 0, 0])
+    }
   })
 })
 

@@ -673,6 +673,14 @@ describe('the way back in (SP-08)', () => {
     for (const by of [0.805, 0.83]) expect(review(priced(start.o, by), fell.state).o.stop?.selling).toBe(true)
   })
 
+  test('a sale in hand goes on when this read has room for more and the pools are over that too', () => {
+    // 60 % of the weight sold down to 20 %, and the limit is 40 % now: 5000 of 10000 held are over it, 3500 are not.
+    const selling: StopState = { ...high(1_000n, 2000), seen: 900n * USDC, selling: true }
+    const at = (held: bigint) => stopStep(selling, { ...read(1, 944n), volatile: (944n * USDC * held) / 20_000n }, ON, STOP)
+    expect([at(5000n).share, at(5000n).selling, at(5000n).waits]).toEqual([2000, true, undefined])
+    expect([at(3500n).share, at(3500n).selling, at(3500n).waits]).toEqual([2000, true, true])
+  })
+
   test('`decayDays`: the older the high, the less of a fall it sees', () => {
     // The case of the review of #666: 90 days, a high of 1,000, 950 from there to day 80, and 840 at day 85.
     const rule: Stop = { ...STOP, reentry: { decayDays: 90 } }
