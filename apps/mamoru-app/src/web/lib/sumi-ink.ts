@@ -246,7 +246,7 @@ export type Uniforms<G> = Record<string, number | readonly number[] | G>
 
 /** The fluid's grids for this canvas: `speed` a coarse one, `smoke` a finer one. */
 export function makeGrids<G extends Grid>({ W, H }: Place, make: (w: number, h: number) => G, coarser = 1): Grids<G> {
-  const of = (px: number) => make(Math.round(W / px), Math.round(H / px))
+  const of = (px: number) => make(Math.max(1, Math.round(W / px)), Math.max(1, Math.round(H / px)))
   const g = Math.max(4, Math.sqrt((W * H) / 14000))
   const q = Math.max(1.5, Math.sqrt((W * H) / 130000)) * coarser
   return { vel: [of(g), of(g)], dye: [of(q), of(q)], pr: [of(g), of(g)], curl: of(g), div: of(g) }
@@ -312,7 +312,7 @@ export function bornIn({ T, B, H, emit, puff }: Scene): [number, number] {
 /** How far the stroke, its rough edge included, reaches from the middle of its line, and past its ends, in CSS px. */
 export const EDGE = 9
 export const bodyOf = ({ T, B }: Place, x: number): [number, number] => {
-  const c = Math.min(1, Math.max(0, (x - B[0]) / (B[2] - B[0])))
+  const c = Math.min(1, Math.max(0, (x - B[0]) / Math.max(1, B[2] - B[0])))
   const y = B[1] + (B[3] - B[1]) * c - Math.sin(Math.PI * c) * T * 0.13
   return x < B[0] - T * 0.15 - EDGE || x > B[2] + T * 0.15 + EDGE ? [0, 0] : [y - T / 2 - EDGE, y + T / 2 + EDGE]
 }
@@ -347,7 +347,7 @@ export interface Painter {
   forget(): void
   /** The seal's cut face, red on nothing. */
   face(draw: (w: number) => HTMLCanvasElement): void
-  /** `dt`: seconds since the last one; `last`: nothing moves after it. False: it is busy with another one, and this was not drawn. */
+  /** `dt`: seconds since the last one; `last`: nothing moves after it. False: this was not drawn, and it says when it can draw again. */
   draw(s: Scene, dt: number, last: boolean): boolean
   destroy(): void
 }

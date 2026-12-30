@@ -73,6 +73,8 @@ class GlPainter implements Painter {
     this.gl = gl
     try {
       this.build()
+      // Lost meanwhile: every call was let through and nothing is there.
+      if (gl.isContextLost()) throw new InkOff('lost')
     } catch (e) {
       this.drop()
       throw e

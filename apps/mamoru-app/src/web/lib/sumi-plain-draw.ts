@@ -164,7 +164,7 @@ export class PlainInk {
     if (smoky) yield* this.smoke(s, f, dt)
     const sheet = yield* this.sheet(s, last ? 1 : LEVELS[this.level]![0])
     const lit = yield* this.stroke(s, sheet)
-    const seal = sealed(s) ? yield* this.seal(s, sheet.end) : null
+    const seal = sealed(s) ? yield* this.seal(s, this.after) : null
     yield
     this.compose(s, sheet, smoky, lit, sparks, seal)
     if (last) this.took = SLOW / 2
@@ -174,6 +174,11 @@ export class PlainInk {
       this.level++
       this.took = SLOW / 2
     }
+  }
+
+  /** Where memory is free: past the lists of both sheets, whichever is drawn now. */
+  private get after(): number {
+    return Math.max(this.whole?.end ?? 0, this.moving?.end ?? 0)
   }
 
   /** One piece: the next ones are longer or shorter, by how this one went. */
@@ -573,7 +578,8 @@ export class PlainInk {
     const size = 32
     // Three pictures of a spark: ink, and emerald with its light out and full.
     this.dots ??= (() => {
-      const at = this.whole!.near.out
+      const at = this.after
+      this.c.reserve(at + size * size * 4)
       const of = (k: number[]) => {
         const p = new Plate(this.make, size, size)
         this.put('spark', { k, g: 0, S: [1, 1] })

@@ -120,8 +120,8 @@ async function run(page: Page, ms: number): Promise<void> {
       }
       const c = new MessageChannel()
       const turn = () => new Promise((go) => ((c.port1.onmessage = go), c.port2.postMessage(0)))
-      // Without a worker the page draws between other things: a few turns are enough for a frame.
-      for (let i = 0; i < 400 && (w.inkSent > w.inkDone || (!w.inkSent && i < 60)); i++) await turn()
+      // The same turns whatever draws, for the page to answer a click and to draw a frame of its own; more while the worker has one.
+      for (let i = 0; i < 80 || (i < 50_000 && w.inkSent > w.inkDone); i++) await turn()
     })
   }
 }
@@ -278,11 +278,18 @@ for (const size of ['desktop', 'phone'] as const) {
     for (const name of ['engine', 'no WebGL']) {
       const { page, context } = await start(WAYS[name]!, size, baseURL!, { reducedMotion: 'reduce' })
       await open(page, 'security=l1&offer', WAYS[name]!.ink)
-      await run(page, 80)
-      const first = await shot(page)
-      expect(over('rest', await apart(page, engine.rest, first)), name).toEqual([])
+      // Nothing in between: it is not there yet, or it is there whole. Without WebGL it comes a few frames later.
+      const seen: Shot[] = []
+      for (let i = 0; i < 12; i++) {
+        await run(page, 40)
+        seen.push(await shot(page))
+      }
+      const far = await Promise.all(seen.map((s) => apart(page, engine.rest, s)))
+      if (process.env.INK_REPORT) console.log(size, name, 'reduced motion', ...far.map((d) => d.mean.toFixed(1)))
+      expect(over('rest', far.at(-1)!), name).toEqual([])
+      expect(new Set(seen.map((s) => s.png)).size, name).toBeLessThanOrEqual(2)
       await run(page, 1000)
-      expect(await apart(page, first, await shot(page)), name).toEqual({ mean: 0, most: 0, tone: 0 })
+      expect(await apart(page, seen.at(-1)!, await shot(page)), name).toEqual({ mean: 0, most: 0, tone: 0 })
       await context.close()
     }
   })
@@ -315,5 +322,43 @@ test('the ink does not load: the words and the steps are there, no blocks, and t
     await page.clock.runFor(1000)
     await expect(head(page)).toHaveAttribute('data-ink', 'plain', { timeout: 200 })
   }).toPass({ timeout: 60_000 })
+  // Nothing of it is left on the head but what the browser does not have.
+  await expect(head(page)).toHaveAttribute('data-ink-why', 'no-webgl2 no-webgl')
+  await context.close()
+})
+
+// A tab from before a deploy whose parts speak another format: they are not there, and the server answers with the app's page and a 200.
+test('parts that are not there any more: asked for a few times and no more, with the words, the steps and the seal\'s mark in place', async ({ baseURL }) => {
+  const { page, context } = await start(WAYS['no WebGL']!, 'desktop', baseURL!)
+  let asked = 0
+  await page.route(/sumi-plain-(worker|draw)/, (r) => (asked++, r.fulfill({ status: 200, contentType: 'text/html', body: '<!doctype html>' })))
+  await page.goto('/?strategies=vault&security=l2&offer')
+  await expect(async () => {
+    await page.clock.runFor(200)
+    await expect(page.getByTestId('security-review')).toBeVisible({ timeout: 50 })
+  }).toPass()
+  await press(page.getByTestId('security-review'))
+  await expect(async () => {
+    await page.clock.runFor(500)
+    await expect(head(page)).toHaveAttribute('data-ink-why', 'no-webgl2 no-webgl chunk', { timeout: 50 })
+  }).toPass()
+  await expect(head(page)).toHaveAttribute('data-ink', 'none')
+  // Two minutes, in steps the page has the time to answer in.
+  let last = 0
+  for (let i = 0; i < 24; i++) {
+    await page.clock.runFor(5000)
+    await page.evaluate(() => new Promise((go) => ((c) => ((c.port1.onmessage = go), c.port2.postMessage(0)))(new MessageChannel())))
+    await expect.poll(() => asked).toBeGreaterThanOrEqual(last)
+    if (i === 17) last = asked
+  }
+  expect(asked).toBe(last)
+  await expect(page.locator('.ink-canvas')).toHaveCount(0)
+  // The last step is done all the same, with its words and its mark.
+  await press(page.locator('.ink-tick'))
+  await page.clock.runFor(1000)
+  await expect(page.getByTestId('security-level')).toHaveText('Fortified')
+  const inked = () =>
+    page.locator('.ink-seal canvas').evaluate((c: HTMLCanvasElement) => c.getContext('2d')!.getImageData(0, 0, c.width, c.height).data.some((v, i) => i % 4 === 3 && v > 100))
+  await expect.poll(inked).toBe(true)
   await context.close()
 })

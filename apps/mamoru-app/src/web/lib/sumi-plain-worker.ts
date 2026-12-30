@@ -3,7 +3,9 @@ import type { Frame } from './sumi-ink.ts'
 import { compute, PlainInk } from './sumi-plain-draw.ts'
 
 export type ToWorker = { base: OffscreenCanvas; light: OffscreenCanvas } | 'forget' | { face: Float32Array } | Frame
-const page = self as unknown as { postMessage(m: string): void; onmessage: ((e: MessageEvent<ToWorker>) => void) | null }
+/** It is there and can draw; and a frame is done. */
+export type FromWorker = 'here' | 'drawn'
+const page = self as unknown as { postMessage(m: FromWorker): void; onmessage: ((e: MessageEvent<ToWorker>) => void) | null }
 const make = (w: number, h: number) => new OffscreenCanvas(w, h)
 let ink: PlainInk | null = null
 

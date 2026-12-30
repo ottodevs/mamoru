@@ -96,6 +96,8 @@ export function InkHead({ title, onClose, heading, why, risk = false, steps, at,
         },
       })
       stage.current = st
+      // The mark is ink on paper: it is there whoever draws the rest, or no one.
+      if (latest.current.sealed) void stamp()
       await st.ready
       if (!live) return
       const { steps: s, wash: w, sealed: done } = latest.current
@@ -104,7 +106,6 @@ export function InkHead({ title, onClose, heading, why, risk = false, steps, at,
       setInked(true)
       if (done || w || lessMotion()) st.settle(to, { glow: done, wash: w })
       else st.pour(to, { ms: 520, stagger: 110 })
-      if (done) void stamp()
     }
     void open()
     // The words on the seal are drawn in the serif: again once it is here.
@@ -127,7 +128,8 @@ export function InkHead({ title, onClose, heading, why, risk = false, steps, at,
     const st = stage.current
     const to = steps.map((s) => s.done)
     const still = lessMotion()
-    if (!st) return void (sealed && stamp())
+    // Nothing draws yet: what there is then is drawn when something does.
+    if (!st || !inked) return void (sealed && stamp())
     if (was === latest.current) return
     const gained = gains(was.steps, steps)
     const lost = steps.some((s, i) => Number(s.done) < Number(was.steps[i]?.done ?? 0))

@@ -152,7 +152,9 @@ export class SumiStage implements Scene {
   private seed = 7
   private seen = true
   private raf = 0
-  private over = false
+  /** What the scene is now is not drawn yet: the painter could not take it. */
+  private due = false
+  private readonly end = new AbortController()
   W = 0
   H = 0
   R = 1
@@ -187,7 +189,10 @@ export class SumiStage implements Scene {
             this.why.push('lost')
             void this.plain()
           },
-          () => this.wake(),
+          () => {
+            this.say()
+            this.wake()
+          },
         ),
       )
     } catch {
@@ -195,19 +200,40 @@ export class SumiStage implements Scene {
     }
   }
 
+  private get over(): boolean {
+    return this.end.signal.aborted
+  }
+
   /** The painter that needs no graphics context. Its code is asked for only here, and again while it does not come. */
   private async plain(alone = false): Promise<void> {
+    const on = {
+      gone: (last: boolean) => {
+        this.why.push(last ? 'failed' : 'worker')
+        if (last) this.stop()
+        else void this.plain(true)
+      },
+      free: () => {
+        if (this.due) this.wake()
+      },
+    }
     const p = await insist(
-      async () => (await loadPlain()).plainPainter(() => void this.plain(true), alone),
+      async () => (await loadPlain()).plainPainter(on, alone, this.end.signal),
       () => this.over,
       () => {
-        this.why.push('chunk')
-        this.say()
+        if (!this.why.includes('chunk')) this.why.push('chunk')
+        this.say(false)
       },
     )
     if (!p) return
+    const i = this.why.indexOf('chunk')
+    if (i >= 0) this.why.splice(i, 1)
     if (this.over) p.destroy()
     else this.use(p)
+  }
+  /** Nothing draws any more. The timeline goes on to its end: the words and the seal's mark wait for it. */
+  private stop(): void {
+    if (this.painter) this.leave(this.painter)
+    this.say(false)
   }
   /** `p` draws from here on, whatever is moving. */
   private use(p: Painter): void {
@@ -235,15 +261,16 @@ export class SumiStage implements Scene {
     for (const c of p.nodes) c.remove()
   }
   /** What draws, and why it is not the first choice, on the page: a report can say it. Nothing is sent. */
-  private say(): void {
-    this.head.dataset.ink = this.painter?.kind ?? 'none'
+  private say(draws = true): void {
+    this.head.dataset.ink = (draws && this.painter?.kind) || 'none'
     if (this.why.length) this.head.dataset.inkWhy = [...new Set(this.why)].join(' ')
+    else delete this.head.dataset.inkWhy
   }
 
   destroy(): void {
     cancelAnimationFrame(this.raf)
     this.raf = 0
-    this.over = true
+    this.end.abort()
     this.ro.disconnect()
     this.io.disconnect()
     document.removeEventListener('visibilitychange', this.vis)
@@ -274,7 +301,7 @@ export class SumiStage implements Scene {
     const m = at(this.markBox)
     const r = Math.min(Math.max(window.devicePixelRatio || 1, 1.5), 2)
     const T = parseFloat(getComputedStyle(this.box).getPropertyValue('--thick')) || 34
-    this.B = [b.x, b.y + b.h - T / 2, b.x + b.w, b.y + T / 2]
+    this.B = [b.x, b.y + b.h - T / 2, b.x + Math.max(1, b.w), b.y + T / 2]
     this.T = T
     this.N = [-c.offsetLeft, -c.offsetLeft + parent.clientWidth]
     this.M = [m.x + m.w / 2, m.y + m.h / 2, m.w, m.h]
@@ -590,7 +617,9 @@ export class SumiStage implements Scene {
     this.owed += dt
     const drawn = this.painter.draw(this, Math.min(this.owed, 0.25), !this.busy)
     if (drawn) this.owed = 0
-    if ((this.busy || !drawn) && !this.raf) this.raf = requestAnimationFrame((n) => this.loop(n))
+    // Not drawn: another frame would not help. Whoever can draw it wakes the stage: this painter, once it is free, or the next one.
+    this.due = !drawn
+    if (this.busy && !this.raf) this.raf = requestAnimationFrame((n) => this.loop(n))
   }
   private step(dt: number): void {
     this.t += dt * 1000

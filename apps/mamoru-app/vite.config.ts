@@ -5,6 +5,7 @@ import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Plugin } from 'vite'
+import { FORMAT } from './src/web/lib/ink-format.ts'
 
 // otto/mamoru#481 (dev only, fixtures mode): GET /__replay/<prefix>.json serves what scripts/replay.ts wrote to .replay/
 // (gitignored), for ?replay=<prefix>. Never in a build: the plugin is `apply: 'serve'` and only with VITE_FIXTURES=1, and it
@@ -53,9 +54,9 @@ const walletConnectBundle = (): Plugin => ({
   },
 })
 
-// otto/mamoru#656: the ink of the Security panel, each part whole in a file whose name does not change (dist/ink/, loaded by
+// otto/mamoru#656: the ink of the Security panel, each part whole in a file whose name does not change (dist/ink/<format>/, loaded by
 // src/web/lib/ink-parts.ts): a tab opened before a deploy still finds it, and without the app's chunks.
-const inkBundle = (): Plugin => ({
+const inkBundle = (): Plugin[] => [{
   name: 'mamoru-ink-bundle',
   apply: 'build',
   async closeBundle() {
@@ -65,10 +66,20 @@ const inkBundle = (): Plugin => ({
         publicDir: false,
         logLevel: 'warn',
         define: { 'import.meta.env.VITE_APP_COMMIT': JSON.stringify(buildCommit()) },
-        build: { outDir: 'dist/ink', emptyOutDir: i === 0, sourcemap: false, minify: true, lib: { entry: `src/web/lib/${name}.ts`, formats: ['es'], fileName: () => `${name}.js` } },
+        build: { outDir: `dist/ink/${FORMAT}`, emptyOutDir: i === 0, sourcemap: false, minify: true, lib: { entry: `src/web/lib/${name}.ts`, formats: ['es'], fileName: () => `${name}.js` } },
       })
   },
-})
+}, {
+  name: 'mamoru-ink-source',
+  apply: 'serve',
+  // Without `v`: the dev server lets a browser keep for a year what has one.
+  configureServer: (server) =>
+    void server.middlewares.use((req, _res, next) => {
+      const [, name, query] = new RegExp(`^/ink/${FORMAT}/([\\w-]+)\\.js\\?(.*)`).exec(req.url ?? '') ?? []
+      if (name) req.url = `/src/web/lib/${name}.ts?${query!.replace(/\bv=[^&]*&?/, '')}`
+      next()
+    }),
+}]
 
 // otto/mamoru#545: the commit this build is made from, shown in Settings → Version. The release scripts build inside a git
 // worktree of the sha they deploy (scripts/release/lib/snapshot.ts), so this is that sha. `dev` when git cannot answer.
