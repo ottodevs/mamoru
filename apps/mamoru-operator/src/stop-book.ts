@@ -5,8 +5,11 @@
 // A read is believed only when it adds up: the last read, plus what is known to have moved, plus or minus what the prices can
 // have done to what the pools held. One that does not is not a price (`doubt`). Short of something, nothing is sold or bought on
 // it. Over it, the surplus is left out and the stop still sells on the rest: anybody can send an account something.
+//
+// And a read counts once, by its block, and only when it is whole. Any other may sell on the fall it shows, and of the rest only
+// how long a doubt has lasted stays: it makes no high, confirms nothing and lets nothing be bought (`nextStop`).
 
-import { DEFAULT_MIN_ENTRY, isVolatile, stopActs, stopHighAt, stopStep, type PoolHeld, type StopState, type StopValue } from '@mamoru/decide'
+import { DEFAULT_MIN_ENTRY, isVolatile, stopActs, stopEmptied, stopHighAt, stopStep, type PoolHeld, type StopState, type StopValue } from '@mamoru/decide'
 import { stopErrors, type PolicyVersion, type Stop, type StopOff } from '@mamoru/policy'
 import { nameOf, type Registry } from '@mamoru/registry'
 import type { TransferLog } from './deposits.ts'
@@ -15,8 +18,8 @@ import { savingsOf } from './savings.ts'
 import type { StoredOp } from './state.ts'
 import { needsFacts } from './yield-receipts.ts'
 
-/** What one transaction sent to the Safe or minted on it of one token: raw units, of USDC when `token` is absent. */
-export type Arrival = { txHash: string; block: string; amount: string; token?: string }
+/** What one transaction sent to the Safe or minted on it of one token: raw units, of USDC when `token` is absent. `until`: the last block of several joined in one. */
+export type Arrival = { txHash: string; block: string; amount: string; token?: string; until?: string }
 const idOf = (a: Pick<Arrival, 'txHash' | 'token'>) => (a.token ? `${a.txHash.toLowerCase()}:${a.token}` : a.txHash.toLowerCase())
 /** SP-06: the rows of arrivals the file keeps for an account, and the ones that are not final yet that a review counts. */
 export const ARRIVALS_KEPT = 200
@@ -64,8 +67,8 @@ export type StopAccount = {
   came?: Arrival[]
   /** The high cannot be known any more: nothing is bought or sold until somebody sets a later `rearmAt`. `at`: chain time, s. */
   lost?: { at: number; why: string }
-  /** The last reviews could not tell where the stop stands: why, since when (ms), and when it was told (ms). `sells`: it still sells. */
-  unread?: { why: string; since: number; told?: number; falling?: number; sells?: true }
+  /** No read has counted since then (ms): why the last one did not, and when each kind was told (ms). `sells`: it still sells. */
+  unread?: { why: string; since: number; told?: number; toldSells?: number; falling?: number; sells?: true }
 }
 
 /** The rule kept in the file, or null when it is not one. */
@@ -85,7 +88,7 @@ export type StopNow = StopValue & {
   worth: (token: string, amount: bigint) => bigint | null
   /** A withdrawal was sent and its outcome is not known: it may be what this read is short by. */
   moving: boolean
-  /** What of all this could not be asked: what came in, or whether a withdrawal ran. The rest is as it was read. */
+  /** What came in could not be asked, and why. The rest is as it was read. */
   unasked?: string
 }
 
@@ -127,31 +130,35 @@ export function takenBy(o: StoredOp): bigint | null {
   return savings < total ? total - savings : 0n
 }
 
-/** What moved since the last read, in the order of the chain, and without what came in (`others`); what to keep of it; and whether the receipt of a withdrawal is missing. */
-export function movesSince(book: Pick<StopBook, 'closed' | 'ins' | 'outs' | 'last'>, r: Pick<StopNow, 'block' | 'saved' | 'ops' | 'came' | 'arriving' | 'worth'>): { flows: bigint[]; others: bigint[]; ins: StopBook['ins']; outs: string[]; unread: boolean } {
+/**
+ * What moved since the last read, in the order of the chain, and without what came in (`others`); what to keep of it; and whether
+ * the receipt of a withdrawal is missing. Only the block of a movement is known: `flows` has what came in as early as it can have
+ * been, `late` as late. `back`: how much of what was counted as money that came in a reorg took back.
+ */
+export function movesSince(book: Pick<StopBook, 'closed' | 'ins' | 'outs' | 'last'>, r: Pick<StopNow, 'block' | 'saved' | 'ops' | 'came' | 'arriving' | 'worth'>): { flows: bigint[]; late: bigint[]; others: bigint[]; back: bigint; ins: StopBook['ins']; outs: string[]; unread: boolean } {
   const own = new Set(r.ops.flatMap((o) => (o.txHash ? [o.txHash.toLowerCase()] : [])))
   const counted = (id: string) => Object.hasOwn(book.ins, id)
   const worth = (token: string | undefined, amount: bigint) => (token === undefined ? amount : (r.worth(token, amount) ?? 0n))
-  const seen = new Map<string, { block: number; amount: bigint; token?: string; final: boolean; worth: bigint }>()
+  const seen = new Map<string, { block: number; until: number; amount: bigint; token?: string; final: boolean; worth: bigint }>()
   for (const [rows, final] of [[r.came, true], [r.arriving, false]] as const) {
     for (const a of rows) {
       const id = idOf(a)
       if (Number(a.block) > r.block || own.has(a.txHash.toLowerCase()) || seen.has(id)) continue
       const amount = BigInt(a.amount)
       // Under the smallest entry it is left to the slack: anybody can send dust for nothing.
-      if (counted(id) || worth(a.token, amount) >= DEFAULT_MIN_ENTRY) seen.set(id, { block: Number(a.block), amount, ...(a.token ? { token: a.token } : {}), final, worth: worth(a.token, amount) })
+      if (counted(id) || worth(a.token, amount) >= DEFAULT_MIN_ENTRY) seen.set(id, { block: Number(a.block), until: Number(a.until ?? a.block), amount, ...(a.token ? { token: a.token } : {}), final, worth: worth(a.token, amount) })
     }
   }
   // What the book keeps by transaction has a cap too: over it, the smallest wait to be final.
   const early = [...seen].filter(([, a]) => !a.final).sort(([x, a], [y, b]) => Number(counted(y)) - Number(counted(x)) || (b.worth > a.worth ? 1 : b.worth < a.worth ? -1 : 0))
   for (const [id] of early.slice(ARRIVALS_KEPT)) seen.delete(id)
-  const moves: { block: number; amount: bigint; came?: true }[] = []
+  const moves: { block: number; until?: number; amount: bigint; came?: true; own?: boolean }[] = []
   // A reorg dropped it, or it turned out to be the account's own operation.
-  for (const [id, amount] of Object.entries(book.ins)) if (!seen.has(id)) moves.push({ block: -1, amount: -worth(id.split(':')[1], BigInt(amount)), came: true })
+  for (const [id, amount] of Object.entries(book.ins)) if (!seen.has(id)) moves.push({ block: -1, amount: -worth(id.split(':')[1], BigInt(amount)), came: true, own: own.has(id.split(':')[0]!) })
   const ins: StopBook['ins'] = {}
   for (const [id, a] of seen) {
     const before = counted(id) ? BigInt(book.ins[id]!) : a.block <= book.closed ? a.amount : 0n
-    if (a.amount !== before) moves.push({ block: a.block, amount: worth(a.token, a.amount - before), came: true })
+    if (a.amount !== before) moves.push({ block: a.block, until: a.until, amount: worth(a.token, a.amount - before), came: true })
     if (!a.final) ins[id] = a.amount.toString()
   }
   let unread = false
@@ -166,15 +173,15 @@ export function movesSince(book: Pick<StopBook, 'closed' | 'ins' | 'outs' | 'las
   }
   const saved = r.saved - BigInt(book.last.saved)
   if (saved > 0n) moves.push({ block: Number.MAX_SAFE_INTEGER, amount: -saved })
-  // In one block, what came in first: money that was there is not a new start.
-  moves.sort((a, b) => a.block - b.block || (a.amount < b.amount ? 1 : a.amount > b.amount ? -1 : 0))
-  return { flows: moves.map((m) => m.amount), others: moves.filter((m) => !m.came).map((m) => m.amount), ins, outs, unread }
+  const inOrder = (at: (m: (typeof moves)[number]) => number, first: 1 | -1) => [...moves].sort((a, b) => at(a) - at(b) || first * Number(b.amount - a.amount)).map((m) => m.amount)
+  const back = moves.reduce((s, m) => (m.came && !m.own && m.amount < 0n ? s - m.amount : s), 0n)
+  return { flows: inOrder((m) => m.block, 1), late: inOrder((m) => m.until ?? m.block, -1), others: moves.filter((m) => !m.came).map((m) => m.amount), back, ins, outs, unread }
 }
 
 /**
  * SP-06: what the file keeps of what came in until a read counts it: `came` and what this look found final. Over the cap the
- * rest goes together, one row for each token at the block of the first, so nothing is lost and whoever sends a thousand small
- * transfers does not fill the file. What the book already counted keeps its transaction.
+ * rest goes together, one row for each token from the block of the first to the one of the last, so nothing is lost and whoever
+ * sends a thousand small transfers does not fill the file. What the book already counted keeps its transaction.
  */
 export function keptArrivals(kept: StopAccount, found: readonly Arrival[]): Arrival[] {
   const all = [...(kept.came ?? []), ...found]
@@ -186,7 +193,8 @@ export function keptArrivals(kept: StopAccount, found: readonly Arrival[]): Arri
     if (book && Object.hasOwn(book.ins, idOf(a))) out.push(a)
     else if (!book || Number(a.block) > book.closed) {
       const had = joined.get(a.token)
-      joined.set(a.token, { ...a, txHash: 'joined', ...(had ? { amount: (BigInt(had.amount) + BigInt(a.amount)).toString(), block: Number(had.block) < Number(a.block) ? had.block : a.block } : {}) })
+      const until = a.until ?? a.block
+      joined.set(a.token, { ...a, txHash: 'joined', until, ...(had ? { amount: (BigInt(had.amount) + BigInt(a.amount)).toString(), block: Number(had.block) < Number(a.block) ? had.block : a.block, until: Number(had.until) > Number(until) ? had.until! : until } : {}) })
     }
   }
   return [...out, ...joined.values()]
@@ -321,7 +329,7 @@ export type StopRead = {
   /** What `decide` acts on; null: not known, and `unread` says why. */
   stop: { shareBps: number; selling?: true; only?: true } | null
   unread?: string
-  /** What could not be asked, when it sells all the same. */
+  /** Why this read does not count, when it sells all the same. */
   sells?: string
   /** What to tell ops of this review, and whether it is an alert. */
   said?: { alert: boolean; text: string }[]
@@ -337,6 +345,7 @@ const usd = (raw: bigint) => `${raw < 0n ? '-' : ''}${(Number(raw < 0n ? -raw : 
 /**
  * SP-06, SP-07: the account after this review. The first one starts from the value there is. From then on only three things
  * make a high again: a new one, an account that was emptied, and the way back in (SP-08). A loss never does, whatever its size.
+ * What only every read since then, made again, could answer is not guessed: that book is lost.
  */
 export function nextStop(kept: StopAccount | undefined, r: StopNow, policy: PolicyVersion, stop: Stop, iso: string): StopRead {
   const write = (state: StopState, over: Pick<StopBook, 'closed' | 'ins' | 'outs' | 'doubt' | 'waited'>, before?: StopBook, own?: ReturnType<typeof withoutSurplus>): StopBook => ({
@@ -361,17 +370,21 @@ export function nextStop(kept: StopAccount | undefined, r: StopNow, policy: Poli
   }
   if (!kept?.on && r.unasked !== undefined) return { next: kept ?? {}, stop: null, unread: `${r.unasked}, so it has not started`, save: false }
   if (!kept?.on) return start(iso, `starts: its high is the ${usd(r.value)} there are`, false)
-  const why = kept.lost?.why ?? lostWhy(kept, r)
-  if (why !== null) {
-    const at = kept.lost?.at ?? r.now
-    if (r.unasked === undefined && stop.rearmAt !== undefined && stop.rearmAt > at && r.now >= stop.rearmAt) return start(kept.on, `starts again at ${usd(r.value)}, because somebody asked for it after ${why}`, true)
+  const lose = (why: string): StopRead => {
     // What came in is in the value it starts from: kept until then, a stranger's dust would only fill the file.
     const { came: _c, ...rest } = kept
-    const next: StopAccount = { ...rest, lost: { at, why }, ...(later.length ? { came: later } : {}) }
+    const next: StopAccount = { ...rest, lost: { at: kept.lost?.at ?? r.now, why }, ...(later.length ? { came: later } : {}) }
     return { next, stop: null, unread: `${why}, and nobody has started its high again`, save: !kept.lost, ...(kept.lost ? {} : { said: [{ alert: true, text: `lost its high (${why}): nothing is bought or sold until a later stop.rearmAt starts it again` }] }) }
   }
+  const why = kept.lost?.why ?? lostWhy(kept, r)
+  if (why !== null) {
+    const asked = r.unasked === undefined && stop.rearmAt !== undefined && stop.rearmAt > (kept.lost?.at ?? r.now) && r.now >= stop.rearmAt
+    return asked ? start(kept.on, `starts again at ${usd(r.value)}, because somebody asked for it after ${why}`, true) : lose(why)
+  }
   const book = kept.book!
-  if (r.block < book.last.block) return { next: kept, stop: null, unread: 'this read is of an older block than the last one', save: false }
+  // Also one from before something it counted, which a reorg put in a later block.
+  if (r.block < book.last.block || [...r.came, ...r.arriving].some((a) => Number(a.block) > r.block && Object.hasOwn(book.ins, idOf(a)))) return { next: kept, stop: null, unread: 'this read is of an older block than the last one', save: false }
+  const uncounted = r.unasked ?? (r.block === book.last.block ? 'this block was counted already' : undefined)
 
   const moved = movesSince(book, r)
   const sum = (xs: readonly bigint[]) => xs.reduce((a, b) => a + b, 0n)
@@ -380,6 +393,8 @@ export function nextStop(kept: StopAccount | undefined, r: StopNow, policy: Poli
   // Short by what came in: the owner bought or sold with another wallet, and what was paid is not seen to leave.
   if (odd < 0n && unexplained(book.last, r, sum(moved.others)) === 0n) [flows, odd] = [moved.others, 0n]
   const flow = sum(flows)
+  // The high went up with that money at one price and would come down without it at another. Under the slack it is no matter.
+  if (uncounted === undefined && moved.back > slackOf(r.value) && odd <= 0n) return lose('a reorg took back money it had counted')
   // What it may have taken is not told from a fall by any price.
   const sent = r.moving && unexplained(book.last, { value: r.value, pools: book.last.pools }, flow) < 0n
   const blind = moved.unread ? 'the receipt of a withdrawal of savings is not read yet' : sent ? 'a withdrawal is on its way' : odd < 0n ? `${usd(-odd)} less than prices and movements explain` : null
@@ -398,15 +413,16 @@ export function nextStop(kept: StopAccount | undefined, r: StopNow, policy: Poli
   }
   const prev: StopState = { high: BigInt(book.high), since: book.since, seen: BigInt(book.last.value), share: book.share.bps, ...(book.averages ? { averages: book.averages } : {}), ...(book.under ? { under: true } : {}), ...(book.selling ? { selling: true } : {}), ...(book.over ? { over: true } : {}), ...(book.zeros ? { zeros: book.zeros } : {}) }
   const own = odd > 0n ? withoutSurplus(book.last, r, flow, policy) : null
-  // SP-07: money that came in unseen only makes the account look better than it is, so a fall this read shows is one. It may sell
-  // on it, and only that stays: the high and the last read are the ones of the last whole read, which the next one is measured from.
-  if (r.unasked !== undefined) {
+  // SP-07: money that came in unseen only makes the account look better than it is, so a fall this read shows is one: it takes the
+  // share down, and a sale in hand goes on while this read asks for it too. The rest stays as the last read that counted left it.
+  if (uncounted !== undefined) {
     const state = stopStep(prev, { ...(own ? { ...r, ...own.read } : r), flows: told === null || own ? flows : [...flows, odd] }, policy, stop)
-    const { share, selling } = state.share > prev.share ? prev : state
-    const { selling: _s, over: _o, ...rest } = book
-    const next: StopBook = { ...rest, ...(selling ? { selling } : {}), ...(state.over ? { over: true as const } : {}), share: share === book.share.bps ? book.share : { bps: share, since: r.now } }
-    return { next: { ...kept, book: next }, stop: { ...stopActs({ share: own && selling ? ownShare(share, own, r) : share, selling, waits: state.waits }), only: true }, sells: r.unasked, save: share !== book.share.bps || !!selling !== !!book.selling }
+    const down = state.share < prev.share
+    const acts: Pick<StopState, 'share' | 'selling' | 'waits'> = down || (prev.selling && state.share === prev.share) ? state : { share: prev.share }
+    const next: StopBook = down ? { ...book, ...(state.selling ? { selling: true as const } : {}), share: { bps: state.share, since: r.now } } : book
+    return { next: { ...kept, book: next }, stop: { ...stopActs({ ...acts, share: own && acts.selling ? ownShare(acts.share, own, r) : acts.share }), only: true }, sells: uncounted, save: down }
   }
+  if (flows === moved.flows && stopEmptied({ value: r.value, flows }, policy) !== stopEmptied({ value: r.value, flows: moved.late }, policy)) return lose('whether it was emptied is not known')
   // Nothing explained it: money that moved, measured from what was there without it.
   const settles = told !== null && !waits
   const extra = !settles ? 0n : own ? r.value - own.read.value : odd
@@ -426,7 +442,7 @@ export function nextStop(kept: StopAccount | undefined, r: StopNow, policy: Poli
     next: { ...rest, book: next, ...(later.length ? { came: later } : {}) },
     stop: waits && own ? { ...stopActs({ ...state, share: state.selling ? ownShare(state.share, own, r) : state.share }), only: true } : stopActs(state),
     ...(said ? { said } : {}),
-    save: was?.since !== next.doubt?.since || settled || flows.length > 0 || state.share !== book.share.bps || !!state.selling !== !!book.selling || Object.keys(moved.ins).length !== Object.keys(book.ins).length,
+    save: was?.since !== next.doubt?.since || settled || flows.length > 0 || state.share !== book.share.bps || !!state.selling !== !!book.selling || state.zeros !== book.zeros || Object.keys(moved.ins).length !== Object.keys(book.ins).length,
   }
 }
 

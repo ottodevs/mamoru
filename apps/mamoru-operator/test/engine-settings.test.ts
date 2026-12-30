@@ -223,18 +223,25 @@ describe('how recent the settings are (otto/mamoru#615)', () => {
   })
 })
 
-describe('whether the flags are known at all (otto/mamoru#553)', () => {
-  test('not before a pull was ever accepted, whatever the local file says; from then on also in a new process with the Worker down', async () => {
+describe('whether the list of accounts with a stop is known (otto/mamoru#649)', () => {
+  test('only once a pull carried it, also in a new process with the Worker down; empty is known, one that is no list or did not come is not', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'settings-'))
     const down = worker(() => ({}), { status: 503 }).fetch
     const none = source(down, dir)
     await none.pull()
-    expect(none.known()).toBe(false)
-    const s = source(worker(() => ({ versions: [], betaAccounts: [], scopedFlags: { automatic_stop: ['K'] }, servedAt: '2026-10-16T12:00:00.000Z' })).fetch, dir)
+    expect('automatic_stop' in none.scopedFlags()).toBe(false)
+    let list: unknown = ['K']
+    const s = source(worker(() => ({ versions: [], betaAccounts: [], scopedFlags: { ...(list === undefined ? {} : { automatic_stop: list }), team_safe_trial: 'x' }, servedAt: '2026-10-16T12:00:00.000Z' })).fetch, dir)
     await s.pull()
-    expect([s.known(), s.scopedFlags().automatic_stop]).toEqual([true, ['k']])
-    const again = source(down, dir)
-    expect([again.known(), again.scopedFlags().automatic_stop]).toEqual([true, ['k']])
+    expect(s.scopedFlags().automatic_stop).toEqual(['k'])
+    expect(source(down, dir).scopedFlags().automatic_stop).toEqual(['k'])
+    for (const [sent, known] of [[[], true], [undefined, false], [null, false], ['k', false], [['k', 1], false]] as const) {
+      list = sent
+      await s.pull()
+      expect([sent, 'automatic_stop' in s.scopedFlags()]).toEqual([sent, known])
+      // For any other flag what is no list is nobody.
+      expect(s.scopedFlags().team_safe_trial).toEqual([])
+    }
   })
 })
 

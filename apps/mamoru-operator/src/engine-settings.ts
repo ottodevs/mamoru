@@ -3,7 +3,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { metricsSignature, verifySettingsResponse } from '@mamoru/operator-auth'
 import type { TeamSafeIds } from '@mamoru/account/team-safe'
-import { canonicalSettingsJson, DEFAULT_CAP_USDC, DEFAULT_ENGINE_SETTINGS, OPS_FLAGS, parseEngineSettings, validateAccountCaps, validateEngineSettings, type EngineSettings, type OpsFlagName, type StrategyChoice } from '@mamoru/policy'
+import { canonicalSettingsJson, DEFAULT_CAP_USDC, DEFAULT_ENGINE_SETTINGS, KEPT_LIST_FLAGS, OPS_FLAGS, parseEngineSettings, validateAccountCaps, validateEngineSettings, type EngineSettings, type OpsFlagName, type StrategyChoice } from '@mamoru/policy'
 import { teamSafeIdsOf } from './team-safe.ts'
 
 /**
@@ -94,7 +94,8 @@ function parseOpsFlags(raw: unknown): Record<OpsFlagName, boolean> {
  * otto/mamoru#217: the `scopedFlags` field, enabled scopable flag to null (everyone, explicit) or the accounts it is
  * offered to. Absent or null (an older Worker): no entries, so nothing scoped is offered at all (fail closed: an old
  * Worker's `flags.multichain_v6 === true` alone offers nobody v6). Not a plain object: the pull is refused. An entry
- * that is neither null nor a list of strings reads as an empty list (nobody). Unknown names are dropped.
+ * that is neither null nor a list of strings reads as an empty list (nobody), or as not sent for a flag of KEPT_LIST_FLAGS.
+ * Unknown names are dropped.
  */
 function parseScopedFlags(raw: unknown): Partial<Record<OpsFlagName, string[] | null>> {
   if (raw === undefined || raw === null) return {}
@@ -104,7 +105,9 @@ function parseScopedFlags(raw: unknown): Partial<Record<OpsFlagName, string[] | 
   for (const k of Object.keys(OPS_FLAGS)) {
     if (!(k in o) || o[k] === undefined) continue
     const v = o[k]
-    out[k as OpsFlagName] = v === null ? null : Array.isArray(v) && v.every((x) => typeof x === 'string') ? (v as string[]).map((x) => x.trim().toLowerCase()).filter(Boolean) : []
+    const list = Array.isArray(v) && v.every((x) => typeof x === 'string') ? (v as string[]).map((x) => x.trim().toLowerCase()).filter(Boolean) : null
+    if (!list && KEPT_LIST_FLAGS.includes(k as OpsFlagName)) continue
+    out[k as OpsFlagName] = list ?? (v === null ? null : [])
   }
   return out
 }
@@ -524,11 +527,6 @@ export class EngineSettingsSource {
   /** otto/mamoru#615: they were pulled within SETTINGS_STALE_MS. Not what a restart found on disk, nor what is kept while no pull comes. */
   fresh(): boolean {
     return !!this.lastPullAt && this.now() - Date.parse(this.lastPullAt) < SETTINGS_STALE_MS
-  }
-
-  /** otto/mamoru#553: some pull was accepted, by this process or by the one that wrote the file: what the flags do not say is off. */
-  known(): boolean {
-    return this.payload !== null
   }
 
   forAccount(accountKey: string): ResolvedSettings {

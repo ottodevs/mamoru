@@ -1058,8 +1058,6 @@ export type OperatorConfig = {
   opsBetaAccounts?: () => readonly string[]
   /** otto/mamoru#615: the settings pull is recent. Asked by what a list that is no longer known must not go on giving (`team_safe_trial`). Absent: no. */
   opsSettingsFresh?: () => boolean
-  /** otto/mamoru#553: a pull was accepted, by this process or by the one that left the file on disk: an account no flag names is not named. Absent: not known. */
-  opsFlagsKnown?: () => boolean
   /** otto/mamoru#172: where the shared guard reads' fee history and fallback series survive a restart (`GuardReadsState`). Absent: memory only. */
   guardReadsState?: Pick<GuardReadsState, 'load' | 'update'>
   /** otto/mamoru#101 (shadow): file for the pool stats cache and its own 31-day TVL series. Absent: memory only. */
@@ -1961,13 +1959,14 @@ export class Operator {
 
   /**
    * SP-02: the stop an account has, or why none, by its strategy, its settings and the flag that names it, as they are now.
-   * `known` false: one of them was not read, or says what this code cannot run, so it is no decision to turn a stop off.
+   * `known` false: one of them was not read, or says what this code cannot run, so it is no decision to turn a stop off. Of the
+   * flag, a list that did not come (KEPT_LIST_FLAGS): an older app Worker, or a table it could not read.
    */
   private stopRuleFor(acc: AccountState, policy = this.chosenPolicyOf(acc)): StopRule & { known: boolean } {
     const s = this.cfg.settings?.forAccount(acc.accountKey)
     const r = stopRuleOf(policy, s?.settings.stop, this.inScope(acc, 'automatic_stop'))
     const read = !!s && (s.versionId !== null || s.source === 'local')
-    const known = r.off === null || r.off === 'vault' || r.off === 'refused' || (r.off === 'not-set' && read) || (r.off === 'not-named' && this.cfg.opsFlagsKnown?.() === true)
+    const known = r.off === null || r.off === 'vault' || r.off === 'refused' || (r.off === 'not-set' && read) || (r.off === 'not-named' && Array.isArray(this.cfg.opsScopedFlags?.().automatic_stop))
     return { ...r, known }
   }
 
@@ -6789,14 +6788,14 @@ export class Operator {
     // answers as not read, so it neither sells nor buys back. One object per rule, as the memos below.
     if (!acc.stop?.on || p.stop || this.stopRuleFor(acc, p).known) return p
     const rule = keptRule(acc.stop) ?? STOP_WITHOUT_RULE
-    const made = this.stopPolicies.get(p)
-    if (made && JSON.stringify(made.stop) === JSON.stringify(rule)) return made
-    const held = { ...p, stop: rule }
-    this.stopPolicies.set(p, held)
-    return held
+    const made = this.stopPolicies.get(p) ?? new Map<string, PolicyVersion>()
+    this.stopPolicies.set(p, made)
+    const key = JSON.stringify(rule)
+    if (!made.has(key)) made.set(key, { ...p, stop: rule })
+    return made.get(key)!
   }
 
-  private readonly stopPolicies = new WeakMap<PolicyVersion, PolicyVersion>()
+  private readonly stopPolicies = new WeakMap<PolicyVersion, Map<string, PolicyVersion>>()
 
   /** The account's policy under its settings and what its owner chose. */
   private chosenPolicyOf(acc: AccountState): PolicyVersion {
@@ -7014,6 +7013,19 @@ export class Operator {
     return this.safeOf(acc, nonce.toString())
   }
 
+  /** otto/mamoru#649: `safeAt`, or undefined past holdDepositWaitMs or when it fails. The owner's own operations wait for the review that asks. */
+  private async safeAtSoon(acc: AccountState, block: bigint): Promise<SafeAt | undefined> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      return (await Promise.race([this.safeAt(acc, block), new Promise<void>((done) => (timer = setTimeout(done, this.holdDepositWaitMs)))])) ?? undefined
+    } catch (e) {
+      logErr(`[stop] ${acc.accountKey} nonce not read:`, e)
+      return undefined
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
   /** HB-17: the book of this account is not believed from here on; the first time, somebody is told. */
   private doubtHold(acc: AccountState, why: string): NonNullable<Observation['hold']> {
     const book = readableBook(acc.holdBook) ? acc.holdBook : { row: 0, counters: { owner: '0', engine: '0', safe: '0' } }
@@ -7148,22 +7160,24 @@ export class Operator {
   /**
    * otto/mamoru#553 (spec 023 SP-07): this review cannot tell where the automatic stop of the account stands, so `decide` gets
    * nothing and proposes only the way out. Told once when it lasts, and apart while the pools fall: then the account is not
-   * protected, and that hour costs most. `obs` null: the review did not get as far as one. `sells`: it could not ask everything,
-   * and it still sells. An alert is cut at 160 characters: what it means for the account goes first in all of them.
+   * protected, and that hour costs most. `obs` null: the review did not get as far as one. `sells`: the read does not count, and
+   * the stop still sells. How long is since a read last counted, whatever the reasons were: each kind is told once in it. An
+   * alert is cut at 160 characters: what it means for the account goes first in all of them.
    */
   private stopNotRead(acc: AccountState, obs: Observation | null, why: string, sells = false): null {
     // Stopped by its owner while this review was reading.
     if (!acc.active) return null
     const now = Date.now()
     const who = `automatic stop of ${acc.accountKey.slice(0, 8)}`
-    const last = acc.stop?.unread
-    const was = !!last?.sells === sells ? last : undefined
-    const unread: NonNullable<StopAccount['unread']> = { ...was, why, since: was?.since ?? now, ...(sells ? { sells } : {}) }
+    const was = acc.stop?.unread
+    const { sells: _s, ...kept } = was ?? { since: now }
+    const unread: NonNullable<StopAccount['unread']> = { ...kept, why, ...(sells ? { sells } : {}) }
     const age = now - unread.since
-    if (unread.told === undefined && age > STOP_UNREAD_ALERT_MS) {
-      unread.told = now
+    const kind = sells ? 'toldSells' : 'told'
+    if (unread[kind] === undefined && age > STOP_UNREAD_ALERT_MS) {
+      unread[kind] = now
       const since = `${new Date(unread.since).toISOString().slice(0, 16)}Z`
-      logErr('[alert]', sells ? `${who} buys nothing since ${since}, and still sells: ${why}` : `${who} is not protecting this account since ${since}, and nothing is bought or sold: ${why}`)
+      logErr('[alert]', sells ? `${who} buys nothing since ${since}, and still sells: ${why}` : `${who} is not protecting this account (no whole read since ${since}), no trades: ${why}`)
     }
     const book = sells || !obs ? undefined : acc.stop?.book
     const ups = Object.fromEntries((obs?.pools ?? []).flatMap((p) => (p.twapTick === null ? [] : [[p.name, p.token0 === this.policyOf(acc).savingsAsset ? -p.twapTick : p.twapTick]])))
@@ -7173,7 +7187,7 @@ export class Operator {
       logErr('[alert]', `${who} is not protecting this account now, for ${Math.round(age / 60_000)} minutes, and prices took ${(fallen / 100).toFixed(1)}% of it: ${why}`)
     }
     acc.stop = { ...acc.stop, unread }
-    if (!was || was.told !== unread.told || was.falling !== unread.falling) this.store.save()
+    if (!was || was[kind] !== unread[kind] || was.falling !== unread.falling) this.store.save()
     return null
   }
 
@@ -7199,16 +7213,12 @@ export class Operator {
     const value = stopValueOf(bucketObs(obs, policy), policy)
     if (value === null) return this.stopNotRead(acc, obs, 'a vault or a price of the account was not read')
     const at = acc.stop
+    const [deposits, nonce] = await Promise.all([this.depositsThrough(acc, safe, obs.block.number), this.safeAtSoon(acc, obs.block.number)])
     // Without every deposit up to this block, one would be taken for a gain: it only sells then.
-    let unasked = (await this.depositsThrough(acc, safe, obs.block.number)) ? undefined : 'the deposits were not read up to this block'
-    let moving = false
-    try {
-      // One prepared and never sent is not on its way: opening the withdraw screen changes nothing here.
-      moving = unsettledOps(acc.ops, Date.now(), await this.safeAt(acc, obs.block.number)).some((o) => o.opId.startsWith('own-') && o.kind === 'transfer' && o.state !== 'proposed')
-    } catch (e) {
-      logErr(`[stop] ${acc.accountKey} nonce not read:`, e)
-      unasked ??= 'whether a withdrawal ran was not read'
-    }
+    const unasked = deposits ? undefined : 'the deposits were not read up to this block'
+    // The nonce can only say that a withdrawal is over: not read, it is still on its way. One prepared and never sent is not:
+    // opening the withdraw screen changes nothing here.
+    const moving = unsettledOps(acc.ops, Date.now(), nonce).some((o) => o.opId.startsWith('own-') && o.kind === 'transfer' && o.state !== 'proposed')
     // Stopped by its owner meanwhile: that account has no book.
     if (!acc.active || acc.stop !== at) return null
     const look = this.depositLooks.get(acc.accountKey)
@@ -15220,7 +15230,8 @@ export class Operator {
       let more = false
       // otto/mamoru#553 (spec 023 SP-07): a review that ended before the automatic stop was asked, which counts as not read.
       const stopMissed = (why: string) => {
-        if (acc.stop?.on) safeMetrics(() => void this.stopNotRead(acc, null, why))
+        // Before its first book too: an account that was named and never started has nobody else to say so.
+        safeMetrics(() => void (this.enginePolicyOf(acc).stop && this.stopNotRead(acc, null, why)))
       }
       runner.reviewing = true
       try {
@@ -15525,9 +15536,20 @@ export class Operator {
     if (j.live !== null || j.ops.some((o) => o.state === 'included')) return true
     if (runner.wantFull || (runner.followUps ?? 0) > 0 || runner.transientRetried || runner.floorPending || runner.floorAt !== undefined) return true
     if ((runner.waiting?.length ?? 0) > 0 || (runner.rangeHolds?.length ?? 0) > 0) return true
-    // otto/mamoru#553: a sale of the automatic stop is one operation a review, and one that is not read has to be asked again.
-    if (acc.stop && (acc.stop.unread || acc.stop.book?.selling || acc.stop.book?.doubt)) return true
+    if (this.stopOpen(acc)) return true
     return runner.engine.cfg.release !== undefined || !!acc.oneAuth?.remote
+  }
+
+  /**
+   * otto/mamoru#553: a sale of the automatic stop is one operation a review, and one that is not read has to be asked again. Not one
+   * that waits for a person, until they did it: a list or a setting that is not known, or a high that nobody has started again.
+   */
+  private stopOpen(acc: AccountState): boolean {
+    if (!acc.stop) return false
+    const { stop, known } = this.stopRuleFor(acc)
+    if (!known) return false
+    if (acc.stop.lost) return stop?.rearmAt !== undefined && stop.rearmAt > acc.stop.lost.at && Date.now() >= stop.rearmAt * 1_000
+    return !!(acc.stop.unread || acc.stop.book?.selling || acc.stop.book?.doubt)
   }
 
   /** otto/mamoru#502: the tick of each pool now, in one Multicall3 of slot0 at the head; a read that failed is null. */

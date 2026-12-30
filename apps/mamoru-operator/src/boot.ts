@@ -1149,7 +1149,7 @@ export async function bootOperator(o: BootOptions) {
       trustedScrub: makeScrubber([...trustedParsed.map((t) => t.url), ...recoveryUrls(process.env)]),
       ...(strategies ? { strategies } : {}),
       ...recoveryTellerFor({ settingsUrl: o.settingsUrl, secret: o.secret, live, shadow: !!o.shadow, forked }),
-      ...(settings ? { settings, opsFlags: () => settings.flags(), opsScopedFlags: () => settings.scopedFlags(), opsBetaAccounts: () => settings.betaAccounts(), opsSettingsFresh: () => settings.fresh(), opsFlagsKnown: () => settings.known() } : {}),
+      ...(settings ? { settings, opsFlags: () => settings.flags(), opsScopedFlags: () => settings.scopedFlags(), opsBetaAccounts: () => settings.betaAccounts(), opsSettingsFresh: () => settings.fresh() } : {}),
       ...(teamSafe ? { teamSafe } : {}),
       ...(resolveV4Policy(policy.chain, process.env) ? { v4Policy: resolveV4Policy(policy.chain, process.env) } : {}),
       ...(resolveV5Policy(policy.chain, process.env) ? { v5Policy: resolveV5Policy(policy.chain, process.env) } : {}),

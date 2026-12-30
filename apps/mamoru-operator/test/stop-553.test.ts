@@ -38,7 +38,7 @@ function world(stop: Stop | null | 'absent' = STOP) {
   let resolved = { settings: settingsOf(stop), versionId: 1 as number | null, source: 'd1' }
   let choice: { id: number; strategy: string; policyId: string | null } | null = null
   // The ops flag `automatic_stop` as the pull has it, and whether there was ever one.
-  const flags = { names: [KEY] as string[] | null, known: true }
+  const flags = { names: [KEY] as string[] | null, known: true, served: true }
   let lost = false
   const state = { accounts: {} as Record<string, AccountState> }
   const disk = { file: '', saves: 0, fails: false }
@@ -46,7 +46,7 @@ function world(stop: Stop | null | 'absent' = STOP) {
   const boot = () => {
     const op = new Operator(
       { chainId: 8453, registry: baseRegistry, live: true, rpcUrl: 'http://127.0.0.1:9/', bundlerUrl: 'http://127.0.0.1:9/', policy: V8, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, ...(lost ? { depth: { maxImpactBps: 30, maxShareBps: 500 } } : { settings: { forAccount: () => ({ ...resolved, override: [], accountCapUsdc: null }) } as never }),
-        opsFlags: () => ({ automatic_stop: true }), opsScopedFlags: () => (flags.known ? { automatic_stop: flags.names } : {}), opsFlagsKnown: () => flags.known, opsBetaAccounts: () => [KEY], strategies: { strategyOf: () => choice, heldChoiceOf: () => null } as never },
+        opsFlags: () => ({ automatic_stop: true }), opsScopedFlags: () => (flags.known && flags.served ? { automatic_stop: flags.names } : {}), opsBetaAccounts: () => [KEY], strategies: { strategyOf: () => choice, heldChoiceOf: () => null } as never },
       {} as never, {} as never,
       { state, save: () => { if (disk.fails) throw new Error('disk full'); disk.saves++; disk.file = JSON.stringify(state) } } as never,
     )
@@ -598,7 +598,7 @@ describe('money the book hears of late, or that a reorg takes back', () => {
     expect(x.high).toBe(1_001)
   })
 
-  test('a deposit or a mint that a reorg drops is taken back, at the same height under a higher head; one it only moves is the same one', async () => {
+  test('a deposit or a mint that a reorg only moves to another block is the same one', async () => {
     for (const mint of [undefined, true] as const) {
       const w = world()
       await w.review(SETTLED)
@@ -614,12 +614,6 @@ describe('money the book hears of late, or that a reorg takes back', () => {
       w.later(1, 1)
       await w.review({ ...SETTLED, by: 0.8, usdc: 500 })
       expect(w.high).toBeCloseTo((high * b.value!) / a.value!, 3)
-      // Gone.
-      w.chain.logs.length = 0
-      w.later(1, 1)
-      const c = await w.review({ ...SETTLED, by: 0.8 })
-      expect(c.share).toBe(a.share!)
-      expect(w.high).toBeCloseTo(high, 2)
     }
   })
 
@@ -1075,7 +1069,7 @@ describe('more than is explained: left out, and the stop still sells (SP-07)', (
 })
 
 describe('tokens that come in are read in the same request (SP-06)', () => {
-  test('explained as money put in, once, at the price of now: on its way, final, dropped by a reorg', async () => {
+  test('explained as money put in, once, at the price of now: on its way and final', async () => {
     const said = alerts()
     try {
       const w = world()
@@ -1107,10 +1101,6 @@ describe('tokens that come in are read in the same request (SP-06)', () => {
       x.send(500)
       await x.review({ ...SETTLED, weth: 500 })
       expect(x.high).toBeCloseTo(1_500, 0)
-      x.chain.logs.length = 0
-      x.later(1, 1)
-      await x.review(SETTLED)
-      expect(x.high).toBeCloseTo(1_000, 0)
       // In one request with USDC, and only while the stop is on.
       const all = ['USDC', 'WETH', 'cbBTC', 'USDT'].map((t) => address(t, baseRegistry).toLowerCase())
       expect((x.chain.asked.at(-1) as string[]).map((t) => t.toLowerCase()).sort()).toEqual(all.sort())
@@ -1172,7 +1162,7 @@ describe('tokens that come in are read in the same request (SP-06)', () => {
     }
   })
 
-  test('what is over the cap: the ones counted before stay, then the largest; and joined, each token at the block of the first', () => {
+  test('what is over the cap: the ones counted before stay, then the largest; and joined, each token from the block of the first to the last', () => {
     const row = (i: number, amount: number, token?: string) => ({ txHash: `0x${i}`, block: String(100 + i), amount: String(raw(amount)), ...(token ? { token } : {}) })
     const book = { closed: 90, ins: { '0x3': String(raw(0.05)) }, outs: [], last: { block: 90, time: 1, value: '0', pools: {}, saved: '0' } }
     const now = { block: 10_000, saved: 0n, ops: [], came: [], worth: (_t: string, x: bigint) => x / 2n }
@@ -1193,7 +1183,7 @@ describe('tokens that come in are read in the same request (SP-06)', () => {
     const of = (token?: string) => many.filter((x) => x.token === token && Number(x.block) > 105)
     for (const token of [undefined, 'WETH']) {
       const amount = of(token).reduce((s, x) => s + BigInt(x.amount), 0n)
-      expect(kept.find((x) => x.txHash === 'joined' && x.token === token)).toEqual({ txHash: 'joined', block: of(token)[0]!.block, amount: String(amount), ...(token ? { token } : {}) })
+      expect(kept.find((x) => x.txHash === 'joined' && x.token === token)).toEqual({ txHash: 'joined', block: of(token)[0]!.block, until: of(token).at(-1)!.block, amount: String(amount), ...(token ? { token } : {}) })
     }
   })
 
@@ -1368,10 +1358,10 @@ describe('what cannot be read (SP-07)', () => {
         expect(await w.review({ stable: 1_000 }, blind)).toMatchObject(NOTHING)
         if (minutes === 40) w.crash()
       }
-      const lasting = () => said.of().filter((s) => s.includes('is not protecting this account since'))
+      const lasting = () => said.of().filter((s) => s.includes('is not protecting this account (no whole read since'))
       expect(lasting()).toHaveLength(1)
       expect(lasting()[0]).toContain('automatic stop of 5a7e0618')
-      expect(lasting()[0]).toContain('and nothing is bought or sold: a vault or a price of the account was not read')
+      expect(lasting()[0]).toContain('no trades: a vault or a price of the account was not read')
       w.later()
       await w.review({ stable: 1_000 })
       w.later()
@@ -1402,7 +1392,7 @@ describe('what cannot be read (SP-07)', () => {
       expect((JSON.parse(w.disk.file) as { accounts: Record<string, AccountState> }).accounts[KEY]!.stop!.unread!.why).toContain('OBS_RPC_FAILED')
       setSystemTime(new Date(start + 31 * 60_000))
       await w.rounds(failed)
-      expect(said.of().filter((x) => x.includes('is not protecting this account since'))).toEqual([expect.stringContaining('the account was not read (OBS_RPC_FAILED)')])
+      expect(said.of().filter((x) => x.includes('is not protecting this account (no whole read since'))).toEqual([expect.stringContaining('the account was not read (OBS_RPC_FAILED)')])
       expect(w.book).toEqual(book)
       w.later()
       await w.review(SETTLED)
@@ -1443,7 +1433,7 @@ describe('what cannot be read (SP-07)', () => {
   test("the owner's own withdrawal and Stop do not ask it: both go through while it cannot be read and while its high is lost", async () => {
     for (const lost of [undefined, { at: T0, why: 'its book is gone' }]) {
       const stop: StopAccount = { on: '2026-12-29T00:00:00Z', unread: { why: 'x', since: 1 }, ...(lost ? { lost } : { book: { doubt: { since: T0, why: 'x' } } as never }) }
-      const w = ownerWorld(10_000_000n, { v8Policy: conservadorLiveV8, settings: { forAccount: () => ({ settings: { ...DEFAULT_ENGINE_SETTINGS, stop: STOP }, versionId: 1, source: 'd1', override: [], accountCapUsdc: null }) } as never, opsScopedFlags: () => ({ automatic_stop: ['k'] }), opsFlagsKnown: () => true })
+      const w = ownerWorld(10_000_000n, { v8Policy: conservadorLiveV8, settings: { forAccount: () => ({ settings: { ...DEFAULT_ENGINE_SETTINGS, stop: STOP }, versionId: 1, source: 'd1', override: [], accountCapUsdc: null }) } as never, opsScopedFlags: () => ({ automatic_stop: ['k'] }) })
       w.chain.deployed = true
       const { acc } = (w.op as unknown as { account: (c: typeof ctx) => { acc: AccountState } }).account(ctx)
       acc.policyId = conservadorLiveV8.policyId
@@ -1461,31 +1451,24 @@ describe('what cannot be read (SP-07)', () => {
   })
 })
 
-describe('what came in, or whether a withdrawal ran, could not be asked (SP-07): it may sell, buys nothing and makes no high', () => {
-  type W = ReturnType<typeof world>
-  const nonce = (w: W) => spyOn(w.operator as unknown as { safeAt(): Promise<never> }, 'safeAt').mockImplementation(async () => { throw new Error('rpc down') })
-  const blinds: [string, string, (w: W) => () => void][] = [
-    ['the deposits', 'the deposits were not read up to this block', (w) => ((w.chain.fails = true), () => (w.chain.fails = false))],
-    ['the nonce', 'whether a withdrawal ran was not read', (w) => ((s) => () => s.mockRestore())(nonce(w))],
-  ]
-
-  test.each(blinds)('%s: a fall is sold as if they were read, and what it measures from stays', async (_name, why, fail) => {
+describe('what came in could not be asked (SP-07): it may sell, buys nothing and makes no high', () => {
+  test('a fall is sold as if it was read, and what it measures from stays', async () => {
     const said = alerts()
     try {
       const w = world()
       await w.review(SETTLED)
       const { book } = structuredClone(w.acc.stop!) as { book: StopBook }
-      const back = fail(w)
+      w.chain.fails = true
       w.later()
       expect(await w.review({ ...SETTLED, by: 0.8 })).toMatchObject({ stop: { shareBps: 4500, selling: true, only: true }, kind: 'reduce' })
       w.later()
       expect(await w.review({ ...SETTLED, by: 0.3 })).toMatchObject({ stop: { shareBps: 0, selling: true, only: true }, kind: 'reduce' })
-      expect(w.book).toEqual({ ...book, selling: true, over: true, share: { bps: 0, since: T0 + 120 } })
-      expect(w.o.stopReport(w.acc)).toMatchObject({ shareBps: 0, selling: true, readAt: new Date(T0 * 1000).toISOString(), unread: { why, sells: true } })
+      expect(w.book).toEqual({ ...book, selling: true, share: { bps: 0, since: T0 + 120 } })
+      expect(w.o.stopReport(w.acc)).toMatchObject({ shareBps: 0, selling: true, readAt: new Date(T0 * 1000).toISOString(), unread: { why: 'the deposits were not read up to this block', sells: true } })
       // The process dies: the share it sells to is in the file.
       w.crash()
       expect(w.book.share.bps).toBe(0)
-      back()
+      w.chain.fails = false
       w.later()
       const a = await w.review({ ...SETTLED, by: 0.3 })
       expect(a.stop).toEqual({ shareBps: 0, selling: true })
@@ -1496,13 +1479,13 @@ describe('what came in, or whether a withdrawal ran, could not be asked (SP-07):
     }
   })
 
-  test.each(blinds)('%s: a rise makes no high, the share does not go up and nothing is bought', async (_name, _why, fail) => {
+  test('a rise makes no high, the share does not go up and nothing is bought', async () => {
     const w = world({ ...STOP, rearmAt: T0 + 200 })
     await w.review(SETTLED)
     w.later()
     await w.review({ ...SETTLED, by: 0.8 })
     const at = structuredClone(w.book)
-    const back = fail(w)
+    w.chain.fails = true
     // Also when its high was to start again meanwhile.
     for (const by of [0.9, 1.1, 1.1]) {
       w.later()
@@ -1510,9 +1493,9 @@ describe('what came in, or whether a withdrawal ran, could not be asked (SP-07):
       expect(a).toMatchObject({ share: 4500, stop: { only: true } })
       expect([null, 'reduce', 'enter_swap']).toContain(a.kind)
       if (a.d.proposal?.kind === 'enter_swap') expect(a.d.proposal.tokenOut).toBe('USDC')
-      expect([w.book.high, w.book.since, w.book.last, w.book.share]).toEqual([at.high, at.since, at.last, at.share])
+      expect(w.book).toEqual(at)
     }
-    back()
+    w.chain.fails = false
     w.later()
     await w.review({ ...SETTLED, by: 1.1 })
     expect(w.book.since).toBe(w.block === 0 ? 0 : T0 + (w.block - B0) / 5)
@@ -1556,14 +1539,17 @@ describe('what came in, or whether a withdrawal ran, could not be asked (SP-07):
       w.later(300, 60)
       expect(await w.review(less)).toMatchObject(NOTHING)
       w.later(300, 3_600)
-      // Over its share: two reads have to agree on it, as in any other.
-      expect((await w.review(less)).stop).toEqual({ shareBps: 6000, only: true })
-      w.later(300, 60)
-      expect(await w.review(less)).toMatchObject({ stop: { shareBps: 6000, selling: true, only: true }, kind: 'reduce' })
+      // Over its share, which is no fall: two reads that count have to agree on it, and none of these does.
+      for (let i = 0; i < 3; i++) {
+        expect(await w.review(less)).toMatchObject({ stop: { shareBps: 6000, only: true }, kind: null })
+        w.later(300, 60)
+      }
       expect([w.book.high, w.book.closed]).toEqual([high, B0])
+      // A fall is sold. How much of what is missing left before it nobody knows: 26 of the 300 count as part of the fall.
+      expect(await w.review({ ...less, by: 0.8 })).toMatchObject({ stop: { shareBps: 3500, selling: true, only: true }, kind: 'reduce' })
       w.chain.fails = false
       w.later(300, 60)
-      expect((await w.review(less)).stop).toEqual({ shareBps: 6000, selling: true })
+      expect((await w.review(less)).stop).toMatchObject({ shareBps: 6000 })
       expect(w.high).toBeCloseTo(700, 0)
     } finally {
       said.stop()
@@ -1614,7 +1600,7 @@ describe('what came in, or whether a withdrawal ran, could not be asked (SP-07):
         await w.review(SETTLED, { vaults: [] as never, vaultsUnread: [VAULT] as never })
       }
       expect(said.of()).toHaveLength(2)
-      expect(said.of()[1]).toContain('is not protecting this account since')
+      expect(said.of()[1]).toContain('is not protecting this account (no whole read since')
     } finally {
       said.stop()
       setSystemTime()
@@ -1878,5 +1864,538 @@ describe('off', () => {
       expect('stop' in w.acc).toBe(false)
       expect(w.o.stopReport(w.acc)).toEqual({ off: 'not-set' })
     }
+  })
+})
+
+describe('what had to close before one account has it (otto/mamoru#649)', () => {
+  type W = ReturnType<typeof world>
+  const IDLE = { shareBps: 0, only: true as const }
+  const failed = async () => ({ kind: 'observation-failed', code: 'OBS_RPC_FAILED', detail: 'rpc down' })
+  /** The USDC/USDT pool of v8, that the policy does not weigh, with no TWAP. */
+  const unpriced = (w: W, x: Holds, over: Partial<Observation> = {}): Partial<Observation> => ({ pools: w.seen(x).pools.map((p) => (p.name === STABLES.name ? { ...p, twapTick: null } : p)), ...over })
+
+  describe('a read counts once, by its block, and only when it is whole (SP-07)', () => {
+    test('deposits not read: a sale that one low read started, or a whole one paused, does not go on at good prices', async () => {
+      const said = alerts()
+      try {
+        for (const whole of [false, true]) {
+          const w = world()
+          await w.review(SETTLED)
+          w.later()
+          w.chain.fails = !whole
+          expect((await w.review({ ...SETTLED, by: 0.3 })).stop).toMatchObject({ shareBps: 0, selling: true })
+          if (whole) {
+            w.later()
+            expect((await w.review({ ...SETTLED, by: 0.99 })).stop).toEqual(IDLE)
+          }
+          w.chain.fails = true
+          for (let i = 0; i < 4; i++) {
+            w.later()
+            expect(await w.review({ ...SETTLED, by: 0.99 })).toMatchObject({ stop: IDLE, kind: null })
+            if (i === 1) w.crash()
+          }
+          w.chain.fails = false
+          w.later()
+          expect((await w.review({ ...SETTLED, by: 0.99 })).share).toBe(5500)
+          // And one that went on falling is sold all the same.
+          w.chain.fails = true
+          w.later()
+          expect(await w.review({ ...SETTLED, by: 0.3 })).toMatchObject({ stop: { shareBps: 0, selling: true, only: true }, kind: 'reduce' })
+          w.later()
+          expect(await w.review({ ...SETTLED, by: 0.3 })).toMatchObject({ stop: { shareBps: 0, selling: true, only: true }, kind: 'reduce' })
+        }
+      } finally {
+        said.stop()
+      }
+    })
+
+    test('the same block again, with or without a restart between, confirms nothing: neither a zero, nor a high, nor what the pools hold over the limit', async () => {
+      const again = async (w: W, x: Holds) => {
+        const out: Awaited<ReturnType<W['review']>>[] = []
+        for (let i = 0; i < 3; i++) {
+          out.push(await w.review(x))
+          if (i === 1) w.crash()
+        }
+        return out
+      }
+      const zero = world()
+      await zero.review(SETTLED)
+      zero.later()
+      // The fall is acted on at once, each time.
+      for (const r of await again(zero, { ...SETTLED, by: 0.3 })) expect(r).toMatchObject({ share: 0, kind: 'reduce' })
+      expect(zero.book.zeros).toBe(1)
+      for (const share of [0, 5500]) {
+        zero.later()
+        expect((await zero.review({ ...SETTLED, by: 0.99 })).share).toBe(share)
+      }
+      const high = world()
+      await high.review(SETTLED)
+      high.later()
+      await again(high, { ...SETTLED, by: 1.5 })
+      expect(high.high).toBe(Number((await world().review(SETTLED)).value))
+      const up = world()
+      await up.review(SETTLED)
+      up.later()
+      await up.review({ ...SETTLED, by: 0.8 })
+      up.later()
+      for (const r of await again(up, { ...SETTLED, by: 0.99 })) expect([r.share, r.kind]).toEqual([4500, null])
+      const over = world()
+      await over.review(SETTLED)
+      over.later()
+      over.withdraw(150)
+      for (const r of await again(over, { stable: 550, each: 150 })) expect([r.stop!.selling, r.kind]).toEqual([undefined, null])
+      over.later()
+      expect(await over.review({ stable: 550, each: 150 })).toMatchObject({ stop: { shareBps: 6000, selling: true }, kind: 'reduce' })
+    })
+
+    test('a block that does not move for half an hour is told: what it says is old', async () => {
+      const said = alerts()
+      const start = Date.now()
+      try {
+        const w = world()
+        for (const minutes of [0, 1, 32]) {
+          setSystemTime(new Date(start + minutes * 60_000))
+          await w.review(SETTLED)
+        }
+        expect(said.of()).toEqual([expect.stringMatching(/buys nothing since .*, and still sells: this block was counted already/)])
+        w.later()
+        await w.review(SETTLED)
+        expect(w.o.stopReport(w.acc)).not.toHaveProperty('unread')
+      } finally {
+        said.stop()
+        setSystemTime()
+      }
+    })
+
+    test('a read that is not whole says nothing of whether two zeros are in a row', async () => {
+      const w = world()
+      await w.review(SETTLED)
+      w.later()
+      await w.review({ ...SETTLED, by: 0.3 })
+      for (const by of [0.3, 0.99]) {
+        w.later()
+        w.chain.fails = true
+        await w.review({ ...SETTLED, by })
+        expect(w.book.zeros).toBe(1)
+      }
+      w.chain.fails = false
+      w.later()
+      await w.review({ ...SETTLED, by: 0.3 })
+      expect(w.book.zeros).toBe(2)
+    })
+  })
+
+  describe('`hand` at 0 waits for a person (SP-08)', () => {
+    test('prices back over the high, twice, do not let it back in; an account that was emptied, or somebody, does', async () => {
+      const w = world()
+      await w.review(SETTLED)
+      for (let i = 0; i < 2; i++) {
+        w.later()
+        await w.review({ ...SETTLED, by: 0.3 })
+      }
+      for (let i = 0; i < 4; i++) {
+        w.later()
+        const a = await w.review({ ...SETTLED, by: 1.4 })
+        expect([a.share, a.stop!.selling]).toEqual([0, true])
+      }
+      w.later()
+      expect(await w.review({ stable: 1_400 })).toMatchObject({ share: 0, kind: null })
+      w.set({ ...STOP, rearmAt: T0 + 600 })
+      w.later(300, 900)
+      expect((await w.review({ stable: 1_400 })).share).toBe(6000)
+    })
+
+    test('the second zero is in the file at once, with nothing else to write', async () => {
+      const w = world()
+      await w.review(SETTLED)
+      for (let i = 0; i < 2; i++) {
+        w.later()
+        await w.review({ ...SETTLED, by: 0.3 })
+      }
+      w.crash()
+      expect(w.book.zeros).toBe(2)
+      for (let i = 0; i < 3; i++) {
+        w.later()
+        expect((await w.review({ ...SETTLED, by: 0.99 })).share).toBe(0)
+      }
+      // And one that was not followed by another is out of it as soon.
+      const x = world()
+      await x.review(SETTLED)
+      for (const by of [0.3, 0.99]) {
+        x.later()
+        await x.review({ ...SETTLED, by })
+      }
+      x.crash()
+      expect(x.book.zeros).toBeUndefined()
+    })
+  })
+
+  test('a list of accounts that does not come is not an empty one: held under its last rule, told, and on from its high when it is back', async () => {
+    const said = alerts()
+    try {
+      const w = world()
+      await w.review(SETTLED)
+      w.later()
+      expect((await w.review({ ...SETTLED, by: 0.8 })).share).toBe(4500)
+      const { high } = w
+      w.flags.served = false
+      for (let i = 0; i < 2; i++) {
+        w.later()
+        expect(await w.review({ stable: 850, each: 30 })).toMatchObject(NOTHING)
+      }
+      expect(said.of()).toEqual([expect.stringContaining('is not protecting this account now, and nothing is bought or sold: the list of accounts with a stop is not known')])
+      expect(w.o.stopReport(w.acc)).toMatchObject({ off: null, unread: { why: 'the list of accounts with a stop is not known' } })
+      w.flags.served = true
+      w.later()
+      expect((await w.review({ ...SETTLED, by: 0.8 })).share).toBe(4500)
+      expect(w.high).toBe(high)
+      // An empty one that came is a decision.
+      w.flags.names = []
+      expect((await w.review({ stable: 960 })).stop).toBeNull()
+      expect(w.acc.stop).toBeUndefined()
+    } finally {
+      said.stop()
+    }
+  })
+
+  test('the nonce cannot be read: a withdrawal that was sent is on its way, and with none sent nothing is held back', async () => {
+    const said = alerts()
+    try {
+      const w = world()
+      await w.review(SETTLED)
+      w.later()
+      const nonce = (x: W) => spyOn((x.o.client as { readContract(): Promise<bigint> }), 'readContract').mockImplementation(async () => { throw new Error('rpc down') })
+      nonce(w)
+      // Sent, its answer lost: 35 of what is missing is it, and the prices could have done all of it.
+      w.withdraw(35, { state: 'failed', code: 'OWNER_TX_ERROR', block: undefined, safeNonce: '50' })
+      expect(await w.review({ stable: 665, each: 150, by: 0.8 })).toMatchObject(NOTHING)
+      expect(w.o.stopReport(w.acc)).toMatchObject({ shareBps: 6000, unread: { why: 'a withdrawal is on its way' } })
+      // Not short of anything: it has not left, and a rise is one.
+      const x = world()
+      await x.review(SETTLED)
+      const read = nonce(x)
+      x.withdraw(35, { state: 'failed', code: 'OWNER_TX_ERROR', block: undefined, safeNonce: '50' })
+      for (let i = 0; i < 2; i++) {
+        x.later()
+        expect((await x.review({ ...SETTLED, by: 1.1 })).stop).toEqual({ shareBps: 6000 })
+      }
+      expect(read).toHaveBeenCalled()
+      expect(x.high).toBeGreaterThan(1_010)
+      // Another operation of the owner is not a withdrawal: it holds nothing back.
+      const y = world()
+      await y.review(SETTLED)
+      nonce(y)
+      y.withdraw(35, { kind: 'exit' as never, state: 'failed', code: 'OWNER_TX_ERROR', block: undefined, safeNonce: '50' })
+      y.later()
+      expect(await y.review({ ...SETTLED, by: 0.8 })).toMatchObject({ stop: { shareBps: 4500, selling: true }, kind: 'reduce' })
+    } finally {
+      said.stop()
+    }
+  })
+
+  test('0.11, or 60, of the token of a pool nobody uses, or a position in it, with no TWAP of that pool: a fall is sold all the same', async () => {
+    const said = alerts()
+    try {
+      const sent = (w: W, usdt: number) => ({ ...w.seen({ ...SETTLED, by: 1 }).balances, USDT: raw(usdt) })
+      const gift = { tokenId: 9n, pool: STABLES.name, tickLower: -10, tickUpper: 10, liquidity: 1_000_000n, collectable0: 0n, collectable1: 0n, principalOwed0: 0n, principalOwed1: 0n, managed: false } as PositionObs
+      const gifts: ((w: W, x: Holds) => Partial<Observation>)[] = [
+        (w) => ({ balances: sent(w, 0.11) }),
+        (w) => ({ balances: sent(w, 60) }),
+        (w, x) => ({ positions: [...w.seen(x).positions, gift] }),
+      ]
+      for (const [i, extra] of gifts.entries()) {
+        const w = world()
+        await w.review(SETTLED, unpriced(w, SETTLED))
+        // The 60 are money the account has, so its fall is 60 less; until that shows, nothing is bought with them.
+        for (const [by, share, only] of [[0.8, 4500, i === 1], [0.3, i === 1 ? 1500 : 0, false]] as const) {
+          w.later()
+          const x = { ...SETTLED, by }
+          const a = await w.review(x, unpriced(w, x, extra(w, x)))
+          expect(a).toMatchObject({ stop: { selling: true }, kind: 'reduce' })
+          expect([w.book.share.bps, a.stop!.only === true]).toEqual([share, only])
+        }
+        expect(w.high).toBeCloseTo(1_000, 0)
+      }
+      // Its price comes and goes: neither is money that moved.
+      const y = world()
+      const holds = { balances: sent(y, 60) }
+      await y.review(SETTLED, holds)
+      for (let i = 0; i < 4; i++) {
+        y.later()
+        expect((await y.review(SETTLED, i % 2 ? holds : unpriced(y, SETTLED, holds))).stop).toEqual({ shareBps: 6000 })
+      }
+      expect([y.high, said.of().length]).toEqual([expect.closeTo(1_060, 0), 1])
+    } finally {
+      said.stop()
+    }
+  })
+
+  describe('what only a replay of the book could answer: it is lost, told, and somebody starts it again (SP-06)', () => {
+    const lost = async (w: W, x: Holds, why: string) => {
+      const a = await w.review(x)
+      expect(a).toMatchObject(NOTHING)
+      expect(w.o.stopReport(w.acc)).toMatchObject({ off: null, unread: { why: expect.stringContaining(why), lost: true } })
+      w.set({ ...STOP, rearmAt: Math.ceil(T0 + (w.block - B0) / 5) + 60 })
+      w.later(900)
+      const b = await w.review(x)
+      expect(b.stop?.only).toBeUndefined()
+      expect(w.high).toBeCloseTo(b.value!, 4)
+    }
+
+    test('a reorg takes back a deposit that prices moved with: no high is made up for it', async () => {
+      const said = alerts()
+      try {
+        for (const send of [(w: W) => w.deposit(1_000), (w: W) => w.send(1_000)]) {
+          const w = world()
+          await w.review(SETTLED)
+          w.later()
+          send(w)
+          const usdc = w.chain.logs.at(-1)!.address === address('USDC', baseRegistry)
+          await w.review({ ...SETTLED, ...(usdc ? { usdc: 1_000 } : { weth: 1_000 }) })
+          expect(w.high).toBeCloseTo(2_000, 0)
+          w.later()
+          await w.review({ ...SETTLED, ...(usdc ? { usdc: 1_000 } : { weth: 1_000 }), by: 0.7 })
+          w.chain.logs.length = 0
+          w.later(1, 1)
+          await lost(w, { ...SETTLED, by: 0.7 }, 'a reorg took back')
+          expect(said.of().filter((x) => x.includes('lost its high (a reorg took back'))).toHaveLength(usdc ? 1 : 2)
+        }
+      } finally {
+        said.stop()
+      }
+    })
+
+    test('one of less than the slack is undone as money that went out; a list that leaves one out while the money is there is no reorg', async () => {
+      const said = alerts()
+      try {
+        const w = world()
+        await w.review(SETTLED)
+        w.later()
+        w.deposit(5)
+        await w.review({ ...SETTLED, usdc: 5 })
+        w.chain.logs.length = 0
+        w.later()
+        expect((await w.review({ ...SETTLED, by: 0.8 })).share).toBe(4500)
+        expect(w.high).toBeCloseTo(1_000, 0)
+        expect(said.of()).toEqual([])
+        const x = world()
+        await x.review(SETTLED)
+        x.later()
+        x.deposit(500)
+        await x.review({ ...SETTLED, usdc: 500 })
+        const logs = x.chain.logs.splice(0)
+        x.later()
+        expect((await x.review({ ...SETTLED, usdc: 500 })).stop).toMatchObject({ only: true })
+        x.chain.logs.push(...logs)
+        // As any other surplus: an hour at most.
+        x.later(300, 3_700)
+        expect((await x.review({ ...SETTLED, usdc: 500 })).stop).toEqual({ shareBps: 6000 })
+        expect([x.acc.stop!.lost, x.high]).toEqual([undefined, expect.closeTo(1_500, 0)])
+      } finally {
+        said.stop()
+      }
+    })
+
+    test('one that a reorg only moves to a later block than this read waits for the read that has it', async () => {
+      const w = world()
+      await w.review(SETTLED)
+      w.later()
+      w.deposit(1_000)
+      await w.review({ ...SETTLED, usdc: 1_000 })
+      const { high } = w
+      w.later(1, 1)
+      w.chain.logs[0]!.blockNumber = BigInt(w.block + 5)
+      w.chain.head = w.block + 10
+      expect(await w.review({ ...SETTLED, by: 0.8 })).toMatchObject(NOTHING)
+      w.later(20)
+      expect((await w.review({ ...SETTLED, usdc: 1_000 })).share).toBe(6000)
+      expect(w.high).toBe(high)
+    })
+
+    test('everything out and money in, in one block: which was first decides if it is another account, and nobody knows', async () => {
+      const said = alerts()
+      try {
+        const down = async () => {
+          const w = world()
+          await w.review(SETTLED)
+          for (let i = 0; i < 2; i++) {
+            w.later()
+            await w.review({ ...SETTLED, by: 0.3 })
+          }
+          return { w, value: Number(w.book.last.value) / 1e6 }
+        }
+        const { w, value } = await down()
+        w.later()
+        w.deposit(value)
+        w.withdraw(value)
+        w.later()
+        await lost(w, { usdc: value }, 'whether it was emptied')
+        expect(said.of()).toContainEqual(expect.stringContaining('lost its high (whether it was emptied is not known): nothing is bought or sold until'))
+        // Some of it is the same answer in both orders.
+        const x = await down()
+        x.w.later()
+        x.w.deposit(x.value)
+        x.w.withdraw(x.value / 2)
+        x.w.later()
+        expect((await x.w.review({ stable: x.value * 1.5 })).share).toBe(0)
+        expect(x.w.high).toBeCloseTo(1_500, 0)
+      } finally {
+        said.stop()
+      }
+    })
+
+    test('rows that were joined are of the whole time they cover: a withdrawal inside of it may be before or after', async () => {
+      const said = alerts()
+      try {
+        const w = world()
+        await w.review(SETTLED)
+        const { value } = w.book.last
+        const from = w.block
+        // More rows than the file keeps, before and after everything went out.
+        for (let i = 0; i < 150; i++) w.deposit(2, { back: -10 })
+        w.later(20)
+        w.withdraw(Number(value) / 1e6)
+        for (let i = 0; i < 150; i++) w.deposit(2, { back: -20 })
+        w.later(FINAL + 100)
+        const found = w.chain.logs.map((l) => ({ txHash: l.transactionHash, block: String(l.blockNumber), amount: String(raw(2)) }))
+        w.acc.stop!.came = keptArrivals(w.acc.stop!, found)
+        expect(w.acc.stop!.came).toEqual([{ txHash: 'joined', block: String(from + 10), until: String(from + 40), amount: String(raw(600)) }])
+        w.chain.logs.length = 0
+        w.acc.depositsSeen = { safe: SAFE, block: String(w.block - FINAL) }
+        w.o.depositLooks.clear()
+        await lost(w, { usdc: 600 }, 'whether it was emptied')
+      } finally {
+        said.stop()
+      }
+    })
+  })
+
+  test('named, and its first reviews fail: reported as not read, told in half an hour across a restart, and it starts at the first whole one', async () => {
+    const said = alerts()
+    const logs = spyOn(console, 'log').mockImplementation(() => {})
+    const start = Date.now()
+    try {
+      const w = world()
+      await w.rounds(failed)
+      expect(w.o.stopReport(w.acc)).toMatchObject({ off: null, highUsdc: null, readAt: null, unread: { why: 'the account was not read (OBS_RPC_FAILED)' } })
+      expect(w.acc.stop!.on).toBeUndefined()
+      w.crash()
+      setSystemTime(new Date(start + 31 * 60_000))
+      await w.rounds(failed)
+      expect(said.of().filter((x) => x.includes('is not protecting this account'))).toHaveLength(1)
+      w.later()
+      expect((await w.review(SETTLED)).share).toBe(6000)
+      expect(w.o.stopReport(w.acc)).not.toHaveProperty('unread')
+      // One that nobody named keeps nothing, and one that is not on any more forgets it.
+      const x = world()
+      await x.rounds(failed)
+      x.flags.names = []
+      await x.review(SETTLED)
+      expect('stop' in x.acc).toBe(false)
+      await x.rounds(failed)
+      expect('stop' in x.acc).toBe(false)
+    } finally {
+      logs.mockRestore()
+      said.stop()
+      setSystemTime()
+    }
+  })
+
+  test('the reason changes at every review: since when it is not whole stays, and each kind is told once', async () => {
+    const said = alerts()
+    const start = Date.now()
+    try {
+      const w = world()
+      await w.review(SETTLED)
+      const since: string[] = []
+      for (let i = 0; i < 40; i++) {
+        setSystemTime(new Date(start + i * 60_000))
+        w.later()
+        w.chain.fails = i % 2 === 1
+        await w.review(SETTLED, i % 2 ? {} : { vaults: [] as never, vaultsUnread: [VAULT] as never })
+        since.push((w.o.stopReport(w.acc) as { unread: { since: string } }).unread.since)
+      }
+      expect(new Set(since)).toEqual(new Set([new Date(start).toISOString()]))
+      expect(said.of()).toEqual([expect.stringContaining('buys nothing since'), expect.stringContaining('is not protecting this account')])
+      w.chain.fails = false
+      w.later()
+      await w.review(SETTLED)
+      expect(w.o.stopReport(w.acc)).not.toHaveProperty('unread')
+    } finally {
+      said.stop()
+      setSystemTime()
+    }
+  })
+
+  test('one that waits for a person asks for no full review at every tick, until there is something to do', async () => {
+    const said = alerts()
+    try {
+      const runner = { engine: { journal: { live: null, ops: [] }, cfg: {} } }
+      const w = world()
+      await w.review(SETTLED)
+      w.acc.stop!.book = undefined
+      w.later()
+      await w.review(SETTLED)
+      expect(w.acc.stop!.unread).toBeDefined()
+      expect(w.loop.reviewOpen(w.acc, runner)).toBe(false)
+      w.set({ ...STOP, rearmAt: T0 + 3_600 })
+      expect(w.loop.reviewOpen(w.acc, runner)).toBe(true)
+      const x = world()
+      await x.review(SETTLED)
+      x.flags.known = false
+      x.later()
+      await x.review(SETTLED)
+      expect(x.acc.stop!.unread).toBeDefined()
+      expect(x.loop.reviewOpen(x.acc, runner)).toBe(false)
+      x.flags.known = true
+      expect(x.loop.reviewOpen(x.acc, runner)).toBe(true)
+    } finally {
+      said.stop()
+    }
+  })
+
+  test('two accounts held under different rules: each its own policy, the same object at every review', async () => {
+    const w = world()
+    await w.review(SETTLED)
+    w.flags.known = false
+    const other = { ...w.acc, accountKey: `${KEY}x`, stop: { ...w.acc.stop!, rule: { ...STOP, floorBps: 9_000 } } } as AccountState
+    const [a, b] = [w.operator.enginePolicyOf(w.acc), w.operator.enginePolicyOf(other)]
+    expect([a.stop!.floorBps, b.stop!.floorBps]).toEqual([8_500, 9_000])
+    expect(w.operator.enginePolicyOf(w.acc)).toBe(a)
+    expect(w.operator.enginePolicyOf(other)).toBe(b)
+  })
+
+  test('a deposit found final while a review reads is counted by that review: the look writes in the same record', async () => {
+    const w = world()
+    await w.review(SETTLED)
+    w.later()
+    w.deposit(500)
+    w.later(FINAL + 100)
+    const at = w.acc.stop
+    const a = await w.review({ ...SETTLED, usdc: 500 })
+    expect(at!.came).toHaveLength(1)
+    expect(a.stop).toEqual({ shareBps: 6000 })
+    expect(w.high).toBeCloseTo(1_500, 0)
+  })
+
+  test("the owner's withdrawal and Stop wait for the review that is reading, and what the stop asks in it has an end", async () => {
+    const w = ownerWorld(10_000_000n, { v8Policy: conservadorLiveV8, settings: { forAccount: () => ({ settings: { ...DEFAULT_ENGINE_SETTINGS, stop: STOP }, versionId: 1, source: 'd1', override: [], accountCapUsdc: null }) } as never, opsScopedFlags: () => ({ automatic_stop: ['k'] }) })
+    w.chain.deployed = true
+    const o = w.op as unknown as { account(c: typeof ctx): { acc: AccountState }; lock(k: string): { run<T>(f: () => Promise<T>): Promise<T> }; stopForReview(a: AccountState, x: Observation): Promise<unknown> }
+    const { acc } = o.account(ctx)
+    Object.assign(acc, { policyId: conservadorLiveV8.policyId, grants: [{ name: 'enter-swap', permissionId: `0x${'aa'.repeat(32)}`, grant: {} as never }] })
+    const asked: string[] = []
+    const never = (what: string) => () => (asked.push(what), new Promise(() => {}))
+    Object.assign(o, { holdDepositWaitMs: 60, watchDeposits: never('deposits'), safeAt: never('nonce') })
+    // As the loop does, in the turn of the account.
+    const review = () => o.lock('k').run(() => o.stopForReview(acc, world().seen(SETTLED)))
+    const [first, plan] = await Promise.all([review(), quiet(() => w.op.prepareTransfer(ctx, { to: TO, amountUsdc: '3000000' }))])
+    expect([first, asked]).toEqual([null, ['deposits', 'nonce']])
+    const [, sent] = await Promise.all([review(), quiet(() => w.op.submit(ctx, 'transfer', sign(plan.out.ownerTx)))])
+    expect(sent.out).toMatchObject({ kind: 'transfer', state: 'confirmed' })
+    const [, tx] = await Promise.all([review(), w.op.prepareStop(ctx)])
+    const [, stopped] = await Promise.all([review(), quiet(() => w.op.submit(ctx, 'stop', sign(tx)))])
+    expect(stopped.out).toMatchObject({ kind: 'exit', state: 'confirmed' })
+    expect([acc.active, acc.stop]).toEqual([false, undefined])
   })
 })
