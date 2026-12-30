@@ -3,13 +3,13 @@
 // uses and upserts account_snapshot_latest, account_daily (#136) and the position-level yield tables (#129).
 // Behind the `yield_ledger` ops flag (D1, set from /ops; apps/mamoru-app/src/worker.ts `scheduled`, off by default).
 import { metricsSignature } from '@mamoru/operator-auth'
-import type { Db, DbValue } from './env.ts'
+import type { Db, DbStatement, DbValue } from './env.ts'
 import { writeIncome, type AccountVaultWire, type IncomeEventWire } from './income-ledger.ts'
 import { writeSavings } from './savings-ledger.ts'
 import { HOLD_SAMPLE, type AccountSavings } from '@mamoru/domain'
-import { writeFlows, type FlowWire } from './flows-ledger.ts'
+import { flowStatements, writeFlows, type FlowWire } from './flows-ledger.ts'
 import { writePrincipal, type AccountPrincipalWire } from './principal-ledger.ts'
-import { writeCover, type FlowCoverWire } from './flow-cover.ts'
+import { coverStatement, writeCover, type FlowCoverWire } from './flow-cover.ts'
 
 export type OperatorFetch = (input: string, init: RequestInit) => Promise<Response>
 
@@ -201,12 +201,14 @@ export type AccountReceipt = { collectedUsd?: number; gasWei?: string }
  * fills those columns with writeReceipts instead, from the operator's per-day totals on the snapshot.
  * Returns how many safes were written and how many had no matching account (not written, not an error).
  */
-export async function writeAccountSnapshot(db: Db, snapshot: SnapshotWire, now: Date, receipts: Map<string, AccountReceipt> = new Map()): Promise<{ written: number; unmatched: number; failed: number }> {
+export async function writeAccountSnapshot(db: Db, snapshot: SnapshotWire, now: Date, receipts: Map<string, AccountReceipt> = new Map(), together = false): Promise<{ written: number; unmatched: number; failed: number; committed?: Set<string> }> {
   const day = dayOf(snapshot.readAt)
   let written = 0
   let unmatched = 0
   let failed = 0
   let lastError: unknown
+  // The Safes whose flows and cover were committed with their snapshot (only with `together`): the separate flows writer leaves them out.
+  const committed = new Set<string>()
   for (const safe of snapshot.safes) {
     // otto/mamoru#589: one account whose write fails is logged and skipped; it never stops the others' rows for the day.
     try {
@@ -220,7 +222,7 @@ export async function writeAccountSnapshot(db: Db, snapshot: SnapshotWire, now: 
   }
   // Every account failed (D1 down, a schema change): the pull fails as before, so the cron reports it.
   if (failed > 0 && written === 0) throw lastError
-  return { written, unmatched, failed }
+  return { written, unmatched, failed, ...(together ? { committed } : {}) }
 
   async function writeSafeSnapshot(safe: SnapshotWire['safes'][number]): Promise<boolean> {
     const account = await resolveAccount(db, snapshot.chainId, safe.safe)
@@ -234,29 +236,27 @@ export async function writeAccountSnapshot(db: Db, snapshot: SnapshotWire, now: 
       ...(p.value0Usdc !== undefined && p.value1Usdc !== undefined ? { value0Usdc: p.value0Usdc, value1Usdc: p.value1Usdc } : {}),
     })))
     const tokensJson = safe.tokensUsdc ? JSON.stringify(safe.tokensUsdc) : null
+    // With `together` a read of an older block never takes the place of a newer one (two Workers on one D1, a pull that ends late).
     const latestSql = (tokens: boolean) => `INSERT INTO account_snapshot_latest (chain_id, address, account_key, env, block, read_at, deployed, idle_usdc, lp_usdc, fees_usdc, owed_usdc, total_usdc, positions_json, updated_at${tokens ? ', tokens_json' : ''})
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${tokens ? ', ?' : ''})
          ON CONFLICT(chain_id, address) DO UPDATE SET
            account_key = excluded.account_key, env = excluded.env, block = excluded.block, read_at = excluded.read_at, deployed = excluded.deployed,
            idle_usdc = excluded.idle_usdc, lp_usdc = excluded.lp_usdc, fees_usdc = excluded.fees_usdc, owed_usdc = excluded.owed_usdc,
-           total_usdc = excluded.total_usdc, positions_json = excluded.positions_json, updated_at = excluded.updated_at${tokens ? ', tokens_json = excluded.tokens_json' : ''}`
+           total_usdc = excluded.total_usdc, positions_json = excluded.positions_json, updated_at = excluded.updated_at${tokens ? ', tokens_json = excluded.tokens_json' : ''}${together ? ' WHERE excluded.block >= account_snapshot_latest.block' : ''}`
     const latestValues = [snapshot.chainId, address, accountKey, env, Number(snapshot.block), snapshot.readAt, safe.deployed ? 1 : 0, Number(safe.idleUsdc), Number(safe.lpUsdc), Number(safe.feesUsdc), Number(safe.owedUsdc), Number(safe.totalUsdc), positionsJson, now.toISOString()]
     // A Worker running before the A1-D2 migration writes the row without tokens_json instead of failing the pull.
-    try {
-      await db.prepare(latestSql(true)).bind(...latestValues, tokensJson).run()
-    } catch (e) {
-      if (!/no such column|has no column/i.test(e instanceof Error ? e.message : String(e))) throw e
-      await db.prepare(latestSql(false)).bind(...latestValues).run()
+    const latestRun = async () => {
+      try {
+        await db.prepare(latestSql(true)).bind(...latestValues, tokensJson).run()
+      } catch (e) {
+        if (!/no such column|has no column/i.test(e instanceof Error ? e.message : String(e))) throw e
+        await db.prepare(latestSql(false)).bind(...latestValues).run()
+      }
     }
-
-    if (leftEmpty(safe)) return true
-
     const receipt = receipts.get(accountKey)
     // collected/gas fall back to yield_ledger_account_receipts: a row created after that day's receipt was delivered
     // (an account stopped, then restarted the same day) still carries it; writeReceipts skips an unchanged day.
-    await db
-      .prepare(
-        `INSERT INTO account_daily (day, chain_id, address, account_key, env, block_open, block_close, total_open_usdc, total_close_usdc, idle_close_usdc, lp_close_usdc, fees_open_usdc, fees_close_usdc, collected_usdc, gas_paid_wei)
+    const dailySql = `INSERT INTO account_daily (day, chain_id, address, account_key, env, block_open, block_close, total_open_usdc, total_close_usdc, idle_close_usdc, lp_close_usdc, fees_open_usdc, fees_close_usdc, collected_usdc, gas_paid_wei)
          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
            COALESCE(?, (SELECT r.collected_usdc FROM yield_ledger_account_receipts r WHERE r.day = ? AND r.chain_id = ? AND r.address = ?)),
            COALESCE(?, (SELECT r.gas_paid_wei FROM yield_ledger_account_receipts r WHERE r.day = ? AND r.chain_id = ? AND r.address = ?))
@@ -266,11 +266,85 @@ export async function writeAccountSnapshot(db: Db, snapshot: SnapshotWire, now: 
            env = excluded.env, block_close = excluded.block_close, total_close_usdc = excluded.total_close_usdc, idle_close_usdc = excluded.idle_close_usdc,
            lp_close_usdc = excluded.lp_close_usdc, fees_close_usdc = excluded.fees_close_usdc,
            collected_usdc = COALESCE(excluded.collected_usdc, account_daily.collected_usdc),
-           gas_paid_wei = COALESCE(excluded.gas_paid_wei, account_daily.gas_paid_wei)`,
-      )
-      .bind(day, snapshot.chainId, address, accountKey, env, Number(snapshot.block), Number(snapshot.block), Number(safe.totalUsdc), Number(safe.totalUsdc), Number(safe.idleUsdc), Number(safe.lpUsdc), Number(safe.feesUsdc), Number(safe.feesUsdc), receipt?.collectedUsd ?? null, day, snapshot.chainId, address, receipt?.gasWei ?? null, day, snapshot.chainId, address, Date.parse(`${day}T00:00:00.000Z`) + 86_400_000)
-      .run()
+           gas_paid_wei = COALESCE(excluded.gas_paid_wei, account_daily.gas_paid_wei)${together ? ' WHERE excluded.block_close >= account_daily.block_close' : ''}`
+    const dailyValues = [day, snapshot.chainId, address, accountKey, env, Number(snapshot.block), Number(snapshot.block), Number(safe.totalUsdc), Number(safe.totalUsdc), Number(safe.idleUsdc), Number(safe.lpUsdc), Number(safe.feesUsdc), Number(safe.feesUsdc), receipt?.collectedUsd ?? null, day, snapshot.chainId, address, receipt?.gasWei ?? null, day, snapshot.chainId, address, Date.parse(`${day}T00:00:00.000Z`) + 86_400_000]
+
+    if (together) return await writeTogether()
+
+    await latestRun()
+    if (leftEmpty(safe)) return true
+    await db.prepare(dailySql).bind(...dailyValues).run()
     return true
+
+    /**
+     * otto/mamoru#633, flag `ledger_together`: this account's snapshot (latest block), its day row, the movements D1 does not hold yet and
+     * the operator's cover are one D1 batch (a transaction): a reader sees all of one read or none, and a cover is never seen before the
+     * value it is held to, nor movements before the value that holds them (a deposit the value lacks would read as a loss). Each upsert
+     * takes only a block that is not older than the row's. Over 800 new movements: value and day first (the cover is behind then, so
+     * the figure is partial), then the movements, then the cover. A failure of the movements or the cover leaves value and day written,
+     * as the writer that was, says so, and leaves the Safe to the separate writer.
+     */
+    async function writeTogether(): Promise<boolean> {
+      const lc = (r: { safe?: unknown }) => (typeof r.safe === 'string' ? r.safe.toLowerCase() : '')
+      const rec = (snapshot.receipts ?? []).find((r) => lc(r) === address)
+      let moves: DbStatement[] = []
+      let cover: DbStatement | null = null
+      let planned = true
+      try {
+        if (rec?.flows?.length || rec?.cover) {
+          // Oldest first: a long history that goes in chunks goes in the order it happened.
+          moves = await flowStatements(db, snapshot.chainId, accountKey, [...(rec.flows ?? [])].sort((a, b) => a.t - b.t), now)
+          cover = coverStatement(db, snapshot.chainId, accountKey, rec, now, true)
+        }
+      } catch (e) {
+        planned = false
+        console.error('yield-ledger: movements and cover not written with the snapshot', e instanceof Error ? e.message : String(e))
+      }
+      const valueAndDay = (tokens: boolean): DbStatement[] => [
+        tokens ? db.prepare(latestSql(true)).bind(...latestValues, tokensJson) : db.prepare(latestSql(false)).bind(...latestValues),
+        ...(leftEmpty(safe) ? [] : [db.prepare(dailySql).bind(...dailyValues)]),
+      ]
+      // The A1-D2 fallback as before: without tokens_json when the column is not there.
+      const run = async (rest: DbStatement[]): Promise<void> => {
+        try {
+          await db.batch([...valueAndDay(true), ...rest])
+        } catch (e) {
+          if (!/no such column|has no column/i.test(e instanceof Error ? e.message : String(e))) throw e
+          await db.batch([...valueAndDay(false), ...rest])
+        }
+      }
+      const LIMIT = 800
+      if (planned && moves.length > LIMIT) {
+        try {
+          await run([])
+          for (let i = 0; i < moves.length; i += LIMIT) await db.batch(moves.slice(i, i + LIMIT))
+          if (cover) await db.batch([cover])
+          committed.add(address)
+        } catch (e) {
+          // Value and day are in (the first batch): what failed after is left to the separate writer, as before.
+          if (!(await latestIs())) throw e
+          console.error('yield-ledger: movements and cover not written with the snapshot', e instanceof Error ? e.message : String(e))
+        }
+        return true
+      }
+      if (planned) {
+        try {
+          await run([...moves, ...(cover ? [cover] : [])])
+          committed.add(address)
+          return true
+        } catch (e) {
+          console.error('yield-ledger: movements and cover not written with the snapshot', e instanceof Error ? e.message : String(e))
+        }
+      }
+      // The movements or the cover could not go in: value and day alone, as the writer that was (a failure here is the pull's, as before).
+      await run([])
+      return true
+    }
+    /** Whether the value of this read is in (a late failure after the first batch of a long history leaves it there). */
+    async function latestIs(): Promise<boolean> {
+      const row = await db.prepare('SELECT block FROM account_snapshot_latest WHERE chain_id = ? AND address = ?').bind(snapshot.chainId, address).first<{ block: number }>()
+      return !!row && row.block >= Number(snapshot.block)
+    }
   }
 }
 
@@ -522,21 +596,30 @@ export async function writeReceipts(db: Db, snapshot: SnapshotWire, now: Date): 
 }
 
 /** One cron tick: pull the operator's snapshot and write everything it can. No-op, never throws, when the operator answers nothing (loop off, not reachable, or no read yet). */
-export async function pullYieldLedger(db: Db, operatorUrl: string, operatorSecret: string, fetcher: OperatorFetch, now: Date): Promise<{ accounts: number; positions: number } | null> {
+export async function pullYieldLedger(db: Db, operatorUrl: string, operatorSecret: string, fetcher: OperatorFetch, now: Date, together = false): Promise<{ accounts: number; positions: number } | null> {
   const read = await fetchSnapshot(operatorUrl, operatorSecret, fetcher)
   if (!read) return null
-  const accounts = await writeAccountSnapshot(db, read, now)
+  const accounts = await writeAccountSnapshot(db, read, now, new Map(), together)
   const snapshot = withoutLeft(read)
   const positions = await writeYieldLedger(db, snapshot, now)
   await writeWorkedSamples(db, snapshot, now)
   await writeReceipts(db, snapshot, now)
   await writeIncomeSafely(db, snapshot, now)
-  await writeFlowsSafely(db, snapshot, now)
+  await writeFlowsSafely(db, withoutCommitted(snapshot, accounts.committed ?? new Set()), now)
   await writePrincipalSafely(db, snapshot, now)
   await writeStatsFactsSafely(db, snapshot, now)
   await writeSavingsSafely(db, snapshot, now)
   return { accounts: accounts.written, positions: positions.written }
 }
+
+/**
+ * With `ledger_together` the flows and cover of a Safe whose snapshot was written are already in D1, in the batch of that snapshot: only
+ * the receipts of Safes whose movements were really committed are left out of the separate writer (a failure puts the Safe back in it, a Safe the
+ * operator reads flows for and no longer snapshots was never in it). `withoutLeft` takes out Safes only, never receipts, so the batch reads the
+ * same receipts the separate writer did.
+ */
+const withoutCommitted = (snapshot: SnapshotWire, committed: ReadonlySet<string>): SnapshotWire =>
+  committed.size === 0 ? snapshot : { ...snapshot, receipts: (snapshot.receipts ?? []).filter((r) => !(typeof r.safe === 'string' && committed.has(r.safe.toLowerCase()))) }
 
 /** otto/mamoru#519: principal moves (principal-ledger.ts); a failure (the tables not migrated yet) is logged and leaves the rest written. */
 async function writePrincipalSafely(db: Db, snapshot: SnapshotWire, now: Date): Promise<void> {
@@ -595,15 +678,15 @@ async function writeFlowsSafely(db: Db, snapshot: SnapshotWire, now: Date): Prom
  * registry. Only the hold-value yield ledger (writeYieldLedger) is Base-bound and stays on `pullYieldLedger`. Null
  * when the operator answers nothing (loop off, 404, not reachable) or answers for another chain than `chainId`.
  */
-export async function pullWorkedSamples(db: Db, chainId: number, operatorUrl: string, operatorSecret: string, fetcher: OperatorFetch, now: Date): Promise<{ accounts: number; rows: number } | null> {
+export async function pullWorkedSamples(db: Db, chainId: number, operatorUrl: string, operatorSecret: string, fetcher: OperatorFetch, now: Date, together = false): Promise<{ accounts: number; rows: number } | null> {
   const read = await fetchSnapshot(operatorUrl, operatorSecret, fetcher)
   if (!read || read.chainId !== chainId) return null
-  await writeAccountSnapshot(db, read, now)
+  const written = await writeAccountSnapshot(db, read, now, new Map(), together)
   const snapshot = withoutLeft(read)
   const samples = await writeWorkedSamples(db, snapshot, now)
   await writeReceipts(db, snapshot, now)
   await writeIncomeSafely(db, snapshot, now)
-  await writeFlowsSafely(db, snapshot, now)
+  await writeFlowsSafely(db, withoutCommitted(snapshot, written.committed ?? new Set()), now)
   await writeStatsFactsSafely(db, snapshot, now)
   return samples
 }

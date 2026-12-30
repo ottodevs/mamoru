@@ -2,7 +2,7 @@
 // complete net deposited. Writer: one row per chain and account, replaced on every pull. Reader: coverComplete, used by
 // value-series.ts. When in doubt the answer is partial: a reader shows n/a then, never a baseline that can claim a
 // false gain.
-import type { Db } from './env.ts'
+import type { Db, DbStatement } from './env.ts'
 import type { FlowWire } from './flows-ledger.ts'
 
 export type FlowCoverWire = { from: number; through?: number; open: string[]; mints: { block: number; t: number; usdc: string }[] }
@@ -19,6 +19,19 @@ function valid(c: FlowCoverWire | undefined): c is FlowCoverWire {
 
 /** The flows writeFlows stores (flows-ledger.ts): a dated row, in/out with a positive amount, gap with none. */
 const storable = (f: FlowWire) => Number.isFinite(f.t) && typeof f.usdc === 'string' && /^\d+$/.test(f.usdc) && (f.kind === 'gap' ? BigInt(f.usdc) === 0n : (f.kind === 'in' || f.kind === 'out') && BigInt(f.usdc) > 0n)
+
+/** The same upsert for the writer behind `ledger_together`: a cover of an older block never takes the place of a newer one (otto/mamoru#633). */
+const UPSERT_FORWARD = `${UPSERT} WHERE COALESCE(excluded.through_block, -1) >= COALESCE(account_flow_cover.through_block, -1)`
+
+/**
+ * The cover row of one account as a statement, or null when it is not to be written: a malformed cover, or one whose flows writeFlows
+ * would skip (it would vouch for a flow D1 does not hold): the row left behind falls behind the next read and reads as partial.
+ */
+export function coverStatement(db: Db, chainId: number, accountKey: string, r: { cover?: FlowCoverWire; flows?: FlowWire[] }, now: Date, forward = false): DbStatement | null {
+  if (!valid(r.cover) || !(r.flows ?? []).every(storable)) return null
+  const c = r.cover
+  return db.prepare(forward ? UPSERT_FORWARD : UPSERT).bind(chainId, accountKey, c.from, c.through ?? null, JSON.stringify(c.open), JSON.stringify(c.mints), now.toISOString())
+}
 
 /** Replaces the cover row of every account of the snapshot that carries one. Call only after its flows were written. */
 export async function writeCover(db: Db, snapshot: { chainId: number; receipts?: { safe: string; cover?: FlowCoverWire; flows?: FlowWire[] }[] }, now: Date, resolve: Resolve): Promise<number> {

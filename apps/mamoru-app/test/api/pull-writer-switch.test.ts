@@ -1,0 +1,343 @@
+import { describe, expect, test } from 'bun:test'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { memoryD1 } from './d1.ts'
+import { pullYieldLedger, type OperatorFetch, type SafeWire, type SnapshotWire } from '../../src/api/yield-ledger.ts'
+
+// otto/mamoru#633: the writer that puts an account's snapshot, day row, flows and cover in one batch is behind the ops flag
+// `ledger_together`. OFF it is exactly the writer that was: statement by statement, same SQL, same values, same order.
+
+const CHAIN = 8453
+const DAY = new Date().toISOString().slice(0, 10)
+const SAFE = '0x00000000000000000000000000000000000000b1'
+const KEY = 'acct-writer'
+const at = (hhmm: string) => `${DAY}T${hhmm}:00.000Z`
+const t = (hhmm: string) => Date.parse(at(hhmm)) / 1000
+const USDC = 1_000_000
+
+export function seed() {
+  const db = memoryD1()
+  db.raw.exec(`INSERT INTO users (user_id, email, created_at) VALUES ('u1', 'a@example.com', '2026-10-01T00:00:00.000Z')`)
+  db.raw.exec(`INSERT INTO accounts (account_key, user_id, chain_id, address, owners_json, passkey_credential_id, passkey_x, passkey_y, salt_nonce, policy_version, created_at) VALUES ('${KEY}', 'u1', ${CHAIN}, '${SAFE}', '[]', 'c', '0x1', '0x2', '1', 'v1', '2026-10-01T00:00:00.000Z')`)
+  return db
+}
+const safe = (totalUsd: number, over: Partial<SafeWire> = {}): SafeWire => ({ accountKey: 'acct', safe: SAFE, active: true, armed: false, deployed: true, eth: '0', tokens: {}, positions: [], idleUsdc: String(totalUsd * USDC), lpUsdc: '0', feesUsdc: '0', owedUsdc: '0', totalUsdc: String(totalUsd * USDC), ...over })
+type Flow = { id: string; t: number; kind: 'in' | 'out'; usdc: string }
+export function pull(block: number, readAt: string, totalUsd: number, flows: Flow[], through: number | undefined = block, over: Partial<SnapshotWire> = {}): SnapshotWire {
+  return { chainId: CHAIN, block: String(block), readAt, pools: {}, safes: [safe(totalUsd)], calls: 1, lastError: null, receipts: [{ safe: SAFE, days: [], flows, cover: { from: 900, through, open: [], mints: [] } }], ...over }
+}
+export const fetcher = (body: unknown): OperatorFetch => async () => new Response(JSON.stringify(body), { status: 200 })
+export const flowA: Flow = { id: 'in:0xa:0', t: t('08:00'), kind: 'in', usdc: String(100 * USDC) }
+export const flowB: Flow = { id: 'in:0xb:0', t: t('10:30'), kind: 'in', usdc: String(50 * USDC) }
+
+type Rec = { sql: string; values: unknown[] }
+/** Every statement a pull sends, in order: one by one, and the batches with their statements together. */
+export function recording(db: ReturnType<typeof memoryD1>) {
+  const log: (Rec | { batch: Rec[] })[] = []
+  const prepare = db.prepare
+  db.prepare = (sql: string) => {
+    const st = prepare(sql)
+    const bind = st.bind.bind(st)
+    st.bind = (...values) => {
+      const b = bind(...values) as ReturnType<typeof bind> & { rec: Rec }
+      b.rec = { sql: sql.replace(/\s+/g, ' ').trim(), values }
+      for (const k of ['run', 'first', 'all'] as const) {
+        const orig = b[k].bind(b) as (...a: unknown[]) => Promise<unknown>
+        ;(b as unknown as Record<string, unknown>)[k] = async (...a: unknown[]) => {
+          log.push(b.rec)
+          return orig(...a)
+        }
+      }
+      return b
+    }
+    return st
+  }
+  const batch = db.batch
+  db.batch = async (s) => {
+    log.push({ batch: s.map((x) => (x as unknown as { rec: Rec }).rec) })
+    return batch(s)
+  }
+  return log
+}
+/** The log with today's date and its derived times turned into names, so that it is the same every day. */
+export const stable = (log: unknown) => JSON.parse(JSON.stringify(log).replaceAll(DAY, '<DAY>').replaceAll(String(Date.parse(`${DAY}T00:00:00.000Z`) + 86_400_000), '"<DAY_END_MS>"'))
+
+const GOLDEN = new URL('./golden/pull-writer-off.json', import.meta.url).pathname
+
+describe('the switch OFF is the writer that was', () => {
+  test('a pull with flows and a cover sends the same statements, in the same order, with the same values', async () => {
+    const db = seed()
+    const log = recording(db)
+    await pullYieldLedger(db, 'http://op', 's', fetcher(pull(1000, at('09:00'), 100, [flowA])), new Date(`${DAY}T09:00:05Z`))
+    const now = stable(log)
+    // Made once from the writer as it stood on main before this change (a4d45ae63); it never changes with this change.
+    if (!existsSync(GOLDEN) && process.env.MAKE_GOLDEN === '1') writeFileSync(GOLDEN, JSON.stringify(now, null, 1))
+    expect(now).toEqual(JSON.parse(readFileSync(GOLDEN, 'utf8')))
+  })
+})
+
+const rows = (db: ReturnType<typeof memoryD1>) => ({
+  latest: db.raw.query('SELECT chain_id, address, account_key, block, read_at, total_usdc FROM account_snapshot_latest').all(),
+  daily: db.raw.query('SELECT day, block_open, block_close, total_close_usdc FROM account_daily').all(),
+  flows: db.raw.query('SELECT flow_id, kind, t_s, usd FROM account_flows ORDER BY flow_id').all(),
+  cover: db.raw.query('SELECT from_block, through_block, open_json FROM account_flow_cover').all(),
+})
+const NOW = new Date()
+const ON = true
+
+describe('the switch ON: value, day row, movements and cover in one batch, never an older block', () => {
+  test('the rows it leaves are the rows the writer that was leaves', async () => {
+    const off = seed()
+    const on = seed()
+    const body = pull(1000, at('09:00'), 100, [flowA, flowB])
+    await pullYieldLedger(off, 'http://op', 's', fetcher(body), NOW)
+    await pullYieldLedger(on, 'http://op', 's', fetcher(body), NOW, ON)
+    expect(rows(on)).toEqual(rows(off))
+    expect(rows(on).cover).toHaveLength(1)
+  })
+
+  test('one pull is one batch per account: the snapshot, the day row, the new movements and the cover', async () => {
+    const db = seed()
+    const log = recording(db)
+    await pullYieldLedger(db, 'http://op', 's', fetcher(pull(1000, at('09:00'), 100, [flowA, flowB])), NOW, ON)
+    const batches = log.filter((x): x is { batch: Rec[] } => 'batch' in x).map((b) => b.batch.map((s) => s.sql.slice(12, 40)))
+    const together = batches.find((b) => b.some((s) => /account_snapshot_latest/.test(s)))!
+    expect(together.join('|')).toMatch(/account_snapshot_latest.*account_daily.*account_flows.*account_flows.*account_flow_cover/)
+    // The separate writer has nothing left to do for it: no second flows insert, no second cover upsert.
+    expect(batches.filter((b) => b.some((s) => /account_flow_cover|account_flows/.test(s)))).toHaveLength(1)
+  })
+
+  test('an older block never takes the place of a newer one: value, day row and cover stay', async () => {
+    const db = seed()
+    await pullYieldLedger(db, 'http://op', 's', fetcher(pull(600, at('09:05'), 150, [flowA, flowB])), NOW, ON)
+    await pullYieldLedger(db, 'http://op', 's', fetcher(pull(500, at('09:00'), 100, [flowA])), NOW, ON)
+    expect(db.raw.query('SELECT block, total_usdc FROM account_snapshot_latest').all()).toEqual([{ block: 600, total_usdc: 150 * USDC }])
+    expect(db.raw.query('SELECT block_close, total_close_usdc FROM account_daily').all()).toEqual([{ block_close: 600, total_close_usdc: 150 * USDC }])
+    expect(db.raw.query('SELECT through_block FROM account_flow_cover').all()).toEqual([{ through_block: 600 }])
+    // The same block again, and a newer one, do take their place.
+    await pullYieldLedger(db, 'http://op', 's', fetcher(pull(700, at('09:10'), 160, [flowA, flowB], 700)), NOW, ON)
+    expect(db.raw.query('SELECT block FROM account_snapshot_latest').all()).toEqual([{ block: 700 }])
+    expect(db.raw.query('SELECT through_block FROM account_flow_cover').all()).toEqual([{ through_block: 700 }])
+  })
+
+  /** A D1 that refuses a batch, at the batch (inside db.batch, after every bind) and not at the bind. */
+  function refusing(db: ReturnType<typeof memoryD1>, when: (sqls: string[]) => boolean) {
+    const batch = db.batch
+    db.batch = async (s) => {
+      const sqls = s.map((x) => ((x as unknown as { rec?: { sql: string } }).rec?.sql ?? ''))
+      if (when(sqls)) throw new Error('D1 refused the batch')
+      return batch(s)
+    }
+  }
+  const withRec = (db: ReturnType<typeof memoryD1>) => recording(db)
+
+  test('the cover (or the movements) cannot go in: value and day row are written as before, the Safe goes to the separate writer, and it says so', async () => {
+    const db = seed()
+    withRec(db)
+    // The combined batch is refused; the separate writer's cover batch too (the table is "down"): flows go in, the cover does not.
+    refusing(db, (s) => s.some((q) => /account_flow_cover/.test(q)))
+    const errors: string[] = []
+    const err = console.error
+    console.error = (...a: unknown[]) => void errors.push(a.join(' '))
+    try {
+      await pullYieldLedger(db, 'http://op', 's', fetcher(pull(1000, at('09:00'), 100, [flowA])), NOW, ON)
+    } finally {
+      console.error = err
+    }
+    const r = rows(db)
+    expect(r.latest).toHaveLength(1)
+    expect(r.daily).toHaveLength(1)
+    expect(r.flows).toHaveLength(1) // the separate writer's flows
+    expect(r.cover).toHaveLength(0) // partial: never a cover without its flows being whole
+    expect(errors.join('\n')).toContain('movements and cover not written with the snapshot')
+  })
+
+  test('only the combined batch is refused: the separate writer then writes the movements and the cover', async () => {
+    const db = seed()
+    withRec(db)
+    let first = true
+    refusing(db, (s) => {
+      const combined = s.some((q) => /account_snapshot_latest/.test(q)) && s.some((q) => /account_flow_cover/.test(q))
+      if (combined && first) {
+        first = false
+        return true
+      }
+      return false
+    })
+    const err = console.error
+    console.error = () => undefined
+    try {
+      await pullYieldLedger(db, 'http://op', 's', fetcher(pull(1000, at('09:00'), 100, [flowA])), NOW, ON)
+    } finally {
+      console.error = err
+    }
+    expect(rows(db)).toEqual(rows((await (async () => { const d = seed(); await pullYieldLedger(d, 'http://op', 's', fetcher(pull(1000, at('09:00'), 100, [flowA])), NOW); return d })())))
+  })
+
+  test('the cover table missing, a movement with no id, a receipts entry with no safe: value and day written, nothing thrown', async () => {
+    const db = seed()
+    db.raw.exec('DROP TABLE account_flow_cover')
+    const bad = pull(1000, at('09:00'), 100, [flowA, { ...flowB, id: undefined as unknown as string }])
+    ;(bad.receipts as unknown[]).push({ days: [] })
+    const err = console.error
+    console.error = () => undefined
+    try {
+      // A receipts entry with no safe fails the later receipts writer, as it always did (the pull throws); value and day are in by then.
+      await pullYieldLedger(db, 'http://op', 's', fetcher(bad), NOW, ON).catch(() => undefined)
+    } finally {
+      console.error = err
+    }
+    expect(db.raw.query('SELECT COUNT(*) AS n FROM account_snapshot_latest').get()).toEqual({ n: 1 })
+    expect(db.raw.query('SELECT COUNT(*) AS n FROM account_daily').get()).toEqual({ n: 1 })
+  })
+
+  test('over 800 new movements: value and day first, then the movements, then the cover; a failure on the way leaves value and day', async () => {
+    const db = seed()
+    const log = recording(db)
+    const many: Flow[] = Array.from({ length: 1700 }, (_, i) => ({ id: `in:m:${i}`, t: t('08:00') + i, kind: 'in' as const, usdc: String(USDC) }))
+    await pullYieldLedger(db, 'http://op', 's', fetcher(pull(1000, at('09:00'), 1700, many)), NOW, ON)
+    const kind = (sql: string) => (/account_snapshot_latest/.test(sql) ? 'latest' : /INTO account_daily/.test(sql) ? 'daily' : /INTO account_flows/.test(sql) ? 'flows' : /account_flow_cover/.test(sql) ? 'cover' : 'other')
+    const mine = log
+      .filter((x): x is { batch: Rec[] } => 'batch' in x)
+      .map((b) => b.batch.map((s) => kind(s.sql)))
+      .filter((k) => k.some((x) => x !== 'other'))
+    expect(mine[0]).toEqual(['latest', 'daily']) // value and day row first (the cover is behind: partial)
+    const middle = mine.slice(1, -1)
+    expect(middle.length).toBeGreaterThanOrEqual(2)
+    expect(middle.every((b) => b.length <= 800 && b.every((x) => x === 'flows'))).toBe(true)
+    expect(mine.at(-1)).toEqual(['cover']) // the cover last
+    expect(rows(db).flows).toHaveLength(1700)
+    // A failure in the middle of the history: value and day are in, the rest goes to the separate writer.
+    const db2 = seed()
+    withRec(db2)
+    let n = 0
+    refusing(db2, (s) => s.some((q) => /INSERT INTO account_flows/.test(q)) && ++n === 2)
+    const err = console.error
+    console.error = () => undefined
+    try {
+      await pullYieldLedger(db2, 'http://op', 's', fetcher(pull(1000, at('09:00'), 1700, many)), NOW, ON)
+    } finally {
+      console.error = err
+    }
+    expect(rows(db2).latest).toHaveLength(1)
+    expect(rows(db2).daily).toHaveLength(1)
+  })
+
+  test('Safes that left (withoutLeft) keep their receipts: the batch takes them from the read as the separate writer took them', async () => {
+    const db = seed()
+    const left = pull(1000, at('09:00'), 0, [flowA], 1000, { safes: [safe(0, { active: false, armed: false })] })
+    await pullYieldLedger(db, 'http://op', 's', fetcher(left), NOW, ON)
+    const off = seed()
+    await pullYieldLedger(off, 'http://op', 's', fetcher(left), NOW)
+    expect(rows(db)).toEqual(rows(off))
+  })
+})
+
+import { runYieldLedger, tickFlags } from '../../src/worker.ts'
+import { loadVsIdle } from '../../src/api/accounts/vs-idle.ts'
+
+describe('the switch is one row of the shared D1, read once at the start of each pull', () => {
+  const flag = (db: ReturnType<typeof memoryD1>, name: string, on: boolean) =>
+    db.raw.query(`INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at) VALUES (?, ?, 'ot', 'test', ?)`).run(name, on ? 1 : 0, new Date().toISOString())
+  const run = async (db: ReturnType<typeof memoryD1>) => {
+    const env = { DB: db, OPERATOR_URL: 'http://op', OPERATOR_SECRET: 's' } as never
+    const log = recording(db)
+    await runYieldLedger(env, fetcher(pull(1000, at('09:00'), 100, [flowA])), tickFlags(env))
+    return log
+  }
+  const together = (log: Awaited<ReturnType<typeof run>>) => log.some((x) => 'batch' in x && x.batch.some((s) => /account_snapshot_latest/.test(s.sql)) && x.batch.some((s) => /account_flow_cover/.test(s.sql)))
+
+  test('no row: the writer that was; the row on: together; the row off again: the writer that was', async () => {
+    const fresh = (...rows: [string, boolean][]) => {
+      const d = seed()
+      for (const [name, on] of rows) flag(d, name, on)
+      return d
+    }
+    expect(together(await run(fresh(['yield_ledger', true])))).toBe(false)
+    expect(together(await run(fresh(['yield_ledger', true], ['ledger_together', true])))).toBe(true)
+    expect(together(await run(fresh(['yield_ledger', true], ['ledger_together', true], ['ledger_together', false])))).toBe(false)
+  })
+
+  test('the switch on without the ledger flag: nothing is pulled at all', async () => {
+    const db = seed()
+    flag(db, 'ledger_together', true)
+    const log = await run(db)
+    expect(log.length).toBe(0)
+  })
+
+  test('a flag that cannot be read counts as off: no flags table, no together', async () => {
+    const db = seed()
+    db.raw.exec('DROP TABLE ops_flag_changes')
+    const log = await run(db)
+    expect(together(log)).toBe(false)
+  })
+})
+
+describe('a pull that started before the switch ends after one that started after', () => {
+  test('the old writer puts an older read over the newer one the new writer wrote: partial and waiting, with no net, never a loss', async () => {
+    const db = seed()
+    const deposit: Flow = { id: 'in:0xc:0', t: t('09:03'), kind: 'in', usdc: String(50 * USDC) }
+    // The new writer's pull of block 600 (a deposit at 09:03 between the two reads) lands whole.
+    const covering = (p: SnapshotWire) => ((p.receipts![0] as { cover: { from: number } }).cover.from = 50, p)
+    await pullYieldLedger(db, 'http://op', 's', fetcher(covering(pull(600, at('09:05'), 150, [flowA, deposit]))), NOW, ON)
+    // The old writer's pull of block 500, started before the switch, ends now: its older value over, the flows it knows, its cover.
+    await pullYieldLedger(db, 'http://op', 's', fetcher(covering(pull(500, at('09:00'), 100, [flowA]))), NOW, false)
+    const v = await loadVsIdle(db, 'u1', NOW)
+    // The deposit (09:03) is inside the span of the old read (09:00): the figure waits for the next pull, with no net, never a loss.
+    expect(v.wait).toBe('movement')
+    expect(v.breakdown?.netUsd).toBeNull()
+  })
+})
+
+describe('what a reader sees after every write of a pull', () => {
+  async function nets(together: boolean, withdrawal = false) {
+    const db = seed()
+    const covering = (p: SnapshotWire) => ((p.receipts![0] as { cover: { from: number } }).cover.from = 50, p)
+    await pullYieldLedger(db, 'http://op', 's', fetcher(covering(pull(500, at('09:00'), 100, [flowA]))), NOW, together)
+    const seen: (number | null | undefined)[] = []
+    // The reader itself sends batches (its stamp): looking must not look again.
+    let looking = false
+    const look = async () => {
+      if (looking) return
+      looking = true
+      try {
+        seen.push((await loadVsIdle(db, 'u1', NOW)).breakdown?.netUsd)
+      } finally {
+        looking = false
+      }
+    }
+    const prepare = db.prepare
+    db.prepare = (sql: string) => {
+      const st = prepare(sql)
+      const bind = st.bind.bind(st)
+      st.bind = (...v) => {
+        const b = bind(...v)
+        const run = b.run.bind(b)
+        b.run = async () => {
+          const r = await run()
+          await look()
+          return r
+        }
+        return b
+      }
+      return st
+    }
+    const batch = db.batch
+    db.batch = async (s) => {
+      const r = await batch(s)
+      await look()
+      return r
+    }
+    const move: Flow = withdrawal ? { id: 'out:0xd:0', t: t('09:03'), kind: 'out', usdc: String(40 * USDC) } : { id: 'in:0xc:0', t: t('09:03'), kind: 'in', usdc: String(50 * USDC) }
+    await pullYieldLedger(db, 'http://op', 's', fetcher(covering(pull(600, at('09:05'), withdrawal ? 60 : 150, [flowA, move]))), NOW, together)
+    return seen
+  }
+  for (const together of [false, true])
+    for (const withdrawal of [false, true])
+      test(`${together ? 'together' : 'the writer that was'}, ${withdrawal ? 'a withdrawal' : 'a deposit'} between the reads: at no write is a loss shown`, async () => {
+        const seen = await nets(together, withdrawal)
+        expect(seen.length).toBeGreaterThan(0)
+        // The net is the deposited amount's gain: never negative (a deposit the value lacks, a withdrawal it still holds), and when it is
+        // not known it is null (the figure waits).
+        for (const n of seen) expect(n == null || n >= -0.01).toBe(true)
+      })
+})

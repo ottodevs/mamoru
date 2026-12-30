@@ -21,6 +21,17 @@ export const OPS_FLAGS = {
     description: 'The app Worker cron pulls the operator snapshot into D1, and the operator runs the yield-ledger entry baseline (otto/mamoru#129).',
   },
   /**
+   * otto/mamoru#633, default off, global (one row for both Workers that share the D1, never per account): the cron writes an account's
+   * snapshot, day row, movements and cover in one D1 batch, and never over a newer block (api/yield-ledger.ts). Off, it is the writer that
+   * was. It turns on once production and beta both have the code (a Worker without it writes the old way whatever this says), and one row
+   * turns it off. Read once at the start of each pull, so one pull is all of one kind; a flag that cannot be read counts as off.
+   */
+  ledger_together: {
+    scopable: false,
+    label: 'Yield ledger: one account\'s value, flows and cover written together',
+    description: 'The cron pull writes an account\'s snapshot, day row, movements and operator cover in one D1 batch, never over a newer block, so the net against idle USDC never lacks its cover for the minutes a pull takes (otto/mamoru#633). Turn on only when production and beta both run this code; off is the writer as it was.',
+  },
+  /**
    * Spec 007 (otto/mamoru#151) T7, default off. Gates anything v4-related that runs AFTER the operator has pulled
    * engine settings at least once: the renew row's offer to move a running v2/v3 account to conservadorLiveV4
    * (`Operator.v4Target`, read on every view). Accounts already on v4 keep their renewals and their usage signal

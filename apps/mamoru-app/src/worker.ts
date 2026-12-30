@@ -31,8 +31,10 @@ export async function runYieldLedger(env: Env, fetcher: OperatorFetch = (input, 
   if (!env.OPERATOR_URL || !env.OPERATOR_SECRET) return
   try {
     // Inside the try: a D1 read that fails skips this run like any other error, it never fails the cron.
-    if (!(await flags.read()).flags.yield_ledger) return
-    await pullYieldLedger(env.DB, env.OPERATOR_URL, env.OPERATOR_SECRET, fetcher, new Date())
+    const state = await flags.read()
+    if (!state.flags.yield_ledger) return
+    // otto/mamoru#633: read once, here, for the whole pull; unreadable counts as off (readOpsFlagState throws before this line).
+    await pullYieldLedger(env.DB, env.OPERATOR_URL, env.OPERATOR_SECRET, fetcher, new Date(), state.flags.ledger_together === true)
   } catch (e) {
     console.error('yield-ledger: cron run failed', e instanceof Error ? e.message : String(e))
   }
@@ -40,7 +42,8 @@ export async function runYieldLedger(env: Env, fetcher: OperatorFetch = (input, 
   // try so a Monad failure never costs the Base pull. Unset URL, 404 (its loop is off) or unreachable: skipped quietly.
   try {
     const monadUrl = operatorUrlFor(env, 143)
-    if (monadUrl && (await flags.read()).flags.yield_ledger) await pullWorkedSamples(env.DB, 143, monadUrl, env.OPERATOR_SECRET, fetcher, new Date())
+    const state = monadUrl ? await flags.read() : null
+    if (monadUrl && state?.flags.yield_ledger) await pullWorkedSamples(env.DB, 143, monadUrl, env.OPERATOR_SECRET, fetcher, new Date(), state.flags.ledger_together === true)
   } catch (e) {
     console.error('yield-ledger: monad worked samples run failed', e instanceof Error ? e.message : String(e))
   }
