@@ -2,11 +2,12 @@ import { Hono, type Context } from 'hono'
 import { getAddress, isAddress, isAddressEqual, zeroAddress, type Hex } from 'viem'
 import type { Address } from '@mamoru/domain'
 import { backupOwnerChallenge, BackupOwnerError, safeTxHashOf, SENTINEL, verifyBackupProof, type BackupProof } from '@mamoru/account/backup-owner'
-import { guardianSetupMismatch, isCancelRecoveryOnly, isGuardianSetupOnly, isRevokeGuardianOnly, preparedModule, prevGuardianOf, recoveryModule, recoveryModules, type ModuleHolds, type PreparedGuardians } from '@mamoru/account/guardian'
+import { guardianSetupMismatch, isCancelRecoveryOnly, isGuardianSetupOnly, isRevokeGuardianOnly, preparedModule, prevGuardianOf, recoveryModule, recoveryModules, type ModuleHolds } from '@mamoru/account/guardian'
 import { address, baseRegistry, monadRegistry } from '@mamoru/registry'
 import { teamCounts, teamKeys, teamOf, teamSafeAt, teamSafeFor, type TeamSafe } from '@mamoru/account/team-safe'
 import { v4RemoteGuardianHash, v4RemoteGuardianTx } from '@mamoru/account/guardian/remote'
 import type { RemoteSpec } from '@mamoru/domain'
+import type { AccountGuardiansJson } from '@mamoru/account/guardian/every-safe'
 import { verifyRemote, type RemoteRegistry, defaultRemoteRegistry } from '../remote.ts'
 import type { AppEnv } from '../context.ts'
 import { liveFunds, operatorUrlFor, teamSafes, type Db, type Env, type TeamsKnown } from '../env.ts'
@@ -14,9 +15,10 @@ import { accountNotFound, apiError } from '../errors.ts'
 import { SLEEVE_KEY } from '../onboarding/account.ts'
 import { BASE, ownedSleeve } from '../sleeves.ts'
 import { ownersOf, type AccountRow } from './store.ts'
+import { guardiansToTake, isChainThere, mismatchThere, preparedTx, safeThere, withTeamThere, type ChainThere, type Prepared } from './guardian-safes.ts'
 import { ownerSetRow } from './owner-set.ts'
 import { CREDENTIAL_ID, knownSecondPasskeys, provenSigners } from './passkeys.ts'
-import { passkeyOwner, proofKey } from '@mamoru/account/passkey-owner'
+import { approvalSignature, approvingSigner, passkeyOwner, proofKey } from '@mamoru/account/passkey-owner'
 import { answerWithCredentials, approvalsOf, approverNamed, approvingPasskeys, credentialElsewhere, credentialsOnRemote, hintedOwner, prepareFor, secondPasskeyLive, takenElsewhere, type AccountPasskey, type Approvals, type ApproverKey } from './approver.ts'
 import { settleRemoval } from './owner-removal.ts'
 import { ownerRpcUrls, readGuardiansTwice, readOwnersTwice, type OwnersRead } from './safe-owners.ts'
@@ -59,8 +61,6 @@ function guardianAddress(raw: unknown, safe: Address): Address | null {
   return g
 }
 
-type Prepared = { safe?: unknown; chainId?: unknown; safeTxHash?: unknown; action?: unknown; tx?: { to?: unknown; value?: unknown; data?: unknown; operation?: unknown; nonce?: unknown } } & PreparedGuardians
-
 /**
  * otto/mamoru#512 (review): a recovery file is set up only where Mamoru runs its recovery (guardian_recovery) and warns
  * the owner of one in the app (recovery_alert_banner); otherwise the file would be a promise Mamoru cannot keep. Checked
@@ -101,9 +101,8 @@ export function preparedGuardianMismatch(row: Pick<AccountRow, 'address' | 'chai
   if (typeof b.safe !== 'string' || !isAddress(b.safe, { strict: false }) || !isAddressEqual(b.safe, row.address)) return 'another Safe'
   if (b.chainId !== row.chain_id) return 'another chain'
   if (b.action !== action) return 'another action'
-  const t = b.tx
-  if (!t || typeof t.to !== 'string' || !isAddress(t.to, { strict: false }) || t.value !== '0' || (t.operation !== 0 && t.operation !== 1) || typeof t.data !== 'string' || typeof t.nonce !== 'string' || !/^[0-9]{1,30}$/.test(t.nonce)) return 'malformed tx'
-  const tx = { to: getAddress(t.to), value: 0n, data: t.data as Hex, operation: t.operation as 0 | 1, nonce: BigInt(t.nonce) }
+  const tx = preparedTx(b.tx)
+  if (!tx) return 'malformed tx'
   const module = preparedModule(b.module, baseRegistry)
   if (!module) return 'not a recovery module'
   const want = seen.module !== 'any' ? seen.module : action === 'cancel' ? module : undefined
@@ -129,16 +128,18 @@ type PreparedRemote = Prepared & { remote?: unknown; step?: unknown; offer?: { c
  * otto/mamoru#508: what the operator's prepare of the V4 remote's guardian must be, rebuilt here. The remote is the one
  * the row's own keys give (verifyRemote: V4's derivation, home = this account) over `owners`, the account's current
  * confirmed owner set (account_owner_sets, else the row's: V4 derives the remote from the home's owners, so after a
- * confirmed owner change it is the new set's remote); the guardian is the row's (set in its setup); the transaction is
- * exactly the guardian setup of that remote (nonce 0 before it exists, else at its nonce) with its hash. `present` and
- * `blocked` carry nothing to sign. Null when it checks out; otherwise why not.
+ * confirmed owner change it is the new set's remote); its guardians are exactly the ones the home holds now (`onHome`, as
+ * two providers say, otto/mamoru#613), whatever it was created with; the transaction is exactly the guardian setup of that
+ * remote (nonce 0 before it exists, else at its nonce) with its hash. `present` and `blocked` carry nothing to sign. Null
+ * when it checks out; otherwise why not.
  */
-export function preparedRemoteGuardianMismatch(row: Pick<AccountRow, 'address' | 'chain_id' | 'guardian'> & Parameters<typeof accountContext>[0], body: unknown, registryOf: RemoteRegistry = defaultRemoteRegistry, owners?: readonly Address[]): string | null {
+export function preparedRemoteGuardianMismatch(row: Pick<AccountRow, 'address' | 'chain_id'> & Parameters<typeof accountContext>[0], body: unknown, onHome: readonly Address[], registryOf: RemoteRegistry = defaultRemoteRegistry, owners?: readonly Address[]): string | null {
   if (typeof body !== 'object' || body === null) return 'no body'
   const b = body as PreparedRemote
-  const guardian = row.guardian
-  if (!guardian) return 'no guardian'
-  if (typeof b.guardian !== 'string' || !isAddress(b.guardian, { strict: false }) || !isAddressEqual(b.guardian, guardian)) return 'another guardian'
+  if (!onHome.length) return 'no guardian'
+  const said = Array.isArray(b.guardians) ? (b.guardians as unknown[]) : [b.guardian]
+  const guardians = said.flatMap((g) => (typeof g === 'string' && isAddress(g, { strict: false }) ? [getAddress(g) as Address] : []))
+  if (said.length !== onHome.length || !onHome.every((g) => guardians.some((x) => isAddressEqual(x, g)))) return 'another guardian'
   const o = b.offer
   if (!o || typeof o.address !== 'string' || !isAddress(o.address, { strict: false }) || typeof o.chainId !== 'number' || typeof o.spec !== 'object' || o.spec === null) return 'no remote'
   const ctx = { ...accountContext(row), ...(owners?.length ? { owners: owners.map((o) => getAddress(o)) } : {}) }
@@ -152,17 +153,16 @@ export function preparedRemoteGuardianMismatch(row: Pick<AccountRow, 'address' |
   const reg = registryOf(o.chainId)
   if (b.step === 'present' || b.step === 'blocked') return b.tx === undefined && b.safeTxHash === undefined ? null : 'a transaction where none is signed'
   if (b.step !== 'presign' && b.step !== 'setup') return 'another step'
-  const t = b.tx
-  if (!t || typeof t.to !== 'string' || !isAddress(t.to, { strict: false }) || t.value !== '0' || (t.operation !== 0 && t.operation !== 1) || typeof t.data !== 'string' || typeof t.nonce !== 'string' || !/^[0-9]{1,30}$/.test(t.nonce)) return 'malformed tx'
-  const tx = { to: getAddress(t.to), value: 0n, data: t.data as Hex, operation: t.operation as 0 | 1, nonce: BigInt(t.nonce) }
+  const tx = preparedTx(b.tx)
+  if (!tx) return 'malformed tx'
   if (typeof b.safeTxHash !== 'string') return 'safeTxHash'
   if (b.step === 'presign') {
-    const want = v4RemoteGuardianTx({ address: remote }, ctx.owners as Address[], guardian as Address, reg)
+    const want = v4RemoteGuardianTx({ address: remote }, ctx.owners as Address[], guardians, reg)
     if (tx.nonce !== 0n || !isAddressEqual(tx.to, want.to) || tx.operation !== want.operation || tx.data.toLowerCase() !== want.data.toLowerCase()) return 'not the remote guardian setup alone'
-    if (v4RemoteGuardianHash({ address: remote, chainId: o.chainId }, ctx.owners as Address[], guardian as Address, reg).toLowerCase() !== b.safeTxHash.toLowerCase()) return 'safeTxHash'
+    if (v4RemoteGuardianHash({ address: remote, chainId: o.chainId }, ctx.owners as Address[], guardians, reg).toLowerCase() !== b.safeTxHash.toLowerCase()) return 'safeTxHash'
     return null
   }
-  if (!isGuardianSetupOnly(tx, remote, guardian as Address, reg)) return 'not the remote guardian setup alone'
+  if (guardians.length !== 1 || !isGuardianSetupOnly(tx, remote, guardians[0]!, reg)) return 'not the remote guardian setup alone'
   if (safeTxHashOf(remote, o.chainId, tx).toLowerCase() !== b.safeTxHash.toLowerCase()) return 'safeTxHash'
   return null
 }
@@ -434,6 +434,45 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     return pass(await answerWithCredentials(c, p.a, p.by, r))
   }
 
+  /**
+   * otto/mamoru#613 (spec 018 RC-11, RC-14): a set-up or a removal on the account's Safe on another network. Asked of the home's
+   * operator, and passed on only when it is exactly what two providers of each network say it has to be. A set-up names nobody: the
+   * guardians are the home's.
+   */
+  const preparedThere = async (c: Context<AppEnv>, row: AccountRow, action: 'setup' | 'remove', body: Record<string, unknown>) => {
+    const { chainId, safe } = body
+    const guardian = action === 'remove' && typeof body.guardian === 'string' && isAddress(body.guardian, { strict: false }) ? (getAddress(body.guardian) as Address) : null
+    if (!isChainThere(chainId) || (safe !== undefined && (typeof safe !== 'string' || !isAddress(safe, { strict: false }))) || (action === 'remove' && !guardian)) return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
+    const asked = { chainId, ...(safe !== undefined ? { safe } : {}), ...(guardian ? { guardian } : {}) }
+    const p = await operatorPrepare(c, row, action === 'setup' ? 'guardian/prepare' : 'guardian/remove/prepare', JSON.stringify(asked))
+    if (p.r instanceof Response) return p.r
+    if (p.r.status !== 200) return pass(p.r)
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(p.r.text)
+    } catch {
+      parsed = null
+    }
+    const refuse = (why: string) => {
+      console.error(`guardian ${action} on ${chainId} refused for ${row.account_key}: ${why}`)
+      return apiError(c, 502, 'Mamoru could not confirm what you are about to approve. Nothing was signed.', 'BUILD_MISMATCH')
+    }
+    const there = await safeThere(c.env.DB, row, chainId, parsed, (await ownerSetRow(c.env.DB, row))?.recorded ?? ownersOf(row), remoteRegistry)
+    if (!there) return refuse('not a Safe of the account')
+    const read = async (chain: ChainThere | typeof BASE, address: Address) => readGuardiansTwice(c.var.chainFetch, ownerRpcUrls(c.env, chain), chain, address)
+    const [home, held] = await Promise.all([action === 'setup' ? read(BASE, row.address) : null, read(chainId, there)])
+    if (home?.kind === 'unread' || held.kind === 'unread') return apiError(c, 503, 'Mamoru could not read your account just now. Nothing was prepared. Try again in a minute.', 'CHAIN_UNREADABLE')
+    const about = { safe: there, chainId, body: parsed, there: held.kind === 'safe' ? held.modules : [] }
+    if (guardian) {
+      const why = mismatchThere({ ...about, action: 'remove', guardian })
+      return why ? refuse(why) : pass(await answerWithCredentials(c, p.a, p.by, p.r))
+    }
+    const teams = teamSafes(c.env)
+    const take = home?.kind === 'safe' ? guardiansToTake(home.modules, (await teamOffered(c.env.DB, teams, row))?.address ?? null, teams === 'unread' ? null : teams) : 'no home'
+    const why = typeof take === 'string' ? take : mismatchThere({ ...about, action: 'setup', take, onHome: home?.kind === 'safe' ? home.guardians : [] })
+    return why ? refuse(why) : pass(await answerWithCredentials(c, p.a, p.by, p.r))
+  }
+
   // Security panel round 2 (#496): the key and credential id of a second passkey on the account's Safe, kept to sign in and
   // approve with it (otto/mamoru#613; until it can, it is never counted: withUnusableOwners). Bound by the key alone:
   // its proxy address must be the account's confirmed passkey backup, or, when that record is missing (its write failed
@@ -525,6 +564,24 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     return pass(withPasskeysOn(out, passkeys.perSafe))
   })
 
+  // otto/mamoru#613 (spec 018 RC-10): the guardians on every Safe of the account, read from each network when it is asked: for the
+  // panel as it opens and after each approval, never on a timer. No flag hides it, as the status of the home.
+  routes.get('/:accountKey/guardian/safes', async (c) => {
+    const row = await ownBaseRow(c)
+    if (row instanceof Response) return row
+    const r = await operatorCall(c, row, 'GET', 'guardian/safes', '', true)
+    if (r instanceof Response) return r
+    if (r.status !== 200) return pass(r)
+    try {
+      const teams = teamSafes(c.env)
+      const now = await teamOffered(c.env.DB, teams, row).catch((e: unknown) => (console.error('team Safe not told', e instanceof Error ? e.message : String(e)), null))
+      return pass({ ...r, text: JSON.stringify(withTeamThere(JSON.parse(r.text) as AccountGuardiansJson, teams, now?.address ?? null)) })
+    } catch (e) {
+      console.error('guardians of every Safe not read', e instanceof Error ? e.message : String(e))
+      return apiError(c, 503, 'Mamoru could not read your account just now. Try again in a minute.', 'CHAIN_UNREADABLE')
+    }
+  })
+
   // otto/mamoru#512, behind the /ops flag recovery_alert_banner (not guardian_recovery: the warning never waits for the flag
   // that lets an account start a recovery): the recovery requests pending on the Safes of the signed-in
   // owner's accounts (every chain), as the operators' watch reported them (recovery-watch.ts). Home shows a banner for each.
@@ -575,6 +632,11 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     const row = await homeRow(c)
     if (row instanceof Response) return row
     const body = await readJson(c)
+    // Another Safe of the account takes the guardians its home has: no file, no team and no proof in the request (RC-11).
+    if (!(body instanceof Response) && body.chainId !== undefined && body.chainId !== BASE) {
+      if (!(await fileOffered(c.env.DB, row))) return apiError(c, 409, 'A recovery file cannot be set up for this account yet.', 'GUARDIAN_NOT_OFFERED')
+      return preparedThere(c, row, 'setup', body)
+    }
     const asksTeam = !(body instanceof Response) && body.team === true
     const teamAlone = asksTeam && body.nonce === undefined && body.proof === undefined
     if (row.guardian && !teamAlone) return apiError(c, 409, 'Your account already has a recovery file.', 'GUARDIAN_PRESENT')
@@ -641,11 +703,15 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     return r instanceof Response ? r : pass(r)
   })
 
-  // otto/mamoru#508: the guardian of an account created with it, on its V4 remote (the passkey signs on that chain).
+  /** otto/mamoru#613: the account can take its guardians to a Safe on Monad that follows its home: it was made with its file, or can set one up. */
+  const followsHome = async (c: Context<AppEnv>, row: AccountRow) => !!row.guardian || (await fileOffered(c.env.DB, row))
+
+  // otto/mamoru#508: the guardians of the account on its V4 remote (the passkey signs on that chain), before that Safe exists: they go
+  // with its creation. One that exists takes them as any other Safe does (`guardian/prepare` with its network).
   routes.post('/:accountKey/guardian/remote/prepare', async (c) => {
     const row = await homeRow(c)
     if (row instanceof Response) return row
-    if (!row.guardian) return apiError(c, 409, 'Your account has no recovery file to take to your Safe on another network.', 'GUARDIAN_NOT_OFFERED')
+    if (!(await followsHome(c, row))) return apiError(c, 409, 'Your account has no recovery file to take to your Safe on another network.', 'GUARDIAN_NOT_OFFERED')
     // The current confirmed owner set (a backup owner added and confirmed on the home), else the one it was created with: the
     // ones the remote is derived from, and has when it is deployed.
     const owners = (await ownerSetRow(c.env.DB, row))?.recorded ?? ownersOf(row)
@@ -658,7 +724,9 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     } catch {
       parsed = null
     }
-    const why = preparedRemoteGuardianMismatch(row, parsed, remoteRegistry, owners)
+    const home = await readGuardiansTwice(c.var.chainFetch, ownerRpcUrls(c.env, BASE), BASE, row.address)
+    if (home.kind === 'unread') return apiError(c, 503, 'Mamoru could not read your account just now. Nothing was prepared. Try again in a minute.', 'CHAIN_UNREADABLE')
+    const why = preparedRemoteGuardianMismatch(row, parsed, home.kind === 'safe' ? home.guardians : [], remoteRegistry, owners)
     if (why) {
       console.error(`guardian remote prepare refused for ${row.account_key}: ${why}`)
       return apiError(c, 502, 'Mamoru could not confirm what you are about to approve. Nothing was signed.', 'BUILD_MISMATCH')
@@ -670,14 +738,34 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     return credentialIds instanceof Response ? credentialIds : pass({ ...r, text: JSON.stringify({ ...(parsed as object), credentialIds }) })
   })
 
+  /**
+   * The Safe signature the V4 remote will check when it is created: as it came, or made of the browser's assertion (over `safeTxHash`) and
+   * of which signer of that Safe the named passkey is, which only this side knows. A wrong one is refused by the chain. Null: neither.
+   */
+  const signatureThere = async (c: Context<AppEnv>, row: AccountRow, b: Record<string, unknown>): Promise<Hex | null> => {
+    if (typeof b.signature === 'string' && /^0x[0-9a-fA-F]{130,4096}$/.test(b.signature)) return b.signature as Hex
+    if (typeof b.safeTxHash !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(b.safeTxHash) || ![b.authenticatorData, b.clientDataJSON, b.signature].every((x) => typeof x === 'string')) return null
+    const creation = proofKey({ x: row.passkey_x, y: row.passkey_y })
+    const approver = approverNamed(c, await approvalsOf(c, row, 'owner'), b.credentialId)
+    if (!creation || approver instanceof Response) return null
+    try {
+      const owners = (await ownerSetRow(c.env.DB, row))?.recorded ?? ownersOf(row)
+      const signer = approvingSigner(creation, approver ? proofKey(approver) : null, owners.map((o) => getAddress(o) as Address), monadRegistry)
+      return approvalSignature({ authenticatorData: b.authenticatorData as string, clientDataJSON: b.clientDataJSON as string, signature: b.signature as string }, b.safeTxHash as Hex, signer, monadRegistry)
+    } catch {
+      return null
+    }
+  }
+
   routes.post('/:accountKey/guardian/remote', async (c) => {
     const row = await homeRow(c)
     if (row instanceof Response) return row
-    if (!row.guardian) return apiError(c, 409, 'Your account has no recovery file to take to your Safe on another network.', 'GUARDIAN_NOT_OFFERED')
+    if (!(await followsHome(c, row))) return apiError(c, 409, 'Your account has no recovery file to take to your Safe on another network.', 'GUARDIAN_NOT_OFFERED')
     const body = await readJson(c)
     if (body instanceof Response) return body
-    if (typeof body.signature !== 'string' || !/^0x[0-9a-fA-F]{130,4096}$/.test(body.signature)) return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
-    const r = await operatorSend(c, row, 'guardian/remote', JSON.stringify({ signature: body.signature }), body.credentialId)
+    const signature = await signatureThere(c, row, body)
+    if (!signature) return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
+    const r = await operatorSend(c, row, 'guardian/remote', JSON.stringify({ signature }), body.credentialId)
     return r instanceof Response ? r : pass(r)
   })
 
@@ -722,6 +810,7 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     if (row instanceof Response) return row
     const body = await readJson(c)
     if (body instanceof Response) return body
+    if (body.chainId !== undefined && body.chainId !== BASE) return preparedThere(c, row, 'remove', body)
     if (typeof body.guardian !== 'string' || !isAddress(body.guardian, { strict: false })) return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
     const guardian = getAddress(body.guardian) as Address
     const st = await operatorCall(c, row, 'GET', 'guardian', '', true)
@@ -740,8 +829,8 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     if (row instanceof Response) return row
     const body = await readJson(c)
     if (body instanceof Response) return body
-    const { prepareId, authenticatorData, clientDataJSON, signature } = body
-    const r = await operatorSend(c, row, 'guardian/remove', JSON.stringify({ prepareId, authenticatorData, clientDataJSON, signature }), body.credentialId)
+    const { prepareId, authenticatorData, clientDataJSON, signature, chainId, safe } = body
+    const r = await operatorSend(c, row, 'guardian/remove', JSON.stringify({ prepareId, authenticatorData, clientDataJSON, signature, chainId, safe }), body.credentialId)
     return r instanceof Response ? r : pass(r)
   })
 

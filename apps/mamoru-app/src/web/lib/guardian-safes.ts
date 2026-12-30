@@ -1,0 +1,104 @@
+// otto/mamoru#613 (spec 018 RC-10 to RC-15): the guardians on every Safe of an account, in the browser. The home goes first
+// (guardian.ts); then each other Safe takes what the home holds, one approval each, in the order they come in. A set-up that stopped
+// half way goes on from what `accountGuardians` reads: there is nothing else to remember.
+import type { Address, Hex, OwnerSignature } from '@mamoru/domain'
+import { getAddress, isAddressEqual } from 'viem'
+import { safeTxHashOf } from '@mamoru/account/backup-owner'
+import { isRevokeGuardianOnly, prevGuardianOf } from '@mamoru/account/guardian'
+import { accountGuardians as joined, guardianBlockOf, type AccountGuardiansJson, type AccountSafeJson } from '@mamoru/account/guardian/every-safe'
+import { BUILT_TEAM_SAFES, type BuiltTeamSafe } from '@mamoru/account/team-safe/built'
+import { call, checkPrepared, passkeyApprove, type GuardianToSign, type SetupChecked } from './guardian.ts'
+import { sendApproval } from './owner-flow.ts'
+
+const UNCONFIRMED = 'Mamoru could not confirm what you are about to approve. Nothing was signed.'
+const among = (a: string, list: readonly string[]) => list.some((x) => x.toLowerCase() === a.toLowerCase())
+
+/** The account with its team only when this build knows that Safe. One it does not know is a guardian nobody knows, on every Safe that has it. */
+export function withBuiltTeamThere(b: AccountGuardiansJson, built: readonly BuiltTeamSafe[] = BUILT_TEAM_SAFES): AccountGuardiansJson {
+  const at = b.team.address
+  if (!at) return b
+  const known = built.find((t) => t.address === at.toLowerCase())
+  if (known) return { ...b, team: { ...b.team, keys: known.keys === 2 && b.team.keys === 2 ? 2 : 1 } }
+  const safes = b.safes.map((s) =>
+    s.guardians.some((g) => isAddressEqual(g.address, at))
+      ? { ...s, guardians: s.guardians.map((g) => (isAddressEqual(g.address, at) ? { ...g, kind: 'other' as const } : g)), holdsFile: false, holdsTeam: false, blocked: s.blocked ?? guardianBlockOf('OTHER_GUARDIANS') }
+      : s,
+  )
+  const { file, waitSeconds, uncovered } = b
+  return { ...joined(safes, { file: file.address, team: null, teamOffered: false, teamKeys: null, teamCounts: false, createdWith: null, removing: file.removing, waitSeconds }), uncovered }
+}
+
+/** Every Safe of the account and what it holds, read from each network by its operator. Asked as the panel opens and after each approval, never on a timer. */
+export const accountGuardians = async (accountKey: string, signal?: AbortSignal, built?: readonly BuiltTeamSafe[]): Promise<AccountGuardiansJson> => withBuiltTeamThere(await call<AccountGuardiansJson>('GET', accountKey, '/safes', undefined, signal), built)
+
+type Target = Pick<AccountSafeJson, 'chainId' | 'safe' | 'role' | 'state' | 'guardians'>
+
+/** An approval on one of the account's other Safes, checked here and ready for the passkey. `creates`: that Safe is not there yet and gets its guardians with its creation. */
+export type ReadyThere = { target: Target; prepared: GuardianToSign; creates: boolean } & ({ action: 'setup'; asked: Address[]; checked: SetupChecked } | { action: 'remove'; guardian: Address })
+
+/** The Safe on Ethereum is at the home's address. Which one is the account's on Monad is the Worker's to say, from its keys. */
+function targetOf(home: Address, t: Target): void {
+  if ((t.chainId !== 1 && t.chainId !== 143) || t.role === 'home' || (t.chainId === 1 && !isAddressEqual(t.safe, home))) throw new Error(UNCONFIRMED)
+}
+
+type RemotePrepared = { step?: string; reason?: string; remote?: string; tx?: GuardianToSign['tx']; safeTxHash?: Hex; guardian?: Address; guardians?: Address[]; credentialIds?: string[] }
+
+/**
+ * The approval that gives `target` the guardians the home holds (`onHome`, as the owner sees them): the ones it does not have yet, and
+ * nobody else. Null: it has them already, or its owner signed for them before.
+ */
+export async function prepareGuardianOn(accountKey: string, home: Address, target: Target, onHome: readonly Address[]): Promise<ReadyThere | null> {
+  targetOf(home, target)
+  const asked = onHome.filter((g) => !among(g, target.guardians.map((x) => x.address))).map((g) => getAddress(g) as Address)
+  if (!asked.length) return null
+  if (target.state === 'not-read') throw new Error('Mamoru could not read your account on this network just now. Try again in a minute.')
+  if (target.state === 'deployed') {
+    const prepared = await call<GuardianToSign>('POST', accountKey, '/prepare', { chainId: target.chainId, safe: target.safe })
+    return { target, action: 'setup', asked, checked: checkPrepared(prepared, target.safe, asked, target.chainId), prepared, creates: false }
+  }
+  if (target.role !== 'v4-remote') throw new Error('Your account is not created on this network yet.')
+  const p = await call<RemotePrepared>('POST', accountKey, '/remote/prepare', {})
+  if (p.step === 'present') return null
+  if (p.step !== 'presign' || !p.tx || !p.safeTxHash || p.tx.nonce !== '0' || p.remote?.toLowerCase() !== target.safe.toLowerCase()) throw new Error('This cannot be set up on this network just now. Try again in a minute.')
+  // That first transaction puts them in the order of their addresses, whatever order they are named in (guardian/remote.ts).
+  const guardians = [...(p.guardians ?? (p.guardian ? [p.guardian] : []))].sort((a, b) => (a.toLowerCase() < b.toLowerCase() ? -1 : 1))
+  const prepared: GuardianToSign = { prepareId: '', action: 'setup', safe: target.safe, chainId: target.chainId, safeTxHash: p.safeTxHash, tx: p.tx, guardians, enables: true, expiresAt: '', ...(p.credentialIds ? { credentialIds: p.credentialIds } : {}) }
+  const checked = checkPrepared(prepared, target.safe, asked, target.chainId)
+  if (checked.from || checked.adds.length !== asked.length) throw new Error(UNCONFIRMED)
+  return { target, action: 'setup', asked, checked, prepared, creates: true }
+}
+
+/** The approval that takes `guardian` off `target`, and does nothing else. */
+export async function prepareRemoveOn(accountKey: string, home: Address, target: Target, guardian: Address): Promise<ReadyThere> {
+  targetOf(home, target)
+  const prev = prevGuardianOf(target.guardians.map((g) => g.address), guardian)
+  if (target.state !== 'deployed' || !prev) throw new Error('This is not a recovery method of your account on this network.')
+  const p = await call<GuardianToSign>('POST', accountKey, '/remove/prepare', { chainId: target.chainId, safe: target.safe, guardian })
+  const tx = { to: p.tx.to, value: 0n, data: p.tx.data, operation: p.tx.operation, nonce: BigInt(p.tx.nonce) }
+  const module = p.module ?? null
+  if (p.action !== 'remove' || p.chainId !== target.chainId || !isAddressEqual(p.safe, target.safe) || !module || !p.guardian || !isAddressEqual(p.guardian, guardian) || !isRevokeGuardianOnly(tx, prev, guardian, BigInt(target.guardians.length - 1), module) || safeTxHashOf(target.safe, target.chainId, tx).toLowerCase() !== p.safeTxHash.toLowerCase()) throw new Error(UNCONFIRMED)
+  return { target, action: 'remove', guardian: getAddress(guardian) as Address, prepared: p, creates: false }
+}
+
+/** The passkey's approval of a checked one. Nothing leaves the browser. */
+export const signThere = (ready: ReadyThere, credentialId: string | undefined): Promise<OwnerSignature> => passkeyApprove(ready.prepared, credentialId)
+
+/**
+ * Sends it. `kept`: that Safe is not created yet; Mamoru keeps the approval and sends it with the creation, and no money goes there
+ * before. `done`: it is on its network. Read `accountGuardians` again after either, and after an error that does not say why.
+ */
+export async function sendThere(accountKey: string, ready: ReadyThere, signature: OwnerSignature): Promise<{ state: 'done' | 'kept' }> {
+  const { chainId, safe } = ready.target
+  if (ready.creates) {
+    const { authenticatorData, clientDataJSON, credentialId } = signature
+    await sendApproval(() => call('POST', accountKey, '/remote', { authenticatorData, clientDataJSON, signature: signature.signature, credentialId, safeTxHash: ready.prepared.safeTxHash }, AbortSignal.timeout(120_000)))
+    return { state: 'kept' }
+  }
+  await sendApproval(() => call('POST', accountKey, ready.action === 'setup' ? '' : '/remove', { ...signature, chainId, safe }, AbortSignal.timeout(120_000)))
+  return { state: 'done' }
+}
+
+/** Both, for a tap that asks the passkey at once. */
+export async function approveThere(accountKey: string, ready: ReadyThere, credentialId: string | undefined): Promise<{ state: 'done' | 'kept' }> {
+  return sendThere(accountKey, ready, await signThere(ready, credentialId))
+}
