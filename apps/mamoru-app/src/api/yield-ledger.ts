@@ -352,7 +352,7 @@ export async function writeAccountSnapshot(db: Db, snapshot: SnapshotWire, now: 
  * Most new movements that the writer behind `ledger_together` puts in batches in one cron tick, over all accounts and both chains together. One batch is one
  * transaction: it holds the database while it runs and has a time limit, and an account's value and day row must not depend on a long history going in with
  * them. An account whose movements do not fit what is left has its value and day written alone, and its movements and cover go through the separate writer
- * after every account, as before. (This is not a count of D1 queries: a `db.batch()` is one query against the invocation's 1,000, however many statements it holds.)
+ * after every account, as before. (This is not a count of D1 queries: a `db.batch()` is one query of the invocation, however many statements it holds.)
  */
 export const NEW_MOVEMENTS_PER_PULL = 100
 

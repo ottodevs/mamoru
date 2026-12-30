@@ -194,8 +194,8 @@ describe('the switch ON: value, day row, movements and cover in one batch, never
   const many = (n: number, from = 0, who = 'm'): Flow[] => Array.from({ length: n }, (_, i) => ({ id: `in:${who}:${from + i}`, t: t('08:00') + from + i, kind: 'in' as const, usdc: String(USDC) }))
 
   /**
-   * One cron tick of 47 accounts on Base, `monad` of them with a Monad sleeve, counted as D1 counts: each read or single write is one query against the
-   * invocation's 1,000, and a `db.batch()` is one query however many statements it holds.
+   * One cron tick of 47 accounts on Base, `monad` of them with a Monad sleeve, counted as D1 counts: each read or single write is one query of the
+   * invocation, and a `db.batch()` is one query however many statements it holds.
    */
   async function tick(o: { monad: number; together: boolean; base?: number }) {
     const db = seed()
