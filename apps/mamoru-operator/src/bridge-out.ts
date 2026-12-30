@@ -22,6 +22,7 @@ import { L1Bundler, MAX_CONSTANT_FEE, PaymasterError, RATE_SLACK_BPS, RpcRefused
 import { Lock } from './lock.ts'
 import { HttpError } from './operator.ts'
 import { logErr, RELAYER_READ_MS, RelayerWatch, type RelayerBalance } from './metrics.ts'
+import { SIGNED_KEPT } from './relayer.ts'
 import { readinessMismatch, stepReady, userOpOutcome, type AnnounceAnswer, type OnSigned, type OpOutcome, type ReadyFlow, type ReadyPorts, type SendAnswer, type SentOp } from './readiness.ts'
 
 // Bridge-out (otto/mamoru#133, first instance of the routing layer). USDC that reached a Mamoru account's address on
@@ -236,6 +237,8 @@ export const SENDING_STALE_MS = 10 * 60_000
 export const UNCONFIRMED_GIVEUP_MS = 15 * 60_000
 /** otto/mamoru#613: a try to spend a nonce the network lost that failed is followed by another only after this long. */
 export const LOST_NONCE_RETRY_MS = 60 * 60_000
+/** How many of those tries are remembered at one nonce: a day of them. The relayer asks for the last one. */
+const LOST_NONCE_TRIES_KEPT = 24
 /** A prepared move is signable this long. */
 export const PREPARE_TTL_MS = 120_000
 export const QUOTE_TIMEOUT_MS = 8_000
@@ -906,6 +909,7 @@ export class BridgeOut {
     const { sent, userOps, earlier } = this.journal.onEthereum?.[accountKey] ?? {}
     for (const [from, nonce] of Object.entries(sent ?? {})) {
       if ((await this.l1.getTransactionCount({ address: from as Address, ...at })) <= nonce) return `a transaction sent to Ethereum for the account (nonce ${nonce} of the relayer ${from}) is not in a final block yet`
+      if (from === this.relayer.address) this.spentFor(accountKey, nonce)
     }
     const valid = (userOps ?? []).filter((o) => final.timestamp <= BigInt(o.until))
     if (valid.length) {
@@ -1814,16 +1818,26 @@ export class BridgeOut {
    * the day.
    */
   private readonly lostTried = new Map<string, number>()
-  /** What this process signed for each account at the nonce its journal has: what the send of nothing may take the place of. */
+  /** What this process signed for each account at the nonce its journal has: what the send of nothing may take the place of. Of the accounts that signed last. */
   private readonly signedFor = new Map<string, { nonce: number; hashes: Hex[] }>()
   private noteSigned(accountKey: string, nonce: number, hash: Hex): void {
     const was = this.signedFor.get(accountKey)
-    this.signedFor.set(accountKey, { nonce, hashes: [...(was?.nonce === nonce ? was.hashes : []), hash] })
+    const hashes = [...new Set([...(was?.nonce === nonce ? was.hashes : []), hash])].slice(-LOST_NONCE_TRIES_KEPT)
+    // The last one to sign last, as the relayer keeps its own: what it no longer remembers is asked of the providers.
+    this.signedFor.delete(accountKey)
+    this.signedFor.set(accountKey, { nonce, hashes })
+    if (this.signedFor.size > SIGNED_KEPT) this.signedFor.delete(this.signedFor.keys().next().value!)
+  }
+  /** `nonce` is spent in a final block, so nothing is ever sent in the place of what was signed at it or before. */
+  private spentFor(accountKey: string, nonce: number): void {
+    if ((this.signedFor.get(accountKey)?.nonce ?? Infinity) <= nonce) this.signedFor.delete(accountKey)
+    this.lostTried.delete(accountKey)
   }
   private spendLost(accountKey: string): Promise<void> {
     return this.exclusive(async () => {
+      for (const [k, at] of this.lostTried) if (this.now() - at >= LOST_NONCE_RETRY_MS) this.lostTried.delete(k)
       const nonce = this.journal.onEthereum?.[accountKey]?.sent?.[this.relayer.address]
-      if (nonce === undefined || this.now() - (this.lostTried.get(accountKey) ?? -Infinity) < LOST_NONCE_RETRY_MS) return
+      if (nonce === undefined || this.lostTried.has(accountKey)) return
       if ((await this.l1.getTransactionCount({ address: this.relayer.address, blockTag: 'pending' })) > nonce) return
       this.lostTried.set(accountKey, this.now())
       const known = this.signedFor.get(accountKey)

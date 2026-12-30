@@ -21,6 +21,7 @@ import { factorySpec } from '../../../packages/scenarios/monad/webauthn-factory.
 import { SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
 import { BACKUP_CONFIRM_POLL_MS } from '../src/backup-owner.ts'
 import { ACROSS_SPOKE_POOL, BridgeOut, LOST_NONCE_RETRY_MS, L1_USDC, MAX_GAS_PRICE_WEI, USEROP_VERIFY_GAS, type AccountAbstraction } from '../src/bridge-out.ts'
+import { SIGNED_KEPT } from '../src/relayer.ts'
 import type { Operator, OperatorConfig } from '../src/operator.ts'
 import { RpcRefused } from '../src/paymaster.ts'
 import { answerAggregate3 } from './fake-multicall.ts'
@@ -1041,6 +1042,30 @@ describe('RC-40, RC-41: a home that changed its owners, and no Safe on Ethereum 
       s.pending = 44
       expect([await spend(), s.only.at(-1)]).toEqual([[null, [itself]], { nonce: 44, beside: [hash(4)], lost: true }])
       expect(await spend(b.e, 'another account')).toEqual([null, []])
+      // What is remembered to send in the place of has an end: the same transaction once, a day of tries, and the last accounts that signed.
+      type Memory = { signedFor: Map<string, { nonce: number; hashes: Hex[] }>; lostTried: Map<string, number>; noteSigned: (k: string, nonce: number, hash: Hex) => void }
+      const memory = b.e.bo as unknown as Memory
+      for (let i = 0; i < 40; i++) memory.noteSigned('k', 7, hash(100 + (i >> 1)))
+      expect(memory.signedFor.get('k')).toEqual({ nonce: 7, hashes: Array.from({ length: 20 }, (_, i) => hash(100 + i)) })
+      for (let i = 0; i < 40; i++) memory.noteSigned('k', 7, hash(200 + i))
+      expect(memory.signedFor.get('k')!.hashes).toEqual(Array.from({ length: 24 }, (_, i) => hash(216 + i)))
+      memory.signedFor.clear()
+      for (const k of [ctx.accountKey, 'again', ...Array.from({ length: SIGNED_KEPT - 2 }, (_, i) => `other ${i}`), 'again', 'last', 'and one more']) memory.noteSigned(k, 44, hash(1))
+      expect([memory.signedFor.size, memory.signedFor.has(ctx.accountKey), memory.signedFor.has('again')]).toEqual([SIGNED_KEPT, false, true])
+      // Once its nonce is spent in a final block, nothing of the account is.
+      for (const [spent, kept] of [[44, true], [45, false]] as const) {
+        memory.noteSigned(ctx.accountKey, 44, hash(5))
+        memory.lostTried.set(ctx.accountKey, 1)
+        s.count = () => spent
+        await asks(b.e)(95n)
+        expect([spent, memory.signedFor.has(ctx.accountKey), memory.lostTried.has(ctx.accountKey)]).toEqual([spent, kept, kept])
+      }
+      // Signed since at a later one, which is not spent.
+      memory.noteSigned(ctx.accountKey, 50, hash(6))
+      await asks(b.e)(95n)
+      expect(memory.signedFor.get(ctx.accountKey)).toEqual({ nonce: 50, hashes: [hash(6)] })
+      memory.signedFor.clear()
+      memory.lostTried.clear()
       // Not while another send is under way, which may be signing that nonce: the next pass asks again.
       let free = () => {}
       const until = new Promise<void>((done) => (free = done))

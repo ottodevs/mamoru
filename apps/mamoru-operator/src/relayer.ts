@@ -15,7 +15,7 @@ const L1_FEE_FALLBACK_WEI = 100_000_000_000_000n
 /** How long the nonce of the last accepted send overrules a provider count that has not caught up with it. */
 const LAST_SENT_MS = 120_000
 /** How many nonces the relayer remembers what it signed at: far more than can wait at once. */
-const SIGNED_KEPT = 1_000
+export const SIGNED_KEPT = 1_000
 /**
  * otto/mamoru#61: the margin over eth_estimateGas on a chain that charges the gas LIMIT (Monad): every unit of margin is
  * paid whether used or not, so 10% instead of 30%. Elsewhere 30%, as always.
@@ -88,11 +88,16 @@ export class Relayer {
     if (this.signed.size > SIGNED_KEPT) this.signed.delete(this.signed.keys().next().value!)
   }
 
-  /** Throws unless more than one provider was asked and says that nothing of the relayer's waits at `nonce` or after it. */
-  private async nothingWaits(nonce: number): Promise<void> {
+  /**
+   * Throws unless more than one provider was asked and says that nothing of the relayer's waits at `nonce` or after it; one that does
+   * not answer is passed over. `next`: that it is the very next one too, or what is sent waits behind one that is missing.
+   */
+  private async nothingWaits(nonce: number, next: boolean): Promise<void> {
     if (this.peers === 'none') return
     const said = (await Promise.allSettled(this.peers.map(async ({ provider, client }) => ({ provider, count: await client.getTransactionCount({ address: this.account.address, blockTag: 'pending' }) })))).flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []))
     if (said.some((s) => s.count > nonce)) throw new Error(`relayer: a provider has a transaction with nonce ${nonce} already: not sent`)
+    const before = next && said.find((s) => s.count < nonce)
+    if (before) throw new Error(`relayer: for a provider nonce ${before.count} is missing before ${nonce}: not sent`)
     const providers = new Set(said.map((s) => s.provider)).size
     if (providers < PEERS_NEEDED) throw new Error(`relayer: ${providers} of ${PEERS_NEEDED} providers say what waits at nonce ${nonce}: not sent`)
   }
@@ -167,7 +172,7 @@ export class Relayer {
         if (other && !only.beside.includes(other)) throw new Error(`relayer: nonce ${only.nonce} was signed for something else since, ${other}: not sent`)
         if (counted > only.nonce) throw new Error(`relayer: a node has a transaction with nonce ${only.nonce} already: not sent`)
         if (only.lost && counted < only.nonce) throw new Error(`relayer: nonce ${counted} is missing before ${only.nonce}: not sent`)
-        if (only.lost || !other) await this.nothingWaits(only.nonce)
+        if (only.lost || !other) await this.nothingWaits(only.nonce, !!only.lost)
       }
       const nonce = only?.nonce ?? (last && Date.now() - last.at < LAST_SENT_MS && counted <= last.nonce ? last.nonce + 1 : counted)
       const sent = () => {

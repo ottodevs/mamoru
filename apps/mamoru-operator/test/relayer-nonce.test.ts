@@ -188,6 +188,14 @@ describe('the relayer does not reuse the nonce of a transaction a provider just 
     expect(await spend(quiet, own)).toContain('a node has a transaction with nonce 41 already')
     n = 41
     expect([await spend(quiet, own), nonces]).toEqual([null, [41, 41, 41]])
+    // Two providers say that very nonce, and nobody another one: with one missing before it, what is sent there waits and mends nothing.
+    for (const [counts, why] of [
+      [[41, 41, 40], 'for a provider nonce 40 is missing before 41'],
+      [[41, 41, 0], 'for a provider nonce 0 is missing before 41'],
+      [[41, 40], 'for a provider nonce 40 is missing before 41'],
+      [[41, 'down'], '1 of 2 providers say'],
+      [[41, 41, 'down'], null],
+    ] as [Count[], string | null][]) expect([counts, await spend(relayer(() => 41, undefined, undefined, providers(...counts).list))]).toEqual([counts, why === null ? null : expect.stringContaining(why)])
   })
 
   test('otto/mamoru#613: one client for each address that a send may have gone to, with whose it is; on a fork the one node is all there is', () => {
