@@ -397,12 +397,12 @@ export const OPS_FLAGS = {
   /**
    * otto/mamoru#553 (spec 023 SP-02), default off: the accounts that may run the automatic stop. The engine setting `stop` says which
    * one; without this it does nothing, in any environment. Read by the operator. It moves money both ways, so it is for accounts named one
-   * by one (NAMED_ACCOUNT_FLAGS).
+   * by one (NAMED_ACCOUNT_FLAGS), and no list is no decision (KEPT_LIST_FLAGS).
    */
   automatic_stop: {
     scopable: true,
     label: 'Automatic stop: accounts that run it',
-    description: 'The accounts named here, by key or Safe address, run the automatic stop of the engine setting `stop` (otto/mamoru#553); every other account ignores it. Adding one sells at the next review what its pools hold over the limit. Taking one out, or turning this off, buys back into the pools at the current price and forgets its high. Only the accounts its newest change names: everybody or an environment in the list adds nobody.',
+    description: 'The accounts named here, by key or Safe address, run the automatic stop of the engine setting `stop` (otto/mamoru#553); every other account ignores it. Adding one sells at the next review what its pools hold over the limit. Taking one out, or turning this off, buys back into the pools at the current price and forgets its high. Only accounts named one by one: everybody or an environment adds nobody, and a change that is on and names no account, or whose list cannot be read, keeps the list before it. To take everyone out, turn it off.',
   },
 } as const satisfies Record<string, OpsFlagDef>
 
@@ -429,6 +429,13 @@ export const ENV_SCOPED_ACCOUNT_FLAGS: readonly OpsFlagName[] = ['account_securi
  * keeps the one before.
  */
 export const NAMED_ACCOUNT_FLAGS: readonly OpsFlagName[] = ['team_safe_trial', 'automatic_stop']
+
+/**
+ * otto/mamoru#649: of those, the flags whose off moves money. Only a change to off takes everyone out, and the operators are told
+ * so with an empty list. A change that is on and names no account keeps the list before it, and a list that was not read is not
+ * sent: the operator then does not know, which is not off.
+ */
+export const KEPT_LIST_FLAGS: readonly OpsFlagName[] = ['automatic_stop']
 
 /** Session fields (SessionView) the app carries for account-scoped app flags: flag name -> field. Derived from `sessionField`. */
 export const SESSION_FLAG_FIELDS = Object.fromEntries(

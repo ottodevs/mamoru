@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { accountFlagsFor, depositFirstFor, guardianRecoveryOffered, parseScope, readOpsFlagState, readOpsFlags } from '../../src/api/ops-flags.ts'
-import { allFlagsOff, NAMED_ACCOUNT_FLAGS } from '@mamoru/policy'
+import { allFlagsOff, KEPT_LIST_FLAGS, NAMED_ACCOUNT_FLAGS } from '@mamoru/policy'
 import { memoryD1 } from './d1.ts'
 
 const guardianRecoveryFor = async (db: Parameters<typeof guardianRecoveryOffered>[0], account: Parameters<typeof accountFlagsFor>[2]) => (await guardianRecoveryOffered(db, account.env === 'beta' ? 'beta' : 'prod'))?.(account) ?? false
@@ -84,7 +84,7 @@ describe('scoped flags (otto/mamoru#217, migrations/d1/0021_ops_flag_accounts.sq
     expect(await readOpsFlagState(db)).toMatchObject({ flags: { multichain_v6: false, vaults_v7: false, stables_lp_exit: false, yield_fee: false }, scopedFlags: { multichain_v6: [] } })
   })
 
-  test.each([...NAMED_ACCOUNT_FLAGS])('%s covers the accounts its newest change names, and a change that names none is off (otto/mamoru#615, #553)', async (flag) => {
+  test.each(NAMED_ACCOUNT_FLAGS.filter((f) => !KEPT_LIST_FLAGS.includes(f)))('%s covers the accounts its newest change names, and a change that names none is off (otto/mamoru#615)', async (flag) => {
     const db = memoryD1()
     const [mine, safe] = [{ accountKey: 'Acct_X', address: '0xAbC0000000000000000000000000000000000001', env: 'beta' }, '0xabc0000000000000000000000000000000000001']
     const on = async () => (await accountFlagsFor(db, [flag], mine))[flag]
@@ -102,6 +102,39 @@ describe('scoped flags (otto/mamoru#217, migrations/d1/0021_ops_flag_accounts.sq
     db.raw.exec('ALTER TABLE ops_flag_changes DROP COLUMN accounts')
     insert(db, flag, 1)
     expect([await on(), (await readOpsFlagState(db)).scopedFlags]).toEqual([false, {}])
+  })
+
+  test.each([...KEPT_LIST_FLAGS])('%s: a change that is on and names no account keeps the list before it, only off empties it, and what was not read is not sent (otto/mamoru#649)', async (flag) => {
+    const db = memoryD1()
+    const [mine, safe] = [{ accountKey: 'Acct_X', address: '0xAbC0000000000000000000000000000000000001', env: 'beta' }, '0xabc0000000000000000000000000000000000001']
+    const now = async () => {
+      const s = await readOpsFlagState(db)
+      expect(s.flags[flag]).toBe(false)
+      return [s.scopedFlags, (await accountFlagsFor(db, [flag], mine))[flag]]
+    }
+    // Nobody ever said anything of it: nothing is sent.
+    expect(await now()).toEqual([{}, false])
+    row(db, flag, 1, '[oops')
+    expect(await now()).toEqual([{ [flag]: [] }, false])
+    row(db, flag, 1, 'acct_x')
+    for (const none of [null, '', '[oops', '[1]', '{"a":1}', 'beta', 'prod', '*', 'beta, *']) {
+      row(db, flag, 1, none)
+      expect([none, await now()]).toEqual([none, [{ [flag]: ['acct_x'] }, true]])
+    }
+    row(db, flag, 1, `beta, ${safe}, *`)
+    expect(await now()).toEqual([{ [flag]: [safe] }, true])
+    row(db, flag, 1, 'acct_y')
+    expect(await now()).toEqual([{ [flag]: ['acct_y'] }, false])
+    // Off, whatever it names; and on again without saying who is nobody.
+    for (const [enabled, accounts] of [[0, 'acct_y'], [1, null]] as const) {
+      row(db, flag, enabled, accounts)
+      expect(await now()).toEqual([{ [flag]: [] }, false])
+    }
+    row(db, flag, 1, 'acct_x')
+    db.raw.exec('ALTER TABLE ops_flag_changes DROP COLUMN accounts')
+    expect(await now()).toEqual([{}, false])
+    db.raw.exec('DROP TABLE ops_flag_changes')
+    expect(await now()).toEqual([{}, false])
   })
 
   test('other flags ignore the column and keep their boolean', async () => {

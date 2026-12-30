@@ -1,4 +1,4 @@
-import { allFlagsOff, ENV_SCOPED_ACCOUNT_FLAGS, NAMED_ACCOUNT_FLAGS, OPS_FLAGS, SCOPABLE_FLAGS, type OpsFlagName } from '@mamoru/policy'
+import { allFlagsOff, ENV_SCOPED_ACCOUNT_FLAGS, KEPT_LIST_FLAGS, NAMED_ACCOUNT_FLAGS, OPS_FLAGS, SCOPABLE_FLAGS, type OpsFlagName } from '@mamoru/policy'
 import type { Db } from './env.ts'
 
 /**
@@ -40,7 +40,8 @@ const allOff = (): OpsFlagState => ({ flags: allFlagsOff(), scopedFlags: {} })
  * Scope of a scopable flag (otto/mamoru#217), from its rows in id order: the newest row's `accounts` when set (`*` =
  * everyone, else a list); when NULL it INHERITS the previous non-NULL scope, so an /ops flip (which writes NULL)
  * never silently widens a scoped flag. No scope ever set: everyone. A flag of NAMED_ACCOUNT_FLAGS: only the accounts its newest row
- * names, else off.
+ * names, else off. One of KEPT_LIST_FLAGS: the accounts of its newest row that names some or turns it off (then an empty list);
+ * absent without rows or without the column.
  *
  * otto/mamoru#613: `second_passkey_live` on without its schema (secondPasskeySchema) reads as off here, so everyone has one
  * reading of it: sign-in, approvals, the flags that need it (scopedOn) and what the operators are sent.
@@ -63,6 +64,11 @@ export async function readOpsFlagState(db: Db): Promise<OpsFlagState> {
   const scope = new Map<string, FlagScope>()
   for (const r of rows) {
     if (!(r.flag in OPS_FLAGS)) continue
+    if (KEPT_LIST_FLAGS.includes(r.flag as OpsFlagName)) {
+      const named = r.enabled === 1 ? namedIn(r.accounts) : []
+      if (r.accounts !== undefined && (named.length || r.enabled !== 1 || !out.scopedFlags[r.flag as OpsFlagName])) out.scopedFlags[r.flag as OpsFlagName] = named
+      continue
+    }
     latest.set(r.flag, r)
     if (r.accounts !== null && r.accounts !== undefined) scope.set(r.flag, r.accounts.trim() === SCOPE_EVERYONE ? null : parseScope(r.accounts))
   }
@@ -76,7 +82,7 @@ export async function readOpsFlagState(db: Db): Promise<OpsFlagState> {
     if (!on) continue
     if (NAMED_ACCOUNT_FLAGS.includes(name)) {
       // otto/mamoru#615: the accounts this very change names, or it is off.
-      const named = parseScope(r.accounts).filter((x) => ![SCOPE_EVERYONE, 'prod', 'beta'].includes(x))
+      const named = namedIn(r.accounts)
       if (named.length) out.scopedFlags[name] = named
       continue
     }
@@ -87,6 +93,9 @@ export async function readOpsFlagState(db: Db): Promise<OpsFlagState> {
   if (out.flags.second_passkey_live) out.flags.second_passkey_live = await secondPasskeySchema(db)
   return out
 }
+
+/** The accounts a change names one by one: never everybody nor an environment. */
+const namedIn = (accounts: unknown) => parseScope(accounts).filter((x) => ![SCOPE_EVERYONE, 'prod', 'beta'].includes(x))
 
 /** The triggers of migration 0056: one credential id, one account, refused by D1 itself. */
 const CREDENTIAL_GUARDS = [
