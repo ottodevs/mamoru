@@ -112,14 +112,14 @@ describe('the history cap (unit)', () => {
   })
 
   test('the principal scan is capped on Base where there is a quota, the search for a lost op on both chains and everywhere; no other loop ever is', () => {
-    expect([BASE, MONAD]).toEqual([{ principal: 'quota', stranded: 2, stranded_near: 6 }, { stranded: 2, stranded_near: 6 }])
+    expect([BASE, MONAD]).toEqual([{ principal: 'quota', stranded: 2, stranded_near: 6, stranded_tip: 2 }, { stranded: 2, stranded_near: 6, stranded_tip: 2 }])
     const [base, monad] = [BASE, MONAD].map((purposes) => new HistoryCap({ requests: 10, purposes })) as [HistoryCap, HistoryCap]
     const quota = [() => true, () => false]
     expect(quota.map((q) => base.binds('principal', 5n, q))).toEqual([true, false])
     expect(quota.map((q) => monad.binds('principal', 5n, q))).toEqual([false, false])
     // What is no history is counted for the search alone.
     expect(base.binds('principal', 4n, () => true)).toBe(false)
-    for (const cap of [base, monad]) for (const n of [1n, 5n]) for (const c of ['stranded', 'stranded_near'] as const) expect(quota.map((q) => cap.binds(c, n, q))).toEqual([true, true])
+    for (const cap of [base, monad]) for (const n of [1n, 5n]) for (const c of ['stranded', 'stranded_near', 'stranded_tip'] as const) expect(quota.map((q) => cap.binds(c, n, q))).toEqual([true, true])
     const others = [...CLOCK_TOLERANT, ...COMPONENTS, 'unlabelled'].filter((c) => c !== 'principal' && !c.startsWith('stranded')) as Component[]
     expect(others.length).toBeGreaterThan(20)
     for (const c of others) for (const cap of [base, monad]) expect(cap.binds(c, 5n, () => true)).toBe(false)

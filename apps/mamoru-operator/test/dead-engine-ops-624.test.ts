@@ -419,7 +419,7 @@ describe('the search (point 3)', () => {
     expect(time(from)).toBeLessThanOrEqual(BigInt(signed) - 3_600n)
     expect(from).toBeGreaterThan(900_000n - 1_800n - 10_000n)
   })
-  test('its reads are their own purpose, whoever asks for the pass; a recent search, or one with an hour of blocks left, has another one, and an old one never spends it', async () => {
+  test('its reads are their own purpose, whoever asks for the pass; a recent search has another one, and an old one never spends it, also at its end', async () => {
     const asked = (w: World, spentAfter = Infinity) => {
       const [others, pages] = [new Set<string | undefined>(), [] as (string | undefined)[]]
       const c = w.op.client as unknown as Record<'getLogs' | 'getBlock' | 'request', (q: { fromBlock?: bigint; toBlock?: bigint }) => Promise<unknown>>
@@ -453,7 +453,7 @@ describe('the search (point 3)', () => {
     old.w.chain.final += 3_000n
     old.w.chain.head += 3_000n
     await old.w.look()
-    expect(a.pages).toEqual(['stranded_near'])
+    expect(a.pages).toEqual(['stranded_tip'])
     const recent = long(0.1)
     recent.sent.step = 'vault_deposit'
     const b = asked(recent.w)

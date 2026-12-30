@@ -9,9 +9,9 @@
 //   requests in two hours, and Infura's day was spent. It can wait: a refused page leaves the search where it was. It
 //   narrows a page that is refused, so each of its ranges is counted, history or not. And an account waits for it, so it
 //   has to end: on a node of short ranges its hour is what reads two hours of the chain, when that is more (at 100 blocks
-//   a request, 360 on Base and 240 on Monad), and the setting only raises it. A search that began in the last hours, or
-//   that has them alone left, is a purpose of its own (`stranded_near`), whose hour reads six: an owner who withdraws now
-//   is not behind what an old search spends.
+//   a request, 360 on Base and 240 on Monad), and the setting only raises it. A search that began in the last hours is a
+//   purpose of its own (`stranded_near`), whose hour reads six: an owner who withdraws now is not behind what an old one
+//   spends. An old one that is at the end reads what the chain made since (`stranded_tip`), behind neither.
 // - The principal scan, on Base's main proxy only, on a provider with a quota: fixed 500k-block windows (principal-scan.ts SCAN_WINDOW_BLOCKS), 50
 //   requests each on Infura's 10,000, never narrowed on a refusal. Engine reviews, owner operations, reconciliation,
 //   bridges and every other decision or action path are never capped (an engine's closing read after a catch-up is
@@ -54,8 +54,8 @@ export const HISTORY_CAPPED_CODE = -32002
  */
 export type HistoryPurposes = Readonly<Record<string, 'quota' | number>>
 export const HISTORY_PURPOSES: Readonly<Record<number, HistoryPurposes>> = {
-  [BASE_CHAIN.chainId]: { principal: 'quota', stranded: 2, stranded_near: 6 },
-  [MONAD_CHAIN.chainId]: { stranded: 2, stranded_near: 6 },
+  [BASE_CHAIN.chainId]: { principal: 'quota', stranded: 2, stranded_near: 6, stranded_tip: 2 },
+  [MONAD_CHAIN.chainId]: { stranded: 2, stranded_near: 6, stranded_tip: 2 },
 }
 
 /** `hourBlocks`: the blocks the chain makes in an hour. */
