@@ -956,6 +956,11 @@ export function engineStatus(f: FundingView, rejoin: string | null = null): Engi
   const hold = waitsAll.find((w) => w.hold && BigInt(w.amountUsdc) >= MIN_ENTRY_USDC)
   // otto/mamoru#128, #549: money held back on purpose says why, so a still account never looks stopped.
   const waits = waitsAll.filter((w) => !w.hold && BigInt(w.amountUsdc) >= MIN_ENTRY_USDC)
+  // What is left of the money on this chain (Base): every reason of the engine names Base's money, so none is limited by the
+  // money of every network together. No money map (an older operator): the view is the home chain's alone.
+  const homeChain = f.money?.chains.find((c) => c.chainId === BASE_SLEEVE.chainId)
+  const homeAll = f.money ? (homeChain ? homeChain.idle.reduce((a, t) => a + (t.held ? 0n : BigInt(t.valueUsdc)), 0n) : 0n) : idle + sav
+  const homeIdle = homeAll > sav ? homeAll - sav : 0n
   // Only the owner ends these, so they are said before anything that ends on its own; a renewal before the limit, which
   // stays under Positions (the idle note).
   if (hold?.code === 'DECIDE_WAIT_RENEWAL') return { line: joined(homeCopy.waitHold(hold.hold!, usd(BigInt(hold.amountUsdc)), marketOf(hold.pool), holdWhy(hold.code)), check), tier: 'waiting' }
@@ -963,7 +968,8 @@ export function engineStatus(f: FundingView, rejoin: string | null = null): Engi
   if (renewal.length) {
     // Never more than the USDC held now; when less than 0.10 is left the sentence stays, without the amount.
     const named = renewal.reduce((a, w) => a + BigInt(w.amountUsdc), 0n)
-    const shown = named < idle ? named : idle
+    const room = homeChain ? homeIdle : idle
+    const shown = named < room ? named : room
     return { line: joined(shown >= MIN_ENTRY_USDC ? homeCopy.waitRenewal(usd(shown)) : homeCopy.waitRenewalNone, check), tier: 'waiting' }
   }
   if (overAmt > 0n) return { line: homeCopy.overLimit(usd(overAmt), cap), tier: 'waiting' }
@@ -974,12 +980,11 @@ export function engineStatus(f: FundingView, rejoin: string | null = null): Engi
   let budget = idle - overAmt
   // What is left of the money on this chain (Base): every reason below names Base's money, so each takes from it as well, and
   // only what is left there can rejoin a pool. No money map (an older operator): the view is the home chain's alone.
-  const homeChain = f.money?.chains.find((c) => c.chainId === BASE_SLEEVE.chainId)
-  const homeAll = f.money ? (homeChain ? homeChain.idle.reduce((a, t) => a + (t.held ? 0n : BigInt(t.valueUsdc)), 0n) : 0n) : idle + sav
-  let homeLeft = homeAll > sav ? homeAll - sav : 0n
-  homeLeft = homeLeft > overAmt ? homeLeft - overAmt : 0n
+  let homeLeft = homeIdle > overAmt ? homeIdle - overAmt : 0n
+  // Never more than the USDC there is now where the reason is told: Base's when the map has the home chain, else all there is.
   const take = (a: bigint) => {
-    const t = a < budget ? a : budget
+    const room = homeChain && homeLeft < budget ? homeLeft : budget
+    const t = a < room ? a : room
     budget -= t
     homeLeft = homeLeft > t ? homeLeft - t : 0n
     return t
