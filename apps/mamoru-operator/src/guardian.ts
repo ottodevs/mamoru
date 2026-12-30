@@ -626,9 +626,11 @@ export class GuardianRelay {
    * from that moment the setup may land whatever the send answers, so the caller asks its gate again and records it (fail closed) before it can. A removal
    * asks there again, before `onSend`, whether what stays is a way back, by the Safe as it was last read and the last there is of the team's. When either
    * throws nothing leaves, and that is the answer. `turn` is waited for once nothing else of the relayer is being sent, for what has to be
-   * read again as late as that. `landed` is told the block where it ran.
+   * read again as late as that. A read that has begun is not stopped when its time is over (TURN_MS) or when another one refuses, and it can
+   * answer once this has, with the account free again: so a turn reads and writes nothing of the account, and what it has not begun when
+   * `over` is aborted it does not begin. `landed` is told the block where it ran.
    */
-  async submit(account: GuardianAccount, action: GuardianAction, body: OwnerSignature, onSend?: (p: { guardian: Address | null; nonce: bigint }) => void, gate?: () => void, more: { turn?: () => Promise<void>; landed?: (block: number) => void } = {}): Promise<GuardianDone> {
+  async submit(account: GuardianAccount, action: GuardianAction, body: OwnerSignature, onSend?: (p: { guardian: Address | null; nonce: bigint }) => void, gate?: () => void, more: { turn?: (over: AbortSignal) => Promise<void>; landed?: (block: number) => void } = {}): Promise<GuardianDone> {
     const good = (): Prepared => {
       const p = body && typeof body.prepareId === 'string' ? this.prepared.get(body.prepareId) : undefined
       if (!p || p.accountKey !== account.accountKey || p.action !== action || !isAddressEqual(p.safe, account.safe)) return refuse(404, 'PREPARE_NOT_FOUND', NOT_KNOWN)
@@ -691,6 +693,7 @@ export class GuardianRelay {
     let sent: { hash: Hex; receipt: TransactionReceipt } | null = null
     let hash: Hex | undefined
     let refused: { why: unknown } | null = null
+    const over = new AbortController()
     try {
       sent = await this.deps.send({ to: account.safe, data: exec }, (h) => {
         try {
@@ -702,7 +705,8 @@ export class GuardianRelay {
           throw why
         }
         hash = h
-      }, more.turn && (() => within(this.deps.turnMs ?? TURN_MS, more.turn!().then(() => gate?.()), () => new BackupOwnerRefusal(503, 'GUARDIAN_READ_UNAVAILABLE', 'your Safes could not be read in time just now: nothing was sent, try again in a minute')).catch((why: unknown) => {
+      }, more.turn && (() => within(this.deps.turnMs ?? TURN_MS, more.turn!(over.signal).then(() => gate?.()), () => new BackupOwnerRefusal(503, 'GUARDIAN_READ_UNAVAILABLE', 'your Safes could not be read in time just now: nothing was sent, try again in a minute')).catch((why: unknown) => {
+        over.abort()
         refused = { why }
         throw why
       })))

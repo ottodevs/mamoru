@@ -761,6 +761,40 @@ describe('RCS-28: a file that was on a Safe of the account and left it', () => {
     }
   })
 
+  test('what answers once the time of the turn is over changes nothing, and what had not been asked by then is not', async () => {
+    for (const net of [8453, 1] as const) {
+      const w = account({ ...two, on: net === 1 ? { home: [FILE] } : {} })
+      const [here, relay] = net === 1 ? ([w.chains.sibling, 'siblingGuardianRelay'] as const) : ([w.chains.home, 'guardianRelay'] as const)
+      ;(w.base.op as unknown as Record<string, () => { deps: GuardianRelayDeps }>)[relay]!().deps.turnMs = 30
+      const p = await w.base.op.prepareGuardian(ctx, net === 1 ? { chainId: 1 } : await body())
+      let [asked, answered, home] = [0, 0, 0]
+      const late = <T,>(run: () => T) => async () => {
+        asked++
+        await new Promise((ok) => setTimeout(ok, 90))
+        answered++
+        return run()
+      }
+      for (const x of w.witnesses.home) {
+        const real = x.client
+        x.client = { ...real, getBlock: (async () => (home++, real.getBlock())) as never } as typeof real
+      }
+      const read = w.chains.sibling.client.getCode
+      here.set({
+        queued: async () => {
+          home = 0
+          if (net === 1) w.base.op.siblingBackup!.busy = late(() => false)
+          else w.chains.sibling.client.getCode = (async (a: Parameters<typeof read>[0]) => late(() => read(a))()) as never
+        },
+      })
+      expect([net, await code(w.base.op.submitGuardian(ctx, { ...approve(live, p), chainId: net })), asked > 0, answered]).toEqual([net, 'GUARDIAN_READ_UNAVAILABLE', true, 0])
+      const [then, saves] = [JSON.stringify(w.base.acc), w.base.disk.saves]
+      // Free for the next one at once.
+      w.base.op.ownerSetLock('k')!()
+      await new Promise((ok) => setTimeout(ok, 400))
+      expect([net, answered > 0, home, here.sent, JSON.stringify(w.base.acc), w.base.disk.saves]).toEqual([net, true, 0, [], then, saves])
+    }
+  })
+
   test('a removal that nobody holds is not known, on either network', async () => {
     const w = account({ ...two, on: { home: [FILE], sibling: [FILE] } })
     // Also where the file could not be taken off: what is asked is not known to be about it.
@@ -1316,7 +1350,7 @@ describe('no Safe is made elsewhere for an account whose creation file left its 
     home.chains.home.chain.modules = [...home.chains.home.chain.modules, LONG]
     home.chains.home.chain.held.set(LONG, { ...holding, guardians: [FIRST] } as never)
     // Nor is it known that it left the home.
-    expect([await start(home), home.base.acc.creationFileLeft]).toEqual(['SIBLING_NOT_OFFERED', undefined])
+    expect([await start(home), home.base.acc.creationFileLeft, home.base.acc.creationFileUnsure]).toEqual(['SIBLING_NOT_OFFERED', undefined, true])
     // Once it is known to have left, the home is not read again.
     const known = world([], [FIRST])
     known.base.acc.creationFileLeft = true
@@ -1337,6 +1371,50 @@ describe('no Safe is made elsewhere for an account whose creation file left its 
       unread(w)
       expect(await start(w)).toBe('SIBLING_UNAVAILABLE')
     }
+  })
+
+  test('two recovery modules on at home, and the file is not on the one that is read: none is made on Monad either, until the home settles it', async () => {
+    const v4 = { ...monadCtx, guardian: FIRST, remote: { ...SPEC, policyId: 'one-auth-v4-remote', home: HOME, homeDomain: 6 } } as unknown as AccountContext
+    const start = (w: World) => code(w.base.op.siblingMayStart(ctx, false))
+    const monad = (w: World) => [v4, w.base.acc.ctx].map((c) => w.base.op.guardianBlocksRemote('k', c)?.includes('is not known to be on its Safe on Base') ?? false)
+    const unsure = async () => {
+      const w = created({ on: { home: [] } })
+      w.chains.home.chain.modules = [...w.chains.home.chain.modules, LONG]
+      w.chains.home.chain.held.set(LONG, { ...holding, guardians: [OTHER.address as Address] } as never)
+      expect([monad(w), await start(w), monad(w)]).toEqual([[false, false], 'SIBLING_NOT_OFFERED', [true, true]])
+      return w
+    }
+    const w = await unsure()
+    // It is no mark that it left, and the next process knows it too.
+    expect([w.base.acc.creationFileLeft, JSON.parse(w.base.disk.kept).k?.creationFileUnsure]).toEqual([undefined, true])
+    w.restart()
+    w.inside()
+    expect(monad(w)).toEqual([true, true])
+    // No key of a new one is asked for, no file is signed for it, and an owner change that waits for it says so.
+    w.asked.remote = false
+    expect([await code(w.base.op.prepareRemoteGuardianFor(ctx)), w.asked.remote]).toEqual(['REMOTE_GUARDIAN_NOT_OFFERED', false])
+    const op = w.base.op as unknown as { v4RemoteBinding(a: AccountState): Promise<unknown>; v4PolicyOf(a: unknown): unknown; cfg: OperatorConfig }
+    op.v4PolicyOf = () => ({ remoteBuckets: [{ chainId: 143 }] })
+    ;(op.cfg.remotePeers![143] as { key: unknown }).key = async () => STRANGER
+    expect(await code(op.v4RemoteBinding(w.base.acc))).toBe('REMOTE_NOT_OFFERED')
+    w.base.acc.oneAuth = { ownerMove: { owners: OWNERS, step: 'registering', at: '', updatedAt: '' } } as unknown as AccountState['oneAuth']
+    await expect(w.base.op.prepareGuardianRemove(ctx, {} as never)).rejects.toThrow('no new Safe on Monad')
+    // One that is known to be there keeps what it had.
+    w.base.acc.oneAuth = { remote: { domain: 15, address: REMOTE as Hex, sessionKey: STRANGER, ready: true } } as unknown as AccountState['oneAuth']
+    expect([monad(w), await code(op.v4RemoteBinding(w.base.acc))]).toEqual([[false, false], 'OK'])
+    // A read of the home that cannot be had settles nothing.
+    const w2 = await unsure()
+    const real = w2.witnesses.home.splice(1)
+    expect([await start(w2), monad(w2)]).toEqual(['SIBLING_UNAVAILABLE', [true, true]])
+    w2.witnesses.home.push(...real)
+    // The second one is off, and the file is not there: it left, and that stays.
+    w2.chains.home.chain.modules = w2.chains.home.chain.modules.filter((m) => m !== LONG)
+    expect([await start(w2), w2.base.acc.creationFileUnsure, w2.base.acc.creationFileLeft, JSON.parse(w2.base.disk.kept).k?.creationFileLeft]).toEqual(['SIBLING_NOT_OFFERED', undefined, true, true])
+    // The file is there: both are made again, and the disk has it so.
+    const w3 = await unsure()
+    w3.chains.home.chain.modules = [LONG]
+    w3.chains.home.chain.held.set(LONG, { ...holding, guardians: [FIRST] } as never)
+    expect([await start(w3), monad(w3), w3.base.acc.creationFileLeft, JSON.parse(w3.base.disk.kept).k?.creationFileUnsure]).toEqual(['OK', [false, false], undefined, undefined])
   })
 
   test('what the home holds is said by two providers, or it is not made and nothing is marked', async () => {
