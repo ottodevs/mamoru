@@ -16,11 +16,11 @@ const NOT_A_TAP = '.ink-seal, [data-hold], [data-hold] *, [data-read-only], [dat
 const OFF = ':disabled, [aria-disabled="true"], [aria-busy="true"]'
 
 /**
- * Whether a switch may lie over it. Its click is not the button's own: a link would not be followed and a form would not be sent, so
- * those keep the finger. So does what holds another button, which the switch would cover.
+ * Whether a switch may lie over it. Its click is not the button's own: a link would not be followed, a form would not be sent and a
+ * popover would not open, so those keep the finger. So does what holds another button, which the switch would cover.
  */
 const takesSwitch = (el: HTMLElement): boolean =>
-  !el.matches(NOT_A_TAP) && !el.closest('a[href], label') && !(el instanceof HTMLButtonElement && el.form && el.type !== 'button') && !el.querySelector(TAPS)
+  !el.matches(NOT_A_TAP) && !el.closest('a[href], label, [popovertarget], [commandfor]') && !(el instanceof HTMLButtonElement && el.form && el.type !== 'button') && !el.querySelector(TAPS)
 
 /** The element a switch goes in: a notice that is all button takes it in the part that covers the notice. */
 const hostOf = (button: HTMLElement): HTMLElement => button.querySelector<HTMLElement>(':scope > .k-hit') ?? button
@@ -33,6 +33,7 @@ function lay(host: HTMLElement, still: boolean): () => void {
   box.dataset.tick = ''
   box.setAttribute('aria-hidden', 'true')
   // The switch is over what is in the button, and under whatever lies over the button.
+  const { isolation, position } = host.style
   host.style.isolation = 'isolate'
   if (still) host.style.position = 'relative'
   host.append(box)
@@ -44,8 +45,8 @@ function lay(host: HTMLElement, still: boolean): () => void {
   return () => {
     off()
     box.remove()
-    host.style.removeProperty('isolation')
-    if (still) host.style.removeProperty('position')
+    host.style.isolation = isolation
+    if (still) host.style.position = position
   }
 }
 
@@ -101,12 +102,12 @@ export function startHaptics(root: HTMLElement = document.body): () => void {
     })
   })
   sweep()
-  // From the top of the page: a view becomes read-only there.
+  // From the top of the page: a view becomes read-only there. The attributes are those `takesSwitch` reads.
   watch.observe(document.documentElement, {
     childList: true,
     subtree: true,
     attributes: true,
-    attributeFilter: ['data-hold', 'data-read-only', 'type', 'form', 'role', 'href'],
+    attributeFilter: ['class', 'id', 'data-hold', 'data-read-only', 'type', 'form', 'role', 'href', 'popovertarget', 'commandfor'],
   })
   return () => {
     watch.disconnect()

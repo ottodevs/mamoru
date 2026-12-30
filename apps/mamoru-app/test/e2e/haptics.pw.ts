@@ -90,6 +90,15 @@ test('in a form a button answers once, the form knows nothing of the switch, and
   await expect(b.locator('[data-haptick]')).toHaveCount(0)
   await b.tap()
   expect(await heard()).toEqual(['click', 'submit'])
+  // It joins a form by that form's id alone, and becomes the seal by its class alone.
+  await page.evaluate(() => document.body.insertAdjacentHTML('beforeend', '<form id="g"></form><button id="h" form="later" type="submit" style="position:fixed;z-index:100;inset:200px 0 auto 0;height:60px">Two</button>'))
+  await expect(page.locator('#h [data-haptick]')).toHaveCount(1)
+  await page.evaluate(() => (document.querySelector('#g')!.id = 'later'))
+  await expect(page.locator('#h [data-haptick]')).toHaveCount(0)
+  await b.evaluate((e: HTMLButtonElement) => (e.type = 'button'))
+  await expect(b.locator('[data-haptick]')).toHaveCount(1)
+  await b.evaluate((e) => e.classList.add('ink-seal'))
+  await expect(b.locator('[data-haptick]')).toHaveCount(0)
 })
 
 test('a button at work takes no tick, and still gets the finger', async ({ page }) => {

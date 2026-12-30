@@ -27,11 +27,10 @@ if (!root) throw new Error('#root is missing from index.html')
 
 // otto/mamoru#634: beta only until it has been tried on an iPhone, where it changes what a finger touches on every button.
 if (import.meta.env.VITE_BETA === '1' || fixtures) {
-  import('./lib/haptics.ts').then(
-    (m) => m.startHaptics(),
-    // Not fetched: the page works the same, and nothing is felt.
-    () => undefined,
-  )
+  import('./lib/haptics.ts')
+    .then((m) => m.startHaptics())
+    // Not fetched, or it could not start: the page works the same, and nothing is felt.
+    .catch(() => undefined)
 }
 
 createRoot(root).render(
