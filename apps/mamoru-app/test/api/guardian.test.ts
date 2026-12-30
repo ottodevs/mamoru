@@ -240,7 +240,7 @@ describe('recovery file as guardian, Worker side (#512)', () => {
     test('two providers must say it: with one down, or another answer, nothing is passed on; no Safe there, nothing either', async () => {
       const others: (OnModules | 'none' | null)[] = [null, 'none', { [long]: { guardians: [evil] } }, { [seven]: { on: false, waits: true } }]
       for (const other of others) expect(await ask(setup(), {}, other)).toMatchObject({ status: 503, body: { code: 'CHAIN_UNREADABLE' } })
-      expect(await ask(setup(), 'none')).toMatchObject(refused)
+      expect(await ask(setup(), 'none')).toMatchObject({ status: 503, body: { code: 'CHAIN_UNREADABLE' } })
     })
   })
 

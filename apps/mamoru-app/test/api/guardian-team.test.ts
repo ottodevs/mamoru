@@ -350,6 +350,7 @@ describe("asking for the team's Safe, by name (#615)", () => {
     w.chain.on = { [SEVEN]: { guardians: [other] } }
     expect([await asks(), w.seen]).toEqual([Array(3).fill('GUARDIAN_PRESENT'), []])
     w.chain.on = {}
+    expect((await w.post('/challenge', { address: FILE.address })).status).toBe(200)
     expect((await w.post('/prepare', await w.proof())).status).toBe(200)
     expect(w.seen.map((s) => s.body.guardian)).toEqual([FILE.address])
     // One provider alone is not enough to say that it left, and where no file is offered nobody is asked.

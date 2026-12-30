@@ -60,7 +60,7 @@ describe('the guardians of every Safe in the browser (#613)', () => {
     expect(ready).toMatchObject({ action: 'setup', asked: [FILE, TEAM], creates: false, checked: { module: RECOVERY_MODULE, waitSeconds: 604_800 } })
     expect(asked).toEqual([['POST /prepare', { chainId: 1, safe: HOME }]])
     answering(setup(1, HOME, [TEAM], { enable: false }))
-    expect(await prepareGuardianOn('k', HOME, safe(1, 'sibling', [FILE]), [FILE.toLowerCase() as Address, TEAM])).toMatchObject({ asked: [TEAM] })
+    expect(await prepareGuardianOn('k', HOME, safe(1, 'sibling', [FILE]), [FILE.toLowerCase() as Address, TEAM]).catch(String)).toMatchObject({ asked: [TEAM] })
   })
 
   test('refused: another guardian, one more, one less, another Safe or network, another hash', async () => {
@@ -91,7 +91,7 @@ describe('the guardians of every Safe in the browser (#613)', () => {
   test('the Safe on Monad that is not created yet: its first transaction, with exactly those guardians', async () => {
     const target = safe(143, 'v4-remote', null)
     const asked = answering(presign([FILE, TEAM], { credentialIds: ['c'] }))
-    const ready = await prepareGuardianOn('k', HOME, target, [TEAM, FILE])
+    const ready = await prepareGuardianOn('k', HOME, target, [TEAM, FILE]).catch(String)
     expect(ready).toMatchObject({ creates: true, asked: [TEAM, FILE], prepared: { credentialIds: ['c'], safe: MONAD, chainId: 143 } })
     expect(asked).toEqual([['POST /remote/prepare', {}]])
     answering(presign([FILE], { guardians: undefined }))

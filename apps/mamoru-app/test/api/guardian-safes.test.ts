@@ -173,7 +173,7 @@ describe('a set-up on another Safe of the account (#613)', () => {
 
   test('the home decides, read here: with no guardian, one nobody knows, a recovery that waits or a threshold of two there is nothing to take', async () => {
     const w = await world()
-    for (const home of ['none', {}, on(), on(FILE, STRANGER), { [SEVEN]: { guardians: [FILE], waits: true } }, { [SEVEN]: { guardians: [FILE], threshold: 2n } }, { [SEVEN]: { guardians: [FILE], on: false } }] as const) {
+    for (const home of [{}, on(), on(FILE, STRANGER), { [SEVEN]: { guardians: [FILE], waits: true } }, { [SEVEN]: { guardians: [FILE], threshold: 2n } }, { [SEVEN]: { guardians: [FILE], on: false } }] as const) {
       w.chain[8453] = home as OnModules
       expect([home, await w.prepared({ chainId: 1 }, setup(w.home, 1, [FILE]))]).toEqual([home, 'BUILD_MISMATCH'])
     }
@@ -193,6 +193,9 @@ describe('a set-up on another Safe of the account (#613)', () => {
     for (const down of [8453, 1]) {
       const w = await world()
       w.chain[down] = null
+      expect([down, await w.prepared({ chainId: 1 }, setup(w.home, 1, [FILE]))]).toEqual([down, 'CHAIN_UNREADABLE'])
+      // Both find no Safe where there is one to sign with: they are behind.
+      w.chain[down] = 'none'
       expect([down, await w.prepared({ chainId: 1 }, setup(w.home, 1, [FILE]))]).toEqual([down, 'CHAIN_UNREADABLE'])
     }
   })
@@ -339,6 +342,14 @@ describe('the last way back stays, on every Safe of the account (#613, #594)', (
     }
   })
 
+  test('a home that is not read, or that no provider finds, decides nothing', async () => {
+    for (const home of [null, 'none'] as const) {
+      const x = await with_({ owners: [SHARED, WALLET] })
+      x.w.chain[8453] = home
+      expect([home, await x.both(), x.w.seen]).toEqual([home, ['SIGNER_NOT_READ', 'SIGNER_NOT_READ'], []])
+    }
+  })
+
   test('a second passkey counts where it can sign: not on a network without its factory, nor while second passkeys do not approve', async () => {
     const own = (x: Awaited<ReturnType<typeof with_>>) => void x.w.raw.query("INSERT INTO second_passkeys (account_key, proxy, credential_id, x, y, created_at) VALUES (?, ?, ?, ?, ?, 'x')").run(x.w.key, second.toLowerCase(), PASSKEY_B.credentialId, PASSKEY_B.x, PASSKEY_B.y)
     for (const [s, flag, want] of [[{ owners: [SHARED, second] }, 1, [200, 200]], [{ owners: [SHARED, second], factory: false }, 1, LAST], [{ owners: [SHARED, second] }, 0, LAST]] as const) {
@@ -426,8 +437,10 @@ describe('the Safe on Monad that is not created yet (#613)', () => {
     const w = await world()
     w.chain[8453] = {}
     expect(await w.prepared({}, (c: Ctx) => presign(c, [FILE]), '/remote/prepare')).toBe('BUILD_MISMATCH')
-    w.chain[8453] = null
-    expect(await w.prepared({}, (c: Ctx) => presign(c, [FILE]), '/remote/prepare')).toBe('CHAIN_UNREADABLE')
+    for (const home of [null, 'none'] as const) {
+      w.chain[8453] = home
+      expect([home, await w.prepared({}, (c: Ctx) => presign(c, [FILE]), '/remote/prepare')]).toEqual([home, 'CHAIN_UNREADABLE'])
+    }
   })
 
   test('the file the account was created with is no exception: one taken off at home does not go to Monad', async () => {
