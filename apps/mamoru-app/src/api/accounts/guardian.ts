@@ -640,10 +640,26 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     }
   })
 
+  /**
+   * otto/mamoru#613 (spec 018 RC-14): an account created with its recovery file has one while its home holds it, as two providers say; once
+   * it was taken off, another one can be set up. The refusal, or null for none. Nothing is read for an account created with none, nor
+   * where no file is offered. The file is there from the first block of that Safe, so any read of the Safe without it is of after it
+   * was taken off: no block has to be asked for. Not known is no refusal for good: later.
+   */
+  const holdsCreationFile = async (c: Context<AppEnv>, row: AccountRow): Promise<Response | null> => {
+    const { guardian } = row
+    if (!guardian) return null
+    const home = (await fileOffered(c.env.DB, row)) ? await readGuardiansTwice(c.var.chainFetch, ownerRpcUrls(c.env, BASE), BASE, row.address) : null
+    if (home?.kind === 'unread') return apiError(c, 503, 'Mamoru could not read your account just now. Nothing was prepared. Try again in a minute.', 'CHAIN_UNREADABLE')
+    if (home?.kind === 'safe' && !home.guardians.some((g) => isAddressEqual(g, guardian as Address))) return null
+    return apiError(c, 409, 'Your account already has a recovery file.', 'GUARDIAN_PRESENT')
+  }
+
   routes.post('/:accountKey/guardian/challenge', async (c) => {
     const row = await homeRow(c)
     if (row instanceof Response) return row
-    if (row.guardian) return apiError(c, 409, 'Your account already has a recovery file.', 'GUARDIAN_PRESENT')
+    const has = await holdsCreationFile(c, row)
+    if (has) return has
     // otto/mamoru#512 (review): a recovery file is set up only where Mamoru can run its recovery (guardian_recovery) and
     // warns the owner of one in the app (recovery_alert_banner); otherwise the file would be a promise Mamoru cannot keep.
     if (!(await fileOffered(c.env.DB, row))) return apiError(c, 409, 'A recovery file cannot be set up for this account yet.', 'GUARDIAN_NOT_OFFERED')
@@ -676,7 +692,8 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     }
     const asksTeam = !(body instanceof Response) && body.team === true
     const teamAlone = asksTeam && body.nonce === undefined && body.proof === undefined
-    if (row.guardian && !teamAlone) return apiError(c, 409, 'Your account already has a recovery file.', 'GUARDIAN_PRESENT')
+    const has = teamAlone ? null : await holdsCreationFile(c, row)
+    if (has) return has
     if (!(await fileOffered(c.env.DB, row))) return apiError(c, 409, 'A recovery file cannot be set up for this account yet.', 'GUARDIAN_NOT_OFFERED')
     if (body instanceof Response) return body
     const team = asksTeam ? (await teamOffered(c.env.DB, teamSafes(c.env), row))?.address : undefined
@@ -714,7 +731,8 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
   routes.post('/:accountKey/guardian/safe/prepare', async (c) => {
     const row = await homeRow(c)
     if (row instanceof Response) return row
-    if (row.guardian) return apiError(c, 409, 'Your account already has a recovery file.', 'GUARDIAN_PRESENT')
+    const has = await holdsCreationFile(c, row)
+    if (has) return has
     if (!(await fileOffered(c.env.DB, row))) return apiError(c, 409, 'Recovery cannot be set up for this account yet.', 'GUARDIAN_NOT_OFFERED')
     const body = await readJson(c)
     if (body instanceof Response) return body
