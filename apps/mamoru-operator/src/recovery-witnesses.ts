@@ -103,16 +103,14 @@ export const opinions = <T extends { operator: string }>(said: readonly T[], is:
 
 /**
  * What the Safe's guardians are now, by two independent providers that are more than those that say otherwise: for what cannot be left to one, which
- * may be behind or lie. Each is asked at its last block, one of this last minute and not before `after`, the last change of them that is
- * known here. Throws when they do not agree: nothing is known then.
+ * may be behind or lie. Each is asked at its last block, one of this last minute. Throws when they do not agree: nothing is known then.
  */
-export async function guardiansNow(net: { client: PublicClient; witnesses: RecoveryWitnesses }, safe: Address, registry: Registry, o: { after?: number; scrub?: (text: string) => string } = {}): Promise<Exclude<GuardianRead, { kind: 'unread' }>> {
+export async function guardiansNow(net: { client: PublicClient; witnesses: RecoveryWitnesses }, safe: Address, registry: Registry, o: { scrub?: (text: string) => string } = {}): Promise<Exclude<GuardianRead, { kind: 'unread' }>> {
   const read = async (client: PublicClient, fork = false) => {
     const { number, hash, timestamp } = await client.getBlock()
     if (number === null || !hash) throw new Error('its last block has no number or hash')
     const age = Math.floor(Date.now() / 1000) - Number(timestamp)
     if (!fork && age > GUARDIANS_NOW_MAX_AGE_S) throw new Error(`its last block is ${age} s old`)
-    if (o.after !== undefined && number < BigInt(o.after)) throw new Error(`its last block is ${number}, before ${o.after}`)
     const c = client as unknown as GuardianClient
     const at = { blockHash: hash, requireCanonical: true }
     const r = await readGuardian({ getCode: (a) => c.getCode({ ...a, ...at }), readContract: (a) => c.readContract({ ...a, ...at }) }, safe, registry)

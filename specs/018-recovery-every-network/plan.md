@@ -140,7 +140,7 @@ Today `LiveAccount.webauthn` does two jobs: it derives the address and it is the
   Safe is not made, and one that is there already is not enabled, nor its enable sent again, while two providers of
   Ethereum say that the file has power there. One that Mamoru runs already is not asked.
 - With two recovery modules on at home the file may be on the one that is not read. That is kept as a doubt apart from
-  the mark (`creationFileUnsure`), by a status of one node too, and it stops the Safe on Monad as the mark does. The mark
+  the mark (`creationFileUnsure`), by two providers too, and it stops the Safe on Monad as the mark does. The mark
   takes its place once the file is known to have left. That it is there is said by two providers at a later nonce of the
   home than the one of the doubt, because a read that began before can answer after.
 - A move of money and a conversion do not ask: the owner's money leaves only through that Safe (otto/mamoru#664).
@@ -158,11 +158,16 @@ Today `LiveAccount.webauthn` does two jobs: it derives the address and it is the
   Safe that follows its home and uses no kept signature, whatever its own node shows. A node there that finds no Safe where
   there is one does no harm: what is signed is of nonce 0, which that Safe takes only while no guardian was ever put on it
   or taken off.
-- The removal of a guardian from the home, the team's Safe too, is written down on the account with its nonce, as the last
-  thing before it is sent (`guardiansLeft`), and so is one that a read misses. A read of the home by two providers that is
-  not past it may be from before the guardian left, so it says nothing, on any network. One function asks it, the one that
-  every such read goes through (`guardiansConfirmed`). It is compared with the nonce of each read and never taken off: a
-  provider that was ahead once can be behind the next time. The same removal can be approved and sent again meanwhile.
+- What came on a Safe of the account or left it is written down with the nonce that did it (`guardianMoves`): a removal as
+  the last thing before it is sent, a set-up once it is seen there, one that this operator's own node misses, and what two
+  providers agreed on. A read of that Safe by two providers that is not past the nonce may be from before it, so for two
+  minutes it says nothing, on any network. One function asks it, the one that every such read goes through
+  (`guardiansConfirmed`). Two minutes are enough: a provider counts only with a block of the last 60 s, so what two of
+  them agree on after that is later. A removal that can still run is the one that holds for longer, while the Safe is at
+  its nonce. The same removal can be approved and sent again meanwhile.
+- One node alone makes that read wait, and nothing more: this operator's node can be the first to show that a guardian
+  left, and it can be wrong. What lasts is of two providers, asked at the look at the account that shows something else
+  than its record. What an owner needs to stop a recovery, or to take a guardian off, asks none of these.
 - A Safe there takes the guardians its home holds, whichever they are: the bare one is made without the file of the
   creation when that one left. A signature kept for others is dropped, and never sent. One that is there and is not to take
   that file keeps what it has.
@@ -175,19 +180,42 @@ Today `LiveAccount.webauthn` does two jobs: it derives the address and it is the
 
 ### What the operator of the home writes down of it
 
-A note is written before the step it is about, or is of what a read showed. It goes only by what proves that it is over; a
-row that is never taken off is compared with the block or the nonce of each read.
+A note is written before the step it is about, or is of what a read showed. What lasts is of two independent providers, or
+of a transaction that this operator sends. There is one list of what moved, `guardianMoves`, and one rule for it, in one
+function (`pastEveryMove`): a read of two providers that is not past the nonce of a move says nothing for two minutes, and
+nothing at the very nonce of a removal for as long as that one can run. "Two minutes" is twice the age that a provider's
+last block may have, from the time that is kept with the move; a time that is still to come counts as of now, once.
 
-| Note | What it says | Written | Goes |
-| --- | --- | --- | --- |
-| `guardiansLeft` {address, nonce} | This guardian left the home, or its removal was sent. A read of the home that is not past the nonce says nothing. | By the removal, the last thing before the broadcast. By a read that misses one the home had, with the nonce before that read. | Never. Only raised. |
-| `guardiansChangedAt` {chain: block} | The block of the last change of guardians that ran. A provider that is before it says nothing. | With the receipt. Until there is one the row above holds the home. | Never. Only raised. |
-| `creationFileLeft` | The file of the creation left the home. | With the receipt of its removal, or by a read that misses it with every module read. | Never. |
-| `creationFileUnsure` {nonce} | Two recovery modules were on at that nonce, and the file is not on the one that is read. | By that read. | By two providers past that nonce that show it there. By a read without it: `creationFileLeft` takes its place, and its nonce goes to `guardiansLeft`. |
-| `filesHad` {chain, address, sent, gone} | The files each Safe has had, or was sent with that nonce. | Before each send, on disk, or nothing is sent. By each read. | Never. `gone` is of a read, and a later one that shows the file ends it. |
-| `guardian` {pending, proof, gone} | The guardian of the home that Mamoru set up or found. | Before the set-up is sent, with its nonce (`pending`). | `pending`, by a read past that nonce. The record, by a read past it without the guardian, ten minutes after the first one. Nothing that keeps a file off a Safe is in it. |
-| `oneAuth.remote.guardian` {held, at} | Money for the Safe on Monad waits until it holds what the home holds. | Before the request that puts guardians there, on disk, or nothing is sent. With the first line that names that Safe or calls it ready. | `held` is of each answer of the operator there. The mark, only when that request was refused before anything left, and not for a guardian that is there: one request at a time, under the owner-set lock, and the pass that asks waits for it. |
-| `remoteGuardianSigs` (operator on Monad) | What the owner signed for a Safe that is not made. | Before the owner is told that it is kept. | When that Safe is there, or when the home, by two providers, holds something else. |
+| Note | What it says | Written | Goes | Can one wrong answer hold the account, or mislead it, for good? |
+| --- | --- | --- | --- | --- |
+| `guardianMoves` {chain, address, nonce, at, by} | This guardian came on that Safe or left it with that nonce. | `removal`: the last thing before the broadcast, with the nonce it spends. `setup`: when it is there, or its receipt is, with the nonce we sent it with. `look`: this operator's own node misses one that was there at its last look. `two`: two providers put one on the record of the home, or took one off. | It stays, and after its time it says nothing. The last one of each kind takes the place of the one before, and each nonce of a removal has its own. A `look` goes when this node shows that guardian again after the two minutes. | No. Two minutes. A node that goes on saying the same starts no second wait. One that says each time something else, there and not there, starts one each time: at the end of each the read passes. A removal that was signed with a nonce the home never had holds for two minutes too. |
+| `creationFileLeft` | The file of the creation left the home. | By two providers past every move, one recovery module on or none. | Never. | No: one node, and the receipt of its removal, do not write it. |
+| `creationFileUnsure` {nonce} | Two recovery modules were on at that nonce, and the file is not on the one that is read. | By two providers. | By two providers past that nonce that show it there. By two that do not: `creationFileLeft` takes its place. | No: the nonce is of two providers. |
+| `filesHad` {chain, address, sent, gone} | The files each Safe has had, or was sent with that nonce. | Before each send, on disk, or nothing is sent. By each read, of one node too. | Never. `gone` is of a read, and a later one that shows the file ends it. | One file, not the account. A file that is refused for it has no power there by two providers. If a node made it up, that file cannot be set up, and a new one can. |
+| `guardian` {at, pending, proof} | The guardian of the home that Mamoru set up, or that two providers found. | Before the set-up is sent, with its nonce (`pending`). One that nobody recorded, by two providers. | By two providers past every move that do not show it. `pending`, by a look that shows it. | No. One node puts nothing on it and takes nothing off it. |
+| `teamGuardians` | The Safes of the team that the home holds, for a start that has them in no setting any more. | By a look that shows one of the settings. | By a look that does not. | No: the next look puts it back. What waits for the home's guardians goes by the record too. |
+| `oneAuth.remote.guardian` {held, at} | Money for the Safe on Monad waits until it holds what the home holds. | Before the request that puts guardians there, on disk, or nothing is sent. With the first line that names that Safe or calls it ready. | `held` is of each answer of the operator there. The mark, only when that request was refused before anything left, and not for a guardian that is there: one request at a time, under the owner-set lock, and the pass that asks waits for it. | No. `held` is asked again at each pass. |
+| `remoteGuardianSigs` (operator on Monad) | What the owner signed for a Safe that is not made. | Before the owner is told that it is kept. | When that Safe is there, or when the home, by two providers, holds something else. | No. The owner signs again. |
+
+**What it stops.** What would be made or set up by an old read of it: a set-up on another network, one on the home of a
+file that was on it before or beside a file of the creation, the start of the Safe on Ethereum, and the making, the
+signature and the key of one on Monad, so also a change of owners that makes a new one there. It stops no removal of a
+guardian, and no cancel of a recovery.
+
+**What it costs.** Nothing by itself: no pass asks for it, and the pass that finalizes a recovery waits for none of it. One
+read of two providers is 14 calls to each. It is made at a look at the account, and only while this operator's node shows
+something else than the record. An account like its record costs none in a day; one that is not, one read for each look
+until two providers settled it. With two recovery modules on nothing more can be known, so they are asked once by each
+process and once more each time the nonce of the home moves. Until then each question costs one call to this operator's own
+node: 1,440 in a day while a Safe on Monad waits to be made, which is the one thing that asks each minute.
+
+**What it does not cover.** A guardian that somebody puts on the home outside Mamoru goes on the record once two providers
+show it, so for the minute that they can be behind this node nothing here knows of it. A `look` that was wrong and that no
+later look corrected is the same one when that guardian does leave, outside Mamoru: it starts no wait of its own.
+
+The operator of the pull request before this one (#697) keeps the block of the last receipt in place of this list, with no
+end: a receipt with a block far ahead holds the reads of that Safe for good. No operator is deployed from a commit between
+the merge of #697 and that of #699.
 
 The answers `RemotePeer` keeps (runs, waits for its owner) are in memory. They only spare a read for a request that cannot
 make a Safe, and one that a signature crossed does not count.

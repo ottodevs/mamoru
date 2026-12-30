@@ -241,27 +241,28 @@ export type AccountState = {
    * guardian was found there, by an operator or before this was kept: nobody has shown Mamoru whose it is. An account created with
    * its file has a record only for the team's Safe beside it.
    */
-  /** `gone`: since when the reads of the home miss it. Once that is long enough it was taken off outside Mamoru, and the record goes. */
-  guardian?: { address: string; at: string; pending?: { nonce: string }; proof?: { kind: 'file' | 'safe'; nonce: string }; gone?: string }
+  /** One that is not on the home any more goes from here when two providers say so, and one that Mamoru did not set up comes here so too. */
+  guardian?: { address: string; at: string; pending?: { nonce: string }; proof?: { kind: 'file' | 'safe'; nonce: string } }
   /**
-   * otto/mamoru#613 (spec 018 RC-14): each guardian that left the home, or whose removal was sent, whoever it was of, with a nonce that the
-   * home has to be past for a read of it to be from after that: the one its removal spends, written before that is sent, or the one before the
-   * first read of ours that missed it. A read that is not past all of them says nothing of what the home holds (Operator.pastEveryRemoval).
-   * Only raised, and never taken off: a provider that was ahead once can be behind the next time.
+   * otto/mamoru#613 (spec 018 RC-14): the guardians that came on a Safe of the account or left it, each with the nonce that Safe has to be past for
+   * a read to be from after that, and when it was noted. A read of two providers that is not past one of the last two minutes says nothing
+   * (Operator.pastEveryMove). `by`: a removal that is about to be sent, with the nonce it spends, which holds at that very nonce for as long as it
+   * can still run; a set-up of ours that is there now, with the nonce it spent; what this operator's own node did not show any more in a
+   * look; what two providers agreed on. After the two minutes the others say nothing, and stay.
    */
-  guardiansLeft?: { address: string; nonce: string }[]
+  guardianMoves?: { chainId: number; address: string; nonce: string; at: string; by: 'removal' | 'setup' | 'look' | 'two' }[]
   /**
    * otto/mamoru#615: the guardians on the home that are, or were when they were first seen, a Safe of the team. What says at the start
    * that one of them is in no MAMORU_TEAM_SAFE* any more (`teamSafesLost`).
    */
   teamGuardians?: string[]
-  /** otto/mamoru#615: the home's Safe was seen without the file it was created with (`ctx.guardian`): that key there again is one that was found. */
+  /** otto/mamoru#615: the file it was created with (`ctx.guardian`) left the home, by two providers: that key there again is one that was found. */
   creationFileLeft?: true
   /**
    * otto/mamoru#613 (spec 018 RC-14): whether that file is still on the home is not known: two recovery modules are on there, and it is not
-   * among the guardians of the one that is read. Not `creationFileLeft`, which stays for good: it goes with that mark, and its nonce to
-   * `guardiansLeft`, or when two providers read the file there after that. `nonce`: of the home, when it was last read so (absent: written
-   * before this was kept). What an older read shows does not end it.
+   * among the guardians of the one that is read. Not `creationFileLeft`, which stays for good: it goes with that mark, or when two providers
+   * read the file there after that. `nonce`: of the home, when it was last read so (absent: written before this was kept). What an older read
+   * shows does not end it.
    */
   creationFileUnsure?: { nonce?: string }
   /**
@@ -272,8 +273,6 @@ export type AccountState = {
    * seen it there, and its set-up was sent with this nonce of the Safe: it was there once the Safe is past it, and never before.
    */
   filesHad?: { address: string; chainId: number; safe: string; found?: true; gone?: true; sent?: string }[]
-  /** otto/mamoru#613: by network, the block of the last change of guardians that this operator sent there and saw run: an earlier block shows what was before. */
-  guardiansChangedAt?: Record<string, number>
   /** otto/mamoru#613: the changes of guardians that the relayer paid for on Ethereum on one day (UTC). */
   ethereumGuardianSends?: { day: string; sent: number }
   /** Registry trust calls already ran on this Safe (first activation). */

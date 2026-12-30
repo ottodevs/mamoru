@@ -49,6 +49,15 @@ export const TEAM = TEAM_SAFE.address
  */
 export type World = { /** The Safe, when it is not SAFE, and its chain. */ safe?: Address; chainId?: number; on?: Address[]; /** The code at the recovery file's address. */ fileCode?: () => Hex | undefined; held?: Partial<Record<Address, Partial<Held>>>; registry?: Registry; codeOf?: (a: Address) => Hex | undefined; unread?: Address[]; said?: boolean; send?: 'refused' | 'lost' | 'reverted' | 'silent'; landing?: () => void; owners?: Address[]; /** The team's Safes this operator has, and what the chain has at each of them. */ teams?: TeamSafes; team?: Partial<Team> | null; /** What happens while a transaction is simulated, and while a signed one waits for its turn, before it is told. */ simulating?: () => Promise<void>; queued?: () => Promise<void>; /** An alert that cannot be given throws here. */ alert?: () => void }
 
+/** Two independent providers that show what this node shows, as of now: `client` is what is asked each time, for a test that changes it. */
+export const twoLike = (client: () => PublicClient) =>
+  ['one', 'two'].map((operator) => ({
+    operator,
+    client: new Proxy({} as PublicClient, {
+      get: (_, name) => (name === 'getBlock' ? async () => ({ number: 1_000n, hash: `0x${'b1'.repeat(32)}`, timestamp: BigInt(Math.floor(Date.now() / 1000)) }) : (client() as unknown as Record<string | symbol, unknown>)[name]),
+    }),
+  }))
+
 export function world(o: World = {}) {
   const registry = o.registry ?? later
   const empty = (): Held => ({ guardians: [], threshold: 0n, nonce: 0n, request: null })

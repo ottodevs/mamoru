@@ -3214,6 +3214,28 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
     expect([accounts.k0!.guardianRecovery!.state, (w.op as unknown as { recoveryPass: unknown }).recoveryPass]).toEqual(['done', null])
   })
 
+  test('RC-14: two providers that hang, and 50 accounts with a guardian to be settled by them: a recovery that is due is finalized meanwhile, and nobody is asked for the 50', async () => {
+    const w = world({ request: { guardiansApprovalCount: 1n, newThreshold: 1n, executeAfter: 2_000n, newOwners: [owner.address] }, now: 2_000n })
+    w.acc.guardianRecovery = { ...record }
+    const inside = w.op as unknown as { cfg: { recoveryWitnesses: unknown }; store: { state: { accounts: Record<string, AccountState> } } }
+    const { accounts } = inside.store.state
+    delete accounts[ctx.accountKey]
+    const stranger = getAddress(`0x5a7e${'0c'.repeat(18)}`)
+    // One that was found, one that a removal took, one in doubt.
+    const ways: Partial<AccountState>[] = [
+      { guardian: { address: stranger, at: '2026-12-01T00:00:00.000Z' } },
+      { guardianMoves: [{ chainId: 8453, address: stranger, nonce: '3', at: new Date().toISOString(), by: 'removal' }] },
+      { creationFileUnsure: { nonce: '3' } },
+    ]
+    for (let i = 0; i < 50; i++) accounts[`k${i}`] = { ...structuredClone(w.acc), guardianRecovery: undefined, accountKey: `k${i}`, ctx: { ...ctx, accountKey: `k${i}`, ...(i % 3 === 2 ? { guardian: stranger } : {}) }, ...ways[i % 3] } as AccountState
+    accounts[ctx.accountKey] = w.acc
+    let asked = 0
+    const hung = new Proxy({}, { get: (_, name) => (name === 'then' ? undefined : () => (asked++, new Promise(() => {}))) })
+    inside.cfg.recoveryWitnesses = ['one', 'two'].map((operator) => ({ operator, client: hung }))
+    const pass = w.op.tickGuardianRecoveries().then(() => 'ended')
+    expect([await Promise.race([pass, Bun.sleep(2_000).then(() => 'still at it')]), w.sent.length, asked]).toEqual(['ended', 1, 0])
+  })
+
   test('what a pass answers for is the block it asked about, and it writes nothing over another one', async () => {
     const w = ran({ final: LATEST })
     await w.op.tickGuardianRecoveries()

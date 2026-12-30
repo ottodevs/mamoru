@@ -185,7 +185,7 @@ describe('an enable with the guardians of the home', () => {
     const same = with_({ guardians }, { sendLands: true })
     same.bo.siblingGuardians = async ({ accountKey }) => (accountKey === 'k' ? { ...guardians } : null)
     await same.bo.tick()
-    expect([same.sent.length, same.journal().state, same.set]).toEqual([1, 'done', [['k', guardians, 77]]])
+    expect([same.sent.length, same.journal().state, same.set]).toEqual([1, 'done', [['k', guardians]]])
     // The file was taken off, another took its place, or nobody could read it: nothing leaves, and nothing is counted.
     for (const now of [async () => null, async () => ({ ...guardians, add: [SAFE] }), async () => Promise.reject(new Error('later'))]) {
       const m = with_({ guardians }, { sendLands: true })
@@ -294,7 +294,7 @@ describe('an enable with the guardians of the home', () => {
     }
   })
 
-  test('while the session is not listed yet each pass says the block where it ran, and no later one', async () => {
+  test('while the session is not listed yet each pass says that it ran', async () => {
     const chain = { ...base, execLog: 'success' as const }
     const m = with_({ guardians }, chain, () => T0 + 60_000)
     const live = (m.bo as unknown as { l1: { getBlock: () => Promise<unknown> } }).l1
@@ -302,14 +302,14 @@ describe('an enable with the guardians of the home', () => {
       live.getBlock = async () => ({ number, timestamp: 0n })
       await m.bo.tick()
     }
-    expect(m.set).toEqual([['k', guardians, 42], ['k', guardians, 42]])
+    expect(m.set).toEqual([['k', guardians], ['k', guardians]])
   })
 
   test('that Safe has had them from when it is seen to have run, however that is seen', async () => {
     const seen: [Partial<StoredSibling>, Partial<Chain>, unknown[]][] = [
-      [{ guardians }, { enabled: true }, [['k', guardians, 0]]],
-      [{ guardians, state: 'failed' }, { enabled: true }, [['k', guardians, 0]]],
-      [{ guardians }, { execLog: 'success' }, [['k', guardians, 42]]],
+      [{ guardians }, { enabled: true }, [['k', guardians]]],
+      [{ guardians, state: 'failed' }, { enabled: true }, [['k', guardians]]],
+      [{ guardians }, { execLog: 'success' }, [['k', guardians]]],
       [{ guardians }, { execLog: 'failure' }, []],
       [{ guardians }, { nonceFinal: 1n }, []],
     ]

@@ -18,6 +18,7 @@ import { HttpError, Operator, type OperatorConfig } from '../src/operator.ts'
 import { RemotePeer } from '../src/remote-peer.ts'
 import type { Relayer } from '../src/relayer.ts'
 import type { AccountState, StateStore } from '../src/state.ts'
+import { twoLike } from './guardian-world.ts'
 
 // otto/mamoru#512: the operator side of the recovery file as guardian on an existing account (setup and the passkey's
 // cancel), on a Safe and a SocialRecoveryModule answered by a fake node, with the software passkey. The same flow against
@@ -815,7 +816,7 @@ function operator(o: Parameters<typeof world>[0] = {}) {
   const client = deps.client
   const state = { accounts: {} as Record<string, AccountState> }
   const store = { state, save: () => {} } as unknown as StateStore
-  const cfg = { chainId: 8453, registry: baseRegistry, blockTimeMs: 2_000, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1 } as OperatorConfig
+  const cfg = { chainId: 8453, registry: baseRegistry, blockTimeMs: 2_000, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, recoveryWitnesses: twoLike(() => client) } as OperatorConfig
   const op = new Operator(cfg, client, relayer, store)
   const acc: AccountState = { accountKey: ctx.accountKey, ctx, trusted: true, active: true, grants: [], revoked: [], managedTokenIds: [], depositsAfter: '0', historyFromBlock: '0', epoch: 0, ops: [], seq: 0 }
   state.accounts[ctx.accountKey] = acc
@@ -967,13 +968,13 @@ describe('guardian gate and what it blocks after (#512)', () => {
     expect(op.siblingInScope(ctx)).toBe(false)
   })
 
-  test('otto/mamoru#615: a removal that ran and could not be read after it takes the record with it; one that leaves a guardian does not', async () => {
-    for (const [remaining, stays] of [['0', false], ['1', true], [undefined, true]] as const) {
-      const { op, acc } = operator()
+  test('otto/mamoru#615: a removal that ran and could not be read after it takes the record with it once two providers do not show that guardian', async () => {
+    for (const [what, shown, stays] of [['gone', [], false], ['there', [fileKey.address], true], ['not read', null, true]] as const) {
+      const { op, acc } = operator({ enabled: true, modules: [RECOVERY_MODULE, SAFE7579], guardians: [...(shown ?? [])], threshold: BigInt(shown?.length ?? 0), unread: !shown })
       acc.guardian = { address: fileKey.address, at: '' }
-      ;(op as unknown as { guardianRelay: () => unknown }).guardianRelay = () => ({ removalOf: () => fileKey.address, submit: async () => ({ state: 'done', action: 'remove', status: { state: 'not-read' }, ...(remaining ? { remaining } : {}) }) })
+      ;(op as unknown as { guardianRelay: () => unknown }).guardianRelay = () => ({ removalOf: () => fileKey.address, submit: async () => ({ state: 'done', action: 'remove', status: { state: 'not-read' }, remaining: '0' }) })
       await op.submitGuardianRemove(ctx, {} as never)
-      expect(!!acc.guardian).toBe(stays)
+      expect([what, !!acc.guardian]).toEqual([what, stays])
     }
   })
 

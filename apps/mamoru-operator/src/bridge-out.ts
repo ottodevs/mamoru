@@ -1793,8 +1793,8 @@ export class BridgeOut {
   siblingGuardians: (account: { accountKey: string }, at: { made: boolean; nonce: bigint }) => Promise<GuardianFollow | null> = () => Promise.reject(new HttpError(503, 'SIBLING_UNAVAILABLE', 'its recovery method is not known here'))
   /** otto/mamoru#613 (spec 018 RC-14), set at boot (Operator.siblingGuardiansSent): a set-up with these is about to be sent. It throws where that is not kept, and then nothing is. */
   siblingGuardiansSent: (accountKey: string, change: GuardianFollow, nonce: bigint) => void = () => {}
-  /** otto/mamoru#613 (spec 018 RC-14), set at boot (Operator.siblingGuardiansSet): that set-up ran with this change, in this block, 0 where it is not known. It throws where that is not kept, and then the row is not done. */
-  siblingGuardiansSet: (accountKey: string, change: GuardianFollow, block: number) => void = () => {}
+  /** otto/mamoru#613 (spec 018 RC-14), set at boot (Operator.siblingGuardiansSet): that set-up ran with this change. It throws where that is not kept, and then the row is not done. */
+  siblingGuardiansSet: (accountKey: string, change: GuardianFollow) => void = () => {}
 
   /** otto/mamoru#508: the owners the sibling must add (call order), from the home's owners and the sibling's own (deployed) or created ones. */
   private async siblingAdds(ctx: AccountContext, safe: Address, deployed: boolean): Promise<Address[]> {
@@ -2114,14 +2114,14 @@ export class BridgeOut {
       c.state = 'failed'
       return
     }
-    if (ok) this.siblingRan(accountKey, c, Number(receipt.blockNumber))
+    if (ok) this.siblingRan(accountKey, c)
     const enabled = ok && (await this.siblingEnabled(c))
     c.state = enabled ? 'done' : 'unconfirmed'
   }
 
-  /** Its enable ran, in this block where it is known: whoever keeps which files a Safe has had is told first, and only then is the row done. Where that is not kept it throws, and the next pass tells it again. */
-  private siblingRan(accountKey: string, c: StoredSibling, block = 0): void {
-    if (c.guardians) this.siblingGuardiansSet(accountKey, c.guardians, block)
+  /** Its enable ran: whoever keeps which files a Safe has had is told first, and only then is the row done. Where that is not kept it throws, and the next pass tells it again. */
+  private siblingRan(accountKey: string, c: StoredSibling): void {
+    if (c.guardians) this.siblingGuardiansSet(accountKey, c.guardians)
   }
 
   private async siblingEnabled(c: StoredSibling): Promise<boolean> {
@@ -2174,7 +2174,7 @@ export class BridgeOut {
         // Executed, yet SmartSession does not list the session (removed since, or a read behind): never stuck silently.
         logErr(`[alert] bridge-out sibling ${accountKey.slice(0, 8)}: ${c.safe}'s enable executed (${ran.tx}) but the V4 session is not listed`, undefined)
         c.state = 'unconfirmed'
-        this.siblingRan(accountKey, c, ran.block)
+        this.siblingRan(accountKey, c)
       } else if (!ran) {
         const code = fin < BigInt(c.fromBlock) ? '0x' : await this.l1.getCode({ address: c.safe, blockNumber: fin })
         const nonceFin = !code || code === '0x' ? null : ((await this.l1.readContract({ address: c.safe, abi: safeNonceAbi, functionName: 'nonce', blockNumber: fin })) as bigint)
@@ -2305,7 +2305,7 @@ export class BridgeOut {
    * LOG_WINDOW_BLOCKS (the signed swap's deadline is CONVERT_DEADLINE_SEC, ~75 blocks: it cannot run later). The hash
    * is read from the indexed topic or, for a Safe build that does not index it, from the data. Null: not found.
    */
-  private async findExecution(safe: Address, safeTxHash: Hex, from: bigint, upTo?: bigint): Promise<{ tx: Hex; success: boolean; block: number } | null> {
+  private async findExecution(safe: Address, safeTxHash: Hex, from: bigint, upTo?: bigint): Promise<{ tx: Hex; success: boolean } | null> {
     const head = upTo ?? (await this.l1.getBlockNumber({ cacheTime: 0 }))
     const end = head < from + LOG_WINDOW_BLOCKS ? head : from + LOG_WINDOW_BLOCKS
     const want = safeTxHash.toLowerCase()
@@ -2316,7 +2316,7 @@ export class BridgeOut {
         const t0 = l.topics[0]
         if (t0 !== EXECUTION_SUCCESS_TOPIC && t0 !== EXECUTION_FAILURE_TOPIC) continue
         const h = (l.topics[1] ?? `0x${l.data.slice(2, 66)}`).toLowerCase()
-        if (h === want && l.transactionHash) return { tx: l.transactionHash, success: t0 === EXECUTION_SUCCESS_TOPIC, block: Number(l.blockNumber) }
+        if (h === want && l.transactionHash) return { tx: l.transactionHash, success: t0 === EXECUTION_SUCCESS_TOPIC }
       }
     }
     return null
