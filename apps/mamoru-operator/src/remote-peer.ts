@@ -6,7 +6,7 @@ import type { ReleaseView } from './release.ts'
 import type { PeerAnnounceAnswer } from './readiness.ts'
 import type { GuardianPhase } from './guardian.ts'
 import type { SafeForRecovery } from './guardian-recovery.ts'
-import type { AttemptWord, StageBody } from './recovery-attempt.ts'
+import type { AloneStage, AttemptWord, StageBody } from './recovery-attempt.ts'
 import type { PeerStands } from './recovery-progress.ts'
 
 type Stands = PeerStands
@@ -202,6 +202,12 @@ export class RemotePeer {
 
   async recoveryStage(remote: AccountContext, stage: StageBody): Promise<void> {
     const b = (await this.recovery(remote, 'recovery-stage', stage)) as { attempt?: unknown } | null
+    if (b?.attempt !== stage.nonce) throw new RemotePeerError(502, 'HTTP_502', 'the operator on the other network did not say that it has the request')
+  }
+
+  /** RC-37: the request that recovers that Safe alone. */
+  async recoveryAlone(remote: AccountContext, stage: AloneStage): Promise<void> {
+    const b = (await this.recovery(remote, 'recovery-alone', stage)) as { attempt?: unknown } | null
     if (b?.attempt !== stage.nonce) throw new RemotePeerError(502, 'HTTP_502', 'the operator on the other network did not say that it has the request')
   }
 

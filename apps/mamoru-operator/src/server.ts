@@ -69,7 +69,7 @@ function decodeContext(header: string): AccountContext {
 // release, release/status, release/cancel (#278, #354): a V4 remote Safe's return home, asked by its home's operator
 // (RemotePeer), signed like every other account route. Before #354 they were dispatched but not listed here, so a
 // return-home release got the generic 404.
-const ROUTE = /^\/api\/accounts\/([^/]+)\/(funding|ops|withdraw-assets|activate\/prepare|activate|transfer\/prepare|transfer|stop\/prepare|stop|renew\/prepare|renew|strategy-move\/prepare|strategy-move|bridge-out\/prepare|bridge-out|eth-convert\/prepare|eth-convert|ethereum-sibling\/prepare|ethereum-sibling|remote-key|provision|remote-announce|release\/status|release\/cancel|release|migrate-v4\/prepare|migrate-v4\/status|migrate-v4|return-home\/prepare|return-home\/fence|return-home\/status|return-home|monad-sell\/prepare|monad-sell|one-auth-key|one-auth-start|backup-owner\/prepare|backup-owner|guardian\/cancel\/prepare|guardian\/cancel|guardian\/close\/prepare|guardian\/close|guardian\/safes|guardian\/remove\/prepare|guardian\/remove|guardian\/remote\/prepare|guardian\/remote|guardian\/prepare|guardian|guardian-safe|recovery-safe|recovery-stage|recovery-decide|recovery-stands|guardian-recovery\/targets|guardian-recovery\/start|remote-guardian\/prepare|remote-guardian|guardian-recovery\/prepare|guardian-recovery|guardian-recovery\/progress)$/
+const ROUTE = /^\/api\/accounts\/([^/]+)\/(funding|ops|withdraw-assets|activate\/prepare|activate|transfer\/prepare|transfer|stop\/prepare|stop|renew\/prepare|renew|strategy-move\/prepare|strategy-move|bridge-out\/prepare|bridge-out|eth-convert\/prepare|eth-convert|ethereum-sibling\/prepare|ethereum-sibling|remote-key|provision|remote-announce|release\/status|release\/cancel|release|migrate-v4\/prepare|migrate-v4\/status|migrate-v4|return-home\/prepare|return-home\/fence|return-home\/status|return-home|monad-sell\/prepare|monad-sell|one-auth-key|one-auth-start|backup-owner\/prepare|backup-owner|guardian\/cancel\/prepare|guardian\/cancel|guardian\/close\/prepare|guardian\/close|guardian\/safes|guardian\/remove\/prepare|guardian\/remove|guardian\/remote\/prepare|guardian\/remote|guardian\/prepare|guardian|guardian-safe|recovery-safe|recovery-stage|recovery-alone|recovery-decide|recovery-stands|guardian-recovery\/targets|guardian-recovery\/start|guardian-recovery\/alone|guardian-recovery\/alone\/start|remote-guardian\/prepare|remote-guardian|guardian-recovery\/prepare|guardian-recovery|guardian-recovery\/progress)$/
 
 // Amounts are base-unit strings on the wire; a bigint that slips into a view is sent as its decimal string.
 const wire = (_k: string, v: unknown) => (typeof v === 'bigint' ? v.toString() : v)
@@ -514,6 +514,12 @@ export function startServer(op: Operator, opts: { secret: string; hostname: stri
           return json(200, await op.recoverySafeHere(ctx, parse()))
         case 'POST recovery-stage':
           return json(200, await op.stageRecoveryHere(ctx, parse()))
+        case 'POST guardian-recovery/alone':
+          return json(200, await op.recoveryAlone(ctx, parse()))
+        case 'POST guardian-recovery/alone/start':
+          return json(200, await op.startRecoveryAlone(ctx, parse()))
+        case 'POST recovery-alone':
+          return json(200, await op.recoveryAloneHere(ctx, parse()))
         case 'POST recovery-decide':
           return json(200, await op.decideRecoveryHere(ctx, parse()))
         case 'POST recovery-stands':

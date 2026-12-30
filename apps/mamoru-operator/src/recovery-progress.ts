@@ -2,7 +2,7 @@
 // record alone, with no read of the chain: a page that is open asks once a minute, with no session.
 import type { RecoveryProgressView } from '@mamoru/domain'
 import { hasLeft, type RecoveryRecord } from './guardian-recovery.ts'
-import type { AttemptTarget, RecoveryAttempt } from './recovery-attempt.ts'
+import type { AloneSafe, AttemptTarget, RecoveryAttempt } from './recovery-attempt.ts'
 
 /** How the account's last recovery ended without a new owner alone: the record itself is dropped then, and its lock with it. */
 export type EndedRecovery = Pick<RecoveryRecord, 'chainId' | 'safe' | 'owner' | 'module' | 'challenge' | 'requestedAt' | 'executeAfter'> & {
@@ -78,15 +78,18 @@ export function withOthers(home: RecoveryStands, others: RecoveryStands[]): Reco
 
 /**
  * RC-24: an attempt on every Safe, with what its other operators said last of theirs. Before its decision, and until every operator was
- * told of it, it is being set up; dropped, nothing was sent anywhere; ended (RC-27), Mamoru sends nothing more for it.
+ * told of it, it is being set up; dropped, nothing was sent anywhere; ended (RC-27), Mamoru sends nothing more for it. `alone`: the Safes
+ * that are recovered alone since (RC-37), which are shown by that and not by the attempt that left them.
  */
-export function attemptStands(a: RecoveryAttempt, own: RecoveryStands[]): RecoveryStands {
+export function attemptStands(a: RecoveryAttempt, own: RecoveryStands[], alone: readonly AloneSafe[] = []): RecoveryStands {
   // Of one that is over, what has no record never left: that Safe is as it was.
   const state = a.ended || a.decision === 'drop' ? 'left-behind' : 'staged'
-  const line = (t: AttemptTarget, { over: _, kept: __, ...said }: Partial<PeerStands> = {}): RecoveryStands => ({ state: 'staging', startedAt: a.startedAt, readyAt: null, targets: [said.state ? (said as PeerStands) : { chainId: t.chainId, safe: t.safe, state, executeAfter: null, waitSeconds: t.waitSeconds }] })
+  const line = (t: Pick<AttemptTarget, 'chainId' | 'safe' | 'waitSeconds'>, { over: _, kept: __, ...said }: Partial<PeerStands> = {}): RecoveryStands => ({ state: 'staging', startedAt: a.startedAt, readyAt: null, targets: [said.state ? (said as PeerStands) : { chainId: t.chainId, safe: t.safe, state, executeAfter: null, waitSeconds: t.waitSeconds }] })
   const [home, ...rest] = a.own.map((t) => own.find((s) => s.targets[0]!.chainId === t.chainId) ?? line(t))
-  const all = withOthers(home!, [...rest, ...a.peers.map((p) => line(p, p.stands))])
+  const apart = (t: { chainId: number; safe: string }) => alone.some((s) => s.chainId === t.chainId && s.safe.toLowerCase() === t.safe.toLowerCase())
+  const others = [...rest, ...a.peers.map((p) => line(p, p.stands))].filter((s) => !apart(s.targets[0]!))
+  const all = withOthers(home!, [...others, ...alone.map((s) => line(s, s.stands ?? { chainId: s.chainId, safe: s.safe, state: 'staged', executeAfter: null, waitSeconds: s.waitSeconds }))])
   // Whoever finalized the home, also after the attempt ended or was dropped: what the account is follows from its chain (RC-27).
   const recovered = all.state === 'home_ready' || all.state === 'bound' || all.state === 'split'
-  return { ...all, state: recovered ? all.state : a.decision === 'drop' ? 'dropped' : a.ended ? 'ended' : all.state, leftOut: a.leftOut }
+  return { ...all, state: recovered ? all.state : a.decision === 'drop' ? 'dropped' : a.ended ? 'ended' : all.state, leftOut: a.leftOut.filter((s) => !apart(s)) }
 }

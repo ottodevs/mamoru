@@ -97,6 +97,7 @@ import { GUARDIAN_CHANGE_GAS, GuardianRelay, NOT_OFFERED, NOT_WAITING, NOTHING_T
 import { teamKeys, teamOf, teamSafeAt, teamSafeFor, type TeamSafe } from '@mamoru/account/team-safe'
 import type { TeamSafeReads } from './team-safe.ts'
 import { accountGuardians, accountSafe, noWayBackThere, SAFE_NETWORKS, type AccountGuardiansJson, type AccountSafeJson, type SafeChainId } from '@mamoru/account/guardian/every-safe'
+import type { AloneRecovery } from '@mamoru/account/guardian/recovery-alone'
 import type { RecoveryTargets } from '@mamoru/account/guardian/recovery-every'
 import { inPower, readGuardian, readRecoveryWait, RecoveryModuleCodeError, recoveryModulePin, RECOVERY_MODULE, waitText, type GuardianClient, type GuardianRead, type GuardianStatusJson, type RecoveryRequest, setUpWaitSeconds, socialRecoveryModuleAbi, type GuardianFollow } from '@mamoru/account/guardian'
 import { canStart, keepSigned, mayBeGood, signedOf, unspent, withSigned, type SignedRecovery } from './recovery-signed.ts'
@@ -367,7 +368,7 @@ const watchKey = (e: WatchedRecovery): string => `${watchedModule(e)} ${e.execut
 
 /** What a person has to look at when nobody settles how a recovery ended. Of ours, no word of it from a provider: it goes where a line is not cut. */
 const toLookAt = (rec: RecoveryRecord): string =>
-  `runbook: "A recovery whose end nobody settles"; look at another provider for the recovery module's events of this Safe ${rec.openIn === undefined ? `since ${rec.requestedAt}` : `from block ${rec.openIn} on`}, and for its owners: the new passkey is ${shortAddress(rec.owner)}`
+  `runbook: "A recovery whose end nobody settles"; look at another provider for the recovery module's events of this Safe ${rec.openIn === undefined ? `since ${rec.requestedAt}` : `from block ${rec.openIn} on`}, and for its owners: ${rec.to ? `it was to have ${rec.to.owners.map(shortAddress).join(',')}` : `the new passkey is ${shortAddress(rec.owner)}`}`
 
 /** otto/mamoru#652: one network that the recovery watch reads, and what it knows of it since the start. */
 type WatchNet = {
@@ -1064,7 +1065,7 @@ export type OperatorConfig = {
    * (remote-peer.ts), by chain id. A v6 approval asks the remote one for its session key, commits to the Safe that gives,
    * and once it lands asks it to provision that Safe. Absent for a chain: no v6 approval is built for it.
    */
-  remotePeers?: Partial<Record<number, Pick<RemotePeer, 'key' | 'provision'> & Partial<Pick<RemotePeer, 'migrateV4' | 'release' | 'releaseStatus' | 'announce' | 'returnHomeStatus' | 'remoteGuardian' | 'guardianSafe' | 'guardian' | 'recoverySafe' | 'recoveryStage' | 'recoveryDecide' | 'recoveryStands'>>>>
+  remotePeers?: Partial<Record<number, Pick<RemotePeer, 'key' | 'provision'> & Partial<Pick<RemotePeer, 'migrateV4' | 'release' | 'releaseStatus' | 'announce' | 'returnHomeStatus' | 'remoteGuardian' | 'guardianSafe' | 'guardian' | 'recoverySafe' | 'recoveryStage' | 'recoveryAlone' | 'recoveryDecide' | 'recoveryStands'>>>>
   /**
    * otto/mamoru#401, Base side: MamoruActionPolicyV3's depth (`_depthIn`) of `pool` on `chainId` over `bandTicks`, in its
    * budget token (token1 when `in1`), as the remote Safe's first swap will check it. A new remote Safe's cap is sized so
@@ -4842,7 +4843,7 @@ export class Operator {
         }
       },
       relay: (chainId) => this.recoveryRelayOf(chainId),
-      peer: peer?.recoverySafe && peer.recoveryStage && peer.recoveryDecide && peer.recoveryStands ? (peer as RemotePeer) : null,
+      peer: peer?.recoverySafe && peer.recoveryStage && peer.recoveryAlone && peer.recoveryDecide && peer.recoveryStands ? (peer as RemotePeer) : null,
       // RC-22: by this operator's records, and never what the Worker says. A V4 remote follows the owners of its home by itself (RC-35).
       safes: (acc) => ({
         own: [{ chainId: this.cfg.chainId as SafeChainId, safe: getAddress(acc.ctx.address) as Address }, ...(this.siblingKnown(acc) ? [{ chainId: ETHEREUM_CHAIN_ID as SafeChainId, safe: getAddress(acc.ctx.address) as Address }] : [])],
@@ -4914,6 +4915,33 @@ export class Operator {
     this.recoveryGoesOn(acc)
     if (!this.siblingKnown(acc)) void this.noteStrangeSafe(acc).catch((e) => logErr(`[guardian-recovery] ${acc.accountKey.slice(0, 8)} whether there is a Safe at its address on Ethereum is not known:`, e))
     return started
+  }
+
+  /** POST guardian-recovery/alone (RC-37): what a recovery of one Safe that stayed behind is signed for. */
+  async recoveryAlone(ctx: AccountContext, body: unknown): Promise<AloneRecovery> {
+    const acc = this.everyRecoveryAsked(ctx)
+    return this.recoveryAttempts().alone(acc, body).catch((e) => this.backupRefusal(e))
+  }
+
+  /** POST guardian-recovery/alone/start: that one, as the file signed it. */
+  async startRecoveryAlone(ctx: AccountContext, body: unknown): Promise<{ attempt: string; progress: RecoveryStands }> {
+    const acc = this.everyRecoveryAsked(ctx)
+    const started = await this.recoveryAttempts().startAlone(acc, body, () => this.aloneHold(acc)).catch((e) => this.backupRefusal(e))
+    this.recoveryGoesOn(acc)
+    return started
+  }
+
+  /** The operator of the home hands over the one of this Safe. */
+  async recoveryAloneHere(ctx: AccountContext, body: unknown): Promise<{ attempt: string }> {
+    const acc = this.everyRecoveryAsked(ctx, true)
+    const has = await this.recoveryAttempts().aloneHere(acc, body, () => this.aloneHold(acc)).catch((e) => this.backupRefusal(e))
+    this.recoveryGoesOn(acc)
+    return has
+  }
+
+  /** RC-37: the account's hold for one Safe alone. A request that the attempt left there can still land until its nonce is used, and this one uses it. */
+  private aloneHold(acc: AccountState): (() => void) | null {
+    return acc.backupInFlight || acc.siblingBackupInFlight ? null : this.recoveryRetryHold(acc.accountKey)
   }
 
   /** What may leave does so now, and not at the next pass. */
@@ -5199,6 +5227,7 @@ export class Operator {
 
   /** RC-30: whether Mamoru finalizes this one now, its own wait over: the home when every other Safe is ready, the others once the home is recovered. */
   private async mayFinalize(acc: AccountState, rec: RecoveryRecord, isHome: boolean): Promise<boolean> {
+    if (rec.to) return this.recoveryAttempts().aloneMay(acc, rec)
     if (isHome) return this.recoveryAttempts().homeMay(acc, rec)
     return acc.ctx.remote ? this.recoveryAttempts().hereMay(acc, rec) : !!this.homeRecovered(acc, rec)
   }
@@ -5209,7 +5238,9 @@ export class Operator {
     const at = place()
     const rec = at?.guardianRecovery
     // Stored and not sent, or never to be sent: there is nothing of it on chain.
-    if (!at || !rec || rec.chainId !== chainId || rec.state === 'bound' || rec.state === 'split' || rec.state === 'recovered' || rec.state === 'staged' || rec.stopped) return
+    if (!at || !rec || rec.chainId !== chainId) return
+    if (rec.state === 'split' && at === acc && !acc.ctx.remote) return this.wholeAgain(acc, rec)
+    if (rec.state === 'bound' || rec.state === 'split' || rec.state === 'recovered' || rec.state === 'staged' || rec.stopped) return
     const isHome = chainId === this.cfg.chainId && !acc.ctx.remote
     // A request being relayed right now holds the owner-set lock: its own path writes the record.
     if (this.ownerSetHeld.has(acc.accountKey)) return
@@ -5492,10 +5523,20 @@ export class Operator {
     delete at.guardianRecoveryDone
     // The home was bound by the chain alone, before this pass got here.
     const home = this.homeRecovered(acc, rec)
-    const bound = home ? home.state !== 'home_ready' : !!rec.free
+    // One recovered alone waits for no other (RC-37).
+    const bound = !!rec.to || (home ? home.state !== 'home_ready' : !!rec.free)
     if (bound) this.boundWithHome(rec)
     this.store.save()
-    logErr('[alert]', `recovery of ${tag} chain ${rec.chainId}: final block ${block} shows the new passkey ${shortAddress(rec.owner)} as the one owner there${bound ? '' : '; its other Safes are not all done'}`)
+    logErr('[alert]', `recovery of ${tag} chain ${rec.chainId}: final block ${block} shows ${rec.to ? `the owners it was to have, ${rec.to.owners.map(shortAddress).join(',')}` : `the new passkey ${shortAddress(rec.owner)} as the one owner`} there${bound ? '' : '; its other Safes are not all done'}`)
+  }
+
+  /** RC-31, RC-37: the last Safe that stayed behind was recovered alone. For the app it was home ready, and nothing that the new passkey did since changes. */
+  private wholeAgain(acc: AccountState, rec: RecoveryRecord): void {
+    if (!this.recoveryAttempts().whole(acc)) return
+    rec.state = 'bound'
+    if (rec.told === 'split') rec.told = 'bound'
+    this.store.save()
+    console.log(`[guardian-recovery] ${acc.accountKey.slice(0, 8)} ${shortAddress(rec.safe)}: the Safes that stayed behind are recovered too, the recovery is complete`)
   }
 
   /** The app was told with the home's: nothing more is said of this one. */

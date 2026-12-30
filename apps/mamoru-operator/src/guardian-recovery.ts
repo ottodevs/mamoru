@@ -20,17 +20,21 @@ import { readGuardian, RECOVERY_MODULE, recoveryHash, recoveryRequestCall, recov
 import {
   addressOrNull,
   finalizedToPasskey,
-  finalizeToPasskeyCall,
+  finalizeWithSignersCall,
+  hasOwners,
   isRequestFor,
   parsePasskeyKey,
   planRecovery,
   recoveryPasskeyOwner,
   recoveryRequestMessage,
   recoveryRequestSigner,
+  requestToOwnersCall,
   requestToPasskeyCall,
   verifyRecoveryRequestProof,
+  type NewOwners,
   type RecoveredState,
 } from '@mamoru/account/guardian/recovery'
+import type { OwnerSet } from '@mamoru/account/guardian/recovery-alone'
 import type { Closing } from './guardian.ts'
 import type { LeftOutWhy, RecoveryLeftOut, RecoveryTarget } from '@mamoru/account/guardian/recovery-every'
 import type { SafeChainId } from '@mamoru/account/guardian/every-safe'
@@ -162,6 +166,10 @@ export type RecoveryRecord = {
   owner: string
   x: string
   y: string
+  /** RC-37: of a Safe that is recovered alone, the owners of the home, which it gets instead: `owner` is the first of them. */
+  to?: OwnerSet
+  /** With `to`: the passkeys among them whose signer is made with the request. */
+  keys?: { x: string; y: string }[]
   /** The module's nonce the file signed: once it moved and nothing waits, this request landed and was cancelled. */
   recoveryNonce: string
   /**
@@ -259,6 +267,10 @@ export type RecoveryRecord = {
    */
   others?: true
 }
+
+/** Who it leaves the Safe with. */
+export const newOwnersOf = (r: Pick<RecoveryRecord, 'owner' | 'to'>): NewOwners => r.to ?? (getAddress(r.owner) as Address)
+const passkeysOf = (r: Pick<RecoveryRecord, 'x' | 'y' | 'to' | 'keys'>, registry: Registry): PasskeyOwner[] => (r.to ? (r.keys ?? []) : [r]).map(({ x, y }) => recoveryPasskeyOwner(BigInt(x), BigInt(y), registry))
 
 /** RC-31: the home shows the new passkey alone, and that is final. */
 export type HomeState = RecoveredState | 'split'
@@ -561,19 +573,18 @@ export class GuardianRecoveryRelay {
    * RC-23: one target checked before any network is asked: the file signed this request for this owner, on the module and with the nonce
    * the Safe has now, and the chain takes it. What is given back is to be stored; nothing is sent.
    */
-  async stage(safe: Address, ask: { guardian: Address; owner: PasskeyOwner; signature: Hex; challenge: string; target: Pick<RecoveryTarget, 'module' | 'recoveryNonce'> }): Promise<RecoveryRecord> {
+  async stage(safe: Address, ask: { guardian: Address; to: NewOwners; signers: PasskeyOwner[]; signature: Hex; challenge: string; target: Pick<RecoveryTarget, 'module' | 'recoveryNonce'> }): Promise<RecoveryRecord> {
     const module = getAddress(ask.target.module) as Address
     const nonce = BigInt(ask.target.recoveryNonce)
-    const signer = await recoveryRequestSigner({ chainId: this.deps.chainId, safe, newOwner: ask.owner.address, nonce, module }, ask.signature)
+    const signer = await recoveryRequestSigner({ chainId: this.deps.chainId, safe, newOwner: ask.to, nonce, module }, ask.signature)
     if (!signer || !isAddressEqual(signer, ask.guardian)) refuse(400, 'BAD_SIGNATURE', 'the recovery file did not sign this request')
-    const r = await this.checked({ accountKey: '', safe }, ask.guardian, ask.owner)
+    const r = await this.checked({ accountKey: '', safe }, ask.guardian, ask.to)
     if (r.recoveryNonce !== nonce || !isAddressEqual(r.module, module)) refuse(409, 'RECOVERY_STALE', 'the account changed since this was signed, start again')
     const record: RecoveryRecord = {
       chainId: this.deps.chainId,
       safe,
       guardian: ask.guardian,
-      owner: ask.owner.address,
-      ...words(ask.owner),
+      ...(typeof ask.to === 'string' ? { owner: ask.to, ...words(ask.signers[0]!) } : { owner: ask.to.owners[0]!, x: '0x0', y: '0x0', to: ask.to, keys: ask.signers.map(words) }),
       recoveryNonce: nonce.toString(),
       module,
       challenge: ask.challenge,
@@ -587,12 +598,8 @@ export class GuardianRecoveryRelay {
     return record
   }
 
-  private ownerOf(rec: RecoveryRecord): PasskeyOwner {
-    return recoveryPasskeyOwner(BigInt(rec.x), BigInt(rec.y), this.deps.registry)
-  }
-
   private keptCall(rec: RecoveryRecord, guardians: readonly Address[]): { to: Address; data: Hex } {
-    return requestToPasskeyCall({ chainId: rec.chainId, safe: getAddress(rec.safe), owner: this.ownerOf(rec), guardian: getAddress(rec.guardian), signature: rec.kept as Hex, guardians, nonce: BigInt(rec.recoveryNonce), module: getAddress(rec.module!), registry: this.deps.registry })
+    return requestToOwnersCall({ chainId: rec.chainId, safe: getAddress(rec.safe), to: newOwnersOf(rec), signers: passkeysOf(rec, this.deps.registry), guardian: getAddress(rec.guardian), signature: rec.kept as Hex, guardians, nonce: BigInt(rec.recoveryNonce), module: getAddress(rec.module!), registry: this.deps.registry })
   }
 
   /**
@@ -616,13 +623,13 @@ export class GuardianRecoveryRelay {
       if (r.recoveryNonce !== BigInt(rec.recoveryNonce)) {
         // A node behind the one that was asked when it was signed; or its own transaction, which landed.
         if (r.recoveryNonce < BigInt(rec.recoveryNonce)) return later('the module nonce reads as older than the one it was signed with')
-        if (isRequestFor(r.request, getAddress(rec.owner))) rec.onChain = true
+        if (isRequestFor(r.request, newOwnersOf(rec))) rec.onChain = true
         return hasLeft(rec) ? { kind: 'there' } : later('something else used the nonce it was signed with')
       }
       // Its answer was lost, and this is the first that is known of it. Counted with the nonce unspent: after an earlier one of ours landed, it reverts and nothing is wrong.
       if (status === 'reverted' && rec.reverts?.last !== rec.txHash) return { kind: 'reverted', hash: rec.txHash! }
       // All that `stage` asked, as it is now: on any module, and not on this one alone.
-      const now = await this.checked({ accountKey: '', safe }, getAddress(rec.guardian) as Address, this.ownerOf(rec))
+      const now = await this.checked({ accountKey: '', safe }, getAddress(rec.guardian) as Address, newOwnersOf(rec))
       if (now.recoveryNonce !== BigInt(rec.recoveryNonce) || !isAddressEqual(now.module, module)) return later('the account changed since this was signed')
       if (!(await this.factoryHere())) return later('a new passkey cannot be made the owner on this network yet')
       const call = this.keptCall(rec, now.guardians)
@@ -692,8 +699,8 @@ export class GuardianRecoveryRelay {
       return r
     }
     const r = await held(hash)
-    const owner = getAddress(rec.owner) as Address
-    const asked = isRequestFor(r.request, owner)
+    const to = newOwnersOf(rec)
+    const asked = isRequestFor(r.request, to)
     // That node is behind what was read when it was signed: it says nothing of it.
     if (r.recoveryNonce < BigInt(rec.recoveryNonce)) return null
     if (r.recoveryNonce === BigInt(rec.recoveryNonce)) {
@@ -704,7 +711,7 @@ export class GuardianRecoveryRelay {
       const now = await held()
       return now.recoveryNonce === BigInt(rec.recoveryNonce) && !this.recovers(now, file) ? 'not-guardian' : null
     }
-    if (asked || (r.owners.length === 1 && isAddressEqual(r.owners[0]!, owner))) return 'landed'
+    if (asked || hasOwners(r, to)) return 'landed'
     // Of the ones that carried it one landed, or none did and something else used the nonce: not while a node still has one with no receipt.
     let waits = false
     for (const hash of carriers(rec)) {
@@ -723,7 +730,7 @@ export class GuardianRecoveryRelay {
       module,
       guardian,
       recoveryNonce,
-      request: (guardians) => ({ ...recoveryRequestCall({ chainId: rec.chainId, safe: getAddress(rec.safe), newOwners: [getAddress(rec.owner)], nonce: recoveryNonce, guardian, signature: rec.kept as Hex, guardians, module, registry: this.deps.registry }), mayFail: true }),
+      request: (guardians) => ({ ...recoveryRequestCall({ chainId: rec.chainId, safe: getAddress(rec.safe), newOwners: rec.to?.owners ?? [getAddress(rec.owner)], newThreshold: BigInt(rec.to?.threshold ?? 1), nonce: recoveryNonce, guardian, signature: rec.kept as Hex, guardians, module, registry: this.deps.registry }), mayFail: true }),
     }
   }
 
@@ -750,7 +757,7 @@ export class GuardianRecoveryRelay {
     } catch (e) {
       refuse(400, 'RECOVERY_PROOF_REFUSED', e instanceof Error ? e.message : 'the request does not check out')
     }
-    const r = await this.checked(account, guardian!, owner!)
+    const r = await this.checked(account, guardian!, owner!.address)
     const wait = await this.wait(r.module).catch((e): never => {
       console.error('[guardian-recovery] prepare refused:', firstLine(e))
       return refuse(503, 'RECOVERY_READ_UNAVAILABLE', 'the account could not be read just now: nothing was prepared, try again in a minute')
@@ -798,14 +805,14 @@ export class GuardianRecoveryRelay {
    * The Safe as it must be for a recovery by this file to this passkey: deployed, the module on with this file as a guardian,
    * alone or beside the team's Safe (threshold 1), no request waiting, and the passkey not already the owner.
    */
-  private async checked(account: RecoveryAccount, guardian: Address, owner: PasskeyOwner): Promise<Extract<GuardianRead, { kind: 'safe' }>> {
+  private async checked(account: RecoveryAccount, guardian: Address, to: NewOwners): Promise<Extract<GuardianRead, { kind: 'safe' }>> {
     const read = await this.read(account.safe)
     if (read.kind === 'unread') refuse(503, 'RECOVERY_READ_UNAVAILABLE', 'the account could not be read just now: nothing was prepared, try again in a minute')
     if (read.kind === 'none') refuse(409, 'RECOVERY_SAFE_NOT_DEPLOYED', 'this account has no Safe on this network')
     const r = read as Extract<GuardianRead, { kind: 'safe' }>
     if (r.recoveryModulesOn.length > 1 || !this.recovers(r, guardian)) refuse(409, 'RECOVERY_NOT_GUARDIAN', 'this recovery file cannot recover this account')
     if (r.requests.length) refuse(409, 'RECOVERY_PENDING', 'a recovery is already waiting on this account')
-    if (r.owners.some((o) => isAddressEqual(o, owner.address))) refuse(409, 'RECOVERY_ALREADY_OWNER', 'this passkey already signs for this account')
+    if (typeof to === 'string' ? r.owners.some((o) => isAddressEqual(o, to)) : hasOwners(r, to)) refuse(409, 'RECOVERY_ALREADY_OWNER', 'this passkey already signs for this account')
     return r
   }
 
@@ -828,7 +835,7 @@ export class GuardianRecoveryRelay {
     const signature = typeof body.signature === 'string' ? (body.signature as Hex) : ('0x' as Hex)
     const signer = await recoveryRequestSigner({ chainId: this.deps.chainId, safe: account.safe, newOwner: held.owner.address, nonce: held.recoveryNonce, module: held.module }, signature)
     if (!signer || !isAddressEqual(signer, held.guardian)) refuse(400, 'BAD_SIGNATURE', 'the recovery file did not sign this request')
-    const r = await this.checked(account, held.guardian, held.owner)
+    const r = await this.checked(account, held.guardian, held.owner.address)
     if (r.recoveryNonce !== held.recoveryNonce || !isAddressEqual(r.module, held.module)) refuse(409, 'RECOVERY_STALE', 'the account changed since this was prepared, start again')
     if (held.retry) await this.mayRetry(account, held.retry, held.guardian, held.owner, r)
     const call = requestToPasskeyCall({ chainId: this.deps.chainId, safe: account.safe, owner: held.owner, guardian: held.guardian, signature, guardians: r.guardians, nonce: held.recoveryNonce, module: held.module, registry: this.deps.registry })
@@ -946,18 +953,18 @@ export class GuardianRecoveryRelay {
     const got = await this.read(safe, block.hash, module)
     if (got.kind !== 'safe') return { kind: 'unread', why: `the Safe at block ${block.number}: ${got.kind === 'none' ? 'no code' : got.error}` }
     const r = got
-    const plan = planRecovery(r, getAddress(rec.owner) as Address, block.timestamp)
+    const plan = planRecovery(r, newOwnersOf(rec), block.timestamp)
     // RC-38: the nonce is judged before the owners. A request that lands moves the module's nonce past the one the file signed,
     // and nothing moves it back: a block with it moved is one after this request, and only there do the owners say how it
     // ended. The new passkey may have been the one owner before, and a node far behind still shows that.
-    const how = this.endedAs(rec, { owners: r.owners, nonce: r.recoveryNonce, waits: !!r.request })
+    const how = this.endedAs(rec, { owners: r.owners, threshold: r.threshold, nonce: r.recoveryNonce, waits: !!r.request })
     const landed = how !== 'before'
     if (how === 'done') return this.take(rec, { kind: 'seen', seen: this.seenAt('done', block, r.owners) })
     if (plan.kind === 'none' || plan.kind === 'done') {
       const has = (o: string) => r.owners.some((x) => isAddressEqual(x, getAddress(o)))
-      const known = has(rec.owner) || rec.ownersBefore.some(has)
+      const known = [...(rec.to?.owners ?? [rec.owner]), ...rec.ownersBefore].some(has)
       if (landed && again) return { kind: 'unread', why: `nothing is settled before the nonce ${again.nonce} of our finalize ${again.txs.at(-1)} is spent: in block ${block.number} no request waits and the owners are ${r.owners.join(',')}`, ...(known ? {} : { others: r.owners }) }
-      if (how === 'cancelled' || (how === 'changed' && rec.denied)) return this.endedAt(rec, block, r.owners, how === 'changed')
+      if (how === 'cancelled' || (how === 'changed' && rec.denied)) return this.endedAt(rec, block, r.owners, (rec.to?.owners ?? [rec.owner]).some(has))
       if (how !== 'before' && how !== 'waits') return this.take(rec, { kind: 'seen', seen: this.seenAt(how, block, r.owners) })
       const at = Number(block.number)
       const others = known ? {} : { others: r.owners }
@@ -981,9 +988,9 @@ export class GuardianRecoveryRelay {
     if (!(typeof send === 'function' ? await send() : send)) return { kind: 'due', block: Number(block.number) }
     // Another key's nonce would leave two that can both be mined. Anyone can finalize, so a person can end this one.
     if (again && !isAddressEqual(this.signerOf(again), this.deps.relayer())) return { kind: 'unread', why: `our finalize ${again.txs.at(-1)} was signed by the relayer ${this.signerOf(again)} and has no outcome yet: this one, ${this.deps.relayer()}, sends none beside it` }
-    const owner = recoveryPasskeyOwner(BigInt(rec.x), BigInt(rec.y), this.deps.registry)
-    if (!isAddressEqual(owner.address, getAddress(rec.owner))) throw new Error('guardian-recovery: the record names another owner than its passkey')
-    const call = finalizeToPasskeyCall(safe, module, owner, this.deps.registry)
+    const signers = passkeysOf(rec, this.deps.registry)
+    if (!rec.to && !isAddressEqual(signers[0]!.address, getAddress(rec.owner))) throw new Error('guardian-recovery: the record names another owner than its passkey')
+    const call = finalizeWithSignersCall(safe, module, signers, this.deps.registry)
     await this.simulate(call, 'RECOVERY_FINALIZE_SIMULATION_FAILED')
     const sent = await this.deps.send(
       call,
@@ -1012,12 +1019,12 @@ export class GuardianRecoveryRelay {
   private minedAt(rec: RecoveryRecord, hash: Hex, receipt: TransactionReceipt): Extract<RecoveryStep, { kind: 'seen' }> {
     // The relayer's client follows a transaction that replaced it, and a node can be wrong.
     if (receipt.transactionHash.toLowerCase() !== hash.toLowerCase()) throw new Error(`guardian-recovery: the receipt given for ${hash} is of ${receipt.transactionHash}`)
-    const owner = getAddress(rec.owner) as Address
+    const to = newOwnersOf(rec)
     const block = { number: receipt.blockNumber, hash: receipt.blockHash }
     const seen = (kind: 'done' | 'failed', owners: Address[]): SeenAt => ({ ...this.seenAt(kind, block, owners), tx: hash })
     if (receipt.status !== 'success') return { kind: 'seen', seen: seen('failed', []), txHash: hash, why: 'it reverted' }
-    const done = finalizedToPasskey(receipt.logs, getAddress(rec.safe) as Address, owner, BigInt(rec.recoveryNonce), getAddress(rec.module ?? RECOVERY_MODULE) as Address)
-    return done ? { kind: 'seen', seen: seen('done', [owner]), txHash: hash } : { kind: 'seen', seen: seen('failed', []), txHash: hash, why: 'its receipt does not say that this recovery left the new passkey as the owner' }
+    const done = finalizedToPasskey(receipt.logs, getAddress(rec.safe) as Address, to, BigInt(rec.recoveryNonce), getAddress(rec.module ?? RECOVERY_MODULE) as Address)
+    return done ? { kind: 'seen', seen: seen('done', typeof to === 'string' ? [to] : to.owners), txHash: hash } : { kind: 'seen', seen: seen('failed', []), txHash: hash, why: 'its receipt does not say that this recovery left the new passkey as the owner' }
   }
 
   /** Whose the nonce of these finalizes is. */
@@ -1026,12 +1033,15 @@ export class GuardianRecoveryRelay {
   }
 
   /** How this recovery ended, by what a Safe held in one block. `before`: it had not landed there; `waits`: a request is there. */
-  private endedAs(rec: RecoveryRecord, r: { owners: readonly string[]; nonce: bigint; waits: boolean }): 'before' | 'waits' | 'done' | 'changed' | 'cancelled' | 'taken' {
+  private endedAs(rec: RecoveryRecord, r: { owners: readonly string[]; threshold: bigint; nonce: bigint; waits: boolean }): 'before' | 'waits' | 'done' | 'changed' | 'cancelled' | 'taken' {
     const has = (o: string) => r.owners.some((x) => isAddressEqual(getAddress(x), getAddress(o)))
     if (r.nonce <= BigInt(rec.recoveryNonce)) return 'before'
-    if (r.owners.length === 1 && has(rec.owner)) return 'done'
+    // Of a Safe that gets several, how many of them sign is part of it: they can be the owners that it had.
+    if (hasOwners({ owners: r.owners as Address[], threshold: rec.to ? r.threshold : 1n }, newOwnersOf(rec))) return 'done'
     if (r.waits) return 'waits'
-    return has(rec.owner) ? 'changed' : rec.ownersBefore.some(has) ? 'cancelled' : 'taken'
+    // One that was an owner before too says nothing of the end.
+    const came = (rec.to?.owners ?? [rec.owner]).filter((o) => !rec.to || !rec.ownersBefore.some((b) => isAddressEqual(getAddress(b), o as Address)))
+    return came.some(has) ? 'changed' : rec.ownersBefore.some(has) ? 'cancelled' : 'taken'
   }
 
   /**
@@ -1041,9 +1051,9 @@ export class GuardianRecoveryRelay {
    */
   private async endedAt(rec: RecoveryRecord, block: Head, owners: Address[], among: boolean): Promise<RecoveryStep> {
     const of = { safe: getAddress(rec.safe) as Address, module: getAddress(rec.module ?? RECOVERY_MODULE) as Address, nonce: BigInt(rec.recoveryNonce) }
-    const owner = getAddress(rec.owner) as Address
-    const seen = ({ how, in: at }: RecoveryEnd): SeenAt => ({ ...this.seenAt(how === 'finalized' ? 'done' : 'cancelled', { number: BigInt(at.block), hash: at.hash as Hex }, how === 'finalized' ? [owner] : owners), tx: at.tx })
-    const counts = (l: ModuleEvent) => l.eventName === 'RecoveryCanceled' || (among && l.eventName === 'RecoveryFinalized' && finalizedToPasskey([l], of.safe, owner, of.nonce, of.module))
+    const to = newOwnersOf(rec)
+    const seen = ({ how, in: at }: RecoveryEnd): SeenAt => ({ ...this.seenAt(how === 'finalized' ? 'done' : 'cancelled', { number: BigInt(at.block), hash: at.hash as Hex }, how === 'finalized' ? (typeof to === 'string' ? [to] : to.owners) : owners), tx: at.tx })
+    const counts = (l: ModuleEvent) => l.eventName === 'RecoveryCanceled' || (among && l.eventName === 'RecoveryFinalized' && finalizedToPasskey([l], of.safe, to, of.nonce, of.module))
     // A record of a version that kept no such block had not ended when it was asked for.
     const from = async () => (rec.openIn !== undefined ? this.events.margin(rec.openIn) : this.events.before(Date.parse(rec.requestedAt), { block: Number(block.number), time: Number(block.timestamp) }))
     const said = await this.endByEvents(this.events, { ...of, of: `${of.nonce} ${rec.openIn}`, from, to: Number(block.number), denied: rec.denied?.ends }, (events) => endOfNonce(events.filter(counts), of))
@@ -1146,10 +1156,11 @@ export class GuardianRecoveryRelay {
    * Why it is not known that the new passkey is an owner still, by two independent providers in a block that is final for them and not before `block`, or later
    * than what is final already if that is after it. One that says no may have seen it taken off, which a block before that one does not show: a yes from there is
    * no answer. Null: it is, or no end of this attempt was denied. The end is taken by what one block showed, or its event, and it is linked to the account for
-   * what it opens now: so it is asked in each pass that takes the next step, and not once.
+   * what it opens now: so it is asked in each pass that takes the next step, and not once. Not asked of a Safe that is recovered alone: its end links nothing,
+   * for its owners are the ones that the home has.
    */
   async notOwner(rec: RecoveryRecord, block: number): Promise<string | null> {
-    if (!rec.denied) return null
+    if (!rec.denied || rec.to) return null
     if (this.deps.witnesses() === 'none') return 'whether the new passkey is an owner still is not known: nobody else is asked'
     const after = Math.max(rec.denied.block, (rec.finalBlock ?? 0) > block ? rec.finalBlock! : block - 1)
     const { yes, no, all } = await this.endSaid(rec, ['done', 'changed'], undefined, after, true)
@@ -1182,7 +1193,8 @@ export class GuardianRecoveryRelay {
       const of = { address: module, abi: socialRecoveryModuleAbi, args: [safe], ...there } as const
       const nonce = await client.readContract({ ...of, functionName: 'nonce' })
       const request = await client.readContract({ ...of, functionName: 'getRecoveryRequest' })
-      return { block, how: this.endedAs(rec, { owners, nonce, waits: request.executeAfter > 0n }) }
+      const threshold = rec.to ? await client.readContract({ address: safe, abi: safeAbi, functionName: 'getThreshold', ...there }) : 1n
+      return { block, how: this.endedAs(rec, { owners, threshold, nonce, waits: request.executeAfter > 0n }) }
     })
     const answers = said.flatMap((s) => (s.answer ? [{ operator: s.operator, ...s.answer }] : []))
     const is = (a: { how: string }) => (kinds as string[]).includes(a.how)
@@ -1210,7 +1222,7 @@ export class GuardianRecoveryRelay {
   /** This recovery done, whoever finished it, by two independent providers, each in a block that is final for it. Null: they do not say so. */
   private async doneSomewhere(rec: RecoveryRecord): Promise<RecoveryStep | null> {
     if (this.deps.witnesses() === 'none') return null
-    const said = await this.saidLater(rec, ['done'], [getAddress(rec.owner) as Address]).catch(() => null)
+    const said = await this.saidLater(rec, ['done'], rec.to?.owners ?? [getAddress(rec.owner) as Address]).catch(() => null)
     return said && 'seen' in said ? { kind: 'seen', seen: said.seen } : null
   }
 

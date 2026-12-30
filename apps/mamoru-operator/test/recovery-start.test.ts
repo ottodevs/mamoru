@@ -261,7 +261,7 @@ describe('one start on every Safe, or on none (RC-23)', () => {
     const relay = (w.baseOp.op as unknown as { recoveryRelayOf(c: number): Pick<GuardianRecoveryRelay, 'stage'> }).recoveryRelayOf(8453)
     const stage = async (module: Address) => {
       const signature = await file.signTypedData(recoveryTypedData({ chainId: 8453, safe: HOME, newOwners: [K3], nonce: 0n, module }))
-      return relay.stage(HOME, { guardian: FILE, owner: recoveryPasskeyOwner(fresh.x, fresh.y), signature, challenge: 'c', target: { ...ask!, module } }).then((r) => r.state, (e: { code?: string }) => e.code)
+      return relay.stage(HOME, { guardian: FILE, to: K3, signers: [recoveryPasskeyOwner(fresh.x, fresh.y)], signature, challenge: 'c', target: { ...ask!, module } }).then((r) => r.state, (e: { code?: string }) => e.code)
     }
     expect([await stage(RECOVERY_MODULE), await stage(LONG)]).toEqual(['staged', 'RECOVERY_STALE'])
     w.base.mine({ nonce: 1n })

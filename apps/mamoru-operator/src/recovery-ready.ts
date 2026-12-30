@@ -1,10 +1,11 @@
 // otto/mamoru#613 (spec 018 RC-30, RC-31): how the request of one Safe of a recovery stands, in a block that is final. The operator
 // that finalizes reads it itself, on the networks of the others too: a message of theirs can be lost, and never decides.
-import { getAddress, isAddressEqual, type PublicClient } from 'viem'
+import { getAddress, type Hex, type PublicClient } from 'viem'
 import type { Address } from '@mamoru/domain'
-import { registryFor } from '@mamoru/registry'
+import { registryFor, safeAbi } from '@mamoru/registry'
 import { readGuardian, type GuardianClient } from '@mamoru/account/guardian'
-import { isRequestFor } from '@mamoru/account/guardian/recovery'
+import { hasOwners, isRequestFor, type NewOwners } from '@mamoru/account/guardian/recovery'
+import { ownerSetOf, type OwnerSet } from '@mamoru/account/guardian/recovery-alone'
 import { askWitnesses, opinions, WITNESSES_NEEDED, type RecoveryWitnesses } from './recovery-witnesses.ts'
 
 /** Who is asked on one network: this operator's own node there, and who else confirms it. `problem`: why nobody does, when that is not how few they are. */
@@ -14,7 +15,7 @@ export type NetReader = { client: PublicClient; witnesses: RecoveryWitnesses; pr
 export type AskedSafe = { chainId: number; safe: string; module: string; recoveryNonce: string }
 
 /**
- * `recovered`: the new passkey is the one owner, whoever finalized it. `due`: its request waits and its time is over. `waits`: until
+ * `recovered`: the new passkey is the one owner, or the Safe has the owners it was to have, whoever finalized it. `due`: its request waits and its time is over. `waits`: until
  * `executeAfter`. `not-landed`: the nonce the file signed is not used. `gone`: it was, and that request is not there: cancelled, or
  * another one took its place.
  */
@@ -24,16 +25,53 @@ export type SafeStands = { at: 'recovered' | 'due' | 'not-landed' | 'gone' } | {
  * By this operator's own node, and by two independent providers that are more than those that say otherwise, each in the block that
  * it has as final. Throws when it is not read, or they do not agree: nothing is known then. `since` (unix seconds): a block from before it says nothing.
  */
-export async function safeStands(net: NetReader, t: AskedSafe, owner: Address, scrub?: (text: string) => string, since = 0): Promise<SafeStands> {
-  const own = await standsAt(net.client, t, owner, since)
+export const safeStands = (net: NetReader, t: AskedSafe, to: NewOwners, scrub?: (text: string) => string, since = 0): Promise<SafeStands> =>
+  agreed(net, (client) => standsAt(client, t, to, since), (s) => s.at, scrub)
+
+/** `word`: what two of them have to say the same of, and what is told when they do not. */
+async function agreed<T>(net: NetReader, read: (client: PublicClient) => Promise<T>, word: (answer: T) => string, scrub?: (text: string) => string): Promise<T> {
+  const own = await read(net.client)
   if (net.witnesses === 'none') return own
-  const said = await askWitnesses(net.witnesses, (client) => standsAt(client, t, owner, since), { scrub })
-  const { yes, no } = opinions(said.filter((s) => s.answer), (s) => s.answer!.at === own.at)
+  const said = await askWitnesses(net.witnesses, read, { scrub })
+  const { yes, no } = opinions(said.filter((s) => s.answer), (s) => word(s.answer!) === word(own))
   if (yes.length >= WITNESSES_NEEDED && yes.length > no.length) return own
-  throw new Error(`that it is ${own.at} is not confirmed by ${WITNESSES_NEEDED} independent providers (${said.map((s) => `${s.operator}: ${s.answer?.at ?? s.why}`).join(', ')})`)
+  throw new Error(`that it is ${word(own)} is not confirmed by ${WITNESSES_NEEDED} independent providers (${said.map((s) => `${s.operator}: ${s.answer ? word(s.answer) : s.why}`).join(', ')})`)
 }
 
-async function standsAt(client: PublicClient, t: AskedSafe, owner: Address, since: number): Promise<SafeStands> {
+/** `contracts`: those of them that have code there: a passkey's signer, or a wallet that is a contract. */
+export type HomeOwners = OwnerSet & { contracts: Address[] }
+
+/** RC-37: the owners that the home has, in the order it gives them, by the same rule. */
+export const homeOwners = (net: NetReader, home: string, scrub?: (text: string) => string): Promise<HomeOwners> =>
+  agreed(net, (client) => ownersAt(client, getAddress(home) as Address), (s) => `${s.threshold} of ${s.owners.map((o) => (s.contracts.includes(o) ? `${o} (code)` : o)).sort().join(',')}`, scrub)
+
+/** RC-37: which of these are a contract on that network, by the same rule. */
+export const contractsAt = (net: NetReader, of: readonly Address[], scrub?: (text: string) => string): Promise<Address[]> =>
+  agreed(net, async (client) => {
+    const { hash } = await client.getBlock({ blockTag: 'finalized' })
+    if (!hash) throw new Error('the finalized block has no hash')
+    return withCode(client, of, hash)
+  }, (at) => at.map((o) => `${o} (code)`).join(',') || 'no contract', scrub)
+
+/** A wallet that let a contract act for it is still that wallet's key (EIP-7702). */
+const DELEGATED = '0xef0100'
+
+async function withCode(client: PublicClient, of: readonly Address[], blockHash: Hex): Promise<Address[]> {
+  const codes = await Promise.all(of.map((address) => client.getCode({ address, blockHash, requireCanonical: true })))
+  return of.filter((_, i) => codes[i] && codes[i] !== '0x' && !codes[i].toLowerCase().startsWith(DELEGATED))
+}
+
+async function ownersAt(client: PublicClient, address: Address): Promise<HomeOwners> {
+  const { hash: blockHash } = await client.getBlock({ blockTag: 'finalized' })
+  if (!blockHash) throw new Error('the finalized block has no hash')
+  const at = { address, abi: safeAbi, blockHash, requireCanonical: true } as const
+  const [owners, threshold] = await Promise.all([client.readContract({ ...at, functionName: 'getOwners' }), client.readContract({ ...at, functionName: 'getThreshold' })])
+  const set = ownerSetOf({ owners, threshold: Number(threshold) })
+  if (!set) throw new Error('those are not the owners of a Safe')
+  return { ...set, contracts: await withCode(client, set.owners, blockHash) }
+}
+
+async function standsAt(client: PublicClient, t: AskedSafe, to: NewOwners, since: number): Promise<SafeStands> {
   const { hash, timestamp } = await client.getBlock({ blockTag: 'finalized' })
   if (!hash) throw new Error('the finalized block has no hash')
   if (timestamp < BigInt(since)) throw new Error('the finalized block is from before what is asked')
@@ -41,9 +79,9 @@ async function standsAt(client: PublicClient, t: AskedSafe, owner: Address, sinc
   const at = { blockHash: hash, requireCanonical: true }
   const r = await readGuardian({ getCode: (a) => c.getCode({ ...a, ...at }), readContract: (a) => c.readContract({ ...a, ...at }) }, getAddress(t.safe) as Address, registryFor(t.chainId), getAddress(t.module) as Address)
   if (r.kind !== 'safe') throw new Error(r.kind === 'none' ? 'the Safe reads as not deployed' : r.error)
-  if (r.owners.length === 1 && r.threshold === 1n && isAddressEqual(r.owners[0]!, owner)) return { at: 'recovered' }
+  if (hasOwners(r, to)) return { at: 'recovered' }
   if (r.recoveryNonce <= BigInt(t.recoveryNonce)) return { at: 'not-landed' }
   // The module counts one more for each request it takes, and neither a cancel nor a finalize moves it: at any other count what waits is another one.
-  if (r.recoveryNonce !== BigInt(t.recoveryNonce) + 1n || !isRequestFor(r.request, owner)) return { at: 'gone' }
+  if (r.recoveryNonce !== BigInt(t.recoveryNonce) + 1n || !isRequestFor(r.request, to)) return { at: 'gone' }
   return timestamp >= r.request!.executeAfter ? { at: 'due' } : { at: 'waits', executeAfter: r.request!.executeAfter }
 }

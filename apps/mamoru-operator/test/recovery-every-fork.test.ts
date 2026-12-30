@@ -1,4 +1,4 @@
-// otto/mamoru#613 (spec 018 RC-20 to RC-31): one recovery on the three networks, on forks of Base, Ethereum and Monad with the contracts
+// otto/mamoru#613 (spec 018 RC-20 to RC-31, RC-37): one recovery on the three networks, on forks of Base, Ethereum and Monad with the contracts
 // live there. The account is the one of `recovery-operators.ts`, its Safes made as onboarding makes them and given the file by the
 // passkey's approval; the two operators are the real ones and speak over their routes. Monad has no passkey factory yet, so the
 // repo's plan for it is replayed first.
@@ -22,7 +22,7 @@ import { sign } from './owner-world.ts'
 import { address, monadRegistry } from '@mamoru/registry'
 import { factorySpec, planFactory } from '../../../packages/scenarios/monad/webauthn-factory.ts'
 import { FORK_BASE, FORK_ETHEREUM, FORK_MONAD, startFork, type Fork } from './recovery-fork-world.ts'
-import { after, asks, ctx, FILE, fresh, HOME, K3, monadCtx, operators, ownClock, pass, passkey, quiet, quietly, realClock, REMOTE, second, SPEC, stopServers, words, type Operators } from './recovery-operators.ts'
+import { after, asks, asksAlone, ctx, FILE, fresh, HOME, K3, monadCtx, operators, ownClock, pass, passkey, quiet, quietly, realClock, REMOTE, second, SPEC, stopServers, words, type Operators } from './recovery-operators.ts'
 
 const RUN = process.env.MAMORU_GUARDIAN_RECOVERY_FORK === '1'
 const LONG = 600_000
@@ -299,4 +299,36 @@ describe.skipIf(!RUN)('a recovery on Base, Ethereum and Monad, on forks of the t
       },
       LONG,
     )
+
+  test(
+    'RCS-53: the one that stayed behind is recovered alone with the file, to the two owners that the home has by then, and the account is whole',
+    async () => {
+      const w = ops()
+      await start(w, await asks(await list(w)))
+      for (let i = 0; i < 2; i++) await pass(w)
+      await later(w, 20)
+      await approved(nets.eth, cancelRecoveryTx(1n, (await nets.eth.read(HOME)).module))
+      await settles(w, () => told(w)[0] === 'split')
+      const signer = passkeyOwner(second.x, second.y)
+      expect((await nets.base.send(createSignerCall(signer.webauthn, nets.base.registry))).receipt.status).toBe('success')
+      await approved(nets.base, addOwnerTx(HOME, signer.address, BigInt((await nets.base.read(HOME)).nonce)), fresh)
+      await final(w)
+      const asked = { guardian: FILE, target: { chainId: 1, safe: HOME }, passkeys: [words(fresh), words(second)] }
+      const alone = await quietly(() => w.baseOp.op.recoveryAlone(ctx, asked))
+      const both = [signer.address, K3]
+      expect([[...alone.owners].sort(), alone.threshold]).toEqual([[...both].sort(), 1])
+      gas = []
+      const body = await asksAlone(alone, asked.passkeys)
+      await quietly(async () => (await w.baseOp.op.startRecoveryAlone(ctx, body), quiet(w)))
+      for (let i = 0; i < 2; i++) await pass(w)
+      used('the request for two new signers')
+      expect(told(w)).toEqual(['split', ['done', 'waiting', 'done']])
+      await later(w, 20)
+      await settles(w, () => told(w)[0] === 'bound')
+      used('its end')
+      expect([[...(await nets.eth.read(HOME)).owners].sort(), told(w)]).toEqual([[...both].sort(), ['bound', ['done', 'done', 'done']]])
+      for (const key of [fresh, second]) await approved(nets.eth, { to: HOME, value: 0n, data: '0x', operation: 0, nonce: BigInt((await nets.eth.read(HOME)).nonce) }, key)
+    },
+    LONG,
+  )
 })
