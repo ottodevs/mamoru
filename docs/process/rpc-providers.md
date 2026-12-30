@@ -31,8 +31,10 @@ Set in the operator env file, read at boot. Labels are host-free: the provider's
   What a provider calls final is measured seven times against its head, both in one batch where it takes one, and the middle
   answer counts: on Monad finality is two blocks of 0.4 s, and a provider whose nodes are not at one block is off by one or two.
   The last three different blocks it called final are asked for again after the wait, of it and of the others, and must be the same
-  ones. Each also has to have the state of the final block, by its hash: how a recovery ended, a cancel included, is read there by two of them,
-  and one that keeps the state of its last blocks alone confirms nothing: the recovery then stays open and the account locked.
+  ones. A cancel, and a finalize of ours, are confirmed by the receipt of their transaction: two of them give it, with the module's
+  event, in the same block. An end without a transaction of ours to ask for (someone else finalized it, or others hold the Safe) is
+  read by two of them in the state of the final block, by its hash. So each has to have that state: one that keeps the state of its
+  last blocks alone confirms no such end, and the recovery then stays open and the account locked.
   The limit of it: dRPC is counted as one operator, and it is a router. It passes a request on to nodes of several companies and
   does not say which, so one of its answers can come from the company behind the upstream, or behind the other one that confirms.
   Two answers that agree are then one company twice. A provider that runs its own nodes would close that.
@@ -47,6 +49,17 @@ Set in the operator env file, read at boot. Labels are host-free: the provider's
   While nobody knows them another one is sent at that nonce, by the same relayer key alone. Nothing else ends the recovery before
   that nonce is spent in a final block, so after an hour it is an `[alert]`. Then: any other transaction of that relayer spends
   the nonce. With the key gone, anyone can call `finalizeRecovery(safe)` on the recovery module, and the recovery is found done.
+- **A recovery whose end nobody settles** (otto/mamoru#613). Its request is gone and the module's events do not say how it ended, or
+  two providers deny the block that this operator's node shows. It is asked again every minute, the account stays locked, and an
+  `[alert]` says so on the first pass and once a day. A search of the events reads up to 25 pages of 1,000 blocks a pass, from the
+  last block where the request was seen; from its end on, the new blocks, and all of them once an hour. Look at the Safe in an
+  explorer, not through this operator's provider: the module's events for it (`RecoveryExecuted`, `RecoveryCanceled`,
+  `RecoveryFinalized`), `getRecoveryRequest(safe)`, `nonce(safe)` and `getOwners()`. If another provider has the event, change the
+  order of the operator's providers and restart: the next pass finds it. If it was cancelled and nobody serves the event, release the
+  record: `POST /recovery-release/<account key>` on the operator's local port with the body `{ "reason": "<why, 8 characters or
+  more>" }`, signed as the request in [hold-book.md](../hold-book.md). It is refused while a request waits on chain or its transaction is on
+  its way. It frees the account for the owners it has now and the app is told nothing of the end, so never do it for one that was
+  finalized: the new passkey would not sign in by itself (`force` is for that, and then the passkey is linked by hand).
 - **What was sent to Ethereum for an account** (otto/mamoru#613). A recovery is complete only once nothing sent there can still
   create a Safe of the lost passkey. `stateDir/bridge-out.json` keeps for that, under `onEthereum`, the highest nonce each
   relayer address signed for the account, and each userOp its owner signed that a later one does not cover. Keep the file when
