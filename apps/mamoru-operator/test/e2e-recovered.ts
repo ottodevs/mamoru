@@ -44,6 +44,7 @@ const MORE = 10_000_000n
 const SINK = '0x000000000000000000000000000000000000dEaD' as const
 const VAULTS = ['vault:gtUSDCp', 'vault:waBasUSDC'] as const
 const vaultAbi = parseAbi(['function balanceOf(address) view returns (uint256)', 'function convertToAssets(uint256) view returns (uint256)'])
+const sessionsAbi = parseAbi(['function getPermissionIDs(address account) view returns (bytes32[])', 'function isPermissionEnabled(bytes32 permissionId, address account) view returns (bool)'])
 const ownersAbi = parseAbi(['function getOwners() view returns (address[])', 'function getThreshold() view returns (uint256)'])
 const t0 = Date.now()
 const log = (m: string) => console.log(`[e2e-recovered +${((Date.now() - t0) / 1000).toFixed(0)}s] ${m}`)
@@ -205,6 +206,11 @@ try {
   }
   const safeOwners = async () => (await lab.client.readContract({ address: safe, abi: ownersAbi, functionName: 'getOwners' })).map((o) => o.toLowerCase())
   const guardians = () => lab.client.readContract({ address: RECOVERY_MODULE, abi: socialRecoveryModuleAbi, functionName: 'getGuardians', args: [safe] })
+  const onlyTheFile = async () => (await guardians()).join().toLowerCase() === file.address.toLowerCase()
+  /** The permissions the engine holds on the Safe, as the chain has them. */
+  const sessions = address('SmartSession', baseRegistry)
+  const permissions = () => lab.client.readContract({ address: sessions, abi: sessionsAbi, functionName: 'getPermissionIDs', args: [safe] })
+  const enabled = async (ids: readonly Hex[]) => (await Promise.all(ids.map((id) => lab.client.readContract({ address: sessions, abi: sessionsAbi, functionName: 'isPermissionEnabled', args: [id, safe] })))).filter(Boolean).length
   /** At least `n` more reviews, none of them failed: the engine is alive. */
   async function reviews(n: number): Promise<void> {
     const seen = () => op.operator.engineHealthSnapshot()[0]!
@@ -223,7 +229,9 @@ try {
   await confirmed(first, 'activate', armed.opId)
   check((await call<FundingView>(first, 'GET', 'funding')).json.active, 'the account is active')
   check(op.operator.authorizationsSnapshot()[0]!.policyId === 'conservador-live-v8', 'on conservador-live-v8')
-  check((await guardians()).length === 1 && (await guardians())[0]!.toLowerCase() === file.address.toLowerCase(), 'its file is its guardian since the Safe was created')
+  check(await onlyTheFile(), 'its file is its one guardian since the Safe was created')
+  const granted = await permissions()
+  check(granted.length > 0 && (await enabled(granted)) === granted.length, `${granted.length} permission(s) for the engine, all in force`)
   const invested = await until_('the engine invested in both pools and the vaults', (h) => h.positions.length >= 2 && h.lent > DEPOSIT / 4n)
 
   // --- the recovery, asked for with the file ------------------------------------------------------
@@ -260,7 +268,8 @@ try {
   check((await safeOwners()).join() === newOwner.toLowerCase(), 'the new passkey is the one owner')
   check((await lab.client.readContract({ address: safe, abi: ownersAbi, functionName: 'getThreshold' })) === 1n, 'and signs alone')
   check(told.length === 1 && told[0]!.state === 'bound' && told[0]!.newOwner.toLowerCase() === newOwner.toLowerCase(), 'the app was told, once')
-  check((await guardians()).length === 1, 'the file is still its guardian')
+  check(await onlyTheFile(), 'the file is still its one guardian')
+  check((await permissions()).join() === granted.join() && (await enabled(granted)) === granted.length, 'and the permissions are the ones the first passkey gave')
 
   // --- the money, right after --------------------------------------------------------------------------
   const after = await held()
@@ -271,16 +280,19 @@ try {
   await fund(MORE)
   await until_('the engine invests a later deposit, with the permission the first passkey gave', (h) => h.usdc < MORE / 2n && h.lent > after.lent)
   check((await ops()).slice(before.length).some((o) => o.opId.startsWith('eng-') && o.state === 'confirmed'), 'by operations of its own')
+  const sink = await lab.balanceOf('USDC', SINK)
+  const transfers = async () => (await ops()).filter((o) => o.kind === 'transfer').length
   const old = await call<{ code?: string }>(first, 'POST', 'transfer', browserSign(late.json.ownerTx, first))
-  check(old.status !== 200, `what the first passkey had prepared is not taken (${old.status} ${old.json.code})`)
+  check(old.status === 404 && old.json.code === 'PREPARE_UNKNOWN', `what the first passkey had prepared is not taken (${old.status} ${old.json.code})`)
   const refused = await call<{ code?: string }>(first, 'POST', 'transfer/prepare', { to: SINK, amountUsdc: '1000000' })
-  check(refused.status === 403 || refused.status === 409, `nor does it prepare another (${refused.status} ${refused.json.code})`)
+  check(refused.status === 409 && refused.json.code === 'SIGNER_NOT_OWNER', `nor does it prepare another (${refused.status} ${refused.json.code})`)
+  await reviews(3)
+  check((await transfers()) === 0 && (await lab.balanceOf('USDC', SINK)) === sink, 'and no withdrawal comes of either')
 
   // --- the new passkey's first approval: more than is idle and lent, so the positions pay a part ---------
   const now = await held()
   const total = now.usdc + now.lent
   const out = total + 3_000_000n
-  const sink = await lab.balanceOf('USDC', SINK)
   await ownerAction(next, 'transfer', { to: SINK, amountUsdc: out.toString() })
   check((await lab.balanceOf('USDC', SINK)) - sink === out, `a withdrawal of ${out}, ${total} of it idle or lent, arrives whole`)
   const left = await held()
@@ -289,11 +301,14 @@ try {
   await reviews(3)
 
   // --- and it stops --------------------------------------------------------------------------------------
+  // With any it was given since the start.
+  const inForce = await permissions()
   await ownerAction(next, 'stop')
   const stopped = await held()
   log(show(stopped))
   check(!(await call<FundingView>(next, 'GET', 'funding')).json.active, 'the account is stopped')
   check(stopped.positions.length === 0 && stopped.lent === 0n, 'no position and nothing lent is left')
+  check((await permissions()).length === 0 && (await enabled([...new Set([...granted, ...inForce])])) === 0, 'and every permission the engine had is revoked')
   const rest = await lab.client.readContract({ address: address('USDC', baseRegistry), abi: erc20Abi, functionName: 'balanceOf', args: [safe] })
   check(rest > 1_000_000n, `${rest} USDC in the Safe`)
   await ownerAction(next, 'transfer', { to: SINK, amountUsdc: rest.toString() })
