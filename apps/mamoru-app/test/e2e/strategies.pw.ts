@@ -166,6 +166,78 @@ test('with a finger: held, let go, and the browser still counts it as a gesture 
   await expect(bench).toHaveAttribute('data-gesture', 'true')
 })
 
+const arrive = (page: Page) => page.evaluate(() => void window.dispatchEvent(new Event('bench-ready')))
+
+test('pressed while it is still being read, it answers at once, and its time counts from when that is there', async ({ page }) => {
+  await open(page, '?scene=review&pick=mix&late')
+  const bench = page.getByTestId('strategies-bench')
+  await page.waitForTimeout(700)
+  await expect(button(page)).toContainText('Checking…')
+  const b = (await button(page).boundingBox())!
+  const press = async () => {
+    await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2)
+    await page.mouse.down()
+    await expect(button(page)).toHaveAttribute('data-hold', 'early')
+  }
+  // Let go before it is there: nothing.
+  await press()
+  await page.mouse.up()
+  await expect(button(page)).toHaveAttribute('data-hold', 'idle')
+  await press()
+  await page.waitForTimeout(900)
+  await arrive(page)
+  await expect(button(page)).toHaveAttribute('data-hold', 'holding')
+  await expect(button(page)).toContainText('Let go to approve')
+  await expect(bench).toHaveAttribute('data-approvals', '0')
+  await page.mouse.up()
+  await expect(bench).toHaveAttribute('data-approvals', '1')
+  await expect(bench).toHaveAttribute('data-gesture', 'true')
+})
+
+test('what comes with a warning lets go of a press that was waiting for it', async ({ page }) => {
+  await open(page, '?scene=review&pick=mix&late&warn')
+  await page.waitForTimeout(700)
+  const b = (await button(page).boundingBox())!
+  await page.mouse.move(b.x + b.width / 2, b.y + 8)
+  await page.mouse.down()
+  await expect(button(page)).toHaveAttribute('data-hold', 'early')
+  await arrive(page)
+  await expect(page.getByTestId('strategies-warning')).toBeVisible()
+  await expect(button(page)).toHaveAttribute('data-hold', 'idle')
+  await page.waitForTimeout(900)
+  await page.mouse.up()
+  await expect(page.getByTestId('strategies-bench')).toHaveAttribute('data-approvals', '0')
+})
+
+test('a swipe to the right on the review goes back; a short one, one down the page, and one over the approval do not', async ({ page, isMobile }) => {
+  test.skip(!isMobile, 'a finger')
+  await open(page, '?scene=review&pick=mix')
+  await page.waitForTimeout(900)
+  const cdp = await page.context().newCDPSession(page)
+  const send = (type: 'touchStart' | 'touchMove' | 'touchEnd', p?: [number, number]) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: p ? [{ x: p[0], y: p[1] }] : [] })
+  const swipe = async (from: [number, number], by: [number, number], rest = 0) => {
+    await send('touchStart', from)
+    for (let i = 1; i <= 8; i++) {
+      await send('touchMove', [from[0] + (by[0] * i) / 8, from[1] + (by[1] * i) / 8])
+      await page.waitForTimeout(16)
+    }
+    await page.waitForTimeout(rest)
+    await send('touchEnd')
+  }
+  const words = page.locator('[data-words="review"]')
+  const b = (await button(page).boundingBox())!
+  await swipe([90, 200], [70, 4], 200)
+  await expect(words).toHaveCSS('transform', 'none')
+  await swipe([90, 260], [20, -120])
+  await swipe([60, b.y + b.height / 2], [240, 0])
+  await expect(stage(page)).toHaveAttribute('data-scene', 'review')
+  await expect(page.getByTestId('strategies-bench')).toHaveAttribute('data-approvals', '0')
+  await swipe([60, 200], [220, 6])
+  await expect(stage(page)).toHaveAttribute('data-scene', 'choose')
+  await expect(page.getByRole('radio', { name: /70 \/ 30/ })).toBeChecked()
+  await expect(page.getByRole('heading', { name: 'Choose your strategy' })).toBeFocused()
+})
+
 test('a hold at the very edge of the button counts', async ({ page, isMobile }) => {
   test.skip(isMobile, 'a mouse')
   await open(page, '?scene=review&pick=vault')
@@ -279,7 +351,7 @@ test('fast hands: back and forth leaves one scene on stage; closing while it ask
   for (const s of ['vault', 'mix', 'vault', 'mix'] as const) await card(page, s).click()
   for (let i = 0; i < 3; i++) {
     await page.getByTestId('strategies-continue').click()
-    await page.locator('[data-words="review"]:not([data-out])').getByRole('button', { name: 'Back' }).click()
+    await page.getByRole('button', { name: 'Back', exact: true }).click()
   }
   await expect(page.locator('.sg-words')).toHaveCount(1)
   await expect(stage(page)).toHaveAttribute('data-scene', 'choose')

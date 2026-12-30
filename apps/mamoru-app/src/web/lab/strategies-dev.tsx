@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { StrategiesNotice, StrategyRow } from '../components/strategies-notice.tsx'
 import { Strategies } from '../components/strategies.tsx'
 import { STRATEGIES, strategiesCopy, type Mix, type StrategyCost, type StrategyId, type StrategyScene, type StrategyVault } from '../lib/strategies.ts'
@@ -11,7 +11,8 @@ export const strategyNow: Mix = { vault: 5000, pools: 5000, bitcoin: 0, idle: 0 
 export const strategyVault: StrategyVault = { label: 'Morpho · Gauntlet USDC Prime', ratePct: 4.61 }
 
 const COSTS: Record<StrategyCost['state'], StrategyCost> = { ready: { state: 'ready', usdc: '1.84' }, loading: { state: 'loading' }, unavailable: { state: 'unavailable' } }
-type Bench = { scene: StrategyScene; pick?: StrategyId; cost: StrategyCost['state']; refuse?: boolean; vault?: StrategyVault }
+/** `late`: what is signed is read once the page hears `bench-ready`. `warn`: it comes with something to read first. */
+type Bench = { scene: StrategyScene; pick?: StrategyId; cost: StrategyCost['state']; refuse?: boolean; vault?: StrategyVault; late?: boolean; warn?: boolean }
 
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
@@ -20,6 +21,13 @@ export function StrategiesBench({ start = null }: { start?: Bench | null }) {
   const [cost, setCost] = useState<StrategyCost['state']>(start?.cost ?? 'ready')
   /** What the stage asked for: approvals started, the ones it called off, and whether a browser would have shown the passkey. */
   const [asked, setAsked] = useState({ approvals: 0, aborted: 0, gesture: false })
+  const [here, setHere] = useState(!start?.late)
+  useEffect(() => {
+    if (here) return
+    const come = () => setHere(true)
+    window.addEventListener('bench-ready', come)
+    return () => window.removeEventListener('bench-ready', come)
+  }, [here])
   const show = (b: Omit<Bench, 'cost'>, c: StrategyCost['state'] = 'ready') => {
     setCost(c)
     setBench({ ...b, cost: c })
@@ -51,7 +59,7 @@ export function StrategiesBench({ start = null }: { start?: Bench | null }) {
         now={strategyNow}
         vault={bench?.vault ?? strategyVault}
         cost={COSTS[cost]}
-        check={{ state: 'ready' }}
+        check={here ? { state: 'ready', of: 'bench', ...(bench?.warn ? { warning: strategiesCopy.review.pauseEnds } : {}) } : { state: 'loading' }}
         onRetry={() => {
           setCost('loading')
           setTimeout(() => setCost('ready'), 900)
@@ -72,7 +80,7 @@ function fromAddress(): Bench | null {
   const q = new URLSearchParams(typeof location === 'undefined' ? '' : location.search)
   const scene = q.get('scene') as StrategyScene | null
   if (!scene) return null
-  return { scene, pick: (q.get('pick') as StrategyId | null) ?? undefined, cost: (q.get('cost') as StrategyCost['state'] | null) ?? 'ready', refuse: q.has('refuse'), ...(q.has('vault') ? { vault: { label: q.get('vault')!, ratePct: q.has('unread') ? null : strategyVault.ratePct } } : {}) }
+  return { scene, pick: (q.get('pick') as StrategyId | null) ?? undefined, cost: (q.get('cost') as StrategyCost['state'] | null) ?? 'ready', refuse: q.has('refuse'), late: q.has('late'), warn: q.has('warn'), ...(q.has('vault') ? { vault: { label: q.get('vault')!, ratePct: q.has('unread') ? null : strategyVault.ratePct } } : {}) }
 }
 
 export function StrategiesDevPage() {

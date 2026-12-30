@@ -1,7 +1,7 @@
 // otto/mamoru#617 (spec 019 T5b, T7): the strategies stage on a real account. What it says is read (lib/strategy-choice.ts);
 // what it does is one passkey: an assertion over the Worker's challenge, or, for the first `70 / 30`, the signature of the
-// transaction that puts the account on its policy. Either is asked for when the review opens, so nothing is requested between
-// the hold and the passkey prompt.
+// transaction that puts the account on its policy. Either is asked for as soon as a strategy is picked, so it is there when
+// the review opens (otto/mamoru#634), and nothing is requested between the hold and the passkey prompt.
 import type { FundingView, OpView, StrategyView } from '@mamoru/domain'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useState, useSyncExternalStore } from 'react'
@@ -34,7 +34,9 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, from, onClose }
   const api = useApi()
   const qc = useQueryClient()
   const { report } = usePasskeyReporter()
+  /** The strategy the owner is on: picked, or under review. */
   const [review, setReview] = useState<StrategyId | null>(null)
+  const [reviewing, setReviewing] = useState(false)
   const [reading, setReading] = useState(false)
   // Back to where it was opened from; to the page's title when what opened it is gone (the notice, once a choice is made).
   const [opener] = useState(() => (typeof document === 'undefined' ? null : document.activeElement))
@@ -45,27 +47,33 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, from, onClose }
       if (back === title) title?.setAttribute('tabindex', '-1')
       back?.focus({ preventScroll: true })
       if (pendingApproval.get(accountKey)?.state === 'done') pendingApproval.set(accountKey, null)
+      // What was asked for goes with the stage.
+      qc.removeQueries({ queryKey: ['strategy-check', accountKey] })
     },
-    [opener, accountKey],
+    [opener, accountKey, qc],
   )
-  const move = review !== null && needsMove(review, f)
+  const moves = (s: StrategyId | null) => s !== null && needsMove(s, f)
+  const move = moves(review)
   /** What is under the passkey now. The review shows this one until it ends, whatever else arrives. */
   const [signing, setSigning] = useState<Asked | null>(null)
   /** An approval that left, from this stage or from one closed before it. One that is done is of no matter to the other strategy. */
   const left = useSyncExternalStore(pendingApproval.subscribe, () => pendingApproval.get(accountKey), () => null)
   const pending = left?.state === 'done' && left.strategy !== review ? null : left
   const runs = canChoose(f)
-  const checkKey = ['strategy-check', accountKey, review, move] as const
+  const keyOf = (s: StrategyId | null) => ['strategy-check', accountKey, s, moves(s)] as const
+  const checkKey = keyOf(review)
   const check = useQuery({
     queryKey: checkKey,
     queryFn: () => askToSign(api, accountKey, review!, move),
     enabled: review !== null && signing === null && pending === null && !reading && runs,
     staleTime: Infinity,
-    gcTime: 0,
+    // Going from one strategy to the other and back asks once: a transaction being prepared holds the account's engine.
+    gcTime: RENEW_MS,
     retry: false,
-    refetchInterval: (q) => (q.state.data && q.state.status === 'success' ? Math.max(1_000, q.state.data.askedAt + RENEW_MS - Date.now()) : false),
+    // Renewed only for who is about to sign it.
+    refetchInterval: (q) => (reviewing && q.state.data && q.state.status === 'success' ? Math.max(1_000, q.state.data.askedAt + RENEW_MS - Date.now()) : false),
     // A tab that slept past it.
-    refetchOnWindowFocus: (q) => (q.state.data && !stillGood(q.state.data) ? 'always' : false),
+    refetchOnWindowFocus: (q) => (reviewing && q.state.data && !stillGood(q.state.data) ? 'always' : false),
     refetchOnReconnect: false,
   })
   const asked = signing ?? (check.data?.strategy === review && check.data ? check.data : null)
@@ -122,7 +130,8 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, from, onClose }
     void qc.cancelQueries({ queryKey: checkKey })
     const done = await approveStrategy({ api, accountKey, asked, before, signal, sign: () => signWithPasskey(accountKey, asked, signal), onSend: () => pendingApproval.set(accountKey, { state: 'sending' }), read: readAgain })
     if (!done.ok && !done.sent && done.prompt) report({ problem: done.prompt, step: 'sign' })
-    // What was signed is spent, or too old: the next approval signs a new one.
+    // What was signed is spent, or too old: the next approval signs a new one. The other strategy's was over the account before it.
+    if (done.sent) qc.removeQueries({ queryKey: ['strategy-check', accountKey], type: 'inactive' })
     if (done.sent || !stillGood(asked)) await qc.resetQueries({ queryKey: checkKey })
     if (done.sent) {
       for (const queryKey of [queryKeys.funding(accountKey), queryKeys.ops(accountKey)]) void qc.invalidateQueries({ queryKey })
@@ -157,8 +166,12 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, from, onClose }
       cost={cost}
       check={shown}
       onRetry={() => void retry()}
-      onReview={(s) => {
+      onLook={(s, now) => {
+        // Asked for a while ago: another one is on its way before the review shows it.
+        const old = s ? qc.getQueryData<Asked>(keyOf(s)) : undefined
+        if (old && !signing && Date.now() >= old.askedAt + RENEW_MS) void qc.resetQueries({ queryKey: keyOf(s), exact: true })
         setReview(s)
+        setReviewing(now)
         // Seen: another review starts from what the Worker says.
         if (pendingApproval.get(accountKey)?.state === 'done') pendingApproval.set(accountKey, null)
       }}

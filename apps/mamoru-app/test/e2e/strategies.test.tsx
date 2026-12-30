@@ -20,7 +20,7 @@ describe('the scenes', () => {
     expect(html).not.toContain('aria-describedby')
     expect(html).toMatch(/<dl class="sg-facts"[^>]*aria-hidden="true"/)
     // Pressed on, it says what is missing (strategies.pw.ts).
-    expect(html).toMatch(/<button type="submit" class="sign-btn" data-testid="strategies-continue">Continue</)
+    expect(html).toMatch(/<button type="submit" class="k" data-testid="strategies-continue"><span class="k-f">Continue</)
     for (const words of ['100% vault', '70 / 30', 'More on the way', 'Keep my pools']) expect(text).toContain(words)
   })
   test('choice: with no pools there is nothing to keep', () => {
@@ -60,6 +60,9 @@ describe('the scenes', () => {
       const { html, text } = at({ initial: { scene: 'review', pick: 'vault' }, cost: { state } })
       expect(html).toMatch(/<button type="button"[^>]*aria-disabled="true"[^>]*data-testid="strategies-approve"/)
       expect(text.includes('Try again')).toBe(state === 'unavailable')
+      // While it is read the button is itself, and says so; with nothing on its way it is off.
+      expect(html.includes('data-off')).toBe(state === 'unavailable')
+      expect(text).toContain(state === 'loading' ? 'Checking… with your passkey' : 'Hold to approve with your passkey')
     }
   })
   test('review: the approval waits until the Worker says that the account may choose', () => {
@@ -68,7 +71,7 @@ describe('the scenes', () => {
     expect(text).not.toContain('What you approve')
     const no = at({ initial: { scene: 'review', pick: 'vault' }, check: { state: 'refused', message: 'USDC is on its way between your networks.' } })
     expect(no.html).not.toContain('strategies-approve')
-    expect(no.html).toMatch(/<p class="sg-error" role="alert" tabindex="-1">USDC is on its way between your networks\.<\/p><button type="button" class="sign-btn"[^>]*>Try again</)
+    expect(no.html).toMatch(/<p class="sg-error" role="alert" tabindex="-1">USDC is on its way between your networks\.<\/p><button type="button" class="k"[^>]*><span class="k-f">Try again</)
   })
   test('review: a transaction says what it does, and what it ends before anything else', () => {
     const check = { state: 'ready', terms: ['It opens no position in any pool', 'It closes your 1 open position'] } as const
@@ -84,9 +87,9 @@ describe('the scenes', () => {
   })
   test('choice: the strategy in force is no change to go on with', () => {
     const { html } = at({ initial: { scene: 'choose', pick: 'vault' }, current: 'vault' })
-    expect(html).toMatch(/<button type="submit"[^>]*disabled=""[^>]*>Your strategy now</)
-    expect(at({ initial: { scene: 'choose', pick: 'mix' }, next: 'mix' }).html).toMatch(/<button type="submit"[^>]*disabled=""[^>]*>Waiting to confirm</)
-    expect(at({ initial: { scene: 'choose', pick: 'mix' }, current: 'vault' }).html).toMatch(/<button type="submit" class="sign-btn" data-testid="strategies-continue">Continue</)
+    expect(html).toMatch(/<button type="submit"[^>]*disabled=""[^>]*><span class="k-f">Your strategy now</)
+    expect(at({ initial: { scene: 'choose', pick: 'mix' }, next: 'mix' }).html).toMatch(/<button type="submit"[^>]*disabled=""[^>]*><span class="k-f">Waiting to confirm</)
+    expect(at({ initial: { scene: 'choose', pick: 'mix' }, current: 'vault' }).html).toMatch(/<button type="submit" class="k" data-testid="strategies-continue"><span class="k-f">Continue</)
   })
   test('it goes back to where it was opened', () => {
     expect(at({ initial: { scene: 'done', pick: 'mix' } }).text).toContain('Back to Portfolio')

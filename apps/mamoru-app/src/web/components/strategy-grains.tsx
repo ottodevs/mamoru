@@ -77,7 +77,7 @@ function grainField(stage: HTMLElement, canvas: HTMLCanvasElement) {
   /** The approval gathers the grains as it is held, by the clock: a slow machine takes the same time. */
   const gather = (gap: number, dt: number) => {
     if (view?.scene !== 'review') return
-    const held = find('.sg-hold')?.dataset.hold
+    const held = find('.k-hold')?.dataset.hold
     if (less.matches) hold = view.busy ? 1 : 0
     else if (held === 'full') hold = 1
     else hold = view.busy || held === 'holding' ? Math.min(1, hold + (gap * 1000) / HOLD_MS) : Math.max(0, hold - dt * 3.2)

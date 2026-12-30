@@ -1,0 +1,185 @@
+/*
+ * otto/mamoru#634: the ink key, and how everything that can be pressed answers. The face goes down in 90 ms and comes back
+ * with a little of its own weight. Transitions, not keyframes, wherever somebody can change their mind half way.
+ */
+:root {
+  --t-press: 90ms;
+  --t-hover: 180ms;
+  --t-back: 420ms;
+  --e-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --e-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  /* A spring, damping .62 and response .26 s: 8 % over, once. */
+  --e-back: linear(0, 0.064, 0.216, 0.403, 0.589, 0.753, 0.883, 0.978, 1.038, 1.071, 1.083, 1.08, 1.069, 1.054, 1.038, 1.024, 1.012, 1.004, 0.998, 0.995, 0.993, 0.993, 0.994, 0.995, 0.996, 0.998, 1);
+}
+
+/* A face over its edge. The button itself never moves, so a finger at its rim never falls off it. */
+.k {
+  all: unset;
+  --deep: 4px;
+  box-sizing: border-box;
+  position: relative;
+  display: inline-grid;
+  min-height: 52px;
+  padding-bottom: var(--deep);
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+  font-family: var(--font-mono);
+  font-size: 0.875rem;
+  line-height: 1.3;
+  letter-spacing: 0.1em;
+  text-align: center;
+  text-transform: uppercase;
+  color: var(--color-paper);
+}
+.k::before,
+.k::after {
+  content: "";
+  position: absolute;
+  inset: var(--deep) 0 0;
+  background: #000;
+}
+.k::after {
+  background: var(--color-emerald);
+  opacity: 0;
+  transition: opacity var(--t-hover) ease;
+}
+.k-f {
+  position: relative;
+  z-index: 1;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 0.6em 1.7em;
+  overflow: clip;
+  background: #1d1c1a;
+  border: 1.5px solid var(--color-ink);
+  transition: transform var(--t-back) var(--e-back);
+}
+.k-f > * {
+  position: relative;
+}
+.k svg {
+  flex: none;
+}
+/* Busy: it stays down, and a stroke runs along its edge. */
+.k-run {
+  position: absolute;
+  inset: auto 0 0;
+  height: 3px;
+  overflow: hidden;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+.k-run::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 38%;
+  background: currentColor;
+  transform: translateX(-100%);
+}
+.k[data-run] .k-run {
+  opacity: 0.8;
+}
+.k[data-run] .k-run::before {
+  animation: k-run 1.05s var(--e-in-out) infinite;
+}
+@keyframes k-run {
+  to {
+    transform: translateX(264%);
+  }
+}
+@media (hover: hover) and (pointer: fine) {
+  .k:not(:disabled, [aria-disabled]):hover .k-f {
+    transform: translateY(-3px);
+  }
+  .k:not(:disabled, [aria-disabled], .k-hold):hover::after {
+    opacity: 1;
+  }
+}
+.k:not(:disabled):active .k-f {
+  transform: translateY(var(--deep));
+  transition: transform var(--t-press) var(--e-out);
+}
+.k:focus-visible {
+  outline: 2px solid var(--color-emerald);
+  outline-offset: 4px;
+}
+/* Nothing to do with it now: paper, and flat. */
+.k:is(:disabled, [data-off]) {
+  color: var(--color-muted);
+  cursor: default;
+}
+.k:is(:disabled, [data-off])::before {
+  background: var(--color-wash);
+}
+.k:is(:disabled, [data-off]) .k-f {
+  background: var(--color-ground);
+  border-color: var(--color-wash);
+}
+
+/* Held to approve. The largest thing on its screen, in ink from its first frame. */
+.k-hold {
+  display: grid;
+  width: 100%;
+  min-height: 68px;
+  font-size: 0.95rem;
+}
+.k-fill {
+  position: absolute;
+  inset: 0;
+  background: var(--color-emerald);
+  transform: scaleX(0);
+  transform-origin: 0 50%;
+  transition: transform 300ms var(--e-out);
+}
+.k-hold[data-hold="holding"] .k-fill {
+  transform: none;
+  transition: transform 700ms linear;
+}
+.k-hold[data-hold="full"] .k-fill {
+  transform: none;
+}
+.k-hold:is([data-hold="early"], [data-hold="holding"]) .k-f,
+.k-hold[data-busy] .k-f {
+  transform: translateY(var(--deep));
+}
+/* Full: it comes up under the finger, which is the sign to let go. */
+.k-hold[data-hold="full"] .k-f {
+  transform: translateY(1px);
+  transition: transform var(--t-back) var(--e-back);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .k-f,
+  .k .k-f,
+  .k-fill {
+    transition: none !important;
+  }
+  .k:not(:disabled, [aria-disabled]):hover .k-f {
+    transform: none;
+  }
+  .k[data-run] .k-run::before {
+    animation: none;
+    transform: none;
+    width: 100%;
+  }
+}
+@media (forced-colors: active) {
+  .k-f {
+    border-color: ButtonText;
+  }
+  /* A bar under the words: they stay readable whatever the two colours are. */
+  .k-fill {
+    top: auto;
+    height: 5px;
+    forced-color-adjust: none;
+    background: Highlight;
+  }
+}

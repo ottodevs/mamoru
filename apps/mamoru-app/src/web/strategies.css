@@ -11,6 +11,7 @@
   --edge: var(--color-stone);
   --line: var(--color-wash);
   --quiet: var(--color-muted);
+  --edge-quiet: #c9c1af;
   --pad: clamp(16px, 5cqi, 28px);
   container: stage / size;
   position: fixed;
@@ -58,25 +59,39 @@
   height: 100%;
   pointer-events: none;
 }
-.sg-close {
+/* Out at the right, back at the left: where every app has them. */
+.sg-round {
   all: unset;
   box-sizing: border-box;
   position: absolute;
   z-index: 3;
-  top: max(8px, env(safe-area-inset-top));
-  right: max(8px, env(safe-area-inset-right));
+  top: max(10px, env(safe-area-inset-top));
   display: grid;
   place-items: center;
   width: 44px;
   height: 44px;
+  border: 1.5px solid var(--edge-quiet);
   border-radius: 50%;
-  background: var(--color-ground);
+  background: #f6f3ec;
   cursor: pointer;
-  color: var(--quiet);
-  transition: color 0.15s, transform 0.16s var(--settle);
+  touch-action: manipulation;
+  color: var(--color-ink);
+  transition: transform var(--t-back) var(--e-back), border-color var(--t-hover) ease;
 }
-.sg-close:active {
-  transform: scale(0.95);
+.sg-round.is-close {
+  right: max(12px, env(safe-area-inset-right));
+}
+.sg-round.is-back {
+  left: max(12px, env(safe-area-inset-left));
+}
+.sg-round:not(:disabled):active {
+  transform: scale(0.93);
+  background: #e6dfd0;
+  transition: transform var(--t-press) var(--e-out);
+}
+.sg-round:disabled {
+  color: var(--color-stone);
+  cursor: default;
 }
 .sg :where(button, summary):focus-visible,
 .sg label:has(:focus-visible) {
@@ -128,30 +143,9 @@
   gap: 2px;
   margin-top: 1.4rem;
 }
-.sg .sign-btn {
-  /* Never the full width that the band gives it on a phone. */
-  width: auto;
-  height: auto;
-  min-width: min(13.5rem, 100%);
-  min-height: 48px;
-  margin: 0;
-  padding: 0.7em 1.8em;
-  font-size: 0.8rem;
-  line-height: 1.3;
-  letter-spacing: 0.08em;
-  text-align: center;
-  transition: background-color 0.2s, color 0.2s, border-color 0.2s, transform 0.16s var(--settle);
-}
-/* The held one fills instead of shrinking: a finger near its edge stays inside it. */
-.sg .sign-btn:not(:disabled, [aria-disabled], .sg-hold):active {
-  transform: scale(0.975);
-}
-.sg .sign-btn:is(:disabled, [aria-disabled]) {
-  opacity: 1;
-  background: var(--color-ground);
-  color: var(--quiet);
-  border-color: var(--line);
-  cursor: default;
+/* The way on of a scene that has nothing else at its foot. */
+.sg-go .k {
+  min-width: min(16rem, 100%);
 }
 .sg-link {
   all: unset;
@@ -418,8 +412,16 @@ label:has(:checked) > .sg-dot::after {
 [data-words="review"] .sg-foot {
   position: static;
 }
-.sg-foot .sign-btn {
+/* The step goes with the finger to the right (useSwipeBack); up and down it scrolls. */
+[data-words="review"],
+[data-words="review"] .sg-scene {
+  touch-action: pan-y;
+}
+.sg-foot .k {
   flex: 1 1 13rem;
+}
+.sg-foot .k-hold {
+  flex: 1 0 100%;
 }
 .sg-foot .sg-link {
   flex: 1 0 auto;
@@ -436,41 +438,10 @@ label:has(:checked) > .sg-dot::after {
 .sg-error:focus {
   outline: none;
 }
-.sg .sg-hold {
-  position: relative;
-  overflow: clip;
-  user-select: none;
-  -webkit-user-select: none;
-  -webkit-touch-callout: none;
-  touch-action: manipulation;
-}
-.sg-hold > i {
-  position: absolute;
-  inset: 0;
-  background: var(--color-emerald);
-  transform: scaleX(0);
-  transform-origin: 0 50%;
-  transition: transform 0.3s var(--settle);
-}
-.sg-hold[data-hold="holding"] > i {
-  transform: none;
-  transition: transform 0.7s linear;
-}
-.sg-hold[data-hold="full"] > i {
-  transform: none;
-}
-.sg-hold > span {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-}
-.sg-hold svg {
-  flex: none;
-}
-
 @media (hover: hover) and (pointer: fine) {
-  .sg-close:hover,
+  .sg-round:not(:disabled):hover {
+    border-color: var(--color-ink);
+  }
   .sg-link:not(:disabled):hover {
     color: var(--color-ink);
   }
@@ -513,7 +484,8 @@ label:has(:checked) > .sg-dot::after {
   margin-inline: auto;
 }
 .is-split > h2 {
-  padding: 0 44px;
+  margin-inline: auto;
+  padding: 0 48px;
   text-align: center;
 }
 .is-split > .sg-art {
@@ -534,10 +506,14 @@ label:has(:checked) > .sg-dot::after {
   .sg-foot {
     padding-top: 10px;
   }
-  .sg-foot .sign-btn {
+  .sg-foot .k:not(.k-hold) {
     flex-basis: 8rem;
-    min-width: 0;
+  }
+  .sg-foot .k-f {
     padding-inline: 1em;
+  }
+  .sg .k-hold {
+    min-height: 60px;
   }
   .sg-foot .sg-link {
     flex: 0 0 auto;
@@ -551,8 +527,11 @@ label:has(:checked) > .sg-dot::after {
 }
 @container stage (max-width: 380px) {
   .is-split > h2 {
-    padding: 0 44px 0 0;
     font-size: 1.4rem;
+  }
+  /* Nothing at its left there. */
+  [data-words="choose"] .is-split > h2 {
+    padding: 0 48px 0 0;
     text-align: left;
   }
 }
@@ -585,7 +564,8 @@ label:has(:checked) > .sg-dot::after {
   }
   .is-split > h2 {
     grid-area: title;
-    padding: 0 44px 0 0;
+    margin-inline: 0;
+    padding: 0 48px 0 0;
     margin-bottom: clamp(6px, 3cqh, 26px);
     text-align: left;
   }
@@ -614,12 +594,25 @@ label:has(:checked) > .sg-dot::after {
     margin-top: 0;
     padding-block: clamp(10px, 4cqh, 34px) max(12px, var(--air));
   }
-  .sg-foot .sign-btn {
+  .sg-foot .k:not(.k-hold) {
     flex: 0 1 auto;
+    min-width: min(13.5rem, 100%);
   }
   .sg-foot .sg-link {
     flex: 0 0 auto;
     margin-inline: 0;
+  }
+}
+/* With room for it, the way on is as wide as the approval that comes after it, and the other way is under it. */
+@container stage (min-height: 700px) {
+  .sg-foot :is(.k, .k:not(.k-hold), .sg-link) {
+    flex: 1 0 100%;
+  }
+  .sg-foot .k:not(.k-hold) {
+    min-height: 60px;
+  }
+  .sg-foot .sg-link {
+    margin: 4px 0 -8px;
   }
 }
 /* A phone on its side. */
@@ -689,9 +682,6 @@ label:has(:checked) > .sg-dot::after {
   }
 }
 @media (forced-colors: active) {
-  .sg-close {
-    border: 1px solid ButtonText;
-  }
   .sg-foot {
     background: Canvas;
   }
@@ -723,12 +713,5 @@ label:has(:checked) > .sg-dot::after {
   }
   .sg-mini [data-part="bitcoin"] {
     fill: CanvasText;
-  }
-  /* A bar under the words: they stay readable whatever the two colours are. */
-  .sg-hold > i {
-    top: auto;
-    height: 5px;
-    forced-color-adjust: none;
-    background: Highlight;
   }
 }

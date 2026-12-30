@@ -6,7 +6,9 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import { TURN } from '../lib/grains.ts'
 import { useScrollLock } from '../lib/scroll-lock.ts'
 import { MIX_OF, mixLine, mixParts, reviewNote, STRATEGIES, strategiesCopy as copy, strategyFacts, type Mix, type StrategyCheck, type StrategyCost, type StrategyId, type StrategyScene, type StrategyVault } from '../lib/strategies.ts'
+import { useBrowserBack, useSwipeBack } from '../lib/use-back.ts'
 import { HoldButton } from './hold-button.tsx'
+import { Key } from './key.tsx'
 import { reducedMotion } from './motion.tsx'
 import { StrategyGrains } from './strategy-grains.tsx'
 import '../strategies.css'
@@ -15,6 +17,8 @@ const SCENES: readonly StrategyScene[] = ['intro', 'choose', 'review', 'done']
 
 /** How long the words of a scene take to go, and the stage to close (strategies.css, `data-out` and `data-closing`). */
 const OUT_MS = 180
+/** A strategy that stays picked this long is one to ask about: arrows and quick taps go through others. */
+const PICKED_MS = 150
 /** The room a scene leaves for the drawing, `data-fig` for the strategy that is picked. The words say every share in it. */
 const Art = ({ children }: { children?: ReactNode }) => (
   <div className="sg-art" aria-hidden="true">
@@ -67,8 +71,11 @@ export type StrategiesProps = {
   check: StrategyCheck
   /** Reads again what the review is missing: its cost, or whether the account may choose. */
   onRetry: () => void
-  /** The strategy under review, so what the passkey signs is asked for before the hold; null when none is. */
-  onReview?: (s: StrategyId | null) => void
+  /**
+   * The strategy the owner is on, so what the passkey signs is asked for before the hold: once it is picked, and `reviewing`
+   * while it is under review. Null when there is none.
+   */
+  onLook?: (s: StrategyId | null, reviewing: boolean) => void
   /**
    * Asks for the passkey and sends the choice. Resolves once the choice is taken. `message` is what the review says when
    * it was not; null when the owner has already been told (the passkey dialog). `signal` aborts when the stage closes.
@@ -98,7 +105,7 @@ export function Strategies({ open, ...props }: StrategiesProps & { open: boolean
   )
 }
 
-function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce = null, next = null, sending = false, vault, cost, check, onRetry, onReview, onApprove, from = 'portfolio', initial = { scene: 'intro' } }: StrategiesProps & { dialog: { readonly current: HTMLDialogElement | null } }) {
+function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce = null, next = null, sending = false, vault, cost, check, onRetry, onLook, onApprove, from = 'portfolio', initial = { scene: 'intro' } }: StrategiesProps & { dialog: { readonly current: HTMLDialogElement | null } }) {
   const [scene, setScene] = useState<StrategyScene>(initial.scene)
   const [pick, setPick] = useState<StrategyId | null>(initial.pick ?? null)
   /** The scene whose words are on their way out, under the ones coming in. */
@@ -147,26 +154,48 @@ function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce 
     const t = setTimeout(() => close.current(), OUT_MS)
     return () => clearTimeout(t)
   }, [closing])
-  // Escape fades out like Close does. A browser that insists closes the dialog itself (its `close` event).
+  /** One step back: from the review to the choice. The stage has nothing before the others, so there it closes. */
+  const back = () => {
+    if (scene !== 'review') leave()
+    // Under the passkey prompt, or with an approval on its way, the review stays: Close calls it off.
+    else if (!busy) go('choose')
+  }
+  useBrowserBack(back)
+  const swipe = useSwipeBack(scene === 'review' && !busy && !closing, back)
+  // Escape fades out like Close does; Android's back also arrives as `cancel`, with no key before it. A browser that insists
+  // closes the dialog itself (its `close` event).
+  const goBack = useRef(back)
+  goBack.current = back
   useEffect(() => {
     const d = dialog.current
+    let escaped = -1_000
+    const key = (e: KeyboardEvent) => void (e.key === 'Escape' && (escaped = performance.now()))
     const cancel = (e: Event) => {
       if (e.target !== d) return
       e.preventDefault()
-      leave()
+      if (performance.now() - escaped < 500) leave()
+      else goBack.current()
     }
+    document.addEventListener('keydown', key, true)
     d?.addEventListener('cancel', cancel)
-    return () => d?.removeEventListener('cancel', cancel)
+    return () => {
+      document.removeEventListener('keydown', key, true)
+      d?.removeEventListener('cancel', cancel)
+    }
   }, [dialog, leave])
   useEffect(() => () => request.current?.abort(), [])
 
-  const review = useRef(onReview)
-  review.current = onReview
-  const reviewed = scene === 'review' && !closing ? pick : null
+  const same = pick !== null && (pick === inForce || pick === next)
+  const look = useRef(onLook)
+  look.current = onLook
+  const reviewing = scene === 'review'
+  const looked = closing || (!reviewing && (scene !== 'choose' || same)) ? null : pick
   useEffect(() => {
-    review.current?.(reviewed)
-    return () => review.current?.(null)
-  }, [reviewed])
+    if (!looked || reviewing) return look.current?.(looked, reviewing)
+    const t = setTimeout(() => look.current?.(looked, false), PICKED_MS)
+    return () => clearTimeout(t)
+  }, [looked, reviewing])
+  useEffect(() => () => look.current?.(null, false), [])
 
   // Read again, the approval that nobody answered turned out to be taken.
   const settled = check.state === 'taken' && scene === 'review'
@@ -180,7 +209,6 @@ function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce 
     if (refused && (!document.activeElement || document.activeElement === document.body)) alert.current?.focus()
   }, [refused])
 
-  const same = pick !== null && (pick === inForce || pick === next)
   const ready = cost.state === 'ready' && check.state === 'ready'
   const approve = async () => {
     if (!pick || request.current || !ready) return
@@ -214,9 +242,9 @@ function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce 
           {heading(copy.intro.title, current)}
           <p>{copy.intro.line}</p>
           <div className="sg-go">
-            <button type="button" className="sign-btn" onClick={() => go('choose')} data-testid="strategies-start">
+            <Key onClick={() => go('choose')} data-testid="strategies-start">
               {copy.intro.go}
-            </button>
+            </Key>
             <button type="button" className="sg-link" onClick={leave}>
               {copy.intro.later}
             </button>
@@ -230,8 +258,11 @@ function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce 
         data-first={first || undefined}
         onSubmit={(e) => {
           e.preventDefault()
-          if (!pick) setFirst(true)
-          else if (!same) go('review')
+          if (!pick) return setFirst(true)
+          if (same) return
+          // With the scene, not after it: its first frame is about this one.
+          onLook?.(pick, true)
+          go('review')
         }}
       >
         {heading(copy.choose.title, current)}
@@ -272,9 +303,9 @@ function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce 
           </dl>
         </div>
         <div className="sg-foot">
-          <button type="submit" className="sign-btn" disabled={same} data-testid="strategies-continue">
+          <Key type="submit" disabled={same} data-testid="strategies-continue">
             {first ? copy.choose.first : !same ? copy.choose.go : pick === inForce ? copy.current : copy.confirming}
-          </button>
+          </Key>
           {onKeep ? (
             <button
               type="button"
@@ -364,9 +395,7 @@ function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce 
               </p>
             ) : null}
             {check.state === 'refused' ? (
-              <button
-                type="button"
-                className="sign-btn"
+              <Key
                 onClick={() => {
                   title.current?.focus()
                   setError(null)
@@ -375,13 +404,22 @@ function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce 
                 data-testid="strategies-recheck"
               >
                 {check.unsure ? copy.review.recheck : copy.review.retry}
-              </button>
+              </Key>
             ) : (
-              <HoldButton label={copy.review.approve} more={copy.review.approveWith} letGo={copy.review.letGo} short={copy.review.short} busy={sending ? copy.review.sending : busy ? copy.review.approving : null} disabled={!ready} of={check.state === 'ready' ? check.of : undefined} onApprove={() => void approve()} testid="strategies-approve" />
+              <HoldButton
+                label={copy.review.approve}
+                more={copy.review.approveWith}
+                letGo={copy.review.letGo}
+                short={copy.review.short}
+                busy={sending ? copy.review.sending : busy ? copy.review.approving : null}
+                waiting={ready || cost.state === 'unavailable' ? null : copy.review.costLoading}
+                disabled={cost.state === 'unavailable'}
+                of={check.state === 'ready' ? check.of : undefined}
+                caution={check.state === 'ready' && !!check.warning}
+                onApprove={() => void approve()}
+                testid="strategies-approve"
+              />
             )}
-            <button type="button" className="sg-link" disabled={busy} onClick={() => go('choose')}>
-              {copy.review.back}
-            </button>
           </div>
         </div>
       ) : null,
@@ -395,9 +433,9 @@ function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce 
             {copy.done.line}
           </p>
           <div className="sg-go">
-            <button type="button" className="sign-btn" onClick={leave} data-testid="strategies-finish">
+            <Key onClick={leave} data-testid="strategies-finish">
               {copy.done.go[from]}
-            </button>
+            </Key>
           </div>
         </div>
       </div>
@@ -407,14 +445,21 @@ function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce 
   return (
     <div className="sg-stage" data-scene={scene} data-pick={pick ?? 'none'} data-closing={closing || undefined} inert={closing}>
       <StrategyGrains scene={scene} pick={pick} now={now} busy={busy || sending} />
-      <button type="button" className="sg-close" onClick={leave} aria-label={copy.close}>
+      {reviewing ? (
+        <button type="button" className="sg-round is-back" disabled={busy} onClick={back} aria-label={copy.review.back} data-testid="strategies-back">
+          <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M15 9H3.5M8.5 4l-5 5 5 5" />
+          </svg>
+        </button>
+      ) : null}
+      <button type="button" className="sg-round is-close" onClick={leave} aria-label={copy.close}>
         <svg width="16" height="16" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" aria-hidden="true">
           <path d="M2 2l10 10M12 2L2 12" />
         </svg>
       </button>
       {SCENES.map((s) =>
         s === scene || s === leaving ? (
-          <div key={s} className="sg-words" data-words={s} data-out={s !== scene || undefined} inert={s !== scene}>
+          <div key={s} className="sg-words" data-words={s} data-out={s !== scene || undefined} inert={s !== scene} {...(s === 'review' && s === scene ? swipe : {})}>
             {words[s](s === scene)}
           </div>
         ) : null,
