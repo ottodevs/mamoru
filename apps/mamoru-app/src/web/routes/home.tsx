@@ -145,7 +145,7 @@ export const homeCopy = {
   idleWaits: ' waits for the next move.',
   // otto/mamoru#549 r2, #655: under Positions, what the status line has no room for: the collected fees and the idle USDC under the savings minimum.
   savingsWait: (amount: string, floor: string) => `${amount} USDC of collected fees waits to reach ${floor} USDC, then goes to savings.`,
-  idleFloor: (amount: string, floor: string) => `Idle ${amount} USDC waits to reach ${floor} USDC, then goes to savings.`,
+  idleFloor: (amount: string, floor: string) => `Idle ${amount} USDC waits to reach the ${floor} USDC minimum.`,
   // otto/mamoru#549: the gas reserve, in view and apart from the money (it pays Mamoru's transactions, Mamoru refills it).
   gasReserve: (eth: string | null, monad: boolean) =>
     `Gas reserve, apart from your money: ${[eth ? `${eth} ETH on Base` : null, monad ? '2 MON on Monad' : null].filter(Boolean).join(' · ')}. Mamoru refills it.`,
@@ -176,7 +176,7 @@ export const homeCopy = {
   waits: (amount: string, why: string) => `${amount} USDC waits ${why}.`,
   // otto/mamoru#655 (coordinator, 30 Dec): idle money from 0.10 USDC up is always named; with no reason known, the fact alone.
   notPlaced: (amount: string) => `${amount} USDC is not placed yet.`,
-  whyFloor: (floor: string) => `to reach ${floor}, then goes to savings`,
+  whyFloor: (floor: string) => `to reach the ${floor} minimum`,
   whyRejoin: (pair: string) => `to rejoin ${pair}`,
   whyDepth: (pair: string) => `because ${pair} can't take more right now`,
   whyFall: (token: string) => `because ${token} is falling fast`,

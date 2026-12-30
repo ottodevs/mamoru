@@ -849,13 +849,13 @@ describe('funds by token and what Mamoru is doing', () => {
     // 2.40 of 52.40 waits (under 5%): still working, and the fees are named.
     const small = engineStatus({ ...midEntry, positions: [placedPos], usdc: '2400000', idle: [], engine: { placing: false, nextReviewAt: at, savingsWait: sw } })!
     expect(small.tier).toBe('working')
-    expect(small.line).toStartWith('Your money is working. 2.40 USDC waits to reach 5.00, then goes to savings. Next check at ')
+    expect(small.line).toStartWith('Your money is working. 2.40 USDC waits to reach the 5.00 minimum. Next check at ')
     // otto/mamoru#655: what waits under the savings minimum is not counted against the 95%: the same fees on a 10 USDC
     // position are still working, the minimum being what they wait for.
     const tiny = { ...placedPos, amountUsdc: '10000000' }
     const big = engineStatus({ ...midEntry, positions: [tiny], usdc: '2400000', idle: [], engine: { placing: false, nextReviewAt: at, savingsWait: sw } })!
     expect(big.tier).toBe('working')
-    expect(big.line).toStartWith('Your money is working. 2.40 USDC waits to reach 5.00, then goes to savings.')
+    expect(big.line).toStartWith('Your money is working. 2.40 USDC waits to reach the 5.00 minimum.')
     // Idle money beyond the fees, with no code from the engine and above the minimum: no reason to give, so none is made up;
     // the 5.00 no reason covers is named as not placed yet (the larger amount), and 5.00 of 57.40 apart (8.7%) is not working.
     const both = engineLine({ ...midEntry, positions: [placedPos], usdc: '7400000', idle: [], engine: { placing: false, nextReviewAt: at, savingsWait: sw } })!
@@ -875,7 +875,7 @@ describe('funds by token and what Mamoru is doing', () => {
     // The same with the operator's word that the 0.60 waits for the 1.00 minimum: it is not counted, so it is working.
     const sent = engineStatus({ ...midEntry, positions: [tiny], usdc: '600000', idle: [], engine: { placing: false, nextReviewAt: at, idleWait: { amountUsdc: '600000', floorUsdc: '1000000' } } })!
     expect(sent.tier).toBe('working')
-    expect(sent.line).toStartWith('Your money is working. 0.60 USDC waits to reach 1.00, then goes to savings. Next check at ')
+    expect(sent.line).toStartWith('Your money is working. 0.60 USDC waits to reach the 1.00 minimum. Next check at ')
     // Money in flight counts in the whole: 50 placed, 0.60 fees, 20 on its way is 70% placed.
     const hop = { id: 'b1', kind: 'bridge', from: 1, to: 8453, recipient: '0x0', amountUsdc: '20000000', stage: 'sending' }
     const flying = { ...midEntry, positions: [placedPos], usdc: '600000', idle: [], money: { totalUsdc: '70600000', complete: true, chains: [], inFlight: [hop] }, engine: { placing: false, nextReviewAt: at, savingsWait: { pendingUsdc: '600000', floorUsdc: '1000000' } } } as unknown as FundingView

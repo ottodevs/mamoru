@@ -306,15 +306,24 @@ describe('otto/mamoru#655: the idle USDC that waits for the smallest vault depos
       expect(idleWaitOf(o, V8, { ...d, buckets: d.buckets.map((b) => (b.bucket === 'stables' ? { ...b, code } : b)) })).toBeNull()
     }
   })
-  test('the vault takes no deposit now: its own limit, or the ratio, or the V4 room', () => {
+  test('the vault takes no deposit at all (its own limit)', () => {
     expect(wait(usdc(260_000n, { vaults: [vault('vault:gtUSDCp', 500n * USDC, { maxDeposit: 0n }), vault('vault:waBasUSDC', 0n, { maxDeposit: 0n })] }))).toBeNull()
-    expect(wait(usdc(260_000n, { budget: { room: 10n ** 12n, vaultRoom: 500_000n } }))).toBeNull()
-    expect(wait(usdc(260_000n, { budget: { room: 10n ** 12n, vaultRoom: 5n * USDC } }))).toEqual(OK)
   })
-  test('the vault bucket is at its ceiling: a deposit of the minimum would not fit', () => {
-    // 540 in the vault against a 500 target of 1,000: over the line the drain side redeems at, with room for nothing.
-    const full = account(700n * USDC, 0n, 0n, { balances: { USDC: 260_000n, USDT: 0n, cbBTC: 0n, WETH: 0n } })
-    expect(wait(full, { proposal: null })).toBeNull()
+  test('what the engine never looks at below the minimum does not matter: the vault ratio, the V4 room, the room under the drain line', () => {
+    expect(wait(usdc(260_000n, { budget: { room: 10n ** 12n, vaultRoom: 0n } }))).toEqual(OK)
+    // A vault bucket over its line (the drain side would redeem): still the comparison that stops 0.26.
+    expect(wait(account(700n * USDC, 0n, 0n, { balances: { USDC: 260_000n, USDT: 0n, cbBTC: 0n, WETH: 0n } }), { proposal: null })).toEqual(OK)
+  })
+  test('a small account in proportion (A of the ticket): half in the vault near its target, two pools in their band, 6% idle', () => {
+    // 4.56 in all: 2.20 in the vault, 1.05 in each pool, 0.26 idle (5.8%): every part within a tenth of its target.
+    const small = obs({
+      balances: { USDC: 262_600n, USDT: 0n, cbBTC: 0n, WETH: 0n },
+      positions: [position(WETH, 1n, 1_050_000n), position(BTC, 2n, 1_050_000n)],
+      vaults: [vault('vault:gtUSDCp', 2_200_000n), vault('vault:waBasUSDC', 0n)],
+    })
+    const d = decide(small, V8)
+    expect(d.proposal).toBeNull()
+    expect(idleWaitOf(small, V8, d)).toEqual({ amount: 262_600n, floor: 1n * USDC })
   })
   test('no vault in the plan (Monad)', () => {
     const noVault = { ...V8, buckets: V8.buckets.filter((b) => !b.vaults?.length) } as typeof V8
