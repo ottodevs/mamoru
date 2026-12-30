@@ -163,18 +163,28 @@ It uses the sessions already signed: it only asks for less of what the policy al
   one for every account). Or the flag: taken off it and named again, which starts it from the value there is; between the two it
   has no stop and may buy back.
 
-## The default way back in
+## Which way back in
 
-Measured in `specs/004-loss-control/results/stop-reentry-2026-12-29.md`. The setting has no default: whoever turns the stop on
-says which. The rule written before the runs chooses **`decayDays: 90`** with 85 % x2, 0.11 points of return over `hand` on TRAIN.
-That is inside the noise: r1 of the rule chose `hand`, and `hand` is the better of the two on TEST. What tells them apart:
+Measured in `specs/004-loss-control/results/stop-reentry-2026-12-29.md`. **The setting has no default**: whoever turns the stop on
+says which. On recorded prices the two best are not told apart: the rule written before the runs picks `decayDays: 90` with 85 %
+x2, 0.11 points of return over `hand` on TRAIN, which is inside the noise, and `hand` is the better of the two on TEST. What tells
+them apart is falls deeper than the recorded ones, and how old the high is when they start:
 
-| | `hand` | `decayDays: 90` |
+| Return | `hand` | `decayDays: 90` |
 |---|---|---|
-| After a share of 0 | out until a person sets `rearmAt` | back by itself, in 9 days in the made fall that got there |
+| Three quarters lost in 20 days, a day after the high | -12.6 % | -14.6 % |
+| The same, 46 days after the high | -13.0 % | -21.6 % |
+| The same, 81 days after the high | -12.9 % | -24.1 % |
+| Three quarters lost in 12 hours: 1, 46 and 81 days after | -14.1, -14.4, -14.7 % | -14.6, -18.8, -20.9 % |
 | Half lost in 20 days, then another third in 40 | -11.9 % | -14.5 %: its floor comes down with its high |
-| Three quarters lost in 12 hours, then all the way back | -14.1 % | -14.4 % |
-| One price read too low that takes the share to 0 | stays out | comes back |
+| Half lost in 20 days and all of it back: 1, 46 and 81 days after | -8.5, -9.1, -9.4 % | -8.3, -8.7, -9.4 % |
+| After a share of 0 | out until a person sets `rearmAt` | back by itself, in 9 days in the made fall that got there |
+| One read too low that takes the share to 0 | comes back; two in a row stay out | comes back |
+
+**The numbers point to `hand`**, as long as somebody is there to set `rearmAt`: it loses less in 38 of the 42 runs on made
+falls, and at most 0.41 points more in the other four. `decayDays: 90` buys not needing that person, and pays with a floor that
+is lower the longer the account has been under its high. With 30 days or less it is paid in any long fall, whatever the age of
+the high: 18.5 to 28.5 % in the first three rows.
 
 With either, on recorded prices, most of what the stop saves is holding less: 70/15/15 with no stop gets about the same return.
 The rule is worth it in falls deeper than those (three quarters in 20 days: -12.6 and -14.6 % against -29.5 %).
@@ -211,6 +221,9 @@ The rule is worth it in falls deeper than those (three quarters in 20 days: -12.
   account neither buys nor sells, and ops is told (SP-07). Without the deposits or the nonce it only sells.
 - **What a sale leaves under its gas can decide for a later deposit.** An owner who then takes out the rest has an account of that
   remainder. Over 0.10 USDC it is not an emptied one: it keeps its high, and a deposit starts as far under it.
+- **What is worth less than its gas can keep a sale open.** At a share of 0 it stays in the account, and over 0.02 % of the volatile
+  weight it still counts as over the limit: `selling` stays on and the account has a full review at every tick, with no quiet
+  period, until its limit is over 0 or the rest is sold. It costs reads, not money. In the Lab it made one sale of 19 reads last 54.
 - An operator that runs without engine settings (`MAMORU_DEPTH` alone) turns no stop on, a strategy's own included. An account
   that had one neither buys nor sells until they are back (SP-06).
 - An account with a bucket on another chain cannot have one: the remote bucket would keep its weight under a share of 0.
