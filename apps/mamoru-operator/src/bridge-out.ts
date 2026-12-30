@@ -405,6 +405,8 @@ export type StoredSibling = {
   execData?: Hex
   /** otto/mamoru#613: the guardians that this enable leaves the Safe with, as its home had them. Absent: it changes none. */
   guardians?: GuardianFollow
+  /** Its resend is held back (resendHeld), and ops was told. */
+  held?: true
   /** Resends of execData after a dropped or reverted send (at most SIBLING_RESENDS). */
   resends?: number
   /** Every V4 permission id this account has signed for its sibling (review r2 of #227): any of them is its own. */
@@ -1790,9 +1792,9 @@ export class BridgeOut {
    */
   siblingGuardians: (account: { accountKey: string }, at: { made: boolean; nonce: bigint }) => Promise<GuardianFollow | null> = () => Promise.reject(new HttpError(503, 'SIBLING_UNAVAILABLE', 'its recovery method is not known here'))
   /** otto/mamoru#613 (spec 018 RC-14), set at boot (Operator.siblingGuardiansSent): a set-up with these is about to be sent. It throws where that is not kept, and then nothing is. */
-  siblingGuardiansSent: (accountKey: string, added: readonly Address[], nonce: bigint) => void = () => {}
-  /** otto/mamoru#613 (spec 018 RC-14), set at boot (Operator.siblingGuardiansSet): that set-up ran, with the guardians it added, in this block. */
-  siblingGuardiansSet: (accountKey: string, added: readonly Address[], block: number) => void = () => {}
+  siblingGuardiansSent: (accountKey: string, change: GuardianFollow, nonce: bigint) => void = () => {}
+  /** otto/mamoru#613 (spec 018 RC-14), set at boot (Operator.siblingGuardiansSet): that set-up ran with this change, in this block, 0 where it is not known. It throws where that is not kept, and then the row is not done. */
+  siblingGuardiansSet: (accountKey: string, change: GuardianFollow, block: number) => void = () => {}
 
   /** otto/mamoru#508: the owners the sibling must add (call order), from the home's owners and the sibling's own (deployed) or created ones. */
   private async siblingAdds(ctx: AccountContext, safe: Address, deployed: boolean): Promise<Address[]> {
@@ -1896,8 +1898,6 @@ export class BridgeOut {
    */
   home: { announce: (accountKey: string, onSigned: OnSigned) => Promise<AnnounceAnswer>; outcome: (op: SentOp) => Promise<OpOutcome> } | null = null
   private readonly preparedSibling = new Map<string, PreparedSibling>()
-  /** The rows whose enable is held back (resendHeld), by id: ops knows. */
-  private readonly heldTold = new Set<string>()
 
   private get keyFile(): string {
     return join(this.stateDir, 'ethereum-sibling-keys.json')
@@ -1987,6 +1987,7 @@ export class BridgeOut {
       // A late landing of one of the account's own earlier enables: it is done, not a mismatch.
       if (own && ids.length === 1 && mine.has(ids[0]!)) {
         own.permissionId = ids[0] as Hex
+        this.siblingRan(ctx.accountKey, own)
         own.state = 'done'
         this.writeSibling(ctx.accountKey, own)
         throw new HttpError(409, 'SIBLING_IN_PROGRESS', 'your Safe on Ethereum is already set up')
@@ -2088,7 +2089,7 @@ export class BridgeOut {
         c.execStarted = true
         this.writeSibling(ctx.accountKey, c)
       }
-      if (p.guardians) this.siblingGuardiansSent(ctx.accountKey, p.guardians.add, p.tx.nonce)
+      if (p.guardians) this.siblingGuardiansSent(ctx.accountKey, p.guardians, p.tx.nonce)
       const r = await this.charged(ctx.accountKey, { to: p.live.safe, data: exec, gas }, started, started)
       await this.settleSibling(ctx.accountKey, c, r.receipt)
     } catch (e) {
@@ -2118,9 +2119,9 @@ export class BridgeOut {
     c.state = enabled ? 'done' : 'unconfirmed'
   }
 
-  /** Its enable ran, in this block where it is known: whoever keeps which guardians a Safe has had is told the ones it put there. */
+  /** Its enable ran, in this block where it is known: whoever keeps which files a Safe has had is told first, and only then is the row done. Where that is not kept it throws, and the next pass tells it again. */
   private siblingRan(accountKey: string, c: StoredSibling, block = 0): void {
-    if (c.guardians) this.siblingGuardiansSet(accountKey, c.guardians.add, block)
+    if (c.guardians) this.siblingGuardiansSet(accountKey, c.guardians, block)
   }
 
   private async siblingEnabled(c: StoredSibling): Promise<boolean> {
@@ -2145,8 +2146,8 @@ export class BridgeOut {
     if (c.state === 'failed') {
       // Any failed row (review r3 of #227): a never-broadcast one too, since the browser still holds a valid signature.
       if (await this.siblingEnabled(c)) {
-        c.state = 'done'
         this.siblingRan(accountKey, c)
+        c.state = 'done'
         this.writeSibling(accountKey, c)
       }
       return
@@ -2159,8 +2160,8 @@ export class BridgeOut {
     }
     const before = c.state
     if (await this.siblingEnabled(c)) {
-      c.state = 'done'
       this.siblingRan(accountKey, c)
+      c.state = 'done'
     } else if (!c.l1Tx) {
       // Never signed for broadcast (a refusal or a crash before the exec, e.g. after the deploy): its signature never left
       // this host, so no one can run it. Failed after the give-up time; the account can prepare again.
@@ -2173,7 +2174,7 @@ export class BridgeOut {
         // Executed, yet SmartSession does not list the session (removed since, or a read behind): never stuck silently.
         logErr(`[alert] bridge-out sibling ${accountKey.slice(0, 8)}: ${c.safe}'s enable executed (${ran.tx}) but the V4 session is not listed`, undefined)
         c.state = 'unconfirmed'
-        this.siblingRan(accountKey, c, Number(fin))
+        this.siblingRan(accountKey, c, ran.block)
       } else if (!ran) {
         const code = fin < BigInt(c.fromBlock) ? '0x' : await this.l1.getCode({ address: c.safe, blockNumber: fin })
         const nonceFin = !code || code === '0x' ? null : ((await this.l1.readContract({ address: c.safe, abi: safeNonceAbi, functionName: 'nonce', blockNumber: fin })) as bigint)
@@ -2220,10 +2221,13 @@ export class BridgeOut {
         throw e
       },
     )
-    if (!why) this.heldTold.delete(c.id)
-    else if (!this.heldTold.has(c.id)) {
-      this.heldTold.add(c.id)
+    if (!why && c.held) {
+      delete c.held
+      this.save()
+    } else if (why && !c.held) {
+      c.held = true
       logErr(`[alert] bridge-out sibling ${accountKey.slice(0, 8)}: the enable of ${c.safe} is not sent again: ${why}`, undefined)
+      this.save()
     }
     return !!why
   }
@@ -2296,7 +2300,7 @@ export class BridgeOut {
    * LOG_WINDOW_BLOCKS (the signed swap's deadline is CONVERT_DEADLINE_SEC, ~75 blocks: it cannot run later). The hash
    * is read from the indexed topic or, for a Safe build that does not index it, from the data. Null: not found.
    */
-  private async findExecution(safe: Address, safeTxHash: Hex, from: bigint, upTo?: bigint): Promise<{ tx: Hex; success: boolean } | null> {
+  private async findExecution(safe: Address, safeTxHash: Hex, from: bigint, upTo?: bigint): Promise<{ tx: Hex; success: boolean; block: number } | null> {
     const head = upTo ?? (await this.l1.getBlockNumber({ cacheTime: 0 }))
     const end = head < from + LOG_WINDOW_BLOCKS ? head : from + LOG_WINDOW_BLOCKS
     const want = safeTxHash.toLowerCase()
@@ -2307,7 +2311,7 @@ export class BridgeOut {
         const t0 = l.topics[0]
         if (t0 !== EXECUTION_SUCCESS_TOPIC && t0 !== EXECUTION_FAILURE_TOPIC) continue
         const h = (l.topics[1] ?? `0x${l.data.slice(2, 66)}`).toLowerCase()
-        if (h === want && l.transactionHash) return { tx: l.transactionHash, success: t0 === EXECUTION_SUCCESS_TOPIC }
+        if (h === want && l.transactionHash) return { tx: l.transactionHash, success: t0 === EXECUTION_SUCCESS_TOPIC, block: Number(l.blockNumber) }
       }
     }
     return null

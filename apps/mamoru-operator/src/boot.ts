@@ -1350,8 +1350,8 @@ export async function bootOperator(o: BootOptions) {
     bo.ownerSetLock = (accountKey) => operator.ownerSetLock(accountKey)
     bo.siblingInScope = (ctx) => operator.siblingInScope(ctx)
     bo.siblingGuardians = (account, at) => operator.siblingGuardians(account, at)
-    bo.siblingGuardiansSent = (accountKey, added, nonce) => operator.siblingGuardiansSent(accountKey, added, nonce)
-    bo.siblingGuardiansSet = (accountKey, added, block) => operator.siblingGuardiansSet(accountKey, added, block)
+    bo.siblingGuardiansSent = (accountKey, change, nonce) => operator.siblingGuardiansSent(accountKey, change, nonce)
+    bo.siblingGuardiansSet = (accountKey, change, block) => operator.siblingGuardiansSet(accountKey, change, block)
     wireHomeAndEthereum(bo, operator, chainId)
     operator.siblingHoldingsUsdc = (ctx) => bo.siblingHoldingsUsdc(ctx)
     // otto/mamoru#348 (A1): the home's announceReady to its sibling goes from its own session on Base (lane 1), and is read back there.

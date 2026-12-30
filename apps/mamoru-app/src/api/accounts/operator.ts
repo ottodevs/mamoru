@@ -2,7 +2,7 @@ import { Hono, type Context } from 'hono'
 import type { AccountContext, Address, MigrateV4Input, MonadSellInput, RemoteSpec, ReturnHomeInput, StopInput } from '@mamoru/domain'
 import { buildMigrateV4 } from '@mamoru/account/one-auth'
 import { ownerAddsFor } from '@mamoru/account/backup-owner'
-import { guardianFollow, guardiansHeld, sameFollow, type GuardianFollow } from '@mamoru/account/guardian'
+import { GuardianError, guardianFollow, guardiansHeld, sameFollow, type GuardianFollow, type SafeKnown } from '@mamoru/account/guardian'
 import { buildMonadSell, buildReturnHome, monadSellDeadlineMismatch, monadSellLines, monadSellPrice, RETURN_HOME_WMON_DUST, returnHomeLines, summaryMismatch } from '@mamoru/account/return-home'
 import { buildStop, parseRefundPolicy, quoteFloorMismatch, refundMismatch, stopQuotes, stopSummaryMismatch, uncoveredSessions } from '@mamoru/account/stop'
 import { registryFor, type Registry } from '@mamoru/registry'
@@ -284,20 +284,20 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
     // read here and the change is worked out again, whether or not the operator's answer has one: it does not get to say who can
     // recover the account, nor to leave out that somebody should, or that the file of the creation should not any more.
     try {
-      const want = await siblingFollow(c.env, row)
-      if (want === 'unread') return apiError(c, 503, 'Your recovery method could not be checked just now. Nothing was signed. Try again in a minute.', 'SIBLING_UNAVAILABLE')
-      return sameFollow(input.guardians, want) ? null : refusedBuild(c, row, 'guardians')
+      return sameFollow(input.guardians, await siblingFollow(c.env, row)) ? null : refusedBuild(c, row, 'guardians')
     } catch (e) {
+      if (e instanceof GuardianError && e.code === 'NOT_READ') return apiError(c, 503, 'Your recovery method could not be checked just now. Nothing was signed. Try again in a minute.', 'SIBLING_UNAVAILABLE')
       return refusedBuild(c, row, `guardians: ${e instanceof Error ? e.message : String(e)}`)
     }
   }
   /** What leaves the account's Safe on Ethereum with the guardians of the one on Base, each said by two of the Worker's own providers. */
-  const siblingFollow = async (env: AppEnv['Bindings'], row: AccountRow): Promise<GuardianFollow | null | 'unread'> => {
-    if (!chain) return 'unread'
-    const [home, there] = await Promise.all([BASE, 1].map((id) => readGuardiansTwice(chain.fetch, ownerRpcUrls(env, id), id, row.address as Address)))
-    if (!home || !there || home.kind === 'unread' || there.kind === 'unread') return 'unread'
-    const held = (r: typeof home, id: number) => (r.kind === 'safe' ? guardiansHeld(r.modules, registryFor(id)) : null)
-    return guardianFollow(held(there, 1), held(home, BASE), (row.guardian ?? null) as Address | null, registryFor(1))
+  const siblingFollow = async (env: AppEnv['Bindings'], row: AccountRow): Promise<GuardianFollow | null> => {
+    const known = async (id: number): Promise<SafeKnown> => {
+      const r = chain ? await readGuardiansTwice(chain.fetch, ownerRpcUrls(env, id), id, row.address as Address) : null
+      return r?.kind === 'safe' ? guardiansHeld(r.modules, registryFor(id)) : r?.kind === 'none' ? 'not-made' : 'not-read'
+    }
+    const [home, there] = await Promise.all([known(BASE), known(1)])
+    return guardianFollow(there, home, (row.guardian ?? null) as Address | null, registryFor(1))
   }
   /**
    * otto/mamoru#428 (spec 014, step 1 of leaving Monad): a return home is passed on only when the Worker, with the same

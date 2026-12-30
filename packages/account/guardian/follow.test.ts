@@ -6,7 +6,7 @@ import type { Address, MigrateV4Input } from '@mamoru/domain'
 import { baseRegistry, ethereumRegistry, multiSendCallOnlyAbi, safeAbi } from '@mamoru/registry'
 import { buildMigrateV4 } from '../one-auth/index.ts'
 import { pinTestA1 } from '../one-auth/pin-fixture.ts'
-import { guardianFollow, guardianFollowCalls, guardiansHeld, RECOVERY_MODULE, sameFollow, socialRecoveryModuleAbi, type GuardianFollow, type GuardiansHeld } from './index.ts'
+import { GuardianError, guardianFollow, guardianFollowCalls, guardiansHeld, RECOVERY_MODULE, sameFollow, socialRecoveryModuleAbi, type GuardianFollow, type GuardiansHeld, type SafeKnown } from './index.ts'
 
 // otto/mamoru#613 (spec 018 RC-13): the account's Safe on Ethereum starts with the guardians its home has, or not at all.
 
@@ -18,7 +18,16 @@ const [SAFE, FILE, NEW, TEAM, OTHER] = ['01', '02', '03', '04', '05'].map(at) as
 type Now = GuardiansHeld
 const holds = (guardians: Address[], over: Partial<Now> = {}): Now => ({ module: RECOVERY_MODULE, moduleEnabled: true, recoveryModulesOn: [RECOVERY_MODULE], guardians, guardianThreshold: guardians.length ? 1n : 0n, requests: [], ...over })
 const bare = holds([], { moduleEnabled: false, recoveryModulesOn: [] })
-const follow = (now: Now | null, home: Address[], created: Address | null = null) => guardianFollow(now, home.length ? holds(home) : bare, created, ethereumRegistry)
+/** `now` null: that Safe is not made yet. */
+const follow = (now: Now | null, home: Address[], created: Address | null = null) => guardianFollow(now ?? 'not-made', home.length ? holds(home) : bare, created, ethereumRegistry)
+/** What it answers, or why it does not. */
+const told = <T>(f: () => T): T | string => {
+  try {
+    return f()
+  } catch (e) {
+    return (e as Error).message
+  }
+}
 const sorted = (...a: Address[]) => [...a].sort()
 
 describe('what a Safe needs to hold the guardians of its home', () => {
@@ -27,7 +36,7 @@ describe('what a Safe needs to hold the guardians of its home', () => {
     expect(follow(holds([TEAM, FILE]), [FILE, TEAM])).toBeNull()
     expect([follow(bare, []), follow(null, [])]).toEqual([null, null])
     // Not there yet: its set-up is the account's own, with the file the account was created with.
-    expect(follow(null, [FILE], FILE)).toBeNull()
+    expect(told(() => follow(null, [FILE], FILE))).toBeNull()
   })
 
   test('what is missing is added, and the module goes on with it', () => {
@@ -45,9 +54,32 @@ describe('what a Safe needs to hold the guardians of its home', () => {
     expect(follow(null, [], FILE)).toEqual({ module: RECOVERY_MODULE, enable: false, drop: [{ prev: SENTINEL, guardian: FILE, threshold: 0 }], add: [] })
   })
 
-  test('a home that is not deployed has the file of the creation, or none: both start the same', () => {
-    expect([guardianFollow(null, null, FILE, ethereumRegistry), guardianFollow(null, null, null, ethereumRegistry)]).toEqual([null, null])
-    expect(guardianFollow(bare, null, FILE, ethereumRegistry)).toEqual({ module: RECOVERY_MODULE, enable: true, drop: [], add: [FILE] })
+  test('a home that is not made has the file of the creation, or none: both start the same', () => {
+    expect([guardianFollow('not-made', 'not-made', FILE, ethereumRegistry), guardianFollow('not-made', 'not-made', null, ethereumRegistry)]).toEqual([null, null])
+    expect(guardianFollow(holds([FILE]), 'not-made', FILE, ethereumRegistry)).toBeNull()
+  })
+
+  // RC-14: that Safe was made with it, so it was taken off there. It may have signed a recovery that waits for it to be a guardian again.
+  test('a Safe that is there without the file of the creation does not get it back, whether or not the home has it', () => {
+    const why = "The file of the account's creation was taken off that Safe."
+    for (const home of ['not-made', holds([FILE]), holds([TEAM, FILE])] as SafeKnown[])
+      for (const now of [bare, holds([]), ...(home === 'not-made' ? [] : [holds([TEAM])])]) expect(() => guardianFollow(now, home, FILE, ethereumRegistry)).toThrow(why)
+    // Another one goes on it, and so does the same one on a Safe that was made without it.
+    expect([told(() => follow(bare, [NEW], FILE)?.add), told(() => follow(bare, [FILE], NEW)?.add)]).toEqual([[NEW], [FILE]])
+  })
+
+  test('one that nobody can say what it holds is no Safe without guardians, and none that is not made', () => {
+    for (const other of ['not-made', bare, holds([FILE])] as SafeKnown[])
+      for (const [now, home] of [['not-read', other], [other, 'not-read']] as const) {
+        const e = (() => {
+          try {
+            return guardianFollow(now, home, FILE, ethereumRegistry)
+          } catch (x) {
+            return x
+          }
+        })()
+        expect([now, home, e instanceof GuardianError && e.code]).toEqual([now, home, 'NOT_READ'])
+      }
   })
 
   test('a guardian its home does not have stops it, and is not dropped', () => {
@@ -66,7 +98,7 @@ describe('what a Safe needs to hold the guardians of its home', () => {
     expect(() => follow(now, [...now.guardians, NEW])).toThrow(why)
     // Nor is a home that is not a measure of anything.
     expect(() => guardianFollow(holds([...now.guardians]), now, null, ethereumRegistry)).toThrow(why)
-    expect(() => guardianFollow(null, now, null, ethereumRegistry)).toThrow("the account's Safe on Base")
+    expect(() => guardianFollow('not-made', now, null, ethereumRegistry)).toThrow("the account's Safe on Base")
   })
 })
 
@@ -125,6 +157,9 @@ describe('the calls of it', () => {
       ['two are asked for', { ...f, add: [], drop: [{ ...drop, threshold: 2 as 1 }] }, 'Not a threshold Mamoru sets.'],
     ]
     for (const [name, bad, said] of wrong) expect([name, why(bad)]).toEqual([name, expect.stringContaining(said)])
+    // Nor for a guardian that is a signer of that Safe.
+    expect(guardianFollowCalls(SAFE, f, ethereumRegistry, [OTHER])).toHaveLength(1)
+    expect(() => guardianFollowCalls(SAFE, f, ethereumRegistry, [OTHER, FILE])).toThrow('cannot be the guardian')
   })
 })
 
@@ -170,6 +205,9 @@ describe('in the transaction that sets the Safe on Ethereum up', () => {
     expect(decodeFunctionData({ abi: safeAbi, data: withThem.calls[i - 1]!.data }).functionName).toBe('addOwnerWithThreshold')
     // All of it is in the one MultiSend that is signed.
     expect((decodeFunctionData({ abi: multiSendCallOnlyAbi, data: withThem.safeTx.data as Hex }).args[0] as string).toLowerCase()).toContain(FILE.slice(2).toLowerCase())
+  })
+  test('none of the signers it adds is one of them', () => {
+    expect(() => built({ ...input, addOwners: [OTHER, FILE], guardians: follow(null, [FILE])! })).toThrow('cannot be the guardian')
   })
   test('on no other Safe: not the home, not a Safe with another address', () => {
     const f = follow(null, [FILE])!

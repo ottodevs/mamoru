@@ -37,7 +37,7 @@ export const socialRecoveryModuleAbi = parseAbi([
 
 export class GuardianError extends Error {
   constructor(
-    readonly code: 'BAD_GUARDIAN' | 'BAD_OWNERS' | 'BAD_PASSKEY',
+    readonly code: 'BAD_GUARDIAN' | 'BAD_OWNERS' | 'BAD_PASSKEY' | 'NOT_READ',
     message: string,
   ) {
     super(message)
@@ -96,12 +96,12 @@ export function guardianChangeCalls(safe: Address, change: GuardianChange, opts:
  */
 export type GuardianFollow = { module: Address; enable: boolean; drop: { prev: Address; guardian: Address; threshold: 0 | 1 }[]; add: Address[] }
 
-/** The calls of `follow`, from the Safe. The new guardians go first, so the file that leaves is never the only one it can count on. */
-export function guardianFollowCalls(safe: Address, follow: GuardianFollow, registry: Registry = baseRegistry): MultiSendCall[] {
+/** The calls of `follow`, from the Safe. The new guardians go first, so the file that leaves is never the only one it can count on. `owners`: the ones known, none of them can be a guardian. */
+export function guardianFollowCalls(safe: Address, follow: GuardianFollow, registry: Registry = baseRegistry, owners: readonly Address[] = []): MultiSendCall[] {
   const module = recoveryModulePin(follow.module, registry)?.address
   if (!module) throw new GuardianError('BAD_GUARDIAN', 'The module is not a recovery module of this network.')
   if (follow.drop.length > 1 || (!follow.drop.length && !follow.add.length) || (follow.enable && (follow.drop.length || !isAddressEqual(module, recoveryModule(registry))))) throw new GuardianError('BAD_GUARDIAN', 'Not a change that follows the home.')
-  const calls = follow.add.length ? guardianChangeCalls(safe, { module, enable: follow.enable, add: follow.add }, { registry }) : []
+  const calls = follow.add.length ? guardianChangeCalls(safe, { module, enable: follow.enable, add: follow.add }, { registry, owners }) : []
   for (const d of follow.drop) {
     if (follow.add.some((g) => isAddressEqual(g, d.guardian))) throw new GuardianError('BAD_GUARDIAN', 'A guardian cannot leave and stay.')
     if (d.threshold !== 1 && (d.threshold !== 0 || follow.add.length)) throw new GuardianError('BAD_GUARDIAN', 'Not a threshold Mamoru sets.')
