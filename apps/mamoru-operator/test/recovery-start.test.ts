@@ -11,7 +11,7 @@ import { decisionAsker, KEPT_RETRY_MOST_MS, KEPT_RETRY_MS, KEPT_REVERTS_MOST, KE
 import { RemotePeer } from '../src/remote-peer.ts'
 import type { GuardianRecoveryRelay, RecoveryRecord } from '../src/guardian-recovery.ts'
 import type { AccountState } from '../src/state.ts'
-import { after, asks, ctx, file, FILE, fresh, HOME, K3, LONG, monadCtx, other, ownClock, pass, passkey, quiet, quietly, realClock, REMOTE, second, SECRET, SPEC, stopServers, WEEK, world, type Net, type World } from './recovery-operators.ts'
+import { after, asks, ctx, FILE, file, fresh, goesFinal, HOME, K3, LONG, monadCtx, type Net, other, ownClock, pass, passkey, quiet, quietly, realClock, REMOTE, second, SECRET, SPEC, stopServers, WEEK, world, type World } from './recovery-operators.ts'
 
 // otto/mamoru#613 (spec 018 RC-20 to RC-27, RCS-31 to RCS-39): one recovery on Base, Ethereum and Monad, by the two operators that keep
 // it, which speak over their real routes. Three networks that each keep their own Safe, module and blocks.
@@ -33,12 +33,6 @@ const refusal = async (w: World, body: unknown) => {
 const WAITS: (string | undefined)[] = ['waiting', 'waiting', 'waiting']
 const NOTHING: (string | undefined)[] = [undefined, undefined, undefined]
 const OVER: (string | undefined)[] = ['over', 'over', 'over']
-/** What was done until now is final on every network, and both operators look. */
-const goesFinal = async (w: World) => {
-  for (const net of [w.base, w.eth, w.monad]) net.settle()
-  await pass(w)
-  return pass(w)
-}
 
 describe('which Safes a recovery is about (RC-22)', () => {
   test('every Safe that holds the file, with what its request is signed for; the home first', async () => {
@@ -786,6 +780,10 @@ describe('a request that did not reach its chain (RC-23, RCS-34)', () => {
     const told = await pass(w)
     expect(told).toEqual([expect.stringMatching(/on Monad: never landed and is not tried again: the file 0x\w{6}…\w{6} is no longer a guardian there/)])
     expect([w.monadOp.acc.guardianRecovery?.stopped, w.monadOp.acc.guardianRecovery?.kept, w.locked()]).toEqual(['not-guardian', undefined, [true, false]])
+    // RCS-57: that Safe is free for another file, and the one that signed for it does not go back.
+    const op = w.monadOp.op as unknown as { refuseLeftFile: (acc: unknown, file: string, on: string[]) => Promise<void> }
+    const goes = (file: string) => op.refuseLeftFile(w.monadOp.acc, file, ['home']).then(() => 'goes', (e: { code: string }) => e.code)
+    expect([await goes(FILE), await goes(other.address)]).toEqual(['GUARDIAN_FILE_USED', 'goes'])
     // The home hears of it at its next pass. Its own never left, so it goes; Ethereum's waits on chain, and keeps the account locked.
     expect(await pass(w)).toEqual([expect.stringMatching(/ended: its request on Monad is over/)])
     w.flags.base = true
@@ -1010,7 +1008,7 @@ describe('a request that did not reach its chain (RC-23, RCS-34)', () => {
     const done = await ended('refused')
     done.w.base.mine({ nonce: 1n, owners: [K3] })
     done.w.base.settle()
-    expect([(await done.passes())[0], done.rec.stopped]).toEqual(['home_ready', undefined])
+    expect([(await done.passes())[0], done.rec.stopped]).toEqual(['bound', undefined])
   })
 
   test('RC-27: one that this operator saw wait, and that a reorg took out, is not one that never left: it stays, and nothing new starts over it', async () => {
@@ -1115,7 +1113,7 @@ describe('a request that did not reach its chain (RC-23, RCS-34)', () => {
     w.base.mine({ owners: [K3], request: null })
     await pass(w)
     await goesFinal(w)
-    expect(rec().state).toBe('home_ready')
+    expect(rec().state).toBe('bound')
   })
 
   test('a finalize of what is over by then does not leave', async () => {
@@ -1175,7 +1173,7 @@ describe('a request that did not reach its chain (RC-23, RCS-34)', () => {
   })
 
   test('RC-27: so does one that ended with other owners; once the home is recovered, nothing that happens on another ends it', async () => {
-    for (const [net, home, ends] of [['base', 'taken', true], ['eth', 'waiting', true], ['monad', 'waiting', true], ['eth', 'home_ready', false], ['monad', 'home_ready', false]] as const) {
+    for (const [net, home, ends] of [['base', 'taken', true], ['eth', 'waiting', true], ['monad', 'waiting', true], ['eth', 'done', false], ['eth', 'home_ready', false], ['monad', 'home_ready', false]] as const) {
       const w = world()
       await start(w, await asks(await list(w)))
       await pass(w)
@@ -1603,22 +1601,8 @@ describe('a final block from before the request says nothing of it (RC-28)', () 
   })
 })
 
-describe('what a multi-Safe attempt does not do yet', () => {
-  test('the home of an attempt with other Safes is not finalized before each of them was read (RC-30): that comes with the finalize', async () => {
-    const w = world()
-    await start(w, await asks(await list(w)))
-    await pass(w)
-    await pass(w)
-    for (const net of [w.base, w.eth, w.monad]) {
-      net.n.now += BigInt(WEEK + 60)
-      net.settle()
-    }
-    await pass(w)
-    await pass(w)
-    expect([w.slots(), w.sent()]).toEqual([WAITS, [1, 1, 1]])
-  })
-
-  test('of an account with one Safe it is, unless the attempt is over', async () => {
+describe('the finalize of an attempt with one Safe', () => {
+  test('it leaves once the wait is over, unless the attempt is', async () => {
     for (const over of ['2026-12-30T00:00:00.000Z', undefined]) {
       const w = world({ sibling: false, monad: false })
       await start(w, await asks(await list(w)))

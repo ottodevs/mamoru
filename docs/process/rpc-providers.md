@@ -38,6 +38,11 @@ Set in the operator env file, read at boot. Labels are host-free: the provider's
   The limit of it: dRPC is counted as one operator, and it is a router. It passes a request on to nodes of several companies and
   does not say which, so one of its answers can come from the company behind the upstream, or behind the other one that confirms.
   Two answers that agree are then one company twice. A provider that runs its own nodes would close that.
+- **How a recovery stands on the other network** (otto/mamoru#613). The operator of Base finalizes the home of an account only when
+  Monad says that the request there is due too, so it asks Monad itself: `MAMORU_MONAD_RPC_URL` and two operators of
+  `MAMORU_MONAD_RPC_TRUSTED`, counted as above. Without them no recovery of an account with a Safe on Monad starts, and it is said
+  at boot. The operator of Monad asks Base for one thing, that the home is recovered, of `MAMORU_HOME_RPC_URL` alone: a request
+  whose time is over can be finalized by anyone, so on that answer hangs only which of the two goes first.
 - **Recoveries at once** (otto/mamoru#613). Once a minute the operator follows every recovery, eight at a time, and skips the
   pass that is due while one runs. With every provider answering that is well under a second for each. A witness that hangs
   costs up to 5 s each time it is asked, twice at most for one recovery: with one down, about 48 that end together fill a
