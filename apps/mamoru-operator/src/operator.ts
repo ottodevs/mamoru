@@ -15230,8 +15230,8 @@ export class Operator {
       let more = false
       // otto/mamoru#553 (spec 023 SP-07): a review that ended before the automatic stop was asked, which counts as not read.
       const stopMissed = (why: string) => {
-        // Before its first book too: an account that was named and never started has nobody else to say so.
-        safeMetrics(() => void (this.enginePolicyOf(acc).stop && this.stopNotRead(acc, null, why)))
+        // Before its first book too: an account that was named and never started has nobody else to say so. Any other asks nothing.
+        if (acc.stop?.on || this.inScope(acc, 'automatic_stop')) safeMetrics(() => void (this.enginePolicyOf(acc).stop && this.stopNotRead(acc, null, why)))
       }
       runner.reviewing = true
       try {

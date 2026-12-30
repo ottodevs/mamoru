@@ -1865,6 +1865,36 @@ describe('off', () => {
       expect(w.o.stopReport(w.acc)).toEqual({ off: 'not-set' })
     }
   })
+
+  test('with no list of accounts from the Worker, as today: the reason is the one of the setting, never that it is not known', async () => {
+    for (const [stop, off] of [['absent', 'not-set'], [null, 'not-set'], [STOP, 'not-named']] as const) {
+      const w = world(stop)
+      w.flags.served = false
+      await w.review(SETTLED)
+      expect([w.o.stopReport(w.acc), 'stop' in w.acc]).toEqual([{ off }, false])
+    }
+  })
+
+  test('a review that fails asks nothing of the policy for it and says nothing more', async () => {
+    const [log, error] = [spyOn(console, 'log').mockImplementation(() => {}), spyOn(console, 'error').mockImplementation(() => {})]
+    try {
+      const w = world('absent')
+      w.flags.names = []
+      const asked = spyOn(w.operator, 'enginePolicyOf')
+      let before = 0
+      await w.rounds(async () => {
+        asked.mockImplementation(() => { throw new Error('no policy') })
+        before = asked.mock.calls.length
+        w.loop.stopLoop(KEY)
+        return { kind: 'observation-failed', code: 'OBS_RPC_FAILED', detail: 'rpc down' }
+      })
+      expect(asked.mock.calls.length - before).toBe(0)
+      expect(error.mock.calls.flat().filter((x) => String(x).includes('recording failed'))).toEqual([])
+    } finally {
+      log.mockRestore()
+      error.mockRestore()
+    }
+  })
 })
 
 describe('what had to close before one account has it (otto/mamoru#649)', () => {
@@ -2430,5 +2460,106 @@ describe('what had to close before one account has it (otto/mamoru#649)', () => 
     const [, stopped] = await Promise.all([review(), quiet(() => w.op.submit(ctx, 'stop', sign(tx)))])
     expect(stopped.out).toMatchObject({ kind: 'exit', state: 'confirmed' })
     expect([acc.active, acc.stop]).toEqual([false, undefined])
+  })
+})
+
+/**
+ * The first review of these changes: true, and open until it is decided how the book knows what moved. `failing`: each one passes
+ * here while the case is there, and fails the day it is closed.
+ */
+describe('open: what moved, and which reads agree (otto/mamoru#649)', () => {
+  type W = ReturnType<typeof world>
+  const SENT = { state: 'failed', code: 'OWNER_TX_ERROR', block: undefined, safeNonce: '50' } as const
+  const open = (name: string, f: (w: W) => Promise<[got: unknown, wanted: unknown]>) =>
+    test.failing(name, async () => {
+      const said = alerts()
+      const [got, wanted] = await f(world()).finally(said.stop)
+      expect(got).toEqual(wanted)
+    })
+
+  open('a withdrawal on its way that is less than the slack is no fall', async (w) => {
+    await w.review(SETTLED)
+    w.later()
+    w.withdraw(9, SENT)
+    const r = await w.review({ stable: 691, each: 150 })
+    return [[r.share, r.kind], [6000, null]]
+  })
+
+  open('a late read of a block before the one that sold gives nothing back', async (w) => {
+    await w.review(SETTLED)
+    w.later()
+    w.chain.fails = true
+    await w.review({ ...SETTLED, by: 0.3 })
+    w.chain.fails = false
+    w.later(-150)
+    await w.review(SETTLED)
+    return [w.book.share.bps, 0]
+  })
+
+  open('after a read without the deposits sold, one whole read does not buy back: two do', async (w) => {
+    await w.review(SETTLED)
+    w.later()
+    w.chain.fails = true
+    await w.review({ ...SETTLED, by: 0.3 })
+    w.chain.fails = false
+    const shares: unknown[] = []
+    for (let i = 0; i < 2; i++) {
+      w.later()
+      shares.push((await w.review(SETTLED)).share)
+    }
+    return [shares, [0, 6000]]
+  })
+
+  open('of a joined row, this read has only a part: no high is made of the rest', async (w) => {
+    await w.review(SETTLED)
+    w.later(100)
+    w.acc.stop!.came = [{ txHash: 'joined', block: String(B0 + 50), until: String(B0 + 120), amount: String(raw(210)) }]
+    await w.review({ ...SETTLED, usdc: 200 })
+    return [w.high > 1_201, false]
+  })
+
+  open('a reorg takes back a deposit after a move in price, and a gift hides it: the high is not under the one there was', async (w) => {
+    await w.review({ stable: 700, weth: 300 })
+    w.later()
+    w.deposit(1_000)
+    await w.review({ stable: 700, weth: 300, usdc: 1_000 })
+    w.later()
+    await w.review({ stable: 700, weth: 300, usdc: 1_000, by: 0.7 })
+    w.chain.logs.length = 0
+    w.later(1, 1)
+    await w.review({ stable: 750, weth: 300, by: 0.7 })
+    return [w.acc.stop!.lost !== undefined || w.high > 995, true]
+  })
+
+  open('`hand` at 0, all of it out and as much USDT in, in one block, with no TWAP of its pool: it still waits for a person', async (w) => {
+    await w.review({ stable: 630, each: 135 })
+    for (let i = 0; i < 3; i++) {
+      w.later()
+      await w.review({ stable: 630, each: 135, by: 0.3 })
+    }
+    expect(w.book.zeros).toBe(2)
+    // Sold: all of it in Stable.
+    w.acc.stop!.book = { ...w.book, last: { ...w.book.last, value: String(raw(900)), pools: Object.fromEntries(Object.entries(w.book.last.pools).map(([k, p]) => [k, { ...p, held: '0' }])) } }
+    w.later()
+    w.withdraw(900)
+    w.chain.logs.push({ address: address('USDT', baseRegistry), blockNumber: BigInt(w.block), blockTimestamp: 0n, transactionHash: `0x${'7'.padStart(64, 'e')}`, logIndex: 0, args: { from: STRANGER, to: SAFE, value: raw(900) } })
+    const x = { by: 0.3 }
+    await w.review(x, { pools: w.seen(x).pools.map((p) => (p.name === STABLES.name ? { ...p, twapTick: null } : p)), balances: { USDC: 0n, USDT: raw(900), cbBTC: 0n, WETH: 0n } })
+    return [w.acc.stop!.lost !== undefined || w.book.zeros === 2, true]
+  })
+
+  open('a deposit that a reorg put back on its way loses no book', async (w) => {
+    await w.review(SETTLED)
+    w.later()
+    w.deposit(1_000)
+    await w.review({ ...SETTLED, usdc: 1_000 })
+    const { high } = w
+    const logs = w.chain.logs.splice(0)
+    w.later(1, 1)
+    await w.review(SETTLED)
+    w.later(5)
+    w.chain.logs.push(...logs.map((l) => ({ ...l, blockNumber: BigInt(w.block) })))
+    const back = await w.review({ ...SETTLED, usdc: 1_000 })
+    return [[w.acc.stop!.lost, back.share, w.high], [undefined, 6000, high]]
   })
 })

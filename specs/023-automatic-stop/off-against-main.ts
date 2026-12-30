@@ -230,6 +230,56 @@ if (wants('operator')) {
   group('operator', out, kinds)
 }
 
+/** The loop of the operator with a review that fails, each way it can: what it says, keeps and reports. `unset`: its settings cannot be read any more. */
+if (wants('failed')) {
+  const { Operator } = await load('apps/mamoru-operator/src/operator.ts')
+  const [log, error] = [console.log, console.error]
+  const out: string[] = []
+  const kinds: Record<string, number> = {}
+  const SAFE = '0x00000000000000000000000000000000000000aa'
+  for (const base of [P.conservadorLiveV8, P.conservadorLiveV9]) for (const way of ['observation-failed', 'throws', 'sessions', 'held', 'unset']) {
+    const lines: string[] = []
+    console.log = console.error = (...a: unknown[]) => void lines.push(a.map(String).join(' '))
+    const names = base === P.conservadorLiveV9 ? P.V9_POOLS : P.V8_POOLS
+    const policy = P.withActionPolicy(base, R.address('MamoruActionPolicyV3', R.baseRegistry), [names.stables, names.balance, names.btc], { contractVersion: 3 })
+    const key = `5a7e0554-0000-4000-8000-${String(out.length).padStart(12, '0')}`
+    const acc = { accountKey: key, ctx: { address: SAFE, accountKey: key, chainId: 8453 }, active: true, policyId: base.policyId, grants: [], revoked: [], managedTokenIds: [], ops: [], epoch: 1, seq: 0, deposits: [], sessionKey: `0x${'5'.repeat(64)}`, depositsAfter: '0', historyFromBlock: '0' }
+    const state = { accounts: { [key]: acc } }
+    let read = true
+    const forAccount = () => {
+      if (!read) throw new Error('no settings')
+      return { settings: valid[3], versionId: 1, source: 'd1', override: [], accountCapUsdc: null }
+    }
+    // One round: the next is a long way off.
+    const op = new Operator({ chainId: 8453, registry: R.baseRegistry, live: true, rpcUrl: 'http://127.0.0.1:9/', bundlerUrl: 'http://127.0.0.1:9/', policy, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, settings: { forAccount }, strategies: { strategyOf: () => null, heldChoiceOf: () => null } }, {}, {}, { state, save: () => lines.push('saved') })
+    op.client = { getBlockNumber: async () => 40_000_000n, getBlock: async () => ({ timestamp: 1_798_000_000n }), readContract: async () => 50n, getLogs: async () => [] }
+    const end = () => {
+      read = way !== 'unset'
+      op.stopLoop(key)
+    }
+    op.grantGate = async () => {
+      if (way === 'sessions') end()
+      return way !== 'sessions'
+    }
+    if (way === 'held') op.prepared.set('x', { accountKey: key, kind: 'transfer', get expires() { queueMicrotask(end); return Date.now() + 600_000 } })
+    op.startLoop(acc)
+    op.runners.get(key).engine.review = async () => {
+      end()
+      if (way === 'throws') throw new Error('rpc down')
+      return { kind: 'observation-failed', code: 'OBS_RPC_FAILED', detail: 'rpc down' }
+    }
+    await new Promise((done) => setTimeout(done, 60))
+    read = true
+    const { stop, ...told } = op.authorizationsSnapshot()[0]
+    if (stop && stop.off === null) throw new Error('an account with a stop in the comparison of none')
+    kinds[way] = (kinds[way] ?? 0) + lines.length
+    out.push(json(lines), json(state), json(told))
+  }
+  console.log = log
+  console.error = error
+  group('failed', out, kinds)
+}
+
 if (wants('lab')) {
   const L = await load('packages/backtest/src/index.ts')
   const W = await load('packages/backtest/src/windows.ts')
