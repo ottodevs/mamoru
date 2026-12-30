@@ -192,38 +192,42 @@ export function coversAsked(had: Covered | undefined, want: Covered | undefined)
 export type EngineWire = { ageMs: number; dueInMs: number | null; waiting?: { bucket: string; pool: string | null; code: string; amountUsdc: string; hold?: 'buy' | 'sell'; keptUsdc?: string }[]; savingsWait?: { pendingUsdc: string; floorUsdc: string }; vaultMinUsdc?: string }
 /** A peer's review more than this late is not shown as current (its engine may be stopped or stuck). */
 export const PEER_ENGINE_OVERDUE_MS = 60_000
+/** A reason is kept this long after the last good answer of the peer, whatever it said: a peer that stops answering is not quoted for long. */
+export const PEER_ENGINE_HELD_MS = 120_000
+const MAX_ENGINES = 5_000
 const MAX_WAITING = 20
 const WORDS = /^[A-Za-z0-9_:/.\-]{1,80}$/
 
-/** The engine part of a peer's answer, or undefined when absent or malformed (never throws: it must not fail the read). */
+/** A peer's clock figures beyond a week are nonsense (and would not make a date): the whole engine part is dropped. */
+const MAX_ENGINE_MS = 7 * 86_400_000
+
+/**
+ * The engine part of a peer's answer, or undefined when its clock figures are absent or absurd. Never throws: it must not
+ * fail the read. Each piece is checked apart: a malformed wait is skipped alone (the first 20 good ones are kept), and a
+ * malformed `savingsWait` or `vaultMinUsdc` is left out without taking the rest with it.
+ */
 export function engineWireOf(raw: unknown): EngineWire | undefined {
   const e = raw as Partial<EngineWire> | null | undefined
   if (!e || typeof e !== 'object') return undefined
-  if (typeof e.ageMs !== 'number' || !Number.isFinite(e.ageMs) || e.ageMs < 0) return undefined
-  if (e.dueInMs !== null && (typeof e.dueInMs !== 'number' || !Number.isFinite(e.dueInMs))) return undefined
+  if (typeof e.ageMs !== 'number' || !Number.isFinite(e.ageMs) || e.ageMs < 0 || e.ageMs > MAX_ENGINE_MS) return undefined
+  if (e.dueInMs !== null && (typeof e.dueInMs !== 'number' || !Number.isFinite(e.dueInMs) || Math.abs(e.dueInMs) > MAX_ENGINE_MS)) return undefined
   const out: EngineWire = { ageMs: e.ageMs, dueInMs: e.dueInMs }
-  if (e.waiting !== undefined) {
-    if (!Array.isArray(e.waiting) || e.waiting.length > MAX_WAITING) return undefined
+  if (Array.isArray(e.waiting)) {
     const waiting: NonNullable<EngineWire['waiting']> = []
-    for (const x of e.waiting as unknown[]) {
+    for (const x of (e.waiting as unknown[]).slice(0, 200)) {
+      if (waiting.length >= MAX_WAITING) break
       const w = x as Record<string, unknown> | null
-      if (!w || typeof w.bucket !== 'string' || !WORDS.test(w.bucket) || typeof w.code !== 'string' || !WORDS.test(w.code) || typeof w.amountUsdc !== 'string' || !UINT.test(w.amountUsdc)) return undefined
-      if (w.pool !== null && (typeof w.pool !== 'string' || !WORDS.test(w.pool))) return undefined
-      if (w.hold !== undefined && w.hold !== 'buy' && w.hold !== 'sell') return undefined
-      if (w.keptUsdc !== undefined && (typeof w.keptUsdc !== 'string' || !UINT.test(w.keptUsdc))) return undefined
+      if (!w || typeof w !== 'object' || typeof w.bucket !== 'string' || !WORDS.test(w.bucket) || typeof w.code !== 'string' || !WORDS.test(w.code) || typeof w.amountUsdc !== 'string' || !UINT.test(w.amountUsdc)) continue
+      if (w.pool !== null && (typeof w.pool !== 'string' || !WORDS.test(w.pool))) continue
+      if (w.hold !== undefined && w.hold !== 'buy' && w.hold !== 'sell') continue
+      if (w.keptUsdc !== undefined && (typeof w.keptUsdc !== 'string' || !UINT.test(w.keptUsdc))) continue
       waiting.push({ bucket: w.bucket, pool: w.pool as string | null, code: w.code, amountUsdc: w.amountUsdc, ...(w.hold ? { hold: w.hold as 'buy' | 'sell' } : {}), ...(w.keptUsdc !== undefined ? { keptUsdc: w.keptUsdc as string } : {}) })
     }
-    out.waiting = waiting
+    if (waiting.length) out.waiting = waiting
   }
-  if (e.savingsWait !== undefined) {
-    const sw = e.savingsWait as Partial<NonNullable<EngineWire['savingsWait']>> | null
-    if (!sw || typeof sw.pendingUsdc !== 'string' || !UINT.test(sw.pendingUsdc) || typeof sw.floorUsdc !== 'string' || !UINT.test(sw.floorUsdc)) return undefined
-    out.savingsWait = { pendingUsdc: sw.pendingUsdc, floorUsdc: sw.floorUsdc }
-  }
-  if (e.vaultMinUsdc !== undefined) {
-    if (typeof e.vaultMinUsdc !== 'string' || !UINT.test(e.vaultMinUsdc)) return undefined
-    out.vaultMinUsdc = e.vaultMinUsdc
-  }
+  const sw = e.savingsWait as Partial<NonNullable<EngineWire['savingsWait']>> | null | undefined
+  if (sw && typeof sw === 'object' && typeof sw.pendingUsdc === 'string' && UINT.test(sw.pendingUsdc) && typeof sw.floorUsdc === 'string' && UINT.test(sw.floorUsdc)) out.savingsWait = { pendingUsdc: sw.pendingUsdc, floorUsdc: sw.floorUsdc }
+  if (typeof e.vaultMinUsdc === 'string' && UINT.test(e.vaultMinUsdc)) out.vaultMinUsdc = e.vaultMinUsdc
   return out
 }
 
@@ -235,8 +239,10 @@ export function engineWireOf(raw: unknown): EngineWire | undefined {
 export function peerEngineView(held: { at: number; wire: EngineWire }, now: number): (Omit<EngineWire, 'ageMs' | 'dueInMs'> & { asOf: string }) | undefined {
   const elapsed = Math.max(0, now - held.at)
   const { ageMs, dueInMs, ...view } = held.wire
-  if (dueInMs === null || dueInMs - elapsed < -PEER_ENGINE_OVERDUE_MS) return undefined
-  return { ...view, asOf: new Date(now - (ageMs + elapsed)).toISOString() }
+  if (dueInMs === null || elapsed > PEER_ENGINE_HELD_MS || dueInMs - elapsed < -PEER_ENGINE_OVERDUE_MS) return undefined
+  const at = now - (ageMs + elapsed)
+  if (!Number.isFinite(at) || Math.abs(at) > 8.64e15) return undefined
+  return { ...view, asOf: new Date(at).toISOString() }
 }
 
 export type ExposureWire = { chainId: number; address: string; block: string; idleUsdc: string; placedUsdc: string; active: boolean; releases?: ReleaseWire[]; returns?: string[]; capUsdc?: string; feeCollectedUsdc?: string; engine?: EngineWire }
@@ -293,7 +299,7 @@ export class PeerExposure {
    * the money map for the screen, and no decision, total or hash ever sees it. When this operator received it (`at`) lets the
    * age be told later; nothing here makes a call.
    */
-  private readonly engines = new Map<string, { at: number; wire: EngineWire }>()
+  private readonly engines = new Map<string, { at: number; startedAt: number; wire?: EngineWire }>()
 
   constructor(
     readonly peers: readonly PeerOperator[],
@@ -326,7 +332,7 @@ export class PeerExposure {
   /** What the peer on `chainId` said of its engine for `address` at its last answer, as the screen may read it now. */
   engineOf(chainId: number, address: string): ReturnType<typeof peerEngineView> {
     const held = this.engines.get(`${chainId}:${address.toLowerCase()}`)
-    return held ? peerEngineView(held, this.now()) : undefined
+    return held?.wire ? peerEngineView({ at: held.at, wire: held.wire }, this.now()) : undefined
   }
 
   /** Keeps `e` beside the answers it does not supersede (see `cache`); at most CACHE_PER_SAFE, the oldest dropped. */
@@ -400,6 +406,7 @@ export class PeerExposure {
 
   private async readOne(peer: PeerOperator, address: string, covered: Covered | undefined): Promise<ChainExposure | null> {
     const path = exposurePath(address, covered)
+    const startedAt = this.now()
     try {
       const sig = await metricsSignature(this.secret, 'GET', path, Math.floor(this.now() / 60_000))
       const res = await this.fetchFn(`${peer.url}${path}`, { method: 'GET', headers: { 'x-mamoru-sig': sig, accept: 'application/json' }, signal: AbortSignal.timeout(this.timeoutMs) })
@@ -417,11 +424,18 @@ export class PeerExposure {
         console.log(`[peer] chain ${peer.chainId} exposure read malformed (releases, returns or cap)`)
         return null
       }
-      // The engine part is for the screen: a malformed one is dropped, the read stands; none clears what an older answer said.
+      // The engine part is for the screen: a malformed one is dropped, the read stands. An answer with none (an older peer) clears
+      // what an earlier one said, unless a read that started later has already spoken. A failed read clears nothing: the view
+      // goes quiet by itself (PEER_ENGINE_HELD_MS).
       const engine = engineWireOf(w.engine)
       const engineKey = `${peer.chainId}:${address}`
-      if (engine) this.engines.set(engineKey, { at: this.now(), wire: engine })
-      else this.engines.delete(engineKey)
+      const held = this.engines.get(engineKey)
+      if (!held || startedAt >= held.startedAt) {
+        // Kept even when empty (the time the read started), so a slower, older read cannot bring an old view back.
+        this.engines.delete(engineKey)
+        this.engines.set(engineKey, { at: this.now(), startedAt, ...(engine ? { wire: engine } : {}) })
+        if (this.engines.size > MAX_ENGINES) this.engines.delete(this.engines.keys().next().value!)
+      }
       return { chainId: peer.chainId, idleUsdc: BigInt(w.idleUsdc), placedUsdc: BigInt(w.placedUsdc), active: w.active, at: { safe: address, block: BigInt(w.block) }, ...lists, ...(w.capUsdc !== undefined ? { capUsdc: BigInt(w.capUsdc) } : {}), ...feeOf(peer.chainId, w) }
     } catch (e) {
       // Fixed text only: an error may quote the URL.
