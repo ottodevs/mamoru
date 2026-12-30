@@ -124,14 +124,15 @@ describe('the relayer does not reuse the nonce of a transaction a provider just 
     return hash!
   }
 
-  /** Providers that answer that many, or do not answer; `asked` is how often. */
-  const providers = (...counts: (number | 'down')[]) => {
-    const p = { asked: 0, list: counts.map((n) => ({ getTransactionCount: async (a: { address: string; blockTag: string }) => {
+  /** Providers that answer that many, or do not answer; `asked` is how often. Named: whose address it is, else one of its own. */
+  type Count = number | 'down' | [string, number | 'down']
+  const providers = (...counts: Count[]) => {
+    const p = { asked: 0, list: counts.map((c, i) => (Array.isArray(c) ? c : ([`p${i}.example`, c] as const))).map(([provider, n]) => ({ provider, client: { getTransactionCount: async (a: { address: string; blockTag: string }) => {
       p.asked++
       expect(a.blockTag).toBe('pending')
       if (n === 'down') throw new Error('HTTP 503 at https://provider.example.com/v1/some-key')
       return n
-    } }) as unknown as PublicClient) }
+    } } as unknown as PublicClient })) }
     return p
   }
 
@@ -147,7 +148,12 @@ describe('the relayer does not reuse the nonce of a transaction a provider just 
       [[41, 'down'], '1 of 2 providers say what waits at nonce 41'],
       [['down', 'down'], '0 of 2 providers say'],
       [[], '0 of 2 providers say'],
-    ] as [(number | 'down')[], string | null][]) {
+      // Every address of one provider is asked, and they are one answer.
+      [[['one', 41], ['one', 42], 41], 'a provider has a transaction with nonce 41 already'],
+      [[['one', 42], ['one', 41], 41], 'a provider has a transaction with nonce 41 already'],
+      [[['one', 41], ['one', 41]], '1 of 2 providers say what waits at nonce 41'],
+      [[['one', 41], ['one', 'down'], 41], null],
+    ] as [Count[], string | null][]) {
       const p = providers(...counts)
       // The node it reads has nothing there: it is the one that is behind.
       const r = relayer(() => 41, undefined, undefined, p.list)
@@ -184,10 +190,14 @@ describe('the relayer does not reuse the nonce of a transaction a provider just 
     expect([await spend(quiet, own), nonces]).toEqual([null, [41, 41, 41]])
   })
 
-  test('otto/mamoru#613: one client for each provider that a send may have gone to; on a fork the one node is all there is', () => {
-    const urls = ['https://a.example.com/key', 'https://b.example.com/other', 'https://rpc.example.net/']
-    expect((noncePeers(urls) as PublicClient[]).map((c) => new URL((c.transport as unknown as { url: string }).url).hostname)).toEqual(['b.example.com', 'rpc.example.net'])
-    expect(noncePeers(['http://127.0.0.1:8545', ...urls])).toBe('none')
+  test('otto/mamoru#613: one client for each address that a send may have gone to, with whose it is; on a fork the one node is all there is', () => {
+    const urls = ['https://a.example.com/key', 'https://b.example.com/other', 'https://a.example.com/another', 'https://rpc.example.net/', 'https://rpc.example.net']
+    const of = (forked: boolean, ...more: string[]) => noncePeers([...urls, ...more], forked)
+    const list = (p: NoncePeers) => (p === 'none' ? p : p.map(({ provider, client }) => [provider, (client.transport as unknown as { url: string }).url]))
+    expect(list(of(false))).toEqual([['example.com', urls[0]!], ['example.com', urls[1]!], ['example.com', urls[2]!], ['example.net', urls[3]!]])
+    expect(of(true)).toBe('none')
+    // A node of its own among them is one more to ask.
+    expect(list(of(false, 'http://127.0.0.1:8545'))).toHaveLength(5)
   })
 
   test('otto/mamoru#613: the same nonce sent again counts as the last one for two minutes more', async () => {

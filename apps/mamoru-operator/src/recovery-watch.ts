@@ -10,7 +10,8 @@
 // The chain decides every step. A read that fails changes nothing. A request that is gone ends its entry only when the
 // read is not behind it: the module's nonce moves when a request lands and never goes back, so a read whose nonce is below
 // the one seen with the request is a lagging node, not a cancel. Gone with the owners set to the request's new owners is
-// `finalized`; gone with any other owners is `cancelled`.
+// `finalized`; gone with any other owners is `cancelled`. An end is for good once a final block shows it (`final`): until then
+// the block that had it can still be dropped, and a later read that shows the request waiting opens its entry again.
 import { getAddress, isAddressEqual, type PublicClient } from 'viem'
 import { aggregateReads, contractRead, multicall3Of } from '@mamoru/rpc'
 import type { Address } from '@mamoru/domain'
@@ -38,11 +39,13 @@ export type WatchedRecovery = {
   firstSeenAt: string
   status: 'pending' | 'cancelled' | 'finalized'
   endedAt?: string
+  /** A final block shows the end: no later read opens it again. */
+  final?: true
   /** Mamoru relayed it (the recovery file through the app, guardian-recovery.ts): the account's own record names it. */
   ours: boolean
 }
 
-export type WatchEvent = { kind: 'started' | 'cancelled' | 'finalized'; entry: WatchedRecovery }
+export type WatchEvent = { kind: 'started' | 'waits again' | 'cancelled' | 'finalized'; entry: WatchedRecovery }
 
 const sameSet = (a: readonly string[], b: readonly string[]) =>
   a.length === b.length && a.every((x) => b.some((y) => isAddressEqual(x as Address, y as Address)))
@@ -52,6 +55,18 @@ const sameRequest = (e: WatchedRecovery, r: RecoveryRequest) => e.executeAfter =
 /** How an entry that is no longer on chain ended, from the Safe as read now. */
 function ending(e: WatchedRecovery, r: Extract<GuardianRead, { kind: 'safe' }>): 'cancelled' | 'finalized' {
   return sameSet(r.owners, e.newOwners) && r.threshold.toString() === e.newThreshold ? 'finalized' : 'cancelled'
+}
+
+/** How long after its end an entry is asked about at a final block: far more than a chain takes. A node that keeps no state that old never says. */
+export const RECOVERY_FINAL_ASK_MS = 24 * 60 * 60_000
+
+/**
+ * What the Safe, read at a final block, says of an entry that ended: how, for good. Null: that block is from before the end (or from
+ * before the request), or it was not read.
+ */
+export function endedForGood(e: WatchedRecovery, r: GuardianRead): 'cancelled' | 'finalized' | null {
+  if (r.kind !== 'safe' || r.recoveryNonce < BigInt(e.recoveryNonce) || (r.request && sameRequest(e, r.request))) return null
+  return ending(e, r)
 }
 
 /** The module an entry waits on. */
@@ -78,7 +93,8 @@ export function stepWatch(
     changed = true
   }
   if (read.kind !== 'safe') return { next, events, changed }
-  const pending = next.find((e) => e.status === 'pending' && e.chainId === at.chainId && isAddressEqual(e.safe as Address, at.safe) && isAddressEqual(watchedModule(e), read.module))
+  const here = (e: WatchedRecovery) => e.chainId === at.chainId && isAddressEqual(e.safe as Address, at.safe) && isAddressEqual(watchedModule(e), read.module)
+  const pending = next.find((e) => e.status === 'pending' && here(e))
   const req = read.request
   const wait = at.waitOf(read.module)
   const began = (due: bigint) => (wait === undefined ? undefined : due > BigInt(wait) ? due - BigInt(wait) : 0n)
@@ -99,6 +115,15 @@ export function stepWatch(
     pending.endedAt = iso
     events.push({ kind: how, entry: { ...pending } })
     changed = true
+  }
+  const was = req && next.find((e) => e.status !== 'pending' && here(e) && sameRequest(e, req))
+  if (was) {
+    // One request, one entry. Ended in a final block, this read is of a node that is behind.
+    if (was.final) return { next, events, changed }
+    was.status = 'pending'
+    delete was.endedAt
+    events.push({ kind: 'waits again', entry: { ...was } })
+    return { next, events, changed: true }
   }
   if (req) {
     const seen = BigInt(Math.floor(at.nowMs / 1000))

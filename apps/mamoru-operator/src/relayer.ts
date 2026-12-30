@@ -3,7 +3,7 @@ import { privateKeyToAccount, type PrivateKeyAccount } from 'viem/accounts'
 import { ReasonError, chainOf, isChainId, type Address } from '@mamoru/domain'
 import { Lock } from './lock.ts'
 import { logErr } from './metrics.ts'
-import { isLoopback, registrableDomain } from './rpc-proxy.ts'
+import { registrableDomain } from './rpc-proxy.ts'
 
 /** Per-tx gas cap on Base (EIP-7825). */
 const TX_GAS_CAP = 16_777_216n
@@ -35,18 +35,17 @@ export function relayerGasProfile(chainId: number): { cap: bigint; margin: { num
 
 /**
  * otto/mamoru#613: who is asked, each at its own URL, whether something of the relayer's waits at a nonce: one node, or the
- * proxy in front of them all, answers for its own pool alone. One client for each provider. `none`: a lab or a fork, where the
- * one node is all there is.
+ * proxy in front of them all, answers for its own pool alone. Every address, because two of one provider can be two nodes;
+ * `provider`, its domain, only counts how many answers are independent. `none`: a lab or a fork, where the one node is all there is.
  */
-export type NoncePeers = readonly PublicClient[] | 'none'
-/** How many of them have to answer. */
+export type NoncePeers = readonly { provider: string; client: PublicClient }[] | 'none'
+/** How many providers have to answer. */
 const PEERS_NEEDED = 2
 const PEER_MS = 5_000
 
-export function noncePeers(urls: readonly string[]): NoncePeers {
-  if (urls.some(isLoopback)) return 'none'
-  const byProvider = new Map(urls.map((url) => [registrableDomain(new URL(url).hostname), url]))
-  return [...byProvider.values()].map((url) => createPublicClient({ transport: http(url, { timeout: PEER_MS, retryCount: 0 }) }) as PublicClient)
+export function noncePeers(urls: readonly string[], forked: boolean): NoncePeers {
+  if (forked) return 'none'
+  return [...new Set(urls.map((u) => new URL(u).href))].map((url) => ({ provider: registrableDomain(new URL(url).hostname), client: createPublicClient({ transport: http(url, { timeout: PEER_MS, retryCount: 0 }) }) as PublicClient }))
 }
 
 /** The relayer EOA: pays gas for Safe deploys, owner execTransactions, top-ups and handleOps bundles. One send at a time. */
@@ -92,9 +91,10 @@ export class Relayer {
   /** Throws unless more than one provider was asked and says that nothing of the relayer's waits at `nonce` or after it. */
   private async nothingWaits(nonce: number): Promise<void> {
     if (this.peers === 'none') return
-    const counts = (await Promise.allSettled(this.peers.map((c) => c.getTransactionCount({ address: this.account.address, blockTag: 'pending' })))).flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []))
-    if (counts.some((n) => n > nonce)) throw new Error(`relayer: a provider has a transaction with nonce ${nonce} already: not sent`)
-    if (counts.length < PEERS_NEEDED) throw new Error(`relayer: ${counts.length} of ${PEERS_NEEDED} providers say what waits at nonce ${nonce}: not sent`)
+    const said = (await Promise.allSettled(this.peers.map(async ({ provider, client }) => ({ provider, count: await client.getTransactionCount({ address: this.account.address, blockTag: 'pending' }) })))).flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []))
+    if (said.some((s) => s.count > nonce)) throw new Error(`relayer: a provider has a transaction with nonce ${nonce} already: not sent`)
+    const providers = new Set(said.map((s) => s.provider)).size
+    if (providers < PEERS_NEEDED) throw new Error(`relayer: ${providers} of ${PEERS_NEEDED} providers say what waits at nonce ${nonce}: not sent`)
   }
 
   /**

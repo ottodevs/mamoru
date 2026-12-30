@@ -283,6 +283,7 @@ describe('otto/mamoru#615: a cancel or a removal refused by a node that is behin
     kind: 'recovery-file' as const,
     guardian: FILE,
     guardians: [FILE],
+    module: RECOVERY_MODULE,
     prepared: { ...as('setup', revokeGuardianTx(getAddress(`0x${'0'.repeat(39)}1`), FILE, 0n, 2n, RECOVERY_MODULE)), action: 'remove' as const, module: RECOVERY_MODULE, expiresAt: later },
   }
   const runs = {

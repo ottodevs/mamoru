@@ -7,7 +7,7 @@ import type { Address } from '@mamoru/domain'
 import { memoryD1 } from './d1.ts'
 import { harness, ORIGIN, PASSKEY_A, PASSKEY_B, register, sessionCookie } from './helpers.ts'
 import { INFLIGHT_MAX_MS, type Alert, type Delivery } from '../../src/api/operator-link-watch.ts'
-import { alertPending, answerHealth, BLIND_AFTER_MS, claimCancelled, parseRecoveries, parseRecoveriesAnswer, runRecoveryWatch, storeRecoveries, watchHealth } from '../../src/api/recovery-watch.ts'
+import { alertPending, answerHealth, BLIND_AFTER_MS, claimCancelled, parseRecoveries, parseRecoveriesAnswer, pendingRecoveriesOfUser, runRecoveryWatch, storeRecoveries, watchHealth } from '../../src/api/recovery-watch.ts'
 import type { Env } from '../../src/api/env.ts'
 import type { OperatorFetch } from '../../src/api/yield-ledger.ts'
 
@@ -52,8 +52,11 @@ const row = (db: ReturnType<typeof memoryD1>) => db.raw.query('SELECT status, en
 describe('parseRecoveries (#512)', () => {
   test('a well-formed answer for this chain is kept, addresses lowercased', () => {
     expect(parsed({ safe: SAFE.toUpperCase().replace('0X', '0x') })).toEqual([
-      { accountKey: 'acct-1', chainId: 8453, safe: SAFE, module: SEVEN, newOwners: [NEW], executeAfter: DUE, startedAt: START, status: 'pending', firstSeenAt: '2026-12-06T09:55:00.000Z', endedAt: null, ours: false, checkedAt: null },
+      { accountKey: 'acct-1', chainId: 8453, safe: SAFE, module: SEVEN, newOwners: [NEW], executeAfter: DUE, startedAt: START, status: 'pending', firstSeenAt: '2026-12-06T09:55:00.000Z', endedAt: null, final: false, ours: false, checkedAt: null },
     ])
+    // Only an end is for good, and only when it says so.
+    const ended = { status: 'cancelled', endedAt: '2026-12-07T10:00:00.000Z' }
+    expect([{ ...ended, final: true }, ended, { ...ended, final: 'true' }, { final: true }].map((o) => parsed(o)[0]!.final)).toEqual([true, false, false, false])
   })
   test('another chain, a non-list or a body that is not an object is no answer', () => {
     expect(parseRecoveries({ chainId: 143, requests: [] }, 8453)).toBeNull()
@@ -120,12 +123,60 @@ describe('storeRecoveries + alertPending (#512)', () => {
     }
   })
 
-  test('a status never moves back to pending, and ours only goes from 0 to 1', async () => {
+  test('an end that a final block showed never moves; ours only goes from 0 to 1', async () => {
     const db = memoryD1()
     await storeRecoveries(db, parsed({ ours: true }), at(0))
+    await storeRecoveries(db, parsed({ status: 'cancelled', endedAt: '2026-12-07T10:00:00.000Z', final: true }), at(1))
+    const end = { status: 'cancelled', ended_at: '2026-12-07T10:00:00.000Z', ended_final: 1, ours: 1 }
+    for (const over of [{ checkedAt: '2026-12-08T10:00:00.000Z' }, { status: 'finalized', endedAt: '2026-12-08T10:00:00.000Z' }, { status: 'cancelled', endedAt: '2026-12-08T10:00:00.000Z' }]) {
+      await storeRecoveries(db, parsed(over), at(2))
+      expect(db.raw.query('SELECT status, ended_at, ended_final, ours FROM recovery_requests_by_module').get()).toEqual(end)
+    }
+  })
+
+  test('otto/mamoru#613: an end that no final block showed yet, and a later read that shows it waiting: its row, its notice and its card are open again', async () => {
+    const h = harness(() => T0)
+    const db = h.db as unknown as ReturnType<typeof memoryD1>
+    const res = await register(h, PASSKEY_A)
+    const { accountKey, address } = (await res.json()) as { accountKey: string; address: string }
+    const { user_id } = db.raw.query('SELECT user_id FROM accounts').get() as { user_id: string }
+    const r = recorder()
+    const mine = { accountKey, safe: address }
+    const say = async (o: Partial<Record<string, unknown>>, ms: number) => {
+      await storeRecoveries(db, parsed({ ...mine, ...o }), at(ms))
+      await alertPending(db, r.notify, at(ms))
+      const { status, ended_at, cancel_claimed_at } = db.raw.query('SELECT status, ended_at, cancel_claimed_at FROM recovery_requests_by_module').get() as Record<string, string | null>
+      return [status, ended_at, cancel_claimed_at, (await pendingRecoveriesOfUser(db, user_id)).length, r.sent.length] as unknown[]
+    }
+    const iso = (ms: number) => at(ms).toISOString()
+    expect(await say({ checkedAt: iso(0) }, 0)).toEqual(['pending', null, null, 1, 1])
+    db.raw.query('UPDATE recovery_requests_by_module SET cancel_claimed_at = ?').run(iso(100_000))
+    expect(await say({ status: 'cancelled', endedAt: iso(300_000) }, 300_000)).toEqual(['cancelled', iso(300_000), iso(100_000), 0, 2])
+    // What was read before the end, or with no time, says nothing.
+    for (const checkedAt of [iso(300_000), iso(200_000), null]) expect((await say({ checkedAt }, 400_000))[0]).toBe('cancelled')
+    expect(await say({ checkedAt: iso(600_000) }, 600_000)).toEqual(['pending', null, null, 1, 3])
+    expect([r.sent[2]!.editPostId, r.sent[2]!.chat!.includes('NO pedida')]).toEqual(['p1', true])
+    // It ends the other way, and then for good.
+    expect(await say({ status: 'finalized', endedAt: iso(900_000), final: true }, 900_000)).toEqual(['finalized', iso(900_000), null, 0, 4])
+    expect(await say({ checkedAt: iso(1_200_000) }, 1_200_000)).toEqual(['finalized', iso(900_000), null, 0, 4])
+  })
+
+  test('otto/mamoru#613: the card that a Worker from before sent is the one of the request: edited when it ends, never a second one', async () => {
+    const db = memoryD1()
+    const r = recorder()
+    await storeRecoveries(db, parsed(), at(0))
+    const old = (state: string | null, post: string | null) => db.raw.query(`INSERT OR REPLACE INTO recovery_requests (chain_id, safe, execute_after, account_key, started_at, new_owners, ours, status, first_seen_at, updated_at, alert_state, alert_post_id) VALUES (8453, ?, ?, 'acct-1', ?, '[]', 0, 'pending', 'a', 'b', ?, ?)`).run(SAFE, DUE, START, state, post)
+    old('pending', 'theirs')
+    await alertPending(db, r.notify, at(0))
+    expect([r.sent.length, row(db)]).toEqual([0, [{ status: 'pending', ended_at: null, ours: 0, alert_state: 'pending', alert_post_id: 'theirs', alert_inflight: null }]])
     await storeRecoveries(db, parsed({ status: 'cancelled', endedAt: '2026-12-07T10:00:00.000Z' }), at(1))
-    await storeRecoveries(db, parsed({ ours: false }), at(2))
-    expect(db.raw.query('SELECT status, ended_at, ours FROM recovery_requests_by_module').get()).toEqual({ status: 'cancelled', ended_at: '2026-12-07T10:00:00.000Z', ours: 1 })
+    await alertPending(db, r.notify, at(1))
+    expect([r.sent.length, r.sent[0]!.editPostId]).toEqual([1, 'theirs'])
+    // It filed the request and sent nothing: this one does.
+    db.raw.exec('UPDATE recovery_requests_by_module SET alert_state = NULL, alert_post_id = NULL')
+    old(null, null)
+    await alertPending(db, r.notify, at(2))
+    expect([r.sent.length, r.sent[1]!.editPostId ?? null]).toEqual([2, null])
   })
 
   test('a request that ended before any card was delivered gets one card in its end state', async () => {
@@ -198,7 +249,7 @@ describe('storeRecoveries + alertPending (#512)', () => {
     db.query(`INSERT INTO recovery_requests (chain_id, safe, execute_after, account_key, started_at, new_owners, ours, status, first_seen_at, ended_at, updated_at, checked_at, cancel_claimed_at, alert_state, alert_post_id, alert_inflight) VALUES (8453, ?, ?, 'acct-1', ?, '[]', 1, 'pending', 'a', 'b', 'c', 'd', 'e', 'pending', 'p1', 'f')`).run(SAFE, DUE, START)
     const before = db.query('SELECT * FROM recovery_requests').get() as object
     db.exec(readFileSync(join(dir, files[at]!), 'utf8'))
-    expect(db.query('SELECT * FROM recovery_requests_by_module').all()).toEqual([{ ...before, module: SEVEN }])
+    expect(db.query('SELECT * FROM recovery_requests_by_module').all()).toEqual([{ ...before, module: SEVEN, ended_final: 0 }])
     expect(db.query('SELECT * FROM recovery_requests').all()).toEqual([before])
   })
 
@@ -234,6 +285,20 @@ describe('runRecoveryWatch (#512)', () => {
     expect(posts).toHaveLength(1)
     await runRecoveryWatch(env, fetcher, at(600_000))
     expect(posts).toHaveLength(1)
+  })
+
+  test('otto/mamoru#613: the Worker that is told to be quiet stores the requests and sends no card; the other sends one', async () => {
+    const db = memoryD1()
+    const posts: string[] = []
+    const fetcher: OperatorFetch = async (url) => {
+      if (String(url).startsWith('https://mm.test')) return posts.push(String(url)), Response.json({ id: `post${posts.length}` })
+      return Response.json({ chainId: 8453, generatedAt: T0.toISOString(), passAt: T0.toISOString(), requests: [entry()] })
+    }
+    const env = { DB: db, OPERATOR_URL: 'https://op8453.test', OPERATOR_SECRET: 's'.repeat(40), MATTERMOST_URL: 'https://mm.test', MATTERMOST_BOT_TOKEN: 't', MATTERMOST_OPS_CHANNEL_ID: 'c' } as unknown as Env
+    await runRecoveryWatch({ ...env, RECOVERY_ALERTS: 'off' }, fetcher, T0)
+    expect([row(db), posts.length]).toMatchObject([[{ status: 'pending', alert_state: null }], 0])
+    await runRecoveryWatch(env, fetcher, at(600_000))
+    expect([row(db), posts.length]).toMatchObject([[{ status: 'pending', alert_state: 'pending', alert_post_id: 'post1' }], 1])
   })
 
   test('no secret: nothing is pulled', async () => {

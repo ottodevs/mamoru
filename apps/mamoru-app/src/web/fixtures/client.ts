@@ -954,7 +954,8 @@ export const fixtureClient: ApiClient = {
   guardianRemove: noSend,
   guardianCancelPrepare: async (_k, { module = RECOVERY_MODULE_ON_BASE }) => {
     bump('guardianCancelPrepare')
-    if (!recoveryFixture) return noSend()
+    // As the operator: nothing is built for a module where none waits.
+    if (!recoveryFixture || !recoveryRequestsFixture().requests.some((r) => r.chainId === 8453 && r.module === module.toLowerCase())) return noSend()
     const [{ cancelRecoveryTx }, { safeTxHashOf }] = await Promise.all([import('@mamoru/account/guardian'), import('@mamoru/account/backup-owner')])
     const c = cancelRecoveryTx(7n, module as Hex0x)
     return delay({ prepareId: 'fixture', action: 'cancel' as const, module: module as Hex0x, executeAfter: recoveryOnChain()?.executeAfter, safe: RECOVERY_SAFE, chainId: 8453, safeTxHash: safeTxHashOf(RECOVERY_SAFE, 8453, c), tx: { to: c.to, value: '0' as const, data: c.data, operation: c.operation, nonce: '7' }, expiresAt: new Date(Date.now() + 3_600_000).toISOString() })

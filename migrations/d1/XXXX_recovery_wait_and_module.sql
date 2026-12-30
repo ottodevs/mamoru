@@ -8,8 +8,8 @@ ALTER TABLE guardian_recovery_challenges ADD COLUMN wait_seconds INTEGER;
 
 -- The recovery requests of 0048 with the module each one waits on, in its key: two on one Safe, each on its own module, can end
 -- in the same second. It takes the place of recovery_requests, which stays as it was and nobody writes any more. What it held is
--- copied as of the 7-day module, the only one an operator reported until now. A request that the old Worker files between this and
--- the new Worker is filed again by the next pull, with its alert sent once more.
+-- copied as of the 7-day module, the only one an operator reported until now. A request that the old Worker files after this is
+-- filed here too by the new one, which takes over the card that was sent for it.
 CREATE TABLE IF NOT EXISTS recovery_requests_by_module (
   chain_id INTEGER NOT NULL,
   safe TEXT NOT NULL,                  -- lowercase
@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS recovery_requests_by_module (
   status TEXT NOT NULL CHECK (status IN ('pending', 'cancelled', 'finalized')),
   first_seen_at TEXT NOT NULL,         -- ISO, the operator's first read of it
   ended_at TEXT,                       -- ISO, the operator's read that saw it end
+  ended_final INTEGER NOT NULL DEFAULT 0, -- 1 once a final block showed that end: before it, a later read that shows it waiting opens the row again
   updated_at TEXT NOT NULL,            -- ISO, the Worker's last write
   checked_at TEXT,                     -- ISO, the operator's last successful read that still showed it pending
   cancel_claimed_at TEXT,              -- ISO, the owner's cancel answered done: hidden from Home until a later read shows it pending

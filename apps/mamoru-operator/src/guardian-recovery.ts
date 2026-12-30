@@ -633,13 +633,14 @@ export class GuardianRecoveryRelay {
     // RC-38: the nonce is judged before the owners. A request that lands moves the module's nonce past the one the file signed,
     // and nothing moves it back: a block with it moved is one after this request, and only there do the owners say how it
     // ended. The new passkey may have been the one owner before, and a node far behind still shows that.
-    const landed = r.recoveryNonce > BigInt(rec.recoveryNonce)
-    if (plan.kind === 'done' && landed) return { kind: 'seen', seen: this.seenAt('done', block, r.owners) }
+    const how = this.endedAs(rec, { owners: r.owners, nonce: r.recoveryNonce, waits: !!r.request })
+    const landed = how !== 'before'
+    if (how === 'done') return { kind: 'seen', seen: this.seenAt('done', block, r.owners) }
     if (plan.kind === 'none' || plan.kind === 'done') {
       const has = (o: string) => r.owners.some((x) => isAddressEqual(x, getAddress(o)))
       const known = has(rec.owner) || rec.ownersBefore.some(has)
       if (landed && again) return { kind: 'unread', why: `nothing is settled before the nonce ${again.nonce} of our finalize ${again.txs.at(-1)} is spent: in block ${block.number} no request waits and the owners are ${r.owners.join(',')}`, ...(known ? {} : { others: r.owners }) }
-      if (landed) return { kind: 'seen', seen: this.seenAt(has(rec.owner) ? 'changed' : known ? 'cancelled' : 'taken', block, r.owners) }
+      if (how !== 'before' && how !== 'waits') return { kind: 'seen', seen: this.seenAt(how, block, r.owners) }
       const others = known ? {} : { others: r.owners }
       // With the nonce unmoved this read is behind the request (a lagging node, a reorg) or the request never landed: a
       // `waiting` record is never released on it, and neither is one whose owners changed meanwhile (RC-28), to others too.
@@ -705,19 +706,29 @@ export class GuardianRecoveryRelay {
     return f.from ? (getAddress(f.from) as Address) : this.deps.relayer()
   }
 
+  /** How this recovery ended, by what a Safe held in one block. `before`: it had not landed there; `waits`: a request is there. */
+  private endedAs(rec: RecoveryRecord, r: { owners: readonly string[]; nonce: bigint; waits: boolean }): 'before' | 'waits' | 'done' | 'changed' | 'cancelled' | 'taken' {
+    const has = (o: string) => r.owners.some((x) => isAddressEqual(getAddress(x), getAddress(o)))
+    if (r.nonce <= BigInt(rec.recoveryNonce)) return 'before'
+    if (r.owners.length === 1 && has(rec.owner)) return 'done'
+    if (r.waits) return 'waits'
+    return has(rec.owner) ? 'changed' : rec.ownersBefore.some(has) ? 'cancelled' : 'taken'
+  }
+
   /**
-   * RC-31: that this recovery is done, or that a finalize of ours failed, is not for one provider to say, this operator's own
-   * included. Two independent ones that have the kept block as final gave the same receipt, and it says that; or, where no
-   * receipt of ours said it, the Safe as each of them reads it in that very block. Throws when they do not.
+   * RC-31: how a recovery ended, or that a finalize of ours failed, is not for one provider to say, this operator's own
+   * included: each end releases the record and its lock. Two independent ones that have the kept block as final gave the same
+   * receipt, and it says that; or, where no receipt of ours said it, the owners, the module's nonce and the request, as each of
+   * them reads them in that very block. Throws when they do not, and with nobody to ask. `none` is a fork, whose one node is the chain.
    */
   private async confirmed(rec: RecoveryRecord, seen: SeenAt): Promise<void> {
-    if ((seen.kind !== 'done' && seen.kind !== 'failed') || this.deps.witnesses() === 'none') return
+    if (this.deps.witnesses() === 'none') return
     // Kept by a version that did not say which: one of those on the record, or none of ours.
     const txs = (seen.tx ? [seen.tx] : seen.kind === 'failed' ? (rec.finalize?.txs ?? []) : []) as Hex[]
     if (!txs.length) {
-      const { yes, no, all } = await this.doneSay(rec, { number: BigInt(seen.block), hash: seen.hash as Hex })
-      if (yes.length < WITNESSES_NEEDED || yes.length <= no.length) throw new Error(`that the new passkey is its one owner there is not confirmed by ${WITNESSES_NEEDED} independent providers (${all})`)
-      return
+      const { yes, no, all } = await this.endSaid(rec, seen.kind, { number: BigInt(seen.block), hash: seen.hash as Hex })
+      if (yes.length >= WITNESSES_NEEDED && yes.length > no.length) return
+      throw Object.assign(new Error(`that it is ${seen.kind} there is not confirmed by ${WITNESSES_NEEDED} independent providers (${all})`), no.length ? { disputed: all } : {})
     }
     const { receipt, why } = await this.toldBy(txs, BigInt(seen.block))
     if (!receipt) throw new Error(why ?? `${WITNESSES_NEEDED} independent providers have no receipt of our finalize ${txs.at(-1)}`)
@@ -725,11 +736,8 @@ export class GuardianRecoveryRelay {
     if (said.kind !== seen.kind || said.hash.toLowerCase() !== seen.hash.toLowerCase()) throw new Error(`the receipt of our finalize ${receipt.transactionHash} is another one at ${WITNESSES_NEEDED} independent providers: ${said.kind} in block ${said.block}`)
   }
 
-  /**
-   * Who says that this recovery is done: the new passkey the one owner of the Safe, and the module past the nonce the file signed.
-   * In `at`, or in the block each has as final; `yes` has those.
-   */
-  private async doneSay(rec: RecoveryRecord, at?: { number: bigint; hash: Hex }): Promise<{ yes: { operator: string; block: { number: bigint; hash: Hex } }[]; no: string[]; all: string }> {
+  /** Who says that this recovery ended as `kind`, each by its own reads: in `at`, or in the block each has as final. `yes` has those. */
+  private async endSaid(rec: RecoveryRecord, kind: SeenAt['kind'], at?: { number: bigint; hash: Hex }): Promise<{ yes: { operator: string; block: { number: bigint; hash: Hex } }[]; no: string[]; all: string }> {
     const safe = getAddress(rec.safe) as Address
     const module = getAddress(rec.module ?? RECOVERY_MODULE) as Address
     const said = await this.ask(this.deps.witnesses(), async (client) => {
@@ -738,18 +746,20 @@ export class GuardianRecoveryRelay {
       const block = at ?? { number, hash }
       const there = { blockHash: block.hash, requireCanonical: true } as const
       const owners = await client.readContract({ address: safe, abi: safeAbi, functionName: 'getOwners', ...there })
-      const nonce = await client.readContract({ address: module, abi: socialRecoveryModuleAbi, functionName: 'nonce', args: [safe], ...there })
-      return { block, done: owners.length === 1 && isAddressEqual(owners[0]!, getAddress(rec.owner)) && nonce > BigInt(rec.recoveryNonce) }
+      const of = { address: module, abi: socialRecoveryModuleAbi, args: [safe], ...there } as const
+      const nonce = await client.readContract({ ...of, functionName: 'nonce' })
+      const request = await client.readContract({ ...of, functionName: 'getRecoveryRequest' })
+      return { block, how: this.endedAs(rec, { owners, nonce, waits: request.executeAfter > 0n }) }
     })
     // Two keys of one operator are one opinion.
-    const of = (done: boolean) => [...new Map(said.flatMap((s) => (s.answer?.done === done ? [[s.operator, { operator: s.operator, block: s.answer.block }] as const] : []))).values()]
-    return { yes: of(true), no: of(false).map((s) => s.operator), all: said.map((s) => `${s.operator}: ${s.answer ? (s.answer.done ? 'done' : 'not done') : s.why}`).join(', ') }
+    const of = (is: boolean) => [...new Map(said.flatMap((s) => (s.answer && (s.answer.how === kind) === is ? [[s.operator, { operator: s.operator, block: s.answer.block }] as const] : []))).values()]
+    return { yes: of(true), no: of(false).map((s) => s.operator), all: said.map((s) => `${s.operator}: ${s.answer?.how ?? s.why}`).join(', ') }
   }
 
   /** This recovery done, whoever finished it, by two independent providers, each in a block that is final for it. Null: they do not say so. */
   private async doneSomewhere(rec: RecoveryRecord): Promise<RecoveryStep | null> {
     if (this.deps.witnesses() === 'none') return null
-    const { yes } = await this.doneSay(rec).catch(() => ({ yes: [] }))
+    const { yes } = await this.endSaid(rec, 'done').catch(() => ({ yes: [] }))
     if (yes.length < WITNESSES_NEEDED) return null
     // The older of them: whoever has the later one has it as well.
     const { block } = yes.reduce((a, b) => (b.block.number < a.block.number ? b : a))

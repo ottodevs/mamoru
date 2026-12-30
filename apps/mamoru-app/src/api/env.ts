@@ -26,6 +26,9 @@ export type Env = {
   LIVE_FUNDS?: string
   OPERATOR_URL?: string
   OPERATOR_SECRET?: string
+  // Var, optional (otto/mamoru#613): 'off' on beta, whose cron stores the recovery requests and sends no ops card of them:
+  // production, on the same D1, sends one for each. Unset: sent.
+  RECOVERY_ALERTS?: string
   // Secret, optional (otto/mamoru#67): the operator that runs Monad (143). The operator refuses an account of another
   // chain (CHAIN_MISMATCH), so a Monad sleeve is forwarded here, signed with the same OPERATOR_SECRET. Unset: every
   // operator route of a Monad sleeve answers OPERATOR_UNAVAILABLE and nothing is sent.

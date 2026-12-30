@@ -139,7 +139,7 @@ describe('the check of the providers (#613, condition 7)', () => {
     const { lines } = await script([{ noHash: true, unknown: { code: -32602, message: MONAD_SAYS } }])
     const unread = ['state of the head by its hash', 'a nonce by the hash of the head', 'a call by hash runs in that block', 'state of the same block, later'].map((l) => `${l}: unknown block`)
     const unproven = ['code', 'a call', 'a nonce'].map((l) => `${l} at a hash no block has is refused: not asked: it fails the same request for a block it has`)
-    expect(failed(lines)).toEqual([...unread, ...unproven])
+    expect(failed(lines)).toEqual([...unread, ...unproven, 'state and nonces of the final block by its hash: unknown block'])
   }, SLOW)
 
   test('a provider that runs a call in its latest block, that calls its head final, or that is far behind, fails', async () => {
@@ -201,6 +201,12 @@ describe('the check of the providers (#613, condition 7)', () => {
     const [good, pruned] = await Promise.all([ethereum({}), ethereum({ pruned: true })])
     expect([good.exit, failed(good.lines)]).toEqual([0, []])
     expect([pruned.exit, failed(pruned.lines)]).toEqual([1, ['state and nonces of the final block by its hash: JSON-RPC error -32000']])
+  }, SLOW)
+
+  test('on Base and Monad it is asked for as well: there two of them read how a recovery ended', async () => {
+    const run = (node: Node, chain: string) => script([node], {}, ['--safe', SAFE, '--chain', chain, '--wait', '0'])
+    const said = await Promise.all([run({}, '8453'), run({ pruned: true }, '8453'), run({ heads: [HEAD], final: HEAD - 40n, pruned: true }, '143')])
+    expect(said.map(({ lines }) => failed(lines).filter((l) => l.startsWith('state')))).toEqual([[], ...Array(2).fill(['state and nonces of the final block by its hash: JSON-RPC error -32000'])])
   }, SLOW)
 
   test('nothing of a URL is printed, whatever fails and wherever it does', async () => {

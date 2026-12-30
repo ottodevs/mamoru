@@ -181,7 +181,7 @@ for (const chain of CHAINS) {
             throw new Error('fee read failed before broadcast')
           }
           // As the Relayer does: sign, hand over the hash, then broadcast.
-          const req = await wc.prepareTransactionRequest({ account: relayerKey, to: tx.to, data: tx.data, chain: null, type: 'eip1559', ...(only === undefined ? {} : { nonce: only }) } as never)
+          const req = await wc.prepareTransactionRequest({ account: relayerKey, to: tx.to, data: tx.data, chain: null, type: 'eip1559', ...(only ? { nonce: only.nonce } : {}) } as never)
           const serialized = await relayerKey.signTransaction({ ...(req as object), chainId } as never)
           const signedHash = keccak256(serialized)
           onSigned?.(signedHash, (req as { nonce: number }).nonce)

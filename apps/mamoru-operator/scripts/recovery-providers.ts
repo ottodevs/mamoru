@@ -26,8 +26,6 @@ type Chain = {
   /** Finality in blocks behind the head: less is a provider that calls its head final. */
   least: bigint
   most: bigint
-  /** The state is read at the final block, and not at the head alone. */
-  stateAtFinal?: true
 }
 
 const blocks = (minutes: number, blockTimeMs: number) => BigInt(Math.ceil((minutes * 60_000) / blockTimeMs))
@@ -35,7 +33,7 @@ export const CHAINS: Readonly<Record<number, Chain>> = {
   // Final once its data is in a final block of Ethereum: 17 to 25 minutes of 200 ms blocks (5,000 to 7,300 seen).
   8453: { multicall: address('Multicall3', baseRegistry), least: blocks(5, BASE_CHAIN.blockTimeMs), most: blocks(30, BASE_CHAIN.blockTimeMs) },
   143: { multicall: address('Multicall3', monadRegistry), least: 2n, most: blocks(1, MONAD_CHAIN.blockTimeMs) },
-  1: { multicall: address('Multicall3', ethereumRegistry), least: 32n, most: 130n, stateAtFinal: true },
+  1: { multicall: address('Multicall3', ethereumRegistry), least: 32n, most: 130n },
 }
 
 /** What went wrong, in words of this file. */
@@ -193,10 +191,11 @@ export async function checkProvider(clients: Clients, chainId: number, safe: `0x
   await step('code at a hash no block has is refused', () => refuses('code', () => client.getCode({ address: safe, blockHash: unknown, requireCanonical: true })))
   await step('a call at a hash no block has is refused', () => refuses('call', () => number(unknown)))
   await step('a nonce at a hash no block has is refused', () => refuses('nonce', () => client.getTransactionCount({ address: safe, blockHash: unknown, requireCanonical: true })))
-  if (now && chain.stateAtFinal) {
+  // Who confirms how a recovery ended reads the Safe, and the relayer's nonce, in the block that showed it once that one is final.
+  if (now) {
     const final = { blockHash: now.final.hash, requireCanonical: true } as const
     await step('state and nonces of the final block by its hash', async () => {
-      const [code] = await Promise.all([client.getCode({ address: safe, ...final }), client.getTransactionCount({ address: safe, ...final })])
+      const [code] = await Promise.all([client.getCode({ address: safe, ...final }), client.getTransactionCount({ address: safe, ...final }), number(now.final.hash)])
       if (!code || code === '0x') throw new Said('no Safe there: name one deployed before it')
     })
   }

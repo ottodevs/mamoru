@@ -1,9 +1,10 @@
 // otto/mamoru#615: the team's Safes are the same MAMORU_TEAM_SAFE* in four places: the app's Worker, its build (the browser takes no
-// other address for the team's) and the two operators. A deploy that leaves one of them without its value, or with one that cannot be
-// read, is stopped before anything moves. No value is printed, except inside the reason a value of this machine cannot be read.
+// other address for the team's) and the two operators. While any of them has one, a deploy that would leave another without it, with
+// another one, or with a value that cannot be read, is stopped before anything moves. While none has, nothing here stops a deploy for
+// what an operator's unit says. No value is ever printed: each names a signer, and a reason ends in a ticket.
 import { readFileSync } from 'node:fs'
 import { $ } from 'bun'
-import { teamSafesForBuild, teamSafesFromEnv } from '../../../packages/account/team-safe/index.ts'
+import { teamSafeIds, teamSafesForBuild, teamSafesFromEnv } from '../../../packages/account/team-safe/index.ts'
 import { unitEnvironment, unitTarget } from './operator.ts'
 import { childEnv, type WranglerEnv } from './wrangler.ts'
 
@@ -15,14 +16,22 @@ export type OperatorTeam = { unit: string; values: TeamValues } | { unit: string
 
 /** Those with something in them: an empty or blank one is not set, as for the operators, the Worker and the build. */
 const has = (v: TeamValues) => TEAM_VARIABLES.filter((name) => v[name]?.trim())
-const unreadable = (v: TeamValues): string | null => {
+const reads = (v: TeamValues): boolean => {
   try {
     teamSafesFromEnv(v)
-    return null
-  } catch (e) {
-    return e instanceof Error ? e.message : String(e)
+    return true
+  } catch {
+    return false
   }
 }
+/** Which of them cannot be read, by name alone: what is wrong with one says what is in it. `bun packages/account/team-safe/for-build.ts` with the same values says it on the screen. */
+const unreadable = (v: TeamValues): string | null => {
+  if (reads(v)) return null
+  const bad = has(v).filter((name) => !reads({ [name]: v[name] }))
+  return bad.length ? `${bad.join(' and ')} cannot be read` : `two of ${has(v).join(', ')} name one Safe`
+}
+/** Which Safes they are, how each was created and what it must be now. */
+const idsOf = (v: TeamValues): string => JSON.stringify(teamSafeIds(teamSafesFromEnv(v)))
 
 /** The three as the operator's process gets them: the unit's own environment, then the first line of each in its env file (apps/mamoru-operator/src/main.ts). */
 export function teamValues(environment: string, envFile: string): TeamValues {
@@ -36,34 +45,49 @@ export function teamValues(environment: string, envFile: string): TeamValues {
   return out
 }
 
+const named = (operators: readonly OperatorTeam[]): boolean => operators.some((o) => 'values' in o && has(o.values).length > 0)
+
 /**
  * Why no operator may be restarted now, or null. The operator does not start with a value it cannot read (without it, it would forget the
  * Safe that one key controls), so that is found out while the running one still runs: for both, since a value is set in both at once.
  */
-export function operatorsRefused(operators: readonly OperatorTeam[]): string | null {
+export function operatorsRefused(operators: readonly OperatorTeam[], asked = named(operators)): string | null {
+  if (!asked) return null
+  for (const unit of OPERATOR_UNITS) if (!operators.some((o) => o.unit === unit)) return `${unit} is not on this machine, so nobody knows which Safes of the team it has`
   for (const o of operators) {
     const why = 'problem' in o ? o.problem : unreadable(o.values)
     if (why) return `${o.unit} would not start with its team's Safes: ${why}`
   }
+  const [one, ...others] = operators.flatMap((o) => ('values' in o ? [{ unit: o.unit, ids: idsOf(o.values) }] : []))
+  const other = others.find((o) => o.ids !== one!.ids)
+  return other ? `${one!.unit} and ${other.unit} have different Safes of the team` : null
+}
+
+/**
+ * Why this build of the app cannot go out, or null. `worker`: the names of what the Worker has set, or null when they could not be read.
+ * Its values nobody can read back: each operator compares them with its own at every pull of the settings.
+ */
+export function appRefused(o: { build: TeamValues; worker: readonly string[] | null; operators: readonly OperatorTeam[] }): string | null {
+  const bad = unreadable(o.build)
+  if (bad) return `this build's team Safes: ${bad}`
+  if (!o.worker) return "the names of the Worker's secrets could not be read, so nobody knows whether it has a Safe of the team"
+  const [built, worker] = [has(o.build), TEAM_VARIABLES.filter((name) => o.worker!.includes(name))]
+  if (!built.length && !worker.length && !named(o.operators)) return null
+  const refused = operatorsRefused(o.operators, true)
+  if (refused) return refused
+  for (const name of TEAM_VARIABLES) {
+    if (worker.includes(name) && !built.includes(name)) return `the Worker has ${name} and this build has no value for it: the browser would not know the team's Safe. Set it in the shell that deploys, as the operators have it`
+    if (built.includes(name) && !worker.includes(name)) return `this build has ${name} and the Worker does not: set the secret first`
+  }
+  for (const op of o.operators) if ('values' in op && idsOf(op.values) !== idsOf(o.build)) return `${op.unit} has other Safes of the team than this build`
   return null
 }
 
-/** Why this build of the app cannot go out, or null. `worker`: the names of what the Worker has set, or null when they could not be read. */
-export function appRefused(o: { build: TeamValues; worker: readonly string[] | null; operators: readonly OperatorTeam[] }): string | null {
-  const bad = unreadable(o.build)
-  if (bad) return `this build's team Safes cannot be read: ${bad}`
-  if (!o.worker) return "the names of the Worker's secrets could not be read, so nobody knows whether it has a Safe of the team"
-  const refused = operatorsRefused(o.operators)
-  if (refused) return refused
-  const missing = (who: string, name: string) => `${who} has ${name} and this build has no value for it: the browser would not know the team's Safe. Set it in the shell that deploys, as the operators have it`
-  const built = has(o.build)
-  for (const name of TEAM_VARIABLES) if (o.worker.includes(name) && !built.includes(name)) return missing('the Worker', name)
-  for (const op of o.operators) {
-    if ('problem' in op) continue
-    for (const name of has(op.values)) if (!built.includes(name)) return missing(op.unit, name)
-    if (has(op.values).length && teamSafesForBuild(op.values) !== teamSafesForBuild(o.build)) return `${op.unit} has other Safes of the team than this build`
-  }
-  return null
+/** Why what was built is not what these values say, or null: every Safe of the team that is written in its code. `scripts`: its files. */
+export function builtRefused(scripts: readonly string[], values: TeamValues): string | null {
+  const want = teamSafesForBuild(values)
+  const found = new Set(scripts.flatMap((text) => text.match(/0x[0-9a-f]{40}:[12](?: 0x[0-9a-f]{40}:[12])*/g) ?? []))
+  return found.size === (want ? 1 : 0) && (!want || found.has(want)) ? null : `the build carries ${found.size ? 'other Safes of the team than' : 'no Safe of the team, and there are some in'} the shell that deploys`
 }
 
 const show = (unit: string, p: string): string => {
@@ -104,9 +128,11 @@ export function namesOf(answer: string, config: string): string[] | null {
   }
 }
 
+export const teamOf = (env: Record<string, string | undefined>): TeamValues => Object.fromEntries(TEAM_VARIABLES.flatMap((n) => (env[n] === undefined ? [] : [[n, env[n]!]])))
+
 /** Asked by both deploys of the app before they build. Reads the names of the Worker's secrets, never a value. */
 export async function appTeamProblem(appDir: string, env: WranglerEnv): Promise<string | null> {
   const answer = await $`bunx wrangler secret list --format json --env ${env}`.cwd(appDir).env(childEnv()).quiet().nothrow()
   const worker = answer.exitCode === 0 ? namesOf(answer.stdout.toString(), textOf(`${appDir}/wrangler.jsonc`) ?? '') : null
-  return appRefused({ build: Object.fromEntries(TEAM_VARIABLES.flatMap((n) => (process.env[n] === undefined ? [] : [[n, process.env[n]!]]))), worker, operators: operatorsHere() })
+  return appRefused({ build: teamOf(process.env), worker, operators: operatorsHere() })
 }
