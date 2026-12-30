@@ -57,8 +57,87 @@
   transition-duration: var(--t-press);
   transition-timing-function: var(--e-out);
 }
+/*
+ * Whatever else is a button: a filter, a word in a line, an icon. It takes a body for as long as it is pressed, and moves a pixel.
+ * `html` twice over the element: some of them start with `all: unset`. The body is a shadow, so nothing around it moves.
+ */
+html :is(button, summary) {
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+html body :is(button, summary):where(:not(.k, .act, .cta, .chipbtn, .ob-btn, .tr-btn, .tr-pill, .xfer-close, .tr-x, .approve-later, .log-out, .tr-rep, .ink-act, .ink-alt, .ink-lk, .ink-tick, .ink-steps *, .sg-round, .panel-head, .live, .wc-open, .on, :disabled, [aria-disabled='true'])):active {
+  translate: 0 1px;
+  color: var(--color-ink);
+  background-color: color-mix(in srgb, var(--color-ink) 11%, transparent);
+  box-shadow: 0 0 0 5px color-mix(in srgb, var(--color-ink) 11%, transparent);
+}
+/* A pill has a body already. */
+html body :is(.tr-eye, .hist-chips button):active {
+  box-shadow: none;
+}
+/* The one that is on already answers too, and keeps its ink. */
+html body button.on:active {
+  translate: 0 1px;
+}
+/* A row that opens a sheet: the whole row, not the button that lies over it. */
+.wc-row-open:has(> .wc-open:active),
+.wc-row-open:active {
+  background: color-mix(in srgb, var(--color-ink) 8%, transparent);
+}
+/* The tabs: the icon goes down on a phone, the word on a wide screen. */
+:is(.tab-bar, .main-tabs) a {
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.tab-bar a svg {
+  transition: translate var(--t-back) var(--e-back);
+}
+.tab-bar a:active {
+  color: var(--color-ink);
+}
+.tab-bar a:active svg {
+  translate: 0 2px;
+  transition: translate var(--t-press) var(--e-out);
+}
+.main-tabs a:active {
+  translate: 0 1px;
+  color: var(--color-ink);
+}
+/* Small to the eye, 44 px to the finger wherever its neighbours leave room. */
+@media (pointer: coarse) {
+  html :is(.tr-eye, .hist-dl, .hist-chips button, .tr-tabs button, .wc-sw > button) {
+    position: relative;
+  }
+  html :is(.tr-eye, .hist-dl, .hist-chips button, .tr-tabs button, .wc-sw > button)::before {
+    content: '';
+    position: absolute;
+    inset: var(--hit);
+  }
+  .tr-eye {
+    --hit: -9px 0;
+  }
+  .hist-dl {
+    --hit: -12px -6px;
+  }
+  .hist-chips button {
+    --hit: -5px;
+  }
+  .tr-tabs button {
+    --hit: -11px -10px;
+  }
+  .wc-sw > button {
+    --hit: -14px -3px -14px -10px;
+  }
+  .wc-sw > button:last-child {
+    --hit: -14px -10px -14px -3px;
+  }
+}
 @media (prefers-reduced-motion: reduce) {
-  :is(.act, .cta, .chipbtn, .ob-btn, .approve-later, .log-out, .tr-rep, .tr-pill, .xfer-close, .tr-x):active {
+  :is(.act, .cta, .chipbtn, .ob-btn, .approve-later, .log-out, .tr-rep, .tr-pill, .xfer-close, .tr-x):active,
+  html body :is(button, summary, .main-tabs a):active,
+  .tab-bar a:active svg {
     translate: none !important;
     scale: none !important;
   }
