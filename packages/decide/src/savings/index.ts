@@ -56,15 +56,6 @@ export function sweepFloorOf(obs: Observation, policy: PolicyVersion): bigint {
   return bySize > vault ? bySize : vault
 }
 
-/**
- * otto/mamoru#655: the smallest amount the engine puts into savings from USDC the account holds, the vault floor
- * (`vaultFloorOf`, the deposit an allocation makes), or null when the plan has no savings vault to receive it. Only what
- * the app reports: nothing in a decision reads it. Under it, idle USDC that no code names waits to reach it.
- */
-export function savingsDepositFloorOf(obs: Observation, policy: PolicyVersion): bigint | null {
-  return policy.buckets.some((b) => (b.vaults?.length ?? 0) > 0) ? vaultFloorOf(obs, policy) : null
-}
-
 export type SavingsSweep = { proposal: VaultDepositProposal | null; wait: { bucket: string; code: ReasonCode } | null }
 
 /**

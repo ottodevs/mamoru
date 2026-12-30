@@ -11,6 +11,9 @@ import type { GateStep, Observation, PoolObs, PositionObs, Proposal } from '../t
 import { amountsForLiquidity, bucketVaults, inSavings, opCostInSavings, vaultValue, volatileOf } from '../value.ts'
 import { localTarget, remoteSpill } from '../remote-spill.ts'
 import { pausedBuckets } from '../guard/pause.ts'
+import { capRoomOf } from '../cap.ts'
+import { holdReserved } from '../hold/index.ts'
+import { bucketObs } from '../savings/index.ts'
 
 /**
  * otto/mamoru#107 (spec 012 HRV-R4): idle USDC on a sleeve for more than this above the threshold goes home.
@@ -153,6 +156,37 @@ export function reusablePosition(obs: Observation, policy: PolicyVersion, pool: 
   return best
 }
 
+/** A pool bucket's worth in the savings asset: its positions, then the idle volatile token of its pool. */
+function poolRowValue(obs: Observation, pool: PoolObs, savings: PolicyVersion['savingsAsset']): { value: bigint; deployed: bigint; idleVolatile: bigint } {
+  const p = atTwap(pool)
+  const volatile = volatileOf(pool, savings)
+  let value = 0n
+  for (const pos of obs.positions) {
+    if (pos.pool !== pool.name) continue
+    const a = amountsForLiquidity(p.sqrtPriceX96, pos.tickLower, pos.tickUpper, pos.liquidity)
+    value += inSavings(p, p.token0, a.amount0 + pos.collectable0, savings) + inSavings(p, p.token1, a.amount1 + pos.collectable1, savings)
+  }
+  const idleVolatile = obs.balances[volatile] ?? 0n
+  const deployed = value
+  value += inSavings(p, volatile, idleVolatile, savings)
+  return { value, deployed, idleVolatile }
+}
+
+/**
+ * What the vault bucket `b` takes as a new deposit now, before the spare USDC and the vault ratio narrow it: the room under
+ * the line where the drain side would redeem (DRIFT_BPS, as `reduceOf` measures it), and the vault that takes it (the first
+ * with a live session, else the first open one). `credit`: the held `exitOptIn` buckets' worth, counted as Stable too.
+ */
+function vaultIntakeOf(obs: Observation, policy: PolicyVersion, b: PolicyVersion['buckets'][number], credit: bigint, vaultMin: bigint) {
+  const drain = bucketValues(obs, policy, new Set(policy.buckets.flatMap((x) => x.pools)))
+  const bv = drain.buckets.find((x) => x.bucket === b.id)
+  const ceiling = bv ? bv.target + (drain.total * BigInt(DRIFT_BPS)) / 10_000n - 1n - credit : 0n
+  const room = bv && ceiling > bv.value ? ceiling - bv.value : 0n
+  const open = bucketVaults(obs, b).filter((v) => v.maxDeposit >= vaultMin)
+  const v = open.find((x) => liveSession(obs, grantKeyFor(policy, 'vault-supply', x.name))) ?? open[0]
+  return { room, v }
+}
+
 /**
  * The smallest entry and the smallest vault deposit. otto/mamoru#195: whether a bucket takes an entry at all, and how
  * small that entry may be, also needs k times what its swap and mint cost in gas now. Only that decision: the swap, the
@@ -211,17 +245,7 @@ export function allocate(obs: Observation, policy: PolicyVersion, unsafeDeposit:
     }
     const pool = b.pools[0] ? obs.pools.find((x) => x.name === b.pools[0]) : undefined
     if (!pool) return { b, pool: undefined, vault: false, value: 0n, deployed: 0n, idleVolatile: 0n, blocked: 'PLAN_BUCKET_NO_EXECUTABLE_POOL' as ReasonCode }
-    const p = atTwap(pool)
-    const volatile = volatileOf(pool, savings)
-    let value = 0n
-    for (const pos of obs.positions) {
-      if (pos.pool !== pool.name) continue
-      const a = amountsForLiquidity(p.sqrtPriceX96, pos.tickLower, pos.tickUpper, pos.liquidity)
-      value += inSavings(p, p.token0, a.amount0 + pos.collectable0, savings) + inSavings(p, p.token1, a.amount1 + pos.collectable1, savings)
-    }
-    const idleVolatile = obs.balances[volatile] ?? 0n
-    const deployed = value
-    value += inSavings(p, volatile, idleVolatile, savings)
+    const { value, deployed, idleVolatile } = poolRowValue(obs, pool, savings)
     const purga = purgaIdentity(pool, registryOf(obs))
     if (purga.verdict !== 'GO') trail.push(purga)
     // Spec 004 FREEZE (#101): a bucket whose pool is in a fast fall gets no entry; its share waits where it is.
@@ -540,19 +564,13 @@ export function allocate(obs: Observation, policy: PolicyVersion, unsafeDeposit:
       const spare = free > kept ? free - kept : 0n
       if (vi >= 0 && spare >= vaultMin) {
         const r = rows[vi]!
-        const drain = bucketValues(obs, policy, new Set(policy.buckets.flatMap((b) => b.pools)))
-        const bv = drain.buckets.find((b) => b.bucket === r.b.id)
-        const bvTotal = drain.total
         // A held `exitOptIn` bucket counts as Stable on the drain side too (reduceOf's credit).
-        const credit = r.value - vaultValue(obs, r.b)
-        const ceiling = bv ? bv.target + (bvTotal * BigInt(DRIFT_BPS)) / 10_000n - 1n - credit : 0n
-        let amount = bv && ceiling > bv.value ? ceiling - bv.value : 0n
+        const { room, v } = vaultIntakeOf(obs, policy, r.b, r.value - vaultValue(obs, r.b), vaultMin)
+        let amount = room
         if (amount > spare) amount = spare
         const ratioRoom = obs.budget?.vaultRoom
         const byRatio = ratioRoom !== undefined && ratioRoom < amount
         if (byRatio) amount = ratioRoom
-        const open = bucketVaults(obs, r.b).filter((v) => v.maxDeposit >= vaultMin)
-        const v = open.find((x) => liveSession(obs, grantKeyFor(policy, 'vault-supply', x.name))) ?? open[0]
         if (v && amount > v.maxDeposit) amount = v.maxDeposit
         if (byRatio && amount < vaultMin) waiting.push({ bucket: r.b.id, code: 'DECIDE_WAIT_BUDGET', amount: spare })
         else if (v && amount >= vaultMin) {
@@ -625,4 +643,47 @@ export function allocate(obs: Observation, policy: PolicyVersion, unsafeDeposit:
   for (const k of capped.pendingMint) if (!pendingMint.some((x) => x.pool === k.pool && x.grant === k.grant)) pendingMint.push(k)
   const capHold = !proposal && entry(open.proposal)
   return { total: open.total, free, buckets, proposal, trail, pendingMint, waiting: clip(capped.waiting, proposal, spend), ...(displaced ? { displaced } : {}), ...(open.returnDue ? { returnDue: open.returnDue } : {}), ...(capHold ? { capHold: true as const } : {}) }
+}
+
+/**
+ * otto/mamoru#655: the idle USDC the last review left only because it is under the smallest vault deposit, or null. It
+ * only reads (observation, policy, the decision) and the decision and its record never carry it: the operator reports it
+ * beside them. It is the money `allocate`'s `spare >= vaultMin` block would deposit if it reached the minimum, so every
+ * condition of that block must hold: nothing moves this review, no deposit is unsafe, the plan's vault is read, not held
+ * still and takes a deposit of the minimum now (room under its drain line, the vault ratio, the vault's own limit, the V4
+ * room reserve). The USDC counted is neither pending savings, nor named by a wait, nor kept for a held token's purchase,
+ * nor above the account's limit.
+ */
+export function idleWaitOf(
+  observation: Observation,
+  policy: PolicyVersion,
+  d: { proposal: unknown; buckets: { bucket: string; code: ReasonCode }[]; waiting?: { amount: bigint }[] },
+): { amount: bigint; floor: bigint } | null {
+  if (d.proposal || observation.deposits.some((x) => !x.safe)) return null
+  const obs = bucketObs(observation, policy)
+  const b = policy.buckets.find((x) => x.vaults?.length)
+  if (!b) return null
+  if (obs.vaultsUnread?.some((n) => b.vaults?.includes(n as never))) return null
+  const code = d.buckets.find((x) => x.bucket === b.id)?.code
+  if (pausedBuckets(obs, policy).has(b.id) || code === 'DECIDE_ENTRY_PAUSED_FALL' || code === 'DECIDE_ENTRY_PAUSED_SCHEDULED' || code === 'RISK_DEPEG_PAIRED') return null
+  const { vaultMin } = floorsOf(obs, policy)
+  const named = (d.waiting ?? []).reduce((s, w) => s + w.amount, 0n)
+  const free = safeSavings(obs, policy)
+  const kept = named + holdReserved(obs, policy)
+  let amount = free > kept ? free - kept : 0n
+  const limit = capRoomOf(obs, policy)
+  if (limit !== null && limit < amount) amount = limit > 0n ? limit : 0n
+  if (amount <= 0n || amount >= vaultMin) return null
+  // The credit and the intake are the block's own: what the vault bucket would take if the spare USDC reached the minimum.
+  const savings = policy.savingsAsset
+  const held = obs.exitOptIn === true ? 0n : policy.buckets.filter((x) => x.preference === 0 && x.exitOptIn && !x.vaults?.length).reduce((s, x) => {
+    const pool = x.pools[0] ? obs.pools.find((y) => y.name === x.pools[0]) : undefined
+    return pool ? s + poolRowValue(obs, pool, savings).value : s
+  }, 0n)
+  const { room, v } = vaultIntakeOf(obs, policy, b, held, vaultMin)
+  if (!v || room < vaultMin) return null
+  const ratioRoom = obs.budget?.vaultRoom
+  if (ratioRoom !== undefined && ratioRoom < vaultMin) return null
+  if (!reinvestFits(obs, policy, vaultMin)) return null
+  return { amount, floor: vaultMin }
 }

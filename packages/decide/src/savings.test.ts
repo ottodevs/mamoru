@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { conservadorLiveV8, grantKey, v7EnginePolicy } from '@mamoru/policy'
 import { address, baseRegistry, entry } from '@mamoru/registry'
 import { sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
-import { allocate, bucketObs, decide, harvestSaleOf, positionValue, reinvestRoomOf, savingsDepositFloorOf, savingsSweepOf, sweepFloorOf, type Observation, type PoolObs, type PositionObs, type VaultObs } from './index.ts'
+import { allocate, bucketObs, decide, placedOf, harvestSaleOf, positionValue, reinvestRoomOf, idleWaitOf, savingsSweepOf, sweepFloorOf, type Observation, type PoolObs, type PositionObs, type VaultObs } from './index.ts'
 
 // otto/mamoru#413 (spec 012 savings-layer.md): harvested USDC is savings in the Stable vault, outside the bucket weights.
 // conservador-live-v8 as the engine runs it (Stable 50 in vaults / WETH-USDC 25 / USDC-cbBTC 25, vault floor 1 USDC).
@@ -256,12 +256,70 @@ describe('no savings, no change', () => {
   })
 })
 
-describe('otto/mamoru#655: the deposit floor the app reports', () => {
-  test('the vault floor (1 USDC), whatever the account size; null when the plan has no savings vault', () => {
-    const big = obs({ balances: { USDC: 0n, USDT: 0n, cbBTC: 0n, WETH: 0n }, positions: [position(WETH, 1n, 25_000n * USDC), position(BTC, 2n, 25_000n * USDC)], vaults: [vault('vault:gtUSDCp', 50_000n * USDC), vault('vault:waBasUSDC', 0n)] })
-    expect(savingsDepositFloorOf(big, V8)).toBe(1n * USDC)
-    expect(sweepFloorOf(big, V8) > 1n * USDC).toBe(true)
-    expect(savingsDepositFloorOf(big, { ...V8, buckets: V8.buckets.map((b) => ({ ...b, vaults: [] })) })).toBeNull()
+describe('otto/mamoru#655: the idle USDC that waits for the smallest vault deposit (idleWaitOf)', () => {
+  const usdc = (raw: bigint, over: Partial<Observation> = {}) => account(500n * USDC, 0n, 0n, { balances: { USDC: raw, USDT: 0n, cbBTC: 0n, WETH: 0n }, ...over })
+  const wait = (o: Observation, over: Partial<Parameters<typeof idleWaitOf>[2]> = {}) => idleWaitOf(o, V8, { ...decide(o, V8), ...over })
+  const OK = { amount: 260_000n, floor: 1n * USDC }
+
+  test('an account on its targets with 0.26 idle: that money waits for the 1.00 minimum, and the decision is untouched', () => {
+    const o = usdc(260_000n)
+    const d = decide(o, V8)
+    expect(d.proposal).toBeNull()
+    expect(wait(o)).toEqual(OK)
+    // Read-only: deciding again with the function's answer around changes nothing (same id, same record).
+    expect(decide(o, V8).decisionId).toBe(d.decisionId)
+  })
+  test('nothing: no idle USDC, or the minimum reached (the engine deposits it)', () => {
+    expect(wait(usdc(0n))).toBeNull()
+    expect(wait(usdc(1n * USDC), { proposal: null })).toBeNull()
+    expect(decide(usdc(1n * USDC), V8).proposal).toMatchObject({ kind: 'vault_deposit' })
+    expect(wait(usdc(5n * USDC))).toBeNull()
+  })
+  test('a decision that moves something this review: the money is being used, not waiting', () => {
+    expect(wait(usdc(260_000n), { proposal: { kind: 'vault_deposit' } })).toBeNull()
+  })
+  test('pending savings are not idle USDC for this: they have their own minimum', () => {
+    expect(wait(usdc(260_000n, { savings: { pending: 260_000n, shares: {} } }))).toBeNull()
+    // 0.66 pending and 0.26 beside it: only the 0.26.
+    expect(wait(usdc(920_000n, { savings: { pending: 660_000n, shares: {} } }))).toEqual(OK)
+  })
+  test('what a wait names is not counted (and never more than there is)', () => {
+    expect(wait(usdc(260_000n), { waiting: [{ amount: 260_000n }] })).toBeNull()
+    expect(wait(usdc(260_000n), { waiting: [{ amount: 100_000n }] })).toEqual({ amount: 160_000n, floor: 1n * USDC })
+    expect(wait(usdc(260_000n), { waiting: [{ amount: 40n * USDC }] })).toBeNull()
+  })
+  test('above the account limit it is not savings minimum that holds it', () => {
+    expect(wait(usdc(260_000n, { cap: { capUsdc: 900n * USDC, elsewhereUsdc: 0n } }))).toBeNull()
+    // The limit leaves 0.05 of room: only that part could go.
+    expect(wait(usdc(260_000n, { cap: { capUsdc: placedOf(usdc(0n), V8) + 50_000n, elsewhereUsdc: 0n } }))).toEqual({ amount: 50_000n, floor: 1n * USDC })
+  })
+  test('a deposit still unsafe', () => {
+    expect(wait(usdc(260_000n, { deposits: [{ token: 'USDC', amount: 260_000n, safe: false } as never] }))).toBeNull()
+  })
+  test('the vault is unread', () => {
+    expect(wait(usdc(260_000n, { vaultsUnread: ['vault:gtUSDCp'] }))).toBeNull()
+  })
+  test('the vault bucket is held still (a fall, a schedule, a depeg)', () => {
+    for (const code of ['DECIDE_ENTRY_PAUSED_FALL', 'DECIDE_ENTRY_PAUSED_SCHEDULED', 'RISK_DEPEG_PAIRED'] as const) {
+      const o = usdc(260_000n)
+      const d = decide(o, V8)
+      expect(idleWaitOf(o, V8, { ...d, buckets: d.buckets.map((b) => (b.bucket === 'stables' ? { ...b, code } : b)) })).toBeNull()
+    }
+  })
+  test('the vault takes no deposit now: its own limit, or the ratio, or the V4 room', () => {
+    expect(wait(usdc(260_000n, { vaults: [vault('vault:gtUSDCp', 500n * USDC, { maxDeposit: 0n }), vault('vault:waBasUSDC', 0n, { maxDeposit: 0n })] }))).toBeNull()
+    expect(wait(usdc(260_000n, { budget: { room: 10n ** 12n, vaultRoom: 500_000n } }))).toBeNull()
+    expect(wait(usdc(260_000n, { budget: { room: 10n ** 12n, vaultRoom: 5n * USDC } }))).toEqual(OK)
+  })
+  test('the vault bucket is at its ceiling: a deposit of the minimum would not fit', () => {
+    // 540 in the vault against a 500 target of 1,000: over the line the drain side redeems at, with room for nothing.
+    const full = account(700n * USDC, 0n, 0n, { balances: { USDC: 260_000n, USDT: 0n, cbBTC: 0n, WETH: 0n } })
+    expect(wait(full, { proposal: null })).toBeNull()
+  })
+  test('no vault in the plan (Monad)', () => {
+    const noVault = { ...V8, buckets: V8.buckets.filter((b) => !b.vaults?.length) } as typeof V8
+    const o = usdc(260_000n)
+    expect(idleWaitOf(o, noVault, { ...decide(o, V8), proposal: null })).toBeNull()
   })
 })
 

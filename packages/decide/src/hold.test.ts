@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { conservadorLiveV8, conservadorLiveV9, DEFAULT_ENGINE_SETTINGS, grantKey, v7EnginePolicy, withEngineSettings, withStrategy, type PolicyVersion } from '@mamoru/policy'
 import { address, baseRegistry, entry } from '@mamoru/registry'
 import { sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
-import { decide, holdBacking, holdOpeningOf, holdReserved, positionValue, type Observation, type PoolObs, type PositionObs, type VaultObs } from './index.ts'
+import { decide, holdBacking, idleWaitOf, holdOpeningOf, holdReserved, positionValue, type Observation, type PoolObs, type PositionObs, type VaultObs } from './index.ts'
 import { holdMoveDone, vaultMoveDone } from './strategy-done.ts'
 import { inSavings } from './value.ts'
 
@@ -228,6 +228,14 @@ describe('nothing but the owner sells it (HB-06, HB-12)', () => {
     expect(holdReserved(o, V9)).toBe(300n * USDC)
     expect(decide(o, V9).proposal).toMatchObject({ kind: 'vault_deposit', assets: 700n * USDC })
     expect(holdReserved({ ...o, hold: { ...o.hold!, reserve: false } }, V9)).toBe(0n)
+  })
+  test('otto/mamoru#655: USDC kept for the purchase is not idle money waiting for the vault minimum', () => {
+    const raw = { USDC: 700_000n, USDT: 0n, cbBTC: 0n, WETH: 0n }
+    const o = obs({ balances: raw, vaults: vaults(7_000n), ...book(0n, { coming: 600_000n }) })
+    expect(holdReserved(o, V9)).toBe(600_000n)
+    // 0.70 on the Safe, 0.60 of it for the buy: 0.10 is what waits for the minimum, and without the book all 0.70.
+    expect(idleWaitOf(o, V9, { ...decide(o, V9), proposal: null })).toEqual({ amount: 100_000n, floor: 1n * USDC })
+    expect(idleWaitOf({ ...o, hold: undefined }, V9, { ...decide(o, V9), proposal: null })).toEqual({ amount: 700_000n, floor: 1n * USDC })
   })
   test('a book that says to wait buys nothing, and says why (HB-17)', () => {
     const o = obs({ balances: bal(3_000n), vaults: vaults(7_000n), ...book(3_000n * USDC, { wait: 'DECIDE_HOLD_BOOK_WRONG', reserve: false }) })
