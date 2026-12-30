@@ -348,6 +348,8 @@ describe('it is a limit: what the pools hold after each read (SP-05)', () => {
     const both = { ...cut, buckets: [...cut.buckets, { id: 'exit-only' as const, preference: 0, exitOnly: true as const, pools: [left.name as never] }] }
     const o = account(700n, 0n, { pools: [...POOLS, left], positions: [position(WETH, 1n, 150n * USDC), position(BTC, 2n, 150n * USDC)], balances: { USDC: 0n, USDT: 0n, cbBTC: 0n, WETH: 10n ** 16n } })
     expect(sale(o, both)).toMatchObject({ proposal: { kind: 'enter_swap', pool: WETH.name }, waits: [] })
+    expect(stopValueOf(o, both)!.volatile).toBe(stopValueOf(o, cut)!.volatile)
+    expect(stopValueOf(o, cut)!.volatile).toBeGreaterThan(330n * USDC)
     // And its own token, that no other pool sells, waits there.
     const only = { ...cut, buckets: [...cut.buckets.filter((b) => !b.pools.includes(WETH.name as never)), both.buckets.at(-1)!] }
     expect(sale(o, only)).toMatchObject({ proposal: null, waits: [left.name] })
@@ -523,6 +525,7 @@ describe('where it stands is not known (SP-07): only the way out is proposed', (
   test('a vault or the TWAP of a pool with weight that was not read leaves no value; any other pool counts at its last TWAP, or not at all', () => {
     const o = account(500n, 250n)
     expect(stopValueOf({ ...o, vaults: o.vaults!.slice(1), vaultsUnread: ['vault:gtUSDCp'] }, ON)).toBeNull()
+    expect(stopValueOf({ ...o, vaultsUnread: ['vault:gtUSDCp'] }, ON)).toBeNull()
     const noTwap = (x: Observation, name: string): Observation => ({ ...x, pools: x.pools.map((p) => (p.name === name ? { ...p, twapTick: null } : p)) })
     const name = POOLS[0]!.name
     for (const last of [undefined, stopPricesOf(o)]) expect(stopValueOf(noTwap(o, WETH.name), ON, last)).toBeNull()

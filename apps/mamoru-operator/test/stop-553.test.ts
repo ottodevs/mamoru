@@ -370,6 +370,15 @@ describe('money in and out (SP-06)', () => {
   })
 
   // The limit SP-06 writes down. One that the owner makes through Mamoru takes minutes, so a read sees it empty.
+  test('all of it out, and a token whose pool had no price until now in: what is left of the high is that part, not a fall', async () => {
+    const w = world()
+    const pools = w.seen(SETTLED).pools.map((p) => (p.name === STABLES.name ? { ...p, twapTick: null } : p))
+    await w.review(SETTLED, { pools })
+    w.later()
+    const r = await w.review({}, { balances: { USDC: 0n, USDT: raw(50), cbBTC: 0n, WETH: 0n } })
+    expect([r.share, w.high]).toEqual([6000, expect.closeTo(50, 1)])
+  })
+
   test('emptied and filled again between two reads it is the same account, in any order: at 0 it waits for a person', async () => {
     for (const told of [true, false]) {
       const w = world()
@@ -537,6 +546,70 @@ describe('many small movements are never a fall (SP-06)', () => {
       expect(1 - Number(w.book.last.value) / 1e6 / w.high).toBeCloseTo(0.03, 3)
       expect(w.high).toBeCloseTo(1_000 * (1 - cost / 970), 0)
     }
+  })
+
+  test('whose operation it was: only one of the engine, that ran, between the two reads and right after the first', async () => {
+    // The owner sells half with another wallet at the end of a fall of a fifth, and it costs 1 on the way: the prices did 6 %, not the 3 %
+    // of what is left. No operation of the engine says that the sale came first.
+    const sold = { stable: 820, weth: 150, by: 0.8 }
+    const other: ((w: ReturnType<typeof world>) => void)[] = [
+      () => {},
+      (w) => w.engine(4, { state: 'failed', block: undefined }),
+      (w) => w.engine(4, { state: 'proposed', block: undefined }),
+      (w) => w.engine(4, { block: w.book.last.block }),
+      (w) => w.engine(4, { block: B0 - 5 }),
+      (w) => w.engine(4, { block: w.block + 5 }),
+    ]
+    for (const f of other) {
+      const w = world()
+      await w.review(LOOSE)
+      w.later()
+      f(w)
+      await w.review(sold)
+      expect([w.high, 1 - Number(w.book.last.value) / 1e6 / w.high]).toEqual([expect.closeTo(1_000, 3), expect.closeTo(0.06, 4)])
+    }
+    // Reads an hour apart: one that landed at once says it, up to the last second its batch has; two, when both did.
+    for (const [when, first] of [[[4], true], [[299], true], [[4, 299], true], [[4, 3_500], false], [[3_500], false]] as [number[], boolean][]) {
+      const w = world()
+      await w.review(LOOSE)
+      w.later(18_000)
+      for (const s of when) w.engine(s)
+      await w.review({ stable: 840, weth: 150, by: 0.8 })
+      // 960 either way: 3 % the prices and 1 % the cost, or all of it the prices.
+      expect(1 - Number(w.book.last.value) / 1e6 / w.high).toBeCloseTo(first ? 0.03 : 0.04, 3)
+    }
+  })
+
+  test('fees that come with a harvest to savings, or right after a deposit, are a gain and not money', async () => {
+    const under = async () => {
+      const w = world()
+      await w.review(LOOSE)
+      w.later()
+      await w.review(at)
+      w.later()
+      return w
+    }
+    const w = await under()
+    w.harvest(2)
+    await w.review({ ...at, stable: 701 })
+    // 940, less the 2 that went to savings, and 3 more.
+    expect(w.high).toBeCloseTo((1_000 * 941) / 943, 2)
+    // A harvest of a later block than this read is not in it yet.
+    const x = await under()
+    x.harvest(2).block = x.block + 5
+    await x.review(at)
+    expect(x.high).toBeCloseTo(1_000, 4)
+    x.later()
+    await x.review({ ...at, stable: 698 })
+    expect(x.high).toBeCloseTo((1_000 * 938) / 940, 2)
+    // The deposit of the last read is not one more now.
+    const y = await under()
+    y.deposit(500)
+    await y.review({ ...at, usdc: 500 })
+    const { high } = y
+    y.later()
+    await y.review({ ...at, stable: 703, usdc: 500 })
+    expect(y.high).toBeCloseTo(high, 4)
   })
 
   test('a way out that landed long after the last read that counted hides no fall', async () => {

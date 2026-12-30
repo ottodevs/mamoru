@@ -233,7 +233,8 @@ The rule is worth it in falls deeper than those (three quarters in 20 days: -12.
     by more than 15 % of the account with a floor of 85 %. In an account of 940 under a high
     of 1,000: 30 USDC in ten steps, 27 lower; 400 in a hundred, 76. At its high there is no such gap: the high goes up with it.
 - **What the account's own swaps cost is not in the fall the stop sees**, by the rule above, and the distance between the spot price a
-  sale got and the TWAP is in that cost: LABOUT. The published runs count it as a loss.
+  sale got and the TWAP is in that cost: up to 0.25 % of the account in a window of the Lab. The published runs
+  count it as a loss.
 - **What a stranger can do to it.** Nothing they send keeps it from selling, nor from buying. Up to 0.5 % of the account and 0.10 USDC
   a read it is a gain, and the case above: it costs them all of it, and the account keeps it. As the token that is falling, sent in
   the same interval as the fall, it makes the fall look larger, so the stop acts sooner.

@@ -69,7 +69,7 @@ export type StopNow = {
 }
 
 /** Everything the harvests ever put in savings, by `atBlock`. A receipt read late counts when it is read, as in the savings books. */
-export const savedBy = (ops: readonly StoredOp[], registry: Registry, atBlock: number): bigint => savingsOf(ops.filter((o) => o.opId.startsWith('eng-') && o.savingsIn), registry, { atBlock }).pending
+export const savedBy = (ops: readonly StoredOp[], registry: Registry, atBlock: number): bigint => savingsOf(ops.filter((o) => o.savingsIn), registry, { atBlock }).pending
 
 /** The USDC that came in after `block`, as the observation itself read it, but for what the account's own operations brought to the Safe. */
 function depositsSince(obs: Observation, block: number, ops: readonly StoredOp[]): bigint {
@@ -103,10 +103,9 @@ export const gainSlackOf = (value: bigint) => value / 200n + DEFAULT_MIN_ENTRY
 function holdingsOf(obs: Observation, policy: PolicyVersion): StopHoldings {
   const pools = obs.pools.filter((p) => policy.buckets.some((b) => b.pools.includes(p.name as never)))
   const tokens = new Set<string>([policy.savingsAsset, ...pools.flatMap((p) => [p.token0, p.token1])])
-  const vaults = new Set<string>(policy.buckets.flatMap((b) => b.vaults ?? []))
   return {
     balances: Object.fromEntries(Object.entries(obs.balances).flatMap(([t, x]) => (x && tokens.has(t) ? [[t, x.toString()]] : []))),
-    vaults: Object.fromEntries((obs.vaults ?? []).flatMap((v) => (vaults.has(v.name) ? [[v.name, v.assets.toString()]] : []))),
+    vaults: Object.fromEntries((obs.vaults ?? []).map((v) => [v.name, v.assets.toString()])),
     positions: obs.positions.flatMap((p) => (p.pool && pools.some((x) => x.name === p.pool) && (p.liquidity || p.collectable0 || p.collectable1) ? [{ pool: p.pool, ticks: [p.tickLower, p.tickUpper], liquidity: p.liquidity.toString(), owed: [p.collectable0.toString(), p.collectable1.toString()], managed: p.managed }] : [])),
   }
 }
