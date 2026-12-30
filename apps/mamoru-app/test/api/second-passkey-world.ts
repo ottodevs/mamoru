@@ -123,7 +123,12 @@ export function world(o: { providers?: number; env?: Record<string, string> } = 
       if (isAddressEqual(to, MULTICALL3) && data === encodeFunctionData({ abi: multicallAbi, functionName: 'getBlockNumber' })) return encodeFunctionResult({ abi: multicallAbi, functionName: 'getBlockNumber', result: BigInt(block) })
       if (isAddressEqual(to, MULTICALL3)) return encodeFunctionResult({ abi: multicallAbi, functionName: 'getChainId', result: BigInt(id) })
       if (isAddressEqual(to, SIGNER_FACTORY)) return safe?.factory === false || noFactory.has(id) ? '0x' : encodeFunctionResult({ abi: signerFactoryAbi, functionName: 'SINGLETON', result: SIGNER_SINGLETON })
-      if (sessions && isAddressEqual(to, address('SmartSession', baseRegistry) as Address)) return encodeFunctionResult({ abi: smartSessionV4Abi, functionName: 'getPermissionIDs', result: sessions })
+      if (sessions && isAddressEqual(to, address('SmartSession', baseRegistry) as Address)) {
+        const { functionName } = decodeFunctionData({ abi: smartSessionV4Abi, data })
+        // Each session is on V3 (stop-reads.ts asks once V5 is in the registry too).
+        if (functionName === 'getActionPolicies') return encodeFunctionResult({ abi: smartSessionV4Abi, functionName, result: [address('MamoruActionPolicyV3', baseRegistry) as Address] })
+        return encodeFunctionResult({ abi: smartSessionV4Abi, functionName: 'getPermissionIDs', result: sessions })
+      }
       if (isAddressEqual(to, address('MamoruActionPolicyV3', baseRegistry) as Address)) return encodeFunctionResult({ abi: mamoruActionPolicyV2Abi, functionName: 'isPaused', result: paused })
       // Only the account's own Safe has code; any other address answers like an empty one.
       if (!owners || (homeAddress && !isAddressEqual(to, homeAddress) && !elsewhere.has(to.toLowerCase()))) return '0x'
