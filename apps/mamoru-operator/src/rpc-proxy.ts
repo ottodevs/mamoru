@@ -763,11 +763,11 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
     }
   }
   /** otto/mamoru#608: a history range `component` did not ask of `url`: counted, and said once per window in the journal. */
-  const noteCapped = (component: Component, url: string, why: Exclude<HistoryTake, 'ok'>, now: number) => {
-    const label = labelOf(url)
+  const noteCapped = (component: Component, p: LogProvider, why: Exclude<HistoryTake, 'ok'>, now: number) => {
+    const label = labelOf(p.url)
     if (metrics && typeof metrics.recordHistoryCapped === 'function') safeMetrics(() => metrics.recordHistoryCapped(component, label))
     if (historyCap!.firstCapped(component, label, now))
-      console.log(`[rpc] ${proxyName}: history reads of ${component} capped on ${label} (${historyCap!.requests} requests a window${why === 'too_wide' ? `; a range wider than that is never read from it` : `, until ${new Date(historyCap!.until(now)).toISOString()}`}); refused, never answered empty`)
+      console.log(`[rpc] ${proxyName}: history reads of ${component} capped on ${label} (${historyCap!.most(component, p.logRange)} requests a window${why === 'too_wide' ? `; a range wider than that is never read from it` : `, until ${new Date(historyCap!.until(now)).toISOString()}`}); refused, never answered empty`)
   }
   /** otto/mamoru#420: each provider's standing in its budget; none when unknown, and a counter that throws never stops a read. */
   const standingOf = (url: string, now: number): BudgetLeft | null => {
@@ -1291,7 +1291,7 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
     // order would not have accepted there. Nothing asked: refused, -32002. Providers asked before it: their own error.
     const component = caller.getStore() ?? 'unlabelled'
     const capAt = Date.now()
-    let stopped: { label: string; why: Exclude<HistoryTake, 'ok'>; n: bigint; at: number } | null = null
+    let stopped: { label: string; why: Exclude<HistoryTake, 'ok'>; n: bigint; most: number; at: number } | null = null
     const tried = new Set<string>()
     for (const [k, x] of (probing ? order : [...order, ...order]).entries()) {
       const { p } = x
@@ -1305,11 +1305,11 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
         // Charged on every pass: each is that many requests.
         if (!(local && p.url === upstream) && historyCap?.binds(component, x.n, () => quotaBound(p.url, capAt))) {
           const now = Date.now()
-          const took = historyCap.take(component, label, x.n, now)
+          const took = historyCap.take(component, label, x.n, p.logRange, now)
           if (took !== 'ok') {
             // A second pass that stops at a provider already asked on the first is not a range the cap kept from it.
-            if (!tried.has(p.url)) noteCapped(component, p.url, took, now)
-            stopped = { label, why: took, n: x.n, at: now }
+            if (!tried.has(p.url)) noteCapped(component, p, took, now)
+            stopped = { label, why: took, n: x.n, most: historyCap.most(component, p.logRange), at: now }
             break
           }
         }
@@ -1326,10 +1326,10 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
       }
     }
     if (stopped && tried.size === 0) {
-      const { label, why, n, at } = stopped
+      const { label, why, n, most, at } = stopped
       const message =
         why === 'too_wide'
-          ? `eth_getLogs: ${HISTORY_CAPPED} for ${component} on ${label}: ${n} requests, ${HISTORY_TOO_WIDE} of ${historyCap!.requests}; never read from it`
+          ? `eth_getLogs: ${HISTORY_CAPPED} for ${component} on ${label}: ${n} requests, ${HISTORY_TOO_WIDE} of ${most}; never read from it`
           : `eth_getLogs: ${HISTORY_CAPPED} for ${component} on ${label} until ${new Date(historyCap!.until(at)).toISOString()}: not read, ask again then`
       // -32002 (resource unavailable), not 429: a client asking again at once (viem retries a 429) finds the window spent.
       throw Object.assign(new Error(message), { rpc: { code: HISTORY_CAPPED_CODE, message } })

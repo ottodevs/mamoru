@@ -10,10 +10,12 @@
 // later final block, and two of the operator's trusted providers, each asked on its own, have what it rests on: the block
 // and the receipt, or the counts at the ends of the search. The final block of a pass is the lower of theirs.
 
+import { blocksIn, isChainId } from '@mamoru/domain'
 import { concat, encodeFunctionData, formatLog, isAddressEqual, isHash, keccak256, numberToHex, parseAbiItem, parseEventLogs, stringToHex, TransactionReceiptNotFoundError, zeroAddress, type Address, type Hex, type Log, type PublicClient, type RpcLog } from 'viem'
 import { address, entryPointV07Abi, nonfungiblePositionManagerAbi, type Registry } from '@mamoru/registry'
 import type { OpRecord } from '@mamoru/scenarios/driver/journal.ts'
 import { historyCapped, historyTooWide } from './history-cap.ts'
+import { scoped } from './rpc-scope.ts'
 import type { StoredOp } from './state.ts'
 
 const USER_OPERATION_EVENT = parseAbiItem('event UserOperationEvent(bytes32 indexed userOpHash, address indexed sender, address indexed paymaster, uint256 nonce, bool success, uint256 actualGasCost, uint256 actualGasUsed)')
@@ -35,10 +37,15 @@ const LOST_WAIT_MS = 86_400_000
 export const STRANDED_PAGE_BLOCKS: Readonly<Record<number, bigint>> = { 8453: 100_000n, 143: 1_000_000n }
 /**
  * The narrowest page. One that fails is asked again ten times narrower, down to this: with HyperSync away the cap refuses a wide
- * one for ever, and a node may serve in parts what it refuses whole. At 10,000 blocks a node of 1,000 a request reads 40,000 of
- * Monad an hour under the cap, and the chain makes 12,000.
+ * one for ever, and a node may serve in parts what it refuses whole. Whatever a node serves in a request, an hour of it under the
+ * cap at one of these widths is more than the chain makes (history-cap.ts, `most`).
  */
 const LEAST_PAGE = 1_000n
+/**
+ * The last blocks of a search, whose reads are a purpose of their own under the cap (`stranded_near`): four hours of the chain. An
+ * op signed two hours ago is found in them, whatever another one, signed weeks ago, still has to read.
+ */
+const NEAR_SECONDS = 14_400n
 /** How close to the time an op was signed its search begins, in blocks: each halving is one block header. */
 const START_WITHIN = 10_000n
 /**
@@ -251,6 +258,7 @@ export async function strandedVerdict(p: Asked): Promise<Verdict> {
     return unknown(not === undefined ? why : `${why}; first count not confirmed by two providers: ${not}`)
   }
   let chunk = STRANDED_PAGE_BLOCKS[p.chainId] ?? LEAST_PAGE
+  const near = isChainId(p.chainId) ? blocksIn(p.chainId, NEAR_SECONDS) : 0n
   const since = p.since || 1n
   const stored = Date.parse(row.updatedAt)
   // The time of a row moves with each change of its code: it is when it was signed only while it still says so.
@@ -317,7 +325,8 @@ export async function strandedVerdict(p: Asked): Promise<Verdict> {
         p.pages.left--
         const stop = firstFinal !== undefined && done.to < firstFinal ? firstFinal : view.number
         const next = { to: done.to + chunk < stop ? done.to + chunk : stop, lanes: { ...done.lanes }, logs: done.logs }
-        const page = await client.getLogs({ address: entryPoint, event: USER_OPERATION_EVENT, args: { sender: p.account }, fromBlock: done.to + 1n, toBlock: next.to, strict: true }).catch((e) => {
+        const read = () => client.getLogs({ address: entryPoint, event: USER_OPERATION_EVENT, args: { sender: p.account }, fromBlock: done.to + 1n, toBlock: next.to, strict: true })
+        const page = await (view.number - done.to <= near ? scoped('stranded_near', read) : read()).catch((e) => {
           // A provider's hour is spent: the next one takes this same page.
           if (next.to - done.to <= LEAST_PAGE || (historyCapped(e) && !historyTooWide(e))) throw e
           chunk = (next.to - done.to) / 10n > LEAST_PAGE ? (next.to - done.to) / 10n : LEAST_PAGE
@@ -343,7 +352,7 @@ export async function strandedVerdict(p: Asked): Promise<Verdict> {
     } catch (e) {
       if (!(e instanceof Lost)) await keep()
       // Not a read that failed: the search goes on when there is room for it.
-      if (historyCapped(e)) return { waits: 'for a provider with room for its next blocks under the history cap' }
+      if (historyCapped(e) && !historyTooWide(e)) return { waits: 'for a provider with room for its next blocks under the history cap' }
       throw e
     }
     await keep()

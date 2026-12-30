@@ -419,18 +419,25 @@ describe('the search (point 3)', () => {
     expect(time(from)).toBeLessThanOrEqual(BigInt(signed) - 3_600n)
     expect(from).toBeGreaterThan(900_000n - 1_800n - 10_000n)
   })
-  test('its reads are its own purpose, whoever asks for the pass: the cap on its history holds all of them', async () => {
-    const { w, sent } = long(2)
+  test('its reads are its own purpose, whoever asks for the pass, and its last four hours of blocks another one: the cap holds both apart', async () => {
+    const { w, sent } = long(0.6)
     sent.step = 'vault_deposit'
-    const purposes = new Set<string | undefined>()
-    const c = w.op.client as unknown as Record<'getLogs' | 'getBlock' | 'request', (q: unknown) => Promise<unknown>>
+    const [purposes, pages] = [new Set<string | undefined>(), [] as [string | undefined, bigint][]]
+    const c = w.op.client as unknown as Record<'getLogs' | 'getBlock' | 'request', (q: { fromBlock?: bigint; toBlock?: bigint }) => Promise<unknown>>
     for (const m of ['getLogs', 'getBlock', 'request'] as const) {
       const read = c[m]
-      c[m] = (q) => (purposes.add(currentScope()), read(q))
+      c[m] = async (q) => {
+        if (m !== 'getLogs') return (purposes.add(currentScope()), read(q))
+        pages.push([currentScope(), w.chain.final - q.fromBlock! + 1n])
+        if (q.toBlock! - q.fromBlock! >= 10_000n) throw new Error('block range is too wide')
+        return read(q)
+      }
     }
     for (const asker of ['http', 'operator'] as const) await scoped(asker, () => w.look())
-    expect(w.chain.pages.length).toBeGreaterThan(0)
     expect([...purposes]).toEqual(['stranded'])
+    expect(new Set(pages.map(([p]) => p))).toEqual(new Set(['stranded', 'stranded_near']))
+    // By all that is left to read when a page is asked for: a narrow one of an old search is not of the last blocks.
+    for (const [purpose, left] of pages) expect(purpose).toBe(left <= 72_000n ? 'stranded_near' : 'stranded')
   })
   test('a page that fails leaves the ones before it searched', async () => {
     const { w, sent } = long(2)
@@ -470,7 +477,9 @@ describe('the search (point 3)', () => {
   })
   test('one refused because the hour is spent is not asked again in that pass, nor one of 1,000 blocks', async () => {
     const spent = Object.assign(new Error(`${HISTORY_CAPPED} for stranded on infura.io until 12:00`), { code: HISTORY_CAPPED_CODE })
-    for (const [e, asked] of [[spent, 1], [new Error('no provider'), 3]] as const) {
+    // One that no later hour takes either is no wait.
+    const wide = Object.assign(new Error(`${HISTORY_CAPPED}: ${HISTORY_TOO_WIDE}`), { code: HISTORY_CAPPED_CODE })
+    for (const [e, asked] of [[spent, 1], [wide, 3], [new Error('no provider'), 3]] as const) {
       const { w, sent } = long(2)
       const c = w.op.client as { getLogs: (q: { fromBlock: bigint; toBlock: bigint }) => Promise<unknown> }
       const spans: bigint[] = []

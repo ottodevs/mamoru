@@ -7,8 +7,10 @@
 // - The search for what became of a lost engine op (`stranded`, stranded.ts), on Base's and on Monad's main proxy, and on
 //   every provider there, with a quota or not. On 29 Dec it read 25 million blocks of Base 10,000 at a time: 34,000
 //   requests in two hours, and Infura's day was spent. It can wait: a refused page leaves the search where it was. It
-//   narrows a page that is refused, so its ranges that are no history are counted too, NEAR_CAP_REQUESTS an hour, apart: the
-//   last blocks of a withdrawal that waits are never behind an old search, and no narrowing steps around the cap.
+//   narrows a page that is refused, so each of its ranges is counted, history or not. And an account waits for it, so it
+//   has to end: on a node of short ranges its hour is what reads twice the blocks the chain makes in one, when that is
+//   more (at 100 a request, 360 on Base and 240 on Monad), and the setting only raises it. Its last hours of blocks
+//   (`stranded_near`) have a count of their own: an owner who withdraws now is not behind what an old search spent.
 // - The principal scan, on Base's main proxy only, on a provider with a quota: fixed 500k-block windows (principal-scan.ts SCAN_WINDOW_BLOCKS), 50
 //   requests each on Infura's 10,000, never narrowed on a refusal. Engine reviews, owner operations, reconciliation,
 //   bridges and every other decision or action path are never capped (an engine's closing read after a catch-up is
@@ -26,15 +28,13 @@
 // keeps its window and asks again at its next run. At the default cap a 500k-block window is wider than the whole window
 // (`too_wide`): the scan never reads one from Infura, and without HyperSync it waits (it is off by default,
 // MAMORU_PRINCIPAL_SCAN).
-import { BASE_CHAIN, MONAD_CHAIN } from '@mamoru/domain'
+import { BASE_CHAIN, blocksIn, MONAD_CHAIN } from '@mamoru/domain'
 import type { Component } from './metrics.ts'
 
 /** A range is history for a provider when it takes that provider more requests than this (TRUSTED_LOG_MAX_REQUESTS, #367). */
 export const HISTORY_RANGE_REQUESTS = 4n
 /** Requests a provider with a quota may spend on history per purpose per window, by default (MAMORU_HISTORY_CAP). */
 export const HISTORY_CAP_REQUESTS = 40
-/** And on ranges that are no history, for a purpose capped on every provider. Fixed: at MAMORU_HISTORY_CAP=0 it is all it has. */
-export const NEAR_CAP_REQUESTS = 40
 /** The window the cap counts in: a clock hour. */
 export const HISTORY_CAP_WINDOW_MS = 3_600_000
 /** The words every capped refusal carries. */
@@ -53,11 +53,12 @@ export const HISTORY_CAPPED_CODE = -32002
  */
 export type HistoryPurposes = Readonly<Record<string, 'quota' | 'every'>>
 export const HISTORY_PURPOSES: Readonly<Record<number, HistoryPurposes>> = {
-  [BASE_CHAIN.chainId]: { principal: 'quota', stranded: 'every' },
-  [MONAD_CHAIN.chainId]: { stranded: 'every' },
+  [BASE_CHAIN.chainId]: { principal: 'quota', stranded: 'every', stranded_near: 'every' },
+  [MONAD_CHAIN.chainId]: { stranded: 'every', stranded_near: 'every' },
 }
 
-export type HistoryCapConfig = { requests: number; purposes: HistoryPurposes; windowMs?: number }
+/** `hourBlocks`: the blocks the chain makes in an hour. */
+export type HistoryCapConfig = { requests: number; purposes: HistoryPurposes; hourBlocks?: number; windowMs?: number }
 export type HistoryTake = 'ok' | 'spent' | 'too_wide'
 
 /** Whether a range that takes a provider `requests` requests is history for it. */
@@ -80,7 +81,7 @@ export function historyCapFromEnv(env: Record<string, string | undefined> = proc
 /** The cap of the main proxy on `chainId`: Base and Monad (MAMORU_HISTORY_CAP read and checked there); null on any other chain. */
 export function historyCapFor(chainId: number, env: Record<string, string | undefined> = process.env): HistoryCapConfig | null {
   const purposes = HISTORY_PURPOSES[chainId]
-  return purposes ? { requests: historyCapFromEnv(env), purposes } : null
+  return purposes ? { requests: historyCapFromEnv(env), purposes, hourBlocks: Number(blocksIn(chainId, 3_600n)) } : null
 }
 
 /** The chain of an error: a JSON-RPC error object, or a client error wrapping one at any depth. */
@@ -108,12 +109,14 @@ export class HistoryCap {
   readonly requests: number
   readonly windowMs: number
   readonly purposes: HistoryPurposes
+  private readonly hourBlocks: number
   private readonly used = new Map<string, { window: number; n: bigint; told: boolean }>()
 
   constructor(cfg: HistoryCapConfig) {
     if (!Number.isSafeInteger(cfg.requests) || cfg.requests < 0) throw new Error('the history cap must be a whole number of requests')
     this.requests = cfg.requests
     this.purposes = cfg.purposes
+    this.hourBlocks = cfg.hourBlocks ?? 0
     this.windowMs = cfg.windowMs !== undefined && cfg.windowMs > 0 ? cfg.windowMs : HISTORY_CAP_WINDOW_MS
   }
 
@@ -132,11 +135,17 @@ export class HistoryCap {
     return e
   }
 
-  /** Spends `n` requests of `component` on `provider`, history or not, when they fit; otherwise spends nothing and says why. */
-  take(component: Component, provider: string, n: bigint, now: number = Date.now()): HistoryTake {
-    const most = BigInt(isHistory(n) ? this.requests : NEAR_CAP_REQUESTS)
+  /** The requests of `component` a window holds, on a provider that serves `range` blocks in one. */
+  most(component: Component, range: number): number {
+    if (this.purposes[component] !== 'every') return this.requests
+    return Math.max(this.requests, HISTORY_CAP_REQUESTS, Math.ceil((2 * this.hourBlocks) / range))
+  }
+
+  /** Spends `n` requests of `component` on `provider` when they fit; otherwise spends nothing and says why. */
+  take(component: Component, provider: string, n: bigint, range: number, now: number = Date.now()): HistoryTake {
+    const most = BigInt(this.most(component, range))
     if (n > most) return 'too_wide'
-    const e = this.entry(component, isHistory(n) ? provider : `${provider} near`, now)
+    const e = this.entry(component, provider, now)
     if (e.n + n > most) return 'spent'
     e.n += n
     return 'ok'
