@@ -274,44 +274,51 @@ describe('a Safe that left', () => {
     w.cover(db, 143, 'monad-u1', 9000, 6000)
     expect((await series(db, LATER)).status).toBe('complete')
   })
-  test('the excuse is not given while a transfer towards the emptied chain is not minted at or before the block read, or when the transfers are unknown', async () => {
-    const emptied = () => {
-      const db = seed()
-      funded(db)
-      inOrder(db, { ...X2, total: 100 })
-      w.day(db, 143, 'monad-u1', DM, 40 * USDC, 7000, 7010)
-      w.flow(db, 143, 'monad-u1', 'in:m', 'in', unix(DM, '09:00'), 40)
-      w.flow(db, 143, 'monad-u1', 'out:m', 'out', unix(D0, '08:57'), 40)
-      w.latest(db, 143, 'monad-u1', 9000, iso(D0, '09:00'), 0, iso(D0, '09:01'))
-      w.day(db, 143, 'monad-u1', D0, 0, 8000, 9000)
-      w.cover(db, 143, 'monad-u1', 9000, 6000)
-      return db
-    }
-    // Base to Monad: a transfer that Monad has not minted yet (burned on Base, minted after the block its read holds, or not at all): a mint and its withdrawal
-    // inside one read would be excused with the burn already out of Base: a false gain.
-    for (const [state, minted] of [['burned', null], ['minted', 9500]] as const) {
-      const db = emptied()
-      bridgeRow(db, 'b-out', 'out', 40, state, 450, minted)
-      expect((await series(db, LATER)).status).toBe('partial')
-    }
-    // Home to an empty Base: the Base chain is the empty one, towards it a transfer not minted at or before its block.
-    const home = seed()
-    funded(home)
-    w.day(home, 8453, 'base-u1', D0, 0, 400, 500)
-    w.flow(home, 8453, 'base-u1', 'out:b', 'out', unix(D0, '08:57'), 100)
-    w.latest(home, 8453, 'base-u1', 500, iso(D0, '09:00'), 0, iso(D0, '09:01'))
-    w.cover(home, 8453, 'base-u1', 500)
-    bridgeRow(home, 'b-home', 'home', 40, 'burned', 8700, null)
-    expect((await series(home, LATER)).status).toBe('partial')
-    // The same emptied network with its transfers minted at or before the block read, and with no transfer at all, keeps the figure.
-    const done = emptied()
-    bridgeRow(done, 'b-old', 'out', 40, 'minted', 450, 7000)
+  /** An emptied Monad whose last read (09:00, block 9000) holds 0 after a withdrawal at 08:57; Base whole. */
+  const emptiedMonad = () => {
+    const db = seed()
+    funded(db)
+    inOrder(db, { ...X2, total: 100 })
+    w.day(db, 143, 'monad-u1', DM, 40 * USDC, 7000, 7010)
+    w.flow(db, 143, 'monad-u1', 'in:m', 'in', unix(DM, '09:00'), 40)
+    w.flow(db, 143, 'monad-u1', 'out:m', 'out', unix(D0, '08:57'), 40)
+    w.latest(db, 143, 'monad-u1', 9000, iso(D0, '09:00'), 0, iso(D0, '09:01'))
+    w.day(db, 143, 'monad-u1', D0, 0, 8000, 9000)
+    w.cover(db, 143, 'monad-u1', 9000, 6000)
+    return db
+  }
+  // A mint and the withdrawal of it inside one read would be excused with the burn already out of the other chain: a false gain. So no excuse while a
+  // transfer towards the empty chain is not minted at or before the block its read holds, or when the transfers are unknown.
+  test('no excuse: Base to Monad, burned and not minted yet', async () => {
+    const db = emptiedMonad()
+    bridgeRow(db, 'b-out', 'out', 40, 'burned', 450, null)
+    expect((await series(db, LATER)).status).toBe('partial')
+  })
+  test('no excuse: Base to Monad, minted after the block Monad\'s read holds (9001)', async () => {
+    const db = emptiedMonad()
+    bridgeRow(db, 'b-out', 'out', 40, 'minted', 450, 9001)
+    expect((await series(db, LATER)).status).toBe('partial')
+  })
+  test('no excuse: home to an empty Base, burned and not minted yet', async () => {
+    const db = seed()
+    funded(db)
+    w.day(db, 8453, 'base-u1', D0, 0, 400, 500)
+    w.flow(db, 8453, 'base-u1', 'out:b', 'out', unix(D0, '08:57'), 100)
+    w.latest(db, 8453, 'base-u1', 500, iso(D0, '09:00'), 0, iso(D0, '09:01'))
+    w.cover(db, 8453, 'base-u1', 500)
+    bridgeRow(db, 'b-home', 'home', 40, 'burned', 8700, null)
+    expect((await series(db, LATER)).status).toBe('partial')
+  })
+  test('no excuse: the transfers cannot be read', async () => {
+    const db = emptiedMonad()
+    db.raw.exec('DROP TABLE yield_ledger_bridges')
+    expect((await series(db, LATER)).status).toBe('partial')
+  })
+  test('the excuse stands with no transfer towards the chain, and with one minted at or before the block read (9000)', async () => {
+    expect((await series(emptiedMonad(), LATER)).status).toBe('complete')
+    const done = emptiedMonad()
+    bridgeRow(done, 'b-old', 'out', 40, 'minted', 450, 9000)
     expect((await series(done, LATER)).status).toBe('complete')
-    expect((await series(emptied(), LATER)).status).toBe('complete')
-    // Unknown transfers (the table cannot be read): no excuse.
-    const unknown = emptied()
-    unknown.raw.exec('DROP TABLE yield_ledger_bridges')
-    expect((await series(unknown, LATER)).status).toBe('partial')
   })
   test('a deposit into that emptied Safe after its last read, dust with a deposit inside the span, and a stale day row are still refused', async () => {
     const make = () => {
@@ -360,6 +367,13 @@ describe('a Safe that left', () => {
     w.latest(db, 143, 'monad-u1', 9000, iso(D0, '08:00'), 40 * USDC, iso(D0, '17:59')) // fresh now
     expect((await series(db)).wait).toBe('movement')
   })
+  test('no movement wait when the transfers cannot be read (the excuse and the wait both lean on them)', async () => {
+    const db = seed()
+    inOrder(db, Y)
+    expect((await series(db)).wait).toBe('movement')
+    db.raw.exec('DROP TABLE yield_ledger_bridges')
+    expect((await series(db)).wait).toBeUndefined()
+  })
   test('a cover behind waits only when the chain the reason names is fresh: the stale named chain does not wait, the fresh one does', async () => {
     const make = (monadWritten: string) => {
       const db = seed()
@@ -397,7 +411,7 @@ describe('a Safe that left', () => {
     expect((await series(behind)).wait).toBe('cover-behind')
   })
   test('a mint dated inside the span whose block is at or before the read is not refused (a mint is compared by its block)', async () => {
-    const make = (mintT: string) => {
+    const make = (mintT: string, mintBlock = 7000) => {
       const db = seed()
       const bridge = (id: string, direction: 'out' | 'home', usdc: number, burnBlock: number, burnAt: string | null, mintedBlock: number) => db.raw.exec(`INSERT INTO yield_ledger_bridges (id, direction, account_key, env, amount_usdc, state, burn_block, burn_at, minted_block, minted_at, updated_at) VALUES ('${id}', '${direction}', 'base-u1', 'prod', ${usdc * USDC}, 'minted', ${burnBlock}, ${burnAt === null ? 'NULL' : `'${burnAt}'`}, ${mintedBlock}, NULL, '2026-11-05T12:00:00.000Z')`)
       w.day(db, 8453, 'base-u1', '2026-11-04', 1000 * USDC, 100, 110)
@@ -413,11 +427,13 @@ describe('a Safe that left', () => {
       const cover = (chain: number, key: string, from: number, through: number, mint: { block: number; t: number }) => db.raw.exec(`INSERT OR REPLACE INTO account_flow_cover (chain_id, account_key, from_block, through_block, open_json, mints_json, updated_at) VALUES (${chain}, '${key}', ${from}, ${through}, '[]', '[{"block":${mint.block},"t":${mint.t},"usdc":"${400 * USDC}"}]', '${iso(D0, '17:56')}')`)
       cover(8453, 'base-u1', 50, 700, { block: 605, t: unix(D0, '10:30') })
       // Monad's cover is vouched past its read (9000): its mint (block 7000) is dated by `mintT`, inside the span before the read at 09:00 or long before it.
-      cover(143, 'monad-u1', 6000, 12000, { block: 7000, t: unix(D0, mintT) })
+      cover(143, 'monad-u1', 6000, 12000, { block: mintBlock, t: unix(D0, mintT) })
       return db
     }
     expect((await series(make('08:58'))).status).toBe('complete') // inside the span, its block 7000 is before the read at 9000
     expect((await series(make('05:00'))).status).toBe('complete')
+    // A mint in a block after the read (9001), dated long before it: compared by its block, it is after the read.
+    expect((await series(make('05:00', 9001))).status).toBe('partial')
   })
   test('no Safes at all: the answer at once, with no batch of nothing', async () => {
     const db = seed()
@@ -442,16 +458,26 @@ describe('a Safe that left', () => {
 })
 
 describe('a reader paused across a commit', () => {
-  /** Runs `commit` when the reader starts the n-th read of flows (after its day rows and latest rows, before its cover: two sleeves, two reads an attempt), and counts those reads. */
+  /** Runs `commit` when the n-th read of flows runs (after its day rows and latest rows, before its cover: two sleeves, two reads an attempt), and counts those reads. */
   function pausing(db: Db, commit: (n: number) => void, at: number[]) {
     const reads = { n: 0 }
     const prepare = db.prepare
     db.prepare = (sql: string) => {
-      if (/FROM account_flows WHERE chain_id = \? AND account_key = \? ORDER BY/.test(sql)) {
-        reads.n++
-        if (at.includes(reads.n)) commit(reads.n)
+      const st = prepare(sql)
+      if (!/FROM account_flows WHERE chain_id = \? AND account_key = \? ORDER BY/.test(sql)) return st
+      const bind = st.bind.bind(st)
+      st.bind = (...v) => {
+        const b = bind(...v)
+        const all = b.all.bind(b)
+        // The commit lands when the select RUNS (the reader is paused between its statements), and the count is of those runs.
+        b.all = (async () => {
+          reads.n++
+          if (at.includes(reads.n)) commit(reads.n)
+          return all()
+        }) as typeof b.all
+        return b
       }
-      return prepare(sql)
+      return st
     }
     return reads
   }

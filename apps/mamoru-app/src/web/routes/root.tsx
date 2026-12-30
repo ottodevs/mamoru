@@ -79,7 +79,8 @@ export async function afterForeignLockChange(qc: QueryClient, change: ForeignLoc
     dropAccountReads(qc, [queryKeys.session[0], queryKeys.config[0]])
     return
   }
-  await qc.cancelQueries()
+  // The reads that are dropped are cancelled; the session and config reads, which are kept, finish (the first config read must not be left cancelled).
+  await cancelAccountReads(qc, [queryKeys.session[0], queryKeys.config[0]])
   dropAccountReads(qc, [queryKeys.session[0], queryKeys.config[0]])
   // Reset, not remove: the mounted session reader goes back to "not read yet" (nothing paints) and reads again.
   await qc.resetQueries({ queryKey: queryKeys.session })

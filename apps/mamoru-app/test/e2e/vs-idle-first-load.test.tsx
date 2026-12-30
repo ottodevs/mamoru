@@ -374,6 +374,16 @@ describe('what the page keeps of vs-idle leaves with the cache', () => {
     expect(ours(qc)).toHaveLength(0)
   })
 
+  test('another tab unlocks while the first config read is on its way: it finishes (not left cancelled)', async () => {
+    const qc = new QueryClient()
+    let config!: (x: unknown) => void
+    const configRead = qc.fetchQuery({ queryKey: ['config'], queryFn: () => new Promise((r) => (config = r)) })
+    await new Promise((r) => setTimeout(r, 5))
+    await afterForeignLockChange(qc, 'unlocked')
+    config({ envHint: null })
+    expect(await configRead).toEqual({ envHint: null })
+  })
+
   test('another tab locks while the first session and config reads are on their way: they finish (the tab ends in the lock screen, not blank), the vs-idle read is cancelled', async () => {
     const qc = new QueryClient()
     let session!: (x: unknown) => void
