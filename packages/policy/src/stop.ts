@@ -1,4 +1,4 @@
-// otto/mamoru#553 (spec 021): who may have the automatic stop, which one runs, and what a change of it does.
+// otto/mamoru#553 (spec 023): who may have the automatic stop, which one runs, and what a change of it does.
 import { canonical } from './canonical.ts'
 import type { PolicyVersion, Stop } from './types.ts'
 
@@ -18,7 +18,7 @@ export const STOP_BOUNDS = {
 export const STOP_SLACK_BPS = 500
 
 /**
- * otto/mamoru#553 (spec 021 SP-01): whether a strategy may have the automatic stop. `refused`: never, whatever a setting
+ * otto/mamoru#553 (spec 023 SP-01): whether a strategy may have the automatic stop. `refused`: never, whatever a setting
  * says. `admitted`: it has none of its own and the engine setting `stop` may give it one. A `Stop`: it has that one, unless
  * the setting says another or none.
  */

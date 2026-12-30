@@ -1,4 +1,4 @@
-// otto/mamoru#553 (spec 021 SP-10): "off is identical" against the code of main, not against this branch with the stop left out.
+// otto/mamoru#553 (spec 023 SP-10): "off is identical" against the code of main, not against this branch with the stop left out.
 // The same seeded inputs go through the code of the tree it is given; two trees that print the same lines behave the same.
 //   git archive origin/main | tar -x -C <dir>     (with its packages/*/node_modules and apps/*/node_modules)
 //   diff <(bun off-against-main.ts <dir>) <(bun off-against-main.ts <this tree>)

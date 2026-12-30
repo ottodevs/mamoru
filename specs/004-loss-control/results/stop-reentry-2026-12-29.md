@@ -3,7 +3,7 @@
 Question: an account that the automatic stop took out of the volatile pools, with its high fixed, stays in Stable. Which
 rule should bring it back, and is the stop with that rule better than no stop?
 
-These are the numbers of the code as it is now (spec 021 r3). The first version of the rule sold in another way and was
+These are the numbers of the code as it is now (spec 023 r3). The first version of the rule sold in another way and was
 measured too: "Before and after" has both.
 
 ## Answer

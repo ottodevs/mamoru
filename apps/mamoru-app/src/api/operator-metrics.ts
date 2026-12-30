@@ -50,7 +50,7 @@ export type AuthorizationWire = {
   deactivated: string | null
   /** otto/mamoru#617 (spec 019 ST-08): null from an operator that reads no choices, or an older one. */
   strategy: StrategyReportWire | null
-  /** otto/mamoru#553 (spec 021 SP-09): null from an older operator, which says nothing of it. */
+  /** otto/mamoru#553 (spec 023 SP-09): null from an older operator, which says nothing of it. */
   stop: StopReportWire | null
 }
 

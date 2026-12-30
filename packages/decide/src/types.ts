@@ -104,7 +104,7 @@ export type Observation = {
    */
   hold?: { left: { window: bigint; total: bigint }; due?: bigint | null; coming?: bigint; reserve?: boolean; wait?: ReasonCode }
   /**
-   * otto/mamoru#553 (spec 021 SP-05): under a policy with `stop`, the part of the volatile weight in force (bps), and whether
+   * otto/mamoru#553 (spec 023 SP-05): under a policy with `stop`, the part of the volatile weight in force (bps), and whether
    * the pools are being sold down to it (`stopStep`). Absent there: not known, and only the way out may be proposed (`stopUnread`).
    * `only`: the account holds more than is known to be its own, so besides the way out only that sale may be.
    */

@@ -1,4 +1,4 @@
-// otto/mamoru#553 (spec 021): the automatic stop of a strategy that has one (`policy.stop`). Pure: the operator and the Lab
+// otto/mamoru#553 (spec 023): the automatic stop of a strategy that has one (`policy.stop`). Pure: the operator and the Lab
 // keep the state and call `stopStep` at every review; `decide` reads only what it gives (`Observation.stop`).
 import { preferenceTotal, STOP_SLACK_BPS, type PolicyVersion, type Stop } from '@mamoru/policy'
 import { sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'

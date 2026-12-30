@@ -70,7 +70,7 @@ export type EngineSettings = {
    */
   exposure?: { volatileBps: number }
   /**
-   * otto/mamoru#553 (spec 021 SP-02): the automatic stop of the accounts whose strategy admits one (`STRATEGY_STOP`, which
+   * otto/mamoru#553 (spec 023 SP-02): the automatic stop of the accounts whose strategy admits one (`STRATEGY_STOP`, which
    * decides: this never gives one to a strategy that refuses it). The volatile buckets hold at most `multiplier` times what
    * the account has over `floorBps` of its high; `reentry` says how it gets back in. `null`: none, also where the strategy
    * has its own. Absent = what the strategy says, none for any today, so older versions keep their hash.

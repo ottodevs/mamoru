@@ -232,7 +232,7 @@ export type AccountState = RecoverySlot & {
   savingsCuts?: SavingsCuts
   /** otto/mamoru#618 (spec 020): what is left to buy of the token its policy holds (hold-book.ts). Absent: never on such a policy. */
   holdBook?: HoldBook
-  /** otto/mamoru#553 (spec 021): what the account's automatic stop keeps while it is on (stop-book.ts). Absent: it has none. */
+  /** otto/mamoru#553 (spec 023): what the account's automatic stop keeps while it is on (stop-book.ts). Absent: it has none. */
   stop?: StopAccount
   /** Spec 006: the cap (base units) the account's current grants were sized for, from its last confirmed activation or renewal. Absent: LIVE_CAP_USDC. */
   signedCapUsdc?: string

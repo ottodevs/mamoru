@@ -1,4 +1,4 @@
-# 021: The automatic stop, a piece a strategy may have or not
+# 023: The automatic stop, a piece a strategy may have or not
 
 Ticket: otto/mamoru#553. Related: #550 (the measure), #552 (exposure, spec 006), #617 (spec 019, the owner's choice), #618
 (spec 020, `70 / 30`), #101 (spec 004, the Lab's CPPI).

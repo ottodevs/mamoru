@@ -1,4 +1,4 @@
-// otto/mamoru#553 (spec 021 SP-05): how the automatic stop sells. A step of its own: `reduceOf` and `idleConvertOf` serve
+// otto/mamoru#553 (spec 023 SP-05): how the automatic stop sells. A step of its own: `reduceOf` and `idleConvertOf` serve
 // weights that move a little, with a band and one bucket at a time in the policy's order.
 import { hasManageAny, type PolicyVersion } from '@mamoru/policy'
 import { anyKey, bucketValues, convertKey, isManaged, positionValue } from '../rerange/index.ts'

@@ -6,7 +6,7 @@ import { bucketObs, canonicalJson, decide, positionValue, stopHeldAt, stopHighAt
 import { stopSaleOf } from './rebalance/stop-sale.ts'
 import { amountsForLiquidity, inSavings } from './value.ts'
 
-// otto/mamoru#553 (spec 021): the automatic stop on conservador-live-v8 as the engine runs it (Stable 50 in vaults /
+// otto/mamoru#553 (spec 023): the automatic stop on conservador-live-v8 as the engine runs it (Stable 50 in vaults /
 // WETH-USDC 25 / USDC-cbBTC 25). Floor 85 % of the high, multiplier 2: at most 30 % in the pools at the high, none 15 % under it.
 const V8 = v7EnginePolicy(conservadorLiveV8)
 const STOP: Stop = { floorBps: 8500, multiplier: 2, reentry: 'hand' }

@@ -580,7 +580,7 @@ export type EngineConfig = {
    */
   hold?: (obs: Observation) => Promise<Observation['hold'] | undefined>
   /**
-   * otto/mamoru#553 (spec 021): where the account's automatic stop stands (`Observation.stop`), for this very observation (its
+   * otto/mamoru#553 (spec 023): where the account's automatic stop stands (`Observation.stop`), for this very observation (its
    * savings books included). Asked only under a policy with `stop`. Null, a throw or no hook: not known, and `decide` proposes
    * only the way out (`stopUnread`).
    */

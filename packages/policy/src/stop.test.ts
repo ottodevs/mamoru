@@ -1,4 +1,4 @@
-// otto/mamoru#553 (spec 021): who may have the automatic stop, and which one runs.
+// otto/mamoru#553 (spec 023): who may have the automatic stop, and which one runs.
 import { describe, expect, test } from 'bun:test'
 import * as policy from './index.ts'
 import { canonicalSettingsJson, conservadorLiveV8, conservadorLiveV9, DEFAULT_ENGINE_SETTINGS, ENGINE_SETTINGS_BOUNDS, type EngineSettings, type PolicyVersion, policyHash, riskyChanges, type Stop, STRATEGY_STOP, stopChanges, stopDeclarationOf, stopReach, stopRuleOf, strategyCovers, v7EnginePolicy, validateEngineSettings, withEngineSettings, withStrategy } from './index.ts'

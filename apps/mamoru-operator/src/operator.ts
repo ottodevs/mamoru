@@ -150,7 +150,7 @@ export type AuthorizationSnapshot = {
   deactivated: string | null
   /** otto/mamoru#617: what the owner chose and how far it is, or null for an operator that reads no choices. */
   strategy: StrategyReport | null
-  /** otto/mamoru#553 (spec 021 SP-09): its automatic stop, or why it has none. */
+  /** otto/mamoru#553 (spec 023 SP-09): its automatic stop, or why it has none. */
   stop: StopReport
 }
 
@@ -7114,7 +7114,7 @@ export class Operator {
   }
 
   /**
-   * otto/mamoru#553 (spec 021 SP-07): this review cannot tell where the automatic stop of the account stands, so `decide` gets
+   * otto/mamoru#553 (spec 023 SP-07): this review cannot tell where the automatic stop of the account stands, so `decide` gets
    * nothing and proposes only the way out. Told once when it lasts, and apart while the pools fall: then the account is not
    * protected, and that hour costs most.
    */

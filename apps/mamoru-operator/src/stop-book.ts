@@ -1,4 +1,4 @@
-// otto/mamoru#553 (spec 021 SP-06, SP-07): what the operator keeps of an account whose automatic stop is on. The rule itself is
+// otto/mamoru#553 (spec 023 SP-06, SP-07): what the operator keeps of an account whose automatic stop is on. The rule itself is
 // `stopStep` in @mamoru/decide, which the Lab runs too. Here is what only the operator knows: the money that came in and went
 // out, each movement once, and whether a read can be believed.
 //

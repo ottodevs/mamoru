@@ -1,4 +1,4 @@
-// otto/mamoru#553 (spec 021 SP-07): when the engine asks where the automatic stop stands, and what it decides without an
+// otto/mamoru#553 (spec 023 SP-07): when the engine asks where the automatic stop stands, and what it decides without an
 // answer. The engine is built from the prototype, like engine-decide-only.test.ts, and decides only.
 import { describe, expect, spyOn, test } from 'bun:test'
 import { canonicalJson, decide, type Observation } from '@mamoru/decide'

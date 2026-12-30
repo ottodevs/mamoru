@@ -1,4 +1,4 @@
-// otto/mamoru#553 (spec 021): the automatic stop as the operator runs it, review by review: the real look for deposits, the
+// otto/mamoru#553 (spec 023): the automatic stop as the operator runs it, review by review: the real look for deposits, the
 // operator's book and the engine together, over a chain that answers what a review needs. A restart starts from the last file
 // that was written. Off, nothing here runs (the last block).
 import { describe, expect, setSystemTime, spyOn, test } from 'bun:test'

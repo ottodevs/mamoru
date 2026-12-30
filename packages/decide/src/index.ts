@@ -157,7 +157,7 @@ export function decide(observed: Observation, given: PolicyVersion): Decision {
     if (given.strategy === 'vault' || (b.preference > 0 && Math.floor((b.preference * exposure) / 10_000) === 0)) emptied.add(b.id)
   }
 
-  // otto/mamoru#553 (spec 021 SP-07): the stop cannot tell where it stands: the last step below proposes nothing but the way out.
+  // otto/mamoru#553 (spec 023 SP-07): the stop cannot tell where it stands: the last step below proposes nothing but the way out.
   const unread = stopUnread(obs, given)
   // SP-05: the pools are over what the stop lets them hold. Only its own step sells what it cuts then (`stopSaleOf`): the
   // ordinary ones would sell whole the token it holds for a pool too thin to take it.

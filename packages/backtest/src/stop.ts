@@ -1,4 +1,4 @@
-// otto/mamoru#553 (spec 021): what a run records of its automatic stop, read by read, so "it never reached its floor" is
+// otto/mamoru#553 (spec 023): what a run records of its automatic stop, read by read, so "it never reached its floor" is
 // measured and not inferred from the positions.
 import { stopHighAt, type StopState, type StopValue } from '@mamoru/decide'
 import type { Stop } from '@mamoru/policy'
