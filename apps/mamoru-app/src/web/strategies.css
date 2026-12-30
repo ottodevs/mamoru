@@ -511,6 +511,9 @@ label:has(:checked) > .sg-dot::after {
   align-items: center;
   gap: 10px;
 }
+.sg-hold svg {
+  flex: none;
+}
 
 @media (hover: hover) and (pointer: fine) {
   .sg-close:hover,

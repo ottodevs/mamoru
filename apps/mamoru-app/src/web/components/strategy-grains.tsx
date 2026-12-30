@@ -2,7 +2,7 @@
 // screen left room for them, and says nothing by itself: every figure in the drawing is text of the scene.
 import { useLayoutEffect, useRef } from 'react'
 import { clearingFor, discIn, GRAINS, Grains, HALF, type Disc, type Inks, type Room } from '../lib/grains.ts'
-import type { Mix, StrategyId, StrategyScene } from '../lib/strategies.ts'
+import { STRATEGIES, type Mix, type StrategyId, type StrategyScene } from '../lib/strategies.ts'
 import { HOLD_MS } from './hold-button.tsx'
 
 type View = { scene: StrategyScene; pick: StrategyId | null; /** Where the capital is today. */ now: Mix; /** The approval was given, and is on its way. */ busy: boolean }
@@ -68,8 +68,12 @@ function grainField(stage: HTMLElement, canvas: HTMLCanvasElement) {
       const [title, headline] = [roomOf(find('.sg-title')), find('h2')]
       if (title && headline) p.words = clearingFor(title, sizeOf(headline), size)
     } else {
-      const one = find(`[data-fig="${view.pick ?? 'mix'}"]`)
-      p.one = disc(one, one, GRAINS) ?? p.one
+      // Both, also the one that is not drawn: the figure beside its ring keeps to the room.
+      for (const s of STRATEGIES) {
+        const fig = find(`[data-fig="${s}"]`)
+        const d = disc(fig, fig, GRAINS)
+        if (d && s === (view.pick ?? 'mix')) p.one = d
+      }
       const mix = find('[data-choose="mix"]')
       p.vault = disc(find('[data-choose="vault"]'), mix, HALF) ?? p.vault
       p.mix = disc(mix, mix, HALF) ?? p.mix
