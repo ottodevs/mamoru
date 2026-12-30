@@ -419,25 +419,47 @@ describe('the search (point 3)', () => {
     expect(time(from)).toBeLessThanOrEqual(BigInt(signed) - 3_600n)
     expect(from).toBeGreaterThan(900_000n - 1_800n - 10_000n)
   })
-  test('its reads are its own purpose, whoever asks for the pass, and its last four hours of blocks another one: the cap holds both apart', async () => {
-    const { w, sent } = long(0.6)
-    sent.step = 'vault_deposit'
-    const [purposes, pages] = [new Set<string | undefined>(), [] as [string | undefined, bigint][]]
-    const c = w.op.client as unknown as Record<'getLogs' | 'getBlock' | 'request', (q: { fromBlock?: bigint; toBlock?: bigint }) => Promise<unknown>>
-    for (const m of ['getLogs', 'getBlock', 'request'] as const) {
-      const read = c[m]
-      c[m] = async (q) => {
-        if (m !== 'getLogs') return (purposes.add(currentScope()), read(q))
-        pages.push([currentScope(), w.chain.final - q.fromBlock! + 1n])
-        if (q.toBlock! - q.fromBlock! >= 10_000n) throw new Error('block range is too wide')
-        return read(q)
+  test('its reads are their own purpose, whoever asks for the pass; a recent search, or one with an hour of blocks left, has another one, and an old one never spends it', async () => {
+    const asked = (w: World, spentAfter = Infinity) => {
+      const [others, pages] = [new Set<string | undefined>(), [] as (string | undefined)[]]
+      const c = w.op.client as unknown as Record<'getLogs' | 'getBlock' | 'request', (q: { fromBlock?: bigint; toBlock?: bigint }) => Promise<unknown>>
+      for (const m of ['getLogs', 'getBlock', 'request'] as const) {
+        const read = c[m]
+        c[m] = async (q) => {
+          if (m !== 'getLogs') return (others.add(currentScope()), read(q))
+          // Every page is narrowed once: a narrow page of an old search is not one of a recent one.
+          if (q.toBlock! - q.fromBlock! >= 10_000n) throw new Error('block range is too wide')
+          if (pages.length >= spentAfter) throw Object.assign(new Error(`${HISTORY_CAPPED} until 12:00`), { code: HISTORY_CAPPED_CODE })
+          pages.push(currentScope())
+          return read(q)
+        }
       }
+      return { others, pages, more: (n: number) => (spentAfter = pages.length + n) }
     }
-    for (const asker of ['http', 'operator'] as const) await scoped(asker, () => w.look())
-    expect([...purposes]).toEqual(['stranded'])
-    expect(new Set(pages.map(([p]) => p))).toEqual(new Set(['stranded', 'stranded_near']))
-    // By all that is left to read when a page is asked for: a narrow one of an old search is not of the last blocks.
-    for (const [purpose, left] of pages) expect(purpose).toBe(left <= 72_000n ? 'stranded_near' : 'stranded')
+    // 259,200 blocks: 26 pages. Its hour ends with 60,000 left, which is under four hours of Base; the next pass still has its own share.
+    const old = long(0.6)
+    old.sent.step = 'vault_deposit'
+    const a = asked(old.w, 20)
+    await scoped('http', () => quiet(old.w.look))
+    expect(Number(old.w.chain.final) - Number(old.sent.stranded!.to)).toBeLessThan(72_000)
+    a.more(Infinity)
+    await scoped('operator', () => old.w.look())
+    expect(old.sent.stranded!.to).toBe(old.w.chain.final.toString())
+    expect(a.pages.length).toBeGreaterThan(20)
+    expect([...new Set(a.pages)]).toEqual(['stranded'])
+    expect([...a.others]).toEqual(['stranded'])
+    // At the end, what each pass reads is what the chain made since.
+    a.pages.length = 0
+    old.w.chain.final += 3_000n
+    old.w.chain.head += 3_000n
+    await old.w.look()
+    expect(a.pages).toEqual(['stranded_near'])
+    const recent = long(0.1)
+    recent.sent.step = 'vault_deposit'
+    const b = asked(recent.w)
+    await scoped('http', () => recent.w.look())
+    expect(b.pages.length).toBeGreaterThan(1)
+    expect([...new Set(b.pages)]).toEqual(['stranded_near'])
   })
   test('a page that fails leaves the ones before it searched', async () => {
     const { w, sent } = long(2)

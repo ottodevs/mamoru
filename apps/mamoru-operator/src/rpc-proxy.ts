@@ -12,7 +12,7 @@ import { budgetWeights, type BudgetLeft } from './rpc-budget.ts'
 import { BlockClock, CLOCK_MS, CLOCK_TOLERANT, SAFE_HEADER_TTL_MS, TAG_CLOCK_MS, clockTag, type ClockStats } from './block-clock.ts'
 import { ChainTail, receiptsAgree, type ChainTailConfig, type TailStats } from './chain-tail.ts'
 import { SHADOW_REFUSAL, shadowRefuses } from './shadow.ts'
-import { HISTORY_CAPPED, HISTORY_CAPPED_CODE, HISTORY_TOO_WIDE, HistoryCap, isHistory, type HistoryCapConfig, type HistoryTake } from './history-cap.ts'
+import { HISTORY_CAP_REQUESTS, HISTORY_CAPPED, HISTORY_CAPPED_CODE, HISTORY_TOO_WIDE, HistoryCap, isHistory, type HistoryCapConfig, type HistoryTake } from './history-cap.ts'
 
 type Req = { jsonrpc: '2.0'; id: unknown; method: string; params?: any[] }
 
@@ -809,7 +809,7 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
   if (historyCap) {
     const now = Date.now()
     const bound = logProviders.filter((p) => quotaBound(p.url, now))
-    console.log(`[rpc] ${proxyName}: history cap ${historyCap.requests} requests an hour for ${Object.entries(historyCap.purposes).map(([p, on]) => (on === 'every' ? `${p} on every provider` : `${p} on ${bound.map((b) => labelOf(b.url)).join(', ') || 'no provider'}`)).join('; ')}`)
+    console.log(`[rpc] ${proxyName}: history cap ${historyCap.requests} requests an hour for ${Object.entries(historyCap.purposes).map(([p, on]) => (on !== 'quota' ? `${p} on every provider, at least ${HISTORY_CAP_REQUESTS} and what reads ${on} hours of the chain` : `${p} on ${bound.map((b) => labelOf(b.url)).join(', ') || 'no provider'}`)).join('; ')}`)
     if (!local && !quotaBound(upstream, now)) console.warn(`[rpc] ${proxyName}: the upstream ${labelOf(upstream)} has no budget (MAMORU_RPC_MONTHLY_BUDGET): history reads capped by quota are not capped on it`)
     for (const p of bound) if (!Number.isFinite(p.logRange)) console.warn(`[rpc] ${proxyName}: ${labelOf(p.url)} has no known log range (MAMORU_LOG_RANGES): every range counts as one request there, never history`)
   }

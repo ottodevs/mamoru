@@ -112,7 +112,7 @@ describe('the history cap (unit)', () => {
   })
 
   test('the principal scan is capped on Base where there is a quota, the search for a lost op on both chains and everywhere; no other loop ever is', () => {
-    expect([BASE, MONAD]).toEqual([{ principal: 'quota', stranded: 'every', stranded_near: 'every' }, { stranded: 'every', stranded_near: 'every' }])
+    expect([BASE, MONAD]).toEqual([{ principal: 'quota', stranded: 2, stranded_near: 6 }, { stranded: 2, stranded_near: 6 }])
     const [base, monad] = [BASE, MONAD].map((purposes) => new HistoryCap({ requests: 10, purposes })) as [HistoryCap, HistoryCap]
     const quota = [() => true, () => false]
     expect(quota.map((q) => base.binds('principal', 5n, q))).toEqual([true, false])
@@ -160,6 +160,8 @@ describe('the history cap (unit)', () => {
           }
           expect(read).toBeGreaterThan(made)
         }
+    // A recent search reads four hours at once, and what the chain made since, on the same nodes.
+    expect(([[8453, 100], [143, 100], [143, 1_000], [8453, 10_000]] as const).map(([chainId, range]) => new HistoryCap(historyCapFor(chainId, {})!).most('stranded_near', range))).toEqual([1_080, 720, 72, 40])
     // The principal scan has the setting and no more: nobody waits for it.
     expect(new HistoryCap(historyCapFor(8453, {})!).most('principal', 100)).toBe(40)
   })
@@ -309,7 +311,7 @@ describe('the proxy caps the principal scan\'s history on every provider with a 
       const metrics = new RpcMetrics(metricsDir(), new BudgetBook({ 'infura.io': 900_000 }, {}))
       let proxy = startRpcProxy(UP, { fetch: c.fetch, trusted: [], fallbacks: [AFTER], logRanges: RANGES, hypersync: null, metrics, historyCap: { requests: 15, purposes: BASE, windowMs: ONE_WINDOW } })
       try {
-        expect(lines.some((l) => l.includes('history cap 15 requests an hour for principal on infura.io; stranded on every provider'))).toBe(true)
+        expect(lines.some((l) => l.includes('history cap 15 requests an hour for principal on infura.io; stranded on every provider, at least 40 and what reads 2 hours of the chain; stranded_near on every provider, at least 40 and what reads 6'))).toBe(true)
         expect((await getLogs(proxy, 'principal', 1_000, 1_099)).result).toEqual([])
         expect(historyCapped((await getLogs(proxy, 'principal', 1_100, 1_199)).error)).toBe(true)
       } finally {

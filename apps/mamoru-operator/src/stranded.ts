@@ -42,10 +42,11 @@ export const STRANDED_PAGE_BLOCKS: Readonly<Record<number, bigint>> = { 8453: 10
  */
 const LEAST_PAGE = 1_000n
 /**
- * The last blocks of a search, whose reads are a purpose of their own under the cap (`stranded_near`): four hours of the chain. An
- * op signed two hours ago is found in them, whatever another one, signed weeks ago, still has to read.
+ * A search that began at most four hours of the chain ago, or a pass that has one hour of it left to read, is a purpose of its own
+ * under the cap (`stranded_near`): the op an owner waits for now is found whatever another one, signed weeks ago, still has to
+ * read. Decided when a pass begins: an old search that comes near its end goes on with its own share.
  */
-const NEAR_SECONDS = 14_400n
+const [NEAR_SECONDS, CAUGHT_UP_SECONDS] = [14_400n, 3_600n]
 /** How close to the time an op was signed its search begins, in blocks: each halving is one block header. */
 const START_WITHIN = 10_000n
 /**
@@ -258,7 +259,6 @@ export async function strandedVerdict(p: Asked): Promise<Verdict> {
     return unknown(not === undefined ? why : `${why}; first count not confirmed by two providers: ${not}`)
   }
   let chunk = STRANDED_PAGE_BLOCKS[p.chainId] ?? LEAST_PAGE
-  const near = isChainId(p.chainId) ? blocksIn(p.chainId, NEAR_SECONDS) : 0n
   const since = p.since || 1n
   const stored = Date.parse(row.updatedAt)
   // The time of a row moves with each change of its code: it is when it was signed only while it still says so.
@@ -314,6 +314,8 @@ export async function strandedVerdict(p: Asked): Promise<Verdict> {
       lanes: mark.lanes ?? (mark.before === undefined ? {} : { [lane.toString()]: (BigInt(mark.before) - 1n).toString() }),
       logs: mark.logs ?? ('0x' as Hex),
     }
+    const [within, left] = isChainId(p.chainId) ? [NEAR_SECONDS, CAUGHT_UP_SECONDS].map((s) => blocksIn(p.chainId, s)) : []
+    const near = within !== undefined && (view.number - BigInt(mark.from) <= within || view.number - done.to <= left!)
     const keep = async () => {
       if (done.to >= BigInt(mark.from!)) Object.assign(mark, { ...done, to: done.to.toString(), hash: (await view.header(done.to)).hash })
     }
@@ -326,7 +328,7 @@ export async function strandedVerdict(p: Asked): Promise<Verdict> {
         const stop = firstFinal !== undefined && done.to < firstFinal ? firstFinal : view.number
         const next = { to: done.to + chunk < stop ? done.to + chunk : stop, lanes: { ...done.lanes }, logs: done.logs }
         const read = () => client.getLogs({ address: entryPoint, event: USER_OPERATION_EVENT, args: { sender: p.account }, fromBlock: done.to + 1n, toBlock: next.to, strict: true })
-        const page = await (view.number - done.to <= near ? scoped('stranded_near', read) : read()).catch((e) => {
+        const page = await (near ? scoped('stranded_near', read) : read()).catch((e) => {
           // A provider's hour is spent: the next one takes this same page.
           if (next.to - done.to <= LEAST_PAGE || (historyCapped(e) && !historyTooWide(e))) throw e
           chunk = (next.to - done.to) / 10n > LEAST_PAGE ? (next.to - done.to) / 10n : LEAST_PAGE

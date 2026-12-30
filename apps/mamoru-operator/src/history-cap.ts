@@ -8,9 +8,10 @@
 //   every provider there, with a quota or not. On 29 Dec it read 25 million blocks of Base 10,000 at a time: 34,000
 //   requests in two hours, and Infura's day was spent. It can wait: a refused page leaves the search where it was. It
 //   narrows a page that is refused, so each of its ranges is counted, history or not. And an account waits for it, so it
-//   has to end: on a node of short ranges its hour is what reads twice the blocks the chain makes in one, when that is
-//   more (at 100 a request, 360 on Base and 240 on Monad), and the setting only raises it. Its last hours of blocks
-//   (`stranded_near`) have a count of their own: an owner who withdraws now is not behind what an old search spent.
+//   has to end: on a node of short ranges its hour is what reads two hours of the chain, when that is more (at 100 blocks
+//   a request, 360 on Base and 240 on Monad), and the setting only raises it. A search that began in the last hours, or
+//   that has them alone left, is a purpose of its own (`stranded_near`), whose hour reads six: an owner who withdraws now
+//   is not behind what an old search spends.
 // - The principal scan, on Base's main proxy only, on a provider with a quota: fixed 500k-block windows (principal-scan.ts SCAN_WINDOW_BLOCKS), 50
 //   requests each on Infura's 10,000, never narrowed on a refusal. Engine reviews, owner operations, reconciliation,
 //   bridges and every other decision or action path are never capped (an engine's closing read after a catch-up is
@@ -49,12 +50,12 @@ export const HISTORY_CAPPED_CODE = -32002
 
 /**
  * The purposes (/c/<component>) whose history reads are capped, and on which providers: those with a quota, or every one.
- * Anything else is never capped.
+ * Then the number is how many hours of the chain an hour of its reads covers at least. Anything else is never capped.
  */
-export type HistoryPurposes = Readonly<Record<string, 'quota' | 'every'>>
+export type HistoryPurposes = Readonly<Record<string, 'quota' | number>>
 export const HISTORY_PURPOSES: Readonly<Record<number, HistoryPurposes>> = {
-  [BASE_CHAIN.chainId]: { principal: 'quota', stranded: 'every', stranded_near: 'every' },
-  [MONAD_CHAIN.chainId]: { stranded: 'every', stranded_near: 'every' },
+  [BASE_CHAIN.chainId]: { principal: 'quota', stranded: 2, stranded_near: 6 },
+  [MONAD_CHAIN.chainId]: { stranded: 2, stranded_near: 6 },
 }
 
 /** `hourBlocks`: the blocks the chain makes in an hour. */
@@ -68,7 +69,7 @@ export function isHistory(requests: bigint): boolean {
 
 /**
  * MAMORU_HISTORY_CAP: requests per purpose, per provider with a quota, per hour (0: such a provider is never asked for
- * history by those purposes). Unset or empty: HISTORY_CAP_REQUESTS. Anything but a whole number refuses the boot.
+ * history by the principal scan; the search for a lost op keeps what `most` says). Unset or empty: HISTORY_CAP_REQUESTS. Anything but a whole number refuses the boot.
  */
 export function historyCapFromEnv(env: Record<string, string | undefined> = process.env): number {
   const v = env.MAMORU_HISTORY_CAP?.trim()
@@ -123,7 +124,7 @@ export class HistoryCap {
   /** Whether a range of `requests` requests of `component` is capped on a provider: `quota` says whether that one has a quota. */
   binds(component: Component, requests: bigint, quota: () => boolean): boolean {
     const on = Object.hasOwn(this.purposes, component) ? this.purposes[component] : undefined
-    return on === 'every' || (on === 'quota' && isHistory(requests) && quota())
+    return typeof on === 'number' || (on === 'quota' && isHistory(requests) && quota())
   }
 
   private entry(component: Component, provider: string, now: number) {
@@ -137,8 +138,8 @@ export class HistoryCap {
 
   /** The requests of `component` a window holds, on a provider that serves `range` blocks in one. */
   most(component: Component, range: number): number {
-    if (this.purposes[component] !== 'every') return this.requests
-    return Math.max(this.requests, HISTORY_CAP_REQUESTS, Math.ceil((2 * this.hourBlocks) / range))
+    const hours = this.purposes[component]
+    return typeof hours === 'number' ? Math.max(this.requests, HISTORY_CAP_REQUESTS, Math.ceil((hours * this.hourBlocks) / range)) : this.requests
   }
 
   /** Spends `n` requests of `component` on `provider` when they fit; otherwise spends nothing and says why. */
