@@ -10,9 +10,18 @@
 // Pure builders and checks; nothing here signs with a key or sends anything.
 import { getAddress, isAddressEqual, recoverMessageAddress, type Hex } from 'viem'
 import type { Address } from '@mamoru/domain'
+import { registryFor } from '@mamoru/registry'
 import { SAFE_NETWORKS, type SafeChainId } from './every-safe.ts'
 import { GuardianError, waitText } from './index.ts'
-import { RECOVERY_PROOF_MAX_AGE_MS } from './recovery.ts'
+import { recoveryModulePin } from './module.ts'
+import { addressOrNull, RECOVERY_PROOF_MAX_AGE_MS } from './recovery.ts'
+
+/**
+ * Spec 018 RC-13: whether this version recovers an account on every Safe it has. While it does not, no account with a Safe on another
+ * network takes a recovery file: the file would bring back a part of it. The operators ask one another, so one that is behind keeps it
+ * closed for the accounts it has a Safe of. The browser starts a recovery this way once it does: the operators are deployed before it.
+ */
+export const RECOVERS_EVERY_SAFE = false
 
 /** Why a Safe is left out of a recovery. */
 export type LeftOutWhy = 'no-file' | 'no-passkey-signer' | 'not-deployed'
@@ -22,6 +31,42 @@ export type RecoveryTarget = { chainId: SafeChainId; safe: Address; module: Addr
 export type RecoveryLeftOut = { chainId: SafeChainId; safe: Address; reason: LeftOutWhy; hasMoney: boolean }
 /** The home first in `targets`: it is always one of them. */
 export type RecoveryTargets = { targets: RecoveryTarget[]; leftOut: RecoveryLeftOut[] }
+
+const REASONS: readonly LeftOutWhy[] = ['no-file', 'no-passkey-signer', 'not-deployed']
+
+/**
+ * The list as it travels, for whoever gives it on or signs from it: null when it is not one. The home is the first target and is the
+ * account; the Safe on Ethereum has the account's address; no Safe is named twice; each module is a recovery module of its network and
+ * has the wait that is said beside it.
+ */
+export function recoveryTargetsOf(raw: unknown, account: Address): RecoveryTargets | null {
+  const r = raw as { targets?: unknown; leftOut?: unknown } | null | undefined
+  if (!Array.isArray(r?.targets) || !Array.isArray(r.leftOut) || !r.targets.length || r.targets.length + r.leftOut.length > 8) return null
+  const seen = new Set<string>()
+  const place = (x: Record<string, unknown> | null): { chainId: SafeChainId; safe: Address } | null => {
+    const safe = addressOrNull(x?.safe)
+    if (!safe || typeof x?.chainId !== 'number' || !Object.hasOwn(SAFE_NETWORKS, x.chainId) || seen.has(`${x.chainId} ${safe}`)) return null
+    if (x.chainId === 1 && !isAddressEqual(safe, account)) return null
+    seen.add(`${x.chainId} ${safe}`)
+    return { chainId: x.chainId as SafeChainId, safe }
+  }
+  const targets: RecoveryTarget[] = []
+  for (const x of r.targets as (Record<string, unknown> | null)[]) {
+    const at = place(x)
+    const module = addressOrNull(x?.module)
+    const pin = at && module && recoveryModulePin(module, registryFor(at.chainId))
+    if (!pin || x!.waitSeconds !== pin.waitSeconds || typeof x!.recoveryNonce !== 'string' || !/^[0-9]{1,30}$/.test(x!.recoveryNonce)) return null
+    targets.push({ ...at, module: pin.address, waitSeconds: pin.waitSeconds, recoveryNonce: x!.recoveryNonce })
+  }
+  if (targets[0]!.chainId !== 8453 || !isAddressEqual(targets[0]!.safe, account)) return null
+  const leftOut: RecoveryLeftOut[] = []
+  for (const x of r.leftOut as (Record<string, unknown> | null)[]) {
+    const at = place(x)
+    if (!at || !REASONS.includes(x!.reason as LeftOutWhy) || typeof x!.hasMoney !== 'boolean') return null
+    leftOut.push({ ...at, reason: x!.reason as LeftOutWhy, hasMoney: x!.hasMoney })
+  }
+  return { targets, leftOut }
+}
 
 const DOMAIN = /^[a-z0-9.-]{1,253}(:[0-9]{1,5})?$/
 const NONCE = /^[A-Za-z0-9_-]{16,64}$/

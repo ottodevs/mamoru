@@ -180,10 +180,10 @@ export async function nameNewPasskey(db: Db, accountKey: string, nonce: string, 
  * (nameNewPasskey). A request whose answer was lost can land after that. Null: no such challenge, or it never named a passkey.
  * `overtaken`: a later recovery of the account is bound (state.ts), so this one opens nothing, bound before or not.
  */
-export async function attemptOf(db: Db, attempt: string): Promise<{ account_key: string; new_owner: string; used_at: number; bound_at: string | null; overtaken: 0 | 1 } | null> {
+export async function attemptOf(db: Db, attempt: string): Promise<{ account_key: string; new_owner: string; used_at: number; bound_at: string | null; targets_json: string | null; overtaken: 0 | 1 } | null> {
   return db
     .prepare(
-      `SELECT r.account_key, r.new_owner, r.used_at, r.bound_at,
+      `SELECT r.account_key, r.new_owner, r.used_at, r.bound_at, r.targets_json,
          EXISTS (SELECT 1 FROM guardian_recovery_challenges l WHERE l.account_key = r.account_key AND l.bound_at IS NOT NULL AND l.used_at > r.used_at) AS overtaken
        FROM guardian_recovery_challenges a
        JOIN guardian_recovery_challenges r ON r.credential_id = a.credential_id AND r.new_owner IS NOT NULL AND r.account_key = a.account_key AND r.passkey_x = a.passkey_x AND r.passkey_y = a.passkey_y

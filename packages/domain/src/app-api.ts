@@ -125,6 +125,19 @@ export const RECOVERY_REQUEST_REFUSALS: readonly string[] = [
   'RECOVERY_SIMULATION_FAILED',
 ]
 
+/** The same for POST /api/recovery/start, with any status: the account could not be read (503), or one network did not take its request. */
+export const RECOVERY_START_REFUSALS: readonly string[] = [
+  ...RECOVERY_REQUEST_REFUSALS,
+  'RECOVERY_CHALLENGE_EXPIRED',
+  'RECOVERY_PROOF_REFUSED',
+  'RECOVERY_PASSKEY_REFUSED',
+  'RECOVERY_BAD_PASSKEY',
+  'RECOVERY_UNBOUND',
+  'RECOVERY_TARGET_REFUSED',
+  'RECOVERY_READ_UNAVAILABLE',
+  'CHAIN_UNREADABLE',
+]
+
 /** otto/mamoru#489: backupEligible false = device-bound (lost with the device); true + backedUp = synced by a password manager or platform. */
 export type PasskeyFlagsView = { backupEligible: boolean; backedUp: boolean; transports: string[] }
 

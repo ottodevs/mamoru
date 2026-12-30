@@ -3,7 +3,8 @@ import { getAddress, recoverMessageAddress, recoverTypedDataAddress, type Hex } 
 import type { Address } from '@mamoru/domain'
 import { RECOVERY_MODULE, recoveryHash, recoveryTypedData } from '@mamoru/account/guardian'
 import { recoveryPasskeyOwner } from '@mamoru/account/guardian/recovery'
-import { assertNewPasskey, checkPrepared, RecoveryRequestError, startRecoveryWithFile, type RecoveryChallenge } from '../../src/web/lib/guardian-recovery.ts'
+import { everyRecoveryMessage, fileProofMessage, type RecoveryTargets } from '@mamoru/account/guardian/recovery-every'
+import { assertNewPasskey, checkPrepared, RecoveryRequestError, startEveryRecovery, startRecoveryWithFile, type RecoveryChallenge } from '../../src/web/lib/guardian-recovery.ts'
 import { createRecoveryFile } from '../../src/web/lib/recovery-file.ts'
 
 // otto/mamoru#497: the browser side of a recovery with the recovery file. The file is opened once; the request text and
@@ -45,6 +46,111 @@ describe('recovery with the recovery file, browser (#497)', () => {
     calls.length = 0
     await expect(startRecoveryWithFile({ account: SAFE, file: f.keystore, password: PASSWORD, newPasskey: NEW, host: 'beta.mamoru.lol', post, assert: async () => ({ credentialId: NEW.credentialId, authenticatorData: 'AA', clientDataJSON: 'AA', signature: 'AA' }) })).rejects.toBeInstanceOf(RecoveryRequestError)
     expect(calls.map((x) => x.path)).toEqual(['/api/recovery/challenge'])
+  })
+
+  // otto/mamoru#613: every Safe of the account from one opening. What is signed is what the browser builds from the list, for its own passkey.
+  test('every Safe: the file is shown, what is left out is asked about, and each request is signed for the owner made here', async () => {
+    const f = await createRecoveryFile(PASSWORD, { n: 2 ** 10 })
+    const LONG = getAddress('0x9BacD92F4687Db306D7ded5d4513a51EA05df25b') as Address
+    const MONAD = getAddress(`0x5a7e${'00'.repeat(17)}ad`) as Address
+    const c: RecoveryChallenge = { account: SAFE, chainIds: [8453], domain: 'app.mamoru.lol', waitSeconds: 7 * 86_400, rpId: 'app.mamoru.lol', nonce: 'n'.repeat(43), issuedAt: '2026-12-04T10:00:00.000Z' }
+    const list: RecoveryTargets = {
+      targets: [
+        { chainId: 8453, safe: SAFE, module: RECOVERY_MODULE, waitSeconds: 7 * 86_400, recoveryNonce: '3' },
+        { chainId: 1, safe: SAFE, module: LONG, waitSeconds: 14 * 86_400, recoveryNonce: '0' },
+      ],
+      leftOut: [{ chainId: 143, safe: MONAD, reason: 'no-file', hasMoney: true }],
+    }
+    const progress = { state: 'waiting', startedAt: '2026-12-04T10:00:00.000Z', readyAt: '1797588000', targets: [], leftOut: [] }
+    let listed: unknown = list
+    let started: unknown = { attempt: c.nonce, progress }
+    const steps: string[] = []
+    const bodies: Record<string, Record<string, unknown>> = {}
+    const post = async (path: string, body: unknown) => {
+      const step = path.split('/').at(-1)!
+      steps.push(step)
+      bodies[step] = body as Record<string, unknown>
+      if (step === 'challenge') return c
+      const said = step === 'targets' ? listed : started
+      if (said instanceof Error) throw said
+      return said
+    }
+    const asked: unknown[] = []
+    let answer = true
+    const go = () =>
+      startEveryRecovery({
+        account: SAFE,
+        file: f.keystore,
+        password: PASSWORD,
+        newPasskey: NEW,
+        host: 'app.mamoru.lol',
+        post,
+        assert: async (_id, nonce) => {
+          steps.push('passkey')
+          return { credentialId: NEW.credentialId, authenticatorData: nonce, clientDataJSON: 'AA', signature: 'AA' }
+        },
+        preparing: () => void steps.push('used'),
+        sending: (attempt) => void steps.push(`sending ${attempt === c.nonce}`),
+        leaveOut: async (safes) => {
+          steps.push('left out?')
+          asked.push(safes)
+          return answer
+        },
+      })
+    expect(await go()).toEqual({ attempt: c.nonce, progress } as never)
+    expect(steps).toEqual(['challenge', 'passkey', 'used', 'targets', 'left out?', 'sending true', 'start'])
+    expect(asked).toEqual([[{ chainId: 143, network: 'Monad', safe: MONAD, reason: 'no-file', hasMoney: true }]])
+    const said = { domain: c.domain, account: SAFE, guardian: f.address, nonce: c.nonce, issuedAt: c.issuedAt }
+    const signer = async (p: unknown) => recoverMessageAddress(p as { message: string; signature: Hex })
+    expect(bodies.targets).toEqual({ account: SAFE, nonce: c.nonce, guardian: f.address, proof: { message: fileProofMessage(said), signature: expect.any(String) as unknown as string } })
+    expect(await signer(bodies.targets!.proof)).toBe(f.address)
+    const { proof, requests, ...rest } = bodies.start as { proof: { message: string; signature: Hex }; requests: { chainId: number; safe: Address; signature: Hex }[] }
+    expect(rest).toEqual({ account: SAFE, nonce: c.nonce, newPasskey: { ...NEW, assertion: { credentialId: NEW.credentialId, authenticatorData: c.nonce, clientDataJSON: 'AA', signature: 'AA' } } } as never)
+    expect(proof.message).toBe(everyRecoveryMessage({ ...said, newOwner: owner, ...list }))
+    expect(await signer(proof)).toBe(f.address)
+    expect(requests.map((r) => [r.chainId, r.safe])).toEqual([[8453, SAFE], [1, SAFE]])
+    for (const [i, t] of list.targets.entries()) {
+      const { signature } = requests[i]!
+      expect(await recoverTypedDataAddress({ ...recoveryTypedData({ chainId: t.chainId, safe: t.safe, newOwners: [owner], nonce: BigInt(t.recoveryNonce), module: t.module }), signature })).toBe(f.address)
+    }
+
+    // No: nothing is signed or sent.
+    const again = async () => {
+      steps.length = asked.length = 0
+      return go().then(() => 'ok', (e: { code?: string }) => e.code)
+    }
+    answer = false
+    expect([await again(), steps.at(-1)]).toEqual(['RECOVERY_LEFT_OUT', 'left out?'])
+    // Nothing is left out, or nothing with money in it: nothing is asked, and the text says it all the same.
+    const [out] = list.leftOut
+    for (const leftOut of [[], [{ ...out!, hasMoney: false }]]) {
+      listed = { ...list, leftOut }
+      expect([await again(), asked]).toEqual(['ok', []])
+      expect((bodies.start as { proof: { message: string } }).proof.message).toBe(everyRecoveryMessage({ ...said, newOwner: owner, ...list, leftOut }))
+    }
+    // One of them has: it is asked about all.
+    listed = { targets: list.targets.slice(0, 1), leftOut: [{ ...out!, chainId: 1, safe: SAFE, hasMoney: false }, out] }
+    expect([await again(), (asked as { chainId: number }[][]).map((l) => l.map((s) => s.chainId))]).toEqual(['RECOVERY_LEFT_OUT', [[1, 143]]])
+    // A list that is not of this account, or a refusal of it.
+    answer = true
+    for (const [bad, code] of [[{ ...list, targets: [{ ...list.targets[0], safe: MONAD }] }, 'BUILD_MISMATCH'], [null, 'BUILD_MISMATCH'], [new RecoveryRequestError('RECOVERY_NOT_OFFERED', 'no'), 'RECOVERY_NOT_OFFERED']] as const) {
+      listed = bad
+      expect([await again(), steps.at(-1)]).toEqual([code, 'targets'])
+    }
+    listed = list
+    // Refused by one of our own codes, or nobody knows.
+    for (const [bad, code] of [
+      [new RecoveryRequestError('RECOVERY_TARGET_REFUSED', 'no'), 'RECOVERY_TARGET_REFUSED'],
+      [new RecoveryRequestError('RECOVERY_READ_UNAVAILABLE', 'no'), 'RECOVERY_READ_UNAVAILABLE'],
+      [new RecoveryRequestError('RECOVERY_UNAVAILABLE', 'no'), 'RECOVERY_UNKNOWN'],
+      [new RecoveryRequestError('SOMETHING_ELSE', 'no'), 'RECOVERY_UNKNOWN'],
+      [null, 'RECOVERY_UNKNOWN'],
+      [{ attempt: 7, progress }, 'RECOVERY_UNKNOWN'],
+      [{ attempt: c.nonce, progress: { state: 'waiting' } }, 'RECOVERY_UNKNOWN'],
+    ] as const) {
+      started = bad
+      expect([await again(), steps.at(-1)]).toEqual([code, 'start'])
+    }
   })
 
   test('checkPrepared: the hash the browser computes must match', () => {

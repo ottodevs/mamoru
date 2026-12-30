@@ -39,12 +39,7 @@ import { logErr, shortAddress } from './metrics.ts'
 import { endOfNonce, RECOVERY_EVENTS, RecoveryEvents, type ModuleEvent, type RecoveryEnd } from './recovery-watch.ts'
 import { askWitnesses, opinions, WITNESSES_NEEDED, type RecoveryWitnesses, type Said } from './recovery-witnesses.ts'
 
-/**
- * otto/mamoru#613 (spec 018 RC-13): whether this version recovers an account on every Safe it has. While it does not, no account
- * with a Safe on another network takes a recovery file: the file would bring back a part of it. The operators ask one another,
- * so one that is behind keeps it closed for the accounts it has a Safe of.
- */
-export const RECOVERS_EVERY_SAFE = false
+export { RECOVERS_EVERY_SAFE } from '@mamoru/account/guardian/recovery-every'
 
 /** How long a prepared request can be signed by the file. */
 export const RECOVERY_PREPARE_TTL_MS = 10 * 60_000
