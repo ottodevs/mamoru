@@ -14,6 +14,7 @@ import { SLEEVE_KEY } from '../onboarding/account.ts'
 import { ownersOf, type AccountRow } from './store.ts'
 import { reconciledOwnerSet } from './owner-set.ts'
 import { ownerRpcUrls, readGuardiansTwice } from './safe-owners.ts'
+import { nonceRefusal } from './safe-nonce.ts'
 import { readStopChain } from './stop-reads.ts'
 import { readMonadSellChain, readReturnHomeChain, sessionSetMismatch } from './return-home-reads.ts'
 import { BASE, ownedSleeve } from '../sleeves.ts'
@@ -279,12 +280,15 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
       if (sibling && hash.toLowerCase() !== (body.built?.safeTxHash ?? '').toLowerCase()) return 'hash'
       return null
     })()
-    if (why || !sibling) return why ? refusedBuild(c, row, why) : null
+    if (why) return refusedBuild(c, row, why)
+    // otto/mamoru#670: kept for a later nonce, this would give Mamoru its permissions back after the owner stopped it.
+    const nonceNow = () => nonceRefusal(c, { chainId: input.chainId, safe: input.safe }, input.safeNonce, `one-authorization prepare for ${row.account_key}`)
+    if (!sibling) return nonceNow()
     // otto/mamoru#613 (spec 018 RC-13): a sibling is set up with exactly the guardians the account's Safe on Base has. Both Safes are
     // read here and the change is worked out again, whether or not the operator's answer has one: it does not get to say who can
     // recover the account, nor to leave out that somebody should, or that the file of the creation should not any more.
     try {
-      return sameFollow(input.guardians, await siblingFollow(c.env, row, BigInt(input.safeNonce) > 0n)) ? null : refusedBuild(c, row, 'guardians')
+      return sameFollow(input.guardians, await siblingFollow(c.env, row, BigInt(input.safeNonce) > 0n)) ? nonceNow() : refusedBuild(c, row, 'guardians')
     } catch (e) {
       if (e instanceof GuardianError && e.code === 'NOT_READ') return apiError(c, 503, 'Your recovery method could not be checked just now. Nothing was signed. Try again in a minute.', 'SIBLING_UNAVAILABLE')
       return refusedBuild(c, row, `guardians: ${e instanceof Error ? e.message : String(e)}`)
@@ -330,7 +334,7 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
       return refusedBuild(c, row, `build: ${e instanceof Error ? e.message : String(e)}`)
     }
     if (hash.toLowerCase() !== (body.safeTxHash ?? '').toLowerCase()) return refusedBuild(c, row, 'hash')
-    const read = chain ? await readReturnHomeChain(chain.fetch, fundingRpcUrls(c.env, row.chain_id), registryOf(row.chain_id), row.address as Address) : null
+    const read = chain ? await readReturnHomeChain(chain.fetch, fundingRpcUrls(c.env, row.chain_id), registryOf(row.chain_id), row.address as Address, String(input.safeNonce)) : null
     if (!read) {
       console.error(`return-home prepare for ${row.account_key} not checked: no chain read`)
       return apiError(c, 503, 'Mamoru could not check this transfer against the chain just now. Nothing was signed. Try again in a minute.', 'RETURN_HOME_CHECK_UNAVAILABLE')
@@ -429,7 +433,7 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
     }
     if (said) return refusedBuild(c, row, `summary: ${said}`)
     const swaps = stopQuotes(input, registryOf(row.chain_id))
-    const read = chain ? await readStopChain(chain.fetch, fundingRpcUrls(c.env, row.chain_id), registryOf(row.chain_id), row.address as Address, swaps) : null
+    const read = chain ? await readStopChain(chain.fetch, fundingRpcUrls(c.env, row.chain_id), registryOf(row.chain_id), row.address as Address, swaps, String(input.safeNonce)) : null
     if (!read) {
       console.error(`stop prepare for ${row.account_key} not checked: no chain read`)
       return apiError(c, 503, 'Mamoru could not check this Stop against the chain just now. Nothing was signed. Try again in a minute.', 'STOP_CHECK_UNAVAILABLE')

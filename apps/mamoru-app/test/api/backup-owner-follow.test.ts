@@ -10,6 +10,7 @@ import { resetOperatorHealth } from '../../src/api/sleeves.ts'
 import { FOLLOW_AGAIN_MS, NOT_SENT } from '../../src/api/accounts/backup-owner.ts'
 import { OWNERS_NEXT_MS, readSafeOwners } from '../../src/api/accounts/owner-set.ts'
 import { harness, ORIGIN, PASSKEY_A, register, sessionCookie } from './helpers.ts'
+import { modulesAnswer } from './recovery-modules.ts'
 
 // otto/mamoru#508: a second signer on every Safe of the account. Once the home on Base holds the backup (recorded in
 // account_owner_sets and read on chain), the Worker asks the operator of each other Safe for the same add (the design-C
@@ -97,6 +98,8 @@ function world(o: { v4Remote?: boolean } = {}) {
   const final: { monad?: Safe; ethereum?: Safe } = {}
   /** The second Monad provider answering otherwise. */
   const monad2: { safe?: Safe } = {}
+  /** How far the read before the prepare is passed on is from the first one; `on`: on that network alone. */
+  const again: { behind: bigint; on?: number } = { behind: 0n }
   /** Every follower read: provider, method, block it asked at. */
   const asked: { url: string; method: string; block: string }[] = []
   // Quantities as providers send them: no leading zeros, so an odd count of digits (0x10a, 0x100, Ethereum's 0x1).
@@ -114,8 +117,11 @@ function world(o: { v4Remote?: boolean } = {}) {
     if (req.method === 'eth_chainId') return ok(`0x${(url.includes('eth-rpc2') && eth2.chainId !== undefined ? eth2.chainId : isMonad ? 143 : isEth ? 1 : 8453).toString(16)}`)
     if (!isEth && !isMonad) {
       if (req.method !== 'eth_call') return new Response('down', { status: 503 })
-      return ok(encodeFunctionResult({ abi: safeAbi, functionName: 'getOwners', result: chain.base }))
+      return ok(modulesAnswer((req.params[0] as { data: Hex }).data, {}) ?? encodeFunctionResult({ abi: safeAbi, functionName: 'getOwners', result: chain.base }))
     }
+    // otto/mamoru#670: the nonce once more, as two providers say it, right before the prepare is passed on.
+    const twice = req.method === 'eth_call' ? modulesAnswer((req.params[0] as { data: Hex }).data, {}, isMonad ? 143 : 1, ((second && isMonad && 'safe' in monad2 ? monad2.safe : isMonad ? chain.monad : chain.ethereum)?.nonce ?? 0n) + (again.on === undefined || again.on === (isMonad ? 143 : 1) ? again.behind : 0n)) : null
+    if (twice) return ok(twice)
     if (req.method === 'eth_blockNumber') return ok(`0x${HEAD.toString(16)}`)
     // Ethereum names its finalized block; Monad's providers here do not (the Worker reads MONAD_SAFE_DEPTH under the head).
     if (req.method === 'eth_getBlockByNumber') return isMonad ? Response.json({ jsonrpc: '2.0', id: req.id, error: { code: -32602, message: 'unsupported tag' } }) : ok({ number: `0x${FINAL.toString(16)}` })
@@ -135,7 +141,7 @@ function world(o: { v4Remote?: boolean } = {}) {
   }
   const clock = { now: new Date('2026-12-08T10:00:00Z') }
   const h = harness(() => clock.now, {
-    env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET, OPERATOR_URL_143: MONAD_OPERATOR, BASE_RPC_URLS: 'https://base-rpc.test', MONAD_RPC_URLS: 'https://monad-rpc.test,https://monad-rpc2.test', ETH_RPC_URL: 'https://eth-rpc.test,https://eth-rpc2.test' },
+    env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET, OPERATOR_URL_143: MONAD_OPERATOR, BASE_RPC_URLS: 'https://base-rpc.test,https://base-rpc2.test', MONAD_RPC_URLS: 'https://monad-rpc.test,https://monad-rpc2.test', ETH_RPC_URL: 'https://eth-rpc.test,https://eth-rpc2.test' },
     operatorFetch,
     chainFetch,
   })
@@ -147,6 +153,7 @@ function world(o: { v4Remote?: boolean } = {}) {
     eth2,
     final,
     monad2,
+    again,
     asked,
     lands,
     seen,
@@ -505,6 +512,27 @@ describe('#508: the same signer on every Safe of the account (Worker)', () => {
     expect(await code(await ob.addOnBase())).toEqual([503, 'BACKUP_FOLLOWER_UNAVAILABLE'])
   })
 
+  test('otto/mamoru#670: the add on another Safe is passed on only while two providers have it at that nonce', async () => {
+    for (const [chainId, key] of [[143, 'monad'], [1, 'ethereum']] as const) {
+      const w = world()
+      w.chain[key] = { owners: [SIGNER], nonce: 7n }
+      const o = await w.owner({ monad: chainId === 143 })
+      for (const behind of [1n, -1n]) {
+        w.again.behind = behind
+        expect([chainId, behind, await code(await o.post('/follow', { chainId }))]).toEqual([chainId, behind, [503, 'CHAIN_UNREADABLE']])
+      }
+      expect(w.holds()).toEqual([])
+      w.again.behind = 0n
+      // One provider alone is not two.
+      if (chainId === 143) {
+        w.h.env.MONAD_RPC_URLS = 'https://monad-rpc.test'
+        expect(await code(await o.post('/follow', { chainId }))).toEqual([503, 'CHAIN_UNREADABLE'])
+        w.h.env.MONAD_RPC_URLS = 'https://monad-rpc.test,https://monad-rpc2.test'
+      }
+      expect((await o.post('/follow', { chainId })).status).toBe(200)
+    }
+  })
+
   test('nothing to follow before the home holds a recorded backup; the home must hold it now (prepare and submit); only Monad and Ethereum', async () => {
     const w = world()
     const none = await w.owner({ recorded: false })
@@ -818,6 +846,19 @@ describe('#676: approvals given in a row', () => {
     expect(p.next![0]!.prepared.safe).toBe(SLEEVE)
     expect(w.seen.map((c) => [c.who, c.path])).toEqual([['base', '/backup-owner/prepare']])
     expect(w.holds()).toEqual([])
+  })
+
+  test('otto/mamoru#670: a Safe whose nonce is another one by the second read is left out of the row, and Base goes on', async () => {
+    for (const [on, others] of [[143, [1]], [1, [143]]] as const)
+      for (const behind of [1n, -1n]) {
+        const w = world()
+        w.chain.monad = { owners: BEFORE, nonce: 7n }
+        w.chain.ethereum = { owners: BEFORE, nonce: 3n }
+        const a = await w.owner()
+        Object.assign(w.again, { behind, on })
+        const r = await a.addOnBase()
+        expect([on, behind, r.status, ((await json(r)) as unknown as Prepared).next?.map((n) => n.chainId)] as unknown[]).toEqual([on, behind, 200, others])
+      }
   })
 
   test('approved in a row: Base first, then the other networks, with no other approval; no operator sees one before its turn, and no log has it', async () => {

@@ -40,7 +40,8 @@ const MONAD_PIN = '0x000000000000000000000000000000000000f00d'
  * `holds`: what the recovery modules hold for the home, as the Worker's own nodes say it; `there`: the same of the Safe on Ethereum. By
  * default nothing, and no Safe there. Null: those nodes do not answer. `second`: what the second one says, where it is another thing.
  */
-type Reads = { holds?: OnModules | 'none' | null; there?: OnModules | 'none' | null; second?: { holds?: OnModules | 'none'; there?: OnModules | 'none' }; /** The file the account was created with. */ created?: string }
+type Reads = { holds?: OnModules | 'none' | null; there?: OnModules | 'none' | null; second?: { holds?: OnModules | 'none'; there?: OnModules | 'none' }; /** The file the account was created with. */ created?: string; /** The nonce of a Safe, as each of the two nodes says it: 0 unless said. */ nonces?: Partial<Record<Network, [bigint, bigint]>> }
+type Network = 'home' | 'ethereum' | 'monad'
 
 async function world(prepare: (b: AccountRow) => unknown, opts: { sleeve?: boolean; pin?: string | null; scope?: 'mine' | 'other' } & Reads = {}) {
   let base!: AccountRow
@@ -60,16 +61,16 @@ async function world(prepare: (b: AccountRow) => unknown, opts: { sleeve?: boole
   }
   const says = { holds: {}, there: 'none' as const, ...opts }
   const chainFetch = async (url: string, init: RequestInit) => {
-    const [node, network] = new URL(url).hostname.split('.') as [string, 'home' | 'ethereum']
+    const [node, network] = new URL(url).hostname.split('.') as [string, Network]
     const which = network === 'home' ? 'holds' : 'there'
-    const on = (node === 'two' ? opts.second?.[which] : undefined) ?? says[which]
+    const on = network === 'monad' ? {} : (node === 'two' ? opts.second?.[which] : undefined) ?? says[which]
     seen.push(`read ${network}`)
     if (on === null) return new Response('down', { status: 503 })
     const { id, params } = JSON.parse(String(init.body)) as { id: number; params: [{ data: `0x${string}` }] }
-    return Response.json({ jsonrpc: '2.0', id, result: modulesAnswer(params[0].data, on, network === 'home' ? 8453 : 1) })
+    return Response.json({ jsonrpc: '2.0', id, result: modulesAnswer(params[0].data, on, { home: 8453, ethereum: 1, monad: 143 }[network], opts.nonces?.[network]?.[node === 'two' ? 1 : 0]) })
   }
   const urls = (network: string) => ['one', 'two'].map((node) => `https://${node}.${network}.test/rpc`).join(',')
-  const h = harness(undefined, { chainFetch, env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_URL_143: 'https://monad.test', OPERATOR_SECRET, BASE_RPC_URLS: urls('home'), ETHEREUM_RPC_URLS: urls('ethereum'), ETH_RPC_URL: 'https://two.ethereum.test/rpc' }, operatorFetch, remoteRegistry: () => withPinnedV3() })
+  const h = harness(undefined, { chainFetch, env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_URL_143: 'https://monad.test', OPERATOR_SECRET, BASE_RPC_URLS: urls('home'), MONAD_RPC_URLS: urls('monad'), ETHEREUM_RPC_URLS: urls('ethereum'), ETH_RPC_URL: 'https://two.ethereum.test/rpc' }, operatorFetch, remoteRegistry: () => withPinnedV3() })
   const res = await register(h, PASSKEY_A)
   const cookie = sessionCookie(res)
   const { accountKey } = (await res.json()) as { accountKey: string }
@@ -310,10 +311,10 @@ describe('one-authorization prepares are rebuilt by the Worker (#311)', () => {
     test('one that signs a later nonce is there: providers that find no Safe have not read it, and it does not start as it was created', async () => {
       const later = (b: AccountRow) => ({ ...sibling(b), safeNonce: '1' })
       const there = guardianFollow(held(), held(FILE), null, registryFor(1))
-      expect(await asked(adding(there, later), { holds: holds(FILE), there: holds() })).toEqual(OK)
+      expect(await asked(adding(there, later), { holds: holds(FILE), there: holds(), nonces: { ethereum: [1n, 1n] } })).toEqual(OK)
       for (const named of [change([FILE]), there, null]) expect([named, await asked(adding(named, later), { holds: holds(FILE), there: 'none' })]).toEqual([named, UNREAD])
       // The home says for itself whether it is made.
-      expect(await asked(adding(null, later), { created: LEFT, holds: 'none', there: holds(LEFT) })).toEqual(OK)
+      expect(await asked(adding(null, later), { created: LEFT, holds: 'none', there: holds(LEFT), nonces: { ethereum: [1n, 1n] } })).toEqual(OK)
     })
 
     test('a Safe that cannot be read, or of which two nodes say different things: nothing is passed on, with or without a change in it', async () => {
@@ -326,7 +327,7 @@ describe('one-authorization prepares are rebuilt by the Worker (#311)', () => {
         for (const named of [change([FILE]), null]) expect([reads, await asked(adding(named), reads)]).toEqual([reads, NO])
     })
 
-    test('no other step takes any, even the ones the home has, and none of them asks for it', async () => {
+    test('no other step takes any, even the ones the home has, and none of them asks for it: only for the nonce it spends', async () => {
       const onBase = (guardians: GuardianFollow | null) => (b: AccountRow) => {
         const o = offer(home(b))
         return guardians ? { ...o, input: { ...o.input, guardians } } : o
@@ -338,8 +339,8 @@ describe('one-authorization prepares are rebuilt by the Worker (#311)', () => {
       log.mockRestore()
       // Before anything is built with them.
       expect(said).toEqual(['guardians'])
-      const plain = await world(onBase(null), { holds: null, there: null })
-      expect([(await plain.call('/migrate-v4/prepare', { method: 'POST', body: '{}' })).status, plain.seen.filter((x) => x.startsWith('read'))]).toEqual([200, []])
+      const plain = await world(onBase(null), { there: null })
+      expect([(await plain.call('/migrate-v4/prepare', { method: 'POST', body: '{}' })).status, plain.seen.filter((x) => x.startsWith('read'))]).toEqual([200, ['read home', 'read home']])
     })
   })
 
@@ -358,6 +359,24 @@ describe('one-authorization prepares are rebuilt by the Worker (#311)', () => {
     expect((await t.call('/migrate-v4/prepare', { method: 'POST', body: '{"step":1}' })).status).toBe(200)
     moveTo = '0x00000000000000000000000000000000000b0b00'
     expect((await t.call('/migrate-v4/prepare', { method: 'POST', body: '{"step":1}' })).status).toBe(502)
+  })
+
+  test('otto/mamoru#670: only at the nonce its Safe is at now, as two nodes say it: one for later would give Mamoru its permissions back', async () => {
+    const paths = { '/activate/prepare': 'home', '/migrate-v4/prepare': 'home', '/ethereum-sibling/prepare': 'ethereum' } as const
+    const log = spyOn(console, 'error').mockImplementation(() => {})
+    for (const [path, network] of Object.entries(paths)) {
+      const at = async (signed: bigint, nonces: [bigint, bigint]) => {
+        const with_ = (i: MigrateV4Input) => ({ ...i, safeNonce: signed.toString() })
+        const t = await world((b) => (network === 'home' ? offer(with_(home(b))) : { ...offer(with_(sibling(b))), built: { input: with_(sibling(b)), safeTxHash: buildMigrateV4(with_(sibling(b)), registryFor(1)).safeTxHash } }), { scope: 'mine', there: {}, nonces: { [network]: nonces } })
+        const r = await t.call(path, { method: 'POST', body: '{}' })
+        return [r.status, ((await r.json()) as { code?: string }).code]
+      }
+      expect([path, await at(4n, [4n, 4n])]).toEqual([path, [200, undefined]])
+      for (const signed of [3n, 5n, 6n]) expect([path, signed, await at(signed, [4n, 4n])]).toEqual([path, signed, [503, 'CHAIN_UNREADABLE']])
+      // Two that do not say the same: nobody knows, whichever of them it is.
+      for (const nonces of [[4n, 5n], [5n, 4n]] as [bigint, bigint][]) expect([path, nonces, await at(4n, nonces)]).toEqual([path, nonces, [503, 'CHAIN_UNREADABLE']])
+    }
+    log.mockRestore()
   })
 })
 

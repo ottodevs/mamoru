@@ -7,6 +7,7 @@ import { address, entry, erc20Abi, type Registry } from '@mamoru/registry'
 import { poolObserveAbi, twapTickOf } from '@mamoru/uniswap-v3/twap'
 import { rpc } from './chain-funding.ts'
 import { MAX_PROVIDERS, type ChainFetch } from './other-chains.ts'
+import { nonceOf } from './stop-reads.ts'
 
 // otto/mamoru#428 (spec 014, RH-03): what the Worker reads itself on the remote chain before a return home may be signed, so
 // the amount and the sessions are not only the operator's word: the Safe's USDC balance and every session SmartSession
@@ -41,13 +42,23 @@ export async function fromOneProvider<T>(urls: readonly string[], chainId: numbe
   return null
 }
 
-/** The Safe's USDC, its WMON and its enabled sessions, from one provider; null when no provider answers all three. */
-export function readReturnHomeChain(fetcher: ChainFetch, urls: readonly string[], registry: Registry, safe: Address): Promise<{ usdc: bigint; wmon: bigint; enabled: Hex[] } | null> {
-  return fromOneProvider(urls, registry.chainId, async (url) => ({
-    usdc: await balanceOf(fetcher, url, address('USDC', registry), safe),
-    wmon: await balanceOf(fetcher, url, address(MONAD_SELL_TOKEN, registry), safe),
-    enabled: await enabledSessions(fetcher, url, registry, safe),
-  }))
+/**
+ * The Safe's USDC, its WMON and its enabled sessions, from one provider that has it at `nonce`, the one the return spends
+ * (otto/mamoru#670); null when no provider answers all of it. One is enough: it only takes the money home.
+ */
+export function readReturnHomeChain(fetcher: ChainFetch, urls: readonly string[], registry: Registry, safe: Address, nonce: string): Promise<{ usdc: bigint; wmon: bigint; enabled: Hex[] } | null> {
+  return fromOneProvider(urls, registry.chainId, async (url) => {
+    const at = await nonceOf(fetcher, url, safe)
+    if (at.toString() !== nonce) {
+      console.error('return home prepared at another nonce', registry.chainId, `nonce ${nonce.slice(0, 40)}, the Safe is at ${at}`)
+      throw new Error('another nonce')
+    }
+    return {
+      usdc: await balanceOf(fetcher, url, address('USDC', registry), safe),
+      wmon: await balanceOf(fetcher, url, address(MONAD_SELL_TOKEN, registry), safe),
+      enabled: await enabledSessions(fetcher, url, registry, safe),
+    }
+  })
 }
 
 /**

@@ -1169,6 +1169,97 @@ describe('taking it off', () => {
       }
   })
 
+  const THIRD = getAddress(`0x5a7e${'0c'.repeat(18)}`) as Address
+  // otto/mamoru#671: the home took a signer off and still opens. The other Safe would be left with one, so what else opens it is asked, of the home too.
+  const signers = (o: Opts, net: 'sibling' | 'remote') => {
+    const w = last(o, net, [SECOND, ...OWNERS])
+    // What says that a signer change landed is a block some way under the head.
+    Object.assign(w.chains[net].client, { getBlockNumber: async () => 10_000n, getTransactionCount: async () => 1 })
+    const [op, who, at] = net === 'sibling' ? [w.base.op, ctx, { chainId: 1 }] as const : [w.monad.op, monadCtx, {}] as const
+    const asks = () => op.prepareBackupOwner(who, { ...at, remove: SECOND, intendedOwners: OWNERS } as never)
+    const sends = (p: Awaited<ReturnType<typeof asks>>) => op.submitBackupOwner(who, { ...approve(live, p), ...at, namedRemove: SECOND } as never)
+    const held = (g: Address[]) => void Object.assign(w.chains.home.chain.held.get(RECOVERY_MODULE)!, { guardians: g, threshold: g.length ? 1n : 0n })
+    /** What the read of the recovery on the home does: its owners are read apart. */
+    const real = w.chains.home.client.getCode
+    const home = (says: 'read' | 'down' | 'none') => void (w.chains.home.client.getCode = says === 'read' ? real : ((async (a: Parameters<typeof real>[0]) => (!isAddressEqual(a.address, HOME) ? real(a) : says === 'none' ? undefined : Promise.reject(new Error('HTTP 503')))) as never))
+    return { w, asks, sends, held, home, left: () => w.chains[net].chain.owners }
+  }
+
+  test('otto/mamoru#671: a signer goes from another Safe only while a way back stays that the home has now, whatever the record says of it', async () => {
+    const [OK, LAST] = ['OK', 'SIGNER_LAST_METHOD']
+    const cases: [string, Address[], Address[], string, AccountState['guardian']?][] = [
+      ['a file that the home has', [FILE], [FILE], OK],
+      ['the team that the home has', [TEAM], [TEAM], OK],
+      ['both', [FILE, TEAM], [FILE, TEAM], OK],
+      ['the file of the home, beside the team that left it', [FILE], [FILE, TEAM], OK],
+      ['nothing', [FILE], [], LAST],
+      ['a file that left the home, on record still', [], [FILE], LAST, { address: FILE, at: 'then', proof: { kind: 'file', nonce: '2' } }],
+      ['a file changed for another', [Y], [FILE], LAST, { address: FILE, at: 'then', proof: { kind: 'file', nonce: '2' } }],
+      ['the new file, with the first one still on record', [Y], [Y], OK, { address: FILE, at: 'then', proof: { kind: 'file', nonce: '2' } }],
+      ['the team that left the home, with a file there', [FILE], [TEAM], LAST],
+      ['the team that left the home, with nobody there', [], [TEAM], LAST],
+      ["two keys that the home has: either may be nobody's", [FILE, STRANGER], [FILE, STRANGER], LAST],
+    ]
+    for (const net of ['sibling', 'remote'] as const)
+      for (const [name, home, there, want, record] of cases) {
+        const s = signers({ on: { home, [net]: there } }, net)
+        if (record) for (const acc of [s.w.base.acc, s.w.monad.acc]) acc.guardian = record
+        const p = s.asks()
+        expect([net, name, await code(p)]).toEqual([net, name, want])
+        if (want === OK) {
+          // What the home holds when it is sent decides, and not what it held when it was asked for.
+          s.held([])
+          expect([net, name, await code(s.sends(await p)), s.w.chains[net].sent]).toEqual([net, name, LAST, []])
+          s.held(home)
+          expect([net, name, await code(s.asks().then(s.sends)), s.left()]).toEqual([net, name, OK, OWNERS])
+        }
+      }
+  })
+
+  test('otto/mamoru#671: with the home not read it is "not now", and with two ways to sign left nobody has to know', async () => {
+    const why = (p: Promise<unknown>) => p.then(() => 'OK', (e: HttpError) => `${e.status} ${e.code}`)
+    const UNREAD = '503 BACKUP_READ_UNAVAILABLE'
+    for (const net of ['sibling', 'remote'] as const)
+      for (const says of ['down', 'none'] as const) {
+        const s = signers({ on: { home: [FILE], [net]: [FILE] } }, net)
+        const p = await s.asks()
+        s.home(says)
+        expect([net, says, await why(s.asks())]).toEqual([net, says, UNREAD])
+        s.home('read')
+        const q = await s.asks()
+        s.home(says)
+        expect([net, says, await why(s.sends(q)), s.w.chains[net].sent]).toEqual([net, says, UNREAD, []])
+        expect(p.safeTxHash).toBe(q.safeTxHash)
+        // Two are left: it goes.
+        const two = signers({ on: { home: [FILE], [net]: [FILE] } }, net)
+        two.w.chains[net].chain.owners = [SECOND, THIRD, ...OWNERS]
+        two.w.chains.home.chain.owners = [THIRD, ...OWNERS]
+        two.home(says)
+        const at = net === 'sibling' ? { chainId: 1 } : {}
+        const [op, who] = net === 'sibling' ? [two.w.base.op, ctx] : [two.w.monad.op, monadCtx]
+        const r = op.prepareBackupOwner(who, { ...at, remove: SECOND, intendedOwners: [THIRD, ...OWNERS] } as never)
+        expect([net, says, await why(r)]).toEqual([net, says, 'OK'])
+      }
+    // An add takes no way in off anything: the recovery of the home is not asked about, so it can be down.
+    for (const net of ['sibling', 'remote'] as const) {
+      const s = signers({ on: { home: [FILE], [net]: [FILE] } }, net)
+      s.w.chains[net].chain.owners = [...OWNERS]
+      s.w.chains.home.chain.owners = [THIRD, ...OWNERS]
+      const code = spyOn(s.w.chains.home.client, 'getCode')
+      const [op, who, at] = net === 'sibling' ? [s.w.base.op, ctx, { chainId: 1 }] as const : [s.w.monad.op, monadCtx, {}] as const
+      const added = await why(op.prepareBackupOwner(who, { ...at, backup: THIRD, intendedOwners: [THIRD, ...OWNERS] } as never))
+      expect([net, added, code.mock.calls.length]).toEqual([net, 'OK', 0])
+    }
+    // Two recovery modules on the home: what the second one holds was not read, so none there is the one that stays.
+    for (const net of ['sibling', 'remote'] as const) {
+      const s = signers({ on: { home: [FILE], [net]: [FILE] } }, net)
+      const { chain } = s.w.chains.home
+      chain.held.set(LONG, { ...holding, guardians: [FILE] } as never)
+      chain.modules = [...chain.modules, LONG]
+      expect([net, await code(s.asks())]).toEqual([net, 'SIGNER_LAST_METHOD'])
+    }
+  })
+
   test('nothing is taken off until the list is on disk; what is on it already goes with a full disk too, and a restart knows of it', async () => {
     const w = removable()
     w.base.disk.full = true

@@ -257,6 +257,24 @@ export async function statusForRules(env: Env, row: Pick<AccountRow, 'account_ke
 }
 
 /**
+ * otto/mamoru#613 (spec 018 RC-14), #671: a Safe of the account on another network as the rules read it (`statusThere`), from what two
+ * providers of each network say of it and of the home now, with the owners Mamoru cannot sign with there left out of the count. `there`:
+ * what was read of it, its nonce too. `going`: the guardian that is being taken off, if one is. Null: not read, or whose its guardians
+ * are cannot be told.
+ */
+export async function waysInThere(c: Context<AppEnv>, row: AccountRow, at: { chainId: ChainThere; safe: Address }, going?: Address): Promise<{ status: DeployedStatus; there: WaysInAnswer } | null> {
+  const teams = teamSafes(c.env)
+  if (teams === 'unread') return null
+  const [home, read] = await Promise.all([readGuardiansTwice(c.var.chainFetch, ownerRpcUrls(c.env, BASE), BASE, row.address), readWaysInTwice(c.var.chainFetch, ownerRpcUrls(c.env, at.chainId), at.chainId, at.safe)])
+  if (home.kind !== 'safe' || read.kind !== 'safe') return null
+  const counted = await approvingThere(c.env.DB, row, read)
+  if (!counted) return null
+  const said = statusThere({ safe: at.safe, chainId: at.chainId, read, onHome: home.guardians, teams, ...(going ? { going } : {}) })
+  const status = await statusForRules(c.env, row, { status: 200, type: 'application/json', text: JSON.stringify(said) }, counted)
+  return status?.state === 'deployed' ? { status, there: read } : null
+}
+
+/**
  * otto/mamoru#615: a deployed status with what is known of the team's Safes among its guardians; none is offered here. The operator has
  * its own configuration and has read those Safes, this side has the environment's: whichever of the two trusts a guardian less is right
  * about it, so one that needs a single key for either needs one, and one that does not count for either does not, and needs one too. When
@@ -475,16 +493,9 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
       const named = typeof at.safe === 'string' && isAddress(at.safe, { strict: false }) ? (getAddress(at.safe) as Address) : null
       const safe = named ?? ((at.chainId === ETHEREUM ? row.address : (await designCRow(c.env.DB, row))?.address) as Address | undefined)
       if (!safe || (at.chainId === ETHEREUM && !isAddressEqual(safe, row.address))) return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
-      // Which of its guardians is the team's, and which one the account's own, cannot be told then.
-      const teams = teamSafes(c.env)
-      if (teams === 'unread') return unread()
-      const [home, read] = await Promise.all([readGuardiansTwice(c.var.chainFetch, ownerRpcUrls(c.env, BASE), BASE, row.address), readWaysInTwice(c.var.chainFetch, ownerRpcUrls(c.env, at.chainId), at.chainId, safe)])
-      if (home.kind !== 'safe' || read.kind !== 'safe') return unread()
-      const counted = await approvingThere(c.env.DB, row, read)
-      if (!counted) return unread()
-      there = read
-      const said = statusThere({ safe, chainId: at.chainId, read, onHome: home.guardians, teams, going: guardian })
-      status = await statusForRules(c.env, row, { status: 200, type: 'application/json', text: JSON.stringify(said) }, counted)
+      const read = await waysInThere(c, row, { chainId: at.chainId, safe }, guardian)
+      if (!read) return unread()
+      ;({ status, there } = read)
     }
     if (!status || status.state !== 'deployed') return unread()
     const owners = status.owners.map((o) => getAddress(o) as Address)

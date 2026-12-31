@@ -86,7 +86,7 @@ import type { AccountState, ArmedActivation, RecoverySlot, RemoteSafeRecord, Sta
 import { poolDepthFor, type PoolDepthCache } from './pool-depth.ts'
 import { livePoolStats, monadPoolStats, type PoolStatsCache } from './pool-stats.ts'
 import { depthShortOf, fitRemoteCap, v4OpRoom } from './remote-depth.ts'
-import { BackupOwnerRefusal, BackupOwnerRelay, type BackupOwnerDone, type BackupOwnerToSign, type BackupPrepareBody, type BackupRelayDeps, type BackupSubmitBody } from './backup-owner.ts'
+import { BackupOwnerRefusal, BackupOwnerRelay, type BackupOwnerDone, type BackupOwnerToSign, type BackupAccount, type BackupPrepareBody, type BackupRelayDeps, type BackupSubmitBody } from './backup-owner.ts'
 import { createSignerTx, execCall, NOT_OWNER, ownersNow, resolveApprover, SIGNER_CREATE_GAS, signerSeen, type Approver, type ApproverCheck } from './approver.ts'
 import { followerState, ownerAddsFor, readSafe as readOwners, type OwnerClient } from '@mamoru/account/backup-owner'
 import { approvalSignature, verifyApproval, type ApprovingSigner } from '@mamoru/account/passkey-owner'
@@ -3124,7 +3124,8 @@ export class Operator {
       }
       // otto/mamoru#615: what the team's Safe counts for, asked by the relay on whichever Safe this is, is from a read of the last minute.
       if (body?.remove !== undefined) await this.cfg.teamSafe?.fresh()
-      return await this.relayFor(target).prepare({ accountKey: ctx.accountKey, safe: live.safe, role: target, webauthn: live.webauthn, approver: live.approver, found: this.foundOn(acc) }, body).catch((e) => this.backupRefusal(e))
+      const back = await this.waysBackWithout(acc, target, body?.remove !== undefined)
+      return await this.relayFor(target).prepare({ accountKey: ctx.accountKey, safe: live.safe, role: target, webauthn: live.webauthn, approver: live.approver, ...back }, body).catch((e) => this.backupRefusal(e))
     } finally {
       release()
     }
@@ -3151,6 +3152,7 @@ export class Operator {
         await this.removalGate(acc)
       }
       if (body?.namedRemove !== undefined) await this.cfg.teamSafe?.fresh()
+      const back = await this.waysBackWithout(acc, target, body?.namedRemove !== undefined)
       // otto/mamoru#508: the home's owners on Base once more, right before the send: a signer removed there since is not sent.
       // Accepted (narrowed, not closed): a removal on Base between this read and the broadcast, by the owner while their
       // own approval is being sent elsewhere (docs/backup-owner-in-flight.md).
@@ -3162,7 +3164,7 @@ export class Operator {
               if (!home) throw new BackupOwnerRefusal(503, 'BACKUP_READ_UNAVAILABLE', 'your Safe on Base could not be read just now: nothing was sent, try again in a minute')
               if (!sameOwnerList(home, want)) throw new BackupOwnerRefusal(409, 'BACKUP_ORDER_MISMATCH', 'your Safe on Base changed: nothing was sent')
             }
-      const done = await this.relayFor(target).submit({ accountKey: ctx.accountKey, safe: live.safe, role: target, webauthn: live.webauthn, approver: live.approver, found: this.foundOn(acc), ...(beforeSend ? { beforeSend } : {}) }, body).catch((e) => this.backupRefusal(e))
+      const done = await this.relayFor(target).submit({ accountKey: ctx.accountKey, safe: live.safe, role: target, webauthn: live.webauthn, approver: live.approver, ...back, ...(beforeSend ? { beforeSend } : {}) }, body).catch((e) => this.backupRefusal(e))
       console.log(`[backup-owner] ${ctx.accountKey.slice(0, 8)} ${shortAddress(live.safe)} on ${done.chainId} owners now ${done.owners.length}${done.txHash ? ` tx ${done.txHash}` : ''}`)
       if (target === 'home') this.backupLanded(acc)
       return done
@@ -3928,12 +3930,24 @@ export class Operator {
    */
   private async removing(acc: AccountState, live: LiveAccount, target: 'home' | 'sibling' | 'remote'): Promise<GuardianAccount> {
     const account = { accountKey: acc.accountKey, safe: live.safe, webauthn: live.webauthn, approver: live.approver }
-    if (target === 'home') return { ...account, found: this.foundOn(acc) }
+    return { ...account, ...(target === 'home' ? { found: this.foundOn(acc) } : await this.noWayBackOn(acc, target)) }
+  }
+
+  /**
+   * What is no way back into the account's Safe on another network, for whatever is about to be taken off it, a guardian (`going`) or a
+   * signer (otto/mamoru#671): as `removing` says. With nobody going, no guardian counts while the home is not read.
+   */
+  private async noWayBackOn(acc: AccountState, target: 'sibling' | 'remote'): Promise<{ found: (guardian: string, going?: string) => boolean; homeUnread?: true }> {
     const home = await (target === 'remote' ? this.homeFromHere(acc) : readGuardian(this.client as unknown as GuardianClient, getAddress(acc.ctx.address) as Address, baseRegistry)).catch(() => null)
     const others = (g: string, going?: string) => !going || !isAddressEqual(g as Address, going as Address)
-    if (home?.kind !== 'safe') return { ...account, homeUnread: true, found: others }
+    if (home?.kind !== 'safe') return { homeUnread: true, found: others }
     // With two recovery modules on, what the second one holds was not read.
-    return { ...account, found: home.recoveryModulesOn.length > 1 ? others : noWayBackThere(inPower(home), (g) => this.isTeam(g)) }
+    return { found: home.recoveryModulesOn.length > 1 ? others : noWayBackThere(inPower(home), (g) => this.isTeam(g)) }
+  }
+
+  /** otto/mamoru#671: the same for a signer that goes. On the home by the record, as for a guardian; an add asks nothing, and reads nothing. */
+  private async waysBackWithout(acc: AccountState, target: 'home' | 'sibling' | 'remote', removal: boolean): Promise<Pick<BackupAccount, 'found' | 'homeUnread'>> {
+    return target === 'home' || !removal ? { found: this.foundOn(acc) } : this.noWayBackOn(acc, target)
   }
 
   private guardianRelay(): GuardianRelay {

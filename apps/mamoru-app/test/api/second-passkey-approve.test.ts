@@ -273,6 +273,14 @@ describe('RC-07: a passkey that cannot approve on another network is passed over
     }
     w.chain[143] = { ...w.chain[143]!, factory: false }
     expect(await nextOfAdd(w, K2.credentialId)).toEqual([[143, [K1.credentialId]], [1, [K2.credentialId, K1.credentialId]]])
+    // otto/mamoru#671: nor does it count there, so without the wallet the first one would be the only signer on Monad: refused on Base already, with the file or not.
+    const few = await at(all)
+    few.chain[143] = { ...few.chain[143]!, factory: false }
+    for (const file of [false, true]) {
+      if (file) (few.guardians.push(FILE), (few.guardiansThere[143] = [FILE]))
+      const r = await few.post('/signers/remove/prepare', { owner: WALLET }, { hint: K1.credentialId })
+      expect([file, r.status, r.body.code]).toEqual([file, 409, 'SIGNER_OTHER_NETWORKS'])
+    }
     // With the first one gone nobody approves there: Monad is asked for after Base, which says why.
     const gone = await at([WALLET, K2.proxy])
     gone.chain[143] = { ...gone.chain[143]!, factory: false }
@@ -462,6 +470,9 @@ describe('removing a passkey', () => {
     const w = await both({ live: true, any: true })
     const cookie = await k1Gone(w)
     w.chain[1] = { owners: [K2.proxy, SHARED], nonce: 0n }
+    // One passkey is left there, and what the home has too beside it.
+    w.guardians.push(FILE)
+    w.guardiansThere[1] = [FILE]
     const f = await w.post('/backup-owner/follow', { chainId: 1 }, { cookie, hint: K1.credentialId })
     const tx = f.body.prepared as { credentialIds: string[]; prepareId: string; safeTxHash: string }
     expect([f.body.state, tx.credentialIds]).toEqual(['sign', [K2.credentialId]])
@@ -495,6 +506,8 @@ describe('an account whose first passkey is gone approves with the others, whate
       const sent = await w.post('/transfer', approval(K2, txOf(p)), { cookie })
       expect([sent.status, sent.body.by]).toEqual([200, K2.proxy])
       w.monad([K2.proxy, SHARED])
+      w.guardians.push(FILE)
+      w.guardiansThere[143] = [FILE]
       const f = await w.post('/backup-owner/follow', { chainId: 143 }, { cookie, hint: K2.credentialId })
       expect([f.body.state, (f.body.prepared as { credentialIds: string[] }).credentialIds]).toEqual(['sign', [K2.credentialId]])
     })

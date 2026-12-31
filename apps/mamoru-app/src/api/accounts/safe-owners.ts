@@ -179,6 +179,21 @@ export function readRequestableTwice(fetcher: ChainFetch, urls: readonly string[
   )
 }
 
+/** otto/mamoru#670: the nonce the next transaction of `safe` spends, as two providers say. `none`: no code there. */
+export function readNonceTwice(fetcher: ChainFetch, urls: readonly string[], chainId: number, safe: Address): Promise<NonceAnswer | Unread<NonceAnswer>> {
+  return saidTwice<NonceAnswer>(
+    'nonce',
+    urls,
+    chainId,
+    async (url) => {
+      const { block, said } = await atOnce(fetcher, url, chainId, [nonceAsked(safe)])
+      return said[0]!.success && said[0]!.returnData === '0x' ? { kind: 'none', block } : { kind: 'safe', nonce: nonceSaid(said[0]!), block }
+    },
+    0,
+  )
+}
+type NonceAnswer = ({ kind: 'safe'; nonce: bigint } | { kind: 'none' }) & { block: number }
+
 const nonceAsked = (safe: Address): Asked => ({ target: safe, callData: encodeFunctionData({ abi: safeAbi, functionName: 'nonce' }) })
 
 function nonceSaid(said: Said[number]): bigint {

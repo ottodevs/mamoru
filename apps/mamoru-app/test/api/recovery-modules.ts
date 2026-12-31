@@ -1,7 +1,7 @@
 import { decodeFunctionData, encodeAbiParameters, encodeFunctionResult, isAddressEqual, parseAbi, type Hex } from 'viem'
 import type { Address } from '@mamoru/domain'
 import { socialRecoveryModuleAbi } from '@mamoru/account/guardian'
-import { SIGNER_FACTORY } from '@mamoru/account/passkey-owner'
+import { SIGNER_FACTORY, SIGNER_SINGLETON } from '@mamoru/account/passkey-owner'
 import { safeAbi } from '@mamoru/registry'
 
 const multicallAbi = parseAbi(['struct Call3 { address target; bool allowFailure; bytes callData; }', 'struct Result { bool success; bytes returnData; }', 'function aggregate3(Call3[] calls) payable returns (Result[] returnData)'])
@@ -24,8 +24,8 @@ export function ownersAnswer(data: Hex, owners: readonly Address[]): Hex | null 
   }
 }
 
-/** A provider's answer to readGuardiansTwice (src/api/accounts/safe-owners.ts) on `chainId` (Base) at block 100, with the Safe at `nonce`. `none`: no code at the Safe. Null: it is another call. `set`: of readWaysInTwice too, with these owners and no passkey signers there. */
-export function modulesAnswer(data: Hex, holds: OnModules | 'none', chainId = 8453, nonce = 0n, set?: { owners: readonly Address[]; threshold: number }): Hex | null {
+/** A provider's answer to readGuardiansTwice (src/api/accounts/safe-owners.ts) on `chainId` (Base) at block 100, with the Safe at `nonce`. `none`: no code at the Safe. Null: it is another call. `set`: of readWaysInTwice too, with these owners, and with no passkey signers there unless it has the `factory`. */
+export function modulesAnswer(data: Hex, holds: OnModules | 'none', chainId = 8453, nonce = 0n, set?: { owners: readonly Address[]; threshold: number; factory?: true }): Hex | null {
   let calls: readonly { target: Address; callData: Hex }[]
   try {
     calls = decodeFunctionData({ abi: multicallAbi, data }).args[0]
@@ -44,7 +44,7 @@ export function modulesAnswer(data: Hex, holds: OnModules | 'none', chainId = 84
     } catch {
       // A call of the module's.
     }
-    if (set && isAddressEqual(target, SIGNER_FACTORY)) return '0x'
+    if (set && isAddressEqual(target, SIGNER_FACTORY)) return set.factory ? encodeAbiParameters([{ type: 'address' }], [SIGNER_SINGLETON]) : '0x'
     const m = held(target)
     const { functionName } = decodeFunctionData({ abi: socialRecoveryModuleAbi, data: callData })
     if (functionName === 'getGuardians') return encodeFunctionResult({ abi: socialRecoveryModuleAbi, functionName, result: m.guardians ?? [] })

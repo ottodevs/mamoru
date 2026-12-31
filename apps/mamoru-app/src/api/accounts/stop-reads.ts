@@ -38,13 +38,22 @@ async function pausedOf(fetcher: ChainFetch, url: string, registry: Registry, sa
 
 /**
  * The sessions enabled on `safe` and QuoterV2's answer for each of `swaps`, all from the first provider of `urls` that
- * answers every read (two providers' values are never combined); null when no provider answers.
+ * answers every read (two providers' values are never combined) and has the Safe at `nonce`, the one the Stop spends; null when there is
+ * none. otto/mamoru#670: a Stop of a later nonce could be sent weeks after, with the minimums of today. One provider is enough
+ * for it: a second one that is down must not keep anybody from stopping Mamoru.
  */
-export const readStopChain = (fetcher: ChainFetch, urls: readonly string[], registry: Registry, safe: Address, swaps: readonly StopQuote[]): Promise<{ enabled: Hex[]; quotes: bigint[] } | null> =>
-  fromOne(urls, registry, async (url) => ({ enabled: await enabledOf(fetcher, url, registry, safe), quotes: swaps.length ? await quotesOf(fetcher, url, registry, swaps) : [] }))
+export const readStopChain = (fetcher: ChainFetch, urls: readonly string[], registry: Registry, safe: Address, swaps: readonly StopQuote[], nonce: string): Promise<{ enabled: Hex[]; quotes: bigint[] } | null> =>
+  fromOne(urls, registry, async (url) => {
+    const at = await nonceOf(fetcher, url, safe)
+    if (at.toString() !== nonce) {
+      console.error('stop prepared at another nonce', registry.chainId, `nonce ${nonce.slice(0, 40)}, the Safe is at ${at}`)
+      throw new Error('another nonce')
+    }
+    return { enabled: await enabledOf(fetcher, url, registry, safe), quotes: swaps.length ? await quotesOf(fetcher, url, registry, swaps) : [] }
+  })
 
 /** Safe.nonce(): a transaction signed for any other cannot execute now. */
-async function nonceOf(fetcher: ChainFetch, url: string, safe: Address): Promise<bigint> {
+export async function nonceOf(fetcher: ChainFetch, url: string, safe: Address): Promise<bigint> {
   const raw = await rpc(fetcher, url, 'eth_call', [{ to: safe, data: encodeFunctionData({ abi: safeNonceAbi, functionName: 'nonce' }) }, 'latest'])
   return decodeFunctionResult({ abi: safeNonceAbi, functionName: 'nonce', data: raw as Hex })
 }

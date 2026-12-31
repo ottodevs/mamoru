@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite'
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, spyOn, test } from 'bun:test'
 import { encodeFunctionData, encodeFunctionResult, getAddress, type Hex } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { Address } from '@mamoru/domain'
@@ -15,6 +15,7 @@ import { OWNERS_NEXT_MS, reconciledOwnerSet } from '../../src/api/accounts/owner
 import type { AccountRow } from '../../src/api/accounts/store.ts'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../../packages/scenarios/webauthn/index.ts'
 import { harness, ORIGIN, PASSKEY_A, PASSKEY_B, register, sessionCookie } from './helpers.ts'
+import { modulesAnswer } from './recovery-modules.ts'
 
 // otto/mamoru#507: the Worker side of the backup owner relay. A challenge is single use, bound to one account and one
 // backup, and short-lived; the proof is checked before the operator is asked; what the operator prepares is rebuilt and
@@ -48,18 +49,22 @@ function world(built: Built = honest, at = { t: Date.parse('2026-12-03T10:00:00Z
   }
   // otto/mamoru#498: the home Safe's owners as the Worker's own RPC read answers them (null: no provider answers).
   // `behind`: what a second provider still says, asked for when the first one takes `slow` ms.
-  const chain: { owners: Address[] | null; asked: number; slow?: number; behind?: Address[] } = { owners: [backupKey.address, SIGNER], asked: 0 }
+  const chain: { owners: Address[] | null; asked: number; slow?: number; behind?: Address[]; nonces: [bigint, bigint]; down?: string } = { owners: [backupKey.address, SIGNER], asked: 0, nonces: [0n, 0n] }
   const chainFetch = async (_url: string, init: RequestInit) => {
     chain.asked += 1
+    if (chain.down && _url.includes(chain.down)) return new Response('down', { status: 503 })
     const req = JSON.parse(String(init.body)) as { id: number; method: string }
     // otto/mamoru#508: the Worker's own read of the account's Safe on Ethereum (ETH_RPC_DEFAULT): none there.
+    // otto/mamoru#670: its nonce on Base, as each of the two providers says it, before anything is passed on to sign.
+    const nonce = _url.includes('base-rpc') && req.method === 'eth_call' ? modulesAnswer((req as unknown as { params: [{ data: Hex }] }).params[0].data, {}, 8453, chain.nonces[_url.includes('base-rpc2') ? 1 : 0]) : null
+    if (nonce) return Response.json({ jsonrpc: '2.0', id: req.id, result: nonce })
     if (!_url.includes('base-rpc')) return Response.json({ jsonrpc: '2.0', id: req.id, result: req.method === 'eth_chainId' ? '0x01' : req.method === 'eth_blockNumber' ? '0x64' : '0x' })
     if (!chain.owners || req.method !== 'eth_call') return new Response('down', { status: 503 })
     const second = _url.includes('base-rpc2')
     if (!second && chain.slow) await Bun.sleep(chain.slow)
     return Response.json({ jsonrpc: '2.0', id: req.id, result: encodeFunctionResult({ abi: safeAbi, functionName: 'getOwners', result: (second && chain.behind) || chain.owners }) })
   }
-  const h = harness(() => new Date(at.t), { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET, BASE_RPC_URLS: 'https://base-rpc.test' }, operatorFetch, chainFetch })
+  const h = harness(() => new Date(at.t), { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET, BASE_RPC_URLS: 'https://base-rpc.test,https://base-rpc2.test' }, operatorFetch, chainFetch })
   return {
     h,
     seen,
@@ -115,6 +120,41 @@ describe('backup owner relay, Worker side (#507)', () => {
     expect(w.seen[0]!.body).toMatchObject({ backup: backupKey.address, nonce: c.nonce, issuedAt: c.issuedAt, proof: { kind: 'wallet', address: backupKey.address } })
     const row = w.h.db.raw.query('SELECT backup, backup_kind, owners_json FROM account_owner_sets WHERE account_key = ?').get(o.accountKey)
     expect(row).toEqual({ backup: backupKey.address, backup_kind: 'wallet', owners_json: null })
+  })
+
+  test('otto/mamoru#670: the add spends the nonce the Safe is at now, as two providers say: one for later would put back a signer taken off since', async () => {
+    const asked = async (signed: bigint, nonces: [bigint, bigint]) => {
+      const w = world((safe, backup, owners = [SIGNER]) => {
+        const tx = addOwnerTx(safe, backup, signed)
+        return { ...(honest(safe, backup, owners) as object), safeTxHash: safeTxHashOf(safe, 8453, tx), tx: { to: tx.to, value: '0', data: tx.data, operation: 0, nonce: signed.toString() } }
+      })
+      w.chain.nonces = nonces
+      const o = await w.owner()
+      const res = await o.post('/prepare', await proofBody(await challenge(o)))
+      return [res.status, ((await res.json()) as { code?: string }).code, w.recorded(o.accountKey), w.h.db.raw.query('SELECT backup FROM account_owner_sets').all().length]
+    }
+    expect(await asked(4n, [4n, 4n])).toEqual([200, undefined, null, 1])
+    const log = spyOn(console, 'error').mockImplementation(() => {})
+    // Refused: nothing is named either.
+    for (const [signed, nonces] of [[3n, [4n, 4n]], [5n, [4n, 4n]], [6n, [4n, 4n]], [4n, [4n, 5n]], [4n, [5n, 4n]]] as [bigint, [bigint, bigint]][]) expect([signed, nonces, await asked(signed, nonces)]).toEqual([signed, nonces, [503, 'CHAIN_UNREADABLE', null, 0]])
+    // Which nonce it was is for the log: one that repeats is an operator to look at.
+    const said = log.mock.calls.map(([line]) => String(line)).filter((l) => l.startsWith('backup-owner prepare for ')).map((l) => l.slice(l.indexOf('refused: ')))
+    log.mockRestore()
+    expect(said).toEqual([...[3, 5, 6].map((n) => `refused: it was prepared at nonce ${n}, the Safe on 8453 is at 4`), ...[4, 4].map((n) => `refused: it was prepared at nonce ${n}, the Safe on 8453 could not be read`)])
+  })
+
+  test('otto/mamoru#670: one provider that is down stops an add only while there are two: with a third one nobody notices', async () => {
+    const log = spyOn(console, 'error').mockImplementation(() => {})
+    const asked = async (third: boolean, down: string) => {
+      const w = world(honest)
+      if (third) w.h.env.BASE_RPC_URLS += ',https://base-rpc3.test'
+      const o = await w.owner()
+      w.chain.down = down
+      const res = await o.post('/prepare', await proofBody(await challenge(o)))
+      return [res.status, ((await res.json()) as { error?: string }).error]
+    }
+    for (const down of ['base-rpc.test', 'base-rpc2']) expect([down, await asked(false, down), await asked(true, down)]).toEqual([down, [503, 'Mamoru could not read your account just now. Nothing was signed. Try again in a minute.'], [200, undefined]])
+    log.mockRestore()
   })
 
   test('a replayed nonce is refused and never reaches the operator', async () => {

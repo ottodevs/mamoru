@@ -78,7 +78,7 @@ export const lastMethodThere = (chainId: ChainThere) =>
  * operator. A guardian there is a way back only while the home holds it (`noWayBackThere`): a file that was taken off because it was
  * lost still opens this Safe, and so does the team. One of the team's keeps its name: it does not count, and it is nobody unknown.
  */
-export function statusThere(o: { safe: Address; chainId: ChainThere; read: WaysInAnswer; onHome: readonly Address[]; teams: TeamSafes | null; going: Address }): GuardianStatusJson {
+export function statusThere(o: { safe: Address; chainId: ChainThere; read: WaysInAnswer; onHome: readonly Address[]; teams: TeamSafes | null; going?: Address }): GuardianStatusJson {
   const { read } = o
   const on = read.modules.filter((h) => h.on)
   const isTeam = (g: Address) => !!teamSafeAt(o.teams, g)
