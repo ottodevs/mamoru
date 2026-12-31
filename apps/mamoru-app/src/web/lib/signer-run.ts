@@ -369,7 +369,8 @@ export function knowNetworks(key: string, networks: SignerNetworks): void {
  */
 export function resumeRun(d: RunDeps, networks: SignerNetworks, stranded: PendingPasskey | null, now = Date.now()): boolean {
   if (runs.has(keyOf(d))) return false
-  const all = records(d.accountKey, now)
+  // The sent ones first: they are what has approvals to finish.
+  const all = records(d.accountKey, now).sort((a, b) => Number(!!b.sent) - Number(!!a.sent))
   const { signer } = networks
   const left = halfWay(networks)
   const has = (who: string) => !!signer?.onBase && isIt(who, signer.address)
@@ -393,10 +394,10 @@ export function resumeRun(d: RunDeps, networks: SignerNetworks, stranded: Pendin
     const stand = standOf(networks)
     return begin({ op, kind: op === 'add' && isIt(who, signer?.address) ? signer!.kind : 'wallet', ...(who ? { who } : {}), ...(op === 'remove' ? { short: true as const } : {}), ...stand, at: nextOf(stand) ?? left.chainId, work: { do: 'look' } }, all.find((k) => k.op === op && isIt(k.who, who)), true)
   }
-  // Every network that was read has it, and one that it was approved for is not among them: that one is asked.
-  const listed = (chain: number) => networks.networks.some((n) => n.chainId === chain)
-  const owed = all.find((k) => k.op === 'add' && k.sent && has(k.who) && k.next?.some((g) => !listed(g.chainId)))
-  if (owed) return begin({ op: 'add', kind: owed.kind, who: owed.who, ...standOf(networks), at: owed.next!.find((g) => !listed(g.chainId))!.chainId, work: { do: 'look' } }, owed, true)
+  // None that was read needs it, and one that it was approved for could not be read, or is not in the list: that one is asked.
+  const unsure = (g: Given) => !networks.networks.some((n) => n.chainId === g.chainId && n.state === 'in-sync')
+  const owed = all.find((k) => k.op === 'add' && k.sent && has(k.who) && k.next?.some(unsure))
+  if (owed) return begin({ op: 'add', kind: owed.kind, who: owed.who, ...standOf(networks), at: owed.next!.find(unsure)!.chainId, work: { do: 'look' } }, owed, true)
   const k = all.find((x) => x.op === 'add' && !x.sent && !has(x.who))
   // The rest was seen on the account since: nothing of it is left to do.
   for (const x of all) if (x.op === 'remove' || has(x.who)) record(d.accountKey, x.token, null, true)
@@ -815,6 +816,7 @@ async function look(d: RunDeps, id: number, chain: number, how: 'ask' | 'sent' |
     }
     if (step.state === 'done') return hasIt(d, id, chain)
     // No Safe there after all: it is not one of its networks.
+    forget(d, id, chain)
     const now = current(d, id)
     if (!now) return
     put(keyOf(d), { ...now, chains: now.chains.filter((c) => c !== chain) })

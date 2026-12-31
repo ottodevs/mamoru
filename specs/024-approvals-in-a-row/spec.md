@@ -94,7 +94,7 @@ own send: it says "Mamoru is sending it to Monad", and after a time "Mamoru is c
   the copy is deleted, and the person is asked for the new approval with the reason beside it. Refused because the Worker began
   to send it a moment before (`BACKUP_NOT_NAMED`): the copy stays, and it is waited for. A network ends only when it is in step
   with a set on Base that has this change (`owners` of `/backup-owner/networks`): in step with a set from before it is not the end.
-  A list that leaves out a network of the run, also after a reload, does not end it either: that one is asked, and only its own
+  A list that leaves out a network of the run, or could not read it, does not end it either, also after a reload: that one is asked, and only its own
   answer (it has the change, or it has no Safe) takes it off.
 - **AR-19.** A send of the Worker that the operator does not answer keeps the hold as `sent`, is in the log as not answered, and is
   not sent again while the operator may have it (#675, FOLLOW_AGAIN_MS).

@@ -1148,8 +1148,8 @@ describe('#676: every network approved in a row', () => {
 
   test('the page reloaded, and the networks read leave out one that was approved: it is asked, and only its answer ends it', async () => {
     const kept = (...chains: number[]) => JSON.stringify({ op: 'add', kind: 'passkey', who: NEW, since: Date.now(), page: 'before', sent: true, next: chains.map((c) => ({ chainId: c, safeTxHash: `0x${c}` })) })
-    // The only one, and one beside another that is behind.
-    for (const [read, chains] of [[nets({}, signer), [143]], [nets({ 1: 'behind' }, signer), [143, 1]]] as const) {
+    // The only one; one beside another that is behind; one that could not be read.
+    for (const [read, chains] of [[nets({}, signer), [143]], [nets({ 1: 'behind' }, signer), [143, 1]], [nets({ 143: 'unread' }, signer), [143]]] as const) {
       const w = world({}, () => read)
       store.set(`mamoru.signerRun.${w.deps.accountKey}.t1`, kept(...chains))
       expect(resumeRun(w.deps, read, null)).toBe(true)
@@ -1160,6 +1160,17 @@ describe('#676: every network approved in a row', () => {
     const v = world({}, () => nets({ 143: 'in-sync' }, signer))
     store.set(`mamoru.signerRun.${v.deps.accountKey}.t1`, kept(143))
     expect([resumeRun(v.deps, nets({ 143: 'in-sync' }, signer), null), store.size]).toEqual([false, 0])
+  })
+
+  test('the page reloaded with a second record of the same signer that was never sent: the approvals of the sent one go', async () => {
+    const read = nets({ 143: 'behind' }, signer)
+    const w = world({}, () => read)
+    const one = { op: 'add', kind: 'passkey', who: NEW, since: Date.now(), page: 'before' }
+    store.set(`mamoru.signerRun.${w.deps.accountKey}.t1`, JSON.stringify(one))
+    store.set(`mamoru.signerRun.${w.deps.accountKey}.t2`, JSON.stringify({ ...one, sent: true, next: [{ chainId: 143, safeTxHash: '0x143' }] }))
+    expect(resumeRun(w.deps, read, null)).toBe(true)
+    await tick(20)
+    expect([w.run().at, said(w).includes('send 143')]).toEqual(['end', true])
   })
 
   test('signed out in another tab: a network that ends here does not bring the record back', async () => {
