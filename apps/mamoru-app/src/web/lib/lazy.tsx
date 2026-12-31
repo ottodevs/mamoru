@@ -1,4 +1,4 @@
-import { lazy, type ComponentType, type JSX } from 'react'
+import { lazy, useState, type ComponentType, type JSX } from 'react'
 
 // otto/mamoru#595: a component in a chunk of its own. Until its chunk is here it suspends (the nearest Suspense shows its
 // fallback); once the chunk is here, whether it arrived on first use or from `preload`, it renders at once, with no
@@ -21,7 +21,9 @@ export function lazyPreload<P extends object>(load: () => Promise<ComponentType<
     ))
   const Lazy = lazy(() => preload().then((c) => ({ default: c })))
   const C = (props: P) => {
-    const Loaded = loaded
+    // Chosen once for as long as it is on screen. The two are not the same component to React: one that came as `Lazy` and turned into
+    // `Loaded` with the next render was taken down and put up again, and what was open or half written in it was lost (otto/mamoru#634).
+    const [Loaded] = useState(() => loaded)
     return Loaded ? <Loaded {...props} /> : <Lazy {...props} />
   }
   all.add(preload)
