@@ -71,6 +71,7 @@ export function TopNav({ live, dots, onSignIn, inert = false }: { live?: ReactNo
   const needsCode = session.data?.readOnly !== true && (security || session.data?.recoveryAlertBanner === true)
   // Asked for once per account and scope: a chunk that is gone (a deploy) is not asked for again with every poll, only by its screen.
   const preloaded = useRef(new Set<string>())
+  const header = useRef<HTMLElement>(null)
   const scope = `${accountKey ?? ''}:${security}`
   useEffect(() => {
     if (preloaded.current.has(scope) || !shouldPreload({ accountKey, needed: needsCode, fetching, ...connectionNow() })) return
@@ -82,7 +83,7 @@ export function TopNav({ live, dots, onSignIn, inert = false }: { live?: ReactNo
   }, [scope, accountKey, needsCode, security, fetching])
   return (
     <>
-      <header className="top-nav">
+      <header ref={header} className="top-nav">
         <Brand site={LANDING_URL} />
         <MainTabs tabs={tabs} dots={dots} />
         <div className="top-nav-end">
@@ -116,7 +117,7 @@ export function TopNav({ live, dots, onSignIn, inert = false }: { live?: ReactNo
           ) : null}
         </div>
       </header>
-      <BottomBar tabs={tabs} dots={dots} inert={inert} />
+      <BottomBar tabs={tabs} dots={dots} inert={inert} header={header} />
       {security && accountKey ? (
         <Suspense fallback={null}>
           <SecurityPanelHost accountKey={accountKey} address={session.data?.address} passkeyBackup={session.data?.passkeyBackup} readOnly={session.data?.readOnly === true} />

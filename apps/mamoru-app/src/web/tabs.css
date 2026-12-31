@@ -2,7 +2,11 @@
    tab-, pf-pulse, hist-tools/chips/dl/foot/count and wc-idle-l1/l2 are styled here only. */
 
 /* The dot next to POSITIONS (money moving) and HISTORY (new since the last visit). */
-.main-tabs a { position: relative; }
+.main-tabs, .main-tabs a { position: relative; }
+/* otto/mamoru#634: one line for the whole bar, which goes from tab to tab (components/tabs.tsx places it: 100 px wide, scaled). */
+.tab-mark { position: absolute; left: 0; bottom: 0; width: 100px; height: 2px; transform-origin: 0 0; background: var(--color-emerald); pointer-events: none; transition: transform 260ms var(--e-out); }
+.main-tabs:has(> .tab-mark) a[aria-current="page"] { border-bottom-color: transparent; }
+@media (prefers-reduced-motion: reduce) { .tab-mark { transition: none; } }
 .tab-dot { position: absolute; top: .2rem; right: -.7rem; width: 7px; height: 7px; border-radius: 50%; background: var(--color-emerald); font-style: normal; }
 
 /* Phone: the tabs leave the top bar for a fixed bar at the bottom (icon + label); the top bar keeps the mark and LOG OUT. */
@@ -14,6 +18,8 @@
   .tab-bar a { flex: 1; position: relative; display: flex; flex-direction: column; align-items: center; gap: 3px; padding: 4px 0; font-family: var(--font-mono); font-size: 10px; letter-spacing: .08em; text-decoration: none; color: var(--color-stone); -webkit-tap-highlight-color: transparent; }
   .tab-bar a[aria-current="page"] { color: var(--color-ink); }
   .tab-bar a[aria-current="page"]::after { content: ''; position: absolute; top: -7px; left: 30%; right: 30%; height: 2px; background: var(--color-emerald); }
+  .tab-bar:has(> .tab-mark) a::after { display: none; }
+  .tab-bar .tab-mark { top: -1px; bottom: auto; background: linear-gradient(var(--color-emerald) 0 0) center / 40% 100% no-repeat; }
   .tab-bar a:focus-visible { outline: 2px solid var(--color-emerald); outline-offset: -2px; }
   .tab-bar .tab-dot { top: 2px; right: calc(50% - 18px); }
   /* otto/mamoru#542: the bar lives in <body> (portal), so the page reserves its height whenever the bar is on screen. */
@@ -96,7 +102,7 @@
 .tab-skel i.big { width: auto; height: 180px; }
 @keyframes tab-shimmer { from { background-position: 100% 0; } to { background-position: -100% 0; } }
 @keyframes tab-in { from { opacity: 0; } to { opacity: 1; } }
-.home > .tr, .home > .wc-panel, .tab-history > .history-panel, .sx-body { animation: tab-in .35s ease both; }
+.home > .tr, .home > .wc-panel, .tab-history > .history-panel, .sx-body { animation: tab-in .2s ease both; }
 @media (prefers-reduced-motion: reduce) {
   .tab-skel i, .tab-skel-fig, .home > .tr, .home > .wc-panel, .tab-history > .history-panel, .sx-body { animation: none; }
 }

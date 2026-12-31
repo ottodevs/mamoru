@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, type RefObject } from 'react'
+import { HELD, onDrag, SLOP_PX } from './drag.ts'
 
 const useIsoLayoutEffect = typeof window === 'undefined' ? useEffect : useLayoutEffect
 
@@ -76,17 +77,11 @@ export function useDialog(ref: RefObject<HTMLDialogElement | null>, open: boolea
   }, [open])
 }
 
-/** From here a finger pulls the sheet and does not scroll what is in it. */
-const SLOP_PX = 6
 /** Let go past this part of its height, or this fast (px per ms), it closes. */
 const FAR = 0.3
 const FAST = 0.45
 /** A phone: the sheet comes from below. The same width as in sheet.css. */
 const FROM_BELOW = '(max-width: 760px)'
-/** What needs the finger for itself: an approval is held, the seal is dragged, a field has its own. */
-const HELD = '[data-hold], .ink-seal, input, textarea, select'
-
-type Pull = { x: number; y: number; on: boolean; dy: number; last: { y: number; t: number }; v: number }
 
 /** Something between the finger and the sheet is scrolled down: the finger goes on scrolling it. */
 function scrolled(from: Element, sheet: Element): boolean {
@@ -96,7 +91,7 @@ function scrolled(from: Element, sheet: Element): boolean {
 
 /**
  * A sheet that comes from below goes with the finger that pulls it down, from anywhere in it. Let go early, it returns; far or fast,
- * it closes from where it is. Touch events and not pointer events: only they can keep the browser from taking it for a scroll.
+ * it closes from where it is.
  */
 export function useSheetPull(ref: RefObject<HTMLDialogElement | null>, enabled: boolean, onClose: () => void): void {
   const close = useRef(onClose)
@@ -104,77 +99,38 @@ export function useSheetPull(ref: RefObject<HTMLDialogElement | null>, enabled: 
   useEffect(() => {
     const d = ref.current
     if (!d || !enabled) return
-    let pull: Pull | null = null
     let asked: ReturnType<typeof setTimeout> | undefined
-    const place = (dy: number) => {
-      d.style.transform = dy ? `translateY(${dy}px)` : ''
-      d.style.setProperty('--pull', String(Math.min(1, dy / d.offsetHeight)))
-    }
     /** The styles of the sheet take it from where the finger left it: home, or out. */
     const letGo = () => {
-      pull = null
       clearTimeout(asked)
       d.style.transition = ''
       d.style.transform = ''
       d.style.removeProperty('--pull')
     }
-    const start = (e: TouchEvent) => {
-      if (pull?.on) return letGo()
+    const off = onDrag(d, {
+      axis: 'y',
       // A dialog over this one is its own.
-      if (!(e.target instanceof Element) || e.target.closest('dialog') !== d) return
-      const [t] = e.touches
-      if (e.touches.length !== 1 || !t || e.target.closest(HELD) || !matchMedia(FROM_BELOW).matches) return void (pull = null)
-      pull = { x: t.clientX, y: t.clientY, on: false, dy: 0, last: { y: t.clientY, t: e.timeStamp }, v: 0 }
-    }
-    const move = (e: TouchEvent) => {
-      const [t] = e.touches
-      if (!pull || !t) return
-      const [dx, dy] = [t.clientX - pull.x, t.clientY - pull.y]
-      if (!pull.on) {
-        if (dx === 0 && dy === 0) return
-        // Up, sideways, or inside something that can still scroll back: not this gesture.
-        if (dy <= Math.abs(dx) || !e.cancelable || scrolled(e.target as Element, d)) return void (pull = null)
-        e.preventDefault()
-        if (dy < SLOP_PX) return
-        pull.on = true
-        // From where it was taken, so the sheet does not jump to the finger.
-        pull.y = t.clientY
-        pull.last = { y: t.clientY, t: e.timeStamp }
-        d.style.transition = 'none'
-        return
-      }
-      e.preventDefault()
-      const gap = e.timeStamp - pull.last.t
-      if (gap > 0) pull.v = 0.6 * ((t.clientY - pull.last.y) / gap) + 0.4 * pull.v
-      pull.last = { y: t.clientY, t: e.timeStamp }
-      pull.dy = Math.max(0, dy)
-      place(pull.dy)
-    }
-    const end = (e: TouchEvent) => {
-      const p = pull
-      if (!p) return
-      if (!p.on) return void (pull = null)
-      // The finger moved the sheet: what is under it now is not pressed.
-      e.preventDefault()
-      // One that stopped before it was lifted has no speed left.
-      const v = e.timeStamp - p.last.t > 80 ? 0 : p.v
-      if (!(p.dy > d.offsetHeight * FAR || (v > FAST && p.dy > SLOP_PX))) return letGo()
-      d.style.transition = ''
-      close.current()
-      // One that does not close now (it is sending) comes home.
-      asked = setTimeout(letGo, 60)
-    }
-    const cancel = () => (pull?.on ? letGo() : void (pull = null))
-    d.addEventListener('touchstart', start, { passive: true })
-    d.addEventListener('touchmove', move, { passive: false })
-    d.addEventListener('touchend', end)
-    d.addEventListener('touchcancel', cancel)
+      from: (target) => target.closest('dialog') === d && !target.closest(HELD) && matchMedia(FROM_BELOW).matches,
+      // Up, or inside something that can still scroll back: not this gesture.
+      way: (dy, target) => dy > 0 && !scrolled(target, d),
+      take: () => void (d.style.transition = 'none'),
+      move: (dy) => {
+        const down = Math.max(0, dy)
+        d.style.transform = down ? `translateY(${down}px)` : ''
+        d.style.setProperty('--pull', String(Math.min(1, down / d.offsetHeight)))
+      },
+      drop: (dy, v) => {
+        if (!(dy > d.offsetHeight * FAR || (v > FAST && dy > SLOP_PX))) return letGo()
+        d.style.transition = ''
+        close.current()
+        // One that does not close now (it is sending) comes home.
+        asked = setTimeout(letGo, 60)
+      },
+      lose: letGo,
+    })
     return () => {
+      off()
       letGo()
-      d.removeEventListener('touchstart', start)
-      d.removeEventListener('touchmove', move)
-      d.removeEventListener('touchend', end)
-      d.removeEventListener('touchcancel', cancel)
     }
   }, [enabled])
 }

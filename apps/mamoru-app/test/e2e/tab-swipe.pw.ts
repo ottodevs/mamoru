@@ -1,0 +1,146 @@
+import { expect, test, type Page } from '@playwright/test'
+
+// otto/mamoru#634: a finger to the side changes the tab, the mark goes with it, and a tab comes in from its side (lib/tab-moves.ts).
+// Fixture dev server: `MAMORU_FIXTURE_SERVER=1 MAMORU_BASE_URL=http://localhost:<p> bun run e2e tab-swipe.pw`.
+test.skip(process.env.MAMORU_FIXTURE_SERVER !== '1', 'needs the fixture dev server (see the comment at the top)')
+
+const START = '/positions?strategies=vault'
+const bar = (page: Page) => page.locator('.tab-bar')
+/** Between which tabs the mark is: 0 the first, 1 the second, 0.5 half way. */
+const mark = (page: Page) =>
+  bar(page).evaluate((nav) => {
+    const x = (e: Element) => e.getBoundingClientRect().x
+    const [a, b] = nav.querySelectorAll('a')
+    return Math.round(((x(nav.querySelector('.tab-mark')!) - x(a!)) / (x(b!) - x(a!))) * 100) / 100
+  })
+const ready = async (page: Page, path = START) => {
+  await page.goto(path)
+  await expect(page.locator('.tab-title h1')).toBeVisible()
+  await expect(bar(page).locator('.tab-mark')).toHaveCount(1)
+  await expect.poll(() => page.evaluate(() => document.querySelector('.tab-title')!.getAnimations().length)).toBe(0)
+}
+
+type Way = { dx: number; dy?: number; ms?: number; from?: string; x?: number; back?: number; cancel?: boolean }
+/** One finger, `dx` px to the side from the middle of `from` (or from `x`). Where the title and the mark were before it was lifted. */
+const swipe = (page: Page, { dx, dy = 0, ms = 40, from = '.tab-title h1', x, back = 0, cancel = false }: Way) =>
+  page.evaluate(
+    async ({ dx, dy, ms, from, x, back, cancel }) => {
+      const el = document.querySelector(from)!
+      const r = el.getBoundingClientRect()
+      const [x0, y0] = [x ?? 195, r.y + r.height / 2]
+      const at = (k: number, extra = 0) => new Touch({ identifier: 1, target: el, clientX: x0 + dx * k + extra, clientY: y0 + dy * k })
+      const send = (type: string, t: Touch) => el.dispatchEvent(new TouchEvent(type, { bubbles: true, cancelable: true, touches: type === 'touchend' || type === 'touchcancel' ? [] : [t], changedTouches: [t] }))
+      const rest = () => new Promise((done) => setTimeout(done, ms))
+      send('touchstart', at(0))
+      let kept = false
+      for (let i = 1; i <= 8; i++) {
+        await rest()
+        kept = !send('touchmove', at(i / 8)) || kept
+      }
+      if (back) {
+        await new Promise((done) => setTimeout(done, 16))
+        send('touchmove', at(1, back))
+      }
+      const title = document.querySelector('.tab-title')!
+      const seen = { x: Math.round(new DOMMatrix(getComputedStyle(title).transform).e), opacity: Number(getComputedStyle(title).opacity), kept }
+      send(cancel ? 'touchcancel' : 'touchend', at(1, back))
+      return seen
+    },
+    { dx, dy, ms, from, x, back, cancel },
+  )
+
+test.describe('with a finger', () => {
+  test.beforeEach(({}, info) => test.skip(info.project.name !== 'mobile', 'only where the tabs are at the bottom'))
+
+  test('to the left the next tab, to the right the one before; the page and the mark go with the finger', async ({ page }) => {
+    await ready(page)
+    expect(await mark(page)).toBe(1)
+    const seen = await swipe(page, { dx: -160 })
+    expect(seen.x).toBeLessThan(-40)
+    expect(seen.opacity).toBeLessThan(0.7)
+    await expect(page).toHaveURL(/\/history/)
+    await expect(page.locator('.tab-title h1')).toHaveText('History')
+    await expect.poll(() => mark(page)).toBe(2)
+    // Nothing of the drag is left on the page.
+    await expect.poll(() => page.locator('main.page > *, .tab-title').evaluateAll((all) => all.filter((e) => (e as HTMLElement).style.transform || (e as HTMLElement).style.opacity).length)).toBe(0)
+    await swipe(page, { dx: 160 })
+    await expect(page).toHaveURL(/\/positions/)
+    await expect.poll(() => mark(page)).toBe(1)
+  })
+
+  test('a short flick is enough; a short slow one comes back, and so does one that turns back', async ({ page }) => {
+    await ready(page)
+    await swipe(page, { dx: -100, ms: 4 })
+    await expect(page).toHaveURL(/\/history/)
+    await ready(page)
+    for (const way of [{ dx: -70, ms: 60 }, { dx: -150, back: 40 }, { dx: -200, cancel: true }]) {
+      expect((await swipe(page, way)).x).toBeLessThan(0)
+      await expect.poll(() => page.locator('.tab-title').evaluate((e) => getComputedStyle(e).transform)).toBe('none')
+      await expect.poll(() => mark(page)).toBe(1)
+      await expect(page).toHaveURL(/\/positions/)
+    }
+  })
+
+  test('past the last tab it hardly gives, and the mark stays', async ({ page }) => {
+    await ready(page, '/stats?strategies=vault')
+    const seen = await swipe(page, { dx: -180 })
+    expect(seen.x).toBeLessThan(0)
+    expect(seen.x).toBeGreaterThan(-30)
+    expect(await mark(page)).toBe(3)
+    await expect(page).toHaveURL(/\/stats/)
+  })
+
+  test('down the page, from the edge of the screen, on a chart or on a sheet it is not a swipe', async ({ page }) => {
+    await ready(page)
+    expect(await swipe(page, { dx: -120, dy: 200 })).toMatchObject({ x: 0, kept: false })
+    expect(await swipe(page, { dx: 180, x: 10 })).toMatchObject({ x: 0, kept: false })
+    await ready(page, '/?strategies=vault')
+    expect(await swipe(page, { dx: -160, from: '.tr-chart' })).toMatchObject({ x: 0 })
+    await ready(page, '/history?strategies=offered')
+    await page.locator('.hist-row').nth(2).tap()
+    await expect(page.locator('dialog.drawer[open]')).toBeVisible()
+    expect(await swipe(page, { dx: 160, from: '.drawer-in header' })).toMatchObject({ x: 0 })
+    await expect(page).toHaveURL(/\/history/)
+  })
+
+  test('a row that the finger started on is not opened', async ({ page }) => {
+    await ready(page, '/history?strategies=offered')
+    await swipe(page, { dx: 160, from: '.hist-row .row-open' })
+    await expect(page).toHaveURL(/\/positions/)
+    await expect(page.locator('dialog[open]')).toHaveCount(0)
+  })
+
+  test('with reduced motion the page stays in its place and the tab still changes', async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    await ready(page)
+    expect(await swipe(page, { dx: -160 })).toMatchObject({ x: 0, opacity: 1 })
+    await expect(page).toHaveURL(/\/history/)
+    expect(await page.evaluate(() => document.querySelector('.tab-title')!.getAnimations().length)).toBe(0)
+  })
+})
+
+test('a tab comes in from the side it is on, and the mark is under it', async ({ page }, info) => {
+  await ready(page)
+  const nav = page.locator(info.project.name === 'mobile' ? '.tab-bar' : '.main-tabs')
+  const from = (tab: string) =>
+    nav.locator(`[data-tab="${tab}"]`).evaluate(async (a: HTMLElement) => {
+      const title = document.querySelector('.tab-title')!
+      await Promise.all(title.getAnimations().map((m) => m.finished))
+      a.click()
+      for (let i = 0; i < 200 && !title.getAnimations().length; i++) await new Promise((r) => requestAnimationFrame(r))
+      const [move] = title.getAnimations()
+      return move ? String((move.effect as KeyframeEffect).getKeyframes()[0]!.translate) : 'none'
+    })
+  expect(await from('stats')).toMatch(/^14px/)
+  await expect(page).toHaveURL(/\/stats/)
+  expect(await from('portfolio')).toMatch(/^-14px/)
+  await expect(page).toHaveURL(/\/(\?.*)?$/)
+  const under = () =>
+    nav.evaluate((n) => {
+      const [m, a] = [n.querySelector('.tab-mark')!.getBoundingClientRect(), n.querySelector('[aria-current="page"]')!.getBoundingClientRect()]
+      return Math.abs(m.x - a.x) < 1 && Math.abs(m.width - a.width) < 1
+    })
+  await expect.poll(under).toBe(true)
+  // The one of each tab is not there as well.
+  expect(await nav.locator('[aria-current="page"]').evaluate((a) => [getComputedStyle(a, '::after').display, getComputedStyle(a).borderBottomColor])).toContain(info.project.name === 'mobile' ? 'none' : 'rgba(0, 0, 0, 0)')
+})
