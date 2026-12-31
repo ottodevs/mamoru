@@ -35,7 +35,7 @@ export type GuardianToSign = {
   /** otto/mamoru#615, cancel only: the unix second at which the recovery it stops could end. Absent: an operator from before. */
   executeAfter?: string
   /** A cancel or a close on the Safe that follows the home on Monad: what it was made of, given back with the approval so that the Worker can tell it is the account's. */
-  offer?: { chainId: number; address: Address; spec: unknown }
+  offer?: { chainId: number; address: Address; spec: unknown; owners?: Address[] }
   /** otto/mamoru#594, remove only. */
   prev?: Address
   remaining?: string

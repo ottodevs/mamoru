@@ -1,5 +1,5 @@
 import { getAddress, isAddress, isAddressEqual, type Hex } from 'viem'
-import type { Address, RemoteSpec } from '@mamoru/domain'
+import type { Address } from '@mamoru/domain'
 import { safeTxHashOf } from '@mamoru/account/backup-owner'
 import { guardianMethods, guardianSetupMismatch, isCancelRecoveryOnly, isRevokeGuardianOnly, preparedModule, prevGuardianOf, type GuardianStatusJson, type ModuleHolds, type PreparedGuardians } from '@mamoru/account/guardian'
 import { noWayBackThere, type AccountGuardiansJson } from '@mamoru/account/guardian/every-safe'
@@ -7,9 +7,9 @@ import { teamCounts, teamKeys, teamSafeAt, type TeamSafes } from '@mamoru/accoun
 import type { SafeTx } from '@mamoru/account/safe'
 import { registryFor } from '@mamoru/registry'
 import type { Db, TeamsKnown } from '../env.ts'
-import { defaultRemoteRegistry, verifyRemote, type RemoteRegistry } from '../remote.ts'
+import { defaultRemoteRegistry, type RemoteRegistry } from '../remote.ts'
 import { designCRow, ETHEREUM, MONAD, NETWORK } from './backup-owner.ts'
-import { accountContext } from './operator.ts'
+import { isFollower } from './follower.ts'
 import type { WaysInAnswer } from './safe-owners.ts'
 import type { AccountRow } from './store.ts'
 
@@ -26,7 +26,7 @@ export const isChainThere = (chainId: unknown): chainId is ChainThere => chainId
 export type Prepared = { safe?: unknown; chainId?: unknown; safeTxHash?: unknown; action?: unknown; tx?: { to?: unknown; value?: unknown; data?: unknown; operation?: unknown; nonce?: unknown } } & PreparedGuardians
 /** Why not, when it is for another nonce than the Safe's: the two providers can be a block behind the operator, so this one is asked again. */
 export const ANOTHER_NONCE = 'another nonce'
-type PreparedThere = Prepared & { offer?: { chainId?: unknown; address?: unknown; spec?: unknown } | null }
+type PreparedThere = Prepared & { offer?: { chainId?: unknown; address?: unknown; spec?: unknown; owners?: unknown } | null }
 
 const at = (v: unknown): Address | null => (typeof v === 'string' && isAddress(v, { strict: false }) ? (getAddress(v) as Address) : null)
 const among = (a: string, list: readonly string[]) => list.some((x) => isAddressEqual(x as Address, a as Address))
@@ -39,10 +39,10 @@ export function preparedTx(t: Prepared['tx']): SafeTx | null {
 
 /**
  * The Safe of the account on `chainId` that a prepare is about: Ethereum's is at the home's address; on Monad it is the one with a row
- * of its own, or the one that follows the home, which the account's keys give with what the answer says it was made of. `sets`: the
- * owners it can have been made with, any of them. Null: it is none of them.
+ * of its own, or the one that follows the home, which the account's keys give with what the answer says it was made of (`isFollower`).
+ * Null: it is none of them.
  */
-export async function safeThere(db: Db, home: AccountRow, chainId: ChainThere, body: unknown, sets: readonly (readonly Address[])[], registryOf: RemoteRegistry = defaultRemoteRegistry): Promise<Address | null> {
+export async function safeThere(db: Db, home: AccountRow, chainId: ChainThere, body: unknown, registryOf: RemoteRegistry = defaultRemoteRegistry): Promise<Address | null> {
   const b = (body ?? {}) as PreparedThere
   const said = at(b.safe)
   if (!said || b.chainId !== chainId) return null
@@ -51,16 +51,7 @@ export async function safeThere(db: Db, home: AccountRow, chainId: ChainThere, b
   if (own && isAddressEqual(said, own.address)) return said
   const o = b.offer
   if (!o || o.chainId !== chainId || !at(o.address) || !isAddressEqual(at(o.address)!, said) || typeof o.spec !== 'object' || o.spec === null) return null
-  return sets.some((owners) => {
-    try {
-      verifyRemote({ ...accountContext(home), owners: [...owners] }, { chainId, address: said, spec: o.spec as RemoteSpec }, registryOf)
-      return true
-    } catch {
-      return false
-    }
-  })
-    ? said
-    : null
+  return (await isFollower(db, home, { chainId, address: said, spec: o.spec, owners: o.owners }, registryOf)) ? said : null
 }
 
 /**

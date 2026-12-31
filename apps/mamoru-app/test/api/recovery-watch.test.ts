@@ -683,6 +683,40 @@ describe('the Safes besides the home (#652)', () => {
     }
   })
 
+  test('one on a Safe made between two changes of the owners: its owner sees it by the owners that the operator which reports it says it was made with, and by nothing else; ops is told of one that is of none', async () => {
+    const { db, a, b, home } = await two()
+    const [W, P2, NEVER] = ['0b', '0c', '0e'].map((n) => getAddress(`0x5a7e${n.repeat(18)}`) as Address) as [Address, Address, Address]
+    const made = [W, ...ctxOf(a).owners] as Address[]
+    const safe = follower(a, made)
+    const now = [P2, ...made]
+    db.raw.query("INSERT INTO account_owner_sets (account_key, backup, backup_kind, verified_at, updated_at, owners_json) VALUES (?, ?, 'wallet', 'x', 'x', ?)").run(a.account_key, P2, JSON.stringify(now))
+    db.raw.query("INSERT INTO account_signer_kinds (account_key, signer, kind, proven_at) VALUES (?, ?, 'wallet', 'x')").run(a.account_key, W.toLowerCase())
+    const others = [said(1, [])]
+    const err = spyOn(console, 'error').mockImplementation(() => {})
+    /** Who sees it after a pass at `ms`, and how many times ops was told since the last one. */
+    const pass = async (ms: number, o: Partial<Record<string, unknown>>) => {
+      err.mockClear()
+      await run(db, { others, monad: [on143(a, { safe, accountKey: `${a.account_key}@143.o${'0'.repeat(16)}`, ...o })] }, at(ms))
+      return [(await home(a)).length, (await home(b)).length, err.mock.calls.filter((c) => String(c[0]).startsWith('[alert] recovery-watch') && String(c[0]).includes(safe.toLowerCase()) && String(c[0]).includes(a.account_key)).length]
+    }
+    try {
+      // An operator from before says nothing of them. Told the first time and once an hour.
+      expect([await pass(0, {}), await pass(60_000, {}), await pass(3_600_000, {}), await pass(3_660_000, {})]).toEqual([[0, 0, 1], [0, 0, 0], [0, 0, 1], [0, 0, 0]])
+      // With one the account never had, though its address were right; or with those of another address.
+      const never = [NEVER, ...made]
+      expect(await pass(7_200_000, { remoteOwners: now })).toEqual([0, 0, 1])
+      expect((await pass(7_260_000, { remoteOwners: never, safe: follower(a, never) })).slice(0, 2)).toEqual([0, 0])
+      // One that is over makes nobody look.
+      expect(await pass(10_800_000, { status: 'cancelled', endedAt: at(10_800_000).toISOString(), executeAfter: String(T0.getTime() / 1000 + 900_000) })).toEqual([0, 0, 0])
+      expect(await pass(14_400_000, { remoteOwners: made })).toEqual([1, 0, 0])
+      // It stays theirs, whatever changes and whatever is said of it afterwards.
+      db.raw.query('DELETE FROM account_signer_kinds').run()
+      expect(await pass(18_000_000, {})).toEqual([1, 0, 0])
+    } finally {
+      err.mockRestore()
+    }
+  })
+
   test('before its migration: Base, Ethereum and the Safe with a row are kept, told and shown as ever, and only whose is the other one waits for it', async () => {
     const { db, a, b, home } = await two()
     db.raw.exec('ALTER TABLE recovery_requests_by_module DROP COLUMN home_key')

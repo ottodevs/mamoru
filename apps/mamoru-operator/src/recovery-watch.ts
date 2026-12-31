@@ -540,15 +540,15 @@ export type RecoveriesView = {
   /** otto/mamoru#652: the same of each other network that this operator watches. One that is not here is not watched by it. */
   others?: Pick<RecoveriesView, 'chainId' | 'passAt' | 'requests'>[]
 }
-export type ReportedEntry = Omit<WatchedRecovery, 'status' | 'waitedIn' | 'undone' | 'denied' | 'after' | 'foundAt'> & { status: Exclude<WatchedRecovery['status'], 'ended'>; accountKey: string; checkedAt: string | null; /** What the Safe that follows an account's home was made of: it has no row, and the Worker works out whose it is. */ remote?: RemoteSpec }
+export type ReportedEntry = Omit<WatchedRecovery, 'status' | 'waitedIn' | 'undone' | 'denied' | 'after' | 'foundAt'> & { status: Exclude<WatchedRecovery['status'], 'ended'>; accountKey: string; checkedAt: string | null; /** What the Safe that follows an account's home was made of, and with which owners: it has no row, and the Worker works out whose it is. */ remote?: RemoteSpec; remoteOwners?: Address[] }
 
 /**
  * An entry as the Worker is told it. One that is gone and not known how still waits for it: its notice and its card stay, dated by the
  * last read that showed it waiting, which the Worker has. The date of an end that did not stay is what opens again a row it closed.
  */
-export function reportedEntry(e: WatchedRecovery, accountKey: string, checkedAt: string | null, remote?: RemoteSpec): ReportedEntry {
+export function reportedEntry(e: WatchedRecovery, accountKey: string, checkedAt: string | null, made?: { spec: RemoteSpec; owners: Address[] }): ReportedEntry {
   const { waitedIn: _, denied: __, after: ___, foundAt: ____, undone, status, endedAt, ...own } = e
-  const rest = { ...own, ...(remote ? { remote } : {}) }
+  const rest = { ...own, ...(made ? { remote: made.spec, remoteOwners: made.owners } : {}) }
   if (status === 'pending') return { ...rest, status, accountKey, checkedAt: undone?.at ?? checkedAt }
   if (status === 'ended') return { ...rest, status: 'pending', accountKey, checkedAt: undone?.at ?? null }
   return { ...rest, status, ...(endedAt === undefined ? {} : { endedAt }), accountKey, checkedAt }

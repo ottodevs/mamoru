@@ -16,7 +16,7 @@ import { SLEEVE_KEY } from '../onboarding/account.ts'
 import { BASE, ownedSleeve } from '../sleeves.ts'
 import { ownersOf, type AccountRow } from './store.ts'
 import { ANOTHER_NONCE, guardiansToTake, isChainThere, lastMethodThere, mismatchThere, preparedTx, safeThere, statusThere, stopMismatch, withTeamThere, type ChainThere, type Prepared } from './guardian-safes.ts'
-import { ownerSetRow, ownerSetsOf } from './owner-set.ts'
+import { ownerSetRow } from './owner-set.ts'
 import { CREDENTIAL_ID, knownSecondPasskeys, provenSigners } from './passkeys.ts'
 import { approvalSignature, approvingSigner, passkeyOwner, proofKey } from '@mamoru/account/passkey-owner'
 import { answerWithCredentials, approvalsOf, approvingThere, approverNamed, approvingPasskeys, credentialElsewhere, credentialsOnRemote, hintedOwner, prepareFor, secondPasskeyLive, takenElsewhere, type AccountPasskey, type Approvals, type ApproverKey } from './approver.ts'
@@ -494,9 +494,9 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     return apiError(c, 409, at !== 'home' && verdict.code === 'SIGNER_LAST_METHOD' ? lastMethodThere(at.chainId) : verdict.message, verdict.code)
   }
 
-  /** The Safe that a stop names on another network, when it is the account's: by any of the owners it can have been made with, or as the watch found it (otto/mamoru#652). */
+  /** The Safe that a stop names on another network, when it is the account's: by the owners it was made with, or as the watch found it (otto/mamoru#652). */
   const stopThere = async (c: Context<AppEnv>, row: AccountRow, chainId: ChainThere, said: unknown): Promise<Address | null> => {
-    const there = await safeThere(c.env.DB, row, chainId, said, await ownerSetsOf(c.env.DB, row), remoteRegistry)
+    const there = await safeThere(c.env.DB, row, chainId, said, remoteRegistry)
     const { safe, chainId: on } = (said ?? {}) as { safe?: unknown; chainId?: unknown }
     if (there || on !== chainId || typeof safe !== 'string' || !isAddress(safe, { strict: false })) return there
     return (await watchedAsOf(c.env.DB, row, chainId, safe)) ? (getAddress(safe) as Address) : null
@@ -513,9 +513,12 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
       parsed = null
     }
     const refuse = (why: string) => unconfirmed(c, row, `${action} on ${chainId}`, why)
-    // A stop is for every Safe the owner can be shown a recovery of; the rest is for one of the owners as last confirmed, or of those of the creation.
-    const there = action === 'cancel' || action === 'close' ? await stopThere(c, row, chainId, parsed) : await safeThere(c.env.DB, row, chainId, parsed, await ownerSetsOf(c.env.DB, row), remoteRegistry)
-    return there ? { r: p.r, parsed, refuse, there } : refuse('not a Safe of the account')
+    // A stop is for every Safe the owner was shown a recovery of too.
+    const there = action === 'cancel' || action === 'close' ? await stopThere(c, row, chainId, parsed) : await safeThere(c.env.DB, row, chainId, parsed, remoteRegistry)
+    if (there) return { r: p.r, parsed, refuse, there }
+    // The operator says it is the account's, and nothing this side knows does: one of the two is wrong, and the owner cannot do anything about it.
+    if (chainId === MONAD) console.error(`[alert] guardian ${action} on ${chainId} for ${row.account_key}: the Safe that the operator names is of no owners this account has or had`)
+    return refuse('not a Safe of the account')
   }
 
   /**

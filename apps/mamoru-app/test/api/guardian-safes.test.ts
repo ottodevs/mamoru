@@ -331,6 +331,109 @@ describe('which Safe on Monad is the account\'s (#613)', () => {
   })
 })
 
+describe('a Safe on Monad that was made between two changes of the owners (#652)', () => {
+  const WAYS = [['cancel', '/cancel/prepare'], ['close', '/close/prepare'], ['setup', '/prepare'], ['remove', '/remove/prepare']] as const
+  /** The second one that was added, and one that approves there in every test, so that a removal leaves a way in. */
+  const [P2, STAYS] = [at('0c'), at('0d')]
+
+  /** An account created with its passkey, to which a wallet was added, and the Safe on Monad was made, and then a second signer. */
+  const between = async () => {
+    const w = await world()
+    let c: Ctx
+    await w.prepared({ chainId: 143 }, (x: Ctx) => ((c = x), {}))
+    const made = [WALLET, ...c!.owners]
+    w.owners([P2, ...made])
+    w.raw.query("INSERT INTO account_signer_kinds (account_key, signer, kind, proven_at) VALUES (?, ?, 'wallet', 'x')").run(w.key, STAYS.toLowerCase())
+    w.signers[143] = { owners: [SHARED, STAYS] }
+    const said: string[] = []
+    /** What each of the four says of the Safe at `safe` when the operator says that it was made with `owners`, and whether ops was told. */
+    const all = async (owners: unknown, safe = follower(c!, made), ways: readonly (readonly [string, string])[] = WAYS) => {
+      const offer = { chainId: 143, address: safe, spec: specOf(w.home), ...(owners === undefined ? {} : { owners }) }
+      const err = spyOn(console, 'error').mockImplementation((...a: unknown[]) => void said.push(a.map(String).join(' ')))
+      const out: unknown[] = []
+      try {
+        for (const [action, path] of ways) {
+          w.chain[143] = action === 'setup' ? {} : on(FILE)
+          said.length = 0
+          const a = action === 'setup' ? setup(safe, 143, [FILE]) : action === 'remove' ? removal(safe, 143, SENTINEL, FILE, 0n) : stop(action as 'cancel', safe, 143)
+          const r = await w.prepared({ chainId: 143, safe, ...(action === 'remove' ? { guardian: FILE } : {}) }, { ...a, offer }, path)
+          out.push(r === 200 ? r : [r, said.filter((l) => l.startsWith(`[alert] guardian ${action} on 143 for ${w.key}:`)).length])
+        }
+      } finally {
+        err.mockRestore()
+      }
+      return out
+    }
+    return { w, c: c!, made, safe: follower(c!, made), all }
+  }
+  const OK = [200, 200, 200, 200]
+  const NO = Array(4).fill(['BUILD_MISMATCH', 1])
+
+  test('is the account\'s for a cancel, a close, a set-up and a removal, by the owners the operator says it was made with; without them ops is told', async () => {
+    const x = await between()
+    expect([await x.all(x.made), await x.all(undefined), await x.all(x.made.map((o) => o.toLowerCase()))]).toEqual([OK, NO, OK])
+    // The approval of a stop goes with what the prepare said of it.
+    x.w.says(() => ({ state: 'done' }))
+    const offer = { chainId: 143, address: x.safe, spec: specOf(x.w.home) }
+    for (const action of ['cancel', 'close']) {
+      expect((await x.w.post(`/${action}`, { ...SIG, chainId: 143, safe: x.safe, offer: { ...offer, owners: x.made } })).status).toBe(200)
+      expect(x.w.seen.at(-1)).toEqual({ path: `/${action}`, body: { ...SIG, chainId: 143, safe: x.safe } })
+      const n = x.w.seen.length
+      expect([(await x.w.post(`/${action}`, { ...SIG, chainId: 143, safe: x.safe, offer })).body.code, x.w.seen.length]).toEqual(['BAD_REQUEST', n])
+    }
+  })
+
+  test('also once the one that was there in between is removed: by the record of the removal, or by the one of its proof', async () => {
+    const x = await between()
+    x.w.raw.query('UPDATE account_owner_sets SET owners_json = ?').run(JSON.stringify([P2, ...x.c.owners]))
+    expect(await x.all(x.made)).toEqual(OK)
+    x.w.raw.query('DELETE FROM account_signer_kinds WHERE signer = ?').run(WALLET.toLowerCase())
+    expect(await x.all(x.made)).toEqual(NO)
+    const removed = (owner: Address, before: Address[]) => x.w.raw.query("INSERT OR REPLACE INTO account_owner_removals (account_key, owner, owners_before, state, named_at, updated_at) VALUES (?, ?, ?, 'done', 'x', 'x')").run(x.w.key, owner, JSON.stringify(before))
+    removed(WALLET, [P2, ...x.made])
+    expect(await x.all(x.made)).toEqual(OK)
+    // One that was there when another was removed.
+    removed(P2, [P2, ...x.made])
+    expect(await x.all(x.made)).toEqual(OK)
+    removed(P2, [P2, ...x.c.owners])
+    expect(await x.all(x.made)).toEqual(NO)
+    // Of another account it says nothing.
+    x.w.raw.query("INSERT INTO account_signer_kinds (account_key, signer, kind, proven_at) VALUES ('another', ?, 'wallet', 'x')").run(WALLET.toLowerCase())
+    expect(await x.all(x.made)).toEqual(NO)
+  })
+
+  test('refused: an owner the account never had, owners it had that give another address, in another order, twice, or no owner set', async () => {
+    const x = await between()
+    const never = [STRANGER, ...x.made]
+    expect(await x.all(never, follower(x.c, never))).toEqual(NO)
+    for (const owners of [never, x.c.owners, [...x.made].reverse(), [P2, WALLET], [WALLET], [WALLET, ...x.made], Array(21).fill(WALLET), [], 'x', { length: 1 }, [null], ['x'], null]) expect([owners, await x.all(owners)]).toEqual([owners, NO])
+    // Of another home.
+    const other = { ...specOf(x.w.home), home: STRANGER }
+    expect(await x.w.prepared({ chainId: 143, safe: x.safe }, { ...stop('cancel', x.safe, 143), offer: { chainId: 143, address: x.safe, spec: other, owners: x.made } }, '/cancel/prepare')).toBe('BUILD_MISMATCH')
+  })
+
+  test('who approves is who that Safe has now, never who it was made with', async () => {
+    const x = await between()
+    const removes = (owners: Address[]) => ((x.w.signers[143] = { owners }), x.all(x.made, x.safe, [WAYS[3]]))
+    expect(await removes([SHARED, WALLET])).toEqual([200])
+    expect(await removes([SHARED])).toEqual([['SIGNER_LAST_METHOD', 0]])
+  })
+
+  test('one that is not there yet is made with the owners as last confirmed, and with no others', async () => {
+    const x = await between()
+    // By the way of a Safe that is there: two providers find none, and nothing is signed.
+    x.w.chain[143] = 'none'
+    const offer = (safe: Address, owners: Address[]) => ({ offer: { chainId: 143, address: safe, spec: specOf(x.w.home), owners } })
+    expect(await x.w.prepared({ chainId: 143, safe: x.safe }, { ...shifted(setup(x.safe, 143, [FILE]), -3), ...offer(x.safe, x.made) })).toBe('CHAIN_UNREADABLE')
+    // By its own: an operator that names the ones from before would have it made without the signer that came after.
+    const presign = (owners: Address[]) => {
+      const remote = follower(x.c, owners)
+      return x.w.prepared({}, { chainId: 143, remote, guardian: FILE, guardians: [FILE], step: 'presign', tx: json(v4RemoteGuardianTx({ address: remote }, owners, [FILE], monadRegistry)), safeTxHash: v4RemoteGuardianHash({ address: remote, chainId: 143 }, owners, [FILE], monadRegistry), ...offer(remote, owners) }, '/remote/prepare')
+    }
+    expect([await presign([P2, ...x.made]), await presign(x.made), await presign(x.c.owners)]).toEqual([200, 'BUILD_MISMATCH', 'BUILD_MISMATCH'])
+  })
+})
+
 describe('a removal on another Safe of the account (#613)', () => {
   test('that guardian alone, as that Safe has them; whatever the flags say', async () => {
     const w = await world({ off: 'guardian_recovery' })
@@ -392,7 +495,7 @@ describe('a removal on another Safe of the account (#613)', () => {
     const w = await world()
     const good = removal(w.home, 1, SENTINEL, FILE, 0n)
     const row = w.raw.query('SELECT * FROM accounts WHERE account_key = ?').get(w.key) as never
-    expect([await safeThere(null as never, row, 1, good, []), await safeThere(null as never, row, 1, { ...good, chainId: 143 }, [])]).toEqual([w.home, null])
+    expect([await safeThere(null as never, row, 1, good), await safeThere(null as never, row, 1, { ...good, chainId: 143 })]).toEqual([w.home, null])
     const there = (waits = false) => [{ module: RECOVERY_MODULE, on: true, guardians: [FILE], threshold: 1n, waits } as ModuleHolds]
     const why = (body: unknown, holds = there()) => mismatchThere({ safe: w.home, chainId: 1, body, there: holds, nonce: 3n, action: 'remove', guardian: FILE })
     expect([why(good), why({ ...good, chainId: 143 }), why({ ...good, safe: STRANGER }), why({ ...good, safe: undefined }), why(good, there(true))]).toEqual([null, 'another Safe', 'another Safe', 'another Safe', 'a recovery waits there'])

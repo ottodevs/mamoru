@@ -3639,8 +3639,8 @@ export class Operator {
    * can have two there), the passkey that approves, its approval, and for a set-up what the home holds: only this operator knows which
    * file was shown to be the account's, and two providers say that it is there now. The one on Monad reads the home too, and sets up
    * nothing when it does not see the same. A submit holds the owner-set lock here: no owner is changed on the home while that one is
-   * sent. The answer of a prepare carries what the address of a Safe that follows the home comes from, for whoever has to tell that it
-   * is the account's.
+   * sent. The answer of a prepare carries what the address of a Safe that follows the home comes from, the owners it was made with among
+   * it, for whoever has to tell that it is the account's.
    */
   private async guardianOnMonad<T extends { chainId: number; safe: Address }>(acc: AccountState, approver: AccountContext['approver'], phase: GuardianPhase, body: { safe?: unknown; guardian?: unknown; module?: unknown; home?: unknown }): Promise<T> {
     const sends = !phase.endsWith('prepare')
@@ -3674,7 +3674,7 @@ export class Operator {
         logErr(`[guardian] ${acc.accountKey.slice(0, 8)} ${phase} on Monad:`, 'the answer is about another Safe')
         throw unknown()
       }
-      return !sends && there.role === 'v4-remote' ? { ...a, offer: { chainId: BRIDGE_MONAD_CHAIN_ID, address: there.safe, spec: there.ctx.remote } } : a
+      return !sends && there.role === 'v4-remote' ? { ...a, offer: { chainId: BRIDGE_MONAD_CHAIN_ID, address: there.safe, spec: there.ctx.remote, owners: there.ctx.owners } } : a
     } finally {
       release()
     }
@@ -6141,7 +6141,7 @@ export class Operator {
     const of = (net: WatchNet) => ({
       chainId: net.chainId(),
       passAt: net.passAt,
-      requests: Object.values(this.store.state.accounts).flatMap((acc) => (net.kept(acc).recoveryWatch ?? []).map((e) => reportedEntry(e, acc.accountKey, net.checked.get(`${acc.accountKey} ${watchedModule(e)}`) ?? null, isV4RemoteSpec(acc.ctx.remote) ? acc.ctx.remote : undefined))),
+      requests: Object.values(this.store.state.accounts).flatMap((acc) => (net.kept(acc).recoveryWatch ?? []).map((e) => reportedEntry(e, acc.accountKey, net.checked.get(`${acc.accountKey} ${watchedModule(e)}`) ?? null, acc.ctx.remote && isV4RemoteSpec(acc.ctx.remote) ? { spec: acc.ctx.remote, owners: acc.ctx.owners as Address[] } : undefined))),
     })
     return { ...of(this.ownWatch), generatedAt: new Date(now()).toISOString(), ...(this.ethereumWatch ? { others: [of(this.ethereumWatch)] } : {}) }
   }

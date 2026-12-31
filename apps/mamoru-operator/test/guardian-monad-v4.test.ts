@@ -437,7 +437,9 @@ describe('the operator of the home', () => {
     const i = op as unknown as { cfg: OperatorConfig; v4RemoteToRead: () => AccountContext }
     i.v4RemoteToRead = () => rctx
     i.cfg.remotePeers = { 143: { guardian: async (_c: AccountContext, phase: string, body: unknown) => (asked.push(phase), bodies.push(body), { chainId: 143, safe: REMOTE, ...answers[phase] }) } } as unknown as OperatorConfig['remotePeers']
-    const offer = { chainId: 143, address: REMOTE, spec }
+    // The owners are those of the context of that Safe, which are the ones it was made with, and not those of the home.
+    const offer = { chainId: 143, address: REMOTE, spec, owners: [STRANGER, ...rctx.owners] }
+    i.v4RemoteToRead = () => ({ ...rctx, owners: offer.owners })
     expect(await op.prepareGuardian(ctx, { chainId: 143 })).toMatchObject({ action: 'setup', offer })
     // What the home holds is for this operator to say, and never for who asks.
     expect(await op.prepareGuardianRemove(ctx, { chainId: 143, guardian: FILE, home: [STRANGER] } as never)).toMatchObject({ action: 'remove', offer })
@@ -462,6 +464,11 @@ describe('the operator of the home', () => {
     expect([!!release, await says()]).toEqual([true, ['OK', 'GUARDIAN_BUSY']])
     release!()
     expect([await says(), await says()]).toEqual([['OK', 'OK'], ['OK', 'OK']])
+    // A stop says it too, and with every Safe off: an owner can always stop a recovery.
+    i.cfg.recoversEverySafe = false
+    expect(await says()).toEqual(['GUARDIAN_NOT_OFFERED_REMOTE', 'GUARDIAN_NOT_OFFERED_REMOTE'])
+    for (const stop of [op.prepareCancelRecovery, op.prepareCloseRecovery]) expect(await stop.call(op, ctx, { chainId: 143, safe: REMOTE })).toMatchObject({ chainId: 143, safe: REMOTE, offer })
+    i.cfg.recoversEverySafe = true
     // An operator there that does not take them yet.
     i.cfg.remotePeers = { 143: {} } as unknown as OperatorConfig['remotePeers']
     expect(await says()).toEqual(['GUARDIAN_NOT_OFFERED_REMOTE', 'GUARDIAN_NOT_OFFERED_REMOTE'])

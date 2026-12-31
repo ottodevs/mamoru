@@ -21,12 +21,11 @@ import { metricsSignature } from '@mamoru/operator-auth'
 import { SUPPORTED_CHAINS, type Address, type RecoveryRequestView } from '@mamoru/domain'
 import { RECOVERY_MODULE } from '@mamoru/account/guardian'
 import { baseKeyOf } from '@mamoru/account/remote'
-import { accountContext } from './accounts/operator.ts'
-import { ownerSetsOf } from './accounts/owner-set.ts'
+import { isFollower } from './accounts/follower.ts'
 import type { AccountRow } from './accounts/store.ts'
 import type { Db, Env } from './env.ts'
 import { missingSchema } from './ops-flags.ts'
-import { REMOTE_CHAINS, verifyRemote, type RemoteOffer } from './remote.ts'
+import { REMOTE_CHAINS } from './remote.ts'
 import { BASE } from './sleeves.ts'
 import type { OperatorFetch } from './yield-ledger.ts'
 import { card, INFLIGHT_MAX_MS, notifier, REMINDER_MENTION, watchedOperators, type Alert, type Delivery } from './operator-link-watch.ts'
@@ -67,6 +66,8 @@ export type ReportedRecovery = {
   checkedAt: string | null
   /** otto/mamoru#652: what a Safe that follows an account's home was made of, as the operator says it: only `homeOf` tells whose it is. */
   remote?: unknown
+  /** With which owners it was made, by the record that its operator has of it since then. */
+  remoteOwners?: unknown
 }
 
 /** Ethereum has Safes of accounts and no operator: it is not one of the supported ones. */
@@ -97,7 +98,7 @@ function reported(x: unknown, chainId: number): ReportedRecovery | null {
   if (typeof o.ours !== 'boolean') return null
   const checkedAt = o.checkedAt === undefined || o.checkedAt === null ? null : isoOrUndefined(o.checkedAt)
   if (checkedAt === undefined) return null
-  return { accountKey: o.accountKey, chainId, safe: o.safe.toLowerCase(), module: module.toLowerCase(), newOwners: (o.newOwners as string[]).map((a) => a.toLowerCase()), executeAfter, startedAt, status, firstSeenAt: o.firstSeenAt, final: o.status !== 'pending' && o.final === true, endedAt, ours: o.ours, checkedAt, ...(o.remote === undefined ? {} : { remote: o.remote }) }
+  return { accountKey: o.accountKey, chainId, safe: o.safe.toLowerCase(), module: module.toLowerCase(), newOwners: (o.newOwners as string[]).map((a) => a.toLowerCase()), executeAfter, startedAt, status, firstSeenAt: o.firstSeenAt, final: o.status !== 'pending' && o.final === true, endedAt, ours: o.ours, checkedAt, ...(o.remote === undefined ? {} : { remote: o.remote, remoteOwners: o.remoteOwners }) }
 }
 
 /** GET /recoveries's body, checked. `requests` keeps the entries that parse; `dropped` counts the others (a health fault). */
@@ -181,26 +182,22 @@ export async function watchedAsOf(db: Db, home: Pick<AccountRow, 'account_key'>,
 
 /**
  * The home of a Safe that has no row of its own, whose key names it (`v4RemoteAccountKey`): the row that key names, and only when its own
- * keys give that very address with what the operator says it was made of. Null: it was not worked out, and nobody's Home shows it. `known`:
- * what was worked out before, which is not asked again.
+ * keys give that very address with what its operator says it was made of (`isFollower`). That operator is the one that reports it, and says it from
+ * its own record of that Safe, so nobody else has to answer for it to be found. Null: it was not worked out, and nobody's Home shows it.
+ * `known`: what was worked out before, which is not asked again.
  */
-async function homeOf(db: Db, r: ReportedRecovery, known: ReadonlyMap<string, string>): Promise<string | null> {
+async function homeOf(db: Db, r: ReportedRecovery, known: ReadonlyMap<string, string>, now: Date): Promise<string | null> {
   if (r.remote === undefined || !REMOTE_CHAINS.includes(r.chainId)) return null
   const key = baseKeyOf(r.accountKey, r.chainId)
   if (key && known.get(`${r.chainId} ${r.safe}`) === key) return key
   const home = key ? await db.prepare('SELECT * FROM accounts WHERE account_key = ? AND chain_id = ?').bind(key, BASE).first<AccountRow>() : null
   if (!home) return null
-  // It keeps the address of the owners it was made with, which can be those from before the last change.
-  const gives = (owners: readonly Address[]) => {
-    try {
-      verifyRemote({ ...accountContext(home), owners: [...owners] }, { chainId: r.chainId, address: r.safe, spec: r.remote } as RemoteOffer)
-      return true
-    } catch {
-      return false
-    }
-  }
-  if ((await ownerSetsOf(db, home)).some(gives)) return home.account_key
-  console.error('recovery-watch: a Safe is not the one that the keys of its home give, not shown to its owner', r.chainId)
+  if (await isFollower(db, home, { chainId: r.chainId, address: r.safe as Address, spec: r.remote, owners: r.remoteOwners })) return home.account_key
+  // While it waits its owner is not told, and only somebody who looks can say why: the first time, and once an hour.
+  if (r.status !== 'pending') return null
+  const last = await db.prepare('SELECT MAX(updated_at) AS at FROM recovery_requests_by_module WHERE chain_id = ? AND safe = ?').bind(r.chainId, r.safe).first<{ at: string | null }>()
+  const hour = (at: string) => at.slice(0, 13)
+  if (!last?.at || hour(last.at) !== hour(now.toISOString())) console.error(`[alert] recovery-watch: a recovery waits on ${r.safe} (chain ${r.chainId}), which says that it follows ${home.account_key} and is of no owners that account has or had: not shown to its owner`)
   return null
 }
 
@@ -229,7 +226,7 @@ export async function storeRecoveries(db: Db, list: readonly ReportedRecovery[],
            ${homes ? 'home_key = COALESCE(recovery_requests_by_module.home_key, excluded.home_key),' : ''}
            updated_at = excluded.updated_at`,
       )
-      .bind(r.chainId, r.safe, r.module, r.executeAfter, r.accountKey, r.startedAt, JSON.stringify(r.newOwners), r.ours ? 1 : 0, r.status, r.firstSeenAt, r.endedAt, r.final ? 1 : 0, at, r.status === 'pending' ? r.checkedAt : null, ...(homes ? [await homeOf(db, r, homes)] : []))
+      .bind(r.chainId, r.safe, r.module, r.executeAfter, r.accountKey, r.startedAt, JSON.stringify(r.newOwners), r.ours ? 1 : 0, r.status, r.firstSeenAt, r.endedAt, r.final ? 1 : 0, at, r.status === 'pending' ? r.checkedAt : null, ...(homes ? [await homeOf(db, r, homes, now)] : []))
       .run()
   }
 }

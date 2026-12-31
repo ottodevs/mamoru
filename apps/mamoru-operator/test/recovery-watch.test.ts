@@ -1962,17 +1962,17 @@ describe('Operator.tickRecoveryWatchEthereum (#652)', () => {
     expect([said.length, said.every((l) => l.startsWith('[alert]')), w.others()![0]!.passAt]).toEqual([2, true, null])
   })
 
-  test('the Safe that follows an account\'s home says what it was made of, for it has no row; one that has a row does not', async () => {
+  test('the Safe that follows an account\'s home says what it was made of and with which owners, for it has no row; one that has a row does not', async () => {
     const spec = (policyId: string) => ({ chainId: 143, policyId, sessionKey: OTHER, validAfter: 0, validUntil: 0, capUsdc: '1' })
     const said = async (remote?: ReturnType<typeof spec>) => {
       const w = world({ request: { executeAfter: DUE, newOwners: [NEW] }, chain: { chainId: 143, registry: monadRegistry } })
-      if (remote) w.acc.ctx = { ...w.acc.ctx, remote }
+      if (remote) w.acc.ctx = { ...w.acc.ctx, remote, owners: [OTHER, SAFE2] }
       await logged(() => w.op.tickRecoveryWatch(() => T0))
       const [r] = w.op.recoveriesView(() => T0).requests
-      return [r!.status, 'remote' in r!, r!.remote]
+      return [r!.status, 'remote' in r!, r!.remote, r!.remoteOwners]
     }
     const v4 = spec(ONE_AUTH_V4_REMOTE)
-    expect([await said(v4), await said(spec('one-auth-remote')), await said()]).toEqual([['pending', true, v4], ['pending', false, undefined], ['pending', false, undefined]])
+    expect([await said(v4), await said(spec('one-auth-remote')), await said()]).toEqual([['pending', true, v4, [OTHER, SAFE2]], ['pending', false, undefined, undefined], ['pending', false, undefined, undefined]])
   })
 
   test('not watched from here: the answer says nothing of Ethereum, and the operator of another chain refuses to', async () => {
