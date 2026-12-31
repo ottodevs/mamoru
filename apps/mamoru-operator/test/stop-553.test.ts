@@ -1935,6 +1935,125 @@ describe('what both reviews of its sixth round found (otto/mamoru#649)', () => {
     expect(fell(w)).toBeCloseTo(0, 5)
   })
 
+  test('money out with another wallet, a fall, and then some of it sold: the account was as small as without what that sale paid', async () => {
+    const w = world()
+    await w.review(LOOSE)
+    w.later()
+    // 500 out, 300 down to 150, and half of that sold: 150 of the 500 left. On all the cash there is now it would be 150 of 575.
+    await w.review({ stable: 275, weth: 150, by: 0.5 })
+    expect(fell(w)).toBeCloseTo(0.3, 4)
+    // The same amounts with nothing sold: what is left of it is all it was.
+    const x = world()
+    await x.review(LOOSE)
+    x.later()
+    await x.review({ stable: 200, weth: 300, by: 0.5 })
+    expect(fell(x)).toBeCloseTo(0.3, 4)
+  })
+
+  test('the least is of what it held, of what it holds and of all in between: each of them is the largest fall in some case', async () => {
+    // All that was stable went out before the fall, and most of the rest: what is left of it fell by half.
+    const now = world()
+    const usdt = (x: Holds, n: number) => ({ balances: { ...now.seen(x).balances, USDT: raw(n) } })
+    await now.review({ weth: 300 }, usdt({ weth: 300 }, 700))
+    now.later()
+    await now.review({ weth: 10, by: 0.5 })
+    expect(fell(now)).toBeCloseTo(0.5, 3)
+    // Five times the account in cbBTC, sent by somebody, down by 4 %, beside WETH down by half: 150 of the 1,000.
+    const then = world()
+    await then.review(LOOSE)
+    then.later()
+    const { pools } = then.seen({ by: 0.96 })
+    const { balances, pools: half } = then.seen({ ...LOOSE, by: 0.5 })
+    await then.review(LOOSE, { pools: half.map((p) => (p.name === BTC.name ? pools.find((x) => x.name === p.name)! : p)), balances: { ...balances, cbBTC: (raw(5_000) * BTC.sqrtPriceX96 ** 2n) >> 192n } })
+    expect(fell(then)).toBeCloseTo(0.15, 3)
+  })
+
+  test('stable tokens that went out before a fall were not in the account that fell, as cash was not', async () => {
+    // 700 USDT and 300 WETH: the USDT goes out with another wallet, WETH falls by a tenth, and half of it is sold.
+    const w = world()
+    const usdt = (x: Holds, n: number) => ({ balances: { ...w.seen(x).balances, USDT: raw(n) } })
+    await w.review({ weth: 300 }, usdt({ weth: 300 }, 700))
+    w.later()
+    await w.review({ weth: 150, usdc: 135, by: 0.9 }, usdt({ weth: 150, usdc: 135, by: 0.9 }, 0))
+    expect(fell(w)).toBeCloseTo(0.1, 3)
+  })
+
+  test('beside a sale of the engine, what somebody else sent and bought before a rise did not rise in the account', async () => {
+    const w = world()
+    await w.review({ stable: 700, weth: 300 })
+    w.later()
+    // The engine sold 100 of the 300, somebody sent 20 of WETH, it went up by half, and 40 of it (60 by then) were bought.
+    w.engine(4, { step: 'enter_swap', tokenIn: 'WETH', tokenOut: 'USDC', amountIn: String((raw(100) << 192n) / WETH.sqrtPriceX96 ** 2n), amountOut: String(raw(100)) } as never)
+    await w.review({ stable: 740, weth: 260, by: 1.5 })
+    // 200 went up by half. All that is there now would have gone up by 130.
+    expect(-fell(w)).toBeCloseTo(0.1, 3)
+  })
+
+  test('the worst order is the one that takes the largest part, not the most money', async () => {
+    // Pools that fall less than their token, all of it withdrawn here; WETH that somebody sent, that fell whole, and a third sold.
+    const w = world()
+    await w.review({ stable: 700, each: 150 })
+    w.later()
+    w.withdraw(1_000)
+    await w.review({ weth: 7, usdc: 2.7, by: 0.9 })
+    expect(fell(w)).toBeCloseTo(0.1, 3)
+  })
+
+  test('`hand` at 0 with cents left beside a token with no price: a price that takes them under 0.10 empties nothing', async () => {
+    const w = world()
+    const with_ = (x: Holds, usdt: number) => ({ balances: { ...w.seen(x).balances, USDT: raw(usdt) }, pools: w.seen(x).pools.map((p) => (p.name === STABLES.name ? { ...p, twapTick: null } : p)) })
+    await w.review(SETTLED, with_(SETTLED, 0))
+    for (let i = 0; i < 3; i++) (w.later(), await w.review({ ...SETTLED, by: 0.3 }, with_({ ...SETTLED, by: 0.3 }, 0)))
+    expect(w.book.zeros).toBe(2)
+    // All of it in USDT but 0.15 of WETH, which then halves, and somebody sends 5 USDC.
+    w.later()
+    await w.review({ weth: 0.5, by: 0.3 }, with_({ weth: 0.5, by: 0.3 }, 700))
+    w.later()
+    await w.review({ weth: 0.5, usdc: 5, by: 0.15 }, with_({ weth: 0.5, usdc: 5, by: 0.15 }, 700))
+    expect([w.book.zeros, w.book.share.bps]).toEqual([2, 0])
+  })
+
+  test('a unit of rounding in what is left of a token is no fall', async () => {
+    const w = world()
+    await w.review({ stable: 1_000 })
+    w.later()
+    w.withdraw(1_000)
+    // All out and back, and 3 raw units of WETH that lose one.
+    await w.review({ stable: 500, by: 0.7 }, { balances: { USDC: 0n, USDT: 0n, cbBTC: 0n, WETH: (3n << 192n) / WETH.sqrtPriceX96 ** 2n } })
+    expect(fell(w)).toBeCloseTo(0, 4)
+    expect(w.book.share.bps).toBe(6000)
+  })
+
+  test('a stable token under its price, beside a withdrawal of nearly all: no more of a fall than that token had', async () => {
+    const w = world()
+    const at = (x: Holds, n: number, ticks: number) => ({ balances: { ...w.seen(x).balances, USDT: raw(n) }, pools: w.seen(x).pools.map((p) => (p.name === STABLES.name ? { ...p, tick: ticks, twapTick: ticks } : p)) })
+    await w.review({ weth: 10 }, at({ weth: 10 }, 990, 1))
+    w.later()
+    // USDT 2 % under a dollar.
+    await w.review({ weth: 10 }, at({ weth: 10 }, 0, 203))
+    expect(fell(w)).toBeCloseTo(0.0198, 3)
+  })
+
+  test('what has its first price beside a rise was in the account that rose', async () => {
+    const w = world()
+    const usdt = (x: Holds, n: number, priced: boolean) => ({ balances: { ...w.seen(x).balances, USDT: raw(n) }, pools: w.seen(x).pools.map((p) => (p.name === STABLES.name && !priced ? { ...p, twapTick: null } : p)) })
+    await w.review({ weth: 300 }, usdt({ weth: 300 }, 700, false))
+    w.later()
+    // WETH up by half, 150 of 1,000, and then 400 USDT out.
+    await w.review({ weth: 300, by: 1.5 }, usdt({ weth: 300, by: 1.5 }, 300, true))
+    expect(-fell(w)).toBeCloseTo(0.15, 3)
+  })
+
+  test('a deposit beside an operation of the engine and a rise: the rise may have been of the account with it', async () => {
+    const w = world()
+    await w.review(LOOSE)
+    w.later()
+    w.engine(4)
+    w.deposit(1_000)
+    await w.review({ ...LOOSE, usdc: 1_000, by: 1.5 })
+    expect(-fell(w)).toBeCloseTo(150 / 2_000, 3)
+  })
+
   test('a restart right after an account that was emptied has money again: the high of that money is in the file', async () => {
     const w = world()
     await w.review(LOOSE)

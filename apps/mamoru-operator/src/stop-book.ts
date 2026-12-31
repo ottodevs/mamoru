@@ -157,15 +157,15 @@ export const NOTHING: Known = { came: 0n, saved: 0n, paid: 0n, bought: {}, sold:
  * SP-06: what the prices alone can have made of an account since the last read.
  * - `still`: with what it held then, if nothing moved until now.
  * - `atOnce`: with what it holds now, if it all moved at once, before them.
- * - `least`: the least of every order there can have been. A movement may have come before the prices or after, so a fall was on the
- *   most it held in the pools beside the smallest account it was, and a rise was a part of the largest one.
- * While it holds the same they are one. A pool that had no price then moved nothing: its first one is no rise. `taken`: the pools hold
- * less than the engine had left in them, so something else took from them.
+ * - `least`: the least of every order there can have been. A movement may have come before the prices or after, so a fall was of what
+ *   it held at any moment, over the smallest account it can have been then, and a rise of the least it held, over the largest.
+ * While it holds the same they are one. A pool that had no price then moved nothing: its first one is no rise. `others`: the pools
+ * hold less than the engine had left in them, or rose by more than that did, so not only the engine moved something.
  */
-export function pricedSince(last: StopBook['last'], obs: Observation, prices: StopPrices, known: Known, policy: PolicyVersion): { still: bigint; atOnce: bigint; least: bigint; taken: boolean } {
+export function pricedSince(last: StopBook['last'], obs: Observation, prices: StopPrices, known: Known, policy: PolicyVersion): { still: bigint; atOnce: bigint; least: bigint; others: boolean } {
   const was = BigInt(last.value)
   const now = Object.fromEntries(Object.keys(last.prices).map((k) => [k, prices[k]!]))
-  // The cash (idle, in the vaults, in fees not collected yet) and the rest, which is what a price moves.
+  // The cash (idle, in the vaults, in fees not collected yet), and the rest, which has a price.
   const asset = policy.savingsAsset
   const cut = policy.buckets.filter(isVolatile).flatMap((b) => b.pools as readonly string[])
   const tokens = new Set<string>(obs.pools.flatMap((p) => (cut.includes(p.name) ? [p.token0, p.token1] : [])))
@@ -174,28 +174,35 @@ export function pricedSince(last: StopBook['last'], obs: Observation, prices: St
   const parts = (o: Observation) => {
     const fees = (p: Observation['positions'][number]) => { const pool = o.pools.find((x) => x.name === p.pool); return { ...p, ...(pool?.token0 === asset ? { collectable0: 0n } : pool?.token1 === asset ? { collectable1: 0n } : {}) } }
     const pools: Observation = { ...o, balances: { ...o.balances, [asset]: 0n }, vaults: [], positions: o.positions.map(fees) }
-    const rest = stopWorthAt(pools, last.prices, policy)
-    return { rest, cash: stopWorthAt(o, last.prices, policy) - rest, by: stopWorthAt(pools, now, policy) - rest, risk: stopWorthAt(risky(pools), last.prices, policy) }
+    const [rest, risk] = [stopWorthAt(pools, last.prices, policy), stopWorthAt(risky(pools), last.prices, policy)]
+    const [by, fell] = [stopWorthAt(pools, now, policy) - rest, stopWorthAt(risky(pools), now, policy) - risk]
+    // `calm`: the cash and the stable tokens. `core`: what of it the prices moved, which is those too when they moved more.
+    return { rest, risk, calm: stopWorthAt(o, last.prices, policy) - risk, by, core: 2n * fell <= by ? risk : rest }
   }
   const then = holding(obs, last.held)
   const swapped = (by: Record<string, bigint>, sign: bigint) => parts({ ...then, balances: { ...then.balances, ...Object.fromEntries(Object.entries(by).map(([t, x]) => [t, (then.balances[t as never] ?? 0n) + sign * x])) } })
   // What it held then, what it holds now, and in between: with all that the engine bought, and without all that it sold.
   const [a, b, c, d] = [parts(then), parts(obs), swapped(known.bought, 1n), swapped(known.sold, -1n)]
-  const net = c.rest + d.rest - a.rest
+  const [net, slack] = [c.rest + d.rest - a.rest, gainSlackOf(was)]
   const [min, max] = [(p: bigint, q: bigint) => (p < q ? p : q), (p: bigint, q: bigint) => (p > q ? p : q)]
   const on = (by: bigint, base: bigint) => (base > 0n ? was + (was * by) / base : was)
-  const left = max(0n, b.cash - known.came)
-  // With what has its first price now.
-  const full = stopWorthAt(obs, prices, policy) - b.by + known.saved
-  // What it sold missed a rise, at most all of it: more than it held then is something that came in.
-  const x = [a, b, c, a.by > 0n ? { ...a, by: max(0n, d.by) } : a].reduce((p, q) => (q.by < p.by ? q : p))
-  const still = on(a.by, a.rest + a.cash)
-  const atOnce = on(b.by, b.by < 0n ? b.rest + left : full)
+  const left = max(0n, b.calm - known.came)
+  // The largest account: with what has its first price now, which it may have held then too.
+  const [full, held] = [stopWorthAt(obs, prices, policy) - b.by + known.saved, stopWorthAt(then, prices, policy) - a.by]
+  const still = on(a.by, a.risk + a.calm)
+  const atOnce = on(b.by, b.by < 0n ? b.risk + left : full)
   // The smallest account: no more than it was less what was paid out, for what came in may have come after; no less than what fell of
-  // it, nor than what of it the prices move; and else the smaller of the two, for cash that became another token is still there.
-  const small = max(max(x.risk, -x.by), min(was - known.paid, max(x.rest + min(left, max(0n, a.cash - (c.rest - a.rest))), b.rest + left)))
-  const worst = on(x.by, x.by < 0n ? small : max(was + known.came, full))
-  return { still, atOnce, least: [still, atOnce, worst].reduce(min), taken: c.rest !== d.rest && b.rest + gainSlackOf(was) < net }
+  // it, nor than what of it the prices move; and else the smaller of the two, for cash that became another token is still there. What
+  // of it is not there any more may have been sold after they moved, and then the cash of now has what that paid.
+  const small = (x: typeof a) => {
+    const gone = max(0n, x.risk + x.by - (b.risk + b.by))
+    // Nor under the dust of an emptied one, where a unit of rounding would be a fall.
+    const there = max(x.risk + max(0n, min(left - gone, a.calm - (c.risk - a.risk))), b.risk + left)
+    return [x.core, -x.by, DEFAULT_MIN_ENTRY, min(was - known.paid, there)].reduce(max)
+  }
+  // What it sold missed a rise, at most all of it: more than it held then is something that came in.
+  const ways = [a, b, c, a.by > 0n ? { ...a, by: max(0n, d.by) } : a].map((x) => on(x.by, x.by < 0n ? small(x) : max(held + known.came, full)))
+  return { still, atOnce, least: ways.reduce(min), others: (c.rest !== d.rest && b.rest + slack < net) || b.by > max(0n, c.by + d.by - a.by) + slack }
 }
 
 /**
@@ -212,10 +219,10 @@ export function pricedSince(last: StopBook['last'], obs: Observation, prices: St
  * after the prices moved; or what came in may be what the engine sold for.
  */
 export function flowSince(last: StopBook['last'], obs: Observation, value: bigint, prices: StopPrices, known: Known, by: { owner: boolean; engine: boolean; unsure: boolean }, policy: PolicyVersion): bigint {
-  const { atOnce, least, taken } = pricedSince(last, obs, prices, known, policy)
+  const { atOnce, least, others } = pricedSince(last, obs, prices, known, policy)
   const slack = gainSlackOf(BigInt(last.value))
   const own = value - known.came + known.saved
-  const traded = by.engine && !by.unsure && !by.owner && !taken && own >= atOnce - slack && own <= atOnce + slack
+  const traded = by.engine && !by.unsure && !by.owner && !others && own >= atOnce - slack && own <= atOnce + slack
   const from = traded ? atOnce : least
   const money = by.owner || known.came !== 0n || known.saved !== 0n || own < from || own > from + slack
   return money ? value - from : 0n

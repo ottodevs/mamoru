@@ -661,9 +661,23 @@ describe('the way back in (SP-08)', () => {
     expect(at(out(1_000n))).toEqual({ ...out(1_000n), seen: 1_200n * USDC })
     expect(at({ ...out(1_000n), zeros: 1 })).toMatchObject({ high: 1_200n * USDC, share: 6000 })
     expect(at(out(1_000n), { ...STOP, rearmAt: 2 * DAY })).toMatchObject({ high: 1_200n * USDC, share: 6000 })
-    expect(at(out(1_000n), STOP, 1_200n * USDC)).toMatchObject({ high: 1_200n * USDC, share: 6000 })
+    // The last read saw nothing in it. That all there is came in since says nothing: nobody saw it empty.
+    expect(at({ ...out(1_000n), seen: 0n }, STOP, 1_200n * USDC)).toMatchObject({ high: 1_200n * USDC, share: 6000 })
+    expect(at(out(1_000n), STOP, 1_200n * USDC)).toMatchObject({ share: 0, zeros: 2 })
     // Not `hand` any more: the rule there is now decides.
     expect(at(out(1_000n), { ...STOP, reentry: { decayDays: 90 } })).toMatchObject({ high: 1_200n * USDC, share: 6000 })
+  })
+
+  test('money that moves beside an account at its high does not cost it the new date of that high', () => {
+    // 0.034783 came in: the high and what both reads agree on do not divide by it, and round the same way.
+    const s = stopStep({ ...high(961n), high: 960_999_999n, seen: 960_999_999n }, { ...read(9, 0n), value: 963_897_317n, flow: 34_852n }, ON, { ...STOP, reentry: { decayDays: 30 } })
+    expect(s).toMatchObject({ high: 961_034_748n, since: 9 * DAY })
+  })
+
+  test('an account that was emptied starts from what there is, whatever its dust did', () => {
+    // 0.0276 of dust, 80 % up, beside 10 that came in.
+    const s = stopStep({ ...high(1_000n), high: 27_595n, seen: 27_595n }, { ...read(1, 0n), value: 10_050_281n, flow: 10_000_610n }, ON, STOP)
+    expect(s).toMatchObject({ high: 10_050_281n, share: 6000 })
   })
 
   test('`hand`: a read that leaves the share where it is, over 0, is no zero, however little its limit is', () => {

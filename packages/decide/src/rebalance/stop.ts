@@ -130,8 +130,8 @@ export type StopState = {
  */
 export type StopRead = StopValue & { now: number; flow: bigint }
 
-/** Whether there is nothing but dust, now or before what moved: from there on it is another account. */
-const stopEmptied = (r: Pick<StopRead, 'value' | 'flow'>, policy: PolicyVersion): boolean => r.value < dustOf(policy) || r.value - r.flow < dustOf(policy)
+/** Whether this read or the last one saw nothing but dust: from there on it is another account. What a price left is no answer to that. */
+const stopEmptied = (prev: StopState, r: StopRead, policy: PolicyVersion): boolean => r.value < dustOf(policy) || prev.seen < dustOf(policy)
 
 /** The TWAP of each pool the stop cuts. */
 const upsOf = (r: StopRead, policy: PolicyVersion): [string, number][] => policy.buckets.flatMap((b) => (isVolatile(b) && b.preference > 0 && r.ups[b.pools[0]!] !== undefined ? [[b.pools[0]!, r.ups[b.pools[0]!]!] as [string, number]] : []))
@@ -150,7 +150,7 @@ export const movedHigh = (high: bigint, before: bigint, after: bigint): bigint =
 
 /**
  * SP-06, SP-08: the high after this read. Money in or out moves it in proportion. It starts again from the current value when
- * that is over it, when there is none, when the account was emptied on the way (what a dust remainder lost says nothing of
+ * that is over it, when there is none, when this read or the last one saw an emptied account (what a dust remainder lost says nothing of
  * the next deposit), and when `reentry` or `rearmAt` says so. `low`: the value this read and the one before agree on. Only that
  * makes a high: a price read too high once would make one that the next read has fallen from. After two zeros of `hand` no
  * value makes one: only `rearmAt`, or an account that was emptied.
@@ -158,8 +158,8 @@ export const movedHigh = (high: bigint, before: bigint, after: bigint): bigint =
 function highStep(prev: StopState | null, r: StopRead, low: bigint, policy: PolicyVersion, stop: Stop): Omit<StopState, 'share' | 'selling' | 'waits' | 'over' | 'zeros' | 'seen'> & { fresh: 'start' | 'again' | null } {
   const ups = upsOf(r, policy)
   const averages = stop.reentry === 'ema' ? averagesOf(prev?.averages, r.now, ups) : undefined
-  const fresh = (how: 'start' | 'again') => ({ high: low, since: r.now, fresh: how, ...(averages ? { averages } : {}) })
-  if (!prev || prev.high <= 0n || stopEmptied(r, policy)) return fresh('start')
+  const fresh = (how: 'start' | 'again') => ({ high: how === 'start' ? r.value : low, since: r.now, fresh: how, ...(averages ? { averages } : {}) })
+  if (!prev || prev.high <= 0n || stopEmptied(prev, r, policy)) return fresh('start')
   const high = r.flow ? movedHigh(prev.high, r.value - r.flow, r.value) : prev.high
   if (low >= high && prev.zeros !== 2) return fresh('again')
   if (stop.rearmAt !== undefined && prev.since < stop.rearmAt && r.now >= stop.rearmAt) return fresh('again')
@@ -185,7 +185,8 @@ function highStep(prev: StopState | null, r: StopRead, low: bigint, policy: Poli
 export function stopStep(prev: StopState | null, r: StopRead, policy: PolicyVersion, stop: Stop): StopState {
   // What this read and the last one agree on, with the money that moved in proportion, as the high.
   const before = r.value - r.flow
-  const low = prev && before > 0n && prev.seen < before ? (prev.seen * r.value) / before : r.value
+  // Rounded as the high is, or an account at its high would miss its new date by a unit.
+  const low = prev && before > 0n && prev.seen < before ? movedHigh(prev.seen, before, r.value) : r.value
   const { fresh, ...state } = highStep(prev, r, low, policy, stop)
   const limitAt = (value: bigint) => stopLimitAt(value, stopHighAt(state, r.now, value, stop), policy, stop)
   const limit = limitAt(r.value)
