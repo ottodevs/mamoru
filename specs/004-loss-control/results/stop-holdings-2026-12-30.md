@@ -62,7 +62,7 @@ run from eight starts (ten minutes apart in November 2026, an hour in the others
   eight starts and `hand` at five.
 
 The cause is what the engine's own swaps cost. The published rule counts it as a fall, this one as money that left. With one line in
-`movesSince` that counts it as a fall (`if (by.engine && !by.owner && moved < 0n) return [known]`, not in the code), the 16 runs of
+`movesSince` (`flowSince` now) that counts it as a fall (`if (by.engine && !by.owner && moved < 0n) return [known]`, not in the code), the 16 runs of
 that window with no money in or out end as the published ones to the cent.
 
 That line has a price. The book cannot tell the cost of a swap from money that left with another wallet beside it. With money in and
@@ -79,6 +79,18 @@ What the stop saves and what this reading costs, the means of the eight starts, 
 | hourly 2025-12-01 to the end | decay-90 | in and out | -9.59 (-95.9) | -4.59 (-45.9) | -4.55 (-45.5) | 5.04 (50.4) | 0.04 (0.4) |
 | hourly 2025-12-01 to the end | ema | none | -9.61 (-96.1) | -4.84 (-48.4) | -4.84 (-48.4) | 4.76 (47.6) | 0.00 (0.0) |
 | hourly 2025-12-01 to the end | ema | in and out | -9.59 (-95.9) | -4.56 (-45.6) | -4.57 (-45.7) | 5.03 (50.3) | -0.01 (-0.1) |
+
+## The rule after the reviews of `d0374fa4f`
+
+The rule was written again after these runs: the least of every order in place of the two values, one net movement, every read
+written (spec 023, r7). The Lab has no reads that fail, no restarts, no receipts and no list of deposits, and in it the engine's
+operations are the only thing that moves the holdings but at three reads, so little of that can show here. Read again by it:
+
+- **The table above does not change**: its 48 runs (eight starts, three ways back, with and without money in and out) end the same to
+  the cent.
+- Of the wide table, six windows (`feb2026`, `mar2025`, `nov2026`, October 2024 to March 2025, and two made falls), 36 runs and 89,142
+  reads: 34 end the same to the cent, and two, with money in and out, by 0.05 and 0.10 USDC of 11,226. None found money that nobody
+  had moved. The other 37 windows were not run again.
 
 ## The windows with the most fees
 

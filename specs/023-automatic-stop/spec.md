@@ -2,7 +2,7 @@
 
 Ticket: otto/mamoru#553, and otto/mamoru#649 for what had to close before one account has it. Related: #550 (the measure), #552
 (exposure, spec 006), #617 (spec 019, the owner's choice), #618 (spec 020, `70 / 30`), #101 (spec 004, the Lab's CPPI).
-Status: r7, 30 Dec 2026, after two reviews of r1, one of r2's book, one of r3, two of r4, two of r5 and two of r6. The rule of SP-06
+Status: r7, 31 Dec 2026, after two reviews of r1, one of r2's book, one of r3, two of r4, two of r5 and two of r6. The rule of SP-06
 is now checked against histories whose truth is known (SP-11), and not only against the cases that a review thought of. Built and **off
 for every strategy and every account**. Turning it on is a later decision.
 
@@ -77,9 +77,11 @@ It uses the sessions already signed: it only asks for less of what the policy al
   moved it, when or in which block: every answer to that can come late, be missing, or be taken back.
   - **The fall is the largest that any order of what moved allows.** While the account holds the same there is one: what the prices did
     to it. When it holds something else, nobody knows whether that moved before the prices or after, so the least they can have left
-    counts: a fall on the most it held in the pools, over the smallest account it was; a rise as a part of the largest one, on the
-    least it held in the pools. What it held is what it had at the last read, that with what the engine traded since, and what it has
-    now.
+    counts: in a fall, what it held in the pools at any of those moments over the smallest account it can have been then; in a rise, the
+    least it held in them over the largest one. What it held is what it had at the last read, that with what the engine traded since, and what it has
+    now. What is not in the pools any more may have been sold after the fall, so the cash there was in it is without what that paid.
+    Stable tokens count as cash here, and as what fell only when they are most of what did. What has its first price now was in the
+    largest account too.
   - **What the operator knows that moved is in that least.** The USDC deposits that the observation read up to its own block, but for
     what the account's own operations brought to the Safe; what the harvests put in savings; what a withdrawal made here paid out, less
     what it took from savings; what the engine bought and sold. So a deposit next to a fall hides nothing of it, whenever it came, and
@@ -90,11 +92,13 @@ It uses the sessions already signed: it only asks for less of what the policy al
   - **Under the least, money went out, whatever took it and however little**: a withdrawal, through Mamoru or with another wallet, a
     fee, what a swap cost. The high goes down in proportion. So small movements never add up to a fall.
   - **Over it, up to 0.5 % of the account and 0.10 USDC, it is a gain**: fees and interest. More than that is money that came in, and
-    raises the high in proportion. Beside something that is known to have moved no gain is counted: all of it is money.
+    raises the high in proportion. Beside something that is known to have moved no gain is counted: all of it is money. Beside an
+    operation of the engine those 0.5 % are at the prices of before: what somebody sent then rose with the pools, or makes less of a
+    fall, by as much of the 0.5 % as the prices moved.
   - **The account's own operations are never a loss.** The engine decides them on a read that counts and they land at once, before the
     prices move. So what the prices did is what they did to what it holds now, and what is off that, up to the same slack, is what the
     operations cost. The least counts, as for anybody's, when more than that is off it, when the pools hold less than the engine had
-    left in them, when an operation of the owner is beside it, when a review in between did not count (what the engine did then may have
+    left in them or rose by more than that did, when an operation of the owner is beside it, when a review in between did not count (what the engine did then may have
     come after the fall), and when USDC came in beside one whose hash nobody has yet: that may be what it sold for. One that reverted
     moved nothing. One still on its way counts for the interval it was sent in.
   - **A withdrawal in the same interval as a fall is not told apart from one before it.** The stop takes the worse of the two: it can
@@ -102,7 +106,7 @@ It uses the sessions already signed: it only asks for less of what the policy al
     the pools, a fall of a tenth and then 600 out: 370 are left, and the stop reads them at 0.925 of their high, not at 0.97. It sells
     the pools to a share of 3,000 and not of 4,500: 27.75 more. The same if the 600 come back before the read. One that was only
     prepared changes nothing: that is the screen left open.
-  - **No fall of a price makes the high again, whatever its size.** Only a new high, an account that was emptied, and SP-08 do. An
+  - **No fall of a price makes the high again, whatever its size.** Only a new high, an account that a read saw emptied, and SP-08 do. An
     account is empty when a read finds nothing in it, under 0.10 USDC. One that holds something with no price is not empty, below.
   - A pool with no weight in the policy and no TWAP counts at the last one that was read, and at nothing if there never was one:
     never at its spot price, which one block can move. Its first TWAP is money that came in, not a rise. When such a token is all the
@@ -180,8 +184,12 @@ It uses the sessions already signed: it only asks for less of what the policy al
   - **Without tolerance**: it never buys when the true share is 0, and it never opens by itself an account that `hand` closed.
   - Everything else within the bounds of SP-06 and of the limits below. Outside of them it fails, with the seed and the shortest history
     that still does.
-  - One thing is counted apart and not failed: a purchase at a true 0 after two movements that nobody told and that hid each other in
-    one interval. No read shows it. It is the second of the limits.
+  - A purchase at a true 0 is counted apart, and not failed, in two cases, both in the limits: no read shows either. One is the gain of
+    SP-06, money that nobody told and up to 0.5 % of the account, in one that is that near its floor. The other is two movements in one
+    interval that hid each other. It is not what the operator worked out that says so, but what happened: in a fall, the pools held more
+    at some moment than the reads and the engine say, or money that nobody told came in after it; in a rise the other way.
+  - What it does not make: one pool that moves without the other, a stable token off its price, a reorg, and a position that is moved.
+    Those have tests by hand only.
   - A short run goes with the tests. The long one is by hand, as `stop-oracle.run.ts` says.
 
 ## Decisions
@@ -266,9 +274,11 @@ The rule is worth it in falls deeper than those (three quarters in 20 days: -12.
   between them. Each leaves the account as something else would have left it, so there is no rule that sees it:
   - bought with another wallet, or sent by somebody, down with the price, and sold again before the next read: neither read held it,
     so what it lost is money out and the high goes down with it. The same for money out with another wallet, or with a withdrawal whose
-    outcome nobody read, and as much back unseen, with a fall in the middle. **This is the one case where the stop can stay in the
+    outcome nobody read, and as much back unseen, or out of a token with no price, with a fall in the middle. **This is the one case where the stop can stay in the
     pools, or buy, at a share that should be 0.** It takes two movements that nobody told, on both sides of the fall, inside one
     interval;
+  - the same the other way: money that nobody told, there for a rise and gone after it. The rise was on a larger account than any read
+    says, and looks larger;
   - a price that goes and comes back between two reads, with a movement at the far end of it;
   - up to 0.5 % of the account and 0.10 USDC of what was lost, sent by a stranger in the same interval: it is taken for a gain.
 - **Small movements in steps.** Those the operator knows are never a loss, however many: a hundred withdrawals through Mamoru of 4 USDC
@@ -308,7 +318,8 @@ The rule is worth it in falls deeper than those (three quarters in 20 days: -12.
   `decayDays: 90` for 31. That window kept falling, so there it ends 6 points higher by luck; in a rise it would miss it. The runs:
   `results/stop-holdings-2026-12-30.md` in spec 004.
 - **What a stranger can do to it.** Nothing they send keeps it from selling, nor from buying. Up to 0.5 % of the account and 0.10 USDC
-  a read it is a gain, and the case above: it costs them all of it, and the account keeps it. As the token that is falling, sent in
+  a read it is a gain, and the case above: it costs them all of it, and the account keeps it. In an account just under its floor that is
+  one step of the share at most, 5 % of what the pools may hold. As the token that is falling, sent in
   the same interval as the fall, it makes the fall look larger by at most what the prices took from what they sent, so the stop acts
   sooner. A token with no price, sent to an emptied account, keeps it not read: there is nothing in it to protect.
 - **What can keep it from selling** is only a read that does not count: a vault or a TWAP that does not answer, a provider that is
