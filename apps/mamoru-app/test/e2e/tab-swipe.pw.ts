@@ -163,6 +163,31 @@ test.describe('with a finger', () => {
   })
 })
 
+test('after the phone has shown the page coming back, it does not come in again', async ({ page }) => {
+  await ready(page)
+  await page.evaluate(() => {
+    // What the browser says of a Back that it drew itself.
+    Object.defineProperty(PopStateEvent.prototype, 'hasUAVisualTransition', { value: true, configurable: true })
+    const animate = Element.prototype.animate
+    Element.prototype.animate = function (...a) {
+      if (this.matches('.tab-title')) (window as unknown as { came: number }).came = ((window as unknown as { came?: number }).came ?? 0) + 1
+      return animate.apply(this, a)
+    }
+  })
+  const came = () => page.evaluate(() => (window as unknown as { came?: number }).came ?? 0)
+  await page.locator('[data-tab="history"]:visible').click()
+  await expect(page.locator('.tab-title h1')).toHaveText('History')
+  await expect.poll(came).toBeGreaterThan(0)
+  const before = await came()
+  await page.goBack()
+  await expect(page.locator('.tab-title h1')).toHaveText('Positions')
+  expect(await came()).toBe(before)
+  // Only that one: the next tab comes in as ever.
+  await page.waitForTimeout(1000)
+  await page.locator('[data-tab="history"]:visible').click()
+  await expect.poll(came).toBeGreaterThan(before)
+})
+
 test('a tab comes in from the side it is on, and the mark is under it', async ({ page }, info) => {
   await ready(page)
   const nav = page.locator(info.project.name === 'mobile' ? '.tab-bar' : '.main-tabs')

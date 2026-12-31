@@ -18,6 +18,16 @@ const NOT_HERE = `dialog, [role="dialog"], [role="menu"], .top-nav, .tr-chart, .
 const NEAR_PX = 14
 const SWIPED_PX = 36
 
+/**
+ * When the phone's own swipe back last showed a page coming in. Heard from here and not from an effect: this file is read before the
+ * router is made, and of two that listen to the window the first one is told first.
+ */
+let shown = -Infinity
+if (typeof window !== 'undefined')
+  window.addEventListener('popstate', (e: PopStateEvent & { hasUAVisualTransition?: boolean }) => {
+    if (e.hasUAVisualTransition) shown = performance.now()
+  })
+
 const still = () => matchMedia('(prefers-reduced-motion: reduce)').matches
 
 /** What changes with the tab: its title, and all that is under the header but the footer. */
@@ -55,8 +65,6 @@ export function useTabMoves(header: RefObject<HTMLElement | null> | undefined, b
   const was = useRef(here)
   const swiped = useRef(false)
   const coming = useRef<Animation[]>([])
-  /** The phone's own swipe back has just shown the page coming in. */
-  const shown = useRef(false)
   const all = tabs.join()
 
   useIsoLayoutEffect(() => {
@@ -126,16 +134,9 @@ export function useTabMoves(header: RefObject<HTMLElement | null> | undefined, b
     was.current = here
     swiped.current = false
     const page = header?.current?.closest('main')
-    const seen = shown.current
-    shown.current = false
+    const seen = performance.now() - shown < 1000
     if (!page || !from || !here || from === here || seen || still()) return
     const x = Math.sign(tabs.indexOf(here) - tabs.indexOf(from)) * far
     coming.current = partsOf(page).map((el) => el.animate([{ opacity: 0, translate: `${x}px 0` }, { opacity: 1, translate: '0 0' }], { duration: 220, easing: 'cubic-bezier(0.23, 1, 0.32, 1)' }))
   }, [here])
-
-  useEffect(() => {
-    const back = (e: PopStateEvent) => void (shown.current = (e as PopStateEvent & { hasUAVisualTransition?: boolean }).hasUAVisualTransition === true)
-    window.addEventListener('popstate', back, true)
-    return () => window.removeEventListener('popstate', back, true)
-  }, [])
 }
