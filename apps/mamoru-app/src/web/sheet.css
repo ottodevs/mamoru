@@ -75,11 +75,11 @@
     padding-inline: 1rem;
   }
   /* What the phone keeps free at the bottom belongs to what is in it: a press on the dialog itself closes it, as on what is behind. */
-  .xfer:not(.ink-dialog) > div:first-child {
+  .xfer:not(.ink-dialog) > div:first-of-type {
     padding-bottom: calc(1.5rem + env(safe-area-inset-bottom, 0px));
   }
   /* It can be pulled: the same mark as on a drawer (`.drawer-grip`). */
-  .xfer:not(.ink-dialog) > div:first-child::before {
+  .xfer:not(.ink-dialog) > div:first-of-type::before {
     content: '';
     position: absolute;
     top: 0.6rem;
@@ -93,7 +93,7 @@
   .xfer[data-keyboard] {
     max-height: calc(var(--room) - 8px - env(safe-area-inset-top, 0px));
   }
-  .xfer[data-keyboard] > div:first-child {
+  .xfer[data-keyboard] > div:first-of-type {
     padding-bottom: 1.5rem;
   }
 }

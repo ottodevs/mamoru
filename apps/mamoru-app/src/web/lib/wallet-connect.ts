@@ -47,7 +47,7 @@ function providerFor(projectId: string): Promise<Wc> {
 
 /** Opens the wallet picker and resolves once a wallet is connected; rejects when the owner closes the picker. */
 export async function connectWalletConnect(projectId: string): Promise<EIP1193Provider> {
-  hostPicker()
+  const dialog = hostPicker()
   const p = await providerFor(projectId)
   // Each add starts from the picker: a session left from an earlier add (another wallet perhaps) is ended first.
   if (p.session) {
@@ -63,7 +63,9 @@ export async function connectWalletConnect(projectId: string): Promise<EIP1193Pr
       throw new Error('Could not reset the wallet connection. Try again.')
     }
   }
-  const dialog = hostPicker()
+  // The dialog that asked was closed meanwhile: no picker comes up on a page that did not ask for one.
+  if (dialog && !dialog.open) throw new Error('Connection request reset: the dialog that asked was closed.')
+  hostPicker()
   const picker = p.modal as Picker | undefined
   let release: (() => void) | undefined
   // A task later: Escape closes the picker, which listens for it itself, and in the same task the browser sends the dialog its cancel.
@@ -71,8 +73,13 @@ export async function connectWalletConnect(projectId: string): Promise<EIP1193Pr
     if (release) setTimeout(release, 0)
     release = undefined
   }
-  // Only while the picker is on the screen: with none (no network) the dialog closes as ever.
-  const off = dialog ? picker?.subscribeState?.(({ open }) => (open ? (release ??= putOver(dialog, () => void picker.close?.())) : drop())) : undefined
+  // Only while the picker is on the screen: until then the dialog closes as ever, and a picker that comes after that has no place.
+  const told = ({ open }: { open: boolean }) => {
+    if (!open) drop()
+    else if (dialog?.open) release ??= putOver(dialog, () => void picker?.close?.())
+    else if (dialog) picker?.close?.()
+  }
+  const off = picker?.subscribeState?.(told)
   try {
     await p.connect()
   } finally {

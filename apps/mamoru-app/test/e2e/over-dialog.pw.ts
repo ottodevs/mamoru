@@ -10,8 +10,8 @@ const dialog = (page: Page) => page.locator('dialog.xfer[open]')
 const pickerUp = (page: Page) => page.evaluate(() => document.querySelector('w3m-modal')?.classList.contains('open') ?? false)
 
 /** The real picker, over Withdraw. Nothing leaves the machine: the relay is a stand-in that takes every message, the rest is refused. */
-async function withPicker(page: Page) {
-  const outside = (u: URL) => u.hostname !== 'localhost'
+async function withPicker(page: Page, up = true) {
+  const outside = (u: URL) => !['localhost', '127.0.0.1'].includes(u.hostname)
   await page.route(outside, (r) => r.abort())
   await page.routeWebSocket(outside, (ws) =>
     ws.onMessage((m) => {
@@ -29,7 +29,7 @@ async function withPicker(page: Page) {
     Object.assign(window, { __ended: '' })
     connectWalletConnect('0'.repeat(32)).catch((e: Error) => Object.assign(window, { __ended: e.message }))
   }, LIB)
-  await expect.poll(() => pickerUp(page), { timeout: 30_000 }).toBe(true)
+  if (up) await expect.poll(() => pickerUp(page), { timeout: 30_000 }).toBe(true)
 }
 const ended = (page: Page) => page.evaluate(() => (window as { __ended?: string }).__ended)
 
@@ -96,4 +96,12 @@ test('a dialog that closes with the picker over it takes it along, and is itself
   await expect(dialog(page)).toBeVisible()
   await page.keyboard.press('Escape')
   await expect(dialog(page)).toHaveCount(0)
+})
+
+test('a dialog closed before the picker is up: the picker does not come, and nothing waits for it', async ({ page }) => {
+  await withPicker(page, false)
+  await page.evaluate(() => document.querySelector<HTMLElement>('dialog.xfer[open] .xfer-close')!.click())
+  await expect(dialog(page)).toHaveCount(0)
+  await expect.poll(() => ended(page), { timeout: 30_000 }).toMatch(/connection request reset/i)
+  expect(await pickerUp(page)).toBe(false)
 })
