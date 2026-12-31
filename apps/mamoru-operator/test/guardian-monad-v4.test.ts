@@ -573,6 +573,10 @@ describe('the operator of the home', () => {
       ['set up with a nonce that the home never had', { ...old, proof: { ...file, nonce: '1000000000' } }, 5n, false, {}, move('setup', FILE, '1000000000', 120_000)],
       ['on its way', { ...old, pending: { nonce: '3' }, proof: file }, 3n, true],
       ['its nonce went to something else', { ...old, pending: { nonce: '3' }, proof: file }, 4n, false],
+      ['taken off here since', { ...old, proof: file }, 9n, false, {}, move('removal', FILE, '8', 60 * 60_000)],
+      ['taken off here before it was set up again', { ...old, proof: file }, 9n, false, {}, move('removal', FILE, '2', 61 * 60_000)],
+      ['taken off here on another network', { ...old, proof: file }, 9n, false, {}, { ...move('removal', FILE, '2'), chainId: 1 }],
+      ['another one taken off here', { ...old, proof: file }, 9n, false, {}, move('removal', STRANGER, '8')],
       ['two modules on: it may be on the other', old, 9n, true, { recoveryModulesOn: [RECOVERY_MODULE, STRANGER] }],
     ]
     for (const every of [true, false])
@@ -584,9 +588,18 @@ describe('the operator of the home', () => {
         expect([name, alone.acc.guardian]).toEqual([name, guardian])
         const { i, acc } = base({ acc: acc0, every })
         agree(i, acc, agreed([], nonce, over))
-        expect([every, name, acc.guardian]).toEqual([every, name, stays ? guardian : undefined])
-        expect([every, name, moves(acc, 'two')]).toEqual([every, name, stays ? [] : [{ address: FILE, nonce: String(nonce - 1n) }]])
+        // Off, one that nobody took off here since keeps Safes elsewhere back as before (otto/mamoru#512), and says no more whose it is.
+        const left = every || guardian.pending || name === 'taken off here since' ? undefined : { address: FILE, at: old.at }
+        expect([every, name, acc.guardian]).toEqual([every, name, stays ? guardian : left])
+        expect([every, name, moves(acc, 'two')]).toEqual([every, name, stays || (name === 'found' && !every) ? [] : [{ address: FILE, nonce: String(nonce - 1n) }]])
       }
+    // Off, on an account created with its file the team's Safe stays too when its set-up never ran, as before.
+    const pending = { address: TEAM, at: old.at, pending: { nonce: '3' } }
+    const created = (every: boolean) => {
+      const { i, acc } = base({ acc: { ctx: { ...ctx, guardian: FILE }, guardian: { ...pending } }, every })
+      return [agree(i, acc, agreed([FILE], 4n)), acc.guardian]
+    }
+    expect([created(false), created(true)]).toEqual([[true, { address: TEAM, at: old.at }], [true, undefined]])
     // One that is there stays as it is, and nothing is written for it.
     const { i, acc } = base({ acc: { guardian: old } })
     expect([agree(i, acc, agreed([FILE, TEAM], 9n)), acc.guardian, acc.guardianMoves]).toEqual([false, old, undefined])
@@ -630,7 +643,8 @@ describe('the operator of the home', () => {
 
   test('RC-14: what one node says is of the first time: with the same nonce or another it starts no second wait, until this node shows that guardian again once the first one ended', () => {
     const w = base({ acc: { guardian: { ...on, proof: { kind: 'file', nonce: '1' } }, teamGuardians: [TEAM.toLowerCase()] } })
-    const look = (guardians: Address[], nonce: bigint) => (w.i.noteHome(w.acc, seen(guardians, nonce)), w.acc.guardianMoves?.map((m) => [m.address, m.nonce]) ?? [])
+    const look = (guardians: Address[], nonce: bigint) => (w.i.noteHome(w.acc, seen(guardians, nonce)), moves(w.acc, 'look').map((m) => [m.address, m.nonce]))
+    const last = () => moves(w.acc, 'look').find((m) => m.address === TEAM)!.nonce
     const age = (ms: number) => void (w.acc.guardianMoves = w.acc.guardianMoves!.map((m) => ({ ...m, at: ago(ms) })))
     expect(look([FILE, TEAM], 5n)).toEqual([])
     expect(look([FILE], 5n)).toEqual([[TEAM, '4']])
@@ -649,11 +663,11 @@ describe('the operator of the home', () => {
     look([FILE, TEAM], 9n)
     age(239_000)
     look([FILE], 11n)
-    expect(w.acc.guardianMoves!.find((m) => m.address === TEAM)!.nonce).toBe('8')
+    expect(last()).toBe('8')
     w.i.recordTeam(w.acc, [FILE, TEAM], 11n)
     age(240_000)
     w.i.recordTeam(w.acc, [FILE], 11n)
-    expect(w.acc.guardianMoves!.find((m) => m.address === TEAM)!.nonce).toBe('10')
+    expect(last()).toBe('10')
   })
 
   test('RC-14: of each kind the last move of a guardian on a Safe is kept, and of the removals each nonce', () => {

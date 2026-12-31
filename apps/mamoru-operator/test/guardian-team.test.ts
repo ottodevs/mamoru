@@ -1243,11 +1243,11 @@ describe('the account record with the team on it, operator (#615)', () => {
       expect(d.acc.guardian).toEqual({ address: stranger, at: expect.any(String) })
       outside(d, FILE)
       expect(await seen(d)).toEqual(refused(FILE))
-      // Removed, and nothing in its place, by two providers: nothing is on record any more.
+      // Removed, and nothing in its place: still on record, so nothing is set up elsewhere, and no longer proved.
       const gone = operator()
       gone.acc.guardian = { ...proved }
       expect(await seen(gone)).toEqual({ found: [], offered: true, team: 'ok' })
-      expect(gone.acc.guardian).toBeUndefined()
+      expect(gone.acc.guardian).toEqual({ address: FILE, at: 'then' })
       outside(gone, FILE)
       expect(await seen(gone)).toEqual(refused(FILE))
     })

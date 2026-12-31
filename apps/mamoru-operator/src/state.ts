@@ -248,9 +248,10 @@ export type AccountState = {
    * a read to be from after that, and when it was noted. A read of two providers that is not past one of the last two minutes says nothing
    * (Operator.pastEveryMove). `by`: a removal that is about to be sent, with the nonce it spends, which holds at that very nonce for as long as it
    * can still run; a set-up of ours that is there now, with the nonce it spent; what this operator's own node did not show any more in a
-   * look; what two providers agreed on. After the two minutes the others say nothing, and stay.
+   * look; one that this node shows and that no record names (`found`), which keeps a Safe elsewhere from being made until two providers say
+   * whether it is there (`settled`), however long that takes; what two providers agreed on. After the two minutes the others say nothing, and stay.
    */
-  guardianMoves?: { chainId: number; address: string; nonce: string; at: string; by: 'removal' | 'setup' | 'look' | 'two' }[]
+  guardianMoves?: { chainId: number; address: string; nonce: string; at: string; by: 'removal' | 'setup' | 'look' | 'found' | 'two'; settled?: true }[]
   /**
    * otto/mamoru#615: the guardians on the home that are, or were when they were first seen, a Safe of the team. What says at the start
    * that one of them is in no MAMORU_TEAM_SAFE* any more (`teamSafesLost`).
