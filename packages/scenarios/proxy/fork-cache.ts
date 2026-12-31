@@ -22,7 +22,7 @@ export type RpcAnswer = { jsonrpc: '2.0'; id: unknown; result?: unknown; error?:
 export type UpstreamCall = (calls: RpcCall[]) => Promise<RpcAnswer[]>
 
 export type Pin = { number: number; hash: string; timestamp: number; pinnedAt: number }
-export type CacheStats = { label: string; chainId: number | null; pin: number | null; received: number; hits: number; upstream: number; stored: number; uncacheable: number; offlineMisses: number; /** Methods asked of the upstream and not kept, with how many times. */ passed: Record<string, number> }
+export type CacheStats = { label: string; chainId: number | null; pin: number | null; received: number; hits: number; upstream: number; stored: number; uncacheable: number; offlineMisses: number; /** Methods asked of the upstream and not kept, with how many times. */ passed: Record<string, number>; /** Methods asked of the upstream, with how many times. */ asked: Record<string, number> }
 
 export const DEFAULT_UPSTREAM_CAP = 100_000
 export const DEFAULT_MAX_MB = 4_096
@@ -100,6 +100,8 @@ export class ForkCache {
   private chain: Promise<{ chainId: number; pin: Pin }> | undefined
   private chainDir = ''
   private pinNumber = 0
+  /** Blocks whose number is known by their hash (the pin, and every block this process was given): a read by hash is asked by number, which a provider with a short memory of hashes still serves, and which is the key on disk. */
+  private byHash = new Map<string, number>()
   private shards = new Map<string, Shard>()
   private inflight = new Map<string, Promise<RpcAnswer>>()
   private bytes = 0
@@ -109,7 +111,7 @@ export class ForkCache {
 
   constructor(private readonly o: ForkCacheOptions) {
     this.dir = o.dir ?? cacheDir()
-    this.stats = { label: o.label ?? o.hint, chainId: null, pin: null, received: 0, hits: 0, upstream: 0, stored: 0, uncacheable: 0, offlineMisses: 0, passed: {} }
+    this.stats = { label: o.label ?? o.hint, chainId: null, pin: null, received: 0, hits: 0, upstream: 0, stored: 0, uncacheable: 0, offlineMisses: 0, passed: {}, asked: {} }
   }
 
   // ---- chain and pin -------------------------------------------------------------------------------------------------
@@ -146,6 +148,7 @@ export class ForkCache {
       const head = (await this.upstream1('eth_getBlockByNumber', ['latest', false])) as { number: string; hash: string; timestamp: string }
       const pin: Pin = { number: Number(head.number), hash: head.hash, timestamp: Number(head.timestamp), pinnedAt: Date.now() }
       this.pinNumber = pin.number
+      this.byHash.set(pin.hash.toLowerCase(), pin.number)
       this.stats.chainId = chainId
       this.stats.pin = pin.number
       return { chainId, pin }
@@ -202,6 +205,7 @@ export class ForkCache {
     }
     if (!pin) throw new Error(`fork cache: no pin for chain ${chainId}`)
     this.pinNumber = pin.number
+    this.byHash.set(pin.hash.toLowerCase(), pin.number)
     this.stats.chainId = chainId
     this.stats.pin = pin.number
     return { chainId, pin }
@@ -214,6 +218,7 @@ export class ForkCache {
     const cap = this.o.cap ?? DEFAULT_UPSTREAM_CAP
     if (cap > 0 && this.stats.upstream + calls.length > cap) this.stop(`FORK_UPSTREAM_CAP of ${cap} calls to the upstream reached (${this.stats.label}, chain ${this.stats.chainId ?? '?'}, ${this.stats.hits} served from the cache); raise FORK_UPSTREAM_CAP or look at what asks so much`)
     this.stats.upstream += calls.length
+    for (const c of calls) this.stats.asked[c.method] = (this.stats.asked[c.method] ?? 0) + 1
     return this.o.call(calls)
   }
 
@@ -279,6 +284,12 @@ export class ForkCache {
     } finally {
       closeSync(fd)
     }
+  }
+
+  private learn(method: string, result: unknown): void {
+    if (method !== 'eth_getBlockByNumber' && method !== 'eth_getBlockByHash') return
+    const b = result as { hash?: unknown; number?: unknown } | null
+    if (b && typeof b.hash === 'string' && typeof b.number === 'string' && HASH.test(b.hash) && HEX.test(b.number)) this.byHash.set(b.hash.toLowerCase(), Number(b.number))
   }
 
   private put(shardName: string, key: string, resultJson: string): void {
@@ -372,7 +383,11 @@ export class ForkCache {
         shard = String(Number(b))
       } else if (b && typeof b === 'object') {
         const o = b as { blockNumber?: string; blockHash?: string }
-        if (o.blockHash && HASH.test(o.blockHash)) shard = 'static'
+        const known = o.blockHash && HASH.test(o.blockHash) ? this.byHash.get(o.blockHash.toLowerCase()) : undefined
+        if (known !== undefined) {
+          norm = toHexNum(known)
+          shard = String(known)
+        } else if (o.blockHash && HASH.test(o.blockHash)) shard = 'static'
         else if (typeof o.blockNumber === 'string' && HEX.test(o.blockNumber)) {
           norm = { blockNumber: toHexNum(BigInt(o.blockNumber)) }
           shard = String(Number(o.blockNumber))
@@ -410,6 +425,7 @@ export class ForkCache {
         const hit = this.shard(plan.shard).map.get(plan.key)
         if (hit !== undefined) {
           out[i] = { jsonrpc: '2.0', id: c.id, result: JSON.parse(hit) }
+          this.learn(c.method, out[i]!.result)
           this.stats.hits++
         } else {
           if (process.env.FORK_CACHE_DEBUG) console.error(`[fork-cache] miss ${c.method} ${JSON.stringify(plan.call.params ?? []).slice(0, 120)}`)
@@ -456,6 +472,7 @@ export class ForkCache {
           if (t.plan.kind === 'cache') {
             const ok = !res.error && res.result !== undefined && (res.result !== null || t.plan.nullOk)
             if (ok) {
+              this.learn(calls[t.i]!.method, res.result)
               try {
                 this.put(t.plan.shard, t.plan.key, JSON.stringify(res.result))
               } catch (e) {

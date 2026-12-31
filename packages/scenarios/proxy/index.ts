@@ -96,7 +96,7 @@ export function startForkProxy(envVar = 'RPC_URL', opts: { newest?: boolean } = 
     : undefined
   // Without the cache (FORK_CACHE=0) the same counters are kept, so a run through the old direct proxy can be compared with one
   // through the cache: every request is a request to the upstream.
-  const direct: CacheStats = { label: `${process.env.FORK_CACHE_LABEL?.trim() || envVar} (direct)`, chainId: null, pin: null, received: 0, hits: 0, upstream: 0, stored: 0, uncacheable: 0, offlineMisses: 0, passed: {} }
+  const direct: CacheStats = { label: `${process.env.FORK_CACHE_LABEL?.trim() || envVar} (direct)`, chainId: null, pin: null, received: 0, hits: 0, upstream: 0, stored: 0, uncacheable: 0, offlineMisses: 0, passed: {}, asked: {} }
   let flushed = false
   const flush = () => {
     if (flushed) return
