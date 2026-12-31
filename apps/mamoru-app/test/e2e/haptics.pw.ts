@@ -43,6 +43,12 @@ test('a row of History is one target, up to its edges, with the switch and witho
   await page.goto('/history?strategies=offered')
   await expect(page.locator('.hist-row').nth(1).locator('.row-hit [data-haptick]')).toHaveCount(1)
   await edge()
+  // What else can be pressed in a row (a retry) is its own.
+  await page.goto('/history?strategies=offered')
+  await page.locator('.hist-whatc').first().evaluate((e) => e.insertAdjacentHTML('beforeend', '<button type="button" class="chipbtn" id="again" onclick="this.textContent = \'asked\'">Try again</button>'))
+  await page.locator('#again').tap()
+  await expect(page.locator('#again')).toContainText('asked')
+  await expect(page.locator('dialog[open]')).toHaveCount(0)
 })
 
 test('a button whose words change keeps its switch', async ({ page }) => {

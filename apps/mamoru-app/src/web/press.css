@@ -103,6 +103,7 @@ html .tr-eye {
 }
 .hist-row {
   position: relative;
+  isolation: isolate;
 }
 .row-hit {
   position: absolute;
