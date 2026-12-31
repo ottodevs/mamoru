@@ -84,7 +84,8 @@ clearProductionEnv()
 Object.assign(process.env, upstreams)
 const dir = mkdtempSync(join(tmpdir(), 'mamoru-e2e-l1-userop-'))
 function fork(env: 'L1_RPC_URL' | 'BASE_RPC_URL', chainId: number) {
-  const proxy = startForkProxy(env)
+  // Newest block, not the day's pin: userOps expire by the block clock against the wall clock (otto/mamoru#650).
+  const proxy = startForkProxy(env, { newest: true })
   const probe = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
   const port = probe.port as number
   probe.stop(true)

@@ -85,7 +85,7 @@ async function runOne(f: string): Promise<Row> {
   // One descriptor for both streams, new each run; each script leads its own process group (`detached`: setsid on Linux
   // and macOS, no external binary), so a timeout stops its anvil and proxies too, not only the bun process.
   const fd = openSync(log, 'w')
-  const proc = spawn('bun', [join('apps/mamoru-operator/test', f)], { cwd: root, stdio: ['ignore', fd, fd], env: scriptEnv, detached: true })
+  const proc = spawn('bun', [join('apps/mamoru-operator/test', f)], { cwd: root, stdio: ['ignore', fd, fd], env: { ...scriptEnv, FORK_CACHE_LABEL: process.env.FORK_CACHE_LABEL ?? name }, detached: true })
   if (proc.pid) running.add(proc.pid)
   const exited = new Promise<number | null>((resolve) => proc.on('exit', (c) => resolve(c)))
   const group = (sig: NodeJS.Signals) => {

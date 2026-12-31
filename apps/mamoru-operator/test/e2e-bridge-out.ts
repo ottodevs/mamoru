@@ -43,7 +43,8 @@ const code = async (p: Promise<unknown>): Promise<string> =>
 const l1Upstream = e2eUpstream('l1')
 clearProductionEnv()
 process.env.L1_RPC_URL = l1Upstream
-const proxy = startForkProxy('L1_RPC_URL')
+// Newest block, not the day's pin: this script signs against the wall clock and reads a fresh price (otto/mamoru#650).
+const proxy = startForkProxy('L1_RPC_URL', { newest: true })
 const portProbe = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
 const port = portProbe.port as number
 portProbe.stop(true)
