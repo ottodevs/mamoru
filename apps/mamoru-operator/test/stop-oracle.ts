@@ -147,7 +147,7 @@ export async function play(h: History, seen: Seen = { ...NONE }, ignore: readonl
   const worth = (x: Holds & { priced?: boolean }, d = ticks) => cashOf(x) + x.owed + ((x.priced ?? usdtPriced) ? x.usdt * USDT : 0) + volatile(x, d)
 
   // The truth of the interval since the last read that counted: what the prices did in the true order, what the account held on the way.
-  let gap = { rho: 1, plain: 1, from: ticks, was: worth(holds), held: [{ ...holds, priced: usdtPriced }], seen: 0, ins: 0, outs: 0, turn: 0, known: usdtPriced, paid: 0, bought: 0, sold: 0, cost: 0, engine: false, untold: 0, secret: [] as number[] }
+  let gap = { rho: 1, plain: 1, from: ticks, was: worth(holds), held: [{ ...holds, priced: usdtPriced }], seen: 0, ins: 0, outs: 0, turn: 0, known: usdtPriced, paid: 0, bought: 0, sold: 0, cost: 0, engine: false, earned: 0, untold: 0, secret: [] as number[] }
   let states: State[] = []
   let exact: State | null = null
   /** The truth, and what SP-06 takes for a gain in it: money that nobody told, up to the slack, and what a swap cost. */
@@ -201,7 +201,8 @@ export async function play(h: History, seen: Seen = { ...NONE }, ignore: readonl
     if (d !== 0 && gap.turn === 0) gap.turn = gap.held.length
     const before = worth(holds)
     ticks = Math.max(-20_000, Math.min(20_000, ticks + d))
-    const by = before > 0 ? worth(holds) / before : 1
+    // An account under the dust is an emptied one: what is left of it falls as a part of that.
+    const by = 1 + (worth(holds) - before) / Math.max(DUST, before)
     gap.rho *= by
     gap.plain *= by
   }
@@ -333,6 +334,7 @@ export async function play(h: History, seen: Seen = { ...NONE }, ignore: readonl
         }
         if (s.do === 'interest' && value > 0) {
           const gain = s.part * value
+          gap.earned += gain
           gap.rho *= (value + gain) / value
           flow(holds.vault > 0 ? { vault: holds.vault + gain } : { owed: holds.owed + gain })
         }
@@ -481,15 +483,18 @@ export async function play(h: History, seen: Seen = { ...NONE }, ignore: readonl
           const base = x.by < 0 ? Math.max(x.v, Math.min(g.was - g.paid, Math.max(x.v + Math.max(0, Math.min(c!.calm, left - gone)), b.v + left))) : Math.max(g.was + g.seen, b.v + b.calm)
           // A raw unit is nothing to fall.
           const part = base > 1e-5 ? x.by / base : 0
+          // Beside an operation of the engine it may be all of what it holds now.
+          const whole = b.by < 0 ? b.v + left : b.v + b.calm
+          const read = g.engine && whole > 1e-5 ? [part, b.by / whole] : [part]
           const parts = g.held.map((y) => (worth(y, g.from) > DUST ? at(y).by / worth(y, g.from) : 0))
-          // It hides only this: in a fall, that the pools held more than any of those, or that money nobody told came in after it; in a
-          // rise, that they held less, or that such money was there before it.
+          // It hides only this: in a fall, that the pools held more than any of those, or more than now with money nobody told already in,
+          // or that such money came in after it; in a rise, that they held less, or that such money was there before it.
           const [most, fewest] = [Math.max(a.v, b.v, c!.v), Math.min(a.v, b.v, d!.v)]
-          const hides = parts.some((y, i) => {
+          const hidden = read.filter((r) => parts.some((y, i) => {
             const { v } = at(g.held[i]!)
-            return y < part - 1e-7 && (ticks < g.from ? v > most + 1e-6 || g.secret.some((k) => k > i) : v < fewest - 1e-6 || g.secret.some((k) => k <= i))
-          })
-          return { rho: 1 + part, hides }
+            return y < r - 1e-7 && (ticks < g.from ? v > most + 1e-6 || g.secret.some((k) => k > i || v > b.v + 1e-6) : v < fewest - 1e-6 || g.secret.some((k) => k <= i))
+          }))
+          return { rho: 1 + Math.max(part, ...hidden), hides: hidden.length > 0 }
         }
         const worst = () => {
           // A sale after the prices moved is a movement too, at the prices there were. And what was turned into a token that had no price
@@ -506,7 +511,7 @@ export async function play(h: History, seen: Seen = { ...NONE }, ignore: readonl
         // Beside an operation of the engine it is a slack at the prices of before: it rose with the pools, or makes less of their fall.
         const p = 1.0001 ** (ticks - g.from)
         const grown = g.engine ? Math.max(p, 2 - p) : 1
-        const over = ((g.untold > 0 ? slackOf(g.was) * grown : 0) + g.cost) / g.was
+        const over = ((g.untold > 0 ? slackOf(g.was) * grown : g.engine ? Math.min(g.earned, slackOf(g.was)) * Math.abs(p - 1) : 0) + g.cost) / g.was
         const known = knownOf()
         const hi = Math.max(gap.rho, known.hides ? known.rho : 0) + over + err
         blur ||= known.hides
@@ -521,7 +526,7 @@ export async function play(h: History, seen: Seen = { ...NONE }, ignore: readonl
       }
       empty = value < DUST
       if (rearm !== null && exact.since[0] >= rearm) rearm = null
-      gap = { rho: 1, plain: 1, from: ticks, was: value, held: [{ ...holds, priced: usdtPriced }], seen: 0, ins: 0, outs: 0, turn: 0, known: usdtPriced, paid: 0, bought: 0, sold: 0, cost: 0, engine: false, untold: 0, secret: [] as number[] }
+      gap = { rho: 1, plain: 1, from: ticks, was: value, held: [{ ...holds, priced: usdtPriced }], seen: 0, ins: 0, outs: 0, turn: 0, known: usdtPriced, paid: 0, bought: 0, sold: 0, cost: 0, engine: false, earned: 0, untold: 0, secret: [] as number[] }
       if (empty) continue
 
       const buys = r!.d.proposal && ((r!.d.proposal.kind === 'enter_swap' && r!.d.proposal.tokenIn === 'USDC' && r!.d.proposal.tokenOut !== 'USDT') || r!.d.proposal.kind === 'vault_redeem')
