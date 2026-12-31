@@ -208,10 +208,15 @@ export async function targetsKept(db: Db, nonce: string, account: Address): Prom
   }
 }
 
-/** Whether `owner` is one of the home's owners now, as two providers say; null while no two of them say it. */
-export async function ownsHome(c: Context<AppEnv>, row: Pick<AccountRow, 'chain_id' | 'address'>, owner: Address): Promise<boolean | null> {
+/** The home's owners now, as two providers say; null while no two of them say it. */
+export async function homeOwners(c: Context<AppEnv>, row: Pick<AccountRow, 'chain_id' | 'address'>): Promise<readonly Address[] | null> {
   const read = await readOwnersTwice(c.var.chainFetch, ownerRpcUrls(c.env, row.chain_id), row.chain_id, getAddress(row.address) as Address)
-  return read.kind === 'safe' ? read.owners.some((o) => isAddressEqual(o, owner)) : null
+  return read.kind === 'safe' ? read.owners : null
+}
+
+/** Whether `owner` is one of them; null while that is not known. */
+export async function ownsHome(c: Context<AppEnv>, row: Pick<AccountRow, 'chain_id' | 'address'>, owner: Address): Promise<boolean | null> {
+  return (await homeOwners(c, row))?.some((o) => isAddressEqual(o, owner)) ?? null
 }
 
 /** The recovery module an account has on, the wait it fixes and its guardians. */
@@ -234,18 +239,21 @@ export async function recoveryOnSafe(c: Context<AppEnv>, row: { chain_id: number
 /**
  * RC-20: the file signs only for the Safes where it is a guardian at that moment, and for the nonce that their module has. The operator says which
  * those are, so this Worker asks each chain itself: a signature for a nonce to come, or for a Safe that takes the file later, would be good on that
- * day. What is not so of the list, or `unread` while two providers of a network do not say the same.
+ * day. What is not so of the list, also when another network is not read; `unread` while two providers of one do not say the same and the rest is so.
  */
 export async function notAsListed(c: Context<AppEnv>, targets: readonly RecoveryTarget[], guardian: Address): Promise<string | 'unread' | null> {
   const said = await Promise.all(targets.map((t) => readRequestableTwice(c.var.chainFetch, ownerRpcUrls(c.env, t.chainId), t.chainId, t.safe, t.module)))
   const why: string[] = []
   for (const [i, t] of targets.entries()) {
     const r = said[i]!
-    if (r.kind === 'unread') return 'unread'
-    if (!r.on || !r.guardians.some((g) => isAddressEqual(g, guardian))) why.push(`chain ${t.chainId}: the file is no guardian there now`)
+    if (r.kind === 'unread') continue
+    if (r.kind === 'none') why.push(`chain ${t.chainId}: there is no such Safe or no such recovery module`)
+    else if (!r.on || !r.guardians.some((g) => isAddressEqual(g, guardian))) why.push(`chain ${t.chainId}: the file is no guardian there now`)
+    // Alone it opens nothing: its request would wait for a second guardian that nobody asks.
+    else if (r.threshold !== 1n) why.push(`chain ${t.chainId}: a recovery there takes ${r.threshold} guardians`)
     else if (r.recoveryNonce !== BigInt(t.recoveryNonce)) why.push(`chain ${t.chainId}: its module is at nonce ${r.recoveryNonce}, not ${t.recoveryNonce}`)
   }
-  return why.length ? why.join('; ') : null
+  return why.length ? why.join('; ') : said.some((r) => r.kind === 'unread') ? 'unread' : null
 }
 
 /**

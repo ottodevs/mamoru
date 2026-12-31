@@ -350,6 +350,8 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     w.h.db.raw.query('UPDATE guardian_recovery_challenges SET asked_at = 1 WHERE nonce = ?').run(c.nonce)
     const r = await w.post('/prepare', await prepareBody(c))
     expect([r.status, ((await r.json()) as { code: string }).code, w.seen]).toEqual([404, 'RECOVERY_CHALLENGE_NOT_FOUND', []])
+    // Nor used up: the start of all of them goes on from it.
+    expect(w.h.db.raw.query('SELECT used_at FROM guardian_recovery_challenges WHERE nonce = ?').get(c.nonce)).toEqual({ used_at: null })
   })
 
   test('what the operator refuses once the file has signed reaches the page as it is: a Safe elsewhere, a recovery that waits', async () => {

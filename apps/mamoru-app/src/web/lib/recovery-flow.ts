@@ -17,6 +17,8 @@ export type RecoveryTarget = {
   waitSeconds: number
   /** A signer cancelled it (`waiting`) or closed it (`open`) a moment ago, and that is not final yet. */
   confirming?: true
+  /** It waits, and Mamoru does not finish it: the account has had other owners since it was asked for, or a signer closed it. */
+  held?: 'home-changed' | 'closed'
 }
 
 export type RecoveryProgress = {
@@ -44,9 +46,9 @@ export type RecoveryClient = {
   start: (o: { account: Address; file: unknown; password: string; newPasskey: NewPasskey; leaveOut: (safes: LeftOutSafe[]) => Promise<boolean> }) => Promise<RecoveryStart>
   /**
    * One Safe left behind, alone: no new passkey, the home's owners. It answers with the whole recovery, under the same attempt.
-   * `owners`: asked with those owners, as the browser read them from Base, before anything is signed; false stops it.
+   * `owners`: asked with those owners, as the browser read them from Base, before the file is opened; false stops it.
    */
-  one: (o: { account: Address; target: { chainId: number; safe: Address }; file: unknown; password: string; owners?: (set: OwnerSet) => Promise<boolean> }) => Promise<RecoveryStart>
+  one: (o: { account: Address; target: { chainId: number; safe: Address }; file: unknown; password: string; owners: (set: OwnerSet) => Promise<boolean> }) => Promise<RecoveryStart>
   progress: (account: Address, attempt: string) => Promise<RecoveryProgress | null>
 }
 
@@ -113,6 +115,10 @@ export const recoveryCopy = {
   leaveGo: (names: string) => `Go on without ${names}`,
   leaveStop: 'Stop here',
 
+  ownersTitle: (network: string, one: boolean) => `${network} will have ${one ? 'this signer' : 'these signers'}`,
+  ownersWhy: (sign: number) => `The same as your account has on Base, read from Base itself.${sign > 1 ? ` ${sign} of them sign together.` : ''} After the wait, the ones it has now stop signing there.`,
+  ownersGo: 'Recover with them',
+
   sending: 'Sending the request',
   sendingWhy: 'The wait starts when it is on every network. Stay on this page for the minute or two it takes.',
   waitWhy: 'Your new passkey works by this day. A passkey or signer the account has now can cancel before.',
@@ -138,6 +144,8 @@ export const recoveryCopy = {
   closed: 'Closed',
   confirmingText: 'The network is confirming it, which can take half an hour. Nothing else to do here.',
   openText: 'The signed request stays valid until a signer closes it. Closing it also cancels a recovery that another recovery method of the account started there.',
+  held: 'On hold',
+  heldText: 'Your account changed its signers after this was asked, so Mamoru does not finish it. Cancel it, then recover this network again.',
   taken: 'Other signers',
   takenWhy: 'The account has signers this recovery did not ask for.',
   support: 'Contact support',
@@ -152,8 +160,8 @@ export const recoveryCopy = {
   gone: 'Mamoru has no record of the recovery this device started. It may still arrive, so keep your new passkey.',
 }
 
-/** What went wrong, and which screen can fix it. */
-export type RecoveryProblem = { at: 'account' | 'file' | 'password' | 'passkey'; text: string }
+/** What went wrong, and which screen can fix it. `anew`: only with another passkey, so this one is let go. */
+export type RecoveryProblem = { at: 'account' | 'file' | 'password' | 'passkey'; text: string; anew?: true }
 
 const codeOf = (e: unknown): string => (typeof e === 'object' && e !== null && 'code' in e && typeof e.code === 'string' ? e.code : '')
 
@@ -173,7 +181,8 @@ export function recoveryProblem(e: unknown, made: boolean, out = mayArrive(e)): 
   if (code === 'RECOVERY_ON_ITS_WAY') return { at: 'passkey', text: recoveryCopy.onItsWay }
   const p = problemOf(code, made, (nothing, why) => (out ? why : nothing))
   const kept = made && ['file', 'password'].includes(p.at)
-  return { at: p.at, text: out ? `${p.text} ${recoveryCopy.stillOut}` : `${p.text}${kept ? ` ${recoveryCopy.kept}` : ''}` }
+  if (out) return { at: p.at, text: `${p.text} ${recoveryCopy.stillOut}` }
+  return { ...p, text: `${p.text}${kept ? ` ${recoveryCopy.kept}` : ''}` }
 }
 
 /** `say`: the text when nothing was sent, and the one when an earlier request can still arrive. */
@@ -193,6 +202,8 @@ function problemOf(code: string, made: boolean, say: (nothing: string, why: stri
   if (code === 'RECOVERY_STALE') return { at: 'passkey', text: say('The account changed meanwhile, so nothing was sent. Try again.', 'The account changed meanwhile. Try again.') }
   if (code === 'RECOVERY_PENDING') return { at: 'passkey', text: `${say('A recovery of this account already waits, with another passkey.', 'A recovery of this account already waits, and it may be with another passkey.')} ${recoveryCopy.notYours}` }
   if (code === 'RECOVERY_NOT_OFFERED_MULTICHAIN') return { at: 'passkey', text: say('This account is on another network too, and Mamoru cannot recover all of it yet. Nothing was sent.', 'This account is on another network too, and Mamoru cannot recover all of it yet.') }
+  if (code === 'RECOVERY_ALREADY_OWNER') return { at: 'passkey', anew: true, text: say('This passkey already signs for your account, so nothing was sent. Create a new one.', 'This passkey already signs for your account.') }
+  if (code === 'RECOVERY_PASSKEY_REFUSED') return { at: 'passkey', anew: true, text: say('Mamoru cannot use this passkey for a recovery, so nothing was sent. Create a new one.', 'Mamoru cannot use this passkey for another request.') }
   if (code === 'RECOVERY_UNBOUND') return { at: 'passkey', text: 'This account was just recovered with a new passkey. Sign in with that one in a few minutes.' }
   if (code === 'RECOVERY_BUSY') return { at: 'passkey', text: say('The account is being updated, so nothing was sent. Try again in a few minutes.', 'The account is being updated. Try again in a few minutes.') }
   if (code === 'CHAIN_UNREADABLE' || code === 'RECOVERY_READ_UNAVAILABLE') return { at: 'passkey', text: say('The account could not be read, so nothing was sent. Try again in a minute.', 'The account could not be read. Try again in a minute.') }
@@ -224,7 +235,8 @@ export function accountOfKit(json: unknown): Address | 'recovery-file' | null {
 /** What the line of a network says beside its name when the state alone does not say it. `risk`: a signer, or the file, has something to do. */
 export function networkSays(t: RecoveryTarget, ended: boolean): { state?: string; text: string; risk: boolean } | null {
   if (t.confirming) return { state: t.state === 'open' ? recoveryCopy.closed : recoveryCopy.net.cancelled, text: recoveryCopy.confirmingText, risk: false }
-  if (ended && t.state === 'waiting') return { state: recoveryCopy.stillWaiting, text: recoveryCopy.stillWaitingText, risk: true }
+  if ((ended && t.state === 'waiting') || t.held === 'closed') return { state: recoveryCopy.stillWaiting, text: recoveryCopy.stillWaitingText, risk: true }
+  if (t.held) return { state: recoveryCopy.held, text: recoveryCopy.heldText, risk: true }
   if (t.state === 'open') return { text: recoveryCopy.openText, risk: false }
   return t.state === 'left-behind' ? { text: recoveryCopy.behind(Math.round(t.waitSeconds / 86_400)), risk: true } : null
 }

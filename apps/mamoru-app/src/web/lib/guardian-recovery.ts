@@ -226,8 +226,8 @@ async function started(send: Post, path: string, body: unknown, refusals: readon
 export type AloneOptions = Pick<StartOptions, 'challenge' | 'preparing' | 'account' | 'file' | 'password' | 'host' | 'post'> &
   Progress & {
     target: { chainId: number; safe: Address }
-    /** Asked with the owners that Safe will have, before anything is signed for it. False stops it. */
-    owners?: (set: OwnerSet) => Promise<boolean>
+    /** Asked with the owners that Safe will have, before the file is opened. False stops it. */
+    owners: (set: OwnerSet) => Promise<boolean>
     /** The home's owners as its chain says. */
     read?: (account: Address) => Promise<OwnerSet>
   }
@@ -244,6 +244,7 @@ export async function recoverOneSafe(opts: AloneOptions): Promise<RecoveryStart>
   const home = await (opts.read ?? (async (a: Address) => (await import('./home-owners.ts')).homeOwners(a)))(c.account).catch(() => {
     throw new RecoveryRequestError('CHAIN_UNREADABLE', 'The owners of your account could not be read. Nothing was sent.')
   })
+  if (!(await opts.owners(home))) throw new RecoveryRequestError('RECOVERY_LEFT_OUT', 'The recovery was not started.')
   const signed = await withDecryptedKey(
     opts.file,
     opts.password,
@@ -255,8 +256,7 @@ export async function recoverOneSafe(opts: AloneOptions): Promise<RecoveryStart>
       if (!alone) throw new RecoveryRequestError('BUILD_MISMATCH', 'Mamoru answered about something other than this account. The request was not signed.')
       // Changed a few minutes ago, or not the home's at all: either way they are not what the chain says.
       if (!sameOwnerSet(alone, home)) throw new RecoveryRequestError('RECOVERY_OWNERS_DIFFER', 'Mamoru named other owners than your account has. The request was not signed.')
-      if (opts.owners && !(await opts.owners(home))) throw new RecoveryRequestError('RECOVERY_LEFT_OUT', 'The recovery was not started.')
-      return { proof: sign(aloneRecoveryMessage({ ...said, ...alone })), signature: signDigest(key, aloneRequestHash(alone)) }
+      return { proof: sign(aloneRecoveryMessage({ ...alone, ...said })), signature: signDigest(key, aloneRequestHash(alone)) }
     },
     opts,
   )

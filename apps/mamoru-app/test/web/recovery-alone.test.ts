@@ -56,7 +56,7 @@ describe('one Safe recovered alone, browser (#613)', () => {
         ...over,
       })
     expect(await go()).toEqual({ attempt: 'f'.repeat(43), progress } as never)
-    expect(steps).toEqual(['challenge', 'read true', 'used', 'alone', 'owners?', 'alone/start'])
+    expect(steps).toEqual(['challenge', 'read true', 'owners?', 'used', 'alone', 'alone/start'])
     expect(asked).toEqual([{ owners: [NEW, K2], threshold: 1 }])
     const text = { domain: c.domain, account: SAFE, guardian: f.address, nonce: c.nonce, issuedAt: c.issuedAt }
     const signer = (p: unknown) => recoverMessageAddress(p as { message: string; signature: Hex })
@@ -69,10 +69,14 @@ describe('one Safe recovered alone, browser (#613)', () => {
       steps.length = asked.length = 0
       return [await code(go(over)), steps.at(-1)]
     }
-    // The same owners in another order are the same; nobody has to ask about them.
+    // The same owners in another order are the same.
     home = { owners: [K2, NEW], threshold: 1 }
-    expect(await again({ owners: undefined })).toEqual(['ok', 'alone/start'])
-    // RCS-59: the server names others. Nothing of it is signed, and it is not even asked about.
+    expect(await again()).toEqual(['ok', 'alone/start'])
+    // What the server says beside them is not what is signed.
+    said = { ...alone, account: MONAD, guardian: MONAD, nonce: 'x', domain: 'example.com', issuedAt: 'x' }
+    expect([await again(), (bodies['alone/start'] as { proof: { message: string } }).proof.message]).toEqual([['ok', 'alone/start'], aloneRecoveryMessage({ ...text, ...alone })])
+    said = alone
+    // RCS-59: the server names others. Nothing of it is signed.
     for (const other of [{ owners: [NEW], threshold: 1 }, { owners: [NEW, at('ee')], threshold: 1 }, { owners: [NEW, K2], threshold: 2 }]) {
       home = other
       expect(await again()).toEqual(['RECOVERY_OWNERS_DIFFER', 'alone'])
@@ -81,8 +85,9 @@ describe('one Safe recovered alone, browser (#613)', () => {
     home = new Error('down')
     expect(await again()).toEqual(['CHAIN_UNREADABLE', 'read true'])
     home = { owners: [NEW, K2], threshold: 1 }
+    // No is no, and the file was not opened for it: with a password that does not open it, it is the same.
     yes = false
-    expect(await again()).toEqual(['RECOVERY_LEFT_OUT', 'owners?'])
+    expect(await again({ password: 'not that one, no' })).toEqual(['RECOVERY_LEFT_OUT', 'owners?'])
     yes = true
     for (const [bad, want] of [[{ ...alone, target: { ...alone.target, chainId: 143, safe: MONAD } }, 'BUILD_MISMATCH'], [null, 'BUILD_MISMATCH'], [new RecoveryRequestError('RECOVERY_NOT_BEHIND', 'no'), 'RECOVERY_NOT_BEHIND']] as const) {
       said = bad
@@ -100,18 +105,25 @@ describe('one Safe recovered alone, browser (#613)', () => {
     // Another site, a Safe that is not one of these, the wrong password.
     expect(await again({ host: 'beta.mamoru.lol' })).toEqual(['BUILD_MISMATCH', 'challenge'])
     expect(await again({ target: { chainId: 8453, safe: SAFE } })).toEqual(['BUILD_MISMATCH', undefined])
-    expect(await again({ password: 'not that one, no' })).toEqual(['wrong-password', 'read true'])
+    expect(await again({ password: 'not that one, no' })).toEqual(['wrong-password', 'owners?'])
   })
 
-  test('the home is read in one block that is final, and what is not the owners of a Safe is no answer', async () => {
+  test('the home is read from two nodes that say the same, each in one block that is final; what is not the owners of a Safe is no answer', async () => {
     const asked: unknown[] = []
     const client = (owners: Address[], threshold: bigint, number: bigint | null = 77n) =>
       ({ getBlock: async (o: unknown) => (asked.push(o), { number }), readContract: async (o: { functionName: string; address: Address; blockNumber: bigint }) => (asked.push([o.functionName, o.address, o.blockNumber]), o.functionName === 'getOwners' ? owners : threshold) }) as unknown as PublicClient
-    expect(await homeOwners(SAFE, client([NEW, K2], 2n))).toEqual({ owners: [NEW, K2], threshold: 2 })
-    expect(asked).toEqual([{ blockTag: 'finalized' }, ['getOwners', SAFE, 77n], ['getThreshold', SAFE, 77n]])
-    await expect(homeOwners(SAFE, client([NEW], 2n))).rejects.toThrow('not the owners')
-    await expect(homeOwners(SAFE, client([], 0n))).rejects.toThrow('not the owners')
-    await expect(homeOwners(SAFE, client([NEW], 1n, null))).rejects.toThrow('no final block')
+    const two = (a: PublicClient, b = a) => homeOwners(SAFE, [a, b])
+    // Each in its own block, and in the order that it gives them.
+    expect(await two(client([NEW, K2], 2n), client([K2, NEW], 2n, 76n))).toEqual({ owners: [NEW, K2], threshold: 2 })
+    expect(asked.map((a) => JSON.stringify(a, (_, v: unknown) => (typeof v === 'bigint' ? Number(v) : v))).sort()).toEqual([[{ blockTag: 'finalized' }, { blockTag: 'finalized' }], ['getOwners', 'getThreshold'].flatMap((f) => [76, 77].map((n) => [f, SAFE, n]))].flat().map((a) => JSON.stringify(a)).sort())
+    await expect(two(client([NEW], 2n))).rejects.toThrow('not the owners')
+    await expect(two(client([], 0n))).rejects.toThrow('not the owners')
+    await expect(two(client([NEW], 1n, null))).rejects.toThrow('no final block')
+    // One of them alone is not enough, whichever it is: it says others, or does not answer, or is the only one.
+    const down = { getBlock: () => Promise.reject(new Error('down')) } as unknown as PublicClient
+    const good = client([NEW, K2], 1n)
+    for (const [bad, why] of [[client([NEW], 1n), 'the same owners'], [client([NEW, K2], 2n), 'the same owners'], [client([NEW, at('ee')], 1n), 'the same owners'], [down, 'down']] as const) for (const pair of [[good, bad], [bad, good]] as const) await expect(two(...pair)).rejects.toThrow(why)
+    await expect(homeOwners(SAFE, [good])).rejects.toThrow('the same owners')
   })
 })
 
@@ -133,12 +145,14 @@ describe('the client of the screens', () => {
     const first = { account: SAFE, attempt: 'f'.repeat(43) }
     saveAttempt(first)
     const paths: string[] = []
+    const nodes = new Set<string>()
     let last = () => Response.json({ ...first, progress })
     let nonces = 0
     globalThis.fetch = (async (url: string, init: RequestInit) => {
       const body = JSON.parse(String(init.body)) as { method?: string; id?: number; params?: [{ data: Hex }] }
       // Base, asked by the browser itself.
       if (url.startsWith('https://')) {
+        nodes.add(new URL(url).hostname)
         const word = (n: bigint) => n.toString(16).padStart(64, '0')
         const owners = [NEW, K2].map((o) => word(BigInt(o))).join('')
         const result = body.method === 'eth_getBlockByNumber' ? { number: '0x4d', hash: `0x${'ab'.repeat(32)}`, transactions: [] } : body.params![0].data.startsWith('0xa0e67e2b') ? `0x${word(32n)}${word(2n)}${owners}` : `0x${word(1n)}`
@@ -148,9 +162,9 @@ describe('the client of the screens', () => {
       if (url.endsWith('/challenge')) return Response.json({ ...c, nonce: `${nonces++}`.padStart(43, 'n') })
       return url.endsWith('/alone') ? Response.json(alone) : last()
     }) as unknown as typeof fetch
-    const one = () => recoveryClient.one({ account: SAFE, target: { chainId: 1, safe: SAFE }, file, password: PASSWORD })
+    const one = () => recoveryClient.one({ account: SAFE, target: { chainId: 1, safe: SAFE }, file, password: PASSWORD, owners: async (set) => set.owners.length === 2 })
     expect(await one()).toEqual({ attempt: first.attempt, progress } as never)
-    expect([paths, savedAttempt()]).toEqual([['challenge', 'alone', 'alone/start'], first])
+    expect([paths, savedAttempt(), nodes.size]).toEqual([['challenge', 'alone', 'alone/start'], first, 2])
     paths.length = 0
     last = () => new Response('', { status: 502 })
     const lost = await one().catch((e: unknown) => e)

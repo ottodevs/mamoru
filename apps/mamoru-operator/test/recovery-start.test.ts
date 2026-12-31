@@ -4,7 +4,7 @@ import type { AccountContext, Address } from '@mamoru/domain'
 import { address, baseRegistry, ethereumRegistry, monadRegistry } from '@mamoru/registry'
 import { RECOVERY_MODULE, recoveryTypedData } from '@mamoru/account/guardian'
 import { recoveryPasskeyOwner, requestToPasskeyCall } from '@mamoru/account/guardian/recovery'
-import { fileProofMessage, type RecoveryTargets } from '@mamoru/account/guardian/recovery-every'
+import { fileProofMessage, recoveryTargetsOf, type RecoveryTargets } from '@mamoru/account/guardian/recovery-every'
 import { ONE_AUTH_V4_REMOTE } from '@mamoru/policy'
 import { HttpError, Operator } from '../src/operator.ts'
 import { decisionAsker, KEPT_RETRY_MOST_MS, KEPT_RETRY_MS, KEPT_REVERTS_MOST, KEPT_TRIES_TOLD, STAGED_ASK_MS, STAGED_LATE_MS } from '../src/recovery-attempt.ts'
@@ -63,6 +63,39 @@ describe('which Safes a recovery is about (RC-22)', () => {
     v4.baseOp.acc.oneAuth = { remote: { address: REMOTE } } as never
     const of = await list(v4)
     expect([of.targets.map((t) => t.chainId), of.leftOut, v4.line.asked]).toEqual([[8453, 1], [], []])
+  })
+
+  // What this operator says and what the Worker takes are two pieces of code: whatever list an account can give goes through both.
+  test('every list that an account gives here is one that the Worker takes, as it was given', async () => {
+    const reasons: ((n: World['eth']['n']) => void)[] = [() => {}, (n) => (n.guardians = []), (n) => ((n.guardians = []), (n.money = 1n)), (n) => (n.factory = false), (n) => (n.code = false)]
+    const lists: [string, World][] = []
+    for (const [i, eth] of reasons.entries()) {
+      for (const [j, monad] of reasons.entries()) {
+        // A Safe of its own on Monad, one that follows its home, and none.
+        const w = world()
+        eth(w.eth.n)
+        monad(w.monad.n)
+        lists.push([`${i} own ${j}`, w])
+      }
+      for (const follower of [true, false]) {
+        const w = world({ monad: false })
+        if (follower) w.baseOp.acc.oneAuth = { remote: { address: REMOTE } } as never
+        eth(w.eth.n)
+        lists.push([`${i} ${follower ? 'follower' : 'none'}`, w])
+      }
+    }
+    lists.push(['of the home alone', world({ sibling: false, monad: false })])
+    const long = world()
+    Object.assign(long.eth.n, { modules: [LONG], nonce: 3n })
+    lists.push(['another module', long])
+    const seen = new Set<string>()
+    for (const [what, w] of lists) {
+      const said = JSON.parse(JSON.stringify(await list(w))) as Awaited<ReturnType<typeof list>>
+      expect([what, recoveryTargetsOf(said, HOME)]).toEqual([what, said])
+      // One that follows its home is none of the list, also not as left out.
+      seen.add(`${what.includes('own') || what === 'another module'} ${[...said.targets, ...said.leftOut].some((x) => x.chainId === 143)}`)
+    }
+    expect([...seen].sort()).toEqual(['false false', 'true true'])
   })
 
   test('nothing is listed while one is not read, whichever it is', async () => {

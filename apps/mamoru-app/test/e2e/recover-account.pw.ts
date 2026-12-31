@@ -101,11 +101,31 @@ test('a network left behind is recovered alone: a wrong password stays, and Back
   await page.getByTestId('recover-file').setInputFiles(FILE)
   await page.getByTestId('recover-password').fill('the right one')
   await page.getByTestId('recover-use-file').click()
+  // RC-37: whose it will be, before the file signs. No is no: nothing is sent, and what was typed is still there.
+  await expect(page.getByTestId('recover-owners')).toContainText('Monad will have this signer')
+  await expect(page.getByTestId('recover-owners').getByRole('listitem')).toHaveCount(1)
+  await expect(page.getByTestId('recover-back')).toHaveCount(0)
+  await page.getByTestId('recover-owners-stop').click()
+  await expect(page.getByTestId('recover-error')).toContainText('Nothing was sent.')
+  await page.getByTestId('recover-use-file').click()
+  await page.getByTestId('recover-owners-go').click()
   // The whole recovery, not the one network: the way in stays.
   await expect(page.getByTestId('recover-one')).toHaveCount(0)
   await expect(page.locator('[data-testid^="recover-net-"]')).toHaveCount(3)
   await expect(page.getByTestId('recover-signin')).toBeVisible()
   await expect(sheet(page)).toContainText('The other networks are finishing.')
+})
+
+test('one that Mamoru does not finish, since the account has other signers now, says so and what to do', async ({ page }) => {
+  await page.goto('/?fresh&signin=true&recover=held')
+  await page.evaluate((account) => localStorage.setItem('mamoru.recovery', JSON.stringify({ account, attempt: 'fixture' })), ACCOUNT)
+  await page.reload()
+  await page.getByRole('button', { name: 'See your recovery' }).click()
+  const monad = page.getByTestId('recover-net-143')
+  await expect(monad).toContainText('On hold')
+  await expect(monad).toContainText('Cancel it, then recover this network again.')
+  await expect(monad).not.toContainText('Until')
+  await expect(page.getByTestId('recover-net-1')).not.toContainText('On hold')
 })
 
 test('a recovery that ended in other hands can be forgotten on this device', async ({ page }) => {

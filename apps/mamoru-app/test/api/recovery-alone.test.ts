@@ -1,18 +1,22 @@
-import { describe, expect, test } from 'bun:test'
-import { getAddress, type Hex } from 'viem'
+import { describe, expect, spyOn, test } from 'bun:test'
+import { getAddress, toHex, type Hex } from 'viem'
 import type { Address } from '@mamoru/domain'
-import { RECOVERY_MODULE } from '@mamoru/account/guardian'
+import { RECOVERY_MODULE, recoveryHash } from '@mamoru/account/guardian'
+import { recoveryPasskeyOwner } from '@mamoru/account/guardian/recovery'
 import { aloneRecoveryMessage, aloneRequestHash, type AloneRecovery } from '@mamoru/account/guardian/recovery-alone'
-import { fileProofMessage } from '@mamoru/account/guardian/recovery-every'
-import { PASSKEY_A, PASSKEY_B, register } from './helpers.ts'
-import { BETA, challenge, file, NEW, newAssertion, owner, stranger, world, type Challenge } from './recovery-world.ts'
+import { everyRecoveryMessage, fileProofMessage, type RecoveryTarget } from '@mamoru/account/guardian/recovery-every'
+import { SIGNERS_MOVED } from '../../src/api/accounts/session-owners.ts'
+import { PASSKEY_B, register } from './helpers.ts'
+import type { OnModule, OnModules } from './recovery-modules.ts'
+import { ONE_AUTH_V4_REMOTE } from '@mamoru/policy'
+import { passkeyPublicKey } from '../../../../packages/scenarios/webauthn/index.ts'
+import { BETA, challenge, file, MONAD, monadRow, NEW, newAssertion, owner, stranger, world, type Challenge } from './recovery-world.ts'
 
 // otto/mamoru#613 (spec 018 RC-37), the Worker's side of one Safe that a recovery left behind, recovered alone: the file is shown first, as
 // for all of them; what the operator answers is what the file signs; and no passkey is asked for or named.
 
 const LONG = getAddress('0x9BacD92F4687Db306D7ded5d4513a51EA05df25b') as Address
 const K2 = getAddress(`0x5a7e${'00'.repeat(17)}ab`) as Address
-const MONAD = getAddress(`0x5a7e${'00'.repeat(17)}ad`) as Address
 const NOBODY = getAddress(`0x5a7e${'00'.repeat(16)}beef`) as Address
 const WEEK = 7 * 86_400
 const FIRST = 'f'.repeat(43)
@@ -26,12 +30,17 @@ async function split(o: Parameters<typeof world>[0] = {}) {
   const safe = w.acc.address
   const alone: AloneRecovery = { target: { chainId: 1, safe, module: LONG, waitSeconds: 2 * WEEK, recoveryNonce: '2' }, owners: [owner, K2], threshold: 1 }
   const progress = { state: 'split', startedAt: '2026-11-20T10:00:00.000Z', readyAt: '1797588000', targets: [{ chainId: 8453, safe, state: 'done', executeAfter: '1797588000', waitSeconds: WEEK }, { chainId: 1, safe, state: 'waiting', executeAfter: '1797588000', waitSeconds: 2 * WEEK }], leftOut: [] }
+  // Its owners now, and what holds the Safe it left behind, on that network.
+  w.chain.owners = [owner, K2]
+  w.chain.there[1] = holds()
   // The recovery that left it behind, which opened the account.
   w.h.db.raw.query("INSERT INTO guardian_recovery_challenges (nonce, account_key, issued_at, expires_at, used_at, guardian, new_owner, credential_id, passkey_x, passkey_y, prepare_id, bound_at) VALUES (?, ?, 'x', 1, 1, ?, ?, ?, ?, ?, '', '2026-11-28T10:00:00.000Z')").run(FIRST, w.acc.accountKey, file.address, owner, NEW.credentialId, NEW.x, NEW.y)
   w.answers.alone = () => ({ status: 200, body: alone })
   w.answers.start = () => ({ status: 200, body: { attempt: FIRST, progress } })
   return { w, alone, progress }
 }
+/** What the 14-day module holds for that Safe: the file, alone, and two requests made before. */
+const holds = (o: OnModule = {}): OnModules => ({ [LONG.toLowerCase()]: { guardians: [file.address], nonce: 2n, ...o } })
 const said = (c: Challenge) => ({ domain: c.domain, account: c.account, guardian: file.address, nonce: c.nonce, issuedAt: c.issuedAt })
 async function shown(c: Challenge, o: { signer?: typeof file; target?: unknown } = {}) {
   const message = fileProofMessage(said(c))
@@ -65,8 +74,8 @@ describe('one Safe that was left behind, recovered alone (#613)', () => {
     // No passkey is named by it.
     expect(rowOf(w, c.nonce)).toMatchObject({ used_at: w.at.t, new_owner: null, credential_id: null })
     const at = `/api/accounts/${w.acc.accountKey}/guardian-recovery`
-    // What the account signs with now and before: whose owner each one is, the operator works out.
-    const passkeys = [PASSKEY_A, NEW].map(({ x, y }) => ({ x, y }))
+    // Of the account's passkeys only the one that is an owner of the home now: the operator refuses a key that is none of them.
+    const passkeys = [{ x: NEW.x, y: NEW.y }]
     expect(w.seen).toEqual([
       { path: `${at}/alone`, body: { guardian: file.address, target: { chainId: 1, safe: c.account }, passkeys } },
       { path: `${at}/alone/start`, body: { guardian: file.address, proof: ask.proof, nonce: c.nonce, issuedAt: c.issuedAt, domain: BETA, ...alone, signature: ask.signature, passkeys } },
@@ -109,13 +118,16 @@ describe('one Safe that was left behind, recovered alone (#613)', () => {
     expect(w.seen).toEqual([])
   })
 
-  test('off, both steps are a 404 for any address', async () => {
+  test('off, both steps are a 404 for any address, whatever Safe is named, and each one counts for the limit', async () => {
     const { w, alone } = await split({ flag: 'off' })
     const c = { account: w.acc.address, chainIds: [8453], domain: BETA, waitSeconds: WEEK, rpId: BETA, nonce: 'n'.repeat(43), issuedAt: '2026-12-04T10:00:00.000Z' }
     for (const account of [c.account, NOBODY]) {
-      expect(await answer(await w.post('/alone', { ...(await shown(c)), account, target: { chainId: 143, safe: MONAD } }))).toEqual([404, 'RECOVERY_NOT_OFFERED'])
+      for (const target of [{ chainId: 143, safe: MONAD }, { chainId: 1, safe: account }, { chainId: 1, safe: MONAD }, { chainId: 10, safe: account }, undefined, 'x']) expect(await answer(await w.post('/alone', { ...(await shown(c)), account, target }))).toEqual([404, 'RECOVERY_NOT_OFFERED'])
       expect(await answer(await w.post('/alone/start', { ...(await asked(c, alone)), account }))).toEqual([404, 'RECOVERY_NOT_OFFERED'])
     }
+    const codes = new Set<string>()
+    for (let i = 0; i < 40; i++) codes.add((await answer(await w.post('/alone', { ...(await shown(c)), target: 'x' }, '198.18.200.1'))).join(' '))
+    expect([...codes]).toEqual(['404 RECOVERY_NOT_OFFERED', '429 RECOVERY_RATE_LIMITED'])
   })
 
   test('a Safe that is none of the account is not asked about, nor the home; an answer about another one is not signed, and there is nothing to start', async () => {
@@ -131,9 +143,152 @@ describe('one Safe that was left behind, recovered alone (#613)', () => {
       expect(await answer(await w.post('/alone/start', await asked(x, alone)))).toEqual([404, 'RECOVERY_CHALLENGE_NOT_FOUND'])
       gone(w, x.nonce)
     }
+    // What it says beside them is neither signed nor sent on.
+    w.answers.alone = () => ({ status: 200, body: { ...alone, account: MONAD, more: 1 } })
+    const y = await challenge(w)
+    expect(await (await w.post('/alone', await shown(y))).json()).toEqual(alone)
     w.answers.alone = () => ({ status: 409, body: { error: 'no', code: 'RECOVERY_NOT_BEHIND' } })
     expect(await answer(await w.post('/alone', await shown(await challenge(w))))).toEqual([409, 'RECOVERY_NOT_BEHIND'])
     expect(starts(w)).toEqual([])
+  })
+
+  // RC-20.
+  test('that Safe is read by two providers before the file signs for it: its guardian now, alone, at that nonce', async () => {
+    const { w, alone } = await split()
+    // The account's Safe on Monad has an address of its own, and a row of its own.
+    const monad: AloneRecovery = { ...alone, target: { ...alone.target, chainId: 143, safe: MONAD, module: RECOVERY_MODULE, waitSeconds: WEEK } }
+    const onMonad = (o: OnModule = {}): OnModules => ({ [RECOVERY_MODULE.toLowerCase()]: { guardians: [file.address], nonce: 2n, ...o } })
+    const ask = async (a: AloneRecovery) => {
+      w.answers.alone = () => ({ status: 200, body: a })
+      const c = await challenge(w)
+      const errors = spyOn(console, 'error').mockImplementation(() => {})
+      try {
+        const r = await answer(await w.post('/alone', await shown(c, { target: { chainId: a.target.chainId, safe: a.target.safe } })))
+        const kept = rowOf(w, c.nonce).targets_json
+        return [...r, kept !== null, errors.mock.calls.filter((l) => String(l[0]).startsWith('[alert]')).length]
+      } finally {
+        errors.mockRestore()
+        gone(w, c.nonce)
+      }
+    }
+    expect(await ask(alone)).toEqual([200, undefined, true, 0])
+    const wrong: [string, OnModules | 'none'][] = [
+      ['off', holds({ on: false })],
+      ['another file', holds({ guardians: [stranger.address] })],
+      ['no file', holds({ guardians: [] })],
+      ['two that open it', holds({ guardians: [file.address, stranger.address], threshold: 2n })],
+      ['a nonce to come', holds({ nonce: 1n })],
+      ['a nonce of before', holds({ nonce: 3n })],
+      ['no Safe there', 'none'],
+    ]
+    for (const [what, there] of wrong) {
+      w.chain.there[1] = there
+      expect([what, ...(await ask(alone))]).toEqual([what, 502, 'BUILD_MISMATCH', false, 1])
+    }
+    // One provider alone, or two that do not say the same.
+    w.chain.there[1] = holds()
+    for (const other of [null, holds({ nonce: 1n }), 'none'] as const) {
+      w.chain.otherThere[1] = other
+      expect(await ask(alone)).toEqual([503, 'CHAIN_UNREADABLE', false, 0])
+    }
+    // Another Safe holds the same file: it is of the account only when its row says so.
+    w.chain.there[143] = onMonad()
+    expect(await ask(monad)).toEqual([502, 'BUILD_MISMATCH', false, 1])
+    monadRow(w, MONAD)
+    expect(await ask(monad)).toEqual([200, undefined, true, 0])
+    w.chain.there[143] = onMonad({ nonce: 3n })
+    expect(await ask(monad)).toEqual([502, 'BUILD_MISMATCH', false, 1])
+    w.chain.there[143] = onMonad()
+    // Another one in that row, or one that follows its home: that one is never recovered alone (RC-35).
+    for (const [safe, policy] of [[NOBODY, undefined], [MONAD, ONE_AUTH_V4_REMOTE]] as const) {
+      monadRow(w, safe, policy)
+      expect(await ask(monad)).toEqual([502, 'BUILD_MISMATCH', false, 1])
+    }
+  })
+
+  test('the passkeys that go with it are the owners of the home by two providers; while they do not say it, nothing is asked', async () => {
+    const { w, alone } = await split()
+    const start = async (then: () => void) => {
+      const c = await listed(w)
+      then()
+      const r = await answer(await w.post('/alone/start', await asked(c, alone)))
+      gone(w, c.nonce)
+      w.chain.owners = [owner, K2]
+      delete w.chain.otherOwners
+      return r
+    }
+    for (const unread of [() => (w.chain.owners = null), () => (w.chain.otherOwners = null), () => (w.chain.otherOwners = [owner])]) {
+      const at = w.seen.length
+      expect(await start(unread)).toEqual([503, 'CHAIN_UNREADABLE'])
+      unread()
+      expect(await answer(await w.post('/alone', await shown(await challenge(w))))).toEqual([503, 'CHAIN_UNREADABLE'])
+      expect(w.seen.slice(at).map((s) => s.path.split('/').at(-1))).toEqual(['alone'])
+      w.chain.owners = [owner, K2]
+      delete w.chain.otherOwners
+    }
+    // None of them is a passkey of the account: that is for the operator to say.
+    expect(await start(() => (w.chain.owners = [K2]))).toEqual([200, undefined])
+    expect(starts(w).map((s) => s.body.passkeys)).toEqual([[]])
+  })
+
+  test('a home with more passkeys than owners are taken: ten of them go, and the operator refuses it for its owners', async () => {
+    const { w } = await split()
+    const some = Array.from({ length: 12 }, (_, i) => passkeyPublicKey(`0x${String(i + 1).padStart(64, '0')}`))
+    const add = w.h.db.raw.query("INSERT INTO second_passkeys (account_key, proxy, credential_id, x, y, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+    const words = some.map(({ x, y }) => ({ x: toHex(x, { size: 32 }), y: toHex(y, { size: 32 }) }))
+    const proxies = some.map(({ x, y }) => recoveryPasskeyOwner(x, y).address)
+    for (const [i, { x, y }] of words.entries()) add.run(w.acc.accountKey, proxies[i]!.toLowerCase(), `one-of-many-${i}`, x, y, `2026-12-${i + 10}`)
+    // One of the account's that is no owner of the home any more goes neither.
+    w.chain.owners = proxies.slice(1)
+    w.answers.alone = () => ({ status: 409, body: { error: 'your account on Base has 11 owners', code: 'RECOVERY_TARGET_REFUSED' } })
+    expect(await answer(await w.post('/alone', await shown(await challenge(w))))).toEqual([409, 'RECOVERY_TARGET_REFUSED'])
+    expect(w.seen.at(-1)!.body.passkeys).toEqual(words.slice(1, 11))
+  })
+
+  // otto/mamoru#660: an account of which Mamoru has no record that its signers moved signs in, and stays in, with no read of the chain.
+  test('whatever starts a recovery is on record as a move of the signers before the operator is asked: of every Safe, and of one alone', async () => {
+    const w = await world()
+    const moved = () => (w.h.db.raw.query(`SELECT ${SIGNERS_MOVED} AS moved FROM accounts WHERE account_key = ?`).get(w.acc.accountKey) as { moved: number }).moved
+    const at: [string, number][] = []
+    const list = { targets: [{ chainId: 8453, safe: w.acc.address, module: RECOVERY_MODULE, waitSeconds: WEEK, recoveryNonce: '0' }, { chainId: 1, safe: w.acc.address, module: LONG, waitSeconds: 2 * WEEK, recoveryNonce: '2' }] as RecoveryTarget[], leftOut: [] }
+    const progress = { state: 'waiting', startedAt: '2026-12-04T10:00:00.000Z', readyAt: '1797588000', targets: list.targets.map((t) => ({ chainId: t.chainId, safe: t.safe, state: 'waiting', executeAfter: '1797588000', waitSeconds: t.waitSeconds })), leftOut: [] }
+    w.chain.owners = [stranger.address]
+    w.chain.there[1] = holds()
+    w.answers.targets = () => (at.push(['targets', moved()]), { status: 200, body: list })
+    const c = await challenge(w)
+    expect((await w.post('/targets', await shown(c))).status).toBe(200)
+    w.answers.start = () => (at.push(['start', moved()]), { status: 200, body: { attempt: c.nonce, progress } })
+    const message = everyRecoveryMessage({ ...said(c), newOwner: owner, ...list })
+    const requests = await Promise.all(list.targets.map(async (t) => ({ chainId: t.chainId, safe: t.safe, signature: await file.sign({ hash: recoveryHash({ chainId: t.chainId, safe: t.safe, newOwners: [owner], nonce: BigInt(t.recoveryNonce), module: t.module }) }) })))
+    const started = await w.post('/start', { account: c.account, nonce: c.nonce, newPasskey: { ...NEW, assertion: await newAssertion(c.nonce) }, proof: { message, signature: await file.signMessage({ message }) }, requests })
+    expect([started.status, at]).toEqual([200, [['targets', 0], ['start', 1]]])
+    // Its own challenge names no passkey: the start that left that Safe behind does, and what it named stays, also when the clean-up comes by.
+    w.chain.owners = [owner, K2]
+    expect((await w.told(owner, c.nonce)).status).toBe(200)
+    // Without what a sign-in keeps of the home's owners: by its row alone.
+    w.h.db.raw.query('UPDATE accounts SET session_owners = NULL').run()
+    const alone: AloneRecovery = { target: list.targets[1]!, owners: [owner, K2], threshold: 1 }
+    w.answers.alone = () => ({ status: 200, body: alone })
+    w.answers.start = () => (at.push(['alone', moved()]), { status: 200, body: { attempt: c.nonce, progress } })
+    w.at.t += 60 * 60_000
+    const d = await listed(w)
+    expect((await w.post('/alone/start', await asked(d, alone))).status).toBe(200)
+    expect([at.slice(2), rowOf(w, d.nonce).new_owner]).toEqual([[['alone', 1]], null])
+  })
+
+  // The same request twice: the first one may be under way, or its answer lost.
+  test('the same start again is not known, and never a refusal', async () => {
+    const { w, alone } = await split()
+    const c = await listed(w)
+    const good = await asked(c, alone)
+    expect((await w.post('/alone/start', good)).status).toBe(200)
+    expect(await answer(await w.post('/alone/start', good))).toEqual([504, 'RECOVERY_UNKNOWN'])
+    expect(starts(w)).toHaveLength(1)
+    // Two at once: one of them goes.
+    const d = await listed(w)
+    const both = await asked(d, alone)
+    expect((await Promise.all([w.post('/alone/start', both), w.post('/alone/start', both)])).map((r) => r.status).sort()).toEqual([200, 504])
+    expect(starts(w)).toHaveLength(2)
   })
 
   test('what the file signed is for other owners, another Safe or by another file: the operator is not asked, and the nonce is spent', async () => {
@@ -151,7 +306,8 @@ describe('one Safe that was left behind, recovered alone (#613)', () => {
     for (const [what, body] of cases) {
       const c = await listed(w)
       expect([what, ...(await answer(await w.post('/alone/start', await body(c))))]).toEqual([what, 400, 'RECOVERY_PROOF_REFUSED'])
-      expect([what, ...(await answer(await w.post('/alone/start', await asked(c, alone))))]).toEqual([what, 404, 'RECOVERY_CHALLENGE_NOT_FOUND'])
+      // As for all of them: the second one is not told that nothing was sent.
+      expect([what, ...(await answer(await w.post('/alone/start', await asked(c, alone))))]).toEqual([what, 504, 'RECOVERY_UNKNOWN'])
       gone(w, c.nonce)
     }
     const c = await listed(w)
@@ -160,6 +316,15 @@ describe('one Safe that was left behind, recovered alone (#613)', () => {
     w.at.t += 11 * 60_000
     expect(await answer(await w.post('/alone/start', good))).toEqual([410, 'RECOVERY_CHALLENGE_EXPIRED'])
     expect(starts(w)).toEqual([])
+  })
+
+  test('what was asked for one account starts nothing with the address of another, and is still good for its own', async () => {
+    const { w, alone } = await split()
+    const c = await listed(w)
+    const good = await asked(c, alone)
+    expect(await answer(await w.post('/alone/start', { ...good, account: NOBODY }))).toEqual([404, 'RECOVERY_CHALLENGE_NOT_FOUND'])
+    expect([rowOf(w, c.nonce).used_at, starts(w).length]).toEqual([null, 0])
+    expect((await w.post('/alone/start', good)).status).toBe(200)
   })
 
   test('a list of one kind starts nothing of the other', async () => {
@@ -205,6 +370,8 @@ describe('one Safe that was left behind, recovered alone (#613)', () => {
       () => ({ status: 200, body: null }),
       () => ({ status: 200, body: { attempt: 'n'.repeat(43), progress } }),
       () => ({ status: 200, body: { attempt: 'o'.repeat(43), progress } }),
+      // A challenge of the account that no start of a whole recovery used names no passkey: this start's own, here.
+      () => ({ status: 200, body: { attempt: (w.h.db.raw.query('SELECT nonce FROM guardian_recovery_challenges WHERE targets_json IS NOT NULL ORDER BY rowid DESC').get() as { nonce: string }).nonce, progress } }),
       () => ({ status: 200, body: { attempt: FIRST, progress: { state: 'fine' } } }),
       () => {
         throw new Error('it hung up')

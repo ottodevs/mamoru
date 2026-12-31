@@ -1,9 +1,10 @@
 import { expect } from 'bun:test'
 import { privateKeyToAccount } from 'viem/accounts'
-import { encodeFunctionResult, type Hex } from 'viem'
+import { encodeFunctionResult, getAddress, type Hex } from 'viem'
 import type { Address, SignInChallenge } from '@mamoru/domain'
 import { RECOVERY_MODULE, recoveryHash } from '@mamoru/account/guardian'
 import { RECOVERY_STATE_PATH, recoveryPasskeyOwner } from '@mamoru/account/guardian/recovery'
+import { remoteAccountKey } from '@mamoru/account/remote'
 import { opsRequestSignature } from '@mamoru/operator-auth'
 import { safeAbi } from '@mamoru/registry'
 import { recoveryModuleCode } from '../../../../packages/scenarios/recovery-module/index.ts'
@@ -102,6 +103,18 @@ export async function world(opts: { flag?: 'scoped' | 'everyone' | 'off'; guardi
   // No cookie anywhere below: whoever recovers has no session.
   const post = (path: string, body: unknown, ip = '203.0.113.7', host = BETA) => h.app.request(`https://${host}/api/recovery${path}`, { method: 'POST', body: JSON.stringify(body), headers: { origin: `https://${host}`, 'content-type': 'application/json', 'cf-connecting-ip': ip } }, h.env)
   return { h, seen, at, answers, acc, post, chain, told, secondPasskeys }
+}
+
+/** The account's own Safe on Monad, which has an address of its own. */
+export const MONAD = getAddress(`0x5a7e${'00'.repeat(17)}ad`) as Address
+/** The row of the account's own Safe on Monad, as the app keeps it (upsertRemoteSleeve). */
+export function monadRow(w: Awaited<ReturnType<typeof world>>, safe: Address | null = MONAD, policyId = 'mamoru-wmon-usdc-monad-v6') {
+  w.h.db.raw.query('DELETE FROM accounts WHERE chain_id = 143').run()
+  if (!safe) return
+  w.h.db.raw
+    .query(`INSERT INTO accounts (account_key, user_id, chain_id, address, owners_json, passkey_credential_id, passkey_x, passkey_y, salt_nonce, preset, policy_version, created_at, env, is_test, remote_json)
+      SELECT ?, user_id, 143, ?, owners_json, passkey_credential_id, passkey_x, passkey_y, salt_nonce, preset, policy_version, created_at, env, is_test, ? FROM accounts WHERE account_key = ?`)
+    .run(remoteAccountKey(w.acc.accountKey, 143), safe, JSON.stringify({ chainId: 143, policyId }), w.acc.accountKey)
 }
 
 export type Challenge = { account: Address; chainIds: number[]; domain: string; waitSeconds: number; rpId: string; nonce: string; issuedAt: string }

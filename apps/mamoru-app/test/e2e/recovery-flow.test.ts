@@ -33,6 +33,16 @@ describe('what went wrong', () => {
     expect(recoveryProblem(coded('RECOVERY_NOT_OFFERED'), false).at).toBe('file')
     for (const c of ['PASSKEY_CANCELLED', 'RECOVERY_LEFT_OUT', 'RECOVERY_RATE_LIMITED', 'RECOVERY_UNAVAILABLE', 'RECOVERY_EXPIRED']) expect(recoveryProblem(coded(c), false).at).toBe('passkey')
   })
+  test('a passkey that cannot be used is let go, and the way on is another one', () => {
+    for (const c of ['RECOVERY_ALREADY_OWNER', 'RECOVERY_PASSKEY_REFUSED']) {
+      expect(recoveryProblem(coded(c), false)).toMatchObject({ at: 'passkey', anew: true })
+      expect(recoveryProblem(coded(c), false).text).toEndWith('nothing was sent. Create a new one.')
+      // With an earlier request that can still arrive, which that passkey may open the account with: it stays.
+      expect(recoveryProblem(coded(c), true, true).anew).toBeUndefined()
+      expect(recoveryProblem(coded(c), true, true).text).toEndWith(recoveryCopy.stillOut)
+    }
+    for (const c of ['PASSKEY_CANCELLED', 'RECOVERY_STALE', 'RECOVERY_UNKNOWN', 'RECOVERY_BUSY']) expect(recoveryProblem(coded(c), true).anew).toBeUndefined()
+  })
   test('with a passkey made, it says that one is kept, never that none was made', () => {
     expect(recoveryProblem(coded('wrong-password'), true).text).toEndWith(recoveryCopy.kept)
     expect(recoveryProblem(coded('PASSKEY_CANCELLED'), true).text).not.toContain('No passkey was made')
@@ -179,6 +189,12 @@ describe('the wait', () => {
     }
     expect(says('left-behind', false)).toEqual([undefined, recoveryCopy.behind(14), true])
     for (const state of ['done', 'cancelled', 'taken', 'sending'] as const) expect(says(state, true)).toBeNull()
+    // One that Mamoru does not finish: until it is cancelled, or the attempt is over.
+    const held = { ...t!, held: 'home-changed' } as const
+    expect([networkSays(held, false), networkSays({ ...held, confirming: true }, false)?.state, networkSays(held, true)?.state]).toEqual([{ state: 'On hold', text: recoveryCopy.heldText, risk: true }, 'Cancelled', 'Still waiting'])
+    // One that a signer closed, of a recovery that goes on: the same as of one that is over.
+    const closed = { ...t!, held: 'closed' } as const
+    expect([networkSays(closed, false), networkSays({ ...closed, confirming: true }, false)?.state]).toEqual([{ state: 'Still waiting', text: recoveryCopy.stillWaitingText, risk: true }, 'Cancelled'])
     // What it says is for who cancelled, and it is not over yet: the page goes on asking.
     expect(isEnd({ ...progressFixture('ended', NOW), targets: [{ ...t!, confirming: true }] })).toBe(false)
   })

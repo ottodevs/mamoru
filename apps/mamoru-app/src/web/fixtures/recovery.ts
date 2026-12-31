@@ -5,7 +5,7 @@ import type { Address } from '@mamoru/domain'
 import type { RecoveryClient, RecoveryProgress, RecoveryTarget } from '../lib/recovery-flow.ts'
 import { FIXTURE_ADDRESS } from './empty-account.ts'
 
-export const RECOVERY_CASES = ['flow', 'staging', 'unsettled', 'waiting', 'day9', 'home_ready', 'split', 'bound', 'ended', 'taken', 'dropped', 'gone', 'unread'] as const
+export const RECOVERY_CASES = ['flow', 'staging', 'unsettled', 'waiting', 'day9', 'home_ready', 'split', 'held', 'bound', 'ended', 'taken', 'dropped', 'gone', 'unread'] as const
 export type RecoveryCase = (typeof RECOVERY_CASES)[number]
 
 const DAY = 86_400_000
@@ -13,7 +13,7 @@ const DAYS = 14
 const failed = (code: string, message = code) => Object.assign(new Error(message), { code })
 
 export function progressFixture(state: Exclude<RecoveryCase, 'gone' | 'unread'>, now = Date.now()): RecoveryProgress {
-  const gone = state === 'day9' ? 8.4 * DAY : ['home_ready', 'split', 'bound'].includes(state) ? DAYS * DAY : state === 'ended' ? 5 * DAY : 60_000
+  const gone = state === 'day9' ? 8.4 * DAY : ['home_ready', 'split', 'held', 'bound'].includes(state) ? DAYS * DAY : state === 'ended' ? 5 * DAY : 60_000
   const startedAt = now - gone
   const target = (chainId: number, network: string, minutes: number, s: RecoveryTarget['state']): RecoveryTarget => ({
     chainId,
@@ -24,9 +24,9 @@ export function progressFixture(state: Exclude<RecoveryCase, 'gone' | 'unread'>,
     waitSeconds: DAYS * 86_400,
   })
   const all = (a: RecoveryTarget['state'], b = a, c = a) => [target(8453, 'Base', 0, a), target(1, 'Ethereum', 1, b), target(143, 'Monad', 24, c)]
-  const of = { flow: all('waiting'), waiting: all('waiting'), day9: all('waiting'), staging: all('sending', 'staged', 'staged'), unsettled: all('unsettled'), home_ready: all('done', 'waiting', 'waiting'), split: all('done', 'done', 'left-behind'), bound: all('done'), ended: all('cancelled', 'waiting', 'open'), taken: all('taken', 'taken', 'taken'), dropped: all('staged') }[state]
+  const of = { flow: all('waiting'), waiting: all('waiting'), day9: all('waiting'), staging: all('sending', 'staged', 'staged'), unsettled: all('unsettled'), home_ready: all('done', 'waiting', 'waiting'), split: all('done', 'done', 'left-behind'), held: [...all('done').slice(0, 2), { ...target(143, 'Monad', 24, 'waiting'), held: 'home-changed' as const }], bound: all('done'), ended: all('cancelled', 'waiting', 'open'), taken: all('taken', 'taken', 'taken'), dropped: all('staged') }[state]
   const last = Math.max(...of.map((t) => Number(t.executeAfter ?? 0)))
-  return { state: state === 'flow' || state === 'day9' ? 'waiting' : state, startedAt: new Date(startedAt).toISOString(), readyAt: state === 'staging' || state === 'unsettled' || state === 'dropped' ? null : String(last), targets: of, leftOut: [] }
+  return { state: state === 'flow' || state === 'day9' ? 'waiting' : state === 'held' ? 'split' : state, startedAt: new Date(startedAt).toISOString(), readyAt: state === 'staging' || state === 'unsettled' || state === 'dropped' ? null : String(last), targets: of, leftOut: [] }
 }
 
 export function recoveryFixture(which: RecoveryCase, delay: <T>(v: T) => Promise<T>, closedOnce = false): RecoveryClient {
@@ -58,7 +58,8 @@ export function recoveryFixture(which: RecoveryCase, delay: <T>(v: T) => Promise
       state = 'waiting'
       return { attempt: 'fixture', progress: progressFixture('waiting') }
     },
-    one: async ({ password }) => {
+    one: async ({ password, owners }) => {
+      if (!(await owners({ owners: [FIXTURE_ADDRESS as Address], threshold: 1 }))) throw failed('RECOVERY_LEFT_OUT')
       await open(password)
       // The first recovery with its own dates, still split while the last network waits.
       const first = progressFixture('split')
