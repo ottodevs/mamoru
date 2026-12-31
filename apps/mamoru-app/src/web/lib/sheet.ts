@@ -61,6 +61,8 @@ export function useDialog(ref: RefObject<HTMLDialogElement | null>, open: boolea
     p.append(...s.nodes.filter((n) => !n.parentNode))
     // One that was open inside it is not part of its picture.
     for (const inner of p.querySelectorAll('dialog')) inner.remove()
+    // Nothing looks for a thing in it: the next dialog may show the same.
+    for (const e of p.querySelectorAll('[data-testid]')) e.removeAttribute('data-testid')
     d.after(p)
     p.showPopover()
     for (const [e, top] of s.scrolled) (e === d ? p : e).scrollTop = top
