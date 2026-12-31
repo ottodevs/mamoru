@@ -2055,6 +2055,8 @@ describe('what both reviews of its sixth round found (otto/mamoru#649)', () => {
       // 100 harvested, which left 900 to fall, 30 % less, and 20 sold with another wallet: 6 of what fell is not there now. Next to the
       // share of 900 that the prices took it would look like 2.
       [0, {}, { stable: 614, weth: 280, by: 0.7 }, -90 / 900, 100],
+      // 333 harvested, and 16 sold: 4.8 of what fell, under 0.5 % of the 1,000 there were and over 0.5 % of the 667 that fell.
+      [0, {}, { stable: 378.2, weth: 284, by: 0.7 }, -90 / 667, 333],
     ]
     for (const [usdc, op, x, by, saved] of cases) {
       const w = world()
