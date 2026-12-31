@@ -10,7 +10,7 @@
 //     [] with no error: kept in memory for this run only), never a block above the pin.
 //   - The three fee reads (`eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_blobBaseFee`) have no block: they are kept under the pin, so they
 //     are the fees of the day of the fill, whatever the pin's age (live fees are not served).
-//   - The upstream URL stays in the process: not in the cache, a log line or an error text; no value of the upstream is written in a message.
+//   - The upstream URL stays in the process: not in the cache, a log line or an error text. An upstream's error text goes on only as upstreamCall scrubs it; no message of this file has a value of the upstream in it.
 //   - There is no proxy without the cache: FORK_CACHE=0 is gone (it stops the run, loudly); a suite that needs the head says `newest`.
 import { appendFileSync, closeSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -171,7 +171,11 @@ export class ForkCache {
     this.stats = { label: o.label, chainId: null, pin: null, received: 0, hits: 0, upstream: 0, stored: 0, uncacheable: 0, offlineMisses: 0, suspect: 0, batches: 0, passed: {}, asked: {} }
   }
 
+  private stopped = false
+  /** Writes its line once. */
   private stop(line: string, code = 87): never {
+    if (this.stopped) throw new Error(`fork cache stopped: ${line}`)
+    this.stopped = true
     return stopProcess(`[fork-cache] STOP: ${line}`, code, this.o.onStop)
   }
 
@@ -179,7 +183,7 @@ export class ForkCache {
 
   private async upstream1(method: string, params: unknown[], deadline: number): Promise<unknown> {
     const a = (await this.send([{ jsonrpc: '2.0', id: 0, method, params }], deadline)).find((x) => String(x.id) === '0')
-    if (!a || a.error || a.result === undefined || a.result === null) throw new Error(`fork cache: the upstream did not answer ${method}${a?.error ? `: ${a.error.message}` : ''}`)
+    if (!a || a.error || a.result === undefined || a.result === null) throw new Error(`fork cache: the upstream did not answer ${method}`)
     return a.result
   }
 
@@ -501,19 +505,15 @@ export class ForkCache {
     if (fresh.length) {
       const resolvers = new Map<number, (a: RpcAnswer) => void>()
       for (const t of fresh) if (t.plan.kind === 'cache') this.inflight.set(`${t.plan.shard}|${t.plan.key}`, new Promise<RpcAnswer>((r) => resolvers.set(t.i, r)))
-      let answers: RpcAnswer[] = []
       try {
-        answers = await this.send(fresh.map((t, j) => ({ jsonrpc: '2.0', id: j, method: t.plan.call.method, params: t.plan.call.params })), deadline)
-      } catch {}
-      fresh.forEach((t, j) => {
-        // By id, as text (some nodes send it back as a string), never by place.
-        const a = answers.find((x) => String(x.id) === String(j))
-        let res: RpcAnswer = a ? { ...a, id: calls[t.i]!.id } : { jsonrpc: '2.0', id: calls[t.i]!.id, error: { code: -32603, message: 'fork cache: the upstream is unavailable' } }
+        let answers: RpcAnswer[] = []
         try {
-          // A block answered for another number than the one asked is an error, and is not kept.
-          const asked = t.plan.call.params?.[0]
-          const got = (res.result as { number?: string } | null | undefined)?.number
-          if (t.plan.call.method === 'eth_getBlockByNumber' && typeof asked === 'string' && NUM.test(asked) && res.result && (typeof got !== 'string' || Number(got) !== Number(asked))) res = { jsonrpc: '2.0', id: res.id, error: { code: -32603, message: 'fork cache: the upstream answered another block than the one asked' } }
+          answers = await this.send(fresh.map((t, j) => ({ jsonrpc: '2.0', id: j, method: t.plan.call.method, params: t.plan.call.params })), deadline)
+        } catch {}
+        fresh.forEach((t, j) => {
+          // By id, as text (some nodes send it back as a string), never by place.
+          const a = answers.find((x) => String(x.id) === String(j))
+          const res: RpcAnswer = a ? { ...a, id: calls[t.i]!.id } : { jsonrpc: '2.0', id: calls[t.i]!.id, error: { code: -32603, message: 'fork cache: the upstream is unavailable' } }
           out[t.i] = res
           if (t.plan.kind !== 'cache') return this.note(t.plan.call.method)
           if (res.error || res.result === undefined || res.result === null || !(t.plan.keep?.(res.result) ?? true)) return this.note(t.plan.call.method)
@@ -524,14 +524,15 @@ export class ForkCache {
           } catch (e) {
             console.error(`[fork-cache] could not keep an answer: ${e instanceof Error ? e.message : e}`)
           }
-        } finally {
-          // However the answer was handled, the call in flight is settled and removed.
-          if (t.plan.kind === 'cache') {
-            this.inflight.delete(`${t.plan.shard}|${t.plan.key}`)
-            resolvers.get(t.i)?.(res)
-          }
+        })
+      } finally {
+        // However the batch was handled, every call in flight is settled and removed.
+        for (const t of fresh) {
+          if (t.plan.kind !== 'cache') continue
+          this.inflight.delete(`${t.plan.shard}|${t.plan.key}`)
+          resolvers.get(t.i)?.(out[t.i] ?? { jsonrpc: '2.0', id: calls[t.i]!.id, error: { code: -32603, message: 'fork cache: the batch failed' } })
         }
-      })
+      }
     }
     await Promise.all(wait)
     return out

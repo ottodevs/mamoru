@@ -1,6 +1,6 @@
 // Takes the pin of a chain (otto/mamoru#650): its upstream's `finalized` block, on Monad 500 blocks under it. Pins are made here and nowhere else.
 //   BASE_FORK_RPC_URL=<node> bun packages/scenarios/proxy/pin.ts BASE_FORK_RPC_URL      (one chain; name several variables for several)
-// The block is read again by its number and must be the one asked for, with the hash it gave. What is kept for a pin lives in
+// The block is read again by its number and must be the one asked for (off Monad, with the hash it gave: on Monad only its number). What is kept for a pin lives in
 // `<dir>/<chain>/<first 16 hex digits of its hash>/`: the folders of the old pins are removed, the new one is made and `pin.json` is written
 // last. It fails, and changes nothing, when the block is the one already pinned. Without arguments it prints the pins on disk.
 import { mkdirSync, readdirSync, rmSync } from 'node:fs'

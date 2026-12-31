@@ -281,7 +281,7 @@ describe('fork cache (otto/mamoru#650)', () => {
     await expect(e.answer([rd('eth_getCode', [proxy, '0x30'])])).rejects.toThrow('SUSPECT')
   })
 
-  test('a compare of the pin that fails stops the run and says how to go without it; a block answered for another number is an error and is not kept; ids are text', async () => {
+  test('a compare of the pin that fails stops the run and says how to go without it; ids are text', async () => {
     const dir = pinned()
     const failing = fakeNode()
     const orig = failing.call
@@ -289,13 +289,9 @@ describe('fork cache (otto/mamoru#650)', () => {
     const f = make(dir, failing)
     await expect(f.answer([rd('eth_blockNumber', [])])).rejects.toThrow('FORK_CACHE_OFFLINE=1 runs without')
     const node = fakeNode()
-    const wrong = node.call
-    node.call = async (calls, d) => (await wrong(calls, d)).map((a, i) => (calls[i]!.method === 'eth_getBlockByNumber' && calls[i]!.params![0] === '0x20' ? { ...a, result: { number: '0x21', hash: hashOf(0x21) } } : { ...a, id: String(a.id) }))
     const c = make(dir, node)
-    const [r] = await c.answer([rd('eth_getBlockByNumber', ['0x20', false])])
-    expect(r!.error?.message).toContain('another block than')
-    await c.answer([rd('eth_getBlockByNumber', ['0x20', false])])
-    expect(asked(node, 'eth_getBlockByNumber')).toBe(3) // the pin compare, and the wrong block twice: not kept
+    node.call = async (calls, d) => (await fakeNode().call(calls, d)).map((x) => ({ ...x, id: String(x.id) }))
+    expect((await c.answer([rd('eth_getStorageAt', [ADDR, '0x1', '0x1'], 'q')]))[0]!.id).toBe('q') // an id sent back as text is the id sent
   })
 
   test('the limit counts every request, retries included, and an empty or fractional value is refused', () => {
@@ -378,6 +374,52 @@ describe('fork cache (otto/mamoru#650)', () => {
     } finally {
       for (const x of [once, always, notObject, badBlock, down, odd]) x.stop(true)
     }
+  })
+
+  test('what cannot fail for a good reason is asked again, then exit 89: an error, a missing result, a wrong form, another block, a reply of one id twice; a revert is not a rate', async () => {
+    const lines: string[] = []
+    const stop = (l: string) => void lines.push(l)
+    const serve = (reply: (b: RpcCall, n: number) => unknown) => {
+      let n = 0
+      return Bun.serve({ port: 0, async fetch(req) { const b = (await req.json()) as RpcCall; return Response.json(reply(b, ++n)) } })
+    }
+    const err = (b: RpcCall, code: unknown, message: string) => ({ jsonrpc: '2.0', id: b.id, error: { code, message } })
+    const ok = (b: RpcCall, result: unknown) => ({ jsonrpc: '2.0', id: b.id, result })
+    const trieOnce = serve((b, n) => (n === 1 ? err(b, -32000, 'missing trie node') : ok(b, '0x01')))
+    const trie = serve((b) => err(b, -32000, 'missing trie node'))
+    const noResult = serve((b) => ({ jsonrpc: '2.0', id: b.id }))
+    const notHex = serve((b) => ok(b, 'zz'))
+    const otherBlock = serve((b) => ok(b, { number: '0x21', hash: hashOf(0x21), timestamp: '0x1' }))
+    const otherHash = serve((b) => ok(b, { number: '0x20', hash: hashOf(0x99), timestamp: '0x1' }))
+    const twice = serve((b) => [ok(b, '0x01'), ok(b, '0x02')])
+    const asString = serve((b, n) => (n === 1 ? err(b, '429', 'slow down') : ok(b, '0x01')))
+    const revert = serve((b) => err(b, 3, 'execution reverted: rate limit exceeded'))
+    const all = [trieOnce, trie, noResult, notHex, otherBlock, otherHash, twice, asString, revert]
+    const at = (x: { url: URL }) => `http://${x.url.host}/k`
+    const short = Date.now() + 600
+    try {
+      expect((await upstreamCall(at(trieOnce))([rd('eth_getStorageAt', [ADDR, '0x0', '0x1'])]))[0]!.result).toBe('0x01')
+      expect((await upstreamCall(at(asString))([rd('x', [0])]))[0]!.result).toBe('0x01') // 429 as text is a rate
+      const r = (await upstreamCall(at(revert))([rd('eth_call', [{}, 'latest'])]))[0]!
+      expect(r.error?.code).toBe(3) // a revert is an answer, whatever its words
+      for (const [server, call] of [[trie, rd('eth_getStorageAt', [ADDR, '0x0', '0x1'])], [noResult, rd('eth_getCode', [ADDR, '0x1'])], [notHex, rd('eth_getBalance', [ADDR, '0x1'])], [otherBlock, rd('eth_getBlockByNumber', ['0x20', false])], [otherHash, rd('eth_getBlockByHash', [hashOf(0x20), false])], [twice, rd('x', [0])]] as const) {
+        await expect(upstreamCall(at(server), undefined, stop)([call], short)).rejects.toThrow('gave up')
+      }
+      expect(lines.length).toBe(6)
+      // an eth_call or a log read keeps giving its error
+      expect((await upstreamCall(at(trie))([rd('eth_call', [{}, 'latest'])]))[0]!.error?.message).toBe('missing trie node')
+    } finally {
+      for (const x of all) x.stop(true)
+    }
+  })
+
+  test('FORK_CACHE_OFFLINE takes 1 or nothing', async () => {
+    const run = async (value: string) => {
+      const p = Bun.spawn(['bun', '-e', `import { startForkProxy } from ${JSON.stringify(join(import.meta.dir, 'index.ts'))}; process.env.X = 'http://127.0.0.1:1/'; startForkProxy('X'); process.exit(0)`], { env: { ...process.env, FORK_CACHE_OFFLINE: value }, stdout: 'pipe', stderr: 'pipe' })
+      return p.exited
+    }
+    expect(await run('yes')).toBe(87)
+    expect(await run('')).toBe(0)
   })
 
   test('nothing but chain data is on disk: no URL, no key', async () => {

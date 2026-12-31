@@ -8,8 +8,36 @@ const LOOPBACK = '127.0.0.1'
 
 /** The most one upstream request through the fork proxy may take before it is asked again. */
 export const UPSTREAM_TIMEOUT_MS = 30_000
-/** An error that names a rate (its text, or code 429): asked again until the deadline. -32005 alone is not one: some nodes use it for a result that is too big. */
-const isRate = (e: { code?: unknown; message?: unknown }) => e.code === 429 || /\brate\b|rate.?limit|too many requests|throttl/i.test(String(e.message ?? ''))
+/** An error that names a rate (code 429, as a number or as text, or its text), not a revert: asked again until the deadline. -32005 alone is not one: some nodes use it for a result that is too big. */
+const isRate = (e: { code?: unknown; message?: unknown }) => {
+  const text = String(e.message ?? '')
+  return !/revert/i.test(text) && (String(e.code) === '429' || /\brate\b|rate.?limit|too many requests|throttl/i.test(text))
+}
+
+/** Reads that cannot fail for a good reason: an error ("missing trie node", "header not found"), a missing result or one of the wrong form is no answer. */
+const HEX = /^0x[0-9a-fA-F]*$/
+const MUST_ANSWER: Record<string, (r: unknown) => boolean> = {
+  eth_getStorageAt: (r) => typeof r === 'string' && HEX.test(r),
+  eth_getCode: (r) => typeof r === 'string' && HEX.test(r),
+  eth_getBalance: (r) => typeof r === 'string' && HEX.test(r),
+  eth_getTransactionCount: (r) => typeof r === 'string' && HEX.test(r),
+  eth_getProof: (r) => !!r && typeof r === 'object' && !Array.isArray(r),
+  eth_getBlockByNumber: (r) => r === null || validBlock(r),
+  eth_getBlockByHash: (r) => r === null || validBlock(r),
+}
+
+/** Is `a` the answer to `call`? It carries an id, a result or an error, and for the reads above no error and a result of the right form; a block is the one asked for. */
+function isAnswer(call: RpcCall, a: RpcAnswer): boolean {
+  if (a.error ? isRate(a.error) : a.result === undefined) return false
+  const must = MUST_ANSWER[call.method]
+  if (!must) return true
+  if (a.error || !must(a.result)) return false
+  const b = a.result as { number?: string; hash?: string } | null
+  const asked = call.params?.[0]
+  if (b && call.method === 'eth_getBlockByNumber' && typeof asked === 'string' && /^0x[0-9a-fA-F]+$/.test(asked) && Number(b.number) !== Number(asked)) return false
+  if (b && call.method === 'eth_getBlockByHash' && String(b.hash).toLowerCase() !== String(asked).toLowerCase()) return false
+  return true
+}
 
 export type ForkProxy = { url: string; requests: () => number; stop: () => void; /** The cache's counters (upstream calls, hits). */ stats: () => CacheStats }
 
@@ -27,10 +55,11 @@ export function scrub(text: string, upstream: string): string {
 
 /**
  * The upstream call of the fork cache and of pin.ts: one POST, a batch when there are several calls. An answer is a JSON object that
- * carries the id of its call (as text), and for a block read a block whose number, hash and timestamp are hex of the right form; the answer
- * of EACH call comes back with the id of that call, as its result or as its code and its message with the upstream taken out, nothing else.
- * Anything else (`id: null` from a gateway that limits before it reads the body, a batch with one missing, a body that is not an object, a
- * rate error) is not an answer: the call is asked again until `deadline`, then the upstream has given up and the process stops with exit 89.
+ * carries the id of its call (as text) and a result or an error; for a state or block read (MUST_ANSWER) no error, a result of the right
+ * form, and a block that is the one asked for. The answer of EACH call comes back with the id of that call, as its result or as its code and
+ * its message with the upstream taken out, nothing else. Anything else (`id: null` from a gateway that limits before it reads the body, a
+ * batch with one missing or two replies of one id, a body that is not an object, a rate error, "missing trie node") is not an answer: the
+ * call is asked again until `deadline`, then the upstream has given up and the process stops with exit 89.
  * `guard` runs before every request that goes out, retries included.
  */
 export function upstreamCall(upstream: string, guard?: () => void, onStop?: (line: string) => void): (calls: RpcCall[], deadline?: number) => Promise<RpcAnswer[]> {
@@ -46,12 +75,12 @@ export function upstreamCall(upstream: string, guard?: () => void, onStop?: (lin
       try {
         json = JSON.parse(res.text)
       } catch {}
-      const answers = (Array.isArray(json) ? json : [json]).filter((x): x is RpcAnswer => !!x && typeof x === 'object' && x.id !== null && x.id !== undefined)
+      let answers = (Array.isArray(json) ? json : [json]).filter((x): x is RpcAnswer => !!x && typeof x === 'object' && x.id !== null && x.id !== undefined)
+      if (new Set(answers.map((x) => String(x.id))).size !== answers.length) answers = [] // two replies of one id: that body is no answer
       const again: typeof pending = []
       pending.forEach((p, j) => {
         const a = answers.find((x) => String(x.id) === String(j))
-        const block = p.c.method === 'eth_getBlockByNumber' || p.c.method === 'eth_getBlockByHash'
-        if (!a || (a.error && isRate(a.error)) || (block && !a.error && a.result !== null && !validBlock(a.result))) again.push(p)
+        if (!a || !isAnswer(p.c, a)) again.push(p)
         else out[p.i] = a.error ? { jsonrpc: '2.0', id: p.c.id, error: { code: Number(a.error.code), message: scrub(String(a.error.message ?? ''), upstream) } } : { jsonrpc: '2.0', id: p.c.id, result: a.result }
       })
       pending = again
@@ -96,7 +125,9 @@ async function askUpstream(upstream: string, body: string, guard?: () => void, d
  */
 export function startForkProxy(envVar = 'RPC_URL', opts: { newest?: boolean; chainId?: number } = {}): ForkProxy {
   if (process.env.FORK_CACHE !== undefined) stopProcess('[fork-cache] STOP: FORK_CACHE is gone (it delegated to a proxy with no cache): unset it; a suite that needs the head of the moment says `newest`', 87)
-  const offline = process.env.FORK_CACHE_OFFLINE === '1'
+  const asked = process.env.FORK_CACHE_OFFLINE
+  if (asked !== undefined && asked !== '' && asked !== '1') stopProcess(`[fork-cache] STOP: FORK_CACHE_OFFLINE takes 1 or nothing, not ${JSON.stringify(asked)}`, 87)
+  const offline = asked === '1'
   const refusal = offlineRefusal(offline, opts.newest)
   if (refusal) stopProcess(`[fork-cache] STOP: ${envVar}: ${refusal}`, 87)
   const upstream = process.env[envVar]
