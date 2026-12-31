@@ -2,7 +2,7 @@
 //
 // Anvil asks its upstream for every account, slot and code it reads the first time, and a fork of the newest block starts at
 // another block each run, so nothing it learnt is good for the next one. This layer sits in front of the upstream (startForkProxy):
-//   - The PIN of a chain is its upstream's `finalized` block, taken by pin.ts only and kept in `<dir>/<chain>/pin.json`. `latest`
+//   - The PIN of a chain is its upstream's `finalized` block (on Monad 500 blocks under it), taken by pin.ts only and kept in `<dir>/<chain>/pin.json`. `latest`
 //     is the pin. What is kept for it lives in `<dir>/<chain>/<first 16 hex digits of its hash>/`, so a process still on an old pin
 //     cannot mix its answers with the new one's. A run that finds no pin for its chain (CI) forks the newest block and keeps nothing; so does a suite that asks for it.
 //   - A read pinned to a block number or hash is kept on disk the first time it is answered: one line per answer, appended whole.
@@ -10,7 +10,8 @@
 //     [] with no error: kept in memory for this run only), never a block above the pin.
 //   - The three fee reads (`eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_blobBaseFee`) have no block: they are kept under the pin, so they
 //     are the fees of the day of the fill, whatever the pin's age (live fees are not served).
-//   - The upstream URL stays in the process: not in the cache, a log line or an error text.
+//   - The upstream URL stays in the process: not in the cache, a log line or an error text; no value of the upstream is written in a message.
+//   - There is no proxy without the cache: FORK_CACHE=0 is gone (it stops the run, loudly); a suite that needs the head says `newest`.
 import { appendFileSync, closeSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -36,9 +37,6 @@ const toHexNum = (n: number | bigint) => `0x${n.toString(16)}`
 
 export function cacheDir(): string {
   return process.env.FORK_CACHE_DIR?.trim() || join(process.env.XDG_CACHE_HOME || join(homedir(), '.cache'), 'mamoru-forks')
-}
-export function cacheEnabled(): boolean {
-  return process.env.FORK_CACHE !== '0'
 }
 export const pinFile = (dir: string, chainId: number) => join(dir, String(chainId), 'pin.json')
 export function readPin(dir: string, chainId: number): Pin | undefined {
@@ -66,11 +64,14 @@ export function wholeFromEnv(name: string, env: Record<string, string | undefine
 }
 
 /** Why FORK_CACHE_OFFLINE=1 cannot go with this proxy, or undefined. */
-export function offlineRefusal(offlineAsked: boolean, newest: boolean | undefined, enabled: boolean): string | undefined {
-  if (!offlineAsked) return undefined
-  if (newest) return 'this suite asks for the newest block, which only an upstream has: run it without FORK_CACHE_OFFLINE=1'
-  if (!enabled) return 'FORK_CACHE=0 (no cache) and FORK_CACHE_OFFLINE=1 (no upstream) leave nothing to read from'
-  return undefined
+export function offlineRefusal(offlineAsked: boolean, newest: boolean | undefined): string | undefined {
+  return offlineAsked && newest ? 'this suite asks for the newest block, which only an upstream has: run it without FORK_CACHE_OFFLINE=1' : undefined
+}
+
+/** A block as an upstream gives it: number, hash and timestamp are hex strings of the right form. Anything else is not an answer. */
+export function validBlock(b: unknown): boolean {
+  const x = b as { number?: unknown; hash?: unknown; timestamp?: unknown } | null
+  return !!x && typeof x === 'object' && typeof x.number === 'string' && NUM.test(x.number) && typeof x.hash === 'string' && HASH.test(x.hash) && typeof x.timestamp === 'string' && NUM.test(x.timestamp)
 }
 
 /** Every request that went out of this process to an upstream, retries included, for all the proxies together. */
@@ -116,7 +117,7 @@ const LIVE = new Set(['pending', 'safe', 'finalized'])
 type Plan =
   | { kind: 'error'; code: number; message: string } // said here, never asked
   | { kind: 'answer'; result: unknown } // the pin or a constant
-  | { kind: 'cache'; shard: string; key: string; call: RpcCall; keep?: (result: unknown) => boolean; /** The same read as it was kept by block hash. */ alt?: { shard: string; key: string } }
+  | { kind: 'cache'; shard: string; key: string; call: RpcCall; keep?: (result: unknown) => boolean }
   | { kind: 'pass'; call: RpcCall } // asked, nothing kept
 
 function lowerHex(v: unknown): unknown {
@@ -198,7 +199,7 @@ export class ForkCache {
       chainId = want
     } else {
       chainId = Number(BigInt((await this.upstream1('eth_chainId', [], deadline)) as string))
-      if (want && chainId !== want) throw new Error(`fork cache: the upstream is chain ${chainId} and this suite forks chain ${want}`)
+      if (want && chainId !== want) this.stop(`the upstream is not chain ${want}, the chain this suite forks`, 88)
     }
     this.chainDir = join(this.dir, String(chainId))
     this.stats.chainId = chainId
@@ -241,10 +242,10 @@ export class ForkCache {
     if (this.o.offline) return
     const without = '; FORK_CACHE_OFFLINE=1 runs without this compare'
     const a = (await this.send([{ jsonrpc: '2.0', id: 0, method: 'eth_getBlockByNumber', params: [toHexNum(pin.number), false] }], deadline)).find((x) => String(x.id) === '0')
-    if (!a || a.error) this.stop(`the pin of chain ${chainId} could not be compared with the chain (${a?.error?.message ?? 'no answer'})${without}`, EXIT_UPSTREAM_GAVE_UP)
+    if (!a || a.error) this.stop(`the pin of chain ${chainId} could not be compared with the chain (the upstream gave an error or no answer)${without}`, EXIT_UPSTREAM_GAVE_UP)
     const b = a.result as { hash?: string; number?: string } | null
     if (!b) this.stop(`the upstream has no block ${pin.number}, the pin of chain ${chainId}: the pin is not on this chain; rm -r ${this.chainDir} and take a new pin${without}`, 88)
-    if (b.number === undefined || Number(b.number) !== pin.number) this.stop(`the upstream answered block ${b.number} for the pin's number ${pin.number} on chain ${chainId}${without}`, 88)
+    if (b.number === undefined || Number(b.number) !== pin.number) this.stop(`the upstream answered another block than the pin's number ${pin.number} on chain ${chainId}${without}`, 88)
     if (b.hash?.toLowerCase() !== pin.hash.toLowerCase()) this.stop(`the pin of chain ${chainId} (block ${pin.number}) is not on the chain any more: the upstream has another block there. What is on disk is the state of a block that is not on the chain: rm -r ${this.chainDir} and take a new pin${without}`, 88)
   }
 
@@ -305,8 +306,14 @@ export class ForkCache {
         if (t <= 0) continue
         const key = line.slice(0, t)
         const value = line.slice(t + 1)
-        if (value === 'null') continue
-        if (value === '[]' && (key.startsWith('["eth_getLogs"') || key.startsWith('["eth_getBlockReceipts"'))) continue
+        if (value.length < 8) {
+          // A null, or an empty list of logs or receipts that an older version kept: compared after the parse ("null\r" is null too).
+          let v: unknown
+          try {
+            v = JSON.parse(value)
+          } catch {}
+          if (v === null || (Array.isArray(v) && v.length === 0 && (key.startsWith('["eth_getLogs"') || key.startsWith('["eth_getBlockReceipts"')))) continue
+        }
         s.map.set(key, value)
       }
       s.offset += end + 1
@@ -391,13 +398,11 @@ export class ForkCache {
     const p = [...params]
     while (p.length <= at) p.push(undefined)
     let shard: string | undefined
-    let alt: { shard: string; key: string } | undefined
     if (b && typeof b === 'object') {
       const o = b as { blockNumber?: unknown; blockHash?: unknown }
       if (typeof o.blockHash === 'string' && HASH.test(o.blockHash)) {
         const known = this.byHash.get(o.blockHash.toLowerCase())
         if (known === undefined || known > this.pinNumber) return pass // a block this run was not told of: asked, not kept
-        alt = { shard: 'static', key: key(method, p) }
         p[at] = toHexNum(known)
         shard = String(known)
       } else {
@@ -413,7 +418,7 @@ export class ForkCache {
     if (shard === undefined) return pass
     // A block above the pin is not served from disk (it may not exist yet) and a call that is not kept is only asked.
     if ((/^\d+$/.test(shard) && Number(shard) > this.pinNumber) || BLOCK_AT_UNKEPT[method] !== undefined) return { kind: 'pass', call: { ...call, params: p } }
-    return { kind: 'cache', shard, key: key(method, p), call: { ...call, params: p }, ...(alt ? { alt } : {}) }
+    return { kind: 'cache', shard, key: key(method, p), call: { ...call, params: p } }
   }
 
   /** `0x` as the code of an address that this run has seen with code at that block or an earlier one: a node that lacks the state. Stops the run (exit 90). */
@@ -437,7 +442,7 @@ export class ForkCache {
     const b = result as { hash?: unknown; number?: unknown } | null
     if (method !== 'eth_getBlockByNumber' || !b || typeof b.hash !== 'string' || typeof b.number !== 'string' || !HASH.test(b.hash) || !NUM.test(b.number)) return
     const n = Number(b.number)
-    if (n === this.pinNumber && b.hash.toLowerCase() !== this.pinHash) this.stop(`the upstream says ${b.hash} for block ${n}, the pin's number, and the pin is ${this.pinHash}: the pin is not on the chain`, 88)
+    if (n === this.pinNumber && b.hash.toLowerCase() !== this.pinHash) this.stop(`the upstream says another hash for block ${n}, the pin's number: the pin is not on the chain`, 88)
     this.byHash.set(b.hash.toLowerCase(), n)
   }
 
@@ -461,7 +466,7 @@ export class ForkCache {
         this.stats.hits++
       } else if (plan.kind === 'cache') {
         const sh = this.shard(plan.shard)
-        const hit = sh.map.get(plan.key) ?? (plan.alt ? this.shard(plan.alt.shard).map.get(plan.alt.key) : undefined)
+        const hit = sh.map.get(plan.key)
         let result: unknown
         let ok = hit !== undefined
         try {
@@ -497,35 +502,35 @@ export class ForkCache {
       const resolvers = new Map<number, (a: RpcAnswer) => void>()
       for (const t of fresh) if (t.plan.kind === 'cache') this.inflight.set(`${t.plan.shard}|${t.plan.key}`, new Promise<RpcAnswer>((r) => resolvers.set(t.i, r)))
       let answers: RpcAnswer[] = []
-      let failure = ''
       try {
         answers = await this.send(fresh.map((t, j) => ({ jsonrpc: '2.0', id: j, method: t.plan.call.method, params: t.plan.call.params })), deadline)
-      } catch (e) {
-        failure = e instanceof Error ? e.message : String(e)
-      }
+      } catch {}
       fresh.forEach((t, j) => {
         // By id, as text (some nodes send it back as a string), never by place.
         const a = answers.find((x) => String(x.id) === String(j))
-        let res: RpcAnswer = a ? { ...a, id: calls[t.i]!.id } : { jsonrpc: '2.0', id: calls[t.i]!.id, error: { code: -32603, message: `fork cache: the upstream is unavailable${failure ? ` (${failure})` : ''}` } }
-        // A block answered for another number than the one asked is an error, and is not kept.
-        const asked = t.plan.call.params?.[0]
-        const got = (res.result as { number?: string } | null | undefined)?.number
-        if (t.plan.call.method === 'eth_getBlockByNumber' && typeof asked === 'string' && NUM.test(asked) && res.result && (typeof got !== 'string' || Number(got) !== Number(asked))) res = { jsonrpc: '2.0', id: res.id, error: { code: -32603, message: `fork cache: the upstream answered block ${got} for block ${asked}` } }
-        out[t.i] = res
-        if (t.plan.kind === 'cache') {
-          const ok = !res.error && res.result !== undefined && res.result !== null && (t.plan.keep?.(res.result) ?? true)
-          if (ok) {
-            this.learn(t.plan.call.method, res.result)
-            this.checkCode(t.plan.call.method, t.plan.call.params, t.plan.shard, res.result)
-            try {
-              this.put(t.plan.shard, t.plan.key, t.plan.call.method, res.result)
-            } catch (e) {
-              console.error(`[fork-cache] could not keep an answer: ${e instanceof Error ? e.message : e}`)
-            }
-          } else this.note(t.plan.call.method)
-          this.inflight.delete(`${t.plan.shard}|${t.plan.key}`)
-          resolvers.get(t.i)?.(res)
-        } else this.note(t.plan.call.method)
+        let res: RpcAnswer = a ? { ...a, id: calls[t.i]!.id } : { jsonrpc: '2.0', id: calls[t.i]!.id, error: { code: -32603, message: 'fork cache: the upstream is unavailable' } }
+        try {
+          // A block answered for another number than the one asked is an error, and is not kept.
+          const asked = t.plan.call.params?.[0]
+          const got = (res.result as { number?: string } | null | undefined)?.number
+          if (t.plan.call.method === 'eth_getBlockByNumber' && typeof asked === 'string' && NUM.test(asked) && res.result && (typeof got !== 'string' || Number(got) !== Number(asked))) res = { jsonrpc: '2.0', id: res.id, error: { code: -32603, message: 'fork cache: the upstream answered another block than the one asked' } }
+          out[t.i] = res
+          if (t.plan.kind !== 'cache') return this.note(t.plan.call.method)
+          if (res.error || res.result === undefined || res.result === null || !(t.plan.keep?.(res.result) ?? true)) return this.note(t.plan.call.method)
+          this.learn(t.plan.call.method, res.result)
+          this.checkCode(t.plan.call.method, t.plan.call.params, t.plan.shard, res.result)
+          try {
+            this.put(t.plan.shard, t.plan.key, t.plan.call.method, res.result)
+          } catch (e) {
+            console.error(`[fork-cache] could not keep an answer: ${e instanceof Error ? e.message : e}`)
+          }
+        } finally {
+          // However the answer was handled, the call in flight is settled and removed.
+          if (t.plan.kind === 'cache') {
+            this.inflight.delete(`${t.plan.shard}|${t.plan.key}`)
+            resolvers.get(t.i)?.(res)
+          }
+        }
       })
     }
     await Promise.all(wait)

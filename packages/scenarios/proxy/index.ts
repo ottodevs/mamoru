@@ -1,7 +1,5 @@
 import type { Server } from 'bun'
-import { appendFileSync, mkdirSync } from 'node:fs'
-import { join } from 'node:path'
-import { cacheDir, cacheEnabled, CALL_DEADLINE_MS, DEFAULT_PIN_MAX_DAYS, EXIT_UPSTREAM_GAVE_UP, DEFAULT_UPSTREAM_CAP, ForkCache, offlineRefusal, spendRequest, stopProcess, wholeFromEnv, DEFAULT_MAX_MB, type CacheStats, type RpcAnswer, type RpcCall } from './fork-cache.ts'
+import { CALL_DEADLINE_MS, DEFAULT_MAX_MB, DEFAULT_PIN_MAX_DAYS, DEFAULT_UPSTREAM_CAP, EXIT_UPSTREAM_GAVE_UP, ForkCache, offlineRefusal, spendRequest, stopProcess, validBlock, wholeFromEnv, type CacheStats, type RpcAnswer, type RpcCall } from './fork-cache.ts'
 import { createEmulator, type Emulation, type Emulator, type Forward, type RpcMsg } from './emulate.ts'
 
 type JsonRpcRequest = { jsonrpc: '2.0'; id: unknown; method: string; params?: unknown[] }
@@ -10,14 +8,12 @@ const LOOPBACK = '127.0.0.1'
 
 /** The most one upstream request through the fork proxy may take before it is asked again. */
 export const UPSTREAM_TIMEOUT_MS = 30_000
-/** How long the fork proxy keeps asking again, for a rate limit or for no answer alike, before anvil gets the failure (under anvil's own 45 s). */
-export const RATE_LIMIT_WAIT_MS = CALL_DEADLINE_MS
-/** An error text that names a rate: only that one is asked again (-32005 alone is not one: some nodes use it for a result that is too big). */
-const RATE_TEXT = /\brate\b|rate.?limit|too many requests|throttl/i
+/** An error that names a rate (its text, or code 429): asked again until the deadline. -32005 alone is not one: some nodes use it for a result that is too big. */
+const isRate = (e: { code?: unknown; message?: unknown }) => e.code === 429 || /\brate\b|rate.?limit|too many requests|throttl/i.test(String(e.message ?? ''))
 
-export type ForkProxy = { url: string; requests: () => number; stop: () => void; /** The cache's counters (upstream calls, hits), when the cache is on. */ stats: () => CacheStats | undefined }
+export type ForkProxy = { url: string; requests: () => number; stop: () => void; /** The cache's counters (upstream calls, hits). */ stats: () => CacheStats }
 
-/** Takes the upstream's URL, host and key out of a text before it goes on (an error text, a body). */
+/** Takes the upstream's URL, host and key out of a text before it goes on (an error text). */
 export function scrub(text: string, upstream: string): string {
   const pieces = new Set<string>([upstream])
   try {
@@ -30,11 +26,12 @@ export function scrub(text: string, upstream: string): string {
 }
 
 /**
- * The upstream call of the fork cache and of pin.ts: one POST, a batch when there are several calls. The answer of EACH call comes
- * back with the id of that call (a call asked again after a rate limit is renumbered on the way; found by its id as text, never by place), as
- * its code and its message with the upstream taken out, nothing else. `guard` runs before every request that goes out, retries
- * included. All the rounds of a call keep within one `deadline`. An upstream that gives up (an HTTP failure, a rate that outlasts the
- * wait) stops the process with its own exit code, 89: not an answer a test that expects a refusal could take for one.
+ * The upstream call of the fork cache and of pin.ts: one POST, a batch when there are several calls. An answer is a JSON object that
+ * carries the id of its call (as text), and for a block read a block whose number, hash and timestamp are hex of the right form; the answer
+ * of EACH call comes back with the id of that call, as its result or as its code and its message with the upstream taken out, nothing else.
+ * Anything else (`id: null` from a gateway that limits before it reads the body, a batch with one missing, a body that is not an object, a
+ * rate error) is not an answer: the call is asked again until `deadline`, then the upstream has given up and the process stops with exit 89.
+ * `guard` runs before every request that goes out, retries included.
  */
 export function upstreamCall(upstream: string, guard?: () => void, onStop?: (line: string) => void): (calls: RpcCall[], deadline?: number) => Promise<RpcAnswer[]> {
   return async (calls, deadline = Date.now() + CALL_DEADLINE_MS) => {
@@ -45,23 +42,23 @@ export function upstreamCall(upstream: string, guard?: () => void, onStop?: (lin
       const body = pending.length === 1 ? { ...pending[0]!.c, id: 0 } : pending.map((p, j) => ({ ...p.c, id: j }))
       const res = await askUpstream(upstream, JSON.stringify(body), guard, deadline)
       if (res.status < 200 || res.status >= 300) gaveUp(`HTTP ${res.status}`)
-      let json: RpcAnswer | RpcAnswer[]
+      let json: unknown
       try {
-        json = JSON.parse(res.text) as RpcAnswer | RpcAnswer[]
-      } catch {
-        return gaveUp('no JSON in the answer')
-      }
-      const answers = Array.isArray(json) ? json : [json]
+        json = JSON.parse(res.text)
+      } catch {}
+      const answers = (Array.isArray(json) ? json : [json]).filter((x): x is RpcAnswer => !!x && typeof x === 'object' && x.id !== null && x.id !== undefined)
       const again: typeof pending = []
       pending.forEach((p, j) => {
         const a = answers.find((x) => String(x.id) === String(j))
-        if (a?.error && RATE_TEXT.test(a.error.message ?? '')) {
-          if (Date.now() >= deadline) gaveUp('a rate limit that outlasted the wait')
-          again.push(p)
-        } else out[p.i] = a ? (a.error ? { jsonrpc: '2.0', id: p.c.id, error: { code: a.error.code, message: scrub(String(a.error.message ?? ''), upstream) } } : { jsonrpc: '2.0', id: p.c.id, result: a.result }) : { jsonrpc: '2.0', id: p.c.id, error: { code: -32603, message: 'no answer from the upstream' } }
+        const block = p.c.method === 'eth_getBlockByNumber' || p.c.method === 'eth_getBlockByHash'
+        if (!a || (a.error && isRate(a.error)) || (block && !a.error && a.result !== null && !validBlock(a.result))) again.push(p)
+        else out[p.i] = a.error ? { jsonrpc: '2.0', id: p.c.id, error: { code: Number(a.error.code), message: scrub(String(a.error.message ?? ''), upstream) } } : { jsonrpc: '2.0', id: p.c.id, result: a.result }
       })
       pending = again
-      if (pending.length) await Bun.sleep(Math.min(2_000, 250 * (attempt + 1)))
+      if (pending.length) {
+        if (Date.now() >= deadline) gaveUp('no usable answer before the deadline')
+        await Bun.sleep(Math.min(2_000, 250 * (attempt + 1)))
+      }
     }
     return out
   }
@@ -92,48 +89,31 @@ async function askUpstream(upstream: string, body: string, guard?: () => void, d
  * Loopback proxy that anvil forks from. The upstream URL is read from the environment inside this process and never leaves it: not in
  * argv, not in logs, not in an error text, not in the URL that anvil receives. `envVar` has no default: unset, it stops and names it.
  *
- * With the fork cache on (the default; FORK_CACHE=0 turns it off) `latest` is the chain's pin and every read pinned to a block is kept on
- * disk (proxy/fork-cache.ts, otto/mamoru#650). `chainId` is the chain the suite forks: compared with the upstream's, and with the
- * upstream switched off (FORK_CACHE_OFFLINE=1: the first read that is not on disk stops the process, exit 87) the only way to know it.
+ * `latest` is the chain's pin and every read pinned to a block is kept on disk (proxy/fork-cache.ts, otto/mamoru#650). `chainId` is the
+ * chain the suite forks: compared with the upstream's (a different one stops the run, exit 88), and with the upstream switched off
+ * (FORK_CACHE_OFFLINE=1: the first read that is not on disk stops the process, exit 87) the only way to know it.
  * `newest: true` is for a suite whose fork clock has to be the wall clock's: it forks the head of the moment and keeps nothing.
  */
 export function startForkProxy(envVar = 'RPC_URL', opts: { newest?: boolean; chainId?: number } = {}): ForkProxy {
-  const offlineAsked = process.env.FORK_CACHE_OFFLINE === '1'
-  const refusal = offlineRefusal(offlineAsked, opts.newest, cacheEnabled())
+  if (process.env.FORK_CACHE !== undefined) stopProcess('[fork-cache] STOP: FORK_CACHE is gone (it delegated to a proxy with no cache): unset it; a suite that needs the head of the moment says `newest`', 87)
+  const offline = process.env.FORK_CACHE_OFFLINE === '1'
+  const refusal = offlineRefusal(offline, opts.newest)
   if (refusal) stopProcess(`[fork-cache] STOP: ${envVar}: ${refusal}`, 87)
-  const offline = offlineAsked
   const upstream = process.env[envVar]
   if (!upstream && !offline) throw new Error(`${envVar} is not set: name a node that is not one of the operators' (docs/process/rpc-providers.md)`)
   const label = process.env.FORK_CACHE_LABEL?.trim() || envVar
   const cap = wholeFromEnv('FORK_UPSTREAM_CAP') ?? DEFAULT_UPSTREAM_CAP
-  const guard = () => spendRequest(cap, label)
   let count = 0
-  const cache = cacheEnabled()
-    ? new ForkCache({
-        label,
-        offline,
-        newest: opts.newest,
-        expectChainId: opts.chainId,
-        maxMb: wholeFromEnv('FORK_CACHE_MAX_MB') ?? DEFAULT_MAX_MB,
-        pinMaxDays: wholeFromEnv('FORK_PIN_MAX_DAYS') ?? DEFAULT_PIN_MAX_DAYS,
-        call: upstreamCall(upstream as string, guard),
-      })
-    : undefined
-  // Without the cache (FORK_CACHE=0) the same counters are kept: every request is a request to the upstream.
-  const direct: CacheStats = { label: `${label} (direct)`, chainId: null, pin: null, received: 0, batches: 0, hits: 0, upstream: 0, stored: 0, uncacheable: 0, offlineMisses: 0, suspect: 0, passed: {}, asked: {} }
-  let directChain: Promise<void> | undefined
-  let flushed = false
-  const flush = () => {
-    if (flushed) return
-    flushed = true
-    if (cache) cache.flushStats()
-    else
-      try {
-        const dir = cacheDir()
-        mkdirSync(dir, { recursive: true })
-        appendFileSync(join(dir, 'stats.jsonl'), `${JSON.stringify({ ...direct, at: new Date().toISOString(), pid: process.pid })}\n`)
-      } catch {}
-  }
+  const cache = new ForkCache({
+    label,
+    offline,
+    newest: opts.newest,
+    expectChainId: opts.chainId,
+    maxMb: wholeFromEnv('FORK_CACHE_MAX_MB') ?? DEFAULT_MAX_MB,
+    pinMaxDays: wholeFromEnv('FORK_PIN_MAX_DAYS') ?? DEFAULT_PIN_MAX_DAYS,
+    call: upstreamCall(upstream as string, () => spendRequest(cap, label)),
+  })
+  const flush = () => cache.flushStats()
   process.on('exit', flush)
   const server: Server<undefined> = Bun.serve({
     hostname: LOOPBACK,
@@ -142,43 +122,29 @@ export function startForkProxy(envVar = 'RPC_URL', opts: { newest?: boolean; cha
     async fetch(req) {
       if (req.method !== 'POST') return new Response('method not allowed', { status: 405 })
       count++
-      const body = await req.text()
-      if (cache) {
-        let parsed: RpcCall | RpcCall[]
-        try {
-          parsed = JSON.parse(body) as RpcCall | RpcCall[]
-        } catch {
-          return new Response('bad json', { status: 400 })
-        }
-        const calls = Array.isArray(parsed) ? parsed : [parsed]
-        if (calls.length > 1) cache.stats.batches++
-        try {
-          const answers = await cache.answer(calls)
-          return Response.json(Array.isArray(parsed) ? answers : answers[0])
-        } catch (e) {
-          // One answer for each call, with its id, so a batch is never half answered.
-          const message = scrub(e instanceof Error ? e.message : 'fork cache failed', upstream ?? '')
-          const errors = calls.map((c) => ({ jsonrpc: '2.0', id: c.id ?? null, error: { code: -32603, message } }))
-          return Response.json(Array.isArray(parsed) ? errors : errors[0])
-        }
+      let parsed: RpcCall | RpcCall[]
+      try {
+        parsed = JSON.parse(await req.text()) as RpcCall | RpcCall[]
+      } catch {
+        return new Response('bad json', { status: 400 })
       }
-      directChain ??= (async () => {
-        if (!opts.chainId) return
-        const r = await askUpstream(upstream as string, JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'eth_chainId', params: [] }), guard)
-        const got = Number(BigInt(((JSON.parse(r.text) as { result?: string }).result ?? '0x0') as string))
-        if (got !== opts.chainId) stopProcess(`[fork-cache] STOP: ${envVar}: the upstream is chain ${got} and this suite forks chain ${opts.chainId}`, 88)
-      })()
-      await directChain
-      direct.received++
-      direct.upstream++
-      const res = await askUpstream(upstream as string, body, guard)
-      return new Response(scrub(res.text, upstream as string), { status: res.status, headers: { 'content-type': 'application/json' } })
+      const calls = Array.isArray(parsed) ? parsed : [parsed]
+      if (calls.length > 1) cache.stats.batches++
+      try {
+        const answers = await cache.answer(calls)
+        return Response.json(Array.isArray(parsed) ? answers : answers[0])
+      } catch (e) {
+        // One answer for each call, with its id, so a batch is never half answered.
+        const message = scrub(e instanceof Error ? e.message : 'fork cache failed', upstream ?? '')
+        const errors = calls.map((c) => ({ jsonrpc: '2.0', id: c.id ?? null, error: { code: -32603, message } }))
+        return Response.json(Array.isArray(parsed) ? errors : errors[0])
+      }
     },
   })
   return {
     url: `http://${LOOPBACK}:${server.port}/`,
     requests: () => count,
-    stats: () => cache?.stats,
+    stats: () => cache.stats,
     stop: () => {
       flush()
       process.off('exit', flush)

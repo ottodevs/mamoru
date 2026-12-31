@@ -227,13 +227,12 @@ describe('fork cache (otto/mamoru#650)', () => {
     expect(node.asked.length).toBe(0)
     await expect(make(dir, node, { offline: true, expectChainId: undefined }).answer([rd('eth_blockNumber', [])])).rejects.toThrow('which chain')
     await expect(make(mkdtempSync(join(tmpdir(), 'fc-')), node, { offline: true }).answer([rd('eth_blockNumber', [])])).rejects.toThrow('no pin')
-    expect(offlineRefusal(true, true, true)).toContain('newest')
-    expect(offlineRefusal(true, false, false)).toContain('FORK_CACHE=0')
-    expect(offlineRefusal(false, true, false)).toBeUndefined()
+    expect(offlineRefusal(true, true)).toContain('newest')
+    expect(offlineRefusal(false, true)).toBeUndefined()
   })
 
   test('the chain the suite expects is the upstream\'s', async () => {
-    await expect(make(pinned(), fakeNode(), { expectChainId: 1 }).answer([rd('eth_blockNumber', [])])).rejects.toThrow('forks chain 1')
+    await expect(make(pinned(), fakeNode(), { expectChainId: 1 }).answer([rd('eth_blockNumber', [])])).rejects.toThrow('not chain 1')
   })
 
   test('a pin the chain does not have stops the run; so does a block that says another hash for its number; an old pin warns and then stops', async () => {
@@ -294,7 +293,7 @@ describe('fork cache (otto/mamoru#650)', () => {
     node.call = async (calls, d) => (await wrong(calls, d)).map((a, i) => (calls[i]!.method === 'eth_getBlockByNumber' && calls[i]!.params![0] === '0x20' ? { ...a, result: { number: '0x21', hash: hashOf(0x21) } } : { ...a, id: String(a.id) }))
     const c = make(dir, node)
     const [r] = await c.answer([rd('eth_getBlockByNumber', ['0x20', false])])
-    expect(r!.error?.message).toContain('answered block 0x21 for block 0x20')
+    expect(r!.error?.message).toContain('another block than')
     await c.answer([rd('eth_getBlockByNumber', ['0x20', false])])
     expect(asked(node, 'eth_getBlockByNumber')).toBe(3) // the pin compare, and the wrong block twice: not kept
   })
@@ -338,7 +337,7 @@ describe('fork cache (otto/mamoru#650)', () => {
       chmodSync(folder(dir), 0o700)
     }
     expect(asked(node, 'eth_getStorageAt')).toBe(1)
-    writeFileSync(shardFile(dir, '1000'), `${JSON.stringify(['eth_getStorageAt', [ADDR, '0x6', '0x3e8']])}\tnull\n`)
+    writeFileSync(shardFile(dir, '1000'), `${JSON.stringify(['eth_getStorageAt', [ADDR, '0x6', '0x3e8']])}\tnull\r\n`)
     const later = fakeNode()
     await make(dir, later).answer([rd('eth_getStorageAt', [ADDR, '0x6', '0x3e8'])])
     expect(asked(later, 'eth_getStorageAt')).toBe(1)
@@ -360,19 +359,24 @@ describe('fork cache (otto/mamoru#650)', () => {
     expect(asked(node, 'eth_sendRawTransaction')).toBe(0)
   })
 
-  test('an upstream that gives up stops the process with its own code; an error goes on as its code and its message only', async () => {
+  test('an answer that does not carry the call\'s id is no answer: asked again, then the upstream has given up (exit 89), never an error for anvil', async () => {
     const lines: string[] = []
+    const stop = (l: string) => void lines.push(l)
+    let hits = 0
+    const once = Bun.serve({ port: 0, async fetch(req) { const b = (await req.json()) as RpcCall; hits++; return Response.json(hits === 1 ? { jsonrpc: '2.0', id: null, error: { code: -32005, message: 'rate' } } : { jsonrpc: '2.0', id: b.id, result: 'ok' }) } })
+    const always = Bun.serve({ port: 0, fetch: () => Response.json({ jsonrpc: '2.0', id: null, error: { code: 429, message: 'slow down' } }) })
+    const notObject = Bun.serve({ port: 0, fetch: () => Response.json(null) })
+    const badBlock = Bun.serve({ port: 0, async fetch(req) { const b = (await req.json()) as RpcCall; return Response.json({ jsonrpc: '2.0', id: b.id, result: { number: 'nope', hash: '0x1', timestamp: 7 } }) } })
     const down = Bun.serve({ port: 0, fetch: () => new Response('no', { status: 500 }) })
-    const limited = Bun.serve({ port: 0, fetch: () => Response.json({ jsonrpc: '2.0', id: 0, error: { code: -32005, message: 'rate limit exceeded' } }) })
     const odd = Bun.serve({ port: 0, fetch: () => Response.json({ jsonrpc: '2.0', id: 0, error: { code: -32000, message: 'nope', data: { url: 'https://secret.example/key' } } }) })
     try {
-      await expect(upstreamCall(`http://${down.url.host}/k`, undefined, (l) => void lines.push(l))([rd('x', [0])])).rejects.toThrow('gave up')
-      await expect(upstreamCall(`http://${limited.url.host}/k`, undefined, (l) => void lines.push(l))([rd('x', [0])], Date.now() - 1)).rejects.toThrow('rate limit that outlasted')
-      expect(lines.length).toBe(2)
-      const [r] = await upstreamCall(`http://${odd.url.host}/k`)([rd('x', [0])])
-      expect(r!.error).toEqual({ code: -32000, message: 'nope' })
+      expect((await upstreamCall(`http://${once.url.host}/k`)([rd('x', [0], 'a')]))[0]!.result).toBe('ok')
+      for (const server of [always, notObject, badBlock]) await expect(upstreamCall(`http://${server.url.host}/k`, undefined, stop)([rd(server === badBlock ? 'eth_getBlockByNumber' : 'x', ['0x1'])], Date.now() + 600)).rejects.toThrow('gave up')
+      await expect(upstreamCall(`http://${down.url.host}/k`, undefined, stop)([rd('x', [0])])).rejects.toThrow('gave up')
+      expect(lines.length).toBe(4)
+      expect((await upstreamCall(`http://${odd.url.host}/k`)([rd('x', [0])]))[0]!.error).toEqual({ code: -32000, message: 'nope' })
     } finally {
-      for (const x of [down, limited, odd]) x.stop(true)
+      for (const x of [once, always, notObject, badBlock, down, odd]) x.stop(true)
     }
   })
 

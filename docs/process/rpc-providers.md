@@ -257,11 +257,12 @@ QuickNode credits in 20 hours, 87 % `eth_getStorageAt` on Base). So every fork r
 - **Limits.** `FORK_UPSTREAM_CAP` (default 100000; 0 for none) counts every request that goes out of the process, retries included, for
   all its proxies together; at the limit the process stops with `[fork-cache] STOP: …`, exit 86, and its anvil with it. An upstream that gives up (an HTTP failure, a rate limit that outlasts the wait) stops it with exit 89, not an answer that a test expecting a refusal could take for one; a call, and the reads of a start before it, keep within one deadline of 40 s; an upstream's error goes on as its code and its message only. `FORK_CACHE_MAX_MB`
   (default 4096) is the size of the whole folder: past it nothing more is kept, said once; nothing is evicted. Every anvil that forks through the proxy has `--no-storage-caching`: anvil's own cache under `~/.foundry/cache` would keep what the proxy refused to. A cap, a size or an age
-  that is empty or not a whole number is refused. A rate limit is asked again, like a timeout, for up to 40 s in all; a JSON-RPC error is
-  taken for a rate limit only when its text says so. The text of an upstream's error has its URL, host and key taken out. `FORK_CACHE=0` is
-  the old direct proxy, with the cap, the counts and the chain compared. The limit is a safe integer; `pin.ts` goes through the same limit.
+  that is empty or not a whole number is refused. A rate limit (its text names a rate, or code 429) is asked again, like a timeout, for up to 40 s in all. An answer is a JSON object that carries the
+  id of its call, as text, and for a block a number, hash and timestamp that are hex of the right form: anything else (`id: null` from a
+  gateway that limits before it reads the body, a batch with one missing, a body that is not an object) is no answer and is asked again, then it is a give-up (exit 89), never an error handed to anvil. The text of an upstream's error has its URL, host and key taken out. The limit is a safe integer; `pin.ts` goes through the same limit. **`FORK_CACHE=0` is gone**, with the direct proxy it
+  delegated to: a run that sets `FORK_CACHE` at all stops (exit 87); a suite that needs the head of the moment says `newest`.
 - **Upstream switched off.** `FORK_CACHE_OFFLINE=1` never asks anyone: what is on disk is served, and the first read that is not stops the
-  process (exit 87) and says which. A suite that asks for the newest block, or `FORK_CACHE=0`, stops too with it. No variable with a
+  process (exit 87) and says which. A suite that asks for the newest block stops too with it. No variable with a
   URL is needed. The proxy stops its own children (the suite's anvil) when it stops the process; e2e-all also kills the whole group of a
   script that ends; if `pkill` is missing or fails it says so. A script that wants a URL before its proxy starts (its own check of the variable) needs one even with `FORK_CACHE_OFFLINE=1`: give it any value, nothing is asked.
 - **Counts.** Each proxy appends one line to `<folder>/stats.jsonl` when it ends: suite (`FORK_CACHE_LABEL`; the script name under `e2e-all`),

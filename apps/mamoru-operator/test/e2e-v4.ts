@@ -48,7 +48,7 @@ const anvilBin = Bun.which('anvil') ?? join(homedir(), '.foundry/bin/anvil')
 const portProbe = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
 const port = portProbe.port as number
 portProbe.stop(true)
-// Pinned to the Lab manifest's block (E2E_FORK_BLOCK to change it): anvil keeps that block's state cached, so the
+// Pinned to the Lab manifest's block (E2E_FORK_BLOCK to change it): the fork proxy keeps what that block's reads answered on disk (proxy/fork-cache.ts; anvil's own cache is off), so the
 // deploy's ring raise does not read thousands of cold slots through the public RPC. Anvil's own upstream throttle
 // (forkUpstreamArgs; FORK_CUPS changes it) and a 120 s upstream timeout: the ring raise's gas
 // estimate reads hundreds of cold slots in one request.

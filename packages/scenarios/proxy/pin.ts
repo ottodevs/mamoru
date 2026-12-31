@@ -1,7 +1,8 @@
-// Takes the pin of a chain: its upstream's `finalized` block, on Monad 500 blocks under it (otto/mamoru#650). Pins are made here and nowhere else.
+// Takes the pin of a chain (otto/mamoru#650): its upstream's `finalized` block, on Monad 500 blocks under it. Pins are made here and nowhere else.
 //   BASE_FORK_RPC_URL=<node> bun packages/scenarios/proxy/pin.ts BASE_FORK_RPC_URL      (one chain; name several variables for several)
-// The pin replaces the one on disk, and the folders of the old pins (`<dir>/<chain>/<hash>`) are removed. It fails, and changes
-// nothing, when the finalized block is the one already pinned. Without arguments it prints the pins on disk.
+// The block is read again by its number and must be the one asked for, with the hash it gave. What is kept for a pin lives in
+// `<dir>/<chain>/<first 16 hex digits of its hash>/`: the folders of the old pins are removed, the new one is made and `pin.json` is written
+// last. It fails, and changes nothing, when the block is the one already pinned. Without arguments it prints the pins on disk.
 import { mkdirSync, readdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { cacheDir, DEFAULT_UPSTREAM_CAP, pinFile, readPin, spendRequest, wholeFromEnv, writeAtomic, type Pin } from './fork-cache.ts'
@@ -25,12 +26,12 @@ if (names.length === 0) {
     let b = fin?.result as { number: string; hash: string; timestamp: string } | null | undefined
     if (!id?.result || !b) throw new Error(`${name}: the upstream did not give its chain id and its finalized block`)
     const chainId = Number(BigInt(id.result as string))
-    if (chainId === 143) {
-      // Monad's finalized block is two blocks old: a node a little behind does not have it yet, and does not have its state. Some hundreds under it.
-      const [under] = await call([{ jsonrpc: '2.0', id: 0, method: 'eth_getBlockByNumber', params: [`0x${(Number(b.number) - MONAD_BELOW_FINALIZED).toString(16)}`, false] }])
-      b = under?.result as typeof b
-      if (!b) throw new Error(`${name}: the upstream has no block ${MONAD_BELOW_FINALIZED} under its finalized block`)
-    }
+    // Monad's finalized block is two blocks old: a node a little behind does not have it yet, and does not have its state.
+    const want = chainId === 143 ? Number(b.number) - MONAD_BELOW_FINALIZED : Number(b.number)
+    const [again] = await call([{ jsonrpc: '2.0', id: 0, method: 'eth_getBlockByNumber', params: [`0x${want.toString(16)}`, false] }])
+    const c = again?.result as typeof b
+    if (!c || Number(c.number) !== want || (chainId !== 143 && c.hash.toLowerCase() !== b.hash.toLowerCase())) throw new Error(`${name}: the upstream did not give block ${want}, the one asked for`)
+    b = c
     const old = readPin(dir, chainId)
     if (old && old.hash.toLowerCase() === b.hash.toLowerCase()) {
       console.error(`${name}: chain ${chainId}: the pin did not change (finalized block ${old.number} is already the pin)`)
