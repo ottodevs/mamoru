@@ -170,14 +170,23 @@ async function homesKnown(db: Db): Promise<Map<string, string> | null> {
     return new Map(results.map((r) => [`${r.chain_id} ${r.safe}`, r.home_key]))
   } catch (e) {
     if (!missingSchema(e)) throw e
-    console.error('recovery-watch: recovery_requests_by_module.home_key is not there: whose is a Safe on Monad that follows a home is not kept')
-    return null
+    return noHomeKey(null)
   }
+}
+/** Said, and `known` is the answer. */
+function noHomeKey<T>(known: T): T {
+  console.error('recovery-watch: recovery_requests_by_module.home_key is not there: whose is a Safe on Monad that follows a home is not kept')
+  return known
 }
 
 /** Whether that Safe was found to be the one that follows this home. Its keys can have changed more than once since, and its owner is shown what waits there. */
 export async function watchedAsOf(db: Db, home: Pick<AccountRow, 'account_key'>, chainId: number, safe: string): Promise<boolean> {
-  return (await homesKnown(db))?.get(`${chainId} ${safe.toLowerCase()}`) === home.account_key
+  try {
+    return !!(await db.prepare('SELECT 1 AS found FROM recovery_requests_by_module WHERE chain_id = ? AND safe = ? AND home_key = ? LIMIT 1').bind(chainId, safe.toLowerCase(), home.account_key).first())
+  } catch (e) {
+    if (!missingSchema(e)) throw e
+    return noHomeKey(false)
+  }
 }
 
 /**

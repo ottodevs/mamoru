@@ -119,7 +119,7 @@ export async function cancelOf(m: Lib, api: ApiClient, accountKey: string, home:
 /**
  * `cancelOn`: the Base Safe's address when the viewer may act (the owner, not an /ops view): the account's requests have the cancel.
  * `requests` and `off` as `recoveryBand` gives them. Home keeps what was cancelled: it outlives this band, which goes when
- * nothing waits.
+ * nothing waits. Home mounts one for each account (its `key`), so what did not go through on one is not said on another.
  */
 export function RecoveryNotice({ requests, off, accountKey, cancelOn, onCancelled, onSecurity }: { requests: readonly RecoveryRequestView[]; off: readonly RecoveryRequestView[]; accountKey: string; cancelOn: Address | null; onCancelled: (r: RecoveryRequestView) => void; onSecurity: () => void }) {
   const api = useApi()

@@ -53,7 +53,10 @@ export type WatchedRecovery = {
   endedAt?: string
   /** The owners the Safe had while it waited (absent: an entry of a version that did not keep them). */
   owners?: string[]
-  /** The block it was last seen to wait in: the event of its end is after it. Absent: an entry of a version that did not keep it. */
+  /**
+   * The block it was last seen to wait in: the event of its end is after it. Absent: an entry of a version that did not keep it, or one that was
+   * read through one of several providers while no second one confirmed the block (otto/mamoru#652).
+   */
   waitedIn?: EndBlock
   /** The event that says how it ended. */
   endedIn?: EndEvent
@@ -184,6 +187,11 @@ export class RecoveryEvents {
     return Math.max(block - this.blocks(RECOVERY_EVENTS_MARGIN_S), 0)
   }
 
+  /** The same by the time of `to` alone, for a chain that never makes more blocks than `blocks` says: one provider's word on the time of another block could take it to the first one. */
+  surelyBefore(ms: number, to: { block: number; time: number }): number {
+    return this.margin(Math.max(to.block - this.blocks(Math.max(to.time - Math.floor(ms / 1000), 0)), 0))
+  }
+
   /** A block from before that time less the margin, looked for back from `to` by the time of what is there. */
   async before(ms: number, to: { block: number; time: number }): Promise<number> {
     let { block, time } = to
@@ -200,8 +208,9 @@ export class RecoveryEvents {
    * The end that `pick` finds in the events of a Safe on a module, up to the block `to`, or why none, with the events that were read. `of`: the request
    * it is for, and where it was last seen to wait. `from`: asked for when it starts. Asked again after it found one, which did not stay then, it goes on from a
    * little before that one; not for one of `denied`, which are left out: it goes on after the page it had read. `again`: one of those denied, each in its turn.
+   * `whole`: all of these blocks were read, and it is in none.
    */
-  async find(where: { module: Address; safe: Address; of: string; from: () => Promise<number>; to: number; denied?: readonly string[] }, pick: (events: readonly ModuleEvent[]) => RecoveryEnd | null): Promise<{ found: RecoveryEnd } | { why: string; events: readonly ModuleEvent[]; again?: string }> {
+  async find(where: { module: Address; safe: Address; of: string; from: () => Promise<number>; to: number; denied?: readonly string[] }, pick: (events: readonly ModuleEvent[]) => RecoveryEnd | null): Promise<{ found: RecoveryEnd } | { why: string; events: readonly ModuleEvent[]; again?: string; whole?: true }> {
     const key = `${where.safe} ${where.module} ${where.of}`
     let s = this.searches.get(key)
     if (!s) {
@@ -255,7 +264,7 @@ export class RecoveryEvents {
       if (end < where.to) continue
       s.lacks = 1
       s.whole ??= this.now()
-      return none(`no event of it in blocks ${s.from} to ${where.to}`, events)
+      return { ...none(`no event of it in blocks ${s.from} to ${where.to}`, events), whole: true }
     }
     return none(`no event of it in blocks ${s.from} to ${where.to}`)
   }
@@ -324,7 +333,7 @@ export const watchedModule = (e: Pick<WatchedRecovery, 'module'>): Address => ge
  * One read of one Safe, on one recovery module, against what the watch holds for it there. Pure: returns the entries to keep
  * and what changed, and `behind` when the read says less than what is known, so that a request it hides may wait. `ours` says whether a request on chain is the one the account's relayed record names. `waitOf`: the wait of a
  * module, in seconds, once its code was read; undefined before, or when it is not the pinned one. A date is put right once it is known.
- * `block`: the one it was made in, with its time in unix seconds. How a request that is gone ended is not for a read to say: it is
+ * `block`: the one it was made in, with its time in unix seconds; absent when that is one provider's word (otto/mamoru#652): an entry keeps the one it had. How a request that is gone ended is not for a read to say: it is
  * `ended` here, and its events tell. `stands`: the block of an entry's end was read just now and is the chain's. `lost`: the block an
  * entry was last seen to wait in was, and is not.
  */
@@ -374,6 +383,8 @@ export function stepWatch(
     const recoveryNonce = read.recoveryNonce.toString()
     const again = waits.status === 'ended' || !!waits.undone
     if (again || ours !== waits.ours || startedAt !== waits.startedAt || recoveryNonce !== waits.recoveryNonce || (seenIn && seenIn.hash !== waits.waitedIn?.hash) || !sameSet(read.owners, waits.owners ?? [])) {
+      // The block that it had is not the one of another nonce.
+      if (recoveryNonce !== waits.recoveryNonce) delete waits.waitedIn
       Object.assign(waits, { status: 'pending', ours, startedAt, recoveryNonce, owners: read.owners.map((o) => getAddress(o)), ...(seenIn ? { waitedIn: seenIn } : {}) })
       for (const k of ['endedAt', 'undone'] as const) delete waits[k]
       if (again) events.push({ kind: 'waits again', entry: { ...waits } })
@@ -398,8 +409,8 @@ export function stepWatch(
         return { next, events, changed: true }
       }
     }
+    for (const k of ['endedAt', 'endedIn', 'foundAt', 'final', 'after', 'waitedIn'] as const) delete was[k]
     Object.assign(was, { status: 'pending', recoveryNonce: read.recoveryNonce.toString(), ...(seenIn ? { waitedIn: seenIn } : {}) })
-    for (const k of ['endedAt', 'endedIn', 'foundAt', 'final', 'after'] as const) delete was[k]
     events.push({ kind: 'waits again', entry: { ...was } })
     return { next, events, changed: true }
   }

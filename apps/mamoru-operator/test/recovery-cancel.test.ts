@@ -807,7 +807,7 @@ describe("an owner's act ends the attempt in the same step (RC-27)", () => {
   })
 
   /** What ops is told of a stop that nothing is held for. */
-  const unheld = (l: string) => l.includes('got no answer and does not hold it') && l.includes('It can be an owner')
+  const unheld = (l: string) => l.includes('got no answer and does not hold it: others did in the last 2 hours') && l.includes('It can be an owner')
   /** An approval for Monad that nobody answers: whether it is held, and what ops was told. */
   const stops = async (w: World) => {
     w.line.down = false

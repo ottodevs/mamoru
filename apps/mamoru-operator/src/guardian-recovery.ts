@@ -1071,7 +1071,7 @@ export class GuardianRecoveryRelay {
    * is taken before two of them have it in a block that is final for them: the one just found, or one of those, in turns. `no`: they do not have the one
    * just found. `early`: it is not final for them yet, and has been so for less than RECOVERY_FINAL_LATE_MS: after that it is not known, as the rest.
    */
-  async endByEvents(search: RecoveryEvents, where: Parameters<RecoveryEvents['find']>[0], pick: Parameters<RecoveryEvents['find']>[1]): Promise<{ found: RecoveryEnd } | { why: string; events: readonly ModuleEvent[]; no?: RecoveryEnd; early?: true }> {
+  async endByEvents(search: RecoveryEvents, where: Parameters<RecoveryEvents['find']>[0], pick: Parameters<RecoveryEvents['find']>[1]): Promise<{ found: RecoveryEnd } | { why: string; events: readonly ModuleEvent[]; no?: RecoveryEnd; early?: true; whole?: true }> {
     const said = await search.find(where, pick)
     if (!where.denied) return said
     const key = `${where.safe} ${where.module} ${where.of}`
@@ -1079,7 +1079,7 @@ export class GuardianRecoveryRelay {
     search.early.delete(key)
     const no = 'found' in said ? said.found : undefined
     const tx = 'found' in said ? said.found.in.tx : said.again
-    const rest = 'found' in said ? { why: `two independent providers do not have the event of its end in block ${said.found.in.block}`, events: [] } : { why: said.why, events: said.events }
+    const rest = 'found' in said ? { why: `two independent providers do not have the event of its end in block ${said.found.in.block}`, events: [] } : said
     try {
       const found = tx && pick((await this.toldEvents(tx as Hex, BigInt(no?.in.block ?? 0))) ?? [])
       return found ? { found } : { ...rest, ...(no ? { no } : {}) }

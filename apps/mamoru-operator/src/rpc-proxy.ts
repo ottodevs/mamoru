@@ -479,6 +479,8 @@ export type RpcProxyOptions = {
   quotaResetDays?: Record<string, number>
   /** otto/mamoru#420: read weights by label or domain; default MAMORU_RPC_WEIGHTS (else 1 each). */
   weights?: Record<string, number>
+  /** otto/mamoru#652: these of the trusted ones start no read, whatever weight their domain has: a paid one of the same company keeps its own. */
+  spare?: readonly string[]
   /**
    * otto/mamoru#420: what is left of each provider's monthly budget, by domain, to weigh the read spread with. Default:
    * the budgets `metrics` counts (MAMORU_RPC_MONTHLY_BUDGET); null, or no metrics: the configured weights alone.
@@ -746,7 +748,9 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
   }
   /** otto/mamoru#420: each trusted provider's read weight, by its label first, then its domain; 1 when not named. */
   const weightTable = opts.weights ?? weightsFromEnv()
+  const spare = new Set((opts.spare ?? []).map(sameUrlKey))
   const weightOf = (url: string): number => {
+    if (spare.has(sameUrlKey(url))) return 0
     const label = labelOf(url).toLowerCase()
     return weightTable[label] ?? weightTable[domainOfLabel(label)] ?? 1
   }

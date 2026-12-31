@@ -12,7 +12,7 @@ import type { AccountRow } from '../../src/api/accounts/store.ts'
 import { memoryD1 } from './d1.ts'
 import { harness, ORIGIN, PASSKEY_A, PASSKEY_B, register, sessionCookie } from './helpers.ts'
 import { INFLIGHT_MAX_MS, type Alert, type Delivery } from '../../src/api/operator-link-watch.ts'
-import { alertPending, answerHealth, BLIND_AFTER_MS, claimCancelled, parseRecoveries, parseRecoveriesAnswer, pendingRecoveriesOfUser, runRecoveryWatch, storeRecoveries, watchHealth } from '../../src/api/recovery-watch.ts'
+import { alertPending, answerHealth, BLIND_AFTER_MS, claimCancelled, parseRecoveries, parseRecoveriesAnswer, pendingRecoveriesOfUser, runRecoveryWatch, storeRecoveries, watchedAsOf, watchHealth } from '../../src/api/recovery-watch.ts'
 import type { Env } from '../../src/api/env.ts'
 import type { OperatorFetch } from '../../src/api/yield-ledger.ts'
 
@@ -758,6 +758,33 @@ describe('the Safes besides the home (#652)', () => {
     } as typeof db
     await expect(pendingRecoveriesOfUser(broken, a.user_id)).rejects.toThrow('overloaded')
     await expect(storeRecoveries(broken, parsed(), T0)).rejects.toThrow('overloaded')
+  })
+
+  test('whether a Safe is the one that follows a home is asked of that Safe, and not of every row; and it is of that home alone', async () => {
+    const { db, a, b } = await two()
+    await run(db, { others: [said(1, [])], monad: [on143(a)] }, T0)
+    const { safe } = db.raw.query('SELECT safe FROM recovery_requests_by_module WHERE chain_id = 143').get() as { safe: string }
+    const asked: string[] = []
+    const one = {
+      ...db,
+      prepare: (sql: string) => {
+        asked.push(sql)
+        // As many rows as there are requests, on every network.
+        const all = async () => Promise.reject(new Error('every row'))
+        return { all, bind: (...of: never[]) => ({ all, first: () => db.prepare(sql).bind(...of).first() }) } as never
+      },
+    } as unknown as typeof db
+    const is = (home: AccountRow, chainId: number, at: string) => watchedAsOf(one, home, chainId, at)
+    expect([await is(a, 143, getAddress(safe)), await is(a, 143, safe), await is(b, 143, safe), await is(a, 1, safe), await is(a, 143, a.address)]).toEqual([true, true, false, false, false])
+    expect(asked.length).toBe(5)
+    // Without the column it is nobody's, and that is said; another failure is one.
+    db.raw.exec('ALTER TABLE recovery_requests_by_module DROP COLUMN home_key')
+    const err = spyOn(console, 'error').mockImplementation(() => {})
+    await expect(watchedAsOf(db, a, 143, safe)).resolves.toBe(false)
+    expect(err.mock.calls.length).toBe(1)
+    err.mockRestore()
+    const broken = { ...db, prepare: () => ({ bind: () => ({ first: async () => Promise.reject(new Error('D1_ERROR: overloaded')) }) }) } as unknown as typeof db
+    await expect(watchedAsOf(broken, a, 143, safe)).rejects.toThrow('overloaded')
   })
 
   test('whose it is is worked out once: the row of the home is not read again for it; and it is of a home on Base, whatever is kept there', async () => {

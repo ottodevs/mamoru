@@ -389,7 +389,7 @@ type WatchNet = {
   alone: boolean
   /** Its providers, when a pass can choose among them: then what one of them alone says of a new request is not taken. */
   nodes?: WatchNodes
-  /** Per account, module and request: when ops was told that one provider says that it waits and the others do not. In memory: nothing is compared with it. */
+  /** When ops was told of what one provider says and others do not, by account and module: it can say another thing each time. In memory: nothing is compared with it. */
   unsure: Map<string, number>
   /** The recovery modules whose code was read and is the pinned one, and what was reported of the others: not answered, or another code. */
   known: Set<Address>
@@ -408,9 +408,13 @@ const newWatchNet = (net: Omit<WatchNet, 'events' | 'known' | 'failed' | 'checke
 const WATCH_ASK_MS = 15_000
 /** How long until ops is told again of a request that only one provider says that waits. */
 const WATCH_UNSURE_AGAIN_MS = 24 * 60 * 60_000
+/** How many requests a pass looks at where none was known: one provider can say that one waits on every Safe, and all of them are asked about each. */
+const WATCH_NEW_MOST = 10
 
+/** A block that a read was made in, and its time in unix seconds. */
+type BlockTime = EndBlock & { time: number }
 /** What one pass of the watch found of a Safe, until it is told and kept. */
-type WatchPass = { net: WatchNet; acc: AccountState; tag: string; next: WatchedRecovery[]; changed: boolean; events: WatchEvent[]; against: string[]; deniedNow: Set<string>; reads: { read: GuardianRead; block?: EndBlock & { time: number } }[] }
+type WatchPass = { net: WatchNet; acc: AccountState; tag: string; next: WatchedRecovery[]; changed: boolean; events: WatchEvent[]; against: string[]; deniedNow: Set<string>; reads: { read: GuardianRead; block?: BlockTime }[] }
 /** How a request that is gone ended, or why that is not known. */
 type WatchEnd = { entry: WatchedRecovery } & (RecoveryEnd | { why: string; dropped?: boolean; early?: true })
 /** otto/mamoru#498: a backup add sent and still unsettled this long is alerted (once per boot); its lock stays. */
@@ -5688,6 +5692,15 @@ export class Operator {
   private async watchNet(net: WatchNet, now: () => number): Promise<void> {
     const [chainId, registry, client] = [net.chainId(), net.registry(), net.client()]
     if (!registry.recoveryModules.length) return
+    // Those to ask when what one says is not enough.
+    const nodes = net.soleNode() ? undefined : net.nodes
+    const headers = new Map<number, Promise<BlockTime | null>>()
+    const header = (n: WatchNodes, block: number) => {
+      const asked = headers.get(block) ?? this.headerByTwo(n, block)
+      headers.set(block, asked)
+      return asked
+    }
+    let news = 0
     let complete = await this.checkRecoveryModules(net)
     // otto/mamoru#607: the one-call check of every Safe with nothing pending, batched in Multicall3; what is missing from
     // the batch's answer is read on its own below, as before.
@@ -5737,10 +5750,12 @@ export class Operator {
           const { block, hash } = e.endedIn
           // The final number first: a header read before it could be of a block that was replaced before that height was final.
           const until = await finalNow().catch(() => null)
-          const there = await client.getBlock({ blockNumber: BigInt(block) }).then((b) => b.hash).catch(() => null)
+          const one = await client.getBlock({ blockNumber: BigInt(block) }).then((b) => b.hash).catch(() => null)
+          // otto/mamoru#652: one provider alone does not open an end again.
+          const there = nodes && one !== null && one !== hash ? ((await header(nodes, block))?.hash ?? null) : one
           if (there === null) {
             complete = false
-            logErr('[recovery-watch]', `${tag}: block ${block}, where the recovery on ${watchedModule(e)} ended, was not read`)
+            logErr('[recovery-watch]', `${tag}: block ${block}, where the recovery on ${watchedModule(e)} ended, ${one === null ? 'was not read' : 'is another one for one provider, and no two say which it is'}`)
             continue
           }
           if (there === hash) stands.add(key(e))
@@ -5759,17 +5774,27 @@ export class Operator {
           changed = true
         }
         const openOn = next.filter(openEntry).map(watchedModule)
-        const reads: { read: GuardianRead; block?: EndBlock & { time: number } }[] = []
+        const reads: { read: GuardianRead; block?: BlockTime }[] = []
         const modulesToRead = new Set([...openOn, ...(first?.waiting ?? []), ...(alone?.waiting ?? [])])
         // With one pending, its module is read in full whatever it holds now; a second request, on another module, is a request too.
         for (const module of modulesToRead) {
-          const { read: one, block } = await this.readInBlock(net, safe, module)
-          const read = await this.saidByTwo(net, acc, next, one, block, tag, now)
+          // One that is known is always read.
+          if (nodes && !openOn.includes(module) && ++news > WATCH_NEW_MOST) continue
+          const { read: one, block: at } = await this.readInBlock(net, safe, module)
+          const read = await this.saidByTwo(net, acc, next, one, at, tag, now)
+          // otto/mamoru#652: which block that was, and of when, is one provider's word too. The end of a request is looked for from there on: from one above
+          // the head it would never be found.
+          const seen = nodes && at && read.kind !== 'unread' ? await header(nodes, at.block) : null
+          const sure = !nodes ? at : seen && seen.hash === at?.hash && !old(seen.time) ? seen : undefined
+          // What others say, against it, was not read in that block.
+          const block = read === one ? sure : undefined
           if (read.kind === 'unread') {
             complete = false
             logErr('[recovery-watch]', `${tag}: the recovery on ${module} was not read: ${read.error}`)
-          } else if (old(block?.time)) complete = false
-          else net.checked.set(`${acc.accountKey} ${module}`, new Date(now()).toISOString())
+          } else if (old(sure?.time)) {
+            complete = false
+            if (nodes) logErr('[recovery-watch]', `${tag}: no two providers have block ${at?.block} as one of these last minutes: what waits is kept without it, and this pass does not count`)
+          } else net.checked.set(`${acc.accountKey} ${module}`, new Date(now()).toISOString())
           reads.push({ read, block })
         }
         if (!reads.length) {
@@ -5780,12 +5805,12 @@ export class Operator {
         const events: WatchEvent[] = []
         for (const { read, block } of reads) {
           const lost = new Set<string>()
-          if (read.kind === 'safe' && block) for (const e of next) if (openEntry(e) && isAddressEqual(watchedModule(e), read.module) && read.recoveryNonce < BigInt(e.recoveryNonce) && (await this.seenOffChain(net, e, block))) lost.add(key(e))
+          if (read.kind === 'safe') for (const e of next) if (openEntry(e) && isAddressEqual(watchedModule(e), read.module) && read.recoveryNonce < BigInt(e.recoveryNonce) && (await this.seenOffChain(net, e, block))) lost.add(key(e))
           const where: Parameters<typeof stepWatch>[2] = { chainId, safe, waitOf: (m) => (net.known.has(getAddress(m)) ? recoveryModulePin(m, registry)?.waitSeconds : undefined), nowMs: now(), ours: (r) => this.relayedRecovery(net, acc, r), block, stands: (e) => stands.has(key(e)), lost: (e) => lost.has(key(e)) }
           const step = stepWatch(next, read, where)
           if (step.behind) {
             complete = false
-            logErr('[recovery-watch]', `${tag}: block ${block?.block} says less of the recoveries on ${read.kind === 'safe' ? read.module : '?'} than what is known: nothing is taken from it`)
+            logErr('[recovery-watch]', `${tag}: ${block ? `block ${block.block}` : 'a read'} says less of the recoveries on ${read.kind === 'safe' ? read.module : '?'} than what is known: nothing is taken from it`)
           }
           next = step.next
           changed ||= step.changed
@@ -5806,6 +5831,11 @@ export class Operator {
         }
         await this.noteUnlinked(net, acc, batched.get(safe)?.owners, finalNow, tag, now).catch((e) => logErr(`[recovery-watch] ${tag}: the passkey that a recovery linked:`, e))
       }
+    }
+    if (nodes && news > WATCH_NEW_MOST) {
+      complete = false
+      nodes.notNext()
+      this.tellOnce(net, 'news', `a provider says that more than ${WATCH_NEW_MOST} recoveries wait on chain ${chainId} where none was known: the rest is not looked at, and the next pass begins with another one`, now)
     }
     // Each on its own: what was read of a Safe is told and kept, whatever fails in the search.
     for (const pass of gone) {
@@ -5877,7 +5907,7 @@ export class Operator {
     for (const [i, e] of p.next.entries()) {
       if (e.status !== 'ended') continue
       const of = p.reads.find((r) => r.read.kind === 'safe' && isAddressEqual(r.read.module, watchedModule(e)))
-      const end: WatchEnd = of?.block ? await this.recoveryEnd(p.net, e, of.block) : { why: 'the Safe was not read', entry: e }
+      const end: WatchEnd = of?.block ? await this.recoveryEnd(p.net, e, of.block) : { why: of ? 'the block that no longer has it is not known' : 'the Safe was not read', entry: e }
       if (end.entry !== e) Object.assign(p, { next: p.next.with(i, end.entry), changed: true })
       if ('why' in end && !end.dropped) {
         complete = false
@@ -5948,18 +5978,14 @@ export class Operator {
    * what later reads are compared with. Not confirmed: ops is told that one says so, nothing is kept, and the next pass asks again.
    */
   private async saidByTwo(net: WatchNet, acc: AccountState, known: readonly WatchedRecovery[], read: GuardianRead, block: EndBlock | undefined, tag: string, now: () => number): Promise<GuardianRead> {
-    if (!net.nodes || net.soleNode() || read.kind !== 'safe' || !block || !newToWatch(known, read)) return read
+    const nodes = net.nodes
+    if (!nodes || net.soleNode() || read.kind !== 'safe' || !block || !newToWatch(known, read)) return read
     const [relay, safe, module, word] = [net.relay(), getAddress(acc.ctx.address) as Address, read.module, requestWord(read)]
-    const once = (line: string) => {
-      const key = `${acc.accountKey} ${module} ${word}`
-      for (const [k, at] of net.unsure) if (now() - at >= WATCH_UNSURE_AGAIN_MS) net.unsure.delete(k)
-      if (!net.unsure.has(key)) logErr('[alert]', line)
-      net.unsure.set(key, net.unsure.get(key) ?? now())
-    }
-    let why: string
+    const about = `${acc.accountKey} ${module}`
+    let why = ''
     try {
       const said = await askWitnesses(
-        net.nodes.witnesses,
+        nodes.witnesses,
         async (client) => {
           const there = await relay.read(safe, block.hash as Hex, module, client)
           if (there.kind !== 'unread') return there
@@ -5973,17 +5999,38 @@ export class Operator {
       const answers = said.flatMap((s) => (s.answer ? [{ operator: s.operator, answer: s.answer }] : []))
       for (const w of new Set([word, ...answers.map((a) => requestWord(a.answer))])) {
         const { yes, no } = opinions(answers, (a) => requestWord(a.answer) === w)
-        if (!net.nodes.agreed(yes, no)) continue
+        if (!nodes.agreed(yes, no)) continue
         if (w === word) return read
-        once(`a provider says that a recovery waits on ${tag} chain ${net.chainId()} module ${shortAddress(module)}, and ${yes.length} others say another thing: they are believed`)
+        this.tellOnce(net, `${about} believed`, `a provider says that a recovery waits on ${tag} chain ${net.chainId()} module ${shortAddress(module)}, and ${yes.length} others say another thing: they are believed`, now)
         return yes[0]!.answer
       }
-      why = said.map((s) => `${s.operator}: ${!s.answer ? s.why : requestWord(s.answer) === word ? 'the same' : 'another thing'}`).join(', ')
+      // Who says what, for whoever looks: in lines of their own, for a long one is cut. Those with no name have one vote together.
+      for (const s of said) if (!s.answer) logErr(`[recovery-watch] ${tag}: ${s.operator}:`, s.why)
+      logErr(`[recovery-watch] ${tag}: whether a recovery waits on ${shortAddress(module)}:`, said.map((s) => `${s.operator}${nodes.named(s.operator) ? '' : ' (no name)'} ${!s.answer ? 'no answer' : requestWord(s.answer) === word ? 'yes' : 'no'}`).join(', '))
     } catch (e) {
-      why = e instanceof Error ? e.message.split('\n')[0]! : String(e)
+      why = `: ${e instanceof Error ? e.message.split('\n')[0]! : String(e)}`
     }
-    once(`no second operator confirms that a recovery waits on ${tag} chain ${net.chainId()} module ${shortAddress(module)}: its owner is not told, asked again each pass`)
-    return { kind: 'unread', error: `no second operator confirms that a recovery waits: ${why}` }
+    this.tellOnce(net, `${about} alone`, `no second operator confirms that a recovery waits on ${tag} chain ${net.chainId()} module ${shortAddress(module)}: its owner is not told, asked again each pass`, now)
+    return { kind: 'unread', error: `no second operator confirms that a recovery waits${why}` }
+  }
+
+  /** An alert of what one provider says, once a day. */
+  private tellOnce(net: WatchNet, about: string, line: string, now: () => number): void {
+    for (const [k, at] of net.unsure) if (now() - at >= WATCH_UNSURE_AGAIN_MS) net.unsure.delete(k)
+    if (net.unsure.has(about)) return
+    logErr('[alert]', line)
+    net.unsure.set(about, now())
+  }
+
+  /** otto/mamoru#652: the chain's block of that number, and its time, by two operators (`WatchNodes.agreed`). Null: not known. */
+  private async headerByTwo(nodes: WatchNodes, block: number): Promise<BlockTime | null> {
+    const said = await askWitnesses(nodes.witnesses, (client) => client.getBlock({ blockNumber: BigInt(block) }), { ms: WATCH_ASK_MS }).catch(() => [])
+    const answers = said.flatMap((s) => (s.answer?.hash ? [{ operator: s.operator, hash: s.answer.hash, time: Number(s.answer.timestamp) }] : []))
+    for (const { hash, time } of answers) {
+      const { yes, no } = opinions(answers, (a) => a.hash === hash && a.time === time)
+      if (nodes.agreed(yes, no)) return { block, hash, time }
+    }
+    return null
   }
 
   /** Whether two independent providers (`WatchNodes.agreed`), more than those that say it was, say that an entry was not there with its nonce in the block it was last seen in, or that this is not the chain's block. */
@@ -6007,7 +6054,7 @@ export class Operator {
   }
 
   /** What a Safe holds on a module, in the latest block and by its hash; asked twice, for the node of the second read can lack the block of the first. */
-  private async readInBlock(net: WatchNet, safe: Address, module: Address): Promise<{ read: GuardianRead; block?: EndBlock & { time: number } }> {
+  private async readInBlock(net: WatchNet, safe: Address, module: Address): Promise<{ read: GuardianRead; block?: BlockTime }> {
     for (let again = true; ; again = false) {
       try {
         const { number, hash, timestamp } = await net.client().getBlock()
@@ -6022,11 +6069,11 @@ export class Operator {
 
   /**
    * Whether what an entry was seen with, a nonce above the one of this later block, was of a block that is not the chain's any more. One
-   * that a version from before kept has no block: an hour of chain after it was seen, that nonce was never this chain's.
+   * that a version from before kept has no block: an hour of chain after it was seen, that nonce was never this chain's. No block now: not known.
    */
-  private async seenOffChain(net: WatchNet, e: WatchedRecovery, block: { time: number }): Promise<boolean> {
+  private async seenOffChain(net: WatchNet, e: WatchedRecovery, block: { time: number } | undefined): Promise<boolean> {
     if (net.nodes && !net.soleNode() && e.waitedIn) return this.deniedByTwo(net, net.nodes, e, e.waitedIn)
-    if (!e.waitedIn) return block.time * 1000 - Date.parse(e.firstSeenAt) >= RECOVERY_EVENTS_UNMARKED_S * 1000
+    if (!e.waitedIn) return !!block && block.time * 1000 - Date.parse(e.firstSeenAt) >= RECOVERY_EVENTS_UNMARKED_S * 1000
     const there = await net.client().getBlock({ blockNumber: BigInt(e.waitedIn.block) }).then((b) => b.hash).catch(() => null)
     return there !== null && there !== e.waitedIn.hash
   }
@@ -6036,10 +6083,17 @@ export class Operator {
    * no longer has it, or why they do not say. `dropped`: it never landed on this chain. `entry`: it, with the nonce and the block that two
    * independent providers say it landed with, when a version from before read another one.
    */
-  private async recoveryEnd(net: WatchNet, e: WatchedRecovery, block: EndBlock & { time: number }): Promise<WatchEnd> {
+  private async recoveryEnd(net: WatchNet, e: WatchedRecovery, block: BlockTime): Promise<WatchEnd> {
     const [module, safe, search, relay] = [watchedModule(e), getAddress(e.safe) as Address, net.events(), net.relay()]
-    const from = async () => (e.waitedIn ? search.margin(e.waitedIn.block) : search.before(Date.parse(e.firstSeenAt), block))
-    const said = await relay.endByEvents(search, { module, safe, of: `${e.executeAfter} ${e.waitedIn?.block}`, from, to: block.block, denied: e.denied }, (events) => endInEvents(e, events))
+    const several = !!net.nodes && !net.soleNode()
+    const look = (waitedIn?: EndBlock) => {
+      const seen = Date.parse(e.firstSeenAt)
+      const from = async () => (waitedIn ? search.margin(waitedIn.block) : several ? search.surelyBefore(seen, block) : search.before(seen, block))
+      return relay.endByEvents(search, { module, safe, of: `${e.executeAfter} ${waitedIn?.block}`, from, to: block.block, denied: e.denied }, (events) => endInEvents(e, events))
+    }
+    let said = await look(e.waitedIn)
+    // otto/mamoru#652: that it still waited there was the word of the provider of that pass, and it can have ended before.
+    if ('why' in said && said.whole && e.waitedIn && several) said = await look()
     if ('found' in said) return { ...said.found, entry: e }
     const { why, events, no, early } = said
     if (no) return { why, entry: { ...e, denied: alsoDenied(e.denied, no.in.tx) } }

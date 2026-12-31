@@ -93,8 +93,12 @@ Set in the operator env file, read at boot. Labels are host-free: the provider's
   each time. The same `eth_call` brings the time of its block, and one more than three minutes old gives its place to the next provider;
   with none newer the pass does not count. A new request, or one with a higher nonce, is kept and told to its owner once a second
   independent provider reads it at that block; while only one says it, ops is told so once a day and nothing is kept. What is kept and a
-  later read contradicts is asked again of two before it goes. One of the two has to be of an operator that `MAMORU_RPC_OPERATORS` names;
-  the other can be of a domain that nobody named, and two such are not enough, for one company can run both. Each start prints how many
+  later read contradicts is asked again of two before it goes. Each operator that `MAMORU_RPC_OPERATORS` names has one vote, and all the
+  domains that nobody named have one together, for one company can run them: it takes two votes, and more than those that say another
+  thing. By the same votes, while a request waits or how it ended is not known, the block of the read is asked of every provider (one
+  header each a pass): without two that have it, as one of these last minutes, the pass does not count and the request is kept with the
+  block it had. A pass looks at 10 requests where none was known; with more it does not count, ops is told once a day, and the next pass
+  begins with another provider. Each start prints how many
   named operators it has, and with none it says in an `[alert]` that no new recovery there is told to its owner: name one more than the l1
   provider's, so that this does not end with its quota. Nothing is signed or sent through it, and the end of a request still needs two of
   the named ones. A pass that cannot read is not a whole one: after 30 minutes without one the ops channel gets the card "Vigilancia de

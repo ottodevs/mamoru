@@ -19,6 +19,8 @@ export type WatchNode = {
 export class WatchNodes {
   private now: WatchNode
   private turn = 0
+  /** Whom the next pass asks after the others. */
+  private last?: WatchNode
   /** Reads through the provider of the pass, whichever it is: kept by what outlives a pass. */
   readonly client: PublicClient
   constructor(readonly all: readonly WatchNode[]) {
@@ -30,10 +32,18 @@ export class WatchNodes {
   /** Whom the next pass asks, one after the other until one will do: ours and then the public ones, and in each group another one begins each time. */
   order(): WatchNode[] {
     const turn = this.turn++
-    return [true, false].flatMap((ours) => {
+    const line = [true, false].flatMap((ours) => {
       const group = this.all.filter((n) => n.ours === ours)
       return group.map((_, i) => group[(turn + i) % group.length]!)
     })
+    const last = this.last
+    delete this.last
+    return last ? [...line.filter((n) => n !== last), last] : line
+  }
+
+  /** The next pass, and no other, begins with another one than this. */
+  notNext(): void {
+    this.last = this.now
   }
 
   /** Each one to be asked on its own. No name of an operator is a domain. */
@@ -46,12 +56,17 @@ export class WatchNodes {
     return [...new Set(this.all.flatMap((n) => (n.operator === null ? [] : [n.operator])))]
   }
 
+  named(operator: string): boolean {
+    return this.all.some((n) => n.operator === operator)
+  }
+
   /**
-   * Whether what `yes` say is taken: two of them, more than those who say another thing, and one at least of a named operator. Two that nobody named
-   * can be one company, or two doors to one node.
+   * Whether what `yes` say is taken: two votes at least, and more than those who say another thing have. A named operator has one. All those that nobody
+   * named have one together, on each side: they can be one company, or doors to one node. So it takes a named one, and they never outvote two of these.
    */
-  agreed(yes: readonly { operator: string }[], no: readonly unknown[]): boolean {
-    return yes.length >= WITNESSES_NEEDED && yes.length > no.length && yes.some((y) => this.operators.includes(y.operator))
+  agreed(yes: readonly { operator: string }[], no: readonly { operator: string }[]): boolean {
+    const votes = (list: readonly { operator: string }[]) => new Set(list.map(({ operator }) => (this.named(operator) ? operator : null))).size
+    return votes(yes) >= WITNESSES_NEEDED && votes(yes) > votes(no)
   }
 
   /** What is read from here on goes to that one first. */
@@ -76,8 +91,11 @@ export const watchLine = (nodes: WatchNodes, alone: boolean): { none: boolean; l
 
 type Ask = (method: string, params: unknown) => Promise<unknown>
 
-/** An error that is what the chain says, and not one of the provider. */
-const reverted = (e: unknown): boolean => (e as { code?: unknown }).code === 3 || (e as { data?: unknown }).data != null
+/** An error that is what the chain says, and not one of the provider: these come with data of their own too, on a quota. */
+const reverted = (e: unknown): boolean => {
+  const { code, data } = e as { code?: unknown; data?: unknown }
+  return code === 3 || (typeof data === 'string' && /^0x[0-9a-f]*$/i.test(data))
+}
 
 /**
  * The providers of the loopback proxy at `url`, whose names there are `labels`: its counters and the state of their quotas are the ones of every

@@ -31,7 +31,7 @@ import { BridgeOut, ETHEREUM_CHAIN_ID, L1_BUNDLER_TIMEOUT_MS, L1_HANDLE_OPS_GAS,
 import { L1Bundler, paymasterFromEnv } from './paymaster.ts'
 import { QuotaBook } from './quota.ts'
 import { historyCapFor } from './history-cap.ts'
-import { fallbacksFromEnv, HYPERSYNC_LABEL, L1_PUBLIC_FALLBACKS, isLoopback, labelProviders, registrableDomain, sameUrlKey, MONAD_PUBLIC_FALLBACKS, proveChain, routersFromEnv, startRpcProxy, trustedFromEnv, urlsFromEnv, weightsFromEnv, wrongChainCount, type RpcProxyOptions } from './rpc-proxy.ts'
+import { fallbacksFromEnv, HYPERSYNC_LABEL, L1_PUBLIC_FALLBACKS, isLoopback, labelProviders, registrableDomain, sameUrlKey, MONAD_PUBLIC_FALLBACKS, proveChain, routersFromEnv, startRpcProxy, trustedFromEnv, urlsFromEnv, wrongChainCount, type RpcProxyOptions } from './rpc-proxy.ts'
 import { hypersyncDead, hypersyncFromEnv, sharedLimiter } from './hypersync.ts'
 import { chainTailFromEnv } from './chain-tail.ts'
 import { startServer } from './server.ts'
@@ -762,7 +762,7 @@ export function ethereumWatchProxy(o: { upstream: string; trusted: readonly stri
   return startRpcProxy(upstream, {
     trusted: [...trusted, ...fallbacks],
     fallbacks: [],
-    weights: { ...weightsFromEnv(), ...Object.fromEntries(fallbacks.map((u) => [registrableDomain(new URL(u).hostname).toLowerCase(), 0])) },
+    spare: fallbacks,
     logRanges: {},
     chunkLogs: false,
     providerTimeoutMs: SIDE_PROVIDER_TIMEOUT_MS,

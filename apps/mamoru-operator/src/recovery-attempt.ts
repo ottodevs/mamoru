@@ -568,7 +568,7 @@ export class RecoveryAttempts {
     if (now < quietTo) {
       // Nobody waits for it, and it can be an owner's: somebody is to look. Once for each of these times, or whoever has a session writes the log.
       const id = `${a.id} ${p.chainId} quiet ${quietTo}`
-      if (!this.toldLong.has(id)) logErr('[alert]', `recovery on ${acc.accountKey.slice(0, 8)} ${shortAddress(acc.ctx.address)}: a stop on ${netOf(on.chainId)} got no answer and does not hold it: others did for ${HELD_MOST_MS / 3_600_000} hours, and it goes on. It can be an owner's`)
+      if (!this.toldLong.has(id)) logErr('[alert]', `recovery on ${acc.accountKey.slice(0, 8)} ${shortAddress(acc.ctx.address)}: a stop on ${netOf(on.chainId)} got no answer and does not hold it: others did in the last ${HELD_MOST_MS / 3_600_000} hours, and it goes on. It can be an owner's`)
       this.toldLong.add(id)
       return
     }
