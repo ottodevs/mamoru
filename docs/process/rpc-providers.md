@@ -207,3 +207,72 @@ failing provider is named by its place in the list and a fixed reason, never by 
 
 Put the new list with the same command. A provider whose plan ends (QuickNode's free period ends on
 1 January 2027) is removed from the list before that date; the notice keeps working on the other one.
+
+## Fork tests: one pinned block, a cache on disk, an upstream of their own
+
+The e2e scripts (`bun run e2e:smoke`) and the fork suites (`test/*-fork.test.ts`, the four `packages/account/**/*.fork.test.ts`)
+fork Base, Ethereum and Monad with anvil. Anvil asks its upstream for every account, slot and code it reads the first time, and a
+fork of the newest block starts at another block each run, so nothing it learnt is good for the next one (otto/mamoru#650: 14.3 M
+QuickNode credits in 20 hours, 87 % `eth_getStorageAt` on Base). So every fork reads through the fork proxy
+(`packages/scenarios/proxy/`, `startForkProxy`), which keeps what a suite reads on disk.
+
+- **One pinned block per chain.** `latest` is the pin: a block taken once from the upstream and kept in
+  `~/.cache/mamoru-forks/pins.json` until somebody replaces it (`FORK_PIN_REFRESH=1` for one run, `FORK_PIN_TTL_HOURS=24` to
+  renew it daily). It is **not** renewed by itself: the pins of the day the cache was filled stay the pins, so a run
+  weeks later starts from the same state and asks nobody. The Base scripts already start a few minutes behind the block of
+  the pin (`settledForkArgs`) and move the fork's clock to now (`catchUpClock`).
+- **What is kept.** A read pinned to a block number or hash: state (balance, nonce, code, storage, proof, `eth_call`), a block,
+  its receipts, a transaction, its receipt, and `eth_getLogs` over a bounded range under the pin. Never an error, never a
+  null (a block, receipt or transaction that is not there yet can exist later), never a read by `pending`, `safe` or
+  `finalized`, never a block above the pin. The three fee reads have no block and are the pin's. `anvil_*`, `eth_getAccountInfo`
+  and `eth_getBlockAccessList` are answered "no such method" without asking, as a provider does. One line per answer,
+  appended with one write (a crash leaves at most a torn last line, which is skipped); no URL and no key is written there.
+- **A suite that needs the newest block says so.** `startForkProxy(env, { newest: true })` forks the head of the moment, as
+  before, and keeps nothing on disk. `e2e-eth-convert`, `e2e-bridge-out` and `e2e-l1-userop` are those: their userOps and
+  deadlines are signed against the wall clock, and on a pin ten minutes old the move was refused
+  (`BRIDGE_SIMULATION`); on one an hour old the swap price was unavailable. They need an upstream every run.
+- **Limits.** `FORK_UPSTREAM_CAP` (default 100000 calls to the upstream in one process; 0 for none): when it is reached the
+  process stops with `[fork-cache] STOP: ...` and exit code 86, never silently. `FORK_CACHE_MAX_MB` (default 4096): over
+  it, the blocks no pin names are removed oldest first, and past that nothing more is kept (said once). `FORK_CACHE_DIR`
+  moves the folder. `FORK_CACHE=0` is the old direct proxy.
+- **Counts.** Each proxy appends one line to `~/.cache/mamoru-forks/stats.jsonl` when it stops: suite (`FORK_CACHE_LABEL`, the
+  script name under `e2e-all`), calls received, served from disk, asked of the upstream, and the methods it did not keep.
+  `FORK_CACHE_DEBUG=1` prints each miss.
+- **Upstream switched off.** `FORK_CACHE_OFFLINE=1` never asks anyone: what is on disk is served, the rest is an error that names
+  the read (`not on disk and the upstream is switched off`) and the first twenty are printed. No variable with a URL is needed.
+  A read at random addresses a run makes up (keys and salts are generated per run) is always new; the suites that do many
+  of them list them as misses.
+
+### Upstream of the forks
+
+Not one of the operator's: the operator's providers are Infura, dRPC, Alchemy and QuickNode, and its public fallbacks are
+`mainnet.base.org`, `base-rpc.publicnode.com`, `base.drpc.org`, `ethereum-rpc.publicnode.com`, `eth.drpc.org`,
+`public.blastapi.io`, `1rpc.io`, `rpc.mevblocker.io`, `rpc.monad.xyz`, `rpc2.monad.xyz`, `rpc3.monad.xyz`,
+`monad-mainnet.drpc.org` and `rpc.sentio.xyz` (`apps/mamoru-operator/src/rpc-proxy.ts`). The forks' upstream is the **Tenderly
+public gateway**, which needs no account or key:
+
+| Chain | Variable | Value |
+|---|---|---|
+| Base | `BASE_FORK_RPC_URL`, `E2E_RPC_URL` | `https://base.gateway.tenderly.co` |
+| Ethereum | `L1_RPC_URL`, `E2E_L1_RPC_URL` | `https://mainnet.gateway.tenderly.co` |
+| Monad | `MONAD_RPC_URL`, `MONAD_FORK_RPC_URL`, `E2E_MONAD_RPC_URL` | `https://monad.gateway.tenderly.co` |
+
+What it gives: free, no key, state served at least 200,000 blocks back on the three chains (checked 31 Dec 2026 with `eth_getCode`
+and `eth_getStorageAt`). That depth is why it fills the Ethereum and Monad caches: QuickNode's nodes for those two answered
+`state not available: historical state` for the pin once it was about half an hour old, and a fork that reads state the cache
+does not have yet then dies. What it does not: a rate above about 50 requests in one burst gets
+`-32005 rate limit exceeded` (the fork proxy asks again, up to 40 s, as it does for a 429), and its quota is not published, so
+the cap above is the guard. A free Tenderly account would give a key with a higher rate; none was created for this. A second, equally keyless fallback for Base and Ethereum is the Nodies gateway
+(`base-pokt.nodies.app`, `eth-pokt.nodies.app`): checked the same day, no Monad. Paid plans and extra free accounts of a
+provider are not used for forks.
+
+### Running them after the plan ended
+
+```sh
+export FORK_CACHE_LABEL=...            # optional: names the suite in stats.jsonl
+# with the cache filled and no upstream at all
+FORK_CACHE_OFFLINE=1 bun run e2e:smoke --policy        # the three newest-block scripts need an upstream, see above
+# with the free upstream, for what is not on disk
+E2E_RPC_URL=https://base.gateway.tenderly.co E2E_L1_RPC_URL=https://mainnet.gateway.tenderly.co \
+  E2E_MONAD_RPC_URL=https://monad.gateway.tenderly.co E2E_JOBS=3 bun run e2e:smoke --policy
+```

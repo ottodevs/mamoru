@@ -80,6 +80,10 @@ export async function startFork(chain: ForkChain, ownId = false) {
     await rpc('evm_increaseTime', [`0x${seconds.toString(16)}`])
     await rpc('evm_mine')
   }
+  // A fork of the day's pin starts with the pin's clock, and the code under test reads the wall clock (the age of a request, a
+  // deadline). Moves the fork to now, as the e2e scripts do (`catchUpClock`, otto/mamoru#650). A fork of the head is left alone.
+  const behind = Math.floor(Date.now() / 1000) - Number((await pc.getBlock()).timestamp)
+  if (behind > 0) await warp(behind)
   /** An account as onboarding creates it: the passkey the one owner and, with `file`, the file the guardian inside the setup. */
   const createAccount = async (passkey: SoftwarePasskey, salt: bigint, file?: Address): Promise<Address> => {
     const call = createProxyCall(accountSetup([address('SafeWebAuthnSharedSigner', registry)], salt, webAuthnSigner(passkey.x, passkey.y, registry), registry, [], file), registry)
