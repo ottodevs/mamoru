@@ -227,10 +227,19 @@ QuickNode credits in 20 hours, 87 % `eth_getStorageAt` on Base). So every fork r
   `finalized`, never a block above the pin. The three fee reads have no block and are the pin's. `anvil_*`, `eth_getAccountInfo`
   and `eth_getBlockAccessList` are answered "no such method" without asking, as a provider does. One line per answer,
   appended with one write (a crash leaves at most a torn last line, which is skipped); no URL and no key is written there.
+- **How old a pin may be.** Measured on 31 Dec 2026 on pins from one hour to 46 hours old. Fine, with the fork's clock moved to
+  now (`catchUpClock` in the e2e scripts, and in `recovery-fork-world.ts` for the recovery forks): the Base e2e scripts
+  (`armed`, `fork`, `v4`, `guard-history`), every `*-fork.test.ts` and the four `packages/account` fork suites. Without that move
+  `guardian-team-fork` fails on a pin an hour old (a request's age is read against the wall clock). Not fine, so they say so
+  (below): the Ethereum scripts that sign a userOp against the wall clock (`BRIDGE_SIMULATION` on a pin ten minutes old,
+  `CONVERT_PRICE_UNAVAILABLE` on one an hour old) and the Ethereum fork of `approving-signer-fork` (Chainlink's ETH/USD must be
+  minutes old).
 - **A suite that needs the newest block says so.** `startForkProxy(env, { newest: true })` forks the head of the moment, as
-  before, and keeps nothing on disk. `e2e-eth-convert`, `e2e-bridge-out` and `e2e-l1-userop` are those: their userOps and
-  deadlines are signed against the wall clock, and on a pin ten minutes old the move was refused
-  (`BRIDGE_SIMULATION`); on one an hour old the swap price was unavailable. They need an upstream every run.
+  before, and keeps nothing on disk. `e2e-eth-convert`, `e2e-bridge-out`, `e2e-l1-userop` and the Ethereum describe of
+  `approving-signer-fork` are those: they need an upstream every run. Two more depend on the chain's own history, not on the
+  pin: `e2e-monad-fork` forks the manifest's block 119355280, which only an archive node serves (the public `rpc.monad.xyz`,
+  its own default; once filled it needs nobody), and `e2e-rpc-count` fails on any upstream (no pinned owner holds 3 to 40
+  positions any more; not a cache matter).
 - **Limits.** `FORK_UPSTREAM_CAP` (default 100000 calls to the upstream in one process; 0 for none): when it is reached the
   process stops with `[fork-cache] STOP: ...` and exit code 86, never silently. `FORK_CACHE_MAX_MB` (default 4096): over
   it, the blocks no pin names are removed oldest first, and past that nothing more is kept (said once). `FORK_CACHE_DIR`
@@ -240,8 +249,13 @@ QuickNode credits in 20 hours, 87 % `eth_getStorageAt` on Base). So every fork r
   `FORK_CACHE_DEBUG=1` prints each miss.
 - **Upstream switched off.** `FORK_CACHE_OFFLINE=1` never asks anyone: what is on disk is served, the rest is an error that names
   the read (`not on disk and the upstream is switched off`) and the first twenty are printed. No variable with a URL is needed.
-  A read at random addresses a run makes up (keys and salts are generated per run) is always new; the suites that do many
-  of them list them as misses.
+- **A second run is cheaper, not free.** What a run makes up is new each time: the accounts and salts it creates, the signatures and deadlines it computes from the wall
+  clock (and the storage slots keyed by their hashes), and the blocks it reads at `head - n` of its own local chain, whose head
+  moves by a few blocks from run to run. So a run asks the upstream for what no run asked before. The fork test suites make little
+  of that and, run two or three times, settle at a few percent of their first run's requests (some at under 1 %); the e2e scripts
+  (`depth`, `hold`, `multipool`, `overcap`, `v4`, `v5`, `fork`, `armed`...) make a lot, and keep asking for a third to nearly all
+  of what they asked the first time, whatever the cache holds. With the upstream switched off, a suite passes when it reads only
+  what an earlier run read; one that does not stops on the first read that is not on disk and prints which.
 
 ### Upstream of the forks
 
@@ -262,17 +276,27 @@ and `eth_getStorageAt`). That depth is why it fills the Ethereum and Monad cache
 `state not available: historical state` for the pin once it was about half an hour old, and a fork that reads state the cache
 does not have yet then dies. What it does not: a rate above about 50 requests in one burst gets
 `-32005 rate limit exceeded` (the fork proxy asks again, up to 40 s, as it does for a 429), and its quota is not published, so
-the cap above is the guard. A free Tenderly account would give a key with a higher rate; none was created for this. A second, equally keyless fallback for Base and Ethereum is the Nodies gateway
-(`base-pokt.nodies.app`, `eth-pokt.nodies.app`): checked the same day, no Monad. Paid plans and extra free accounts of a
+the cap above is the guard. A free Tenderly account would give a key with a higher rate; none was created for this. A second
+keyless fallback for Base and Ethereum is the Nodies gateway (`base-pokt.nodies.app`, `eth-pokt.nodies.app`; no Monad). Paid plans and extra free accounts of a
 provider are not used for forks.
 
-### Running them after the plan ended
+### Running them after QuickNode
 
 ```sh
-export FORK_CACHE_LABEL=...            # optional: names the suite in stats.jsonl
-# with the cache filled and no upstream at all
-FORK_CACHE_OFFLINE=1 bun run e2e:smoke --policy        # the three newest-block scripts need an upstream, see above
-# with the free upstream, for what is not on disk
+# the smoke set, free upstream for what the cache does not have
 E2E_RPC_URL=https://base.gateway.tenderly.co E2E_L1_RPC_URL=https://mainnet.gateway.tenderly.co \
   E2E_MONAD_RPC_URL=https://monad.gateway.tenderly.co E2E_JOBS=3 bun run e2e:smoke --policy
+
+# a recovery fork suite, one file per process (the same for every file; the switches are in the table of the test's header)
+cd apps/mamoru-operator
+BASE_FORK_RPC_URL=https://base.gateway.tenderly.co L1_RPC_URL=https://mainnet.gateway.tenderly.co \
+  MONAD_RPC_URL=https://monad.gateway.tenderly.co E2E_L1_RPC_URL=https://mainnet.gateway.tenderly.co \
+  MAMORU_GUARDIAN_FORK=1 MAMORU_BACKUP_OWNER_FORK=1 MAMORU_APPROVING_SIGNER_FORK=1 MAMORU_GUARDIAN_RECOVERY_FORK=1 \
+  bun test --timeout 600000 test/guardian-team-fork.test.ts
+
+# the same with no upstream at all: what is on disk is served, the first read that is not stops the suite and is named
+FORK_CACHE_OFFLINE=1 MAMORU_GUARDIAN_FORK=1 bun test --timeout 600000 test/remote-guardian-fork.test.ts
 ```
+
+`FORK_CACHE_LABEL=<name>` names the run in `stats.jsonl`. To count what a run asked: `jq -c '{label,upstream,hits}' ~/.cache/mamoru-forks/stats.jsonl | tail`.
+Running a suite two or three times with an upstream before the plan ends is what fills it.
