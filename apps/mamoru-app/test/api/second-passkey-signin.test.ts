@@ -426,6 +426,7 @@ describe('RCS-72: an account whose signers never changed signs in as it did befo
     w.second(K2, other)
     w.recovery(K3, other)
     run(w, "INSERT INTO recovery_requests (chain_id, safe, execute_after, account_key, started_at, new_owners, status, first_seen_at, updated_at) VALUES (8453, ?, 1, ?, 1, '[]', 'pending', 'x', 'x')", WALLET, other)
+    run(w, "INSERT INTO recovery_requests_by_module (chain_id, safe, module, execute_after, account_key, started_at, new_owners, status, first_seen_at, updated_at) VALUES (8453, ?, '0x01', 1, ?, 1, '[]', 'pending', 'x', 'x')", WALLET, other)
     expect((await w.signIn(K1)).status).toBe(200)
   })
 
@@ -438,7 +439,8 @@ describe('RCS-72: an account whose signers never changed signs in as it did befo
     'a second passkey alone': (w) => (w.second(), run(w, 'DELETE FROM account_owner_sets')),
     'a removal that was prepared': (w) => run(w, "INSERT INTO account_owner_removals (account_key, owner, owners_before, state, named_at, updated_at) VALUES (?, ?, '[]', 'named', 'x', 'x')", w.id.accountKey, WALLET),
     'a recovery that named its new passkey': (w) => w.recovery(K2),
-    'a recovery seen on chain': (w) => run(w, "INSERT INTO recovery_requests (chain_id, safe, execute_after, account_key, started_at, new_owners, status, first_seen_at, updated_at) VALUES (8453, ?, 1, ?, 1, '[]', 'pending', 'x', 'x')", w.address.toLowerCase(), w.id.accountKey),
+    'a recovery that an earlier Worker saw on chain': (w) => run(w, "INSERT INTO recovery_requests (chain_id, safe, execute_after, account_key, started_at, new_owners, status, first_seen_at, updated_at) VALUES (8453, ?, 1, ?, 1, '[]', 'pending', 'x', 'x')", w.address.toLowerCase(), w.id.accountKey),
+    'a recovery seen on chain': (w) => run(w, "INSERT INTO recovery_requests_by_module (chain_id, safe, module, execute_after, account_key, started_at, new_owners, status, first_seen_at, updated_at) VALUES (8453, ?, '0x01', 1, ?, 1, '[]', 'pending', 'x', 'x')", w.address.toLowerCase(), w.id.accountKey),
     'owners that a reader saw change': (w) => run(w, 'UPDATE accounts SET session_owners = ?', JSON.stringify(lower(SHARED, WALLET))),
   }
   for (const [what, change] of Object.entries(CHANGES))
