@@ -156,13 +156,14 @@ export const NOTHING: Known = { came: 0n, saved: 0n, paid: 0n, bought: {}, sold:
 /**
  * SP-06: what the prices alone can have made of an account since the last read.
  * - `still`: with what it held then, if nothing moved until now.
- * - `atOnce`: with what it holds now, if it all moved at once, before them. `plain`: the same in money, not as a part of the account.
+ * - `atOnce`: with what it holds now, if it all moved at once, before them. `off`: what the account is over or under that, in the same
+ *   parts of it: with a harvest beside them there was less to fall.
  * - `least`: the least of every order there can have been. A movement may have come before the prices or after, so a fall was of what
  *   it held at any moment, over the smallest account it can have been then, and a rise of the least it held, over the largest.
  * While it holds the same they are one. A pool that had no price then moved nothing: its first one is no rise. `others`: the pools
  * hold less than the engine had left in them, or rose by more than that did, so not only the engine moved something.
  */
-export function pricedSince(last: StopBook['last'], obs: Observation, prices: StopPrices, known: Known, policy: PolicyVersion): { still: bigint; atOnce: bigint; plain: bigint; least: bigint; others: boolean } {
+export function pricedSince(last: StopBook['last'], obs: Observation, prices: StopPrices, known: Known, policy: PolicyVersion): { still: bigint; atOnce: bigint; off: bigint; least: bigint; others: boolean } {
   const was = BigInt(last.value)
   const now = Object.fromEntries(Object.keys(last.prices).map((k) => [k, prices[k]!]))
   // The cash (idle, in the vaults, in fees not collected yet), and the rest, which has a price.
@@ -190,15 +191,17 @@ export function pricedSince(last: StopBook['last'], obs: Observation, prices: St
   // What came in may be in the pools already.
   const left = max(0n, b.calm - known.came)
   // The largest account it can have been, what it is now and what it was then, with what has its first price now.
-  const [full, held] = [stopWorthAt(obs, prices, policy) - b.by + known.saved, stopWorthAt(then, prices, policy) - a.by]
-  const atOnce = on(b.by, b.by < 0n ? b.risk + left : full)
+  const own = stopWorthAt(obs, prices, policy) + known.saved
+  const [full, held] = [own - b.by, stopWorthAt(then, prices, policy) - a.by]
+  const base = b.by < 0n ? b.risk + left : full
+  const atOnce = on(b.by, base)
   // The smallest one with `x` in the pools: that and the cash of now, less what those of `x` that are gone would pay for, if they were
   // sold after the prices moved. No more than it was less what was paid out, for what came in may have come after. No less than what
   // the prices moved of it, nor than the dust of an emptied one, where a unit of rounding would be a fall.
   const small = (x: typeof a) => [x.core, DEFAULT_MIN_ENTRY, min(was - known.paid, x.risk + left - max(0n, x.risk + x.by - (b.risk + b.by)))].reduce(max)
   // What it sold missed a rise, at most all of it: more than it held then is something that came in.
   const ways = [b, c, { ...a, by: max(0n, d.by) }].map((x) => on(x.by, x.by < 0n ? small(x) : max(held + known.came, full)))
-  return { still: was + a.by, atOnce, plain: was + b.by, least: ways.reduce(min), others: (c.rest !== d.rest && b.rest + slack < net) || b.by > max(0n, c.by + d.by - a.by) + slack }
+  return { still: was + a.by, atOnce, off: on(own - known.came - was, base) - atOnce, least: ways.reduce(min), others: (c.rest !== d.rest && b.rest + slack < net) || b.by > max(0n, c.by + d.by - a.by) + slack }
 }
 
 /**
@@ -209,16 +212,16 @@ export function pricedSince(last: StopBook['last'], obs: Observation, prices: St
  * it. Under it, money went out, whatever took it: a withdrawal, a fee, what a swap cost. None is ever a fall. Over it, up to the slack,
  * it is a gain, and more is money that came in. Beside something that is known to have moved there is no gain.
  *
- * `by.engine`: the account's own operations moved it at once, so `atOnce` is what the prices did, and what is off it in money (`plain`),
- * up to the slack, is what they cost. More than that is something else that moved, and the least counts. So it does with an operation of
- * the owner beside them, and when it is not sure (`by.unsure`): a review in between did not count, so what the engine did then may have
- * come after the prices moved; or what came in may be what the engine sold for.
+ * `by.engine`: the account's own operations moved it at once, so `atOnce` is what the prices did, and what is `off` it, up to the slack,
+ * is what they cost. More than that is something else that moved, and the least counts. So it does with an operation of the owner beside
+ * them, and when it is not sure (`by.unsure`): a review in between did not count, so what the engine did then may have come after the
+ * prices moved; or what came in may be what the engine sold for.
  */
 export function flowSince(last: StopBook['last'], obs: Observation, value: bigint, prices: StopPrices, known: Known, by: { owner: boolean; engine: boolean; unsure: boolean }, policy: PolicyVersion): bigint {
-  const { atOnce, plain, least, others } = pricedSince(last, obs, prices, known, policy)
+  const { atOnce, off, least, others } = pricedSince(last, obs, prices, known, policy)
   const slack = gainSlackOf(BigInt(last.value))
   const own = value - known.came + known.saved
-  const traded = by.engine && !by.unsure && !by.owner && !others && own >= plain - slack && own <= plain + slack
+  const traded = by.engine && !by.unsure && !by.owner && !others && off >= -slack && off <= slack
   const from = traded ? atOnce : least
   const money = by.owner || known.came !== 0n || known.saved !== 0n || own < from || own > from + slack
   return money ? value - from : 0n

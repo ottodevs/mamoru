@@ -96,8 +96,8 @@ It uses the sessions already signed: it only asks for less of what the policy al
     operation of the engine those 0.5 % are at the prices of before: what somebody sent then rose with the pools, or makes less of a
     fall, by as much of the 0.5 % as the prices moved.
   - **The account's own operations are never a loss.** The engine decides them on a read that counts and they land at once, before the
-    prices move. So what the prices did is what they did to what it holds now, and what is off that in money, up to the same slack, is
-    what the operations cost. The least counts, as for anybody's, when more than that is off it, when the pools hold less than the engine had
+    prices move. So what the prices did is what they did to what it holds now, and what is off that, up to the same slack, is what the
+    operations cost. Both are parts of the account that was left: a harvest beside them leaves less to fall. The least counts, as for anybody's, when more than that is off it, when the pools hold less than the engine had
     left in them or rose by more than that did, when an operation of the owner is beside it, when a review in between did not count (what the engine did then may have
     come after the fall), and when USDC came in beside one whose hash nobody has yet: that may be what it sold for. One that reverted
     moved nothing. One still on its way counts for the interval it was sent in, and one of a later block than the read for the next.
