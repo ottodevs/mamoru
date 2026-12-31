@@ -127,7 +127,7 @@ export function signerStatus(base: GuardianStatusJson): GuardianStatusJson {
   const passkeys = owners.filter((o) => w.kinds[o] === 'passkey')
   const on = (chain: number) => ({ chainId: chain, passkeys: [{ owner: FIRST, credentialId: 'Zml4dHVyZQ' }, ...w.safes[chain]!.owners.flatMap((o) => (w.recorded[o] ? [{ owner: o, credentialId: w.recorded[o] }] : []))] })
   const ready = (o: string) => !!w.recorded[o] && Object.values(w.safes).every((s) => s.owners.includes(o))
-  return { ...base, owners, methods: { signing: owners.length, recovery: 0, ok: owners.length > 1 }, ownerKinds: w.kinds, unusableOwners: passkeys.filter((o) => !ready(o)), ...(Object.keys(w.recorded).length ? { passkeysOn: Object.keys(w.safes).map(Number).sort((a, b) => b - a).map(on) } : {}) } as GuardianStatusJson
+  return { ...base, owners, methods: { signing: owners.length, recovery: base.guardians?.length ?? 0, ok: owners.length > 1 || !!base.guardians?.length }, ownerKinds: w.kinds, unusableOwners: passkeys.filter((o) => !ready(o)), ...(Object.keys(w.recorded).length ? { passkeysOn: Object.keys(w.safes).map(Number).sort((a, b) => b - a).map(on) } : {}) } as GuardianStatusJson
 }
 
 export const signerWorld: Partial<ApiClient> = {
