@@ -231,24 +231,27 @@ function records(accountKey: string, now: number): (Kept & { token: string })[] 
   }
 }
 /** Writes the record of `token`, or deletes it. One that another tab sent since is that tab's: only the end of the change takes it (`over`). */
-function record(accountKey: string, token: string, k: Omit<Kept, 'page'> | null, over = false): void {
+function record(accountKey: string, token: string, k: Omit<Kept, 'page'> | null, over = false): boolean {
   const key = recordKey(accountKey, token)
   const had = read(key)
-  if (!over && had?.sent && had.page !== PAGE && alive(had, Date.now())) return
-  write(key, k && { ...k, page: PAGE })
+  if (!over && had?.sent && had.page !== PAGE && alive(had, Date.now())) return true
+  return write(key, k && { ...k, page: PAGE })
 }
-function write(key: string, k: Kept | null): void {
+/** Whether this browser keeps it. */
+function write(key: string, k: Kept | null): boolean {
   try {
     if (k) localStorage.setItem(key, JSON.stringify(k))
     else localStorage.removeItem(key)
+    return true
   } catch {
     // Storage off: it goes on while the page stays open.
+    return false
   }
 }
 /** What a reload needs of the run as it is now. */
-function keep(d: RunDeps, id: number, more: Pick<Kept, 'prepared' | 'sent'> = {}): void {
+function keep(d: RunDeps, id: number, more: Pick<Kept, 'prepared' | 'sent'> = {}): boolean {
   const run = current(d, id)
-  if (run?.who) record(d.accountKey, run.token, { op: run.op, kind: run.kind, who: run.who, since: more.sent ? Date.now() : run.since, ...(run.second ? { second: run.second } : {}), ...(more.sent && run.given?.length ? { next: run.given } : {}), ...more })
+  return !!run?.who && record(d.accountKey, run.token, { op: run.op, kind: run.kind, who: run.who, since: more.sent ? Date.now() : run.since, ...(run.second ? { second: run.second } : {}), ...(more.sent && run.given?.length ? { next: run.given } : {}), ...more })
 }
 /** The approval of `chain` is not needed any more, or is not good: it goes, here and in the record. */
 function forget(d: RunDeps, id: number, chain: number): void {
@@ -258,7 +261,7 @@ function forget(d: RunDeps, id: number, chain: number): void {
   put(keyOf(d), { ...run, given: others(run.given) })
   // Out of what is there now: another tab of the same run may have deleted more.
   const had = read(recordKey(d.accountKey, run.token))
-  if (had?.next) write(recordKey(d.accountKey, run.token), { ...had, next: others(had.next) })
+  if (had?.next?.some((g) => g.chainId === chain)) write(recordKey(d.accountKey, run.token), { ...had, next: others(had.next) })
 }
 /** The approval of `chain`, while it may still be used: in its time, however long the page slept, and not deleted by another tab. */
 function usable(d: RunDeps, id: number, chain: number): Given | 'over' | undefined {
@@ -319,12 +322,12 @@ const readNetworks = (d: RunDeps): Promise<SignerNetworks | null> => limited(d.a
 // ---- start and resume --------------------------------------------------------------------------------------------------------
 
 const chainsOf = (n: SignerNetworks | undefined): Pick<SignerRun, 'chains' | 'known'> => ({ chains: [BASE, ...(n?.networks.map((x) => x.chainId) ?? [])], known: !!n })
-/** The networks as they are after Base has the change: which of them have it, and the first one that does not say so. */
-/** The networks as they were read, with those that this run asks for or has an approval of: only the network itself says that it needs none. */
+/** The networks as they were read, with those that this run already has: a read can leave one out, and only the network itself says that it needs none. */
 function withLines(run: SignerRun, n: SignerNetworks): Pick<SignerRun, 'chains' | 'known'> {
   const { chains, known } = chainsOf(n)
-  return { chains: [...chains, ...run.chains.filter((c) => !chains.includes(c) && (!run.known || c === run.at || !!givenFor(run, c)))], known }
+  return { chains: [...new Set([...chains, ...run.chains, ...(run.given ?? []).map((g) => g.chainId)])], known }
 }
+/** The networks as they are after Base has the change: which of them have it, and the first one that does not say so. */
 const standOf = (n: SignerNetworks): Pick<SignerRun, 'chains' | 'known' | 'fresh' | 'done'> => ({ ...chainsOf(n), fresh: true, done: [BASE, ...n.networks.filter((x) => x.state === 'in-sync').map((x) => x.chainId)] })
 /** A network that still needs the last change, or that is running it: the change is half way. */
 const halfWay = (n: SignerNetworks) => n.networks.find((x) => x.state === 'behind' || x.state === 'behind-remove' || x.state === 'pending')
@@ -371,7 +374,8 @@ export function resumeRun(d: RunDeps, networks: SignerNetworks, stranded: Pendin
   const left = halfWay(networks)
   const has = (who: string) => !!signer?.onBase && isIt(who, signer.address)
   const begin = (run: Pick<SignerRun, 'op' | 'kind' | 'at' | 'work'> & Partial<SignerRun>, k: (Kept & { token: string }) | undefined, go: boolean) => {
-    put(keyOf(d), { id: ++ids, ...chainsOf(networks), done: [], doing: 'tap', since: k?.since ?? now, token: k?.token ?? newToken(), ...(k?.second ? { second: k.second } : {}), ...(k?.sent && k.next?.length ? { given: k.next, sent: k.since, stored: true } : {}), ...run })
+    const next: SignerRun = { id: ++ids, ...chainsOf(networks), done: [], doing: 'tap', since: k?.since ?? now, token: k?.token ?? newToken(), ...(k?.second ? { second: k.second } : {}), ...(k?.sent && k.next?.length ? { given: k.next, sent: k.since, stored: true } : {}), ...run }
+    put(keyOf(d), { ...next, ...withLines(next, networks) })
     // Its record is of this page from here on; one that was sent stays of the page that waits for its answer.
     if (k && !k.sent) record(d.accountKey, k.token, k)
     if (go) press(d)
@@ -389,6 +393,10 @@ export function resumeRun(d: RunDeps, networks: SignerNetworks, stranded: Pendin
     const stand = standOf(networks)
     return begin({ op, kind: op === 'add' && isIt(who, signer?.address) ? signer!.kind : 'wallet', ...(who ? { who } : {}), ...(op === 'remove' ? { short: true as const } : {}), ...stand, at: nextOf(stand) ?? left.chainId, work: { do: 'look' } }, all.find((k) => k.op === op && isIt(k.who, who)), true)
   }
+  // Every network that was read has it, and one that it was approved for is not among them: that one is asked.
+  const listed = (chain: number) => networks.networks.some((n) => n.chainId === chain)
+  const owed = all.find((k) => k.op === 'add' && k.sent && has(k.who) && k.next?.some((g) => !listed(g.chainId)))
+  if (owed) return begin({ op: 'add', kind: owed.kind, who: owed.who, ...standOf(networks), at: owed.next!.find((g) => !listed(g.chainId))!.chainId, work: { do: 'look' } }, owed, true)
   const k = all.find((x) => x.op === 'add' && !x.sent && !has(x.who))
   // The rest was seen on the account since: nothing of it is left to do.
   for (const x of all) if (x.op === 'remove' || has(x.who)) record(d.accountKey, x.token, null, true)
@@ -496,7 +504,7 @@ async function go(d: RunDeps, run: SignerRun, note?: string): Promise<void> {
         return void to({ doing: 'tap', work: redo, error: says(e) })
       }
       to({ at: BASE, doing: 'tap', work: { do: 'add', ready, redo }, ...lines(d, id, ready.prepared) })
-      return keep(d, id, { prepared: ready.prepared })
+      return void keep(d, id, { prepared: ready.prepared })
     }
     case 'wallet': {
       to({ at: 'create', doing: 'prompt' })
@@ -509,7 +517,7 @@ async function go(d: RunDeps, run: SignerRun, note?: string): Promise<void> {
         throw e
       }
       to({ at: BASE, doing: 'tap', who: ready.backup, work: { do: 'add', ready, redo: work }, ...lines(d, id, ready.prepared) })
-      return keep(d, id, { prepared: ready.prepared })
+      return void keep(d, id, { prepared: ready.prepared })
     }
     case 'add':
     case 'remove': {
@@ -530,8 +538,7 @@ async function go(d: RunDeps, run: SignerRun, note?: string): Promise<void> {
       const onSigned = () => {
         signed = true
         to({ at: BASE, doing: 'network', work, given, handed: 0, sent: Date.now(), fresh: false, unsure: false })
-        keep(d, id, { sent: true })
-        to({ stored: !!read(recordKey(accountKey, run.token))?.next })
+        to({ stored: keep(d, id, { sent: true }) })
         // Read again while Base confirms, so it costs no wait: another Safe may have been made since the list was read.
         void reread(d, id)
       }

@@ -178,7 +178,7 @@ function withNext<R extends { text: string }>(r: R, next: readonly unknown[] = [
 }
 
 /** What an operator or an error answered with, for a log: a state of these or a code (`BACKUP_BUSY`), and nothing else that it may hold. */
-const word = (v: unknown): string | undefined => (typeof v === 'string' && (['sign', 'pending', 'done', 'in-sync', 'none', 'Error', 'TypeError', 'TimeoutError', 'AbortError'].includes(v) || /^[A-Z]+(_[A-Z]+)+$/.test(v)) ? v : undefined)
+const word = (v: unknown): string | undefined => (typeof v === 'string' && (['sign', 'pending', 'done', 'in-sync', 'none', 'Error', 'TypeError', 'TimeoutError', 'AbortError'].includes(v) || /^(?=.{3,40}$)[A-Z]+(_[A-Z]+)+$/.test(v)) ? v : undefined)
 
 /** A following Safe as the Worker reads it: deployed with these owners and this nonce, no code at the address, or not read. */
 export type FollowerRead = { kind: 'safe'; owners: Address[]; nonce: bigint } | { kind: 'none' } | { kind: 'unread' }

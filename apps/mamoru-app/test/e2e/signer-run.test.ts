@@ -1130,6 +1130,50 @@ describe('#676: every network approved in a row', () => {
     expect([w.run().at, runEnd(w.run())]).toEqual(['end', 'Passkey added on Base and Monad.'])
   })
 
+  test('the networks read while Base confirms leave out one with no approval yet: it is asked before the end', async () => {
+    const w = world({}, () => nets({}, signer))
+    w.remove(nets({ 143: 'in-sync' }))
+    await w.go()
+    await w.go()
+    await tick(20)
+    expect([w.run().chains, w.run().at, w.calls.includes('ask 143')]).toEqual([[BASE, 143], 143, true])
+    // One that says that it has no Safe is not in the list any more.
+    const v = world({ 'ask 143': () => ({ state: 'none' }) }, () => nets({}, signer))
+    v.remove(nets({ 143: 'in-sync' }))
+    await v.go()
+    await v.go()
+    await tick(20)
+    expect([v.run().chains, v.run().at]).toEqual([[BASE], 'end'])
+  })
+
+  test('the page reloaded, and the networks read leave out one that was approved: it is asked, and only its answer ends it', async () => {
+    const kept = (...chains: number[]) => JSON.stringify({ op: 'add', kind: 'passkey', who: NEW, since: Date.now(), page: 'before', sent: true, next: chains.map((c) => ({ chainId: c, safeTxHash: `0x${c}` })) })
+    // The only one, and one beside another that is behind.
+    for (const [read, chains] of [[nets({}, signer), [143]], [nets({ 1: 'behind' }, signer), [143, 1]]] as const) {
+      const w = world({}, () => read)
+      store.set(`mamoru.signerRun.${w.deps.accountKey}.t1`, kept(...chains))
+      expect(resumeRun(w.deps, read, null)).toBe(true)
+      await tick(20)
+      expect([w.run().at, said(w).filter((c) => c.startsWith('send')).sort(), store.size]).toEqual(['end', chains.map((c) => `send ${c}`).sort(), 0])
+    }
+    // All of them are listed and in step: nothing is left, and nothing is shown.
+    const v = world({}, () => nets({ 143: 'in-sync' }, signer))
+    store.set(`mamoru.signerRun.${v.deps.accountKey}.t1`, kept(143))
+    expect([resumeRun(v.deps, nets({ 143: 'in-sync' }, signer), null), store.size]).toEqual([false, 0])
+  })
+
+  test('signed out in another tab: a network that ends here does not bring the record back', async () => {
+    let hold = () => {}
+    const w = world({ 'approve 8453': (signed) => (signed(), new Promise((r) => (hold = () => r({ state: 'done', next: [143] })))) }, looks({ 143: 'behind' }), [143])
+    await toBase(w, nets({ 143: 'in-sync' }))
+    await w.go()
+    expect(w.record()).toHaveLength(1)
+    store.clear()
+    hold()
+    await tick()
+    expect([w.run().done, w.record()]).toEqual([[BASE], []])
+  })
+
   test('before another change is approved, nothing given for an earlier one is left in this browser', async () => {
     const w = world({}, undefined, [])
     const key = `mamoru.signerRun.${w.deps.accountKey}.old`

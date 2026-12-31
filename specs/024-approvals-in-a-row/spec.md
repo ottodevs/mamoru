@@ -68,8 +68,9 @@ own send: it says "Mamoru is sending it to Monad", and after a time "Mamoru is c
 - **AR-11.** The browser's copy: it is sent only when the Worker's read has the change on Base; deleted when Base did not take
   it, when that network has it, before any other owner change is signed, on log out, and after 30 minutes. Its time and
   the record are looked at right before it goes: a page that slept past it, or whose copy another tab deleted, asks anew. What
-  one tab deletes does not come back from another; two that write in the same instant can leave one behind, which these checks and
-  the hash (AR-18) still refuse.
+  one tab deletes does not come back from another, except when two write in the same instant. One left like that can still go only
+  within its 30 minutes, in a session of that account, while Base has that same change and that Safe has not moved: it does
+  what the person approved and Base already did, and nothing else.
 - **AR-12.** The answer of the submit on Base names the networks whose approval is on its way (`next: [143]`), so the panel shows
   them as confirming and does not ask for them again. `/backup-owner/networks` can say `behind` for them until their hold is
   `sent`.
@@ -93,6 +94,8 @@ own send: it says "Mamoru is sending it to Monad", and after a time "Mamoru is c
   the copy is deleted, and the person is asked for the new approval with the reason beside it. Refused because the Worker began
   to send it a moment before (`BACKUP_NOT_NAMED`): the copy stays, and it is waited for. A network ends only when it is in step
   with a set on Base that has this change (`owners` of `/backup-owner/networks`): in step with a set from before it is not the end.
+  A list that leaves out a network of the run, also after a reload, does not end it either: that one is asked, and only its own
+  answer (it has the change, or it has no Safe) takes it off.
 - **AR-19.** A send of the Worker that the operator does not answer keeps the hold as `sent`, is in the log as not answered, and is
   not sent again while the operator may have it (#675, FOLLOW_AGAIN_MS).
 
