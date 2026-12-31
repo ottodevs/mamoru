@@ -350,7 +350,10 @@ describe('#594: removing a signer (Worker)', () => {
     const o = await w.owner()
     expect((await o.post('/signers/remove/prepare', { owner: wallet })).status).toBe(200)
     w.answer((c) => (c.path === '/backup-owner' ? { status: 503, body: { error: 'pending', code: 'BACKUP_PENDING' } } : null))
-    expect(await code(await o.post('/signers/remove', sig('p1')))).toEqual([503, 'BACKUP_PENDING'])
+    expect(await json(await o.post('/signers/remove', sig('p1')))).toEqual({ error: 'pending', code: 'BACKUP_PENDING' })
+    // no answer from the operator either: it may not have arrived
+    w.answer((c) => (c.path === '/backup-owner' ? { status: 504, body: 'a gateway' } : null))
+    expect(await json(await o.post('/signers/remove', sig('p1')))).toMatchObject({ code: 'BACKUP_PENDING', unsure: true })
     expect(w.removal()).toEqual([{ owner: wallet, state: 'named' }])
     // it lands later
     w.chain.base = { owners: [wallet2, SIGNER], nonce: 4n }
@@ -391,6 +394,22 @@ describe('#594: removing a signer (Worker)', () => {
       await o.post('/backup-owner/follow', { chainId: 143 })
       expect(w.removal()).toEqual([{ owner: wallet2, state: 'done' }])
     })
+  })
+
+  test('otto/mamoru#675: an approval for Monad goes out on the owners of Base in the order of its providers, not on one that is behind', async () => {
+    const w = world()
+    w.chain.base = { owners: [wallet2, wallet, SIGNER], nonce: 3n }
+    w.chain.monad = { owners: [wallet2, wallet, SIGNER], nonce: 7n }
+    const o = await w.owner({ monad: true })
+    expect((await o.post('/signers/remove/prepare', { owner: wallet })).status).toBe(200)
+    expect((await o.post('/signers/remove', sig('p1'))).status).toBe(200)
+    const f = (await json(await o.post('/backup-owner/follow', { chainId: 143 }))) as { prepared: { prepareId: string; safeTxHash: Hex } }
+    // Base moved on since, and only its second provider still has the set that was confirmed.
+    w.chain.base = { owners: [SIGNER], nonce: 5n }
+    Object.assign(w.home, { slow: OWNERS_NEXT_MS + 100, behind: [wallet2, SIGNER] })
+    const sent = w.seen.length
+    expect(await code(await o.post('/backup-owner/follow/submit', { chainId: 143, ...signed(f.prepared) }))).toEqual([503, 'BACKUP_OWNERS_UNSETTLED'])
+    expect(w.seen.slice(sent).filter((c) => c.path === '/backup-owner')).toEqual([])
   })
 
   test('the recovery file: refused while it is the only way back; removed once a second signer is on', async () => {

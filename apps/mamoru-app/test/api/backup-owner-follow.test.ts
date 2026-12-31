@@ -567,11 +567,36 @@ describe('#675: a change that was sent, until its Safe runs it', () => {
     expect(w.holds()).toEqual(HOLD('released'))
   })
 
-  test('the steps take the final read only for a network with one that was sent', async () => {
+  test('the steps take the final read only for a network whose hold may have run', async () => {
     const { w, o } = await ready()
     const finals = () => w.asked.filter((a) => a.block === '0x100').length
     await o.networks()
     expect(finals()).toBe(0)
+  })
+
+  // Its hold is `prepared` again by then, and the first approval can still land.
+  test('approved again after no answer, or refused then: the first one that lands is pending in the steps until the final block has it', async () => {
+    for (const refused of [false, true]) {
+      const { w, o, submit } = await ready()
+      w.answer((c) => (c.path === '/backup-owner' ? { status: 504, body: 'a gateway' } : null))
+      await submit()
+      w.answer(null)
+      w.clock.now = new Date(w.clock.now.getTime() + FOLLOW_AGAIN_MS)
+      const second = await approvalFor(await o.post('/follow', { chainId: 143 }))
+      if (refused) {
+        w.answer((c) => (c.path === '/backup-owner' ? { status: 502, body: { error: 'no', code: 'BACKUP_SEND_FAILED' } } : null))
+        expect(await code(await o.post('/follow/submit', { chainId: 143, ...second }))).toEqual([502, 'BACKUP_SEND_FAILED'])
+      }
+      expect(w.holds()).toEqual(HOLD('prepared'))
+      // Nothing of it on that Safe: it is behind, and can be approved.
+      expect(await networkOf(await o.networks())).toEqual({ chainId: 143, state: 'behind', adds: backupKey.address })
+      w.chain.monad = { owners: [backupKey.address, SIGNER], nonce: 8n }
+      w.final.monad = { owners: [SIGNER], nonce: 7n }
+      expect(await networkOf(await o.networks())).toEqual({ chainId: 143, state: 'pending', adds: backupKey.address })
+      expect(await json(await o.post('/follow', { chainId: 143 }))).toEqual({ state: 'pending', chainId: 143 })
+      delete w.final.monad
+      expect(await networkOf(await o.networks())).toEqual({ chainId: 143, state: 'in-sync' })
+    }
   })
 
   test('refused by the operator before it sent anything: the hold can be approved again, for every such code', async () => {
@@ -586,11 +611,11 @@ describe('#675: a change that was sent, until its Safe runs it', () => {
     }
   })
 
-  test('any other answer may have been sent: pending, and the hold stays', async () => {
-    for (const [status, body] of [[503, { error: 'sent', code: 'BACKUP_PENDING' }], [409, { error: 'one is under way', code: 'BACKUP_PENDING' }], [500, { error: 'no', code: 'OPERATOR_ERROR' }], [503, { error: 'no', code: 'SOMETHING_NEW' }], [502, 'a gateway'], [503, 'a gateway']] as const) {
+  test('any other answer may have been sent: pending, and the hold stays; `unsure` unless the operator says that it has it', async () => {
+    for (const [status, body, unsure] of [[503, { error: 'sent', code: 'BACKUP_PENDING' }], [409, { error: 'one is under way', code: 'BACKUP_PENDING' }], [500, { error: 'no', code: 'OPERATOR_ERROR' }, true], [503, { error: 'no', code: 'SOMETHING_NEW' }, true], [502, 'a gateway', true], [503, 'a gateway', true]] as const) {
       const { w, submit } = await ready()
       w.answer((c) => (c.path === '/backup-owner' ? { status, body } : null))
-      expect([status, await json(await submit())]).toEqual([status, { state: 'pending', chainId: 143 }])
+      expect([status, await json(await submit())]).toEqual([status, { state: 'pending', chainId: 143, ...(unsure ? { unsure } : {}) }])
       expect(w.holds()).toEqual(HOLD('sent'))
     }
   })
@@ -621,7 +646,7 @@ describe('#675: a change that was sent, until its Safe runs it', () => {
   test('no answer at all: after some minutes with the nonce not moved, the same change can be approved again, and only it', async () => {
     const { w, o, submit } = await ready()
     w.answer((c) => (c.path === '/backup-owner' ? { status: 504, body: 'a gateway' } : null))
-    expect(await json(await submit())).toEqual({ state: 'pending', chainId: 143 })
+    expect(await json(await submit())).toEqual({ state: 'pending', chainId: 143, unsure: true })
     w.answer(null)
     const follow = () => o.post('/follow', { chainId: 143 })
     const prepares = () => w.seen.filter((c) => c.path === '/backup-owner/prepare').length

@@ -17,6 +17,8 @@ const at = (ms: number) => new Date(Date.now() + ms).toISOString()
 const prepared = (chainId: number) => ({ prepareId: `p${chainId}`, chainId, expiresAt: at(300_000) })
 const closed = () => new DOMException('closed', 'NotAllowedError')
 const refused = (code: string, error = 'no') => new ApiRequestError(409, { error, code })
+/** The Worker got no answer either. */
+const unheard = () => new ApiRequestError(503, { error: 'Mamoru did not hear back in time.', code: 'BACKUP_PENDING', unsure: true })
 /** `removes`: what is behind is a removal of it. */
 const nets = (states: Record<number, string>, signer: SignerNetworks['signer'] = null, removes?: string): SignerNetworks => ({
   signer,
@@ -112,7 +114,7 @@ function world(now: Answers = {}, networks?: () => SignerNetworks | Promise<Sign
 
 const store = new Map<string, string>()
 const real = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
-const every = wait.every
+const waits = { ...wait }
 const limit = { ...limits }
 beforeEach(() => {
   store.clear()
@@ -120,7 +122,7 @@ beforeEach(() => {
   Object.defineProperty(globalThis, 'localStorage', { value: { get length() { return store.size }, key: (i: number) => [...store.keys()][i] ?? null, getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v), removeItem: (k: string) => void store.delete(k) }, configurable: true, writable: true })
 })
 afterEach(() => {
-  wait.every = every
+  Object.assign(wait, waits)
   Object.assign(limits, limit)
   if (real) Object.defineProperty(globalThis, 'localStorage', real)
   else delete (globalThis as Record<string, unknown>).localStorage
@@ -215,6 +217,78 @@ describe('a second passkey, line by line', () => {
     x.add(async () => ({}) as never, nets({}))
     for (let i = 0; i < 2; i++) await x.go()
     expect(x.hint()).toBe('Base is confirming it. You can close this.')
+  })
+
+  test('an approval that nobody said arrived: the line says that it is looked for, and never that it can be closed', async () => {
+    const looks = 'Mamoru is checking whether it reached Monad.'
+    const sign = { state: 'sign', follow: { chainId: 143, network: 'x', prepared: prepared(143) } }
+    wait.times = 1
+    // The Worker got no answer from the operator, or this page none from the Worker.
+    for (const answer of [() => ({ state: 'pending', unsure: true }), () => { throw new TypeError('Load failed') }]) {
+      let sent = 0
+      let reply: (x: object | null) => void = () => {}
+      const w = world({
+        'approve 143': (signed) => (signed(), sent++ ? { state: 'pending' } : answer()),
+        'ask 143': () => (sent ? new Promise((ok, no) => (reply = (x) => (x ? ok(x) : no(new Error(FOLLOW_PENDING))))) : sign),
+      })
+      /** What the Worker says to the next look; null: one was sent there and is not confirmed. */
+      const says = async (x: object | null) => (reply(x), await tick())
+      const now = () => [w.run().doing, w.hint(), !!w.run().taken]
+      w.add('passkey', nets({ 143: 'in-sync' }))
+      for (let i = 0; i < 4; i++) await w.go()
+      expect(now()).toEqual(['network', looks, false])
+      // Said to be sent there, which is not that it arrived.
+      await says(null)
+      expect(now()).toEqual(['network', looks, false])
+      await says(null)
+      expect([w.run().doing, w.run().error]).toEqual(['tap', runCopy.notYet('Monad')])
+      await w.go()
+      await says(null)
+      expect(now()).toEqual(['network', looks, false])
+      // It did not arrive: approved again, and this time the operator has it.
+      await says(sign)
+      expect(buttonOf(w.run())).toBe('Approve with passkey')
+      await w.go()
+      expect(now()).toEqual(['network', 'Monad is confirming it. You can close this.', true])
+      await says(null)
+      expect(now()).toEqual(['network', 'Monad is confirming it. You can close this.', true])
+      await says({ state: 'done' })
+      expect(w.run().at).toBe('end')
+    }
+    // The same on Base, for a wallet and with no other network.
+    Object.assign(wait, { every: 5, times: 1000 })
+    const x = world({ 'approve 8453': (signed) => { signed(); throw unheard() }, owners: () => ({ state: 'deployed', owners: [HOME] }) })
+    x.add(async () => ({}) as never, nets({}))
+    for (let i = 0; i < 2; i++) await x.go()
+    expect([x.hint(), !!x.run().taken]).toEqual(['Mamoru is checking whether it reached Base.', false])
+  })
+
+  test('Base approved again before the networks were read: only the last read counts, whichever comes first', async () => {
+    const old = nets({ 143: 'behind' })
+    const now = nets({ 143: 'behind', 1: 'behind' })
+    for (const first of ['old', 'now']) {
+      const say: ((n: SignerNetworks) => void)[] = []
+      let onBase = () => {}
+      let times = 0
+      const w = world(
+        { 'approve 8453': (signed) => { signed(); if (!times++) throw new ApiRequestError(429, { error: 'wait', code: 'RATE_LIMITED' }); return new Promise((r) => (onBase = () => r({ state: 'done' }))) } },
+        () => new Promise((r) => say.push(r)),
+      )
+      w.add('passkey', old)
+      for (let i = 0; i < 4; i++) await w.go()
+      expect(say).toHaveLength(2)
+      if (first === 'old') {
+        say[0]!(old)
+        await tick()
+        expect(w.run().fresh).toBe(false)
+      }
+      say[1]!(now)
+      onBase()
+      await tick()
+      if (first === 'now') say[0]!(old)
+      await tick()
+      expect([first, w.lines().slice(2)]).toEqual([first, ['8453 done', '143 now', '1 next']])
+    }
   })
 
   test('a prompt that was closed: the same line and button, and the next tap asks the same thing', async () => {
@@ -336,18 +410,25 @@ describe('a second passkey, line by line', () => {
   })
 })
 
-test('a wallet: its own first lines, its address before the approval, and a refusal in it keeps it connected', async () => {
+test('a wallet: its own first lines, its address before the approval, and after a step that failed another one can be chosen', async () => {
   let times = 0
   let opened = 0
-  const w = world({ wallet: () => { if (!times++) throw Object.assign(new Error('User rejected'), { code: 4001 }) } })
+  let approvals = 0
+  const w = world({
+    wallet: () => { if (!times++) throw Object.assign(new Error('User rejected'), { code: 4001 }) },
+    'approve 8453': (signed) => { signed(); if (!approvals++) throw refused('PREPARE_NOT_FOUND', 'Start again.') },
+  })
   w.add(async () => (opened++, {} as never), nets({ 143: 'in-sync' }))
   expect(linesOf(w.run()).map((l) => l.text).slice(0, 2)).toEqual(['Connect your wallet', 'Confirm it in your wallet'])
   await w.go()
-  expect([w.run().at, w.run().error, buttonOf(w.run())]).toEqual(['confirm', runCopy.walletCancelled, 'Confirm in wallet'])
+  expect([w.run().at, w.run().error, buttonOf(w.run())]).toEqual(['create', runCopy.walletCancelled, 'Connect wallet'])
   await w.go()
   expect(linesOf(w.run())[0]!.text).toBe('Connect your wallet 0x5a7e…aaaa')
+  await w.go()
+  // Refused on Base: the first line again, and it names no wallet.
+  expect([w.run().at, w.run().error, linesOf(w.run())[0]!.text]).toEqual(['create', 'Start again.', 'Connect your wallet'])
   while (w.run().at !== 'end') await w.go()
-  expect([opened, runEnd(w.run())]).toEqual([1, 'Wallet added on Base and Monad.'])
+  expect([opened, runEnd(w.run())]).toEqual([3, 'Wallet added on Base and Monad.'])
 })
 
 test('no wallet in the end: said on its line, and nothing is kept of it when the panel closed first', async () => {
@@ -500,6 +581,23 @@ describe('only the change on the screen is approved', () => {
     // Every ask and approval says whose change it is.
     expect([w.wanted[0], w.wanted.at(-1)]).toEqual([{ op: 'add', owner: NEW }, { op: 'remove', owner: WALLET }])
     expect(w.run().at).toBe('end')
+  })
+
+  test('another change, and the networks cannot be read: this one stays with its button, and goes on from there', async () => {
+    let down = false
+    const w = world(
+      { 'ask 143': () => { if (runOf(w.key)?.op === 'add') { down = !w.run().error && w.calls.filter((c) => c === 'ask 143').length <= 2; throw new Error(OTHER_CHANGE) } } },
+      () => (down ? Promise.reject(new Error('down')) : nets({ 143: 'behind-remove' }, null, WALLET)),
+    )
+    w.add('passkey', nets({ 143: 'in-sync' }))
+    for (let i = 0; i < 3; i++) await w.go()
+    await tick(20)
+    expect([w.run().op, w.run().at, w.run().error, buttonOf(w.run())]).toEqual(['add', 143, runCopy.networksUnread, 'Try again'])
+    // Its record too: a reload finds it.
+    expect(w.record()).toHaveLength(1)
+    await w.go()
+    await tick(20)
+    expect([runTitle(w.run()), w.lines(), w.run().error]).toEqual(['Remove 0x5a7e…aaaa', ['8453 done', '143 now'], OTHER_CHANGE])
   })
 
   test('an account that never says the same is not asked round and round', async () => {

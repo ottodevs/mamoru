@@ -514,7 +514,7 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
   const key = address ? runKey(accountKey, address) : ''
   const signing = useSignerRun(key)
   // Asked for an account that has, or may have, a signer on its way. For any other they are read at the tap that adds one.
-  const [kept] = useState(() => runKept(accountKey))
+  const kept = useMemo(() => runKept(accountKey), [accountKey])
   const maybe = sec.secondSigner || !!sec.partial || sec.unusable > 0 || kept
   const networks = useSignerNetworks(accountKey, act && !!address && maybe)
   const deps: RunDeps | null = mod && slib && address ? { api, lib: mod, removal: slib, accountKey, home: address, credential, beta: onBeta(), changed: onChanged } : null

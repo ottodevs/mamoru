@@ -355,6 +355,9 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     }
   }
 
+  /** otto/mamoru#675: the operator gave no answer to an owner change on Base. The code is its own for one that it has; `unsure` says that this one may not have arrived. */
+  const unheard = (c: Context<AppEnv>, error: string): Response => c.json({ error, code: 'BACKUP_PENDING', unsure: true }, 503)
+
   /** otto/mamoru#613 (spec 018 RC-02, RC-07): an owner-change prepare for the passkey that will approve it (approver.ts prepareFor). `owners`: the Safe's, as just read from its chain. */
   const operatorPrepare = async (c: Context<AppEnv>, a: Approvals | null, row: AccountRow, body: string, owners?: readonly Address[]) => prepareFor(a, (approver) => operatorPost(c, row, 'backup-owner/prepare', body, undefined, approver), owners)
 
@@ -443,9 +446,10 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
 
   /**
    * The home's owner set now, which the other Safes follow: settled in D1 (a pending add or removal settled first) and the
-   * Worker's own read agreeing. `backup`: the signer that D1 names as the last one added.
+   * Worker's own read agreeing. `backup`: the signer that D1 names as the last one added. `sends`: an approval goes out on it, so
+   * the order of the providers decides; a prepare is checked again, and takes the confirmed set from any of them.
    */
-  const homeSet = async (c: Context<AppEnv>, row: AccountRow): Promise<{ owners: Address[]; backup: Address | null } | Response> => {
+  const homeSet = async (c: Context<AppEnv>, row: AccountRow, sends = false): Promise<{ owners: Address[]; backup: Address | null } | Response> => {
     const settled = await settleOwnerSet(c.env, chainFetch, row, c.var.now().toISOString())
     const unsettled = () => apiError(c, 503, 'Mamoru could not confirm the signers of your account just now. Nothing was prepared. Try again in a minute.', 'BACKUP_OWNERS_UNSETTLED')
     if (settled.state === 'unsettled') {
@@ -453,8 +457,7 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
       return unsettled()
     }
     const owners = (settled.owners ?? ownersOf(row)).map((o) => getAddress(o) as Address)
-    // Nothing is recorded by this one: it only holds the change when the home is not at the confirmed set.
-    const chain = await readSafeOwners(chainFetch, fundingRpcUrls(c.env, row.chain_id), row.address as Address, owners)
+    const chain = await readSafeOwners(chainFetch, fundingRpcUrls(c.env, row.chain_id), row.address as Address, sends ? undefined : owners)
     if (!chain || !sameOwners(chain, owners)) {
       console.error(`signer change for ${row.account_key} held: the home holds ${chain?.join(',') ?? 'no answer'}`)
       return unsettled()
@@ -635,7 +638,7 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
       } catch (e) {
         console.error(`backup-owner owner set not recorded for ${row.account_key}: ${e instanceof Error ? e.message : String(e)}`)
       }
-      return apiError(c, 503, 'Mamoru did not hear back in time. Adding your backup may have been sent and is not confirmed yet. Nothing else changes on your account until it is; check again in a few minutes.', 'BACKUP_PENDING')
+      return unheard(c, 'Mamoru did not hear back in time. Adding your backup may have been sent and is not confirmed yet. Nothing else changes on your account until it is; check again in a few minutes.')
     }
     const approver = approverNamed(c, await approvalsOf(c, row, 'owner'), body.credentialId)
     if (approver instanceof Response) return approver
@@ -678,18 +681,19 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
 
   /**
    * otto/mamoru#675: where the last signer change of the account stands, for the steps the app shows of it: the other
-   * networks it has a Safe on, and which still need that change (`adds`, `removes`: of whom). `pending`: one was sent there,
-   * and only a final read says that it ran, as for `follow`. Read from the chains; it prepares nothing and takes no hold.
+   * networks it has a Safe on, and which still need that change (`adds`, `removes`: of whom). `pending`: one was sent there, or
+   * the head shows its nonce spent, and only a final read says that it ran, as for `follow`. A hold that is `prepared` again (after
+   * a refusal, or no answer) can still have its first approval land. Read from the chains; it prepares nothing and takes no hold.
    */
   routes.get('/:accountKey/backup-owner/networks', async (c) => {
     const row = await homeRow(c)
     if (row instanceof Response) return row
     const db = c.env.DB
-    const [home, others, set, sent] = await Promise.all([
+    const [home, others, set, holds] = await Promise.all([
       confirmedOwners(db, row).then((owners) => readSafeOwners(chainFetch, fundingRpcUrls(c.env, row.chain_id), row.address as Address, owners)),
       followers(c, row, []),
       db.prepare('SELECT backup, backup_kind FROM account_owner_sets WHERE account_key = ?').bind(row.account_key).first<{ backup: string | null; backup_kind: string }>(),
-      db.prepare("SELECT * FROM backup_follow_holds WHERE account_key = ? AND state = 'sent'").bind(row.account_key).all<FollowHold>(),
+      db.prepare("SELECT * FROM backup_follow_holds WHERE account_key = ? AND state != 'released'").bind(row.account_key).all<FollowHold>(),
     ])
     if (!home) return apiError(c, 503, 'Mamoru could not read your account just now. Try again in a minute.', 'BACKUP_OWNERS_UNSETTLED')
     const onBase = (o: string) => home.some((h) => isAddressEqual(h, o as Address))
@@ -697,8 +701,9 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
       others.map(async ({ chainId, row: there, read }) => {
         const s = followerOfRead(read, home)
         if (s.state === 'not-deployed') return []
-        const hold = read.kind === 'safe' ? (sent.results ?? []).find((h) => h.chain_id === chainId) : undefined
-        if (hold && read.kind === 'safe' && !(read.nonce > BigInt(hold.safe_nonce) && (await ranFinally(c, row, there, hold)))) {
+        const hold = read.kind === 'safe' ? (holds.results ?? []).find((h) => h.chain_id === chainId) : undefined
+        const spent = !!hold && read.kind === 'safe' && read.nonce > BigInt(hold.safe_nonce)
+        if (hold && (spent ? !(await ranFinally(c, row, there, hold)) : hold.state === 'sent')) {
           const who = getAddress(hold.backup)
           return [{ chainId, state: 'pending' as const, ...(onBase(who) ? { adds: who } : { removes: who }) }]
         }
@@ -814,7 +819,7 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     const hold = await holdOf(c, row, chainId)
     if (!hold || hold.state !== 'prepared' || !isPrepareId(body.prepareId)) return unknownApproval(c)
     // The home must still hold that set now: a signer removed on Base since the prepare is not added anywhere else.
-    const home = await homeSet(c, row)
+    const home = await homeSet(c, row, true)
     if (home instanceof Response) return home
     const f = await followerOn(c, row, chainId, home.owners)
     if (!f || f.state.state === 'not-deployed') return apiError(c, 409, 'There is nothing to change on that network. Nothing was sent.', 'BACKUP_NOT_NAMED')
@@ -844,6 +849,7 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
   /**
    * otto/mamoru#508, #594: sends a follower's approved owner change (the hold taken at its prepare) through that chain's
    * operator. Done only by the Worker's own final read: that Safe's nonce past the hold, and the home's set there, in order.
+   * `unsure` with `pending`: the operator did not say that it has it.
    */
   const sendFollow = async (c: Context<AppEnv>, row: AccountRow, chainId: number, hold: FollowHold, target: AccountRow, forwarded: Record<string, unknown>, want: readonly Address[], owner: Address, approver: ApproverKey | undefined): Promise<Response> => {
     // From here on it may land: the hold stays until the nonce moves, whatever the operator answers. Taken atomically: of
@@ -853,7 +859,7 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
       .bind(c.var.now().toISOString(), row.account_key, chainId, hold.safe_nonce, hold.backup)
       .first<{ prepare_id: string }>()
     if (!took) return unknownApproval(c)
-    const pending = () => c.json({ state: 'pending', chainId }, 200, { 'cache-control': 'no-store' })
+    const pending = (unsure = false) => c.json({ state: 'pending', chainId, ...(unsure ? { unsure } : {}) }, 200, { 'cache-control': 'no-store' })
     // Nothing of this request was sent: the same change may be prepared again (same nonce, same transaction); the hold stays.
     const notSent = async (r: Response): Promise<Response> => {
       await c.env.DB.prepare("UPDATE backup_follow_holds SET state = 'prepared', updated_at = ? WHERE account_key = ? AND chain_id = ? AND safe_nonce = ? AND prepare_id = ? AND state = 'sent'").bind(c.var.now().toISOString(), row.account_key, chainId, hold.safe_nonce, took.prepare_id).run()
@@ -863,7 +869,7 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     const lost = async () => {
       unanswered = true
       console.error(`[backup-owner] ${row.account_key}: follow submit on ${chainId} got no answer from the operator; reported pending`)
-      return pending()
+      return pending(true)
     }
     const r = await operatorPost(c, target, 'backup-owner', JSON.stringify({ ...forwarded, prepareId: took.prepare_id }), lost, approver)
     if (r instanceof Response) return unanswered ? r : notSent(r)
@@ -873,7 +879,7 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     if ((r.status >= 400 && r.status < 500) || (r.status >= 500 && NOT_SENT.has(code ?? ''))) return notSent(pass(r))
     if (r.status !== 200) {
       if (r.status < 400) console.error(`[alert] backup-owner ${row.account_key}: follow submit on ${chainId} answered ${r.status}`)
-      return r.status < 400 ? apiError(c, 502, 'Mamoru could not confirm what happened. Check again in a few minutes.', 'BUILD_MISMATCH') : pending()
+      return r.status < 400 ? apiError(c, 502, 'Mamoru could not confirm what happened. Check again in a few minutes.', 'BUILD_MISMATCH') : pending(true)
     }
     const after = await readFollower(c, row, chainId, target.address as Address, true)
     if (after.kind !== 'safe' || after.nonce <= BigInt(hold.safe_nonce)) return pending()
@@ -984,7 +990,7 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     const lost = async () => {
       console.error(`[signer-remove] ${row.account_key}: submit got no answer from the operator; reported pending`)
       await settleRemoval(c.env, chainFetch, row, c.var.now().toISOString()).catch(() => undefined)
-      return apiError(c, 503, 'Mamoru did not hear back in time. Removing your signer may have been sent and is not confirmed yet. Nothing else changes on your account until it is; check again in a few minutes.', 'BACKUP_PENDING')
+      return unheard(c, 'Mamoru did not hear back in time. Removing your signer may have been sent and is not confirmed yet. Nothing else changes on your account until it is; check again in a few minutes.')
     }
     const { prepareId, authenticatorData, clientDataJSON, signature } = body
     const approvals = await approvalsOf(c, row, 'owner')

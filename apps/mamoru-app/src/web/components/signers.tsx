@@ -7,7 +7,7 @@
 import type { Address } from '@mamoru/domain'
 import { FIRST_PASSKEY_SIGNER, passkeyMissingOn, removalVerdict, signersOf, unknownGuardians, type SecurityStatus, type Signer } from '@mamoru/account/security'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useApi } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
 import type { SessionView } from '@mamoru/domain'
@@ -153,7 +153,7 @@ export function SignersList({ accountKey, address, status, act, onChanged, guard
   const removing = isRemoval(change) ? change : null
   const networks = useSignerNetworks(accountKey, act && !!address)
   const deps = (m: Lib): RunDeps => ({ api, lib: m.account, removal: m.signers, accountKey, home: address!, credential, beta: false, changed: onChanged })
-  const [kept] = useState(() => runKept(accountKey))
+  const kept = useMemo(() => runKept(accountKey), [accountKey])
   const stillNeeds = kept || !!networks.data?.networks.some((n) => n.state === 'behind' || n.state === 'behind-remove' || n.state === 'pending')
   useEffect(() => {
     if (!networks.data || networks.isFetching) return

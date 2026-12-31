@@ -187,8 +187,8 @@ test('no answer from Monad: it is waited for, not asked again', async ({ page })
   await toMonad(page)
   await expect(line(page, '143')).toHaveAttribute('data-state', 'now')
   await press(page).click()
-  // Mamoru has the approval by then: the rest needs nobody.
-  await expect(line(page, '143')).toContainText('Monad is confirming it. You can close this.')
+  // Nobody said that it arrived, so nothing is promised.
+  await expect(line(page, '143')).toContainText('Mamoru is checking whether it reached Monad.')
   await expect(page.getByTestId('approval-said')).toHaveText('Passkey added on Base and Monad.', { timeout: 15_000 })
   expect((await calls(page)).filter((c) => c === 'approve 143')).toHaveLength(1)
 })

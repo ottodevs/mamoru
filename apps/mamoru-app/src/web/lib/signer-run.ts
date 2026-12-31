@@ -89,8 +89,10 @@ export type SignerRun = {
   at: RunLine
   /** `tap`: the person's turn. `prompt`: the device or the wallet is asking. `ready`: Mamoru gets the next approval ready. `network`: approved, and the network confirms it. */
   doing: 'tap' | 'prompt' | 'ready' | 'network'
-  /** The server has the approval of this line, so it goes on with nobody here. Until the next change. */
+  /** The answer to this line's approval says that the server has it, so it goes on with nobody here. Until the next change. */
   taken?: boolean
+  /** That approval went out, and nobody said that it arrived. Until the line is done or approved again. */
+  unsure?: boolean
   work: Work
   error?: string
   /** A new passkey whose details Mamoru does not have yet: the add does not end with it. */
@@ -353,9 +355,10 @@ const behind = (e: unknown): e is ApiRequestError => e instanceof ApiRequestErro
 /** Refused before it reached the operator, and the same approval can be sent when that passes. After any other refusal the operator has dropped what it prepared. */
 const later = (e: unknown) => e instanceof ApiRequestError && e.status === 429
 const signedOut = (e: unknown) => e instanceof ApiRequestError && e.status === 401
-const taken = (e: unknown) => e instanceof ApiRequestError && e.code === 'BACKUP_PENDING'
-/** Where the person goes back to with that work: a wallet, to its own line. */
-const back = (work: Work): Partial<SignerRun> => ({ doing: 'tap', work, ...(work.do === 'wallet' ? { at: 'confirm' as const } : {}) })
+/** What is known of an approval that `lost`: the server has it, or nobody said so. */
+const heard = (e: unknown): 'taken' | 'sent' => (e instanceof ApiRequestError && e.code === 'BACKUP_PENDING' && !e.unsure ? 'taken' : 'sent')
+/** Where the person goes back to with that work: a wallet, to its first line, where another one can be chosen. */
+const back = (work: Work): Partial<SignerRun> => ({ doing: 'tap', work, ...(work.do === 'wallet' ? { at: 'create' as const, who: undefined } : {}) })
 
 function says(e: unknown, creating = false): string {
   const p = passkeyProblemOf(e)
@@ -387,8 +390,8 @@ export function press(on: RunDeps): void {
       if (redo.do === 'wallet' || redo.do === 'drop') return void set(d, id, { error: runCopy.confirmExpired })
       return void go(d, current(d, id)!, redo.do === 'again' ? runCopy.confirmExpired : runCopy.approveExpired).catch((e2: unknown) => set(d, id, { doing: 'tap', error: says(e2) }))
     }
-    // The panel closed under the prompt or the wallet picker, which ends it: nothing was begun, so it opens on its buttons again.
-    if (set(d, id, { doing: 'tap', error: says(e, work.do === 'create') }) && left.has(keyOf(d))) leaveRun(keyOf(d), 'panel')
+    // The panel closed under the prompt or the wallet, which ends it: nothing was begun, so it opens on its buttons again.
+    if (set(d, id, { ...back(work), error: says(e, work.do === 'create') }) && left.has(keyOf(d))) leaveRun(keyOf(d), 'panel')
   })
 }
 
@@ -443,16 +446,14 @@ async function go(d: RunDeps, run: SignerRun, note?: string): Promise<void> {
     case 'wallet': {
       to({ at: 'create', doing: 'prompt' })
       const provider = await work.connect()
-      // Connected: the next try goes straight to it.
-      const redo: Work = { do: 'wallet', connect: () => Promise.resolve(provider) }
       let ready: ReadyAdd
       try {
         ready = await lib.prepareWalletAdd(api, accountKey, home, provider, (what) => to(what === 'connected' ? { at: 'confirm', doing: 'prompt' } : { doing: 'ready' }))
       } catch (e) {
-        if (behind(e)) return earlier(d, run, redo, e)
-        return void to({ doing: 'tap', work: redo, error: says(e) })
+        if (behind(e)) return earlier(d, run, work, e)
+        throw e
       }
-      to({ at: BASE, doing: 'tap', who: ready.backup, work: { do: 'add', ready, redo } })
+      to({ at: BASE, doing: 'tap', who: ready.backup, work: { do: 'add', ready, redo: work } })
       return keep(d, id, { prepared: ready.prepared })
     }
     case 'add':
@@ -462,7 +463,7 @@ async function go(d: RunDeps, run: SignerRun, note?: string): Promise<void> {
       let signed = false
       const onSigned = () => {
         signed = true
-        to({ doing: 'network', sent: Date.now(), fresh: false })
+        to({ doing: 'network', sent: Date.now(), fresh: false, unsure: false })
         keep(d, id, { sent: true })
         // Read again while Base confirms, so it costs no wait: another Safe may have been made since the list was read.
         void reread(d, id)
@@ -472,7 +473,7 @@ async function go(d: RunDeps, run: SignerRun, note?: string): Promise<void> {
         else await d.removal.approveRemoval(api, accountKey, home, work.ready, credential, undefined, undefined, onSigned)
       } catch (e) {
         if (!signed) throw e
-        if (lost(e)) return watch(d, id, redo, taken(e))
+        if (lost(e)) return watch(d, id, redo, heard(e))
         d.changed()
         // Of what was refused nothing comes back after a reload, but for the same approval, which can still be sent.
         if (later(e) && work.do === 'add') keep(d, id, { prepared: work.ready.prepared })
@@ -500,7 +501,7 @@ async function go(d: RunDeps, run: SignerRun, note?: string): Promise<void> {
     case 'seen':
       to({ fresh: false })
       void reread(d, id)
-      return watch(d, id, work.redo, false)
+      return watch(d, id, work.redo, 'ask')
     case 'record':
       return save(d, id, work.second)
     case 'networks':
@@ -517,23 +518,23 @@ async function go(d: RunDeps, run: SignerRun, note?: string): Promise<void> {
           signed = true
           to({ doing: 'network' })
         })
-        if (done.state === 'done') return hasIt(d, id, chain)
+        return done.state === 'done' ? hasIt(d, id, chain) : look(d, id, chain, done.unsure ? 'sent' : 'taken')
       } catch (e) {
         if (!signed) throw e
         // Refused: the next one is prepared from what that network has now.
         if (!lost(e)) return void to({ doing: 'tap', work: { do: 'look' }, error: says(e) })
-        return look(d, id, chain, taken(e) ? 'taken' : 'sent')
+        return look(d, id, chain, heard(e))
       }
-      return look(d, id, chain, 'taken')
     }
   }
 }
 const changeOf = (run: SignerRun): SignerChange => ({ op: run.op, owner: run.who ?? '' })
 
-/** The networks again, once Base was approved: the reads that are on their way, by run. */
+/** The networks again, once Base was approved: the last read that is on its way, by run. An older one says nothing any more (Base approved again). */
 const reads = new Map<number, Promise<void>>()
 function reread(d: RunDeps, id: number): Promise<void> {
-  const p = readNetworks(d).then((n) => {
+  const p: Promise<void> = readNetworks(d).then((n) => {
+    if (reads.get(id) !== p) return
     reads.delete(id)
     const run = current(d, id)
     if (run && n) put(keyOf(d), { ...run, ...chainsOf(n), fresh: true, unread: false })
@@ -570,7 +571,7 @@ async function save(d: RunDeps, id: number, second: PendingPasskey): Promise<voi
 async function hasIt(d: RunDeps, id: number, chain: number): Promise<void> {
   const run = current(d, id)
   if (!run) return
-  if (!run.done.includes(chain)) put(keyOf(d), { ...run, done: [...run.done, chain] })
+  put(keyOf(d), { ...run, unsure: false, done: run.done.includes(chain) ? run.done : [...run.done, chain] })
   d.changed()
   return nextNetwork(d, id)
 }
@@ -578,9 +579,9 @@ async function hasIt(d: RunDeps, id: number, chain: number): Promise<void> {
 /** A look that got no answer took the time of many: the waiting ends when it should. */
 const looksOf = (e: unknown) => (e instanceof Error && e.message === runCopy.noAnswer ? Math.ceil(limits.read / wait.every) : 0)
 
-/** No answer says whether Base took it: its owners do. */
-async function watch(d: RunDeps, id: number, redo: Work, has: boolean): Promise<void> {
-  set(d, id, { at: BASE, doing: 'network', taken: has })
+/** No answer says whether Base took it: its owners do. `how`: as for `look`. */
+async function watch(d: RunDeps, id: number, redo: Work, how: 'ask' | 'sent' | 'taken'): Promise<void> {
+  set(d, id, { at: BASE, doing: 'network', taken: how === 'taken', ...(how === 'sent' ? { unsure: true } : {}) })
   for (let i = 0; i < wait.times; i++) {
     await sleep(wait.every)
     const run = current(d, id)
@@ -618,12 +619,12 @@ async function nextNetwork(d: RunDeps, id: number): Promise<void> {
   if (then.work.do !== 'wallet') press(d)
 }
 
-/** What `chain` still needs of this change. `sent`: an approval may have gone there, `taken`: the server has it, so it is waited for; `note`: said beside a new approval. */
+/** What `chain` still needs of this change. `sent`: an approval may have gone there, `taken`: the server has it; both are waited for, and only its own answer says the second. `note`: said beside a new approval. */
 async function look(d: RunDeps, id: number, chain: number, how: 'ask' | 'sent' | 'taken', note?: string): Promise<void> {
   const sent = how !== 'ask'
   let say = sent ? runCopy.notThere(networkName(chain)) : note
   let other = false
-  set(d, id, { at: chain, doing: sent ? 'network' : 'ready', work: { do: 'look' }, taken: how === 'taken' })
+  set(d, id, { at: chain, doing: sent ? 'network' : 'ready', work: { do: 'look' }, taken: how === 'taken', ...(how === 'sent' ? { unsure: true } : {}) })
   for (let i = 0; i <= wait.times; i++) {
     if (sent || i) await sleep(wait.every)
     const run = current(d, id)
@@ -642,7 +643,7 @@ async function look(d: RunDeps, id: number, chain: number, how: 'ask' | 'sent' |
       const pending = why === d.lib.FOLLOW_PENDING
       if (signedOut(e) || (!pending && !sent)) return void set(d, id, { doing: 'tap', work: { do: 'look' }, error: says(e) })
       if (pending) {
-        set(d, id, { doing: 'network', taken: true })
+        set(d, id, { doing: 'network', taken: !!run.taken })
         say = runCopy.notThere(networkName(chain))
       }
       i += looksOf(e)
@@ -650,7 +651,7 @@ async function look(d: RunDeps, id: number, chain: number, how: 'ask' | 'sent' |
     }
     if (step.state === 'sign') {
       say ??= current(d, id)?.moved && d.lib.OTHER_CHANGE
-      return void set(d, id, { doing: 'tap', work: { do: 'follow', follow: step.follow }, ...(say ? { error: say } : {}) })
+      return void set(d, id, { doing: 'tap', work: { do: 'follow', follow: step.follow }, unsure: false, ...(say ? { error: say } : {}) })
     }
     if (step.state === 'done') return hasIt(d, id, chain)
     // No Safe there after all: it is not one of its networks.
@@ -669,11 +670,13 @@ async function movedOn(d: RunDeps, id: number): Promise<void> {
   if (!set(d, id, { doing: 'ready' })) return
   d.changed()
   const networks = await readNetworks(d)
+  // Not known what the account needs now: this change stays, and its button looks again.
+  if (!networks) return void set(d, id, { doing: 'tap', work: { do: 'look' }, error: runCopy.networksUnread })
   const run = current(d, id)
   if (!run) return
   record(d.accountKey, run.token, null, true)
   put(keyOf(d), null)
-  const goesOn = networks && resumeRun(d, networks, null)
+  const goesOn = resumeRun(d, networks, null)
   const { then } = run
   const real = runs.get(keyOf(d))
   if (goesOn && real) return put(keyOf(d), { ...real, moved: true, ...(then ? { then } : {}) })
@@ -708,7 +711,7 @@ async function earlier(d: RunDeps, run: SignerRun, redo: Work, e: ApiRequestErro
     work: { do: 'look' },
     since: Date.now(),
     token: newToken(),
-    then: { ...rest, ...chainsOf(networks), done: [], at: run.op === 'remove' ? BASE : redo.do === 'wallet' ? 'create' : 'confirm', doing: 'tap', work: redo },
+    then: { ...rest, ...chainsOf(networks), done: [], at: run.op === 'remove' ? BASE : 'confirm', ...back(redo) },
   })
   return look(d, id, at, 'ask', says(e))
 }

@@ -81,8 +81,8 @@ export const FOLLOW_PENDING = 'Adding your signer on another network is not conf
 export type SignerChange = { op: 'add' | 'remove'; owner: string }
 /** The account has another change under way, or is past this one (another tab, another phone). */
 export const OTHER_CHANGE = 'Your signers changed somewhere else. Nothing was signed.'
-/** What the Worker answers an approved follow add: done only once it read it on chain. */
-export type FollowDone = BackupDone | { state: 'pending'; chainId: number }
+/** What the Worker answers an approved follow add: done only once it read it on chain. `unsure`: nobody told it that the approval arrived. */
+export type FollowDone = BackupDone | { state: 'pending'; chainId: number; unsure?: boolean }
 
 /** An add on another network, prepared and checked, ready for the account's passkey. */
 export type ReadyFollow = { chainId: number; network: string; prepared: BackupToSign }

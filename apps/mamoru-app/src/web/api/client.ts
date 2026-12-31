@@ -220,11 +220,14 @@ export type SignerNetworks = {
 export class ApiRequestError extends Error {
   readonly status: number
   readonly code?: string
+  /** What was sent may not have arrived: Mamoru got no answer to it either. */
+  readonly unsure: boolean
 
-  constructor(status: number, body: ApiError | null) {
+  constructor(status: number, body: (ApiError & { unsure?: boolean }) | null) {
     super(body?.error ?? `HTTP ${status}`)
     this.status = status
     this.code = body?.code
+    this.unsure = !!body?.unsure
   }
 }
 

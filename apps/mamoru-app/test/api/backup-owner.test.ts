@@ -364,10 +364,13 @@ describe('backup owner relay, Worker side (#507)', () => {
     w.onSubmit(timeout)
     const res = await submit()
     expect(res.status).toBe(503)
-    const body = (await res.json()) as { code: string; error: string }
-    expect(body.code).toBe('BACKUP_PENDING')
+    const body = (await res.json()) as { code: string; error: string; unsure?: boolean }
+    expect([body.code, body.unsure]).toEqual(['BACKUP_PENDING', true])
     expect(body.error).not.toContain('Nothing was sent')
     expect(w.recorded(o.accountKey)).toBeNull()
+    // otto/mamoru#675: the operator's own word is that it has it: nothing is unsure.
+    w.onSubmit(() => ({ status: 503, body: { error: 'sent', code: 'BACKUP_PENDING' } }))
+    expect(await (await submit()).json()).toEqual({ error: 'sent', code: 'BACKUP_PENDING' })
     // a dropped connection after the call started is the same unknown
     w.onSubmit(() => {
       throw new TypeError('Network connection lost.')

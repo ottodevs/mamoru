@@ -101,7 +101,7 @@ async function run(chainId: number, owner: string, op: 'add' | 'remove') {
   if (held.quiet) {
     await wait(net)
     setTimeout(land, net)
-    throw new ApiRequestError(503, { error: 'Mamoru did not hear back in time.', code: 'BACKUP_PENDING' })
+    throw new ApiRequestError(503, { error: 'Mamoru did not hear back in time.', code: 'BACKUP_PENDING', unsure: true })
   }
   // On chain first, and answered once it is deep enough.
   await wait(net / 2)
@@ -183,7 +183,11 @@ export const signerWorld: Partial<ApiClient> = {
     note(`approve ${chainId}`)
     if (query().has('strict') && load().safes[chainId]!.open !== prepareId) throw new ApiRequestError(409, { error: 'That approval is not known. Nothing was sent. Start again.', code: 'BACKUP_NOT_NAMED' })
     const s = stands(load(), chainId)
-    return s.state === 'behind-remove' ? run(chainId, s.removes, 'remove') : run(chainId, s.state === 'behind' ? s.adds : load().safes[BASE]!.owners[0]!, 'add')
+    const sent = s.state === 'behind-remove' ? run(chainId, s.removes, 'remove') : run(chainId, s.state === 'behind' ? s.adds : load().safes[BASE]!.owners[0]!, 'add')
+    return sent.catch((e: unknown) => {
+      if (e instanceof ApiRequestError && e.unsure) return { state: 'pending' as const, chainId, unsure: true }
+      throw e
+    })
   },
   signerRemovePrepare: async (_, { owner }) => {
     note('prepare')
