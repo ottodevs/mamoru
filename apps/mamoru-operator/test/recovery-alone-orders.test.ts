@@ -406,7 +406,8 @@ for (const at of ['eth', 'monad'] as const)
           const [is, tells] = [became(), at === 'monad' && home().progress(sides.base.acc, sides.base.acc.recoveryAttempt!).targets.find((x) => x.chainId === 143)?.state]
           // One that landed and was cancelled before anybody looked, or once its owners came by hand: all that is known is that its nonce is spent.
           // One that was sent, and that nobody sees there, is told as that.
-          const other = is === 'cancelled' && (t.hand || t.chain.some((c) => c.what.startsWith('lands ') && !c.saw))
+          // And one that Base read as over before its operator said how: nobody is asked after that.
+          const other = is === 'cancelled' && (t.hand || t.chain.some((c) => c.what.startsWith('lands ') && !c.saw) || !t.heard.some((h) => h?.state === 'cancelled'))
           if (at === 'monad' && is && is !== tells && !(other && tells === 'left-behind') && !(is === 'sending' && tells === 'unsettled')) return `Monad shows ${is}, and Base says ${tells}`
           if (!r || r.stopped || r.state === 'bound' || r.state === 'recovered') return null
           if (!unspent()) return null
@@ -428,8 +429,7 @@ for (const at of ['eth', 'monad'] as const)
         for (let i = 0; i < 10 && (i < 3 || (rec() && !rec()!.stopped && rec()!.state !== 'bound' && rec()!.state !== 'recovered')); i++) await passesAll()
         Object.assign(line, { asked: 0, reads: 0 })
         if (at === 'monad') await step(base())
-        // None of them recovered it, and it got the owners of one by hand before its operator looked: that one says done, and is asked on.
-        if ((line.asked && !hasThem(0)) || line.reads) wrong.push(`it is over, and Base asks ${line.asked} times and reads ${line.reads}`)
+        if (line.asked || line.reads) wrong.push(`it is over, and Base asks ${line.asked} times and reads ${line.reads}`)
         const other = HOMES.findIndex((h, i) => i !== which(net.n.owners, net.n.needs))
         w.base.mine(HOMES[other]!)
         w.base.settle()

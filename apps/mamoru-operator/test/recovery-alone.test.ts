@@ -348,6 +348,9 @@ describe('one Safe recovered alone, operator (RC-37)', () => {
       await goesFinal(w)
       await goesFinal(w)
       expect([at, lineOf(w, at), progress(w).state]).toEqual([at, 'cancelled', 'split'])
+      // How it ended stays as its operator said it, once Base read by itself that it is over.
+      for (let i = 0; i < 2; i++) (after(READY_AGAIN_MS), await goesFinal(w))
+      expect([w.baseOp.acc.recoveryAttempt!.alone!.at(-1)!.at, lineOf(w, at)]).toEqual([at === 'monad' ? 'gone' : undefined, 'cancelled'])
       w.base.mine({ needs: 1n })
       w[at].mine({ owners: [SIGNER_WAS] })
       w.base.settle()
@@ -737,7 +740,7 @@ describe('one Safe recovered alone, operator (RC-37)', () => {
     expect([w.monad.n.owners, lineOf(w, 'monad'), ends(), await askedOf(w)]).toEqual([[K3, WALLET], 'done', ['recovered', 'gone'], 0])
   })
 
-  test('a reorg took what finalized it and an owner cancelled it since: none recovered that Safe, and how it ended is asked for until its operator says so', async () => {
+  test('a reorg took what finalized it and an owner cancelled it since: none recovered that Safe, so it stayed behind, whatever its operator said last, and nobody is asked again', async () => {
     const { w } = await split('eth')
     w.base.n.bare = w.monad.n.bare = [WALLET]
     homeHas(w, { owners: [K3, WALLET] })
@@ -755,10 +758,13 @@ describe('one Safe recovered alone, operator (RC-37)', () => {
     after(READY_AGAIN_MS)
     await pass(w, ['base'])
     const ends = () => w.baseOp.acc.recoveryAttempt!.alone!.map((s) => s.at)
-    expect([ends(), lineOf(w, 'monad')]).toEqual([['gone'], 'done'])
+    const says = () => [ends(), w.baseOp.acc.recoveryAttempt!.alone![0]!.stands!.state, lineOf(w, 'monad'), progress(w).state]
+    expect(says()).toEqual([['gone'], 'done', 'left-behind', 'split'])
+    expect(progress(w).targets.find((x) => x.chainId === 143)).toMatchObject({ state: 'left-behind', executeAfter: null })
     w.line.down = false
+    expect(await askedOf(w)).toBe(0)
     for (let i = 0; i < 3; i++) (after(READY_AGAIN_MS), await goesFinal(w))
-    expect([ends(), lineOf(w, 'monad'), await askedOf(w)]).toEqual([['gone'], 'cancelled', 0])
+    expect([says(), await code(asked(w, 'monad'))]).toEqual([[['gone'], 'done', 'left-behind', 'split'], 'ok'])
   })
 
   test('one that lands late recovers it while its operator says nothing and the other one is not read: that other one is over too, and the file recovers that Safe again later', async () => {
@@ -795,20 +801,54 @@ describe('one Safe recovered alone, operator (RC-37)', () => {
   test('its Safe has the owners of one by hand, and its nonce is unspent: the other one can still land, and is heard to its end', async () => {
     const { w } = await split('monad')
     const { now } = await twice(w, 'monad')
+    w.monad.n.sends = 'lost'
     w.monad.mine({ owners: TWO.owners, needs: 1n })
     await goesFinal(w)
     after(READY_AGAIN_MS)
     await goesFinal(w)
+    w.monad.n.sends = 'mined'
     const ends = () => w.baseOp.acc.recoveryAttempt!.alone!.map((s) => s.at)
-    expect(ends()).toEqual(['recovered', undefined])
+    // The account is not whole while the other one is on its way there.
+    expect([ends(), progress(w).state]).toEqual([[undefined, undefined], 'split'])
     lands(w.monad, now)
     await goesFinal(w)
     expect(lineOf(w, 'monad')).toBe('waiting')
     later(w, WEEK + 60)
     await pass(w)
     for (let i = 0; i < 3; i++) (after(READY_AGAIN_MS), await goesFinal(w))
-    expect([ends(), lineOf(w, 'monad'), w.monad.n.needs, await askedOf(w)]).toEqual([['recovered', 'recovered'], 'done', 2n, 0])
+    expect([ends(), lineOf(w, 'monad'), w.monad.n.needs, await askedOf(w)]).toEqual([['gone', 'recovered'], 'done', 2n, 0])
   })
+
+  for (const way of ['the first one, once its owners are others again', 'the second one'])
+    for (const end of ['cancelled', 'finalized'] as const)
+      test(`its Safe has the owners of the first one by hand, the second is on its way, and then ${way}, lands: nothing of the hand stays, after a restart too, and it is heard until that one is ${end}`, async () => {
+        const { w } = await split('monad')
+        const { old, now } = await twice(w, 'monad')
+        const first = way !== 'the second one'
+        w.monad.n.sends = 'lost'
+        w.monad.mine({ owners: TWO.owners, needs: 1n })
+        for (let i = 0; i < 3; i++) (after(READY_AGAIN_MS), await goesFinal(w))
+        const says = () => [w.baseOp.acc.recoveryAttempt!.alone!.map((s) => s.at), lineOf(w, 'monad'), progress(w).state]
+        expect(says()).toEqual([[undefined, undefined], 'sending', 'split'])
+        restart(w, 'eth')
+        if (first) w.monad.mine({ owners: [K3], needs: 1n })
+        lands(w.monad, first ? old : now)
+        for (let i = 0; i < 3; i++) (after(READY_AGAIN_MS), await goesFinal(w))
+        expect([says(), (await askedOf(w)) > 0]).toEqual([[first ? [undefined, 'gone'] : [undefined, undefined], 'waiting', 'split'], true])
+        const { newOwners, newThreshold } = w.monad.n.request!
+        w.monad.n.now += BigInt(WEEK + 60)
+        if (end === 'cancelled') w.monad.cancel()
+        else w.monad.mine({ owners: [...newOwners], needs: newThreshold!, request: null })
+        for (let i = 0; i < 4; i++) (after(READY_AGAIN_MS), await goesFinal(w))
+        // Cancelled over the owners that it had before: it stayed behind. Over the ones by hand, those are for good now.
+        const want = [
+          { ends: ['gone', 'gone'], line: 'left-behind', state: 'split' },
+          { ends: ['recovered', 'gone'], line: 'done', state: 'bound' },
+          { ends: ['gone', 'recovered'], line: 'done', state: 'bound' },
+        ][end === 'cancelled' ? (first ? 0 : 1) : first ? 1 : 2]!
+        const [ends, line, state] = says() as [string[], string, string]
+        expect([{ ends, line, state }, await askedOf(w)]).toEqual([want, 0])
+      })
 
   for (const end of ['cancelled', 'finalized'] as const)
     test(`its Safe has the owners of one by hand and the other one waits there: nothing is over until that one is ${end}`, async () => {
@@ -849,19 +889,19 @@ describe('one Safe recovered alone, operator (RC-37)', () => {
     await pass(w, ['base'])
     reads.mockRestore()
     const ends = () => w.baseOp.acc.recoveryAttempt!.alone!.map((s) => s.at)
-    expect([ends(), progress(w).state]).toEqual([['recovered', undefined], 'split'])
+    expect([ends(), progress(w).state]).toEqual([[undefined, undefined], 'split'])
     if (!late) {
       // It is read, and has not landed: nothing waits there.
       after(READY_AGAIN_MS)
       await pass(w, ['base'])
-      expect([ends(), progress(w).state]).toEqual([['recovered', undefined], 'bound'])
+      expect([ends(), progress(w).state]).toEqual([[undefined, undefined], 'bound'])
       return
     }
     lands(w.monad, now)
     w.monad.settle()
     w.line.down = true
     for (let i = 0; i < 3; i++) (after(READY_AGAIN_MS), await pass(w, ['base']))
-    expect([ends(), progress(w).state]).toEqual([['recovered', undefined], 'split'])
+    expect([ends(), progress(w).state]).toEqual([[undefined, undefined], 'split'])
     w.monad.cancel()
     w.monad.settle()
     for (let i = 0; i < 3; i++) (after(READY_AGAIN_MS), await pass(w, ['base']))
@@ -1323,6 +1363,36 @@ describe('one Safe recovered alone, operator (RC-37)', () => {
     peer.recoveryAlone = real
     await pass(b.w)
     expect([lineOf(b.w, 'monad'), await code(asked(b.w, 'monad'))]).toEqual(['left-behind', 'ok'])
+  })
+
+  test('a Safe that the attempt recovered is asked for again, for the owners that the home has since: the account is not whole while that one waits, though it was recovered once', async () => {
+    const { w } = await split('eth')
+    await started(w, 'eth')
+    await pass(w)
+    later(w, WEEK / 2)
+    await started(w, 'monad')
+    await pass(w)
+    await goesFinal(w)
+    later(w, WEEK / 2 + 60)
+    for (let i = 0; i < 3; i++) (after(READY_AGAIN_MS), await goesFinal(w))
+    const says = () => [lineOf(w, 'eth'), lineOf(w, 'monad'), w.baseOp.acc.recoveryAttempt!.peers.find((p) => p.chainId === 143)!.at, progress(w).state]
+    expect(says()).toEqual(['done', 'waiting', 'recovered', 'split'])
+    later(w, WEEK / 2)
+    for (let i = 0; i < 3; i++) (after(READY_AGAIN_MS), await goesFinal(w))
+    expect(says()).toEqual(['done', 'done', 'recovered', 'bound'])
+  })
+
+  test('the same, and an owner closes it before it lands: it was recovered once, and nothing goes there any more', async () => {
+    const { w } = await split('eth')
+    await started(w, 'eth')
+    w.monad.n.sends = 'lost'
+    await started(w, 'monad')
+    await pass(w)
+    attemptsOf(w.monadOp.op).stopped(w.monadOp.acc, { ...targetOf('monad'), module: RECOVERY_MODULE }, 'an owner stopped it')
+    later(w, WEEK + 60)
+    for (let i = 0; i < 3; i++) (after(READY_AGAIN_MS), await goesFinal(w))
+    const { peers, alone } = w.baseOp.acc.recoveryAttempt!
+    expect([lineOf(w, 'eth'), peers.find((p) => p.chainId === 143)!.at, alone!.find((s) => s.chainId === 143)!.at, progress(w).state]).toEqual(['done', 'recovered', undefined, 'bound'])
   })
 
   test('what is not stored is not started, on either operator; and a refusal of the other leaves what there was', async () => {

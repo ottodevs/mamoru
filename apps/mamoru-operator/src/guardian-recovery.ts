@@ -786,7 +786,7 @@ export class GuardianRecoveryRelay {
       const now = await held()
       return now.recoveryNonce === BigInt(rec.recoveryNonce) && !this.recovers(now, file) ? 'not-guardian' : null
     }
-    // Another one that waits there used that nonce, whatever the owners are.
+    // Its own that waits is `asked`, so any request in the second part is another one: that one used the nonce, whatever the owners are.
     if (asked || (hasOwners(r, to) && !(r.request && r.recoveryNonce === BigInt(rec.recoveryNonce) + 1n))) return 'landed'
     // One that it took the place of: that is found by what follows it (`advance`), and is asked for then.
     if (insteadIn(rec, r, Number(number))) return null

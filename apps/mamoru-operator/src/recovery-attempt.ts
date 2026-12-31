@@ -785,15 +785,18 @@ export class RecoveryAttempts {
 
   /**
    * The same, kept once it is over there. With the one that recovered it, each other of its nonce is over in that same step, read or not: none of them
-   * can land any more, and nothing would ask for them again.
+   * can land any more, and nothing would ask for them again. With its nonce unspent nothing is: the owners came by hand and can go by hand, and each
+   * of them can still land.
    */
   private async endOn(acc: AccountState, a: RecoveryAttempt, t: AttemptTarget, to: string | OwnerSet): Promise<SafeStands | null> {
     const said = t.at ? null : await this.standsOn(acc, t, to)
     // Another one can have been read meanwhile.
     if (t.at) return { at: t.at }
     if (said?.at === 'gone') t.at = 'gone'
-    if (isWhole(said)) t.at = 'recovered'
-    if (isWhole(said) && !said.unspent) for (const x of this.ofNonce(a, t)) x.t.at ??= 'gone'
+    if (isWhole(said) && !said.unspent) {
+      t.at = 'recovered'
+      for (const x of this.ofNonce(a, t)) x.t.at ??= 'gone'
+    }
     return said
   }
 
@@ -992,7 +995,7 @@ export class RecoveryAttempts {
     return this.askedThere(a, s).filter(({ t }) => t.recoveryNonce === s.recoveryNonce && same(t.module, s.module))
   }
 
-  /** Whether one of them left it with the owners it was signed for, and no other one waits there. Asked until it is so, or none of them can be. */
+  /** Whether one of them left it with the owners it was signed for, and no other one waits there or is on its way. Asked until it is so, or none of them can be. */
   private async recoveredThere(acc: AccountState, a: RecoveryAttempt, s: { chainId: number; safe: string }): Promise<boolean> {
     const asked = this.askedThere(a, s)
     const had = asked.some(({ t }) => t.at === 'recovered')
@@ -1008,7 +1011,7 @@ export class RecoveryAttempts {
     if (!wait) this.unread.delete(id)
     const next = said.map((r, i) => (r === null ? this.now() + wait : r.at === 'waits' ? Math.max(soon, Math.min(Number(r.executeAfter) * 1000, late)) : r.at === 'not-landed' && !this.goesThere(open[i]!.t) ? late : soon))
     this.notBefore.set(id, Math.min(...next))
-    return (had || said.some(isWhole)) && said.every((r, i) => !!open[i]!.t.at || r?.at === 'not-landed')
+    return (had || said.some(isWhole)) && said.every((r, i) => !!open[i]!.t.at || isWhole(r) || (r?.at === 'not-landed' && !this.goesThere(open[i]!.t)))
   }
 
   /** By what is known of it, that one may still be sent by its operator, or waits there. */
@@ -1050,11 +1053,14 @@ export class RecoveryAttempts {
   /** How the recovery of that Safe alone is: by its record here, or by what its operator said last, of the last one that it has something of. */
   private aloneStands(acc: AccountState, a: RecoveryAttempt, s: AloneSafe): AloneSafe['stands'] {
     if (this.elsewhere(acc, s) === undefined) return this.standsIn(s.chainId, this.slot(acc, s.chainId), s.id)?.targets[0] ?? null
-    const its = this.askedThere(a, s)
-    const alone = its.flatMap(({ t }) => ('id' in t ? [t] : []))
-    const has = alone.findLast((t) => t.stands !== null) ?? s
-    // That an earlier one recovered it says nothing of one that its operator has.
-    return !this.goesThere(has) && (has.stands ? this.ofNonce(a, has) : its).some(({ t }) => t.at === 'recovered') ? doneBy(has) : has.stands
+    const all = this.askedThere(a, s)
+    const has = all.flatMap(({ t }) => ('id' in t ? [t] : [])).findLast((t) => t.stands !== null) ?? s
+    const its = has.stands === null ? all : this.ofNonce(a, has)
+    // What its operator says goes first until each one of that nonce has its end: that an earlier one recovered it says nothing of one that waits there.
+    if (has.stands !== null && its.some(({ t }) => !t.at)) return has.stands
+    if (its.some(({ t }) => t.at === 'recovered')) return doneBy(has)
+    // None recovered it, by final blocks. A "done" was of one that is not there any more, or of owners that came by hand.
+    return has.stands && OVER.includes(has.stands.state) ? has.stands : { ...doneBy(has), state: 'left-behind', executeAfter: null }
   }
 
   /** The account of that Safe on the operator that sends for it. Undefined when this one does. */
@@ -1383,10 +1389,10 @@ export class RecoveryAttempts {
 
   /**
    * The same, of those that are recovered alone. One that is done there can still be undone, until final blocks of its chain say what became of each one
-   * of its nonce, and that one of them recovered it: there is nothing more to hear of any of them then. When none did, how it ended is still to be heard.
+   * of its nonce: there is nothing more to hear of any of them then.
    */
   private asksAlone(acc: AccountState, a: RecoveryAttempt): AloneSafe[] {
-    const known = (s: AloneSafe, its = this.ofNonce(a, s)) => its.every(({ t }) => t.at) && its.some(({ t }) => t.at === 'recovered')
+    const known = (s: AloneSafe) => this.ofNonce(a, s).every(({ t }) => t.at)
     // One that it says it has nothing of can still be on its way there, while its text is good.
     return (a.alone ?? []).filter((s) => this.elsewhere(acc, s) && !known(s) && (s.stands === null ? this.now() - Date.parse(s.startedAt) < ID_KEPT_MS : !s.stands || !!s.stands.kept || !OVER.includes(s.stands.state)))
   }
