@@ -1,6 +1,6 @@
 -- otto/mamoru#613 (spec 018 RC-20 to RC-23): a recovery of every Safe of the account, from one challenge.
 -- Additive only. Apply before the Worker that reads it:
--- bunx wrangler d1 execute mamoru --remote --file migrations/d1/XXXX_recovery_targets.sql
+-- bunx wrangler d1 execute mamoru --remote --file migrations/d1/0061_recovery_targets.sql
 
 -- When the recovery file was shown for this challenge (ms): the list of Safes is answered once for each. Null: not yet.
 ALTER TABLE guardian_recovery_challenges ADD COLUMN asked_at INTEGER;
