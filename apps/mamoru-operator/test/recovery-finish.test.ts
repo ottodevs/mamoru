@@ -135,6 +135,29 @@ describe('how one Safe stands, in a block that is final (RC-30)', () => {
     expect(await at(net({ ...mine, nonce: 0n }))).toBe('not-landed')
   })
 
+  test('whether its nonce is spent, and whether another one waits there, is part of how it stands: two providers have to say that too', async () => {
+    const theirs = { newOwners: [other.address as Address], executeAfter: 1n }
+    const at = (n: Net, ...sees: (Parameters<Net['provider']>[0] | undefined)[]) =>
+      safeStands({ client: n.client, witnesses: sees.length ? sees.map((s, i) => ({ operator: `p${i}`, client: n.provider(s) })) : 'none' }, T, K3).catch((e: Error) => e.message)
+    const by = (nonce: bigint, request: typeof theirs | null) => net({ owners: [K3], nonce, request })
+    expect(await at(by(0n, null))).toEqual({ at: 'recovered', unspent: true })
+    expect(await at(by(1n, null))).toEqual({ at: 'recovered' })
+    expect(await at(by(0n, theirs))).toEqual({ at: 'recovered', pending: true })
+    expect(await at(by(1n, theirs))).toEqual({ at: 'recovered', pending: true })
+    expect(await at(by(2n, theirs))).toEqual({ at: 'recovered', pending: true })
+    // Its own request gives it the owners that it has.
+    expect(await at(by(1n, mine.request))).toEqual({ at: 'recovered' })
+    expect(await at(by(2n, mine.request))).toEqual({ at: 'recovered', pending: true })
+    const none = () => ({ request: null })
+    expect(await at(by(1n, theirs), undefined, undefined, none)).toEqual({ at: 'recovered', pending: true })
+    expect(await at(by(1n, theirs), undefined, none)).toBe('that it is recovered, and another one waits is not confirmed by 2 independent providers (p0: recovered, and another one waits, p1: recovered)')
+    expect(await at(by(0n, null), undefined, () => ({ nonce: 1n }))).toContain('that it is recovered, its nonce unspent is not confirmed')
+    // And of one that is still to land: whether the one before it is over.
+    const before = net({ request: theirs })
+    expect([await at(before, undefined, undefined, none), await at(net({}))]).toEqual([{ at: 'not-landed', early: true }, { at: 'not-landed' }])
+    expect(await at(before, undefined, none)).toContain('that it is not-landed, with one before it is not confirmed')
+  })
+
   test('a block with no hash is no answer, and what a provider says is told in one line, without what is secret in it', async () => {
     const n = net(mine)
     const says = (getBlock: () => Promise<unknown>) => new Proxy(n.provider(), { get: (t, k) => (k === 'getBlock' ? getBlock : Reflect.get(t, k)) })
@@ -213,6 +236,33 @@ describe('who finalizes, and when (RC-30)', () => {
     w.eth.settle()
     await pass(w)
     expect([w.slots(), w.sent()]).toEqual([['done', 'done', 'waiting'], [2, 1, 1]])
+  })
+
+  test('one that got the new passkey by hand while another request waits there holds the home, and then the end of the account, until nothing waits', async () => {
+    const byHand = (w: World) => {
+      w.monad.mine({ owners: [K3], nonce: w.monad.n.nonce + 1n, request: { newOwners: [other.address as Address], executeAfter: w.monad.n.now + 1_000_000n } })
+      w.monad.settle()
+    }
+    const { w } = await waiting()
+    waitIsOver(w)
+    byHand(w)
+    for (let i = 0; i < 3; i++) (after(NOT_THERE_AGAIN_MS), await pass(w, ['base']))
+    expect([w.slots()[0], w.sent()[0]]).toEqual(['waiting', 1])
+    w.monad.cancel()
+    w.monad.settle()
+    after(NOT_THERE_AGAIN_MS)
+    await pass(w, ['base'])
+    expect([w.slots()[0], w.sent()[0]]).toEqual(['done', 2])
+
+    const { w: v } = await waiting()
+    waitIsOver(v)
+    await pass(v, ['base'])
+    byHand(v)
+    for (let i = 0; i < 3; i++) (after(NOT_THERE_AGAIN_MS), v.base.settle(), v.eth.settle(), await pass(v, ['base']))
+    expect([v.slots().slice(0, 2), locked(v, 'home')]).toEqual([['home_ready', 'recovered'], true])
+    v.monad.cancel()
+    for (let i = 0; i < 3; i++) (after(NOT_THERE_AGAIN_MS), await goesFinal(v))
+    expect([v.slots()[0], locked(v, 'home')]).toEqual(['bound', false])
   })
 
   test('RCS-52: a cancel on Monad whose word is lost: the read of Monad shows it, and the home is not finalized', async () => {

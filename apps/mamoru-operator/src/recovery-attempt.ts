@@ -23,7 +23,7 @@ import { signedBy, verifyEveryRecovery, type EveryRecoveryText, type RecoveryLef
 import type { PasskeyOwner } from '@mamoru/account/passkey-owner'
 import { BackupOwnerRefusal } from './backup-owner.ts'
 import { closedForGood, hasLeft, insteadOf, isHomeState, replaced, type GuardianRecoveryRelay, type HomeState, type RecoveryRecord, type SafeForRecovery } from './guardian-recovery.ts'
-import { contractsAt, homeOwners, safeStands, type AskedSafe, type HomeOwners, type NetReader, type SafeStands } from './recovery-ready.ts'
+import { contractsAt, homeOwners, isWhole, safeStands, type AskedSafe, type HomeOwners, type NetReader, type SafeStands } from './recovery-ready.ts'
 import { attemptStands, doneBy, endedStands, isConfirming, recoveryStands, type PeerStands, type RecoveryStands } from './recovery-progress.ts'
 import { keepFor, withSigned } from './recovery-signed.ts'
 import { logErr, shortAddress } from './metrics.ts'
@@ -783,11 +783,17 @@ export class RecoveryAttempts {
     }
   }
 
-  /** The same, kept once it is over there. */
-  private async endOn(acc: AccountState, t: AttemptTarget, to: string | OwnerSet): Promise<SafeStands | null> {
+  /**
+   * The same, kept once it is over there. With the one that recovered it, each other of its nonce is over in that same step, read or not: none of them
+   * can land any more, and nothing would ask for them again.
+   */
+  private async endOn(acc: AccountState, a: RecoveryAttempt, t: AttemptTarget, to: string | OwnerSet): Promise<SafeStands | null> {
+    const said = t.at ? null : await this.standsOn(acc, t, to)
+    // Another one can have been read meanwhile.
     if (t.at) return { at: t.at }
-    const said = await this.standsOn(acc, t, to)
-    if (said?.at === 'recovered' || said?.at === 'gone') t.at = said.at
+    if (said?.at === 'gone') t.at = 'gone'
+    if (isWhole(said)) t.at = 'recovered'
+    if (isWhole(said) && !said.unspent) for (const x of this.ofNonce(a, t)) x.t.at ??= 'gone'
     return said
   }
 
@@ -819,7 +825,7 @@ export class RecoveryAttempts {
     const gone = others.filter((_, i) => said[i]?.at === 'gone')
     if (gone.length) this.endAttempt(acc, a, `its request on ${gone.map((t) => netOf(t.chainId)).join(', ')} is over, by a final block there`)
     else this.askLater(a.id, said)
-    return said.every((s) => s?.at === 'recovered' || s?.at === 'due')
+    return said.every((s) => isWhole(s) || s?.at === 'due')
   }
 
   /**
@@ -856,12 +862,12 @@ export class RecoveryAttempts {
     if (!a) return null
     if (rec.state === 'home_ready' && this.now() < (this.notBefore.get(a.id) ?? 0)) return { state: 'home_ready', why: 'the other networks are not finished' }
     const others = this.rest(a)
-    const said = await Promise.all(others.map((t) => this.endOn(acc, t, a.owner)))
+    const said = await Promise.all(others.map((t) => this.endOn(acc, a, t, a.owner)))
     const behind = a.leftOut.map((s) => netOf(s.chainId))
     const open: string[] = []
     others.forEach((t, i) => {
       const at = said[i]?.at
-      if (at === 'recovered') return
+      if (isWhole(said[i])) return
       if (at === 'gone' || (at && (a.ended || a.decision !== 'send' || this.isOver(acc, a, t)))) behind.push(netOf(t.chainId))
       else open.push(at ? netOf(t.chainId) : `${netOf(t.chainId)} could not be read`)
     })
@@ -981,14 +987,20 @@ export class RecoveryAttempts {
     return [...a.peers.filter(its).map((t) => ({ t, to: a.owner })), ...(a.alone ?? []).filter(its).map((t) => ({ t, to: t.to }))]
   }
 
-  /** Whether one of them left it with the owners it was signed for. Asked until it is so, or none of them can be. */
+  /** Of those, the ones that spend the same nonce as `s`: one of them can land. */
+  private ofNonce(a: RecoveryAttempt, s: AttemptTarget) {
+    return this.askedThere(a, s).filter(({ t }) => t.recoveryNonce === s.recoveryNonce && same(t.module, s.module))
+  }
+
+  /** Whether one of them left it with the owners it was signed for, and no other one waits there. Asked until it is so, or none of them can be. */
   private async recoveredThere(acc: AccountState, a: RecoveryAttempt, s: { chainId: number; safe: string }): Promise<boolean> {
     const asked = this.askedThere(a, s)
-    if (asked.some(({ t }) => t.at === 'recovered')) return true
+    const had = asked.some(({ t }) => t.at === 'recovered')
     const open = asked.filter(({ t }) => !t.at)
     const id = `${a.id} ${s.chainId}`
-    if (!open.length || this.now() < (this.notBefore.get(id) ?? 0)) return false
-    const said = await Promise.all(open.map(({ t, to }) => this.endOn(acc, t, to)))
+    if (!open.length) return had
+    if (this.now() < (this.notBefore.get(id) ?? 0)) return false
+    const said = await Promise.all(open.map(({ t, to }) => this.endOn(acc, a, t, to)))
     if (open.some(({ t }) => t.at)) this.deps.save(acc)
     // When the first of them can have changed. One that its operator says is over is asked too, only less often: that word decides nothing.
     const [soon, late] = [this.now() + NOT_THERE_AGAIN_MS, this.now() + READY_AGAIN_MS]
@@ -996,7 +1008,7 @@ export class RecoveryAttempts {
     if (!wait) this.unread.delete(id)
     const next = said.map((r, i) => (r === null ? this.now() + wait : r.at === 'waits' ? Math.max(soon, Math.min(Number(r.executeAfter) * 1000, late)) : r.at === 'not-landed' && !this.goesThere(open[i]!.t) ? late : soon))
     this.notBefore.set(id, Math.min(...next))
-    return said.some((r) => r?.at === 'recovered')
+    return (had || said.some(isWhole)) && said.every((r, i) => !!open[i]!.t.at || r?.at === 'not-landed')
   }
 
   /** By what is known of it, that one may still be sent by its operator, or waits there. */
@@ -1041,7 +1053,8 @@ export class RecoveryAttempts {
     const its = this.askedThere(a, s)
     const alone = its.flatMap(({ t }) => ('id' in t ? [t] : []))
     const has = alone.findLast((t) => t.stands !== null) ?? s
-    return !this.goesThere(has) && its.some(({ t }) => t.at === 'recovered') ? doneBy(has) : has.stands
+    // That an earlier one recovered it says nothing of one that its operator has.
+    return !this.goesThere(has) && (has.stands ? this.ofNonce(a, has) : its).some(({ t }) => t.at === 'recovered') ? doneBy(has) : has.stands
   }
 
   /** The account of that Safe on the operator that sends for it. Undefined when this one does. */
@@ -1076,7 +1089,7 @@ export class RecoveryAttempts {
     if (!at) return refuse(409, 'RECOVERY_NOT_BEHIND', `your account has nothing on ${net} that was left behind`)
     // Of another operator: by what was handed to it, until it says that it is over or the chain does. With the home recovered for good, the attempt left all it did not recover.
     const runs = at.ctx === undefined ? this.runs(this.slot(acc, asked.chainId).guardianRecovery) : this.askedThere(a, at).some(({ t }) => ('id' in t || home.state === 'home_ready') && this.goesThere(t))
-    if (runs) return refuse(409, 'RECOVERY_NOT_BEHIND', `a recovery of your account on ${net} runs already`)
+    if (runs) return this.runsAlready(net, at.ctx === undefined ? [this.slot(acc, asked.chainId).guardianRecovery] : this.askedThere(a, at).map(({ t }) => t.stands))
     const known = parseList(passkeys ?? [], (raw) => this.keyOf(raw), MOST_OWNERS).filter((k) => k !== null)
     const s = await this.standing(acc, at, guardian)
     if (s.kind === 'unread') return refuse(503, 'RECOVERY_READ_UNAVAILABLE', `your account on ${net} could not be read just now: nothing was sent, try again in a minute`)
@@ -1090,7 +1103,9 @@ export class RecoveryAttempts {
       if (!base || !there) throw new Error('that network is not read here')
       set = await homeOwners(base, acc.ctx.address, this.deps.scrub)
       if (set.owners.length > MOST_OWNERS) return refuse(409, 'RECOVERY_TARGET_REFUSED', `your account on Base has ${set.owners.length} owners, and a recovery of one account alone names ${MOST_OWNERS} at most: nothing was sent`)
-      if ((await safeStands(there, target, set, this.deps.scrub)).at === 'recovered') return refuse(409, 'RECOVERY_NOT_BEHIND', `your account on ${net} has the owners of your account on Base already`)
+      const now = await safeStands(there, target, set, this.deps.scrub)
+      if (isWhole(now)) return refuse(409, 'RECOVERY_NOT_BEHIND', `your account on ${net} has the owners of your account on Base already`)
+      if ('early' in now || 'pending' in now) return this.early(net)
       // The address of a passkey's owner is made of its key, so it is the same one there, and it is made with the request. Of any other
       // contract, on Base or there, nothing says that who signs with it is the same on both.
       const mine = set.owners.flatMap((o) => known.find((k) => isAddressEqual(k.address, o)) ?? [])
@@ -1102,6 +1117,20 @@ export class RecoveryAttempts {
       return refuse(503, 'RECOVERY_READ_UNAVAILABLE', 'your account could not be read just now: nothing was sent, try again in a minute')
     }
     return { target, owners: set.owners, threshold: set.threshold, keys, ...(at.ctx ? { ctx: at.ctx } : {}) }
+  }
+
+  /** What the person has to know of is one that waits there and is not finalized, whatever else was signed: it waits until an owner cancels it, or somebody ends it. */
+  private runsAlready(net: string, known: readonly (Pick<PeerStands, 'state' | 'held'> | RecoveryRecord | null | undefined)[]): never {
+    if (known.some((r) => r?.state === 'waiting' && r.held)) return refuse(409, 'RECOVERY_PENDING', `a recovery is already waiting on ${net}`)
+    return refuse(409, 'RECOVERY_NOT_BEHIND', `a recovery of your account on ${net} runs already`)
+  }
+
+  /**
+   * The final block still has the one before it to come, or waiting: that it landed, or that an owner cancelled it, can be taken back. A request signed
+   * on top could not land then, and what is known of that one, the owner's no too, would be gone.
+   */
+  private early(net: string): never {
+    return refuse(503, 'RECOVERY_READ_UNAVAILABLE', `a recovery on ${net} ended a moment ago, and that is not final yet: nothing was sent, try again in a few minutes`)
   }
 
   /** Whether one of those owners is a contract, by what was read of the home or on the network of the Safe, and not the signer of one of `keys`. */
@@ -1249,17 +1278,18 @@ export class RecoveryAttempts {
     const release = free()
     if (!release) return refuse(409, 'RECOVERY_BUSY', 'this account is being updated, try again later')
     try {
-      if (this.runs(acc.guardianRecovery)) return refuse(409, 'RECOVERY_NOT_BEHIND', 'a recovery of it runs already')
+      if (this.runs(acc.guardianRecovery)) return this.runsAlready(netOf(this.deps.chainId), [acc.guardianRecovery])
       const now = await this.deps.relay(this.deps.chainId)!.standing(safe, guardian)
       if (now.kind === 'unread') return refuse(503, 'RECOVERY_READ_UNAVAILABLE', 'the account could not be read just now')
       if (now.kind !== 'target') return refuse(409, 'RECOVERY_STALE', 'the account changed since this was signed, start again')
       // The home's operator asked the same of this chain, and what it says of it decides nothing here.
       const there = this.deps.reader(this.deps.chainId)
-      const other = await (there ? this.strangers(there, alone.owners, keys) : Promise.reject(new Error('this network is not read here'))).catch((e) => {
-        logErr(`[guardian-recovery] ${acc.accountKey.slice(0, 8)} ${netOf(this.deps.chainId)}: whether the owners it would have are contracts here was not read:`, (this.deps.scrub ?? String)(firstLine(e)))
+      const [other, last] = await (there ? Promise.all([this.strangers(there, alone.owners, keys), safeStands(there, alone.target, alone, this.deps.scrub)]) : Promise.reject(new Error('this network is not read here'))).catch((e) => {
+        logErr(`[guardian-recovery] ${acc.accountKey.slice(0, 8)} ${netOf(this.deps.chainId)}: whether the owners it would have are contracts here, or what its final block says, was not read:`, (this.deps.scrub ?? String)(firstLine(e)))
         return refuse(503, 'RECOVERY_READ_UNAVAILABLE', 'the account could not be read just now')
       })
       if (other) return refuse(409, 'RECOVERY_TARGET_REFUSED', 'one of its owners is a contract here that is not known to be the same as on Base')
+      if ('early' in last || 'pending' in last) return this.early(netOf(this.deps.chainId))
       const rec = await this.stageAlone(alone, { guardian, signature, challenge: nonce, keys })
       rec.home = account
       this.stored(acc, () => this.putInstead(acc, acc, rec))
@@ -1352,12 +1382,11 @@ export class RecoveryAttempts {
   }
 
   /**
-   * The same, of those that are recovered alone. One that is done there can still be undone, until a final block of its chain says it. When that block
-   * says that one of its nonce recovered the Safe, there is nothing more to hear of any of them.
+   * The same, of those that are recovered alone. One that is done there can still be undone, until final blocks of its chain say what became of each one
+   * of its nonce, and that one of them recovered it: there is nothing more to hear of any of them then. When none did, how it ended is still to be heard.
    */
   private asksAlone(acc: AccountState, a: RecoveryAttempt): AloneSafe[] {
-    const its = (s: AloneSafe) => this.askedThere(a, s).filter(({ t }) => t.recoveryNonce === s.recoveryNonce && same(t.module, s.module))
-    const known = (s: AloneSafe) => its(s).some(({ t }) => t.at === 'recovered') || (s.at === 'gone' && s.stands?.state === 'done')
+    const known = (s: AloneSafe, its = this.ofNonce(a, s)) => its.every(({ t }) => t.at) && its.some(({ t }) => t.at === 'recovered')
     // One that it says it has nothing of can still be on its way there, while its text is good.
     return (a.alone ?? []).filter((s) => this.elsewhere(acc, s) && !known(s) && (s.stands === null ? this.now() - Date.parse(s.startedAt) < ID_KEPT_MS : !s.stands || !!s.stands.kept || !OVER.includes(s.stands.state)))
   }
@@ -1427,18 +1456,21 @@ export class RecoveryAttempts {
   }
 
   /**
-   * One that its operator says is done: its chain is read until a final block says so, whatever became of the other Safes, and it is not asked of any
-   * more. When it is read again is one time for this and for `recoveredThere`, that asks if any of all of them recovered it.
+   * One that its operator says is done: its chain is read until final blocks say what became of each one of its nonce, whatever became of the other
+   * Safes, and then it is not asked of any more. The one that landed can be another of them. When it is read again is one time for this and for
+   * `recoveredThere`, that asks if any of all of them recovered it.
    */
   private async endsThere(acc: AccountState, a: RecoveryAttempt): Promise<void> {
     for (const s of this.asksAlone(acc, a)) {
       const id = `${a.id} ${s.chainId}`
       if (s.stands?.state !== 'done' || this.now() < (this.notBefore.get(id) ?? 0)) continue
-      const said = await this.endOn(acc, s, s.to)
-      const wait = said ? NOT_THERE_AGAIN_MS : this.longer(id)
-      if (said) this.unread.delete(id)
-      this.notBefore.set(id, this.now() + (s.at ? 0 : wait))
-      if (s.at) this.deps.save(acc)
+      const open = this.ofNonce(a, s).filter(({ t }) => !t.at)
+      const said = await Promise.all(open.map(({ t, to }) => this.endOn(acc, a, t, to)))
+      if (acc.recoveryAttempt !== a) return
+      const wait = said.includes(null) ? this.longer(id) : NOT_THERE_AGAIN_MS
+      if (!said.includes(null)) this.unread.delete(id)
+      this.notBefore.set(id, this.now() + (open.every(({ t }) => t.at) ? 0 : wait))
+      if (open.some(({ t }) => t.at)) this.deps.save(acc)
     }
   }
 

@@ -786,7 +786,8 @@ export class GuardianRecoveryRelay {
       const now = await held()
       return now.recoveryNonce === BigInt(rec.recoveryNonce) && !this.recovers(now, file) ? 'not-guardian' : null
     }
-    if (asked || hasOwners(r, to)) return 'landed'
+    // Another one that waits there used that nonce, whatever the owners are.
+    if (asked || (hasOwners(r, to) && !(r.request && r.recoveryNonce === BigInt(rec.recoveryNonce) + 1n))) return 'landed'
     // One that it took the place of: that is found by what follows it (`advance`), and is asked for then.
     if (insteadIn(rec, r, Number(number))) return null
     // Of the ones that carried it one landed, or none did and something else used the nonce: not while a node still has one with no receipt.
@@ -1036,7 +1037,8 @@ export class GuardianRecoveryRelay {
     // RC-38: the nonce is judged before the owners. A request that lands moves the module's nonce past the one the file signed,
     // and nothing moves it back: a block with it moved is one after this request, and only there do the owners say how it
     // ended. The new passkey may have been the one owner before, and a node far behind still shows that.
-    const how = this.endedAs(rec, { owners: r.owners, threshold: r.threshold, nonce: r.recoveryNonce, waits: !!r.request })
+    const how = this.endedAs(rec, { owners: r.owners, threshold: r.threshold, nonce: r.recoveryNonce, request: r.request })
+    if (how === 'waits' && !isRequestFor(r.request, newOwnersOf(rec))) return { kind: 'foreign', newOwners: r.request!.newOwners, executeAfter: r.request!.executeAfter }
     const landed = how !== 'before'
     if (how === 'done') return this.take(rec, { kind: 'seen', seen: this.seenAt('done', block, r.owners) })
     if (plan.kind === 'none' || plan.kind === 'done') {
@@ -1113,13 +1115,14 @@ export class GuardianRecoveryRelay {
     return f.from ? (getAddress(f.from) as Address) : this.deps.relayer()
   }
 
-  /** How this recovery ended, by what a Safe held in one block. `before`: it had not landed there; `waits`: a request is there. */
-  private endedAs(rec: RecoveryRecord, r: { owners: readonly string[]; threshold: bigint; nonce: bigint; waits: boolean }): 'before' | 'waits' | 'done' | 'changed' | 'cancelled' | 'taken' {
+  /** How this recovery ended, by what a Safe held in one block. `before`: it had not landed there; `waits`: a request is there. When another one used its nonce, it never landed, also with its owners there. */
+  private endedAs(rec: RecoveryRecord, r: { owners: readonly string[]; threshold: bigint; nonce: bigint; request: Extract<GuardianRead, { kind: 'safe' }>['request'] }): 'before' | 'waits' | 'done' | 'changed' | 'cancelled' | 'taken' {
     const has = (o: string) => r.owners.some((x) => isAddressEqual(getAddress(x), getAddress(o)))
     if (r.nonce <= BigInt(rec.recoveryNonce)) return 'before'
+    if (r.request && r.nonce === BigInt(rec.recoveryNonce) + 1n && !isRequestFor(r.request, newOwnersOf(rec))) return 'waits'
     // Of a Safe that gets several, how many of them sign is part of it: they can be the owners that it had.
     if (hasOwners({ owners: r.owners as Address[], threshold: rec.to ? r.threshold : 1n }, newOwnersOf(rec))) return 'done'
-    if (r.waits) return 'waits'
+    if (r.request) return 'waits'
     // One that was an owner before too says nothing of the end.
     const came = (rec.to?.owners ?? [rec.owner]).filter((o) => !rec.to || !rec.ownersBefore.some((b) => isAddressEqual(getAddress(b), o as Address)))
     return came.some(has) ? 'changed' : rec.ownersBefore.some(has) ? 'cancelled' : 'taken'
@@ -1275,7 +1278,7 @@ export class GuardianRecoveryRelay {
       const nonce = await client.readContract({ ...of, functionName: 'nonce' })
       const request = await client.readContract({ ...of, functionName: 'getRecoveryRequest' })
       const threshold = rec.to ? await client.readContract({ address: safe, abi: safeAbi, functionName: 'getThreshold', ...there }) : 1n
-      return { block, how: this.endedAs(rec, { owners, threshold, nonce, waits: request.executeAfter > 0n }) }
+      return { block, how: this.endedAs(rec, { owners, threshold, nonce, request: request.executeAfter > 0n ? { approvals: request.guardiansApprovalCount, ...request, newOwners: [...request.newOwners] } : null }) }
     })
     const answers = said.flatMap((s) => (s.answer ? [{ operator: s.operator, ...s.answer }] : []))
     const is = (a: { how: string }) => (kinds as string[]).includes(a.how)

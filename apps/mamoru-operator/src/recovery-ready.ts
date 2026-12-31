@@ -17,16 +17,22 @@ export type AskedSafe = { chainId: number; safe: string; module: string; recover
 /**
  * `recovered`: the new passkey is the one owner, or the Safe has the owners it was to have, whoever finalized it. `due`: its request waits and its time is over. `waits`: until
  * `executeAfter`. `not-landed`: the nonce the file signed is not used. `gone`: it was, and that request is not there: cancelled, or
- * another one took its place.
+ * another one took its place. `unspent`: those owners came in another way, so it can still land. `pending`: they did too, and another request
+ * waits there, that can take them away again. `early`: nor is the nonce before it, or what used that one waits still in this block, so a later one
+ * that has neither can be taken back.
  */
-export type SafeStands = { at: 'recovered' | 'due' | 'not-landed' | 'gone' } | { at: 'waits'; executeAfter: bigint }
+export type SafeStands = { at: 'due' | 'gone' } | { at: 'recovered'; unspent?: true; pending?: true } | { at: 'not-landed'; early?: true } | { at: 'waits'; executeAfter: bigint }
+const wordOf = (s: SafeStands): string => ('pending' in s ? `${s.at}, and another one waits` : 'unspent' in s ? `${s.at}, its nonce unspent` : 'early' in s ? `${s.at}, with one before it` : s.at)
+
+/** It has those owners, and nothing waits there that could change them. */
+export const isWhole = (s: SafeStands | null | undefined): s is Extract<SafeStands, { at: 'recovered' }> => s?.at === 'recovered' && !s.pending
 
 /**
  * By this operator's own node, and by two independent providers that are more than those that say otherwise, each in the block that
  * it has as final. Throws when it is not read, or they do not agree: nothing is known then. `since` (unix seconds): a block from before it says nothing.
  */
 export const safeStands = (net: NetReader, t: AskedSafe, to: NewOwners, scrub?: (text: string) => string, since = 0): Promise<SafeStands> =>
-  agreed(net, (client) => standsAt(client, t, to, since), (s) => s.at, scrub)
+  agreed(net, (client) => standsAt(client, t, to, since), wordOf, scrub)
 
 /** `word`: what two of them have to say the same of, and what is told when they do not. */
 async function agreed<T>(net: NetReader, read: (client: PublicClient) => Promise<T>, word: (answer: T) => string, scrub?: (text: string) => string): Promise<T> {
@@ -78,9 +84,11 @@ async function standsAt(client: PublicClient, t: AskedSafe, to: NewOwners, since
   const at = { blockHash: hash, requireCanonical: true }
   const r = await readGuardian({ getCode: (a) => c.getCode({ ...a, ...at }), readContract: (a) => c.readContract({ ...a, ...at }) }, getAddress(t.safe) as Address, registryFor(t.chainId), getAddress(t.module) as Address)
   if (r.kind !== 'safe') throw new Error(r.kind === 'none' ? 'the Safe reads as not deployed' : r.error)
-  if (hasOwners(r, to)) return { at: 'recovered' }
-  if (r.recoveryNonce <= BigInt(t.recoveryNonce)) return { at: 'not-landed' }
+  const spent = r.recoveryNonce - BigInt(t.recoveryNonce)
   // The module counts one more for each request it takes, and neither a cancel nor a finalize moves it: at any other count what waits is another one.
-  if (r.recoveryNonce !== BigInt(t.recoveryNonce) + 1n || !isRequestFor(r.request, to)) return { at: 'gone' }
+  const its = spent === 1n && isRequestFor(r.request, to)
+  if (hasOwners(r, to)) return { at: 'recovered', ...(r.request && !its ? { pending: true } : spent > 0n ? {} : { unspent: true }) }
+  if (spent <= 0n) return { at: 'not-landed', ...(spent < 0n || r.request ? { early: true } : {}) }
+  if (!its) return { at: 'gone' }
   return timestamp >= r.request!.executeAfter ? { at: 'due' } : { at: 'waits', executeAfter: r.request!.executeAfter }
 }
