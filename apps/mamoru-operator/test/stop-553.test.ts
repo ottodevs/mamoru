@@ -1989,6 +1989,46 @@ describe('what both reviews of its sixth round found (otto/mamoru#649)', () => {
     expect(-fell(w)).toBeCloseTo(0.1, 3)
   })
 
+  test('a deposit that somebody spent on the token before it fell, beside an operation of the engine: it is in the pools', async () => {
+    const w = world()
+    await w.review({ stable: 20, weth: 280 })
+    w.later()
+    w.engine(4)
+    w.deposit(60)
+    // 50 of those 80 went into WETH, and it fell by a third: 110 of the 360.
+    await w.review({ stable: 0, usdc: 30, weth: 330, by: 2 / 3 })
+    expect(fell(w)).toBeCloseTo(1 / 3, 3)
+  })
+
+  test('nothing in the pools at the last read, bought by the engine beside money that came and went, and a rise: no gain', async () => {
+    const w = world()
+    await w.review({ stable: 4 })
+    w.later()
+    w.engine(4, { step: 'enter_swap', tokenIn: 'USDC', tokenOut: 'WETH', amountIn: String(raw(1.2)), amountOut: String((raw(1.2) << 192n) / WETH.sqrtPriceX96 ** 2n) } as never)
+    await w.review({ weth: 1.2, by: 1.5 })
+    expect(fell(w)).toBeCloseTo(0, 4)
+  })
+
+  test('a harvest that went to savings beside a rise was in the account that rose', async () => {
+    const w = world()
+    await w.review({ stable: 700, weth: 300 })
+    w.later()
+    w.harvest(100)
+    await w.review({ stable: 600, weth: 300, by: 1.5 })
+    expect(-fell(w)).toBeCloseTo(0.15, 3)
+  })
+
+  test('the engine buys and sells more than there was at the last read, beside a rise: it is no fall', async () => {
+    const w = world()
+    await w.review({ stable: 950, weth: 50 })
+    w.later()
+    const [usdc, weth] = [(x: number) => String(raw(x)), (x: number) => String((raw(x) << 192n) / WETH.sqrtPriceX96 ** 2n)]
+    w.engine(4, { step: 'enter_swap', tokenIn: 'USDC', tokenOut: 'WETH', amountIn: usdc(100), amountOut: weth(100) } as never)
+    w.engine(8, { step: 'enter_swap', tokenIn: 'WETH', tokenOut: 'USDC', amountIn: weth(150), amountOut: usdc(150) } as never)
+    await w.review({ stable: 1_000, by: 1.5 })
+    expect(fell(w)).toBeCloseTo(0, 4)
+  })
+
   test('the worst order is the one that takes the largest part, not the most money', async () => {
     // Pools that fall less than their token, all of it withdrawn here; WETH that somebody sent, that fell whole, and a third sold.
     const w = world()

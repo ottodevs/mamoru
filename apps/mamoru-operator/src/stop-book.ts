@@ -186,23 +186,18 @@ export function pricedSince(last: StopBook['last'], obs: Observation, prices: St
   const [net, slack] = [c.rest + d.rest - a.rest, gainSlackOf(was)]
   const [min, max] = [(p: bigint, q: bigint) => (p < q ? p : q), (p: bigint, q: bigint) => (p > q ? p : q)]
   const on = (by: bigint, base: bigint) => (base > 0n ? was + (was * by) / base : was)
+  // What came in may be in the pools already.
   const left = max(0n, b.calm - known.came)
-  // The largest account: with what has its first price now, which it may have held then too.
+  // The largest account it can have been, what it is now and what it was then, with what has its first price now.
   const [full, held] = [stopWorthAt(obs, prices, policy) - b.by + known.saved, stopWorthAt(then, prices, policy) - a.by]
-  const still = on(a.by, a.risk + a.calm)
   const atOnce = on(b.by, b.by < 0n ? b.risk + left : full)
-  // The smallest account: no more than it was less what was paid out, for what came in may have come after; no less than what fell of
-  // it, nor than what of it the prices move; and else the smaller of the two, for cash that became another token is still there. What
-  // of it is not there any more may have been sold after they moved, and then the cash of now has what that paid.
-  const small = (x: typeof a) => {
-    const gone = max(0n, x.risk + x.by - (b.risk + b.by))
-    // Nor under the dust of an emptied one, where a unit of rounding would be a fall.
-    const there = max(x.risk + max(0n, min(left - gone, a.calm - (c.risk - a.risk))), b.risk + left)
-    return [x.core, -x.by, DEFAULT_MIN_ENTRY, min(was - known.paid, there)].reduce(max)
-  }
+  // The smallest one with `x` in the pools: that and the cash of now, less what those of `x` that are gone would pay for, if they were
+  // sold after the prices moved. No more than it was less what was paid out, for what came in may have come after. No less than what
+  // the prices moved of it, nor than the dust of an emptied one, where a unit of rounding would be a fall.
+  const small = (x: typeof a) => [x.core, -x.by, DEFAULT_MIN_ENTRY, min(was - known.paid, x.risk + max(0n, left - max(0n, x.risk + x.by - (b.risk + b.by))))].reduce(max)
   // What it sold missed a rise, at most all of it: more than it held then is something that came in.
-  const ways = [a, b, c, a.by > 0n ? { ...a, by: max(0n, d.by) } : a].map((x) => on(x.by, x.by < 0n ? small(x) : max(held + known.came, full)))
-  return { still, atOnce, least: ways.reduce(min), others: (c.rest !== d.rest && b.rest + slack < net) || b.by > max(0n, c.by + d.by - a.by) + slack }
+  const ways = [b, c, a.by > 0n ? { ...a, by: max(0n, d.by) } : a].map((x) => on(x.by, x.by < 0n ? small(x) : max(held + known.came, full)))
+  return { still: was + a.by, atOnce, least: ways.reduce(min), others: (c.rest !== d.rest && b.rest + slack < net) || b.by > max(0n, c.by + d.by - a.by) + slack }
 }
 
 /**
