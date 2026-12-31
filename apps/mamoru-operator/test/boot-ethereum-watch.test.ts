@@ -1,6 +1,6 @@
 // otto/mamoru#652: the operator of Base started with an RPC of Ethereum watches its accounts' Safes there, through a purpose of its own;
 // without one it says nothing of them, which the Worker tells ops.
-import { afterAll, afterEach, expect, test } from 'bun:test'
+import { afterAll, afterEach, expect, spyOn, test } from 'bun:test'
 import { randomBytes } from 'node:crypto'
 import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -11,6 +11,7 @@ import { ethereumRegistry } from '@mamoru/registry'
 import { multicall3Abi, multicall3Of } from '@mamoru/rpc'
 import { recoveryModuleCode } from '../../../packages/scenarios/recovery-module/index.ts'
 import { bootOperator } from '../src/boot.ts'
+import { registrableDomain } from '../src/rpc-proxy.ts'
 
 const env = { ...process.env }
 const stops: (() => void)[] = []
@@ -81,4 +82,27 @@ test('without one: its answer says nothing of Ethereum', async () => {
   const { op } = await boot()
   await op.tickRecoveryWatchEthereum()
   expect('others' in op.recoveriesView()).toBe(false)
+})
+
+test('its first lines say how many operators the watch can tell apart: an alert when somebody has to name one, and not on a fork that asks one node', async () => {
+  // Not an address of this machine for the operator, and nobody else's either.
+  const away = () => node(1).url.replace('127.0.0.1', '0.0.0.0')
+  const said = async (l1: string) => {
+    const [log, err] = [spyOn(console, 'log').mockImplementation(() => {}), spyOn(console, 'error').mockImplementation(() => {})]
+    try {
+      await boot(l1)
+      return [log, err].map((s) => s.mock.calls.map((c) => c.map(String).join(' ')).filter((l) => l.includes('the recovery watch of chain 1')))
+    } finally {
+      ;(log.mockRestore(), err.mockRestore())
+    }
+  }
+  const none = 'no named operator: no new recovery there is told to its owner, only to ops'
+  expect(await said(node(1).url)).toEqual([[], [expect.stringContaining(`has 1 provider and ${none}`)]])
+  process.env.MAMORU_RECOVERY_WITNESSES = 'none'
+  expect(await said(node(1).url)).toEqual([[expect.stringContaining('believes the one node that it has')], []])
+  delete process.env.MAMORU_RECOVERY_WITNESSES
+  process.env.MAMORU_L1_RPC_FALLBACKS = away()
+  expect(await said(away())).toEqual([[], [expect.stringMatching(new RegExp(`^\\[alert\\] \\(MAMORU_RPC_OPERATORS\\).* has 2 providers and ${none}$`))]])
+  process.env.MAMORU_RPC_OPERATORS = `${registrableDomain('0.0.0.0')}=somebody`
+  expect(await said(away())).toEqual([[expect.stringContaining('has 2 providers and 1 named operator (somebody)')], []])
 })

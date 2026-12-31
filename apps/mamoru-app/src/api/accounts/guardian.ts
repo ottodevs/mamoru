@@ -565,9 +565,9 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     const on = stopAt(row, body)
     if (!on) return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
     // The one on Monad has to be the account's too before anything is sent. One that follows the home is told by its prepare (`offer`), given back.
-    const { offer, ...approval } = body
+    const { offer, chainId: _, ...approval } = body
     if (on.chainId === MONAD && !(await stopThere(c, row, MONAD, { chainId: MONAD, safe: on.safe, offer }))) return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
-    const r = await operatorSend(c, row, `guardian/${action}`, JSON.stringify(approval), body.credentialId, 'cancel')
+    const r = await operatorSend(c, row, `guardian/${action}`, JSON.stringify({ ...approval, ...(on.chainId === BASE ? {} : { chainId: on.chainId }) }), body.credentialId, 'cancel')
     if (r instanceof Response) return r
     if (r.status === 200 && action === 'cancel') {
       try {

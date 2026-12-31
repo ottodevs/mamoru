@@ -197,9 +197,10 @@ which can then do everything the first passkey did.
   answer whether it took one, nobody has checked who approved it: the attempt is held, not ended. Nothing of it is
   sent or finalized, the home included, until that operator says so, or its chain does in a final block from after the
   approval; a request that still waits there 15 minutes later was not stopped, and the attempt goes on. Each such
-  approval starts the 15 minutes again, and the hold ends two hours after the first all the same, for as long again at
-  least: a session with no signer cannot stop a recovery by asking. The home is finalized only once that chain was
-  read (RC-30), so nothing is lost by going on. Of an attempt that ended, Mamoru sends and finalizes nothing more on
+  approval starts the 15 minutes again, and the hold ends two hours after the first all the same. For two hours from
+  when it was let go none holds it, and ops is told of one that nobody answered then: a session with no signer cannot
+  stop a recovery by asking. The home is finalized only once that chain was read (RC-30), so nothing is lost by going
+  on. Of an attempt that ended, Mamoru sends and finalizes nothing more on
   any network, except to close a request (RC-28), and offers the cancels that are left. Each Safe with a request
   waiting on chain keeps its lock until that request is cancelled or finalized; the others are free. A waiting request
   can still be finalized by anyone, and the screen says so. Mamoru does not take an ended attempt up again: a person

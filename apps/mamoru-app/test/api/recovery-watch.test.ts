@@ -697,7 +697,7 @@ describe('the Safes besides the home (#652)', () => {
     const pass = async (ms: number, o: Partial<Record<string, unknown>>) => {
       err.mockClear()
       await run(db, { others, monad: [on143(a, { safe, accountKey: `${a.account_key}@143.o${'0'.repeat(16)}`, ...o })] }, at(ms))
-      return [(await home(a)).length, (await home(b)).length, err.mock.calls.filter((c) => String(c[0]).startsWith('[alert] recovery-watch') && String(c[0]).includes(safe.toLowerCase()) && String(c[0]).includes(a.account_key)).length]
+      return [(await home(a)).length, (await home(b)).length, err.mock.calls.filter((c) => String(c[0]).startsWith('[alert] recovery-watch') && String(c[0]).includes(String(o.safe ?? safe).toLowerCase()) && String(c[0]).includes(a.account_key)).length]
     }
     try {
       // An operator from before says nothing of them. Told the first time and once an hour.
@@ -705,7 +705,8 @@ describe('the Safes besides the home (#652)', () => {
       // With one the account never had, though its address were right; or with those of another address.
       const never = [NEVER, ...made]
       expect(await pass(7_200_000, { remoteOwners: now })).toEqual([0, 0, 1])
-      expect((await pass(7_260_000, { remoteOwners: never, safe: follower(a, never) })).slice(0, 2)).toEqual([0, 0])
+      // That the other Safe was told of in this hour says nothing of this one.
+      expect(await pass(7_260_000, { remoteOwners: never, safe: follower(a, never) })).toEqual([0, 0, 1])
       // One that is over makes nobody look.
       expect(await pass(10_800_000, { status: 'cancelled', endedAt: at(10_800_000).toISOString(), executeAfter: String(T0.getTime() / 1000 + 900_000) })).toEqual([0, 0, 0])
       expect(await pass(14_400_000, { remoteOwners: made })).toEqual([1, 0, 0])
@@ -748,8 +749,11 @@ describe('the Safes besides the home (#652)', () => {
     const broken = {
       ...db,
       prepare: (sql: string) => {
-        if (sql.includes('home_key')) throw new Error('D1_ERROR: overloaded')
-        return db.prepare(sql)
+        if (!sql.includes('home_key')) return db.prepare(sql)
+        const all = async () => {
+          throw new Error('D1_ERROR: overloaded')
+        }
+        return { all, bind: () => ({ all }) } as never
       },
     } as typeof db
     await expect(pendingRecoveriesOfUser(broken, a.user_id)).rejects.toThrow('overloaded')

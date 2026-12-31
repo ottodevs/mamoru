@@ -491,9 +491,10 @@ export class GuardianRelay {
    */
   private notSigned(account: GuardianAccount, change: GuardianChange, now: SafeNow): void {
     const signed = change.add.map((g) => account.signed?.(change.module, g) ?? null).filter((n) => n !== null)
+    if (!signed.length) return
     // Closed or cancelled, by what the module shows now: until two providers have that in a final block (`checkSigned`) a reorg can bring it back.
     const ended = isAddressEqual(now.module, change.module) && signed.every((n) => n < now.recoveryNonce)
-    if (signed.length) refuse(409, 'GUARDIAN_SIGNED_BEFORE', ended ? SIGNED_ENDED : SIGNED)
+    refuse(409, 'GUARDIAN_SIGNED_BEFORE', ended ? SIGNED_ENDED : SIGNED)
   }
 
   /** What a setup asks for. The team's Safe is asked for by name and never by address, and never with a Safe of the owner's own. */
@@ -728,7 +729,7 @@ export class GuardianRelay {
    * answer once this has, with the account free again: so a turn only reads, and writes nothing of the account. `over` is aborted then, for
    * the turn that waits for one answer before it asks the rest: it does not begin the rest.
    */
-  async submit(account: GuardianAccount, action: GuardianAction, body: OwnerSignature, onSend?: (p: { guardian: Address | null; nonce: bigint; hash: Hex }) => void, gate?: () => void, turn?: (over: AbortSignal) => Promise<void>): Promise<GuardianDone> {
+  async submit(account: GuardianAccount, action: GuardianAction, body: OwnerSignature, onSend?: (p: { guardian: Address | null; nonce: bigint; hash: Hex; module: Address }) => void, gate?: () => void, turn?: (over: AbortSignal) => Promise<void>): Promise<GuardianDone> {
     const good = (): Prepared => {
       const p = body && typeof body.prepareId === 'string' ? this.prepared.get(body.prepareId) : undefined
       if (!p || p.accountKey !== account.accountKey || p.action !== action || !isAddressEqual(p.safe, account.safe)) return refuse(404, 'PREPARE_NOT_FOUND', NOT_KNOWN)
@@ -807,7 +808,7 @@ export class GuardianRelay {
           if (action === 'remove') this.stillRecovers(account, now, held.guardian!)
           if (action === 'setup') this.notSigned(account, held.change!, now)
           if (held.closes) this.stillKept(account, held.closes)
-          onSend?.({ guardian: held.guardian, nonce: held.tx.nonce, hash: h })
+          onSend?.({ guardian: held.guardian, nonce: held.tx.nonce, hash: h, module: held.module })
         } catch (why) {
           refused = { why }
           throw why

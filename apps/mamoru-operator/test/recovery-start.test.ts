@@ -1938,6 +1938,8 @@ describe('ops', () => {
     expect([await says(null).recoveryStands(monadCtx, 'this one'), await says({ ...line, more: 'x', over: 'yes' }).recoveryStands(monadCtx, 'this one'), await says({ ...line, executeAfter: null, over: true }).recoveryStands(monadCtx, 'this one')]).toEqual([null, line, { ...line, executeAfter: null, over: true }] as never)
     const behind = { ...line, state: 'left-behind', executeAfter: null }
     expect([await says({ ...behind, kept: true }).recoveryStands(monadCtx, 'this one'), await says({ ...behind, kept: 'yes' }).recoveryStands(monadCtx, 'this one')]).toEqual([{ ...behind, kept: true }, behind] as never)
+    // That an owner's stop of it is being confirmed there, as that operator says it.
+    expect([await says({ ...line, confirming: true }).recoveryStands(monadCtx, 'this one'), await says({ ...line, confirming: 'yes' }).recoveryStands(monadCtx, 'this one')]).toEqual([{ ...line, confirming: true }, line] as never)
     // One that did not come whole is not "nothing of it": that would end the attempt.
     const cut = new RemotePeer(143, 'http://127.0.0.1:1', SECRET, async () => new Response('{"chainId":143,"sa'))
     await expect(cut.recoveryStands(monadCtx, 'this one')).rejects.toThrow('did not say how its request is')

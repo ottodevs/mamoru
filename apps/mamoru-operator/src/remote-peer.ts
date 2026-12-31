@@ -215,9 +215,9 @@ export class RemotePeer {
   async recoveryStands(remote: AccountContext, attempt: string): Promise<Stands | null> {
     const said = await this.recovery(remote, 'recovery-stands', { attempt })
     if (said === null) return null
-    const { chainId, safe, state, executeAfter, waitSeconds, over, kept } = (said ?? {}) as Record<string, unknown>
+    const { chainId, safe, state, executeAfter, waitSeconds, over, kept, confirming } = (said ?? {}) as Record<string, unknown>
     if (chainId !== this.chainId || !isSafe(safe) || !isAddressEqual(safe, getAddress(remote.address)) || !isOne(STANDS, state) || !(executeAfter === null || isWhole(executeAfter)) || !isWait(waitSeconds)) throw new RemotePeerError(502, 'HTTP_502', 'the operator on the other network did not say how its request is')
-    return { chainId, safe, state: state as Stands['state'], executeAfter, waitSeconds: waitSeconds as number, ...(over === true ? { over } : {}), ...(kept === true ? { kept } : {}) }
+    return { chainId, safe, state: state as Stands['state'], executeAfter, waitSeconds: waitSeconds as number, ...(confirming === true ? { confirming } : {}), ...(over === true ? { over } : {}), ...(kept === true ? { kept } : {}) }
   }
 
   /**

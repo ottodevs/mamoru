@@ -390,6 +390,13 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
         expect((await ask())[1].targets).toEqual([expect.objectContaining({ state: 'waiting' })])
         expect(((await ask())[1].targets as { confirming?: unknown }[])[0]!.confirming).toBe(told as never)
       }
+      // Only of what a cancel or a close can be of.
+      const said: unknown[] = []
+      for (const state of ['waiting', 'open', 'done', 'cancelled', 'left-behind', 'staged']) {
+        say({ ...stands(), targets: [{ ...stands().targets[0], state, confirming: true }] })
+        said.push(((await ask())[1].targets as { confirming?: unknown }[])[0]!.confirming)
+      }
+      expect(said).toEqual([true, true, undefined, undefined, undefined, undefined])
       say(stands())
       // A page asks for days: it is not counted with the attempts of the network.
       for (let i = 0; i < 25; i++) expect((await ask())[0]).toBe(200)

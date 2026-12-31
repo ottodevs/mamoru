@@ -405,8 +405,15 @@ describe('a Safe on Monad that was made between two changes of the owners (#652)
   test('refused: an owner the account never had, owners it had that give another address, in another order, twice, or no owner set', async () => {
     const x = await between()
     const never = [STRANGER, ...x.made]
-    expect(await x.all(never, follower(x.c, never))).toEqual(NO)
+    const twice = [WALLET, ...x.made]
+    expect([await x.all(never, follower(x.c, never)), await x.all(twice, follower(x.c, twice))]).toEqual([NO, NO])
     for (const owners of [never, x.c.owners, [...x.made].reverse(), [P2, WALLET], [WALLET], [WALLET, ...x.made], Array(21).fill(WALLET), [], 'x', { length: 1 }, [null], ['x'], null]) expect([owners, await x.all(owners)]).toEqual([owners, NO])
+    // On Ethereum there is one address, and what an operator says there is of no owners.
+    const err = spyOn(console, 'error').mockImplementation(() => {})
+    const r = await x.w.prepared({ chainId: 1, safe: x.w.home }, stop('cancel', x.safe, 1), '/cancel/prepare')
+    const alerts = err.mock.calls.filter((c) => String(c[0]).startsWith('[alert]')).length
+    err.mockRestore()
+    expect([r, alerts]).toEqual(['BUILD_MISMATCH', 0])
     // Of another home.
     const other = { ...specOf(x.w.home), home: STRANGER }
     expect(await x.w.prepared({ chainId: 143, safe: x.safe }, { ...stop('cancel', x.safe, 143), offer: { chainId: 143, address: x.safe, spec: other, owners: x.made } }, '/cancel/prepare')).toBe('BUILD_MISMATCH')
@@ -566,6 +573,7 @@ describe('a recovery that is stopped on another Safe of the account (#613, RC-26
         ['nothing', { chainId: 1, safe: w.home }, null],
         ['at home, another Safe', {}, stop(action, STRANGER, 8453)],
         ['at home, the other stop', {}, stop(other, w.home, 8453)],
+        ['at home, a removal', {}, { ...removal(w.home, 8453, SENTINEL, FILE, 0n), action }],
       ]
       for (const [why, body, answer] of no) expect([action, why, await w.prepared(body, answer, path)]).toEqual([action, why, 'BUILD_MISMATCH'])
       expect(await w.prepared({ chainId: 143, safe: SLEEVE }, stop(action, SLEEVE, 143), path)).toBe(200)
@@ -652,6 +660,11 @@ describe('a recovery that is stopped on another Safe of the account (#613, RC-26
     const gone = () => w.raw.query('SELECT chain_id AS c FROM recovery_requests_by_module WHERE cancel_claimed_at IS NOT NULL ORDER BY c').all().map((r) => (r as { c: number }).c)
     const done = (chainId: number, safe: Address) => ({ state: 'done', action: 'cancel', cancelled: { module: SEVEN, executeAfter: String(END) }, status: { state: 'deployed', chainId, safe, request: null } })
     w.says(() => done(1, w.home))
+    // At home the network is not said, as in its prepare.
+    for (const action of ['cancel', 'close']) {
+      expect((await w.post(`/${action}`, { ...SIG, chainId: 8453 })).status).toBe(200)
+      expect(w.seen.at(-1)).toEqual({ path: `/${action}`, body: { ...SIG } })
+    }
     expect((await w.post('/close', { ...SIG, chainId: 1, safe: w.home })).status).toBe(200)
     expect([w.seen.at(-1), gone()]).toEqual([{ path: '/close', body: { ...SIG, chainId: 1, safe: w.home } }, []])
     // An answer about another Safe takes nothing off.
@@ -669,7 +682,7 @@ describe('a recovery that is stopped on another Safe of the account (#613, RC-26
     for (const [i, [chainId, safe]] of each.entries()) {
       w.says(() => done(chainId, safe))
       expect((await w.post('/cancel', { ...SIG, chainId, safe })).status).toBe(200)
-      expect([w.seen.at(-1), gone()]).toEqual([{ path: '/cancel', body: { ...SIG, chainId, safe } }, each.slice(0, i + 1).map(([c]) => c).sort((a, b) => a - b)])
+      expect([w.seen.at(-1), gone()]).toEqual([{ path: '/cancel', body: { ...SIG, ...(chainId === 8453 ? {} : { chainId }), safe } }, each.slice(0, i + 1).map(([c]) => c).sort((a, b) => a - b)])
     }
   })
 })

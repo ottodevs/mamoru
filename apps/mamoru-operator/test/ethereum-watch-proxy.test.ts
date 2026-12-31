@@ -148,7 +148,7 @@ describe('each provider of the watch on its own (#652)', () => {
     const of = (urls: string[]) => watchNodes({ url: `${proxy.url}c/ethwatch`, providers: urls.map((url) => ({ url, ours: url === A })), labelOf: proxy.labelOf, operators: new Map([['a-node.example', 'one'], ['b-node.example', 'one']]), timeoutMs: 1_000 })
     expect(of([A, B, P, Q]).map((n) => [n.operator, n.domain, n.ours])).toEqual([['one', 'a-node.example', true], ['one', 'b-node.example', false], [null, 'example.org', false], [null, 'example.net', false]])
     // Said at each start; an alert when it can tell nobody apart.
-    expect([watchLine(new WatchNodes(of([A, B, P, Q]))), watchLine(new WatchNodes(of([P, Q])))]).toEqual([
+    expect([watchLine(new WatchNodes(of([A, B, P, Q])), false), watchLine(new WatchNodes(of([P, Q])), false)]).toEqual([
       { none: false, line: 'the recovery watch of chain 1 has 4 providers and 1 named operator (one)' },
       { none: true, line: 'the recovery watch of chain 1 has 2 providers and no named operator: no new recovery there is told to its owner, only to ops' },
     ])

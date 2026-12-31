@@ -118,7 +118,7 @@ export function recoveryProgressView(said: unknown, bound: boolean): RecoveryPro
   const targets: RecoveryProgressView['targets'] = []
   for (const t of p.targets as Record<string, unknown>[]) {
     if (typeof t?.chainId !== 'number' || typeof t.safe !== 'string' || !isAddress(t.safe, { strict: false }) || !TARGETS.includes(t.state as never) || !unix(t.executeAfter) || typeof t.waitSeconds !== 'number') return null
-    targets.push({ chainId: t.chainId, network: chainName(t.chainId), safe: getAddress(t.safe), state: t.state as (typeof TARGETS)[number], executeAfter: t.executeAfter, waitSeconds: t.waitSeconds, ...(t.confirming === true ? { confirming: true } : {}) })
+    targets.push({ chainId: t.chainId, network: chainName(t.chainId), safe: getAddress(t.safe), state: t.state as (typeof TARGETS)[number], executeAfter: t.executeAfter, waitSeconds: t.waitSeconds, ...(t.confirming === true && (t.state === 'waiting' || t.state === 'open') ? { confirming: true } : {}) })
   }
   const state = p.state as RecoveryProgressView['state']
   const opens = state === 'home_ready' || state === 'bound' || state === 'split'

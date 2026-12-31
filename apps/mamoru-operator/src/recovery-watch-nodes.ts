@@ -64,12 +64,14 @@ export class WatchNodes {
 export const watchProviders = (upstream: string, trusted: readonly string[], fallbacks: readonly string[]): { url: string; ours: boolean }[] =>
   isLoopback(upstream) ? [{ url: upstream, ours: true }] : [...[upstream, ...trusted].map((url) => ({ url, ours: true })), ...fallbacks.map((url) => ({ url, ours: false }))]
 
-/** Said at each start: how many operators the watch of Ethereum can tell apart. `none`: it can confirm nothing there. */
-export const watchLine = (nodes: WatchNodes): { none: boolean; line: string } => {
+/** Said at each start: how many operators the watch of Ethereum can tell apart. `none`: it can confirm nothing there. `alone`: on a fork, where its one node is believed. */
+export const watchLine = (nodes: WatchNodes, alone: boolean): { none: boolean; line: string } => {
+  if (alone) return { none: false, line: 'the recovery watch of chain 1 believes the one node that it has (MAMORU_RECOVERY_WITNESSES)' }
   const who = nodes.operators
+  const has = `the recovery watch of chain 1 has ${nodes.all.length} provider${nodes.all.length === 1 ? '' : 's'}`
   return who.length
-    ? { none: false, line: `the recovery watch of chain 1 has ${nodes.all.length} providers and ${who.length} named operator${who.length === 1 ? '' : 's'} (${who.join(', ')})` }
-    : { none: true, line: `the recovery watch of chain 1 has ${nodes.all.length} providers and no named operator: no new recovery there is told to its owner, only to ops` }
+    ? { none: false, line: `${has} and ${who.length} named operator${who.length === 1 ? '' : 's'} (${who.join(', ')})` }
+    : { none: true, line: `${has} and no named operator: no new recovery there is told to its owner, only to ops` }
 }
 
 type Ask = (method: string, params: unknown) => Promise<unknown>

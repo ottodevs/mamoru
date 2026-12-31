@@ -1432,8 +1432,8 @@ export async function bootOperator(o: BootOptions) {
       const nodes = watchNodes({ url: `${l1WatchProxy.url}c/ethwatch`, providers: watchProviders(o.l1RpcUrl, l1Trusted, l1Fallbacks), labelOf: l1WatchProxy.labelOf, operators: rpcOperators(process.env.MAMORU_RPC_OPERATORS), timeoutMs: SIDE_CLIENT_TIMEOUT_MS })
       const watch = new WatchNodes(nodes)
       operator.watchEthereum(watch, operator.siblingBackup)
-      const { none, line } = watchLine(watch)
-      if (none && bo.recoveryWitnesses !== 'none') logErr('[alert] (MAMORU_RPC_OPERATORS)', line)
+      const { none, line } = watchLine(watch, bo.recoveryWitnesses === 'none')
+      if (none) logErr('[alert] (MAMORU_RPC_OPERATORS)', line)
       else console.log(`[recovery-watch] ${line}`)
     }
     operator.siblingHoldingsUsdc = (ctx) => bo.siblingHoldingsUsdc(ctx)

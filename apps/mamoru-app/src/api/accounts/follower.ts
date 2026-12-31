@@ -21,10 +21,10 @@ function named(owners: unknown): Address[] | null {
   return new Set(list).size === list.length ? list : null
 }
 
-/** The signers the account has or had by this side's own records, lowercase: of its creation and of the last confirmed set, each that proved it is the account's, and those of its last removal. */
+/** The signers the account has or had by this side's own records, lowercase: of its creation and of the last confirmed set, each that proved it is the account's, and those from before its last removal. */
 async function signersEver(db: Db, home: AccountRow, sets: readonly (readonly Address[])[]): Promise<Set<string>> {
   const removal = await removalOf(db, home.account_key)
-  return new Set([...sets.flat(), ...(removal ? [removal.owner, ...removal.before] : []), ...(await provenSigners(db, home.account_key)).keys()].map((o) => o.toLowerCase()))
+  return new Set([...sets.flat(), ...(removal?.before ?? []), ...(await provenSigners(db, home.account_key)).keys()].map((o) => o.toLowerCase()))
 }
 
 /**

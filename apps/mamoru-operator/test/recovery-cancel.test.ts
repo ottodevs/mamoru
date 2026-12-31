@@ -122,6 +122,68 @@ describe('a recovery that waits is cancelled on each Safe (RC-26, RC-27)', () =>
     expect(record(alone.w, 'base')).not.toHaveProperty('confirming')
   })
 
+  test('RC-24: so is the one on Monad, by the word of its operator; the time is counted by the clock of the passes', async () => {
+    const { w } = await started()
+    await ok(cancel(w, { chainId: 143 }))
+    await pass(w)
+    expect([lines(w), confirming(w)]).toEqual([['waiting', 'waiting', 'waiting'], [143]])
+    after(CONFIRMING_MS)
+    await pass(w)
+    expect([lines(w), confirming(w)]).toEqual([['waiting', 'waiting', 'waiting'], []])
+    const { w: x } = await started()
+    const attempts = (x.baseOp.op as unknown as { recoveryAttempts(): { now(): number } }).recoveryAttempts()
+    const at = Date.now() - 1000
+    attempts.now = () => at
+    await ok(cancel(x, {}))
+    attempts.now = () => at + CONFIRMING_MS - 1
+    expect(confirming(x)).toEqual([8453])
+    attempts.now = () => at + CONFIRMING_MS
+    expect(confirming(x)).toEqual([])
+  })
+
+  /** One more request there, on the other module, that somebody else started. */
+  const another = (w: World, net: 'base' | 'eth') => {
+    w[net].n.modules = [LONG, ...w[net].n.modules]
+    const client = w[net].client as unknown as { readContract(a: { address: Address; functionName: string }): Promise<unknown> }
+    const { readContract } = client
+    client.readContract = async (a) => (a.functionName === 'getRecoveryRequest' && a.address === LONG ? { guardiansApprovalCount: 1n, newThreshold: 1n, executeAfter: w[net].n.now + 9n, newOwners: [REMOTE] } : readContract(a))
+  }
+
+  test('with two modules there, the cancel of what waits on the other one is not of the file\'s: its line does not say so, and its attempt goes on', async () => {
+    for (const [net, chainId] of [['base', 8453], ['eth', 1]] as const)
+      for (const how of ['mined', 'pool'] as const) {
+        const on = async (module: string) => {
+          const { w } = await started()
+          another(w, net)
+          const { request } = w[net].n
+          const p = await w.baseOp.op.prepareCancelRecovery(ctx, { chainId, module })
+          w[net].n.sends = how
+          const r = await said(w.baseOp.op.submitCancelRecovery(ctx, { chainId, ...sign(p as never, passkey) }))
+          // In this world a cancel takes off the one request that it knows of.
+          w[net].n.request = request
+          return [r, state(w), confirming(w)]
+        }
+        const answer = how === 'mined' ? 'OK' : '503 GUARDIAN_UNKNOWN'
+        expect([net, how, await on(LONG)]).toEqual([net, how, [answer, 'waiting', []]])
+        expect([net, how, await on(RECOVERY_MODULE)]).toEqual([net, how, [answer, 'ended', [chainId]]])
+      }
+    // What the operator of Monad says of its own.
+    for (const [module, ended] of [[LONG, 'waiting'], [RECOVERY_MODULE, 'ended']] as const) {
+      const { w } = await started()
+      const p = await w.baseOp.op.prepareCancelRecovery(ctx, { chainId: 143 })
+      w.line.says.set('cancel', JSON.stringify({ state: 'done', action: 'cancel', chainId: 143, safe: REMOTE, status: {}, cancelled: { module: module.toLowerCase(), executeAfter: '1' } }))
+      expect([module, await said(w.baseOp.op.submitCancelRecovery(ctx, { chainId: 143, ...sign(p as never, passkey) })), state(w)]).toEqual([module, 'OK', ended])
+    }
+    // And that operator, of the request that is all it has.
+    const { w } = await started()
+    const at = { chainId: 143, safe: REMOTE }
+    const attempts = (w.monadOp.op as unknown as { recoveryAttempts(): { stopped(...a: unknown[]): void } }).recoveryAttempts()
+    await quietly(async () => attempts.stopped(w.monadOp.acc, { ...at, module: LONG }, 'x'))
+    expect(record(w, 'monad')!.over).toBeUndefined()
+    await quietly(async () => attempts.stopped(w.monadOp.acc, { ...at, module: RECOVERY_MODULE.toLowerCase() }, 'x'))
+    expect(record(w, 'monad')!.over).toBeDefined()
+  })
+
   test('whatever is off, and while the account is being changed: it needs an owner and nothing else', async () => {
     const { w } = await started()
     w.flags.base = w.flags.monad = false
@@ -744,6 +806,77 @@ describe("an owner's act ends the attempt in the same step (RC-27)", () => {
     expect([p.stoppingSince, p.stopping! > was!] as unknown[]).toEqual([was, true])
   })
 
+  /** What ops is told of a stop that nothing is held for. */
+  const unheld = (l: string) => l.includes('got no answer and does not hold it') && l.includes('It can be an owner')
+  /** An approval for Monad that nobody answers: whether it is held, and what ops was told. */
+  const stops = async (w: World) => {
+    w.line.down = false
+    const p = await w.baseOp.op.prepareCancelRecovery(ctx, { chainId: 143 })
+    w.line.down = true
+    const err = spyOn(console, 'error').mockImplementation(() => {})
+    const code = await w.baseOp.op.submitCancelRecovery(ctx, { chainId: 143, ...sign(p as never, second) }).then(() => 'OK', (e: HttpError) => e.code)
+    const alerts = err.mock.calls.map((c) => c.map(String).join(' ')).filter((l) => l.startsWith('[alert] recovery on k') && unheld(l)).length
+    err.mockRestore()
+    w.line.down = false
+    return [code, held(w), alerts]
+  }
+
+  test('let go late, because no final block of Monad was read: the time with no hold is from then on, and a stop in it is told to ops once', async () => {
+    const { w } = await started()
+    for (let at = 0; at < 120; at += 10) (expect([at, await stops(w)]).toEqual([at, ['GUARDIAN_UNKNOWN', true, 0]]), later(w, 10 * MIN, ['base', 'eth']))
+    // Two hours and a half after the first one.
+    later(w, 30 * MIN, ['base', 'eth'])
+    await pass(w, ['base'])
+    expect(held(w)).toBe(true)
+    w.monad.settle()
+    await pass(w, ['base'])
+    expect(held(w)).toBe(false)
+    // Four hours and five minutes after the first one, and not two from when it was let go.
+    later(w, 95 * MIN)
+    expect([await stops(w), await stops(w)]).toEqual([['GUARDIAN_UNKNOWN', false, 1], ['GUARDIAN_UNKNOWN', false, 0]])
+    later(w, 24 * MIN)
+    expect(await stops(w)).toEqual(['GUARDIAN_UNKNOWN', false, 0])
+    later(w, 2 * MIN)
+    expect([await stops(w), w.baseOp.acc.recoveryAttempt!.peers[0]!.letGo]).toEqual([['GUARDIAN_UNKNOWN', true, 0], undefined])
+    // One stop alone, with no final block for three hours: it held it for as long, and the time with none is from then on too.
+    const { w: y } = await started()
+    expect(await stops(y)).toEqual(['GUARDIAN_UNKNOWN', true, 0])
+    later(y, 180 * MIN, ['base', 'eth'])
+    y.monad.settle()
+    await pass(y, ['base'])
+    expect(held(y)).toBe(false)
+    later(y, 119 * MIN)
+    expect(await stops(y)).toEqual(['GUARDIAN_UNKNOWN', false, 1])
+    later(y, 2 * MIN)
+    expect(await stops(y)).toEqual(['GUARDIAN_UNKNOWN', true, 0])
+    // One that was let go before, by its own fifteen minutes: the time with none is from two hours after the first, as it was.
+    const { w: x } = await started()
+    expect(await stops(x)).toEqual(['GUARDIAN_UNKNOWN', true, 0])
+    later(x, 16 * MIN)
+    await pass(x, ['base'])
+    expect([held(x), x.baseOp.acc.recoveryAttempt!.peers[0]!.letGo]).toEqual([false, undefined])
+    later(x, 109 * MIN)
+    expect(await stops(x)).toEqual(['GUARDIAN_UNKNOWN', false, 1])
+    later(x, 114 * MIN)
+    expect(await stops(x)).toEqual(['GUARDIAN_UNKNOWN', false, 0])
+    later(x, 2 * MIN)
+    expect(await stops(x)).toEqual(['GUARDIAN_UNKNOWN', true, 0])
+  })
+
+  test('no block from before the last stop lets go of it, whatever the first one says', async () => {
+    const { w } = await started()
+    later(w, WEEK + 60)
+    later(w, 10 * MIN, ['base', 'eth'])
+    await stops(w)
+    const p = w.baseOp.acc.recoveryAttempt!.peers[0]!
+    p.stoppingSince = new Date(Date.parse(p.stopping!) - 3 * HELD_MOST_MS).toISOString()
+    await pass(w, ['base'])
+    expect(held(w)).toBe(true)
+    later(w, MIN)
+    await pass(w, ['base'])
+    expect(held(w)).toBe(false)
+  })
+
   test('a 200 with nothing in it, or of something else, is no answer: it is held, and the word of the operator of Monad ends it', async () => {
     for (const says of ['', '{}', '{"state":"done","chainId":143}', '<html>']) {
       const { w } = await started()
@@ -1293,6 +1426,33 @@ describe('a close that goes out while something else looks at the record (RC-28)
     }
     expect(await said(w.baseOp.op.releaseGuardianRecovery('k', 'the person asked by mail', false, false, 1))).toBe('409 RECOVERY_CHANGED')
     expect([record(w, 'eth') === rec, rec.closes?.length]).toEqual([true, 1])
+  })
+
+  test('one that was seen on chain between the two looks is another record too', async () => {
+    const { w, rec } = await unsent()
+    const relay = relayOf(w, 'eth')
+    const { read } = relay
+    relay.read = async (...a) => {
+      const r = await read.apply(relay, a)
+      rec.onChain = true
+      return r
+    }
+    expect([await said(w.baseOp.op.releaseGuardianRecovery('k', 'the person asked by mail', false, false, 1)), record(w, 'eth') === rec]).toEqual(['409 RECOVERY_CHANGED', true])
+  })
+
+  test('of a dropped attempt, an operator that has nothing of it any more is asked once and no more', async () => {
+    const w = world()
+    const body = await asks(await w.baseOp.op.recoveryTargets(ctx, { guardian: FILE }))
+    w.line.lost.add('recovery-stage')
+    expect(await said(w.baseOp.op.startRecovery(ctx, body))).toBe('503 RECOVERY_READ_UNAVAILABLE')
+    w.line.lost.clear()
+    const asked = () => w.line.asked.filter((r) => r === 'recovery-stands').length
+    for (let i = 0; i < 2; i++) await pass(w)
+    // While that one can still land there it is.
+    expect([w.baseOp.acc.recoveryAttempt!.decision, asked()]).toEqual(['drop', 2])
+    delete w.monadOp.acc.guardianRecovery
+    for (let i = 0; i < 4; i++) (after(60_000), await pass(w))
+    expect(asked()).toBe(3)
   })
 
   test('a close that landed is released only by a read that shows its nonce spent, of the module that it was signed for', async () => {
