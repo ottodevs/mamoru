@@ -156,3 +156,5 @@ If step 3 cannot be done, the account stays empty and is not used again.
 ## To stop it
 
 The first passkey cancels from Home ("It wasn't me: cancel") or from Security ("Cancel recovery"), until T minus 2 hours. After T it still works only if nobody has finished the recovery yet, and the page can say `waiting` for some 20 minutes after somebody has. The page says that it was cancelled once that block is final, and the owners do not change.
+
+A cancel ends a request that is on chain. One that was signed and never seen there is not over: **the first signature stays good** until the module's nonce is spent, also after the file asked again on another module and after its record is released. How it is kept, what the alerts say and how to end it: "What a file signed stays good" in [rpc-providers.md](process/rpc-providers.md).

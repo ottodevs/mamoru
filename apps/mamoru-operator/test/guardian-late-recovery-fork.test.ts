@@ -6,22 +6,27 @@
 // 2. The same with the removal of the file: the request outlives its guardian, the answer says so, and the passkey cancels it.
 // 3. A module that is off and keeps a guardian nobody knows: nothing is turned on over it, and the module takes none off while it is off.
 //
+// 4. otto/mamoru#648: a request that was signed and never sent, on an account that went on to another module: it starts nothing while
+//    its module is off, it starts once that one is on again with the file, and spending the module's nonce ends it.
+//
 // Not part of `bun test` by default (needs anvil and an RPC). Run:
 //   PATH=$HOME/.foundry/bin:$PATH MAMORU_GUARDIAN_RECOVERY_FORK=1 bun test apps/mamoru-operator/test/guardian-late-recovery-fork.test.ts
 // RPC: BASE_FORK_RPC_URL (a public node when unset). Nothing is broadcast but to the local anvil.
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { encodeFunctionData, isAddressEqual, type Hex } from 'viem'
+import { encodeFunctionData, isAddressEqual, parseAbi, type Hex } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { Address } from '@mamoru/domain'
 import { address, safeAbi, type Registry } from '@mamoru/registry'
 import { backupOwnerChallenge } from '@mamoru/account/backup-owner'
-import { finalizeRecoveryCall, RECOVERY_MODULE, recoveryTypedData, revokeGuardianTx } from '@mamoru/account/guardian'
-import { recoveryPasskeyOwner, recoveryRequestMessage } from '@mamoru/account/guardian/recovery'
+import { finalizeRecoveryCall, RECOVERY_MODULE, recoveryTypedData, revokeGuardianTx, socialRecoveryModuleAbi } from '@mamoru/account/guardian'
+import { recoveryPasskeyOwner, recoveryRequestMessage, requestToPasskeyCall } from '@mamoru/account/guardian/recovery'
 import { webAuthnSigner } from '@mamoru/account/safe'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
 import { BackupOwnerRefusal } from '../src/backup-owner.ts'
 import { GuardianRelay, type GuardianAccount } from '../src/guardian.ts'
 import { GuardianRecoveryRelay } from '../src/guardian-recovery.ts'
+import type { RecoveryWitnesses } from '../src/recovery-witnesses.ts'
+import { canStart, type SignedRecovery } from '../src/recovery-signed.ts'
 import { approve, coordinates, FORK_BASE, startFork, type Fork } from './recovery-fork-world.ts'
 
 const RUN = process.env.MAMORU_GUARDIAN_RECOVERY_FORK === '1'
@@ -45,8 +50,8 @@ describe.skipIf(!RUN)('a recovery nobody could see yet, and a module that is off
   let n = 0
 
   const accountOf = (safe: Address): GuardianAccount => ({ accountKey: `late-${safe}`, safe, webauthn: webAuthnSigner(live.x, live.y, FORK_BASE.registry) })
-  const relays = (registry: Registry) => {
-    const deps = { chainId: fork.chainId, registry, client: fork.pc, relayer: () => fork.relayer, blocks: fork.blocks, witnesses: () => 'none' as const }
+  const relays = (registry: Registry, witnesses: RecoveryWitnesses = 'none') => {
+    const deps = { chainId: fork.chainId, registry, client: fork.pc, relayer: () => fork.relayer, blocks: fork.blocks, witnesses: () => witnesses }
     const send = async (tx: Parameters<Fork['send']>[0], onSigned?: Parameters<Fork['send']>[1]) => {
       const late = before
       before = null
@@ -72,10 +77,10 @@ describe.skipIf(!RUN)('a recovery nobody could see yet, and a module that is off
     return { guardian: file.address, nonce, issuedAt, proof: { kind: 'recovery-file' as const, address: file.address, message, signature: await file.signMessage({ message }) } }
   }
   /** A call of the Safe's own, outside Mamoru. */
-  const own = async (safe: Address, data: Hex) => {
+  const own = async (safe: Address, data: Hex, to: Address = safe) => {
     await fork.rpc('anvil_impersonateAccount', [safe])
     await fork.rpc('anvil_setBalance', [safe, '0x56BC75E2D63100000'])
-    const hash = (await fork.rpc('eth_sendTransaction', [{ from: safe, to: safe, data }])) as Hex
+    const hash = (await fork.rpc('eth_sendTransaction', [{ from: safe, to, data }])) as Hex
     expect((await fork.pc.waitForTransactionReceipt({ hash })).status).toBe('success')
   }
   const finalizes = (safe: Address) => {
@@ -154,6 +159,33 @@ describe.skipIf(!RUN)('a recovery nobody could see yet, and a module that is off
       expect(await guardian.status(by)).toMatchObject({ moduleEnabled: false, guardians: [second.toLowerCase()], owners: [SIGNER.toLowerCase()] })
       expect(await said(guardian.prepareSetup(by, await setUp(safe)))).toBe('GUARDIAN_KEPT')
       expect(await said(guardian.prepareRemove(by, { guardian: second }))).toBe('GUARDIAN_KEPT')
+    },
+    LONG,
+  )
+
+  test(
+    'signed for one module and never sent: good again once that module is on with the file, until its nonce is spent (#648)',
+    async () => {
+      const { guardian, recovery } = relays(later, ['one', 'two'].map((operator) => ({ operator, client: fork.pc })))
+      const safe = await fork.createAccount(live, 0x648an, file.address)
+      const signature = await file.signTypedData(recoveryTypedData({ chainId: fork.chainId, safe, newOwners: [owner.address], nonce: 0n, module: RECOVERY_MODULE }))
+      const signed: SignedRecovery = { chainId: fork.chainId, safe, module: RECOVERY_MODULE, recoveryNonce: '0', guardian: file.address, owner: owner.address, at: 'then' }
+      const { to, data } = requestToPasskeyCall({ chainId: fork.chainId, safe, owner, guardian: file.address, signature, guardians: [file.address], nonce: 0n, module: RECOVERY_MODULE, registry: later })
+      /** Whether anybody could start it now, by the chain and by what the operator says of it. */
+      const starts = async () => [await fork.pc.call({ account: second, to, data }).then(() => true, () => false), canStart(signed, await recovery.read(safe, undefined, RECOVERY_MODULE))]
+      const mined = async () => (await fork.rpc('anvil_mine', ['0x80']), recovery.spent(signed))
+      expect(await starts()).toEqual([true, true])
+      await guardian.submit(accountOf(safe), 'setup', approve(live, await guardian.prepareSetup(accountOf(safe), await setUp(safe))))
+      expect([await starts(), await mined()]).toEqual([[false, false], false])
+      // Outside Mamoru: its module on again, and the file on it.
+      await own(safe, encodeFunctionData({ abi: safeAbi, functionName: 'enableModule', args: [RECOVERY_MODULE] }))
+      expect(await starts()).toEqual([false, false])
+      await own(safe, encodeFunctionData({ abi: socialRecoveryModuleAbi, functionName: 'addGuardianWithThreshold', args: [file.address, 1n] }), RECOVERY_MODULE)
+      expect([await starts(), await mined()]).toEqual([[true, true], false])
+      await own(safe, encodeFunctionData({ abi: parseAbi(['function invalidateNonce()']), functionName: 'invalidateNonce' }), RECOVERY_MODULE)
+      // Spent in the last block, which is not final: not for good yet.
+      expect([await starts(), await recovery.spent(signed)]).toEqual([[false, false], false])
+      expect(await mined()).toBe(true)
     },
     LONG,
   )

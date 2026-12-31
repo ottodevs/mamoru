@@ -94,6 +94,7 @@ function refuse(status: number, code: string, message: string, txHash?: Hex): ne
 const RECOVERY_WAITS = 'a recovery is waiting on this account: cancel it first'
 const NOT_KNOWN = 'that approval is not held any more: approve again'
 const KEPT = 'recovery is turned off on your account, and it still keeps a guardian that Mamoru does not know: turned on, that one could start a recovery. Nothing was prepared. Contact support'
+const SIGNED = 'this recovery file signed a recovery that never started, and set up again it still could: make a new recovery file'
 const NOT_WAITING = 'that recovery is not waiting any more: look at your account again'
 const ANOTHER_WAITS = 'another recovery waits on this account now: look at your account again and cancel that one'
 const STALE = 'your Safe is not as it was when this was prepared: approve again'
@@ -196,6 +197,8 @@ export type GuardianAccount = {
   found?: (guardian: string, going?: string) => boolean
   /** Of another Safe than the home: the home could not be read, so whether one that stays there is a way back is not known, and `found` counts none. */
   homeUnread?: true
+  /** otto/mamoru#648 (spec 018 RC-14): whether a guardian signed a request for this module that can still land there, as known at the time it is asked. Absent: not said, and none did. */
+  signed?: (module: Address, guardian: Address) => boolean
   /** otto/mamoru#615: the team's Safe this account can be offered (`teamSafeFor`). Absent: none is offered or added. */
   team?: TeamSafe
   webauthn: { x: bigint; y: bigint }
@@ -449,6 +452,7 @@ export class GuardianRelay {
     const setup = step as Extract<GuardianStep, { kind: 'setup' }>
     const { change } = setup
     if (!isGuardianChangeOnly(setup.tx, account.safe, change, this.deps.registry)) throw new Error('guardian: the planned transaction is not the setup alone')
+    this.notSigned(account, change)
     // Nobody signs for a module whose code is not the pinned one, or whose wait is not known.
     const waitSeconds = await this.wait(change.module).catch((e): never => {
       console.error('[guardian] setup refused:', e instanceof Error ? e.message.split('\n')[0] : String(e))
@@ -457,6 +461,14 @@ export class GuardianRelay {
     const holds = holdsAfter(now, change)
     await this.checkTeams(holds, account.safe, now.owners)
     return this.hold(turn, account, 'setup', guardian, setup.tx, setup.safeTxHash, change.module, { guardian, guardians: change.add, enables: setup.enables, ...(change.from ? { from: change.from } : {}), waitSeconds }, { asked, change, holds, ...(safeGuardian ? { safeGuardian } : {}) })
+  }
+
+  /**
+   * Spec 018 RC-14: a file whose request can still land on a module is not put there again. A new one has a new key, for which nothing was
+   * signed. Of a module that is turned on, `add` is all that it will hold: `planGuardian` blocks one that keeps anybody while it is off.
+   */
+  private notSigned(account: GuardianAccount, change: GuardianChange): void {
+    if (change.add.some((g) => account.signed?.(change.module, g))) refuse(409, 'GUARDIAN_SIGNED_BEFORE', SIGNED)
   }
 
   /** What a setup asks for. The team's Safe is asked for by name and never by address, and never with a Safe of the owner's own. */
@@ -740,6 +752,7 @@ export class GuardianRelay {
         try {
           // The way back that stays is the last thing asked: the team's Safe can stop being one while this was simulated or waited for its turn.
           if (action === 'remove') this.stillRecovers(account, now, held.guardian!)
+          if (action === 'setup') this.notSigned(account, held.change!)
           onSend?.({ guardian: held.guardian, nonce: held.tx.nonce })
         } catch (why) {
           refused = { why }
@@ -805,6 +818,7 @@ export class GuardianRelay {
       if (safeTxHashOf(account.safe, this.deps.chainId, this.planRemoval(account, now, held.guardian!).tx) !== held.safeTxHash) refuse(409, 'GUARDIAN_STALE', STALE)
     }
     if (held.action !== 'setup') return
+    this.notSigned(account, held.change!)
     // Still the one this account is offered.
     if (held.asked!.team && !(account.team && isAddressEqual(held.asked!.team, account.team.address))) refuse(409, 'TEAM_NOT_OFFERED', NOT_OFFERED)
     if (held.safeGuardian) await this.checkSafeGuardian(account.safe, held.guardian!, now.owners)

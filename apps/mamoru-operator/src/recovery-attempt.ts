@@ -24,6 +24,7 @@ import { BackupOwnerRefusal } from './backup-owner.ts'
 import { isHomeState, type GuardianRecoveryRelay, type HomeState, type RecoveryRecord, type SafeForRecovery } from './guardian-recovery.ts'
 import { safeStands, type AskedSafe, type NetReader, type SafeStands } from './recovery-ready.ts'
 import { attemptStands, endedStands, recoveryStands, type RecoveryStands } from './recovery-progress.ts'
+import { keepFor, withSigned } from './recovery-signed.ts'
 import { logErr, shortAddress } from './metrics.ts'
 import type { AccountState, RecoverySlot } from './state.ts'
 
@@ -358,11 +359,13 @@ export class RecoveryAttempts {
   /** What `change` does is on disk, or it did not happen. After a write that fails the account's records are other objects than before. */
   stored(acc: AccountState, change: () => void): void {
     const had = structuredClone({ recoveryAttempt: acc.recoveryAttempt, guardianRecovery: acc.guardianRecovery, guardianRecoveryDone: acc.guardianRecoveryDone, guardianRecoveryEnded: acc.guardianRecoveryEnded, recoveryElsewhere: acc.recoveryElsewhere, filesHad: acc.filesHad })
+    // Never changed in place, and put back as it was: the watch knows what it said of each one by the object.
+    const { recoverySigned } = acc
     change()
     try {
       this.deps.save(acc)
     } catch (e) {
-      for (const [k, v] of Object.entries(had)) {
+      for (const [k, v] of Object.entries({ ...had, recoverySigned })) {
         if (v === undefined) delete acc[k as keyof typeof had]
         else Object.assign(acc, { [k]: v })
       }
@@ -373,6 +376,8 @@ export class RecoveryAttempts {
   private put(acc: AccountState, at: RecoverySlot, rec: RecoveryRecord): void {
     // RC-14: from here on the file has signed for this nonce, whatever becomes of the attempt: once it leaves that Safe it does not go back.
     this.deps.noteFile(acc, rec)
+    // RC-28 (otto/mamoru#648): the one whose place it takes, asked for on another module or for another passkey, is still good there.
+    withSigned(acc, at.guardianRecovery, rec)
     if (at.guardianRecovery?.state === 'bound' || at.guardianRecovery?.state === 'split') at.guardianRecoveryDone = at.guardianRecovery
     at.guardianRecovery = rec
   }
@@ -846,6 +851,8 @@ export class RecoveryAttempts {
       const never = over !== 'unsent' && over !== 'landed' && (rec.state === 'staged' || rec.state === 'sending')
       let said = () => {}
       this.stored(acc, () => {
+        // RC-28 (otto/mamoru#648): the Safe is free and the nonce unspent, so what was signed is good while the file recovers that Safe, or once it does again.
+        if (over === 'unsent' || (never && over === 'not-guardian')) keepFor(acc, rec)
         if (over === 'unsent') return this.deps.end(at)
         delete rec.kept
         if (over === 'landed') {

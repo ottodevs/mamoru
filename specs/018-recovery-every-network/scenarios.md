@@ -85,6 +85,8 @@ Balances are test USDC.
 | RCS-67 | the home shows K3 in a block that is not final; the node keeps no state that old; K3 adds a signer before it is final | the tick runs until finality | recovered all the same, told with that block; no state of an old block was asked for | RC-31, RC-33 |
 | RCS-68 | T3, one Safe in the records; a Safe with K1 at the account's address on Ethereum, or that address not readable | a recovery is asked for; one that ran is final | not offered; home ready and locked, not bound, until that Safe is not there or shows K3 alone | RC-31, RC-32 |
 | RCS-69 | bound, and the Worker does not answer | a second recovery is asked for; ops releases the record | refused, as any owner change; refused unless forced | RC-32, RC-33 |
+| RCS-70 | F's request on module A is in doubt; the account has module B on now | F asks again on B; or ops releases the record; then F is set up on A from the app | A's request stays on record until two providers have its nonce spent; the set-up of F there is refused and a new file goes in | RC-14, RC-28 |
+| RCS-71 | the same, and A is turned on with F outside the app | the watch runs | one alert that says it can start; none while A is off or without F, and none once the nonce is spent | RC-28 |
 | RCS-45 | home ready, K3 has not signed in yet; K1 has an open session, a support link and an armed approval; or K1 is signing in as it lands | K1 uses each | the session is refused, also the one just opened, the link is spent, the approval is gone | RC-33 |
 | RCS-46 | home ready, the engine was running | K3 opens Home | the permission and its limits show; Stop by K3 works | RC-34, RC-06 |
 | RCS-47 | bound | the Security panel | F is guardian on every Safe; a second signing method is asked for | RC-36 |

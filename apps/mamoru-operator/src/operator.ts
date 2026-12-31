@@ -99,6 +99,7 @@ import type { TeamSafeReads } from './team-safe.ts'
 import { accountGuardians, accountSafe, noWayBackThere, SAFE_NETWORKS, type AccountGuardiansJson, type AccountSafeJson, type SafeChainId } from '@mamoru/account/guardian/every-safe'
 import type { RecoveryTargets } from '@mamoru/account/guardian/recovery-every'
 import { inPower, readGuardian, readRecoveryWait, RecoveryModuleCodeError, recoveryModulePin, RECOVERY_MODULE, waitText, type GuardianClient, type GuardianRead, type GuardianStatusJson, type RecoveryRequest, setUpWaitSeconds, socialRecoveryModuleAbi, type GuardianFollow } from '@mamoru/account/guardian'
+import { canStart, keepSigned, mayBeGood, signedOf, unspent, withSigned, type SignedRecovery } from './recovery-signed.ts'
 import { alsoDenied, endInEvents, endKnown, landings, moduleProblem, openEntry, ownersAgainst, RECOVERY_EVENTS_UNMARKED_S, RecoveryEvents, RECOVERY_FINAL_ASK_MS, reportedEntry, stepWatch, undoEnd, watchedModule, watchMany, watchOne, type EndBlock, type RecoveriesView, type RecoveryEnd, type WatchedRecovery, type SafeModules, type WatchEvent, type WatchRead } from './recovery-watch.ts'
 import { keptFor, prepareRemoteGuardian, remoteGuardianAtProvision, remoteGuardianHeld, RemoteGuardianError, sameGuardians, signedFor, submitRemoteGuardian, type RemoteGuardianPorts, type RemoteGuardianTarget, type RemoteGuardianView } from './remote-guardian.ts'
 import { ETHEREUM_BLOCK_SECONDS, GuardianRecoveryRelay, RECOVERS_EVERY_SAFE, RECOVERY_FINAL_LATE_MS, RECOVERY_GAS, RECOVERY_NOT_BOUND_EVERY_MS, RECOVERY_OPEN_EVERY_S, RECOVERIES_AT_ONCE, RECOVERY_NONCE_LOST_MS, RECOVERY_PASS_LATE_EVERY_MS, RECOVERY_PASS_LATE_MS, RECOVERY_UNSETTLED_MS, type Finalize, type RecoveryPrepareBody, type RecoveryRecord, type RecoveryRequested, type RecoveryRetry, type RecoveryStep, type RecoveryToSign, type SafeForRecovery, type SeenAt, type TxStatus, isHomeState } from './guardian-recovery.ts'
@@ -3854,16 +3855,16 @@ export class Operator {
     const gate = await this.guardianFollowGate(acc, target)
     if (gate) throw new HttpError(409, gate.code, gate.message)
     const home = await this.homeGuardians(acc, target === 'remote' ? { named: this.namedHomeOrRefuse(body) } : {})
-    const p = await this.guardianRelayOf(target).prepareFollow(this.following(acc, live, home), home).catch((e) => this.backupRefusal(e))
+    const p = await this.guardianRelayOf(target).prepareFollow(this.following(acc, live, target, home), home).catch((e) => this.backupRefusal(e))
     await this.refuseLeftFile(acc, home.file, [ownSafe(target)], BigInt(p.tx.nonce))
     return p
   }
 
   /** The account as the relay of a Safe that follows the home takes it. */
-  private following(acc: AccountState, live: LiveAccount, home: HomeGuardians): GuardianAccount {
+  private following(acc: AccountState, live: LiveAccount, target: 'sibling' | 'remote', home: HomeGuardians): GuardianAccount {
     const team = home.team ? this.teamFor(acc) : null
     if (home.team && !team) throw new HttpError(409, 'TEAM_NOT_OFFERED', NOT_OFFERED)
-    return { accountKey: acc.accountKey, safe: live.safe, webauthn: live.webauthn, approver: live.approver, ...(home.file ? { file: home.file } : {}), ...(team ? { team } : {}) }
+    return { accountKey: acc.accountKey, safe: live.safe, webauthn: live.webauthn, approver: live.approver, signed: (m, g) => this.signedOn(acc, target === 'sibling' ? ETHEREUM_CHAIN_ID : this.cfg.chainId, m, g), ...(home.file ? { file: home.file } : {}), ...(team ? { team } : {}) }
   }
 
   /**
@@ -3920,7 +3921,12 @@ export class Operator {
   private guardianAccount(acc: AccountState, live: { safe: Address; webauthn: { x: bigint; y: bigint }; approver?: { x: bigint; y: bigint } }): GuardianAccount {
     const file = this.fileOf(acc)
     const team = this.teamFor(acc)
-    return { accountKey: acc.accountKey, safe: live.safe, webauthn: live.webauthn, approver: live.approver, found: this.foundOn(acc), ...(file ? { file: file as Address } : {}), ...(team ? { team } : {}) }
+    return { accountKey: acc.accountKey, safe: live.safe, webauthn: live.webauthn, approver: live.approver, found: this.foundOn(acc), signed: (m, g) => this.signedOn(acc, this.cfg.chainId, m, g), ...(file ? { file: file as Address } : {}), ...(team ? { team } : {}) }
+  }
+
+  /** otto/mamoru#648 (spec 018 RC-14): a request this guardian signed for this module, on no record any more, is not known to be spent. */
+  private signedOn(acc: AccountState, chainId: number, module: Address, guardian: Address): boolean {
+    return (acc.recoverySigned ?? []).some((s) => s.chainId === chainId && isAddressEqual(s.module as Address, module) && isAddressEqual(s.guardian as Address, guardian))
   }
 
   /** otto/mamoru#615: the team's Safe this account can take by the settings of this moment, their age included. */
@@ -4283,7 +4289,7 @@ export class Operator {
       return home
     }
     // otto/mamoru#615: the app says at the send too which Safe of the team this account can take.
-    const { team, ...account } = this.following(acc, live, await asPrepared())
+    const { team, ...account } = this.following(acc, live, target, await asPrepared())
     const agreed = team && typeof body?.team === 'string' && body.team.toLowerCase() === team.address.toLowerCase() ? { team } : {}
     const gateNow = () => {
       stopped()
@@ -4503,6 +4509,27 @@ export class Operator {
     // Until every Safe is recovered it waits until the account is bound, as it always did.
     if (!this.everySafe || !home || !isHomeState(home.state) || acc.backupInFlight || acc.siblingBackupInFlight) return null
     return this.recoveryRetryHold(acc.accountKey)
+  }
+
+  /** The account's recovery records as they are now, to be put back by calling it: what is not on disk does not stay in memory either. */
+  private recoveryRecords(acc: AccountState): () => void {
+    const { guardianRecovery, guardianRecoveryDone, recoverySigned, filesHad } = acc
+    return () => {
+      for (const [k, v] of Object.entries({ guardianRecovery, guardianRecoveryDone, recoverySigned, filesHad })) {
+        if (v === undefined) delete acc[k as 'filesHad']
+        else Object.assign(acc, { [k]: v })
+      }
+    }
+  }
+
+  /** Saved, or as it was before and thrown: what stays in memory alone is written by no later pass, and is another thing after a restart. */
+  private saveOr(putBack: () => void): void {
+    try {
+      this.store.save()
+    } catch (e) {
+      putBack()
+      throw e
+    }
   }
 
   private recoveryRetryHold(accountKey: string): (() => void) | null {
@@ -4773,7 +4800,10 @@ export class Operator {
       // unknown still holds the owner-set lock, and the tick settles it from the chain. Read-only above: no write before
       // the file's signature checked out.
       const persist = (rec: RecoveryRecord) => {
-        const had = { rec: acc.guardianRecovery, done: acc.guardianRecoveryDone, files: acc.filesHad, known: !!this.store.state.accounts[ctx.accountKey] }
+        const known = !!this.store.state.accounts[ctx.accountKey]
+        const putBack = this.recoveryRecords(acc)
+        // otto/mamoru#648: asked for again on another module, what the file signed for the first one is still good there.
+        withSigned(acc, acc.guardianRecovery, rec)
         // A finished recovery moves aside (never overwritten): it comes back if this one is cancelled.
         if (acc.guardianRecovery?.state === 'bound' || acc.guardianRecovery?.state === 'split') acc.guardianRecoveryDone = acc.guardianRecovery
         acc.guardianRecovery = { ...rec }
@@ -4784,13 +4814,8 @@ export class Operator {
           this.store.save()
         } catch (e) {
           // Not on disk: nothing is sent, and nothing stays in memory either.
-          if (had.rec) acc.guardianRecovery = had.rec
-          else delete acc.guardianRecovery
-          if (had.done) acc.guardianRecoveryDone = had.done
-          else delete acc.guardianRecoveryDone
-          if (had.files) acc.filesHad = had.files
-          else delete acc.filesHad
-          if (!had.known) delete this.store.state.accounts[ctx.accountKey]
+          putBack()
+          if (!known) delete this.store.state.accounts[ctx.accountKey]
           throw e
         }
       }
@@ -4807,18 +4832,20 @@ export class Operator {
    * `void`, a finished one an operator decides to settle). Refused while a request waits on chain (only an owner's cancel
    * ends that) and while the account's record is being relayed. Ends the attempt as a cancel would (a finished record kept
    * apart comes back); `all` also drops a finished one. One the app was not told of is dropped only with `force`: nothing
-   * tells it afterwards, so the passkey it installed never signs in. Logged as an alert with the reason.
+   * tells it afterwards, so the passkey it installed never signs in. Logged as an alert with the reason. otto/mamoru#648: what the
+   * file signed for a request that is not known to have ended stays good without its record, so that is kept (`recoverySigned`).
    */
   async releaseGuardianRecovery(accountKey: string, reason: string, all: boolean, force = false, chainId = this.cfg.chainId): Promise<{ released: string[]; kept: string | null }> {
     const acc = this.store.state.accounts[accountKey]
-    const at = acc && this.recoverySlots(acc).find((s) => s.chainId === chainId)?.at
-    if (!at?.guardianRecovery && !at?.guardianRecoveryDone) throw new HttpError(404, 'NO_RECOVERY_RECORD', 'this account has no recovery record')
+    const slot = () => acc && this.recoverySlots(acc).find((s) => s.chainId === chainId)?.at
+    const read = slot()
+    if (!read?.guardianRecovery && !read?.guardianRecoveryDone) throw new HttpError(404, 'NO_RECOVERY_RECORD', 'this account has no recovery record')
     if (reason.trim().length < 8) throw new HttpError(400, 'BAD_REQUEST', 'say why (at least 8 characters)')
     // The owner-set hold for the whole release (a retry with the file takes the same hold): nothing relays meanwhile.
     const release = this.recoveryRetryHold(accountKey)
     if (!release) throw new HttpError(409, 'RECOVERY_BUSY', 'a recovery of this account is being relayed right now')
     try {
-      const rec = at.guardianRecovery ?? at.guardianRecoveryDone!
+      const rec = read.guardianRecovery ?? read.guardianRecoveryDone!
       if (rec.chainId !== chainId) throw new HttpError(409, 'RECOVERY_CHANGED', `the record kept for chain ${chainId} is of chain ${rec.chainId}: nothing released`)
       const seen = { rec, state: rec.state, txHash: rec.txHash }
       const relay = this.recoveryRelayOf(chainId)
@@ -4834,9 +4861,12 @@ export class Operator {
       const before = await txStatus()
       inFlightRefusal(before)
       // Then the module, read after that answer.
-      const r = await relay.read(getAddress(rec.safe) as Address)
+      const home = await relay.read(getAddress(rec.safe) as Address)
+      // The nonce that was signed for is the one of the record's own module, whichever the Safe has on now.
+      const signed = signedOf(rec)
+      const r = home.kind === 'safe' && !isAddressEqual(home.module, signed.module as Address) ? await relay.read(getAddress(rec.safe) as Address, undefined, signed.module as Address) : home
       if (r.kind === 'unread') throw new HttpError(503, 'RECOVERY_READ_UNAVAILABLE', 'the Safe could not be read: nothing released')
-      if (r.kind === 'safe' && r.request) throw new HttpError(409, 'RECOVERY_PENDING', 'a recovery waits on chain: only an owner cancel ends it')
+      if ((home.kind === 'safe' && home.request) || (r.kind === 'safe' && r.request)) throw new HttpError(409, 'RECOVERY_PENDING', 'a recovery waits on chain: only an owner cancel ends it')
       // A request record whose Safe reads as not deployed is a read that cannot be trusted here: refused.
       if (r.kind === 'none' && rec.state === 'sending') throw new HttpError(409, 'RECOVERY_IN_FLIGHT', 'the Safe reads as not deployed: nothing released, look again')
       // And the transaction again, after the module read.
@@ -4848,6 +4878,8 @@ export class Operator {
         throw new HttpError(409, 'RECOVERY_IN_FLIGHT', 'its transaction landed but the module read does not show it yet: nothing released, look again')
       }
       // The record must be the one read: same object, state and transaction.
+      // By its place on the account: a write that failed meanwhile (`stored`) left the slot that was read off it.
+      const at = slot() ?? {}
       const now = at.guardianRecovery ?? at.guardianRecoveryDone
       if (now !== seen.rec || now.state !== seen.state || now.txHash !== seen.txHash) throw new HttpError(409, 'RECOVERY_CHANGED', 'the record changed meanwhile: nothing released, look again')
       const finished = (x: RecoveryRecord) => x.state === 'done' || x.state === 'recovered' || isHomeState(x.state)
@@ -4856,9 +4888,15 @@ export class Operator {
       const untold = [at.guardianRecovery, at.guardianRecoveryDone].filter((x) => x !== undefined).filter((x) => (finished(x) ? all && x.told !== x.state : x === rec && ran))
       if (untold.length && !force) throw new HttpError(409, 'RECOVERY_NOT_TOLD', `the app does not know yet that this account was recovered (${untold.map((x) => x.state).join(', ')}): nothing released; with "force": true it is released, and the new passkey then never signs in by itself`)
       const released: string[] = []
+      // Whether its nonce is spent for good is for two providers to say (`checkSigned`), unless a final block said so already.
+      const keeps = mayBeGood(rec) && (all || !finished(rec))
+      const live = keeps && canStart(signed, r)
+      // Told before it is saved: with a restart in between it is said twice, and never not at all.
+      if (keeps && unspent(signed, r)) logErr(`[alert] ${accountKey.slice(0, 8)} chain ${rec.chainId}: what the file ${shortAddress(rec.guardian)} signed for nonce ${rec.recoveryNonce} of module ${shortAddress(signed.module)} is still good${live ? ' and can start now' : ''}, on record or not:`, 'whoever has it can send it while the module is on with that file; it is kept until that nonce is spent')
       let ended = () => {}
       // In one write, or not at all: with the record gone from memory alone, nothing would ask for it to be released again.
       this.recoveryAttempts().stored(acc!, () => {
+        if (keeps) acc!.recoverySigned = keepSigned(acc!.recoverySigned, { ...signed, ...(live ? { live } : {}) })
         if (at.guardianRecovery && !finished(at.guardianRecovery)) {
           const had = at.guardianRecovery
           released.push(had.state)
@@ -5537,7 +5575,59 @@ export class Operator {
         complete &&= whole
       }
     }
+    for (const acc of Object.values(this.store.state.accounts)) {
+      for (const s of acc.recoverySigned ?? []) {
+        const looked = await this.checkSigned(acc, s).catch((e) => (logErr(`[recovery-watch] ${acc.accountKey.slice(0, 8)}: what a file signed for module ${shortAddress(s.module)} was not looked at:`, e), false))
+        // The pass is of this operator's own chain: one on Ethereum that was not read is said, and asked again.
+        complete &&= looked || s.chainId !== this.cfg.chainId
+      }
+    }
     if (complete) this.recoveryWatchPassAt = new Date(now()).toISOString()
+  }
+
+  /** Those of `recoverySigned` that were seen unable to start since `live` was written on them, and that could not be saved. */
+  private readonly signedOff = new WeakSet<SignedRecovery>()
+
+  /**
+   * otto/mamoru#648 (spec 018 RC-28): a request a file signed that is on no record. It goes once its nonce is spent for good, by two
+   * independent providers. Until then ops is told, once each time, that its module is on with that file as a guardian: the app sets no such
+   * thing up, and whoever has the signature can start that recovery. False: the module did not answer, and nothing is said of it, or those
+   * that say whether its nonce is spent did not.
+   */
+  private async checkSigned(acc: AccountState, s: SignedRecovery): Promise<boolean> {
+    const relay = this.recoveryRelayOf(s.chainId)
+    if (!relay) throw new Error(`chain ${s.chainId} is not read here`)
+    const tag = `${acc.accountKey.slice(0, 8)} ${shortAddress(s.safe)}`
+    const r = await relay.read(getAddress(s.safe) as Address, undefined, getAddress(s.module) as Address)
+    if (r.kind !== 'safe') {
+      logErr(`[recovery-watch] ${tag}: what a file signed for module ${shortAddress(s.module)} was not looked at:`, r.kind === 'none' ? 'no Safe there' : r.error)
+      return false
+    }
+    const put = (now: SignedRecovery | null) => {
+      const putBack = this.recoveryRecords(acc)
+      const kept = (acc.recoverySigned ?? []).flatMap((x) => (x !== s ? [x] : now ? [now] : []))
+      if (kept.length) acc.recoverySigned = kept
+      else delete acc.recoverySigned
+      this.saveOr(putBack)
+    }
+    // Null: not known.
+    const spent = unspent(s, r) ? false : await relay.spent(s).catch((e) => (logErr(`[recovery-watch] ${tag}: whether nonce ${s.recoveryNonce} of module ${shortAddress(s.module)} is spent for good is not known:`, e), null))
+    if (spent) {
+      put(null)
+      console.log(`[recovery-watch] ${tag}: nonce ${s.recoveryNonce} of module ${shortAddress(s.module)} is spent: what the file ${shortAddress(s.guardian)} signed for it is no use any more`)
+      return true
+    }
+    // A block from before the nonce that was signed for (a node behind, or a reorg): nothing starts there, and what was said stays said.
+    if (r.recoveryNonce < BigInt(s.recoveryNonce)) return true
+    const live = canStart(s, r)
+    // One that was off in between is told again, also when that it was off is not on disk.
+    if (live ? s.live && !this.signedOff.has(s) : !s.live) return spent !== null
+    // Told before it is saved, as the modules are.
+    if (live) logErr(`[alert] ${tag} chain ${s.chainId}: module ${shortAddress(s.module)} is on with the file ${shortAddress(s.guardian)}, and what it signed before for nonce ${s.recoveryNonce} is still good there:`, `whoever has it can start a recovery to ${shortAddress(s.owner)}: take the file off, or spend the nonce from the Safe (invalidateNonce)`)
+    else this.signedOff.add(s)
+    const { live: _, ...rest } = s
+    put(live ? { ...rest, live } : rest)
+    return spent !== null
   }
 
   /** How each request of a Safe that is gone ended, by its module's events. False: of one of them they do not say it. */

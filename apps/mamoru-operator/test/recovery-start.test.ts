@@ -778,7 +778,13 @@ describe('a request that did not reach its chain (RC-23, RCS-34)', () => {
     expect(await pass(w)).toEqual([])
     expect(w.slots()).toEqual(['staged', 'waiting', 'sending'])
     w.monad.settle()
+    // Off the record and on the list in one write (otto/mamoru#648): the nonce is unspent, so it is good again once the file is there again.
+    w.monadOp.disk.full = true
+    await pass(w, ['monad'])
+    expect([w.monadOp.acc.guardianRecovery?.stopped, w.monadOp.acc.recoverySigned, w.locked()[1]]).toEqual([undefined, undefined, true])
+    w.monadOp.disk.full = false
     const told = await pass(w)
+    expect(w.monadOp.acc.recoverySigned).toMatchObject([{ chainId: 143, safe: REMOTE, module: RECOVERY_MODULE, recoveryNonce: '0', guardian: FILE, owner: K3 }])
     expect(told).toEqual([expect.stringMatching(/on Monad: never landed and is not tried again: the file 0x\w{6}…\w{6} is no longer a guardian there/)])
     expect([w.monadOp.acc.guardianRecovery?.stopped, w.monadOp.acc.guardianRecovery?.kept, w.locked()]).toEqual(['not-guardian', undefined, [true, false]])
     // RCS-57: that Safe is free for another file, and the one that signed for it does not go back.
@@ -792,6 +798,8 @@ describe('a request that did not reach its chain (RC-23, RCS-34)', () => {
     after(KEPT_RETRY_MOST_MS)
     await goesFinal(w)
     expect([w.baseOp.acc.guardianRecovery, !!w.baseOp.acc.recoveryElsewhere![1]!.guardianRecovery!.over, w.locked()[0], w.base.n.sent.length]).toEqual([undefined, true, true, 0])
+    // Nobody sent it, and whoever has it still can: the file is a guardian of the home.
+    expect(w.baseOp.acc.recoverySigned).toMatchObject([{ chainId: 8453, safe: HOME, recoveryNonce: '0', guardian: FILE, owner: K3 }])
   })
 
   test('one on Ethereum whose end is not known, and that cannot be read, is told as the one at home is', async () => {
@@ -1056,6 +1064,74 @@ describe('a request that did not reach its chain (RC-23, RCS-34)', () => {
       delete w.baseOp.acc[change]
     }
     expect(await start(w, await asks(all, { passkey: second }))).toMatchObject({ progress: { state: 'staging' } })
+  })
+
+  test('RC-28 (#648): what was signed for the request whose place it takes is still good there, and stays on record beside the new one, or neither does', async () => {
+    const w = world({ sibling: false, monad: false })
+    w.base.n.sends = 'refused'
+    const all = await list(w)
+    await start(w, await asks(all))
+    await pass(w)
+    Object.assign(w.baseOp.acc.guardianRecovery!, { over: new Date().toISOString(), state: 'sending' })
+    w.baseOp.acc.recoveryAttempt!.ended = 'its request on Base is over'
+    w.baseOp.disk.full = true
+    await start(w, await asks(all, { passkey: second })).catch(() => {})
+    expect([w.baseOp.acc.guardianRecovery!.owner, w.baseOp.acc.recoverySigned]).toEqual([K3, undefined])
+    w.baseOp.disk.full = false
+    await start(w, await asks(all, { passkey: second }))
+    expect(w.baseOp.acc.guardianRecovery!.owner).toBe(recoveryPasskeyOwner(second.x, second.y).address)
+    expect(w.baseOp.acc.recoverySigned).toMatchObject([{ chainId: 8453, safe: HOME, module: RECOVERY_MODULE, recoveryNonce: '0', guardian: FILE, owner: K3 }])
+    // A write that fails puts back the list it had: what the watch said of each one goes by the object.
+    const had = w.baseOp.acc.recoverySigned
+    w.baseOp.disk.full = true
+    expect(await quietly(() => w.baseOp.op.releaseGuardianRecovery('k', 'the person asked by mail', false)).then(() => 'OK', (e: Error) => e.message)).toBe('ENOSPC')
+    expect(w.baseOp.acc.recoverySigned).toBe(had)
+  })
+
+  test('RC-28 (#648): released on Ethereum, it is Ethereum that is asked whether it can start; not read there, the pass of Base is still a whole one', async () => {
+    const nets: Partial<Record<'base' | 'eth' | 'monad', Net>> = {}
+    const w = world({ monad: false, witnesses: (net) => ['one', 'two'].map((operator) => ({ operator, client: new Proxy({} as PublicClient, { get: (_, k) => Reflect.get(nets[net]!.provider(), k) }) })) })
+    Object.assign(nets, { base: w.base, eth: w.eth })
+    w.base.n.sends = w.eth.n.sends = 'refused'
+    await start(w, await asks(await list(w)))
+    await quietly(() => w.baseOp.op.releaseGuardianRecovery('k', 'the person asked by mail', false, true, 1))
+    expect(w.baseOp.acc.recoverySigned).toMatchObject([{ chainId: 1, safe: HOME, recoveryNonce: '0', owner: K3, live: true }])
+    let clock = Date.now()
+    /** What it said of the signature, and whether the pass was a whole one. */
+    const watch = async () => {
+      clock += 3_600_000
+      const err = spyOn(console, 'error').mockImplementation(() => {})
+      const log = spyOn(console, 'log').mockImplementation(() => {})
+      try {
+        await w.baseOp.op.tickRecoveryWatch(() => clock)
+        const said = err.mock.calls.map((c) => c.map(String).join(' ')).filter((l) => l.includes('what a file signed') || l.includes('what it signed before'))
+        return [said, w.baseOp.op.recoveriesView().passAt === new Date(clock).toISOString()]
+      } finally {
+        err.mockRestore()
+        log.mockRestore()
+      }
+    }
+    // It went off there, and Base, where the same file is on, says nothing of it.
+    w.eth.n.guardians = []
+    expect([await watch(), w.baseOp.acc.recoverySigned![0]!.live]).toEqual([[[], true], undefined])
+    w.eth.n.guardians = [FILE]
+    expect(await watch()).toEqual([[expect.stringMatching(/chain 1: module 0x088f.*still good there/)], true])
+    w.eth.n.down = true
+    expect([await watch(), w.baseOp.acc.recoverySigned!.length]).toEqual([[[expect.stringMatching(/was not looked at/)], true], 1])
+    // Without Ethereum at all it stays too.
+    const { siblingBackup } = w.baseOp.op
+    w.baseOp.op.siblingBackup = undefined as never
+    expect([await watch(), w.baseOp.acc.recoverySigned!.length]).toEqual([[[expect.stringMatching(/was not looked at/)], true], 1])
+    Object.assign(w.baseOp.op, { siblingBackup })
+    w.eth.n.down = false
+    // The same Safe and module on Base: its nonce, spent and final there, says nothing of the one on Ethereum, which goes once that one is.
+    w.base.mine({ nonce: 1n })
+    w.base.settle()
+    expect([await watch(), w.baseOp.acc.recoverySigned!.length]).toEqual([[[], true], 1])
+    w.eth.mine({ nonce: 1n })
+    expect([await watch(), w.baseOp.acc.recoverySigned!.length]).toEqual([[[], true], 1])
+    w.eth.settle()
+    expect([await watch(), w.baseOp.acc.recoverySigned]).toEqual([[[], true], undefined])
   })
 
   test('what ends while a request is about to leave: it does not leave; and a decision waits for the send that is under way', async () => {

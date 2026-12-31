@@ -360,6 +360,20 @@ describe('the file on every Safe of the account', () => {
     for (const chainId of [143, '143', 10, '1', 0]) expect([chainId, await code(w.base.op.prepareGuardian(ctx, { chainId }))]).toEqual([chainId, 'BAD_REQUEST'])
   })
 
+  test('RC-14 (#648): a file is not put on a Safe where what it signed before can still land, and that is of the network it signed for', async () => {
+    const signed = (chainId: number, safe: Address) => [{ chainId, safe, module: RECOVERY_MODULE, recoveryNonce: '0', guardian: FILE, owner: STRANGER, at: '2026-12-29T10:00:00Z' }]
+    const w = account({ ...two, on: { home: [FILE] } })
+    w.base.acc.recoverySigned = signed(8453, HOME)
+    const p = await w.base.op.prepareGuardian(ctx, { chainId: 1 })
+    w.base.acc.recoverySigned = signed(1, HOME)
+    expect([await code(w.base.op.prepareGuardian(ctx, { chainId: 1 })), await code(w.base.op.submitGuardian(ctx, { ...approve(live, p), chainId: 1 })), w.chains.sibling.sent]).toEqual(['GUARDIAN_SIGNED_BEFORE', 'GUARDIAN_SIGNED_BEFORE', []])
+    const m = account({ remote: true, on: { home: [FILE] } })
+    m.monad.acc.recoverySigned = signed(143, REMOTE)
+    expect([await code(setRemote(m)), m.chains.remote.sent]).toEqual(['GUARDIAN_SIGNED_BEFORE', []])
+    delete m.monad.acc.recoverySigned
+    expect(await code(setRemote(m))).toBe('OK')
+  })
+
   test('the relayer pays on Ethereum only for a Safe Mamoru knows of there, set-up and removal, and for two changes a day', async () => {
     const none = account({ on: { home: [FILE] } })
     none.chains.sibling.client.getCode = none.chains.home.client.getCode

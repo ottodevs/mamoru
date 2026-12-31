@@ -37,6 +37,7 @@ import { SIGNER_FACTORY, SIGNER_FACTORY_CODEHASH, type PasskeyOwner } from '@mam
 import { BackupOwnerRefusal } from './backup-owner.ts'
 import { logErr, shortAddress } from './metrics.ts'
 import { endOfNonce, RECOVERY_EVENTS, RecoveryEvents, type ModuleEvent, type RecoveryEnd } from './recovery-watch.ts'
+import type { SignedRecovery } from './recovery-signed.ts'
 import { askWitnesses, opinions, WITNESSES_NEEDED, type RecoveryWitnesses, type Said } from './recovery-witnesses.ts'
 
 export { RECOVERS_EVERY_SAFE } from '@mamoru/account/guardian/recovery-every'
@@ -1153,6 +1154,22 @@ export class GuardianRecoveryRelay {
     const otherwise = answers.filter((a) => !is(a))
     const { yes, no } = opinions(undone ? answers.filter((a) => !is(a) || otherwise.every((o) => o.block.number <= a.block.number)) : answers, is)
     return { yes, no, disputed: otherwise.length > 0, all: said.map((s) => `${s.operator}: ${s.answer ? `${s.answer.how}@${s.answer.block.number}` : s.why}`).join(', ') }
+  }
+
+  /**
+   * RC-28: whether the nonce a file signed for is spent for good, by two independent providers and more than say otherwise, each in the
+   * block it has as final. With nobody else to ask (a fork) it is not known. Throws with too few to ask.
+   */
+  async spent(s: SignedRecovery): Promise<boolean> {
+    const witnesses = this.deps.witnesses()
+    if (witnesses === 'none') return false
+    const past = async (client: PublicClient) => {
+      const { hash } = await client.getBlock({ blockTag: 'finalized' })
+      if (!hash) throw new Error('its finalized block has no hash')
+      return (await client.readContract({ address: getAddress(s.module), abi: socialRecoveryModuleAbi, functionName: 'nonce', args: [getAddress(s.safe)], blockHash: hash, requireCanonical: true })) > BigInt(s.recoveryNonce)
+    }
+    const { yes, no } = opinions((await this.ask(witnesses, past)).filter((s) => s.answer !== null), (s) => !!s.answer)
+    return yes.length >= WITNESSES_NEEDED && yes.length > no.length
   }
 
   /** This recovery done, whoever finished it, by two independent providers, each in a block that is final for it. Null: they do not say so. */

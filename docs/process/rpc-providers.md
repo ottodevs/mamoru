@@ -77,6 +77,15 @@ Set in the operator env file, read at boot. Labels are host-free: the provider's
   its way. It frees the account for the owners it has now and the app is told nothing of the end, so never do it for one that was
   finalized: the new passkey would not sign in by itself (`force` is for that, and then the passkey is linked by hand, only when
   `getOwners()` still has it).
+- **What a file signed stays good** (otto/mamoru#648). A recovery file signs for one nonce of one module, with no expiry: whoever has the
+  signature can send it for as long as that nonce is unspent, the module is on and the file is a guardian there. So a first request
+  does not end because the file asked again on another module, nor because its record was released. The operator keeps it on the
+  account (`recoverySigned` in its state: module, nonce, file, new owner) until two independent providers have the nonce spent in a
+  final block. Until then the app refuses to set up that same file on that module (`GUARDIAN_SIGNED_BEFORE`); a new recovery file goes
+  in. An `[alert]` says it when a release leaves one good, and the watch says it once each time that its module is on with that file.
+  Then ask the person whether they still want that recovery. If not, the account's passkey takes the file off, or the Safe itself
+  calls `invalidateNonce()` on that module, which the app has no button for: that spends the nonce and nothing else. If somebody
+  sends it first, it is a recovery like any other: the watch alerts, and the passkey can cancel it during the wait.
 - **What was sent to Ethereum for an account** (otto/mamoru#613). A recovery is complete only once nothing sent there can still
   create a Safe of the lost passkey. `stateDir/bridge-out.json` keeps for that, under `onEthereum`, the highest nonce each
   relayer address signed for the account, and each userOp its owner signed that a later one does not cover. Keep the file when

@@ -389,6 +389,10 @@ describe('one recovery on two Safes (spec 018, T5)', () => {
     expect(await code(release(1))).not.toBe('OK')
     expect(w.other()).toBeDefined()
     w.eth.mine({ request: null })
+    // Another write of the account failed while it was read: what is on it now is what that put back, and it is asked for again.
+    const slow = code(release(1))
+    w.acc.recoveryElsewhere = structuredClone(w.acc.recoveryElsewhere)
+    expect([await slow, w.other()?.state, w.acc.recoverySigned]).toEqual(['RECOVERY_CHANGED', 'waiting', undefined])
     const spy = spyOn(console, 'error').mockImplementation(() => {})
     expect(await release(1)).toEqual({ released: ['waiting'], kept: null })
     spy.mockRestore()
