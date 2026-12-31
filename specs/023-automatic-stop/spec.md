@@ -187,7 +187,8 @@ It uses the sessions already signed: it only asks for less of what the policy al
   - A purchase at a true 0 is counted apart, and not failed, in two cases, both in the limits: no read shows either. One is the gain of
     SP-06, money that nobody told and up to 0.5 % of the account, in one that is that near its floor. The other is two movements in one
     interval that hid each other. It is not what the operator worked out that says so, but what happened: in a fall, the pools held more
-    at some moment than the reads and the engine say, or money that nobody told came in after it; in a rise the other way.
+    at some moment than the reads and the engine say, or more than now with money that nobody told in the account, or such money came
+    in after it; in a rise the other way.
   - What it does not make: one pool that moves without the other, a stable token off its price, a reorg, and a position that is moved.
     Those have tests by hand only.
   - A short run goes with the tests. The long one is by hand, as `stop-oracle.run.ts` says.
