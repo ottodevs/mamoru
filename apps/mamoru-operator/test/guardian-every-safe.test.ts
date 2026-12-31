@@ -2444,6 +2444,12 @@ describe('one node that is wrong about the home', () => {
         node.restart()
       }
     }
+    // One of an hour ago stays of an hour ago beside it.
+    const both = withFile()
+    alone(both)
+    const hour = ago(3_600_000)
+    both.base.acc.guardianMoves = [{ ...move('look', STRANGER, FAR), at: hour }, { ...move('two', STRANGER, FAR), at: ago(-day) }]
+    expect([await may(both), both.base.acc.guardianMoves.map((m) => m.at === hour)]).toEqual(['GUARDIAN_READ_UNAVAILABLE', [true, false]])
     // And of the set-up of the one on record: it was a moment ago, and never more than that.
     const w = withFile()
     const node = alone(w)
@@ -2558,34 +2564,343 @@ describe('one node that is wrong about the home', () => {
     return () => w.witnesses.home.forEach((x, i) => (x.client = now[i]!))
   }
 
-  test('a guardian that one node found goes on record by two providers only, asked at the look that shows it; nothing asks by itself', async () => {
-    for (const [name, invented] of [['made up', true], ['there', false]] as const) {
-      const w = account({ recovers: false, on: { home: invented ? [] : [STRANGER] } })
-      const node = alone(w)
-      const asked = counted(w)
-      const says = () => invented && node.say({ guardians: [STRANGER], modules: [RECOVERY_MODULE] })
-      const blocked = () => w.base.op.guardianBlocksRemote('k', w.base.acc.ctx) !== null
-      // While they do not answer nobody knows, and the next look asks again.
-      const [other] = w.witnesses.home.splice(1)
-      says()
-      await w.base.op.guardianStatus(ctx)
-      expect([name, w.base.acc.guardian, blocked()]).toEqual([name, undefined, false])
-      node.restart()
-      w.witnesses.home.push(other!)
-      asked.times = 0
-      for (let i = 0; i < 10; i++) await w.base.op.tickGuardianRecoveries()
-      expect([name, asked.times]).toEqual([name, 0])
-      says()
-      await w.base.op.guardianStatus(ctx)
-      expect([name, asked.times, blocked(), JSON.parse(w.base.disk.kept).k.guardian]).toEqual([name, 2, !invented, invented ? undefined : { address: STRANGER, at: expect.any(String) }])
-      // One that is on record is asked of nobody again, and a node that goes on saying it holds nothing back, however often it is looked at.
-      for (let i = 0; i < 4; i++) {
-        node.at(20_000 * (i + 1))
-        says()
-        await w.base.op.guardianStatus(ctx)
-        expect([name, i, blocked()]).toEqual([name, i, !invented])
+  /** Nobody but this operator's own node answers for the home. Answers what makes them answer again. */
+  const silent = (w: World) => {
+    const now = w.witnesses.home.map((x) => x.client)
+    for (const x of w.witnesses.home)
+      x.client = {
+        ...x.client,
+        getBlock: (async (a: never) => {
+          await (x.client as unknown as { asked?: (a: never) => unknown }).asked?.(a)
+          throw new Error('HTTP 503')
+        }) as never,
       }
-      expect([name, asked.times]).toEqual([name, invented ? 10 : 2])
+    return () => w.witnesses.home.forEach((x, i) => (x.client = now[i]!))
+  }
+  /** Every request that a Safe elsewhere comes from, for an account with none, and what each is told. With the constant off, as today. */
+  const elsewhere = async (w: World) => {
+    const { op, acc } = w.base
+    Object.assign(op, { oneAuthOnly: () => true })
+    const monad = (c: AccountContext, step: Parameters<Operator['remoteMayStart']>[2]) => op.remoteMayStart('k', c, step).then((r) => r ?? 'OK', (e: HttpError) => e.code)
+    return {
+      v4: await monad(v4, 'create'), designC: await monad(monadCtx, 'create'), key: await monad(acc.ctx, 'key'), waits: await monad(v4, 'ask'), move: await monad(v4, 'move'),
+      offered: op.siblingInScope(acc.ctx), ethereum: await op.siblingGuardians({ accountKey: 'k' }, { made: false, nonce: 0n }).then((r) => r ?? 'OK', (e: HttpError) => e.code),
+    }
+  }
+  const everywhere = (monad: string, ethereum: string) => ({ v4: monad, designC: monad, key: monad, waits: monad, move: monad, offered: ethereum === 'OK', ethereum })
+  const NOWHERE = everywhere('GUARDIAN_READ_UNAVAILABLE', 'SIBLING_UNAVAILABLE')
+  const REFUSED = everywhere('REMOTE_GUARDIAN_NOT_OFFERED', 'SIBLING_NOT_OFFERED')
+  const ANYWHERE = everywhere('OK', 'OK')
+  /** An account of today that has no Safe elsewhere, and whose record says nothing. */
+  const today = (o: Opts = {}) => {
+    const w = account({ recovers: false, ...o })
+    const node = alone(w)
+    return { w, node, says: () => node.say({ guardians: [STRANGER], modules: [RECOVERY_MODULE] }), shown: () => w.base.acc.guardianMoves?.map((m) => [m.by, m.address, !!m.settled]) }
+  }
+
+  test('RC-14, today: a guardian that this node alone shows and that no record names keeps every Safe elsewhere from being made until two providers answer, also after a restart', async () => {
+    for (const restart of [false, true])
+      for (const is of ['there', 'made up'] as const) {
+        const { w, node, says, shown } = today({ on: { home: is === 'there' ? [STRANGER] : [] } })
+        const answer = silent(w)
+        if (is === 'made up') says()
+        // One look, and nobody opens the panel after it.
+        await w.base.op.guardianStatus(ctx)
+        node.say({})
+        const at = [restart, is]
+        for (const ms of [0, 119_000, 120_000, 86_400_000]) {
+          if (restart) node.restart()
+          node.at(ms)
+          expect([at, ms, w.base.acc.guardian, shown(), await elsewhere(w)]).toEqual([at, ms, undefined, [['found', STRANGER, false]], NOWHERE])
+        }
+        answer()
+        node.at(2 * 86_400_000)
+        if (restart) node.restart()
+        expect([at, await elsewhere(w)]).toEqual([at, is === 'there' ? REFUSED : ANYWHERE])
+        const kept = () => (JSON.parse(w.base.disk.kept) as Record<string, AccountState>).k!
+        expect([at, kept().guardian, kept().guardianMoves!.map((m) => `${m.by}${m.settled ? ' settled' : ''}`)]).toEqual([at, is === 'there' ? { address: STRANGER, at: expect.any(String) } : undefined, is === 'there' ? ['found settled', 'two'] : ['found settled']])
+      }
+  })
+
+  test('RC-14, today: two providers that are from before that guardian do not end it; the first ones that can not be do', async () => {
+    const { w, node, shown } = today({ on: { home: [] } })
+    const { chain } = w.chains.home
+    const back = behind(w, { nonce: chain.nonce, guardians: [] })
+    Object.assign(chain.held.get(RECOVERY_MODULE)!, { guardians: [STRANGER], threshold: 1n })
+    chain.nonce += 1n
+    await w.base.op.guardianStatus(ctx)
+    for (const ms of [0, 60_000, 119_000]) {
+      node.at(ms)
+      expect([ms, await elsewhere(w), shown()]).toEqual([ms, NOWHERE, [['found', STRANGER, false]]])
+    }
+    back()
+    await w.base.op.guardianStatus(ctx)
+    expect([await elsewhere(w), w.base.acc.guardian?.address, shown()]).toEqual([REFUSED, STRANGER, [['found', STRANGER, true], ['two', STRANGER, false]]])
+  })
+
+  test('RC-14, today: while they are silent a pass asks them again after twice the time, up to an hour, and a look at any time', async () => {
+    const { w, node, says } = today({ on: { home: [] } })
+    const asked = counted(w)
+    for (const x of w.witnesses.home) Object.assign(x.client, { asked: x.client.getBlock })
+    const answer = silent(w)
+    says()
+    await w.base.op.guardianStatus(ctx)
+    asked.times = 0
+    const tries: number[] = []
+    // Each minute, for a day.
+    for (let i = 0; i < 1_440; i++) {
+      node.at(i * 60_000)
+      const was = asked.times
+      expect(await code(w.base.op.remoteMayStart('k', v4, 'create'))).toBe('GUARDIAN_READ_UNAVAILABLE')
+      if (asked.times > was) tries.push(i)
+    }
+    expect([tries.slice(0, 8), tries.length, asked.times]).toEqual([[0, 1, 3, 7, 15, 31, 63, 123], 29, 2 * 29])
+    // A clock that was set back does not hold them off for longer than that.
+    node.at(0)
+    const was = asked.times
+    await code(w.base.op.remoteMayStart('k', v4, 'create'))
+    expect(asked.times - was).toBe(2)
+    // A person who looks asks at once, and one answer ends it: the next one that is found starts from the first minute.
+    answer()
+    await w.base.op.guardianStatus(ctx)
+    expect(await code(w.base.op.remoteMayStart('k', v4, 'create'))).toBe('OK')
+    node.say({})
+    await w.base.op.guardianStatus(ctx)
+    silent(w)
+    says()
+    await w.base.op.guardianStatus(ctx)
+    asked.times = 0
+    for (const ms of [0, 60_000]) {
+      node.at(ms)
+      await code(w.base.op.remoteMayStart('k', v4, 'create'))
+    }
+    expect(asked.times).toBe(4)
+  })
+
+  test('RC-14, today: a node that goes on showing one that is not there holds the account for the first two minutes, however far ahead it says to be', async () => {
+    for (const nonce of [undefined, FAR]) {
+      const { w, node, shown } = today({ on: { home: [] } })
+      node.say({ guardians: [STRANGER], modules: [RECOVERY_MODULE], ...(nonce ? { nonce } : {}) })
+      for (let ms = 0; ms <= 600_000; ms += 20_000) {
+        node.at(ms)
+        await look(w)
+        expect([nonce, ms, await elsewhere(w)]).toEqual([nonce, ms, nonce && ms < 120_000 ? NOWHERE : ANYWHERE])
+      }
+      expect([w.base.acc.guardian, shown()]).toEqual([undefined, [['found', STRANGER, true]]])
+      // Not shown any more: that one is over, and the next time is another one.
+      node.say({})
+      await look(w)
+      expect(shown() ?? []).toEqual([])
+      silent(w)
+      node.say({ guardians: [STRANGER], modules: [RECOVERY_MODULE] })
+      await look(w)
+      expect([shown(), await elsewhere(w)]).toEqual([[['found', STRANGER, false]], NOWHERE])
+    }
+  })
+
+  test('RC-14, today: one that took the place of the one on record, one on the other of two modules, and one found while a Safe elsewhere was being made', async () => {
+    // The set-up on record never ran, and somebody put another one there with a later nonce.
+    const other = today({ on: { home: [STRANGER] } })
+    const { chain } = other.w.chains.home
+    other.w.base.acc.guardian = { address: FILE, at: ago(0), pending: { nonce: String(chain.nonce) } }
+    const was = { nonce: chain.nonce + 1n, guardians: [] as Address[] }
+    chain.nonce += 2n
+    await other.w.base.op.guardianStatus(ctx)
+    expect([other.w.base.acc.guardian?.address, other.shown()]).toEqual([STRANGER, [['found', STRANGER, true], ['two', FILE, false], ['two', STRANGER, false]]])
+    const late = today({ on: { home: [STRANGER] } })
+    late.w.base.acc.guardian = { address: FILE, at: ago(0), pending: { nonce: String(was.nonce - 1n) } }
+    late.w.chains.home.chain.nonce += 2n
+    const back = behind(late.w, was)
+    await late.w.base.op.guardianStatus(ctx)
+    expect([late.w.base.acc.guardian?.address, late.shown(), await elsewhere(late.w)]).toEqual([FILE, [['found', STRANGER, false]], REFUSED])
+    back()
+    await late.w.base.op.guardianStatus(ctx)
+    expect([late.w.base.acc.guardian?.address, await elsewhere(late.w)]).toEqual([STRANGER, REFUSED])
+
+    // Two modules on: they show the guardians of one, so what this node shows is not known. Asked once, until the home does something.
+    const { w, node, says, shown } = today({ on: { home: [] } })
+    const asked = counted(w)
+    const home = w.chains.home.chain
+    home.modules = [RECOVERY_MODULE, LONG]
+    home.held.set(LONG, { ...holding, guardians: [OTHER.address as Address] } as never)
+    says()
+    for (let i = 0; i < 5; i++) {
+      node.at(i * 60_000)
+      await w.base.op.guardianStatus(ctx)
+      expect([i, asked.times, shown(), await elsewhere(w)]).toEqual([i, 2, [['found', STRANGER, false]], REFUSED])
+    }
+    home.modules = [RECOVERY_MODULE]
+    home.nonce += 1n
+    expect([await elsewhere(w), shown(), asked.times]).toEqual([ANYWHERE, [['found', STRANGER, true]], 4])
+
+    // It was seen, and the Safe on Monad that had been asked for came: two providers that show it put it on record, as one node did.
+    const raced = today({ on: { home: [STRANGER] } })
+    const answer = silent(raced.w)
+    await raced.w.base.op.guardianStatus(ctx)
+    raced.w.base.acc.remote = { chainId: 143, address: REMOTE as Hex, spec: SPEC, permissionIds: [] }
+    answer()
+    await raced.w.base.op.guardianStatus(ctx)
+    expect(raced.w.base.acc.guardian?.address).toBe(STRANGER)
+    // Of an account that had one already nothing is noted, and its Safes go on.
+    const runs = today({ remote: true, on: { home: [STRANGER] } })
+    silent(runs.w)
+    await runs.w.base.op.guardianStatus(ctx)
+    expect([runs.w.base.acc.guardian, runs.shown() ?? [], (await elsewhere(runs.w)).designC]).toEqual([undefined, [], 'OK'])
+  })
+
+  // Each case where an operator from before this one makes no Safe elsewhere because of a guardian (otto/mamoru#512, #508), whatever the two
+  // providers do: with the constant off none of them may open. The requests of an owner to Monad and to Ethereum are the ones of `elsewhere`.
+  const lost = async (w: World, body: Record<string, unknown>) => {
+    w.chains.home.set({ send: 'lost' })
+    const p = approve(live, await w.base.op.prepareGuardian(ctx, body))
+    expect(await code(w.base.op.submitGuardian(ctx, { ...p, ...(body.team ? { team: TEAM } : {}) }))).toBe('GUARDIAN_UNKNOWN')
+  }
+  const onRecord = (guardian: AccountState['guardian']) => (w: World) => void (w.base.acc.guardian = guardian)
+  const has = (w: World, guardians: Address[]) => {
+    const { chain } = w.chains.home
+    chain.modules = [RECOVERY_MODULE]
+    chain.held.set(RECOVERY_MODULE, { ...holding, nonce: 0n, request: null, guardians, threshold: guardians.length ? 1n : 0n } as never)
+    chain.nonce += 1n
+  }
+  const seen = async (w: World) => void (await w.base.op.guardianStatus(ctx))
+  const CASES: [string, Opts, (w: World) => unknown][] = [
+    ['a set-up that was sent and is not known to have run', {}, async (w) => lost(w, await body())],
+    ['the same, looked at while the Safe is at its nonce', {}, async (w) => (await lost(w, await body()), seen(w))],
+    ['the same, of the team alone', { teams: both }, (w) => lost(w, { team: true })],
+    ['a set-up that ran', {}, setHome],
+    ['one that ran late, and is seen', {}, async (w) => (await lost(w, await body()), has(w, [FILE]), seen(w))],
+    ['one that never ran, with another one there', {}, async (w) => (await lost(w, await body()), has(w, [STRANGER]), seen(w))],
+    ['the file on record', { on: { home: [FILE] } }, seen],
+    ["the team's Safe on record", { teams: both, on: { home: [TEAM] } }, (w) => (onRecord({ address: TEAM, at: '' })(w), seen(w))],
+    ['one that was found, on record', { on: { home: [STRANGER] } }, (w) => (onRecord({ address: STRANGER, at: '' })(w), seen(w))],
+    ['one on record that this node does not show, at the nonce of its set-up', { on: { home: [] } }, (w) => (onRecord({ address: FILE, at: '', proof: { kind: 'file', nonce: String(w.chains.home.chain.nonce) } })(w), silent(w), seen(w))],
+    ['a lost record', { on: { home: [STRANGER] } }, seen],
+    ["a lost record of the team's Safe", { teams: both, on: { home: [TEAM] } }, seen],
+    ['a lost record of both', { teams: both, on: { home: [TEAM, STRANGER] } }, seen],
+    ['the file taken off here, and the team stays', { teams: both, on: { home: [FILE, TEAM] } }, (w) => off(w)],
+    ['the team taken off here, and the file stays', { teams: both, on: { home: [FILE, TEAM] } }, (w) => off(w, TEAM)],
+    ['the one on record taken off elsewhere, with another one there', { on: { home: [FILE] } }, (w) => (has(w, [STRANGER]), seen(w))],
+    ['the one on record taken off elsewhere, and none there', { on: { home: [FILE] } }, async (w) => (has(w, []), await seen(w), seen(w))],
+    ['the same, one that was found', { on: { home: [STRANGER] } }, async (w) => (onRecord({ address: STRANGER, at: '' })(w), has(w, []), seen(w))],
+  ]
+  test('off, the same as before or stricter: a home with a guardian that its set-up at creation does not have gets no Safe elsewhere', async () => {
+    for (const [name, o, does] of CASES)
+      for (const answers of ['they answer', 'they are silent', 'they fall silent', 'they are behind'] as const)
+        for (const restart of [false, true]) {
+          const w = account({ recovers: false, ...o })
+          const node = alone(w)
+          const { chain } = w.chains.home
+          const was = { nonce: chain.nonce, guardians: [...(chain.held.get(RECOVERY_MODULE)?.guardians ?? [])] as Address[] }
+          if (answers === 'they are silent') silent(w)
+          if (answers === 'they are behind') behind(w, was)
+          await does(w)
+          if (answers === 'they fall silent') silent(w)
+          if (restart) node.restart()
+          const at = [name, answers, restart]
+          const got = await elsewhere(w)
+          expect([at, Object.entries(got).filter(([, r]) => ![false, 'REMOTE_GUARDIAN_NOT_OFFERED', 'GUARDIAN_READ_UNAVAILABLE', 'SIBLING_NOT_OFFERED', 'SIBLING_UNAVAILABLE'].includes(r as never))]).toEqual([at, []])
+          // Nor is a file kept for one there.
+          expect([at, await code(w.base.op.prepareRemoteGuardianFor(ctx))]).toEqual([at, 'REMOTE_GUARDIAN_NOT_OFFERED'])
+        }
+  })
+
+  test('off, a removal sent from here whose answer was lost: the record goes once two providers past it do not show that guardian, and stays while they are silent, behind, or show it', async () => {
+    for (const [is, ends] of [['silent', false], ['behind', false], ['it ran', true], ['it never ran', false]] as const)
+      for (const restart of [false, true]) {
+        const w = account({ recovers: false, on: { home: [FILE] } })
+        const node = alone(w)
+        const { chain } = w.chains.home
+        chain.owners = [...OWNERS, getAddress(`0x5a7e${'0b'.repeat(18)}`) as Address]
+        await seen(w)
+        const was = chain.nonce
+        w.chains.home.set({ send: 'lost' })
+        expect(await code(off(w))).toBe('GUARDIAN_UNKNOWN')
+        if (is === 'silent') silent(w)
+        if (is === 'behind') behind(w, { nonce: was, guardians: [FILE] })
+        if (is === 'it never ran') chain.nonce += 1n
+        else has(w, [])
+        if (restart) node.restart()
+        await seen(w)
+        expect([is, restart, w.base.acc.guardian?.address, await elsewhere(w)]).toEqual([is, restart, ends ? undefined : FILE, ends ? ANYWHERE : REFUSED])
+      }
+  })
+
+  test('off, the same as before: one on record that somebody took off outside Mamoru stays there without its proof until another one is there or its owner takes that off', async () => {
+    const { w, node } = today({ on: { home: [FILE] } })
+    const asked = counted(w)
+    const { at } = w.base.acc.guardian!
+    has(w, [])
+    // Two providers behind say that it is there, and they take no proof from it.
+    const back = behind(w, { nonce: w.chains.home.chain.nonce - 1n, guardians: [FILE] })
+    await seen(w)
+    expect(w.base.acc.guardian).toEqual({ address: FILE, at, proof: { kind: 'file', nonce: '2' } })
+    back()
+    for (let i = 0; i < 3; i++) {
+      await seen(w)
+      expect([w.base.acc.guardian, moves(w.base.acc).filter((m) => m.startsWith('two')), await elsewhere(w)]).toEqual([{ address: FILE, at }, [`two ${FILE} ${w.chains.home.chain.nonce - 1n}`], REFUSED])
+    }
+    // Once: nothing more is learnt of it.
+    expect(asked.times).toBe(2)
+    node.at(3_600_000)
+    // Another one takes its place, and that is the one that the owner can take off here.
+    has(w, [STRANGER])
+    await seen(w)
+    expect(w.base.acc.guardian).toEqual({ address: STRANGER, at: expect.any(String) })
+    w.chains.home.chain.owners = [...OWNERS, getAddress(`0x5a7e${'0b'.repeat(18)}`) as Address]
+    expect([await code(off(w, STRANGER)), w.base.acc.guardian, await elsewhere(w)]).toEqual(['OK', undefined, ANYWHERE])
+    // With every Safe recovered what two providers do not show is not there.
+    const all = account({ on: { home: [FILE] } })
+    alone(all)
+    has(all, [])
+    await seen(all)
+    expect(all.base.acc.guardian).toBeUndefined()
+  })
+
+  test('RC-14, today: each guardian that is shown is another one, whatever was said of the first', async () => {
+    const { w, node, says, shown } = today({ on: { home: [] } })
+    says()
+    await w.base.op.guardianStatus(ctx)
+    expect([shown(), await elsewhere(w)]).toEqual([[['found', STRANGER, true]], ANYWHERE])
+    silent(w)
+    node.say({ guardians: [STRANGER, FILE], modules: [RECOVERY_MODULE] })
+    await w.base.op.guardianStatus(ctx)
+    expect([shown(), await elsewhere(w)]).toEqual([[['found', STRANGER, true], ['found', FILE, false]], NOWHERE])
+  })
+
+  test('off, the same as before: an account created with its file gets one on Monad that carries that file, and no other', async () => {
+    const FOREIGN = { ...v4, guardian: OTHER.address } as AccountContext
+    const made = { ...v4, guardian: STRANGER } as AccountContext
+    for (const silence of [false, true]) {
+      const w = account({ recovers: false, on: { home: [STRANGER] } })
+      alone(w)
+      const { op, acc } = w.base
+      acc.ctx = { ...ctx, guardian: STRANGER }
+      if (silence) silent(w)
+      const ask = (c: AccountContext) => op.remoteMayStart('k', c, 'create').then((r) => r ?? 'OK', (e: HttpError) => e.code)
+      const no = 'REMOTE_GUARDIAN_NOT_OFFERED'
+      expect([silence, await ask(made), await ask(v4), await ask(FOREIGN), await ask(monadCtx), await ask({ ...acc.ctx, accountKey: 'other' }), await ask({ ...acc.ctx, address: STRANGER }), op.guardianBlocksRemote('k') !== null]).toEqual([silence, silence ? 'GUARDIAN_READ_UNAVAILABLE' : [STRANGER], no, no, no, no, no, true])
+      Object.assign(op, { onV4: () => false })
+      expect([silence, await ask(made), await ask(acc.ctx)]).toEqual([silence, no, no])
+      // One set up later beside it, which is on record.
+      Object.assign(op, { onV4: () => true, oneAuthOnly: () => true })
+      acc.guardian = { address: TEAM, at: '' }
+      expect([silence, await ask(made), await ask(acc.ctx), op.siblingInScope(ctx)]).toEqual([silence, no, no, false])
+    }
+  })
+
+  test('nothing asks two providers by itself for a guardian that is on record, or that they denied', async () => {
+    for (const [name, invented] of [['made up', true], ['there', false]] as const) {
+      const { w, node, says } = today({ on: { home: invented ? [] : [STRANGER] } })
+      const asked = counted(w)
+      if (invented) says()
+      await w.base.op.guardianStatus(ctx)
+      expect([name, asked.times]).toEqual([name, 2])
+      for (let i = 0; i < 10; i++) {
+        node.at(i * 60_000)
+        await w.base.op.tickGuardianRecoveries()
+        await elsewhere(w)
+      }
+      expect([name, asked.times]).toEqual([name, 2])
     }
   })
 
@@ -2668,6 +2983,7 @@ describe('one node that is wrong about the home', () => {
     Object.assign(chain.held.get(RECOVERY_MODULE)!, { guardians: [], threshold: 0n })
     chain.nonce += 1n
     expect([await may(w), w.base.acc.guardian, moves(w.base.acc)]).toEqual([[], undefined, [setup, `two ${getAddress(TEAM)} ${was.nonce + 1n}`]])
+    expect((JSON.parse(w.base.disk.kept) as Record<string, AccountState>).k!.guardian).toBeUndefined()
   })
 
   test('one wrong nonce, and the guardian leaves later: that makes the next reads wait as the first time', async () => {
