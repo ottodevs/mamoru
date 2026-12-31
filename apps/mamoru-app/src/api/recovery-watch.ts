@@ -18,13 +18,14 @@
 // D1 and both run the cron: every send is claimed first with a conditional UPDATE (only the run that wins posts) and handed back
 // when no channel took it, so the next tick retries. The cards of the requests are of production alone (RECOVERY_ALERTS). Never throws.
 import { metricsSignature } from '@mamoru/operator-auth'
-import { SUPPORTED_CHAINS, type RecoveryRequestView } from '@mamoru/domain'
+import { SUPPORTED_CHAINS, type Address, type RecoveryRequestView } from '@mamoru/domain'
 import { RECOVERY_MODULE } from '@mamoru/account/guardian'
 import { baseKeyOf } from '@mamoru/account/remote'
 import { accountContext } from './accounts/operator.ts'
-import { ownerSetRow } from './accounts/owner-set.ts'
-import { ownersOf, type AccountRow } from './accounts/store.ts'
+import { ownerSetsOf } from './accounts/owner-set.ts'
+import type { AccountRow } from './accounts/store.ts'
 import type { Db, Env } from './env.ts'
+import { missingSchema } from './ops-flags.ts'
 import { REMOTE_CHAINS, verifyRemote, type RemoteOffer } from './remote.ts'
 import { BASE } from './sleeves.ts'
 import type { OperatorFetch } from './yield-ledger.ts'
@@ -159,25 +160,46 @@ const NEWER = `(recovery_requests_by_module.status = 'pending' OR (recovery_requ
   ELSE 1 END))`
 
 /**
- * The home of a Safe that has no row of its own, whose key names it (`v4RemoteAccountKey`): the row that key names, and only when its own
- * keys give that very address with what the operator says it was made of. Null: it was not worked out, and nobody's Home shows it.
+ * otto/mamoru#652: whose each Safe without a row was found to be, by its network and address. Null: the column is not there yet. Everything else of
+ * the watch goes on as before it then: a request that is not stored or not shown is worse than one on Monad that its owner does not see yet.
  */
-async function homeOf(db: Db, r: ReportedRecovery): Promise<string | null> {
+async function homesKnown(db: Db): Promise<Map<string, string> | null> {
+  try {
+    const { results } = await db.prepare('SELECT DISTINCT chain_id, safe, home_key FROM recovery_requests_by_module WHERE home_key IS NOT NULL').all<{ chain_id: number; safe: string; home_key: string }>()
+    return new Map(results.map((r) => [`${r.chain_id} ${r.safe}`, r.home_key]))
+  } catch (e) {
+    if (!missingSchema(e)) throw e
+    console.error('recovery-watch: recovery_requests_by_module.home_key is not there: whose is a Safe on Monad that follows a home is not kept')
+    return null
+  }
+}
+
+/** Whether that Safe was found to be the one that follows this home. Its keys can have changed more than once since, and its owner is shown what waits there. */
+export async function watchedAsOf(db: Db, home: Pick<AccountRow, 'account_key'>, chainId: number, safe: string): Promise<boolean> {
+  return (await homesKnown(db))?.get(`${chainId} ${safe.toLowerCase()}`) === home.account_key
+}
+
+/**
+ * The home of a Safe that has no row of its own, whose key names it (`v4RemoteAccountKey`): the row that key names, and only when its own
+ * keys give that very address with what the operator says it was made of. Null: it was not worked out, and nobody's Home shows it. `known`:
+ * what was worked out before, which is not asked again.
+ */
+async function homeOf(db: Db, r: ReportedRecovery, known: ReadonlyMap<string, string>): Promise<string | null> {
   if (r.remote === undefined || !REMOTE_CHAINS.includes(r.chainId)) return null
   const key = baseKeyOf(r.accountKey, r.chainId)
+  if (key && known.get(`${r.chainId} ${r.safe}`) === key) return key
   const home = key ? await db.prepare('SELECT * FROM accounts WHERE account_key = ? AND chain_id = ?').bind(key, BASE).first<AccountRow>() : null
   if (!home) return null
   // It keeps the address of the owners it was made with, which can be those from before the last change.
-  const sets = [(await ownerSetRow(db, home))?.recorded, ownersOf(home)].filter((o) => !!o)
-  const gives = (owners: (typeof sets)[number]) => {
+  const gives = (owners: readonly Address[]) => {
     try {
-      verifyRemote({ ...accountContext(home), owners: [...owners!] }, { chainId: r.chainId, address: r.safe, spec: r.remote } as RemoteOffer)
+      verifyRemote({ ...accountContext(home), owners: [...owners] }, { chainId: r.chainId, address: r.safe, spec: r.remote } as RemoteOffer)
       return true
     } catch {
       return false
     }
   }
-  if (sets.some(gives)) return home.account_key
+  if ((await ownerSetsOf(db, home)).some(gives)) return home.account_key
   console.error('recovery-watch: a Safe is not the one that the keys of its home give, not shown to its owner', r.chainId)
   return null
 }
@@ -188,12 +210,14 @@ async function homeOf(db: Db, r: ReportedRecovery): Promise<string | null> {
  * until then what a later read of the chain shows takes its place, and one that waits again is shown again to its owner.
  */
 export async function storeRecoveries(db: Db, list: readonly ReportedRecovery[], now: Date): Promise<void> {
+  if (!list.length) return
   const at = now.toISOString()
+  const homes = await homesKnown(db)
   for (const r of list) {
     await db
       .prepare(
-        `INSERT INTO recovery_requests_by_module (chain_id, safe, module, execute_after, account_key, started_at, new_owners, ours, status, first_seen_at, ended_at, ended_final, updated_at, checked_at, home_key)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO recovery_requests_by_module (chain_id, safe, module, execute_after, account_key, started_at, new_owners, ours, status, first_seen_at, ended_at, ended_final, updated_at, checked_at${homes ? ', home_key' : ''})
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${homes ? ', ?' : ''})
          ON CONFLICT(chain_id, safe, module, execute_after) DO UPDATE SET
            started_at = CASE WHEN recovery_requests_by_module.status = 'pending' THEN excluded.started_at ELSE recovery_requests_by_module.started_at END,
            status = CASE WHEN ${NEWER} THEN excluded.status ELSE recovery_requests_by_module.status END,
@@ -202,10 +226,10 @@ export async function storeRecoveries(db: Db, list: readonly ReportedRecovery[],
            cancel_claimed_at = CASE WHEN recovery_requests_by_module.status <> 'pending' AND excluded.status = 'pending' AND ${NEWER} THEN NULL ELSE recovery_requests_by_module.cancel_claimed_at END,
            ours = MAX(recovery_requests_by_module.ours, excluded.ours),
            checked_at = CASE WHEN excluded.status = 'pending' AND (recovery_requests_by_module.checked_at IS NULL OR excluded.checked_at > recovery_requests_by_module.checked_at) THEN excluded.checked_at ELSE recovery_requests_by_module.checked_at END,
-           home_key = COALESCE(recovery_requests_by_module.home_key, excluded.home_key),
+           ${homes ? 'home_key = COALESCE(recovery_requests_by_module.home_key, excluded.home_key),' : ''}
            updated_at = excluded.updated_at`,
       )
-      .bind(r.chainId, r.safe, r.module, r.executeAfter, r.accountKey, r.startedAt, JSON.stringify(r.newOwners), r.ours ? 1 : 0, r.status, r.firstSeenAt, r.endedAt, r.final ? 1 : 0, at, r.status === 'pending' ? r.checkedAt : null, await homeOf(db, r))
+      .bind(r.chainId, r.safe, r.module, r.executeAfter, r.accountKey, r.startedAt, JSON.stringify(r.newOwners), r.ours ? 1 : 0, r.status, r.firstSeenAt, r.endedAt, r.final ? 1 : 0, at, r.status === 'pending' ? r.checkedAt : null, ...(homes ? [await homeOf(db, r, homes)] : []))
       .run()
   }
 }
@@ -409,7 +433,13 @@ export async function runRecoveryWatch(env: Env, fetcher: OperatorFetch, now: Da
   if (!env.OPERATOR_SECRET) return
   const notify = notifier(env, fetcher)
   for (const { chainId: own, url } of watchedOperators(env)) {
-    const raw = await fetchRecoveries(url, env.OPERATOR_SECRET, fetcher, now)
+    let raw: unknown = null
+    try {
+      raw = await fetchRecoveries(url, env.OPERATOR_SECRET, fetcher, now)
+    } catch (e) {
+      // One that cannot be asked keeps neither the others from it nor ops from being told.
+      console.error('recovery-watch: GET /recoveries not asked', own, e instanceof Error ? e.message : String(e))
+    }
     for (const chainId of own === BASE ? [own, ETHEREUM] : [own]) {
       let health: Health = { ok: false, reason: 'pull failed' }
       try {
@@ -442,17 +472,26 @@ export async function pendingRecoveriesOfUser(db: Db, userId: string): Promise<R
   // Ethereum is at the address of the home, and has no row; the one on Monad that follows the home has what `homeOf` found.
   // A row the owner's cancel answered done for is hidden until a read of the chain after that cancel shows it still
   // pending (checked_at later than the claim): then it shows again.
-  const { results } = await db
-    .prepare(
-      `SELECT r.chain_id, r.safe, r.module, r.execute_after, r.started_at, r.ours FROM recovery_requests_by_module r
-       JOIN accounts a ON a.account_key = COALESCE(r.home_key, r.account_key)
-         AND (r.home_key IS NOT NULL OR (lower(a.address) = r.safe AND a.chain_id = CASE r.chain_id WHEN ${ETHEREUM} THEN ${BASE} ELSE r.chain_id END))
-       WHERE a.user_id = ? AND r.status = 'pending' AND (r.cancel_claimed_at IS NULL OR (r.checked_at IS NOT NULL AND r.checked_at > r.cancel_claimed_at))
-       ORDER BY r.execute_after, r.module`,
-    )
-    .bind(userId)
-    .all<{ chain_id: number; safe: string; module: string; execute_after: number; started_at: number; ours: number }>()
+  type Pending = { account_key: string; chain_id: number; safe: string; module: string; execute_after: number; started_at: number; ours: number }
+  const at = `lower(a.address) = r.safe AND a.chain_id = CASE r.chain_id WHEN ${ETHEREUM} THEN ${BASE} ELSE r.chain_id END`
+  const waiting = (whose: string) =>
+    db
+      .prepare(
+        `SELECT a.account_key, r.chain_id, r.safe, r.module, r.execute_after, r.started_at, r.ours FROM recovery_requests_by_module r
+         JOIN accounts a ON ${whose}
+         WHERE a.user_id = ? AND r.status = 'pending' AND (r.cancel_claimed_at IS NULL OR (r.checked_at IS NOT NULL AND r.checked_at > r.cancel_claimed_at))
+         ORDER BY r.execute_after, r.module`,
+      )
+      .bind(userId)
+      .all<Pending>()
+  // Without the column, the ones on a Safe with a row or at the home's address are shown all the same.
+  const { results } = await waiting(`a.account_key = COALESCE(r.home_key, r.account_key) AND CASE WHEN r.home_key IS NULL THEN ${at} ELSE a.chain_id = ${BASE} END`).catch((e) => {
+    if (!missingSchema(e)) throw e
+    return waiting(`a.account_key = r.account_key AND ${at}`)
+  })
   return results.map((r) => ({
+    // The home's, whichever of its Safes it is on.
+    accountKey: r.chain_id === ETHEREUM || r.chain_id === BASE ? r.account_key : (baseKeyOf(r.account_key, r.chain_id) ?? r.account_key),
     chainId: r.chain_id,
     chain: chainName(r.chain_id),
     safe: r.safe,

@@ -16,8 +16,11 @@
 // it is `ended`: gone, and not known how. That is told, asked again on every pass and never taken for a cancel. The owners can only
 // raise an alert of their own. An end is for good once the block of its event is final and two independent providers have that event
 // there (`final`): until then the block can still be replaced, or be wrong, and then its entry is open again.
-import { getAbiItem, getAddress, isAddressEqual, type Hex, type PublicClient } from 'viem'
-import { aggregateReads, contractRead, multicall3Of } from '@mamoru/rpc'
+//
+// The Safes on Ethereum are read through several providers, public ones too (recovery-watch-nodes.ts): there a request is new only once a
+// second independent one reads it in that block, and what one provider alone contradicts is asked of two before anything of it goes.
+import { getAbiItem, getAddress, isAddressEqual, parseAbi, type Hex, type PublicClient } from 'viem'
+import { aggregateReads, BATCH_MAX_BYTES, BATCH_MAX_CALLS, chunkCalls, contractRead, multicall3Of, type Settled } from '@mamoru/rpc'
 import type { Address, RemoteSpec } from '@mamoru/domain'
 import { safeAbi, type Registry } from '@mamoru/registry'
 import { SENTINEL } from '@mamoru/account/backup-owner'
@@ -303,6 +306,17 @@ export function undoEnd(e: WatchedRecovery, nowMs: number): WatchedRecovery {
   return { ...rest, status: 'pending', undone: { told: e.status as RecoveryEnd['how'], at: new Date(nowMs).toISOString() } }
 }
 
+/** That a read shows a request of which nothing that is open says as much: another one, or with a higher nonce. */
+export const newToWatch = (entries: readonly WatchedRecovery[], r: Extract<GuardianRead, { kind: 'safe' }>): boolean =>
+  !!r.request && !entries.some((e) => openEntry(e) && isAddressEqual(watchedModule(e), r.module) && sameRequest(e, r.request!) && r.recoveryNonce <= BigInt(e.recoveryNonce))
+
+/** What a read says of the request that waits on its module, to compare it with what another provider says. */
+export const requestWord = (r: Exclude<GuardianRead, { kind: 'unread' }>): string =>
+  r.kind === 'none' ? 'no Safe' : `${r.recoveryNonce} ${r.request ? [r.request.executeAfter, r.request.newThreshold, ...r.request.newOwners.map((o) => getAddress(o)).toSorted()].join(' ') : 'nothing'}`
+
+/** Whether a read shows an entry's request, with its nonce. */
+export const showsEntry = (e: WatchedRecovery, r: Exclude<GuardianRead, { kind: 'unread' }>): boolean => r.kind === 'safe' && !!r.request && sameRequest(e, r.request) && r.recoveryNonce === BigInt(e.recoveryNonce)
+
 /** The module an entry waits on. */
 export const watchedModule = (e: Pick<WatchedRecovery, 'module'>): Address => getAddress(e.module ?? RECOVERY_MODULE)
 
@@ -424,8 +438,9 @@ const watched = (registry: Registry): Address[] => registry.recoveryModules.map(
  * What the watch reads of a Safe every pass. `waiting`: the recovery modules that hold a request for it. `unread`: the ones that
  * did not answer, about which nothing is said: the others stand without them. `modules`: the first page of what the Safe has on,
  * or null when it did not say (a Safe that is not deployed says nothing). `owners`: only of a Safe whose owners were asked for too.
+ * `time`: of the block it was read in, in unix seconds, when the batch said it.
  */
-export type WatchRead = { waiting: Address[]; unread: Address[]; modules: SafeModules | null; owners?: readonly Address[] }
+export type WatchRead = { waiting: Address[]; unread: Address[]; modules: SafeModules | null; owners?: readonly Address[]; time?: number }
 export type SafeModules = { modules: Address[]; moreModules: boolean }
 
 /** The first page of a Safe's modules, as long as readSafe's. */
@@ -434,6 +449,15 @@ const page = (r: unknown): SafeModules => {
   const [modules, next] = r as readonly [readonly Address[], Address]
   return { modules: modules.map((m) => getAddress(m)), moreModules: BigInt(next) > 1n }
 }
+
+/**
+ * How old the block of a read may be for the pass to count: a node that stopped hours ago answers every question, and nothing that came after.
+ */
+export const WATCH_MAX_AGE_S = 180
+export const tooOld = (time: number | undefined, nowMs: number): boolean => time === undefined || nowMs / 1000 - time > WATCH_MAX_AGE_S
+
+/** Of Multicall3. */
+const clockAbi = parseAbi(['function getCurrentBlockTimestamp() view returns (uint256 timestamp)'])
 
 const ownersOf = (safe: Address) => ({ address: safe, abi: safeAbi, functionName: 'getOwners' }) as const
 
@@ -451,7 +475,8 @@ export async function watchOne(client: Pick<PublicClient, 'readContract'>, safe:
  * more module is one more read in the same request. What failed or did not decode is `unread` for that Safe and that module
  * alone; when the batch itself fails, or the registry has no Multicall3, the map is empty: the caller then reads what is missing
  * on its own with `watchOne`, so a batch can only save requests, never answer differently. `owned`: whose owners are asked for too; those
- * are never worth a request of their own, so without the batch they wait for the next pass.
+ * are never worth a request of their own, so without the batch they wait for the next pass. Each request also asks for the time of its block, in
+ * the same call: `time` is the oldest of them.
  */
 export async function watchMany(client: PublicClient, safes: readonly Address[], registry: Registry, owned: readonly Address[] = []): Promise<Map<Address, WatchRead>> {
   const out = new Map<Address, WatchRead>()
@@ -460,9 +485,16 @@ export async function watchMany(client: PublicClient, safes: readonly Address[],
   if (!mc3 || !safes.length) return out
   const each = modules.length + 1
   const reads = [...safes.flatMap((safe) => [contractRead(client, modulesOf(safe)), ...modules.map((m) => contractRead(client, requestOn(safe, m)))]), ...owned.map((safe) => contractRead(client, ownersOf(safe)))]
-  let settled
+  const clock = contractRead(client, { address: mc3, abi: clockAbi, functionName: 'getCurrentBlockTimestamp' })
+  // One place of each request is the clock's.
+  const room = { maxCalls: BATCH_MAX_CALLS - 1, maxBytes: BATCH_MAX_BYTES - 200 }
+  let settled: Settled<unknown>[]
+  let time: number | undefined
   try {
-    settled = await aggregateReads(client, mc3, undefined, reads)
+    const parts = await Promise.all(chunkCalls(reads, room).map((part) => aggregateReads(client, mc3, undefined, [...part, clock])))
+    settled = parts.flatMap((p) => p.slice(0, -1))
+    const times = parts.map((p) => p.at(-1)!)
+    time = times.every((t) => t.ok) ? Math.min(...times.map((t) => Number((t as { value: bigint }).value))) : undefined
   } catch (e) {
     // Visible, so a batch that always fails (and costs N+1 reads) does not go unnoticed.
     console.error('[recovery-watch] batch failed, reading each Safe on its own:', e instanceof Error ? e.message : e)
@@ -476,6 +508,7 @@ export async function watchMany(client: PublicClient, safes: readonly Address[],
       unread: modules.filter((_, k) => !mine[k]?.ok),
       modules: list?.ok ? page((list as { value: unknown }).value) : null,
       ...(has?.ok ? { owners: has.value as readonly Address[] } : {}),
+      ...(time === undefined ? {} : { time }),
     })
   })
   return out

@@ -89,10 +89,14 @@ Set in the operator env file, read at boot. Labels are host-free: the provider's
 - **The recovery watch on Ethereum** (otto/mamoru#652). No operator serves the accounts' Safes there, so the one of Base reads them,
   at the address of every account: one `eth_call` a pass for each 33 accounts, 288 passes a day. It has a proxy of its own (`ethwatch`
   in the counters of `/metrics`) over `MAMORU_L1_RPC_URL` and `MAMORU_L1_RPC_TRUSTED`, and only when none of those answers over
-  `MAMORU_L1_RPC_FALLBACKS`: the l1 account can be out of its day's quota for hours. Nothing is signed or sent through it, and the end of
-  a request still needs two independent providers. A pass that cannot read is not a whole one: after 30 minutes without one the ops
-  channel gets the card "Vigilancia de recuperaciones ciega en Ethereum". The same card comes with no `MAMORU_L1_RPC_URL`, or with an
-  operator from before this.
+  `MAMORU_L1_RPC_FALLBACKS`: the l1 account can be out of its day's quota for hours. In each of the two groups another one is the first
+  each time. The same `eth_call` brings the time of its block, and one more than three minutes old gives its place to the next provider;
+  with none newer the pass does not count. A new request, or one with a higher nonce, is kept and told to its owner once a second
+  independent provider reads it at that block; while only one says it, ops is told so once a day and nothing is kept. What is kept and a
+  later read contradicts is asked again of two before it goes. For all of this a public provider counts as an operator of its own by its
+  domain. Nothing is signed or sent through it, and the end of a request still needs two of the named ones. A pass that cannot read is not
+  a whole one: after 30 minutes without one the ops channel gets the card "Vigilancia de recuperaciones ciega en Ethereum". The same card
+  comes with no `MAMORU_L1_RPC_URL`, or with an operator from before this.
 - **What was sent to Ethereum for an account** (otto/mamoru#613). A recovery is complete only once nothing sent there can still
   create a Safe of the lost passkey. `stateDir/bridge-out.json` keeps for that, under `onEthereum`, the highest nonce each
   relayer address signed for the account, and each userOp its owner signed that a later one does not cover. Keep the file when

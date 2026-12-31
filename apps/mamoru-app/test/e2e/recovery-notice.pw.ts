@@ -20,7 +20,7 @@ async function lists(page: Page, requests: Listed[]) {
   }, requests)
   await page.clock.fastForward(5 * 60_000 + 1_000)
 }
-async function home(page: Page, first: Listed) {
+async function home(page: Page, ...first: Listed[]) {
   await page.clock.install()
   await page.addInitScript(
     ([r, holds]) => {
@@ -31,7 +31,7 @@ async function home(page: Page, first: Listed) {
       if (holds) held.answer = new Promise<void>((done) => (held.open = done))
       ;(globalThis as { fixtureRecovery?: unknown }).fixtureRecovery = held
     },
-    [[first], true] as const,
+    [first, true] as const,
   )
   await page.goto('/?recovery=base&security=l0')
   await expect(band(page)).toBeVisible()
@@ -73,6 +73,23 @@ test('another request takes its place while the cancel is sent: a new alarm, and
   await expect(band(page)).not.toContainText('ancelled')
   await lists(page, [])
   await expect(band(page)).toHaveCount(0)
+})
+
+test('otto/mamoru#652: a cancel that does not go through on Base gives the button to the one of the other network, and says so', async ({ page }) => {
+  const monad = { ...request(8), accountKey: 'acct_fixture_01', chainId: 143, chain: 'Monad', safe: '0x4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e' }
+  await home(page, request(6), monad)
+  await expect(page.getByTestId('recovery-cancel')).toContainText('cancel on Base')
+  await page.evaluate(() => {
+    ;(globalThis as { fixtureRecovery?: { answer?: unknown } }).fixtureRecovery!.answer = { then: (_: unknown, no: (e: Error) => void) => no(new Error('That network does not answer.')) }
+  })
+  await page.getByTestId('recovery-cancel').click()
+  await page.getByTestId('recovery-cancel-approve').click()
+  await expect(page.getByTestId('recovery-cancel')).toContainText('cancel on Monad')
+  await expect(page.getByTestId('recovery-cancel')).toBeEnabled()
+  // One notice, with what went wrong by its network, and nothing that says it was cancelled.
+  await expect(band(page)).toHaveCount(1)
+  await expect(band(page)).toContainText('Base: not cancelled.')
+  await expect(band(page)).not.toContainText('Cancelled on')
 })
 
 test('otto/mamoru#615: the cancel is of the module its request waits on, not of the one Mamoru sets people up on', async ({ page }) => {

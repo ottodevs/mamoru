@@ -1,10 +1,12 @@
 // otto/mamoru#652: what the watch of the accounts' Safes on Ethereum reads through: the l1 provider and the trusted ones, and the public
-// ones only once none of those answers. One account out of its quota does not leave the watch blind.
+// ones only once none of those answers. One account out of its quota does not leave the watch blind. And each of them on its own, for what one
+// alone says of a new request is not taken.
 import { afterEach, describe, expect, test } from 'bun:test'
 import { ethereumWatchProxy } from '../src/boot.ts'
 import { COMPONENTS } from '../src/metrics.ts'
 import { QuotaBook } from '../src/quota.ts'
-import { startRpcProxy } from '../src/rpc-proxy.ts'
+import { watchNodes, watchProviders } from '../src/recovery-watch-nodes.ts'
+import { ONE_PROVIDER_METHOD, startRpcProxy } from '../src/rpc-proxy.ts'
 
 const A = 'https://a-node.example/key-a/'
 const B = 'https://b-node.example/v2/key-b'
@@ -12,7 +14,7 @@ const [P, Q] = ['https://one.example.org', 'https://two.example.net']
 const NAMES: Record<string, string> = { [A]: 'A', [B]: 'B', [P]: 'P', [Q]: 'Q' }
 const CALL = { to: `0x${'5a'.repeat(20)}`, data: '0x01' }
 
-type Down = 'down' | 'spent' | undefined
+type Down = 'down' | 'spent' | 'no quota' | 'reverts' | 'lacks' | undefined
 /** `state`: how each answers; `chains`: the chain it says it is on, Ethereum unless said. */
 function world(o: { state?: Partial<Record<string, Down>>; chains?: Partial<Record<string, string>> } = {}) {
   const asked: string[] = []
@@ -24,6 +26,10 @@ function world(o: { state?: Partial<Record<string, Down>>; chains?: Partial<Reco
     if (method === 'eth_chainId') return answer(o.chains?.[who] ?? '0x1')
     asked.push(`${who} ${method}`)
     if (o.state?.[who] === 'spent') return Response.json({ jsonrpc: '2.0', id, error: { code: -32005, message: 'daily request count exceeded, request rate limited' } }, { status: 429 })
+    if (o.state?.[who] === 'no quota') return Response.json({ jsonrpc: '2.0', id, error: { code: 429, message: 'Monthly capacity limit exceeded' } }, { status: 429 })
+    if (method === 'eth_getLogs') return answer([] as never)
+    if (o.state?.[who] === 'reverts') return Response.json({ jsonrpc: '2.0', id, error: { code: 3, message: 'execution reverted', data: '0x' } })
+    if (method === 'eth_getBlockByNumber') return answer((o.state?.[who] === 'lacks' ? null : { number: '0x64', hash: `0x${who.charCodeAt(0).toString(16).repeat(32)}`, timestamp: '0x1', transactions: [] }) as never)
     return answer(method === 'eth_blockNumber' ? '0x64' : `0x${'ab'.repeat(32)}`)
   }
   return { fetch, asked, set: (n: typeof o) => Object.assign(o, n) }
@@ -39,7 +45,7 @@ function proxied(w: ReturnType<typeof world>) {
     const r = await fetch(`${p.url}c/ethwatch`, { method: 'POST', body: JSON.stringify({ jsonrpc: '2.0', id: ++n, method, params }) })
     return (await r.json()) as { result?: unknown; error?: { message: string } }
   }
-  return { ask, call: () => ask('eth_call', [{ ...CALL, data: `0x${(++n).toString(16).padStart(2, '0')}` }, 'latest']) }
+  return { proxy: p, ask, call: () => ask('eth_call', [{ ...CALL, data: `0x${(++n).toString(16).padStart(2, '0')}` }, 'latest']) }
 }
 const whoOf = (asked: string[]) => [...new Set(asked.map((a) => a[0]))]
 
@@ -90,5 +96,83 @@ describe('the proxy of the watch on Ethereum (#652)', () => {
     const before = names()
     open.push(ethereumWatchProxy({ upstream: A, trusted: [B], fallbacks: [P, Q], fetch: w.fetch, quota }))
     expect([names(), before.length]).toEqual([before, 4])
+  })
+})
+
+describe('each provider of the watch on its own (#652)', () => {
+  const nodesOf = (w: ReturnType<typeof world>, operators = new Map<string, string>()) => {
+    const { proxy, ask } = proxied(w)
+    const providers = [A, B, P, Q].map((url, i) => ({ url, named: i < 2 }))
+    return { ask, nodes: watchNodes({ url: `${proxy.url}c/ethwatch`, providers, labelOf: proxy.labelOf, operators, timeoutMs: 10_000 }) }
+  }
+  const call = (c: { call(a: object): Promise<{ data?: string }> }) => c.call(CALL).then((r) => r.data, (e: Error) => e)
+  const failed = (x: unknown) => x instanceof Error
+
+  test('it answers or it does not: nobody else is asked in its place', async () => {
+    const w = world()
+    const { nodes } = nodesOf(w)
+    for (const n of nodes) expect(await call(n.client)).toBe(`0x${'ab'.repeat(32)}`)
+    expect(w.asked).toEqual(['A eth_call', 'B eth_call', 'P eth_call', 'Q eth_call'])
+    w.set({ state: { B: 'down' } })
+    w.asked.length = 0
+    expect([failed(await call(nodes[1]!.client)), w.asked]).toEqual([true, []])
+    // Out of its quota: not asked again with every read.
+    w.set({ state: { P: 'no quota' } })
+    for (let i = 0; i < 9; i++) expect(failed(await call(nodes[2]!.client))).toBe(true)
+    expect([w.asked.length <= 2, whoOf(w.asked)]).toEqual([true, ['P']])
+    // Of another chain: asked for nothing.
+    const other = world({ chains: { Q: '0x2105' } })
+    expect([failed(await call(nodesOf(other).nodes[3]!.client)), other.asked]).toEqual([true, []])
+  })
+
+  test('the one of the pass is asked first, and the others when it does not answer or lacks the block; a revert is an answer', async () => {
+    const w = world()
+    const { nodes } = nodesOf(w)
+    const [, b] = nodes
+    const who = async (f: () => Promise<unknown>) => ((w.asked.length = 0), await f().catch(() => null), whoOf(w.asked).join(''))
+    expect(await who(() => call(b!.first))).toBe('B')
+    w.set({ state: { B: 'spent', P: 'spent' } })
+    expect(await who(() => call(b!.first))).toBe('BPQ')
+    w.set({ state: { B: 'lacks' } })
+    w.asked.length = 0
+    expect([await nodesOf(w).nodes[1]!.first.getBlock().then((b) => b.hash, () => 'none'), whoOf(w.asked).join('')]).toEqual([`0x${'50'.repeat(32)}`, 'BP'])
+    const reverts = world({ state: { B: 'reverts' } })
+    expect([failed(await call(nodesOf(reverts).nodes[1]!.first)), whoOf(reverts.asked).join('')]).toEqual([true, 'B'])
+    const none = world({ state: { A: 'lacks', B: 'lacks', P: 'lacks', Q: 'down' } })
+    expect(await nodesOf(none).nodes[0]!.first.getBlock().then(() => 'a block', () => 'none')).toBe('none')
+  })
+
+  test('who runs each: by the names of the operator, or its domain; the same endpoint twice is one', () => {
+    const w = world()
+    const { proxy } = proxied(w)
+    const of = (urls: string[]) => watchNodes({ url: `${proxy.url}c/ethwatch`, providers: urls.map((url) => ({ url, named: url === A })), labelOf: proxy.labelOf, operators: new Map([['a-node.example', 'one'], ['b-node.example', 'one']]), timeoutMs: 1_000 })
+    expect(of([A, B, P, Q]).map((n) => [n.operator, n.named])).toEqual([['one', true], ['one', false], ['example.org', false], ['example.net', false]])
+    expect(of([A, A.replace(/\/$/, '')]).length).toBe(1)
+  })
+
+  test('ours come first and the public ones are told apart; a node of this machine is asked alone', () => {
+    expect(watchProviders(A, [B], [P, Q])).toEqual([{ url: A, named: true }, { url: B, named: true }, { url: P, named: false }, { url: Q, named: false }])
+    expect(watchProviders('http://127.0.0.1:8545', [B], [P, Q])).toEqual([{ url: 'http://127.0.0.1:8545', named: true }])
+  })
+
+  test('the events go to the proxy, whoever the pass reads through', async () => {
+    const w = world()
+    const { nodes } = nodesOf(w)
+    // Its order and its rules for who else has to have that block.
+    for (const c of [nodes[2]!.first, nodes[2]!.client]) {
+      w.asked.length = 0
+      await c.getLogs({ fromBlock: 1n, toBlock: 2n }).catch(() => null)
+      expect(w.asked[0]).toBe('A eth_getLogs')
+    }
+  })
+
+  test('only a read of one block, and only of a provider of the list', async () => {
+    const w = world()
+    const { ask } = nodesOf(w)
+    const refused = async (p: unknown) => (await ask(ONE_PROVIDER_METHOD, [p])).error?.message
+    for (const method of ['eth_sendRawTransaction', 'eth_getLogs', 'eth_blockNumber', ONE_PROVIDER_METHOD]) expect(await refused({ provider: 'a-node.example', method, params: [] })).toBe('not a read of one provider')
+    for (const provider of ['other.example', A, undefined]) expect(await refused({ provider, method: 'eth_call', params: [CALL, 'latest'] })).toBe('not a read of one provider')
+    expect(await refused({ provider: 'a-node.example', method: 'eth_call', params: 'x' })).toBe('not a read of one provider')
+    expect(w.asked).toEqual([])
   })
 })

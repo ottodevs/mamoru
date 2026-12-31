@@ -26,7 +26,7 @@ import { heldOf, sessionsUnder, type Held } from './session-owners.ts'
 import { BACKUP_CHALLENGE_TTL_MS, BACKUP_OPEN_CHALLENGES, designCRow, ETHEREUM, MONAD } from './backup-owner.ts'
 import { accountFlagsFor } from '../ops-flags.ts'
 import { removalVerdict, type PasskeysOnSafe, type SecurityStatus } from '@mamoru/account/security'
-import { claimCancelled, pendingRecoveriesOfUser } from '../recovery-watch.ts'
+import { claimCancelled, pendingRecoveriesOfUser, watchedAsOf } from '../recovery-watch.ts'
 import { accountContext, base64url, MAX_BODY_BYTES, OPERATOR_TIMEOUT_MS, operatorSignature, type OperatorFetch } from './operator.ts'
 
 // otto/mamoru#512: the recovery file as guardian of the SocialRecoveryModule on an existing account's Safe, relayed.
@@ -494,6 +494,14 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     return apiError(c, 409, at !== 'home' && verdict.code === 'SIGNER_LAST_METHOD' ? lastMethodThere(at.chainId) : verdict.message, verdict.code)
   }
 
+  /** The Safe that a stop names on another network, when it is the account's: by any of the owners it can have been made with, or as the watch found it (otto/mamoru#652). */
+  const stopThere = async (c: Context<AppEnv>, row: AccountRow, chainId: ChainThere, said: unknown): Promise<Address | null> => {
+    const there = await safeThere(c.env.DB, row, chainId, said, await ownerSetsOf(c.env.DB, row), remoteRegistry)
+    const { safe, chainId: on } = (said ?? {}) as { safe?: unknown; chainId?: unknown }
+    if (there || on !== chainId || typeof safe !== 'string' || !isAddress(safe, { strict: false })) return there
+    return (await watchedAsOf(c.env.DB, row, chainId, safe)) ? (getAddress(safe) as Address) : null
+  }
+
   /** What the operator prepared for a Safe on another network: which one of the account's it is, or the answer when it is none, or no prepare. */
   const aboutThere = async (c: Context<AppEnv>, row: AccountRow, action: string, chainId: ChainThere, p: PreparedAs) => {
     if (p.r instanceof Response) return p.r
@@ -506,8 +514,7 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     }
     const refuse = (why: string) => unconfirmed(c, row, `${action} on ${chainId}`, why)
     // A stop is for every Safe the owner can be shown a recovery of; the rest is for one of the owners as last confirmed.
-    const sets = await ownerSetsOf(c.env.DB, row)
-    const there = await safeThere(c.env.DB, row, chainId, parsed, action === 'cancel' || action === 'close' ? sets : sets.slice(0, 1), remoteRegistry)
+    const there = action === 'cancel' || action === 'close' ? await stopThere(c, row, chainId, parsed) : await safeThere(c.env.DB, row, chainId, parsed, (await ownerSetsOf(c.env.DB, row)).slice(0, 1), remoteRegistry)
     return there ? { r: p.r, parsed, refuse, there } : refuse('not a Safe of the account')
   }
 
@@ -556,7 +563,7 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     if (!on) return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
     // The one on Monad has to be the account's too before anything is sent. One that follows the home is told by its prepare (`offer`), given back.
     const { offer, ...approval } = body
-    if (on.chainId === MONAD && !(await safeThere(c.env.DB, row, MONAD, { chainId: MONAD, safe: on.safe, offer }, await ownerSetsOf(c.env.DB, row), remoteRegistry))) return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
+    if (on.chainId === MONAD && !(await stopThere(c, row, MONAD, { chainId: MONAD, safe: on.safe, offer }))) return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
     const r = await operatorSend(c, row, `guardian/${action}`, JSON.stringify(approval), body.credentialId, 'cancel')
     if (r instanceof Response) return r
     if (r.status === 200 && action === 'cancel') {

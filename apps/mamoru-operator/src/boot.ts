@@ -21,7 +21,8 @@ import { writeRegistry } from './chain-writes.ts'
 import { makeScrubber, Operator, type OperatorConfig } from './operator.ts'
 import { readPoolDepth } from './remote-depth.ts'
 import { recoveryTeller } from './recovery-state.ts'
-import { namesSetting, recoveryWitnesses, witnessLine } from './recovery-witnesses.ts'
+import { WatchNodes, watchNodes, watchProviders } from './recovery-watch-nodes.ts'
+import { namesSetting, recoveryWitnesses, rpcOperators, witnessLine } from './recovery-witnesses.ts'
 import { noncePeers, Relayer } from './relayer.ts'
 import { BRIDGE_MONAD_CHAIN_ID, MonadBridge } from './bridge-monad.ts'
 import { ReturnHome } from './return-home.ts'
@@ -1428,8 +1429,8 @@ export async function bootOperator(o: BootOptions) {
     wireHomeAndEthereum(bo, operator, chainId)
     if (operator.siblingBackup) {
       l1WatchProxy = ethereumWatchProxy({ upstream: o.l1RpcUrl, trusted: l1Trusted, fallbacks: isLoopback(o.l1RpcUrl) ? [] : l1Fallbacks, metrics: rpcMetrics, quota, ...(o.shadow ? { shadow: true } : {}) })
-      const l1Watch = createPublicClient({ transport: http(`${l1WatchProxy.url}c/ethwatch`, { timeout: SIDE_CLIENT_TIMEOUT_MS, retryCount: 0 }) })
-      operator.watchEthereum(l1Watch as unknown as PublicClient, operator.siblingBackup)
+      const nodes = watchNodes({ url: `${l1WatchProxy.url}c/ethwatch`, providers: watchProviders(o.l1RpcUrl, l1Trusted, l1Fallbacks), labelOf: l1WatchProxy.labelOf, operators: rpcOperators(process.env.MAMORU_RPC_OPERATORS), timeoutMs: SIDE_CLIENT_TIMEOUT_MS })
+      operator.watchEthereum(new WatchNodes(nodes), operator.siblingBackup)
     }
     operator.siblingHoldingsUsdc = (ctx) => bo.siblingHoldingsUsdc(ctx)
     // otto/mamoru#348 (A1): the home's announceReady to its sibling goes from its own session on Base (lane 1), and is read back there.

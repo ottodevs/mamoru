@@ -5,7 +5,7 @@ import { randomBytes } from 'node:crypto'
 import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { decodeFunctionData, encodeFunctionResult, type Hex } from 'viem'
+import { decodeFunctionData, encodeAbiParameters, encodeFunctionResult, type Hex } from 'viem'
 import { socialRecoveryModuleAbi } from '@mamoru/account/guardian'
 import { ethereumRegistry } from '@mamoru/registry'
 import { multicall3Abi, multicall3Of } from '@mamoru/rpc'
@@ -34,6 +34,7 @@ function node(chainId: number) {
     if (method !== 'eth_call' || to?.toLowerCase() !== multicall3Of(ethereumRegistry)!.toLowerCase()) return undefined
     const calls = decodeFunctionData({ abi: multicall3Abi, data }).args[0] as readonly { target: string; callData: Hex }[]
     const result = calls.map((c) => {
+      if (c.callData === '0x0f28c97d') return { success: true, returnData: encodeAbiParameters([{ type: 'uint256' }], [BigInt(Math.floor(Date.now() / 1000))]) }
       if (c.target.toLowerCase() === SAFE) return { success: true, returnData: '0x' as Hex }
       asked.push(String((decodeFunctionData({ abi: socialRecoveryModuleAbi, data: c.callData }).args as readonly unknown[])[0]).toLowerCase())
       return { success: true, returnData: encodeFunctionResult({ abi: socialRecoveryModuleAbi, functionName: 'getRecoveryRequest', result: NOBODY }) }

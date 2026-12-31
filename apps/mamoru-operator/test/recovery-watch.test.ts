@@ -4,12 +4,13 @@ import type { AccountContext, Address } from '@mamoru/domain'
 import { address, baseRegistry, ethereumRegistry, monadRegistry, safeAbi, type Registry } from '@mamoru/registry'
 import { ONE_AUTH_V4_REMOTE, POLICIES } from '@mamoru/policy'
 import { recoveryModulePin, RECOVERY_MODULE, recoveryModule, socialRecoveryModuleAbi, type GuardianRead } from '@mamoru/account/guardian'
-import { multicall3Abi } from '@mamoru/rpc'
+import { BATCH_MAX_CALLS, multicall3Abi } from '@mamoru/rpc'
 import { Operator, type OperatorConfig } from '../src/operator.ts'
 import type { Relayer } from '../src/relayer.ts'
 import { shortAddress } from '../src/metrics.ts'
+import { WatchNodes } from '../src/recovery-watch-nodes.ts'
 import type { AccountState, StateStore } from '../src/state.ts'
-import { endInEvents, endOfNonce, landings, moduleProblem, ownersAgainst, RECOVERY_EVENTS, RECOVERY_FINAL_ASK_MS, RECOVERY_WATCH_KEEP_MS, RecoveryEvents, stepWatch, undoEnd, type ModuleEvent } from '../src/recovery-watch.ts'
+import { endInEvents, endOfNonce, landings, moduleProblem, ownersAgainst, RECOVERY_EVENTS, RECOVERY_FINAL_ASK_MS, RECOVERY_WATCH_KEEP_MS, RecoveryEvents, stepWatch, tooOld, undoEnd, WATCH_MAX_AGE_S, watchMany, type ModuleEvent } from '../src/recovery-watch.ts'
 import { teamSafe } from '@mamoru/account/team-safe'
 import { recoveryModuleCode } from '../../../packages/scenarios/recovery-module/index.ts'
 
@@ -304,6 +305,8 @@ type Block = { number: bigint; hash: Hex }
 const block = (n: number, fork = 'a'): Block => ({ number: BigInt(n), hash: pad(`0x${fork}${n.toString(16)}`, { size: 32 }) })
 const HEAD = block(77)
 const SENTINEL = '0x0000000000000000000000000000000000000001' as Address
+/** When the pass that runs began. */
+let clock = T0
 
 /**
  * `on`: the module `request` is on; the others hold none. `also`: another request, on the 14-day module. `failing`: the modules
@@ -325,12 +328,12 @@ function world(o: { lacks?: number; /** The page from this block fails. */ fails
       if (!a) {
         calls.push('head')
         if (w.head === null) throw new Error('HTTP 503')
-        return { ...block(Number((w.head ?? HEAD).number), w.fork ?? undefined), timestamp: BigInt((w.now ?? T0) / 1000) }
+        return { ...block(Number((w.head ?? HEAD).number), w.fork ?? undefined), timestamp: BigInt((w.now ?? clock) / 1000) }
       }
       const { blockTag, blockNumber } = a
       calls.push(blockTag ?? 'header')
       if (blockTag ? w.final === null : w.fork === null) throw new Error('that block is not known')
-      return blockTag ? { number: w.final ?? HEAD.number } : { ...block(Number(blockNumber), w.fork ?? undefined), timestamp: BigInt((w.now ?? T0) / 1000) - 2n * ((w.head ?? HEAD).number - blockNumber) }
+      return blockTag ? { number: w.final ?? HEAD.number } : { ...block(Number(blockNumber), w.fork ?? undefined), timestamp: BigInt((w.now ?? clock) / 1000) - 2n * ((w.head ?? HEAD).number - blockNumber) }
     },
     getLogs: async ({ address: module, fromBlock, toBlock }: { address: Address; fromBlock: bigint; toBlock: bigint }) => {
       calls.push('getLogs')
@@ -401,6 +404,11 @@ function world(o: { lacks?: number; /** The page from this block fails. */ fails
   const store = { state, save: () => void saves++ } as unknown as StateStore
   const cfg = { chainId: 8453, registry: baseRegistry, ...o.chain, recoveryWitnesses, blockTimeMs: 2_000, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, opsFlags: () => ({}), opsScopedFlags: () => ({}) } as unknown as OperatorConfig
   const op = new Operator(cfg, client, relayer, store)
+  // The chain goes on with the passes, unless its clock is said.
+  for (const tick of ['tickRecoveryWatch', 'tickRecoveryWatchEthereum'] as const) {
+    const run = op[tick].bind(op)
+    op[tick] = (now = () => T0) => ((clock = now()), run(now))
+  }
   const ctx = { accountKey: 'acct-0001-recovery', chainId: cfg.chainId, address: SAFE, owners: [OLD], saltNonce: '1', passkey: { credentialId: 'c', x: '0x01', y: '0x02' } } as unknown as AccountContext
   const acc: AccountState = { accountKey: ctx.accountKey, ctx, trusted: true, active: false, grants: [], revoked: [], managedTokenIds: [], depositsAfter: '0', historyFromBlock: '0', epoch: 0, ops: [], seq: 0 }
   state.accounts[ctx.accountKey] = acc
@@ -411,6 +419,9 @@ function requestOn(o: { request?: Waits; on?: Address; also?: Waits }, module: A
   const r = o.request && isAddressEqual(module, o.on ?? RECOVERY_MODULE) ? o.request : isAddressEqual(module, FOURTEEN) ? o.also : undefined
   return { guardiansApprovalCount: r ? 1n : 0n, newThreshold: r ? 1n : 0n, executeAfter: r?.executeAfter ?? 0n, newOwners: r?.newOwners ?? [] }
 }
+
+/** An alert of an account of these tests, and not one of a timer that another file's tests left. */
+const ofAnAccount = (l: string) => l.startsWith('[alert]') && l.includes(' acct-')
 
 /** What went to the log while `f` ran. */
 async function logged(f: () => Promise<unknown>): Promise<string[]> {
@@ -1400,11 +1411,12 @@ describe('Operator.tickRecoveryWatch (#512)', () => {
 const SAFE2 = getAddress(`0x${'5b'.repeat(20)}`) as Address
 const SAFE3 = getAddress(`0x${'5c'.repeat(20)}`) as Address
 
+const clockSelector = toFunctionSelector('getCurrentBlockTimestamp()')
 const listSelector = toFunctionSelector('getModulesPaginated(address,uint256)')
 const ownersSelector = toFunctionSelector('getOwners()')
 
 /** world() with two more Safes and an eth_call that answers aggregate3 of getRecoveryRequest from `waiting`. `failingOn`: only on that module; `lists`: what a Safe has on. */
-function batchedWorld(o: { waiting?: Address[]; on?: Address; failing?: Address[]; failingOn?: Address; lists?: Record<Address, Address[]>; /** What the batch says of the owners of each Safe, or of all, and how many times it was asked; null: that read fails. */ owners?: Address[] | Record<Address, Address[]> | null; ownersAsked?: number; batchDown?: boolean } = {}) {
+function batchedWorld(o: { waiting?: Address[]; on?: Address; failing?: Address[]; failingOn?: Address; lists?: Record<Address, Address[]>; /** What the batch says of the owners of each Safe, or of all, and how many times it was asked; null: that read fails. */ owners?: Address[] | Record<Address, Address[]> | null; ownersAsked?: number; batchDown?: boolean; /** The time of its block, that of the pass unless said. */ clock?: number } = {}) {
   // The per-Safe reads (readContract) show a request only when the batch does too.
   const w = world(o.waiting?.length ? { request: { executeAfter: DUE, newOwners: [NEW] }, ...(o.on ? { on: o.on } : {}) } : {})
   for (const [i, safe] of [SAFE2, SAFE3].entries()) {
@@ -1420,6 +1432,7 @@ function batchedWorld(o: { waiting?: Address[]; on?: Address; failing?: Address[
     const { args } = decodeFunctionData({ abi: multicall3Abi, data })
     const calls = args[0] as readonly { target: Address; callData: Hex }[]
     const result = calls.map((c) => {
+      if (c.callData === clockSelector) return { success: true, returnData: toHex(BigInt(Math.floor((o.clock ?? clock) / 1000)), { size: 32 }) }
       if (c.callData.startsWith(listSelector)) return { success: true, returnData: encodeFunctionResult({ abi: safeAbi, functionName: 'getModulesPaginated', result: [o.lists?.[getAddress(c.target) as Address] ?? [], SENTINEL] }) }
       if (c.callData.startsWith(ownersSelector)) {
         o.ownersAsked = (o.ownersAsked ?? 0) + 1
@@ -1484,6 +1497,15 @@ describe('Operator.tickRecoveryWatch batched (#607)', () => {
     expect(Object.values(accounts).map((a) => a.moduleProblem?.includes(OTHER) ?? null)).toEqual([null, true, null])
   })
 
+  test('otto/mamoru#652: a node that stopped: what it says is kept, and the pass does not count', async () => {
+    const w = batchedWorld({ waiting: [SAFE2], clock: T0 - 181_000 })
+    const said = await logged(() => w.op.tickRecoveryWatch(() => T0))
+    expect([w.op.recoveriesView().passAt, w.op.recoveriesView().requests.length, said.some((l) => l.includes('is not of these last minutes'))]).toEqual([null, 1, true])
+    w.setBatch({ clock: T0 - 180_000 })
+    await w.op.tickRecoveryWatch(() => T0)
+    expect(w.op.recoveriesView().passAt).toBe(new Date(T0).toISOString())
+  })
+
   test('the batch down: every Safe is read on its own', async () => {
     const w = batchedWorld({ batchDown: true })
     await w.op.tickRecoveryWatch(() => T0)
@@ -1497,7 +1519,7 @@ describe('the passkey that a recovery linked (otto/mamoru#652)', () => {
     const n = { ownersAsked: 0, ...o }
     const w = batchedWorld(n)
     w.acc.guardianRecovery = { ...linked, ...rec }
-    const pass = async () => (await logged(() => w.op.tickRecoveryWatch(() => T0))).filter((l) => l.startsWith('[alert]'))
+    const pass = async () => (await logged(() => w.op.tickRecoveryWatch(() => T0))).filter(ofAnAccount)
     return { ...w, n, pass }
   }
 
@@ -1511,8 +1533,7 @@ describe('the passkey that a recovery linked (otto/mamoru#652)', () => {
     w.set({ chainOwners: [OLD] })
     const saves = w.saves()
     const [said, ...more] = await w.pass()
-    expect(said).toContain(`the passkey ${NEW.slice(0, 8)}`)
-    expect(said).toContain(`The owners in final block ${HEAD.number}: ${OLD.slice(0, 8)}`)
+    expect(said).toBe(`[alert] the recovered passkey ${shortAddress(NEW)} is off acct-000 ${shortAddress(SAFE)}: by its owner, or by somebody else? Final block ${HEAD.number} has ${shortAddress(OLD)}`)
     expect([more, w.acc.guardianRecovery!.unlinkedAt, w.saves() - saves, w.ownersIn]).toEqual([[], new Date(T0).toISOString(), 1, [HEAD.number, HEAD.number]])
     const asked = w.n.ownersAsked
     expect([await w.pass(), w.n.ownersAsked]).toEqual([[], asked])
@@ -1563,10 +1584,45 @@ const inner = (w: Batched) => w.op as unknown as { client: PublicClient; cfg: Op
 /** `home`: Base, with its three Safes; `there`: Ethereum, with one at each of their addresses. */
 function both(o: Parameters<typeof batchedWorld>[0] = {}, base: Parameters<typeof batchedWorld>[0] = {}) {
   const [home, there] = [batchedWorld(base), batchedWorld(o)]
-  home.op.watchEthereum(inner(there).client, { relayer: () => OTHER, witnesses: () => inner(there).cfg.recoveryWitnesses! })
+  const one = { client: inner(there).client, first: inner(there).client }
+  home.op.watchEthereum(new WatchNodes([{ operator: 'one', named: true, ...one }, { operator: 'two', named: false, ...one }]), { relayer: () => OTHER, witnesses: () => inner(there).cfg.recoveryWitnesses! })
   const accounts = () => Object.values(home.state.accounts)
   return { home, there, op: home.op, accounts, others: () => home.op.recoveriesView(() => T0).others }
 }
+
+describe('the time of what many Safes said (#652)', () => {
+  /** What each request of the batch took, the clock of the n-th by `clock`; null: it did not say. */
+  async function batches(safes: number, clock: (n: number) => bigint | null) {
+    const took: number[] = []
+    const call = async ({ data }: { data: Hex }) => {
+      const calls = decodeFunctionData({ abi: multicall3Abi, data }).args[0] as readonly { callData: Hex }[]
+      const time = clock(took.length)
+      took.push(calls.length)
+      const result = calls.map((c) => {
+        if (c.callData === clockSelector) return time === null ? { success: false, returnData: '0x' as Hex } : { success: true, returnData: toHex(time, { size: 32 }) }
+        return c.callData.startsWith(listSelector)
+          ? { success: true, returnData: encodeFunctionResult({ abi: safeAbi, functionName: 'getModulesPaginated', result: [[], SENTINEL] }) }
+          : { success: true, returnData: encodeFunctionResult({ abi: socialRecoveryModuleAbi, functionName: 'getRecoveryRequest', result: { guardiansApprovalCount: 0n, newThreshold: 0n, executeAfter: 0n, newOwners: [] } }) }
+      })
+      return { data: encodeFunctionResult({ abi: multicall3Abi, functionName: 'aggregate3', result }) }
+    }
+    const all = Array.from({ length: safes }, (_, i) => getAddress(pad(toHex(i + 1), { size: 20 })) as Address)
+    const read = await watchMany({ call } as never, all, ethereumRegistry)
+    return { took, times: [...new Set([...read.values()].map((r) => r.time))], read: read.size }
+  }
+
+  test('of several requests it is the oldest, and with one that does not say it is not known; the clock fits in each', async () => {
+    const [now, old] = [2_000n, 1_000n]
+    const two = await batches(60, (n) => [now, old][n]!)
+    expect([two.times, two.read, two.took.length, two.took.every((n) => n <= BATCH_MAX_CALLS)]).toEqual([[1_000], 60, 2, true])
+    expect((await batches(60, (n) => [old, now][n]!)).times).toEqual([1_000])
+    for (const silent of [0, 1]) expect([silent, (await batches(60, (n) => (n === silent ? null : now))).times]).toEqual([silent, [undefined]])
+  })
+
+  test('not known is not of these last minutes', () => {
+    expect([tooOld(undefined, T0), tooOld(T0 / 1000 - WATCH_MAX_AGE_S, T0), tooOld(T0 / 1000 - WATCH_MAX_AGE_S - 1, T0)]).toEqual([true, false, true])
+  })
+})
 
 describe('Operator.tickRecoveryWatchEthereum (#652)', () => {
   test('nothing waits: one eth_call for every account, nothing kept, and nothing read on Base', async () => {
@@ -1580,7 +1636,7 @@ describe('Operator.tickRecoveryWatchEthereum (#652)', () => {
 
   test('a request there is told to ops with its network, kept apart from those of Base, and served with the account; its end by the event there', async () => {
     const w = both({ waiting: [SAFE2] })
-    const pass = async (t: number) => (await logged(() => w.op.tickRecoveryWatchEthereum(() => t))).filter((l) => l.startsWith('[alert]'))
+    const pass = async (t: number) => (await logged(() => w.op.tickRecoveryWatchEthereum(() => t))).filter(ofAnAccount)
     const [alert, ...more] = await pass(T0)
     expect([more, alert]).toEqual([[], expect.stringContaining(`chain 1 module ${shortAddress(RECOVERY_MODULE)} (NOT relayed by Mamoru)`)])
     const entry = { accountKey: 'acct-0002-recovery', chainId: 1, safe: SAFE2, module: RECOVERY_MODULE, status: 'pending', ours: false }
@@ -1622,6 +1678,179 @@ describe('Operator.tickRecoveryWatchEthereum (#652)', () => {
     expect(seen).toEqual([[['cancelled', false]], [['cancelled', false]], [['cancelled', true]]])
   })
 
+  type Said = NonNullable<Parameters<typeof world>[0]>
+  /** Ethereum by several providers, each with what it says; the first `named` are ours. A pass, and what it told ops. */
+  function among(list: Said[], o: { named?: number; /** Whoever is asked is the only one there is, as on a fork. */ sole?: true } = {}) {
+    const home = batchedWorld()
+    const there = list.map((n) => {
+      const w = batchedWorld(n.request ? { waiting: [SAFE2] } : {})
+      w.set(n)
+      return w
+    })
+    const watch = (which: typeof there) =>
+      home.op.watchEthereum(new WatchNodes(which.map((w, i) => ({ operator: `n${i}`, named: i < (o.named ?? list.length), client: inner(w).client, first: inner(w).client }))), { relayer: () => OTHER, witnesses: () => (o.sole ? 'none' : inner(there[0]!).cfg.recoveryWitnesses!) })
+    watch(there)
+    const view = () => home.op.recoveriesView(() => T0).others![0]!
+    return {
+      there,
+      view,
+      /** After a restart with that one alone. */
+      only: (i: number) => watch([there[i]!]),
+      kept: () => view().requests.map((r) => [r.safe === SAFE2, r.newOwners[0], r.recoveryNonce, r.status]),
+      pass: async (t = T0) => (await logged(() => home.op.tickRecoveryWatchEthereum(() => t))).filter(ofAnAccount),
+      /** What that provider says from now on. */
+      says: (i: number, n: Said) => (there[i]!.set(n), 'request' in n && there[i]!.setBatch({ waiting: n.request ? [SAFE2] : [] })),
+    }
+  }
+  const at = (m: number) => T0 + m * 60_000
+  const real: Said = { request: { executeAfter: DUE + 60n, newOwners: [OTHER] }, moduleNonce: 1n }
+  const forged: Said = { request: { executeAfter: DUE, newOwners: [NEW] }, moduleNonce: 9n }
+
+  test('a provider that lies: nothing of it is kept, and a real one with a lower nonce is taken in the same pass', async () => {
+    const w = among([forged, {}, {}])
+    const [said, ...more] = await w.pass()
+    expect([more, said]).toEqual([[], `[alert] a provider says that a recovery waits on acct-000 ${shortAddress(SAFE2)} chain 1 module ${shortAddress(RECOVERY_MODULE)}, and 2 others say another thing: they are believed`])
+    expect([w.kept(), w.view().passAt]).toEqual([[], new Date(T0).toISOString()])
+    // Told once a day, however often it is the one that is asked first.
+    for (const m of [5, 10, 15, 20, 25]) expect(await w.pass(at(m))).toEqual([])
+    expect(await w.pass(at(24 * 60))).toHaveLength(1)
+    const both = among([forged, real, real])
+    expect(await both.pass()).toEqual([expect.stringContaining('they are believed'), expect.stringContaining(`new owners ${shortAddress(OTHER)}`)])
+    expect(both.kept()).toEqual([[true, OTHER, '1', 'pending']])
+    // It says so again on its turn: what is kept stays, and the pass counts.
+    for (const m of [5, 10, 15]) expect([await both.pass(at(m)), both.kept(), both.view().passAt]).toEqual([[], [[true, OTHER, '1', 'pending']], new Date(at(m)).toISOString()])
+  })
+
+  test('two that lie against three: more have to say it than say another thing', async () => {
+    const w = among([forged, forged, {}, {}])
+    expect([await w.pass(), w.kept(), w.view().passAt]).toEqual([[expect.stringContaining('one provider alone says that a recovery waits')], [], null])
+  })
+
+  test('one that is behind neither hides a request nor makes it late, and two keys of one company are one', async () => {
+    // It lacks the block, and its last one is from before the request.
+    const w = among([real, { lacks: 99 }, real])
+    expect([await w.pass(), w.kept()]).toEqual([[expect.stringContaining('NOT relayed')], [[true, OTHER, '1', 'pending']]])
+    // It lacks the block, and its own last one shows it too: that is one more who says it.
+    const late = among([real, { ...real, lacks: 1 }])
+    expect([await late.pass(), late.kept().length]).toEqual([[expect.stringContaining('NOT relayed')], 1])
+    // As many that lack it as say so: with nothing in their last block they say nothing of this one.
+    const half = among([real, { lacks: 99 }, { lacks: 99 }, real])
+    expect([await half.pass(), half.kept().length]).toEqual([[expect.stringContaining('NOT relayed')], 1])
+  })
+
+  test('the same one is the one with the same end, threshold, owners and nonce: two that differ in one of them are one each', async () => {
+    const others: Said[] = [{ ...real, request: { executeAfter: DUE + 60n, newOwners: [NEW] } }, { ...real, request: { executeAfter: DUE, newOwners: [OTHER] } }, { ...real, moduleNonce: 2n }]
+    for (const other of others) {
+      const w = among([real, other])
+      expect([others.indexOf(other), await w.pass(), w.kept()]).toEqual([others.indexOf(other), [expect.stringContaining('one provider alone')], []])
+    }
+  })
+
+  test('on a fork, where whoever is asked is all there is: what it says is taken, in a block of any age', async () => {
+    const w = among([real], { sole: true })
+    w.there[0]!.setBatch({ clock: at(-600) })
+    w.there[0]!.set({ now: at(-600) })
+    expect([await w.pass(), w.kept(), w.view().passAt]).toEqual([[expect.stringContaining('NOT relayed')], [[true, OTHER, '1', 'pending']], new Date(T0).toISOString()])
+  })
+
+  test('only one answers: ops is told that it is one alone, once a day, nothing is kept nor compared, and the account is told when a second one says it', async () => {
+    const w = among([real, { down: true }])
+    const [said, ...more] = await w.pass()
+    expect([more, said, said!.length < 170]).toEqual([[], `[alert] one provider alone says that a recovery waits on acct-000 ${shortAddress(SAFE2)} chain 1 module ${shortAddress(RECOVERY_MODULE)}: the account is not told yet, asked again each pass`, true])
+    expect([w.kept(), w.view().passAt]).toEqual([[], null])
+    expect([await w.pass(at(5)), await w.pass(at(24 * 60))]).toEqual([[], [expect.stringContaining('one provider alone')]])
+    w.says(1, { ...real, down: false })
+    expect([await w.pass(at(24 * 60 + 5)), w.kept(), w.view().passAt]).toEqual([[expect.stringContaining('NOT relayed')], [[true, OTHER, '1', 'pending']], new Date(at(24 * 60 + 5)).toISOString()])
+  })
+
+  test('known, it is not asked again of everyone; the same request with a higher nonce is', async () => {
+    const w = among([real, real])
+    await w.pass()
+    const reads = () => w.there.map((x) => x.calls.filter((c) => c === 'getRecoveryRequest').length)
+    const before = reads()
+    await w.pass(at(5))
+    expect(reads().map((n, i) => n - before[i]!).toSorted()).toEqual([0, 1])
+    w.says(0, { moduleNonce: 9n })
+    for (const m of [10, 15]) expect([(await w.pass(at(m))).length <= 1, w.kept()]).toEqual([true, [[true, OTHER, '1', 'pending']]])
+  })
+
+  test('later reads say less than what is kept: it is asked again at its own block, of all of them, and goes only when two say that it was not there', async () => {
+    const less: Said = { request: undefined, moduleNonce: 0n }
+    const w = among([real, real, real])
+    await w.pass()
+    // Its block is the chain's and it was there: whoever says less is behind.
+    w.says(1, { ...less, lacks: 99 })
+    expect([await w.pass(at(5)), w.kept(), w.view().passAt]).toEqual([[], [[true, OTHER, '1', 'pending']], new Date(T0).toISOString()])
+    // Two of the three have another block at that height, and nothing waits on their chain.
+    for (const i of [1, 2]) w.says(i, { ...less, lacks: 0, fork: 'b' })
+    w.says(0, { ...less })
+    expect([await w.pass(at(10)), w.kept()]).toEqual([[expect.stringContaining('gone with the block')], [[true, OTHER, '1', 'dropped']]])
+    // One alone does not take it away, as many as say that it was there do not either, and nobody asked is no answer.
+    const pending = [[true, OTHER, '1', 'pending']]
+    const one = among([real, real, real])
+    await one.pass()
+    one.says(1, { ...less, fork: 'b' })
+    expect([await one.pass(at(5)), one.kept()]).toEqual([[], pending])
+    const last = among([real, real])
+    await last.pass()
+    last.says(0, { down: true })
+    last.says(1, { ...less, fork: 'b' })
+    expect([await last.pass(at(5)), last.kept()]).toEqual([[], pending])
+    last.only(1)
+    expect([await last.pass(at(10)), last.kept()]).toEqual([[], pending])
+    const half = among([real, real, real, real])
+    await half.pass()
+    for (const i of [1, 2]) half.says(i, { ...less, fork: 'b' })
+    expect([await half.pass(at(5)), half.kept()]).toEqual([[], pending])
+  })
+
+  test('there with another nonce, it was not there: two say so of its own block, and it is kept with the nonce that they give', async () => {
+    const w = among([real, real, real])
+    await w.pass()
+    for (const i of [1, 2]) w.says(i, { ...real, moduleNonce: 0n })
+    expect([await w.pass(at(5)), w.kept()]).toEqual([[], [[true, OTHER, '0', 'pending']]])
+  })
+
+  test('a provider that stopped: the next one is asked, and with none of these last minutes the pass does not count', async () => {
+    const w = among([{}, real, real])
+    w.there[0]!.setBatch({ clock: at(-4) })
+    expect([(await w.pass()).length, w.kept().length, w.view().passAt]).toEqual([1, 1, new Date(T0).toISOString()])
+    w.says(0, real)
+    for (const x of w.there) x.setBatch({ clock: T0 })
+    const passed = async (t: number) => [await w.pass(t), w.view().passAt]
+    expect(await passed(at(3))).toEqual([[], new Date(at(3)).toISOString()])
+    expect(await passed(at(4))).toEqual([[], new Date(at(3)).toISOString()])
+    // The full read of what waits is of an old block: neither does it count, nor is it the last time that it was seen to wait.
+    for (const x of w.there) (x.setBatch({ clock: at(10) }), x.set({ now: at(6) }))
+    const seen = w.view().requests[0]!.checkedAt
+    expect([await passed(at(10)), w.view().requests[0]!.checkedAt]).toEqual([[[], new Date(at(3)).toISOString()], seen])
+  })
+
+  test('of old ones, the newest is read; and one that leaves a Safe out gives its place to the next', async () => {
+    const w = among([{}, real, real])
+    for (const [i, m] of [-90, -60, -30].entries()) w.there[i]!.setBatch({ clock: at(m) })
+    expect([(await w.pass()).length, w.kept().length, w.view().passAt]).toEqual([1, 1, null])
+    // Whichever its place is: the last one asked saw nothing, an hour before.
+    const middle = among([{}, real, real])
+    for (const [i, m] of [-60, -30, -90].entries()) middle.there[i]!.setBatch({ clock: at(m), ...(i === 2 ? { waiting: [] } : {}) })
+    expect([(await middle.pass()).length, middle.kept().length, middle.view().passAt]).toEqual([1, 1, null])
+    const part = among([{}, {}])
+    part.there[0]!.setBatch({ failing: [SAFE3] })
+    expect([await part.pass(), part.view().passAt, part.there.map((x) => x.batches())]).toEqual([[], new Date(T0).toISOString(), [1, 1]])
+  })
+
+  test('ours are asked first, and in each group another one begins each time', async () => {
+    const w = among([{}, {}, {}, {}], { named: 2 })
+    const first = async () => {
+      const was = w.there.map((x) => x.batches())
+      await w.pass()
+      return w.there.map((x, i) => x.batches() - was[i]!).join('')
+    }
+    expect([await first(), await first(), await first()]).toEqual(['1000', '0100', '1000'])
+    for (const i of [0, 1]) w.there[i]!.setBatch({ batchDown: true })
+    expect([await first(), await first(), await first()]).toEqual(['1101', '1110', '1101'])
+  })
+
   test('one that Mamoru relayed there is ours; the same one on Base says nothing of it', async () => {
     const relayed = (chainId: number) => ({ chainId, safe: SAFE, guardian: OTHER, owner: NEW, x: '0x1' as const, y: '0x2' as const, recoveryNonce: '0', ownersBefore: [OLD], requestedAt: '2026-12-06T09:00:00Z', state: 'waiting' as const, executeAfter: DUE.toString() })
     const ours = async (f: (a: AccountState) => void) => {
@@ -1651,9 +1880,52 @@ describe('Operator.tickRecoveryWatchEthereum (#652)', () => {
     expect(w.others()![0]!.passAt).toBe(new Date(T0 + 900_000).toISOString())
   })
 
+  test('an account that is registered while the others are asked for was not read: that pass does not count, and the next one asks for it', async () => {
+    const late = getAddress(`0x${'5e'.repeat(20)}`) as Address
+    const w = both({ waiting: [late] })
+    const client = inner(w.there).client as unknown as { call: (a: unknown) => Promise<unknown> }
+    const { call } = client
+    client.call = async (q) => {
+      const r = await call(q)
+      client.call = call
+      w.home.state.accounts['acct-0009-recovery'] = { ...w.home.acc, accountKey: 'acct-0009-recovery', ctx: { ...w.home.acc.ctx, accountKey: 'acct-0009-recovery', address: late } as AccountContext }
+      return r
+    }
+    await logged(() => w.op.tickRecoveryWatchEthereum(() => T0))
+    expect([w.accounts().length, w.others()![0]!.passAt]).toEqual([4, null])
+    const said = await logged(() => w.op.tickRecoveryWatchEthereum(() => T0 + 300_000))
+    expect([w.others()![0]!.passAt, said.some((l) => l.includes(shortAddress(late)))]).toEqual([new Date(T0 + 300_000).toISOString(), true])
+  })
+
+  test('nothing is left of a Safe there once nothing is kept of it: neither of a module that went nor of an end that is old enough', async () => {
+    const w = both({ lists: { [SAFE]: [OTHER] } })
+    const kept = () => w.accounts().map((a) => 'recoveryWatchElsewhere' in a)
+    await logged(() => w.op.tickRecoveryWatchEthereum(() => T0))
+    expect(kept()).toEqual([true, false, false])
+    w.there.setBatch({ lists: {} })
+    await logged(() => w.op.tickRecoveryWatchEthereum(() => T0 + 300_000))
+    expect(kept()).toEqual([false, false, false])
+    const ended = { chainId: 1, safe: SAFE, module: RECOVERY_MODULE, newOwners: [NEW], newThreshold: '1', executeAfter: DUE.toString(), recoveryNonce: '1', firstSeenAt: new Date(T0).toISOString(), status: 'cancelled' as const, endedAt: new Date(T0).toISOString(), final: true, ours: false }
+    w.home.acc.recoveryWatchElsewhere = { 1: { recoveryWatch: [ended] as never, moduleProblem: 'x' } }
+    w.there.setBatch({ lists: { [SAFE]: [OTHER] } })
+    // What else is kept of that Safe stays, and with it the place.
+    await logged(() => w.op.tickRecoveryWatchEthereum(() => T0 + RECOVERY_WATCH_KEEP_MS - 1))
+    expect(w.home.acc.recoveryWatchElsewhere?.[1]?.recoveryWatch?.length).toBe(1)
+    const said = await logged(() => w.op.tickRecoveryWatchEthereum(() => T0 + RECOVERY_WATCH_KEEP_MS + 1))
+    expect([Object.keys(w.home.acc.recoveryWatchElsewhere?.[1] ?? {}), said.filter(ofAnAccount)]).toEqual([['moduleProblem'], []])
+    w.home.acc.recoveryWatchElsewhere = { 1: { recoveryWatch: [ended] as never, moduleProblem: 'x' } }
+    w.there.setBatch({ lists: {} })
+    await logged(() => w.op.tickRecoveryWatchEthereum(() => T0 + RECOVERY_WATCH_KEEP_MS - 1))
+    expect(Object.keys(w.home.acc.recoveryWatchElsewhere?.[1] ?? {})).toEqual(['recoveryWatch'])
+    w.home.acc.recoveryWatchElsewhere = { 1: { recoveryWatch: [ended] as never } }
+    w.there.setBatch({ lists: {} })
+    await logged(() => w.op.tickRecoveryWatchEthereum(() => T0 + RECOVERY_WATCH_KEEP_MS + 2))
+    expect(kept()).toEqual([false, false, false])
+  })
+
   test('a module there that Mamoru does not know is told once, and apart from those on Base', async () => {
     const w = both({ lists: { [SAFE]: [OTHER] } })
-    const pass = async () => (await logged(() => w.op.tickRecoveryWatchEthereum(() => T0))).filter((l) => l.startsWith('[alert]'))
+    const pass = async () => (await logged(() => w.op.tickRecoveryWatchEthereum(() => T0))).filter(ofAnAccount)
     expect([await pass(), await pass()]).toEqual([[expect.stringContaining('chain 1 has modules Mamoru does not know')], []])
     expect([w.home.acc.moduleProblem, w.home.acc.recoveryWatchElsewhere?.[1]?.moduleProblem]).toEqual([undefined, expect.stringContaining(OTHER)])
   })
@@ -1662,8 +1934,8 @@ describe('Operator.tickRecoveryWatchEthereum (#652)', () => {
     const w = both()
     await w.op.tickRecoveryWatch(() => T0)
     w.there.codes(() => '0x6001')
-    const said = (await logged(() => w.op.tickRecoveryWatchEthereum(() => T0))).filter((l) => l.startsWith('[alert]'))
-    expect([said.length, said.every((l) => l.includes('of chain 1 did not check out')), w.others()![0]!.passAt]).toEqual([2, true, null])
+    const said = (await logged(() => w.op.tickRecoveryWatchEthereum(() => T0))).filter((l) => l.includes('of chain 1 did not check out'))
+    expect([said.length, said.every((l) => l.startsWith('[alert]')), w.others()![0]!.passAt]).toEqual([2, true, null])
   })
 
   test('the Safe that follows an account\'s home says what it was made of, for it has no row; one that has a row does not', async () => {
@@ -1684,6 +1956,6 @@ describe('Operator.tickRecoveryWatchEthereum (#652)', () => {
     await w.op.tickRecoveryWatchEthereum(() => T0)
     expect([w.batches(), 'others' in w.op.recoveriesView()]).toEqual([0, false])
     const monad = world({ chain: { chainId: 143, registry: monadRegistry } })
-    expect(() => monad.op.watchEthereum({} as PublicClient, { relayer: () => OTHER, witnesses: () => 'none' })).toThrow('from Base')
+    expect(() => monad.op.watchEthereum({} as WatchNodes, { relayer: () => OTHER, witnesses: () => 'none' })).toThrow('from Base')
   })
 })

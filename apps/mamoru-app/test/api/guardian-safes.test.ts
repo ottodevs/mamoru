@@ -4,7 +4,7 @@ import type { Address } from '@mamoru/domain'
 import { safeTxHashOf, SENTINEL } from '@mamoru/account/backup-owner'
 import { cancelRecoveryTx, guardianChangeTx, revokeGuardianTx, RECOVERY_MODULE, type GuardianChange, type ModuleHolds } from '@mamoru/account/guardian'
 import { v4RemoteGuardianHash, v4RemoteGuardianTx } from '@mamoru/account/guardian/remote'
-import { remoteAccountKey, v4RemoteFromSpec } from '@mamoru/account/remote'
+import { remoteAccountKey, v4RemoteAccountKey, v4RemoteFromSpec } from '@mamoru/account/remote'
 import { teamSafe, teamSafeConfig } from '@mamoru/account/team-safe'
 import { liveWmonUsdcMonadV6, ONE_AUTH_V4_REMOTE } from '@mamoru/policy'
 import { address, baseRegistry, monadRegistry, registryFor } from '@mamoru/registry'
@@ -13,6 +13,7 @@ import { webAuthnSigner } from '@mamoru/account/safe'
 import { SoftwarePasskey, PASSKEY_SCALARS } from '../../../../packages/scenarios/webauthn/index.ts'
 import { guardiansToTake, mismatchThere, safeThere, statusThere, withTeamThere } from '../../src/api/accounts/guardian-safes.ts'
 import { approvingThere } from '../../src/api/accounts/approver.ts'
+import { storeRecoveries } from '../../src/api/recovery-watch.ts'
 import { harness, ORIGIN, PASSKEY_A, PASSKEY_B, register, sessionCookie } from './helpers.ts'
 import { modulesAnswer, type OnModules } from './recovery-modules.ts'
 
@@ -130,6 +131,7 @@ async function world(o: { off?: string; teams?: 'not read' } = {}) {
     seen,
     read,
     raw: h.db.raw,
+    db: h.db,
     key: acc.accountKey,
     says: (f: typeof answers.it) => void (answers.it = f),
     get: (p: string) => req('GET', p),
@@ -480,6 +482,43 @@ describe('a recovery that is stopped on another Safe of the account (#613, RC-26
       for (const more of [{}, { offer: offer(later) }, { offer: offer(first, null) }, { offer: null }]) expect([action, more, (await w.post(`/${action}`, { ...SIG, chainId: 143, safe: first, ...more })).body.code]).toEqual([action, more, 'BAD_REQUEST'])
       expect((await w.post(`/${action}`, { ...SIG, chainId: 143, safe: STRANGER, offer: offer(STRANGER) })).body.code).toBe('BAD_REQUEST')
       expect([action, w.seen.length]).toEqual([action, n])
+    }
+  })
+
+  test('what the owner is shown they can cancel, however often the keys of the account changed since that Safe was made, and before the migration of its home too (#652)', async () => {
+    for (const migrated of [true, false]) {
+      const w = await world()
+      let made: Ctx
+      await w.prepared({ chainId: 143, safe: STRANGER }, (c: Ctx) => ((made = c), {}), '/cancel/prepare')
+      const [END, first, second, third] = [1_798_000_000, [...made!.owners, WALLET], [...made!.owners, at('0c')], [...made!.owners, at('0d')]]
+      // Made with the second set of owners; the account has had two changes since the one of its row, and one more is on its way.
+      const safe = follower(made!, second)
+      const found = { accountKey: v4RemoteAccountKey(w.key, 143), chainId: 143, safe: safe.toLowerCase(), module: SEVEN, newOwners: [WALLET.toLowerCase()], executeAfter: END, startedAt: 1, status: 'pending' as const, firstSeenAt: '2026-12-06T09:55:00.000Z', endedAt: null, final: false, ours: false, checkedAt: null, remote: specOf(w.home) }
+      if (!migrated) w.raw.exec('ALTER TABLE recovery_requests_by_module DROP COLUMN home_key')
+      const err = spyOn(console, 'error').mockImplementation(() => {})
+      const offer = { chainId: 143, address: safe, spec: specOf(w.home) }
+      const cancels = async () => [await w.listed(), await w.prepared({ chainId: 143, safe }, { ...stop('cancel', safe, 143), offer }, '/cancel/prepare')]
+      try {
+        w.owners(second)
+        await storeRecoveries(w.db, [found], new Date())
+        expect([migrated, await cancels()]).toEqual([migrated, [migrated ? [[143, END]] : [], 200]])
+        for (const now of [third, first]) {
+          w.raw.query('UPDATE account_owner_sets SET owners_json = ?').run(JSON.stringify(now))
+          // Not shown, not found: only the sets that are recorded say whose it is.
+          expect([migrated, await cancels()]).toEqual([migrated, migrated ? [[[143, END]], 200] : [[], 'BUILD_MISMATCH']])
+        }
+        if (!migrated) continue
+        w.says(() => ({ state: 'done', action: 'cancel', cancelled: { module: SEVEN, executeAfter: String(END) }, status: { state: 'deployed', chainId: 143, safe, request: null } }))
+        const send = (at: Address) => w.post('/cancel', { ...SIG, chainId: 143, safe: at, offer: { ...offer, address: at } })
+        expect([(await send(safe)).status, w.seen.at(-1), await w.listed()]).toEqual([200, { path: '/cancel', body: { ...SIG, chainId: 143, safe } }, []])
+        // Only that one, and only for the account whose it was found to be.
+        const n = w.seen.length
+        w.raw.query("UPDATE recovery_requests_by_module SET home_key = 'another'").run()
+        for (const at of [safe, STRANGER]) expect((await send(at)).body.code).toBe('BAD_REQUEST')
+        expect(w.seen.length).toBe(n)
+      } finally {
+        err.mockRestore()
+      }
     }
   })
 

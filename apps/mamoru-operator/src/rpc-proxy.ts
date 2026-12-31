@@ -42,6 +42,13 @@ export const FLEET_ANCHOR_METHOD = 'mamoru_fleetAnchor'
 export const TWO_PROVIDERS_METHOD = 'mamoru_twoProviders'
 const TWO_PROVIDERS_READS = new Set(['eth_getBlockByNumber', 'eth_getTransactionReceipt', 'eth_call'])
 
+/**
+ * otto/mamoru#652: one read of the trusted provider with that label, and of no other: whoever asks compares what each one says. Its error is
+ * the answer. Loopback only: `params: [{ provider, method, params }]`, answered with the result of that read.
+ */
+export const ONE_PROVIDER_METHOD = 'mamoru_oneProvider'
+export const ONE_PROVIDER_READS: ReadonlySet<string> = new Set(['eth_getBlockByNumber', 'eth_getCode', 'eth_call'])
+
 type Env = Record<string, string | undefined>
 
 /**
@@ -1497,6 +1504,18 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
       return { jsonrpc: '2.0', id: msg.id, error: (e as any).rpc ?? { code: -32603, message: (e as Error).message.split('\n')[0] } }
     }
   }
+  /** otto/mamoru#652: ONE_PROVIDER_METHOD. One that is out of its quota is asked again as often as when all of them are (`live`). */
+  async function oneProvider(msg: Req): Promise<unknown> {
+    const { provider, method, params } = (msg.params?.[0] ?? {}) as { provider?: unknown; method?: unknown; params?: unknown }
+    const url = trusted.find((u) => labelOf(u) === provider)
+    if (!url || typeof method !== 'string' || !ONE_PROVIDER_READS.has(method) || !Array.isArray(params)) return { jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'not a read of one provider' } }
+    if (!live([url], (u) => u).length) return allSpent([url], msg.id)
+    try {
+      return { jsonrpc: '2.0', id: msg.id, result: await ask(url, method, params) }
+    } catch (e) {
+      return { jsonrpc: '2.0', id: msg.id, error: (e as any).rpc ?? { code: -32603, message: (e as Error).message.split('\n')[0] } }
+    }
+  }
   /** otto/mamoru#534: FLEET_ANCHOR_METHOD. */
   async function fleetAnchor(msg: Req): Promise<unknown> {
     try {
@@ -1518,6 +1537,7 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
     trace(msg)
     if (msg.method === FLEET_ANCHOR_METHOD) return fleetAnchor(msg)
     if (msg.method === TWO_PROVIDERS_METHOD) return twoProviders(msg)
+    if (msg.method === ONE_PROVIDER_METHOD) return oneProvider(msg)
     // otto/mamoru#419: every provider this proxy uses proved `chainId` before its first request (see onChain): the
     // answer is known, and asking for it again (observe() does on every review) proves nothing more.
     // A send drops every kept latest answer before it goes out and quiets the layer until it is settled (read-cache.ts).

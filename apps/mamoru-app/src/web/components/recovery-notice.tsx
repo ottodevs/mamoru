@@ -2,8 +2,9 @@
 // operator's watch reported it. One band for all of them, the same as any other notice there, with the live passkey's cancel
 // (the same two steps as the Security panel, lib/account-security.ts prepareCancel + approveCancel; on the account's other Safes
 // those of lib/guardian-safes.ts, otto/mamoru#652). Every Safe has its own request: the button cancels one, first the one on the
-// Base Safe and then the one that ends first. A cancel that went through is written back by the Worker, so the request goes on the
-// next read; the band then says so until the owner moves on.
+// Base Safe and then the one that ends first. When a cancel fails, the button is of the next one, so that one network that does not
+// answer keeps nobody from the others. A cancel that went through is written back by the Worker, so the request goes on the next
+// read; the band then says so until the owner moves on.
 import type { Address, RecoveryRequestView } from '@mamoru/domain'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
@@ -11,7 +12,7 @@ import { useApi, type ApiClient } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
 import { errorText } from '../lib/owner-flow.ts'
 import { listOf } from '../lib/recovery-flow.ts'
-import { storedCredential } from '../lib/passkey-sign.ts'
+import { isPromptCancel, storedCredential } from '../lib/passkey-sign.ts'
 import { inTime, loaded, loadAccountSecurityLib, loadGuardianSafesLib } from '../lib/signing-code.ts'
 import { SignBanner } from './sign-banner.tsx'
 
@@ -48,6 +49,8 @@ export const recoveryNoticeCopy = {
   waitingPasskey: 'Waiting for passkey',
   on: (chain: string, executeAfter: string) => (over(executeAfter) ? `${chain}: at any moment` : `${chain}: until ${when(executeAfter)}`),
   offOn: (chain: string) => `${chain}: cancelled`,
+  /** Its cancel did not go through, and the button is of another one. */
+  failedOn: (chain: string, why: string) => `${chain}: not cancelled. ${why}`,
   /** Only what was cancelled from here, by name: another request may have ended some other way. */
   cancelled: (chains: string) => `Cancelled on ${chains}.`,
   after: 'If you did not start it, someone may have your recovery file and its password. Replace the file in Security.',
@@ -86,11 +89,19 @@ export function toldBy(cancelled: readonly CancelledRequest[], waiting: readonly
   return cancelled.some(passed) ? cancelled.map((c) => (passed(c) ? { ...c, told: true } : c)) : cancelled
 }
 
-/** The one that the button cancels: on the Base Safe if it waits there, else the one that ends first. Which Safe is the account's on Monad is the Worker's to say. */
-export function toCancel(requests: readonly RecoveryRequestView[], cancelOn: Address | null): RecoveryRequestView | null {
+/**
+ * The one that the button cancels: on the Base Safe if it waits there, else the one that ends first. `failed` has a request once for each
+ * time that its cancel did not go through: the ones that failed least go first. Which Safe is the account's on Monad is the Worker's to
+ * say, by the account it names: with none named, there is no cancel for that one.
+ */
+export function toCancel(requests: readonly RecoveryRequestView[], cancelOn: Address | null, accountKey: string, failed: readonly string[] = []): RecoveryRequestView | null {
   if (!cancelOn) return null
-  const mine = requests.filter((r) => r.chainId === 143 || ((r.chainId === HOME || r.chainId === 1) && r.safe.toLowerCase() === cancelOn.toLowerCase()))
-  return mine.find((r) => r.chainId === HOME) ?? firstOf(mine)
+  const at = (r: RecoveryRequestView) => r.safe.toLowerCase() === cancelOn.toLowerCase()
+  const mine = requests.filter((r) => (r.accountKey ?? accountKey) === accountKey && (r.chainId === 143 ? !!r.accountKey : (r.chainId === HOME || r.chainId === 1) && at(r)))
+  const times = (r: RecoveryRequestView) => failed.filter((id) => id === recoveryIdOf(r)).length
+  const least = Math.min(...mine.map(times))
+  const next = mine.filter((r) => times(r) === least)
+  return next.find((r) => r.chainId === HOME) ?? firstOf(next)
 }
 const firstOf = (requests: readonly RecoveryRequestView[]) => requests.reduce<RecoveryRequestView | null>((a, r) => (!a || Date.parse(r.executeAfter) < Date.parse(a.executeAfter) ? r : a), null)
 
@@ -116,14 +127,17 @@ export function RecoveryNotice({ requests, off, accountKey, cancelOn, onCancelle
   // Of one request (`of`): what was prepared, is being signed or failed for it says nothing about another on the same Safe.
   const [step, setStep] = useState<{ of: string; flow: Flow }>({ of: '', flow: { kind: 'idle' } })
   const gate = useRef(0)
-  // otto/mamoru#632: the code is usually here already (preloaded while idle): the first render starts with it, so SIGN is never drawn off for it.
-  const target = toCancel(requests, cancelOn)
+  const [failed, setFailed] = useState<readonly string[]>([])
+  const target = toCancel(requests, cancelOn, accountKey, failed)
   const can = target !== null
   const on = target?.chainId ?? HOME
+  // otto/mamoru#632: the code is usually here already (preloaded while idle): the first render starts with it, so SIGN is never drawn off for it.
   const [got, setMod] = useState<Lib | null>(() => here(on))
   // The code of another network's cancel says nothing of this one's.
   const mod = got && 'home' in got === (on === HOME) ? got : here(on)
   const flow: Flow = target && step.of === recoveryIdOf(target) ? step.flow : { kind: 'idle' }
+  // Said also when the button is of the next one by now, and by its network then.
+  const wrong = step.flow.kind === 'error' ? { text: step.flow.text, of: requests.find((r) => recoveryIdOf(r) === step.of) } : null
   useEffect(() => {
     if (!can) return
     let live = true
@@ -141,7 +155,7 @@ export function RecoveryNotice({ requests, off, accountKey, cancelOn, onCancelle
   const targetId = target ? recoveryIdOf(target) : ''
   useLayoutEffect(() => {
     gate.current++
-    setStep((s) => (s.flow.kind === 'idle' ? s : { of: '', flow: { kind: 'idle' } }))
+    setStep((s) => (s.flow.kind === 'idle' || s.flow.kind === 'error' ? s : { of: '', flow: { kind: 'idle' } }))
   }, [targetId, accountKey])
   const credential = storedCredential(accountKey)
 
@@ -154,7 +168,10 @@ export function RecoveryNotice({ requests, off, accountKey, cancelOn, onCancelle
       const next = await fn(() => gate.current === id)
       if (gate.current === id) setStep({ of, flow: next })
     } catch (e) {
-      if (gate.current === id) setStep({ of, flow: { kind: 'error', text: errorText(e) } })
+      if (gate.current !== id) return
+      setStep({ of, flow: { kind: 'error', text: errorText(e) } })
+      // A passkey prompt that was closed is no answer of the network: the same one again.
+      if (!isPromptCancel(e)) setFailed((f) => [...f, of])
     }
   }
   // The first tap prepares, no passkey yet: when the code is still on its way, the tap is kept and waits for it, busy ("Preparing").
@@ -204,12 +221,12 @@ export function RecoveryNotice({ requests, off, accountKey, cancelOn, onCancelle
       icon={<path d="M11 6v6l3.5 2M11 2.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17Z" />}
       {...(target ? { onSign: () => (flow.kind === 'ready' ? approve(target, flow.approve) : prepare(target)) } : {})}
     >
-      {lines.length > 1 || flow.kind === 'error' || (can && !credential) ? (
+      {lines.length > 1 || wrong?.of || (can && !credential) ? (
         <span className="grid gap-1">
           {lines.length > 1 ? lines.map(({ r, text }) => <span key={recoveryIdOf(r)}>{text}</span>) : null}
-          {flow.kind === 'error' ? (
+          {wrong?.of ? (
             <span className="err" role="alert">
-              {flow.text}
+              {wrong.of === target ? wrong.text : recoveryNoticeCopy.failedOn(wrong.of.chain, wrong.text)}
             </span>
           ) : null}
           {can && !credential ? <span>{recoveryNoticeCopy.noCredential}</span> : null}

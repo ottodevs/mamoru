@@ -21,7 +21,7 @@ import { render } from './render.ts'
 
 const base: RecoveryRequestView = { chainId: 8453, chain: 'Base', safe: FIXTURE_ADDRESS.toLowerCase(), module: '0x088f6cfd8bb1ddb1bb069ccb3fc1a98927d233f2', startedAt: '2026-12-05T10:00:00.000Z', executeAfter: '2099-12-12T10:00:00.000Z', ours: false }
 const ethereum: RecoveryRequestView = { ...base, chainId: 1, chain: 'Ethereum' }
-const monad: RecoveryRequestView = { ...base, chainId: 143, chain: 'Monad', safe: '0x4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e' }
+const monad: RecoveryRequestView = { ...base, chainId: 143, chain: 'Monad', safe: '0x4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e', accountKey: FIXTURE_ACCOUNT_KEY }
 
 function providers(el: ReactElement, qc = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })) {
   return render(
@@ -84,10 +84,25 @@ describe('the recovery band', () => {
   })
   test('which one the button cancels: the one on Base, else the one that ends first; never one on a Safe that is not the account\'s (#652)', () => {
     const [soon, late] = [{ ...ethereum, executeAfter: '2099-12-01T10:00:00.000Z' }, { ...monad, executeAfter: '2099-12-20T10:00:00.000Z' }]
-    const of = (l: RecoveryRequestView[], on: typeof FIXTURE_ADDRESS | null = FIXTURE_ADDRESS) => toCancel(l, on)
+    const of = (l: RecoveryRequestView[], on: typeof FIXTURE_ADDRESS | null = FIXTURE_ADDRESS) => toCancel(l, on, FIXTURE_ACCOUNT_KEY)
     expect([of([soon, late, base]), of([late, soon]), of([late]), of([{ ...soon, safe: monad.safe }, late]), of([{ ...soon, safe: monad.safe }]), of([]), of([base], null)]).toEqual([base, soon, late, late, null, null, null])
     // A network that Mamoru has no cancel for.
     expect(of([{ ...base, chainId: 10 }])).toBeNull()
+  })
+  test('one person with two accounts: the button is of the account that is open; a Safe on Monad with no account named has none (#652)', () => {
+    const of = (...l: RecoveryRequestView[]) => toCancel(l, FIXTURE_ADDRESS, FIXTURE_ACCOUNT_KEY)
+    const theirs = { ...monad, safe: '0x4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f', accountKey: 'another-account', executeAfter: '2099-12-01T10:00:00.000Z' }
+    const { accountKey: _, ...unnamed } = monad
+    expect([of(theirs, monad), of(theirs), of(unnamed), of({ ...base, accountKey: 'another-account' })]).toEqual([monad, null, null, null])
+    // It still says that it waits, and that is all.
+    const { html, text } = band([theirs])
+    expect([html.includes('data-testid="recovery-cancel"'), text.includes(recoveryNoticeCopy.subOnly('Monad', theirs.executeAfter))]).toEqual([false, true])
+  })
+  test('a cancel that fails gives the button to the next one, in turns: one network that does not answer keeps nobody from the others (#652)', () => {
+    const of = (...failed: RecoveryRequestView[]) => toCancel([base, ethereum, { ...monad, executeAfter: '2099-12-20T10:00:00.000Z' }], FIXTURE_ADDRESS, FIXTURE_ACCOUNT_KEY, failed.map((r) => `${r.chainId}:${r.safe.toLowerCase()}:${r.module.toLowerCase()}:${r === monad ? '2099-12-20T10:00:00.000Z' : r.executeAfter}`))?.chain
+    expect([of(), of(base), of(base, ethereum), of(base, ethereum, monad), of(base, ethereum, monad, base), of(ethereum)]).toEqual(['Base', 'Ethereum', 'Monad', 'Base', 'Ethereum', 'Base'])
+    // One alone stays the button's, however often it failed.
+    expect(toCancel([base], FIXTURE_ADDRESS, FIXTURE_ACCOUNT_KEY, [`8453:${base.safe}:${base.module}:${base.executeAfter}`])).toBe(base)
   })
   test('the tap prepares the cancel of that request, on its Safe, and the second one approves what was prepared (#652)', async () => {
     const calls: unknown[][] = []

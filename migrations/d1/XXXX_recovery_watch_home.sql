@@ -1,5 +1,5 @@
 -- otto/mamoru#652: whose recovery is one on the Safe on Monad that follows an account's home. That Safe has no row in accounts.
--- Additive only. Apply after XXXX_recovery_wait_and_module.sql, before the Worker that reads it:
+-- Additive only. Apply after 0060_recovery_wait_and_module.sql, before the Worker that reads it:
 -- bunx wrangler d1 execute mamoru --remote --file migrations/d1/XXXX_recovery_watch_home.sql
 
 -- accounts.account_key of the home, once the Worker worked that Safe's address out from the keys of that row: its owner's Home

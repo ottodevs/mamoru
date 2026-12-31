@@ -1,10 +1,10 @@
 import { Database } from 'bun:sqlite'
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, spyOn, test } from 'bun:test'
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { getAddress } from 'viem'
 import { ONE_AUTH_V4_REMOTE } from '@mamoru/policy'
-import { v4RemoteAccountKey, v4RemoteFromSpec } from '@mamoru/account/remote'
+import { remoteAccountKey, v4RemoteAccountKey, v4RemoteFromSpec } from '@mamoru/account/remote'
 import type { AccountContext, Address, RemoteSpec } from '@mamoru/domain'
 import { monadRegistry } from '@mamoru/registry'
 import { accountContext } from '../../src/api/accounts/operator.ts'
@@ -21,6 +21,7 @@ import type { OperatorFetch } from '../../src/api/yield-ledger.ts'
 // two Workers that share D1; the owner's Home reads the pending ones of their own Safes only, behind guardian_recovery.
 
 const T0 = new Date('2026-12-06T10:00:00.000Z')
+const MIGRATIONS = join(import.meta.dir, '../../../../migrations/d1')
 const at = (ms: number) => new Date(T0.getTime() + ms)
 const SAFE = '0x5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a'
 const NEW = '0x0202020202020202020202020202020202020202'
@@ -362,6 +363,22 @@ describe('runRecoveryWatch (#512)', () => {
     expect([row(db), posts.length]).toMatchObject([[{ status: 'pending', alert_state: 'pending', alert_post_id: 'post1' }], 1])
   })
 
+  test('one operator that cannot even be asked keeps neither the others from it, nor ops from being told', async () => {
+    const db = memoryD1()
+    const asked: string[] = []
+    const fetcher: OperatorFetch = async (url) => (asked.push(String(url)), Response.json({ chainId: 143, passAt: T0.toISOString(), requests: [entry({ chainId: 143 })] }))
+    const env = { DB: db, OPERATOR_URL: 'https://op8453.test', OPERATOR_URL_143: 'https://op143.test', OPERATOR_SECRET: 's'.repeat(40) } as unknown as Env
+    const [sign, err] = [spyOn(crypto.subtle, 'sign').mockImplementationOnce(async () => Promise.reject(new Error('no key'))), spyOn(console, 'error').mockImplementation(() => {})]
+    try {
+      await runRecoveryWatch(env, fetcher, T0)
+    } finally {
+      sign.mockRestore()
+      err.mockRestore()
+    }
+    expect([asked, row(db).length]).toEqual([['https://op143.test/recoveries'], 1])
+    expect(db.raw.query('SELECT chain_id, bad_since IS NOT NULL AS bad FROM recovery_watch_health ORDER BY chain_id').all()).toEqual([{ chain_id: 1, bad: 1 }, { chain_id: 143, bad: 0 }, { chain_id: 8453, bad: 1 }])
+  })
+
   test('no secret: nothing is pulled', async () => {
     let n = 0
     await runRecoveryWatch({ DB: memoryD1(), OPERATOR_URL: 'https://op.test' } as unknown as Env, async () => (n++, new Response('')), T0)
@@ -557,7 +574,7 @@ describe('GET /api/accounts/<key>/recovery-requests (#512)', () => {
     const r = await s.get()
     expect(r.status).toBe(200)
     expect(await r.json()).toEqual({
-      requests: [{ chainId: 8453, chain: 'Base', safe: s.acc.address.toLowerCase(), module: SEVEN, startedAt: new Date(START * 1000).toISOString(), executeAfter: new Date(DUE * 1000).toISOString(), ours: false }],
+      requests: [{ accountKey: s.acc.accountKey, chainId: 8453, chain: 'Base', safe: s.acc.address.toLowerCase(), module: SEVEN, startedAt: new Date(START * 1000).toISOString(), executeAfter: new Date(DUE * 1000).toISOString(), ours: false }],
     })
   })
 
@@ -661,6 +678,76 @@ describe('the Safes besides the home (#652)', () => {
       expect(await run(db, { others, monad: [on143(a, f(a, b))] })).toHaveLength(1)
       expect([f.toString(), await home(a), await home(b)]).toEqual([f.toString(), [], []])
     }
+  })
+
+  test('before its migration: Base, Ethereum and the Safe with a row are kept, told and shown as ever, and only whose is the other one waits for it', async () => {
+    const { db, a, b, home } = await two()
+    db.raw.exec('ALTER TABLE recovery_requests_by_module DROP COLUMN home_key')
+    const others = [said(1, [entry({ accountKey: a.account_key, safe: a.address, chainId: 1 })])]
+    const err = spyOn(console, 'error').mockImplementation(() => {})
+    const posts = await run(db, { others, requests: [entry({ accountKey: a.account_key, safe: a.address }), entry({ accountKey: b.account_key, safe: b.address })], monad: [on143(a)] })
+    const told = err.mock.calls.filter((c) => String(c[0]).includes('home_key is not there'))
+    err.mockRestore()
+    // Once for each answer that has requests, and not for each of them.
+    expect([posts.length, told.length, db.raw.query('SELECT count(*) AS n FROM recovery_requests_by_module').get()]).toEqual([4, 3, { n: 4 }])
+    const shown = () => Promise.all([home(a), home(b)]).then(([x, y]) => [x!.sort(), y], String)
+    expect(await shown()).toEqual([[['Base', a.address.toLowerCase()], ['Ethereum', a.address.toLowerCase()]], [['Base', b.address.toLowerCase()]]])
+    // At the address of the account only, as with the column.
+    db.raw.query('UPDATE recovery_requests_by_module SET safe = ? WHERE chain_id = 1').run(`0x${'0c'.repeat(20)}`)
+    expect(await shown()).toEqual([[['Base', a.address.toLowerCase()]], [['Base', b.address.toLowerCase()]]])
+    db.raw.query('UPDATE recovery_requests_by_module SET safe = ? WHERE chain_id = 1').run(a.address.toLowerCase())
+    expect(db.raw.query('SELECT chain_id, bad_since FROM recovery_watch_health ORDER BY chain_id').all()).toEqual([1, 143, 8453].map((chain_id) => ({ chain_id, bad_since: null })))
+    // The migration lands, with no new Worker: the next pass finds whose it is.
+    db.raw.exec(readFileSync(join(MIGRATIONS, readdirSync(MIGRATIONS).find((f) => f.endsWith('_recovery_watch_home.sql'))!), 'utf8'))
+    expect((await home(a)).length).toBe(2)
+    await run(db, { others, monad: [on143(a)] }, at(600_000))
+    expect((await home(a)).map(([chain]) => chain).sort()).toEqual(['Base', 'Ethereum', 'Monad'])
+  })
+
+  test('another failure of the database is not taken for a column that is not there', async () => {
+    const { db, a } = await two()
+    db.raw.exec('ALTER TABLE recovery_requests_by_module DROP COLUMN home_key')
+    // It fails the statement with the column, and would take the one without it.
+    const broken = {
+      ...db,
+      prepare: (sql: string) => {
+        if (sql.includes('home_key')) throw new Error('D1_ERROR: overloaded')
+        return db.prepare(sql)
+      },
+    } as typeof db
+    await expect(pendingRecoveriesOfUser(broken, a.user_id)).rejects.toThrow('overloaded')
+    await expect(storeRecoveries(broken, parsed(), T0)).rejects.toThrow('overloaded')
+  })
+
+  test('whose it is is worked out once: the row of the home is not read again for it; and it is of a home on Base, whatever is kept there', async () => {
+    const { db, a, home } = await two()
+    const reads: string[] = []
+    const seen = { ...db, prepare: (sql: string) => (reads.push(sql), db.prepare(sql)) } as typeof db
+    const once = async (now: Date) => {
+      reads.length = 0
+      await run(seen, { others: [said(1, [])], monad: [on143(a)] }, now)
+      return reads.filter((q) => q.includes('FROM accounts')).length
+    }
+    expect([await once(T0), await once(at(600_000)), (await home(a)).length]).toEqual([1, 0, 1])
+    // An answer with no request reads nothing.
+    reads.length = 0
+    await storeRecoveries(seen, [], T0)
+    expect(reads).toEqual([])
+    // A row that says another account is worked out again, and what it said first stays.
+    db.raw.query(`UPDATE accounts SET chain_id = 143, account_key = 'moved' WHERE account_key = ?`).run(a.account_key)
+    db.raw.query(`UPDATE recovery_requests_by_module SET home_key = 'moved'`).run()
+    expect(await home(a)).toEqual([])
+  })
+
+  test('each one names the account whose it is, by the key of its home', async () => {
+    const { db, a } = await two()
+    const SLEEVE = `0x${'5b'.repeat(20)}`
+    const { user_id, ...r } = a as AccountRow & Record<string, unknown> & { user_id: string }
+    const sleeve = { ...r, user_id, account_key: remoteAccountKey(a.account_key, 143), chain_id: 143, address: getAddress(SLEEVE) } as Record<string, unknown>
+    const cols = Object.keys(sleeve)
+    db.raw.query(`INSERT INTO accounts (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`).run(...(Object.values(sleeve) as never[]))
+    await run(db, { requests: [entry({ accountKey: a.account_key, safe: a.address })], others: [said(1, [entry({ accountKey: a.account_key, safe: a.address, chainId: 1 })])], monad: [on143(a), entry({ accountKey: sleeve.account_key, safe: SLEEVE, chainId: 143 })] })
+    expect((await pendingRecoveriesOfUser(db, user_id)).map((x) => `${x.chain} ${x.accountKey}`).sort()).toEqual(['Base', 'Ethereum', 'Monad', 'Monad'].map((c) => `${c} ${a.account_key}`))
   })
 
   test('after a change of owners: the Safe made with the ones of now, and the one made with those of before', async () => {
