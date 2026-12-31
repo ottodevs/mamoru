@@ -289,7 +289,7 @@ describe('backup owner relay, Worker side (#507)', () => {
     w.h.env.BASE_RPC_URLS = 'https://base-rpc.test,https://base-rpc2.test'
     const o = await w.owner()
     expect((await o.post('/prepare', await proofBody(await challenge(o)))).status).toBe(200)
-    Object.assign(w.chain, { owners: [SIGNER], slow: OWNERS_NEXT_MS + 300, behind: [backupKey.address, SIGNER] })
+    Object.assign(w.chain, { owners: [SIGNER], slow: OWNERS_NEXT_MS + 100, behind: [backupKey.address, SIGNER] })
     expect((await o.post('', { prepareId: 'p1', authenticatorData: 'a', clientDataJSON: 'b', signature: 'c' })).status).toBe(200)
     expect(w.recorded(o.accountKey)).toBeNull()
     // Nor by the next reader that settles it.

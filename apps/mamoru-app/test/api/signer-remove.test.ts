@@ -360,28 +360,37 @@ describe('#594: removing a signer (Worker)', () => {
   })
 
   // The set after the removal is the one from before that signer was added: a provider that is behind since then says it too.
-  test('otto/mamoru#675: a removal that did not run is not recorded on the word of a provider from before the add', async () => {
-    const w = world()
-    w.chain.base = { owners: [wallet2, wallet, SIGNER], nonce: 3n }
-    w.chain.monad = { owners: [wallet2, wallet, SIGNER], nonce: 7n }
-    const o = await w.owner({ monad: true })
-    w.h.db.raw.query("INSERT INTO account_signer_kinds (account_key, signer, kind, proven_at) VALUES (?, ?, 'wallet', 'x')").run(o.accountKey, wallet.toLowerCase())
-    expect((await o.post('/signers/remove/prepare', { owner: wallet2 })).status).toBe(200)
-    w.lands.now = false
-    Object.assign(w.home, { slow: OWNERS_NEXT_MS + 300, behind: [wallet, SIGNER] })
+  describe('otto/mamoru#675: a removal that did not run, and a provider from before the add', () => {
+    const named = async () => {
+      const w = world()
+      w.chain.base = { owners: [wallet2, wallet, SIGNER], nonce: 3n }
+      w.chain.monad = { owners: [wallet2, wallet, SIGNER], nonce: 7n }
+      const o = await w.owner({ monad: true })
+      w.h.db.raw.query("INSERT INTO account_signer_kinds (account_key, signer, kind, proven_at) VALUES (?, ?, 'wallet', 'x')").run(o.accountKey, wallet.toLowerCase())
+      expect((await o.post('/signers/remove/prepare', { owner: wallet2 })).status).toBe(200)
+      w.lands.now = false
+      Object.assign(w.home, { slow: OWNERS_NEXT_MS + 100, behind: [wallet, SIGNER] })
+      return { w, o }
+    }
     const kept = [[{ owner: wallet2, state: 'named' }], [{ backup: wallet2, owners_json: JSON.stringify([wallet2, wallet, SIGNER]) }]]
-    // The submit: the operator says done, and the home has not moved.
-    expect((await o.post('/signers/remove', sig('p1'))).status).toBe(200)
-    expect([w.removal(), w.ownerSet()]).toEqual(kept)
-    // The next reader that settles it.
-    expect((await o.post('/signers/remove/prepare', { owner: wallet2 })).status).toBe(200)
-    expect([w.removal(), w.ownerSet()]).toEqual(kept)
-    // And what the app shows: the signer is still on Base, and no network is said to need its removal.
-    expect(await json(await o.networks())).toEqual({ signer: { address: wallet2, kind: 'wallet', onBase: true }, networks: [{ chainId: 143, state: 'in-sync' }] })
-    // Once the home has it, it is recorded.
-    w.chain.base = { owners: [wallet, SIGNER], nonce: 4n }
-    await o.post('/backup-owner/follow', { chainId: 143 })
-    expect(w.removal()).toEqual([{ owner: wallet2, state: 'done' }])
+
+    test('the submit does not record it, though the operator says done', async () => {
+      const { w, o } = await named()
+      expect((await o.post('/signers/remove', sig('p1'))).status).toBe(200)
+      expect([w.removal(), w.ownerSet()]).toEqual(kept)
+    })
+
+    test('the next reader does not settle it, and the app is not told that it is done', async () => {
+      const { w, o } = await named()
+      expect(await json(await o.post('/backup-owner/follow', { chainId: 143 }))).toMatchObject({ state: 'in-sync' })
+      expect([w.removal(), w.ownerSet()]).toEqual(kept)
+      expect(await json(await o.networks())).toEqual({ signer: { address: wallet2, kind: 'wallet', onBase: true }, networks: [{ chainId: 143, state: 'in-sync' }] })
+      // Once the home has it, it is recorded.
+      w.home.slow = 0
+      w.chain.base = { owners: [wallet, SIGNER], nonce: 4n }
+      await o.post('/backup-owner/follow', { chainId: 143 })
+      expect(w.removal()).toEqual([{ owner: wallet2, state: 'done' }])
+    })
   })
 
   test('the recovery file: refused while it is the only way back; removed once a second signer is on', async () => {
