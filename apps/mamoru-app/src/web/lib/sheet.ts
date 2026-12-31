@@ -26,6 +26,11 @@ export function useDialog(ref: RefObject<HTMLDialogElement | null>, open: boolea
     was.current = open
     seen.current = !open && ref.current?.open ? look(ref.current) : null
   }
+  // What is over it goes with it, whatever closed it.
+  useEffect(() => {
+    const d = ref.current
+    if (open) return () => whatIsOver(d)?.()
+  }, [open])
   useIsoLayoutEffect(() => {
     const d = ref.current
     if (!d) return
@@ -79,6 +84,22 @@ export function useDialog(ref: RefObject<HTMLDialogElement | null>, open: boolea
   }, [open])
 }
 
+/**
+ * What is on the screen over a dialog, inside it, and is not a dialog itself (a wallet picker), with how to close it. Until the
+ * returned function is called the dialog under it stays where it is: a finger pulls nothing, the keyboard is the picker's, and Escape
+ * and Back close the picker. There is one at a time, and nothing comes over it.
+ */
+let over: { d: HTMLDialogElement; close: () => void } | null = null
+export function putOver(d: HTMLDialogElement, close: () => void): () => void {
+  const me = { d, close }
+  over = me
+  return () => {
+    if (over === me) over = null
+  }
+}
+/** How to close what is over `d`, or over any dialog. */
+export const whatIsOver = (d?: HTMLDialogElement | null) => (over && (d === undefined || over.d === d) ? over.close : undefined)
+
 /** Let go past this part of its height, or this fast (px per ms) after a way that nobody makes by accident, it closes. */
 const FAR = 0.3
 const FAST = 0.45
@@ -113,7 +134,7 @@ export function useSheetPull(ref: RefObject<HTMLDialogElement | null>, enabled: 
     const off = onDrag(d, {
       axis: 'y',
       // A dialog over this one is its own.
-      from: (target) => target.closest('dialog') === d && !target.closest(HELD) && matchMedia(FROM_BELOW).matches,
+      from: (target) => !whatIsOver(d) && target.closest('dialog') === d && !target.closest(HELD) && matchMedia(FROM_BELOW).matches,
       // Up, or inside something that can still scroll back: not this gesture.
       way: (dy, target) => dy > 0 && !scrolled(target, d),
       take: () => void (d.style.transition = 'none'),
@@ -164,7 +185,7 @@ export function useOverKeyboard(ref: RefObject<HTMLDialogElement | null>, enable
     const place = (e?: Event) => {
       const keyboard = window.innerHeight - view.height
       // Zoomed in, what is out of sight is not under a keyboard.
-      if (!matchMedia(FROM_BELOW).matches || view.scale > 1.01 || keyboard < KEYBOARD) return rest()
+      if (whatIsOver(d) || !matchMedia(FROM_BELOW).matches || view.scale > 1.01 || keyboard < KEYBOARD) return rest()
       const up = Math.max(0, Math.round(keyboard - view.offsetTop))
       d.setAttribute('data-keyboard', '')
       d.style.translate = up ? `0 ${-up}px` : ''

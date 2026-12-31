@@ -1,5 +1,6 @@
 import { useRouter, type RegisteredRouter } from '@tanstack/react-router'
 import { useEffect, useRef, type PointerEvent } from 'react'
+import { whatIsOver } from './sheet.ts'
 
 /**
  * otto/mamoru#634: while something covers the page, the browser's way back (its button, or a swipe from the edge of the
@@ -23,8 +24,10 @@ export function useBrowserBack(onBack: () => void, covering = true): void {
     const off = router.history.block({
       enableBeforeUnload: false,
       blockerFn: ({ action }) => {
-        if (action !== 'BACK' || [...covers].some((c) => c.order > me.order)) return false
-        back.current()
+        if (action !== 'BACK') return false
+        const top = whatIsOver()
+        if (!top && [...covers].some((c) => c.order > me.order)) return false
+        ;(top ?? back.current)()
         return true
       },
     })
