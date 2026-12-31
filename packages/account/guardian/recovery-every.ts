@@ -36,18 +36,19 @@ const REASONS: readonly LeftOutWhy[] = ['no-file', 'no-passkey-signer', 'not-dep
 
 /**
  * The list as it travels, for whoever gives it on or signs from it: null when it is not one. The home is the first target and is the
- * account; the Safe on Ethereum has the account's address; no Safe is named twice; each module is a recovery module of its network and
- * has the wait that is said beside it.
+ * account; the Safe on Ethereum has the account's address; an account has one Safe of its own on a network, so none is named twice; each
+ * module is a recovery module of its network and has the wait that is said beside it. Whose the one on Monad is cannot be told from its
+ * address: the Worker compares it with the one it keeps for the account (routes.ts), and the browser relies on that.
  */
 export function recoveryTargetsOf(raw: unknown, account: Address): RecoveryTargets | null {
   const r = raw as { targets?: unknown; leftOut?: unknown } | null | undefined
   if (!Array.isArray(r?.targets) || !Array.isArray(r.leftOut) || !r.targets.length || r.targets.length + r.leftOut.length > 8) return null
-  const seen = new Set<string>()
+  const seen = new Set<number>()
   const place = (x: Record<string, unknown> | null): { chainId: SafeChainId; safe: Address } | null => {
     const safe = addressOrNull(x?.safe)
-    if (!safe || typeof x?.chainId !== 'number' || !Object.hasOwn(SAFE_NETWORKS, x.chainId) || seen.has(`${x.chainId} ${safe}`)) return null
-    if (x.chainId === 1 && !isAddressEqual(safe, account)) return null
-    seen.add(`${x.chainId} ${safe}`)
+    if (!safe || typeof x?.chainId !== 'number' || !Object.hasOwn(SAFE_NETWORKS, x.chainId) || seen.has(x.chainId)) return null
+    if (x.chainId !== 143 && !isAddressEqual(safe, account)) return null
+    seen.add(x.chainId)
     return { chainId: x.chainId as SafeChainId, safe }
   }
   const targets: RecoveryTarget[] = []
@@ -58,7 +59,7 @@ export function recoveryTargetsOf(raw: unknown, account: Address): RecoveryTarge
     if (!pin || x!.waitSeconds !== pin.waitSeconds || typeof x!.recoveryNonce !== 'string' || !/^[0-9]{1,30}$/.test(x!.recoveryNonce)) return null
     targets.push({ ...at, module: pin.address, waitSeconds: pin.waitSeconds, recoveryNonce: x!.recoveryNonce })
   }
-  if (targets[0]!.chainId !== 8453 || !isAddressEqual(targets[0]!.safe, account)) return null
+  if (targets[0]!.chainId !== 8453) return null
   const leftOut: RecoveryLeftOut[] = []
   for (const x of r.leftOut as (Record<string, unknown> | null)[]) {
     const at = place(x)

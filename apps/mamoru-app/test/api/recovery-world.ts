@@ -8,7 +8,7 @@ import { opsRequestSignature } from '@mamoru/operator-auth'
 import { safeAbi } from '@mamoru/registry'
 import { recoveryModuleCode } from '../../../../packages/scenarios/recovery-module/index.ts'
 import { harness, ORIGIN, PASSKEY_A, PASSKEY_B, possessionProof, register } from './helpers.ts'
-import { modulesAnswer, type OnModules } from './recovery-modules.ts'
+import { modulesAnswer, ownersAnswer, type OnModules } from './recovery-modules.ts'
 
 // otto/mamoru#497, #613: an account and its recovery file, for the tests of the Worker's side of a recovery: a database, the chain as
 // two providers answer it, and an operator that answers each step as the test says.
@@ -46,9 +46,9 @@ export async function world(opts: { flag?: 'scoped' | 'everyone' | 'off'; guardi
   }
   const at = { t: Date.parse('2026-12-04T10:00:00Z') }
   // The home Safe's owners as the Worker's own RPC read answers them (sign-in after a recovery reads them).
-  // `modules`: what the recovery modules hold for it, as each provider says (`other`: the second one, when it says another thing). Null: down.
+  // `otherOwners`: what the second provider says of them, when it is another thing. `modules`: what the recovery modules hold for it, as each provider says (`other`: the second one, when it says another thing). Null: down.
   const seven = RECOVERY_MODULE.toLowerCase()
-  const chain: { owners: Address[] | null; modules: OnModules | 'none' | null; other?: OnModules | 'none' | null; reads: number; code: (url: string, module: Address) => Hex | null; codes: string[] } = { owners: null, modules: { [seven]: { guardians: [file.address] } }, reads: 0, code: (_, module) => recoveryModuleCode(module) ?? null, codes: [] }
+  const chain: { owners: Address[] | null; otherOwners?: Address[] | null; modules: OnModules | 'none' | null; other?: OnModules | 'none' | null; reads: number; code: (url: string, module: Address) => Hex | null; codes: string[]; /** The same on the account's other networks, by chain. Null: down. */ there: Partial<Record<number, OnModules | 'none' | null>>; /** What the second provider of one says, when it is another thing. */ otherThere: Partial<Record<number, OnModules | 'none' | null>> } = { there: {}, otherThere: {}, owners: null, modules: { [seven]: { guardians: [file.address] } }, reads: 0, code: (_, module) => recoveryModuleCode(module) ?? null, codes: [] }
   const chainFetch = async (url: string, init: RequestInit) => {
     const req = JSON.parse(String(init.body)) as { id: number; method: string; params: [{ to: string; data: Hex }] }
     if (req.method === 'eth_getCode') {
@@ -58,7 +58,17 @@ export async function world(opts: { flag?: 'scoped' | 'everyone' | 'off'; guardi
       return code === null ? new Response('down', { status: 503 }) : Response.json({ jsonrpc: '2.0', id: req.id, result: code })
     }
     if (req.method !== 'eth_call') return new Response('down', { status: 503 })
+    const other = /^https:\/\/chain-(\d+)-/.exec(url)?.[1]
+    if (other) {
+      const id = Number(other)
+      const said = url.includes('two') && chain.otherThere[id] !== undefined ? chain.otherThere[id] : chain.there[id]
+      const result = said ? modulesAnswer(req.params[0].data, said, id) : null
+      return result ? Response.json({ jsonrpc: '2.0', id: req.id, result }) : new Response('down', { status: 503 })
+    }
     // The recovery modules of two providers, or the Safe's getOwners().
+    const owners = url.includes('two') && chain.otherOwners !== undefined ? chain.otherOwners : chain.owners
+    const owned = ownersAnswer(req.params[0].data, owners ?? [])
+    if (owned) return owners ? Response.json({ jsonrpc: '2.0', id: req.id, result: owned }) : new Response('down', { status: 503 })
     const said = url.includes('two') && chain.other !== undefined ? chain.other : chain.modules
     const modules = modulesAnswer(req.params[0].data, said ?? {})
     if (modules) {
@@ -68,7 +78,7 @@ export async function world(opts: { flag?: 'scoped' | 'everyone' | 'off'; guardi
     if (!chain.owners) return new Response('down', { status: 503 })
     return Response.json({ jsonrpc: '2.0', id: req.id, result: encodeFunctionResult({ abi: safeAbi, functionName: 'getOwners', result: chain.owners }) })
   }
-  const h = harness(() => new Date(at.t), { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET, BASE_RPC_URLS: 'https://one.test,https://two.test' }, operatorFetch, chainFetch })
+  const h = harness(() => new Date(at.t), { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET, BASE_RPC_URLS: 'https://one.test,https://two.test', ETHEREUM_RPC_URLS: 'https://chain-1-one.test,https://chain-1-two.test', ETH_RPC_URL: '', MONAD_RPC_URLS: 'https://chain-143-one.test,https://chain-143-two.test' }, operatorFetch, chainFetch })
   const res = await register(h, PASSKEY_A)
   const acc = (await res.json()) as { accountKey: string; address: Address }
   // Every account of this database: the site it was made on.

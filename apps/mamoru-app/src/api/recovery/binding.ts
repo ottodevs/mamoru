@@ -1,6 +1,7 @@
 import type { Context } from 'hono'
 import { getAddress, isAddressEqual } from 'viem'
 import { longestWaitSeconds } from '@mamoru/account/guardian'
+import { recoveryTargetsOf, type RecoveryTarget, type RecoveryTargets } from '@mamoru/account/guardian/recovery-every'
 import { registryFor } from '@mamoru/registry'
 import type { Address } from '@mamoru/domain'
 import type { AppEnv } from '../context.ts'
@@ -9,7 +10,7 @@ import { missingSchema } from '../ops-flags.ts'
 import type { AccountRow } from '../accounts/store.ts'
 import { fundingRpcUrls } from '../accounts/chain-funding.ts'
 import { readSafeOwners } from '../accounts/owner-set.ts'
-import { ownerRpcUrls, readGuardiansTwice } from '../accounts/safe-owners.ts'
+import { ownerRpcUrls, readGuardiansTwice, readOwnersTwice, readRequestableTwice } from '../accounts/safe-owners.ts'
 import { sessionEpochOf } from '../accounts/session-owners.ts'
 import type { AssertionBody, SigningKey } from '../auth/owner-assertion.ts'
 import { checkClaims, decodeB64url, verifyP256, type Expected } from '../auth/webauthn.ts'
@@ -180,10 +181,10 @@ export async function nameNewPasskey(db: Db, accountKey: string, nonce: string, 
  * (nameNewPasskey). A request whose answer was lost can land after that. Null: no such challenge, or it never named a passkey.
  * `overtaken`: a later recovery of the account is bound (state.ts), so this one opens nothing, bound before or not.
  */
-export async function attemptOf(db: Db, attempt: string): Promise<{ account_key: string; new_owner: string; used_at: number; bound_at: string | null; targets_json: string | null; overtaken: 0 | 1 } | null> {
+export async function attemptOf(db: Db, attempt: string): Promise<{ nonce: string; account_key: string; new_owner: string; used_at: number; bound_at: string | null; overtaken: 0 | 1 } | null> {
   return db
     .prepare(
-      `SELECT r.account_key, r.new_owner, r.used_at, r.bound_at, r.targets_json,
+      `SELECT r.nonce, r.account_key, r.new_owner, r.used_at, r.bound_at,
          EXISTS (SELECT 1 FROM guardian_recovery_challenges l WHERE l.account_key = r.account_key AND l.bound_at IS NOT NULL AND l.used_at > r.used_at) AS overtaken
        FROM guardian_recovery_challenges a
        JOIN guardian_recovery_challenges r ON r.credential_id = a.credential_id AND r.new_owner IS NOT NULL AND r.account_key = a.account_key AND r.passkey_x = a.passkey_x AND r.passkey_y = a.passkey_y
@@ -191,6 +192,26 @@ export async function attemptOf(db: Db, attempt: string): Promise<{ account_key:
     )
     .bind(attempt)
     .first()
+}
+
+/**
+ * The Safes that the recovery of this challenge was asked for, as they were listed. Null: it was of the home alone. How a recovery
+ * stands is asked every minute, of one with no list too, and must not wait for the column that has it: while the table has none, nor has any.
+ */
+export async function targetsKept(db: Db, nonce: string, account: Address): Promise<RecoveryTargets | null> {
+  try {
+    const r = await db.prepare('SELECT targets_json FROM guardian_recovery_challenges WHERE nonce = ?').bind(nonce).first<{ targets_json: string | null }>()
+    return r?.targets_json ? recoveryTargetsOf(JSON.parse(r.targets_json), account) : null
+  } catch (e) {
+    if (missingSchema(e) || e instanceof SyntaxError) return null
+    throw e
+  }
+}
+
+/** Whether `owner` is one of the home's owners now, as two providers say; null while no two of them say it. */
+export async function ownsHome(c: Context<AppEnv>, row: Pick<AccountRow, 'chain_id' | 'address'>, owner: Address): Promise<boolean | null> {
+  const read = await readOwnersTwice(c.var.chainFetch, ownerRpcUrls(c.env, row.chain_id), row.chain_id, getAddress(row.address) as Address)
+  return read.kind === 'safe' ? read.owners.some((o) => isAddressEqual(o, owner)) : null
 }
 
 /** The recovery module an account has on, the wait it fixes and its guardians. */
@@ -208,6 +229,23 @@ export async function recoveryOnSafe(c: Context<AppEnv>, row: { chain_id: number
   const { module, guardians } = on[0]!
   const waitSeconds = await recoveryWaitOf(c, row.chain_id, module)
   return waitSeconds === null ? 'unread' : { module, waitSeconds, guardians: [...guardians] }
+}
+
+/**
+ * RC-20: the file signs only for the Safes where it is a guardian at that moment, and for the nonce that their module has. The operator says which
+ * those are, so this Worker asks each chain itself: a signature for a nonce to come, or for a Safe that takes the file later, would be good on that
+ * day. What is not so of the list, or `unread` while two providers of a network do not say the same.
+ */
+export async function notAsListed(c: Context<AppEnv>, targets: readonly RecoveryTarget[], guardian: Address): Promise<string | 'unread' | null> {
+  const said = await Promise.all(targets.map((t) => readRequestableTwice(c.var.chainFetch, ownerRpcUrls(c.env, t.chainId), t.chainId, t.safe, t.module)))
+  const why: string[] = []
+  for (const [i, t] of targets.entries()) {
+    const r = said[i]!
+    if (r.kind === 'unread') return 'unread'
+    if (!r.on || !r.guardians.some((g) => isAddressEqual(g, guardian))) why.push(`chain ${t.chainId}: the file is no guardian there now`)
+    else if (r.recoveryNonce !== BigInt(t.recoveryNonce)) why.push(`chain ${t.chainId}: its module is at nonce ${r.recoveryNonce}, not ${t.recoveryNonce}`)
+  }
+  return why.length ? why.join('; ') : null
 }
 
 /**

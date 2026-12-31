@@ -150,6 +150,32 @@ export function readGuardiansAtNonceTwice(fetcher: ChainFetch, urls: readonly st
   )
 }
 
+/** What one recovery module holds for a Safe now, with the nonce that its next request is signed with. */
+export type RequestableAnswer = { kind: 'module'; on: boolean; guardians: Address[]; recoveryNonce: bigint; block: number }
+
+/** otto/mamoru#613 (spec 018 RC-20): what a recovery file is about to sign for on `safe`, as readOwnersTwice reads its owners: unread too when that module says nothing of it. */
+export function readRequestableTwice(fetcher: ChainFetch, urls: readonly string[], chainId: number, safe: Address, module: Address): Promise<RequestableAnswer | Unread<RequestableAnswer>> {
+  const asked = [{ target: safe, callData: encodeFunctionData({ abi: safeAbi, functionName: 'isModuleEnabled', args: [module] }) }, ...(['getGuardians', 'nonce'] as const).map((functionName) => ({ target: module, callData: encodeFunctionData({ abi: socialRecoveryModuleAbi, functionName, args: [safe] }) }))]
+  return saidTwice<RequestableAnswer>(
+    'recovery target',
+    urls,
+    chainId,
+    async (url) => {
+      const { block, said } = await atOnce(fetcher, url, chainId, asked)
+      if (said.some((r) => !r.success || r.returnData === '0x')) throw new ReadError('no recovery module there')
+      const [on, guardians, nonce] = said.map((r) => r.returnData) as [Hex, Hex, Hex]
+      return {
+        kind: 'module',
+        on: decodeFunctionResult({ abi: safeAbi, functionName: 'isModuleEnabled', data: on }) as boolean,
+        guardians: (decodeFunctionResult({ abi: socialRecoveryModuleAbi, functionName: 'getGuardians', data: guardians }) as readonly string[]).map((g) => getAddress(g) as Address),
+        recoveryNonce: decodeFunctionResult({ abi: socialRecoveryModuleAbi, functionName: 'nonce', data: nonce }) as bigint,
+        block,
+      }
+    },
+    0,
+  )
+}
+
 const nonceAsked = (safe: Address): Asked => ({ target: safe, callData: encodeFunctionData({ abi: safeAbi, functionName: 'nonce' }) })
 
 function nonceSaid(said: Said[number]): bigint {

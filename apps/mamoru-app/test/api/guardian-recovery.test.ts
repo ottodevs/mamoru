@@ -344,6 +344,14 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     expect(w.seen.map((s) => s.path.split('/').slice(4).join('/'))).toEqual(['guardian-recovery/prepare'])
   })
 
+  test('a challenge that the list of Safes was asked for is not of the home alone: it is not prepared', async () => {
+    const w = await world()
+    const c = await challenge(w)
+    w.h.db.raw.query('UPDATE guardian_recovery_challenges SET asked_at = 1 WHERE nonce = ?').run(c.nonce)
+    const r = await w.post('/prepare', await prepareBody(c))
+    expect([r.status, ((await r.json()) as { code: string }).code, w.seen]).toEqual([404, 'RECOVERY_CHALLENGE_NOT_FOUND', []])
+  })
+
   test('what the operator refuses once the file has signed reaches the page as it is: a Safe elsewhere, a recovery that waits', async () => {
     const w = await world()
     for (const code of ['RECOVERY_NOT_OFFERED_MULTICHAIN', 'RECOVERY_PENDING', 'RECOVERY_BUSY']) {
@@ -403,6 +411,21 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
       w.seen.length = 0
       const elsewhere = await w.post('/progress', { account: c.account, attempt: c.nonce }, '203.0.113.7', 'mamoru-app.example.workers.dev')
       expect([elsewhere.status, w.seen]).toEqual([404, []])
+    })
+
+    // The columns of a recovery of every Safe come with their migration. A page asks every minute, of one that started before it too.
+    test('with the table as it is before the list of Safes, one of the home alone is asked for and told as ever', async () => {
+      const { w, c, say, ask } = await started()
+      for (const column of ['asked_at', 'targets_json']) w.h.db.raw.exec(`ALTER TABLE guardian_recovery_challenges DROP COLUMN ${column}`)
+      say(stands())
+      expect(await ask()).toMatchObject([200, { state: 'waiting' }])
+      w.chain.owners = [owner]
+      expect((await w.told(owner, c.nonce)).status).toBe(200)
+      say(null)
+      expect(await ask()).toMatchObject([200, { state: 'bound', targets: [{ chainId: 8453, state: 'done' }], leftOut: [] }])
+      w.h.db.raw.query('DELETE FROM guardian_recovery_challenges').run()
+      const next = await challenge(w)
+      expect((await w.post('/prepare', await prepareBody(next))).status).toBe(200)
     })
 
     // The name of the passkey moves to the last prepare that was answered (nameNewPasskey); the request of the one before can
