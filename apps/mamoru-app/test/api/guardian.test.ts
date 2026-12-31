@@ -359,12 +359,14 @@ describe('recovery file as guardian, Worker side (#512)', () => {
     const nothing = (module: Address): ModuleHolds => ({ module, on: false, guardians: [], threshold: 0n, waits: false })
     const holds = [nothing(RECOVERY_MODULE), nothing(LONG)]
     const cancel = honestCancel(safe, null) as { tx: object }
-    expect(preparedGuardianMismatch(row, 'setup', fileKey.address, honestSetup(safe, fileKey.address), { holds })).toBeNull()
-    expect(preparedGuardianMismatch(row, 'setup', fileKey.address, honestSetup(safe, fileKey.address), {})).toBe('what the module holds was not read')
+    expect(preparedGuardianMismatch(row, 'setup', fileKey.address, honestSetup(safe, fileKey.address), { holds, nonce: 0n })).toBeNull()
+    expect(preparedGuardianMismatch(row, 'setup', fileKey.address, honestSetup(safe, fileKey.address), { nonce: 0n })).toBe('what the module holds was not read')
+    // The one its Safe is at and no other, nor one that was not read. A cancel is stopped by none: it is for whoever has the account now.
+    for (const nonce of [1n, undefined]) expect(preparedGuardianMismatch(row, 'setup', fileKey.address, honestSetup(safe, fileKey.address), { holds, nonce })).toBe('another nonce')
     expect(preparedGuardianMismatch(row, 'cancel', null, cancel, { module: RECOVERY_MODULE })).toBeNull()
     for (const seen of [{}, { module: LONG }]) expect(preparedGuardianMismatch(row, 'cancel', null, cancel, seen)).toBe('another recovery module')
     expect(preparedGuardianMismatch(row, 'cancel', null, { ...cancel, tx: { ...cancel.tx, data: encodeFunctionData({ abi: safeAbi, functionName: 'addOwnerWithThreshold', args: [fileKey.address, 1n] }) } }, { module: RECOVERY_MODULE })).toBe('not the cancel alone')
-    expect(preparedGuardianMismatch({ ...row, chain_id: 143 }, 'setup', fileKey.address, honestSetup(safe, fileKey.address), { holds })).toBe('another chain')
+    expect(preparedGuardianMismatch({ ...row, chain_id: 143 }, 'setup', fileKey.address, honestSetup(safe, fileKey.address), { holds, nonce: 0n })).toBe('another chain')
   })
 })
 

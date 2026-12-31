@@ -10,6 +10,7 @@ import { liveWmonUsdcMonadV6 } from '@mamoru/policy'
 import { address, baseRegistry, safeAbi } from '@mamoru/registry'
 import { resetOperatorHealth } from '../../src/api/sleeves.ts'
 import { harness, ORIGIN, PASSKEY_A, register, sessionCookie } from './helpers.ts'
+import { modulesAnswer } from './recovery-modules.ts'
 
 // otto/mamoru#594: a signer removed from the account. The Worker refuses a removal that would leave the account with
 // one way in (removalVerdict over the operator's chain read), names the removal (account_owner_removals), passes the
@@ -50,6 +51,8 @@ function world(env: Record<string, string> = {}) {
   let prepares = 0
   let answer: ((call: (typeof seen)[number]) => { status: number; body: unknown } | null) | null = null
   const lands = { now: true }
+  /** Set: how far the nonce of what the operator prepares for a guardian is from the home's, and of what the second provider says. */
+  const off = { prepared: 0n, second: 0n }
   const status = () => ({
     state: 'deployed',
     chainId: 8453,
@@ -92,7 +95,7 @@ function world(env: Record<string, string> = {}) {
     }
     if (path === '/guardian/remove/prepare') {
       const g = getAddress(String(body.guardian)) as Address
-      const tx = revokeGuardianTx('0x0000000000000000000000000000000000000001', g, 0n, chain.base.nonce, RECOVERY_MODULE)
+      const tx = revokeGuardianTx('0x0000000000000000000000000000000000000001', g, 0n, chain.base.nonce + off.prepared, RECOVERY_MODULE)
       return Response.json({ prepareId: 'g1', action: 'remove', safe, chainId: 8453, safeTxHash: safeTxHashOf(safe, 8453, tx), tx: { to: tx.to, value: '0', data: tx.data, operation: 0, nonce: tx.nonce.toString() }, guardian: g, expiresAt: 'x' })
     }
     if (path === '/guardian/remove') {
@@ -109,7 +112,8 @@ function world(env: Record<string, string> = {}) {
     if (req.method === 'eth_chainId') return ok(`0x${(isMonad ? 143 : isEth ? 1 : 8453).toString(16).padStart(4, '0')}`)
     if (!isEth && !isMonad) {
       if (req.method !== 'eth_call') return new Response('down', { status: 503 })
-      return ok(encodeFunctionResult({ abi: safeAbi, functionName: 'getOwners', result: chain.base.owners }))
+      const held = modulesAnswer((req.params[0] as { data: Hex }).data, chain.guardians.length ? { [RECOVERY_MODULE.toLowerCase()]: { guardians: chain.guardians } } : {}, 8453, chain.base.nonce + (url.includes('rpc2') ? off.second : 0n))
+      return ok(held ?? encodeFunctionResult({ abi: safeAbi, functionName: 'getOwners', result: chain.base.owners }))
     }
     if (req.method === 'eth_blockNumber') return ok('0x64')
     if (req.method === 'eth_getBlockByNumber') return isMonad ? Response.json({ jsonrpc: '2.0', id: req.id, error: { code: -32602, message: 'unsupported tag' } }) : ok({ number: '0x5a' })
@@ -122,7 +126,7 @@ function world(env: Record<string, string> = {}) {
     return ok(encodeFunctionResult({ abi: safeAbi, functionName: 'nonce', result: s.nonce }))
   }
   const h = harness(() => new Date('2026-12-08T10:00:00Z'), {
-    env: { ...env, LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET, OPERATOR_URL_143: MONAD_OPERATOR, BASE_RPC_URLS: 'https://base-rpc.test', MONAD_RPC_URLS: 'https://monad-rpc.test,https://monad-rpc2.test', ETH_RPC_URL: 'https://eth-rpc.test,https://eth-rpc2.test' },
+    env: { ...env, LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET, OPERATOR_URL_143: MONAD_OPERATOR, BASE_RPC_URLS: 'https://base-rpc.test,https://base-rpc2.test', MONAD_RPC_URLS: 'https://monad-rpc.test,https://monad-rpc2.test', ETH_RPC_URL: 'https://eth-rpc.test,https://eth-rpc2.test' },
     operatorFetch,
     chainFetch,
   })
@@ -132,6 +136,7 @@ function world(env: Record<string, string> = {}) {
     chain,
     seen,
     lands,
+    off,
     answer(f: typeof answer) {
       answer = f
     },
@@ -301,6 +306,14 @@ describe('#594: removing a signer (Worker)', () => {
     const o = await w.owner({ recorded: [wallet, SIGNER] })
     expect(await code(await o.post('/guardian/remove/prepare', { guardian: FILE }))).toEqual([409, 'SIGNER_LAST_METHOD'])
     w.chain.base = { owners: [wallet, SIGNER], nonce: 3n }
+    // One for later would still be good after a new file went on; one behind goes nowhere. And with the home not read alike, nobody knows.
+    for (const by of [1n, 2n, -1n]) {
+      w.off.prepared = by
+      expect([by, await code(await o.post('/guardian/remove/prepare', { guardian: FILE }))]).toEqual([by, [502, 'BUILD_MISMATCH']])
+    }
+    Object.assign(w.off, { prepared: 0n, second: -1n })
+    expect(await code(await o.post('/guardian/remove/prepare', { guardian: FILE }))).toEqual([503, 'CHAIN_UNREADABLE'])
+    w.off.second = 0n
     const p = await o.post('/guardian/remove/prepare', { guardian: FILE })
     expect(p.status).toBe(200)
     expect(await json(p)).toMatchObject({ action: 'remove', guardian: FILE })

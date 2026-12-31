@@ -4,8 +4,9 @@
 import type { Address, Hex, OwnerSignature } from '@mamoru/domain'
 import { getAddress, isAddressEqual } from 'viem'
 import { safeTxHashOf } from '@mamoru/account/backup-owner'
-import { isRevokeGuardianOnly, prevGuardianOf } from '@mamoru/account/guardian'
+import { isRevokeGuardianOnly, preparedModule, prevGuardianOf } from '@mamoru/account/guardian'
 import { accountGuardians as joined, guardianBlockOf, type AccountGuardiansJson, type AccountSafeJson } from '@mamoru/account/guardian/every-safe'
+import { registryFor } from '@mamoru/registry'
 import { BUILT_TEAM_SAFES, type BuiltTeamSafe } from '@mamoru/account/team-safe/built'
 import { call, checkPrepared, passkeyApprove, type GuardianToSign, type SetupChecked } from './guardian.ts'
 import { sendApproval } from './owner-flow.ts'
@@ -45,7 +46,8 @@ type RemotePrepared = { step?: string; reason?: string; remote?: string; tx?: Gu
 
 /**
  * The approval that gives `target` the guardians the home holds (`onHome`, as the owner sees them): the ones it does not have yet, and
- * nobody else. Null: it has them already, or its owner signed for them before.
+ * nobody else. A Safe of the team that is not offered to the account now (`team.offered`) stays on the home, and is not one of them.
+ * Null: it has them already, or its owner signed for them before.
  */
 export async function prepareGuardianOn(accountKey: string, home: Address, target: Target, onHome: readonly Address[]): Promise<ReadyThere | null> {
   targetOf(home, target)
@@ -75,7 +77,7 @@ export async function prepareRemoveOn(accountKey: string, home: Address, target:
   if (target.state !== 'deployed' || !prev) throw new Error('This is not a recovery method of your account on this network.')
   const p = await call<GuardianToSign>('POST', accountKey, '/remove/prepare', { chainId: target.chainId, safe: target.safe, guardian })
   const tx = { to: p.tx.to, value: 0n, data: p.tx.data, operation: p.tx.operation, nonce: BigInt(p.tx.nonce) }
-  const module = p.module ?? null
+  const module = p.module === undefined ? null : preparedModule(p.module, registryFor(target.chainId))
   if (p.action !== 'remove' || p.chainId !== target.chainId || !isAddressEqual(p.safe, target.safe) || !module || !p.guardian || !isAddressEqual(p.guardian, guardian) || !isRevokeGuardianOnly(tx, prev, guardian, BigInt(target.guardians.length - 1), module) || safeTxHashOf(target.safe, target.chainId, tx).toLowerCase() !== p.safeTxHash.toLowerCase()) throw new Error(UNCONFIRMED)
   return { target, action: 'remove', guardian: getAddress(guardian) as Address, prepared: p, creates: false }
 }

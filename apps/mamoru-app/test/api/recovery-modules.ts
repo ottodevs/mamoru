@@ -10,8 +10,8 @@ export type OnModule = { guardians?: Address[]; on?: boolean; threshold?: bigint
 /** By module address, in lower case. One that is not named is off and holds nothing. */
 export type OnModules = Record<string, OnModule>
 
-/** A provider's answer to readGuardiansTwice (src/api/accounts/safe-owners.ts) on `chainId` (Base) at block 100. `none`: no code at the Safe. Null: it is another call. */
-export function modulesAnswer(data: Hex, holds: OnModules | 'none', chainId = 8453): Hex | null {
+/** A provider's answer to readGuardiansTwice (src/api/accounts/safe-owners.ts) on `chainId` (Base) at block 100, with the Safe at `nonce`. `none`: no code at the Safe. Null: it is another call. */
+export function modulesAnswer(data: Hex, holds: OnModules | 'none', chainId = 8453, nonce = 0n): Hex | null {
   let calls: readonly { target: Address; callData: Hex }[]
   try {
     calls = decodeFunctionData({ abi: multicallAbi, data }).args[0]
@@ -24,6 +24,7 @@ export function modulesAnswer(data: Hex, holds: OnModules | 'none', chainId = 84
     try {
       const { functionName, args } = decodeFunctionData({ abi: safeAbi, data: callData })
       if (functionName === 'isModuleEnabled') return holds === 'none' ? '0x' : word((held(args[0]).on ?? true) ? 1 : 0)
+      if (functionName === 'nonce') return holds === 'none' ? '0x' : word(nonce)
     } catch {
       // A call of the module's.
     }

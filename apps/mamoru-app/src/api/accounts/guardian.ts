@@ -15,13 +15,13 @@ import { accountNotFound, apiError } from '../errors.ts'
 import { SLEEVE_KEY } from '../onboarding/account.ts'
 import { BASE, ownedSleeve } from '../sleeves.ts'
 import { ownersOf, type AccountRow } from './store.ts'
-import { guardiansToTake, isChainThere, mismatchThere, preparedTx, safeThere, statusThere, withTeamThere, type ChainThere, type Prepared } from './guardian-safes.ts'
+import { guardiansToTake, isChainThere, lastMethodThere, mismatchThere, preparedTx, safeThere, statusThere, withTeamThere, type ChainThere, type Prepared } from './guardian-safes.ts'
 import { ownerSetRow } from './owner-set.ts'
 import { CREDENTIAL_ID, knownSecondPasskeys, provenSigners } from './passkeys.ts'
 import { approvalSignature, approvingSigner, passkeyOwner, proofKey } from '@mamoru/account/passkey-owner'
 import { answerWithCredentials, approvalsOf, approvingThere, approverNamed, approvingPasskeys, credentialElsewhere, credentialsOnRemote, hintedOwner, prepareFor, secondPasskeyLive, takenElsewhere, type AccountPasskey, type Approvals, type ApproverKey } from './approver.ts'
 import { settleRemoval } from './owner-removal.ts'
-import { ownerRpcUrls, readGuardiansTwice, readOwnersTwice, readWaysInTwice, type OwnersRead } from './safe-owners.ts'
+import { ownerRpcUrls, readGuardiansAtNonceTwice, readGuardiansTwice, readOwnersTwice, readWaysInTwice, type OwnersRead, type WaysInAnswer } from './safe-owners.ts'
 import { heldOf, sessionsUnder, type Held } from './session-owners.ts'
 import { BACKUP_CHALLENGE_TTL_MS, BACKUP_OPEN_CHALLENGES, designCRow, ETHEREUM } from './backup-owner.ts'
 import { accountFlagsFor } from '../ops-flags.ts'
@@ -87,9 +87,11 @@ async function teamOffered(db: Parameters<typeof accountFlagsFor>[0], teams: Tea
 /**
  * What the account has, for the check of a prepare. `holds`, of a setup: what every recovery module holds for the Safe, as two
  * providers say. `module`, of a cancel: the one of the request the owner was shown, or 'any' when their page knew it by its end
- * alone, which it then compares itself; of a removal, the one the Safe has on, and `guardians`, the ones on it, in its order.
+ * alone, which it then compares itself; of a removal, the one the Safe has on, and `guardians`, the ones on it, in its order. `nonce`, of
+ * a setup and of a removal: the one the Safe's next transaction spends, as two providers say. An approval of a later one would still be
+ * good after others have run, and could bring back what they took off.
  */
-export type SeenOnAccount = { holds?: readonly ModuleHolds[]; module?: Address | 'any'; guardians?: readonly Address[] }
+export type SeenOnAccount = { holds?: readonly ModuleHolds[]; module?: Address | 'any'; guardians?: readonly Address[]; nonce?: bigint }
 
 /**
  * What the operator's prepare must be, rebuilt here. Null when it is exactly that; otherwise why not. `beside`: of a setup, what
@@ -103,6 +105,8 @@ export function preparedGuardianMismatch(row: Pick<AccountRow, 'address' | 'chai
   if (b.action !== action) return 'another action'
   const tx = preparedTx(b.tx)
   if (!tx) return 'malformed tx'
+  // Nothing that a read says stops the cancel of a recovery, so its nonce is not compared.
+  if (action !== 'cancel' && tx.nonce !== seen.nonce) return 'another nonce'
   const module = preparedModule(b.module, baseRegistry)
   if (!module) return 'not a recovery module'
   const want = seen.module !== 'any' ? seen.module : action === 'cancel' ? module : undefined
@@ -122,25 +126,34 @@ export function preparedGuardianMismatch(row: Pick<AccountRow, 'address' | 'chai
   return null
 }
 
+/** The guardians a prepare of the V4 remote names, or null when any of them is no address, or the one it names by itself is not among them. */
+function guardiansNamed(b: PreparedRemote): Address[] | null {
+  const said = Array.isArray(b.guardians) ? (b.guardians as unknown[]) : [b.guardian]
+  if (![b.guardian, ...said].every((g) => typeof g === 'string' && isAddress(g, { strict: false }))) return null
+  const all = said.map((g) => getAddress(g as string) as Address)
+  return all.some((g) => isAddressEqual(g, b.guardian as Address)) ? all : null
+}
+
 type PreparedRemote = Prepared & { remote?: unknown; step?: unknown; offer?: { chainId?: unknown; address?: unknown; spec?: unknown } }
 
 /**
  * otto/mamoru#508: what the operator's prepare of the V4 remote's guardian must be, rebuilt here. The remote is the one
  * the row's own keys give (verifyRemote: V4's derivation, home = this account) over `owners`, the account's current
  * confirmed owner set (account_owner_sets, else the row's: V4 derives the remote from the home's owners, so after a
- * confirmed owner change it is the new set's remote); its guardians are exactly the ones the home holds now (`onHome`, as
- * two providers say, otto/mamoru#613), whatever it was created with; the transaction is exactly the guardian setup of that
- * remote (nonce 0 before it exists, else at its nonce) with its hash. `present` and `blocked` carry nothing to sign, and
- * they are all that passes while the home was not read (`onHome` null). Null when it checks out; otherwise why not.
+ * confirmed owner change it is the new set's remote); its guardians are exactly the ones it takes from the home now (`take`,
+ * otto/mamoru#613: guardiansToTake), or of those the file the account was created with, alone, which is all that an operator
+ * names until every Safe is recovered; the transaction is exactly the guardian setup of that remote (nonce 0 before it exists,
+ * else at its nonce) with its hash. `present` and `blocked` carry nothing to sign, and they are all that passes while the home
+ * was not read (`take` null). Null when it checks out; otherwise why not.
  */
-export function preparedRemoteGuardianMismatch(row: Pick<AccountRow, 'address' | 'chain_id'> & Parameters<typeof accountContext>[0], body: unknown, onHome: readonly Address[] | null, registryOf: RemoteRegistry = defaultRemoteRegistry, owners?: readonly Address[]): string | null {
+export function preparedRemoteGuardianMismatch(row: Pick<AccountRow, 'address' | 'chain_id' | 'guardian'> & Parameters<typeof accountContext>[0], body: unknown, take: readonly Address[] | null, registryOf: RemoteRegistry = defaultRemoteRegistry, owners?: readonly Address[]): string | null {
   if (typeof body !== 'object' || body === null) return 'no body'
   const b = body as PreparedRemote
-  if (onHome === null && b.step !== 'present' && b.step !== 'blocked') return 'a transaction for guardians that were not read'
-  if (onHome?.length === 0) return 'no guardian'
-  const said = Array.isArray(b.guardians) ? (b.guardians as unknown[]) : [b.guardian]
-  const guardians = said.flatMap((g) => (typeof g === 'string' && isAddress(g, { strict: false }) ? [getAddress(g) as Address] : []))
-  if (onHome && (said.length !== onHome.length || !onHome.every((g) => guardians.some((x) => isAddressEqual(x, g))))) return 'another guardian'
+  if (take === null && b.step !== 'present' && b.step !== 'blocked') return 'a transaction for guardians that were not read'
+  if (take?.length === 0) return 'no guardian'
+  const guardians = guardiansNamed(b)
+  const exactly = (want: readonly Address[]) => guardians?.length === want.length && want.every((g) => guardians.some((x) => isAddressEqual(x, g)))
+  if (!guardians || (take && !exactly(take) && !(row.guardian && take.some((g) => isAddressEqual(g, row.guardian as Address)) && exactly([row.guardian as Address])))) return 'another guardian'
   const o = b.offer
   if (!o || typeof o.address !== 'string' || !isAddress(o.address, { strict: false }) || typeof o.chainId !== 'number' || typeof o.spec !== 'object' || o.spec === null) return 'no remote'
   const ctx = { ...accountContext(row), ...(owners?.length ? { owners: owners.map((o) => getAddress(o)) } : {}) }
@@ -409,7 +422,8 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
 
   /**
    * A 200 prepare passes only when it is exactly what was asked for. What a setup rests on (which module is on, who is on each,
-   * whether a recovery waits) is read here by two providers: the operator that says so is the one being checked. A Safe that has something
+   * whether a recovery waits), and the nonce of a setup and of a removal, is read here by two providers: the operator that says so is the
+   * one being checked. A Safe that has something
    * to sign is there: providers that find none are behind, and that is "not read", as everywhere below.
    */
   const checked = async (c: Context<AppEnv>, row: AccountRow, action: 'setup' | 'cancel' | 'remove', guardian: Address | null, p: PreparedAs, seen: SeenOnAccount = {}, beside: readonly Address[] = []) => {
@@ -423,10 +437,10 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
       parsed = null
     }
     let known = seen
-    if (action === 'setup') {
-      const read = await readGuardiansTwice(c.var.chainFetch, ownerRpcUrls(c.env, row.chain_id), row.chain_id, row.address)
+    if (action !== 'cancel') {
+      const read = await readGuardiansAtNonceTwice(c.var.chainFetch, ownerRpcUrls(c.env, row.chain_id), row.chain_id, row.address)
       if (read.kind !== 'safe') return apiError(c, 503, 'Mamoru could not read your account just now. Nothing was prepared. Try again in a minute.', 'CHAIN_UNREADABLE')
-      known = { holds: read.modules }
+      known = action === 'setup' ? { holds: read.modules, nonce: read.nonce } : { ...seen, nonce: read.nonce }
     }
     const why = preparedGuardianMismatch(row, action, guardian, parsed, known, beside)
     if (why) {
@@ -439,11 +453,13 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
   /**
    * Whether `guardian` can go from one Safe of the account: `removalVerdict`, the one rule, on the home as its operator reads it and on
    * another Safe as two providers of its network do (`statusThere`), with the owners Mamoru cannot sign with there left out of the
-   * count. The operators ask too, and count every owner: whose key each one is, only this side knows. A refusal, or the Safe it read.
+   * count. The operators ask too, and count every owner: whose key each one is, only this side knows. `asks`: nothing is prepared yet, or
+   * it is about to be sent. A refusal, or the Safe it read; `there`, what another Safe's modules hold and its nonce, of that same read.
    */
-  const removalRule = async (c: Context<AppEnv>, row: AccountRow, at: 'home' | { chainId: ChainThere; safe: unknown }, guardian: Address): Promise<Response | { safe: Address; status: DeployedStatus; owners: Address[] }> => {
-    const unread = () => apiError(c, 503, 'Mamoru could not read your account just now. Nothing was changed. Try again in a minute.', 'SIGNER_NOT_READ')
+  const removalRule = async (c: Context<AppEnv>, row: AccountRow, at: 'home' | { chainId: ChainThere; safe: unknown }, guardian: Address, asks: 'prepared' | 'sent'): Promise<Response | { safe: Address; status: DeployedStatus; owners: Address[]; there: WaysInAnswer | null }> => {
+    const unread = () => apiError(c, 503, `Mamoru could not read your account just now. Nothing was ${asks}. Try again in a minute.`, 'SIGNER_NOT_READ')
     let status: SecurityStatus | null
+    let there: WaysInAnswer | null = null
     if (at === 'home') {
       const st = await operatorCall(c, row, 'GET', 'guardian', '', true)
       if (st instanceof Response) return st
@@ -456,15 +472,19 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
       if (home.kind !== 'safe' || read.kind !== 'safe') return unread()
       const counted = await approvingThere(c.env.DB, row, read)
       if (!counted) return unread()
+      // Which of its guardians is the team's, and which one the account's own, cannot be told then.
       const teams = teamSafes(c.env)
-      const said = statusThere({ safe, chainId: at.chainId, read, onHome: home.guardians, teams: teams === 'unread' ? null : teams, going: guardian })
+      if (teams === 'unread') return unread()
+      there = read
+      const said = statusThere({ safe, chainId: at.chainId, read, onHome: home.guardians, teams, going: guardian })
       status = await statusForRules(c.env, row, { status: 200, type: 'application/json', text: JSON.stringify(said) }, counted)
     }
     if (!status || status.state !== 'deployed') return unread()
     const owners = status.owners.map((o) => getAddress(o) as Address)
     const signer = hintedOwner(await approvalsOf(c, row, 'owner'), owners) ?? address('SafeWebAuthnSharedSigner', baseRegistry)
     const verdict = removalVerdict(status, signer, { kind: 'recovery-file', address: guardian }, false)
-    return verdict.ok ? { safe: getAddress(status.safe) as Address, status, owners } : apiError(c, 409, verdict.message, verdict.code)
+    if (verdict.ok) return { safe: getAddress(status.safe) as Address, status, owners, there }
+    return apiError(c, 409, at !== 'home' && verdict.code === 'SIGNER_LAST_METHOD' ? lastMethodThere(at.chainId) : verdict.message, verdict.code)
   }
 
   /**
@@ -478,11 +498,11 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     if (!isChainThere(chainId) || (body.safe !== undefined && (typeof body.safe !== 'string' || !isAddress(body.safe, { strict: false }))) || (action === 'remove' && !guardian)) return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
     // A removal answers to the rule of the account before anything is prepared, on the Safe that was named; that it is the account's is
     // checked with the answer, as for a set-up.
-    const rule = guardian ? await removalRule(c, row, { chainId, safe: body.safe }, guardian) : null
+    const rule = guardian ? await removalRule(c, row, { chainId, safe: body.safe }, guardian, 'prepared') : null
     if (rule instanceof Response) return rule
     const safe = rule?.safe ?? body.safe
     const asked = { chainId, ...(safe !== undefined ? { safe } : {}), ...(guardian ? { guardian } : {}) }
-    const p = await operatorPrepare(c, row, action === 'setup' ? 'guardian/prepare' : 'guardian/remove/prepare', JSON.stringify(asked))
+    const p = await operatorPrepare(c, row, action === 'setup' ? 'guardian/prepare' : 'guardian/remove/prepare', JSON.stringify(asked), 'owner', rule?.owners)
     if (p.r instanceof Response) return p.r
     if (p.r.status !== 200) return pass(p.r)
     let parsed: unknown
@@ -497,18 +517,17 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     }
     const there = await safeThere(c.env.DB, row, chainId, parsed, (await ownerSetRow(c.env.DB, row))?.recorded ?? ownersOf(row), remoteRegistry)
     if (!there) return refuse('not a Safe of the account')
-    if (rule && !isAddressEqual(rule.safe, there)) return refuse('another Safe than the one that was named')
-    const read = async (chain: ChainThere | typeof BASE, address: Address) => readGuardiansTwice(c.var.chainFetch, ownerRpcUrls(c.env, chain), chain, address)
-    const [home, held] = await Promise.all([action === 'setup' ? read(BASE, row.address) : null, read(chainId, there)])
-    if ((home && home.kind !== 'safe') || held.kind !== 'safe') return apiError(c, 503, 'Mamoru could not read your account just now. Nothing was prepared. Try again in a minute.', 'CHAIN_UNREADABLE')
-    const about = { safe: there, chainId, body: parsed, there: held.modules }
-    if (guardian) {
-      const why = mismatchThere({ ...about, action: 'remove', guardian })
-      return why ? refuse(why) : pass(await answerWithCredentials(c, p.a, p.by, p.r))
+    if (safe !== undefined && !isAddressEqual(safe as Address, there)) return refuse('another Safe than the one that was named')
+    const about = { safe: there, chainId, body: parsed }
+    let why: string | null
+    if (guardian && rule?.there) why = mismatchThere({ ...about, there: rule.there.modules, nonce: rule.there.nonce, action: 'remove', guardian })
+    else {
+      const teams = teamSafes(c.env)
+      const [home, held] = await Promise.all([readGuardiansTwice(c.var.chainFetch, ownerRpcUrls(c.env, BASE), BASE, row.address), readGuardiansAtNonceTwice(c.var.chainFetch, ownerRpcUrls(c.env, chainId), chainId, there)])
+      if (home.kind !== 'safe' || held.kind !== 'safe' || teams === 'unread') return apiError(c, 503, 'Mamoru could not read your account just now. Nothing was prepared. Try again in a minute.', 'CHAIN_UNREADABLE')
+      const take = guardiansToTake(home.modules, (await teamOffered(c.env.DB, teams, row))?.address ?? null, teams)
+      why = typeof take === 'string' ? take : mismatchThere({ ...about, there: held.modules, nonce: held.nonce, action: 'setup', take, onHome: home.guardians })
     }
-    const teams = teamSafes(c.env)
-    const take = home ? guardiansToTake(home.modules, (await teamOffered(c.env.DB, teams, row))?.address ?? null, teams === 'unread' ? null : teams) : 'no home'
-    const why = typeof take === 'string' ? take : mismatchThere({ ...about, action: 'setup', take, onHome: home?.guardians ?? [] })
     return why ? refuse(why) : pass(await answerWithCredentials(c, p.a, p.by, p.r))
   }
 
@@ -782,16 +801,37 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     } catch {
       parsed = null
     }
-    // Only for something to sign: the panel asks this while nothing is left to do there too.
-    const home = (parsed as { tx?: unknown } | null)?.tx === undefined ? null : await readGuardiansTwice(c.var.chainFetch, ownerRpcUrls(c.env, BASE), BASE, row.address)
-    if (home && home.kind !== 'safe') return apiError(c, 503, 'Mamoru could not read your account just now. Nothing was prepared. Try again in a minute.', 'CHAIN_UNREADABLE')
-    const why = preparedRemoteGuardianMismatch(row, parsed, home && home.guardians, remoteRegistry, owners)
-    if (why) {
+    const unread = () => apiError(c, 503, 'Mamoru could not read your account just now. Nothing was prepared. Try again in a minute.', 'CHAIN_UNREADABLE')
+    const refuse = (why: string) => {
       console.error(`guardian remote prepare refused for ${row.account_key}: ${why}`)
       return apiError(c, 502, 'Mamoru could not confirm what you are about to approve. Nothing was signed.', 'BUILD_MISMATCH')
     }
+    // Only for something to sign: the panel asks this while nothing is left to do there too.
+    let take: Address[] | string | null = null
+    if ((parsed as { tx?: unknown } | null)?.tx !== undefined) {
+      // V4 on Base has that Safe on its list from a call of the home itself, so the home is there: providers that find none are behind.
+      const home = await readGuardiansTwice(c.var.chainFetch, ownerRpcUrls(c.env, BASE), BASE, row.address)
+      if (home.kind !== 'safe') return unread()
+      const created = (row.guardian ?? null) as Address | null
+      const ofCreation = (list: readonly Address[] | null) => !!created && list?.length === 1 && isAddressEqual(list[0]!, created)
+      // Taken off since, which is no fault of anybody's: the operator learns it with its next look.
+      if (!home.guardians.length || (ofCreation(guardiansNamed(parsed as PreparedRemote)) && !home.guardians.some((g) => isAddressEqual(g, created!)))) return apiError(c, 409, 'Your recovery file is not on your account on Base any more, so it is not set up on another network. Set up a new one on Base first.', 'GUARDIAN_LEFT_HOME')
+      const teams = teamSafes(c.env)
+      // With the file of the creation alone on the home there is nobody to take for the team's.
+      if (teams === 'unread' && !ofCreation(home.guardians)) return unread()
+      take = guardiansToTake(home.modules, (await teamOffered(c.env.DB, teams, row))?.address ?? null, teams === 'unread' ? null : teams)
+      if (typeof take === 'string') return refuse(take)
+    }
+    const why = preparedRemoteGuardianMismatch(row, parsed, take, remoteRegistry, owners)
+    if (why) return refuse(why)
     // otto/mamoru#613: the operator does not look at the key here, so the Worker reads who approves on the remote itself.
-    const { tx, chainId, remote } = parsed as PreparedRemote & { chainId: number; remote: Address }
+    const { tx, chainId, remote, step } = parsed as PreparedRemote & { chainId: number; remote: Address }
+    // One that is there: its nonce, as for any other set-up.
+    if (step === 'setup') {
+      const there = await readGuardiansAtNonceTwice(c.var.chainFetch, ownerRpcUrls(c.env, chainId), chainId, getAddress(remote) as Address)
+      if (there.kind !== 'safe') return unread()
+      if (preparedTx(tx)?.nonce !== there.nonce) return refuse('another nonce')
+    }
     if (!a || !tx) return pass(r)
     const credentialIds = await credentialsOnRemote(c, a, row, chainId, remote, owners)
     return credentialIds instanceof Response ? credentialIds : pass({ ...r, text: JSON.stringify({ ...(parsed as object), credentialIds }) })
@@ -799,14 +839,16 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
 
   /**
    * The Safe signature the V4 remote will check when it is created: as it came, or made of the browser's assertion (over `safeTxHash`) and
-   * of which signer of that Safe the named passkey is, which only this side knows. A wrong one is refused by the chain. Null: neither.
+   * of which signer of that Safe the named passkey is, which only this side knows. A wrong one is refused by the chain. Null: neither; a
+   * passkey that does not approve is told as everywhere else.
    */
-  const signatureThere = async (c: Context<AppEnv>, row: AccountRow, b: Record<string, unknown>): Promise<Hex | null> => {
-    if (typeof b.signature === 'string' && /^0x[0-9a-fA-F]{130,4096}$/.test(b.signature)) return b.signature as Hex
+  const signatureThere = async (c: Context<AppEnv>, row: AccountRow, b: Record<string, unknown>): Promise<Hex | Response | null> => {
+    if (b.authenticatorData === undefined) return typeof b.signature === 'string' && /^0x[0-9a-fA-F]{130,4096}$/.test(b.signature) ? (b.signature as Hex) : null
     if (typeof b.safeTxHash !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(b.safeTxHash) || ![b.authenticatorData, b.clientDataJSON, b.signature].every((x) => typeof x === 'string')) return null
     const creation = proofKey({ x: row.passkey_x, y: row.passkey_y })
     const approver = approverNamed(c, await approvalsOf(c, row, 'owner'), b.credentialId)
-    if (!creation || approver instanceof Response) return null
+    if (approver instanceof Response) return approver
+    if (!creation) return null
     try {
       const owners = (await ownerSetRow(c.env.DB, row))?.recorded ?? ownersOf(row)
       const signer = approvingSigner(creation, approver ? proofKey(approver) : null, owners.map((o) => getAddress(o) as Address), monadRegistry)
@@ -823,6 +865,7 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     const body = await readJson(c)
     if (body instanceof Response) return body
     const signature = await signatureThere(c, row, body)
+    if (signature instanceof Response) return signature
     if (!signature) return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
     const r = await operatorSend(c, row, 'guardian/remote', JSON.stringify({ signature }), body.credentialId)
     return r instanceof Response ? r : pass(r)
@@ -872,7 +915,7 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     if (body.chainId !== undefined && body.chainId !== BASE) return preparedThere(c, row, 'remove', body)
     if (typeof body.guardian !== 'string' || !isAddress(body.guardian, { strict: false })) return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
     const guardian = getAddress(body.guardian) as Address
-    const rule = await removalRule(c, row, 'home', guardian)
+    const rule = await removalRule(c, row, 'home', guardian, 'prepared')
     if (rule instanceof Response) return rule
     const { status, owners } = rule
     return checked(c, row, 'remove', guardian, await operatorPrepare(c, row, 'guardian/remove/prepare', JSON.stringify({ guardian }), 'owner', owners), { module: (status.module === null ? recoveryModule(baseRegistry) : preparedModule(status.module, baseRegistry)) ?? undefined, guardians: status.guardians.map((g) => getAddress(g) as Address) })
@@ -891,7 +934,7 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     if (there || body.guardian !== undefined) {
       if ((there && !isChainThere(chainId)) || typeof body.guardian !== 'string' || !isAddress(body.guardian, { strict: false })) return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
       const guardian = getAddress(body.guardian) as Address
-      const rule = await removalRule(c, row, isChainThere(chainId) ? { chainId, safe: body.safe } : 'home', guardian)
+      const rule = await removalRule(c, row, isChainThere(chainId) ? { chainId, safe: body.safe } : 'home', guardian, 'sent')
       if (rule instanceof Response) return rule
       named = { guardian, ...(there ? { safe: rule.safe } : {}) }
     }

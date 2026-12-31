@@ -3841,12 +3841,15 @@ export class Operator {
   }
 
   /**
-   * The account as a removal takes it. A guardian nobody knows is no way back; the file that is being taken off every Safe is still
-   * one of those that hold it (RC-14). On Monad (`remote`) no guardian is on record, so none is told from another.
+   * The account as a removal takes it. A guardian nobody knows is no way back, and neither is one that the home does not hold any more: it
+   * goes from every Safe (RC-14), and until it is off one, whoever has it can still recover that one. On Monad (`remote`) no guardian is on
+   * record: what this operator reads of the home tells them apart, and while that is not read each of them counts.
    */
-  private removing(acc: AccountState, live: LiveAccount, target: 'home' | 'sibling' | 'remote'): GuardianAccount {
-    const found = this.foundOn(acc)
-    return { accountKey: acc.accountKey, safe: live.safe, webauthn: live.webauthn, approver: live.approver, ...(target === 'remote' ? {} : { found: (g: string) => found(g) && !(target === 'sibling' && this.wasFile(acc, g)) }) }
+  private async removing(acc: AccountState, live: LiveAccount, target: 'home' | 'sibling' | 'remote'): Promise<GuardianAccount> {
+    const home = target === 'remote' ? await this.homeFromHere(acc).catch(() => null) : null
+    const held = home?.kind === 'safe' && home.recoveryModulesOn.length < 2 ? inPower(home) : null
+    const found = target === 'remote' ? (g: string) => !!held && !this.isTeam(g) && !held.some((h) => isAddressEqual(h as Address, g as Address)) : this.foundOn(acc)
+    return { accountKey: acc.accountKey, safe: live.safe, webauthn: live.webauthn, approver: live.approver, found }
   }
 
   private guardianRelay(): GuardianRelay {
@@ -4190,7 +4193,7 @@ export class Operator {
         const stop = this.guardianFollowStop(acc)
         if (stop) throw new HttpError(409, stop.code, stop.message)
       }
-      const done = action === 'remove' ? await sent(this.removing(acc, live, target), stopped, still) : await this.followNow(acc, live, target, body, relay, stopped, still, sent)
+      const done = action === 'remove' ? await sent(await this.removing(acc, live, target), stopped, still) : await this.followNow(acc, live, target, body, relay, stopped, still, sent)
       // Of this Safe alone: the account's record is about its home.
       if (done.status.state === 'deployed' && this.noteFiles(acc, chainId, live.safe, done.status.guardians, { whole: done.status.modulesNotRead === undefined, off: !done.status.moduleEnabled })) this.saveRecord(acc)
       console.log(`[guardian] ${acc.accountKey.slice(0, 8)} ${live.safe} on ${done.chainId} guardian ${action === 'setup' ? 'set' : 'removed'}${done.txHash ? ` tx ${done.txHash}` : ''}`)
@@ -4296,7 +4299,7 @@ export class Operator {
     if (target === 'monad') return this.guardianOnMonad(acc, ctx.approver, 'remove/prepare', { safe: body.safe, guardian: body.guardian })
     const gate = target === 'home' ? this.guardianRemoveGate(acc, body?.guardian) : await this.guardianFollowGate(acc, target)
     if (gate) throw new HttpError(409, gate.code, gate.message)
-    return this.guardianRelayOf(target).prepareRemove(this.removing(acc, live, target), body).catch((e) => this.backupRefusal(e))
+    return this.guardianRelayOf(target).prepareRemove(await this.removing(acc, live, target), body).catch((e) => this.backupRefusal(e))
   }
 
   /** otto/mamoru#594: POST guardian/remove. Under the owner-set lock, the gate asked again before the send. */
@@ -4319,7 +4322,7 @@ export class Operator {
         this.keep(acc, () => !!guardian && this.noteFiles(acc, this.cfg.chainId, live.safe, [guardian]))
         this.removalSent(acc, this.cfg.chainId, guardian, nonce)
       }
-      done = await this.guardianRelay().submit(this.removing(acc, live, 'home'), 'remove', body, onSend).catch((e) => this.backupRefusal(e))
+      done = await this.guardianRelay().submit(await this.removing(acc, live, 'home'), 'remove', body, onSend).catch((e) => this.backupRefusal(e))
       // The record follows the chain: no guardian left there, none recorded here, and the one that stays when one does (recordGuardian).
       const none = done.status.state === 'deployed' ? !done.status.guardians.length : done.remaining === '0'
       if (!this.everySafe && none && acc.guardian) {

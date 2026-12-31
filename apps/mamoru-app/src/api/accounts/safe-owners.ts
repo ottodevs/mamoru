@@ -119,6 +119,31 @@ export function readGuardiansTwice(fetcher: ChainFetch, urls: readonly string[],
   )
 }
 
+/** The same with the nonce its next transaction spends, of the same block: for what a passkey is about to sign for it. */
+export type GuardiansAtNonce = (Extract<GuardiansAnswer, { kind: 'safe' }> & { nonce: bigint }) | Extract<GuardiansAnswer, { kind: 'none' }>
+
+/** otto/mamoru#613: readGuardiansTwice, and unread too while the two do not say the same nonce. */
+export function readGuardiansAtNonceTwice(fetcher: ChainFetch, urls: readonly string[], chainId: number, safe: Address): Promise<GuardiansAtNonce | Unread<GuardiansAtNonce>> {
+  return saidTwice<GuardiansAtNonce>(
+    'guardians',
+    urls,
+    chainId,
+    async (url) => {
+      const { block, said } = await atOnce(fetcher, url, chainId, [nonceAsked(safe), ...modulesAsked(chainId, safe)])
+      const held = modulesSaid(chainId, said.slice(1), block)
+      return held.kind === 'none' ? held : { ...held, nonce: nonceSaid(said[0]!) }
+    },
+    0,
+  )
+}
+
+const nonceAsked = (safe: Address): Asked => ({ target: safe, callData: encodeFunctionData({ abi: safeAbi, functionName: 'nonce' }) })
+
+function nonceSaid(said: Said[number]): bigint {
+  if (!said.success || said.returnData === '0x') throw new ReadError('no nonce there')
+  return decodeFunctionResult({ abi: safeAbi, functionName: 'nonce', data: said.returnData }) as bigint
+}
+
 const modulesOf = (chainId: number) => recoveryModules(registryFor(chainId)).map((m) => m.address)
 
 const modulesAsked = (chainId: number, safe: Address): Asked[] =>
@@ -143,21 +168,21 @@ function modulesSaid(chainId: number, said: Said, block: number): GuardiansAnswe
   return { kind: 'safe', guardians: guardiansOn(modules), modules, block }
 }
 
-/** A Safe's ways in, all of one block: its owners, how many have to sign, whether a second passkey can sign there, and what its recovery modules hold. */
-export type WaysInAnswer = { kind: 'safe'; owners: Address[]; threshold: bigint; guardians: Address[]; modules: ModuleHolds[]; factory: boolean; block: number }
+/** A Safe's ways in, all of one block: its owners, how many have to sign, whether a second passkey can sign there, and what its recovery modules hold; with the nonce its next transaction spends. */
+export type WaysInAnswer = { kind: 'safe'; owners: Address[]; threshold: bigint; nonce: bigint; guardians: Address[]; modules: ModuleHolds[]; factory: boolean; block: number }
 
 /** otto/mamoru#613: the ways in of `safe` now, as readOwnersTwice reads its owners: unread too when there is no Safe there. For the rule of what can be taken off it. */
 export function readWaysInTwice(fetcher: ChainFetch, urls: readonly string[], chainId: number, safe: Address): Promise<WaysInAnswer | Unread<WaysInAnswer>> {
-  const asked = [{ target: safe, callData: encodeFunctionData({ abi: safeAbi, functionName: 'getThreshold' }) }, ...ownersAsked(safe), ...modulesAsked(chainId, safe)]
+  const asked = [{ target: safe, callData: encodeFunctionData({ abi: safeAbi, functionName: 'getThreshold' }) }, nonceAsked(safe), ...ownersAsked(safe), ...modulesAsked(chainId, safe)]
   return saidTwice<WaysInAnswer>(
     'ways in',
     urls,
     chainId,
     async (url) => {
       const { block, said } = await atOnce(fetcher, url, chainId, asked)
-      const [threshold, owners, held] = [said[0]!, ownersSaid(said.slice(1, 3), block), modulesSaid(chainId, said.slice(3), block)]
+      const [threshold, owners, held] = [said[0]!, ownersSaid(said.slice(2, 4), block), modulesSaid(chainId, said.slice(4), block)]
       if (owners.kind === 'none' || held.kind === 'none' || !threshold.success || threshold.returnData === '0x') throw new ReadError('no owners there')
-      return { ...owners, guardians: held.guardians, modules: held.modules, threshold: decodeFunctionResult({ abi: safeAbi, functionName: 'getThreshold', data: threshold.returnData }) as bigint }
+      return { ...owners, guardians: held.guardians, modules: held.modules, nonce: nonceSaid(said[1]!), threshold: decodeFunctionResult({ abi: safeAbi, functionName: 'getThreshold', data: threshold.returnData }) as bigint }
     },
     0,
   )
