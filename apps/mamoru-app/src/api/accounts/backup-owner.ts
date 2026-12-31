@@ -1,7 +1,7 @@
 import { Hono, type Context } from 'hono'
 import { decodeFunctionResult, encodeFunctionData, getAddress, isAddress, isAddressEqual, zeroAddress, type Hex } from 'viem'
 import type { Address } from '@mamoru/domain'
-import { addOwnerTx, backupOwnerChallenge, BackupOwnerError, followerState, isAddOwnerOnly, ownersAfterAdd, prevOwnerOf, removeOwnerTx, safeTxHashOf, sameOwners, SENTINEL, verifyBackupProof, type BackupProof, type FollowerState } from '@mamoru/account/backup-owner'
+import { addOwnerTx, backupOwnerChallenge, BackupOwnerError, followerState, isAddOwnerOnly, ownersAfterAdd, ownersAfterRemove, prevOwnerOf, removeOwnerTx, safeTxHashOf, sameOwners, SENTINEL, verifyBackupProof, type BackupProof, type FollowerState } from '@mamoru/account/backup-owner'
 import { isV4RemoteSpec, remoteAccountKey } from '@mamoru/account/remote'
 import { passkeyOwner, proofKey } from '@mamoru/account/passkey-owner'
 import { address, baseRegistry, safeAbi } from '@mamoru/registry'
@@ -13,7 +13,7 @@ import { BASE, chainReady, ownedSleeve } from '../sleeves.ts'
 import { FUNDING_RPC_TIMEOUT_MS, fundingRpcUrls, ReadError, rpc, rpcQuantity } from './chain-funding.ts'
 import { MAX_PROVIDERS, type ChainFetch } from './other-chains.ts'
 import { ownerRpcUrls } from './safe-owners.ts'
-import { answerWithCredentials, approvalsOf, approverNamed, approverOfRemoval, approvingPasskeys, hintedOwner, ownerThatSigned, prepareFor, removesItself, withCredentials, withoutOwner, type Approvals, type ApproverKey } from './approver.ts'
+import { answerWithCredentials, approvalsOf, approverNamed, approverOfRemoval, approvingPasskeys, credentialsOn, hintedOwner, ownerThatSigned, prepareFor, removesItself, withCredentials, withoutOwner, type Approvals, type ApproverKey } from './approver.ts'
 import { confirmedOwners, ownerSetRow, readSafeOwners, settleOwnerSet } from './owner-set.ts'
 import { ownersOf, type AccountRow } from './store.ts'
 import { homeNow, preparedRemoveMismatch, recordRemoval, removalOf, settleRemoval } from './owner-removal.ts'
@@ -145,6 +145,37 @@ const IN_FLIGHT: ReadonlySet<string> = new Set(['BACKUP_PENDING', 'BACKUP_BUSY']
  * approved again. More than the operator can take to answer: by then it either has it in flight, and refuses, or never had it.
  */
 export const FOLLOW_AGAIN_MS = 5 * 60_000
+
+/** Spec 024 (otto/mamoru#676): the change of the home on another Safe of the account, to approve before the home has it. No prepare id: no operator prepared it. */
+export type NextApproval = { chainId: number; network: string; prepared: { safe: Address; chainId: number; safeTxHash: Hex; tx: { to: Address; value: '0'; data: Hex; operation: 0; nonce: string }; backup: Address; owners: Address[]; expectedOwners: Address[]; expiresAt: string; op?: 'remove'; prev?: Address; credentialIds?: string[] } }
+/** The approval of one, as it comes with the approval of the home's own. */
+export type SignedNext = { chainId: number; authenticatorData: string; clientDataJSON: string; signature: string; credentialId?: string }
+
+/** `next` of a submit; null when it is not what the app sends: nothing is sent then. At most one per network. */
+export function signedNext(v: unknown): SignedNext[] | null {
+  if (v === undefined) return []
+  if (!Array.isArray(v) || v.length > 2) return null
+  const out: SignedNext[] = []
+  for (const n of v as (Record<string, unknown> | null)[]) {
+    if (typeof n !== 'object' || n === null) return null
+    const { chainId, authenticatorData, clientDataJSON, signature, credentialId } = n
+    if ((chainId !== MONAD && chainId !== ETHEREUM) || out.some((o) => o.chainId === chainId)) return null
+    if (typeof authenticatorData !== 'string' || typeof clientDataJSON !== 'string' || typeof signature !== 'string' || (credentialId !== undefined && typeof credentialId !== 'string')) return null
+    out.push({ chainId, authenticatorData, clientDataJSON, signature, ...(credentialId !== undefined ? { credentialId } : {}) })
+  }
+  return out
+}
+
+/** An operator's 200 with `next` beside what it says; anything that is not an object passes as it came. */
+function withNext<R extends { status: number; text: string }>(r: R, next: readonly unknown[]): R {
+  if (r.status !== 200 || !next.length) return r
+  try {
+    const v = JSON.parse(r.text) as unknown
+    return typeof v === 'object' && v !== null && !Array.isArray(v) ? { ...r, text: JSON.stringify({ ...v, next }) } : r
+  } catch {
+    return r
+  }
+}
 
 /** A following Safe as the Worker reads it: deployed with these owners and this nonce, no code at the address, or not read. */
 export type FollowerRead = { kind: 'safe'; owners: Address[]; nonce: bigint } | { kind: 'none' } | { kind: 'unread' }
@@ -429,9 +460,17 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
    * account's other Safes is behind the home, holds other owners, or cannot be read (fail closed).
    */
   const followersBlock = async (c: Context<AppEnv>, home: AccountRow, owners: readonly Address[]): Promise<Response | null> => {
+    const synced = await followersInSync(c, home, owners)
+    return synced instanceof Response ? synced : null
+  }
+
+  /** The same rule (followersBlock), answering the account's other Safes as they were read: every one of them holds the home's set now. */
+  const followersInSync = async (c: Context<AppEnv>, home: AccountRow, owners: readonly Address[]): Promise<Follower[] | Response> => {
     const open = await activeHolds(c, home)
     if (open.length) return apiError(c, 409, `Finish adding your last signer on ${NETWORK[open[0]!.chain_id] ?? 'your other network'} first.`, 'BACKUP_FOLLOW_PENDING')
+    const synced: Follower[] = []
     for (const f of await followers(c, home, owners)) {
+      if (f.state.state === 'in-sync') synced.push(f)
       if (f.state.state === 'in-sync' || f.state.state === 'not-deployed') continue
       if (f.state.state === 'behind') return apiError(c, 409, `Finish adding your last signer on ${NETWORK[f.chainId]} first.`, 'BACKUP_FOLLOWERS_BEHIND')
       if (f.state.state === 'behind-remove') return apiError(c, 409, `Finish removing your last signer on ${NETWORK[f.chainId]} first.`, 'BACKUP_FOLLOWERS_BEHIND')
@@ -441,7 +480,83 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
       }
       return apiError(c, 503, `Mamoru could not read your account on ${NETWORK[f.chainId]} just now. Nothing was prepared. Try again in a minute.`, 'BACKUP_FOLLOWER_UNAVAILABLE')
     }
-    return null
+    return synced
+  }
+
+  /**
+   * Spec 024 (otto/mamoru#676): the same change on each of the account's other Safes, to be approved right after the one on
+   * Base and before Base has it. Built here from the Worker's own read of that Safe (`synced`: it holds the home's set, so it
+   * ends with the home's next one): no operator is asked and no hold is taken. A Safe with nobody to approve is left out, and
+   * so are all of them when this fails: they are then approved after Base, one by one, as without this.
+   */
+  const nextApprovals = async (c: Context<AppEnv>, change: { op: 'add' | 'remove'; owner: Address }, synced: readonly Follower[], expiresAt: unknown): Promise<NextApproval[]> => {
+    const { op, owner } = change
+    const one = async ({ chainId, row, read }: Follower): Promise<NextApproval | null> => {
+      if (read.kind !== 'safe' || typeof expiresAt !== 'string') return null
+      const safe = getAddress(row.address) as Address
+      const prev = op === 'remove' ? prevOwnerOf(read.owners, owner) : null
+      if (op === 'remove' && !prev) return null
+      const tx = prev ? removeOwnerTx(safe, prev, owner, read.nonce) : addOwnerTx(safe, owner, read.nonce)
+      const every = await approvalsOf(c, row, 'owner')
+      const a = op === 'remove' ? withoutOwner(every, read.owners, owner) : every
+      const credentialIds = a ? await credentialsOn(c, a, chainId, safe) : undefined
+      if (credentialIds && !credentialIds.length) return null
+      return {
+        chainId,
+        network: NETWORK[chainId]!,
+        prepared: {
+          safe,
+          chainId,
+          safeTxHash: safeTxHashOf(safe, chainId, tx),
+          tx: { to: tx.to, value: '0', data: tx.data, operation: 0, nonce: tx.nonce.toString() },
+          backup: owner,
+          owners: [...read.owners],
+          expectedOwners: prev ? ownersAfterRemove(read.owners, owner) : ownersAfterAdd(read.owners, owner),
+          expiresAt,
+          ...(prev ? { op: 'remove' as const, prev } : {}),
+          ...(credentialIds ? { credentialIds } : {}),
+        },
+      }
+    }
+    try {
+      return (await Promise.all(synced.map(one))).filter((n) => n !== null)
+    } catch (e) {
+      console.error(`backup-owner next approvals for ${change.op} not built: ${e instanceof Error ? e.message : String(e)}`)
+      return []
+    }
+  }
+
+  /**
+   * Spec 024: the change is on Base by the Worker's own read, so the approvals that came with it go on, each by the same steps
+   * as one given now (`follow`, then `followSubmit`), and only when what is prepared now is what was signed. After the answer:
+   * what does not end here is ended by the browser, which has its own copy, or is asked for again.
+   */
+  const goOn = (c: Context<AppEnv>, row: AccountRow, next: readonly SignedNext[]): void => {
+    const one = async (n: SignedNext): Promise<void> => {
+      const said = (what: string) => console.log(`[backup-owner] ${row.account_key}: the approval given for ${n.chainId} with the one on Base: ${what}`)
+      try {
+        const r = await follow(c, row, n.chainId)
+        const f = (await r.json()) as { state?: string; code?: string; prepared?: { prepareId: string; safeTxHash: Hex } }
+        if (f.state !== 'sign' || !f.prepared) return said(`not sent, ${f.state ?? f.code ?? r.status}`)
+        if (!approvesHash(n.clientDataJSON, f.prepared.safeTxHash)) return said('not sent, that Safe has another transaction to approve now')
+        const s = await followApproved(c, row, n.chainId, { ...n, prepareId: f.prepared.prepareId })
+        const done = (await s.json()) as { state?: string; code?: string }
+        said(done.state ?? done.code ?? String(s.status))
+      } catch (e) {
+        said(`failed, ${e instanceof Error ? e.message : String(e)}`)
+      }
+    }
+    goesOn(c, Promise.all(next.map(one)))
+  }
+
+  /** `work` goes on when the person leaves: a phone that locks while Base confirms cuts the request, and what follows with it. */
+  const goesOn = <T>(c: Context<AppEnv>, work: Promise<T>): Promise<T> => {
+    try {
+      c.executionCtx.waitUntil(work.then(() => {}, () => {}))
+    } catch {
+      // No ExecutionContext in this runtime (e.g. tests): it runs detached.
+    }
+    return work
   }
 
   /**
@@ -561,8 +676,8 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
       return apiError(c, 503, 'Mamoru could not confirm the owners of your account just now. Nothing was prepared. Try again in a minute.', 'BACKUP_OWNERS_UNSETTLED')
     }
     // otto/mamoru#508: never a new owner on Base while the Safe on Monad is behind it (the operator checks Ethereum itself).
-    const behind = await followersBlock(c, row, settled.owners ?? ownersOf(row))
-    if (behind) return behind
+    const synced = await followersInSync(c, row, settled.owners ?? ownersOf(row))
+    if (synced instanceof Response) return synced
     const forwarded = JSON.stringify({
       backup,
       proof: { kind: proof.kind, address: backup, message: proof.message, signature: proof.signature, ...(key ? { passkey: { x: hex32(key.x), y: hex32(key.y) } } : {}) },
@@ -572,6 +687,7 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     const a = await approvalsOf(c, row, 'owner')
     const { r, by } = await operatorPrepare(c, a, row, forwarded)
     if (r instanceof Response) return r
+    let next: NextApproval[] = []
     if (r.status === 200) {
       let parsed: unknown
       try {
@@ -609,8 +725,9 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
         return apiError(c, 409, 'Your account changed just now. Nothing was prepared. Try again.', 'BACKUP_OWNERS_UNSETTLED')
       }
       await recordProvenSigner(db, row.account_key, backup, ch.kind, at)
+      next = await nextApprovals(c, { op: 'add', owner: backup }, synced, (parsed as { expiresAt?: unknown }).expiresAt)
     }
-    return pass(await answerWithCredentials(c, a, by, r))
+    return pass(withNext(await answerWithCredentials(c, a, by, r), next))
   })
 
   routes.post('/:accountKey/backup-owner', async (c) => {
@@ -618,6 +735,13 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     if (row instanceof Response) return row
     const body = await readJson(c)
     if (body instanceof Response) return body
+    const next = signedNext(body.next)
+    if (!next) return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
+    return goesOn(c, addOnHome(c, row, body, next))
+  })
+
+  /** The approved add on Base, recorded once the Worker reads it there, and then the approvals that came with it (`next`). */
+  const addOnHome = async (c: Context<AppEnv>, row: AccountRow, body: Record<string, unknown>, next: readonly SignedNext[]): Promise<Response> => {
     // otto/mamoru#539: the operator sends only the add of the backup named here (the last prepare this Worker named). A
     // prepare it refused to name stays held at the operator; its add is not sent. The caller's own field is never trusted.
     const named = await ownerSetRow(c.env.DB, row)
@@ -642,8 +766,10 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     }
     const approver = approverNamed(c, await approvalsOf(c, row, 'owner'), body.credentialId)
     if (approver instanceof Response) return approver
-    const r = await operatorPost(c, row, 'backup-owner', JSON.stringify({ ...body, namedRemove: undefined, namedBackup: named.backup }), lost, approver)
+    const r = await operatorPost(c, row, 'backup-owner', JSON.stringify({ ...body, next: undefined, namedRemove: undefined, namedBackup: named.backup }), lost, approver)
     if (r instanceof Response) return r
+    // Spec 024: the approvals for the other networks go on only once the Worker itself read the change on Base and recorded it.
+    let onBase = false
     if (r.status === 200) {
       try {
         const done = JSON.parse(r.text) as { state?: unknown; safe?: unknown; backup?: unknown; owners?: unknown; txHash?: unknown }
@@ -669,6 +795,7 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
             await c.env.DB.prepare('UPDATE account_owner_sets SET owners_json = ?, home_tx = COALESCE(?, home_tx), updated_at = ? WHERE account_key = ? AND backup = ?')
               .bind(JSON.stringify(verdict.record), typeof done.txHash === 'string' ? done.txHash : null, at, row.account_key, set.backup)
               .run()
+            onBase = true
           }
         }
       } catch (e) {
@@ -676,8 +803,10 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
         console.error(`backup-owner owner set not recorded for ${row.account_key}: ${e instanceof Error ? e.message : String(e)}`)
       }
     }
-    return pass(r)
-  })
+    if (!onBase || !next.length) return pass(r)
+    goOn(c, row, next)
+    return pass(withNext(r, next.map((n) => n.chainId)))
+  }
 
   /**
    * otto/mamoru#675: where the last signer change of the account stands, for the steps the app shows of it: the other
@@ -732,7 +861,10 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     const body = await readJson(c)
     if (body instanceof Response) return body
     const chainId = followChain(body.chainId)
-    if (!chainId) return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
+    return chainId ? follow(c, row, chainId) : apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
+  })
+
+  const follow = async (c: Context<AppEnv>, row: AccountRow, chainId: number): Promise<Response> => {
     const home = await homeSet(c, row)
     if (home instanceof Response) return home
     const answer = (state: 'none' | 'pending') => c.json({ state, chainId }, 200, { 'cache-control': 'no-store' })
@@ -801,7 +933,7 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
       .first<{ prepare_id: string }>()
     if (!took) return answer('pending')
     return c.json({ state: 'sign', chainId, network: NETWORK[chainId], prepared: await withCredentials(c, a, by, parsed) }, 200, { 'cache-control': 'no-store' })
-  })
+  }
 
   /**
    * otto/mamoru#508, #594: the passkey's approval of a follower change, sent by the operator of that chain, for the signer that
@@ -814,7 +946,25 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     const body = await readJson(c)
     if (body instanceof Response) return body
     const chainId = followChain(body.chainId)
-    if (!chainId) return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
+    return chainId ? followApproved(c, row, chainId, body) : apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
+  })
+
+  /**
+   * Spec 024 AR-14: two prepares of the same change that cross on their way (the panel and the Worker, or two panels) can leave
+   * here the id of one that the operator no longer has. It then says so before it sends anything, and what was signed is the
+   * transaction, not that id: the same one is prepared again and sent, once, with the approval that was given.
+   */
+  const followApproved = async (c: Context<AppEnv>, row: AccountRow, chainId: number, body: Record<string, unknown>): Promise<Response> => {
+    const first = await followSubmit(c, row, chainId, body)
+    if (first.status !== 404 || ((await first.clone().json().catch(() => null)) as { code?: unknown } | null)?.code !== 'PREPARE_NOT_FOUND') return first
+    const again = (await (await follow(c, row, chainId)).json().catch(() => null)) as { state?: string; code?: string; prepared?: { prepareId: string; safeTxHash: Hex } } | null
+    // The operator does not have it because it took it and sent it: that is waited for, not refused, and nothing is sent again.
+    if (again?.state === 'in-sync' || again?.state === 'pending' || again?.code === 'BACKUP_PENDING') return c.json({ state: 'pending', chainId }, 200, { 'cache-control': 'no-store' })
+    const p = again?.prepared
+    return p && approvesHash(body.clientDataJSON, p.safeTxHash) ? followSubmit(c, row, chainId, { ...body, prepareId: p.prepareId }) : first
+  }
+
+  const followSubmit = async (c: Context<AppEnv>, row: AccountRow, chainId: number, body: Record<string, unknown>): Promise<Response> => {
     // The approval is for the hold the Worker took at its prepare, and that Safe is still at that nonce, one change behind.
     const hold = await holdOf(c, row, chainId)
     if (!hold || hold.state !== 'prepared' || !isPrepareId(body.prepareId)) return unknownApproval(c)
@@ -842,7 +992,7 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     if (approver instanceof Response) return approver
     const forwarded = { authenticatorData, clientDataJSON, signature, ...(change.op === 'add' ? { namedBackup: change.owner } : { namedRemove: change.owner }), ...(chainId === ETHEREUM ? { chainId } : {}) }
     return sendFollow(c, row, chainId, hold, f.row, forwarded, home.owners, change.owner, approver)
-  })
+  }
 
   const unknownApproval = (c: Context<AppEnv>): Response => apiError(c, 409, 'That approval is not known. Nothing was sent. Start again.', 'BACKUP_NOT_NAMED')
 
@@ -943,8 +1093,8 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     const signer = hintedOwner(every, base) ?? shared
     const a = withoutOwner(every, base, owner)
     if (isAddressEqual(owner, signer) || a?.passkeys.length === 0) return removesItself(c)
-    const behind = await followersBlock(c, row, base)
-    if (behind) return behind
+    const synced = await followersInSync(c, row, base)
+    if (synced instanceof Response) return synced
     const st = await operatorGet(c, row, 'guardian')
     if (st instanceof Response) return st
     const status = await statusForRules(c.env, row, st, (await approvingPasskeys(c, row))?.counted)
@@ -974,7 +1124,8 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
        ON CONFLICT(account_key) DO UPDATE SET owner = excluded.owner, owners_before = excluded.owners_before, state = 'named', home_tx = NULL, named_at = excluded.named_at, updated_at = excluded.updated_at`,
     ).bind(row.account_key, owner, JSON.stringify(base), at, at)
     await (kept.length ? c.env.DB.batch([name, ...kept]) : name.run())
-    return pass(await answerWithCredentials(c, a, by, r))
+    const next = await nextApprovals(c, { op: 'remove', owner }, synced, (parsed as { expiresAt?: unknown }).expiresAt)
+    return pass(withNext(await answerWithCredentials(c, a, by, r), next))
   })
 
   /** otto/mamoru#594: the passkey's approval of the named removal; recorded once the Worker's own read of the home shows it. */
@@ -983,6 +1134,13 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     if (row instanceof Response) return row
     const body = await readJson(c)
     if (body instanceof Response) return body
+    const next = signedNext(body.next)
+    if (!next) return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
+    return goesOn(c, removeOnHome(c, row, body, next))
+  })
+
+  /** The approved removal on Base, recorded once the Worker reads it there, and then the approvals that came with it (`next`). */
+  const removeOnHome = async (c: Context<AppEnv>, row: AccountRow, body: Record<string, unknown>, next: readonly SignedNext[]): Promise<Response> => {
     const named = await removalOf(c.env.DB, row.account_key)
     if (!named || named.state !== 'named') return apiError(c, 409, 'This removal is not the one your account is making now. Nothing was sent. Start again.', 'BACKUP_NOT_NAMED')
     const behind = await followersBlock(c, row, named.before)
@@ -998,6 +1156,7 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     if (approver instanceof Response) return approver
     const r = await operatorPost(c, row, 'backup-owner', JSON.stringify({ prepareId, authenticatorData, clientDataJSON, signature, namedRemove: named.owner }), lost, approver)
     if (r instanceof Response) return r
+    let onBase = false
     if (r.status === 200) {
       const home = await homeNow(c.env, chainFetch, row).catch((e) => {
         console.error('home owners not read', e instanceof Error ? e.message : String(e))
@@ -1013,6 +1172,7 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
         }
         try {
           const { epoch } = await recordRemoval(c.env.DB, row, named.owner, { owners: named.after, block: home.block }, c.var.now().toISOString(), txHash)
+          onBase = true
           // otto/mamoru#613 (spec 018 RC-09): every other device signs in again; the one whose approval the operator just
           // checked goes on, at the epoch this removal raised and no later one. When another request saw the owner gone and
           // ended the sessions first, only while the passkey that approved is still an owner by what that request left.
@@ -1028,8 +1188,10 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
         }
       } else console.error(`signer removal of ${row.account_key} not recorded yet: the home holds ${home?.owners.join(',') ?? 'no answer'}`)
     }
-    return pass(r)
-  })
+    if (!onBase || !next.length) return pass(r)
+    goOn(c, row, next)
+    return pass(withNext(r, next.map((n) => n.chainId)))
+  }
 
   return routes
 }

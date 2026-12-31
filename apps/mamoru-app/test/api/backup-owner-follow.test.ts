@@ -45,8 +45,16 @@ function world(o: { v4Remote?: boolean } = {}) {
   const open: Record<number, { id: string; hash: Hex }> = {}
   /** What the next operator call answers instead of the honest one. */
   let answer: ((call: (typeof seen)[number]) => { status: number; body: unknown } | null) | null = null
+  /** What goes on after an answer (waitUntil), in the order it was given. */
+  const later: Promise<unknown>[] = []
+  const ctx = { waitUntil: (p: Promise<unknown>) => void later.push(p), passThroughOnException() {}, props: {} } as unknown as Parameters<ReturnType<typeof harness>['app']['request']>[3]
   /** Whether an honest submit lands on chain at once. */
   const lands = { now: true }
+  /** How many changes landed on Monad, and a send on Base that does not answer until it is let. */
+  const landed = { monad: 0 }
+  let hold: Promise<void> | null = null
+  let atBase = () => {}
+  const reached = new Promise<void>((r) => (atBase = r))
   const operatorFetch = async (url: string, init?: RequestInit) => {
     const who = url.startsWith(MONAD_OPERATOR) ? 'monad' : 'base'
     if (url.endsWith('/health')) return Response.json({ ok: true, chainId: who === 'monad' ? 143 : 8453 })
@@ -55,6 +63,10 @@ function world(o: { v4Remote?: boolean } = {}) {
     const ctx = JSON.parse(Buffer.from(String((init?.headers as Record<string, string>)['x-mamoru-account']), 'base64url').toString()) as { address: Address }
     const call = { who, path, body, safe: getAddress(ctx.address) as Address } as const
     seen.push(call)
+    if (hold && who === 'base' && path === '/backup-owner') {
+      atBase()
+      await hold
+    }
     const over = answer?.(call)
     if (over) return Response.json(over.body, { status: over.status })
     const chainId = who === 'monad' ? 143 : body.chainId === 1 ? 1 : 8453
@@ -70,8 +82,12 @@ function world(o: { v4Remote?: boolean } = {}) {
     // a submit: the add lands on that chain (Safe puts the new owner first, the nonce moves)
     const next = { owners: [getAddress(String(body.namedBackup)) as Address, ...(s?.owners ?? [])], nonce: (s?.nonce ?? 0n) + 1n }
     if (lands.now) {
-      if (chainId === 143) chain.monad = next
+      if (chainId === 143) {
+        chain.monad = next
+        landed.monad++
+      }
       if (chainId === 1) chain.ethereum = next
+      if (chainId === 8453) chain.base = next.owners
     }
     return Response.json({ state: 'done', chainId, safe: call.safe, backup: body.namedBackup, owners: next.owners })
   }
@@ -132,6 +148,23 @@ function world(o: { v4Remote?: boolean } = {}) {
     asked,
     lands,
     seen,
+    /** Everything given to waitUntil, and what that gives to it in turn. */
+    async rest() {
+      for (let n = -1; n !== later.length; ) {
+        n = later.length
+        await Promise.all(later)
+      }
+    },
+    later,
+    landed,
+    /** Another prepare of the same transaction reached the operator last and its answer came first: the id kept here is not the one it has. */
+    cross(chainId: number) {
+      open[chainId] = { ...open[chainId]!, id: 'crossed' }
+    },
+    holdBase(p: Promise<void>) {
+      hold = p
+    },
+    reached: () => reached,
     holds(): unknown[] {
       return h.db.raw.query('SELECT chain_id, safe_nonce, state FROM backup_follow_holds ORDER BY chain_id').all()
     },
@@ -155,7 +188,7 @@ function world(o: { v4Remote?: boolean } = {}) {
           .run(acc.accountKey, backupKey.address, JSON.stringify([backupKey.address, SIGNER]))
       }
       const post = (path: string, body: unknown) =>
-        h.app.request(`${ORIGIN}/api/accounts/${encodeURIComponent(acc.accountKey)}/backup-owner${path}`, { method: 'POST', body: JSON.stringify(body), headers: { cookie, origin: ORIGIN, 'content-type': 'application/json' } }, h.env)
+        h.app.request(`${ORIGIN}/api/accounts/${encodeURIComponent(acc.accountKey)}/backup-owner${path}`, { method: 'POST', body: JSON.stringify(body), headers: { cookie, origin: ORIGIN, 'content-type': 'application/json' } }, h.env, ctx)
       const networks = () => h.app.request(`${ORIGIN}/api/accounts/${encodeURIComponent(acc.accountKey)}/backup-owner/networks`, { headers: { cookie } }, h.env)
       /** A new add on Base (another backup): challenge, proof, prepare. */
       const addOnBase = async () => {
@@ -743,5 +776,194 @@ describe('#675: the home read by more than one provider', () => {
     const r = await read([[null, OWNERS_NEXT_MS + 100], [NEW, 10], [OLD, 0]], NEW)
     await Bun.sleep(OWNERS_NEXT_MS + 200)
     expect([r.owners, r.asked]).toEqual([NEW, [0, 1]])
+  })
+})
+
+// Spec 024 (otto/mamoru#676): the approvals of the other networks are given together with the one on Base, before Base has the
+// change. The Worker sends each only once it reads the change on Base itself.
+describe('#676: approvals given in a row', () => {
+  type Prepared = { prepareId: string; safeTxHash: Hex; expiresAt: string; next?: { chainId: number; network: string; prepared: { safe: Address; safeTxHash: Hex; owners: Address[]; expectedOwners: Address[]; tx: { nonce: string; data: Hex } } }[] }
+  const BEFORE = [backupKey.address, SIGNER] as Address[]
+  const AFTER = [strangerKey.address, ...BEFORE] as Address[]
+  const SECRET = 'c2lnbmF0dXJlLW9uLW1vbmFk'
+  /** An account with every Safe in step, and the add of another signer ready to approve on Base. */
+  async function ready(o: { ethereum?: boolean } = {}) {
+    const w = world()
+    w.chain.monad = { owners: BEFORE, nonce: 7n }
+    if (o.ethereum) w.chain.ethereum = { owners: BEFORE, nonce: 3n }
+    const a = await w.owner()
+    const r = await a.addOnBase()
+    expect(r.status).toBe(200)
+    const p = (await json(r)) as unknown as Prepared
+    /** The approval on Base with the ones for the other networks, as the browser sends them. */
+    const approve = (over: Record<string, unknown> = {}) =>
+      a.post('', { ...signed(p.prepareId, p.safeTxHash), next: (p.next ?? []).map((n) => ({ chainId: n.chainId, authenticatorData: 'AA', clientDataJSON: signed('', n.prepared.safeTxHash).clientDataJSON, signature: SECRET })), ...over })
+    const sentTo = (who: 'base' | 'monad') => w.seen.filter((c) => c.who === who && c.path === '/backup-owner')
+    return { w, a, p, approve, sentTo }
+  }
+
+  test('the prepare on Base says what each other Safe will need: the same add at its own nonce; no operator is asked for it and no hold is taken', async () => {
+    const { w, p } = await ready({ ethereum: true })
+    expect(p.next?.map((n) => [n.chainId, n.network, n.prepared.tx.nonce])).toEqual([[143, 'Monad', '7'], [1, 'Ethereum', '3']])
+    for (const n of p.next!) {
+      const tx = addOwnerTx(n.prepared.safe, strangerKey.address, BigInt(n.prepared.tx.nonce))
+      expect(n.prepared.safeTxHash).toBe(safeTxHashOf(n.prepared.safe, n.chainId, tx))
+      expect(n.prepared).toMatchObject({ chainId: n.chainId, backup: strangerKey.address, owners: BEFORE, expectedOwners: AFTER, expiresAt: p.expiresAt })
+      expect('prepareId' in n.prepared).toBe(false)
+    }
+    expect(p.next![0]!.prepared.safe).toBe(SLEEVE)
+    expect(w.seen.map((c) => [c.who, c.path])).toEqual([['base', '/backup-owner/prepare']])
+    expect(w.holds()).toEqual([])
+  })
+
+  test('approved in a row: Base first, then the other networks, with no other approval; no operator sees one before its turn, and no log has it', async () => {
+    const { w, approve, sentTo } = await ready({ ethereum: true })
+    const said: string[] = []
+    const real = { log: console.log, error: console.error }
+    console.log = console.error = (...x: unknown[]) => void said.push(x.map(String).join(' '))
+    try {
+      const r = await approve()
+      expect(r.status).toBe(200)
+      // The panel knows that they are on their way, and asks for none of them again.
+      const text = await r.text()
+      expect(JSON.parse(text)).toMatchObject({ state: 'done', next: [143, 1] })
+      expect(text).not.toContain(SECRET)
+      await w.rest()
+    } finally {
+      Object.assign(console, real)
+    }
+    expect(w.chain).toEqual({ base: AFTER, monad: { owners: AFTER, nonce: 8n }, ethereum: { owners: AFTER, nonce: 4n } })
+    expect(w.holds()).toEqual([
+      { chain_id: 1, safe_nonce: '3', state: 'released' },
+      { chain_id: 143, safe_nonce: '7', state: 'released' },
+    ])
+    // What goes to Base has nothing of the others.
+    expect(JSON.stringify(sentTo('base')[0])).not.toContain(SECRET)
+    expect('next' in sentTo('base')[0]!.body).toBe(false)
+    expect(sentTo('monad')).toHaveLength(1)
+    expect(said.join('\n')).not.toContain(SECRET)
+  })
+
+  test('Base does not take it: refused, or reported done and not there by the Worker\'s own read: nothing goes to the other networks', async () => {
+    const no = await ready()
+    no.w.answer((c) => (c.who === 'base' && c.path === '/backup-owner' ? { status: 502, body: { error: 'no', code: 'BACKUP_SEND_FAILED' } } : null))
+    const r = await no.approve()
+    expect(r.status).toBe(502)
+    expect(await r.text()).not.toContain('"next"')
+    await no.w.rest()
+    const lies = await ready()
+    lies.w.lands.now = false
+    const said = await json(await lies.approve())
+    expect(said.state).toBe('done')
+    expect('next' in said).toBe(false)
+    await lies.w.rest()
+    for (const { w } of [no, lies]) {
+      expect(w.seen.filter((c) => c.who === 'monad')).toEqual([])
+      expect(w.holds()).toEqual([])
+      expect(w.chain.monad).toEqual({ owners: BEFORE, nonce: 7n })
+    }
+  })
+
+  test('the person leaves while Base confirms: the whole chain was given to waitUntil before the send, and ends by itself', async () => {
+    const { w, approve } = await ready()
+    let release = () => {}
+    const confirmed = new Promise<void>((r) => (release = r))
+    w.holdBase(confirmed)
+    void approve()
+    await w.reached()
+    // Base has not answered, nobody waits for the answer: what is kept alive is enough to end it.
+    expect(w.later.length).toBeGreaterThan(0)
+    release()
+    await w.rest()
+    expect(w.chain.monad).toEqual({ owners: AFTER, nonce: 8n })
+  })
+
+  test('that Safe moved in between: what was signed is not sent, and the person is asked for the one it needs now', async () => {
+    const { w, a, approve, sentTo } = await ready()
+    w.chain.monad = { owners: BEFORE, nonce: 8n }
+    expect((await approve()).status).toBe(200)
+    await w.rest()
+    expect(sentTo('monad')).toEqual([])
+    const f = (await json(await a.post('/follow', { chainId: 143 }))) as unknown as Follow & { state: string }
+    expect(f).toMatchObject({ state: 'sign', prepared: { tx: { nonce: '8' } } })
+    const s = await a.post('/follow/submit', { chainId: 143, ...signed(f.prepared.prepareId, f.prepared.safeTxHash) })
+    expect(await json(s)).toMatchObject({ state: 'done', owners: AFTER })
+  })
+
+  test('the Worker and the browser with its own copy at once: it lands once, and the one that was late is told so', async () => {
+    const { w, a, p, approve, sentTo } = await ready()
+    expect((await approve()).status).toBe(200)
+    const n = p.next![0]!
+    const mine = async () => {
+      const f = (await json(await a.post('/follow', { chainId: 143 }))) as unknown as { state: string; prepared?: Follow['prepared'] }
+      if (!f.prepared) return f.state
+      return (await json(await a.post('/follow/submit', { chainId: 143, ...signed(f.prepared.prepareId, n.prepared.safeTxHash) }))).state ?? 'refused'
+    }
+    const first = await mine()
+    await w.rest()
+    // Whoever was late, the browser asks until that Safe has it, as its panel does.
+    let last = first
+    for (let i = 0; i < 3 && last !== 'done' && last !== 'in-sync'; i++) last = await mine()
+    expect(['done', 'in-sync']).toContain(last as string)
+    expect(w.chain.monad).toEqual({ owners: AFTER, nonce: 8n })
+    expect(w.landed.monad).toBe(1)
+    expect(sentTo('monad').length).toBeLessThanOrEqual(2)
+  })
+
+  test('two prepares that cross: the operator no longer has the one kept here, so the same transaction is prepared again and sent with the approval given, once', async () => {
+    const { w, a, p, approve, sentTo } = await ready()
+    expect((await approve({ next: undefined })).status).toBe(200)
+    const f = (await json(await a.post('/follow', { chainId: 143 }))) as unknown as Follow
+    w.cross(143)
+    const s = await a.post('/follow/submit', { chainId: 143, ...signed(f.prepared.prepareId, p.next![0]!.prepared.safeTxHash) })
+    expect(await json(s)).toMatchObject({ state: 'done', owners: AFTER })
+    expect([sentTo('monad').length, w.landed.monad]).toEqual([2, 1])
+    // It crosses every time, or the approval does not say what it signed: the refusal is the answer, and the hold is there to approve.
+    for (const known of [true, false]) {
+      const again = await ready()
+      expect((await again.approve({ next: undefined })).status).toBe(200)
+      const g = (await json(await again.a.post('/follow', { chainId: 143 }))) as unknown as Follow
+      again.w.answer((c) => (c.who === 'monad' && c.path === '/backup-owner' ? { status: 404, body: { error: 'no such prepare', code: 'PREPARE_NOT_FOUND' } } : null))
+      const r = await again.a.post('/follow/submit', { chainId: 143, ...(known ? signed(g.prepared.prepareId, g.prepared.safeTxHash) : sig(g.prepared.prepareId)) })
+      // An approval of something else is refused before any send (#675).
+      expect(await code(r)).toEqual(known ? [404, 'PREPARE_NOT_FOUND'] : [409, 'BACKUP_NOT_NAMED'])
+      expect(again.sentTo('monad')).toHaveLength(known ? 2 : 0)
+      expect(again.w.holds()).toEqual([{ chain_id: 143, safe_nonce: '7', state: 'prepared' }])
+    }
+  })
+
+  test('the operator does not have the prepare because it was taken and sent: it is waited for, and nothing is sent twice', async () => {
+    const gone = { status: 404, body: { error: 'no such prepare', code: 'PREPARE_NOT_FOUND' } }
+    /** Base has the change and Monad is ready to approve; then the operator says it does not know the prepare, once `then` happened. */
+    const taken = async (then: (r: Awaited<ReturnType<typeof ready>>) => void, prepare: () => { status: number; body: unknown } | null = () => null) => {
+      const r = await ready()
+      expect((await r.approve({ next: undefined })).status).toBe(200)
+      const f = (await json(await r.a.post('/follow', { chainId: 143 }))) as unknown as Follow
+      r.w.answer((c) => (c.who !== 'monad' ? null : c.path === '/backup-owner' ? (then(r), gone) : prepare()))
+      const s = await r.a.post('/follow/submit', { chainId: 143, ...signed(f.prepared.prepareId, f.prepared.safeTxHash) })
+      return { ...r, s }
+    }
+    // Sent, and not on chain yet: the operator's lock refuses the second prepare.
+    const flying = await taken(() => {}, () => ({ status: 409, body: { error: 'not confirmed yet', code: 'BACKUP_PENDING' } }))
+    expect([flying.s.status, await json(flying.s), flying.sentTo('monad').length]).toEqual([200, { state: 'pending', chainId: 143 }, 1])
+    // Sent, and already there: in step, nothing to prepare.
+    const there = await taken(({ w }) => void (w.chain.monad = { owners: AFTER, nonce: 8n }))
+    expect([there.s.status, await json(there.s), there.sentTo('monad').length]).toEqual([200, { state: 'pending', chainId: 143 }, 1])
+    expect(await json(await there.a.post('/follow', { chainId: 143 }))).toEqual({ state: 'in-sync', chainId: 143, owners: AFTER })
+    // The nonce went to another transaction: what was signed is good for nothing now, and is not sent.
+    const other = await taken(({ w }) => void (w.chain.monad = { owners: BEFORE, nonce: 8n }))
+    expect([...(await code(other.s)), other.sentTo('monad').length]).toEqual([404, 'PREPARE_NOT_FOUND', 1])
+    expect(other.w.holds()).toEqual([{ chain_id: 143, safe_nonce: '8', state: 'prepared' }])
+  })
+
+  test('an approval list that is not what the app sends: nothing is sent, not even on Base', async () => {
+    const { w, approve } = await ready()
+    const good = { chainId: 143, authenticatorData: 'AA', clientDataJSON: 'AA', signature: 'AA' }
+    for (const next of [{}, 'x', [null], [{ ...good, chainId: 8453 }], [{ ...good, chainId: 10 }], [good, good], [{ ...good, signature: 1 }], [{ ...good, credentialId: 1 }], [good, { ...good, chainId: 1 }, good]]) expect((await approve({ next })).status).toBe(400)
+    expect(w.seen.filter((c) => c.path === '/backup-owner')).toEqual([])
+    // An app from before this one names none: as always.
+    expect((await approve({ next: undefined })).status).toBe(200)
+    await w.rest()
+    expect(w.seen.filter((c) => c.who === 'monad')).toEqual([])
   })
 })

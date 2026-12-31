@@ -343,6 +343,16 @@ export async function withCredentials(c: Context<AppEnv>, a: Approvals | null, b
   return { ...prepared, credentialIds: ids }
 }
 
+/**
+ * Spec 024 (otto/mamoru#676): the credentials that can approve on the account's Safe `safe` on `chainId` now, this device's
+ * first, for an approval that no operator has prepared yet. By the Worker's own read, so none when it cannot be read.
+ */
+export async function credentialsOn(c: Context<AppEnv>, a: Approvals, chainId: number, safe: Address): Promise<string[]> {
+  const home = await homeOf(c.env.DB, a.row)
+  const read = await readOwnersTwice(c.var.chainFetch, ownerRpcUrls(c.env, chainId), chainId, safe)
+  return approving(home, hintedFirst(a), read).map((s) => s.passkey.credentialId)
+}
+
 /** withCredentials over an operator's 200, as text; anything that is not an object passes as it came. */
 export async function answerWithCredentials<R extends Answer>(c: Context<AppEnv>, a: Approvals | null, by: AccountPasskey | null, r: R): Promise<R> {
   if (!a || !by || r.status !== 200) return r

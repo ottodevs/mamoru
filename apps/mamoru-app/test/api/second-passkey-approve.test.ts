@@ -244,6 +244,41 @@ describe('RC-07: a passkey that cannot approve on another network is passed over
     expect([f.body.state, (f.body.prepared as { credentialIds: string[] }).credentialIds]).toEqual(['sign', [K1.credentialId]])
   })
 
+  test('otto/mamoru#676: what the prepare on Base says of the next networks names who can approve on each, never the one that goes, and leaves out a Safe that nobody can approve on', async () => {
+    type Next = { chainId: number; prepared: { credentialIds: string[] } }
+    const nextOf = async (w: W, owner: Address, hint?: string) => {
+      const p = await w.post('/signers/remove/prepare', { owner }, { hint })
+      expect([p.status, p.body.code]).toEqual([200, undefined])
+      return ((p.body.next ?? []) as Next[]).map((n) => [n.chainId, n.prepared.credentialIds])
+    }
+    const all = [WALLET, K2.proxy, SHARED]
+    const at = async (owners: Address[]) => {
+      const w = await both({ live: true, any: true, owners })
+      walletBackup(w)
+      w.monad(owners)
+      w.chain[1] = { owners, nonce: 0n }
+      return w
+    }
+    const w = await at(all)
+    expect(await nextOf(w, WALLET, K2.credentialId)).toEqual([[143, [K2.credentialId, K1.credentialId]], [1, [K2.credentialId, K1.credentialId]]])
+    expect(await nextOf(w, WALLET, K1.credentialId)).toEqual([[143, [K1.credentialId, K2.credentialId]], [1, [K1.credentialId, K2.credentialId]]])
+    expect(await nextOf(w, K2.proxy, K1.credentialId)).toEqual([[143, [K1.credentialId]], [1, [K1.credentialId]]])
+    // The passkey factory is not on Monad: the second passkey approves nothing there, and is not asked for.
+    const added = privateKeyToAccount('0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d')
+    const nextOfAdd = async (w: W, hint: string) => {
+      const c = (await w.post('/backup-owner/challenge', { address: added.address, kind: 'wallet' }, { hint })).body as { nonce: string; message: string }
+      const p = await w.post('/backup-owner/prepare', { nonce: c.nonce, proof: { kind: 'wallet', address: added.address, message: c.message, signature: await added.signMessage({ message: c.message }) } }, { hint })
+      expect([p.status, p.body.code]).toEqual([200, undefined])
+      return ((p.body.next ?? []) as Next[]).map((n) => [n.chainId, n.prepared.credentialIds])
+    }
+    w.chain[143] = { ...w.chain[143]!, factory: false }
+    expect(await nextOfAdd(w, K2.credentialId)).toEqual([[143, [K1.credentialId]], [1, [K2.credentialId, K1.credentialId]]])
+    // With the first one gone nobody approves there: Monad is asked for after Base, which says why.
+    const gone = await at([WALLET, K2.proxy])
+    gone.chain[143] = { ...gone.chain[143]!, factory: false }
+    expect(await nextOfAdd(gone, K2.credentialId)).toEqual([[1, [K2.credentialId]]])
+  })
+
   test('no hint, or one that is no owner: the signer that asks a removal is one the Safe has', () => {
     const row = { chain_id: 8453 } as AccountRow
     const pass = (k: typeof K2, kind: 'creation' | 'second') => ({ kind, credentialId: k.credentialId, x: k.x, y: k.y })
