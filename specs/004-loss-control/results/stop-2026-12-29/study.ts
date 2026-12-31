@@ -13,7 +13,8 @@ import { amountsOf } from '../../../../packages/decide/src/index.ts'
 import { baseRegistry, entry } from '../../../../packages/registry/src/index.ts'
 import { runBacktest } from '../../../../packages/backtest/src/run.ts'
 import type { StopTrack } from '../../../../packages/backtest/src/stop.ts'
-import type { Dataset } from '../../../../packages/backtest/src/types.ts'
+import type { Dataset, SimConfig } from '../../../../packages/backtest/src/types.ts'
+import type { PolicyVersion } from '../../../../packages/policy/src/index.ts'
 import { valueIn } from '../../../../packages/backtest/src/world.ts'
 import { datasetsDir, LAB_WINDOWS, windowBlocks } from '../../../../packages/backtest/src/windows.ts'
 
@@ -82,7 +83,7 @@ const forced = (id: string, fall: number, days: number, end: number, age = 0): C
     ticks: (day) => (day <= at ? base * Math.min(1, Math.max(0, day - 5) / 2) : base + (day <= at + days ? (fall * (day - at)) / days : fall + ((end - fall) * Math.min(40, day - at - days)) / 40)),
   }
 }
-const CELLS: Cell[] = [
+export const CELLS: Cell[] = [
   ...LAB_WINDOWS.filter((w) => w.id !== 'aug2024').map((w) => ({ id: w.id, file: w.file, split: w.split, from: windowBlocks(w).fromBlock, to: windowBlocks(w).toBlock })),
   ...['13', '20', '27'].map((d) => ({ id: `nov2026 from ${d} Nov`, file: 'base-2026-11-fall-10m.json', split: 'test' as const, fromTime: `2026-11-${d}T00:00:00Z` })),
   ...['2024-10-01', '2024-12-01'].map((d) => ({ id: `hourly ${d} to 2025-03-31`, file: HOURLY, split: 'train' as const, fromTime: `${d}T00:00:00Z`, toTime: '2025-04-01T00:00:00Z' })),
@@ -123,15 +124,18 @@ const stopRow = (t: StopTrack, fall?: number): StopRow => {
   return { ...(high === undefined ? {} : { highAgeDays: Math.round((10 * (fall! - high)) / DAY) / 10 }), reads: t.reads, unread: t.unread, moves: t.changes.length, restarts: t.restarts, minSharePct: t.minShareBps / 100, nearestPct: t.nearestBps / 100, fallPct: t.fallBps / 100, overLimitPct: t.overLimitBps / 100, sellingPct: Math.round((10_000 * t.selling) / Math.max(1, t.reads)) / 100, longestSale: t.longestSale, atZeroPct: Math.round((10_000 * t.atZero) / Math.max(1, t.reads)) / 100, zeros: t.zeros.map((z) => ({ at: at(z.time)!, emptied: at(z.emptied), back: at(z.back) })) }
 }
 
-function runCell(c: Cell, only?: string[]): Row[] {
+/** `reader` (otto/mamoru#649): who reads the stop in place of the rule that is told what moved, given when the run moves money (unix s). `vault` mode only. */
+export type Reader<T> = (policy: PolicyVersion, moves: ReadonlySet<number>) => { read: NonNullable<SimConfig['stopRead']>; seen: T }
+export function runCell<T>(c: Cell, only?: string[], reader?: Reader<T>): (Row & { seen?: T; feesPct?: number })[] {
   const full = c.ticks ? made(c.ticks, c.days!) : decodeDataset(JSON.parse(readFileSync(`${datasetsDir()}/${c.file}`, 'utf8')) as DatasetJson)
   const at = (iso?: string) => (iso ? Date.parse(iso) / 1000 : undefined)
   const own: Dataset = { ...full, samples: full.samples.filter((s) => (c.from === undefined || s.block >= c.from) && (c.to === undefined || s.block <= c.to) && (!c.fromTime || s.time >= at(c.fromTime)!) && (!c.toTime || s.time < at(c.toTime)!)) }
   const n = own.samples.length
   // A quarter more comes in at a quarter of the run, 30 % of everything leaves half way, and another quarter comes at three quarters.
   const moves = { topUps: [Math.floor(n / 4), Math.floor((3 * n) / 4)].map((i) => ({ at: i, amount: DEPOSIT / 4n })), withdrawals: [{ at: Math.floor(n / 2), shareBps: 3000 }] }
-  const rows: Row[] = []
-  for (const mode of c.ticks ? (['vault'] as const) : (['vault', 'lab'] as const)) {
+  const movedAt = [...moves.topUps, ...moves.withdrawals].map((m) => own.samples[m.at]!.time)
+  const rows: (Row & { seen?: T; feesPct?: number })[] = []
+  for (const mode of c.ticks || reader ? (['vault'] as const) : (['vault', 'lab'] as const)) {
     const ds = mode === 'vault' ? asVault(own) : own
     for (const v of VARIANTS) {
       if (only && !only.includes(v.name)) continue
@@ -140,7 +144,9 @@ function runCell(c: Cell, only?: string[]): Row[] {
       for (const flows of mode === 'vault' ? [false, true] : [false]) {
         let out = 0
         const exposed: number[] = []
-        const r = runBacktest(ds, policyOf(v), { deposit: DEPOSIT, reviewEvery: 1, sessions: 'enforce', sessionRenewal: 'renewed', capUsdc: DEPOSIT, ...(flows ? moves : {}), onSample: (i, _t, ps) => { exposed.push(volatileOf(ds, i, ps)); if (!ps.some((p) => p.pool !== STABLES && p.liquidity > 0n)) out++ } })
+        const policy = policyOf(v)
+        const book = reader?.(policy, new Set(flows ? movedAt : []))
+        const r = runBacktest(ds, policy, { ...(book ? { stopRead: book.read } : {}), deposit: DEPOSIT, reviewEvery: 1, sessions: 'enforce', sessionRenewal: 'renewed', capUsdc: DEPOSIT, ...(flows ? moves : {}), onSample: (i, _t, ps) => { exposed.push(volatileOf(ds, i, ps)); if (!ps.some((p) => p.pool !== STABLES && p.liquidity > 0n)) out++ } })
         const gasAt = new Map<number, number>()
         for (const o of r.ops) if (o.ok) gasAt.set(o.time, (gasAt.get(o.time) ?? 0) + Number(o.gasCost))
         const flowAt = new Map<number, { add: number; keep: number }>()
@@ -167,7 +173,7 @@ function runCell(c: Cell, only?: string[]): Row[] {
           dd = Math.max(dd, 1 - index / high)
         })
         const round = (x: number) => Math.round(x * 1000) / 1000
-        rows.push({ cell: c.id, split: c.split, mode, flows, variant: v.name, days: round(r.metrics.days), returnPct: round((index - 1) * 100), maxDrawdownPct: round(dd * 100), ops: r.ops.filter((o) => o.ok).length, volatileOps: r.ops.filter((o) => o.ok && o.pool !== STABLES).length, gasUsdc: round(gas / 1e6), outOfPoolsPct: round((100 * out) / exposed.length), exposurePct: round((100 * r.series.value.reduce((s, v, i) => s + (exposed[i] ?? 0) / Number(v), 0)) / r.series.value.length), refused: r.metrics.refused, endUsdc: round(Number(r.metrics.end) / 1e6), labReturnPct: round(r.metrics.returnBps / 100), ...(r.stop ? { stop: stopRow(r.stop, c.fallAt === undefined ? undefined : own.samples[0]!.time + c.fallAt * DAY) } : {}) })
+        rows.push({ cell: c.id, split: c.split, mode, flows, variant: v.name, days: round(r.metrics.days), returnPct: round((index - 1) * 100), maxDrawdownPct: round(dd * 100), ops: r.ops.filter((o) => o.ok).length, volatileOps: r.ops.filter((o) => o.ok && o.pool !== STABLES).length, gasUsdc: round(gas / 1e6), outOfPoolsPct: round((100 * out) / exposed.length), exposurePct: round((100 * r.series.value.reduce((s, v, i) => s + (exposed[i] ?? 0) / Number(v), 0)) / r.series.value.length), refused: r.metrics.refused, endUsdc: round(Number(r.metrics.end) / 1e6), labReturnPct: round(r.metrics.returnBps / 100), ...(r.stop ? { stop: stopRow(r.stop, c.fallAt === undefined ? undefined : own.samples[0]!.time + c.fallAt * DAY) } : {}), ...(book ? { seen: book.seen, feesPct: round((100 * Number(r.metrics.fees)) / Number(DEPOSIT)) } : {}) })
       }
     }
   }

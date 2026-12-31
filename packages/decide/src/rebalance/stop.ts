@@ -22,51 +22,61 @@ const SOLD_BPS = 50
 export const isVolatile = (b: PolicyVersion['buckets'][number]) => b.id !== 'stables' && b.pools.length > 0 && !b.exitOptIn
 const volatileWeight = (policy: PolicyVersion): bigint => BigInt(policy.buckets.filter(isVolatile).reduce((s, b) => s + b.preference, 0))
 
-/** What an account holds in one pool, its idle token included (raw savings units, at the TWAP), and the TWAP as a tick that goes up with the price of the token. */
-export type PoolHeld = { held: bigint; up: number }
-/** SP-06: what the policy manages of the account, raw savings units; the part of it the stop cuts; and both by pool. */
-export type StopValue = { value: bigint; volatile: bigint; pools: Record<string, PoolHeld> }
+/** SP-06: what the policy manages of the account, raw savings units; the part of it the stop cuts; and the price of each pool as a tick that goes up with its token. */
+export type StopValue = { value: bigint; volatile: bigint; ups: Record<string, number> }
 
 /** The account with every pool at its TWAP: the price of one block neither makes a high nor sells. */
 export const atTwap = (obs: Observation): Observation => ({ ...obs, pools: obs.pools.map((p) => (p.twapTick === null ? p : { ...p, tick: p.twapTick, sqrtPriceX96: sqrtRatioAtTick(p.twapTick) })) })
 
+/** The TWAP of each pool of a read, by name; of one that has none now, the one of `last`. */
+export type StopPrices = Readonly<Record<string, number>>
+export const stopPricesOf = (obs: Pick<Observation, 'pools'>, last: StopPrices = {}): StopPrices =>
+  Object.fromEntries(obs.pools.flatMap((p) => { const tick = p.twapTick ?? last[p.name]; return tick === undefined ? [] : [[p.name, tick]] }))
+
+/** The account at `prices`. A pool without one is left out, with its token and its positions: a spot price is what one block says. */
+const pricedAt = (obs: Observation, prices: StopPrices): Observation => ({ ...obs, pools: obs.pools.flatMap((p) => { const tick = prices[p.name]; return tick === undefined ? [] : [{ ...p, tick, twapTick: tick, sqrtPriceX96: sqrtRatioAtTick(tick) }] }) })
+/** Less than this is an account with nothing in it. */
+const dustOf = (policy: PolicyVersion): bigint => policy.minEntry ?? DEFAULT_MIN_ENTRY
+const poolsOf = (policy: PolicyVersion) => new Set<string>(policy.buckets.flatMap((b) => b.pools))
+
+/** What the policy manages of an account, whatever it holds, at `prices` (raw savings units). `obs`: without the savings layer (`bucketObs`). */
+export const stopWorthAt = (obs: Observation, prices: StopPrices, policy: PolicyVersion): bigint => bucketValues(pricedAt(obs, prices), policy, poolsOf(policy)).total
+
+/** Whether the account holds something of the policy's pools that `prices` has no price for: what that is worth is not known. */
+function unpriced(obs: Observation, prices: StopPrices, policy: PolicyVersion): boolean {
+  const pools = obs.pools.filter((p) => poolsOf(policy).has(p.name))
+  const known = new Set<string>([policy.savingsAsset, ...pools.flatMap((p) => (prices[p.name] === undefined ? [] : [p.token0, p.token1]))])
+  return pools.some((p) => prices[p.name] === undefined && ([p.token0, p.token1].some((t) => !known.has(t) && (obs.balances[t] ?? 0n) > 0n) || obs.positions.some((x) => x.pool === p.name && (x.liquidity > 0n || x.collectable0 > 0n || x.collectable1 > 0n))))
+}
+
 /**
  * SP-06: the account as the stop reads it, or null when a part of it was not read. At the TWAP. `obs`: without the savings
- * layer (`bucketObs`). A pool the policy does not weigh and the account is not in needs no price, nor does dust of its token:
- * anybody can send that.
+ * layer (`bucketObs`). Only a pool with weight has to have one now: anybody can send a token or a position of any other, so that
+ * is worth what its last TWAP says (`last`), or nothing without one, and never keeps the stop from seeing the rest. When there is
+ * no rest, the account is not empty: it is not read.
  */
-export function stopValueOf(obs: Observation, policy: PolicyVersion): StopValue | null {
-  const names = new Set<string>(policy.buckets.flatMap((b) => b.pools))
+export function stopValueOf(obs: Observation, policy: PolicyVersion, last?: StopPrices): StopValue | null {
   const vaults = policy.buckets.flatMap((b) => b.vaults ?? [])
   if (vaults.some((v) => obs.vaultsUnread?.includes(v) || !obs.vaults?.some((x) => x.name === v))) return null
   const savings = policy.savingsAsset
-  const used = (name: string): boolean => {
-    const p = obs.pools.find((x) => x.name === name)
-    return policy.buckets.some((b) => b.pools.includes(name as never) && b.preference > 0) || obs.positions.some((x) => x.pool === name && x.liquidity > 0n) || (!!p && inSavings(p, volatileOf(p, savings), obs.balances[volatileOf(p, savings)] ?? 0n, savings) >= DEFAULT_MIN_ENTRY)
-  }
-  if ([...names].some((name) => used(name) && (obs.pools.find((p) => p.name === name)?.twapTick ?? null) === null)) return null
-  const priced = atTwap(obs)
-  const { total, buckets } = bucketValues(priced, policy, names)
-  const pools: StopValue['pools'] = {}
+  if (policy.buckets.some((b) => b.preference > 0 && b.pools.some((name) => (obs.pools.find((p) => p.name === name)?.twapTick ?? null) === null))) return null
+  const prices = stopPricesOf(obs, last)
+  const priced = pricedAt(obs, prices)
+  const { total, buckets } = bucketValues(priced, policy, poolsOf(policy))
+  if (total < dustOf(policy) && unpriced(obs, prices, policy)) return null
+  const ups: StopValue['ups'] = {}
   let volatile = 0n
   const counted = new Set<string>()
   for (const b of policy.buckets) {
     const p = b.pools[0] ? priced.pools.find((x) => x.name === b.pools[0]) : undefined
-    if (!p || p.twapTick === null) continue
+    if (!p) continue
+    ups[p.name] = p.token0 === savings ? -p.tick : p.tick
     const token = volatileOf(p, savings)
     const idle = counted.has(token) ? 0n : inSavings(p, token, obs.balances[token] ?? 0n, savings)
     counted.add(token)
-    const held = (buckets.find((x) => x.bucket === b.id)?.value ?? 0n) + idle
-    pools[p.name] = { held, up: p.token0 === savings ? -p.twapTick : p.twapTick }
-    if (isVolatile(b)) volatile += held
+    if (isVolatile(b)) volatile += (buckets.find((x) => x.bucket === b.id)?.value ?? 0n) + idle
   }
-  return { value: total, volatile, pools }
-}
-
-/** What `amount` of a token of the policy's pools is worth in the account the stop reads (raw savings units), or null without a price. */
-export function stopWorth(obs: Observation, policy: PolicyVersion, token: string, amount: bigint): bigint | null {
-  const p = atTwap(obs).pools.find((x) => x.twapTick !== null && policy.buckets.some((b) => b.pools.includes(x.name as never)) && volatileOf(x, policy.savingsAsset) === token)
-  return p ? inSavings(p, token, amount, policy.savingsAsset) : null
+  return { value: total, volatile, ups }
 }
 
 /** What the stop lets the pools hold, bps of the volatile weight, rounded down once: multiplier x (value - floor), over 10000 where it cuts nothing. */
@@ -108,17 +118,23 @@ export type StopState = {
   waits?: true
   /** At this read the pools held more than the limit. */
   over?: true
-  /** `hand` only: how many reads in a row left nothing in the pools, up to two. From the second the share stays at 0. */
+  /** `hand` only: how many reads in a row left a share of 0 and no room for more, up to two. From the second it waits for a person. */
   zeros?: 1 | 2
   /** `ema` only: the 7-day average per pool, and whether one was under it since the high. */
   averages?: Record<string, PoolAverage>
   under?: true
 }
-/** `flows`: what came in (over 0) and went out (under 0) since the last step, in order, already in `value`. */
-export type StopRead = StopValue & { now: number; flows: readonly bigint[] }
+/**
+ * `flow`: what came in (over 0) or went out (under 0) since the last step, already in `value`. One number: in which order things
+ * moved is not known.
+ */
+export type StopRead = StopValue & { now: number; flow: bigint }
+
+/** Whether this read or the last one saw nothing but dust: from there on it is another account. What a price left is no answer to that. */
+const stopEmptied = (prev: StopState, r: StopRead, policy: PolicyVersion): boolean => r.value < dustOf(policy) || prev.seen < dustOf(policy)
 
 /** The TWAP of each pool the stop cuts. */
-const upsOf = (r: StopRead, policy: PolicyVersion): [string, number][] => policy.buckets.flatMap((b) => (isVolatile(b) && b.preference > 0 && r.pools[b.pools[0]!] ? [[b.pools[0]!, r.pools[b.pools[0]!]!.up] as [string, number]] : []))
+const upsOf = (r: StopRead, policy: PolicyVersion): [string, number][] => policy.buckets.flatMap((b) => (isVolatile(b) && b.preference > 0 && r.ups[b.pools[0]!] !== undefined ? [[b.pools[0]!, r.ups[b.pools[0]!]!] as [string, number]] : []))
 
 function averagesOf(before: StopState['averages'], now: number, ups: [string, number][]): NonNullable<StopState['averages']> {
   return Object.fromEntries(
@@ -134,22 +150,18 @@ export const movedHigh = (high: bigint, before: bigint, after: bigint): bigint =
 
 /**
  * SP-06, SP-08: the high after this read. Money in or out moves it in proportion. It starts again from the current value when
- * that is over it, when there is none, when the account was emptied on the way (what a dust remainder lost says nothing of
+ * that is over it, when there is none, when this read or the last one saw an emptied account (what a dust remainder lost says nothing of
  * the next deposit), and when `reentry` or `rearmAt` says so. `low`: the value this read and the one before agree on. Only that
- * makes a high: a price read too high once would make one that the next read has fallen from.
+ * makes a high: a price read too high once would make one that the next read has fallen from. After two zeros of `hand` no
+ * value makes one: only `rearmAt`, or an account that was emptied.
  */
 function highStep(prev: StopState | null, r: StopRead, low: bigint, policy: PolicyVersion, stop: Stop): Omit<StopState, 'share' | 'selling' | 'waits' | 'over' | 'zeros' | 'seen'> & { fresh: 'start' | 'again' | null } {
   const ups = upsOf(r, policy)
   const averages = stop.reentry === 'ema' ? averagesOf(prev?.averages, r.now, ups) : undefined
-  const fresh = (how: 'start' | 'again') => ({ high: low, since: r.now, fresh: how, ...(averages ? { averages } : {}) })
-  const dust = policy.minEntry ?? DEFAULT_MIN_ENTRY
-  // Priced as now: what there was before each movement.
-  let left = r.value - r.flows.reduce((s, f) => s + f, 0n)
-  const before = left
-  const emptied = left < dust || r.flows.some((f) => (left += f) < dust)
-  if (!prev || prev.high <= 0n || emptied) return fresh('start')
-  const high = r.flows.length ? movedHigh(prev.high, before, r.value) : prev.high
-  if (low >= high) return fresh('again')
+  const fresh = (how: 'start' | 'again') => ({ high: how === 'start' ? r.value : low, since: r.now, fresh: how, ...(averages ? { averages } : {}) })
+  if (!prev || prev.high <= 0n || stopEmptied(prev, r, policy)) return fresh('start')
+  const high = r.flow ? movedHigh(prev.high, r.value - r.flow, r.value) : prev.high
+  if (low >= high && prev.zeros !== 2) return fresh('again')
   if (stop.rearmAt !== undefined && prev.since < stop.rearmAt && r.now >= stop.rearmAt) return fresh('again')
   if (typeof stop.reentry === 'object' && r.now - prev.since >= stop.reentry.decayDays * DAY) return fresh('again')
   if (!averages) return { high, since: prev.since, fresh: null }
@@ -167,13 +179,14 @@ function highStep(prev: StopState | null, r: StopRead, low: bigint, policy: Poli
  * SP-05: the state after this read. The share goes down as soon as the limit is 1/20 under it. It goes up only once the limit
  * of two reads in a row is that much over the next step, so neither a price at an edge nor one read too high flips it; a new
  * high takes it to its own step. `hand`: after two reads in a row that leave it at 0 it does not move until the high starts
- * again. The pools are sold to their target when the share went down, and when they hold that much over the limit at two reads
- * in a row however they got there: it is no fall that did it, and a price read too high does.
+ * again (`highStep`). The pools are sold to their target when the share went down, and when they hold that much over the limit
+ * at two reads in a row however they got there: it is no fall that did it, and a price read too high does.
  */
 export function stopStep(prev: StopState | null, r: StopRead, policy: PolicyVersion, stop: Stop): StopState {
   // What this read and the last one agree on, with the money that moved in proportion, as the high.
-  const before = r.value - r.flows.reduce((s, f) => s + f, 0n)
-  const low = prev && before > 0n && prev.seen < before ? (prev.seen * r.value) / before : r.value
+  const before = r.value - r.flow
+  // Rounded as the high is, or an account at its high would miss its new date by a unit.
+  const low = prev && before > 0n && prev.seen < before ? movedHigh(prev.seen, before, r.value) : r.value
   const { fresh, ...state } = highStep(prev, r, low, policy, stop)
   const limitAt = (value: bigint) => stopLimitAt(value, stopHighAt(state, r.now, value, stop), policy, stop)
   const limit = limitAt(r.value)
@@ -181,9 +194,10 @@ export function stopStep(prev: StopState | null, r: StopRead, policy: PolicyVers
   const near = (x: number) => Math.floor((x * (10_000 - STOP_SLACK_BPS)) / 10_000)
   // A start is a move from no stop at all.
   const was = fresh === 'start' || !prev ? 10_000 : prev.share
-  const kept = fresh ? undefined : prev?.zeros
-  const zeros = stop.reentry !== 'hand' ? undefined : kept === 2 ? 2 : step(limit) > 0 ? undefined : kept === 1 ? 2 : 1
-  const share = fresh || limit < near(was) ? step(limit) : zeros === 2 ? 0 : Math.max(was, step(near(limitAt(low))))
+  const kept = fresh || stop.reentry !== 'hand' ? undefined : prev?.zeros
+  const share = fresh || limit < near(was) ? step(limit) : kept === 2 ? 0 : Math.max(was, step(near(limitAt(low))))
+  // Of the share in force, not of the limit alone: one that the 1/20 keeps is no zero.
+  const zeros = stop.reentry !== 'hand' ? undefined : kept === 2 ? 2 : share > 0 || step(limit) > 0 ? undefined : kept === 1 ? 2 : 1
   const held = stopHeldAt(r, policy)
   const over = near(held) > limit
   // Two reads that agree on a higher share end the sale that was in hand.

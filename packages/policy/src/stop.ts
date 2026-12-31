@@ -113,7 +113,7 @@ export function stopReach(stop: Stop): { mostPct: number; underPct: number; gapP
 
 function ruleWords(stop: Stop): string {
   const { mostPct, underPct, gapPct } = stopReach(stop)
-  return `at each read, minutes apart, or up to an hour while prices are quiet, what the pools outside the Stable bucket hold over ${stop.multiplier} times what the account has above ${stop.floorBps / 100}% of its high is sold (${mostPct}% of the account at its high, or their own weight if that is less; nothing from about ${underPct}% under it). It acts at a read, not before: a fall of the pools between two reads is lost whole, and one of over ${gapPct}% goes through the floor. The account gets back in ${reentryWords(stop)}`
+  return `at each read, minutes apart, or up to an hour while prices are quiet, what the pools outside the Stable bucket hold over ${stop.multiplier} times what the account has above ${stop.floorBps / 100}% of its high is sold (${mostPct}% of the account at its high, or their own weight if that is less; nothing from about ${underPct}% under it). It acts at a read, not before: a fall of the pools between two reads is lost whole, and one of over ${gapPct}% can go through the floor. The account gets back in ${reentryWords(stop)}`
 }
 
 /**

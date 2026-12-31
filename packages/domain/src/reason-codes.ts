@@ -161,7 +161,7 @@ export const REASON_CODES = [
   'RISK_DEPEG_PAIRED',
   // Lab (#101 round 3): a volatile bucket gave up thirds of its weight on a fall from its 7-day high.
   'RISK_STAGED_EXIT',
-  // otto/mamoru#553: the account's automatic stop cannot tell where it stands (a read that failed, money nobody explained, a lost book): only the way out runs.
+  // otto/mamoru#553: the account's automatic stop cannot tell where it stands (a read that failed or was counted already, a lost book): only the way out runs.
   'RISK_STOP_UNREAD',
   'DECIDE_EXIT',
   'DECIDE_CONVERT',

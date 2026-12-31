@@ -1,6 +1,6 @@
 import type { StopTrack } from './stop.ts'
 import type { Hex, ReasonCode } from '@mamoru/domain'
-import type { GateStep, Proposal } from '@mamoru/decide'
+import type { GateStep, Observation, Proposal, StopState } from '@mamoru/decide'
 import type { RegistryName } from '@mamoru/registry'
 import type { HarvestArm, HarvestReport } from './harvest.ts'
 
@@ -61,6 +61,11 @@ export type SimConfig = {
    * position alike. `returnBps` counts what was taken as kept; the drawdowns are of the account as it stands, a withdrawal included. Absent: none, and the result hash is the one of before.
    */
   withdrawals?: { at: number; shareBps: number }[]
+  /**
+   * otto/mamoru#649: who reads the automatic stop, in place of `stopStep` on the money this run knows it moved: the operator's own
+   * book, which is told of the engine's operations so far and of nothing else. Null: not read. Absent: the run and its hash are the ones of before.
+   */
+  stopRead?: (obs: Observation, ops: readonly OpEntry[]) => StopState | null
   /**
    * Lab (otto/mamoru#178): the harvest arm. `live` only measures what `decide` does; `savings` (A·k) and `compound` (B)
    * turn the engine's own harvest off and harvest by their rule (`harvest.ts`). Absent: nothing is measured and the

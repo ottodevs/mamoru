@@ -259,7 +259,7 @@ export function runBacktest(ds: Dataset, policy: PolicyVersion, config: SimConfi
   let nextOut = 0
   let withdrawn = 0n
   let stopState: StopState | null = null
-  let stopFlows: bigint[] = []
+  let stopFlow = 0n
   const stopTrack = policy.stop ? newStopTrack() : null
   if (policy.stop && config.harvest && config.harvest.kind !== 'live') throw new Error('a harvest arm keeps its savings outside the account: the stop would read them as a fall')
   let gaps = 0
@@ -319,7 +319,7 @@ export function runBacktest(ds: Dataset, policy: PolicyVersion, config: SimConfi
       const t = topUps[nextTopUp]!
       w.balances[savings] = (w.balances[savings] ?? 0n) + t.amount
       deposited += t.amount
-      stopFlows.push(t.amount)
+      stopFlow += t.amount
       // The benchmark receives the same money at the same time, in the same mix.
       for (const [token, amount] of Object.entries(hodlBasket(ds, s, policy, t.amount))) hodl[token] = (hodl[token] ?? 0n) + amount
     }
@@ -331,7 +331,7 @@ export function runBacktest(ds: Dataset, policy: PolicyVersion, config: SimConfi
       for (const token of Object.keys(hodl)) hodl[token] = left(hodl[token]!)
       const out = before - accountValue(ds, s, w, price).total
       withdrawn += out
-      stopFlows.push(-out)
+      stopFlow -= out
     }
     // Lab (#101): how long each position has been out of range, and the account's peak, as the engine would track them.
     if (policy.range.lazy) for (const p of w.positions) {
@@ -368,11 +368,14 @@ export function runBacktest(ds: Dataset, policy: PolicyVersion, config: SimConfi
       // The operator's own steps (`stopForReview`): the same read, the same state, the same share in `decide`.
       const read = stopValueOf(obs, policy)
       if (read) {
-        const before = stopState
-        stopState = stopStep(before, { ...read, now: s.time, flows: stopFlows }, policy, policy.stop)
-        stopFlows = []
-        obs.stop = stopActs(stopState)
-        trackStop(stopTrack, read, s.time, before, stopState, policy.stop)
+        const before: StopState | null = stopState
+        const after: StopState | null = config.stopRead ? config.stopRead(obs, ops) : stopStep(before, { ...read, now: s.time, flow: stopFlow }, policy, policy.stop)
+        stopFlow = 0n
+        if (after) {
+          stopState = after
+          obs.stop = stopActs(after)
+          trackStop(stopTrack, read, s.time, before, after, policy.stop)
+        } else stopTrack.unread++
       } else stopTrack.unread++
     }
     if (obs && lab) driftStep(lab, obs, policy)

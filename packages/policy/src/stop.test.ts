@@ -142,7 +142,7 @@ describe('the setting', () => {
     expect(of(undefined, STOP)).toHaveLength(1)
     const on = of(undefined, STOP)[0]!
     expect(on).toContain('turns on: at each read, minutes apart, or up to an hour while prices are quiet, what the pools outside the Stable bucket hold over 2 times what the account has above 85% of its high is sold (30% of the account at its high')
-    expect(on).toContain('It acts at a read, not before: a fall of the pools between two reads is lost whole, and one of over 47% goes through the floor')
+    expect(on).toContain('It acts at a read, not before: a fall of the pools between two reads is lost whole, and one of over 47% can go through the floor')
     expect(on).toContain('gets back in only when somebody starts its high again')
     expect(on).not.toContain('at most')
     expect(on).toContain('conservador-live-v8')
