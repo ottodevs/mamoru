@@ -260,7 +260,9 @@ describe.skipIf(!RUN)('a recovery on Base, Ethereum and Monad, on forks of the t
       const done = await quietly(() => w.baseOp.op.submitCancelRecovery(by, { chainId: 1, ...sign(p as never, second) }))
       used('a cancel')
       expect([done.action, done.chainId, (await nets.eth.read(HOME)).request]).toEqual(['cancel', 1, null])
-      await settles(w, () => told(w)[0] === 'ended')
+      // The attempt is over in the step that sends the cancel; the Safe says so once its block is final.
+      expect(told(w)).toEqual(['ended', ['waiting', 'waiting', 'waiting']])
+      await settles(w, () => told(w)[1][1] === 'cancelled')
       expect(told(w)).toEqual(['ended', ['waiting', 'cancelled', 'waiting']])
     },
     LONG,
