@@ -8,6 +8,7 @@ import type { SoftwarePasskey } from '../../../packages/scenarios/webauthn/index
 import { HELD_MOST_MS, HELD_TOLD_MS, NOT_THERE_AGAIN_MS, STOP_LATE_MS } from '../src/recovery-attempt.ts'
 import { execCall } from '../src/approver.ts'
 import type { GuardianToSign } from '../src/guardian.ts'
+import { CONFIRMING_MS } from '../src/recovery-progress.ts'
 import { HttpError } from '../src/operator.ts'
 import { sign } from './owner-world.ts'
 import { after, asks, callsOf, ctx, FILE, goesFinal, HOME, K3, LONG, monadCtx, other, ownClock, pass, passkey, quietly, realClock, REMOTE, second, stopServers, WEEK, words, world, type World } from './recovery-operators.ts'
@@ -41,6 +42,8 @@ const locks = (w: World) =>
     release?.()
     return !release
   })
+/** The networks whose line says that an owner's stop is being confirmed. */
+const confirming = (w: World) => w.baseOp.op.recoveryProgress(ctx, { newOwner: K3 })!.targets.flatMap((t) => (t.confirming ? [t.chainId] : []))
 const said = (p: Promise<unknown>) => quietly(() => p.then(() => 'OK', (e: { status?: number; code?: string }) => (e.code ? `${e.status} ${e.code}` : String(e))))
 /** What it answers. A refusal is a failed assertion, and says which. */
 const ok = async <T>(p: Promise<T>): Promise<T> => {
@@ -82,6 +85,41 @@ describe('a recovery that waits is cancelled on each Safe (RC-26, RC-27)', () =>
       await goesFinal(w)
       expect([lines(w), locks(w), w.sent()]).toEqual([['cancelled', 'cancelled', 'cancelled'], [false, false, false], [2, 2, 2]])
     }
+  })
+
+  test('RC-24: the attempt is over at once, and until its block is final the line of that Safe says that it is being confirmed, also of one that ends nothing any more', async () => {
+    const { w } = await started()
+    await pass(w)
+    expect([lines(w), confirming(w)]).toEqual([['waiting', 'waiting', 'waiting'], []])
+    await ok(cancel(w, { chainId: 1 }))
+    expect([state(w), lines(w), confirming(w)]).toEqual(['ended', ['waiting', 'waiting', 'waiting'], [1]])
+    await ok(cancel(w, {}))
+    await pass(w)
+    expect([lines(w), confirming(w)]).toEqual([['waiting', 'waiting', 'waiting'], [8453, 1]])
+    // One that nobody can find any more is told as what it is, and can be cancelled again.
+    after(CONFIRMING_MS - 1000)
+    expect(confirming(w)).toEqual([8453, 1])
+    after(1000)
+    expect([lines(w), confirming(w)]).toEqual([['waiting', 'waiting', 'waiting'], []])
+    await goesFinal(w)
+    await goesFinal(w)
+    expect([lines(w), confirming(w)]).toEqual([['cancelled', 'cancelled', 'waiting'], []])
+  })
+
+  test('RC-24: so does one that was closed, and none that belongs to no attempt', async () => {
+    const { w } = await started((x) => void (x.eth.n.sends = 'lost'))
+    await ok(cancel(w, {}))
+    w.eth.n.sends = 'mined'
+    expect([lines(w)[1], confirming(w)]).toEqual(['open', [8453]])
+    await ok(close(w, { chainId: 1 }))
+    expect([lines(w)[1], confirming(w)]).toEqual(['open', [8453, 1]])
+    await goesFinal(w)
+    await goesFinal(w)
+    expect([lines(w)[1], confirming(w)]).toEqual(['cancelled', []])
+    const alone = await started()
+    delete alone.w.baseOp.acc.recoveryAttempt
+    await ok(cancel(alone.w, {}))
+    expect(record(alone.w, 'base')).not.toHaveProperty('confirming')
   })
 
   test('whatever is off, and while the account is being changed: it needs an owner and nothing else', async () => {
@@ -362,6 +400,26 @@ describe('one that was signed and never landed is closed (RC-28)', () => {
       breaks(w)
       expect([why, await prepare(w)]).toEqual([why, code])
       expect([why, await said(w.baseOp.op.submitCloseRecovery(ctx, { chainId: 143, ...sign(p as never, passkey) })), w.monad.n.sent.length]).toEqual([why, sending ?? code, 1])
+    }
+  })
+
+  test('with nothing to close, a request that is on no record and may still start is told, on its own network', async () => {
+    const why = (p: Promise<unknown>) => quietly(() => p.then(() => 'OK', (e: { code?: string; message: string }) => `${e.code}: ${e.message}`))
+    const none = 'NO_RECOVERY_TO_CLOSE: no signed recovery can start on this Safe now: there is nothing to close'
+    const still = expect.stringMatching(/^NO_RECOVERY_TO_CLOSE: a recovery that this recovery file signed before may still start on this Safe, .*: make a new recovery file$/)
+    const kept = (chainId: number, safe: string) => [{ chainId, safe, module: LONG, recoveryNonce: '0', guardian: FILE, owner: K3, at: '2026-12-31T10:00:00Z' }]
+    for (const [net, chainId, safe] of NETS) {
+      // With no record there, and with one that cannot land any more.
+      for (const w of [(await started()).w, (await open(net)).w]) {
+        if (record(w, net)!.state === 'sending') w[net].n.nonce = 1n
+        const acc = net === 'monad' ? w.monadOp.acc : w.baseOp.acc
+        const prepare = () => why(w.baseOp.op.prepareCloseRecovery(ctx, { chainId }))
+        expect([net, await prepare()]).toEqual([net, none])
+        acc.recoverySigned = kept(10, safe)
+        expect([net, await prepare()]).toEqual([net, none])
+        acc.recoverySigned = kept(chainId, safe)
+        expect([net, await prepare()]).toEqual([net, still])
+      }
     }
   })
 
@@ -1005,7 +1063,7 @@ describe("an owner's act ends the attempt in the same step (RC-27)", () => {
     const err = spyOn(console, 'error').mockImplementation(() => {})
     const log = spyOn(console, 'log').mockImplementation(() => {})
     const { state } = await ok(w.baseOp.op.submitCancelRecovery(ctx, { chainId: 1, ...sign(p as never, passkey) }))
-    const alerts = err.mock.calls.flat().map(String).filter((l) => l.includes('[alert]'))
+    const alerts = err.mock.calls.flat().map(String).filter((l) => l.includes('recovery on k'))
     ;(err.mockRestore(), log.mockRestore())
     expect([state, w.eth.n.request, alerts, w.baseOp.disk.saves - saves]).toEqual(['done', null, [], 0])
   })

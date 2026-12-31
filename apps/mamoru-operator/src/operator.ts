@@ -93,7 +93,7 @@ import { approvalSignature, verifyApproval, type ApprovingSigner } from '@mamoru
 import { parsePasskeyKey, type RecoveryStateMessage } from '@mamoru/account/guardian/recovery'
 import { accountSetup, counterfactualAddress } from '@mamoru/account/recovery'
 import { webAuthnSigner } from '@mamoru/account/safe'
-import { GUARDIAN_CHANGE_GAS, GuardianRelay, NOT_OFFERED, NOT_WAITING, type GuardianAccount, type GuardianDone, type GuardianPhase, type GuardianPrepareBody, type GuardianToSign, type HomeGuardians } from './guardian.ts'
+import { GUARDIAN_CHANGE_GAS, GuardianRelay, NOT_OFFERED, NOT_WAITING, NOTHING_TO_CLOSE, SIGNED_AND_NOT_KEPT, type GuardianAccount, type GuardianDone, type GuardianPhase, type GuardianPrepareBody, type GuardianToSign, type HomeGuardians } from './guardian.ts'
 import { teamKeys, teamOf, teamSafeAt, teamSafeFor, type TeamSafe } from '@mamoru/account/team-safe'
 import type { TeamSafeReads } from './team-safe.ts'
 import { accountGuardians, accountSafe, noWayBackThere, SAFE_NETWORKS, type AccountGuardiansJson, type AccountSafeJson, type SafeChainId } from '@mamoru/account/guardian/every-safe'
@@ -3926,9 +3926,10 @@ export class Operator {
     return { accountKey: acc.accountKey, safe: live.safe, webauthn: live.webauthn, approver: live.approver, found: this.foundOn(acc), signed: (m, g) => this.signedOn(acc, this.cfg.chainId, m, g), ...(file ? { file: file as Address } : {}), ...(team ? { team } : {}) }
   }
 
-  /** otto/mamoru#648 (spec 018 RC-14): a request this guardian signed for this module, on no record any more, is not known to be spent. */
-  private signedOn(acc: AccountState, chainId: number, module: Address, guardian: Address): boolean {
-    return (acc.recoverySigned ?? []).some((s) => s.chainId === chainId && isAddressEqual(s.module as Address, module) && isAddressEqual(s.guardian as Address, guardian))
+  /** otto/mamoru#648 (spec 018 RC-14): the last nonce of those this guardian signed for on this module, on no record any more and not known to be spent for good. */
+  private signedOn(acc: AccountState, chainId: number, module: Address, guardian: Address): bigint | null {
+    const nonces = (acc.recoverySigned ?? []).filter((s) => s.chainId === chainId && isAddressEqual(s.module as Address, module) && isAddressEqual(s.guardian as Address, guardian)).map((s) => BigInt(s.recoveryNonce))
+    return nonces.length ? nonces.reduce((a, b) => (a > b ? a : b)) : null
   }
 
   /** otto/mamoru#615: the team's Safe this account can take by the settings of this moment, their age included. */
@@ -4429,8 +4430,13 @@ export class Operator {
   private kept(acc: AccountState, target: 'home' | 'sibling'): RecoveryRecord {
     const chainId = target === 'sibling' ? ETHEREUM_CHAIN_ID : this.cfg.chainId
     const rec = this.recoverySlots(acc).find((s) => s.chainId === chainId)?.at.guardianRecovery
-    if (!rec?.kept || rec.state !== 'sending' || rec.stopped) throw new HttpError(409, 'NO_RECOVERY_TO_CLOSE', 'no signed recovery is left to close on that Safe')
+    if (!rec?.kept || rec.state !== 'sending' || rec.stopped) throw new HttpError(409, 'NO_RECOVERY_TO_CLOSE', this.nothingToClose(acc, chainId))
     return rec
+  }
+
+  /** RC-28: why nothing can be closed there. What a file signed and is on no record (`recoverySigned`) may still start, and Mamoru cannot close it. */
+  private nothingToClose(acc: AccountState, chainId: number): string {
+    return (acc.recoverySigned ?? []).some((s) => s.chainId === chainId) ? SIGNED_AND_NOT_KEPT : NOTHING_TO_CLOSE
   }
 
   /**
@@ -4446,6 +4452,7 @@ export class Operator {
 
   /** RC-27: an owner cancelled or closed a recovery of that Safe through us, so its attempt is over now. A disk that fails undoes none of it: nothing of it leaves meanwhile. */
   private stoppedOn(acc: AccountState, { chainId, safe }: { chainId: number; safe: string }, how: 'cancelled' | 'closed' = 'cancelled'): void {
+    this.recoveryAttempts().confirms(acc, { chainId, safe })
     try {
       this.recoveryAttempts().stopped(acc, { chainId, safe }, `an owner ${how} it on ${SAFE_NETWORKS[chainId as SafeChainId] ?? `chain ${chainId}`}`)
     } catch (e) {
@@ -4498,8 +4505,9 @@ export class Operator {
     const { target, acc, live, approver } = this.stopping(ctx, body)
     if (target === 'monad') return this.guardianOnMonad(acc, approver, 'close/prepare', { safe: body?.safe })
     const relay = this.closingRelay(target)
+    const rec = this.kept(acc, target)
     return this.guardianRelayOf(target)
-      .prepareClose({ accountKey: ctx.accountKey, safe: live.safe, webauthn: live.webauthn, approver: live.approver }, relay.closing(this.kept(acc, target)))
+      .prepareClose({ accountKey: ctx.accountKey, safe: live.safe, webauthn: live.webauthn, approver: live.approver }, { ...relay.closing(rec), nothing: this.nothingToClose(acc, rec.chainId) })
       .catch((e) => this.backupRefusal(e))
   }
 
@@ -4516,6 +4524,7 @@ export class Operator {
     const kept = () => this.kept(acc, target).challenge
     const done = await this.guardianRelayOf(target).submit({ accountKey: ctx.accountKey, safe: live.safe, webauthn: live.webauthn, approver: live.approver, kept }, 'close', body, onSend).catch((e) => this.backupRefusal(e))
     console.log(`[guardian] ${ctx.accountKey.slice(0, 8)} ${shortAddress(live.safe)} on ${done.chainId} signed recovery closed${done.txHash ? ` tx ${done.txHash}` : ''}`)
+    this.recoveryAttempts().confirms(acc, done)
     if (target !== 'home') return done
     this.noteLanded(acc, done)
     return this.landed(acc, done)

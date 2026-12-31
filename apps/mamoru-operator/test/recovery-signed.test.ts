@@ -320,6 +320,36 @@ describe('the file that signed it is not set up there again from the app (#648)'
     expect(d.acc.recoverySigned).toHaveLength(1)
   })
 
+  test('while the nonce it signed for is spent and two providers do not say it of a final block yet, it says that it ended, and not that it never started', async () => {
+    const why = (d: ReturnType<typeof operator>, run: () => Promise<unknown>) => run().then(() => 'ok', (e: { code: string; message: string }) => `${e.code}: ${e.message}`)
+    const never = expect.stringMatching(/^GUARDIAN_SIGNED_BEFORE: .*never started/)
+    const ended = expect.stringMatching(/^GUARDIAN_SIGNED_BEFORE: .*was ended a short while ago, .*try again in half an hour, or make a new recovery file/)
+    const spent = { ...off, held: { [RECOVERY_MODULE]: { ...at4, nonce: 5n } } }
+    // Ops released the record of one whose close had just landed.
+    const d = operator({ ...spent, on: [RECOVERY_MODULE] })
+    d.acc.guardianRecovery = { ...first, onChain: true }
+    expect((await logged(d.release)).out).toBe('ok')
+    expect(d.acc.recoverySigned).toMatchObject([kept])
+    expect(await why(d, async () => d.op.prepareGuardian(ctx, await setUpBody()))).toEqual(ended)
+    // Of two, the last one counts.
+    d.acc.recoverySigned!.unshift({ ...d.acc.recoverySigned![0]!, recoveryNonce: '5' })
+    expect(await why(d, async () => d.op.prepareGuardian(ctx, await setUpBody()))).toEqual(never)
+    const good = released(off)
+    expect(await why(good, async () => good.op.prepareGuardian(ctx, await setUpBody()))).toEqual(never)
+    // The nonce of the module that is on says nothing of the one that it goes on to.
+    const moves = released({ on: [RECOVERY_MODULE], held: { [RECOVERY_MODULE]: { ...holding, nonce: 5n } } }, { module: LONG, recoveryNonce: '0' })
+    expect(await why(moves, async () => moves.op.prepareGuardian(ctx, await setUpBody()))).toEqual(never)
+    // And once it was signed.
+    const late = operator(spent)
+    const t = await late.op.prepareGuardian(ctx, await setUpBody())
+    late.acc.recoverySigned = [{ ...kept, at: '2026-12-29T10:00:00Z' }]
+    expect(await why(late, () => late.op.submitGuardian(ctx, approve(live, t)))).toEqual(ended)
+    delete late.acc.recoverySigned
+    late.w.set({ queued: async () => void (late.acc.recoverySigned = [{ ...kept, at: '2026-12-29T10:00:00Z' }]) })
+    expect(await why(late, () => late.op.submitGuardian(ctx, approve(live, t)))).toEqual(ended)
+    expect(late.w.sent).toEqual([])
+  })
+
   test('nor put back on a module that stayed on', async () => {
     const d = released({ ...off, on: [RECOVERY_MODULE] })
     expect((await logged(async () => d.op.prepareGuardian(ctx, await setUpBody()))).out).toBe('GUARDIAN_SIGNED_BEFORE')

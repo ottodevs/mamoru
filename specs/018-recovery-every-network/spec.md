@@ -172,7 +172,9 @@ which can then do everything the first passkey did.
   before its own send. A request that did not reach its chain is sent again without the file, with the same checks and
   growing pauses. The operators keep it until the module's nonce moves (or RC-28), then delete it. It is never logged
   and no route returns it.
-- **RC-24** The person sees one date: the latest of all the waits. Each network shows its own state beside it.
+- **RC-24** The person sees one date: the latest of all the waits. Each network shows its own state beside it. One that
+  an owner just cancelled or closed says so, and that the network is confirming it, for half an hour at most: until
+  its block is final it is on record as one that waits, and nobody is to be asked for the same cancel twice.
 - **RC-25** "Proved the file" means signed by the key that is the home's guardian on chain now. Before that, every
   request to the public routes gets one answer, whether the address exists, has a file, has a recovery or has other
   networks. A valid proof by any other key gets that same answer.
@@ -210,7 +212,10 @@ which can then do everything the first passkey did.
   another guardian of the account started, and the app says so; the cancel itself has to run, or nothing of it does.
   From the owner's signature on, Mamoru never sends that request by itself: if the close does not land, the owner
   closes it again. If the file is no longer a guardian of that Safe, the kept request is deleted and the lock
-  released; the file stays on the account's list for good (RC-14), whatever becomes of the nonce.
+  released; the file stays on the account's list for good (RC-14), whatever becomes of the nonce. A request that is on
+  no record any more (otto/mamoru#648) cannot be closed here: when it may still start, whoever asks to close one is
+  told to make a new recovery file. Once its nonce is spent, and until two providers have that in a final block, the
+  file that signed it is refused as one whose recovery ended a short while ago.
 
 ### Finishing
 

@@ -25,10 +25,20 @@ function stands(r: Pick<RecoveryRecord, 'chainId' | 'safe' | 'requestedAt' | 'ex
  */
 export type PeerStands = RecoveryStands['targets'][number] & { over?: true; kept?: true }
 
+/** RC-24: for how long an owner's stop that no final block shows yet is said to be on its way. After that it is told again as what still waits. */
+export const CONFIRMING_MS = 30 * 60_000
+
 /** Of an attempt that ended, and this operator never sent it nor saw it on chain. */
 export const neverLeft = (r: RecoveryRecord): boolean => !!r.over && r.state === 'sending' && !hasLeft(r)
 
-export function recoveryStands(rec: RecoveryRecord, waitSeconds: number): RecoveryStands {
+export function recoveryStands(rec: RecoveryRecord, waitSeconds: number, now = Date.now()): RecoveryStands {
+  const said = saidOf(rec, waitSeconds)
+  const [t] = said.targets
+  const confirming = rec.confirming !== undefined && now - Date.parse(rec.confirming) < CONFIRMING_MS && (t!.state === 'waiting' || t!.state === 'open')
+  return confirming ? { ...said, targets: [{ ...t!, confirming }] } : said
+}
+
+function saidOf(rec: RecoveryRecord, waitSeconds: number): RecoveryStands {
   // RC-27: it is not sent any more, and either what was signed can never land or nothing of it was sent.
   if (rec.stopped || neverLeft(rec)) return stands(rec, 'unsettled', 'left-behind', waitSeconds)
   switch (rec.state) {

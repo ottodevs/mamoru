@@ -710,7 +710,15 @@ describe('the ones that stay behind (RC-27, RC-31, RC-32)', () => {
       for (let i = 0; i < 2; i++) await goesFinal(w)
       // Mamoru finalizes nothing of it.
       expect(w.sent()).toEqual([0, 0, 0])
-      for (const net of all ? [w.base, w.eth, w.monad] : [w.base]) net.mine(byK3)
+      if (all) {
+        // Done there is the last thing that its operator can say of it, also with the home still waiting.
+        w.monad.mine(byK3)
+        for (let i = 0; i < 2; i++) await goesFinal(w)
+        w.line.asked.length = 0
+        await pass(w, ['base'])
+        expect([lines(w), w.line.asked]).toEqual([['waiting', 'waiting', 'done'], []])
+      }
+      for (const net of all ? [w.base, w.eth] : [w.base]) net.mine(byK3)
       for (let i = 0; i < 3; i++) await goesFinal(w)
       const state = all ? 'bound' : 'split'
       expect([all, w.slots()[0], progress(w).state, locks(w)]).toEqual([all, state, state, [false, false, false]])

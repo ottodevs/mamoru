@@ -564,7 +564,7 @@ describe('recovery file as guardian, operator relay (#512)', () => {
 
   test('RC-26: ops is told when what stops a recovery never left, for whatever reason that nobody gave; and its owner is told why when what pays for it gives one', async () => {
     const err = spyOn(console, 'error').mockImplementation(() => {})
-    const alerts = () => err.mock.calls.map((c) => c.map(String).join(' ')).filter((l) => l.startsWith('[alert]'))
+    const alerts = () => err.mock.calls.map((c) => c.map(String).join(' ')).filter((l) => l.startsWith('[alert]') && l.includes('was not sent'))
     try {
       for (const [action, o, told] of [
         ['cancel', { ...waits, sendFails: 'before' }, 1],

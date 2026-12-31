@@ -100,8 +100,8 @@ export type RecoveryProgressView = {
   startedAt: string
   /** The latest of every wait, unix seconds; null until every request is on chain. */
   readyAt: string | null
-  /** The account's Safes, home first. */
-  targets: { chainId: number; network: string; safe: string; state: 'staged' | 'sending' | 'unsettled' | 'waiting' | 'done' | 'cancelled' | 'left-behind' | 'taken' | 'open'; executeAfter: string | null; waitSeconds: number }[]
+  /** The account's Safes, home first. `confirming`: an owner cancelled it (`waiting`) or closed it (`open`) a moment ago, and that is not final yet. */
+  targets: { chainId: number; network: string; safe: string; state: 'staged' | 'sending' | 'unsettled' | 'waiting' | 'done' | 'cancelled' | 'left-behind' | 'taken' | 'open'; executeAfter: string | null; waitSeconds: number; confirming?: true }[]
   leftOut: { chainId: number; network: string; safe: string }[]
 }
 

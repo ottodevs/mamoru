@@ -40,8 +40,14 @@ describe.skipIf(!RUN)('a recovery on Base, Ethereum and Monad, on forks of the t
     expect(receipt.status).toBe('success')
   }
   const snapshot = async () => (clean = await Promise.all(forks().map((f) => f.rpc('evm_snapshot') as Promise<Hex>)))
+  /** The next blocks of a fork are of now, or right after its last one where that is ahead: what waits for a later final block has to see one. */
+  const goesOn = async (f: ReturnType<typeof forks>[number]) => {
+    const head = (await f.pc.getBlock()).timestamp
+    await f.rpc('evm_setNextBlockTimestamp', [Math.max(Math.floor(Date.now() / 1000), Number(head) + 1)])
+    await f.rpc('anvil_mine', ['0x50'])
+  }
   /** The final block is after all that was done, also by this machine's clock, which a fork can be behind: anvil's is 64 behind. */
-  const final = (w: Operators) => Promise.all(forks().map((f) => f.warp(300).then(() => f.rpc('anvil_mine', ['0x50'])))).then(() => pass(w))
+  const final = (w: Operators) => Promise.all(forks().map((f) => goesOn(f))).then(() => pass(w))
   /** The new owner of the request that waits on each, and in how many days it can end. */
   const waiting = () =>
     Promise.all(

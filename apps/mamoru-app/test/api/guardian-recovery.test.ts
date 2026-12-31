@@ -384,6 +384,13 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
       const [status, p] = await ask()
       expect([status, p]).toEqual([200, { ...stands(), targets: [{ chainId: 8453, network: 'Base', safe: getAddress(c.account), state: 'waiting', executeAfter: '1796983200', waitSeconds: 604800 }], leftOut: [] }])
       expect(w.seen).toEqual([{ path: `/api/accounts/${w.acc.accountKey}/guardian-recovery/progress`, body: { newOwner: owner } }])
+      // That a cancel of it is being confirmed is passed on as that, and nothing else in its place.
+      for (const [confirming, told] of [[true, true], ['yes', undefined], [false, undefined]] as const) {
+        say({ ...stands(), targets: [{ ...stands().targets[0], confirming }] })
+        expect((await ask())[1].targets).toEqual([expect.objectContaining({ state: 'waiting' })])
+        expect(((await ask())[1].targets as { confirming?: unknown }[])[0]!.confirming).toBe(told as never)
+      }
+      say(stands())
       // A page asks for days: it is not counted with the attempts of the network.
       for (let i = 0; i < 25; i++) expect((await ask())[0]).toBe(200)
     })

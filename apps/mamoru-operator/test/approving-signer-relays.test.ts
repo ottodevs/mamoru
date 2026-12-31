@@ -1439,10 +1439,10 @@ describe('RC-40, RC-41: a home that changed its owners, and no Safe on Ethereum 
       // Ten times it is no double, and from there on the second and the third of a Safe are not on it.
       expect(await told(SAFE, D - 2n, again)).toEqual([])
       const full = await told(SAFE, 1n, again)
-      expect([STOPS_DAY_WEI, full.length, full[0]!.includes('From 0.05 ETH on only the first of each Safe')]).toEqual([10n * D, 1, true])
+      expect([STOPS_DAY_WEI, full.length, full[0]?.includes('From 0.05 ETH on only the first of each Safe')]).toEqual([10n * D, 1, true])
       expect(await told(SAFE, 6n * D, again)).toEqual([])
       const last = await told(SAFE, 1n, again)
-      expect([last.length, last[0]!.includes('only the first of each Safe')]).toEqual([1, true])
+      expect([last.length, last[0]?.includes('only the first of each Safe')]).toEqual([1, true])
       again.now = () => Date.now() + 86_400_000
       expect([(await told(SAFE, D, again)).length, (await told(SAFE, 1n, again)).length]).toEqual([0, 1])
     })

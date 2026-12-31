@@ -14,6 +14,8 @@ export type RecoveryTarget = {
   /** Unix seconds, once the request is on chain. */
   executeAfter: string | null
   waitSeconds: number
+  /** A signer cancelled it (`waiting`) or closed it (`open`) a moment ago, and that is not final yet. */
+  confirming?: true
 }
 
 export type RecoveryProgress = {
@@ -129,6 +131,8 @@ export const recoveryCopy = {
   stoppedWhy: 'A signer of this account cancelled the recovery. Mamoru sends nothing more for it.',
   stillWaiting: 'Still waiting',
   stillWaitingText: 'Mamoru will not finish it, but anyone still can until a signer cancels it here too.',
+  closed: 'Closed',
+  confirmingText: 'The network is confirming it, which can take half an hour. Nothing else to do here.',
   openText: 'The signed request stays valid until a signer closes it. Closing it also cancels a recovery that another recovery method of the account started there.',
   taken: 'Other signers',
   takenWhy: 'The account has signers this recovery did not ask for.',
@@ -206,6 +210,14 @@ export function accountOfKit(json: unknown): Address | 'recovery-file' | null {
   if ('crypto' in k || 'Crypto' in k) return 'recovery-file'
   // A recovery file names an address too, its own: only a kit has the account's chain and set-up beside it.
   return typeof k.chainId === 'number' && typeof k.setup === 'object' && typeof k.address === 'string' ? accountOf(k.address) : null
+}
+
+/** What the line of a network says beside its name when the state alone does not say it. `risk`: a signer, or the file, has something to do. */
+export function networkSays(t: RecoveryTarget, ended: boolean): { state?: string; text: string; risk: boolean } | null {
+  if (t.confirming) return { state: t.state === 'open' ? recoveryCopy.closed : recoveryCopy.net.cancelled, text: recoveryCopy.confirmingText, risk: false }
+  if (ended && t.state === 'waiting') return { state: recoveryCopy.stillWaiting, text: recoveryCopy.stillWaitingText, risk: true }
+  if (t.state === 'open') return { text: recoveryCopy.openText, risk: false }
+  return t.state === 'left-behind' ? { text: recoveryCopy.behind(Math.round(t.waitSeconds / 86_400)), risk: true } : null
 }
 
 const FOUR = [1, 1, 1] as const

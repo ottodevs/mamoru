@@ -8,7 +8,7 @@ import type { Address } from '@mamoru/domain'
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { shortAddress } from '../lib/passkey.ts'
 import type { NewPasskey } from '../lib/guardian-recovery.ts'
-import { accountOf, accountOfKit, dayOf, endOf, forgetAttempt, isEnd, isRecoveryFile, keepEnd, keepPasskey, keptPasskey, type LeftOutSafe, listOf, mayArrive, type RecoveryClient, recoveryCopy as copy, type RecoveryProblem, recoveryProblem, type RecoveryProgress, type RecoveryTarget, saveAttempt, savedAttempt, strokeOf } from '../lib/recovery-flow.ts'
+import { accountOf, accountOfKit, dayOf, endOf, forgetAttempt, isEnd, isRecoveryFile, keepEnd, keepPasskey, keptPasskey, type LeftOutSafe, listOf, mayArrive, networkSays, type RecoveryClient, recoveryCopy as copy, type RecoveryProblem, recoveryProblem, type RecoveryProgress, type RecoveryTarget, saveAttempt, savedAttempt, strokeOf } from '../lib/recovery-flow.ts'
 import { InkHead, type InkStep } from './ink-sheet.tsx'
 import { Modal } from './ui.tsx'
 import '../recover.css'
@@ -625,14 +625,13 @@ export function RecoverAccount({ client, offered, onClose, onSignIn, onSaved }: 
 }
 
 function Network({ t, ended, onRecover }: { t: RecoveryTarget; ended: boolean; onRecover: (() => void) | undefined }) {
-  const still = ended && t.state === 'waiting'
-  const state = still ? copy.stillWaiting : t.state === 'waiting' && t.executeAfter ? copy.until(whenText(t.executeAfter)) : copy.net[t.state]
-  const text = still ? copy.stillWaitingText : t.state === 'open' ? copy.openText : t.state === 'left-behind' ? copy.behind(Math.round(t.waitSeconds / 86_400)) : null
+  const says = networkSays(t, ended)
+  const state = says?.state ?? (t.state === 'waiting' && t.executeAfter ? copy.until(whenText(t.executeAfter)) : copy.net[t.state])
   return (
-    <li data-tone={t.state === 'done' ? 'in' : still || t.state === 'left-behind' || t.state === 'taken' ? 'no' : undefined} data-testid={`recover-net-${t.chainId}`}>
+    <li data-tone={t.state === 'done' ? 'in' : says?.risk || t.state === 'taken' ? 'no' : undefined} data-testid={`recover-net-${t.chainId}`}>
       <b>{t.network}</b>
       <span>{state}</span>
-      {text ? <p>{text}</p> : null}
+      {says ? <p>{says.text}</p> : null}
       {t.state === 'left-behind' && onRecover ? (
         <button type="button" className="ink-alt ink-sm" onClick={onRecover} data-testid="recover-one">
           {copy.recoverOne(t.network)}

@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { getAddress } from 'viem'
 import { FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
 import { progressFixture, RECOVERY_CASES } from '../../src/web/fixtures/recovery.ts'
-import { accountOf, accountOfKit, dayOf, endOf, forgetAttempt, isEnd, isRecoveryFile, isSpent, keepEnd, keepPasskey, keptPasskey, listOf, mayArrive, recoveryCopy, recoveryProblem, type RecoveryProgress, saveAttempt, savedAttempt, stillOut, strokeOf } from '../../src/web/lib/recovery-flow.ts'
+import { accountOf, accountOfKit, dayOf, endOf, forgetAttempt, isEnd, isRecoveryFile, isSpent, keepEnd, keepPasskey, keptPasskey, listOf, mayArrive, networkSays, recoveryCopy, recoveryProblem, type RecoveryProgress, type RecoveryTarget, saveAttempt, savedAttempt, stillOut, strokeOf } from '../../src/web/lib/recovery-flow.ts'
 
 // otto/mamoru#497: what the recovery screens decide with no key, no prompt and no request.
 
@@ -163,6 +163,24 @@ describe('the wait', () => {
     for (const s of ['home_ready', 'split', 'bound'] as const) expect(strokeOf(progressFixture(s, NOW), NOW)).toEqual([1, 1, 1, 1])
     for (const s of ['ended', 'taken'] as const) expect(strokeOf(progressFixture(s, NOW), NOW)[3]).toBeLessThan(1)
     expect(strokeOf(progressFixture('dropped', NOW), NOW)).toEqual([1, 1, 0, 0])
+  })
+  test('what a network says of itself: just cancelled or closed, nobody is told to do it again', () => {
+    const [t] = progressFixture('waiting', NOW).targets
+    const says = (state: RecoveryTarget['state'], ended: boolean, confirming?: true) => {
+      const s = networkSays({ ...t!, state, ...(confirming ? { confirming } : {}) }, ended)
+      return s && [s.state, s.text, s.risk]
+    }
+    expect(says('waiting', false)).toBeNull()
+    expect(says('waiting', true)).toEqual(['Still waiting', recoveryCopy.stillWaitingText, true])
+    expect(says('open', true)).toEqual([undefined, recoveryCopy.openText, false])
+    for (const ended of [true, false]) {
+      expect(says('waiting', ended, true)).toEqual(['Cancelled', recoveryCopy.confirmingText, false])
+      expect(says('open', ended, true)).toEqual(['Closed', recoveryCopy.confirmingText, false])
+    }
+    expect(says('left-behind', false)).toEqual([undefined, recoveryCopy.behind(14), true])
+    for (const state of ['done', 'cancelled', 'taken', 'sending'] as const) expect(says(state, true)).toBeNull()
+    // What it says is for who cancelled, and it is not over yet: the page goes on asking.
+    expect(isEnd({ ...progressFixture('ended', NOW), targets: [{ ...t!, confirming: true }] })).toBe(false)
   })
   test('the networks in a sentence', () => {
     expect(listOf(['Monad'])).toBe('Monad')

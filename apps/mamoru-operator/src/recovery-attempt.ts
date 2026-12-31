@@ -636,6 +636,15 @@ export class RecoveryAttempts {
     ;(said as (() => void) | null)?.()
   }
 
+  /**
+   * RC-24: an owner's cancel or close of the request on `safe` ran, also when it ends nothing any more: the person is told that it is being confirmed, and
+   * not to cancel what was just cancelled. On disk with the next thing that is: after a restart it waits, as its chain says.
+   */
+  confirms(acc: AccountState, on: { chainId: number; safe: string }): void {
+    const rec = this.slots(acc).find(({ chainId }) => chainId === on.chainId)?.at.guardianRecovery
+    if (rec && same(rec.safe, on.safe) && (rec.home || this.attemptOf(acc, rec))) rec.confirming = new Date(this.now()).toISOString()
+  }
+
   /** The stop that was not stored, once more. */
   private storeAgain(acc: AccountState): void {
     const kept = this.notStored(acc)

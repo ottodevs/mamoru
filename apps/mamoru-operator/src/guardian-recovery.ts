@@ -249,6 +249,8 @@ export type RecoveryRecord = {
   onChain?: true | 'gone'
   /** RC-28: the transactions in which an owner's cancel left right behind this request. What the file signed is public with them. */
   closes?: string[]
+  /** RC-24: when an owner's cancel or close of it ran through us. Its chain says it in a final block only some minutes later. */
+  confirming?: string
   /**
    * RC-38: no owner is one the account had, and either the request never landed or the block that shows it is not final yet:
    * said to the person and, once, to ops.
@@ -712,7 +714,7 @@ export class GuardianRecoveryRelay {
   }
 
   /** RC-28: what closes a request that is kept: the file's request by itself, with no signer made for the new passkey, which gets nothing. */
-  closing(rec: RecoveryRecord): Closing {
+  closing(rec: RecoveryRecord): Omit<Closing, 'nothing'> {
     const [module, guardian, recoveryNonce] = [getAddress(rec.module!) as Address, getAddress(rec.guardian) as Address, BigInt(rec.recoveryNonce)]
     return {
       challenge: rec.challenge!,
