@@ -2061,13 +2061,13 @@ describe('what both reviews of its sixth round found (otto/mamoru#649)', () => {
       await w.review(x)
       expect(-fell(w)).toBeCloseTo(by, 4)
     }
-    // A sale with no hash yet, 95 of WETH sent beside it, and 4 % more on that: no gain, however small.
+    // A sale with no hash yet, 98 of WETH sent beside it, and 4 % more on that: no gain, however small.
     const w = world()
     await w.review({ stable: 800, weth: 100 })
     w.later()
     swap(w, -100, { state: 'submitted', block: undefined, txHash: undefined })
     w.deposit(100)
-    await w.review({ stable: 800, usdc: 100, weth: 95, by: 1.04 })
+    await w.review({ stable: 800, usdc: 100, weth: 98, by: 1.04 })
     expect(fell(w)).toBeCloseTo(0, 5)
   })
 
@@ -2080,9 +2080,9 @@ describe('what both reviews of its sixth round found (otto/mamoru#649)', () => {
     // 100 bought with all the cash, the 200 of fees to savings, a tenth less, and 100 of it sold with another wallet.
     swap(w, 100)
     w.harvest(200)
-    const after = { usdc: 90, weth: 300, each: 1, by: 0.9 }
+    const after = { usdc: 290, weth: 300, each: 1, by: 0.9 }
     await w.review(after, owed(after, 0))
-    expect(fell(w)).toBeCloseTo(0.1, 2)
+    expect(fell(w)).toBeCloseTo(0.0998, 3)
   })
 
   test('beside a sale of the engine, what somebody else sent and bought before a rise did not rise in the account', async () => {
