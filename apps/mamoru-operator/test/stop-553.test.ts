@@ -2125,6 +2125,20 @@ describe('what both reviews of its sixth round found (otto/mamoru#649)', () => {
     expect(-fell(w)).toBeCloseTo(0.15, 3)
   })
 
+  test('a harvest of a block after the read is of the next one, as what the engine trades is', async () => {
+    const w = world()
+    await w.review({ stable: 700, weth: 300 })
+    w.later()
+    w.harvest(100).block = w.block + 5
+    await w.review({ stable: 700, weth: 300 })
+    expect([w.book.last.saved, w.high]).toEqual(['0', expect.closeTo(1_000, 4)])
+    // There now, and a rise beside it: of all that was there.
+    w.later()
+    await w.review({ stable: 600, weth: 300, by: 1.5 })
+    expect(w.book.last.saved).toBe(String(raw(100)))
+    expect(-fell(w)).toBeCloseTo(0.15, 3)
+  })
+
   test('the engine buys and sells more than there was at the last read, beside a rise: it is no fall', async () => {
     // Nothing else moved, and 100 out with another wallet.
     for (const stable of [1_000, 900]) {
