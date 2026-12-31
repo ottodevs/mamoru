@@ -1,6 +1,6 @@
 // otto/mamoru#617 (spec 019 ST-05 to ST-07): the operator keeps what each owner chose and applies it over every setting.
 // A choice that was lost would buy volatile tokens for someone who chose none, so most of this is about not losing one.
-import { afterAll, afterEach, describe, expect, spyOn, test } from 'bun:test'
+import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test, type Mock } from 'bun:test'
 import { createHash, randomBytes } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -64,10 +64,11 @@ const chosen = { strategies: { [OWNER]: row(7) } }
 /** The policy the account already runs, chosen by its owner. */
 const pools = (id: number) => ({ strategies: { [OWNER]: row(id, 'policy', { policyId: 'conservador-live-v8' }) } })
 
-const logs = spyOn(console, 'log').mockImplementation(() => {})
+// One process runs every file, so the next ones get their console.log back, also when no test of this one runs.
+let logs: Mock<typeof console.log>
+beforeAll(() => { logs = spyOn(console, 'log').mockImplementation(() => {}) })
 const alerts = () => logs.mock.calls.map((c) => String(c[0])).filter((l) => l.startsWith('[alert] strategies'))
 afterEach(() => { logs.mockClear() })
-// One process runs every file: without this the next ones have no console.log to watch.
 afterAll(() => { logs.mockRestore() })
 
 describe('the choice goes on top of every setting (S-02)', () => {
