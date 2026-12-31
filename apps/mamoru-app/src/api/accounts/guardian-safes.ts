@@ -8,7 +8,7 @@ import type { SafeTx } from '@mamoru/account/safe'
 import { registryFor } from '@mamoru/registry'
 import type { Db, TeamsKnown } from '../env.ts'
 import { defaultRemoteRegistry, verifyRemote, type RemoteRegistry } from '../remote.ts'
-import { designCRow, ETHEREUM, MONAD } from './backup-owner.ts'
+import { designCRow, ETHEREUM, MONAD, NETWORK } from './backup-owner.ts'
 import { accountContext } from './operator.ts'
 import type { WaysInAnswer } from './safe-owners.ts'
 import type { AccountRow } from './store.ts'
@@ -72,10 +72,15 @@ export function guardiansToTake(home: readonly ModuleHolds[], team: Address | nu
   return want.length ? want : 'the home holds no guardian this account can take'
 }
 
+/** Why the last way back into a Safe on another network stays, with what would count there: that is not what counts at home. */
+export const lastMethodThere = (chainId: ChainThere) =>
+  `Your account on ${NETWORK[chainId]} would be left with one way in. What counts there is a wallet or a passkey that can approve on ${NETWORK[chainId]}, or a recovery method that your account on Base has too. Add one there first, then remove this one.`
+
 /**
  * One Safe of the account as its rules read it (`removalVerdict`), from what two providers of its network say; the home's comes from its
- * operator. A guardian that would stay after `going` is a way back only when it is the team's, or the one key the home holds now:
- * whose any other is, nobody said here.
+ * operator. A guardian there is a way back only when it is the team's, or the one key the home holds now: whose any other is, nobody
+ * said here. The one that is `going` may be the account's file as long as the home holds it, beside another key too. One that the home
+ * does not hold goes as one nobody knows goes there, whatever is left: a file that was taken off because it was lost still opens this Safe.
  */
 export function statusThere(o: { safe: Address; chainId: ChainThere; read: WaysInAnswer; onHome: readonly Address[]; teams: TeamSafes | null; going: Address }): GuardianStatusJson {
   const { read } = o
@@ -91,32 +96,34 @@ export function statusThere(o: { safe: Address; chainId: ChainThere; read: WaysI
     safe: o.safe.toLowerCase(),
     owners: lower(read.owners),
     threshold: read.threshold.toString(),
+    nonce: read.nonce.toString(),
     // What the rules do not ask, and nobody is shown.
-    nonce: '0',
     recoveryNonce: '0',
     moduleEnabled: on.length === 1,
     module: on.length === 1 ? on[0]!.module.toLowerCase() : null,
     guardians: lower(guardians),
     guardianThreshold: guardianThreshold.toString(),
     request: read.modules.some((h) => h.waits) ? { newOwners: [], newThreshold: '0', approvals: '0', executeAfter: '0' } : null,
-    methods: guardianMethods({ owners: read.owners, guardians, guardianThreshold, moduleEnabled: on.length === 1 } as Parameters<typeof guardianMethods>[0]),
+    methods: guardianMethods({ owners: read.owners, threshold: read.threshold, guardians: [...guardians], guardianThreshold, moduleEnabled: on.length === 1 }),
     guardiansIndependent: true,
-    foundGuardians: lower(guardians.filter((g) => !known(g) && !isAddressEqual(g, o.going))),
+    foundGuardians: lower(guardians.filter((g) => !known(g) && !(isAddressEqual(g, o.going) && among(g, o.onHome)))),
   }
 }
 
 /**
  * What a prepare for `safe` on `chainId` must be. A set-up adds what `take` says and is not there, and nothing else, and nobody the home
  * does not have is left beside them; a removal is the revoke of `guardian` alone, from the module that Safe has on. `there`: what each recovery module
- * holds for it. Null when it is exactly that; otherwise why not.
+ * holds for it, and `nonce` the one its next transaction spends: an approval of a later one would be good after others have run, and
+ * could bring back what they took off. Null when it is exactly that; otherwise why not.
  */
-export function mismatchThere(o: { safe: Address; chainId: ChainThere; body: unknown; there: readonly ModuleHolds[] } & ({ action: 'setup'; take: readonly Address[]; onHome: readonly Address[] } | { action: 'remove'; guardian: Address })): string | null {
+export function mismatchThere(o: { safe: Address; chainId: ChainThere; body: unknown; there: readonly ModuleHolds[]; nonce: bigint } & ({ action: 'setup'; take: readonly Address[]; onHome: readonly Address[] } | { action: 'remove'; guardian: Address })): string | null {
   const b = (o.body ?? {}) as Prepared
   const registry = registryFor(o.chainId)
   if (b.chainId !== o.chainId || !at(b.safe) || !isAddressEqual(at(b.safe)!, o.safe)) return 'another Safe'
   if (b.action !== o.action) return 'another action'
   const tx = preparedTx(b.tx)
   if (!tx) return 'malformed tx'
+  if (tx.nonce !== o.nonce) return 'another nonce'
   const on = o.there.filter((h) => h.on)
   if (o.action === 'setup') {
     if (on.some((h) => h.guardians.some((g) => !among(g, o.onHome)))) return 'that Safe has a guardian the home does not have'

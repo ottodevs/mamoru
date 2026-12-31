@@ -119,6 +119,16 @@ describe('the guardians of every Safe in the browser (#613)', () => {
       answering(bad)
       await expect(prepareRemoveOn('k', HOME, target, FILE)).rejects.toThrow(NO)
     }
+    // The 14-day module: a recovery module of Ethereum's, and no contract at all on Monad.
+    const LONG = getAddress('0x9BacD92F4687Db306D7ded5d4513a51EA05df25b') as Address
+    const long = (chainId: number, at: Address) => {
+      const tx = revokeGuardianTx(SENTINEL, FILE, 0n, 3n, LONG)
+      return { ...removal(chainId, at, SENTINEL, FILE, 0n), tx: json(tx), safeTxHash: safeTxHashOf(at, chainId, tx), module: LONG }
+    }
+    answering(long(1, HOME))
+    expect(await prepareRemoveOn('k', HOME, safe(1, 'sibling', [FILE]), FILE)).toMatchObject({ action: 'remove', guardian: FILE })
+    answering(long(143, MONAD))
+    await expect(prepareRemoveOn('k', HOME, safe(143, 'remote', [FILE]), FILE)).rejects.toThrow(NO)
   })
 
   test('the approval goes with its network and Safe; one for a Safe that is not created is kept', async () => {

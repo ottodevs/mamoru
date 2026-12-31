@@ -45,6 +45,11 @@ const removal = (safe: Address, chainId: number, prev: Address, guardian: Addres
   const tx = revokeGuardianTx(prev, guardian, left, 3n, RECOVERY_MODULE)
   return { prepareId: 'p1', action: 'remove', safe, chainId, safeTxHash: safeTxHashOf(safe, chainId, tx), tx: json(tx), guardian, module: RECOVERY_MODULE, expiresAt: 'x' }
 }
+/** The same answer with a transaction of another nonce, `by` more. */
+const shifted = <T extends { safe: Address; chainId: number; tx: ReturnType<typeof json> }>(p: T, by: number): T => {
+  const tx = { ...p.tx, nonce: (BigInt(p.tx.nonce) + BigInt(by)).toString() }
+  return { ...p, tx, safeTxHash: safeTxHashOf(p.safe, p.chainId, { to: tx.to, data: tx.data, operation: tx.operation, value: 0n, nonce: BigInt(tx.nonce) }) }
+}
 /** What a browser gives for an approval of `hash` by the account's passkey. */
 const assertion = (hash: Hex) => {
   const b64 = (b: Uint8Array) => Buffer.from(b).toString('base64url')
@@ -61,11 +66,15 @@ const assertion = (hash: Hex) => {
 const specOf = (home: Address) => ({ chainId: 143, policyId: ONE_AUTH_V4_REMOTE, sessionKey: at('5e'), validAfter: 0, validUntil: 0, capUsdc: '1000000000', home, homeDomain: 6 })
 const follower = (ctx: Ctx, owners = ctx.owners) => v4RemoteFromSpec({ ...ctx, owners }, specOf(ctx.address), monadRegistry, 8453).address
 
-async function world(o: { off?: string } = {}) {
+async function world(o: { off?: string; teams?: 'not read' } = {}) {
   /** What the providers of each network say the modules hold: null, one of them is down. */
   const chain: Record<number, OnModules | 'none' | null> = { 8453: on(FILE), 1: {}, 143: {} }
   /** Who signs on each. Absent: no code there. On Ethereum, the passkey and a wallet its owner proved to hold. */
   const signers: Record<number, Signers | undefined> = { 1: { owners: [SHARED, WALLET] } }
+  /** The nonce each Safe is at. */
+  const nonces: Record<number, bigint> = { 8453: 3n, 1: 3n, 143: 3n }
+  /** Networks where the second provider is from before the last transaction. */
+  const behind = new Set<number>()
   const seen: { path: string; body: Body }[] = []
   const answers: { it: (ctx: Ctx, path: string, body: Body) => unknown } = { it: () => ({}) }
   const chainFetch = async (url: string, init: RequestInit) => {
@@ -82,7 +91,7 @@ async function world(o: { off?: string } = {}) {
       return null
     }
     const rest = calls.filter((c) => mine(c.callData) === null)
-    const said = [...decodeFunctionResult({ abi: multicallAbi, functionName: 'aggregate3', data: modulesAnswer(encodeFunctionData({ abi: multicallAbi, functionName: 'aggregate3', args: [rest] }), chain[chainId] ?? {}, chainId)! })]
+    const said = [...decodeFunctionResult({ abi: multicallAbi, functionName: 'aggregate3', data: modulesAnswer(encodeFunctionData({ abi: multicallAbi, functionName: 'aggregate3', args: [rest] }), chain[chainId] ?? {}, chainId, nonces[chainId]! - (url.includes('two') && behind.has(chainId) ? 1n : 0n))! })]
     const result = calls.map((c) => (mine(c.callData) === null ? said.shift()! : { success: true, returnData: mine(c.callData)! }))
     return Response.json({ jsonrpc: '2.0', id, result: encodeFunctionResult({ abi: multicallAbi, functionName: 'aggregate3', result }) })
   }
@@ -95,7 +104,7 @@ async function world(o: { off?: string } = {}) {
     return a instanceof Response ? a : Response.json(a)
   }
   const two = (n: string) => `https://one-${n}.test/rpc,https://two-${n}.test/rpc`
-  const h = harness(undefined, { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET: 'operator-secret-for-tests-only-0123456789', BASE_RPC_URLS: two('base'), ETHEREUM_RPC_URLS: 'https://one-eth.test/rpc', ETH_RPC_URL: 'https://two-eth.test/rpc', MONAD_RPC_URLS: two('monad'), MAMORU_TEAM_SAFE: teamSafeConfig(NOW), MAMORU_TEAM_SAFE_FORMER: teamSafeConfig(OLD) }, operatorFetch, chainFetch })
+  const h = harness(undefined, { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET: 'operator-secret-for-tests-only-0123456789', BASE_RPC_URLS: two('base'), ETHEREUM_RPC_URLS: 'https://one-eth.test/rpc', ETH_RPC_URL: 'https://two-eth.test/rpc', MONAD_RPC_URLS: two('monad'), MAMORU_TEAM_SAFE: teamSafeConfig(NOW), MAMORU_TEAM_SAFE_FORMER: o.teams === 'not read' ? ',' : teamSafeConfig(OLD) }, operatorFetch, chainFetch })
   for (const f of ['guardian_recovery', 'recovery_alert_banner', 'approve_any_passkey', 'second_passkey_live', 'team_guardian']) if (f !== o.off) h.db.raw.query("INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at) VALUES (?, 1, 't', 't', '2026-09-01T00:00:00Z')").run(f)
   const res = await register(h, PASSKEY_A)
   const cookie = sessionCookie(res)
@@ -109,6 +118,8 @@ async function world(o: { off?: string } = {}) {
     home: getAddress(acc.address) as Address,
     chain,
     signers,
+    nonces,
+    behind,
     seen,
     raw: h.db.raw,
     key: acc.accountKey,
@@ -169,6 +180,25 @@ describe('a set-up on another Safe of the account (#613)', () => {
       null,
     ])
       expect([bad, await w.prepared({ chainId: 1 }, bad)]).toEqual([bad, 'BUILD_MISMATCH'])
+  })
+
+  test('only at the nonce that Safe is at: one for later would bring a file back after it was taken off, one behind goes nowhere', async () => {
+    const w = await world()
+    for (const by of [1, 2, -1]) expect([by, await w.prepared({ chainId: 1 }, shifted(setup(w.home, 1, [FILE]), by))]).toEqual([by, 'BUILD_MISMATCH'])
+    w.nonces[1] = 4n
+    expect(await w.prepared({ chainId: 1 }, setup(w.home, 1, [FILE]))).toBe('BUILD_MISMATCH')
+    expect(await w.prepared({ chainId: 1 }, shifted(setup(w.home, 1, [FILE]), 1))).toBe(200)
+    w.behind.add(1)
+    for (const by of [0, 1]) expect([by, await w.prepared({ chainId: 1 }, shifted(setup(w.home, 1, [FILE]), by))]).toEqual([by, 'CHAIN_UNREADABLE'])
+    // The home's own is not asked: nothing is signed for it here.
+    w.behind.clear()
+    w.behind.add(8453)
+    expect(await w.prepared({ chainId: 1 }, shifted(setup(w.home, 1, [FILE]), 1))).toBe(200)
+  })
+
+  test('with the team\'s Safes not read nobody is told from a file: 503, as at home', async () => {
+    const w = await world({ teams: 'not read' })
+    expect(await w.prepared({ chainId: 1 }, setup(w.home, 1, [FILE]))).toBe('CHAIN_UNREADABLE')
   })
 
   test('the home decides, read here: with no guardian, one nobody knows, a recovery that waits or a threshold of two there is nothing to take', async () => {
@@ -274,6 +304,19 @@ describe('a removal on another Safe of the account (#613)', () => {
     expect(w.seen).toHaveLength(n)
   })
 
+  test('only at the nonce that Safe is at: one for later would take off what is set up meanwhile, one behind goes nowhere', async () => {
+    const w = await world()
+    const ask = { chainId: 1, guardian: FILE }
+    w.chain[1] = on(FILE)
+    const good = removal(w.home, 1, SENTINEL, FILE, 0n)
+    for (const by of [1, 2, -1]) expect([by, await w.prepared(ask, shifted(good, by), '/remove/prepare')]).toEqual([by, 'BUILD_MISMATCH'])
+    w.nonces[1] = 4n
+    expect([await w.prepared(ask, good, '/remove/prepare'), await w.prepared(ask, shifted(good, 1), '/remove/prepare')]).toEqual(['BUILD_MISMATCH', 200])
+    const n = w.seen.length
+    w.behind.add(1)
+    expect([await w.prepared(ask, shifted(good, 1), '/remove/prepare'), w.seen.length]).toEqual(['SIGNER_NOT_READ', n])
+  })
+
   test('the answer is about the Safe that was named, also when the other one is the account\'s too', async () => {
     const w = await world()
     w.sleeve()
@@ -297,7 +340,7 @@ describe('a removal on another Safe of the account (#613)', () => {
     const row = w.raw.query('SELECT * FROM accounts WHERE account_key = ?').get(w.key) as never
     expect([await safeThere(null as never, row, 1, good, []), await safeThere(null as never, row, 1, { ...good, chainId: 143 }, [])]).toEqual([w.home, null])
     const there = (waits = false) => [{ module: RECOVERY_MODULE, on: true, guardians: [FILE], threshold: 1n, waits } as ModuleHolds]
-    const why = (body: unknown, holds = there()) => mismatchThere({ safe: w.home, chainId: 1, body, there: holds, action: 'remove', guardian: FILE })
+    const why = (body: unknown, holds = there()) => mismatchThere({ safe: w.home, chainId: 1, body, there: holds, nonce: 3n, action: 'remove', guardian: FILE })
     expect([why(good), why({ ...good, chainId: 143 }), why({ ...good, safe: STRANGER }), why({ ...good, safe: undefined }), why(good, there(true))]).toEqual([null, 'another Safe', 'another Safe', 'another Safe', 'a recovery waits there'])
   })
 
@@ -317,16 +360,16 @@ const SIG = { prepareId: 'p1', authenticatorData: 'AA', clientDataJSON: 'AA', si
 
 describe('the last way back stays, on every Safe of the account (#613, #594)', () => {
   /** The file alone on Ethereum, and who signs there. */
-  const with_ = async (s: Signers | undefined, there: Address[] = [FILE], onHome: Address[] = [FILE]) => {
-    const w = await world()
+  const with_ = async (s: Signers | undefined, there: Address[] = [FILE], onHome: Address[] = [FILE], gone = FILE, o: Parameters<typeof world>[0] = {}) => {
+    const w = await world(o)
     w.chain[8453] = on(...onHome)
     w.chain[1] = on(...there)
     w.signers[1] = s
-    const prev = there.indexOf(FILE) > 0 ? there[there.indexOf(FILE) - 1]! : SENTINEL
-    const prepare = () => w.prepared({ chainId: 1, guardian: FILE }, removal(w.home, 1, prev, FILE, BigInt(there.length - 1)), '/remove/prepare')
+    const prev = there.indexOf(gone) > 0 ? there[there.indexOf(gone) - 1]! : SENTINEL
+    const prepare = () => w.prepared({ chainId: 1, guardian: gone }, removal(w.home, 1, prev, gone, BigInt(there.length - 1)), '/remove/prepare')
     const send = async (more: Body = {}) => {
       w.says(() => ({ state: 'done' }))
-      const r = await w.post('/remove', { ...SIG, chainId: 1, guardian: FILE, ...more })
+      const r = await w.post('/remove', { ...SIG, chainId: 1, guardian: gone, ...more })
       return r.status === 200 ? 200 : r.body.code
     }
     return { w, prepare, send, both: async () => [await prepare(), await send()] }
@@ -364,7 +407,8 @@ describe('the last way back stays, on every Safe of the account (#613, #594)', (
     const one = { owners: [SHARED] }
     for (const [there, home, want] of [
       [[NOW.address, FILE], [NOW.address], [200, 200]],
-      [[OLD.address, FILE], [OLD.address], LAST],
+      [[OLD.address, FILE], [OLD.address, FILE], LAST],
+      [[OLD.address, FILE], [FILE], LAST],
       [[NOW.address, FILE], [NOW.address, FILE], [200, 200]],
       [[STRANGER, FILE], [FILE], LAST],
       [[STRANGER, FILE], [STRANGER], [200, 200]],
@@ -374,6 +418,46 @@ describe('the last way back stays, on every Safe of the account (#613, #594)', (
       const x = await with_(one, [...there], [...home])
       expect([there, home, await x.both()]).toEqual([there, home, want as never])
     }
+  })
+
+  test('one that the home does not hold any more goes also with one signer there: whoever has a file that was lost still opens that Safe', async () => {
+    const one = { owners: [SHARED] }
+    // The file it was created with, taken off at home first: there it was the last way back, and the new one waits until it is gone.
+    for (const home of [[], [NOW.address], [STRANGER]]) {
+      const x = await with_(one, [FILE], home)
+      x.w.raw.query('UPDATE accounts SET guardian = ? WHERE account_key = ?').run(FILE, x.w.key)
+      expect([home, await x.both()]).toEqual([home, [200, 200]])
+    }
+    // Two that nobody knows, one at a time, in either order.
+    const [A, B] = [at('0c'), at('0d')]
+    for (const [first, then] of [[A, B], [B, A]] as const) expect([await (await with_(one, [A, B], [FILE], first)).both(), await (await with_(one, [then], [FILE], then)).both()]).toEqual([[200, 200], [200, 200]])
+  })
+
+  test('the refusal names the network and what counts there', async () => {
+    const x = await with_({ owners: [SHARED, STRANGER] })
+    x.w.says(() => ({}))
+    for (const [path, more, network] of [['/remove/prepare', {}, 'Ethereum'], ['/remove', SIG, 'Ethereum']] as const) {
+      const r = await x.w.post(path, { ...more, chainId: 1, guardian: FILE })
+      expect([r.status, r.body.code, r.body.error]).toEqual([409, 'SIGNER_LAST_METHOD', expect.stringContaining(`Your account on ${network} would be left with one way in.`)])
+      expect(r.body.error).toContain(`can approve on ${network}`)
+    }
+    expect(x.w.seen).toEqual([])
+  })
+
+  test('the flags or the passkeys not read: who can sign there is not known, and it is no answer about ways in', async () => {
+    for (const [broken, by] of [['ops_flag_changes', 'flag'], ['second_passkeys', 'account_key']] as const) {
+      const x = await with_({ owners: [SHARED, WALLET] })
+      x.w.raw.query("INSERT INTO second_passkeys (account_key, proxy, credential_id, x, y, created_at) VALUES (?, ?, ?, ?, ?, 'x')").run(x.w.key, second.toLowerCase(), PASSKEY_B.credentialId, PASSKEY_B.x, PASSKEY_B.y)
+      // A read that fails, which is not a table that is not there yet.
+      x.w.raw.query(`ALTER TABLE ${broken} RENAME TO was`).run()
+      x.w.raw.query(`CREATE VIEW ${broken} AS SELECT * FROM was WHERE json(${by}) IS NOT NULL`).run()
+      expect([broken, await x.both(), x.w.seen]).toEqual([broken, ['SIGNER_NOT_READ', 'SIGNER_NOT_READ'], []])
+    }
+  })
+
+  test('with the team\'s Safes not read, what is left there is not known: 503, whatever signers it has', async () => {
+    const x = await with_({ owners: [SHARED, WALLET] }, [FILE], [FILE], FILE, { teams: 'not read' })
+    expect([await x.both(), x.w.seen]).toEqual([['SIGNER_NOT_READ', 'SIGNER_NOT_READ'], []])
   })
 
   test('a Safe or a home that two providers do not tell alike: 503, and nothing is prepared or sent', async () => {
@@ -433,10 +517,67 @@ describe('the Safe on Monad that is not created yet (#613)', () => {
     for (const g of [[FILE], [NOW.address], [FILE, STRANGER], [FILE, NOW.address, STRANGER]]) expect([g, await w.prepared({}, (c: Ctx) => presign(c, g), '/remote/prepare')]).toEqual([g, 'BUILD_MISMATCH'])
   })
 
+  const asked = (w: Awaited<ReturnType<typeof world>>, g: Address[], more: Body = {}) => w.prepared({}, (c: Ctx) => presign(c, g, more), '/remote/prepare')
+  const created = (w: Awaited<ReturnType<typeof world>>) => void w.raw.query('UPDATE accounts SET guardian = ? WHERE account_key = ?').run(FILE, w.key)
+
+  test('the home decides as for a Safe that is there: with one nobody knows, a recovery that waits, two modules or a threshold of two there is nothing to take', async () => {
+    for (const made of [false, true]) {
+      const w = await world()
+      if (made) created(w)
+      for (const home of [on(FILE, STRANGER), { [SEVEN]: { guardians: [FILE], waits: true } }, { [SEVEN]: { guardians: [FILE], threshold: 2n } }, { [SEVEN]: { guardians: [FILE] }, [LONG]: { guardians: [], on: true } }] as OnModules[]) {
+        w.chain[8453] = home
+        const named = (Object.values(home)[0]!.guardians ?? []) as Address[]
+        expect([made, home, await asked(w, [FILE]), await asked(w, named)]).toEqual([made, home, 'BUILD_MISMATCH', 'BUILD_MISMATCH'])
+      }
+    }
+  })
+
+  test('an account made with its file, whose operator names that file alone: signed as before, also with the team on the home, and with every flag off', async () => {
+    for (const off of [undefined, 'guardian_recovery', 'team_guardian']) {
+      const w = await world(off ? { off } : {})
+      created(w)
+      for (const home of [[FILE], [FILE, NOW.address], [NOW.address, FILE]]) {
+        w.chain[8453] = on(...home)
+        expect([off, home, await asked(w, [FILE]), await asked(w, [FILE], { guardians: undefined })]).toEqual([off, home, 200, 200])
+        for (const [g, more] of [[[NOW.address], {}], [[STRANGER], {}], [[FILE], { guardian: STRANGER }], [[FILE], { guardian: undefined }]] as const) expect([off, home, g, more, await asked(w, [...g], more)]).toEqual([off, home, g, more, 'BUILD_MISMATCH'])
+      }
+      // The team goes with it only while it is offered.
+      expect([off, await asked(w, [FILE, NOW.address])]).toEqual([off, off ? 'BUILD_MISMATCH' : 200])
+    }
+    // Of an account made without one the operator names all that it takes.
+    const w = await world()
+    w.chain[8453] = on(FILE, NOW.address)
+    expect(await asked(w, [FILE])).toBe('BUILD_MISMATCH')
+  })
+
+  test('with the team\'s Safes not read, only the file of the creation, alone on the home, is known for what it is', async () => {
+    const w = await world({ teams: 'not read' })
+    expect(await asked(w, [FILE])).toBe('CHAIN_UNREADABLE')
+    created(w)
+    expect(await asked(w, [FILE])).toBe(200)
+    w.chain[8453] = on(FILE, NOW.address)
+    expect(await asked(w, [FILE])).toBe('CHAIN_UNREADABLE')
+    w.chain[8453] = on(NOW.address)
+    expect(await asked(w, [NOW.address])).toBe('CHAIN_UNREADABLE')
+  })
+
+  test('one that is there, at the nonce it is at', async () => {
+    const w = await world()
+    const there = (by: number) =>
+      w.prepared({}, (c: Ctx) => ({ ...shifted(setup(follower(c), 143, [FILE]), by), remote: follower(c), step: 'setup', offer: { chainId: 143, address: follower(c), spec: specOf(c.address) } }), '/remote/prepare')
+    w.signers[143] = { owners: [SHARED] }
+    expect([await there(0), await there(1), await there(2), await there(-1)]).toEqual([200, 'BUILD_MISMATCH', 'BUILD_MISMATCH', 'BUILD_MISMATCH'])
+    w.behind.add(143)
+    expect(await there(0)).toBe('CHAIN_UNREADABLE')
+    w.behind.clear()
+    w.chain[143] = 'none'
+    expect(await there(0)).toBe('CHAIN_UNREADABLE')
+  })
+
   test('the home holds none, or was not read: nothing to sign', async () => {
     const w = await world()
     w.chain[8453] = {}
-    expect(await w.prepared({}, (c: Ctx) => presign(c, [FILE]), '/remote/prepare')).toBe('BUILD_MISMATCH')
+    expect(await w.prepared({}, (c: Ctx) => presign(c, [FILE]), '/remote/prepare')).toBe('GUARDIAN_LEFT_HOME')
     for (const home of [null, 'none'] as const) {
       w.chain[8453] = home
       expect([home, await w.prepared({}, (c: Ctx) => presign(c, [FILE]), '/remote/prepare')]).toEqual([home, 'CHAIN_UNREADABLE'])
@@ -448,8 +589,15 @@ describe('the Safe on Monad that is not created yet (#613)', () => {
     expect(await w.prepared({}, (c: Ctx) => presign(c, [FILE]), '/remote/prepare')).toBe('GUARDIAN_NOT_OFFERED')
     w.raw.query('UPDATE accounts SET guardian = ? WHERE account_key = ?').run(FILE, w.key)
     expect(await w.prepared({}, (c: Ctx) => presign(c, [FILE]), '/remote/prepare')).toBe(200)
-    w.chain[8453] = on()
-    expect(await w.prepared({}, (c: Ctx) => presign(c, [FILE]), '/remote/prepare')).toBe('BUILD_MISMATCH')
+    // It is told as what it is, not as an answer that did not check out: also with another one there now, which goes only if it is named.
+    for (const home of [on(), on(NOW.address)]) {
+      w.chain[8453] = home
+      expect(await w.prepared({}, (c: Ctx) => presign(c, [FILE]), '/remote/prepare')).toBe('GUARDIAN_LEFT_HOME')
+    }
+    const x = await world()
+    created(x)
+    x.chain[8453] = on(NOW.address)
+    expect([await asked(x, [FILE]), await asked(x, [NOW.address])]).toEqual(['GUARDIAN_LEFT_HOME', 200])
   })
 
   test('the browser\'s approval is made a signature of that Safe here; anything else is no approval', async () => {
@@ -469,6 +617,11 @@ describe('the Safe on Monad that is not created yet (#613)', () => {
     expect((await w.post('/remote', { signature: raw })).status).toBe(200)
     expect(w.seen.at(-1)!.body).toEqual({ signature: raw })
     const n = w.seen.length
+    // Bytes beside an assertion are the assertion's: a page that sends both is not one of ours, and nothing is guessed.
+    expect((await w.post('/remote', { ...signed, signature: raw, safeTxHash })).status).toBe(400)
+    // A passkey that does not approve for this account is told so.
+    const other = await w.post('/remote', { ...signed, safeTxHash, credentialId: PASSKEY_B.credentialId })
+    expect([other.status, other.body.code]).toEqual([409, 'SIGNER_NOT_OWNER'])
     for (const b of [{}, signed, { ...signed, safeTxHash: '0x12' }, { ...signed, safeTxHash: `0x${'11'.repeat(32)}` }, { ...signed, authenticatorData: 7, safeTxHash }]) expect([b, (await w.post('/remote', b)).status]).toEqual([b, 400])
     expect(w.seen).toHaveLength(n)
   })

@@ -348,7 +348,7 @@ export type GuardianMethods = { signing: number; recovery: number; ok: boolean }
  * every owner derived from it (`fileOwners`, e.g. `deriveRecoveryOwner` right after a finalize): one secret, one method,
  * so losing or leaking the file takes all of them at once. Without `fileOwners` it is the rule of `methodsOf`.
  */
-export function guardianMethods(r: Extract<GuardianRead, { kind: 'safe' }>, fileOwners: readonly Address[] = []): GuardianMethods {
+export function guardianMethods(r: Pick<Extract<GuardianRead, { kind: 'safe' }>, 'owners' | 'threshold' | 'guardians' | 'guardianThreshold' | 'moduleEnabled'>, fileOwners: readonly Address[] = []): GuardianMethods {
   const independent = r.guardians.filter((g) => !r.owners.some((o) => isAddressEqual(o, g)))
   const guardianOk = r.moduleEnabled && r.guardianThreshold >= 1n && BigInt(independent.length) >= r.guardianThreshold
   const ofFile = r.owners.filter((o) => fileOwners.some((f) => isAddressEqual(f, o))).length

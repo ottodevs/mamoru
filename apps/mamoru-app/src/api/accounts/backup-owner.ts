@@ -90,7 +90,7 @@ const hex32 = (v: bigint): Hex => `0x${v.toString(16).padStart(64, '0')}`
 /** otto/mamoru#508: the chains a backup follows the home to. */
 export const MONAD = 143
 export const ETHEREUM = 1
-const NETWORK: Record<number, string> = { [MONAD]: 'Monad', [ETHEREUM]: 'Ethereum' }
+export const NETWORK: Record<number, string> = { [MONAD]: 'Monad', [ETHEREUM]: 'Ethereum' }
 
 /** otto/mamoru#508: the account's design-C Safe on Monad (its own row, keyed from the home), or null. A V4 remote is not one: its owner move redeploys it with the new owners. */
 export async function designCRow(db: AppEnv['Bindings']['DB'], home: Pick<AccountRow, 'account_key' | 'user_id'>): Promise<AccountRow | null> {
