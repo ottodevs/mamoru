@@ -3,24 +3,30 @@ import { useEffect, useRef, type PointerEvent } from 'react'
 
 /**
  * otto/mamoru#634: while something covers the page, the browser's way back (its button, or a swipe from the edge of the
- * screen in the installed app) takes one step back in it, and the page under it stays.
+ * screen in the installed app) takes one step back in it, and the page under it stays. Of several, the one on top answers.
  */
-export function useBrowserBack(onBack: () => void): void {
+const covers: object[] = []
+export function useBrowserBack(onBack: () => void, covering = true): void {
   const router = useRouter({ warn: false }) as RegisteredRouter | undefined
   const back = useRef(onBack)
   back.current = onBack
-  useEffect(
-    () =>
-      router?.history.block({
-        enableBeforeUnload: false,
-        blockerFn: ({ action }) => {
-          if (action !== 'BACK') return false
-          back.current()
-          return true
-        },
-      }),
-    [router],
-  )
+  useEffect(() => {
+    if (!covering || !router) return
+    const me = {}
+    covers.push(me)
+    const off = router.history.block({
+      enableBeforeUnload: false,
+      blockerFn: ({ action }) => {
+        if (action !== 'BACK' || covers.at(-1) !== me) return false
+        back.current()
+        return true
+      },
+    })
+    return () => {
+      covers.splice(covers.indexOf(me), 1)
+      off()
+    }
+  }, [router, covering])
 }
 
 /** From here a finger is going sideways and not down the page. */

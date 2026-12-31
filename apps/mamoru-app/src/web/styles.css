@@ -425,9 +425,6 @@
   .drawer::backdrop {
     background: color-mix(in srgb, var(--color-ink) 32%, transparent);
   }
-  .drawer[open] {
-    animation: sheet-side 280ms cubic-bezier(0.2, 0.8, 0.2, 1);
-  }
   .drawer-in {
     display: grid;
     gap: 1.25rem;
@@ -452,9 +449,6 @@
       max-height: 86dvh;
       border-left: 0;
       border-top: 1px solid var(--color-wash);
-    }
-    .drawer[open] {
-      animation: sheet-up 280ms cubic-bezier(0.2, 0.8, 0.2, 1);
     }
     .drawer-in {
       padding-top: 0.6rem;
@@ -544,9 +538,6 @@
   }
   .xfer::backdrop {
     background: color-mix(in srgb, var(--color-ink) 38%, transparent);
-  }
-  .xfer[open] {
-    animation: rise 220ms ease-out;
   }
   .xfer-title {
     font-size: 1.2rem;
@@ -1156,16 +1147,6 @@
   to {
     opacity: 0;
     transform: translateY(-8px);
-  }
-}
-@keyframes sheet-side {
-  from {
-    transform: translateX(100%);
-  }
-}
-@keyframes sheet-up {
-  from {
-    transform: translateY(100%);
   }
 }
 @keyframes rise {

@@ -1,0 +1,79 @@
+/*
+ * otto/mamoru#634: how a dialog comes and goes. Transitions, so one that is closed half way in turns back from where it is, and one
+ * that a finger pulled down leaves from under it. While it leaves it is a popover, not a modal dialog (lib/sheet.ts), so its place is
+ * said here for both.
+ */
+:is(.drawer, .xfer) {
+  --t-sheet: 260ms;
+  --e-sheet: cubic-bezier(0.32, 0.72, 0, 1);
+  --away: translateY(12px);
+  --there: 0;
+  position: fixed;
+  transition: transform var(--t-sheet) var(--e-sheet), opacity var(--t-sheet) var(--e-out);
+}
+:is(.drawer, .ink-dialog)[open] {
+  --t-sheet: 340ms;
+}
+/* From the side on a wide screen, from below on a phone. */
+.drawer {
+  --away: translateX(100%);
+  --there: 1;
+}
+.xfer {
+  inset: 0;
+  height: fit-content;
+}
+.xfer:not(.ink-dialog) {
+  --t-sheet: 160ms;
+}
+.xfer:not(.ink-dialog)[open] {
+  --t-sheet: 220ms;
+}
+@media (max-width: 760px) {
+  :is(.drawer, .ink-dialog) {
+    --away: translateY(100%);
+    --there: 1;
+  }
+}
+:is(.drawer, .xfer):not([open]) {
+  transform: var(--away);
+  opacity: var(--there);
+  pointer-events: none;
+}
+:is(.drawer, .xfer)[popover] {
+  display: block;
+}
+@starting-style {
+  :is(.drawer, .xfer)[open] {
+    transform: var(--away);
+    opacity: var(--there);
+  }
+}
+:is(.drawer, .xfer)::backdrop {
+  opacity: calc(1 - var(--pull, 0));
+  animation: scrim-in 260ms var(--e-out);
+}
+:is(.drawer, .xfer):not([open])::backdrop {
+  opacity: 0;
+  animation: scrim-out 260ms var(--e-out);
+}
+@keyframes scrim-in {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes scrim-out {
+  from {
+    opacity: calc(1 - var(--left, 0));
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  :is(.drawer, .xfer) {
+    --away: none;
+    --there: 0;
+    transition: opacity 120ms ease !important;
+  }
+  :is(.drawer, .xfer)::backdrop {
+    animation-duration: 120ms !important;
+  }
+}

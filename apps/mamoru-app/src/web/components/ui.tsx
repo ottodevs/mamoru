@@ -3,6 +3,8 @@ import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'rea
 import { encodeQr, qrPath } from '../lib/qr.ts'
 import { explorerTx, useChain } from '../lib/chain.tsx'
 import { useScrollLock } from '../lib/scroll-lock.ts'
+import { useLeaving, useSheetPull } from '../lib/sheet.ts'
+import { useBrowserBack } from '../lib/use-back.ts'
 
 /** The mark and name. `site`: the Portfolio sends it to the website instead of back to the app (otto/mamoru#380). */
 export function Brand({ site }: { site?: string }) {
@@ -124,46 +126,60 @@ export function Modal({ open, onClose, title, plain = false, sheet = false, chil
   useEffect(() => {
     const d = ref.current
     if (!d) return
-    if (open && !d.open) {
-      d.showModal?.()
-      ;(titleRef.current ?? d.querySelector<HTMLElement>('[data-title]'))?.focus({ preventScroll: true })
-    }
-    if (!open && d.open) d.close()
+    if (!open) return
+    if (!d.open) d.showModal?.()
+    ;(titleRef.current ?? d.querySelector<HTMLElement>('[data-title]'))?.focus({ preventScroll: true })
   }, [open])
+  useBrowserBack(onClose, open)
+  useSheetPull(ref, open && sheet, onClose)
   // The head changed while it was open (the account was read after the tap): the focus was on the title that went.
   useEffect(() => {
     if (open && document.activeElement === document.body) (titleRef.current ?? ref.current?.querySelector<HTMLElement>('[data-title]'))?.focus({ preventScroll: true })
   }, [sheet])
+  const content = useLeaving(
+    ref,
+    open,
+    sheet ? (
+      children
+    ) : (
+      <div className={`relative ${plain ? 'px-[1.6rem] pt-7 pb-[1.6rem]' : 'px-[1.35rem] pt-5 pb-[1.4rem]'}`}>
+        <header className={`flex items-start justify-between gap-4 ${plain ? 'absolute top-3 right-3 z-10' : 'mb-4'}`}>
+          <h2 id={titleId} ref={titleRef} tabIndex={-1} className={`title heavy xfer-title ${plain ? 'sr-only' : ''}`}>
+            {title}
+          </h2>
+          <button type="button" className="xfer-close" onClick={onClose} aria-label="Close">
+            <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true">
+              <path d="M3 3l8 8M11 3l-8 8" />
+            </svg>
+          </button>
+        </header>
+        {children}
+      </div>
+    ),
+  )
+  // It leaves in the shape it had.
+  const shape = useRef('')
+  if (open) shape.current = sheet ? 'ink-dialog' : plain ? 'xfer-card' : ''
   return (
     <dialog
       ref={ref}
-      className={`xfer ${sheet ? 'ink-dialog' : plain ? 'xfer-card' : ''}`}
+      className={`xfer ${shape.current}`}
       {...(sheet ? { 'aria-label': title } : { 'aria-labelledby': titleId })}
       // React hands a dialog's close to the ones around it too: only this one's own (a passkey prompt that was closed leaves the panel under it).
       onClose={(e) => {
         if (e.target === ref.current) onClose()
       }}
+      // Escape: closed by the app, so that it leaves like with any other way out.
+      onCancel={(e) => {
+        if (e.target !== ref.current) return
+        e.preventDefault()
+        onClose()
+      }}
       onClick={(e) => {
         if (e.target === ref.current) onClose()
       }}
     >
-      {open && sheet ? (
-        children
-      ) : open ? (
-        <div className={`relative ${plain ? 'px-[1.6rem] pt-7 pb-[1.6rem]' : 'px-[1.35rem] pt-5 pb-[1.4rem]'}`}>
-          <header className={`flex items-start justify-between gap-4 ${plain ? 'absolute top-3 right-3 z-10' : 'mb-4'}`}>
-            <h2 id={titleId} ref={titleRef} tabIndex={-1} className={`title heavy xfer-title ${plain ? 'sr-only' : ''}`}>
-              {title}
-            </h2>
-            <button type="button" className="xfer-close" onClick={onClose} aria-label="Close">
-              <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true">
-                <path d="M3 3l8 8M11 3l-8 8" />
-              </svg>
-            </button>
-          </header>
-          {children}
-        </div>
-      ) : null}
+      {content}
     </dialog>
   )
 }

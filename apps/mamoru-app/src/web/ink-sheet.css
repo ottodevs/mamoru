@@ -1,8 +1,6 @@
 /* otto/mamoru#616: the ink sheet (Security, and the recovery of an account): a word in the serif, the ink stroke that fills
    per step, one step's detail under it. Tokens of the app; the paper is the page's own. Own block, unlayered. */
 .xfer.ink-dialog { width: 100%; max-width: none; height: calc(100dvh - 44px); max-height: none; margin: auto 0 0; overflow: visible; border: 0; background: none; }
-.xfer.ink-dialog[open] { animation: ink-up 320ms cubic-bezier(.32, .72, 0, 1); }
-@keyframes ink-up { from { transform: translateY(48px); opacity: 0; } }
 
 .ink-sheet {
   --pad: 22px; --thick: 32px; --bar-top: 226px; --bar-h: 66px; --hd: 338px; --seal: 104px; --out: cubic-bezier(.23, 1, .32, 1); --soft-ink: #3d3a34;
@@ -144,7 +142,7 @@
   .ink-x:hover, .ink-steps button:hover { color: var(--color-ink); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .xfer.ink-dialog[open], .ink-step, .ink-glow[data-on] b { animation: none; }
+  .ink-step, .ink-glow[data-on] b { animation: none; }
   .ink-glow[data-on] b { opacity: .8; }
   .ink-sheet * { transition-duration: 1ms !important; }
 }
