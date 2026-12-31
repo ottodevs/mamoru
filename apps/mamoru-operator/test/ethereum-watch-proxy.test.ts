@@ -5,7 +5,7 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { ethereumWatchProxy } from '../src/boot.ts'
 import { COMPONENTS } from '../src/metrics.ts'
 import { QuotaBook } from '../src/quota.ts'
-import { watchNodes, watchProviders } from '../src/recovery-watch-nodes.ts'
+import { watchLine, WatchNodes, watchNodes, watchProviders } from '../src/recovery-watch-nodes.ts'
 import { ONE_PROVIDER_METHOD, startRpcProxy } from '../src/rpc-proxy.ts'
 
 const A = 'https://a-node.example/key-a/'
@@ -102,7 +102,7 @@ describe('the proxy of the watch on Ethereum (#652)', () => {
 describe('each provider of the watch on its own (#652)', () => {
   const nodesOf = (w: ReturnType<typeof world>, operators = new Map<string, string>()) => {
     const { proxy, ask } = proxied(w)
-    const providers = [A, B, P, Q].map((url, i) => ({ url, named: i < 2 }))
+    const providers = [A, B, P, Q].map((url, i) => ({ url, ours: i < 2 }))
     return { ask, nodes: watchNodes({ url: `${proxy.url}c/ethwatch`, providers, labelOf: proxy.labelOf, operators, timeoutMs: 10_000 }) }
   }
   const call = (c: { call(a: object): Promise<{ data?: string }> }) => c.call(CALL).then((r) => r.data, (e: Error) => e)
@@ -145,14 +145,19 @@ describe('each provider of the watch on its own (#652)', () => {
   test('who runs each: by the names of the operator, or its domain; the same endpoint twice is one', () => {
     const w = world()
     const { proxy } = proxied(w)
-    const of = (urls: string[]) => watchNodes({ url: `${proxy.url}c/ethwatch`, providers: urls.map((url) => ({ url, named: url === A })), labelOf: proxy.labelOf, operators: new Map([['a-node.example', 'one'], ['b-node.example', 'one']]), timeoutMs: 1_000 })
-    expect(of([A, B, P, Q]).map((n) => [n.operator, n.named])).toEqual([['one', true], ['one', false], ['example.org', false], ['example.net', false]])
+    const of = (urls: string[]) => watchNodes({ url: `${proxy.url}c/ethwatch`, providers: urls.map((url) => ({ url, ours: url === A })), labelOf: proxy.labelOf, operators: new Map([['a-node.example', 'one'], ['b-node.example', 'one']]), timeoutMs: 1_000 })
+    expect(of([A, B, P, Q]).map((n) => [n.operator, n.domain, n.ours])).toEqual([['one', 'a-node.example', true], ['one', 'b-node.example', false], [null, 'example.org', false], [null, 'example.net', false]])
+    // Said at each start; an alert when it can tell nobody apart.
+    expect([watchLine(new WatchNodes(of([A, B, P, Q]))), watchLine(new WatchNodes(of([P, Q])))]).toEqual([
+      { none: false, line: 'the recovery watch of chain 1 has 4 providers and 1 named operator (one)' },
+      { none: true, line: 'the recovery watch of chain 1 has 2 providers and no named operator: no new recovery there is told to its owner, only to ops' },
+    ])
     expect(of([A, A.replace(/\/$/, '')]).length).toBe(1)
   })
 
   test('ours come first and the public ones are told apart; a node of this machine is asked alone', () => {
-    expect(watchProviders(A, [B], [P, Q])).toEqual([{ url: A, named: true }, { url: B, named: true }, { url: P, named: false }, { url: Q, named: false }])
-    expect(watchProviders('http://127.0.0.1:8545', [B], [P, Q])).toEqual([{ url: 'http://127.0.0.1:8545', named: true }])
+    expect(watchProviders(A, [B], [P, Q])).toEqual([{ url: A, ours: true }, { url: B, ours: true }, { url: P, ours: false }, { url: Q, ours: false }])
+    expect(watchProviders('http://127.0.0.1:8545', [B], [P, Q])).toEqual([{ url: 'http://127.0.0.1:8545', ours: true }])
   })
 
   test('the events go to the proxy, whoever the pass reads through', async () => {

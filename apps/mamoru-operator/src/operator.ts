@@ -5943,7 +5943,7 @@ export class Operator {
 
   /**
    * otto/mamoru#652: a read that shows a request nobody knew of, where a pass goes by one provider that can be a public one: what two independent ones
-   * say of it at that block, more than those that say another thing. A forged one that was kept would hide a real one for good, for its nonce is
+   * say of it at that block, more than those that say another thing, one of them of an operator that was named (`WatchNodes.agreed`). A forged one that was kept would hide a real one for good, for its nonce is
    * what later reads are compared with. Not confirmed: ops is told that one says so, nothing is kept, and the next pass asks again.
    */
   private async saidByTwo(net: WatchNet, acc: AccountState, known: readonly WatchedRecovery[], read: GuardianRead, block: EndBlock | undefined, tag: string, now: () => number): Promise<GuardianRead> {
@@ -5958,7 +5958,7 @@ export class Operator {
     let why: string
     try {
       const said = await askWitnesses(
-        net.nodes.all,
+        net.nodes.witnesses,
         async (client) => {
           const there = await relay.read(safe, block.hash as Hex, module, client)
           if (there.kind !== 'unread') return there
@@ -5972,7 +5972,7 @@ export class Operator {
       const answers = said.flatMap((s) => (s.answer ? [{ operator: s.operator, answer: s.answer }] : []))
       for (const w of new Set([word, ...answers.map((a) => requestWord(a.answer))])) {
         const { yes, no } = opinions(answers, (a) => requestWord(a.answer) === w)
-        if (yes.length < WITNESSES_NEEDED || yes.length <= no.length) continue
+        if (!net.nodes.agreed(yes, no)) continue
         if (w === word) return read
         once(`a provider says that a recovery waits on ${tag} chain ${net.chainId()} module ${shortAddress(module)}, and ${yes.length} others say another thing: they are believed`)
         return yes[0]!.answer
@@ -5981,15 +5981,15 @@ export class Operator {
     } catch (e) {
       why = e instanceof Error ? e.message.split('\n')[0]! : String(e)
     }
-    once(`one provider alone says that a recovery waits on ${tag} chain ${net.chainId()} module ${shortAddress(module)}: the account is not told yet, asked again each pass`)
-    return { kind: 'unread', error: `one provider alone says that a recovery waits: ${why}` }
+    once(`no second operator confirms that a recovery waits on ${tag} chain ${net.chainId()} module ${shortAddress(module)}: its owner is not told, asked again each pass`)
+    return { kind: 'unread', error: `no second operator confirms that a recovery waits: ${why}` }
   }
 
-  /** Whether two independent providers, more than those that say it was, say that an entry was not there with its nonce in the block it was last seen in, or that this is not the chain's block. */
+  /** Whether two independent providers (`WatchNodes.agreed`), more than those that say it was, say that an entry was not there with its nonce in the block it was last seen in, or that this is not the chain's block. */
   private async deniedByTwo(net: WatchNet, nodes: WatchNodes, e: WatchedRecovery, seen: EndBlock): Promise<boolean> {
     try {
       const said = await askWitnesses(
-        nodes.all,
+        nodes.witnesses,
         async (client) => {
           if ((await client.getBlock({ blockNumber: BigInt(seen.block) })).hash !== seen.hash) return { there: false }
           const read = await net.relay().read(getAddress(e.safe) as Address, seen.hash as Hex, watchedModule(e), client)
@@ -5999,7 +5999,7 @@ export class Operator {
         { ms: WATCH_ASK_MS, scrub: (text) => this.trustedText(text) },
       )
       const { yes, no } = opinions(said.flatMap((s) => (s.answer ? [{ operator: s.operator, there: s.answer.there }] : [])), (a) => !a.there)
-      return yes.length >= WITNESSES_NEEDED && yes.length > no.length
+      return nodes.agreed(yes, no)
     } catch {
       return false
     }

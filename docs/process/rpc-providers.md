@@ -93,10 +93,12 @@ Set in the operator env file, read at boot. Labels are host-free: the provider's
   each time. The same `eth_call` brings the time of its block, and one more than three minutes old gives its place to the next provider;
   with none newer the pass does not count. A new request, or one with a higher nonce, is kept and told to its owner once a second
   independent provider reads it at that block; while only one says it, ops is told so once a day and nothing is kept. What is kept and a
-  later read contradicts is asked again of two before it goes. For all of this a public provider counts as an operator of its own by its
-  domain. Nothing is signed or sent through it, and the end of a request still needs two of the named ones. A pass that cannot read is not
-  a whole one: after 30 minutes without one the ops channel gets the card "Vigilancia de recuperaciones ciega en Ethereum". The same card
-  comes with no `MAMORU_L1_RPC_URL`, or with an operator from before this.
+  later read contradicts is asked again of two before it goes. One of the two has to be of an operator that `MAMORU_RPC_OPERATORS` names;
+  the other can be of a domain that nobody named, and two such are not enough, for one company can run both. Each start prints how many
+  named operators it has, and with none it says in an `[alert]` that no new recovery there is told to its owner: name one more than the l1
+  provider's, so that this does not end with its quota. Nothing is signed or sent through it, and the end of a request still needs two of
+  the named ones. A pass that cannot read is not a whole one: after 30 minutes without one the ops channel gets the card "Vigilancia de
+  recuperaciones ciega en Ethereum". The same card comes with no `MAMORU_L1_RPC_URL`, or with an operator from before this.
 - **What was sent to Ethereum for an account** (otto/mamoru#613). A recovery is complete only once nothing sent there can still
   create a Safe of the lost passkey. `stateDir/bridge-out.json` keeps for that, under `onEthereum`, the highest nonce each
   relayer address signed for the account, and each userOp its owner signed that a later one does not cover. Keep the file when

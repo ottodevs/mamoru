@@ -369,13 +369,16 @@ describe('runRecoveryWatch (#512)', () => {
     const fetcher: OperatorFetch = async (url) => (asked.push(String(url)), Response.json({ chainId: 143, passAt: T0.toISOString(), requests: [entry({ chainId: 143 })] }))
     const env = { DB: db, OPERATOR_URL: 'https://op8453.test', OPERATOR_URL_143: 'https://op143.test', OPERATOR_SECRET: 's'.repeat(40) } as unknown as Env
     const [sign, err] = [spyOn(crypto.subtle, 'sign').mockImplementationOnce(async () => Promise.reject(new Error('no key'))), spyOn(console, 'error').mockImplementation(() => {})]
+    let failed: unknown = null
     try {
       await runRecoveryWatch(env, fetcher, T0)
+    } catch (e) {
+      failed = e
     } finally {
       sign.mockRestore()
       err.mockRestore()
     }
-    expect([asked, row(db).length]).toEqual([['https://op143.test/recoveries'], 1])
+    expect([failed, asked, row(db).length]).toEqual([null, ['https://op143.test/recoveries'], 1])
     expect(db.raw.query('SELECT chain_id, bad_since IS NOT NULL AS bad FROM recovery_watch_health ORDER BY chain_id').all()).toEqual([{ chain_id: 1, bad: 1 }, { chain_id: 143, bad: 0 }, { chain_id: 8453, bad: 1 }])
   })
 
@@ -734,6 +737,9 @@ describe('the Safes besides the home (#652)', () => {
     await storeRecoveries(seen, [], T0)
     expect(reads).toEqual([])
     // A row that says another account is worked out again, and what it said first stays.
+    db.raw.query(`UPDATE recovery_requests_by_module SET home_key = 'another'`).run()
+    expect([await once(at(1_200_000)), await home(a)]).toEqual([1, []])
+    // Of a home on Base alone.
     db.raw.query(`UPDATE accounts SET chain_id = 143, account_key = 'moved' WHERE account_key = ?`).run(a.account_key)
     db.raw.query(`UPDATE recovery_requests_by_module SET home_key = 'moved'`).run()
     expect(await home(a)).toEqual([])

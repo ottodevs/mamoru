@@ -314,7 +314,7 @@ let clock = T0
  * say); `fork`: the chain's blocks are now those of another one (null: no header answers). `events`: what the modules said, or `fails`; `widest`:
  * the most blocks that one question for them may span. `lacks`: how many of the next reads by the hash of a block reach a node that does not have it. `witnesses`: what the two independent providers have of those events, `events` unless said (null: they do not answer). `list`: the modules the Safe has on, or `fails`. `codes`: the code of each recovery module.
  */
-function world(o: { lacks?: number; /** The page from this block fails. */ failsAt?: number; /** The chain of the two independent providers, when it is another one. */ theirs?: string; request?: Waits; on?: Address; also?: Waits; failing?: Address[]; list?: Address[] | 'fails'; more?: boolean; codes?: (a: Address) => Hex | undefined; chainOwners?: Address[]; guardians?: Address[]; moduleNonce?: bigint; head?: Block | null; final?: bigint | null; fork?: string | null; events?: ModuleEvent[] | 'fails'; widest?: number; witnesses?: ModuleEvent[] | null; down?: boolean; now?: number; chain?: { chainId: number; registry: Registry } } = {}) {
+function world(o: { lacks?: number; /** Its node has no block of another chain than its own. */ ownBlocks?: true; /** The page from this block fails. */ failsAt?: number; /** The chain of the two independent providers, when it is another one. */ theirs?: string; request?: Waits; on?: Address; also?: Waits; failing?: Address[]; list?: Address[] | 'fails'; more?: boolean; codes?: (a: Address) => Hex | undefined; chainOwners?: Address[]; guardians?: Address[]; moduleNonce?: bigint; head?: Block | null; final?: bigint | null; fork?: string | null; events?: ModuleEvent[] | 'fails'; widest?: number; witnesses?: ModuleEvent[] | null; down?: boolean; now?: number; chain?: { chainId: number; registry: Registry } } = {}) {
   const calls: string[] = []
   const asked = new Set<Address>()
   const ranges: [number, number][] = []
@@ -353,6 +353,7 @@ function world(o: { lacks?: number; /** The page from this block fails. */ fails
           w.lacks--
           throw new Error('header for hash not found')
         }
+        if (blockHash && w.ownBlocks && !blockHash.replace(/^0x0*/, '').startsWith(w.fork ?? 'a')) throw new Error('header for hash not found')
       }
       if (functionName === 'isModuleEnabled' && o.failing?.includes(args![0] as Address)) throw new Error('HTTP 503')
       if (o.down || (functionName === 'getRecoveryRequest' && o.failing?.includes(to))) throw new Error('HTTP 503')
@@ -1585,7 +1586,7 @@ const inner = (w: Batched) => w.op as unknown as { client: PublicClient; cfg: Op
 function both(o: Parameters<typeof batchedWorld>[0] = {}, base: Parameters<typeof batchedWorld>[0] = {}) {
   const [home, there] = [batchedWorld(base), batchedWorld(o)]
   const one = { client: inner(there).client, first: inner(there).client }
-  home.op.watchEthereum(new WatchNodes([{ operator: 'one', named: true, ...one }, { operator: 'two', named: false, ...one }]), { relayer: () => OTHER, witnesses: () => inner(there).cfg.recoveryWitnesses! })
+  home.op.watchEthereum(new WatchNodes([{ operator: 'one', domain: 'one.example', ours: true, ...one }, { operator: null, domain: 'two.example', ours: false, ...one }]), { relayer: () => OTHER, witnesses: () => inner(there).cfg.recoveryWitnesses! })
   const accounts = () => Object.values(home.state.accounts)
   return { home, there, op: home.op, accounts, others: () => home.op.recoveriesView(() => T0).others }
 }
@@ -1679,8 +1680,8 @@ describe('Operator.tickRecoveryWatchEthereum (#652)', () => {
   })
 
   type Said = NonNullable<Parameters<typeof world>[0]>
-  /** Ethereum by several providers, each with what it says; the first `named` are ours. A pass, and what it told ops. */
-  function among(list: Said[], o: { named?: number; /** Whoever is asked is the only one there is, as on a fork. */ sole?: true } = {}) {
+  /** Ethereum by several providers, each with what it says; the first `ours` are ours. A pass, and what it told ops. `operators`: who runs each, of its own unless said (null: nobody named it). */
+  function among(list: Said[], o: { ours?: number; operators?: (string | null)[]; /** Whoever is asked is the only one there is, as on a fork. */ sole?: true } = {}) {
     const home = batchedWorld()
     const there = list.map((n) => {
       const w = batchedWorld(n.request ? { waiting: [SAFE2] } : {})
@@ -1688,7 +1689,7 @@ describe('Operator.tickRecoveryWatchEthereum (#652)', () => {
       return w
     })
     const watch = (which: typeof there) =>
-      home.op.watchEthereum(new WatchNodes(which.map((w, i) => ({ operator: `n${i}`, named: i < (o.named ?? list.length), client: inner(w).client, first: inner(w).client }))), { relayer: () => OTHER, witnesses: () => (o.sole ? 'none' : inner(there[0]!).cfg.recoveryWitnesses!) })
+      home.op.watchEthereum(new WatchNodes(which.map((w, i) => ({ operator: o.operators ? o.operators[i]! : `n${i}`, domain: `n${i}.example`, ours: i < (o.ours ?? list.length), client: inner(w).client, first: inner(w).client }))), { relayer: () => OTHER, witnesses: () => (o.sole ? 'none' : inner(there[0]!).cfg.recoveryWitnesses!) })
     watch(there)
     const view = () => home.op.recoveriesView(() => T0).others![0]!
     return {
@@ -1723,7 +1724,7 @@ describe('Operator.tickRecoveryWatchEthereum (#652)', () => {
 
   test('two that lie against three: more have to say it than say another thing', async () => {
     const w = among([forged, forged, {}, {}])
-    expect([await w.pass(), w.kept(), w.view().passAt]).toEqual([[expect.stringContaining('one provider alone says that a recovery waits')], [], null])
+    expect([await w.pass(), w.kept(), w.view().passAt]).toEqual([[expect.stringContaining('no second operator confirms')], [], null])
   })
 
   test('one that is behind neither hides a request nor makes it late, and two keys of one company are one', async () => {
@@ -1742,7 +1743,7 @@ describe('Operator.tickRecoveryWatchEthereum (#652)', () => {
     const others: Said[] = [{ ...real, request: { executeAfter: DUE + 60n, newOwners: [NEW] } }, { ...real, request: { executeAfter: DUE, newOwners: [OTHER] } }, { ...real, moduleNonce: 2n }]
     for (const other of others) {
       const w = among([real, other])
-      expect([others.indexOf(other), await w.pass(), w.kept()]).toEqual([others.indexOf(other), [expect.stringContaining('one provider alone')], []])
+      expect([others.indexOf(other), await w.pass(), w.kept()]).toEqual([others.indexOf(other), [expect.stringContaining('no second operator confirms')], []])
     }
   })
 
@@ -1756,11 +1757,29 @@ describe('Operator.tickRecoveryWatchEthereum (#652)', () => {
   test('only one answers: ops is told that it is one alone, once a day, nothing is kept nor compared, and the account is told when a second one says it', async () => {
     const w = among([real, { down: true }])
     const [said, ...more] = await w.pass()
-    expect([more, said, said!.length < 170]).toEqual([[], `[alert] one provider alone says that a recovery waits on acct-000 ${shortAddress(SAFE2)} chain 1 module ${shortAddress(RECOVERY_MODULE)}: the account is not told yet, asked again each pass`, true])
+    expect([more, said, said!.length < 170]).toEqual([[], `[alert] no second operator confirms that a recovery waits on acct-000 ${shortAddress(SAFE2)} chain 1 module ${shortAddress(RECOVERY_MODULE)}: its owner is not told, asked again each pass`, true])
     expect([w.kept(), w.view().passAt]).toEqual([[], null])
-    expect([await w.pass(at(5)), await w.pass(at(24 * 60))]).toEqual([[], [expect.stringContaining('one provider alone')]])
+    expect([await w.pass(at(5)), await w.pass(at(24 * 60))]).toEqual([[], [expect.stringContaining('no second operator confirms')]])
     w.says(1, { ...real, down: false })
     expect([await w.pass(at(24 * 60 + 5)), w.kept(), w.view().passAt]).toEqual([[expect.stringContaining('NOT relayed')], [[true, OTHER, '1', 'pending']], new Date(at(24 * 60 + 5)).toISOString()])
+  })
+
+  test('who runs them: two that nobody named are not two, nor two domains of one operator; one with a name and one without are, to confirm it and to deny it', async () => {
+    const pending = [[true, OTHER, '1', 'pending']]
+    const less: Said = { request: undefined, moduleNonce: 0n, fork: 'b' }
+    for (const [operators, two] of [[[null, null], false], [[null, null, null], false], [['a', 'a'], false], [['a', 'a', 'a'], false], [['a', null], true], [[null, 'a'], true], [['a', 'b'], true], [[null, null, 'a'], true]] as const) {
+      const w = among(operators.map(() => real), { operators: [...operators] })
+      const said = await w.pass()
+      expect([operators, said.map((l) => l.includes('no second operator confirms')), w.kept(), w.view().passAt !== null]).toEqual([operators, [!two], two ? pending : [], two])
+      // Told once, and asked again.
+      expect([operators, await w.pass(at(5)), w.view().passAt !== null]).toEqual([operators, [], two])
+    }
+    for (const [operators, gone] of [[['a', null, null], false], [['b', 'a', 'a'], false], [['b', 'a', null], true], [[null, 'a', null], true]] as const) {
+      const w = among([real, real, real], { operators: [...operators] })
+      await w.pass()
+      for (const i of [1, 2]) w.says(i, less)
+      expect([operators, await w.pass(at(5)), w.kept()]).toEqual([operators, gone ? [expect.stringContaining('gone with the block')] : [], [[true, OTHER, '1', gone ? 'dropped' : 'pending']]])
+    }
   })
 
   test('known, it is not asked again of everyone; the same request with a higher nonce is', async () => {
@@ -1798,6 +1817,11 @@ describe('Operator.tickRecoveryWatchEthereum (#652)', () => {
     expect([await last.pass(at(5)), last.kept()]).toEqual([[], pending])
     last.only(1)
     expect([await last.pass(at(10)), last.kept()]).toEqual([[], pending])
+    // Of another chain, their nodes lack that block and say nothing of what was in it: that it is not their chain's is the answer.
+    const gone = among([real, real, real])
+    await gone.pass()
+    for (const i of [1, 2]) gone.says(i, { ...less, fork: 'b', ownBlocks: true })
+    expect([await gone.pass(at(5)), gone.kept()]).toEqual([[expect.stringContaining('gone with the block')], [[true, OTHER, '1', 'dropped']]])
     const half = among([real, real, real, real])
     await half.pass()
     for (const i of [1, 2]) half.says(i, { ...less, fork: 'b' })
@@ -1840,7 +1864,7 @@ describe('Operator.tickRecoveryWatchEthereum (#652)', () => {
   })
 
   test('ours are asked first, and in each group another one begins each time', async () => {
-    const w = among([{}, {}, {}, {}], { named: 2 })
+    const w = among([{}, {}, {}, {}], { ours: 2 })
     const first = async () => {
       const was = w.there.map((x) => x.batches())
       await w.pass()
