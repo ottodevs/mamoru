@@ -14,7 +14,7 @@ import { FUNDING_RPC_TIMEOUT_MS, fundingRpcUrls, ReadError, rpc, rpcQuantity } f
 import { MAX_PROVIDERS, type ChainFetch } from './other-chains.ts'
 import { ownerRpcUrls } from './safe-owners.ts'
 import { answerWithCredentials, approvalsOf, approverNamed, approverOfRemoval, approvingPasskeys, hintedOwner, ownerThatSigned, prepareFor, removesItself, withCredentials, withoutOwner, type Approvals, type ApproverKey } from './approver.ts'
-import { newestOwners, ownerSetRow, readSafeOwners, settleOwnerSet } from './owner-set.ts'
+import { confirmedOwners, ownerSetRow, readSafeOwners, settleOwnerSet } from './owner-set.ts'
 import { ownersOf, type AccountRow } from './store.ts'
 import { homeNow, preparedRemoveMismatch, recordRemoval, removalOf, settleRemoval } from './owner-removal.ts'
 import { heldOf, keeps, keptForRemoval } from './session-owners.ts'
@@ -453,6 +453,7 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
       return unsettled()
     }
     const owners = (settled.owners ?? ownersOf(row)).map((o) => getAddress(o) as Address)
+    // Nothing is recorded by this one: it only holds the change when the home is not at the confirmed set.
     const chain = await readSafeOwners(chainFetch, fundingRpcUrls(c.env, row.chain_id), row.address as Address, owners)
     if (!chain || !sameOwners(chain, owners)) {
       console.error(`signer change for ${row.account_key} held: the home holds ${chain?.join(',') ?? 'no answer'}`)
@@ -652,7 +653,7 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
             console.error(`[alert] backup-owner ${row.account_key}: the operator confirmed backup ${done.backup}, the proven one is ${set?.backup ?? 'none'}`)
             return apiError(c, 502, 'Mamoru could not confirm the owners of your account after this change. Contact support before you change anything else.', 'BACKUP_OWNERS_MISMATCH')
           }
-          const chain = await readSafeOwners(chainFetch, fundingRpcUrls(c.env, row.chain_id), row.address as Address, set.signed)
+          const chain = await readSafeOwners(chainFetch, fundingRpcUrls(c.env, row.chain_id), row.address as Address)
           const verdict = confirmedOwnerSet(owners, set.signed, chain)
           if ('refuse' in verdict) {
             console.error(`[alert] backup-owner ${row.account_key}: owner set not recorded: ${verdict.refuse}`)
@@ -685,7 +686,7 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     if (row instanceof Response) return row
     const db = c.env.DB
     const [home, others, set, sent] = await Promise.all([
-      newestOwners(db, row).then((newest) => readSafeOwners(chainFetch, fundingRpcUrls(c.env, row.chain_id), row.address as Address, newest)),
+      confirmedOwners(db, row).then((owners) => readSafeOwners(chainFetch, fundingRpcUrls(c.env, row.chain_id), row.address as Address, owners)),
       followers(c, row, []),
       db.prepare('SELECT backup, backup_kind FROM account_owner_sets WHERE account_key = ?').bind(row.account_key).first<{ backup: string | null; backup_kind: string }>(),
       db.prepare("SELECT * FROM backup_follow_holds WHERE account_key = ? AND state = 'sent'").bind(row.account_key).all<FollowHold>(),
@@ -992,7 +993,7 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     const r = await operatorPost(c, row, 'backup-owner', JSON.stringify({ prepareId, authenticatorData, clientDataJSON, signature, namedRemove: named.owner }), lost, approver)
     if (r instanceof Response) return r
     if (r.status === 200) {
-      const home = await homeNow(c.env, chainFetch, row, named.after).catch((e) => {
+      const home = await homeNow(c.env, chainFetch, row).catch((e) => {
         console.error('home owners not read', e instanceof Error ? e.message : String(e))
         return null
       })

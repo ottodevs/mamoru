@@ -37,12 +37,12 @@ export async function removalOf(db: Db, accountKey: string): Promise<Removal | n
 
 /**
  * The home's owners now, to settle a removal by. While second_passkey_live is on, as every reader that ends sessions needs
- * them: said by two providers, at or after the block the kept set is from. Off: any provider's word, as before, and no block.
- * Null: not read. `expects`: the owners after the change that the caller waits for (readSafeOwners).
+ * them: said by two providers, at or after the block the kept set is from. Off: the first provider's word that answers, in
+ * their order, and no block. Null: not read.
  */
-export async function homeNow(env: Env, fetcher: ChainFetch, row: AccountRow, expects?: readonly Address[]): Promise<{ owners: Address[]; block: number } | null> {
+export async function homeNow(env: Env, fetcher: ChainFetch, row: AccountRow): Promise<{ owners: Address[]; block: number } | null> {
   if (!(await secondPasskeyLive(env.DB))) {
-    const owners = await readSafeOwners(fetcher, fundingRpcUrls(env, row.chain_id), row.address, expects)
+    const owners = await readSafeOwners(fetcher, fundingRpcUrls(env, row.chain_id), row.address)
     return owners && { owners, block: 0 }
   }
   const held = await heldOf(env.DB, row.account_key)
@@ -96,7 +96,7 @@ export async function settleRemoval(env: Env, fetcher: ChainFetch | undefined, r
   if (!r) return { state: 'none' }
   if (r.state === 'done') return { state: 'done' }
   if (!fetcher) return { state: 'unsettled', why: 'no chain read' }
-  const home = await homeNow(env, fetcher, row, r.after).catch((e) => {
+  const home = await homeNow(env, fetcher, row).catch((e) => {
     console.error('home owners not read', e instanceof Error ? e.message : String(e))
     return null
   })

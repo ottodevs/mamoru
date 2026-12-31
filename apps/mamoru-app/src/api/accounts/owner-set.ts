@@ -18,8 +18,9 @@ export const OWNERS_NEXT_MS = 700
 /**
  * getOwners() of `safe` from the first provider of `urls` that answers; null when none does. The next one is asked when the
  * one before failed, or was slow (otto/mamoru#675: one that hung held up every signer change by seconds). Their order still
- * decides: a later one may be a block behind, so its answer waits for those before it, unless it is `expects`, the set that
- * the caller knows to be the newest one.
+ * decides: a later one may be a block behind, so its answer waits for those before it, unless it is `expects`. That is only
+ * for a read that records nothing and ends no session, against a set already confirmed: a signer that was added and removed
+ * leaves the set from before, so a provider that is far behind says the set after a change that has not run.
  */
 export async function readSafeOwners(fetcher: ChainFetch, urls: readonly string[], safe: Address, expects?: readonly Address[]): Promise<Address[] | null> {
   const data = encodeFunctionData({ abi: safeAbi, functionName: 'getOwners' })
@@ -86,16 +87,14 @@ export async function ownerSetRow(db: Env['DB'], row: AccountRow): Promise<{ bac
 }
 
 /**
- * otto/mamoru#675: the newest owner set that the home may hold, as D1 knows it, for a reader that must not take an older one
- * for it (readSafeOwners `expects`): the one after the change under way, else the last confirmed one. Undefined when D1
- * cannot tell: the row still names a backup that a removal took off, and the set with it may be the one from before.
+ * otto/mamoru#675: the home's owner set when D1 has it confirmed and no change is under way: the only one that a read which
+ * records nothing takes from any provider (readSafeOwners `expects`). Undefined while an add or a removal may be running.
  */
-export async function newestOwners(db: Env['DB'], row: AccountRow): Promise<Address[] | undefined> {
+export async function confirmedOwners(db: Env['DB'], row: AccountRow): Promise<Address[] | undefined> {
   const [removal, set] = await Promise.all([removalOf(db, row.account_key), ownerSetRow(db, row)])
-  if (removal?.state === 'named') return removal.after
+  if (removal?.state === 'named') return undefined
   if (!set) return ownersOf(row)
-  const gone = removal?.state === 'done' && isAddressEqual(removal.owner, set.backup) && !set.recorded?.some((o) => isAddressEqual(o, set.backup))
-  return gone ? undefined : set.signed
+  return set.recorded && sameOwners(set.recorded, set.signed) ? set.recorded : undefined
 }
 
 /**
@@ -126,7 +125,7 @@ export async function settleOwnerSet(env: Env, fetcher: ChainFetch | undefined, 
   if (!set) return { state: 'settled', owners: null, backup: null }
   if (set.recorded && sameOwners(set.recorded, set.signed)) return { state: 'settled', owners: set.recorded, backup: set.backup }
   if (!fetcher) return { state: 'unsettled', why: 'no chain read' }
-  const chain = await readSafeOwners(fetcher, fundingRpcUrls(env, row.chain_id), row.address as Address, await newestOwners(env.DB, row))
+  const chain = await readSafeOwners(fetcher, fundingRpcUrls(env, row.chain_id), row.address as Address)
   if (!chain) return { state: 'unsettled', why: 'the home Safe could not be read' }
   if (sameOwners(chain, set.signed)) {
     await env.DB.prepare('UPDATE account_owner_sets SET owners_json = ?, updated_at = ? WHERE account_key = ? AND backup = ?').bind(JSON.stringify(set.signed), at, row.account_key, set.backup).run()

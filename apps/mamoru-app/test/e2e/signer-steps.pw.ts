@@ -29,16 +29,7 @@ const steps = (page: Page) => page.getByTestId('approval-steps')
 const line = (page: Page, id: string) => page.getByTestId(`approval-step-${id}`)
 const press = (page: Page) => page.getByTestId('approval-press')
 const calls = (page: Page) => page.evaluate(() => (globalThis as { signerCalls?: string[] }).signerCalls ?? [])
-/**
- * Opened until it stays: `lazyPreload` (src/web/lib/lazy.tsx) mounts the screen a second time when its code arrives during a
- * transition, and that closes a dialog opened in the first moment after a load. This goes once that is fixed on main (otto/mamoru#634).
- */
-const openPanel = (page: Page) =>
-  expect(async () => {
-    if (!(await page.locator('dialog[open]').count())) await page.getByTestId('security-review').first().click()
-    await page.waitForTimeout(500)
-    await expect(page.locator('dialog[open]')).toHaveCount(1, { timeout: 100 })
-  }).toPass()
+const openPanel = (page: Page) => page.getByTestId('security-review').first().click()
 const closePanel = async (page: Page) => {
   await page.keyboard.press('Escape')
   await expect(page.locator('dialog[open]')).toHaveCount(0)
@@ -167,10 +158,12 @@ test('the page reloaded before Base has it: the passkey is not created twice, an
   await expect(line(page, '8453')).toHaveAttribute('data-state', 'waiting')
   // On the account by the time the page is back.
   await page.waitForTimeout(1700)
+  // On a slow host this page may have recorded it already: each page keeps its own list.
+  const before = await calls(page)
   await page.reload()
   await openPanel(page)
   await expect(line(page, '143')).toHaveAttribute('data-state', 'now')
-  expect(await calls(page)).toContain('record')
+  expect([...before, ...(await calls(page))].filter((c) => c === 'record')).toHaveLength(1)
   expect(await calls(page)).not.toContain('prepare')
 })
 

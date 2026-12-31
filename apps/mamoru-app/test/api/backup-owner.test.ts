@@ -11,7 +11,7 @@ import { passkeyOwner, passkeyProofChallenge } from '@mamoru/account/passkey-own
 import { multiSendCallOnly } from '@mamoru/account/safe'
 import { address, baseRegistry, safeAbi } from '@mamoru/registry'
 import { BACKUP_CHALLENGE_TTL_MS, confirmedOwnerSet, preparedMismatch } from '../../src/api/accounts/backup-owner.ts'
-import { reconciledOwnerSet } from '../../src/api/accounts/owner-set.ts'
+import { OWNERS_NEXT_MS, reconciledOwnerSet } from '../../src/api/accounts/owner-set.ts'
 import type { AccountRow } from '../../src/api/accounts/store.ts'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../../packages/scenarios/webauthn/index.ts'
 import { harness, ORIGIN, PASSKEY_A, PASSKEY_B, register, sessionCookie } from './helpers.ts'
@@ -47,14 +47,17 @@ function world(built: Built = honest, at = { t: Date.parse('2026-12-03T10:00:00Z
     return Response.json(a.body, { status: a.status })
   }
   // otto/mamoru#498: the home Safe's owners as the Worker's own RPC read answers them (null: no provider answers).
-  const chain: { owners: Address[] | null; asked: number } = { owners: [backupKey.address, SIGNER], asked: 0 }
+  // `behind`: what a second provider still says, asked for when the first one takes `slow` ms.
+  const chain: { owners: Address[] | null; asked: number; slow?: number; behind?: Address[] } = { owners: [backupKey.address, SIGNER], asked: 0 }
   const chainFetch = async (_url: string, init: RequestInit) => {
     chain.asked += 1
     const req = JSON.parse(String(init.body)) as { id: number; method: string }
     // otto/mamoru#508: the Worker's own read of the account's Safe on Ethereum (ETH_RPC_DEFAULT): none there.
     if (!_url.includes('base-rpc')) return Response.json({ jsonrpc: '2.0', id: req.id, result: req.method === 'eth_chainId' ? '0x01' : req.method === 'eth_blockNumber' ? '0x64' : '0x' })
     if (!chain.owners || req.method !== 'eth_call') return new Response('down', { status: 503 })
-    return Response.json({ jsonrpc: '2.0', id: req.id, result: encodeFunctionResult({ abi: safeAbi, functionName: 'getOwners', result: chain.owners }) })
+    const second = _url.includes('base-rpc2')
+    if (!second && chain.slow) await Bun.sleep(chain.slow)
+    return Response.json({ jsonrpc: '2.0', id: req.id, result: encodeFunctionResult({ abi: safeAbi, functionName: 'getOwners', result: (second && chain.behind) || chain.owners }) })
   }
   const h = harness(() => new Date(at.t), { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET, BASE_RPC_URLS: 'https://base-rpc.test' }, operatorFetch, chainFetch })
   return {
@@ -279,6 +282,22 @@ describe('backup owner relay, Worker side (#507)', () => {
     w.chain.owners = [backupKey.address, SIGNER]
     expect((await submit()).status).toBe(200)
     expect(JSON.parse((w.h.db.raw.query('SELECT owners_json FROM account_owner_sets WHERE account_key = ?').get(o.accountKey) as { owners_json: string }).owners_json)).toEqual([backupKey.address, SIGNER])
+  })
+
+  test('otto/mamoru#675: the add of a signer that was there before is not recorded on the word of a provider from before its removal', async () => {
+    const w = world()
+    w.h.env.BASE_RPC_URLS = 'https://base-rpc.test,https://base-rpc2.test'
+    const o = await w.owner()
+    expect((await o.post('/prepare', await proofBody(await challenge(o)))).status).toBe(200)
+    Object.assign(w.chain, { owners: [SIGNER], slow: OWNERS_NEXT_MS + 300, behind: [backupKey.address, SIGNER] })
+    expect((await o.post('', { prepareId: 'p1', authenticatorData: 'a', clientDataJSON: 'b', signature: 'c' })).status).toBe(200)
+    expect(w.recorded(o.accountKey)).toBeNull()
+    // Nor by the next reader that settles it.
+    await w.reconcile(o.accountKey)
+    expect(w.recorded(o.accountKey)).toBeNull()
+    w.chain.owners = [backupKey.address, SIGNER]
+    await w.reconcile(o.accountKey)
+    expect(w.recorded(o.accountKey)).toEqual([backupKey.address, SIGNER])
   })
 
   test('#498: an add confirmed after the submit answered (BACKUP_PENDING, or a lagging read) is recorded by the next sibling check, from the chain', async () => {

@@ -8,6 +8,7 @@ import { remoteAccountKey } from '@mamoru/account/remote'
 import { teamSafe, teamSafeConfig } from '@mamoru/account/team-safe'
 import { liveWmonUsdcMonadV6 } from '@mamoru/policy'
 import { address, baseRegistry, safeAbi } from '@mamoru/registry'
+import { OWNERS_NEXT_MS } from '../../src/api/accounts/owner-set.ts'
 import { resetOperatorHealth } from '../../src/api/sleeves.ts'
 import { harness, ORIGIN, PASSKEY_A, register, sessionCookie } from './helpers.ts'
 import { modulesAnswer } from './recovery-modules.ts'
@@ -106,6 +107,8 @@ function world(env: Record<string, string> = {}) {
   }
   /** The Safe on Monad at the final block, when it is not the one of the head. */
   const final: { monad?: { owners: Address[]; nonce: bigint } } = {}
+  /** The two providers of Base: how long the first one takes, and the owners that the second one still holds when it is behind. */
+  const home: { slow: number; behind?: Address[] } = { slow: 0 }
   const chainFetch = async (url: string, init: RequestInit) => {
     const req = JSON.parse(String(init.body)) as { id: number; method: string; params: [{ data?: Hex } | string, string?] }
     const ok = (result: unknown) => Response.json({ jsonrpc: '2.0', id: req.id, result })
@@ -115,7 +118,10 @@ function world(env: Record<string, string> = {}) {
     if (!isEth && !isMonad) {
       if (req.method !== 'eth_call') return new Response('down', { status: 503 })
       const held = modulesAnswer((req.params[0] as { data: Hex }).data, chain.guardians.length ? { [RECOVERY_MODULE.toLowerCase()]: { guardians: chain.guardians } } : {}, 8453, chain.base.nonce + (url.includes('rpc2') ? off.second : 0n))
-      return ok(held ?? encodeFunctionResult({ abi: safeAbi, functionName: 'getOwners', result: chain.base.owners }))
+      if (held) return ok(held)
+      const second = url.includes('rpc2')
+      if (!second && home.slow) await Bun.sleep(home.slow)
+      return ok(encodeFunctionResult({ abi: safeAbi, functionName: 'getOwners', result: (second && home.behind) || chain.base.owners }))
     }
     if (req.method === 'eth_blockNumber') return ok('0x64')
     if (req.method === 'eth_getBlockByNumber') return isMonad ? Response.json({ jsonrpc: '2.0', id: req.id, error: { code: -32602, message: 'unsupported tag' } }) : ok({ number: '0x5a' })
@@ -138,6 +144,7 @@ function world(env: Record<string, string> = {}) {
     h,
     chain,
     final,
+    home,
     seen,
     lands,
     off,
@@ -161,7 +168,8 @@ function world(env: Record<string, string> = {}) {
       const recorded = o.recorded ?? chain.base.owners
       h.db.raw.query(`INSERT INTO account_owner_sets (account_key, backup, backup_kind, verified_at, updated_at, owners_json) VALUES (?, ?, 'wallet', 'x', 'x', ?)`).run(acc.accountKey, recorded[0]!, JSON.stringify(recorded))
       const post = (path: string, body: unknown) => h.app.request(`${ORIGIN}/api/accounts/${encodeURIComponent(acc.accountKey)}${path}`, { method: 'POST', body: JSON.stringify(body), headers: { cookie, origin: ORIGIN, 'content-type': 'application/json' } }, h.env)
-      return { ...acc, post }
+      const networks = () => h.app.request(`${ORIGIN}/api/accounts/${encodeURIComponent(acc.accountKey)}/backup-owner/networks`, { headers: { cookie } }, h.env)
+      return { ...acc, post, networks }
     },
   }
 }
@@ -349,6 +357,31 @@ describe('#594: removing a signer (Worker)', () => {
     w.answer(null)
     expect(await code(await o.post('/signers/remove/prepare', { owner: wallet2 }))).toEqual([409, 'SIGNER_LAST_METHOD'])
     expect(w.removal()).toEqual([{ owner: wallet, state: 'done' }])
+  })
+
+  // The set after the removal is the one from before that signer was added: a provider that is behind since then says it too.
+  test('otto/mamoru#675: a removal that did not run is not recorded on the word of a provider from before the add', async () => {
+    const w = world()
+    w.chain.base = { owners: [wallet2, wallet, SIGNER], nonce: 3n }
+    w.chain.monad = { owners: [wallet2, wallet, SIGNER], nonce: 7n }
+    const o = await w.owner({ monad: true })
+    w.h.db.raw.query("INSERT INTO account_signer_kinds (account_key, signer, kind, proven_at) VALUES (?, ?, 'wallet', 'x')").run(o.accountKey, wallet.toLowerCase())
+    expect((await o.post('/signers/remove/prepare', { owner: wallet2 })).status).toBe(200)
+    w.lands.now = false
+    Object.assign(w.home, { slow: OWNERS_NEXT_MS + 300, behind: [wallet, SIGNER] })
+    const kept = [[{ owner: wallet2, state: 'named' }], [{ backup: wallet2, owners_json: JSON.stringify([wallet2, wallet, SIGNER]) }]]
+    // The submit: the operator says done, and the home has not moved.
+    expect((await o.post('/signers/remove', sig('p1'))).status).toBe(200)
+    expect([w.removal(), w.ownerSet()]).toEqual(kept)
+    // The next reader that settles it.
+    expect((await o.post('/signers/remove/prepare', { owner: wallet2 })).status).toBe(200)
+    expect([w.removal(), w.ownerSet()]).toEqual(kept)
+    // And what the app shows: the signer is still on Base, and no network is said to need its removal.
+    expect(await json(await o.networks())).toEqual({ signer: { address: wallet2, kind: 'wallet', onBase: true }, networks: [{ chainId: 143, state: 'in-sync' }] })
+    // Once the home has it, it is recorded.
+    w.chain.base = { owners: [wallet, SIGNER], nonce: 4n }
+    await o.post('/backup-owner/follow', { chainId: 143 })
+    expect(w.removal()).toEqual([{ owner: wallet2, state: 'done' }])
   })
 
   test('the recovery file: refused while it is the only way back; removed once a second signer is on', async () => {
