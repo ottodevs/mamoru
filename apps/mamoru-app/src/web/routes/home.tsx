@@ -26,6 +26,7 @@ import { downloadText } from '../lib/download.ts'
 import { useDestination } from '../lib/ens.ts'
 import { decimalsOf, formatUnits, shortHex } from '../lib/format.ts'
 import { belowMinimumOf, cbbtcPrice, ceilCents, DUST_USDC, humanMessage, MIN_ENTRY_USDC, moneyTotal, overCapOf, wholeMoney, split, usd, usdExactInput, usdInput, usdPlain, type Holding, type Split } from '../lib/money.ts'
+import { useLastLook, type HeadActions } from '../lib/last-look.ts'
 import { homeNotice, ownersFirst } from '../lib/notices.ts'
 import { activationLive, everStarted, needsRetry, TERMINAL } from '../lib/ops.ts'
 import { BUCKET_LABEL, HISTORY_BUCKETS, historyRows, type HistoryBucket, type HistoryRow } from '../lib/history.ts'
@@ -288,7 +289,7 @@ export function agoText(iso: string, now: number = Date.now()): string {
  * Portfolio on the deposit-first card: nothing (the card is the action). An account with nothing to withdraw: ADD
  * CAPITAL alone, Withdraw hidden. Otherwise both.
  */
-export function headActions({ tab, example, empty, noWithdraw }: { tab: Tab; example: boolean; empty: EmptyAccount; noWithdraw: boolean }): 'none' | 'add' | 'both' {
+export function headActions({ tab, example, empty, noWithdraw }: { tab: Tab; example: boolean; empty: EmptyAccount; noWithdraw: boolean }): HeadActions {
   if (example || (tab === 'portfolio' && empty)) return 'none'
   return noWithdraw || empty ? 'add' : 'both'
 }
@@ -2394,11 +2395,14 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // otto/mamoru#617 (spec 019 ST-10, ST-14, ST-17), #616: one notice at a time (lib/notices.ts). The strategy waits behind any
   // signature and until the account's security is settled. Whoever only looks at the account sees its strategy, with nothing to press.
   const choosable = !!strategyView && !past && canChoose(f)
+  // otto/mamoru#634: neither is known before its own reads are in (or gave up).
+  const fundsRead = !!f || liveDown
+  const strategyRead = !strategiesOn || (fundsRead && !strategy.isPending && !ops.isPending)
   const notice = homeNotice({
     sec: security.sec,
     recovery: asks.waiting.length > 0 || asks.off.length > 0,
-    signature: cases.length > 0,
-    strategies: choosable && !empty && !strategyView.choice && !strategyView.keptPools && !sessionData?.readOnly,
+    signature: cases.length > 0 || (fundsRead ? false : null),
+    strategies: strategyRead ? choosable && !empty && !strategyView.choice && !strategyView.keptPools && !sessionData?.readOnly : null,
     recoveryOffered: recoveryOffered(sessionData),
   })
   // otto/mamoru#512, #497: one band for every request, whatever its network.
@@ -2478,12 +2482,10 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // otto/mamoru#521: on the deposit-first Portfolio the card is the action; the header keeps its title only.
   // otto/mamoru#475: REPORT and its period card on Portfolio, while the /ops flag user_report covers the account.
   const report = tab === 'portfolio' && sessionData?.userReport === true && chain.chainId === BASE_SLEEVE.chainId ? <ReportAction key={accountKey} accountKey={accountKey} since={vsIdle.data?.since ?? null} /> : undefined
-  const shownActions = headActions({ tab, example, empty, noWithdraw })
   // otto/mamoru#520: the visitor's example account is this page with the visitor's header (the greeting, OPEN ACCOUNT).
   const exampleFrame = useExampleFrame()
   // otto/mamoru#520 (Ot, 8 Dec): Stats is one page, the same for everyone: no actions, banners, notices or signatures.
   const quiet = tab === 'stats' || !!exampleFrame
-  const head = exampleFrame || tab === 'stats' ? <TabHead tab={tab} /> : <TabHead tab={tab} actions={shownActions === 'none' ? null : { onAdd: addMoney, onWithdraw: shownActions === 'both' ? () => withdraw() : null, ...actionsOff, report }} />
   const engineStatusShown = whole ? shownStatus(plan, whole.f, rejoin) : null
   const engineShown = engineStatusShown?.line ?? null
   // No live read and no past one: said in the frame. Waiting for the first read: a placeholder in the tab.
@@ -2560,6 +2562,15 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
       ),
     ),
   ]
+  // otto/mamoru#634: the band and Withdraw arrive with reads of their own; until those are in, the tab keeps the room and the
+  // buttons it had on the last visit. Withdraw is off until there is something it can act on, as with a past reading.
+  const wrap = useRef<HTMLDivElement>(null)
+  const settled = !!sessionData && fundsRead && strategyRead && !ownersPending && !ops.isPending
+  const readActions = headActions({ tab, example, empty, noWithdraw })
+  const look = useLastLook({ accountKey, tab, settled, head: readActions, shown: `${notice} ${signFirst} ${cases.length} ${frameNotes.length}`, wrap })
+  const shownActions = f || liveDown ? readActions : (look.head ?? readActions)
+  const room = notice === null && !frameNotes.length ? look.room : 0
+  const head = exampleFrame || tab === 'stats' ? <TabHead tab={tab} /> : <TabHead tab={tab} actions={shownActions === 'none' ? null : { onAdd: addMoney, onWithdraw: shownActions === 'both' ? () => withdraw() : null, ...actionsOff, report }} />
   // The example's notice, first in the frame and the one live control while the example shows (see `inert` below).
   const exampleNote = example ? (
     <div className="wc-notes frame-notes" data-testid="example-frame">
@@ -2603,7 +2614,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
           their buttons (signature, Start, restart, Leave Monad, retry) are hidden, kept mounted so a prepared step is not
           lost, and come back as they were when the example closes. otto/mamoru#520: the same on Stats, for everyone. One
           wrapper on every tab, so switching to Stats (or the example opening) never remounts what it holds. */}
-      <div className="frame-wrap" inert={(depositFirstOn && example) || quiet} hidden={(depositFirstOn && example) || quiet} data-example={(depositFirstOn && example) || undefined}>
+      <div ref={wrap} className="frame-wrap" inert={(depositFirstOn && example) || quiet} hidden={(depositFirstOn && example) || quiet} data-example={(depositFirstOn && example) || undefined}>
         {recoveryNote}
         {signBanner}
         {startRow}
@@ -2611,6 +2622,11 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
         {securityNote}
         {strategiesNotice}
         {frame}
+        {room ? (
+          <div className="band-room" style={{ height: room }} aria-hidden="true" data-testid="band-room">
+            <i />
+          </div>
+        ) : null}
       </div>
       {head}
       {tab === 'portfolio' ? (

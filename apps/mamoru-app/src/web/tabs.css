@@ -91,11 +91,16 @@
 
 /* otto/mamoru#517 (6, mock v26): one loading look on every tab, the same skeleton and shimmer; the content then fades in
    the same way on each (Stats' .sx-body included). */
-.tab-skel { display: flow-root; margin-top: 22px; }
+/* A screen of it at least, as what comes in its place: the footer is under the fold from the first frame, and stays there. */
+.tab-skel { display: flow-root; min-height: 100svh; margin-top: 22px; }
+/* otto/mamoru#634: the room of the band this account had here last time, until this visit's reads say whether there is one. */
+.band-room { box-sizing: border-box; padding: 4px 0 16px; }
+.band-room i { display: block; height: 100%; }
+@media (max-width: 759px) { .band-room { padding: 0 0 14px; } }
 .tab-skel i { display: block; height: 16px; margin: 14px 0; }
 /* otto/mamoru#519: one figure not read yet (FigSkeleton) takes the same shimmer; its slot sets the size. */
 .tab-skel-fig { display: inline-block; vertical-align: middle; width: 4.5em; height: .8em; }
-.tab-skel i, .tab-skel-fig { border-radius: 4px; background: linear-gradient(90deg, color-mix(in srgb, var(--color-wash) 75%, transparent) 0%, color-mix(in srgb, var(--color-wash) 35%, transparent) 50%, color-mix(in srgb, var(--color-wash) 75%, transparent) 100%); background-size: 200% 100%; animation: tab-shimmer 1.3s ease-in-out infinite; }
+.tab-skel i, .band-room i, .tab-skel-fig { border-radius: 4px; background: linear-gradient(90deg, color-mix(in srgb, var(--color-wash) 75%, transparent) 0%, color-mix(in srgb, var(--color-wash) 35%, transparent) 50%, color-mix(in srgb, var(--color-wash) 75%, transparent) 100%); background-size: 200% 100%; animation: tab-shimmer 1.3s ease-in-out infinite; }
 .tab-skel i:nth-child(1) { width: 38%; }
 .tab-skel i:nth-child(2) { width: 72%; }
 .tab-skel i:nth-child(3) { width: 56%; }
@@ -104,5 +109,5 @@
 @keyframes tab-in { from { opacity: 0; } to { opacity: 1; } }
 .home > .tr, .home > .wc-panel, .tab-history > .history-panel, .sx-body { animation: tab-in .2s ease; }
 @media (prefers-reduced-motion: reduce) {
-  .tab-skel i, .tab-skel-fig, .home > .tr, .home > .wc-panel, .tab-history > .history-panel, .sx-body { animation: none; }
+  .tab-skel i, .band-room i, .tab-skel-fig, .home > .tr, .home > .wc-panel, .tab-history > .history-panel, .sx-body { animation: none; }
 }

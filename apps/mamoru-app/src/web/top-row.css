@@ -88,8 +88,11 @@
 @media (prefers-reduced-motion: reduce) { .tr-pill .chev, .tr-pill .chev svg { transition: none; } }
 .tr-pill.na { cursor: default; padding: 10px 0; font-size: 40px; color: var(--color-muted); }
 /* otto/mamoru#519: the figures' skeletons (FigSkeleton), each the size of the figure it stands for. */
-.tr-sk-pill { width: 4.2em; height: .9em; }
-.tr-sk-apr { width: 2.6em; height: .8em; }
+.tr-pill.wait { cursor: default; padding-left: 0; border: 1px solid transparent; }
+.tr-pill.wait .chev { visibility: hidden; min-height: 1.1em; }
+.tab-skel-fig.tr-sk-pill { width: 4.2em; height: .9em; }
+.tab-skel-fig.tr-sk-apr { width: 2.6em; height: .8em; }
+.tr-apr .n .tr-sk-apr { vertical-align: top; margin-top: .1em; }
 .tr-cap { margin: 12px 0 0; font-size: 13.5px; color: var(--color-stone); }
 
 /* The breakdown card (v32), to the right of the pill on desktop, under it on a phone. One size for every row. */

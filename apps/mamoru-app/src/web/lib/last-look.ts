@@ -1,0 +1,73 @@
+// otto/mamoru#634: what stood above a tab the last time this browser showed it. A notice and Withdraw depend on reads that take
+// seconds; their room is kept from the first frame, so nothing under them moves when they arrive. Sizes only: what a notice
+// says, and whether there is one, always comes from this visit's own reads.
+import { useEffect, useMemo, type RefObject } from 'react'
+
+export type HeadActions = 'none' | 'add' | 'both'
+export interface LastLook {
+  /** The height of everything in the band's place, margins included, and the page's width it was measured at. */
+  room: number
+  width: number
+  head: HeadActions
+}
+
+type Store = Pick<Storage, 'getItem' | 'setItem'>
+const key = (accountKey: string, tab: string) => `mamoru:last-look:${accountKey}:${tab}`
+/** No notice is taller than this; a number from storage that is, is not one of ours. */
+const MAX_ROOM = 1200
+
+function local(): Store | null {
+  try {
+    return typeof localStorage === 'undefined' ? null : localStorage
+  } catch {
+    return null
+  }
+}
+
+export function readLook(accountKey: string, tab: string, store: () => Store | null = local): LastLook | null {
+  try {
+    const v = JSON.parse(store()?.getItem(key(accountKey, tab)) ?? 'null') as Partial<LastLook> | null
+    if (!v || typeof v.room !== 'number' || typeof v.width !== 'number' || !(v.room >= 0 && v.room <= MAX_ROOM)) return null
+    return v.head === 'none' || v.head === 'add' || v.head === 'both' ? { room: v.room, width: v.width, head: v.head } : null
+  } catch {
+    return null
+  }
+}
+
+export function writeLook(accountKey: string, tab: string, look: LastLook, store: () => Store | null = local): void {
+  try {
+    store()?.setItem(key(accountKey, tab), JSON.stringify(look))
+  } catch {
+    // Private window or blocked storage: the next visit moves once, as a first one does.
+  }
+}
+
+/** The height of what the band's place holds, its margins included. A dialog opened from there takes none. */
+export function roomOf(wrap: Element): number {
+  let sum = 0
+  for (const el of wrap.children) {
+    if (!(el instanceof HTMLElement) || el.offsetParent === null) continue
+    const css = getComputedStyle(el)
+    sum += el.getBoundingClientRect().height + (parseFloat(css.marginTop) || 0) + (parseFloat(css.marginBottom) || 0)
+  }
+  return Math.round(sum * 100) / 100
+}
+
+const pageWidth = () => (typeof document === 'undefined' ? 0 : document.documentElement.clientWidth)
+
+/**
+ * While the reads are on their way (`settled` false): how the tab looked last time. `room` is 0 at another width, where the
+ * notice has another height. Once they are in, what the tab shows now is written down for the next visit; `shown` changes
+ * with anything that changes that.
+ */
+export function useLastLook(o: { accountKey: string; tab: string; settled: boolean; head: HeadActions; shown: string; wrap: RefObject<HTMLElement | null> }): { room: number; head: HeadActions | null } {
+  const { accountKey, tab, settled, head, shown, wrap } = o
+  const last = useMemo(() => readLook(accountKey, tab), [accountKey, tab])
+  useEffect(() => {
+    const el = wrap.current
+    if (!settled || !el || el.hidden) return
+    writeLook(accountKey, tab, { room: roomOf(el), width: pageWidth(), head })
+  }, [accountKey, tab, settled, head, shown, wrap])
+  if (settled || !last) return { room: 0, head: null }
+  return { room: last.width === pageWidth() ? last.room : 0, head: last.head }
+}

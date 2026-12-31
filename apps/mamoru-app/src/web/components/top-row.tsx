@@ -207,7 +207,15 @@ export function BreakdownCard({ p, deposited, onClose, bench = 'USDC' }: { p: Pe
 
 /** The pill: ▲ +19.16 USDC with the chevron that opens the breakdown; red and ▼ below the baseline. */
 function Pill({ p, loading, open, onToggle, cardId }: { p: PeriodView | null; loading: boolean; open: boolean; onToggle: () => void; cardId: string }) {
-  if (!p && loading) return <span className="tr-pill na" data-testid="vs-idle-net"><FigSkeleton className="tr-sk-pill" /></span>
+  // The arrow's room gives it the height it has with the figure in it.
+  if (!p && loading) {
+    return (
+      <span className="tr-pill wait" data-testid="vs-idle-net">
+        <FigSkeleton className="tr-sk-pill" />
+        <span className="chev" aria-hidden="true" />
+      </span>
+    )
+  }
   if (!p) return <span className="tr-pill na" data-testid="vs-idle-net">{topRowCopy.na}</span>
   const down = p.net < 0
   return (
@@ -251,6 +259,13 @@ function Apr({ pct, loading, what, info, testid }: { pct: number | null; loading
 export function FigSkeleton({ className = '' }: { className?: string }) {
   return <span className={`tab-skel-fig${className ? ` ${className}` : ''}`} role="status" aria-busy="true" aria-label="Loading" data-testid="fig-skeleton" />
 }
+
+/** otto/mamoru#634: the room of a line that comes with the read, so what is under it does not move when it does. */
+const LineRoom = ({ className }: { className: string }) => (
+  <p className={className} aria-hidden="true">
+    &nbsp;
+  </p>
+)
 
 const EYE = 'M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z'
 /** otto/mamoru#517 (7, mock v26): HIDE / SHOW beside TOTAL VALUE, one fixed width, so switching moves nothing. */
@@ -437,6 +452,8 @@ export function TopRow({ v, loading = false, netComing = false, total, totalPast
             <p className="tr-dep" data-testid="deposited">
               {topRowCopy.deposited} <b>{complete ? <Fig text={num(v.netDeposited.usd)} /> : netComing ? <FigSkeleton className="tr-sk-apr" /> : topRowCopy.na}</b>
             </p>
+          ) : waiting ? (
+            <LineRoom className="tr-dep" />
           ) : null}
           {under}
         </div>
@@ -458,6 +475,8 @@ export function TopRow({ v, loading = false, netComing = false, total, totalPast
             <p className="tr-cap" data-testid="vs-idle-since">
               {topRowCopy.since} {sinceLabel(p.since, dayLabel(p.since))}
             </p>
+          ) : waiting || netComing ? (
+            <LineRoom className="tr-cap" />
           ) : null}
         </div>
         <div className="tr-aprs">
@@ -479,7 +498,9 @@ export function TopRow({ v, loading = false, netComing = false, total, totalPast
           ) : (
             <>
               <div className="tr-chart empty" aria-hidden="true" />
-              <div className="tr-ax" aria-hidden="true" />
+              <div className="tr-ax" aria-hidden="true">
+                <span>&nbsp;</span>
+              </div>
             </>
           )}
         </div>

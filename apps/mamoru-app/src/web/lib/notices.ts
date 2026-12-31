@@ -14,14 +14,17 @@ export const ownersFirst = (sec: AccountSecurity | undefined): boolean => !!sec?
  *
  * Security is settled at level 2 (a second signer and a recovery method), or with a second signer where the recovery cannot
  * be set up yet: a notice nobody can act on would keep the strategy out for good. A guardian nobody knows can always be removed. Never while the owners were not read.
+ *
+ * otto/mamoru#634: `null` is "not read yet". What comes after it in this order waits, or it would show for a moment and leave.
  */
-export function homeNotice(o: { sec: AccountSecurity | undefined; recovery: boolean; signature: boolean; strategies: boolean; /** The account can add a recovery method now. */ recoveryOffered: boolean }): HomeNotice | null {
+export function homeNotice(o: { sec: AccountSecurity | undefined; recovery: boolean; signature: boolean | null; strategies: boolean | null; /** The account can add a recovery method now. */ recoveryOffered: boolean }): HomeNotice | null {
   if (o.recovery) return 'recovery'
   const { sec } = o
   if (ownersFirst(sec)) return 'security'
   if (o.signature) return 'signature'
-  if (!sec?.known) return null
+  if (!sec?.known || o.signature === null) return null
   if (sec.level === 0 || sec.reason === 'unknown-guardian' || (sec.level === 1 && (!sec.secondSigner || o.recoveryOffered))) return 'security'
+  if (o.strategies === null) return null
   if (o.strategies) return 'strategies'
   return sec.passkeyBackup ? null : 'backup'
 }
