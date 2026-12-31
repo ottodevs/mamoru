@@ -1,5 +1,5 @@
 import type { Server } from 'bun'
-import { CALL_DEADLINE_MS, DEFAULT_MAX_MB, DEFAULT_PIN_MAX_DAYS, DEFAULT_UPSTREAM_CAP, EXIT_UPSTREAM_GAVE_UP, ForkCache, offlineRefusal, spendRequest, stopProcess, validBlock, wholeFromEnv, type CacheStats, type RpcAnswer, type RpcCall } from './fork-cache.ts'
+import { CALL_DEADLINE_MS, DEFAULT_MAX_MB, DEFAULT_PIN_MAX_DAYS, DEFAULT_UPSTREAM_CAP, EXIT_UPSTREAM_GAVE_UP, ForkCache, offlineRefusal, spendRequest, stopProcess, validBlock, wholeFromEnv, type CacheStats, type RpcAnswer, type RpcCall, type UpstreamCall } from './fork-cache.ts'
 import { createEmulator, type Emulation, type Emulator, type Forward, type RpcMsg } from './emulate.ts'
 
 type JsonRpcRequest = { jsonrpc: '2.0'; id: unknown; method: string; params?: unknown[] }
@@ -14,28 +14,40 @@ const isRate = (e: { code?: unknown; message?: unknown }) => {
   return !/revert/i.test(text) && (String(e.code) === '429' || /\brate\b|rate.?limit|too many requests|throttl/i.test(text))
 }
 
-/** Reads that cannot fail for a good reason: an error ("missing trie node", "header not found"), a missing result or one of the wrong form is no answer. */
-const HEX = /^0x[0-9a-fA-F]*$/
+/** The forms of the reads that cannot fail for a good reason: `0x` alone is no slot, no balance and no nonce (a node that lacks the state says it). */
+const QTY = /^0x[0-9a-fA-F]+$/
 const MUST_ANSWER: Record<string, (r: unknown) => boolean> = {
-  eth_getStorageAt: (r) => typeof r === 'string' && HEX.test(r),
-  eth_getCode: (r) => typeof r === 'string' && HEX.test(r),
-  eth_getBalance: (r) => typeof r === 'string' && HEX.test(r),
-  eth_getTransactionCount: (r) => typeof r === 'string' && HEX.test(r),
-  eth_getProof: (r) => !!r && typeof r === 'object' && !Array.isArray(r),
-  eth_getBlockByNumber: (r) => r === null || validBlock(r),
-  eth_getBlockByHash: (r) => r === null || validBlock(r),
+  eth_getStorageAt: (r) => typeof r === 'string' && /^0x[0-9a-fA-F]{1,64}$/.test(r),
+  eth_getCode: (r) => typeof r === 'string' && /^0x([0-9a-fA-F]{2})*$/.test(r), // `0x` is code of nothing (a SUSPECT one is looked at by the cache)
+  eth_getBalance: (r) => typeof r === 'string' && QTY.test(r),
+  eth_getTransactionCount: (r) => typeof r === 'string' && QTY.test(r),
+  eth_getProof: (r) => {
+    const x = r as { address?: unknown; balance?: unknown; nonce?: unknown; storageHash?: unknown; storageProof?: unknown } | null
+    return !!x && typeof x === 'object' && typeof x.address === 'string' && /^0x[0-9a-fA-F]{40}$/.test(x.address) && typeof x.balance === 'string' && QTY.test(x.balance) && typeof x.nonce === 'string' && QTY.test(x.nonce) && typeof x.storageHash === 'string' && /^0x[0-9a-fA-F]{64}$/.test(x.storageHash) && Array.isArray(x.storageProof)
+  },
+  eth_getBlockByNumber: (r) => validBlock(r),
+  eth_getBlockByHash: (r) => validBlock(r),
 }
 
-/** Is `a` the answer to `call`? It carries an id, a result or an error, and for the reads above no error and a result of the right form; a block is the one asked for. */
-function isAnswer(call: RpcCall, a: RpcAnswer): boolean {
-  if (a.error ? isRate(a.error) : a.result === undefined) return false
+/**
+ * Is `a` the answer to `call`? It carries an id, and a result or an error that is an object with a code or a message. For the reads above:
+ * no error, a result of the right form, a block that is the one asked for, and a null block only where `nullOk` says a block may be missing
+ * (above the pin, a hash this run does not know).
+ */
+function isAnswer(call: RpcCall, a: RpcAnswer, nullOk: (c: RpcCall) => boolean): boolean {
+  if (a.error !== undefined) {
+    const e = a.error as unknown as { code?: unknown; message?: unknown } | null
+    if (!e || typeof e !== 'object' || (typeof e.code !== 'number' && typeof e.code !== 'string' && typeof e.message !== 'string') || isRate(e)) return false
+  } else if (a.result === undefined) return false
   const must = MUST_ANSWER[call.method]
   if (!must) return true
-  if (a.error || !must(a.result)) return false
-  const b = a.result as { number?: string; hash?: string } | null
+  if (a.error) return false
+  if (a.result === null) return (call.method === 'eth_getBlockByNumber' || call.method === 'eth_getBlockByHash') && nullOk(call)
+  if (!must(a.result)) return false
+  const b = a.result as { number?: string; hash?: string }
   const asked = call.params?.[0]
-  if (b && call.method === 'eth_getBlockByNumber' && typeof asked === 'string' && /^0x[0-9a-fA-F]+$/.test(asked) && Number(b.number) !== Number(asked)) return false
-  if (b && call.method === 'eth_getBlockByHash' && String(b.hash).toLowerCase() !== String(asked).toLowerCase()) return false
+  if (call.method === 'eth_getBlockByNumber' && typeof asked === 'string' && /^0x[0-9a-fA-F]+$/.test(asked) && Number(b.number) !== Number(asked)) return false
+  if (call.method === 'eth_getBlockByHash' && String(b.hash).toLowerCase() !== String(asked).toLowerCase()) return false
   return true
 }
 
@@ -62,12 +74,14 @@ export function scrub(text: string, upstream: string): string {
  * call is asked again until `deadline`, then the upstream has given up and the process stops with exit 89.
  * `guard` runs before every request that goes out, retries included.
  */
-export function upstreamCall(upstream: string, guard?: () => void, onStop?: (line: string) => void): (calls: RpcCall[], deadline?: number) => Promise<RpcAnswer[]> {
-  return async (calls, deadline = Date.now() + CALL_DEADLINE_MS) => {
-    const gaveUp = (why: string): never => stopProcess(`[fork-cache] STOP: the upstream gave up: ${why}`, EXIT_UPSTREAM_GAVE_UP, onStop)
+export function upstreamCall(upstream: string, guard?: () => void, onStop?: (line: string) => void): UpstreamCall {
+  return async (calls, deadline = Date.now() + CALL_DEADLINE_MS, nullOk = () => false) => {
+    let methods = ''
+    const gaveUp = (why: string): never => stopProcess(`[fork-cache] STOP: the upstream gave up on ${methods}: ${why}`, EXIT_UPSTREAM_GAVE_UP, onStop)
     const out: RpcAnswer[] = new Array(calls.length)
     let pending = calls.map((c, i) => ({ c, i }))
     for (let attempt = 0; pending.length; attempt++) {
+      methods = [...new Set(pending.map((p) => p.c.method))].join(', ')
       const body = pending.length === 1 ? { ...pending[0]!.c, id: 0 } : pending.map((p, j) => ({ ...p.c, id: j }))
       const res = await askUpstream(upstream, JSON.stringify(body), guard, deadline)
       if (res.status < 200 || res.status >= 300) gaveUp(`HTTP ${res.status}`)
@@ -80,8 +94,8 @@ export function upstreamCall(upstream: string, guard?: () => void, onStop?: (lin
       const again: typeof pending = []
       pending.forEach((p, j) => {
         const a = answers.find((x) => String(x.id) === String(j))
-        if (!a || !isAnswer(p.c, a)) again.push(p)
-        else out[p.i] = a.error ? { jsonrpc: '2.0', id: p.c.id, error: { code: Number(a.error.code), message: scrub(String(a.error.message ?? ''), upstream) } } : { jsonrpc: '2.0', id: p.c.id, result: a.result }
+        if (!a || !isAnswer(p.c, a, nullOk)) again.push(p)
+        else out[p.i] = a.error ? { jsonrpc: '2.0', id: p.c.id, error: { code: Number.isFinite(Number(a.error.code)) ? Number(a.error.code) : -32603, message: scrub(String(a.error.message ?? ''), upstream) } } : { jsonrpc: '2.0', id: p.c.id, result: a.result }
       })
       pending = again
       if (pending.length) {
@@ -96,8 +110,9 @@ export function upstreamCall(upstream: string, guard?: () => void, onStop?: (lin
 /** One POST to the upstream, asked again on a timeout or a 429 until `deadline`. The body is read inside the retry. */
 async function askUpstream(upstream: string, body: string, guard?: () => void, deadline = Date.now() + CALL_DEADLINE_MS): Promise<{ status: number; text: string }> {
   for (let attempt = 0; ; attempt++) {
-    guard?.()
     const left = deadline - Date.now()
+    if (left <= 0) return { status: 502, text: 'upstream unavailable' } // no fetch starts after the deadline
+    guard?.()
     try {
       // Bounded: a request with no answer is asked again here, under anvil's own 45 s fork timeout, instead of holding the read behind it.
       const res = await fetch(upstream, { method: 'POST', headers: { 'content-type': 'application/json' }, body, signal: AbortSignal.timeout(Math.max(1_000, Math.min(UPSTREAM_TIMEOUT_MS, left))) })
@@ -126,7 +141,7 @@ async function askUpstream(upstream: string, body: string, guard?: () => void, d
 export function startForkProxy(envVar = 'RPC_URL', opts: { newest?: boolean; chainId?: number } = {}): ForkProxy {
   if (process.env.FORK_CACHE !== undefined) stopProcess('[fork-cache] STOP: FORK_CACHE is gone (it delegated to a proxy with no cache): unset it; a suite that needs the head of the moment says `newest`', 87)
   const asked = process.env.FORK_CACHE_OFFLINE
-  if (asked !== undefined && asked !== '' && asked !== '1') stopProcess(`[fork-cache] STOP: FORK_CACHE_OFFLINE takes 1 or nothing, not ${JSON.stringify(asked)}`, 87)
+  if (asked !== undefined && asked !== '' && asked !== '1') stopProcess(`[fork-cache] STOP: FORK_CACHE_OFFLINE takes 1 or nothing`, 87)
   const offline = asked === '1'
   const refusal = offlineRefusal(offline, opts.newest)
   if (refusal) stopProcess(`[fork-cache] STOP: ${envVar}: ${refusal}`, 87)

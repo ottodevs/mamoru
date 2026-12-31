@@ -18,8 +18,8 @@ import { join } from 'node:path'
 
 export type RpcCall = { jsonrpc?: string; id?: unknown; method: string; params?: unknown[] }
 export type RpcAnswer = { jsonrpc: '2.0'; id: unknown; result?: unknown; error?: { code: number; message: string } }
-/** Sends calls to the upstream and returns the answer of EACH call, with the id of that call. Retries stay under `deadline` (ms since the epoch); an upstream that gives up stops the process. */
-export type UpstreamCall = (calls: RpcCall[], deadline?: number) => Promise<RpcAnswer[]>
+/** Sends calls to the upstream and returns the answer of EACH call, with the id of that call. Retries stay under `deadline` (ms since the epoch); an upstream that gives up stops the process. `nullOk` says which block reads may come back null (a block above the pin, a hash this run does not know); the default is none. */
+export type UpstreamCall = (calls: RpcCall[], deadline?: number, nullOk?: (call: RpcCall) => boolean) => Promise<RpcAnswer[]>
 export type Pin = { number: number; hash: string; timestamp: number; pinnedAt: number }
 export type CacheStats = { label: string; chainId: number | null; pin: number | null; received: number; hits: number; upstream: number; stored: number; uncacheable: number; offlineMisses: number; suspect: number; /** HTTP requests that carried more than one call. */ batches: number; passed: Record<string, number>; asked: Record<string, number> }
 
@@ -253,13 +253,21 @@ export class ForkCache {
     if (b.hash?.toLowerCase() !== pin.hash.toLowerCase()) this.stop(`the pin of chain ${chainId} (block ${pin.number}) is not on the chain any more: the upstream has another block there. What is on disk is the state of a block that is not on the chain: rm -r ${this.chainDir} and take a new pin${without}`, 88)
   }
 
+  /** A block read may come back null only for a block that may not exist: above the pin (above the head this run took, with `newest`), or a hash this run does not know. */
+  private nullAllowed(c: RpcCall): boolean {
+    const p0 = c.params?.[0]
+    if (c.method === 'eth_getBlockByNumber') return typeof p0 === 'string' && NUM.test(p0) && this.pinNumber > 0 && Number(p0) > this.pinNumber
+    if (c.method === 'eth_getBlockByHash') return typeof p0 === 'string' && !this.byHash.has(p0.toLowerCase())
+    return true
+  }
+
   // ---- the upstream -------------------------------------------------------------------------------------------------
 
   private async send(calls: RpcCall[], deadline: number): Promise<RpcAnswer[]> {
     if (this.o.offline) throw new Error('fork cache: offline')
     this.stats.upstream += calls.length
     for (const c of calls) this.stats.asked[c.method] = (this.stats.asked[c.method] ?? 0) + 1
-    return this.o.call(calls, deadline)
+    return this.o.call(calls, deadline, (c) => this.nullAllowed(c))
   }
 
   flushStats(): void {

@@ -396,14 +396,13 @@ describe('fork cache (otto/mamoru#650)', () => {
     const revert = serve((b) => err(b, 3, 'execution reverted: rate limit exceeded'))
     const all = [trieOnce, trie, noResult, notHex, otherBlock, otherHash, twice, asString, revert]
     const at = (x: { url: URL }) => `http://${x.url.host}/k`
-    const short = Date.now() + 600
     try {
       expect((await upstreamCall(at(trieOnce))([rd('eth_getStorageAt', [ADDR, '0x0', '0x1'])]))[0]!.result).toBe('0x01')
       expect((await upstreamCall(at(asString))([rd('x', [0])]))[0]!.result).toBe('0x01') // 429 as text is a rate
       const r = (await upstreamCall(at(revert))([rd('eth_call', [{}, 'latest'])]))[0]!
       expect(r.error?.code).toBe(3) // a revert is an answer, whatever its words
       for (const [server, call] of [[trie, rd('eth_getStorageAt', [ADDR, '0x0', '0x1'])], [noResult, rd('eth_getCode', [ADDR, '0x1'])], [notHex, rd('eth_getBalance', [ADDR, '0x1'])], [otherBlock, rd('eth_getBlockByNumber', ['0x20', false])], [otherHash, rd('eth_getBlockByHash', [hashOf(0x20), false])], [twice, rd('x', [0])]] as const) {
-        await expect(upstreamCall(at(server), undefined, stop)([call], short)).rejects.toThrow('gave up')
+        await expect(upstreamCall(at(server), undefined, stop)([call], Date.now() + 600)).rejects.toThrow('gave up')
       }
       expect(lines.length).toBe(6)
       // an eth_call or a log read keeps giving its error
@@ -411,11 +410,63 @@ describe('fork cache (otto/mamoru#650)', () => {
     } finally {
       for (const x of all) x.stop(true)
     }
-  })
+  }, 20_000)
+
+  test('the forms: 0x is no slot, no balance, no nonce (a node without the state says it); nothing reaches the disk', async () => {
+    const dir = pinned()
+    const lines: string[] = []
+    const zero = Bun.serve({ port: 0, async fetch(req) { const b = (await req.json()) as RpcCall; return Response.json({ jsonrpc: '2.0', id: b.id, result: b.method === 'eth_chainId' ? '0x2105' : b.method === 'eth_getBlockByNumber' ? { number: '0x3e8', hash: hashOf(1000), timestamp: '0x1' } : '0x' }) } })
+    try {
+      for (const call of [rd('eth_getStorageAt', [ADDR, '0x1', '0x3e8']), rd('eth_getBalance', [ADDR, '0x3e8']), rd('eth_getTransactionCount', [ADDR, '0x3e8'])]) {
+        const c = new ForkCache({ dir, label: 't', expectChainId: 8453, call: (calls, _d, nullOk) => upstreamCall(`http://${zero.url.host}/k`, undefined, (l) => void lines.push(l))(calls, Date.now() + 500, nullOk) })
+        await c.answer([rd('eth_blockNumber', [])]) // the start: chain id and the pin's hash, which the server answers
+        await c.answer([{ ...call, params: call.params }])
+      }
+      expect(lines.length).toBe(3)
+      expect(lines[0]).toContain('eth_getStorageAt')
+      for (const f of readdirSync(folder(dir))) expect(readFileSync(join(folder(dir), f), 'utf8')).toBe('')
+    } finally {
+      zero.stop(true)
+    }
+  }, 20_000)
+
+  test('a null block is no answer at or under the pin or for a hash this run knows, and is one above the pin or for a hash it does not; an error that is no object is no answer; no fetch after the deadline', async () => {
+    const lines: string[] = []
+    const stop = (l: string) => void lines.push(l)
+    let hits = 0
+    const nulls = Bun.serve({ port: 0, async fetch(req) { const b = (await req.json()) as RpcCall; hits++; return Response.json({ jsonrpc: '2.0', id: b.id, result: null }) } })
+    const stringError = Bun.serve({ port: 0, async fetch(req) { const b = (await req.json()) as RpcCall; return Response.json({ jsonrpc: '2.0', id: b.id, error: 'boom' }) } })
+    const proof = Bun.serve({ port: 0, async fetch(req) { const b = (await req.json()) as RpcCall; return Response.json({ jsonrpc: '2.0', id: b.id, result: { address: ADDR, balance: '0x0' } }) } })
+    const url = (x: { url: URL }) => `http://${x.url.host}/k`
+    const above = (c: RpcCall) => Number(c.params![0]) > HEAD
+    try {
+      const under = rd('eth_getBlockByNumber', ['0x10', false])
+      await expect(upstreamCall(url(nulls), undefined, stop)([under], Date.now() + 500, above)).rejects.toThrow('gave up on eth_getBlockByNumber')
+      expect((await upstreamCall(url(nulls))([rd('eth_getBlockByNumber', ['0x7777', false])], Date.now() + 500, above))[0]!.result).toBeNull()
+      await expect(upstreamCall(url(nulls), undefined, stop)([rd('eth_getBlockByNumber', ['0x7777', false])], Date.now() + 500)).rejects.toThrow('gave up') // the default says no
+      await expect(upstreamCall(url(stringError), undefined, stop)([rd('x', [0])], Date.now() + 500)).rejects.toThrow('gave up')
+      await expect(upstreamCall(url(proof), undefined, stop)([rd('eth_getProof', [ADDR, [], '0x1'])], Date.now() + 500)).rejects.toThrow('gave up on eth_getProof')
+      hits = 0
+      await expect(upstreamCall(url(nulls), undefined, stop)([rd('x', [0])], Date.now() - 1)).rejects.toThrow('gave up')
+      expect(hits).toBe(0)
+      // what the cache tells upstreamCall: a null block is allowed above the pin and for a hash it does not know, never at or under the pin or for the pin's hash
+      for (const newest of [false, true]) {
+        const c = make(newest ? mkdtempSync(join(tmpdir(), 'fc-')) : pinned(), fakeNode(), { newest })
+        await c.answer([rd('eth_blockNumber', [])])
+        const allowed = (m: string, p: string) => c['nullAllowed'](rd(m, [p, false]))
+        expect([allowed('eth_getBlockByNumber', '0x3e8'), allowed('eth_getBlockByNumber', '0x3e9'), allowed('eth_getBlockByHash', hashOf(1000)), allowed('eth_getBlockByHash', hashOf(5))]).toEqual([false, true, false, true])
+      }
+    } finally {
+      for (const x of [nulls, stringError, proof]) x.stop(true)
+    }
+  }, 20_000)
 
   test('FORK_CACHE_OFFLINE takes 1 or nothing', async () => {
     const run = async (value: string) => {
-      const p = Bun.spawn(['bun', '-e', `import { startForkProxy } from ${JSON.stringify(join(import.meta.dir, 'index.ts'))}; process.env.X = 'http://127.0.0.1:1/'; startForkProxy('X'); process.exit(0)`], { env: { ...process.env, FORK_CACHE_OFFLINE: value }, stdout: 'pipe', stderr: 'pipe' })
+      const { FORK_CACHE: _gone, ...env } = process.env
+      const p = Bun.spawn(['bun', '-e', `import { startForkProxy } from ${JSON.stringify(join(import.meta.dir, 'index.ts'))}; process.env.X = 'http://127.0.0.1:1/'; startForkProxy('X'); process.exit(0)`], { env: { ...env, FORK_CACHE_DIR: mkdtempSync(join(tmpdir(), 'fc-')), FORK_CACHE_OFFLINE: value }, stdout: 'pipe', stderr: 'pipe' })
+      const text = await new Response(p.stderr).text()
+      if (value === 'yes') expect(text).not.toContain('yes') // the value is not written: it may be a URL put there by mistake
       return p.exited
     }
     expect(await run('yes')).toBe(87)
