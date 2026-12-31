@@ -3,6 +3,7 @@
 // bundle. The picker lists the wallets installed on the phone (deep links) and shows a QR code on a computer.
 import { EthereumProvider } from '@walletconnect/ethereum-provider'
 import type { EIP1193Provider } from 'viem'
+import { holdOpen } from './sheet.ts'
 
 const BASE = 8453
 
@@ -20,9 +21,6 @@ function hostPicker(): HTMLDialogElement | null {
   if (el.parentElement !== host) host.appendChild(el)
   return dialog
 }
-
-/** Esc closes the picker (it listens for it itself) and not the dialog around it: the dialog's cancel is held while it is open. */
-const holdCancel = (e: Event) => e.preventDefault()
 
 function providerFor(projectId: string): Promise<Wc> {
   if (shared?.projectId === projectId) return shared.provider
@@ -64,13 +62,14 @@ export async function connectWalletConnect(projectId: string): Promise<EIP1193Pr
     }
   }
   const dialog = hostPicker()
-  dialog?.addEventListener('cancel', holdCancel)
+  // Esc closes the picker (it listens for it itself) and not the dialog around it.
+  const release = dialog ? holdOpen(dialog) : undefined
   try {
     await p.connect()
   } finally {
     // Esc reaches the picker (its keydown handler closes it, which ends connect()) before the browser sends the dialog its
     // cancel: the hold is dropped a task later, after that cancel.
-    setTimeout(() => dialog?.removeEventListener('cancel', holdCancel), 0)
+    if (release) setTimeout(release, 0)
   }
   return p as unknown as EIP1193Provider
 }

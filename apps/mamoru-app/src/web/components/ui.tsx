@@ -150,7 +150,8 @@ export function Modal({ open, onClose, title, plain = false, sheet = false, chil
       }}
       // Escape: closed by the app, so that it leaves like with any other way out.
       onCancel={(e) => {
-        if (e.target !== ref.current) return
+        // Prevented already: Escape was for something over it (`holdOpen`).
+        if (e.target !== ref.current || e.defaultPrevented) return
         e.preventDefault()
         onClose()
       }}

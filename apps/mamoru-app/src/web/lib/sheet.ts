@@ -79,6 +79,16 @@ export function useDialog(ref: RefObject<HTMLDialogElement | null>, open: boolea
   }, [open])
 }
 
+/**
+ * Escape is for something over the dialog that listens for it itself (a wallet picker): until the returned function is called the
+ * dialog stays. In the capture phase, so it is heard before the dialog's own `onCancel`, which leaves alone what was prevented.
+ */
+export function holdOpen(d: HTMLDialogElement): () => void {
+  const hold = (e: Event) => e.target === d && e.preventDefault()
+  d.addEventListener('cancel', hold, true)
+  return () => d.removeEventListener('cancel', hold, true)
+}
+
 /** Let go past this part of its height, or this fast (px per ms) after a way that nobody makes by accident, it closes. */
 const FAR = 0.3
 const FAST = 0.45
