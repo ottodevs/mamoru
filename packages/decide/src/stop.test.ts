@@ -585,6 +585,8 @@ describe('the high (SP-06)', () => {
     expect(step(high(1_000n, 0), at(5, 850n))).toMatchObject({ high: 1_000n * USDC, since: 0, share: 0 })
     expect(step(high(1_000n, 0), at(5, 400n, 400n))).toMatchObject({ high: 400n * USDC, since: 5, share: 6000 })
     const emptied = step(high(1_000n, 0), at(5, 0n, -850n))
+    // At the read that finds it so, with a remainder under 0.10 too, and out of `hand`.
+    expect(step(out(1_000n), { ...at(5, 0n), value: 99_999n, flow: -999_900_001n })).toEqual({ high: 99_999n, since: 5, seen: 99_999n, share: 6000 })
     expect(step(emptied, at(6, 400n, 400n))).toMatchObject({ high: 400n * USDC, since: 6, share: 6000 })
     // Not one with little left.
     expect(step(high(1_000n, 0), at(5, 402n, 400n))).toMatchObject({ since: 0, share: 0 })
@@ -664,8 +666,9 @@ describe('the way back in (SP-08)', () => {
     // The last read saw nothing in it. That all there is came in since says nothing: nobody saw it empty.
     expect(at({ ...out(1_000n), seen: 0n }, STOP, 1_200n * USDC)).toMatchObject({ high: 1_200n * USDC, share: 6000 })
     expect(at(out(1_000n), STOP, 1_200n * USDC)).toMatchObject({ share: 0, zeros: 2 })
-    // Not `hand` any more: the rule there is now decides.
+    // Not `hand` any more: the rule there is now decides, from its first read.
     expect(at(out(1_000n), { ...STOP, reentry: { decayDays: 90 } })).toMatchObject({ high: 1_200n * USDC, share: 6000 })
+    expect(stopStep({ ...out(1_000n), seen: 960n * USDC }, read(1, 960n), ON, { ...STOP, reentry: 'ema' })).toMatchObject({ high: 1_000n * USDC, share: 4000 })
   })
 
   test('money that moves beside an account at its high does not cost it the new date of that high', () => {
