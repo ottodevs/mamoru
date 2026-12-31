@@ -3,27 +3,33 @@ import { useEffect, useRef, type PointerEvent } from 'react'
 
 /**
  * otto/mamoru#634: while something covers the page, the browser's way back (its button, or a swipe from the edge of the
- * screen in the installed app) takes one step back in it, and the page under it stays. Of several, the one on top answers.
+ * screen in the installed app) takes one step back in it, and the page under it stays. Of several, the one that came
+ * last answers; of a dialog and a step in it that came together, the step (a parent renders first).
  */
-const covers: object[] = []
+type Cover = { order: number }
+const covers = new Set<Cover>()
+let orders = 0
 export function useBrowserBack(onBack: () => void, covering = true): void {
   const router = useRouter({ warn: false }) as RegisteredRouter | undefined
   const back = useRef(onBack)
   back.current = onBack
+  const order = useRef(0)
+  if (!covering) order.current = 0
+  else order.current ||= ++orders
   useEffect(() => {
     if (!covering || !router) return
-    const me = {}
-    covers.push(me)
+    const me = { order: order.current }
+    covers.add(me)
     const off = router.history.block({
       enableBeforeUnload: false,
       blockerFn: ({ action }) => {
-        if (action !== 'BACK' || covers.at(-1) !== me) return false
+        if (action !== 'BACK' || [...covers].some((c) => c.order > me.order)) return false
         back.current()
         return true
       },
     })
     return () => {
-      covers.splice(covers.indexOf(me), 1)
+      covers.delete(me)
       off()
     }
   }, [router, covering])

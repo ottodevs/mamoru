@@ -63,14 +63,18 @@ test('up, sideways, or with something in it scrolled down, it stays', async ({ p
 test('closed, the page takes taps at once and the sheet is still leaving', async ({ page }) => {
   await page.goto(LIST)
   await open(page)
-  await page.addStyleTag({ content: '.drawer:not([open]) { transition-duration: 4s !important }' })
+  await page.locator('.drawer-in').evaluate((e) => e.setAttribute('data-first', ''))
+  await page.addStyleTag({ content: '.drawer[popover] { animation-duration: 4s !important }' })
   await page.locator('dialog[open] .xfer-close').tap()
   await expect(page.locator('dialog[open]')).toHaveCount(0)
   await expect(page.locator('.drawer-in')).toHaveCount(1)
   expect(await page.locator('dialog.drawer[popover]').evaluate((d: HTMLElement) => d.inert)).toBe(true)
-  // The same row again: it turns back from where it is.
+  // It is a picture: what was in the sheet is unmounted (React keeps its marks on what it has mounted).
+  await expect.poll(() => page.locator('.drawer-in').evaluate((e) => Object.keys(e).filter((k) => k.startsWith('__react')).length)).toBe(0)
+  // Another row before it is gone: a sheet of its own, from where the picture was.
   await page.locator('.hist-row').nth(1).tap()
-  await expect(page.locator('dialog.drawer[open]')).toHaveCount(1)
+  await expect(page.locator('dialog.drawer[open] .drawer-in')).toHaveCount(1)
+  await expect(page.locator('[data-first]')).toHaveCount(0)
   await expect(page.locator('dialog.drawer[popover]')).toHaveCount(0)
 })
 
@@ -95,6 +99,30 @@ test('the security panel is pulled down too, and never by its seal', async ({ pa
   expect(await pull(page, '.ink-head > i.ink-seal', 300, 16)).toBe(0)
   await pull(page, '.ink-head', 400, 30)
   await expect(page.locator('dialog[open]')).toHaveCount(0)
+})
+
+test('a finger on a dialog that is over a sheet does not pull the sheet', async ({ page }) => {
+  await page.goto(LIST)
+  await open(page)
+  await page.evaluate(() => {
+    document.querySelector('.drawer-in')!.insertAdjacentHTML('beforeend', '<dialog id="over"><p id="words">Approve with your passkey</p></dialog>')
+    document.querySelector<HTMLDialogElement>('#over')!.showModal()
+  })
+  const y = await page.evaluate(async () => {
+    const el = document.querySelector('#words')!
+    const sheet = document.querySelector('dialog.drawer[open]')!
+    const send = (type: string, dy: number) => {
+      const t = new Touch({ identifier: 1, target: el, clientX: 100, clientY: 100 + dy })
+      el.dispatchEvent(new TouchEvent(type, { bubbles: true, cancelable: true, touches: type === 'touchend' ? [] : [t], changedTouches: [t] }))
+    }
+    send('touchstart', 0)
+    for (const dy of [20, 120, 300]) send('touchmove', dy)
+    const at = getComputedStyle(sheet).transform
+    send('touchend', 300)
+    return at
+  })
+  expect(y).toBe('none')
+  await expect(page.locator('dialog.drawer[open]')).toHaveCount(1)
 })
 
 test('with reduced motion it fades and does not travel', async ({ page }) => {

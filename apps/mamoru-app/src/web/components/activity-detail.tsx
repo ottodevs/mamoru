@@ -10,7 +10,7 @@ import { tierCopy, withdrawSteps } from '../lib/withdraw-tiers.ts'
 import { useChain } from '../lib/chain.tsx'
 import { useMaskText } from '../lib/mask.ts'
 import { useScrollLock } from '../lib/scroll-lock.ts'
-import { useLeaving, useSheetPull } from '../lib/sheet.ts'
+import { useLeave, useSheetPull } from '../lib/sheet.ts'
 import { useBrowserBack } from '../lib/use-back.ts'
 import { BasescanLink } from './ui.tsx'
 
@@ -25,6 +25,9 @@ export function Sheet({ open, onClose, kicker, title, children }: { open: boolea
   const titleId = useId()
   // otto/mamoru#546: navigating away (browser Back) closes it, so no hold outlives a visible drawer.
   useScrollLock(open, onClose)
+  useLeave(ref, open)
+  useBrowserBack(onClose, open)
+  useSheetPull(ref, open, onClose)
   useEffect(() => {
     const d = ref.current
     if (!d) return
@@ -32,36 +35,17 @@ export function Sheet({ open, onClose, kicker, title, children }: { open: boolea
     if (!d.open) d.showModal?.()
     titleRef.current?.focus({ preventScroll: true })
   }, [open])
-  useBrowserBack(onClose, open)
-  useSheetPull(ref, open, onClose)
-  const content = useLeaving(
-    ref,
-    open,
-    <div className="drawer-in">
-      <span className="drawer-grip" aria-hidden="true" />
-      <header className="flex items-start justify-between gap-4">
-        <div className="grid gap-1">
-          <span className="font-mono text-[0.72rem] uppercase tracking-[0.06em] text-emerald">{kicker}</span>
-          <h2 id={titleId} ref={titleRef} tabIndex={-1} className="title heavy xfer-title">
-            {title}
-          </h2>
-        </div>
-        <button type="button" className="xfer-close" onClick={onClose} aria-label="Close">
-          <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true">
-            <path d="M3 3l8 8M11 3l-8 8" />
-          </svg>
-        </button>
-      </header>
-      {children}
-    </div>,
-  )
   return (
     <dialog
       ref={ref}
       className="drawer"
       aria-labelledby={titleId}
-      onClose={onClose}
+      onClose={(e) => {
+        if (e.target === ref.current && !ref.current.open) onClose()
+      }}
+      // Escape: closed by the app, so that it leaves like with any other way out.
       onCancel={(e) => {
+        if (e.target !== ref.current) return
         e.preventDefault()
         onClose()
       }}
@@ -69,7 +53,25 @@ export function Sheet({ open, onClose, kicker, title, children }: { open: boolea
         if (e.target === ref.current) onClose()
       }}
     >
-      {content}
+      {open ? (
+        <div className="drawer-in">
+          <span className="drawer-grip" aria-hidden="true" />
+          <header className="flex items-start justify-between gap-4">
+            <div className="grid gap-1">
+              <span className="font-mono text-[0.72rem] uppercase tracking-[0.06em] text-emerald">{kicker}</span>
+              <h2 id={titleId} ref={titleRef} tabIndex={-1} className="title heavy xfer-title">
+                {title}
+              </h2>
+            </div>
+            <button type="button" className="xfer-close" onClick={onClose} aria-label="Close">
+              <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true">
+                <path d="M3 3l8 8M11 3l-8 8" />
+              </svg>
+            </button>
+          </header>
+          {children}
+        </div>
+      ) : null}
     </dialog>
   )
 }

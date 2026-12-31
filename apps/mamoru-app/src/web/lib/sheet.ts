@@ -1,57 +1,73 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
+import { useEffect, useLayoutEffect, useRef, type RefObject } from 'react'
 
 const useIsoLayoutEffect = typeof window === 'undefined' ? useEffect : useLayoutEffect
 
+type Seen = { shape: string; nodes: Node[]; scrolled: [Element, number][]; transform: string; opacity: string; pull: string }
+
+/** What a dialog shows and where it is, before it goes. */
+function look(d: HTMLDialogElement): Seen {
+  const s = getComputedStyle(d)
+  const scrolled = [d, ...d.querySelectorAll('*')].filter((e) => e.scrollTop > 0).map((e): [Element, number] => [e, e.scrollTop])
+  return { shape: d.className, nodes: [...d.childNodes], scrolled, transform: s.transform, opacity: s.opacity, pull: d.style.getPropertyValue('--pull') || '0' }
+}
+
 /**
- * otto/mamoru#634: a dialog closes at once for the app (focus, scroll, the page under it takes taps), and its picture leaves after it
- * (sheet.css). What it showed stays as it was until then and takes nothing (`inert`). It leaves as a popover: that alone keeps it over
- * the page, with its backdrop, once it is closed. Safari has no exit from `display: none`.
+ * otto/mamoru#634: a dialog closes at once, and what was in it is unmounted at once (an approval ends there); its picture leaves after
+ * it (sheet.css). The picture is what React took off the page, in an empty copy of the dialog that nobody can touch, read or focus. It
+ * is a popover, so it is over the page with its backdrop, as the dialog was. Without popovers there is none: it is gone, as ever.
  */
-export function useLeaving(ref: RefObject<HTMLDialogElement | null>, open: boolean, content: ReactNode): ReactNode {
-  const shown = useRef<ReactNode>(null)
-  const [gone, setGone] = useState(!open)
-  if (open) shown.current = content
-  if (open && gone) setGone(false)
+export function useLeave(ref: RefObject<HTMLDialogElement | null>, open: boolean): void {
+  const was = useRef(open)
+  const seen = useRef<Seen | null>(null)
+  const picture = useRef<HTMLElement | null>(null)
+  // Here and not in an effect: by then its content is off the page.
+  if (was.current !== open) {
+    was.current = open
+    seen.current = !open && ref.current?.open ? look(ref.current) : null
+  }
   useIsoLayoutEffect(() => {
     const d = ref.current
     if (!d) return
-    d.inert = !open
     if (open) {
-      if (!d.popover) return
-      // Opened again before it was gone: it turns back from where it is.
-      stay(d)
+      const p = picture.current
+      if (!p) return
+      // Opened again before it was gone: it comes back from where the picture is.
+      const { transform, opacity } = getComputedStyle(p)
+      d.style.setProperty('--start', transform)
+      d.style.setProperty('--start-o', opacity)
+      p.remove()
+      picture.current = null
       d.showModal()
       return
     }
-    const leaves = !gone && !!d.showPopover && d.isConnected
-    // Before it closes: closing gives the focus back, and the browser would see it gone there and then.
-    if (leaves) d.popover = 'manual'
+    d.style.removeProperty('--start')
+    d.style.removeProperty('--start-o')
     if (d.open) d.close()
-    let here = true
-    const end = () => {
-      if (!here) return
-      stay(d)
-      shown.current = null
-      setGone(true)
-    }
-    if (!leaves) return end()
-    d.style.setProperty('--left', d.style.getPropertyValue('--pull') || '0')
-    d.showPopover()
-    // Pulled: from under the finger.
-    d.style.transform = ''
-    d.style.removeProperty('--pull')
-    const moves = d.getAnimations()
-    if (moves.length === 0) end()
-    else void Promise.allSettled(moves.map((m) => m.finished)).then(end)
-    return () => void (here = false)
+    const s = seen.current
+    seen.current = null
+    if (!s || !d.showPopover || !d.parentNode) return
+    const p = d.cloneNode(false) as HTMLElement
+    for (const a of ['id', 'aria-label', 'aria-labelledby', 'style']) p.removeAttribute(a)
+    // A dialog may change its kind as it closes.
+    p.className = s.shape
+    p.setAttribute('aria-hidden', 'true')
+    p.inert = true
+    p.popover = 'manual'
+    p.style.setProperty('--from', s.transform)
+    p.style.setProperty('--from-o', s.opacity)
+    p.style.setProperty('--left', s.pull)
+    p.append(...s.nodes.filter((n) => !n.parentNode))
+    // One that was open inside it is not part of its picture.
+    for (const inner of p.querySelectorAll('dialog')) inner.remove()
+    d.after(p)
+    p.showPopover()
+    for (const [e, top] of s.scrolled) (e === d ? p : e).scrollTop = top
+    picture.current = p
+    void Promise.allSettled(p.getAnimations().map((m) => m.finished)).then(() => {
+      p.remove()
+      if (picture.current === p) picture.current = null
+    })
   }, [open])
-  return open ? content : gone ? null : shown.current
-}
-
-function stay(d: HTMLDialogElement): void {
-  if (!d.popover) return
-  if (d.matches(':popover-open')) d.hidePopover()
-  d.removeAttribute('popover')
 }
 
 /** From here a finger pulls the sheet and does not scroll what is in it. */
@@ -91,14 +107,17 @@ export function useSheetPull(ref: RefObject<HTMLDialogElement | null>, enabled: 
     /** The styles of the sheet take it from where the finger left it: home, or out. */
     const letGo = () => {
       pull = null
+      clearTimeout(asked)
       d.style.transition = ''
       d.style.transform = ''
       d.style.removeProperty('--pull')
     }
     const start = (e: TouchEvent) => {
       if (pull?.on) return letGo()
+      // A dialog over this one is its own.
+      if (!(e.target instanceof Element) || e.target.closest('dialog') !== d) return
       const [t] = e.touches
-      if (e.touches.length !== 1 || !t || !(e.target instanceof Element) || e.target.closest(HELD) || !matchMedia(FROM_BELOW).matches) return void (pull = null)
+      if (e.touches.length !== 1 || !t || e.target.closest(HELD) || !matchMedia(FROM_BELOW).matches) return void (pull = null)
       pull = { x: t.clientX, y: t.clientY, on: false, dy: 0, last: { y: t.clientY, t: e.timeStamp }, v: 0 }
     }
     const move = (e: TouchEvent) => {
@@ -145,7 +164,6 @@ export function useSheetPull(ref: RefObject<HTMLDialogElement | null>, enabled: 
     d.addEventListener('touchend', end)
     d.addEventListener('touchcancel', cancel)
     return () => {
-      clearTimeout(asked)
       letGo()
       d.removeEventListener('touchstart', start)
       d.removeEventListener('touchmove', move)

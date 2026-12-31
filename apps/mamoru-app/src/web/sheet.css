@@ -1,7 +1,6 @@
 /*
- * otto/mamoru#634: how a dialog comes and goes. Transitions, so one that is closed half way in turns back from where it is, and one
- * that a finger pulled down leaves from under it. While it leaves it is a popover, not a modal dialog (lib/sheet.ts), so its place is
- * said here for both.
+ * otto/mamoru#634: how a dialog comes and goes. It comes by a transition; closed half way in, or pulled down by a finger, its picture
+ * leaves from there (lib/sheet.ts). The picture is a popover and not a modal dialog, so its place is said here for both.
  */
 :is(.drawer, .xfer) {
   --t-sheet: 260ms;
@@ -35,16 +34,23 @@
     --there: 1;
   }
 }
-:is(.drawer, .xfer):not([open]) {
-  transform: var(--away);
-  opacity: var(--there);
-  pointer-events: none;
+@starting-style {
+  :is(.drawer, .xfer)[open] {
+    transform: var(--start, var(--away));
+    opacity: var(--start-o, var(--there));
+  }
 }
 :is(.drawer, .xfer)[popover] {
   display: block;
+  pointer-events: none;
+  animation: sheet-leave var(--t-sheet) var(--e-sheet) forwards;
 }
-@starting-style {
-  :is(.drawer, .xfer)[open] {
+@keyframes sheet-leave {
+  from {
+    transform: var(--from, none);
+    opacity: var(--from-o, 1);
+  }
+  to {
     transform: var(--away);
     opacity: var(--there);
   }
@@ -53,7 +59,7 @@
   opacity: calc(1 - var(--pull, 0));
   animation: scrim-in 260ms var(--e-out);
 }
-:is(.drawer, .xfer):not([open])::backdrop {
+:is(.drawer, .xfer)[popover]::backdrop {
   opacity: 0;
   animation: scrim-out 260ms var(--e-out);
 }
@@ -72,6 +78,10 @@
     --away: none;
     --there: 0;
     transition: opacity 120ms ease !important;
+  }
+  :is(.drawer, .xfer)[popover] {
+    --from: none !important;
+    animation-duration: 120ms !important;
   }
   :is(.drawer, .xfer)::backdrop {
     animation-duration: 120ms !important;
