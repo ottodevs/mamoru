@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import type { Address, SessionView } from '@mamoru/domain'
 import type { GuardianStatusJson } from '@mamoru/account/guardian'
 import { accountSecurity, waitingUnread, type AccountSecurity } from '@mamoru/account/security'
-import { addOwnerTx, safeTxHashOf } from '@mamoru/account/backup-owner'
+import { addOwnerTx, backupOwnerChallenge, safeTxHashOf } from '@mamoru/account/backup-owner'
 import { cancelRecoveryTx, guardianSetupTx, RECOVERY_MODULE } from '@mamoru/account/guardian'
 import { baseRegistry } from '@mamoru/registry'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -16,7 +16,7 @@ import { TopNav } from '../../src/web/components/nav.tsx'
 import { SettingsCard } from '../../src/web/components/settings-menu.tsx'
 import { fixtureClient, fixtureConfig, fixtureSession } from '../../src/web/fixtures/client.ts'
 import { FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
-import { approveAdd, approveCancel, approveFollow, approveNext, checkBackupPrepared, checkCancelPrepared, checkNext, expired, EXPIRED, FOLLOW_PENDING, followOn, NO_CREDENTIAL, nextFor, NOT_CONFIRMED, OTHER_CHANGE, prepareCancel, sameTx, sendGiven, sendWithRest, type BackupToSign, type FollowAnswer, type Given, type NextToSign, type SignerChange } from '../../src/web/lib/account-security.ts'
+import { approveAdd, approveCancel, approveFollow, approveNext, checkBackupPrepared, checkCancelPrepared, checkNext, expired, EXPIRED, FOLLOW_PENDING, followOn, NO_CREDENTIAL, nextFor, NOT_CONFIRMED, OTHER_CHANGE, prepareCancel, prepareWalletAdd, sameTx, sendGiven, sendWithRest, type BackupToSign, type FollowAnswer, type Given, type NextToSign, type SignerChange } from '../../src/web/lib/account-security.ts'
 import type { GuardianToSign } from '../../src/web/lib/guardian.ts'
 import { homeNotice } from '../../src/web/lib/notices.ts'
 import { render } from './render.ts'
@@ -516,6 +516,13 @@ describe('a prepared add, checked in the browser before the passkey signs', () =
     // Only those that the passkey of Base's approval can approve too.
     const can = (ids?: string[]) => nextFor(prepared({ next: [next(143, MONAD_SAFE, WALLET, ids ? { credentialIds: ids } : {}), next(1)] }), 'a').map((n) => n.chainId)
     expect([can(), can(['b', 'a']), can(['b'])]).toEqual([[143, 1], [143, 1], [1]])
+
+    // The add as it comes from the Worker: with another signer for another network, it never gets to a button.
+    const wallet = { request: async ({ method }: { method: string }) => (method === 'eth_requestAccounts' ? [WALLET] : '0x00') } as never
+    const issued = { nonce: 'n0n0n0n0', issuedAt: '2026-12-31T00:00:00.000Z' }
+    const comes = (...n: NextToSign[]) => prepareWalletAdd({ backupOwnerChallenge: async () => ({ ...issued, expiresAt: '', backup: WALLET, message: backupOwnerChallenge({ account: SAFE, backup: WALLET, ...issued }) }), backupOwnerPrepare: async () => prepared({ next: n }) }, FIXTURE_ACCOUNT_KEY, SAFE, wallet)
+    expect((await comes(next(143))).prepared.next).toHaveLength(1)
+    await expect(comes(next(143, MONAD_SAFE, OTHER))).rejects.toThrow(OTHER_CHANGE)
 
     // Sent once, after the last prompt, with nothing in it that is this browser's own.
     const given: Given = { chainId: 143, safeTxHash: next(143).prepared.safeTxHash, authenticatorData: 'AA', clientDataJSON: 'BB', signature: 'CC', credentialId: 'a' }

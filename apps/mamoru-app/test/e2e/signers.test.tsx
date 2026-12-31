@@ -11,7 +11,7 @@ import { PASSKEY_SIGNER, SignersList, signersCopy } from '../../src/web/componen
 import { fixtureClient } from '../../src/web/fixtures/client.ts'
 import { FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
 import { checkFollowPrepared, checkRemovePrepared, NOT_CONFIRMED, OTHER_CHANGE, type BackupToSign } from '../../src/web/lib/account-security.ts'
-import { approveRemoval, checkGuardianRemovePrepared, prepareFileRemoval, type ReadyRemoval } from '../../src/web/lib/signers.ts'
+import { approveRemoval, checkGuardianRemovePrepared, prepareFileRemoval, prepareOwnerRemoval, type ReadyRemoval } from '../../src/web/lib/signers.ts'
 import type { GuardianToSign } from '../../src/web/lib/guardian.ts'
 import { render } from './render.ts'
 
@@ -80,6 +80,16 @@ describe('#594: the signers list', () => {
 })
 
 describe('#594: the browser checks a prepared removal again', () => {
+  test('#676: with another change for another network, it never gets to a button', async () => {
+    const MONAD_SAFE = getAddress(`0x5a7e${'66'.repeat(18)}`)
+    const other = (tx: ReturnType<typeof removeOwnerTx> | ReturnType<typeof addOwnerTx>, over: Partial<BackupToSign> = {}) => {
+      const { prepareId: _, ...p } = removal([WALLET, SIGNER], WALLET, { safe: MONAD_SAFE, chainId: 143, safeTxHash: safeTxHashOf(MONAD_SAFE, 143, tx), tx: { to: tx.to, value: '0', data: tx.data, operation: 0, nonce: '7' }, ...over })
+      return prepareOwnerRemoval({ signerRemovePrepare: async () => removal([WALLET, SIGNER], WALLET, { next: [{ chainId: 143, network: 'Monad', prepared: p }] }) }, 'k', SAFE, WALLET)
+    }
+    expect(await other(removeOwnerTx(MONAD_SAFE, SENTINEL, WALLET, 7n))).toMatchObject({ kind: 'owner', owner: WALLET })
+    await expect(other(addOwnerTx(MONAD_SAFE, FILE, 7n), { op: undefined, prev: undefined, backup: FILE, expectedOwners: [FILE, WALLET, SIGNER] })).rejects.toThrow(OTHER_CHANGE)
+  })
+
   test('exactly removeOwner(prev, owner, 1) on this Safe passes', () => {
     expect(() => checkRemovePrepared(removal([WALLET, SIGNER], WALLET), SAFE, WALLET)).not.toThrow()
   })

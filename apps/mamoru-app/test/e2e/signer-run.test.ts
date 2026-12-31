@@ -856,6 +856,19 @@ describe('#676: every network approved in a row', () => {
     expect([w.sentWith, w.calls.filter((c) => c === 'approve 8453').length]).toEqual([[[143, 1]], 1])
   })
 
+  test('a removal that expired in between: from Base again, on its line, and what was signed before is not used', async () => {
+    let times = 0
+    const w = world({ 'sign 1': () => { if (!times++) throw new Error(EXPIRED) } }, () => nets({}), [143, 1])
+    w.remove(nets({}))
+    await tick()
+    for (let i = 0; i < 3; i++) await w.go()
+    await tick()
+    expect([w.run().at, w.run().doing, w.run().error, w.run().given, w.sentWith]).toEqual([BASE, 'tap', runCopy.approveExpired, [], []])
+    expect(w.lines()).toEqual(['8453 now', '143 next', '1 next'])
+    for (let i = 0; i < 3; i++) await w.go()
+    expect(w.sentWith).toEqual([[143, 1]])
+  })
+
   test('a network that needs another passkey than the one that approved on Base is asked for after it, as before', async () => {
     const w = world({}, undefined, [143], ['b3RoZXI'])
     await toBase(w, nets({ 143: 'in-sync' }))
