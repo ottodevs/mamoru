@@ -7,6 +7,8 @@ import { remoteAccountKey } from '@mamoru/account/remote'
 import { liveWmonUsdcMonadV6, ONE_AUTH_V4_REMOTE } from '@mamoru/policy'
 import { address, baseRegistry, safeAbi } from '@mamoru/registry'
 import { resetOperatorHealth } from '../../src/api/sleeves.ts'
+import { FOLLOW_AGAIN_MS, NOT_SENT } from '../../src/api/accounts/backup-owner.ts'
+import { OWNERS_NEXT_MS, readSafeOwners } from '../../src/api/accounts/owner-set.ts'
 import { harness, ORIGIN, PASSKEY_A, register, sessionCookie } from './helpers.ts'
 
 // otto/mamoru#508: a second signer on every Safe of the account. Once the home on Base holds the backup (recorded in
@@ -113,7 +115,8 @@ function world(o: { v4Remote?: boolean } = {}) {
     decodeFunctionData({ abi: safeAbi, data })
     return ok(encodeFunctionResult({ abi: safeAbi, functionName: 'nonce', result: s.nonce }))
   }
-  const h = harness(() => new Date('2026-12-08T10:00:00Z'), {
+  const clock = { now: new Date('2026-12-08T10:00:00Z') }
+  const h = harness(() => clock.now, {
     env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET, OPERATOR_URL_143: MONAD_OPERATOR, BASE_RPC_URLS: 'https://base-rpc.test', MONAD_RPC_URLS: 'https://monad-rpc.test,https://monad-rpc2.test', ETH_RPC_URL: 'https://eth-rpc.test,https://eth-rpc2.test' },
     operatorFetch,
     chainFetch,
@@ -121,6 +124,7 @@ function world(o: { v4Remote?: boolean } = {}) {
   h.db.raw.query(`INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at) VALUES ('monad_sleeves', 1, 'ot', 'test', '2026-10-23T00:00:00Z')`).run()
   return {
     h,
+    clock,
     chain,
     eth2,
     final,
@@ -178,7 +182,11 @@ function signedOf(clientDataJSON: unknown): string | null {
 type Follow = { prepared: { prepareId: string; safeTxHash: Hex } }
 const json = async (r: Response) => (await r.json()) as Record<string, unknown>
 const code = async (r: Response) => [r.status, (await json(r)).code]
-const prepareIdOf = async (r: Response) => ((await json(r)) as { prepared: { prepareId: string } }).prepared.prepareId
+/** The passkey's approval of what a follow answered to sign. */
+const approvalFor = async (r: Response) => {
+  const { prepared: p } = (await json(r)) as Follow
+  return signed(p.prepareId, p.safeTxHash)
+}
 
 describe('#508: the same signer on every Safe of the account (Worker)', () => {
   test('Base + Monad: the Monad operator is asked for the add, with the home set, at the nonce the Worker read; done once the Worker reads it; then in sync', async () => {
@@ -186,25 +194,25 @@ describe('#508: the same signer on every Safe of the account (Worker)', () => {
     const o = await w.owner()
     const r = await o.post('/follow', { chainId: 143 })
     expect(r.status).toBe(200)
-    const b = (await json(r)) as { prepared: { prepareId: string } }
+    const b = (await json(r)) as Follow
     expect(b).toMatchObject({ state: 'sign', chainId: 143, network: 'Monad', prepared: { safe: SLEEVE, chainId: 143, expectedOwners: [backupKey.address, SIGNER], tx: { nonce: '7' } } })
     expect(w.seen.at(-1)).toMatchObject({ who: 'monad', path: '/backup-owner/prepare', safe: SLEEVE, body: { backup: backupKey.address, intendedOwners: [backupKey.address, SIGNER] } })
     expect(w.holds()).toEqual([{ chain_id: 143, safe_nonce: '7', state: 'prepared' }])
-    const s = await o.post('/follow/submit', { chainId: 143, ...sig(b.prepared.prepareId), namedBackup: strangerKey.address })
+    const s = await o.post('/follow/submit', { chainId: 143, ...signed(b.prepared.prepareId, b.prepared.safeTxHash), namedBackup: strangerKey.address })
     expect(s.status).toBe(200)
     expect(await json(s)).toMatchObject({ state: 'done', chainId: 143, owners: [backupKey.address, SIGNER] })
     // the backup the Worker named, never the caller's
     expect(w.seen.at(-1)).toMatchObject({ who: 'monad', path: '/backup-owner', body: { namedBackup: backupKey.address } })
     expect(w.holds()).toEqual([{ chain_id: 143, safe_nonce: '7', state: 'released' }])
-    expect(await json(await o.post('/follow', { chainId: 143 }))).toEqual({ state: 'in-sync', chainId: 143 })
+    expect(await json(await o.post('/follow', { chainId: 143 }))).toEqual({ state: 'in-sync', chainId: 143, owners: [backupKey.address, SIGNER] })
   })
 
   test('the hold: an operator "done" the Worker cannot read on chain is pending; the hold goes only when the nonce moves', async () => {
     const w = world()
     const o = await w.owner()
-    const id = await prepareIdOf(await o.post('/follow', { chainId: 143 }))
+    const id = await approvalFor(await o.post('/follow', { chainId: 143 }))
     w.lands.now = false
-    expect(await json(await o.post('/follow/submit', { chainId: 143, ...sig(id) }))).toEqual({ state: 'pending', chainId: 143 })
+    expect(await json(await o.post('/follow/submit', { chainId: 143, ...id }))).toEqual({ state: 'pending', chainId: 143 })
     expect(w.holds()).toEqual([{ chain_id: 143, safe_nonce: '7', state: 'sent' }])
     // Base waits, and nothing new is prepared there; the follow answers pending
     expect(await code(await o.addOnBase())).toEqual([409, 'BACKUP_FOLLOW_PENDING'])
@@ -222,27 +230,26 @@ describe('#508: the same signer on every Safe of the account (Worker)', () => {
   test('the hold: a refusal before the send keeps it; the same add (same nonce, same backup) may be prepared again, nothing else', async () => {
     const w = world()
     const o = await w.owner()
-    const id = await prepareIdOf(await o.post('/follow', { chainId: 143 }))
+    const id = await approvalFor(await o.post('/follow', { chainId: 143 }))
     w.answer((c) => (c.path === '/backup-owner' ? { status: 400, body: { error: 'bad signature', code: 'BAD_SIGNATURE' } } : null))
-    expect((await o.post('/follow/submit', { chainId: 143, ...sig(id) })).status).toBe(400)
+    expect((await o.post('/follow/submit', { chainId: 143, ...id })).status).toBe(400)
     expect(w.holds()).toEqual([{ chain_id: 143, safe_nonce: '7', state: 'prepared' }])
     expect(await code(await o.addOnBase())).toEqual([409, 'BACKUP_FOLLOW_PENDING'])
     w.answer(null)
-    // prepared again: same nonce, a new prepare id; the old one is no longer one to approve
-    const id2 = await prepareIdOf(await o.post('/follow', { chainId: 143 }))
-    expect(id2).not.toBe(id)
-    expect((await o.post('/follow/submit', { chainId: 143, ...sig(id) })).status).toBe(409)
-    expect((await o.post('/follow/submit', { chainId: 143, ...sig(id2) })).status).toBe(200)
+    // prepared again: same nonce, a new prepare id
+    const id2 = await approvalFor(await o.post('/follow', { chainId: 143 }))
+    expect(id2.prepareId).not.toBe(id.prepareId)
+    expect((await o.post('/follow/submit', { chainId: 143, ...id2 })).status).toBe(200)
   })
 
   test('the hold: two submits of one approval; one refused while the other is sending: the hold is never dropped', async () => {
     const w = world()
     const o = await w.owner()
-    const id = await prepareIdOf(await o.post('/follow', { chainId: 143 }))
+    const id = await approvalFor(await o.post('/follow', { chainId: 143 }))
     w.lands.now = false
-    expect(await json(await o.post('/follow/submit', { chainId: 143, ...sig(id) }))).toEqual({ state: 'pending', chainId: 143 })
+    expect(await json(await o.post('/follow/submit', { chainId: 143, ...id }))).toEqual({ state: 'pending', chainId: 143 })
     // a second submit of the same approval: the hold was sent, its prepare id is no longer one to approve
-    expect((await o.post('/follow/submit', { chainId: 143, ...sig(id) })).status).toBe(409)
+    expect((await o.post('/follow/submit', { chainId: 143, ...id })).status).toBe(409)
     expect(w.holds()).toEqual([{ chain_id: 143, safe_nonce: '7', state: 'sent' }])
   })
 
@@ -287,16 +294,16 @@ describe('#508: the same signer on every Safe of the account (Worker)', () => {
     const w = world()
     const o = await w.owner()
     const signer = { address: backupKey.address, kind: 'wallet', onBase: true }
-    expect(await json(await o.networks())).toEqual({ signer, networks: [{ chainId: 143, state: 'behind' }] })
+    expect(await json(await o.networks())).toEqual({ signer, networks: [{ chainId: 143, state: 'behind', adds: backupKey.address }] })
     w.chain.ethereum = { owners: [SIGNER], nonce: 2n }
-    expect(await json(await o.networks())).toEqual({ signer, networks: [{ chainId: 143, state: 'behind' }, { chainId: 1, state: 'behind' }] })
+    expect(await json(await o.networks())).toEqual({ signer, networks: [{ chainId: 143, state: 'behind', adds: backupKey.address }, { chainId: 1, state: 'behind', adds: backupKey.address }] })
     expect(w.holds()).toEqual([])
     expect(w.seen).toHaveLength(0)
     // Sent there, and the chain has not run it.
     const { prepared: p } = (await json(await o.post('/follow', { chainId: 143 }))) as Follow
     w.lands.now = false
-    await o.post('/follow/submit', { chainId: 143, ...sig(p.prepareId) })
-    expect(((await json(await o.networks())) as { networks: unknown[] }).networks[0]).toEqual({ chainId: 143, state: 'pending' })
+    await o.post('/follow/submit', { chainId: 143, ...signed(p.prepareId, p.safeTxHash) })
+    expect(((await json(await o.networks())) as { networks: unknown[] }).networks[0]).toEqual({ chainId: 143, state: 'pending', adds: backupKey.address })
     w.chain.monad = { owners: [backupKey.address, SIGNER], nonce: 8n }
     expect(((await json(await o.networks())) as { networks: unknown[] }).networks[0]).toEqual({ chainId: 143, state: 'in-sync' })
     w.chain.monad = { owners: [backupKey.address, strangerKey.address, SIGNER], nonce: 9n }
@@ -337,9 +344,9 @@ describe('#508: the same signer on every Safe of the account (Worker)', () => {
   test('a submit answered with a status that is neither 200 nor a refusal is 502, and the hold stays sent', async () => {
     const w = world()
     const o = await w.owner()
-    const id = await prepareIdOf(await o.post('/follow', { chainId: 143 }))
+    const id = await approvalFor(await o.post('/follow', { chainId: 143 }))
     w.answer((c) => (c.path === '/backup-owner' ? { status: 202, body: { state: 'done' } } : null))
-    expect(await code(await o.post('/follow/submit', { chainId: 143, ...sig(id) }))).toEqual([502, 'BUILD_MISMATCH'])
+    expect(await code(await o.post('/follow/submit', { chainId: 143, ...id }))).toEqual([502, 'BUILD_MISMATCH'])
     expect(w.holds()).toEqual([{ chain_id: 143, safe_nonce: '7', state: 'sent' }])
   })
 
@@ -390,13 +397,13 @@ describe('#508: the same signer on every Safe of the account (Worker)', () => {
     const o = await w.owner({ monad: false })
     const r = await o.post('/follow', { chainId: 1 })
     expect(r.status).toBe(200)
-    const b = (await json(r)) as { prepared: { prepareId: string } }
+    const b = (await json(r)) as Follow
     expect(b).toMatchObject({ state: 'sign', chainId: 1, network: 'Ethereum', prepared: { safe: getAddress(o.address), chainId: 1, expectedOwners: [backupKey.address, SIGNER], tx: { nonce: '2' } } })
     expect(w.seen.at(-1)).toMatchObject({ who: 'base', path: '/backup-owner/prepare', body: { chainId: 1, backup: backupKey.address, intendedOwners: [backupKey.address, SIGNER] } })
-    expect(await json(await o.post('/follow/submit', { chainId: 1, ...sig(b.prepared.prepareId) }))).toMatchObject({ state: 'done', chainId: 1 })
+    expect(await json(await o.post('/follow/submit', { chainId: 1, ...signed(b.prepared.prepareId, b.prepared.safeTxHash) }))).toMatchObject({ state: 'done', chainId: 1 })
     expect(w.seen.at(-1)).toMatchObject({ who: 'base', path: '/backup-owner', body: { chainId: 1, namedBackup: backupKey.address } })
     const asked = w.seen.length
-    expect(await json(await o.post('/follow', { chainId: 1 }))).toEqual({ state: 'in-sync', chainId: 1 })
+    expect(await json(await o.post('/follow', { chainId: 1 }))).toEqual({ state: 'in-sync', chainId: 1, owners: [backupKey.address, SIGNER] })
     expect(w.seen.length).toBe(asked)
     // no code on Ethereum now, while D1 holds a record there: not believed, refused
     w.chain.ethereum = { owners: [], nonce: 0n }
@@ -464,16 +471,20 @@ describe('#508: the same signer on every Safe of the account (Worker)', () => {
   test('nothing to follow before the home holds a recorded backup; the home must hold it now (prepare and submit); only Monad and Ethereum', async () => {
     const w = world()
     const none = await w.owner({ recorded: false })
-    expect(await json(await none.post('/follow', { chainId: 143 }))).toEqual({ state: 'none', chainId: 143 })
+    // A signer that no record of this side names is not put anywhere else.
+    expect(await code(await none.post('/follow', { chainId: 143 }))).toEqual([503, 'BACKUP_OWNERS_UNSETTLED'])
+    w.chain.base = [SIGNER]
+    expect(await json(await none.post('/follow', { chainId: 143 }))).toEqual({ state: 'in-sync', chainId: 143, owners: [SIGNER] })
+    expect(w.seen).toHaveLength(0)
     expect((await none.post('/follow/submit', { chainId: 143, ...sig('p1') })).status).toBe(409)
     expect((await none.post('/follow', { chainId: 10 })).status).toBe(400)
     const w2 = world()
     const o = await w2.owner()
-    const id = await prepareIdOf(await o.post('/follow', { chainId: 143 }))
+    const id = await approvalFor(await o.post('/follow', { chainId: 143 }))
     // the signer removed on Base since: nothing is prepared, no approval is passed on
     w2.chain.base = [SIGNER]
     expect(await code(await o.post('/follow', { chainId: 143 }))).toEqual([503, 'BACKUP_OWNERS_UNSETTLED'])
-    expect(await code(await o.post('/follow/submit', { chainId: 143, ...sig(id) }))).toEqual([503, 'BACKUP_OWNERS_UNSETTLED'])
+    expect(await code(await o.post('/follow/submit', { chainId: 143, ...id }))).toEqual([503, 'BACKUP_OWNERS_UNSETTLED'])
     expect(w2.seen.filter((c) => c.path === '/backup-owner')).toHaveLength(0)
   })
 
@@ -481,16 +492,16 @@ describe('#508: the same signer on every Safe of the account (Worker)', () => {
     const w = world()
     w.chain.ethereum = { owners: [SIGNER], nonce: 2n }
     const o = await w.owner({ monad: false })
-    const id = await prepareIdOf(await o.post('/follow', { chainId: 1 }))
+    const id = await approvalFor(await o.post('/follow', { chainId: 1 }))
     // the add lands at the head; the finalized block does not have it yet
     w.final.ethereum = { owners: [SIGNER], nonce: 2n }
-    expect(await json(await o.post('/follow/submit', { chainId: 1, ...sig(id) }))).toEqual({ state: 'pending', chainId: 1 })
+    expect(await json(await o.post('/follow/submit', { chainId: 1, ...id }))).toEqual({ state: 'pending', chainId: 1 })
     expect(w.holds()).toEqual([{ chain_id: 1, safe_nonce: '2', state: 'sent' }])
     expect(await code(await o.addOnBase())).toEqual([409, 'BACKUP_FOLLOW_PENDING'])
     expect(await json(await o.post('/follow', { chainId: 1 }))).toEqual({ state: 'pending', chainId: 1 })
     // finalized: released
     delete w.final.ethereum
-    expect(await json(await o.post('/follow', { chainId: 1 }))).toEqual({ state: 'in-sync', chainId: 1 })
+    expect(await json(await o.post('/follow', { chainId: 1 }))).toEqual({ state: 'in-sync', chainId: 1, owners: [backupKey.address, SIGNER] })
     expect(w.holds()).toEqual([{ chain_id: 1, safe_nonce: '2', state: 'released' }])
   })
 
@@ -511,10 +522,10 @@ describe('#508: the same signer on every Safe of the account (Worker)', () => {
   test('round 4 (3): a release or a done on Monad needs two providers that agree; one alone, or two that differ, release nothing', async () => {
     const w = world()
     const o = await w.owner()
-    const id = await prepareIdOf(await o.post('/follow', { chainId: 143 }))
+    const id = await approvalFor(await o.post('/follow', { chainId: 143 }))
     // the second Monad provider still shows the Safe before the add
     w.monad2.safe = { owners: [SIGNER], nonce: 7n }
-    expect(await json(await o.post('/follow/submit', { chainId: 143, ...sig(id) }))).toEqual({ state: 'pending', chainId: 143 })
+    expect(await json(await o.post('/follow/submit', { chainId: 143, ...id }))).toEqual({ state: 'pending', chainId: 143 })
     expect(await code(await o.addOnBase())).toEqual([409, 'BACKUP_FOLLOW_PENDING'])
     // only one Monad provider configured: never enough for a release
     w.h.env.MONAD_RPC_URLS = 'https://monad-rpc.test'
@@ -525,5 +536,187 @@ describe('#508: the same signer on every Safe of the account (Worker)', () => {
     w.h.env.MONAD_RPC_URLS = 'https://monad-rpc.test,https://monad-rpc2.test'
     expect((await o.addOnBase()).status).toBe(200)
     expect(w.holds()).toEqual([{ chain_id: 143, safe_nonce: '7', state: 'released' }])
+  })
+})
+
+// otto/mamoru#675: an approval that was sent never leaves the account waiting for ever, and nothing is said to be done before
+// a block that stays shows it.
+describe('#675: a change that was sent, until its Safe runs it', () => {
+  const HOLD = (state: string) => [{ chain_id: 143, safe_nonce: '7', state }]
+  const networkOf = async (r: Response) => ((await json(r)) as { networks: Record<string, unknown>[] }).networks[0]
+  /** A follower on Monad with an approval of the add ready to be sent. */
+  const ready = async () => {
+    const w = world()
+    const o = await w.owner()
+    const approval = await approvalFor(await o.post('/follow', { chainId: 143 }))
+    return { w, o, approval, submit: () => o.post('/follow/submit', { chainId: 143, ...approval }) }
+  }
+
+  test('the head shows it and the final block does not: pending on every read, done once the final block has it', async () => {
+    const { w, o, submit } = await ready()
+    w.final.monad = { owners: [SIGNER], nonce: 7n }
+    expect(await json(await submit())).toEqual({ state: 'pending', chainId: 143 })
+    expect(w.chain.monad!.nonce).toBe(8n)
+    expect(await networkOf(await o.networks())).toEqual({ chainId: 143, state: 'pending', adds: backupKey.address })
+    expect(await json(await o.post('/follow', { chainId: 143 }))).toEqual({ state: 'pending', chainId: 143 })
+    delete w.final.monad
+    expect(await networkOf(await o.networks())).toEqual({ chainId: 143, state: 'in-sync' })
+    // The read of the steps lets nothing go: that is the follow's, which reads it final too.
+    expect(w.holds()).toEqual(HOLD('sent'))
+    expect(await json(await o.post('/follow', { chainId: 143 }))).toEqual({ state: 'in-sync', chainId: 143, owners: [backupKey.address, SIGNER] })
+    expect(w.holds()).toEqual(HOLD('released'))
+  })
+
+  test('the steps take the final read only for a network with one that was sent', async () => {
+    const { w, o } = await ready()
+    const finals = () => w.asked.filter((a) => a.block === '0x100').length
+    await o.networks()
+    expect(finals()).toBe(0)
+  })
+
+  test('refused by the operator before it sent anything: the hold can be approved again, for every such code', async () => {
+    for (const refusal of NOT_SENT) {
+      const { w, o, submit } = await ready()
+      w.answer((c) => (c.path === '/backup-owner' ? { status: refusal.endsWith('_FAILED') ? 502 : 503, body: { error: 'no', code: refusal } } : null))
+      const r = await submit()
+      expect([refusal, r.status >= 500, (await json(r)).code]).toEqual([refusal, true, refusal])
+      expect([refusal, w.holds()]).toEqual([refusal, HOLD('prepared')])
+      w.answer(null)
+      expect(await json(await o.post('/follow/submit', { chainId: 143, ...(await approvalFor(await o.post('/follow', { chainId: 143 }))) }))).toMatchObject({ state: 'done' })
+    }
+  })
+
+  test('any other answer may have been sent: pending, and the hold stays', async () => {
+    for (const [status, body] of [[503, { error: 'sent', code: 'BACKUP_PENDING' }], [409, { error: 'one is under way', code: 'BACKUP_PENDING' }], [500, { error: 'no', code: 'OPERATOR_ERROR' }], [503, { error: 'no', code: 'SOMETHING_NEW' }], [502, 'a gateway'], [503, 'a gateway']] as const) {
+      const { w, submit } = await ready()
+      w.answer((c) => (c.path === '/backup-owner' ? { status, body } : null))
+      expect([status, await json(await submit())]).toEqual([status, { state: 'pending', chainId: 143 }])
+      expect(w.holds()).toEqual(HOLD('sent'))
+    }
+  })
+
+  test('the operator was never called: the hold can be approved again', async () => {
+    const w = world()
+    w.chain.ethereum = { owners: [SIGNER], nonce: 2n }
+    const o = await w.owner({ monad: false })
+    const approval = await approvalFor(await o.post('/follow', { chainId: 1 }))
+    delete w.h.env.OPERATOR_SECRET
+    expect(await code(await o.post('/follow/submit', { chainId: 1, ...approval }))).toEqual([503, 'OPERATOR_UNAVAILABLE'])
+    expect(w.holds()).toEqual([{ chain_id: 1, safe_nonce: '2', state: 'prepared' }])
+    w.h.env.OPERATOR_SECRET = OPERATOR_SECRET
+    expect(await json(await o.post('/follow/submit', { chainId: 1, ...approval }))).toMatchObject({ state: 'done' })
+  })
+
+  test('the list of those codes is the operator’s own: every 5xx of its submit is in it or is one that was sent', async () => {
+    const src = (f: string) => Bun.file(new URL(`../../../mamoru-operator/src/${f}`, import.meta.url)).text()
+    const [relay, ...rest] = await Promise.all(['backup-owner.ts', 'operator.ts', 'server.ts', 'approver.ts', 'bridge-out.ts'].map(src))
+    const submit = relay!.slice(relay!.indexOf('async submit('), relay!.indexOf('return { state: \'done\', chainId: this.deps.chainId, safe: account.safe, backup: held.backup, owners, ...(sent'))
+    const given = [...submit.matchAll(/refuse\(50\d, '([A-Z_]+)'/g)].map((m) => m[1]!)
+    expect(given).toContain('BACKUP_PENDING')
+    expect([...new Set(given)].filter((c) => c !== 'BACKUP_PENDING' && !NOT_SENT.has(c))).toEqual([])
+    const all = [relay, ...rest].join('\n')
+    expect([...NOT_SENT].filter((c) => !all.includes(`'${c}'`))).toEqual([])
+  })
+
+  test('no answer at all: after some minutes with the nonce not moved, the same change can be approved again, and only it', async () => {
+    const { w, o, submit } = await ready()
+    w.answer((c) => (c.path === '/backup-owner' ? { status: 504, body: 'a gateway' } : null))
+    expect(await json(await submit())).toEqual({ state: 'pending', chainId: 143 })
+    w.answer(null)
+    const follow = () => o.post('/follow', { chainId: 143 })
+    const prepares = () => w.seen.filter((c) => c.path === '/backup-owner/prepare').length
+    const asked = prepares()
+    w.clock.now = new Date(w.clock.now.getTime() + FOLLOW_AGAIN_MS - 1000)
+    expect(await json(await follow())).toEqual({ state: 'pending', chainId: 143 })
+    expect(prepares()).toBe(asked)
+    w.clock.now = new Date(w.clock.now.getTime() + 1000)
+    // The operator has the first one under way after all: still waited for.
+    for (const refusal of ['BACKUP_PENDING', 'BACKUP_BUSY']) {
+      w.answer((c) => (c.path === '/backup-owner/prepare' ? { status: 409, body: { error: 'one is under way', code: refusal } } : null))
+      expect(await json(await follow())).toEqual({ state: 'pending', chainId: 143 })
+      expect(w.holds()).toEqual(HOLD('sent'))
+    }
+    w.answer(null)
+    // Base takes nothing else meanwhile.
+    expect(await code(await o.addOnBase())).toEqual([409, 'BACKUP_FOLLOW_PENDING'])
+    const again = (await json(await follow())) as Follow & { state: string }
+    expect([again.state, w.holds()]).toEqual(['sign', HOLD('prepared')])
+    expect(await code(await o.addOnBase())).toEqual([409, 'BACKUP_FOLLOW_PENDING'])
+    expect(await json(await o.post('/follow/submit', { chainId: 143, ...signed(again.prepared.prepareId, again.prepared.safeTxHash) }))).toMatchObject({ state: 'done' })
+  })
+
+  test('no answer, and that Safe moved: it is not approved again, whatever the time', async () => {
+    const { w, o, submit } = await ready()
+    w.answer((c) => (c.path === '/backup-owner' ? { status: 504, body: 'a gateway' } : null))
+    await submit()
+    w.answer(null)
+    w.clock.now = new Date(w.clock.now.getTime() + 10 * FOLLOW_AGAIN_MS)
+    // The head moved with the owners as they were; the final block did not.
+    w.chain.monad = { owners: [SIGNER], nonce: 8n }
+    w.final.monad = { owners: [SIGNER], nonce: 7n }
+    expect(await json(await o.post('/follow', { chainId: 143 }))).toEqual({ state: 'pending', chainId: 143 })
+    expect(w.holds()).toEqual(HOLD('sent'))
+    // Final: that approval can never run, and the add is prepared at the nonce of now.
+    delete w.final.monad
+    expect(await json(await o.post('/follow', { chainId: 143 }))).toMatchObject({ state: 'sign', prepared: { tx: { nonce: '8' } } })
+  })
+
+  test('an approval of another transaction does not reach the operator, with the prepare id of now either', async () => {
+    const { w, o, approval } = await ready()
+    const hash = (nonce: bigint, who: Address = backupKey.address) => safeTxHashOf(SLEEVE, 143, addOwnerTx(SLEEVE, who, nonce))
+    for (const body of [signed(approval.prepareId, hash(6n)), signed(approval.prepareId, hash(7n, strangerKey.address)), sig(approval.prepareId), { ...approval, prepareId: '' }, { ...approval, prepareId: 'x'.repeat(65) }]) expect(await code(await o.post('/follow/submit', { chainId: 143, ...body }))).toEqual([409, 'BACKUP_NOT_NAMED'])
+    expect(w.seen.filter((c) => c.path === '/backup-owner')).toHaveLength(0)
+    expect(w.holds()).toEqual(HOLD('prepared'))
+  })
+
+  test('a signer that was removed once and added again follows like any other', async () => {
+    const w = world()
+    const o = await w.owner()
+    w.h.db.raw.query("INSERT INTO account_owner_removals (account_key, owner, owners_before, state, named_at, updated_at) VALUES (?, ?, ?, 'done', 'x', 'x')").run(o.accountKey, backupKey.address, JSON.stringify([backupKey.address, SIGNER]))
+    const approval = await approvalFor(await o.post('/follow', { chainId: 143 }))
+    expect(await json(await o.post('/follow/submit', { chainId: 143, ...approval }))).toMatchObject({ state: 'done', owners: [backupKey.address, SIGNER] })
+  })
+})
+
+// otto/mamoru#675: the home's owners from the first provider that answers, in their order.
+describe('#675: the home read by more than one provider', () => {
+  const OLD = [SIGNER]
+  const NEW = [backupKey.address, SIGNER]
+  /** What each provider says and after how long; null: it fails. */
+  const read = async (says: [Address[] | null, number][], expects?: Address[]) => {
+    const asked: number[] = []
+    const fetcher = async (url: string, init: RequestInit) => {
+      const i = Number(url.slice(-1))
+      asked.push(i)
+      const [owners, ms] = says[i]!
+      await Bun.sleep(ms)
+      if (!owners) return new Response('down', { status: 503 })
+      return Response.json({ jsonrpc: '2.0', id: (JSON.parse(String(init.body)) as { id: number }).id, result: encodeFunctionResult({ abi: safeAbi, functionName: 'getOwners', result: owners }) })
+    }
+    const t = performance.now()
+    const owners = await readSafeOwners(fetcher, says.map((_, i) => `https://rpc.test/${i}`), SLEEVE, expects)
+    return { owners, ms: performance.now() - t, asked }
+  }
+
+  test('a slow first one wins over a later one that is a block behind', async () => {
+    expect(await read([[NEW, OWNERS_NEXT_MS + 200], [OLD, 10]])).toMatchObject({ owners: NEW, asked: [0, 1] })
+    expect(await read([[NEW, OWNERS_NEXT_MS + 200], [OLD, 10]], NEW)).toMatchObject({ owners: NEW, asked: [0, 1] })
+  })
+
+  test('a later one is taken at once when it says the set that is waited for', async () => {
+    const r = await read([[OLD, OWNERS_NEXT_MS + 1500], [NEW, 10]], NEW)
+    expect([r.owners, r.asked, r.ms < OWNERS_NEXT_MS + 600]).toEqual([NEW, [0, 1], true])
+  })
+
+  test('the ones before it failed: the later one is the answer', async () => {
+    expect(await read([[null, 0], [OLD, 0]])).toMatchObject({ owners: OLD, asked: [0, 1] })
+    expect(await read([[null, OWNERS_NEXT_MS + 100], [OLD, 10]])).toMatchObject({ owners: OLD, asked: [0, 1] })
+    expect(await read([[null, 0], [null, 0]])).toMatchObject({ owners: null, asked: [0, 1] })
+  })
+
+  test('nothing more is asked once there is an answer', async () => {
+    const r = await read([[null, OWNERS_NEXT_MS + 100], [NEW, 10], [OLD, 0]], NEW)
+    await Bun.sleep(OWNERS_NEXT_MS + 200)
+    expect([r.owners, r.asked]).toEqual([NEW, [0, 1]])
   })
 })

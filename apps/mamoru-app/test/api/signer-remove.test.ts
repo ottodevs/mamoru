@@ -104,6 +104,8 @@ function world(env: Record<string, string> = {}) {
     }
     return new Response('not found', { status: 404 })
   }
+  /** The Safe on Monad at the final block, when it is not the one of the head. */
+  const final: { monad?: { owners: Address[]; nonce: bigint } } = {}
   const chainFetch = async (url: string, init: RequestInit) => {
     const req = JSON.parse(String(init.body)) as { id: number; method: string; params: [{ data?: Hex } | string, string?] }
     const ok = (result: unknown) => Response.json({ jsonrpc: '2.0', id: req.id, result })
@@ -117,7 +119,8 @@ function world(env: Record<string, string> = {}) {
     }
     if (req.method === 'eth_blockNumber') return ok('0x64')
     if (req.method === 'eth_getBlockByNumber') return isMonad ? Response.json({ jsonrpc: '2.0', id: req.id, error: { code: -32602, message: 'unsupported tag' } }) : ok({ number: '0x5a' })
-    const s = isMonad ? chain.monad : chain.ethereum
+    const s = isMonad ? (req.params.includes('0x5a') && final.monad ? final.monad : chain.monad) : chain.ethereum
+    if (isMonad && !s) return new Response('down', { status: 503 })
     if (!s) return ok('0x')
     if (req.method === 'eth_getCode') return ok(s.owners.length ? '0x6080' : '0x')
     const data = (req.params[0] as { data: Hex }).data
@@ -134,6 +137,7 @@ function world(env: Record<string, string> = {}) {
   return {
     h,
     chain,
+    final,
     seen,
     lands,
     off,
@@ -163,6 +167,8 @@ function world(env: Record<string, string> = {}) {
 }
 
 const sig = (prepareId: string) => ({ prepareId, authenticatorData: 'AA', clientDataJSON: 'AA', signature: 'AA' })
+/** An approval as the passkey gives it: its client data name the hash that it signed. */
+const signed = (p: { prepareId: string; safeTxHash: Hex }) => ({ ...sig(p.prepareId), clientDataJSON: Buffer.from(JSON.stringify({ challenge: Buffer.from(p.safeTxHash.slice(2), 'hex').toString('base64url') })).toString('base64url') })
 const json = async (r: Response) => (await r.json()) as Record<string, unknown>
 const code = async (r: Response) => [r.status, (await json(r)).code]
 
@@ -250,15 +256,15 @@ describe('#594: removing a signer (Worker)', () => {
     expect(await code(await o.post('/signers/remove/prepare', { owner: wallet2 }))).toEqual([409, 'BACKUP_FOLLOWERS_BEHIND'])
     const f = await o.post('/backup-owner/follow', { chainId: 143 })
     expect(f.status).toBe(200)
-    const fb = (await json(f)) as { state: string; prepared: { prepareId: string; tx: { nonce: string }; expectedOwners: string[] } }
+    const fb = (await json(f)) as { state: string; prepared: { prepareId: string; safeTxHash: Hex; tx: { nonce: string }; expectedOwners: string[] } }
     expect(fb).toMatchObject({ state: 'sign', chainId: 143, prepared: { op: 'remove', backup: wallet, expectedOwners: [wallet2, SIGNER], tx: { nonce: '7' } } })
     expect(w.seen.at(-1)).toMatchObject({ who: 'monad', path: '/backup-owner/prepare', body: { remove: wallet, intendedOwners: [wallet2, SIGNER] } })
     expect(w.holds()).toEqual([{ chain_id: 143, safe_nonce: '7', backup: wallet, state: 'prepared' }])
-    const s = await o.post('/backup-owner/follow/submit', { chainId: 143, ...sig(fb.prepared.prepareId) })
+    const s = await o.post('/backup-owner/follow/submit', { chainId: 143, ...signed(fb.prepared) })
     expect(await json(s)).toMatchObject({ state: 'done', chainId: 143, owners: [wallet2, SIGNER] })
     expect(w.seen.at(-1)).toMatchObject({ who: 'monad', path: '/backup-owner', body: { namedRemove: wallet } })
     expect(w.holds()).toEqual([{ chain_id: 143, safe_nonce: '7', backup: wallet, state: 'released' }])
-    expect(await json(await o.post('/backup-owner/follow', { chainId: 143 }))).toEqual({ state: 'in-sync', chainId: 143 })
+    expect(await json(await o.post('/backup-owner/follow', { chainId: 143 }))).toEqual({ state: 'in-sync', chainId: 143, owners: [wallet2, SIGNER] })
   })
 
   test('otto/mamoru#675: the follow removal prepared twice: the approval of the first is sent as the last prepare; one of another removal is not', async () => {
@@ -271,16 +277,40 @@ describe('#594: removing a signer (Worker)', () => {
     const ask = async () => ((await json(await o.post('/backup-owner/follow', { chainId: 143 }))) as { prepared: { prepareId: string; safeTxHash: Hex } }).prepared
     const [first, second] = [await ask(), await ask()]
     expect([second.safeTxHash, second.prepareId === first.prepareId]).toEqual([first.safeTxHash, false])
-    const signed = (hash: Hex) => ({ ...sig(first.prepareId), clientDataJSON: Buffer.from(JSON.stringify({ challenge: Buffer.from(hash.slice(2), 'hex').toString('base64url') })).toString('base64url') })
+    const of = (hash: Hex) => signed({ prepareId: first.prepareId, safeTxHash: hash })
     const hash = (prev: Address, owner: Address, nonce: bigint) => safeTxHashOf(SLEEVE, 143, removeOwnerTx(SLEEVE, prev, owner, nonce))
     expect(hash(wallet2, wallet, 7n)).toBe(first.safeTxHash)
     const sends = () => w.seen.filter((c) => c.who === 'monad' && c.path === '/backup-owner').length
-    for (const other of [hash(wallet2, wallet, 6n), hash('0x0000000000000000000000000000000000000001', wallet2, 7n)]) expect(await code(await o.post('/backup-owner/follow/submit', { chainId: 143, ...signed(other) }))).toEqual([409, 'BACKUP_NOT_NAMED'])
+    for (const other of [hash(wallet2, wallet, 6n), hash('0x0000000000000000000000000000000000000001', wallet2, 7n)]) expect(await code(await o.post('/backup-owner/follow/submit', { chainId: 143, ...of(other) }))).toEqual([409, 'BACKUP_NOT_NAMED'])
     expect(sends()).toBe(0)
-    const both = await Promise.all([1, 2].map(() => o.post('/backup-owner/follow/submit', { chainId: 143, ...signed(first.safeTxHash) })))
+    const both = await Promise.all([1, 2].map(() => o.post('/backup-owner/follow/submit', { chainId: 143, ...of(first.safeTxHash) })))
     expect(both.map((r) => r.status).sort()).toEqual([200, 409])
     expect(sends()).toBe(1)
     expect(w.seen.at(-1)).toMatchObject({ who: 'monad', path: '/backup-owner', body: { prepareId: second.prepareId, namedRemove: wallet } })
+  })
+
+  // The set of the account names a signer that is gone: there is no add to follow, and the removal is still under way.
+  test('otto/mamoru#675: a removal that only the head of Monad shows is pending; one that cannot be read is an error; never `none`', async () => {
+    const w = world()
+    w.chain.base = { owners: [wallet2, wallet, SIGNER], nonce: 3n }
+    w.chain.monad = { owners: [wallet2, wallet, SIGNER], nonce: 7n }
+    const o = await w.owner({ monad: true })
+    w.h.db.raw.query("INSERT INTO account_signer_kinds (account_key, signer, kind, proven_at) VALUES (?, ?, 'wallet', 'x')").run(o.accountKey, wallet.toLowerCase())
+    expect(await code(await o.post('/signers/remove/prepare', { owner: wallet2 }))).toEqual([200, undefined])
+    expect(await code(await o.post('/signers/remove', sig('p1')))).toEqual([200, undefined])
+    const follow = async () => json(await o.post('/backup-owner/follow', { chainId: 143 }))
+    const f = (await follow()) as { prepared: { prepareId: string; safeTxHash: Hex } }
+    w.final.monad = { owners: [wallet2, wallet, SIGNER], nonce: 7n }
+    expect(await json(await o.post('/backup-owner/follow/submit', { chainId: 143, ...signed(f.prepared) }))).toEqual({ state: 'pending', chainId: 143 })
+    expect(w.chain.monad!.owners).toEqual([wallet, SIGNER])
+    expect(await follow()).toEqual({ state: 'pending', chainId: 143 })
+    const there = w.chain.monad
+    w.chain.monad = null
+    expect(await code(await o.post('/backup-owner/follow', { chainId: 143 }))).toEqual([503, 'BACKUP_FOLLOWER_UNAVAILABLE'])
+    w.chain.monad = there
+    delete w.final.monad
+    expect(await follow()).toEqual({ state: 'in-sync', chainId: 143, owners: [wallet, SIGNER] })
+    expect(w.holds()).toEqual([{ chain_id: 143, safe_nonce: '7', backup: wallet2, state: 'released' }])
   })
 
   test('Base + Ethereum: the Safe on Ethereum follows through the Base operator (chainId 1)', async () => {
@@ -290,10 +320,10 @@ describe('#594: removing a signer (Worker)', () => {
     const o = await w.owner()
     expect((await o.post('/signers/remove/prepare', { owner: wallet })).status).toBe(200)
     expect((await o.post('/signers/remove', sig('p1'))).status).toBe(200)
-    const f = (await json(await o.post('/backup-owner/follow', { chainId: 1 }))) as { prepared: { prepareId: string } }
+    const f = (await json(await o.post('/backup-owner/follow', { chainId: 1 }))) as { prepared: { prepareId: string; safeTxHash: Hex } }
     expect(f).toMatchObject({ state: 'sign', chainId: 1, prepared: { safe: o.address, op: 'remove', backup: wallet, tx: { nonce: '2' } } })
     expect(w.seen.at(-1)).toMatchObject({ who: 'base', path: '/backup-owner/prepare', body: { remove: wallet, chainId: 1 } })
-    const s = await o.post('/backup-owner/follow/submit', { chainId: 1, ...sig(f.prepared.prepareId) })
+    const s = await o.post('/backup-owner/follow/submit', { chainId: 1, ...signed(f.prepared) })
     expect(await json(s)).toMatchObject({ state: 'done', chainId: 1, owners: [wallet2, SIGNER] })
     expect(w.chain.ethereum).toEqual({ owners: [wallet2, SIGNER], nonce: 3n })
   })
