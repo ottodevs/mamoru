@@ -141,8 +141,9 @@ which can then do everything the first passkey did.
   no record. A withdrawal of the person's own money is the exception (otto/mamoru#664). A guardian that the
   home does not hold any more, the file or the team's Safe, comes off another Safe also when one signer is all that is
   left there: until it is off, whoever has it can recover that Safe. One that the home still holds stays while it is
-  the last way back there. What the home holds is read for it, never taken from a record, and while it cannot be read
-  the answer is to try again.
+  the last way back there. What the home holds is read for it, never taken from a record. While it cannot be read none
+  that would stay there is a way back: the removal goes only where the signers are enough without it, and otherwise the
+  answer is to try again.
 - **RC-15** The set-up says which networks the file does not cover: those where the account has no Safe yet and whose
   first set-up would not hold the guardian.
 

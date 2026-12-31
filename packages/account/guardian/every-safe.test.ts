@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { getAddress, zeroAddress } from 'viem'
 import type { Address } from '@mamoru/domain'
 import { address, baseRegistry } from '@mamoru/registry'
-import { accountGuardians, accountSafe, type AccountSafeInput, type AccountSafeJson, type SafeChainId, type SafeRole } from './every-safe.ts'
+import { accountGuardians, accountSafe, noWayBackThere, type AccountSafeInput, type AccountSafeJson, type SafeChainId, type SafeRole } from './every-safe.ts'
 import { RECOVERY_MODULE, type GuardianRead } from './index.ts'
 
 // otto/mamoru#613 (spec 018 RC-10 to RC-15): what each Safe holds, and what that makes of the account.
@@ -16,6 +16,16 @@ const holding = (guardians: Address[], over: Partial<SafeState> = {}): SafeState
 const ID: Record<SafeRole, SafeChainId> = { home: 8453, sibling: 1, remote: 143, 'v4-remote': 143 }
 const one = (role: SafeRole, read: GuardianRead, over: Partial<AccountSafeInput> = {}): AccountSafeJson => accountSafe({ chainId: ID[role], safe: SAFE, role, known: true, read, waitSeconds: 604_800, names: { file: FILE, team: null }, passkeys: true, ...over })
 const all = (safes: AccountSafeJson[], over: Partial<Parameters<typeof accountGuardians>[1]> = {}) => accountGuardians(safes, { file: FILE, team: null, teamOffered: false, teamKeys: null, teamCounts: false, createdWith: null, removing: null, waitSeconds: 604_800, ...over })
+
+describe('a way back into another Safe', () => {
+  test("which of the home's are the team's is asked each time: one that is known to be only later is no second key", () => {
+    const known: Address[] = []
+    const none = noWayBackThere([FILE, TEAM], (g) => known.includes(g))
+    expect([none(FILE), none(TEAM), none(FILE, FILE), none(STRANGER, STRANGER)]).toEqual([true, true, false, true])
+    known.push(TEAM)
+    expect([none(FILE), none(TEAM), none(FILE, FILE), none(STRANGER, STRANGER)]).toEqual([false, false, false, true])
+  })
+})
 
 describe('one Safe', () => {
   test('it holds the file only with the module on, the file there, threshold 1 and nobody else (RC-10, RC-12)', () => {
