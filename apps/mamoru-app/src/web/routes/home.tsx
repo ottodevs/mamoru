@@ -54,7 +54,7 @@ import { useDayLabel, useExampleFrame } from '../lib/example-frame.ts'
 import { ExampleAccount, exampleCopy, ExampleNotice } from '../components/example-account.tsx'
 import { OneApprovalStart } from '../components/one-approval.tsx'
 import { useOneApproval, type OneApproval } from '../lib/one-approval.ts'
-import { Fig, LiveSync, MaskText, PullToRefresh, reducedMotion, RollPct, RollUsd } from '../components/motion.tsx'
+import { Fig, LiveSync, MaskText, PullToRefresh, reducedMotion, RollPct, RollUsd, useArrival } from '../components/motion.tsx'
 import { useThrottledRefresh } from '../lib/refresh-throttle.ts'
 import { isMultichainTarget, monadCopy, MonadConsentDialog, splitRows } from '../components/monad-consent.tsx'
 import { LeaveMonadCard } from '../components/leave-monad.tsx'
@@ -310,7 +310,10 @@ export function Balance({
   total = null,
   scopeNote = null,
   transfers = [],
+  arrives = false,
 }: {
+  /** It comes in the place of the loading look. */
+  arrives?: boolean
   /** otto/mamoru#510: false when the tab's header carries ADD CAPITAL · WITHDRAW. */
   actions?: boolean
   s: Split | null
@@ -343,7 +346,7 @@ export function Balance({
   // otto/mamoru#481: Total value with the uncollected fees, less the Mamoru fee owed (deposited + vs. idle USDC), from
   // the vs-idle read; the live balance stands in until that read has it.
   const value = !shownPast && vsIdle?.valueUsd != null ? vsIdle.valueUsd : null
-  const shownTotal = shownPast ? usd(shownPast.totalUsd) : value !== null ? <RollUsd raw={String(Math.round(value * 100) * 10_000)} /> : s ? <RollUsd raw={total ?? s.total} /> : '0.00'
+  const shownTotal = shownPast ? usd(shownPast.totalUsd) : value !== null ? <RollUsd raw={String(Math.round(value * 100) * 10_000)} of="vs-idle" arrives={arrives} /> : s ? <RollUsd raw={total ?? s.total} of="live" arrives={arrives} /> : '0.00'
   const under = (
     <>
       {shownPast ? (
@@ -2492,6 +2495,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const noReading = !f && liveDown && !past ? <p className="err card">{homeCopy.noReading}</p> : null
   // otto/mamoru#517 (6): the tabs' one loading look, the same on Portfolio, Positions, History and Stats.
   const skeleton = !f && !liveDown ? <TabSkeleton /> : null
+  const arrives = useArrival(skeleton !== null || emptyPending)
   // otto/mamoru#510 (gate of PR 475): every notice about the owner's funds, a signature or an action waiting for them is
   // in the frame, on all four tabs, never inside one tab: the other network, the reading and the cap, money between
   // networks (stuck or not), a token not counted yet, a stopped account, an operation to approve again.
@@ -2652,6 +2656,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
         <>
           <Balance
             actions={false}
+            arrives={arrives}
             s={s}
             vsIdle={past ? null : vsShown.view}
             vsIdleOld={past ? null : vsShown.oldSince}

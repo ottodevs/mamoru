@@ -94,8 +94,9 @@
 .tr-cap { margin: 12px 0 0; font-size: 13.5px; color: var(--color-stone); }
 
 /* The breakdown card (v32), to the right of the pill on desktop, under it on a phone. One size for every row. */
-/* Beside its button on a wide screen, under it on a phone. */
-.tr-card { --pop-from: -6px 0; position: absolute; left: calc(100% + 16px); top: 50%; transform: translateY(-30%); transform-origin: 0 30%; width: 340px; z-index: 5; padding: 18px 20px; background: #f6f3ec; border: 1px solid #c9c1af; box-shadow: 0 14px 34px -18px rgba(15, 15, 14, .45); font-family: var(--font-mono); color: var(--color-ink); }
+/* Beside its button on a wide screen, under it on a phone. `scale` comes after `transform`: the corner it hangs from is where
+   that leaves it, so 0 0 here and in report.css. */
+.tr-card { --pop-from: -6px 0; position: absolute; left: calc(100% + 16px); top: 50%; transform: translateY(-30%); transform-origin: 0 0; width: 340px; z-index: 5; padding: 18px 20px; background: #f6f3ec; border: 1px solid #c9c1af; box-shadow: 0 14px 34px -18px rgba(15, 15, 14, .45); font-family: var(--font-mono); color: var(--color-ink); }
 .tr-ph { display: flex; justify-content: space-between; align-items: center; font-size: 12px; font-weight: 700; letter-spacing: .18em; text-transform: uppercase; }
 .tr-x { all: unset; cursor: pointer; font-weight: 400; font-size: 16px; color: var(--color-stone); line-height: 1; padding: 0 2px; }
 .tr-card table { width: 100%; border-collapse: collapse; margin-top: 4px; font-size: 14px; }

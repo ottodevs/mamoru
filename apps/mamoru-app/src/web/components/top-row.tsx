@@ -10,7 +10,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent
 import type { VsIdleView } from '../api/client.ts'
 import { setAmountsHidden, useAmountsHidden } from '../lib/mask.ts'
 import { InfoTip } from './info-tip.tsx'
-import { Fig, MaskText, RollPct, RollUsd } from './motion.tsx'
+import { Fig, MaskText, RollPct, RollUsd, useArrival } from './motion.tsx'
 import { dayLabel, EMERALD } from './charts.tsx'
 import { useDayLabel, useSinceLabel } from '../lib/example-frame.ts'
 import { PERIOD_DAYS, PERIODS, periodView, type Period, type PeriodView } from '../lib/period.ts'
@@ -207,7 +207,8 @@ export function BreakdownCard({ p, deposited, onClose, bench = 'USDC' }: { p: Pe
 }
 
 /** The pill: ▲ +19.16 USDC with the chevron that opens the breakdown; red and ▼ below the baseline. */
-function Pill({ p, loading, open, onToggle, cardId }: { p: PeriodView | null; loading: boolean; open: boolean; onToggle: () => void; cardId: string }) {
+function Pill({ p, of, loading, open, onToggle, cardId }: { p: PeriodView | null; /** Its period and benchmark. */ of: string; loading: boolean; open: boolean; onToggle: () => void; cardId: string }) {
+  const arrives = useArrival(!p && loading)
   // The arrow's room gives it the height it has with the figure in it.
   if (!p && loading) {
     return (
@@ -227,7 +228,7 @@ function Pill({ p, loading, open, onToggle, cardId }: { p: PeriodView | null; lo
         </svg>
       </span>
       <span data-testid="vs-idle-net">
-        <RollUsd raw={String(Math.abs(p.net) * 10_000)} prefix={down ? '−' : '+'} arrives />
+        <RollUsd raw={String(Math.abs(p.net) * 10_000)} prefix={down ? '−' : '+'} of={of} arrives={arrives} />
       </span>
       <span className="u">USDC</span>
       {/* otto/mamoru#517 (2, mock v26): a round button with an ink ring at rest, a thick arrow; half a turn when open. */}
@@ -241,10 +242,11 @@ function Pill({ p, loading, open, onToggle, cardId }: { p: PeriodView | null; lo
 }
 
 function Apr({ pct, loading, what, info, testid }: { pct: number | null; loading: boolean; what: string; info?: ReactNode; testid: string }) {
+  const arrives = useArrival(pct === null && loading)
   return (
     <div className="tr-apr">
       <p className={`n${pct === null ? ' na' : ''}`} data-testid={testid}>
-        {pct !== null ? <RollPct value={pct} arrives /> : loading ? <FigSkeleton className="tr-sk-apr" /> : topRowCopy.na}
+        {pct !== null ? <RollPct value={pct} arrives={arrives} /> : loading ? <FigSkeleton className="tr-sk-apr" /> : topRowCopy.na}
       </p>
       <p className="c">
         <b>APR</b> · {what} {info}
@@ -465,7 +467,7 @@ export function TopRow({ v, loading = false, netComing = false, total, totalPast
             <p className="tr-lbl sm">{topRowCopy.vsIdle}</p>
           )}
           <div className="tr-pw" ref={wrap}>
-            <Pill p={p} loading={waiting || netComing} open={open} onToggle={() => setOpen((o) => !o)} cardId={cardId} />
+            <Pill p={p} of={`${period} ${sel}`} loading={waiting || netComing} open={open} onToggle={() => setOpen((o) => !o)} cardId={cardId} />
             {open && p ? (
               <div id={cardId}>
                 <BreakdownCard p={p} deposited={v!.netDeposited.usd} onClose={() => setOpen(false)} bench={sel} />

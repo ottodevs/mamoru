@@ -2264,7 +2264,7 @@
 .rl-d::before { content: '0'; visibility: hidden; }
 .rl-s { position: absolute; left: 0; top: 0; transition: transform 480ms var(--e-out); }
 .rl-s::before { content: '0\A 1\A 2\A 3\A 4\A 5\A 6\A 7\A 8\A 9'; }
-.is-up > .is-new { animation: rl-new 1.1s ease both; }
+.rl-o.is-up > .is-new { animation: rl-new 1.1s ease both; }
 .rl.is-in { animation: rl-in 220ms ease both; }
 .rl.is-again { animation: rl-again 240ms var(--e-out) both; }
 @keyframes rl-new { from { color: var(--color-emerald); } }

@@ -26,12 +26,15 @@ function Digit({ from, to }: { from: string; to: string }) {
 /**
  * A figure that says what changed (otto/mamoru#634): only the digits that are new turn, green when it grew. One with another
  * number of digits is written again. It is plain text always, for a screen reader and to copy; the digits that turn are drawn
- * over it for as long as they do, so nothing beside it moves. Reduced motion: the new text, and no more. `arrives`: it comes
- * in the place of a loading shape, with a short fade.
+ * over it for as long as they do, so nothing beside it moves. Reduced motion: the new text, and no more. `arrives`, read as it
+ * mounts: it comes in the place of a loading shape, with a short fade. `of`: what it is a figure of; with another one it did not
+ * grow, whatever it says.
  */
-function Roll({ text, value, arrives = false, className = '' }: { text: string; value: number; arrives?: boolean; className?: string }) {
-  const [at, setAt] = useState({ was: text, text, value, up: false, n: 0, again: 0 })
-  if (at.text !== text) setAt({ was: at.text, text, value, up: value > at.value, n: at.n + 1, again: at.again + (sameShape(at.text, text) ? 0 : 1) })
+function Roll({ text, value, of = '', arrives = false, className = '' }: { text: string; value: number; of?: string; arrives?: boolean; className?: string }) {
+  const [at, setAt] = useState({ was: text, text, value, of, up: false, n: 0, again: 0 })
+  if (at.text !== text) setAt({ was: at.text, text, value, of, up: of === at.of && value > at.value, n: at.n + 1, again: at.again + (sameShape(at.text, text) ? 0 : 1) })
+  else if (at.of !== of) setAt({ ...at, value, of })
+  const [came] = useState(arrives)
   const [over, setOver] = useState(0)
   useEffect(() => {
     if (at.n === over) return
@@ -40,7 +43,7 @@ function Roll({ text, value, arrives = false, className = '' }: { text: string; 
   }, [at.n, over])
   const turns = at.n !== over && sameShape(at.was, at.text) && !reducedMotion()
   return (
-    <span key={at.again} className={`fig rl${at.again ? ' is-again' : arrives ? ' is-in' : ''}${className ? ` ${className}` : ''}`} data-turns={turns || undefined}>
+    <span key={at.again} className={`fig rl${at.again ? ' is-again' : came ? ' is-in' : ''}${className ? ` ${className}` : ''}`} data-turns={turns || undefined}>
       <span className="rl-t">{text}</span>
       {turns ? (
         <span className={`rl-o${at.up ? ' is-up' : ''}`} aria-hidden="true">
@@ -59,11 +62,20 @@ function Roll({ text, value, arrives = false, className = '' }: { text: string; 
   )
 }
 
+/** True for what is drawn first where a loading shape was: that fades in, and what was already read is just there. */
+export function useArrival(waiting: boolean): boolean {
+  const was = useRef(waiting)
+  useEffect(() => {
+    was.current = waiting
+  })
+  return was.current && !waiting
+}
+
 /** A USDC amount in base units, whose digits turn when it changes. Masked (otto/mamoru#486) while the owner has hidden the amounts. */
-export function RollUsd({ raw, prefix = '', arrives, className }: { raw: bigint | string; prefix?: string; arrives?: boolean; className?: string }) {
+export function RollUsd({ raw, prefix = '', of, arrives, className }: { raw: bigint | string; prefix?: string; of?: string; arrives?: boolean; className?: string }) {
   const value = Number(raw)
   const text = prefix + usd(BigInt(Math.round(value)))
-  return useAmountsHidden() ? <Fig text={text} /> : <Roll text={text} value={prefix === '−' ? -value : value} arrives={arrives} className={className} />
+  return useAmountsHidden() ? <Fig text={text} /> : <Roll text={text} value={prefix === '−' ? -value : value} of={of} arrives={arrives} className={className} />
 }
 
 /** A percentage with one decimal, whose digits turn like those of RollUsd. */
