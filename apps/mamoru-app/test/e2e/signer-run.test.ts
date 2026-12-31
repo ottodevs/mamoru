@@ -291,9 +291,10 @@ test('a removal: prepared at once, network by network; closed before its first a
 
 describe('after a reload, from what the server and the chains say', () => {
   const signer = { address: NEW, kind: 'passkey', onBase: true } as const
-  const back = async (n: SignerNetworks, stranded: typeof pending | null = null, keptRun: object | null = null) => {
+  const back = async (n: SignerNetworks, stranded: typeof pending | null = null, keptRun: object | null = null, unsaved = false) => {
     const w = world({ 'ask 143': () => (n.networks[0]?.state === 'pending' ? new Promise(() => undefined) : undefined) })
     if (keptRun) store.set(`mamoru.signerRun.${w.deps.accountKey}`, JSON.stringify({ op: 'add', kind: 'passkey', who: NEW, since: Date.now(), second: pending, ...keptRun }))
+    if (unsaved) w.kept.push(pending)
     const any = resumeRun(w.deps, n, stranded)
     await tick()
     return { ...w, any }
@@ -318,6 +319,12 @@ describe('after a reload, from what the server and the chains say', () => {
   test('on Base and not saved: saved with no tap, then the next network', async () => {
     const w = await back(nets({ 143: 'behind' }, signer), pending)
     expect(w.calls).toEqual(['record', 'ask 143'])
+  })
+  test('Base had it between the two reads: its details are still saved before Monad is asked', async () => {
+    // The owners, read first, did not have it (nothing stranded); the networks, read after, do.
+    for (const state of ['behind', 'in-sync']) expect((await back(nets({ 143: state }, signer), null, { sent: true }, true)).calls[0]).toBe('record')
+    // Not on Base yet: nothing is saved, it is waited for.
+    expect((await back(nets({ 143: 'in-sync' }, { ...signer, onBase: false }), null, { sent: true }, true)).calls[0]).toBe('owners')
   })
   test('created and nothing more: at its confirmation; left for long, the buttons again', async () => {
     const w = await back(nets({ 143: 'in-sync' }), null, {})

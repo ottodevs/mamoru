@@ -206,7 +206,10 @@ export function resumeRun(d: RunDeps, networks: SignerNetworks, stranded: Pendin
   }
   const onBase = !!k && !!signer?.onBase && signer.address.toLowerCase() === k.who.toLowerCase()
   if (k?.sent && (k.op === 'remove' ? !left : !onBase && !stranded)) return begin({ op: k.op, kind: k.kind, who: k.who, at: BASE, work: { do: 'seen', redo: { do: 'drop' } }, ...(k.op === 'remove' ? { short: true as const } : {}) }, true)
-  if (stranded) return begin({ op: 'add', kind: 'passkey', who: stranded.proxy, at: BASE, work: { do: 'record', second: stranded } }, true)
+  // Its details first, before any other network. The owners may have been read just before Base had it: this browser's own list
+  // of what it did not save, against the signer the networks were read with, says it too.
+  const unsaved = stranded ?? (signer?.onBase ? d.lib.pendingPasskeys(d.accountKey).find((p) => p.proxy.toLowerCase() === signer.address.toLowerCase()) : undefined)
+  if (unsaved) return begin({ op: 'add', kind: 'passkey', who: unsaved.proxy, at: BASE, work: { do: 'record', second: unsaved } }, true)
   if (left) {
     const removing = left.removes ?? (left.state === 'pending' && k?.op === 'remove' ? k.who : undefined)
     const run = removing ? { op: 'remove' as const, kind: 'wallet' as const, who: removing, short: true as const } : { op: 'add' as const, kind: signer?.kind ?? 'wallet', ...(signer ? { who: signer.address } : {}) }

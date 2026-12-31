@@ -29,7 +29,13 @@ const steps = (page: Page) => page.getByTestId('approval-steps')
 const line = (page: Page, id: string) => page.getByTestId(`approval-step-${id}`)
 const press = (page: Page) => page.getByTestId('approval-press')
 const calls = (page: Page) => page.evaluate(() => (globalThis as { signerCalls?: string[] }).signerCalls ?? [])
-const openPanel = (page: Page) => page.getByTestId('security-review').first().click()
+/** A dialog opened in the first moment after a load can close by itself, whatever is in it: opened until it stays. */
+const openPanel = (page: Page) =>
+  expect(async () => {
+    if (!(await page.locator('dialog[open]').count())) await page.getByTestId('security-review').first().click()
+    await page.waitForTimeout(500)
+    await expect(page.locator('dialog[open]')).toHaveCount(1, { timeout: 100 })
+  }).toPass()
 const closePanel = async (page: Page) => {
   await page.keyboard.press('Escape')
   await expect(page.locator('dialog[open]')).toHaveCount(0)
@@ -212,8 +218,10 @@ test('two other networks, and none: one line for each Safe the account has', asy
   await expect(line(page, '1')).toHaveAttribute('data-state', 'now')
   await inView(page)
   await shot(page, '14-three-networks')
-  // An iPhone with the browser's bars on screen.
+  // An iPhone with the browser's bars on screen: the longest list, opened at its last line.
+  await closePanel(page)
   await page.setViewportSize({ width: 390, height: 664 })
+  await openPanel(page)
   await inView(page)
   await shot(page, '14b-three-networks-low-window')
   await press(page).click()
