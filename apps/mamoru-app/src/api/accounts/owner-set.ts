@@ -12,20 +12,45 @@ import { settleRemoval } from './owner-removal.ts'
 // add gives, and only once the Worker's own read of the home Safe shows it. Written by the backup submit and, when that
 // could not (a confirmation that came later, a lagging read), by the next reader that needs it (a sibling's build check).
 
-/** getOwners() of `safe` from the first provider of `urls` that answers; null when none does. */
+/** What a provider has to answer in before the next one is asked too. Its own answer still counts when it comes. */
+export const OWNERS_NEXT_MS = 700
+
+/**
+ * getOwners() of `safe` from the first provider of `urls` that answers; null when none does. In their order: the next one is
+ * asked when the one before failed, or was slow (otto/mamoru#675: one that hung held up every signer change by seconds).
+ */
 export async function readSafeOwners(fetcher: ChainFetch, urls: readonly string[], safe: Address): Promise<Address[] | null> {
   const data = encodeFunctionData({ abi: safeAbi, functionName: 'getOwners' })
-  for (const [i, url] of urls.slice(0, MAX_PROVIDERS).entries()) {
+  const pool = urls.slice(0, MAX_PROVIDERS)
+  const one = async (i: number): Promise<Address[] | null> => {
     try {
-      const raw = await rpc(fetcher, url, 'eth_call', [{ to: safe, data }, 'latest'])
+      const raw = await rpc(fetcher, pool[i]!, 'eth_call', [{ to: safe, data }, 'latest'])
       const owners = decodeFunctionResult({ abi: safeAbi, functionName: 'getOwners', data: raw as Hex }) as readonly string[]
-      if (owners.length) return owners.map((o) => getAddress(o))
+      return owners.length ? owners.map((o) => getAddress(o)) : null
     } catch {
       // The URL carries a key and a foreign error may quote it: the provider is named by its place in the list.
       console.error('backup-owner owners read failed', `provider ${i + 1} of ${urls.length}`)
+      return null
     }
   }
-  return null
+  return new Promise((resolve) => {
+    let asked = 0
+    let ended = 0
+    let slow: ReturnType<typeof setTimeout> | undefined
+    const done = (owners: Address[] | null) => {
+      clearTimeout(slow)
+      resolve(owners)
+    }
+    const next = () => {
+      clearTimeout(slow)
+      if (asked === pool.length) return
+      const i = asked++
+      if (asked < pool.length) slow = setTimeout(next, OWNERS_NEXT_MS)
+      void one(i).then((owners) => (owners ? done(owners) : ++ended === pool.length ? done(null) : next()))
+    }
+    if (pool.length) next()
+    else resolve(null)
+  })
 }
 
 /**

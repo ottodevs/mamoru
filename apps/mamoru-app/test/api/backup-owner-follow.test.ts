@@ -39,6 +39,8 @@ function world(o: { v4Remote?: boolean } = {}) {
   const eth2: { chainId?: number; safe?: Safe } = {}
   const seen: { who: 'base' | 'monad'; path: string; body: Record<string, unknown>; safe: Address }[] = []
   let prepares = 0
+  /** The operator keeps one open prepare per Safe: a later one takes the place of the one before. */
+  const open: Record<number, { id: string; hash: Hex }> = {}
   /** What the next operator call answers instead of the honest one. */
   let answer: ((call: (typeof seen)[number]) => { status: number; body: unknown } | null) | null = null
   /** Whether an honest submit lands on chain at once. */
@@ -55,7 +57,14 @@ function world(o: { v4Remote?: boolean } = {}) {
     if (over) return Response.json(over.body, { status: over.status })
     const chainId = who === 'monad' ? 143 : body.chainId === 1 ? 1 : 8453
     const s = chainId === 143 ? chain.monad : chainId === 1 ? chain.ethereum : { owners: chain.base, nonce: 0n }
-    if (path === '/backup-owner/prepare') return Response.json(prepared(call.safe, chainId, getAddress(String(body.backup)) as Address, s?.owners ?? [], s?.nonce ?? 0n, `p${++prepares}`))
+    if (path === '/backup-owner/prepare') {
+      const p = prepared(call.safe, chainId, getAddress(String(body.backup)) as Address, s?.owners ?? [], s?.nonce ?? 0n, `p${++prepares}`)
+      open[chainId] = { id: p.prepareId, hash: p.safeTxHash }
+      return Response.json(p)
+    }
+    const kept = open[chainId]
+    if (kept?.id !== body.prepareId) return Response.json({ error: 'no such prepare', code: 'PREPARE_NOT_FOUND' }, { status: 404 })
+    if (signedOf(body.clientDataJSON) !== null && signedOf(body.clientDataJSON) !== challengeOf(kept!.hash)) return Response.json({ error: 'bad signature', code: 'BAD_SIGNATURE' }, { status: 400 })
     // a submit: the add lands on that chain (Safe puts the new owner first, the nonce moves)
     const next = { owners: [getAddress(String(body.namedBackup)) as Address, ...(s?.owners ?? [])], nonce: (s?.nonce ?? 0n) + 1n }
     if (lands.now) {
@@ -77,6 +86,7 @@ function world(o: { v4Remote?: boolean } = {}) {
   const chainFetch = async (url: string, init: RequestInit) => {
     const req = JSON.parse(String(init.body)) as { id: number; method: string; params: [{ data?: Hex } | string, string?] }
     if (url.includes('-down')) return new Response('down', { status: 503 })
+    if (url.includes('-hangs')) return new Promise<Response>((_, no) => init.signal!.addEventListener('abort', () => no(new Error('timeout'))))
     const ok = (result: unknown) => Response.json({ jsonrpc: '2.0', id: req.id, result })
     const isMonad = url.includes('monad')
     const second = url.includes('eth-rpc2') || url.includes('monad-rpc2')
@@ -142,17 +152,30 @@ function world(o: { v4Remote?: boolean } = {}) {
       }
       const post = (path: string, body: unknown) =>
         h.app.request(`${ORIGIN}/api/accounts/${encodeURIComponent(acc.accountKey)}/backup-owner${path}`, { method: 'POST', body: JSON.stringify(body), headers: { cookie, origin: ORIGIN, 'content-type': 'application/json' } }, h.env)
+      const networks = () => h.app.request(`${ORIGIN}/api/accounts/${encodeURIComponent(acc.accountKey)}/backup-owner/networks`, { headers: { cookie } }, h.env)
       /** A new add on Base (another backup): challenge, proof, prepare. */
       const addOnBase = async () => {
         const c = (await (await post('/challenge', { address: strangerKey.address, kind: 'wallet' })).json()) as { nonce: string; message: string }
         return post('/prepare', { nonce: c.nonce, proof: { kind: 'wallet', address: strangerKey.address, message: c.message, signature: await strangerKey.signMessage({ message: c.message }) } })
       }
-      return { ...acc, post, addOnBase }
+      return { ...acc, post, networks, addOnBase }
     },
   }
 }
 
 const sig = (prepareId: string) => ({ prepareId, authenticatorData: 'AA', clientDataJSON: 'AA', signature: 'AA' })
+const challengeOf = (hash: Hex) => Buffer.from(hash.slice(2), 'hex').toString('base64url')
+/** An approval as a passkey gives it: the browser writes the challenge it signed, the safeTxHash, in clientDataJSON. */
+const signed = (prepareId: string, hash: Hex) => ({ ...sig(prepareId), clientDataJSON: Buffer.from(JSON.stringify({ type: 'webauthn.get', challenge: challengeOf(hash), origin: 'https://app.mamoru.lol' })).toString('base64url') })
+/** The challenge an approval says it signed; null when it says none (sig). */
+function signedOf(clientDataJSON: unknown): string | null {
+  try {
+    return (JSON.parse(Buffer.from(String(clientDataJSON), 'base64url').toString()) as { challenge: string }).challenge
+  } catch {
+    return null
+  }
+}
+type Follow = { prepared: { prepareId: string; safeTxHash: Hex } }
 const json = async (r: Response) => (await r.json()) as Record<string, unknown>
 const code = async (r: Response) => [r.status, (await json(r)).code]
 const prepareIdOf = async (r: Response) => ((await json(r)) as { prepared: { prepareId: string } }).prepared.prepareId
@@ -221,6 +244,94 @@ describe('#508: the same signer on every Safe of the account (Worker)', () => {
     // a second submit of the same approval: the hold was sent, its prepare id is no longer one to approve
     expect((await o.post('/follow/submit', { chainId: 143, ...sig(id) })).status).toBe(409)
     expect(w.holds()).toEqual([{ chain_id: 143, safe_nonce: '7', state: 'sent' }])
+  })
+
+  // otto/mamoru#675: a panel that was closed and opened again asks a second time for the add it has on screen.
+  test('prepared twice, and the passkey approves the first: it is the same transaction, sent as the prepare the operator has', async () => {
+    const w = world()
+    const o = await w.owner()
+    const first = (await json(await o.post('/follow', { chainId: 143 }))) as Follow
+    const second = (await json(await o.post('/follow', { chainId: 143 }))) as Follow
+    expect(second.prepared.safeTxHash).toBe(first.prepared.safeTxHash)
+    expect(second.prepared.prepareId).not.toBe(first.prepared.prepareId)
+    const s = await o.post('/follow/submit', { chainId: 143, ...signed(first.prepared.prepareId, first.prepared.safeTxHash) })
+    expect(await json(s)).toMatchObject({ state: 'done', chainId: 143, owners: [backupKey.address, SIGNER] })
+    expect(w.seen.at(-1)).toMatchObject({ path: '/backup-owner', body: { prepareId: second.prepared.prepareId, namedBackup: backupKey.address } })
+    expect(w.holds()).toEqual([{ chain_id: 143, safe_nonce: '7', state: 'released' }])
+  })
+
+  test('an approval of an earlier prepare goes on for the transaction of the hold and for no other', async () => {
+    const w = world()
+    const o = await w.owner()
+    const { prepared: p } = (await json(await o.post('/follow', { chainId: 143 }))) as Follow
+    const hash = (safe: Address, chainId: number, backup: Address, nonce: bigint) => safeTxHashOf(safe, chainId, addOwnerTx(safe, backup, nonce))
+    expect(hash(SLEEVE, 143, backupKey.address, 7n)).toBe(p.safeTxHash)
+    const others = {
+      nonce: hash(SLEEVE, 143, backupKey.address, 6n),
+      backup: hash(SLEEVE, 143, strangerKey.address, 7n),
+      chain: hash(SLEEVE, 1, backupKey.address, 7n),
+      safe: hash(getAddress(o.address) as Address, 143, backupKey.address, 7n),
+    }
+    for (const [what, h] of Object.entries(others)) expect([what, ...(await code(await o.post('/follow/submit', { chainId: 143, ...signed('p0', h) })))]).toEqual([what, 409, 'BACKUP_NOT_NAMED'])
+    // No client data, or no id at all, is no approval of it.
+    for (const body of [sig('p0'), { ...signed('', p.safeTxHash), prepareId: undefined }]) expect(await code(await o.post('/follow/submit', { chainId: 143, ...body }))).toEqual([409, 'BACKUP_NOT_NAMED'])
+    expect(w.seen.filter((c) => c.path === '/backup-owner')).toHaveLength(0)
+    expect(w.holds()).toEqual([{ chain_id: 143, safe_nonce: '7', state: 'prepared' }])
+    // That Safe moved since: the approval is for a nonce it no longer has.
+    w.chain.monad = { owners: [SIGNER], nonce: 8n }
+    expect(await code(await o.post('/follow/submit', { chainId: 143, ...signed('p0', p.safeTxHash) }))).toEqual([409, 'BACKUP_NOT_NAMED'])
+    expect(w.seen.filter((c) => c.path === '/backup-owner')).toHaveLength(0)
+  })
+
+  test('where a signer change stands: every other network with a Safe, and what it needs; nothing is prepared and no hold is taken', async () => {
+    const w = world()
+    const o = await w.owner()
+    const signer = { address: backupKey.address, kind: 'wallet', onBase: true }
+    expect(await json(await o.networks())).toEqual({ signer, networks: [{ chainId: 143, state: 'behind' }] })
+    w.chain.ethereum = { owners: [SIGNER], nonce: 2n }
+    expect(await json(await o.networks())).toEqual({ signer, networks: [{ chainId: 143, state: 'behind' }, { chainId: 1, state: 'behind' }] })
+    expect(w.holds()).toEqual([])
+    expect(w.seen).toHaveLength(0)
+    // Sent there, and the chain has not run it.
+    const { prepared: p } = (await json(await o.post('/follow', { chainId: 143 }))) as Follow
+    w.lands.now = false
+    await o.post('/follow/submit', { chainId: 143, ...sig(p.prepareId) })
+    expect(((await json(await o.networks())) as { networks: unknown[] }).networks[0]).toEqual({ chainId: 143, state: 'pending' })
+    w.chain.monad = { owners: [backupKey.address, SIGNER], nonce: 8n }
+    expect(((await json(await o.networks())) as { networks: unknown[] }).networks[0]).toEqual({ chainId: 143, state: 'in-sync' })
+    w.chain.monad = { owners: [backupKey.address, strangerKey.address, SIGNER], nonce: 9n }
+    expect(((await json(await o.networks())) as { networks: unknown[] }).networks[0]).toEqual({ chainId: 143, state: 'behind-remove', removes: strangerKey.address })
+    // One that cannot be read is said, not left out; the home that cannot be read is no answer.
+    w.chain.monad = null
+    expect(((await json(await o.networks())) as { networks: unknown[] }).networks[0]).toEqual({ chainId: 143, state: 'unread' })
+    w.h.env.BASE_RPC_URLS = 'https://base-rpc-down.test'
+    expect((await o.networks()).status).toBe(503)
+    expect((await w.h.app.request(`${ORIGIN}/api/accounts/${encodeURIComponent(o.accountKey)}/backup-owner/networks`, {}, w.h.env)).status).toBe(401)
+  })
+
+  test('one network is asked for: the other is not read; a provider that hangs holds up no read of the home', async () => {
+    const w = world()
+    const o = await w.owner()
+    await o.post('/follow', { chainId: 143 })
+    expect(w.asked.length).toBeGreaterThan(0)
+    expect(w.asked.filter((a) => a.url.includes('eth-rpc'))).toEqual([])
+    w.h.env.BASE_RPC_URLS = 'https://base-rpc-hangs.test,https://base-rpc.test'
+    const t = performance.now()
+    expect((await o.networks()).status).toBe(200)
+    expect(performance.now() - t).toBeLessThan(3_000)
+  })
+
+  test('two approvals of one add, one per prepare, sent at once: only one goes on; a hold that was sent takes no other', async () => {
+    const w = world()
+    const o = await w.owner()
+    const first = (await json(await o.post('/follow', { chainId: 143 }))) as Follow
+    const second = (await json(await o.post('/follow', { chainId: 143 }))) as Follow
+    w.lands.now = false
+    const both = await Promise.all([first, second].map(({ prepared: p }) => o.post('/follow/submit', { chainId: 143, ...signed(p.prepareId, p.safeTxHash) })))
+    expect(both.map((r) => r.status).sort()).toEqual([200, 409])
+    expect(w.seen.filter((c) => c.path === '/backup-owner')).toHaveLength(1)
+    expect(w.holds()).toEqual([{ chain_id: 143, safe_nonce: '7', state: 'sent' }])
+    expect(await code(await o.post('/follow/submit', { chainId: 143, ...signed(first.prepared.prepareId, first.prepared.safeTxHash) }))).toEqual([409, 'BACKUP_NOT_NAMED'])
   })
 
   test('a submit answered with a status that is neither 200 nor a refusal is 502, and the hold stays sent', async () => {

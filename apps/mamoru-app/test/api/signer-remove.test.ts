@@ -261,6 +261,28 @@ describe('#594: removing a signer (Worker)', () => {
     expect(await json(await o.post('/backup-owner/follow', { chainId: 143 }))).toEqual({ state: 'in-sync', chainId: 143 })
   })
 
+  test('otto/mamoru#675: the follow removal prepared twice: the approval of the first is sent as the last prepare; one of another removal is not', async () => {
+    const w = world()
+    w.chain.base = { owners: [wallet2, wallet, SIGNER], nonce: 3n }
+    w.chain.monad = { owners: [wallet2, wallet, SIGNER], nonce: 7n }
+    const o = await w.owner({ monad: true })
+    await o.post('/signers/remove/prepare', { owner: wallet })
+    await o.post('/signers/remove', sig('p1'))
+    const ask = async () => ((await json(await o.post('/backup-owner/follow', { chainId: 143 }))) as { prepared: { prepareId: string; safeTxHash: Hex } }).prepared
+    const [first, second] = [await ask(), await ask()]
+    expect([second.safeTxHash, second.prepareId === first.prepareId]).toEqual([first.safeTxHash, false])
+    const signed = (hash: Hex) => ({ ...sig(first.prepareId), clientDataJSON: Buffer.from(JSON.stringify({ challenge: Buffer.from(hash.slice(2), 'hex').toString('base64url') })).toString('base64url') })
+    const hash = (prev: Address, owner: Address, nonce: bigint) => safeTxHashOf(SLEEVE, 143, removeOwnerTx(SLEEVE, prev, owner, nonce))
+    expect(hash(wallet2, wallet, 7n)).toBe(first.safeTxHash)
+    const sends = () => w.seen.filter((c) => c.who === 'monad' && c.path === '/backup-owner').length
+    for (const other of [hash(wallet2, wallet, 6n), hash('0x0000000000000000000000000000000000000001', wallet2, 7n)]) expect(await code(await o.post('/backup-owner/follow/submit', { chainId: 143, ...signed(other) }))).toEqual([409, 'BACKUP_NOT_NAMED'])
+    expect(sends()).toBe(0)
+    const both = await Promise.all([1, 2].map(() => o.post('/backup-owner/follow/submit', { chainId: 143, ...signed(first.safeTxHash) })))
+    expect(both.map((r) => r.status).sort()).toEqual([200, 409])
+    expect(sends()).toBe(1)
+    expect(w.seen.at(-1)).toMatchObject({ who: 'monad', path: '/backup-owner', body: { prepareId: second.prepareId, namedRemove: wallet } })
+  })
+
   test('Base + Ethereum: the Safe on Ethereum follows through the Base operator (chainId 1)', async () => {
     const w = world()
     w.chain.base = { owners: [wallet2, wallet, SIGNER], nonce: 3n }
