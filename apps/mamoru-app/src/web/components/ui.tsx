@@ -3,7 +3,7 @@ import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'rea
 import { encodeQr, qrPath } from '../lib/qr.ts'
 import { explorerTx, useChain } from '../lib/chain.tsx'
 import { useScrollLock } from '../lib/scroll-lock.ts'
-import { useDialog, useOverKeyboard, useSheetPull } from '../lib/sheet.ts'
+import { useDialog, useIsoLayoutEffect, useOverKeyboard, useSheetPull } from '../lib/sheet.ts'
 import { useBrowserBack } from '../lib/use-back.ts'
 
 /** The mark and name. `site`: the Portfolio sends it to the website instead of back to the app (otto/mamoru#380). */
@@ -132,8 +132,10 @@ export function Modal({ open, onClose, title, plain = false, sheet = false, chil
   }, [open])
   // What it shows changed while it was open (the account was read after the tap; a form became what is signed): it is read from the top,
   // and the focus, if it was on something that went, is on the title.
-  useEffect(() => {
+  useIsoLayoutEffect(() => {
     if (open && ref.current) ref.current.scrollTop = 0
+  }, [sheet, plain])
+  useEffect(() => {
     if (open && document.activeElement === document.body) (titleRef.current ?? ref.current?.querySelector<HTMLElement>('[data-title]'))?.focus({ preventScroll: true })
   }, [sheet, plain])
   return (

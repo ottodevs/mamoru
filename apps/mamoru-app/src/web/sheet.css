@@ -51,7 +51,9 @@
     display: grid;
     justify-content: stretch;
     /* What comes where a button was does not take the second press of that one: Withdraw, and then its approval. */
-    animation: sheet-acts-late 400ms;
+    animation: sheet-acts-late;
+    /* Nothing moves in it, so reduced motion (styles.css: 1 ms for all) does not shorten it. */
+    animation-duration: 400ms !important;
   }
   @keyframes sheet-acts-late {
     from,

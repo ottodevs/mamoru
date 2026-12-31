@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, type RefObject } from 'react'
 import { HELD, onDrag } from './drag.ts'
 
-const useIsoLayoutEffect = typeof window === 'undefined' ? useEffect : useLayoutEffect
+export const useIsoLayoutEffect = typeof window === 'undefined' ? useEffect : useLayoutEffect
 
 type Seen = { shape: string; nodes: Node[]; scrolled: [Element, number][]; transform: string; up: string; opacity: string; pull: string; room: string }
 
@@ -161,7 +161,7 @@ export function useOverKeyboard(ref: RefObject<HTMLDialogElement | null>, enable
       d.style.translate = ''
       d.style.removeProperty('--room')
     }
-    const place = () => {
+    const place = (e?: Event) => {
       const keyboard = window.innerHeight - view.height
       // Zoomed in, what is out of sight is not under a keyboard.
       if (!matchMedia(FROM_BELOW).matches || view.scale > 1.01 || keyboard < KEYBOARD) return rest()
@@ -170,8 +170,9 @@ export function useOverKeyboard(ref: RefObject<HTMLDialogElement | null>, enable
       d.style.translate = up ? `0 ${-up}px` : ''
       d.style.setProperty('--room', `${Math.round(view.height)}px`)
       // Shorter now, it may have left out of its sight what is being written. Only the sheet scrolls: `scrollIntoView` would move the page too.
+      // Not when the page moves: that is the finger's.
       const field = document.activeElement
-      if (!field || field === d || !d.contains(field)) return
+      if (e?.type === 'scroll' || !field || field === d || !d.contains(field)) return
       const [f, s] = [field.getBoundingClientRect(), d.getBoundingClientRect()]
       if (f.bottom > s.bottom - 12) d.scrollTop += f.bottom - s.bottom + 12
       else if (f.top < s.top + 12) d.scrollTop -= s.top + 12 - f.top

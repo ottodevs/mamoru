@@ -259,7 +259,8 @@ test('what is written is not lost by a short flick, nor by the pull that puts th
   await expect(page.locator('dialog[open]')).toHaveCount(0)
 })
 
-test('what is signed opens at its top, whatever the form was scrolled to, and not under the second tap of the form', async ({ page }) => {
+for (const still of [false, true]) test(`what is signed opens at its top, whatever the form was scrolled to, and not under the second tap of the form${still ? ', with reduced motion too' : ''}`, async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: still ? 'reduce' : 'no-preference' })
   await phone(page)
   await page.goto('/?strategies=vault&security=l3&divergence')
   await page.getByRole('button', { name: /^withdraw/i }).first().tap({ timeout: 25_000 })
@@ -274,16 +275,20 @@ test('what is signed opens at its top, whatever the form was scrolled to, and no
       const acts = document.querySelector('[data-testid="review"] .sheet-acts')
       if (!acts) return
       all.disconnect()
-      Object.assign(window, { __first: getComputedStyle(acts.querySelector('.ob-btn')!).pointerEvents })
+      Object.assign(window, { __first: [getComputedStyle(acts.querySelector('.ob-btn')!).pointerEvents, getComputedStyle(acts).animationDuration] })
     })
     all.observe(document.body, { childList: true, subtree: true })
   })
   await dialog.locator('button[type=submit]').click()
   await expect(page.getByTestId('review')).toBeVisible({ timeout: 15_000 })
-  expect(await page.evaluate(() => (window as { __first?: string }).__first)).toBe('none')
+  expect(await page.evaluate(() => (window as { __first?: string[] }).__first)).toEqual(['none', '0.4s'])
   expect(await dialog.evaluate((d) => d.scrollTop)).toBe(0)
   await expect(page.locator('dialog.xfer[open] h2')).toBeFocused()
   await expect.poll(() => page.locator('[data-testid="review"] .ob-btn').evaluate((b) => getComputedStyle(b).pointerEvents)).toBe('auto')
+  // The keyboard goes with the field it was for: the sheet comes down, still at its top.
+  await keyboard(page, 0)
+  const at = await place(page)
+  expect([Math.round(at.bottom), await dialog.evaluate((d) => d.scrollTop)]).toEqual([at.h, 0])
   // A press on the dialog itself closes it, so no part of the sheet may be the dialog's own.
   expect(await dialog.evaluate((d) => getComputedStyle(d).padding)).toBe('0px')
 })
