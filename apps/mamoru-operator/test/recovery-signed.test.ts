@@ -204,6 +204,15 @@ describe('a request signed before stays known until its nonce is spent (#648)', 
     expect(down.acc.guardianRecovery).toEqual(first)
   })
 
+  test('released with its module off, and that module read where the Safe is not deployed: nothing is let go', async () => {
+    const d = askedAgain()
+    const { recovery } = d.w
+    const read = recovery.read.bind(recovery)
+    recovery.read = async (...a: Parameters<typeof read>) => (a[2] === RECOVERY_MODULE ? { kind: 'none' } : read(...a))
+    expect((await logged(d.release)).out).toBe('RECOVERY_IN_FLIGHT')
+    expect([d.acc.guardianRecovery, d.acc.recoverySigned]).toEqual([first, undefined])
+  })
+
   test('one that landed and is gone is kept too, until two providers have its nonce spent, and it is not said to be good', async () => {
     const d = operator({ on: [RECOVERY_MODULE], held: { [RECOVERY_MODULE]: { ...holding, nonce: 5n } } })
     d.acc.guardianRecovery = { ...first, state: 'waiting', executeAfter: '2000' }

@@ -4982,7 +4982,7 @@ export class Operator {
       if (own.kind === 'unread') throw new HttpError(503, 'RECOVERY_READ_UNAVAILABLE', 'the Safe could not be read: nothing released')
       if ([r, own].some((x) => x.kind === 'safe' && x.request)) throw new HttpError(409, 'RECOVERY_PENDING', 'a recovery waits on chain: only an owner cancel ends it')
       // A request record whose Safe reads as not deployed is a read that cannot be trusted here: refused.
-      if (r.kind === 'none' && rec.state === 'sending') throw new HttpError(409, 'RECOVERY_IN_FLIGHT', 'the Safe reads as not deployed: nothing released, look again')
+      if ([r, own].some((x) => x.kind === 'none') && rec.state === 'sending') throw new HttpError(409, 'RECOVERY_IN_FLIGHT', 'the Safe reads as not deployed: nothing released, look again')
       // And the transaction again, after the module read.
       const after = await landed()
       // Landed at either look, or seen on chain before: released only when the module read positively shows the signed nonce spent (landed, then
