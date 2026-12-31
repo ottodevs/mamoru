@@ -72,8 +72,9 @@ function world(prior?: Partial<StoredSibling>) {
   const relayer = {
     address: '0x0000000000000000000000000000000000000001' as const,
     send: async (tx: { to: Hex; data?: Hex }, onSent?: (h: Hex) => void, _s?: unknown, onSigned?: (h: Hex, n: number) => void) => {
+      // Signed first, and what throws there stops it.
+      onSigned?.(TX, sent.length + 1)
       sent.push(tx.to)
-      onSigned?.(TX, sent.length)
       onSent?.(TX)
       const exec = tx.to.toLowerCase() === ctx.address.toLowerCase()
       if (exec) enabled = true
@@ -329,6 +330,34 @@ describe('sibling submit (a test A1 stack pinned on Ethereum)', () => {
       w.setHash(p.safeTxHash)
       await w.bo.submitSibling(ctx, sign(p)).catch(() => {})
       expect([name, w.sent.length, w.journal().state, kept]).toEqual([name, want[0], want[1], [...want[2]] as unknown[]])
+    }
+  }))
+
+  test('otto/mamoru#613: an enable that is refused before it is signed leaves nothing of its guardians; one whose row cannot be written then is sent later, and is kept', pinned(async () => {
+    const FILE = getAddress(`0x5a7e${'f1'.repeat(18)}`) as Address
+    const follow: GuardianFollow = { module: RECOVERY_MODULE, enable: true, drop: [], add: [FILE] }
+    for (const refused of ['gas is too high', 'no room for the row', 'sent'] as const) {
+      const w = world({})
+      const kept: string[] = []
+      const inside = w.bo as unknown as { l1: { getGasPrice: () => Promise<bigint> }; writeSibling: (k: string, c: StoredSibling) => void }
+      const write = inside.writeSibling.bind(w.bo)
+      w.bo.siblingGuardians = async () => follow
+      w.bo.siblingGuardiansSent = () => {
+        kept.push('kept')
+        if (refused !== 'no room for the row') return
+        inside.writeSibling = (...a) => {
+          inside.writeSibling = write
+          write(...a)
+          throw new Error('ENOSPC')
+        }
+      }
+      const p = await w.bo.prepareSibling(ctx)
+      w.setHash(p.safeTxHash)
+      const { getGasPrice } = inside.l1
+      if (refused === 'gas is too high') inside.l1.getGasPrice = async () => (w.sent.length ? 10n ** 12n : getGasPrice())
+      await w.bo.submitSibling(ctx, sign(p)).catch(() => {})
+      // The Safe was made, and its enable went only where nothing refused it.
+      expect([refused, w.sent.length, w.journal().state, kept] as unknown[]).toEqual([refused, ...{ 'gas is too high': [1, 'failed', []], 'no room for the row': [1, 'unconfirmed', ['kept']], sent: [2, 'done', ['kept']] }[refused]] as unknown[])
     }
   }))
 

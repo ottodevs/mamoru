@@ -547,7 +547,7 @@ describe('the operator of the home', () => {
   const agreed = (guardians: Address[], nonce: bigint, over: object = {}) => ({ kind: 'safe', guardians, moduleEnabled: true, module: RECOVERY_MODULE, recoveryModulesOn: [RECOVERY_MODULE], guardianThreshold: 1n, requests: [], nonce, ...over })
   const ago = (ms: number) => new Date(Date.now() - ms).toISOString()
   type Move = NonNullable<AccountState['guardianMoves']>[number]
-  const move = (by: Move['by'], address: string, nonce: string, ms = 0): Move => ({ chainId: 8453, address, nonce, at: ago(ms), by })
+  const move = (by: Move['by'], address: string, nonce: string, ms = 0): Move => ({ chainId: 8453, safe: HOME, address, nonce, at: ago(ms), by })
   const moves = (acc: AccountState, by: Move['by']) => (acc.guardianMoves ?? []).filter((m) => m.by === by).map(({ address, nonce }) => ({ address, nonce }))
   /** What a read of two providers does to the account: nothing, when it is not past every move. */
   const agree = (i: Inside, acc: AccountState, read: object) => {
@@ -588,18 +588,14 @@ describe('the operator of the home', () => {
         expect([name, alone.acc.guardian]).toEqual([name, guardian])
         const { i, acc } = base({ acc: acc0, every })
         agree(i, acc, agreed([], nonce, over))
-        // Off, one that nobody took off here since keeps Safes elsewhere back as before (otto/mamoru#512), and says no more whose it is.
-        const left = every || guardian.pending || name === 'taken off here since' ? undefined : { address: FILE, at: old.at }
-        expect([every, name, acc.guardian]).toEqual([every, name, stays ? guardian : left])
-        expect([every, name, moves(acc, 'two')]).toEqual([every, name, stays || (name === 'found' && !every) ? [] : [{ address: FILE, nonce: String(nonce - 1n) }]])
+        // Off, the record is of this operator's own node (recordGuardian), and what two providers say changes nothing of it.
+        expect([every, name, acc.guardian]).toEqual([every, name, stays || !every ? guardian : undefined])
+        if (every) expect([name, moves(acc, 'two').filter((m) => m.address === FILE)]).toEqual([name, stays ? [] : [{ address: FILE, nonce: String(nonce - 1n) }]])
       }
-    // Off, on an account created with its file the team's Safe stays too when its set-up never ran, as before.
+    // On an account created with its file the team's Safe goes too when its set-up never ran.
     const pending = { address: TEAM, at: old.at, pending: { nonce: '3' } }
-    const created = (every: boolean) => {
-      const { i, acc } = base({ acc: { ctx: { ...ctx, guardian: FILE }, guardian: { ...pending } }, every })
-      return [agree(i, acc, agreed([FILE], 4n)), acc.guardian]
-    }
-    expect([created(false), created(true)]).toEqual([[true, { address: TEAM, at: old.at }], [true, undefined]])
+    const created = base({ acc: { ctx: { ...ctx, guardian: FILE }, guardian: { ...pending } } })
+    expect([agree(created.i, created.acc, agreed([FILE], 4n)), created.acc.guardian]).toEqual([true, undefined])
     // One that is there stays as it is, and nothing is written for it.
     const { i, acc } = base({ acc: { guardian: old } })
     expect([agree(i, acc, agreed([FILE, TEAM], 9n)), acc.guardian, acc.guardianMoves]).toEqual([false, old, undefined])
@@ -804,7 +800,9 @@ describe('before a Safe is made on Monad, two providers say what the home holds'
     })
     peer.guard = (k, c, step) => b.op.remoteMayStart(k, c, step)
     ;(b.op as unknown as { remoteGuardianContext: () => Promise<unknown> }).remoteGuardianContext = async () => ({ ctx: at, peer })
-    const read = async (p: () => Promise<unknown>) => ((reads = 0), [await p().then((r) => (r as { code?: string }).code ?? (r as { state?: string }).state ?? 'OK', (e) => (e instanceof HttpError ? e.code : String(e))), reads] as [string, number])
+    /** After the wait of a pass that the home let make nothing, whose own tests are in guardian-every-safe.test.ts. */
+    const later = () => (b.op as unknown as { silentHomes: Map<string, unknown> }).silentHomes.clear()
+    const read = async (p: () => Promise<unknown>) => (later(), (reads = 0), [await p().then((r) => (r as { code?: string }).code ?? (r as { state?: string }).state ?? 'OK', (e) => (e instanceof HttpError ? e.code : String(e))), reads] as [string, number])
     return { b, m, acc, peer, home, witnesses, asked, slow, saves, read, run: () => (runs = true), at, remoteSafe, sign: () => b.op.submitRemoteGuardianFor(acc.ctx, { signature: SIG }), prepare: () => b.op.prepareRemoteGuardianFor(acc.ctx) }
   }
   const gone = (w: ReturnType<typeof pair>) => void Object.assign(w.home.chain.held.get(RECOVERY_MODULE)!, { guardians: [], threshold: 0n })
@@ -845,6 +843,7 @@ describe('before a Safe is made on Monad, two providers say what the home holds'
         if (crossed === 'signed while the answer comes back') {
           w.slow.back.provision = g.shut
           const old = provision()
+          while (!w.asked.length) await Bun.sleep(1)
           await w.sign()
           g.open()
           expect([every, crossed, await old]).toEqual([every, crossed, { state: 'pending', code: 'REMOTE_GUARDIAN_UNSIGNED' }])
@@ -968,7 +967,7 @@ describe('before a Safe is made on Monad, two providers say what the home holds'
       const go = () => (door === 'provision' ? w.peer.provision(w.at) : w[door]())
       expect([door, (await w.read(go))[0]]).toEqual([door, 'REMOTE_GUARDIAN_NOT_OFFERED'])
       expect([door, w.acc.creationFileLeft, w.saves.n > 0, w.asked, w.m.sent]).toEqual([door, true, true, [], []])
-      expect([door, w.acc.guardianMoves]).toEqual([door, [{ chainId: 8453, by: 'two', address: FILE, nonce: String(w.home.chain.nonce - 1n), at: expect.any(String) }]])
+      expect([door, w.acc.guardianMoves]).toEqual([door, [{ chainId: 8453, safe: getAddress(w.acc.ctx.address), by: 'two', address: FILE, nonce: String(w.home.chain.nonce - 1n), at: expect.any(String) }]])
       // Known now: not read again, and no key is asked for one.
       expect([door, await w.read(go), await w.read(() => w.peer.key(made)), w.asked]).toEqual([door, ['REMOTE_GUARDIAN_NOT_OFFERED', 0], ['REMOTE_GUARDIAN_NOT_OFFERED', 0], []])
     }
@@ -1056,8 +1055,8 @@ describe('before a Safe is made on Monad, two providers say what the home holds'
       w.home.chain.modules = [...on, LONG]
       gone(w)
       expect([door, (await w.read(go))[0], w.asked]).toEqual([door, 'REMOTE_GUARDIAN_NOT_OFFERED', []])
-      // The home did nothing since: nobody is asked again.
-      expect([door, await w.read(go), w.asked]).toEqual([door, ['REMOTE_GUARDIAN_NOT_OFFERED', 0], []])
+      // Nothing here knows better than the two what the home did since: they are asked again.
+      expect([door, await w.read(go), w.asked]).toEqual([door, ['REMOTE_GUARDIAN_NOT_OFFERED', 2], []])
       w.home.chain.modules = on
       Object.assign(w.home.chain.held.get(RECOVERY_MODULE)!, file)
       w.home.chain.nonce += 1n
@@ -1102,7 +1101,7 @@ describe('before a Safe is made on Monad, two providers say what the home holds'
       w.home.chain.held.get(RECOVERY_MODULE)!.guardians = [FILE]
       w.home.chain.nonce -= 1n
       w.acc.creationFileLeft = undefined
-      expect([door, w.acc.guardianMoves, (await w.read(() => may(w, 'create')))[0]]).toEqual([door, [{ chainId: 8453, by: 'two', address: FILE, nonce: String(w.home.chain.nonce), at: expect.any(String) }], 'GUARDIAN_READ_UNAVAILABLE'])
+      expect([door, w.acc.guardianMoves, (await w.read(() => may(w, 'create')))[0]]).toEqual([door, [{ chainId: 8453, safe: getAddress(w.acc.ctx.address), by: 'two', address: FILE, nonce: String(w.home.chain.nonce), at: expect.any(String) }], 'GUARDIAN_READ_UNAVAILABLE'])
     }
     // The money of one that is there never stopped for it, and nothing is read.
     const there = pair({ every: false })
@@ -1170,7 +1169,7 @@ describe('before a Safe is made on Monad, two providers say what the home holds'
       gone(w)
       const nonce = String(w.home.chain.nonce + by)
       w.acc.guardian = { ...w.acc.guardian!, proof: { kind: 'file', nonce } }
-      w.acc.guardianMoves = [{ chainId: 8453, by: 'setup', address: FILE, nonce, at }]
+      w.acc.guardianMoves = [{ chainId: 8453, safe: getAddress(w.acc.ctx.address), by: 'setup', address: FILE, nonce, at }]
       const [says] = await w.read(() => w.peer.provision(w.at))
       // Past it that file left the home, so the Safe on Monad is made with none.
       expect([name, says === 'GUARDIAN_READ_UNAVAILABLE', w.asked, w.m.sent.length, !!w.acc.guardian]).toEqual([name, !read, read ? [['provision', { home: [] }]] : [], read ? 1 : 0, !read])

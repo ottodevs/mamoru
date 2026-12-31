@@ -968,9 +968,20 @@ describe('guardian gate and what it blocks after (#512)', () => {
     expect(op.siblingInScope(ctx)).toBe(false)
   })
 
-  test('otto/mamoru#615: a removal that ran and could not be read after it takes the record with it once two providers do not show that guardian', async () => {
+  test('otto/mamoru#615: a removal that ran and could not be read after it takes the record with it; one that leaves a guardian does not', async () => {
+    for (const [remaining, stays] of [['0', false], ['1', true], [undefined, true]] as const) {
+      const { op, acc } = operator()
+      acc.guardian = { address: fileKey.address, at: '' }
+      ;(op as unknown as { guardianRelay: () => unknown }).guardianRelay = () => ({ removalOf: () => fileKey.address, submit: async () => ({ state: 'done', action: 'remove', status: { state: 'not-read' }, ...(remaining ? { remaining } : {}) }) })
+      await op.submitGuardianRemove(ctx, {} as never)
+      expect(!!acc.guardian).toBe(stays)
+    }
+  })
+
+  test('otto/mamoru#615: with every Safe recovered it takes the record with it once two providers do not show that guardian', async () => {
     for (const [what, shown, stays] of [['gone', [], false], ['there', [fileKey.address], true], ['not read', null, true]] as const) {
       const { op, acc, w } = operator({ enabled: true, modules: [RECOVERY_MODULE, SAFE7579], guardians: [...(shown ?? [])], threshold: BigInt(shown?.length ?? 0), unread: !shown })
+      ;(op as unknown as { cfg: OperatorConfig }).cfg.recoversEverySafe = true
       acc.guardian = { address: fileKey.address, at: '' }
       ;(op as unknown as { guardianRelay: () => unknown }).guardianRelay = () => ({ removalOf: () => fileKey.address, submit: async (_a: unknown, _b: unknown, _c: unknown, onSend: (o: { guardian: string; nonce: bigint }) => void) => (onSend({ guardian: fileKey.address, nonce: w.chain.nonce - 1n }), { state: 'done', action: 'remove', status: { state: 'not-read' }, remaining: '0' }) })
       await op.submitGuardianRemove(ctx, {} as never)

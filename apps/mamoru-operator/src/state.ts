@@ -241,17 +241,19 @@ export type AccountState = {
    * guardian was found there, by an operator or before this was kept: nobody has shown Mamoru whose it is. An account created with
    * its file has a record only for the team's Safe beside it.
    */
-  /** One that is not on the home any more goes from here when two providers say so, and one that Mamoru did not set up comes here so too. */
+  /** With every Safe in reach, one that is not on the home any more goes from here when two providers say so, and one that Mamoru did not set up comes here so too. */
   guardian?: { address: string; at: string; pending?: { nonce: string }; proof?: { kind: 'file' | 'safe'; nonce: string } }
   /**
    * otto/mamoru#613 (spec 018 RC-14): the guardians that came on a Safe of the account or left it, each with the nonce that Safe has to be past for
    * a read to be from after that, and when it was noted. A read of two providers that is not past one of the last two minutes says nothing
    * (Operator.pastEveryMove). `by`: a removal that is about to be sent, with the nonce it spends, which holds at that very nonce for as long as it
-   * can still run; a set-up of ours that is there now, with the nonce it spent; what this operator's own node did not show any more in a
-   * look; one that this node shows and that no record names (`found`), which keeps a Safe elsewhere from being made until two providers say
-   * whether it is there (`settled`), however long that takes; what two providers agreed on. After the two minutes the others say nothing, and stay.
+   * can still run, until two providers show the Safe past it; a set-up of ours that is there now, with the nonce it spent; what this operator's own
+   * node did not show any more in a look; what two providers agreed on. These say nothing after the two minutes, and there is one of each kind
+   * for a guardian. With every Safe in reach, also one that this node shows and that no record names (`found`), which keeps a Safe
+   * elsewhere from being made until two providers say whether it is there, however long that takes: then it is off the list, or `settled`, not there,
+   * for as long as this node shows it.
    */
-  guardianMoves?: { chainId: number; address: string; nonce: string; at: string; by: 'removal' | 'setup' | 'look' | 'found' | 'two'; settled?: true }[]
+  guardianMoves?: { chainId: number; safe: string; address: string; nonce: string; at: string; by: 'removal' | 'setup' | 'look' | 'found' | 'two'; settled?: true }[]
   /**
    * otto/mamoru#615: the guardians on the home that are, or were when they were first seen, a Safe of the team. What says at the start
    * that one of them is in no MAMORU_TEAM_SAFE* any more (`teamSafesLost`).

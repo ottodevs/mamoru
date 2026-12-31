@@ -1255,7 +1255,7 @@ describe('the account record with the team on it, operator (#615)', () => {
     test('a node that is behind the setup takes nothing from it', async () => {
       const d = operator({ on: [] })
       const at = { ...proved, proof: { kind: 'file' as const, nonce: '3' } }
-      Object.assign(d.acc, { guardian: { ...at }, guardianMoves: [{ chainId: 8453, address: FILE, nonce: '3', at: new Date().toISOString(), by: 'setup' }] })
+      d.acc.guardian = { ...at }
       await d.op.guardianStatus(ctx)
       expect(d.acc.guardian).toEqual(at)
     })
@@ -1310,10 +1310,7 @@ describe('the account record with the team on it, operator (#615)', () => {
     test('a cancel, sent once, with the account as it is after it', async () => {
       const d = plain(recovering(FILE))
       expect(await cancelled(d)).toMatchObject({ state: 'done', action: 'cancel', status: { state: 'deployed', request: null, foundGuardians: lower([FILE]) } })
-      expect([d.w.sent, d.acc.guardian]).toEqual([[SAFE], undefined])
-      // What nobody recorded goes on record at a look, by two providers.
-      await d.op.guardianStatus(ctx)
-      expect([d.acc.guardian?.address, d.disk.guardian?.address]).toEqual([FILE, FILE])
+      expect([d.w.sent, d.acc.guardian?.address, d.disk.guardian?.address]).toEqual([[SAFE], FILE, FILE])
     })
 
     test('a cancel that landed is told as such when its record cannot be saved, or the account is not on record any more', async () => {
@@ -1494,9 +1491,9 @@ describe('the account record with the team on it, operator (#615)', () => {
     await now()
     Object.assign(d.w.chain.held.get(RECOVERY_MODULE)!, { guardians: [FILE], threshold: 1n })
     expect(await now()).toEqual([lower([FILE]), lower([FILE])])
-    // A record that says nothing of how it was shown does not make it known.
+    // A record that says nothing of how it was shown does not make it known, and goes.
     d.acc.guardian = { address: FILE, at: 'then' }
-    expect(await now()).toEqual([lower([FILE]), lower([FILE])])
+    expect([await now(), kept()]).toEqual([[lower([FILE]), lower([FILE])], undefined])
   })
 
   test('a setup stopped by the disk leaves the record as it was, in memory too', async () => {
@@ -1513,14 +1510,14 @@ describe('the account record with the team on it, operator (#615)', () => {
   test('one save for each read while the disk is full, and one that works ends it', async () => {
     const d = operator(has(stranger))
     d.disk.full = true
-    // The first one lists that guardian, and two providers put it on record.
-    for (const saves of [3, 4]) {
+    // The first one lists that guardian too.
+    for (const saves of [2, 3]) {
       await d.op.guardianStatus(ctx)
       expect(d.disk.saves).toBe(saves)
     }
     d.disk.full = false
     for (let i = 0; i < 2; i++) await d.op.guardianStatus(ctx)
-    expect([d.disk.saves, d.disk.guardian?.address]).toEqual([5, stranger])
+    expect([d.disk.saves, d.disk.guardian?.address]).toEqual([4, stranger])
   })
 
   test('what landed is told as done, whatever fails beside it', async () => {
