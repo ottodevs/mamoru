@@ -1,6 +1,6 @@
 // otto/mamoru#617 (spec 019 ST-05 to ST-07): the operator keeps what each owner chose and applies it over every setting.
 // A choice that was lost would buy volatile tokens for someone who chose none, so most of this is about not losing one.
-import { afterEach, describe, expect, spyOn, test } from 'bun:test'
+import { afterAll, afterEach, describe, expect, spyOn, test } from 'bun:test'
 import { createHash, randomBytes } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -67,6 +67,8 @@ const pools = (id: number) => ({ strategies: { [OWNER]: row(id, 'policy', { poli
 const logs = spyOn(console, 'log').mockImplementation(() => {})
 const alerts = () => logs.mock.calls.map((c) => String(c[0])).filter((l) => l.startsWith('[alert] strategies'))
 afterEach(() => { logs.mockClear() })
+// One process runs every file: without this the next ones have no console.log to watch.
+afterAll(() => { logs.mockRestore() })
 
 describe('the choice goes on top of every setting (S-02)', () => {
   test('a version for everybody, a canary, the local file and an override that falls back to the defaults', async () => {
