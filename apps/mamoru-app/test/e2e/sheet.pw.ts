@@ -200,34 +200,90 @@ test('on a wide window the same dialog is in the middle, and does not go with th
   await expect(page.locator('dialog.xfer[open]')).toBeVisible()
 })
 
-test('the sheet goes up with the keyboard, never past the top, and comes down with it', async ({ page }) => {
-  // What a phone says when its keyboard is up; this browser has none.
-  await page.addInitScript(() => {
-    const seen = Object.assign(new EventTarget(), { height: 0, offsetTop: 0, scale: 1 })
-    Object.defineProperty(seen, 'height', { get: () => innerHeight - ((window as { __kb?: number }).__kb ?? 0) - seen.offsetTop, configurable: true })
-    Object.defineProperty(window, 'visualViewport', { value: seen, configurable: true })
+/** What a phone says of its keyboard, `px` high, with the page moved `down` px to show the field; this browser has none. */
+const phone = (page: Page) =>
+  page.addInitScript(() => {
+    const view = Object.assign(new EventTarget(), { offsetTop: 0, scale: 1 })
+    Object.defineProperty(view, 'height', { get: () => innerHeight - ((window as { __kb?: number }).__kb ?? 0) })
+    Object.defineProperty(window, 'visualViewport', { value: view, configurable: true })
   })
-  await withdraw(page)
-  const keyboard = async (px: number) => {
-    await page.evaluate((px) => {
+const keyboard = async (page: Page, px: number, down = 0) => {
+  await page.evaluate(
+    ([px, down]) => {
       Object.assign(window, { __kb: px })
-      visualViewport!.dispatchEvent(new Event('resize'))
-    }, px)
-    await expect.poll(() => page.evaluate(() => document.querySelector('dialog.xfer[open]')!.getAnimations().length)).toBe(0)
-  }
-  const rest = await place(page)
+      Object.assign(visualViewport!, { offsetTop: down })
+      visualViewport!.dispatchEvent(new Event(down ? 'scroll' : 'resize'))
+    },
+    [px, down],
+  )
+  await expect.poll(() => page.evaluate(() => document.querySelector('dialog.xfer[open]')!.getAnimations().length)).toBe(0)
+}
+
+test('the sheet goes up with the keyboard to what is left to see, wherever the phone has moved the page, and comes down with it', async ({ page }) => {
+  await phone(page)
+  await withdraw(page)
+  const { h } = await place(page)
   await page.locator('dialog.xfer[open] .field.mono').focus()
-  await keyboard(300)
-  expect(Math.round((await place(page)).bottom)).toBe(rest.h - 300)
-  // A keyboard so tall that the sheet does not fit over it: it scrolls, and the field that is written in stays in sight.
-  await keyboard(rest.h - 300)
-  const tight = await place(page)
-  expect(tight.top).toBeGreaterThanOrEqual(43)
-  const field = (await page.locator('dialog.xfer[open] .field.mono').boundingBox())!
-  expect(field.y).toBeGreaterThanOrEqual(tight.top - 1)
-  expect(field.y + field.height).toBeLessThanOrEqual(tight.bottom + 1)
+  // So tall a keyboard that the sheet does not fit over it, and the page moved by none, some, almost all and all of it.
+  const tall = h - 300
+  for (const [px, down] of [[300, 0], [tall, 0], [tall, 100], [tall, tall - 60], [tall, tall]] as const) {
+    await keyboard(page, px, down)
+    const at = await place(page)
+    expect(Math.round(at.bottom), `${px} ${down}`).toBe(h - px + down)
+    expect(at.top, `${px} ${down}`).toBeGreaterThanOrEqual(down + 7)
+    // What is being written stays in sight.
+    const field = (await page.locator('dialog.xfer[open] .field.mono').boundingBox())!
+    expect(field.y, `${px} ${down}`).toBeGreaterThanOrEqual(at.top - 1)
+    expect(field.y + field.height, `${px} ${down}`).toBeLessThanOrEqual(at.bottom + 1)
+  }
   // A browser's bar that comes or goes is not one.
-  await keyboard(60)
-  expect(Math.round((await place(page)).bottom)).toBe(rest.h)
+  await keyboard(page, 60)
+  expect(Math.round((await place(page)).bottom)).toBe(h)
   await expect(page.locator('dialog.xfer[open]')).not.toHaveAttribute('data-keyboard')
+})
+
+test('what is written is not lost by a short flick, nor by the pull that puts the keyboard away', async ({ page }) => {
+  await phone(page)
+  await withdraw(page)
+  const field = page.locator('dialog.xfer[open] .field.mono')
+  await field.fill('name.eth')
+  await pull(page, 'dialog.xfer[open] .xfer-title', 30, 2)
+  await expect(field).toHaveValue('name.eth')
+  await field.focus()
+  await keyboard(page, 300)
+  await pull(page, 'dialog.xfer[open] .xfer-title', 200, 20)
+  await expect(field).not.toBeFocused()
+  await expect(field).toHaveValue('name.eth')
+  await keyboard(page, 0)
+  await pull(page, 'dialog.xfer[open] .xfer-title', 260, 20)
+  await expect(page.locator('dialog[open]')).toHaveCount(0)
+})
+
+test('what is signed opens at its top, whatever the form was scrolled to, and not under the second tap of the form', async ({ page }) => {
+  await phone(page)
+  await page.goto('/?strategies=vault&security=l3&divergence')
+  await page.getByRole('button', { name: /^withdraw/i }).first().tap({ timeout: 25_000 })
+  const dialog = page.locator('dialog.xfer[open]')
+  await dialog.locator('input').first().fill('10')
+  await dialog.locator('.field.mono').fill(`0x${'1'.repeat(40)}`)
+  await keyboard(page, (await place(page)).h - 190)
+  expect(await dialog.evaluate((d) => d.scrollTop)).toBeGreaterThan(0)
+  // The first moment of the review, seen from inside: a busy machine would ask too late.
+  await page.evaluate(() => {
+    const all = new MutationObserver(() => {
+      const acts = document.querySelector('[data-testid="review"] .sheet-acts')
+      if (!acts) return
+      all.disconnect()
+      Object.assign(window, { __first: getComputedStyle(acts.querySelector('.ob-btn')!).pointerEvents })
+    })
+    all.observe(document.body, { childList: true, subtree: true })
+  })
+  await dialog.locator('button[type=submit]').click()
+  await expect(page.getByTestId('review')).toBeVisible({ timeout: 15_000 })
+  expect(await page.evaluate(() => (window as { __first?: string }).__first)).toBe('none')
+  expect(await dialog.evaluate((d) => d.scrollTop)).toBe(0)
+  await expect(page.locator('dialog.xfer[open] h2')).toBeFocused()
+  await expect.poll(() => page.locator('[data-testid="review"] .ob-btn').evaluate((b) => getComputedStyle(b).pointerEvents)).toBe('auto')
+  // A press on the dialog itself closes it, so no part of the sheet may be the dialog's own.
+  expect(await dialog.evaluate((d) => getComputedStyle(d).padding)).toBe('0px')
 })

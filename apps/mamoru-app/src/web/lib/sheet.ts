@@ -1,15 +1,15 @@
 import { useEffect, useLayoutEffect, useRef, type RefObject } from 'react'
-import { HELD, onDrag, SLOP_PX } from './drag.ts'
+import { HELD, onDrag } from './drag.ts'
 
 const useIsoLayoutEffect = typeof window === 'undefined' ? useEffect : useLayoutEffect
 
-type Seen = { shape: string; nodes: Node[]; scrolled: [Element, number][]; transform: string; up: string; opacity: string; pull: string }
+type Seen = { shape: string; nodes: Node[]; scrolled: [Element, number][]; transform: string; up: string; opacity: string; pull: string; room: string }
 
 /** What a dialog shows and where it is, before it goes. */
 function look(d: HTMLDialogElement): Seen {
   const s = getComputedStyle(d)
   const scrolled = [d, ...d.querySelectorAll('*')].filter((e) => e.scrollTop > 0).map((e): [Element, number] => [e, e.scrollTop])
-  return { shape: d.className, nodes: [...d.childNodes], scrolled, transform: s.transform, up: s.translate, opacity: s.opacity, pull: d.style.getPropertyValue('--pull') || '0' }
+  return { shape: d.className, nodes: [...d.childNodes], scrolled, transform: s.transform, up: s.translate, opacity: s.opacity, pull: d.style.getPropertyValue('--pull') || '0', room: d.style.getPropertyValue('--room') }
 }
 
 /**
@@ -53,12 +53,12 @@ export function useDialog(ref: RefObject<HTMLDialogElement | null>, open: boolea
     for (const a of ['id', 'aria-label', 'aria-labelledby', 'style']) p.removeAttribute(a)
     // A dialog may change its kind as it closes.
     p.className = s.shape
-    p.removeAttribute('data-keyboard')
     p.setAttribute('aria-hidden', 'true')
     p.inert = true
     p.popover = 'manual'
     p.style.setProperty('--from', s.transform)
     p.style.setProperty('--from-up', s.up)
+    if (s.room) p.style.setProperty('--room', s.room)
     p.style.setProperty('--from-o', s.opacity)
     p.style.setProperty('--left', s.pull)
     p.append(...s.nodes.filter((n) => !n.parentNode))
@@ -79,9 +79,10 @@ export function useDialog(ref: RefObject<HTMLDialogElement | null>, open: boolea
   }, [open])
 }
 
-/** Let go past this part of its height, or this fast (px per ms), it closes. */
+/** Let go past this part of its height, or this fast (px per ms) after a way that nobody makes by accident, it closes. */
 const FAR = 0.3
 const FAST = 0.45
+const FLICK_PX = 40
 /** A phone: the sheet comes from below. The same width as in sheet.css. */
 const FROM_BELOW = '(max-width: 760px)'
 
@@ -122,7 +123,12 @@ export function useSheetPull(ref: RefObject<HTMLDialogElement | null>, enabled: 
         d.style.setProperty('--pull', String(Math.min(1, down / d.offsetHeight)))
       },
       drop: (dy, v) => {
-        if (!(dy > d.offsetHeight * FAR || (v > FAST && dy > SLOP_PX))) return letGo()
+        if (!(dy > d.offsetHeight * FAR || (v > FAST && dy > FLICK_PX))) return letGo()
+        // Down is also how a phone puts its keyboard away: that first, and what was written stays.
+        if (d.hasAttribute('data-keyboard')) {
+          if (document.activeElement instanceof HTMLElement && d.contains(document.activeElement)) document.activeElement.blur()
+          return letGo()
+        }
         d.style.transition = ''
         close.current()
         // One that does not close now (it is sending) comes home.
@@ -141,38 +147,42 @@ export function useSheetPull(ref: RefObject<HTMLDialogElement | null>, enabled: 
 const KEYBOARD = 120
 
 /**
- * A phone draws its keyboard over the page and only says how much of it is left to see (`visualViewport`): the sheet, which is at the
- * bottom, goes up by what is covered, and is that much shorter at most.
+ * A phone draws its keyboard over the page and only says what is left to see (`visualViewport`): its height, and how far down the page it
+ * is, since the phone may move it to show the field. The sheet, which is at the bottom of the page, goes up to the bottom of that, and is
+ * no taller than that.
  */
 export function useOverKeyboard(ref: RefObject<HTMLDialogElement | null>, enabled: boolean): void {
   useEffect(() => {
     const d = ref.current
-    const seen = typeof window === 'undefined' ? null : window.visualViewport
-    if (!d || !enabled || !seen) return
-    let up = 0
-    const go = (px: number) => {
-      if (px === up) return
-      up = px
-      d.toggleAttribute('data-keyboard', px > 0)
-      d.style.translate = px ? `0 ${-px}px` : ''
-      if (px) d.style.setProperty('--keyboard', `${px}px`)
-      else d.style.removeProperty('--keyboard')
-      // Shorter now, it may have left out of sight what is being written.
-      const field = document.activeElement
-      if (px && field && d.contains(field) && d.scrollHeight > d.clientHeight) field.scrollIntoView({ block: 'nearest' })
+    const view = typeof window === 'undefined' ? null : window.visualViewport
+    if (!d || !enabled || !view) return
+    const rest = () => {
+      d.removeAttribute('data-keyboard')
+      d.style.translate = ''
+      d.style.removeProperty('--room')
     }
-    const look = () => {
+    const place = () => {
+      const keyboard = window.innerHeight - view.height
       // Zoomed in, what is out of sight is not under a keyboard.
-      const covered = matchMedia(FROM_BELOW).matches && seen.scale < 1.01 ? Math.round(window.innerHeight - seen.height - seen.offsetTop) : 0
-      go(covered > KEYBOARD ? covered : 0)
+      if (!matchMedia(FROM_BELOW).matches || view.scale > 1.01 || keyboard < KEYBOARD) return rest()
+      const up = Math.max(0, Math.round(keyboard - view.offsetTop))
+      d.setAttribute('data-keyboard', '')
+      d.style.translate = up ? `0 ${-up}px` : ''
+      d.style.setProperty('--room', `${Math.round(view.height)}px`)
+      // Shorter now, it may have left out of its sight what is being written. Only the sheet scrolls: `scrollIntoView` would move the page too.
+      const field = document.activeElement
+      if (!field || field === d || !d.contains(field)) return
+      const [f, s] = [field.getBoundingClientRect(), d.getBoundingClientRect()]
+      if (f.bottom > s.bottom - 12) d.scrollTop += f.bottom - s.bottom + 12
+      else if (f.top < s.top + 12) d.scrollTop -= s.top + 12 - f.top
     }
-    look()
-    seen.addEventListener('resize', look)
-    seen.addEventListener('scroll', look)
+    place()
+    view.addEventListener('resize', place)
+    view.addEventListener('scroll', place)
     return () => {
-      seen.removeEventListener('resize', look)
-      seen.removeEventListener('scroll', look)
-      go(0)
+      view.removeEventListener('resize', place)
+      view.removeEventListener('scroll', place)
+      rest()
     }
   }, [enabled])
 }

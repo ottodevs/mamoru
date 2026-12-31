@@ -205,10 +205,10 @@ html .tr-eye {
   }
 }
 
-/* Under 16 px, an iPhone zooms the whole page in when the field is touched, and leaves it so. */
-@media (pointer: coarse) {
-  html :is(input:not([type='checkbox'], [type='radio']), textarea, select) {
-    font-size: 16px;
+/* Under 16 px, an iPhone zooms the whole page in when the field is touched, and leaves it so. These were under it. */
+@media (any-pointer: coarse) {
+  html :is(.field.mono, .rep-custom input, .sgn-type input) {
+    font-size: max(16px, 1rem);
   }
 }
 

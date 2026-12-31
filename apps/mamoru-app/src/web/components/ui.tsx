@@ -130,10 +130,12 @@ export function Modal({ open, onClose, title, plain = false, sheet = false, chil
   useEffect(() => {
     if (open) (titleRef.current ?? ref.current?.querySelector<HTMLElement>('[data-title]'))?.focus({ preventScroll: true })
   }, [open])
-  // The head changed while it was open (the account was read after the tap): the focus was on the title that went.
+  // What it shows changed while it was open (the account was read after the tap; a form became what is signed): it is read from the top,
+  // and the focus, if it was on something that went, is on the title.
   useEffect(() => {
+    if (open && ref.current) ref.current.scrollTop = 0
     if (open && document.activeElement === document.body) (titleRef.current ?? ref.current?.querySelector<HTMLElement>('[data-title]'))?.focus({ preventScroll: true })
-  }, [sheet])
+  }, [sheet, plain])
   return (
     <dialog
       ref={ref}
