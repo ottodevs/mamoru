@@ -80,8 +80,8 @@ It uses the sessions already signed: it only asks for less of what the policy al
     counts: in a fall, what it held in the pools at any of those moments over the smallest account it can have been then; in a rise, the
     least it held in them over the largest one. What it held is what it had at the last read, that with what the engine traded since, and what it has
     now. What is not in the pools any more may have been sold after the fall, so the cash there was in it is without what that paid.
-    Stable tokens count as cash here, and as what fell only when they are most of what did. What has its first price now was in the
-    largest account too.
+    Stable tokens count as cash here, and as what fell only when they are most of what did, or when the pools alone cannot have lost that
+    much. What has its first price now was in the largest account too.
   - **What the operator knows that moved is in that least.** The USDC deposits that the observation read up to its own block, but for
     what the account's own operations brought to the Safe; what the harvests put in savings; what a withdrawal made here paid out, less
     what it took from savings; what the engine bought and sold. So a deposit next to a fall hides nothing of it, whenever it came, and
@@ -100,7 +100,7 @@ It uses the sessions already signed: it only asks for less of what the policy al
     operations cost. The least counts, as for anybody's, when more than that is off it, when the pools hold less than the engine had
     left in them or rose by more than that did, when an operation of the owner is beside it, when a review in between did not count (what the engine did then may have
     come after the fall), and when USDC came in beside one whose hash nobody has yet: that may be what it sold for. One that reverted
-    moved nothing. One still on its way counts for the interval it was sent in.
+    moved nothing. One still on its way counts for the interval it was sent in, and one of a later block than the read for the next.
   - **A withdrawal in the same interval as a fall is not told apart from one before it.** The stop takes the worse of the two: it can
     see up to W / (V − W) more of a fall than there was, with W out of an account of V, and never less. An account of 1,000 with 300 in
     the pools, a fall of a tenth and then 600 out: 370 are left, and the stop reads them at 0.925 of their high, not at 0.97. It sells
