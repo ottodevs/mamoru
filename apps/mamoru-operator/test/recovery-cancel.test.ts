@@ -854,9 +854,10 @@ describe("an owner's act ends the attempt in the same step (RC-27)", () => {
     w.baseOp.disk.full = true
     const err = spyOn(console, 'error').mockImplementation(() => {})
     const answer = await ok(w.baseOp.op.submitCancelRecovery(ctx, { chainId: 1, ...sign(p as never, passkey) }))
-    const alerts = err.mock.calls.flat().map(String).filter((l) => l.includes('[alert]'))
+    // Only what is said of this: a timer that another file's tests left can write an alert of its own here.
+    const alerts = err.mock.calls.flat().map(String).filter((l) => l.includes('could not be stored'))
     err.mockRestore()
-    expect([answer.state, alerts.length, alerts[0]?.includes('could not be stored')]).toEqual(['done', 1, true])
+    expect([answer.state, alerts]).toEqual(['done', [expect.stringContaining('[alert] recovery on k:')]])
     w.baseOp.disk.full = false
     expect(over(w)[0]).toBeUndefined()
     await goesFinal(w)
