@@ -460,7 +460,7 @@ describe('#594: removing a signer (Worker)', () => {
       const { w, o } = await named()
       expect(await json(await o.post('/backup-owner/follow', { chainId: 143 }))).toMatchObject({ state: 'in-sync' })
       expect([w.removal(), w.ownerSet()]).toEqual(kept)
-      expect(await json(await o.networks())).toEqual({ signer: { address: wallet2, kind: 'wallet', onBase: true }, networks: [{ chainId: 143, state: 'in-sync' }] })
+      expect(await json(await o.networks())).toEqual({ signer: { address: wallet2, kind: 'wallet', onBase: true }, owners: [wallet2, wallet, SIGNER], networks: [{ chainId: 143, state: 'in-sync' }] })
       // Once the home has it, it is recorded.
       w.home.slow = 0
       w.chain.base = { owners: [wallet, SIGNER], nonce: 4n }

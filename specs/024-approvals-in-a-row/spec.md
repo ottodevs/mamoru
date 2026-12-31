@@ -43,7 +43,8 @@ own send: it says "Mamoru is sending it to Monad", and after a time "Mamoru is c
 
 - **AR-01.** The prepare of a signer change on Base also answers `next`: for each other Safe of the account, the same change
   on it. The Worker builds it with the shared functions (`addOwnerTx`, `removeOwnerTx`) from its own read of that Safe
-  (owners and nonce, two providers that agree). No operator is asked and no hold is taken.
+  (owners and nonce, with the agreement of providers that every read of that Safe asks for). No operator is asked, no hold is
+  taken, and a `next` that an operator writes in its own answer is never passed on.
 - **AR-02.** Only a Safe that holds the home's set at that moment is in `next`. One that does not already refuses the change on
   Base (one owner change at a time, #508), and one that is not deployed is set up later with the new set.
 - **AR-03.** Before it asks for an approval of `next`, the browser rebuilds the transaction and its hash, as it does for a
@@ -65,8 +66,9 @@ own send: it says "Mamoru is sending it to Monad", and after a time "Mamoru is c
   its own copy of the approvals of `next` and ends the change with the same two routes. On a phone this is a usual path, not
   a rare one. With no copy, it asks for that approval as today.
 - **AR-11.** The browser's copy: it is sent only when the Worker's read has the change on Base; deleted when Base did not take
-  it, when that network has it, before any other owner change is signed, on log out, and after 30 minutes (from then on it is
-  never used, and the next read of the records deletes it).
+  it, when that network has it, before any other owner change is signed, on log out, and after 30 minutes. Its time and
+  the record are looked at right before it goes: a page that slept past it, or whose copy another tab deleted, asks anew. What
+  one tab deletes does not come back from another.
 - **AR-12.** The answer of the submit on Base names the networks whose approval is on its way (`next: [143]`), so the panel shows
   them as confirming and does not ask for them again. `/backup-owner/networks` can say `behind` for them until their hold is
   `sent`.
@@ -82,12 +84,14 @@ own send: it says "Mamoru is sending it to Monad", and after a time "Mamoru is c
   `next` and right before each prompt, as #675 does for a prepare.
 - **AR-16.** Asked for in a row: only what the passkey that just approved on Base can approve too (`credentialIds`). A network that
   needs another passkey is approved after Base, as before, so it cannot hold back the change on Base.
-- **AR-17.** The approvals of one row expire together. Past that, all of them are asked for again from Base; one already signed is
-  not used.
+- **AR-17.** The approvals of one row expire together. Past that, also when the last prompt was open meanwhile, all of them are
+  asked for again from Base (or from the step before it); one already signed is not used. A row that is left ends with it.
 - **AR-18.** Once Base has the change the browser only looks (`/backup-owner/networks`) while the Worker may be sending: 25 s. Then
   it asks for what that network needs. The same transaction: it sends its copy, with no prompt, once by itself and
   then once for each tap of the person. Another one, or its copy refused:
-  the copy is deleted, and the person is asked for the new approval with the reason beside it.
+  the copy is deleted, and the person is asked for the new approval with the reason beside it. Refused because the Worker began
+  to send it a moment before (`BACKUP_NOT_NAMED`): the copy stays, and it is waited for. A network ends only when it is in step
+  with a set on Base that has this change (`owners` of `/backup-owner/networks`): in step with a set from before it is not the end.
 - **AR-19.** A send of the Worker that the operator does not answer keeps the hold as `sent`, is in the log as not answered, and is
   not sent again while the operator may have it (#675, FOLLOW_AGAIN_MS).
 

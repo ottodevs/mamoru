@@ -166,16 +166,19 @@ export function signedNext(v: unknown): SignedNext[] | null {
   return out
 }
 
-/** An operator's 200 with `next` beside what it says; anything that is not an object passes as it came. */
-function withNext<R extends { status: number; text: string }>(r: R, next: readonly unknown[]): R {
-  if (r.status !== 200 || !next.length) return r
+/** An operator's answer with the Worker's own `next` beside what it says, and never one that the operator wrote. Anything that is not an object passes as it came. */
+function withNext<R extends { text: string }>(r: R, next: readonly unknown[] = []): R {
   try {
     const v = JSON.parse(r.text) as unknown
-    return typeof v === 'object' && v !== null && !Array.isArray(v) ? { ...r, text: JSON.stringify({ ...v, next }) } : r
+    if (typeof v !== 'object' || v === null || Array.isArray(v) || (!next.length && !('next' in v))) return r
+    return { ...r, text: JSON.stringify({ ...v, next: next.length ? next : undefined }) }
   } catch {
     return r
   }
 }
+
+/** A word that an operator or an error answered with, for a log: a code or a state, and nothing else that it may hold. */
+const word = (v: unknown): string | undefined => (typeof v === 'string' && /^[A-Za-z][A-Za-z_-]{1,39}$/.test(v) ? v : undefined)
 
 /** A following Safe as the Worker reads it: deployed with these owners and this nonce, no code at the address, or not read. */
 export type FollowerRead = { kind: 'safe'; owners: Address[]; nonce: bigint } | { kind: 'none' } | { kind: 'unread' }
@@ -537,13 +540,13 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
       try {
         const r = await follow(c, row, n.chainId)
         const f = (await r.json()) as { state?: string; code?: string; prepared?: { prepareId: string; safeTxHash: Hex } }
-        if (f.state !== 'sign' || !f.prepared) return said(`not sent, ${f.state ?? f.code ?? r.status}`)
+        if (f.state !== 'sign' || !f.prepared) return said(`not sent, ${word(f.state) ?? word(f.code) ?? r.status}`)
         if (!approvesHash(n.clientDataJSON, f.prepared.safeTxHash)) return said('not sent, that Safe has another transaction to approve now')
         const s = await followApproved(c, row, n.chainId, { ...n, prepareId: f.prepared.prepareId })
         const done = (await s.json()) as { state?: string; code?: string; unsure?: boolean }
-        said(done.unsure ? 'sent, and the operator did not answer' : (done.state ?? done.code ?? String(s.status)))
+        said(done.unsure ? 'sent, and the operator did not answer' : (word(done.state) ?? word(done.code) ?? String(s.status)))
       } catch (e) {
-        said(`failed, ${e instanceof Error ? e.message : String(e)}`)
+        said(`failed, ${(e instanceof Error && word(e.name)) || 'error'}`)
       }
     }
     goesOn(c, Promise.all(next.map(one)))
@@ -803,7 +806,7 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
         console.error(`backup-owner owner set not recorded for ${row.account_key}: ${e instanceof Error ? e.message : String(e)}`)
       }
     }
-    if (!onBase || !next.length) return pass(r)
+    if (!onBase || !next.length) return pass(withNext(r))
     goOn(c, row, next)
     return pass(withNext(r, next.map((n) => n.chainId)))
   }
@@ -840,7 +843,7 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
       }),
     )
     const signer = set?.backup ? { address: getAddress(set.backup), kind: set.backup_kind === 'passkey' ? ('passkey' as const) : ('wallet' as const), onBase: onBase(set.backup) } : null
-    return c.json({ signer, networks: networks.flat() }, 200, { 'cache-control': 'no-store' })
+    return c.json({ signer, owners: home, networks: networks.flat() }, 200, { 'cache-control': 'no-store' })
   })
 
   const addresses = (v: unknown): Address[] => (Array.isArray(v) && v.every((o) => typeof o === 'string' && isAddress(o, { strict: false })) ? (v as string[]).map((o) => getAddress(o)) : [])
@@ -959,7 +962,9 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     if (first.status !== 404 || ((await first.clone().json().catch(() => null)) as { code?: unknown } | null)?.code !== 'PREPARE_NOT_FOUND') return first
     const again = (await (await follow(c, row, chainId)).json().catch(() => null)) as { state?: string; code?: string; prepared?: { prepareId: string; safeTxHash: Hex } } | null
     // The operator does not have it because it took it and sent it: that is waited for, not refused, and nothing is sent again.
-    if (again?.state === 'in-sync' || again?.state === 'pending' || again?.code === 'BACKUP_PENDING') return c.json({ state: 'pending', chainId }, 200, { 'cache-control': 'no-store' })
+    // Only its own word that it has this one says that it was taken.
+    const there = again?.state === 'in-sync' || again?.code === 'BACKUP_PENDING'
+    if (there || again?.state === 'pending' || IN_FLIGHT.has(again?.code ?? '')) return c.json({ state: 'pending', chainId, ...(there ? {} : { unsure: true }) }, 200, { 'cache-control': 'no-store' })
     const p = again?.prepared
     return p && approvesHash(body.clientDataJSON, p.safeTxHash) ? followSubmit(c, row, chainId, { ...body, prepareId: p.prepareId }) : first
   }
@@ -1188,7 +1193,7 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
         }
       } else console.error(`signer removal of ${row.account_key} not recorded yet: the home holds ${home?.owners.join(',') ?? 'no answer'}`)
     }
-    if (!onBase || !next.length) return pass(r)
+    if (!onBase || !next.length) return pass(withNext(r))
     goOn(c, row, next)
     return pass(withNext(r, next.map((n) => n.chainId)))
   }

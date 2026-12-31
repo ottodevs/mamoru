@@ -194,6 +194,7 @@ export const signerWorld: Partial<ApiClient> = {
     const networks = othersOf(w)
     return {
       signer: w.signer && { ...w.signer, onBase: w.safes[BASE]!.owners.includes(w.signer.address) },
+      owners: [...w.safes[BASE]!.owners],
       networks: networks.map((chainId) => {
         const s = stands(w, chainId)
         if (w.safes[chainId]!.sending) return { chainId, state: 'pending' }

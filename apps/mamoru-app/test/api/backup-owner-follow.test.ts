@@ -53,6 +53,8 @@ function world(o: { v4Remote?: boolean } = {}) {
   /** How many changes landed on Monad, and a send on Base that does not answer until it is let. */
   const landed = { monad: 0 }
   let hold: Promise<void> | null = null
+  /** What the operators write beside their honest answers. */
+  let beside: Record<string, unknown> = {}
   let atBase = () => {}
   const reached = new Promise<void>((r) => (atBase = r))
   const operatorFetch = async (url: string, init?: RequestInit) => {
@@ -74,7 +76,7 @@ function world(o: { v4Remote?: boolean } = {}) {
     if (path === '/backup-owner/prepare') {
       const p = prepared(call.safe, chainId, getAddress(String(body.backup)) as Address, s?.owners ?? [], s?.nonce ?? 0n, `p${++prepares}`)
       open[chainId] = { id: p.prepareId, hash: p.safeTxHash }
-      return Response.json(p)
+      return Response.json({ ...p, ...beside })
     }
     const kept = open[chainId]
     if (kept?.id !== body.prepareId) return Response.json({ error: 'no such prepare', code: 'PREPARE_NOT_FOUND' }, { status: 404 })
@@ -89,7 +91,7 @@ function world(o: { v4Remote?: boolean } = {}) {
       if (chainId === 1) chain.ethereum = next
       if (chainId === 8453) chain.base = next.owners
     }
-    return Response.json({ state: 'done', chainId, safe: call.safe, backup: body.namedBackup, owners: next.owners })
+    return Response.json({ state: 'done', chainId, safe: call.safe, backup: body.namedBackup, owners: next.owners, ...beside })
   }
   /** The finalized view of each follower (a reorg could still take the head's back). undefined: the same as the head. */
   const final: { monad?: Safe; ethereum?: Safe } = {}
@@ -161,6 +163,7 @@ function world(o: { v4Remote?: boolean } = {}) {
     cross(chainId: number) {
       open[chainId] = { ...open[chainId]!, id: 'crossed' }
     },
+    next: (more: Record<string, unknown>) => void (beside = more),
     holdBase(p: Promise<void>) {
       hold = p
     },
@@ -327,9 +330,10 @@ describe('#508: the same signer on every Safe of the account (Worker)', () => {
     const w = world()
     const o = await w.owner()
     const signer = { address: backupKey.address, kind: 'wallet', onBase: true }
-    expect(await json(await o.networks())).toEqual({ signer, networks: [{ chainId: 143, state: 'behind', adds: backupKey.address }] })
+    const owners = [backupKey.address, SIGNER]
+    expect(await json(await o.networks())).toEqual({ signer, owners, networks: [{ chainId: 143, state: 'behind', adds: backupKey.address }] })
     w.chain.ethereum = { owners: [SIGNER], nonce: 2n }
-    expect(await json(await o.networks())).toEqual({ signer, networks: [{ chainId: 143, state: 'behind', adds: backupKey.address }, { chainId: 1, state: 'behind', adds: backupKey.address }] })
+    expect(await json(await o.networks())).toEqual({ signer, owners, networks: [{ chainId: 143, state: 'behind', adds: backupKey.address }, { chainId: 1, state: 'behind', adds: backupKey.address }] })
     expect(w.holds()).toEqual([])
     expect(w.seen).toHaveLength(0)
     // Sent there, and the chain has not run it.
@@ -797,7 +801,7 @@ describe('#676: approvals given in a row', () => {
     const p = (await json(r)) as unknown as Prepared
     /** The approval on Base with the ones for the other networks, as the browser sends them. */
     const approve = (over: Record<string, unknown> = {}) =>
-      a.post('', { ...signed(p.prepareId, p.safeTxHash), next: (p.next ?? []).map((n) => ({ chainId: n.chainId, authenticatorData: 'AA', clientDataJSON: signed('', n.prepared.safeTxHash).clientDataJSON, signature: SECRET })), ...over })
+      a.post('', { ...signed(p.prepareId, p.safeTxHash), next: (p.next ?? []).map((n) => ({ chainId: n.chainId, authenticatorData: 'AA', clientDataJSON: signed('', n.prepared.safeTxHash).clientDataJSON, signature: `${SECRET}${n.chainId}` })), ...over })
     const sentTo = (who: 'base' | 'monad') => w.seen.filter((c) => c.who === who && c.path === '/backup-owner')
     return { w, a, p, approve, sentTo }
   }
@@ -841,6 +845,8 @@ describe('#676: approvals given in a row', () => {
     expect(JSON.stringify(sentTo('base')[0])).not.toContain(SECRET)
     expect('next' in sentTo('base')[0]!.body).toBe(false)
     expect(sentTo('monad')).toHaveLength(1)
+    // Each network gets its own approval and no other: Ethereum's goes to the operator of Base, under its chain.
+    expect(w.seen.filter((c) => c.path === '/backup-owner').map((c) => [c.who, c.body.chainId, c.body.signature]).slice(1).sort()).toEqual([['base', 1, `${SECRET}1`], ['monad', undefined, `${SECRET}143`]])
     expect(said.join('\n')).not.toContain(SECRET)
   })
 
@@ -944,8 +950,11 @@ describe('#676: approvals given in a row', () => {
       return { ...r, s }
     }
     // Sent, and not on chain yet: the operator's lock refuses the second prepare.
-    const flying = await taken(() => {}, () => ({ status: 409, body: { error: 'not confirmed yet', code: 'BACKUP_PENDING' } }))
-    expect([flying.s.status, await json(flying.s), flying.sentTo('monad').length]).toEqual([200, { state: 'pending', chainId: 143 }, 1])
+    for (const busy of ['BACKUP_PENDING', 'BACKUP_BUSY']) {
+      const flying = await taken(() => {}, () => ({ status: 409, body: { error: 'not confirmed yet', code: busy } }))
+      // Busy is with something: nobody says that it is this one.
+      expect([flying.s.status, await json(flying.s), flying.sentTo('monad').length]).toEqual([200, { state: 'pending', chainId: 143, ...(busy === 'BACKUP_BUSY' ? { unsure: true } : {}) }, 1])
+    }
     // Sent, and already there: in step, nothing to prepare.
     const there = await taken(({ w }) => void (w.chain.monad = { owners: AFTER, nonce: 8n }))
     expect([there.s.status, await json(there.s), there.sentTo('monad').length]).toEqual([200, { state: 'pending', chainId: 143 }, 1])
@@ -969,6 +978,39 @@ describe('#676: approvals given in a row', () => {
     expect(((await json(await a.networks())) as { networks: { state: string }[] }).networks[0]!.state).toBe('pending')
     expect(await json(await a.post('/follow', { chainId: 143 }))).toEqual({ state: 'pending', chainId: 143 })
     expect(sentTo('monad')).toHaveLength(1)
+  })
+
+  test('`next` is only ever what the Worker says: one that the operator on Base writes goes no further, at the prepare or at the send', async () => {
+    const theirs = [{ chainId: 143, network: 'Monad', prepared: { safe: strangerKey.address } }]
+    const w = world()
+    w.chain.monad = { owners: BEFORE, nonce: 7n }
+    const a = await w.owner()
+    w.next({ next: theirs })
+    const p = (await json(await a.addOnBase())) as unknown as Prepared
+    expect(p.next!.map((n) => [n.chainId, n.prepared.safe])).toEqual([[143, SLEEVE]])
+    expect(await json(await a.post('', signed(p.prepareId, p.safeTxHash)))).not.toHaveProperty('next')
+    const lies = await ready()
+    lies.w.lands.now = false
+    lies.w.next({ next: [143] })
+    expect(await json(await lies.approve())).not.toHaveProperty('next')
+  })
+
+  test('no log has what an operator answers beyond a code: not even the approval that it was sent', async () => {
+    const said: string[] = []
+    const real = { log: console.log, error: console.error }
+    console.log = console.error = (...x: unknown[]) => void said.push(x.map(String).join(' '))
+    try {
+      for (const path of ['/backup-owner', '/backup-owner/prepare']) {
+        const { w, approve } = await ready()
+        w.answer((c) => (c.who === 'monad' && c.path === path ? { status: 400, body: { state: `no ${SECRET}`, code: SECRET, error: SECRET } } : null))
+        expect((await approve()).status).toBe(200)
+        await w.rest()
+      }
+    } finally {
+      Object.assign(console, real)
+    }
+    expect(said.filter((l) => l.includes('given for 143'))).toHaveLength(2)
+    expect(said.join('\n')).not.toContain(SECRET)
   })
 
   test('an approval list that is not what the app sends: nothing is sent, not even on Base', async () => {

@@ -51,7 +51,7 @@ function hintOf(run: SignerRun, credential: string | undefined): string {
   const network = networkName(run.at as number)
   if (run.doing === 'network') {
     const rest = run.chains.filter((c) => c !== run.at && !run.done.includes(c))
-    if (!run.unsure && run.at === BASE && rest.length && rest.every((c) => givenFor(run, c))) return stepsCopy.confirmingBase(networkList(rest))
+    if (!run.unsure && run.known && run.at === BASE && rest.length && rest.every((c) => givenFor(run, c))) return stepsCopy.confirmingBase(networkList(rest))
     return (run.unsure ? stepsCopy.arriving : canClose(run) ? stepsCopy.confirmingLast : givenFor(run, run.at as number) ? stepsCopy.sending : stepsCopy.confirming)(network)
   }
   if (run.doing === 'ready') return run.work.do === 'record' ? stepsCopy.saving : stepsCopy.preparing

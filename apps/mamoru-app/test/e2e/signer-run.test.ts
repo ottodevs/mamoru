@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, setSystemTime, test } from 'bun:test'
 import type { Address } from '@mamoru/domain'
 import { ApiRequestError, type SignerNetworks } from '../../src/web/api/client.ts'
 import { buttonOf, linesOf, runEnd, runTitle } from '../../src/web/components/approval-steps.tsx'
@@ -24,6 +24,7 @@ const unheard = () => new ApiRequestError(503, { error: 'Mamoru did not hear bac
 /** `removes`: what is behind is a removal of it. */
 const nets = (states: Record<number, string>, signer: SignerNetworks['signer'] = null, removes?: string): SignerNetworks => ({
   signer,
+  owners: [...(signer?.onBase ? [signer.address] : []), HOME],
   networks: [143, 1].filter((c) => states[c]).map((chainId) => ({ chainId, state: states[chainId] as 'behind', ...(states[chainId] === 'in-sync' ? {} : removes ? { removes } : signer ? { adds: signer.address } : {}) })),
 })
 const tick = async (n = 6) => {
@@ -856,6 +857,14 @@ describe('#676: every network approved in a row', () => {
     expect([w.sentWith, w.calls.filter((c) => c === 'approve 8453').length]).toEqual([[[143, 1]], 1])
   })
 
+  test('a wallet that expired in between: from its connection again, with no line done that is not', async () => {
+    let times = 0
+    const w = world({ 'sign 143': () => { if (!times++) throw new Error(EXPIRED) } }, undefined, [143])
+    w.add((async () => ({})) as never, nets({ 143: 'in-sync' }))
+    for (let i = 0; i < 3; i++) await w.go()
+    expect([w.run().at, w.run().error, w.run().given, w.sentWith, w.lines().filter((l) => /done|given/.test(l))]).toEqual(['create', runCopy.confirmExpired, [], [], []])
+  })
+
   test('a removal that expired in between: from Base again, on its line, and what was signed before is not used', async () => {
     let times = 0
     const w = world({ 'sign 1': () => { if (!times++) throw new Error(EXPIRED) } }, () => nets({}), [143, 1])
@@ -876,10 +885,13 @@ describe('#676: every network approved in a row', () => {
   })
 
   test('its lines are there before the first approval, with the networks not read yet', async () => {
-    const w = world({}, () => Promise.reject(new Error('down')), [143])
+    const w = world({ 'approve 8453': (signed) => (signed(), new Promise(() => {})) }, () => Promise.reject(new Error('down')), [143])
     w.add('passkey')
     for (let i = 0; i < 2; i++) await w.go()
     expect(w.lines().slice(2)).toEqual(['8453 now', '143 next'])
+    // Another one may still turn up: it is not said that nothing else will be asked.
+    for (let i = 0; i < 2; i++) await w.go()
+    expect([w.lines().slice(2), w.hint()]).toEqual([['8453 waiting', '143 given'], 'Base is confirming it. Nothing to approve.'])
   })
 
   test('refused on Base: nothing that was given with it is kept or used', async () => {
@@ -948,6 +960,20 @@ describe('#676: every network approved in a row', () => {
     expect([v.run().at, said(v).filter((c) => c.startsWith('sign'))]).toEqual(['end', ['sign 143']])
   })
 
+  test('the Worker began to send it a moment before: the copy is kept, it is waited for, and nobody is told that it was refused', async () => {
+    Object.assign(wait, { handed: 0, every: 20 })
+    let state: 'sign' | 'pending' = 'sign'
+    const w = world({ 'ask 143': () => { if (state === 'pending') throw new Error(FOLLOW_PENDING) }, 'send 143': () => { state = 'pending'; throw new ApiRequestError(409, { error: 'That approval is not known.', code: 'BACKUP_NOT_NAMED' }) } }, looks({ 143: 'behind' }), [143])
+    await toBase(w, nets({ 143: 'in-sync' }))
+    await w.go()
+    await new Promise((r) => setTimeout(r, 70))
+    expect([w.hint(), w.run().error, w.run().given?.length]).toEqual(['Mamoru is checking whether it reached Monad.', undefined, 1])
+    // The Worker's did not arrive: the same approval is still good, with no prompt.
+    state = 'sign'
+    await new Promise((r) => setTimeout(r, 40))
+    expect([w.run().error, buttonOf(w.run()), w.run().given?.length]).toEqual([runCopy.again('Monad'), 'Try again', 1])
+  })
+
   test('the copy never arrives: it goes once by itself, and then once for each tap, with no prompt', async () => {
     wait.handed = 0
     let down = true
@@ -994,6 +1020,72 @@ describe('#676: every network approved in a row', () => {
     answer = () => { if (asked++) throw new Error(FOLLOW_PENDING) }
     await new Promise((r) => setTimeout(r, 50))
     expect([w.calls.filter((c) => c === 'send 143').length, w.hint()]).toEqual([1, 'Monad is confirming it. You can close this.'])
+  })
+
+  test('its time is over while the page slept, or another tab deleted it: the copy is not used, and a new approval is asked for', async () => {
+    for (const over of ['slept', 'deleted'] as const) {
+      wait.handed = 0
+      const w = world({ 'send 143': () => { throw new TypeError('Load failed') } }, looks({ 143: 'behind' }), [143])
+      await toBase(w, nets({ 143: 'in-sync' }))
+      await w.go()
+      await tick(30)
+      const sends = () => w.calls.filter((c) => c === 'send 143').length
+      expect([sends(), buttonOf(w.run())]).toEqual([1, 'Try again'])
+      const [key, kept] = [...store].find(([k]) => k.includes(w.deps.accountKey))!
+      if (over === 'slept') setSystemTime(new Date(Date.now() + 31 * 60_000))
+      else store.set(key, JSON.stringify({ ...JSON.parse(kept), next: [] }))
+      await w.go()
+      await tick()
+      setSystemTime()
+      expect([sends(), w.run().error, buttonOf(w.run()), w.run().given, w.record()[0]!.next]).toEqual([1, runCopy.approveExpired, 'Approve with passkey', [], []])
+    }
+  })
+
+  test('two tabs of the same change: what one deleted does not come back when the other ends a network', async () => {
+    let hold = () => {}
+    const w = world({ 'ask 143': () => new Promise((r) => (hold = () => r(undefined))), 'ask 1': () => new Promise(() => {}) }, () => nets({ 143: 'behind', 1: 'behind' }, signer))
+    const kept = (...chains: number[]) => JSON.stringify({ op: 'add', kind: 'passkey', who: NEW, since: Date.now(), page: 'before', sent: true, next: chains.map((c) => ({ chainId: c, safeTxHash: `0x${c}` })) })
+    const key = `mamoru.signerRun.${w.deps.accountKey}.t1`
+    store.set(key, kept(143, 1))
+    resumeRun(w.deps, nets({ 143: 'behind', 1: 'behind' }, signer), null)
+    await tick()
+    store.set(key, kept(143))
+    hold()
+    await tick()
+    expect([w.run().done, (JSON.parse(store.get(key)!) as { next: Given[] }).next]).toEqual([[BASE, 143], []])
+  })
+
+  test('the last prompt stays open past their time: nothing is sent, and it starts again', async () => {
+    const w = world({ 'sign 143': () => void setSystemTime(new Date(Date.now() + 6 * 60_000)) }, undefined, [143])
+    await toBase(w, nets({ 143: 'in-sync' }))
+    await w.go()
+    setSystemTime()
+    expect([w.run().error, w.run().given, w.sentWith, w.calls.filter((c) => c === 'approve 8453')]).toEqual([runCopy.confirmExpired, [], [], []])
+  })
+
+  test('a removal: in step with a set that still has that signer is a read from before it, not its end', async () => {
+    Object.assign(wait, { every: 5, handed: 60_000 })
+    let owners = [WALLET, HOME] as string[]
+    const w = world({ 'approve 8453': (signed) => (signed(), { state: 'done', next: [143] }) }, () => ({ ...nets({ 143: 'in-sync' }), owners }), [143])
+    w.remove(nets({ 143: 'in-sync' }))
+    await tick()
+    for (let i = 0; i < 2; i++) await w.go()
+    await new Promise((r) => setTimeout(r, 30))
+    expect([w.lines(), w.run().given?.length]).toEqual([['8453 done', '143 waiting'], 1])
+    owners = [HOME]
+    await new Promise((r) => setTimeout(r, 30))
+    expect([w.run().at, said(w)]).toEqual(['end', ['sign 143', 'approve 8453']])
+  })
+
+  test('the list of networks comes late and without the one that is being approved: its line stays', async () => {
+    let late: (n: SignerNetworks) => void = () => {}
+    const w = world({}, () => new Promise<SignerNetworks>((r) => (late = r)) as never, [143])
+    w.add('passkey')
+    for (let i = 0; i < 3; i++) await w.go()
+    expect(w.run().at).toBe(143)
+    late(nets({ 1: 'in-sync' }))
+    await tick()
+    expect(w.lines().slice(2)).toEqual(['8453 given', '1 next', '143 now'])
   })
 
   test('before another change is approved, nothing given for an earlier one is left in this browser', async () => {

@@ -128,6 +128,9 @@ export const runKey = (accountKey: string, home: string): string => `${accountKe
 const keyOf = (d: Pick<RunDeps, 'accountKey' | 'home'>) => runKey(d.accountKey, d.home)
 export const runOf = (key: string): SignerRun | undefined => runs.get(key)
 function put(key: string, run: SignerRun | null): void {
+  // One that is left, or that gives its place, does not go on: what was signed for it and not sent goes with it.
+  const old = runs.get(key)
+  if (old && old.id !== run?.id) turns.delete(old.id)
   if (run) runs.set(key, run)
   else runs.delete(key)
   for (const l of listeners) l()
@@ -249,10 +252,19 @@ function keep(d: RunDeps, id: number, more: Pick<Kept, 'prepared' | 'sent'> = {}
 function forget(d: RunDeps, id: number, chain: number): void {
   const run = current(d, id)
   if (!run?.given) return
-  const given = run.given.filter((g) => g.chainId !== chain)
-  put(keyOf(d), { ...run, given })
+  const others = (gs: readonly Given[]) => gs.filter((g) => g.chainId !== chain)
+  put(keyOf(d), { ...run, given: others(run.given) })
+  // Out of what is there now: another tab of the same run may have deleted more.
   const had = read(recordKey(d.accountKey, run.token))
-  if (had?.next) write(recordKey(d.accountKey, run.token), { ...had, next: given })
+  if (had?.next) write(recordKey(d.accountKey, run.token), { ...had, next: others(had.next) })
+}
+/** The approval of `chain`, while it may still be used: in its time, however long the page slept, and not deleted by another tab. */
+function usable(d: RunDeps, id: number, chain: number): Given | 'over' | undefined {
+  const run = current(d, id)
+  const mine = givenFor(run, chain)
+  if (!run || !mine) return undefined
+  const had = read(recordKey(d.accountKey, run.token))
+  return Date.now() - (run.sent ?? 0) < SENT_MS && !(had && !had.next?.some((g) => g.chainId === chain)) ? mine : 'over'
 }
 /** Before another change of the account is approved: no approval of an earlier one stays in this browser. */
 function forgetOthers(accountKey: string, token: string): void {
@@ -337,7 +349,10 @@ export function startRemoval(d: RunDeps, owner: string, kind: SignerRun['kind'],
 /** The account's networks were read after the run began: its lines say so before their turn comes. */
 export function knowNetworks(key: string, networks: SignerNetworks): void {
   const run = runs.get(key)
-  if (run && !run.known && run.at !== 'end') put(key, { ...run, ...chainsOf(networks), unread: false })
+  if (!run || run.known || run.at === 'end') return
+  // With those that the prepare on Base named (`lines`): one of them may be asked for now.
+  const { chains, known } = chainsOf(networks)
+  put(key, { ...run, chains: [...chains, ...run.chains.filter((c) => !chains.includes(c))], known, unread: false })
 }
 
 /**
@@ -351,7 +366,7 @@ export function resumeRun(d: RunDeps, networks: SignerNetworks, stranded: Pendin
   const left = halfWay(networks)
   const has = (who: string) => !!signer?.onBase && isIt(who, signer.address)
   const begin = (run: Pick<SignerRun, 'op' | 'kind' | 'at' | 'work'> & Partial<SignerRun>, k: (Kept & { token: string }) | undefined, go: boolean) => {
-    put(keyOf(d), { id: ++ids, ...chainsOf(networks), done: [], doing: 'tap', since: k?.since ?? now, token: k?.token ?? newToken(), ...(k?.second ? { second: k.second } : {}), ...(k?.sent && k.next?.length ? { given: k.next } : {}), ...run })
+    put(keyOf(d), { id: ++ids, ...chainsOf(networks), done: [], doing: 'tap', since: k?.since ?? now, token: k?.token ?? newToken(), ...(k?.second ? { second: k.second } : {}), ...(k?.sent && k.next?.length ? { given: k.next, sent: k.since } : {}), ...run })
     // Its record is of this page from here on; one that was sent stays of the page that waits for its answer.
     if (k && !k.sent) record(d.accountKey, k.token, k)
     if (go) press(d)
@@ -420,7 +435,7 @@ export function press(on: RunDeps): void {
     // Nothing was approved: the same line again, from the same button. One that expired is asked for again right away.
     const redo: Work | null = work.do === 'confirm' ? { do: 'again', second: work.created.second } : work.do === 'add' ? (work.redo ?? { do: 'drop' }) : work.do === 'next' ? work.redo : work.do === 'follow' ? { do: 'look' } : work.do === 'remove' ? { do: 'prepare-removal' } : null
     if (redo && e instanceof Error && e.message === d.lib.EXPIRED) {
-      if (!set(d, id, { ...back(redo), ...(work.do === 'next' ? onlyBase(id) : {}) })) return
+      if (!set(d, id, { ...(work.do === 'follow' ? {} : onlyBase(run)), ...back(redo) })) return
       // A wallet is not opened without a tap.
       if (redo.do === 'wallet' || redo.do === 'drop') return void set(d, id, { error: runCopy.confirmExpired })
       return void go(d, current(d, id)!, redo.do === 'again' ? runCopy.confirmExpired : runCopy.approveExpired).catch((e2: unknown) => set(d, id, { doing: 'tap', error: says(e2) }))
@@ -502,6 +517,8 @@ async function go(d: RunDeps, run: SignerRun, note?: string): Promise<void> {
         const by = sig.credentialId ?? credential
         const { ready } = work
         for (const next of 'guardian' in ready ? [] : lib.nextFor(ready.prepared, by)) given = [...given, await askNext(d, id, { do: 'next', next, by, redo }, given)]
+        // One time for all of them: a prompt that stayed open past it ends the row as one that opens past it does.
+        if (given.length && lib.expired(ready.prepared.expiresAt)) throw new Error(lib.EXPIRED)
         return given
       }
       const onSigned = () => {
@@ -534,7 +551,9 @@ async function go(d: RunDeps, run: SignerRun, note?: string): Promise<void> {
       to({ doing: 'prompt' })
       const given = await lib.approveNext(home, work.next, changeOf(run), work.by)
       // Base's goes on from there: the next one to ask for, or the send.
-      return turns.get(id)?.(given)
+      const goOn = turns.get(id)
+      turns.delete(id)
+      return goOn?.(given)
     }
     case 'prepare-removal': {
       to({ doing: 'ready' })
@@ -593,10 +612,10 @@ function askNext(d: RunDeps, id: number, work: Extract<Work, { do: 'next' }>, gi
     set(d, id, { at: work.next.chainId, doing: 'tap', work, given })
   })
 }
-/** They expired together: from the approval on Base again, and what was signed is not used. */
-function onlyBase(id: number): Partial<SignerRun> {
+/** They expired together: from the approval on Base again (the steps before it stay where they are), and what was signed is not used. */
+function onlyBase({ id, at }: SignerRun): Partial<SignerRun> {
   turns.delete(id)
-  return { at: BASE, given: [] }
+  return { ...(typeof at === 'number' ? { at: BASE } : {}), given: [] }
 }
 /** The networks that the prepare on Base names have their lines before anything is approved. */
 function lines(d: RunDeps, id: number, p: BackupToSign): Partial<SignerRun> {
@@ -616,7 +635,8 @@ async function handed(d: RunDeps, id: number, chain: number): Promise<void> {
     const run = current(d, id)
     if (!run) return
     const state = n?.networks.find((x) => x.chainId === chain)?.state
-    if (state === 'in-sync' && (run.op === 'remove' || (n!.signer?.onBase && isIt(n!.signer.address, run.who)))) return hasIt(d, id, chain)
+    // In step with a set that has this change: a read from before it is in step too.
+    if (state === 'in-sync' && n!.owners && n!.owners.some((o) => isIt(o, run.who)) === (run.op === 'add')) return hasIt(d, id, chain)
     if (Date.now() < (run.handed ?? 0)) continue
     if (state !== 'pending') return look(d, id, chain, 'ask')
     // Sent, and nobody said here that it arrived.
@@ -636,6 +656,8 @@ async function sendMine(d: RunDeps, id: number, follow: ReadyFollow, given: Give
     if (lost(e)) return look(d, id, chain, heard(e))
     // Not looked at, or not now: the same one, when the person asks.
     if (signedOut(e) || later(e) || (e as ApiRequestError).status >= 500) return void set(d, id, { doing: 'tap', work: { do: 'look' }, error: says(e) })
+    // The Worker began to send it a moment before: it is waited for, and the copy stays for when that does not arrive.
+    if ((e as ApiRequestError).code === 'BACKUP_NOT_NAMED') return look(d, id, chain, 'sent')
     forget(d, id, chain)
     return look(d, id, chain, 'ask', says(e))
   }
@@ -707,8 +729,10 @@ async function watch(d: RunDeps, id: number, redo: Work, how: 'ask' | 'sent' | '
     }
   }
   // Waited for as long as it may still land; after that the change starts again from its proof.
-  if (Date.now() - (current(d, id)?.sent ?? 0) > SENT_MS) set(d, id, { ...back(redo), given: [], error: runCopy.notOnBase })
-  else set(d, id, { doing: 'tap', work: { do: 'seen', redo }, error: runCopy.notYet(networkName(BASE)) })
+  if (Date.now() - (current(d, id)?.sent ?? 0) > SENT_MS) {
+    for (const g of current(d, id)?.given ?? []) forget(d, id, g.chainId)
+    set(d, id, { ...back(redo), error: runCopy.notOnBase })
+  } else set(d, id, { doing: 'tap', work: { do: 'seen', redo }, error: runCopy.notYet(networkName(BASE)) })
 }
 
 /** The first network that did not say that it has the change, or the end: only once every one of them did, and their list was read after Base had it. */
@@ -765,12 +789,12 @@ async function look(d: RunDeps, id: number, chain: number, how: 'ask' | 'sent' |
       continue
     }
     if (step.state === 'sign') {
-      const mine = givenFor(current(d, id), chain)
+      const mine = usable(d, id, chain)
       // Once by itself; after that only when the person asks, or one that never arrives would go round and round.
-      if (mine && d.lib.sameTx(mine, step.follow)) return sent ? void set(d, id, { doing: 'tap', work: { do: 'look' }, unsure: false, error: runCopy.again(networkName(chain)) }) : sendMine(d, id, step.follow, mine)
+      if (mine && mine !== 'over' && d.lib.sameTx(mine, step.follow)) return sent ? void set(d, id, { doing: 'tap', work: { do: 'look' }, unsure: false, error: runCopy.again(networkName(chain)) }) : sendMine(d, id, step.follow, mine)
       if (mine) {
         forget(d, id, chain)
-        say = runCopy.changed(networkName(chain))
+        say = mine === 'over' ? runCopy.approveExpired : runCopy.changed(networkName(chain))
       }
       say ??= current(d, id)?.moved && d.lib.OTHER_CHANGE
       return void set(d, id, { doing: 'tap', work: { do: 'follow', follow: step.follow }, unsure: false, ...(say ? { error: say } : {}) })
