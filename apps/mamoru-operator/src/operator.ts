@@ -4444,12 +4444,12 @@ export class Operator {
     return { acc, live: this.cfg.opsFlags?.().second_passkey_live === true ? this.naming(acc, bare, ctx.approver) : bare }
   }
 
-  /** RC-27: an owner cancelled or closed a recovery of that Safe through us, so its attempt is over now. A disk that fails undoes none of it: the chain says it later. */
+  /** RC-27: an owner cancelled or closed a recovery of that Safe through us, so its attempt is over now. A disk that fails undoes none of it: nothing of it leaves meanwhile. */
   private stoppedOn(acc: AccountState, { chainId, safe }: { chainId: number; safe: string }, how: 'cancelled' | 'closed' = 'cancelled'): void {
     try {
       this.recoveryAttempts().stopped(acc, { chainId, safe }, `an owner ${how} it on ${SAFE_NETWORKS[chainId as SafeChainId] ?? `chain ${chainId}`}`)
     } catch (e) {
-      logErr(`[alert] recovery on ${acc.accountKey.slice(0, 8)}: an owner ${how} it on chain ${chainId}, and that its attempt ended could not be stored; it is found out once that is final:`, e)
+      logErr(`[alert] recovery on ${acc.accountKey.slice(0, 8)}: an owner ${how} it on chain ${chainId}, and that its attempt ended could not be stored; nothing of it is sent meanwhile, and each pass tries to store it again. If this process ends before, it is found out once that is final:`, e)
     }
   }
 
@@ -4958,8 +4958,10 @@ export class Operator {
       const rec = read.guardianRecovery ?? read.guardianRecoveryDone!
       if (rec.chainId !== chainId) throw new HttpError(409, 'RECOVERY_CHANGED', `the record kept for chain ${chainId} is of chain ${rec.chainId}: nothing released`)
       const seen = { rec, state: rec.state, carried: carriers(rec).join() }
-      // Of one that is there, or finished, the module and the owners say what became of it.
-      const hashes = rec.state === 'sending' ? carriers(rec) : []
+      // Of one that was seen on chain, or finished, the module and the owners say what became of it. Of any other its transactions do too: a reorg that
+      // took it leaves it on its way again, after RECOVERY_UNSETTLED_MS.
+      const there = rec.onChain === true || (rec.state !== 'staged' && rec.state !== 'sending')
+      const hashes = there ? [] : carriers(rec)
       const relay = this.recoveryRelayOf(chainId)
       if (!relay) throw new HttpError(503, 'RECOVERY_READ_UNAVAILABLE', 'that network is not read here: nothing released')
       // Every transaction that carried what the file signed, its closes too (RC-28): each is read once before and once after the module, with a
@@ -4986,9 +4988,7 @@ export class Operator {
       // And the transaction again, after the module read.
       const after = await landed()
       // Landed at either look, or seen on chain before: released only when the module read positively shows the signed nonce spent (landed, then
-      // cancelled); a read behind (nonce unspent, no request yet) or with no Safe refuses, and the lock stays while that request is there. One that a reorg
-      // took is on its way again after RECOVERY_UNSETTLED_MS, and only its transactions say something of it.
-      const there = rec.onChain === true || (rec.state !== 'staged' && rec.state !== 'sending')
+      // cancelled); a read behind (nonce unspent, no request yet) or with no Safe refuses, and the lock stays while that request is there.
       if ((before || after || there) && !(own.kind === 'safe' && own.recoveryNonce > BigInt(rec.recoveryNonce))) {
         throw new HttpError(409, 'RECOVERY_IN_FLIGHT', `${there ? 'it was seen on chain' : 'its transaction landed'} but the module read does not show it yet: nothing released, look again`)
       }

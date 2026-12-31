@@ -129,7 +129,7 @@ export const recoveryCopy = {
   stoppedWhy: 'A signer of this account cancelled the recovery. Mamoru sends nothing more for it.',
   stillWaiting: 'Still waiting',
   stillWaitingText: 'Mamoru will not finish it, but anyone still can until a signer cancels it here too.',
-  openText: 'The signed request stays valid until a signer closes it.',
+  openText: 'The signed request stays valid until a signer closes it. Closing it also cancels a recovery that another recovery method of the account started there.',
   taken: 'Other signers',
   takenWhy: 'The account has signers this recovery did not ask for.',
   support: 'Contact support',

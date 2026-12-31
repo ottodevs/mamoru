@@ -1419,7 +1419,7 @@ describe('RC-40, RC-41: a home that changed its owners, and no Safe on Ethereum 
       expect(sent(e)).toEqual(['0x5a02', '0x5a04', '0x5a08', '0x5a11', '0x5a12', '0x5a13'])
     })
 
-    test('what they take in a day is told to ops when it passes what everything else may take, and at each double, once', async () => {
+    test('what they take in a day is told to ops when it passes what everything else may take, at each double, and when it is so much that who is on it changes, once', async () => {
       const e = ethereum()
       const day = inside(e)
       const told = async (stop: Address, wei: bigint, at = day) => (await quiet(async () => (at.spendStop(at.day(), { safe: stop }, 1, wei), at.tellStops(at.day())))).logged.filter((l) => l.startsWith('[alert]'))
@@ -1436,7 +1436,12 @@ describe('RC-40, RC-41: a home that changed its owners, and no Safe on Ethereum 
       // On disk, until the day is over.
       const again = inside(ethereum({ dir: e.dir }))
       expect([again.journal.stops?.told, (await told(SAFE, 0n, again)).length]).toEqual([4, 0])
-      const last = await told(SAFE, 8n * D, again)
+      // Ten times it is no double, and from there on the second and the third of a Safe are not on it.
+      expect(await told(SAFE, D - 2n, again)).toEqual([])
+      const full = await told(SAFE, 1n, again)
+      expect([STOPS_DAY_WEI, full.length, full[0]!.includes('From 0.05 ETH on only the first of each Safe')]).toEqual([10n * D, 1, true])
+      expect(await told(SAFE, 6n * D, again)).toEqual([])
+      const last = await told(SAFE, 1n, again)
       expect([last.length, last[0]!.includes('only the first of each Safe')]).toEqual([1, true])
       again.now = () => Date.now() + 86_400_000
       expect([(await told(SAFE, D, again)).length, (await told(SAFE, 1n, again)).length]).toEqual([0, 1])
@@ -1472,7 +1477,8 @@ describe('RC-40, RC-41: a home that changed its owners, and no Safe on Ethereum 
       const third = `0x5a7e${'00'.repeat(17)}03` as Address
       // Not yet.
       await quiet(async () => (day.spendStop(day.day(), { safe: third }, 1, STOPS_DAY_WEI - 2n * 100_000n * 1_000_000n), day.tellStops(day.day())))
-      expect(await tx('0x5e02', { safe: SAFE })).toEqual(nth(2))
+      // The one that gets there is said to ops.
+      expect(await tx('0x5e02', { safe: SAFE })).toEqual([nth(2)[0], 1])
       // The second and the third go as any other send, and the first of another, with its signer, is not held by any of it.
       expect(await tx('0x5e03', { safe: SAFE })).toEqual(['BRIDGE_BUDGET', 1])
       e.s.gasPrice = MAX_GAS_PRICE_WEI + 1n

@@ -48,9 +48,11 @@ export type AttemptPeer = AttemptTarget & {
   stands?: PeerStands
   /**
    * RC-27: when an owner's stop was handed to its operator and no answer said what became of it. Whether an owner approved it is not known here, so it
-   * ends nothing: it holds the attempt (`held`), until that operator or its chain says.
+   * ends nothing: it holds the attempt (`held`), until that operator or its chain says. The last one of them.
    */
   stopping?: string
+  /** The first of those that came one after the other, from which the hold has its end (HELD_MOST_MS). It stays once the hold is let go. */
+  stoppingSince?: string
 }
 
 export type RecoveryAttempt = {
@@ -91,6 +93,14 @@ export const READY_AGAIN_MS = 60 * 60_000
 export const NOT_THERE_AGAIN_MS = 5 * 60_000
 /** How long a stop that was handed to another operator can still be on its way to the chain there: two sends, of 3 minutes each, and others before them. */
 export const STOP_LATE_MS = 15 * 60_000
+/**
+ * The longest that stops with no answer hold an attempt, counted from the first of them: whoever has a session and no passkey can ask for one again
+ * and again while that operator is down. Nothing is lost by going on: the home is finalized only once the chain there was read, in a final block. For
+ * as long after it no other holds it, so that what may leave leaves.
+ */
+export const HELD_MOST_MS = 2 * 60 * 60_000
+/** Ops is told once more when it is held for this long. */
+export const HELD_TOLD_MS = 60 * 60_000
 
 /** One target's request as the file signed it. */
 type SignedRequest = Pick<RecoveryTarget, 'chainId' | 'safe' | 'module' | 'recoveryNonce'> & { signature: Hex }
@@ -502,21 +512,30 @@ export class RecoveryAttempts {
   }
 
   /**
+   * What an owner's stop of `safe` ends (RC-27): the attempt; on the operator of another network, where there is none, its request alone. Null: nothing
+   * that goes on, or once the home is recovered: the others go on then, and that Safe is left behind.
+   */
+  private endedBy(acc: AccountState, on: { chainId: number; safe: string }): { attempt: RecoveryAttempt } | { request: RecoveryRecord } | null {
+    const a = acc.recoveryAttempt
+    if (a) return a.ended || a.decision === 'drop' || this.homeIsDone(acc, a) || ![...a.own, ...a.peers].some((t) => t.chainId === on.chainId && same(t.safe, on.safe)) ? null : { attempt: a }
+    const rec = on.chainId === this.deps.chainId ? acc.guardianRecovery : undefined
+    return !rec?.home || !rec.challenge || rec.over || !same(rec.safe, on.safe) || isHomeState(rec.state) || rec.state === 'done' || rec.state === 'recovered' ? null : { request: rec }
+  }
+
+  /**
    * RC-27: an owner stopped the recovery of `safe` through us, or signed what closes it (RC-28). The attempt ends in that same step: until its block is
    * final and a pass sees it, a quarter of an hour on Ethereum, the home could be finalized and a request that is kept could leave for another
-   * network. What waits keeps its record and the lock until its own chain says so. It takes no hold: an owner's act waits for nothing. On the
-   * operator of another network there is no attempt, and its request alone is over. Like `overWith` it saves nothing: what it gives back is to be
-   * called once that is on disk. Nothing once the home is recovered: the others go on then, and that Safe is left behind.
+   * network. What waits keeps its record and the lock until its own chain says so. It takes no hold: an owner's act waits for nothing. Like `overWith`
+   * it saves nothing: what it gives back is to be called once that is on disk.
    */
-  stoppedWith(acc: AccountState, on: { chainId: number; safe: string }, why: string): (() => void) | null {
-    const a = acc.recoveryAttempt
-    if (!a) {
-      const rec = on.chainId === this.deps.chainId ? acc.guardianRecovery : undefined
-      if (!rec?.home || !rec.challenge || rec.over || !same(rec.safe, on.safe) || isHomeState(rec.state) || rec.state === 'done' || rec.state === 'recovered') return null
-      this.close(rec)
+  private stoppedWith(acc: AccountState, on: { chainId: number; safe: string }, why: string): (() => void) | null {
+    const ends = this.endedBy(acc, on)
+    if (!ends) return null
+    if ('request' in ends) {
+      this.close(ends.request)
       return () => {}
     }
-    if (a.ended || a.decision === 'drop' || this.homeIsDone(acc, a) || ![...a.own, ...a.peers].some((t) => t.chainId === on.chainId && same(t.safe, on.safe))) return null
+    const a = ends.attempt
     this.ends(acc, a, why)
     return () => {
       this.saidEnded(acc, why)
@@ -528,14 +547,20 @@ export class RecoveryAttempts {
   /**
    * RC-27: an owner's stop of `safe` was handed to its operator, and no answer says what became of it. That operator is the one that checks the approval,
    * so whoever has a session and no passkey could end a recovery with this: it ends nothing, and until it is known (`heldBy`) nothing of the attempt
-   * leaves or is finalized, the home included. When the disk fails it is held all the same, until this process ends.
+   * leaves or is finalized, the home included, for HELD_MOST_MS at most. When the disk fails it is held all the same, until this process ends.
    */
   hold(acc: AccountState, on: { chainId: number; safe: string }): void {
     const a = acc.recoveryAttempt
     const p = a?.peers.find((t) => t.chainId === on.chainId && same(t.safe, on.safe))
     if (!a || !p || a.ended || a.decision === 'drop' || this.homeIsDone(acc, a)) return
+    const now = this.now()
+    const since = p.stoppingSince ?? p.stopping
+    const over = since ? now - Date.parse(since) - HELD_MOST_MS : null
+    // Their time is over: it is held until the chain there is read, or was let go.
+    if (over !== null && over >= 0 && (p.stopping || over < HELD_MOST_MS)) return
     const first = !p.stopping
-    p.stopping = new Date(this.now()).toISOString()
+    p.stopping = new Date(now).toISOString()
+    p.stoppingSince = over !== null && over < 0 ? since : p.stopping
     if (first) logErr('[alert]', `recovery on ${acc.accountKey.slice(0, 8)} ${shortAddress(acc.ctx.address)}: an owner stops it on ${netOf(on.chainId)}, or somebody with their session says so, and its operator did not answer. Nothing more is sent or finalized for it until that operator or its chain says what came of it`)
     try {
       this.deps.save(acc)
@@ -544,36 +569,82 @@ export class RecoveryAttempts {
     }
   }
 
-  /** Nothing leaves and nothing is finalized: what became of an owner's stop is not known. Once the home is recovered it ends nothing any more, and holds nothing. */
+  /**
+   * Nothing leaves and nothing is finalized: what became of an owner's stop is not known, or it is and the disk did not take it (`unstored`). Once the
+   * home is recovered it ends nothing any more, and holds nothing.
+   */
   held(acc: AccountState): boolean {
     const a = acc.recoveryAttempt
-    return !!a && !a.ended && a.decision !== 'drop' && a.peers.some((p) => p.stopping) && !this.homeIsDone(acc, a)
+    return !!this.notStored(acc) || (!!a && !a.ended && a.decision !== 'drop' && a.peers.some((p) => p.stopping) && !this.homeIsDone(acc, a))
   }
+
+  /** The holds of which ops was told that they are long, by the attempt, the network and the first stop. */
+  private readonly toldLong = new Set<string>()
 
   /**
    * What became of it, by the chain there, in a final block from after it was asked for. That the request is gone ends the attempt; so does the
-   * operator's own word, before this (`over`). When it still stands in one from after the time that the stop can take, nothing came of it: the attempt goes on.
+   * operator's own word, before this (`over`). When it still stands in one from after the time that the last stop can take, nothing came of it: the
+   * attempt goes on. So it does in one from after HELD_MOST_MS, whenever the last came.
    */
   private async heldBy(acc: AccountState, a: RecoveryAttempt): Promise<void> {
     for (const p of a.peers) {
       const from = p.stopping
       if (!from) continue
-      const until = Date.parse(from) + STOP_LATE_MS
+      const since = Date.parse(p.stoppingSince ?? from)
+      const [last, most] = [Date.parse(from) + STOP_LATE_MS, since + HELD_MOST_MS]
+      const until = Math.min(last, most)
       const late = this.now() >= until
+      const id = `${a.id} ${p.chainId} ${since}`
+      if (this.now() >= since + HELD_TOLD_MS && !this.toldLong.has(id)) {
+        this.toldLong.add(id)
+        logErr('[alert]', `recovery on ${acc.accountKey.slice(0, 8)} ${shortAddress(acc.ctx.address)}: held, more than an hour after the first stop on ${netOf(p.chainId)} that its operator did not answer. It goes on once a final block there, from after ${new Date(until).toISOString()}, still shows the request; another stop moves that time to ${new Date(most).toISOString()} at most: look at that operator`)
+      }
       const s = await this.standsOn(acc, p, a.owner, Math.ceil((late ? until : Date.parse(from)) / 1000))
       if (acc.recoveryAttempt !== a || a.ended || p.stopping !== from) return
       if (s?.at === 'gone') return this.endAttempt(acc, a, isOver([p]))
       if (!s || !late) continue
       this.stored(acc, () => void delete p.stopping)
-      logErr('[alert]', `recovery on ${acc.accountKey.slice(0, 8)} ${shortAddress(acc.ctx.address)}: nothing came of the stop on ${netOf(p.chainId)} in ${STOP_LATE_MS / 60_000} min, by a final block there: it goes on`)
+      logErr('[alert]', `recovery on ${acc.accountKey.slice(0, 8)} ${shortAddress(acc.ctx.address)}: nothing came of the stop on ${netOf(p.chainId)} in ${last <= most ? `${STOP_LATE_MS / 60_000} min` : `the ${HELD_MOST_MS / 3_600_000} hours that it is held at most`}, by a final block there: it goes on`)
     }
   }
 
-  /** The same, stored here. */
+  /**
+   * The owners' stops that the disk did not take, by account. The attempt is held for them, so that nothing of it leaves once the disk is back, and each
+   * pass stores the end again; the others are told of it only then. A process that ends before that has the chain to say it.
+   */
+  private readonly unstored = new Map<string, { id: string; on: { chainId: number; safe: string }; why: string }>()
+
+  private notStored(acc: AccountState) {
+    const kept = this.unstored.get(acc.accountKey)
+    const ends = kept && this.endedBy(acc, kept.on)
+    return ends && ('request' in ends ? ends.request.challenge : ends.attempt.id) === kept!.id ? kept : undefined
+  }
+
+  /** The same, stored here. Of an account where it ends nothing, nothing is written. */
   stopped(acc: AccountState, on: { chainId: number; safe: string }, why: string): void {
+    const ends = this.endedBy(acc, on)
+    if (!ends) return
+    const id = 'request' in ends ? ends.request.challenge! : ends.attempt.id
     let said: (() => void) | null = null
-    this.stored(acc, () => void (said = this.stoppedWith(acc, on, why)))
+    try {
+      this.stored(acc, () => void (said = this.stoppedWith(acc, on, why)))
+    } catch (e) {
+      this.unstored.set(acc.accountKey, { id, on, why })
+      throw e
+    }
+    this.unstored.delete(acc.accountKey)
     ;(said as (() => void) | null)?.()
+  }
+
+  /** The stop that was not stored, once more. */
+  private storeAgain(acc: AccountState): void {
+    const kept = this.notStored(acc)
+    if (!kept) return void this.unstored.delete(acc.accountKey)
+    try {
+      this.stopped(acc, kept.on, kept.why)
+    } catch (e) {
+      logErr(`[guardian-recovery] ${acc.accountKey.slice(0, 8)}: that an owner stopped it is still not stored, tried again in a minute:`, firstLine(e))
+    }
   }
 
   /**
@@ -655,7 +726,7 @@ export class RecoveryAttempts {
   async hereMay(acc: AccountState, rec: RecoveryRecord): Promise<boolean> {
     if (!rec.home || !rec.challenge || this.now() < (this.notBefore.get(rec.challenge) ?? 0)) return false
     // An owner's cancel, the last word and what the chain shows can come while others are asked.
-    const goes = () => acc.guardianRecovery === rec && !rec.over && !rec.free
+    const goes = () => acc.guardianRecovery === rec && !rec.over && !rec.free && !this.held(acc)
     const word = await this.deps.askHome?.(rec.challenge).catch(() => null)
     if (!goes() || word === 'staging') return false
     if (word === 'end' || word === 'drop' || word === 'free') {
@@ -843,6 +914,7 @@ export class RecoveryAttempts {
    * nobody is told to send in the pass that finds the end. A failure of one step leaves the rest for the next pass.
    */
   async run(acc: AccountState): Promise<void> {
+    this.storeAgain(acc)
     if (!this.wants(acc)) return
     const release = this.deps.hold(acc.accountKey)
     if (!release) return
@@ -862,7 +934,8 @@ export class RecoveryAttempts {
       // By its place on the account each time. An owner's cancel and what the chain shows are written with no hold: one that is not on disk leaves a
       // copy of what is, and the object from before says that it ended, which nobody is told.
       const now = acc.recoveryAttempt
-      if (now && this.goesOn(acc, now)) await this.follow(acc, now, all)
+      // That the others were told was said of the one before the awaits, and of no other.
+      if (now && this.goesOn(acc, now)) await this.follow(acc, now, now === at && all)
       // What this pass found over is told in it.
       const last = acc.recoveryAttempt
       if (last?.ended && !ended) await this.settle(acc, last)

@@ -187,26 +187,30 @@ which can then do everything the first passkey did.
   each may cost at most ten times that day's budget (0.05 ETH). One that is refused is an alert to ops. Later ones that
   day go as any other send, so that no account can spend for all the others by asking and cancelling: a request waits
   for days, and the next day is in time. Once that ledger has taken 0.05 ETH in a day, only the first of each Safe is on
-  it. No limit of what others spent refuses a first one: ops is told when the ledger passes the day's budget, and at each
-  doubling.
+  it. No limit of what others spent refuses a first one: ops is told when the ledger passes the day's budget, at each
+  doubling, and when it reaches those 0.05 ETH.
 - **RC-27** Until the home finalizes, an owner's act on any target ends the attempt: a cancel, a close (RC-28), or a
-  change of the file that leaves its request impossible to send. One made through Mamoru ends it in the same step, before
-  its block is final, also when nobody knows yet whether it ran. When the operator of another network does not answer
-  whether it took one, nobody has checked who approved it: the attempt is held, not ended. Nothing of it is sent or
-  finalized, the home included, until that operator says so, or its chain does in a final block from after the approval;
-  a request that still waits there 15 minutes later was not stopped, and the attempt goes on. Mamoru sends and finalizes nothing more for it on any network, except to
-  close a request (RC-28), and offers the cancels that are left. Each Safe with a request waiting on chain keeps its
-  lock until that request is cancelled or finalized; the others are free. A waiting request can still be finalized by
-  anyone, and the screen says so. Mamoru does not take an ended attempt up again: a person with no signer who still
-  wants the home's request to finish uses the static page (RC-51), and the states follow from the chain (RC-31). Once
-  the home finalized, such a target is left behind (RC-37) and the others go on.
+  change of the file that leaves its request impossible to send. One made through Mamoru ends it in the same step,
+  before its block is final, also when nobody knows yet whether it ran. When the operator of another network does not
+  answer whether it took one, nobody has checked who approved it: the attempt is held, not ended. Nothing of it is
+  sent or finalized, the home included, until that operator says so, or its chain does in a final block from after the
+  approval; a request that still waits there 15 minutes later was not stopped, and the attempt goes on. Each such
+  approval starts the 15 minutes again, and the hold ends two hours after the first all the same, for as long again at
+  least: a session with no signer cannot stop a recovery by asking. The home is finalized only once that chain was
+  read (RC-30), so nothing is lost by going on. Of an attempt that ended, Mamoru sends and finalizes nothing more on
+  any network, except to close a request (RC-28), and offers the cancels that are left. Each Safe with a request
+  waiting on chain keeps its lock until that request is cancelled or finalized; the others are free. A waiting request
+  can still be finalized by anyone, and the screen says so. Mamoru does not take an ended attempt up again: a person
+  with no signer who still wants the home's request to finish uses the static page (RC-51), and the states follow from
+  the chain (RC-31). Once the home finalized, such a target is left behind (RC-37) and the others go on.
 - **RC-28** A signed request that never landed stays valid until its nonce moves, even if the file is removed and set
-  up again. While one exists the attempt stays visible, the lock covers that Safe only, and the app offers to close it:
-  the relayer sends the kept request and the owner's cancel in one transaction, under the same rule as a cancel
-  (RC-26). When somebody sent that request first, its call fails and the cancel takes out what waits; the cancel itself
-  has to run, or nothing of it does. From the owner's signature on, Mamoru never sends that request by itself: if the
-  close does not land, the owner closes it again. If the file is no longer a guardian of that Safe, the kept request is deleted and the lock released; the
-  file stays on the account's list for good (RC-14), whatever becomes of the nonce.
+  up again. While one exists the attempt stays visible, the lock covers that Safe only, and the app offers to close
+  it: the relayer sends the kept request and the owner's cancel in one transaction, under the same rule as a cancel
+  (RC-26). When somebody sent that request first, its call fails and the cancel takes out what waits, also one that
+  another guardian of the account started, and the app says so; the cancel itself has to run, or nothing of it does.
+  From the owner's signature on, Mamoru never sends that request by itself: if the close does not land, the owner
+  closes it again. If the file is no longer a guardian of that Safe, the kept request is deleted and the lock
+  released; the file stays on the account's list for good (RC-14), whatever becomes of the nonce.
 
 ### Finishing
 

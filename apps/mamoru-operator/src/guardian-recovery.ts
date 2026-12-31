@@ -719,7 +719,7 @@ export class GuardianRecoveryRelay {
       module,
       guardian,
       recoveryNonce,
-      request: (guardians) => recoveryRequestCall({ chainId: rec.chainId, safe: getAddress(rec.safe), newOwners: [getAddress(rec.owner)], nonce: recoveryNonce, guardian, signature: rec.kept as Hex, guardians, module, registry: this.deps.registry }),
+      request: (guardians) => ({ ...recoveryRequestCall({ chainId: rec.chainId, safe: getAddress(rec.safe), newOwners: [getAddress(rec.owner)], nonce: recoveryNonce, guardian, signature: rec.kept as Hex, guardians, module, registry: this.deps.registry }), mayFail: true }),
     }
   }
 

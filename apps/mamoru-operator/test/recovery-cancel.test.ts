@@ -5,7 +5,8 @@ import { address, monadRegistry, safeAbi } from '@mamoru/registry'
 import { cancelRecoveryTx, RECOVERY_MODULE, socialRecoveryModuleAbi } from '@mamoru/account/guardian'
 import { recoveryPasskeyOwner, recoveryRequestSigner } from '@mamoru/account/guardian/recovery'
 import type { SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
-import { NOT_THERE_AGAIN_MS, STOP_LATE_MS } from '../src/recovery-attempt.ts'
+import { HELD_MOST_MS, HELD_TOLD_MS, NOT_THERE_AGAIN_MS, STOP_LATE_MS } from '../src/recovery-attempt.ts'
+import { execCall } from '../src/approver.ts'
 import type { GuardianToSign } from '../src/guardian.ts'
 import { HttpError } from '../src/operator.ts'
 import { sign } from './owner-world.ts'
@@ -261,6 +262,12 @@ describe('one that was signed and never landed is closed (RC-28)', () => {
     const p = await y.baseOp.op.prepareCancelRecovery(ctx, { chainId: 1 })
     const e = (await quietly(() => y.baseOp.op.submitCancelRecovery(ctx, { chainId: 1, ...sign(p as never, passkey) }).catch((x) => x))) as { status: number; code: string; message: string }
     expect([e.status, e.code, e.message]).toEqual([503, 'BRIDGE_GAS_HIGH', expect.stringContaining('gas is too high right now')])
+  })
+
+  test('another call before what the Safe runs stops it when it fails; only the request of a close may', () => {
+    const before = { to: RECOVERY_MODULE as Address, data: '0x5a01' as Hex }
+    const calls = (b: Parameters<typeof execCall>[4]) => callsOf(execCall(HOME, '0x5a02', null, monadRegistry, b) as never).map((c) => [c.target, c.allowFailure])
+    expect([calls(before), calls({ ...before, mayFail: true })]).toEqual([[[RECOVERY_MODULE, false], [HOME, false]], [[RECOVERY_MODULE, true], [HOME, false]]])
   })
 
   test('it is about the module that it was signed for, also when another one is on since', async () => {
@@ -606,6 +613,93 @@ describe("an owner's act ends the attempt in the same step (RC-27)", () => {
     expect(held(w)).toBe(false)
   })
 
+  /** What a pass says to ops of a hold: that it is long, and that it is over. */
+  const long = (l: string) => l.includes('held, more than an hour after the first stop on Monad')
+  const letGo = (l: string) => l.includes('nothing came of the stop on Monad')
+
+  test('asked for again and again it is held for two hours and no more, by a final block; ops hears of it once more after the first one', async () => {
+    const { w } = await started()
+    later(w, WEEK + 60)
+    const sent = w.sent()
+    const alerts: string[][] = []
+    const stops = async () => {
+      w.line.down = false
+      await unheard(w, 'down', second)
+    }
+    // Every ten minutes, so the last one is never late.
+    for (let at = 0; at < HELD_MOST_MS / 60_000; at += 10) {
+      await stops()
+      expect([at, held(w), word(w), w.sent()]).toEqual([at, true, 'staging', sent])
+      later(w, at === 110 ? 9 * MIN : 10 * MIN)
+      alerts.push(await pass(w))
+    }
+    expect([alerts.flat().filter(long).length, alerts.findIndex((a) => a.some(long)), alerts.flat().filter(letGo)]).toEqual([1, HELD_TOLD_MS / 600_000 - 1, []])
+    expect([held(w), w.sent()]).toEqual([true, sent])
+    // Its time is over, and one more does not move it; the last final block of Monad says nothing of after it yet.
+    later(w, 2 * MIN, ['base', 'eth'])
+    await stops()
+    await pass(w)
+    expect([held(w), w.sent()]).toEqual([true, sent])
+    w.monad.settle()
+    const last = await pass(w, ['base'])
+    expect([last.filter((l) => letGo(l) && l.includes('the 2 hours that it is held at most')).length, last.filter(long), held(w), word(w), w.sent()[0]]).toEqual([1, [], false, 'send', sent[0]! + 1])
+  })
+
+  test('the two hours are of the first stop, also when it was let go between two; for as long after them no other holds it, and then one does', async () => {
+    const { w } = await started()
+    const stopping = () => w.baseOp.acc.recoveryAttempt!.peers[0]!
+    const stops = async (first = false) => {
+      w.line.down = false
+      const err = spyOn(console, 'error')
+      await unheard(w, 'down', second)
+      err.mockRestore()
+      w.line.down = false
+      return [held(w), (stopping().stoppingSince === stopping().stopping) === first]
+    }
+    expect(await stops(true)).toEqual([true, true])
+    later(w, 16 * MIN)
+    expect([(await pass(w, ['base'])).filter(letGo).length, held(w)]).toEqual([1, false])
+    // Ten minutes before the end: it is not held for its own fifteen.
+    later(w, 94 * MIN)
+    expect(await stops()).toEqual([true, true])
+    later(w, 9 * MIN)
+    await pass(w, ['base'])
+    expect(held(w)).toBe(true)
+    later(w, 2 * MIN)
+    const alerts = await pass(w, ['base'])
+    expect([alerts.filter(letGo).length, held(w), word(w)]).toEqual([1, false, 'send'])
+    for (const minutes of [0, 60, 58]) {
+      later(w, minutes * MIN)
+      expect([minutes, (await stops())[0], word(w)]).toEqual([minutes, false, 'send'])
+    }
+    later(w, 2 * MIN)
+    expect(await stops(true)).toEqual([true, true])
+    // Kept by a version that had no first one: the one it has is.
+    const { w: x } = await started()
+    await unheard(x, 'down', second)
+    const p = x.baseOp.acc.recoveryAttempt!.peers[0]!
+    const { stopping: was } = p
+    delete p.stoppingSince
+    later(x, 5 * MIN)
+    x.line.down = false
+    await unheard(x, 'down', second)
+    expect([p.stoppingSince, p.stopping! > was!] as unknown[]).toEqual([was, true])
+  })
+
+  test('a 200 with nothing in it, or of something else, is no answer: it is held, and the word of the operator of Monad ends it', async () => {
+    for (const says of ['', '{}', '{"state":"done","chainId":143}', '<html>']) {
+      const { w } = await started()
+      later(w, WEEK + 60)
+      const sent = w.sent()
+      const p = await w.baseOp.op.prepareCancelRecovery(ctx, { chainId: 143 })
+      w.line.says.set('cancel', says)
+      expect([says, await said(w.baseOp.op.submitCancelRecovery(ctx, { chainId: 143, ...sign(p as never, passkey) }))]).toEqual([says, '503 GUARDIAN_UNKNOWN'])
+      expect([says, over(w), held(w), word(w)]).toEqual([says, [undefined, false, false, true], true, 'staging'])
+      await pass(w, ['base'])
+      expect([says, over(w), w.sent().slice(0, 2)]).toEqual([says, ['its request on Monad is over', true, true, true], sent.slice(0, 2)])
+    }
+  })
+
   test('one of an owner whose answer was lost ends it once the operator of Monad says so, or its chain does; nothing leaves until then', async () => {
     // It took it, and it says so of its own request; or it does not know either if it ran.
     for (const how of ['lost', 'late'] as const) {
@@ -848,7 +942,7 @@ describe("an owner's act ends the attempt in the same step (RC-27)", () => {
     expect([w.sent(), over(w)]).toEqual([[0, 1, 0], ['an owner cancelled it on Ethereum', true, true, true]])
   })
 
-  test('a disk that is full undoes no cancel: it is said to ops, and found out once it is final', async () => {
+  test('a disk that is full undoes no cancel: it is said to ops, and the next pass that can stores that it ended', async () => {
     const { w } = await started()
     const p = await w.baseOp.op.prepareCancelRecovery(ctx, { chainId: 1 })
     w.baseOp.disk.full = true
@@ -861,7 +955,78 @@ describe("an owner's act ends the attempt in the same step (RC-27)", () => {
     w.baseOp.disk.full = false
     expect(over(w)[0]).toBeUndefined()
     await goesFinal(w)
-    expect(over(w)[0]).toBe('its request on Ethereum is over')
+    expect(over(w)[0]).toBe('an owner cancelled it on Ethereum')
+  })
+
+  test('until that is stored nothing of it leaves or is finalized, and nobody is told; a disk that comes back does not let go of what is kept', async () => {
+    const { w } = await started((x) => void (x.eth.n.sends = 'refused'))
+    w.eth.n.sends = 'mined'
+    expect([record(w, 'eth')!.kept !== undefined, record(w, 'eth')!.txHash]).toEqual([true, undefined])
+    const p = await w.baseOp.op.prepareCancelRecovery(ctx, {})
+    w.baseOp.disk.full = true
+    expect(await said(w.baseOp.op.submitCancelRecovery(ctx, sign(p as never, passkey)))).toBe('OK')
+    const sent = w.sent()
+    for (let i = 0; i < 3; i++) (later(w, 60 * MIN, []), await pass(w))
+    expect([over(w), word(w), w.sent()]).toEqual([[undefined, false, false, false], 'staging', sent])
+    // Ethereum's is due, and the disk takes what is written from here on.
+    const attempts = (w.baseOp.op as unknown as { recoveryAttempts(): { storeAgain(acc: object): void } }).recoveryAttempts()
+    const again = spyOn(attempts, 'storeAgain').mockImplementationOnce(() => {})
+    w.baseOp.disk.full = false
+    await pass(w, ['base'])
+    expect([again.mock.calls.length, over(w), w.sent()]).toEqual([1, [undefined, false, false, false], sent])
+    await pass(w, ['base'])
+    expect([over(w), w.sent()]).toEqual([['an owner cancelled it on Base', true, true, true], sent])
+    // On the operator of Monad, where its request is alone.
+    const { w: x } = await started()
+    const q = await x.monadOp.op.prepareCancelRecovery(monadCtx, {})
+    x.monadOp.disk.full = true
+    expect(await said(x.monadOp.op.submitCancelRecovery(monadCtx, sign(q as never, passkey)))).toBe('OK')
+    x.monadOp.disk.full = false
+    expect(record(x, 'monad')!.over).toBeUndefined()
+    delete record(x, 'monad')!.kept
+    await pass(x, ['monad'])
+    expect(record(x, 'monad')!.over).toBeDefined()
+    // Of another attempt it says nothing.
+    const { w: y } = await started()
+    await notStored(y)
+    expect(word(y)).toBe('staging')
+    y.baseOp.acc.recoveryAttempt!.id = 'another'
+    for (const net of ['base', 'eth'] as const) record(y, net)!.challenge = 'another'
+    expect(word(y)).toBe('send')
+  })
+
+  test('of an account where it ends no attempt nothing is stored, and ops is told of none', async () => {
+    // Another recovery method started that one.
+    const w = world()
+    w.eth.mine({ nonce: 1n, request: { newOwners: [K3], executeAfter: w.eth.n.now + BigInt(WEEK) } })
+    const p = await w.baseOp.op.prepareCancelRecovery(ctx, { chainId: 1 })
+    const { saves } = w.baseOp.disk
+    w.baseOp.disk.full = true
+    const err = spyOn(console, 'error').mockImplementation(() => {})
+    const log = spyOn(console, 'log').mockImplementation(() => {})
+    const { state } = await ok(w.baseOp.op.submitCancelRecovery(ctx, { chainId: 1, ...sign(p as never, passkey) }))
+    const alerts = err.mock.calls.flat().map(String).filter((l) => l.includes('[alert]'))
+    ;(err.mockRestore(), log.mockRestore())
+    expect([state, w.eth.n.request, alerts, w.baseOp.disk.saves - saves]).toEqual(['done', null, [], 0])
+  })
+
+  test('that the others were told is of the attempt that was asked about: with another in its place since, the home waits until they are', async () => {
+    const { w } = await started((x) => void (x.base.n.sends = 'refused'))
+    w.base.n.sends = 'mined'
+    later(w, 60 * MIN)
+    const peer = w.baseOp.op.cfg.remotePeers![143]! as unknown as { recoveryStands(...a: unknown[]): Promise<unknown> }
+    const { recoveryStands } = peer
+    let there: unknown[] = []
+    peer.recoveryStands = async (...a) => {
+      const was = w.baseOp.acc.recoveryAttempt!
+      if (!there.length) w.baseOp.acc.recoveryAttempt = { ...structuredClone(was), peers: was.peers.map(({ told: _, ...p }) => p) }
+      there = [was, w.baseOp.acc.recoveryAttempt]
+      return recoveryStands.apply(peer, a)
+    }
+    await pass(w, ['base'])
+    expect([there[0] === there[1], w.sent()[0], w.baseOp.acc.recoveryAttempt!.peers[0]!.told]).toEqual([false, 0, undefined])
+    await pass(w, ['base'])
+    expect([w.sent()[0], w.baseOp.acc.recoveryAttempt!.peers[0]!.told]).toEqual([1, true])
   })
 
   /** An owner cancels on Ethereum and that is not on disk: a pass that is at work by then holds what the account had before. */
@@ -894,9 +1059,9 @@ describe("an owner's act ends the attempt in the same step (RC-27)", () => {
       if (at === 'recoveryDecide') delete w.baseOp.acc.recoveryAttempt!.peers[0]!.told
       await pass(w, ['base'])
       expect([at, cancelled, words.includes('end'), over(w)]).toEqual([at, true, false, [undefined, false, false, false]])
-      // By its chain it is over, once that is final: then all of them are told.
+      // The next pass stores it: then all of them are told.
       await goesFinal(w)
-      expect([at, words.at(-1), over(w)[0], over(w)[3]]).toEqual([at, 'end', 'its request on Ethereum is over', true])
+      expect([at, words.at(-1), over(w)[0], over(w)[3]]).toEqual([at, 'end', 'an owner cancelled it on Ethereum', true])
     }
   })
 
@@ -1026,6 +1191,10 @@ describe('a close that goes out while something else looks at the record (RC-28)
       w.eth.n.sends = 'pool'
       expect(await closes(w, 'eth')).toBe('503 GUARDIAN_UNKNOWN')
       expect([await said(release(w)), record(w, 'eth') === rec]).toEqual(['409 RECOVERY_IN_FLIGHT', true])
+      // Nor one that waits for the decision.
+      rec.state = 'staged'
+      expect([await said(release(w)), record(w, 'eth') === rec]).toEqual(['409 RECOVERY_IN_FLIGHT', true])
+      rec.state = 'sending'
       // Not read is not gone.
       const asked = w.eth.client.getTransactionReceipt
       w.eth.client.getTransactionReceipt = (async () => Promise.reject(new Error('HTTP 503'))) as never
@@ -1036,12 +1205,12 @@ describe('a close that goes out while something else looks at the record (RC-28)
       expect([await quietly(() => release(w)), record(w, 'eth')]).toEqual([{ released: ['sending'], kept: null }, undefined])
     }
     // Its module and its owners say what became of one that is there: a node that has dropped its receipt keeps nobody locked.
-    for (const state of ['waiting', 'taken'] as const) {
+    for (const state of ['waiting', 'taken', 'sending'] as const) {
       const { w } = await started()
       const rec = record(w, 'eth')!
       expect(rec.txHash).toBeDefined()
       w.eth.mine({ nonce: 1n, request: null })
-      rec.state = state
+      Object.assign(rec, { state, onChain: true })
       w.eth.client.getTransactionReceipt = (async () => Promise.reject(new Error('HTTP 503'))) as never
       expect([state, await said(release(w)), record(w, 'eth')]).toEqual([state, 'OK', undefined])
     }

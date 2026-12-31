@@ -99,11 +99,11 @@ export async function signerSeen(client: Pick<PublicClient, 'getCode'>, signer: 
 /**
  * execTransaction from the relayer as an eth_call: `to`/`data` to ask, and what the answer says. With `create`, the signer's
  * proxy is created first inside the same call, so a whole approval is simulated before anything is paid. `before`: what runs right before
- * it in the same transaction, which goes on when that call fails: what the Safe runs then says if there is still something to do. With no
- * `create`, `to`/`data` are then what the relayer sends.
+ * it in the same transaction, and stops it when it fails, unless it `mayFail`: what the Safe runs then says if there is still something to do.
+ * With no `create`, `to`/`data` are then what the relayer sends.
  */
-export function execCall(safe: Address, data: Hex, create: ApprovingSigner | null, registry: Registry, before?: { to: Address; data: Hex }): { to: Address; data: Hex; ok: (answer: Hex | undefined) => boolean } {
-  const calls = [...(create ? [createSignerCall(create.webauthn, registry)] : []), ...(before ? [{ ...before, mayFail: true as const }] : []), { to: safe, data }]
+export function execCall(safe: Address, data: Hex, create: ApprovingSigner | null, registry: Registry, before?: { to: Address; data: Hex; mayFail?: true }): { to: Address; data: Hex; ok: (answer: Hex | undefined) => boolean } {
+  const calls = [...(create ? [createSignerCall(create.webauthn, registry)] : []), ...(before ? [before] : []), { to: safe, data }]
   const wrapped = calls.length > 1 ? inOneCall(calls, registry) : null
   return {
     to: wrapped?.to ?? safe,

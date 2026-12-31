@@ -55,6 +55,7 @@ import { guardiansThatCount } from '@mamoru/account/security'
 import type { TeamSafeReads } from './team-safe.ts'
 import { within } from './recovery-witnesses.ts'
 import { BackupOwnerRefusal, executed } from './backup-owner.ts'
+import { logErr, shortAddress } from './metrics.ts'
 
 /** keccak256("fallback_manager.handler.address"): where a Safe keeps its fallback handler. */
 export const SAFE_FALLBACK_HANDLER_SLOT = '0x6c9a6c4a39284e37ed1cf53d337577d14212a4870fb976a4366c693b939918d5' as Hex
@@ -116,6 +117,12 @@ function spent(e: unknown): never {
   return refuse(known ? (status as number) : 502, known ? (code as string) : 'GUARDIAN_SEND_FAILED', `${why}. This was not sent, and the approval is used up: approve again`)
 }
 
+/** What pays for a send said no before anything was signed, and says why: trying again now would only get the same. */
+const refusedToPay = (e: unknown): boolean => String((e as { code?: unknown } | null)?.code).startsWith('BRIDGE_')
+
+/** RC-26: what an owner signed to stop a recovery never left, with no refusal that says why: ops is told. Whoever refuses one tells ops itself. */
+const notStopped = (safe: Address, chainId: number, what: string, e: unknown): void => logErr(`[alert] ${what} on ${shortAddress(safe)} chain ${chainId} was not sent, and its owner has to approve it again:`, e)
+
 /** otto/mamoru#594: 'remove' revokes the recovery file on the module, signed by the passkey. */
 /**
  * otto/mamoru#613: most gas a change of the guardians may take on Ethereum, with the 30 % the relayer adds to the estimate. On a fork the
@@ -129,7 +136,7 @@ export type GuardianAction = 'setup' | 'cancel' | 'remove' | 'close'
 export type GuardianPhase = 'prepare' | 'submit' | `${'remove' | 'cancel' | 'close'}${'/prepare' | ''}`
 
 /** A recovery that the file signed and that never landed: on which module and with which of its nonces, and the call that asks for it. */
-export type Closing = { /** The attempt it is of (`RecoveryRecord.challenge`): what a close was prepared for is not sent for another one. */ challenge: string; module: Address; recoveryNonce: bigint; guardian: Address; request: (guardians: readonly Address[]) => { to: Address; data: Hex } }
+export type Closing = { /** The attempt it is of (`RecoveryRecord.challenge`): what a close was prepared for is not sent for another one. */ challenge: string; module: Address; recoveryNonce: bigint; guardian: Address; /** It goes right before the cancel. One that somebody sent first fails, and the cancel runs all the same. */ request: (guardians: readonly Address[]) => { to: Address; data: Hex; mayFail: true } }
 
 /**
  * A setup prepare body (from the Worker): the file's address, its signed challenge, the nonce and time the Worker issued.
@@ -782,11 +789,13 @@ export class GuardianRelay {
     }
     let sent: { hash: Hex; receipt: TransactionReceipt } | null = null
     let hash: Hex | undefined
+    let signed = false
     let refused: { why: unknown } | null = null
     const over = new AbortController()
     try {
       const { to, data } = execCall(account.safe, exec, null, this.deps.registry, before())
       sent = await this.deps.send({ to, data }, (h) => {
+        signed = true
         try {
           // The way back that stays is the last thing asked: the team's Safe can stop being one while this was simulated or waited for its turn.
           if (action === 'remove') this.stillRecovers(account, now, held.guardian!)
@@ -806,10 +815,10 @@ export class GuardianRelay {
       hash = sent.hash
     } catch (e) {
       if (refused) spent((refused as { why: unknown }).why)
-      // What pays for it said no, and why: trying again now would only get the same.
-      if (stops && !hash && String((e as { code?: unknown } | null)?.code).startsWith('BRIDGE_')) spent(e)
+      if (stops && !signed && refusedToPay(e)) spent(e)
+      if (stops && !signed) notStopped(account.safe, this.deps.chainId, `the ${action} of a recovery`, e)
       // A send that errored may still have landed: the chain decides.
-      console.error(`[guardian] ${account.accountKey.slice(0, 8)} ${action} send:`, e instanceof Error ? e.message.split('\n')[0] : String(e))
+      else console.error(`[guardian] ${account.accountKey.slice(0, 8)} ${action} send:`, e instanceof Error ? e.message.split('\n')[0] : String(e))
     }
     // On every module: of a cancel, also for the request that waits on another one.
     const read = await this.read(account.safe)
@@ -969,7 +978,7 @@ export class GuardianRelay {
   }
 
   /** execTransaction must return true when the relayer calls it now; a revert or false refuses before anything is paid. */
-  private async simulate(safe: Address, data: Hex, create: ApprovingSigner | null, before?: { to: Address; data: Hex }): Promise<void> {
+  private async simulate(safe: Address, data: Hex, create: ApprovingSigner | null, before?: ReturnType<Closing['request']>): Promise<void> {
     let ok = false
     try {
       const ask = execCall(safe, data, create, this.deps.registry, before)
@@ -983,7 +992,9 @@ export class GuardianRelay {
   /** otto/mamoru#613: the approving passkey's proxy, before the transaction it signs. It changes nothing on the Safe. */
   private async createSigner(signer: ApprovingSigner, stop?: { safe: Address; makes: true }): Promise<void> {
     const sent = await this.deps.send(createSignerTx(signer, this.deps.registry), undefined, undefined, stop).catch((e) => {
-      console.error('[guardian] createSigner:', e instanceof Error ? e.message.split('\n')[0] : String(e))
+      if (refusedToPay(e)) throw e
+      if (stop) notStopped(stop.safe, this.deps.chainId, 'the signer that stops a recovery', e)
+      else console.error('[guardian] createSigner:', e instanceof Error ? e.message.split('\n')[0] : String(e))
       return null
     })
     if (sent?.receipt.status !== 'success') refuse(502, 'SIGNER_CREATE_FAILED', 'your passkey could not be made ready on this network')

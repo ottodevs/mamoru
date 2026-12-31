@@ -187,7 +187,7 @@ type Port = { client: PublicClient; send: (tx: { to: Address; data: Hex }, onSig
 /** The two operators over three networks, made up or forked: the one of Base, which sends on Ethereum too, and the one of Monad. */
 export function operators(nets: { base: Port; eth: Port; monad: Port }, home: AccountContext, there: AccountContext, o: Opts = {}) {
   const flags = { base: true, monad: true }
-  const line = { down: false, /** Answers that never arrive, by the last part of their route. */ lost: new Set<string>(), asked: [] as string[] }
+  const line = { down: false, /** Answers that never arrive, by the last part of their route. */ lost: new Set<string>(), /** A 200 with this instead of its answer, by the same. */ says: new Map<string, string>(), asked: [] as string[] }
   const operator = (net: Port, c: AccountContext, over: Partial<OperatorConfig>, on: () => boolean) => {
     const acc: AccountState = { accountKey: c.accountKey, ctx: c, trusted: true, active: false, grants: [], revoked: [], managedTokenIds: [], depositsAfter: '0', historyFromBlock: '0', epoch: 0, ops: [], seq: 0 }
     const state = { accounts: { [c.accountKey]: acc } as Record<string, AccountState> }
@@ -217,7 +217,7 @@ export function operators(nets: { base: Port; eth: Port; monad: Port }, home: Ac
     if (line.down) throw new Error('ECONNREFUSED')
     const res = await fetch(url, init)
     if (line.lost.has(route)) throw new Error('timeout')
-    return res
+    return line.says.has(route) ? new Response(line.says.get(route)) : res
   }
   const base = operator(nets.base, home, { recoversEverySafe: o.every ?? true, ...reader('monad'), remotePeers: { 143: new RemotePeer(143, serve(monad.op), SECRET, between) } }, () => flags.base)
   base.op.siblingBackup = {

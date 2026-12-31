@@ -244,7 +244,7 @@ export const STOP_MOST_WEI = 10n * DAILY_BUDGET_WEI
  * What that ledger takes in one day for all accounts before only the first of each Safe is on it, and the second and third go as any other send: 0.05
  * ETH, as much as the dearest one may cost. At the gas ceiling of the other sends that is about 70 of them, so only a very dear day or somebody who
  * asks and cancels on purpose gets there. The first of a Safe is never refused for what others spent. Ops is told when the day's budget is passed on
- * it, and at each doubling.
+ * it, at each doubling, and when this is reached.
  */
 export const STOPS_DAY_WEI = STOP_MOST_WEI
 /** How long one waits in all for others that are being sent. The Worker waits 90 s for the whole answer, with a signer made first and both mined. */
@@ -783,16 +783,20 @@ export class BridgeOut {
     this.save()
   }
 
-  /** Ops is told when that ledger passes the day's budget of everything else, and at each double, once each: nothing but the relayer's balance ends it. */
+  /**
+   * Ops is told when that ledger passes the day's budget of everything else, at each double, and when it reaches STOPS_DAY_WEI, where who is on it
+   * changes, once each: nothing but the relayer's balance ends it.
+   */
   private tellStops(day: string): void {
     const all = this.allStopsOn(day)
     const told = this.journal.stops?.told ?? 0
-    let passed = 0
+    const full = all >= STOPS_DAY_WEI
+    let passed = full ? 1 : 0
     for (let at = DAILY_BUDGET_WEI; all > at; at *= 2n) passed++
     if (passed <= told) return
     this.journal.stops!.told = passed
     this.save()
-    logErr(`[alert] what stops recoveries on Ethereum took ${formatEther(all)} ETH today (${day}), more than the day's budget of everything else (${formatEther(DAILY_BUDGET_WEI)}); told again at the double${all >= STOPS_DAY_WEI ? '. From now on only the first of each Safe is on that ledger' : ''}:`, `${Object.keys(this.journal.stops!.safes).length} Safes`)
+    logErr(`[alert] what stops recoveries on Ethereum took ${formatEther(all)} ETH today (${day}), more than the day's budget of everything else (${formatEther(DAILY_BUDGET_WEI)}); told again at the double${full ? `. From ${formatEther(STOPS_DAY_WEI)} ETH on only the first of each Safe is on that ledger` : ''}:`, `${Object.keys(this.journal.stops!.safes).length} Safes`)
   }
 
   /** The Ethereum side of the account: the Base context, chain id 1. Same address, or refused. */

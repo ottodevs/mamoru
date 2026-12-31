@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, spyOn, test } from 'bun:test'
 import { decodeFunctionData, encodeFunctionResult, getAddress, keccak256, pad, stringToHex, toHex, zeroAddress, type Hex, type PublicClient, type TransactionReceipt } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { AccountContext, Address, OwnerSignature } from '@mamoru/domain'
@@ -559,6 +559,46 @@ describe('recovery file as guardian, operator relay (#512)', () => {
         }
     } finally {
       console.error = error
+    }
+  })
+
+  test('RC-26: ops is told when what stops a recovery never left, for whatever reason that nobody gave; and its owner is told why when what pays for it gives one', async () => {
+    const err = spyOn(console, 'error').mockImplementation(() => {})
+    const alerts = () => err.mock.calls.map((c) => c.map(String).join(' ')).filter((l) => l.startsWith('[alert]'))
+    try {
+      for (const [action, o, told] of [
+        ['cancel', { ...waits, sendFails: 'before' }, 1],
+        // Signed: it can be there, and that is for its chain to say.
+        ['cancel', { ...waits, sendFails: 'lost' }, 0],
+        ['setup', { sendFails: 'before' }, 0],
+      ] as const) {
+        err.mockClear()
+        const w = world(o)
+        const p = action === 'cancel' ? await w.relay.prepareCancel(account) : await w.relay.prepareSetup(account, await proofFor())
+        const code = await refusal(w.relay.submit(account, action, assertion(passkey, p.safeTxHash, p.prepareId)))
+        expect([action, o.sendFails, code, alerts().length]).toEqual([action, o.sendFails, o.sendFails === 'lost' ? 'GUARDIAN_UNKNOWN' : 'GUARDIAN_SEND_FAILED', told])
+        if (told) expect(alerts()[0]).toMatch(/the cancel of a recovery on 0x.+ chain 8453 was not sent, and its owner has to approve it again: .*provider refused/)
+      }
+      // The signer of its passkey first.
+      const dear = () => new HttpError(503, 'BRIDGE_GAS_HIGH', 'Ethereum gas is too high right now, try later')
+      for (const [action, why, code, told] of [
+        ['cancel', () => new Error('provider refused'), 'SIGNER_CREATE_FAILED', 1],
+        // Whoever refuses it says so to ops.
+        ['cancel', dear, 'BRIDGE_GAS_HIGH', 0],
+        ['setup', dear, 'BRIDGE_GAS_HIGH', 0],
+        ['setup', () => new Error('provider refused'), 'SIGNER_CREATE_FAILED', 0],
+      ] as const) {
+        err.mockClear()
+        const w = world({ ...(action === 'cancel' ? waits : {}), owners: [SIGNER, theirProxy] })
+        ;(w.relay as unknown as { deps: { send: () => Promise<unknown> } }).deps.send = () => Promise.reject(why())
+        const a = creates(w, 'real')
+        const p = action === 'cancel' ? await w.relay.prepareCancel(a) : await w.relay.prepareSetup(a, await proofFor())
+        const e = await w.relay.submit(a, action, assertion(other, p.safeTxHash, p.prepareId)).then(() => null, (x: BackupOwnerRefusal) => x)
+        expect([action, e?.code, alerts().length]).toEqual([action, code, told])
+        if (code === 'BRIDGE_GAS_HIGH') expect(e?.message).toBe('Ethereum gas is too high right now, try later. This was not sent, and the approval is used up: approve again')
+      }
+    } finally {
+      err.mockRestore()
     }
   })
 
