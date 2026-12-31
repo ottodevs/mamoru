@@ -1087,41 +1087,67 @@ describe('taking it off', () => {
     expect([await code(asks(w, {}, STRANGER)), await code(asks(w, {}, FILE))]).toEqual([OK, LAST])
   })
 
-  test('with the home not read nobody knows whether it is the last one: with one signer there, try again; with two it goes', async () => {
+  test('with the home not read nobody knows whether it is the last one, whoever stays beside it: with one signer there, try again; with two it goes', async () => {
     for (const [net, at] of THERE)
-      for (const [home, held, goes] of [[[], [FILE], FILE], [[FILE], [TEAM], TEAM], [[FILE], [FILE], FILE]] as [Address[], Address[], Address][]) {
+      for (const [home, held, goes] of [[[], [FILE], FILE], [[FILE], [TEAM], TEAM], [[FILE], [FILE], FILE], [[FILE], [FILE, Y], FILE], [[FILE], [Y, FILE], Y], [[FILE], [FILE, TEAM], FILE], [[FILE], [FILE, TEAM], TEAM], [[FILE, TEAM], [FILE, TEAM], FILE]] as [Address[], Address[], Address][]) {
         const w = last({ on: { home, [net]: held } }, net)
         const real = w.chains.home.client.getCode
         // Of the home alone: what the team's Safe is on Base is still read.
         const says = (of: World, answer: () => Promise<undefined>) => void (of.chains.home.client.getCode = (async (a: Parameters<typeof real>[0]) => (isAddressEqual(a.address, HOME) ? answer() : real(a))) as never)
         const [down, up] = [() => says(w, () => Promise.reject(new Error('HTTP 503'))), () => void (w.chains.home.client.getCode = real)]
         const why = (p: Promise<unknown>) => p.then(() => 'OK', (e: HttpError) => `${e.status} ${e.code}: ${e.message}`)
-        const UNREAD = '503 GUARDIAN_READ_UNAVAILABLE: your Safe on Base could not be read just now: nothing was sent, try again in a minute'
+        const UNREAD = '503 GUARDIAN_READ_UNAVAILABLE: your Safe on Base could not be read just now: nothing changed, try again in a minute'
         down()
         expect([net, await why(asks(w, at, goes))]).toEqual([net, UNREAD])
         // Nor is it known from a node that has no Safe there.
         says(w, async () => undefined)
         expect([net, await why(asks(w, at, goes))]).toEqual([net, UNREAD])
         up()
-        if (!home.some((h) => h === goes)) {
-          // The approval is good for later.
-          const p = await asks(w, at, goes)
-          down()
-          expect([net, await why(sends(w, at, p)), w.chains[net].sent]).toEqual([net, UNREAD, []])
-          up()
-          expect([net, await why(sends(w, at, p))]).toEqual([net, 'OK'])
-        }
+        // One that was approved while the home held none of them, and is sent now: not read, no; read, by what the home holds, and that approval is still good.
+        const module = w.chains.home.chain.held.get(RECOVERY_MODULE)!
+        const holds = (g: Address[]) => void Object.assign(module, { guardians: g, threshold: g.length ? 1n : 0n })
+        holds([])
+        const p = await asks(w, at, goes)
+        holds(home)
+        down()
+        expect([net, held, await why(sends(w, at, p)), w.chains[net].sent]).toEqual([net, held, UNREAD, []])
+        up()
+        const stays = home.includes(goes) && !held.some((g) => g !== goes && home.includes(g))
+        expect([net, held, await code(sends(w, at, p))]).toEqual([net, held, stays ? 'GUARDIAN_LAST_METHOD' : 'OK'])
         const x = last({ on: { home, [net]: held } }, net, [...OWNERS, SECOND])
         says(x, () => Promise.reject(new Error('HTTP 503')))
-        expect([net, await code(asks(x, at, goes).then((p) => sends(x, at, p))), guardians(x.chains[net])]).toEqual([net, 'OK', []])
+        expect([net, held, await code(asks(x, at, goes).then((p) => sends(x, at, p))), guardians(x.chains[net])]).toEqual([net, held, 'OK', held.filter((g) => g !== goes)])
       }
-    // With two recovery modules on the home, what the second one holds was not read: it is not said to be of a minute.
+    // One of the team's that does not count goes, whatever is not known of the home.
     for (const [net, at] of THERE) {
-      const w = last({ on: { home: [], [net]: [FILE] } }, net)
-      w.chains.home.chain.modules = [...w.chains.home.chain.modules, LONG]
-      w.chains.home.chain.held.set(LONG, { ...holding, guardians: [FILE] } as never)
-      expect([net, await code(asks(w, at, FILE))]).toEqual([net, 'GUARDIAN_LAST_METHOD'])
+      const w = last({ on: { home: [FILE], [net]: [FILE, TEAM] }, teams: { current: null, beta: null, former: [TEAM_SAFE] } }, net)
+      const real = w.chains.home.client.getCode
+      w.chains.home.client.getCode = (async (a: Parameters<typeof real>[0]) => (isAddressEqual(a.address, HOME) ? Promise.reject(new Error('HTTP 503')) : real(a))) as never
+      expect([net, await code(asks(w, at, FILE)), await code(asks(w, at, TEAM).then((p) => sends(w, at, p))), guardians(w.chains[net])]).toEqual([net, 'GUARDIAN_READ_UNAVAILABLE', 'OK', [FILE]])
     }
+    // With two recovery modules on the home, what the second one holds was not read: it is not said to be of a minute.
+    for (const [net, at] of THERE)
+      for (const [home, held] of [[[], [FILE]], [[FILE], [FILE, Y]], [[FILE], [FILE, TEAM]]] as [Address[], Address[]][]) {
+        const with_ = (signers: Address[]) => {
+          const w = last({ on: { home, [net]: held } }, net, signers)
+          const { chain } = w.chains.home
+          const one = [...chain.modules]
+          chain.held.set(LONG, { ...holding, guardians: [FILE] } as never)
+          return { w, two: (on: boolean) => void (chain.modules = on ? [...one, LONG] : one), module: chain.held.get(RECOVERY_MODULE) }
+        }
+        const { w, two, module } = with_([...OWNERS])
+        two(true)
+        expect([net, held, await code(asks(w, at, FILE))]).toEqual([net, held, 'GUARDIAN_LAST_METHOD'])
+        two(false)
+        if (module) Object.assign(module, { guardians: [], threshold: 0n })
+        const p = await asks(w, at, FILE)
+        two(true)
+        if (module && home.length) Object.assign(module, { guardians: home, threshold: 1n })
+        expect([net, held, await code(sends(w, at, p)), w.chains[net].sent]).toEqual([net, held, 'GUARDIAN_LAST_METHOD', []])
+        const x = with_([...OWNERS, SECOND])
+        x.two(true)
+        expect([net, held, await code(asks(x.w, at, FILE).then((q) => sends(x.w, at, q))), guardians(x.w.chains[net])]).toEqual([net, held, 'OK', held.filter((g) => g !== FILE)])
+      }
   })
 
   test('nothing is taken off until the list is on disk; what is on it already goes with a full disk too, and a restart knows of it', async () => {

@@ -22,8 +22,11 @@ export type SafeChainId = keyof typeof SAFE_NETWORKS
  */
 export function noWayBackThere(home: readonly Address[], isTeam: (guardian: Address) => boolean): (guardian: string, going?: string) => boolean {
   const same = (a: string, b: string | undefined) => b !== undefined && isAddressEqual(a as Address, b as Address)
-  const keys = home.filter((h) => !isTeam(h))
-  return (g, going) => !home.some((h) => same(h, g)) || (keys.length > 1 && keys.some((k) => same(k, g)) && !same(g, going))
+  return (g, going) => {
+    // Asked each time: which Safes are the team's can be known better by then.
+    const keys = home.filter((h) => !isTeam(h))
+    return !home.some((h) => same(h, g)) || (keys.length > 1 && keys.some((k) => same(k, g)) && !same(g, going))
+  }
 }
 
 export type GuardianBlockCode =

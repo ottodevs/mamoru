@@ -3843,15 +3843,17 @@ export class Operator {
   /**
    * The account as a removal takes it. On the home a guardian nobody knows is no way back. On another Safe neither is one that the home
    * does not hold any more, the team's too: it goes from every Safe (RC-14), and until it is off one, whoever has it can still recover that
-   * one. What this operator reads of the home says so, and never the record, which can be of before. While it is not read each one counts.
+   * one. What this operator reads of the home says so, and never the record, which can be of before. While it is not read, or two recovery
+   * modules are on there, the one that goes counts and none that stays does: it goes only where the signers left are enough without it.
    */
   private async removing(acc: AccountState, live: LiveAccount, target: 'home' | 'sibling' | 'remote'): Promise<GuardianAccount> {
     const account = { accountKey: acc.accountKey, safe: live.safe, webauthn: live.webauthn, approver: live.approver }
     if (target === 'home') return { ...account, found: this.foundOn(acc) }
     const home = await (target === 'remote' ? this.homeFromHere(acc) : readGuardian(this.client as unknown as GuardianClient, getAddress(acc.ctx.address) as Address, baseRegistry)).catch(() => null)
-    if (home?.kind !== 'safe') return { ...account, homeUnread: true }
+    const others = (g: string, going?: string) => !going || !isAddressEqual(g as Address, going as Address)
+    if (home?.kind !== 'safe') return { ...account, homeUnread: true, found: others }
     // With two recovery modules on, what the second one holds was not read.
-    return home.recoveryModulesOn.length > 1 ? account : { ...account, found: noWayBackThere(inPower(home), (g) => this.isTeam(g)) }
+    return { ...account, found: home.recoveryModulesOn.length > 1 ? others : noWayBackThere(inPower(home), (g) => this.isTeam(g)) }
   }
 
   private guardianRelay(): GuardianRelay {
