@@ -175,7 +175,7 @@ try {
 const portProbe = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
 const port = portProbe.port as number
 portProbe.stop(true)
-const argv = ['--fork-url', proxy.url, '--fork-block-number', String(forkBlock), '--chain-id', String(LAB_CHAIN_ID), '--host', '127.0.0.1', '--port', String(port), '--slots-in-an-epoch', '1', '--no-request-size-limit']
+const argv = ['--fork-url', proxy.url, '--no-storage-caching', '--fork-block-number', String(forkBlock), '--chain-id', String(LAB_CHAIN_ID), '--host', '127.0.0.1', '--port', String(port), '--slots-in-an-epoch', '1', '--no-request-size-limit']
 assertNoKeyInArgv(argv, ['RPC_URL'])
 const dir = mkdtempSync(join(tmpdir(), 'mamoru-aqua-probe-'))
 const anvil = Bun.spawn([anvilBinary(), ...argv], { stdout: Bun.file(join(dir, 'anvil.log')), stderr: Bun.file(join(dir, 'anvil.log')), env: sanitizedEnv() })

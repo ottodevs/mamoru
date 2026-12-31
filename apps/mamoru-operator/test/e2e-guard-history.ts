@@ -28,7 +28,7 @@ probe.stop(true)
 // is 29.4 h old (covered), USDC/cbBTC/500 3.1 h and WETH/USDC/3000 7.5 h (not covered), so both paths run every time.
 // E2E_FORK_BLOCK picks another block; the run then fails if no pool there covers the window.
 const forkBlock = process.env.E2E_FORK_BLOCK ?? '66916884'
-const argv = ['--fork-url', proxy.url, '--fork-block-number', forkBlock, '--chain-id', '8453', '--host', '127.0.0.1', '--port', String(port), '--slots-in-an-epoch', '1', '--no-request-size-limit']
+const argv = ['--fork-url', proxy.url, '--no-storage-caching', '--fork-block-number', forkBlock, '--chain-id', '8453', '--host', '127.0.0.1', '--port', String(port), '--slots-in-an-epoch', '1', '--no-request-size-limit']
 assertNoKeyInArgv(argv, ['RPC_URL', 'BASE_RPC_URL'])
 const dir = mkdtempSync(join(tmpdir(), 'mamoru-guard-history-e2e-'))
 const anvil = Bun.spawn([anvilBin, ...argv], { stdout: Bun.file(join(dir, 'anvil.log')), stderr: Bun.file(join(dir, 'anvil.log')), env: sanitizedEnv() })

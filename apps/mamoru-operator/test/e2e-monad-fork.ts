@@ -4,7 +4,7 @@
 // registry (MAMORU_SOURCE_CHAIN_ID=143 on a lab chain id). Off Base it signs and sends nothing (CHAIN_READ_ONLY).
 //   bun apps/mamoru-operator/test/e2e-monad-fork.ts [prestate.json.gz]
 // With a prestate it runs offline on a plain anvil (bun run scenarios:monad replay's state); without, it forks Monad
-// at the block pinned in scenarios/monad/manifest.json through the public RPC (E2E_MONAD_RPC_URL overrides it; e2e-env.ts).
+// at the block pinned in scenarios/monad/manifest.json through E2E_MONAD_RPC_URL, which has to be asked for by name and has to be an archive node (e2e-env.ts).
 import { randomBytes } from 'node:crypto'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'

@@ -56,7 +56,7 @@ type Outcome = { name: string; ok: boolean; lines: string[] }
 function startAnvil(port: number): Promise<() => void> {
   const proxy = startForkProxy('BASE_FORK_RPC_URL', { chainId: 8453 })
   // A lab chain id, never 8453: nothing signed here can be replayed on Base.
-  const child = spawn('anvil', ['--fork-url', proxy.url, '--fork-block-number', BLOCK.toString(), '--port', String(port), '--host', '127.0.0.1', '--silent', '--chain-id', '84531337'], { stdio: 'ignore' })
+  const child = spawn('anvil', ['--fork-url', proxy.url, '--no-storage-caching', '--fork-block-number', BLOCK.toString(), '--port', String(port), '--host', '127.0.0.1', '--silent', '--chain-id', '84531337'], { stdio: 'ignore' })
   const stop = () => {
     child.kill('SIGTERM')
     proxy.stop()

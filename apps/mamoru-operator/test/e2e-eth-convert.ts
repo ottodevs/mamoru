@@ -49,7 +49,7 @@ const proxy = startForkProxy('L1_RPC_URL', { newest: true, chainId: 1 })
 const portProbe = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
 const port = portProbe.port as number
 portProbe.stop(true)
-const argv = ['--fork-url', proxy.url, '--chain-id', '1', '--host', '127.0.0.1', '--port', String(port), '--no-request-size-limit']
+const argv = ['--fork-url', proxy.url, '--no-storage-caching', '--chain-id', '1', '--host', '127.0.0.1', '--port', String(port), '--no-request-size-limit']
 assertNoKeyInArgv(argv, ['L1_RPC_URL'])
 const dir = mkdtempSync(join(tmpdir(), 'mamoru-e2e-convert-'))
 const anvil = Bun.spawn([anvilBinary(), ...argv], { stdout: Bun.file(join(dir, 'anvil.log')), stderr: Bun.file(join(dir, 'anvil.log')), env: sanitizedEnv() })

@@ -89,7 +89,7 @@ function fork(env: 'L1_RPC_URL' | 'BASE_RPC_URL', chainId: number) {
   const probe = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
   const port = probe.port as number
   probe.stop(true)
-  const argv = ['--fork-url', proxy.url, '--chain-id', String(chainId), '--host', '127.0.0.1', '--port', String(port), '--no-request-size-limit']
+  const argv = ['--fork-url', proxy.url, '--no-storage-caching', '--chain-id', String(chainId), '--host', '127.0.0.1', '--port', String(port), '--no-request-size-limit']
   if (chainId === 1) argv.push('--block-base-fee-per-gas', String(FORK_BASE_FEE_WEI))
   assertNoKeyInArgv(argv, ['L1_RPC_URL', 'BASE_RPC_URL'])
   const log = Bun.file(join(dir, `anvil-${chainId}.log`))

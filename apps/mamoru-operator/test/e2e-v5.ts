@@ -56,7 +56,7 @@ portProbe.stop(true)
 // (forkUpstreamArgs; FORK_CUPS changes it) and a 120 s upstream timeout: the ring raise's gas
 // estimate reads hundreds of cold slots in one request.
 const forkBlock = process.env.E2E_FORK_BLOCK ?? '51811000'
-const argv = ['--fork-url', proxy.url, '--fork-block-number', forkBlock, ...forkUpstreamArgs(), '--timeout', '120000', '--chain-id', '8453', '--host', '127.0.0.1', '--port', String(port), '--slots-in-an-epoch', '1', '--block-time', '1', '--no-request-size-limit']
+const argv = ['--fork-url', proxy.url, '--no-storage-caching', '--fork-block-number', forkBlock, ...forkUpstreamArgs(), '--timeout', '120000', '--chain-id', '8453', '--host', '127.0.0.1', '--port', String(port), '--slots-in-an-epoch', '1', '--block-time', '1', '--no-request-size-limit']
 assertNoKeyInArgv(argv, ['RPC_URL', 'BASE_RPC_URL'])
 const dir = mkdtempSync(join(tmpdir(), 'mamoru-operator-e2e-v5-'))
 const anvil = Bun.spawn([anvilBin, ...argv], { stdout: Bun.file(join(dir, 'anvil.log')), stderr: Bun.file(join(dir, 'anvil.log')), env: sanitizedEnv() })

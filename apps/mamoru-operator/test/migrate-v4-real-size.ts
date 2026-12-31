@@ -62,7 +62,7 @@ async function startFork(envVar: string, chainId: number, name: string, reg: Reg
   const probe = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
   const p = probe.port as number
   probe.stop(true)
-  const argv = ['--fork-url', proxy.url, '--no-rate-limit', '--timeout', '120000', '--fork-retry-backoff', '2000', '--retries', '10', '--chain-id', String(chainId), '--host', '127.0.0.1', '--port', String(p), '--no-request-size-limit', '--gas-limit', '60000000']
+  const argv = ['--fork-url', proxy.url, '--no-storage-caching', '--no-rate-limit', '--timeout', '120000', '--fork-retry-backoff', '2000', '--retries', '10', '--chain-id', String(chainId), '--host', '127.0.0.1', '--port', String(p), '--no-request-size-limit', '--gas-limit', '60000000']
   assertNoKeyInArgv(argv, [envVar])
   const anvil = Bun.spawn([anvilBin, ...argv], { stdout: Bun.file(join(dir, `anvil-${name}.log`)), stderr: Bun.file(join(dir, `anvil-${name}.log`)), env: sanitizedEnv() })
   const lab = new Lab(`http://127.0.0.1:${p}/`, chainId, reg)

@@ -3,10 +3,13 @@
 // Anvil asks its upstream for every account, slot and code it reads the first time, and a fork of the newest block starts at
 // another block each run, so nothing it learnt is good for the next one. This layer sits in front of the upstream (startForkProxy):
 //   - The PIN of a chain is its upstream's `finalized` block, taken by pin.ts only and kept in `<dir>/<chain>/pin.json`. `latest`
-//     is the pin. A run that finds no pin for its chain (CI) forks the newest block and keeps nothing; so does a suite that asks for it.
+//     is the pin. What is kept for it lives in `<dir>/<chain>/<first 16 hex digits of its hash>/`, so a process still on an old pin
+//     cannot mix its answers with the new one's. A run that finds no pin for its chain (CI) forks the newest block and keeps nothing; so does a suite that asks for it.
 //   - A read pinned to a block number or hash is kept on disk the first time it is answered: one line per answer, appended whole.
 //     Never an error, never a null, never a tag that moves, never an empty list of logs or receipts (a node that is behind answers
 //     [] with no error: kept in memory for this run only), never a block above the pin.
+//   - The three fee reads (`eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_blobBaseFee`) have no block: they are kept under the pin, so they
+//     are the fees of the day of the fill, whatever the pin's age (live fees are not served).
 //   - The upstream URL stays in the process: not in the cache, a log line or an error text.
 import { appendFileSync, closeSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -14,14 +17,16 @@ import { join } from 'node:path'
 
 export type RpcCall = { jsonrpc?: string; id?: unknown; method: string; params?: unknown[] }
 export type RpcAnswer = { jsonrpc: '2.0'; id: unknown; result?: unknown; error?: { code: number; message: string } }
-/** Sends calls to the upstream (retries and rate limits are the caller's) and returns the answer of EACH call, with the id of that call. */
-export type UpstreamCall = (calls: RpcCall[]) => Promise<RpcAnswer[]>
+/** Sends calls to the upstream and returns the answer of EACH call, with the id of that call. Retries stay under `deadline` (ms since the epoch); an upstream that gives up stops the process. */
+export type UpstreamCall = (calls: RpcCall[], deadline?: number) => Promise<RpcAnswer[]>
 export type Pin = { number: number; hash: string; timestamp: number; pinnedAt: number }
 export type CacheStats = { label: string; chainId: number | null; pin: number | null; received: number; hits: number; upstream: number; stored: number; uncacheable: number; offlineMisses: number; suspect: number; /** HTTP requests that carried more than one call. */ batches: number; passed: Record<string, number>; asked: Record<string, number> }
 
 export const DEFAULT_UPSTREAM_CAP = 100_000
 export const DEFAULT_MAX_MB = 4_096
 export const DEFAULT_PIN_MAX_DAYS = 14
+/** One call to the upstream, and the reads of a start before it, keep within this (anvil gives up at 45 s). */
+export const CALL_DEADLINE_MS = 40_000
 
 const HASH = /^0x[0-9a-fA-F]{64}$/
 const ADDRESS = /^0x[0-9a-fA-F]{40}$/
@@ -55,8 +60,9 @@ export function writeAtomic(path: string, text: string): void {
 export function wholeFromEnv(name: string, env: Record<string, string | undefined> = process.env): number | undefined {
   const v = env[name]
   if (v === undefined) return undefined
-  if (!/^\d+$/.test(v.trim())) throw new Error(`${name} must be a whole number (0 or more), got ${JSON.stringify(v)}`)
-  return Number(v.trim())
+  const n = Number(v.trim())
+  if (!/^\d+$/.test(v.trim()) || !Number.isSafeInteger(n)) throw new Error(`${name} must be a whole number (0 or more, below 2^53), got ${JSON.stringify(v)}`)
+  return n
 }
 
 /** Why FORK_CACHE_OFFLINE=1 cannot go with this proxy, or undefined. */
@@ -87,10 +93,17 @@ export function stopProcess(line: string, code: number, onStop?: (line: string) 
   }
   console.error(line)
   try {
-    Bun.spawnSync(['pkill', '-TERM', '-P', String(process.pid)])
-  } catch {}
+    // 1 is "no child": fine. Anything else means a child (the suite's anvil) may be left running.
+    const r = Bun.spawnSync(['pkill', '-TERM', '-P', String(process.pid)])
+    if (r.exitCode !== 0 && r.exitCode !== 1) console.error(`[fork-cache] pkill ended with ${r.exitCode}: the suite's anvil may be left running`)
+  } catch (e) {
+    console.error(`[fork-cache] pkill is not there or failed (${e instanceof Error ? e.message : e}): the suite's anvil may be left running`)
+  }
   process.exit(code)
 }
+
+/** An upstream that gave up (HTTP failure, a rate that outlasted the wait): its own exit code, so a test that expects a refusal does not take it for one. */
+export const EXIT_UPSTREAM_GAVE_UP = 89
 
 const BLOCK_AT: Record<string, number> = { eth_getBalance: 1, eth_getCode: 1, eth_getTransactionCount: 1, eth_getStorageAt: 2, eth_getProof: 2, eth_call: 1, eth_getBlockByNumber: 0, eth_getBlockReceipts: 0, eth_getBlockTransactionCountByNumber: 0, eth_getTransactionByBlockNumberAndIndex: 0 }
 /** Read at a block and not kept: a missing, null or `latest` block is the pin, never the live head. */
@@ -132,12 +145,13 @@ export type ForkCacheOptions = {
   onStop?: (line: string) => void
 }
 
-type Shard = { path: string; map: Map<string, string>; offset: number; tailChecked: boolean }
+type Shard = { path: string; map: Map<string, string>; offset: number }
 
 export class ForkCache {
   private readonly dir: string
   private ready_: Promise<void> | undefined
   private chainDir = ''
+  private pinDir = ''
   private pinNumber = 0
   private pinHash = ''
   /** Nothing is read from or kept on disk: a suite that asked for the newest block, or a chain with no pin. */
@@ -162,28 +176,28 @@ export class ForkCache {
 
   // ---- chain and pin ------------------------------------------------------------------------------------------------
 
-  private async upstream1(method: string, params: unknown[] = []): Promise<unknown> {
-    const [a] = await this.send([{ jsonrpc: '2.0', id: 0, method, params }])
+  private async upstream1(method: string, params: unknown[], deadline: number): Promise<unknown> {
+    const a = (await this.send([{ jsonrpc: '2.0', id: 0, method, params }], deadline)).find((x) => String(x.id) === '0')
     if (!a || a.error || a.result === undefined || a.result === null) throw new Error(`fork cache: the upstream did not answer ${method}${a?.error ? `: ${a.error.message}` : ''}`)
     return a.result
   }
 
-  private ready(): Promise<void> {
-    this.ready_ ??= this.resolve().catch((e) => {
+  private ready(deadline: number): Promise<void> {
+    this.ready_ ??= this.resolve(deadline).catch((e) => {
       this.ready_ = undefined
       throw e
     })
     return this.ready_
   }
 
-  private async resolve(): Promise<void> {
+  private async resolve(deadline: number): Promise<void> {
     const want = this.o.expectChainId
     let chainId: number
     if (this.o.offline) {
       if (!want) this.stop('the upstream is switched off and this suite did not say which chain it forks (the chainId option of startForkProxy)')
       chainId = want
     } else {
-      chainId = Number(BigInt((await this.upstream1('eth_chainId')) as string))
+      chainId = Number(BigInt((await this.upstream1('eth_chainId', [], deadline)) as string))
       if (want && chainId !== want) throw new Error(`fork cache: the upstream is chain ${chainId} and this suite forks chain ${want}`)
     }
     this.chainDir = join(this.dir, String(chainId))
@@ -193,13 +207,14 @@ export class ForkCache {
       if (this.o.offline) this.stop(`chain ${chainId} has no pin (bun packages/scenarios/proxy/pin.ts), so nothing is on disk to read`)
       if (!this.o.newest) console.error(`[fork-cache] chain ${chainId}: no pin (pin.ts takes one): forking the newest block and keeping nothing`)
       this.memoryOnly = true
-      const head = (await this.upstream1('eth_getBlockByNumber', ['latest', false])) as { number: string; hash: string }
+      const head = (await this.upstream1('eth_getBlockByNumber', ['latest', false], deadline)) as { number: string; hash: string }
       this.setPin(Number(head.number), head.hash)
       return
     }
-    mkdirSync(join(this.chainDir, 'blocks'), { recursive: true })
+    this.pinDir = join(this.chainDir, pin.hash.slice(2, 18).toLowerCase())
+    mkdirSync(this.pinDir, { recursive: true })
     this.bytes = dirBytes(this.dir)
-    await this.checkPin(chainId, pin)
+    await this.checkPin(chainId, pin, deadline)
     this.setPin(pin.number, pin.hash)
   }
 
@@ -215,7 +230,7 @@ export class ForkCache {
    * only some days back) and seven on the others; a stop at fourteen (FORK_PIN_MAX_DAYS). With an upstream, one read compares the pin's
    * hash with the chain's: a pin taken back by a reorg would leave on disk the state of a block that is not on the chain.
    */
-  private async checkPin(chainId: number, pin: Pin): Promise<void> {
+  private async checkPin(chainId: number, pin: Pin, deadline: number): Promise<void> {
     const ageS = Math.max(0, Math.floor(Date.now() / 1000) - pin.timestamp)
     const days = ageS / 86_400
     console.error(`[fork-cache] chain ${chainId}: pinned block ${pin.number}, ${days >= 1 ? `${days.toFixed(1)} days` : `${Math.floor(ageS / 3_600)} h ${Math.floor((ageS % 3_600) / 60)} min`} old${this.o.offline ? ', upstream switched off' : ''}`)
@@ -224,23 +239,22 @@ export class ForkCache {
     if (max > 0 && days > max) this.stop(`the pin of chain ${chainId} is ${days.toFixed(1)} days old, over ${max} (FORK_PIN_MAX_DAYS); ${renew}`)
     if (days > (chainId === 143 ? 3 : 7)) console.error(`[fork-cache] WARNING chain ${chainId}: the pin is ${days.toFixed(1)} days old, so this run checks a chain that old${chainId === 143 ? ' and the free upstream may not serve it' : ''}; ${renew}`)
     if (this.o.offline) return
-    let b: { hash?: string } | undefined
-    try {
-      b = (await this.upstream1('eth_getBlockByNumber', [toHexNum(pin.number), false])) as { hash?: string }
-    } catch (e) {
-      console.error(`[fork-cache] chain ${chainId}: the pin's hash could not be compared (${e instanceof Error ? e.message : e})`)
-      return
-    }
-    if (b.hash?.toLowerCase() !== pin.hash.toLowerCase()) this.stop(`the pin of chain ${chainId} (block ${pin.number}) is not on the chain any more: the upstream has another block there. What is on disk is the state of a block that is not on the chain: rm -r ${this.chainDir} and take a new pin`, 88)
+    const without = '; FORK_CACHE_OFFLINE=1 runs without this compare'
+    const a = (await this.send([{ jsonrpc: '2.0', id: 0, method: 'eth_getBlockByNumber', params: [toHexNum(pin.number), false] }], deadline)).find((x) => String(x.id) === '0')
+    if (!a || a.error) this.stop(`the pin of chain ${chainId} could not be compared with the chain (${a?.error?.message ?? 'no answer'})${without}`, EXIT_UPSTREAM_GAVE_UP)
+    const b = a.result as { hash?: string; number?: string } | null
+    if (!b) this.stop(`the upstream has no block ${pin.number}, the pin of chain ${chainId}: the pin is not on this chain; rm -r ${this.chainDir} and take a new pin${without}`, 88)
+    if (b.number === undefined || Number(b.number) !== pin.number) this.stop(`the upstream answered block ${b.number} for the pin's number ${pin.number} on chain ${chainId}${without}`, 88)
+    if (b.hash?.toLowerCase() !== pin.hash.toLowerCase()) this.stop(`the pin of chain ${chainId} (block ${pin.number}) is not on the chain any more: the upstream has another block there. What is on disk is the state of a block that is not on the chain: rm -r ${this.chainDir} and take a new pin${without}`, 88)
   }
 
   // ---- the upstream -------------------------------------------------------------------------------------------------
 
-  private async send(calls: RpcCall[]): Promise<RpcAnswer[]> {
+  private async send(calls: RpcCall[], deadline: number): Promise<RpcAnswer[]> {
     if (this.o.offline) throw new Error('fork cache: offline')
     this.stats.upstream += calls.length
     for (const c of calls) this.stats.asked[c.method] = (this.stats.asked[c.method] ?? 0) + 1
-    return this.o.call(calls)
+    return this.o.call(calls, deadline)
   }
 
   flushStats(): void {
@@ -255,7 +269,7 @@ export class ForkCache {
   private shard(name: string): Shard {
     let s = this.shards.get(name)
     if (!s) {
-      s = { path: join(this.chainDir, 'blocks', `${name}.jsonl`), map: new Map(), offset: 0, tailChecked: false }
+      s = { path: join(this.pinDir, `${name}.jsonl`), map: new Map(), offset: 0 }
       this.shards.set(name, s)
     }
     if (!this.memoryOnly) this.catchUp(s)
@@ -291,6 +305,7 @@ export class ForkCache {
         if (t <= 0) continue
         const key = line.slice(0, t)
         const value = line.slice(t + 1)
+        if (value === 'null') continue
         if (value === '[]' && (key.startsWith('["eth_getLogs"') || key.startsWith('["eth_getBlockReceipts"'))) continue
         s.map.set(key, value)
       }
@@ -303,36 +318,18 @@ export class ForkCache {
   private put(shardName: string, key: string, method: string, result: unknown): void {
     const json = JSON.stringify(result)
     const s = this.shard(shardName)
-    if (this.memoryOnly || (EMPTY_NOT_ON_DISK.has(method) && json === '[]')) {
-      s.map.set(key, json)
-      return
-    }
-    if (this.full) return
+    s.map.set(key, json) // held for this run in any case: also when it is not written, or cannot be
+    if (this.memoryOnly || (EMPTY_NOT_ON_DISK.has(method) && json === '[]') || this.full) return
     const max = (this.o.maxMb ?? DEFAULT_MAX_MB) * 1_048_576
-    const line = `${key}\t${json}\n`
+    const line = `\n${key}\t${json}\n`
     if (this.bytes + line.length > max) {
       this.full = true
       console.error(`[fork-cache] the folder is at its limit of ${this.o.maxMb ?? DEFAULT_MAX_MB} MB (FORK_CACHE_MAX_MB): nothing more is kept`)
       return
     }
-    // A crash can leave half a line: the next append starts on a new line, and a line whose value does not parse is not served.
-    let prefix = ''
-    if (!s.tailChecked) {
-      s.tailChecked = true
-      try {
-        const fd = openSync(s.path, 'r')
-        try {
-          const size = fstatSync(fd).size
-          const last = Buffer.alloc(1)
-          if (size > 0 && readSync(fd, last, 0, 1, size - 1) === 1 && last[0] !== 0x0a) prefix = '\n'
-        } finally {
-          closeSync(fd)
-        }
-      } catch {}
-    }
-    appendFileSync(s.path, prefix + line)
-    s.map.set(key, json)
-    this.bytes += line.length + prefix.length
+    // Every append starts and ends with a new line: half a line left by a crash is a line of its own, which does not parse and is not served.
+    appendFileSync(s.path, line)
+    this.bytes += line.length
     this.stats.stored++
   }
 
@@ -345,6 +342,9 @@ export class ForkCache {
     return typeof v === 'string' && NUM.test(v) ? Number(v) : undefined
   }
 
+  /** A hash whose block this run knows, at or under the pin. */
+  private knownHash = (h: string): boolean => (this.byHash.get(h.toLowerCase()) ?? Infinity) <= this.pinNumber
+
   private numOk = (v: unknown): boolean => typeof v === 'string' && NUM.test(v) && Number(v) <= this.pinNumber
 
   private plan(call: RpcCall): Plan {
@@ -354,6 +354,7 @@ export class ForkCache {
     const key = (m: string, p: unknown[]) => JSON.stringify([m, lowerHex(p)])
     const live = (v: unknown): Plan => ({ kind: 'error', code: -32602, message: `fork cache: the block tag ${String(v)} is not served, a fork reads the pin` })
     if (/^(anvil|evm|hardhat|debug)_/.test(method) || method === 'eth_getAccountInfo' || method === 'eth_getBlockAccessList') return { kind: 'error', code: -32601, message: `the method ${method} does not exist/is not available` }
+    if (/^eth_send/.test(method)) return { kind: 'error', code: -32601, message: `fork cache: ${method} is not served, a fork reads and never writes to the upstream` }
     if (method === 'eth_blockNumber') return { kind: 'answer', result: toHexNum(this.pinNumber) }
     if (method === 'eth_chainId' || method === 'net_version') return { kind: 'cache', shard: 'static', key: key(method, []), call }
     if (FEE_READS.has(method)) return { kind: 'cache', shard: `pin-${this.pinNumber}`, key: key(method, []), call }
@@ -375,7 +376,7 @@ export class ForkCache {
     }
     if (method === 'eth_getLogs') {
       const f = { ...((params[0] ?? {}) as Record<string, unknown>) }
-      if (typeof f.blockHash === 'string' && HASH.test(f.blockHash)) return { kind: 'cache', shard: 'static', key: key(method, [f]), call }
+      if (typeof f.blockHash === 'string' && HASH.test(f.blockHash)) return this.knownHash(f.blockHash) ? { kind: 'cache', shard: 'static', key: key(method, [f]), call } : pass
       const from = this.blockOf(f.fromBlock)
       const to = this.blockOf(f.toBlock)
       if (from === 'live' || to === 'live') return live(from === 'live' ? f.fromBlock : f.toBlock)
@@ -395,12 +396,10 @@ export class ForkCache {
       const o = b as { blockNumber?: unknown; blockHash?: unknown }
       if (typeof o.blockHash === 'string' && HASH.test(o.blockHash)) {
         const known = this.byHash.get(o.blockHash.toLowerCase())
-        if (known === undefined) shard = 'static'
-        else {
-          alt = { shard: 'static', key: key(method, p) }
-          p[at] = toHexNum(known)
-          shard = String(known)
-        }
+        if (known === undefined || known > this.pinNumber) return pass // a block this run was not told of: asked, not kept
+        alt = { shard: 'static', key: key(method, p) }
+        p[at] = toHexNum(known)
+        shard = String(known)
       } else {
         const n = this.blockOf(o.blockNumber)
         if (n === 'live') return live(o.blockNumber)
@@ -417,20 +416,20 @@ export class ForkCache {
     return { kind: 'cache', shard, key: key(method, p), call: { ...call, params: p }, ...(alt ? { alt } : {}) }
   }
 
-  /** `0x` as the code of an address that this run has seen with code at that block or an earlier one: a node that lacks the state. */
-  private suspectCode(method: string, params: unknown[] | undefined, shard: string, result: unknown): boolean {
+  /** `0x` as the code of an address that this run has seen with code at that block or an earlier one: a node that lacks the state. Stops the run (exit 90). */
+  private checkCode(method: string, params: unknown[] | undefined, shard: string, result: unknown): void {
     const addr = params?.[0]
-    if (method !== 'eth_getCode' || !/^\d+$/.test(shard) || typeof addr !== 'string' || !ADDRESS.test(addr) || typeof result !== 'string') return false
+    if (method !== 'eth_getCode' || !/^\d+$/.test(shard) || typeof addr !== 'string' || !ADDRESS.test(addr) || typeof result !== 'string') return
     const a = addr.toLowerCase()
     const n = Number(shard)
     const seen = this.codeAt.get(a)
     if (result !== '0x') {
       if (seen === undefined || n < seen) this.codeAt.set(a, n)
-      return false
+      return
     }
-    if (seen === undefined || seen > n) return false
-    console.error(`[fork-cache] SUSPECT: ${a} has no code at block ${n} and this run has seen it with code at ${seen}: a node without that state answers 0x. If it is on disk, drop the chain's cache (docs/process/rpc-providers.md)`)
-    return true
+    if (seen === undefined || seen > n) return
+    this.stats.suspect++
+    this.stop(`SUSPECT: ${a} has no code at block ${n} and this run has seen it with code at ${seen}: a node without that state answers 0x. If it is on disk, drop the pin's folder of that chain (docs/process/rpc-providers.md)`, 90)
   }
 
   /** The number of a block is learnt from eth_getBlockByNumber alone; another hash for the pin's number stops the run. */
@@ -446,7 +445,8 @@ export class ForkCache {
 
   /** Answers calls, one answer for each, in order: what the disk has is served, the rest goes to the upstream in one request. */
   async answer(calls: RpcCall[]): Promise<RpcAnswer[]> {
-    await this.ready()
+    const deadline = Date.now() + CALL_DEADLINE_MS // one for the call, shared with the reads of a start that come before it
+    await this.ready(deadline)
     const out: RpcAnswer[] = new Array(calls.length)
     const todo: { i: number; plan: Plan & { call: RpcCall } }[] = []
     for (let i = 0; i < calls.length; i++) {
@@ -473,7 +473,7 @@ export class ForkCache {
         if (ok) {
           out[i] = { jsonrpc: '2.0', id: c.id, result }
           this.learn(c.method, result)
-          this.suspectCode(c.method, plan.call.params, plan.shard, result)
+          this.checkCode(c.method, plan.call.params, plan.shard, result)
           this.stats.hits++
         } else todo.push({ i, plan })
       } else todo.push({ i, plan })
@@ -499,26 +499,29 @@ export class ForkCache {
       let answers: RpcAnswer[] = []
       let failure = ''
       try {
-        answers = await this.send(fresh.map((t, j) => ({ jsonrpc: '2.0', id: j, method: t.plan.call.method, params: t.plan.call.params })))
+        answers = await this.send(fresh.map((t, j) => ({ jsonrpc: '2.0', id: j, method: t.plan.call.method, params: t.plan.call.params })), deadline)
       } catch (e) {
         failure = e instanceof Error ? e.message : String(e)
       }
       fresh.forEach((t, j) => {
-        // By id; by place only when one call was sent.
-        const a = answers.find((x) => x.id === j) ?? (fresh.length === 1 ? answers[0] : undefined)
-        const res: RpcAnswer = a ? { ...a, id: calls[t.i]!.id } : { jsonrpc: '2.0', id: calls[t.i]!.id, error: { code: -32603, message: `fork cache: the upstream is unavailable${failure ? ` (${failure})` : ''}` } }
+        // By id, as text (some nodes send it back as a string), never by place.
+        const a = answers.find((x) => String(x.id) === String(j))
+        let res: RpcAnswer = a ? { ...a, id: calls[t.i]!.id } : { jsonrpc: '2.0', id: calls[t.i]!.id, error: { code: -32603, message: `fork cache: the upstream is unavailable${failure ? ` (${failure})` : ''}` } }
+        // A block answered for another number than the one asked is an error, and is not kept.
+        const asked = t.plan.call.params?.[0]
+        const got = (res.result as { number?: string } | null | undefined)?.number
+        if (t.plan.call.method === 'eth_getBlockByNumber' && typeof asked === 'string' && NUM.test(asked) && res.result && (typeof got !== 'string' || Number(got) !== Number(asked))) res = { jsonrpc: '2.0', id: res.id, error: { code: -32603, message: `fork cache: the upstream answered block ${got} for block ${asked}` } }
         out[t.i] = res
         if (t.plan.kind === 'cache') {
           const ok = !res.error && res.result !== undefined && res.result !== null && (t.plan.keep?.(res.result) ?? true)
           if (ok) {
             this.learn(t.plan.call.method, res.result)
-            if (this.suspectCode(t.plan.call.method, t.plan.call.params, t.plan.shard, res.result)) this.stats.suspect++
-            else
-              try {
-                this.put(t.plan.shard, t.plan.key, t.plan.call.method, res.result)
-              } catch (e) {
-                console.error(`[fork-cache] could not keep an answer: ${e instanceof Error ? e.message : e}`)
-              }
+            this.checkCode(t.plan.call.method, t.plan.call.params, t.plan.shard, res.result)
+            try {
+              this.put(t.plan.shard, t.plan.key, t.plan.call.method, res.result)
+            } catch (e) {
+              console.error(`[fork-cache] could not keep an answer: ${e instanceof Error ? e.message : e}`)
+            }
           } else this.note(t.plan.call.method)
           this.inflight.delete(`${t.plan.shard}|${t.plan.key}`)
           resolvers.get(t.i)?.(res)

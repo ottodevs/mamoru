@@ -217,27 +217,30 @@ QuickNode credits in 20 hours, 87 % `eth_getStorageAt` on Base). So every fork r
 (`packages/scenarios/proxy/`, `startForkProxy`), which keeps what a suite reads on disk, in `~/.cache/mamoru-forks` (`FORK_CACHE_DIR`).
 
 - **One pinned block per chain, made by `pin.ts` and nothing else.** `latest` is the pin: the upstream's `finalized` block (a reorg cannot
-  take it back; on Base it is about three hours behind the head), in `<folder>/<chain id>/pin.json`. A run that finds no pin for its chain
+  take it back; on Base it is about three hours behind the head), in `<folder>/<chain id>/pin.json`; what is kept for it lives in `<folder>/<chain id>/<first 16 hex digits of its hash>/`, so a process still on an old pin writes in a folder of its own and cannot mix. A run that finds no pin for its chain
   (CI) forks the newest block and keeps nothing, and says so in one line. The pin is not renewed by itself, so a run weeks later starts
-  from the same state and asks nobody. Renew one chain (it fails when the finalized block is the pin already, and it removes the files of
-  the old pin): `BASE_FORK_RPC_URL=<node> bun packages/scenarios/proxy/pin.ts BASE_FORK_RPC_URL`, and `L1_RPC_URL`, `MONAD_RPC_URL` the same.
-  Then run the suites once with an upstream to fill it.
+  from the same state and asks nobody. Renew one chain (it fails when the finalized block is the pin already, and it removes the folders of
+  the old pins, and writes `pin.json` last): `BASE_FORK_RPC_URL=<node> bun packages/scenarios/proxy/pin.ts BASE_FORK_RPC_URL`, and `L1_RPC_URL`, `MONAD_RPC_URL` the same.
+  On Monad it takes a block 500 under the finalized one (a node a little behind does not have a block two old). Then run the suites once with an upstream to fill it.
 - **Its age.** Each proxy says the block and its age at its start. It warns at three days on Monad (the free upstream serves Monad only
   some days back: a block 135000000 answers and 125000000 does not) and at seven on the other chains, and stops at fourteen on all
   (`FORK_PIN_MAX_DAYS`, 0 for never). A pin that nobody renews makes the end-to-end set check an older chain every week, so **the run before a
-  production release renews the pins**. With an upstream, the first read of a run compares the pin's hash with the chain's, and a block
-  that says another hash for the pin's number stops the run (exit 88): the disk would hold the state of a block that is not on the chain;
-  `rm -r ~/.cache/mamoru-forks/<chain id>` and take a new pin.
+  production release renews the pins**. With an upstream, the first read of a run compares the pin's hash with the chain's: a compare that
+  fails (a timeout, a null, an error) stops the run and says that `FORK_CACHE_OFFLINE=1` runs without it, and a block that says another
+  hash or another number for the pin's number stops it (exit 88): the disk would hold the state of a block that is not on the chain;
+  `rm -r ~/.cache/mamoru-forks/<chain id>` and take a new pin. Every append starts and ends with a new line, so half a line left by a crash is a line
+  of its own; ids are compared as text, and an answer is taken only when its id is the one sent.
 - **What is kept.** A read pinned to a block number or hash: state (balance, nonce, code, storage, proof, `eth_call`), a block, its
   receipts, a transaction and its receipt (only with a block number that is not above the pin) and `eth_getLogs` over a bounded range under
   the pin. Never an error, a null, a tag that moves (`pending`, `safe`, `finalized` are refused), a block above the pin, or an **empty list
-  of logs or receipts**: a node that is behind answers `[]` with no error, so an empty one stays in memory for that run and never reaches
+  of logs or receipts** (a `null` line on disk is skipped too), state or logs by a block hash that this run was not told of (the number of a block is learnt from `eth_getBlockByNumber` alone): a node that is behind answers `[]` with no error, so an empty one stays in memory for that run and never reaches
   the disk. A missing, null or `latest` block is the pin, for a read that is not kept as well. `anvil_*`, `eth_getAccountInfo` and
-  `eth_getBlockAccessList` are answered "no such method". One line per answer, appended whole; a crash leaves at most half a line, the
+  `eth_getBlockAccessList` are answered "no such method"; `eth_send*` is refused (a fork reads and never writes to the upstream). The three fee reads have no block and are kept under the pin: the fees of the day of the fill. An answer that cannot be written (the folder is full or read-only) is held in memory for the run. One line per answer, appended whole; a crash leaves at most half a line, the
   next append starts on a new line, and a line whose value does not parse is not served. No URL or key is written there.
-- **A node that lacks state** can answer `0x` or zero with no error. The proxy does not keep one case it can see: `0x` as the code of
-  an address that the same run has seen with code at that block or an earlier one (`SUSPECT` in the log, `suspect` in `stats.jsonl`). A zero
-  slot it cannot tell. To drop one chain's cache: `rm -r ~/.cache/mamoru-forks/<chain id>/blocks`; the pin stays.
+- **A node that lacks state** can answer `0x` or zero with no error. The proxy stops the run (exit 90) on one case it can see: `0x` as the code of
+  an address that the same run has seen with code at that block or an earlier one (`SUSPECT` in the log, `suspect` in `stats.jsonl`), whether the answer comes from the upstream or from the disk. A zero
+  slot it cannot tell. To drop one chain's cache: `rm -r ~/.cache/mamoru-forks/<chain id>/<hash folder>`; the pin stays. A block answered for another
+  number than the one asked is an error and is not kept.
 - **A suite that needs the newest block says so.** `startForkProxy(env, { newest: true })` forks the head of the moment and keeps nothing:
   `e2e-eth-convert`, `e2e-bridge-out`, `e2e-l1-userop` (userOps signed against the wall clock: `BRIDGE_SIMULATION` on a pin ten minutes
   old, `CONVERT_PRICE_UNAVAILABLE` on one an hour old) and the Ethereum describe of `approving-signer-fork` (Chainlink's ETH/USD must be
@@ -252,15 +255,15 @@ QuickNode credits in 20 hours, 87 % `eth_getStorageAt` on Base). So every fork r
   `startForkProxy` the chain it forks (`chainId`): it is compared with the upstream's `eth_chainId`, and with no upstream it is the only
   way to know which pin to read. e2e-all hands every `FORK_*` variable on to the scripts (it clears only the production ones).
 - **Limits.** `FORK_UPSTREAM_CAP` (default 100000; 0 for none) counts every request that goes out of the process, retries included, for
-  all its proxies together; at the limit the process stops with `[fork-cache] STOP: …`, exit 86, and its anvil with it. `FORK_CACHE_MAX_MB`
-  (default 4096) is the size of the whole folder: past it nothing more is kept, said once; nothing is evicted. A cap, a size or an age
+  all its proxies together; at the limit the process stops with `[fork-cache] STOP: …`, exit 86, and its anvil with it. An upstream that gives up (an HTTP failure, a rate limit that outlasts the wait) stops it with exit 89, not an answer that a test expecting a refusal could take for one; a call, and the reads of a start before it, keep within one deadline of 40 s; an upstream's error goes on as its code and its message only. `FORK_CACHE_MAX_MB`
+  (default 4096) is the size of the whole folder: past it nothing more is kept, said once; nothing is evicted. Every anvil that forks through the proxy has `--no-storage-caching`: anvil's own cache under `~/.foundry/cache` would keep what the proxy refused to. A cap, a size or an age
   that is empty or not a whole number is refused. A rate limit is asked again, like a timeout, for up to 40 s in all; a JSON-RPC error is
   taken for a rate limit only when its text says so. The text of an upstream's error has its URL, host and key taken out. `FORK_CACHE=0` is
-  the old direct proxy, with the cap and the counts.
+  the old direct proxy, with the cap, the counts and the chain compared. The limit is a safe integer; `pin.ts` goes through the same limit.
 - **Upstream switched off.** `FORK_CACHE_OFFLINE=1` never asks anyone: what is on disk is served, and the first read that is not stops the
   process (exit 87) and says which. A suite that asks for the newest block, or `FORK_CACHE=0`, stops too with it. No variable with a
   URL is needed. The proxy stops its own children (the suite's anvil) when it stops the process; e2e-all also kills the whole group of a
-  script that ends.
+  script that ends; if `pkill` is missing or fails it says so. A script that wants a URL before its proxy starts (its own check of the variable) needs one even with `FORK_CACHE_OFFLINE=1`: give it any value, nothing is asked.
 - **Counts.** Each proxy appends one line to `<folder>/stats.jsonl` when it ends: suite (`FORK_CACHE_LABEL`; the script name under `e2e-all`),
   calls received, served from disk, asked of the upstream (by method), HTTP requests that carried a batch, `suspect`.
 - **A second run is cheaper, not free.** What a run makes up is new each time: the accounts and salts it creates, the signatures and

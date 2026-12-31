@@ -61,7 +61,7 @@ describe.skipIf(!RUN)('backup owner through the relay on a Base fork (#507)', ()
     const s = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
     const port = s.port as number
     s.stop(true)
-    const argv = ['--fork-url', proxy.url, '--chain-id', '8453', '--host', '127.0.0.1', '--port', String(port), '--silent']
+    const argv = ['--fork-url', proxy.url, '--no-storage-caching', '--chain-id', '8453', '--host', '127.0.0.1', '--port', String(port), '--silent']
     assertNoKeyInArgv(argv, ['BASE_FORK_RPC_URL'])
     const bin = Bun.which('anvil')
     if (!bin) throw new Error('anvil is not on PATH')

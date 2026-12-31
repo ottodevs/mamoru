@@ -1,7 +1,7 @@
 import type { Server } from 'bun'
 import { appendFileSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { cacheDir, cacheEnabled, DEFAULT_PIN_MAX_DAYS, DEFAULT_UPSTREAM_CAP, ForkCache, offlineRefusal, spendRequest, stopProcess, wholeFromEnv, DEFAULT_MAX_MB, type CacheStats, type RpcAnswer, type RpcCall } from './fork-cache.ts'
+import { cacheDir, cacheEnabled, CALL_DEADLINE_MS, DEFAULT_PIN_MAX_DAYS, EXIT_UPSTREAM_GAVE_UP, DEFAULT_UPSTREAM_CAP, ForkCache, offlineRefusal, spendRequest, stopProcess, wholeFromEnv, DEFAULT_MAX_MB, type CacheStats, type RpcAnswer, type RpcCall } from './fork-cache.ts'
 import { createEmulator, type Emulation, type Emulator, type Forward, type RpcMsg } from './emulate.ts'
 
 type JsonRpcRequest = { jsonrpc: '2.0'; id: unknown; method: string; params?: unknown[] }
@@ -11,7 +11,7 @@ const LOOPBACK = '127.0.0.1'
 /** The most one upstream request through the fork proxy may take before it is asked again. */
 export const UPSTREAM_TIMEOUT_MS = 30_000
 /** How long the fork proxy keeps asking again, for a rate limit or for no answer alike, before anvil gets the failure (under anvil's own 45 s). */
-export const RATE_LIMIT_WAIT_MS = 40_000
+export const RATE_LIMIT_WAIT_MS = CALL_DEADLINE_MS
 /** An error text that names a rate: only that one is asked again (-32005 alone is not one: some nodes use it for a result that is too big). */
 const RATE_TEXT = /\brate\b|rate.?limit|too many requests|throttl/i
 
@@ -31,30 +31,34 @@ export function scrub(text: string, upstream: string): string {
 
 /**
  * The upstream call of the fork cache and of pin.ts: one POST, a batch when there are several calls. The answer of EACH call comes
- * back with the id of that call (a call asked again after a rate limit is renumbered on the way; by place only when one was sent).
- * `guard` runs before every request that goes out, retries included.
+ * back with the id of that call (a call asked again after a rate limit is renumbered on the way; found by its id as text, never by place), as
+ * its code and its message with the upstream taken out, nothing else. `guard` runs before every request that goes out, retries
+ * included. All the rounds of a call keep within one `deadline`. An upstream that gives up (an HTTP failure, a rate that outlasts the
+ * wait) stops the process with its own exit code, 89: not an answer a test that expects a refusal could take for one.
  */
-export function upstreamCall(upstream: string, guard?: () => void): (calls: RpcCall[]) => Promise<RpcAnswer[]> {
-  return async (calls) => {
-    const started = Date.now()
+export function upstreamCall(upstream: string, guard?: () => void, onStop?: (line: string) => void): (calls: RpcCall[], deadline?: number) => Promise<RpcAnswer[]> {
+  return async (calls, deadline = Date.now() + CALL_DEADLINE_MS) => {
+    const gaveUp = (why: string): never => stopProcess(`[fork-cache] STOP: the upstream gave up: ${why}`, EXIT_UPSTREAM_GAVE_UP, onStop)
     const out: RpcAnswer[] = new Array(calls.length)
     let pending = calls.map((c, i) => ({ c, i }))
     for (let attempt = 0; pending.length; attempt++) {
       const body = pending.length === 1 ? { ...pending[0]!.c, id: 0 } : pending.map((p, j) => ({ ...p.c, id: j }))
-      const res = await askUpstream(upstream, JSON.stringify(body), guard)
-      if (res.status < 200 || res.status >= 300) throw new Error(`upstream HTTP ${res.status}`)
+      const res = await askUpstream(upstream, JSON.stringify(body), guard, deadline)
+      if (res.status < 200 || res.status >= 300) gaveUp(`HTTP ${res.status}`)
       let json: RpcAnswer | RpcAnswer[]
       try {
         json = JSON.parse(res.text) as RpcAnswer | RpcAnswer[]
       } catch {
-        throw new Error('upstream sent no JSON')
+        return gaveUp('no JSON in the answer')
       }
       const answers = Array.isArray(json) ? json : [json]
       const again: typeof pending = []
       pending.forEach((p, j) => {
-        const a = answers.find((x) => x.id === j) ?? (pending.length === 1 ? answers[0] : undefined)
-        if (a?.error && RATE_TEXT.test(a.error.message ?? '') && Date.now() - started < RATE_LIMIT_WAIT_MS) again.push(p)
-        else out[p.i] = a ? { ...a, id: p.c.id, ...(a.error ? { error: { ...a.error, message: scrub(String(a.error.message ?? ''), upstream) } } : {}) } : { jsonrpc: '2.0', id: p.c.id, error: { code: -32603, message: 'no answer from the upstream' } }
+        const a = answers.find((x) => String(x.id) === String(j))
+        if (a?.error && RATE_TEXT.test(a.error.message ?? '')) {
+          if (Date.now() >= deadline) gaveUp('a rate limit that outlasted the wait')
+          again.push(p)
+        } else out[p.i] = a ? (a.error ? { jsonrpc: '2.0', id: p.c.id, error: { code: a.error.code, message: scrub(String(a.error.message ?? ''), upstream) } } : { jsonrpc: '2.0', id: p.c.id, result: a.result }) : { jsonrpc: '2.0', id: p.c.id, error: { code: -32603, message: 'no answer from the upstream' } }
       })
       pending = again
       if (pending.length) await Bun.sleep(Math.min(2_000, 250 * (attempt + 1)))
@@ -63,12 +67,11 @@ export function upstreamCall(upstream: string, guard?: () => void): (calls: RpcC
   }
 }
 
-/** One POST to the upstream, asked again on a timeout or a 429 for up to RATE_LIMIT_WAIT_MS in all. The body is read inside the retry. */
-async function askUpstream(upstream: string, body: string, guard?: () => void): Promise<{ status: number; text: string }> {
-  const started = Date.now()
+/** One POST to the upstream, asked again on a timeout or a 429 until `deadline`. The body is read inside the retry. */
+async function askUpstream(upstream: string, body: string, guard?: () => void, deadline = Date.now() + CALL_DEADLINE_MS): Promise<{ status: number; text: string }> {
   for (let attempt = 0; ; attempt++) {
     guard?.()
-    const left = RATE_LIMIT_WAIT_MS - (Date.now() - started)
+    const left = deadline - Date.now()
     try {
       // Bounded: a request with no answer is asked again here, under anvil's own 45 s fork timeout, instead of holding the read behind it.
       const res = await fetch(upstream, { method: 'POST', headers: { 'content-type': 'application/json' }, body, signal: AbortSignal.timeout(Math.max(1_000, Math.min(UPSTREAM_TIMEOUT_MS, left))) })
@@ -79,7 +82,7 @@ async function askUpstream(upstream: string, body: string, guard?: () => void): 
       }
       return { status: res.status, text: await res.text() }
     } catch {
-      if (Date.now() - started >= RATE_LIMIT_WAIT_MS) return { status: 502, text: 'upstream unavailable' }
+      if (Date.now() >= deadline) return { status: 502, text: 'upstream unavailable' }
       await Bun.sleep(Math.min(2_000, 250 * (attempt + 1)))
     }
   }
@@ -118,6 +121,7 @@ export function startForkProxy(envVar = 'RPC_URL', opts: { newest?: boolean; cha
     : undefined
   // Without the cache (FORK_CACHE=0) the same counters are kept: every request is a request to the upstream.
   const direct: CacheStats = { label: `${label} (direct)`, chainId: null, pin: null, received: 0, batches: 0, hits: 0, upstream: 0, stored: 0, uncacheable: 0, offlineMisses: 0, suspect: 0, passed: {}, asked: {} }
+  let directChain: Promise<void> | undefined
   let flushed = false
   const flush = () => {
     if (flushed) return
@@ -158,6 +162,13 @@ export function startForkProxy(envVar = 'RPC_URL', opts: { newest?: boolean; cha
           return Response.json(Array.isArray(parsed) ? errors : errors[0])
         }
       }
+      directChain ??= (async () => {
+        if (!opts.chainId) return
+        const r = await askUpstream(upstream as string, JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'eth_chainId', params: [] }), guard)
+        const got = Number(BigInt(((JSON.parse(r.text) as { result?: string }).result ?? '0x0') as string))
+        if (got !== opts.chainId) stopProcess(`[fork-cache] STOP: ${envVar}: the upstream is chain ${got} and this suite forks chain ${opts.chainId}`, 88)
+      })()
+      await directChain
       direct.received++
       direct.upstream++
       const res = await askUpstream(upstream as string, body, guard)

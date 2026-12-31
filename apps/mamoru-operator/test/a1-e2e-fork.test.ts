@@ -156,7 +156,7 @@ async function startFork(envVar: string, chainId: number, blockEnv: string, regi
   const proxy = startForkProxy(envVar, { chainId })
   const port = await freePort()
   const block = process.env[blockEnv]
-  const argv = ['--fork-url', proxy.url, ...(block ? ['--fork-block-number', block] : []), '--chain-id', String(chainId), '--host', '127.0.0.1', '--port', String(port), '--no-request-size-limit', '--silent']
+  const argv = ['--fork-url', proxy.url, '--no-storage-caching', ...(block ? ['--fork-block-number', block] : []), '--chain-id', String(chainId), '--host', '127.0.0.1', '--port', String(port), '--no-request-size-limit', '--silent']
   assertNoKeyInArgv(argv, [envVar])
   const bin = Bun.which('anvil')
   if (!bin) throw new Error('anvil is not on PATH (nix shell nixpkgs#foundry)')
@@ -454,6 +454,8 @@ describe.skipIf(!RUN)('#348 A1 end to end on Base and Monad forks (gate of T8)',
   }
 
   beforeAll(async () => {
+    // Both variables before either fork: one unset would leave the other's anvil running.
+    for (const v of ['BASE_FORK_RPC_URL', 'MONAD_FORK_RPC_URL']) if (!process.env[v]) throw new Error(`${v} is not set: name a node that is not one of the operators' (docs/process/rpc-providers.md)`)
     ;[base, monad] = await Promise.all([
       startFork('BASE_FORK_RPC_URL', 8453, 'A1_E2E_BASE_BLOCK', baseRegistry),
       startFork('MONAD_FORK_RPC_URL', 143, 'A1_E2E_MONAD_BLOCK', monadRegistry),

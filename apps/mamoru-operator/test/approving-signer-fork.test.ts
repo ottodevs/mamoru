@@ -112,7 +112,7 @@ async function fork(chain: 'base' | 'l1' | 'monad', chainId: number): Promise<Fo
   const s = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
   const port = s.port as number
   s.stop(true)
-  const argv = ['--fork-url', proxy.url, ...forkUpstreamArgs(), '--chain-id', String(chainId), '--host', '127.0.0.1', '--port', String(port), '--slots-in-an-epoch', '1', '--no-request-size-limit', '--silent']
+  const argv = ['--fork-url', proxy.url, '--no-storage-caching', ...forkUpstreamArgs(), '--chain-id', String(chainId), '--host', '127.0.0.1', '--port', String(port), '--slots-in-an-epoch', '1', '--no-request-size-limit', '--silent']
   assertNoKeyInArgv(argv, [env])
   const bin = Bun.which('anvil')
   if (!bin) throw new Error('anvil is not on PATH')

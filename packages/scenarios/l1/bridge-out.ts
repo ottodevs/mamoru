@@ -106,7 +106,7 @@ note('route', true, `Across, ${Number(AMOUNT) / 1e6} USDC → ${Number(outputAmo
 
 // --- 2. Fork ----------------------------------------------------------------------------------------------------
 loadUpstream()
-const proxy = startForkProxy('L1_RPC_URL', { chainId: 1 })
+const proxy = startForkProxy('L1_RPC_URL', { newest: true, chainId: 1 })
 const real = createPublicClient({ transport: http(proxy.url, { timeout: 60_000 }) })
 if ((await real.getChainId()) !== 1) throw new Error('the upstream RPC is not Ethereum Mainnet')
 // Latest, not finalized: the quote timestamp must not be ahead of the fork's clock.
@@ -114,7 +114,7 @@ const forkBlock = await real.getBlockNumber()
 const portProbe = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
 const port = portProbe.port as number
 portProbe.stop(true)
-const argv = ['--fork-url', proxy.url, '--fork-block-number', String(forkBlock), '--chain-id', String(LAB_CHAIN_ID), '--host', '127.0.0.1', '--port', String(port), '--no-request-size-limit']
+const argv = ['--fork-url', proxy.url, '--no-storage-caching', '--fork-block-number', String(forkBlock), '--chain-id', String(LAB_CHAIN_ID), '--host', '127.0.0.1', '--port', String(port), '--no-request-size-limit']
 assertNoKeyInArgv(argv, ['L1_RPC_URL'])
 const dir = mkdtempSync(join(tmpdir(), 'mamoru-l1-bridge-'))
 const anvil = Bun.spawn([anvilBinary(), ...argv], { stdout: Bun.file(join(dir, 'anvil.log')), stderr: Bun.file(join(dir, 'anvil.log')), env: sanitizedEnv() })

@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, truncateSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ForkCache, offlineRefusal, outgoing, spendRequest, wholeFromEnv, type ForkCacheOptions, type RpcAnswer, type RpcCall } from './fork-cache.ts'
@@ -13,8 +13,9 @@ const R_OK = `0x${'a'.repeat(64)}` // a receipt in block 0x10
 const R_LATE = `0x${'b'.repeat(64)}` // a receipt in block 0x7777, above the pin
 
 /** A fake node: block HEAD is the finalized and the newest; every state read answers a value made from its params. It counts what it was asked. */
-function fakeNode(opts: { reverse?: boolean } = {}) {
+function fakeNode(opts: { reverse?: boolean; noPinBlock?: boolean } = {}) {
   const asked: RpcCall[] = []
+  const deadlines: (number | undefined)[] = []
   const one = (c: RpcCall): RpcAnswer => {
     const id = c.id
     const ok = (result: unknown): RpcAnswer => ({ jsonrpc: '2.0', id, result })
@@ -24,7 +25,7 @@ function fakeNode(opts: { reverse?: boolean } = {}) {
         return ok('0x2105')
       case 'eth_getBlockByNumber': {
         const n = p[0] === 'latest' || p[0] === 'finalized' ? HEAD : Number(p[0])
-        return ok(n > HEAD ? null : { number: `0x${n.toString(16)}`, hash: hashOf(n), timestamp: `0x${Math.floor(Date.now() / 1000).toString(16)}` })
+        return ok(n > HEAD || (opts.noPinBlock && p[0] !== 'latest' && p[0] !== 'finalized') ? null : { number: `0x${n.toString(16)}`, hash: hashOf(n), timestamp: `0x${Math.floor(Date.now() / 1000).toString(16)}` })
       }
       case 'eth_getStorageAt':
         return ok(`0x${String(p[2]).slice(2).padStart(64, '0')}`)
@@ -38,23 +39,25 @@ function fakeNode(opts: { reverse?: boolean } = {}) {
         return { jsonrpc: '2.0', id, error: { code: -32000, message: 'nope' } }
     }
   }
-  const call = async (calls: RpcCall[]) => {
+  const call = async (calls: RpcCall[], deadline?: number) => {
     asked.push(...calls)
+    deadlines.push(deadline)
     const out = calls.map(one)
     return opts.reverse ? out.reverse() : out
   }
-  return { asked, call }
+  return { asked, deadlines, call }
 }
 
 /** A folder with the pin of chain 8453 on block HEAD, taken an hour ago. */
 function pinned(extra: Partial<{ ageDays: number; hash: string }> = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'fc-'))
-  mkdirSync(join(dir, '8453', 'blocks'), { recursive: true })
+  mkdirSync(join(dir, '8453', (extra.hash ?? hashOf(HEAD)).slice(2, 18)), { recursive: true })
   const timestamp = Math.floor(Date.now() / 1000) - Math.floor((extra.ageDays ?? 0) * 86_400)
   writeFileSync(join(dir, '8453', 'pin.json'), JSON.stringify({ number: HEAD, hash: extra.hash ?? hashOf(HEAD), timestamp, pinnedAt: Date.now() - 3_600_000 }))
   return dir
 }
-const shardFile = (dir: string, name: string) => join(dir, '8453', 'blocks', `${name}.jsonl`)
+const folder = (dir: string) => join(dir, '8453', hashOf(HEAD).slice(2, 18))
+const shardFile = (dir: string, name: string) => join(folder(dir), `${name}.jsonl`)
 function make(dir: string, node: ReturnType<typeof fakeNode>, extra: Partial<ForkCacheOptions> = {}) {
   const stops: string[] = []
   const c = new ForkCache({ dir, label: 't', expectChainId: 8453, call: node.call, onStop: (l) => void stops.push(l), ...extra })
@@ -181,8 +184,7 @@ describe('fork cache (otto/mamoru#650)', () => {
     const d = make(dir, node)
     const out = await d.answer([rd('eth_getStorageAt', [ADDR, '0xb', '0x3e8'], 1), rd('eth_getStorageAt', [ADDR, '0x9', '0x3e8'], 2)])
     expect(out[1]!.result).toBe('0x09')
-    const lines = readFileSync(file, 'utf8').split('\n')
-    expect(lines.length).toBe(4) // good, torn, the new one, and the end
+    expect(readFileSync(file, 'utf8')).toContain('"0x0\n["') // the new line starts on a line of its own
     const e = fakeNode()
     const out2 = await make(dir, e).answer([rd('eth_getStorageAt', [ADDR, '0xb', '0x3e8']), rd('eth_getStorageAt', [ADDR, '0xa', '0x3e8'])])
     expect(out2[0]!.result).toBe(`0x${'3e8'.padStart(64, '0')}`)
@@ -260,7 +262,7 @@ describe('fork cache (otto/mamoru#650)', () => {
     expect(node.asked.at(-1)!.params![2]).toBe('0x20')
   })
 
-  test('0x for an address this run saw with code is not kept', async () => {
+  test('0x for an address this run saw with code stops the run (exit 90), from the upstream and from the disk', async () => {
     const dir = pinned()
     const c = make(dir, fakeNode())
     const proxy = '0x000000000000000000000000000000000000c0de'
@@ -269,9 +271,32 @@ describe('fork cache (otto/mamoru#650)', () => {
     expect(c.stats.suspect).toBe(0)
     const d = make(dir, fakeNode())
     await d.answer([rd('eth_getCode', [proxy, '0x200'])])
-    d['codeAt'].set(proxy, 0x20)
-    expect((await d.answer([rd('eth_getCode', [proxy, '0x30'])]))[0]!.result).toBe('0x')
+    d['codeAt'].set(proxy, 0x20) // seen with code at 0x20 ...
+    await expect(d.answer([rd('eth_getCode', [proxy, '0x30'])])).rejects.toThrow('SUSPECT') // ... and 0x at 0x30 (the fake says 0x below 0x100)
     expect(d.stats.suspect).toBe(1)
+    // the same from the disk: a 0x that an earlier version kept
+    appendFileSync(shardFile(dir, '48'), `\n${JSON.stringify(['eth_getCode', [proxy, '0x30']])}\t"0x"\n`)
+    const e = make(dir, fakeNode())
+    await e.answer([rd('eth_getCode', [proxy, '0x200'])])
+    e['codeAt'].set(proxy, 0x20)
+    await expect(e.answer([rd('eth_getCode', [proxy, '0x30'])])).rejects.toThrow('SUSPECT')
+  })
+
+  test('a compare of the pin that fails stops the run and says how to go without it; a block answered for another number is an error and is not kept; ids are text', async () => {
+    const dir = pinned()
+    const failing = fakeNode()
+    const orig = failing.call
+    failing.call = async (calls, d) => (await orig(calls, d)).map((a, i) => (calls[i]!.method === 'eth_getBlockByNumber' && calls[i]!.params![0] === '0x3e8' ? { jsonrpc: '2.0' as const, id: a.id, error: { code: -32000, message: 'timeout' } } : a))
+    const f = make(dir, failing)
+    await expect(f.answer([rd('eth_blockNumber', [])])).rejects.toThrow('FORK_CACHE_OFFLINE=1 runs without')
+    const node = fakeNode()
+    const wrong = node.call
+    node.call = async (calls, d) => (await wrong(calls, d)).map((a, i) => (calls[i]!.method === 'eth_getBlockByNumber' && calls[i]!.params![0] === '0x20' ? { ...a, result: { number: '0x21', hash: hashOf(0x21) } } : { ...a, id: String(a.id) }))
+    const c = make(dir, node)
+    const [r] = await c.answer([rd('eth_getBlockByNumber', ['0x20', false])])
+    expect(r!.error?.message).toContain('answered block 0x21 for block 0x20')
+    await c.answer([rd('eth_getBlockByNumber', ['0x20', false])])
+    expect(asked(node, 'eth_getBlockByNumber')).toBe(3) // the pin compare, and the wrong block twice: not kept
   })
 
   test('the limit counts every request, retries included, and an empty or fractional value is refused', () => {
@@ -286,7 +311,7 @@ describe('fork cache (otto/mamoru#650)', () => {
     outgoing.requests = 0
     expect(wholeFromEnv('X', { X: '5' })).toBe(5)
     expect(wholeFromEnv('X', {})).toBeUndefined()
-    for (const bad of ['', ' ', '1.5', '-1', 'abc', '1e3']) expect(() => wholeFromEnv('X', { X: bad })).toThrow('whole number')
+    for (const bad of ['', ' ', '1.5', '-1', 'abc', '1e3', '9007199254740993']) expect(() => wholeFromEnv('X', { X: bad })).toThrow('whole number')
   })
 
   test('stopping ends the process with the code and takes the suite\'s anvil with it', async () => {
@@ -297,6 +322,58 @@ describe('fork cache (otto/mamoru#650)', () => {
     expect(await proc.exited).toBe(86)
     await Bun.sleep(300)
     expect(() => process.kill(pid, 0)).toThrow()
+  })
+
+  test('a refused write is held in memory; a null line on disk is skipped; no block for the pin\'s number stops the run; one deadline for the start and the first read', async () => {
+    const dir = pinned()
+    const node = fakeNode()
+    const c = make(dir, node)
+    await c.answer([rd('eth_blockNumber', [])])
+    expect(new Set(node.deadlines).size).toBe(1) // the chain id, the pin's hash and the call: one deadline
+    chmodSync(folder(dir), 0o500)
+    try {
+      await c.answer([rd('eth_getStorageAt', [ADDR, '0x5', '0x3e8'])])
+      await c.answer([rd('eth_getStorageAt', [ADDR, '0x5', '0x3e8'])])
+    } finally {
+      chmodSync(folder(dir), 0o700)
+    }
+    expect(asked(node, 'eth_getStorageAt')).toBe(1)
+    writeFileSync(shardFile(dir, '1000'), `${JSON.stringify(['eth_getStorageAt', [ADDR, '0x6', '0x3e8']])}\tnull\n`)
+    const later = fakeNode()
+    await make(dir, later).answer([rd('eth_getStorageAt', [ADDR, '0x6', '0x3e8'])])
+    expect(asked(later, 'eth_getStorageAt')).toBe(1)
+    await expect(make(pinned(), fakeNode({ noPinBlock: true })).answer([rd('eth_blockNumber', [])])).rejects.toThrow('no block')
+  })
+
+  test('state and logs by a hash this run does not know are asked and not kept; a send is refused', async () => {
+    const dir = pinned()
+    const node = fakeNode()
+    const c = make(dir, node)
+    const stranger = { blockHash: hashOf(0x77) }
+    for (let i = 0; i < 2; i++) {
+      await c.answer([rd('eth_getStorageAt', [ADDR, '0x8', stranger]), rd('eth_getLogs', [{ address: '0x00000000000000000000000000000000000000aa', blockHash: hashOf(0x77) }])])
+    }
+    expect(asked(node, 'eth_getStorageAt')).toBe(2)
+    expect(asked(node, 'eth_getLogs')).toBe(2)
+    const [sent] = await c.answer([rd('eth_sendRawTransaction', ['0x01'])])
+    expect(sent!.error?.code).toBe(-32601)
+    expect(asked(node, 'eth_sendRawTransaction')).toBe(0)
+  })
+
+  test('an upstream that gives up stops the process with its own code; an error goes on as its code and its message only', async () => {
+    const lines: string[] = []
+    const down = Bun.serve({ port: 0, fetch: () => new Response('no', { status: 500 }) })
+    const limited = Bun.serve({ port: 0, fetch: () => Response.json({ jsonrpc: '2.0', id: 0, error: { code: -32005, message: 'rate limit exceeded' } }) })
+    const odd = Bun.serve({ port: 0, fetch: () => Response.json({ jsonrpc: '2.0', id: 0, error: { code: -32000, message: 'nope', data: { url: 'https://secret.example/key' } } }) })
+    try {
+      await expect(upstreamCall(`http://${down.url.host}/k`, undefined, (l) => void lines.push(l))([rd('x', [0])])).rejects.toThrow('gave up')
+      await expect(upstreamCall(`http://${limited.url.host}/k`, undefined, (l) => void lines.push(l))([rd('x', [0])], Date.now() - 1)).rejects.toThrow('rate limit that outlasted')
+      expect(lines.length).toBe(2)
+      const [r] = await upstreamCall(`http://${odd.url.host}/k`)([rd('x', [0])])
+      expect(r!.error).toEqual({ code: -32000, message: 'nope' })
+    } finally {
+      for (const x of [down, limited, odd]) x.stop(true)
+    }
   })
 
   test('nothing but chain data is on disk: no URL, no key', async () => {

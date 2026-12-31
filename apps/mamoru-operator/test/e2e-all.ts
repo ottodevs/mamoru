@@ -1,5 +1,5 @@
 // Runs every e2e-*.ts one after the other, each under a timeout, and prints a PASS/FAIL table. Exit 1 when any fails.
-// Needs foundry on PATH. Forks read E2E_RPC_URL (Base) and E2E_L1_RPC_URL (Ethereum), public nodes when unset, never the
+// Needs foundry on PATH. Forks read E2E_RPC_URL (Base), E2E_L1_RPC_URL (Ethereum) and E2E_MONAD_RPC_URL, which have no default (unset, a script stops and names it), never the
 // live operator's providers: every script runs without its variables (otto/mamoru#450, e2e-env.ts). E2E_TIMEOUT_S: per
 // script (default 900; e2e-sets.ts raises it for a known slow one). E2E_JOBS: scripts run at once (default 1; the smoke
 // set defaults to 2). Each script picks free ports and its own forks, so they do not share state.
