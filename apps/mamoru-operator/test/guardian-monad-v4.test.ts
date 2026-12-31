@@ -588,9 +588,8 @@ describe('the operator of the home', () => {
         expect([name, alone.acc.guardian]).toEqual([name, guardian])
         const { i, acc } = base({ acc: acc0, every })
         agree(i, acc, agreed([], nonce, over))
-        // Off, the record is of this operator's own node (recordGuardian), and what two providers say changes nothing of it.
-        expect([every, name, acc.guardian]).toEqual([every, name, stays || !every ? guardian : undefined])
-        if (every) expect([name, moves(acc, 'two').filter((m) => m.address === FILE)]).toEqual([name, stays ? [] : [{ address: FILE, nonce: String(nonce - 1n) }]])
+        expect([every, name, acc.guardian]).toEqual([every, name, stays ? guardian : undefined])
+        expect([name, moves(acc, 'two').filter((m) => m.address === FILE)]).toEqual([name, stays ? [] : [{ address: FILE, nonce: String(nonce - 1n) }]])
       }
     // On an account created with its file the team's Safe goes too when its set-up never ran.
     const pending = { address: TEAM, at: old.at, pending: { nonce: '3' } }
@@ -758,8 +757,8 @@ describe('before a Safe is made on Monad, two providers say what the home holds'
   const made: AccountContext = { ...ctx, address: counterfactualAddress(accountSetup([SIGNER], 7n, webAuthnSigner(live.x, live.y), baseRegistry, [], FILE)), guardian: FILE }
   const madeSpec = { ...spec, home: getAddress(made.address) as Address }
   const there: AccountContext = { ...made, accountKey: 'k@143', chainId: 143, address: v4RemoteFromSpec(made, madeSpec, monadRegistry, 8453).address, remote: madeSpec }
-  /** Both operators and the client between them, as boot joins them. `created`: the file came with the account; else it was set later. */
-  function pair(o: { home?: Address[]; every?: boolean; created?: boolean; none?: boolean } = {}) {
+  /** Both operators and the client between them, as boot joins them. `created`: the file came with the account; else it was set later. `monad`: every Safe recovered there, when it is not as on Base. */
+  function pair(o: { home?: Address[]; every?: boolean; monad?: boolean; created?: boolean; none?: boolean } = {}) {
     const [mine, at] = o.created === false || o.none ? [ctx, rctx] : [made, there]
     const remoteSafe = getAddress(at.address) as Address
     const home = world(safeWith(o.home ?? [FILE], { safe: getAddress(mine.address) as Address, teams, codeOf: (a) => (a === FILE || a === STRANGER ? '0x' : recoveryModuleCode(a)) }))
@@ -769,7 +768,7 @@ describe('before a Safe is made on Monad, two providers say what the home holds'
     let reads = 0
     const provider = (operator: string) => ({ operator, client: { ...home.client, getBlock: (a: object) => (reads++, home.client.getBlock(a as never)) } as unknown as typeof home.client })
     const witnesses = [provider('one'), provider('two')]
-    const m = side(143, remote, { chainWrites: [143], recoveryWitnesses: 'none', oneAuth: oneAuthV4Deployment(monadRegistry)!, homeClient: home.client, ...every }, { remoteKeys: { k: KEY } })
+    const m = side(143, remote, { chainWrites: [143], recoveryWitnesses: 'none', oneAuth: oneAuthV4Deployment(monadRegistry)!, homeClient: home.client, ...every, ...(o.monad === undefined ? {} : { recoversEverySafe: o.monad }) }, { remoteKeys: { k: KEY } })
     const b = side(8453, home, { recoveryWitnesses: witnesses, ...every })
     const saves = { n: 0 }
     ;(b.op as unknown as { store: { save: () => void } }).store.save = () => void saves.n++
@@ -976,6 +975,29 @@ describe('before a Safe is made on Monad, two providers say what the home holds'
     // Somebody put one there outside Mamoru: no bare one is made.
     const found = pair({ none: true, home: [STRANGER] })
     expect([await found.read(() => found.peer.provision(found.at)), found.asked, found.m.sent]).toEqual([['REMOTE_GUARDIAN_UNSIGNED', 2], [['provision', { home: [STRANGER] }]], []])
+  })
+
+  test('two operators of which one recovers every Safe and the other does not yet: no Safe there gets money or is announced without what the home holds', async () => {
+    type Inside = { guardedRemote(a: AccountState): boolean; heldAsHome(a: AccountState, r: RemoteProvision): Promise<boolean | null>; remoteGuardianFresh(a: AccountState): boolean }
+    // The home's first: the one on Monad does not look at what the request names, and makes it with nothing. It says that it runs, and not what it holds.
+    const first = pair({ created: false, monad: false })
+    expect([(await first.read(() => first.peer.provision(first.at)))[1], first.asked, first.m.sent.length]).toEqual([2, [['provision', { home: [FILE] }]], 1])
+    first.acc.oneAuth = { remote: { domain: 15, address: first.remoteSafe, sessionKey: SESSION, ready: false, capUsd: '1000000000', accountKey: 'k@143' } } as unknown as AccountState['oneAuth']
+    const i = first.b.op as unknown as Inside
+    expect([i.guardedRemote(first.acc), await i.heldAsHome(first.acc, { state: 'active', address: first.remoteSafe }), i.remoteGuardianFresh(first.acc)]).toEqual([true, null, false])
+    // The one on Monad first: the home's names nothing for an account whose file came later or that has none, so nothing is made until it turns too.
+    const later = pair({ created: false, every: false, monad: true })
+    expect([(await later.read(() => later.peer.provision(later.at)))[0], later.asked, later.m.sent]).toEqual(['REMOTE_GUARDIAN_NOT_OFFERED', [], []])
+    const none = pair({ none: true, home: [], every: false, monad: true })
+    expect([await none.read(() => none.peer.provision(none.at)), none.asked, none.m.sent]).toEqual([['REMOTE_HOME_UNCONFIRMED', 0], [['provision', {}]], []])
+    // With the file of the creation it is made with that, or waits: while only the one on Monad has turned, its owner cannot sign for it there.
+    for (const [every, monad, signs, made] of [[true, false, 'OK', 1], [false, true, 'GUARDIAN_NOT_OFFERED_REMOTE', 0]] as const) {
+      const w = pair({ every, monad })
+      expect([every, (await w.read(() => w.peer.provision(w.at)))[0], w.asked]).toEqual([every, 'REMOTE_GUARDIAN_UNSIGNED', [['provision', { home: [FILE] }]]])
+      expect([every, (await w.read(w.prepare))[0], (await w.read(w.sign))[0]]).toEqual([every, signs, signs])
+      await w.read(() => w.peer.provision(w.at))
+      expect([every, w.m.sent.length]).toEqual([every, made])
+    }
   })
 
   test('with nobody to say whether one may be there, nothing is asked', async () => {

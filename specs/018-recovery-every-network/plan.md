@@ -199,7 +199,7 @@ end of a set-up or a removal: never after a wait, in which something later can l
 | `creationFileLeft` | The file of the creation left the home. | By two providers past every move, one recovery module on or none. | Never. | No: one node, and the receipt of its removal, do not write it. |
 | `creationFileUnsure` {nonce} | Two recovery modules were on at that nonce, and the file is not on the one that is read. | By two providers. | By two providers past that nonce that show it there. By two that do not: `creationFileLeft` takes its place. | No: the nonce is of two providers. |
 | `filesHad` {chain, address, sent, gone} | The files each Safe has had, or was sent with that nonce. | Before each send, on disk, or nothing is sent. By each read, of one node too. | Never. `gone` is of a read, and a later one that shows the file ends it. | One file, not the account. A file that is refused for it has no power there by two providers. If a node made it up, that file cannot be set up, and a new one can. |
-| `guardian` {at, pending, proof} | The guardian of the home that Mamoru set up, or that two providers found. | Before the set-up is sent, with its nonce (`pending`). One that nobody recorded, by two providers. | By two providers past every move that do not show it: a pass asks them too while a removal of it is not settled. `pending`, by a look that shows it. | No. One node puts nothing on it and takes nothing off it. That is with `RECOVERS_EVERY_SAFE`; until then one node does both, see below. |
+| `guardian` {at, pending, proof} | The guardian of the home that Mamoru set up, or that two providers found. | Before the set-up is sent, with its nonce (`pending`). One that nobody recorded, by two providers. | By two providers past every move that do not show it: a pass asks them too while a removal of it is not settled. `pending`, by a look that shows it. | No. One node puts nothing on it and takes nothing off it. |
 | `teamGuardians` | The Safes of the team that the home holds, for a start that has them in no setting any more. | By a look that shows one of the settings. | By a look that does not. | No: the next look puts it back. What waits for the home's guardians goes by the record too. |
 | `oneAuth.remote.guardian` {held, at} | Money for the Safe on Monad waits until it holds what the home holds. | Before the request that puts guardians there, on disk, or nothing is sent. With the first line that names that Safe or calls it ready. | `held` is of each answer of the operator there. The mark, only when that request was refused before anything left, and not for a guardian that is there: one request at a time, under the owner-set lock, and the pass that asks waits for it. | No. `held` is asked again at each pass. |
 | `remoteGuardianSigs` (operator on Monad) | What the owner signed for a Safe that is not made. | Before the owner is told that it is kept. | When that Safe is there, or when the home, by two providers, holds something else. | No. The owner signs again. |
@@ -215,19 +215,10 @@ something else than the record. An account like its record costs none in a day; 
 until two providers settled it, and with two recovery modules on that is for as long as they are. A pass that wants to
 make a Safe on Monad asks again after 1 minute, 2, 4 and so on up to 60, whether the home stops it (no answer, a removal
 that can still run, a guardian on record, two modules) or lets it and the operator there does not make it: at most 30 reads
-in a day, 840 calls, for one account with such a Safe to make. The same goes for an enable on Ethereum that is held back. So
+in a day, 840 calls, for one account with such a Safe to make. An enable on Ethereum that is held back waits the same way, for
+a minute the first time: 29 reads. So
 what a pass makes can come up to an hour after what stopped it is over. What an owner does is asked at once, each time, and
 ends that wait: a signature for that Safe, a move to V4, a start.
-
-**While `RECOVERS_EVERY_SAFE` is false.** The record of the guardian (`guardian`) is what it was: it follows this operator's
-own node at each look and at the receipt of a removal (`recordGuardian`, `submitGuardianRemove`), and no `found` is
-written. Two providers change nothing of it. So one node that is wrong can take a guardian off the record, and a Safe on
-another network is then made without it. Two ways are as before this spec: a set-up whose nonce that node shows as spent,
-with no guardian there, and what it shows after a removal. One is newer: an account created with a file has the team's Safe
-on record, and that node can take it off too. The file of the creation is not of one node: where two providers do not show
-it on the home, or cannot say it, no Safe is made with it, and that is all that this list adds until then. For this reason
-`guardian_recovery` is opened to nobody but accounts named by their key until the constant is true. The constant chooses one
-rule or the other, for every account, and the old one goes in the commit that turns it.
 
 **What it does not cover.** A guardian that somebody puts on the home outside Mamoru is not known here before somebody looks
 at the account. A `look` that was wrong and that no later look corrected is the same one when that guardian does leave,

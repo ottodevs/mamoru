@@ -501,10 +501,11 @@ describe('#594: removing a signer, the account gate', () => {
     expect(await code(base.op.prepareBackupOwner(ctx, { remove: backupKey.address }))).toBe('SIGNER_LAST_METHOD')
   })
 
-  test('the recovery file is not removed through Mamoru from an account with a Safe on another network', async () => {
+  test('an operator that does not reach every Safe removes no recovery file from an account with one on another network', async () => {
     const base = world({ chain: { owners: [backupKey.address, SIGNER], nonce: 4n, block: 50n, relayerNonce: 1 } })
     base.acc.remote = { chainId: 143, address: REMOTE as Hex, spec: DESIGN_C, permissionIds: [], ready: true }
     base.acc.guardian = { address: strangerAddr, at: 'then', proof: { kind: 'file', nonce: '1' } }
+    Object.assign((base.op as unknown as { cfg: object }).cfg, { recoversEverySafe: false })
     expect(await code(base.op.prepareGuardianRemove(ctx, { guardian: strangerAddr }))).toBe('GUARDIAN_NOT_OFFERED_REMOTE')
   })
 })

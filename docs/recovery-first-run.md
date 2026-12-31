@@ -52,7 +52,7 @@ const signed = join(c.response.authenticatorData, await crypto.subtle.digest('SH
 bun -e "import { recoveryPasskeyOwner } from '@mamoru/account/guardian/recovery'; console.log(recoveryPasskeyOwner(BigInt('<0x… x>'), BigInt('<0x… y>')).address)"
 ```
 
-Write it down: it is the only address to compare with. `newOwner` in the answer of `POST /api/recovery/prepare` has to be the same; a refused prepare has none. **Never take it from the operator's record or from the chain:** they say who asked, and that can be somebody else.
+Write it down: it is the only address to compare with. `newOwner` in the answer of `POST /api/recovery/prepare` has to be the same; a refused prepare has none. Once the app recovers every Safe (`RECOVERS_EVERY_SAFE`), there is no prepare: it is the new owner in the text of `POST /api/recovery/start`, `proof.message`, which the browser wrote. **Never take it from the operator's record or from the chain:** they say who asked, and that can be somebody else.
 
 The operator's record, only to find a transaction: `jq '.accounts["<account key>"].guardianRecovery | {state, owner, txHash}' accounts.json` in the state of the Base operator, read only.
 

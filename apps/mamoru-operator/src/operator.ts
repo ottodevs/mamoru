@@ -890,6 +890,8 @@ type GuardianMove = NonNullable<AccountState['guardianMoves']>[number]
 const MOVE_MS = 2 * GUARDIANS_NOW_MAX_AGE_S * 1000
 /** How long after two providers were asked in vain a pass asks them again, the first time (homeByPass): less than the minute between two passes, for the read takes some of it. */
 const SILENT_MS = 50_000
+/** The longest of those waits. */
+const SILENT_MOST_MS = 3_600_000
 const recent = (m: GuardianMove, since = Date.now()): boolean => since - Date.parse(m.at) < MOVE_MS
 /** Whether a read of that Safe at `now`, or one that finds none (null), begun at `since`, can be from before this move. While the Safe is at the nonce of a removal that one can still run. */
 const mayBeBefore = (m: GuardianMove, now: bigint | null, since: number): boolean => (recent(m, since) && (now === null || now <= BigInt(m.nonce))) || (m.by === 'removal' && (now === null || now === BigInt(m.nonce)))
@@ -2392,7 +2394,7 @@ export class Operator {
   /** The guardian that a Safe elsewhere would not hold: the one on record, or one that is seen on the home and that two providers have not settled. */
   private guardianOnHome(acc?: AccountState): string | null {
     if (acc?.guardian) return 'the account has a recovery guardian on Base, which a Safe on another network would not hold'
-    return this.everySafe && foundUnsettled(acc) ? 'a recovery guardian was seen on the account on Base, and whether it is there could not be confirmed yet' : null
+    return foundUnsettled(acc) ? 'a recovery guardian was seen on the account on Base, and whether it is there could not be confirmed yet' : null
   }
 
   /**
@@ -2543,7 +2545,7 @@ export class Operator {
     const reads = step === 'sign' || makes
     const blocked = this.guardianBlocksRemote(accountKey, ctx)
     // What a read of two providers can end.
-    const doubt = !!blocked && !!acc && (creationFileInDoubt(acc) || (this.everySafe && (acc.guardian ? this.goingOff(acc) : !!foundUnsettled(acc))))
+    const doubt = !!blocked && !!acc && (creationFileInDoubt(acc) || (acc.guardian ? this.goingOff(acc) : !!foundUnsettled(acc)))
     if (blocked && !doubt) refuse(blocked)
     // One that follows its home is made with what that holds, also when no guardian of it is on record.
     const follows = step === 'sign' || (!!ctx.remote && isV4RemoteSpec(ctx.remote))
@@ -3391,13 +3393,11 @@ export class Operator {
 
   /**
    * What lasts of the home is what two providers agree on: a guardian on record that is not there any more leaves it, and one that is there and
-   * that no record names is on it from now on. Until every Safe is recovered the record follows one node (recordGuardian), and this leaves it as
-   * it is. Answers whether anything changed.
+   * that no record names is on it from now on. Answers whether anything changed.
    */
   private settleHome(acc: AccountState, home: Extract<GuardianRead, { kind: 'safe' }>): boolean {
     if (acc.ctx.remote) return false
     this.silentHomes.delete(acc.accountKey)
-    if (!this.everySafe) return false
     const there = inPower(home)
     const two = home.recoveryModulesOn.length > 1
     // With a second recovery module on it may be on that one.
@@ -3409,8 +3409,9 @@ export class Operator {
     // One that is there needs no word more: once it left, the next time is another one. One that is not says nothing for as long as this node goes
     // on showing it. With two modules on it may be on the other one.
     const holds = (m: GuardianMove) => there.some((g) => isAddressEqual(g as Address, m.address as Address))
-    const seen = !two && !!acc.guardianMoves?.some((m) => m.by === 'found' && (!m.settled || holds(m)))
-    if (seen) acc.guardianMoves = acc.guardianMoves!.flatMap((m) => (m.by !== 'found' ? [m] : holds(m) ? [] : [{ ...m, settled: true as const }]))
+    const here = (m: GuardianMove) => m.by === 'found' && m.chainId === this.cfg.chainId && isAddressEqual(m.safe as Address, acc.ctx.address as Address)
+    const seen = !two && !!acc.guardianMoves?.some((m) => here(m) && (!m.settled || holds(m)))
+    if (seen) acc.guardianMoves = acc.guardianMoves!.flatMap((m) => (!here(m) ? [m] : holds(m) ? [] : [{ ...m, settled: true as const }]))
     for (const g of [gone, found]) if (g) this.noteMove(acc, this.cfg.chainId, g, home.nonce - 1n, 'two')
     return !!(gone || found || seen)
   }
@@ -3423,10 +3424,12 @@ export class Operator {
    * the wait where it can (remoteMayStart), and so does any other read of that home, so that the next pass asks at once.
    */
   private async homeByPass(acc: AccountState): Promise<Exclude<GuardianRead, { kind: 'unread' }>> {
-    const was = this.silentHomes.get(acc.accountKey)
+    // One that nothing asked for since says nothing of now: the Safe it was for was made.
+    const kept = this.silentHomes.get(acc.accountKey)
+    const was = kept && Date.now() - kept.next < SILENT_MOST_MS ? kept : undefined
     if (was && Date.now() < was.next && was.next - Date.now() <= was.wait) throw homeUnread()
     return this.guardiansConfirmed(acc, 'home').finally(() => {
-      const wait = Math.min(2 * (was?.wait ?? SILENT_MS / 2), 3_600_000)
+      const wait = Math.min(2 * (was?.wait ?? SILENT_MS / 2), SILENT_MOST_MS)
       this.silentHomes.set(acc.accountKey, { next: Date.now() + wait, wait })
     })
   }
@@ -3445,11 +3448,10 @@ export class Operator {
   /**
    * Those of these that are to be on record, one of them, and are not: a key before the team's Safe. Any record keeps a Safe on another network from being set up
    * without a recovery method. One set at creation is in that Safe's own setup, so of such an account only the team's Safe is recorded, which
-   * is not. A home holds its creation file from its first block: once it is gone, a key there again is one that was found. None until every Safe
-   * is recovered (recordGuardian).
+   * is not. A home holds its creation file from its first block: once it is gone, a key there again is one that was found.
    */
   private unrecorded(acc: AccountState, there: readonly string[], nonce: bigint): string[] {
-    if (!this.everySafe || (acc.guardian && !this.missing(acc, there, nonce))) return []
+    if (acc.guardian && !this.missing(acc, there, nonce)) return []
     const team = there.filter((g) => this.isTeam(g))
     return acc.ctx.guardian && !acc.creationFileLeft ? team : [...there.filter((g) => !this.isTeam(g)), ...team]
   }
@@ -3461,7 +3463,7 @@ export class Operator {
   private async askWhereUnlike(acc: AccountState, there: readonly string[], nonce: bigint): Promise<void> {
     const created = acc.ctx.guardian as Address | undefined
     const left = !!created && !acc.creationFileLeft && nonce > 0n && !there.some((g) => isAddressEqual(g as Address, created))
-    if (!acc.ctx.remote && (left || (this.everySafe && (this.missing(acc, there, nonce) || foundUnsettled(acc))))) await this.askHome(acc)
+    if (!acc.ctx.remote && (left || this.missing(acc, there, nonce) || foundUnsettled(acc))) await this.askHome(acc)
   }
 
   /** What lasts of the home by two providers (settleHome, noteCreationFile), beside something that needs no answer of theirs. */
@@ -3971,7 +3973,7 @@ export class Operator {
   /**
    * What this operator's own node shows of the home in a look, or after what landed: the set-up on its way is there, the files of the list and the
    * Safes of the team that are there now, and which came or left since the last one (noteMove). It is the word of one node, so it takes no
-   * guardian off the record: that is of two providers (settleHome), or of recordGuardian until every Safe is recovered. Answers whether anything changed, for the caller to write.
+   * guardian off the record: that is of two providers (settleHome). Answers whether anything changed, for the caller to write.
    */
   private noteHome(acc: AccountState, r: { guardians: readonly string[]; moduleEnabled: boolean; nonce: bigint; modulesNotRead?: readonly unknown[] }): boolean {
     const [chainId, safe, there] = [this.cfg.chainId, acc.ctx.address, inPower(r)]
@@ -3983,7 +3985,7 @@ export class Operator {
     const set = !!rec?.pending && there.some((g) => isAddressEqual(g as Address, rec.address as Address))
     if (set) {
       this.noteMove(acc, chainId, rec.address, BigInt(rec.pending!.nonce), 'setup')
-      if (this.everySafe) acc.guardian = { address: rec.address, at: now(), ...(rec.proof ? { proof: rec.proof } : {}) }
+      acc.guardian = { address: rec.address, at: now(), ...(rec.proof ? { proof: rec.proof } : {}) }
     }
     // One that no record names keeps a Safe elsewhere from being made until two providers settle it (guardianOnHome). One that they did, and
     // that is not shown any more, is over: the next time is another one.
@@ -4000,41 +4002,6 @@ export class Operator {
     const before = this.noteFiles(acc, chainId, safe, unlisted as string[])
     const files = this.noteFiles(acc, chainId, safe, r.guardians, { whole: r.modulesNotRead === undefined, off: !r.moduleEnabled, nonce: r.nonce })
     return !!back.length || set || found || team || before || files
-  }
-
-  /**
-   * Until every Safe is recovered (RECOVERS_EVERY_SAFE), the record follows the home's Safe as this operator's own node just read it, as it always
-   * did. It names the guardian Mamoru set up while that one is there, else one found there, a key before the team's Safe. Any record keeps a Safe
-   * on another network from being set up without a recovery method. One set at creation is in that Safe's own setup, so of such an account only the
-   * team's Safe is recorded, which is not; and one that already has Safes elsewhere keeps them running. It goes with the constant, and with it
-   * what submitGuardianRemove does of the record: then two providers say it (settleHome). Answers whether anything of it changed.
-   */
-  private recordGuardian(acc: AccountState, status: Extract<GuardianStatusJson, { state: 'deployed' }>): boolean {
-    if (this.everySafe) return false
-    const at = inPower(status)
-    const created = acc.ctx.guardian
-    const on = created ? at.filter((g) => this.isTeam(g)) : at
-    const rec = acc.guardian
-    // One that signed at Mamoru is recorded on any account, also on one created with another file.
-    const there = !!rec && (rec.proof ? at : on).some((g) => isAddressEqual(g as Address, rec.address as Address))
-    // The Safe is not past the recorded setup: it can still land, or this read is from before it did. Nothing else that is there takes its place.
-    const setup = rec?.pending ?? rec?.proof
-    if (rec && !there && setup && BigInt(status.nonce) <= BigInt(setup.nonce)) return false
-    const found = on.find((g) => !this.isTeam(g)) ?? on[0]
-    if (rec && there) {
-      if (!rec.pending) return false
-      acc.guardian = { address: rec.address, at: new Date().toISOString(), ...(rec.proof ? { proof: rec.proof } : {}) }
-    } else if (found) {
-      if (!rec && this.otherChainSafe(acc)) return false
-      acc.guardian = { address: getAddress(found), at: new Date().toISOString() }
-    } else if (rec && (rec.pending || created)) {
-      // The Safe spent that nonce on something else and holds no guardian: the setup can never land. Or the team's was removed.
-      delete acc.guardian
-    } else if (rec?.proof) {
-      // Gone from the Safe: if a key is there again, it is one that was found.
-      acc.guardian = { address: rec.address, at: rec.at }
-    } else return false
-    return true
   }
 
   /** Which of the home's guardians are the team's, by this configuration or by the one that knew them: a value that is taken out is noticed by it. */
@@ -4095,8 +4062,7 @@ export class Operator {
   /** What a status of the home changes of what is known here, written down at once: after a wait it could be from before what landed meanwhile. */
   private noteStatus(acc: AccountState, status: GuardianStatusJson): void {
     if (status.state !== 'deployed') return
-    const changed = [this.noteHome(acc, { ...status, nonce: BigInt(status.nonce) }), this.recordGuardian(acc, status)].some(Boolean)
-    if (changed || this.recordUnsaved.has(acc.accountKey)) this.saveRecord(acc)
+    if (this.noteHome(acc, { ...status, nonce: BigInt(status.nonce) }) || this.recordUnsaved.has(acc.accountKey)) this.saveRecord(acc)
   }
 
   /** A status of the home as the panel is told it, with what only this operator knows of it. It writes nothing. */
@@ -4211,6 +4177,8 @@ export class Operator {
         const at = { nonce: nonce.toString() }
         this.keep(acc, () => {
           if (asked?.file) this.noteSent(acc, this.cfg.chainId, live.safe, asked.file, nonce)
+          // Beside a file the team's Safe has no record of its own that says from when it is there.
+          if (asked?.team) this.noteMove(acc, this.cfg.chainId, asked.team, nonce, 'setup')
           acc.guardian = { address: getAddress(guardian!), at: new Date().toISOString(), pending: at, ...(asked?.proof ? { proof: { kind: asked.proof, ...at } } : {}) }
           return true
         })
@@ -4218,11 +4186,6 @@ export class Operator {
       // otto/mamoru#615: the app says at the send too which Safe of the team this account can take. Another one, or none, ends a setup with the team.
       const agreed = team && typeof body?.team === 'string' && body.team.toLowerCase() === team.address.toLowerCase() ? { team } : {}
       const done = await this.guardianRelay().submit({ ...account, ...agreed }, 'setup', body, onSend, gateNow, turn).catch((e) => this.backupRefusal(e))
-      // Beside a file on record the team's Safe has none of its own that says from when it is there.
-      if (asked?.team && spends !== undefined) {
-        this.noteMove(acc, this.cfg.chainId, asked.team, spends, 'setup')
-        this.saveRecord(acc)
-      }
       console.log(`[guardian] ${ctx.accountKey.slice(0, 8)} ${shortAddress(live.safe)} guardian set${done.txHash ? ` tx ${done.txHash}` : ''}`)
       this.noteLanded(acc, done)
       return this.landed(acc, done)
@@ -4343,10 +4306,9 @@ export class Operator {
     if (moving) return moving
     if (this.canAlwaysGo(acc, guardian)) return null
     // RC-14: with every Safe in reach each one is removed with its own approval, and it is removed when none holds it.
-    // Until then it is as it was before: `otherChainSafe` does not know of a Safe on Ethereum that a withdrawal made and no set-up of
-    // Mamoru's (`safeElsewhere` does), so from such an account the file goes from Base and stays there, if it was made with it.
-    // RECOVERS_EVERY_SAFE cannot go true with this as it is, and guardian-every-safe.test.ts fails on the day it does.
-    if (!this.everySafe && this.otherChainSafe(acc)) return { code: 'GUARDIAN_NOT_OFFERED_REMOTE', message: 'the recovery file cannot be removed yet from an account with a Safe on another network' }
+    // An operator that does not reach every Safe refuses it when one is known elsewhere: `safeElsewhere` knows of the Safe on Ethereum that
+    // a withdrawal made too, which can hold the file.
+    if (!this.everySafe && this.safeElsewhere(acc)) return { code: 'GUARDIAN_NOT_OFFERED_REMOTE', message: 'the recovery file cannot be removed yet from an account with a Safe on another network' }
     return null
   }
 
@@ -4387,23 +4349,15 @@ export class Operator {
         this.removalSent(acc, this.cfg.chainId, guardian, nonce)
       }
       done = await this.guardianRelay().submit(await this.removing(acc, live, 'home'), 'remove', body, onSend).catch((e) => this.backupRefusal(e))
-      // The record follows the chain: no guardian left there, none recorded here, and the one that stays when one does (recordGuardian).
-      const none = done.status.state === 'deployed' ? !done.status.guardians.length : done.remaining === '0'
-      if (!this.everySafe && none && acc.guardian) {
-        delete acc.guardian
-        // Written with what its status says of it, when that was read.
-        if (done.status.state === 'deployed') this.recordUnsaved.add(acc.accountKey)
-        else this.saveRecord(acc)
-      }
       // Under the lock: another one can land while two providers are waited for, and what this one says is from before that.
       this.noteLanded(acc, done)
       console.log(`[guardian] ${ctx.accountKey.slice(0, 8)} ${shortAddress(live.safe)} guardian removed${done.txHash ? ` tx ${done.txHash}` : ''}`)
     } finally {
       release()
     }
-    // The receipt is of one node. That it left for good, and with every Safe in reach the end of its record, are of two: these, or the ones of the
-    // next look or pass. Until then no Safe is made with it, by the note above. Nothing of the account waits for them.
-    if (this.everySafe || (acc.ctx.guardian && !acc.creationFileLeft)) await this.askHome(acc)
+    // The receipt is of one node. That it left for good, and the end of its record, are of two: these, or the ones of the next look or pass. Until
+    // then no Safe is made with it, by the note above. Nothing of the account waits for them.
+    await this.askHome(acc)
     return this.landed(acc, done)
   }
 

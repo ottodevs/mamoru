@@ -691,7 +691,7 @@ describe('the account record with the team on it, operator (#615)', () => {
     const w = today(o)
     const flags: { team_guardian?: string[] | null } = { team_guardian: null }
     const acc = { accountKey: 'k', ctx: { ...ctx, ...c }, trusted: true, active: true, grants: [], revoked: [], managedTokenIds: [], depositsAfter: '0', historyFromBlock: '0', epoch: 0, ops: [], seq: 0 } as unknown as AccountState
-    const cfg = { chainId: 8453, registry: baseRegistry, blockTimeMs: 2_000, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, ...(w.teams ? { teamSafe: w.teams } : {}), opsFlags: () => ({ ...offered, team_guardian: flags.team_guardian === null, team_safe_trial: settings?.trial === null }), opsScopedFlags: () => ({ guardian_recovery: null, approve_any_passkey: null, ...flags, ...(settings?.trial === undefined ? {} : { team_safe_trial: settings.trial }) }), ...(settings ? { opsBetaAccounts: () => settings.beta, opsSettingsFresh: () => settings.fresh !== false } : {}) } as OperatorConfig
+    const cfg = { chainId: 8453, recoversEverySafe: false, registry: baseRegistry, blockTimeMs: 2_000, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, ...(w.teams ? { teamSafe: w.teams } : {}), opsFlags: () => ({ ...offered, team_guardian: flags.team_guardian === null, team_safe_trial: settings?.trial === null }), opsScopedFlags: () => ({ guardian_recovery: null, approve_any_passkey: null, ...flags, ...(settings?.trial === undefined ? {} : { team_safe_trial: settings.trial }) }), ...(settings ? { opsBetaAccounts: () => settings.beta, opsSettingsFresh: () => settings.fresh !== false } : {}) } as OperatorConfig
     const { client } = (w.guardian as unknown as { deps: { client: PublicClient } }).deps
     Object.assign(cfg, { recoveryWitnesses: twoLike(() => client) })
     const accounts: Record<string, AccountState> = { k: acc }
@@ -1243,19 +1243,20 @@ describe('the account record with the team on it, operator (#615)', () => {
       expect(d.acc.guardian).toEqual({ address: stranger, at: expect.any(String) })
       outside(d, FILE)
       expect(await seen(d)).toEqual(refused(FILE))
-      // Removed, and nothing in its place: still on record, so nothing is set up elsewhere, and no longer proved.
+      // Removed, and nothing in its place: two providers do not show it, so it is on record no more.
       const gone = operator()
       gone.acc.guardian = { ...proved }
       expect(await seen(gone)).toEqual({ found: [], offered: true, team: 'ok' })
-      expect(gone.acc.guardian).toEqual({ address: FILE, at: 'then' })
+      expect(gone.acc.guardian).toBeUndefined()
       outside(gone, FILE)
       expect(await seen(gone)).toEqual(refused(FILE))
     })
 
-    test('a node that is behind the setup takes nothing from it', async () => {
+    test('a node that is behind the setup takes nothing from it, and neither do two providers that are', async () => {
       const d = operator({ on: [] })
       const at = { ...proved, proof: { kind: 'file' as const, nonce: '3' } }
       d.acc.guardian = { ...at }
+      d.acc.guardianMoves = [{ chainId: 8453, safe: SAFE, address: FILE, nonce: '3', at: new Date().toISOString(), by: 'setup' }]
       await d.op.guardianStatus(ctx)
       expect(d.acc.guardian).toEqual(at)
     })
@@ -1310,7 +1311,10 @@ describe('the account record with the team on it, operator (#615)', () => {
     test('a cancel, sent once, with the account as it is after it', async () => {
       const d = plain(recovering(FILE))
       expect(await cancelled(d)).toMatchObject({ state: 'done', action: 'cancel', status: { state: 'deployed', request: null, foundGuardians: lower([FILE]) } })
-      expect([d.w.sent, d.acc.guardian?.address, d.disk.guardian?.address]).toEqual([[SAFE], FILE, FILE])
+      // One that no record names is on it once two providers show it, which the next look asks.
+      expect([d.w.sent, d.acc.guardian, d.acc.guardianMoves?.map((m) => [m.by, m.address])]).toEqual([[SAFE], undefined, [['found', FILE]]])
+      await d.op.guardianStatus(ctx)
+      expect([d.acc.guardian?.address, d.disk.guardian?.address]).toEqual([FILE, FILE])
     })
 
     test('a cancel that landed is told as such when its record cannot be saved, or the account is not on record any more', async () => {
@@ -1491,9 +1495,9 @@ describe('the account record with the team on it, operator (#615)', () => {
     await now()
     Object.assign(d.w.chain.held.get(RECOVERY_MODULE)!, { guardians: [FILE], threshold: 1n })
     expect(await now()).toEqual([lower([FILE]), lower([FILE])])
-    // A record that says nothing of how it was shown does not make it known, and goes.
+    // A record that says nothing of how it was shown does not make it known.
     d.acc.guardian = { address: FILE, at: 'then' }
-    expect([await now(), kept()]).toEqual([[lower([FILE]), lower([FILE])], undefined])
+    expect([await now(), kept()]).toEqual([[lower([FILE]), lower([FILE])], { address: FILE, at: 'then' }])
   })
 
   test('a setup stopped by the disk leaves the record as it was, in memory too', async () => {
@@ -1510,13 +1514,14 @@ describe('the account record with the team on it, operator (#615)', () => {
   test('one save for each read while the disk is full, and one that works ends it', async () => {
     const d = operator(has(stranger))
     d.disk.full = true
-    for (const saves of [1, 2]) {
+    // The first one lists that guardian too, and two providers put it on record.
+    for (const saves of [2, 3]) {
       await d.op.guardianStatus(ctx)
       expect(d.disk.saves).toBe(saves)
     }
     d.disk.full = false
     for (let i = 0; i < 2; i++) await d.op.guardianStatus(ctx)
-    expect([d.disk.saves, d.disk.guardian?.address]).toEqual([3, stranger])
+    expect([d.disk.saves, d.disk.guardian?.address]).toEqual([4, stranger])
   })
 
   test('what landed is told as done, whatever fails beside it', async () => {
