@@ -220,10 +220,9 @@ export function pricedSince(last: StopBook['last'], obs: Observation, prices: St
 export function flowSince(last: StopBook['last'], obs: Observation, value: bigint, prices: StopPrices, known: Known, by: { owner: boolean; engine: boolean; unsure: boolean }, policy: PolicyVersion): bigint {
   const { atOnce, off, least, others } = pricedSince(last, obs, prices, known, policy)
   const slack = gainSlackOf(BigInt(last.value))
-  const own = value - known.came + known.saved
   const traded = by.engine && !by.unsure && !by.owner && !others && off >= -slack && off <= slack
   const from = traded ? atOnce : least
-  const money = by.owner || known.came !== 0n || known.saved !== 0n || own < from || own > from + slack
+  const money = by.owner || known.came !== 0n || known.saved !== 0n || value < from || value > from + slack
   return money ? value - from : 0n
 }
 

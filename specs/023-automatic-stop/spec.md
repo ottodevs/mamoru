@@ -97,10 +97,11 @@ It uses the sessions already signed: it only asks for less of what the policy al
     fall, by as much of the 0.5 % as the prices moved.
   - **The account's own operations are never a loss.** The engine decides them on a read that counts and they land at once, before the
     prices move. So what the prices did is what they did to what it holds now, and what is off that, up to the same slack, is what the
-    operations cost. Both are parts of the account that was left: a harvest beside them leaves less to fall. The least counts, as for anybody's, when more than that is off it, when the pools hold less than the engine had
-    left in them or rose by more than that did, when an operation of the owner is beside it, when a review in between did not count (what the engine did then may have
-    come after the fall), and when USDC came in beside one whose hash nobody has yet: that may be what it sold for. One that reverted
-    moved nothing. One still on its way counts for the interval it was sent in, and one of a later block than the read for the next.
+    operations cost. Both are parts of the account that was left: a harvest beside them leaves less to fall. The least counts, as for
+    anybody's, when more than that is off it, when the pools hold less than the engine had left in them or rose by more than that did,
+    when an operation of the owner is beside it, when a review in between did not count (what the engine did then may have come after
+    the fall), and when USDC came in beside one whose hash nobody has yet: that may be what it sold for. One that reverted moved
+    nothing. One still on its way counts for the interval it was sent in, and one of a later block than the read for the next.
   - **A withdrawal in the same interval as a fall is not told apart from one before it.** The stop takes the worse of the two: it can
     see up to W / (V − W) more of a fall than there was, with W out of an account of V, and never less. An account of 1,000 with 300 in
     the pools, a fall of a tenth and then 600 out: 370 are left, and the stop reads them at 0.925 of their high, not at 0.97. It sells
