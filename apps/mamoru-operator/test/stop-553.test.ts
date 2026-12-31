@@ -2045,19 +2045,23 @@ describe('what both reviews of its sixth round found (otto/mamoru#649)', () => {
   })
 
   test('a swap of the engine and something else that moved: the fall is of the worst order, also when all of it is within what a swap may cost', async () => {
-    const cases: [number, Partial<StoredOp>, Holds, number][] = [
+    const cases: [number, Partial<StoredOp>, Holds, number, number?][] = [
       // 300 bought, 1.5 % less, and 300 sold with another wallet: 9 of the 1,000, not the 4.5 of what is left.
       [300, {}, { stable: 695.5, weth: 300, by: 0.985 }, -0.009],
       // 150 sold, and 100 that nobody saw come in: the engine may not have been the only one that sold.
       [-150, {}, { stable: 950, weth: 150, by: 0.8 }, -0.06],
       // It asked for 300 and its quote was for 100. Then half as much again, and 50 out: the rise was of the 200 left.
       [-300, { quotedIn: String(world().seen({ weth: 100 }).balances.WETH) }, { stable: 750, weth: 200, by: 1.5 }, 0.1],
+      // 100 harvested, which left 900 to fall, 30 % less, and 20 sold with another wallet: 6 of what fell is not there now. Next to the
+      // share of 900 that the prices took it would look like 2.
+      [0, {}, { stable: 614, weth: 280, by: 0.7 }, -90 / 900, 100],
     ]
-    for (const [usdc, op, x, by] of cases) {
+    for (const [usdc, op, x, by, saved] of cases) {
       const w = world()
       await w.review(LOOSE)
       w.later()
-      swap(w, usdc, op)
+      if (saved) w.harvest(saved)
+      else swap(w, usdc, op)
       await w.review(x)
       expect(-fell(w)).toBeCloseTo(by, 4)
     }
