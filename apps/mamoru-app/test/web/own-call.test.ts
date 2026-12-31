@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { expect, test } from 'bun:test'
-import { httpClient, SIGNUP_LIST_URL } from '../../src/web/api/client.ts'
+import { httpClient } from '../../src/web/api/client.ts'
 import { guardianStatus, sendGuardianSetup } from '../../src/web/lib/guardian.ts'
 import { notOurs, ownCall } from '../own-call.ts'
 
@@ -24,7 +24,7 @@ test('the client asks for relative paths only, whatever it is asked, but for the
       await from.run(asked, () => ask(...(name === 'guardianStatusOfThePanel' ? ['own-call'] : ['own-call', {}])))
       // The recovery screens' client is only loaded: its paths are in guardian-recovery.test.ts.
       expect([name, asked.length]).toEqual([name, name === 'recovery' ? 0 : 1])
-      if (name === 'signupNotify') expect(asked).toEqual([SIGNUP_LIST_URL])
+      if (name === 'signupNotify') expect(asked).toEqual(['https://mamoru.lol/api/notify'])
       else for (const url of asked) expect([name, ownCall(url), new URL(url, 'https://own.test').origin]).toEqual([name, true, 'https://own.test'])
     }
   } finally {
