@@ -24,12 +24,12 @@ export const stepsCopy = {
   checking: 'Mamoru is checking it.',
   saving: 'Mamoru is saving its details.',
   preparing: 'Getting this approval ready.',
-  confirming: (network: string) => `${network} is confirming it. Nothing to approve.`,
+  confirming: (network: string) => `${network} is confirming it. Nothing to approve now.`,
   // The last approval was given and Mamoru has it: the rest needs nobody, with this open or closed.
   confirmingLast: (network: string) => `${network} is confirming it. You can close this.`,
   // Spec 024: every approval was given with the one on Base, and Mamoru sends the others once Base has the change.
   confirmingBase: (rest: string) => `Base first, then ${rest}. Nothing else to approve.`,
-  sending: (network: string) => `Mamoru is sending it to ${network}. Nothing to approve.`,
+  sending: (network: string) => `Mamoru is sending it to ${network}. Nothing to approve now.`,
   // It went out, and nobody said that it arrived.
   arriving: (network: string) => `Mamoru is checking whether it reached ${network}.`,
   buttons: { create: 'Create passkey', connect: 'Connect wallet', confirm: 'Confirm passkey', confirmWallet: 'Confirm in wallet', approve: 'Approve with passkey', again: 'Try again', check: 'Check again', finish: 'Finish', restart: 'Start again' },

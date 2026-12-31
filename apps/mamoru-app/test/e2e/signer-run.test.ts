@@ -207,12 +207,12 @@ describe('a second passkey, line by line', () => {
     })
     w.add('passkey', nets({ 143: 'in-sync' }))
     for (let i = 0; i < 3; i++) await w.go()
-    expect(w.hint()).toBe('Base is confirming it. Nothing to approve.')
+    expect(w.hint()).toBe('Base is confirming it. Nothing to approve now.')
     hold['8453']!()
     await tick()
     await w.go()
     // Approved, but nobody said that Mamoru has it: closing the page now could lose it.
-    expect(w.hint()).toBe('Monad is confirming it. Nothing to approve.')
+    expect(w.hint()).toBe('Monad is confirming it. Nothing to approve now.')
     wait.every = 5
     pendingAt143 = true
     hold['143']!()
@@ -228,12 +228,12 @@ describe('a second passkey, line by line', () => {
     const v = world({ 'approve 8453': (signed) => { signed(); throw refused('BACKUP_PENDING') }, owners: () => ({ state: 'deployed', owners: [HOME] }) }, () => Promise.reject(new Error('down')))
     v.add('passkey')
     for (let i = 0; i < 3; i++) await v.go()
-    expect([v.run().taken, v.hint()]).toEqual([true, 'Base is confirming it. Nothing to approve.'])
+    expect([v.run().taken, v.hint()]).toEqual([true, 'Base is confirming it. Nothing to approve now.'])
     // The same with the networks read: a new passkey still has to be saved after it.
     const u = world({ 'approve 8453': (signed) => { signed(); throw refused('BACKUP_PENDING') }, owners: () => ({ state: 'deployed', owners: [HOME] }) })
     u.add('passkey', nets({}))
     for (let i = 0; i < 3; i++) await u.go()
-    expect([u.run().taken, u.hint()]).toEqual([true, 'Base is confirming it. Nothing to approve.'])
+    expect([u.run().taken, u.hint()]).toEqual([true, 'Base is confirming it. Nothing to approve now.'])
     // A wallet has nothing to save: that one can be closed.
     const x = world({ 'approve 8453': (signed) => { signed(); throw refused('BACKUP_PENDING') }, owners: () => ({ state: 'deployed', owners: [HOME] }) })
     x.add(async () => ({}) as never, nets({}))
@@ -865,6 +865,17 @@ describe('#676: every network approved in a row', () => {
     t.stop()
     expect([t.all.every((l) => !/143 (now|waiting|next)/.test(l)), u.run().at]).toEqual([true, 'end'])
 
+    // The same, and at the next look it did not arrive: approved again, and why.
+    let arrives = true
+    const y = world({ 'approve 143': (signed) => (signed(), { state: 'pending' }), 'ask 143': () => { if (arrives && y.calls.includes('approve 143')) throw new Error(FOLLOW_PENDING); if (!arrives) return { state: 'sign', follow: { chainId: 143, network: 'x', prepared: prepared(143) } } } }, () => nets({ 143: 'behind' }, signer))
+    y.remove(nets({ 143: 'in-sync' }))
+    for (let i = 0; i < 3; i++) await y.go()
+    await tick(20)
+    expect([y.lines(), y.run().error]).toEqual([['8453 done', '143 given', 'networks now'], runCopy.notYet('Monad')])
+    arrives = false
+    await y.go()
+    expect([y.lines(), y.run().error, buttonOf(y.run())]).toEqual([['8453 done', '143 now'], runCopy.notThere('Monad'), 'Approve with passkey'])
+
     // Out, and that network says that it did not arrive: approved again.
     const x = world({ 'approve 143': (signed) => (signed(), { state: 'pending' }) }, () => nets({ 143: 'behind' }, signer))
     x.remove(nets({ 143: 'in-sync' }))
@@ -875,6 +886,14 @@ describe('#676: every network approved in a row', () => {
     await x.go()
     await tick(20)
     expect([x.lines(), x.run().error, buttonOf(x.run())]).toEqual([['8453 done', '143 now'], runCopy.notThere('Monad'), 'Approve with passkey'])
+  })
+
+  test('Base refused it because another network waits for an earlier change: it is not shown as given while that is looked for', async () => {
+    let reads = 0
+    const w = world({ 'approve 8453': (signed) => { signed(); throw refused('BACKUP_FOLLOWERS_BEHIND', 'Finish first.') } }, () => (reads++ ? new Promise<SignerNetworks>(() => {}) : nets({ 143: 'in-sync' })))
+    w.remove(nets({ 143: 'in-sync' }))
+    for (let i = 0; i < 2; i++) await w.go()
+    expect([w.lines(), w.run().out]).toEqual([['8453 waiting', '143 next'], false])
   })
 
   test('the page reloaded with one that was sent there: it is given from the first moment', async () => {
@@ -903,7 +922,7 @@ describe('#676: every network approved in a row', () => {
     landed()
     await tick()
     // Never that Monad has it, nor that this can be closed: nobody said so.
-    expect([w.lines().slice(2), w.hint()]).toEqual([['8453 done', '143 given', '1 given', 'networks waiting'], 'Mamoru is sending it to Monad. Nothing to approve.'])
+    expect([w.lines().slice(2), w.hint()]).toEqual([['8453 done', '143 given', '1 given', 'networks waiting'], 'Mamoru is sending it to Monad. Nothing to approve now.'])
     await new Promise((r) => setTimeout(r, 250))
     expect([w.run().at, runEnd(w.run()), store.size]).toEqual(['end', 'Passkey added on Base, Monad and Ethereum.', 0])
     // No network was asked to prepare anything, and nothing more was signed or sent.
@@ -984,7 +1003,7 @@ describe('#676: every network approved in a row', () => {
     expect(w.lines().slice(2)).toEqual(['8453 now', '143 next'])
     // Another one may still turn up: it is not said that nothing else will be asked.
     for (let i = 0; i < 2; i++) await w.go()
-    expect([w.lines().slice(2), w.hint()]).toEqual([['8453 given', '143 given', 'networks waiting'], 'Base is confirming it. Nothing to approve.'])
+    expect([w.lines().slice(2), w.hint()]).toEqual([['8453 given', '143 given', 'networks waiting'], 'Base is confirming it. Nothing to approve now.'])
   })
 
   test('refused on Base: nothing that was given with it is kept or used', async () => {
@@ -1095,7 +1114,7 @@ describe('#676: every network approved in a row', () => {
       heard.add(w.hint())
       await new Promise((r) => setTimeout(r, 4))
     }
-    expect([...heard]).toEqual(['Mamoru is sending it to Monad. Nothing to approve.', 'Mamoru is checking whether it reached Monad.'])
+    expect([...heard]).toEqual(['Mamoru is sending it to Monad. Nothing to approve now.', 'Mamoru is checking whether it reached Monad.'])
     expect(said(w)).toEqual(['sign 143', 'approve 8453'])
   })
 

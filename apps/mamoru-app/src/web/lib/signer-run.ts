@@ -564,7 +564,10 @@ async function go(d: RunDeps, run: SignerRun, note?: string): Promise<void> {
         if (later(e) && work.do === 'add') keep(d, id, { prepared: work.ready.prepared })
         else if (current(d, id)?.second) keep(d, id)
         else record(accountKey, run.token, null)
-        if (behind(e)) return earlier(d, run, redo, e)
+        if (behind(e)) {
+          to({ doing: 'ready', out: false })
+          return earlier(d, run, redo, e)
+        }
         return void to({ ...back(later(e) ? work : redo), error: says(e) })
       }
       return onBase(d, id, named)
@@ -821,7 +824,8 @@ async function look(d: RunDeps, id: number, chain: number, how: 'ask' | 'sent' |
         forget(d, id, chain)
         say = mine === 'over' ? runCopy.approveExpired : runCopy.changed(networkName(chain))
       }
-      say ??= current(d, id)?.moved && d.lib.OTHER_CHANGE
+      const now = current(d, id)
+      say ??= now?.moved ? d.lib.OTHER_CHANGE : now?.out ? runCopy.notThere(networkName(chain)) : undefined
       return void set(d, id, { doing: 'tap', work: { do: 'follow', follow: step.follow }, unsure: false, ...(say ? { error: say } : {}) })
     }
     if (step.state === 'done') return hasIt(d, id, chain)
