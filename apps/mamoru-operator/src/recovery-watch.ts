@@ -323,8 +323,11 @@ export const newToWatch = (entries: readonly WatchedRecovery[], r: Extract<Guard
 export const requestWord = (r: Exclude<GuardianRead, { kind: 'unread' }>): string =>
   r.kind === 'none' ? 'no Safe' : `${r.recoveryNonce} ${r.request ? [r.request.executeAfter, r.request.newThreshold, ...r.request.newOwners.map((o) => getAddress(o)).toSorted()].join(' ') : 'nothing'}`
 
-/** Whether a read shows an entry's request, with its nonce. */
-export const showsEntry = (e: WatchedRecovery, r: Exclude<GuardianRead, { kind: 'unread' }>): boolean => r.kind === 'safe' && !!r.request && sameRequest(e, r.request) && r.recoveryNonce === BigInt(e.recoveryNonce)
+/** Whether a read shows an entry's request, with whatever nonce. */
+export const waitsStill = (e: WatchedRecovery, r: Exclude<GuardianRead, { kind: 'unread' }>): boolean => r.kind === 'safe' && !!r.request && sameRequest(e, r.request)
+
+/** The same, with its nonce. */
+export const showsEntry = (e: WatchedRecovery, r: Exclude<GuardianRead, { kind: 'unread' }>): boolean => waitsStill(e, r) && (r as { recoveryNonce: bigint }).recoveryNonce === BigInt(e.recoveryNonce)
 
 /** The module an entry waits on. */
 export const watchedModule = (e: Pick<WatchedRecovery, 'module'>): Address => getAddress(e.module ?? RECOVERY_MODULE)
@@ -336,12 +339,12 @@ export const watchedModule = (e: Pick<WatchedRecovery, 'module'>): Address => ge
  * `block`: the one it was made in, with its time in unix seconds; absent when that is one provider's word (otto/mamoru#652): an entry keeps the one it had. `noBlock`: it is, and then a request that this read does not
  * show waits as before, for nobody could say how it ended. How a request that is gone ended is not for a read to say: it is
  * `ended` here, and its events tell. `stands`: the block of an entry's end was read just now and is the chain's. `lost`: the block an
- * entry was last seen to wait in was, and is not.
+ * entry was last seen to wait in was, and is not. `alone`: what this read says of an entry that was known otherwise is one provider's word (otto/mamoru#642): it stays as it was.
  */
 export function stepWatch(
   prev: readonly WatchedRecovery[],
   read: GuardianRead,
-  at: { chainId: number; safe: Address; waitOf: (module: Address) => number | undefined; nowMs: number; ours: (r: RecoveryRequest) => boolean; block?: EndBlock & { time: number }; stands?: (e: WatchedRecovery) => boolean; noBlock?: boolean; lost?: (e: WatchedRecovery) => boolean },
+  at: { chainId: number; safe: Address; waitOf: (module: Address) => number | undefined; nowMs: number; ours: (r: RecoveryRequest) => boolean; block?: EndBlock & { time: number }; stands?: (e: WatchedRecovery) => boolean; noBlock?: boolean; lost?: (e: WatchedRecovery) => boolean; alone?: (e: WatchedRecovery) => boolean },
 ): { next: WatchedRecovery[]; events: WatchEvent[]; changed: boolean; behind?: true } {
   const iso = new Date(at.nowMs).toISOString()
   let next = prev.map((e) => ({ ...e }))
@@ -364,7 +367,7 @@ export function stepWatch(
   // The read must not be behind: it no longer shows a request, or shows another one, or one from before with the nonce of then. What was
   // seen in a block that is not the chain's any more says nothing of this one: the request that waits takes its nonce from here.
   const ahead = open.filter((e) => read.recoveryNonce < BigInt(e.recoveryNonce))
-  if (ahead.some((e) => !at.lost?.(e))) return { next, events, changed, behind: true }
+  if (ahead.some((e) => !at.lost?.(e) || at.alone?.(e))) return { next, events, changed, behind: true }
   for (const e of ahead) {
     if (e === waits) continue
     Object.assign(e, { status: 'dropped', endedAt: iso })
@@ -375,7 +378,7 @@ export function stepWatch(
   const taken = () => ({ next, events, changed, ...(behind ? { behind: true as const } : {}) })
   for (const e of open) {
     if (e === waits || e.status !== 'pending') continue
-    if (at.noBlock) {
+    if (at.noBlock || at.alone?.(e)) {
       behind = true
       continue
     }
@@ -383,6 +386,7 @@ export function stepWatch(
     events.push({ kind: 'ended', entry: { ...e } })
     changed = true
   }
+  if (waits?.status === 'ended' && at.alone?.(waits)) return { next, events, changed, behind: true }
   if (waits) {
     const ours = at.ours(req)
     const startedAt = began(req.executeAfter)?.toString() ?? waits.startedAt

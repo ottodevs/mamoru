@@ -101,7 +101,7 @@ import type { AloneRecovery } from '@mamoru/account/guardian/recovery-alone'
 import type { RecoveryTargets } from '@mamoru/account/guardian/recovery-every'
 import { inPower, readGuardian, readRecoveryWait, RecoveryModuleCodeError, recoveryModulePin, RECOVERY_MODULE, waitText, type GuardianClient, type GuardianRead, type GuardianStatusJson, type RecoveryRequest, setUpWaitSeconds, socialRecoveryModuleAbi, type GuardianFollow } from '@mamoru/account/guardian'
 import { canStart, keepSigned, mayBeGood, signedOf, unspent, withSigned, type SignedRecovery } from './recovery-signed.ts'
-import { alsoDenied, endInEvents, endKnown, landings, moduleProblem, newToWatch, openEntry, ownersAgainst, RECOVERY_EVENTS_UNMARKED_S, RecoveryEvents, RECOVERY_FINAL_ASK_MS, reportedEntry, requestWord, showsEntry, stepWatch, tooOld, undoEnd, watchedModule, watchMany, watchOne, type EndBlock, type RecoveriesView, type RecoveryEnd, type WatchedRecovery, type SafeModules, type WatchEvent, type WatchRead } from './recovery-watch.ts'
+import { alsoDenied, endInEvents, endKnown, landings, moduleProblem, newToWatch, openEntry, ownersAgainst, RECOVERY_EVENTS_UNMARKED_S, RecoveryEvents, RECOVERY_FINAL_ASK_MS, reportedEntry, requestWord, showsEntry, stepWatch, tooOld, undoEnd, waitsStill, watchedModule, watchMany, watchOne, type EndBlock, type RecoveriesView, type RecoveryEnd, type WatchedRecovery, type SafeModules, type WatchEvent, type WatchRead } from './recovery-watch.ts'
 import { keptFor, prepareRemoteGuardian, remoteGuardianAtProvision, remoteGuardianHeld, RemoteGuardianError, sameGuardians, signedFor, submitRemoteGuardian, type RemoteGuardianPorts, type RemoteGuardianTarget, type RemoteGuardianView } from './remote-guardian.ts'
 import { ETHEREUM_BLOCK_SECONDS, GuardianRecoveryRelay, RECOVERS_EVERY_SAFE, RECOVERY_FINAL_LATE_MS, RECOVERY_GAS, RECOVERY_NOT_BOUND_EVERY_MS, RECOVERY_OPEN_EVERY_S, RECOVERIES_AT_ONCE, RECOVERY_NONCE_LOST_MS, RECOVERY_PASS_LATE_EVERY_MS, RECOVERY_PASS_LATE_MS, RECOVERY_UNSETTLED_MS, closedForGood, newOwnersOf, takesPlace, type Finalize, type RecoveryPrepareBody, type RecoveryRecord, type RecoveryRequested, type RecoveryRetry, type RecoveryStep, type RecoveryToSign, type SafeForRecovery, type SeenAt, carriers, isHomeState } from './guardian-recovery.ts'
 import { endedStands, neverLeft, recoveryStands, withOthers, type EndedRecovery, type PeerStands, type RecoveryStands } from './recovery-progress.ts'
@@ -419,7 +419,9 @@ const WATCH_NEW_MOST = 10
 /** A block that a read was made in, and its time in unix seconds. */
 type BlockTime = EndBlock & { time: number }
 /** What one pass of the watch found of a Safe, until it is told and kept. */
-type WatchPass = { net: WatchNet; acc: AccountState; tag: string; next: WatchedRecovery[]; changed: boolean; events: WatchEvent[]; against: string[]; deniedNow: Set<string>; reads: { read: GuardianRead; block?: BlockTime }[] }
+type WatchPass = { net: WatchNet; acc: AccountState; tag: string; next: WatchedRecovery[]; changed: boolean; events: WatchEvent[]; against: string[]; deniedNow: Set<string>; reads: WatchedRead[] }
+/** What a pass read of a Safe on a module, in the block that is known of it. `byTwo`: two providers say it, or there is one node and it is believed. */
+type WatchedRead = { read: GuardianRead; block?: BlockTime; byTwo: boolean }
 /** How a request that is gone ended, or why that is not known. */
 type WatchEnd = { entry: WatchedRecovery } & (RecoveryEnd | { why: string; dropped?: boolean; early?: true })
 /** otto/mamoru#498: a backup add sent and still unsettled this long is alerted (once per boot); its lock stays. */
@@ -5841,7 +5843,7 @@ export class Operator {
           changed = true
         }
         const openOn = next.filter(openEntry).map(watchedModule)
-        const reads: { read: GuardianRead; block?: BlockTime }[] = []
+        const reads: WatchedRead[] = []
         const modulesToRead = new Set([...openOn, ...(first?.waiting ?? []), ...(alone?.waiting ?? [])])
         // With one pending, its module is read in full whatever it holds now; a second request, on another module, is a request too.
         for (const module of modulesToRead) {
@@ -5865,18 +5867,19 @@ export class Operator {
             complete = false
             if (nodes) logErr('[recovery-watch]', `${tag}: no two providers have block ${at?.block} as one of these last minutes: what waits is kept without it, and this pass does not count`)
           } else net.checked.set(`${acc.accountKey} ${module}`, new Date(now()).toISOString())
-          reads.push({ read, block })
+          reads.push({ read, block, byTwo: !nodes || (one.kind === 'safe' && newToWatch(next, one)) })
         }
         if (!reads.length) {
           if (!next.length) continue
           // Nothing waits and nothing was pending: only ended entries old enough are dropped.
-          reads.push({ read: { kind: 'none' } })
+          reads.push({ read: { kind: 'none' }, byTwo: true })
         }
         const events: WatchEvent[] = []
-        for (const { read, block } of reads) {
-          const lost = new Set<string>()
+        for (const { read, block, byTwo } of reads) {
+          const [lost, single] = [new Set<string>(), new Set<string>()]
           if (read.kind === 'safe') for (const e of next) if (openEntry(e) && isAddressEqual(watchedModule(e), read.module) && read.recoveryNonce < BigInt(e.recoveryNonce) && (await this.seenOffChain(net, e, block))) lost.add(key(e))
-          const where: Parameters<typeof stepWatch>[2] = { chainId, safe, waitOf: (m) => (net.known.has(getAddress(m)) ? recoveryModulePin(m, registry)?.waitSeconds : undefined), nowMs: now(), ours: (r) => this.relayedRecovery(net, acc, r, read), block, noBlock: !!nodes && !block, stands: (e) => stands.has(key(e)), lost: (e) => lost.has(key(e)) }
+          if (nodes && !byTwo && read.kind === 'safe') for (const e of next) if (isAddressEqual(watchedModule(e), read.module) && !(await this.knownByTwo(net, nodes, e, read, block, lost.has(key(e))))) single.add(key(e))
+          const where: Parameters<typeof stepWatch>[2] = { chainId, safe, waitOf: (m) => (net.known.has(getAddress(m)) ? recoveryModulePin(m, registry)?.waitSeconds : undefined), nowMs: now(), ours: (r) => this.relayedRecovery(net, acc, r, read), block, noBlock: !!nodes && !block, stands: (e) => stands.has(key(e)), lost: (e) => lost.has(key(e)), alone: (e) => single.has(key(e)) }
           const step = stepWatch(next, read, where)
           if (step.behind) {
             complete = false
@@ -6116,6 +6119,16 @@ export class Operator {
   /** Whether two independent providers (`WatchNodes.agreed`), more than those that say it was, say that an entry was not there with its nonce in the block it was last seen in, or that this is not the chain's block. */
   private deniedByTwo(net: WatchNet, nodes: WatchNodes, e: WatchedRecovery, seen: EndBlock): Promise<boolean> {
     return this.saidInBlock(net, nodes, e, seen, (read) => read === 'another block' || !showsEntry(e, read))
+  }
+
+  /**
+   * otto/mamoru#642: whether what a read says of an entry can be taken: that one that waits is gone, or that one that is gone waits. The read is the word of the
+   * provider of the pass: two have to say it of that block. True with nothing to ask, when it says what is known. `lost`: its nonce is above the one of now, and it was not seen on this chain.
+   */
+  private async knownByTwo(net: WatchNet, nodes: WatchNodes, e: WatchedRecovery, read: Exclude<GuardianRead, { kind: 'unread' }>, block: EndBlock | undefined, lost: boolean): Promise<boolean> {
+    const there = waitsStill(e, read)
+    if (there ? e.status !== 'ended' : e.status !== 'pending' && !lost) return true
+    return !!block && this.saidInBlock(net, nodes, e, block, (r) => r !== 'another block' && r.kind === 'safe' && waitsStill(e, r) === there)
   }
 
   /** Whether `is` of what an entry's Safe holds on its module in that block, by two independent providers that are more than those that say otherwise. One with another block of that number says so. */
