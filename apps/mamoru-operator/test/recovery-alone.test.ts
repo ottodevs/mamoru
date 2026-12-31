@@ -449,8 +449,8 @@ describe('one Safe recovered alone, operator (RC-37)', () => {
         const said = (await pass(w)).filter((l) => l.includes('landed first and is followed from here on'))
         await pass(w)
         await pass(w)
-        // The first is over since its home changed: that it waits there is what refuses another one.
-        expect([said.length, rec().to!.threshold, rec().challenge, lineOf(w, at), await code(asked(w, at))]).toEqual([first ? 1 : 0, first ? 1 : 2, body.nonce, 'waiting', first && at === 'eth' ? '409 RECOVERY_PENDING' : '409 RECOVERY_NOT_BEHIND'])
+        // The first is over since its home changed, and the other one is not: it can still be the one that is sent.
+        expect([said.length, rec().to!.threshold, rec().challenge, lineOf(w, at), await code(asked(w, at))]).toEqual([first ? 1 : 0, first ? 1 : 2, body.nonce, 'waiting', '409 RECOVERY_NOT_BEHIND'])
         if (first) {
           // Another block has the other one, and then this one again.
           w[at].mine({ request: { newOwners: TWO.owners, newThreshold: 2n, executeAfter: w[at].n.now + BigInt(WEEK) } })
@@ -643,6 +643,95 @@ describe('one Safe recovered alone, operator (RC-37)', () => {
     w.base.settle()
     await started(w, 'monad')
     expect([w.monad.n.request?.newOwners, lineOf(w, 'monad')]).toEqual([[K3, WALLET], 'waiting'])
+  })
+
+  const askedOf = async (w: World) => {
+    w.line.asked.length = 0
+    await pass(w, ['base'])
+    return w.line.asked.length
+  }
+
+  // Its operator goes on saying done of the last one, that never landed; or that it is on its way.
+  for (const says of ['done', 'sending'] as const)
+    test(`one of the others of its nonce is the one that recovered it, by a final block, and of the last one its operator says ${says}: nothing of that nonce is asked for again`, async () => {
+      const { w } = await split('monad')
+      const { old } = await twice(w, 'monad')
+      const peer = monadsPeer(w)
+      const real = peer.recoveryStands!.bind(peer)
+      const last = recOf(w, 'monad').challenge!
+      let asks = 0
+      peer.recoveryStands = async (c, id) => (asks++, id === last ? ({ ...targetOf('monad'), state: says, executeAfter: '1', waitSeconds: WEEK } as never) : real(c, id))
+      homeHas(w, { needs: 1n })
+      lands(w.monad, old)
+      await pass(w)
+      later(w, WEEK + 60)
+      await pass(w)
+      for (let i = 0; i < 3; i++) (after(READY_AGAIN_MS), await goesFinal(w))
+      expect([w.monad.n.owners, progress(w).state, w.baseOp.acc.recoveryAttempt!.alone!.map((s) => s.at)]).toEqual([TWO.owners, 'bound', ['recovered', 'gone']])
+      expect(asks).toBeGreaterThan(0)
+      asks = 0
+      await pass(w, ['base'])
+      await pass(w, ['base'])
+      expect(asks).toBe(0)
+    })
+
+  test('of an account that is whole already the one that landed is another of its nonce: that is read of the last one, and then nobody is asked', async () => {
+    const { w } = await split('eth')
+    await started(w, 'eth')
+    later(w, WEEK + 60)
+    await pass(w)
+    for (let i = 0; i < 2; i++) (after(READY_AGAIN_MS), await goesFinal(w))
+    w.base.n.bare = w.monad.n.bare = [WALLET]
+    homeHas(w, { owners: [K3, WALLET] })
+    const { old } = await twice(w, 'monad')
+    homeHas(w, { needs: 1n })
+    lands(w.monad, old)
+    await pass(w)
+    later(w, WEEK + 60)
+    await pass(w)
+    for (let i = 0; i < 3; i++) (after(READY_AGAIN_MS), await goesFinal(w))
+    after(ID_KEPT_MS)
+    // The first one is not read: its operator has nothing by that name any more.
+    expect([w.monad.n.owners, progress(w).state, w.baseOp.acc.recoveryAttempt!.alone!.slice(-2).map((s) => s.at), lineOf(w, 'monad')]).toEqual([[K3, WALLET], 'bound', [undefined, 'gone'], 'done'])
+    expect([await askedOf(w), await askedOf(w)]).toEqual([0, 0])
+  })
+
+  test('of an account that is whole already: its end is read once more there, and then nobody is asked', async () => {
+    const { w } = await split('eth')
+    await started(w, 'eth')
+    later(w, WEEK + 60)
+    await pass(w)
+    for (let i = 0; i < 2; i++) (after(READY_AGAIN_MS), await goesFinal(w))
+    expect(progress(w).state).toBe('bound')
+    w.base.n.bare = w.monad.n.bare = [WALLET]
+    homeHas(w, { owners: [K3, WALLET] })
+    await started(w, 'monad')
+    later(w, WEEK + 60)
+    w.monad.n.final = w.monad.n.head
+    await pass(w)
+    await pass(w)
+    expect([w.monad.n.owners, lineOf(w, 'monad')]).toEqual([[K3, WALLET], 'done'])
+    // Not final yet: read again in some minutes, and asked of until then.
+    const reads = () => readsIn(w.monad, () => pass(w, ['base']))
+    after(NOT_THERE_AGAIN_MS)
+    expect([await reads(), await reads(), await askedOf(w)]).toEqual([1, 0, 1])
+    after(NOT_THERE_AGAIN_MS)
+    await goesFinal(w)
+    after(NOT_THERE_AGAIN_MS)
+    await pass(w, ['base'])
+    expect([w.baseOp.acc.recoveryAttempt!.alone!.at(-1)!.at, await askedOf(w), await reads(), lineOf(w, 'monad')]).toEqual(['recovered', 0, 0, 'done'])
+  })
+
+  test('one that is done on Monad is read there, and then nobody is asked, while the one on Ethereum still stays behind', async () => {
+    const { w } = await split('eth')
+    w.base.n.bare = w.monad.n.bare = [WALLET]
+    homeHas(w, { owners: [K3, WALLET] })
+    await started(w, 'monad')
+    later(w, WEEK + 60)
+    await pass(w)
+    for (let i = 0; i < 3; i++) (after(READY_AGAIN_MS), await goesFinal(w))
+    after(READY_AGAIN_MS)
+    expect([progress(w).state, w.baseOp.acc.recoveryAttempt!.alone!.map((s) => s.at), await askedOf(w), await readsIn(w.monad, () => pass(w, ['base']))]).toEqual(['split', ['recovered'], 0, 0])
   })
 
   test('the account is not whole by a record that another one took the place of meanwhile', async () => {
@@ -1206,19 +1295,28 @@ describe('the requests that the file signed for one nonce (RC-37)', () => {
   })
 
   test('one of them landed: the record is that one and nothing of the other, which is kept with the rest', () => {
-    const r = rec({ to: BOTH, keys, txHash: '0x02', closes: ['0x03'], nth: 2, state: 'waiting', executeAfter: '7', confirming: 'then', held: 'home-changed' })
+    const sending = { tries: 4, tryAt: 'later', lostAt: 'then', doneAt: 'then' }
+    const r = rec({ to: BOTH, keys, txHash: '0x02', closes: ['0x03'], nth: 2, state: 'waiting', executeAfter: '7', confirming: 'then', held: 'home-changed', ...sending, reported: 'reverted', reverts: { n: 3, last: '0x02' } })
     r.instead = insteadOf(rec({ to: TWO, keys, txHash: '0x01', over: 'before', overBy: 'home', nth: 1, instead: insteadOf(rec(), r) }), r)
     expect([hasLeft({ instead: r.instead }), hasLeft({ instead: r.instead.slice(1) }), carriers(r)]).toEqual([true, false, ['0x02', '0x03', '0x01']])
     const first = r.instead[1]!
-    takesPlace(r, { of: r.instead[0]!, landed: { until: 9n } })
-    expect(r).toEqual({ ...rec({ to: TWO, keys, txHash: '0x01', over: 'before', overBy: 'home', nth: 1, state: 'waiting', executeAfter: '9', onChain: true }), instead: r.instead } as never)
+    takesPlace(r, { of: r.instead[0]!, landed: { until: 9n, block: 5 } })
+    expect(r).toEqual({ ...rec({ to: TWO, keys, txHash: '0x01', over: 'before', overBy: 'home', nth: 1, state: 'waiting', executeAfter: '9', onChain: true, landedIn: 5 }), instead: r.instead } as never)
     expect(r.instead!.map((x) => [x.to.threshold, x.txHash, x.closes, x.over, x.nth])).toEqual([[2, '0x02', ['0x03'], undefined, 2], [1, undefined, undefined, undefined, undefined]])
     expect(carriers(r)).toEqual(['0x01', '0x02', '0x03'])
     // It left the Safe with its owners already; and one that is not there says neither when nor that it was.
-    takesPlace(r, { of: first, landed: { until: null } })
-    expect([r.to!.owners, r.state, r.executeAfter, r.onChain, r.over]).toEqual([[K3], 'sending', '0', true, undefined])
+    Object.assign(r, sending, { reported: 'stale' })
+    takesPlace(r, { of: first, landed: { until: null, block: 8 } })
+    expect([r.to!.owners, r.state, r.executeAfter, r.onChain, r.over, r.landedIn]).toEqual([[K3], 'sending', '0', true, undefined, 8])
+    expect([r.tries, r.tryAt, r.lostAt, r.doneAt, r.reported]).toEqual([undefined, undefined, undefined, undefined, undefined])
     takesPlace(r, { of: r.instead!.find((x) => x.nth === 2)!, landed: null })
-    expect([r.to, r.state, r.executeAfter, r.onChain, r.nth, r.instead!.length]).toEqual([BOTH, 'sending', '0', undefined, 2, 2])
+    expect([r.to, r.state, r.executeAfter, r.onChain, r.nth, r.instead!.length, r.landedIn]).toEqual([BOTH, 'sending', '0', undefined, 2, 2, undefined])
+    // How often its own transactions reverted is its own, and so is that ops was told: it is not sent again for that. What was said of the others is gone.
+    expect([r.reverts, r.reported, r.instead!.map((x) => [x.reverts, x.reported])]).toEqual([{ n: 3, last: '0x02' }, 'reverted', [[undefined, undefined], [undefined, undefined]]])
+    // Once it lands, that it reverted before says nothing of it.
+    takesPlace(r, { of: r.instead![0]!, landed: { until: 9n, block: 9 } })
+    takesPlace(r, { of: r.instead!.find((x) => x.nth === 2)!, landed: { until: 9n, block: 10 } })
+    expect([r.nth, r.reverts?.n, r.reported]).toEqual([2, 3, undefined])
   })
 })
 
@@ -1376,6 +1474,173 @@ describe('one of several requests for a nonce lands: each has its own end (RC-37
         }
       })
 
+    for (const done of [false, true])
+      test(`on ${at} an owner cancels the first one ${done ? 'when a reorg took what finalized it, which nobody saw yet' : 'outside Mamoru'}, and a reorg takes both before that is final: nothing is sent after that no`, async () => {
+        const { w } = await split(at)
+        const { old, body } = await twice(w, at)
+        const under = w[at].n.head
+        lands(w[at], old)
+        await pass(w)
+        await pass(w)
+        if (done) {
+          const over = w[at].n.head
+          w[at].mine({ request: null, owners: TWO.owners, needs: 1n })
+          await pass(w)
+          expect(recOf(w, at).state).toBe('done')
+          w[at].reorg(over)
+          expect(await by(targetOf(at), 'Cancel', w).then(() => 'ok', String)).toBe('ok')
+        } else {
+          w[at].cancel()
+          const store = ((at === 'eth' ? w.baseOp : w.monadOp).op as unknown as { store: { save(): void } }).store
+          const written: unknown[] = []
+          const saves = spyOn(store, 'save').mockImplementation(() => void written.push([recOf(w, at).seen?.kind, recOf(w, at).overBy]))
+          expect(await pass(w)).toEqual([])
+          saves.mockRestore()
+          expect([written[0], recOf(w, at).seen!.kind]).toEqual([['cancelled', 'owner'], 'cancelled'])
+        }
+        // In the write of what the block shows, before it is final, and of the other one too.
+        const { over, overBy, instead } = recOf(w, at)
+        expect([overBy, instead!.map((x) => [x.to.threshold, x.overBy, x.over])]).toEqual(['owner', [[2, 'owner', over]]])
+        w[at].reorg(under)
+        const since = w[at].n.txs.length
+        w[at].settle()
+        for (let i = 0; i < 4; i++) (after(KEPT_RETRY_MOST_MS), await pass(w))
+        expect([leftSince(w[at], since), recOf(w, at).to!.threshold, recOf(w, at).overBy, lineOf(w, at), recOf(w, at).challenge]).toEqual([[], 2, 'owner', 'open', body.nonce])
+      })
+
+    test(`on ${at} a reorg takes what finalized it: that is nobody's no, and it is finalized again`, async () => {
+      const { w } = await split(at)
+      await started(w, at)
+      later(w, WEEK + 60)
+      const under = w[at].n.head
+      const since = w[at].n.txs.length
+      await pass(w)
+      expect([recOf(w, at).state, recOf(w, at).over, w[at].n.txs.length - since]).toEqual(['done', undefined, 1])
+      w[at].reorg(under)
+      w[at].settle()
+      for (let i = 0; i < 4; i++) (after(KEPT_RETRY_MOST_MS), await pass(w))
+      expect([w[at].n.owners, w[at].n.txs.length - since]).toEqual([TWO.owners, 2])
+    })
+
+    test(`on ${at} a node that is behind the block of the landing says nothing of a reorg: the last one signed is not sent for it`, async () => {
+      const { w } = await split(at)
+      const { old } = await twice(w, at)
+      const under = w[at].n.head
+      lands(w[at], old)
+      w[at].mine({})
+      await pass(w)
+      expect([recOf(w, at).to!.threshold, recOf(w, at).landedIn]).toEqual([1, Number(under) + 2])
+      const since = w[at].n.txs.length
+      const [head, late] = [w[at].n.head, w[at].hold()]
+      // It answers for the block before the one that was seen.
+      w[at].reorg(under)
+      w[at].n.head = head - 1n
+      after(KEPT_RETRY_MOST_MS)
+      const said = await pass(w)
+      expect([lines(said, FEWER), recOf(w, at).to!.threshold, leftSince(w[at], since)]).toEqual([0, 1, []])
+      late()
+      await pass(w)
+      expect([recOf(w, at).state, recOf(w, at).lostAt]).toEqual(['waiting', undefined])
+      // The same from that block on is a reorg.
+      w[at].reorg(under)
+      expect([w[at].n.head > head, lines(await pass(w), FEWER), recOf(w, at).to!.threshold, recOf(w, at).landedIn]).toEqual([true, 1, 2, undefined])
+    })
+
+    test(`on ${at} one that is first seen there after its wait is said to wait, held or not, before it is finalized`, async () => {
+      for (const as of [true, false]) {
+        const { w } = await split(at)
+        w[at].n.sends = 'lost'
+        await started(w, at)
+        w[at].n.sends = 'mined'
+        lands(w[at], w[at].n.txs.at(-1)!)
+        const until = String(w[at].n.request!.executeAfter)
+        later(w, WEEK + 60)
+        if (!as) homeHas(w, { needs: 2n })
+        const since = w[at].n.txs.length
+        await pass(w)
+        expect([as, recOf(w, at).state, recOf(w, at).executeAfter, targetIn(w, at)!.held, w[at].n.txs.length - since]).toEqual([as, 'waiting', until, at === 'eth' && !as ? 'home-changed' : undefined, 0])
+        await pass(w)
+        expect([as, w[at].n.txs.length - since, targetIn(w, at)!.held]).toEqual([as, as ? 1 : 0, as ? undefined : 'home-changed'])
+        // One of an attempt, which waits for the others, goes on as it did.
+        const { op } = at === 'eth' ? w.baseOp : w.monadOp
+        const relay = (op as unknown as { recoveryRelayOf(c: number): GuardianRecoveryRelay }).recoveryRelayOf(targetOf(at).chainId)
+        const { to, seen: _seen, finalize: _finalize, ...rec } = recOf(w, at)
+        w[at].mine({ owners: [SIGNER_WAS], request: { newOwners: [K3], newThreshold: 1n, executeAfter: w[at].n.now - 1n } })
+        const asOf = async (more: Partial<RecoveryRecord>) => (await relay.advance({ ...rec, state: 'sending', ...more }, false)).kind
+        expect([to!.owners[0], await asOf({}), await asOf({ to: { owners: [K3], threshold: 1 } })]).toEqual([K3, 'due', 'wait'])
+      }
+    })
+
+    // The first one is over, the second is not; the first lands late, and a reorg takes it before anybody looks again.
+    const oneBack = async () => {
+      const { w } = await split(at)
+      const { old, now, body } = await twice(w, at)
+      const had = { nonce: w[at].n.nonce, request: null, owners: w[at].n.owners, needs: w[at].n.needs }
+      lands(w[at], old)
+      await pass(w)
+      w[at].mine(had)
+      expect([recOf(w, at).to!.threshold, !!recOf(w, at).over, recOf(w, at).instead!.map((x) => [x.to.threshold, x.over])]).toEqual([1, true, [[2, undefined]]])
+      return { w, old, now, body, had }
+    }
+    /** The home got a wallet beside them, which stops none of the ones before. */
+    const third = async (w: World) => {
+      w[at].n.bare = w.base.n.bare = [WALLET]
+      homeHas(w, { owners: [...TWO.owners, WALLET], needs: 2n })
+      const alone = { target: { ...targetOf(at), module: RECOVERY_MODULE, waitSeconds: WEEK, recoveryNonce: '1' }, owners: [...TWO.owners, WALLET], threshold: 2 } as AloneRecovery
+      const body = await signed(w, alone)
+      // Straight to its operator, whatever the one of the home would say of it.
+      const { op, acc } = w.monadOp
+      return { body, sent: () => quietly(() => (at === 'eth' ? w.baseOp.op.startRecoveryAlone(ctx, body) : attemptsOf(op).aloneHere(acc, { ...body, account: HOME, keys }, () => () => {}))) }
+    }
+
+    test(`on ${at} the first one landed and a reorg took it, and the second one is not over: a third one is refused, as one that runs already`, async () => {
+      const { w, body } = await oneBack()
+      expect([await code((await third(w)).sent()), recOf(w, at).instead!.length]).toEqual(['409 RECOVERY_NOT_BEHIND', 1])
+      // Once it is over too, it is taken.
+      await pass(w)
+      expect(recOf(w, at).challenge).toBe(body.nonce)
+      homeHas(w, { needs: 3n })
+      after(KEPT_RETRY_MOST_MS)
+      await pass(w)
+      expect([recOf(w, at).overBy, await code((await third(w)).sent())]).toEqual(['home', 'ok'])
+    })
+
+    for (const again of [false, true])
+      test(`on ${at} three of them, and the second lands and a reorg takes it: it is not sent by any order of the steps${again ? ', nor by another process' : ''}`, async () => {
+        const { w, now, had } = await oneBack()
+        const { op } = at === 'eth' ? w.baseOp : w.monadOp
+        // As if the third one had been let through.
+        const runs = spyOn(attemptsOf(op) as unknown as { runs(): boolean }, 'runs').mockReturnValue(false)
+        const { body, sent } = await third(w)
+        w[at].n.sends = 'lost'
+        expect(await code(sent())).toBe('ok')
+        runs.mockRestore()
+        const order = () => [recOf(w, at).nth, recOf(w, at).instead!.map((x) => [x.nth, !!x.over])]
+        expect(order()).toEqual([2, [[undefined, true], [1, false]]])
+        await quiet(w)
+        await pass(w)
+        w[at].n.sends = 'mined'
+        lands(w[at], now)
+        w[at].mine({ request: null, owners: TWO.owners, needs: 2n })
+        await pass(w)
+        if (again) restart(w, at)
+        expect([recOf(w, at).nth, recOf(w, at).state, !!recOf(w, at).over]).toEqual([1, 'sending', false])
+        w[at].mine(had)
+        const relay = (op as unknown as { recoveryRelayOf(c: number): GuardianRecoveryRelay }).recoveryRelayOf(targetOf(at).chainId)
+        const tries = spyOn(relay, 'sendKept')
+        const since = w[at].n.txs.length
+        const second = structuredClone(recOf(w, at))
+        after(KEPT_RETRY_MOST_MS)
+        await pass(w)
+        // Nothing is even tried for it, and the record is of the last one from here on.
+        expect([tries.mock.calls.length, leftSince(w[at], since), recOf(w, at).challenge]).toEqual([0, [], body.nonce])
+        // Nor by who asks for it to be sent.
+        expect([await quietly(() => relay.sendKept(second, () => {})).then((s) => s.kind), leftSince(w[at], since)]).toEqual(['later', []])
+        after(KEPT_RETRY_MOST_MS)
+        await pass(w)
+        expect([leftSince(w[at], since).length, recOf(w, at).state, recOf(w, at).challenge]).toEqual([1, 'waiting', body.nonce])
+      })
+
     test(`on ${at} somebody finalized the first one, and a reorg takes that back before the next try: it is not sent, only the last one signed is`, async () => {
       const { w } = await split(at)
       const { old } = await twice(w, at)
@@ -1428,6 +1693,15 @@ describe('one of several requests for a nonce lands: each has its own end (RC-37
       call.mockRestore()
     })
   }
+
+  test('what waits is of a later nonce, for the owners that the first one was signed for: that is not the first one', async () => {
+    const { w } = await split('eth')
+    const { old, body } = await twice(w, 'eth')
+    lands(w.eth, old)
+    w.eth.mine({ nonce: w.eth.n.nonce + 1n })
+    const said = [...(await pass(w)), ...(await pass(w))]
+    expect([lines(said, 'landed first and is followed from here on'), recOf(w, 'eth').challenge]).toEqual([0, body.nonce])
+  })
 
   test('three of them: whichever landed and is gone, the last one signed comes back', async () => {
     const { w } = await split('eth')
@@ -1542,7 +1816,18 @@ describe('one of several requests for a nonce lands: each has its own end (RC-37
     expect([recOf(w, 'eth').overBy, recOf(w, 'eth').instead!.map((x) => [x.overBy, x.over])]).toEqual(['home', [['owner', over]]])
   })
 
-  test("an owner's stop ends what is of that Safe and that module, once, and nothing that is done", async () => {
+  test('that nothing more is done for it is told of one that is closed for good, and not of one that its home put over', async () => {
+    const { w } = await split('monad')
+    const { old } = await twice(w, 'monad')
+    lands(w.monad, old)
+    await pass(w)
+    const says = () => attemptsOf(w.monadOp.op).standsHere(w.monadOp.acc, { attempt: recOf(w, 'monad').challenge })
+    expect([recOf(w, 'monad').overBy, says()!.over, says()!.state]).toEqual(['home', undefined, 'waiting'])
+    expect(await by({ chainId: 143 }, 'Cancel', w).then(() => 'ok', String)).toBe('ok')
+    expect([recOf(w, 'monad').overBy, says()!.over]).toEqual(['owner', true])
+  })
+
+  test("an owner's stop ends what is of that Safe and that module, once, and nothing that is recovered for good", async () => {
     const { w } = await split('eth')
     await started(w, 'eth')
     const { op, acc, disk } = w.baseOp
@@ -1555,12 +1840,15 @@ describe('one of several requests for a nonce lands: each has its own end (RC-37
     }
     const nothing = [undefined, 0]
     expect([stopped({ safe: REMOTE }), stopped({ module: LONG }), stopped({ chainId: 143, safe: REMOTE })]).toEqual([nothing, nothing, nothing])
-    for (const state of ['done', 'recovered', 'bound'] as const) {
+    for (const state of ['recovered', 'bound'] as const) {
       rec.state = state
       expect([state, stopped()]).toEqual([state, nothing])
     }
-    rec.state = 'waiting'
-    expect([stopped(), stopped()]).toEqual([['owner', 1], ['owner', 0]])
+    // What was cancelled was there: a reorg took what finalized it, and nobody looked since.
+    for (const state of ['done', 'waiting'] as const) {
+      Object.assign(recOf(w, 'eth'), { state, over: undefined, overBy: undefined })
+      expect([state, stopped(), stopped()]).toEqual([state, ['owner', 1], ['owner', 0]])
+    }
   })
 
   test('its home is read when it waits there and once a day, each hour while that holds it, and the person is told days before its time', async () => {
@@ -1601,6 +1889,14 @@ describe('one of several requests for a nonce lands: each has its own end (RC-37
     await quietly(() => w.monadOp.op.tickRecoveryWatch())
     const ours = () => w.monadOp.op.recoveriesView().requests.filter((r) => r.newOwners[1] === K2).map((r) => r.ours)
     expect([recOf(w, 'monad').to!.threshold, ours()]).toEqual([2, [true]])
+    // For the same owners, and of another nonce or on another module: somebody else made it.
+    const at = { kind: 'safe', module: RECOVERY_MODULE, recoveryNonce: w.monad.n.nonce }
+    const { op, acc } = w.monadOp
+    const knows = (o: object, slot: object = acc) => (op as unknown as { relayedRecovery(...x: unknown[]): boolean }).relayedRecovery({ relayed: () => slot, chainId: () => 143 }, acc, w.monad.n.request, { ...at, ...o })
+    expect([knows({}), knows({ recoveryNonce: w.monad.n.nonce + 1n }), knows({ module: LONG }), knows({ kind: 'none' })]).toEqual([true, false, false, false])
+    // Only of the one that runs, and while what was signed is kept: of one that is over for good the others are nothing any more.
+    const rec = acc.guardianRecovery!
+    expect([knows({}, { guardianRecoveryDone: rec }), knows({}, { guardianRecovery: { ...rec, kept: undefined } }), knows({}, { guardianRecovery: rec })]).toEqual([false, false, true])
   })
 
   test('its operator says that it is done, and then that it waits again: asked until a final block shows it', async () => {

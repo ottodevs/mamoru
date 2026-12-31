@@ -273,6 +273,8 @@ export type RecoveryRecord = {
   instead?: SignedOnce[]
   /** With `instead`: which of them all it is, in the order they were signed. Absent: the first. */
   nth?: number
+  /** Of one that took the place of a later one: the block that showed that it landed. That it is not there any more is taken from no block under it. */
+  landedIn?: number
   /** RC-37: that it waits and is not finalized: the owners of the home changed since the file signed, or it was closed. Said to the person. */
   held?: 'home-changed' | 'closed'
   /**
@@ -293,13 +295,15 @@ export const isHomeState = (state: RecoveryRecord['state']): state is HomeState 
 /** Mamoru finalizes it no more, wherever it waits. One that is over by its home goes on once that is as it was signed for. */
 export const closedForGood = (r: Pick<RecoveryRecord, 'over' | 'overBy'>): boolean => !!r.over && r.overBy !== 'home'
 
-/** What is one request's own, and not of how the recovery of that Safe goes on: who signed it, for whom, how it left, and who closed it. */
-const ONCE = ['guardian', 'owner', 'x', 'y', 'to', 'keys', 'ownersBefore', 'requestedAt', 'kept', 'txHash', 'closes', 'onChain', 'over', 'overBy', 'nth'] as const
+/** What is one request's own, and not of how the recovery of that Safe goes on: who signed it, for whom, how it left and what its transactions did, and who closed it. */
+const ONCE = ['guardian', 'owner', 'x', 'y', 'to', 'keys', 'ownersBefore', 'requestedAt', 'kept', 'txHash', 'reverts', 'reported', 'closes', 'onChain', 'over', 'overBy', 'nth'] as const
 export type SignedOnce = Pick<RecoveryRecord, (typeof ONCE)[number]> & { to: OwnerSet }
 
 /** As of one Safe alone, whatever it was signed as: it may only leave that Safe with owners that the home has. */
 function onceOf(r: RecoveryRecord): SignedOnce {
   const own = Object.fromEntries(ONCE.flatMap((k) => (r[k] === undefined ? [] : [[k, r[k]]]))) as Pick<RecoveryRecord, (typeof ONCE)[number]>
+  // The rest that can be reported is of how it stood then. That its transactions revert is of itself, and it is not sent for that.
+  if (own.reported !== 'reverted') delete own.reported
   return structuredClone({ ...own, to: r.to ?? { owners: [getAddress(r.owner) as Address], threshold: 1 }, keys: r.to ? (r.keys ?? []) : [{ x: r.x, y: r.y }] })
 }
 
@@ -307,34 +311,38 @@ function onceOf(r: RecoveryRecord): SignedOnce {
 export const insteadOf = (had: RecoveryRecord | undefined, rec: RecoveryRecord): SignedOnce[] =>
   had?.kept && had.recoveryNonce === rec.recoveryNonce && isAddressEqual(getAddress(had.module ?? RECOVERY_MODULE), getAddress(rec.module ?? RECOVERY_MODULE)) ? [onceOf(had), ...(had.instead ?? [])] : []
 
+/** Another one was signed for its nonce after it. Only the last one signed is ever sent, whatever a reorg did to the ones before. */
+export const replaced = (rec: Pick<RecoveryRecord, 'instead' | 'nth'>): boolean => !!rec.instead?.some((x) => (x.nth ?? 0) > (rec.nth ?? 0))
+
 /** One of the others, and how it is there: until when it waits, or null when it does no more; none of it for one that is not there. */
-export type Instead = { of: SignedOnce; landed: { until: bigint | null } | null }
+export type Instead = { of: SignedOnce; landed: { until: bigint | null; block: number } | null }
 
 /**
  * The record is of that one from here on, and what it was goes with the others: a reorg can bring it back. What was said of how that one waited
- * is not of this one.
+ * is not of this one, nor when it was sent last and what was missing then.
  */
 export function takesPlace(rec: RecoveryRecord, { of, landed }: Instead): void {
   const others = [onceOf(rec), ...(rec.instead ?? []).filter((x) => x !== of)]
-  for (const k of [...ONCE, 'confirming', 'held'] as const) delete (rec as Partial<RecoveryRecord>)[k]
+  for (const k of [...ONCE, 'confirming', 'held', 'tries', 'tryAt', 'lostAt', 'doneAt', 'landedIn'] as const) delete (rec as Partial<RecoveryRecord>)[k]
   const until = landed?.until?.toString()
-  Object.assign(rec, structuredClone(of), { instead: others, state: until ? 'waiting' : 'sending', executeAfter: until ?? '0', ...(landed ? { onChain: true } : {}) })
+  Object.assign(rec, structuredClone(of), { instead: others, state: until ? 'waiting' : 'sending', executeAfter: until ?? '0', ...(landed ? { onChain: true, landedIn: landed.block } : {}) })
+  if (landed) delete rec.reported
 }
 
 /**
  * The one of them that the record is to be of, by what a Safe shows. Its nonce spent: the one that waits there, or that left the Safe with its owners.
- * Its nonce unspent: nothing landed, or a reorg took it, and only the last one that was signed is ever sent.
+ * Its nonce unspent: nothing landed, or a reorg took it, and only the last one that was signed is ever sent. Not by a block under the one that showed it
+ * there: that node is behind, and what is sent for it would be paid for and do nothing.
  */
-function insteadIn(rec: RecoveryRecord, r: Extract<GuardianRead, { kind: 'safe' }>): Instead | null {
+function insteadIn(rec: RecoveryRecord, r: Extract<GuardianRead, { kind: 'safe' }>, block: number): Instead | null {
   if (!rec.instead) return null
   if (r.recoveryNonce === BigInt(rec.recoveryNonce)) {
-    const last = rec.instead.reduce((a, b) => ((b.nth ?? 0) > (a.nth ?? 0) ? b : a))
-    return (last.nth ?? 0) > (rec.nth ?? 0) ? { of: last, landed: null } : null
+    return replaced(rec) && block >= (rec.landedIn ?? 0) ? { of: rec.instead.reduce((a, b) => ((b.nth ?? 0) > (a.nth ?? 0) ? b : a)), landed: null } : null
   }
   if (r.recoveryNonce !== BigInt(rec.recoveryNonce) + 1n) return null
   const shows = (to: NewOwners) => (r.request ? isRequestFor(r.request, to) : hasOwners(r, to))
   const of = shows(newOwnersOf(rec)) ? undefined : rec.instead.find((x) => shows(x.to))
-  return of ? { of, landed: { until: r.request?.executeAfter ?? null } } : null
+  return of ? { of, landed: { until: r.request?.executeAfter ?? null, block } } : null
 }
 
 type Left = Pick<RecoveryRecord, 'txHash' | 'onChain' | 'closes'>
@@ -703,6 +711,7 @@ export class GuardianRecoveryRelay {
       const { hash, receipt } = await this.deps.send(call, (hash) => {
         // No lock keeps an owner's close out.
         if (rec.closes?.length) throw new Error(closed)
+        if (replaced(rec)) throw new Error('another one was signed after it: only that one is sent')
         const { state, txHash } = rec
         Object.assign(rec, { state: 'sending', txHash: hash })
         try {
@@ -753,7 +762,7 @@ export class GuardianRecoveryRelay {
 
   /** The same, by one provider, in the block that it has as final. */
   private async keptIn(rec: RecoveryRecord, client: PublicClient): Promise<KeptEnd | null> {
-    const { hash, timestamp } = await client.getBlock({ blockTag: 'finalized' })
+    const { number, hash, timestamp } = await client.getBlock({ blockTag: 'finalized' })
     if (!hash) throw new Error('the finalized block has no hash')
     const from = Number(timestamp) * 1000
     // The file was signed for what the last block showed. One from before that has the Safe as it was: a file set up since is no guardian there.
@@ -779,7 +788,7 @@ export class GuardianRecoveryRelay {
     }
     if (asked || hasOwners(r, to)) return 'landed'
     // One that it took the place of: that is found by what follows it (`advance`), and is asked for then.
-    if (insteadIn(rec, r)) return null
+    if (insteadIn(rec, r, Number(number))) return null
     // Of the ones that carried it one landed, or none did and something else used the nonce: not while a node still has one with no receipt.
     let waits = false
     for (const hash of ownCarriers(rec)) {
@@ -1021,7 +1030,7 @@ export class GuardianRecoveryRelay {
     const got = await this.read(safe, block.hash, module)
     if (got.kind !== 'safe') return { kind: 'unread', why: `the Safe at block ${block.number}: ${got.kind === 'none' ? 'no code' : got.error}` }
     const r = got
-    const other = insteadIn(rec, r)
+    const other = insteadIn(rec, r, Number(block.number))
     if (other) return { kind: 'instead', ...other }
     const plan = planRecovery(r, newOwnersOf(rec), block.timestamp)
     // RC-38: the nonce is judged before the owners. A request that lands moves the module's nonce past the one the file signed,
@@ -1055,6 +1064,8 @@ export class GuardianRecoveryRelay {
     }
     if (plan.kind === 'foreign') return plan
     if (plan.kind === 'wait') return { kind: 'wait', executeAfter: plan.executeAfter, block: Number(block.number) }
+    // RC-37: one that is first seen there once its wait is over is said to wait, and until when, before it is finalized or held.
+    if (rec.to && rec.state === 'sending') return { kind: 'wait', executeAfter: r.request!.executeAfter, block: Number(block.number) }
     if (!(typeof send === 'function' ? await send() : send)) return { kind: 'due', block: Number(block.number) }
     // Another key's nonce would leave two that can both be mined. Anyone can finalize, so a person can end this one.
     if (again && !isAddressEqual(this.signerOf(again), this.deps.relayer())) return { kind: 'unread', why: `our finalize ${again.txs.at(-1)} was signed by the relayer ${this.signerOf(again)} and has no outcome yet: this one, ${this.deps.relayer()}, sends none beside it` }

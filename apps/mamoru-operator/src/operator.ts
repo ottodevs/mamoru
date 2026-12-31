@@ -5336,6 +5336,7 @@ export class Operator {
             rec.state = 'done'
             rec.doneAt ??= step.seen.at
           }
+          if (kind === 'cancelled') this.recoveryAttempts().cancelled(rec)
           this.store.save()
           const until = `the account stays locked until block ${block} is final`
           if (kind === 'done') logErr('[alert]', `recovery finalized on ${tag} chain ${rec.chainId}: the new passkey ${shortAddress(rec.owner)} is the owner${step.txHash ? ` (tx ${shortAddress(step.txHash)})` : ' (finalized by someone else)'}; ${until}, and the new passkey does not sign in before`)
@@ -5722,15 +5723,17 @@ export class Operator {
     if (this.ethereumWatch) await this.watchNet(this.ethereumWatch, now)
   }
 
-  /** otto/mamoru#512: the request on chain is the one this operator relayed for the account: its record names it, or keeps it beside its own (RC-37). */
-  private relayedRecovery(net: WatchNet, acc: AccountState, r: RecoveryRequest): boolean {
+  /** otto/mamoru#512: the request on chain is the one this operator relayed for the account: its record names it, or the one that runs keeps it beside its own, for the same nonce (RC-37). */
+  private relayedRecovery(net: WatchNet, acc: AccountState, r: RecoveryRequest, read: GuardianRead): boolean {
     const slot = net.relayed(acc)
+    // Of the others only the owners are known: one made elsewhere since can be for the same ones.
+    const spends = (rec: RecoveryRecord) => read.kind === 'safe' && isAddressEqual(read.module, getAddress(rec.module ?? RECOVERY_MODULE)) && read.recoveryNonce === BigInt(rec.recoveryNonce) + 1n
     return [slot.guardianRecovery, slot.guardianRecoveryDone].some(
       (rec) =>
         !!rec &&
         rec.chainId === net.chainId() &&
         isAddressEqual(getAddress(rec.safe), getAddress(acc.ctx.address)) &&
-        ((isRequestFor(r, newOwnersOf(rec)) && (rec.executeAfter === r.executeAfter.toString() || rec.state === 'sending')) || !!rec.instead?.some((x) => isRequestFor(r, x.to))),
+        ((isRequestFor(r, newOwnersOf(rec)) && (rec.executeAfter === r.executeAfter.toString() || rec.state === 'sending')) || (rec === slot.guardianRecovery && !!rec.kept && spends(rec) && !!rec.instead?.some((x) => isRequestFor(r, x.to)))),
     )
   }
 
@@ -5873,7 +5876,7 @@ export class Operator {
         for (const { read, block } of reads) {
           const lost = new Set<string>()
           if (read.kind === 'safe') for (const e of next) if (openEntry(e) && isAddressEqual(watchedModule(e), read.module) && read.recoveryNonce < BigInt(e.recoveryNonce) && (await this.seenOffChain(net, e, block))) lost.add(key(e))
-          const where: Parameters<typeof stepWatch>[2] = { chainId, safe, waitOf: (m) => (net.known.has(getAddress(m)) ? recoveryModulePin(m, registry)?.waitSeconds : undefined), nowMs: now(), ours: (r) => this.relayedRecovery(net, acc, r), block, noBlock: !!nodes && !block, stands: (e) => stands.has(key(e)), lost: (e) => lost.has(key(e)) }
+          const where: Parameters<typeof stepWatch>[2] = { chainId, safe, waitOf: (m) => (net.known.has(getAddress(m)) ? recoveryModulePin(m, registry)?.waitSeconds : undefined), nowMs: now(), ours: (r) => this.relayedRecovery(net, acc, r, read), block, noBlock: !!nodes && !block, stands: (e) => stands.has(key(e)), lost: (e) => lost.has(key(e)) }
           const step = stepWatch(next, read, where)
           if (step.behind) {
             complete = false

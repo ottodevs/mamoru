@@ -64,9 +64,11 @@ export function network(chainId: 8453 | 1 | 143, safe: Address) {
     sends: 'mined' as 'mined' | 'lost' | 'late' | 'refused' | 'pool' | 'reverted' | 'fails', simulates: true,
     sent: [] as Hex[], /** What each of them was. */ txs: [] as { to: Address; data: Hex }[], pool: new Set<Hex>(),
   }
-  const receipts = new Map<Hex, object>()
+  const receipts = new Map<Hex, { blockNumber: bigint }>()
   const events: { address: Address; eventName: string; args: object; blockNumber: bigint; blockHash: Hex; transactionHash: Hex }[] = []
-  const hashOf = (b: bigint) => toHex((BigInt(chainId) << 64n) + b, { size: 32 })
+  /** Over which block each reorg was: the ones over it have another hash since. */
+  const forks: bigint[] = []
+  const hashOf = (b: bigint) => toHex((BigInt(forks.filter((over) => over < b).length) << 96n) + (BigInt(chainId) << 64n) + b, { size: 32 })
   const up = () => {
     if (n.down) throw new Error('HTTP 503')
   }
@@ -175,9 +177,28 @@ export function network(chainId: 8453 | 1 | 143, safe: Address) {
     if (n.sends === 'late') throw new Error('the answer was lost')
     return { hash, receipt }
   }
+  /** The blocks over that one go, with all that was in them, and others come: one more than there were, and nothing in them. */
+  const reorg = (over: bigint) => {
+    const i = before.findIndex((b) => b.under > over)
+    if (i >= 0) Object.assign(n, before.splice(i)[0]!.held)
+    events.splice(0, events.length, ...events.filter((e) => e.blockNumber <= over))
+    for (const [hash, r] of receipts) if (r.blockNumber > over) receipts.delete(hash)
+    forks.push(over)
+    n.head += 1n
+  }
+  /** All that it is now, to go back to as often as wanted. What a block has is never changed in place. */
+  const hold = () => {
+    const [was, sent, txs, pool, lists, r] = [{ ...n }, [...n.sent], [...n.txs], [...n.pool], [before, events, forks].map((l) => [...l]), [...receipts]]
+    return () => {
+      Object.assign(n, was, { sent: [...sent], txs: [...txs], pool: new Set(pool) })
+      for (const [i, list] of ([before, events, forks] as unknown[][]).entries()) list.splice(0, list.length, ...lists[i]!)
+      receipts.clear()
+      for (const [hash, x] of r) receipts.set(hash, x)
+    }
+  }
   /** Its latest block is final, and from after all that was done. */
   const settle = () => void Object.assign(n, { final: n.head, finalAt: [BigInt(Math.ceil(Date.now() / 1000)) + 1n, n.now].reduce((a, b) => (a > b ? a : b)) })
-  return { n, client: provider(), provider, send, mine, cancel, settle }
+  return { n, client: provider(), provider, send, mine, cancel, settle, reorg, hold, receipts }
 }
 
 const servers: { stop: (now: boolean) => void }[] = []

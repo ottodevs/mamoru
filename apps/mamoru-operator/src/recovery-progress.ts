@@ -36,10 +36,11 @@ export const isConfirming = (rec: Pick<RecoveryRecord, 'confirming'>, now: numbe
 
 export function recoveryStands(rec: RecoveryRecord, waitSeconds: number, now = Date.now()): RecoveryStands {
   const said = saidOf(rec, waitSeconds)
-  const [{ held, ...t }] = said.targets as [Target]
+  const [t] = said.targets
+  if (!t || !isConfirming(rec, now) || (t.state !== 'waiting' && t.state !== 'open')) return said
   // One that an owner just stopped is on hold for nothing else.
-  if (isConfirming(rec, now) && (t.state === 'waiting' || t.state === 'open')) return { ...said, targets: [{ ...t, confirming: true }] }
-  return said
+  const { held: _held, ...stopped } = t
+  return { ...said, targets: [{ ...stopped, confirming: true }] }
 }
 
 function saidOf(rec: RecoveryRecord, waitSeconds: number): RecoveryStands {
