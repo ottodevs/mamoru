@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { mkdtempSync, readdirSync, readFileSync } from 'node:fs'
+import { appendFileSync, mkdtempSync, readdirSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ForkCache, type RpcCall } from './fork-cache.ts'
@@ -83,6 +83,27 @@ describe('fork cache (otto/mamoru#650)', () => {
     await c.answer([later])
     await c.answer([later])
     expect(node.asked.filter((x) => x.method === 'eth_getLogs').length).toBe(3)
+  })
+
+  test('a read by the hash of the pin is a read by its number, and what was kept by hash before is still served', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'fc-'))
+    const node = fakeNode()
+    const pinHash = `0x${'3e8'.padStart(64, '0')}`
+    const c = make(dir, node)
+    await c.answer([rd('eth_blockNumber', [])]) // takes the pin
+    await c.answer([rd('eth_getStorageAt', [ADDR, '0x5', { blockHash: pinHash }])])
+    const asked = node.asked.find((x) => x.method === 'eth_getStorageAt')!
+    expect(asked.params![2]).toBe('0x3e8') // asked by number
+    await c.answer([rd('eth_getStorageAt', [ADDR, '0x5', '0x3e8'])])
+    expect(node.asked.filter((x) => x.method === 'eth_getStorageAt').length).toBe(1)
+    // an entry kept by hash by an earlier version
+    const legacy = JSON.stringify(['eth_getStorageAt', [ADDR, '0x6', { blockHash: pinHash }]])
+    appendFileSync(join(dir, '8453', 'blocks', 'static.jsonl'), `${legacy}\t"0x${'ab'.padStart(64, '0')}"\n`)
+    const later = fakeNode()
+    const d = make(dir, later)
+    const [r] = await d.answer([rd('eth_getStorageAt', [ADDR, '0x6', { blockHash: pinHash }])])
+    expect(r!.result).toBe(`0x${'ab'.padStart(64, '0')}`)
+    expect(later.asked.some((x) => x.method === 'eth_getStorageAt')).toBe(false)
   })
 
   test('anvil_* is answered here, never asked of the upstream', async () => {

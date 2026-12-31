@@ -58,7 +58,7 @@ const FEE_READS = new Set(['eth_gasPrice', 'eth_maxPriorityFeePerGas', 'eth_blob
 type Plan =
   | { kind: 'error'; code: number; message: string } // a method an upstream node has not got: said here, never asked
   | { kind: 'answer'; result: unknown } // served from the pin or a constant, no upstream
-  | { kind: 'cache'; shard: string; key: string; call: RpcCall; nullOk: boolean } // forward the rewritten call; keep the answer
+  | { kind: 'cache'; shard: string; key: string; call: RpcCall; nullOk: boolean; /** The same read as it was kept by block hash, before the number of that block was known. */ alt?: { shard: string; key: string } } // forward the rewritten call; keep the answer
   | { kind: 'pass'; call: RpcCall } // forward, keep nothing
 
 function isLiveTag(v: unknown): boolean {
@@ -378,6 +378,7 @@ export class ForkCache {
       if (b === 'latest') b = pinHex
       let shard: string | undefined
       let norm: unknown = b
+      let alt: { shard: string; key: string } | undefined
       if (typeof b === 'string' && HEX.test(b) && b.length <= 18) {
         norm = toHexNum(BigInt(b))
         shard = String(Number(b))
@@ -385,6 +386,9 @@ export class ForkCache {
         const o = b as { blockNumber?: string; blockHash?: string }
         const known = o.blockHash && HASH.test(o.blockHash) ? this.byHash.get(o.blockHash.toLowerCase()) : undefined
         if (known !== undefined) {
+          const byHash = [...params]
+          while (byHash.length <= at) byHash.push(undefined)
+          alt = { shard: 'static', key: key(method, byHash) }
           norm = toHexNum(known)
           shard = String(known)
         } else if (o.blockHash && HASH.test(o.blockHash)) shard = 'static'
@@ -399,7 +403,7 @@ export class ForkCache {
       p[at] = norm
       // A block above the pin is not served from the disk: it may be one that does not exist yet.
       if (/^\d+$/.test(shard) && Number(shard) > this.pinNumber) return pass
-      return { kind: 'cache', shard, key: key(method, p), call: { ...call, params: p }, nullOk: false }
+      return { kind: 'cache', shard, key: key(method, p), call: { ...call, params: p }, nullOk: false, ...(alt ? { alt } : {}) }
     }
     return pass
   }
@@ -423,7 +427,7 @@ export class ForkCache {
         this.stats.hits++
       } else if (plan.kind === 'cache') {
         const sh = this.shard(plan.shard)
-        const hit = sh.map.get(plan.key)
+        const hit = sh.map.get(plan.key) ?? (plan.alt ? this.shard(plan.alt.shard).map.get(plan.alt.key) : undefined)
         if (hit !== undefined) {
           out[i] = { jsonrpc: '2.0', id: c.id, result: JSON.parse(hit) }
           this.learn(c.method, out[i]!.result)
