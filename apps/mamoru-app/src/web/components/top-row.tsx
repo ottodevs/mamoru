@@ -14,6 +14,7 @@ import { Fig, MaskText, RollPct, RollUsd } from './motion.tsx'
 import { dayLabel, EMERALD } from './charts.tsx'
 import { useDayLabel, useSinceLabel } from '../lib/example-frame.ts'
 import { PERIOD_DAYS, PERIODS, periodView, type Period, type PeriodView } from '../lib/period.ts'
+import { pop } from '../lib/pop.ts'
 import '../top-row.css'
 // otto/mamoru#519: the figures' skeleton is the tabs' loading look (TabSkeleton, /stats), same shimmer.
 import '../tabs.css'
@@ -163,7 +164,7 @@ export function BreakdownCard({ p, deposited, onClose, bench = 'USDC' }: { p: Pe
     </tr>
   )
   return (
-    <div className="tr-card" role="dialog" aria-label={`${topRowCopy.breakdown} · ${topRowCopy.since} ${since(p.since, dayLabel(p.since))}`} data-testid="breakdown">
+    <div ref={pop} className="tr-card" role="dialog" aria-label={`${topRowCopy.breakdown} · ${topRowCopy.since} ${since(p.since, dayLabel(p.since))}`} data-testid="breakdown">
       <div className="tr-ph">
         <span>
           {topRowCopy.breakdown} · {topRowCopy.since} {since(p.since, dayLabel(p.since))}
@@ -369,7 +370,7 @@ export function BenchPicker({ value: asked, options, onPick }: { value: Bench; o
           ))}
         </button>
         {open ? (
-          <span className="tr-bmenu" id={listId} role="menu" aria-label={topRowCopy.benchLabel} onKeyDown={onListKey} data-testid="vs-bench-menu">
+          <span ref={pop} className="tr-bmenu" id={listId} role="menu" aria-label={topRowCopy.benchLabel} onKeyDown={onListKey} data-testid="vs-bench-menu">
             {options.map((b, i) => (
               <button
                 key={b}

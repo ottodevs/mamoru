@@ -10,6 +10,7 @@ import { useApi } from '../api/client.ts'
 import { cancelAccountReads, dropAccountReads, queryKeys, useSignInChallenge } from '../api/queries.ts'
 import { clearLockHeld, credentialAccepted, lockAccount, readLock, unlockOutcome, webMutex, type LockRecord, type LockStore, type Mutex } from '../lib/lock.ts'
 import { storedCredential } from '../lib/passkey-sign.ts'
+import { pop } from '../lib/pop.ts'
 import { buildInfo, LANGUAGES, setPreference, THEMES, usePreferences } from '../lib/preferences.ts'
 import { challengeUsable, CredentialRefused, signInProblem, signInWithPasskey, type SignInProblem } from '../lib/signin.ts'
 import { afterSignOut, logOutCopy, useLogOut } from '../lib/use-log-out.ts'
@@ -143,7 +144,7 @@ export function SettingsCard({ id, accountKey, canLock, onClose, security }: { i
   const first = useRef<HTMLButtonElement>(null)
   useEffect(() => first.current?.focus(), [])
   return (
-    <div className="tr-card set-card" id={id} role="dialog" aria-label={settingsCopy.title} data-testid="settings-card">
+    <div ref={pop} className="tr-card set-card" id={id} role="dialog" aria-label={settingsCopy.title} data-testid="settings-card">
       <div className="tr-ph">
         <span>{settingsCopy.title}</span>
         <button ref={first} type="button" className="tr-x" aria-label={settingsCopy.close} onClick={onClose}>

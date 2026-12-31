@@ -1,5 +1,6 @@
 import type { WithdrawAsset } from '@mamoru/domain'
 import { useEffect, useRef, useState } from 'react'
+import { pop } from '../lib/pop.ts'
 import { assetLabel, type WithdrawAssetOption } from '../lib/withdraw-assets.ts'
 import { TokenMark } from './token-mark.tsx'
 
@@ -33,7 +34,7 @@ export function AssetPicker({ value, options, onChange }: { value: WithdrawAsset
         <span className="tok-sym">{assetLabel(value)}</span>
       </button>
       {open ? (
-        <ul className="tok-list" role="listbox" aria-label="Asset to receive">
+        <ul ref={pop} className="tok-list" role="listbox" aria-label="Asset to receive">
           {options.map((o) => (
             <li key={o.asset}>
               <button

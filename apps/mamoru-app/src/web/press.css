@@ -204,6 +204,34 @@ html .tr-eye {
     --hit: -14px -10px -14px -3px;
   }
 }
+
+/*
+ * A menu or a card that opens from its button comes out of it: from 6 px nearer (`--pop-from`) and a little smaller, about the
+ * corner it hangs from (its own `transform-origin`). lib/pop.ts takes it back the same way.
+ */
+.tr-card, .tr-bmenu, .tok-list {
+  --pop-scale: 0.97;
+  transition: opacity 160ms var(--e-out), translate 160ms var(--e-out), scale 160ms var(--e-out);
+}
+.tr-bmenu, .tok-list {
+  --pop-from: 0 -6px;
+}
+.tok-list {
+  transform-origin: 0 0;
+}
+@starting-style {
+  .tr-card, .tr-bmenu, .tok-list {
+    opacity: 0;
+    translate: var(--pop-from);
+    scale: var(--pop-scale);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  html :is(.tr-card, .tr-bmenu, .tok-list, .tr-card.set-card, .tr-card.rep-card) {
+    --pop-from: none;
+    --pop-scale: none;
+  }
+}
 @media (prefers-reduced-motion: reduce) {
   html :is(.act, .cta, .chipbtn, .ob-btn, .approve-later, .log-out, .tr-rep, .tr-pill):not(:disabled):active,
   .tab-bar a:active svg {
