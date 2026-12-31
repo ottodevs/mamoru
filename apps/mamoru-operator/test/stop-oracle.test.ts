@@ -1,7 +1,7 @@
 // otto/mamoru#649 (spec 023 SP-11): the automatic stop beside histories whose truth is known. The long run is by hand:
 // stop-oracle.run.ts.
 import { expect, test } from 'bun:test'
-import { historyOf, NONE, play, shortest, told, type History, type Step } from './stop-oracle.ts'
+import { closeOf, historyOf, NONE, play, shortest, told, type History, type Step } from './stop-oracle.ts'
 
 /** Null, or what broke and the history that breaks it. */
 const broken = async (h: History, seen = { ...NONE }) => {
@@ -38,13 +38,14 @@ for (const [name, h] of FOUND) test(`found: ${name}`, async () => expect(await b
 
 test('histories at random: the share and the high are the ones of the truth, it never buys at a true 0 and never opens `hand` by itself', async () => {
   const seen = { ...NONE }
-  for (let seed = 1; seed <= 250; seed++) {
-    const h = historyOf(seed)
-    const f = await play(h, seen)
-    if (f) expect(`seed ${seed}: ${await broken((await shortest(h, f)).history)}`).toBeNull()
-  }
+  for (const [of, many] of [[historyOf, 250], [closeOf, 250]] as const)
+    for (let seed = 1; seed <= many; seed++) {
+      const h = of(seed)
+      const f = await play(h, seen)
+      if (f) expect(`${of.name} ${seed}: ${await broken((await shortest(h, f)).history)}`).toBeNull()
+    }
   // They reach what the rules are about.
-  expect(seen.counted).toBeGreaterThan(1_500)
-  expect(seen.zeros).toBeGreaterThan(200)
-  expect(seen.locked).toBeGreaterThan(80)
+  expect(seen.counted).toBeGreaterThan(2_500)
+  expect(seen.zeros).toBeGreaterThan(300)
+  expect(seen.locked).toBeGreaterThan(120)
 }, 180_000)

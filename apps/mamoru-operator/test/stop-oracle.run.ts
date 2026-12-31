@@ -1,9 +1,10 @@
 // The long run of the oracle, by hand: bun test does not take this file. One process, with a memory cap:
-//   nice -n 19 systemd-run --user --scope -q -p MemoryMax=4G -p MemorySwapMax=0 bun apps/mamoru-operator/test/stop-oracle.run.ts <first seed> <how many> <how many to shorten> <rules to leave out, by commas>
-import { historyOf, NONE, play, shortest, told, type Rule } from './stop-oracle.ts'
+//   nice -n 19 systemd-run --user --scope -q -p MemoryMax=4G -p MemorySwapMax=0 bun apps/mamoru-operator/test/stop-oracle.run.ts <first seed> <how many> <how many to shorten> <rules to leave out, by commas, or -> <close: the histories at the edge of the slack>
+import { closeOf, historyOf as anyOf, NONE, play, shortest, told, type Rule } from './stop-oracle.ts'
 
 const [first = 1, many = 1000, show = 3] = process.argv.slice(2, 5).map(Number)
 const ignore = (process.argv[5]?.split(',') ?? []) as Rule[]
+const historyOf = process.argv[6] === 'close' ? closeOf : anyOf
 const seen = { ...NONE }
 const found = new Map<Rule | 'oracle', number[]>()
 const t0 = Date.now()

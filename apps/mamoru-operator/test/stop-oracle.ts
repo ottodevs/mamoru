@@ -567,15 +567,26 @@ export function random(seed: number) {
     return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296
   }
 }
-
-export function historyOf(seed: number): History {
+const dice = (seed: number) => {
   const rnd = random(seed)
   const pick = <T>(...xs: [number, () => T][]): T => {
     let left = rnd() * xs.reduce((s, [k]) => s + k, 0)
     for (const [k, x] of xs) if ((left -= k) < 0) return x()
     return xs[0]![1]()
   }
-  const between = (a: number, b: number) => a + rnd() * (b - a)
+  const shuffled = <T>(xs: T[]): T[] => {
+    for (let k = xs.length - 1; k > 0; k--) {
+      const j = Math.floor(rnd() * (k + 1))
+      ;[xs[k], xs[j]] = [xs[j]!, xs[k]!]
+    }
+    return xs
+  }
+  return { rnd, pick, shuffled, between: (a: number, b: number) => a + rnd() * (b - a) }
+}
+
+
+export function historyOf(seed: number): History {
+  const { rnd, pick, between, shuffled } = dice(seed)
   const reentry = pick<Stop['reentry']>([6, () => 'hand'], [2, () => 'ema'], [2, () => ({ decayDays: 30 })])
   const slow = reentry !== 'hand'
   const part = between(0.1, 0.6)
@@ -616,11 +627,7 @@ export function historyOf(seed: number): History {
     if (rnd() < 0.05) body.push({ do: 'disk', fails: true })
     if (rnd() < 0.12) body.push({ do: 'disk', fails: false })
     if (rnd() < 0.03) body.push({ do: 'rearm' })
-    for (let k = body.length - 1; k > 0; k--) {
-      const j = Math.floor(rnd() * (k + 1))
-      ;[body[k], body[j]] = [body[j]!, body[k]!]
-    }
-    steps.push(...body, {
+    steps.push(...shuffled(body), {
       do: 'read',
       how: pick([20, () => 'whole' as const], [2, () => 'blind' as const], [1, () => 'no-twap' as const], [1, () => 'again' as const], [1, () => 'behind' as const], [1, () => 'throws' as const]),
       seconds: Math.round(pick([5, () => between(4, 120)], [3, () => between(120, 3_600)], [slow ? 6 : 1, () => between(0.2, slow ? 12 : 2) * DAY])),
@@ -668,3 +675,34 @@ export async function shortest(h: History, f: Failure, ignore: readonly Rule[] =
 
 /** One line a step, to paste in a test. */
 export const told = (h: History): string => [`${JSON.stringify(h.reentry)} ${h.stable} Stable, ${h.weth} WETH, ${h.each} in each pool, ${h.owed} of fees`, ...h.steps.map((s) => `  ${JSON.stringify(s)}`)].join('\n')
+
+/**
+ * The other kind of history: few movements between two reads, and one of them nobody told and as large as what the slack of SP-06 lets
+ * through (0.5 %, or what the price makes of a movement to be that). `historyOf` seldom comes near it.
+ */
+export function closeOf(seed: number): History {
+  const { rnd, pick, between, shuffled } = dice(seed)
+  const part = between(0.15, 0.6)
+  const steps: Step[] = [{ do: 'read', how: 'whole', seconds: 60 }]
+  for (let i = Math.floor(between(1, 5)); i >= 0; i--) {
+    if (rnd() < 0.5) steps.push({ do: 'trade', who: 'engine', part: rnd() < 0.5 ? 'share' : between(-0.3, 0.2), cost: between(0, 0.004), ...(rnd() < 0.15 ? { late: true as const } : {}) })
+    const ticks = Math.round(rnd() < 0.7 ? between(-4_000, -100) : between(100, 3_000))
+    const slack = 0.005 * between(0.3, 1.7)
+    const moved = Math.min(0.4, slack / Math.abs(1.0001 ** ticks - 1))
+    const known = pick<Step[]>(
+      [3, () => [{ do: 'harvest', part: between(0.2, 1), late: rnd() < 0.3 }]],
+      [2, () => [{ do: 'in', part: between(0.02, 1.5), how: 'seen' }]],
+      [2, () => [{ do: 'out', part: between(0.02, 0.9), how: 'mamoru' }]],
+      [2, () => []],
+    )
+    const small = pick<Step[]>(
+      [4, () => [{ do: 'trade', who: 'other', part: rnd() < 0.6 ? -moved : moved, cost: between(0, 0.002) }]],
+      [2, () => [{ do: 'token', part: rnd() < 0.5 ? moved : slack }]],
+      [1, () => [{ do: 'in', part: slack, how: 'unseen' }]],
+      [1, () => [{ do: 'out', part: slack, how: 'other' }]],
+      [1, () => []],
+    )
+    steps.push(...shuffled<Step>([...(rnd() < 0.85 ? [{ do: 'price', ticks } as const] : []), ...known, ...small]), { do: 'read', how: rnd() < 0.93 ? 'whole' : 'blind', seconds: 60 })
+  }
+  return { reentry: 'hand', stable: Math.round(1000 * (1 - part)), weth: Math.round(1000 * part), each: 0, owed: Math.round(rnd() < 0.5 ? between(0, 30) : between(30, 500)), steps }
+}
