@@ -103,7 +103,7 @@ import { inPower, readGuardian, readRecoveryWait, RecoveryModuleCodeError, recov
 import { canStart, keepSigned, mayBeGood, signedOf, unspent, withSigned, type SignedRecovery } from './recovery-signed.ts'
 import { alsoDenied, endInEvents, endKnown, landings, moduleProblem, newToWatch, openEntry, ownersAgainst, RECOVERY_EVENTS_UNMARKED_S, RecoveryEvents, RECOVERY_FINAL_ASK_MS, reportedEntry, requestWord, showsEntry, stepWatch, tooOld, undoEnd, watchedModule, watchMany, watchOne, type EndBlock, type RecoveriesView, type RecoveryEnd, type WatchedRecovery, type SafeModules, type WatchEvent, type WatchRead } from './recovery-watch.ts'
 import { keptFor, prepareRemoteGuardian, remoteGuardianAtProvision, remoteGuardianHeld, RemoteGuardianError, sameGuardians, signedFor, submitRemoteGuardian, type RemoteGuardianPorts, type RemoteGuardianTarget, type RemoteGuardianView } from './remote-guardian.ts'
-import { ETHEREUM_BLOCK_SECONDS, GuardianRecoveryRelay, RECOVERS_EVERY_SAFE, RECOVERY_FINAL_LATE_MS, RECOVERY_GAS, RECOVERY_NOT_BOUND_EVERY_MS, RECOVERY_OPEN_EVERY_S, RECOVERIES_AT_ONCE, RECOVERY_NONCE_LOST_MS, RECOVERY_PASS_LATE_EVERY_MS, RECOVERY_PASS_LATE_MS, RECOVERY_UNSETTLED_MS, newOwnersOf, takesPlace, type Finalize, type RecoveryPrepareBody, type RecoveryRecord, type RecoveryRequested, type RecoveryRetry, type RecoveryStep, type RecoveryToSign, type SafeForRecovery, type SeenAt, carriers, isHomeState } from './guardian-recovery.ts'
+import { ETHEREUM_BLOCK_SECONDS, GuardianRecoveryRelay, RECOVERS_EVERY_SAFE, RECOVERY_FINAL_LATE_MS, RECOVERY_GAS, RECOVERY_NOT_BOUND_EVERY_MS, RECOVERY_OPEN_EVERY_S, RECOVERIES_AT_ONCE, RECOVERY_NONCE_LOST_MS, RECOVERY_PASS_LATE_EVERY_MS, RECOVERY_PASS_LATE_MS, RECOVERY_UNSETTLED_MS, closedForGood, newOwnersOf, takesPlace, type Finalize, type RecoveryPrepareBody, type RecoveryRecord, type RecoveryRequested, type RecoveryRetry, type RecoveryStep, type RecoveryToSign, type SafeForRecovery, type SeenAt, carriers, isHomeState } from './guardian-recovery.ts'
 import { endedStands, neverLeft, recoveryStands, withOthers, type EndedRecovery, type PeerStands, type RecoveryStands } from './recovery-progress.ts'
 import { RecoveryAttempts, type AttemptDecision, type StoppedOn } from './recovery-attempt.ts'
 import type { NetReader } from './recovery-ready.ts'
@@ -5259,11 +5259,11 @@ export class Operator {
       const kept = rec.seen
       const relay = this.recoveryRelayOf(chainId)
       if (!relay) return logErr(`[guardian-recovery] ${tag} chain ${chainId}:`, 'not followed, that network is not read here')
-      const step = await relay.advance(rec, this.inScope(acc, 'guardian_recovery') && !rec.over && (() => this.mayFinalize(acc, rec, isHome)), (finalize, leaves) => {
+      const step = await relay.advance(rec, this.inScope(acc, 'guardian_recovery') && (!rec.over || !!rec.to) && (() => this.mayFinalize(acc, rec, isHome)), (finalize, leaves) => {
         // Released by ops, or asked for again, while the chain was read: what follows is not for this record, nor is it sent.
         if (!still() || rec.seen !== kept) throw new Error('the recovery changed while the chain was read')
         // Its attempt ended meanwhile (RC-27). One that went out before is followed to its end all the same.
-        if (leaves && (rec.over || (isHome && this.recoveryAttempts().held(acc)))) throw new Error('its attempt ended, or is held, since the chain was read')
+        if (leaves && ((rec.to ? closedForGood(rec) : rec.over) || (isHome && this.recoveryAttempts().held(acc)))) throw new Error('its attempt ended, or is held, since the chain was read')
         // On disk before it leaves, as the request is: its receipt says what it did even if this process never sees it land.
         const had = rec.finalize
         this.setFinalize(rec, finalize)
@@ -5277,8 +5277,11 @@ export class Operator {
       // Released by ops, or asked for again, while the chain was read.
       if (!still() || rec.seen !== kept) return
       if (step.kind === 'instead') {
-        this.recoveryAttempts().stored(acc, () => takesPlace(rec, step.of))
-        return logErr(`[alert] recovery of ${tag} chain ${rec.chainId} alone: a request from before it landed first and is followed from here on:`, `for ${step.of.to.owners.map(shortAddress).join(',')}`)
+        this.recoveryAttempts().stored(acc, () => takesPlace(rec, step))
+        // What was said of the other one's home is not of this one.
+        this.recoveryAttempts().askNow(rec)
+        const until = step.landed?.until
+        return logErr(`[alert] recovery of ${tag} chain ${rec.chainId} alone: ${step.landed ? 'a request from before it landed first and is followed from here on' : 'the one that landed is not there any more, and the last one signed goes on'}:`, `for ${step.of.to.owners.map(shortAddress).join(',')}${until ? ` after ${new Date(Number(until) * 1000).toISOString()}` : ''}`)
       }
       // Both kept with whatever it becomes below. The request is on chain, or was:
       if (rec.kept && (step.kind === 'wait' || step.kind === 'due' || step.kind === 'seen')) rec.onChain = true
@@ -5318,6 +5321,7 @@ export class Operator {
             this.store.save()
             logErr('[alert]', `recovery by the recovery file seen on chain for ${tag} chain ${rec.chainId}: new owner ${shortAddress(rec.owner)} after ${new Date(Number(step.executeAfter) * 1000).toISOString()}`)
           }
+          if (rec.to && this.inScope(acc, 'guardian_recovery')) await this.recoveryAttempts().aloneWaits(acc, rec)
           break
         case 'seen': {
           const { kind, block, owners } = step.seen
@@ -5538,11 +5542,18 @@ export class Operator {
 
   /** RC-31, RC-37: the last Safe that stayed behind was recovered alone. For the app it was home ready, and nothing that the new passkey did since changes. */
   private async wholeAgain(acc: AccountState, rec: RecoveryRecord): Promise<void> {
-    if (!(await this.recoveryAttempts().whole(acc)) || acc.guardianRecovery !== rec) return
-    rec.state = 'bound'
-    if (rec.told === 'split') rec.told = 'bound'
-    this.store.save()
-    console.log(`[guardian-recovery] ${acc.accountKey.slice(0, 8)} ${shortAddress(rec.safe)}: the Safes that stayed behind are recovered too, the recovery is complete`)
+    // The file can ask for one of them again meanwhile, and that takes the same hold.
+    const release = this.recoveryRetryHold(acc.accountKey)
+    if (!release) return
+    try {
+      if (!(await this.recoveryAttempts().whole(acc)) || acc.guardianRecovery !== rec) return
+      rec.state = 'bound'
+      if (rec.told === 'split') rec.told = 'bound'
+      this.store.save()
+      console.log(`[guardian-recovery] ${acc.accountKey.slice(0, 8)} ${shortAddress(rec.safe)}: the Safes that stayed behind are recovered too, the recovery is complete`)
+    } finally {
+      release()
+    }
   }
 
   /** The app was told with the home's: nothing more is said of this one. */
@@ -5711,7 +5722,7 @@ export class Operator {
     if (this.ethereumWatch) await this.watchNet(this.ethereumWatch, now)
   }
 
-  /** otto/mamoru#512: the request on chain is the one this operator relayed for the account (its record names it). */
+  /** otto/mamoru#512: the request on chain is the one this operator relayed for the account: its record names it, or keeps it beside its own (RC-37). */
   private relayedRecovery(net: WatchNet, acc: AccountState, r: RecoveryRequest): boolean {
     const slot = net.relayed(acc)
     return [slot.guardianRecovery, slot.guardianRecoveryDone].some(
@@ -5719,8 +5730,7 @@ export class Operator {
         !!rec &&
         rec.chainId === net.chainId() &&
         isAddressEqual(getAddress(rec.safe), getAddress(acc.ctx.address)) &&
-        isRequestFor(r, newOwnersOf(rec)) &&
-        (rec.executeAfter === r.executeAfter.toString() || rec.state === 'sending'),
+        ((isRequestFor(r, newOwnersOf(rec)) && (rec.executeAfter === r.executeAfter.toString() || rec.state === 'sending')) || !!rec.instead?.some((x) => isRequestFor(r, x.to))),
     )
   }
 

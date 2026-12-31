@@ -251,6 +251,11 @@ export type RecoveryRecord = {
   stopped?: RecoveryStop
   /** RC-27: when the attempt it is part of ended, or was dropped: Mamoru does not send it again nor finalize it. */
   over?: string
+  /**
+   * With `over`, who closed it: an `owner`; or the `home`, of one Safe alone, which has other owners since and can have those again. Absent: its
+   * attempt ended, by what became of another of its requests.
+   */
+  overBy?: 'owner' | 'home'
   /** The account it is of, by its address on Base, on the operator of another network: what that one shows is read before this is finalized (RC-30). */
   home?: string
   /** RC-32: the home's operator said that the account is bound or split: nothing but this request holds the lock here. */
@@ -262,12 +267,14 @@ export type RecoveryRecord = {
   /** RC-24: when an owner's cancel or close of it ran through us. Its chain says it in a final block only some minutes later. */
   confirming?: string
   /**
-   * RC-37: the requests that this one took the place of, signed for the same nonce. One of them all can land, and it can be one of these:
-   * then this is followed as that one (`takesPlace`).
+   * RC-37: the other requests signed for the same nonce. One of them all can land, and it can be one of these: then this is followed as that
+   * one, and as the last one signed again when a reorg takes it back (`takesPlace`).
    */
   instead?: SignedOnce[]
-  /** RC-37: that it waits and is not finalized, because the owners of the home changed since the file signed: said to the person. */
-  held?: 'home-changed'
+  /** With `instead`: which of them all it is, in the order they were signed. Absent: the first. */
+  nth?: number
+  /** RC-37: that it waits and is not finalized: the owners of the home changed since the file signed, or it was closed. Said to the person. */
+  held?: 'home-changed' | 'closed'
   /**
    * RC-38: no owner is one the account had, and either the request never landed or the block that shows it is not final yet:
    * said to the person and, once, to ops.
@@ -283,8 +290,11 @@ const passkeysOf = (r: Pick<RecoveryRecord, 'x' | 'y' | 'to' | 'keys'>, registry
 export type HomeState = RecoveredState | 'split'
 export const isHomeState = (state: RecoveryRecord['state']): state is HomeState => state === 'home_ready' || state === 'bound' || state === 'split'
 
-/** What is one request's own, and not of how the recovery of that Safe goes on: who signed it, for whom, and how it left. */
-const ONCE = ['guardian', 'owner', 'x', 'y', 'to', 'keys', 'ownersBefore', 'requestedAt', 'kept', 'txHash', 'closes', 'onChain'] as const
+/** Mamoru finalizes it no more, wherever it waits. One that is over by its home goes on once that is as it was signed for. */
+export const closedForGood = (r: Pick<RecoveryRecord, 'over' | 'overBy'>): boolean => !!r.over && r.overBy !== 'home'
+
+/** What is one request's own, and not of how the recovery of that Safe goes on: who signed it, for whom, how it left, and who closed it. */
+const ONCE = ['guardian', 'owner', 'x', 'y', 'to', 'keys', 'ownersBefore', 'requestedAt', 'kept', 'txHash', 'closes', 'onChain', 'over', 'overBy', 'nth'] as const
 export type SignedOnce = Pick<RecoveryRecord, (typeof ONCE)[number]> & { to: OwnerSet }
 
 /** As of one Safe alone, whatever it was signed as: it may only leave that Safe with owners that the home has. */
@@ -295,20 +305,36 @@ function onceOf(r: RecoveryRecord): SignedOnce {
 
 /** What `rec` takes the place of: a request for the same nonce that may still be sent by whoever has it, and what that one had taken the place of. */
 export const insteadOf = (had: RecoveryRecord | undefined, rec: RecoveryRecord): SignedOnce[] =>
-  had?.kept && had.recoveryNonce === rec.recoveryNonce && isAddressEqual(getAddress(had.module!), getAddress(rec.module!)) ? [onceOf(had), ...(had.instead ?? [])] : []
+  had?.kept && had.recoveryNonce === rec.recoveryNonce && isAddressEqual(getAddress(had.module ?? RECOVERY_MODULE), getAddress(rec.module ?? RECOVERY_MODULE)) ? [onceOf(had), ...(had.instead ?? [])] : []
 
-/** One of those landed: the record is of that one from here on, and what it was goes with the others: a reorg can bring it back. */
-export function takesPlace(rec: RecoveryRecord, of: SignedOnce): void {
+/** One of the others, and how it is there: until when it waits, or null when it does no more; none of it for one that is not there. */
+export type Instead = { of: SignedOnce; landed: { until: bigint | null } | null }
+
+/**
+ * The record is of that one from here on, and what it was goes with the others: a reorg can bring it back. What was said of how that one waited
+ * is not of this one.
+ */
+export function takesPlace(rec: RecoveryRecord, { of, landed }: Instead): void {
   const others = [onceOf(rec), ...(rec.instead ?? []).filter((x) => x !== of)]
-  for (const k of ONCE) delete (rec as Partial<RecoveryRecord>)[k]
-  Object.assign(rec, structuredClone(of), { instead: others, onChain: true })
+  for (const k of [...ONCE, 'confirming', 'held'] as const) delete (rec as Partial<RecoveryRecord>)[k]
+  const until = landed?.until?.toString()
+  Object.assign(rec, structuredClone(of), { instead: others, state: until ? 'waiting' : 'sending', executeAfter: until ?? '0', ...(landed ? { onChain: true } : {}) })
 }
 
-/** The one of them that a Safe shows, its nonce spent: it waits there, or it left the Safe with its owners. */
-function insteadIn(rec: RecoveryRecord, r: Extract<GuardianRead, { kind: 'safe' }>): SignedOnce | null {
-  if (!rec.instead || r.recoveryNonce !== BigInt(rec.recoveryNonce) + 1n) return null
+/**
+ * The one of them that the record is to be of, by what a Safe shows. Its nonce spent: the one that waits there, or that left the Safe with its owners.
+ * Its nonce unspent: nothing landed, or a reorg took it, and only the last one that was signed is ever sent.
+ */
+function insteadIn(rec: RecoveryRecord, r: Extract<GuardianRead, { kind: 'safe' }>): Instead | null {
+  if (!rec.instead) return null
+  if (r.recoveryNonce === BigInt(rec.recoveryNonce)) {
+    const last = rec.instead.reduce((a, b) => ((b.nth ?? 0) > (a.nth ?? 0) ? b : a))
+    return (last.nth ?? 0) > (rec.nth ?? 0) ? { of: last, landed: null } : null
+  }
+  if (r.recoveryNonce !== BigInt(rec.recoveryNonce) + 1n) return null
   const shows = (to: NewOwners) => (r.request ? isRequestFor(r.request, to) : hasOwners(r, to))
-  return shows(newOwnersOf(rec)) ? null : (rec.instead.find((x) => shows(x.to)) ?? null)
+  const of = shows(newOwnersOf(rec)) ? undefined : rec.instead.find((x) => shows(x.to))
+  return of ? { of, landed: { until: r.request?.executeAfter ?? null } } : null
 }
 
 type Left = Pick<RecoveryRecord, 'txHash' | 'onChain' | 'closes'>
@@ -362,8 +388,8 @@ export type RecoveryStep =
   | { kind: 'wait'; executeAfter: bigint; block: number }
   /** The wait is over and this pass may not send. */
   | { kind: 'due'; block: number }
-  /** RC-37: a request that this one took the place of is the one that landed. */
-  | { kind: 'instead'; of: SignedOnce }
+  /** RC-37: another request for its nonce is the one that landed, or none is there any more and the last one signed is not this one. */
+  | ({ kind: 'instead' } & Instead)
   /** It landed, nothing waits, an owner the account had is still one, and no event of the module says that it was cancelled. */
   | { kind: 'unsaid'; owners: Address[]; why: string }
   /**
@@ -657,6 +683,7 @@ export class GuardianRecoveryRelay {
       const status = rec.txHash ? await this.txStatus(rec.txHash as Hex) : 'absent'
       // One that landed is there, whatever the module shows: a node behind would have it sent, and paid for, a second time.
       if (status === 'pending' || status === 'landed') return { kind: 'there' }
+      for (const hash of carriers({ instead: rec.instead })) if ((await this.txStatus(hash)) === 'landed') return { kind: 'there' }
       const r = await this.read(safe, undefined, module)
       if (r.kind !== 'safe') return later(r.kind === 'none' ? 'the Safe reads as not deployed' : r.error)
       if (r.recoveryNonce !== BigInt(rec.recoveryNonce)) {
@@ -995,7 +1022,7 @@ export class GuardianRecoveryRelay {
     if (got.kind !== 'safe') return { kind: 'unread', why: `the Safe at block ${block.number}: ${got.kind === 'none' ? 'no code' : got.error}` }
     const r = got
     const other = insteadIn(rec, r)
-    if (other) return { kind: 'instead', of: other }
+    if (other) return { kind: 'instead', ...other }
     const plan = planRecovery(r, newOwnersOf(rec), block.timestamp)
     // RC-38: the nonce is judged before the owners. A request that lands moves the module's nonce past the one the file signed,
     // and nothing moves it back: a block with it moved is one after this request, and only there do the owners say how it

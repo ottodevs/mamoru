@@ -223,7 +223,7 @@ export class RemotePeer {
     if (said === null) return null
     const { chainId, safe, state, executeAfter, waitSeconds, over, kept, confirming, held } = (said ?? {}) as Record<string, unknown>
     if (chainId !== this.chainId || !isSafe(safe) || !isAddressEqual(safe, getAddress(remote.address)) || !isOne(STANDS, state) || !(executeAfter === null || isWhole(executeAfter)) || !isWait(waitSeconds)) throw new RemotePeerError(502, 'HTTP_502', 'the operator on the other network did not say how its request is')
-    return { chainId, safe, state: state as Stands['state'], executeAfter, waitSeconds: waitSeconds as number, ...(confirming === true ? { confirming } : {}), ...(over === true ? { over } : {}), ...(kept === true ? { kept } : {}), ...(held === 'home-changed' ? { held } : {}) }
+    return { chainId, safe, state: state as Stands['state'], executeAfter, waitSeconds: waitSeconds as number, ...(confirming === true ? { confirming } : {}), ...(over === true ? { over } : {}), ...(kept === true ? { kept } : {}), ...(held === 'home-changed' || held === 'closed' ? { held } : {}) }
   }
 
   /**
