@@ -40,7 +40,7 @@ export type AttemptTarget = { chainId: SafeChainId; safe: string; waitSeconds: n
 export type AttemptPeer = AttemptTarget & {
   /** It answered that it has the last word there is for it. */
   told?: true
-  /** What it said last of its request, for the person who looks. Nothing is sent because of it. */
+  /** What it said last of its request, for the person who looks; one that it says is over ends the attempt. Nothing is sent or finalized because of it. */
   stands?: RecoveryStands['targets'][number]
 }
 
@@ -139,6 +139,8 @@ export type AttemptDeps = {
   hold: (accountKey: string) => (() => void) | null
   /** RC-50: whether anything may be sent for this account now. */
   sends: (acc: AccountState) => boolean
+  /** Whether an attempt of another account has that id, or had it: what is sent and finalized elsewhere is asked for by the id alone. */
+  usedElsewhere: (acc: AccountState, id: string) => boolean
   /** The request of an attempt that is over leaves its slot. */
   end: (at: RecoverySlot) => void
   /** RC-14: the file of this request was seen on its Safe, and is on the list of those it has had. */
@@ -157,6 +159,8 @@ const firstLine = (e: unknown) => (e instanceof Error ? e.message.split('\n')[0]
 /** A Safe that this attempt does not recover any more, by what its operator says of it. */
 const OVER: readonly RecoveryStands['targets'][number]['state'][] = ['left-behind', 'cancelled', 'taken']
 const HOME_CHAIN = 8453
+/** The one answer while something has the account: who asks has not proved that they hold the file yet, and is not told what goes on there. */
+const BUSY = 'this account is being updated or a recovery already waits, try again later'
 const netOf = (chainId: number) => SAFE_NETWORKS[chainId as SafeChainId] ?? `chain ${chainId}`
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
 const isOver = (on: { chainId: number }[]) => `its request on ${on.map((t) => netOf(t.chainId)).join(', ')} is over`
@@ -270,20 +274,19 @@ export class RecoveryAttempts {
     const again = await this.running(acc, ask)
     if (again) return { attempt: again.id, progress: this.progress(acc, again) }
     const release = await free()
-    if (!release) return refuse(409, 'RECOVERY_BUSY', 'this account is being updated or a recovery already waits, try again later')
+    if (!release) return refuse(409, 'RECOVERY_BUSY', BUSY)
     try {
       const before = acc.recoveryAttempt
       const ids = before ? [{ id: before.id, startedAt: before.startedAt }, ...(before.before ?? [])].filter((b) => b.id === ask.nonce || this.now() - Date.parse(b.startedAt) < ID_KEPT_MS) : []
-      if (ids.some((b) => b.id === ask.nonce)) return refuse(409, 'RECOVERY_STALE', 'this request was used already: start again')
       // It is nobody's to replace while something of it may still leave. What stopped half way is dropped by the next pass.
-      if (before && !before.decision) return refuse(409, 'RECOVERY_BUSY', 'the last try is still being taken back: try again in a minute')
+      if (before && !before.decision) return refuse(409, 'RECOVERY_BUSY', BUSY)
       if (before && this.goesOn(acc, before)) {
         const over = this.over(acc, before)
-        if (!over.length) return refuse(409, 'RECOVERY_BUSY', 'a recovery of this account is still under way: try again later')
+        if (!over.length) return refuse(409, 'RECOVERY_BUSY', BUSY)
         this.endAttempt(acc, before, isOver(over))
       }
       // What it left with another operator is taken back there first, or that one would refuse this.
-      if (before?.peers.some((p) => !p.told) && !(await this.settle(acc, before))) return refuse(409, 'RECOVERY_BUSY', 'the last try is still being taken back on another network: try again in a minute')
+      if (before?.peers.some((p) => !p.told) && !(await this.settle(acc, before))) return refuse(409, 'RECOVERY_BUSY', BUSY)
       const account = getAddress(acc.ctx.address) as Address
       const list = await this.targets(acc, ask.guardian)
       const text: EveryRecoveryText = { domain: ask.domain, account, guardian: ask.guardian, newOwner: ask.newOwner, nonce: ask.nonce, issuedAt: ask.issuedAt, ...list }
@@ -312,6 +315,8 @@ export class RecoveryAttempts {
         peers: peers.map(named),
         ...(ids.length ? { before: ids } : {}),
       }
+      // An id is one attempt's, of one account, or the answer to who asks for it would be about another. Nothing is awaited from here to the write.
+      if (ids.some((b) => b.id === ask.nonce) || this.deps.usedElsewhere(acc, ask.nonce)) return refuse(409, 'RECOVERY_STALE', 'this request was used already: start again')
       // On disk before another operator holds anything: whatever happens to this process, there is somebody to ask.
       this.stored(acc, () => {
         acc.recoveryAttempt = attempt
@@ -350,8 +355,8 @@ export class RecoveryAttempts {
     return refuse(503, 'RECOVERY_READ_UNAVAILABLE', `${netOf(chainId)} did not answer: nothing was sent on any network, try again in a minute`)
   }
 
-  /** What `change` does is on disk, or it did not happen. */
-  private stored(acc: AccountState, change: () => void): void {
+  /** What `change` does is on disk, or it did not happen. After a write that fails the account's records are other objects than before. */
+  stored(acc: AccountState, change: () => void): void {
     const had = structuredClone({ recoveryAttempt: acc.recoveryAttempt, guardianRecovery: acc.guardianRecovery, guardianRecoveryDone: acc.guardianRecoveryDone, guardianRecoveryEnded: acc.guardianRecoveryEnded, recoveryElsewhere: acc.recoveryElsewhere, filesHad: acc.filesHad })
     change()
     try {
@@ -390,15 +395,16 @@ export class RecoveryAttempts {
    * say (`dropKept`, and `advance` once it is there), because the file's holder has what it signed and can send it too.
    */
   private close(rec: RecoveryRecord): void {
+    this.notBefore.delete(rec.challenge!)
     rec.over = new Date(this.now()).toISOString()
     if (rec.state === 'staged') rec.state = 'sending'
   }
 
-  /** The last word there is of an attempt. */
+  /** The last word there is of an attempt. A dropped one too can have its home recovered: whoever has the file can send what it signed. */
   private word(acc: AccountState, a: RecoveryAttempt): AttemptWord | undefined {
-    if (a.decision !== 'send') return a.decision
-    const home = this.recordOf(acc, this.deps.chainId, a.id)?.state
-    return home === 'bound' || home === 'split' ? 'free' : a.ended ? 'end' : 'send'
+    const home = a.decision && this.recordOf(acc, this.deps.chainId, a.id)?.state
+    if (home === 'bound' || home === 'split') return 'free'
+    return a.decision === 'send' && a.ended ? 'end' : a.decision
   }
 
   /** Tells the other operators the last word there is; true once every one of them has it. */
@@ -413,6 +419,8 @@ export class RecoveryAttempts {
       try {
         if (!ctx || !this.deps.peer) throw new Error('its operator cannot be asked')
         const said = await this.deps.peer.recoveryDecide(ctx, a.id, word)
+        // It ended while that was said: by its chain, which waits for no hold. This one has the last word no more, and is told it next.
+        if (acc.recoveryAttempt !== a || this.word(acc, a) !== word) return false
         if (said === 'unknown' && word === 'send') {
           // It had it, or nothing would have been decided. Without that Safe the others would be recovered alone.
           this.endAttempt(acc, a, `the operator of ${netOf(p.chainId)} has nothing of it any more`)
@@ -435,6 +443,7 @@ export class RecoveryAttempts {
 
   private ends(acc: AccountState, a: RecoveryAttempt, why: string): void {
     a.ended = why
+    this.notBefore.delete(a.id)
     for (const p of a.peers) delete p.told
     for (const { at } of this.slots(acc)) if (at.guardianRecovery?.challenge === a.id) this.close(at.guardianRecovery)
   }
@@ -451,7 +460,8 @@ export class RecoveryAttempts {
   /**
    * RC-27: one of its requests is over, by what the caller is about to store: its record goes, or says so. The end of the attempt goes in the same
    * write. Between two of them a new start would find the attempt alive with nothing that holds the account, and take its place: then nobody
-   * tells the other operators that it ended. It changes the account and saves nothing; what it gives back is to be called once that is on disk.
+   * tells the other operators that it ended. It changes the account and saves nothing: it goes inside `stored`, and what it gives back is to be
+   * called once that is on disk.
    * Once the home is recovered nothing of the others ends it, nor ops: that Safe is left behind. `released`: ops took the record out.
    */
   overWith(acc: AccountState, rec: RecoveryRecord, released = false): () => void {
@@ -467,7 +477,7 @@ export class RecoveryAttempts {
     return [...a.own.slice(1), ...a.peers]
   }
 
-  /** When the chains are asked again, by the attempt: what they said last does not change before. */
+  /** When the chains are asked again, by the attempt, until it is over: what they said last does not change before, or nothing came of it. */
   private readonly notBefore = new Map<string, number>()
 
   /** How one of them stands by its own chain. Null, and said, when it was not read. */
@@ -477,16 +487,21 @@ export class RecoveryAttempts {
       if (!net) throw new Error('that network is not read here')
       return await safeStands(net, t, getAddress(owner) as Address, this.deps.scrub)
     } catch (e) {
-      logErr(`[guardian-recovery] ${acc.accountKey.slice(0, 8)} ${netOf(t.chainId)}: how its recovery stands is not known, asked again in a minute:`, firstLine(e))
+      logErr(`[guardian-recovery] ${acc.accountKey.slice(0, 8)} ${netOf(t.chainId)}: how its recovery stands is not known, asked again in a minute:`, (this.deps.scrub ?? String)(firstLine(e)))
       return null
     }
   }
 
-  /** Asked again when what they said can have changed: a final block is some minutes behind, so a time that is over is asked for again too. */
+  /**
+   * Asked again when what they said can have changed: a final block is some minutes behind, so a time that is over is asked for again too. When none of
+   * them is waited for, they can stay as they are for long, with a finalize that is refused or the flag off, and are not read each minute for that.
+   */
   private askLater(id: string, said: (SafeStands | null)[]): void {
     const soon = this.now() + NOT_THERE_AGAIN_MS
     const next = said.map((s) => (s?.at === 'waits' ? Math.max(soon, Math.min(Number(s.executeAfter) * 1000, this.now() + READY_AGAIN_MS)) : s?.at === 'not-landed' ? soon : 0))
-    this.notBefore.set(id, Math.max(0, ...next))
+    const at = Math.max(0, ...next) || (said.length && said.every(Boolean) ? soon : 0)
+    if (at) this.notBefore.set(id, at)
+    else this.notBefore.delete(id)
   }
 
   /**
@@ -510,24 +525,28 @@ export class RecoveryAttempts {
 
   /**
    * RC-30, on the operator of another network: whether its Safe may be finalized now, its own wait over. The home is recovered first, by a
-   * final block of its chain. Its operator is asked whether the attempt ended, in case that word was lost; no answer decides nothing.
+   * final block of its chain. Its operator is asked whether the attempt ended or was dropped, in case that word was lost: nothing more is finalized
+   * for it then (RC-27). No answer decides nothing, and neither does `unknown`: that operator has another attempt since, or ops took this one out there.
+   * This request is on its chain with its time over, where anyone can finalize it, so what decides is the chain of the home.
    */
   async hereMay(acc: AccountState, rec: RecoveryRecord): Promise<boolean> {
     if (!rec.home || !rec.challenge || this.now() < (this.notBefore.get(rec.challenge) ?? 0)) return false
     const word = await this.deps.askHome?.(rec.challenge).catch(() => null)
-    if (word === 'end' || word === 'free') {
-      if (acc.guardianRecovery === rec) this.decided(acc, rec.challenge, word)
+    if (word === 'end' || word === 'drop' || word === 'free') {
+      if (acc.guardianRecovery === rec) this.decided(acc, rec.challenge, word === 'free' ? word : 'end')
       return false
     }
     // Only its owner matters there: whatever its module says is for its own operator.
     const home = await this.standsOn(acc, { chainId: HOME_CHAIN, safe: rec.home, module: RECOVERY_MODULE, recoveryNonce: '0' }, rec.owner)
-    if (home && home.at !== 'recovered') this.notBefore.set(rec.challenge, this.now() + NOT_THERE_AGAIN_MS)
+    // Recovered too: the finalize that follows can be refused.
+    if (home) this.notBefore.set(rec.challenge, this.now() + NOT_THERE_AGAIN_MS)
     return home?.at === 'recovered'
   }
 
   /**
    * RC-31, the home recovered and that final: bound when every Safe of the attempt shows the same and none was left out; split when some
-   * did not and nothing waits for Mamoru to send or finalize it; home ready until then. Null for a recovery that is not of an attempt.
+   * did not and nothing waits for Mamoru to send or finalize it, as for one that ended or was dropped; home ready until then. Null for a
+   * recovery that is not of an attempt.
    */
   async account(acc: AccountState, rec: RecoveryRecord): Promise<{ state: HomeState; why: string } | null> {
     const a = this.attemptOf(acc, rec)
@@ -540,7 +559,7 @@ export class RecoveryAttempts {
     others.forEach((t, i) => {
       const at = said[i]?.at
       if (at === 'recovered') return
-      if (at === 'gone' || (at && (a.ended || this.isOver(acc, a, t)))) behind.push(netOf(t.chainId))
+      if (at === 'gone' || (at && (a.ended || a.decision !== 'send' || this.isOver(acc, a, t)))) behind.push(netOf(t.chainId))
       else open.push(at ? netOf(t.chainId) : `${netOf(t.chainId)} could not be read`)
     })
     this.askLater(a.id, said)
@@ -556,8 +575,15 @@ export class RecoveryAttempts {
     return !rec || !!rec.stopped || rec.state === 'taken'
   }
 
+  /** Whether the attempt says anything of a Safe on that network: one of its targets, or left out of it. */
+  names(acc: AccountState, rec: RecoveryRecord, chainId: number): boolean {
+    const a = this.attemptOf(acc, rec)
+    return !!a && [...a.own, ...a.peers, ...a.leftOut].some((t) => t.chainId === chainId)
+  }
+
   /** RC-32: the account is bound or split: the other operators are told, and let go of theirs. */
   free(acc: AccountState, rec: RecoveryRecord): void {
+    if (rec.challenge) this.notBefore.delete(rec.challenge)
     for (const p of this.attemptOf(acc, rec)?.peers ?? []) delete p.told
   }
 
@@ -595,7 +621,7 @@ export class RecoveryAttempts {
     const had = acc.guardianRecovery
     if (had?.challenge === ask.nonce && had.state === 'staged' && same(had.owner, ask.newOwner) && same(had.guardian, ask.guardian)) return { attempt: ask.nonce }
     const release = await free()
-    if (!release) return refuse(409, 'RECOVERY_BUSY', 'this account is being updated or a recovery already waits, try again later')
+    if (!release) return refuse(409, 'RECOVERY_BUSY', BUSY)
     try {
       const relay = this.deps.relay(this.deps.chainId)!
       const now = await relay.standing(safe, ask.guardian)
@@ -636,6 +662,7 @@ export class RecoveryAttempts {
       else if (decision !== 'free') this.close(now)
       else {
         now.free = true
+        this.notBefore.delete(attempt)
         if (now.state === 'recovered') Object.assign(now, { state: 'bound', told: 'bound' })
         // Left behind: nothing more of it is sent nor finalized from here.
         else if (!now.over) this.close(now)
@@ -681,29 +708,30 @@ export class RecoveryAttempts {
     return a.peers.filter((p) => p.told && !(p.stands && (OVER.includes(p.stands.state) || (a.ended && p.stands.state === 'done'))))
   }
 
-  /** One pass for one account, under its hold: the decision told or asked for, then what may leave. A failure of one step leaves the rest for the next pass. */
+  /**
+   * One pass for one account, under its hold: what is over by its chain, the decision told or asked for, then what may leave. In that order, so that
+   * nobody is told to send in the pass that finds the end. A failure of one step leaves the rest for the next pass.
+   */
   async run(acc: AccountState): Promise<void> {
     if (!this.wants(acc)) return
     const release = this.deps.hold(acc.accountKey)
     if (!release) return
     try {
       const a = acc.recoveryAttempt
-      const ended = a?.ended
-      if (a) {
-        // `start` holds the account while it decides: with none here, the process that ran it is gone, and nothing was sent.
-        if (!a.decision) {
-          this.decide(acc, a, 'drop')
-          logErr('[alert]', `recovery on ${acc.accountKey.slice(0, 8)} ${shortAddress(acc.ctx.address)}: it stopped before every network had its request, so it was dropped and nothing was sent; the file can ask again`)
-        }
-        const now = acc.recoveryAttempt!
-        const all = await this.settle(acc, now)
-        await this.askPeers(acc, now)
-        if (this.goesOn(acc, now)) await this.follow(acc, now, all)
-      } else await this.askHome(acc)
+      // `start` holds the account while it decides: with none here, the process that ran it is gone, and nothing was sent.
+      if (a && !a.decision) {
+        this.decide(acc, a, 'drop')
+        logErr('[alert]', `recovery on ${acc.accountKey.slice(0, 8)} ${shortAddress(acc.ctx.address)}: it stopped before every network had its request, so it was dropped and nothing was sent; the file can ask again`)
+      }
       await this.dropKept(acc)
-      // What this pass found over is told in it.
       const now = acc.recoveryAttempt
-      if (now?.ended && !ended) await this.settle(acc, now)
+      if (!now) return await this.askHome(acc)
+      const ended = now.ended
+      const all = await this.settle(acc, now)
+      await this.askPeers(acc, now)
+      if (this.goesOn(acc, now)) await this.follow(acc, now, all)
+      // What this pass found over is told in it.
+      if (now.ended && !ended) await this.settle(acc, now)
     } finally {
       release()
     }

@@ -3,9 +3,10 @@ import type { PublicClient } from 'viem'
 import { POLICIES } from '@mamoru/policy'
 import type { AccountContext } from '@mamoru/domain'
 import { monadRegistry } from '@mamoru/registry'
-import { assertBaseOnlyFeatures, assertV4Resolvable, gitShaOnce, recoveryReadersFor, recoveryTellerFor, resolveNamedPolicy, resolveV4Policy, resolveV5Policy, syncYieldLedgerFlag, wireHomeAndEthereum } from '../src/boot.ts'
+import { assertBaseOnlyFeatures, assertV4Resolvable, gitShaOnce, recoveryLacks, recoveryReadersFor, recoveryTellerFor, recoveryUrls, resolveNamedPolicy, resolveV4Policy, resolveV5Policy, syncYieldLedgerFlag, wireHomeAndEthereum } from '../src/boot.ts'
 import type { BridgeOut } from '../src/bridge-out.ts'
-import type { Operator, SiblingBackupPort } from '../src/operator.ts'
+import { RECOVERS_EVERY_SAFE } from '../src/guardian-recovery.ts'
+import { makeScrubber, type Operator, type SiblingBackupPort } from '../src/operator.ts'
 
 function fakeLoop() {
   const calls: string[] = []
@@ -201,15 +202,32 @@ test('the operator of Base asks Monad of its own provider and two independent on
   expect(base.problem).toBeNull()
   expect(base.readers[143]!.client).toBe(client)
   expect((base.readers[143]!.witnesses as readonly { operator: string }[]).map((x) => x.operator)).toEqual(['one', 'two'])
-  // Too few of them is said, and the reader says it again to whoever asks for a recovery.
+  // Too few of them is said, of the list of Monad and not of this chain's, and the reader says it again to whoever asks for a recovery.
   const few = recoveryReadersFor({ chainId: 8453, monad: { ...monad, trusted: ['https://one.example'] }, operators })
   expect([few.problem?.includes('1 of 2'), few.readers[143]!.witnesses.length]).toEqual([true, 1])
+  expect(few.problem).toMatch(/^on Monad, .*, see the trusted RPCs of Monad/)
   for (const none of [undefined, { ...monad, client: null }, { ...monad, upstream: undefined }]) expect(recoveryReadersFor({ chainId: 8453, monad: none, operators })).toEqual({ readers: {}, problem: null })
   // On a fork the one node is all there is, there alone.
   expect(recoveryReadersFor({ chainId: 8453, monad: { client, upstream: 'http://127.0.0.1:1', trusted: [] }, setting: 'none' }).readers[143]!.witnesses).toBe('none')
-  expect(() => recoveryReadersFor({ chainId: 8453, monad, setting: 'none' })).toThrow('MAMORU_RECOVERY_WITNESSES')
+  // Anywhere else that setting is refused: the operator starts all the same, and no recovery that needs Monad does.
+  expect(recoveryReadersFor({ chainId: 8453, monad, setting: 'none' })).toEqual({ readers: {}, problem: expect.stringMatching(/^on Monad, recoveries cannot finish: MAMORU_RECOVERY_WITNESSES=none/) as never })
   expect(recoveryReadersFor({ chainId: 143, monad, home: client, operators })).toEqual({ readers: { 8453: { client, witnesses: 'none' } }, problem: null })
-  expect(recoveryReadersFor({ chainId: 143, monad, operators })).toEqual({ readers: {}, problem: null })
+  expect(recoveryReadersFor({ chainId: 143, monad, operators })).toEqual({ readers: {}, problem: expect.stringContaining('MAMORU_HOME_RPC_URL') as never })
+})
+
+test('what a recovery of every Safe lacks is told at boot by the live operator, once such a recovery is offered', () => {
+  const live = { live: true, shadow: false, every: true }
+  expect([recoveryLacks('x', live), recoveryLacks(null, live), recoveryLacks('x', { ...live, every: false }), recoveryLacks('x', { ...live, live: false }), recoveryLacks('x', { ...live, shadow: true })]).toEqual(['x', null, null, null, null])
+  expect(recoveryLacks('x', { live: true, shadow: false })).toBe(RECOVERS_EVERY_SAFE ? 'x' : null)
+})
+
+test('what a provider that confirms a recovery answers is told without its key, on every network', () => {
+  const key = (n: number) => `${n}`.repeat(4) + 'a1b2c3d4e5f6a7b8c9d0e1f2'
+  const env = { MAMORU_MONAD_RPC_TRUSTED: `https://one.example/v2/${key(1)}, https://two.example/v2/${key(2)}`, MAMORU_L1_RPC_TRUSTED: `https://three.example/?k=${key(3)}`, MAMORU_HOME_RPC_URL: `https://four.example/${key(4)}` }
+  expect(recoveryUrls(env)).toHaveLength(4)
+  expect(recoveryUrls({})).toEqual([])
+  const scrub = makeScrubber(recoveryUrls(env))
+  for (const n of [1, 2, 3, 4]) expect(scrub(`refused for ${key(n)}`)).not.toContain(key(n))
 })
 
 describe('who tells the app that a recovery finished (otto/mamoru#613, spec 018 RC-33)', () => {

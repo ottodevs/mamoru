@@ -68,7 +68,7 @@ export function attemptStands(a: RecoveryAttempt, own: RecoveryStands[]): Recove
   const line = (t: AttemptTarget, said?: RecoveryStands['targets'][number]): RecoveryStands => ({ state: 'staging', startedAt: a.startedAt, readyAt: null, targets: [said ?? { chainId: t.chainId, safe: t.safe, state, executeAfter: null, waitSeconds: t.waitSeconds }] })
   const [home, ...rest] = a.own.map((t) => own.find((s) => s.targets[0]!.chainId === t.chainId) ?? line(t))
   const all = withOthers(home!, [...rest, ...a.peers.map((p) => line(p, p.stands))])
-  // Whoever finalized the home, also after the attempt ended: what the account is follows from its chain (RC-27).
-  const ends = a.ended && !(all.state === 'home_ready' || all.state === 'bound' || all.state === 'split')
-  return { ...all, state: a.decision === 'drop' ? 'dropped' : ends ? 'ended' : all.state, leftOut: a.leftOut }
+  // Whoever finalized the home, also after the attempt ended or was dropped: what the account is follows from its chain (RC-27).
+  const recovered = all.state === 'home_ready' || all.state === 'bound' || all.state === 'split'
+  return { ...all, state: recovered ? all.state : a.decision === 'drop' ? 'dropped' : a.ended ? 'ended' : all.state, leftOut: a.leftOut }
 }

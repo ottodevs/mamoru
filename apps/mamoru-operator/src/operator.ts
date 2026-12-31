@@ -4500,7 +4500,8 @@ export class Operator {
   /** RC-35: what follows the home's new owner goes on while the recovery of the other Safes still holds the owner-set lock. */
   private holdAfterRecovery(acc: AccountState): (() => void) | null {
     const home = acc.guardianRecovery
-    if (!home || !isHomeState(home.state) || acc.backupInFlight || acc.siblingBackupInFlight) return null
+    // Until every Safe is recovered it waits until the account is bound, as it always did.
+    if (!this.everySafe || !home || !isHomeState(home.state) || acc.backupInFlight || acc.siblingBackupInFlight) return null
     return this.recoveryRetryHold(acc.accountKey)
   }
 
@@ -4655,6 +4656,7 @@ export class Operator {
       scrub: (text) => this.trustedText(text),
       hold: (accountKey) => this.recoveryRetryHold(accountKey),
       sends: (acc) => this.everySafe && this.inScope(acc, 'guardian_recovery'),
+      usedElsewhere: (acc, id) => Object.values(this.store.state.accounts).some(({ accountKey, recoveryAttempt: a }) => accountKey !== acc.accountKey && (a?.id === id || !!a?.before?.some((b) => b.id === id))),
       end: (at) => this.endRecoveryAttempt(at),
       noteFile: (acc, rec) => void this.noteFiles(acc, rec.chainId, rec.safe, [rec.guardian]),
       wait: (chainId, module) => this.recoveryWait(chainId, module),
@@ -4678,13 +4680,22 @@ export class Operator {
     const { acc } = this.account(ctx, { readOnly: true })
     const off = new HttpError(409, 'RECOVERY_NOT_OFFERED', 'no recovery with a recovery file is offered for this account')
     if (!this.everySafe || !this.inScope(acc, 'guardian_recovery')) throw off
-    // Of the network that another operator sends on, when the account has a Safe there: without it the recovery would start and not finish.
-    const other = there ? 8453 : this.designC(acc) ? BRIDGE_MONAD_CHAIN_ID : null
-    const reader = other === null ? undefined : this.recoveryReader(other)
+    // Each network where the account has a Safe is read before the home is finalized, and at the end: without one of them the recovery would start and not finish.
+    const unread = (chainId: number, setting: string) => {
+      const reader = this.recoveryReader(chainId)
+      const why = reader ? witnessProblem(reader.witnesses)?.replace('MAMORU_RPC_TRUSTED', 'the trusted RPCs of that chain') : `not read here (${setting})`
+      return why ? `chain ${chainId}: ${why}` : null
+    }
     const cannot =
-      // Nothing leaves here before the home's operator says so.
-      (!there && !this.siblingBackup ? 'Ethereum is not read here (MAMORU_L1_RPC_URL)' : there && !this.cfg.askRecoveryDecision ? 'the operator of the home is not known here (MAMORU_PEER_OPERATORS)' : witnessProblem(this.cfg.recoveryWitnesses ?? [])) ??
-      (reader === null ? `chain ${other} is not read here (${there ? 'MAMORU_HOME_RPC_URL' : 'MAMORU_MONAD_RPC_URL'})` : reader && witnessProblem(reader.witnesses) && `chain ${other}: ${witnessProblem(reader.witnesses)}`)
+      witnessProblem(this.cfg.recoveryWitnesses ?? []) ??
+      (there
+        ? // Nothing leaves here before the home's operator says so.
+          this.cfg.askRecoveryDecision
+          ? unread(8453, 'MAMORU_HOME_RPC_URL')
+          : 'the operator of the home is not known here (MAMORU_PEER_OPERATORS)'
+        : !this.siblingBackup
+          ? 'Ethereum is not read here (MAMORU_L1_RPC_URL)'
+          : ((this.siblingKnown(acc) ? unread(ETHEREUM_CHAIN_ID, 'MAMORU_L1_RPC_URL') : null) ?? (this.designC(acc) ? unread(BRIDGE_MONAD_CHAIN_ID, 'MAMORU_MONAD_RPC_URL') : null)))
     if (cannot) {
       logErr(`[guardian-recovery] ${ctx.accountKey.slice(0, 8)} ${shortAddress(ctx.address)}: a recovery was asked for and refused:`, cannot)
       throw off
@@ -4846,18 +4857,20 @@ export class Operator {
       if (untold.length && !force) throw new HttpError(409, 'RECOVERY_NOT_TOLD', `the app does not know yet that this account was recovered (${untold.map((x) => x.state).join(', ')}): nothing released; with "force": true it is released, and the new passkey then never signs in by itself`)
       const released: string[] = []
       let ended = () => {}
-      if (at.guardianRecovery && !finished(at.guardianRecovery)) {
-        const had = at.guardianRecovery
-        released.push(had.state)
-        this.endRecoveryAttempt(at)
-        ended = this.recoveryAttempts().overWith(acc!, had, true)
-      }
-      if (all) {
-        for (const x of [at.guardianRecovery, at.guardianRecoveryDone]) if (x) released.push(x.state)
-        delete at.guardianRecovery
-        delete at.guardianRecoveryDone
-      }
-      this.store.save()
+      // In one write, or not at all: with the record gone from memory alone, nothing would ask for it to be released again.
+      this.recoveryAttempts().stored(acc!, () => {
+        if (at.guardianRecovery && !finished(at.guardianRecovery)) {
+          const had = at.guardianRecovery
+          released.push(had.state)
+          this.endRecoveryAttempt(at)
+          ended = this.recoveryAttempts().overWith(acc!, had, true)
+        }
+        if (all) {
+          for (const x of [at.guardianRecovery, at.guardianRecoveryDone]) if (x) released.push(x.state)
+          delete at.guardianRecovery
+          delete at.guardianRecoveryDone
+        }
+      })
       ended()
       for (const k of this.recoveryUntold) if (k.startsWith(`${accountKey}|`)) this.recoveryUntold.delete(k)
       logErr('[alert]', `recovery record of ${accountKey.slice(0, 8)} released by ops (${released.join(',') || 'nothing'}${untold.length ? `; the app was not told of ${untold.map((x) => x.owner).join(', ')}` : ''}): ${reason.slice(0, 200)}`)
@@ -4896,11 +4909,13 @@ export class Operator {
     const rec = acc.guardianRecovery
     if (!rec || rec.chainId !== this.cfg.chainId || acc.ctx.remote || !isHomeState(rec.state) || rec.told === rec.state) return
     const state = rec.state
+    // To the app a split account is home ready: it is told that once, and the lock does not wait for the same word again.
+    const word = state === 'split' ? 'home_ready' : state
     const tag = `${acc.accountKey.slice(0, 8)} ${shortAddress(rec.safe)}`
     const key = `${acc.accountKey}|${rec.owner}|${state}`
     try {
       if (!this.cfg.tellRecovery) throw new Error('no Worker to tell (MAMORU_SETTINGS_URL)')
-      await this.cfg.tellRecovery({ accountKey: acc.accountKey, chainId: rec.chainId, safe: getAddress(rec.safe), newOwner: getAddress(rec.owner), state: state === 'split' ? 'home_ready' : state, block: rec.finalBlock!, ...(rec.challenge ? { nonce: rec.challenge } : {}) })
+      if (rec.told !== word) await this.cfg.tellRecovery({ accountKey: acc.accountKey, chainId: rec.chainId, safe: getAddress(rec.safe), newOwner: getAddress(rec.owner), state: word, block: rec.finalBlock!, ...(rec.challenge ? { nonce: rec.challenge } : {}) })
       // Released by ops meanwhile: nothing is left to write.
       if (acc.guardianRecovery !== rec) return
       rec.told = state
@@ -5104,14 +5119,17 @@ export class Operator {
             this.settled(rec)
             this.store.save()
           } else if (step.seen.kind === 'taken') {
-            rec.state = 'taken'
-            this.settled(rec)
-            delete rec.others
-            // The owners are someone else's now, and that is final: a finished recovery kept apart no longer describes them.
-            // Settled here, and said, rather than left behind; the `taken` record keeps the lock.
-            this.supersedeDone(at, tag)
-            const ended = this.recoveryAttempts().overWith(acc, rec)
-            this.store.save()
+            // On disk, or the next pass finds it as it was, and says it then.
+            let ended = () => {}
+            this.recoveryAttempts().stored(acc, () => {
+              rec.state = 'taken'
+              this.settled(rec)
+              delete rec.others
+              // The owners are someone else's now, and that is final: a finished recovery kept apart no longer describes them.
+              // Settled here, and said, rather than left behind; the `taken` record keeps the lock.
+              this.supersedeDone(at, tag)
+              ended = this.recoveryAttempts().overWith(acc, rec)
+            })
             ended()
             logErr('[alert]', `${tag} chain ${rec.chainId}: held by others, and final at block ${step.seen.block}: the owners are ${step.seen.owners.map(shortAddress).join(',')}, none of them known for this account, after a recovery for ${shortAddress(rec.owner)}; the account stays locked`)
           } else this.recoveryEnded(acc, at, rec, step.seen, tag)
@@ -5203,11 +5221,17 @@ export class Operator {
     // Once, before the other Safes are looked at: a set-up on Ethereum that a lost signer prepared goes with the rest.
     if (rec.state !== 'home_ready') await this.dropSigned(acc, rec)
     if (acc.guardianRecovery !== rec) return null
-    const all = waits ? null : await this.recoveryAttempts().account(acc, rec)
+    let all = waits ? null : await this.recoveryAttempts().account(acc, rec)
     if (all?.state === 'home_ready') waits = all.why
     if (!waits && !all) {
       const there = this.onMonad(acc) ? 'others' : await this.onEthereum(acc, rec.owner)
       waits = there === 'clear' ? null : there === 'unread' ? UNREAD_ON_ETHEREUM : 'the account has another Safe'
+    }
+    // One there that the attempt says nothing of is in no record here: the lost passkey may own it.
+    if (all?.state === 'bound' && !this.recoveryAttempts().names(acc, rec, ETHEREUM_CHAIN_ID)) {
+      const there = await this.onEthereum(acc, rec.owner)
+      if (there === 'unread') waits = UNREAD_ON_ETHEREUM
+      else if (there === 'others') all = { state: 'split', why: 'the account has another Safe, on Ethereum' }
     }
     if (acc.guardianRecovery !== rec) return null
     if (waits === UNREAD_ON_ETHEREUM && rec.homeReadyAt && Date.now() - Date.parse(rec.homeReadyAt) > RECOVERY_NONCE_LOST_MS && this.inScope(acc, 'guardian_recovery')) {
@@ -5233,7 +5257,7 @@ export class Operator {
       this.recoveryAttempts().free(acc, rec)
     }
     this.store.save()
-    logErr('[alert]', `recovery of ${tag} chain ${rec.chainId} ${waits ? `home ready, not complete: ${waits}` : state === 'split' ? `finished on part of its networks, ${all!.why}: each can be recovered alone with the file` : 'complete'}; final block ${block} shows the new passkey ${shortAddress(rec.owner)} as the one owner; what the earlier signers had approved is dropped, ${waits ? 'the lock stays' : 'the lock is released once the app knows it'}`)
+    logErr('[alert]', `recovery of ${tag} chain ${rec.chainId} ${waits ? `home ready, not complete: ${waits}` : state === 'split' ? `finished on part of its networks, ${all!.why}: one that has the file can be recovered alone with it` : 'complete'}; final block ${block} shows the new passkey ${shortAddress(rec.owner)} as the one owner; what the earlier signers had approved is dropped, ${waits ? 'the lock stays' : 'the lock is released once the app knows it'}`)
     return waits
   }
 
@@ -5277,31 +5301,32 @@ export class Operator {
     logErr('[alert]', `recovery on ${tag} chain ${rec.chainId}: providers disagree on block ${rec.seen.block} (${rec.seen.kind}), ${step.kind === 'unread' ? 'nothing settled, account locked' : `outvoted, it is ${step.kind}`}: ${step.disputed}`)
   }
 
-  /** The recovery ended with no new owner alone on that Safe, and that is final: its record goes, and the lock with it unless another Safe's is there. */
+  /**
+   * The recovery ended with no new owner alone on that Safe, and that is final: its record goes, and the lock with it unless another Safe's is there.
+   * On disk, or the next pass finds the record as it was and does it again, with what is said of it.
+   */
   private recoveryEnded(acc: AccountState, at: RecoverySlot, rec: RecoveryRecord, seen: SeenAt, tag: string): void {
     if (seen.kind === 'cancelled') {
       console.log(`[guardian-recovery] ${tag} chain ${rec.chainId}: recovery cancelled on chain: ${at.guardianRecoveryDone ? 'the finished one before it stays' : 'its record goes'}`)
-      this.noteEnded(at, rec, 'cancelled')
-      this.endRecoveryAttempt(at)
-      const ended = this.recoveryAttempts().overWith(acc, rec)
-      this.store.save()
-      return ended()
+      return this.recoveryGone(acc, at, rec, 'cancelled')
     }
     // Its new passkey is an owner among others: it acted outside Mamoru before any block that shows it alone was seen, or was
     // added after a cancel. Not a recovery to bind (RC-51), and an approving signer of the account is there (RC-38). The
     // finished one before it is not brought back: this one changed the owners after it.
-    this.supersedeDone(at, tag)
-    this.noteEnded(at, rec, 'changed')
-    this.endRecoveryAttempt(at)
-    const ended = this.recoveryAttempts().overWith(acc, rec)
-    this.store.save()
-    ended()
+    this.recoveryGone(acc, at, rec, 'changed', () => this.supersedeDone(at, tag))
     logErr('[alert]', `${tag} chain ${rec.chainId}: no recovery waits, lock released, not bound: the new passkey ${shortAddress(rec.owner)} is not the one owner (${seen.owners.map(shortAddress).join(',')}); if it does not sign in it has to be linked to the account by hand`)
   }
 
-  private noteEnded(at: RecoverySlot, rec: RecoveryRecord, how: EndedRecovery['how']): void {
+  private recoveryGone(acc: AccountState, at: RecoverySlot, rec: RecoveryRecord, how: EndedRecovery['how'], first = () => {}): void {
     const { chainId, safe, owner, module, challenge, requestedAt, executeAfter } = rec
-    at.guardianRecoveryEnded = { chainId, safe, owner, ...(module ? { module } : {}), ...(challenge ? { challenge } : {}), requestedAt, executeAfter, how }
+    let ended = () => {}
+    this.recoveryAttempts().stored(acc, () => {
+      first()
+      at.guardianRecoveryEnded = { chainId, safe, owner, ...(module ? { module } : {}), ...(challenge ? { challenge } : {}), requestedAt, executeAfter, how }
+      this.endRecoveryAttempt(at)
+      ended = this.recoveryAttempts().overWith(acc, rec)
+    })
+    ended()
   }
 
   private supersedeDone(at: RecoverySlot, tag: string): void {

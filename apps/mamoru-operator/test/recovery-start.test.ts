@@ -342,6 +342,7 @@ describe('one start on every Safe, or on none (RC-23)', () => {
 
   test('RCS-37: a Safe at its address on Ethereum that Mamoru did not make is said to ops, and stops nothing', async () => {
     const w = world({ sibling: false })
+    w.eth.n.code = true
     const body = await asks(await list(w))
     const err = spyOn(console, 'error').mockImplementation(() => {})
     await w.baseOp.op.startRecovery(ctx, body)
@@ -401,7 +402,7 @@ describe('the one decision, and who has it (RC-23, RCS-39)', () => {
     expect(await refusal(w, await asks(await list(w)))).toMatch(/^RECOVERY_READ_UNAVAILABLE/)
     w.line.lost.clear()
     // It still does not answer that: nothing is asked of any network.
-    expect(await refusal(w, await asks(await list(w)))).toMatch(/^RECOVERY_BUSY: the last try is still being taken back/)
+    expect(await refusal(w, await asks(await list(w)))).toMatch(/^RECOVERY_BUSY: this account is being updated or a recovery already waits/)
     down.mockRestore()
     expect(await refusal(w, await asks(await list(w)))).toBe('OK')
     await pass(w)
@@ -1246,7 +1247,7 @@ describe('the end of an attempt, and the start after it (RC-27)', () => {
       expect(calls.length - before).toBe(1)
       // It is not replaced before Monad knows.
       const next = await asks(await list(w), { passkey: second })
-      expect([why, await refusal(w, next), w.baseOp.acc.recoveryAttempt!.id]).toEqual([why, expect.stringMatching(/^RECOVERY_BUSY: the last try is still being taken back/), first.nonce])
+      expect([why, await refusal(w, next), w.baseOp.acc.recoveryAttempt!.id]).toEqual([why, expect.stringMatching(/^RECOVERY_BUSY: this account is being updated or a recovery already waits/), first.nonce])
       on.down = false
       w.monad.n.sends = 'mined'
       heard.length = 0
@@ -1293,6 +1294,34 @@ describe('the end of an attempt, and the start after it (RC-27)', () => {
     expect(both[0]).toEqual([true, 'ops released its request on Base'])
   })
 
+  test('an end that cannot be stored is found again by the next pass, and said then; ops is told that it released nothing', async () => {
+    for (const [what, now, says] of [['cancelled', { request: null }, 'its request on Base is over'], ['changed', { request: null, owners: [other.address as Address, K3] }, 'its request on Base is over'], ['taken', { request: null, owners: [other.address as Address] }, 'its request on Base is over']] as const) {
+      const w = world({ sibling: false })
+      await start(w, await asks(await list(w)))
+      await pass(w)
+      if (what === 'cancelled') cancels(w.base)
+      else w.base.mine(now as never)
+      await pass(w, ['base'])
+      w.base.settle()
+      const { heard } = words(w)
+      w.baseOp.disk.full = true
+      const silent = await pass(w, ['base'])
+      const { acc } = w.baseOp
+      expect([what, silent.filter((l) => l.includes('ended:')), acc.recoveryAttempt!.ended, acc.guardianRecovery?.state, acc.guardianRecoveryEnded, heard, w.locked()[0]]).toEqual([what, [], undefined, 'waiting', undefined, [], true])
+      w.baseOp.disk.full = false
+      const told = [...(await pass(w, ['base'])), ...(await pass(w, ['base']))]
+      expect([what, told.filter((l) => l.includes(`ended: ${says}`)).length, acc.recoveryAttempt!.ended, acc.guardianRecovery?.state, acc.guardianRecoveryEnded?.how, heard.length]).toEqual([what, 1, says, what === 'taken' ? 'taken' : undefined, what === 'taken' ? undefined : what, 1])
+    }
+    const x = world({ sibling: false })
+    x.base.n.sends = x.monad.n.sends = 'refused'
+    await start(x, await asks(await list(x)))
+    x.baseOp.disk.full = true
+    const release = () => quietly(() => x.baseOp.op.releaseGuardianRecovery('k', 'the person asked by mail', false)).then((r) => r.released, (e: Error) => e.message)
+    expect([await release(), !!x.baseOp.acc.guardianRecovery?.kept, x.baseOp.acc.recoveryAttempt!.ended]).toEqual(['ENOSPC', true, undefined])
+    x.baseOp.disk.full = false
+    expect([await release(), x.baseOp.acc.guardianRecovery, x.baseOp.acc.recoveryAttempt!.ended]).toEqual([['staged'], undefined, 'ops released its request on Base'])
+  })
+
   test('one that is alive is nobody\'s to replace, whatever lets the account go; what stopped half way is dropped first', async () => {
     const w = world({ sibling: false, monad: false })
     w.base.n.sends = 'lost'
@@ -1300,7 +1329,7 @@ describe('the end of an attempt, and the start after it (RC-27)', () => {
     await start(w, first)
     // As after a final block showed it landed, which a pass then follows: nothing of it is kept, and it is on its way.
     delete w.baseOp.acc.guardianRecovery!.kept
-    expect(await refusal(w, await asks(await list(w), { passkey: second }))).toMatch(/^RECOVERY_BUSY: a recovery of this account is still under way/)
+    expect(await refusal(w, await asks(await list(w), { passkey: second }))).toMatch(/^RECOVERY_BUSY: this account is being updated or a recovery already waits/)
     expect(w.baseOp.acc.recoveryAttempt!.id).toBe(first.nonce)
 
     const x = world({ sibling: false })
@@ -1310,7 +1339,7 @@ describe('the end of an attempt, and the start after it (RC-27)', () => {
     delete x.baseOp.acc.recoveryAttempt!.decision
     delete x.baseOp.acc.guardianRecovery
     const again = async () => refusal(x, await asks(all, { passkey: second }))
-    expect([await again(), x.baseOp.acc.recoveryAttempt!.decision]).toEqual([expect.stringMatching(/^RECOVERY_BUSY: the last try is still being taken back: /), undefined])
+    expect([await again(), x.baseOp.acc.recoveryAttempt!.decision]).toEqual([expect.stringMatching(/^RECOVERY_BUSY: this account is being updated or a recovery already waits/), undefined])
     await pass(x, ['base'])
     expect(x.baseOp.op.recoveryDecision(x.baseOp.acc.recoveryAttempt!.id)).toBe('drop')
   })
@@ -1364,7 +1393,7 @@ describe('the end of an attempt, and the start after it (RC-27)', () => {
     expect(y.slots()[0]).toBeUndefined()
   })
 
-  test('only a request of the attempt ends it, once, and none after the home is recovered unless ops takes it out', async () => {
+  test('only a request of the attempt ends it, once, and none after the home is recovered, also when ops takes it out', async () => {
     type Attempts = { overWith(acc: AccountState, rec: RecoveryRecord, released?: boolean): () => void }
     const of = (w: World) => (w.baseOp.op as unknown as { recoveryAttempts(): Attempts }).recoveryAttempts()
     const started = async () => {
@@ -1382,7 +1411,7 @@ describe('the end of an attempt, and the start after it (RC-27)', () => {
 
     const y = await started()
     y.base.state = 'home_ready'
-    expect([await y.ends(y.eth), await y.ends(y.eth, true)]).toEqual([undefined, 'ops released its request on Ethereum'])
+    expect([await y.ends(y.eth), await y.ends(y.eth, true)]).toEqual([undefined, undefined])
   })
 
   test('the text of one that ended starts nothing and is not said to run', async () => {
@@ -1436,10 +1465,68 @@ describe('the end of an attempt, and the start after it (RC-27)', () => {
     expect(await refusal(w, two)).toMatch(/^RECOVERY_TARGET_REFUSED/)
     expect([await refusal(w, one), await refusal(w, two), w.sent()]).toEqual([expect.stringMatching(/^RECOVERY_STALE: this request was used/), expect.stringMatching(/^RECOVERY_STALE: this request was used/), [0, 0, 0]])
     expect([w.baseOp.op.recoveryDecision(one.nonce), w.baseOp.op.recoveryDecision(two.nonce)]).toEqual(['unknown', 'drop'])
+    // Said to whoever holds the file, and to nobody else.
+    const { proof } = await asks(all, { key: other, nonce: one.nonce })
+    expect(await refusal(w, { ...one, proof })).toMatch(/^RECOVERY_PROOF_REFUSED/)
     // Kept as long as the text could come again.
     after(25 * 60_000)
     expect(await refusal(w, await asks(await list(w)))).toBe('OK')
     expect(w.baseOp.acc.recoveryAttempt!.before).toBeUndefined()
+  })
+})
+
+describe('an attempt and its id (RC-23)', () => {
+  test('an id that another account has, or had just before, starts nothing: who asks by it hears of one attempt', async () => {
+    const w = world()
+    const body = await asks(await list(w))
+    const { accounts } = (w.baseOp.op as unknown as { store: { state: { accounts: Record<string, AccountState> } } }).store.state
+    const attempt = { id: 'another', guardian: FILE, owner: K3, startedAt: new Date(Date.now()).toISOString(), leftOut: [], own: [], peers: [], decision: 'drop' as const }
+    // Before this one, as the first that is found.
+    const mine = accounts.k!
+    delete accounts.k
+    Object.assign(accounts, { j: { ...mine, accountKey: 'j', recoveryAttempt: undefined }, k: mine })
+    for (const has of [{ ...attempt, id: body.nonce }, { ...attempt, before: [{ id: body.nonce, startedAt: attempt.startedAt }] }]) {
+      accounts.j!.recoveryAttempt = has
+      expect([await refusal(w, body), w.baseOp.acc.recoveryAttempt, w.slots()]).toEqual(['RECOVERY_STALE: this request was used already: start again', undefined, NOTHING])
+    }
+    accounts.j!.recoveryAttempt = { ...attempt, before: [{ id: 'one-more', startedAt: attempt.startedAt }] }
+    expect([await refusal(w, body), w.baseOp.op.recoveryDecision(body.nonce)]).toEqual(['OK', 'send'])
+  })
+
+  test('it ends while the others are being told to send: that is not what they were told last, and they hear that it ended', async () => {
+    const w = world()
+    w.eth.n.sends = 'refused'
+    const body = await asks(await list(w))
+    const heard: string[] = []
+    // Its chain is followed with no hold: what it shows can be written while a pass waits for an answer.
+    const ends = () => {
+      const { acc } = w.baseOp
+      const attempts = (w.baseOp.op as unknown as { recoveryAttempts(): { stored(a: AccountState, f: () => void): void; overWith(a: AccountState, r: RecoveryRecord): () => void } }).recoveryAttempts()
+      attempts.stored(acc, () => void attempts.overWith(acc, acc.recoveryElsewhere![1]!.guardianRecovery!))
+    }
+    spyOn(w.monadOp.op, 'decideRecoveryHere').mockImplementation(async (c, b) => {
+      heard.push(String(b!.decision))
+      const said = await Operator.prototype.decideRecoveryHere.call(w.monadOp.op, c, b)
+      if (heard.length === 1) ends()
+      return said
+    })
+    w.monad.n.sends = 'refused'
+    await start(w, body)
+    expect([heard, w.slots()[2], w.base.n.sent.length, w.baseOp.acc.recoveryAttempt!.ended]).toEqual([['send', 'end'], 'over', 0, 'its request on Ethereum is over'])
+  })
+
+  test('a pass that finds the end tells nobody to send', async () => {
+    const w = world()
+    w.eth.n.sends = w.monad.n.sends = 'refused'
+    const { heard, on } = words(w, { down: true })
+    const body = await asks(await list(w))
+    await start(w, body)
+    // Somebody used the nonce it was signed with on Ethereum, and Monad has not heard anything yet.
+    w.eth.mine({ nonce: 1n })
+    w.eth.settle()
+    on.down = false
+    await pass(w, ['base'])
+    expect([heard, w.baseOp.acc.recoveryAttempt!.ended, w.slots()[2]]).toEqual([[`${body.nonce}: end`], 'its request on Ethereum is over', 'over'])
   })
 })
 
@@ -1543,6 +1630,46 @@ describe('a request whose transaction was mined and reverted (RC-23)', () => {
     }
     expect(seen).toEqual([[1, undefined], [1, 1], [2, 2], [3, 3]])
   })
+
+  test('one that landed is not sent again while the module reads as before it', async () => {
+    const w = world({ sibling: false, monad: false })
+    w.base.n.sends = 'late'
+    await start(w, await asks(await list(w)))
+    const { nonce, request } = w.base.n
+    expect([nonce, w.baseOp.acc.guardianRecovery!.state, w.baseOp.acc.guardianRecovery!.tries]).toEqual([1n, 'sending', 1])
+    // The node that is asked for the module is behind the one that has its receipt.
+    Object.assign(w.base.n, { nonce: 0n, request: null, sends: 'mined' })
+    after(KEPT_RETRY_MOST_MS)
+    await pass(w)
+    expect([w.base.n.sent.length, w.baseOp.acc.guardianRecovery!.reverts]).toEqual([1, undefined])
+    Object.assign(w.base.n, { nonce, request })
+    await pass(w)
+    expect([w.slots()[0], w.base.n.sent.length]).toEqual(['waiting', 1])
+  })
+
+  test('one that reverts because an earlier one of ours landed is not counted, nor told: at once, or when its answer was lost', async () => {
+    for (const lost of [false, true]) {
+      const w = world({ sibling: false, monad: false })
+      w.base.n.sends = 'lost'
+      const body = await asks(await list(w))
+      await start(w, body)
+      expect([w.base.n.sent.length, w.baseOp.acc.guardianRecovery!.state]).toEqual([1, 'sending'])
+      // The first lands between the checks of the second and its block.
+      const { send } = w.base
+      w.base.n.sends = 'reverted'
+      w.base.send = async (...a) => {
+        const done = await send(...a)
+        w.base.n.request = { newOwners: [K3], executeAfter: w.base.n.now + BigInt(WEEK) }
+        return lost ? Promise.reject(new Error('the answer was lost')) : done
+      }
+      const told: string[] = []
+      for (let i = 0; i < 3; i++) {
+        after(KEPT_RETRY_MOST_MS)
+        told.push(...(await pass(w)).filter((l) => l.includes('reverted')))
+      }
+      expect([lost, told, w.baseOp.acc.guardianRecovery!.reverts, w.slots()[0], w.base.n.sent.length]).toEqual([lost, [], undefined, 'waiting', 2])
+    }
+  })
 })
 
 describe('a final block from before the request says nothing of it (RC-28)', () => {
@@ -1577,6 +1704,22 @@ describe('a final block from before the request says nothing of it (RC-28)', () 
     x.monad.mine({ nonce: 1n, guardians: [], request: { newOwners: [K3], executeAfter: x.monad.n.now + BigInt(WEEK) } })
     await pass(x, ['monad'])
     expect([x.monadOp.acc.guardianRecovery!.stopped, x.slots()[2], x.locked()[1]]).toEqual([undefined, 'waiting', true])
+  })
+
+  test('nor is one from before the nonce that it is signed with, whatever its time', async () => {
+    const w = world({ sibling: false })
+    w.base.n.sends = w.monad.n.sends = 'refused'
+    // Its final block has neither the nonce nor the file.
+    w.monad.n.guardians = []
+    w.monad.mine({ nonce: 1n, guardians: [FILE] })
+    await start(w, await asks(await list(w)))
+    w.monad.mine({ guardians: [] })
+    w.monad.n.finalAt = BigInt(Math.ceil(Date.now() / 1000)) + 5n
+    await pass(w, ['monad'])
+    expect([w.monadOp.acc.guardianRecovery!.stopped, w.locked()[1]]).toEqual([undefined, true])
+    w.monad.settle()
+    await pass(w, ['monad'])
+    expect([w.monadOp.acc.guardianRecovery!.stopped, w.locked()[1]]).toEqual(['not-guardian', false])
   })
 
   test('nor is a nonce that was spent before it; and it is so for each provider that is asked', async () => {
@@ -1651,13 +1794,16 @@ describe('ops', () => {
     const says = (body: unknown) => new RemotePeer(143, 'http://127.0.0.1:1', SECRET, async () => Response.json(body))
     const target = { kind: 'left-out', chainId: 143, safe: REMOTE, reason: 'no-file', hasMoney: false }
     const covers = { kind: 'target', chainId: 143, safe: REMOTE, module: RECOVERY_MODULE, waitSeconds: WEEK, recoveryNonce: '0' }
-    const bads = [null, {}, { ...target, safe: 'x' }, { ...target, kind: 'fine' }, { ...target, chainId: '143' }, { ...target, reason: 'other' }, { ...target, hasMoney: 1 }, { ...target, kind: 'refused' }, { ...covers, module: 'x' }, { ...covers, waitSeconds: '604800' }, { ...covers, waitSeconds: 0 }, { ...covers, recoveryNonce: 0 }, { ...covers, recoveryNonce: '-1' }]
+    const bads = [null, {}, { ...target, safe: 'x' }, { ...target, kind: 'fine' }, { ...target, chainId: '143' }, { ...target, reason: 'other' }, { ...target, reason: 'toString' }, { ...target, hasMoney: 1 }, { ...target, kind: 'refused' }, { ...target, kind: 'refused', why: 'toString' }, { ...covers, module: 'x' }, { ...covers, waitSeconds: '604800' }, { ...covers, waitSeconds: 0 }, { ...covers, recoveryNonce: 0 }, { ...covers, recoveryNonce: '-1' }]
     for (const bad of bads) await expect(says(bad).recoverySafe(monadCtx, FILE)).rejects.toThrow('did not say')
     for (const good of [target, covers, { kind: 'refused', chainId: 143, safe: REMOTE, why: 'waits' }, { kind: 'unread', chainId: 143, safe: REMOTE }]) expect(await says(good).recoverySafe(monadCtx, FILE)).toEqual(good as never)
     // What it says of its request is shown to the person, and its date is compared with the others'.
     const line = { chainId: 143, safe: REMOTE, state: 'waiting', executeAfter: '9999999999', waitSeconds: WEEK }
     for (const bad of [{}, 'x', { ...line, chainId: 1 }, { ...line, safe: HOME }, { ...line, safe: 7 }, { ...line, state: 'fine' }, { ...line, state: 'toString' }, { ...line, executeAfter: 'soon' }, { ...line, executeAfter: 9 }, { ...line, waitSeconds: null }]) expect([bad, await says(bad).recoveryStands(monadCtx, 'this one').then(() => 'taken', (e: Error) => e.message)]).toEqual([bad, 'the operator on the other network did not say how its request is'])
     expect([await says(null).recoveryStands(monadCtx, 'this one'), await says({ ...line, more: 'x' }).recoveryStands(monadCtx, 'this one'), await says({ ...line, executeAfter: null }).recoveryStands(monadCtx, 'this one')]).toEqual([null, line, { ...line, executeAfter: null }] as never)
+    // One that did not come whole is not "nothing of it": that would end the attempt.
+    const cut = new RemotePeer(143, 'http://127.0.0.1:1', SECRET, async () => new Response('{"chainId":143,"sa'))
+    await expect(cut.recoveryStands(monadCtx, 'this one')).rejects.toThrow('did not say how its request is')
     for (const bad of [null, {}, { attempt: 'another' }]) await expect(says(bad).recoveryStage(monadCtx, { nonce: 'this one' } as never)).rejects.toThrow('did not say that it has the request')
     for (const bad of [null, { attempt: 'another', has: 'has-it' }, { attempt: 'this one', has: 'maybe' }]) await expect(says(bad).recoveryDecide(monadCtx, 'this one', 'send')).rejects.toThrow('did not say that it has the decision')
     expect(await says({ attempt: 'this one', has: 'has-it' }).recoveryDecide(monadCtx, 'this one', 'send')).toBe('has-it')

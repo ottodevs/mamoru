@@ -200,6 +200,7 @@ export type Operators = ReturnType<typeof operators>
 
 export function world(o: Opts = {}) {
   const nets = { base: network(8453, HOME), eth: network(1, HOME), monad: network(143, REMOTE) }
+  nets.eth.n.code = o.sibling ?? true
   // What it sends with is replaced by some tests.
   const w = operators({ base: { client: nets.base.client, send: (...a) => nets.base.send(...a) }, eth: { client: nets.eth.client, send: (...a) => nets.eth.send(...a) }, monad: { client: nets.monad.client, send: (...a) => nets.monad.send(...a) } }, ctx, monadCtx, o)
   // Its code hash is checked on the forks.

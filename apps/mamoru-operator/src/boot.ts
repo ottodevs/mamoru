@@ -771,11 +771,22 @@ export function wireHomeAndEthereum(bo: Pick<BridgeOut, 'backupPort' | 'approver
  * has there. Anyone can finalize a request whose time is over, so on that word hangs only which of the two goes first.
  */
 export function recoveryReadersFor(o: { chainId: number; monad?: { client: PublicClient | null; upstream?: string; trusted: readonly string[] }; home?: PublicClient; operators?: string; setting?: string }): { readers: NonNullable<OperatorConfig['recoveryReaders']>; problem: string | null } {
-  if (o.chainId !== BASE_CHAIN_ID) return { readers: o.home ? { [BASE_CHAIN_ID]: { client: o.home, witnesses: 'none' } } : {}, problem: null }
+  if (o.chainId !== BASE_CHAIN_ID) return o.home ? { readers: { [BASE_CHAIN_ID]: { client: o.home, witnesses: 'none' } }, problem: null } : { readers: {}, problem: 'no recovery of an account with a Safe here starts: its home on Base is not read (MAMORU_HOME_RPC_URL)' }
   if (!o.monad?.client || !o.monad.upstream) return { readers: {}, problem: null }
-  const { witnesses, problem } = recoveryWitnesses({ upstream: o.monad.upstream, trusted: o.monad.trusted, operators: o.operators, setting: o.setting, forked: isLoopback(o.monad.upstream) })
-  return { readers: { [BRIDGE_MONAD_CHAIN_ID]: { client: o.monad.client, witnesses } }, problem }
+  try {
+    const { witnesses, problem } = recoveryWitnesses({ upstream: o.monad.upstream, trusted: o.monad.trusted, operators: o.operators, setting: o.setting, forked: isLoopback(o.monad.upstream) })
+    return { readers: { [BRIDGE_MONAD_CHAIN_ID]: { client: o.monad.client, witnesses } }, problem: problem && `on Monad, ${problem.replace('MAMORU_RPC_TRUSTED', 'the trusted RPCs of Monad')}` }
+  } catch (e) {
+    // It stops no recovery but those of an account with a Safe there, and nothing else that this operator does.
+    return { readers: {}, problem: `on Monad, recoveries cannot finish: ${e instanceof Error ? e.message : String(e)}` }
+  }
 }
+
+/** What a recovery of every Safe lacks, told to ops at boot: by the live operator, and only once such a recovery is offered. Before that nothing needs it. */
+export const recoveryLacks = (problem: string | null, o: { live: boolean; shadow: boolean; every?: boolean }): string | null => ((o.every ?? RECOVERS_EVERY_SAFE) && o.live && !o.shadow ? problem : null)
+
+/** Every URL of a provider that a recovery is confirmed by, or that says how it stands: what one of them answers can end in the log. */
+export const recoveryUrls = (env: Record<string, string | undefined>): string[] => [...['MAMORU_MONAD_RPC_TRUSTED', 'MAMORU_L1_RPC_TRUSTED'].flatMap((name) => urlsFromEnv(name, '', env)), ...(env.MAMORU_HOME_RPC_URL ? [env.MAMORU_HOME_RPC_URL] : [])]
 
 /**
  * otto/mamoru#613 (spec 018 RC-33): who tells the app Worker that a recovery finished: the live operator alone. A shadow, a
@@ -1026,7 +1037,8 @@ export async function bootOperator(o: BootOptions) {
     operators: process.env.MAMORU_RPC_OPERATORS,
     setting: process.env.MAMORU_RECOVERY_WITNESSES,
   })
-  if (recoveryRead.problem && live && !o.shadow) logErr('[alert]', `Monad: ${recoveryRead.problem}`)
+  const lacks = recoveryLacks(recoveryRead.problem, { live, shadow: !!o.shadow })
+  if (lacks) logErr('[alert]', lacks)
   // otto/mamoru#278: a V4 home's returns from its Safe on Monad, minted here by the relayer (a live, writing operator only).
   const monadV4 = (): { v4: Address; usdc: Address } | null => {
     try {
@@ -1112,7 +1124,7 @@ export async function bootOperator(o: BootOptions) {
       recoveryWitnesses: confirm.witnesses,
       recoveryReaders: recoveryRead.readers,
       // Built once from the trusted URLs, here: a function, so no dump of the config carries the tokens.
-      trustedScrub: makeScrubber(trustedParsed.map((t) => t.url)),
+      trustedScrub: makeScrubber([...trustedParsed.map((t) => t.url), ...recoveryUrls(process.env)]),
       ...(strategies ? { strategies } : {}),
       ...recoveryTellerFor({ settingsUrl: o.settingsUrl, secret: o.secret, live, shadow: !!o.shadow, forked }),
       ...(settings ? { settings, opsFlags: () => settings.flags(), opsScopedFlags: () => settings.scopedFlags(), opsBetaAccounts: () => settings.betaAccounts(), opsSettingsFresh: () => settings.fresh() } : {}),

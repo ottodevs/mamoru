@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
-import { isAddressEqual, type PublicClient } from 'viem'
+import { createPublicClient, custom, decodeFunctionData, encodeFunctionResult, isAddressEqual, toHex, type Hex, type PublicClient } from 'viem'
 import type { Address } from '@mamoru/domain'
 import type { RecoveryStateMessage } from '@mamoru/account/guardian/recovery'
 import { NOT_THERE_AGAIN_MS, READY_AGAIN_MS } from '../src/recovery-attempt.ts'
-import { RECOVERY_MODULE } from '@mamoru/account/guardian'
+import { safeAbi } from '@mamoru/registry'
+import { RECOVERY_MODULE, socialRecoveryModuleAbi } from '@mamoru/account/guardian'
 import type { OperatorConfig } from '../src/operator.ts'
 import type { RecoveryRecord } from '../src/guardian-recovery.ts'
 import type { AccountState } from '../src/state.ts'
@@ -48,7 +49,7 @@ const locked = (w: World, safe: 'home' | 'eth' | 'monad') => {
   return !release
 }
 /** What is not on the operator's own surface. */
-type Attempts = { overWith(acc: AccountState, rec: RecoveryRecord, released?: boolean): () => void; decideHere(acc: AccountState, body: object): Promise<{ has: string }> }
+type Attempts = { notBefore: Map<string, number>; overWith(acc: AccountState, rec: RecoveryRecord, released?: boolean): () => void; decideHere(acc: AccountState, body: object): Promise<{ has: string }> }
 const attempts = (w: World, op: 'base' | 'monad') => (w[`${op}Op`].op as unknown as { recoveryAttempts(): Attempts }).recoveryAttempts()
 /** Ops lets go of the home's request before it is recovered: the attempt ends. */
 const ends = (w: World) => quietly(async () => attempts(w, 'base').overWith(w.baseOp.acc, w.baseOp.acc.guardianRecovery!, true)())
@@ -91,6 +92,32 @@ describe('how one Safe stands, in a block that is final (RC-30)', () => {
     expect(await by(['one', 'one', 'two'], undefined, undefined, down)).toContain('that it is due is not confirmed')
     expect(await by(['one', 'one', 'two'], undefined, no, undefined)).toContain('that it is due is not confirmed')
     expect(await by(['one', 'one', 'two', 'three'], no, undefined, undefined, undefined)).toBe('due')
+  })
+
+  test('every read goes out for that block by its hash, on the chain that has it, whatever the client does with what it is given', async () => {
+    const n = net(mine)
+    const says = n.client as unknown as { getBlock(a: object): Promise<{ number: bigint; hash: Hex; timestamp: bigint }>; getCode(a: object): Promise<Hex>; readContract(a: object): Promise<never> }
+    const abi = [...safeAbi, ...socialRecoveryModuleAbi]
+    const asked: [string, unknown][] = []
+    const client = createPublicClient({
+      transport: custom({
+        request: async ({ method, params }: { method: string; params: [never, unknown] }) => {
+          if (method === 'eth_getBlockByNumber') {
+            const b = await says.getBlock({ blockTag: params[0] })
+            return { number: toHex(b.number), hash: b.hash, timestamp: toHex(b.timestamp), transactions: [] }
+          }
+          asked.push([method, params[1]])
+          if (method === 'eth_getCode') return says.getCode({ address: params[0] })
+          const { to, data } = params[0] as { to: Address; data: Hex }
+          const { functionName, args } = decodeFunctionData({ abi, data })
+          return encodeFunctionResult({ abi, functionName, result: await says.readContract({ address: to, functionName, args }) } as never)
+        },
+      }),
+    }) as PublicClient
+    expect(await safeStands({ client, witnesses: 'none' }, T, K3)).toEqual({ at: 'due' })
+    const { hash } = await says.getBlock({ blockTag: 'finalized' })
+    expect(new Set(asked.map(([method]) => method))).toEqual(new Set(['eth_getCode', 'eth_call']))
+    for (const [method, block] of asked) expect([method, block]).toEqual([method, { blockHash: hash, requireCanonical: true }])
   })
 
   test('another request at that nonce or after it is not this one', async () => {
@@ -279,6 +306,45 @@ describe('who finalizes, and when (RC-30)', () => {
     expect([await asked(), w.sent()[0]]).toEqual([1, 2])
   })
 
+  test('the operator of Monad finalizes nothing of an attempt that its home dropped, and goes on by the chain of the home when that one knows nothing of it', async () => {
+    for (const [word, sent, closed] of [['drop', 1, true], ['end', 1, true], ['unknown', 2, false], ['send', 2, false]] as const) {
+      const { w } = await waiting({ sibling: false })
+      waitIsOver(w)
+      w.base.mine(byK3)
+      w.base.settle()
+      w.homeDown.says = word
+      await pass(w, ['monad'])
+      expect([word, w.sent()[2], !!w.monadOp.acc.guardianRecovery!.over]).toEqual([word, sent, closed])
+      // Nor is its operator asked again, once it is closed.
+      w.homeDown.asked.length = 0
+      after(NOT_THERE_AGAIN_MS)
+      await pass(w, ['monad'])
+      if (closed) expect([word, w.sent()[2], w.homeDown.asked]).toEqual([word, sent, []])
+    }
+  })
+
+  test('a finalize that is refused, or that the flag holds, does not have the other networks read each minute', async () => {
+    const { w } = await waiting({ sibling: false })
+    waitIsOver(w)
+    w.base.n.sends = 'refused'
+    const asked = readsOf(w, w.monad)
+    expect([await asked(), await asked(), await asked()]).toEqual([1, 0, 0])
+    after(NOT_THERE_AGAIN_MS)
+    w.base.n.sends = 'mined'
+    expect([await asked(), w.sent()[0]]).toEqual([1, 2])
+
+    const { w: v } = await waiting({ sibling: false })
+    waitIsOver(v)
+    v.base.mine(byK3)
+    v.base.settle()
+    v.monad.n.sends = 'refused'
+    const home = readsOf(v, v.base, 'monad')
+    expect([await home(), await home()]).toEqual([1, 0])
+    after(NOT_THERE_AGAIN_MS)
+    v.monad.n.sends = 'mined'
+    expect([await home(), v.sent()[2]]).toEqual([1, 2])
+  })
+
   test('nor is it finalized once the attempt ended, also while the others are read, nor where a network has nobody that reads it', async () => {
     const ended = await waiting()
     waitIsOver(ended.w)
@@ -400,8 +466,8 @@ describe('the ones that stay behind (RC-27, RC-31, RC-32)', () => {
     }
     expect([w.slots(), w.sent()]).toEqual([['split', undefined, 'bound'], [2, 1, 2]])
     expect([progress(w).state, lines(w), locks(w)]).toEqual(['split', ['done', 'cancelled', 'done'], [false, false, false]])
-    // The new passkey signs in from home ready on, and a split says nothing more to the app.
-    expect(told.map((m) => m.state)).toEqual(['home_ready', 'home_ready'])
+    // The new passkey signs in from home ready on: a split says nothing more to the app, and is not told.
+    expect(told.map((m) => m.state)).toEqual(['home_ready'])
   })
 
   test('a Safe that was left out: split as soon as the others are done, and it is named', async () => {
@@ -523,6 +589,85 @@ describe('the ones that stay behind (RC-27, RC-31, RC-32)', () => {
     after(NOT_THERE_AGAIN_MS)
     await goesFinal(w)
     expect([w.slots()[0], progress(w).state]).toEqual(['split', 'split'])
+  })
+
+  test('one that was dropped, with the home\'s request sent by whoever has the file: split when somebody finalizes it, bound when that is done everywhere', async () => {
+    for (const all of [false, true]) {
+      const w = world()
+      const told: RecoveryStateMessage[] = []
+      ;(w.baseOp.op.cfg as { tellRecovery?: OperatorConfig['tellRecovery'] }).tellRecovery = async (m) => void told.push(m)
+      const body = await asks(await w.baseOp.op.recoveryTargets(ctx, { guardian: FILE }))
+      // Monad has its request and its answer is lost: nothing is sent anywhere.
+      w.line.lost.add('recovery-stage')
+      await expect(quietly(() => w.baseOp.op.startRecovery(ctx, body))).rejects.toThrow('Monad did not answer')
+      w.line.lost.clear()
+      expect([progress(w).state, w.sent()]).toEqual(['dropped', [0, 0, 0]])
+      const landed = () => ({ nonce: 1n, request: { newOwners: [K3], executeAfter: w.base.n.now + BigInt(WEEK) } })
+      for (const net of all ? [w.base, w.eth, w.monad] : [w.base]) net.mine(landed())
+      for (let i = 0; i < 2; i++) await goesFinal(w)
+      // The others can land no more once their nonce is used, or it is final that they never did.
+      expect([all, progress(w).state, lines(w)[0], w.slots()[0]]).toEqual([all, 'dropped', 'waiting', 'waiting'])
+      waitIsOver(w)
+      for (let i = 0; i < 2; i++) await goesFinal(w)
+      // Mamoru finalizes nothing of it.
+      expect(w.sent()).toEqual([0, 0, 0])
+      for (const net of all ? [w.base, w.eth, w.monad] : [w.base]) net.mine(byK3)
+      for (let i = 0; i < 3; i++) await goesFinal(w)
+      const state = all ? 'bound' : 'split'
+      expect([all, w.slots()[0], progress(w).state, locks(w)]).toEqual([all, state, state, [false, false, false]])
+      expect(told.map((m) => m.state)).toEqual([all ? 'bound' : 'home_ready'])
+      // The other operator lets go of what it follows there with the same word.
+      if (all) expect(w.slots()).toEqual(['bound', 'bound', 'bound'])
+    }
+  })
+
+  test('a Safe on Ethereum that the attempt says nothing of: not bound before it is asked for, and never with one there that others hold', async () => {
+    const { w } = await waiting({ sibling: false })
+    waitIsOver(w)
+    await pass(w)
+    w.eth.n.down = true
+    for (let i = 0; i < 3; i++) {
+      after(NOT_THERE_AGAIN_MS)
+      await goesFinal(w)
+    }
+    expect([w.slots()[0], progress(w).state, locked(w, 'home')]).toEqual(['home_ready', 'home_ready', true])
+    w.eth.n.down = false
+    after(NOT_THERE_AGAIN_MS)
+    await goesFinal(w)
+    expect([w.slots()[0], locked(w, 'home')]).toEqual(['bound', false])
+
+    const { w: v } = await waiting({ sibling: false }, (x) => void (x.eth.n.code = true))
+    waitIsOver(v)
+    await pass(v)
+    const said: string[] = []
+    for (let i = 0; i < 3; i++) {
+      after(NOT_THERE_AGAIN_MS)
+      for (const net of [v.base, v.eth, v.monad]) net.settle()
+      said.push(...(await pass(v)))
+    }
+    expect([v.slots(), progress(v).state, locks(v)]).toEqual([['split', undefined, 'bound'], 'split', [false, false, false]])
+    expect(said.join('\n')).toContain('finished on part of its networks, the account has another Safe, on Ethereum')
+
+    // With the new passkey as its one owner it is recovered too.
+    const { w: u } = await waiting({ sibling: false }, (x) => void Object.assign(x.eth.n, { code: true, owners: [K3] }))
+    waitIsOver(u)
+    await pass(u)
+    for (let i = 0; i < 3; i++) {
+      after(NOT_THERE_AGAIN_MS)
+      await goesFinal(u)
+    }
+    expect(u.slots()[0]).toBe('bound')
+
+    // One that it does name is not asked for apart: left out, it is what splits the account.
+    const { w: t } = await waiting({}, (x) => void (x.eth.n.guardians = []))
+    const asked = spyOn(t.baseOp.op as unknown as { onEthereum: () => Promise<string> }, 'onEthereum')
+    waitIsOver(t)
+    await pass(t)
+    for (let i = 0; i < 3; i++) {
+      after(NOT_THERE_AGAIN_MS)
+      await goesFinal(t)
+    }
+    expect([t.slots()[0], asked.mock.calls.length]).toEqual(['split', 0])
   })
 
   test('the Safe on Ethereum is let go with the home, and not before', async () => {
@@ -648,6 +793,45 @@ describe('the ones that stay behind (RC-27, RC-31, RC-32)', () => {
     expect([w.slots()[2], locked(w, 'monad'), w.baseOp.acc.recoveryAttempt!.peers[0]!.told]).toEqual(['bound', false, true])
   })
 
+  test('when the chains are asked again is kept while the attempt goes on, and not after it', async () => {
+    const kept = (w: World) => (['base', 'monad'] as const).map((op) => attempts(w, op).notBefore.size)
+    const until = async (w: World) => {
+      waitIsOver(w)
+      w.monad.n.sends = 'refused'
+      await pass(w)
+      await goesFinal(w)
+      expect(kept(w)).toEqual([1, 1])
+    }
+    const { w } = await waiting({ sibling: false })
+    await until(w)
+    w.monad.mine(byK3)
+    for (let i = 0; i < 3; i++) {
+      after(NOT_THERE_AGAIN_MS)
+      await goesFinal(w)
+    }
+    expect([w.slots(), kept(w)]).toEqual([['bound', undefined, 'bound'], [0, 0]])
+
+    // Left behind there, by the word that the account is split.
+    const { w: v } = await waiting({ sibling: false })
+    await until(v)
+    v.baseOp.acc.guardianRecovery!.state = 'split'
+    v.baseOp.acc.recoveryAttempt!.peers[0]!.told = undefined
+    await pass(v)
+    expect([v.monadOp.acc.guardianRecovery!.free, kept(v)[1]]).toEqual([true, 0])
+
+    // An end before the home is recovered: the owner cancels while they are asked.
+    const { w: u } = await waiting({ sibling: false })
+    waitIsOver(u)
+    u.monad.mine({ request: { newOwners: [K3], executeAfter: u.monad.n.now + 100_000n } })
+    u.monad.settle()
+    await pass(u, ['base'])
+    expect(kept(u)[0]).toBe(1)
+    u.base.cancel()
+    await goesFinal(u)
+    await goesFinal(u)
+    expect([progress(u).state, kept(u)[0]]).toEqual(['ended', 0])
+  })
+
   test('a new recovery can start once the account is split, on every Safe', async () => {
     const { w } = await waiting({}, (x) => void (x.eth.n.guardians = []))
     waitIsOver(w)
@@ -690,6 +874,11 @@ describe('a Safe on Monad that follows the owners of the home (RC-35)', () => {
     await pass(w)
     await goesFinal(w)
     expect([w.slots()[0], locked(w, 'home'), moves()]).toEqual(['home_ready', true, [true, null]])
+    // Of a recovery of the home alone, as they all are until every Safe is recovered: it waits until the account is bound.
+    const cfg = w.baseOp.op.cfg as { recoversEverySafe?: boolean }
+    cfg.recoversEverySafe = false
+    expect(moves()).toEqual([false, null])
+    cfg.recoversEverySafe = true
     // The step that moves it takes that hold, and nothing else in the way.
     const step = () => (w.baseOp.op as unknown as { ownerMoveStep(...a: unknown[]): Promise<void> }).ownerMoveStep(w.baseOp.acc, [K3], { remote: `0x${'0'.repeat(40)}` }, {}, 0n).catch(() => {})
     ;(w.baseOp.op.cfg as { oneAuth?: unknown }).oneAuth = {}
@@ -704,6 +893,23 @@ describe('a Safe on Monad that follows the owners of the home (RC-35)', () => {
 })
 
 describe('what the operators need for it', () => {
+  test('a Safe on Ethereum has to be read by two providers too: without them nothing starts, and an account with none there does not need them', async () => {
+    const one = { operator: 'one', client: {} as PublicClient }
+    const err = spyOn(console, 'error').mockImplementation(() => {})
+    const asked = (w: World) => w.baseOp.op.recoveryTargets(ctx, { guardian: FILE }).then(() => 'OK', (e: { code: string }) => e.code)
+    const few = (net: 'base' | 'eth' | 'monad') => (net === 'eth' ? [one] : ('none' as const))
+    try {
+      expect(await asked(world({ witnesses: few }))).toBe('RECOVERY_NOT_OFFERED')
+      expect(err.mock.calls.map((c) => c.join(' ')).join()).toMatch(/refused: chain 1: .*1 of 2.*see the trusted RPCs of that chain/)
+      expect(await asked(world({ witnesses: few, sibling: false }))).toBe('OK')
+      err.mockClear()
+      expect(await asked(world({ witnesses: (net) => (net === 'monad' ? [one] : 'none') }))).toBe('RECOVERY_NOT_OFFERED')
+      expect(err.mock.calls.map((c) => c.join(' ')).join()).toMatch(/refused: chain 143: .*1 of 2/)
+    } finally {
+      err.mockRestore()
+    }
+  })
+
   test('a recovery of an account with a Safe on Monad does not start where one of them does not read the other network', async () => {
     const asked = (w: World) => quietly(() => w.baseOp.op.recoveryTargets(ctx, { guardian: FILE })).then(() => 'OK', (e: { code: string }) => e.code)
     expect(await asked(world())).toBe('OK')

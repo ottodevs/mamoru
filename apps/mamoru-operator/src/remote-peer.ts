@@ -11,6 +11,10 @@ import type { RecoveryStands } from './recovery-progress.ts'
 type Stands = RecoveryStands['targets'][number]
 /** What a request can be, by the operator that has it. A state that the type has and this has not does not compile. */
 const STANDS: Record<Stands['state'], true> = { staged: true, sending: true, unsettled: true, waiting: true, done: true, cancelled: true, 'left-behind': true, taken: true, open: true }
+type Of<K extends SafeForRecovery['kind']> = Extract<SafeForRecovery, { kind: K }>
+const LEFT_OUT: Record<Of<'left-out'>['reason'], true> = { 'no-file': true, 'no-passkey-signer': true, 'not-deployed': true }
+const REFUSED: Record<Of<'refused'>['why'], true> = { waits: true, guardians: true }
+const isOne = (of: Record<string, true>, x: unknown) => typeof x === 'string' && Object.hasOwn(of, x)
 const isSafe = (x: unknown): x is Address => typeof x === 'string' && isAddress(x, { strict: false })
 const isWhole = (x: unknown): x is string => typeof x === 'string' && /^[0-9]{1,30}$/.test(x)
 const isWait = (x: unknown) => Number.isSafeInteger(x) && (x as number) > 0
@@ -19,8 +23,8 @@ function saysWhatItIs(x: unknown): x is SafeForRecovery {
   const s = (x ?? {}) as Record<string, unknown>
   if (typeof s.chainId !== 'number' || !isSafe(s.safe)) return false
   if (s.kind === 'target') return isSafe(s.module) && isWait(s.waitSeconds) && isWhole(s.recoveryNonce)
-  if (s.kind === 'left-out') return (s.reason === 'no-file' || s.reason === 'no-passkey-signer' || s.reason === 'not-deployed') && typeof s.hasMoney === 'boolean'
-  return s.kind === 'unread' || (s.kind === 'refused' && (s.why === 'waits' || s.why === 'guardians'))
+  if (s.kind === 'left-out') return isOne(LEFT_OUT, s.reason) && typeof s.hasMoney === 'boolean'
+  return s.kind === 'unread' || (s.kind === 'refused' && isOne(REFUSED, s.why))
 }
 
 /** What the remote operator answers a provision with: the Safe runs (`active`), or it is not provisioned yet and why. */
@@ -95,7 +99,8 @@ export class RemotePeer {
       body: json,
       signal: AbortSignal.timeout(this.timeoutMs),
     })
-    return { status: res.status, body: await res.json().catch(() => null) }
+    // `null` is an answer of its own (recoveryStands); one that did not come whole is none.
+    return { status: res.status, body: await res.json().catch(() => undefined) }
   }
 
   /** The remote session key for the Base account of `base`. Throws when the peer does not give one. */
@@ -208,8 +213,8 @@ export class RemotePeer {
   async recoveryStands(remote: AccountContext, attempt: string): Promise<Stands | null> {
     const said = await this.recovery(remote, 'recovery-stands', { attempt })
     if (said === null) return null
-    const { chainId, safe, state, executeAfter, waitSeconds } = said as Record<string, unknown>
-    if (chainId !== this.chainId || !isSafe(safe) || !isAddressEqual(safe, getAddress(remote.address)) || typeof state !== 'string' || !Object.hasOwn(STANDS, state) || !(executeAfter === null || isWhole(executeAfter)) || !isWait(waitSeconds)) throw new RemotePeerError(502, 'HTTP_502', 'the operator on the other network did not say how its request is')
+    const { chainId, safe, state, executeAfter, waitSeconds } = (said ?? {}) as Record<string, unknown>
+    if (chainId !== this.chainId || !isSafe(safe) || !isAddressEqual(safe, getAddress(remote.address)) || !isOne(STANDS, state) || !(executeAfter === null || isWhole(executeAfter)) || !isWait(waitSeconds)) throw new RemotePeerError(502, 'HTTP_502', 'the operator on the other network did not say how its request is')
     return { chainId, safe, state: state as Stands['state'], executeAfter, waitSeconds: waitSeconds as number }
   }
 
@@ -239,7 +244,7 @@ export class RemotePeer {
       const b = res as { code?: unknown; error?: unknown } | null
       throw Object.assign(new Error(`remote operator of chain ${this.chainId}: ${status}`), { status, code: typeof b?.code === 'string' ? b.code : `HTTP_${status}`, error: typeof b?.error === 'string' ? b.error : '' })
     }
-    return res
+    return res ?? null
   }
 
   /**

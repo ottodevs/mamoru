@@ -591,12 +591,9 @@ export class GuardianRecoveryRelay {
     const safe = getAddress(rec.safe) as Address
     const module = getAddress(rec.module!) as Address
     try {
-      if (rec.txHash) {
-        const status = await this.txStatus(rec.txHash as Hex)
-        if (status === 'pending') return { kind: 'there' }
-        // Its answer was lost, and this is the first that is known of it.
-        if (status === 'reverted' && rec.reverts?.last !== rec.txHash) return { kind: 'reverted', hash: rec.txHash }
-      }
+      const status = rec.txHash ? await this.txStatus(rec.txHash as Hex) : 'absent'
+      // One that landed is there, whatever the module shows: a node behind would have it sent, and paid for, a second time.
+      if (status === 'pending' || status === 'landed') return { kind: 'there' }
       const r = await this.read(safe, undefined, module)
       if (r.kind !== 'safe') return later(r.kind === 'none' ? 'the Safe reads as not deployed' : r.error)
       if (r.recoveryNonce !== BigInt(rec.recoveryNonce)) {
@@ -605,6 +602,8 @@ export class GuardianRecoveryRelay {
         if (isRequestFor(r.request, getAddress(rec.owner))) rec.onChain = true
         return rec.txHash || rec.onChain ? { kind: 'there' } : later('something else used the nonce it was signed with')
       }
+      // Its answer was lost, and this is the first that is known of it. Counted with the nonce unspent: after an earlier one of ours landed, it reverts and nothing is wrong.
+      if (status === 'reverted' && rec.reverts?.last !== rec.txHash) return { kind: 'reverted', hash: rec.txHash! }
       // All that `stage` asked, as it is now: on any module, and not on this one alone.
       const now = await this.checked({ accountKey: '', safe }, getAddress(rec.guardian) as Address, this.ownerOf(rec))
       if (now.recoveryNonce !== BigInt(rec.recoveryNonce) || !isAddressEqual(now.module, module)) return later('the account changed since this was signed')
@@ -623,7 +622,11 @@ export class GuardianRecoveryRelay {
           throw e
         }
       })
-      return receipt.status === 'reverted' ? { kind: 'reverted', hash } : { kind: 'sent' }
+      if (receipt.status !== 'reverted') return { kind: 'sent' }
+      // The same here: not read, it is counted by the next try, which finds it by its hash.
+      const after = await this.read(safe, undefined, module)
+      if (after.kind !== 'safe') return later('its transaction was mined and reverted, and the module could not be read')
+      return after.recoveryNonce > BigInt(rec.recoveryNonce) ? { kind: 'there' } : { kind: 'reverted', hash }
     } catch (e) {
       return later(firstLine(e))
     }
@@ -671,9 +674,11 @@ export class GuardianRecoveryRelay {
     const r = await held(hash)
     const owner = getAddress(rec.owner) as Address
     const asked = isRequestFor(r.request, owner)
-    if (r.recoveryNonce <= BigInt(rec.recoveryNonce)) {
+    // That node is behind what was read when it was signed: it says nothing of it.
+    if (r.recoveryNonce < BigInt(rec.recoveryNonce)) return null
+    if (r.recoveryNonce === BigInt(rec.recoveryNonce)) {
       const never = !!rec.over && !rec.txHash && !rec.onChain && from > Date.parse(rec.over)
-      if (never && !asked && r.recoveryNonce === BigInt(rec.recoveryNonce)) return 'unsent'
+      if (never && !asked) return 'unsent'
       if (this.recovers(r, file)) return null
       // And it is none now: put back since, what it signed is good again.
       const now = await held()
