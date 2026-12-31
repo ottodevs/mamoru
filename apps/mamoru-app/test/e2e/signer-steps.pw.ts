@@ -92,7 +92,7 @@ test('a second passkey: every step from the start, one button at a time, and the
   await inView(page)
   await shot(page, '07-step-4-approve-monad')
   await press(page).click()
-  await expect(line(page, '143')).toContainText('Monad is confirming it.')
+  await expect(line(page, '143')).toContainText('Monad is confirming it. You can close this.')
   await shot(page, '08-waiting-for-monad')
   await expect(page.getByTestId('approval-said')).toHaveText('Passkey added on Base and Monad.')
   await expect(steps(page).locator('[data-state=done]')).toHaveCount(4)
@@ -252,6 +252,40 @@ test('a wallet: its own first steps, and its address before anything is approved
   await expect(line(page, '143')).toHaveAttribute('data-state', 'now')
   await press(page).click()
   await expect(page.getByTestId('approval-said')).toHaveText('Wallet added on Base and Monad.')
+})
+
+test('an account that has a wallet beside its passkey: the level is not promised again, and the last wait goes on closed', async ({ page }) => {
+  await open(page, 'signer=143&wallet&settings&net=1500')
+  const panel = page.locator('dialog[open]')
+  const openStep = async () => {
+    await page.getByTestId('settings-button').click()
+    await page.getByTestId('settings-security').click()
+    await panel.getByTestId('ink-step-second-signer').getByRole('button').click()
+  }
+  await openStep()
+  const level = await panel.getByTestId('security-level').innerText()
+  const same = async () => {
+    await expect(panel).not.toContainText('Takes you to')
+    await expect(panel.getByTestId('security-level')).toHaveText(level)
+  }
+  await page.getByTestId('security-add-passkey').click()
+  await same()
+  await shot(page, '20-with-a-wallet-already')
+  for (const id of ['confirm', '8453', '143']) {
+    await press(page).click()
+    await expect(line(page, id)).toHaveAttribute('data-state', 'now')
+    await same()
+  }
+  await press(page).click()
+  await expect(line(page, '143')).toContainText('You can close this.')
+  await panel.getByRole('button', { name: 'Close' }).click()
+  await page.waitForTimeout(2500)
+  if (!(await page.getByTestId('settings-security').isVisible())) await page.getByTestId('settings-button').click()
+  await page.getByTestId('settings-security').click()
+  await expect(page.getByTestId('approval-said')).toHaveText('Passkey added on Base and Monad.')
+  await same()
+  await shot(page, '21-with-a-wallet-already-the-end')
+  expect((await calls(page)).filter((c) => /follow|approve/.test(c))).toEqual(['approve 8453', 'follow 143', 'approve 143'])
 })
 
 test('a signer removed: the same steps, which go on with the dialog closed', async ({ page }) => {

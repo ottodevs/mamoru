@@ -133,6 +133,30 @@ describe('a second passkey, line by line', () => {
     expect(w.run()).toBeUndefined()
   })
 
+  test('that it can be closed is said only while nothing more has to be approved', async () => {
+    const hold: Record<string, () => void> = {}
+    const slow = (id: string) => (signed: never) => ((signed as unknown as () => void)(), new Promise<void>((r) => (hold[id] = r)))
+    const w = world({ 'approve 8453': slow('8453'), 'approve 143': slow('143') })
+    startAdd(w.deps, 'passkey', nets({ 143: 'in-sync' }))
+    const hint = () => linesOf(w.run(), 'Zmlyc3Q').find((l) => l.state === 'waiting')?.hint
+    for (let i = 0; i < 3; i++) await w.go()
+    expect(hint()).toBe('Base is confirming it. Nothing to approve.')
+    hold['8453']!()
+    await tick()
+    await w.go()
+    expect(hint()).toBe('Monad is confirming it. You can close this.')
+    // It is true: closed there, it ends by itself with no tap.
+    leaveRun(w.key)
+    hold['143']!()
+    await tick()
+    expect(w.run().at).toBe('end')
+    // The other networks not read yet: one of them may ask for an approval, so nothing is promised.
+    const v = world({ 'approve 8453': slow('b') }, () => Promise.reject(new Error('down')))
+    startAdd(v.deps, 'passkey', undefined)
+    for (let i = 0; i < 3; i++) await v.go()
+    expect(linesOf(v.run()).find((l) => l.state === 'waiting')?.hint).toBe('Base is confirming it. Nothing to approve.')
+  })
+
   test('a prompt that was closed: the same line and button, and the next tap asks the same thing', async () => {
     let times = 0
     const w = world({ prepare: () => { if (!times++) throw closed() } })

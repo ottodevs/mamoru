@@ -22,6 +22,8 @@ export const stepsCopy = {
   checking: 'Mamoru is checking it.',
   preparing: 'Getting this approval ready.',
   confirming: (network: string) => `${network} is confirming it. Nothing to approve.`,
+  // The last approval was given: the rest needs nobody, with this open or closed.
+  confirmingLast: (network: string) => `${network} is confirming it. You can close this.`,
   buttons: { create: 'Create passkey', connect: 'Connect wallet', confirm: 'Confirm passkey', confirmWallet: 'Confirm in wallet', approve: 'Approve with passkey', again: 'Try again', check: 'Check again', finish: 'Finish', restart: 'Start again' },
   states: { done: 'Done', now: 'Now', waiting: 'Waiting', next: 'Next' },
   more: 'Mamoru could not read your other networks yet. Each one it finds is one more approval.',
@@ -37,7 +39,8 @@ export const runEnd = (run: SignerRun): string => (run.op === 'remove' ? stepsCo
 function hintOf(run: SignerRun, credential: string | undefined): string {
   if (run.at === 'create' || run.at === 'confirm') return run.doing === 'ready' ? stepsCopy.checking : (run.at === 'create' ? stepsCopy.createHint : stepsCopy.confirmHint)[run.kind]
   const network = networkName(run.at as number)
-  if (run.doing === 'network') return stepsCopy.confirming(network)
+  // Not said while another approval follows, nor while it is not known whether one does.
+  if (run.doing === 'network') return (run.known && run.chains.at(-1) === run.at ? stepsCopy.confirmingLast : stepsCopy.confirming)(network)
   if (run.doing === 'ready') return stepsCopy.preparing
   const p = run.work.do === 'add' || (run.work.do === 'remove' && run.work.ready.kind === 'owner') ? run.work.ready.prepared : run.work.do === 'follow' ? run.work.follow.prepared : null
   if (!p) return ''
