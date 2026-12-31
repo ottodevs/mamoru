@@ -303,7 +303,6 @@ export class ForkCache {
     // because a line only counts when it ends in a newline.
     appendFileSync(s.path, line)
     s.map.set(key, resultJson)
-    s.offset = statSync(s.path).size
     this.bytes += line.length
     this.stats.stored++
   }

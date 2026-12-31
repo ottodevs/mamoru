@@ -1,5 +1,7 @@
 import type { Server } from 'bun'
-import { ForkCache, cacheEnabled, DEFAULT_UPSTREAM_CAP, type CacheStats, type RpcAnswer, type RpcCall } from './fork-cache.ts'
+import { appendFileSync, mkdirSync } from 'node:fs'
+import { join } from 'node:path'
+import { ForkCache, cacheDir, cacheEnabled, DEFAULT_UPSTREAM_CAP, type CacheStats, type RpcAnswer, type RpcCall } from './fork-cache.ts'
 import { createEmulator, type Emulation, type Emulator, type Forward, type RpcMsg } from './emulate.ts'
 
 type JsonRpcRequest = { jsonrpc: '2.0'; id: unknown; method: string; params?: unknown[] }
@@ -12,6 +14,32 @@ export const UPSTREAM_TIMEOUT_MS = 30_000
 export const RATE_LIMIT_WAIT_MS = 40_000
 
 export type ForkProxy = { url: string; requests: () => number; stop: () => void; /** The cache's counters (upstream calls, hits), when the cache is on. */ stats: () => CacheStats | undefined }
+
+/** The upstream call of the fork cache and of the pin command: one POST, a batch when there are several calls, rate limits asked again. */
+export function upstreamCall(upstream: string): (calls: RpcCall[]) => Promise<RpcAnswer[]> {
+  return async (calls) => {
+    const started = Date.now()
+    const out: RpcAnswer[] = new Array(calls.length)
+    let pending = calls.map((c, i) => ({ c, i }))
+    for (let attempt = 0; pending.length; attempt++) {
+      const body = pending.length === 1 ? { ...pending[0]!.c, id: 0 } : pending.map((p, j) => ({ ...p.c, id: j }))
+      const res = await askUpstream(upstream, JSON.stringify(body))
+      if (!res.ok) throw new Error(`upstream HTTP ${res.status}`)
+      const json = (await res.json()) as RpcAnswer | RpcAnswer[]
+      const answers = Array.isArray(json) ? json : [json]
+      const again: typeof pending = []
+      pending.forEach((p, j) => {
+        const a = answers.find((x) => x.id === j) ?? answers[j]
+        // A node that says "rate limit" in a JSON-RPC error (HTTP 200) is asked again here, as a 429 is, not handed to anvil.
+        if (a?.error && (a.error.code === -32005 || /rate limit|too many requests/i.test(a.error.message ?? '')) && Date.now() - started < RATE_LIMIT_WAIT_MS) again.push(p)
+        else out[p.i] = a ?? { jsonrpc: '2.0', id: p.c.id, error: { code: -32603, message: 'no answer from the upstream' } }
+      })
+      pending = again
+      if (pending.length) await Bun.sleep(Math.min(2_000, 250 * (attempt + 1)))
+    }
+    return out
+  }
+}
 
 /** One POST to the upstream, asked again on a timeout or a 429 as before. `body` is one request or a batch. */
 async function askUpstream(upstream: string, body: string): Promise<Response> {
@@ -61,41 +89,27 @@ export function startForkProxy(envVar = 'RPC_URL', opts: { newest?: boolean } = 
         cap: process.env.FORK_UPSTREAM_CAP === undefined ? DEFAULT_UPSTREAM_CAP : Number(process.env.FORK_UPSTREAM_CAP),
         maxMb: process.env.FORK_CACHE_MAX_MB ? Number(process.env.FORK_CACHE_MAX_MB) : undefined,
         pinTtlHours: process.env.FORK_PIN_TTL_HOURS ? Number(process.env.FORK_PIN_TTL_HOURS) : undefined,
-        pinRefresh: process.env.FORK_PIN_REFRESH === '1',
         newest: opts.newest,
         pinBackSeconds: process.env.FORK_PIN_BACK_SECONDS ? Number(process.env.FORK_PIN_BACK_SECONDS) : undefined,
-        call: async (calls) => {
-          const started = Date.now()
-          const out: RpcAnswer[] = new Array(calls.length)
-          let pending = calls.map((c, i) => ({ c, i }))
-          for (let attempt = 0; pending.length; attempt++) {
-            const body = pending.length === 1 ? { ...pending[0]!.c, id: 0 } : pending.map((p, j) => ({ ...p.c, id: j }))
-            const res = await askUpstream(upstream as string, JSON.stringify(body))
-            if (!res.ok) throw new Error(`upstream HTTP ${res.status}`)
-            const json = (await res.json()) as RpcAnswer | RpcAnswer[]
-            const answers = Array.isArray(json) ? json : [json]
-            const again: typeof pending = []
-            pending.forEach((p, j) => {
-              const a = answers.find((x) => x.id === j) ?? answers[j]
-              // A node that says "rate limit" in a JSON-RPC error (HTTP 200) is asked again here, as a 429 is, not handed to anvil.
-              if (a?.error && (a.error.code === -32005 || /rate limit|too many requests/i.test(a.error.message ?? '')) && Date.now() - started < RATE_LIMIT_WAIT_MS) again.push(p)
-              else out[p.i] = a ?? { jsonrpc: '2.0', id: p.c.id, error: { code: -32603, message: 'no answer from the upstream' } }
-            })
-            pending = again
-            if (pending.length) await Bun.sleep(Math.min(2_000, 250 * (attempt + 1)))
-          }
-          return out
-        },
+        call: upstreamCall(upstream as string),
       })
     : undefined
+  // Without the cache (FORK_CACHE=0) the same counters are kept, so a run through the old direct proxy can be compared with one
+  // through the cache: every request is a request to the upstream.
+  const direct: CacheStats = { label: `${process.env.FORK_CACHE_LABEL?.trim() || envVar} (direct)`, chainId: null, pin: null, received: 0, hits: 0, upstream: 0, stored: 0, uncacheable: 0, offlineMisses: 0, passed: {} }
   let flushed = false
   const flush = () => {
-    if (cache && !flushed) {
-      flushed = true
-      cache.flushStats()
-    }
+    if (flushed) return
+    flushed = true
+    if (cache) cache.flushStats()
+    else
+      try {
+        const dir = cacheDir()
+        mkdirSync(dir, { recursive: true })
+        appendFileSync(join(dir, 'stats.jsonl'), `${JSON.stringify({ ...direct, at: new Date().toISOString(), pid: process.pid })}\n`)
+      } catch {}
   }
-  if (cache) process.once('exit', flush)
+  process.once('exit', flush)
   const server: Server<undefined> = Bun.serve({
     hostname: LOOPBACK,
     port: 0,
@@ -119,6 +133,8 @@ export function startForkProxy(envVar = 'RPC_URL', opts: { newest?: boolean } = 
           return Response.json({ jsonrpc: '2.0', id: calls[0]?.id ?? null, error: { code: -32603, message: e instanceof Error ? e.message : 'fork cache failed' } })
         }
       }
+      direct.received++
+      direct.upstream++
       const res = await askUpstream(upstream as string, body)
       return new Response(await res.text(), { status: res.status, headers: { 'content-type': 'application/json' } })
     },

@@ -115,6 +115,19 @@ describe('fork cache (otto/mamoru#650)', () => {
     expect(lines.join('\n')).toContain('FORK_UPSTREAM_CAP of 3')
   })
 
+  test('newest: the head of this run, no pin file, nothing on disk but the chain hint', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'fc-'))
+    const node = fakeNode()
+    const c = make(dir, node, { newest: true })
+    expect((await c.answer([rd('eth_blockNumber', [])]))[0]!.result).toBe('0x3e8')
+    await c.answer([rd('eth_getStorageAt', [ADDR, '0x1', 'latest'])])
+    await c.answer([rd('eth_getStorageAt', [ADDR, '0x1', 'latest'])])
+    expect(node.asked.filter((x) => x.method === 'eth_getStorageAt').length).toBe(1) // the run's own memory
+    expect(readdirSync(dir)).toEqual(['chains.json'])
+    const offline = make(dir, fakeNode(), { newest: true, offline: true })
+    await expect(offline.answer([rd('eth_blockNumber', [])])).rejects.toThrow('newest block')
+  })
+
   test('nothing but chain data is on disk: no URL, no key', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'fc-'))
     const c = make(dir, fakeNode())
