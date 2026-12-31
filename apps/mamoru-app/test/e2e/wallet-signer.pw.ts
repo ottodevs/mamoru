@@ -41,6 +41,42 @@ test('no injected wallet: Add a wallet opens the WalletConnect picker', async ({
   await expect(panel).toContainText('No wallet connected.')
 })
 
+test('the panel closed while the picker loads, or under it: no picker stays on the page, and the panel opens on its buttons', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('mamoru.owner.credentialId.acct_fixture_01', 'Y3JlZA')
+    delete (window as { ethereum?: unknown }).ethereum
+  })
+  let load = () => {}
+  const loading = new Promise<void>((done) => (load = done))
+  await page.route('**/src/web/lib/wallet-connect.ts*', async (r) => (await loading, r.continue()))
+  await page.goto('/?strategies=vault&security=l0')
+  const panel = page.locator('dialog[open]')
+  const card = page.locator('w3m-modal [data-testid="w3m-modal-card"]')
+  const connect = async () => {
+    await page.getByTestId('security-review').first().click()
+    await expect(panel).not.toContainText('No wallet connected.')
+    await panel.getByTestId('security-add-wallet').click()
+    await panel.getByTestId('approval-press').click()
+  }
+  await connect()
+  await page.keyboard.press('Escape')
+  await expect(panel).toHaveCount(0)
+  const code = page.waitForResponse((r) => r.url().includes('/src/web/lib/wallet-connect.ts'))
+  load()
+  await code
+  await page.waitForTimeout(3000)
+  await expect(page.locator('w3m-modal.open')).toHaveCount(0)
+
+  await connect()
+  await expect(card).toBeVisible({ timeout: 30_000 })
+  await panel.getByRole('button', { name: 'Close' }).first().dispatchEvent('click')
+  await expect(panel).toHaveCount(0)
+  await expect(card).toBeHidden()
+  await page.getByTestId('security-review').first().click()
+  await expect(panel.getByTestId('security-add-wallet')).toBeEnabled()
+  await expect(panel).not.toContainText('No wallet connected.')
+})
+
 test('onboarding, second way in: no injected wallet, Choose your wallet opens the WalletConnect picker', async ({ page }) => {
   await page.addInitScript(() => {
     delete (window as { ethereum?: unknown }).ethereum

@@ -110,6 +110,8 @@ export type SignerRun = {
 
 const runs = new Map<string, SignerRun>()
 const listeners = new Set<() => void>()
+/** The runs whose panel was closed. */
+const left = new Set<string>()
 let ids = 0
 export const runKey = (accountKey: string, home: string): string => `${accountKey}:${home.toLowerCase()}`
 const keyOf = (d: Pick<RunDeps, 'accountKey' | 'home'>) => runKey(d.accountKey, d.home)
@@ -138,6 +140,7 @@ export const KEEP_MS = 10 * 60_000
  * that was not approved is left alone; the Security panel leaves a removal as it is.
  */
 export function leaveRun(key: string, from: 'panel' | 'signers'): void {
+  if (from === 'panel') left.add(key)
   const run = runs.get(key)
   if (!run) return
   if (from === 'panel') {
@@ -152,6 +155,7 @@ export function leaveRun(key: string, from: 'panel' | 'signers'): void {
 
 /** A screen of it opened: an add that reached no network and was left for long gives its place to the buttons. */
 export function openRun(key: string, now = Date.now()): void {
+  left.delete(key)
   const run = runs.get(key)
   if (run && unsent(run) && now - run.since > KEEP_MS) put(key, null)
 }
@@ -228,6 +232,7 @@ export const runKept = (accountKey: string): boolean => records(accountKey, Date
 /** Signed out: nothing of any account goes on here, and nothing of it stays in this browser. */
 export function forgetRuns(): void {
   runs.clear()
+  left.clear()
   for (const l of listeners) l()
   try {
     for (const key of recordKeys()) localStorage.removeItem(key)
@@ -382,7 +387,8 @@ export function press(on: RunDeps): void {
       if (redo.do === 'wallet' || redo.do === 'drop') return void set(d, id, { error: runCopy.confirmExpired })
       return void go(d, current(d, id)!, redo.do === 'again' ? runCopy.confirmExpired : runCopy.approveExpired).catch((e2: unknown) => set(d, id, { doing: 'tap', error: says(e2) }))
     }
-    set(d, id, { doing: 'tap', error: says(e, work.do === 'create') })
+    // The panel closed under the prompt or the wallet picker, which ends it: nothing was begun, so it opens on its buttons again.
+    if (set(d, id, { doing: 'tap', error: says(e, work.do === 'create') }) && left.has(keyOf(d))) leaveRun(keyOf(d), 'panel')
   })
 }
 

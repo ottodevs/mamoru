@@ -350,6 +350,22 @@ test('a wallet: its own first lines, its address before the approval, and a refu
   expect([opened, runEnd(w.run())]).toEqual([1, 'Wallet added on Base and Monad.'])
 })
 
+test('no wallet in the end: said on its line, and nothing is kept of it when the panel closed first', async () => {
+  for (const closes of [false, true]) {
+    let end = () => {}
+    const w = world()
+    openRun(w.key)
+    w.add(() => new Promise((_, no) => (end = () => no(new Error('No wallet connected.')))), nets({ 143: 'in-sync' }))
+    await w.go()
+    if (closes) leaveRun(w.key, 'panel')
+    expect(w.run().doing).toBe('prompt')
+    end()
+    await tick()
+    const run = runOf(w.key)
+    expect(closes ? run : [run?.at, run?.doing, run?.error]).toEqual(closes ? undefined : ['create', 'tap', 'No wallet connected.'])
+  }
+})
+
 test('#636: refused because another network waits for the last signer: that one first, then the same passkey goes on', async () => {
   let times = 0
   const w = world({ prepare: () => { if (!times++) throw refused('BACKUP_FOLLOWERS_BEHIND', 'Finish adding your last signer on Ethereum first.') } }, () => nets({ 143: 'in-sync', 1: 'behind' }, { address: WALLET, kind: 'wallet', onBase: true }))
