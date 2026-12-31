@@ -3,12 +3,12 @@
 // account's other Safes, one approval each: lib/account-security.ts nextFollow), or exactly the recovery module's
 // `revokeGuardianWithThreshold(prev, file, n)` for the recovery file. The passkey asked is the account's own.
 import { isAddressEqual } from 'viem'
-import type { Address } from '@mamoru/domain'
+import type { Address, OwnerSignature } from '@mamoru/domain'
 import { safeTxHashOf } from '@mamoru/account/backup-owner'
 import { isRevokeGuardianOnly, preparedModule, prevGuardianOf, RECOVERY_MODULE } from '@mamoru/account/guardian'
 import { baseRegistry } from '@mamoru/registry'
 import type { ApiClient } from '../api/client.ts'
-import { checkRemovePrepared, NOT_CONFIRMED, signWithAccountPasskey, type BackupDone, type BackupToSign } from './account-security.ts'
+import { checkNext, checkRemovePrepared, NOT_CONFIRMED, sendWithRest, signWithAccountPasskey, type BackupDone, type BackupToSign, type Given } from './account-security.ts'
 import type { GuardianToSign } from './guardian.ts'
 import { sendApproval } from './owner-flow.ts'
 
@@ -39,6 +39,7 @@ export function checkGuardianRemovePrepared(p: GuardianToSign, safe: Address, gu
 export async function prepareOwnerRemoval(api: Pick<ApiClient, 'signerRemovePrepare'>, accountKey: string, safe: Address, owner: Address): Promise<ReadyRemoval> {
   const prepared = await api.signerRemovePrepare(accountKey, { owner })
   checkRemovePrepared(prepared, safe, owner)
+  checkNext(prepared, safe, { op: 'remove', owner })
   return { kind: 'owner', owner, prepared }
 }
 
@@ -51,12 +52,10 @@ export async function prepareFileRemoval(api: Pick<ApiClient, 'guardianRemovePre
 }
 
 /** The last tap: the account's passkey approves the checked removal (checked again), and it is sent. */
-export async function approveRemoval(api: Pick<ApiClient, 'signerRemove' | 'guardianRemove'>, accountKey: string, safe: Address, ready: ReadyRemoval, credentialId: string | undefined, now = Date.now(), waitMs?: number, onSigned?: () => void): Promise<BackupDone | { state: 'done' }> {
+export async function approveRemoval(api: Pick<ApiClient, 'signerRemove' | 'guardianRemove'>, accountKey: string, safe: Address, ready: ReadyRemoval, credentialId: string | undefined, now = Date.now(), waitMs?: number, onSigned?: () => void, rest?: (by: OwnerSignature) => Promise<Given[]>): Promise<BackupDone | { state: 'done'; next?: undefined }> {
   if (ready.kind === 'owner') {
     checkRemovePrepared(ready.prepared, safe, ready.owner)
-    const sig = await signWithAccountPasskey(ready.prepared, credentialId, now)
-    onSigned?.()
-    return api.signerRemove(accountKey, sig)
+    return sendWithRest(await signWithAccountPasskey(ready.prepared, credentialId, now), (body) => api.signerRemove(accountKey, body), onSigned, rest)
   }
   checkGuardianRemovePrepared(ready.prepared, safe, ready.guardian, ready.guardians, ready.module)
   const sig = await signWithAccountPasskey(ready.prepared, credentialId, now)

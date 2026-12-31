@@ -43,9 +43,18 @@ export type BackupToSign = {
   prev?: Address
   /** otto/mamoru#613: the credentials that can approve this (OwnerTxToSign.credentialIds). */
   credentialIds?: string[]
+  /** Spec 024 (otto/mamoru#676), on Base only: the same change on the account's other Safes, to approve before Base has it. */
+  next?: NextToSign[]
 }
+/** No operator has it, so it has no prepare id. */
+export type NextToSign = { chainId: number; network: string; prepared: Omit<BackupToSign, 'prepareId' | 'next'> }
+/** The approval of one, and the hash that was signed: what the Safe there needs later has to be that same transaction. */
+export type Given = { chainId: number; safeTxHash: Hex; authenticatorData: string; clientDataJSON: string; signature: string; credentialId?: string }
+/** As it goes to the Worker inside the approval on Base. */
+export type SentWithBase = Omit<Given, 'safeTxHash'>
 
-export type BackupDone = { state: 'done'; chainId: number; safe: Address; backup: Address; owners: Address[]; txHash?: Hex }
+/** `next`: the networks whose approval came with it and that the Worker goes on with. */
+export type BackupDone = { state: 'done'; chainId: number; safe: Address; backup: Address; owners: Address[]; txHash?: Hex; next?: number[] }
 
 export const NOT_CONFIRMED = 'Mamoru could not confirm what you are about to approve. Nothing was signed.'
 export const NO_CREDENTIAL = 'This device does not know your account passkey. Sign in with it on this device first.'
@@ -70,6 +79,7 @@ export function checkBackupPrepared(p: BackupToSign, safe: Address, backup: Addr
 
 // ---- otto/mamoru#508: the same signer on the account's other Safes --------------------------------------------------
 
+const MONAD = 143
 const ETHEREUM = 1
 
 /** What the Worker answers for one of the account's other Safes. `none`: it has none there. `in-sync`: the owners it holds there. */
@@ -99,6 +109,38 @@ export function checkFollowPrepared(p: BackupToSign, home: Address, chainId: num
   if (p.op === 'remove') checkRemovePrepared(p, p.safe, p.backup, chainId)
   else checkBackupPrepared(p, p.safe, p.backup, chainId)
   if ((p.op ?? 'add') !== want.op || p.backup.toLowerCase() !== want.owner.toLowerCase()) throw new Error(OTHER_CHANGE)
+}
+
+/** Spec 024 (AR-03): throws unless every approval that came with the one on Base is the change `want`, one for each other network. */
+export function checkNext(p: BackupToSign, home: Address, want: SignerChange): void {
+  const chains = (p.next ?? []).map((n) => n.chainId)
+  if (chains.some((c, i) => (c !== MONAD && c !== ETHEREUM) || chains.indexOf(c) !== i)) throw new Error(NOT_CONFIRMED)
+  for (const n of p.next ?? []) checkFollowPrepared({ ...n.prepared, prepareId: '' }, home, n.chainId, want)
+}
+
+/** Spec 024: the passkey approves one of them (checked again); nothing is sent. Synchronous up to the prompt, as every approval. */
+export async function approveNext(home: Address, n: NextToSign, want: SignerChange, credentialId: string | undefined, now = Date.now()): Promise<Given> {
+  const p = { ...n.prepared, prepareId: '' }
+  checkFollowPrepared(p, home, n.chainId, want)
+  const { prepareId: _, acceptDivergence: __, ...sig } = await signWithAccountPasskey(p, credentialId, now)
+  return { ...sig, chainId: n.chainId, safeTxHash: p.safeTxHash }
+}
+
+/** Those that the passkey `by`, which just approved on Base, can approve: the others are asked for after Base, as they need another one. */
+export const nextFor = (p: BackupToSign, by: string | undefined): NextToSign[] => (p.next ?? []).filter(({ prepared: { credentialIds: can } }) => !can?.length || (!!by && can.includes(by)))
+
+const sent = (sig: OwnerSignature, given: readonly Given[]) => (given.length ? { ...sig, next: given.map(({ safeTxHash: _, ...g }): SentWithBase => g) } : sig)
+/** The approval on Base, sent together with those of the other networks. `rest` gives them once Base's was signed. `onSigned`: the last prompt was answered. */
+export async function sendWithRest<T>(sig: OwnerSignature, send: (body: OwnerSignature & { next?: SentWithBase[] }) => Promise<T>, onSigned?: () => void, rest?: (by: OwnerSignature) => Promise<Given[]>): Promise<T> {
+  const given = (await rest?.(sig)) ?? []
+  onSigned?.()
+  return send(sent(sig, given))
+}
+
+/** An approval given with the one on Base, for what the Worker prepared there now: the same transaction, so nobody is asked again. */
+export const sameTx = (g: Given, f: ReadyFollow): boolean => g.chainId === f.chainId && g.safeTxHash.toLowerCase() === f.prepared.safeTxHash.toLowerCase()
+export function sendGiven(api: Pick<ApiClient, 'backupOwnerFollowSubmit'>, accountKey: string, f: ReadyFollow, { safeTxHash: _, ...g }: Given): Promise<FollowDone> {
+  return api.backupOwnerFollowSubmit(accountKey, { ...g, prepareId: f.prepared.prepareId })
 }
 
 /**
@@ -194,6 +236,7 @@ async function proveAndPrepare(api: Pick<ApiClient, 'backupOwnerPrepare'>, accou
   onProved?.()
   const prepared = await api.backupOwnerPrepare(accountKey, { nonce: issued.nonce, proof })
   checkBackupPrepared(prepared, safe, backup)
+  checkNext(prepared, safe, { op: 'add', owner: backup })
   return { kind, backup, prepared }
 }
 
@@ -307,12 +350,10 @@ export function signWithAccountPasskey(p: { safe: Address; chainId: number; safe
   return signOwnerTx({ safe: p.safe, chainId: p.chainId, safeTxHash: p.safeTxHash, credentialIds: p.credentialIds, summary: [], expiresAt: p.expiresAt, prepareId: p.prepareId }, ask)
 }
 
-/** The last tap: the account's passkey approves the add (checked again), and it is sent. `onSigned`: the prompt was answered. */
-export async function approveAdd(api: Pick<ApiClient, 'backupOwner'>, accountKey: string, safe: Address, ready: ReadyAdd, credentialId: string | undefined, now = Date.now(), onSigned?: () => void): Promise<BackupDone> {
+/** The account's passkey approves the add on Base (checked again), and it is sent, with what `rest` gives (sendWithRest). `onSigned`: the last prompt was answered. */
+export async function approveAdd(api: Pick<ApiClient, 'backupOwner'>, accountKey: string, safe: Address, ready: ReadyAdd, credentialId: string | undefined, now = Date.now(), onSigned?: () => void, rest?: (by: OwnerSignature) => Promise<Given[]>): Promise<BackupDone> {
   checkBackupPrepared(ready.prepared, safe, ready.backup)
-  const sig = await signWithAccountPasskey(ready.prepared, credentialId, now)
-  onSigned?.()
-  return api.backupOwner(accountKey, sig)
+  return sendWithRest(await signWithAccountPasskey(ready.prepared, credentialId, now), (body) => api.backupOwner(accountKey, body), onSigned, rest)
 }
 
 /**

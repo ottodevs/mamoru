@@ -16,7 +16,7 @@ import { TopNav } from '../../src/web/components/nav.tsx'
 import { SettingsCard } from '../../src/web/components/settings-menu.tsx'
 import { fixtureClient, fixtureConfig, fixtureSession } from '../../src/web/fixtures/client.ts'
 import { FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
-import { approveAdd, approveCancel, approveFollow, checkBackupPrepared, checkCancelPrepared, expired, EXPIRED, FOLLOW_PENDING, followOn, NO_CREDENTIAL, NOT_CONFIRMED, OTHER_CHANGE, prepareCancel, type BackupToSign, type FollowAnswer, type SignerChange } from '../../src/web/lib/account-security.ts'
+import { approveAdd, approveCancel, approveFollow, approveNext, checkBackupPrepared, checkCancelPrepared, checkNext, expired, EXPIRED, FOLLOW_PENDING, followOn, NO_CREDENTIAL, nextFor, NOT_CONFIRMED, OTHER_CHANGE, prepareCancel, sameTx, sendGiven, sendWithRest, type BackupToSign, type FollowAnswer, type Given, type NextToSign, type SignerChange } from '../../src/web/lib/account-security.ts'
 import type { GuardianToSign } from '../../src/web/lib/guardian.ts'
 import { homeNotice } from '../../src/web/lib/notices.ts'
 import { render } from './render.ts'
@@ -491,6 +491,47 @@ describe('a prepared add, checked in the browser before the passkey signs', () =
     await expect(holds([SAFE])).rejects.toThrow(OTHER_CHANGE)
     await expect(holds([SAFE, WALLET], { op: 'remove', owner: WALLET })).rejects.toThrow(OTHER_CHANGE)
     expect(sent).toBe(0)
+  })
+
+  test('#676: what is approved together with Base is the change on screen, one for each other network, checked when it comes and before each prompt', async () => {
+    const MONAD_SAFE = getAddress(`0x5a7e${'66'.repeat(18)}`)
+    const OTHER = getAddress(`0x5a7e${'77'.repeat(18)}`)
+    const next = (chainId: number, safe = chainId === 1 ? SAFE : MONAD_SAFE, who = WALLET, more: Partial<BackupToSign> = {}): NextToSign => {
+      const t = addOwnerTx(safe, who, 7n)
+      const { prepareId: _, ...p } = prepared({ safe, chainId, backup: who, expectedOwners: [who, ...prepared().owners], tx: { to: t.to, value: '0', data: t.data, operation: 0, nonce: '7' }, safeTxHash: safeTxHashOf(safe, chainId, t), ...more })
+      return { chainId, network: 'x', prepared: p }
+    }
+    const add = { op: 'add', owner: WALLET } as const
+    const check = (...n: NextToSign[]) => () => checkNext(prepared({ next: n }), SAFE, add)
+    expect(check(next(143), next(1))).not.toThrow()
+    expect(() => checkNext(prepared(), SAFE, add)).not.toThrow()
+    // One network twice, Base or an unknown one, a Safe on Ethereum that is not the home's address, a hash of another chain.
+    for (const bad of [[next(143), next(143)], [next(8453, SAFE)], [next(10)], [next(1, MONAD_SAFE)], [next(143, MONAD_SAFE, WALLET, { safeTxHash: next(1).prepared.safeTxHash })]]) expect(check(...bad)).toThrow(NOT_CONFIRMED)
+    // Another signer, or the other operation.
+    expect(check(next(143, MONAD_SAFE, OTHER))).toThrow(OTHER_CHANGE)
+    expect(() => checkNext(prepared({ next: [next(143)] }), SAFE, { op: 'remove', owner: WALLET })).toThrow(OTHER_CHANGE)
+    await expect(approveNext(SAFE, next(143, MONAD_SAFE, OTHER), add, 'cred')).rejects.toThrow(OTHER_CHANGE)
+    await expect(approveNext(SAFE, next(143), add, undefined)).rejects.toThrow(NO_CREDENTIAL)
+    await expect(approveNext(SAFE, next(143, MONAD_SAFE, WALLET, { expiresAt: new Date(Date.now() - 1).toISOString() }), add, 'cred')).rejects.toThrow(EXPIRED)
+    // Only those that the passkey of Base's approval can approve too.
+    const can = (ids?: string[]) => nextFor(prepared({ next: [next(143, MONAD_SAFE, WALLET, ids ? { credentialIds: ids } : {}), next(1)] }), 'a').map((n) => n.chainId)
+    expect([can(), can(['b', 'a']), can(['b'])]).toEqual([[143, 1], [143, 1], [1]])
+
+    // Sent once, after the last prompt, with nothing in it that is this browser's own.
+    const given: Given = { chainId: 143, safeTxHash: next(143).prepared.safeTxHash, authenticatorData: 'AA', clientDataJSON: 'BB', signature: 'CC', credentialId: 'a' }
+    const base = { prepareId: 'p1', authenticatorData: 'A', clientDataJSON: 'B', signature: 'C' }
+    const order: unknown[] = []
+    await sendWithRest(base, async (b) => void order.push(b), () => order.push('signed'), async (by) => (order.push(['rest', by.prepareId]), [given]))
+    expect(order).toEqual([['rest', 'p1'], 'signed', { ...base, next: [{ chainId: 143, authenticatorData: 'AA', clientDataJSON: 'BB', signature: 'CC', credentialId: 'a' }] }])
+    const alone: unknown[] = []
+    await sendWithRest(base, async (b) => void alone.push(b), undefined, async () => [])
+    expect(alone).toEqual([base])
+    // Used later only for the same transaction, under the prepare of then.
+    const follow = { chainId: 143, network: 'Monad', prepared: { ...next(143).prepared, prepareId: 'p9' } }
+    expect([sameTx(given, follow), sameTx(given, { ...follow, chainId: 1 }), sameTx({ ...given, safeTxHash: `0x${'00'.repeat(32)}` }, follow)]).toEqual([true, false, false])
+    let body: unknown
+    await sendGiven({ backupOwnerFollowSubmit: async (_, b) => ((body = b), { state: 'pending' as const, chainId: 143 }) }, FIXTURE_ACCOUNT_KEY, follow, given)
+    expect(body).toEqual({ chainId: 143, prepareId: 'p9', authenticatorData: 'AA', clientDataJSON: 'BB', signature: 'CC', credentialId: 'a' })
   })
 
   test('approving an add: never without the account credential, never past an expiry, never on an unreadable expiry', async () => {

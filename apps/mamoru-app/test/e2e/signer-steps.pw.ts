@@ -12,12 +12,15 @@ test.skip(process.env.MAMORU_FIXTURE_SERVER !== '1', 'needs the fixture dev serv
 // The ink is drawn by the processor here, so a page that is opened four times takes its time.
 test.setTimeout(180_000)
 
-/** The account of the fixtures with its first passkey on this device. `prompts(false)`: the next prompt is closed by the person. */
-async function open(page: Page, query: string) {
+/**
+ * The account of the fixtures with its first passkey on this device. `verified(false)`: the next prompt is closed by the person.
+ * The networks one after the other, each after the one before has the change; `row`: approved in a row (otto/mamoru#676).
+ */
+async function open(page: Page, query: string, row = false) {
   const cdp = await page.context().newCDPSession(page)
   await cdp.send('WebAuthn.enable')
   const { authenticatorId } = await cdp.send('WebAuthn.addVirtualAuthenticator', { options: { protocol: 'ctap2', transport: 'internal', hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true } })
-  await page.goto(`/?strategies=vault&security=l0&${query}`)
+  await page.goto(`/?strategies=vault&security=l0&${query}${row ? '' : '&apart'}`)
   await page.evaluate(async () => {
     const c = (await navigator.credentials.create({ publicKey: { challenge: new Uint8Array(32), rp: { id: location.hostname, name: 'x' }, user: { id: new Uint8Array(16), name: 'first', displayName: 'first' }, pubKeyCredParams: [{ type: 'public-key', alg: -7 }], authenticatorSelection: { residentKey: 'required', userVerification: 'required' } } })) as PublicKeyCredential
     localStorage.setItem('mamoru.owner.credentialId.acct_fixture_01', c.id)
@@ -228,7 +231,7 @@ test('two other networks, and none: one line for each Safe the account has', asy
   await press(page).click()
   await expect(page.getByTestId('approval-said')).toHaveText('Passkey added on Base, Monad and Ethereum.')
   await page.evaluate(() => sessionStorage.clear())
-  await page.goto('/?strategies=vault&security=l0&signer=&net=400')
+  await page.goto('/?strategies=vault&security=l0&signer=&net=400&apart')
   await toMonad(page)
   await expect(page.getByTestId('approval-said')).toHaveText('Passkey added on Base.')
 })
@@ -291,7 +294,7 @@ test('an account that has a wallet beside its passkey: the level is not promised
 
 test('a signer removed: the same steps, which go on with the dialog closed', async ({ page }) => {
   await open(page, 'signer=143&wallet&settings')
-  await page.goto('/?settings&security=l2&signer=143&wallet&net=5000')
+  await page.goto('/?settings&security=l2&signer=143&wallet&net=5000&apart')
   await page.getByTestId('settings-button').click()
   await page.getByTestId('signer-wallet').getByTestId('signer-remove').click()
   await page.getByTestId('signer-confirm-input').fill('REMOVE')
@@ -319,7 +322,7 @@ test('a signer removed: the same steps, which go on with the dialog closed', asy
 
 test('a removal half way goes on in the Security panel too, and an add half way holds the removals', async ({ page }) => {
   await open(page, 'signer=143&wallet&settings')
-  await page.goto('/?settings&security=l2&signer=143&wallet&net=1500')
+  await page.goto('/?settings&security=l2&signer=143&wallet&net=1500&apart')
   const settings = async () => {
     if (!(await page.getByTestId('settings-security').isVisible())) await page.getByTestId('settings-button').click()
   }
@@ -390,4 +393,136 @@ test('the signers changed in another tab: what is asked for is named as what it 
   expect(await calls(page)).not.toContain('approve 143')
   await press(page).click()
   await expect(page.getByTestId('approval-said')).toHaveText('Signer removed on Base and Monad.')
+})
+
+test.describe('#676: approved in a row, with one wait after the last one', () => {
+  const said = async (page: Page) => (await calls(page)).filter((c) => /follow|approve/.test(c))
+  /** Every approval given, on Base and on `others`. */
+  async function giveAll(page: Page, ...others: string[]) {
+    await toMonad(page)
+    for (const id of others) {
+      await expect(line(page, id)).toHaveAttribute('data-state', 'now')
+      await press(page).click()
+    }
+    await expect(line(page, '8453')).toHaveAttribute('data-state', 'waiting')
+  }
+
+  test('a second passkey: Monad is approved right after Base, and then nothing more is asked', async ({ page }) => {
+    await open(page, 'signer=143&net=4000&read=2500', true)
+    await openPanel(page)
+    await page.getByTestId('security-add-passkey').click()
+    await press(page).click()
+    await press(page).click()
+    await expect(line(page, '8453')).toHaveAttribute('data-state', 'now')
+    await shot(page, 'row-1-approve-base')
+    await press(page).click()
+    // At once: Base was signed, and nothing was sent.
+    await expect(line(page, '143')).toHaveAttribute('data-state', 'now', { timeout: 1000 })
+    await expect(line(page, '8453')).toHaveAttribute('data-state', 'given')
+    await inView(page)
+    expect(await said(page)).toEqual([])
+    await shot(page, 'row-2-approve-monad')
+    await press(page).click()
+    await expect(line(page, '8453')).toContainText('Base is confirming it, then Mamoru sends it to Monad. Nothing else to approve.')
+    await expect(line(page, '143')).toHaveAttribute('data-state', 'given')
+    await expect(press(page)).toHaveCount(0)
+    await shot(page, 'row-3-one-wait')
+    await expect(line(page, '143')).toContainText('Mamoru is sending it to Monad. Nothing to approve.')
+    await shot(page, 'row-4-monad-goes-on')
+    await expect(page.getByTestId('approval-said')).toHaveText('Passkey added on Base and Monad.', { timeout: 20_000 })
+    await expect(steps(page).locator('[data-state=done]')).toHaveCount(4)
+    await shot(page, 'row-5-the-end')
+    expect(await said(page)).toEqual(['approve 8453 + 143'])
+  })
+
+  test('three networks: three taps, one after the other', async ({ page }) => {
+    await open(page, 'signer=143,1&net=600', true)
+    await toMonad(page)
+    await expect(line(page, '143')).toHaveAttribute('data-state', 'now')
+    await press(page).click()
+    await expect(line(page, '1')).toHaveAttribute('data-state', 'now')
+    await inView(page)
+    await shot(page, 'row-6-three-networks')
+    await press(page).click()
+    await expect(line(page, '8453')).toContainText('then Mamoru sends it to Monad and Ethereum.')
+    await expect(page.getByTestId('approval-said')).toHaveText('Passkey added on Base, Monad and Ethereum.', { timeout: 20_000 })
+    expect(await said(page)).toEqual(['approve 8453 + 143 + 1'])
+  })
+
+  test('the second prompt closed: said on its line, nothing was sent, and the same button goes on', async ({ page }) => {
+    const passkeys = await open(page, 'signer=143&net=600', true)
+    await toMonad(page)
+    await expect(line(page, '143')).toHaveAttribute('data-state', 'now')
+    await passkeys.verified(false)
+    await press(page).click()
+    await expect(line(page, '143').getByRole('alert')).toContainText('Nothing was sent yet.')
+    await expect(page.getByRole('dialog')).toHaveCount(1)
+    await shot(page, 'row-7-second-prompt-closed')
+    expect(await said(page)).toEqual([])
+    await passkeys.verified(true)
+    // Closed and opened: still there.
+    await closePanel(page)
+    await openPanel(page)
+    await press(page).click()
+    await expect(page.getByTestId('approval-said')).toHaveText('Passkey added on Base and Monad.')
+  })
+
+  test('the phone closed while Base confirms, and the Worker cut: the page comes back and ends it with no prompt', async ({ page }) => {
+    await open(page, 'signer=143&net=2500&cut', true)
+    await giveAll(page, '143')
+    await page.waitForTimeout(1600)
+    await page.reload()
+    await openPanel(page)
+    await expect(line(page, '143')).toHaveAttribute('data-state', 'waiting')
+    await expect(press(page)).toHaveCount(0)
+    await shot(page, 'row-8-back-after-the-phone-closed')
+    await expect(page.getByTestId('approval-said')).toHaveText('Passkey added on Base and Monad.', { timeout: 60_000 })
+    expect(await said(page)).toEqual(['follow 143', 'approve 143'])
+    // Nothing given is left in this browser.
+    expect(await page.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith('mamoru.signerRun.')))).toEqual([])
+  })
+
+  test('that Safe changed in between: a new approval, with its reason', async ({ page }) => {
+    await open(page, 'signer=143&net=1000&moved=143', true)
+    await giveAll(page, '143')
+    await page.waitForTimeout(700)
+    await page.reload()
+    await openPanel(page)
+    await expect(line(page, '143').getByRole('alert')).toHaveText('Monad changed since you approved it. This is a new approval.')
+    await shot(page, 'row-9-a-new-approval')
+    await press(page).click()
+    await expect(page.getByTestId('approval-said')).toHaveText('Passkey added on Base and Monad.')
+  })
+
+  test('refused on Base: nothing goes to Monad, and it starts from its proof', async ({ page }) => {
+    await open(page, 'signer=143&net=600&refuse=8453', true)
+    await toMonad(page)
+    await press(page).click()
+    await expect(line(page, '8453').getByRole('alert')).toHaveText('Base did not take it. Nothing was sent.')
+    await expect(line(page, '143')).toHaveAttribute('data-state', 'next')
+    await press(page).click()
+    for (const id of ['confirm', '8453', '143']) {
+      await expect(line(page, id)).toHaveAttribute('data-state', 'now')
+      await press(page).click()
+    }
+    await expect(page.getByTestId('approval-said')).toHaveText('Passkey added on Base and Monad.')
+    expect(await said(page)).toEqual(['approve 8453 + 143', 'approve 8453 + 143'])
+  })
+
+  test('a signer removed on both with two taps in a row', async ({ page }) => {
+    await open(page, 'signer=143&wallet&settings', true)
+    await page.goto('/?settings&security=l2&signer=143&wallet&net=1500')
+    await page.getByTestId('settings-button').click()
+    await page.getByTestId('signer-wallet').getByTestId('signer-remove').click()
+    await page.getByTestId('signer-confirm-input').fill('REMOVE')
+    await page.getByTestId('signer-confirm').click()
+    await expect(line(page, '8453')).toHaveAttribute('data-state', 'now')
+    await press(page).click()
+    await expect(line(page, '143')).toHaveAttribute('data-state', 'now')
+    await shot(page, 'row-10-removal')
+    await press(page).click()
+    await expect(line(page, '8453')).toContainText('Nothing else to approve.')
+    await expect(page.getByTestId('approval-said')).toHaveText('Signer removed on Base and Monad.', { timeout: 20_000 })
+    expect(await said(page)).toEqual(['approve 8453 + 143'])
+  })
 })

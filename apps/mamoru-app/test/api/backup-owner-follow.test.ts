@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, spyOn, test } from 'bun:test'
 import { decodeFunctionData, encodeFunctionResult, getAddress, type Hex } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { Address } from '@mamoru/domain'
@@ -954,6 +954,21 @@ describe('#676: approvals given in a row', () => {
     const other = await taken(({ w }) => void (w.chain.monad = { owners: BEFORE, nonce: 8n }))
     expect([...(await code(other.s)), other.sentTo('monad').length]).toEqual([404, 'PREPARE_NOT_FOUND', 1])
     expect(other.w.holds()).toEqual([{ chain_id: 143, safe_nonce: '8', state: 'prepared' }])
+  })
+
+  test('sent by the Worker, and the operator does not answer: it is under way for whoever asks, never done, and it is not sent again', async () => {
+    const { w, a, approve, sentTo } = await ready()
+    w.answer((c) => (c.who === 'monad' && c.path === '/backup-owner' ? { status: 504, body: {} } : null))
+    const log = spyOn(console, 'log').mockImplementation(() => {})
+    expect((await approve()).status).toBe(200)
+    await w.rest()
+    const lines = log.mock.calls.map((l) => String(l[0])).filter((l) => l.includes('given for 143'))
+    log.mockRestore()
+    expect(lines).toEqual([expect.stringContaining('sent, and the operator did not answer')])
+    expect(w.holds()).toEqual([{ chain_id: 143, safe_nonce: '7', state: 'sent' }])
+    expect(((await json(await a.networks())) as { networks: { state: string }[] }).networks[0]!.state).toBe('pending')
+    expect(await json(await a.post('/follow', { chainId: 143 }))).toEqual({ state: 'pending', chainId: 143 })
+    expect(sentTo('monad')).toHaveLength(1)
   })
 
   test('an approval list that is not what the app sends: nothing is sent, not even on Base', async () => {

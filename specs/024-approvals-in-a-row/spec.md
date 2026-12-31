@@ -2,7 +2,7 @@
 
 Ticket: otto/mamoru#676 (milestone "Account recovery · two methods per account"). Builds on #675 (the steps on screen, and
 going on when the panel is closed). Not #598 (one approval for every network, which needs a contract).
-Status: draft, 31 Dec 2026. Server side built with this spec; the panel comes after #675 is on main.
+Status: draft, 31 Dec 2026. Server and panel built with this spec, on top of #675.
 
 ## Problem
 
@@ -23,8 +23,21 @@ the same owner, at the nonce that Safe has now. Such a transaction uses that Saf
 ## What the person sees
 
 1. Create the new passkey and confirm it (as today; whether the second stays is an open decision of the owner, below).
-2. Approve on Base, then approve on Monad (and Ethereum), with no network wait between them.
-3. One wait for all of them. It can be left: the change goes on, and the panel shows where it is when it is opened again.
+2. Approve on Base, then approve on Monad (and Ethereum), with no network wait between them. Each has its own button: a phone
+   opens the passkey prompt only from a tap. Nothing is sent until the last one is signed, so a person who stops half way has
+   changed nothing.
+3. One wait for all of them, with the network of now on its line. It can be left: the change goes on, and the panel shows where
+   it is when it is opened again.
+
+| One add on Base and Monad | Before | Now |
+|---|---|---|
+| Taps and passkey prompts | 4 | 4 |
+| Waits between the first approval and the end | 3: Base, the approval on Monad getting ready, Monad | 1, after the last approval |
+| Time from the approval on Base until Monad can be approved (beta, 31 Dec) | about 29 s | none |
+
+A step that the person approved and that its network does not have yet has its mark in ink; it turns green when the network says
+that it has it. The line never says that a network has an approval, or that the panel can be closed, on the word of the Worker's
+own send: it says "Mamoru is sending it to Monad", and after a time "Mamoru is checking whether it reached Monad" (#675).
 
 ## Rules
 
@@ -52,7 +65,8 @@ the same owner, at the nonce that Safe has now. Such a transaction uses that Saf
   its own copy of the approvals of `next` and ends the change with the same two routes. On a phone this is a usual path, not
   a rare one. With no copy, it asks for that approval as today.
 - **AR-11.** The browser's copy: it is sent only when the Worker's read has the change on Base; deleted when Base did not take
-  it, when that network has it, before any other owner change is signed, and after 30 minutes.
+  it, when that network has it, before any other owner change is signed, on log out, and after 30 minutes (from then on it is
+  never used, and the next read of the records deletes it).
 - **AR-12.** The answer of the submit on Base names the networks whose approval is on its way (`next: [143]`), so the panel shows
   them as confirming and does not ask for them again. `/backup-owner/networks` can say `behind` for them until their hold is
   `sent`.
@@ -66,6 +80,16 @@ the same owner, at the nonce that Safe has now. Such a transaction uses that Saf
   that Safe is already in step: the answer is `pending`, which the panel waits for, and nothing is sent twice.
 - **AR-15.** The browser checks that what it is about to sign is the operation and the owner of the change on screen, when it gets
   `next` and right before each prompt, as #675 does for a prepare.
+- **AR-16.** Asked for in a row: only what the passkey that just approved on Base can approve too (`credentialIds`). A network that
+  needs another passkey is approved after Base, as before, so it cannot hold back the change on Base.
+- **AR-17.** The approvals of one row expire together. Past that, all of them are asked for again from Base; one already signed is
+  not used.
+- **AR-18.** Once Base has the change the browser only looks (`/backup-owner/networks`) while the Worker may be sending: 25 s. Then
+  it asks for what that network needs. The same transaction: it sends its copy, with no prompt, once by itself and
+  then once for each tap of the person. Another one, or its copy refused:
+  the copy is deleted, and the person is asked for the new approval with the reason beside it.
+- **AR-19.** A send of the Worker that the operator does not answer keeps the hold as `sent`, is in the log as not answered, and is
+  not sent again while the operator may have it (#675, FOLLOW_AGAIN_MS).
 
 ## Threats
 
@@ -98,10 +122,14 @@ sign is found on its first use. This spec does not change it.
 | S7 | A list that is not what the app sends: nothing is sent, not even on Base. An app from before sends none and works as before | same |
 | S8 | A removal goes the same way | `signer-remove.test.ts` #676 |
 | S9 | Two prepares cross: sent with the approval given, once; when it keeps crossing, the refusal is the answer and it can be approved again. Already sent: waited for, not sent twice | both files, #676 |
-| S10 | The panel: two prompts with no network wait between them, one wait for all, and the copy's life (AR-10, AR-11) | with the panel |
+| S10 | The panel: the prompts with no network wait between them, one wait for all; closed prompt, expiry, another passkey, refused on Base | `signer-run.test.ts` #676, `signer-steps.pw.ts` #676 |
+| S11 | The phone closed while Base confirms, and the Worker cut: the page comes back and ends it with no prompt; nothing given is left in the browser | same |
+| S12 | That Safe moved in between, or the copy is refused: a new approval with its reason, and the old one is not used again | same |
+| S13 | The Worker sends and the operator does not answer: `sent`, `pending` for whoever asks, never said to have arrived, not sent twice | `backup-owner-follow.test.ts`, `signer-run.test.ts` #676 |
+| S14 | What comes in `next` is checked against the change on screen, when it comes and before each prompt | `account-security.test.tsx` #676 |
 
 ## Tasks
 
 - T1. Server: `next` in both prepares and both submits, S1 to S9.
-- T2. Panel, after #675 is on main: the approvals in a row, the one wait, the browser's copy, S10.
+- T2. Panel: the approvals in a row, the one wait, the browser's copy, S10 to S14.
 - T3. Measure on beta: the time between the prompts, and from the last prompt to the end, against the table above.

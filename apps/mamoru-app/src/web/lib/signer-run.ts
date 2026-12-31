@@ -1,13 +1,13 @@
 // otto/mamoru#675: a signer added to the account or removed from it, line by line: the proof of a new one, then one approval on
-// each network the account has a Safe on. What is under way lives here, one per account and outside the panel, so closing the
+// each network the account has a Safe on, given in a row and sent together (spec 024, otto/mamoru#676). What is under way lives here, one per account and outside the panel, so closing the
 // panel neither stops it nor asks for anything twice; after a reload it is read again from the server and the chains
 // (`resumeRun`), with a small record of this browser only for what they cannot tell (a passkey just created, an approval just sent).
 // The panel draws it (components/approval-steps.tsx) and calls `press` from its one button. No viem here: `RunDeps.lib` has it.
-import type { Address, Hex } from '@mamoru/domain'
+import type { Address, Hex, OwnerSignature } from '@mamoru/domain'
 import type { EIP1193Provider } from 'viem'
 import { useSyncExternalStore } from 'react'
 import { ApiRequestError, type ApiClient, type SignerNetworks } from '../api/client.ts'
-import type { BackupToSign, CreatedPasskey, FollowStep, PendingPasskey, ReadyAdd, ReadyFollow, SignerChange } from './account-security.ts'
+import type { BackupToSign, CreatedPasskey, FollowStep, Given, NextToSign, PendingPasskey, ReadyAdd, ReadyFollow, SignerChange } from './account-security.ts'
 import { errorText } from './owner-flow.ts'
 import { passkeyProblemOf } from './passkey-problem.ts'
 import type { SecondPasskey } from './second-passkey.ts'
@@ -21,6 +21,7 @@ export const networkList = (chains: readonly number[]): string => chains.map(net
 
 export const runCopy = {
   cancelled: 'The passkey prompt was closed, so nothing was signed.',
+  notSent: 'The passkey prompt was closed. Nothing was sent yet.',
   notCreated: 'The passkey prompt was closed, so no passkey was created.',
   others: 'Another passkey of your account can approve too: the next prompt offers it.',
   failed: 'The passkey did not work, so nothing was signed.',
@@ -30,6 +31,8 @@ export const runCopy = {
   notRecorded: 'The new passkey is on Base, and Mamoru could not save its details.',
   notYet: (network: string) => `${network} has not confirmed it yet.`,
   notThere: (network: string) => `It did not reach ${network}. Approve it again.`,
+  changed: (network: string) => `${network} changed since you approved it. This is a new approval.`,
+  again: (network: string) => `It did not reach ${network}. Try again.`,
   notOnBase: 'It did not reach Base. Start this step again.',
   noAnswer: 'Mamoru did not answer. Try again.',
   networksUnread: 'Mamoru could not check your other networks just now.',
@@ -61,6 +64,8 @@ type Work =
   | { do: 'record'; second: PendingPasskey }
   | { do: 'prepare-removal' }
   | { do: 'remove'; ready: ReadyRemoval }
+  /** Spec 024: Base's is signed and not sent; the one of another network goes with it. `by`: the passkey that signed. `redo`: that of Base's. */
+  | { do: 'next'; next: NextToSign; by: string | undefined; redo: Work }
   /** Base may have it: look. `redo`: once it clearly did not arrive. */
   | { do: 'seen'; redo: Work }
   | { do: 'networks' }
@@ -94,6 +99,10 @@ export type SignerRun = {
   /** That approval went out, and nobody said that it arrived. Until the line is done or approved again. */
   unsure?: boolean
   work: Work
+  /** Spec 024: the approvals given together with the one on Base, of the networks that do not have the change yet. */
+  given?: Given[]
+  /** The Worker has them too, and sends each one: until then this page only looks. */
+  handed?: number
   error?: string
   /** A new passkey whose details Mamoru does not have yet: the add does not end with it. */
   second?: PendingPasskey
@@ -133,7 +142,7 @@ export const isBusy = (run: SignerRun): boolean => run.at !== 'end' && run.doing
 /** It has something to do still: no other change of the signers begins. */
 export const unfinished = (run: SignerRun | undefined): run is SignerRun => !!run && run.at !== 'end'
 /** Nothing of it is on a network yet, and nobody is asked now. A removal that is only being prepared counts. */
-const unsent = (run: SignerRun) => (run.doing === 'tap' && (run.at === 'create' || run.at === 'confirm' || (run.at === BASE && ['add', 'remove', 'again', 'wallet'].includes(run.work.do)))) || (run.at === BASE && run.work.do === 'prepare-removal')
+const unsent = (run: SignerRun) => (run.doing === 'tap' && (run.at === 'create' || run.at === 'confirm' || (run.at === BASE && ['add', 'remove', 'again', 'wallet'].includes(run.work.do)) || run.work.do === 'next')) || (run.at === BASE && run.work.do === 'prepare-removal')
 /** How long an add that reached no network is kept for a panel that opens again. */
 export const KEEP_MS = 10 * 60_000
 
@@ -177,8 +186,12 @@ function set(d: Pick<RunDeps, 'accountKey' | 'home'>, id: number, patch: Partial
 
 // ---- the record for a reload ------------------------------------------------------------------------------------------------
 
-/** Public data only: the add's transaction as prepared and the new passkey's public key. `page`: the page that wrote it. */
-type Kept = { op: 'add' | 'remove'; kind: 'passkey' | 'wallet'; who: string; since: number; page: string; second?: PendingPasskey; prepared?: BackupToSign; sent?: true }
+/**
+ * Public data: the add's transaction as prepared and the new passkey's public key. `page`: the page that wrote it. `next` (spec 024
+ * AR-11): approvals sent with Base's that their networks do not have yet. Each is good for this change on that Safe only; it goes
+ * from here when it is there, when Base did not take the change, before another change is approved, and when its time is over.
+ */
+type Kept = { op: 'add' | 'remove'; kind: 'passkey' | 'wallet'; who: string; since: number; page: string; second?: PendingPasskey; prepared?: BackupToSign; sent?: true; next?: Given[] }
 const KEPT = 'mamoru.signerRun.'
 /** One entry per run, so two tabs of the same account never write over each other's. */
 const recordKey = (accountKey: string, token: string) => `${KEPT}${accountKey}.${token}`
@@ -217,8 +230,11 @@ function record(accountKey: string, token: string, k: Omit<Kept, 'page'> | null,
   const key = recordKey(accountKey, token)
   const had = read(key)
   if (!over && had?.sent && had.page !== PAGE && alive(had, Date.now())) return
+  write(key, k && { ...k, page: PAGE })
+}
+function write(key: string, k: Kept | null): void {
   try {
-    if (k) localStorage.setItem(key, JSON.stringify({ ...k, page: PAGE }))
+    if (k) localStorage.setItem(key, JSON.stringify(k))
     else localStorage.removeItem(key)
   } catch {
     // Storage off: it goes on while the page stays open.
@@ -227,7 +243,20 @@ function record(accountKey: string, token: string, k: Omit<Kept, 'page'> | null,
 /** What a reload needs of the run as it is now. */
 function keep(d: RunDeps, id: number, more: Pick<Kept, 'prepared' | 'sent'> = {}): void {
   const run = current(d, id)
-  if (run?.who) record(d.accountKey, run.token, { op: run.op, kind: run.kind, who: run.who, since: more.sent ? Date.now() : run.since, ...(run.second ? { second: run.second } : {}), ...more })
+  if (run?.who) record(d.accountKey, run.token, { op: run.op, kind: run.kind, who: run.who, since: more.sent ? Date.now() : run.since, ...(run.second ? { second: run.second } : {}), ...(more.sent && run.given?.length ? { next: run.given } : {}), ...more })
+}
+/** The approval of `chain` is not needed any more, or is not good: it goes, here and in the record. */
+function forget(d: RunDeps, id: number, chain: number): void {
+  const run = current(d, id)
+  if (!run?.given) return
+  const given = run.given.filter((g) => g.chainId !== chain)
+  put(keyOf(d), { ...run, given })
+  const had = read(recordKey(d.accountKey, run.token))
+  if (had?.next) write(recordKey(d.accountKey, run.token), { ...had, next: given })
+}
+/** Before another change of the account is approved: no approval of an earlier one stays in this browser. */
+function forgetOthers(accountKey: string, token: string): void {
+  for (const { token: t, ...k } of records(accountKey, Date.now())) if (t !== token && k.next) write(recordKey(accountKey, t), { ...k, next: [] })
 }
 /** This browser has a change of this account that it did not see end. */
 export const runKept = (accountKey: string): boolean => records(accountKey, Date.now()).length > 0
@@ -235,6 +264,7 @@ export const runKept = (accountKey: string): boolean => records(accountKey, Date
 export function forgetRuns(): void {
   runs.clear()
   left.clear()
+  turns.clear()
   for (const l of listeners) l()
   try {
     for (const key of recordKeys()) localStorage.removeItem(key)
@@ -246,8 +276,11 @@ const pendingOf = (s: SecondPasskey): PendingPasskey => ({ credentialId: s.crede
 
 // ---- the network, with a limit ------------------------------------------------------------------------------------------------
 
-/** How often a network that was asked is looked at again, and for how long before the person is told and can ask by hand. */
-export const wait = { every: 4_000, times: 30 }
+/**
+ * How often a network that was asked is looked at again, and for how long before the person is told and can ask by hand. `handed`:
+ * how long the Worker has to send an approval that went with Base's, once Base has the change, before this page sends it.
+ */
+export const wait = { every: 4_000, times: 30, handed: 25_000 }
 /**
  * How long an answer of the server is waited for. A read or a prepare without one failed, with its way on; an approval without one
  * may have been sent (the server itself waits up to 90 s for it), so the chain is asked. A prompt of the device has no limit.
@@ -318,7 +351,7 @@ export function resumeRun(d: RunDeps, networks: SignerNetworks, stranded: Pendin
   const left = halfWay(networks)
   const has = (who: string) => !!signer?.onBase && isIt(who, signer.address)
   const begin = (run: Pick<SignerRun, 'op' | 'kind' | 'at' | 'work'> & Partial<SignerRun>, k: (Kept & { token: string }) | undefined, go: boolean) => {
-    put(keyOf(d), { id: ++ids, ...chainsOf(networks), done: [], doing: 'tap', since: k?.since ?? now, token: k?.token ?? newToken(), ...(k?.second ? { second: k.second } : {}), ...run })
+    put(keyOf(d), { id: ++ids, ...chainsOf(networks), done: [], doing: 'tap', since: k?.since ?? now, token: k?.token ?? newToken(), ...(k?.second ? { second: k.second } : {}), ...(k?.sent && k.next?.length ? { given: k.next } : {}), ...run })
     // Its record is of this page from here on; one that was sent stays of the page that waits for its answer.
     if (k && !k.sent) record(d.accountKey, k.token, k)
     if (go) press(d)
@@ -360,9 +393,11 @@ const heard = (e: unknown): 'taken' | 'sent' => (e instanceof ApiRequestError &&
 /** Where the person goes back to with that work: a wallet, to its first line, where another one can be chosen. */
 const back = (work: Work): Partial<SignerRun> => ({ doing: 'tap', work, ...(work.do === 'wallet' ? { at: 'create' as const, who: undefined } : {}) })
 
-function says(e: unknown, creating = false): string {
+function says(e: unknown, work?: Work['do']): string {
   const p = passkeyProblemOf(e)
-  if (p?.kind === 'cancelled' && creating) return runCopy.notCreated
+  if (p?.kind === 'cancelled' && work === 'create') return runCopy.notCreated
+  // Base's was signed before it.
+  if (p?.kind === 'cancelled' && work === 'next') return [runCopy.notSent, ...(p.others ? [runCopy.others] : [])].join(' ')
   if (p) return [p.kind === 'cancelled' ? runCopy.cancelled : p.plain ? p.message : runCopy.failed, ...(p.others ? [runCopy.others] : [])].join(' ')
   const w = e as { code?: unknown; cause?: { code?: unknown }; message?: string }
   // A wallet's refusal: EIP-1193's 4001, or WalletConnect's 5000 "User rejected".
@@ -383,15 +418,15 @@ export function press(on: RunDeps): void {
   void go(d, run).catch((e: unknown) => {
     if (e instanceof Error && e.message === d.lib.OTHER_CHANGE) return void movedOn(d, id)
     // Nothing was approved: the same line again, from the same button. One that expired is asked for again right away.
-    const redo: Work | null = work.do === 'confirm' ? { do: 'again', second: work.created.second } : work.do === 'add' ? (work.redo ?? { do: 'drop' }) : work.do === 'follow' ? { do: 'look' } : work.do === 'remove' ? { do: 'prepare-removal' } : null
+    const redo: Work | null = work.do === 'confirm' ? { do: 'again', second: work.created.second } : work.do === 'add' ? (work.redo ?? { do: 'drop' }) : work.do === 'next' ? work.redo : work.do === 'follow' ? { do: 'look' } : work.do === 'remove' ? { do: 'prepare-removal' } : null
     if (redo && e instanceof Error && e.message === d.lib.EXPIRED) {
-      if (!set(d, id, back(redo))) return
+      if (!set(d, id, { ...back(redo), ...(work.do === 'next' ? onlyBase(id) : {}) })) return
       // A wallet is not opened without a tap.
       if (redo.do === 'wallet' || redo.do === 'drop') return void set(d, id, { error: runCopy.confirmExpired })
       return void go(d, current(d, id)!, redo.do === 'again' ? runCopy.confirmExpired : runCopy.approveExpired).catch((e2: unknown) => set(d, id, { doing: 'tap', error: says(e2) }))
     }
     // The panel closed under the prompt or the wallet, which ends it: nothing was begun, so it opens on its buttons again.
-    if (set(d, id, { ...back(work), error: says(e, work.do === 'create') }) && left.has(keyOf(d))) leaveRun(keyOf(d), 'panel')
+    if (set(d, id, { ...back(work), error: says(e, work.do) }) && left.has(keyOf(d))) leaveRun(keyOf(d), 'panel')
   })
 }
 
@@ -440,7 +475,7 @@ async function go(d: RunDeps, run: SignerRun, note?: string): Promise<void> {
         // Its challenge was used: the next try has one of its own.
         return void to({ doing: 'tap', work: redo, error: says(e) })
       }
-      to({ at: BASE, doing: 'tap', work: { do: 'add', ready, redo } })
+      to({ at: BASE, doing: 'tap', work: { do: 'add', ready, redo }, ...lines(d, id, ready.prepared) })
       return keep(d, id, { prepared: ready.prepared })
     }
     case 'wallet': {
@@ -453,28 +488,39 @@ async function go(d: RunDeps, run: SignerRun, note?: string): Promise<void> {
         if (behind(e)) return earlier(d, run, work, e)
         throw e
       }
-      to({ at: BASE, doing: 'tap', who: ready.backup, work: { do: 'add', ready, redo: work } })
+      to({ at: BASE, doing: 'tap', who: ready.backup, work: { do: 'add', ready, redo: work }, ...lines(d, id, ready.prepared) })
       return keep(d, id, { prepared: ready.prepared })
     }
     case 'add':
     case 'remove': {
       to({ doing: 'prompt' })
       const redo: Work = work.do === 'add' ? (work.redo ?? { do: 'drop' }) : { do: 'prepare-removal' }
+      forgetOthers(accountKey, run.token)
       let signed = false
+      let given: Given[] = []
+      const rest = async (sig: OwnerSignature) => {
+        const by = sig.credentialId ?? credential
+        const { ready } = work
+        for (const next of 'guardian' in ready ? [] : lib.nextFor(ready.prepared, by)) given = [...given, await askNext(d, id, { do: 'next', next, by, redo }, given)]
+        return given
+      }
       const onSigned = () => {
         signed = true
-        to({ doing: 'network', sent: Date.now(), fresh: false, unsure: false })
+        to({ at: BASE, doing: 'network', work, given, handed: 0, sent: Date.now(), fresh: false, unsure: false })
         keep(d, id, { sent: true })
         // Read again while Base confirms, so it costs no wait: another Safe may have been made since the list was read.
         void reread(d, id)
       }
+      let named = false
       try {
-        if (work.do === 'add') await lib.approveAdd(api, accountKey, home, work.ready, credential, undefined, onSigned)
-        else await d.removal.approveRemoval(api, accountKey, home, work.ready, credential, undefined, undefined, onSigned)
+        const done = work.do === 'add' ? await lib.approveAdd(api, accountKey, home, work.ready, credential, undefined, onSigned, rest) : await d.removal.approveRemoval(api, accountKey, home, work.ready, credential, undefined, undefined, onSigned, rest)
+        named = !!done.next?.length
       } catch (e) {
         if (!signed) throw e
         if (lost(e)) return watch(d, id, redo, heard(e))
         d.changed()
+        // Base did not take it: nothing given with it is good for anything.
+        to({ given: [] })
         // Of what was refused nothing comes back after a reload, but for the same approval, which can still be sent.
         if (later(e) && work.do === 'add') keep(d, id, { prepared: work.ready.prepared })
         else if (current(d, id)?.second) keep(d, id)
@@ -482,13 +528,19 @@ async function go(d: RunDeps, run: SignerRun, note?: string): Promise<void> {
         if (behind(e)) return earlier(d, run, redo, e)
         return void to({ ...back(later(e) ? work : redo), error: says(e) })
       }
-      return onBase(d, id)
+      return onBase(d, id, named)
+    }
+    case 'next': {
+      to({ doing: 'prompt' })
+      const given = await lib.approveNext(home, work.next, changeOf(run), work.by)
+      // Base's goes on from there: the next one to ask for, or the send.
+      return turns.get(id)?.(given)
     }
     case 'prepare-removal': {
       to({ doing: 'ready' })
       try {
         const ready = await d.removal.prepareOwnerRemoval(api, accountKey, home, run.who as Address)
-        to({ doing: 'tap', work: { do: 'remove', ready }, ...(note ? { error: note } : {}) })
+        to({ doing: 'tap', work: { do: 'remove', ready }, ...('guardian' in ready ? {} : lines(d, id, ready.prepared)), ...(note ? { error: note } : {}) })
       } catch (e) {
         if (behind(e)) return earlier(d, run, work, e)
         throw e
@@ -530,6 +582,65 @@ async function go(d: RunDeps, run: SignerRun, note?: string): Promise<void> {
 }
 const changeOf = (run: SignerRun): SignerChange => ({ op: run.op, owner: run.who ?? '' })
 
+// ---- spec 024 (otto/mamoru#676): the other networks approved in a row, before Base has the change ----------------------------
+
+/** What each run that asks for them waits for: the approval of the line on screen. */
+const turns = new Map<number, (g: Given) => void>()
+/** One more line to approve, with a tap of its own: the device asks only from one (WebKit). A prompt that was closed leaves it as it is. */
+function askNext(d: RunDeps, id: number, work: Extract<Work, { do: 'next' }>, given: Given[]): Promise<Given> {
+  return new Promise((ok) => {
+    turns.set(id, ok)
+    set(d, id, { at: work.next.chainId, doing: 'tap', work, given })
+  })
+}
+/** They expired together: from the approval on Base again, and what was signed is not used. */
+function onlyBase(id: number): Partial<SignerRun> {
+  turns.delete(id)
+  return { at: BASE, given: [] }
+}
+/** The networks that the prepare on Base names have their lines before anything is approved. */
+function lines(d: RunDeps, id: number, p: BackupToSign): Partial<SignerRun> {
+  const has = current(d, id)?.chains ?? [BASE]
+  return { chains: [...has, ...(p.next ?? []).map((n) => n.chainId).filter((c) => !has.includes(c))] }
+}
+
+/**
+ * Base has the change, and the Worker sends the approval for `chain` that went with it. It is only looked at while the Worker may be
+ * at it; after that this browser's own copy goes (`look`), which is what a phone that was closed comes back to.
+ */
+async function handed(d: RunDeps, id: number, chain: number): Promise<void> {
+  set(d, id, { at: chain, doing: 'network', work: { do: 'look' } })
+  for (let i = 0; i < wait.times; i++) {
+    await sleep(wait.every)
+    const n = await readNetworks(d)
+    const run = current(d, id)
+    if (!run) return
+    const state = n?.networks.find((x) => x.chainId === chain)?.state
+    if (state === 'in-sync' && (run.op === 'remove' || (n!.signer?.onBase && isIt(n!.signer.address, run.who)))) return hasIt(d, id, chain)
+    if (Date.now() < (run.handed ?? 0)) continue
+    if (state !== 'pending') return look(d, id, chain, 'ask')
+    // Sent, and nobody said here that it arrived.
+    if (!run.unsure) set(d, id, { unsure: true })
+  }
+  set(d, id, { doing: 'tap', work: { do: 'look' }, error: runCopy.notYet(networkName(chain)) })
+}
+
+/** That approval goes out from here, with no prompt. Refused, it is not used again: the network is asked what it needs now. */
+async function sendMine(d: RunDeps, id: number, follow: ReadyFollow, given: Given): Promise<void> {
+  const chain = follow.chainId
+  set(d, id, { doing: 'network', unsure: false })
+  try {
+    const done = await d.lib.sendGiven(d.api, d.accountKey, follow, given)
+    return done.state === 'done' ? hasIt(d, id, chain) : look(d, id, chain, done.unsure ? 'sent' : 'taken')
+  } catch (e) {
+    if (lost(e)) return look(d, id, chain, heard(e))
+    // Not looked at, or not now: the same one, when the person asks.
+    if (signedOut(e) || later(e) || (e as ApiRequestError).status >= 500) return void set(d, id, { doing: 'tap', work: { do: 'look' }, error: says(e) })
+    forget(d, id, chain)
+    return look(d, id, chain, 'ask', says(e))
+  }
+}
+
 /** The networks again, once Base was approved: the last read that is on its way, by run. An older one says nothing any more (Base approved again). */
 const reads = new Map<number, Promise<void>>()
 function reread(d: RunDeps, id: number): Promise<void> {
@@ -543,10 +654,10 @@ function reread(d: RunDeps, id: number): Promise<void> {
   return p
 }
 
-/** The change is on Base: the details of a new passkey are recorded, then the other networks, one by one. */
-async function onBase(d: RunDeps, id: number): Promise<void> {
-  const run = current(d, id)
-  if (!run) return
+/** The change is on Base: the details of a new passkey are recorded, then the other networks, one by one. `named`: the Worker goes on with what was given for them, or it may. */
+async function onBase(d: RunDeps, id: number, named = true): Promise<void> {
+  if (!set(d, id, { handed: named ? Date.now() + wait.handed : 0 })) return
+  const run = current(d, id)!
   const second = run.second ?? (run.op === 'add' ? d.lib.pendingPasskeys(d.accountKey).find((p) => isIt(p.proxy, run.who)) : undefined)
   if (second) return save(d, id, second)
   return hasIt(d, id, BASE)
@@ -569,6 +680,7 @@ async function save(d: RunDeps, id: number, second: PendingPasskey): Promise<voi
 
 /** That network said that it has the change. */
 async function hasIt(d: RunDeps, id: number, chain: number): Promise<void> {
+  forget(d, id, chain)
   const run = current(d, id)
   if (!run) return
   put(keyOf(d), { ...run, unsure: false, done: run.done.includes(chain) ? run.done : [...run.done, chain] })
@@ -595,7 +707,7 @@ async function watch(d: RunDeps, id: number, redo: Work, how: 'ask' | 'sent' | '
     }
   }
   // Waited for as long as it may still land; after that the change starts again from its proof.
-  if (Date.now() - (current(d, id)?.sent ?? 0) > SENT_MS) set(d, id, { ...back(redo), error: runCopy.notOnBase })
+  if (Date.now() - (current(d, id)?.sent ?? 0) > SENT_MS) set(d, id, { ...back(redo), given: [], error: runCopy.notOnBase })
   else set(d, id, { doing: 'tap', work: { do: 'seen', redo }, error: runCopy.notYet(networkName(BASE)) })
 }
 
@@ -606,7 +718,7 @@ async function nextNetwork(d: RunDeps, id: number): Promise<void> {
   const run = current(d, id)
   if (!run) return
   const next = run.known ? nextOf(run) : undefined
-  if (next !== undefined && next !== BASE) return look(d, id, next, 'ask')
+  if (next !== undefined && next !== BASE) return givenFor(run, next) && Date.now() < (run.handed ?? 0) ? handed(d, id, next) : look(d, id, next, 'ask')
   if (!run.known || !run.fresh) return void set(d, id, { doing: 'tap', work: { do: 'networks' }, error: runCopy.networksUnread, unread: true })
   d.changed()
   // Its end is said here: nothing of it is kept, or a reload would say it again.
@@ -619,12 +731,14 @@ async function nextNetwork(d: RunDeps, id: number): Promise<void> {
   if (then.work.do !== 'wallet') press(d)
 }
 
+export const givenFor = (run: SignerRun | undefined, chain: number): Given | undefined => run?.given?.find((g) => g.chainId === chain)
+
 /** What `chain` still needs of this change. `sent`: an approval may have gone there, `taken`: the server has it; both are waited for, and only its own answer says the second. `note`: said beside a new approval. */
 async function look(d: RunDeps, id: number, chain: number, how: 'ask' | 'sent' | 'taken', note?: string): Promise<void> {
   const sent = how !== 'ask'
   let say = sent ? runCopy.notThere(networkName(chain)) : note
   let other = false
-  set(d, id, { at: chain, doing: sent ? 'network' : 'ready', work: { do: 'look' }, taken: how === 'taken', ...(how === 'sent' ? { unsure: true } : {}) })
+  set(d, id, { at: chain, doing: sent || givenFor(current(d, id), chain) ? 'network' : 'ready', work: { do: 'look' }, taken: how === 'taken', ...(how === 'sent' ? { unsure: true } : {}) })
   for (let i = 0; i <= wait.times; i++) {
     if (sent || i) await sleep(wait.every)
     const run = current(d, id)
@@ -643,13 +757,21 @@ async function look(d: RunDeps, id: number, chain: number, how: 'ask' | 'sent' |
       const pending = why === d.lib.FOLLOW_PENDING
       if (signedOut(e) || (!pending && !sent)) return void set(d, id, { doing: 'tap', work: { do: 'look' }, error: says(e) })
       if (pending) {
-        set(d, id, { doing: 'network', taken: !!run.taken })
+        // The Worker sent the one given with Base's, and nobody said here that it arrived.
+        set(d, id, { doing: 'network', taken: !!run.taken, ...(givenFor(run, chain) && !run.taken ? { unsure: true } : {}) })
         say = runCopy.notThere(networkName(chain))
       }
       i += looksOf(e)
       continue
     }
     if (step.state === 'sign') {
+      const mine = givenFor(current(d, id), chain)
+      // Once by itself; after that only when the person asks, or one that never arrives would go round and round.
+      if (mine && d.lib.sameTx(mine, step.follow)) return sent ? void set(d, id, { doing: 'tap', work: { do: 'look' }, unsure: false, error: runCopy.again(networkName(chain)) }) : sendMine(d, id, step.follow, mine)
+      if (mine) {
+        forget(d, id, chain)
+        say = runCopy.changed(networkName(chain))
+      }
       say ??= current(d, id)?.moved && d.lib.OTHER_CHANGE
       return void set(d, id, { doing: 'tap', work: { do: 'follow', follow: step.follow }, unsure: false, ...(say ? { error: say } : {}) })
     }

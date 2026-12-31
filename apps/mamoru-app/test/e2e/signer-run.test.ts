@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { Address } from '@mamoru/domain'
 import { ApiRequestError, type SignerNetworks } from '../../src/web/api/client.ts'
 import { buttonOf, linesOf, runEnd, runTitle } from '../../src/web/components/approval-steps.tsx'
-import { EXPIRED, FOLLOW_PENDING, OTHER_CHANGE } from '../../src/web/lib/account-security.ts'
+import { EXPIRED, FOLLOW_PENDING, nextFor, OTHER_CHANGE, sameTx, type Given } from '../../src/web/lib/account-security.ts'
 import { BASE, forgetRuns, KEEP_MS, knowNetworks, leaveRun, limits, openRun, press, resumeRun, runCopy, runKept, runKey, runOf, startAdd, startRemoval, wait, type RunDeps } from '../../src/web/lib/signer-run.ts'
 
 // otto/mamoru#675: a signer change under way is one per account and outside the panel. The panel of before asked the next network
@@ -14,7 +14,9 @@ const WALLET = '0x5a7e00000000000000000000000000000000aaaa' as Address
 const second = { credentialId: 'bmV3', x: '0x01', y: '0x02', owner: { address: NEW } }
 const pending = { credentialId: 'bmV3', x: '0x01', y: '0x02', proxy: NEW } as const
 const at = (ms: number) => new Date(Date.now() + ms).toISOString()
-const prepared = (chainId: number) => ({ prepareId: `p${chainId}`, chainId, expiresAt: at(300_000) })
+const prepared = (chainId: number) => ({ prepareId: `p${chainId}`, chainId, safeTxHash: `0x${chainId}`, expiresAt: at(300_000) })
+/** The prepare on Base, with the same change on `row` to approve in a row (spec 024); by `can`, when it says who. */
+const onBase = (row: readonly number[], can?: string[]) => ({ ...prepared(BASE), ...(row.length ? { next: row.map((c) => ({ chainId: c, network: 'x', prepared: { ...prepared(c), ...(can ? { credentialIds: can } : {}) } })) } : {}) })
 const closed = () => new DOMException('closed', 'NotAllowedError')
 const refused = (code: string, error = 'no') => new ApiRequestError(409, { error, code })
 /** The Worker got no answer either. */
@@ -30,15 +32,19 @@ const tick = async (n = 6) => {
 
 let account = 0
 type Answers = Record<string, (signed: () => void) => unknown>
+type Rest = (by: { credentialId: string }) => Promise<Given[]>
 /**
  * An account whose networks are what its run began with (or `networks`). `now` changes what one call answers, `calls` is every call
  * in order (`reads`: the networks). A network that approved has the change. Every answer comes through `api`, as in the app.
  */
-function world(now: Answers = {}, networks?: () => SignerNetworks | Promise<SignerNetworks>) {
+function world(now: Answers = {}, networks?: () => SignerNetworks | Promise<SignerNetworks>, row: number[] = [], can?: string[]) {
   const calls: string[] = []
   const kept: (typeof pending)[] = []
   const has = new Set<number>()
   const wanted: unknown[] = []
+  /** What went with each approval on Base, and which passkey each one of a row was asked of. */
+  const sentWith: number[][] = []
+  const by: unknown[] = []
   let reads = 0
   let said = nets({ 143: 'in-sync', 1: 'in-sync' })
   const did = async <T>(name: string, value: T, signed: () => void = () => undefined): Promise<T> => {
@@ -61,7 +67,7 @@ function world(now: Answers = {}, networks?: () => SignerNetworks | Promise<Sign
       has.add(c)
       return v
     },
-    prepareRemoval: () => did('prepare removal', { kind: 'owner', owner: WALLET, prepared: prepared(BASE) }),
+    prepareRemoval: () => did('prepare removal', { kind: 'owner', owner: WALLET, prepared: onBase(row, can) }),
     signerNetworks: async () => (reads++, networks ? networks() : said),
     guardianStatus: () => did('owners', { state: 'deployed', owners: [NEW, HOME] }),
   }
@@ -78,20 +84,28 @@ function world(now: Answers = {}, networks?: () => SignerNetworks | Promise<Sign
       return a.challenge!()
     },
     challengeAgain: (a: Api) => a.challenge!(),
-    prepareSecondPasskeyAdd: (a: Api, _k: string, _h: Address, _c: unknown, proved: () => void) => a.prepare!({ kind: 'passkey', backup: NEW, prepared: prepared(BASE), second }, proved),
+    prepareSecondPasskeyAdd: (a: Api, _k: string, _h: Address, _c: unknown, proved: () => void) => a.prepare!({ kind: 'passkey', backup: NEW, prepared: onBase(row, can), second }, proved),
     prepareWalletAdd: async (a: Api, _k: string, _h: Address, _p: unknown, on: (w: string) => void) => {
       on('connected')
       await did('wallet', null)
-      return a.prepare!({ kind: 'wallet', backup: WALLET, prepared: prepared(BASE) }, () => on('proved'))
+      return a.prepare!({ kind: 'wallet', backup: WALLET, prepared: onBase(row, can) }, () => on('proved'))
     },
-    approveAdd: async (a: Api, _k: string, _h: Address, _r: unknown, _c: unknown, _n: unknown, signed: () => void) => (await now.prompt?.(signed), a.backupOwner!(signed)),
+    approveAdd: async (a: Api, _k: string, _h: Address, _r: unknown, _c: unknown, _n: unknown, signed: () => void, rest: Rest) => (await now.prompt?.(signed), sentWith.push((await rest({ credentialId: 'Zmlyc3Q' })).map((g) => g.chainId)), a.backupOwner!(signed)),
+    nextFor,
+    sameTx,
+    approveNext: (_h: Address, n: { chainId: number; prepared: { safeTxHash: string } }, want: unknown, who: unknown) => (wanted.push(want), by.push(who), did(`sign ${n.chainId}`, { chainId: n.chainId, safeTxHash: n.prepared.safeTxHash })),
+    sendGiven: async (_a: Api, _k: string, f: { chainId: number }) => {
+      const v = await did(`send ${f.chainId}`, { state: 'done' })
+      has.add(f.chainId)
+      return v
+    },
     recordSecondPasskey: async (a: Api) => (await a.record!(), kept.pop(), NEW),
     followOn: (a: Api, _k: string, _h: Address, c: number, want: unknown) => (wanted.push(want), a.ask!(c)),
     approveFollow: (a: Api, _k: string, _h: Address, f: { chainId: number }, want: unknown, _c: unknown, _n: unknown, signed: () => void) => (wanted.push(want), a.backupOwnerFollowSubmit!(f.chainId, signed)),
   }
   const removal = {
     prepareOwnerRemoval: (a: Api) => a.prepareRemoval!(),
-    approveRemoval: (a: Api, _k: string, _h: Address, _r: unknown, _c: unknown, _n: unknown, _w: unknown, signed: () => void) => a.signerRemove!(signed),
+    approveRemoval: async (a: Api, _k: string, _h: Address, _r: unknown, _c: unknown, _n: unknown, _w: unknown, signed: () => void, rest: Rest) => (sentWith.push((await rest({ credentialId: 'Zmlyc3Q' })).map((g) => g.chainId)), a.signerRemove!(signed)),
   }
   const deps = { api, lib, removal, accountKey: `run-${++account}`, home: HOME, credential: 'Zmlyc3Q', beta: false, changed: () => undefined } as unknown as RunDeps
   const key = runKey(deps.accountKey, HOME)
@@ -101,6 +115,8 @@ function world(now: Answers = {}, networks?: () => SignerNetworks | Promise<Sign
     calls,
     kept,
     wanted,
+    sentWith,
+    by,
     reads: () => reads,
     add: (how: Parameters<typeof startAdd>[1], n?: SignerNetworks) => (n && (said = n), startAdd(deps, how, n)),
     remove: (n: SignerNetworks) => ((said = n), startRemoval(deps, WALLET, 'wallet', n)),
@@ -761,5 +777,221 @@ describe('no dead end', () => {
     store.set(name, JSON.stringify({ ...JSON.parse(mine), page: 'another tab', sent: true }))
     await w.go()
     expect(w.record()).toMatchObject([{ page: 'another tab', sent: true }])
+  })
+})
+
+// Spec 024 (otto/mamoru#676): Base's approval is signed and not sent until the others are signed too; then one wait for all of them.
+describe('#676: every network approved in a row', () => {
+  const signer = { address: NEW, kind: 'passkey', onBase: true } as const
+  const ready = nets({ 143: 'in-sync', 1: 'in-sync' })
+  /** What the networks answer, look by look; the last one stays. */
+  const looks = (...states: Record<number, string>[]) => () => nets(states.length > 1 ? states.shift()! : states[0]!, signer)
+  const said = (w: ReturnType<typeof world>) => w.calls.filter((c) => /sign|approve|send|ask/.test(c))
+  /** Up to the approval on Base, given. */
+  const toBase = async (w: ReturnType<typeof world>, n = ready) => {
+    w.add('passkey', n)
+    for (let i = 0; i < 3; i++) await w.go()
+  }
+
+  test('one tap for each network with no wait between them, everything sent once, and the Worker does the rest', async () => {
+    let landed = () => {}
+    // Read while Base confirms, then what the Worker does with what it was given.
+    const w = world({ 'approve 8453': (signed) => (signed(), new Promise((r) => (landed = () => r({ state: 'done', next: [143, 1] })))) }, looks({ 143: 'behind', 1: 'behind' }, { 143: 'behind', 1: 'behind' }, { 143: 'pending', 1: 'behind' }, { 143: 'in-sync', 1: 'pending' }, { 143: 'in-sync', 1: 'in-sync' }), [143, 1])
+    await toBase(w)
+    // Signed on Base and nothing sent: the next line is ready to be approved at once.
+    expect([w.lines().slice(2), buttonOf(w.run()), said(w)]).toEqual([['8453 given', '143 now', '1 next'], 'Approve with passkey', []])
+    await w.go()
+    expect([w.lines().slice(2), said(w)]).toEqual([['8453 given', '143 given', '1 now'], ['sign 143']])
+    await w.go()
+    expect([w.lines().slice(2), w.hint()]).toEqual([['8453 waiting', '143 given', '1 given'], 'Base is confirming it, then Mamoru sends it to Monad and Ethereum. Nothing else to approve.'])
+    expect([w.sentWith, w.by, w.wanted]).toEqual([[[143, 1]], ['Zmlyc3Q', 'Zmlyc3Q'], Array(2).fill({ op: 'add', owner: NEW })])
+    wait.every = 30
+    landed()
+    await tick()
+    // Never that Monad has it, nor that this can be closed: nobody said so.
+    expect([w.lines().slice(2), w.hint()]).toEqual([['8453 done', '143 waiting', '1 given'], 'Mamoru is sending it to Monad. Nothing to approve.'])
+    await new Promise((r) => setTimeout(r, 250))
+    expect([w.run().at, runEnd(w.run()), store.size]).toEqual(['end', 'Passkey added on Base, Monad and Ethereum.', 0])
+    // No network was asked to prepare anything, and nothing more was signed or sent.
+    expect(said(w)).toEqual(['sign 143', 'sign 1', 'approve 8453'])
+  })
+
+  test('a removal goes the same way', async () => {
+    const w = world({ 'approve 8453': (signed) => (signed(), { state: 'done', next: [143] }) }, () => nets({ 143: 'in-sync' }), [143])
+    w.remove(nets({ 143: 'in-sync' }))
+    await tick()
+    await w.go()
+    expect([w.lines(), said(w)]).toEqual([['8453 given', '143 now'], []])
+    // Closed there: nothing was sent, so nothing of it is kept.
+    leaveRun(w.key, 'signers')
+    expect([!w.run(), w.record()]).toEqual([true, []])
+    w.remove(nets({ 143: 'in-sync' }))
+    await tick()
+    for (let i = 0; i < 2; i++) await w.go()
+    await tick()
+    expect([runEnd(w.run()), w.sentWith, w.wanted.at(-1)]).toEqual(['Signer removed on Base and Monad.', [[143]], { op: 'remove', owner: WALLET }])
+  })
+
+  test('the prompt of the second one closed: the same line, nothing sent, and the next tap goes on', async () => {
+    let times = 0
+    const w = world({ 'sign 143': () => { if (!times++) throw closed() } }, undefined, [143])
+    await toBase(w, nets({ 143: 'in-sync' }))
+    await w.go()
+    expect([w.run().at, w.run().error, buttonOf(w.run()), w.sentWith]).toEqual([143, runCopy.notSent, 'Approve with passkey', []])
+    // Closed and opened in between: the same line.
+    leaveRun(w.key, 'panel')
+    openRun(w.key)
+    await w.go()
+    expect(w.sentWith).toEqual([[143]])
+  })
+
+  test('they expired in between: from Base again, and what was signed before is not used', async () => {
+    let times = 0
+    const w = world({ 'sign 1': () => { if (!times++) throw new Error(EXPIRED) } }, undefined, [143, 1])
+    await toBase(w)
+    await w.go()
+    await w.go()
+    expect([w.run().at, w.run().error, w.run().given, w.sentWith]).toEqual(['confirm', runCopy.confirmExpired, [], []])
+    for (let i = 0; i < 4; i++) await w.go()
+    expect([w.sentWith, w.calls.filter((c) => c === 'approve 8453').length]).toEqual([[[143, 1]], 1])
+  })
+
+  test('a network that needs another passkey than the one that approved on Base is asked for after it, as before', async () => {
+    const w = world({}, undefined, [143], ['b3RoZXI'])
+    await toBase(w, nets({ 143: 'in-sync' }))
+    expect([w.lines().slice(2), w.sentWith, said(w)]).toEqual([['8453 done', '143 now'], [[]], ['approve 8453', 'ask 143']])
+  })
+
+  test('its lines are there before the first approval, with the networks not read yet', async () => {
+    const w = world({}, () => Promise.reject(new Error('down')), [143])
+    w.add('passkey')
+    for (let i = 0; i < 2; i++) await w.go()
+    expect(w.lines().slice(2)).toEqual(['8453 now', '143 next'])
+  })
+
+  test('refused on Base: nothing that was given with it is kept or used', async () => {
+    const w = world({ 'approve 8453': (signed) => { signed(); throw refused('PREPARE_NOT_FOUND') } }, undefined, [143])
+    await toBase(w, nets({ 143: 'in-sync' }))
+    await w.go()
+    expect([w.run().at, w.run().given, w.record().map((k) => k.next)]).toEqual([BASE, [], [undefined]])
+  })
+
+  test('no answer from Base (the phone slept): the change is found there, and what the Worker did not send goes from here, with no prompt', async () => {
+    wait.handed = 0
+    let there = () => {}
+    const w = world({ 'approve 8453': (signed) => { signed(); throw new TypeError('Load failed') }, owners: () => new Promise((r) => (there = () => r(undefined))) }, looks({ 143: 'behind', 1: 'behind' }), [143, 1])
+    await toBase(w)
+    await w.go()
+    await w.go()
+    expect(w.record().map((k) => (k.next as Given[] | undefined)?.map((g) => g.chainId))).toEqual([[143, 1]])
+    there()
+    await tick(30)
+    expect([w.run().at, said(w)]).toEqual(['end', ['sign 143', 'sign 1', 'approve 8453', 'ask 143', 'send 143', 'ask 1', 'send 1']])
+    expect(store.size).toBe(0)
+  })
+
+  test('the page reloaded after the approvals: what is left goes from the copy, and each one leaves it once its network has it', async () => {
+    let hold = () => {}
+    const w = world({ 'ask 1': () => new Promise((r) => (hold = () => r(undefined))) }, () => nets({ 143: 'behind', 1: 'behind' }, signer))
+    const next = [143, 1].map((c) => ({ chainId: c, safeTxHash: `0x${c}` }))
+    const key = `mamoru.signerRun.${w.deps.accountKey}.t1`
+    store.set(key, JSON.stringify({ op: 'add', kind: 'passkey', who: NEW, since: Date.now(), page: 'before', sent: true, next }))
+    expect(resumeRun(w.deps, nets({ 143: 'behind', 1: 'behind' }, signer), null)).toBe(true)
+    await tick()
+    expect([said(w), w.lines().slice(2)]).toEqual([['ask 143', 'send 143', 'ask 1'], ['8453 done', '143 done', '1 waiting']])
+    expect((JSON.parse(store.get(key)!) as { next: Given[] }).next.map((g) => g.chainId)).toEqual([1])
+    hold()
+    await tick()
+    expect([w.run().at, said(w).at(-1), store.size]).toEqual(['end', 'send 1', 0])
+  })
+
+  test('that Safe moved in between: the copy is not sent, and the new approval is asked for with its reason', async () => {
+    wait.handed = 0
+    const w = world({ 'ask 143': () => ({ state: 'sign', follow: { chainId: 143, network: 'x', prepared: { ...prepared(143), safeTxHash: '0xother' } } }) }, looks({ 143: 'behind' }), [143])
+    await toBase(w, nets({ 143: 'in-sync' }))
+    await w.go()
+    await tick()
+    expect([w.run().at, w.run().doing, w.run().error, buttonOf(w.run()), w.run().given]).toEqual([143, 'tap', runCopy.changed('Monad'), 'Approve with passkey', []])
+    expect(w.calls).not.toContain('send 143')
+    await w.go()
+    expect([w.run().at, w.calls.filter((c) => c === 'approve 143')]).toEqual(['end', ['approve 143']])
+  })
+
+  test('the copy refused: it is not used again, and the reason is beside the new approval; busy, the same one goes when the person asks', async () => {
+    wait.handed = 0
+    const w = world({ 'send 143': () => { throw refused('BAD_SIGNATURE', 'It was refused.') } }, looks({ 143: 'behind' }), [143])
+    await toBase(w, nets({ 143: 'in-sync' }))
+    await w.go()
+    await tick(20)
+    expect([w.run().error, buttonOf(w.run()), w.calls.filter((c) => c === 'send 143').length]).toEqual(['It was refused.', 'Approve with passkey', 1])
+    let times = 0
+    const v = world({ 'send 143': () => { if (!times++) throw new ApiRequestError(503, { error: 'Busy.', code: 'OPERATOR_BUSY' }) } }, looks({ 143: 'behind' }), [143])
+    await toBase(v, nets({ 143: 'in-sync' }))
+    await v.go()
+    await tick(20)
+    expect([v.run().error, buttonOf(v.run())]).toEqual(['Busy.', 'Try again'])
+    await v.go()
+    await tick()
+    expect([v.run().at, said(v).filter((c) => c.startsWith('sign'))]).toEqual(['end', ['sign 143']])
+  })
+
+  test('the copy never arrives: it goes once by itself, and then once for each tap, with no prompt', async () => {
+    wait.handed = 0
+    let down = true
+    const w = world({ 'send 143': () => { if (down) throw new TypeError('Load failed') } }, looks({ 143: 'behind' }), [143])
+    await toBase(w, nets({ 143: 'in-sync' }))
+    await w.go()
+    await tick(30)
+    const sends = () => w.calls.filter((c) => c === 'send 143').length
+    expect([sends(), w.run().doing, w.run().error, buttonOf(w.run())]).toEqual([1, 'tap', runCopy.again('Monad'), 'Try again'])
+    await w.go()
+    await tick(30)
+    expect([sends(), w.run().doing]).toEqual([2, 'tap'])
+    down = false
+    await w.go()
+    await tick()
+    expect([w.run().at, sends(), w.calls.filter((c) => c.startsWith('sign')).length]).toEqual(['end', 3, 1])
+  })
+
+  test('sent by the Worker and nobody says that it arrived: the line says that it is looked for, and never that it can be closed', async () => {
+    Object.assign(wait, { every: 3, handed: 15 })
+    const w = world({ 'approve 8453': (signed) => (signed(), { state: 'done', next: [143] }) }, looks({ 143: 'behind' }, { 143: 'pending' }), [143])
+    await toBase(w, nets({ 143: 'in-sync' }))
+    await w.go()
+    const heard = new Set<string | undefined>()
+    for (let i = 0; i < 12; i++) {
+      heard.add(w.hint())
+      await new Promise((r) => setTimeout(r, 4))
+    }
+    expect([...heard]).toEqual(['Mamoru is sending it to Monad. Nothing to approve.', 'Mamoru is checking whether it reached Monad.'])
+    expect(said(w)).toEqual(['sign 143', 'approve 8453'])
+  })
+
+  test('the same on a network that is looked at after the time of the Worker, or after a reload; sent from here and taken, it says so', async () => {
+    Object.assign(wait, { handed: 0, every: 20 })
+    let answer: () => unknown = () => { throw new Error(FOLLOW_PENDING) }
+    const w = world({ 'ask 143': () => answer(), 'send 143': () => ({ state: 'pending' }) }, looks({ 143: 'pending' }), [143])
+    await toBase(w, nets({ 143: 'in-sync' }))
+    await w.go()
+    await tick(5)
+    // One look with no wait before it; the next one is on its way.
+    expect([w.run().doing, w.hint()]).toEqual(['network', 'Mamoru is checking whether it reached Monad.'])
+    // It did not arrive: the same approval goes from here, and the operator has it.
+    let asked = 0
+    answer = () => { if (asked++) throw new Error(FOLLOW_PENDING) }
+    await new Promise((r) => setTimeout(r, 50))
+    expect([w.calls.filter((c) => c === 'send 143').length, w.hint()]).toEqual([1, 'Monad is confirming it. You can close this.'])
+  })
+
+  test('before another change is approved, nothing given for an earlier one is left in this browser', async () => {
+    const w = world({}, undefined, [])
+    const key = `mamoru.signerRun.${w.deps.accountKey}.old`
+    store.set(key, JSON.stringify({ op: 'add', kind: 'wallet', who: WALLET, since: Date.now(), page: 'before', sent: true, next: [{ chainId: 143, safeTxHash: '0x143' }] }))
+    w.remove(nets({}))
+    await tick()
+    expect((JSON.parse(store.get(key)!) as { next: Given[] }).next).toHaveLength(1)
+    press(w.deps)
+    expect((JSON.parse(store.get(key)!) as { next: Given[] }).next).toEqual([])
+    await tick()
   })
 })

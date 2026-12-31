@@ -2,11 +2,13 @@
 // passkey prompts of the browser. `<chains>`: the other networks it has a Safe on ("143", "143,1", or nothing). It is kept
 // for the tab, so a reload finds the account as it left it. &net=<ms>: how long a network takes to confirm (default 1200). &read=<ms>:
 // how long Mamoru takes to look at another network (default 400).
+// &apart: the approvals of the other networks do not come with the one on Base (a Worker from before otto/mamoru#676). &cut: the
+// Worker is stopped before it sends them. &moved=<chain>: that Safe runs something else while Base confirms.
 // &refuse=<chain>: the first approval there is refused. &quiet=<chain>: its first approval gets no answer, and lands later.
 import type { GuardianStatusJson } from '@mamoru/account/guardian'
 import type { Address } from '@mamoru/domain'
 import { ApiRequestError, type ApiClient } from '../api/client.ts'
-import type { BackupToSign } from '../lib/account-security.ts'
+import type { BackupToSign, SentWithBase } from '../lib/account-security.ts'
 import { FIXTURE_ADDRESS } from './empty-account.ts'
 
 const BASE = 8453
@@ -16,7 +18,7 @@ const FIRST = '0x94a4f6affbd8975951142c3999aeab7ecee555c2'
 const NETWORK: Record<number, string> = { 143: 'Monad', 1: 'Ethereum' }
 
 type World = {
-  safes: Record<number, { owners: string[]; nonce: number; open?: string }>
+  safes: Record<number, { owners: string[]; nonce: number; open?: string; sending?: string }>
   signer: { address: string; kind: 'wallet' | 'passkey' } | null
   removed: string | null
   /** The credentials of the second passkeys the Worker has recorded, by owner. */
@@ -55,9 +57,10 @@ type Stands = { state: 'none' } | { state: 'in-sync' } | { state: 'behind'; adds
 
 async function prepare(chainId: number, owner: string, op: 'add' | 'remove'): Promise<BackupToSign> {
   const [{ addOwnerTx, ownersAfterAdd, ownersAfterRemove, prevOwnerOf, removeOwnerTx, safeTxHashOf }, { getAddress }] = await Promise.all([import('@mamoru/account/backup-owner'), import('viem')])
-  const at = getAddress(chainId === 143 ? MONAD_SAFE : FIXTURE_ADDRESS.toLowerCase()) as Address
+  const safeOn = (c: number) => getAddress(c === 143 ? MONAD_SAFE : FIXTURE_ADDRESS.toLowerCase()) as Address
   const who = getAddress(owner) as Address
-  return change((w) => {
+  const build = (w: World, chainId: number): BackupToSign => {
+    const at = safeOn(chainId)
     const s = w.safes[chainId]!
     const owners = s.owners.map((o) => getAddress(o) as Address)
     const prev = prevOwnerOf(owners, who)
@@ -75,7 +78,33 @@ async function prepare(chainId: number, owner: string, op: 'add' | 'remove'): Pr
       expiresAt: new Date(Date.now() + 300_000).toISOString(),
       ...(op === 'remove' ? { op, prev: prev! } : {}),
     }
+  }
+  return change((w) => {
+    const p = build(w, chainId)
+    if (chainId !== BASE || query().has('apart')) return p
+    const next = othersOf(w).map((c) => {
+      const { prepareId: _, ...prepared } = build(w, c)
+      return { chainId: c, network: NETWORK[c]!, prepared }
+    })
+    return next.length ? { ...p, next } : p
   })
+}
+const othersOf = (w: World): number[] => Object.keys(w.safes).map(Number).filter((c) => c !== BASE).sort((a, b) => b - a)
+
+/** The change on Base, and then the Worker: what was approved with it goes to each network, and the page only looks. */
+async function onwards(next: SentWithBase[] | undefined, owner: string, op: 'add' | 'remove') {
+  const moved = Number(query().get('moved'))
+  if (moved) change((w) => w.safes[moved]!.nonce++)
+  const done = await run(BASE, owner, op)
+  if (!next?.length) return done
+  if (query().has('cut') || moved) return { ...done, next: next.map((n) => n.chainId) }
+  for (const { chainId } of next) {
+    void wait(Number(query().get('read') ?? 400)).then(() => {
+      change((w) => (w.safes[chainId]!.sending = owner.toLowerCase()))
+      return run(chainId, owner, op).finally(() => change((w) => delete w.safes[chainId]!.sending))
+    }).catch(() => {})
+  }
+  return { ...done, next: next.map((n) => n.chainId) }
 }
 
 /** An approved change of owners runs on `chainId` once the network confirmed it. */
@@ -146,9 +175,10 @@ export const signerWorld: Partial<ApiClient> = {
     })
     return prepare(BASE, proof.address, 'add')
   },
-  backupOwner: async () => {
-    note('approve 8453')
-    return run(BASE, load().signer!.address, 'add')
+  backupOwner: async (_, { next }) => {
+    note(['approve 8453', ...(next ?? []).map((n) => n.chainId)].join(' + '))
+    const { address } = load().signer!
+    return onwards(next, address, 'add')
   },
   recordSecondPasskey: async (_, { credentialId }) => {
     note('record')
@@ -161,11 +191,12 @@ export const signerWorld: Partial<ApiClient> = {
     note('networks')
     await wait(200)
     const w = load()
-    const networks = Object.keys(w.safes).map(Number).filter((c) => c !== BASE).sort((x, y) => y - x)
+    const networks = othersOf(w)
     return {
       signer: w.signer && { ...w.signer, onBase: w.safes[BASE]!.owners.includes(w.signer.address) },
       networks: networks.map((chainId) => {
         const s = stands(w, chainId)
+        if (w.safes[chainId]!.sending) return { chainId, state: 'pending' }
         return { chainId, state: s.state === 'none' ? 'unread' : s.state, ...('removes' in s ? { removes: s.removes } : 'adds' in s ? { adds: s.adds } : {}) }
       }),
     }
@@ -174,6 +205,7 @@ export const signerWorld: Partial<ApiClient> = {
     note(`follow ${chainId}`)
     await wait(Number(query().get('read') ?? 400))
     const s = stands(load(), chainId)
+    if (load().safes[chainId]?.sending) return { state: 'pending', chainId }
     if (s.state === 'none') return { state: 'none', chainId }
     if (s.state === 'in-sync') return { state: 'in-sync', chainId, owners: load().safes[chainId]!.owners as Address[] }
     const prepared = s.state === 'behind-remove' ? await prepare(chainId, s.removes, 'remove') : await prepare(chainId, s.adds, 'add')
@@ -195,5 +227,9 @@ export const signerWorld: Partial<ApiClient> = {
     change((w) => (w.removed = owner.toLowerCase()))
     return prepare(BASE, owner, 'remove')
   },
-  signerRemove: () => (note('approve 8453'), run(BASE, load().removed!, 'remove')),
+  signerRemove: async (_, { next }) => {
+    note(['approve 8453', ...(next ?? []).map((n) => n.chainId)].join(' + '))
+    const removed = load().removed!
+    return onwards(next, removed, 'remove')
+  },
 }

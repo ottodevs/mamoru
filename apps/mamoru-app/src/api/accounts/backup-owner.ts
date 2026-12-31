@@ -540,8 +540,8 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
         if (f.state !== 'sign' || !f.prepared) return said(`not sent, ${f.state ?? f.code ?? r.status}`)
         if (!approvesHash(n.clientDataJSON, f.prepared.safeTxHash)) return said('not sent, that Safe has another transaction to approve now')
         const s = await followApproved(c, row, n.chainId, { ...n, prepareId: f.prepared.prepareId })
-        const done = (await s.json()) as { state?: string; code?: string }
-        said(done.state ?? done.code ?? String(s.status))
+        const done = (await s.json()) as { state?: string; code?: string; unsure?: boolean }
+        said(done.unsure ? 'sent, and the operator did not answer' : (done.state ?? done.code ?? String(s.status)))
       } catch (e) {
         said(`failed, ${e instanceof Error ? e.message : String(e)}`)
       }

@@ -4,7 +4,7 @@ import { noteApproval, passkeyHint } from '../lib/passkey-sign.ts'
 import type { GuardianStatusJson } from '@mamoru/account/guardian'
 import { withBuiltTeam } from '@mamoru/account/team-safe/built'
 import type { BackupProof } from '@mamoru/account/backup-owner'
-import type { BackupChallenge, BackupDone, BackupToSign, FollowAnswer, FollowDone } from '../lib/account-security.ts'
+import type { BackupChallenge, BackupDone, BackupToSign, FollowAnswer, FollowDone, SentWithBase } from '../lib/account-security.ts'
 import type { GuardianToSign } from '../lib/guardian.ts'
 import type { RecoveryClient } from '../lib/recovery-flow.ts'
 import type {
@@ -182,7 +182,7 @@ export type ApiClient = {
   /** otto/mamoru#507: a backup owner (own wallet or second passkey) on the Base Safe: challenge, prepare, the passkey's submit. */
   backupOwnerChallenge(accountKey: string, body: { address: string; kind: 'wallet' | 'passkey' }): Promise<BackupChallenge>
   backupOwnerPrepare(accountKey: string, body: { nonce: string; proof: BackupProof }): Promise<BackupToSign>
-  backupOwner(accountKey: string, sig: OwnerSignature): Promise<BackupDone>
+  backupOwner(accountKey: string, sig: OwnerSignature & { next?: SentWithBase[] }): Promise<BackupDone>
   /** otto/mamoru#675: the account's other networks and what each still needs of the last signer change. It prepares nothing. */
   signerNetworks(accountKey: string): Promise<SignerNetworks>
   /** otto/mamoru#508: the same add on the account's other Safes (Monad design C, Ethereum), once Base has it. */
@@ -191,7 +191,7 @@ export type ApiClient = {
   /** otto/mamoru#512: the passkey cancels a recovery that waits. */
   /** otto/mamoru#594: remove a signer from the account (Base home first; the other Safes follow through backupOwnerFollow). */
   signerRemovePrepare(accountKey: string, body: { owner: string }): Promise<BackupToSign>
-  signerRemove(accountKey: string, sig: OwnerSignature): Promise<BackupDone>
+  signerRemove(accountKey: string, sig: OwnerSignature & { next?: SentWithBase[] }): Promise<BackupDone>
   guardianRemovePrepare(accountKey: string, body: { guardian: string }): Promise<GuardianToSign>
   guardianRemove(accountKey: string, sig: OwnerSignature): Promise<{ state: 'done'; status: GuardianStatusJson }>
   /** `module`: the recovery module of the request the owner was shown; absent when only its end is known, which the answer then says. */

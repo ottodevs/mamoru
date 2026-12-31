@@ -3,7 +3,7 @@
 // comes next. The run is lib/signer-run.ts; the Security panel and the signers list draw it with this.
 import { useEffect, useRef } from 'react'
 import { shortAddress } from '../lib/passkey.ts'
-import { isBusy, networkList, networkName, type SignerRun } from '../lib/signer-run.ts'
+import { BASE, givenFor, isBusy, networkList, networkName, type SignerRun } from '../lib/signer-run.ts'
 import '../approval-steps.css'
 
 export const stepsCopy = {
@@ -25,15 +25,19 @@ export const stepsCopy = {
   confirming: (network: string) => `${network} is confirming it. Nothing to approve.`,
   // The last approval was given and Mamoru has it: the rest needs nobody, with this open or closed.
   confirmingLast: (network: string) => `${network} is confirming it. You can close this.`,
+  // Spec 024: every approval was given with the one on Base, and Mamoru sends the others once Base has the change.
+  confirmingBase: (rest: string) => `Base is confirming it, then Mamoru sends it to ${rest}. Nothing else to approve.`,
+  sending: (network: string) => `Mamoru is sending it to ${network}. Nothing to approve.`,
   // It went out, and nobody said that it arrived.
   arriving: (network: string) => `Mamoru is checking whether it reached ${network}.`,
   buttons: { create: 'Create passkey', connect: 'Connect wallet', confirm: 'Confirm passkey', confirmWallet: 'Confirm in wallet', approve: 'Approve with passkey', again: 'Try again', check: 'Check again', finish: 'Finish', restart: 'Start again' },
-  states: { done: 'Done', now: 'Now', waiting: 'Waiting', next: 'Next' },
+  states: { done: 'Done', given: 'Approved', now: 'Now', waiting: 'Waiting', next: 'Next' },
   more: 'Mamoru could not read your other networks yet. Each one it finds is one more approval.',
   ends: { passkey: (on: string) => `Passkey added on ${on}.`, wallet: (on: string) => `Wallet added on ${on}.`, remove: (on: string) => `Signer removed on ${on}.` },
 }
 
-export type StepLine = { id: string; text: string; state: 'done' | 'now' | 'waiting' | 'next'; hint?: string }
+/** `given`: approved, and its network does not have it yet. */
+export type StepLine = { id: string; text: string; state: 'done' | 'given' | 'now' | 'waiting' | 'next'; hint?: string }
 
 export const runTitle = (run: SignerRun): string => (run.op === 'remove' ? stepsCopy.titles.remove(run.who ? shortAddress(run.who) : stepsCopy.aSigner) : stepsCopy.titles[run.kind])
 export const runEnd = (run: SignerRun): string => (run.op === 'remove' ? stepsCopy.ends.remove : stepsCopy.ends[run.kind])(networkList(run.chains))
@@ -45,9 +49,13 @@ const canClose = (run: SignerRun): boolean => !!run.taken && !run.then && !run.s
 function hintOf(run: SignerRun, credential: string | undefined): string {
   if (run.at === 'create' || run.at === 'confirm') return run.doing === 'ready' ? stepsCopy.checking : (run.at === 'create' ? stepsCopy.createHint : stepsCopy.confirmHint)[run.kind]
   const network = networkName(run.at as number)
-  if (run.doing === 'network') return (run.unsure ? stepsCopy.arriving : canClose(run) ? stepsCopy.confirmingLast : stepsCopy.confirming)(network)
+  if (run.doing === 'network') {
+    const rest = run.chains.filter((c) => c !== run.at && !run.done.includes(c))
+    if (!run.unsure && run.at === BASE && rest.length && rest.every((c) => givenFor(run, c))) return stepsCopy.confirmingBase(networkList(rest))
+    return (run.unsure ? stepsCopy.arriving : canClose(run) ? stepsCopy.confirmingLast : givenFor(run, run.at as number) ? stepsCopy.sending : stepsCopy.confirming)(network)
+  }
   if (run.doing === 'ready') return run.work.do === 'record' ? stepsCopy.saving : stepsCopy.preparing
-  const p = run.work.do === 'add' || (run.work.do === 'remove' && run.work.ready.kind === 'owner') ? run.work.ready.prepared : run.work.do === 'follow' ? run.work.follow.prepared : null
+  const p = run.work.do === 'add' || (run.work.do === 'remove' && run.work.ready.kind === 'owner') ? run.work.ready.prepared : run.work.do === 'follow' ? run.work.follow.prepared : run.work.do === 'next' ? run.work.next.prepared : null
   if (!p) return ''
   const can = 'credentialIds' in p ? p.credentialIds : undefined
   return can?.length && (!credential || !can.includes(credential)) ? stepsCopy.approveOther : stepsCopy.approveHint
@@ -58,11 +66,12 @@ export function linesOf(run: SignerRun, credential?: string): StepLine[] {
   const all = [...(run.short ? [] : (['create', 'confirm'] as const)), ...run.chains]
   const at = run.at === 'end' ? all.length : all.indexOf(run.at)
   // A network is done when it said so, whatever its place in the list.
+  const isGiven = (id: (typeof all)[number]) => typeof id === 'number' && (!!givenFor(run, id) || (id === BASE && run.work.do === 'next'))
   const isDone = (id: (typeof all)[number], i: number) => (typeof id === 'number' ? run.at === 'end' || (run.done.includes(id) && id !== run.at) : i < at)
   return all.map((id, i) => {
     // Which wallet it is, said before anything is approved for it.
     const text = typeof id === 'number' ? stepsCopy.approve(networkName(id)) : stepsCopy[id][run.kind] + (id === 'create' && run.kind === 'wallet' && run.who ? ` ${shortAddress(run.who)}` : '')
-    const state = isDone(id, i) ? 'done' : i !== at ? 'next' : run.doing === 'ready' || run.doing === 'network' ? 'waiting' : 'now'
+    const state = isDone(id, i) ? 'done' : i !== at ? (isGiven(id) ? 'given' : 'next') : run.doing === 'ready' || run.doing === 'network' ? 'waiting' : 'now'
     const hint = i === at ? hintOf(run, credential) : ''
     return { id: String(id), text, state, ...(hint ? { hint } : {}) }
   })
@@ -80,6 +89,7 @@ export function buttonOf(run: SignerRun): string {
       return b.confirm
     case 'add':
     case 'remove':
+    case 'next':
     case 'follow':
       return b.approve
     case 'record':
@@ -98,7 +108,7 @@ export function buttonOf(run: SignerRun): string {
 
 const Mark = ({ state }: { state: StepLine['state'] }) => (
   <svg className="aps-mark" width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" aria-hidden="true">
-    {state === 'done' ? (
+    {state === 'done' || state === 'given' ? (
       <path d="M4.5 10.6l3.6 3.6 7.4-8.6" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
     ) : state === 'now' ? (
       <circle cx="10" cy="10" r="5.5" fill="currentColor" stroke="none" />
