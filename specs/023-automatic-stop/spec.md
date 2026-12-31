@@ -192,8 +192,8 @@ It uses the sessions already signed: it only asks for less of what the policy al
   - What it does not make: one pool that moves without the other, a stable token off its price, a reorg, and a position that is moved.
     Those have tests by hand only.
   - There are two kinds. Most have anything in any order. The others have few movements between two reads, and one of them unseen and
-    about as large as what SP-06 lets through: a fault at the edge of the 0.5 % took the first kind half a million histories, and the
-    second 5,000.
+    about as large as what SP-06 lets through: a fault at the edge of the 0.5 % showed once in 310,000 histories of the first kind,
+    and once in the first 5,000 of the second.
   - A short run of both goes with the tests. The long one is by hand, as `stop-oracle.run.ts` says.
 
 ## Decisions
