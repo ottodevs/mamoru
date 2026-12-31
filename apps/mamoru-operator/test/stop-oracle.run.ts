@@ -17,7 +17,7 @@ for (let seed = first; seed < first + many; seed++) {
     if (found.get('oracle')!.length <= show) console.log(`seed ${seed}: ${e instanceof Error ? e.stack : e}`)
   }
 }
-console.log(`${many} histories from ${first}, ${seen.counted} reads that counted, ${seen.zeros} with a true share of 0, ${seen.locked} of them out for good, ${seen.kept} where it kept a share after movements that hid each other, ${seen.bought} where it bought; ${((Date.now() - t0) / 1000).toFixed(0)} s`)
+console.log(`${many} histories from ${first}, ${seen.counted} reads that counted, ${seen.zeros} with a true share of 0, ${seen.locked} of them out for good, ${seen.kept} where it kept a share after movements that hid each other, ${seen.bought} where it bought, ${seen.gained} where it bought for a gain within the slack; ${((Date.now() - t0) / 1000).toFixed(0)} s`)
 console.log(`under the truth by at most ${(seen.under * 100).toFixed(3)}% of the high, over it by at most ${(seen.over * 100).toFixed(3)}%`)
 for (const [rule, seeds] of found) {
   console.log(`\n${rule}: ${seeds.length} (${seeds.slice(0, 12).join(', ')})`)

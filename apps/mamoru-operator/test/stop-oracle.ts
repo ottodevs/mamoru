@@ -55,8 +55,8 @@ export type Failure = { rule: Rule; said: string; step: number }
  * of 0 it kept one, or bought, after an interval in which two movements that nobody told it of hid each other (`hides`): the one thing
  * the rule of zero does not ask, because no read shows it.
  */
-export type Seen = { counted: number; zeros: number; locked: number; kept: number; bought: number; under: number; over: number }
-export const NONE: Seen = { counted: 0, zeros: 0, locked: 0, kept: 0, bought: 0, under: 0, over: 0 }
+export type Seen = { counted: number; zeros: number; locked: number; kept: number; bought: number; gained: number; under: number; over: number }
+export const NONE: Seen = { counted: 0, zeros: 0, locked: 0, kept: 0, bought: 0, gained: 0, under: 0, over: 0 }
 
 const [FLOOR, TIMES, WEIGHT, FULL] = [0.85, 2, 0.5, 6000]
 const DUST = 0.1
@@ -143,12 +143,15 @@ export async function play(h: History, seen: Seen = { ...NONE }, ignore: readonl
   }
   const volatile = (x: Holds, d: number) => UNIT.weth * x.weth * 1.0001 ** d + UNIT.each * x.each * wide(d)
   const cashOf = (x: Holds) => x.vault + Math.max(0, x.usdc - x.tagged)
-  const worth = (x: Holds, d = ticks) => cashOf(x) + x.owed + (usdtPriced ? x.usdt * USDT : 0) + volatile(x, d)
+  /** `priced`: whether USDT had a price at that moment. */
+  const worth = (x: Holds & { priced?: boolean }, d = ticks) => cashOf(x) + x.owed + ((x.priced ?? usdtPriced) ? x.usdt * USDT : 0) + volatile(x, d)
 
   // The truth of the interval since the last read that counted: what the prices did in the true order, what the account held on the way.
-  let gap = { rho: 1, plain: 1, from: ticks, was: worth(holds), held: [{ ...holds }], seen: 0, ins: 0, outs: 0, turn: 0, known: usdtPriced, paid: 0, bought: 0, sold: 0, cost: 0, untold: 0 }
+  let gap = { rho: 1, plain: 1, from: ticks, was: worth(holds), held: [{ ...holds, priced: usdtPriced }], seen: 0, ins: 0, outs: 0, turn: 0, known: usdtPriced, paid: 0, bought: 0, sold: 0, cost: 0, engine: false, untold: 0, secret: [] as number[] }
   let states: State[] = []
   let exact: State | null = null
+  /** The truth, and what SP-06 takes for a gain in it: money that nobody told, up to the slack, and what a swap cost. */
+  let most: State[] = []
   let empty = false
   let average = { tick: 0, from: 0, at: 0, up: 0 }
   let rearm: number | null = null
@@ -156,21 +159,25 @@ export async function play(h: History, seen: Seen = { ...NONE }, ignore: readonl
   let last = { block: -1, time: 0, counted: false }
   let [cursor, n] = [0, 0]
   let blur = false
+  /** Since a restart there was no review yet: nothing trades. */
+  let restarted = false
   const waiting: { row: StoredOp; usdc: number; block: number }[] = []
-  const came: { usdc: number; block: number; tx: string; gift?: true }[] = []
-  const early = new Map<number, number>()
+  /** `at`: in which of `gap.held` it is first; a gift is one that no operation of the account brought. */
+  const came: { usdc: number; block: number; tx: string; gift?: true; at?: number }[] = []
+  const early = new Map<number, (typeof came)[number]>()
   /** The harvests known to be savings, by their own block. */
   const tags: { block: number; usdc: number }[] = []
   /** The last read that held less than those: what the books had by then is all they will ever have of it. */
   let cut = -1
 
   const flow = (change: Partial<Holds>) => {
-    const before = worth(holds)
+    // At the prices there are and at those of the last read, whichever says more.
+    const before = [worth(holds), worth(holds, gap.from)]
     holds = { ...holds, ...change }
-    const by = worth(holds) - before
-    if (by > 0) gap.ins += by
-    else gap.outs -= by
-    gap.held.push({ ...holds })
+    const by = [worth(holds) - before[0]!, worth(holds, gap.from) - before[1]!]
+    gap.ins += Math.max(0, ...by)
+    gap.outs += Math.max(0, ...by.map((x) => -x))
+    gap.held.push({ ...holds, priced: usdtPriced })
   }
   /** The operator writes an operation as it happens, whatever the stop does. */
   const row = (x: Partial<StoredOp>) => {
@@ -187,7 +194,7 @@ export async function play(h: History, seen: Seen = { ...NONE }, ignore: readonl
     const [usdc, weth] = [String(Math.round(Math.abs(buys) * 1e6)), String(w.seen({ weth: Math.abs(buys) / p }).balances.WETH)]
     return buys > 0 ? { tokenIn: 'USDC', tokenOut: 'WETH', amountIn: usdc, amountOut: weth } : { tokenIn: 'WETH', tokenOut: 'USDC', amountIn: weth, amountOut: usdc }
   }
-  const pay = (usdc: number, how: 'seen' | 'early' | 'unseen') => how !== 'unseen' && came.push({ usdc, block: w.block, tx: `0xdd${++n}`, gift: true })
+  const pay = (usdc: number, how: 'seen' | 'early' | 'unseen') => how !== 'unseen' && came.push({ usdc, block: w.block, tx: `0xdd${++n}`, gift: true, at: gap.held.length })
   const fall = (d: number) => {
     // One way in an interval, once something moved in it: what comes back is not seen by any read (SP-06, in the limits).
     if (gap.turn > 0 && gap.held.length > gap.turn && (ticks - gap.from) * d < 0) return
@@ -235,8 +242,10 @@ export async function play(h: History, seen: Seen = { ...NONE }, ignore: readonl
           if (Math.abs(b) < 19_999) fall(b - ticks)
         }
         if (s.do === 'in') {
-          const usdc = early.get(i) ?? s.part * Math.max(value, 100)
-          if (s.how === 'unseen') gap.untold++
+          const known = early.get(i)
+          const usdc = known?.usdc ?? s.part * Math.max(value, 100)
+          if (known) known.at = gap.held.length
+          if (s.how === 'unseen') gap.untold++, gap.secret.push(gap.held.length)
           else gap.seen += usdc
           if (!early.has(i)) pay(usdc, s.how === 'early' ? 'seen' : s.how)
           flow({ usdc: holds.usdc + usdc })
@@ -244,6 +253,7 @@ export async function play(h: History, seen: Seen = { ...NONE }, ignore: readonl
         if (s.do === 'token') {
           const usdc = s.part * Math.max(value, 100)
           gap.untold++
+          gap.secret.push(gap.held.length)
           flow({ weth: holds.weth + usdc / p })
         }
         if (s.do === 'out') {
@@ -274,7 +284,7 @@ export async function play(h: History, seen: Seen = { ...NONE }, ignore: readonl
           const target = s.part === 'share' ? (value * WEIGHT * share) / 10_000 - volatile(holds, ticks) : s.part * value
           const cash = cashOf(holds)
           const buys = Math.max(-holds.weth * p, Math.min(target, cash * 0.99))
-          if (Math.abs(buys) > 0.5 && (s.who === 'other' || (s.who === 'engine' ? first : !last.counted && buys < 0))) {
+          if (Math.abs(buys) > 0.5 && (s.who === 'other' || (!restarted && (s.who === 'engine' ? first : !last.counted && buys < 0)))) {
             const cost = Math.min(Math.abs(buys) * s.cost, Math.max(0, cash - Math.max(0, buys)))
             const out = Math.max(0, buys) + cost
             const next = { ...holds, weth: holds.weth + buys / p, vault: holds.vault - Math.min(holds.vault, out), usdc: holds.usdc - (out - Math.min(holds.vault, out)) + Math.max(0, -buys) }
@@ -283,6 +293,7 @@ export async function play(h: History, seen: Seen = { ...NONE }, ignore: readonl
               gap.bought += Math.max(0, buys) / p
               gap.sold -= Math.min(0, buys) / p
               gap.cost += cost
+              gap.engine = true
               if (s.late) gap.untold++, waiting.push({ row: o, usdc: 0, block: w.block })
               // What a sale pays the Safe is a transfer of USDC too.
               if (buys < 0) came.push({ usdc: -buys, block: w.block, tx: o.txHash ?? `0xee${n}` })
@@ -300,6 +311,7 @@ export async function play(h: History, seen: Seen = { ...NONE }, ignore: readonl
           if (s.late) waiting.push({ row: Object.assign(o, { want: fees(usdc) }), usdc, block: w.block })
           else tags.push({ block: w.block, usdc })
           if (s.late) gap.untold++
+          gap.engine = true
           flow({ usdc: holds.usdc + usdc, owed: holds.owed - usdc, tagged: holds.tagged + (s.late ? 0 : usdc) })
         }
         if (s.do === 'receipt') {
@@ -325,19 +337,22 @@ export async function play(h: History, seen: Seen = { ...NONE }, ignore: readonl
           flow(holds.vault > 0 ? { vault: holds.vault + gain } : { owed: holds.owed + gain })
         }
         if (s.do === 'usdt') {
-          const x = s.back ? holds.usdt : cashOf(holds)
+          const x = s.back ? holds.usdt : cashOf(holds) - Math.min(1e-5, holds.usdc - Math.min(holds.tagged, holds.usdc))
           // Out to a token with no price and back in one interval: nothing left the account, and nothing says it did.
           if (x > 0 && !(s.back && !usdtPriced && gap.held[0]!.usdt === 0)) {
             gap.untold++
-            flow(s.back ? { usdt: 0, usdc: holds.usdc + x * USDT } : { usdt: holds.usdt + x / USDT, vault: 0, usdc: Math.min(holds.tagged, holds.usdc) })
+            // With no price it was in no value: that is money nobody told.
+            if (s.back && !usdtPriced) gap.secret.push(gap.held.length)
+            flow(s.back ? { usdt: 0, usdc: holds.usdc + x * USDT } : { usdt: holds.usdt + x / USDT, vault: 0, usdc: Math.min(holds.tagged + 1e-5, holds.usdc) })
           }
         }
         // What went out to it in this interval has not left by any price there was: it waits for the next one.
         if (s.do === 'twap' && !usdtPriced && (holds.usdt === 0 || gap.held[0]!.usdt > 0)) {
           usdtPriced = true
-          if (holds.usdt > 0) (gap.ins += holds.usdt * USDT), gap.untold++, gap.held.push({ ...holds })
+          if (holds.usdt > 0) (gap.ins += holds.usdt * USDT), gap.untold++, gap.held.push({ ...holds, priced: true })
         }
         if (s.do === 'crash' && w.disk.file && JSON.parse(w.disk.file).accounts) {
+          restarted = true
           const { ops, savingsCuts } = w.acc
           w.crash()
           Object.assign(w.acc, { ops, ...(savingsCuts ? { savingsCuts } : {}) })
@@ -354,8 +369,8 @@ export async function play(h: History, seen: Seen = { ...NONE }, ignore: readonl
       for (let i = end + 1; i < h.steps.length && h.steps[i]!.do !== 'read'; i++) {
         const s = h.steps[i]!
         if (s.do !== 'in' || s.how !== 'early') continue
-        early.set(i, s.part * Math.max(worth(holds), 100))
-        came.push({ usdc: early.get(i)!, block: w.block + 1, tx: `0xdd${++n}`, gift: true })
+        early.set(i, { usdc: s.part * Math.max(worth(holds), 100), block: w.block + 1, tx: `0xdd${++n}`, gift: true })
+        came.push(early.get(i)!)
         break
       }
       // An older block than the last one read, from a provider that lags.
@@ -387,9 +402,10 @@ export async function play(h: History, seen: Seen = { ...NONE }, ignore: readonl
         }
       }
       if (behind) w.later(behind, behind * 2)
+      restarted = false
       if (thrown && read.how !== 'throws' && !w.disk.fails) return fails('throws', end, thrown)
       // A log is read until its block is safe. One that only a read that did not count saw is a deposit nobody told the book of.
-      if (r && r.stop !== null) for (const d of came) if (d.gift && d.block > before && d.block <= cursor) (gap.seen -= d.usdc), gap.untold++
+      if (r && r.stop !== null) for (const d of came) if (d.gift && d.block > before && d.block <= cursor) (gap.seen -= d.usdc), gap.untold++, gap.secret.push(d.at ?? 0)
       if (r) for (const d of came) if (d.block <= w.block - 150) cursor = Math.max(cursor, d.block)
       // The savings books never hold more than the Safe did, of what they had at the block of this read.
       const since = tags.reduce((t, x) => t + (x.block > w.block - behind ? x.usdc : 0), 0)
@@ -437,11 +453,12 @@ export async function play(h: History, seen: Seen = { ...NONE }, ignore: readonl
         exact = START(now)
         blur = false
         states = [exact]
+        most = [exact]
       } else {
         // Every order there can have been. What the prices did to what it held at some moment, over the least there was of the account in
         // a fall and over the most in a rise, is the lower end. The truth is the upper one.
-        // Raw units, and one satoshi of a position in cbBTC.
-        const unit = h.each > 0 ? 2e-3 : 4e-6
+        // Raw units, and one satoshi of a position in cbBTC at each end, at the price there is.
+        const unit = h.each > 0 ? 2e-3 * Math.max(1, 1.0001 ** Math.max(ticks, gap.from)) : 4e-6
         const g = gap
         const waysOf = () => g.held.map((x) => (worth(x, g.from) > DUST ? worth(x, ticks) / worth(x, g.from) : 1))
         /**
@@ -449,22 +466,30 @@ export async function play(h: History, seen: Seen = { ...NONE }, ignore: readonl
          * and what is known to have come in. `hides`: at some moment they took more of the account than any of that says, which takes a
          * movement that nobody told and another one beside it.
          */
-        const at = (x: Holds) => ({ v: volatile(x, g.from), all: volatile(x, g.from) + (g.known ? x.usdt * USDT : 0), by: volatile(x, ticks) - volatile(x, g.from), cash: cashOf(x) + x.owed })
+        const at = (x: Holds) => ({ v: volatile(x, g.from), by: volatile(x, ticks) - volatile(x, g.from), calm: cashOf(x) + x.owed + (g.known ? x.usdt * USDT : 0) })
         /** What the engine traded on what it held at the last read: with all it bought, and without all it sold, both in WETH. */
         const swapped = () => {
           const [a, p, q] = [at(g.held[0]!), UNIT.weth * 1.0001 ** g.from, UNIT.weth * 1.0001 ** ticks]
-          const by = (weth: number) => ({ v: a.v + weth * p, all: a.all + weth * p, by: a.by + weth * (q - p), cash: a.cash - weth * p })
-          return [by(g.bought), g.sold * p < a.v ? by(-g.sold) : { v: 0, all: a.all - a.v, by: 0, cash: a.cash + a.v }]
+          const by = (weth: number) => ({ v: a.v + weth * p, by: a.by + weth * (q - p), calm: a.calm - weth * p })
+          return [by(g.bought), g.sold * p < a.v ? { ...by(-g.sold), ...(q > p ? { by: Math.max(0, by(-g.sold).by) } : {}) } : { v: 0, by: 0, calm: a.calm + a.v }]
         }
         const knownOf = () => {
           const [a, b, [c, d]] = [at(g.held[0]!), at(g.held.at(-1)!), swapped()]
           const x = [a, b, c!, d!].reduce((p, q) => (q.by < p.by ? q : p))
-          const left = Math.max(0, b.cash - g.seen)
-          const base = x.by < 0 ? Math.max(x.v, Math.min(g.was - g.paid, Math.max(x.all + Math.min(Math.max(0, c!.cash), left), b.all + left))) : Math.max(g.was + g.seen, b.all + b.cash)
+          const left = Math.max(0, b.calm - g.seen)
+          const gone = Math.max(0, x.v + x.by - (b.v + b.by))
+          const base = x.by < 0 ? Math.max(x.v, Math.min(g.was - g.paid, Math.max(x.v + Math.max(0, Math.min(c!.calm, left - gone)), b.v + left))) : Math.max(g.was + g.seen, b.v + b.calm)
           // A raw unit is nothing to fall.
           const part = base > 1e-5 ? x.by / base : 0
-          const least = Math.min(...g.held.map((y) => (worth(y, g.from) > DUST ? at(y).by / worth(y, g.from) : 0)))
-          return { rho: 1 + part, hides: g.untold > 0 && g.held.length > 2 && least < part - 1e-7 }
+          const parts = g.held.map((y) => (worth(y, g.from) > DUST ? at(y).by / worth(y, g.from) : 0))
+          // It hides only this: in a fall, that the pools held more than any of those, or that money nobody told came in after it; in a
+          // rise, that they held less, or that such money was there before it.
+          const [most, fewest] = [Math.max(a.v, b.v, c!.v), Math.min(a.v, b.v, d!.v)]
+          const hides = parts.some((y, i) => {
+            const { v } = at(g.held[i]!)
+            return y < part - 1e-7 && (ticks < g.from ? v > most + 1e-6 || g.secret.some((k) => k > i) : v < fewest - 1e-6 || g.secret.some((k) => k <= i))
+          })
+          return { rho: 1 + part, hides }
         }
         const worst = () => {
           // A sale after the prices moved is a movement too, at the prices there were. And what was turned into a token that had no price
@@ -478,7 +503,10 @@ export async function play(h: History, seen: Seen = { ...NONE }, ignore: readonl
         // The upper end is the truth. What a swap cost left the account smaller before the fall, and nobody says how much it was. With
         // something that nobody told, up to the slack of it is taken for a gain or for such a cost;
         // and two movements can hide each other: then it is what the operator can work out from what it knows.
-        const over = ((g.untold > 0 ? slackOf(g.was) : 0) + g.cost) / g.was
+        // Beside an operation of the engine it is a slack at the prices of before: it rose with the pools, or makes less of their fall.
+        const p = 1.0001 ** (ticks - g.from)
+        const grown = g.engine ? Math.max(p, 2 - p) : 1
+        const over = ((g.untold > 0 ? slackOf(g.was) * grown : 0) + g.cost) / g.was
         const known = knownOf()
         const hi = Math.max(gap.rho, known.hides ? known.rho : 0) + over + err
         blur ||= known.hides
@@ -486,13 +514,14 @@ export async function play(h: History, seen: Seen = { ...NONE }, ignore: readonl
         const one: State = after(exact!, { lo: gap.rho, hi: gap.rho, ...how })[0]!
         exact = one
         if (exact.since[0] === now) blur = false
+        most = unique([exact, ...most.flatMap((s) => after(s, { lo: gap.rho, hi: gap.rho + over, ...how }))])
         states = unique(states.flatMap((s) => after(s, { lo, hi, ...how })))
         // Ten cents, and a price that leaves nine: whether it was emptied, a cent decides.
         if (gap.was * lo < DUST && gap.was < 2 * DUST) states.push(START(now))
       }
       empty = value < DUST
       if (rearm !== null && exact.since[0] >= rearm) rearm = null
-      gap = { rho: 1, plain: 1, from: ticks, was: value, held: [{ ...holds }], seen: 0, ins: 0, outs: 0, turn: 0, known: usdtPriced, paid: 0, bought: 0, sold: 0, cost: 0, untold: 0 }
+      gap = { rho: 1, plain: 1, from: ticks, was: value, held: [{ ...holds, priced: usdtPriced }], seen: 0, ins: 0, outs: 0, turn: 0, known: usdtPriced, paid: 0, bought: 0, sold: 0, cost: 0, engine: false, untold: 0, secret: [] as number[] }
       if (empty) continue
 
       const buys = r!.d.proposal && ((r!.d.proposal.kind === 'enter_swap' && r!.d.proposal.tokenIn === 'USDC' && r!.d.proposal.tokenOut !== 'USDT') || r!.d.proposal.kind === 'vault_redeem')
@@ -500,7 +529,10 @@ export async function play(h: History, seen: Seen = { ...NONE }, ignore: readonl
       if (exact.zeros === 2) seen.locked++
       if (exact.share === 0 && share > 0 && blur) seen.kept++
       if (exact.share === 0 && buys && blur) seen.bought++
-      if (exact.share === 0 && buys && !blur && !ignore.includes('buys at zero')) return fails('buys at zero', end, `the truth is a share of 0 (${(exact.lo * 100).toFixed(2)}% of its high) and it buys at a share of ${share}, high ${w.high.toFixed(2)} for ${value.toFixed(2)}`)
+      // Room of its own, and not one that a gain of SP-06 gives.
+      const room = most.some((s) => s.share > 0)
+      if (exact.share === 0 && buys && !blur && room) seen.gained++
+      if (exact.share === 0 && buys && !blur && !room && !ignore.includes('buys at zero')) return fails('buys at zero', end, `the truth is a share of 0 (${(exact.lo * 100).toFixed(2)}% of its high) and it buys at a share of ${share}, high ${w.high.toFixed(2)} for ${value.toFixed(2)}`)
       const rho = Number(w.book.last.value) / Number(w.book.high)
       const shares = [...new Set(states.map((s) => s.share))].sort((a, b) => a - b)
       const fit = states.filter((s) => s.share === share)
