@@ -7,7 +7,7 @@
 //   under the v4 grants (swap + mint through MamoruActionPolicy) -> stop closes everything.
 // The two policies are deployed on the local anvil the way contracts/action-policy/script/Deploy.s.sol does it.
 //
-// RPC: E2E_RPC_URL (default https://mainnet.base.org, see e2e-env.ts; the public endpoint, never the operator's provider key),
+// RPC: E2E_RPC_URL (no default: unset stops and names it),
 // through the loopback proxy. Run: PATH="$HOME/.foundry/bin:$PATH" bun apps/mamoru-operator/test/e2e-v4.ts
 import { randomBytes } from 'node:crypto'
 import { mkdtempSync } from 'node:fs'
@@ -43,7 +43,7 @@ function check(ok: boolean, what: string): void {
 const policyAbi = parseAbi(['function generationOf(address) view returns (uint64)', 'function admittedPool(address, uint256) view returns (address)'])
 
 // --- fork -----------------------------------------------------------------
-const proxy = startForkProxy('RPC_URL')
+const proxy = startForkProxy('RPC_URL', { chainId: 8453 })
 const anvilBin = Bun.which('anvil') ?? join(homedir(), '.foundry/bin/anvil')
 const portProbe = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
 const port = portProbe.port as number

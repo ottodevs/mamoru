@@ -58,7 +58,7 @@ function check(ok: boolean, what: string): void {
 const usd = (raw: string | bigint) => (Number(raw) / 1e6).toLocaleString('en-US', { maximumFractionDigits: 2 })
 
 // --- fork -----------------------------------------------------------------
-const proxy = startForkProxy('RPC_URL')
+const proxy = startForkProxy('RPC_URL', { chainId: 8453 })
 const anvilBin = process.env.ANVIL_BIN ?? Bun.which('anvil') ?? join(homedir(), '.foundry/bin/anvil')
 const portProbe = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
 const port = portProbe.port as number

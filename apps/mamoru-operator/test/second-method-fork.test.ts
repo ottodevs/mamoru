@@ -7,7 +7,7 @@
 //
 // Not part of `bun test` by default (needs anvil and a Base RPC). Run:
 //   PATH=$HOME/.foundry/bin:$PATH MAMORU_BACKUP_OWNER_FORK=1 bun test apps/mamoru-operator/test/second-method-fork.test.ts
-// RPC: BASE_FORK_RPC_URL (default https://mainnet.base.org), through the loopback fork proxy (never in argv). Nothing is
+// RPC: BASE_FORK_RPC_URL (no default: unset stops and names it), through the loopback fork proxy (never in argv). Nothing is
 // broadcast anywhere but the local anvil.
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { createPublicClient, createWalletClient, getAddress, http, parseEventLogs, zeroAddress, type Hex, type PublicClient } from 'viem'
@@ -54,8 +54,7 @@ describe.skipIf(!RUN)('a new account created with two owners on a Base fork (#49
   const backupKey = privateKeyToAccount('0x8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffba')
 
   beforeAll(async () => {
-    if (!process.env.BASE_FORK_RPC_URL) process.env.BASE_FORK_RPC_URL = 'https://mainnet.base.org'
-    proxy = startForkProxy('BASE_FORK_RPC_URL')
+    proxy = startForkProxy('BASE_FORK_RPC_URL', { chainId: 8453 })
     const s = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
     const port = s.port as number
     s.stop(true)

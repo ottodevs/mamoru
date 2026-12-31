@@ -14,7 +14,7 @@
 //
 // Not part of `bun test` by default (needs anvil and RPCs). Run:
 //   PATH=$HOME/.foundry/bin:$PATH MAMORU_PASSKEY_OWNER_FORK=1 bun test packages/account/passkey-owner/passkey-owner.fork.test.ts
-// RPC: BASE_FORK_RPC_URL (default https://mainnet.base.org), MONAD_RPC_URL (default https://rpc.monad.xyz), through the
+// RPC: BASE_FORK_RPC_URL (no default: unset stops and names it), MONAD_RPC_URL (no default: unset stops and names it), through the
 // loopback fork proxy (never in argv). Lab chain ids, never 8453 or 143. Nothing is broadcast but to the local anvil.
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { createPublicClient, createWalletClient, encodeFunctionData, getAddress, http, keccak256, parseEventLogs, toHex, type Hex, type PublicClient, type WalletClient } from 'viem'
@@ -39,9 +39,9 @@ import { createSignerCall, ERC1271_MAGIC, passkeyOwner, passkeyProofChallenge, p
 const RUN = process.env.MAMORU_PASSKEY_OWNER_FORK === '1'
 const LONG = 600_000
 
-const CHAINS: { name: string; env: string; fallback: string; registry: Registry; labChainId: number }[] = [
-  { name: 'Base', env: 'BASE_FORK_RPC_URL', fallback: 'https://mainnet.base.org', registry: baseRegistry, labChainId: 84_531_337 },
-  { name: 'Monad', env: 'MONAD_RPC_URL', fallback: 'https://rpc.monad.xyz', registry: monadRegistry, labChainId: 14_331_337 },
+const CHAINS: { name: string; env: string; registry: Registry; labChainId: number }[] = [
+  { name: 'Base', env: 'BASE_FORK_RPC_URL', registry: baseRegistry, labChainId: 84_531_337 },
+  { name: 'Monad', env: 'MONAD_RPC_URL', registry: monadRegistry, labChainId: 14_331_337 },
 ]
 
 /** The proxy address of passkey B, read from both forks: the same owner on every chain (#494). */
@@ -117,9 +117,8 @@ for (const chain of CHAINS) {
     const sigOf = (p: SoftwarePasskey, signer: Address, hash: Hex) => passkeySafeSignature(signer, p.assert(hash))
 
     beforeAll(async () => {
-      if (!process.env[chain.env]) process.env[chain.env] = chain.fallback
-      assertLabChainId(chainId)
-      proxy = startForkProxy(chain.env)
+          assertLabChainId(chainId)
+      proxy = startForkProxy(chain.env, { chainId: chain.registry.chainId })
       const s = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
       const port = s.port as number
       s.stop(true)

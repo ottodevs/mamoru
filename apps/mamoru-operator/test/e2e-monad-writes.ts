@@ -39,7 +39,7 @@ function check(ok: boolean, what: string): void {
 }
 
 e2eMonadEnv()
-const proxy = startForkProxy('MONAD_RPC_URL')
+const proxy = startForkProxy('MONAD_RPC_URL', { chainId: 143 })
 const anvilBin = Bun.which('anvil') ?? join(homedir(), '.foundry/bin/anvil')
 const probe = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
 const port = probe.port as number

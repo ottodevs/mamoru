@@ -19,7 +19,7 @@ const WINDOW_SECONDS = 1_800
 const LIVE_POOLS = ['pool:USDC/USDT/100', 'pool:USDC/cbBTC/500', 'pool:WETH/USDC/3000'] as const
 const log = (m: string) => console.log(`[guard-history] ${m}`)
 
-const proxy = startForkProxy('RPC_URL')
+const proxy = startForkProxy('RPC_URL', { chainId: 8453 })
 const anvilBin = Bun.which('anvil') ?? join(homedir(), '.foundry/bin/anvil')
 const probe = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
 const port = probe.port as number

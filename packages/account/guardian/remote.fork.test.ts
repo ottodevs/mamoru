@@ -17,7 +17,7 @@
 // V4 keys its table by block.chainid, so the forks run at the real chain ids (as a1-e2e-fork.test.ts). Nothing is
 // broadcast but to the local anvil. Not part of `bun test` by default (needs anvil and RPCs). Run:
 //   PATH=$HOME/.foundry/bin:$PATH MAMORU_GUARDIAN_FORK=1 bun test packages/account/guardian/remote.fork.test.ts
-// RPC: BASE_FORK_RPC_URL (default https://mainnet.base.org), MONAD_RPC_URL (default https://rpc.monad.xyz), through the
+// RPC: BASE_FORK_RPC_URL (no default: unset stops and names it), MONAD_RPC_URL (no default: unset stops and names it), through the
 // loopback fork proxy (never in argv).
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { createPublicClient, createWalletClient, getAddress, http, parseAbi, parseEventLogs, type Hex, type PublicClient, type WalletClient } from 'viem'
@@ -53,9 +53,8 @@ const CAP_USD = 2_500_000_000n
 
 type Fork = { pc: PublicClient; wc: WalletClient; relayer: Address; stop: () => Promise<void> }
 
-async function startFork(env: string, fallback: string, chainId: number): Promise<Fork> {
-  if (!process.env[env]) process.env[env] = fallback
-  const proxy: ForkProxy = startForkProxy(env)
+async function startFork(env: string, chainId: number): Promise<Fork> {
+  const proxy: ForkProxy = startForkProxy(env, { chainId: env === 'MONAD_RPC_URL' ? 143 : 8453 })
   const s = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
   const port = s.port as number
   s.stop(true)
@@ -125,7 +124,7 @@ describe.skipIf(!RUN)('guardian on a V4 remote and a design-C remote, Monad fork
   }
 
   beforeAll(async () => {
-    f = await startFork('MONAD_RPC_URL', 'https://rpc.monad.xyz', chainId)
+    f = await startFork('MONAD_RPC_URL', chainId)
   }, LONG)
   afterAll(async () => f?.stop())
 
@@ -248,7 +247,7 @@ describe.skipIf(!RUN)('a V4 home created with the guardian, Base fork (#508)', (
   let f: Fork
 
   beforeAll(async () => {
-    f = await startFork('BASE_FORK_RPC_URL', 'https://mainnet.base.org', 8453)
+    f = await startFork('BASE_FORK_RPC_URL', 8453)
   }, LONG)
   afterAll(async () => f?.stop())
 

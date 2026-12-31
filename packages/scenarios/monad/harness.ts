@@ -45,7 +45,6 @@ export const MONAD_MANIFEST = 'scenarios/monad/manifest.json'
 export const PINNED_PRESTATE = 'scenarios/monad/MONAD-01.prestate.json.gz'
 /** Env var holding the upstream Monad RPC. Unset: the public one, which needs no key. */
 export const MONAD_RPC_ENV = 'MONAD_RPC_URL'
-const PUBLIC_MONAD_RPC = 'https://rpc.monad.xyz'
 
 export type MonadManifest = {
   id: string
@@ -70,7 +69,7 @@ export async function anvilPin(): Promise<AnvilPin> {
 
 /** Host of the upstream, never the URL: a keyed URL would carry its key into a log. */
 export function upstreamHost(): string {
-  const u = process.env[MONAD_RPC_ENV] ?? PUBLIC_MONAD_RPC
+  const u = process.env[MONAD_RPC_ENV] ?? ''
   try {
     return new URL(u).hostname
   } catch {
@@ -79,7 +78,8 @@ export function upstreamHost(): string {
 }
 
 function ensureUpstream(): void {
-  if (!process.env[MONAD_RPC_ENV]) process.env[MONAD_RPC_ENV] = PUBLIC_MONAD_RPC
+  // No default: a default would be a node the operators use (otto/mamoru#650).
+  if (!process.env[MONAD_RPC_ENV]) throw new Error(`${MONAD_RPC_ENV} is not set: name a node that is not one of the operators' (docs/process/rpc-providers.md)`)
 }
 
 export type MonadFork = { lab: Lab; anvil: AnvilHandle; proxy: ForkProxy | null; stop: () => Promise<void> }
@@ -92,7 +92,7 @@ export async function startMonadFork(m: MonadManifest, logPath: string): Promise
   const pin = await anvilPin()
   assertAnvilVersion(pin, await anvilBinaryVersion())
   ensureUpstream()
-  const proxy = startForkProxy(MONAD_RPC_ENV)
+  const proxy = startForkProxy(MONAD_RPC_ENV, { chainId: 143 })
   let anvil: AnvilHandle
   try {
     anvil = await startAnvil({ forkUrl: proxy.url, forkBlock: m.fork.block, chainId: m.fork.chainId, slotsInAnEpoch: pin.slotsInAnEpoch, logPath })

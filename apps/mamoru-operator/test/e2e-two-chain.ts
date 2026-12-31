@@ -22,7 +22,7 @@
 //   nix shell nixpkgs#foundry --command bash -c 'export PATH=$HOME/.foundry/bin:$PATH;
 //     cd contracts/action-policy && ./install.sh && forge build --silent && cd ../.. &&
 //     bun apps/mamoru-operator/test/e2e-two-chain.ts'
-// Upstreams: E2E_RPC_URL (default https://mainnet.base.org, e2e-env.ts), E2E_MONAD_RPC_URL (default https://rpc.monad.xyz), public,
+// Upstreams: E2E_RPC_URL (no default: unset stops and names it), E2E_MONAD_RPC_URL (no default: unset stops and names it), public,
 // through loopback proxies. Nothing is broadcast anywhere but the two local anvils.
 import { createHash, randomBytes } from 'node:crypto'
 import { mkdtempSync } from 'node:fs'
@@ -91,7 +91,7 @@ const anvilBin = Bun.which('anvil') ?? join(homedir(), '.foundry/bin/anvil')
 const dir = mkdtempSync(join(tmpdir(), 'mamoru-e2e-two-chain-'))
 type Fork = { lab: Lab; proxy: ForkProxy; anvil: ReturnType<typeof Bun.spawn>; port: EnginePort; url: string }
 async function startFork(envVar: string, chainId: number, name: string): Promise<Fork> {
-  const proxy = startForkProxy(envVar)
+  const proxy = startForkProxy(envVar, { chainId })
   const probe = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
   const p = probe.port as number
   probe.stop(true)

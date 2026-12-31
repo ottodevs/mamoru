@@ -13,10 +13,10 @@ import { assertLabChainId, assertNoKeyInArgv, sanitizedEnv } from '../../../pack
 import type { SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
 
 /** `blockTimeMs`: of the chain the fork is of. The lab chain id has none, and what the relay looks back is in seconds. */
-export type ForkChain = { name: string; env: string; fallback: string; registry: Registry; labChainId: number; blockTimeMs: number }
-export const FORK_BASE: ForkChain = { name: 'Base', env: 'BASE_FORK_RPC_URL', fallback: 'https://mainnet.base.org', registry: baseRegistry, labChainId: 84_531_337, blockTimeMs: 200 }
-export const FORK_ETHEREUM: ForkChain = { name: 'Ethereum', env: 'L1_RPC_URL', fallback: 'https://ethereum-rpc.publicnode.com', registry: ethereumRegistry, labChainId: 11_331_337, blockTimeMs: 12_000 }
-export const FORK_MONAD: ForkChain = { name: 'Monad', env: 'MONAD_RPC_URL', fallback: 'https://rpc.monad.xyz', registry: monadRegistry, labChainId: 14_331_337, blockTimeMs: 300 }
+export type ForkChain = { name: string; env: string; registry: Registry; labChainId: number; blockTimeMs: number }
+export const FORK_BASE: ForkChain = { name: 'Base', env: 'BASE_FORK_RPC_URL', registry: baseRegistry, labChainId: 84_531_337, blockTimeMs: 200 }
+export const FORK_ETHEREUM: ForkChain = { name: 'Ethereum', env: 'L1_RPC_URL', registry: ethereumRegistry, labChainId: 11_331_337, blockTimeMs: 12_000 }
+export const FORK_MONAD: ForkChain = { name: 'Monad', env: 'MONAD_RPC_URL', registry: monadRegistry, labChainId: 14_331_337, blockTimeMs: 300 }
 
 /** anvil's first dev account (public test key). */
 const relayerKey = privateKeyToAccount('0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80')
@@ -28,9 +28,8 @@ export type Fork = Awaited<ReturnType<typeof startFork>>
 export async function startFork(chain: ForkChain, ownId = false) {
   const chainId = ownId ? chain.registry.chainId : chain.labChainId
   const registry = chain.registry
-  if (!process.env[chain.env]) process.env[chain.env] = chain.fallback
   if (!ownId) assertLabChainId(chainId)
-  const proxy = startForkProxy(chain.env)
+  const proxy = startForkProxy(chain.env, { chainId: chain.registry.chainId })
   const s = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
   const port = s.port as number
   s.stop(true)
@@ -80,10 +79,10 @@ export async function startFork(chain: ForkChain, ownId = false) {
     await rpc('evm_increaseTime', [`0x${seconds.toString(16)}`])
     await rpc('evm_mine')
   }
-  // A fork of the day's pin starts with the pin's clock, and the code under test reads the wall clock (the age of a request, a
-  // deadline). Moves the fork to now, as the e2e scripts do (`catchUpClock`, otto/mamoru#650). A fork of the head is left alone.
+  // A fork starts with the clock of its block, and the code under test reads the wall clock (the age of a request, a deadline): a fork of the
+  // day's pin is hours behind, a fork of the head seconds. Moves it to now when it is more than a minute behind (otto/mamoru#650).
   const behind = Math.floor(Date.now() / 1000) - Number((await pc.getBlock()).timestamp)
-  if (behind > 0) await warp(behind)
+  if (behind > 60) await warp(behind)
   /** An account as onboarding creates it: the passkey the one owner and, with `file`, the file the guardian inside the setup. */
   const createAccount = async (passkey: SoftwarePasskey, salt: bigint, file?: Address): Promise<Address> => {
     const call = createProxyCall(accountSetup([address('SafeWebAuthnSharedSigner', registry)], salt, webAuthnSigner(passkey.x, passkey.y, registry), registry, [], file), registry)

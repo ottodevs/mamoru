@@ -94,7 +94,7 @@ function loadUpstream(): void {
 }
 
 loadUpstream()
-const proxy = startForkProxy('L1_RPC_URL')
+const proxy = startForkProxy('L1_RPC_URL', { chainId: 1 })
 const real = createPublicClient({ transport: http(proxy.url, { timeout: 60_000 }) })
 const baseClient = createPublicClient({ transport: http(BASE_PUBLIC_RPC, { timeout: 60_000 }) })
 const realChainId = await real.getChainId()

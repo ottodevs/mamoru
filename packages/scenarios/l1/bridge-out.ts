@@ -106,7 +106,7 @@ note('route', true, `Across, ${Number(AMOUNT) / 1e6} USDC → ${Number(outputAmo
 
 // --- 2. Fork ----------------------------------------------------------------------------------------------------
 loadUpstream()
-const proxy = startForkProxy('L1_RPC_URL')
+const proxy = startForkProxy('L1_RPC_URL', { chainId: 1 })
 const real = createPublicClient({ transport: http(proxy.url, { timeout: 60_000 }) })
 if ((await real.getChainId()) !== 1) throw new Error('the upstream RPC is not Ethereum Mainnet')
 // Latest, not finalized: the quote timestamp must not be ahead of the fork's clock.

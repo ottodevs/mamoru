@@ -20,7 +20,7 @@
 //   nix shell nixpkgs#foundry --command bash -c '
 //     cd contracts/action-policy && ./install.sh && forge build --silent && cd ../.. &&
 //     bun packages/scenarios/action-policy/t12-legacy-to-v6-v3-moves.ts'
-// RPC: BASE_FORK_RPC_URL (default https://mainnet.base.org), through the loopback proxy, same as t1..t11. Nothing is
+// RPC: BASE_FORK_RPC_URL (no default: unset stops and names it), through the loopback proxy, same as t1..t11. Nothing is
 // broadcast anywhere but the local anvil.
 import { join } from 'node:path'
 import { concat, encodeAbiParameters, encodeFunctionData, getAddress, parseAbi, parseEventLogs, toHex, type Hex } from 'viem'
@@ -150,8 +150,7 @@ const rows: Row[] = []
 // ------------------------------------------------------------------------------------------------ setup
 
 const manifest = await loadManifest()
-if (!process.env.BASE_FORK_RPC_URL) process.env.BASE_FORK_RPC_URL = 'https://mainnet.base.org'
-const proxy = startForkProxy('BASE_FORK_RPC_URL')
+const proxy = startForkProxy('BASE_FORK_RPC_URL', { chainId: 8453 })
 const dir = ensureDir(`${artifactsRoot(REPO_ROOT)}/action-policy-t12${Number(process.env.T12_STRESS ?? 0) > 0 ? `-stress${process.env.T12_STRESS}` : ''}`)
 const { handle } = await startLabFork({ manifest, forkUrl: proxy.url, logPath: `${dir}/anvil.log` })
 const lab = new Lab(handle.url, manifest.fork.chainId)

@@ -11,7 +11,8 @@ import { address, baseRegistry, entry, mamoruActionPolicyV2Abi, uniswapV3PoolAbi
 import { PROVIDE_TOLERANCE_TICKS, quoteMint, quoteProvide } from '@mamoru/uniswap-v3/quote'
 
 const RUN = process.env.MAMORU_FORK_564 === '1'
-const RPC = process.env.BASE_FORK_RPC_URL ?? 'https://mainnet.base.org'
+const RPC = process.env.BASE_FORK_RPC_URL ?? ''
+if (RUN && !RPC) throw new Error("BASE_FORK_RPC_URL is not set: name a node that is not one of the operators' (docs/process/rpc-providers.md)")
 
 const DECISION_BLOCK = 66519336n
 const V3: Address = '0xDD2E387B748420C6501EC96Ec48F87cDEdf16749'

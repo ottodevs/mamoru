@@ -16,7 +16,7 @@
 //     cd contracts/action-policy && ./install.sh && forge build --silent && cd ../.. &&
 //     bun packages/scenarios/action-policy/t4-fork.ts'
 //
-// RPC: BASE_FORK_RPC_URL (default https://mainnet.base.org), through the loopback proxy, same as t1/t2/t3-fork.ts.
+// RPC: BASE_FORK_RPC_URL (no default: unset stops and names it), through the loopback proxy, same as t1/t2/t3-fork.ts.
 import { encodeFunctionData, parseEventLogs, type Address as ViemAddress, type Hex, type TransactionReceipt } from 'viem'
 import type { Address } from '@mamoru/domain'
 import { baseRegistry, address, assertCodeHashes, erc20Abi, nonfungiblePositionManagerAbi, smartSessionAbi, swapRouter02Abi, uniswapV3PoolAbi } from '@mamoru/registry'
@@ -104,8 +104,7 @@ async function oracleRead(lab: Lab, pool: ViemAddress): Promise<OracleRead> {
 // ------------------------------------------------------------------------------------------------ setup
 
 const manifest = await loadManifest()
-if (!process.env.BASE_FORK_RPC_URL) process.env.BASE_FORK_RPC_URL = 'https://mainnet.base.org'
-const proxy = startForkProxy('BASE_FORK_RPC_URL')
+const proxy = startForkProxy('BASE_FORK_RPC_URL', { chainId: 8453 })
 const dir = ensureDir(`${artifactsRoot(REPO_ROOT)}/action-policy-t4`)
 const { handle } = await startLabFork({ manifest, forkUrl: proxy.url, logPath: `${dir}/anvil.log` })
 const lab = new Lab(handle.url, manifest.fork.chainId)

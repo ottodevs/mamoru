@@ -11,7 +11,7 @@
 //     cd contracts/action-policy && ./install.sh && forge build --silent && cd ../.. &&
 //     bun packages/scenarios/action-policy/t1-fork.ts'
 //
-// RPC: BASE_FORK_RPC_URL (default https://mainnet.base.org, same as the Foundry tests), through the loopback
+// RPC: BASE_FORK_RPC_URL (no default: unset stops and names it), through the loopback
 // proxy so the upstream URL never reaches anvil's argv or this script's own log output.
 import { encodeFunctionData, maxUint256, parseEventLogs, type Hex, type TransactionReceipt } from 'viem'
 import type { Address } from '@mamoru/domain'
@@ -95,8 +95,7 @@ function mintedPosition(receipt: TransactionReceipt, safe: Address): { tokenId: 
 // ------------------------------------------------------------------------------------------------ setup
 
 const manifest = await loadManifest()
-if (!process.env.BASE_FORK_RPC_URL) process.env.BASE_FORK_RPC_URL = 'https://mainnet.base.org'
-const proxy = startForkProxy('BASE_FORK_RPC_URL')
+const proxy = startForkProxy('BASE_FORK_RPC_URL', { chainId: 8453 })
 const dir = ensureDir(`${artifactsRoot(REPO_ROOT)}/action-policy-t1`)
 const { handle } = await startLabFork({ manifest, forkUrl: proxy.url, logPath: `${dir}/anvil.log` })
 const lab = new Lab(handle.url, manifest.fork.chainId)

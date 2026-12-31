@@ -11,7 +11,8 @@ import { createPublicClient, http, keccak256, parseAbi, type Address, type Hex }
 import { monadRegistry, address as regAddress } from '@mamoru/registry'
 import { repoPath } from '../runner/manifest.ts'
 
-const UPSTREAM = process.env.MONAD_RPC_URL ?? 'https://rpc.monad.xyz'
+const UPSTREAM = process.env.MONAD_RPC_URL
+if (!UPSTREAM) throw new Error("MONAD_RPC_URL is not set: name a node that is not one of the operators' (docs/process/rpc-providers.md)")
 const GUARDIAN = (process.env.GUARDIAN ?? '0xA8E6EF87e612fA5c54668Cc1fF0aC809e1321FdD') as Address
 const DEPLOYER = '0x00000000000000000000000000000000DeadBeef' as Address
 const PORT = Number(process.env.DEPLOY_FORK_PORT ?? 18543)

@@ -1,159 +1,310 @@
 import { describe, expect, test } from 'bun:test'
-import { appendFileSync, mkdtempSync, readdirSync, readFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { ForkCache, type RpcCall } from './fork-cache.ts'
+import { ForkCache, offlineRefusal, outgoing, spendRequest, wholeFromEnv, type ForkCacheOptions, type RpcAnswer, type RpcCall } from './fork-cache.ts'
+import { scrub, upstreamCall } from './index.ts'
 
 const ADDR = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'
 const HEAD = 1_000
+const hashOf = (n: number) => `0x${n.toString(16).padStart(64, '0')}`
+const rd = (m: string, p: unknown[], id: unknown = 1): RpcCall => ({ jsonrpc: '2.0', id, method: m, params: p })
+const R_OK = `0x${'a'.repeat(64)}` // a receipt in block 0x10
+const R_LATE = `0x${'b'.repeat(64)}` // a receipt in block 0x7777, above the pin
 
-/** A fake node: block HEAD is the newest; every state read answers a value made from its params. Counts what it was asked. */
-function fakeNode() {
+/** A fake node: block HEAD is the finalized and the newest; every state read answers a value made from its params. It counts what it was asked. */
+function fakeNode(opts: { reverse?: boolean } = {}) {
   const asked: RpcCall[] = []
+  const one = (c: RpcCall): RpcAnswer => {
+    const id = c.id
+    const ok = (result: unknown): RpcAnswer => ({ jsonrpc: '2.0', id, result })
+    const p = c.params ?? []
+    switch (c.method) {
+      case 'eth_chainId':
+        return ok('0x2105')
+      case 'eth_getBlockByNumber': {
+        const n = p[0] === 'latest' || p[0] === 'finalized' ? HEAD : Number(p[0])
+        return ok(n > HEAD ? null : { number: `0x${n.toString(16)}`, hash: hashOf(n), timestamp: `0x${Math.floor(Date.now() / 1000).toString(16)}` })
+      }
+      case 'eth_getStorageAt':
+        return ok(`0x${String(p[2]).slice(2).padStart(64, '0')}`)
+      case 'eth_getTransactionReceipt':
+        return ok(p[0] === R_OK ? { blockNumber: '0x10' } : p[0] === R_LATE ? { blockNumber: '0x7777' } : null)
+      case 'eth_getLogs':
+        return ok((p[0] as { address?: string }).address === ADDR ? [] : [{ data: '0x01' }])
+      case 'eth_getCode':
+        return ok(String(p[0]).endsWith('c0de') && Number(p[1]) >= 0x100 ? '0x6080' : '0x')
+      default:
+        return { jsonrpc: '2.0', id, error: { code: -32000, message: 'nope' } }
+    }
+  }
   const call = async (calls: RpcCall[]) => {
     asked.push(...calls)
-    return calls.map((c) => {
-      const id = c.id
-      if (c.method === 'eth_chainId') return { jsonrpc: '2.0' as const, id, result: '0x2105' }
-      if (c.method === 'eth_getBlockByNumber') {
-        const n = c.params![0] === 'latest' ? HEAD : Number(c.params![0])
-        return { jsonrpc: '2.0' as const, id, result: n > HEAD ? null : { number: `0x${n.toString(16)}`, hash: `0x${n.toString(16).padStart(64, '0')}`, timestamp: `0x${(5_000 + n).toString(16)}` } }
-      }
-      if (c.method === 'eth_getStorageAt') return { jsonrpc: '2.0' as const, id, result: `0x${String(c.params![2]).slice(2).padStart(64, '0')}` }
-      if (c.method === 'eth_getTransactionReceipt') return { jsonrpc: '2.0' as const, id, result: null }
-      if (c.method === 'eth_getLogs') return { jsonrpc: '2.0' as const, id, result: [] }
-      return { jsonrpc: '2.0' as const, id, error: { code: -32000, message: 'nope' } }
-    })
+    const out = calls.map(one)
+    return opts.reverse ? out.reverse() : out
   }
   return { asked, call }
 }
-const make = (dir: string, node: ReturnType<typeof fakeNode>, extra: Partial<ConstructorParameters<typeof ForkCache>[0]> = {}) => new ForkCache({ dir, hint: 'BASE_FORK_RPC_URL', call: node.call, ...extra })
-const rd = (m: string, p: unknown[], id = 1): RpcCall => ({ jsonrpc: '2.0', id, method: m, params: p })
+
+/** A folder with the pin of chain 8453 on block HEAD, taken an hour ago. */
+function pinned(extra: Partial<{ ageDays: number; hash: string }> = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'fc-'))
+  mkdirSync(join(dir, '8453', 'blocks'), { recursive: true })
+  const timestamp = Math.floor(Date.now() / 1000) - Math.floor((extra.ageDays ?? 0) * 86_400)
+  writeFileSync(join(dir, '8453', 'pin.json'), JSON.stringify({ number: HEAD, hash: extra.hash ?? hashOf(HEAD), timestamp, pinnedAt: Date.now() - 3_600_000 }))
+  return dir
+}
+const shardFile = (dir: string, name: string) => join(dir, '8453', 'blocks', `${name}.jsonl`)
+function make(dir: string, node: ReturnType<typeof fakeNode>, extra: Partial<ForkCacheOptions> = {}) {
+  const stops: string[] = []
+  const c = new ForkCache({ dir, label: 't', expectChainId: 8453, call: node.call, onStop: (l) => void stops.push(l), ...extra })
+  return Object.assign(c, { stops })
+}
+const asked = (n: ReturnType<typeof fakeNode>, m: string) => n.asked.filter((x) => x.method === m).length
 
 describe('fork cache (otto/mamoru#650)', () => {
-  test('latest is one pinned block, kept for the next process; a pinned read is asked once', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'fc-'))
+  test('the pin is latest; a read pinned to a block is asked once, in any spelling, and a later process asks only for the chain and the pin hash', async () => {
+    const dir = pinned()
     const node = fakeNode()
     const a = make(dir, node)
     expect((await a.answer([rd('eth_blockNumber', [])]))[0]!.result).toBe('0x3e8')
-    const first = await a.answer([rd('eth_getStorageAt', [ADDR, '0x0', 'latest'])])
-    expect(first[0]!.result).toBe(`0x${'3e8'.padStart(64, '0')}`)
-    const before = node.asked.length
+    expect((await a.answer([rd('eth_getStorageAt', [ADDR, '0x0', 'latest'])]))[0]!.result).toBe(`0x${'3e8'.padStart(64, '0')}`)
     await a.answer([rd('eth_getStorageAt', [ADDR.toUpperCase().replace('0X', '0x'), '0x0', '0x3E8'], 7)])
-    expect(node.asked.length).toBe(before) // same read, other spelling: from memory
-    // a new process, the head has moved: the pin and the answer are the old ones, and nothing is asked
+    expect(asked(node, 'eth_getStorageAt')).toBe(1)
     const later = fakeNode()
     const b = make(dir, later)
-    expect((await b.answer([rd('eth_blockNumber', [])]))[0]!.result).toBe('0x3e8')
-    const again = await b.answer([rd('eth_getStorageAt', [ADDR, '0x0', '0x3e8'], 9)])
-    expect(again[0]!.id).toBe(9)
-    expect(again[0]!.result).toBe(`0x${'3e8'.padStart(64, '0')}`)
-    expect(later.asked.map((c) => c.method)).toEqual(['eth_chainId']) // only the chain, once
-    expect(b.stats.hits).toBeGreaterThan(0)
+    const [r] = await b.answer([rd('eth_getStorageAt', [ADDR, '0x0', null], 9)]) // a null block is the pin
+    expect([r!.id, r!.result]).toEqual([9, `0x${'3e8'.padStart(64, '0')}`])
+    expect(later.asked.map((c) => c.method)).toEqual(['eth_chainId', 'eth_getBlockByNumber']) // the chain and the pin's hash
   })
 
-  test('an error, a null and a read past the pin are never kept', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'fc-'))
+  test('no pin for the chain: the newest block, nothing on disk, one line; a suite that asks for the newest block is the same', async () => {
+    for (const newest of [false, true]) {
+      const dir = mkdtempSync(join(tmpdir(), 'fc-'))
+      const node = fakeNode()
+      const c = make(dir, node, { newest })
+      await c.answer([rd('eth_getStorageAt', [ADDR, '0x1', 'latest'])])
+      await c.answer([rd('eth_getStorageAt', [ADDR, '0x1', 'latest'])])
+      expect(asked(node, 'eth_getStorageAt')).toBe(1) // this run's memory
+      expect(node.asked.some((x) => x.method === 'eth_getBlockByNumber' && x.params![0] === 'latest')).toBe(true)
+      expect(readdirSync(dir)).toEqual([])
+    }
+  })
+
+  test('an error, a null, a block above the pin are not kept; a tag that moves is refused; 0x is not a block', async () => {
+    const dir = pinned()
     const node = fakeNode()
     const c = make(dir, node)
-    const h = '0x' + 'ab'.repeat(32)
-    await c.answer([rd('eth_getTransactionReceipt', [h])])
-    await c.answer([rd('eth_getTransactionReceipt', [h])])
-    expect(node.asked.filter((x) => x.method === 'eth_getTransactionReceipt').length).toBe(2)
-    await c.answer([rd('eth_getStorageAt', [ADDR, '0x0', '0x9999'])])
-    await c.answer([rd('eth_getStorageAt', [ADDR, '0x0', '0x9999'])])
-    expect(node.asked.filter((x) => x.method === 'eth_getStorageAt').length).toBe(2)
-    await c.answer([rd('eth_getStorageAt', [ADDR, '0x0', 'pending'])])
-    await c.answer([rd('eth_getStorageAt', [ADDR, '0x0', 'pending'])])
-    expect(node.asked.filter((x) => x.method === 'eth_getStorageAt').length).toBe(4)
+    for (const block of ['0x9999', '0x']) {
+      await c.answer([rd('eth_getStorageAt', [ADDR, '0x0', block])])
+      await c.answer([rd('eth_getStorageAt', [ADDR, '0x0', block])])
+    }
+    expect(asked(node, 'eth_getStorageAt')).toBe(4)
+    expect(node.asked.at(-1)!.params![2]).toBe('0x') // not rewritten to the pin
+    const [pend] = await c.answer([rd('eth_getStorageAt', [ADDR, '0x0', 'pending'])])
+    expect(pend!.error?.code).toBe(-32602)
+    const [est] = await c.answer([rd('eth_estimateGas', [{ to: ADDR }, null])])
+    expect(est!.error).toBeDefined() // asked, the node has none
+    expect(node.asked.at(-1)!.params![1]).toBe('0x3e8') // and at the pin, not at the head
     await c.answer([rd('eth_unknownThing', [])])
-    expect((await c.answer([rd('eth_unknownThing', [])]))[0]!.error).toBeDefined()
-    expect(c.stats.passed.eth_unknownThing).toBe(2)
+    expect(c.stats.passed.eth_unknownThing).toBe(1)
   })
 
-  test('logs: a bounded range under the pin is kept (empty too), an open or later one is not', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'fc-'))
+  test('logs: an empty list is kept for this run only; one with a log is kept on disk', async () => {
+    const dir = pinned()
     const node = fakeNode()
     const c = make(dir, node)
-    const bounded = rd('eth_getLogs', [{ address: ADDR, fromBlock: '0x10', toBlock: '0x20' }])
-    await c.answer([bounded])
-    await c.answer([bounded])
-    expect(node.asked.filter((x) => x.method === 'eth_getLogs').length).toBe(1)
-    const later = rd('eth_getLogs', [{ address: ADDR, fromBlock: '0x10', toBlock: '0x7777' }])
-    await c.answer([later])
-    await c.answer([later])
-    expect(node.asked.filter((x) => x.method === 'eth_getLogs').length).toBe(3)
+    const empty = rd('eth_getLogs', [{ address: ADDR, fromBlock: '0x10', toBlock: '0x20' }])
+    const full = rd('eth_getLogs', [{ address: '0x00000000000000000000000000000000000000aa', fromBlock: '0x10', toBlock: '0x20' }])
+    await c.answer([empty, full])
+    await c.answer([empty, full])
+    expect(asked(node, 'eth_getLogs')).toBe(2)
+    const next = fakeNode()
+    const d = make(dir, next)
+    await d.answer([empty, full])
+    expect(asked(next, 'eth_getLogs')).toBe(1) // the empty one again, the full one from disk
+    appendFileSync(shardFile(dir, '32'), `${JSON.stringify(['eth_getLogs', [{ address: '0x00000000000000000000000000000000000000bb', fromBlock: '0x10', toBlock: '0x20' }]])}\t[]\n`) // one an older version left
+    const old = fakeNode()
+    await make(dir, old).answer([rd('eth_getLogs', [{ address: '0x00000000000000000000000000000000000000bb', fromBlock: '0x10', toBlock: '0x20' }])])
+    expect(asked(old, 'eth_getLogs')).toBe(1)
   })
 
-  test('a read by the hash of the pin is a read by its number, and what was kept by hash before is still served', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'fc-'))
-    const node = fakeNode()
-    const pinHash = `0x${'3e8'.padStart(64, '0')}`
+  test('a batch: each call gets the answer of ITS call, in any order the node answers', async () => {
+    const dir = pinned()
+    const node = fakeNode({ reverse: true })
     const c = make(dir, node)
-    await c.answer([rd('eth_blockNumber', [])]) // takes the pin
-    await c.answer([rd('eth_getStorageAt', [ADDR, '0x5', { blockHash: pinHash }])])
-    const asked = node.asked.find((x) => x.method === 'eth_getStorageAt')!
-    expect(asked.params![2]).toBe('0x3e8') // asked by number
-    await c.answer([rd('eth_getStorageAt', [ADDR, '0x5', '0x3e8'])])
-    expect(node.asked.filter((x) => x.method === 'eth_getStorageAt').length).toBe(1)
-    // an entry kept by hash by an earlier version
-    const legacy = JSON.stringify(['eth_getStorageAt', [ADDR, '0x6', { blockHash: pinHash }]])
-    appendFileSync(join(dir, '8453', 'blocks', 'static.jsonl'), `${legacy}\t"0x${'ab'.padStart(64, '0')}"\n`)
-    const later = fakeNode()
-    const d = make(dir, later)
-    const [r] = await d.answer([rd('eth_getStorageAt', [ADDR, '0x6', { blockHash: pinHash }])])
-    expect(r!.result).toBe(`0x${'ab'.padStart(64, '0')}`)
-    expect(later.asked.some((x) => x.method === 'eth_getStorageAt')).toBe(false)
+    const out = await c.answer([rd('eth_getStorageAt', [ADDR, '0x1', '0x1'], 'a'), rd('eth_getStorageAt', [ADDR, '0x2', '0x2'], 'b'), rd('eth_getStorageAt', [ADDR, '0x3', '0x3'], 'c')])
+    expect(out.map((r) => [r.id, r.result])).toEqual([['a', `0x${'1'.padStart(64, '0')}`], ['b', `0x${'2'.padStart(64, '0')}`], ['c', `0x${'3'.padStart(64, '0')}`]])
+    const again = await make(dir, fakeNode()).answer([rd('eth_getStorageAt', [ADDR, '0x2', '0x2'], 'z')])
+    expect(again[0]!.result).toBe(`0x${'2'.padStart(64, '0')}`)
   })
 
-  test('anvil_* is answered here, never asked of the upstream', async () => {
+  test('upstreamCall: three calls, two of them rate limited the first time, each answer comes back with the id of its call and the upstream is not named', async () => {
+    let round = 0
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const body = (await req.json()) as RpcCall | RpcCall[]
+        const calls = Array.isArray(body) ? body : [body]
+        round++
+        const res: RpcAnswer[] = calls.map((c): RpcAnswer => {
+          const wanted = Number(c.params![0])
+          if (round === 1 && wanted !== 1) return { jsonrpc: '2.0', id: c.id, error: { code: -32005, message: `rate limit exceeded on ${server.url.host}` } }
+          return { jsonrpc: '2.0', id: c.id, result: `value-${wanted}` }
+        })
+        return Response.json(Array.isArray(body) ? res : res[0])
+      },
+    })
+    try {
+      const out = await upstreamCall(`http://${server.url.host}/secret-key-1234`)([rd('x', [0], 'a'), rd('x', [1], 'b'), rd('x', [2], 'c')])
+      expect(out.map((r) => [r.id, r.result])).toEqual([['a', 'value-0'], ['b', 'value-1'], ['c', 'value-2']])
+      // -32005 whose text names no rate is an answer, not a reason to ask again
+      round = 5
+      const big = Bun.serve({ port: 0, fetch: () => Response.json({ jsonrpc: '2.0', id: 0, error: { code: -32005, message: 'query returned more than 10000 results http://x.example/key' } }) })
+      const [r] = await upstreamCall(`http://${big.url.host}/k`)([rd('x', [0])])
+      expect(r!.error?.message).not.toContain('x.example')
+      big.stop(true)
+    } finally {
+      server.stop(true)
+    }
+    expect(scrub('failed at https://node.example/v2/abcdef123456 for abcdef123456', 'https://node.example/v2/abcdef123456')).not.toMatch(/node\.example|abcdef/)
+  })
+
+  test('a torn line: the next append starts a new line, the torn key is asked again, the others are served', async () => {
+    const dir = pinned()
+    const c = make(dir, fakeNode())
+    await c.answer([rd('eth_blockNumber', [])])
+    const file = shardFile(dir, '1000')
+    const good = JSON.stringify(['eth_getStorageAt', [ADDR, '0x9', '0x3e8']])
+    writeFileSync(file, `${good}\t"0x09"\n${JSON.stringify(['eth_getStorageAt', [ADDR, '0xa', '0x3e8']])}\t"0x0`) // crash in the middle
     const node = fakeNode()
-    const c = make(mkdtempSync(join(tmpdir(), 'fc-')), node)
-    const [r] = await c.answer([rd('anvil_nodeInfo', [])])
-    expect(r!.error?.code).toBe(-32601)
-    expect(node.asked.some((x) => x.method === 'anvil_nodeInfo')).toBe(false)
+    const d = make(dir, node)
+    const out = await d.answer([rd('eth_getStorageAt', [ADDR, '0xb', '0x3e8'], 1), rd('eth_getStorageAt', [ADDR, '0x9', '0x3e8'], 2)])
+    expect(out[1]!.result).toBe('0x09')
+    const lines = readFileSync(file, 'utf8').split('\n')
+    expect(lines.length).toBe(4) // good, torn, the new one, and the end
+    const e = fakeNode()
+    const out2 = await make(dir, e).answer([rd('eth_getStorageAt', [ADDR, '0xb', '0x3e8']), rd('eth_getStorageAt', [ADDR, '0xa', '0x3e8'])])
+    expect(out2[0]!.result).toBe(`0x${'3e8'.padStart(64, '0')}`)
+    expect(asked(e, 'eth_getStorageAt')).toBe(1) // 0xa: the torn one, asked again
+    // a line whose value does not parse (two joined) is not served either
+    appendFileSync(file, `${JSON.stringify(['eth_getStorageAt', [ADDR, '0xc', '0x3e8']])}\t"0x0${JSON.stringify(['eth_getStorageAt', [ADDR, '0xd', '0x3e8']])}\t"0x0d"\n`)
+    const f = fakeNode()
+    await make(dir, f).answer([rd('eth_getStorageAt', [ADDR, '0xc', '0x3e8'])])
+    expect(asked(f, 'eth_getStorageAt')).toBe(1)
   })
 
-  test('offline: what is on disk is served, the rest is an error that names it, and nothing is asked', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'fc-'))
+  test('offsets are bytes, and a file that got shorter is read again from 0', async () => {
+    const dir = pinned()
+    const c = make(dir, fakeNode())
+    await c.answer([rd('eth_blockNumber', [])])
+    const file = shardFile(dir, '1000')
+    const line = (n: number, v: string) => `${JSON.stringify(['eth_getStorageAt', [ADDR, `0x${n}`, '0x3e8']])}\t${JSON.stringify(v)}\n`
+    writeFileSync(file, line(1, 'é€ü'))
+    const node = fakeNode()
+    const d = make(dir, node)
+    expect((await d.answer([rd('eth_getStorageAt', [ADDR, '0x1', '0x3e8'])]))[0]!.result).toBe('é€ü')
+    appendFileSync(file, line(2, '0x02'))
+    expect((await d.answer([rd('eth_getStorageAt', [ADDR, '0x2', '0x3e8'])]))[0]!.result).toBe('0x02')
+    truncateSync(file, 0)
+    writeFileSync(file, line(3, '0x03'))
+    expect((await d.answer([rd('eth_getStorageAt', [ADDR, '0x3', '0x3e8'])]))[0]!.result).toBe('0x03')
+    expect(asked(node, 'eth_getStorageAt')).toBe(0)
+  })
+
+  test('offline: what is on disk is served; the first read that is not stops with a line and the count; so does no chain, no pin, a newest suite', async () => {
+    const dir = pinned()
     const warm = make(dir, fakeNode())
     await warm.answer([rd('eth_getStorageAt', [ADDR, '0x1', 'latest'])])
     const node = fakeNode()
     const off = make(dir, node, { offline: true })
-    const [hit, miss] = await off.answer([rd('eth_getStorageAt', [ADDR, '0x1', '0x3e8']), rd('eth_getStorageAt', [ADDR, '0x2', '0x3e8'], 2)])
-    expect(hit!.result).toBeDefined()
-    expect(miss!.error?.message).toContain('upstream is switched off')
-    expect(node.asked.length).toBe(0)
+    expect((await off.answer([rd('eth_getStorageAt', [ADDR, '0x1', '0x3e8'])]))[0]!.result).toBeDefined()
+    await expect(off.answer([rd('eth_getStorageAt', [ADDR, '0x2', '0x3e8'])])).rejects.toThrow('not on disk')
+    expect(off.stops[0]).toContain('eth_getStorageAt')
     expect(off.stats.offlineMisses).toBe(1)
+    expect(node.asked.length).toBe(0)
+    await expect(make(dir, node, { offline: true, expectChainId: undefined }).answer([rd('eth_blockNumber', [])])).rejects.toThrow('which chain')
+    await expect(make(mkdtempSync(join(tmpdir(), 'fc-')), node, { offline: true }).answer([rd('eth_blockNumber', [])])).rejects.toThrow('no pin')
+    expect(offlineRefusal(true, true, true)).toContain('newest')
+    expect(offlineRefusal(true, false, false)).toContain('FORK_CACHE=0')
+    expect(offlineRefusal(false, true, false)).toBeUndefined()
   })
 
-  test('the cap stops the process with a line that says why', async () => {
+  test('the chain the suite expects is the upstream\'s', async () => {
+    await expect(make(pinned(), fakeNode(), { expectChainId: 1 }).answer([rd('eth_blockNumber', [])])).rejects.toThrow('forks chain 1')
+  })
+
+  test('a pin the chain does not have stops the run; so does a block that says another hash for its number; an old pin warns and then stops', async () => {
+    const bad = make(pinned({ hash: `0x${'ab'.repeat(32)}` }), fakeNode())
+    await expect(bad.answer([rd('eth_blockNumber', [])])).rejects.toThrow('not on the chain')
+    const dir = pinned()
+    const c = make(dir, fakeNode())
+    await c.answer([rd('eth_blockNumber', [])])
+    const lie = fakeNode()
+    const orig = lie.call
+    lie.call = async (calls) => (await orig(calls)).map((a, i) => (calls[i]!.method === 'eth_getBlockByNumber' && calls[i]!.params![0] === '0x3e8' ? { ...a, result: { number: '0x3e8', hash: `0x${'cd'.repeat(32)}` } } : a))
+    const d = make(dir, lie)
+    await expect(d.answer([rd('eth_getBlockByNumber', ['0x3e8', false])])).rejects.toThrow() // at its start (the hash compare) or as an answer
+    await expect(make(pinned({ ageDays: 15 }), fakeNode()).answer([rd('eth_blockNumber', [])])).rejects.toThrow('days old')
+    await expect(make(pinned({ ageDays: 15 }), fakeNode(), { pinMaxDays: 0 }).answer([rd('eth_blockNumber', [])])).resolves.toBeDefined()
+  })
+
+  test('by hash: a receipt is kept only with a block number not above the pin; a block by hash is read by number once its number is known', async () => {
+    const dir = pinned()
+    const node = fakeNode()
+    const c = make(dir, node)
+    for (const h of [R_OK, R_LATE, R_OK, R_LATE]) await c.answer([rd('eth_getTransactionReceipt', [h])])
+    expect(asked(node, 'eth_getTransactionReceipt')).toBe(3) // R_OK once
+    await c.answer([rd('eth_getBlockByNumber', ['0x20', false])]) // its hash is learnt from this
+    await c.answer([rd('eth_getStorageAt', [ADDR, '0x7', { blockHash: hashOf(0x20) }])])
+    expect(node.asked.at(-1)!.params![2]).toBe('0x20')
+  })
+
+  test('0x for an address this run saw with code is not kept', async () => {
+    const dir = pinned()
+    const c = make(dir, fakeNode())
+    const proxy = '0x000000000000000000000000000000000000c0de'
+    expect((await c.answer([rd('eth_getCode', [proxy, '0x200'])]))[0]!.result).toBe('0x6080')
+    expect((await c.answer([rd('eth_getCode', [proxy, '0x10'])]))[0]!.result).toBe('0x') // before it was deployed: fine
+    expect(c.stats.suspect).toBe(0)
+    const d = make(dir, fakeNode())
+    await d.answer([rd('eth_getCode', [proxy, '0x200'])])
+    d['codeAt'].set(proxy, 0x20)
+    expect((await d.answer([rd('eth_getCode', [proxy, '0x30'])]))[0]!.result).toBe('0x')
+    expect(d.stats.suspect).toBe(1)
+  })
+
+  test('the limit counts every request, retries included, and an empty or fractional value is refused', () => {
+    outgoing.requests = 0
     const lines: string[] = []
-    const node = fakeNode()
-    const c = make(mkdtempSync(join(tmpdir(), 'fc-')), node, { cap: 3, onStop: (l) => void lines.push(l) })
-    await c.answer([rd('eth_getStorageAt', [ADDR, '0x1', 'latest'])]) // chain + head + this one
-    await c.answer([rd('eth_getStorageAt', [ADDR, '0x2', 'latest'])]).catch(() => undefined)
-    expect(lines.join('\n')).toContain('FORK_UPSTREAM_CAP of 3')
+    spendRequest(3, 'x', (l) => void lines.push(l))
+    spendRequest(3, 'x', (l) => void lines.push(l))
+    spendRequest(3, 'x', (l) => void lines.push(l))
+    expect(lines).toEqual([])
+    expect(() => spendRequest(3, 'suite', (l) => void lines.push(l))).toThrow('FORK_UPSTREAM_CAP of 3')
+    expect(lines[0]).toContain('suite')
+    outgoing.requests = 0
+    expect(wholeFromEnv('X', { X: '5' })).toBe(5)
+    expect(wholeFromEnv('X', {})).toBeUndefined()
+    for (const bad of ['', ' ', '1.5', '-1', 'abc', '1e3']) expect(() => wholeFromEnv('X', { X: bad })).toThrow('whole number')
   })
 
-  test('newest: the head of this run, no pin file, nothing on disk but the chain hint', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'fc-'))
-    const node = fakeNode()
-    const c = make(dir, node, { newest: true })
-    expect((await c.answer([rd('eth_blockNumber', [])]))[0]!.result).toBe('0x3e8')
-    await c.answer([rd('eth_getStorageAt', [ADDR, '0x1', 'latest'])])
-    await c.answer([rd('eth_getStorageAt', [ADDR, '0x1', 'latest'])])
-    expect(node.asked.filter((x) => x.method === 'eth_getStorageAt').length).toBe(1) // the run's own memory
-    expect(readdirSync(dir)).toEqual(['chains.json'])
-    const offline = make(dir, fakeNode(), { newest: true, offline: true })
-    await expect(offline.answer([rd('eth_blockNumber', [])])).rejects.toThrow('newest block')
+  test('stopping ends the process with the code and takes the suite\'s anvil with it', async () => {
+    const script = join(mkdtempSync(join(tmpdir(), 'fc-')), 'stop.ts')
+    writeFileSync(script, `import { stopProcess } from ${JSON.stringify(join(import.meta.dir, 'fork-cache.ts'))}\nconst child = Bun.spawn(['sleep', '60'])\nconsole.log(child.pid)\nstopProcess('[fork-cache] STOP: test', 86)\n`)
+    const proc = Bun.spawn(['bun', script], { stdout: 'pipe', stderr: 'pipe' })
+    const pid = Number((await new Response(proc.stdout).text()).trim())
+    expect(await proc.exited).toBe(86)
+    await Bun.sleep(300)
+    expect(() => process.kill(pid, 0)).toThrow()
   })
 
   test('nothing but chain data is on disk: no URL, no key', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'fc-'))
-    const c = make(dir, fakeNode())
-    await c.answer([rd('eth_getStorageAt', [ADDR, '0x1', 'latest'])])
+    const dir = pinned()
+    await make(dir, fakeNode()).answer([rd('eth_getStorageAt', [ADDR, '0x1', 'latest'])])
     const walk = (d: string): string[] => readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(join(d, e.name)) : [join(d, e.name)]))
     for (const f of walk(dir)) expect(readFileSync(f, 'utf8')).not.toMatch(/https?:\/\//)
+    expect(existsSync(join(dir, 'chains.json'))).toBe(false)
   })
 })
+

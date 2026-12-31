@@ -8,7 +8,7 @@
 import { spawn } from 'node:child_process'
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { clearProductionEnv, PUBLIC_UPSTREAM } from './e2e-env.ts'
+import { clearProductionEnv } from './e2e-env.ts'
 import { QUARANTINE, type SetName, scriptsOf, TIMEOUT_S } from './e2e-sets.ts'
 
 const root = join(import.meta.dir, '../../..')
@@ -18,7 +18,7 @@ mkdirSync(logDir, { recursive: true })
 // otto/mamoru#450: a shell that sourced the live operator's env passes none of it on.
 const scriptEnv = { ...process.env }
 clearProductionEnv(scriptEnv)
-console.log(`fork upstreams: Base ${process.env.E2E_RPC_URL ? 'E2E_RPC_URL' : PUBLIC_UPSTREAM.base}, Ethereum ${process.env.E2E_L1_RPC_URL ? 'E2E_L1_RPC_URL' : PUBLIC_UPSTREAM.l1}`)
+for (const v of ['E2E_RPC_URL', 'E2E_L1_RPC_URL']) if (!process.env[v]) console.log(`${v} is not set: the scripts that fork that chain stop and name it`)
 
 const NOT_SCRIPTS = new Set(['e2e-client.ts', 'e2e-all.ts', 'e2e-env.ts', 'e2e-sets.ts'])
 const args = process.argv.slice(2)

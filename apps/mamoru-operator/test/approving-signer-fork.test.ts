@@ -108,7 +108,7 @@ async function fork(chain: 'base' | 'l1' | 'monad', chainId: number): Promise<Fo
   process.env[env] = e2eUpstream(chain)
   // The Ethereum fork converts ETH: the swap reads Chainlink's ETH/USD, which has to be minutes old by the wall clock
   // (CONVERT_PRICE_UNAVAILABLE on a pin), so it forks the newest block (otto/mamoru#650).
-  const proxy: ForkProxy = startForkProxy(env, { newest: chain === 'l1' })
+  const proxy: ForkProxy = startForkProxy(env, { newest: chain === 'l1', chainId: chain === 'base' ? 8453 : chain === 'l1' ? 1 : 143 })
   const s = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
   const port = s.port as number
   s.stop(true)

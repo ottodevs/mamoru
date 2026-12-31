@@ -54,7 +54,7 @@ function check(ok: boolean, what: string): void {
 }
 
 // --- fork -----------------------------------------------------------------
-const proxy = startForkProxy('RPC_URL')
+const proxy = startForkProxy('RPC_URL', { chainId: 8453 })
 const portProbe = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
 const port = portProbe.port as number
 portProbe.stop(true)

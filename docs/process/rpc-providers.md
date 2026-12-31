@@ -214,56 +214,75 @@ The e2e scripts (`bun run e2e:smoke`) and the fork suites (`test/*-fork.test.ts`
 fork Base, Ethereum and Monad with anvil. Anvil asks its upstream for every account, slot and code it reads the first time, and a
 fork of the newest block starts at another block each run, so nothing it learnt is good for the next one (otto/mamoru#650: 14.3 M
 QuickNode credits in 20 hours, 87 % `eth_getStorageAt` on Base). So every fork reads through the fork proxy
-(`packages/scenarios/proxy/`, `startForkProxy`), which keeps what a suite reads on disk.
+(`packages/scenarios/proxy/`, `startForkProxy`), which keeps what a suite reads on disk, in `~/.cache/mamoru-forks` (`FORK_CACHE_DIR`).
 
-- **One pinned block per chain.** `latest` is the pin: a block taken once from the upstream and kept in
-  `~/.cache/mamoru-forks/pins.json` until somebody replaces it (`FORK_PIN_REFRESH=1` for one run, `FORK_PIN_TTL_HOURS=24` to
-  renew it daily). It is **not** renewed by itself: the pins of the day the cache was filled stay the pins, so a run
-  weeks later starts from the same state and asks nobody. The Base scripts already start a few minutes behind the block of
-  the pin (`settledForkArgs`) and move the fork's clock to now (`catchUpClock`).
-- **What is kept.** A read pinned to a block number or hash: state (balance, nonce, code, storage, proof, `eth_call`), a block,
-  its receipts, a transaction, its receipt, and `eth_getLogs` over a bounded range under the pin. Never an error, never a
-  null (a block, receipt or transaction that is not there yet can exist later), never a read by `pending`, `safe` or
-  `finalized`, never a block above the pin. The three fee reads have no block and are the pin's. `anvil_*`, `eth_getAccountInfo`
-  and `eth_getBlockAccessList` are answered "no such method" without asking, as a provider does. One line per answer,
-  appended with one write (a crash leaves at most a torn last line, which is skipped); no URL and no key is written there.
-- **How old a pin may be.** Measured on 31 Dec 2026 on pins from one hour to 46 hours old. Fine, with the fork's clock moved to
-  now (`catchUpClock` in the e2e scripts, and in `recovery-fork-world.ts` for the recovery forks): the Base e2e scripts
-  (`armed`, `fork`, `v4`, `guard-history`), every `*-fork.test.ts` and the four `packages/account` fork suites. Without that move
-  `guardian-team-fork` fails on a pin an hour old (a request's age is read against the wall clock). Not fine, so they say so
-  (below): the Ethereum scripts that sign a userOp against the wall clock (`BRIDGE_SIMULATION` on a pin ten minutes old,
-  `CONVERT_PRICE_UNAVAILABLE` on one an hour old) and the Ethereum fork of `approving-signer-fork` (Chainlink's ETH/USD must be
-  minutes old).
-- **A suite that needs the newest block says so.** `startForkProxy(env, { newest: true })` forks the head of the moment, as
-  before, and keeps nothing on disk. `e2e-eth-convert`, `e2e-bridge-out`, `e2e-l1-userop` and the Ethereum describe of
-  `approving-signer-fork` are those: they need an upstream every run. Two more depend on the chain's own history, not on the
-  pin: `e2e-monad-fork` forks the manifest's block 119355280, which only an archive node serves (the public `rpc.monad.xyz`,
-  its own default; once filled it needs nobody), and `e2e-rpc-count` fails on any upstream (no pinned owner holds 3 to 40
+- **One pinned block per chain, made by `pin.ts` and nothing else.** `latest` is the pin: the upstream's `finalized` block (a reorg cannot
+  take it back; on Base it is about three hours behind the head), in `<folder>/<chain id>/pin.json`. A run that finds no pin for its chain
+  (CI) forks the newest block and keeps nothing, and says so in one line. The pin is not renewed by itself, so a run weeks later starts
+  from the same state and asks nobody. Renew one chain (it fails when the finalized block is the pin already, and it removes the files of
+  the old pin): `BASE_FORK_RPC_URL=<node> bun packages/scenarios/proxy/pin.ts BASE_FORK_RPC_URL`, and `L1_RPC_URL`, `MONAD_RPC_URL` the same.
+  Then run the suites once with an upstream to fill it.
+- **Its age.** Each proxy says the block and its age at its start. It warns at three days on Monad (the free upstream serves Monad only
+  some days back: a block 135000000 answers and 125000000 does not) and at seven on the other chains, and stops at fourteen on all
+  (`FORK_PIN_MAX_DAYS`, 0 for never). A pin that nobody renews makes the end-to-end set check an older chain every week, so **the run before a
+  production release renews the pins**. With an upstream, the first read of a run compares the pin's hash with the chain's, and a block
+  that says another hash for the pin's number stops the run (exit 88): the disk would hold the state of a block that is not on the chain;
+  `rm -r ~/.cache/mamoru-forks/<chain id>` and take a new pin.
+- **What is kept.** A read pinned to a block number or hash: state (balance, nonce, code, storage, proof, `eth_call`), a block, its
+  receipts, a transaction and its receipt (only with a block number that is not above the pin) and `eth_getLogs` over a bounded range under
+  the pin. Never an error, a null, a tag that moves (`pending`, `safe`, `finalized` are refused), a block above the pin, or an **empty list
+  of logs or receipts**: a node that is behind answers `[]` with no error, so an empty one stays in memory for that run and never reaches
+  the disk. A missing, null or `latest` block is the pin, for a read that is not kept as well. `anvil_*`, `eth_getAccountInfo` and
+  `eth_getBlockAccessList` are answered "no such method". One line per answer, appended whole; a crash leaves at most half a line, the
+  next append starts on a new line, and a line whose value does not parse is not served. No URL or key is written there.
+- **A node that lacks state** can answer `0x` or zero with no error. The proxy does not keep one case it can see: `0x` as the code of
+  an address that the same run has seen with code at that block or an earlier one (`SUSPECT` in the log, `suspect` in `stats.jsonl`). A zero
+  slot it cannot tell. To drop one chain's cache: `rm -r ~/.cache/mamoru-forks/<chain id>/blocks`; the pin stays.
+- **A suite that needs the newest block says so.** `startForkProxy(env, { newest: true })` forks the head of the moment and keeps nothing:
+  `e2e-eth-convert`, `e2e-bridge-out`, `e2e-l1-userop` (userOps signed against the wall clock: `BRIDGE_SIMULATION` on a pin ten minutes
+  old, `CONVERT_PRICE_UNAVAILABLE` on one an hour old) and the Ethereum describe of `approving-signer-fork` (Chainlink's ETH/USD must be
+  minutes old). The Base e2e scripts (`armed`, `fork`, `v4`, `guard-history`) and every other fork suite passed on a pin 46 hours old, with
+  the fork's clock moved to now (`catchUpClock`; `recovery-fork-world.ts` does it when the fork is over a minute behind). Two more are
+  special: `e2e-monad-fork` forks the manifest's block 119355280, which only an archive node serves (ask for it by name,
+  `E2E_MONAD_RPC_URL=<that node>`; once filled it needs nobody), and `e2e-rpc-count` fails on any upstream (no pinned owner holds 3 to 40
   positions any more; not a cache matter).
-- **Limits.** `FORK_UPSTREAM_CAP` (default 100000 calls to the upstream in one process; 0 for none): when it is reached the
-  process stops with `[fork-cache] STOP: ...` and exit code 86, never silently. `FORK_CACHE_MAX_MB` (default 4096): over
-  it, the blocks no pin names are removed oldest first, and past that nothing more is kept (said once). `FORK_CACHE_DIR`
-  moves the folder. `FORK_CACHE=0` is the old direct proxy.
-- **Counts.** Each proxy appends one line to `~/.cache/mamoru-forks/stats.jsonl` when it stops: suite (`FORK_CACHE_LABEL`, the
-  script name under `e2e-all`), calls received, served from disk, asked of the upstream, and the methods it did not keep.
-  `FORK_CACHE_DEBUG=1` prints each miss.
-- **Upstream switched off.** `FORK_CACHE_OFFLINE=1` never asks anyone: what is on disk is served, the rest is an error that names
-  the read (`not on disk and the upstream is switched off`) and the first twenty are printed. No variable with a URL is needed.
-- **A second run is cheaper, not free.** What a run makes up is new each time: the accounts and salts it creates, the signatures and deadlines it computes from the wall
-  clock (and the storage slots keyed by their hashes), and the blocks it reads at `head - n` of its own local chain, whose head
-  moves by a few blocks from run to run. So a run asks the upstream for what no run asked before. The fork test suites make little
-  of that and, run two or three times, settle at a few percent of their first run's requests (some at under 1 %); the e2e scripts
-  (`depth`, `hold`, `multipool`, `overcap`, `v4`, `v5`, `fork`, `armed`...) make a lot, and keep asking for a third to nearly all
-  of what they asked the first time, whatever the cache holds. With the upstream switched off, a suite passes when it reads only
-  what an earlier run read; one that does not stops on the first read that is not on disk and prints which.
+- **No default upstream, and each suite says its chain.** With its variable unset (`BASE_FORK_RPC_URL`, `L1_RPC_URL`, `MONAD_RPC_URL`,
+  `MONAD_FORK_RPC_URL`, `E2E_RPC_URL`, `E2E_L1_RPC_URL`, `E2E_MONAD_RPC_URL`) a suite stops and names it: a default is a node the live
+  operators use (the first fill left `E2E_*` unset on `approving-signer-fork` and 13,000 calls went to one). Each suite gives
+  `startForkProxy` the chain it forks (`chainId`): it is compared with the upstream's `eth_chainId`, and with no upstream it is the only
+  way to know which pin to read. e2e-all hands every `FORK_*` variable on to the scripts (it clears only the production ones).
+- **Limits.** `FORK_UPSTREAM_CAP` (default 100000; 0 for none) counts every request that goes out of the process, retries included, for
+  all its proxies together; at the limit the process stops with `[fork-cache] STOP: …`, exit 86, and its anvil with it. `FORK_CACHE_MAX_MB`
+  (default 4096) is the size of the whole folder: past it nothing more is kept, said once; nothing is evicted. A cap, a size or an age
+  that is empty or not a whole number is refused. A rate limit is asked again, like a timeout, for up to 40 s in all; a JSON-RPC error is
+  taken for a rate limit only when its text says so. The text of an upstream's error has its URL, host and key taken out. `FORK_CACHE=0` is
+  the old direct proxy, with the cap and the counts.
+- **Upstream switched off.** `FORK_CACHE_OFFLINE=1` never asks anyone: what is on disk is served, and the first read that is not stops the
+  process (exit 87) and says which. A suite that asks for the newest block, or `FORK_CACHE=0`, stops too with it. No variable with a
+  URL is needed. The proxy stops its own children (the suite's anvil) when it stops the process; e2e-all also kills the whole group of a
+  script that ends.
+- **Counts.** Each proxy appends one line to `<folder>/stats.jsonl` when it ends: suite (`FORK_CACHE_LABEL`; the script name under `e2e-all`),
+  calls received, served from disk, asked of the upstream (by method), HTTP requests that carried a batch, `suspect`.
+- **A second run is cheaper, not free.** What a run makes up is new each time: the accounts and salts it creates, the signatures and
+  deadlines it computes from the wall clock (and the storage slots keyed by their hashes), and the blocks it reads at `head - n` of its own
+  local chain, whose head moves by a few blocks from run to run. The fork test suites make little of that and, run two or three times, settle
+  at a few percent of their first run's requests; the e2e scripts keep asking for a third to nearly all of it. With the upstream switched
+  off, a suite passes when it reads only what an earlier run read.
 
 ### Upstream of the forks
 
-Not one of the operator's: the operator's providers are Infura, dRPC, Alchemy and QuickNode, and its public fallbacks are
-`mainnet.base.org`, `base-rpc.publicnode.com`, `base.drpc.org`, `ethereum-rpc.publicnode.com`, `eth.drpc.org`,
-`public.blastapi.io`, `1rpc.io`, `rpc.mevblocker.io`, `rpc.monad.xyz`, `rpc2.monad.xyz`, `rpc3.monad.xyz`,
-`monad-mainnet.drpc.org` and `rpc.sentio.xyz` (`apps/mamoru-operator/src/rpc-proxy.ts`). The forks' upstream is the **Tenderly
-public gateway**, which needs no account or key:
+The forks' upstream is never a node the operators use: not in `MAMORU_RPC_FALLBACKS`, `MAMORU_RPC_TRUSTED`, `MAMORU_RPC_ROUTERS`, `RPC_URL`
+or any other list of an operator's env, nor in the defaults of `apps/mamoru-operator/src/rpc-proxy.ts`. A fork suite has no default:
+with its variable unset it stops and names it. Check a candidate by host name only, never by opening an env file to read it:
+
+```sh
+# prints the host names that the operators' env files name, never an address with its key; the candidate must not be among them
+grep -rhoE '://[^/:@ ,"]+' ~/.config/mamoru-operator*/env | sort -u | grep -iF tenderly
+# and the labels the running operators report: `rpc.providers` of /metrics names each provider by its domain
+```
+
+The forks' upstream is the **Tenderly public gateway**, which needs no account or key (the operator deploy of 1 January takes it out of
+the operator's fallbacks, so that it stays for the forks alone):
 
 | Chain | Variable | Value |
 |---|---|---|
@@ -276,9 +295,9 @@ and `eth_getStorageAt`). That depth is why it fills the Ethereum and Monad cache
 `state not available: historical state` for the pin once it was about half an hour old, and a fork that reads state the cache
 does not have yet then dies. What it does not: a rate above about 50 requests in one burst gets
 `-32005 rate limit exceeded` (the fork proxy asks again, up to 40 s, as it does for a 429), and its quota is not published, so
-the cap above is the guard. A free Tenderly account would give a key with a higher rate; none was created for this. A second
-keyless fallback for Base and Ethereum is the Nodies gateway (`base-pokt.nodies.app`, `eth-pokt.nodies.app`; no Monad). Paid plans and extra free accounts of a
-provider are not used for forks.
+the cap above is the guard. A free Tenderly account would give a key with a higher rate; none was created for this. Paid plans and extra
+free accounts of a provider are not used for forks. There is no second upstream: one the operators also use would put the forks'
+load on the nodes the live operator needs.
 
 ### Running them after QuickNode
 

@@ -1,31 +1,33 @@
 // otto/mamoru#650: a disk cache and one pinned block per chain in front of the upstream of the fork suites.
 //
-// Anvil asks its upstream for every account, slot and code it first reads, and with a fork of the newest block the next run
-// starts at another block, so nothing it learnt is good again. This layer sits in front of the upstream (see startForkProxy):
-//   - `latest` is the PIN of the chain: one block, taken once from the upstream and kept in `pins.json` until somebody
-//     replaces it (FORK_PIN_REFRESH=1, or FORK_PIN_TTL_HOURS for a daily one). Every run starts from the same state.
-//   - A read pinned to a block number or hash (state, code, storage, block, receipts, bounded logs) is kept on disk the
-//     first time it is answered, and served from there after. Never an error, never null (a block, receipt or
-//     transaction that is not there yet can exist later), never a tag that moves (pending, safe, finalized).
-//   - Fee reads (eth_gasPrice, eth_maxPriorityFeePerGas, eth_blobBaseFee) have no block: they are the pin's, taken the first time
-//     after it, so a fork of the pin sees one fee for as long as it lives.
-//   - FORK_UPSTREAM_CAP (default 100000 calls to the upstream in one process) stops the process with a line saying why.
-//
-// The upstream URL stays in the process: never in the cache, a log line or an error.
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync, fstatSync } from 'node:fs'
+// Anvil asks its upstream for every account, slot and code it reads the first time, and a fork of the newest block starts at
+// another block each run, so nothing it learnt is good for the next one. This layer sits in front of the upstream (startForkProxy):
+//   - The PIN of a chain is its upstream's `finalized` block, taken by pin.ts only and kept in `<dir>/<chain>/pin.json`. `latest`
+//     is the pin. A run that finds no pin for its chain (CI) forks the newest block and keeps nothing; so does a suite that asks for it.
+//   - A read pinned to a block number or hash is kept on disk the first time it is answered: one line per answer, appended whole.
+//     Never an error, never a null, never a tag that moves, never an empty list of logs or receipts (a node that is behind answers
+//     [] with no error: kept in memory for this run only), never a block above the pin.
+//   - The upstream URL stays in the process: not in the cache, a log line or an error text.
+import { appendFileSync, closeSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 export type RpcCall = { jsonrpc?: string; id?: unknown; method: string; params?: unknown[] }
 export type RpcAnswer = { jsonrpc: '2.0'; id: unknown; result?: unknown; error?: { code: number; message: string } }
-/** Sends one request to the upstream (retries and rate limits are the caller's). Returns its answer or throws. */
+/** Sends calls to the upstream (retries and rate limits are the caller's) and returns the answer of EACH call, with the id of that call. */
 export type UpstreamCall = (calls: RpcCall[]) => Promise<RpcAnswer[]>
-
 export type Pin = { number: number; hash: string; timestamp: number; pinnedAt: number }
-export type CacheStats = { label: string; chainId: number | null; pin: number | null; received: number; hits: number; upstream: number; stored: number; uncacheable: number; offlineMisses: number; /** Methods asked of the upstream and not kept, with how many times. */ passed: Record<string, number>; /** Methods asked of the upstream, with how many times. */ asked: Record<string, number> }
+export type CacheStats = { label: string; chainId: number | null; pin: number | null; received: number; hits: number; upstream: number; stored: number; uncacheable: number; offlineMisses: number; suspect: number; /** HTTP requests that carried more than one call. */ batches: number; passed: Record<string, number>; asked: Record<string, number> }
 
 export const DEFAULT_UPSTREAM_CAP = 100_000
 export const DEFAULT_MAX_MB = 4_096
+export const DEFAULT_PIN_MAX_DAYS = 14
+
+const HASH = /^0x[0-9a-fA-F]{64}$/
+const ADDRESS = /^0x[0-9a-fA-F]{40}$/
+/** A block number: 0x and one to thirteen hex digits (below 2^52). `0x` alone is none. */
+const NUM = /^0x[0-9a-fA-F]{1,13}$/
+const toHexNum = (n: number | bigint) => `0x${n.toString(16)}`
 
 export function cacheDir(): string {
   return process.env.FORK_CACHE_DIR?.trim() || join(process.env.XDG_CACHE_HOME || join(homedir(), '.cache'), 'mamoru-forks')
@@ -33,40 +35,79 @@ export function cacheDir(): string {
 export function cacheEnabled(): boolean {
   return process.env.FORK_CACHE !== '0'
 }
-
-const HEX = /^0x[0-9a-fA-F]*$/
-const HASH = /^0x[0-9a-fA-F]{64}$/
-const toHexNum = (n: number | bigint) => `0x${n.toString(16)}`
-
-/** Methods whose params[idx] is the block they read at. */
-const BLOCK_AT: Record<string, number> = {
-  eth_getBalance: 1,
-  eth_getCode: 1,
-  eth_getTransactionCount: 1,
-  eth_getStorageAt: 2,
-  eth_getProof: 2,
-  eth_call: 1,
-  eth_getBlockByNumber: 0,
-  eth_getBlockReceipts: 0,
-  eth_getBlockTransactionCountByNumber: 0,
-  eth_getTransactionByBlockNumberAndIndex: 0,
+export const pinFile = (dir: string, chainId: number) => join(dir, String(chainId), 'pin.json')
+export function readPin(dir: string, chainId: number): Pin | undefined {
+  try {
+    return JSON.parse(readFileSync(pinFile(dir, chainId), 'utf8')) as Pin
+  } catch {
+    return undefined
+  }
 }
-/** Methods keyed by a hash that is itself immutable; cached when the answer is not null. */
+let tmpCount = 0
+/** Writes through a temporary name that is unique for each write, then renames. */
+export function writeAtomic(path: string, text: string): void {
+  const tmp = `${path}.${process.pid}.${tmpCount++}.${Date.now()}.tmp`
+  writeFileSync(tmp, text)
+  renameSync(tmp, path)
+}
+
+/** A whole number from the environment: unset is undefined; empty, negative, fractional or anything else is refused. */
+export function wholeFromEnv(name: string, env: Record<string, string | undefined> = process.env): number | undefined {
+  const v = env[name]
+  if (v === undefined) return undefined
+  if (!/^\d+$/.test(v.trim())) throw new Error(`${name} must be a whole number (0 or more), got ${JSON.stringify(v)}`)
+  return Number(v.trim())
+}
+
+/** Why FORK_CACHE_OFFLINE=1 cannot go with this proxy, or undefined. */
+export function offlineRefusal(offlineAsked: boolean, newest: boolean | undefined, enabled: boolean): string | undefined {
+  if (!offlineAsked) return undefined
+  if (newest) return 'this suite asks for the newest block, which only an upstream has: run it without FORK_CACHE_OFFLINE=1'
+  if (!enabled) return 'FORK_CACHE=0 (no cache) and FORK_CACHE_OFFLINE=1 (no upstream) leave nothing to read from'
+  return undefined
+}
+
+/** Every request that went out of this process to an upstream, retries included, for all the proxies together. */
+export const outgoing = { requests: 0 }
+
+/** Counts one request about to go out; past the cap the process stops with a line that says why (exit 86). */
+export function spendRequest(cap: number, label: string, onStop?: (line: string) => void): void {
+  outgoing.requests++
+  if (cap > 0 && outgoing.requests > cap) stopProcess(`[fork-cache] STOP: FORK_UPSTREAM_CAP of ${cap} requests to the upstream reached (${label}; retries count, all the proxies of this process together); raise FORK_UPSTREAM_CAP or look at what asks so much`, 86, onStop)
+}
+
+/**
+ * Says why and ends the process: its direct children (the suite's anvil) are stopped first, since `process.exit` skips the suite's
+ * own clean-up; the proxies' `exit` listeners write their counters. A test hands `onStop` in to see the line and keep going.
+ */
+export function stopProcess(line: string, code: number, onStop?: (line: string) => void): never {
+  if (onStop) {
+    onStop(line)
+    throw new Error(line)
+  }
+  console.error(line)
+  try {
+    Bun.spawnSync(['pkill', '-TERM', '-P', String(process.pid)])
+  } catch {}
+  process.exit(code)
+}
+
+const BLOCK_AT: Record<string, number> = { eth_getBalance: 1, eth_getCode: 1, eth_getTransactionCount: 1, eth_getStorageAt: 2, eth_getProof: 2, eth_call: 1, eth_getBlockByNumber: 0, eth_getBlockReceipts: 0, eth_getBlockTransactionCountByNumber: 0, eth_getTransactionByBlockNumberAndIndex: 0 }
+/** Read at a block and not kept: a missing, null or `latest` block is the pin, never the live head. */
+const BLOCK_AT_UNKEPT: Record<string, number> = { eth_estimateGas: 1, eth_createAccessList: 1, eth_simulateV1: 1, eth_getUncleCountByBlockNumber: 0 }
 const BY_HASH = new Set(['eth_getBlockByHash', 'eth_getTransactionReceipt', 'eth_getTransactionByHash', 'eth_getBlockTransactionCountByHash', 'eth_getTransactionByBlockHashAndIndex'])
 const FEE_READS = new Set(['eth_gasPrice', 'eth_maxPriorityFeePerGas', 'eth_blobBaseFee'])
+const EMPTY_NOT_ON_DISK = new Set(['eth_getLogs', 'eth_getBlockReceipts'])
+const LIVE = new Set(['pending', 'safe', 'finalized'])
 
 type Plan =
-  | { kind: 'error'; code: number; message: string } // a method an upstream node has not got: said here, never asked
-  | { kind: 'answer'; result: unknown } // served from the pin or a constant, no upstream
-  | { kind: 'cache'; shard: string; key: string; call: RpcCall; nullOk: boolean; /** The same read as it was kept by block hash, before the number of that block was known. */ alt?: { shard: string; key: string } } // forward the rewritten call; keep the answer
-  | { kind: 'pass'; call: RpcCall } // forward, keep nothing
-
-function isLiveTag(v: unknown): boolean {
-  return v === 'pending' || v === 'safe' || v === 'finalized' || v === 'earliest'
-}
+  | { kind: 'error'; code: number; message: string } // said here, never asked
+  | { kind: 'answer'; result: unknown } // the pin or a constant
+  | { kind: 'cache'; shard: string; key: string; call: RpcCall; keep?: (result: unknown) => boolean; /** The same read as it was kept by block hash. */ alt?: { shard: string; key: string } }
+  | { kind: 'pass'; call: RpcCall } // asked, nothing kept
 
 function lowerHex(v: unknown): unknown {
-  if (typeof v === 'string' && HEX.test(v)) return v.toLowerCase()
+  if (typeof v === 'string' && /^0x[0-9a-fA-F]*$/.test(v)) return v.toLowerCase()
   if (Array.isArray(v)) return v.map(lowerHex)
   if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, x]) => [k, lowerHex(x)]))
   return v
@@ -75,165 +116,131 @@ function lowerHex(v: unknown): unknown {
 export type ForkCacheOptions = {
   /** Where the answers live; default ~/.cache/mamoru-forks. */
   dir?: string
-  /** Name of the environment variable the upstream came from: only a hint for the chain when the upstream is switched off. */
-  hint: string
   /** The suite's name for the stats line. */
-  label?: string
+  label: string
   call: UpstreamCall
-  /** Upstream switched off (FORK_CACHE_OFFLINE=1): a miss is an error, never a request. */
+  /** The chain the suite forks. Compared with the upstream's eth_chainId; with the upstream off it is the only way to know the chain. */
+  expectChainId?: number
+  /** Upstream switched off (FORK_CACHE_OFFLINE=1): the first read that is not on disk stops the process. */
   offline?: boolean
-  cap?: number
-  maxMb?: number
-  pinTtlHours?: number
-  pinRefresh?: boolean
-  /** The suite needs the newest block (its fork clock must be the wall clock's): `latest` is the head of this run, the pin file is not read or written and nothing goes to the disk. */
+  /** The suite needs the newest block (its fork clock must be the wall clock's): nothing is read from the pin or kept. */
   newest?: boolean
-  /** The pin is the block that old at the time it is taken (default 0). */
-  pinBackSeconds?: number
-  onStop?: (message: string) => void
+  /** The limit of the whole folder; past it nothing more is kept. */
+  maxMb?: number
+  /** A pin older than this many days stops the run (0: never; default 14). */
+  pinMaxDays?: number
+  onStop?: (line: string) => void
 }
 
-type Shard = { path: string; map: Map<string, string>; offset: number }
+type Shard = { path: string; map: Map<string, string>; offset: number; tailChecked: boolean }
 
 export class ForkCache {
   private readonly dir: string
-  private chain: Promise<{ chainId: number; pin: Pin }> | undefined
+  private ready_: Promise<void> | undefined
   private chainDir = ''
   private pinNumber = 0
-  /** Blocks whose number is known by their hash (the pin, and every block this process was given): a read by hash is asked by number, which a provider with a short memory of hashes still serves, and which is the key on disk. */
+  private pinHash = ''
+  /** Nothing is read from or kept on disk: a suite that asked for the newest block, or a chain with no pin. */
+  private memoryOnly = false
+  /** Blocks whose number is known by hash: the pin and every block that eth_getBlockByNumber gave this run. */
   private byHash = new Map<string, number>()
+  private codeAt = new Map<string, number>()
   private shards = new Map<string, Shard>()
   private inflight = new Map<string, Promise<RpcAnswer>>()
   private bytes = 0
   private full = false
-  private stopped = false
   readonly stats: CacheStats
 
   constructor(private readonly o: ForkCacheOptions) {
     this.dir = o.dir ?? cacheDir()
-    this.stats = { label: o.label ?? o.hint, chainId: null, pin: null, received: 0, hits: 0, upstream: 0, stored: 0, uncacheable: 0, offlineMisses: 0, passed: {}, asked: {} }
+    this.stats = { label: o.label, chainId: null, pin: null, received: 0, hits: 0, upstream: 0, stored: 0, uncacheable: 0, offlineMisses: 0, suspect: 0, batches: 0, passed: {}, asked: {} }
   }
 
-  // ---- chain and pin -------------------------------------------------------------------------------------------------
+  private stop(line: string, code = 87): never {
+    return stopProcess(`[fork-cache] STOP: ${line}`, code, this.o.onStop)
+  }
+
+  // ---- chain and pin ------------------------------------------------------------------------------------------------
 
   private async upstream1(method: string, params: unknown[] = []): Promise<unknown> {
-    const [a] = await this.send([{ jsonrpc: '2.0', id: 1, method, params }])
+    const [a] = await this.send([{ jsonrpc: '2.0', id: 0, method, params }])
     if (!a || a.error || a.result === undefined || a.result === null) throw new Error(`fork cache: the upstream did not answer ${method}${a?.error ? `: ${a.error.message}` : ''}`)
     return a.result
   }
 
-  private ready(): Promise<{ chainId: number; pin: Pin }> {
-    this.chain ??= this.resolveChain().catch((e) => {
-      this.chain = undefined
+  private ready(): Promise<void> {
+    this.ready_ ??= this.resolve().catch((e) => {
+      this.ready_ = undefined
       throw e
     })
-    return this.chain
+    return this.ready_
   }
 
-  private async resolveChain(): Promise<{ chainId: number; pin: Pin }> {
-    mkdirSync(this.dir, { recursive: true })
-    const hintsPath = join(this.dir, 'chains.json')
-    const hints = readJson<Record<string, number>>(hintsPath) ?? {}
+  private async resolve(): Promise<void> {
+    const want = this.o.expectChainId
     let chainId: number
     if (this.o.offline) {
-      chainId = hints[this.o.hint] ?? 0
-      if (!chainId) throw new Error(`fork cache: offline, and no chain is known for ${this.o.hint} (run it once with an upstream)`)
+      if (!want) this.stop('the upstream is switched off and this suite did not say which chain it forks (the chainId option of startForkProxy)')
+      chainId = want
     } else {
       chainId = Number(BigInt((await this.upstream1('eth_chainId')) as string))
-      if (hints[this.o.hint] !== chainId) writeAtomic(hintsPath, JSON.stringify({ ...(readJson<Record<string, number>>(hintsPath) ?? {}), [this.o.hint]: chainId }, null, 1))
+      if (want && chainId !== want) throw new Error(`fork cache: the upstream is chain ${chainId} and this suite forks chain ${want}`)
     }
     this.chainDir = join(this.dir, String(chainId))
-    if (this.o.newest) {
-      if (this.o.offline) throw new Error('fork cache: this suite needs the newest block, so it cannot run with the upstream switched off')
-      const head = (await this.upstream1('eth_getBlockByNumber', ['latest', false])) as { number: string; hash: string; timestamp: string }
-      const pin: Pin = { number: Number(head.number), hash: head.hash, timestamp: Number(head.timestamp), pinnedAt: Date.now() }
-      this.pinNumber = pin.number
-      this.byHash.set(pin.hash.toLowerCase(), pin.number)
-      this.stats.chainId = chainId
-      this.stats.pin = pin.number
-      return { chainId, pin }
+    this.stats.chainId = chainId
+    const pin = this.o.newest ? undefined : readPin(this.dir, chainId)
+    if (!pin) {
+      if (this.o.offline) this.stop(`chain ${chainId} has no pin (bun packages/scenarios/proxy/pin.ts), so nothing is on disk to read`)
+      if (!this.o.newest) console.error(`[fork-cache] chain ${chainId}: no pin (pin.ts takes one): forking the newest block and keeping nothing`)
+      this.memoryOnly = true
+      const head = (await this.upstream1('eth_getBlockByNumber', ['latest', false])) as { number: string; hash: string }
+      this.setPin(Number(head.number), head.hash)
+      return
     }
     mkdirSync(join(this.chainDir, 'blocks'), { recursive: true })
-    this.bytes = dirBytes(this.chainDir)
-    const pinsPath = join(this.dir, 'pins.json')
-    const read = () => readJson<Record<string, Pin>>(pinsPath) ?? {}
-    let pin = read()[String(chainId)]
-    const ttl = (this.o.pinTtlHours ?? 0) * 3_600_000
-    const expired = pin && ttl > 0 && Date.now() - pin.pinnedAt > ttl
-    if (!pin || this.o.pinRefresh || expired) {
-      if (this.o.offline) {
-        if (!pin) throw new Error(`fork cache: offline, and chain ${chainId} has no pin`)
-      } else if (!pin || this.o.pinRefresh || expired) {
-        // Two processes may start together: the one that gets the lock takes the pin, the others read it.
-        const lock = join(this.dir, `pin-${chainId}.lock`)
-        let held = false
-        try {
-          closeSync(openSync(lock, 'wx'))
-          held = true
-        } catch {
-          for (let i = 0; i < 100 && !held; i++) {
-            await Bun.sleep(200)
-            const again = read()[String(chainId)]
-            if (again && again.pinnedAt !== pin?.pinnedAt) {
-              pin = again
-              break
-            }
-            if (!existsSync(lock)) break
-          }
-          if (existsSync(lock) && statSync(lock).mtimeMs < Date.now() - 60_000) rmSync(lock, { force: true })
-        }
-        if (held) {
-          try {
-            const head = (await this.upstream1('eth_getBlockByNumber', ['latest', false])) as { number: string; hash: string; timestamp: string }
-            let b = head
-            const back = this.o.pinBackSeconds ?? 0
-            if (back > 0) {
-              const n = Number(head.number)
-              for (let step = 100; step < n; step *= 2) {
-                b = (await this.upstream1('eth_getBlockByNumber', [toHexNum(n - step), false])) as typeof head
-                if (Number(head.timestamp) - Number(b.timestamp) >= back) break
-              }
-            }
-            pin = { number: Number(b.number), hash: b.hash, timestamp: Number(b.timestamp), pinnedAt: Date.now() }
-            writeAtomic(pinsPath, JSON.stringify({ ...read(), [String(chainId)]: pin }, null, 1))
-          } finally {
-            rmSync(lock, { force: true })
-          }
-        }
-        pin ??= read()[String(chainId)]
-      }
-    }
-    if (!pin) throw new Error(`fork cache: no pin for chain ${chainId}`)
-    this.pinNumber = pin.number
-    this.byHash.set(pin.hash.toLowerCase(), pin.number)
-    this.stats.chainId = chainId
-    this.stats.pin = pin.number
-    return { chainId, pin }
+    this.bytes = dirBytes(this.dir)
+    await this.checkPin(chainId, pin)
+    this.setPin(pin.number, pin.hash)
   }
 
-  // ---- upstream with the cap ----------------------------------------------------------------------------------------
+  private setPin(number: number, hash: string): void {
+    this.pinNumber = number
+    this.pinHash = hash.toLowerCase()
+    this.byHash.set(this.pinHash, number)
+    this.stats.pin = number
+  }
+
+  /**
+   * What a suite starts from, said at its start: the block and its age; a warning at three days on Monad (the free upstream serves it
+   * only some days back) and seven on the others; a stop at fourteen (FORK_PIN_MAX_DAYS). With an upstream, one read compares the pin's
+   * hash with the chain's: a pin taken back by a reorg would leave on disk the state of a block that is not on the chain.
+   */
+  private async checkPin(chainId: number, pin: Pin): Promise<void> {
+    const ageS = Math.max(0, Math.floor(Date.now() / 1000) - pin.timestamp)
+    const days = ageS / 86_400
+    console.error(`[fork-cache] chain ${chainId}: pinned block ${pin.number}, ${days >= 1 ? `${days.toFixed(1)} days` : `${Math.floor(ageS / 3_600)} h ${Math.floor((ageS % 3_600) / 60)} min`} old${this.o.offline ? ', upstream switched off' : ''}`)
+    const renew = `NAME=<node> bun packages/scenarios/proxy/pin.ts NAME renews chain ${chainId}`
+    const max = this.o.pinMaxDays ?? DEFAULT_PIN_MAX_DAYS
+    if (max > 0 && days > max) this.stop(`the pin of chain ${chainId} is ${days.toFixed(1)} days old, over ${max} (FORK_PIN_MAX_DAYS); ${renew}`)
+    if (days > (chainId === 143 ? 3 : 7)) console.error(`[fork-cache] WARNING chain ${chainId}: the pin is ${days.toFixed(1)} days old, so this run checks a chain that old${chainId === 143 ? ' and the free upstream may not serve it' : ''}; ${renew}`)
+    if (this.o.offline) return
+    let b: { hash?: string } | undefined
+    try {
+      b = (await this.upstream1('eth_getBlockByNumber', [toHexNum(pin.number), false])) as { hash?: string }
+    } catch (e) {
+      console.error(`[fork-cache] chain ${chainId}: the pin's hash could not be compared (${e instanceof Error ? e.message : e})`)
+      return
+    }
+    if (b.hash?.toLowerCase() !== pin.hash.toLowerCase()) this.stop(`the pin of chain ${chainId} (block ${pin.number}) is not on the chain any more: the upstream has another block there. What is on disk is the state of a block that is not on the chain: rm -r ${this.chainDir} and take a new pin`, 88)
+  }
+
+  // ---- the upstream -------------------------------------------------------------------------------------------------
 
   private async send(calls: RpcCall[]): Promise<RpcAnswer[]> {
     if (this.o.offline) throw new Error('fork cache: offline')
-    const cap = this.o.cap ?? DEFAULT_UPSTREAM_CAP
-    if (cap > 0 && this.stats.upstream + calls.length > cap) this.stop(`FORK_UPSTREAM_CAP of ${cap} calls to the upstream reached (${this.stats.label}, chain ${this.stats.chainId ?? '?'}, ${this.stats.hits} served from the cache); raise FORK_UPSTREAM_CAP or look at what asks so much`)
     this.stats.upstream += calls.length
     for (const c of calls) this.stats.asked[c.method] = (this.stats.asked[c.method] ?? 0) + 1
     return this.o.call(calls)
-  }
-
-  private stop(why: string): never {
-    if (!this.stopped) {
-      this.stopped = true
-      const line = `[fork-cache] STOP: ${why}`
-      this.o.onStop ? this.o.onStop(line) : (console.error(line), this.flushStats(), process.exit(86))
-    }
-    throw new Error(`fork cache stopped: ${why}`)
-  }
-
-  private note(method: string): void {
-    this.stats.uncacheable++
-    this.stats.passed[method] = (this.stats.passed[method] ?? 0) + 1
   }
 
   flushStats(): void {
@@ -243,19 +250,19 @@ export class ForkCache {
     } catch {}
   }
 
-  // ---- shards on disk ------------------------------------------------------------------------------------------------
+  // ---- shards on disk -----------------------------------------------------------------------------------------------
 
   private shard(name: string): Shard {
     let s = this.shards.get(name)
     if (!s) {
-      s = { path: join(this.chainDir, 'blocks', `${name}.jsonl`), map: new Map(), offset: 0 }
+      s = { path: join(this.chainDir, 'blocks', `${name}.jsonl`), map: new Map(), offset: 0, tailChecked: false }
       this.shards.set(name, s)
     }
-    if (!this.o.newest) this.catchUp(s)
+    if (!this.memoryOnly) this.catchUp(s)
     return s
   }
 
-  /** Reads the whole lines another process (or an earlier run) appended since this shard was last read. */
+  /** Reads the whole lines appended since this shard was last read. Offsets are bytes. A file shorter than the offset is read again from 0. */
   private catchUp(s: Shard): void {
     let fd: number
     try {
@@ -265,7 +272,11 @@ export class ForkCache {
     }
     try {
       const size = fstatSync(fd).size
-      if (size <= s.offset) return
+      if (size < s.offset) {
+        s.offset = 0
+        s.map.clear()
+      }
+      if (size === s.offset) return
       const buf = Buffer.alloc(size - s.offset)
       let got = 0
       while (got < buf.length) {
@@ -273,148 +284,171 @@ export class ForkCache {
         if (n <= 0) break
         got += n
       }
-      const text = buf.subarray(0, got).toString('utf8')
-      const end = text.lastIndexOf('\n')
+      const end = buf.subarray(0, got).lastIndexOf(0x0a)
       if (end < 0) return
-      for (const line of text.slice(0, end).split('\n')) {
+      for (const line of buf.subarray(0, end).toString('utf8').split('\n')) {
         const t = line.indexOf('\t')
-        if (t > 0) s.map.set(line.slice(0, t), line.slice(t + 1))
+        if (t <= 0) continue
+        const key = line.slice(0, t)
+        const value = line.slice(t + 1)
+        if (value === '[]' && (key.startsWith('["eth_getLogs"') || key.startsWith('["eth_getBlockReceipts"'))) continue
+        s.map.set(key, value)
       }
-      s.offset += Buffer.byteLength(text.slice(0, end + 1))
+      s.offset += end + 1
     } finally {
       closeSync(fd)
     }
   }
 
-  private learn(method: string, result: unknown): void {
-    if (method !== 'eth_getBlockByNumber' && method !== 'eth_getBlockByHash') return
-    const b = result as { hash?: unknown; number?: unknown } | null
-    if (b && typeof b.hash === 'string' && typeof b.number === 'string' && HASH.test(b.hash) && HEX.test(b.number)) this.byHash.set(b.hash.toLowerCase(), Number(b.number))
-  }
-
-  private put(shardName: string, key: string, resultJson: string): void {
-    if (this.full) return
-    if (this.o.newest) {
-      this.shard(shardName).map.set(key, resultJson)
-      this.stats.stored++
+  private put(shardName: string, key: string, method: string, result: unknown): void {
+    const json = JSON.stringify(result)
+    const s = this.shard(shardName)
+    if (this.memoryOnly || (EMPTY_NOT_ON_DISK.has(method) && json === '[]')) {
+      s.map.set(key, json)
       return
     }
+    if (this.full) return
     const max = (this.o.maxMb ?? DEFAULT_MAX_MB) * 1_048_576
-    const line = `${key}\t${resultJson}\n`
+    const line = `${key}\t${json}\n`
     if (this.bytes + line.length > max) {
-      this.evict(max)
-      if (this.bytes + line.length > max) {
-        this.full = true
-        console.error(`[fork-cache] the cache is at its limit of ${this.o.maxMb ?? DEFAULT_MAX_MB} MB: nothing more is kept (FORK_CACHE_MAX_MB)`)
-        return
-      }
+      this.full = true
+      console.error(`[fork-cache] the folder is at its limit of ${this.o.maxMb ?? DEFAULT_MAX_MB} MB (FORK_CACHE_MAX_MB): nothing more is kept`)
+      return
     }
-    const s = this.shard(shardName)
-    // One write of one whole line with O_APPEND: another process never sees half of it; a torn tail (a crash) is skipped
-    // because a line only counts when it ends in a newline.
-    appendFileSync(s.path, line)
-    s.map.set(key, resultJson)
-    this.bytes += line.length
+    // A crash can leave half a line: the next append starts on a new line, and a line whose value does not parse is not served.
+    let prefix = ''
+    if (!s.tailChecked) {
+      s.tailChecked = true
+      try {
+        const fd = openSync(s.path, 'r')
+        try {
+          const size = fstatSync(fd).size
+          const last = Buffer.alloc(1)
+          if (size > 0 && readSync(fd, last, 0, 1, size - 1) === 1 && last[0] !== 0x0a) prefix = '\n'
+        } finally {
+          closeSync(fd)
+        }
+      } catch {}
+    }
+    appendFileSync(s.path, prefix + line)
+    s.map.set(key, json)
+    this.bytes += line.length + prefix.length
     this.stats.stored++
   }
 
-  /** Over the limit: remove the shards of blocks that no pin names, the oldest first. Pinned blocks of every chain stay. */
-  private evict(max: number): void {
-    const pins = Object.values(readJson<Record<string, Pin>>(join(this.dir, 'pins.json')) ?? {}).map((p) => String(p.number))
-    const dir = join(this.chainDir, 'blocks')
-    const files = readdirSync(dir)
-      .filter((f) => f.endsWith('.jsonl') && !pins.includes(f.replace(/\..*$/, '')) && f !== 'static.jsonl')
-      .map((f) => ({ f, st: statSync(join(dir, f)) }))
-      .sort((a, b) => a.st.mtimeMs - b.st.mtimeMs)
-    for (const { f, st } of files) {
-      if (this.bytes <= max * 0.9) break
-      rmSync(join(dir, f), { force: true })
-      this.shards.delete(f.replace(/\.jsonl$/, ''))
-      this.bytes -= st.size
-    }
+  // ---- what a request is --------------------------------------------------------------------------------------------
+
+  /** A block parameter as a number: the pin for a missing, null or `latest` one; 'live' for a tag that moves; undefined for any other. */
+  private blockOf(v: unknown): number | 'live' | undefined {
+    if (v === undefined || v === null || v === 'latest') return this.pinNumber
+    if (typeof v === 'string' && LIVE.has(v)) return 'live'
+    return typeof v === 'string' && NUM.test(v) ? Number(v) : undefined
   }
 
-  // ---- what a request is -----------------------------------------------------------------------------------------------
+  private numOk = (v: unknown): boolean => typeof v === 'string' && NUM.test(v) && Number(v) <= this.pinNumber
 
   private plan(call: RpcCall): Plan {
     const { method } = call
     const params = (call.params ?? []) as unknown[]
     const pass: Plan = { kind: 'pass', call }
-    const pinHex = toHexNum(this.pinNumber)
     const key = (m: string, p: unknown[]) => JSON.stringify([m, lowerHex(p)])
-    // Anvil tries these first and falls back to eth_getBalance, eth_getCode and eth_getTransactionCount when they fail. A
-    // node of a provider has none of them, so asking only costs a request that always fails (it is a third of a run's calls).
+    const live = (v: unknown): Plan => ({ kind: 'error', code: -32602, message: `fork cache: the block tag ${String(v)} is not served, a fork reads the pin` })
     if (/^(anvil|evm|hardhat|debug)_/.test(method) || method === 'eth_getAccountInfo' || method === 'eth_getBlockAccessList') return { kind: 'error', code: -32601, message: `the method ${method} does not exist/is not available` }
-    if (method === 'eth_blockNumber') return { kind: 'answer', result: pinHex }
-    if (method === 'eth_chainId') return { kind: 'cache', shard: 'static', key: key(method, []), call, nullOk: false }
-    if (method === 'net_version') return { kind: 'cache', shard: 'static', key: key(method, []), call, nullOk: false }
-    if (FEE_READS.has(method)) return { kind: 'cache', shard: `pin-${this.pinNumber}`, key: key(method, []), call, nullOk: false }
+    if (method === 'eth_blockNumber') return { kind: 'answer', result: toHexNum(this.pinNumber) }
+    if (method === 'eth_chainId' || method === 'net_version') return { kind: 'cache', shard: 'static', key: key(method, []), call }
+    if (FEE_READS.has(method)) return { kind: 'cache', shard: `pin-${this.pinNumber}`, key: key(method, []), call }
     if (BY_HASH.has(method)) {
-      if (!HASH.test(String(params[0]))) return pass
-      return { kind: 'cache', shard: 'static', key: key(method, params), call, nullOk: false }
+      const h = String(params[0]).toLowerCase()
+      if (!HASH.test(h)) return pass
+      const keep: Record<string, (r: unknown) => boolean> = {
+        eth_getBlockByHash: (r) => this.numOk((r as { number?: unknown })?.number),
+        eth_getBlockTransactionCountByHash: () => (this.byHash.get(h) ?? Infinity) <= this.pinNumber,
+      }
+      return { kind: 'cache', shard: 'static', key: key(method, params), call, keep: keep[method] ?? ((r) => this.numOk((r as { blockNumber?: unknown })?.blockNumber)) }
     }
     if (method === 'eth_feeHistory') {
-      const newest = params[1]
-      const n = newest === 'latest' ? this.pinNumber : typeof newest === 'string' && HEX.test(newest) ? Number(newest) : -1
-      if (n < 0 || n > this.pinNumber) return pass
+      const n = this.blockOf(params[1])
+      if (n === 'live') return live(params[1])
+      if (n === undefined || n > this.pinNumber) return pass
       const p = [params[0], toHexNum(n), ...params.slice(2)]
-      return { kind: 'cache', shard: String(n), key: key(method, p), call: { ...call, params: p }, nullOk: false }
+      return { kind: 'cache', shard: String(n), key: key(method, p), call: { ...call, params: p } }
     }
     if (method === 'eth_getLogs') {
       const f = { ...((params[0] ?? {}) as Record<string, unknown>) }
-      if (typeof f.blockHash === 'string' && HASH.test(f.blockHash)) return { kind: 'cache', shard: 'static', key: key(method, [f]), call, nullOk: true }
-      const norm = (v: unknown, dflt: number) => (v === undefined || v === 'latest' ? dflt : typeof v === 'string' && HEX.test(v) ? Number(v) : -1)
-      const from = norm(f.fromBlock, this.pinNumber)
-      const to = norm(f.toBlock, this.pinNumber)
-      if (from < 0 || to < 0 || from > to || to > this.pinNumber) return pass // unbounded, a live tag or past the pin
+      if (typeof f.blockHash === 'string' && HASH.test(f.blockHash)) return { kind: 'cache', shard: 'static', key: key(method, [f]), call }
+      const from = this.blockOf(f.fromBlock)
+      const to = this.blockOf(f.toBlock)
+      if (from === 'live' || to === 'live') return live(from === 'live' ? f.fromBlock : f.toBlock)
+      if (from === undefined || to === undefined || from > to || to > this.pinNumber) return pass
       f.fromBlock = toHexNum(from)
       f.toBlock = toHexNum(to)
-      return { kind: 'cache', shard: String(to), key: key(method, [f]), call: { ...call, params: [f, ...params.slice(1)] }, nullOk: true }
+      return { kind: 'cache', shard: String(to), key: key(method, [f]), call: { ...call, params: [f, ...params.slice(1)] } }
     }
-    const at = BLOCK_AT[method]
-    if (at !== undefined) {
-      let b = params[at]
-      if (b === undefined && method !== 'eth_getBlockByNumber') b = 'latest'
-      if (b === 'latest') b = pinHex
-      let shard: string | undefined
-      let norm: unknown = b
-      let alt: { shard: string; key: string } | undefined
-      if (typeof b === 'string' && HEX.test(b) && b.length <= 18) {
-        norm = toHexNum(BigInt(b))
-        shard = String(Number(b))
-      } else if (b && typeof b === 'object') {
-        const o = b as { blockNumber?: string; blockHash?: string }
-        const known = o.blockHash && HASH.test(o.blockHash) ? this.byHash.get(o.blockHash.toLowerCase()) : undefined
-        if (known !== undefined) {
-          const byHash = [...params]
-          while (byHash.length <= at) byHash.push(undefined)
-          alt = { shard: 'static', key: key(method, byHash) }
-          norm = toHexNum(known)
+    const at = BLOCK_AT[method] ?? BLOCK_AT_UNKEPT[method]
+    if (at === undefined) return pass
+    const b = params[at]
+    const p = [...params]
+    while (p.length <= at) p.push(undefined)
+    let shard: string | undefined
+    let alt: { shard: string; key: string } | undefined
+    if (b && typeof b === 'object') {
+      const o = b as { blockNumber?: unknown; blockHash?: unknown }
+      if (typeof o.blockHash === 'string' && HASH.test(o.blockHash)) {
+        const known = this.byHash.get(o.blockHash.toLowerCase())
+        if (known === undefined) shard = 'static'
+        else {
+          alt = { shard: 'static', key: key(method, p) }
+          p[at] = toHexNum(known)
           shard = String(known)
-        } else if (o.blockHash && HASH.test(o.blockHash)) shard = 'static'
-        else if (typeof o.blockNumber === 'string' && HEX.test(o.blockNumber)) {
-          norm = { blockNumber: toHexNum(BigInt(o.blockNumber)) }
-          shard = String(Number(o.blockNumber))
         }
-      } else if (typeof b === 'string' && HASH.test(b) && method !== 'eth_getBlockByNumber') shard = 'static'
-      if (shard === undefined || isLiveTag(b)) return pass
-      const p = [...params]
-      while (p.length <= at) p.push(undefined)
-      p[at] = norm
-      // A block above the pin is not served from the disk: it may be one that does not exist yet.
-      if (/^\d+$/.test(shard) && Number(shard) > this.pinNumber) return pass
-      return { kind: 'cache', shard, key: key(method, p), call: { ...call, params: p }, nullOk: false, ...(alt ? { alt } : {}) }
+      } else {
+        const n = this.blockOf(o.blockNumber)
+        if (n === 'live') return live(o.blockNumber)
+        if (n !== undefined) [p[at], shard] = [{ blockNumber: toHexNum(n) }, String(n)]
+      }
+    } else {
+      const n = this.blockOf(b)
+      if (n === 'live') return live(b)
+      if (n !== undefined) [p[at], shard] = [toHexNum(n), String(n)]
     }
-    return pass
+    if (shard === undefined) return pass
+    // A block above the pin is not served from disk (it may not exist yet) and a call that is not kept is only asked.
+    if ((/^\d+$/.test(shard) && Number(shard) > this.pinNumber) || BLOCK_AT_UNKEPT[method] !== undefined) return { kind: 'pass', call: { ...call, params: p } }
+    return { kind: 'cache', shard, key: key(method, p), call: { ...call, params: p }, ...(alt ? { alt } : {}) }
   }
 
-  // ---- the entry point -----------------------------------------------------------------------------------------------
+  /** `0x` as the code of an address that this run has seen with code at that block or an earlier one: a node that lacks the state. */
+  private suspectCode(method: string, params: unknown[] | undefined, shard: string, result: unknown): boolean {
+    const addr = params?.[0]
+    if (method !== 'eth_getCode' || !/^\d+$/.test(shard) || typeof addr !== 'string' || !ADDRESS.test(addr) || typeof result !== 'string') return false
+    const a = addr.toLowerCase()
+    const n = Number(shard)
+    const seen = this.codeAt.get(a)
+    if (result !== '0x') {
+      if (seen === undefined || n < seen) this.codeAt.set(a, n)
+      return false
+    }
+    if (seen === undefined || seen > n) return false
+    console.error(`[fork-cache] SUSPECT: ${a} has no code at block ${n} and this run has seen it with code at ${seen}: a node without that state answers 0x. If it is on disk, drop the chain's cache (docs/process/rpc-providers.md)`)
+    return true
+  }
 
-  /** Answers a batch: what the disk has is served, the rest goes to the upstream in one request. */
+  /** The number of a block is learnt from eth_getBlockByNumber alone; another hash for the pin's number stops the run. */
+  private learn(method: string, result: unknown): void {
+    const b = result as { hash?: unknown; number?: unknown } | null
+    if (method !== 'eth_getBlockByNumber' || !b || typeof b.hash !== 'string' || typeof b.number !== 'string' || !HASH.test(b.hash) || !NUM.test(b.number)) return
+    const n = Number(b.number)
+    if (n === this.pinNumber && b.hash.toLowerCase() !== this.pinHash) this.stop(`the upstream says ${b.hash} for block ${n}, the pin's number, and the pin is ${this.pinHash}: the pin is not on the chain`, 88)
+    this.byHash.set(b.hash.toLowerCase(), n)
+  }
+
+  // ---- the entry point ----------------------------------------------------------------------------------------------
+
+  /** Answers calls, one answer for each, in order: what the disk has is served, the rest goes to the upstream in one request. */
   async answer(calls: RpcCall[]): Promise<RpcAnswer[]> {
     await this.ready()
-    const out: (RpcAnswer | undefined)[] = new Array(calls.length)
-    const todo: { i: number; plan: Plan }[] = []
+    const out: RpcAnswer[] = new Array(calls.length)
+    const todo: { i: number; plan: Plan & { call: RpcCall } }[] = []
     for (let i = 0; i < calls.length; i++) {
       this.stats.received++
       const c = calls[i]!
@@ -428,86 +462,77 @@ export class ForkCache {
       } else if (plan.kind === 'cache') {
         const sh = this.shard(plan.shard)
         const hit = sh.map.get(plan.key) ?? (plan.alt ? this.shard(plan.alt.shard).map.get(plan.alt.key) : undefined)
-        if (hit !== undefined) {
-          out[i] = { jsonrpc: '2.0', id: c.id, result: JSON.parse(hit) }
-          this.learn(c.method, out[i]!.result)
-          this.stats.hits++
-        } else {
-          if (process.env.FORK_CACHE_DEBUG) console.error(`[fork-cache] miss ${c.method} ${JSON.stringify(plan.call.params ?? []).slice(0, 120)} (${sh.path.replace(this.dir, '~')}: ${sh.map.size} kept)`)
-          todo.push({ i, plan })
+        let result: unknown
+        let ok = hit !== undefined
+        try {
+          if (hit !== undefined) result = JSON.parse(hit)
+        } catch {
+          ok = false // a torn or joined line: not served, asked again, and the answer replaces it
+          sh.map.delete(plan.key)
         }
+        if (ok) {
+          out[i] = { jsonrpc: '2.0', id: c.id, result }
+          this.learn(c.method, result)
+          this.suspectCode(c.method, plan.call.params, plan.shard, result)
+          this.stats.hits++
+        } else todo.push({ i, plan })
       } else todo.push({ i, plan })
     }
     // A request already on its way for the same key is waited for, not asked twice.
     const wait: Promise<void>[] = []
-    const fresh: { i: number; plan: Plan }[] = []
+    const fresh: typeof todo = []
     for (const t of todo) {
-      const k = t.plan.kind === 'cache' ? `${t.plan.shard}|${t.plan.key}` : undefined
-      const other = k ? this.inflight.get(k) : undefined
+      const other = t.plan.kind === 'cache' ? this.inflight.get(`${t.plan.shard}|${t.plan.key}`) : undefined
       if (other) {
         wait.push(other.then((a) => void (out[t.i] = { ...a, id: calls[t.i]!.id })))
         this.stats.hits++
       } else fresh.push(t)
     }
+    if (fresh.length && this.o.offline) {
+      const t = fresh[0]!
+      this.stats.offlineMisses++
+      this.stop(`not on disk and the upstream is switched off: ${t.plan.call.method} ${JSON.stringify(t.plan.call.params ?? []).slice(0, 200)}`)
+    }
     if (fresh.length) {
-      if (this.o.offline) {
-        for (const t of fresh) {
-          this.stats.offlineMisses++
-          if (this.stats.offlineMisses <= 20 || process.env.FORK_CACHE_DEBUG) console.error(`[fork-cache] offline miss: ${t.plan.kind === 'pass' ? t.plan.call.method : (t.plan as { call: RpcCall }).call.method} ${JSON.stringify((t.plan as { call: RpcCall }).call.params ?? []).slice(0, 160)}`)
-          out[t.i] = { jsonrpc: '2.0', id: calls[t.i]!.id, error: { code: -32000, message: `fork cache: not on disk and the upstream is switched off (${(t.plan as { call: RpcCall }).call.method})` } }
-        }
-      } else {
-        const resolvers = new Map<number, (a: RpcAnswer) => void>()
-        fresh.forEach((t) => {
-          if (t.plan.kind !== 'cache') return
-          this.inflight.set(`${t.plan.shard}|${t.plan.key}`, new Promise<RpcAnswer>((res) => resolvers.set(t.i, res)))
-        })
-        let answers: RpcAnswer[] = []
-        let failure: unknown
-        try {
-          answers = await this.send(fresh.map((t, j) => ({ jsonrpc: '2.0', id: j, method: (t.plan as { call: RpcCall }).call.method, params: (t.plan as { call: RpcCall }).call.params })))
-        } catch (e) {
-          failure = e
-        }
-        fresh.forEach((t, j) => {
-          const a = answers.find((x) => x.id === j) ?? answers[j]
-          const id = calls[t.i]!.id
-          const res: RpcAnswer = failure || !a ? { jsonrpc: '2.0', id, error: { code: -32603, message: 'fork cache: the upstream is unavailable' } } : { ...a, id }
-          out[t.i] = res
-          if (t.plan.kind === 'cache') {
-            const ok = !res.error && res.result !== undefined && (res.result !== null || t.plan.nullOk)
-            if (ok) {
-              this.learn(calls[t.i]!.method, res.result)
+      const resolvers = new Map<number, (a: RpcAnswer) => void>()
+      for (const t of fresh) if (t.plan.kind === 'cache') this.inflight.set(`${t.plan.shard}|${t.plan.key}`, new Promise<RpcAnswer>((r) => resolvers.set(t.i, r)))
+      let answers: RpcAnswer[] = []
+      let failure = ''
+      try {
+        answers = await this.send(fresh.map((t, j) => ({ jsonrpc: '2.0', id: j, method: t.plan.call.method, params: t.plan.call.params })))
+      } catch (e) {
+        failure = e instanceof Error ? e.message : String(e)
+      }
+      fresh.forEach((t, j) => {
+        // By id; by place only when one call was sent.
+        const a = answers.find((x) => x.id === j) ?? (fresh.length === 1 ? answers[0] : undefined)
+        const res: RpcAnswer = a ? { ...a, id: calls[t.i]!.id } : { jsonrpc: '2.0', id: calls[t.i]!.id, error: { code: -32603, message: `fork cache: the upstream is unavailable${failure ? ` (${failure})` : ''}` } }
+        out[t.i] = res
+        if (t.plan.kind === 'cache') {
+          const ok = !res.error && res.result !== undefined && res.result !== null && (t.plan.keep?.(res.result) ?? true)
+          if (ok) {
+            this.learn(t.plan.call.method, res.result)
+            if (this.suspectCode(t.plan.call.method, t.plan.call.params, t.plan.shard, res.result)) this.stats.suspect++
+            else
               try {
-                this.put(t.plan.shard, t.plan.key, JSON.stringify(res.result))
+                this.put(t.plan.shard, t.plan.key, t.plan.call.method, res.result)
               } catch (e) {
                 console.error(`[fork-cache] could not keep an answer: ${e instanceof Error ? e.message : e}`)
               }
-            } else this.note(t.plan.call.method)
-            const done = resolvers.get(t.i)
-            this.inflight.delete(`${t.plan.shard}|${t.plan.key}`)
-            done?.(res)
-          } else this.note(calls[t.i]!.method)
-        })
-      }
+          } else this.note(t.plan.call.method)
+          this.inflight.delete(`${t.plan.shard}|${t.plan.key}`)
+          resolvers.get(t.i)?.(res)
+        } else this.note(t.plan.call.method)
+      })
     }
     await Promise.all(wait)
-    return out as RpcAnswer[]
+    return out
   }
-}
 
-function readJson<T>(path: string): T | undefined {
-  try {
-    return JSON.parse(readFileSync(path, 'utf8')) as T
-  } catch {
-    return undefined
+  private note(method: string): void {
+    this.stats.uncacheable++
+    this.stats.passed[method] = (this.stats.passed[method] ?? 0) + 1
   }
-}
-
-function writeAtomic(path: string, text: string): void {
-  const tmp = `${path}.${process.pid}.tmp`
-  writeFileSync(tmp, text)
-  renameSync(tmp, path)
 }
 
 function dirBytes(dir: string): number {

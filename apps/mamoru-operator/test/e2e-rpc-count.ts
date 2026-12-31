@@ -11,15 +11,15 @@ import { baseRegistry, address, nonfungiblePositionManagerAbi } from '@mamoru/re
 import { historyCursor, observe, type ObserveInput } from '@mamoru/rpc'
 import { assertNoKeyInArgv, sanitizedEnv } from '../../../packages/scenarios/fork/anvil.ts'
 import { startForkProxy } from '../../../packages/scenarios/proxy/index.ts'
-import { e2eBaseEnv, PUBLIC_BASE_LOGS } from './e2e-env.ts'
+import { e2eBaseEnv } from './e2e-env.ts'
 
-e2eBaseEnv({ publicUrl: PUBLIC_BASE_LOGS })
+e2eBaseEnv()
 /** Requests of one batched review, steady state (packages/rpc/test/observe-batch.test.ts). */
 const MAX_BATCHED = 12
 const HISTORY_BLOCKS = 1_500n
 const log = (m: string) => console.log(`[rpc-count] ${m}`)
 
-const proxy = startForkProxy('RPC_URL')
+const proxy = startForkProxy('RPC_URL', { chainId: 8453 })
 const anvilBin = Bun.which('anvil') ?? join(homedir(), '.foundry/bin/anvil')
 const probe = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
 const port = probe.port as number
