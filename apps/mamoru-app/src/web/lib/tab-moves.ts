@@ -54,6 +54,9 @@ export function useTabMoves(header: RefObject<HTMLElement | null> | undefined, b
   open.current = go
   const was = useRef(here)
   const swiped = useRef(false)
+  const coming = useRef<Animation[]>([])
+  /** The phone's own swipe back has just shown the page coming in. */
+  const shown = useRef(false)
   const all = tabs.join()
 
   useIsoLayoutEffect(() => {
@@ -63,11 +66,13 @@ export function useTabMoves(header: RefObject<HTMLElement | null> | undefined, b
     const mark = () => bar.current?.querySelector<HTMLElement>(':scope > .tab-mark')
     let parts: HTMLElement[] = []
     let later: ReturnType<typeof setTimeout> | undefined
+    let side = 0
     const style = (transition: string, transform = '', opacity = '') => {
       for (const el of parts) Object.assign(el.style, { transition, transform, opacity })
     }
     const home = () => {
       clearTimeout(later)
+      swiped.current = false
       style(still() ? '' : 'transform 260ms var(--e-out), opacity 260ms var(--e-out)')
       later = setTimeout(style, 280, '')
       mark()?.style.removeProperty('transition')
@@ -75,9 +80,12 @@ export function useTabMoves(header: RefObject<HTMLElement | null> | undefined, b
     }
     const stop = onDrag(page, {
       axis: 'x',
-      from: (target, at) => matchMedia(PHONE).matches && at.clientX > EDGE_PX && at.clientX < innerWidth - EDGE_PX && (visualViewport?.scale ?? 1) <= 1 && !target.closest(NOT_HERE),
-      take: () => {
+      from: (target, at) => matchMedia(PHONE).matches && at.clientX > EDGE_PX && at.clientX < innerWidth - EDGE_PX && (visualViewport?.scale ?? 1) < 1.01 && !target.closest(NOT_HERE),
+      take: (d) => {
         clearTimeout(later)
+        side = Math.sign(d)
+        // Taken before it was in its place: from there on it is the finger's.
+        for (const m of coming.current.splice(0)) m.finish()
         parts = still() ? [] : partsOf(page)
         style('none')
         mark()?.style.setProperty('transition', 'none')
@@ -85,14 +93,15 @@ export function useTabMoves(header: RefObject<HTMLElement | null> | undefined, b
       move: (d) => {
         const next = nextOf(d)
         const part = next ? Math.min(1, Math.abs(d) / (page.clientWidth * FAR * 2)) : 0
-        // Past the last tab there is nothing: it hardly gives.
+        // Past the last tab there is nothing: it hardly gives. With reduced motion only the mark says where the finger is.
         style('none', `translateX(${d * (next ? 0.4 : 0.12)}px)`, String(1 - 0.6 * part))
         if (bar.current) placeMark(bar.current, next, part)
       },
       drop: (d, v) => {
         const next = nextOf(d)
-        // A finger that was going back when it was lifted did not want the other tab.
-        const goes = v * d < 0 && Math.abs(v) > FAST ? false : Math.abs(d) > page.clientWidth * FAR || (Math.abs(v) > FAST && Math.abs(d) > SLOP_PX)
+        const fast = Math.abs(v) > FAST
+        // A finger that was going back when it was lifted did not want that tab, nor the one on the other side.
+        const goes = fast ? v * d > 0 && Math.abs(d) > SLOP_PX && (Math.sign(d) === side || Math.abs(d) > page.clientWidth * FAR) : Math.abs(d) > page.clientWidth * FAR
         if (!next || !goes) return home()
         swiped.current = true
         // It goes on by itself at once, whatever the other tab takes to be there.
@@ -117,8 +126,16 @@ export function useTabMoves(header: RefObject<HTMLElement | null> | undefined, b
     was.current = here
     swiped.current = false
     const page = header?.current?.closest('main')
-    if (!page || !from || !here || from === here || still()) return
+    const seen = shown.current
+    shown.current = false
+    if (!page || !from || !here || from === here || seen || still()) return
     const x = Math.sign(tabs.indexOf(here) - tabs.indexOf(from)) * far
-    for (const el of partsOf(page)) el.animate([{ opacity: 0, translate: `${x}px 0` }, { opacity: 1, translate: '0 0' }], { duration: 220, easing: 'cubic-bezier(0.23, 1, 0.32, 1)' })
+    coming.current = partsOf(page).map((el) => el.animate([{ opacity: 0, translate: `${x}px 0` }, { opacity: 1, translate: '0 0' }], { duration: 220, easing: 'cubic-bezier(0.23, 1, 0.32, 1)' }))
   }, [here])
+
+  useEffect(() => {
+    const back = (e: PopStateEvent) => void (shown.current = (e as PopStateEvent & { hasUAVisualTransition?: boolean }).hasUAVisualTransition === true)
+    window.addEventListener('popstate', back, true)
+    return () => window.removeEventListener('popstate', back, true)
+  }, [])
 }

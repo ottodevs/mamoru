@@ -20,11 +20,11 @@ const ready = async (page: Page, path = START) => {
   await expect.poll(() => page.evaluate(() => document.querySelector('.tab-title')!.getAnimations().length)).toBe(0)
 }
 
-type Way = { dx: number; dy?: number; ms?: number; from?: string; x?: number; back?: number; cancel?: boolean }
+type Way = { dx: number; dy?: number; ms?: number; from?: string; x?: number; back?: number; cancel?: boolean; gone?: boolean; first?: [number, number] }
 /** One finger, `dx` px to the side from the middle of `from` (or from `x`). Where the title and the mark were before it was lifted. */
-const swipe = (page: Page, { dx, dy = 0, ms = 40, from = '.tab-title h1', x, back = 0, cancel = false }: Way) =>
+const swipe = (page: Page, { dx, dy = 0, ms = 40, from = '.tab-title h1', x, back = 0, cancel = false, gone = false, first }: Way) =>
   page.evaluate(
-    async ({ dx, dy, ms, from, x, back, cancel }) => {
+    async ({ dx, dy, ms, from, x, back, cancel, gone, first }) => {
       const el = document.querySelector(from)!
       const r = el.getBoundingClientRect()
       const [x0, y0] = [x ?? 195, r.y + r.height / 2]
@@ -42,6 +42,10 @@ const swipe = (page: Page, { dx, dy = 0, ms = 40, from = '.tab-title h1', x, bac
       }
       send('touchstart', at(0))
       let kept = false
+      if (first) {
+        await rest()
+        kept = !send('touchmove', new Touch({ identifier: 1, target: el, clientX: x0 + first[0], clientY: y0 + first[1] }))
+      }
       for (let i = 1; i <= 8; i++) {
         await rest()
         kept = !send('touchmove', at(i / 8)) || kept
@@ -55,10 +59,11 @@ const swipe = (page: Page, { dx, dy = 0, ms = 40, from = '.tab-title h1', x, bac
       // The panel goes as its title does.
       const panel = document.querySelector('.home > .wc-panel')
       if (panel && getComputedStyle(panel).opacity !== getComputedStyle(title).opacity) throw new Error(`the panel is at ${getComputedStyle(panel).opacity}`)
+      if (gone) el.remove()
       send(cancel ? 'touchcancel' : 'touchend', at(1, back))
       return seen
     },
-    { dx, dy, ms, from, x, back, cancel },
+    { dx, dy, ms, from, x, back, cancel, gone, first },
   )
 
 test.describe('with a finger', () => {
@@ -85,8 +90,9 @@ test.describe('with a finger', () => {
     await swipe(page, { dx: -100, ms: 16 })
     await expect(page).toHaveURL(/\/history/)
     await ready(page)
-    for (const way of [{ dx: -70, ms: 60 }, { dx: -150, back: 40 }, { dx: -200, cancel: true }]) {
-      expect((await swipe(page, way)).x).toBeLessThan(0)
+    // Slow and short; far, then back; far, then back past where it started, which is no swipe to the other side; taken by the system.
+    for (const way of [{ dx: -70, ms: 60 }, { dx: -150, back: 40 }, { dx: -150, back: 165 }, { dx: -200, cancel: true }]) {
+      expect((await swipe(page, way)).x).not.toBe(0)
       await expect.poll(() => page.locator('.tab-title').evaluate((e) => getComputedStyle(e).transform)).toBe('none')
       await expect.poll(() => mark(page)).toBe(1)
       await expect(page).toHaveURL(/\/positions/)
@@ -115,9 +121,35 @@ test.describe('with a finger', () => {
     await expect(page).toHaveURL(/\/history/)
   })
 
-  test('a row that the finger started on is not opened', async ({ page }) => {
+  test('a first px to the side of a finger that goes down does not hold the page, nor one down hold a swipe', async ({ page }) => {
+    await ready(page)
+    expect(await swipe(page, { dx: 0, dy: 200, first: [2, 0] })).toMatchObject({ x: 0, kept: false })
+    await swipe(page, { dx: -160, first: [0, 2] })
+    await expect(page).toHaveURL(/\/history/)
+  })
+
+  test('what the finger was on goes off the page under it: the tab returns to its place', async ({ page }) => {
+    await ready(page)
+    await page.locator('.tab-title').evaluate((e) => e.insertAdjacentHTML('beforeend', '<i id="passing">.</i>'))
+    expect((await swipe(page, { dx: -160, from: '#passing', gone: true })).x).toBeLessThan(0)
+    await expect.poll(() => page.locator('.tab-title').evaluate((e) => getComputedStyle(e).transform)).toBe('none')
+    await expect.poll(() => mark(page)).toBe(1)
+    await expect(page).toHaveURL(/\/positions/)
+  })
+
+  test('a row that the finger started on is not opened, and on an iPhone a swipe starts on its switch too', async ({ page }) => {
     await ready(page, '/history?strategies=offered')
     await swipe(page, { dx: 160, from: '.hist-row .row-open' })
+    await expect(page).toHaveURL(/\/positions/)
+    await expect(page.locator('dialog[open]')).toHaveCount(0)
+    // As lib/haptics.ts finds an iPhone: no vibration, and a native switch.
+    await page.addInitScript(() => {
+      Reflect.deleteProperty(Navigator.prototype, 'vibrate')
+      Object.defineProperty(HTMLInputElement.prototype, 'switch', { value: false, configurable: true })
+    })
+    await ready(page, '/history?strategies=offered')
+    await expect(page.locator('.hist-row [data-haptick]').first()).toBeAttached()
+    await swipe(page, { dx: 160, from: '.hist-row [data-haptick]' })
     await expect(page).toHaveURL(/\/positions/)
     await expect(page.locator('dialog[open]')).toHaveCount(0)
   })

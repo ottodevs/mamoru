@@ -64,7 +64,7 @@ const ICON: Record<Tab, string> = {
 /**
  * otto/mamoru#634: the one line of a bar, which goes from tab to tab. Without it (before the page runs) each tab has its own line.
  */
-function Mark({ here }: { here: Tab | null }) {
+function Mark({ here, tabs }: { here: Tab | null; tabs: Tab[] }) {
   const ref = useRef<HTMLElement>(null)
   const [on, setOn] = useState(false)
   useLayoutEffect(() => setOn(here !== null), [here])
@@ -72,7 +72,7 @@ function Mark({ here }: { here: Tab | null }) {
     const mark = ref.current
     const nav = mark?.parentElement
     if (!mark || !nav) return
-    // The bar appeared or changed its size: the line is there at once, it does not travel.
+    // The bar appeared, or changed its size or its tabs: the line is there at once, it does not travel.
     const jump = () => {
       mark.style.transition = 'none'
       placeMark(nav)
@@ -88,7 +88,7 @@ function Mark({ here }: { here: Tab | null }) {
     })
     watch.observe(nav)
     return () => watch.disconnect()
-  }, [on])
+  }, [on, tabs.join()])
   useLayoutEffect(() => {
     if (ref.current?.parentElement) placeMark(ref.current.parentElement)
   }, [here])
@@ -98,34 +98,48 @@ function Mark({ here }: { here: Tab | null }) {
 /**
  * Opens a tab one frame later: the page of a tab is drawn in one go, and nothing else moves meanwhile unless it had left before.
  */
-function useOpenTab(nav: RefObject<HTMLElement | null>): (to: Tab) => void {
+function useOpenTab(nav: RefObject<HTMLElement | null>, here: Tab | null) {
   const navigate = useNavigate()
   const callOff = useRef<() => void>(undefined)
-  useEffect(() => () => callOff.current?.(), [])
-  return (to) => {
+  const later = useRef<ReturnType<typeof setTimeout>>(undefined)
+  const stop = () => {
     callOff.current?.()
-    if (nav.current) placeMark(nav.current, to, 1)
-    callOff.current = afterPaint(() => void navigate({ to: TAB_PATH[to] }))
+    clearTimeout(later.current)
   }
+  useEffect(() => stop, [])
+  useEffect(() => () => clearTimeout(later.current), [here])
+  const mark = (to?: Tab) => nav.current && placeMark(nav.current, to, 1)
+  const open = (to: Tab) => {
+    stop()
+    mark(to)
+    callOff.current = afterPaint(() => void navigate({ to: TAB_PATH[to] }))
+    // A tab that did not open after all gives the mark back.
+    later.current = setTimeout(mark, 1000)
+  }
+  const click = (e: MouseEvent, to: Tab) => {
+    if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return
+    // The tab that is open is the link's own.
+    if (to === here) return void (stop(), mark())
+    e.preventDefault()
+    open(to)
+  }
+  return { open, click }
 }
-
-/** A plain click on another tab. Any other (a new window, the tab that is open) is the link's own. */
-const opens = (e: MouseEvent, tab: Tab, here: Tab | null) => tab !== here && e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey
 
 /** The tabs as text links in the top bar (desktop). */
 export function MainTabs({ tabs, dots = {} }: { tabs: Tab[]; dots?: TabDots }) {
   const here = useTab()
   const nav = useRef<HTMLElement>(null)
-  const open = useOpenTab(nav)
+  const { click } = useOpenTab(nav, here)
   return (
     <nav ref={nav} className="main-tabs" aria-label="Main">
       {tabs.map((t) => (
-        <Link key={t} to={TAB_PATH[t]} onClick={(e) => (opens(e, t, here) ? (e.preventDefault(), open(t)) : undefined)} aria-current={here === t ? 'page' : undefined} data-tab={t}>
+        <Link key={t} to={TAB_PATH[t]} onClick={(e) => click(e, t)} aria-current={here === t ? 'page' : undefined} data-tab={t}>
           {tabCopy[t].label}
           {(t === 'positions' || t === 'history') && dots[t] ? <Dot tab={t} /> : null}
         </Link>
       ))}
-      <Mark here={here} />
+      <Mark here={here} tabs={tabs} />
     </nav>
   )
 }
@@ -143,12 +157,12 @@ export function BottomBar({ tabs, dots = {}, inert = false, header }: { tabs: Ta
 function BottomBarNav({ tabs, dots, inert, header }: { tabs: Tab[]; dots: TabDots; inert: boolean; header: RefObject<HTMLElement | null> | undefined }) {
   const here = useTab()
   const bar = useRef<HTMLElement>(null)
-  const open = useOpenTab(bar)
+  const { open, click } = useOpenTab(bar, here)
   useTabMoves(header, bar, tabs, here, inert, open)
   return (
     <nav ref={bar} className="tab-bar" aria-label="Main" data-testid="tab-bar" inert={inert || undefined}>
       {tabs.map((t) => (
-        <Link key={t} to={TAB_PATH[t]} onClick={(e) => (opens(e, t, here) ? (e.preventDefault(), open(t)) : undefined)} aria-current={here === t ? 'page' : undefined} data-tab={t}>
+        <Link key={t} to={TAB_PATH[t]} onClick={(e) => click(e, t)} aria-current={here === t ? 'page' : undefined} data-tab={t}>
           <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
             <path d={ICON[t]} />
           </svg>
@@ -156,7 +170,7 @@ function BottomBarNav({ tabs, dots, inert, header }: { tabs: Tab[]; dots: TabDot
           {(t === 'positions' || t === 'history') && dots[t] ? <Dot tab={t} /> : null}
         </Link>
       ))}
-      <Mark here={here} />
+      <Mark here={here} tabs={tabs} />
     </nav>
   )
 }

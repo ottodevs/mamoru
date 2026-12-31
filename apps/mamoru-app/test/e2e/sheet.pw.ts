@@ -44,6 +44,18 @@ test('pulled a little and slowly it comes back; far, it closes', async ({ page }
   await expect(page.locator('.drawer-in')).toHaveCount(0)
 })
 
+test('on an iPhone it can be pulled by a button too, which has a switch over it', async ({ page }) => {
+  await page.addInitScript(() => {
+    Reflect.deleteProperty(Navigator.prototype, 'vibrate')
+    Object.defineProperty(HTMLInputElement.prototype, 'switch', { value: false, configurable: true })
+  })
+  await page.goto(LIST)
+  await open(page)
+  await expect(page.locator('dialog[open] .xfer-close [data-haptick]')).toBeAttached()
+  await pull(page, 'dialog[open] .xfer-close [data-haptick]', 320, 60)
+  await expect(page.locator('dialog[open]')).toHaveCount(0)
+})
+
 test('up, sideways, or with something in it scrolled down, it stays', async ({ page }) => {
   await page.goto(LIST)
   await open(page)
