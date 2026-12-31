@@ -29,8 +29,17 @@ const swipe = (page: Page, { dx, dy = 0, ms = 40, from = '.tab-title h1', x, bac
       const r = el.getBoundingClientRect()
       const [x0, y0] = [x ?? 195, r.y + r.height / 2]
       const at = (k: number, extra = 0) => new Touch({ identifier: 1, target: el, clientX: x0 + dx * k + extra, clientY: y0 + dy * k })
-      const send = (type: string, t: Touch) => el.dispatchEvent(new TouchEvent(type, { bubbles: true, cancelable: true, touches: type === 'touchend' || type === 'touchcancel' ? [] : [t], changedTouches: [t] }))
-      const rest = () => new Promise((done) => setTimeout(done, ms))
+      // A clock of its own: how fast the finger goes does not depend on how busy the machine is.
+      let now = performance.now()
+      const send = (type: string, t: Touch) => {
+        const e = new TouchEvent(type, { bubbles: true, cancelable: true, touches: type === 'touchend' || type === 'touchcancel' ? [] : [t], changedTouches: [t] })
+        Object.defineProperty(e, 'timeStamp', { value: now })
+        return el.dispatchEvent(e)
+      }
+      const rest = () => {
+        now += ms
+        return new Promise((done) => setTimeout(done, 16))
+      }
       send('touchstart', at(0))
       let kept = false
       for (let i = 1; i <= 8; i++) {
@@ -38,11 +47,14 @@ const swipe = (page: Page, { dx, dy = 0, ms = 40, from = '.tab-title h1', x, bac
         kept = !send('touchmove', at(i / 8)) || kept
       }
       if (back) {
-        await new Promise((done) => setTimeout(done, 16))
+        now += 16
         send('touchmove', at(1, back))
       }
       const title = document.querySelector('.tab-title')!
       const seen = { x: Math.round(new DOMMatrix(getComputedStyle(title).transform).e), opacity: Number(getComputedStyle(title).opacity), kept }
+      // The panel goes as its title does.
+      const panel = document.querySelector('.home > .wc-panel')
+      if (panel && getComputedStyle(panel).opacity !== getComputedStyle(title).opacity) throw new Error(`the panel is at ${getComputedStyle(panel).opacity}`)
       send(cancel ? 'touchcancel' : 'touchend', at(1, back))
       return seen
     },
@@ -70,7 +82,7 @@ test.describe('with a finger', () => {
 
   test('a short flick is enough; a short slow one comes back, and so does one that turns back', async ({ page }) => {
     await ready(page)
-    await swipe(page, { dx: -100, ms: 4 })
+    await swipe(page, { dx: -100, ms: 16 })
     await expect(page).toHaveURL(/\/history/)
     await ready(page)
     for (const way of [{ dx: -70, ms: 60 }, { dx: -150, back: 40 }, { dx: -200, cancel: true }]) {
@@ -86,7 +98,7 @@ test.describe('with a finger', () => {
     const seen = await swipe(page, { dx: -180 })
     expect(seen.x).toBeLessThan(0)
     expect(seen.x).toBeGreaterThan(-30)
-    expect(await mark(page)).toBe(3)
+    await expect.poll(() => mark(page)).toBe(3)
     await expect(page).toHaveURL(/\/stats/)
   })
 
