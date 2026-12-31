@@ -80,14 +80,16 @@ export function useDialog(ref: RefObject<HTMLDialogElement | null>, open: boolea
 }
 
 /**
- * Escape is for something over the dialog that listens for it itself (a wallet picker): until the returned function is called the
- * dialog stays. In the capture phase, so it is heard before the dialog's own `onCancel`, which leaves alone what was prevented.
+ * What is over a dialog, inside it, and is not a dialog itself (a wallet picker), with how to close it. Until the returned function is
+ * called the dialog under it stays where it is: Escape is the picker's, a finger pulls nothing, the keyboard is the picker's, and Back
+ * closes the picker.
  */
-export function holdOpen(d: HTMLDialogElement): () => void {
-  const hold = (e: Event) => e.target === d && e.preventDefault()
-  d.addEventListener('cancel', hold, true)
-  return () => d.removeEventListener('cancel', hold, true)
+const over = new WeakMap<HTMLDialogElement, () => void>()
+export function putOver(d: HTMLDialogElement, close: () => void): () => void {
+  over.set(d, close)
+  return () => void (over.get(d) === close && over.delete(d))
 }
+export const whatIsOver = (d: HTMLDialogElement | null) => (d ? over.get(d) : undefined)
 
 /** Let go past this part of its height, or this fast (px per ms) after a way that nobody makes by accident, it closes. */
 const FAR = 0.3
@@ -123,7 +125,7 @@ export function useSheetPull(ref: RefObject<HTMLDialogElement | null>, enabled: 
     const off = onDrag(d, {
       axis: 'y',
       // A dialog over this one is its own.
-      from: (target) => target.closest('dialog') === d && !target.closest(HELD) && matchMedia(FROM_BELOW).matches,
+      from: (target) => !over.has(d) && target.closest('dialog') === d && !target.closest(HELD) && matchMedia(FROM_BELOW).matches,
       // Up, or inside something that can still scroll back: not this gesture.
       way: (dy, target) => dy > 0 && !scrolled(target, d),
       take: () => void (d.style.transition = 'none'),
@@ -174,7 +176,7 @@ export function useOverKeyboard(ref: RefObject<HTMLDialogElement | null>, enable
     const place = (e?: Event) => {
       const keyboard = window.innerHeight - view.height
       // Zoomed in, what is out of sight is not under a keyboard.
-      if (!matchMedia(FROM_BELOW).matches || view.scale > 1.01 || keyboard < KEYBOARD) return rest()
+      if (over.has(d) || !matchMedia(FROM_BELOW).matches || view.scale > 1.01 || keyboard < KEYBOARD) return rest()
       const up = Math.max(0, Math.round(keyboard - view.offsetTop))
       d.setAttribute('data-keyboard', '')
       d.style.translate = up ? `0 ${-up}px` : ''

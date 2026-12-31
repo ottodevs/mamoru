@@ -3,7 +3,7 @@ import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'rea
 import { encodeQr, qrPath } from '../lib/qr.ts'
 import { explorerTx, useChain } from '../lib/chain.tsx'
 import { useScrollLock } from '../lib/scroll-lock.ts'
-import { useDialog, useIsoLayoutEffect, useOverKeyboard, useSheetPull } from '../lib/sheet.ts'
+import { useDialog, useIsoLayoutEffect, useOverKeyboard, useSheetPull, whatIsOver } from '../lib/sheet.ts'
 import { useBrowserBack } from '../lib/use-back.ts'
 
 /** The mark and name. `site`: the Portfolio sends it to the website instead of back to the app (otto/mamoru#380). */
@@ -124,7 +124,7 @@ export function Modal({ open, onClose, title, plain = false, sheet = false, chil
   // otto/mamoru#546: navigating away (browser Back) closes it, so no hold outlives a visible drawer.
   useScrollLock(open, onClose)
   useDialog(ref, open)
-  useBrowserBack(onClose, open)
+  useBrowserBack(() => (whatIsOver(ref.current) ?? onClose)(), open)
   useSheetPull(ref, open, onClose)
   useOverKeyboard(ref, open && !sheet)
   useEffect(() => {
@@ -150,10 +150,10 @@ export function Modal({ open, onClose, title, plain = false, sheet = false, chil
       }}
       // Escape: closed by the app, so that it leaves like with any other way out.
       onCancel={(e) => {
-        // Prevented already: Escape was for something over it (`holdOpen`).
-        if (e.target !== ref.current || e.defaultPrevented) return
+        if (e.target !== ref.current) return
         e.preventDefault()
-        onClose()
+        // What is over it listens for Escape itself.
+        if (!whatIsOver(ref.current)) onClose()
       }}
       onClick={(e) => {
         if (e.target === ref.current) onClose()

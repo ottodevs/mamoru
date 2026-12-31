@@ -3,7 +3,7 @@
 // bundle. The picker lists the wallets installed on the phone (deep links) and shows a QR code on a computer.
 import { EthereumProvider } from '@walletconnect/ethereum-provider'
 import type { EIP1193Provider } from 'viem'
-import { holdOpen } from './sheet.ts'
+import { putOver } from './sheet.ts'
 
 const BASE = 8453
 
@@ -62,8 +62,8 @@ export async function connectWalletConnect(projectId: string): Promise<EIP1193Pr
     }
   }
   const dialog = hostPicker()
-  // Esc closes the picker (it listens for it itself) and not the dialog around it.
-  const release = dialog ? holdOpen(dialog) : undefined
+  // Escape, a finger and Back are the picker's and not the dialog's around it.
+  const release = dialog ? putOver(dialog, () => void (p.modal as { close?: () => unknown } | undefined)?.close?.()) : undefined
   try {
     await p.connect()
   } finally {
