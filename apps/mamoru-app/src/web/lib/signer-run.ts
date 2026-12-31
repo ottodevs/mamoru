@@ -387,7 +387,8 @@ export function resumeRun(d: RunDeps, networks: SignerNetworks, stranded: Pendin
   // Its details first, before any other network. The owners may have been read just before Base had it: this browser's own list
   // of what it did not save, against the signer the networks were read with, says it too.
   const unsaved = stranded ?? (signer?.onBase ? d.lib.pendingPasskeys(d.accountKey).find((p) => isIt(p.proxy, signer.address)) : undefined)
-  if (unsaved) return begin({ op: 'add', kind: 'passkey', who: unsaved.proxy, ...standOf(networks), at: BASE, work: { do: 'record', second: unsaved }, second: unsaved }, all.find((k) => k.op === 'add' && isIt(k.who, unsaved.proxy)), true)
+  // Networks read just before Base had it are in step without it: none is done here, and they are read again after the save.
+  if (unsaved) return begin({ op: 'add', kind: 'passkey', who: unsaved.proxy, at: BASE, work: { do: 'record', second: unsaved }, second: unsaved }, all.find((k) => k.op === 'add' && isIt(k.who, unsaved.proxy)), true)
   if (left) {
     const op = left.removes ? 'remove' : 'add'
     const who = left.removes ?? left.adds ?? signer?.address

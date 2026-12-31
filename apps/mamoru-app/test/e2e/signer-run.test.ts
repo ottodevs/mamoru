@@ -1162,12 +1162,25 @@ describe('#676: every network approved in a row', () => {
     expect([resumeRun(v.deps, nets({ 143: 'in-sync' }, signer), null), store.size]).toEqual([false, 0])
   })
 
+  test('the page reloaded with networks read just before Base had it: they are read again, and each one is asked', async () => {
+    // Another read, a moment later, has the passkey on Base: it is the one that nobody saved.
+    for (const owners of [[HOME], undefined]) {
+      const before = { ...nets({ 143: 'in-sync' }), owners }
+      const w = world({}, () => nets({ 143: 'behind' }, signer))
+      w.kept.push(pending)
+      store.set(`mamoru.signerRun.${w.deps.accountKey}.t1`, JSON.stringify({ op: 'add', kind: 'passkey', who: NEW, since: Date.now(), page: 'before', sent: true, next: [{ chainId: 143, safeTxHash: '0x143' }] }))
+      expect(resumeRun(w.deps, before, pending)).toBe(true)
+      await tick(20)
+      expect([w.calls[0], w.reads(), said(w).includes('send 143'), w.run().at, w.record()]).toEqual(['record', 1, true, 'end', []])
+    }
+  })
+
   test('the page reloaded with a second record of the same signer that was never sent: the approvals of the sent one go', async () => {
     const read = nets({ 143: 'behind' }, signer)
     const w = world({}, () => read)
     const one = { op: 'add', kind: 'passkey', who: NEW, since: Date.now(), page: 'before' }
     store.set(`mamoru.signerRun.${w.deps.accountKey}.t1`, JSON.stringify(one))
-    store.set(`mamoru.signerRun.${w.deps.accountKey}.t2`, JSON.stringify({ ...one, sent: true, next: [{ chainId: 143, safeTxHash: '0x143' }] }))
+    store.set(`mamoru.signerRun.${w.deps.accountKey}.t2`, JSON.stringify({ ...one, since: one.since - 60_000, sent: true, next: [{ chainId: 143, safeTxHash: '0x143' }] }))
     expect(resumeRun(w.deps, read, null)).toBe(true)
     await tick(20)
     expect([w.run().at, said(w).includes('send 143')]).toEqual(['end', true])
