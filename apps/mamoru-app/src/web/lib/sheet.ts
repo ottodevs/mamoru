@@ -67,7 +67,9 @@ export function useDialog(ref: RefObject<HTMLDialogElement | null>, open: boolea
     p.showPopover()
     for (const [e, top] of s.scrolled) (e === d ? p : e).scrollTop = top
     picture.current = p
-    void Promise.allSettled(p.getAnimations({ subtree: true }).map((m) => m.finished)).then(() => {
+    // Its own and its backdrop's: what turns inside it may never end.
+    const own = p.getAnimations({ subtree: true }).filter((m) => m.effect instanceof KeyframeEffect && m.effect.target === p)
+    void Promise.allSettled(own.map((m) => m.finished)).then(() => {
       p.remove()
       if (picture.current === p) picture.current = null
     })

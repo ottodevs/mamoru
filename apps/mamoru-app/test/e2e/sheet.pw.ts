@@ -78,6 +78,15 @@ test('closed, the page takes taps at once and the sheet is still leaving', async
   await expect(page.locator('dialog.drawer[popover]')).toHaveCount(0)
 })
 
+test('something that turns for ever inside it does not keep its picture on the screen', async ({ page }) => {
+  await page.goto(LIST)
+  await open(page)
+  await page.addStyleTag({ content: '@keyframes turn { to { rotate: 1turn } } .drawer-in header { animation: turn 1s linear infinite }' })
+  await page.locator('dialog[open] .xfer-close').dispatchEvent('click')
+  await expect(page.locator('dialog.drawer[popover]')).toHaveCount(1)
+  await expect(page.locator('dialog.drawer[popover]')).toHaveCount(0)
+})
+
 test('Back closes the sheet and the page stays; Back again leaves the page', async ({ page }) => {
   await page.goto('/positions?strategies=offered')
   await page.locator('.tab-bar a', { hasText: 'History' }).tap()
