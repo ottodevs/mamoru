@@ -10,7 +10,7 @@ import { tierCopy, withdrawSteps } from '../lib/withdraw-tiers.ts'
 import { useChain } from '../lib/chain.tsx'
 import { useMaskText } from '../lib/mask.ts'
 import { useScrollLock } from '../lib/scroll-lock.ts'
-import { useLeave, useSheetPull } from '../lib/sheet.ts'
+import { useDialog, useSheetPull } from '../lib/sheet.ts'
 import { useBrowserBack } from '../lib/use-back.ts'
 import { BasescanLink } from './ui.tsx'
 
@@ -25,15 +25,11 @@ export function Sheet({ open, onClose, kicker, title, children }: { open: boolea
   const titleId = useId()
   // otto/mamoru#546: navigating away (browser Back) closes it, so no hold outlives a visible drawer.
   useScrollLock(open, onClose)
-  useLeave(ref, open)
+  useDialog(ref, open)
   useBrowserBack(onClose, open)
   useSheetPull(ref, open, onClose)
   useEffect(() => {
-    const d = ref.current
-    if (!d) return
-    if (!open) return
-    if (!d.open) d.showModal?.()
-    titleRef.current?.focus({ preventScroll: true })
+    if (open) titleRef.current?.focus({ preventScroll: true })
   }, [open])
   return (
     <dialog

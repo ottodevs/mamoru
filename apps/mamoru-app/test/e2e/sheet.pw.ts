@@ -95,6 +95,7 @@ test('the security panel is pulled down too, and never by its seal', async ({ pa
   await page.getByTestId('security-note').locator('button').first().tap()
   await expect(page.locator('dialog.ink-dialog[open]')).toBeVisible()
   await expect.poll(() => page.evaluate(() => document.querySelector('dialog.ink-dialog[open]')!.getAnimations().length)).toBe(0)
+  await expect(page.locator('.ink-head')).toBeVisible()
   await page.evaluate(() => document.querySelector('.ink-head')!.insertAdjacentHTML('beforeend', '<i class="ink-seal" style="position:absolute;top:0;width:40px;height:40px"></i>'))
   expect(await pull(page, '.ink-head > i.ink-seal', 300, 16)).toBe(0)
   await pull(page, '.ink-head', 400, 30)
@@ -129,9 +130,9 @@ test('with reduced motion it fades and does not travel', async ({ page }) => {
   await page.emulateMedia({ reducedMotion: 'reduce' })
   await page.goto(LIST)
   await open(page)
-  await page.locator('dialog[open] .xfer-close').tap()
   const seen = await page.evaluate(async () => {
     const out: string[] = []
+    document.querySelector<HTMLElement>('dialog[open] .xfer-close')!.click()
     for (let i = 0; i < 6; i++) {
       const d = document.querySelector('dialog.drawer[popover]')
       if (d) out.push(getComputedStyle(d).transform)
@@ -139,6 +140,7 @@ test('with reduced motion it fades and does not travel', async ({ page }) => {
     }
     return out
   })
+  expect(seen.length).toBeGreaterThan(0)
   expect(seen.every((t) => t === 'none')).toBe(true)
   await expect(page.locator('.drawer-in')).toHaveCount(0)
 })

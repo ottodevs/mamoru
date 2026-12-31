@@ -12,11 +12,11 @@ function look(d: HTMLDialogElement): Seen {
 }
 
 /**
- * otto/mamoru#634: a dialog closes at once, and what was in it is unmounted at once (an approval ends there); its picture leaves after
+ * otto/mamoru#634: opens and closes a dialog with `open`. It closes at once, and what was in it is unmounted at once (an approval ends there); its picture leaves after
  * it (sheet.css). The picture is what React took off the page, in an empty copy of the dialog that nobody can touch, read or focus. It
  * is a popover, so it is over the page with its backdrop, as the dialog was. Without popovers there is none: it is gone, as ever.
  */
-export function useLeave(ref: RefObject<HTMLDialogElement | null>, open: boolean): void {
+export function useDialog(ref: RefObject<HTMLDialogElement | null>, open: boolean): void {
   const was = useRef(open)
   const seen = useRef<Seen | null>(null)
   const picture = useRef<HTMLElement | null>(null)
@@ -30,14 +30,16 @@ export function useLeave(ref: RefObject<HTMLDialogElement | null>, open: boolean
     if (!d) return
     if (open) {
       const p = picture.current
-      if (!p) return
-      // Opened again before it was gone: it comes back from where the picture is.
-      const { transform, opacity } = getComputedStyle(p)
-      d.style.setProperty('--start', transform)
-      d.style.setProperty('--start-o', opacity)
-      p.remove()
-      picture.current = null
-      d.showModal()
+      if (p) {
+        // Opened again before it was gone: it comes back from where the picture is.
+        const { transform, opacity } = getComputedStyle(p)
+        d.style.setProperty('--start', transform)
+        d.style.setProperty('--start-o', opacity)
+        p.remove()
+        picture.current = null
+      }
+      // Here, so that a `close` that the browser still has to announce finds it open.
+      if (!d.open) d.showModal?.()
       return
     }
     d.style.removeProperty('--start')
@@ -63,7 +65,7 @@ export function useLeave(ref: RefObject<HTMLDialogElement | null>, open: boolean
     p.showPopover()
     for (const [e, top] of s.scrolled) (e === d ? p : e).scrollTop = top
     picture.current = p
-    void Promise.allSettled(p.getAnimations().map((m) => m.finished)).then(() => {
+    void Promise.allSettled(p.getAnimations({ subtree: true }).map((m) => m.finished)).then(() => {
       p.remove()
       if (picture.current === p) picture.current = null
     })

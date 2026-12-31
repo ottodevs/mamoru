@@ -3,7 +3,7 @@ import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'rea
 import { encodeQr, qrPath } from '../lib/qr.ts'
 import { explorerTx, useChain } from '../lib/chain.tsx'
 import { useScrollLock } from '../lib/scroll-lock.ts'
-import { useLeave, useSheetPull } from '../lib/sheet.ts'
+import { useDialog, useSheetPull } from '../lib/sheet.ts'
 import { useBrowserBack } from '../lib/use-back.ts'
 
 /** The mark and name. `site`: the Portfolio sends it to the website instead of back to the app (otto/mamoru#380). */
@@ -123,15 +123,11 @@ export function Modal({ open, onClose, title, plain = false, sheet = false, chil
   const titleId = useId()
   // otto/mamoru#546: navigating away (browser Back) closes it, so no hold outlives a visible drawer.
   useScrollLock(open, onClose)
-  useLeave(ref, open)
+  useDialog(ref, open)
   useBrowserBack(onClose, open)
   useSheetPull(ref, open && sheet, onClose)
   useEffect(() => {
-    const d = ref.current
-    if (!d) return
-    if (!open) return
-    if (!d.open) d.showModal?.()
-    ;(titleRef.current ?? d.querySelector<HTMLElement>('[data-title]'))?.focus({ preventScroll: true })
+    if (open) (titleRef.current ?? ref.current?.querySelector<HTMLElement>('[data-title]'))?.focus({ preventScroll: true })
   }, [open])
   // The head changed while it was open (the account was read after the tap): the focus was on the title that went.
   useEffect(() => {
