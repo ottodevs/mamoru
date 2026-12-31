@@ -31,7 +31,7 @@ export function operatorStop(policy: PolicyVersion, moves: ReadonlySet<number> =
     const was = Number(last.value)
     const bps = (x: bigint) => (Number(x) / was) * 10_000
     const { still, atOnce } = pricedSince(last, obs, prices, NOTHING, policy)
-    const flow = flowSince(last, obs, value, prices, NOTHING, { owner: false, engine: engineOps(ops, last).length > 0, unsure: false }, policy)
+    const flow = flowSince(last, obs, value, prices, NOTHING, { owner: false, engine: engineOps(ops, last, Number(obs.block.number)).length > 0, unsure: false }, policy)
     if (flow < 0n) seen.out -= bps(flow)
     else if (flow > 0n) seen.over++
     // The Lab trades at the prices of the last read, so what is under `atOnce` is what the trade cost.

@@ -87,20 +87,20 @@ export function ownerMoved(ops: readonly StoredOp[], block: number, nowMs: numbe
 }
 
 /**
- * The operations of the engine that landed after the last read. They were decided on it and land at once, so before the prices moved.
- * One that reverted moved nothing. One still on its way has landed, for the interval it was sent in and for no other: a row that
- * nobody settles stays for days.
+ * The operations of the engine that landed after the last read and up to `block`, this one's. They were decided on it and land at once,
+ * so before the prices moved. One that reverted moved nothing. One still on its way has landed, for the interval it was sent in and for
+ * no other: a row that nobody settles stays for days.
  */
-export const engineOps = (ops: readonly StoredOp[], last: Pick<StopBook['last'], 'block' | 'time'>): StoredOp[] =>
-  ops.filter((o) => o.opId.startsWith('eng-') && (done(o) ? o.block > last.block : o.state === 'submitted' && (o.block ?? Infinity) > last.block && Date.parse(o.updatedAt) >= last.time * 1_000))
+export const engineOps = (ops: readonly StoredOp[], last: Pick<StopBook['last'], 'block' | 'time'>, block: number): StoredOp[] =>
+  ops.filter((o) => o.opId.startsWith('eng-') && (done(o) ? o.block > last.block && o.block <= block : o.state === 'submitted' && (o.block ?? Infinity) > last.block && Date.parse(o.updatedAt) >= last.time * 1_000))
 
 /** What the engine bought and what it sold since the last read, by token: what its quotes said. A landing written in several rows is one. */
-function tradedSince(ops: readonly StoredOp[], last: StopBook['last'], asset: string): Pick<Known, 'bought' | 'sold'> {
-  const swaps = engineOps(ops, last).filter((o) => o.amountIn && o.amountOut && o.tokenIn && o.tokenOut && o.step === 'enter_swap')
+function tradedSince(landed: readonly StoredOp[]): Pick<Known, 'bought' | 'sold'> {
+  const swaps = landed.filter((o) => o.amountIn && o.amountOut && o.tokenIn && o.tokenOut && o.step === 'enter_swap')
   const [bought, sold]: Record<string, bigint>[] = [{}, {}]
   for (const o of new Map(swaps.map((x) => [x.userOpHash?.toLowerCase() || x.opId, x])).values()) {
-    if (o.tokenOut !== asset) bought![o.tokenOut!] = (bought![o.tokenOut!] ?? 0n) + BigInt(o.amountOut!)
-    if (o.tokenIn !== asset) sold![o.tokenIn!] = (sold![o.tokenIn!] ?? 0n) + BigInt(o.quotedIn ?? o.amountIn!)
+    bought![o.tokenOut!] = (bought![o.tokenOut!] ?? 0n) + BigInt(o.amountOut!)
+    sold![o.tokenIn!] = (sold![o.tokenIn!] ?? 0n) + BigInt(o.quotedIn ?? o.amountIn!)
   }
   return { bought: bought!, sold: sold! }
 }
@@ -176,8 +176,9 @@ export function pricedSince(last: StopBook['last'], obs: Observation, prices: St
     const pools: Observation = { ...o, balances: { ...o.balances, [asset]: 0n }, vaults: [], positions: o.positions.map(fees) }
     const [rest, risk] = [stopWorthAt(pools, last.prices, policy), stopWorthAt(risky(pools), last.prices, policy)]
     const [by, fell] = [stopWorthAt(pools, now, policy) - rest, stopWorthAt(risky(pools), now, policy) - risk]
-    // `calm`: the cash and the stable tokens. `core`: what of it the prices moved, which is those too when they moved more.
-    return { rest, risk, calm: stopWorthAt(o, last.prices, policy) - risk, by, core: 2n * fell <= by ? risk : rest }
+    // `calm`: the cash and the stable tokens. `core`: what of it the prices moved, which is those too when they moved more, or when the
+    // rest alone cannot have lost that much.
+    return { rest, risk, calm: stopWorthAt(o, last.prices, policy) - risk, by, core: 2n * fell <= by && -by < risk ? risk : rest }
   }
   const then = holding(obs, last.held)
   const swapped = (by: Record<string, bigint>, sign: bigint) => parts({ ...then, balances: { ...then.balances, ...Object.fromEntries(Object.entries(by).map(([t, x]) => [t, (then.balances[t as never] ?? 0n) + sign * x])) } })
@@ -194,9 +195,9 @@ export function pricedSince(last: StopBook['last'], obs: Observation, prices: St
   // The smallest one with `x` in the pools: that and the cash of now, less what those of `x` that are gone would pay for, if they were
   // sold after the prices moved. No more than it was less what was paid out, for what came in may have come after. No less than what
   // the prices moved of it, nor than the dust of an emptied one, where a unit of rounding would be a fall.
-  const small = (x: typeof a) => [x.core, -x.by, DEFAULT_MIN_ENTRY, min(was - known.paid, x.risk + max(0n, left - max(0n, x.risk + x.by - (b.risk + b.by))))].reduce(max)
+  const small = (x: typeof a) => [x.core, DEFAULT_MIN_ENTRY, min(was - known.paid, x.risk + left - max(0n, x.risk + x.by - (b.risk + b.by)))].reduce(max)
   // What it sold missed a rise, at most all of it: more than it held then is something that came in.
-  const ways = [b, c, a.by > 0n ? { ...a, by: max(0n, d.by) } : a].map((x) => on(x.by, x.by < 0n ? small(x) : max(held + known.came, full)))
+  const ways = [b, c, { ...a, by: max(0n, d.by) }].map((x) => on(x.by, x.by < 0n ? small(x) : max(held + known.came, full)))
   return { still: was + a.by, atOnce, least: ways.reduce(min), others: (c.rest !== d.rest && b.rest + slack < net) || b.by > max(0n, c.by + d.by - a.by) + slack }
 }
 
@@ -322,8 +323,8 @@ export function nextStop(kept: StopAccount | undefined, r: StopNow, policy: Poli
   if (block <= book!.last.block) return { next: same, stop: null, unread: block === book!.last.block ? 'this block was counted already' : 'this read is of an older block than the last one' }
 
   const { last, share, high: _h, from: _f, safe: _s, since, ...marks } = book!
-  const known: Known = { came: depositsSince(r.obs, last.block, r.ops), saved: r.saved - BigInt(last.saved), paid: paidSince(r.ops, last, r.obs), ...tradedSince(r.ops, last, policy.savingsAsset) }
-  const landed = engineOps(r.ops, last)
+  const landed = engineOps(r.ops, last, block)
+  const known: Known = { came: depositsSince(r.obs, last.block, r.ops), saved: r.saved - BigInt(last.saved), paid: paidSince(r.ops, last, r.obs), ...tradedSince(landed) }
   // What came in beside one whose hash nobody has yet may be what that one sold for.
   const unsure = kept.unread !== undefined || (known.came > 0n && landed.some((o) => !o.txHash))
   const flow = flowSince(last, r.obs, value.value, prices, known, { owner: ownerMoved(r.ops, last.block, Date.parse(iso)), engine: landed.length > 0, unsure }, policy)

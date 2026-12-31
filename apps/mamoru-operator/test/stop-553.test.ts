@@ -113,6 +113,12 @@ describe('turning it on and off', () => {
       w.later()
       await w.review(SETTLED)
       expect((JSON.parse(w.disk.file) as { accounts: Record<string, AccountState> }).accounts[KEY]!.stop!.rule).toEqual(next)
+      // So with a read that does not count, the second of them.
+      w.later()
+      await w.review(SETTLED, BLIND)
+      w.set(STOP)
+      await w.review(SETTLED, BLIND)
+      expect([filed(w).rule, w.book.last.block]).toEqual([STOP, w.block - 300])
       w.crash('both')
       for (const rule of [undefined, 'x', { ...STOP, multiplier: 0 }]) {
         w.acc.stop!.rule = rule as never
@@ -416,7 +422,7 @@ describe('many small movements are never a fall (SP-06)', () => {
   test('a sale of the engine decided on the last read, and a fall after it: the fall is of what was left, and what the sale cost is not in it', async () => {
     // With its receipt read, or still on its way for all this knows.
     // Up to the slack: a swap may not cost that much, so more is something else that moved, and the fall is on all that was in the pools.
-    for (const [cost, how, fell] of [[0, {}, 0.03], [1, {}, 0.03], [5, {}, 0.03], [5, { state: 'submitted', block: undefined }, 0.03], [10, {}, 0.06]] as [number, Partial<StoredOp>, number][]) {
+    for (const [cost, how, fell] of [[0, {}, 0.03], [1, {}, 0.03], [5, {}, 0.03], [5, { state: 'submitted', block: undefined }, 0.03], [5, { state: 'submitted', block: undefined, txHash: undefined }, 0.03], [10, {}, 0.06]] as [number, Partial<StoredOp>, number][]) {
       const w = world()
       await w.review(LOOSE)
       w.later()
@@ -430,7 +436,8 @@ describe('many small movements are never a fall (SP-06)', () => {
 
   test('whose operation it was: only one of the engine, that ran, between the two reads, however long after the first', async () => {
     // The owner sells half with another wallet at the end of a fall of a fifth: the prices did 6 %, not the 3 % of what is left. No operation of the engine says that the sale came first.
-    const sold = { stable: 820, weth: 150, by: 0.8 }
+    // So of a fall of a fiftieth, where all of it is within what an operation of the engine may cost.
+    const sold: [Holds, number][] = [[{ stable: 820, weth: 150, by: 0.8 }, 0.06], [{ stable: 847, weth: 150, by: 0.98 }, 0.006]]
     const other: ((w: ReturnType<typeof world>) => void)[] = [
       () => {},
       (w) => w.engine(4, { state: 'failed', block: undefined }),
@@ -444,15 +451,18 @@ describe('many small movements are never a fall (SP-06)', () => {
       (w) => w.engine(4, { block: w.book.last.block }),
       (w) => w.engine(4, { block: B0 - 5 }),
       (w) => w.engine(4, { block: w.block + 5 }),
+      // One of the engine that ran, and one of the owner beside it.
+      (w) => (w.engine(4), w.withdraw(0, { kind: 'exit' })),
     ]
-    for (const f of other) {
-      const w = world()
-      await w.review(LOOSE)
-      w.later()
-      f(w)
-      await w.review(sold)
-      expect([w.high, 1 - Number(w.book.last.value) / 1e6 / w.high]).toEqual([expect.closeTo(1_000, 3), expect.closeTo(0.06, 4)])
-    }
+    for (const f of other)
+      for (const [x, fell] of sold) {
+        const w = world()
+        await w.review(LOOSE)
+        w.later()
+        f(w)
+        await w.review(x)
+        expect([w.high, 1 - Number(w.book.last.value) / 1e6 / w.high]).toEqual([expect.closeTo(1_000, 1), expect.closeTo(fell, 4)])
+      }
     // Reads an hour apart, with every review of that hour whole: what the engine did, it decided on the last read, whenever it landed.
     // With one in between that did not count, what it did may be a way out after the fall: then the fall is on all there was.
     for (const [when, blind] of [[[4], false], [[299], false], [[4, 3_500], false], [[3_500], false], [[4], true], [[3_500], true]] as [number[], boolean][]) {
@@ -1042,6 +1052,15 @@ describe('which reads count (SP-07)', () => {
       said.stop()
       setSystemTime()
     }
+  })
+
+  test('a clock that is behind the chain: not read since now, and not since later', async () => {
+    const w = world()
+    await w.review(SETTLED)
+    setSystemTime(new Date((T0 - 3_600) * 1_000))
+    w.later()
+    expect(await w.review(SETTLED, BLIND)).toMatchObject(NOTHING)
+    expect(w.acc.stop!.unread!.since).toBe((T0 - 3_600) * 1_000)
   })
 
   test('while it sells or is not read, no quiet period stands in for its review', async () => {
@@ -1845,7 +1864,7 @@ describe('what both reviews of its sixth round found (otto/mamoru#649)', () => {
   test('a withdrawal made here, and as much sent back that nobody saw, with a fall between them: the account had that much less for it', async () => {
     const share = (usdc: number, name = VAULT) => ({ pending: '0', shares: { [name]: String(raw(usdc) * 10n ** 12n) } })
     // 700 out, a fifth of the 300 left lost, and 700 back: 940, as if nobody had moved a thing.
-    for (const [x, fall] of [
+    for (const [x, fall, twice] of [
       [{}, 60 / 300],
       [{ amountUsdc: String(raw(650)), feeUsdc: String(raw(50)) }, 60 / 300],
       // What it took from savings was not the policy's. With a vault that has no rate to price them, it says nothing.
@@ -1853,16 +1872,19 @@ describe('what both reviews of its sixth round found (otto/mamoru#649)', () => {
       [{ savingsOut: share(300) }, 60 / 600],
       [{ savingsOut: share(300, 'vault:waBasUSDC') }, 0.06],
       [{ savingsOut: { pending: String(raw(900)), shares: {} } }, 0.06],
+      // The same beside one of 700 from the rest: it gives nothing back.
+      [{ savingsOut: { pending: String(raw(900)), shares: {} } }, 60 / 300, true],
       // One that nobody knows whether it ran, one of before the last read and one of after this one.
       [SENT, 0.06],
       [{ back: 300 }, 0.06],
       [{ back: -1 }, 0.06],
       [{ kind: 'exit' }, 0.06],
-    ] as [Parameters<W['withdraw']>[1], number][]) {
+    ] as [Parameters<W['withdraw']>[1], number, true?][]) {
       const w = world()
       await w.review(LOOSE)
       w.later()
       w.withdraw(700, x)
+      if (twice) w.withdraw(700)
       const a = await w.review({ ...LOOSE, by: 0.8 })
       expect(fell(w)).toBeCloseTo(fall, 3)
       if (fall === 0.2) expect(a.share).toBe(0)
@@ -1958,24 +1980,109 @@ describe('what both reviews of its sixth round found (otto/mamoru#649)', () => {
     now.later()
     await now.review({ weth: 10, by: 0.5 })
     expect(fell(now)).toBeCloseTo(0.5, 3)
-    // Five times the account in cbBTC, sent by somebody, down by 4 %, beside WETH down by half: 150 of the 1,000.
-    const then = world()
-    await then.review(LOOSE)
-    then.later()
-    const { pools } = then.seen({ by: 0.96 })
-    const { balances, pools: half } = then.seen({ ...LOOSE, by: 0.5 })
-    await then.review(LOOSE, { pools: half.map((p) => (p.name === BTC.name ? pools.find((x) => x.name === p.name)! : p)), balances: { ...balances, cbBTC: (raw(5_000) * BTC.sqrtPriceX96 ** 2n) >> 192n } })
-    expect(fell(then)).toBeCloseTo(0.15, 3)
+    // Five times the account in cbBTC, sent by somebody, down by 4 %, beside WETH down by half: 150 of the 1,000. With 400 out, which may
+    // have been before it, of 600.
+    for (const [stable, fall] of [[700, 0.15], [300, 0.25]] as const) {
+      const then = world()
+      await then.review(LOOSE)
+      then.later()
+      const { pools } = then.seen({ by: 0.96 })
+      const { balances, pools: half } = then.seen({ ...LOOSE, by: 0.5 })
+      await then.review({ ...LOOSE, stable }, { pools: half.map((p) => (p.name === BTC.name ? pools.find((x) => x.name === p.name)! : p)), balances: { ...balances, cbBTC: (raw(5_000) * BTC.sqrtPriceX96 ** 2n) >> 192n } })
+      expect(fell(then)).toBeCloseTo(fall, 3)
+    }
   })
 
   test('stable tokens that went out before a fall were not in the account that fell, as cash was not', async () => {
-    // 700 USDT and 300 WETH: the USDT goes out with another wallet, WETH falls by a tenth, and half of it is sold.
+    // 700 USDT and 300 WETH: the USDT goes out with another wallet, WETH falls by a tenth, and half of it is sold. The same when USDT
+    // moves by a tick, which is not what fell.
+    for (const tick of [1, 2]) {
+      const w = world()
+      const usdt = (x: Holds, n: number, at: number) => ({ balances: { ...w.seen(x).balances, USDT: raw(n) }, pools: w.seen(x).pools.map((p) => (p.name === STABLES.name ? { ...p, tick: at, twapTick: at } : p)) })
+      await w.review({ weth: 300 }, usdt({ weth: 300 }, 700, 1))
+      w.later()
+      await w.review({ weth: 150, usdc: 135, by: 0.9 }, usdt({ weth: 150, usdc: 135, by: 0.9 }, 0, tick))
+      expect(fell(w)).toBeCloseTo(0.1, 3)
+    }
+  })
+
+  /** A swap of the engine that landed 4 s after the last read, by what its quote said. */
+  const swap = (w: W, usdc: number, x: Partial<StoredOp> = {}) => {
+    const weth = String(w.seen({ weth: Math.abs(usdc) }).balances.WETH)
+    w.engine(4, { step: 'enter_swap', ...(usdc > 0 ? { tokenIn: 'USDC', tokenOut: 'WETH', amountIn: String(raw(usdc)), amountOut: weth } : { tokenIn: 'WETH', tokenOut: 'USDC', amountIn: weth, amountOut: String(raw(-usdc)) }), ...x })
+  }
+
+  test('a swap of the engine, and nothing else: what the prices did, they did to what it left', async () => {
+    for (const [usdc, x, by] of [
+      // 150 of the 300 sold, and then a fifth of the rest. The last one, for 1 less than its quote.
+      [-150, { stable: 850, weth: 150, by: 0.8 }, -0.03],
+      [-150, { stable: 850, weth: 149, by: 0.8 }, -0.0298],
+      // 100 bought, and then half as much again: 200 more, not the 150 of what it held.
+      [100, { stable: 600, weth: 400, by: 1.5 }, 0.2],
+    ] as [number, Holds, number][]) {
+      const w = world()
+      await w.review(LOOSE)
+      w.later()
+      swap(w, usdc)
+      await w.review(x)
+      expect(-fell(w)).toBeCloseTo(by, 3)
+    }
+  })
+
+  test('a swap of the engine beside a harvest that went to savings: what went there was in the account', async () => {
+    for (const [usdc, x, by] of [
+      [-150, { stable: 750, weth: 150, by: 0.8 }, -30 / 900],
+      [100, { stable: 500, weth: 400, by: 1.5 }, 0.2],
+    ] as [number, Holds, number][]) {
+      const w = world()
+      await w.review(LOOSE)
+      w.later()
+      swap(w, usdc)
+      w.harvest(100)
+      await w.review(x)
+      expect(-fell(w)).toBeCloseTo(by, 3)
+    }
+  })
+
+  test('a swap of the engine and something else that moved: the fall is of the worst order, also when all of it is within what a swap may cost', async () => {
+    const cases: [number, Partial<StoredOp>, Holds, number][] = [
+      // 300 bought, 1.5 % less, and 300 sold with another wallet: 9 of the 1,000, not the 4.5 of what is left.
+      [300, {}, { stable: 695.5, weth: 300, by: 0.985 }, -0.009],
+      // 150 sold, and 100 that nobody saw come in: the engine may not have been the only one that sold.
+      [-150, {}, { stable: 950, weth: 150, by: 0.8 }, -0.06],
+      // It asked for 300 and its quote was for 100. Then half as much again, and 50 out: the rise was of the 200 left.
+      [-300, { quotedIn: String(world().seen({ weth: 100 }).balances.WETH) }, { stable: 750, weth: 200, by: 1.5 }, 0.1],
+    ]
+    for (const [usdc, op, x, by] of cases) {
+      const w = world()
+      await w.review(LOOSE)
+      w.later()
+      swap(w, usdc, op)
+      await w.review(x)
+      expect(-fell(w)).toBeCloseTo(by, 4)
+    }
+    // A sale with no hash yet, 95 of WETH sent beside it, and 4 % more on that: no gain, however small.
     const w = world()
-    const usdt = (x: Holds, n: number) => ({ balances: { ...w.seen(x).balances, USDT: raw(n) } })
-    await w.review({ weth: 300 }, usdt({ weth: 300 }, 700))
+    await w.review({ stable: 800, weth: 100 })
     w.later()
-    await w.review({ weth: 150, usdc: 135, by: 0.9 }, usdt({ weth: 150, usdc: 135, by: 0.9 }, 0))
-    expect(fell(w)).toBeCloseTo(0.1, 3)
+    swap(w, -100, { state: 'submitted', block: undefined, txHash: undefined })
+    w.deposit(100)
+    await w.review({ stable: 800, usdc: 100, weth: 95, by: 1.04 })
+    expect(fell(w)).toBeCloseTo(0, 5)
+  })
+
+  test('fees in USDC that a pool owes are cash, not what fell', async () => {
+    const w = world()
+    const owed = (x: Holds, fees: number) => ({ positions: w.seen(x).positions.map((p) => (p.pool === WETH.name ? { ...p, collectable1: raw(fees) } : p)) })
+    const before = { stable: 100, weth: 300, each: 1 }
+    await w.review(before, owed(before, 200))
+    w.later()
+    // 100 bought with all the cash, the 200 of fees to savings, a tenth less, and 100 of it sold with another wallet.
+    swap(w, 100)
+    w.harvest(200)
+    const after = { usdc: 90, weth: 300, each: 1, by: 0.9 }
+    await w.review(after, owed(after, 0))
+    expect(fell(w)).toBeCloseTo(0.1, 2)
   })
 
   test('beside a sale of the engine, what somebody else sent and bought before a rise did not rise in the account', async () => {
@@ -2019,14 +2126,16 @@ describe('what both reviews of its sixth round found (otto/mamoru#649)', () => {
   })
 
   test('the engine buys and sells more than there was at the last read, beside a rise: it is no fall', async () => {
-    const w = world()
-    await w.review({ stable: 950, weth: 50 })
-    w.later()
-    const [usdc, weth] = [(x: number) => String(raw(x)), (x: number) => String((raw(x) << 192n) / WETH.sqrtPriceX96 ** 2n)]
-    w.engine(4, { step: 'enter_swap', tokenIn: 'USDC', tokenOut: 'WETH', amountIn: usdc(100), amountOut: weth(100) } as never)
-    w.engine(8, { step: 'enter_swap', tokenIn: 'WETH', tokenOut: 'USDC', amountIn: weth(150), amountOut: usdc(150) } as never)
-    await w.review({ stable: 1_000, by: 1.5 })
-    expect(fell(w)).toBeCloseTo(0, 4)
+    // Nothing else moved, and 100 out with another wallet.
+    for (const stable of [1_000, 900]) {
+      const w = world()
+      await w.review({ stable: 950, weth: 50 })
+      w.later()
+      swap(w, 100)
+      swap(w, -150)
+      await w.review({ stable, by: 1.5 })
+      expect(fell(w)).toBeCloseTo(0, 4)
+    }
   })
 
   test('the worst order is the one that takes the largest part, not the most money', async () => {
@@ -2058,8 +2167,8 @@ describe('what both reviews of its sixth round found (otto/mamoru#649)', () => {
     await w.review({ stable: 1_000 })
     w.later()
     w.withdraw(1_000)
-    // All out and back, and 3 raw units of WETH that lose one.
-    await w.review({ stable: 500, by: 0.7 }, { balances: { USDC: 0n, USDT: 0n, cbBTC: 0n, WETH: (3n << 192n) / WETH.sqrtPriceX96 ** 2n } })
+    // All out and back, and 4 raw units of WETH that lose one.
+    await w.review({ stable: 500, by: 0.7 }, { balances: { USDC: 0n, USDT: 0n, cbBTC: 0n, WETH: (4n << 192n) / WETH.sqrtPriceX96 ** 2n } })
     expect(fell(w)).toBeCloseTo(0, 4)
     expect(w.book.share.bps).toBe(6000)
   })
@@ -2072,6 +2181,13 @@ describe('what both reviews of its sixth round found (otto/mamoru#649)', () => {
     // USDT 2 % under a dollar.
     await w.review({ weth: 10 }, at({ weth: 10 }, 0, 203))
     expect(fell(w)).toBeCloseTo(0.0198, 3)
+    // A quarter under it, WETH down by 60 %, and all of the USDT out: more than WETH alone had to lose. It is not an account that lost all,
+    // which would start again from what is left: it lost as much as WETH did.
+    const x = world()
+    await x.review({ weth: 300 }, at({ weth: 300 }, 700, 1))
+    x.later()
+    expect((await x.review({ weth: 300, by: 0.4 }, { ...at({ weth: 300, by: 0.4 }, 0, 2_878) })).share).toBe(0)
+    expect(fell(x)).toBeCloseTo(0.6, 3)
   })
 
   test('what has its first price beside a rise was in the account that rose', async () => {
@@ -2234,6 +2350,13 @@ describe('what both reviews of its sixth round found (otto/mamoru#649)', () => {
       expect(fell(w)).toBeGreaterThan(0.06 - 0.0001)
       expect(filed(w).book).toEqual(w.book)
       expect(filed(w)).not.toHaveProperty('unread')
+      // What it says is why it was not read, not that the file failed.
+      const y = world()
+      await y.review(LOOSE)
+      minutes(y, 1)
+      y.disk.fails = true
+      expect(await y.review(LOOSE, BLIND)).toMatchObject(NOTHING)
+      expect(y.acc.stop!.unread!.why).toBe('a vault or a price of the account was not read')
       // The first book of an account, too: with no file there is none.
       const x = world()
       x.disk.fails = true
