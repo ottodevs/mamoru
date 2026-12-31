@@ -75,7 +75,7 @@ export function PasskeyProblemDialog({ problem, onClose, onRetry, step = 'securi
       <div className="grid gap-3" data-testid="passkey-problem" data-kind={problem?.kind} data-step={step}>
         <p className="m-0">{lead}</p>
         <p className="m-0 text-[0.85rem] text-muted">{hint}</p>
-        <div className="flex flex-wrap gap-2 pt-1">
+        <div className="sheet-acts flex flex-wrap gap-2 pt-1">
           {canRetry ? (
             <button
               type="button"

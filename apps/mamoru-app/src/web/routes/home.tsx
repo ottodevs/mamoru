@@ -1467,7 +1467,7 @@ export function NothingToWithdraw({ onAdd }: { onAdd: () => void }) {
     <div className="grid gap-4" data-testid="withdraw-nothing">
       <p className="m-0 text-[1.05rem]">{homeCopy.nothingTitle}</p>
       <p className="m-0 text-stone">{homeCopy.nothingBody}</p>
-      <div className="flex justify-end">
+      <div className="sheet-acts flex justify-end">
         <button type="button" className="tr-btn dark" onClick={onAdd} data-testid="withdraw-nothing-add">
           {homeCopy.add}
         </button>
@@ -1560,7 +1560,7 @@ export function WithdrawDialog({ accountKey, s, open, onClose, initialAmount = '
       {done ? (
         <div className="grid gap-4">
           <p className="m-0 text-[1.05rem]">Sent. It shows in your history once it settles on {chain.name}.</p>
-          <div className="flex justify-end">
+          <div className="sheet-acts flex justify-end">
             <button type="button" className="cta" onClick={close}>
               Done
             </button>
@@ -1658,7 +1658,7 @@ export function WithdrawDialog({ accountKey, s, open, onClose, initialAmount = '
               </button>
             </div>
           ) : null}
-          <div className="mt-1 flex justify-end">
+          <div className="mt-1 sheet-acts flex justify-end">
             <button type="submit" className="cta" disabled={flow.busy !== null || dest.state === 'resolving'}>
               {flow.busy === 'preparing' ? 'Preparing' : homeCopy.withdraw}
             </button>
@@ -1686,7 +1686,7 @@ function StopDialog({ accountKey, s, open, onClose }: { accountKey: string; s: S
         {flow.result ? (
           <div className="grid gap-4">
             <p className="m-0">Stopping. It shows in your history as it settles.</p>
-            <div className="flex justify-end">
+            <div className="sheet-acts flex justify-end">
               <button type="button" className="cta" onClick={close}>
                 Done
               </button>
@@ -1697,7 +1697,7 @@ function StopDialog({ accountKey, s, open, onClose }: { accountKey: string; s: S
         ) : (
           <>
             {flow.error ? <p className="err mb-3">{flow.error}</p> : null}
-            <div className="flex justify-end">
+            <div className="sheet-acts flex justify-end">
               <button type="button" className="cta" onClick={() => void flow.prepare()} disabled={flow.busy !== null}>
                 {flow.busy === 'preparing' ? 'Preparing' : homeCopy.stop}
               </button>
@@ -1723,7 +1723,7 @@ function StartDialog({ accountKey, s, open, onClose }: { accountKey: string; s: 
         {flow.result ? (
           <div className="grid gap-4">
             <p className="m-0">Starting. It shows in your history as it settles.</p>
-            <div className="flex justify-end">
+            <div className="sheet-acts flex justify-end">
               <button type="button" className="cta" onClick={close}>
                 Done
               </button>
@@ -1734,7 +1734,7 @@ function StartDialog({ accountKey, s, open, onClose }: { accountKey: string; s: 
         ) : (
           <>
             {flow.error ? <p className="err mb-3">{flow.error}</p> : null}
-            <div className="flex justify-end">
+            <div className="sheet-acts flex justify-end">
               <button type="button" className="cta" onClick={() => void flow.prepare()} disabled={flow.busy !== null}>
                 {flow.busy === 'preparing' ? 'Preparing' : homeCopy.startAllocation}
               </button>

@@ -78,8 +78,8 @@ export function WithdrawReview({
       <div role="status" aria-live="polite">
         {error ? <p className="err">{error}</p> : null}
       </div>
-      <div className="mt-3 flex items-center justify-between gap-4">
-        <button type="button" className={CARD_LINK} onClick={() => onCancel()} disabled={busy !== null}>
+      <div className="sheet-acts mt-3 flex items-center justify-between gap-4">
+        <button type="button" className={`${CARD_LINK} sheet-out`} onClick={() => onCancel()} disabled={busy !== null}>
           {cancelLabel ?? copy.cancel}
         </button>
         <button type="button" className="ob-btn solid shrink-0" onClick={() => onApprove()} disabled={busy !== null || confirmDisabled}>

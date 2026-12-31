@@ -59,8 +59,8 @@ export function ExampleIntro({ open, onOk, onBack }: { open: boolean; onOk: () =
             <li key={p}>{p}</li>
           ))}
         </ul>
-        <div className="flex flex-wrap items-center justify-end gap-3">
-          <button type="button" className="chipbtn" onClick={onBack} data-testid="example-intro-back">
+        <div className="sheet-acts flex flex-wrap items-center justify-end gap-3">
+          <button type="button" className="chipbtn max-[760px]:order-1" onClick={onBack} data-testid="example-intro-back">
             {exampleIntroCopy.back}
           </button>
           <button type="button" className="tr-btn dark" onClick={onOk} data-testid="example-intro-ok">

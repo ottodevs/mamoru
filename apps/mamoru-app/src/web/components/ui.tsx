@@ -3,7 +3,7 @@ import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'rea
 import { encodeQr, qrPath } from '../lib/qr.ts'
 import { explorerTx, useChain } from '../lib/chain.tsx'
 import { useScrollLock } from '../lib/scroll-lock.ts'
-import { useDialog, useSheetPull } from '../lib/sheet.ts'
+import { useDialog, useOverKeyboard, useSheetPull } from '../lib/sheet.ts'
 import { useBrowserBack } from '../lib/use-back.ts'
 
 /** The mark and name. `site`: the Portfolio sends it to the website instead of back to the app (otto/mamoru#380). */
@@ -125,7 +125,8 @@ export function Modal({ open, onClose, title, plain = false, sheet = false, chil
   useScrollLock(open, onClose)
   useDialog(ref, open)
   useBrowserBack(onClose, open)
-  useSheetPull(ref, open && sheet, onClose)
+  useSheetPull(ref, open, onClose)
+  useOverKeyboard(ref, open && !sheet)
   useEffect(() => {
     if (open) (titleRef.current ?? ref.current?.querySelector<HTMLElement>('[data-title]'))?.focus({ preventScroll: true })
   }, [open])

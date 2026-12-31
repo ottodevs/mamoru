@@ -8,7 +8,7 @@
   --away: translateY(12px);
   --there: 0;
   position: fixed;
-  transition: transform var(--t-sheet) var(--e-sheet), opacity var(--t-sheet) var(--e-out);
+  transition: transform var(--t-sheet) var(--e-sheet), opacity var(--t-sheet) var(--e-out), translate 250ms var(--e-sheet);
 }
 :is(.drawer, .ink-dialog)[open] {
   --t-sheet: 340ms;
@@ -29,9 +29,43 @@
   --t-sheet: 220ms;
 }
 @media (max-width: 760px) {
-  :is(.drawer, .ink-dialog) {
+  :is(.drawer, .xfer) {
     --away: translateY(100%);
     --there: 1;
+  }
+  /* On a phone every dialog is a sheet: at the bottom, where the thumb is, and over the keyboard (lib/sheet.ts). */
+  .xfer:not(.ink-dialog) {
+    --t-sheet: 260ms;
+    inset: auto 0 0;
+    width: 100%;
+    max-width: none;
+    max-height: calc(100dvh - 44px - env(safe-area-inset-top, 0px) - var(--keyboard, 0px));
+    margin: 0;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    border-width: 1px 0 0;
+  }
+  .xfer:not(.ink-dialog)[open] {
+    --t-sheet: 340ms;
+  }
+  /* Its action takes the width, at a height for a finger; the way out (`sheet-out`) goes under it, as words. */
+  .xfer .sheet-acts {
+    display: grid;
+    justify-content: stretch;
+  }
+  .xfer .sheet-acts > button {
+    justify-content: center;
+    width: 100%;
+    min-height: 48px;
+  }
+  .xfer .sheet-acts > .sheet-out {
+    order: 1;
+    justify-self: center;
+    width: auto;
+    min-height: 0;
+  }
+  /* With the keyboard up, what the phone keeps free at the bottom is under it. */
+  .xfer[data-keyboard] {
+    padding-bottom: 0;
   }
 }
 @starting-style {
@@ -48,6 +82,7 @@
 @keyframes sheet-leave {
   from {
     transform: var(--from, none);
+    translate: var(--from-up, none);
     opacity: var(--from-o, 1);
   }
   to {
@@ -81,6 +116,7 @@
   }
   :is(.drawer, .xfer)[popover] {
     --from: none !important;
+    --from-up: none !important;
     animation-duration: 120ms !important;
   }
   :is(.drawer, .xfer)::backdrop {

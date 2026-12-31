@@ -3,13 +3,13 @@ import { HELD, onDrag, SLOP_PX } from './drag.ts'
 
 const useIsoLayoutEffect = typeof window === 'undefined' ? useEffect : useLayoutEffect
 
-type Seen = { shape: string; nodes: Node[]; scrolled: [Element, number][]; transform: string; opacity: string; pull: string }
+type Seen = { shape: string; nodes: Node[]; scrolled: [Element, number][]; transform: string; up: string; opacity: string; pull: string }
 
 /** What a dialog shows and where it is, before it goes. */
 function look(d: HTMLDialogElement): Seen {
   const s = getComputedStyle(d)
   const scrolled = [d, ...d.querySelectorAll('*')].filter((e) => e.scrollTop > 0).map((e): [Element, number] => [e, e.scrollTop])
-  return { shape: d.className, nodes: [...d.childNodes], scrolled, transform: s.transform, opacity: s.opacity, pull: d.style.getPropertyValue('--pull') || '0' }
+  return { shape: d.className, nodes: [...d.childNodes], scrolled, transform: s.transform, up: s.translate, opacity: s.opacity, pull: d.style.getPropertyValue('--pull') || '0' }
 }
 
 /**
@@ -53,10 +53,12 @@ export function useDialog(ref: RefObject<HTMLDialogElement | null>, open: boolea
     for (const a of ['id', 'aria-label', 'aria-labelledby', 'style']) p.removeAttribute(a)
     // A dialog may change its kind as it closes.
     p.className = s.shape
+    p.removeAttribute('data-keyboard')
     p.setAttribute('aria-hidden', 'true')
     p.inert = true
     p.popover = 'manual'
     p.style.setProperty('--from', s.transform)
+    p.style.setProperty('--from-up', s.up)
     p.style.setProperty('--from-o', s.opacity)
     p.style.setProperty('--left', s.pull)
     p.append(...s.nodes.filter((n) => !n.parentNode))
@@ -131,6 +133,46 @@ export function useSheetPull(ref: RefObject<HTMLDialogElement | null>, enabled: 
     return () => {
       off()
       letGo()
+    }
+  }, [enabled])
+}
+
+/** Less than this (px) is a browser's bar that comes or goes, not a keyboard. */
+const KEYBOARD = 120
+
+/**
+ * A phone draws its keyboard over the page and only says how much of it is left to see (`visualViewport`): the sheet, which is at the
+ * bottom, goes up by what is covered, and is that much shorter at most.
+ */
+export function useOverKeyboard(ref: RefObject<HTMLDialogElement | null>, enabled: boolean): void {
+  useEffect(() => {
+    const d = ref.current
+    const seen = typeof window === 'undefined' ? null : window.visualViewport
+    if (!d || !enabled || !seen) return
+    let up = 0
+    const go = (px: number) => {
+      if (px === up) return
+      up = px
+      d.toggleAttribute('data-keyboard', px > 0)
+      d.style.translate = px ? `0 ${-px}px` : ''
+      if (px) d.style.setProperty('--keyboard', `${px}px`)
+      else d.style.removeProperty('--keyboard')
+      // Shorter now, it may have left out of sight what is being written.
+      const field = document.activeElement
+      if (px && field && d.contains(field) && d.scrollHeight > d.clientHeight) field.scrollIntoView({ block: 'nearest' })
+    }
+    const look = () => {
+      // Zoomed in, what is out of sight is not under a keyboard.
+      const covered = matchMedia(FROM_BELOW).matches && seen.scale < 1.01 ? Math.round(window.innerHeight - seen.height - seen.offsetTop) : 0
+      go(covered > KEYBOARD ? covered : 0)
+    }
+    look()
+    seen.addEventListener('resize', look)
+    seen.addEventListener('scroll', look)
+    return () => {
+      seen.removeEventListener('resize', look)
+      seen.removeEventListener('scroll', look)
+      go(0)
     }
   }, [enabled])
 }

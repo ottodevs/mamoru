@@ -205,6 +205,13 @@ html .tr-eye {
   }
 }
 
+/* Under 16 px, an iPhone zooms the whole page in when the field is touched, and leaves it so. */
+@media (pointer: coarse) {
+  html :is(input:not([type='checkbox'], [type='radio']), textarea, select) {
+    font-size: 16px;
+  }
+}
+
 /*
  * A menu or a card that opens from its button comes out of it: from 6 px nearer (`--pop-from`) and a little smaller, about the
  * corner it hangs from (its own `transform-origin`). lib/pop.ts takes it back the same way.

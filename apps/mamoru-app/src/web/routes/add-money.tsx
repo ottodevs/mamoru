@@ -57,7 +57,7 @@ export function DepositDetails({ address, capUsdc, onConfirmed }: { address: str
             </p>
           )}
           <AddressBlock address={address} />
-          <div className="flex flex-wrap items-center gap-3">
+          <div className="sheet-acts flex flex-wrap items-center gap-3">
             <Copy text={address} label="Copy address" />
             <span className="text-[0.88rem] text-stone">
               {base ? addCopy.send : addCopy.sendOn(chain)}

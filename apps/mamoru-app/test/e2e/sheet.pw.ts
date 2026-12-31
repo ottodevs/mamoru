@@ -165,3 +165,69 @@ test('with reduced motion it fades and does not travel', async ({ page }) => {
   expect(seen.every((t) => t === 'none')).toBe(true)
   await expect(page.locator('.drawer-in')).toHaveCount(0)
 })
+
+/** Portfolio with Withdraw open and at rest. */
+const withdraw = async (page: Page) => {
+  await page.goto('/?strategies=vault&security=l3')
+  await page.getByRole('button', { name: /^withdraw/i }).first().tap({ timeout: 25_000 })
+  await expect(page.locator('dialog.xfer[open] .field.mono')).toBeVisible()
+  await expect.poll(() => page.evaluate(() => document.querySelector('dialog.xfer[open]')!.getAnimations().length)).toBe(0)
+}
+const place = (page: Page) => page.evaluate(() => ({ ...document.querySelector('dialog.xfer[open]')!.getBoundingClientRect().toJSON(), w: innerWidth, h: innerHeight }) as { left: number; right: number; top: number; bottom: number; height: number; w: number; h: number })
+
+test('a dialog with something to do is a sheet at the bottom: it is pulled down, and its action takes the width', async ({ page }) => {
+  await withdraw(page)
+  const at = await place(page)
+  expect([at.left, Math.round(at.right), Math.round(at.bottom)]).toEqual([0, at.w, at.h])
+  const action = (await page.locator('dialog.xfer[open] button[type=submit]').boundingBox())!
+  expect(action.height).toBeGreaterThanOrEqual(48)
+  expect(action.width).toBeGreaterThan(at.w - 60)
+  // Under 16 px an iPhone zooms in when it is touched.
+  for (const px of await page.locator('dialog.xfer[open] input').evaluateAll((all) => all.map((i) => parseFloat(getComputedStyle(i).fontSize)))) expect(px).toBeGreaterThanOrEqual(16)
+  await pull(page, 'dialog.xfer[open] .xfer-title', 60, 60)
+  await expect.poll(() => page.evaluate(() => getComputedStyle(document.querySelector('dialog.xfer[open]')!).transform)).toBe('none')
+  await pull(page, 'dialog.xfer[open] .xfer-title', 260, 60)
+  await expect(page.locator('dialog[open]')).toHaveCount(0)
+})
+
+test('on a wide window the same dialog is in the middle, and does not go with the finger', async ({ page }) => {
+  await page.setViewportSize({ width: 900, height: 800 })
+  await withdraw(page)
+  const at = await place(page)
+  expect(Math.abs(at.left - (at.w - at.right))).toBeLessThan(2)
+  expect(Math.abs(at.top - (at.h - at.bottom))).toBeLessThan(2)
+  expect(await pull(page, 'dialog.xfer[open] .xfer-title', 260, 20)).toBe(0)
+  await expect(page.locator('dialog.xfer[open]')).toBeVisible()
+})
+
+test('the sheet goes up with the keyboard, never past the top, and comes down with it', async ({ page }) => {
+  // What a phone says when its keyboard is up; this browser has none.
+  await page.addInitScript(() => {
+    const seen = Object.assign(new EventTarget(), { height: 0, offsetTop: 0, scale: 1 })
+    Object.defineProperty(seen, 'height', { get: () => innerHeight - ((window as { __kb?: number }).__kb ?? 0) - seen.offsetTop, configurable: true })
+    Object.defineProperty(window, 'visualViewport', { value: seen, configurable: true })
+  })
+  await withdraw(page)
+  const keyboard = async (px: number) => {
+    await page.evaluate((px) => {
+      Object.assign(window, { __kb: px })
+      visualViewport!.dispatchEvent(new Event('resize'))
+    }, px)
+    await expect.poll(() => page.evaluate(() => document.querySelector('dialog.xfer[open]')!.getAnimations().length)).toBe(0)
+  }
+  const rest = await place(page)
+  await page.locator('dialog.xfer[open] .field.mono').focus()
+  await keyboard(300)
+  expect(Math.round((await place(page)).bottom)).toBe(rest.h - 300)
+  // A keyboard so tall that the sheet does not fit over it: it scrolls, and the field that is written in stays in sight.
+  await keyboard(rest.h - 300)
+  const tight = await place(page)
+  expect(tight.top).toBeGreaterThanOrEqual(43)
+  const field = (await page.locator('dialog.xfer[open] .field.mono').boundingBox())!
+  expect(field.y).toBeGreaterThanOrEqual(tight.top - 1)
+  expect(field.y + field.height).toBeLessThanOrEqual(tight.bottom + 1)
+  // A browser's bar that comes or goes is not one.
+  await keyboard(60)
+  expect(Math.round((await place(page)).bottom)).toBe(rest.h)
+  await expect(page.locator('dialog.xfer[open]')).not.toHaveAttribute('data-keyboard')
+})
