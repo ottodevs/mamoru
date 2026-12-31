@@ -1,5 +1,5 @@
 import { describe, expect, spyOn, test } from 'bun:test'
-import { createPublicClient, custom, decodeFunctionData, encodeAbiParameters, encodeEventTopics, encodeFunctionResult, getAddress, isAddressEqual, keccak256, pad, toFunctionSelector, toHex, TransactionNotFoundError, TransactionReceiptNotFoundError, type Hex, type PublicClient } from 'viem'
+import { BlockNotFoundError, createPublicClient, custom, decodeFunctionData, encodeAbiParameters, encodeEventTopics, encodeFunctionResult, getAddress, isAddressEqual, keccak256, pad, toFunctionSelector, toHex, TransactionNotFoundError, TransactionReceiptNotFoundError, type Hex, type PublicClient } from 'viem'
 import type { AccountContext, Address } from '@mamoru/domain'
 import { address, baseRegistry, ethereumRegistry, monadRegistry, safeAbi, type Registry } from '@mamoru/registry'
 import { ONE_AUTH_V4_REMOTE, POLICIES } from '@mamoru/policy'
@@ -339,7 +339,7 @@ let clock = T0
  * say); `fork`: the chain's blocks are now those of another one (null: no header answers). `events`: what the modules said, or `fails`; `widest`:
  * the most blocks that one question for them may span. `lacks`: how many of the next reads by the hash of a block reach a node that does not have it. `witnesses`: what the two independent providers have of those events, `events` unless said (null: they do not answer). `list`: the modules the Safe has on, or `fails`. `codes`: the code of each recovery module.
  */
-function world(o: { /** Only these Safes have the request, and `also`. */ only?: Address[]; lacks?: number; /** Its node has no block of another chain than its own. */ ownBlocks?: true; /** The page from this block fails. */ failsAt?: number; /** How many of the next questions for the header of a number it does not answer. */ late?: number; /** What it says of the time of any block but its last one, in unix seconds. */ times?: number; /** The chain of the two independent providers, when it is another one. */ theirs?: string; request?: Waits; on?: Address; also?: Waits; failing?: Address[]; list?: Address[] | 'fails'; more?: boolean; codes?: (a: Address) => Hex | undefined; chainOwners?: Address[]; guardians?: Address[]; moduleNonce?: bigint; head?: Block | null; final?: bigint | null; fork?: string | null; events?: ModuleEvent[] | 'fails'; widest?: number; witnesses?: ModuleEvent[] | null; down?: boolean; now?: number; chain?: { chainId: number; registry: Registry } } = {}) {
+function world(o: { /** Only these Safes have the request, and `also`. */ only?: Address[]; lacks?: number; /** Its node has no block of another chain than its own. */ ownBlocks?: true; /** The page from this block fails. */ failsAt?: number; /** For how many of the next questions for the header of a number it does not have that block. */ late?: number; /** What it says of the time of any block but its last one, in unix seconds. */ times?: number; /** The chain of the two independent providers, when it is another one. */ theirs?: string; request?: Waits; on?: Address; also?: Waits; failing?: Address[]; list?: Address[] | 'fails'; more?: boolean; codes?: (a: Address) => Hex | undefined; chainOwners?: Address[]; guardians?: Address[]; moduleNonce?: bigint; head?: Block | null; final?: bigint | null; fork?: string | null; events?: ModuleEvent[] | 'fails'; widest?: number; witnesses?: ModuleEvent[] | null; down?: boolean; now?: number; chain?: { chainId: number; registry: Registry } } = {}) {
   const calls: string[] = []
   const asked = new Set<Address>()
   const ranges: [number, number][] = []
@@ -359,9 +359,10 @@ function world(o: { /** Only these Safes have the request, and `also`. */ only?:
       calls.push(blockTag ?? 'header')
       if (!blockTag && w.late) {
         w.late--
-        throw new Error('that block is not known')
+        throw new BlockNotFoundError({ blockNumber })
       }
-      if (blockTag ? w.final === null : w.fork === null || blockNumber > (w.head ?? HEAD).number) throw new Error('that block is not known')
+      if (blockTag ? w.final === null : w.fork === null) throw new Error('HTTP 503')
+      if (!blockTag && blockNumber > (w.head ?? HEAD).number) throw new BlockNotFoundError({ blockNumber })
       return blockTag ? { number: w.final ?? HEAD.number } : { ...block(Number(blockNumber), w.fork ?? undefined), timestamp: w.times !== undefined && blockNumber < (w.head ?? HEAD).number ? BigInt(w.times) : BigInt((w.now ?? clock) / 1000) - 2n * ((w.head ?? HEAD).number - blockNumber) }
     },
     getLogs: async ({ address: module, fromBlock, toBlock }: { address: Address; fromBlock: bigint; toBlock: bigint }) => {
@@ -1739,6 +1740,8 @@ describe('Operator.tickRecoveryWatchEthereum (#652)', () => {
       entry: () => home.state.accounts['acct-0002-recovery']!.recoveryWatchElsewhere![1]!.recoveryWatch![0]!,
       /** After a restart with that one alone. */
       only: (i: number) => watch([there[i]!]),
+      /** After a restart with all of them. */
+      again: () => watch(there),
       kept: () => view().requests.map((r) => [r.safe === SAFE2, r.newOwners[0], r.recoveryNonce, r.status]),
       pass: async (t = T0) => (await logged(() => home.op.tickRecoveryWatchEthereum(() => t))).filter(ofAnAccount),
       /** What that provider says from now on. */
@@ -1840,6 +1843,20 @@ describe('Operator.tickRecoveryWatchEthereum (#652)', () => {
     }
   })
 
+  test('gone, and read next in a block from before the one it was last seen to wait in: its end is looked for up to that block, and no further', async () => {
+    const w = among([0, 1, 2].map(() => ({ ...real, head: block(10_100) })))
+    await w.pass()
+    for (const i of [0, 1, 2]) w.says(i, { request: undefined, head: block(10_125), events: [] })
+    await w.pass(at(5))
+    expect([w.entry().status, w.entry().waitedIn?.block]).toEqual(['ended', 10_100])
+    w.again()
+    for (const x of w.there) x.ranges.length = 0
+    for (const i of [0, 1, 2]) w.says(i, { head: block(10_090) })
+    await w.pass(at(10))
+    const to = w.there.flatMap((x) => x.ranges).map(([, last]) => last)
+    expect([w.entry().status, to.length > 0, Math.max(...to)]).toEqual(['ended', true, 10_090])
+  })
+
   test('its end found, and not final yet for two: it is not looked for from when it was first seen; and what landed after it says that it never did', async () => {
     const w = among([0, 1, 2].map(() => ({ ...real, head: block(10_000), final: 20_000n })))
     await w.pass()
@@ -1899,8 +1916,9 @@ describe('Operator.tickRecoveryWatchEthereum (#652)', () => {
 
   test('the one of the pass is a block ahead of the others: who lacks it is asked once more, and nobody else', async () => {
     const headers = (w: ReturnType<typeof among>) => w.there.map((x) => x.calls.filter((c) => c === 'header').length)
-    const said = async (late: number[]) => {
-      const w = among(late.map((n) => ({ ...real, late: n })))
+    /** For each, how often it does not have it; null: it does not answer. */
+    const said = async (late: (number | null)[]) => {
+      const w = among(late.map((n) => (n === null ? { ...real, fork: null } : { ...real, late: n })))
       const waits: number[] = []
       ;(w.home.op as unknown as { pause: (ms: number) => Promise<void> }).pause = async (ms) => void waits.push(ms)
       await w.pass()
@@ -1912,6 +1930,9 @@ describe('Operator.tickRecoveryWatchEthereum (#652)', () => {
     // Two have it: whoever lacks it is not waited for.
     expect(await said([0, 0, 1])).toEqual([[1, 1, 1], [], 77, true])
     expect(await said([0, 2, 2])).toEqual([[1, 2, 2], [2_500], undefined, false])
+    // Who did not answer is not waited for again.
+    expect(await said([0, 1, null])).toEqual([[1, 2, 1], [2_500], 77, true])
+    expect(await said([0, null, null])).toEqual([[1, 1, 1], [], undefined, false])
   })
 
   test('gone in a block that no two have: ops is told nothing yet, and by the next pass how it ended; another one that took its place is told at once', async () => {

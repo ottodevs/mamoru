@@ -865,11 +865,12 @@ function causeChainOf(e: unknown): { name?: unknown; message?: unknown; details?
  * a node behind the block asked for (Monad answers -32602 "Block requested not found", geth "header not found").
  */
 function notYetReadable(e: unknown): boolean {
-  if (isTransportError(e)) return true
-  return causeChainOf(e).some(
-    (x) => x.name === 'ContractFunctionZeroDataError' || x.name === 'BlockNotFoundError' || /block requested not found|header not found|unknown block/i.test(`${String(x.details ?? '')} ${String(x.message ?? '')}`),
-  )
+  return isTransportError(e) || lacksBlock(e) || causeChainOf(e).some((x) => x.name === 'ContractFunctionZeroDataError')
 }
+
+/** Its node answered that it does not have the block asked for. */
+const lacksBlock = (e: unknown): boolean =>
+  causeChainOf(e).some((x) => x.name === 'BlockNotFoundError' || /block requested not found|header not found|unknown block/i.test(`${String(x.details ?? '')} ${String(x.message ?? '')}`))
 
 /**
  * otto/mamoru#528: findOwnerTx could not read the finalized part of its search (the finalized block, or the one log read
@@ -6079,21 +6080,21 @@ export class Operator {
   }
 
   /**
-   * otto/mamoru#652: the chain's block of that number, and its time, by two operators (`WatchNodes.agreed`). Null: not known. Who does not have it is asked
-   * once more, a little later: the one that the pass reads through can be a block ahead of all the others.
+   * otto/mamoru#652: the chain's block of that number, and its time, by two operators (`WatchNodes.agreed`). Null: not known. Who says that it does not
+   * have it is asked once more, a little later: the one that the pass reads through can be a block ahead of all the others. Who did not answer is not.
    */
   private async headerByTwo(nodes: WatchNodes, block: number): Promise<BlockTime | null> {
     const answers: { operator: string; hash: string; time: number }[] = []
     let ask = nodes.witnesses
     for (const again of [false, true]) {
       if (again) await this.pause(WATCH_HEADER_AGAIN_MS)
-      const said = await Promise.all(ask.map(({ client }) => within(WATCH_ASK_MS, client.getBlock({ blockNumber: BigInt(block) })).catch(() => null)))
-      for (const [i, b] of said.entries()) if (b?.hash) answers.push({ operator: ask[i]!.operator, hash: b.hash, time: Number(b.timestamp) })
+      const said = await Promise.all(ask.map(({ client }) => within(WATCH_ASK_MS, client.getBlock({ blockNumber: BigInt(block) })).catch((e) => (lacksBlock(e) ? 'not there' : 'no answer'))))
+      for (const [i, b] of said.entries()) if (typeof b !== 'string' && b.hash) answers.push({ operator: ask[i]!.operator, hash: b.hash, time: Number(b.timestamp) })
       for (const { hash, time } of answers) {
         const { yes, no } = opinions(answers, (a) => a.hash === hash && a.time === time)
         if (nodes.agreed(yes, no)) return { block, hash, time }
       }
-      ask = ask.filter((_, i) => !said[i]?.hash)
+      ask = ask.filter((_, i) => said[i] === 'not there')
       if (!ask.length) break
     }
     return null
@@ -6171,7 +6172,7 @@ export class Operator {
     // otto/mamoru#652: that it still waited there was the word of the provider of that pass, and it can have ended before. What came after was read whole just now.
     if ('why' in said && said.whole && !said.early && e.waitedIn && several) {
       const { events: after } = said
-      said = await look(undefined, e.waitedIn.block)
+      said = await look(undefined, Math.min(e.waitedIn.block, block.block))
       if ('why' in said) said = { ...said, events: [...said.events, ...after] }
     }
     if ('found' in said) return { ...said.found, entry: e }
