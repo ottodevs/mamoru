@@ -13,11 +13,11 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalS
 import { ApiRequestError, useApi, type ApiClient } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
 import { whenIdle } from '../lib/lazy.tsx'
-import { connectionNow, inTime, loaded, loadAccountSecurityLib, loadGuardianLib, preloadSigningCode, shouldPreload, signingCodeFailed } from '../lib/signing-code.ts'
+import { connectionNow, inTime, loaded, loadAccountSecurityLib, loadGuardianLib, loadSignersLib, preloadSigningCode, shouldPreload, signingCodeFailed } from '../lib/signing-code.ts'
 import { useSigningCode } from '../lib/use-signing-code.ts'
 import type { ReadyCancel } from '../lib/account-security.ts'
 import type { GuardianToSign, ReadyGuardian, SetupChecked } from '../lib/guardian.ts'
-import { knowNetworks, leaveRun, networkList, openRun, press, resumeRun, runKey, startAdd, useSignerRun, type RunDeps, type SignerRun } from '../lib/signer-run.ts'
+import { knowNetworks, leaveRun, networkList, openRun, press, resumeRun, runKept, runKey, startAdd, useSignerRun, type RunDeps, type SignerRun } from '../lib/signer-run.ts'
 import { errorText } from '../lib/owner-flow.ts'
 import { dateAndClock } from '../lib/time.ts'
 import { shortAddress } from '../lib/passkey.ts'
@@ -148,6 +148,7 @@ export const securityCopy = {
   changed: 'Your account changed. Look at it again before you approve.',
   // otto/mamoru#508: the signer change on the account's Safes on other networks.
   followUnread: 'Mamoru could not check your other networks just now. Try again.',
+  followDiverged: (networks: string) => `Your signers on ${networks} are not the ones on Base. No other signer can be added until this is solved.`,
   approveCancel: 'Approve cancelling the recovery.',
   approve: 'Approve with passkey',
   waitingPasskey: 'Waiting for passkey',
@@ -432,6 +433,8 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
   // The guardian steps' code too, asked for as the panel opens. A tap that prepares one waits for it, busy, and keeps it: by its
   // approval it is here, so no await sits between that tap and its passkey prompt (WebKit). If it does not come, only those steps say so.
   const [glib, setGlib] = useState<typeof import('../lib/guardian.ts') | null>(() => loaded().guardian ?? null)
+  // otto/mamoru#675: a removal that was left half way goes on here too.
+  const [slib, setSlib] = useState<typeof import('../lib/signers.ts') | null>(() => loaded().signers ?? null)
   useEffect(() => {
     let live = true
     loadAccountSecurityLib().then(
@@ -440,6 +443,10 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
     )
     loadGuardianLib().then(
       (m) => live && setGlib(m),
+      () => undefined,
+    )
+    loadSignersLib().then(
+      (m) => live && setSlib(m),
       () => undefined,
     )
     return () => {
@@ -506,8 +513,11 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
   // otto/mamoru#675: the signer change under way (lib/signer-run.ts). It is not this panel's: it goes on while the panel is closed.
   const key = address ? runKey(accountKey, address) : ''
   const signing = useSignerRun(key)
-  const networks = useSignerNetworks(accountKey, act && !!address)
-  const deps: RunDeps | null = mod && address ? { api, lib: mod, accountKey, home: address, credential, beta: onBeta(), changed: onChanged } : null
+  // Asked for an account that has, or may have, a signer on its way. For any other they are read at the tap that adds one.
+  const [kept] = useState(() => runKept(accountKey))
+  const maybe = sec.secondSigner || !!sec.partial || sec.unusable > 0 || kept
+  const networks = useSignerNetworks(accountKey, act && !!address && maybe)
+  const deps: RunDeps | null = mod && slib && address ? { api, lib: mod, removal: slib, accountKey, home: address, credential, beta: onBeta(), changed: onChanged } : null
   const addWallet = (w: InjectedWallet) => begin(() => Promise.resolve(w.provider))
   // otto/mamoru#593: no injected wallet (a phone): the WalletConnect picker.
   const addWalletConnect = (projectId: string) => begin(() => connectWithWalletConnect(projectId))
@@ -519,8 +529,10 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
   }
   // Until the other networks were read no other signer is offered to an account that has one: the Worker takes none while a
   // network waits for the last one, and that one goes on here by itself.
-  const looks = (sec.secondSigner || !!sec.partial) && !!address && act && !!credential
-  const unread = networks.isError || !!networks.data?.networks.some((n) => n.state === 'unread' || n.state === 'diverged')
+  const looks = maybe && !!address && act && !!credential
+  const unread = networks.isError || !!networks.data?.networks.some((n) => n.state === 'unread')
+  // Asking again changes nothing there.
+  const diverged = networks.data?.networks.filter((n) => n.state === 'diverged').map((n) => n.chainId) ?? []
   const looking = looks && !networks.data && !networks.isError
   const setBackup = async (done: boolean) => {
     setBackupBusy(true)
@@ -701,10 +713,11 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
   // What was left half way goes on where it was, and the panel opens on it: once, before the reader picks a step.
   const picked = useRef(!!first)
   useEffect(() => {
-    if (!networks.data || networks.isFetching) return
+    // An account with nothing on its way does not ask, and what an earlier read left in the cache is not about now.
+    if (!maybe || !networks.data || networks.isFetching) return
     knowNetworks(key, networks.data)
     if (!signing && deps && act && credential && oneSignature && !fixed && resumeRun(deps, networks.data, pending) && !picked.current) setAt('second-signer')
-  }, [networks.data, networks.isFetching, signing, !!deps, pending?.proxy])
+  }, [networks.data, networks.isFetching, signing, !!deps, pending?.proxy, maybe])
   const goTo = (id: SecurityItem['id']) => {
     leaving.current = false
     picked.current = true
@@ -864,7 +877,7 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
   ) : at === 'passkey' ? (
     <Step key={at} id={at} back={back} title={securityCopy.passkey} done={!missing} sub={securityCopy.passkeySub} />
   ) : at === 'second-signer' ? (
-    <Step key={at} id={at} back={back} title={signing ? runTitle(signing) : securityCopy.signer} done={sec.secondSigner && (!signing || signing.at === 'end')} lifts={lifts} sub={signing ? null : sec.secondSigner ? securityCopy.signerDone : securityCopy.signerMissing}>
+    <Step key={at} id={at} back={back} title={signing ? runTitle(signing) : securityCopy.signer} done={sec.secondSigner && (!signing || (signing.op === 'add' && signing.at === 'end'))} lifts={signing?.op === 'remove' ? undefined : lifts} sub={signing ? null : sec.secondSigner ? securityCopy.signerDone : securityCopy.signerMissing}>
       {signing ? (
         <>
           <ApprovalSteps run={signing} credential={credential} can={canApprove} act="ink-act" onPress={() => deps && press(deps)} also={reading ? undefined : addedNotYet(signing, sec)} />
@@ -886,7 +899,16 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
             </p>
           ) : null}
           <div className="ink-flow">
-            {looks && unread ? (
+            {looks && diverged.length ? (
+              <>
+                <p className="ink-err" role="alert" data-testid="security-follow-diverged">
+                  {securityCopy.followDiverged(networkList(diverged))}
+                </p>
+                <a className="ink-lk" href="/help">
+                  {securityCopy.support}
+                </a>
+              </>
+            ) : looks && unread ? (
               // Before any other signer: the Worker takes no new one while a network of the account is behind.
               <>
                 <p className="ink-err" role="alert">
@@ -1090,10 +1112,8 @@ export function SecurityPanelHost({ accountKey, address, passkeyBackup, readOnly
   const wallets = useInjectedWallets()
   const walletConnect = useWalletConnectId()
   const read = useAccountSecurity(open ? accountKey : undefined, passkeyBackup, address)
-  // Beside it, so an add's steps are known when it is tapped (the body reads the same answer).
-  useSignerNetworks(accountKey, open && !readOnly && !!address)
   const key = address ? runKey(accountKey, address) : ''
-  useLayoutEffect(() => (open ? openRun(key) : leaveRun(key)), [open, key])
+  useLayoutEffect(() => (open ? openRun(key) : leaveRun(key, 'panel')), [open, key])
   // otto/mamoru#632: the body mounts once the code its buttons run is here, so none is drawn off to wake up by itself. An /ops view
   // has no action to wait for.
   const code = useSigningCode(open && !readOnly)

@@ -4,6 +4,7 @@ import { ApiRequestError, useApi } from '../api/client.ts'
 import { cancelAccountReads, dropAccountReads, queryKeys } from '../api/queries.ts'
 import { showToast } from '../components/toast.tsx'
 import { clearLock } from './lock.ts'
+import { forgetRuns } from './signer-run.ts'
 
 export const logOutCopy = {
   logOut: 'Log out',
@@ -45,6 +46,8 @@ export function noSessionToEnd(e: unknown, session: unknown): boolean {
  * removed; a session read in flight is cancelled so it cannot put the old session back. The lock ends with the session.
  */
 export async function afterSignOut(qc: QueryClient, toSignIn: () => Promise<unknown>, unlock: () => unknown = () => clearLock()): Promise<void> {
+  // A signer change under way stops here too, with what this browser kept of it.
+  forgetRuns()
   await qc.cancelQueries({ queryKey: queryKeys.session })
   qc.setQueryData(queryKeys.session, null)
   // Every read in flight is cancelled and the account's reads dropped before the unlock and the navigation: a rejection or a slow step

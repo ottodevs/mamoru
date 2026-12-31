@@ -10,7 +10,7 @@ import { ApiContext } from '../../src/web/api/client.ts'
 import { PASSKEY_SIGNER, SignersList, signersCopy } from '../../src/web/components/signers.tsx'
 import { fixtureClient } from '../../src/web/fixtures/client.ts'
 import { FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
-import { checkFollowPrepared, checkRemovePrepared, NOT_CONFIRMED, type BackupToSign } from '../../src/web/lib/account-security.ts'
+import { checkFollowPrepared, checkRemovePrepared, NOT_CONFIRMED, OTHER_CHANGE, type BackupToSign } from '../../src/web/lib/account-security.ts'
 import { approveRemoval, checkGuardianRemovePrepared, prepareFileRemoval, type ReadyRemoval } from '../../src/web/lib/signers.ts'
 import type { GuardianToSign } from '../../src/web/lib/guardian.ts'
 import { render } from './render.ts'
@@ -98,8 +98,11 @@ describe('#594: the browser checks a prepared removal again', () => {
   test('a follower removal is checked as a removal on that network', () => {
     const tx = removeOwnerTx(SAFE, SENTINEL, WALLET, 2n)
     const p = { ...removal([WALLET, SIGNER], WALLET), chainId: 1, safeTxHash: safeTxHashOf(SAFE, 1, tx), tx: { to: tx.to, value: '0' as const, data: tx.data, operation: 0 as const, nonce: '2' } }
-    expect(() => checkFollowPrepared(p, SAFE, 1)).not.toThrow()
-    expect(() => checkFollowPrepared({ ...p, chainId: 8453 }, SAFE, 1)).toThrow(NOT_CONFIRMED)
+    const want = { op: 'remove', owner: WALLET } as const
+    expect(() => checkFollowPrepared(p, SAFE, 1, want)).not.toThrow()
+    expect(() => checkFollowPrepared(p, SAFE, 1, { op: 'add', owner: WALLET })).toThrow(OTHER_CHANGE)
+    expect(() => checkFollowPrepared(p, SAFE, 1, { op: 'remove', owner: SIGNER })).toThrow(OTHER_CHANGE)
+    expect(() => checkFollowPrepared({ ...p, chainId: 8453 }, SAFE, 1, want)).toThrow(NOT_CONFIRMED)
   })
 
   test('the recovery file: exactly the revoke of this guardian', () => {

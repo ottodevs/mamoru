@@ -99,6 +99,19 @@ test('otto/mamoru#636: while another network cannot be asked, the panel offers t
   await expect(step.getByTestId('security-add-passkey')).toHaveCount(0)
 })
 
+test('otto/mamoru#675: a network with other signers than Base says so with the way to support, and nothing to ask again', async ({ page }) => {
+  await openSigners(page, 'l1&followdiffers', 390)
+  await page.getByTestId('settings-security').click()
+  await page.getByTestId('ink-step-second-signer').getByRole('button').click()
+  const step = page.locator('dialog[open]')
+  await expect(step.getByTestId('security-follow-diverged')).toHaveText('Your signers on Ethereum are not the ones on Base. No other signer can be added until this is solved.')
+  await expect(step.getByRole('link', { name: 'Contact support' })).toBeVisible()
+  await expect(step.getByTestId('security-follow-retry')).toHaveCount(0)
+  await expect(step.getByTestId('security-add-passkey')).toHaveCount(0)
+  await noOverflow(page)
+  await shot(page, 'other-signers-there-390')
+})
+
 test('otto/mamoru#636: once asked again and nothing is left, the panel offers another signer and does not say one was added', async ({ page }) => {
   await openSigners(page, 'l1&offer&followfails&followfailsonce', 1280)
   await page.getByTestId('settings-security').click()

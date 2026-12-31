@@ -213,7 +213,8 @@ export type ApiClient = {
  */
 export type SignerNetworks = {
   signer: { address: string; kind: 'passkey' | 'wallet'; onBase: boolean } | null
-  networks: { chainId: number; state: 'in-sync' | 'behind' | 'behind-remove' | 'pending' | 'diverged' | 'unread'; removes?: string }[]
+  /** `adds`, `removes`: of whom the change is that is still missing there, or under way (`pending`). */
+  networks: { chainId: number; state: 'in-sync' | 'behind' | 'behind-remove' | 'pending' | 'diverged' | 'unread'; adds?: string; removes?: string }[]
 }
 
 export class ApiRequestError extends Error {

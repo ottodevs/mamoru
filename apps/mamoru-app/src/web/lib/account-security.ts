@@ -70,15 +70,17 @@ export function checkBackupPrepared(p: BackupToSign, safe: Address, backup: Addr
 
 // ---- otto/mamoru#508: the same signer on the account's other Safes --------------------------------------------------
 
-/** The networks a signer added on Base follows to, in the order they are asked. */
-export const FOLLOW_CHAINS = [143, 1] as const
 const ETHEREUM = 1
 
-/** What the Worker answers for one of the account's other Safes. */
-export type FollowAnswer = { state: 'none' | 'in-sync' | 'pending'; chainId: number } | { state: 'sign'; chainId: number; network: string; prepared: BackupToSign }
+/** What the Worker answers for one of the account's other Safes. `none`: it has none there. `in-sync`: the owners it holds there. */
+export type FollowAnswer = { state: 'none'; chainId: number } | { state: 'pending'; chainId: number } | { state: 'in-sync'; chainId: number; owners: Address[] } | { state: 'sign'; chainId: number; network: string; prepared: BackupToSign }
 
 /** An add on another network was sent and the chain has not run it yet. */
 export const FOLLOW_PENDING = 'Adding your signer on another network is not confirmed yet. Check again in a few minutes.'
+/** The change that is on screen: only it is approved on the other networks. */
+export type SignerChange = { op: 'add' | 'remove'; owner: string }
+/** The account has another change under way, or is past this one (another tab, another phone). */
+export const OTHER_CHANGE = 'Your signers changed somewhere else. Nothing was signed.'
 /** What the Worker answers an approved follow add: done only once it read it on chain. */
 export type FollowDone = BackupDone | { state: 'pending'; chainId: number }
 
@@ -86,16 +88,17 @@ export type FollowDone = BackupDone | { state: 'pending'; chainId: number }
 export type ReadyFollow = { chainId: number; network: string; prepared: BackupToSign }
 
 /**
- * Throws unless `p` is the add on `chainId` of the signer Base has first (`p.backup` is the Worker's recorded one), on
- * the Safe the account has there: on Ethereum the same address as on Base; on Monad the account's own Safe there, which
- * the Worker matched to its row (the browser has no other record of it).
+ * Throws unless `p` is the change `want` (what the person sees, and no other that the account may need by now) on `chainId`, on
+ * the Safe the account has there: on Ethereum the same address as on Base; on Monad the account's own Safe there, which the
+ * Worker matched to its row (the browser has no other record of it).
  */
-export function checkFollowPrepared(p: BackupToSign, home: Address, chainId: number): void {
+export function checkFollowPrepared(p: BackupToSign, home: Address, chainId: number, want: SignerChange): void {
   if (chainId === ETHEREUM && !isAddressEqual(p.safe, home)) throw new Error(NOT_CONFIRMED)
   if (isAddressEqual(p.backup, home)) throw new Error(NOT_CONFIRMED)
   // otto/mamoru#594: the same removal the home made, on that network's Safe.
   if (p.op === 'remove') checkRemovePrepared(p, p.safe, p.backup, chainId)
   else checkBackupPrepared(p, p.safe, p.backup, chainId)
+  if ((p.op ?? 'add') !== want.op || p.backup.toLowerCase() !== want.owner.toLowerCase()) throw new Error(OTHER_CHANGE)
 }
 
 /**
@@ -119,22 +122,27 @@ export function checkRemovePrepared(p: BackupToSign, safe: Address, owner: Addre
   }
 }
 
-/** The next of the account's other Safes (of `chains`) still without the signer Base has, prepared and checked; null when none is left. */
-export async function nextFollow(api: Pick<ApiClient, 'backupOwnerFollow'>, accountKey: string, home: Address, chains: readonly number[] = FOLLOW_CHAINS): Promise<ReadyFollow | null> {
-  for (const chainId of chains) {
-    const a = await api.backupOwnerFollow(accountKey, { chainId })
-    if (a.state === 'pending') throw new Error(FOLLOW_PENDING)
-    if (a.state !== 'sign') continue
-    if (a.chainId !== chainId) throw new Error(NOT_CONFIRMED)
-    checkFollowPrepared(a.prepared, home, chainId)
-    return { chainId, network: a.network, prepared: a.prepared }
+/** How one of the account's other Safes stands with the change `want`: it has it (its owners say so), there is no Safe there, or its approval, prepared and checked. */
+export type FollowStep = { state: 'done' | 'none' } | { state: 'sign'; follow: ReadyFollow }
+
+/** Asks the Worker for the change `want` on one of the account's other Safes. Throws FOLLOW_PENDING while one that was sent is not confirmed, OTHER_CHANGE when that Safe needs or holds something else. */
+export async function followOn(api: Pick<ApiClient, 'backupOwnerFollow'>, accountKey: string, home: Address, chainId: number, want: SignerChange): Promise<FollowStep> {
+  const a = await api.backupOwnerFollow(accountKey, { chainId })
+  if (a.chainId !== chainId) throw new Error(NOT_CONFIRMED)
+  if (a.state === 'pending') throw new Error(FOLLOW_PENDING)
+  if (a.state === 'none') return { state: 'none' }
+  if (a.state === 'in-sync') {
+    const holds = a.owners.some((o) => o.toLowerCase() === want.owner.toLowerCase())
+    if (holds !== (want.op === 'add')) throw new Error(OTHER_CHANGE)
+    return { state: 'done' }
   }
-  return null
+  checkFollowPrepared(a.prepared, home, chainId, want)
+  return { state: 'sign', follow: { chainId, network: a.network, prepared: a.prepared } }
 }
 
-/** The account's passkey approves the add on that network (checked again), and it is sent there. `onSigned`: the prompt was answered. */
-export async function approveFollow(api: Pick<ApiClient, 'backupOwnerFollowSubmit'>, accountKey: string, home: Address, f: ReadyFollow, credentialId: string | undefined, now = Date.now(), onSigned?: () => void): Promise<FollowDone> {
-  checkFollowPrepared(f.prepared, home, f.chainId)
+/** The account's passkey approves the change `want` on that network (checked again), and it is sent there. `onSigned`: the prompt was answered. */
+export async function approveFollow(api: Pick<ApiClient, 'backupOwnerFollowSubmit'>, accountKey: string, home: Address, f: ReadyFollow, want: SignerChange, credentialId: string | undefined, now = Date.now(), onSigned?: () => void): Promise<FollowDone> {
+  checkFollowPrepared(f.prepared, home, f.chainId, want)
   const sig = await signWithAccountPasskey(f.prepared, credentialId, now)
   onSigned?.()
   return api.backupOwnerFollowSubmit(accountKey, { ...sig, chainId: f.chainId })
@@ -216,11 +224,11 @@ export async function createSecondPasskey(api: Pick<ApiClient, 'backupOwnerChall
   return challengeAgain(api, accountKey, second)
 }
 
-/** The same new passkey with a challenge of its own again: the one before was used by a prepare that was refused. */
+/** The same new passkey with a challenge of its own again: the one before did not come, or was used by a prepare that was refused. */
 export async function challengeAgain(api: Pick<ApiClient, 'backupOwnerChallenge'>, accountKey: string, second: SecondPasskey): Promise<CreatedPasskey> {
   const at = second.owner.address
   const issued = checkChallenge(await api.backupOwnerChallenge(accountKey, { address: at, kind: 'passkey' }), at)
-  // Kept once it has its challenge: without one it can never be added, so there would be nothing to finish.
+  // Kept once it has a challenge: without one it can never be added, so there would be nothing to finish.
   keepPending(accountKey, { credentialId: second.credentialId, x: second.x, y: second.y, proxy: at })
   return { second, issued }
 }

@@ -3,7 +3,7 @@
 // comes next. The run is lib/signer-run.ts; the Security panel and the signers list draw it with this.
 import { useEffect, useRef } from 'react'
 import { shortAddress } from '../lib/passkey.ts'
-import { BASE, isBusy, networkList, networkName, type SignerRun } from '../lib/signer-run.ts'
+import { isBusy, networkList, networkName, type SignerRun } from '../lib/signer-run.ts'
 import '../approval-steps.css'
 
 export const stepsCopy = {
@@ -20,9 +20,10 @@ export const stepsCopy = {
   approveOther: 'Use another passkey of your account.',
   // Nobody has to do anything.
   checking: 'Mamoru is checking it.',
+  saving: 'Mamoru is saving its details.',
   preparing: 'Getting this approval ready.',
   confirming: (network: string) => `${network} is confirming it. Nothing to approve.`,
-  // The last approval was given: the rest needs nobody, with this open or closed.
+  // The last approval was given and Mamoru has it: the rest needs nobody, with this open or closed.
   confirmingLast: (network: string) => `${network} is confirming it. You can close this.`,
   buttons: { create: 'Create passkey', connect: 'Connect wallet', confirm: 'Confirm passkey', confirmWallet: 'Confirm in wallet', approve: 'Approve with passkey', again: 'Try again', check: 'Check again', finish: 'Finish', restart: 'Start again' },
   states: { done: 'Done', now: 'Now', waiting: 'Waiting', next: 'Next' },
@@ -35,13 +36,15 @@ export type StepLine = { id: string; text: string; state: 'done' | 'now' | 'wait
 export const runTitle = (run: SignerRun): string => (run.op === 'remove' ? stepsCopy.titles.remove(run.who ? shortAddress(run.who) : stepsCopy.aSigner) : stepsCopy.titles[run.kind])
 export const runEnd = (run: SignerRun): string => (run.op === 'remove' ? stepsCopy.ends.remove : stepsCopy.ends[run.kind])(networkList(run.chains))
 
+/** Nobody is needed any more: Mamoru has the last approval, no change waits for this one, and nothing of a new passkey is to be saved. */
+const canClose = (run: SignerRun): boolean => !!run.taken && !run.then && !run.second && run.known && !!run.fresh && run.chains.every((c) => c === run.at || run.done.includes(c))
+
 /** What the line of now says. `credential`: the passkey this device signed in with. */
 function hintOf(run: SignerRun, credential: string | undefined): string {
   if (run.at === 'create' || run.at === 'confirm') return run.doing === 'ready' ? stepsCopy.checking : (run.at === 'create' ? stepsCopy.createHint : stepsCopy.confirmHint)[run.kind]
   const network = networkName(run.at as number)
-  // Not said while another approval follows, nor while it is not known whether one does.
-  if (run.doing === 'network') return (run.known && run.chains.at(-1) === run.at ? stepsCopy.confirmingLast : stepsCopy.confirming)(network)
-  if (run.doing === 'ready') return stepsCopy.preparing
+  if (run.doing === 'network') return (canClose(run) ? stepsCopy.confirmingLast : stepsCopy.confirming)(network)
+  if (run.doing === 'ready') return run.work.do === 'record' ? stepsCopy.saving : stepsCopy.preparing
   const p = run.work.do === 'add' || (run.work.do === 'remove' && run.work.ready.kind === 'owner') ? run.work.ready.prepared : run.work.do === 'follow' ? run.work.follow.prepared : null
   if (!p) return ''
   const can = 'credentialIds' in p ? p.credentialIds : undefined
@@ -52,10 +55,12 @@ function hintOf(run: SignerRun, credential: string | undefined): string {
 export function linesOf(run: SignerRun, credential?: string): StepLine[] {
   const all = [...(run.short ? [] : (['create', 'confirm'] as const)), ...run.chains]
   const at = run.at === 'end' ? all.length : all.indexOf(run.at)
+  // A network is done when it said so, whatever its place in the list.
+  const isDone = (id: (typeof all)[number], i: number) => (typeof id === 'number' ? run.at === 'end' || (run.done.includes(id) && id !== run.at) : i < at)
   return all.map((id, i) => {
     // Which wallet it is, said before anything is approved for it.
     const text = typeof id === 'number' ? stepsCopy.approve(networkName(id)) : stepsCopy[id][run.kind] + (id === 'create' && run.kind === 'wallet' && run.who ? ` ${shortAddress(run.who)}` : '')
-    const state = i < at ? 'done' : i > at ? 'next' : run.doing === 'ready' || run.doing === 'network' ? 'waiting' : 'now'
+    const state = isDone(id, i) ? 'done' : i !== at ? 'next' : run.doing === 'ready' || run.doing === 'network' ? 'waiting' : 'now'
     const hint = i === at ? hintOf(run, credential) : ''
     return { id: String(id), text, state, ...(hint ? { hint } : {}) }
   })
@@ -148,7 +153,7 @@ export function ApprovalSteps({ run, credential, can, act, onPress, also }: { ru
           </li>
         ))}
       </ol>
-      {run.known || ended || run.at === BASE ? null : <p className="aps-hint">{stepsCopy.more}</p>}
+      {run.known || ended || !run.unread ? null : <p className="aps-hint">{stepsCopy.more}</p>}
       {/* One place that speaks, there from the start: each change once (an error speaks by itself), and the end for everybody. */}
       <p className={ended ? 'aps-end' : 'sr-only'} role="status" data-testid="approval-said">
         {ended ? [runEnd(run), also].filter(Boolean).join(' ') : now && !run.error ? `${stepsCopy.states[now.state]}: ${now.text}. ${now.hint ?? ''}` : ''}

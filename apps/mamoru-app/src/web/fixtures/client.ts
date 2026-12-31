@@ -56,6 +56,8 @@ export const fixtureFunding: FundingView = {
 // ?fresh (dev only): no account yet, 0 USDC. The approval arms; a deposit lands a few seconds later.
 let followAsked = 0
 let refusedBehind = 0
+/** The signer that the other network still waits for. */
+const EARLIER = `0x5a7e${'e1'.repeat(18)}` as Hex0x
 const param = (name: string) => liveGate && typeof location !== 'undefined' && new URLSearchParams(location.search).has(name)
 const fresh = param('fresh')
 // ?overcap (dev only): the armed approval met a 26.92 USDC deposit, over the 25 USDC cap. Nothing started.
@@ -954,10 +956,10 @@ export const fixtureClient: ApiClient = {
   },
   backupOwnerPrepare: () => (param('behind') ? (refusedBehind++, Promise.reject(new ApiRequestError(409, { error: 'Finish adding your last signer on Ethereum first.', code: 'BACKUP_FOLLOWERS_BEHIND' }))) : noSend()),
   backupOwner: noSend,
-  // ?behind: known once the add was refused. ?followfails: they could not be read; with &followfailsonce, until the test sets `followAnswers`.
-  signerNetworks: () => (param('followfails') && !(param('followfailsonce') && (globalThis as { followAnswers?: boolean }).followAnswers) ? noSend() : delay({ signer: null, networks: [{ chainId: 1, state: refusedBehind ? ('behind' as const) : ('in-sync' as const) }] })),
+  // ?behind: known once the add was refused. ?followdiffers: that network has other signers. ?followfails: they could not be read; with &followfailsonce, until the test sets `followAnswers`.
+  signerNetworks: () => (param('followfails') && !(param('followfailsonce') && (globalThis as { followAnswers?: boolean }).followAnswers) ? noSend() : delay({ signer: { address: EARLIER, kind: 'wallet' as const, onBase: true }, networks: [{ chainId: 1, ...(refusedBehind ? { state: 'behind' as const, adds: EARLIER } : { state: param('followdiffers') ? ('diverged' as const) : ('in-sync' as const) }) }] })),
   // ?behind: that network cannot be asked the first time after a refusal, and has the signer by the next.
-  backupOwnerFollow: (_, { chainId }) => (refusedBehind && followAsked++ % 2 === 0 ? noSend() : ((refusedBehind = 0), delay({ state: 'in-sync' as const, chainId }))),
+  backupOwnerFollow: (_, { chainId }) => (refusedBehind && followAsked++ % 2 === 0 ? noSend() : ((refusedBehind = 0), delay({ state: 'in-sync' as const, chainId, owners: [EARLIER] }))),
   backupOwnerFollowSubmit: noSend,
   signerRemovePrepare: () => (bump('signerRemovePrepare'), noSend()),
   signerRemove: noSend,

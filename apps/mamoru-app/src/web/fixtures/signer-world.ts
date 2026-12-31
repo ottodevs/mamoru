@@ -51,7 +51,7 @@ const same = (a: readonly string[], b: readonly string[]) => a.join() === b.join
 /** Every call this page made, for the browser checks. */
 const note = (call: string) => ((globalThis as { signerCalls?: string[] }).signerCalls ??= []).push(call)
 
-type Stands = { state: 'none' | 'in-sync' | 'behind' } | { state: 'behind-remove'; removes: string }
+type Stands = { state: 'none' } | { state: 'in-sync' } | { state: 'behind'; adds: string } | { state: 'behind-remove'; removes: string }
 
 async function prepare(chainId: number, owner: string, op: 'add' | 'remove'): Promise<BackupToSign> {
   const [{ addOwnerTx, ownersAfterAdd, ownersAfterRemove, prevOwnerOf, removeOwnerTx, safeTxHashOf }, { getAddress }] = await Promise.all([import('@mamoru/account/backup-owner'), import('viem')])
@@ -117,7 +117,7 @@ function stands(w: World, chainId: number): Stands {
   const home = w.safes[BASE]!.owners
   if (same(s.owners, home)) return { state: 'in-sync' }
   const extra = s.owners.find((o) => !home.includes(o))
-  return extra ? { state: 'behind-remove', removes: extra } : { state: 'behind' }
+  return extra ? { state: 'behind-remove', removes: extra } : { state: 'behind', adds: home.find((o) => !s.owners.includes(o))! }
 }
 
 export function signerStatus(base: GuardianStatusJson): GuardianStatusJson {
@@ -166,7 +166,7 @@ export const signerWorld: Partial<ApiClient> = {
       signer: w.signer && { ...w.signer, onBase: w.safes[BASE]!.owners.includes(w.signer.address) },
       networks: networks.map((chainId) => {
         const s = stands(w, chainId)
-        return { chainId, state: s.state === 'none' ? 'unread' : s.state, ...(s.state === 'behind-remove' ? { removes: s.removes } : {}) }
+        return { chainId, state: s.state === 'none' ? 'unread' : s.state, ...('removes' in s ? { removes: s.removes } : 'adds' in s ? { adds: s.adds } : {}) }
       }),
     }
   },
@@ -174,15 +174,16 @@ export const signerWorld: Partial<ApiClient> = {
     note(`follow ${chainId}`)
     await wait(Number(query().get('read') ?? 400))
     const s = stands(load(), chainId)
-    if (s.state === 'none' || s.state === 'in-sync') return { state: s.state, chainId }
-    const prepared = s.state === 'behind-remove' ? await prepare(chainId, s.removes, 'remove') : await prepare(chainId, load().safes[BASE]!.owners[0]!, 'add')
+    if (s.state === 'none') return { state: 'none', chainId }
+    if (s.state === 'in-sync') return { state: 'in-sync', chainId, owners: load().safes[chainId]!.owners as Address[] }
+    const prepared = s.state === 'behind-remove' ? await prepare(chainId, s.removes, 'remove') : await prepare(chainId, s.adds, 'add')
     return { state: 'sign', chainId, network: NETWORK[chainId]!, prepared }
   },
   backupOwnerFollowSubmit: async (_, { chainId, prepareId }) => {
     note(`approve ${chainId}`)
     if (query().has('strict') && load().safes[chainId]!.open !== prepareId) throw new ApiRequestError(409, { error: 'That approval is not known. Nothing was sent. Start again.', code: 'BACKUP_NOT_NAMED' })
     const s = stands(load(), chainId)
-    return s.state === 'behind-remove' ? run(chainId, s.removes, 'remove') : run(chainId, load().safes[BASE]!.owners[0]!, 'add')
+    return s.state === 'behind-remove' ? run(chainId, s.removes, 'remove') : run(chainId, s.state === 'behind' ? s.adds : load().safes[BASE]!.owners[0]!, 'add')
   },
   signerRemovePrepare: async (_, { owner }) => {
     note('prepare')

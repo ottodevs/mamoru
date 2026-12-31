@@ -29,7 +29,10 @@ const steps = (page: Page) => page.getByTestId('approval-steps')
 const line = (page: Page, id: string) => page.getByTestId(`approval-step-${id}`)
 const press = (page: Page) => page.getByTestId('approval-press')
 const calls = (page: Page) => page.evaluate(() => (globalThis as { signerCalls?: string[] }).signerCalls ?? [])
-/** A dialog opened in the first moment after a load can close by itself, whatever is in it: opened until it stays. */
+/**
+ * Opened until it stays: `lazyPreload` (src/web/lib/lazy.tsx) mounts the screen a second time when its code arrives during a
+ * transition, and that closes a dialog opened in the first moment after a load. This goes once that is fixed on main (otto/mamoru#634).
+ */
 const openPanel = (page: Page) =>
   expect(async () => {
     if (!(await page.locator('dialog[open]').count())) await page.getByTestId('security-review').first().click()
@@ -64,6 +67,8 @@ test('a second passkey: every step from the start, one button at a time, and the
   await open(page, 'signer=143&net=5000&read=5000')
   await openPanel(page)
   await expect(page.getByTestId('security-add-passkey')).toBeEnabled()
+  // With one signer and nothing under way, its networks are not read until the tap.
+  expect(await calls(page)).toEqual([])
   await shot(page, '01-before-the-tap')
   await page.getByTestId('security-add-passkey').click()
   await expect(steps(page).getByRole('listitem')).toHaveCount(4)
@@ -92,7 +97,7 @@ test('a second passkey: every step from the start, one button at a time, and the
   await inView(page)
   await shot(page, '07-step-4-approve-monad')
   await press(page).click()
-  await expect(line(page, '143')).toContainText('Monad is confirming it. You can close this.')
+  await expect(line(page, '143')).toContainText('Monad is confirming it. Nothing to approve.')
   await shot(page, '08-waiting-for-monad')
   await expect(page.getByTestId('approval-said')).toHaveText('Passkey added on Base and Monad.')
   await expect(steps(page).locator('[data-state=done]')).toHaveCount(4)
@@ -132,7 +137,9 @@ test('the page reloaded half way: the list comes back at Monad, read from the ac
   await toMonad(page)
   await expect(line(page, '143')).toHaveAttribute('data-state', 'now')
   // Nothing this browser kept of the run.
-  await page.evaluate(() => localStorage.removeItem('mamoru.signerRun.acct_fixture_01'))
+  await page.evaluate(() => {
+    for (const k of Object.keys(localStorage)) if (k.startsWith('mamoru.signerRun.')) localStorage.removeItem(k)
+  })
   await page.reload()
   await openPanel(page)
   await expect(line(page, '143')).toHaveAttribute('data-state', 'now')
@@ -187,7 +194,8 @@ test('no answer from Monad: it is waited for, not asked again', async ({ page })
   await toMonad(page)
   await expect(line(page, '143')).toHaveAttribute('data-state', 'now')
   await press(page).click()
-  await expect(line(page, '143')).toContainText('Monad is confirming it.')
+  // Mamoru has the approval by then: the rest needs nobody.
+  await expect(line(page, '143')).toContainText('Monad is confirming it. You can close this.')
   await expect(page.getByTestId('approval-said')).toHaveText('Passkey added on Base and Monad.', { timeout: 15_000 })
   expect((await calls(page)).filter((c) => c === 'approve 143')).toHaveLength(1)
 })
@@ -277,7 +285,7 @@ test('an account that has a wallet beside its passkey: the level is not promised
     await same()
   }
   await press(page).click()
-  await expect(line(page, '143')).toContainText('You can close this.')
+  await expect(line(page, '143')).toContainText('Monad is confirming it.')
   await panel.getByRole('button', { name: 'Close' }).click()
   await page.waitForTimeout(2500)
   if (!(await page.getByTestId('settings-security').isVisible())) await page.getByTestId('settings-button').click()
@@ -314,4 +322,79 @@ test('a signer removed: the same steps, which go on with the dialog closed', asy
   await page.getByTestId('signer-done').click()
   await expect(page.getByTestId('signer-half-way')).toHaveCount(0)
   await expect(page.getByTestId('signer-wallet')).toHaveCount(0)
+})
+
+test('a removal half way goes on in the Security panel too, and an add half way holds the removals', async ({ page }) => {
+  await open(page, 'signer=143&wallet&settings')
+  await page.goto('/?settings&security=l2&signer=143&wallet&net=1500')
+  const settings = async () => {
+    if (!(await page.getByTestId('settings-security').isVisible())) await page.getByTestId('settings-button').click()
+  }
+  await settings()
+  await page.getByTestId('signer-wallet').getByTestId('signer-remove').click()
+  await page.getByTestId('signer-confirm-input').fill('REMOVE')
+  await page.getByTestId('signer-confirm').click()
+  await press(page).click()
+  await expect(line(page, '143')).toHaveAttribute('data-state', 'now')
+  await page.reload()
+  await settings()
+  await page.getByTestId('settings-security').click()
+  const panel = page.locator('dialog[open]')
+  await expect(panel.locator('[data-step-title]')).toHaveText('Remove 0x7099…79c8')
+  await expect(line(page, '143')).toHaveAttribute('data-state', 'now')
+  await expect(panel).not.toContainText('Takes you to')
+  await shot(page, '22-removal-in-the-panel')
+  await press(page).click()
+  await expect(page.getByTestId('approval-said')).toHaveText('Signer removed on Base and Monad.')
+  await panel.getByRole('button', { name: 'Close' }).click()
+  // Now an add, left at Monad.
+  await settings()
+  await page.getByTestId('settings-security').click()
+  await panel.getByTestId('ink-step-second-signer').getByRole('button').click()
+  await page.getByTestId('security-add-passkey').click()
+  for (const id of ['confirm', '8453', '143']) {
+    await press(page).click()
+    await expect(line(page, id)).toHaveAttribute('data-state', 'now')
+  }
+  await panel.getByRole('button', { name: 'Close' }).click()
+  await settings()
+  await expect(page.getByTestId('signer-half-way')).toContainText('Adding a signer')
+  await expect(page.getByTestId('signer-half-way')).toContainText('Approve on Monad. Finish it before you remove a signer.')
+  for (const b of await page.getByTestId('signer-remove').all()) await expect(b).toBeDisabled()
+  await shot(page, '23-an-add-holds-the-removals')
+  await page.getByTestId('signer-go-on').click()
+  await expect(panel.locator('[data-step-title]')).toHaveText('Add a passkey')
+  await press(page).click()
+  await expect(page.getByTestId('approval-said')).toHaveText('Passkey added on Base and Monad.')
+})
+
+test('the signers changed in another tab: what is asked for is named as what it is, never under the add', async ({ page }) => {
+  await open(page, 'signer=143&wallet&settings&net=4000')
+  await page.getByTestId('settings-button').click()
+  await page.getByTestId('settings-security').click()
+  const panel = page.locator('dialog[open]')
+  await panel.getByTestId('ink-step-second-signer').getByRole('button').click()
+  await page.getByTestId('security-add-passkey').click()
+  for (const id of ['confirm', '8453']) {
+    await press(page).click()
+    await expect(line(page, id)).toHaveAttribute('data-state', 'now')
+  }
+  await press(page).click()
+  // Once Base has it, the other tab ends the add on Monad and takes the wallet off Base.
+  await page.waitForFunction(() => {
+    const w = JSON.parse(sessionStorage.getItem('mamoru.fixture.signer')!) as { safes: Record<string, { owners: string[] }> }
+    const [home, monad] = [w.safes['8453']!, w.safes['143']!]
+    if (home.owners.length < 3) return false
+    monad.owners = [...home.owners]
+    home.owners = home.owners.filter((o) => !o.startsWith('0x7099'))
+    sessionStorage.setItem('mamoru.fixture.signer', JSON.stringify(w))
+    return true
+  })
+  await expect(panel.locator('[data-step-title]')).toHaveText('Remove 0x7099…79c8', { timeout: 30_000 })
+  await expect(line(page, '143').getByRole('alert')).toHaveText('Your signers changed somewhere else. Nothing was signed.')
+  await inView(page)
+  await shot(page, '24-changed-somewhere-else')
+  expect(await calls(page)).not.toContain('approve 143')
+  await press(page).click()
+  await expect(page.getByTestId('approval-said')).toHaveText('Signer removed on Base and Monad.')
 })

@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import type { SessionView } from '@mamoru/domain'
+import type { Address, SessionView } from '@mamoru/domain'
 import type { GuardianStatusJson } from '@mamoru/account/guardian'
 import { accountSecurity, waitingUnread, type AccountSecurity } from '@mamoru/account/security'
 import { addOwnerTx, safeTxHashOf } from '@mamoru/account/backup-owner'
@@ -16,7 +16,7 @@ import { TopNav } from '../../src/web/components/nav.tsx'
 import { SettingsCard } from '../../src/web/components/settings-menu.tsx'
 import { fixtureClient, fixtureConfig, fixtureSession } from '../../src/web/fixtures/client.ts'
 import { FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
-import { approveAdd, approveCancel, approveFollow, checkBackupPrepared, checkCancelPrepared, expired, EXPIRED, FOLLOW_PENDING, nextFollow, NO_CREDENTIAL, NOT_CONFIRMED, prepareCancel, type BackupToSign, type FollowAnswer } from '../../src/web/lib/account-security.ts'
+import { approveAdd, approveCancel, approveFollow, checkBackupPrepared, checkCancelPrepared, expired, EXPIRED, FOLLOW_PENDING, followOn, NO_CREDENTIAL, NOT_CONFIRMED, OTHER_CHANGE, prepareCancel, type BackupToSign, type FollowAnswer, type SignerChange } from '../../src/web/lib/account-security.ts'
 import type { GuardianToSign } from '../../src/web/lib/guardian.ts'
 import { homeNotice } from '../../src/web/lib/notices.ts'
 import { render } from './render.ts'
@@ -457,26 +457,39 @@ describe('a prepared add, checked in the browser before the passkey signs', () =
       const t = addOwnerTx(safe, WALLET, 7n)
       return prepared({ safe, chainId, tx: { to: t.to, value: '0', data: t.data, operation: 0, nonce: '7' }, safeTxHash: safeTxHashOf(safe, chainId, t) })
     }
-    const answers = (m: Record<number, FollowAnswer>) => ({ backupOwnerFollow: async (_k: string, b: { chainId: number }) => m[b.chainId]! })
-    const monad = await nextFollow(answers({ 143: { state: 'sign', chainId: 143, network: 'Monad', prepared: on(MONAD_SAFE, 143) }, 1: { state: 'none', chainId: 1 } }), FIXTURE_ACCOUNT_KEY, SAFE)
-    expect(monad).toMatchObject({ chainId: 143, network: 'Monad' })
-    const eth = await nextFollow(answers({ 143: { state: 'in-sync', chainId: 143 }, 1: { state: 'sign', chainId: 1, network: 'Ethereum', prepared: on(SAFE, 1) } }), FIXTURE_ACCOUNT_KEY, SAFE)
-    expect(eth).toMatchObject({ chainId: 1, network: 'Ethereum' })
-    expect(await nextFollow(answers({ 143: { state: 'in-sync', chainId: 143 }, 1: { state: 'none', chainId: 1 } }), FIXTURE_ACCOUNT_KEY, SAFE)).toBeNull()
+    const ask = (a: FollowAnswer, want: SignerChange = { op: 'add', owner: WALLET.toLowerCase() }, chainId = a.chainId) => followOn({ backupOwnerFollow: async () => a }, FIXTURE_ACCOUNT_KEY, SAFE, chainId, want)
+    const sign = (chainId: number, prepared: BackupToSign): FollowAnswer => ({ state: 'sign', chainId, network: chainId === 1 ? 'Ethereum' : 'Monad', prepared })
+    const monad = await ask(sign(143, on(MONAD_SAFE, 143)))
+    expect(monad).toMatchObject({ state: 'sign', follow: { chainId: 143, network: 'Monad' } })
+    expect(await ask(sign(1, on(SAFE, 1)))).toMatchObject({ state: 'sign', follow: { chainId: 1, network: 'Ethereum' } })
+    expect(await ask({ state: 'none', chainId: 1 })).toEqual({ state: 'none' })
     // an add sent on a network and not run yet: said so, nothing to approve
-    await expect(nextFollow(answers({ 143: { state: 'pending', chainId: 143 }, 1: { state: 'none', chainId: 1 } }), FIXTURE_ACCOUNT_KEY, SAFE)).rejects.toThrow(FOLLOW_PENDING)
+    await expect(ask({ state: 'pending', chainId: 143 })).rejects.toThrow(FOLLOW_PENDING)
     // a Base hash offered as Monad's, an Ethereum Safe that is not the home's address, a chain that does not match the question
-    for (const bad of [
-      { 143: { state: 'sign', chainId: 143, network: 'Monad', prepared: { ...on(MONAD_SAFE, 143), safeTxHash: on(MONAD_SAFE, 8453).safeTxHash } }, 1: { state: 'none', chainId: 1 } },
-      { 143: { state: 'none', chainId: 143 }, 1: { state: 'sign', chainId: 1, network: 'Ethereum', prepared: on(MONAD_SAFE, 1) } },
-      { 143: { state: 'sign', chainId: 1, network: 'Monad', prepared: on(MONAD_SAFE, 1) }, 1: { state: 'none', chainId: 1 } },
-    ] as Record<number, FollowAnswer>[]) {
-      await expect(nextFollow(answers(bad), FIXTURE_ACCOUNT_KEY, SAFE)).rejects.toThrow(NOT_CONFIRMED)
-    }
+    await expect(ask(sign(143, { ...on(MONAD_SAFE, 143), safeTxHash: on(MONAD_SAFE, 8453).safeTxHash }))).rejects.toThrow(NOT_CONFIRMED)
+    await expect(ask(sign(1, on(MONAD_SAFE, 1)))).rejects.toThrow(NOT_CONFIRMED)
+    await expect(ask(sign(1, on(MONAD_SAFE, 1)), undefined, 143)).rejects.toThrow(NOT_CONFIRMED)
     let sent = 0
     const submit = { backupOwnerFollowSubmit: async () => (sent++, { state: 'done' as const, chainId: 143, safe: MONAD_SAFE, backup: WALLET, owners: [] }) }
-    await expect(approveFollow(submit, FIXTURE_ACCOUNT_KEY, SAFE, monad!, undefined)).rejects.toThrow(NO_CREDENTIAL)
-    await expect(approveFollow(submit, FIXTURE_ACCOUNT_KEY, SAFE, { ...monad!, chainId: 1 }, 'cred')).rejects.toThrow(NOT_CONFIRMED)
+    const { follow } = monad as Extract<typeof monad, { state: 'sign' }>
+    const approve = (f: typeof follow, want: SignerChange, credential?: string) => approveFollow(submit, FIXTURE_ACCOUNT_KEY, SAFE, f, want, credential)
+    const add = { op: 'add', owner: WALLET } as const
+    await expect(approve(follow, add)).rejects.toThrow(NO_CREDENTIAL)
+    await expect(approve({ ...follow, chainId: 1 }, add, 'cred')).rejects.toThrow(NOT_CONFIRMED)
+
+    // otto/mamoru#675: the change that is on the screen, and no other that the account may need by now.
+    const OTHER = getAddress(`0x5a7e${'77'.repeat(18)}`)
+    for (const want of [{ op: 'add', owner: OTHER }, { op: 'remove', owner: WALLET }] as const) {
+      await expect(ask(sign(143, on(MONAD_SAFE, 143)), want)).rejects.toThrow(OTHER_CHANGE)
+      // Again right before the prompt.
+      await expect(approve(follow, want, 'cred')).rejects.toThrow(OTHER_CHANGE)
+    }
+    // Done is what its owners say of that signer.
+    const holds = (owners: Address[], want?: SignerChange) => ask({ state: 'in-sync', chainId: 143, owners }, want)
+    expect(await holds([SAFE, WALLET])).toEqual({ state: 'done' })
+    expect(await holds([SAFE], { op: 'remove', owner: WALLET })).toEqual({ state: 'done' })
+    await expect(holds([SAFE])).rejects.toThrow(OTHER_CHANGE)
+    await expect(holds([SAFE, WALLET], { op: 'remove', owner: WALLET })).rejects.toThrow(OTHER_CHANGE)
     expect(sent).toBe(0)
   })
 

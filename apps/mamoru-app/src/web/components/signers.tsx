@@ -14,9 +14,9 @@ import type { SessionView } from '@mamoru/domain'
 import { errorText } from '../lib/owner-flow.ts'
 import { shortAddress } from '../lib/passkey.ts'
 import { storedCredential } from '../lib/passkey-sign.ts'
-import { knowNetworks, leaveRun, networkList, press, removalSent, resumeRun, runKey, startRemoval, useSignerRun, type RunDeps } from '../lib/signer-run.ts'
+import { knowNetworks, leaveRun, networkList, openRun, press, resumeRun, runKept, runKey, startRemoval, unfinished, useSignerRun, type RunDeps, type SignerRun } from '../lib/signer-run.ts'
 import type { ReadyRemoval } from '../lib/signers.ts'
-import { ApprovalSteps, linesOf, stepsCopy } from './approval-steps.tsx'
+import { ApprovalSteps, linesOf, runTitle } from './approval-steps.tsx'
 import { passkeyProblemCopy, passkeyProblemOf } from './passkey-problem.tsx'
 import { openSecurityPanel, readSignersAgain, recoveryFacts, recoveryOffered, useSignerNetworks } from './account-security.tsx'
 import { inTime, loadAccountSecurityLib, loaded, loadSignersLib } from '../lib/signing-code.ts'
@@ -77,8 +77,10 @@ export const signersCopy = {
   approveTeam: 'Approve removing Mamoru Team with your passkey.',
   approveFound: 'Approve removing this guardian with your passkey.',
   approve: 'Approve with passkey',
-  // A removal that is not on every network yet.
+  // A change that is not on every network yet: no other one begins.
   leaving: 'Removing a signer',
+  adding: 'Adding a signer',
+  finishFirst: 'Finish it before you remove a signer.',
   goOn: 'Continue',
   fileRemoved: 'Recovery method removed.',
   teamRemoved: 'Mamoru Team removed.',
@@ -115,6 +117,9 @@ type Flow =
   | { kind: 'done'; text: string }
   | { kind: 'error'; text: string }
 
+/** The removals are this list's; an add belongs to the Security panel. An earlier change that a removal waits for goes on here, before it. */
+const isRemoval = (run: SignerRun | undefined): run is SignerRun => run?.op === 'remove' || run?.then?.op === 'remove'
+
 /** The list and its removal dialog. `status`: the Base Safe's guardian status (with unusableOwners and ownerKinds). */
 export function SignersList({ accountKey, address, status, act, onChanged, guardiansOffered = false }: { /** A file or a Safe can be set up on this account now, so one that is removed can come back. */ guardiansOffered?: boolean; accountKey: string; address: Address | undefined; status: SecurityStatus & { ownerKinds?: Record<string, 'wallet' | 'passkey'> }; act: boolean; onChanged: () => void }) {
   const api = useApi()
@@ -142,23 +147,28 @@ export function SignersList({ accountKey, address, status, act, onChanged, guard
   const wait = recoveryFacts(status).waitDays
   const waitDays = typeof wait === 'number' ? wait : null
   const canPutBack = (s: Extract<Signer, { kind: 'recovery-file' }>) => guardiansOffered && !s.team && status.state === 'deployed' && !status.moduleProblem && !status.heldByOthers && !unknownGuardians(status).length
-  // otto/mamoru#675: a removal under way is the account's, not this dialog's.
+  // otto/mamoru#675: a change under way is the account's, not this dialog's.
   const key = address ? runKey(accountKey, address) : ''
-  const removing = useSignerRun(key)
+  const change = useSignerRun(key)
+  const removing = isRemoval(change) ? change : null
   const networks = useSignerNetworks(accountKey, act && !!address)
   const deps = (m: Lib): RunDeps => ({ api, lib: m.account, removal: m.signers, accountKey, home: address!, credential, beta: false, changed: onChanged })
-  const stillNeeds = !!networks.data?.networks.some((n) => n.removes) || (!!networks.data && removalSent(accountKey))
+  const [kept] = useState(() => runKept(accountKey))
+  const stillNeeds = kept || !!networks.data?.networks.some((n) => n.state === 'behind' || n.state === 'behind-remove' || n.state === 'pending')
   useEffect(() => {
     if (!networks.data || networks.isFetching) return
     knowNetworks(key, networks.data)
-    if (mod && address && act && credential && !removing && stillNeeds) resumeRun(deps(mod), networks.data, null)
-  }, [networks.data, networks.isFetching, removing, !!mod, stillNeeds])
-  useLayoutEffect(() => () => leaveRun(key, 'remove'), [key])
+    if (mod && address && act && credential && !change && stillNeeds) resumeRun(deps(mod), networks.data, null)
+  }, [networks.data, networks.isFetching, change, !!mod, stillNeeds])
+  useLayoutEffect(() => {
+    openRun(key)
+    return () => leaveRun(key, 'signers')
+  }, [key])
   const close = () => {
     gate.current++
     setTarget(null)
     setFlow(null)
-    leaveRun(key, 'remove')
+    leaveRun(key, 'signers')
   }
   const step = async (what: string, fn: (live: () => boolean) => Promise<Flow>) => {
     const id = ++gate.current
@@ -189,8 +199,8 @@ export function SignersList({ accountKey, address, status, act, onChanged, guard
       // The dialog was closed (or the account changed) while the code came: no prepare goes out for it.
       if (!live()) return { kind: 'confirm', typed: '' }
       if (s.kind !== 'recovery-file') {
-        startRemoval(deps(m), s.address, s.kind === 'passkey' ? 'passkey' : 'wallet', networks.data)
-        return { kind: 'steps' }
+        // Another one began meanwhile: the list says which.
+        return startRemoval(deps(m), s.address, s.kind === 'passkey' ? 'passkey' : 'wallet', networks.data) ? { kind: 'steps' } : { kind: 'error', text: signersCopy.finishFirst }
       }
       return { kind: 'ready', ready: await m.signers.prepareFileRemoval(api, accountKey, address, s.address as Address, status.state === 'deployed' ? (status.guardians as Address[]) : [], status.state === 'deployed' ? status.module : null) }
     })
@@ -211,7 +221,7 @@ export function SignersList({ accountKey, address, status, act, onChanged, guard
   const canPrepare = act && !!address && !!credential
   const canSign = canPrepare && !!mod
   // Half way, with its dialog closed: said above the list, with the way back to it. The signer may be gone from the list by then.
-  const half = removing?.op === 'remove' && removing.at !== 'end' && flow?.kind !== 'steps' ? removing : null
+  const half = unfinished(change) && !(removing && flow?.kind === 'steps') ? change : null
   const halfAt = half ? linesOf(half, credential).find((l) => l.state === 'now' || l.state === 'waiting') : undefined
 
   return (
@@ -222,12 +232,14 @@ export function SignersList({ accountKey, address, status, act, onChanged, guard
           <li className="sgn-row" data-testid="signer-half-way">
             <div className="sgn-main">
               <p className="sgn-name">
-                <span>{signersCopy.leaving}</span>
-                {half.who ? <span className="sgn-addr">{shortAddress(half.who)}</span> : null}
+                <span>{half.op === 'remove' ? signersCopy.leaving : signersCopy.adding}</span>
+                {half.who ? <span className="sgn-addr">{shortAddress(half.who.toLowerCase())}</span> : null}
               </p>
-              <p className="sgn-sub">{halfAt?.text}</p>
+              <p className="sgn-sub">
+                {halfAt?.text}. {signersCopy.finishFirst}
+              </p>
             </div>
-            <button type="button" className="chipbtn sgn-rm" onClick={() => setFlow({ kind: 'steps' })} data-testid="signer-go-on">
+            <button type="button" className="chipbtn sgn-rm" onClick={() => (removing ? setFlow({ kind: 'steps' }) : openSecurityPanel())} data-testid="signer-go-on">
               {signersCopy.goOn}
             </button>
           </li>
@@ -249,12 +261,12 @@ export function SignersList({ accountKey, address, status, act, onChanged, guard
           </li>
         ))}
       </ul>
-      <Modal open={!!flow && (!!target || flow.kind === 'steps')} onClose={close} title={flow?.kind === 'steps' ? stepsCopy.titles.remove(removing?.op === 'remove' && removing.who ? shortAddress(removing.who) : stepsCopy.aSigner) : flow?.kind === 'refused' ? (flow.stays ? signersCopy.staysTitle : signersCopy.refusedTitle) : target ? signersCopy.confirmTitle(whoOf(target)) : signersCopy.title}>
+      <Modal open={!!flow && (!!target || flow.kind === 'steps')} onClose={close} title={flow?.kind === 'steps' ? (removing ? runTitle(removing) : signersCopy.title) : flow?.kind === 'refused' ? (flow.stays ? signersCopy.staysTitle : signersCopy.refusedTitle) : target ? signersCopy.confirmTitle(whoOf(target)) : signersCopy.title}>
         {flow?.kind === 'steps' ? (
           <div className="grid gap-3" data-testid="signer-dialog" data-step="steps">
-            {removing ? <ApprovalSteps run={removing} credential={credential} can={canSign} act="act" onPress={() => mod && press(deps(mod))} /> : null}
+            {removing ? <ApprovalSteps run={removing} credential={credential} can={canSign} act="act" onPress={() => mod && press(deps(mod))} /> : <p className="m-0">{mod?.account.OTHER_CHANGE}</p>}
             {!removing || removing.at === 'end' ? (
-              <div>
+              <div className="sheet-acts">
                 <button type="button" className="chipbtn" onClick={close} data-testid="signer-done">
                   {signersCopy.close}
                 </button>
@@ -268,7 +280,7 @@ export function SignersList({ accountKey, address, status, act, onChanged, guard
                 <p className="m-0" role="alert">
                   {flow.text}
                 </p>
-                <div className="flex flex-wrap gap-2 pt-1">
+                <div className="sheet-acts flex flex-wrap gap-2 pt-1">
                   {flow.stays ? null : (
                     <button
                       type="button"
@@ -299,11 +311,11 @@ export function SignersList({ accountKey, address, status, act, onChanged, guard
                   <span>{signersCopy.typeLabel}</span>
                   <input type="text" autoComplete="off" autoCapitalize="characters" spellCheck={false} value={flow.typed} onChange={(e) => setFlow({ kind: 'confirm', typed: e.target.value })} data-testid="signer-confirm-input" />
                 </label>
-                <div className="flex flex-wrap gap-2 pt-1">
+                <div className="sheet-acts flex flex-wrap gap-2 pt-1">
                   <button type="button" className="act" disabled={flow.typed.trim().toUpperCase() !== REMOVE_WORD || !canPrepare} onClick={() => void prepare(target)} data-testid="signer-confirm">
                     {signersCopy.next}
                   </button>
-                  <button type="button" className="chipbtn" onClick={close} data-testid="signer-keep">
+                  <button type="button" className="chipbtn sheet-out" onClick={close} data-testid="signer-keep">
                     {signersCopy.keep}
                   </button>
                 </div>
@@ -313,7 +325,7 @@ export function SignersList({ accountKey, address, status, act, onChanged, guard
             ) : flow.kind === 'ready' ? (
               <>
                 <p className="m-0">{target.kind !== 'recovery-file' ? signersCopy.approveFile : target.team ? signersCopy.approveTeam : target.found ? signersCopy.approveFound : signersCopy.approveFile}</p>
-                <div>
+                <div className="sheet-acts">
                   <button type="button" className="act" disabled={!canSign} onClick={() => void approve(flow.ready)} data-testid="signer-approve">
                     {signersCopy.approve}
                   </button>
@@ -324,7 +336,7 @@ export function SignersList({ accountKey, address, status, act, onChanged, guard
                 <p className="m-0" role="status">
                   {flow.text}
                 </p>
-                <div>
+                <div className="sheet-acts">
                   <button type="button" className="chipbtn" onClick={close} data-testid="signer-done">
                     {signersCopy.close}
                   </button>
@@ -335,7 +347,7 @@ export function SignersList({ accountKey, address, status, act, onChanged, guard
                 <p className="err" role="alert">
                   {flow.text}
                 </p>
-                <div className="flex flex-wrap gap-2 pt-1">
+                <div className="sheet-acts flex flex-wrap gap-2 pt-1">
                   <button type="button" className="chipbtn" onClick={close}>
                     {signersCopy.close}
                   </button>
