@@ -224,6 +224,28 @@ test('two other networks, and none: one line for each Safe the account has', asy
   await expect(page.getByTestId('approval-said')).toHaveText('Passkey added on Base.')
 })
 
+test('a wallet: its own first steps, and its address before anything is approved for it', async ({ page }) => {
+  await page.addInitScript(() => {
+    const provider = { request: ({ method }: { method: string }) => Promise.resolve(method === 'personal_sign' ? `0x${'11'.repeat(65)}` : ['0x1111111111111111111111111111111111111111']) }
+    const announce = () => window.dispatchEvent(new CustomEvent('eip6963:announceProvider', { detail: { info: { uuid: 'fixture', name: 'Fixture', icon: '', rdns: 'test.fixture' }, provider } }))
+    window.addEventListener('eip6963:requestProvider', announce)
+  })
+  await open(page, 'signer=143&net=600')
+  await openPanel(page)
+  await page.getByTestId('security-add-wallet').click()
+  await expect(steps(page).getByRole('listitem')).toHaveCount(4)
+  await shot(page, '18-wallet-step-1')
+  await press(page).click()
+  await expect(line(page, '8453')).toHaveAttribute('data-state', 'now')
+  await expect(line(page, 'create')).toContainText('Connect your wallet 0x1111…1111')
+  await inView(page)
+  await shot(page, '19-wallet-approve-base')
+  await press(page).click()
+  await expect(line(page, '143')).toHaveAttribute('data-state', 'now')
+  await press(page).click()
+  await expect(page.getByTestId('approval-said')).toHaveText('Wallet added on Base and Monad.')
+})
+
 test('a signer removed: the same steps, which go on with the dialog closed', async ({ page }) => {
   await open(page, 'signer=143&wallet&settings')
   await page.goto('/?settings&security=l2&signer=143&wallet&net=5000')

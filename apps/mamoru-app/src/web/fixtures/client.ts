@@ -954,8 +954,8 @@ export const fixtureClient: ApiClient = {
   },
   backupOwnerPrepare: () => (param('behind') ? (refusedBehind++, Promise.reject(new ApiRequestError(409, { error: 'Finish adding your last signer on Ethereum first.', code: 'BACKUP_FOLLOWERS_BEHIND' }))) : noSend()),
   backupOwner: noSend,
-  // ?behind: known once the add was refused. ?followfails: they could not be read; with &followfailsonce, only at first (Settings and the panel try twice each).
-  signerNetworks: () => (param('followfails') && !(param('followfailsonce') && followAsked++ > 3) ? noSend() : delay({ signer: null, networks: [{ chainId: 1, state: refusedBehind ? ('behind' as const) : ('in-sync' as const) }] })),
+  // ?behind: known once the add was refused. ?followfails: they could not be read; with &followfailsonce, until the test sets `followAnswers`.
+  signerNetworks: () => (param('followfails') && !(param('followfailsonce') && (globalThis as { followAnswers?: boolean }).followAnswers) ? noSend() : delay({ signer: null, networks: [{ chainId: 1, state: refusedBehind ? ('behind' as const) : ('in-sync' as const) }] })),
   // ?behind: that network cannot be asked the first time after a refusal, and has the signer by the next.
   backupOwnerFollow: (_, { chainId }) => (refusedBehind && followAsked++ % 2 === 0 ? noSend() : ((refusedBehind = 0), delay({ state: 'in-sync' as const, chainId }))),
   backupOwnerFollowSubmit: noSend,

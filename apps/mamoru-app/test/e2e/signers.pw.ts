@@ -110,6 +110,8 @@ test('otto/mamoru#636: once asked again and nothing is left, the panel offers an
   await step.getByTestId('security-safe-check').click()
   await expect(step.getByRole('alert')).toBeVisible()
   await step.getByTestId('ink-step-second-signer').getByRole('button').click()
+  await expect(step.getByTestId('security-follow-retry')).toBeEnabled()
+  await page.evaluate(() => void ((globalThis as { followAnswers?: boolean }).followAnswers = true))
   await step.getByTestId('security-follow-retry').click()
   await expect(step.getByTestId('security-add-passkey')).toBeEnabled()
   await expect(step).not.toContainText('added on')
