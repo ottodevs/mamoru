@@ -2567,7 +2567,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const wrap = useRef<HTMLDivElement>(null)
   const settled = !!sessionData && fundsRead && strategyRead && !ownersPending && !ops.isPending
   const readActions = headActions({ tab, example, empty, noWithdraw })
-  const look = useLastLook({ accountKey, tab, settled, live: !liveDown, head: readActions, wrap })
+  const look = useLastLook({ accountKey, tab, settled, live: !liveDown && !security.failed && !recoveries.isError && !strategy.isError, head: readActions, wrap })
   const shownActions = f || liveDown ? readActions : (look.head ?? readActions)
   const head = exampleFrame || tab === 'stats' ? <TabHead tab={tab} /> : <TabHead tab={tab} actions={shownActions === 'none' ? null : { onAdd: addMoney, onWithdraw: shownActions === 'both' ? () => withdraw() : null, ...actionsOff, report }} />
   // The example's notice, first in the frame and the one live control while the example shows (see `inert` below).

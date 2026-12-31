@@ -97,7 +97,7 @@
 .band-room { box-sizing: border-box; padding: 4px 0 16px; }
 .band-room i { display: block; height: 100%; }
 /* Anything that is there already takes its place. */
-.frame-wrap > :not(dialog) ~ .band-room { display: none; }
+.frame-wrap > :not(dialog, [hidden]) ~ .band-room { display: none; }
 @media (max-width: 759px) { .band-room { padding: 0 0 14px; } }
 .tab-skel i { display: block; height: 16px; margin: 14px 0; }
 /* otto/mamoru#519: one figure not read yet (FigSkeleton) takes the same shimmer; its slot sets the size. */

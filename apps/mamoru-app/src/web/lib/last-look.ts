@@ -53,7 +53,8 @@ export function roomOf(wrap: Element): number {
   return Math.round(sum * 100) / 100
 }
 
-const pageWidth = () => (typeof document === 'undefined' ? 0 : document.documentElement.clientWidth)
+/** With the scrollbar: a page that is still short has none, and is as wide. */
+const pageWidth = () => (typeof window === 'undefined' ? 0 : window.innerWidth)
 
 /**
  * While the first reads of the page are on their way (`settled` false): how the tab looked last time. `room` is 0 at another
@@ -64,18 +65,21 @@ const pageWidth = () => (typeof document === 'undefined' ? 0 : document.document
 export function useLastLook(o: { accountKey: string; tab: string; settled: boolean; live: boolean; head: HeadActions; wrap: RefObject<HTMLElement | null> }): { room: number; head: HeadActions | null } {
   const { accountKey, tab, settled, live, head, wrap } = o
   const last = useMemo(() => readLook(accountKey, tab), [accountKey, tab])
-  // A later wait (another read of the same page) finds the page as it is: the room was for its first one.
-  const done = useRef(false)
+  // A later wait for the same account (another read of the page) finds the page as it is: the room was for its first one.
+  const done = useRef<string | null>(null)
   // Before the paint: a new tab never has its band written down under the name of the one before.
   useLayoutEffect(() => {
     const el = wrap.current
-    if (settled) done.current = true
-    if (!settled || !live || !el || el.hidden) return
+    if (settled) done.current = accountKey
+    if (!settled || !live || !el) return
     let was = ''
     const write = () => {
+      // Stats and the example hide the band: that says nothing about it.
+      if (el.closest('[hidden]')) return
       const look = { room: roomOf(el), width: pageWidth(), head }
-      if (JSON.stringify(look) === was) return
-      was = JSON.stringify(look)
+      const now = `${look.room} ${look.width}`
+      if (now === was) return
+      was = now
       writeLook(accountKey, tab, look)
     }
     const sizes = new ResizeObserver(write)
@@ -93,6 +97,6 @@ export function useLastLook(o: { accountKey: string; tab: string; settled: boole
       sizes.disconnect()
     }
   }, [accountKey, tab, settled, live, head, wrap])
-  if (settled || done.current || !last) return { room: 0, head: null }
+  if (settled || done.current === accountKey || !last) return { room: 0, head: null }
   return { room: last.width === pageWidth() ? last.room : 0, head: last.head }
 }
