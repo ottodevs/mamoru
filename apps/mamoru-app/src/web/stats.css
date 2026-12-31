@@ -9,10 +9,10 @@
 .main-tabs { display: flex; gap: 3.5rem; }
 .main-tabs a { font-family: var(--font-mono); font-size: .8125rem; letter-spacing: .14em; text-transform: uppercase; text-decoration: none; color: var(--color-stone); padding: .5rem 0 .55rem; border-bottom: 2px solid transparent; }
 .main-tabs a[aria-current="page"] { color: var(--color-ink); border-bottom-color: var(--color-emerald); }
-.main-tabs a:hover { color: var(--color-ink); }
+@media (hover: hover) and (pointer: fine) { .main-tabs a:hover { color: var(--color-ink); } }
 .top-nav-end { margin-left: auto; display: flex; align-items: center; gap: 1.375rem; }
 .log-out { all: unset; display: inline-flex; align-items: center; gap: .5rem; font-family: var(--font-mono); font-size: .8125rem; letter-spacing: .14em; text-transform: uppercase; color: var(--color-ink); cursor: pointer; min-height: 2.75rem; -webkit-tap-highlight-color: transparent; }
-.log-out:hover { color: var(--color-emerald); }
+@media (hover: hover) and (pointer: fine) { .log-out:hover { color: var(--color-emerald); } }
 .log-out:focus-visible { outline: 2px solid var(--color-emerald); outline-offset: 2px; }
 .log-out:disabled { opacity: .5; cursor: progress; }
 /* otto/mamoru#531: the signed-in account and its environment, before LOG OUT. */
@@ -103,7 +103,8 @@
 .sx-tend { white-space: nowrap; }
 .sx-tend .infotip { margin-left: .4rem; }
 .sx-lab .infotip-btn, .sx-bh .infotip-btn { color: var(--color-ink); }
-.sx-lab .infotip-btn:hover, .sx-bh .infotip-btn:hover, .sx-lab .infotip-btn[aria-expanded="true"], .sx-bh .infotip-btn[aria-expanded="true"] { color: var(--color-emerald); }
+.sx-lab .infotip-btn[aria-expanded="true"], .sx-bh .infotip-btn[aria-expanded="true"] { color: var(--color-emerald); }
+@media (hover: hover) and (pointer: fine) { .sx-lab .infotip-btn:hover, .sx-bh .infotip-btn:hover { color: var(--color-emerald); } }
 .sx-hero { display: flex; justify-content: space-between; align-items: flex-end; gap: 2rem; margin-top: 2.5rem; padding-bottom: 2rem; border-bottom: 1px solid var(--color-wash); }
 .sx-big { font-size: 6.5rem; line-height: 1; margin-top: .875rem; letter-spacing: -.02em; }
 .sx-working { text-align: right; }
@@ -138,7 +139,7 @@
 .sx-seg button[aria-pressed="true"] { color: var(--color-ink); border-bottom-color: var(--color-emerald); }
 .sx-seg button:focus-visible, .sx-tg button:focus-visible { outline: 2px solid var(--color-emerald); outline-offset: 2px; }
 .sx-seg button, .sx-tg button { transition: color .16s ease, background-color .16s ease, border-color .16s ease; }
-.sx-seg button:hover, .sx-tg button[aria-pressed="false"]:hover { color: var(--color-ink); }
+@media (hover: hover) and (pointer: fine) { .sx-seg button:hover, .sx-tg button[aria-pressed="false"]:hover { color: var(--color-ink); } }
 /* A finger needs more than the text: the period tabs grow to 44 px tall on touch screens without moving the row. */
 @media (pointer: coarse) { .sx-seg button { padding: .75rem 0; margin: -.5rem 0; } }
 .sx-two { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 3.5rem; margin-top: var(--sx-section); }

@@ -9,7 +9,7 @@
 .rep-lbl { margin: 18px 0 10px; font-size: 11px; letter-spacing: .22em; text-transform: uppercase; color: var(--color-stone); }
 .rep-opts { display: flex; flex-wrap: wrap; gap: 8px; }
 .rep-opts button { all: unset; box-sizing: border-box; cursor: pointer; padding: 8px 13px; border: 1px solid #c9c1af; font-family: var(--font-mono); font-size: 13px; color: var(--color-ink); background: transparent; transition: background-color .15s, color .15s, border-color .15s; }
-.rep-opts button:hover { border-color: var(--color-ink); }
+@media (hover: hover) and (pointer: fine) { .rep-opts button:hover { border-color: var(--color-ink); } }
 .rep-opts button:disabled { opacity: .45; cursor: default; }
 .rep-opts button.on { background: var(--color-ink); border-color: var(--color-ink); color: var(--color-paper); }
 .rep-opts button:focus-visible, .rep-go:focus-visible, .rep-custom input:focus-visible { outline: 2px solid var(--color-emerald); outline-offset: 2px; }
@@ -21,7 +21,7 @@
 .rep-foot { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--color-wash); }
 .rep-what { margin: 0; font-size: 12px; line-height: 1.45; color: var(--color-muted); }
 .rep-go { all: unset; box-sizing: border-box; flex: none; cursor: pointer; padding: 13px 26px; background: var(--color-ink); color: var(--color-paper); font-family: var(--font-mono); font-size: 13px; letter-spacing: .2em; text-transform: uppercase; transition: background-color .2s; }
-.rep-go:not(:disabled):hover { background: var(--color-emerald); }
+@media (hover: hover) and (pointer: fine) { .rep-go:not(:disabled):hover { background: var(--color-emerald); } }
 .rep-go:disabled { opacity: .55; cursor: default; }
 .rep-go[aria-busy='true'] { opacity: .8; cursor: progress; }
 .rep-status { margin: 10px 0 0; font-size: 11.5px; color: var(--color-emerald); text-align: right; }

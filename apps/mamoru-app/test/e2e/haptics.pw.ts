@@ -28,6 +28,23 @@ test('on an iPhone every button has one switch over it, and a tap goes through t
   await expect(page.locator('dialog[open]')).toHaveCount(0)
 })
 
+test('a row of History is one target, up to its edges, with the switch and without it', async ({ page }) => {
+  const edge = async () => {
+    const row = page.locator('.hist-row').nth(1)
+    await expect(row).toBeVisible()
+    const r = (await row.boundingBox())!
+    // Over the amount, away from the words that name the button.
+    await page.touchscreen.tap(r.x + r.width - 6, r.y + 6)
+    await expect(page.locator('dialog[open]')).toBeVisible()
+  }
+  await page.goto('/history?strategies=offered')
+  await edge()
+  await iphone(page)
+  await page.goto('/history?strategies=offered')
+  await expect(page.locator('.hist-row').nth(1).locator('.row-hit [data-haptick]')).toHaveCount(1)
+  await edge()
+})
+
 test('a button whose words change keeps its switch', async ({ page }) => {
   await iphone(page)
   await page.goto('/?strategies=vault&security=l1&offer')

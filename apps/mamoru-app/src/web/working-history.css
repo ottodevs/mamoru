@@ -87,12 +87,16 @@
 .wc-row-open {
   transition: background 0.15s;
 }
-.wc-row-open:hover,
 .wc-row-open:active {
   background: color-mix(in srgb, var(--color-emerald) 7%, transparent);
 }
-.wc-row-open:hover .wc-chev {
-  color: var(--color-ink);
+@media (hover: hover) and (pointer: fine) {
+  .wc-row-open:hover {
+    background: color-mix(in srgb, var(--color-emerald) 7%, transparent);
+  }
+  .wc-row-open:hover .wc-chev {
+    color: var(--color-ink);
+  }
 }
 
 /* The APR switch (otto/mamoru#517, mock v26): "30D · 24H", no frame; the chosen one inked and underlined. */
@@ -113,8 +117,10 @@
   text-transform: uppercase;
   color: var(--color-stone);
 }
-.wc-sw > button:hover {
-  color: var(--color-ink);
+@media (hover: hover) and (pointer: fine) {
+  .wc-sw > button:hover {
+    color: var(--color-ink);
+  }
 }
 .wc-sw > button.on {
   color: var(--color-ink);
@@ -216,9 +222,11 @@
   text-align: center;
   color: var(--color-muted);
 }
-.history-panel .hist-more:hover {
-  border-color: var(--color-ink);
-  color: var(--color-ink);
+@media (hover: hover) and (pointer: fine) {
+  .history-panel .hist-more:hover {
+    border-color: var(--color-ink);
+    color: var(--color-ink);
+  }
 }
 .history-panel.panel-v2 .dash-title {
   font-size: 1.75rem;

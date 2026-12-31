@@ -376,9 +376,13 @@
     font: inherit;
     text-align: left;
   }
-  .tok-opt:hover:not(:disabled),
   .tok-opt[aria-selected='true'] {
     background: color-mix(in srgb, var(--color-wash) 45%, transparent);
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .tok-opt:hover:not(:disabled) {
+      background: color-mix(in srgb, var(--color-wash) 45%, transparent);
+    }
   }
   .tok-opt:disabled {
     cursor: not-allowed;
@@ -507,8 +511,10 @@
     text-align: left;
     cursor: pointer;
   }
-  .row-open:hover {
-    color: var(--color-emerald);
+  @media (hover: hover) and (pointer: fine) {
+    .row-open:hover {
+      color: var(--color-emerald);
+    }
   }
   .row-open:focus-visible {
     outline: 2px solid var(--color-emerald);
@@ -570,9 +576,11 @@
   .xfer .xfer-close:focus-visible {
     outline-offset: 0;
   }
-  .xfer-close:hover {
-    color: var(--color-ink);
-    background: color-mix(in srgb, var(--color-wash) 55%, transparent);
+  @media (hover: hover) and (pointer: fine) {
+    .xfer-close:hover {
+      color: var(--color-ink);
+      background: color-mix(in srgb, var(--color-wash) 55%, transparent);
+    }
   }
   /* One focus ring for every control in a dialog, in the brand's ink green, never the browser's blue. */
   .xfer :where(button, a, summary, input, select, textarea):focus-visible {
@@ -949,8 +957,10 @@
     text-underline-offset: 4px;
     cursor: pointer;
   }
-  .approve-later:hover {
-    color: var(--color-ink);
+  @media (hover: hover) and (pointer: fine) {
+    .approve-later:hover {
+      color: var(--color-ink);
+    }
   }
   .approve .cta {
     padding: 0.85rem 1.35rem;
@@ -1081,8 +1091,10 @@
     background: var(--color-ink);
     color: var(--color-paper);
   }
-  .ob-btn.solid:hover:not(:disabled) {
-    background: var(--color-emerald);
+  @media (hover: hover) and (pointer: fine) {
+    .ob-btn.solid:hover:not(:disabled) {
+      background: var(--color-emerald);
+    }
   }
   .ob-btn.ghost {
     border: 1px solid color-mix(in srgb, var(--color-ink) 30%, transparent);
@@ -1407,8 +1419,10 @@
   color: var(--color-stone);
   white-space: nowrap;
 }
-.panel-head:hover .panel-toggle {
-  color: var(--color-ink);
+@media (hover: hover) and (pointer: fine) {
+  .panel-head:hover .panel-toggle {
+    color: var(--color-ink);
+  }
 }
 
 /* The engine's status line: the dot breathes as it always did, a soft halo around it. */
@@ -1628,9 +1642,11 @@
   text-decoration: none;
   border-bottom: 1px dotted var(--color-stone);
 }
-a.wc-link:hover {
-  color: var(--color-emerald);
-  border-bottom-color: var(--color-emerald);
+@media (hover: hover) and (pointer: fine) {
+  a.wc-link:hover {
+    color: var(--color-emerald);
+    border-bottom-color: var(--color-emerald);
+  }
 }
 .wc-amount {
   display: flex;
@@ -1941,9 +1957,11 @@ a.wc-link:hover {
   min-width: 0;
   overflow-wrap: anywhere;
 }
-.hist-what:hover {
-  text-decoration: underline;
-  text-decoration-color: var(--color-stone);
+@media (hover: hover) and (pointer: fine) {
+  .hist-what:hover {
+    text-decoration: underline;
+    text-decoration-color: var(--color-stone);
+  }
 }
 .hist-what:focus-visible {
   outline: 2px solid var(--color-emerald);
@@ -1978,8 +1996,10 @@ a.wc-link:hover {
   border-radius: 999px;
   color: var(--color-ink);
 }
-.hist-lk:hover {
-  border-color: var(--color-ink);
+@media (hover: hover) and (pointer: fine) {
+  .hist-lk:hover {
+    border-color: var(--color-ink);
+  }
 }
 .hist-more {
   all: unset;
@@ -2097,8 +2117,10 @@ a.wc-link:hover {
     background-color 220ms var(--ease-out),
     transform 220ms var(--ease-out);
 }
-.panel-head:hover {
-  background: color-mix(in srgb, var(--color-wash) 32%, transparent);
+@media (hover: hover) and (pointer: fine) {
+  .panel-head:hover {
+    background: color-mix(in srgb, var(--color-wash) 32%, transparent);
+  }
 }
 .panel-head:active {
   background: color-mix(in srgb, var(--color-wash) 50%, transparent);
@@ -2222,8 +2244,10 @@ a.wc-link:hover {
   height: 1.6rem;
   transform: rotate(-90deg);
 }
-.panel-head:hover .chev {
-  border-color: var(--color-ink);
+@media (hover: hover) and (pointer: fine) {
+  .panel-head:hover .chev {
+    border-color: var(--color-ink);
+  }
 }
 
 .wc-unit {
@@ -2293,8 +2317,10 @@ a.wc-link:hover {
   -webkit-tap-highlight-color: transparent;
   transition: transform 220ms var(--ease-out);
 }
-.live:hover .live-track {
-  stroke: var(--color-stone);
+@media (hover: hover) and (pointer: fine) {
+  .live:hover .live-track {
+    stroke: var(--color-stone);
+  }
 }
 .live:active {
   transform: scale(0.92);
@@ -2441,8 +2467,10 @@ a.wc-link:hover {
   -webkit-tap-highlight-color: transparent;
   transition: color 200ms ease-out;
 }
-.foot-link:hover {
-  color: var(--color-ink);
+@media (hover: hover) and (pointer: fine) {
+  .foot-link:hover {
+    color: var(--color-ink);
+  }
 }
 .foot-link:focus-visible {
   outline: 2px solid var(--color-emerald);
@@ -2507,8 +2535,10 @@ a.wc-link:hover {
   text-underline-offset: 0.3em;
   cursor: pointer;
 }
-.kit-band-save:hover {
-  color: var(--color-ink);
+@media (hover: hover) and (pointer: fine) {
+  .kit-band-save:hover {
+    color: var(--color-ink);
+  }
 }
 .kit-band-save:focus-visible {
   outline: 2px solid var(--color-emerald);
@@ -2608,8 +2638,10 @@ a.wc-link:hover {
   border-bottom: 1px solid var(--color-wash);
   text-decoration: none;
 }
-.how-links a:hover {
-  color: var(--color-emerald);
+@media (hover: hover) and (pointer: fine) {
+  .how-links a:hover {
+    color: var(--color-emerald);
+  }
 }
 .how-where {
   margin-left: auto;
@@ -2669,14 +2701,18 @@ a.wc-link:hover {
   border-bottom: 1px solid transparent;
   transition: border-color 200ms ease-out;
 }
-.op-tx:hover {
-  border-bottom-color: currentColor;
+@media (hover: hover) and (pointer: fine) {
+  .op-tx:hover {
+    border-bottom-color: currentColor;
+  }
 }
 .op-tx svg {
   transition: transform 220ms var(--ease-out);
 }
-.op-tx:hover svg {
-  transform: translate(1px, -1px);
+@media (hover: hover) and (pointer: fine) {
+  .op-tx:hover svg {
+    transform: translate(1px, -1px);
+  }
 }
 .panel.is-open .op-row.is-new {
   animation: op-new 1800ms ease-out both;
@@ -2749,8 +2785,10 @@ a.wc-link:hover {
   color: var(--color-stone);
   text-decoration: none;
 }
-.mm-link:hover {
-  color: var(--color-emerald);
+@media (hover: hover) and (pointer: fine) {
+  .mm-link:hover {
+    color: var(--color-emerald);
+  }
 }
 .mm-links {
   display: flex;
@@ -2794,9 +2832,13 @@ a.wc-link:hover {
   transform: translateY(-0.12rem) rotate(45deg);
   transition: transform 180ms ease-out;
 }
-.mm-diy > summary:hover,
 .mm-diy[open] > summary {
   color: var(--color-ink);
+}
+@media (hover: hover) and (pointer: fine) {
+  .mm-diy > summary:hover {
+    color: var(--color-ink);
+  }
 }
 .mm-diy[open] > summary::after {
   transform: translateY(0.08rem) rotate(-135deg);

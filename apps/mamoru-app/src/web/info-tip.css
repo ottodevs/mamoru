@@ -35,9 +35,13 @@
   fill: currentColor;
   stroke: none;
 }
-.infotip-btn:hover,
 .infotip-btn[aria-expanded="true"] {
   color: var(--color-emerald);
+}
+@media (hover: hover) and (pointer: fine) {
+  .infotip-btn:hover {
+    color: var(--color-emerald);
+  }
 }
 .infotip-btn:focus-visible {
   color: var(--color-emerald);
@@ -59,9 +63,13 @@
 
 /* The amber mark: a figure shown with its last published value. */
 .infotip.is-warn .infotip-btn,
-.infotip.is-warn .infotip-btn:hover,
 .infotip.is-warn .infotip-btn[aria-expanded="true"] {
   color: #8a5a14;
+}
+@media (hover: hover) and (pointer: fine) {
+  .infotip.is-warn .infotip-btn:hover {
+    color: #8a5a14;
+  }
 }
 .infotip.is-warn .infotip-btn svg {
   width: 1.125rem;
@@ -72,9 +80,13 @@
   stroke: #b07a1e;
   stroke-width: 1.4;
 }
-.infotip.is-warn .infotip-btn:hover .infotip-ring,
 .infotip.is-warn .infotip-btn[aria-expanded="true"] .infotip-ring {
   fill: #efdcb4;
+}
+@media (hover: hover) and (pointer: fine) {
+  .infotip.is-warn .infotip-btn:hover .infotip-ring {
+    fill: #efdcb4;
+  }
 }
 
 /* The shared tip surface: the (i) note and the chart hover tips. */

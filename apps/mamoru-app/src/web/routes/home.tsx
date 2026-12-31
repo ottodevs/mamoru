@@ -1337,6 +1337,8 @@ export function History({ ops, onRetry, loaded = true, pending = false, live = n
                         {r.steps ? <span className="hist-sev">{r.detail}</span> : <MaskText text={r.detail} />}
                       </span>
                     ) : null}
+                    {/* The whole row takes the finger (press.css). */}
+                    <span className="row-hit" aria-hidden="true" />
                   </button>
                   {retryOf(op)}
                 </span>

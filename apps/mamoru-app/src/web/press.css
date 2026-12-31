@@ -78,7 +78,7 @@ html :is(.xfer-close, .tr-x):active {
  * A word in a line, a filter, an icon: it takes a body for as long as it is pressed, and stays where it is. The body is a shadow,
  * so nothing around it moves. `html`: most of them start with `all: unset`.
  */
-html :is(.tr-eye, .tr-tabs button, .tr-bmenu button, .hist-chips button, .wc-sw > button, .hist-dl, .hist-more, .row-open, .infotip-btn, .sec-help, .sg-link, .ex-exit, .ink-x):not(.on, :disabled, [aria-disabled='true']):active {
+html :is(.tr-eye, .tr-tabs button, .tr-bmenu button, .hist-chips button, .wc-sw > button, .hist-dl, .hist-more, .infotip-btn, .sec-help, .sg-link, .ex-exit, .ink-x):not(.on, :disabled, [aria-disabled='true']):active {
   color: var(--color-ink);
   background-color: color-mix(in srgb, var(--color-ink) 11%, transparent);
   box-shadow: 0 0 0 5px color-mix(in srgb, var(--color-ink) 11%, transparent);
@@ -100,6 +100,23 @@ html .tr-eye {
 .wc-row-open:has(> .wc-open:active),
 .wc-row-open:active {
   background: color-mix(in srgb, var(--color-ink) 8%, transparent);
+}
+.hist-row {
+  position: relative;
+}
+.row-hit {
+  position: absolute;
+  inset: 0;
+}
+/* What else can be pressed in the row lies over that. */
+.hist-whatc > :not(.row-open) {
+  position: relative;
+  z-index: 1;
+}
+.hist-row:has(.row-open:active) {
+  --row-down: color-mix(in srgb, var(--color-ink) 8%, var(--color-paper));
+  background: var(--row-down);
+  box-shadow: -8px 0 var(--row-down), 8px 0 var(--row-down);
 }
 /* The tabs: the icon goes down on a phone, the word on a wide screen. */
 :is(.tab-bar, .main-tabs) a {
@@ -125,10 +142,10 @@ html .tr-eye {
 }
 /* Small to the eye, 44 px to the finger wherever its neighbours leave room. */
 @media (pointer: coarse) {
-  html :is(.tr-eye, .hist-dl, .hist-chips button, .tr-tabs button, .wc-sw > button) {
+  html :is(.tr-eye, .hist-dl, .hist-chips button, .tr-tabs button, .wc-sw > button, .hist-more, .top-nav .brand, .pf-pulse-go, .foot-link, .xfer-close, .chipbtn, .sx-seg button, .sx-tg button) {
     position: relative;
   }
-  html :is(.tr-eye, .hist-dl, .hist-chips button, .tr-tabs button, .wc-sw > button)::before {
+  html :is(.tr-eye, .hist-dl, .hist-chips button, .tr-tabs button, .wc-sw > button, .hist-more, .top-nav .brand, .pf-pulse-go, .foot-link, .xfer-close, .chipbtn, .sx-seg button, .sx-tg button)::before {
     content: '';
     position: absolute;
     inset: var(--hit);
@@ -136,11 +153,44 @@ html .tr-eye {
   .tr-eye {
     --hit: -9px 0;
   }
-  .hist-dl {
+  .pf-pulse-go,
+  .hist-more {
     --hit: -12px -6px;
   }
+  /* The filters wrap on a phone: room between their lines, and around the download under them, for a finger each. */
+  .hist-tools {
+    row-gap: 16px;
+    margin-bottom: 8px;
+  }
+  .hist-chips {
+    row-gap: 14px;
+  }
+  .hist-dl {
+    --hit: -9px -6px -8px;
+  }
   .hist-chips button {
-    --hit: -5px;
+    --hit: -7px -3px;
+  }
+  .foot-link {
+    --hit: -10px -11px;
+  }
+  .top-nav .brand {
+    --hit: -2px;
+  }
+  .xfer-close {
+    --hit: -4px;
+  }
+  .chipbtn {
+    --hit: -10px -4px;
+  }
+  .chipbtn.sec-review {
+    --hit: 0;
+  }
+  .sx-seg button {
+    --hit: 0 -12px;
+  }
+  .sx-tg button {
+    --hit: -4px 0;
   }
   /* Half of the gap on each side, so none lies over its neighbour (20 px here, 10 between the filters, 6 between the rates). */
   .tr-tabs button {

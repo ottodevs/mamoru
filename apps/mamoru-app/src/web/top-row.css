@@ -23,7 +23,7 @@
 .tr-btn:disabled { opacity: .45; cursor: not-allowed; }
 .tr-rep { all: unset; cursor: pointer; display: inline-flex; align-items: center; gap: 8px; margin-right: 14px; font-family: var(--font-mono); font-size: 12px; letter-spacing: .16em; text-transform: uppercase; color: var(--color-ink); }
 .tr-rep span { border-bottom: 1.5px solid transparent; padding-bottom: 2px; }
-.tr-rep:hover span { border-bottom-color: var(--color-ink); }
+@media (hover: hover) and (pointer: fine) { .tr-rep:hover span { border-bottom-color: var(--color-ink); } }
 .tr-btn:focus-visible, .tr-rep:focus-visible, .tr-eye:focus-visible, .tr-pill:focus-visible, .tr-tabs button:focus-visible, .tr-x:focus-visible { outline: 2px solid var(--color-emerald); outline-offset: 3px; }
 
 /* Two near-equal columns; the chart runs from the TOTAL VALUE line to the APR labels (v32). */
@@ -39,7 +39,7 @@
 .tr-eye { all: unset; box-sizing: border-box; cursor: pointer; flex: none; display: inline-flex; align-items: center; justify-content: center; gap: 6px; width: 76px; height: 26px; border: 1px solid #c9c1af; border-radius: 14px; font-family: var(--font-mono); font-size: 11px; font-weight: 400; letter-spacing: .12em; text-transform: uppercase; color: var(--color-ink); }
 .tr-eye svg { flex: none; width: 16px; height: 16px; }
 .tr-eye .t { display: inline-block; width: 34px; text-align: left; }
-.tr-eye:hover { border-color: var(--color-ink); }
+@media (hover: hover) and (pointer: fine) { .tr-eye:hover { border-color: var(--color-ink); } }
 .tr-dep { margin: 12px 0 0; font-size: 13.5px; color: var(--color-stone); }
 .tr-dep b { color: var(--color-ink); font-weight: 400; }
 
@@ -81,7 +81,7 @@
    thick ink arrow, darker on hover and press, filled ink and turned half a turn while the breakdown is open. */
 .tr-pill .chev { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; margin-left: 10px; border-radius: 50%; border: 1.5px solid var(--color-ink); background: var(--color-paper); color: var(--color-ink); transition: background .15s, color .15s; }
 .tr-pill .chev svg { width: 20px; height: 13px; transition: transform .2s ease; }
-.tr-pill:hover .chev { background: #e6dfd0; }
+@media (hover: hover) and (pointer: fine) { .tr-pill:hover .chev { background: #e6dfd0; } }
 .tr-pill:active .chev { background: #d9d0bd; }
 .tr-pill .chev.is-open { background: var(--color-ink); color: var(--color-paper); }
 .tr-pill .chev.is-open svg { transform: rotate(180deg); }

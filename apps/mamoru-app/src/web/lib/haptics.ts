@@ -22,8 +22,8 @@ const OFF = ':disabled, [aria-disabled="true"], [aria-busy="true"]'
 const takesSwitch = (el: HTMLElement): boolean =>
   !el.matches(NOT_A_TAP) && !el.closest('a[href], label, [popovertarget], [commandfor]') && !(el instanceof HTMLButtonElement && el.form && el.type !== 'button') && !el.querySelector(TAPS)
 
-/** The element a switch goes in: a notice that is all button takes it in the part that covers the notice. */
-const hostOf = (button: HTMLElement): HTMLElement => button.querySelector<HTMLElement>(':scope > .k-hit') ?? button
+/** The element a switch goes in: a notice or a row that is all button takes it in the part that covers it. */
+const hostOf = (button: HTMLElement): HTMLElement => button.querySelector<HTMLElement>(':scope > :is(.k-hit, .row-hit)') ?? button
 
 const stop = (e: Event) => e.stopPropagation()
 
