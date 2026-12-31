@@ -111,6 +111,8 @@ export async function guardiansNow(net: { client: PublicClient; witnesses: Recov
     if (number === null || !hash) throw new Error('its last block has no number or hash')
     const age = Math.floor(Date.now() / 1000) - Number(timestamp)
     if (!fork && age > GUARDIANS_NOW_MAX_AGE_S) throw new Error(`its last block is ${age} s old`)
+    // By a clock that is behind, one that is old would pass as new.
+    if (!fork && -age > GUARDIANS_NOW_MAX_AHEAD_S) throw new Error(`its last block is ${-age} s ahead of this clock`)
     const c = client as unknown as GuardianClient
     const at = { blockHash: hash, requireCanonical: true }
     const r = await readGuardian({ getCode: (a) => c.getCode({ ...a, ...at }), readContract: (a) => c.readContract({ ...a, ...at }) }, safe, registry)
@@ -130,6 +132,8 @@ export async function guardiansNow(net: { client: PublicClient; witnesses: Recov
 
 /** How old the last block of a provider may be to say what is there now: five of Ethereum's. */
 export const GUARDIANS_NOW_MAX_AGE_S = 60
+/** How far ahead of this operator's clock it may be. */
+export const GUARDIANS_NOW_MAX_AHEAD_S = 30
 
 /** What two of them have to say the same of: the nonce says whether a set-up that was sent has run, and the modules that are on whether any of the guardians has power. */
 const guardiansWord = (r: Exclude<GuardianRead, { kind: 'unread' }>): string =>

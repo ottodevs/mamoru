@@ -210,7 +210,8 @@ describe('an enable with the guardians of the home', () => {
       const m = with_({ guardians }, { sendLands: true }, () => now)
       const pass = async (answer: () => Promise<GuardianFollow | null>, times = 1) => {
         m.bo.siblingGuardians = answer
-        for (let i = 0; i < times; i++, now += 60_000) await m.bo.tick()
+        // As late as it is asked at most.
+        for (let i = 0; i < times; i++, now += 3_600_000) await m.bo.tick()
         return said.splice(0).map((l) => l.split('is not sent again: ')[1])
       }
       const refuses = (status: number, code: string) => () => Promise.reject(new HttpError(status, code, 'no'))
@@ -244,7 +245,7 @@ describe('an enable with the guardians of the home', () => {
       const pass = async (answer: GuardianFollow | null) => {
         m.bo.siblingGuardians = async () => answer
         await m.bo.tick()
-        now += 60_000
+        now += 3_600_000
         return [said.splice(0).length, m.journal().held, m.sent.length]
       }
       disk(true)
@@ -265,6 +266,37 @@ describe('an enable with the guardians of the home', () => {
       expect([await pass(null), await pass(guardians)]).toEqual([[0, true, 0], [0, undefined, 1]])
     } finally {
       log.mockRestore()
+    }
+  })
+
+  test('while it is held back, or nobody can say, the home is asked after twice the time each time, up to an hour; one that may go starts again', async () => {
+    for (const [name, answer] of [['held', async () => null], ['not read', async () => Promise.reject(new HttpError(503, 'SIBLING_UNAVAILABLE', 'no'))]] as const) {
+      let now = T0 + UNCONFIRMED_GIVEUP_MS + 1
+      const start = now
+      const m = with_({ guardians }, { sendLands: true }, () => now)
+      const asked: number[] = []
+      const ask = (a: () => Promise<GuardianFollow | null>) => (m.bo.siblingGuardians = async () => (asked.push((now - start) / 60_000), a()))
+      ask(answer)
+      for (; now < start + 300 * 60_000; now += 60_000) await m.bo.tick()
+      expect([name, asked.splice(0), m.sent]).toEqual([name, [0, 1, 3, 7, 15, 31, 63, 123, 183, 243], []])
+      // A clock that was set back holds it no longer than that.
+      now = start
+      await m.bo.tick()
+      expect([name, asked.splice(0)]).toEqual([name, [0]])
+      // Another enable has a wait of its own.
+      ;(m.bo as unknown as { journal: { siblings: Record<string, StoredSibling> } }).journal.siblings.k!.id += '-next'
+      await m.bo.tick()
+      expect([name, asked.splice(0)]).toEqual([name, [0]])
+      // It may go, and what it needs to go is not there: nothing of that is a reason to ask later.
+      const { l1 } = m.bo as unknown as { l1: { call: () => Promise<unknown> } }
+      const { call } = l1
+      l1.call = async () => Promise.reject(new Error('refused'))
+      ask(async () => guardians)
+      for (now = start + 3_600_000; now < start + 63 * 60_000; now += 60_000) await m.bo.tick()
+      expect([name, asked.splice(0), m.sent]).toEqual([name, [60, 61, 62], []])
+      l1.call = call
+      await m.bo.tick()
+      expect([name, asked, m.sent.length]).toEqual([name, [63], 1])
     }
   })
 

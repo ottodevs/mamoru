@@ -3224,7 +3224,7 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
     // One that was found, one that a removal took, one in doubt.
     const ways: Partial<AccountState>[] = [
       { guardian: { address: stranger, at: '2026-12-01T00:00:00.000Z' } },
-      { guardianMoves: [{ chainId: 8453, address: stranger, nonce: '3', at: new Date().toISOString(), by: 'removal' }] },
+      { guardianMoves: [{ chainId: 8453, safe: ctx.address, address: stranger, nonce: '3', at: new Date().toISOString(), by: 'removal' }] },
       { creationFileUnsure: { nonce: '3' } },
     ]
     for (let i = 0; i < 50; i++) accounts[`k${i}`] = { ...structuredClone(w.acc), guardianRecovery: undefined, accountKey: `k${i}`, ctx: { ...ctx, accountKey: `k${i}`, ...(i % 3 === 2 ? { guardian: stranger } : {}) }, ...ways[i % 3] } as AccountState

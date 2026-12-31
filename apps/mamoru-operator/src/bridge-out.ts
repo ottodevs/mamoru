@@ -2089,8 +2089,12 @@ export class BridgeOut {
         c.execStarted = true
         this.writeSibling(ctx.accountKey, c)
       }
-      if (p.guardians) this.siblingGuardiansSent(ctx.accountKey, p.guardians, p.tx.nonce)
-      const r = await this.charged(ctx.accountKey, { to: p.live.safe, data: exec, gas }, started, started)
+      // Signed too, and only then: one that is refused before that leaves nothing to wait for on that Safe.
+      const signed = (h: Hex) => {
+        if (p.guardians) this.siblingGuardiansSent(ctx.accountKey, p.guardians, p.tx.nonce)
+        started(h)
+      }
+      const r = await this.charged(ctx.accountKey, { to: p.live.safe, data: exec, gas }, started, signed)
       await this.settleSibling(ctx.accountKey, c, r.receipt)
     } catch (e) {
       logErr(`[bridge-out] sibling ${ctx.accountKey.slice(0, 8)}:`, e)
@@ -2209,12 +2213,19 @@ export class BridgeOut {
     }
   }
 
+  /** When it is asked next whether an enable that was held, or not known to be, still is, and the wait after that. */
+  private readonly heldAsked = new Map<string, { next: number; wait: number }>()
+
   /**
    * otto/mamoru#613: whether this enable stays here: the guardians it leaves there are not the home's any more, or Mamoru may not start there.
-   * It is asked each pass and ops is told once, until it is let go: once that is on the row on disk, and where it cannot be written the next
-   * pass tries again. Not known throws, and is asked again.
+   * It is asked at a pass, later each time that it stays, up to an hour, and ops is told once, until it is let go: once that is on the row on disk,
+   * and where it cannot be written a later one tries again. Not known throws, and is asked again as late.
    */
   private async resendHeld(accountKey: string, c: StoredSibling): Promise<boolean> {
+    const was = this.heldAsked.get(c.id)
+    if (was && this.now() < was.next && was.next - this.now() <= was.wait) return true
+    const wait = Math.min(2 * (was?.wait ?? 30_000), 3_600_000)
+    this.heldAsked.set(c.id, { next: this.now() + wait, wait })
     const why = await this.siblingGuardians({ accountKey }, { made: true, nonce: BigInt(c.safeNonce) }).then(
       (now) => (sameFollow(now, c.guardians) ? null : 'the recovery of the account changed since it was signed'),
       (e: unknown) => {
@@ -2233,6 +2244,7 @@ export class BridgeOut {
       }
       if (why) logErr(`[alert] bridge-out sibling ${accountKey.slice(0, 8)}: the enable of ${c.safe} is not sent again: ${why}`, undefined)
     }
+    if (!why) this.heldAsked.delete(c.id)
     return !!why
   }
 
