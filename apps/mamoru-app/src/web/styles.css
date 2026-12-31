@@ -2252,27 +2252,25 @@
   font-size: 0.85rem;
 }
 
-/* A figure that just changed glows briefly: emerald when it grew, ink when it fell. */
-.num-tick {
-  display: inline-block;
-}
-.num-up {
-  animation: num-up 1400ms ease-out;
-}
-.num-down {
-  animation: num-down 1400ms ease-out;
-}
-@keyframes num-up {
-  0% {
-    color: var(--color-emerald);
-    text-shadow: 0 0 18px color-mix(in srgb, var(--color-emerald) 45%, transparent);
-  }
-}
-@keyframes num-down {
-  0% {
-    color: var(--color-muted);
-  }
-}
+/* otto/mamoru#634: a figure whose digits turn (motion.tsx `Roll`). The text holds the place and is what is read and copied; while
+   they turn it is transparent, and each digit is a column of ten over it, moved to its own. The column is drawn by CSS, so
+   the page holds no other digits than the figure's. */
+.rl { position: relative; display: inline-block; }
+.rl[data-turns] > .rl-t { opacity: 0; }
+.rl-o { position: absolute; left: 0; top: 50%; display: flex; line-height: 1; white-space: pre; transform: translateY(-50%); pointer-events: none; user-select: none; -webkit-user-select: none; }
+.rl-c { position: relative; }
+.rl-c::before { content: attr(data-c); }
+.rl-d { clip-path: inset(-0.02em -0.06em); }
+.rl-d::before { content: '0'; visibility: hidden; }
+.rl-s { position: absolute; left: 0; top: 0; transition: transform 480ms var(--e-out); }
+.rl-s::before { content: '0\A 1\A 2\A 3\A 4\A 5\A 6\A 7\A 8\A 9'; }
+.is-up > .is-new { animation: rl-new 1.1s ease both; }
+.rl.is-in { animation: rl-in 220ms ease both; }
+.rl.is-again { animation: rl-again 240ms var(--e-out) both; }
+@keyframes rl-new { from { color: var(--color-emerald); } }
+@keyframes rl-in { from { opacity: 0; } }
+@keyframes rl-again { from { opacity: 0; transform: translateY(0.18em); } }
+@media (prefers-reduced-motion: reduce) { .rl.is-again { animation: none; } }
 
 /* The live mark by the brand (#255: a ring alone, no pill): it fills until the next reading, its core breathes; a tap
    reads now. Words only when there is something to say: "Offline", or a refused refresh's "Up to date". */

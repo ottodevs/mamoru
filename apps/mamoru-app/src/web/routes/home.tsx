@@ -54,7 +54,7 @@ import { useDayLabel, useExampleFrame } from '../lib/example-frame.ts'
 import { ExampleAccount, exampleCopy, ExampleNotice } from '../components/example-account.tsx'
 import { OneApprovalStart } from '../components/one-approval.tsx'
 import { useOneApproval, type OneApproval } from '../lib/one-approval.ts'
-import { Fig, LiveSync, MaskText, PullToRefresh, reducedMotion, TweenPct, TweenUsd } from '../components/motion.tsx'
+import { Fig, LiveSync, MaskText, PullToRefresh, reducedMotion, RollPct, RollUsd } from '../components/motion.tsx'
 import { useThrottledRefresh } from '../lib/refresh-throttle.ts'
 import { isMultichainTarget, monadCopy, MonadConsentDialog, splitRows } from '../components/monad-consent.tsx'
 import { LeaveMonadCard } from '../components/leave-monad.tsx'
@@ -343,7 +343,7 @@ export function Balance({
   // otto/mamoru#481: Total value with the uncollected fees, less the Mamoru fee owed (deposited + vs. idle USDC), from
   // the vs-idle read; the live balance stands in until that read has it.
   const value = !shownPast && vsIdle?.valueUsd != null ? vsIdle.valueUsd : null
-  const shownTotal = shownPast ? usd(shownPast.totalUsd) : value !== null ? <TweenUsd raw={String(Math.round(value * 100) * 10_000)} countUp /> : s ? <TweenUsd raw={total ?? s.total} countUp /> : '0.00'
+  const shownTotal = shownPast ? usd(shownPast.totalUsd) : value !== null ? <RollUsd raw={String(Math.round(value * 100) * 10_000)} /> : s ? <RollUsd raw={total ?? s.total} /> : '0.00'
   const under = (
     <>
       {shownPast ? (
@@ -437,13 +437,13 @@ export function Indicators({ f, apy, price, worked = null, otherChain = false, n
     <section className="rates" aria-label="Rates">
       <div className="rate">
         <p className={`rate-value${monthly.pct === null ? ' rate-na' : ''}`} data-testid="rate-monthly">
-          {monthly.pct === null ? homeCopy.na : <TweenPct value={monthly.pct} countUp />}
+          {monthly.pct === null ? homeCopy.na : <RollPct value={monthly.pct} />}
         </p>
         <RateSub name={homeCopy.monthly} what={homeCopy.monthlyWhat} tail={monthlyTail} />
       </div>
       <div className="rate">
         <p className={`rate-value${current.pct === null ? ' rate-na' : ''}`} data-testid="rate-current">
-          {current.pct === null ? homeCopy.na : <TweenPct value={current.pct} countUp />}
+          {current.pct === null ? homeCopy.na : <RollPct value={current.pct} />}
         </p>
         <RateSub name={homeCopy.current} what={homeCopy.currentWhat} tail={currentTail} info={info} />
       </div>
@@ -558,7 +558,7 @@ function PositionRow({ p, r, i, readFromChain = false, hold, earn, loaded = fals
       <span className="wc-amount">
         <span className="wc-num wc-big">
           <span className="sr-only">{homeCopy.colAmount} </span>
-          {r.valueUsdc === null ? homeCopy.na : <TweenUsd raw={r.valueUsdc} />}
+          {r.valueUsdc === null ? homeCopy.na : <RollUsd raw={r.valueUsdc} />}
         </span>
         {p.vault ? null : (
           <span className="wc-legs">
@@ -635,7 +635,7 @@ function HeldRow({ h, i, share }: { h: Holding; i: number; share: number | null 
       <span className="wc-amount">
         <span className="wc-num wc-big">
           <span className="sr-only">{homeCopy.colAmount} </span>
-          <TweenUsd raw={h.valueUsdc} />
+          <RollUsd raw={h.valueUsdc} />
         </span>
         <span className="wc-legs">
           <span className="seg">
@@ -737,7 +737,7 @@ export function Working({ stuckInFrame = false, rejoin = null, f, s, apy, price 
         <span className="panel-head-main">
           <span className="dash-title">{homeCopy.working}</span>
           <span className="panel-sum wc-sum">
-            <TweenUsd raw={inPlace} /> <span className="panel-unit-v2">USDC</span>
+            <RollUsd raw={inPlace} /> <span className="panel-unit-v2">USDC</span>
           </span>
           {workingPct !== null ? (
             <span className="wc-sum-pct" data-testid="working-share">

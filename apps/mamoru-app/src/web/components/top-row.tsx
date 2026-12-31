@@ -10,7 +10,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent
 import type { VsIdleView } from '../api/client.ts'
 import { setAmountsHidden, useAmountsHidden } from '../lib/mask.ts'
 import { InfoTip } from './info-tip.tsx'
-import { Fig, MaskText, TweenPct, TweenUsd } from './motion.tsx'
+import { Fig, MaskText, RollPct, RollUsd } from './motion.tsx'
 import { dayLabel, EMERALD } from './charts.tsx'
 import { useDayLabel, useSinceLabel } from '../lib/example-frame.ts'
 import { PERIOD_DAYS, PERIODS, periodView, type Period, type PeriodView } from '../lib/period.ts'
@@ -226,7 +226,7 @@ function Pill({ p, loading, open, onToggle, cardId }: { p: PeriodView | null; lo
         </svg>
       </span>
       <span data-testid="vs-idle-net">
-        <TweenUsd raw={String(Math.abs(p.net) * 10_000)} prefix={down ? '−' : '+'} countUp />
+        <RollUsd raw={String(Math.abs(p.net) * 10_000)} prefix={down ? '−' : '+'} arrives />
       </span>
       <span className="u">USDC</span>
       {/* otto/mamoru#517 (2, mock v26): a round button with an ink ring at rest, a thick arrow; half a turn when open. */}
@@ -243,7 +243,7 @@ function Apr({ pct, loading, what, info, testid }: { pct: number | null; loading
   return (
     <div className="tr-apr">
       <p className={`n${pct === null ? ' na' : ''}`} data-testid={testid}>
-        {pct !== null ? <TweenPct value={pct} countUp /> : loading ? <FigSkeleton className="tr-sk-apr" /> : topRowCopy.na}
+        {pct !== null ? <RollPct value={pct} arrives /> : loading ? <FigSkeleton className="tr-sk-apr" /> : topRowCopy.na}
       </p>
       <p className="c">
         <b>APR</b> · {what} {info}
