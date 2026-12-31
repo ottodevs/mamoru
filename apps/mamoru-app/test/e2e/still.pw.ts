@@ -4,7 +4,7 @@ import { expect, test, type Page } from '@playwright/test'
 // Fixture dev server: `MAMORU_FIXTURE_SERVER=1 MAMORU_BASE_URL=http://localhost:<p> bun run e2e still.pw`.
 test.skip(process.env.MAMORU_FIXTURE_SERVER !== '1', 'needs the fixture dev server (see the comment at the top)')
 
-type Seen = { tops: number[]; buttons: number[]; band: boolean[]; room: boolean[] }
+type Seen = { tops: number[]; buttons: number[]; band: boolean[]; room: boolean[]; early: boolean }
 /** Loads the tab, and every place its title had, every number of buttons beside it, and whether a notice showed, frame by frame. */
 const visit = async (page: Page, path: string): Promise<Seen> => {
   await page.goto(path)
@@ -15,7 +15,7 @@ const visit = async (page: Page, path: string): Promise<Seen> => {
 }
 test.beforeEach(async ({ page }) => {
   await page.addInitScript(() => {
-    const seen: Seen = { tops: [], buttons: [], band: [], room: [] }
+    const seen: Seen = { tops: [], buttons: [], band: [], room: [], early: false }
     const add = <T,>(list: T[], v: T) => void (list.at(-1) === v || list.push(v))
     const look = () => {
       // offsetTop: where it is laid out, without the page's own entrance.
@@ -24,7 +24,10 @@ test.beforeEach(async ({ page }) => {
         add(seen.tops, head.offsetTop)
         add(seen.buttons, head.querySelectorAll('.tr-acts button').length)
         add(seen.band, !!document.querySelector('.sign-band'))
-        add(seen.room, !!document.querySelector('.band-room'))
+        add(seen.room, !!document.querySelector<HTMLElement>('.band-room')?.offsetHeight)
+        // Withdraw on while the balance is not read.
+        const withdraw = head.querySelectorAll<HTMLButtonElement>('.tr-acts button')[1]
+        if (withdraw && !withdraw.disabled && document.querySelector('.tab-skel')) seen.early = true
       }
       requestAnimationFrame(look)
     }
@@ -46,6 +49,7 @@ for (const [path, what] of [
     expect(next.band).toEqual([false, true])
     expect(next.tops).toHaveLength(1)
     expect(next.buttons).toEqual([2])
+    expect(next.early).toBe(false)
   })
 }
 
@@ -59,8 +63,24 @@ test('a notice that is only for Portfolio does not show another one first on the
 
 test('at another width the room of the last visit is not used', async ({ page }) => {
   await visit(page, '/?security=l0')
+  // Away from the app: open, it would measure itself again at the new width.
+  await page.goto('about:blank')
   await page.setViewportSize({ width: 700, height: 800 })
   expect((await visit(page, '/?security=l0')).room).toEqual([false])
+  // What it leaves is of this width: the next visit has the room again.
+  expect((await visit(page, '/?security=l0')).tops).toHaveLength(1)
+})
+
+test('a notice that has gone leaves no room, and one that changes size leaves its last one', async ({ page }) => {
+  const room = () => page.evaluate(() => Object.entries(localStorage).filter(([k]) => k.endsWith(':portfolio')).map(([, v]) => (JSON.parse(v) as { room: number }).room))
+  await visit(page, '/?security=l0')
+  const [tall] = await room()
+  expect(tall).toBeGreaterThan(80)
+  await page.evaluate(() => void (document.querySelector<HTMLElement>('.sign-band')!.style.paddingBottom = '60px'))
+  await expect.poll(async () => (await room())[0]).toBeGreaterThan(tall! + 40)
+  await visit(page, '/?strategies=vault&security=l3')
+  expect(await room()).toEqual([0])
+  expect((await visit(page, '/?strategies=vault&security=l3')).room).toEqual([false])
 })
 
 test('the figures against idle USDC take the room they will have before they are read', async ({ page }) => {

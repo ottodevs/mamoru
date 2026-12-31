@@ -22,8 +22,11 @@ export function homeNotice(o: { sec: AccountSecurity | undefined; recovery: bool
   const { sec } = o
   if (ownersFirst(sec)) return 'security'
   if (o.signature) return 'signature'
-  if (!sec?.known || o.signature === null) return null
-  if (sec.level === 0 || sec.reason === 'unknown-guardian' || (sec.level === 1 && (!sec.secondSigner || o.recoveryOffered))) return 'security'
+  if (!sec?.known) return null
+  // Someone nobody knows can move the account: said at once, even if a signature takes the place after.
+  if (sec.reason === 'unknown-guardian') return 'security'
+  if (o.signature === null) return null
+  if (sec.level === 0 || (sec.level === 1 && (!sec.secondSigner || o.recoveryOffered))) return 'security'
   if (o.strategies === null) return null
   if (o.strategies) return 'strategies'
   return sec.passkeyBackup ? null : 'backup'

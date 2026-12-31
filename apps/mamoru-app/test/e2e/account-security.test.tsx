@@ -102,6 +102,7 @@ describe('one notice at a time (#616)', () => {
     expect(at(accountSecurity(status(0), false), { signature: true, strategies: null })).toBe('signature')
     expect(at(undefined, { ...unread, recovery: true })).toBe('recovery')
     expect(at(accountSecurity(status('waiting'), true), unread)).toBe('security')
+    expect(at(accountSecurity({ ...status(2), foundGuardians: [FILE] } as GuardianStatusJson, true), unread)).toBe('security')
   })
   test('#615: a guardian nobody knows is security first, with a second signer too, and says what it is', () => {
     const s = { ...status(2), foundGuardians: [FILE] } as GuardianStatusJson
