@@ -40,8 +40,8 @@ describe.skipIf(!RUN)('a recovery on Base, Ethereum and Monad, on forks of the t
     expect(receipt.status).toBe('success')
   }
   const snapshot = async () => (clean = await Promise.all(forks().map((f) => f.rpc('evm_snapshot') as Promise<Hex>)))
-  /** The final block is after all that was done: anvil's is 64 behind. */
-  const final = (w: Operators) => Promise.all(forks().map((f) => f.rpc('anvil_mine', ['0x50']))).then(() => pass(w))
+  /** The final block is after all that was done, also by this machine's clock, which a fork can be behind: anvil's is 64 behind. */
+  const final = (w: Operators) => Promise.all(forks().map((f) => f.warp(300).then(() => f.rpc('anvil_mine', ['0x50'])))).then(() => pass(w))
   /** The new owner of the request that waits on each, and in how many days it can end. */
   const waiting = () =>
     Promise.all(
