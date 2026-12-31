@@ -65,9 +65,10 @@ for (const width of [390, 1280]) {
     await expect(go).toBeEnabled()
     await noOverflow(page)
     await shot(page, `${width}-confirm-typed`)
-    // The fixture sends nothing: the prepare is refused and the dialog says so.
+    // The fixture sends nothing: the prepare is refused and its line says so.
     await go.click()
-    await expect(dialog).toHaveAttribute('data-step', 'error')
+    await expect(dialog).toHaveAttribute('data-step', 'steps')
+    await expect(dialog.getByTestId('approval-step-8453').getByRole('alert')).toBeVisible()
     await shot(page, `${width}-error`)
     // Keep it: nothing changed, the list is as it was.
     await page.keyboard.press('Escape')
@@ -111,7 +112,7 @@ test('otto/mamoru#636: once asked again and nothing is left, the panel offers an
   await step.getByTestId('ink-step-second-signer').getByRole('button').click()
   await step.getByTestId('security-follow-retry').click()
   await expect(step.getByTestId('security-add-passkey')).toBeEnabled()
-  await expect(step).not.toContainText('Signer added')
+  await expect(step).not.toContainText('added on')
 })
 
 test('otto/mamoru#636: an add refused because another network is behind keeps the way to it, and then offers the add again', async ({ page }) => {
@@ -125,7 +126,10 @@ test('otto/mamoru#636: an add refused because another network is behind keeps th
   const step = page.locator('dialog[open]')
   await step.getByTestId('ink-step-second-signer').getByRole('button').click()
   await step.getByTestId('security-add-wallet').click()
-  await expect(step).toContainText('Finish adding your last signer on Ethereum first.')
+  await step.getByTestId('approval-press').click()
+  // That network first: its line, why, and that it could not be asked just now.
+  await expect(step.getByTestId('approval-step-1')).toHaveAttribute('aria-current', 'step')
+  await expect(step.getByTestId('approval-step-create')).toHaveCount(0)
   await expect(step.getByTestId('security-add-wallet')).toHaveCount(0)
   // An action on another step in between loses nothing of it.
   await step.getByTestId('ink-step-recovery-file').getByRole('button').click()
@@ -134,9 +138,10 @@ test('otto/mamoru#636: an add refused because another network is behind keeps th
   await step.getByTestId('security-safe-check').click()
   await expect(step.getByRole('alert')).toBeVisible()
   await step.getByTestId('ink-step-second-signer').getByRole('button').click()
-  await expect(step).toContainText('Finish adding your last signer on Ethereum first.')
-  // Asked again with nothing left: the add is offered again, and nothing says one was added.
-  await step.getByTestId('security-follow-retry').click()
-  await expect(step.getByTestId('security-add-wallet').first()).toBeEnabled()
-  await expect(step).not.toContainText('Signer added')
+  await expect(step.getByTestId('approval-step-1')).toHaveAttribute('aria-current', 'step')
+  // Asked again with nothing left: the add goes on where it was, and nothing says one was added.
+  await step.getByTestId('approval-press').click()
+  await expect(step.getByTestId('approval-step-create')).toHaveAttribute('aria-current', 'step')
+  await expect(step.getByTestId('approval-press')).toHaveText('Connect wallet')
+  await expect(step).not.toContainText('added on')
 })

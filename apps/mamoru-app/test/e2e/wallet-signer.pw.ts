@@ -23,6 +23,7 @@ test('no injected wallet: Add a wallet opens the WalletConnect picker', async ({
   await expect(panel).not.toContainText('No browser wallet found')
 
   await panel.getByTestId('security-add-wallet').click()
+  await panel.getByTestId('approval-press').click()
   // The picker sits inside the open dialog (top layer), so it takes taps.
   const picker = panel.locator('w3m-modal')
   await expect(picker).toHaveCount(1)

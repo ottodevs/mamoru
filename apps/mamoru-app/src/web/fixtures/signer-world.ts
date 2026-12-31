@@ -1,0 +1,194 @@
+// ?signer=<chains> (dev only, otto/mamoru#675): the account takes and loses signers as the Worker and the chains do it, with the
+// passkey prompts of the browser. `<chains>`: the other networks it has a Safe on ("143", "143,1", or nothing). It is kept
+// for the tab, so a reload finds the account as it left it. &net=<ms>: how long a network takes to confirm (default 1200). &read=<ms>:
+// how long Mamoru takes to look at another network (default 400).
+// &refuse=<chain>: the first approval there is refused. &quiet=<chain>: its first approval gets no answer, and lands later.
+import type { GuardianStatusJson } from '@mamoru/account/guardian'
+import type { Address } from '@mamoru/domain'
+import { ApiRequestError, type ApiClient } from '../api/client.ts'
+import type { BackupToSign } from '../lib/account-security.ts'
+import { FIXTURE_ADDRESS } from './empty-account.ts'
+
+const BASE = 8453
+const KEY = 'mamoru.fixture.signer'
+const MONAD_SAFE = '0x5a7e666666666666666666666666666666666666'
+const FIRST = '0x94a4f6affbd8975951142c3999aeab7ecee555c2'
+const NETWORK: Record<number, string> = { 143: 'Monad', 1: 'Ethereum' }
+
+type World = {
+  safes: Record<number, { owners: string[]; nonce: number; open?: string }>
+  signer: { address: string; kind: 'wallet' | 'passkey' } | null
+  removed: string | null
+  /** The credentials of the second passkeys the Worker has recorded, by owner. */
+  recorded: Record<string, string>
+  kinds: Record<string, 'wallet' | 'passkey'>
+  prepares: number
+  /** What the next approval on a chain gets instead of an answer. */
+  refuse: number
+  quiet: number
+}
+
+const query = () => new URLSearchParams(typeof location === 'undefined' ? '' : location.search)
+export const signerWorldOn = (): boolean => query().has('signer')
+
+function load(): World {
+  const kept = sessionStorage.getItem(KEY)
+  if (kept) return JSON.parse(kept) as World
+  const chains = (query().get('signer') ?? '').split(',').filter(Boolean).map(Number)
+  // &wallet: the account has a wallet as its second signer already.
+  const owners = query().has('wallet') ? ['0x70997970c51812dc3a010c7d01b50e0d17dc79c8', FIRST] : [FIRST]
+  const safe = () => ({ owners: [...owners], nonce: 7 })
+  return { safes: Object.fromEntries([BASE, ...chains].map((c) => [c, safe()])), signer: null, removed: null, recorded: {}, kinds: owners.length > 1 ? { [owners[0]!]: 'wallet' } : {}, prepares: 0, refuse: Number(query().get('refuse')), quiet: Number(query().get('quiet')) }
+}
+function change<T>(f: (w: World) => T): T {
+  const w = load()
+  const out = f(w)
+  sessionStorage.setItem(KEY, JSON.stringify(w))
+  return out
+}
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
+const same = (a: readonly string[], b: readonly string[]) => a.join() === b.join()
+/** Every call this page made, for the browser checks. */
+const note = (call: string) => ((globalThis as { signerCalls?: string[] }).signerCalls ??= []).push(call)
+
+type Stands = { state: 'none' | 'in-sync' | 'behind' } | { state: 'behind-remove'; removes: string }
+
+async function prepare(chainId: number, owner: string, op: 'add' | 'remove'): Promise<BackupToSign> {
+  const [{ addOwnerTx, ownersAfterAdd, ownersAfterRemove, prevOwnerOf, removeOwnerTx, safeTxHashOf }, { getAddress }] = await Promise.all([import('@mamoru/account/backup-owner'), import('viem')])
+  const at = getAddress(chainId === 143 ? MONAD_SAFE : FIXTURE_ADDRESS.toLowerCase()) as Address
+  const who = getAddress(owner) as Address
+  return change((w) => {
+    const s = w.safes[chainId]!
+    const owners = s.owners.map((o) => getAddress(o) as Address)
+    const prev = prevOwnerOf(owners, who)
+    const tx = op === 'add' ? addOwnerTx(at, who, BigInt(s.nonce)) : removeOwnerTx(at, prev!, who, BigInt(s.nonce))
+    s.open = `p${++w.prepares}`
+    return {
+      prepareId: s.open,
+      safe: at,
+      chainId,
+      safeTxHash: safeTxHashOf(at, chainId, tx),
+      tx: { to: tx.to, value: '0', data: tx.data, operation: 0, nonce: String(s.nonce) },
+      backup: who,
+      owners,
+      expectedOwners: op === 'add' ? ownersAfterAdd(owners, who) : ownersAfterRemove(owners, who),
+      expiresAt: new Date(Date.now() + 300_000).toISOString(),
+      ...(op === 'remove' ? { op, prev: prev! } : {}),
+    }
+  })
+}
+
+/** An approved change of owners runs on `chainId` once the network confirmed it. */
+async function run(chainId: number, owner: string, op: 'add' | 'remove') {
+  const held = change((w) => {
+    const [refuse, quiet] = [w.refuse === chainId, w.quiet === chainId]
+    if (refuse) w.refuse = 0
+    if (quiet) w.quiet = 0
+    return { refuse, quiet }
+  })
+  const land = () =>
+    change((w) => {
+      const s = w.safes[chainId]!
+      s.owners = op === 'add' ? [owner.toLowerCase(), ...s.owners] : s.owners.filter((o) => o !== owner.toLowerCase())
+      s.nonce++
+      return [...s.owners] as Address[]
+    })
+  const net = Number(query().get('net') ?? 1200)
+  if (held.refuse) {
+    await wait(300)
+    throw new ApiRequestError(503, { error: `${NETWORK[chainId] ?? 'Base'} did not take it. Nothing was sent.`, code: 'OPERATOR_UNAVAILABLE' })
+  }
+  if (held.quiet) {
+    await wait(net)
+    setTimeout(land, net)
+    throw new ApiRequestError(503, { error: 'Mamoru did not hear back in time.', code: 'BACKUP_PENDING' })
+  }
+  // On chain first, and answered once it is deep enough.
+  await wait(net / 2)
+  const owners = land()
+  await wait(net / 2)
+  return { state: 'done' as const, chainId, safe: FIXTURE_ADDRESS as Address, backup: owner as Address, owners }
+}
+
+/** What a chain needs to be as Base is. */
+function stands(w: World, chainId: number): Stands {
+  const s = w.safes[chainId]
+  if (!s) return { state: 'none' }
+  const home = w.safes[BASE]!.owners
+  if (same(s.owners, home)) return { state: 'in-sync' }
+  const extra = s.owners.find((o) => !home.includes(o))
+  return extra ? { state: 'behind-remove', removes: extra } : { state: 'behind' }
+}
+
+export function signerStatus(base: GuardianStatusJson): GuardianStatusJson {
+  if (base.state !== 'deployed') return base
+  const w = load()
+  const owners = w.safes[BASE]!.owners
+  const passkeys = owners.filter((o) => w.kinds[o] === 'passkey')
+  const on = (chain: number) => ({ chainId: chain, passkeys: [{ owner: FIRST, credentialId: 'Zml4dHVyZQ' }, ...w.safes[chain]!.owners.flatMap((o) => (w.recorded[o] ? [{ owner: o, credentialId: w.recorded[o] }] : []))] })
+  const ready = (o: string) => !!w.recorded[o] && Object.values(w.safes).every((s) => s.owners.includes(o))
+  return { ...base, owners, methods: { signing: owners.length, recovery: 0, ok: owners.length > 1 }, ownerKinds: w.kinds, unusableOwners: passkeys.filter((o) => !ready(o)), ...(Object.keys(w.recorded).length ? { passkeysOn: Object.keys(w.safes).map(Number).sort((a, b) => b - a).map(on) } : {}) } as GuardianStatusJson
+}
+
+export const signerWorld: Partial<ApiClient> = {
+  backupOwnerChallenge: async (_, { address }) => {
+    note('challenge')
+    const { backupOwnerChallenge } = await import('@mamoru/account/backup-owner')
+    const [nonce, issuedAt] = [crypto.randomUUID(), new Date().toISOString()]
+    return { backup: address as Address, nonce, issuedAt, expiresAt: new Date(Date.now() + 600_000).toISOString(), message: backupOwnerChallenge({ account: FIXTURE_ADDRESS, backup: address as Address, nonce, issuedAt }) }
+  },
+  backupOwnerPrepare: async (_, { proof }) => {
+    note('prepare')
+    await wait(400)
+    change((w) => {
+      w.signer = { address: proof.address.toLowerCase(), kind: proof.kind === 'passkey' ? 'passkey' : 'wallet' }
+      w.kinds[w.signer.address] = w.signer.kind
+    })
+    return prepare(BASE, proof.address, 'add')
+  },
+  backupOwner: async () => {
+    note('approve 8453')
+    return run(BASE, load().signer!.address, 'add')
+  },
+  recordSecondPasskey: async (_, { credentialId }) => {
+    note('record')
+    await wait(150)
+    const { address } = load().signer!
+    change((w) => (w.recorded[address] = credentialId))
+    return { ok: true, proxy: address }
+  },
+  signerNetworks: async () => {
+    note('networks')
+    await wait(200)
+    const w = load()
+    const networks = Object.keys(w.safes).map(Number).filter((c) => c !== BASE).sort((x, y) => y - x)
+    return {
+      signer: w.signer && { ...w.signer, onBase: w.safes[BASE]!.owners.includes(w.signer.address) },
+      networks: networks.map((chainId) => {
+        const s = stands(w, chainId)
+        return { chainId, state: s.state === 'none' ? 'unread' : s.state, ...(s.state === 'behind-remove' ? { removes: s.removes } : {}) }
+      }),
+    }
+  },
+  backupOwnerFollow: async (_, { chainId }) => {
+    note(`follow ${chainId}`)
+    await wait(Number(query().get('read') ?? 400))
+    const s = stands(load(), chainId)
+    if (s.state === 'none' || s.state === 'in-sync') return { state: s.state, chainId }
+    const prepared = s.state === 'behind-remove' ? await prepare(chainId, s.removes, 'remove') : await prepare(chainId, load().safes[BASE]!.owners[0]!, 'add')
+    return { state: 'sign', chainId, network: NETWORK[chainId]!, prepared }
+  },
+  backupOwnerFollowSubmit: async (_, { chainId, prepareId }) => {
+    note(`approve ${chainId}`)
+    if (query().has('strict') && load().safes[chainId]!.open !== prepareId) throw new ApiRequestError(409, { error: 'That approval is not known. Nothing was sent. Start again.', code: 'BACKUP_NOT_NAMED' })
+    const s = stands(load(), chainId)
+    return s.state === 'behind-remove' ? run(chainId, s.removes, 'remove') : run(chainId, load().safes[BASE]!.owners[0]!, 'add')
+  },
+  signerRemovePrepare: async (_, { owner }) => {
+    note('prepare')
+    await wait(400)
+    change((w) => (w.removed = owner.toLowerCase()))
+    return prepare(BASE, owner, 'remove')
+  },
+  signerRemove: () => (note('approve 8453'), run(BASE, load().removed!, 'remove')),
+}

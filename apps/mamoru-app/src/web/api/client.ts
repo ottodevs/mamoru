@@ -183,6 +183,8 @@ export type ApiClient = {
   backupOwnerChallenge(accountKey: string, body: { address: string; kind: 'wallet' | 'passkey' }): Promise<BackupChallenge>
   backupOwnerPrepare(accountKey: string, body: { nonce: string; proof: BackupProof }): Promise<BackupToSign>
   backupOwner(accountKey: string, sig: OwnerSignature): Promise<BackupDone>
+  /** otto/mamoru#675: the account's other networks and what each still needs of the last signer change. It prepares nothing. */
+  signerNetworks(accountKey: string): Promise<SignerNetworks>
   /** otto/mamoru#508: the same add on the account's other Safes (Monad design C, Ethereum), once Base has it. */
   backupOwnerFollow(accountKey: string, body: { chainId: number }): Promise<FollowAnswer>
   backupOwnerFollowSubmit(accountKey: string, body: OwnerSignature & { chainId: number }): Promise<FollowDone>
@@ -203,6 +205,15 @@ export type ApiClient = {
   setPasskeyBackup(accountKey: string, done: boolean, passkey: string | undefined): Promise<{ done: boolean }>
   /** Security panel (#496): the key of a second passkey the Safe confirmed as owner, so Mamoru knows that signer. */
   recordSecondPasskey(accountKey: string, body: { credentialId: string; x: string; y: string }): Promise<{ ok: true; proxy: string }>
+}
+
+/**
+ * otto/mamoru#675: where the last signer change of the account stands: the signer Base was last asked to add, and the other
+ * networks it has a Safe on. `pending`: sent there and not confirmed; `removes`: the change left there is a removal.
+ */
+export type SignerNetworks = {
+  signer: { address: string; kind: 'passkey' | 'wallet'; onBase: boolean } | null
+  networks: { chainId: number; state: 'in-sync' | 'behind' | 'behind-remove' | 'pending' | 'diverged' | 'unread'; removes?: string }[]
 }
 
 export class ApiRequestError extends Error {
@@ -364,6 +375,7 @@ export const httpClient: ApiClient = {
   backupOwnerChallenge: (k, body) => post<BackupChallenge>(acct(k, 'backup-owner/challenge'), body),
   backupOwnerPrepare: (k, body) => post<BackupToSign>(acct(k, 'backup-owner/prepare'), body),
   backupOwner: (k, sig) => post<BackupDone>(acct(k, 'backup-owner'), sig),
+  signerNetworks: (k) => request<SignerNetworks>(acct(k, 'backup-owner/networks')),
   backupOwnerFollow: (k, body) => post<FollowAnswer>(acct(k, 'backup-owner/follow'), body),
   backupOwnerFollowSubmit: (k, body) => post<FollowDone>(acct(k, 'backup-owner/follow/submit'), body),
   signerRemovePrepare: (k, body) => post<BackupToSign>(acct(k, 'signers/remove/prepare'), body),

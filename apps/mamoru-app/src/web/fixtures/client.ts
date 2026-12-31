@@ -2,6 +2,7 @@ import { overCap, PRODUCTION_BANNER, type AppConfig, type BridgeOutView, type Et
 import type { GuardianStatusJson } from '@mamoru/account/guardian'
 import { ApiRequestError, type ApiClient, type VsIdleView } from '../api/client.ts'
 import { emptyAccount, FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from './empty-account.ts'
+import { signerStatus, signerWorld, signerWorldOn } from './signer-world.ts'
 import { poolsResponse } from './pools.ts'
 import { rowanAfterMove } from './rowan-after.ts'
 import { rowanFlight, type FlightStage } from './transfer.ts'
@@ -54,6 +55,7 @@ export const fixtureFunding: FundingView = {
 
 // ?fresh (dev only): no account yet, 0 USDC. The approval arms; a deposit lands a few seconds later.
 let followAsked = 0
+let refusedBehind = 0
 const param = (name: string) => liveGate && typeof location !== 'undefined' && new URLSearchParams(location.search).has(name)
 const fresh = param('fresh')
 // ?overcap (dev only): the armed approval met a 26.92 USDC deposit, over the 25 USDC cap. Nothing started.
@@ -941,7 +943,7 @@ export const fixtureClient: ApiClient = {
   monadSellPrepare: () => delay(fixtureTx(['Sell 120 WMON in your Safe on Monad for at least 3.58 USDC, so all of it can come home'])),
   monadSell: () => delay(fixtureOp('reduce', () => {})),
   feedback: () => delay({ id: `fixture_fb_${liveState.n++}`, received: true as const }),
-  guardianStatus: () => delay(securityStatus()),
+  guardianStatus: () => delay(signerWorldOn() ? signerStatus(securityStatus()) : securityStatus()),
   // ?behind: the account takes a wallet's proof, and refuses the add because another network is behind.
   backupOwnerChallenge: async (_, { address: backup }) => {
     if (!param('behind')) return noSend()
@@ -950,10 +952,12 @@ export const fixtureClient: ApiClient = {
     const issuedAt = new Date().toISOString()
     return { backup: backup as Hex0x, nonce, issuedAt, expiresAt: new Date(Date.now() + 600_000).toISOString(), message: backupOwnerChallenge({ account: FIXTURE_ADDRESS, backup: backup as Hex0x, nonce, issuedAt }) }
   },
-  backupOwnerPrepare: () => (param('behind') ? Promise.reject(new ApiRequestError(409, { error: 'Finish adding your last signer on Ethereum first.', code: 'BACKUP_FOLLOWERS_BEHIND' })) : noSend()),
+  backupOwnerPrepare: () => (param('behind') ? (refusedBehind++, Promise.reject(new ApiRequestError(409, { error: 'Finish adding your last signer on Ethereum first.', code: 'BACKUP_FOLLOWERS_BEHIND' }))) : noSend()),
   backupOwner: noSend,
-  // ?followfails: another network of the account could not be asked for its signer; with &followfailsonce, only the first time.
-  backupOwnerFollow: (_, { chainId }) => (param('followfails') && !(param('followfailsonce') && followAsked++) ? noSend() : delay({ state: 'in-sync' as const, chainId })),
+  // ?behind: known once the add was refused. ?followfails: they could not be read; with &followfailsonce, only at first (Settings and the panel try twice each).
+  signerNetworks: () => (param('followfails') && !(param('followfailsonce') && followAsked++ > 3) ? noSend() : delay({ signer: null, networks: [{ chainId: 1, state: refusedBehind ? ('behind' as const) : ('in-sync' as const) }] })),
+  // ?behind: that network cannot be asked the first time after a refusal, and has the signer by the next.
+  backupOwnerFollow: (_, { chainId }) => (refusedBehind && followAsked++ % 2 === 0 ? noSend() : ((refusedBehind = 0), delay({ state: 'in-sync' as const, chainId }))),
   backupOwnerFollowSubmit: noSend,
   signerRemovePrepare: () => (bump('signerRemovePrepare'), noSend()),
   signerRemove: noSend,
@@ -981,7 +985,7 @@ export const fixtureClient: ApiClient = {
     return delay({ done })
   },
   recordSecondPasskey: noSend,
-
+  ...(signerWorldOn() ? signerWorld : {}),
 }
 
 // ?replay=<prefix> (dev only, otto/mamoru#481): one real account as its owner sees it, from the payloads

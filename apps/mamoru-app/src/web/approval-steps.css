@@ -1,0 +1,26 @@
+/* otto/mamoru#675: the steps of a signer change (components/approval-steps.tsx), in the ink sheet and in the app's Modal.
+   Tokens only; nothing moves: a line changes its mark and its words. */
+.aps { padding-top: 12px; }
+.aps ol { margin: 0; padding: 0; list-style: none; display: grid; }
+.aps li { display: grid; grid-template-columns: 20px minmax(0, 1fr); gap: 12px; padding: 4px 0; color: var(--color-ink); }
+.aps ol:focus { outline: none; }
+.aps p { margin: 0; text-wrap: pretty; }
+.aps-mark { margin-top: 2px; }
+.aps-name { font-size: 16.5px; line-height: 24px; }
+.aps li[data-state='next'] { color: var(--color-muted); }
+.aps li[data-state='done'] .aps-mark { color: var(--color-emerald); }
+.aps-hint { font-size: 14.5px; line-height: 21px; color: #3d3a34; }
+.aps > .aps-hint { padding-top: 10px; color: var(--color-muted); }
+.aps-err { font-size: 14.5px; line-height: 21px; color: var(--color-alert-ink); }
+.aps li button { width: 100%; margin: 10px 0 8px; }
+.aps-end { padding-top: 12px; font-size: 16.5px; line-height: 24px; }
+/* In the app's Modal: its own size. */
+.xfer:not(.ink-dialog) .aps { padding-top: 0; }
+.xfer:not(.ink-dialog) :is(.aps-name, .aps-end) { font-size: .95rem; }
+.xfer:not(.ink-dialog) :is(.aps-hint, .aps-err) { font-size: .85rem; }
+@media (min-width: 760px) {
+  .aps-name, .aps-end { font-size: 17.5px; line-height: 26px; }
+  .aps-mark { margin-top: 3px; }
+  .aps-hint, .aps-err { font-size: 15.5px; line-height: 23px; }
+  .aps li button { width: auto; }
+}

@@ -48,10 +48,6 @@ export const loaded = (): { account: AccountSecurityLib | undefined; guardian: G
  */
 export const preloadSigningCode = (panel: boolean): Promise<unknown> => Promise.allSettled(panel ? [loadAccountSecurityLib(), loadGuardianLib(), loadSignersLib()] : [loadAccountSecurityLib()])
 
-/** The signers list's code as that screen composes it, when both modules are here already. */
-export const loadedSignersLib = (): (SignersLib & Pick<AccountSecurityLib, 'nextFollow' | 'approveFollow'>) | null =>
-  signers && account ? { ...signers, nextFollow: account.nextFollow, approveFollow: account.approveFollow } : null
-
 /**
  * Whether the idle preload runs: signed in (never the visitor's example, never signed out), the account has a screen that needs
  * the code, the connection is not a saver's or 2g, and the first reads have settled (none in flight).

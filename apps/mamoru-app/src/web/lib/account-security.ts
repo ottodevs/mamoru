@@ -119,9 +119,9 @@ export function checkRemovePrepared(p: BackupToSign, safe: Address, owner: Addre
   }
 }
 
-/** The next of the account's other Safes still without the signer Base has, prepared and checked; null when none is left. */
-export async function nextFollow(api: Pick<ApiClient, 'backupOwnerFollow'>, accountKey: string, home: Address): Promise<ReadyFollow | null> {
-  for (const chainId of FOLLOW_CHAINS) {
+/** The next of the account's other Safes (of `chains`) still without the signer Base has, prepared and checked; null when none is left. */
+export async function nextFollow(api: Pick<ApiClient, 'backupOwnerFollow'>, accountKey: string, home: Address, chains: readonly number[] = FOLLOW_CHAINS): Promise<ReadyFollow | null> {
+  for (const chainId of chains) {
     const a = await api.backupOwnerFollow(accountKey, { chainId })
     if (a.state === 'pending') throw new Error(FOLLOW_PENDING)
     if (a.state !== 'sign') continue
@@ -132,10 +132,11 @@ export async function nextFollow(api: Pick<ApiClient, 'backupOwnerFollow'>, acco
   return null
 }
 
-/** The account's passkey approves the add on that network (checked again), and it is sent there. */
-export async function approveFollow(api: Pick<ApiClient, 'backupOwnerFollowSubmit'>, accountKey: string, home: Address, f: ReadyFollow, credentialId: string | undefined, now = Date.now()): Promise<FollowDone> {
+/** The account's passkey approves the add on that network (checked again), and it is sent there. `onSigned`: the prompt was answered. */
+export async function approveFollow(api: Pick<ApiClient, 'backupOwnerFollowSubmit'>, accountKey: string, home: Address, f: ReadyFollow, credentialId: string | undefined, now = Date.now(), onSigned?: () => void): Promise<FollowDone> {
   checkFollowPrepared(f.prepared, home, f.chainId)
   const sig = await signWithAccountPasskey(f.prepared, credentialId, now)
+  onSigned?.()
   return api.backupOwnerFollowSubmit(accountKey, { ...sig, chainId: f.chainId })
 }
 
@@ -173,27 +174,29 @@ function checkChallenge(c: BackupChallenge, backup: Address): BackupChallenge {
 /** A prepared add, ready for the account's passkey. */
 export type ReadyAdd = { kind: 'wallet' | 'passkey'; backup: Address; prepared: BackupToSign; second?: SecondPasskey }
 
-async function prepareAdd(api: Pick<ApiClient, 'backupOwnerChallenge' | 'backupOwnerPrepare'>, accountKey: string, safe: Address, backup: Address, prove: (c: Challenge) => Promise<BackupProof>): Promise<ReadyAdd> {
+async function prepareAdd(api: Pick<ApiClient, 'backupOwnerChallenge' | 'backupOwnerPrepare'>, accountKey: string, safe: Address, backup: Address, prove: (c: Challenge) => Promise<BackupProof>, onProved?: () => void): Promise<ReadyAdd> {
   const issued = checkChallenge(await api.backupOwnerChallenge(accountKey, { address: backup, kind: 'wallet' }), backup)
-  return proveAndPrepare(api, accountKey, safe, backup, issued, prove, 'wallet')
+  return proveAndPrepare(api, accountKey, safe, backup, issued, prove, 'wallet', onProved)
 }
 
-async function proveAndPrepare(api: Pick<ApiClient, 'backupOwnerPrepare'>, accountKey: string, safe: Address, backup: Address, issued: BackupChallenge, prove: (c: Challenge) => Promise<BackupProof>, kind: ReadyAdd['kind']): Promise<ReadyAdd> {
+async function proveAndPrepare(api: Pick<ApiClient, 'backupOwnerPrepare'>, accountKey: string, safe: Address, backup: Address, issued: BackupChallenge, prove: (c: Challenge) => Promise<BackupProof>, kind: ReadyAdd['kind'], onProved?: () => void): Promise<ReadyAdd> {
   const proof = await prove({ account: safe, nonce: issued.nonce, issuedAt: issued.issuedAt })
   // The proof signs the text this browser built from the challenge; it must be the one the Worker will check.
   if (proof.message !== issued.message || !isAddressEqual(proof.address, backup)) throw new Error(NOT_CONFIRMED)
+  onProved?.()
   const prepared = await api.backupOwnerPrepare(accountKey, { nonce: issued.nonce, proof })
   checkBackupPrepared(prepared, safe, backup)
   return { kind, backup, prepared }
 }
 
-/** The owner's own wallet as signer: the wallet shares its address, signs the account's challenge, the add is prepared. */
-export async function prepareWalletAdd(api: Pick<ApiClient, 'backupOwnerChallenge' | 'backupOwnerPrepare'>, accountKey: string, safe: Address, provider: EIP1193Provider): Promise<ReadyAdd> {
+/** The owner's own wallet as signer: the wallet shares its address, signs the account's challenge, the add is prepared. `on`: the wallet answered with its account, then with its signature. */
+export async function prepareWalletAdd(api: Pick<ApiClient, 'backupOwnerChallenge' | 'backupOwnerPrepare'>, accountKey: string, safe: Address, provider: EIP1193Provider, on?: (what: 'connected' | 'proved') => void): Promise<ReadyAdd> {
   const [first] = await provider.request({ method: 'eth_requestAccounts' })
   if (!first) throw new Error('The wallet shared no address.')
   const backup = getAddress(first)
   if (isAddressEqual(backup, safe)) throw new Error('That address is your Mamoru account. Use another wallet.')
-  return prepareAdd(api, accountKey, safe, backup, (c) => walletProof(provider, c))
+  on?.('connected')
+  return prepareAdd(api, accountKey, safe, backup, (c) => walletProof(provider, c), () => on?.('proved'))
 }
 
 /** A second passkey, created and waiting for its proof: the challenge is fetched before the owner's next tap. */
@@ -202,28 +205,30 @@ export type CreatedPasskey = { second: SecondPasskey; issued: BackupChallenge }
 /**
  * Tap 1: the browser creates a new passkey for this site (its own random user handle, so it is a second credential, never a
  * replacement of the first), labelled with the account's short address; then the Worker's challenge for its proxy address.
+ * `onMade`: the passkey exists, whether that challenge comes or not.
  */
-export async function createSecondPasskey(api: Pick<ApiClient, 'backupOwnerChallenge'>, accountKey: string, safe: Address, beta = false): Promise<CreatedPasskey> {
+export async function createSecondPasskey(api: Pick<ApiClient, 'backupOwnerChallenge'>, accountKey: string, safe: Address, beta = false, onMade?: (second: SecondPasskey) => void): Promise<CreatedPasskey> {
   const c = await createOwnerPasskey({ challenge: base64url(crypto.getRandomValues(new Uint8Array(32))), token: 'second-passkey', rpId: location.hostname, expiresAt: new Date(Date.now() + 300_000).toISOString() })
   const second = secondPasskey(c.passkey.credentialId, c.passkey.x, c.passkey.y)
   labelPasskey(c.userId, safe, beta)
   if (isAddressEqual(second.owner.address, safe)) throw new Error(NOT_CONFIRMED)
-  const issued = checkChallenge(await api.backupOwnerChallenge(accountKey, { address: second.owner.address, kind: 'passkey' }), second.owner.address)
-  // Kept once it has its challenge: without one it can never be added, so there would be nothing to finish.
-  keepPending(accountKey, { credentialId: second.credentialId, x: second.x, y: second.y, proxy: second.owner.address })
-  return { second, issued }
+  onMade?.(second)
+  return challengeAgain(api, accountKey, second)
 }
 
 /** The same new passkey with a challenge of its own again: the one before was used by a prepare that was refused. */
 export async function challengeAgain(api: Pick<ApiClient, 'backupOwnerChallenge'>, accountKey: string, second: SecondPasskey): Promise<CreatedPasskey> {
   const at = second.owner.address
-  return { second, issued: checkChallenge(await api.backupOwnerChallenge(accountKey, { address: at, kind: 'passkey' }), at) }
+  const issued = checkChallenge(await api.backupOwnerChallenge(accountKey, { address: at, kind: 'passkey' }), at)
+  // Kept once it has its challenge: without one it can never be added, so there would be nothing to finish.
+  keepPending(accountKey, { credentialId: second.credentialId, x: second.x, y: second.y, proxy: at })
+  return { second, issued }
 }
 
 /** Tap 2: the new passkey signs the challenge (its prompt starts straight from the tap), and the add is prepared and checked. */
-export async function prepareSecondPasskeyAdd(api: Pick<ApiClient, 'backupOwnerPrepare'>, accountKey: string, safe: Address, created: CreatedPasskey): Promise<ReadyAdd> {
+export async function prepareSecondPasskeyAdd(api: Pick<ApiClient, 'backupOwnerPrepare'>, accountKey: string, safe: Address, created: CreatedPasskey, onProved?: () => void): Promise<ReadyAdd> {
   if (expired(created.issued.expiresAt)) throw new Error(EXPIRED)
-  const ready = await proveAndPrepare(api, accountKey, safe, created.second.owner.address, created.issued, (c) => secondPasskeyProof(created.second, c), 'passkey')
+  const ready = await proveAndPrepare(api, accountKey, safe, created.second.owner.address, created.issued, (c) => secondPasskeyProof(created.second, c), 'passkey', onProved)
   return { ...ready, second: created.second }
 }
 
@@ -273,6 +278,9 @@ function dropPending(accountKey: string, credentialId: string): void {
   }
 }
 
+/** A kept passkey, as it was when it was created (after a reload of the page). */
+export const keptPasskey = (p: PendingPasskey): SecondPasskey => secondPasskey(p.credentialId, p.x, p.y)
+
 /** After the Safe confirmed the second passkey: its key and credential id go to the Worker, so Mamoru knows that signer. Answers the owner it is on the Safe. */
 export async function recordSecondPasskey(api: Pick<ApiClient, 'recordSecondPasskey'>, accountKey: string, second: Pick<SecondPasskey, 'credentialId' | 'x' | 'y'>): Promise<string> {
   const { proxy } = await api.recordSecondPasskey(accountKey, { credentialId: second.credentialId, x: second.x, y: second.y })
@@ -291,10 +299,11 @@ export function signWithAccountPasskey(p: { safe: Address; chainId: number; safe
   return signOwnerTx({ safe: p.safe, chainId: p.chainId, safeTxHash: p.safeTxHash, credentialIds: p.credentialIds, summary: [], expiresAt: p.expiresAt, prepareId: p.prepareId }, ask)
 }
 
-/** The last tap: the account's passkey approves the add (checked again), and it is sent. */
-export async function approveAdd(api: Pick<ApiClient, 'backupOwner'>, accountKey: string, safe: Address, ready: ReadyAdd, credentialId: string | undefined, now = Date.now()): Promise<BackupDone> {
+/** The last tap: the account's passkey approves the add (checked again), and it is sent. `onSigned`: the prompt was answered. */
+export async function approveAdd(api: Pick<ApiClient, 'backupOwner'>, accountKey: string, safe: Address, ready: ReadyAdd, credentialId: string | undefined, now = Date.now(), onSigned?: () => void): Promise<BackupDone> {
   checkBackupPrepared(ready.prepared, safe, ready.backup)
   const sig = await signWithAccountPasskey(ready.prepared, credentialId, now)
+  onSigned?.()
   return api.backupOwner(accountKey, sig)
 }
 

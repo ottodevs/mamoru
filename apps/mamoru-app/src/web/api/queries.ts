@@ -24,6 +24,7 @@ export const queryKeys = {
   ops: (accountKey: string) => ['ops', accountKey] as const,
   withdrawAssets: (accountKey: string) => ['withdraw-assets', accountKey] as const,
   guardianStatus: (accountKey: string) => ['guardian-status', accountKey] as const,
+  signerNetworks: (accountKey: string) => ['signer-networks', accountKey] as const,
   recoveryRequests: (accountKey: string) => ['recovery-requests', accountKey] as const,
   strategy: (accountKey: string) => ['strategy', accountKey] as const,
 }

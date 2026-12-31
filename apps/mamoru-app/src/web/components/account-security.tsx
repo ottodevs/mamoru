@@ -8,21 +8,22 @@ import type { SessionView } from '@mamoru/domain'
 import type { Address } from '@mamoru/domain'
 import { accountSecurity, levelWith, SECURITY_STEPS, securityNotice, unknownGuardians, waitingUnread, type AccountSecurity, type SecurityItem, type SecurityReason } from '@mamoru/account/security'
 import type { GuardianStatusJson } from '@mamoru/account/guardian'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useIsFetching, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { ApiRequestError, useApi, type ApiClient } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
 import { whenIdle } from '../lib/lazy.tsx'
 import { connectionNow, inTime, loaded, loadAccountSecurityLib, loadGuardianLib, preloadSigningCode, shouldPreload, signingCodeFailed } from '../lib/signing-code.ts'
 import { useSigningCode } from '../lib/use-signing-code.ts'
-import type { CreatedPasskey, ReadyAdd, ReadyCancel, ReadyFollow } from '../lib/account-security.ts'
+import type { ReadyCancel } from '../lib/account-security.ts'
 import type { GuardianToSign, ReadyGuardian, SetupChecked } from '../lib/guardian.ts'
-import type { SecondPasskey } from '../lib/second-passkey.ts'
+import { knowNetworks, leaveRun, networkList, openRun, press, resumeRun, runKey, startAdd, useSignerRun, type RunDeps, type SignerRun } from '../lib/signer-run.ts'
 import { errorText } from '../lib/owner-flow.ts'
 import { dateAndClock } from '../lib/time.ts'
 import { shortAddress } from '../lib/passkey.ts'
 import { storedCredential } from '../lib/passkey-sign.ts'
 import { connectWithWalletConnect, useInjectedWallets, useWalletConnectId, walletChoices, type InjectedWallet } from '../lib/wallets.ts'
+import { ApprovalSteps, runTitle } from './approval-steps.tsx'
 import { CloseMark, InkHead, preloadInk, type InkStep } from './ink-sheet.tsx'
 import { SignBanner } from './sign-banner.tsx'
 import { Modal, Waiting } from './ui.tsx'
@@ -62,6 +63,7 @@ export const securityCopy = {
   noteBackup: 'Back up your passkey so losing this device does not lock you out.',
   review: 'Review',
   notNow: 'Not now',
+  nextStep: (step: string) => `Next: ${step}`,
   done: 'Done',
   // The steps.
   set: 'Set',
@@ -89,19 +91,11 @@ export const securityCopy = {
   noWallet: 'No browser wallet found. You can add a passkey instead.',
   noWalletOnly: 'No browser wallet found.',
   addPasskey: 'Add passkey',
-  creatingPasskey: 'Creating a new passkey',
-  confirmPasskey: 'Confirm new passkey',
-  confirmPasskeyBody: 'New passkey created. Confirm it once, then your current passkey approves adding it.',
-  approvePasskey: 'Approve adding the new passkey as a signer.',
-  passkeyAdded: 'Passkey added.',
-  // otto/mamoru#613 (spec 018 RC-08): what the account says of it, once read again: not counted yet, or it signs in and approves.
-  passkeyAddedPending: 'Passkey added. Mamoru cannot approve with it yet.',
-  passkeyAddedLive: 'Passkey added. It signs in and approves, like your first one.',
+  // otto/mamoru#613 (spec 018 RC-08): what the account says of a passkey just added, once read again: not counted yet.
+  passkeyAddedPending: 'Mamoru cannot approve with it yet.',
   passkeyPending: 'Second passkey',
   passkeyPendingState: "Added · can't approve in Mamoru yet",
   passkeyPendingOn: (networks: string) => `Added · can't approve on ${networks} yet`,
-  passkeyNotKept: 'The new passkey is on your account. One more step so Mamoru keeps its details: tap below.',
-  finishPasskey: 'Finish adding passkey',
   recovery: 'Recovery',
   // The wait is the account's own module's; with none on yet, the number comes with what the passkey approves.
   recoverySub: (days: number | null) => `Gets you back in if you lose every way to sign. Every recovery ${days === null ? 'has a wait' : `waits ${days} days`}, and any passkey or signer can cancel it.`,
@@ -150,24 +144,13 @@ export const securityCopy = {
   // Steps.
   readingAccount: 'Reading your account',
   loadingCode: 'Loading',
-  waitingWallet: 'Waiting for your wallet',
-  // otto/mamoru#593: a wallet connected over WalletConnect (a phone) signs in its own app.
-  waitingWalletApp: 'Approve in your wallet app',
   preparing: 'Preparing',
   changed: 'Your account changed. Look at it again before you approve.',
-  approveAdd: (who: string) => `Approve adding ${who} as a signer.`,
-  // otto/mamoru#508: the same signer on the account's Safes on other networks, one approval each.
-  approveFollow: (who: string, network: string) => `Approve adding ${who} as a signer on ${network} too.`,
-  followed: (network: string) => `Approved on ${network}.`,
-  followFailed: 'Signer added on Base. Mamoru could not check your other networks just now. Try again.',
+  // otto/mamoru#508: the signer change on the account's Safes on other networks.
   followUnread: 'Mamoru could not check your other networks just now. Try again.',
-  // Same text as lib/account-security.ts FOLLOW_PENDING (kept apart so this file does not load that one).
-  followPending: 'Adding your signer on another network is not confirmed yet. Check again in a few minutes.',
   approveCancel: 'Approve cancelling the recovery.',
   approve: 'Approve with passkey',
   waitingPasskey: 'Waiting for passkey',
-  added: 'Signer added.',
-  walletCancelled: 'Cancelled in your wallet.',
   // Unknown.
   notDeployed: 'Your account is not on chain yet. Its security shows after your first deposit.',
   notRead: 'Could not read your account just now.',
@@ -216,6 +199,16 @@ export function useAccountSecurity(accountKey: string | undefined, passkeyBackup
   }, [accountKey, q.data, q.isError, passkeyBackup, address])
   const facts = useMemo(() => recoveryFacts(q.data), [q.data])
   return { sec, facts, failed: q.isError, pending: !!accountKey && q.isPending, refetch: q.refetch }
+}
+
+/** otto/mamoru#675: the account's other networks and what each needs of the last signer change, read beside the account. */
+export function useSignerNetworks(accountKey: string, enabled: boolean) {
+  const api = useApi()
+  return useQuery({ queryKey: queryKeys.signerNetworks(accountKey), queryFn: () => api.signerNetworks(accountKey), enabled: enabled && !!accountKey, staleTime: 60_000, retry: 1 })
+}
+/** After a change of its signers: everything that shows them is read again. */
+export function readSignersAgain(qc: ReturnType<typeof useQueryClient>, accountKey: string): void {
+  for (const queryKey of [queryKeys.guardianStatus(accountKey), queryKeys.signerNetworks(accountKey), queryKeys.session]) void qc.invalidateQueries({ queryKey })
 }
 
 // ---- the gauge -------------------------------------------------------------------------------------------------------
@@ -283,53 +276,29 @@ export function SecurityNotice({ sec, onOpen, act = true }: { sec: Known; onOpen
   )
 }
 
-/** The networks an account can have a Safe on, as the Security screens name them. */
-export const networkName = (chainId: number): string => (chainId === 1 ? 'Ethereum' : chainId === 143 ? 'Monad' : 'Base')
-
 /** otto/mamoru#613 (RC-08): what the panel says of a second passkey not counted yet: on which networks it is missing, when that is known. */
 export function passkeyPendingText(partial: Extract<AccountSecurity, { known: true }>['partial']): string {
   const missing = [...new Set((partial ?? []).flatMap((p) => p.missing))]
-  return missing.length ? securityCopy.passkeyPendingOn(missing.map(networkName).join(' and ')) : securityCopy.passkeyPendingState
+  return missing.length ? securityCopy.passkeyPendingOn(networkList(missing)) : securityCopy.passkeyPendingState
 }
 
 /**
- * The end of adding the passkey that is the owner `added`, in the words of what the account says of that owner: it signs in
- * and approves, or not yet. Only a read made after the add lists it; until one does (the read from before, or one that
- * failed) neither is said. A second signer of the account may be another one, a wallet for example.
+ * Beside the end of an add: what the account says of the passkey that was added, when Mamoru cannot approve with it yet. Only of
+ * that one: a second signer of the account may be another, a wallet for example.
  */
-export function passkeyAddedFlow<F extends { kind: string }>(flow: F, sec: { signingOwners: string[]; unusableOwners: string[] }): F {
-  const { text, added } = flow as { text?: string; added?: string }
-  if (!added || flow.kind !== 'done' || text !== securityCopy.passkeyAdded) return flow
-  const owner = added.toLowerCase()
-  if (sec.signingOwners.includes(owner)) return { ...flow, text: securityCopy.passkeyAddedLive }
-  return sec.unusableOwners.includes(owner) ? { ...flow, text: securityCopy.passkeyAddedPending } : flow
-}
+export const addedNotYet = (run: Pick<SignerRun, 'op' | 'kind' | 'who'>, sec: Pick<Known, 'unusableOwners'>): string | undefined =>
+  run.op === 'add' && run.kind === 'passkey' && run.who && sec.unusableOwners.includes(run.who.toLowerCase()) ? securityCopy.passkeyAddedPending : undefined
 
 // ---- the panel -------------------------------------------------------------------------------------------------------
 
-/** What the signer step goes back to once no network is behind: what it offers, or the new passkey a refused add left. Without it, this panel added a signer. */
-type After = 'offer' | SecondPasskey
 type Flow =
-  | { kind: 'idle'; said?: string }
+  | { kind: 'idle' }
   | { kind: 'busy'; what: string }
-  | { kind: 'ready'; ready: ReadyAdd }
-  | { kind: 'follow-ready'; follow: ReadyFollow; after?: After }
-  | { kind: 'created'; created: CreatedPasskey }
   | { kind: 'cancel-ready'; prepared: ReadyCancel }
   | { kind: 'guardian-ready'; ready: ReadyGuardian }
-  | { kind: 'unrecorded'; second: Pick<SecondPasskey, 'credentialId' | 'x' | 'y'>; error?: string }
-  | { kind: 'done'; text: string; added?: string }
-  // `follow`: the signer is on Base, and another network of the account is still to be asked.
-  /** `follow`: another network of the account is behind, or could not be asked. */
-  | { kind: 'error'; text: string; follow?: true; after?: After }
-type Run = { item: 'signer' | 'backup' | 'cancel' | 'file' | 'safe' | 'team'; flow: Flow }
-
-const walletError = (e: unknown) => {
-  const err = e as { code?: number; cause?: { code?: number }; message?: string }
-  // WalletConnect wallets answer a refusal with their own code (5000 "User rejected"), not EIP-1193's 4001.
-  const refused = err?.code === 4001 || err?.cause?.code === 4001 || err?.code === 5000 || /user rejected/i.test(err?.message ?? '')
-  return refused ? securityCopy.walletCancelled : errorText(e)
-}
+  | { kind: 'done'; text: string }
+  | { kind: 'error'; text: string }
+type Run = { item: 'backup' | 'cancel' | 'file' | 'safe' | 'team'; flow: Flow }
 
 const whenOf = (unixSeconds: string) => {
   const ms = Number(unixSeconds) * 1000
@@ -362,7 +331,7 @@ function Step({ id, title, done, lifts, sub, back, children }: { id: SecurityIte
           <span className="ink-to">{lifts}</span>
         ) : null}
       </div>
-      <p className="ink-sub">{sub}</p>
+      {sub ? <p className="ink-sub">{sub}</p> : null}
       {children}
     </section>
   )
@@ -371,7 +340,6 @@ function Step({ id, title, done, lifts, sub, back, children }: { id: SecurityIte
 function FlowLine({ flow }: { flow: Flow }) {
   if (flow.kind === 'busy') return <Waiting>{flow.what}</Waiting>
   if (flow.kind === 'done') return <p className="m-0" role="status">{flow.text}</p>
-  if (flow.kind === 'idle' && flow.said) return <p className="m-0" role="status">{flow.said}</p>
   if (flow.kind === 'error')
     return (
       <p className="ink-err" role="alert">
@@ -380,9 +348,6 @@ function FlowLine({ flow }: { flow: Flow }) {
     )
   return null
 }
-
-/** No answer about the other networks by then is a failed look, with its retry: the step does not wait for ever. */
-const FOLLOW_LIMIT_MS = 30_000
 
 const onBeta = () => typeof location !== 'undefined' && location.hostname === 'beta.mamoru.lol'
 
@@ -494,6 +459,8 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
     now.current = { waitingId, canAdd, on: facts.on, offered }
   })
   const busy = run?.flow.kind === 'busy'
+  // What the account says now may be from before the last change of it.
+  const reading = useIsFetching({ queryKey: queryKeys.guardianStatus(accountKey) }) > 0
   const credential = storedCredential(accountKey)
   const can = act && !!address && !busy
   // Every action but the backup tick is approved by the account's passkey: without its credential on this device, none starts.
@@ -524,9 +491,9 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
       } else setRun({ item, flow: { kind: 'error', text: err(e) } })
     }
   }
-  const finished = (text: string, added?: string): Flow => {
+  const finished = (text: string): Flow => {
     onChanged()
-    return { kind: 'done', text, ...(added ? { added } : {}) }
+    return { kind: 'done', text }
   }
 
   const [addedOver, setAddedOver] = useState<string | null>(null)
@@ -536,166 +503,25 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
     return finished(text)
   }
 
-  // otto/mamoru#508: what another network of the account still needs for the signer on Base. Kept apart from the step on screen:
-  // a tap on another item, or a step of it that ends later, does not lose it.
-  const [behind, setBehind] = useState<Flow | null>(null)
-  // Two asks can be on their way at once: only the newest one says what is behind.
-  const asks = useRef(0)
-  /** A network known to be behind, or a step after it that failed: kept with what it goes back to, and it answers any look on its way. */
-  const heldBack = (text: string, after?: After): Flow => {
-    asks.current++
-    looked.current = true
-    setLookedDone(true)
-    const flow: Flow = { kind: 'error', text, follow: true, ...(after ? { after } : {}) }
-    setBehind(flow)
-    return flow
+  // otto/mamoru#675: the signer change under way (lib/signer-run.ts). It is not this panel's: it goes on while the panel is closed.
+  const key = address ? runKey(accountKey, address) : ''
+  const signing = useSignerRun(key)
+  const networks = useSignerNetworks(accountKey, act && !!address)
+  const deps: RunDeps | null = mod && address ? { api, lib: mod, accountKey, home: address, credential, beta: onBeta(), changed: onChanged } : null
+  const addWallet = (w: InjectedWallet) => begin(() => Promise.resolve(w.provider))
+  // otto/mamoru#593: no injected wallet (a phone): the WalletConnect picker.
+  const addWalletConnect = (projectId: string) => begin(() => connectWithWalletConnect(projectId))
+  const addPasskey = () => begin('passkey')
+  const begin = (how: Parameters<typeof startAdd>[1]) => {
+    if (deps) startAdd(deps, how, networks.data)
+    // The button that was tapped is gone: the reader's place is the step.
+    requestAnimationFrame(() => root.current?.querySelector<HTMLElement>('[data-step-title]')?.focus({ preventScroll: true }))
   }
-  /** An add the Worker refused because another network is behind: that one first, with its own way on. */
-  const orBehind = async (after: After, fn: () => Promise<Flow>): Promise<Flow> => {
-    try {
-      return await fn()
-    } catch (e) {
-      if (!(e instanceof ApiRequestError && (e.code === 'BACKUP_FOLLOWERS_BEHIND' || e.code === 'BACKUP_FOLLOW_PENDING'))) throw e
-      const flow = heldBack(e.message, after)
-      onChanged()
-      return flow
-    }
-  }
-
-  const addWallet = (w: InjectedWallet) => mod && address && step('signer', securityCopy.waitingWallet, () => orBehind('offer', async () => ({ kind: 'ready', ready: await mod.prepareWalletAdd(api, accountKey, address, w.provider) })), walletError)
-  // otto/mamoru#593: no injected wallet (a phone): the WalletConnect picker, then the same challenge and add as above.
-  const addWalletConnect = (projectId: string) =>
-    mod &&
-    address &&
-    step(
-      'signer',
-      securityCopy.waitingWalletApp,
-      (live) =>
-        orBehind('offer', async () => {
-          const provider = await connectWithWalletConnect(projectId)
-          // Closed, or another account, while the picker was up: no challenge is asked for it.
-          if (!live()) return { kind: 'idle' }
-          return { kind: 'ready', ready: await mod.prepareWalletAdd(api, accountKey, address, provider) }
-        }),
-      walletError,
-    )
-  const addPasskey = (): unknown =>
-    mod && address && step('signer', securityCopy.creatingPasskey, async () => ({ kind: 'created', created: await mod.createSecondPasskey(api, accountKey, address, onBeta()) }), errorText, addPasskey)
-  const confirmPasskey = (created: CreatedPasskey): unknown =>
-    mod &&
-    address &&
-    step('signer', securityCopy.waitingPasskey, () => orBehind(created.second, async () => ({ kind: 'ready', ready: await mod.prepareSecondPasskeyAdd(api, accountKey, address, created) })), errorText, () => confirmPasskey(created), { kind: 'created', created })
-  const approve = (ready: ReadyAdd): unknown =>
-    mod &&
-    address &&
-    step(
-      'signer',
-      securityCopy.waitingPasskey,
-      () =>
-        orBehind(ready.second ?? 'offer', async () => {
-          await mod.approveAdd(api, accountKey, address, ready, credential)
-          if (ready.kind === 'passkey' && ready.second) {
-            let added: string
-            try {
-              added = await mod.recordSecondPasskey(api, accountKey, ready.second)
-            } catch {
-              // On the Safe already: kept in this panel so the owner can finish with one tap (it counts once recorded).
-              return { kind: 'unrecorded', second: ready.second }
-            }
-            return followOrDone(mod, address, securityCopy.passkeyAdded, added)
-          }
-          return followOrDone(mod, address, securityCopy.added)
-        }),
-      errorText,
-      () => approve(ready),
-      { kind: 'ready', ready },
-    )
-  /**
-   * otto/mamoru#508: after Base, the same signer on each other Safe of the account (one passkey approval each, its own
-   * tap). Done only when none is left; a network that fails says so and keeps a way to try again.
-   */
-  const askFollow = async (m: Lib, home: Address, after?: After): Promise<Flow | null> => {
-    const ask = ++asks.current
-    // Any ask answers the one the panel makes when it opens.
-    looked.current = true
-    const back = after ? { after } : {}
-    let flow: Flow | null
-    try {
-      const next = await Promise.race([m.nextFollow(api, accountKey, home), new Promise<never>((_, no) => setTimeout(() => no(new Error('no answer')), FOLLOW_LIMIT_MS))])
-      flow = next ? { kind: 'follow-ready', follow: next, ...back } : null
-    } catch (e) {
-      flow = { kind: 'error', text: e instanceof Error && e.message === securityCopy.followPending ? securityCopy.followPending : after ? securityCopy.followUnread : securityCopy.followFailed, follow: true, ...back }
-    }
-    if (asks.current === ask) {
-      setBehind(flow)
-      setLookedDone(true)
-    }
-    return flow
-  }
-  const followOrDone = async (m: Lib, home: Address, doneText: string = securityCopy.added, added?: string): Promise<Flow> => {
-    const left = await askFollow(m, home)
-    if (left?.kind === 'error') onChanged()
-    return left ?? finished(doneText, added)
-  }
-  /** Nothing is left on any network: back to what the step was at, with a new challenge for a passkey that was left waiting. */
-  const backTo = async (m: Lib, after: After, said?: string): Promise<Flow> => {
-    if (after === 'offer') return { kind: 'idle', ...(said ? { said } : {}) }
-    try {
-      return { kind: 'created', created: await m.challengeAgain(api, accountKey, after) }
-    } catch (e) {
-      return heldBack(errorText(e), after)
-    }
-  }
-  const approveTheFollow = (f: ReadyFollow, after?: After): unknown =>
-    mod &&
-    address &&
-    step(
-      'signer',
-      securityCopy.waitingPasskey,
-      async () => {
-        try {
-          await mod.approveFollow(api, accountKey, address, f, credential)
-        } catch (e) {
-          if (passkeyProblemOf(e)) throw e
-          return heldBack(errorText(e), after)
-        }
-        if (!after) return followOrDone(mod, address)
-        const left = await askFollow(mod, address, after)
-        onChanged()
-        return left ?? backTo(mod, after, securityCopy.followed(f.network))
-      },
-      errorText,
-      () => approveTheFollow(f, after),
-      { kind: 'follow-ready', follow: f, ...(after ? { after } : {}) },
-    )
-  // With nothing added by this panel and nothing left to do, the step goes back to what it offers: it does not say "added".
-  const checkFollow = (after?: After) => mod && address && step('signer', securityCopy.preparing, async () => (after ? ((await askFollow(mod, address, after)) ?? backTo(mod, after)) : followOrDone(mod, address)))
-  // otto/mamoru#508: an account whose signer is on Base and not yet on another network (an approval left, a network that
-  // failed) sees that approval when the panel opens, or that it could not be asked. Asked once per open.
-  const looked = useRef(false)
-  // Until that look ends no other signer is offered: the approval it may bring would take the place of the buttons.
-  const [lookedDone, setLookedDone] = useState(false)
+  // Until the other networks were read no other signer is offered to an account that has one: the Worker takes none while a
+  // network waits for the last one, and that one goes on here by itself.
   const looks = (sec.secondSigner || !!sec.partial) && !!address && act && !!credential
-  // An add on its way asks by itself once it is on Base.
-  const adding = run?.item === 'signer' && ['busy', 'ready', 'created', 'unrecorded'].includes(run.flow.kind)
-  const looking = looks && !lookedDone
-  useEffect(() => {
-    if (looked.current || !looks || !mod || !address || adding) return
-    void askFollow(mod, address, 'offer')
-  }, [looks, mod, address, adding])
-  const record = (second: Pick<SecondPasskey, 'credentialId' | 'x' | 'y'>): unknown =>
-    mod &&
-    address &&
-    step('signer', securityCopy.preparing, async () => {
-      let added: string
-      try {
-        added = await mod.recordSecondPasskey(api, accountKey, second)
-      } catch (e) {
-        // Still on the Safe and still kept on this device: the button stays, with what went wrong.
-        return { kind: 'unrecorded', second, error: errorText(e) }
-      }
-      return followOrDone(mod, address, securityCopy.passkeyAdded, added)
-    })
+  const unread = networks.isError || !!networks.data?.networks.some((n) => n.state === 'unread' || n.state === 'diverged')
+  const looking = looks && !networks.data && !networks.isError
   const setBackup = async (done: boolean) => {
     setBackupBusy(true)
     setBackupError(null)
@@ -841,17 +667,9 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
     )
 
   // A new passkey created on this device, on the Safe now, that the Worker has not recorded (a write that failed, then a
-  // reload): the panel offers to finish it.
-  const pending = mod?.pendingPasskeys(accountKey).find((p) => sec.unusableOwners.includes(p.proxy.toLowerCase()))
-  const stranded: Extract<Flow, { kind: 'unrecorded' }> | null = pending ? { kind: 'unrecorded', second: pending } : null
-  const flowOf = (item: Run['item']): Flow => {
-    const own: Flow = run?.item === item ? run.flow : { kind: 'idle' }
-    if (item !== 'signer') return own
-    // Nothing under way: a passkey left to record first (recording asks the other networks too), then what another network needs.
-    if (own.kind === 'idle') return stranded ?? behind ?? own
-    if (own.kind !== 'error' || own.follow) return own
-    return stranded ? { ...stranded, error: own.text } : (behind ?? own)
-  }
+  // reload): the panel finishes it.
+  const pending = mod?.pendingPasskeys(accountKey).find((p) => sec.unusableOwners.includes(p.proxy.toLowerCase())) ?? null
+  const flowOf = (item: Run['item']): Flow => (run?.item === item ? run.flow : { kind: 'idle' })
   const fileFlow = flowOf('file')
   const safeFlow = flowOf('safe')
   const teamFlow = flowOf('team')
@@ -860,7 +678,6 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
   const guardianFlow = [teamFlow, safeFlow, fileFlow].find((f) => f.kind !== 'idle' && (f.kind !== 'guardian-ready' || (canAdd && (f !== teamFlow || offered === f.ready.guardian.toLowerCase())))) ?? ({ kind: 'idle' } as Flow)
   // Added, and the account not read again yet: nothing else is started from a list without it.
   const settling = guardianFlow.kind === 'done' && addedOver === facts.on.join()
-  const signerFlow = passkeyAddedFlow(flowOf('signer'), sec)
   // Of the recovery it was started for, and of no other that takes its place on screen: neither its approval nor its "cancelled".
   const cancelFlow: Flow = cancelOf === waitingId ? flowOf('cancel') : { kind: 'idle' }
   // A prompt that was closed is about what was on screen then, and does not come back with it.
@@ -878,11 +695,19 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
   const dialog = <PasskeyProblemDialog problem={shownProblem?.problem ?? null} onClose={() => setProblem(null)} {...(shownProblem?.retry ? { onRetry: shownProblem.retry } : {})} />
 
   // ---- which step is in view: the first still open, then the next one a moment after a step is done.
-  const [at, setAt] = useState<SecurityItem['id']>(first ?? nextStep(sec))
+  const [at, setAt] = useState<SecurityItem['id']>(first ?? (signing ? 'second-signer' : nextStep(sec)))
   const [back, setBack] = useState(false)
   const root = useRef<HTMLDivElement>(null)
+  // What was left half way goes on where it was, and the panel opens on it: once, before the reader picks a step.
+  const picked = useRef(!!first)
+  useEffect(() => {
+    if (!networks.data || networks.isFetching) return
+    knowNetworks(key, networks.data)
+    if (!signing && deps && act && credential && oneSignature && !fixed && resumeRun(deps, networks.data, pending) && !picked.current) setAt('second-signer')
+  }, [networks.data, networks.isFetching, signing, !!deps, pending?.proxy])
   const goTo = (id: SecurityItem['id']) => {
     leaving.current = false
+    picked.current = true
     setBack(SECURITY_STEPS.indexOf(id) < SECURITY_STEPS.indexOf(at))
     setAt(id)
   }
@@ -890,7 +715,8 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
   const seenDone = useRef(doneKey)
   // The step just done, until its own work ends (its signer on another network still to approve, a passkey to finish).
   const leaving = useRef(false)
-  const openWork = run !== null && run.flow.kind !== 'idle' && run.flow.kind !== 'done'
+  // The end of a signer change stays on screen too: the next step is one tap under it.
+  const openWork = (run !== null && run.flow.kind !== 'idle' && run.flow.kind !== 'done') || (at === 'second-signer' && !!signing)
   const fixed = sec.reason === 'held-by-others' || sec.reason === 'unknown-module' || !!sec.recoveryWaiting
   useEffect(() => {
     if (seenDone.current !== doneKey) {
@@ -997,14 +823,6 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
       </button>
     </div>
   )
-  // The same signer on another network of the account: one approval each, whether it counts already or not.
-  const follow = signerFlow.kind === 'follow-ready' ? (
-    <>
-      <p>{securityCopy.approveFollow(shortAddress(signerFlow.follow.prepared.backup), signerFlow.follow.network)}</p>
-      {approveButton(() => approveTheFollow(signerFlow.follow, signerFlow.after), 'security-follow-approve')}
-    </>
-  ) : null
-
   const detail = held ? (
     <section className="ink-step" data-testid="security-held">
       <h3 tabIndex={-1} data-step-title="">
@@ -1046,89 +864,80 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
   ) : at === 'passkey' ? (
     <Step key={at} id={at} back={back} title={securityCopy.passkey} done={!missing} sub={securityCopy.passkeySub} />
   ) : at === 'second-signer' ? (
-    <Step key={at} id={at} back={back} title={securityCopy.signer} done={sec.secondSigner} lifts={lifts} sub={sec.secondSigner ? securityCopy.signerDone : securityCopy.signerMissing}>
-      {!sec.secondSigner && sec.unusable > 0 ? (
-        <p className="ink-note" data-testid="security-passkey-pending">
-          {securityCopy.passkeyPending}: {passkeyPendingText(sec.partial)}
-        </p>
-      ) : null}
-      <div className="ink-flow">
-        {signerFlow.kind === 'error' && signerFlow.follow ? (
-          // Before any other signer: the Worker takes no new one while a network of the account is behind.
-          <div className="ink-acts">
-            <button type="button" className="ink-alt" disabled={!can || !mod} onClick={() => void checkFollow(signerFlow.after)} data-testid="security-follow-retry">
-              {securityCopy.retry}
-            </button>
-          </div>
-        ) : follow ? (
-          follow
-        ) : !oneSignature ? (
-          sec.secondSigner ? null : (
-            <p className="ink-note" data-testid="security-threshold-off">
-              {securityCopy.thresholdOff}
-            </p>
-          )
-        ) : signerFlow.kind === 'ready' ? (
-          <>
-            <p>{signerFlow.ready.kind === 'passkey' ? securityCopy.approvePasskey : securityCopy.approveAdd(shortAddress(signerFlow.ready.backup))}</p>
-            {approveButton(() => approve(signerFlow.ready), 'security-approve')}
-          </>
-        ) : signerFlow.kind === 'unrecorded' ? (
-          <>
-            <p>{securityCopy.passkeyNotKept}</p>
-            {signerFlow.error ? (
-              <p className="ink-err" role="alert">
-                {signerFlow.error}
-              </p>
-            ) : null}
-            <div className="ink-acts">
-              <button type="button" className="ink-act" disabled={!can || !mod} onClick={() => void record(signerFlow.second)} data-testid="security-record-passkey">
-                {securityCopy.finishPasskey}
-              </button>
-            </div>
-          </>
-        ) : signerFlow.kind === 'created' ? (
-          <>
-            <p>{securityCopy.confirmPasskeyBody}</p>
-            <div className="ink-acts">
-              <button type="button" className="ink-act" disabled={!canApprove} onClick={() => void confirmPasskey(signerFlow.created)} data-testid="security-confirm-passkey">
-                {securityCopy.confirmPasskey}
-              </button>
-            </div>
-          </>
-        ) : signerFlow.kind === 'done' || signerFlow.kind === 'busy' ? null : looking ? (
-          <Waiting>{securityCopy.readingAccount}</Waiting>
-        ) : (
-          <>
-            {sec.secondSigner && (wallets.length || !sec.unusable) ? (
-              <p className="ink-note" data-testid="security-another-signer">
-                {securityCopy.signerMore}
-              </p>
-            ) : null}
-            <div className="ink-acts">
-              {/* With no wallet to add on this browser, the passkey leads. */}
-              {wallets.map((c, i) =>
-                c.kind === 'walletconnect' ? (
-                  <button key="walletconnect" type="button" className={i ? 'ink-alt' : 'ink-act'} disabled={!canApprove} onClick={() => void addWalletConnect(c.projectId)} data-testid="security-add-wallet">
-                    {securityCopy.addWallet}
-                  </button>
-                ) : (
-                  <button key={c.wallet.id} type="button" className={i ? 'ink-alt' : 'ink-act'} disabled={!canApprove} onClick={() => void addWallet(c.wallet)} data-testid="security-add-wallet">
-                    {wallets.length === 1 ? securityCopy.addWallet : securityCopy.addWalletNamed(c.wallet.name)}
-                  </button>
-                ),
-              )}
-              {sec.unusable > 0 ? null : (
-                <button type="button" className={wallets.length ? 'ink-alt' : 'ink-act'} disabled={!canApprove} onClick={() => void addPasskey()} data-testid="security-add-passkey">
-                  {securityCopy.addPasskey}
+    <Step key={at} id={at} back={back} title={signing ? runTitle(signing) : securityCopy.signer} done={sec.secondSigner && (!signing || signing.at === 'end')} lifts={lifts} sub={signing ? null : sec.secondSigner ? securityCopy.signerDone : securityCopy.signerMissing}>
+      {signing ? (
+        <>
+          <ApprovalSteps run={signing} credential={credential} can={canApprove} act="ink-act" onPress={() => deps && press(deps)} also={reading ? undefined : addedNotYet(signing, sec)} />
+          {signing.at === 'end' && !isDone(sec, nextStep(sec)) && nextStep(sec) !== at ? (
+            <div className="ink-flow">
+              <div className="ink-acts">
+                <button type="button" className="ink-alt" onClick={() => goTo(nextStep(sec))} data-testid="security-next-step">
+                  {securityCopy.nextStep(stepTitle[nextStep(sec)])}
                 </button>
-              )}
+              </div>
             </div>
-          </>
-        )}
-        {oneSignature && !looking && wallets.length === 0 && signerFlow.kind === 'idle' ? <p className="ink-note">{sec.unusable > 0 ? securityCopy.noWalletOnly : securityCopy.noWallet}</p> : null}
-        <FlowLine flow={signerFlow} />
-      </div>
+          ) : null}
+        </>
+      ) : (
+        <>
+          {!sec.secondSigner && sec.unusable > 0 ? (
+            <p className="ink-note" data-testid="security-passkey-pending">
+              {securityCopy.passkeyPending}: {passkeyPendingText(sec.partial)}
+            </p>
+          ) : null}
+          <div className="ink-flow">
+            {looks && unread ? (
+              // Before any other signer: the Worker takes no new one while a network of the account is behind.
+              <>
+                <p className="ink-err" role="alert">
+                  {securityCopy.followUnread}
+                </p>
+                <div className="ink-acts">
+                  <button type="button" className="ink-alt" disabled={!can || networks.isFetching} onClick={() => void networks.refetch()} data-testid="security-follow-retry">
+                    {securityCopy.retry}
+                  </button>
+                </div>
+              </>
+            ) : !oneSignature ? (
+              sec.secondSigner ? null : (
+                <p className="ink-note" data-testid="security-threshold-off">
+                  {securityCopy.thresholdOff}
+                </p>
+              )
+            ) : looking ? (
+              <Waiting>{securityCopy.readingAccount}</Waiting>
+            ) : (
+              <>
+                {sec.secondSigner && (wallets.length || !sec.unusable) ? (
+                  <p className="ink-note" data-testid="security-another-signer">
+                    {securityCopy.signerMore}
+                  </p>
+                ) : null}
+                <div className="ink-acts">
+                  {/* With no wallet to add on this browser, the passkey leads. */}
+                  {wallets.map((c, i) =>
+                    c.kind === 'walletconnect' ? (
+                      <button key="walletconnect" type="button" className={i ? 'ink-alt' : 'ink-act'} disabled={!canApprove} onClick={() => addWalletConnect(c.projectId)} data-testid="security-add-wallet">
+                        {securityCopy.addWallet}
+                      </button>
+                    ) : (
+                      <button key={c.wallet.id} type="button" className={i ? 'ink-alt' : 'ink-act'} disabled={!canApprove} onClick={() => addWallet(c.wallet)} data-testid="security-add-wallet">
+                        {wallets.length === 1 ? securityCopy.addWallet : securityCopy.addWalletNamed(c.wallet.name)}
+                      </button>
+                    ),
+                  )}
+                  {sec.unusable > 0 ? null : (
+                    <button type="button" className={wallets.length ? 'ink-alt' : 'ink-act'} disabled={!canApprove} onClick={addPasskey} data-testid="security-add-passkey">
+                      {securityCopy.addPasskey}
+                    </button>
+                  )}
+                </div>
+                {wallets.length === 0 ? <p className="ink-note">{sec.unusable > 0 ? securityCopy.noWalletOnly : securityCopy.noWallet}</p> : null}
+              </>
+            )}
+          </div>
+        </>
+      )}
     </Step>
   ) : at === 'recovery-file' ? (
     <Step key={at} id={at} back={back} title={securityCopy.recovery} done={sec.recoveryFile} lifts={canAdd ? lifts : undefined} sub={securityCopy.recoverySub(guardianFlow.kind === 'guardian-ready' ? daysOf(guardianFlow.ready.waitSeconds) : shownWait)}>
@@ -1261,9 +1070,9 @@ export function SecurityPanelBody({ sec, facts, accountKey, address, act, wallet
       </div>
       <footer className="ink-foot">
         <span>{securityCopy.foot}</span>
-        {onClose ? (
+        {onClose && !(at === 'second-signer' && signing && signing.at !== 'end') ? (
           <button type="button" className="ink-lk" onClick={onClose} data-testid="security-not-now">
-            {complete && !sec.recoveryWaiting ? securityCopy.done : securityCopy.notNow}
+            {(complete && !sec.recoveryWaiting) || (at === 'second-signer' && signing?.at === 'end') ? securityCopy.done : securityCopy.notNow}
           </button>
         ) : null}
       </footer>
@@ -1281,14 +1090,15 @@ export function SecurityPanelHost({ accountKey, address, passkeyBackup, readOnly
   const wallets = useInjectedWallets()
   const walletConnect = useWalletConnectId()
   const read = useAccountSecurity(open ? accountKey : undefined, passkeyBackup, address)
+  // Beside it, so an add's steps are known when it is tapped (the body reads the same answer).
+  useSignerNetworks(accountKey, open && !readOnly && !!address)
+  const key = address ? runKey(accountKey, address) : ''
+  useLayoutEffect(() => (open ? openRun(key) : leaveRun(key)), [open, key])
   // otto/mamoru#632: the body mounts once the code its buttons run is here, so none is drawn off to wake up by itself. An /ops view
   // has no action to wait for.
   const code = useSigningCode(open && !readOnly)
   const sec = read.sec
-  const changed = () => {
-    void qc.invalidateQueries({ queryKey: queryKeys.guardianStatus(accountKey) })
-    void qc.invalidateQueries({ queryKey: queryKeys.session })
-  }
+  const changed = () => readSignersAgain(qc, accountKey)
   return (
     <Modal open={open} onClose={closeSecurityPanel} title={securityCopy.title} sheet={sec?.known === true}>
       {sec?.known && !readOnly && !code.ready ? (
