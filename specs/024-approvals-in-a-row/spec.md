@@ -26,7 +26,7 @@ the same owner, at the nonce that Safe has now. Such a transaction uses that Saf
 2. Approve on Base, then approve on Monad (and Ethereum), with no network wait between them. Each has its own button: a phone
    opens the passkey prompt only from a tap. Nothing is sent until the last one is signed, so a person who stops half way has
    changed nothing.
-3. One wait for all of them, with the network of now on its line. It can be left: the change goes on, and the panel shows where
+3. One wait for all of them, on a last line of its own ("Base and Monad confirm it"), in the list from the start. It can be left: the change goes on, and the panel shows where
    it is when it is opened again.
 
 | One add on Base and Monad | Before | Now |
@@ -98,6 +98,9 @@ own send: it says "Mamoru is sending it to Monad", and after a time "Mamoru is c
   answer (it has the change, or it has no Safe) takes it off.
 - **AR-19.** A send of the Worker that the operator does not answer keeps the hold as `sent`, is in the log as not answered, and is
   not sent again while the operator may have it (#675, FOLLOW_AGAIN_MS).
+- **AR-20.** An approval that was given keeps its tick: black once given, green once its network has the change. Its line is of now
+  again only when that network needs another approval, with the reason. While nothing is asked, what goes on (or did not
+  confirm yet) is said on the last line, which is done only when every network has the change.
 
 ## Threats
 

@@ -1,9 +1,10 @@
 // otto/mamoru#675: the steps of adding a signer or removing one, all of them from the start: what is done, the one of now with
-// its one button and which passkey it asks for (the phone's prompt looks the same for both), the network that confirms, and what
-// comes next. The run is lib/signer-run.ts; the Security panel and the signers list draw it with this.
+// its one button and which passkey it asks for (the phone's prompt looks the same for both), and what comes next. The wait for
+// the networks is the last line (#676): an approval that was given keeps its tick, and its line is of now again only when its
+// network needs another one. The run is lib/signer-run.ts; the Security panel and the signers list draw it with this.
 import { useEffect, useRef } from 'react'
 import { shortAddress } from '../lib/passkey.ts'
-import { BASE, givenFor, isBusy, networkList, networkName, type SignerRun } from '../lib/signer-run.ts'
+import { BASE, givenFor, isApproved, isBusy, networkList, networkName, type SignerRun } from '../lib/signer-run.ts'
 import '../approval-steps.css'
 
 export const stepsCopy = {
@@ -13,6 +14,7 @@ export const stepsCopy = {
   create: { passkey: 'Create the new passkey', wallet: 'Connect your wallet' },
   confirm: { passkey: 'Confirm it', wallet: 'Confirm it in your wallet' },
   approve: (network: string) => `Approve on ${network}`,
+  networks: (on: string, one: boolean) => `${on} ${one ? 'confirms' : 'confirm'} it`,
   // The line of now: what to do, and with which passkey.
   createHint: { passkey: 'Your device asks where to save it.', wallet: 'Choose the account to add.' },
   confirmHint: { passkey: 'Use your new passkey.', wallet: 'Sign the message. It moves no funds.' },
@@ -26,7 +28,7 @@ export const stepsCopy = {
   // The last approval was given and Mamoru has it: the rest needs nobody, with this open or closed.
   confirmingLast: (network: string) => `${network} is confirming it. You can close this.`,
   // Spec 024: every approval was given with the one on Base, and Mamoru sends the others once Base has the change.
-  confirmingBase: (rest: string) => `Base is confirming it, then Mamoru sends it to ${rest}. Nothing else to approve.`,
+  confirmingBase: (rest: string) => `Base first, then ${rest}. Nothing else to approve.`,
   sending: (network: string) => `Mamoru is sending it to ${network}. Nothing to approve.`,
   // It went out, and nobody said that it arrived.
   arriving: (network: string) => `Mamoru is checking whether it reached ${network}.`,
@@ -54,7 +56,7 @@ function hintOf(run: SignerRun, credential: string | undefined): string {
     if (!run.unsure && run.known && run.at === BASE && rest.length && rest.every((c) => givenFor(run, c))) return stepsCopy.confirmingBase(networkList(rest))
     return (run.unsure ? stepsCopy.arriving : canClose(run) ? stepsCopy.confirmingLast : givenFor(run, run.at as number) ? stepsCopy.sending : stepsCopy.confirming)(network)
   }
-  if (run.doing === 'ready') return run.work.do === 'record' ? stepsCopy.saving : stepsCopy.preparing
+  if (run.doing === 'ready') return run.work.do === 'record' ? stepsCopy.saving : isApproved(run, run.at as number) ? stepsCopy.checking : stepsCopy.preparing
   const p = run.work.do === 'add' || (run.work.do === 'remove' && run.work.ready.kind === 'owner') ? run.work.ready.prepared : run.work.do === 'follow' ? run.work.follow.prepared : run.work.do === 'next' ? run.work.next.prepared : null
   if (!p) return ''
   const can = 'credentialIds' in p ? p.credentialIds : undefined
@@ -63,17 +65,24 @@ function hintOf(run: SignerRun, credential: string | undefined): string {
 
 /** Every line of the run and how it stands. */
 export function linesOf(run: SignerRun, credential?: string): StepLine[] {
-  const all = [...(run.short ? [] : (['create', 'confirm'] as const)), ...run.chains]
-  const at = run.at === 'end' ? all.length : all.indexOf(run.at)
-  // A network is done when it said so, whatever its place in the list.
-  const isGiven = (id: (typeof all)[number]) => typeof id === 'number' && (!!givenFor(run, id) || (id === BASE && run.work.do === 'next'))
-  const isDone = (id: (typeof all)[number], i: number) => (typeof id === 'number' ? run.at === 'end' || (run.done.includes(id) && id !== run.at) : i < at)
-  return all.map((id, i) => {
+  const all = [...(run.short ? [] : (['create', 'confirm'] as const)), ...run.chains, 'networks' as const]
+  // Nothing to approve where the run is: what is left there is its network's.
+  const at = run.at === 'end' ? all.length : all.indexOf(typeof run.at === 'number' && isApproved(run, run.at) ? 'networks' : run.at)
+  const textOf = (id: (typeof all)[number]) => {
+    if (typeof id === 'number') return stepsCopy.approve(networkName(id))
+    if (id === 'networks') return stepsCopy.networks(networkList(run.chains), run.chains.length === 1)
     // Which wallet it is, said before anything is approved for it.
-    const text = typeof id === 'number' ? stepsCopy.approve(networkName(id)) : stepsCopy[id][run.kind] + (id === 'create' && run.kind === 'wallet' && run.who ? ` ${shortAddress(run.who)}` : '')
-    const state = isDone(id, i) ? 'done' : i !== at ? (isGiven(id) ? 'given' : 'next') : run.doing === 'ready' || run.doing === 'network' ? 'waiting' : 'now'
+    return stepsCopy[id][run.kind] + (id === 'create' && run.kind === 'wallet' && run.who ? ` ${shortAddress(run.who)}` : '')
+  }
+  // Green once the network said that it has the change, whatever its place in the list.
+  const stateOf = (id: (typeof all)[number], i: number): StepLine['state'] => {
+    if (i === at) return run.doing === 'ready' || run.doing === 'network' ? 'waiting' : 'now'
+    if (typeof id !== 'number') return i < at ? 'done' : 'next'
+    return run.at === 'end' || run.done.includes(id) ? 'done' : isApproved(run, id) ? 'given' : 'next'
+  }
+  return all.map((id, i) => {
     const hint = i === at ? hintOf(run, credential) : ''
-    return { id: String(id), text, state, ...(hint ? { hint } : {}) }
+    return { id: String(id), text: textOf(id), state: stateOf(id, i), ...(hint ? { hint } : {}) }
   })
 }
 

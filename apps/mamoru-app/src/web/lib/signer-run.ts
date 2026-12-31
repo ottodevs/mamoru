@@ -96,6 +96,8 @@ export type SignerRun = {
   doing: 'tap' | 'prompt' | 'ready' | 'network'
   /** The answer to this line's approval says that the server has it, so it goes on with nobody here. Until the next change. */
   taken?: boolean
+  /** The approval of this line went out from here, or is known to have: it stays given until its network needs another one. */
+  out?: boolean
   /** That approval went out, and nobody said that it arrived. Until the line is done or approved again. */
   unsure?: boolean
   work: Work
@@ -137,7 +139,7 @@ function put(key: string, run: SignerRun | null): void {
   else runs.delete(key)
   for (const l of listeners) l()
 }
-const subscribe = (l: () => void) => {
+export const subscribe = (l: () => void) => {
   listeners.add(l)
   return () => listeners.delete(l)
 }
@@ -180,12 +182,13 @@ const current = (d: Pick<RunDeps, 'accountKey' | 'home'>, id: number): SignerRun
   const run = runs.get(keyOf(d))
   return run?.id === id ? run : undefined
 }
-/** Changes the run while it is still the one with that id; an error, and what the server had, last until the next change. */
+/** Changes the run while it is still the one with that id; an error, and what the server had, last until the next change. An approval that is out stays so while its line is only looked at. */
 function set(d: Pick<RunDeps, 'accountKey' | 'home'>, id: number, patch: Partial<SignerRun>): boolean {
   const run = current(d, id)
   if (!run) return false
   const { error: _, taken: __, ...rest } = run
-  put(keyOf(d), { ...rest, ...patch })
+  const next = { ...rest, ...patch }
+  put(keyOf(d), { ...next, out: next.doing === 'network' || (patch.out ?? (!!run.out && next.at === run.at && (next.work.do === 'look' || next.work.do === 'seen'))) })
   return true
 }
 
@@ -331,6 +334,8 @@ function withLines(run: SignerRun, n: SignerNetworks): Pick<SignerRun, 'chains' 
 const standOf = (n: SignerNetworks): Pick<SignerRun, 'chains' | 'known' | 'fresh' | 'done'> => ({ ...chainsOf(n), fresh: true, done: [BASE, ...n.networks.filter((x) => x.state === 'in-sync').map((x) => x.chainId)] })
 /** A network that still needs the last change, or that is running it: the change is half way. */
 const halfWay = (n: SignerNetworks) => n.networks.find((x) => x.state === 'behind' || x.state === 'behind-remove' || x.state === 'pending')
+/** Its approval went there before this page: nothing is asked for it until the network says what it needs. */
+const sentTo = (n: SignerNetworks, chain: number) => n.networks.some((x) => x.chainId === chain && x.state === 'pending')
 const nextOf = (run: Pick<SignerRun, 'chains' | 'done'>): number | undefined => run.chains.find((c) => !run.done.includes(c))
 const isIt = (a: string | undefined, b: string | undefined) => !!a && a.toLowerCase() === b?.toLowerCase()
 
@@ -393,7 +398,8 @@ export function resumeRun(d: RunDeps, networks: SignerNetworks, stranded: Pendin
     const op = left.removes ? 'remove' : 'add'
     const who = left.removes ?? left.adds ?? signer?.address
     const stand = standOf(networks)
-    return begin({ op, kind: op === 'add' && isIt(who, signer?.address) ? signer!.kind : 'wallet', ...(who ? { who } : {}), ...(op === 'remove' ? { short: true as const } : {}), ...stand, at: nextOf(stand) ?? left.chainId, work: { do: 'look' } }, all.find((k) => k.op === op && isIt(k.who, who)), true)
+    const at = nextOf(stand) ?? left.chainId
+    return begin({ op, kind: op === 'add' && isIt(who, signer?.address) ? signer!.kind : 'wallet', ...(who ? { who } : {}), ...(op === 'remove' ? { short: true as const } : {}), ...stand, at, out: sentTo(networks, at), work: { do: 'look' } }, all.find((k) => k.op === op && isIt(k.who, who)), true)
   }
   // None that was read needs it, and one that it was approved for could not be read, or is not in the list: that one is asked.
   const unsure = (g: Given) => !networks.networks.some((n) => n.chainId === g.chainId && n.state === 'in-sync')
@@ -609,7 +615,7 @@ async function go(d: RunDeps, run: SignerRun, note?: string): Promise<void> {
       } catch (e) {
         if (!signed) throw e
         // Refused: the next one is prepared from what that network has now.
-        if (!lost(e)) return void to({ doing: 'tap', work: { do: 'look' }, error: says(e) })
+        if (!lost(e)) return void to({ doing: 'tap', work: { do: 'look' }, out: false, error: says(e) })
         return look(d, id, chain, heard(e))
       }
     }
@@ -772,6 +778,9 @@ async function nextNetwork(d: RunDeps, id: number): Promise<void> {
 }
 
 export const givenFor = (run: SignerRun | undefined, chain: number): Given | undefined => run?.given?.find((g) => g.chainId === chain)
+/** Nothing is asked of the person for `chain`: its approval was given, whether or not the network has it. */
+export const isApproved = (run: SignerRun, chain: number): boolean =>
+  run.at === 'end' || run.done.includes(chain) || !!givenFor(run, chain) || (chain === BASE && run.work.do === 'next') || (chain === run.at && (!!run.out || run.work.do === 'record' || run.work.do === 'networks'))
 
 /** What `chain` still needs of this change. `sent`: an approval may have gone there, `taken`: the server has it; both are waited for, and only its own answer says the second. `note`: said beside a new approval. */
 async function look(d: RunDeps, id: number, chain: number, how: 'ask' | 'sent' | 'taken', note?: string): Promise<void> {
@@ -856,7 +865,7 @@ async function earlier(d: RunDeps, run: SignerRun, redo: Work, e: ApiRequestErro
   if (!networks || !left) return void set(d, run.id, { ...back(redo), error: says(e) })
   const paused = current(d, run.id)
   if (!paused) return
-  const { error: _, taken: __, sent: ___, ...rest } = paused
+  const { error: _, taken: __, sent: ___, out: ____, ...rest } = paused
   const op = left.removes ? 'remove' : 'add'
   const who = left.removes ?? left.adds ?? networks.signer?.address
   const stand = standOf(networks)
@@ -870,6 +879,7 @@ async function earlier(d: RunDeps, run: SignerRun, redo: Work, e: ApiRequestErro
     ...stand,
     short: true,
     at,
+    out: sentTo(networks, at),
     doing: 'ready',
     work: { do: 'look' },
     since: Date.now(),

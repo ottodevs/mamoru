@@ -3,7 +3,7 @@ import type { Address } from '@mamoru/domain'
 import { ApiRequestError, type SignerNetworks } from '../../src/web/api/client.ts'
 import { buttonOf, linesOf, runEnd, runTitle } from '../../src/web/components/approval-steps.tsx'
 import { EXPIRED, FOLLOW_PENDING, nextFor, OTHER_CHANGE, sameTx, type Given } from '../../src/web/lib/account-security.ts'
-import { BASE, forgetRuns, KEEP_MS, knowNetworks, leaveRun, limits, openRun, press, resumeRun, runCopy, runKept, runKey, runOf, startAdd, startRemoval, wait, type RunDeps } from '../../src/web/lib/signer-run.ts'
+import { BASE, forgetRuns, KEEP_MS, knowNetworks, leaveRun, limits, openRun, press, resumeRun, runCopy, runKept, runKey, runOf, startAdd, startRemoval, subscribe, wait, type RunDeps } from '../../src/web/lib/signer-run.ts'
 
 // otto/mamoru#675: a signer change under way is one per account and outside the panel. The panel of before asked the next network
 // again each time it was opened, refused the approval of the first ask, and ended on its first buttons.
@@ -122,7 +122,12 @@ function world(now: Answers = {}, networks?: () => SignerNetworks | Promise<Sign
     add: (how: Parameters<typeof startAdd>[1], n?: SignerNetworks) => (n && (said = n), startAdd(deps, how, n)),
     remove: (n: SignerNetworks) => ((said = n), startRemoval(deps, WALLET, 'wallet', n)),
     run: () => runOf(key)!,
-    lines: () => linesOf(runOf(key)!, 'Zmlyc3Q').map((l) => `${l.id} ${l.state}`),
+    /** The last line, of the networks, is named only once it is its turn. */
+    lines: () => {
+      const all = linesOf(runOf(key)!, 'Zmlyc3Q').map((l) => `${l.id} ${l.state}`)
+      expect(all.at(-1)).toMatch(/^networks /)
+      return all.filter((l) => l !== 'networks next')
+    },
     hint: () => linesOf(runOf(key)!, 'Zmlyc3Q').find((l) => l.state === 'waiting')?.hint,
     go: async () => (press(deps), await tick()),
     record: () => [...store].filter(([k]) => k.startsWith(`mamoru.signerRun.${deps.accountKey}.`)).map(([, v]) => JSON.parse(v) as Record<string, unknown>),
@@ -171,7 +176,7 @@ describe('a second passkey, line by line', () => {
     await w.go()
     press(w.deps)
     await tick()
-    expect(w.lines().slice(2)).toEqual(['8453 waiting', '143 next'])
+    expect(w.lines().slice(2)).toEqual(['8453 given', '143 next', 'networks waiting'])
     const { id } = w.run()
     // Closed and opened: what the panel does then, with what the server says at that moment.
     leaveRun(w.key, 'panel')
@@ -515,7 +520,7 @@ describe('after a reload, from what the server and the chains say', () => {
   })
   test('sent to Monad and not confirmed: waited for', async () => {
     const w = await back(nets({ 143: 'pending' }, signer))
-    expect(w.lines().at(-1)).toBe('143 waiting')
+    expect(w.lines().slice(2)).toEqual(['8453 done', '143 given', 'networks waiting'])
   })
   test('a removal that Monad has not followed', async () => {
     const w = await back(nets({ 143: 'behind' }, null, WALLET))
@@ -794,6 +799,94 @@ describe('#676: every network approved in a row', () => {
     for (let i = 0; i < 3; i++) await w.go()
   }
 
+  /** Every list that was on screen, each one once. */
+  const seen = (w: ReturnType<typeof world>) => {
+    const all: string[] = []
+    const stop = subscribe(() => {
+      const run = runOf(w.key)
+      const now = run && linesOf(run, 'Zmlyc3Q').slice(run.short ? 0 : 2).map((l) => `${l.id} ${l.state}`).join(', ')
+      if (now && all.at(-1) !== now) all.push(now)
+    })
+    return { all, stop }
+  }
+
+  test('an approval that was given keeps its tick, and the wait has the last line, there from the start', async () => {
+    // Given with the one on Base; one by one, the Worker with nothing to go on with; and a removal.
+    const row = world({ 'approve 8453': (signed) => (signed(), { state: 'done', next: [143] }) }, looks({ 143: 'behind' }, { 143: 'pending' }, { 143: 'in-sync' }), [143])
+    row.add('passkey', nets({ 143: 'in-sync' }))
+    const a = seen(row)
+    for (let i = 0; i < 4; i++) await row.go()
+    await tick(20)
+    a.stop()
+    expect(a.all).toEqual([
+      '8453 next, 143 next, networks next',
+      '8453 now, 143 next, networks next',
+      '8453 given, 143 now, networks next',
+      '8453 given, 143 given, networks waiting',
+      '8453 done, 143 given, networks waiting',
+      '8453 done, 143 done, networks waiting',
+      '8453 done, 143 done, networks done',
+    ])
+    const one = world({}, () => nets({ 143: 'behind' }, signer))
+    one.remove(nets({ 143: 'in-sync' }))
+    const b = seen(one)
+    for (let i = 0; i < 3; i++) await one.go()
+    await tick(20)
+    b.stop()
+    expect(b.all.filter((l) => /8453 (now|waiting|next)/.test(l) && b.all.indexOf(l) > b.all.findIndex((x) => /8453 (given|done)/.test(x)))).toEqual([])
+    expect([b.all.includes('8453 given, 143 next, networks waiting'), b.all.includes('8453 done, 143 waiting, networks next'), b.all.includes('8453 done, 143 given, networks waiting'), b.all.at(-1)]).toEqual([true, true, true, '8453 done, 143 done, networks done'])
+  })
+
+  test('its network needs another approval: that line is of now again, with the reason; one that only did not confirm yet stays given', async () => {
+    let refuse = true
+    const w = world({ 'approve 143': (signed) => { signed(); if (refuse) throw refused('X', 'Monad did not take it.') } }, () => nets({ 143: 'behind' }, signer))
+    w.remove(nets({ 143: 'in-sync' }))
+    for (let i = 0; i < 3; i++) await w.go()
+    await tick()
+    expect([w.lines(), w.run().error]).toEqual([['8453 done', '143 now'], 'Monad did not take it.'])
+    // Asked again, not taken for the one that was refused.
+    refuse = false
+    const v = seen(w)
+    await w.go()
+    v.stop()
+    expect(v.all.every((l) => !l.includes('143 given'))).toBe(true)
+
+    let there = false
+    Object.assign(wait, { times: 1 })
+    const u = world({ 'approve 143': (signed) => (signed(), { state: 'pending' }), 'ask 143': () => { if (there) return { state: 'done' }; if (u.calls.includes('approve 143')) throw new Error(FOLLOW_PENDING) } }, () => nets({ 143: 'behind' }, signer))
+    u.remove(nets({ 143: 'in-sync' }))
+    for (let i = 0; i < 3; i++) await u.go()
+    await tick(20)
+    expect([u.lines(), u.run().error, buttonOf(u.run())]).toEqual([['8453 done', '143 given', 'networks now'], runCopy.notYet('Monad'), 'Try again'])
+    there = true
+    const t = seen(u)
+    await u.go()
+    await tick(20)
+    t.stop()
+    expect([t.all.every((l) => !/143 (now|waiting|next)/.test(l)), u.run().at]).toEqual([true, 'end'])
+
+    // Out, and that network says that it did not arrive: approved again.
+    const x = world({ 'approve 143': (signed) => (signed(), { state: 'pending' }) }, () => nets({ 143: 'behind' }, signer))
+    x.remove(nets({ 143: 'in-sync' }))
+    const later = { sign: false }
+    x.deps.lib = { ...x.deps.lib, followOn: ((of) => async (...a: Parameters<typeof of>) => (later.sign ? { state: 'sign', follow: { chainId: 143, network: 'x', prepared: prepared(143) } } as never : of(...a)))(x.deps.lib.followOn) }
+    for (let i = 0; i < 2; i++) await x.go()
+    later.sign = true
+    await x.go()
+    await tick(20)
+    expect([x.lines(), x.run().error, buttonOf(x.run())]).toEqual([['8453 done', '143 now'], runCopy.notThere('Monad'), 'Approve with passkey'])
+  })
+
+  test('the page reloaded with one that was sent there: it is given from the first moment', async () => {
+    const w = world({ 'ask 143': () => { throw new Error(FOLLOW_PENDING) } }, () => nets({ 143: 'pending' }, signer))
+    Object.assign(wait, { every: 10 })
+    const s = seen(w)
+    expect(resumeRun(w.deps, nets({ 143: 'pending' }, signer), null)).toBe(true)
+    await tick()
+    s.stop()
+    expect(s.all.filter((l) => !l.includes('143 given'))).toEqual([])
+  })
+
   test('one tap for each network with no wait between them, everything sent once, and the Worker does the rest', async () => {
     let landed = () => {}
     // Read while Base confirms, then what the Worker does with what it was given.
@@ -804,13 +897,13 @@ describe('#676: every network approved in a row', () => {
     await w.go()
     expect([w.lines().slice(2), said(w)]).toEqual([['8453 given', '143 given', '1 now'], ['sign 143']])
     await w.go()
-    expect([w.lines().slice(2), w.hint()]).toEqual([['8453 waiting', '143 given', '1 given'], 'Base is confirming it, then Mamoru sends it to Monad and Ethereum. Nothing else to approve.'])
+    expect([w.lines().slice(2), w.hint()]).toEqual([['8453 given', '143 given', '1 given', 'networks waiting'], 'Base first, then Monad and Ethereum. Nothing else to approve.'])
     expect([w.sentWith, w.by, w.wanted]).toEqual([[[143, 1]], ['Zmlyc3Q', 'Zmlyc3Q'], Array(2).fill({ op: 'add', owner: NEW })])
     wait.every = 30
     landed()
     await tick()
     // Never that Monad has it, nor that this can be closed: nobody said so.
-    expect([w.lines().slice(2), w.hint()]).toEqual([['8453 done', '143 waiting', '1 given'], 'Mamoru is sending it to Monad. Nothing to approve.'])
+    expect([w.lines().slice(2), w.hint()]).toEqual([['8453 done', '143 given', '1 given', 'networks waiting'], 'Mamoru is sending it to Monad. Nothing to approve.'])
     await new Promise((r) => setTimeout(r, 250))
     expect([w.run().at, runEnd(w.run()), store.size]).toEqual(['end', 'Passkey added on Base, Monad and Ethereum.', 0])
     // No network was asked to prepare anything, and nothing more was signed or sent.
@@ -891,7 +984,7 @@ describe('#676: every network approved in a row', () => {
     expect(w.lines().slice(2)).toEqual(['8453 now', '143 next'])
     // Another one may still turn up: it is not said that nothing else will be asked.
     for (let i = 0; i < 2; i++) await w.go()
-    expect([w.lines().slice(2), w.hint()]).toEqual([['8453 waiting', '143 given'], 'Base is confirming it. Nothing to approve.'])
+    expect([w.lines().slice(2), w.hint()]).toEqual([['8453 given', '143 given', 'networks waiting'], 'Base is confirming it. Nothing to approve.'])
   })
 
   test('refused on Base: nothing that was given with it is kept or used', async () => {
@@ -923,7 +1016,7 @@ describe('#676: every network approved in a row', () => {
     store.set(key, JSON.stringify({ op: 'add', kind: 'passkey', who: NEW, since: Date.now(), page: 'before', sent: true, next }))
     expect(resumeRun(w.deps, nets({ 143: 'behind', 1: 'behind' }, signer), null)).toBe(true)
     await tick()
-    expect([said(w), w.lines().slice(2)]).toEqual([['ask 143', 'send 143', 'ask 1'], ['8453 done', '143 done', '1 waiting']])
+    expect([said(w), w.lines().slice(2)]).toEqual([['ask 143', 'send 143', 'ask 1'], ['8453 done', '143 done', '1 given', 'networks waiting']])
     expect((JSON.parse(store.get(key)!) as { next: Given[] }).next.map((g) => g.chainId)).toEqual([1])
     hold()
     await tick()
@@ -1083,7 +1176,7 @@ describe('#676: every network approved in a row', () => {
     await tick()
     for (let i = 0; i < 2; i++) await w.go()
     await new Promise((r) => setTimeout(r, 30))
-    expect([w.lines(), w.run().given?.length]).toEqual([['8453 done', '143 waiting'], 1])
+    expect([w.lines(), w.run().given?.length]).toEqual([['8453 done', '143 given', 'networks waiting'], 1])
     owners = [HOME]
     await new Promise((r) => setTimeout(r, 30))
     expect([w.run().at, said(w)]).toEqual(['end', ['sign 143', 'approve 8453']])
@@ -1124,7 +1217,7 @@ describe('#676: every network approved in a row', () => {
     await toBase(w, nets({ 143: 'in-sync' }))
     await w.go()
     await tick()
-    expect([w.run().at, w.lines().slice(2), w.run().given?.length]).toEqual([143, ['8453 done', '143 waiting'], 1])
+    expect([w.run().at, w.lines().slice(2), w.run().given?.length]).toEqual([143, ['8453 done', '143 given', 'networks waiting'], 1])
     there = true
     await new Promise((r) => setTimeout(r, 40))
     expect([w.run().at, runEnd(w.run())]).toEqual(['end', 'Passkey added on Base and Monad.'])
