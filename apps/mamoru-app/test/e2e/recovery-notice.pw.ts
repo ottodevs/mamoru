@@ -92,6 +92,33 @@ test('otto/mamoru#652: a cancel that does not go through on Base gives the butto
   await expect(band(page)).not.toContainText('Cancelled on')
 })
 
+test('otto/mamoru#652: a cancel that did not go through is of its account: with another one in its place nothing of it is left', async ({ page }) => {
+  // The session is read again when the network is back, and it can be of another account by then.
+  const session = (accountKey: string) =>
+    page.evaluate((k) => {
+      const g = globalThis as { fixtureRecovery?: { session?: unknown } }
+      g.fixtureRecovery = { ...g.fixtureRecovery, session: { accountKey: k } }
+      for (const e of ['offline', 'online']) dispatchEvent(new Event(e))
+    }, accountKey)
+  const button = page.getByTestId('recovery-cancel')
+  await home(page, request(6))
+  // What waits for each of the two is here already: the one on screen goes straight to the other. This device has no passkey of the second one yet.
+  await session('acct_fixture_02')
+  await expect(button).toBeDisabled()
+  await session('acct_fixture_01')
+  await expect(button).toBeEnabled()
+  await page.evaluate(() => {
+    ;(globalThis as { fixtureRecovery?: { answer?: unknown } }).fixtureRecovery!.answer = { then: (_: unknown, no: (e: Error) => void) => no(new Error('That network does not answer.')) }
+    localStorage.setItem('mamoru.owner.credentialId.acct_fixture_02', 'Zml4dHVyZQ')
+  })
+  await button.click()
+  await page.getByTestId('recovery-cancel-approve').click()
+  await expect(band(page)).toContainText('That network does not answer.')
+  await session('acct_fixture_02')
+  await expect(band(page)).not.toContainText('That network does not answer.')
+  await expect(button).toBeEnabled()
+})
+
 test('otto/mamoru#615: the cancel is of the module its request waits on, not of the one Mamoru sets people up on', async ({ page }) => {
   await home(page, { ...request(12), module: '0x9bacd92f4687db306d7ded5d4513a51ea05df25b' })
   await approve(page)

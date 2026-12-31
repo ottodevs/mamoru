@@ -60,13 +60,14 @@ export class WatchNodes {
     return this.all.some((n) => n.operator === operator)
   }
 
-  /**
-   * Whether what `yes` say is taken: two votes at least, and more than those who say another thing have. A named operator has one. All those that nobody
-   * named have one together, on each side: they can be one company, or doors to one node. So it takes a named one, and they never outvote two of these.
-   */
+  /** A named operator has one vote. All those that nobody named have one together: they can be one company, or doors to one node. */
+  votes(list: readonly { operator: string }[]): number {
+    return new Set(list.map(({ operator }) => (this.named(operator) ? operator : null))).size
+  }
+
+  /** Whether what `yes` say is taken: two votes at least, and more than those who say another thing have. So it takes a named one, and those with no name never outvote two of these. */
   agreed(yes: readonly { operator: string }[], no: readonly { operator: string }[]): boolean {
-    const votes = (list: readonly { operator: string }[]) => new Set(list.map(({ operator }) => (this.named(operator) ? operator : null))).size
-    return votes(yes) >= WITNESSES_NEEDED && votes(yes) > votes(no)
+    return this.votes(yes) >= WITNESSES_NEEDED && this.votes(yes) > this.votes(no)
   }
 
   /** What is read from here on goes to that one first. */

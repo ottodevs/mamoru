@@ -333,14 +333,15 @@ export const watchedModule = (e: Pick<WatchedRecovery, 'module'>): Address => ge
  * One read of one Safe, on one recovery module, against what the watch holds for it there. Pure: returns the entries to keep
  * and what changed, and `behind` when the read says less than what is known, so that a request it hides may wait. `ours` says whether a request on chain is the one the account's relayed record names. `waitOf`: the wait of a
  * module, in seconds, once its code was read; undefined before, or when it is not the pinned one. A date is put right once it is known.
- * `block`: the one it was made in, with its time in unix seconds; absent when that is one provider's word (otto/mamoru#652): an entry keeps the one it had. How a request that is gone ended is not for a read to say: it is
+ * `block`: the one it was made in, with its time in unix seconds; absent when that is one provider's word (otto/mamoru#652): an entry keeps the one it had. `noBlock`: it is, and then a request that this read does not
+ * show waits as before, for nobody could say how it ended. How a request that is gone ended is not for a read to say: it is
  * `ended` here, and its events tell. `stands`: the block of an entry's end was read just now and is the chain's. `lost`: the block an
  * entry was last seen to wait in was, and is not.
  */
 export function stepWatch(
   prev: readonly WatchedRecovery[],
   read: GuardianRead,
-  at: { chainId: number; safe: Address; waitOf: (module: Address) => number | undefined; nowMs: number; ours: (r: RecoveryRequest) => boolean; block?: EndBlock & { time: number }; stands?: (e: WatchedRecovery) => boolean; lost?: (e: WatchedRecovery) => boolean },
+  at: { chainId: number; safe: Address; waitOf: (module: Address) => number | undefined; nowMs: number; ours: (r: RecoveryRequest) => boolean; block?: EndBlock & { time: number }; stands?: (e: WatchedRecovery) => boolean; noBlock?: boolean; lost?: (e: WatchedRecovery) => boolean },
 ): { next: WatchedRecovery[]; events: WatchEvent[]; changed: boolean; behind?: true } {
   const iso = new Date(at.nowMs).toISOString()
   let next = prev.map((e) => ({ ...e }))
@@ -370,8 +371,14 @@ export function stepWatch(
     events.push({ kind: 'dropped', entry: { ...e } })
     changed = true
   }
+  let behind = false
+  const taken = () => ({ next, events, changed, ...(behind ? { behind: true as const } : {}) })
   for (const e of open) {
     if (e === waits || e.status !== 'pending') continue
+    if (at.noBlock) {
+      behind = true
+      continue
+    }
     Object.assign(e, { status: 'ended', endedAt: iso })
     events.push({ kind: 'ended', entry: { ...e } })
     changed = true
@@ -390,7 +397,7 @@ export function stepWatch(
       if (again) events.push({ kind: 'waits again', entry: { ...waits } })
       changed = true
     }
-    return { next, events, changed }
+    return taken()
   }
   const was = req && next.find((e) => !openEntry(e) && here(e) && sameRequest(e, req))
   if (was) {
@@ -412,7 +419,7 @@ export function stepWatch(
     for (const k of ['endedAt', 'endedIn', 'foundAt', 'final', 'after', 'waitedIn'] as const) delete was[k]
     Object.assign(was, { status: 'pending', recoveryNonce: read.recoveryNonce.toString(), ...(seenIn ? { waitedIn: seenIn } : {}) })
     events.push({ kind: 'waits again', entry: { ...was } })
-    return { next, events, changed: true }
+    return { ...taken(), changed: true }
   }
   if (req) {
     const seen = BigInt(Math.floor(at.nowMs / 1000))
@@ -436,7 +443,7 @@ export function stepWatch(
     events.push({ kind: 'started', entry: { ...entry } })
     changed = true
   }
-  return { next, events, changed }
+  return taken()
 }
 
 const requestOn = (safe: Address, module: Address) => ({ address: module, abi: socialRecoveryModuleAbi, functionName: 'getRecoveryRequest', args: [safe] }) as const
