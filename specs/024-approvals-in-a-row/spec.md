@@ -68,7 +68,8 @@ own send: it says "Mamoru is sending it to Monad", and after a time "Mamoru is c
 - **AR-11.** The browser's copy: it is sent only when the Worker's read has the change on Base; deleted when Base did not take
   it, when that network has it, before any other owner change is signed, on log out, and after 30 minutes. Its time and
   the record are looked at right before it goes: a page that slept past it, or whose copy another tab deleted, asks anew. What
-  one tab deletes does not come back from another.
+  one tab deletes does not come back from another; two that write in the same instant can leave one behind, which these checks and
+  the hash (AR-18) still refuse.
 - **AR-12.** The answer of the submit on Base names the networks whose approval is on its way (`next: [143]`), so the panel shows
   them as confirming and does not ask for them again. `/backup-owner/networks` can say `behind` for them until their hold is
   `sent`.

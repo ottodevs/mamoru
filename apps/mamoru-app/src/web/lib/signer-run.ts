@@ -101,6 +101,8 @@ export type SignerRun = {
   work: Work
   /** Spec 024: the approvals given together with the one on Base, of the networks that do not have the change yet. */
   given?: Given[]
+  /** They are in this browser's record too: gone from there (it ended, or signed out, in another tab), they are gone here. */
+  stored?: boolean
   /** The Worker has them too, and sends each one: until then this page only looks. */
   handed?: number
   error?: string
@@ -263,8 +265,8 @@ function usable(d: RunDeps, id: number, chain: number): Given | 'over' | undefin
   const run = current(d, id)
   const mine = givenFor(run, chain)
   if (!run || !mine) return undefined
-  const had = read(recordKey(d.accountKey, run.token))
-  return Date.now() - (run.sent ?? 0) < SENT_MS && !(had && !had.next?.some((g) => g.chainId === chain)) ? mine : 'over'
+  const there = !run.stored || !!read(recordKey(d.accountKey, run.token))?.next?.some((g) => g.chainId === chain)
+  return there && Date.now() - (run.sent ?? 0) < SENT_MS ? mine : 'over'
 }
 /** Before another change of the account is approved: no approval of an earlier one stays in this browser. */
 function forgetOthers(accountKey: string, token: string): void {
@@ -318,6 +320,11 @@ const readNetworks = (d: RunDeps): Promise<SignerNetworks | null> => limited(d.a
 
 const chainsOf = (n: SignerNetworks | undefined): Pick<SignerRun, 'chains' | 'known'> => ({ chains: [BASE, ...(n?.networks.map((x) => x.chainId) ?? [])], known: !!n })
 /** The networks as they are after Base has the change: which of them have it, and the first one that does not say so. */
+/** The networks as they were read, with those that this run asks for or has an approval of: only the network itself says that it needs none. */
+function withLines(run: SignerRun, n: SignerNetworks): Pick<SignerRun, 'chains' | 'known'> {
+  const { chains, known } = chainsOf(n)
+  return { chains: [...chains, ...run.chains.filter((c) => !chains.includes(c) && (!run.known || c === run.at || !!givenFor(run, c)))], known }
+}
 const standOf = (n: SignerNetworks): Pick<SignerRun, 'chains' | 'known' | 'fresh' | 'done'> => ({ ...chainsOf(n), fresh: true, done: [BASE, ...n.networks.filter((x) => x.state === 'in-sync').map((x) => x.chainId)] })
 /** A network that still needs the last change, or that is running it: the change is half way. */
 const halfWay = (n: SignerNetworks) => n.networks.find((x) => x.state === 'behind' || x.state === 'behind-remove' || x.state === 'pending')
@@ -350,9 +357,7 @@ export function startRemoval(d: RunDeps, owner: string, kind: SignerRun['kind'],
 export function knowNetworks(key: string, networks: SignerNetworks): void {
   const run = runs.get(key)
   if (!run || run.known || run.at === 'end') return
-  // With those that the prepare on Base named (`lines`): one of them may be asked for now.
-  const { chains, known } = chainsOf(networks)
-  put(key, { ...run, chains: [...chains, ...run.chains.filter((c) => !chains.includes(c))], known, unread: false })
+  put(key, { ...run, ...withLines(run, networks), unread: false })
 }
 
 /**
@@ -366,7 +371,7 @@ export function resumeRun(d: RunDeps, networks: SignerNetworks, stranded: Pendin
   const left = halfWay(networks)
   const has = (who: string) => !!signer?.onBase && isIt(who, signer.address)
   const begin = (run: Pick<SignerRun, 'op' | 'kind' | 'at' | 'work'> & Partial<SignerRun>, k: (Kept & { token: string }) | undefined, go: boolean) => {
-    put(keyOf(d), { id: ++ids, ...chainsOf(networks), done: [], doing: 'tap', since: k?.since ?? now, token: k?.token ?? newToken(), ...(k?.second ? { second: k.second } : {}), ...(k?.sent && k.next?.length ? { given: k.next, sent: k.since } : {}), ...run })
+    put(keyOf(d), { id: ++ids, ...chainsOf(networks), done: [], doing: 'tap', since: k?.since ?? now, token: k?.token ?? newToken(), ...(k?.second ? { second: k.second } : {}), ...(k?.sent && k.next?.length ? { given: k.next, sent: k.since, stored: true } : {}), ...run })
     // Its record is of this page from here on; one that was sent stays of the page that waits for its answer.
     if (k && !k.sent) record(d.accountKey, k.token, k)
     if (go) press(d)
@@ -516,15 +521,17 @@ async function go(d: RunDeps, run: SignerRun, note?: string): Promise<void> {
       const rest = async (sig: OwnerSignature) => {
         const by = sig.credentialId ?? credential
         const { ready } = work
-        for (const next of 'guardian' in ready ? [] : lib.nextFor(ready.prepared, by)) given = [...given, await askNext(d, id, { do: 'next', next, by, redo }, given)]
+        if ('guardian' in ready) return given
+        for (const next of lib.nextFor(ready.prepared, by)) given = [...given, await askNext(d, id, { do: 'next', next, by, redo }, given)]
         // One time for all of them: a prompt that stayed open past it ends the row as one that opens past it does.
-        if (given.length && lib.expired(ready.prepared.expiresAt)) throw new Error(lib.EXPIRED)
+        if (lib.expired(ready.prepared.expiresAt)) throw new Error(lib.EXPIRED)
         return given
       }
       const onSigned = () => {
         signed = true
         to({ at: BASE, doing: 'network', work, given, handed: 0, sent: Date.now(), fresh: false, unsure: false })
         keep(d, id, { sent: true })
+        to({ stored: !!read(recordKey(accountKey, run.token))?.next })
         // Read again while Base confirms, so it costs no wait: another Safe may have been made since the list was read.
         void reread(d, id)
       }
@@ -670,7 +677,7 @@ function reread(d: RunDeps, id: number): Promise<void> {
     if (reads.get(id) !== p) return
     reads.delete(id)
     const run = current(d, id)
-    if (run && n) put(keyOf(d), { ...run, ...chainsOf(n), fresh: true, unread: false })
+    if (run && n) put(keyOf(d), { ...run, ...withLines(run, n), fresh: true, unread: false })
   })
   reads.set(id, p)
   return p

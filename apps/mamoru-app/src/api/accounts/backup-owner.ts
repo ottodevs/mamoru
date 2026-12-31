@@ -177,8 +177,8 @@ function withNext<R extends { text: string }>(r: R, next: readonly unknown[] = [
   }
 }
 
-/** A word that an operator or an error answered with, for a log: a code or a state, and nothing else that it may hold. */
-const word = (v: unknown): string | undefined => (typeof v === 'string' && /^[A-Za-z][A-Za-z_-]{1,39}$/.test(v) ? v : undefined)
+/** What an operator or an error answered with, for a log: a state of these or a code (`BACKUP_BUSY`), and nothing else that it may hold. */
+const word = (v: unknown): string | undefined => (typeof v === 'string' && (['sign', 'pending', 'done', 'in-sync', 'none', 'Error', 'TypeError', 'TimeoutError', 'AbortError'].includes(v) || /^[A-Z]+(_[A-Z]+)+$/.test(v)) ? v : undefined)
 
 /** A following Safe as the Worker reads it: deployed with these owners and this nonce, no code at the address, or not read. */
 export type FollowerRead = { kind: 'safe'; owners: Address[]; nonce: bigint } | { kind: 'none' } | { kind: 'unread' }
@@ -1110,7 +1110,7 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     if (others && ownersOf(row).some((o) => isAddressEqual(o, owner))) return apiError(c, 409, 'This signer was set up with your account, which has Safes on other networks. It cannot be removed here yet.', 'SIGNER_OTHER_NETWORKS')
     const { r, by } = await operatorPrepare(c, a, row, JSON.stringify({ remove: owner }), base)
     if (r instanceof Response) return r
-    if (r.status !== 200) return pass(r)
+    if (r.status !== 200) return pass(withNext(r))
     let parsed: unknown
     try {
       parsed = JSON.parse(r.text)

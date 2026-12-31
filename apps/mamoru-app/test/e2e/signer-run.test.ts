@@ -1023,7 +1023,7 @@ describe('#676: every network approved in a row', () => {
   })
 
   test('its time is over while the page slept, or another tab deleted it: the copy is not used, and a new approval is asked for', async () => {
-    for (const over of ['slept', 'deleted'] as const) {
+    for (const over of ['slept', 'deleted', 'ended'] as const) {
       wait.handed = 0
       const w = world({ 'send 143': () => { throw new TypeError('Load failed') } }, looks({ 143: 'behind' }), [143])
       await toBase(w, nets({ 143: 'in-sync' }))
@@ -1033,11 +1033,13 @@ describe('#676: every network approved in a row', () => {
       expect([sends(), buttonOf(w.run())]).toEqual([1, 'Try again'])
       const [key, kept] = [...store].find(([k]) => k.includes(w.deps.accountKey))!
       if (over === 'slept') setSystemTime(new Date(Date.now() + 31 * 60_000))
-      else store.set(key, JSON.stringify({ ...JSON.parse(kept), next: [] }))
+      else if (over === 'deleted') store.set(key, JSON.stringify({ ...JSON.parse(kept), next: [] }))
+      // It ended there, or somebody signed out.
+      else store.delete(key)
       await w.go()
       await tick()
       setSystemTime()
-      expect([sends(), w.run().error, buttonOf(w.run()), w.run().given, w.record()[0]!.next]).toEqual([1, runCopy.approveExpired, 'Approve with passkey', [], []])
+      expect([sends(), w.run().error, buttonOf(w.run()), w.run().given, w.record()[0]?.next ?? []]).toEqual([1, runCopy.approveExpired, 'Approve with passkey', [], []])
     }
   })
 
@@ -1053,6 +1055,16 @@ describe('#676: every network approved in a row', () => {
     hold()
     await tick()
     expect([w.run().done, (JSON.parse(store.get(key)!) as { next: Given[] }).next]).toEqual([[BASE, 143], []])
+    // The record itself gone while a read was on its way: what this tab took from it at its start is not used.
+    const v = world({ 'ask 143': () => new Promise((r) => (hold = () => r(undefined))) }, () => nets({ 143: 'behind' }, signer))
+    const other = `mamoru.signerRun.${v.deps.accountKey}.t1`
+    store.set(other, kept(143))
+    resumeRun(v.deps, nets({ 143: 'behind' }, signer), null)
+    await tick()
+    store.delete(other)
+    hold()
+    await tick()
+    expect([said(v), v.run().error]).toEqual([['ask 143'], runCopy.approveExpired])
   })
 
   test('the last prompt stays open past their time: nothing is sent, and it starts again', async () => {
@@ -1086,6 +1098,36 @@ describe('#676: every network approved in a row', () => {
     late(nets({ 1: 'in-sync' }))
     await tick()
     expect(w.lines().slice(2)).toEqual(['8453 given', '1 next', '143 now'])
+  })
+
+  test('storage off: the copy goes on while the page stays open', async () => {
+    wait.handed = 0
+    const off = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')!
+    const no = () => { throw new Error('denied') }
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { length: 0, key: no, getItem: no, setItem: no, removeItem: no } })
+    try {
+      const w = world({}, looks({ 143: 'behind' }), [143])
+      await toBase(w, nets({ 143: 'in-sync' }))
+      await w.go()
+      await tick(20)
+      expect([w.run().at, said(w)]).toEqual(['end', ['sign 143', 'approve 8453', 'ask 143', 'send 143']])
+    } finally {
+      Object.defineProperty(globalThis, 'localStorage', off)
+    }
+  })
+
+  test('the networks read while Base confirms leave out one that was approved: it is not the end until that one says so', async () => {
+    wait.handed = 0
+    let there = false
+    const w = world({ 'ask 143': () => { if (!there) throw new Error(FOLLOW_PENDING) } }, () => nets({}, signer), [143])
+    Object.assign(wait, { every: 10 })
+    await toBase(w, nets({ 143: 'in-sync' }))
+    await w.go()
+    await tick()
+    expect([w.run().at, w.lines().slice(2), w.run().given?.length]).toEqual([143, ['8453 done', '143 waiting'], 1])
+    there = true
+    await new Promise((r) => setTimeout(r, 40))
+    expect([w.run().at, runEnd(w.run())]).toEqual(['end', 'Passkey added on Base and Monad.'])
   })
 
   test('before another change is approved, nothing given for an earlier one is left in this browser', async () => {
