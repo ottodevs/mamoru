@@ -9,7 +9,7 @@ import type { OperatorConfig } from '../src/operator.ts'
 import type { RecoveryRecord } from '../src/guardian-recovery.ts'
 import type { AccountState } from '../src/state.ts'
 import { safeStands } from '../src/recovery-ready.ts'
-import { after, asks, ctx, FILE, goesFinal, HOME, K3, monadCtx, network, other, ownClock, pass, quietly, realClock, second, stopServers, WEEK, world, type Net, type World } from './recovery-operators.ts'
+import { after, asks, ctx, FILE, goesFinal, HOME, K3, monadCtx, network, other, ownClock, pass, quiet, quietly, realClock, REMOTE, second, stopServers, type Net, type World, WEEK, world } from './recovery-operators.ts'
 
 // otto/mamoru#613 (spec 018 RC-27, RC-30 to RC-32, T5): how a recovery on every Safe of an account ends. Each operator finalizes its own
 // Safes, the home first, by what it reads itself of every network.
@@ -701,7 +701,11 @@ describe('the ones that stay behind (RC-27, RC-31, RC-32)', () => {
       for (const net of all ? [w.base, w.eth, w.monad] : [w.base]) net.mine(landed())
       for (let i = 0; i < 2; i++) await goesFinal(w)
       // The others can land no more once their nonce is used, or it is final that they never did.
-      expect([all, progress(w).state, lines(w)[0], w.slots()[0]]).toEqual([all, 'dropped', 'waiting', 'waiting'])
+      expect([all, progress(w).state, lines(w), w.slots()[0]]).toEqual([all, 'dropped', all ? ['waiting', 'waiting', 'waiting'] : ['waiting', 'left-behind', 'left-behind'], 'waiting'])
+      // Monad is asked for as long as it can say something new.
+      w.line.asked.length = 0
+      await pass(w, ['base'])
+      expect([all, w.line.asked]).toEqual([all, all ? ['recovery-stands'] : []])
       waitIsOver(w)
       for (let i = 0; i < 2; i++) await goesFinal(w)
       // Mamoru finalizes nothing of it.
@@ -713,6 +717,37 @@ describe('the ones that stay behind (RC-27, RC-31, RC-32)', () => {
       expect(told.map((m) => m.state)).toEqual([all ? 'bound' : 'home_ready'])
       // The other operator lets go of what it follows there with the same word.
       if (all) expect(w.slots()).toEqual(['bound', 'bound', 'bound'])
+    }
+  })
+
+  test('one that ended before Monad sent its request, and whoever has the file sends it later: it shows as waiting there, and it is followed until it is over', async () => {
+    for (const later of ['before it is final that nobody sent it', 'after'] as const) {
+      const w = world({ sibling: false })
+      w.monad.n.sends = 'refused'
+      const body = await asks(await w.baseOp.op.recoveryTargets(ctx, { guardian: FILE }))
+      await quietly(async () => (await w.baseOp.op.startRecovery(ctx, body), await quiet(w)))
+      expect([w.sent(), w.monadOp.acc.guardianRecovery!.state]).toEqual([[1, 0, 0], 'sending'])
+      // An owner's cancel somewhere else ends it.
+      w.base.cancel()
+      w.base.settle()
+      for (let i = 0; i < 3; i++) await pass(w, ['base'])
+      expect([later, w.baseOp.acc.recoveryAttempt!.ended !== undefined, lines(w)[1], w.baseOp.acc.recoveryAttempt!.peers[0]!.stands]).toEqual([later, true, 'left-behind', { chainId: 143, safe: REMOTE, state: 'left-behind', executeAfter: null, waitSeconds: WEEK, over: true, kept: true }])
+      expect('kept' in progress(w).targets[1]!).toBe(false)
+      if (later === 'after') for (let i = 0; i < 3; i++) await goesFinal(w)
+      w.monad.mine({ nonce: 1n, request: { newOwners: [K3], executeAfter: w.monad.n.now + BigInt(WEEK) } })
+      await pass(w)
+      await pass(w, ['base'])
+      // Once nothing is kept of it, its operator says that it has nothing, and is not asked again: the watch is who sees that one.
+      expect([later, lines(w)[1], w.baseOp.acc.recoveryAttempt!.peers[0]!.stands!.kept]).toEqual([later, later === 'after' ? 'left-behind' : 'waiting', undefined])
+      w.line.asked.length = 0
+      await pass(w, ['base'])
+      expect([later, w.line.asked]).toEqual([later, later === 'after' ? [] : ['recovery-stands']])
+      if (later === 'after') continue
+      w.monad.cancel()
+      for (let i = 0; i < 2; i++) await goesFinal(w)
+      w.line.asked.length = 0
+      await pass(w, ['base'])
+      expect([lines(w)[1], w.line.asked]).toEqual(['cancelled', []])
     }
   })
 

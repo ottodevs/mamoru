@@ -873,7 +873,9 @@ export class RecoveryAttempts {
   standsHere(acc: AccountState, body: { attempt?: unknown } | null): PeerStands | null {
     if (typeof body?.attempt !== 'string') return null
     const said = this.standsIn(this.deps.chainId, acc, body.attempt)?.targets[0]
-    return said ? { ...said, ...(this.recordOf(acc, this.deps.chainId, body.attempt)?.over ? { over: true } : {}) } : null
+    if (!said) return null
+    const rec = this.recordOf(acc, this.deps.chainId, body.attempt)
+    return { ...said, ...(rec?.over ? { over: true } : {}), ...(said.state === 'left-behind' && rec?.kept ? { kept: true } : {}) }
   }
 
   /** How the request of an attempt stands on one network, also once it ended there. */
@@ -903,10 +905,14 @@ export class RecoveryAttempts {
     return a.decision === 'send' && (this.word(acc, a) ?? 'send') === 'send'
   }
 
-  /** The Safes whose operator can still say something new of them, also once the attempt ended: what waits there can be cancelled. */
+  /**
+   * The Safes whose operator can still say something new of them, also once the attempt ended or was dropped: whoever has the file can send what it
+   * signed until that can land no more, and what waits there can be cancelled.
+   */
   private asks(acc: AccountState, a: RecoveryAttempt): AttemptPeer[] {
-    if (a.decision !== 'send' || this.word(acc, a) === 'free') return []
-    return a.peers.filter((p) => p.told && !(p.stands && (OVER.includes(p.stands.state) || (a.ended && p.stands.state === 'done'))))
+    if (!a.decision || this.word(acc, a) === 'free') return []
+    const last: readonly PeerStands['state'][] = a.ended || a.decision === 'drop' ? [...OVER, 'done'] : OVER
+    return a.peers.filter((p) => p.told && (!p.stands || !!p.stands.kept || !last.includes(p.stands.state)))
   }
 
   /**

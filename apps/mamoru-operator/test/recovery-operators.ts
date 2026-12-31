@@ -267,6 +267,11 @@ export const ownClock = () => void ((LATER.now = 0), (Date.now = () => real() + 
 export const realClock = () => void (Date.now = real)
 /** So much later, for both operators. */
 export const after = (ms: number) => void (LATER.now += ms)
+/**
+ * What an operator of another test file says in this process: the ones that `boot` starts keep their watch of recovery modules at work
+ * after their test, and with no network it fails some seconds later. No pass here runs that watch.
+ */
+const ELSEWHERE = /^\[alert\] recovery module \S+ of chain \d+ was not read: /
 /** One pass of each operator, and what they said to ops. */
 export const pass = async (w: Operators, ops: ('base' | 'monad')[] = ['base', 'monad']) => {
   const err = spyOn(console, 'error').mockImplementation(() => {})
@@ -274,7 +279,7 @@ export const pass = async (w: Operators, ops: ('base' | 'monad')[] = ['base', 'm
   try {
     for (const o of ops) await w[`${o}Op`].op.tickGuardianRecoveries()
     await quiet(w)
-    return err.mock.calls.map((c) => c.map(String).join(' ')).filter((l) => l.includes('[alert]'))
+    return err.mock.calls.map((c) => c.map(String).join(' ')).filter((l) => l.includes('[alert]') && !ELSEWHERE.test(l))
   } finally {
     err.mockRestore()
     log.mockRestore()

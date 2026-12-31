@@ -1936,6 +1936,8 @@ describe('ops', () => {
     const line = { chainId: 143, safe: REMOTE, state: 'waiting', executeAfter: '9999999999', waitSeconds: WEEK }
     for (const bad of [{}, 'x', { ...line, chainId: 1 }, { ...line, safe: HOME }, { ...line, safe: 7 }, { ...line, state: 'fine' }, { ...line, state: 'toString' }, { ...line, executeAfter: 'soon' }, { ...line, executeAfter: 9 }, { ...line, waitSeconds: null }]) expect([bad, await says(bad).recoveryStands(monadCtx, 'this one').then(() => 'taken', (e: Error) => e.message)]).toEqual([bad, 'the operator on the other network did not say how its request is'])
     expect([await says(null).recoveryStands(monadCtx, 'this one'), await says({ ...line, more: 'x', over: 'yes' }).recoveryStands(monadCtx, 'this one'), await says({ ...line, executeAfter: null, over: true }).recoveryStands(monadCtx, 'this one')]).toEqual([null, line, { ...line, executeAfter: null, over: true }] as never)
+    const behind = { ...line, state: 'left-behind', executeAfter: null }
+    expect([await says({ ...behind, kept: true }).recoveryStands(monadCtx, 'this one'), await says({ ...behind, kept: 'yes' }).recoveryStands(monadCtx, 'this one')]).toEqual([{ ...behind, kept: true }, behind] as never)
     // One that did not come whole is not "nothing of it": that would end the attempt.
     const cut = new RemotePeer(143, 'http://127.0.0.1:1', SECRET, async () => new Response('{"chainId":143,"sa'))
     await expect(cut.recoveryStands(monadCtx, 'this one')).rejects.toThrow('did not say how its request is')

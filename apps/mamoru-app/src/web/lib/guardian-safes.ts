@@ -9,7 +9,7 @@ import { isCancelRecoveryOnly, isRevokeGuardianOnly, preparedModule, prevGuardia
 import { accountGuardians as joined, guardianBlockOf, type AccountGuardiansJson, type AccountSafeJson } from '@mamoru/account/guardian/every-safe'
 import { BUILT_TEAM_SAFES, type BuiltTeamSafe } from '@mamoru/account/team-safe/built'
 import { registryFor } from '@mamoru/registry'
-import { call, checkPrepared, passkeyApprove, type GuardianToSign, type SetupChecked } from './guardian.ts'
+import { call, checkPrepared, passkeyApprove, sameEnd, type GuardianToSign, type SetupChecked } from './guardian.ts'
 import { sendApproval } from './owner-flow.ts'
 
 const UNCONFIRMED = 'Mamoru could not confirm what you are about to approve. Nothing was signed.'
@@ -102,7 +102,7 @@ export async function prepareCancelOn(accountKey: string, home: Address, target:
   const module = preparedModule(request.module, registryFor(target.chainId))
   if (!module) throw new Error(UNCONFIRMED)
   const ready = await prepareStop(accountKey, home, target, 'cancel', { module })
-  if (!isAddressEqual(ready.module, module) || Number(ready.prepared.executeAfter) !== Number(request.executeAfter)) throw new Error(UNCONFIRMED)
+  if (!isAddressEqual(ready.module, module) || !sameEnd(ready.prepared.executeAfter, request.executeAfter)) throw new Error(UNCONFIRMED)
   return ready
 }
 
@@ -141,7 +141,7 @@ export async function sendThere(accountKey: string, ready: ReadyThere, signature
     await sendApproval(() => call('POST', accountKey, '/remote', { authenticatorData, clientDataJSON, signature: signature.signature, credentialId, safeTxHash: ready.prepared.safeTxHash }, AbortSignal.timeout(120_000)))
     return { state: 'kept' }
   }
-  await sendApproval(() => call('POST', accountKey, ready.action === 'setup' ? '' : `/${ready.action}`, { ...signature, chainId, safe, ...(ready.action === 'remove' ? { guardian: ready.guardian } : {}) }, AbortSignal.timeout(120_000)))
+  await sendApproval(() => call('POST', accountKey, ready.action === 'setup' ? '' : `/${ready.action}`, { ...signature, chainId, safe, ...(ready.action === 'remove' ? { guardian: ready.guardian } : {}), ...('module' in ready && ready.prepared.offer ? { offer: ready.prepared.offer } : {}) }, AbortSignal.timeout(120_000)))
   return { state: 'done' }
 }
 

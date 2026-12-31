@@ -14,6 +14,9 @@ import { sendApproval, toldUnchanged } from './owner-flow.ts'
 import { askedFor, passkeyHint, signOwnerTx } from './passkey-sign.ts'
 import { parseKeystore, type Progress } from './recovery-file.ts'
 
+/** That both say one unix second at which a recovery could end. None, or zero, is no recovery that waits, and the same as nothing. */
+export const sameEnd = (one: string | undefined, other: string | undefined): boolean => Number.isFinite(Number(one)) && Number(one) > 0 && Number(one) === Number(other)
+
 /** What the Worker answers a guardian or cancel prepare with (the operator's GuardianToSign). */
 export type GuardianToSign = {
   prepareId: string
@@ -31,6 +34,8 @@ export type GuardianToSign = {
   waitSeconds?: number
   /** otto/mamoru#615, cancel only: the unix second at which the recovery it stops could end. Absent: an operator from before. */
   executeAfter?: string
+  /** A cancel or a close on the Safe that follows the home on Monad: what it was made of, given back with the approval so that the Worker can tell it is the account's. */
+  offer?: { chainId: number; address: Address; spec: unknown }
   /** otto/mamoru#594, remove only. */
   prev?: Address
   remaining?: string

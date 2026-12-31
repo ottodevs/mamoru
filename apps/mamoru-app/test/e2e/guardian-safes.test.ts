@@ -179,6 +179,15 @@ describe('a recovery that is stopped on each Safe (#613, RC-26, RC-28)', () => {
       }
     answering(stop('cancel', 1, HOME, LONG))
     expect(await ask('cancel', { chainId: 1, safe: HOME }, LONG.toLowerCase() as Address)).toMatchObject({ module: LONG })
+    // What the Safe that follows the home was made of goes back with its approval: the Worker tells by it whose Safe it is.
+    const offer = { chainId: 143, address: MONAD, spec: { policyId: 'x' } }
+    for (const action of ['cancel', 'close']) {
+      answering(stop(action, 143, MONAD, RECOVERY_MODULE, { offer }))
+      const ready = await ask(action, { chainId: 143, safe: MONAD })
+      const asked = answering({ state: 'done' })
+      await sendThere('k', ready, sig)
+      expect(asked).toEqual([[`POST /${action}`, { ...sig, chainId: 143, safe: MONAD, offer }]])
+    }
   })
 
   test('refused: another recovery than the one that was shown, another Safe, network or module, the other stop, anything beside the cancel', async () => {
@@ -198,6 +207,11 @@ describe('a recovery that is stopped on each Safe (#613, RC-26, RC-28)', () => {
     for (const bad of [stop('cancel', 1, HOME, RECOVERY_MODULE, { executeAfter: '1798000001' }), stop('cancel', 1, HOME, RECOVERY_MODULE, { executeAfter: undefined }), stop('cancel', 1, HOME, LONG)]) {
       answering(bad)
       await expect(ask('cancel', target)).rejects.toThrow(NO)
+    }
+    // Nor is one with no end the one that was shown, whatever was shown for it.
+    for (const end of ['0', '', 'soon', 'Infinity', '-5']) {
+      answering(stop('cancel', 1, HOME, RECOVERY_MODULE, { executeAfter: end }))
+      await expect(prepareCancelOn('k', HOME, target, { module: RECOVERY_MODULE, executeAfter: end })).rejects.toThrow(NO)
     }
     const asked = answering(stop('cancel', 143, MONAD, LONG))
     await expect(ask('cancel', { chainId: 143, safe: MONAD }, LONG)).rejects.toThrow(NO)

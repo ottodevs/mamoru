@@ -39,10 +39,10 @@ export function preparedTx(t: Prepared['tx']): SafeTx | null {
 
 /**
  * The Safe of the account on `chainId` that a prepare is about: Ethereum's is at the home's address; on Monad it is the one with a row
- * of its own, or the one that follows the home, which the account's keys give with what the answer says it was made of. `owners`: the
- * home's, as last confirmed. Null: it is none of them.
+ * of its own, or the one that follows the home, which the account's keys give with what the answer says it was made of. `sets`: the
+ * owners it can have been made with, any of them. Null: it is none of them.
  */
-export async function safeThere(db: Db, home: AccountRow, chainId: ChainThere, body: unknown, owners: readonly Address[], registryOf: RemoteRegistry = defaultRemoteRegistry): Promise<Address | null> {
+export async function safeThere(db: Db, home: AccountRow, chainId: ChainThere, body: unknown, sets: readonly (readonly Address[])[], registryOf: RemoteRegistry = defaultRemoteRegistry): Promise<Address | null> {
   const b = (body ?? {}) as PreparedThere
   const said = at(b.safe)
   if (!said || b.chainId !== chainId) return null
@@ -51,12 +51,16 @@ export async function safeThere(db: Db, home: AccountRow, chainId: ChainThere, b
   if (own && isAddressEqual(said, own.address)) return said
   const o = b.offer
   if (!o || o.chainId !== chainId || !at(o.address) || !isAddressEqual(at(o.address)!, said) || typeof o.spec !== 'object' || o.spec === null) return null
-  try {
-    verifyRemote({ ...accountContext(home), owners: [...owners] }, { chainId, address: said, spec: o.spec as RemoteSpec }, registryOf)
-    return said
-  } catch {
-    return null
-  }
+  return sets.some((owners) => {
+    try {
+      verifyRemote({ ...accountContext(home), owners: [...owners] }, { chainId, address: said, spec: o.spec as RemoteSpec }, registryOf)
+      return true
+    } catch {
+      return false
+    }
+  })
+    ? said
+    : null
 }
 
 /**

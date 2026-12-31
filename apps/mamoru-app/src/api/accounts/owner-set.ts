@@ -47,6 +47,15 @@ export async function ownerSetRow(db: Env['DB'], row: AccountRow): Promise<{ bac
   return { backup, recorded, signed: signedOwnerSet(recorded ?? ownersOf(row), backup) }
 }
 
+/**
+ * The owner sets that a Safe which follows the home can have been made with, as this side knows them: the last confirmed one and the one of
+ * the creation. Its address is that of the owners it was made with, whoever owns it since.
+ */
+export async function ownerSetsOf(db: Env['DB'], row: AccountRow): Promise<Address[][]> {
+  const recorded = (await ownerSetRow(db, row))?.recorded
+  return [...(recorded ? [recorded] : []), ownersOf(row)]
+}
+
 /** Whether the recorded owner set can be built on now. `unsettled`: a proven backup's add may have run and the home could not say. */
 export type SettledOwnerSet = { state: 'settled'; owners: Address[] | null; backup: Address | null } | { state: 'unsettled'; why: string }
 

@@ -427,7 +427,7 @@ describe('a recovery that is stopped on another Safe of the account (#613, RC-26
       const good = stop(action, w.home, 1)
       const no: [string, Body, unknown][] = [
         ['another Safe', { chainId: 1, safe: w.home }, stop(action, STRANGER, 1)],
-        ['a stranger that was named', { chainId: 1, safe: STRANGER }, stop(action, STRANGER, 1)],
+        ['a stranger that was named', { chainId: 143, safe: STRANGER }, stop(action, STRANGER, 143)],
         ['the other Safe of the account', { chainId: 143, safe: SLEEVE }, following(action)],
         ['another network', { chainId: 1, safe: w.home }, stop(action, w.home, 8453)],
         ['the other stop', { chainId: 1, safe: w.home }, stop(other, w.home, 1)],
@@ -441,7 +441,7 @@ describe('a recovery that is stopped on another Safe of the account (#613, RC-26
         ['no hash', { chainId: 1, safe: w.home }, { ...good, safeTxHash: undefined }],
         ['no transaction', { chainId: 1, safe: w.home }, { ...good, tx: null }],
         ['nothing', { chainId: 1, safe: w.home }, null],
-        ['at home, another Safe', { safe: STRANGER }, stop(action, STRANGER, 8453)],
+        ['at home, another Safe', {}, stop(action, STRANGER, 8453)],
         ['at home, the other stop', {}, stop(other, w.home, 8453)],
       ]
       for (const [why, body, answer] of no) expect([action, why, await w.prepared(body, answer, path)]).toEqual([action, why, 'BUILD_MISMATCH'])
@@ -454,13 +454,38 @@ describe('a recovery that is stopped on another Safe of the account (#613, RC-26
   test('a request that does not say which Safe, network or module does not reach the operator, before the approval or with it', async () => {
     const w = await world()
     for (const action of STOPS)
-      for (const body of [{ chainId: 1 }, { chainId: 143 }, { chainId: 10, safe: w.home }, { chainId: '1', safe: w.home }, { chainId: null, safe: w.home }, { chainId: 1, safe: 'x' }, { chainId: 1, safe: null }, { safe: 'x' }, { safe: null }, { chainId: 1, safe: w.home, module: STRANGER }, { chainId: 1, safe: w.home, module: null }, { chainId: 143, safe: w.home, module: LONG }])
+      for (const body of [{ chainId: 1 }, { chainId: 143 }, { chainId: 10, safe: w.home }, { chainId: '1', safe: w.home }, { chainId: null, safe: w.home }, { chainId: 1, safe: 'x' }, { chainId: 1, safe: null }, { safe: 'x' }, { safe: null }, { chainId: 1, safe: w.home, module: STRANGER }, { chainId: 1, safe: w.home, module: null }, { chainId: 143, safe: w.home, module: LONG }, { safe: STRANGER }, { chainId: 8453, safe: STRANGER }, { chainId: 1, safe: STRANGER }])
         for (const path of [`/${action}/prepare`, `/${action}`]) expect([path, body, (await w.post(path, { ...SIG, ...body })).body.code]).toEqual([path, body, 'BAD_REQUEST'])
     expect(w.seen).toEqual([])
   })
 
+  test('the Safe that follows the home is the one of the owners it was made with, before and after they change; what it was made of comes back with the approval, and goes no further', async () => {
+    const w = await world()
+    let made: Ctx
+    await w.prepared({ chainId: 143, safe: STRANGER }, (c: Ctx) => ((made = c), {}), '/cancel/prepare')
+    const [first, now] = [follower(made!), [WALLET, ...made!.owners]]
+    const later = follower(made!, now)
+    const offer = (safe: Address, spec: unknown = specOf(w.home)) => ({ chainId: 143, address: safe, spec })
+    const prepare = (action: 'cancel' | 'close', safe: Address) => w.prepared({ chainId: 143, safe }, { ...stop(action, safe, 143), offer: offer(safe) }, `/${action}/prepare`)
+    for (const action of STOPS) expect([action, await prepare(action, first), await prepare(action, later)]).toEqual([action, 200, 'BUILD_MISMATCH'])
+    w.owners(now)
+    w.says(() => ({ state: 'done' }))
+    for (const action of STOPS) {
+      expect([action, await prepare(action, first), await prepare(action, later), await prepare(action, follower(made!, [STRANGER]))]).toEqual([action, 200, 200, 'BUILD_MISMATCH'])
+      for (const safe of [first, later]) {
+        expect((await w.post(`/${action}`, { ...SIG, chainId: 143, safe, offer: offer(safe) })).status).toBe(200)
+        expect(w.seen.at(-1)).toEqual({ path: `/${action}`, body: { ...SIG, chainId: 143, safe } })
+      }
+      const n = w.seen.length
+      for (const more of [{}, { offer: offer(later) }, { offer: offer(first, null) }, { offer: null }]) expect([action, more, (await w.post(`/${action}`, { ...SIG, chainId: 143, safe: first, ...more })).body.code]).toEqual([action, more, 'BAD_REQUEST'])
+      expect((await w.post(`/${action}`, { ...SIG, chainId: 143, safe: STRANGER, offer: offer(STRANGER) })).body.code).toBe('BAD_REQUEST')
+      expect([action, w.seen.length]).toEqual([action, n])
+    }
+  })
+
   test('the approval names its Safe all the way; a cancel takes the request of that Safe from Home and no other, and a close takes none', async () => {
     const w = await world()
+    w.sleeve()
     const END = 1_798_000_000
     for (const [chainId, safe] of [[8453, w.home], [1, w.home], [143, SLEEVE]] as const)
       w.raw.query("INSERT INTO recovery_requests_by_module (chain_id, safe, module, execute_after, account_key, started_at, new_owners, status, first_seen_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, '[]', 'pending', 'x', 'x')").run(chainId, safe.toLowerCase(), SEVEN, END, w.key)

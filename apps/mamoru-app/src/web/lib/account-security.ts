@@ -16,7 +16,7 @@ import { cancelRecoveryTx, preparedModule, RECOVERY_MODULE } from '@mamoru/accou
 import { address, baseRegistry } from '@mamoru/registry'
 import type { ApiClient } from '../api/client.ts'
 import { walletProof, type Challenge } from './backup-owner.ts'
-import type { GuardianToSign } from './guardian.ts'
+import { sameEnd, type GuardianToSign } from './guardian.ts'
 import { sendApproval } from './owner-flow.ts'
 import { askedFor, signOwnerTx } from './passkey-sign.ts'
 import { base64url, createOwnerPasskey, labelPasskey } from './passkey.ts'
@@ -316,7 +316,7 @@ export async function prepareCancel(api: Pick<ApiClient, 'guardianCancelPrepare'
   if (!module) throw new Error(NOT_CONFIRMED)
   const prepared = await api.guardianCancelPrepare(accountKey, { module })
   // An operator that names the module of a request says its end too: without it, this may be a later recovery on the same module.
-  if (due !== undefined && !(prepared.executeAfter === undefined ? on === undefined : Number(prepared.executeAfter) === Number(due))) throw new Error(NOT_CONFIRMED)
+  if (due !== undefined && !(prepared.executeAfter === undefined ? on === undefined : sameEnd(prepared.executeAfter, due))) throw new Error(NOT_CONFIRMED)
   checkCancelPrepared(prepared, safe, module)
   return { module, prepared }
 }
