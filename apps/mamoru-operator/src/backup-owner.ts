@@ -34,6 +34,8 @@ export class BackupOwnerRefusal extends Error {
     message: string,
     /** The transaction it is about, when one was sent. */
     readonly txHash?: Hex,
+    /** That one was mined and undone: it changed nothing. */
+    readonly undone?: true,
   ) {
     super(message)
     this.name = 'BackupOwnerRefusal'

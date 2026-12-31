@@ -58,6 +58,9 @@ export function witnessProblem(w: RecoveryWitnesses, unnamed: readonly string[] 
   return `recoveries cannot finish: ${have.length} of ${WITNESSES_NEEDED} independent providers${have.length ? ` (${have.join(', ')})` : ''}, see MAMORU_RPC_TRUSTED${unnamed.length ? `; not named in MAMORU_RPC_OPERATORS: ${unnamed.join(', ')}` : ''}`
 }
 
+/** The name of the setting, when it is why: a log line takes a word this long for a key and leaves it out, so it goes in the part that is not looked at. */
+export const namesSetting = (why: string): string => (why.includes('MAMORU_RECOVERY_WITNESSES') ? ' (MAMORU_RECOVERY_WITNESSES)' : '')
+
 /** Said at each start, for whoever deploys it: how many independent providers each chain has, and who they are. */
 export const witnessLine = (chains: readonly (readonly [chainId: number, w: RecoveryWitnesses | null])[]): string =>
   `independent providers that confirm recoveries (${WITNESSES_NEEDED} needed): ${chains

@@ -95,7 +95,7 @@ export function network(chainId: 8453 | 1 | 143, safe: Address) {
       if (!n.simulates || (ofOwner(calls) && !runs(calls))) throw new Error('execution reverted')
       if (!ofOwner(calls)) return { data: '0x' }
       const ran = encodeFunctionResult({ abi: safeAbi, functionName: 'execTransaction', result: true })
-      return { data: calls.length === 1 ? ran : encodeFunctionResult({ abi: aggregateAbi, functionName: 'aggregate3', result: calls.map((_, i) => ({ success: true, returnData: i === calls.length - 1 ? ran : ('0x' as const) })) }) }
+      return { data: calls.length === 1 ? ran : encodeFunctionResult({ abi: aggregateAbi, functionName: 'aggregate3', result: calls.map((_, i) => ({ success: i === calls.length - 1 || takes(calls), returnData: i === calls.length - 1 ? ran : ('0x' as const) })) }) }
     },
     readContract: async ({ address: of, functionName, args, blockHash }: { address: Address; functionName: string; args?: readonly unknown[]; blockHash?: Hex }) => {
       up()
@@ -117,11 +117,16 @@ export function network(chainId: 8453 | 1 | 143, safe: Address) {
   }) as unknown as PublicClient
   /** A transaction of the Safe, signed by an owner: the only ones here are a cancel, with the file's request before it or not. */
   const ofOwner = (calls: ReturnType<typeof callsOf>) => isAddressEqual(calls.at(-1)!.target, safe)
-  const asked = (calls: ReturnType<typeof callsOf>) => calls.some((c) => isAddressEqual(c.target, RECOVERY_MODULE))
-  /** The module takes the request once, by its nonce, and cancels only what waits. */
+  const requestIn = (calls: ReturnType<typeof callsOf>) => calls.find((c) => isAddressEqual(c.target, RECOVERY_MODULE))
+  /** The module cancels only what waits: also when the request before it did not run, if that one may fail. */
   const runs = (calls: ReturnType<typeof callsOf>) => {
-    const request = calls.find((c) => isAddressEqual(c.target, RECOVERY_MODULE))
-    if (!request) return !!n.request
+    const request = requestIn(calls)
+    return request ? takes(calls) || (request.allowFailure && !!n.request) : !!n.request
+  }
+  /** The module takes the request once, by its nonce. */
+  const takes = (calls: ReturnType<typeof callsOf>) => {
+    const request = requestIn(calls)
+    if (!request) return false
     const { functionName, args } = decodeFunctionData({ abi: socialRecoveryModuleAbi, data: request.callData })
     return functionName === 'multiConfirmRecovery' && isAddressEqual(args[0], safe) && !n.request && n.guardians.some((g) => isAddressEqual(g, args[3][0]!.signer)) && n.signedFor === n.nonce
   }
@@ -152,7 +157,7 @@ export function network(chainId: 8453 | 1 | 143, safe: Address) {
       const logs = ok ? [{ address: safe, topics: [EXECUTION_SUCCESS, safeTxHashOf(safe, chainId, { to, value: 0n, data, operation: 0, nonce: n.safeNonce })], data: '0x' }] : []
       if (ok) {
         n.safeNonce += 1n
-        cancel(hash, asked(calls) ? n.nonce + 1n : n.nonce)
+        cancel(hash, takes(calls) ? n.nonce + 1n : n.nonce)
       } else mine({})
       const receipt = { status: ok ? 'success' : 'reverted', transactionHash: hash, blockNumber: n.head, blockHash: hashOf(n.head), logs }
       receipts.set(hash, receipt)

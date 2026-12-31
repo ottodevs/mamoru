@@ -761,7 +761,7 @@ describe('the relay after the broadcast (#497)', () => {
     const waiting = world({ request: { guardiansApprovalCount: 1n, newThreshold: 1n, executeAfter: 2_000n, newOwners: [owner.address] } })
     waiting.acc.guardianRecovery = { ...record, state: 'sending', executeAfter: '0' }
     expect(await code(waiting.op.releaseGuardianRecovery(ctx.accountKey, 'stuck since monday', false))).toBe('RECOVERY_PENDING')
-    const stuck = world()
+    const stuck = world({ moduleNonce: 1n })
     expect(await code(stuck.op.releaseGuardianRecovery(ctx.accountKey, 'stuck since monday', false))).toBe('NO_RECOVERY_RECORD')
     const done = { ...record, state: 'done' as const, owner: getAddress(`0x${'5b'.repeat(20)}`) }
     stuck.acc.guardianRecoveryDone = done
@@ -841,6 +841,36 @@ describe('the relay after the broadcast (#497)', () => {
     const gone = world()
     gone.acc.guardianRecovery = { ...record, state: 'sending', executeAfter: '0', txHash: tx }
     expect(await gone.op.releaseGuardianRecovery(ctx.accountKey, 'dropped by the node, checked', false)).toEqual({ released: ['sending'], kept: null })
+  })
+
+  test('ops release: one that was seen on chain needs its nonce read as spent, whatever became of its transaction, or a node that is behind frees it while it waits', async () => {
+    const release = (w: ReturnType<typeof world>, all = false) => code(w.op.releaseGuardianRecovery(ctx.accountKey, 'the person asked by mail', all, true))
+    const states = ['waiting', 'taken', 'done', 'recovered', 'home_ready', 'bound', 'split'] as const
+    for (const state of states) {
+      for (const o of [{}, { noCode: true }]) {
+        const w = world(o)
+        w.acc.guardianRecovery = { ...record, state }
+        expect([state, o, await release(w, true), w.acc.guardianRecovery?.state]).toEqual([state, o, 'RECOVERY_IN_FLIGHT', state])
+      }
+      const spent = world({ moduleNonce: 1n })
+      spent.acc.guardianRecovery = { ...record, state }
+      expect([state, await release(spent, true), 'guardianRecovery' in spent.acc]).toEqual([state, 'OK', false])
+    }
+    // The mark of a request that somebody sent before this operator followed it there.
+    const kept = world()
+    kept.acc.guardianRecovery = { ...record, state: 'sending', executeAfter: '0', onChain: true }
+    expect([await release(kept), kept.acc.guardianRecovery?.state]).toEqual(['RECOVERY_IN_FLIGHT', 'sending'])
+    // Taken out by a reorg: once it was not there for half an hour it is as one that has to be sent, and ops has a way out.
+    for (const seen of [{}, { onChain: true as const }]) {
+      const gone = world()
+      gone.acc.guardianRecovery = { ...record, ...seen, lostAt: new Date(Date.now() - 29 * 60_000).toISOString() }
+      await gone.op.tickGuardianRecoveries()
+      expect([await release(gone), gone.acc.guardianRecovery.state]).toEqual(['RECOVERY_IN_FLIGHT', 'waiting'])
+      gone.acc.guardianRecovery.lostAt = new Date(Date.now() - 31 * 60_000).toISOString()
+      await gone.op.tickGuardianRecoveries()
+      expect([gone.acc.guardianRecovery.state, gone.acc.guardianRecovery.onChain]).toEqual(['sending', 'onChain' in seen ? 'gone' : undefined])
+      expect([await release(gone), 'guardianRecovery' in gone.acc]).toEqual(['OK', false])
+    }
   })
 
   test('ops release: one status read before and after the module read; landed at either look needs the nonce spent', async () => {

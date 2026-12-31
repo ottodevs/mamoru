@@ -92,6 +92,13 @@ describe('how one Safe stands, in a block that is final (RC-30)', () => {
     expect(await by(['one', 'one', 'two'], undefined, undefined, down)).toContain('that it is due is not confirmed')
     expect(await by(['one', 'one', 'two'], undefined, no, undefined)).toContain('that it is due is not confirmed')
     expect(await by(['one', 'one', 'two', 'three'], no, undefined, undefined, undefined)).toBe('due')
+    // Asked of a block from some moment on, one that has an older one as final says nothing, whoever it is: this operator's own node or a provider.
+    const { timestamp } = await n.client.getBlock({ blockTag: 'finalized' })
+    const old = new Proxy(n.provider(), { get: (t, k) => (k === 'getBlock' ? async (a: never) => ({ ...(await t.getBlock(a)), timestamp: timestamp - 1n }) : Reflect.get(t, k)) }) as PublicClient
+    const since = (client: PublicClient, ...of: PublicClient[]) => safeStands({ client, witnesses: of.map((c, i) => ({ operator: `p${i}`, client: c })) }, T, K3, undefined, Number(timestamp)).then((s) => s.at, (e: Error) => e.message)
+    expect([await since(n.client, n.provider(), n.provider()), await since(n.client, n.provider(), old, n.provider())]).toEqual(['due', 'due'])
+    expect(await since(n.client, n.provider(), old)).toBe('that it is due is not confirmed by 2 independent providers (p0: due, p1: no answer: the finalized block is from before what is asked)')
+    expect(await since(old, n.provider(), n.provider())).toBe('the finalized block is from before what is asked')
   })
 
   test('every read goes out for that block by its hash, on the chain that has it, whatever the client does with what it is given', async () => {
@@ -283,10 +290,32 @@ describe('who finalizes, and when (RC-30)', () => {
     expect([await asked(), await asked()]).toEqual([1, 0])
     after(NOT_THERE_AGAIN_MS)
     expect(await asked()).toBe(1)
+    // With one that is not there the home is not finalized whatever another one says: it is not asked each minute for that.
+    w.eth.n.down = true
+    after(NOT_THERE_AGAIN_MS)
+    expect([await asked(), await asked()]).toEqual([1, 0])
+    w.eth.n.down = false
     // One that did not answer is asked at the next pass.
     w.monad.n.down = true
     after(NOT_THERE_AGAIN_MS)
     expect([await asked(), await asked()]).toEqual([1, 1])
+  })
+
+  test('once the home is final, one that is not read is asked again in a minute, whatever was asked for the finalize just before', async () => {
+    const { w } = await waiting({ sibling: false })
+    waitIsOver(w)
+    await pass(w, ['base'])
+    expect(w.sent()[0]).toBe(2)
+    w.base.settle()
+    w.monad.mine(byK3)
+    w.monad.settle()
+    w.monad.n.down = true
+    await pass(w, ['base'])
+    expect(w.slots()[0]).toBe('home_ready')
+    w.monad.n.down = false
+    after(60_000)
+    await pass(w, ['base'])
+    expect(w.slots()[0]).toBe('bound')
   })
 
   test('a wait that ends soon is asked for then, and one that is over by the clock and not in the final block a few minutes later', async () => {
@@ -320,6 +349,52 @@ describe('who finalizes, and when (RC-30)', () => {
       after(NOT_THERE_AGAIN_MS)
       await pass(w, ['monad'])
       if (closed) expect([word, w.sent()[2], w.homeDown.asked]).toEqual([word, sent, []])
+    }
+  })
+
+  test('nor before its home decided, nor once it is over, freed or another one while the home is read; and what was found is not kept then', async () => {
+    const may = (w: World) => (attempts(w, 'monad') as unknown as { hereMay(acc: AccountState, rec: RecoveryRecord): Promise<boolean> }).hereMay(w.monadOp.acc, w.monadOp.acc.guardianRecovery!)
+    const ready = async () => {
+      const { w } = await waiting({ sibling: false })
+      waitIsOver(w)
+      w.base.mine(byK3)
+      w.base.settle()
+      return w
+    }
+    const w = await ready()
+    w.homeDown.says = 'staging'
+    const read = spyOn(w.base.client, 'getBlock')
+    expect([await may(w), read.mock.calls.length]).toEqual([false, 0])
+    w.homeDown.says = 'send'
+    expect([await may(w), read.mock.calls.length]).toEqual([true, 1])
+    // Over while its home's operator is asked: Base is not read for it.
+    const late = await ready()
+    const reads = spyOn(late.base.client, 'getBlock')
+    Object.defineProperty(late.homeDown, 'says', { get: () => ((late.monadOp.acc.guardianRecovery!.over = 'now'), 'send') })
+    expect([await may(late), reads.mock.calls.length]).toEqual([false, 0])
+    for (const change of [(x: World) => void (x.monadOp.acc.guardianRecovery!.over = 'now'), (x: World) => void (x.monadOp.acc.guardianRecovery!.free = true), (x: World) => void (x.monadOp.acc.guardianRecovery = { ...x.monadOp.acc.guardianRecovery! }), (x: World) => void delete x.monadOp.acc.guardianRecovery]) {
+      const v = await ready()
+      const getBlock = v.base.client.getBlock.bind(v.base.client)
+      spyOn(v.base.client, 'getBlock').mockImplementation((async (a: never) => (change(v), getBlock(a))) as never)
+      expect([change.toString(), await may(v), attempts(v, 'monad').notBefore.size]).toEqual([change.toString(), false, 0])
+    }
+  })
+
+  test('on the operator of Monad nothing is kept of when to ask for one that its chain, ops or its home ended', async () => {
+    for (const by of ['its chain', 'ops', 'end', 'free'] as const) {
+      const { w } = await waiting({ sibling: false })
+      waitIsOver(w)
+      await pass(w, ['monad'])
+      expect([by, attempts(w, 'monad').notBefore.size]).toEqual([by, 1])
+      if (by === 'end' || by === 'free') {
+        await quietly(() => attempts(w, 'monad').decideHere(w.monadOp.acc, { attempt: w.monadOp.acc.guardianRecovery!.challenge, decision: by }))
+        expect([by, !!w.monadOp.acc.guardianRecovery?.over, attempts(w, 'monad').notBefore.size]).toEqual([by, true, 0])
+        continue
+      }
+      w.monad.cancel()
+      if (by === 'ops') await quietly(() => w.monadOp.op.releaseGuardianRecovery('k@143', 'the person asked by mail', false))
+      else for (let i = 0; i < 2; i++) (w.monad.settle(), await pass(w, ['monad']))
+      expect([by, w.monadOp.acc.guardianRecovery, attempts(w, 'monad').notBefore.size]).toEqual([by, undefined, 0])
     }
   })
 
@@ -371,6 +446,18 @@ describe('who finalizes, and when (RC-30)', () => {
     expect(w.sent()[0]).toBe(1)
   })
 
+  test('what the one provider of the home says is told without its key', async () => {
+    const { w } = await waiting({ sibling: false })
+    waitIsOver(w)
+    ;(w.monadOp.op.cfg as { trustedScrub?: (t: string) => string }).trustedScrub = (t) => t.replaceAll('k-1', '***')
+    spyOn(w.base.client, 'getBlock').mockImplementation((async () => Promise.reject(new Error('no k-1 here'))) as never)
+    const err = spyOn(console, 'error').mockImplementation(() => {})
+    await w.monadOp.op.tickGuardianRecoveries()
+    const said = err.mock.calls.map((c) => c.join(' ')).join('\n')
+    err.mockRestore()
+    expect([said.includes('Base: how its recovery stands is not known, asked again in a minute: no *** here'), said.includes('k-1')]).toEqual([true, false])
+  })
+
   test('two providers of Ethereum have to say it too, and what one of them says is told without its key', async () => {
     type Sees = Parameters<Net['provider']>[0]
     const early: Sees = () => ({ request: { newOwners: [K3], executeAfter: 9_999_999_999n } })
@@ -391,6 +478,14 @@ describe('who finalizes, and when (RC-30)', () => {
       err.mockRestore()
       expect(said).toContain('one: no answer: no ***')
       expect([said.includes(key), said.includes('k-1')]).toEqual([false, false])
+      // Before what it said is cut: half a key is one that nothing finds.
+      of!.eth.provider = () => ({ getBlock: () => Promise.reject(new Error(`${'x '.repeat(58)}abcd-efgh`)) }) as never
+      ;(w.baseOp.op.cfg as { trustedScrub?: (t: string) => string }).trustedScrub = (t) => t.replaceAll('abcd-efgh', '***')
+      const cut = spyOn(console, 'error').mockImplementation(() => {})
+      await w.baseOp.op.tickGuardianRecoveries()
+      const half = cut.mock.calls.map((c) => c.join(' ')).join('\n')
+      cut.mockRestore()
+      expect([half.includes('one: no answer: x x'), half.includes('abcd')]).toEqual([true, false])
     }
   })
 
@@ -632,7 +727,8 @@ describe('the ones that stay behind (RC-27, RC-31, RC-32)', () => {
     }
     expect([w.slots()[0], progress(w).state, locked(w, 'home')]).toEqual(['home_ready', 'home_ready', true])
     w.eth.n.down = false
-    after(NOT_THERE_AGAIN_MS)
+    // In a minute, and not in the few that they are given when there is nothing to read again.
+    after(60_000)
     await goesFinal(w)
     expect([w.slots()[0], locked(w, 'home')]).toEqual(['bound', false])
 

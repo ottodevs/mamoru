@@ -21,8 +21,7 @@ import { writeRegistry } from './chain-writes.ts'
 import { makeScrubber, Operator, type OperatorConfig } from './operator.ts'
 import { readPoolDepth } from './remote-depth.ts'
 import { recoveryTeller } from './recovery-state.ts'
-import { RECOVERS_EVERY_SAFE } from './guardian-recovery.ts'
-import { recoveryWitnesses, witnessLine } from './recovery-witnesses.ts'
+import { namesSetting, recoveryWitnesses, witnessLine } from './recovery-witnesses.ts'
 import { noncePeers, Relayer } from './relayer.ts'
 import { BRIDGE_MONAD_CHAIN_ID, MonadBridge } from './bridge-monad.ts'
 import { ReturnHome } from './return-home.ts'
@@ -772,21 +771,22 @@ export function wireHomeAndEthereum(bo: Pick<BridgeOut, 'backupPort' | 'approver
  */
 export function recoveryReadersFor(o: { chainId: number; monad?: { client: PublicClient | null; upstream?: string; trusted: readonly string[] }; home?: PublicClient; operators?: string; setting?: string }): { readers: NonNullable<OperatorConfig['recoveryReaders']>; problem: string | null } {
   if (o.chainId !== BASE_CHAIN_ID) return o.home ? { readers: { [BASE_CHAIN_ID]: { client: o.home, witnesses: 'none' } }, problem: null } : { readers: {}, problem: 'no recovery of an account with a Safe here starts: its home on Base is not read (MAMORU_HOME_RPC_URL)' }
-  if (!o.monad?.client || !o.monad.upstream) return { readers: {}, problem: null }
+  if (!o.monad?.client || !o.monad.upstream) return { readers: {}, problem: 'no recovery of an account with a Safe on Monad starts: Monad is not read here (MAMORU_MONAD_RPC_URL)' }
   try {
     const { witnesses, problem } = recoveryWitnesses({ upstream: o.monad.upstream, trusted: o.monad.trusted, operators: o.operators, setting: o.setting, forked: isLoopback(o.monad.upstream) })
     return { readers: { [BRIDGE_MONAD_CHAIN_ID]: { client: o.monad.client, witnesses } }, problem: problem && `on Monad, ${problem.replace('MAMORU_RPC_TRUSTED', 'the trusted RPCs of Monad')}` }
   } catch (e) {
-    // It stops no recovery but those of an account with a Safe there, and nothing else that this operator does.
-    return { readers: {}, problem: `on Monad, recoveries cannot finish: ${e instanceof Error ? e.message : String(e)}` }
+    // It stops no recovery but those of an account with a Safe there, and nothing else that this operator does. Whoever asks for one is refused for this.
+    const why = e instanceof Error ? e.message : String(e)
+    return { readers: { [BRIDGE_MONAD_CHAIN_ID]: { client: o.monad.client, witnesses: [], problem: why } }, problem: `on Monad, recoveries cannot finish: ${why}` }
   }
 }
 
-/** What a recovery of every Safe lacks, told to ops at boot: by the live operator, and only once such a recovery is offered. Before that nothing needs it. */
-export const recoveryLacks = (problem: string | null, o: { live: boolean; shadow: boolean; every?: boolean }): string | null => ((o.every ?? RECOVERS_EVERY_SAFE) && o.live && !o.shadow ? problem : null)
+/** What a recovery of every Safe lacks, told to ops at boot: by the live operator, and only once it offers such a recovery (`every`, its own switch). Before that nothing needs it. */
+export const recoveryLacks = (problem: string | null, o: { live: boolean; shadow: boolean; every: boolean }): string | null => (o.every && o.live && !o.shadow ? problem : null)
 
 /** Every URL of a provider that a recovery is confirmed by, or that says how it stands: what one of them answers can end in the log. */
-export const recoveryUrls = (env: Record<string, string | undefined>): string[] => [...['MAMORU_MONAD_RPC_TRUSTED', 'MAMORU_L1_RPC_TRUSTED'].flatMap((name) => urlsFromEnv(name, '', env)), ...(env.MAMORU_HOME_RPC_URL ? [env.MAMORU_HOME_RPC_URL] : [])]
+export const recoveryUrls = (env: Record<string, string | undefined>): string[] => ['MAMORU_MONAD_RPC_URL', 'MAMORU_MONAD_RPC_TRUSTED', 'MAMORU_L1_RPC_URL', 'MAMORU_L1_RPC_TRUSTED', 'MAMORU_HOME_RPC_URL'].flatMap((name) => urlsFromEnv(name, '', env))
 
 /**
  * otto/mamoru#613 (spec 018 RC-33): who tells the app Worker that a recovery finished: the live operator alone. A shadow, a
@@ -1037,8 +1037,6 @@ export async function bootOperator(o: BootOptions) {
     operators: process.env.MAMORU_RPC_OPERATORS,
     setting: process.env.MAMORU_RECOVERY_WITNESSES,
   })
-  const lacks = recoveryLacks(recoveryRead.problem, { live, shadow: !!o.shadow })
-  if (lacks) logErr('[alert]', lacks)
   // otto/mamoru#278: a V4 home's returns from its Safe on Monad, minted here by the relayer (a live, writing operator only).
   const monadV4 = (): { v4: Address; usdc: Address } | null => {
     try {
@@ -1157,6 +1155,12 @@ export async function bootOperator(o: BootOptions) {
     relayer,
     store,
   )
+  const recoveryNeeds = (problem: string | null) => {
+    const lacks = recoveryLacks(problem, { live, shadow: !!o.shadow, every: operator.everySafe })
+    if (lacks) logErr(`[alert]${namesSetting(lacks)}`, lacks)
+  }
+  recoveryNeeds(recoveryRead.problem)
+  if (chainId === BASE_CHAIN_ID && !o.l1RpcUrl) recoveryNeeds('no recovery of an account starts: Ethereum is not read here (MAMORU_L1_RPC_URL)')
   // otto/mamoru#512: no Safe on another chain for an account whose home holds a recovery guardian (it would hold none).
   for (const peer of Object.values(remotePeers)) peer.guard = (accountKey, ctx, step) => operator.remoteMayStart(accountKey, ctx, step)
   // otto/mamoru#251: an account's own Safe on a remote chain is provisioned when its approval lands, and again every
@@ -1373,9 +1377,8 @@ export async function bootOperator(o: BootOptions) {
     bridgeOut = new BridgeOut(l1, l1Relayer, o.stateDir, fetch, Date.now, process.env.ACROSS_API_KEY, enabledFor, aa, chainId === BASE_CHAIN_ID ? { client, relayer } : null)
     guard = bridgeOut.bundlerGuard()
     const bo = bridgeOut
-    // otto/mamoru#613: said only once a recovery can need them here.
     bo.recoveryWitnesses = l1Confirm.witnesses
-    if (l1Confirm.problem && RECOVERS_EVERY_SAFE && live && !o.shadow) logErr('[alert]', `on Ethereum, ${l1Confirm.problem.replace('MAMORU_RPC_TRUSTED', 'MAMORU_L1_RPC_TRUSTED')}`)
+    recoveryNeeds(l1Confirm.problem && `on Ethereum, ${l1Confirm.problem.replace('MAMORU_RPC_TRUSTED', 'MAMORU_L1_RPC_TRUSTED')}`)
     // otto/mamoru#212: USDC on its way to Base counts toward the account's cap.
     operator.bridgeInFlight = (accountKey) => bo.inFlightUsdc(accountKey)
     // otto/mamoru#309: the sibling's C is the C a V4 home of the account signs on Base.

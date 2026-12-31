@@ -1691,6 +1691,49 @@ describe('a request whose transaction was mined and reverted (RC-23)', () => {
     expect([w.locked()[0], w.baseOp.acc.recoveryAttempt!.ended]).toEqual([false, 'ops released its request on Base'])
   })
 
+  test('nor on a record that is a copy by then, because a write failed while it was sent: it is told and counted by the next try, once', async () => {
+    const w = world({ sibling: false, monad: false })
+    w.base.n.sends = 'fails'
+    const { send } = w.base
+    const attempts = (w.baseOp.op as unknown as { recoveryAttempts(): { stored(acc: object, change: () => void): void } }).recoveryAttempts()
+    w.base.send = async (...a) => {
+      const r = await send(...a)
+      w.baseOp.disk.full = true
+      expect(() => attempts.stored(w.baseOp.acc, () => {})).toThrow('ENOSPC')
+      w.baseOp.disk.full = false
+      return r
+    }
+    const body = await asks(await list(w))
+    const err = spyOn(console, 'error').mockImplementation(() => {})
+    await w.baseOp.op.startRecovery(ctx, body)
+    await quiet(w)
+    const told = err.mock.calls.map((c) => c.map(String).join(' ')).filter((l) => l.includes('mined and reverted'))
+    err.mockRestore()
+    expect([told, w.base.n.sent.length, w.baseOp.acc.guardianRecovery!.reverts]).toEqual([[], 1, undefined])
+    w.base.send = send
+    after(KEPT_RETRY_MOST_MS)
+    told.push(...(await pass(w)).filter((l) => l.includes('mined and reverted')))
+    expect([told.length, w.base.n.sent.length, w.baseOp.acc.guardianRecovery!.reverts?.n]).toEqual([1, 1, 1])
+  })
+
+  test('by a node that is behind it is not counted yet: the next try finds it by its hash', async () => {
+    const w = world({ sibling: false, monad: false })
+    // The file signed for the second request of that module; a node of before the first one answers right after the send.
+    w.base.n.nonce = 1n
+    w.base.n.sends = 'fails'
+    const relay = (w.baseOp.op as unknown as { recoveryRelayOf(c: number): { read: (...a: unknown[]) => Promise<object> } }).recoveryRelayOf(8453)
+    const { read } = relay
+    relay.read = async (...a) => ({ ...(await read.apply(relay, a)), ...(w.base.n.sent.length === 1 && w.baseOp.acc.guardianRecovery!.tries === 1 ? { recoveryNonce: 0n } : {}) })
+    await start(w, await asks(await list(w)))
+    const seen = [[w.base.n.sent.length, w.baseOp.acc.guardianRecovery!.reverts?.n]]
+    for (let i = 0; i < 2; i++) {
+      after(KEPT_RETRY_MOST_MS)
+      await pass(w)
+      seen.push([w.base.n.sent.length, w.baseOp.acc.guardianRecovery!.reverts?.n])
+    }
+    expect(seen).toEqual([[1, undefined], [1, 1], [2, 2]])
+  })
+
   test('one whose answer was lost is known at the next try, and counts once', async () => {
     const w = world({ sibling: false, monad: false })
     w.base.n.sends = 'fails'
@@ -1866,6 +1909,22 @@ describe('ops', () => {
     expect((await fetch(`${url}/internal/recovery-decision/${body.nonce}`, { method: 'POST' })).status).toBe(405)
   })
 
+  test('refused where nobody can confirm Monad: the reason is in the log, and it is the setting when that is what keeps them out', async () => {
+    const w = world({ sibling: false })
+    for (const [reader, why] of [
+      [undefined, 'chain 143: not read here (MAMORU_MONAD_RPC_URL)'],
+      [{ client: w.monad.client, witnesses: [] }, 'chain 143: recoveries cannot finish: 0 of 2 independent providers, see the trusted RPCs of that chain'],
+      [{ client: w.monad.client, witnesses: [], problem: 'MAMORU_RECOVERY_WITNESSES=none is for a fork' }, 'refused (MAMORU_RECOVERY_WITNESSES): chain 143: '],
+    ] as const) {
+      ;(w.baseOp.op.cfg as { recoveryReaders?: object }).recoveryReaders = reader ? { 143: reader } : {}
+      const err = spyOn(console, 'error').mockImplementation(() => {})
+      const said = await w.baseOp.op.recoveryTargets(ctx, { guardian: FILE }).then(() => 'OK', (e: { code: string }) => e.code)
+      const lines = err.mock.calls.map((c) => c.map(String).join(' '))
+      err.mockRestore()
+      expect([said, lines.length, lines[0]]).toEqual(['RECOVERY_NOT_OFFERED', 1, expect.stringContaining(why)])
+    }
+  })
+
   test('an answer of the other operator that is not one of its own is no answer', async () => {
     const says = (body: unknown) => new RemotePeer(143, 'http://127.0.0.1:1', SECRET, async () => Response.json(body))
     const target = { kind: 'left-out', chainId: 143, safe: REMOTE, reason: 'no-file', hasMoney: false }
@@ -1876,10 +1935,13 @@ describe('ops', () => {
     // What it says of its request is shown to the person, and its date is compared with the others'.
     const line = { chainId: 143, safe: REMOTE, state: 'waiting', executeAfter: '9999999999', waitSeconds: WEEK }
     for (const bad of [{}, 'x', { ...line, chainId: 1 }, { ...line, safe: HOME }, { ...line, safe: 7 }, { ...line, state: 'fine' }, { ...line, state: 'toString' }, { ...line, executeAfter: 'soon' }, { ...line, executeAfter: 9 }, { ...line, waitSeconds: null }]) expect([bad, await says(bad).recoveryStands(monadCtx, 'this one').then(() => 'taken', (e: Error) => e.message)]).toEqual([bad, 'the operator on the other network did not say how its request is'])
-    expect([await says(null).recoveryStands(monadCtx, 'this one'), await says({ ...line, more: 'x' }).recoveryStands(monadCtx, 'this one'), await says({ ...line, executeAfter: null }).recoveryStands(monadCtx, 'this one')]).toEqual([null, line, { ...line, executeAfter: null }] as never)
+    expect([await says(null).recoveryStands(monadCtx, 'this one'), await says({ ...line, more: 'x', over: 'yes' }).recoveryStands(monadCtx, 'this one'), await says({ ...line, executeAfter: null, over: true }).recoveryStands(monadCtx, 'this one')]).toEqual([null, line, { ...line, executeAfter: null, over: true }] as never)
     // One that did not come whole is not "nothing of it": that would end the attempt.
     const cut = new RemotePeer(143, 'http://127.0.0.1:1', SECRET, async () => new Response('{"chainId":143,"sa'))
     await expect(cut.recoveryStands(monadCtx, 'this one')).rejects.toThrow('did not say how its request is')
+    // The ones that hand on what came say null of it, as they always did.
+    cut.guard = async () => null
+    expect([await cut.guardian(monadCtx, 'cancel', {}), await cut.remoteGuardian(monadCtx, 'prepare'), await cut.releaseStatus(monadCtx)]).toEqual([null, null, null] as never)
     for (const bad of [null, {}, { attempt: 'another' }]) await expect(says(bad).recoveryStage(monadCtx, { nonce: 'this one' } as never)).rejects.toThrow('did not say that it has the request')
     for (const bad of [null, { attempt: 'another', has: 'has-it' }, { attempt: 'this one', has: 'maybe' }]) await expect(says(bad).recoveryDecide(monadCtx, 'this one', 'send')).rejects.toThrow('did not say that it has the decision')
     expect(await says({ attempt: 'this one', has: 'has-it' }).recoveryDecide(monadCtx, 'this one', 'send')).toBe('has-it')

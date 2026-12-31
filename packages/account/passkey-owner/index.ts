@@ -228,16 +228,16 @@ export async function verifyApproval(signature: Hex, hash: Hex, signer: Approvin
 const aggregateAbi = parseAbi(['struct Call3 { address target; bool allowFailure; bytes callData; }', 'struct Result { bool success; bytes returnData; }', 'function aggregate3(Call3[] calls) payable returns (Result[] returnData)'])
 
 /**
- * `calls` as one Multicall3 call, in order, where any of them failing reverts them all. `results` gives what each returned, and throws
- * unless every one says that it succeeded.
+ * `calls` as one Multicall3 call, in order, where any of them failing reverts them all, but one that `mayFail`. `results` gives what each returned,
+ * and throws unless every other one says that it succeeded.
  */
-export function inOneCall(calls: readonly { to: Address; data: Hex }[], registry: Registry = baseRegistry): { to: Address; data: Hex; results: (data: Hex | undefined) => Hex[] } {
+export function inOneCall(calls: readonly { to: Address; data: Hex; mayFail?: true }[], registry: Registry = baseRegistry): { to: Address; data: Hex; results: (data: Hex | undefined) => Hex[] } {
   return {
     to: address('Multicall3', registry),
-    data: encodeFunctionData({ abi: aggregateAbi, functionName: 'aggregate3', args: [calls.map((c) => ({ target: c.to, allowFailure: false, callData: c.data }))] }),
+    data: encodeFunctionData({ abi: aggregateAbi, functionName: 'aggregate3', args: [calls.map((c) => ({ target: c.to, allowFailure: !!c.mayFail, callData: c.data }))] }),
     results: (data) => {
       const said = decodeFunctionResult({ abi: aggregateAbi, functionName: 'aggregate3', data: data ?? '0x' })
-      if (said.length !== calls.length || said.some((r) => !r.success)) throw new Error('inOneCall: a call inside it failed')
+      if (said.length !== calls.length || said.some((r, i) => !r.success && !calls[i]!.mayFail)) throw new Error('inOneCall: a call inside it failed')
       return said.map((r) => r.returnData)
     },
   }

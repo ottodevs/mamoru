@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { encodeFunctionData, getAddress, isAddress, isAddressEqual, isHash, pad, parseAbi, parseAbiItem, parseEventLogs, TransactionNotFoundError, TransactionReceiptNotFoundError, toHex, zeroAddress, type Hex, type Log, type PublicClient, type TransactionReceipt } from 'viem'
+import { encodeFunctionData, formatEther, getAddress, isAddress, isAddressEqual, isHash, pad, parseAbi, parseAbiItem, parseEventLogs, TransactionNotFoundError, TransactionReceiptNotFoundError, toHex, zeroAddress, type Hex, type Log, type PublicClient, type TransactionReceipt } from 'viem'
 import type { UserOperation } from 'viem/account-abstraction'
 import type { AccountContext, Address, BridgeOutRoute, BridgeOutToSign, BridgeOutView, EthConvert, EthConvertToSign, MigrateV4Input, OwnerSignature } from '@mamoru/domain'
 import { address, baseRegistry, entryPointV07Abi, erc20Abi, ethereumRegistry, safeAbi, type Registry } from '@mamoru/registry'
@@ -22,7 +22,7 @@ import type { BundlerGuard } from './bundler.ts'
 import { L1Bundler, MAX_CONSTANT_FEE, PaymasterError, RATE_SLACK_BPS, RpcRefused, type Erc20Paymaster, type GasPrice } from './paymaster.ts'
 import { Lock } from './lock.ts'
 import { HttpError } from './operator.ts'
-import { logErr, RELAYER_READ_MS, RelayerWatch, type RelayerBalance } from './metrics.ts'
+import { logErr, RELAYER_READ_MS, RelayerWatch, shortAddress, type RelayerBalance } from './metrics.ts'
 import { SIGNED_KEPT } from './relayer.ts'
 import type { RecoveryWitnesses } from './recovery-witnesses.ts'
 import { readinessMismatch, stepReady, userOpOutcome, type AnnounceAnswer, type OnSigned, type OpOutcome, type ReadyFlow, type ReadyPorts, type SendAnswer, type SentOp } from './readiness.ts'
@@ -233,9 +233,26 @@ export const MAX_GAS_PRICE_WEI = 3_000_000_000n
 export const RELAYER_DEMAND_MS = 24 * 3_600_000
 /** Most the relayer spends on Ethereum per UTC day across all accounts: 0.005 ETH (~150 moves at today's prices). */
 export const DAILY_BUDGET_WEI = 5_000_000_000_000_000n
-/** How long what stops a recovery waits for another send on Ethereum to end, and how often it looks. The Worker waits 90 s for the whole answer. */
-export const STOP_TURN_MS = 45_000
-const STOP_POLL_MS = 250
+/**
+ * Spec 018 RC-26: what stops a recovery on Ethereum is not held back by what others spend. So many a day (UTC) for one Safe have a ledger of
+ * their own, apart from the day's budget and the gas ceiling, and each may cost ten times that budget. The ones after go as any other send:
+ * who holds a recovery file could ask and cancel without end, and a request waits for days, so the next day is still in time.
+ */
+export const STOPS_PER_SAFE_DAY = 3
+export const STOP_MOST_WEI = 10n * DAILY_BUDGET_WEI
+/**
+ * What that ledger takes in one day for all accounts before only the first of each Safe is on it, and the second and third go as any other send: 0.05
+ * ETH, as much as the dearest one may cost. At the gas ceiling of the other sends that is about 70 of them, so only a very dear day or somebody who
+ * asks and cancels on purpose gets there. The first of a Safe is never refused for what others spent. Ops is told when the day's budget is passed on
+ * it, and at each doubling.
+ */
+export const STOPS_DAY_WEI = STOP_MOST_WEI
+/** How long one waits in all for others that are being sent. The Worker waits 90 s for the whole answer, with a signer made first and both mined. */
+export const STOP_TURN_MS = 30_000
+/** Once its signer is made, how long nothing else is sent before what it was made for: a few reads. */
+export const STOP_NEXT_MS = 20_000
+/** What stops a recovery of `safe`. `makes`: it only makes the signer that then stops it, which is counted apart. */
+export type Stop = { safe: Address; makes?: true }
 /** Moves one account may start per UTC day. */
 export const MOVES_PER_ACCOUNT_DAY = 3
 /** Gas the deploy and the owner transaction used on the fork, with margin: the gas limits sent, and the spend bound. */
@@ -484,7 +501,7 @@ function sentForAccount(v: unknown): SentForAccount | null {
   return sentOk && opsOk && (earlier === undefined || earlier === true) && !Object.keys(more).length ? (v as SentForAccount) : null
 }
 
-type Journal = { onEthereum?: Record<string, SentForAccount>; onEthereumVersion?: number; siblings?: Record<string, StoredSibling>; converts?: Record<string, StoredConvert>; convertDays?: Record<string, { day: string; n: number }>; reservations?: Record<string, Reservation>; cctpBurns?: Record<string, string[]>; routes: Record<string, Stored>; spent: { day: string; wei: string }; moves: Record<string, { day: string; n: number }>; mintDays?: Record<string, { n: number; wei: string }>; cctpNonces?: Record<string, string[]> }
+type Journal = { onEthereum?: Record<string, SentForAccount>; onEthereumVersion?: number; siblings?: Record<string, StoredSibling>; converts?: Record<string, StoredConvert>; convertDays?: Record<string, { day: string; n: number }>; reservations?: Record<string, Reservation>; cctpBurns?: Record<string, string[]>; routes: Record<string, Stored>; spent: { day: string; wei: string }; moves: Record<string, { day: string; n: number }>; mintDays?: Record<string, { n: number; wei: string }>; cctpNonces?: Record<string, string[]>; /** By Safe, what stopped its recoveries on that day. */ stops?: { day: string; safes: Record<string, { n: number; made: number; wei: string }>; /** How often ops was told what they take. */ told?: number } }
 
 const NON_TERMINAL = new Set<BridgeOutRoute['state']>(['sending', 'deposited', 'unconfirmed', 'expired'])
 
@@ -636,6 +653,8 @@ function view(r: Stored | undefined, enabled: boolean): BridgeOutView {
   return { route, enabled }
 }
 
+const busy = () => new HttpError(503, 'BRIDGE_BUSY', 'another move from Ethereum is being sent, try again in a minute')
+
 export class BridgeOut {
   private readonly prepared = new Map<string, Prepared>()
   private readonly statusAt = new Map<string, number>()
@@ -692,7 +711,7 @@ export class BridgeOut {
       for (const accountKey of [j.siblings, j.routes, j.converts, j.onEthereum].flatMap((rows) => Object.keys(rows ?? {}))) onEthereum[accountKey] = { ...onEthereum[accountKey], earlier: true }
       this.marked = true
     }
-    return { onEthereum, onEthereumVersion: ON_ETHEREUM_VERSION, siblings: j.siblings ?? {}, routes: j.routes ?? {}, converts, convertDays: j.convertDays ?? {}, spent: j.spent ?? empty.spent, moves: j.moves ?? {}, mintDays: j.mintDays ?? {}, cctpNonces: j.cctpNonces ?? {}, cctpBurns: j.cctpBurns ?? {}, reservations }
+    return { onEthereum, onEthereumVersion: ON_ETHEREUM_VERSION, siblings: j.siblings ?? {}, routes: j.routes ?? {}, converts, convertDays: j.convertDays ?? {}, spent: j.spent ?? empty.spent, moves: j.moves ?? {}, mintDays: j.mintDays ?? {}, cctpNonces: j.cctpNonces ?? {}, cctpBurns: j.cctpBurns ?? {}, reservations, ...(j.stops ? { stops: j.stops } : {}) }
   }
 
   private save(): void {
@@ -736,6 +755,44 @@ export class BridgeOut {
     const next = cur + wei
     this.journal.spent = { day, wei: (next > 0n ? next : 0n).toString() }
     this.save()
+  }
+
+  /** What stopped the recoveries of a Safe on `day`. */
+  private stopsOn(day: string, safe: Address): { n: number; made: number; wei: string } {
+    return (this.journal.stops?.day === day && this.journal.stops.safes[safe.toLowerCase()]) || { n: 0, made: 0, wei: '0' }
+  }
+
+  /** The same of all of them. */
+  private allStopsOn(day: string): bigint {
+    return this.journal.stops?.day === day ? Object.values(this.journal.stops.safes).reduce((a, s) => a + BigInt(s.wei), 0n) : 0n
+  }
+
+  /** Whether this one is on the ledger of what stops recoveries (STOPS_PER_SAFE_DAY, STOPS_DAY_WEI). */
+  private ownLedger(stop: Stop): boolean {
+    const day = this.day()
+    const { n, made } = this.stopsOn(day, stop.safe)
+    return (stop.makes ? made : n) < (this.allStopsOn(day) >= STOPS_DAY_WEI ? 1 : STOPS_PER_SAFE_DAY)
+  }
+
+  /** The ledger of what stops recoveries: `n` more of them, and what they cost. */
+  private spendStop(day: string, stop: Stop, n: number, wei: bigint): void {
+    const cur = this.stopsOn(day, stop.safe)
+    const next = BigInt(cur.wei) + wei
+    const { safes, told = 0 } = this.journal.stops?.day === day ? this.journal.stops : { safes: {} }
+    this.journal.stops = { day, safes: { ...safes, [stop.safe.toLowerCase()]: { n: cur.n + (stop.makes ? 0 : n), made: cur.made + (stop.makes ? n : 0), wei: (next > 0n ? next : 0n).toString() } }, told }
+    this.save()
+  }
+
+  /** Ops is told when that ledger passes the day's budget of everything else, and at each double, once each: nothing but the relayer's balance ends it. */
+  private tellStops(day: string): void {
+    const all = this.allStopsOn(day)
+    const told = this.journal.stops?.told ?? 0
+    let passed = 0
+    for (let at = DAILY_BUDGET_WEI; all > at; at *= 2n) passed++
+    if (passed <= told) return
+    this.journal.stops!.told = passed
+    this.save()
+    logErr(`[alert] what stops recoveries on Ethereum took ${formatEther(all)} ETH today (${day}), more than the day's budget of everything else (${formatEther(DAILY_BUDGET_WEI)}); told again at the double${all >= STOPS_DAY_WEI ? '. From now on only the first of each Safe is on that ledger' : ''}:`, `${Object.keys(this.journal.stops!.safes).length} Safes`)
   }
 
   /** The Ethereum side of the account: the Base context, chain id 1. Same address, or refused. */
@@ -866,15 +923,14 @@ export class BridgeOut {
   }
 
   /**
-   * Refuses a send whose most expensive outcome would cross today's budget, the gas ceiling or the relayer's balance. One that stops a
-   * recovery (spec 018 RC-26) is charged to the day as any other, and is not held by what the others took of it nor by that ceiling: it may
-   * cost a day's budget by itself. Each needs a request that waits there and an approval of an owner.
+   * Refuses a send whose most expensive outcome would cross today's budget, the gas ceiling or the relayer's balance. `apart`: one that stops a
+   * recovery and is on its own ledger (`ownLedger`). It needs a request that waits there and an approval of an owner.
    */
-  private async affordable(gas: bigint, stops = false): Promise<bigint> {
+  private async affordable(gas: bigint, apart = false): Promise<bigint> {
     const price = await this.l1.getGasPrice()
     const bound = gas * price * 2n
-    if (stops ? bound > DAILY_BUDGET_WEI : price > MAX_GAS_PRICE_WEI) throw new HttpError(503, 'BRIDGE_GAS_HIGH', 'Ethereum gas is too high right now, try later')
-    if (!stops && this.committed() + bound > DAILY_BUDGET_WEI) throw new HttpError(503, 'BRIDGE_BUDGET', 'moves from Ethereum are paused for today, try tomorrow')
+    if (apart ? bound > STOP_MOST_WEI : price > MAX_GAS_PRICE_WEI) throw new HttpError(503, 'BRIDGE_GAS_HIGH', 'Ethereum gas is too high right now, try later')
+    if (!apart && this.committed() + bound > DAILY_BUDGET_WEI) throw new HttpError(503, 'BRIDGE_BUDGET', 'moves from Ethereum are paused for today, try tomorrow')
     if ((await this.l1.getBalance({ address: this.relayer.address })) < bound) this.relayerEmpty()
     return bound
   }
@@ -884,10 +940,12 @@ export class BridgeOut {
    * the receipt keeps it charged; a receipt then replaces it with what the transaction really cost. One that failed before it was
    * signed cost nothing and can cost nothing any more, so its bound is given back: every move from Ethereum shares the day.
    */
-  private async charged(accountKey: string | null, tx: { to: Address; data: Hex; gas: bigint }, onSent?: (hash: Hex) => void, onSigned?: (hash: Hex, nonce: number) => void, only?: { nonce: number; beside: readonly Hex[]; lost?: true }, stops = false): Promise<{ hash: Hex; receipt: TransactionReceipt }> {
-    const bound = await this.affordable(tx.gas, stops)
+  private async charged(accountKey: string | null, tx: { to: Address; data: Hex; gas: bigint }, onSent?: (hash: Hex) => void, onSigned?: (hash: Hex, nonce: number) => void, only?: { nonce: number; beside: readonly Hex[]; lost?: true }, stop?: Stop): Promise<{ hash: Hex; receipt: TransactionReceipt }> {
+    const apart = stop && this.ownLedger(stop) ? stop : null
+    const bound = await this.affordable(tx.gas, !!apart)
     const day = this.day()
-    this.spend(bound)
+    const charge = (wei: bigint, n = 0) => (apart ? this.spendStop(day, apart, n, wei) : this.spend(wei))
+    charge(bound, 1)
     let signed = false
     let r: { hash: Hex; receipt: TransactionReceipt }
     try {
@@ -902,12 +960,14 @@ export class BridgeOut {
         signed = true
       }, only)
     } catch (e) {
-      if (!signed && this.day() === day) this.spend(-bound)
+      if (!signed && this.day() === day) charge(-bound, -1)
+      if (signed && apart) this.tellStops(day)
       throw e
     }
     const cost = r.receipt.gasUsed * r.receipt.effectiveGasPrice
     // Mined after midnight: the bound was the day before's.
-    if (cost < bound && this.day() === day) this.spend(cost - bound)
+    if (cost < bound && this.day() === day) charge(cost - bound)
+    if (apart) this.tellStops(day)
     return r
   }
 
@@ -1190,7 +1250,7 @@ export class BridgeOut {
   async submit(ctx: AccountContext, body: OwnerSignature): Promise<BridgeOutView> {
     // One move is sent at a time (the guard of the operator's bundler is per move). Another account's submit does
     // not queue behind it: it is told to retry, its approval still valid.
-    if (this.inFlight || this.bundling.size > 0) throw new HttpError(503, 'BRIDGE_BUSY', 'another move from Ethereum is being sent, try again in a minute')
+    if (this.taken()) throw busy()
     const p = await this.take(this.prepared, ctx, body)
     const { signature, signer, create } = await this.approval(ctx, p, body)
     // Turned off on /ops between the prepare and the signature: nothing is sent.
@@ -1209,20 +1269,77 @@ export class BridgeOut {
 
   private inFlight = false
 
+  /** One is being sent. The bundler may still hold a userOp whose client call timed out: that counts as being sent. */
+  private sendingOne(): boolean {
+    return this.inFlight || this.bundling.size > 0
+  }
+
+  /** Whether anything but a stop has to wait: also for one that waits its turn, or whose signer was just made. */
+  private taken(): boolean {
+    return this.sendingOne() || this.turns.length > 0 || !!this.next
+  }
+
   /** The lock, never queued: a move already being sent answers BRIDGE_BUSY. Bounded by the bundler/relayer timeouts. */
   private exclusive<T>(fn: () => Promise<T>): Promise<T> {
-    // The bundler may still hold a userOp whose client call timed out: that counts as being sent.
-    if (this.inFlight || this.bundling.size > 0) return Promise.reject(new HttpError(503, 'BRIDGE_BUSY', 'another move from Ethereum is being sent, try again in a minute'))
+    return this.taken() ? Promise.reject(busy()) : this.alone(fn)
+  }
+
+  private alone<T>(fn: () => Promise<T>): Promise<T> {
     this.inFlight = true
     return this.lock.run(fn).finally(() => {
       this.inFlight = false
+      this.turn()
     })
   }
 
-  /** spec 018 RC-26: what stops a recovery waits for the one that is being sent. Its owner approved it already, and would have to again. */
-  private async inTurn<T>(fn: () => Promise<T>): Promise<T> {
-    for (let left = STOP_TURN_MS; (this.inFlight || this.bundling.size > 0) && left > 0; left -= STOP_POLL_MS) await this.sleep(STOP_POLL_MS)
-    return this.exclusive(fn)
+  /** STOP_TURN_MS and STOP_NEXT_MS, shorter in a test. */
+  stopTurnMs = STOP_TURN_MS
+  stopNextMs = STOP_NEXT_MS
+  /** What stops a recovery and waits for the one that is being sent, in the order it came. */
+  private readonly turns: { go: () => void }[] = []
+  /** The Safe whose signer was just made: what it was made for goes next, before any that waits. */
+  private next: { safe: string; over: ReturnType<typeof setTimeout> } | null = null
+
+  /** Nothing is being sent now: the first that waits goes. */
+  private turn(): void {
+    if (!this.sendingOne() && !this.next) this.turns.shift()?.go()
+  }
+
+  private nextIs(stop: Stop | null): void {
+    if (this.next) clearTimeout(this.next.over)
+    this.next = stop && { safe: stop.safe.toLowerCase(), over: setTimeout(() => (this.nextIs(null), this.turn()), this.stopNextMs) }
+  }
+
+  /**
+   * Spec 018 RC-26: what stops a recovery waits for the one that is being sent. Its owner approved it already, and would have to again. The making of
+   * a signer and what it is made for wait once.
+   */
+  private inTurn<T>(stop: Stop, fn: () => Promise<T>): Promise<T> {
+    const go = async () => {
+      this.nextIs(null)
+      return this.alone(async () => {
+        const done = await fn()
+        if (stop.makes) this.nextIs(stop)
+        return done
+      })
+    }
+    if (!this.sendingOne() && (this.next ? this.next.safe === stop.safe.toLowerCase() : !this.turns.length)) return go()
+    return new Promise((resolve, reject) => {
+      const mine = { go: () => (clearTimeout(late), void go().then(resolve, reject)) }
+      const late = setTimeout(() => {
+        this.turns.splice(this.turns.indexOf(mine), 1)
+        reject(busy())
+      }, this.stopTurnMs)
+      this.turns.push(mine)
+    })
+  }
+
+  /** The same, with ops told when it could not go: its owner wants to stop a recovery and cannot from here. */
+  private stopping<T>(stop: Stop, fn: () => Promise<T>): Promise<T> {
+    return this.inTurn(stop, fn).catch((e: unknown) => {
+      if (e instanceof HttpError) logErr(`[alert] what stops a recovery of ${shortAddress(stop.safe)} on Ethereum was not sent (${e.code}), and its owner has to approve it again:`, e)
+      throw e
+    })
   }
 
   /** #180: hands the signed userOp to the bundler, then follows it by its hash. Nothing is spent by Mamoru. */
@@ -1435,11 +1552,13 @@ export class BridgeOut {
       after: (key: Hex, cost: bigint, refund: bigint) => {
         this.bundling.delete(key)
         this.settle(key, cost - refund)
+        this.turn()
       },
       failed: (key: Hex, signed: boolean) => {
         this.bundling.delete(key)
         // Never signed for broadcast: nothing can be spent. Signed: unknown, it stays until settleReservations().
         if (!signed) this.settle(key, 0n)
+        this.turn()
       },
     }
   }
@@ -1712,7 +1831,7 @@ export class BridgeOut {
   }
 
   async submitConvert(ctx: AccountContext, body: OwnerSignature): Promise<BridgeOutView> {
-    if (this.inFlight || this.bundling.size > 0) throw new HttpError(503, 'BRIDGE_BUSY', 'another move from Ethereum is being sent, try again in a minute')
+    if (this.taken()) throw busy()
     const p = await this.take(this.preparedConvert, ctx, body)
     const { signature, create } = await this.approval(ctx, p, body)
     this.on(ctx.accountKey)
@@ -1830,7 +1949,7 @@ export class BridgeOut {
    * that Safe may be signed or on its way (a sibling setup or its prepare, a conversion, a move on the relayer path): its
    * Safe nonce is the one such an add would sign.
    */
-  backupPort(): { client: PublicClient; relayer: () => Address; witnesses: () => RecoveryWitnesses; send: (tx: { to: Address; data: Hex }, onSigned: (hash: Hex, nonce: number) => void, most?: bigint, turn?: () => Promise<void>, only?: { nonce: number; beside: readonly Hex[] }, stops?: boolean) => Promise<{ hash: Hex; receipt: TransactionReceipt }>; busy: (accountKey: string) => Promise<boolean>; forget: (accountKey: string) => void; unsettled: (accountKey: string, safe: Address, final: { hash: Hex; timestamp: bigint }) => Promise<string | null>; sentFor: (accountKey: string) => boolean; spendLost: (accountKey: string) => Promise<void> } {
+  backupPort(): { client: PublicClient; relayer: () => Address; witnesses: () => RecoveryWitnesses; send: (tx: { to: Address; data: Hex }, onSigned: (hash: Hex, nonce: number) => void, most?: bigint, turn?: () => Promise<void>, only?: { nonce: number; beside: readonly Hex[] }, stop?: Stop) => Promise<{ hash: Hex; receipt: TransactionReceipt }>; busy: (accountKey: string) => Promise<boolean>; forget: (accountKey: string) => void; unsettled: (accountKey: string, safe: Address, final: { hash: Hex; timestamp: bigint }) => Promise<string | null>; sentFor: (accountKey: string) => boolean; spendLost: (accountKey: string) => Promise<void> } {
     return {
       client: this.l1,
       witnesses: () => this.recoveryWitnesses,
@@ -1839,7 +1958,7 @@ export class BridgeOut {
       spendLost: (accountKey) => this.spendLost(accountKey),
       sentFor: (accountKey) => [this.journal.siblings, this.journal.routes, this.journal.converts, this.journal.onEthereum].some((of) => !!of?.[accountKey]),
       relayer: () => this.relayer.address,
-      send: (tx, onSigned, most, turn, only, stops) => (stops ? this.inTurn(() => this.sendSafeChange(tx, onSigned, most, turn, only, stops)) : this.exclusive(() => this.sendSafeChange(tx, onSigned, most, turn, only))),
+      send: (tx, onSigned, most, turn, only, stop) => (stop ? this.stopping(stop, () => this.sendSafeChange(tx, onSigned, most, turn, only, stop)) : this.exclusive(() => this.sendSafeChange(tx, onSigned, most, turn, only))),
       busy: async (accountKey) => {
         const c = this.journal.siblings?.[accountKey]
         if (c && (c.state === 'sending' || c.state === 'unconfirmed')) return true
@@ -1888,14 +2007,14 @@ export class BridgeOut {
     })
   }
 
-  /** otto/mamoru#508: one change of the owners or, up to `most` gas, of the guardians, or a step of a recovery, on Ethereum from the relayer, charged to the day; `turn` is asked once nothing else is being sent, `onSigned` runs before the broadcast. `only`: Relayer.send. `stops`: affordable. */
-  private async sendSafeChange(tx: { to: Address; data: Hex }, onSigned: (hash: Hex, nonce: number) => void, most = OWNER_ADD_GAS, turn?: () => Promise<void>, only?: { nonce: number; beside: readonly Hex[] }, stops = false): Promise<{ hash: Hex; receipt: TransactionReceipt }> {
+  /** otto/mamoru#508: one change of the owners or, up to `most` gas, of the guardians, or a step of a recovery, on Ethereum from the relayer, charged to the day; `turn` is asked once nothing else is being sent, `onSigned` runs before the broadcast. `only`: Relayer.send. `stop`: charged apart. */
+  private async sendSafeChange(tx: { to: Address; data: Hex }, onSigned: (hash: Hex, nonce: number) => void, most = OWNER_ADD_GAS, turn?: () => Promise<void>, only?: { nonce: number; beside: readonly Hex[] }, stop?: Stop): Promise<{ hash: Hex; receipt: TransactionReceipt }> {
     this.wantRelayer()
     await turn?.()
     const est = await this.l1.estimateGas({ account: this.relayer.address, to: tx.to, data: tx.data })
     const gas = (est * 13n) / 10n
     if (gas > most) throw new Error(`${most === OWNER_ADD_GAS ? 'owner add' : 'the change'} would take ${est} gas`)
-    return this.charged(null, { ...tx, gas }, undefined, onSigned, only, stops)
+    return this.charged(null, { ...tx, gas }, undefined, onSigned, only, stop)
   }
 
   /** otto/mamoru#507: the account has a sibling row on Ethereum in any state (set up, on its way, failed after a deploy), or a sibling approval waiting to be signed. */
@@ -2040,7 +2159,7 @@ export class BridgeOut {
 
   async submitSibling(ctx: AccountContext, body: OwnerSignature): Promise<SiblingView> {
     if (!oneAuthV4Deployment(ethereumRegistry)) throw new HttpError(404, 'SIBLING_NOT_OFFERED', 'Mamoru on Ethereum is not available for this account yet')
-    if (this.inFlight || this.bundling.size > 0) throw new HttpError(503, 'BRIDGE_BUSY', 'another move from Ethereum is being sent, try again in a minute')
+    if (this.taken()) throw busy()
     const p = await this.take(this.preparedSibling, ctx, body)
     const { signature, create } = await this.approval(ctx, p, body)
     // otto/mamoru#507: the home's owners are read again under the owner-set lock, which a backup add holds for its whole
@@ -2273,7 +2392,7 @@ export class BridgeOut {
       logErr(`[alert] bridge-out sibling ${accountKey.slice(0, 8)}: the enable of ${c.safe} did not land after ${c.resends ?? 0} resends; the account stays blocked until ops looks`, undefined)
       return
     }
-    if (this.inFlight || this.bundling.size > 0) return
+    if (this.taken()) return
     const data = c.execData
     const seen = { l1Tx: c.l1Tx, sentAt: c.sentAt }
     await this.exclusive(async () => {
@@ -2432,7 +2551,7 @@ export class BridgeOut {
     const now = this.now()
     if (c.legAt && now - Date.parse(c.legAt) < (c.leg?.state === 'failed' && c.leg.kind !== 'relay' ? SIBLING_LEG_RETRY_MS : SIBLING_IDLE_MS)) return
     if (c.legFails?.day === this.day() && c.legFails.n >= SIBLING_LEG_FAILS) return
-    if (this.inFlight || this.bundling.size > 0 || (await this.blocking(this.journal.routes[accountKey]))) return
+    if (this.taken() || (await this.blocking(this.journal.routes[accountKey]))) return
     c.legAt = new Date(now).toISOString()
     this.save()
     const safe = c.safe
@@ -2673,7 +2792,7 @@ export class BridgeOut {
     if (c.leg?.state === 'sending' || c.leg?.state === 'unconfirmed') return { wait: 'another sibling op in flight' }
     // Review r1 of #253 (P2): the relay's own count of failed ops (the engine's swap and bridge keep theirs).
     if (c.relayFails?.day === this.day() && c.relayFails.n >= SIBLING_LEG_FAILS) return { wait: `${c.relayFails.n} failed relays today` }
-    if (this.inFlight || this.bundling.size > 0 || (await this.blocking(this.journal.routes[accountKey]))) return { wait: 'a move from Ethereum is under way' }
+    if (this.taken() || (await this.blocking(this.journal.routes[accountKey]))) return { wait: 'a move from Ethereum is under way' }
     const nonce = await this.siblingNonce(c.safe)
     if (c.opNonce && nonce > BigInt(c.opNonce.nonce)) {
       await this.recoverNonce(accountKey, c)

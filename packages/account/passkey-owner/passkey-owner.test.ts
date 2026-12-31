@@ -290,6 +290,13 @@ describe('the approving signer (otto/mamoru#613, spec 018)', () => {
     expect(w.results(answer([true, '0xaa'], [true, '0x'], [true, '0xbb']))).toEqual(['0xaa', '0x', '0xbb'])
     for (const bad of [answer([true, '0xaa'], [false, '0x'], [true, '0xbb']), answer([true, '0xaa'], [true, '0xbb']), answer([true, '0x'], [true, '0x'], [true, '0x'], [true, '0xbb'])]) expect(() => w.results(bad)).toThrow(/failed/)
     for (const none of [undefined, '0x' as Hex]) expect(() => w.results(none)).toThrow()
+    // One that may fail is no failure of the whole, and only that one.
+    const may = inOneCall(calls.map((c, i) => (i === 1 ? { ...c, mayFail: true as const } : c)), ethereumRegistry)
+    expect(decodeFunctionData({ abi, data: may.data }).args[0].map((c) => c.allowFailure)).toEqual([false, true, false])
+    const failed = () => may.results(answer([true, '0xaa'], [false, '0x'], [true, '0xbb']))
+    expect(failed).not.toThrow()
+    expect(failed()).toEqual(['0xaa', '0x', '0xbb'])
+    expect(() => may.results(answer([true, '0xaa'], [true, '0x'], [false, '0x']))).toThrow('a call inside it failed')
   })
 
   test('RC-06: a Safe the creation passkey is no longer an owner of still plans its owner changes, for the passkey that is', () => {

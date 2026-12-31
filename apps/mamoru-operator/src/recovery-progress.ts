@@ -19,6 +19,9 @@ function stands(r: Pick<RecoveryRecord, 'chainId' | 'safe' | 'requestedAt' | 'ex
   return { state, startedAt: r.requestedAt, readyAt: executeAfter, targets: [{ chainId: r.chainId, safe: r.safe, state: target, executeAfter, waitSeconds }] }
 }
 
+/** What another operator says of its request. `over`: nothing more of it is sent or finalized there, whatever its chain shows still. */
+export type PeerStands = RecoveryStands['targets'][number] & { over?: true }
+
 /** Of an attempt that ended, and this operator never sent it nor saw it on chain. */
 export const neverLeft = (r: RecoveryRecord): boolean => !!r.over && r.state === 'sending' && !hasLeft(r)
 
@@ -67,7 +70,7 @@ export function withOthers(home: RecoveryStands, others: RecoveryStands[]): Reco
 export function attemptStands(a: RecoveryAttempt, own: RecoveryStands[]): RecoveryStands {
   // Of one that is over, what has no record never left: that Safe is as it was.
   const state = a.ended || a.decision === 'drop' ? 'left-behind' : 'staged'
-  const line = (t: AttemptTarget, said?: RecoveryStands['targets'][number]): RecoveryStands => ({ state: 'staging', startedAt: a.startedAt, readyAt: null, targets: [said ?? { chainId: t.chainId, safe: t.safe, state, executeAfter: null, waitSeconds: t.waitSeconds }] })
+  const line = (t: AttemptTarget, { over: _, ...said }: Partial<PeerStands> = {}): RecoveryStands => ({ state: 'staging', startedAt: a.startedAt, readyAt: null, targets: [said.state ? (said as PeerStands) : { chainId: t.chainId, safe: t.safe, state, executeAfter: null, waitSeconds: t.waitSeconds }] })
   const [home, ...rest] = a.own.map((t) => own.find((s) => s.targets[0]!.chainId === t.chainId) ?? line(t))
   const all = withOthers(home!, [...rest, ...a.peers.map((p) => line(p, p.stands))])
   // Whoever finalized the home, also after the attempt ended or was dropped: what the account is follows from its chain (RC-27).

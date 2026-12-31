@@ -245,9 +245,9 @@ export type RecoveryRecord = {
   home?: string
   /** RC-32: the home's operator said that the account is bound or split: nothing but this request holds the lock here. */
   free?: true
-  /** It was seen on chain once. A reorg can take it out and the chain can come back to it: that it is not there is never that nobody sent it. */
-  onChain?: true
-  /** RC-28: the transactions in which an owner's cancel left right behind this request, both or neither. What the file signed is public with them. */
+  /** It was seen on chain once. A reorg can take it out and the chain can come back to it: that it is not there is never that nobody sent it. `gone`: it was not there any more for long enough to be sent again. */
+  onChain?: true | 'gone'
+  /** RC-28: the transactions in which an owner's cancel left right behind this request. What the file signed is public with them. */
   closes?: string[]
   /**
    * RC-38: no owner is one the account had, and either the request never landed or the block that shows it is not final yet:
@@ -598,14 +598,15 @@ export class GuardianRecoveryRelay {
    */
   async sendKept(rec: RecoveryRecord, keep: () => void): Promise<KeptStep> {
     const later = (why: string): KeptStep => ({ kind: 'later', why })
+    // RC-28: by itself the request would be there with nothing to cancel it, against what an owner signed. Whether that close landed is for the chain.
+    const closed = 'an owner closed it: it is not sent by itself any more'
+    if (rec.closes?.length) return later(closed)
     const safe = getAddress(rec.safe) as Address
     const module = getAddress(rec.module!) as Address
-    const { closes } = rec
     try {
       const status = rec.txHash ? await this.txStatus(rec.txHash as Hex) : 'absent'
       // One that landed is there, whatever the module shows: a node behind would have it sent, and paid for, a second time.
       if (status === 'pending' || status === 'landed') return { kind: 'there' }
-      for (const hash of rec.closes ?? []) if ((await this.txStatus(hash as Hex)) === 'pending') return { kind: 'there' }
       const r = await this.read(safe, undefined, module)
       if (r.kind !== 'safe') return later(r.kind === 'none' ? 'the Safe reads as not deployed' : r.error)
       if (r.recoveryNonce !== BigInt(rec.recoveryNonce)) {
@@ -623,8 +624,8 @@ export class GuardianRecoveryRelay {
       const call = this.keptCall(rec, now.guardians)
       await this.simulate(call, 'RECOVERY_SIMULATION_FAILED')
       const { hash, receipt } = await this.deps.send(call, (hash) => {
-        // No lock keeps an owner's close out (RC-28): with one on its way, the request by itself would be there with nothing to cancel it.
-        if (rec.closes !== closes) throw new Error('an owner closed it while the chain was read')
+        // No lock keeps an owner's close out.
+        if (rec.closes?.length) throw new Error(closed)
         const { state, txHash } = rec
         Object.assign(rec, { state: 'sending', txHash: hash })
         try {
@@ -637,9 +638,10 @@ export class GuardianRecoveryRelay {
         }
       })
       if (receipt.status !== 'reverted') return { kind: 'sent' }
-      // The same here: not read, it is counted by the next try, which finds it by its hash.
+      // The same here: not read, or by a node that is behind, it is counted by the next try, which finds it by its hash.
       const after = await this.read(safe, undefined, module)
       if (after.kind !== 'safe') return later('its transaction was mined and reverted, and the module could not be read')
+      if (after.recoveryNonce < BigInt(rec.recoveryNonce)) return later('its transaction was mined and reverted, and the module nonce reads as older than the one it was signed with')
       return after.recoveryNonce > BigInt(rec.recoveryNonce) ? { kind: 'there' } : { kind: 'reverted', hash }
     } catch (e) {
       return later(firstLine(e))
@@ -713,6 +715,7 @@ export class GuardianRecoveryRelay {
   closing(rec: RecoveryRecord): Closing {
     const [module, guardian, recoveryNonce] = [getAddress(rec.module!) as Address, getAddress(rec.guardian) as Address, BigInt(rec.recoveryNonce)]
     return {
+      challenge: rec.challenge!,
       module,
       guardian,
       recoveryNonce,

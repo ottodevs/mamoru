@@ -20,7 +20,7 @@ import { pinTestA1 } from '../../../packages/account/one-auth/pin-fixture.ts'
 import { factorySpec } from '../../../packages/scenarios/monad/webauthn-factory.ts'
 import { SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
 import { BACKUP_CONFIRM_POLL_MS } from '../src/backup-owner.ts'
-import { ACROSS_SPOKE_POOL, BridgeOut, DAILY_BUDGET_WEI, LOST_NONCE_RETRY_MS, L1_USDC, MAX_GAS_PRICE_WEI, USEROP_VERIFY_GAS, type AccountAbstraction, STOP_TURN_MS } from '../src/bridge-out.ts'
+import { ACROSS_SPOKE_POOL, BridgeOut, DAILY_BUDGET_WEI, LOST_NONCE_RETRY_MS, L1_USDC, MAX_GAS_PRICE_WEI, STOP_MOST_WEI, STOP_NEXT_MS, STOP_TURN_MS, STOPS_DAY_WEI, USEROP_VERIFY_GAS, type AccountAbstraction } from '../src/bridge-out.ts'
 import { GUARDIAN_CHANGE_GAS } from '../src/guardian.ts'
 import { SIGNED_KEPT } from '../src/relayer.ts'
 import type { Operator, OperatorConfig } from '../src/operator.ts'
@@ -1352,50 +1352,231 @@ describe('RC-40, RC-41: a home that changed its owners, and no Safe on Ethereum 
     expect([seen, e.s.sent.length]).toEqual([['0x5a01'], 1])
   })
 
-  test('RC-26: what stops a recovery there is held neither by the day nor by the price of any other send, and waits for the one that is being sent', async () => {
-    const e = ethereum()
-    const port = e.bo.backupPort()
-    const day = e.bo as unknown as { spend(wei: bigint): void; committed(): bigint }
-    const tx = (data: Hex, stops?: boolean, turn?: () => Promise<void>) => quiet(() => port.send({ to: RELAYER, data }, () => {}, GUARDIAN_CHANGE_GAS, turn, undefined, stops).then(({ hash }) => hash, (x: Error) => x.message)).then((r) => r.out)
-    const sent = () => e.s.sent.map((s) => s.data)
-    // Dearer than any other send may be.
-    e.s.gasPrice = MAX_GAS_PRICE_WEI + 1n
-    expect(await tx('0x5a01')).toContain('gas is too high')
-    expect(await tx('0x5a02', true)).toBe(toHex(1n, { size: 32 }))
-    // The others took all of the day.
-    day.spend(DAILY_BUDGET_WEI)
-    e.s.gasPrice = 1_000_000n
-    expect(await tx('0x5a03')).toContain('paused for today')
-    const before = day.committed()
-    expect(await tx('0x5a04', true)).toBe(toHex(2n, { size: 32 }))
-    // It is on the day's bill all the same.
-    expect(day.committed()).toBeGreaterThan(before)
-    // More than a whole day for one: 117,000 gas, and twice its price.
-    e.s.gasPrice = DAILY_BUDGET_WEI / 234_000n + 1n
-    expect(await tx('0x5a05', true)).toContain('gas is too high')
-    e.s.gasPrice -= 1n
-    expect(await tx('0x5a06', true)).toBe(toHex(3n, { size: 32 }))
-    expect(sent()).toEqual(['0x5a02', '0x5a04', '0x5a06'])
+  describe('RC-26: what stops a recovery there', () => {
+    const OTHER = `0x5a7e${'00'.repeat(17)}02` as Address
+    type Ledger = { spend(wei: bigint): void; committed(): bigint; journal: { stops?: { day: string; safes: Record<string, { n: number; made: number; wei: string }>; told?: number } }; spendStop(day: string, stop: { safe: Address }, n: number, wei: bigint): void; tellStops(day: string): void; day(): string; now: () => number; stopTurnMs: number; stopNextMs: number; l1: { getBalance: () => Promise<bigint> } }
+    const inside = (e: ReturnType<typeof ethereum>) => e.bo as unknown as Ledger
+    /** What it is told: its hash, or why not; and what ops is. */
+    const sender = (e: ReturnType<typeof ethereum>) => async (data: Hex, stop?: { safe: Address; makes?: true }, turn?: () => Promise<void>) => {
+      const { out, logged } = await quiet(() => e.bo.backupPort().send({ to: RELAYER, data }, () => {}, GUARDIAN_CHANGE_GAS, turn, undefined, stop).then(({ hash }) => hash, (x: Error & { code?: string }) => x.code ?? x.message))
+      return [out, logged.filter((l) => l.startsWith('[alert]')).length] as const
+    }
+    const nth = (n: number): readonly [string, number] => [toHex(n, { size: 32 }), 0]
+    /** 117,000 gas, and twice its price. */
+    const DEAREST = STOP_MOST_WEI / 234_000n
+    const sent = (e: ReturnType<typeof ethereum>) => e.s.sent.map((s) => s.data)
 
-    const f = ethereum()
-    Object.assign(port, f.bo.backupPort())
-    let go = () => {}
-    let polls = 0
-    f.bo.sleep = async () => void (++polls === 3 && go())
-    const first = tx('0x5b01', false, () => new Promise((done) => (go = done)))
-    expect(await tx('0x5b02', true)).toBe(toHex(2n, { size: 32 }))
-    expect([await first, polls >= 3, f.s.sent.map((s) => s.data)]).toEqual([toHex(1n, { size: 32 }), true, ['0x5b01', '0x5b02']])
-    // One that does not end: it is refused, and not for good.
-    polls = 3
-    const stuck = tx('0x5b03', false, () => new Promise((done) => (go = done)))
-    expect(await tx('0x5b04', true)).toContain('another move from Ethereum is being sent')
-    expect(polls).toBe(3 + STOP_TURN_MS / 250)
-    // Anything else is told at once, as before.
-    expect(await tx('0x5b04')).toContain('another move from Ethereum is being sent')
-    expect(polls).toBe(3 + STOP_TURN_MS / 250)
-    go()
-    await stuck
-    expect(await tx('0x5b05', true)).toBe(toHex(4n, { size: 32 }))
+    test('the first three of a Safe in a day are held neither by the day nor by the price of any other send, and are not on its bill; each may cost ten times that day, and one that is refused is said to ops', async () => {
+      const e = ethereum()
+      const [tx, day] = [sender(e), inside(e)]
+      const me = { safe: SAFE }
+      // Dearer than any other send may be.
+      e.s.gasPrice = MAX_GAS_PRICE_WEI + 1n
+      expect(await tx('0x5a01')).toEqual(['BRIDGE_GAS_HIGH', 0])
+      expect(await tx('0x5a02', me)).toEqual(nth(1))
+      // The others took all of the day.
+      day.spend(DAILY_BUDGET_WEI)
+      e.s.gasPrice = 1_000_000n
+      expect(await tx('0x5a03')).toEqual(['BRIDGE_BUDGET', 0])
+      expect(await tx('0x5a04', me)).toEqual(nth(2))
+      expect(day.committed()).toBe(DAILY_BUDGET_WEI)
+      // Refused, or never signed: that is none of the three.
+      e.s.gasPrice = DEAREST + 1n
+      expect(await tx('0x5a05', me)).toEqual(['BRIDGE_GAS_HIGH', 1])
+      e.s.gasPrice = DEAREST
+      const { getBalance } = day.l1
+      day.l1.getBalance = async () => 234_000n * DEAREST - 1n
+      expect((await tx('0x5a06', me))[1]).toBeGreaterThan(0)
+      day.l1.getBalance = getBalance
+      e.s.unsigned = true
+      expect(await tx('0x5a07', me)).toEqual(['HTTP 503', 0])
+      e.s.unsigned = false
+      expect(day.journal.stops!.safes).toEqual({ [SAFE.toLowerCase()]: { n: 2, made: 0, wei: String(2n * 100_000n * 1_000_000n) } })
+      expect(await tx('0x5a08', me)).toEqual(nth(3))
+      // From the fourth on it is like any other: the day holds it, its price too, and it is on that bill.
+      e.s.gasPrice = 1_000_000n
+      expect(await tx('0x5a09', me)).toEqual(['BRIDGE_BUDGET', 1])
+      day.spend(-DAILY_BUDGET_WEI)
+      e.s.gasPrice = MAX_GAS_PRICE_WEI + 1n
+      expect(await tx('0x5a10', me)).toEqual(['BRIDGE_GAS_HIGH', 1])
+      e.s.gasPrice = 1_000_000n
+      expect(await tx('0x5a11', me)).toEqual(nth(4))
+      expect(day.committed()).toBe(100_000n * 1_000_000n)
+      // Another account has its own three, and so has the making of a signer.
+      day.spend(DAILY_BUDGET_WEI)
+      expect([await tx('0x5a12', { safe: OTHER }), await tx('0x5a13', { ...me, makes: true })]).toEqual([nth(5), nth(6)])
+      expect([await tx('0x5a14', me), await tx('0x5a15', me)]).toEqual([['BRIDGE_BUDGET', 1], ['BRIDGE_BUDGET', 1]])
+      expect(day.journal.stops!.safes[SAFE.toLowerCase()]).toMatchObject({ n: 3, made: 1 })
+      // On disk: another process counts on from there, until the day is over.
+      const again = ethereum({ dir: e.dir })
+      const next = sender(again)
+      expect(await next('0x5a16', me)).toEqual(['BRIDGE_BUDGET', 1])
+      inside(again).now = () => Date.now() + 86_400_000
+      inside(again).spend(DAILY_BUDGET_WEI)
+      for (let i = 1; i < 4; i++) expect(await next('0x5a17', me)).toEqual(nth(i))
+      expect(await next('0x5a18', me)).toEqual(['BRIDGE_BUDGET', 1])
+      expect(Object.keys(inside(again).journal.stops!.safes)).toEqual([SAFE.toLowerCase()])
+      expect(sent(e)).toEqual(['0x5a02', '0x5a04', '0x5a08', '0x5a11', '0x5a12', '0x5a13'])
+    })
+
+    test('what they take in a day is told to ops when it passes what everything else may take, and at each double, once', async () => {
+      const e = ethereum()
+      const day = inside(e)
+      const told = async (stop: Address, wei: bigint, at = day) => (await quiet(async () => (at.spendStop(at.day(), { safe: stop }, 1, wei), at.tellStops(at.day())))).logged.filter((l) => l.startsWith('[alert]'))
+      const D = DAILY_BUDGET_WEI
+      // As much is not more.
+      expect(await told(SAFE, D)).toEqual([])
+      const first = await told(OTHER, 1n)
+      expect([first.length, !!first[0]?.includes('took 0.005000000000000001 ETH today') && first[0].includes('2 Safes'), !!first[0]?.includes('only the first')]).toEqual([1, true, false])
+      // What a receipt gives back, and what is charged again, is not a second time.
+      expect([await told(SAFE, -D), await told(SAFE, D), await told(SAFE, D - 1n)]).toEqual([[], [], []])
+      expect((await told(SAFE, 1n)).length).toBe(1)
+      // Two doubles in one are one.
+      expect((await told(OTHER, 7n * D)).length).toBe(1)
+      // On disk, until the day is over.
+      const again = inside(ethereum({ dir: e.dir }))
+      expect([again.journal.stops?.told, (await told(SAFE, 0n, again)).length]).toEqual([4, 0])
+      const last = await told(SAFE, 8n * D, again)
+      expect([last.length, last[0]!.includes('only the first of each Safe')]).toEqual([1, true])
+      again.now = () => Date.now() + 86_400_000
+      expect([(await told(SAFE, D, again)).length, (await told(SAFE, 1n, again)).length]).toEqual([0, 1])
+    })
+
+    test('and by what they really took: when the receipt of one is there, or when it was signed and has none', async () => {
+      const e = ethereum()
+      const [tx, day] = [sender(e), inside(e)]
+      // Its receipt says 100,000 of gas at 1,000,000 wei. By what it could take the first is far over the budget, and by what it took just at it.
+      e.s.gasPrice = DAILY_BUDGET_WEI / 200_000n + 1n
+      day.spendStop(day.day(), { safe: SAFE }, 0, DAILY_BUDGET_WEI - 100_000n * 1_000_000n)
+      expect(await tx('0x5e11', { safe: SAFE })).toEqual(nth(1))
+      expect(await tx('0x5e12', { safe: OTHER })).toEqual([nth(2)[0], 1])
+      expect(day.journal.stops?.told).toBe(1)
+      // The bill of the others tells nothing.
+      const x = ethereum()
+      x.s.gasPrice = 1_000_000n
+      await sender(x)('0x5e13')
+      expect(inside(x).journal.stops).toBeUndefined()
+      const lost = ethereum()
+      // By the most it can have cost.
+      lost.s.gasPrice = DAILY_BUDGET_WEI / 200_000n + 1n
+      lost.s.timesOut = 1
+      expect((await sender(lost)('0x5e14', { safe: SAFE }))[1]).toBe(1)
+    })
+
+    test('once they took so much in a day, only the first of each Safe is on that ledger: nobody loses it for what others spent', async () => {
+      const e = ethereum()
+      const [tx, day] = [sender(e), inside(e)]
+      e.s.gasPrice = 1_000_000n
+      expect(await tx('0x5e01', { safe: SAFE })).toEqual(nth(1))
+      day.spend(DAILY_BUDGET_WEI)
+      const third = `0x5a7e${'00'.repeat(17)}03` as Address
+      // Not yet.
+      await quiet(async () => (day.spendStop(day.day(), { safe: third }, 1, STOPS_DAY_WEI - 2n * 100_000n * 1_000_000n), day.tellStops(day.day())))
+      expect(await tx('0x5e02', { safe: SAFE })).toEqual(nth(2))
+      // The second and the third go as any other send, and the first of another, with its signer, is not held by any of it.
+      expect(await tx('0x5e03', { safe: SAFE })).toEqual(['BRIDGE_BUDGET', 1])
+      e.s.gasPrice = MAX_GAS_PRICE_WEI + 1n
+      expect(await tx('0x5e04', { safe: OTHER, makes: true })).toEqual(nth(3))
+      expect(await tx('0x5e05', { safe: OTHER })).toEqual(nth(4))
+      e.s.gasPrice = 1_000_000n
+      expect(await tx('0x5e06', { safe: OTHER })).toEqual(['BRIDGE_BUDGET', 1])
+      day.spend(-DAILY_BUDGET_WEI)
+      expect([await tx('0x5e07', { safe: OTHER }), day.committed()]).toEqual([nth(5), 100_000n * 1_000_000n])
+      expect(day.journal.stops!.safes[OTHER.toLowerCase()]).toMatchObject({ n: 1, made: 1 })
+    })
+
+    test('three signers are made for it in a day apart from the bill of the others, too', async () => {
+      const e = ethereum()
+      const tx = sender(e)
+      inside(e).spend(DAILY_BUDGET_WEI)
+      inside(e).stopNextMs = 0
+      const make = { safe: SAFE, makes: true } as const
+      for (let i = 1; i < 4; i++) {
+        expect(await tx('0x5b01', make)).toEqual(nth(i))
+        await Bun.sleep(5)
+      }
+      expect(await tx('0x5b01', make)).toEqual(['BRIDGE_BUDGET', 1])
+      // On disk with each of them, and not with what the others spend.
+      expect(inside(ethereum({ dir: e.dir })).journal.stops?.safes[SAFE.toLowerCase()]).toMatchObject({ n: 0, made: 3 })
+      expect(await tx('0x5b02', { safe: SAFE })).toEqual(nth(4))
+    })
+
+    test('they wait for the one that is being sent, in the order they came, and nothing else goes before them', async () => {
+      const e = ethereum()
+      const tx = sender(e)
+      let go = () => {}
+      const held = () => new Promise<void>((done) => (go = done))
+      const first = tx('0x5c01', undefined, held)
+      const waits = [tx('0x5c02', { safe: OTHER }, async () => void (order.push(await tx('0x5c05')))), tx('0x5c03', { safe: SAFE })]
+      const order: unknown[] = []
+      expect(await tx('0x5c04')).toEqual(['BRIDGE_BUSY', 0])
+      expect(sent(e)).toEqual([])
+      go()
+      expect([await first, ...(await Promise.all(waits))]).toEqual([nth(1), nth(2), nth(3)])
+      expect([sent(e), order]).toEqual([['0x5c01', '0x5c02', '0x5c03'], [['BRIDGE_BUSY', 0]]])
+      // Nothing waits any more.
+      expect(await tx('0x5c06')).toEqual(nth(4))
+    })
+
+    test('a bundle of a move holds them too, until it ends or fails', async () => {
+      for (const ends of ['after', 'failed'] as const) {
+        const e = ethereum()
+        const { bundling } = e.bo as unknown as { bundling: Set<Hex> }
+        const key = toHex(7, { size: 32 })
+        bundling.add(key)
+        const waits = sender(e)('0x5c07', { safe: SAFE })
+        await Bun.sleep(5)
+        expect([ends, sent(e)]).toEqual([ends, []])
+        const guard = e.bo.bundlerGuard()
+        if (ends === 'after') guard.after(key, 0n, 0n)
+        else guard.failed(key, true)
+        expect([ends, await Promise.race([waits, Bun.sleep(2_000)])]).toEqual([ends, nth(1)])
+      }
+    })
+
+    test('one that does not get its turn is refused, said to ops, and does not go later', async () => {
+      const e = ethereum()
+      const tx = sender(e)
+      expect(inside(e).stopTurnMs).toBe(STOP_TURN_MS)
+      inside(e).stopTurnMs = 20
+      let go = () => {}
+      const stuck = tx('0x5d01', undefined, () => new Promise((done) => (go = done)))
+      expect(await tx('0x5d02', { safe: SAFE })).toEqual(['BRIDGE_BUSY', 1])
+      go()
+      await stuck
+      expect(await tx('0x5d03', { safe: SAFE })).toEqual(nth(2))
+      expect(sent(e)).toEqual(['0x5d01', '0x5d03'])
+    })
+
+    test('after a signer is made, what it was made for goes before all that wait; when it does not come they go', async () => {
+      for (const comes of [true, false]) {
+        const e = ethereum()
+        const tx = sender(e)
+        expect(inside(e).stopNextMs).toBe(STOP_NEXT_MS)
+        inside(e).stopNextMs = comes ? STOP_NEXT_MS : 20
+        let go = () => {}
+        const makes = tx('0x5e01', { safe: SAFE, makes: true }, () => new Promise((done) => (go = done)))
+        const other = tx('0x5e02', { safe: OTHER })
+        await Bun.sleep(5)
+        go()
+        expect(await makes).toEqual(nth(1))
+        // It is being prepared: nobody else goes in between.
+        expect([await tx('0x5e03'), sent(e)]).toEqual([['BRIDGE_BUSY', 0], ['0x5e01']])
+        if (comes) expect(await tx('0x5e04', { safe: SAFE })).toEqual(nth(2))
+        expect(await other).toEqual(nth(comes ? 3 : 2))
+        expect(sent(e)).toEqual(['0x5e01', ...(comes ? ['0x5e04' as const] : []), '0x5e02'])
+      }
+      // The same with nobody in the queue yet: what comes in between waits, and what is no stop is refused.
+      const e = ethereum()
+      const tx = sender(e)
+      expect(await tx('0x5f01', { safe: SAFE, makes: true })).toEqual(nth(1))
+      expect(await tx('0x5f02')).toEqual(['BRIDGE_BUSY', 0])
+      const other = tx('0x5f03', { safe: OTHER })
+      expect(await tx('0x5f04', { safe: SAFE })).toEqual(nth(2))
+      expect([await other, sent(e)]).toEqual([nth(3), ['0x5f01', '0x5f04', '0x5f03']])
+      // The whole of it fits in what the Worker waits for (90 s): one wait, and the time between the two.
+      expect(STOP_TURN_MS + STOP_NEXT_MS).toBeLessThanOrEqual(60_000)
+    })
   })
 
   test('RC-33: what is prepared there is dropped with the rest when a recovery ends, of that account alone', async () => {

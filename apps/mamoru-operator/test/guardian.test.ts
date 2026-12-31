@@ -780,6 +780,12 @@ describe('recovery file as guardian, operator relay (#512)', () => {
     w.chain.nonce = 3n
     w.chain.request = request
     expect((await send(w, ...cancels.at(-1)!)).state).toBe('done')
+    // Nor closes: that is an owner stopping a recovery too.
+    w.chain.request = null
+    const closing = { module: RECOVERY_MODULE, guardian: fileKey.address, recoveryNonce: 0n } as unknown as Parameters<typeof w.relay.prepareClose>[1]
+    const held = w.relay.held()
+    for (let n = 0; n <= GUARDIAN_MAX_PREPARED; n++) expect(await refusal(w.relay.prepareClose(who(4000 + n), closing))).toBe('OK')
+    expect(w.relay.held()).toBe(held + GUARDIAN_MAX_PREPARED + 1)
     // Whoever prepares next, for any account, clears the ones whose time is over: a cancel's in five minutes.
     w.chain.request = request
     w.tick(GUARDIAN_PREPARE_TTL_MS + 1)

@@ -7,9 +7,9 @@ import type { PeerAnnounceAnswer } from './readiness.ts'
 import type { GuardianPhase } from './guardian.ts'
 import type { SafeForRecovery } from './guardian-recovery.ts'
 import type { AttemptWord, StageBody } from './recovery-attempt.ts'
-import type { RecoveryStands } from './recovery-progress.ts'
+import type { PeerStands } from './recovery-progress.ts'
 
-type Stands = RecoveryStands['targets'][number]
+type Stands = PeerStands
 /** What a request can be, by the operator that has it. A state that the type has and this has not does not compile. */
 const STANDS: Record<Stands['state'], true> = { staged: true, sending: true, unsettled: true, waiting: true, done: true, cancelled: true, 'left-behind': true, taken: true, open: true }
 type Of<K extends SafeForRecovery['kind']> = Extract<SafeForRecovery, { kind: K }>
@@ -100,7 +100,7 @@ export class RemotePeer {
       body: json,
       signal: AbortSignal.timeout(this.timeoutMs),
     })
-    // `null` is an answer of its own (recoveryStands); one that did not come whole is none.
+    // `null` is an answer of its own (recoveryStands); one that did not come whole is none. What hands an answer on as it came gives null for both.
     return { status: res.status, body: await res.json().catch(() => undefined) }
   }
 
@@ -143,7 +143,7 @@ export class RemotePeer {
       const b = body as { code?: unknown; error?: unknown } | null
       throw new RemotePeerError(status, typeof b?.code === 'string' ? b.code : `HTTP_${status}`, typeof b?.error === 'string' ? b.error : 'the operator on the other network refused')
     }
-    return body
+    return body ?? null
   }
 
   /** From the signature on that Safe can be made, also when the answer is lost, and what was answered meanwhile is from before it. */
@@ -169,7 +169,7 @@ export class RemotePeer {
    */
   async guardian(remote: AccountContext, phase: GuardianPhase, payload: unknown): Promise<unknown> {
     const { status, body } = await this.post(remote, phase === 'submit' ? 'guardian' : `guardian/${phase}`, payload)
-    if (status === 200) return body
+    if (status === 200) return body ?? null
     const b = body as { code?: unknown; error?: unknown } | null
     throw new RemotePeerError(status, typeof b?.code === 'string' ? b.code : `HTTP_${status}`, typeof b?.error === 'string' ? b.error : '')
   }
@@ -215,9 +215,9 @@ export class RemotePeer {
   async recoveryStands(remote: AccountContext, attempt: string): Promise<Stands | null> {
     const said = await this.recovery(remote, 'recovery-stands', { attempt })
     if (said === null) return null
-    const { chainId, safe, state, executeAfter, waitSeconds } = (said ?? {}) as Record<string, unknown>
+    const { chainId, safe, state, executeAfter, waitSeconds, over } = (said ?? {}) as Record<string, unknown>
     if (chainId !== this.chainId || !isSafe(safe) || !isAddressEqual(safe, getAddress(remote.address)) || !isOne(STANDS, state) || !(executeAfter === null || isWhole(executeAfter)) || !isWait(waitSeconds)) throw new RemotePeerError(502, 'HTTP_502', 'the operator on the other network did not say how its request is')
-    return { chainId, safe, state: state as Stands['state'], executeAfter, waitSeconds: waitSeconds as number }
+    return { chainId, safe, state: state as Stands['state'], executeAfter, waitSeconds: waitSeconds as number, ...(over === true ? { over } : {}) }
   }
 
   /**
@@ -287,6 +287,6 @@ export class RemotePeer {
       const b = body as { code?: unknown } | null
       throw Object.assign(new Error(`remote operator of chain ${this.chainId}: ${route} ${status}`), { status, code: typeof b?.code === 'string' ? b.code : `HTTP_${status}` })
     }
-    return body as ReleaseView
+    return (body ?? null) as ReleaseView
   }
 }
