@@ -75,7 +75,7 @@
      8453,
      "acct-writer",
      "<DAY>T09:00:00.000Z",
-     1798621200,
+     "<DAY_S 09:00>",
      "idle",
      100000000,
      0,
@@ -87,7 +87,7 @@
  {
   "sql": "DELETE FROM account_worked_samples WHERE read_at < ?",
   "values": [
-   "2026-11-29T09:00:05.000Z"
+   "<DAY-31>T09:00:05.000Z"
   ]
  },
  {
@@ -157,7 +157,7 @@
      "acct-writer",
      "in:0xa:0",
      "in",
-     1798617600,
+     "<DAY_S 08:00>",
      100000000,
      "<DAY>T09:00:05.000Z"
     ]

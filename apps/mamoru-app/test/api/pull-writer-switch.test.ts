@@ -59,8 +59,18 @@ export function recording(db: ReturnType<typeof memoryD1>) {
   }
   return log
 }
-/** The log with today's date and its derived times turned into names, so that it is the same every day. */
-export const stable = (log: unknown) => JSON.parse(JSON.stringify(log).replaceAll(DAY, '<DAY>').replaceAll(String(Date.parse(`${DAY}T00:00:00.000Z`) + 86_400_000), '"<DAY_END_MS>"'))
+/** The log with today's date and every time that comes from it turned into names, so that it is the same every day. */
+export const stable = (log: unknown) => {
+  const midnight = Date.parse(at('00:00'))
+  const names: [string, string][] = [
+    [DAY, '<DAY>'],
+    [new Date(midnight - 31 * 86_400_000).toISOString().slice(0, 10), '<DAY-31>'],
+    [String(midnight + 86_400_000), '"<DAY_END_MS>"'],
+    [String(t('08:00')), '"<DAY_S 08:00>"'],
+    [String(t('09:00')), '"<DAY_S 09:00>"'],
+  ]
+  return JSON.parse(names.reduce((s, [value, name]) => s.replaceAll(value, name), JSON.stringify(log)))
+}
 
 const GOLDEN = new URL('./golden/pull-writer-off.json', import.meta.url).pathname
 
