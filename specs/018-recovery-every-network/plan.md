@@ -190,6 +190,9 @@ last block may have, from the time that is kept with the move to the one when th
 counts as of now, once. A block more than 30 s ahead of this operator's clock is refused as an old one is: a clock that is
 behind would take old blocks for new ones.
 
+What a status of the home shows is written down right after it is read, and under the lock of the owners where it is the
+end of a set-up or a removal: never after a wait, in which something later can land.
+
 | Note | What it says | Written | Goes | Can one wrong answer hold the account, or mislead it, for good? |
 | --- | --- | --- | --- | --- |
 | `guardianMoves` {chain, safe, address, nonce, at, by, settled} | This guardian came on that Safe or left it with that nonce. | `removal`: the last thing before the broadcast, with the nonce it spends. `setup`: when it is there, or its receipt is, with the nonce we sent it with; the team's Safe beside a file on record, before the broadcast. `look`: this operator's own node misses one that was there at its last look. `found`: this node shows one on the home that no record names. `two`: two providers put one on the record of the home, or took one off. | After its time it says nothing, and the last one of each kind takes the place of the one before. Each nonce of a removal has its own, until two providers show that Safe past it: from then on it is a `two` as any other. One that was stopped before the broadcast leaves none. A `look` goes when this node shows that guardian again after the two minutes. A `found` ends when two providers past every move say, with one recovery module on, whether that guardian is there: if it is, it is on the record and off this list; if it is not, it is `settled` until this node does not show it any more. There are eight at most, and a settled one makes room. | No. Two minutes. A node that goes on saying the same starts no second wait. One that says each time something else, there and not there, starts one each time: at the end of each the read passes. A removal that was signed with a nonce the home never had holds for two minutes too. A `found` that is not settled keeps Safes elsewhere from being made for as long as the two are silent, and nothing else: the pass that wants to make one asks them, and their answer ends it, whatever this node goes on saying. |
@@ -210,10 +213,11 @@ guardian, and no cancel of a recovery.
 read of two providers is 14 calls to each. It is made at a look at the account, and only while this operator's node shows
 something else than the record. An account like its record costs none in a day; one that is not, one read for each look
 until two providers settled it, and with two recovery modules on that is for as long as they are. A pass that wants to
-make a Safe on Monad and that the home stops, whatever the reason (no answer, a removal that can still run, a guardian on
-record, two modules), asks again after 1 minute, 2, 4 and so on up to 60: at most 29 reads in a day, 812 calls, for one
-account with such a Safe to make. The same goes for an enable on Ethereum that is held back. So what a pass makes can come up
-to an hour after the home is in order again. What an owner does is asked at once, each time, and ends that wait.
+make a Safe on Monad asks again after 1 minute, 2, 4 and so on up to 60, whether the home stops it (no answer, a removal
+that can still run, a guardian on record, two modules) or lets it and the operator there does not make it: at most 30 reads
+in a day, 840 calls, for one account with such a Safe to make. The same goes for an enable on Ethereum that is held back. So
+what a pass makes can come up to an hour after what stopped it is over. What an owner does is asked at once, each time, and
+ends that wait: a signature for that Safe, a move to V4, a start.
 
 **While `RECOVERS_EVERY_SAFE` is false.** The record of the guardian (`guardian`) is what it was: it follows this operator's
 own node at each look and at the receipt of a removal (`recordGuardian`, `submitGuardianRemove`), and no `found` is
@@ -229,8 +233,7 @@ rule or the other, for every account, and the old one goes in the commit that tu
 at the account. A `look` that was wrong and that no later look corrected is the same one when that guardian does leave,
 outside Mamoru: it starts no wait of its own. A `found` that two providers denied is the same one for as long as this node
 goes on showing it: if that guardian is put there later, outside Mamoru, and the two are silent then, it keeps nothing back
-until they answer. A read that lets a Safe on Monad be made ends the wait of the passes, so it is made at each one for as
-long as the operator there does not make it.
+until they answer.
 
 The operator of the pull request before this one (#697) keeps the block of the last receipt in place of this list, with no
 end: a receipt with a block far ahead holds the reads of that Safe for good. No operator is deployed from a commit between

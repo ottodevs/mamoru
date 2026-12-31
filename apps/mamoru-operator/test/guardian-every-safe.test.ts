@@ -2532,7 +2532,7 @@ describe('one node that is wrong about the home', () => {
       w.chains.home.chain.nonce = 5n
       return r
     }
-    expect([await code(off(w, STRANGER)), w.base.acc.creationFileLeft, moves(w.base.acc)]).toEqual(['OK', undefined, [`two ${STRANGER} 3`, `look ${STRANGER} 3`]])
+    expect([await code(off(w, STRANGER)), w.base.acc.creationFileLeft, moves(w.base.acc)]).toEqual(['OK', undefined, [`look ${STRANGER} 3`, `two ${STRANGER} 3`]])
   })
 
   test('a removal that was sent with a nonce that the home never had holds nothing for good, and the next one, with the right nonce, counts', async () => {
@@ -2670,7 +2670,7 @@ describe('one node that is wrong about the home', () => {
       expect(await designC(w)).toBe('GUARDIAN_READ_UNAVAILABLE')
       if (asked.times > was) tries.push(i)
     }
-    expect([tries.slice(0, 8), tries.length, asked.times]).toEqual([[0, 1, 3, 7, 15, 31, 63, 123], 29, 2 * 29])
+    expect([tries.slice(0, 8), tries.length, asked.times]).toEqual([[0, 1, 3, 7, 14, 28, 55, 109], 30, 2 * 30])
     // A clock that was set back does not hold them off for longer than that.
     node.at(0)
     const was = asked.times
@@ -2943,7 +2943,11 @@ describe('one node that is wrong about the home', () => {
     answer()
     node.at(3_600_000)
     await seen(w)
-    // The two deny the ones that are kept, so those that were over the limit take their place, and are asked for too.
+    // The two deny the ones that are kept, so those that were over the limit take their place in the next look, and are asked for too.
+    expect([shown(), await designC(w)]).toEqual([[0, 1, 2, 3, 4, 5, 6, 7].map((i) => ['found', key(i), true]), 'OK'])
+    const quiet = silent(w)
+    await seen(w)
+    quiet()
     expect([shown(), await designC(w), shown()?.map(([, , settled]) => settled)]).toEqual([[8, 9, 10, 11, 12, 13, 14, 15].map((i) => ['found', key(i), false]), 'OK', Array<boolean>(8).fill(true)])
     silent(w)
     node.say({ guardians: Array.from({ length: 9 }, (_, k) => key(k)), modules: [RECOVERY_MODULE] })
@@ -2958,7 +2962,8 @@ describe('one node that is wrong about the home', () => {
     w.base.acc.guardianMoves = [...keys.map((k) => ({ ...move('found', k, 2n), ...old })), { ...move('removal', STRANGER, 10n), ...old }, { ...move('look', FILE, 0n), ...old }]
     ;(w.base.op as unknown as { noteMove(acc: AccountState, chainId: number, g: string, nonce: bigint, by: string): void }).noteMove(w.base.acc, 8453, FILE, 1n, 'removal')
     expect(moves(w.base.acc).slice(8)).toEqual([`removal ${STRANGER} 10`, `look ${FILE} 0`, `removal ${FILE} 1`])
-    await seen(w)
+    // What they denied goes once a look does not show it either.
+    for (let i = 0; i < 2; i++) await seen(w)
     expect([w.base.acc.guardian?.address, moves(w.base.acc)]).toEqual([STRANGER, [`removal ${STRANGER} 10`, `look ${FILE} 0`, `two ${FILE} 1`, `two ${STRANGER} 2`]])
     expect(w.base.acc.guardianMoves!.some((m) => m.settled)).toBe(false)
   })
@@ -3059,7 +3064,7 @@ describe('one node that is wrong about the home', () => {
     expect([await code(off(made, STRANGER)), made.base.acc.creationFileLeft]).toEqual(['OK', true])
   })
 
-  test('a home that lets no Safe be made is asked by a pass after twice the time each time, whatever it says, and by its owner whenever they ask', async () => {
+  test('a home is asked by a pass after twice the time each time, whatever it says, and by its owner whenever they ask', async () => {
     const v4Made = { ...v4, guardian: STRANGER } as AccountContext
     const two = (w: World, held: Address[]) => {
       const { chain } = w.chains.home
@@ -3068,7 +3073,8 @@ describe('one node that is wrong about the home', () => {
       chain.held.set(LONG, { ...holding, guardians: [OTHER.address as Address] } as never)
     }
     const pass = (w: World) => code(w.base.op.remoteMayStart('k', v4Made, 'create'))
-    const BACKS = [0, 1, 3, 7, 15, 31, 63]
+    // Each read takes two seconds, and the next one is of the next pass.
+    const BACKS = [0, 1, 3, 7, 14, 28, 55]
     const ways: [string, recovers: boolean, prepare: (w: World) => unknown, ask: (w: World) => Promise<string>, want: string, asks: readonly number[] | 'each'][] = [
       ['the pass of the recoveries', true, (w) => two(w, []), (w) => w.base.op.tickGuardianRecoveries().then(() => 'OK'), 'OK', []],
       ['two modules on, the file in doubt', false, (w) => two(w, []), pass, REFUSES, BACKS],
@@ -3077,7 +3083,8 @@ describe('one node that is wrong about the home', () => {
       ['nobody answers, and no doubt is known, off', false, silent, pass, UNREAD, BACKS],
       ['nobody answers, and no doubt is known, on', true, silent, pass, UNREAD, BACKS],
       // Its operator has not made it yet, for a reason of its own.
-      ['one that can be made', true, () => {}, pass, 'OK', 'each'],
+      ['one that can be made, off', false, () => {}, pass, 'OK', BACKS],
+      ['one that can be made, on', true, () => {}, pass, 'OK', BACKS],
       ['the owner signs for it', true, (w) => two(w, []), (w) => code(w.base.op.remoteMayStart('k', v4Made, 'sign')), 'GUARDIAN_BLOCKED', 'each'],
       ['the owner moves to V4', false, (w) => (two(w, []), (w.base.acc.creationFileUnsure = { nonce: '0' })), (w) => code(w.base.op.remoteMayStart('k', v4Made, 'move')), REFUSES, 'each'],
       ['the owner sets up another file', true, (w) => two(w, []), async (w) => code(w.base.op.prepareGuardian(ctx, await body())), 'GUARDIAN_PRESENT', 'each'],
@@ -3090,10 +3097,16 @@ describe('one node that is wrong about the home', () => {
       for (const x of w.witnesses.home) Object.assign(x.client, { asked: x.client.getBlock })
       w.base.acc.ctx = { ...ctx, guardian: STRANGER }
       prepare(w)
+      let from = 0
+      for (const x of w.witnesses.home) {
+        const { getBlock } = x.client
+        x.client = { ...x.client, getBlock: (async (a: never) => (node.at(from + 2_000), getBlock(a))) as never }
+      }
       // Each minute, for an hour and a half.
       const at: number[] = []
       for (let i = 0; i < 90; i++) {
-        node.at(i * 60_000)
+        from = i * 60_000
+        node.at(from)
         const was = asked.times
         const says = await ask(w)
         if (asked.times > was) at.push(i)
@@ -3101,6 +3114,41 @@ describe('one node that is wrong about the home', () => {
       }
       expect([name, at]).toEqual([name, asks === 'each' ? Array.from({ length: 90 }, (_, i) => i) : [...asks]])
     }
+  })
+
+  test('what its owner starts is asked for by the next pass, though one that asked before was to wait an hour', async () => {
+    for (const recovers of [true, false]) {
+      const w = account({ recovers, on: { home: [STRANGER] } })
+      const node = alone(w)
+      const made = { ...v4, guardian: STRANGER } as AccountContext
+      w.base.acc.ctx = { ...ctx, guardian: STRANGER }
+      const op = w.base.op as unknown as { v4RemoteBinding(a: AccountState): Promise<unknown>; cfg: OperatorConfig }
+      ;(op.cfg.remotePeers![143] as { key: unknown }).key = async () => STRANGER
+      const pass = () => code(w.base.op.remoteMayStart('k', made, 'create'))
+      for (let i = 0; i < 64; i++) (node.at(i * 60_000), await pass())
+      expect([recovers, await pass(), await code(op.v4RemoteBinding(w.base.acc)), await pass()]).toEqual([recovers, UNREAD, 'OK', 'OK'])
+    }
+  })
+
+  test('a pass that settles the doubt for one of its steps reads again for the next one, with no wait between them', async () => {
+    const w = account({ recovers: false, on: { home: [STRANGER] } })
+    alone(w)
+    const asked = counted(w)
+    const made = { ...ctx, guardian: STRANGER }
+    Object.assign(w.base.acc, { ctx: made, creationFileUnsure: { nonce: '0' } })
+    w.chains.home.chain.nonce = 1n
+    const may = (c: AccountContext, step: 'key' | 'create') => code(w.base.op.remoteMayStart('k', c, step))
+    expect([await may(made, 'key'), w.base.acc.creationFileUnsure, await may({ ...v4, guardian: STRANGER } as AccountContext, 'create'), asked.times / 2]).toEqual(['OK', undefined, 'OK', 2])
+  })
+
+  test('a removal that landed is answered as one, also when what its status says cannot be written down', async () => {
+    const w = account({ on: { home: [FILE] } })
+    alone(w)
+    w.chains.home.chain.owners = [...OWNERS, getAddress(`0x5a7e${'0b'.repeat(18)}`) as Address]
+    ;(w.base.op as unknown as { noteStatus: () => void }).noteStatus = () => {
+      throw new Error('not one of ours')
+    }
+    expect([await code(off(w)), w.chains.home.chain.held.get(RECOVERY_MODULE)!.guardians]).toEqual(['OK', []])
   })
 
   test('a change of guardians that is stopped with its transaction signed leaves no note of a removal, and no signer in the hold book', async () => {
@@ -3140,6 +3188,156 @@ describe('one node that is wrong about the home', () => {
       expect([saves, (await code(w.base.op.submitGuardianRemove(ctx, p))) === 'OK', guardians(w.chains.home)]).toEqual([saves, runs, runs ? [] : [STRANGER]])
       expect([saves, moves(w.base.acc).filter((m) => m.startsWith('removal')), w.base.acc.holdBook?.signers?.length]).toEqual([saves, runs ? [`removal ${STRANGER} 3`] : [], runs ? 1 : undefined])
     }
+  })
+
+  test("the team's Safe beside a file on record is not sent when that cannot be written, and the hold book is as it was", async () => {
+    const book = { row: 0, counters: {} } as unknown as NonNullable<AccountState['holdBook']>
+    for (const recovers of [true, false])
+      // How many writes there is room for: the book takes the first one, when there is a book.
+      for (const [name, saves] of [['no book', 0], ['a book', 0], ['a book', 1]] as const) {
+        const w = account({ recovers, teams: both, on: { home: [FILE] } })
+        alone(w)
+        await seen(w)
+        if (name === 'a book') w.base.acc.holdBook = book
+        const p = approve(live, await w.base.op.prepareGuardian(ctx, { team: true }))
+        const { store } = w.base.op as unknown as { store: { save: () => void } }
+        const { save } = store
+        let room = saves
+        store.save = () => {
+          if (room-- <= 0) throw new Error('ENOSPC')
+          save()
+        }
+        const { nonce } = w.chains.home.chain
+        const was = JSON.stringify([w.base.acc.guardian, w.base.acc.guardianMoves, w.base.acc.holdBook])
+        const said = await code(w.base.op.submitGuardian(ctx, { ...p, team: TEAM }))
+        expect([recovers, name, saves, said === 'OK', w.chains.home.chain.nonce, guardians(w.chains.home)]).toEqual([recovers, name, saves, false, nonce, [FILE]])
+        expect([recovers, name, saves, JSON.stringify([w.base.acc.guardian, w.base.acc.guardianMoves, w.base.acc.holdBook])]).toEqual([recovers, name, saves, was])
+        // There is room again: nothing of it is on disk, and the next one goes.
+        store.save = save
+        await seen(w)
+        expect([recovers, name, saves, (JSON.parse(w.base.disk.kept) as Record<string, AccountState>).k!.holdBook]).toEqual([recovers, name, saves, name === 'a book' ? book : undefined])
+        const again = approve(live, await w.base.op.prepareGuardian(ctx, { team: true }))
+        expect([recovers, name, saves, await code(w.base.op.submitGuardian(ctx, { ...again, team: TEAM }))]).toEqual([recovers, name, saves, 'OK'])
+      }
+  })
+
+  test('what a status says is written down before two providers are waited for, and undoes nothing of what lands meanwhile', async () => {
+    const T = getAddress(TEAM)
+    const more = getAddress(`0x5a7e${'0b'.repeat(18)}`) as Address
+    /** The first ask of each provider waits until it is let, and then gets no answer; the ones after it are answered. */
+    const first = (w: World) => {
+      let open!: () => void
+      const shut = new Promise<void>((r) => (open = r))
+      let asked = false
+      for (const x of w.witnesses.home) {
+        const { getBlock } = x.client
+        let waits = true
+        x.client = {
+          ...x.client,
+          getBlock: (async (a: never) => {
+            if (!waits) return getBlock(a)
+            waits = false
+            asked = true
+            await shut
+            throw new Error('HTTP 503')
+          }) as never,
+        }
+      }
+      return { open, waits: async () => void (await Bun.sleep(1), asked || (await Bun.sleep(50)), expect(asked).toBe(true)) }
+    }
+    const setUp = async (w: World) => w.base.op.submitGuardian(ctx, approve(live, await w.base.op.prepareGuardian(ctx, await body())))
+    const withTeam = async (w: World) => w.base.op.submitGuardian(ctx, { ...approve(live, await w.base.op.prepareGuardian(ctx, { team: true })), team: TEAM })
+    /** Off outside Mamoru, which a look sees. */
+    const left = (w: World, guardian: Address) => {
+      const held = w.chains.home.chain.held.get(RECOVERY_MODULE)!
+      held.guardians = held.guardians.filter((g) => !isAddressEqual(g, guardian))
+      w.chains.home.chain.nonce += 1n
+    }
+    type Way = [string, recovers: boolean, created: boolean, home: Address[], one: (w: World) => Promise<unknown>, two: (w: World) => Promise<unknown>, record: string | undefined, there: Address[]]
+    const ways: Way[] = []
+    for (const recovers of [false, true]) {
+      ways.push(["the file of the creation, then the team's", recovers, true, [STRANGER, TEAM], (w) => off(w, STRANGER), (w) => off(w, TEAM), undefined, []])
+      ways.push(["a look that misses that file, then the team's", recovers, true, [STRANGER, TEAM], (w) => (left(w, STRANGER), w.base.op.guardianStatus(ctx)), (w) => off(w, TEAM), undefined, []])
+      ways.push(["that file, then the team's is set up", recovers, true, [STRANGER], (w) => off(w, STRANGER), withTeam, T, [T]])
+    }
+    ways.push(['that file, then another one is set up', true, true, [STRANGER], (w) => off(w, STRANGER), setUp, FILE, [FILE]])
+    ways.push(["one of two, then the team's", true, false, [STRANGER, TEAM], (w) => off(w, STRANGER), (w) => off(w, TEAM), undefined, []])
+    ways.push(['the only one, then another one is set up', true, false, [STRANGER], (w) => off(w, STRANGER), setUp, FILE, [FILE]])
+    for (const [name, recovers, created, home, one, two, record, there] of ways) {
+      const w = account({ recovers, teams: both, on: { home } })
+      alone(w)
+      w.chains.home.chain.owners = [...OWNERS, more]
+      if (created) w.base.acc.ctx = { ...ctx, guardian: STRANGER }
+      await seen(w)
+      const held = first(w)
+      const old = one(w)
+      await held.waits()
+      await two(w)
+      const now = () => [w.base.acc, (JSON.parse(w.base.disk.kept) as Record<string, AccountState>).k!].map((a) => [a.guardian?.address, a.teamGuardians, a.filesHad?.map((f) => [f.address, !!f.gone]), moves(a)])
+      const was = now()
+      expect([name, recovers, was[0]![0], guardians(w.chains.home)]).toEqual([name, recovers, record, there])
+      held.open()
+      await old
+      expect([name, recovers, now()]).toEqual([name, recovers, was])
+      // Nor does the next look find another one there.
+      await seen(w)
+      expect([name, recovers, now().map((a) => a.slice(0, 3))]).toEqual([name, recovers, was.map((a) => a.slice(0, 3))])
+    }
+  })
+
+  test("a look at all the Safes writes down what it saw of the home before it waits for the others", async () => {
+    const w = account({ ...two, on: { home: [FILE], sibling: [FILE] } })
+    alone(w)
+    await look(w)
+    const relay = (w.base.op as unknown as { siblingGuardianRelay(): { safeNow: (...a: unknown[]) => Promise<unknown> } }).siblingGuardianRelay()
+    const { safeNow } = relay
+    let open!: () => void
+    const shut = new Promise<void>((r) => (open = r))
+    let asked = false
+    relay.safeNow = async (...a) => ((asked = true), await shut, safeNow.apply(relay, a))
+    const old = w.base.op.guardianSafes(ctx)
+    while (!asked) await Bun.sleep(1)
+    // It leaves the home meanwhile, and a look sees that.
+    has(w, [])
+    await seen(w)
+    const home = () => w.base.acc.filesHad!.filter((f) => f.chainId === 8453).map((f) => [f.address, !!f.gone])
+    expect(home()).toEqual([[FILE, true]])
+    open()
+    await old
+    expect(home()).toEqual([[FILE, true]])
+  })
+
+  test('a move of another Safe says nothing of the home, a removal that ran leaves its last nonce, and one that they denied leaves the list once it is there', async () => {
+    const at = ago(3_600_000)
+    const other = { ...move('look', FILE, 2n), safe: REMOTE, at }
+    const w = account({ on: { home: [FILE] } })
+    alone(w)
+    // They stay as they are: this node shows the first one, not the second, and no removal of the home is waited for.
+    const kept = [other, { ...move('found', STRANGER, 2n), safe: REMOTE, at, settled: true as const }, { ...move('removal', FILE, 2n), safe: REMOTE, at }]
+    w.base.acc.guardianMoves = [...kept]
+    await seen(w)
+    expect(w.base.acc.guardianMoves).toEqual(kept)
+    expect((w.base.op as unknown as { goingOff(a: AccountState): boolean }).goingOff(w.base.acc)).toBe(false)
+
+    // Two removals of one guardian, the later one first on the list.
+    const twice = account({ on: { home: [FILE] } })
+    alone(twice)
+    twice.base.acc.guardianMoves = [{ ...move('removal', FILE, 2n), at }, { ...move('removal', FILE, 1n), at }]
+    expect([await may(twice), moves(twice.base.acc)]).toEqual([[FILE], [`two ${FILE} 2`]])
+
+    const { w: d, node, says, shown } = bare({ on: { home: [] } })
+    says()
+    await seen(d)
+    expect(shown()).toEqual([['found', STRANGER, true]])
+    // Denied again: nothing changed, so nothing is written.
+    const { store } = d.base.op as unknown as { store: { save: () => void } }
+    const { save } = store
+    let saves = 0
+    store.save = () => (saves++, save())
+    expect([await may(d), saves]).toEqual([[], 0])
+    node.say({})
+    has(d, [STRANGER])
+    expect([await may(d), d.base.acc.guardian?.address, shown()]).toEqual([[STRANGER], STRANGER, [['two', STRANGER, false]]])
   })
 
   test('the lock of the account is free while a removal that landed asks two providers what is left', async () => {

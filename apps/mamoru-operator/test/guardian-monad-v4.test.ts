@@ -1,7 +1,7 @@
 // otto/mamoru#613 (spec 018 RC-13): the Safe on Monad that follows a V4 home holds what the home holds before any money goes to
 // it, both sides: the home's operator says what the home holds, by two providers, before one is made; the operator there reads the home
 // too, and the home's believes its answer only when it names the home's own.
-import { describe, expect, spyOn, test } from 'bun:test'
+import { afterEach, describe, expect, setSystemTime, spyOn, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { getAddress, toHex, type Hex } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
@@ -754,6 +754,7 @@ describe('the operator of the home', () => {
 
 // RC-14, RCS-29: whoever asks for it, the request goes through RemotePeer.
 describe('before a Safe is made on Monad, two providers say what the home holds', () => {
+  afterEach(() => void setSystemTime())
   const made: AccountContext = { ...ctx, address: counterfactualAddress(accountSetup([SIGNER], 7n, webAuthnSigner(live.x, live.y), baseRegistry, [], FILE)), guardian: FILE }
   const madeSpec = { ...spec, home: getAddress(made.address) as Address }
   const there: AccountContext = { ...made, accountKey: 'k@143', chainId: 143, address: v4RemoteFromSpec(made, madeSpec, monadRegistry, 8453).address, remote: madeSpec }
@@ -827,6 +828,34 @@ describe('before a Safe is made on Monad, two providers say what the home holds'
       // What the home holds goes with each request it was read for: before every Safe is recovered, with the one that can make it.
       const [home, named] = [{ home: [FILE] }, o.every === false ? {} : { home: [FILE] }]
       expect(w.asked).toEqual([['provision', home], ['provision', {}], ['remote-guardian/prepare', named], ['remote-guardian', { signature: SIG, ...named }], ['provision', home], ['provision', home], ['provision', {}]])
+    }
+  })
+
+  test('a Safe that Monad makes needs one pass from the signature of its owner, and one more when the first answer does not say that it runs', async () => {
+    for (const every of [true, false]) {
+      const w = pair({ every })
+      const start = Date.now()
+      const at = (ms: number) => {
+        setSystemTime(new Date(start + ms))
+        w.home.clock.now = Date.now()
+      }
+      // The read of the two takes two seconds of each pass.
+      let from = 0
+      for (const x of w.witnesses) {
+        const { getBlock } = x.client
+        x.client = { ...x.client, getBlock: ((a: never) => (at(from + 2_000), getBlock(a))) as never }
+      }
+      const says: string[] = []
+      for (let i = 0; i < 4; i++) {
+        at((from = i * 60_000))
+        const r = await w.peer.provision(w.at).catch((e: HttpError) => ({ state: e.code }))
+        says.push(`${r.state} ${w.m.sent.length}`)
+        // Its owner signs between the first two, and it runs from the third on.
+        at((from += 30_000))
+        if (i === 0) await w.sign()
+        if (w.m.sent.length) w.run()
+      }
+      expect([every, says]).toEqual([every, ['pending 0', 'pending 1', 'active 1', 'active 1']])
     }
   })
 

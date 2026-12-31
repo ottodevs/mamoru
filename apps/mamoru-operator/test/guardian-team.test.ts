@@ -1510,14 +1510,13 @@ describe('the account record with the team on it, operator (#615)', () => {
   test('one save for each read while the disk is full, and one that works ends it', async () => {
     const d = operator(has(stranger))
     d.disk.full = true
-    // The first one lists that guardian too.
-    for (const saves of [2, 3]) {
+    for (const saves of [1, 2]) {
       await d.op.guardianStatus(ctx)
       expect(d.disk.saves).toBe(saves)
     }
     d.disk.full = false
     for (let i = 0; i < 2; i++) await d.op.guardianStatus(ctx)
-    expect([d.disk.saves, d.disk.guardian?.address]).toEqual([4, stranger])
+    expect([d.disk.saves, d.disk.guardian?.address]).toEqual([3, stranger])
   })
 
   test('what landed is told as done, whatever fails beside it', async () => {
