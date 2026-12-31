@@ -53,6 +53,12 @@ describe('Worker check of the remote guardian prepare (#508)', () => {
     expect(preparedRemoteGuardianMismatch(row, { ...bare, step: 'blocked', reason: 'RECOVERY_PENDING' }, [FILE])).toBeNull()
   })
 
+  test('the file of the creation alone is enough while it is one of those to take, and no longer', () => {
+    expect(preparedRemoteGuardianMismatch({ ...row, guardian: FILE }, presign(), [FILE, OTHER])).toBeNull()
+    expect(preparedRemoteGuardianMismatch({ ...row, guardian: FILE }, presign(), [OTHER])).toBe('another guardian')
+    expect(preparedRemoteGuardianMismatch({ ...row, guardian: null }, presign(), [FILE, OTHER])).toBe('another guardian')
+  })
+
   test('refuses another remote, guardian, transaction, hash or step', () => {
     expect(preparedRemoteGuardianMismatch(row, presign(), [])).toBe('no guardian')
     expect(preparedRemoteGuardianMismatch(row, { ...presign(), guardian: OTHER }, [FILE])).toBe('another guardian')

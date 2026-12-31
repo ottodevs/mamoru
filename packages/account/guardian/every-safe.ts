@@ -15,6 +15,17 @@ export type SafeRole = 'home' | 'sibling' | 'remote' | 'v4-remote'
 export const SAFE_NETWORKS = { 8453: 'Base', 1: 'Ethereum', 143: 'Monad' } as const
 export type SafeChainId = keyof typeof SAFE_NETWORKS
 
+/**
+ * RC-14: whether a guardian of another Safe of the account is no way back into it. Only one that the `home` holds now is, the team's as
+ * any other: one that left it goes from every Safe, whatever is left there. With two keys on the home nobody can tell which one is the
+ * account's file, so neither is the way back that stays; the one that is `going` may be it.
+ */
+export function noWayBackThere(home: readonly Address[], isTeam: (guardian: Address) => boolean): (guardian: string, going?: string) => boolean {
+  const same = (a: string, b: string | undefined) => b !== undefined && isAddressEqual(a as Address, b as Address)
+  const keys = home.filter((h) => !isTeam(h))
+  return (g, going) => !home.some((h) => same(h, g)) || (keys.length > 1 && keys.some((k) => same(k, g)) && !same(g, going))
+}
+
 export type GuardianBlockCode =
   | GuardianPlanBlock
   /** The Safe is in Mamoru's records and has no code yet: it gets its guardians when it is created. */

@@ -138,9 +138,11 @@ which can then do everything the first passkey did.
   gets no new Safe on another network until a set-up can take that file off it: the same initializer would give it
   back its power there. Nor does Mamoru start on one that is there already while that file has power on it. That the
   home still holds the file is read from two independent providers then, since a file taken off outside Mamoru leaves
-  no record. A withdrawal of the person's own money is the exception (otto/mamoru#664). A file that the home does not
-  hold any more comes off another Safe also when one signer is all that is left there: until it is off, whoever has it
-  can recover that Safe. One that the home still holds stays while it is the last way back there.
+  no record. A withdrawal of the person's own money is the exception (otto/mamoru#664). A guardian that the
+  home does not hold any more, the file or the team's Safe, comes off another Safe also when one signer is all that is
+  left there: until it is off, whoever has it can recover that Safe. One that the home still holds stays while it is
+  the last way back there. What the home holds is read for it, never taken from a record, and while it cannot be read
+  the answer is to try again.
 - **RC-15** The set-up says which networks the file does not cover: those where the account has no Safe yet and whose
   first set-up would not hold the guardian.
 
