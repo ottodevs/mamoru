@@ -183,7 +183,6 @@ test('after the phone has shown the page coming back, it does not come in again'
   await expect(page.locator('.tab-title h1')).toHaveText('Positions')
   expect(await came()).toBe(before)
   // Only that one: the next tab comes in as ever.
-  await page.waitForTimeout(1000)
   await page.locator('[data-tab="history"]:visible').click()
   await expect.poll(came).toBeGreaterThan(before)
 })

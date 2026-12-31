@@ -25,7 +25,7 @@ const SWIPED_PX = 36
 let shown = -Infinity
 if (typeof window !== 'undefined')
   window.addEventListener('popstate', (e: PopStateEvent & { hasUAVisualTransition?: boolean }) => {
-    if (e.hasUAVisualTransition) shown = performance.now()
+    shown = e.hasUAVisualTransition ? performance.now() : -Infinity
   })
 
 const still = () => matchMedia('(prefers-reduced-motion: reduce)').matches
@@ -134,8 +134,11 @@ export function useTabMoves(header: RefObject<HTMLElement | null> | undefined, b
     was.current = here
     swiped.current = false
     const page = header?.current?.closest('main')
+    if (!page || !from || !here || from === here) return
+    // Only the tab that came with it.
     const seen = performance.now() - shown < 1000
-    if (!page || !from || !here || from === here || seen || still()) return
+    shown = -Infinity
+    if (seen || still()) return
     const x = Math.sign(tabs.indexOf(here) - tabs.indexOf(from)) * far
     coming.current = partsOf(page).map((el) => el.animate([{ opacity: 0, translate: `${x}px 0` }, { opacity: 1, translate: '0 0' }], { duration: 220, easing: 'cubic-bezier(0.23, 1, 0.32, 1)' }))
   }, [here])
