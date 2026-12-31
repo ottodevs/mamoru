@@ -43,6 +43,8 @@ describe('the recovery band', () => {
     expect(text).toContain(recoveryNoticeCopy.notMe)
   })
   test('no cancel, and no word of one, where the app has none: another Safe, an /ops view', () => {
+    // Looked at only: not one of its other Safes either.
+    expect(toCancel([monad], null, FIXTURE_ACCOUNT_KEY)).toBeNull()
     const other = '0x1111111111111111111111111111111111111111'
     for (const { html, text } of [band([{ ...ethereum, safe: other }]), band([{ ...base, safe: other }]), band([base], null), band([monad, ethereum], null)]) {
       expect(html).not.toContain('data-testid="recovery-cancel"')
@@ -110,7 +112,7 @@ describe('the recovery band', () => {
     const account = { prepareCancel: fake('prepareCancel', 'P'), approveCancel: fake('approveCancel', undefined) }
     const safes = { prepareCancelOn: fake('prepareCancelOn', 'Q'), approveThere: fake('approveThere', undefined) }
     const due = String(Date.parse(base.executeAfter) / 1000)
-    await (await cancelOf({ home: account } as never, fixtureClient, 'k', FIXTURE_ADDRESS, base))('cred')
+    await (await cancelOf({ home: account, there: safes } as never, fixtureClient, 'k', FIXTURE_ADDRESS, base))('cred')
     await (await cancelOf({ there: safes } as never, fixtureClient, 'k', FIXTURE_ADDRESS, monad))('cred')
     expect(calls).toEqual([
       ['prepareCancel', 'k', FIXTURE_ADDRESS, { module: base.module, due }],

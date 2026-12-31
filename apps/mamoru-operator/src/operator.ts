@@ -90,7 +90,7 @@ import { BackupOwnerRefusal, BackupOwnerRelay, type BackupOwnerDone, type Backup
 import { createSignerTx, execCall, NOT_OWNER, ownersNow, resolveApprover, SIGNER_CREATE_GAS, signerSeen, type Approver, type ApproverCheck } from './approver.ts'
 import { followerState, ownerAddsFor, readSafe as readOwners, type OwnerClient } from '@mamoru/account/backup-owner'
 import { approvalSignature, verifyApproval, type ApprovingSigner } from '@mamoru/account/passkey-owner'
-import { parsePasskeyKey, type RecoveryStateMessage } from '@mamoru/account/guardian/recovery'
+import { isRequestFor, parsePasskeyKey, type RecoveryStateMessage } from '@mamoru/account/guardian/recovery'
 import { accountSetup, counterfactualAddress } from '@mamoru/account/recovery'
 import { webAuthnSigner } from '@mamoru/account/safe'
 import { GUARDIAN_CHANGE_GAS, GuardianRelay, NOT_OFFERED, NOT_WAITING, NOTHING_TO_CLOSE, SIGNED_AND_NOT_KEPT, type GuardianAccount, type GuardianDone, type GuardianPhase, type GuardianPrepareBody, type GuardianToSign, type HomeGuardians } from './guardian.ts'
@@ -103,7 +103,7 @@ import { inPower, readGuardian, readRecoveryWait, RecoveryModuleCodeError, recov
 import { canStart, keepSigned, mayBeGood, signedOf, unspent, withSigned, type SignedRecovery } from './recovery-signed.ts'
 import { alsoDenied, endInEvents, endKnown, landings, moduleProblem, newToWatch, openEntry, ownersAgainst, RECOVERY_EVENTS_UNMARKED_S, RecoveryEvents, RECOVERY_FINAL_ASK_MS, reportedEntry, requestWord, showsEntry, stepWatch, tooOld, undoEnd, watchedModule, watchMany, watchOne, type EndBlock, type RecoveriesView, type RecoveryEnd, type WatchedRecovery, type SafeModules, type WatchEvent, type WatchRead } from './recovery-watch.ts'
 import { keptFor, prepareRemoteGuardian, remoteGuardianAtProvision, remoteGuardianHeld, RemoteGuardianError, sameGuardians, signedFor, submitRemoteGuardian, type RemoteGuardianPorts, type RemoteGuardianTarget, type RemoteGuardianView } from './remote-guardian.ts'
-import { ETHEREUM_BLOCK_SECONDS, GuardianRecoveryRelay, RECOVERS_EVERY_SAFE, RECOVERY_FINAL_LATE_MS, RECOVERY_GAS, RECOVERY_NOT_BOUND_EVERY_MS, RECOVERY_OPEN_EVERY_S, RECOVERIES_AT_ONCE, RECOVERY_NONCE_LOST_MS, RECOVERY_PASS_LATE_EVERY_MS, RECOVERY_PASS_LATE_MS, RECOVERY_UNSETTLED_MS, type Finalize, type RecoveryPrepareBody, type RecoveryRecord, type RecoveryRequested, type RecoveryRetry, type RecoveryStep, type RecoveryToSign, type SafeForRecovery, type SeenAt, carriers, isHomeState } from './guardian-recovery.ts'
+import { ETHEREUM_BLOCK_SECONDS, GuardianRecoveryRelay, RECOVERS_EVERY_SAFE, RECOVERY_FINAL_LATE_MS, RECOVERY_GAS, RECOVERY_NOT_BOUND_EVERY_MS, RECOVERY_OPEN_EVERY_S, RECOVERIES_AT_ONCE, RECOVERY_NONCE_LOST_MS, RECOVERY_PASS_LATE_EVERY_MS, RECOVERY_PASS_LATE_MS, RECOVERY_UNSETTLED_MS, newOwnersOf, takesPlace, type Finalize, type RecoveryPrepareBody, type RecoveryRecord, type RecoveryRequested, type RecoveryRetry, type RecoveryStep, type RecoveryToSign, type SafeForRecovery, type SeenAt, carriers, isHomeState } from './guardian-recovery.ts'
 import { endedStands, neverLeft, recoveryStands, withOthers, type EndedRecovery, type PeerStands, type RecoveryStands } from './recovery-progress.ts'
 import { RecoveryAttempts, type AttemptDecision, type StoppedOn } from './recovery-attempt.ts'
 import type { NetReader } from './recovery-ready.ts'
@@ -4854,6 +4854,7 @@ export class Operator {
       hold: (accountKey) => this.recoveryRetryHold(accountKey),
       sends: (acc) => this.everySafe && this.inScope(acc, 'guardian_recovery'),
       usedElsewhere: (acc, id) => Object.values(this.store.state.accounts).some(({ accountKey, recoveryAttempt: a }) => accountKey !== acc.accountKey && (a?.id === id || !!a?.before?.some((b) => b.id === id))),
+      home: (acc) => this.designCHome(acc.ctx),
       end: (at) => this.endRecoveryAttempt(at),
       noteFile: (acc, rec) => void this.noteFiles(acc, rec.chainId, rec.safe, [rec.guardian]),
       wait: (chainId, module) => this.recoveryWait(chainId, module),
@@ -5274,6 +5275,10 @@ export class Operator {
       })
       // Released by ops, or asked for again, while the chain was read.
       if (!still() || rec.seen !== kept) return
+      if (step.kind === 'instead') {
+        this.recoveryAttempts().stored(acc, () => takesPlace(rec, step.of))
+        return logErr(`[alert] recovery of ${tag} chain ${rec.chainId} alone: a request from before it landed first and is followed from here on:`, `for ${step.of.to.owners.map(shortAddress).join(',')}`)
+      }
       // Both kept with whatever it becomes below. The request is on chain, or was:
       if (rec.kept && (step.kind === 'wait' || step.kind === 'due' || step.kind === 'seen')) rec.onChain = true
       // and what one node shows next does not undo what two providers said.
@@ -5531,8 +5536,8 @@ export class Operator {
   }
 
   /** RC-31, RC-37: the last Safe that stayed behind was recovered alone. For the app it was home ready, and nothing that the new passkey did since changes. */
-  private wholeAgain(acc: AccountState, rec: RecoveryRecord): void {
-    if (!this.recoveryAttempts().whole(acc)) return
+  private async wholeAgain(acc: AccountState, rec: RecoveryRecord): Promise<void> {
+    if (!(await this.recoveryAttempts().whole(acc)) || acc.guardianRecovery !== rec) return
     rec.state = 'bound'
     if (rec.told === 'split') rec.told = 'bound'
     this.store.save()
@@ -5707,14 +5712,13 @@ export class Operator {
 
   /** otto/mamoru#512: the request on chain is the one this operator relayed for the account (its record names it). */
   private relayedRecovery(net: WatchNet, acc: AccountState, r: RecoveryRequest): boolean {
-    if (r.newOwners.length !== 1) return false
     const slot = net.relayed(acc)
     return [slot.guardianRecovery, slot.guardianRecoveryDone].some(
       (rec) =>
         !!rec &&
         rec.chainId === net.chainId() &&
         isAddressEqual(getAddress(rec.safe), getAddress(acc.ctx.address)) &&
-        isAddressEqual(r.newOwners[0]!, getAddress(rec.owner)) &&
+        isRequestFor(r, newOwnersOf(rec)) &&
         (rec.executeAfter === r.executeAfter.toString() || rec.state === 'sending'),
     )
   }

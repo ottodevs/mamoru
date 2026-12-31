@@ -1592,7 +1592,7 @@ describe('the passkey that a recovery linked (otto/mamoru#652)', () => {
     const quiet = async (o: Parameters<typeof start>[0], rec: Parameters<typeof start>[1] = {}, n: Parameters<ReturnType<typeof start>['set']>[0] = {}) => {
       const w = start(o, rec)
       w.set({ chainOwners: [OLD], ...n })
-      return [await w.pass(), w.acc.guardianRecovery!.unlinkedAt, w.op.recoveriesView(() => T0).passAt !== null]
+      return [await w.pass().catch(String), w.acc.guardianRecovery!.unlinkedAt, w.op.recoveriesView(() => T0).passAt !== null]
     }
     const nothing = [[], undefined, true]
     expect(await quiet(gone, { finalBlock: Number(HEAD.number) })).toEqual(nothing)
@@ -1776,6 +1776,7 @@ describe('Operator.tickRecoveryWatchEthereum (#652)', () => {
         if (known) await w.pass()
         await w.pass(at(5))
         const none = known ? seen : undefined
+        expect([what, known, w.kept()]).toEqual([what, known, [[true, OTHER, '1', 'pending']]])
         expect([what, known, w.kept(), w.entry().waitedIn, w.view().passAt]).toEqual([what, known, [[true, OTHER, '1', 'pending']], none, known ? new Date(T0).toISOString() : null])
         // The owner cancels, and whoever is asked next says so.
         const over: Said = { request: undefined, lacks: 0, fork: undefined, head: block(10_050), events: [event('RecoveryCanceled', 10_040, { wallet: SAFE2, executeAfter: DUE + 60n })] }

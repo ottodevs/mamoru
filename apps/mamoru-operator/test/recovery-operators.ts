@@ -318,9 +318,9 @@ export async function asks(list: RecoveryTargets, over: { account?: Address; key
 
 let alones = 0
 /** What the browser sends for one Safe alone, once the file signed it. */
-export async function asksAlone(a: AloneRecovery, passkeys: { x: Hex; y: Hex }[], over: { nonce?: string; request?: Partial<AloneRecovery>; key?: typeof file } = {}) {
+export async function asksAlone(a: AloneRecovery, passkeys: { x: Hex; y: Hex }[], over: { account?: Address; nonce?: string; request?: Partial<AloneRecovery>; key?: typeof file } = {}) {
   const key = over.key ?? file
-  const said = { domain: 'app.mamoru.lol', account: HOME, guardian: key.address as Address, nonce: over.nonce ?? `alone-${String(++alones).padStart(14, '0')}`, issuedAt: new Date(Date.now()).toISOString() }
+  const said = { domain: 'app.mamoru.lol', account: over.account ?? HOME, guardian: key.address as Address, nonce: over.nonce ?? `alone-${String(++alones).padStart(14, '0')}`, issuedAt: new Date(Date.now()).toISOString() }
   const message = aloneRecoveryMessage({ ...said, ...a })
   const r = { ...a, ...over.request }
   const signature = await key.signTypedData(recoveryTypedData({ chainId: r.target.chainId, safe: r.target.safe, newOwners: r.owners, newThreshold: BigInt(r.threshold), nonce: BigInt(r.target.recoveryNonce), module: r.target.module }))

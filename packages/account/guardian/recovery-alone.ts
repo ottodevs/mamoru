@@ -18,8 +18,8 @@ export type AskedAlone = { chainId: SafeChainId; safe: Address }
 /** The Safe that was left behind, with what its request is signed for, and the owners that the home has. */
 export type AloneRecovery = OwnerSet & { target: RecoveryTarget }
 
-/** At most this many owners: the text names each one. */
-const MOST_OWNERS = 10
+/** At most this many owners, and as many passkeys: the text names each one. */
+export const MOST_OWNERS = 10
 
 /** Owners that a Safe can have, as they travel. Null when they are not. */
 export function ownerSetOf(raw: unknown): OwnerSet | null {

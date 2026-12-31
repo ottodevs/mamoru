@@ -636,6 +636,8 @@ describe('a recovery that is stopped on another Safe of the account (#613, RC-26
           // Not shown, not found: only the sets that are recorded say whose it is.
           expect([migrated, await cancels()]).toEqual([migrated, migrated ? [[[143, END]], 200] : [[], 'BUILD_MISMATCH']])
         }
+        // Nothing is added to one that only the watch found: a set-up needs one of the sets that are recorded.
+        expect([migrated, await w.prepared({ chainId: 143, safe }, { ...setup(safe, 143, [FILE]), offer })]).toEqual([migrated, 'BUILD_MISMATCH'])
         if (!migrated) continue
         w.says(() => ({ state: 'done', action: 'cancel', cancelled: { module: SEVEN, executeAfter: String(END) }, status: { state: 'deployed', chainId: 143, safe, request: null } }))
         const send = (at: Address) => w.post('/cancel', { ...SIG, chainId: 143, safe: at, offer: { ...offer, address: at } })

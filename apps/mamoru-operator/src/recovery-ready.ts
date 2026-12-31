@@ -5,7 +5,7 @@ import type { Address } from '@mamoru/domain'
 import { registryFor, safeAbi } from '@mamoru/registry'
 import { readGuardian, type GuardianClient } from '@mamoru/account/guardian'
 import { hasOwners, isRequestFor, type NewOwners } from '@mamoru/account/guardian/recovery'
-import { ownerSetOf, type OwnerSet } from '@mamoru/account/guardian/recovery-alone'
+import { MOST_OWNERS, type OwnerSet } from '@mamoru/account/guardian/recovery-alone'
 import { askWitnesses, opinions, WITNESSES_NEEDED, type RecoveryWitnesses } from './recovery-witnesses.ts'
 
 /** Who is asked on one network: this operator's own node there, and who else confirms it. `problem`: why nobody does, when that is not how few they are. */
@@ -38,7 +38,7 @@ async function agreed<T>(net: NetReader, read: (client: PublicClient) => Promise
   throw new Error(`that it is ${word(own)} is not confirmed by ${WITNESSES_NEEDED} independent providers (${said.map((s) => `${s.operator}: ${s.answer ? word(s.answer) : s.why}`).join(', ')})`)
 }
 
-/** `contracts`: those of them that have code there: a passkey's signer, or a wallet that is a contract. */
+/** `contracts`: those of them that have code there: a passkey's signer, or a wallet that is a contract. Not asked for more owners than a request can name. */
 export type HomeOwners = OwnerSet & { contracts: Address[] }
 
 /** RC-37: the owners that the home has, in the order it gives them, by the same rule. */
@@ -66,9 +66,8 @@ async function ownersAt(client: PublicClient, address: Address): Promise<HomeOwn
   if (!blockHash) throw new Error('the finalized block has no hash')
   const at = { address, abi: safeAbi, blockHash, requireCanonical: true } as const
   const [owners, threshold] = await Promise.all([client.readContract({ ...at, functionName: 'getOwners' }), client.readContract({ ...at, functionName: 'getThreshold' })])
-  const set = ownerSetOf({ owners, threshold: Number(threshold) })
-  if (!set) throw new Error('those are not the owners of a Safe')
-  return { ...set, contracts: await withCode(client, set.owners, blockHash) }
+  if (!owners.length || !threshold) throw new Error('those are not the owners of a Safe')
+  return { owners: [...owners], threshold: Number(threshold), contracts: owners.length > MOST_OWNERS ? [] : await withCode(client, owners, blockHash) }
 }
 
 async function standsAt(client: PublicClient, t: AskedSafe, to: NewOwners, since: number): Promise<SafeStands> {

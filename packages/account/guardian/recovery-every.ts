@@ -137,6 +137,12 @@ export function everyRecoveryMessage(t: EveryRecoveryText): string {
   ].join('\n')
 }
 
+/** Whoever signed it is `guardian`: asked before anything is read or paid for because of it. What it says is for `verifyText`. */
+export async function signedBy(proof: { message: unknown; signature: unknown }, guardian: Address): Promise<boolean> {
+  if (typeof proof.message !== 'string' || typeof proof.signature !== 'string' || !/^0x[0-9a-fA-F]{130}$/.test(proof.signature)) return false
+  return recoverMessageAddress({ message: proof.message, signature: proof.signature as Hex }).then((who) => isAddressEqual(who, guardian), () => false)
+}
+
 /** `message` is exactly `want()`, it is recent and `guardian` signed it. Throws GuardianError('BAD_GUARDIAN') otherwise. */
 export async function verifyText(proof: { message: unknown; signature: unknown }, want: () => string, t: { guardian: Address; issuedAt: string }, now: number): Promise<void> {
   const refuse = (why: string): never => {

@@ -50,8 +50,10 @@ function saidOf(rec: RecoveryRecord, waitSeconds: number): RecoveryStands {
       // Reported: nothing is sent again by itself, and nothing has ended. What was signed can still land, with its passkey, and the
       // file can ask for the same recovery once more (retryableRecovery).
       return rec.reported ? stands(rec, 'unsettled', 'unsettled', waitSeconds) : stands(rec, 'staging', 'sending', waitSeconds)
-    case 'waiting':
-      return stands(rec, 'waiting', 'waiting', waitSeconds)
+    case 'waiting': {
+      const said = stands(rec, 'waiting', 'waiting', waitSeconds)
+      return rec.held ? { ...said, targets: said.targets.map((t) => ({ ...t, held: rec.held })) } : said
+    }
     // A block shows it, and that block can still be dropped; or it is final, on a Safe that is not the home, which does not say how the account is.
     case 'done':
     case 'recovered':
@@ -76,19 +78,22 @@ export function withOthers(home: RecoveryStands, others: RecoveryStands[]): Reco
   return { ...home, readyAt: open || !dates.length ? null : dates.reduce((a, b) => (BigInt(a) > BigInt(b) ? a : b)), targets }
 }
 
+/** One that a final block of its own chain showed recovered, whatever its operator said last. */
+export const doneBy = (t: Pick<AloneSafe, 'chainId' | 'safe' | 'waitSeconds' | 'stands'>): PeerStands => ({ chainId: t.chainId, safe: t.safe, state: 'done', executeAfter: t.stands?.executeAfter ?? null, waitSeconds: t.waitSeconds })
+
 /**
  * RC-24: an attempt on every Safe, with what its other operators said last of theirs. Before its decision, and until every operator was
  * told of it, it is being set up; dropped, nothing was sent anywhere; ended (RC-27), Mamoru sends nothing more for it. `alone`: the Safes
  * that are recovered alone since (RC-37), which are shown by that and not by the attempt that left them.
  */
-export function attemptStands(a: RecoveryAttempt, own: RecoveryStands[], alone: readonly AloneSafe[] = []): RecoveryStands {
+export function attemptStands(a: RecoveryAttempt, own: RecoveryStands[], alone: readonly Pick<AloneSafe, 'chainId' | 'safe' | 'waitSeconds' | 'stands'>[] = []): RecoveryStands {
   // Of one that is over, what has no record never left: that Safe is as it was.
   const state = a.ended || a.decision === 'drop' ? 'left-behind' : 'staged'
   const line = (t: Pick<AttemptTarget, 'chainId' | 'safe' | 'waitSeconds'>, { over: _, kept: __, ...said }: Partial<PeerStands> = {}): RecoveryStands => ({ state: 'staging', startedAt: a.startedAt, readyAt: null, targets: [said.state ? (said as PeerStands) : { chainId: t.chainId, safe: t.safe, state, executeAfter: null, waitSeconds: t.waitSeconds }] })
   const [home, ...rest] = a.own.map((t) => own.find((s) => s.targets[0]!.chainId === t.chainId) ?? line(t))
   const apart = (t: { chainId: number; safe: string }) => alone.some((s) => s.chainId === t.chainId && s.safe.toLowerCase() === t.safe.toLowerCase())
-  const others = [...rest, ...a.peers.map((p) => line(p, p.stands))].filter((s) => !apart(s.targets[0]!))
-  const all = withOthers(home!, [...others, ...alone.map((s) => line(s, s.stands ?? { chainId: s.chainId, safe: s.safe, state: 'staged', executeAfter: null, waitSeconds: s.waitSeconds }))])
+  const others = [...rest, ...a.peers.map((p) => line(p, p.at === 'recovered' ? doneBy(p) : p.stands))].filter((s) => !apart(s.targets[0]!))
+  const all = withOthers(home!, [...others, ...alone.map((s) => line(s, s.stands ?? { chainId: s.chainId, safe: s.safe, state: s.stands === null ? 'left-behind' : 'staged', executeAfter: null, waitSeconds: s.waitSeconds }))])
   // Whoever finalized the home, also after the attempt ended or was dropped: what the account is follows from its chain (RC-27).
   const recovered = all.state === 'home_ready' || all.state === 'bound' || all.state === 'split'
   return { ...all, state: recovered ? all.state : a.decision === 'drop' ? 'dropped' : a.ended ? 'ended' : all.state, leftOut: a.leftOut.filter((s) => !apart(s)) }
