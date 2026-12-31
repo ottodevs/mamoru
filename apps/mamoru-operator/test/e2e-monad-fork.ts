@@ -18,10 +18,12 @@ import { loadMonadManifest, startFromState, startMonadFork, upstreamHost } from 
 import { buildPosition, fmt } from '../../../packages/scenarios/monad/scenario.ts'
 import { bootOperator } from '../src/boot.ts'
 import { signedCall } from './e2e-client.ts'
-import { e2eMonadEnv } from './e2e-env.ts'
+import { clearProductionEnv, e2eMonadEnv } from './e2e-env.ts'
 
-// otto/mamoru#450: never the live operator's Monad provider.
-e2eMonadEnv()
+// otto/mamoru#450: never the live operator's Monad provider. With a prestate (argv[2]) it runs offline on a plain anvil and asks for no
+// upstream; without one it asks for E2E_MONAD_RPC_URL by name (an archive node, no default).
+if (process.argv[2]) clearProductionEnv()
+else e2eMonadEnv()
 
 const t0 = Date.now()
 const log = (m: string) => console.log(`[e2e-monad +${((Date.now() - t0) / 1000).toFixed(0)}s] ${m}`)
