@@ -1,5 +1,5 @@
 import type { AccountContext, Address, ReturnHomeStatus } from '@mamoru/domain'
-import { getAddress, isAddress, type Hex } from 'viem'
+import { getAddress, isAddress, isAddressEqual, type Hex } from 'viem'
 import type { AccountSafeJson } from '@mamoru/account/guardian/every-safe'
 import { operatorSignature } from './server.ts'
 import type { ReleaseView } from './release.ts'
@@ -7,6 +7,21 @@ import type { PeerAnnounceAnswer } from './readiness.ts'
 import type { SafeForRecovery } from './guardian-recovery.ts'
 import type { AttemptWord, StageBody } from './recovery-attempt.ts'
 import type { RecoveryStands } from './recovery-progress.ts'
+
+type Stands = RecoveryStands['targets'][number]
+/** What a request can be, by the operator that has it. A state that the type has and this has not does not compile. */
+const STANDS: Record<Stands['state'], true> = { staged: true, sending: true, unsettled: true, waiting: true, done: true, cancelled: true, 'left-behind': true, taken: true, open: true }
+const isSafe = (x: unknown): x is Address => typeof x === 'string' && isAddress(x, { strict: false })
+const isWhole = (x: unknown): x is string => typeof x === 'string' && /^[0-9]{1,30}$/.test(x)
+const isWait = (x: unknown) => Number.isSafeInteger(x) && (x as number) > 0
+
+function saysWhatItIs(x: unknown): x is SafeForRecovery {
+  const s = (x ?? {}) as Record<string, unknown>
+  if (typeof s.chainId !== 'number' || !isSafe(s.safe)) return false
+  if (s.kind === 'target') return isSafe(s.module) && isWait(s.waitSeconds) && isWhole(s.recoveryNonce)
+  if (s.kind === 'left-out') return (s.reason === 'no-file' || s.reason === 'no-passkey-signer' || s.reason === 'not-deployed') && typeof s.hasMoney === 'boolean'
+  return s.kind === 'unread' || (s.kind === 'refused' && (s.why === 'waits' || s.why === 'guardians'))
+}
 
 /** What the remote operator answers a provision with: the Safe runs (`active`), or it is not provisioned yet and why. */
 export type RemoteProvision = { state: 'active'; address: Address; guardian?: 'held' | 'missing' | 'unknown'; /** otto/mamoru#613: the home's guardians that `guardian` is about, as that operator read them there. */ guardians?: Address[] } | { state: 'pending'; code: string }
@@ -173,8 +188,8 @@ export class RemotePeer {
   }
 
   async recoverySafe(remote: AccountContext, guardian: Address): Promise<SafeForRecovery> {
-    const s = (await this.recovery(remote, 'recovery-safe', { guardian })) as SafeForRecovery | null
-    if (!s || typeof s.safe !== 'string' || !isAddress(s.safe, { strict: false }) || !['target', 'left-out', 'refused', 'unread'].includes(s.kind)) throw new RemotePeerError(502, 'HTTP_502', 'the operator on the other network did not say what its Safe is')
+    const s = await this.recovery(remote, 'recovery-safe', { guardian })
+    if (!saysWhatItIs(s)) throw new RemotePeerError(502, 'HTTP_502', 'the operator on the other network did not say what its Safe is')
     return s
   }
 
@@ -189,8 +204,13 @@ export class RemotePeer {
     return b.has
   }
 
-  async recoveryStands(remote: AccountContext, attempt: string): Promise<RecoveryStands['targets'][number] | null> {
-    return (await this.recovery(remote, 'recovery-stands', { attempt })) as RecoveryStands['targets'][number] | null
+  /** Null: it has nothing of that attempt. Kept and shown to the person, so nothing else than a line of this Safe is taken. */
+  async recoveryStands(remote: AccountContext, attempt: string): Promise<Stands | null> {
+    const said = await this.recovery(remote, 'recovery-stands', { attempt })
+    if (said === null) return null
+    const { chainId, safe, state, executeAfter, waitSeconds } = said as Record<string, unknown>
+    if (chainId !== this.chainId || !isSafe(safe) || !isAddressEqual(safe, getAddress(remote.address)) || typeof state !== 'string' || !Object.hasOwn(STANDS, state) || !(executeAfter === null || isWhole(executeAfter)) || !isWait(waitSeconds)) throw new RemotePeerError(502, 'HTTP_502', 'the operator on the other network did not say how its request is')
+    return { chainId, safe, state: state as Stands['state'], executeAfter, waitSeconds: waitSeconds as number }
   }
 
   /**

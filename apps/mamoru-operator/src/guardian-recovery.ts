@@ -235,6 +235,10 @@ export type RecoveryRecord = {
   /** RC-23: how often it was sent or refused since, and when it may be tried again: longer each time. */
   tries?: number
   tryAt?: string
+  /** RC-23: how many of its transactions were mined and reverted, and the last of them. */
+  reverts?: { n: number; last: string }
+  /** That the home's operator does not say what it decided of it was reported. */
+  unheard?: true
   /** RC-27: why it is not sent any more: something that does not change by itself. */
   stopped?: RecoveryStop
   /** RC-27: when the attempt it is part of ended, or was dropped: Mamoru does not send it again nor finalize it. */
@@ -267,6 +271,8 @@ export type KeptStep =
   | { kind: 'sent' }
   /** On chain already, or its transaction still pending: the record is followed. */
   | { kind: 'there' }
+  /** Its transaction was mined and did nothing: the nonce it was signed with is unspent. */
+  | { kind: 'reverted'; hash: string }
   /** Not now: it is tried again. */
   | { kind: 'later'; why: string }
 
@@ -496,14 +502,14 @@ export class GuardianRecoveryRelay {
   /**
    * RC-22: what this Safe is to a recovery by `guardian`. A target holds the file, alone or beside the team's Safe, waits for nothing
    * and can have a new passkey as its owner; it carries what its request is signed for. One that does not hold the file, or where no new
-   * passkey can sign, is left out.
+   * passkey can sign, is left out. `home`: nothing starts without it, so nobody asks if it has money when it would be left out.
    */
-  async standing(safe: Address, guardian: Address): Promise<SafeForRecovery> {
+  async standing(safe: Address, guardian: Address, home = false): Promise<SafeForRecovery> {
     const at = { chainId: this.deps.chainId as SafeChainId, safe }
     try {
       const [r, factory] = await Promise.all([this.read(safe), this.factoryHere()])
       if (r.kind === 'unread') throw new Error(r.error)
-      const out = async (reason: LeftOutWhy): Promise<SafeForRecovery> => ({ kind: 'left-out', ...at, reason, hasMoney: await this.hasMoney(safe) })
+      const out = async (reason: LeftOutWhy): Promise<SafeForRecovery> => ({ kind: 'left-out', ...at, reason, hasMoney: home || (await this.hasMoney(safe)) })
       if (r.kind === 'none') return await out('not-deployed')
       if (!factory) return await out('no-passkey-signer')
       // Two of them on is nothing Mamoru did, and the file can be a guardian on either.
@@ -560,9 +566,12 @@ export class GuardianRecoveryRelay {
     return record
   }
 
+  private ownerOf(rec: RecoveryRecord): PasskeyOwner {
+    return recoveryPasskeyOwner(BigInt(rec.x), BigInt(rec.y), this.deps.registry)
+  }
+
   private keptCall(rec: RecoveryRecord, guardians: readonly Address[]): { to: Address; data: Hex } {
-    const owner = recoveryPasskeyOwner(BigInt(rec.x), BigInt(rec.y), this.deps.registry)
-    return requestToPasskeyCall({ chainId: rec.chainId, safe: getAddress(rec.safe), owner, guardian: getAddress(rec.guardian), signature: rec.kept as Hex, guardians, nonce: BigInt(rec.recoveryNonce), module: getAddress(rec.module!), registry: this.deps.registry })
+    return requestToPasskeyCall({ chainId: rec.chainId, safe: getAddress(rec.safe), owner: this.ownerOf(rec), guardian: getAddress(rec.guardian), signature: rec.kept as Hex, guardians, nonce: BigInt(rec.recoveryNonce), module: getAddress(rec.module!), registry: this.deps.registry })
   }
 
   /**
@@ -575,7 +584,12 @@ export class GuardianRecoveryRelay {
     const safe = getAddress(rec.safe) as Address
     const module = getAddress(rec.module!) as Address
     try {
-      if (rec.txHash && (await this.txPending(rec.txHash as Hex))) return { kind: 'there' }
+      if (rec.txHash) {
+        const status = await this.txStatus(rec.txHash as Hex)
+        if (status === 'pending') return { kind: 'there' }
+        // Its answer was lost, and this is the first that is known of it.
+        if (status === 'reverted' && rec.reverts?.last !== rec.txHash) return { kind: 'reverted', hash: rec.txHash }
+      }
       const r = await this.read(safe, undefined, module)
       if (r.kind !== 'safe') return later(r.kind === 'none' ? 'the Safe reads as not deployed' : r.error)
       if (r.recoveryNonce !== BigInt(rec.recoveryNonce)) {
@@ -584,11 +598,13 @@ export class GuardianRecoveryRelay {
         if (isRequestFor(r.request, getAddress(rec.owner))) rec.onChain = true
         return rec.txHash || rec.onChain ? { kind: 'there' } : later('something else used the nonce it was signed with')
       }
-      if (!this.recovers(r, getAddress(rec.guardian) as Address)) return later('the file is not a guardian there now')
+      // All that `stage` asked, as it is now: on any module, and not on this one alone.
+      const now = await this.checked({ accountKey: '', safe }, getAddress(rec.guardian) as Address, this.ownerOf(rec))
+      if (now.recoveryNonce !== BigInt(rec.recoveryNonce) || !isAddressEqual(now.module, module)) return later('the account changed since this was signed')
       if (!(await this.factoryHere())) return later('a new passkey cannot be made the owner on this network yet')
-      const call = this.keptCall(rec, r.guardians)
+      const call = this.keptCall(rec, now.guardians)
       await this.simulate(call, 'RECOVERY_SIMULATION_FAILED')
-      await this.deps.send(call, (hash) => {
+      const { hash, receipt } = await this.deps.send(call, (hash) => {
         const { state, txHash } = rec
         Object.assign(rec, { state: 'sending', txHash: hash })
         try {
@@ -600,7 +616,7 @@ export class GuardianRecoveryRelay {
           throw e
         }
       })
-      return { kind: 'sent' }
+      return receipt.status === 'reverted' ? { kind: 'reverted', hash } : { kind: 'sent' }
     } catch (e) {
       return later(firstLine(e))
     }
@@ -612,7 +628,7 @@ export class GuardianRecoveryRelay {
   }
 
   /**
-   * What became of a request that is kept, in blocks that are final: `landed`, its nonce was used by it; `spent`, by something else;
+   * What became of a request that is kept, in blocks that are final and later than it: `landed`, its nonce was used by it; `spent`, by something else;
    * `not-guardian`, the file no longer recovers that Safe (RC-28); `unsent`, its attempt ended before that block (RC-27), nobody had sent
    * it by then and nobody does from here. Each of them lets go of the Safe or of what was kept, so two independent providers say it, and
    * more than say otherwise: one node can be behind, or wrong. Null: it can still land, or it is there in a block that is not final yet.
@@ -636,14 +652,25 @@ export class GuardianRecoveryRelay {
   private async keptIn(rec: RecoveryRecord, client: PublicClient): Promise<KeptEnd | null> {
     const { hash, timestamp } = await client.getBlock({ blockTag: 'finalized' })
     if (!hash) throw new Error('the finalized block has no hash')
-    const r = await this.read(getAddress(rec.safe) as Address, hash, getAddress(rec.module!) as Address, client)
-    if (r.kind !== 'safe') throw new Error(r.kind === 'none' ? 'the Safe reads as not deployed' : r.error)
+    const from = Number(timestamp) * 1000
+    // The file was signed for what the last block showed. One from before that has the Safe as it was: a file set up since is no guardian there.
+    if (from <= Date.parse(rec.requestedAt)) return null
+    const [safe, module, file] = [rec.safe, rec.module!, rec.guardian].map((a) => getAddress(a) as Address) as [Address, Address, Address]
+    const held = async (at?: Hex) => {
+      const r = await this.read(safe, at, module, client)
+      if (r.kind !== 'safe') throw new Error(r.kind === 'none' ? 'the Safe reads as not deployed' : r.error)
+      return r
+    }
+    const r = await held(hash)
     const owner = getAddress(rec.owner) as Address
     const asked = isRequestFor(r.request, owner)
     if (r.recoveryNonce <= BigInt(rec.recoveryNonce)) {
-      const never = !!rec.over && !rec.txHash && !rec.onChain && Number(timestamp) * 1000 > Date.parse(rec.over)
+      const never = !!rec.over && !rec.txHash && !rec.onChain && from > Date.parse(rec.over)
       if (never && !asked && r.recoveryNonce === BigInt(rec.recoveryNonce)) return 'unsent'
-      return this.recovers(r, getAddress(rec.guardian) as Address) ? null : 'not-guardian'
+      if (this.recovers(r, file)) return null
+      // And it is none now: put back since, what it signed is good again.
+      const now = await held()
+      return now.recoveryNonce === BigInt(rec.recoveryNonce) && !this.recovers(now, file) ? 'not-guardian' : null
     }
     if (asked || (r.owners.length === 1 && isAddressEqual(r.owners[0]!, owner))) return 'landed'
     if (!rec.txHash) return 'spent'

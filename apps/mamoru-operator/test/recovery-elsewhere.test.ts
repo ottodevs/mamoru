@@ -188,7 +188,7 @@ describe('one recovery on two Safes (spec 018, T5)', () => {
     expect(w.now()).toEqual(['done', 'done', 1, 0])
     const said = await pass(w)
     expect([w.now(), w.locked()]).toEqual([['done', 'recovered', 1, 0], true])
-    expect(said).toEqual([expect.stringMatching(/chain 1: final block 101 shows the new passkey \S+ as the one owner there; the account is complete once all its Safes are/)])
+    expect(said).toEqual([expect.stringMatching(/chain 1: final block 101 shows the new passkey \S+ as the one owner there; its other Safes are not all done$/)])
     expect(w.acc.recoveryElsewhere![1]!.guardianRecoveryDone).toBeUndefined()
     // Ops takes no finished one unless all is asked for.
     const release = w.op.releaseGuardianRecovery(ctx.accountKey, 'checked with the person', false, false, 1)
@@ -212,6 +212,12 @@ describe('one recovery on two Safes (spec 018, T5)', () => {
     x.eth.settle()
     await pass(x)
     expect([x.now(), x.locked()]).toEqual([['bound', 'recovered', 0, 0], true])
+    // Nor one of the same passkey from another attempt.
+    const z = world({ home: { state: 'home_ready' }, other: { state: 'recovered', challenge: 'attempt-0' } })
+    z.eth.mine({ owners: [K3], request: null })
+    z.eth.settle()
+    await pass(z)
+    expect([z.now(), z.locked()]).toEqual([['bound', 'recovered', 0, 0], true])
 
     // A record of another chain is not followed as this one's.
     const y = world({ other: { chainId: 8453 } })
@@ -387,8 +393,31 @@ describe('one recovery on two Safes (spec 018, T5)', () => {
     expect(await release(1)).toEqual({ released: ['waiting'], kept: null })
     spy.mockRestore()
     expect([w.other(), w.acc.guardianRecovery?.state, w.locked()]).toEqual([undefined, 'waiting', true])
+    // What is kept there is of another network: what this one shows says nothing of it.
+    w.acc.recoveryElsewhere = { 1: { guardianRecovery: { ...record, chainId: 143 } } }
+    expect(await code(release(1))).toBe('RECOVERY_CHANGED')
     w.op.siblingBackup = null
     w.acc.recoveryElsewhere = { 1: { guardianRecovery: { ...record, chainId: 1 } } }
     expect(await code(release(1))).toBe('RECOVERY_READ_UNAVAILABLE')
+  })
+
+  test('a pass that fails on one of them is told by its network; one that fails before it begins does not stop the next', async () => {
+    type Relay = { advance: () => Promise<unknown>; events: { begin: () => void } }
+    const w = world()
+    const relay = (w.op as unknown as { recoveryRelayOf(c: number): Relay }).recoveryRelayOf(1)
+    const { advance } = relay
+    relay.advance = async () => Promise.reject(new Error('disk'))
+    w.other()!.unknownAt = new Date(Date.now() - 2 * 3_600_000).toISOString()
+    expect((await pass(w)).filter((l) => l.includes('the pass that asks for it failed'))).toEqual([expect.stringContaining('chain 1: still not known how it ended')])
+    relay.advance = advance
+    const { begin } = relay.events
+    relay.events.begin = () => {
+      throw new Error('not now')
+    }
+    await expect(pass(w)).rejects.toThrow('not now')
+    relay.events.begin = begin
+    w.base.settle()
+    expect((await pass(w)).filter((l) => l.includes('is still at'))).toEqual([])
+    expect(w.now()[0]).toBe('home_ready')
   })
 })

@@ -7,12 +7,13 @@
 //
 // A request that did not reach its chain is sent again from what was kept, with the same checks and longer pauses each time. What the
 // file signed is never in a log or in an answer.
-import { getAddress, isAddressEqual, recoverMessageAddress, type Hex } from 'viem'
+import { getAddress, isAddressEqual, type Hex } from 'viem'
 import type { AccountContext, Address } from '@mamoru/domain'
-import type { Registry } from '@mamoru/registry'
+import { registryFor, type Registry } from '@mamoru/registry'
 import { metricsSignature } from '@mamoru/operator-auth'
 import { SAFE_NETWORKS, type SafeChainId } from '@mamoru/account/guardian/every-safe'
-import { addressOrNull, parsePasskeyKey, recoveryPasskeyOwner } from '@mamoru/account/guardian/recovery'
+import { recoveryModulePin } from '@mamoru/account/guardian'
+import { addressOrNull, parsePasskeyKey, recoveryPasskeyOwner, RECOVERY_PROOF_MAX_AGE_MS } from '@mamoru/account/guardian/recovery'
 import { verifyEveryRecovery, type EveryRecoveryText, type RecoveryLeftOut, type RecoveryTarget, type RecoveryTargets } from '@mamoru/account/guardian/recovery-every'
 import type { PasskeyOwner } from '@mamoru/account/passkey-owner'
 import { BackupOwnerRefusal } from './backup-owner.ts'
@@ -50,6 +51,8 @@ export type RecoveryAttempt = {
   decision?: 'send' | 'drop'
   /** RC-27: why Mamoru sends nothing more for it. */
   ended?: string
+  /** The attempts before it, while the text of one could still be sent again: an id has one decision, so it is never used twice. */
+  before?: { id: string; startedAt: string }[]
 }
 
 /** How long a stored request waits for the decision before its operator asks for it. */
@@ -61,6 +64,10 @@ export const KEPT_RETRY_MOST_MS = 60 * 60_000
 export const STAGED_LATE_MS = 30 * 60_000
 /** A kept request that did not leave after this many tries, about half an hour, is reported, once. */
 export const KEPT_TRIES_TOLD = 5
+/** Each is paid for: a request whose transaction was mined and reverted this often is not sent again by itself. */
+export const KEPT_REVERTS_MOST = 3
+/** The last attempts whose ids are kept: longer than the file's text is good for. */
+const ID_KEPT_MS = 2 * RECOVERY_PROOF_MAX_AGE_MS
 
 /** One target's request as the file signed it. */
 type SignedRequest = Pick<RecoveryTarget, 'chainId' | 'safe' | 'module' | 'recoveryNonce'> & { signature: Hex }
@@ -133,6 +140,7 @@ const refuse = (status: number, code: string, message: string): never => {
 const firstLine = (e: unknown) => (e instanceof Error ? e.message.split('\n')[0]! : String(e))
 const netOf = (chainId: number) => SAFE_NETWORKS[chainId as SafeChainId] ?? `chain ${chainId}`
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
+const isOver = (on: { chainId: number }[]) => `its request on ${on.map((t) => netOf(t.chainId)).join(', ')} is over`
 
 /** What came with a request, read; the text it signed is checked against a list by whoever has one. */
 function parseAsk(raw: unknown, registry: Registry): Ask {
@@ -152,7 +160,7 @@ function parseAsk(raw: unknown, registry: Registry): Ask {
 function parseRequest(raw: unknown): SignedRequest {
   const r = (raw ?? {}) as Record<string, unknown>
   const [safe, module] = [addressOrNull(r.safe), addressOrNull(r.module)]
-  if (!safe || !module || typeof r.chainId !== 'number' || !(r.chainId in SAFE_NETWORKS) || typeof r.recoveryNonce !== 'string' || !/^[0-9]{1,30}$/.test(r.recoveryNonce) || typeof r.signature !== 'string') return refuse(400, 'BAD_REQUEST', 'a request is not complete')
+  if (!safe || !module || typeof r.chainId !== 'number' || !(r.chainId in SAFE_NETWORKS) || typeof r.recoveryNonce !== 'string' || !/^[0-9]{1,30}$/.test(r.recoveryNonce) || typeof r.signature !== 'string' || !/^0x[0-9a-fA-F]{130}$/.test(r.signature)) return refuse(400, 'BAD_REQUEST', 'a request is not complete')
   return { chainId: r.chainId as SafeChainId, safe, module, recoveryNonce: r.recoveryNonce, signature: r.signature as Hex }
 }
 
@@ -184,43 +192,53 @@ export class RecoveryAttempts {
    * read, and while one that holds the file cannot be recovered: that network is named.
    */
   async targets(acc: AccountState, guardian: Address): Promise<RecoveryTargets> {
-    const { own, elsewhere } = this.deps.safes(acc)
+    const {
+      own: [first, ...own],
+      elsewhere,
+    } = this.deps.safes(acc)
     const unread = (s: { chainId: SafeChainId; safe: Address }): SafeForRecovery => ({ kind: 'unread', chainId: s.chainId, safe: s.safe })
+    const may = (s: SafeForRecovery): SafeForRecovery => {
+      if (s.kind === 'unread') return refuse(503, 'RECOVERY_READ_UNAVAILABLE', `your account on ${netOf(s.chainId)} could not be read just now: nothing was sent, try again in a minute`)
+      if (s.kind === 'refused') return refuse(409, s.why === 'waits' ? 'RECOVERY_PENDING' : 'RECOVERY_TARGET_REFUSED', s.why === 'waits' ? `a recovery is already waiting on ${netOf(s.chainId)}` : `your account on ${netOf(s.chainId)} has another recovery method beside this file: nothing was sent`)
+      return s
+    }
+    // A file that is not the home's is refused before any other network is asked, or what the account holds.
+    const home = may((await this.deps.relay(first!.chainId)?.standing(first!.safe, guardian, true)) ?? unread(first!))
+    if (home.kind === 'left-out') return refuse(409, 'RECOVERY_NOT_GUARDIAN', 'this recovery file cannot recover this account')
     const here = own.map((s) => this.deps.relay(s.chainId)?.standing(s.safe, guardian) ?? unread(s))
     const there = elsewhere.map(async (s) => {
       if (!s.ctx || !this.deps.peer) return unread(s)
       try {
         const said = await this.deps.peer.recoverySafe(s.ctx, guardian)
-        // About this Safe, or it says nothing of it.
-        return said.chainId === s.chainId && isAddressEqual(said.safe, s.safe) ? said : unread(s)
+        // About this Safe, with the wait that its module has, or it says nothing of it.
+        const its = said.kind !== 'target' || recoveryModulePin(said.module, registryFor(s.chainId))?.waitSeconds === said.waitSeconds
+        return its && said.chainId === s.chainId && isAddressEqual(said.safe, s.safe) ? said : unread(s)
       } catch (e) {
         console.error(`[guardian-recovery] ${acc.accountKey.slice(0, 8)} ${netOf(s.chainId)} was not read:`, firstLine(e))
         return unread(s)
       }
     })
-    const [home, ...rest] = await Promise.all([...here, ...there])
-    const all = [home!, ...rest]
-    for (const s of all) {
-      if (s.kind === 'unread') return refuse(503, 'RECOVERY_READ_UNAVAILABLE', `your account on ${netOf(s.chainId)} could not be read just now: nothing was sent, try again in a minute`)
-    }
-    if (home!.kind === 'left-out') return refuse(409, 'RECOVERY_NOT_GUARDIAN', 'this recovery file cannot recover this account')
-    for (const s of all) {
-      if (s.kind === 'refused') return refuse(409, s.why === 'waits' ? 'RECOVERY_PENDING' : 'RECOVERY_TARGET_REFUSED', s.why === 'waits' ? `a recovery is already waiting on ${netOf(s.chainId)}` : `your account on ${netOf(s.chainId)} has another recovery method beside this file: nothing was sent`)
-    }
+    const rest = await Promise.all([...here, ...there])
+    // One that was not read is said before one that refuses it.
+    for (const s of rest) if (s.kind === 'unread') may(s)
+    const all = [home, ...rest.map(may)]
     return {
       targets: all.flatMap((s) => (s.kind === 'target' ? [{ chainId: s.chainId, safe: s.safe, module: s.module, waitSeconds: s.waitSeconds, recoveryNonce: s.recoveryNonce }] : [])),
       leftOut: all.flatMap((s) => (s.kind === 'left-out' ? [{ chainId: s.chainId, safe: s.safe, reason: s.reason, hasMoney: s.hasMoney }] : [])),
     }
   }
 
-  /** The attempt that runs for this file and this passkey: asking again for it is the same one. */
+  /**
+   * The attempt that runs for this file and this passkey: asking again for it is the same one. By its own text, whenever that comes again, or by
+   * a new one of the same Safes, as recent as a start's: not by any text that the file ever signed.
+   */
   private async running(acc: AccountState, ask: Ask): Promise<RecoveryAttempt | null> {
     const a = acc.recoveryAttempt
-    if (!a || a.ended || a.decision === 'drop' || !same(a.guardian, ask.guardian) || !same(a.owner, ask.newOwner)) return null
+    // With no decision it may still be dropped, and nobody is told that it runs.
+    if (a?.decision !== 'send' || a.ended || !same(a.guardian, ask.guardian) || !same(a.owner, ask.newOwner)) return null
     if (!this.slots(acc).some(({ at }) => at.guardianRecovery?.challenge === a.id)) return null
-    const { message, signature } = ask.proof
-    const signer = typeof message === 'string' && typeof signature === 'string' ? await recoverMessageAddress({ message, signature: signature as Hex }).catch(() => null) : null
-    return signer && isAddressEqual(signer, ask.guardian) ? a : null
+    const text = { ...ask, account: getAddress(acc.ctx.address), targets: [...a.own, ...a.peers], leftOut: a.leftOut } as EveryRecoveryText
+    return verifyEveryRecovery(ask.proof, text, ask.nonce === a.id ? Date.parse(ask.issuedAt) : this.now()).then(() => a, () => null)
   }
 
   /**
@@ -235,8 +253,17 @@ export class RecoveryAttempts {
     const release = await free()
     if (!release) return refuse(409, 'RECOVERY_BUSY', 'this account is being updated or a recovery already waits, try again later')
     try {
-      // What an attempt before this one left with another operator is dropped there first, or that one would refuse this.
       const before = acc.recoveryAttempt
+      const ids = before ? [{ id: before.id, startedAt: before.startedAt }, ...(before.before ?? [])].filter((b) => b.id === ask.nonce || this.now() - Date.parse(b.startedAt) < ID_KEPT_MS) : []
+      if (ids.some((b) => b.id === ask.nonce)) return refuse(409, 'RECOVERY_STALE', 'this request was used already: start again')
+      // It is nobody's to replace while something of it may still leave. What stopped half way is dropped by the next pass.
+      if (before && !before.decision) return refuse(409, 'RECOVERY_BUSY', 'the last try is still being taken back: try again in a minute')
+      if (before && this.goesOn(acc, before)) {
+        const over = this.over(acc, before)
+        if (!over.length) return refuse(409, 'RECOVERY_BUSY', 'a recovery of this account is still under way: try again later')
+        this.endAttempt(acc, before, isOver(over))
+      }
+      // What it left with another operator is taken back there first, or that one would refuse this.
       if (before?.peers.some((p) => !p.told) && !(await this.settle(acc, before))) return refuse(409, 'RECOVERY_BUSY', 'the last try is still being taken back on another network: try again in a minute')
       const account = getAddress(acc.ctx.address) as Address
       const list = await this.targets(acc, ask.guardian)
@@ -250,6 +277,8 @@ export class RecoveryAttempts {
       const elsewhere = this.deps.safes(acc).elsewhere
       for (const [target, request] of signed) {
         if (!request) return refuse(400, 'BAD_REQUEST', `the request for ${netOf(target.chainId)} is missing: nothing was sent`)
+        // What its Safe has now, before any other operator is handed something.
+        if (!isAddressEqual(request.module, target.module) || request.recoveryNonce !== target.recoveryNonce) return this.refusedAt(target.chainId, new BackupOwnerRefusal(409, 'RECOVERY_STALE', 'the account changed since this was signed, start again'))
         const ctx = elsewhere.find((s) => s.chainId === target.chainId && isAddressEqual(s.safe, target.safe))?.ctx
         if (ctx) peers.push({ target, request, ctx })
         else own.push({ target, rec: await this.deps.relay(target.chainId)!.stage(target.safe, { guardian: ask.guardian, owner: ask.owner, signature: request.signature, challenge: ask.nonce, target: request }).catch((e) => this.refusedAt(target.chainId, e)) })
@@ -262,6 +291,7 @@ export class RecoveryAttempts {
         leftOut: list.leftOut.map(({ chainId, safe }) => ({ chainId, safe })),
         own: own.map(named),
         peers: peers.map(named),
+        ...(ids.length ? { before: ids } : {}),
       }
       // On disk before another operator holds anything: whatever happens to this process, there is somebody to ask.
       this.stored(acc, () => {
@@ -303,7 +333,7 @@ export class RecoveryAttempts {
 
   /** What `change` does is on disk, or it did not happen. */
   private stored(acc: AccountState, change: () => void): void {
-    const had = structuredClone({ recoveryAttempt: acc.recoveryAttempt, guardianRecovery: acc.guardianRecovery, guardianRecoveryDone: acc.guardianRecoveryDone, recoveryElsewhere: acc.recoveryElsewhere, filesHad: acc.filesHad })
+    const had = structuredClone({ recoveryAttempt: acc.recoveryAttempt, guardianRecovery: acc.guardianRecovery, guardianRecoveryDone: acc.guardianRecoveryDone, guardianRecoveryEnded: acc.guardianRecoveryEnded, recoveryElsewhere: acc.recoveryElsewhere, filesHad: acc.filesHad })
     change()
     try {
       this.deps.save(acc)
@@ -371,12 +401,19 @@ export class RecoveryAttempts {
     return a.peers.every((p) => p.told)
   }
 
-  /** RC-27: nothing more is sent for the attempt, here or by the others, who are told. */
+  /** RC-27: nothing more is sent for the attempt, here or by the others, who are told. On disk before any of them is. */
   private endAttempt(acc: AccountState, a: RecoveryAttempt, why: string): void {
+    this.stored(acc, () => this.ends(acc, a, why))
+    this.saidEnded(acc, why)
+  }
+
+  private ends(acc: AccountState, a: RecoveryAttempt, why: string): void {
     a.ended = why
     for (const p of a.peers) delete p.told
     for (const { at } of this.slots(acc)) if (at.guardianRecovery?.challenge === a.id) this.close(at.guardianRecovery)
-    this.deps.save(acc)
+  }
+
+  private saidEnded(acc: AccountState, why: string): void {
     logErr('[alert]', `recovery on ${acc.accountKey.slice(0, 8)} ${shortAddress(acc.ctx.address)} ended: ${why}. Mamoru sends and finalizes nothing more for it; what waits on chain can still be cancelled, and finalized by anyone`)
   }
 
@@ -386,10 +423,18 @@ export class RecoveryAttempts {
     return !!a && a.id === rec.challenge && a.own.length + a.peers.length > 1
   }
 
-  /** Ops released a record of the attempt: the rest of it does not go on without that Safe. */
-  released(acc: AccountState, rec: RecoveryRecord): void {
+  /**
+   * RC-27: one of its requests is over, by what the caller is about to store: its record goes, or says so. The end of the attempt goes in the same
+   * write. Between two of them a new start would find the attempt alive with nothing that holds the account, and take its place: then nobody
+   * tells the other operators that it ended. It changes the account and saves nothing; what it gives back is to be called once that is on disk.
+   * `released`: ops took the record out, and the rest does not go on without that Safe, also once the home is recovered.
+   */
+  overWith(acc: AccountState, rec: RecoveryRecord, released = false): () => void {
     const a = acc.recoveryAttempt
-    if (a && !a.ended && a.id === rec.challenge) this.endAttempt(acc, a, `ops released its request on ${netOf(rec.chainId)}`)
+    if (!a || a.id !== rec.challenge || a.ended || (!released && !this.goesOn(acc, a))) return () => {}
+    const why = released ? `ops released its request on ${netOf(rec.chainId)}` : isOver([rec])
+    this.ends(acc, a, why)
+    return () => this.saidEnded(acc, why)
   }
 
   /** What this operator decided of an attempt, for the operator that holds a request of it. */
@@ -423,7 +468,8 @@ export class RecoveryAttempts {
     if (!mine || request.chainId !== this.deps.chainId || !isAddressEqual(request.safe, safe)) return refuse(409, 'RECOVERY_PROOF_REFUSED', 'the request does not name the Safe of this account here')
     await verifyEveryRecovery(ask.proof, { ...ask, account, targets, leftOut }, this.now()).catch((e) => refuse(400, 'RECOVERY_PROOF_REFUSED', e instanceof Error ? e.message : 'the request does not check out'))
     // The same message again: its answer was lost.
-    if (acc.guardianRecovery?.challenge === ask.nonce && acc.guardianRecovery.state === 'staged') return { attempt: ask.nonce }
+    const had = acc.guardianRecovery
+    if (had?.challenge === ask.nonce && had.state === 'staged' && same(had.owner, ask.newOwner) && same(had.guardian, ask.guardian)) return { attempt: ask.nonce }
     const release = await free()
     if (!release) return refuse(409, 'RECOVERY_BUSY', 'this account is being updated or a recovery already waits, try again later')
     try {
@@ -499,6 +545,7 @@ export class RecoveryAttempts {
     if (!release) return
     try {
       const a = acc.recoveryAttempt
+      const ended = a?.ended
       if (a) {
         // `start` holds the account while it decides: with none here, the process that ran it is gone, and nothing was sent.
         if (!a.decision) {
@@ -510,6 +557,9 @@ export class RecoveryAttempts {
         if (this.goesOn(acc, now)) await this.follow(acc, now, all)
       } else await this.askHome(acc)
       await this.dropKept(acc)
+      // What this pass found over is told in it.
+      const now = acc.recoveryAttempt
+      if (now?.ended && !ended) await this.settle(acc, now)
     } finally {
       release()
     }
@@ -519,6 +569,17 @@ export class RecoveryAttempts {
   private recordOf(acc: AccountState, chainId: number, attempt: string): RecoveryRecord | undefined {
     const at = this.slot(acc, chainId)
     return [at.guardianRecovery, at.guardianRecoveryDone].find((r) => r?.challenge === attempt)
+  }
+
+  /** RC-27: the networks where it can never be recovered by this attempt any more. One of them ends it for all. */
+  private over(acc: AccountState, a: RecoveryAttempt): AttemptTarget[] {
+    return [
+      ...a.own.filter((t) => {
+        const rec = this.recordOf(acc, t.chainId, a.id)
+        return !rec || !!rec.stopped || rec.state === 'taken'
+      }),
+      ...a.peers.filter((p) => p.stands && ['left-behind', 'cancelled', 'taken'].includes(p.stands.state)),
+    ]
   }
 
   /** The home's operator, once it decided to send: the Safe on Ethereum, then the home when every other operator has the decision (RC-23). */
@@ -531,51 +592,50 @@ export class RecoveryAttempts {
       // Nothing of it any more: ops released it there.
       if (said !== undefined) p.stands = said ?? { chainId: p.chainId, safe: p.safe, state: 'left-behind', executeAfter: null, waitSeconds: p.waitSeconds }
     }
-    // One that can never be recovered by this attempt ends it for all of them.
-    const over = [
-      ...a.own.filter((t) => {
-        const rec = this.recordOf(acc, t.chainId, a.id)
-        return !rec || !!rec.stopped || rec.state === 'taken'
-      }),
-      ...a.peers.filter((p) => p.stands && ['left-behind', 'cancelled', 'taken'].includes(p.stands.state)),
-    ]
-    if (over.length) return this.endAttempt(acc, a, `its request on ${over.map((t) => netOf(t.chainId)).join(', ')} is over`)
+    const over = this.over(acc, a)
+    if (over.length) return this.endAttempt(acc, a, isOver(over))
     const [home, ...others] = a.own
     for (const t of others) await this.push(acc, this.recordOf(acc, t.chainId, a.id))
     if (told) await this.push(acc, this.recordOf(acc, home!.chainId, a.id))
   }
 
-  /** An operator that is not the home's: with no message for a minute it asks, and does what the answer says. No answer changes nothing. */
+  /**
+   * An operator that is not the home's: with no message for a minute it asks, and does what the answer says. It asks again before each time it
+   * sends, because the message that the attempt ended may never have come (RC-27): only `send` lets it leave, and no answer changes nothing.
+   */
   private async askHome(acc: AccountState): Promise<void> {
     const rec = acc.guardianRecovery
-    if (!rec?.challenge) return
-    if (rec.state === 'staged') {
-      const age = this.now() - Date.parse(rec.requestedAt)
-      if (age < STAGED_ASK_MS) return
-      const tag = `${acc.accountKey.slice(0, 8)} ${shortAddress(rec.safe)} chain ${rec.chainId}`
-      let said: AttemptDecision
-      try {
-        if (!this.deps.askHome) throw new Error('no operator of the home to ask (MAMORU_PEER_OPERATORS)')
-        said = await this.deps.askHome(rec.challenge)
-      } catch (e) {
-        if (age >= STAGED_LATE_MS && rec.reported !== 'stale') {
-          rec.reported = 'stale'
-          this.deps.save(acc)
-          logErr('[alert]', `recovery request for ${tag}: stored for ${STAGED_LATE_MS / 60_000} min and not sent, the home's operator does not say what it decided (${firstLine(e)}); the account stays locked, asked again every minute`)
-        } else console.log(`[guardian-recovery] ${tag} the home's operator does not say what it decided: ${firstLine(e)}`)
-        return
-      }
-      if (said === 'staging') return
-      this.decided(acc, rec.challenge, said === 'unknown' ? 'drop' : said)
-      console.log(`[guardian-recovery] ${tag} the home's operator was asked: ${said}`)
+    if (!rec?.challenge || !rec.kept) return
+    const age = this.now() - Date.parse(rec.requestedAt)
+    if (rec.state === 'staged' ? age < STAGED_ASK_MS : !this.due(acc, rec)) return
+    const tag = `${acc.accountKey.slice(0, 8)} ${shortAddress(rec.safe)} chain ${rec.chainId}`
+    let said: AttemptDecision
+    try {
+      if (!this.deps.askHome) throw new Error('no operator of the home to ask (MAMORU_PEER_OPERATORS)')
+      said = await this.deps.askHome(rec.challenge)
+    } catch (e) {
+      if (age >= STAGED_LATE_MS && !rec.unheard) {
+        rec.unheard = true
+        this.deps.save(acc)
+        logErr('[alert]', `recovery request for ${tag}: kept for ${STAGED_LATE_MS / 60_000} min and not sent, the home's operator does not say what it decided (${firstLine(e)}); the account stays locked, asked again every minute`)
+      } else console.log(`[guardian-recovery] ${tag} the home's operator does not say what it decided: ${firstLine(e)}`)
+      return
     }
+    if (said === 'staging') return
+    if (rec.state === 'staged' || said !== 'send') console.log(`[guardian-recovery] ${tag} the home's operator was asked: ${said}`)
+    // Of one that was told to go, anything but that is its end: the home has another attempt since, or none.
+    this.decided(acc, rec.challenge, said === 'send' ? said : 'end')
     await this.push(acc, acc.guardianRecovery)
+  }
+
+  /** It may be tried now. */
+  private due(acc: AccountState, rec: RecoveryRecord): boolean {
+    return !!rec.kept && !rec.over && (rec.state === 'staged' || rec.state === 'sending') && (rec.reverts?.n ?? 0) < KEPT_REVERTS_MOST && !(rec.tryAt && Date.parse(rec.tryAt) > this.now()) && this.deps.sends(acc)
   }
 
   /** Sends a request that may leave and did not, or whose transaction is nowhere. Nothing while the flag is off (RC-50). */
   private async push(acc: AccountState, rec: RecoveryRecord | undefined): Promise<void> {
-    if (!rec?.kept || rec.over || (rec.state !== 'staged' && rec.state !== 'sending') || !this.deps.sends(acc)) return
-    if (rec.tryAt && Date.parse(rec.tryAt) > this.now()) return
+    if (!rec || !this.due(acc, rec)) return
     const relay = this.deps.relay(rec.chainId)
     if (!relay) return
     const tag = `${acc.accountKey.slice(0, 8)} ${shortAddress(rec.safe)} on ${netOf(rec.chainId)}`
@@ -589,7 +649,14 @@ export class RecoveryAttempts {
     })
     // Followed from here on, whoever sent it.
     if (step.kind === 'there') rec.state = 'sending'
-    if (step.kind === 'later') logErr(tries === KEPT_TRIES_TOLD ? '[alert]' : '[guardian-recovery]', `recovery request for ${tag}: it did not leave in ${tries} tries, tried again after ${rec.tryAt}: ${step.why}`)
+    if (step.kind === 'reverted') {
+      const n = (rec.reverts?.n ?? 0) + 1
+      rec.reverts = { n, last: step.hash }
+      const stays = n >= KEPT_REVERTS_MOST
+      // The nonce is unspent, so what the file signed is still good: the record and the lock stay, and a person looks at it.
+      if (stays) rec.reported = 'reverted'
+      logErr(n === 1 || stays ? '[alert]' : '[guardian-recovery]', `recovery request for ${tag}: its transaction ${shortAddress(step.hash)} was mined and reverted${stays ? `, ${n} times now: it is not sent again by itself, and the account stays locked until ops looks (release it, or find why)` : `, tried again after ${rec.tryAt}`}`)
+    } else if (step.kind === 'later') logErr(tries === KEPT_TRIES_TOLD ? '[alert]' : '[guardian-recovery]', `recovery request for ${tag}: it did not leave in ${tries} tries, tried again after ${rec.tryAt}: ${step.why}`)
     else console.log(`[guardian-recovery] ${tag}: its request ${step.kind === 'sent' ? 'was sent' : 'is on its way'}`)
     this.deps.save(acc)
   }
@@ -606,20 +673,22 @@ export class RecoveryAttempts {
       const tag = `${acc.accountKey.slice(0, 8)} ${shortAddress(rec.safe)} on ${netOf(chainId)}`
       const over = await this.deps.relay(chainId)?.keptOver(rec).catch((e: unknown) => void console.log(`[guardian-recovery] ${tag}: whether its request can still land is not known: ${firstLine(e)}`))
       if (!over || at.guardianRecovery !== rec) continue
-      if (over === 'unsent') {
-        this.deps.end(at)
-        console.log(`[guardian-recovery] ${tag}: its attempt ended and nobody sent its request: the Safe is free of it`)
-      } else {
+      const never = over !== 'unsent' && over !== 'landed' && (rec.state === 'staged' || rec.state === 'sending')
+      let said = () => {}
+      this.stored(acc, () => {
+        if (over === 'unsent') return this.deps.end(at)
         delete rec.kept
         if (over === 'landed') {
           rec.onChain = true
           if (rec.state === 'staged') rec.state = 'sending'
-        } else if (rec.state === 'staged' || rec.state === 'sending') {
+        } else if (never) {
           rec.stopped = over
-          logErr('[alert]', `recovery request for ${tag}: never landed and is not tried again: ${over === 'spent' ? 'something else used the nonce it was signed with' : `the file ${shortAddress(rec.guardian)} is no longer a guardian there`}`)
+          said = this.overWith(acc, rec)
         }
-      }
-      this.deps.save(acc)
+      })
+      if (over === 'unsent') console.log(`[guardian-recovery] ${tag}: its attempt ended and nobody sent its request: the Safe is free of it`)
+      else if (never) logErr('[alert]', `recovery request for ${tag}: never landed and is not tried again: ${over === 'spent' ? 'something else used the nonce it was signed with' : `the file ${shortAddress(rec.guardian)} is no longer a guardian there`}`)
+      said()
     }
   }
 }

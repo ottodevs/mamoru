@@ -45,8 +45,8 @@ export function network(chainId: 8453 | 1 | 143, safe: Address) {
   const n = {
     chainId, safe, now: BigInt(Math.floor(Date.now() / 1000)), head: 1_000n, final: 990n, /** When the final block is from. */ finalAt: BigInt(Math.floor(Date.now() / 1000)), down: false, code: true, factory: true, money: 0n, noBalance: false, modules: [RECOVERY_MODULE] as Address[],
     owners: [SIGNER] as Address[], guardians: [FILE] as Address[], threshold: 1n, nonce: 0n, request: null as { newOwners: Address[]; executeAfter: bigint } | null,
-    /** What becomes of a transaction: mined; nowhere, its answer lost; mined, its answer lost; refused before it leaves; still in the pool; mined after something else took its nonce. */
-    sends: 'mined' as 'mined' | 'lost' | 'late' | 'refused' | 'pool' | 'reverted', simulates: true,
+    /** What becomes of a transaction: mined; nowhere, its answer lost; mined, its answer lost; refused before it leaves; still in the pool; mined after something else took its nonce; mined, and it did nothing. */
+    sends: 'mined' as 'mined' | 'lost' | 'late' | 'refused' | 'pool' | 'reverted' | 'fails', simulates: true,
     sent: [] as Hex[], pool: new Set<Hex>(),
   }
   const receipts = new Map<Hex, object>()
@@ -107,8 +107,8 @@ export function network(chainId: 8453 | 1 | 143, safe: Address) {
     n.sent.push(tx.data)
     if (n.sends === 'pool') n.pool.add(hash)
     if (n.sends === 'lost' || n.sends === 'pool') throw new Error('the answer was lost')
-    mine({ nonce: n.nonce + 1n, ...(n.sends === 'reverted' ? {} : { request: { newOwners: [K3], executeAfter: n.now + BigInt(WEEK) } }) })
-    const receipt = { status: n.sends === 'reverted' ? 'reverted' : 'success', transactionHash: hash, blockNumber: n.head, blockHash: hashOf(n.head), logs: [] }
+    mine(n.sends === 'fails' ? {} : { nonce: n.nonce + 1n, ...(n.sends === 'reverted' ? {} : { request: { newOwners: [K3], executeAfter: n.now + BigInt(WEEK) } }) })
+    const receipt = { status: n.sends === 'reverted' || n.sends === 'fails' ? 'reverted' : 'success', transactionHash: hash, blockNumber: n.head, blockHash: hashOf(n.head), logs: [] }
     receipts.set(hash, receipt)
     if (n.sends === 'late') throw new Error('the answer was lost')
     return { hash, receipt }
@@ -166,8 +166,9 @@ export function operators(nets: { base: Port; eth: Port; monad: Port }, home: Ac
   if (o.monad ?? true) base.acc.remote = { chainId: 143, address: there.address as Hex, spec: SPEC, permissionIds: [] }
   const homeUrl = serve(base.op)
   const asker = decisionAsker(homeUrl, SECRET)
-  const homeDown = { it: false }
-  ;(monad.op.cfg as { askRecoveryDecision?: unknown }).askRecoveryDecision = (attempt: string) => (homeDown.it ? Promise.reject(new Error('ECONNREFUSED')) : asker(attempt))
+  /** The home's operator when that of Monad asks it: `says`, in place of what it would. */
+  const homeDown = { it: false, asked: [] as string[], says: undefined as string | undefined }
+  ;(monad.op.cfg as { askRecoveryDecision?: unknown }).askRecoveryDecision = async (attempt: string) => (homeDown.asked.push(attempt), homeDown.it ? Promise.reject(new Error('ECONNREFUSED')) : (homeDown.says ?? asker(attempt)))
   /** How each request is: `over` for one of an attempt that ended before it left. */
   const slots = (): (string | undefined)[] => [base.acc.guardianRecovery, base.acc.recoveryElsewhere?.[1]?.guardianRecovery, monad.acc.guardianRecovery].map((r) => (r && neverLeft(r) ? 'over' : r?.state))
   const locked = () => [base.op, monad.op].map((op, i) => {

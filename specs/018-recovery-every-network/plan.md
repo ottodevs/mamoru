@@ -268,7 +268,9 @@ written, so an older version keeps the lock after a rollback.
    for a minute it asks the home's operator, drops on "drop" or on "no such attempt", and stays staged on "staging" or
    while nobody answers. Each send runs after its own check.
 6. **Retry.** A record in `sending` whose transaction is pending nowhere is checked, simulated and sent again, with
-   growing pauses. A refusal that cannot change (another guardian, nonce spent) stops it: RC-27.
+   growing pauses. An operator that is not the home's asks the home's before each send, and sends only on "send". A
+   transaction that is mined and reverts is told, and after three of them nothing is sent until a person looks. A refusal
+   that cannot change (another guardian, nonce spent) stops it: RC-27.
 7. **Cancel.** `prepareCancelRecovery` takes a target. The banner lists the Safes with a request waiting
    and runs the cancels one after another. `recovery-watch.ts` reads today the home and the Safes on Monad: the one on
    Ethereum is not read, and the banner lacks the Monad one that follows the home, until otto/mamoru#652. For a request that never
