@@ -332,7 +332,8 @@ describe('one-authorization prepares are rebuilt by the Worker (#311)', () => {
         return guardians ? { ...o, input: { ...o.input, guardians } } : o
       }
       const said: string[] = []
-      const log = spyOn(console, 'error').mockImplementation((line: string) => void said.push(line.split(': ')[1]!))
+      // Only the refusals of this step: what another file's tests left running can write a line of its own here.
+      const log = spyOn(console, 'error').mockImplementation((line: unknown) => void (String(line).startsWith('one-authorization prepare refused') && said.push(String(line).split(': ')[1]!)))
       expect(await asked(onBase(change([FILE])), { holds: holds(FILE) }, '/migrate-v4/prepare')).toEqual(NO)
       log.mockRestore()
       // Before anything is built with them.
