@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
-import { isAddressEqual, pad, type PublicClient } from 'viem'
+import { getAddress, isAddressEqual, pad, type PublicClient } from 'viem'
 import type { AccountContext, Address } from '@mamoru/domain'
 import { address, baseRegistry, ethereumRegistry, monadRegistry } from '@mamoru/registry'
 import { RECOVERY_MODULE, recoveryTypedData } from '@mamoru/account/guardian'
@@ -547,13 +547,17 @@ describe('the one decision, and who has it (RC-23, RCS-39)', () => {
     const w = world()
     const all = await list(w)
     const [home, eth, monad] = all.targets
-    const staged = async (o: { targets?: typeof all.targets; text?: Partial<RecoveryTargets>; request?: object } = {}) => {
-      const targets = o.targets ?? all.targets
-      const { requests, ...said } = await asks({ ...all, targets }, { text: o.text })
+    const staged = async (o: { targets?: typeof all.targets; text?: Partial<RecoveryTargets>; request?: object; account?: Address } = {}) => {
+      const [targets, account] = [o.targets ?? all.targets, o.account ?? HOME]
+      const { requests, ...said } = await asks({ ...all, targets }, { text: o.text, account })
       const request = { ...(requests.find((r) => r.chainId === 143) ?? (await asks(all)).requests[2]!), ...o.request }
-      return { ...said, account: HOME, targets: targets.map(({ chainId, safe, waitSeconds }) => ({ chainId, safe, waitSeconds })), leftOut: [], request }
+      return { ...said, account, targets: targets.map(({ chainId, safe, waitSeconds }) => ({ chainId, safe, waitSeconds })), leftOut: [], request }
     }
     const take = async (body: unknown) => quietly(() => code(w.monadOp.op.stageRecoveryHere(monadCtx, body)))
+    // For the home of somebody else, with this Safe in its list: the file signed it all, and it is not this account's.
+    const theirs = getAddress(`0x5a7e${'c3'.repeat(18)}`)
+    expect(await take(await staged({ account: theirs, targets: [{ ...home!, safe: theirs }, monad!] }))).toBe('409 RECOVERY_PROOF_REFUSED')
+    expect([w.slots(), w.locked()]).toEqual([NOTHING, [false, false]])
     expect(await take(await staged({ text: { targets: [home!, eth!] } }))).toBe('400 RECOVERY_PROOF_REFUSED')
     expect(await take(await staged({ targets: [home!, eth!] }))).toBe('409 RECOVERY_PROOF_REFUSED')
     expect(await take(await staged({ request: { safe: HOME } }))).toBe('409 RECOVERY_PROOF_REFUSED')

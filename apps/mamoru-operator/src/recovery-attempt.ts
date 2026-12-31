@@ -1250,6 +1250,8 @@ export class RecoveryAttempts {
     const [targets, leftOut] = [parseList(b.targets, parseNamed), parseList(b.leftOut, parseNamed)]
     const safe = getAddress(acc.ctx.address) as Address
     const mine = targets.find((t) => t.chainId === this.deps.chainId && isAddressEqual(t.safe, safe))
+    const home = this.deps.home(acc)
+    if (!home || !isAddressEqual(home, account)) return refuse(409, 'RECOVERY_PROOF_REFUSED', 'the request does not name the home of this account')
     if (!mine || request.chainId !== this.deps.chainId || !isAddressEqual(request.safe, safe)) return refuse(409, 'RECOVERY_PROOF_REFUSED', 'the request does not name the Safe of this account here')
     await verifyEveryRecovery(ask.proof, { ...ask, account, targets, leftOut }, this.now()).catch((e) => refuse(400, 'RECOVERY_PROOF_REFUSED', e instanceof Error ? e.message : 'the request does not check out'))
     // The same message again: its answer was lost.
