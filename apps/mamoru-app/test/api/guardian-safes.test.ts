@@ -294,7 +294,7 @@ describe('which Safe on Monad is the account\'s (#613)', () => {
     expect(await w.prepared({ chainId: 143 }, setup(w.home, 143, [FILE]))).toBe('BUILD_MISMATCH')
   })
 
-  test('the one that follows the home, worked out from the row\'s keys and its owners as last confirmed', async () => {
+  test('the one that follows the home, worked out from the row\'s keys and the owners it can have been made with: those as last confirmed, and those of the creation', async () => {
     const w = await world()
     const answer = (c: Ctx, owners?: Address[], offer: Body = {}) => {
       const safe = follower(c, owners)
@@ -307,9 +307,27 @@ describe('which Safe on Monad is the account\'s (#613)', () => {
     expect(await w.prepared({ chainId: 143 }, (c: Ctx) => answer(c, [STRANGER, ...c.owners]))).toBe('BUILD_MISMATCH')
     let now: Address[] = []
     await w.prepared({ chainId: 143 }, (c: Ctx) => ((now = [STRANGER, ...c.owners]), {}))
+    expect(await w.prepared({ chainId: 143 }, (c: Ctx) => answer(c, now))).toBe('BUILD_MISMATCH')
     w.owners(now)
     expect(await w.prepared({ chainId: 143 }, (c: Ctx) => answer(c, now))).toBe(200)
-    expect(await w.prepared({ chainId: 143 }, (c: Ctx) => answer(c))).toBe('BUILD_MISMATCH')
+    expect(await w.prepared({ chainId: 143 }, (c: Ctx) => answer(c))).toBe(200)
+    // Of owners that are neither.
+    for (const owners of [[STRANGER], [WALLET, ...now]]) expect([owners, await w.prepared({ chainId: 143 }, (c: Ctx) => answer(c, owners))]).toEqual([owners, 'BUILD_MISMATCH'])
+  })
+
+  test('whoever changed an owner takes the file off that one too, whichever owners it was made with', async () => {
+    const w = await world()
+    let made: Ctx
+    await w.prepared({ chainId: 143 }, (c: Ctx) => ((made = c), {}))
+    const now = [WALLET, ...made!.owners]
+    w.owners(now)
+    w.chain[143] = on(FILE)
+    w.signers[143] = { owners: [SHARED, WALLET] }
+    const off = (owners: Address[]) => {
+      const safe = follower(made!, owners)
+      return w.prepared({ chainId: 143, safe, guardian: FILE }, { ...removal(safe, 143, SENTINEL, FILE, 0n), offer: { chainId: 143, address: safe, spec: specOf(w.home) } }, '/remove/prepare')
+    }
+    expect([await off(made!.owners), await off(now), await off([STRANGER]), await off([STRANGER, ...now])]).toEqual([200, 200, 'BUILD_MISMATCH', 'BUILD_MISMATCH'])
   })
 })
 

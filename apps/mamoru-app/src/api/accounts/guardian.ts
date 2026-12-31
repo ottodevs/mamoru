@@ -513,8 +513,8 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
       parsed = null
     }
     const refuse = (why: string) => unconfirmed(c, row, `${action} on ${chainId}`, why)
-    // A stop is for every Safe the owner can be shown a recovery of; the rest is for one of the owners as last confirmed.
-    const there = action === 'cancel' || action === 'close' ? await stopThere(c, row, chainId, parsed) : await safeThere(c.env.DB, row, chainId, parsed, (await ownerSetsOf(c.env.DB, row)).slice(0, 1), remoteRegistry)
+    // A stop is for every Safe the owner can be shown a recovery of; the rest is for one of the owners as last confirmed, or of those of the creation.
+    const there = action === 'cancel' || action === 'close' ? await stopThere(c, row, chainId, parsed) : await safeThere(c.env.DB, row, chainId, parsed, await ownerSetsOf(c.env.DB, row), remoteRegistry)
     return there ? { r: p.r, parsed, refuse, there } : refuse('not a Safe of the account')
   }
 
