@@ -422,13 +422,14 @@ export class ForkCache {
         out[i] = { jsonrpc: '2.0', id: c.id, result: plan.result }
         this.stats.hits++
       } else if (plan.kind === 'cache') {
-        const hit = this.shard(plan.shard).map.get(plan.key)
+        const sh = this.shard(plan.shard)
+        const hit = sh.map.get(plan.key)
         if (hit !== undefined) {
           out[i] = { jsonrpc: '2.0', id: c.id, result: JSON.parse(hit) }
           this.learn(c.method, out[i]!.result)
           this.stats.hits++
         } else {
-          if (process.env.FORK_CACHE_DEBUG) console.error(`[fork-cache] miss ${c.method} ${JSON.stringify(plan.call.params ?? []).slice(0, 120)}`)
+          if (process.env.FORK_CACHE_DEBUG) console.error(`[fork-cache] miss ${c.method} ${JSON.stringify(plan.call.params ?? []).slice(0, 120)} (${sh.path.replace(this.dir, '~')}: ${sh.map.size} kept)`)
           todo.push({ i, plan })
         }
       } else todo.push({ i, plan })
