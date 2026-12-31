@@ -5,7 +5,7 @@ import { ApiRequestError, useApi } from '../api/client.ts'
 /** otto/mamoru#667: what a new visitor reads while no account can be opened. */
 export const signupsClosedCopy = {
   title: 'Sign-ups are closed for now',
-  body: 'Mamoru pays the network cost of opening each account, and there is no room for a new one right now. Accounts that already exist work as always.',
+  body: 'Mamoru is not opening new accounts right now. If you already have one, sign in as always.',
   label: 'Your email',
   placeholder: 'you@example.com',
   action: 'Tell me when they open',

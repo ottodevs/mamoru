@@ -5,13 +5,15 @@ import { envFlagsFor } from '../ops-flags.ts'
  * otto/mamoru#667: whether a new account can be opened here now. Two /ops flags, scoped by environment:
  * - `signups_closed`: closed by hand.
  * - `signups_gate`: closed while the Base relayer cannot pay for sign-ups, open again by itself when it can.
- * Asked before the passkey exists (config, and the registration challenge): nobody deposits and then waits.
+ * Asked before the passkey exists (config, and the registration challenge), so that a deposit does not wait for gas.
+ * It sees what the relayer holds, not who signed up and has not deposited yet: several of those at once can still use up
+ * the last of it. What ends that is the deposit paying the relayer back (step 2 of the ticket).
  */
 
 /** ETH the operator asks its relayer to hold for one activation that buys its own gas reserve (operator.ts ACTIVATION_GAS_WEI). */
 export const SIGNUP_GAS_WEI = 200_000_000_000_000n
 
-/** Closed under this many sign-ups: whoever is halfway through when it closes still gets theirs. */
+/** Closed under this many sign-ups: a margin for whoever is halfway through when it closes. */
 export const SIGNUPS_KEPT = 2n
 
 /** The cron stores the operator's figures every 10 minutes. Older than this, they say nothing about now. */
