@@ -101,6 +101,8 @@ export type ApiClient = {
   apy(): Promise<ApyView>
   /** The challenge the new passkey is created over; createOwner sends back what the browser returned for it. */
   registrationChallenge(): Promise<SignInChallenge>
+  /** otto/mamoru#667: one email for the list of who wants to know when sign-ups open. */
+  signupNotify(email: string): Promise<void>
   /** otto/mamoru#462: the challenge the new passkey signs after create(); createOwner sends that assertion as `possession`. */
   possessionChallenge(): Promise<SignInChallenge>
   /** otto/mamoru#495: with `secondMethod: true` the answer is OwnerPending (202): no account and no address until the second way in. */
@@ -283,6 +285,20 @@ async function transferPrepareValidated(path: string, body: unknown): Promise<Tr
   return plan
 }
 
+/** otto/mamoru#667: the list lives with the landing, away from the accounts. This Worker never sees the address. */
+export const SIGNUP_LIST_URL = 'https://mamoru.lol/api/notify'
+
+export async function joinSignupList(email: string): Promise<void> {
+  const res = await fetch(SIGNUP_LIST_URL, {
+    method: 'POST',
+    credentials: 'omit',
+    referrerPolicy: 'no-referrer',
+    headers: { accept: 'application/json', 'content-type': 'application/json' },
+    body: JSON.stringify({ email, list: 'signups' }),
+  })
+  if (!res.ok) throw new ApiRequestError(res.status, null)
+}
+
 export const httpClient: ApiClient = {
   config: () => request<AppConfig>('/api/config'),
   session: async () => {
@@ -298,6 +314,7 @@ export const httpClient: ApiClient = {
   apy: () => request<ApyView>('/api/apy'),
   registrationChallenge: () => post<SignInChallenge>('/api/onboarding/challenge'),
   possessionChallenge: () => post<SignInChallenge>('/api/onboarding/possession-challenge'),
+  signupNotify: joinSignupList,
   createOwner: (body) => request<OwnerResponse | OwnerPending>('/api/onboarding/owner', { method: 'POST', body: JSON.stringify(body) }),
   secondMethodPending: async () => {
     try {

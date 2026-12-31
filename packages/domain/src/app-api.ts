@@ -18,6 +18,8 @@ export type AppConfig = {
   recoveryKitCopy?: true
   /** otto/mamoru#495: the /ops flag second_method_required covers this host's environment: a new account proves a second way in before its address exists. Absent = off. */
   secondMethodRequired?: true
+  /** otto/mamoru#667: no new account can be opened here now (closed from /ops, or the relayer cannot pay for one): the first screen says so and takes an email. Absent = open. */
+  signupsClosed?: true
   /** otto/mamoru#497: the sign-in card offers to recover an account with its recovery file. Absent = off, and not set anywhere yet: it comes with the routes of otto/mamoru#613, behind the /ops flags guardian_recovery and second_passkey_live. */
   recovery?: true
   /** otto/mamoru#593: the public WalletConnect (Reown) project id, for a wallet on a phone. Absent = only injected wallets. */

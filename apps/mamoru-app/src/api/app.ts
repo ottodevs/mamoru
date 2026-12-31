@@ -16,6 +16,7 @@ import { opsViewRoutes, readOnlyGuard } from './auth/ops-view.ts'
 import { sameOrigin } from './middleware/origin.ts'
 import { accountReadLimit } from './middleware/read-limit.ts'
 import { onboarding } from './onboarding/routes.ts'
+import { closedBy } from './onboarding/signups.ts'
 import { accountOfUser, passkeyFlagsView } from './accounts/store.ts'
 import { recordActivity } from './accounts/activity.ts'
 import { accounts } from './accounts/routes.ts'
@@ -119,12 +120,13 @@ export function createApp(options: AppOptions = {}) {
     // otto/mamoru#531, #520: only on app.mamoru.lol and beta.mamoru.lol (any other host fails closed), when the flag covers it.
     const env = envOfHostname(new URL(c.req.url).hostname)
     if (env) {
-      const f = await envFlagsFor(c.env.DB, ['signin_env_hint', 'visitor_example', 'recovery_kit_copy', 'second_method_required', 'guardian_recovery', 'second_passkey_live'], env)
+      const f = await envFlagsFor(c.env.DB, ['signin_env_hint', 'visitor_example', 'recovery_kit_copy', 'second_method_required', 'guardian_recovery', 'second_passkey_live', 'signups_closed', 'signups_gate'], env)
       if (f.signin_env_hint) config.envHint = env
       if (f.visitor_example) config.visitorExample = true
       if (f.recovery_kit_copy) config.recoveryKitCopy = true
       if (f.second_method_required) config.secondMethodRequired = true
       if (f.guardian_recovery && f.second_passkey_live) config.recovery = true
+      if (await closedBy(c.env.DB, f, c.var.now())) config.signupsClosed = true
     }
     const wc = walletConnectProjectId(c.env)
     if (wc) config.walletConnectProjectId = wc

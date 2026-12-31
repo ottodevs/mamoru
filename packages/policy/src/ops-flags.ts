@@ -157,6 +157,24 @@ export const OPS_FLAGS = {
     description: 'New accounts must add a recovery file or their own wallet before they get a deposit address; the Safe is created with both owners (otto/mamoru#495). Scope by environment: beta, prod or * (both). Turn on only once the onboarding screen is live.',
   },
   /**
+   * otto/mamoru#667, default off, app only: no new account on this environment, by hand. The first screen says so and
+   * takes an email. Accounts that exist are not affected. Scope by environment, like second_method_required.
+   */
+  signups_closed: {
+    scopable: true,
+    label: 'Sign-ups closed',
+    description: 'No new accounts: the first screen says that sign-ups are closed and takes an email (otto/mamoru#667). Accounts that exist keep working. Scope by environment: beta, prod or * (both).',
+  },
+  /**
+   * otto/mamoru#667, default off, app only: sign-ups close by themselves while the Base relayer cannot pay for two, by the
+   * operator's figures that the Worker stores every 10 minutes, and open again when it can. Scope by environment.
+   */
+  signups_gate: {
+    scopable: true,
+    label: 'Sign-ups close when the relayer is short',
+    description: 'While the Base relayer cannot pay for two sign-ups (0.0004 ETH), new visitors see that sign-ups are closed before they make a passkey, and can leave an email; they open again by themselves (otto/mamoru#667). Scope by environment: beta, prod or * (both).',
+  },
+  /**
    * otto/mamoru#461, default off: on Base, the engine of an account in scope reads its position history from each
    * position's mint block instead of the account's activation, and keeps the history cursor near the safe block while
    * it has no position to read. Same events and decisions; far fewer log and block reads when positions change.
