@@ -3169,6 +3169,58 @@ describe('one node that is wrong about the home', () => {
     expect([await code(off(w)), w.chains.home.chain.held.get(RECOVERY_MODULE)!.guardians]).toEqual(['OK', []])
   })
 
+  test('a look says that something is to be written for each thing it changes, by itself; and of a Safe that follows a home it notes nothing that is of homes', () => {
+    type Inside = { noteHome(a: AccountState, r: object): boolean }
+    const w = account({ on: { home: [] } })
+    alone(w)
+    const { acc } = w.base
+    const listed = { address: STRANGER, chainId: 8453, safe: HOME, found: true as const }
+    const says = (guardians: Address[], nonce = 3n) => (w.base.op as unknown as Inside).noteHome(acc, { guardians, moduleEnabled: true, nonce })
+    acc.filesHad = [listed]
+    expect([says([STRANGER]), moves(acc), acc.filesHad, says([STRANGER])]).toEqual([true, [`found ${STRANGER} 2`], [listed], false])
+    // They denied it, and it is not shown any more.
+    Object.assign(acc, { guardianMoves: acc.guardianMoves!.map((m) => ({ ...m, settled: true as const })), filesHad: [{ ...listed, gone: true }] })
+    expect([says([]), moves(acc), says([])]).toEqual([true, [], false])
+    // One whose set-up is on its way was never there.
+    acc.guardian = { address: FILE, at: '', pending: { nonce: '3' } }
+    expect([says([]), acc.filesHad!.map((f) => f.address)]).toEqual([false, [STRANGER]])
+    const m = w.monad.acc
+    m.ctx = { ...m.ctx, guardian: FILE }
+    ;(w.monad.op as unknown as Inside).noteHome(m, { guardians: [STRANGER], moduleEnabled: true, nonce: 3n })
+    expect([moves(m), m.filesHad?.map((f) => f.address)]).toEqual([[], [STRANGER]])
+  })
+
+  test('a removal that goes with the enable of Ethereum is on disk before it, also of a file that was on the list', () => {
+    const w = account({ sibling: true })
+    w.base.acc.filesHad = [{ address: FILE, chainId: 1, safe: HOME, found: true }]
+    w.base.op.siblingGuardiansSent('k', { add: [], drop: [{ guardian: FILE }] } as never, 4n)
+    expect(moves((JSON.parse(w.base.disk.kept) as Record<string, AccountState>).k, 1)).toEqual([`removal ${FILE} 4`])
+  })
+
+  test('two providers are asked for the file of the creation only where that can change the answer', async () => {
+    const created = (o: Opts, moved?: AccountState['guardianMoves']) => {
+      const w = account({ on: { home: [STRANGER] }, ...o })
+      alone(w)
+      w.base.acc.ctx = { ...ctx, guardian: STRANGER }
+      if (moved) w.base.acc.guardianMoves = moved
+      const op = w.base.op as unknown as { v4RemoteBinding(a: AccountState): Promise<unknown>; v4PolicyOf(a: unknown): unknown; cfg: OperatorConfig }
+      ;(op.cfg.remotePeers![143] as { key: unknown }).key = async () => STRANGER
+      const asked = counted(w)
+      return { w, says: async (p: Promise<unknown>) => [await code(p), asked.times / 2], key: () => ((op.v4PolicyOf = () => ({ remoteBuckets: [{ chainId: 143 }] })), op.v4RemoteBinding(w.base.acc)) }
+    }
+    // The team's Safe goes beside it, whatever became of that one.
+    const team = created({ teams: both })
+    const file = created({ teams: both })
+    expect([await team.says(team.w.base.op.prepareGuardian(ctx, { team: true })), await file.says(file.w.base.op.prepareGuardian(ctx, await body()))]).toEqual([['OK', 0], ['GUARDIAN_PRESENT', 1]])
+    // A start: it is known to have left; it moved on another Safe; it moved on the home.
+    const left = created({ recovers: false })
+    left.w.base.acc.creationFileLeft = true
+    const at = { at: ago(3_600_000) }
+    const elsewhere = created({ recovers: false }, [{ ...move('look', STRANGER, 0n, 143), ...at }])
+    const home = created({ recovers: false }, [{ ...move('look', STRANGER, 0n), ...at }])
+    expect([await left.says(left.key()), await elsewhere.says(elsewhere.key()), await home.says(home.key())]).toEqual([['REMOTE_NOT_OFFERED', 0], ['OK', 0], ['OK', 1]])
+  })
+
   test('a change of guardians that is stopped with its transaction signed leaves no note of a removal, and no signer in the hold book', async () => {
     type Store = { store: { save: () => void } }
     /** The disk takes this many saves more. */
