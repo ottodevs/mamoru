@@ -309,7 +309,7 @@ describe('#594: removing a signer (Worker)', () => {
     // One for later would still be good after a new file went on; one behind goes nowhere. And with the home not read alike, nobody knows.
     for (const by of [1n, 2n, -1n]) {
       w.off.prepared = by
-      expect([by, await code(await o.post('/guardian/remove/prepare', { guardian: FILE }))]).toEqual([by, [502, 'BUILD_MISMATCH']])
+      expect([by, await code(await o.post('/guardian/remove/prepare', { guardian: FILE }))]).toEqual([by, [503, 'CHAIN_UNREADABLE']])
     }
     Object.assign(w.off, { prepared: 0n, second: -1n })
     expect(await code(await o.post('/guardian/remove/prepare', { guardian: FILE }))).toEqual([503, 'CHAIN_UNREADABLE'])

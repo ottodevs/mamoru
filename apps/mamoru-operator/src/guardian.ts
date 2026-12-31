@@ -190,9 +190,12 @@ export type GuardianAccount = {
   file?: Address
   /**
    * otto/mamoru#615: whether a guardian of the account is one nobody has shown Mamoru whose it is (`foundGuardians` of a status).
-   * It is never the way back that stays, and it can always be taken off. Absent: not said, and none is.
+   * It is never the way back that stays, and it can always be taken off. Absent: not said, and none is. On another Safe than the home
+   * it is one that is no way back there (`noWayBackThere`), and `going` the one that is being taken off.
    */
-  found?: (guardian: string) => boolean
+  found?: (guardian: string, going?: string) => boolean
+  /** Of another Safe than the home: the home could not be read, so each of its guardians counts, and "it is the last one" is not known. */
+  homeUnread?: true
   /** otto/mamoru#615: the team's Safe this account can be offered (`teamSafeFor`). Absent: none is offered or added. */
   team?: TeamSafe
   webauthn: { x: bigint; y: bigint }
@@ -274,8 +277,10 @@ export class GuardianRelay {
   /** The account rule for a removal: a guardian that does not count can always go, and one that does needs another way in to stay. The panel's is the same (`removalVerdict`). */
   private stillRecovers(account: GuardianAccount, r: SafeNow, guardian: Address): void {
     const guardians = r.guardians.filter((g) => !isAddressEqual(g, guardian))
-    const counts = (g: string) => this.counts(g as Address) && !account.found?.(g)
-    if (counts(guardian) && !guardianMethods(guardiansThatCount({ ...r, guardians, guardianThreshold: guardians.length ? 1n : 0n }, (g) => !counts(g))).ok) refuse(409, 'GUARDIAN_LAST_METHOD', 'removing the recovery file would leave one way to sign and no way to recover: add another signer first')
+    const counts = (g: string) => this.counts(g as Address) && !account.found?.(g, guardian)
+    if (!counts(guardian) || guardianMethods(guardiansThatCount({ ...r, guardians, guardianThreshold: guardians.length ? 1n : 0n }, (g) => !counts(g))).ok) return
+    if (account.homeUnread) refuse(503, 'GUARDIAN_READ_UNAVAILABLE', 'your Safe on Base could not be read just now: nothing was sent, try again in a minute')
+    refuse(409, 'GUARDIAN_LAST_METHOD', 'removing the recovery file would leave one way to sign and no way to recover: add another signer first')
   }
 
   /** A read as a status, its methods by the guardians that count. */
@@ -594,7 +599,7 @@ export class GuardianRelay {
   private planRemoval(account: GuardianAccount, r: SafeNow, guardian: Address): { tx: SafeTx; prev: Address; remaining: bigint } {
     const prev = prevGuardianOf(r.guardians, guardian) ?? refuse(409, 'GUARDIAN_ABSENT', 'this recovery file is not on your account')
     // The module takes no guardian off a Safe that has it off.
-    if (!r.moduleEnabled) refuse(409, 'GUARDIAN_KEPT', account.found?.(guardian) ? KEPT : 'recovery is turned off on your account: nothing can be removed while it is. Nothing was prepared. Contact support')
+    if (!r.moduleEnabled) refuse(409, 'GUARDIAN_KEPT', account.found?.(guardian, guardian) ? KEPT : 'recovery is turned off on your account: nothing can be removed while it is. Nothing was prepared. Contact support')
     const remaining = BigInt(r.guardians.length - 1)
     this.stillRecovers(account, r, guardian)
     const tx = revokeGuardianTx(prev, guardian, remaining, r.nonce, r.module)

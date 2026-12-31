@@ -96,7 +96,7 @@ import { webAuthnSigner } from '@mamoru/account/safe'
 import { GUARDIAN_CHANGE_GAS, GuardianRelay, NOT_OFFERED, type GuardianAccount, type GuardianDone, type GuardianPrepareBody, type GuardianToSign, type HomeGuardians } from './guardian.ts'
 import { teamKeys, teamOf, teamSafeAt, teamSafeFor, type TeamSafe } from '@mamoru/account/team-safe'
 import type { TeamSafeReads } from './team-safe.ts'
-import { accountGuardians, accountSafe, SAFE_NETWORKS, type AccountGuardiansJson, type AccountSafeJson } from '@mamoru/account/guardian/every-safe'
+import { accountGuardians, accountSafe, noWayBackThere, SAFE_NETWORKS, type AccountGuardiansJson, type AccountSafeJson } from '@mamoru/account/guardian/every-safe'
 import { inPower, readGuardian, readRecoveryWait, RecoveryModuleCodeError, recoveryModulePin, RECOVERY_MODULE, waitText, type GuardianClient, type GuardianRead, type GuardianStatusJson, type RecoveryRequest, setUpWaitSeconds, socialRecoveryModuleAbi, type GuardianFollow } from '@mamoru/account/guardian'
 import { alsoDenied, endInEvents, endKnown, landings, moduleProblem, openEntry, ownersAgainst, RECOVERY_EVENTS_UNMARKED_S, RecoveryEvents, RECOVERY_FINAL_ASK_MS, reportedEntry, stepWatch, undoEnd, watchedModule, watchMany, watchOne, type EndBlock, type RecoveriesView, type RecoveryEnd, type WatchedRecovery, type SafeModules, type WatchEvent, type WatchRead } from './recovery-watch.ts'
 import { keptFor, prepareRemoteGuardian, remoteGuardianAtProvision, remoteGuardianHeld, RemoteGuardianError, sameGuardians, signedFor, submitRemoteGuardian, type RemoteGuardianPorts, type RemoteGuardianTarget, type RemoteGuardianView } from './remote-guardian.ts'
@@ -3841,15 +3841,17 @@ export class Operator {
   }
 
   /**
-   * The account as a removal takes it. A guardian nobody knows is no way back, and neither is one that the home does not hold any more: it
-   * goes from every Safe (RC-14), and until it is off one, whoever has it can still recover that one. On Monad (`remote`) no guardian is on
-   * record: what this operator reads of the home tells them apart, and while that is not read each of them counts.
+   * The account as a removal takes it. On the home a guardian nobody knows is no way back. On another Safe neither is one that the home
+   * does not hold any more, the team's too: it goes from every Safe (RC-14), and until it is off one, whoever has it can still recover that
+   * one. What this operator reads of the home says so, and never the record, which can be of before. While it is not read each one counts.
    */
   private async removing(acc: AccountState, live: LiveAccount, target: 'home' | 'sibling' | 'remote'): Promise<GuardianAccount> {
-    const home = target === 'remote' ? await this.homeFromHere(acc).catch(() => null) : null
-    const held = home?.kind === 'safe' && home.recoveryModulesOn.length < 2 ? inPower(home) : null
-    const found = target === 'remote' ? (g: string) => !!held && !this.isTeam(g) && !held.some((h) => isAddressEqual(h as Address, g as Address)) : this.foundOn(acc)
-    return { accountKey: acc.accountKey, safe: live.safe, webauthn: live.webauthn, approver: live.approver, found }
+    const account = { accountKey: acc.accountKey, safe: live.safe, webauthn: live.webauthn, approver: live.approver }
+    if (target === 'home') return { ...account, found: this.foundOn(acc) }
+    const home = await (target === 'remote' ? this.homeFromHere(acc) : readGuardian(this.client as unknown as GuardianClient, getAddress(acc.ctx.address) as Address, baseRegistry)).catch(() => null)
+    if (home?.kind !== 'safe') return { ...account, homeUnread: true }
+    // With two recovery modules on, what the second one holds was not read.
+    return home.recoveryModulesOn.length > 1 ? account : { ...account, found: noWayBackThere(inPower(home), (g) => this.isTeam(g)) }
   }
 
   private guardianRelay(): GuardianRelay {

@@ -1035,6 +1035,95 @@ describe('taking it off', () => {
     expect(await code(off.sibling(x, STRANGER))).toBe('OK')
   })
 
+  // Ethereum through the operator of the home, which has a record; Monad through its own, which has none.
+  const THERE = [['sibling', { chainId: 1 }], ['remote', there]] as const
+  const Y = OTHER.address as Address
+  const last = (o: Opts, net: 'sibling' | 'remote', signers = [...OWNERS]) => {
+    const w = account({ ...three, teams: { current: TEAM_SAFE, beta: null, former: [] }, ...o })
+    w.chains[net].chain.owners = signers
+    return w
+  }
+  const asks = (w: World, at: object, guardian: Address) => w.base.op.prepareGuardianRemove(ctx, { ...at, guardian })
+  const sends = (w: World, at: object, p: Awaited<ReturnType<typeof asks>>) => w.base.op.submitGuardianRemove(ctx, { ...approve(live, p), ...at })
+
+  test('on either network the home alone says what is a way back there, for the team as for a file: what it holds stays while it is the last one, and nothing else does', async () => {
+    const [OK, LAST] = ['OK', 'GUARDIAN_LAST_METHOD']
+    const cases: [string, Address[], Address[], Address, string, AccountState['guardian']?][] = [
+      ['the team, with a file left on the home', [FILE], [TEAM], TEAM, OK],
+      ['the team, with that file beside it', [FILE], [TEAM, FILE], TEAM, OK],
+      ['the team, with nobody left on the home', [], [TEAM], TEAM, OK],
+      ['a file changed for another, on record', [Y], [FILE], FILE, OK, { address: Y, at: 'then', proof: { kind: 'file', nonce: '2' } }],
+      ['a file changed for another that is on record with no proof', [Y], [FILE], FILE, OK, { address: Y, at: 'then' }],
+      ['a file changed for another, with the first one still on record', [Y], [FILE], FILE, OK, { address: FILE, at: 'then', proof: { kind: 'file', nonce: '2' } }],
+      ['a file taken off outside Mamoru, on record still', [], [FILE], FILE, OK, { address: FILE, at: 'then', proof: { kind: 'file', nonce: '2' } }],
+      ['a file, with the team left on both', [TEAM], [FILE, TEAM], FILE, OK],
+      ['the team that the home has, beside a file that left it', [TEAM], [FILE, TEAM], TEAM, LAST],
+      ['the file that the home has, beside the team that left it', [FILE], [FILE, TEAM], FILE, LAST],
+      ['the file that the home has', [FILE], [FILE], FILE, LAST],
+      ['the team that the home has', [TEAM], [TEAM], TEAM, LAST],
+      ['the new file, with the first one still on record', [Y], [Y], Y, LAST, { address: FILE, at: 'then', proof: { kind: 'file', nonce: '2' } }],
+      ['one of two that the home has', [FILE, TEAM], [FILE, TEAM], FILE, OK],
+      ['the team beside a file whose record has no proof', [Y, TEAM], [Y, TEAM], TEAM, OK, { address: Y, at: 'then' }],
+      ['one of two keys that the home has: the other may be nobody\'s', [FILE, STRANGER], [FILE, STRANGER], FILE, LAST],
+      ['one of two keys that the home has, alone there', [FILE, STRANGER], [FILE], FILE, LAST],
+    ]
+    for (const [net, at] of THERE)
+      for (const [name, home, held, goes, want, record] of cases) {
+        const w = last({ on: { home, [net]: held } }, net)
+        if (record) w.base.acc.guardian = record
+        const p = asks(w, at, goes)
+        expect([net, name, await code(p)]).toEqual([net, name, want])
+        if (want !== OK) continue
+        expect([net, name, await code(sends(w, at, await p)), guardians(w.chains[net])]).toEqual([net, name, OK, held.filter((g) => g !== goes)])
+      }
+    // One that the home keeps with the module off has no power there: it is not the one that stays.
+    for (const [net, at] of THERE) {
+      const w = last({ on: { home: [FILE], [net]: [FILE] } }, net)
+      w.chains.home.chain.modules = w.chains.home.chain.modules.filter((m) => m !== RECOVERY_MODULE)
+      expect([net, await code(asks(w, at, FILE))]).toEqual([net, OK])
+    }
+    // On the home itself what is known of each one decides: the one nobody knows goes, and the account's own stays.
+    const w = account({ ...two, on: { home: [FILE, STRANGER] } })
+    expect([await code(asks(w, {}, STRANGER)), await code(asks(w, {}, FILE))]).toEqual([OK, LAST])
+  })
+
+  test('with the home not read nobody knows whether it is the last one: with one signer there, try again; with two it goes', async () => {
+    for (const [net, at] of THERE)
+      for (const [home, held, goes] of [[[], [FILE], FILE], [[FILE], [TEAM], TEAM], [[FILE], [FILE], FILE]] as [Address[], Address[], Address][]) {
+        const w = last({ on: { home, [net]: held } }, net)
+        const real = w.chains.home.client.getCode
+        // Of the home alone: what the team's Safe is on Base is still read.
+        const says = (of: World, answer: () => Promise<undefined>) => void (of.chains.home.client.getCode = (async (a: Parameters<typeof real>[0]) => (isAddressEqual(a.address, HOME) ? answer() : real(a))) as never)
+        const [down, up] = [() => says(w, () => Promise.reject(new Error('HTTP 503'))), () => void (w.chains.home.client.getCode = real)]
+        const why = (p: Promise<unknown>) => p.then(() => 'OK', (e: HttpError) => `${e.status} ${e.code}: ${e.message}`)
+        const UNREAD = '503 GUARDIAN_READ_UNAVAILABLE: your Safe on Base could not be read just now: nothing was sent, try again in a minute'
+        down()
+        expect([net, await why(asks(w, at, goes))]).toEqual([net, UNREAD])
+        // Nor is it known from a node that has no Safe there.
+        says(w, async () => undefined)
+        expect([net, await why(asks(w, at, goes))]).toEqual([net, UNREAD])
+        up()
+        if (!home.some((h) => h === goes)) {
+          // The approval is good for later.
+          const p = await asks(w, at, goes)
+          down()
+          expect([net, await why(sends(w, at, p)), w.chains[net].sent]).toEqual([net, UNREAD, []])
+          up()
+          expect([net, await why(sends(w, at, p))]).toEqual([net, 'OK'])
+        }
+        const x = last({ on: { home, [net]: held } }, net, [...OWNERS, SECOND])
+        says(x, () => Promise.reject(new Error('HTTP 503')))
+        expect([net, await code(asks(x, at, goes).then((p) => sends(x, at, p))), guardians(x.chains[net])]).toEqual([net, 'OK', []])
+      }
+    // With two recovery modules on the home, what the second one holds was not read: it is not said to be of a minute.
+    for (const [net, at] of THERE) {
+      const w = last({ on: { home: [], [net]: [FILE] } }, net)
+      w.chains.home.chain.modules = [...w.chains.home.chain.modules, LONG]
+      w.chains.home.chain.held.set(LONG, { ...holding, guardians: [FILE] } as never)
+      expect([net, await code(asks(w, at, FILE))]).toEqual([net, 'GUARDIAN_LAST_METHOD'])
+    }
+  })
+
   test('nothing is taken off until the list is on disk; what is on it already goes with a full disk too, and a restart knows of it', async () => {
     const w = removable()
     w.base.disk.full = true
@@ -2265,14 +2354,14 @@ describe('the Safe on Monad through the operator of the home', () => {
     expect(await left()).toEqual({ address: FILE, on: 0, state: 'partial', removing: FILE })
     w.down.monad = false
     expect(await left()).toEqual({ address: FILE, on: 1, state: 'partial', removing: FILE })
-    // The last way in there does not hold it: the home does not have it any more. While that is not read, or while the home has it, it stays.
+    // The last way in there does not hold it: the home does not have it any more. While the home has it, it stays, and while that is not read nobody knows.
     w.chains.remote.chain.owners = [...OWNERS]
     const real = w.chains.home.client.getCode
     const removal = await w.base.op.prepareGuardianRemove(ctx, { ...there, guardian: FILE })
-    for (const home of ['not read', 'has it'] as const) {
+    for (const [home, want] of [['not read', 'GUARDIAN_READ_UNAVAILABLE'], ['has it', 'GUARDIAN_LAST_METHOD']] as const) {
       if (home === 'not read') w.chains.home.client.getCode = (async () => Promise.reject(new Error('HTTP 503'))) as never
       else Object.assign(w.chains.home.chain.held.get(RECOVERY_MODULE)!, { guardians: [FILE], threshold: 1n })
-      expect([home, await code(w.monad.op.prepareGuardianRemove(monadCtx, { safe: REMOTE, guardian: FILE }))]).toEqual([home, 'GUARDIAN_LAST_METHOD'])
+      expect([home, await code(w.monad.op.prepareGuardianRemove(monadCtx, { safe: REMOTE, guardian: FILE }))]).toEqual([home, want])
       w.chains.home.client.getCode = real
     }
     Object.assign(w.chains.home.chain.held.get(RECOVERY_MODULE)!, { guardians: [], threshold: 0n })

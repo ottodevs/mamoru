@@ -15,7 +15,7 @@ import { accountNotFound, apiError } from '../errors.ts'
 import { SLEEVE_KEY } from '../onboarding/account.ts'
 import { BASE, ownedSleeve } from '../sleeves.ts'
 import { ownersOf, type AccountRow } from './store.ts'
-import { guardiansToTake, isChainThere, lastMethodThere, mismatchThere, preparedTx, safeThere, statusThere, withTeamThere, type ChainThere, type Prepared } from './guardian-safes.ts'
+import { ANOTHER_NONCE, guardiansToTake, isChainThere, lastMethodThere, mismatchThere, preparedTx, safeThere, statusThere, withTeamThere, type ChainThere, type Prepared } from './guardian-safes.ts'
 import { ownerSetRow } from './owner-set.ts'
 import { CREDENTIAL_ID, knownSecondPasskeys, provenSigners } from './passkeys.ts'
 import { approvalSignature, approvingSigner, passkeyOwner, proofKey } from '@mamoru/account/passkey-owner'
@@ -60,6 +60,8 @@ function guardianAddress(raw: unknown, safe: Address): Address | null {
   if ([zeroAddress, SENTINEL, safe, ...recoveryModules(baseRegistry).map((m) => m.address), address('SafeWebAuthnSharedSigner', baseRegistry)].some((x) => isAddressEqual(x as Address, g))) return null
   return g
 }
+
+const NOT_READ = 'Mamoru could not read your account just now. Nothing was prepared. Try again in a minute.'
 
 /**
  * otto/mamoru#512 (review): a recovery file is set up only where Mamoru runs its recovery (guardian_recovery) and warns
@@ -106,7 +108,7 @@ export function preparedGuardianMismatch(row: Pick<AccountRow, 'address' | 'chai
   const tx = preparedTx(b.tx)
   if (!tx) return 'malformed tx'
   // Nothing that a read says stops the cancel of a recovery, so its nonce is not compared.
-  if (action !== 'cancel' && tx.nonce !== seen.nonce) return 'another nonce'
+  if (action !== 'cancel' && tx.nonce !== seen.nonce) return ANOTHER_NONCE
   const module = preparedModule(b.module, baseRegistry)
   if (!module) return 'not a recovery module'
   const want = seen.module !== 'any' ? seen.module : action === 'cancel' ? module : undefined
@@ -153,7 +155,7 @@ export function preparedRemoteGuardianMismatch(row: Pick<AccountRow, 'address' |
   if (take?.length === 0) return 'no guardian'
   const guardians = guardiansNamed(b)
   const exactly = (want: readonly Address[]) => guardians?.length === want.length && want.every((g) => guardians.some((x) => isAddressEqual(x, g)))
-  if (!guardians || (take && !exactly(take) && !(row.guardian && take.some((g) => isAddressEqual(g, row.guardian as Address)) && exactly([row.guardian as Address])))) return 'another guardian'
+  if (take && !exactly(take) && !(row.guardian && take.some((g) => isAddressEqual(g, row.guardian as Address)) && exactly([row.guardian as Address]))) return 'another guardian'
   const o = b.offer
   if (!o || typeof o.address !== 'string' || !isAddress(o.address, { strict: false }) || typeof o.chainId !== 'number' || typeof o.spec !== 'object' || o.spec === null) return 'no remote'
   const ctx = { ...accountContext(row), ...(owners?.length ? { owners: owners.map((o) => getAddress(o)) } : {}) }
@@ -166,7 +168,7 @@ export function preparedRemoteGuardianMismatch(row: Pick<AccountRow, 'address' |
   if (typeof b.remote !== 'string' || !isAddress(b.remote, { strict: false }) || !isAddressEqual(b.remote, remote) || b.chainId !== o.chainId) return 'another remote'
   const reg = registryOf(o.chainId)
   if (b.step === 'present' || b.step === 'blocked') return b.tx === undefined && b.safeTxHash === undefined ? null : 'a transaction where none is signed'
-  if (b.step !== 'presign' && b.step !== 'setup') return 'another step'
+  if (!guardians || (b.step !== 'presign' && b.step !== 'setup')) return 'another step'
   const tx = preparedTx(b.tx)
   if (!tx) return 'malformed tx'
   if (typeof b.safeTxHash !== 'string') return 'safeTxHash'
@@ -421,6 +423,15 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
   }
 
   /**
+   * The answer to a prepare that is not what was asked for: nothing of it passes. Of the nonce alone it is no more than "not now", since
+   * the providers it is held against can be a block behind. The line is there for that too: one that repeats is an operator to look at.
+   */
+  const unconfirmed = (c: Context<AppEnv>, row: AccountRow, what: string, why: string) => {
+    console.error(`guardian ${what} refused for ${row.account_key}: ${why}`)
+    return why === ANOTHER_NONCE ? apiError(c, 503, NOT_READ, 'CHAIN_UNREADABLE') : apiError(c, 502, 'Mamoru could not confirm what you are about to approve. Nothing was signed.', 'BUILD_MISMATCH')
+  }
+
+  /**
    * A 200 prepare passes only when it is exactly what was asked for. What a setup rests on (which module is on, who is on each,
    * whether a recovery waits), and the nonce of a setup and of a removal, is read here by two providers: the operator that says so is the
    * one being checked. A Safe that has something
@@ -439,15 +450,11 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     let known = seen
     if (action !== 'cancel') {
       const read = await readGuardiansAtNonceTwice(c.var.chainFetch, ownerRpcUrls(c.env, row.chain_id), row.chain_id, row.address)
-      if (read.kind !== 'safe') return apiError(c, 503, 'Mamoru could not read your account just now. Nothing was prepared. Try again in a minute.', 'CHAIN_UNREADABLE')
+      if (read.kind !== 'safe') return apiError(c, 503, NOT_READ, 'CHAIN_UNREADABLE')
       known = action === 'setup' ? { holds: read.modules, nonce: read.nonce } : { ...seen, nonce: read.nonce }
     }
     const why = preparedGuardianMismatch(row, action, guardian, parsed, known, beside)
-    if (why) {
-      console.error(`guardian ${action} prepare refused for ${row.account_key}: ${why}`)
-      return apiError(c, 502, 'Mamoru could not confirm what you are about to approve. Nothing was signed.', 'BUILD_MISMATCH')
-    }
-    return pass(await answerWithCredentials(c, p.a, p.by, r))
+    return why ? unconfirmed(c, row, `${action} prepare`, why) : pass(await answerWithCredentials(c, p.a, p.by, r))
   }
 
   /**
@@ -468,13 +475,13 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
       const named = typeof at.safe === 'string' && isAddress(at.safe, { strict: false }) ? (getAddress(at.safe) as Address) : null
       const safe = named ?? ((at.chainId === ETHEREUM ? row.address : (await designCRow(c.env.DB, row))?.address) as Address | undefined)
       if (!safe || (at.chainId === ETHEREUM && !isAddressEqual(safe, row.address))) return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
+      // Which of its guardians is the team's, and which one the account's own, cannot be told then.
+      const teams = teamSafes(c.env)
+      if (teams === 'unread') return unread()
       const [home, read] = await Promise.all([readGuardiansTwice(c.var.chainFetch, ownerRpcUrls(c.env, BASE), BASE, row.address), readWaysInTwice(c.var.chainFetch, ownerRpcUrls(c.env, at.chainId), at.chainId, safe)])
       if (home.kind !== 'safe' || read.kind !== 'safe') return unread()
       const counted = await approvingThere(c.env.DB, row, read)
       if (!counted) return unread()
-      // Which of its guardians is the team's, and which one the account's own, cannot be told then.
-      const teams = teamSafes(c.env)
-      if (teams === 'unread') return unread()
       there = read
       const said = statusThere({ safe, chainId: at.chainId, read, onHome: home.guardians, teams, going: guardian })
       status = await statusForRules(c.env, row, { status: 200, type: 'application/json', text: JSON.stringify(said) }, counted)
@@ -511,10 +518,7 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     } catch {
       parsed = null
     }
-    const refuse = (why: string) => {
-      console.error(`guardian ${action} on ${chainId} refused for ${row.account_key}: ${why}`)
-      return apiError(c, 502, 'Mamoru could not confirm what you are about to approve. Nothing was signed.', 'BUILD_MISMATCH')
-    }
+    const refuse = (why: string) => unconfirmed(c, row, `${action} on ${chainId}`, why)
     const there = await safeThere(c.env.DB, row, chainId, parsed, (await ownerSetRow(c.env.DB, row))?.recorded ?? ownersOf(row), remoteRegistry)
     if (!there) return refuse('not a Safe of the account')
     if (safe !== undefined && !isAddressEqual(safe as Address, there)) return refuse('another Safe than the one that was named')
@@ -523,8 +527,9 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     if (guardian && rule?.there) why = mismatchThere({ ...about, there: rule.there.modules, nonce: rule.there.nonce, action: 'remove', guardian })
     else {
       const teams = teamSafes(c.env)
+      if (teams === 'unread') return apiError(c, 503, NOT_READ, 'CHAIN_UNREADABLE')
       const [home, held] = await Promise.all([readGuardiansTwice(c.var.chainFetch, ownerRpcUrls(c.env, BASE), BASE, row.address), readGuardiansAtNonceTwice(c.var.chainFetch, ownerRpcUrls(c.env, chainId), chainId, there)])
-      if (home.kind !== 'safe' || held.kind !== 'safe' || teams === 'unread') return apiError(c, 503, 'Mamoru could not read your account just now. Nothing was prepared. Try again in a minute.', 'CHAIN_UNREADABLE')
+      if (home.kind !== 'safe' || held.kind !== 'safe') return apiError(c, 503, NOT_READ, 'CHAIN_UNREADABLE')
       const take = guardiansToTake(home.modules, (await teamOffered(c.env.DB, teams, row))?.address ?? null, teams)
       why = typeof take === 'string' ? take : mismatchThere({ ...about, there: held.modules, nonce: held.nonce, action: 'setup', take, onHome: home.guardians })
     }
@@ -672,7 +677,7 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     const { guardian } = row
     if (!guardian) return null
     const home = (await fileOffered(c.env.DB, row)) ? await readGuardiansTwice(c.var.chainFetch, ownerRpcUrls(c.env, BASE), BASE, row.address) : null
-    if (home?.kind === 'unread') return apiError(c, 503, 'Mamoru could not read your account just now. Nothing was prepared. Try again in a minute.', 'CHAIN_UNREADABLE')
+    if (home?.kind === 'unread') return apiError(c, 503, NOT_READ, 'CHAIN_UNREADABLE')
     if (home?.kind === 'safe' && !home.guardians.some((g) => isAddressEqual(g, guardian as Address))) return null
     return apiError(c, 409, 'Your account already has a recovery file.', 'GUARDIAN_PRESENT')
   }
@@ -801,11 +806,8 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     } catch {
       parsed = null
     }
-    const unread = () => apiError(c, 503, 'Mamoru could not read your account just now. Nothing was prepared. Try again in a minute.', 'CHAIN_UNREADABLE')
-    const refuse = (why: string) => {
-      console.error(`guardian remote prepare refused for ${row.account_key}: ${why}`)
-      return apiError(c, 502, 'Mamoru could not confirm what you are about to approve. Nothing was signed.', 'BUILD_MISMATCH')
-    }
+    const unread = () => apiError(c, 503, NOT_READ, 'CHAIN_UNREADABLE')
+    const refuse = (why: string) => unconfirmed(c, row, 'remote prepare', why)
     // Only for something to sign: the panel asks this while nothing is left to do there too.
     let take: Address[] | string | null = null
     if ((parsed as { tx?: unknown } | null)?.tx !== undefined) {
@@ -830,7 +832,7 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     if (step === 'setup') {
       const there = await readGuardiansAtNonceTwice(c.var.chainFetch, ownerRpcUrls(c.env, chainId), chainId, getAddress(remote) as Address)
       if (there.kind !== 'safe') return unread()
-      if (preparedTx(tx)?.nonce !== there.nonce) return refuse('another nonce')
+      if (preparedTx(tx)?.nonce !== there.nonce) return refuse(ANOTHER_NONCE)
     }
     if (!a || !tx) return pass(r)
     const credentialIds = await credentialsOnRemote(c, a, row, chainId, remote, owners)

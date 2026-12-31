@@ -2,7 +2,7 @@ import { getAddress, isAddress, isAddressEqual, type Hex } from 'viem'
 import type { Address, RemoteSpec } from '@mamoru/domain'
 import { safeTxHashOf } from '@mamoru/account/backup-owner'
 import { guardianMethods, guardianSetupMismatch, isRevokeGuardianOnly, prevGuardianOf, type GuardianStatusJson, type ModuleHolds, type PreparedGuardians } from '@mamoru/account/guardian'
-import type { AccountGuardiansJson } from '@mamoru/account/guardian/every-safe'
+import { noWayBackThere, type AccountGuardiansJson } from '@mamoru/account/guardian/every-safe'
 import { teamCounts, teamKeys, teamSafeAt, type TeamSafes } from '@mamoru/account/team-safe'
 import type { SafeTx } from '@mamoru/account/safe'
 import { registryFor } from '@mamoru/registry'
@@ -24,6 +24,8 @@ export type ChainThere = typeof ETHEREUM | typeof MONAD
 export const isChainThere = (chainId: unknown): chainId is ChainThere => chainId === ETHEREUM || chainId === MONAD
 
 export type Prepared = { safe?: unknown; chainId?: unknown; safeTxHash?: unknown; action?: unknown; tx?: { to?: unknown; value?: unknown; data?: unknown; operation?: unknown; nonce?: unknown } } & PreparedGuardians
+/** Why not, when it is for another nonce than the Safe's: the two providers can be a block behind the operator, so this one is asked again. */
+export const ANOTHER_NONCE = 'another nonce'
 type PreparedThere = Prepared & { offer?: { chainId?: unknown; address?: unknown; spec?: unknown } | null }
 
 const at = (v: unknown): Address | null => (typeof v === 'string' && isAddress(v, { strict: false }) ? (getAddress(v) as Address) : null)
@@ -78,15 +80,14 @@ export const lastMethodThere = (chainId: ChainThere) =>
 
 /**
  * One Safe of the account as its rules read it (`removalVerdict`), from what two providers of its network say; the home's comes from its
- * operator. A guardian there is a way back only when it is the team's, or the one key the home holds now: whose any other is, nobody
- * said here. The one that is `going` may be the account's file as long as the home holds it, beside another key too. One that the home
- * does not hold goes as one nobody knows goes there, whatever is left: a file that was taken off because it was lost still opens this Safe.
+ * operator. A guardian there is a way back only while the home holds it (`noWayBackThere`): a file that was taken off because it was
+ * lost still opens this Safe, and so does the team. One of the team's keeps its name: it does not count, and it is nobody unknown.
  */
 export function statusThere(o: { safe: Address; chainId: ChainThere; read: WaysInAnswer; onHome: readonly Address[]; teams: TeamSafes | null; going: Address }): GuardianStatusJson {
   const { read } = o
   const on = read.modules.filter((h) => h.on)
-  const keys = o.onHome.filter((g) => !teamSafeAt(o.teams, g))
-  const known = (g: Address) => !!teamSafeAt(o.teams, g) || (keys.length === 1 && isAddressEqual(keys[0]!, g))
+  const isTeam = (g: Address) => !!teamSafeAt(o.teams, g)
+  const none = noWayBackThere(o.onHome, isTeam)
   const guardians = on.length === 1 ? on[0]!.guardians : []
   const guardianThreshold = on.length === 1 ? on[0]!.threshold : 0n
   const lower = (a: readonly Address[]) => a.map((x) => x.toLowerCase())
@@ -106,7 +107,8 @@ export function statusThere(o: { safe: Address; chainId: ChainThere; read: WaysI
     request: read.modules.some((h) => h.waits) ? { newOwners: [], newThreshold: '0', approvals: '0', executeAfter: '0' } : null,
     methods: guardianMethods({ owners: read.owners, threshold: read.threshold, guardians: [...guardians], guardianThreshold, moduleEnabled: on.length === 1 }),
     guardiansIndependent: true,
-    foundGuardians: lower(guardians.filter((g) => !known(g) && !(isAddressEqual(g, o.going) && among(g, o.onHome)))),
+    foundGuardians: lower(guardians.filter((g) => !isTeam(g) && none(g, o.going))),
+    uncountedGuardians: lower(guardians.filter((g) => isTeam(g) && none(g, o.going))),
   }
 }
 
@@ -123,7 +125,7 @@ export function mismatchThere(o: { safe: Address; chainId: ChainThere; body: unk
   if (b.action !== o.action) return 'another action'
   const tx = preparedTx(b.tx)
   if (!tx) return 'malformed tx'
-  if (tx.nonce !== o.nonce) return 'another nonce'
+  if (tx.nonce !== o.nonce) return ANOTHER_NONCE
   const on = o.there.filter((h) => h.on)
   if (o.action === 'setup') {
     if (on.some((h) => h.guardians.some((g) => !among(g, o.onHome)))) return 'that Safe has a guardian the home does not have'
