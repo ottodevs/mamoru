@@ -286,6 +286,24 @@ const post = <T>(path: string, body?: unknown) =>
   request<T>(path, { method: 'POST', body: JSON.stringify(body ?? {}) })
 
 /**
+ * otto/mamoru#680: a signed action, sent once. Only an answer with a word of its own says what came of it. A cut connection, half an
+ * answer or a proxy's page do not: it may be on its way, and the flow that sent it looks for it (lib/lost-answer.ts).
+ */
+async function send<T>(path: string, body: unknown): Promise<T> {
+  // The browser may be wrong about being offline, so a small read decides, before anything signed leaves.
+  if (typeof navigator !== 'undefined' && navigator.onLine === false)
+    await request('/api/config').catch(() => {
+      throw new ApiRequestError(0, { error: 'You are offline. Nothing was sent.', code: 'OFFLINE' })
+    })
+  try {
+    return await post<T>(path, body)
+  } catch (e) {
+    if (e instanceof ApiRequestError && (e.status < 500 || (e.code && e.code !== 'OPERATOR_ERROR'))) throw e
+    throw new ApiRequestError(504, { error: 'Mamoru is checking it. Look at your account before you approve again.', code: 'SEND_UNKNOWN' })
+  }
+}
+
+/**
  * otto/mamoru#155 (security review on 1c54819): the client boundary, where a prepare response's `divergence` is
  * validated before anything downstream (gating, formatting, the Review screen) ever sees it. A malformed
  * warning fails the whole prepare closed — nothing is set, nothing is submittable, and the owner sees the same
@@ -351,32 +369,32 @@ export const httpClient: ApiClient = {
   // otto/mamoru#340: with the deposit rows (the operator leaves them out for apps that do not ask).
   ops: (k) => request<{ ops: OpView[] }>(acct(k, 'ops?deposits=1')),
   activatePrepare: (k) => post<OwnerTxToSign>(acct(k, 'activate/prepare')),
-  activate: (k, sig) => post<OpView>(acct(k, 'activate'), sig),
+  activate: (k, sig) => send<OpView>(acct(k, 'activate'), sig),
   withdrawAssets: (k) => request<{ assets: { asset: WithdrawAsset; available: boolean; reason?: string }[] }>(acct(k, 'withdraw-assets')),
   transferPrepare: (k, body) => transferPrepareValidated(acct(k, 'transfer/prepare'), body),
-  transfer: (k, sig) => post<OpView>(acct(k, 'transfer'), sig),
+  transfer: (k, sig) => send<OpView>(acct(k, 'transfer'), sig),
   stopPrepare: (k) => post<OwnerTxToSign>(acct(k, 'stop/prepare')),
-  stop: (k, sig) => post<OpView>(acct(k, 'stop'), sig),
+  stop: (k, sig) => send<OpView>(acct(k, 'stop'), sig),
   renewPrepare: (k) => post<OwnerTxToSign>(acct(k, 'renew/prepare')),
   strategy: (k) => request<StrategyView>(acct(k, 'strategy')),
   strategyKeep: (k) => post<StrategyView>(acct(k, 'strategy/keep')),
   strategyChallenge: (k, choice) => post<StrategyChallenge>(acct(k, 'strategy/challenge'), choice),
   strategyChoose: (k, body) => post<StrategyView>(acct(k, 'strategy'), body),
   strategyMovePrepare: (k, body) => post<OwnerTxToSign>(acct(k, 'strategy-move/prepare'), body),
-  strategyMove: (k, body) => post<OpView>(acct(k, 'strategy-move'), body),
-  renew: (k, sig) => post<OpView>(acct(k, 'renew'), sig),
+  strategyMove: (k, body) => send<OpView>(acct(k, 'strategy-move'), body),
+  renew: (k, sig) => send<OpView>(acct(k, 'renew'), sig),
   returnHomePrepare: (k, home) => post<OwnerTxToSign>(acct(k, 'return-home/prepare'), { home }),
-  returnHome: (k, sig) => post<OpView>(acct(k, 'return-home'), sig),
+  returnHome: (k, sig) => send<OpView>(acct(k, 'return-home'), sig),
   monadSellPrepare: (k) => post<OwnerTxToSign>(acct(k, 'monad-sell/prepare')),
-  monadSell: (k, sig) => post<OpView>(acct(k, 'monad-sell'), sig),
+  monadSell: (k, sig) => send<OpView>(acct(k, 'monad-sell'), sig),
   bridgeOutPrepare: (k) => post<BridgeOutToSign>(acct(k, 'bridge-out/prepare')),
-  bridgeOut: (k, sig) => post<BridgeOutView>(acct(k, 'bridge-out'), sig),
+  bridgeOut: (k, sig) => send<BridgeOutView>(acct(k, 'bridge-out'), sig),
   bridgeOutStatus: (k) => request<BridgeOutView>(acct(k, 'bridge-out')),
   ethConvertPrepare: (k) => post<EthConvertToSign>(acct(k, 'eth-convert/prepare')),
-  ethConvert: (k, sig) => post<BridgeOutView>(acct(k, 'eth-convert'), sig),
+  ethConvert: (k, sig) => send<BridgeOutView>(acct(k, 'eth-convert'), sig),
   ethereumSiblingStatus: (k) => request<EthereumSiblingView>(acct(k, 'ethereum-sibling')),
   ethereumSiblingPrepare: (k) => post<EthereumSiblingToSign>(acct(k, 'ethereum-sibling/prepare')),
-  ethereumSibling: (k, sig) => post<EthereumSiblingView>(acct(k, 'ethereum-sibling'), sig),
+  ethereumSibling: (k, sig) => send<EthereumSiblingView>(acct(k, 'ethereum-sibling'), sig),
   guardianStatus: async (k) => withBuiltTeam(await request<GuardianStatusJson>(acct(k, 'guardian'))),
   backupOwnerChallenge: (k, body) => post<BackupChallenge>(acct(k, 'backup-owner/challenge'), body),
   backupOwnerPrepare: (k, body) => post<BackupToSign>(acct(k, 'backup-owner/prepare'), body),

@@ -10,7 +10,7 @@ import { apiError } from '../errors.ts'
 import { b64url } from '../auth/challenge.ts'
 import { assertionOf } from '../auth/owner-assertion.ts'
 import { fundingRpcUrls } from './chain-funding.ts'
-import type { ForwardGuard, OperatorFetch } from './operator.ts'
+import { operatorsWord, type ForwardGuard, type OperatorFetch } from './operator.ts'
 import { readMoveChain, type MoveChain } from './stop-reads.ts'
 import type { AccountRow } from './store.ts'
 import { HOLD_POLICY, notOffered, strategyGate, used, type Choice } from './strategy.ts'
@@ -64,15 +64,8 @@ function limitsOf(input: StrategyMoveInput, now: number): 'validity' | 'cap' | n
   return BigInt(input.capUsdc) > BigInt(ENGINE_SETTINGS_BOUNDS.capUsdc.max) * 1_000_000n ? 'cap' : null
 }
 
-/**
- * Whether a refusal of the operator says that nothing was sent. Each of its own is a 4xx or a 503 with a code; its
- * unexpected error, and what stands in front of it (a tunnel, a proxy), may come after the transaction left.
- */
-function nothingSent(answer: { status: number; text: string }): boolean {
-  if (!(answer.status >= 400 && answer.status < 500) && answer.status !== 503) return false
-  const code = objectOf(answer.text)?.code
-  return typeof code === 'string' && code !== 'OPERATOR_ERROR'
-}
+/** Whether a refusal says that nothing was sent: the operator's own word, and each that says so is a 4xx or a 503. */
+const nothingSent = (answer: { status: number; text: string }): boolean => ((answer.status >= 400 && answer.status < 500) || answer.status === 503) && operatorsWord(answer.text)
 
 /** It may be one that already ran, sent twice: it does not say that nothing changed. */
 const expired = (c: Context<AppEnv>) => apiError(c, 409, 'This approval expired. Check your strategy before you approve again.', 'STRATEGY_CHALLENGE_EXPIRED')

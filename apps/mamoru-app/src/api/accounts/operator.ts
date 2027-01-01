@@ -9,7 +9,7 @@ import { registryFor, type Registry } from '@mamoru/registry'
 import { V4_DOMAIN_BY_CHAIN } from '@mamoru/policy'
 import type { AppEnv } from '../context.ts'
 import { liveFunds, operatorUrlFor } from '../env.ts'
-import { accountNotFound, apiError } from '../errors.ts'
+import { accountNotFound, apiError, notAnswering } from '../errors.ts'
 import { SLEEVE_KEY } from '../onboarding/account.ts'
 import { ownersOf, type AccountRow } from './store.ts'
 import { reconciledOwnerSet } from './owner-set.ts'
@@ -102,7 +102,25 @@ export async function operatorGet(c: Context<AppEnv>, operatorFetch: OperatorFet
   }
 }
 
-const unavailable = (c: Context) => apiError(c, 503, 'The operator is not reachable. Nothing was sent. Try again.', 'OPERATOR_UNAVAILABLE')
+/**
+ * otto/mamoru#680: a signed action left the Worker and what came of it is not known. The app waits and looks for the operation
+ * (lib/lost-answer.ts); the words are for a page that does not.
+ */
+const sendUnknown = (c: Context) => apiError(c, 504, 'Mamoru is checking it. Look at your account before you approve again.', 'SEND_UNKNOWN')
+
+/**
+ * Whether an answer is the operator's own: each of its refusals carries a code. Its unexpected error, and what stands in front of
+ * it (a tunnel, a proxy), do not say whether the transaction left.
+ */
+export function operatorsWord(text: string): boolean {
+  try {
+    const v = JSON.parse(text) as { code?: unknown } | null
+    return typeof v?.code === 'string' && v.code !== 'OPERATOR_ERROR'
+  } catch {
+    return false
+  }
+}
+
 const tooLarge = (c: Context) => apiError(c, 413, 'Request body too large.', 'BODY_TOO_LARGE')
 
 /**
@@ -449,7 +467,7 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
     const home = await env.DB.prepare('SELECT * FROM accounts WHERE user_id = ? AND chain_id = ? AND env = ?').bind(row.user_id, BASE, row.env).first<AccountRow>()
     if (!home) return refusedBuild(c, row, 'home')
     const operatorUrl = operatorUrlFor(env, BASE)
-    if (!liveFunds(env) || !env.OPERATOR_SECRET || !operatorUrl) return unavailable(c)
+    if (!liveFunds(env) || !env.OPERATOR_SECRET || !operatorUrl) return notAnswering(c)
     const path = `/api/accounts/${home.account_key}/return-home/fence`
     const header = base64url(JSON.stringify(accountContext(home)))
     const ts = Math.floor(Date.now() / 1000).toString()
@@ -462,7 +480,7 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
       text = await res.text()
     } catch (e) {
       console.error('operator unreachable (return-home fence)', e instanceof Error ? e.message : String(e))
-      return unavailable(c)
+      return notAnswering(c)
     }
     if (res.status === 409) return new Response(text, { status: 409, headers: { 'content-type': res.headers.get('content-type') ?? 'application/json', 'cache-control': 'no-store' } })
     let fenced = false
@@ -471,7 +489,7 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
     } catch {}
     if (!fenced) {
       console.error(`return-home fence for ${row.account_key} not confirmed: status ${res.status}`)
-      return unavailable(c)
+      return notAnswering(c)
     }
     return null
   }
@@ -517,7 +535,7 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
 
     const env = c.env
     const operatorUrl = operatorUrlFor(env, row.chain_id)
-    if (!liveFunds(env) || !env.OPERATOR_SECRET || !operatorUrl) return unavailable(c)
+    if (!liveFunds(env) || !env.OPERATOR_SECRET || !operatorUrl) return notAnswering(c)
     const then = await opts.guard?.(c, row, body)
     if (then instanceof Response) return then
     // otto/mamoru#613 (spec 018 RC-02, RC-07): a prepare is for the passkey that will approve it, a submit for the one it
@@ -531,6 +549,8 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
     const url = new URL(c.req.url)
     const path = url.pathname + url.search
     const secret = env.OPERATOR_SECRET
+    const preparing = c.req.path.endsWith('/prepare')
+    const sends = method === 'POST' && !preparing
     const send = async (approver?: ApproverKey): Promise<{ status: number; text: string; type: string } | Response> => {
       const header = base64url(JSON.stringify(accountContext(row, approver)))
       const ts = Math.floor(Date.now() / 1000).toString()
@@ -547,10 +567,9 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
         return { status: res.status, text: await res.text(), type: res.headers.get('content-type') ?? 'application/json' }
       } catch (e) {
         console.error('operator unreachable', e instanceof Error ? e.message : String(e))
-        return (await opts.fallback?.(c, row)) ?? unavailable(c)
+        return (await opts.fallback?.(c, row)) ?? (sends ? sendUnknown(c) : notAnswering(c))
       }
     }
-    const preparing = c.req.path.endsWith('/prepare')
     const approver = preparing ? undefined : approverNamed(c, approvals, approvals ? credentialNamed(body) : undefined)
     if (approver instanceof Response) return approver
     const answered = async (): Promise<Response> => {
@@ -571,6 +590,10 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
       }
       const instead = await then?.(r)
       if (instead) return instead
+      if (sends && !ok && !operatorsWord(r.text)) {
+        console.error(`operator call answered ${r.status} without its own word`)
+        return sendUnknown(c)
+      }
       const out = await answerWithCredentials(c, approvals, by, r)
       return new Response(out.text, { status: out.status, headers: { 'content-type': out.type, 'cache-control': 'no-store' } })
     }

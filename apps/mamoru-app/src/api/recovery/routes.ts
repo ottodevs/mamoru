@@ -9,7 +9,7 @@ import { aloneRecoveryOf, aloneRequestHash, askedAloneOf, MOST_OWNERS, sameOwner
 import { recoveryTargetsOf, verifyEveryRecovery, verifyFileProof, type RecoveryTargets } from '@mamoru/account/guardian/recovery-every'
 import type { AppEnv } from '../context.ts'
 import { liveFunds, operatorUrlFor } from '../env.ts'
-import { apiError } from '../errors.ts'
+import { apiError, notAnswering } from '../errors.ts'
 import { envOfHostname } from '../accounts/env-of-host.ts'
 import { passkeysOf } from '../accounts/approver.ts'
 import type { AccountRow } from '../accounts/store.ts'
@@ -186,7 +186,7 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
   const operatorPost = async (c: Context<AppEnv>, row: AccountRow, what: string, body: string): Promise<{ status: number; text: string; type: string } | Response> => {
     const env = c.env
     const operatorUrl = operatorUrlFor(env, row.chain_id)
-    if (!liveFunds(env) || !env.OPERATOR_SECRET || !operatorUrl) return apiError(c, 503, 'The operator is not reachable. Nothing was sent. Try again.', 'OPERATOR_UNAVAILABLE')
+    if (!liveFunds(env) || !env.OPERATOR_SECRET || !operatorUrl) return notAnswering(c)
     const path = `/api/accounts/${row.account_key}/${what}`
     const header = base64url(JSON.stringify(accountContext(row)))
     const ts = Math.floor(Date.now() / 1000).toString()
@@ -201,7 +201,7 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
       return { status: res.status, text: await res.text(), type: res.headers.get('content-type') ?? 'application/json' }
     } catch (e) {
       console.error('operator unreachable', e instanceof Error ? e.message : String(e))
-      return apiError(c, 503, 'The operator is not reachable. Nothing was sent. Try again.', 'OPERATOR_UNAVAILABLE')
+      return notAnswering(c)
     }
   }
 

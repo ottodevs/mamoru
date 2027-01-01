@@ -587,6 +587,15 @@ if (wtop === 'flight' || wtop === 'done') {
   if (wtop === 'done') Object.assign(op, { state: 'confirmed', txHash: `0x${'b'.repeat(64)}`, updatedAt: new Date(Date.now() - 20 * 60_000).toISOString() })
 }
 
+// ?lost=landed|never (dev only, otto/mamoru#680): the answer to what the owner approved never comes. `landed`: it was taken, and
+// the history has it 6 s later; `never`: it did not arrive.
+const lostAs = typeof location === 'undefined' ? null : new URLSearchParams(location.search).get('lost')
+function answerTo(take: () => OpView): Promise<OpView> {
+  if (!lostAs) return delay(take())
+  if (lostAs === 'landed') setTimeout(take, 6_000)
+  return later(null, 800).then(() => Promise.reject(new ApiRequestError(504, { error: 'Mamoru is checking it. Look at your account before you approve again.', code: 'SEND_UNKNOWN' })))
+}
+
 function fixtureOp(kind: OpView['kind'], after: () => void): OpView {
   liveState.n += 1
   const op: OpView = { opId: `op_fixture_${liveState.n}`, kind, state: 'submitted', updatedAt: new Date().toISOString() }
@@ -703,7 +712,7 @@ export const fixtureClient: ApiClient = {
   },
   funding: (k) =>
     operatorDown || (operatorLate && fundingReads++ > 0)
-      ? new Promise((_, reject) => setTimeout(() => reject(new ApiRequestError(503, { error: 'The operator is not reachable. Nothing was sent. Try again.', code: 'OPERATOR_UNAVAILABLE' })), 150))
+      ? new Promise((_, reject) => setTimeout(() => reject(new ApiRequestError(503, { error: 'Mamoru is not answering. Nothing was sent.', code: 'OPERATOR_UNAVAILABLE' })), 150))
       : operatorChain || operatorChainIdle
         ? delay(chainView())
         : delay(isMonad(k) ? monadState.funding : (strategies?.funding() ?? rowanView() ?? liveState.funding)),
@@ -789,7 +798,7 @@ export const fixtureClient: ApiClient = {
       }, 8000)
       return delay(op)
     }
-    return delay(
+    return answerTo(() =>
       fixtureOp('activate', () => {
         const f = liveState.funding
         f.deployed = true
@@ -825,17 +834,18 @@ export const fixtureClient: ApiClient = {
     })
   },
   transfer: () =>
-    delay(
-      tieredTransfer() ??
-      fixtureOp('transfer', () => {
-        const f = liveState.funding
-        const left = BigInt(f.usdc) - liveState.transferUsdc
-        Object.assign(f, { deployed: true }, f.active ? { usdc: String(left > 0n ? left : 0n) } : capState(String(left > 0n ? left : 0n)))
-      }),
+    answerTo(
+      () =>
+        tieredTransfer() ??
+        fixtureOp('transfer', () => {
+          const f = liveState.funding
+          const left = BigInt(f.usdc) - liveState.transferUsdc
+          Object.assign(f, { deployed: true }, f.active ? { usdc: String(left > 0n ? left : 0n) } : capState(String(left > 0n ? left : 0n)))
+        }),
     ),
   stopPrepare: () => delay(fixtureTx(['Revoke every engine grant', 'Close every position', 'Swap cbBTC to USDC. USDC stays in the Safe'])),
   stop: () =>
-    delay(
+    answerTo(() =>
       fixtureOp('exit', () => {
         const f = liveState.funding
         f.active = false
@@ -933,7 +943,7 @@ export const fixtureClient: ApiClient = {
       ]),
     ),
   renew: () =>
-    delay(
+    answerTo(() =>
       fixtureOp('renew', () => {
         liveState.funding.approval = { validUntil: Math.floor(Date.now() / 1000) + 365 * 86_400, renewDue: false, expired: false }
       }),

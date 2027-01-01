@@ -1,8 +1,9 @@
-import type { EthereumSiblingToSign, OpView, OwnerSignature, OwnerTxToSign } from '@mamoru/domain'
+import type { EthereumSiblingToSign, EthereumSiblingView, OpView, OwnerSignature, OwnerTxToSign } from '@mamoru/domain'
 import { useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { ApiRequestError, useApi } from '../api/client.ts'
+import { ApiRequestError, useApi, type ApiClient } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
+import { knownOps, landed, lostCopy, NotSent, sendOrFind } from './lost-answer.ts'
 import { errorText } from './owner-flow.ts'
 import { askedFor, signOwnerTx, storedCredential } from './passkey-sign.ts'
 import { promptProblemOf, usePasskeyReporter } from './passkey-problem.ts'
@@ -17,7 +18,8 @@ import { promptProblemOf, usePasskeyReporter } from './passkey-problem.ts'
  * up, the operator has no Ethereum), the approval is Base alone and says nothing about Ethereum.
  */
 export type ApprovalPart = 'base' | 'ethereum'
-export type PreparedPart = { part: ApprovalPart; tx: OwnerTxToSign; signed: boolean }
+/** `at`: when `tx` got here, by this device's clock. */
+export type PreparedPart = { part: ApprovalPart; tx: OwnerTxToSign; at?: number; signed: boolean }
 
 /** Codes for which the Ethereum part is simply not needed now: the approval goes on with Base alone, silently. */
 const NOT_NEEDED = new Set(['SIBLING_NOTHING', 'SIBLING_IN_PROGRESS', 'SIBLING_NOT_OFFERED', 'NOT_FOUND'])
@@ -44,6 +46,19 @@ export function ethereumNote(e: unknown): string | null {
   return code === 'SIBLING_FILE_THERE' ? oneApprovalCopy.ethereumFile : oneApprovalCopy.ethereumLater
 }
 
+/** Sends the Ethereum approval; when its answer is lost, what Ethereum says of it is the answer (otto/mamoru#680). */
+export const sendSibling = (api: ApiClient, accountKey: string, sig: OwnerSignature, before: EthereumSiblingView | undefined, preparedAt: number, onLost: () => void): Promise<EthereumSiblingView> =>
+  sendOrFind({
+    send: () => api.ethereumSibling(accountKey, sig),
+    find: async () => {
+      const now = await api.ethereumSiblingStatus(accountKey)
+      return now.state !== 'none' && (now.state !== before?.state || now.l1Tx !== before.l1Tx) ? now : null
+    },
+    preparedAt,
+    gone: lostCopy.goneMove,
+    onLost,
+  })
+
 export function nextPart(parts: PreparedPart[] | null): PreparedPart | null {
   return parts?.find((p) => !p.signed) ?? null
 }
@@ -56,7 +71,7 @@ export function useOneApproval(accountKey: string | undefined, withEthereum: boo
   const api = useApi()
   const qc = useQueryClient()
   const [parts, setParts] = useState<PreparedPart[] | null>(null)
-  const [busy, setBusy] = useState<null | 'preparing' | 'signing'>(null)
+  const [busy, setBusy] = useState<null | 'preparing' | 'signing' | 'checking'>(null)
   const [error, setError] = useState<string | null>(null)
   const [note, setNote] = useState<string | null>(null)
   const [result, setResult] = useState<OpView | null>(null)
@@ -86,7 +101,8 @@ export function useOneApproval(accountKey: string | undefined, withEthereum: boo
     setParts(null)
     try {
       const [base, eth] = await Promise.all([api.activatePrepare(accountKey), withEthereum ? prepareEthereum() : Promise.resolve(null)])
-      const next: PreparedPart[] = [{ part: 'base', tx: base, signed: false }, ...(eth ? [{ part: 'ethereum' as const, tx: eth, signed: false }] : [])]
+      const at = Date.now()
+      const next: PreparedPart[] = [{ part: 'base', tx: base, at, signed: false }, ...(eth ? [{ part: 'ethereum' as const, tx: eth, at, signed: false }] : [])]
       setParts(next)
       return next
     } catch (e) {
@@ -124,7 +140,7 @@ export function useOneApproval(accountKey: string | undefined, withEthereum: boo
           refresh()
           return
         }
-        setParts(parts.map((p) => (p === cur ? { ...p, tx } : p)))
+        setParts(parts.map((p) => (p === cur ? { ...p, tx, at: Date.now() } : p)))
         setError(oneApprovalCopy.expired)
       } catch (e) {
         setError(errorText(e))
@@ -150,13 +166,24 @@ export function useOneApproval(accountKey: string | undefined, withEthereum: boo
         )
         return
       }
-      if (cur.part === 'base') setResult(await api.activate(accountKey, sig))
-      else qc.setQueryData(queryKeys.ethereumSibling(accountKey), await api.ethereumSibling(accountKey, sig))
+      const since = Date.now()
+      const preparedAt = cur.at ?? since
+      const onLost = () => setBusy('checking')
+      if (cur.part === 'base') {
+        const known = knownOps(qc.getQueryData<{ ops: OpView[] }>(queryKeys.ops(accountKey))?.ops)
+        const find = async () => landed((await api.ops(accountKey)).ops, { kind: 'activate', known, since })
+        setResult(await sendOrFind({ send: () => api.activate(accountKey, sig), find, preparedAt, gone: lostCopy.gone.activate(), onLost }))
+      } else {
+        const before = qc.getQueryData<EthereumSiblingView>(queryKeys.ethereumSibling(accountKey))
+        qc.setQueryData(queryKeys.ethereumSibling(accountKey), await sendSibling(api, accountKey, sig, before, preparedAt, onLost))
+      }
       const next = parts.map((p) => (p === cur ? { ...p, signed: true } : p))
       setParts(next)
       if (!nextPart(next)) setFinished(true)
       refresh()
     } catch (e) {
+      // What ran out is prepared again by the next tap.
+      if (e instanceof NotSent) setParts(parts.some((p) => p.signed) ? parts.map((p) => (p === cur ? { ...p, tx: { ...p.tx, expiresAt: new Date(0).toISOString() } } : p)) : null)
       setError(errorText(e))
     } finally {
       setBusy(null)

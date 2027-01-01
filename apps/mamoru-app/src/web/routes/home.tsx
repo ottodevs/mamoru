@@ -27,6 +27,7 @@ import { useDestination } from '../lib/ens.ts'
 import { decimalsOf, formatUnits, shortHex } from '../lib/format.ts'
 import { belowMinimumOf, cbbtcPrice, ceilCents, DUST_USDC, humanMessage, MIN_ENTRY_USDC, moneyTotal, overCapOf, wholeMoney, split, usd, usdExactInput, usdInput, usdPlain, type Holding, type Split } from '../lib/money.ts'
 import { useLastLook, type HeadActions } from '../lib/last-look.ts'
+import { lostCopy, useLostSends, type LostSend } from '../lib/lost-answer.ts'
 import { homeNotice, ownersFirst } from '../lib/notices.ts'
 import { activationLive, everStarted, needsRetry, TERMINAL } from '../lib/ops.ts'
 import { BUCKET_LABEL, HISTORY_BUCKETS, historyRows, type HistoryBucket, type HistoryRow } from '../lib/history.ts'
@@ -1485,6 +1486,23 @@ export function HeldSale({ held }: { held: TransferPlan['held'] }) {
   ))
 }
 
+/** otto/mamoru#680: the answer to an approval was lost. What is being looked for, and the way out: Home says the same, and what comes of it. */
+function CheckingPane({ accountKey, kind, onClose }: { accountKey: string; kind: LostSend['kind']; onClose: () => void }) {
+  const maskText = useMaskText()
+  const l = useLostSends(accountKey).find((x) => x.kind === kind)
+  return (
+    <div className="grid gap-4" data-testid="checking" role="status">
+      <p className="m-0 text-[1.05rem]">{lostCopy.checking[kind]}</p>
+      {l ? <p className="m-0 font-mono text-[0.8rem] text-stone">{maskText(lostCopy.meta(l))}</p> : null}
+      <div className="sheet-acts flex justify-end">
+        <button type="button" className="cta" onClick={onClose}>
+          Close
+        </button>
+      </div>
+    </div>
+  )
+}
+
 /**
  * `savings` (otto/mamoru#202, the withdraw_tiers flag): what the Safe pays without unwinding (lib/withdraw-tiers.ts). Null
  * (flag off): today's screen, one Max, no path sent with the prepare. Null too for an account that holds bitcoin
@@ -1553,11 +1571,14 @@ export function WithdrawDialog({ accountKey, s, open, onClose, initialAmount = '
   const path = tiers && typed !== null ? pickTier(BigInt(typed), savings) : null
   const maxes = tiers ? maxOptions(savings, s.maxWithdraw) : []
   const done = flow.result !== null
+  const checking = flow.busy === 'checking'
   const divergence = flow.prepared?.divergence
 
   return (
-    <Modal open={open} onClose={close} title={homeCopy.withdraw} plain={!done && !!flow.prepared}>
-      {done ? (
+    <Modal open={open} onClose={close} title={homeCopy.withdraw} plain={!done && !checking && !!flow.prepared}>
+      {checking ? (
+        <CheckingPane accountKey={accountKey} kind="transfer" onClose={close} />
+      ) : done ? (
         <div className="grid gap-4">
           <p className="m-0 text-[1.05rem]">Sent. It shows in your history once it settles on {chain.name}.</p>
           <div className="sheet-acts flex justify-end">
@@ -1683,7 +1704,9 @@ function StopDialog({ accountKey, s, open, onClose }: { accountKey: string; s: S
         {homeCopy.stopBody}
       </p>
       <div className="mt-4">
-        {flow.result ? (
+        {flow.busy === 'checking' ? (
+          <CheckingPane accountKey={accountKey} kind="exit" onClose={close} />
+        ) : flow.result ? (
           <div className="grid gap-4">
             <p className="m-0">Stopping. It shows in your history as it settles.</p>
             <div className="sheet-acts flex justify-end">
@@ -1720,7 +1743,9 @@ function StartDialog({ accountKey, s, open, onClose }: { accountKey: string; s: 
       <p className="m-0 text-[0.88rem] text-stone">{usd(s.idle)} USDC idle</p>
       <p className="mt-2 mb-0 text-[0.95rem]">{homeCopy.startBody}</p>
       <div className="mt-4">
-        {flow.result ? (
+        {flow.busy === 'checking' ? (
+          <CheckingPane accountKey={accountKey} kind="activate" onClose={close} />
+        ) : flow.result ? (
           <div className="grid gap-4">
             <p className="m-0">Starting. It shows in your history as it settles.</p>
             <div className="sheet-acts flex justify-end">
@@ -2064,6 +2089,28 @@ function PlainStartRow({ accountKey, funded, waiting = false, onTap, pos }: { ac
   )
 }
 
+const DIALOG_OF: Partial<Record<LostSend['kind'], 'withdraw' | 'stop' | 'start'>> = { transfer: 'withdraw', exit: 'stop', activate: 'start' }
+
+/** otto/mamoru#680: what Home says of an approval whose answer was lost: that it is being looked for, or that it never arrived. */
+export function LostNote({ l, onRetry }: { l: LostSend; onRetry: (kind: LostSend['kind']) => void }) {
+  const maskText = useMaskText()
+  return (
+    <span className="flex flex-wrap items-center justify-between gap-3" role="status" data-gone={l.gone}>
+      <span className="text-[0.85rem]">{maskText(l.gone ? lostCopy.gone[l.kind](l.amountUsdc) : lostCopy.checking[l.kind])}</span>
+      {l.gone ? (
+        // A start and a renewal are asked for in the band above as well, which is back by now.
+        l.kind === 'transfer' || l.kind === 'exit' ? (
+          <button type="button" className="chipbtn" onClick={() => onRetry(l.kind)}>
+            {homeCopy.retry}
+          </button>
+        ) : null
+      ) : (
+        <span className="font-mono text-[0.75rem] text-stone">{maskText(lostCopy.meta(l))}</span>
+      )}
+    </span>
+  )
+}
+
 /** The send order of an owner operation ("own-12-transfer" is 12); null for an engine row or a deposit. */
 export function ownSeq(opId: string): number | null {
   const m = /^own-(\d+)-/.exec(opId)
@@ -2092,7 +2139,10 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // An owner prepare that was never signed is not in flight; only armed or sent ops are. Keeps funding polling
   // fast (otto/mamoru#135) while one is on its way: an activation, renewal, transfer or stop.
   // otto/mamoru#340: an arriving deposit is no op of the owner's: already in the balance, nothing to poll fast for.
-  const inFlight = opList.some((o) => o.kind !== 'deposit' && !TERMINAL.has(o.state) && !(o.state === 'proposed' && o.code !== 'ARMED' && !o.txHash))
+  // otto/mamoru#680: an approval whose answer was lost may be one of them.
+  const lost = useLostSends(accountKey)
+  const checking = (kind: LostSend['kind']) => lost.some((l) => l.kind === kind && !l.gone)
+  const inFlight = lost.some((l) => !l.gone) || opList.some((o) => o.kind !== 'deposit' && !TERMINAL.has(o.state) && !(o.state === 'proposed' && o.code !== 'ARMED' && !o.txHash))
   const funding = useFunding(accountKey, true, FUNDING_IDLE_MS, inFlight)
   // otto/mamoru#595: once Home has its first figures, Stats is read in the background so its tab opens painted.
   usePrefetchStats(funding.data !== undefined)
@@ -2186,7 +2236,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const apy = useApy()
   const armed = activationLive(opList)
   // A renewal the owner signed is on its way: the row that asks for it steps aside until it settles.
-  const renewing = opList.some((o) => o.kind === 'renew' && !TERMINAL.has(o.state))
+  const renewing = checking('renew') || opList.some((o) => o.kind === 'renew' && !TERMINAL.has(o.state))
   const renewAsk = renewAskFor(f, renewing)
   useEffect(() => {
     if (renewAsk && !askedBefore(renewAsk)) setRenewAsked(true)
@@ -2224,7 +2274,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // next to it (otto/mamoru#135 review): the notice is a read on the same poll as everything else here, up to
   // 60 s behind a withdraw that already cleared the cap, and the operator's own prepare is what actually refuses
   // one that has not.
-  const withdrawing = opList.some((o) => o.kind === 'transfer' && !TERMINAL.has(o.state))
+  const withdrawing = checking('transfer') || opList.some((o) => o.kind === 'transfer' && !TERMINAL.has(o.state))
   const over = withdrawing ? null : overCapOf(f)
   const below = belowMinimumOf(f)
   // otto/mamoru#135: offered on the operator's own state, not on the poll's idle balance, which can be behind the
@@ -2481,7 +2531,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
     }
   }, [tab, latestAt, seenAt, ops.isSuccess, accountKey])
   const dots = { positions: moving, history: tab !== 'history' && historyDot(latestAt, seenAt) }
-  const actionsOff = { addOff: liveDown || !!past || fromChain, withdrawOff: !s || liveDown || !!past || fromChain }
+  const actionsOff = { addOff: liveDown || !!past || fromChain, withdrawOff: !s || liveDown || !!past || fromChain || checking('transfer') }
   // otto/mamoru#521: on the deposit-first Portfolio the card is the action; the header keeps its title only.
   // otto/mamoru#475: REPORT and its period card on Portfolio, while the /ops flag user_report covers the account.
   const report = tab === 'portfolio' && sessionData?.userReport === true && chain.chainId === BASE_SLEEVE.chainId ? <ReportAction key={accountKey} accountKey={accountKey} since={vsIdle.data?.since ?? null} /> : undefined
@@ -2526,6 +2576,8 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
     ...(noReading ? [note('no-reading', noReading)] : []),
     ...(readingNotes ? [note('reading', readingNotes)] : []),
     ...(capNotes ? [note('cap', capNotes)] : []),
+    // Said in the dialog while it is open, here once it is closed: never in both.
+    ...lost.filter((l) => dialog !== DIALOG_OF[l.kind]).map((l) => note(`lost:${l.kind}`, <LostNote l={l} onRetry={retry} />, 'lost-note')),
     ...transfers.map((t) =>
       note(
         `t:${t.id}`,

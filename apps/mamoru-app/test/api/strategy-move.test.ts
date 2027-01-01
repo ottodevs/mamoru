@@ -199,7 +199,7 @@ describe('the signature (S-05, S-08)', () => {
   test('sent again it is the same choice, and the operator says whether it left', async () => {
     const tx = await asked()
     submitted = new Error('timeout')
-    expect((await send(signed(K1, tx))).status).toBe(503)
+    expect((await send(signed(K1, tx))).status).toBe(504)
     submitted = { status: 200, body: { opId: 'own-1', state: 'submitted', kind: 'renew' } }
     expect((await send(signed(K1, tx))).status).toBe(200)
     submitted = { status: 404, body: { error: 'x', code: 'PREPARE_UNKNOWN' } }
@@ -264,7 +264,7 @@ describe('the newest approval wins (ST-04, S-12)', () => {
   test('one that may never have left is not sent again after another choice', async () => {
     const tx = await asked()
     submitted = new Error('timeout')
-    expect((await send(signed(K1, tx))).status).toBe(503)
+    expect((await send(signed(K1, tx))).status).toBe(504)
     w.pass(1_000)
     expect((await vault()).status).toBe(200)
     const r = await send(signed(K1, tx))
@@ -316,7 +316,7 @@ describe('what the operator says decides whether it is a choice', () => {
     }
   })
   test('no answer, or one that does not say, is a choice: it may have been sent', async () => {
-    const answers: [typeof submitted, number][] = [[new Error('timeout'), 503], [{ status: 500, body: { error: 'x', code: 'OPERATOR_ERROR' } }, 500], [{ status: 502, body: 'bad gateway' }, 502]]
+    const answers: [typeof submitted, number][] = [[new Error('timeout'), 504], [{ status: 500, body: { error: 'x', code: 'OPERATOR_ERROR' } }, 504], [{ status: 502, body: 'bad gateway' }, 504]]
     for (const [i, [s, status]] of answers.entries()) {
       submitted = s
       w.pass(1_000)

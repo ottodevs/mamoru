@@ -142,6 +142,59 @@ describe('operator proxy', () => {
     expect(await res.json()).toMatchObject({ code: 'OPERATOR_UNAVAILABLE' })
   })
 
+  // otto/mamoru#680: a signed action whose answer was lost may be on its way. Only what the operator itself says, or a request
+  // that never left the Worker, may say that nothing was sent.
+  const SENDS = ['activate', 'transfer', 'stop', 'renew', 'bridge-out', 'eth-convert', 'migrate-v4', 'ethereum-sibling', 'return-home', 'monad-sell']
+  const html = (status: number) => new Response('<html>error</html>', { status, headers: { 'content-type': 'text/html' } })
+  const LOST: [string, () => Response][] = [
+    ['no answer at all', () => { throw new TypeError('connect ECONNRESET') }],
+    ['a timeout', () => { throw new DOMException('The operation timed out.', 'TimeoutError') }],
+    ['a gateway that gave up', () => html(524)],
+    ['a gateway with JSON of its own', () => Response.json({ error: 'Bad gateway' }, { status: 502 })],
+    ['a page in place of the operator', () => html(403)],
+    ['an error the operator did not expect', () => Response.json({ error: 'internal error', code: 'OPERATOR_ERROR' }, { status: 500 })],
+  ]
+  for (const [what, reply] of LOST) {
+    test(`a signed action with ${what}: unknown, never "nothing was sent"`, async () => {
+      const op = fakeOperator(reply)
+      const h = harness(undefined, { env: LIVE, operatorFetch: op.fetch })
+      const { cookie, owner } = await onboard(h)
+      for (const action of SENDS) {
+        const res = await h.post(`/api/accounts/${owner.accountKey}/${action}`, {}, { cookie })
+        const body = (await res.json()) as { error: string; code: string }
+        expect([action, res.status, body.code]).toEqual([action, 504, 'SEND_UNKNOWN'])
+        expect(body.error).not.toMatch(/nothing was sent|try again/i)
+      }
+      // Each one left once: the Worker never sends an approval again by itself.
+      expect(op.seen).toHaveLength(SENDS.length)
+    })
+  }
+
+  test("a signed action the operator refuses: its own words, as they came", async () => {
+    for (const [status, code] of [[409, 'INSUFFICIENT_FUNDS'], [410, 'PREPARE_EXPIRED'], [429, 'RATE_LIMITED'], [502, 'BRIDGE_FAILED'], [503, 'REMOTE_UNAVAILABLE']] as const) {
+      const op = fakeOperator(() => Response.json({ error: 'no', code }, { status }))
+      const h = harness(undefined, { env: LIVE, operatorFetch: op.fetch })
+      const { cookie, owner } = await onboard(h)
+      const res = await h.post(`/api/accounts/${owner.accountKey}/transfer`, {}, { cookie })
+      expect([res.status, await res.json()]).toEqual([status, { error: 'no', code }])
+    }
+  })
+
+  test('a prepare without an answer, and a send that never left: nothing was sent', async () => {
+    const said = { error: 'Mamoru is not answering. Nothing was sent.', code: 'OPERATOR_UNAVAILABLE' }
+    const h = harness(undefined, { env: LIVE, operatorFetch: async () => { throw new TypeError('connect ECONNREFUSED') } })
+    const { cookie, owner } = await onboard(h)
+    const res = await h.post(`/api/accounts/${owner.accountKey}/transfer/prepare`, {}, { cookie })
+    expect([res.status, await res.json()]).toEqual([503, said])
+
+    const op = fakeOperator()
+    const off = harness(undefined, { env: { ...LIVE, OPERATOR_SECRET: undefined }, operatorFetch: op.fetch })
+    const b = await onboard(off)
+    const none = await off.post(`/api/accounts/${b.owner.accountKey}/transfer`, {}, { cookie: b.cookie })
+    expect([none.status, await none.json()]).toEqual([503, said])
+    expect(op.seen).toHaveLength(0)
+  })
+
   test('live funds off -> 503, nothing forwarded', async () => {
     const op = fakeOperator()
     const h = harness(undefined, { operatorFetch: op.fetch })

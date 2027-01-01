@@ -1,10 +1,11 @@
 import type { BridgeOutRoute, BridgeOutToSign, EthConvert, EthConvertToSign, EthereumSiblingView, OtherChainFunds, OtherChainsView } from '@mamoru/domain'
 import { useQueryClient } from '@tanstack/react-query'
-import { useState, type ReactNode } from 'react'
+import { useRef, useState, type ReactNode } from 'react'
 import { useApi } from '../api/client.ts'
 import { queryKeys, useBridgeOut, useEthereumSibling, useOtherChains } from '../api/queries.ts'
 import { EthereumApprovalAction, ethereumCopy } from './one-approval.tsx'
 import { BASE_SLEEVE, useChain } from '../lib/chain.tsx'
+import { lostCopy, NotSent, sendOrFind } from '../lib/lost-answer.ts'
 import { errorText } from '../lib/owner-flow.ts'
 import { askedFor, signOwnerTx, storedCredential } from '../lib/passkey-sign.ts'
 import { usd } from '../lib/money.ts'
@@ -123,7 +124,8 @@ export function BridgeOutAction({ accountKey }: { accountKey: string }) {
   const qc = useQueryClient()
   const status = useBridgeOut(accountKey)
   const [prepared, setPrepared] = useState<BridgeOutToSign | null>(null)
-  const [busy, setBusy] = useState<null | 'preparing' | 'signing'>(null)
+  const preparedAt = useRef(0)
+  const [busy, setBusy] = useState<null | 'preparing' | 'signing' | 'checking'>(null)
   const [error, setError] = useState<string | null>(null)
   const route = status.isError ? null : (status.data?.route ?? null)
   const underway = route !== null && UNDERWAY.includes(route.state)
@@ -133,6 +135,7 @@ export function BridgeOutAction({ accountKey }: { accountKey: string }) {
     setBusy('preparing')
     try {
       setPrepared(await api.bridgeOutPrepare(accountKey))
+      preparedAt.current = Date.now()
     } catch (e) {
       setError(errorText(e))
     } finally {
@@ -151,10 +154,17 @@ export function BridgeOutAction({ accountKey }: { accountKey: string }) {
     setBusy('signing')
     try {
       const sig = await signOwnerTx(prepared, askedFor(prepared, storedCredential(accountKey)))
-      const view = await api.bridgeOut(accountKey, sig)
+      const view = await sendOrFind({
+        send: () => api.bridgeOut(accountKey, sig),
+        find: async () => api.bridgeOutStatus(accountKey).then((v) => (v.route && v.route.at !== route?.at ? v : null)),
+        preparedAt: preparedAt.current,
+        gone: lostCopy.goneMove,
+        onLost: () => setBusy('checking'),
+      })
       setPrepared(null)
       qc.setQueryData(queryKeys.bridgeOut(accountKey), view)
     } catch (e) {
+      if (e instanceof NotSent) setPrepared(null)
       setError(errorText(e))
     } finally {
       setBusy(null)
@@ -177,7 +187,7 @@ export function BridgeOutAction({ accountKey }: { accountKey: string }) {
           </ul>
           <span className="flex justify-end">
             <button type="button" className="cta" onClick={() => void approve()} disabled={busy !== null}>
-              {busy === 'signing' ? otherChainCopy.signing : otherChainCopy.approve}
+              {busy === 'signing' ? otherChainCopy.signing : busy === 'checking' ? lostCopy.busy : otherChainCopy.approve}
             </button>
           </span>
         </span>
@@ -204,7 +214,8 @@ export function EthConvertAction({ accountKey }: { accountKey: string }) {
   const qc = useQueryClient()
   const status = useBridgeOut(accountKey)
   const [prepared, setPrepared] = useState<EthConvertToSign | null>(null)
-  const [busy, setBusy] = useState<null | 'preparing' | 'signing'>(null)
+  const preparedAt = useRef(0)
+  const [busy, setBusy] = useState<null | 'preparing' | 'signing' | 'checking'>(null)
   const [error, setError] = useState<string | null>(null)
   const convert = status.isError ? null : (status.data?.convert ?? null)
   const underway = convert !== null && (convert.state === 'sending' || convert.state === 'unconfirmed')
@@ -214,6 +225,7 @@ export function EthConvertAction({ accountKey }: { accountKey: string }) {
     setBusy('preparing')
     try {
       setPrepared(await api.ethConvertPrepare(accountKey))
+      preparedAt.current = Date.now()
     } catch (e) {
       setError(errorText(e))
     } finally {
@@ -232,10 +244,17 @@ export function EthConvertAction({ accountKey }: { accountKey: string }) {
     setBusy('signing')
     try {
       const sig = await signOwnerTx(prepared, askedFor(prepared, storedCredential(accountKey)))
-      const view = await api.ethConvert(accountKey, sig)
+      const view = await sendOrFind({
+        send: () => api.ethConvert(accountKey, sig),
+        find: async () => api.bridgeOutStatus(accountKey).then((v) => (v.convert && v.convert.at !== convert?.at ? v : null)),
+        preparedAt: preparedAt.current,
+        gone: lostCopy.goneMove,
+        onLost: () => setBusy('checking'),
+      })
       setPrepared(null)
       qc.setQueryData(queryKeys.bridgeOut(accountKey), view)
     } catch (e) {
+      if (e instanceof NotSent) setPrepared(null)
       setError(errorText(e))
     } finally {
       setBusy(null)
@@ -262,7 +281,7 @@ export function EthConvertAction({ accountKey }: { accountKey: string }) {
           </ul>
           <span className="flex justify-end">
             <button type="button" className="cta" onClick={() => void approve()} disabled={busy !== null}>
-              {busy === 'signing' ? otherChainCopy.signing : otherChainCopy.approve}
+              {busy === 'signing' ? otherChainCopy.signing : busy === 'checking' ? lostCopy.busy : otherChainCopy.approve}
             </button>
           </span>
         </span>

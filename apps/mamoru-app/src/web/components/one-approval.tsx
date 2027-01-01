@@ -3,7 +3,8 @@ import { useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef, useState } from 'react'
 import { useApi } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
-import { nextPart, oneApprovalCopy, type ApprovalPart, type OneApproval, type PreparedPart } from '../lib/one-approval.ts'
+import { lostCopy, NotSent } from '../lib/lost-answer.ts'
+import { nextPart, oneApprovalCopy, sendSibling, type ApprovalPart, type OneApproval, type PreparedPart } from '../lib/one-approval.ts'
 import { errorText } from '../lib/owner-flow.ts'
 import { promptProblemOf, usePasskeyReporter } from '../lib/passkey-problem.ts'
 import { askedFor, signOwnerTx, storedCredential } from '../lib/passkey-sign.ts'
@@ -55,7 +56,7 @@ function PartBlock({ p, current }: { p: PreparedPart; current: boolean }) {
 }
 
 const label = (busy: string | null, part: ApprovalPart | null, fallback: string) =>
-  busy === 'signing' ? ethereumCopy.signing : busy === 'preparing' ? ethereumCopy.preparing : part ? oneApprovalCopy.approveOn(part) : fallback
+  busy === 'signing' ? ethereumCopy.signing : busy === 'checking' ? lostCopy.busy : busy === 'preparing' ? ethereumCopy.preparing : part ? oneApprovalCopy.approveOn(part) : fallback
 
 /**
  * Start for an account whose funds include some on Ethereum that Mamoru can take over (#311): one screen with the Base
@@ -116,7 +117,8 @@ export function EthereumApprovalAction({ accountKey }: { accountKey: string }) {
   const api = useApi()
   const qc = useQueryClient()
   const [prepared, setPrepared] = useState<EthereumSiblingToSign | null>(null)
-  const [busy, setBusy] = useState<null | 'preparing' | 'signing'>(null)
+  const preparedAt = useRef(0)
+  const [busy, setBusy] = useState<null | 'preparing' | 'signing' | 'checking'>(null)
   const [error, setError] = useState<string | null>(null)
   // otto/mamoru#587: the passkey dialog goes with this notice: unmounted, or its plan moved on.
   const { report, forget } = usePasskeyReporter()
@@ -131,6 +133,7 @@ export function EthereumApprovalAction({ accountKey }: { accountKey: string }) {
     setBusy('preparing')
     try {
       setPrepared(await api.ethereumSiblingPrepare(accountKey))
+      preparedAt.current = Date.now()
     } catch (e) {
       setError(errorText(e))
     } finally {
@@ -158,9 +161,11 @@ export function EthereumApprovalAction({ accountKey }: { accountKey: string }) {
         report({ problem, step: 'sign', retry: () => void approveRef.current() }, () => latest.current.accountKey === accountKey && latest.current.prepared === prepared)
         return
       }
-      qc.setQueryData(queryKeys.ethereumSibling(accountKey), await api.ethereumSibling(accountKey, sig))
+      const before = qc.getQueryData<EthereumSiblingView>(queryKeys.ethereumSibling(accountKey))
+      qc.setQueryData(queryKeys.ethereumSibling(accountKey), await sendSibling(api, accountKey, sig, before, preparedAt.current, () => setBusy('checking')))
       setPrepared(null)
     } catch (e) {
+      if (e instanceof NotSent) setPrepared(null)
       setError(errorText(e))
     } finally {
       setBusy(null)
@@ -179,7 +184,7 @@ export function EthereumApprovalAction({ accountKey }: { accountKey: string }) {
           </ul>
           <span className="flex justify-end">
             <button type="button" className="cta" onClick={() => void approve()} disabled={busy !== null}>
-              {busy === 'signing' ? ethereumCopy.signing : oneApprovalCopy.approveOn('ethereum')}
+              {label(busy, 'ethereum', ethereumCopy.approve)}
             </button>
           </span>
         </span>

@@ -1,6 +1,7 @@
 import type { WhatsNew } from '@mamoru/domain'
 import { useRef, useState } from 'react'
 import { leaveMonadCopy, leaveSteps, useLeaveMonad, type LeaveStep } from '../lib/leave-monad.ts'
+import { lostCopy } from '../lib/lost-answer.ts'
 import { Modal } from './ui.tsx'
 import { SignBanner, type BannerPos } from './sign-banner.tsx'
 
@@ -39,7 +40,7 @@ export function LeaveMonadFlow({ baseKey, monadKey, home, view, steps, open, set
             const sent = flow.isSent(s)
             const h = flow.held[s.kind]
             const lines = h?.tx?.summary ?? s.summary
-            const busy = sent ? leaveMonadCopy.sending : flow.signing === s.kind ? leaveMonadCopy.signing : h?.preparing ? leaveMonadCopy.preparing : null
+            const busy = sent ? leaveMonadCopy.sending : flow.signing === s.kind ? (flow.checking ? lostCopy.busy : leaveMonadCopy.signing) : h?.preparing ? leaveMonadCopy.preparing : null
             // The return home waits for the sale before it; any step waits while another one is at the passkey.
             const blocked = sent || flow.signing !== null || !!h?.preparing || (s.kind === 'return-home' && steps.some((x) => x.kind === 'monad-sell' && !flow.isDone(x)))
             return (
