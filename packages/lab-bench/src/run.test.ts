@@ -2,8 +2,9 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, test } from 'bun:test'
 import { ReasonError } from '@mamoru/domain'
+import { ENGINE_SETTINGS_TEMPLATES } from '@mamoru/policy'
 import { basesForWindow, downsampleIndices, MAX_SERIES_POINTS, runBench } from './run.ts'
-import { defaultDatasetsDir, type BenchSpec } from './spec.ts'
+import { defaultDatasetsDir, parseSpecKey, type BenchSpec } from './spec.ts'
 
 /** Slow: a real backtest. */
 const SLOW = 30_000
@@ -169,4 +170,47 @@ describe('runBench', () => {
       }
     }
   })
+})
+
+describe('v8 and v9 (otto/mamoru#623)', () => {
+  const engine = ENGINE_SETTINGS_TEMPLATES['conservador + depth 30/500/5, cap 1000']!
+  // The fixture's first sample.
+  const from = 1_790_000_000
+  const prices = [{ time: from - 86_400, price: 1.05 }, { time: from + 86_400, price: 1.0502 }]
+  const vaults = { 'vault:gtUSDCp': { prices }, 'vault:waBasUSDC': { prices } }
+  const code = (f: () => unknown) => {
+    try {
+      f()
+    } catch (e) {
+      return e instanceof ReasonError ? e.code : String(e)
+    }
+    return null
+  }
+
+  test('a run says the settings and the prices it was given, and its key names the policy', () => {
+    for (const base of ['v8', 'v9'] as const) {
+      const spec: BenchSpec = { windowId: 'fix-full', base, widthTicks: 2000, deposit: 1000 }
+      const r = runBench(spec, FIXTURE_DIR, { engine, vaults })
+      expect(r.specKey).toBe(`fix-full|${base}|2000|1000`)
+      expect(parseSpecKey(r.specKey)).toEqual(spec)
+      expect(r.policyId).toBe(`conservador-live-${base}`)
+      expect(r.engine).toEqual(engine)
+      expect(r.vaultPricesHash).toMatch(/^0x[0-9a-f]{64}$/)
+      expect(r.metrics.operations.vault_deposit).toBeGreaterThan(0)
+      // Other settings are another run.
+      expect(runBench(spec, FIXTURE_DIR, { engine: { ...engine, depth: { ...engine.depth!, shareBps: 1 } }, vaults }).resultHash).not.toBe(r.resultHash)
+    }
+  }, SLOW)
+
+  test('without the settings the spec is invalid, without the prices the data is missing', () => {
+    const spec: BenchSpec = { windowId: 'fix-full', base: 'v8', widthTicks: 2000, deposit: 1000 }
+    expect(code(() => runBench(spec, FIXTURE_DIR))).toBe('LAB_SPEC_INVALID')
+    expect(code(() => runBench(spec, FIXTURE_DIR, { engine, vaults: {} }))).toBe('LAB_DATASET_MISSING')
+  })
+
+  test('a run of a policy without vaults carries neither', () => {
+    const r = runBench({ windowId: 'fix-full', base: 'live', widthTicks: 2000, deposit: 1000 }, FIXTURE_DIR, { engine, vaults })
+    expect('engine' in r || 'vaultPricesHash' in r).toBe(false)
+    expect(r.resultHash).toBe(runBench(r.spec, FIXTURE_DIR).resultHash)
+  }, SLOW)
 })

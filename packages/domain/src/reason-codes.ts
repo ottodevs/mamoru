@@ -282,6 +282,7 @@ export const REASON_CODES = [
   'LAB_REF_UNKNOWN',
   // Agent Lab runner (008 task 5, otto/mamoru#204): the runner's own job-lifecycle and model-plane codes.
   'LAB_JOB_LEASE_LOST',
+  'LAB_COMMIT_MISMATCH',
   'LAB_JOB_TIMEOUT',
   'LAB_MODEL_UNAVAILABLE',
   // Not in spec 008's own "New reason codes" list — the daily cap this task's contract adds on top of it

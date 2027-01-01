@@ -2,7 +2,9 @@ import type { Hex } from '@mamoru/domain'
 import { marketOf, meanTickAt, realizedVolOf, thirdsOut, type CumulativePoint, type Observation, type PoolGeometryObs, type PoolGuardObs, type PoolObs, type SessionObs } from '@mamoru/decide'
 import { grantKey, hasIncrease, type PolicyVersion } from '@mamoru/policy'
 import { baseRegistry, address, entry, type RegistryName } from '@mamoru/registry'
+import { booksObs, clampBooks, holdObs } from './books.ts'
 import type { Dataset, Sample } from './types.ts'
+import { vaultObs, type VaultNow } from './vaults.ts'
 import type { World } from './world.ts'
 
 /** Gas budget of one engine userOp (verification + call + pre-verification), the figure `decide` prices a harvest with. */
@@ -20,6 +22,7 @@ const MAX_TWAP_TICK = 887_272n
 export function twapTick(ds: Dataset, poolIndex: number, i: number, windowSeconds: number): number {
   const now = ds.samples[i]!
   const cur = now.pools[poolIndex]!
+  if (cur.twap?.seconds === windowSeconds) return cur.twap.tick
   if (cur.tickCumulative === null) return cur.tick
   // The oldest sample still inside the window, or the first one before it.
   let j = i
@@ -192,8 +195,13 @@ function sessions(policy: PolicyVersion, w: World): SessionObs[] {
   return [...new Set(keys)].map((grant) => ({ grant, permissionId: ID, validUntil: FOREVER, active: true }))
 }
 
+const TOKENS = baseRegistry.entries.filter((e) => e.kind === 'token').map((e) => e.name)
+
+/** otto/mamoru#623: what a policy with vaults or a held token reads beside the samples. */
+export type Beside = { vaults: readonly VaultNow[]; holdLimits?: { perWindow: bigint; total: bigint } }
+
 /** The observation the live engine would have read at this sample, for the simulated account. */
-export function observe(ds: Dataset, i: number, w: World, policy: PolicyVersion, priorityFeeWei: bigint): Observation {
+export function observe(ds: Dataset, i: number, w: World, policy: PolicyVersion, priorityFeeWei: bigint, beside: Beside = { vaults: [] }): Observation {
   const s: Sample = ds.samples[i]!
   const pools: PoolObs[] = []
   ds.pools.forEach((name, k) => {
@@ -219,12 +227,14 @@ export function observe(ds: Dataset, i: number, w: World, policy: PolicyVersion,
   if (!eth) throw new Error(`sample ${i} (block ${s.block}) has no ${ETH_PRICE_POOL}: gas cannot be priced`)
   const weekAgo = BigInt(s.time) - 7n * 86_400n
   const recent = (w.reranges ?? []).filter((r) => r.at > weekAgo)
-  const balances: Record<RegistryName, bigint> = { ...w.balances }
-  return {
+  // Every token of the registry, zeros too, as the engine reads them: the held layer takes a missing balance for unread.
+  const balances: Record<RegistryName, bigint> = { ...Object.fromEntries(TOKENS.map((t) => [t, 0n])), ...w.balances }
+  clampBooks(w)
+  const obs: Observation = {
     chainId: ds.chainId,
     block: { number: BigInt(s.block), hash: s.hash, timestamp: BigInt(s.time) },
     safeBlock: { number: BigInt(s.block), hash: s.hash },
-    account: { address: ACCOUNT, deployed: true, nonceKey: 0n, nonce: 0n },
+    account: { address: w.account ?? ACCOUNT, deployed: true, nonceKey: 0n, nonce: 0n },
     sessions: sessions(policy, w),
     // The run assumes the gas reserve is kept topped up; what the operations cost is charged to the result.
     native: policy.gasReserveWei,
@@ -248,5 +258,12 @@ export function observe(ds: Dataset, i: number, w: World, policy: PolicyVersion,
     ...(recent.length > 0 ? { recentReranges: recent } : {}),
     ...(readsGuard(policy) ? { guard: guardOf(ds, i, policy.execution.twapWindowSeconds, { feeGrowth: !!policy.range.lazy, ...(policy.cppi ? { peakValue: w.peakValue ?? 0n } : {}), ...(policy.depegGuard && w.peg ? { peg: { tripped: w.peg.tripped, deviationBps: w.pegDeviationBps ?? null } } : {}), ...(policy.stagedExit && w.stages ? { stages: Object.fromEntries(Object.entries(w.stages).map(([b, st]) => [b, thirdsOut(st)])) } : {}) }) } : {}),
     ...(policy.geometry ? { geometry: geometryOf(ds, i, policy.execution.twapWindowSeconds) } : {}),
+    ...(beside.vaults.length ? { vaults: beside.vaults.map((v) => vaultObs(v, w.vaults?.[v.name] ?? 0n)) } : {}),
+    ...(w.exitOptIn ? { exitOptIn: true } : {}),
+    ...(w.cap ? { cap: w.cap } : {}),
+    ...(w.books ? booksObs(w.books, balances[policy.savingsAsset] ?? 0n) : {}),
   }
+  // Read last, over the rest of the observation, as the engine does.
+  const hold = w.hold && beside.holdLimits ? holdObs(w.hold, obs, policy, beside.holdLimits) : undefined
+  return hold ? { ...obs, hold } : obs
 }

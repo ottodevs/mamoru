@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { RecordedModel, submitAnswerCall, toolCall, type ChatMessage, type ModelReply, type ToolSchema } from '@mamoru/lab-agent'
 import { basePolicyOf } from '@mamoru/lab-bench'
 import { claim, publish, runJob, type AgentClaimedJob } from '../src/cli.ts'
+import { atOperatorCommit, COMMIT } from './fixtures/commit.ts'
 
 const FIXTURE_DIR = join(import.meta.dir, '../../../packages/lab-bench/src/__fixtures__')
 
@@ -42,7 +43,7 @@ type LandingState = {
   job: AgentClaimedJob | null
   claims: number
   heartbeats: number
-  published: { resultHash: string }[]
+  published: { resultHash: string; commit?: string }[]
   results: Record<string, unknown>[]
   failPublish?: boolean
 }
@@ -64,9 +65,9 @@ function fakeLandingServer(state: LandingState): ReturnType<typeof Bun.serve> {
         return Response.json({ ok: true })
       }
       if (path === '/ops/lab/runner/publish') {
-        const body = (await req.json()) as { run: { resultHash: string } }
+        const body = (await req.json()) as { run: { resultHash: string; commit?: string } }
         if (state.failPublish) return new Response('upstream down', { status: 503 })
-        state.published.push({ resultHash: body.run.resultHash })
+        state.published.push({ resultHash: body.run.resultHash, commit: body.run.commit })
         return Response.json({ ok: true, resultHash: body.run.resultHash })
       }
       if (path === '/ops/lab/runner/result') {
@@ -93,11 +94,14 @@ describe('agent job, end to end: claim -> publish runs -> result', () => {
     heartbeatMs: process.env.LAB_HEARTBEAT_INTERVAL_MS,
   }
 
+  let away: () => void
   beforeEach(() => {
+    away = atOperatorCommit()
     budgetDir = mkdtempSync(join(tmpdir(), 'lab-agent-budget-'))
   })
 
   afterEach(() => {
+    away()
     landing?.stop(true)
     modelPlane?.stop(true)
     rmSync(budgetDir, { recursive: true, force: true })
@@ -144,6 +148,7 @@ describe('agent job, end to end: claim -> publish runs -> result', () => {
     await runJob(job!)
 
     expect(state.published).toHaveLength(1)
+    expect(state.published[0]).toMatchObject({ commit: COMMIT })
     expect(state.results).toHaveLength(1)
     const posted = state.results[0]!
     expect(posted.jobId).toBe('job-1')
@@ -183,6 +188,27 @@ describe('agent job, end to end: claim -> publish runs -> result', () => {
     await runJob(job!)
     expect(state.published).toHaveLength(0)
     expect(state.results).toHaveLength(0) // left to lease expiry, never an answer citing a missing run
+  }, 15_000)
+
+  test('otto/mamoru#623: from another commit than the operator, the job says so instead of an answer', async () => {
+    const model = new RecordedModel([
+      { toolCalls: [toolCall('run_backtest', { windowId: 'fix-full', base: 'live', deposit: 1000 })] },
+      { toolCalls: [submitAnswerCall([{ type: 'caveat', md: 'corrida de prueba, sin reclamos.' }])] },
+    ])
+    modelPlane = fakeModelPlaneServer(model)
+    const state: LandingState = { job: { kind: 'agent', id: 'job-c', leaseId: 'lease-c', threadId: 'thread-c', question: '¿fix-full con live?', history: [] }, claims: 0, heartbeats: 0, published: [], results: [] }
+    landing = fakeLandingServer(state)
+    process.env.LAB_RUNNER_URL = `http://127.0.0.1:${landing.port}`
+    process.env.LAB_RUNNER_SECRET = 'agent-job-test-secret'
+    process.env.LAB_DATASETS = FIXTURE_DIR
+    process.env.MODEL_PLANE_URL = `http://127.0.0.1:${modelPlane.port}`
+    process.env.LAB_AGENT_MODELS = 'fake-alias'
+    process.env.LAB_AGENT_BUDGET_STATE = join(budgetDir, 'budget.json')
+    process.env.LAB_OPERATOR_COMMIT = 'b'.repeat(40)
+
+    await runJob((await claim())!)
+    expect(state.published).toHaveLength(0)
+    expect(state.results).toEqual([expect.objectContaining({ jobId: 'job-c', error: 'LAB_COMMIT_MISMATCH' })])
   }, 15_000)
 
   test('the daily budget guard refuses a job over the limit without running it — no publish, no model call', async () => {

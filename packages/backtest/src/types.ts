@@ -1,7 +1,9 @@
 import type { Hex, ReasonCode } from '@mamoru/domain'
-import type { GateStep, Proposal } from '@mamoru/decide'
+import type { GateStep, Observation, Proposal } from '@mamoru/decide'
 import type { RegistryName } from '@mamoru/registry'
 import type { HarvestArm, HarvestReport } from './harvest.ts'
+import type { VaultMarkets } from './vaults.ts'
+import type { World } from './world.ts'
 
 /** One pool at one block: what `pool_snapshots` stores. */
 export type PoolSample = {
@@ -12,6 +14,10 @@ export type PoolSample = {
   feeGrowthGlobal1X128: bigint
   /** Null when the pool oracle could not answer; the TWAP then falls back to the tick. */
   tickCumulative: bigint | null
+  /** otto/mamoru#623: the mean tick over `seconds` as the live engine read it at this block. It stands before the one of the samples. */
+  twap?: { tick: number; seconds: number }
+  /** otto/mamoru#623: the fee growth outside each initialized tick that was read at this block. With both ends of a range at two samples, what it earned between them is exact. */
+  outside?: Readonly<Record<number, readonly [bigint, bigint]>>
 }
 
 /** Every pool of the dataset at one block. `pools[i]` belongs to `Dataset.pools[i]`; null when that pool was not read. */
@@ -73,6 +79,20 @@ export type SimConfig = {
    * `decide` proposes nothing.
    */
   labHarvestOrder?: 'first' | 'engine'
+  /**
+   * otto/mamoru#623: every vault a bucket of the policy names, over the window: its share price, and its limits when known.
+   * A run whose policy has a vault and no price for it at some sample throws. Part of the hash when the policy has one.
+   */
+  vaults?: VaultMarkets
+  /**
+   * otto/mamoru#623, the replay of a recorded account (`lab:parity`): the state it starts from instead of `deposit` in
+   * savings (which then says what that state is worth), the samples it was reviewed at instead of `reviewEvery`, and those
+   * whose operation did not land, which the run does not execute either. `readAt`: for a harvest at a sample, the first one
+   * at which the operator knew of it (otto/mamoru#626: until then its books are without it). `landAt`: for an operation
+   * decided at a sample, the later one on whose state it executes; no review may lie between. Part of the hash when given.
+   * `onReview`: a copy of what `decide` is given at each review.
+   */
+  replay?: { seed: World; reviewAt: ReadonlySet<number>; refuseAt?: ReadonlySet<number>; readAt?: ReadonlyMap<number, number>; landAt?: ReadonlyMap<number, number>; onReview?: (i: number, obs: Observation) => void }
   /** First and last sample to replay, inclusive. Default: the whole dataset. */
   from?: number
   to?: number

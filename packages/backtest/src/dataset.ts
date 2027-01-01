@@ -18,6 +18,23 @@ export function makeDataset(chainId: number, pools: RegistryName[], samples: Sam
   return { id: datasetId({ chainId, pools, samples: sorted }), chainId, pools, samples: sorted }
 }
 
+/** The blocks on both sides of a fee counter that goes back: one of the two is the state of another block. */
+export function countersBack(samples: readonly Sample[]): number[] {
+  const out = new Set<number>()
+  // A counter wraps at 2^256: one that went back reads as an advance of more than half of that.
+  const back = (from: bigint, to: bigint) => BigInt.asIntN(256, to - from) < 0n
+  for (const [k] of (samples[0]?.pools ?? []).entries()) {
+    let last: Sample | undefined
+    for (const s of samples) {
+      const [a, b] = [last?.pools[k], s.pools[k]]
+      if (!b) continue
+      if (a && (back(a.feeGrowthGlobal0X128, b.feeGrowthGlobal0X128) || back(a.feeGrowthGlobal1X128, b.feeGrowthGlobal1X128))) out.add(last!.block).add(s.block)
+      last = s
+    }
+  }
+  return [...out].sort((a, b) => a - b)
+}
+
 type PoolJson = [sqrtPriceX96: string, tick: number, liquidity: string, feeGrowth0: string, feeGrowth1: string, tickCumulative: string | null]
 type SampleJson = { b: number; h: Hex; t: number; f: string; p: (PoolJson | null)[] }
 export type DatasetJson = { format: 'mamoru-dataset-v1'; id: Hex; chainId: number; pools: RegistryName[]; samples: SampleJson[] }

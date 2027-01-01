@@ -18,12 +18,14 @@
  * Env: LAB_RUNNER_URL (e.g. https://mamoru.lol), LAB_RUNNER_SECRET, LAB_DATASETS (default
  * ~/.local/share/mamoru-lab/datasets), MODEL_PLANE_URL (default http://127.0.0.1:3500), LAB_AGENT_MODELS
  * (comma-separated model-plane aliases, ordered — AL-30), LAB_AGENT_DAILY_BUDGET (default 30, AL-04/contract).
- * `run` and `seed` need the landing env; `once` and `ask` need neither.
+ * `run` and `seed` need the landing env; `once` and `ask` need neither. LAB_OPERATOR_COMMIT: the commit the live operator
+ * runs; without it, or from another commit, no run of a production policy is published (commit.ts).
  */
-import { ReasonError } from '@mamoru/domain'
+import { ReasonError, type ReasonCode } from '@mamoru/domain'
 import type { Answer, PriorTurn, RunResult as AgentRunResult } from '@mamoru/lab-agent'
-import { basesForWindow, defaultDatasetsDir, parseSpecKey, runBench, specKey, trainWindows, type Base, type BenchSpec, type RunResult } from '@mamoru/lab-bench'
+import { basesForWindow, defaultDatasetsDir, isBase, parseSpecKey, runBench, specKey, trainWindows, type Base, type BenchSpec, type RunResult } from '@mamoru/lab-bench'
 import { checkAndIncrementAgentBudget, LAB_AGENT_BUDGET } from './agent-budget.ts'
+import { checkout, stamped, type StampedRun } from './commit.ts'
 import { labAgentModelsFromEnv, MODEL_PLANE_DEFAULT_URL } from './model-plane-client.ts'
 import { runInWorker } from './run-in-worker.ts'
 import type { AgentWorkerPayload, AgentWorkerResult } from './run-agent-worker.ts'
@@ -127,7 +129,7 @@ async function postResult(jobId: string, leaseId: string, extra: Record<string, 
  * actually landed. Throwing makes the caller's own accounting (published/skipped/failed) the only source of truth.
  * Also used by agent jobs (CONTRACT: "before finishing, POST each produced run to /publish; runs never travel
  * inside the result" — the 1MB body cap on /result). */
-async function publish(run: RunResult): Promise<void> {
+async function publish(run: StampedRun): Promise<void> {
   const { status } = await signedPost('/ops/lab/runner/publish', { run })
   if (status < 200 || status >= 300) throw new Error(`publish ${run.specKey}: status ${status}`)
 }
@@ -143,6 +145,7 @@ function reasonCodeOf(e: unknown): string | null {
 // ---------------------------------------------------------------------------
 
 async function runBenchJob(job: BenchClaimedJob): Promise<void> {
+  const before = checkout.now()
   const outcome = await runInWorker<RunWorkerPayload, RunWorkerResult>(
     RUN_WORKER_URL,
     { spec: job.spec, datasetsDir: datasetsDir() },
@@ -163,7 +166,13 @@ async function runBenchJob(job: BenchClaimedJob): Promise<void> {
     console.error(`job ${job.id} (${specKey(job.spec)}): unexpected error, leaving it to lease expiry: ${wr.message}`)
     return
   }
-  const toPost: Outcome = wr.kind === 'run' ? { run: wr.run } : { error: wr.code }
+  let toPost: Outcome
+  try {
+    toPost = wr.kind === 'run' ? { run: stamped(wr.run, before) } : { error: wr.code }
+  } catch (e) {
+    console.error(`job ${job.id}: ${e instanceof Error ? e.message : e}`)
+    toPost = { error: reasonCodeOf(e) ?? 'LAB_COMMIT_MISMATCH' }
+  }
   await postResult(job.id, job.leaseId, toPost)
   console.log(`job ${job.id}: ${'run' in toPost ? toPost.run.specKey : toPost.error}`)
 }
@@ -190,7 +199,7 @@ function priorTurnsFromHistory(history: AgentHistoryTurn[]): PriorTurn[] {
 }
 
 /** Publish is idempotent (same hash), so a transient 5xx or network blip is retried before giving up. */
-async function publishWithRetry(r: RunResult, attempts = 3): Promise<void> {
+async function publishWithRetry(r: StampedRun, attempts = 3): Promise<void> {
   for (let i = 1; ; i++) {
     try {
       return await publish(r)
@@ -219,6 +228,8 @@ async function runAgentJobClaimed(job: AgentClaimedJob): Promise<void> {
 
   const pendingPublishes: Promise<void>[] = []
   const unpublished: string[] = []
+  let refused: string | null = null
+  const before = checkout.now()
   const outcome = await runInWorker<AgentWorkerPayload, AgentWorkerResult>(AGENT_WORKER_URL, payload, {
     heartbeat: () => heartbeat(job.id, job.leaseId),
     intervalMs: heartbeatIntervalMs(),
@@ -231,8 +242,9 @@ async function runAgentJobClaimed(job: AgentClaimedJob): Promise<void> {
     onRunsProduced: (runs) => {
       for (const r of runs as RunResult[]) {
         pendingPublishes.push(
-          publishWithRetry(r).catch((e) => {
+          Promise.resolve().then(() => publishWithRetry(stamped(r, before))).catch((e) => {
             unpublished.push(r.resultHash)
+            refused ??= reasonCodeOf(e)
             console.error(`job ${job.id}: publish ${r.resultHash} failed: ${e instanceof Error ? e.message : e}`)
           }),
         )
@@ -265,6 +277,10 @@ async function runAgentJobClaimed(job: AgentClaimedJob): Promise<void> {
 
   // Never post an answer that cites a run the store does not have: leave the job to lease expiry instead.
   const missing = wr.runHashes.filter((h) => unpublished.includes(h))
+  if (missing.length > 0 && refused) {
+    await postResult(job.id, job.leaseId, { error: refused })
+    return
+  }
   if (missing.length > 0) {
     console.error(`job ${job.id}: ${missing.length} cited run(s) not published, leaving it to lease expiry`)
     return
@@ -338,9 +354,13 @@ async function cmdSeed(): Promise<SeedSummary> {
         continue
       }
       try {
-        const run = runBench(spec, dir)
-        await publish(run)
-        console.log(`seed ${specKey(spec)}: published (${run.resultHash})`)
+        // In a worker of its own as a job is, so that its commit is known the same way.
+        const before = checkout.now()
+        const got = await runInWorker<RunWorkerPayload, RunWorkerResult>(RUN_WORKER_URL, { spec, datasetsDir: dir }, { heartbeat: async () => true, intervalMs: heartbeatIntervalMs() })
+        const wr = 'result' in got ? got.result : ({ kind: 'bug', message: 'the worker gave no result' } as const)
+        if (wr.kind !== 'run') throw wr.kind === 'reason' ? new ReasonError(wr.code as ReasonCode) : new Error(wr.message)
+        await publish(stamped(wr.run, before))
+        console.log(`seed ${specKey(spec)}: published (${wr.run.resultHash})`)
         published++
       } catch (e) {
         const code = reasonCodeOf(e)
@@ -363,7 +383,7 @@ function specFromArgs(args: string[]): BenchSpec {
   if (args.length === 1) return parseSpecKey(args[0]!)
   if (args.length === 4) {
     const [windowId, base, widthTicks, deposit] = args as [string, string, string, string]
-    if (base !== 'live' && base !== 'guard') throw new Error(`base must be live or guard, got ${base}`)
+    if (!isBase(base)) throw new Error(`unknown base ${base}`)
     return { windowId, base, widthTicks: Number(widthTicks), deposit: Number(deposit) }
   }
   throw new Error('usage: once <windowId>|<base>|<widthTicks>|<deposit>  (or: once <windowId> <base> <widthTicks> <deposit>, to dodge the shell pipe)')

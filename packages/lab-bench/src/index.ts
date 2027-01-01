@@ -4,6 +4,7 @@ export {
   DEPOSIT_MAX_USDC,
   DEPOSIT_MIN_USDC,
   defaultDatasetsDir,
+  isBase,
   manifestWindow,
   manifestWindowByDatasetId,
   parseSpecKey,
@@ -19,4 +20,4 @@ export {
   type BenchSpec,
   type ManifestWindow,
 } from './spec.ts'
-export { basesForWindow, downsampleIndices, MAX_SERIES_POINTS, runBench, type RunResult } from './run.ts'
+export { basesForWindow, downsampleIndices, MAX_SERIES_POINTS, runBench, type LiveInputs, type RunResult } from './run.ts'

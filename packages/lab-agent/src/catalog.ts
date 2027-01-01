@@ -76,7 +76,7 @@ function describeWindow(w: ManifestWindow, datasetsDir: string | undefined): str
 
 const BASE_DESCRIPTIONS = {
   live: () =>
-    `- "live" (${basePolicyOf('live').policyId}) — la política que corre hoy en producción: USDC/USDT, USDC/cbBTC y WETH/USDC a pesos objetivo 50/40/10.`,
+    `- "live" (${basePolicyOf('live').policyId}) — la v2, la primera política en producción: USDC/USDT, USDC/cbBTC y WETH/USDC a pesos objetivo 50/40/10. No es la que corren hoy las cuentas nuevas, que el Lab aún no ofrece aquí.`,
   guard: () =>
     `- "guard" (${basePolicyOf('guard').policyId}) — igual que "live", más una guarda que congela la entrada en caídas fuertes (BTC -7%, ETH -9%, o volatilidad alta).`,
 } as const

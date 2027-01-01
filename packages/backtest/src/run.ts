@@ -5,9 +5,12 @@ import { computeCaps, grantKey, policyHash, usageLimitFor, type Caps, type Grant
 import { baseRegistry, entry, type RegistryEntry, type RegistryName } from '@mamoru/registry'
 import { sqrtRatioAtTick, token0InToken1, token1InToken0 } from '@mamoru/uniswap-v3/quote'
 import { accrueVault, accrueYield, compoundedShare, divertFees, driftStep, harvestReport, heldOutside, keepInKind, labHarvest, newLedger, poolLedger, recordCollect, recordEarned, recordInterval, ruleOf, sinkOf, type HarvestLedger } from './harvest.ts'
+import { bookOp, holdDeposit, holdLimits, holdOp, keepsBooks, newBooks, newHold } from './books.ts'
+import { isLive } from './live.ts'
 import { emaTickOf, ETH_PRICE_POOL, observe, twapTick } from './observe.ts'
 import { priceAt } from './vault4626.ts'
-import type { Dataset, GasModel, Metrics, OpEntry, OpKind, PoolSample, RunResult, Sample, SessionUse, SimConfig } from './types.ts'
+import type { Dataset, GasModel, Metrics, OpEntry, OpKind, RunResult, Sample, SessionUse, SimConfig } from './types.ts'
+import { assetsOf, vaultsAt, vaultsOf, type VaultNow } from './vaults.ts'
 import { accrue, apply, inRange, newWorld, valueIn, type World } from './world.ts'
 
 export const SIM_VERSION = 'backtest-1'
@@ -50,11 +53,12 @@ export function pricer(ds: Dataset, policy: PolicyVersion): Pricer {
   }
 }
 
-function accountValue(ds: Dataset, s: Sample, w: World, price: Pricer): { total: bigint; lp: bigint; lpInRange: bigint } {
+function accountValue(ds: Dataset, s: Sample, w: World, price: Pricer, vaults: readonly VaultNow[] = []): { total: bigint; lp: bigint; lpInRange: bigint } {
   let total = 0n
   let lp = 0n
   let lpInRange = 0n
   for (const [token, amount] of Object.entries(w.balances)) total += price(s, token, amount)
+  for (const v of vaults) total += assetsOf(v, w.vaults?.[v.name] ?? 0n)
   for (const p of w.positions) {
     const ps = s.pools[ds.pools.indexOf(p.pool)]
     if (!ps) continue
@@ -78,10 +82,19 @@ function gasCost(ds: Dataset, s: Sample, kind: OpKind, gas: GasModel, savings: R
 }
 
 /** The first entry mix of every bucket, held without providing liquidity: half savings, half the other token of its pool. */
-function hodlBasket(ds: Dataset, s: Sample, policy: PolicyVersion, deposit: bigint): Record<RegistryName, bigint> {
+function hodlBasket(ds: Dataset, s: Sample, policy: PolicyVersion, money: bigint): Record<RegistryName, bigint> {
   const savings = policy.savingsAsset
   const total = BigInt(policy.buckets.reduce((n, b) => n + b.preference, 0))
   const held: Record<RegistryName, bigint> = { [savings]: 0n }
+  // otto/mamoru#623: a held token is its share of the money from the start; the buckets are of the rest.
+  let deposit = money
+  if (policy.hold) {
+    const e = entry(policy.hold.pool, baseRegistry)
+    const part = (money * BigInt(policy.hold.shareBps)) / 10_000n
+    const ps = s.pools[ds.pools.indexOf(policy.hold.pool)]!
+    held[policy.hold.token] = e.token0 === savings ? token0InToken1(part, ps.sqrtPriceX96) : token1InToken0(part, ps.sqrtPriceX96)
+    deposit -= part
+  }
   for (const b of policy.buckets) {
     const share = total === 0n ? 0n : (deposit * BigInt(b.preference)) / total
     const name = b.pools[0]
@@ -196,12 +209,19 @@ export function runBacktest(ds: Dataset, policy: PolicyVersion, config: SimConfi
   const from = config.from ?? 0
   const to = config.to ?? ds.samples.length - 1
   if (ds.samples.length === 0 || from < 0 || to >= ds.samples.length || from > to) throw new Error(`empty window ${from}..${to} over ${ds.samples.length} samples`)
-  for (const name of new Set(policy.buckets.flatMap((b) => b.pools))) if (!ds.pools.includes(name)) throw new Error(`the dataset has no ${name}, a pool of ${policy.policyId}`)
+  for (const name of new Set([...policy.buckets.flatMap((b) => b.pools), ...(policy.hold ? [policy.hold.pool] : [])])) if (!ds.pools.includes(name)) throw new Error(`the dataset has no ${name}, a pool of ${policy.policyId}`)
   const every = Math.max(1, config.reviewEvery ?? 1)
   const gas: GasModel = { ...DEFAULT_GAS, ...config.gas, unitsByKind: { ...DEFAULT_GAS.unitsByKind, ...config.gas?.unitsByKind } }
   const savings = policy.savingsAsset
   const price = pricer(ds, policy)
-  const w = newWorld(savings, config.deposit)
+  const replay = config.replay
+  // otto/mamoru#623: to the unit, as the pool settles them, for the policies production runs. The others keep the results they have.
+  const exact = replay !== undefined || isLive(policy.policyId)
+  const w: World = replay ? structuredClone(replay.seed) : newWorld(savings, config.deposit)
+  // otto/mamoru#623: vaults, the operator's books and the held layer, only for a policy that has them.
+  const vaultNames = vaultsOf(policy)
+  if (keepsBooks(policy)) w.books ??= newBooks()
+  if (policy.hold) w.hold ??= newHold()
   const series = { time: [] as number[], value: [] as bigint[], hodl: [] as bigint[] }
   const ops: OpEntry[] = []
   const reasons: Record<string, number> = {}
@@ -230,11 +250,12 @@ export function runBacktest(ds: Dataset, policy: PolicyVersion, config: SimConfi
   })
 
   // A sample that lacks a pool the policy needs, or the pool that prices gas, is a gap: the run steps over it.
-  const needed = [...new Set([...policy.buckets.flatMap((b) => b.pools), ETH_PRICE_POOL])].map((name) => ds.pools.indexOf(name))
+  const needed = [...new Set([...policy.buckets.flatMap((b) => b.pools), ...(policy.hold ? [policy.hold.pool] : []), ETH_PRICE_POOL])].map((name) => ds.pools.indexOf(name))
   const usable = (s: Sample) => needed.every((k) => k >= 0 && s.pools[k])
   const first = ds.samples.slice(from, to + 1).find(usable)
   if (!first) throw new Error(`no sample of the window has every pool of ${policy.policyId} and ${ETH_PRICE_POOL}`)
   const hodl = hodlBasket(ds, first, policy, config.deposit)
+  const limits = policy.hold ? holdLimits(policy, capUsdc) : undefined
   let prevIndex = -1
   // One session window: what the grants have used since the approval that opened it (#149).
   let winStart = first.time
@@ -264,6 +285,8 @@ export function runBacktest(ds: Dataset, policy: PolicyVersion, config: SimConfi
   if (lab && sinkOf(lab.arm)) vaultPrice(first.time)
   const engineOrderUsed = lab !== null && lab.arm.kind !== 'live' && config.labHarvestOrder === 'engine'
   let minValue: bigint | null = null
+  /** The savings side of the harvests the operator had not read yet (`replay.readAt`), and the sample at which it had: in no book until then. */
+  let unread: { at: number; amount: bigint }[] = []
 
   for (let i = from; i <= to; i++) {
     const s = ds.samples[i]!
@@ -271,6 +294,9 @@ export function runBacktest(ds: Dataset, policy: PolicyVersion, config: SimConfi
       gaps++
       continue
     }
+    const vaults = vaultsAt(config.vaults, vaultNames, s.time)
+    /** Where this sample ends: past it only when its operation landed later (`replay.landAt`). */
+    let upTo = i
     if (prevIndex >= 0) {
       const prev = ds.samples[prevIndex]!
       let stableFees = 0n
@@ -282,7 +308,7 @@ export function runBacktest(ds: Dataset, policy: PolicyVersion, config: SimConfi
         const a = prev.pools[k]
         const b = s.pools[k]
         if (!a || !b) continue
-        const f = accrue(p, a, b)
+        const f = accrue(p, a, b, replay !== undefined)
         const e = entry(p.pool, baseRegistry)
         const v = price(s, e.token0!, f.fees0) + price(s, e.token1!, f.fees1)
         fees += v
@@ -309,18 +335,21 @@ export function runBacktest(ds: Dataset, policy: PolicyVersion, config: SimConfi
       const t = topUps[nextTopUp]!
       w.balances[savings] = (w.balances[savings] ?? 0n) + t.amount
       deposited += t.amount
+      if (w.hold) holdDeposit(w.hold, policy, t.amount)
       // The benchmark receives the same money at the same time, in the same mix.
       for (const [token, amount] of Object.entries(hodlBasket(ds, s, policy, t.amount))) hodl[token] = (hodl[token] ?? 0n) + amount
     }
+    const due = replay ? replay.reviewAt.has(i) : series.time.length % every === 0
     // Lab (#101): how long each position has been out of range, and the account's peak, as the engine would track them.
-    if (policy.range.lazy) for (const p of w.positions) {
+    // The engine sees it at its reviews only (#623).
+    if (policy.range.lazy && (!replay || due)) for (const p of w.positions) {
       const ps = s.pools[ds.pools.indexOf(p.pool)]
       if (!ps) continue
-      if (inRange(ps.tick, p)) p.outSince = null
+      if (inRange(ps.tick, p) || (replay && p.liquidity === 0n)) p.outSince = null
       else p.outSince ??= s.time
     }
     if (policy.cppi) {
-      const v = accountValue(ds, s, w, price).total
+      const v = accountValue(ds, s, w, price, vaults).total
       if (w.peakValue === undefined || v > w.peakValue) w.peakValue = v
     }
     // Lab (#101 round 3): the depeg guard and the staged exits step at every sample, from the TWAP, as the engine would.
@@ -342,7 +371,11 @@ export function runBacktest(ds: Dataset, policy: PolicyVersion, config: SimConfi
       w.stages[st.bucket] = stageStep(w.stages[st.bucket], { now: s.time, price: up, high7d: st.highs[0]!.up, ema: ema === null ? null : st.sign * ema }, policy.stagedExit)
     }
     // Lab (#178): a harvest arm's own harvest takes the review's one operation; `decide` then waits for the next.
-    const obs = series.time.length % every === 0 ? observe(ds, i, w, policy, gas.priorityFeeWei) : null
+    for (const h of unread) if (h.at <= i) w.books!.savings.pending += h.amount
+    unread = unread.filter((h) => h.at > i)
+    const obs = due ? observe(ds, i, w, policy, gas.priorityFeeWei, { vaults, ...(limits ? { holdLimits: limits } : {}) }) : null
+    if (obs && unread.length) delete obs.harvested
+    if (obs) replay?.onReview?.(i, structuredClone(obs))
     if (obs && lab) driftStep(lab, obs, policy)
     // Under a Lab arm the engine's own harvest is off: a position it would harvest is shown to it without its fees, so
     // the review goes on to what it would propose next. Re-ranges and reduces still collect, as they do on chain.
@@ -380,7 +413,7 @@ export function runBacktest(ds: Dataset, policy: PolicyVersion, config: SimConfi
       // otto/mamoru#127: how often a bucket waited for depth, and how much savings sat idle at each review.
       if (d.waiting?.some((w) => w.code === 'DECIDE_WAIT_DEPTH')) depthWaits++
       const idleNow = w.balances[savings] ?? 0n
-      const totalNow = accountValue(ds, s, w, price).total
+      const totalNow = accountValue(ds, s, w, price, vaults).total
       if (totalNow > 0n) {
         idleSum += Number((idleNow * 10_000n) / totalNow)
         idleSamples++
@@ -401,7 +434,10 @@ export function runBacktest(ds: Dataset, policy: PolicyVersion, config: SimConfi
       const used = p ? (usedIn.get(p.grant) ?? 0) : 0
       const spend = p && t ? cumulativeSpend(t, p) : []
       const overCap = spend.some(([k, cap, v]) => (spentIn.get(`${p!.grant}|${k}`) ?? 0n) + v > (caps[cap] ?? 0n))
-      if (p && renewal === 'once' && s.time - first.time >= policy.session.validitySeconds) {
+      if (p && replay?.refuseAt?.has(i)) {
+        refused++
+        reasons.NOT_LANDED = (reasons.NOT_LANDED ?? 0) + 1
+      } else if (p && renewal === 'once' && s.time - first.time >= policy.session.validitySeconds) {
         refused++
         reasons.SESSION_EXPIRED = (reasons.SESSION_EXPIRED ?? 0) + 1
       } else if (p && enforce && limit !== null && used >= limit) {
@@ -411,23 +447,41 @@ export function runBacktest(ds: Dataset, policy: PolicyVersion, config: SimConfi
         refused++
         reasons.POLICY_DENIED_CUMULATIVE = (reasons.POLICY_DENIED_CUMULATIVE ?? 0) + 1
       } else if (p) {
-        const ps = s.pools[ds.pools.indexOf(p.pool)] as PoolSample
         const e = entry(p.pool, baseRegistry)
+        // A vault operation names its vault where the others name a pool, and collects no fee.
+        upTo = replay?.landAt?.get(i) ?? i
+        if (upTo < i || upTo > to) throw new Error(`an operation of sample ${i} cannot land at ${upTo}`)
+        for (let k = i + 1; k <= upTo; k++) if (replay!.reviewAt.has(k)) throw new Error(`an operation of sample ${i} lands at ${upTo}, past the review at ${k}`)
+        const on = ds.samples[upTo]!
+        if (on !== s) for (const x of w.positions) {
+          const [a, b] = [s, on].map((y) => y.pools[ds.pools.indexOf(x.pool)])
+          if (a && b) accrue(x, a, b, true)
+        }
+        const ps = on.pools[ds.pools.indexOf(p.pool)] ?? null
         // Lab (#178) compound arm: the compounded share of what a re-range or reduce takes out, booked if it goes through.
         const held = 'tokenId' in p ? w.positions.find((x) => x.tokenId === p.tokenId) : undefined
         const share = (lab?.arm.kind === 'compound' || lab?.arm.kind === 'switch') && held && (p.kind === 'rerange' || p.kind === 'reduce') ? compoundedShare(lab, held, p.kind === 'reduce' ? p.liquidity : held.liquidity, sqrtRatioAtTick(twapTick(ds, ds.pools.indexOf(p.pool), i, policy.execution.twapWindowSeconds)), savings) : null
-        const done = apply(w, p, ps, s.time, policy.execution.slippageBps)
+        const done = apply(w, p, ps, on.time, policy.execution.slippageBps, on === s ? vaults : vaultsAt(config.vaults, vaultNames, on.time), exact)
         const cost = done.ok ? gasCost(ds, s, p.kind, gas, savings) : 0n
         ops.push({
           i, block: s.block, time: s.time, kind: p.kind, pool: p.pool, grant: p.grant, code: d.code, reason: d.reason, trail: d.trail, ok: done.ok,
           ...(done.ok ? { spend: budgetSpend(p, e) } : { detail: done.detail }),
           gasCost: cost,
-          feesValue: done.ok ? price(s, e.token0!, done.fees0) + price(s, e.token1!, done.fees1) : 0n,
+          feesValue: done.ok && ps ? price(s, e.token0!, done.fees0) + price(s, e.token1!, done.fees1) : 0n,
         })
         if (done.ok) {
+          // otto/mamoru#623: an operation settles the fees of its position, and the pool drops what is under a unit.
+          if (exact && held) Object.assign(held, { rem0: 0n, rem1: 0n })
           gasSpent += cost
-          count[p.kind]++
-          if (lab && (p.kind === 'harvest' || p.kind === 'rerange' || p.kind === 'reduce')) {
+          count[p.kind] = (count[p.kind] ?? 0) + 1
+          if (w.books) bookOp(w.books, p, e, done, on.time, savings)
+          if (w.books && p.kind === 'harvest' && replay?.readAt?.has(i)) {
+            const amount = e.token0 === savings ? done.fees0 : e.token1 === savings ? done.fees1 : 0n
+            w.books.savings.pending -= amount
+            unread.push({ at: replay.readAt.get(i)!, amount })
+          }
+          if (w.hold) holdOp(w.hold, p, obs, policy, limits!)
+          if (lab && ps && (p.kind === 'harvest' || p.kind === 'rerange' || p.kind === 'reduce')) {
             // Savings arm: the fees a re-range or reduce collected go to the savings layer, not the account (#178).
             // A switch arm (#413) follows the pool's current mode; a compounded share leaves with the position either way.
             const rule = ruleOf(lab, p.pool).kind
@@ -461,7 +515,7 @@ export function runBacktest(ds: Dataset, policy: PolicyVersion, config: SimConfi
         } else discarded++
       }
     }
-    const v = accountValue(ds, s, w, price)
+    const v = accountValue(ds, s, w, price, vaults)
     const outside = lab ? heldOutside(lab, s, price) : 0n
     series.time.push(s.time)
     series.value.push(v.total + outside - gasSpent)
@@ -481,7 +535,7 @@ export function runBacktest(ds: Dataset, policy: PolicyVersion, config: SimConfi
       rangeSum += bps(v.lpInRange, v.lp)
       rangeSamples++
     }
-    prevIndex = i
+    prevIndex = i = upTo
   }
 
   const last = ds.samples[prevIndex]!
@@ -506,7 +560,7 @@ export function runBacktest(ds: Dataset, policy: PolicyVersion, config: SimConfi
   const sessions = sessionUses(policy, tally, capUsdc)
   const harvest = lab ? harvestReport(lab, w, ds, last, price, minValue!) : undefined
   const pHash = policyHash(policy)
-  const facts = { simVersion: SIM_VERSION, datasetId: ds.id, policyHash: pHash, from, to, every, gaps, enforce, renewal, refused, deposit: config.deposit, topUps, gas, end, hodlEnd, fees, gasSpent, ops: ops.map(({ trail: _t, ...o }) => o), reasons, sessions, ...(config.capUsdc === undefined ? {} : { capUsdc }), ...(refresh ? { refresh, usageRefreshes } : {}), ...(harvest ? { harvestArm: config.harvest, harvest } : {}), ...(lab && sinkOf(lab.arm) ? { vaultPrices: config.vaultPrices } : {}), ...(engineOrderUsed ? { labHarvestOrder: 'engine' } : {}) }
+  const facts = { simVersion: SIM_VERSION, datasetId: ds.id, policyHash: pHash, from, to, every, gaps, enforce, renewal, refused, deposit: config.deposit, topUps, gas, end, hodlEnd, fees, gasSpent, ops: ops.map(({ trail: _t, ...o }) => o), reasons, sessions, ...(config.capUsdc === undefined ? {} : { capUsdc }), ...(refresh ? { refresh, usageRefreshes } : {}), ...(harvest ? { harvestArm: config.harvest, harvest } : {}), ...(lab && sinkOf(lab.arm) ? { vaultPrices: config.vaultPrices } : {}), ...(engineOrderUsed ? { labHarvestOrder: 'engine' } : {}), ...(replay ? { seed: replay.seed, reviewAt: [...replay.reviewAt], refuseAt: [...(replay.refuseAt ?? [])], ...(replay.readAt ? { readAt: [...replay.readAt] } : {}), ...(replay.landAt ? { landAt: [...replay.landAt] } : {}) } : {}), ...(vaultNames.length ? { vaults: Object.fromEntries(vaultNames.map((v) => [v, config.vaults![v]])) } : {}) }
   return {
     simVersion: SIM_VERSION,
     datasetId: ds.id,

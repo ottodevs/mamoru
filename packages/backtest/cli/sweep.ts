@@ -3,6 +3,8 @@
 //   bun packages/backtest/cli/sweep.ts --split all                       TRAIN and TEST, reported apart
 //   bun packages/backtest/cli/sweep.ts --set range.cooldownSeconds=3600 --name cd1h      variant + the unchanged baseline
 //   bun packages/backtest/cli/sweep.ts --variants my-variants.json       [{ "name", "policy", "overrides", "engine" }, ...] (engine: the /ops engine settings, e.g. rerange maxPerWeek, guard)
+//   bun packages/backtest/cli/sweep.ts --policy conservador-live-v8 --engine settings.json --vault-prices prices.json
+//                                                                        v8 or v9, under the /ops engine settings in the file; both go in the report
 // Options: --policy <id> (conservador-live-v2), --windows a,b, --deposits 1000,100000, --jobs N, --out <dir>,
 // --no-baseline, --start-offset <minutes> (every window starts that much later; its end stays). Tune on TRAIN; run TEST once per candidate, to judge it. Same inputs give the same files.
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -14,9 +16,10 @@ import { policyHash } from '@mamoru/policy'
 import { decodeDataset, makeDataset, type DatasetJson } from '../src/dataset.ts'
 import { runBacktest, SIM_VERSION } from '../src/run.ts'
 import { aggregate, cellMetrics, decimalsOf, markdown, overridesFromAssignments, policyOf, sortCells, type Cell, type Variant } from '../src/sweep.ts'
+import { readVaultPrices, vaultPriceGap, vaultPricesHash, vaultsOf } from '../src/vaults.ts'
 import { datasetsDir, LAB_WINDOWS, labWindow, windowBlocks } from '../src/windows.ts'
 
-type Job = { window: string; variants: Variant[]; deposits: number[]; offsetMinutes: number }
+type Job = { window: string; variants: Variant[]; deposits: number[]; offsetMinutes: number; vaultPrices?: string }
 
 const argv = process.argv.slice(2)
 const has = (name: string) => argv.includes(`--${name}`)
@@ -41,19 +44,22 @@ function runJob(job: Job): Cell[] {
   if (from < 0 || to < from) throw new Error(`${w.file} has no sample in blocks ${fromBlock}..${toBlock}`)
   // Cut, not just bounded: TWAP and guard history must not read a sample of the window next door.
   const own = from === 0 && to === ds.samples.length - 1 ? ds : makeDataset(ds.chainId, ds.pools, ds.samples.slice(from, to + 1))
+  const vaults = job.vaultPrices === undefined ? undefined : readVaultPrices(readFileSync(job.vaultPrices, 'utf8'))
   const cells: Cell[] = []
   for (const v of job.variants) {
     const policy = policyOf(v)
     const head = { window: w.id, split: w.split, regime: w.regime, variant: v.name, policyId: policy.policyId }
     const missing = [...new Set(policy.buckets.flatMap((b) => b.pools))].filter((p) => !own.samples.some((s) => s.pools[own.pools.indexOf(p)]))
+    // A window from before a vault existed has no price of it: said as such, never run without the vault's growth.
+    const gap = vaultPriceGap(vaults, vaultsOf(policy), own.samples.map((s) => s.time))
     for (const deposit of job.deposits) {
-      if (missing.length > 0) {
-        cells.push({ ...head, deposit, status: 'skipped', reason: `no data for ${missing.join(', ')}` })
+      if (missing.length > 0 || gap) {
+        cells.push({ ...head, deposit, status: 'skipped', reason: gap ?? `no data for ${missing.join(', ')}` })
         continue
       }
       const unit = 10n ** BigInt(decimalsOf(policy))
       // Cents of the savings asset, as cli/run.ts takes a deposit.
-      const r = runBacktest(own, policy, { deposit: (BigInt(Math.round(deposit * 100)) * unit) / 100n, reviewEvery: 1, sessions: 'enforce', sessionRenewal: 'renewed', ...(v.harvest ? { harvest: v.harvest } : {}) })
+      const r = runBacktest(own, policy, { deposit: (BigInt(Math.round(deposit * 100)) * unit) / 100n, reviewEvery: 1, sessions: 'enforce', sessionRenewal: 'renewed', ...(v.harvest ? { harvest: v.harvest } : {}), ...(vaults ? { vaults } : {}) })
       cells.push({ ...head, deposit, status: 'ok', metrics: cellMetrics(r, decimalsOf(policy)) })
     }
   }
@@ -73,12 +79,17 @@ async function main(): Promise<void> {
   else {
     const policy = arg('policy', 'conservador-live-v2')
     const sets = all('set')
-    variants = sets.length === 0 ? [{ name: policy, policy }] : [{ name: arg('name', 'variant'), policy, overrides: overridesFromAssignments(sets) }]
-    if (sets.length > 0 && !has('no-baseline')) variants.unshift({ name: 'baseline', policy })
+    const engine = has('engine') ? { engine: JSON.parse(readFileSync(arg('engine'), 'utf8')) as Variant['engine'] } : {}
+    variants = sets.length === 0 ? [{ name: policy, policy, ...engine }] : [{ name: arg('name', 'variant'), policy, overrides: overridesFromAssignments(sets), ...engine }]
+    if (sets.length > 0 && !has('no-baseline')) variants.unshift({ name: 'baseline', policy, ...engine })
   }
   const names = new Set(variants.map((v) => v.name))
   if (names.size !== variants.length) throw new Error('two variants share a name')
   for (const v of variants) policyOf(v) // refuses an unknown policy or parameter before any work starts
+  const vaultPrices = has('vault-prices') ? arg('vault-prices') : undefined
+  const prices = vaultPrices === undefined ? undefined : readVaultPrices(readFileSync(vaultPrices, 'utf8'))
+  const unpriced = [...new Set(variants.flatMap((v) => vaultsOf(policyOf(v))))].filter((x) => !prices?.[x])
+  if (unpriced.length > 0) throw new Error(`no share price of ${unpriced.join(', ')}: give --vault-prices (cli/vault-prices.ts reads them)`)
 
   // --windows picks windows by id; the report's split is then the one they belong to, never a label they do not have.
   const picked = has('windows') ? arg('windows').split(',').map(labWindow) : null
@@ -98,7 +109,7 @@ async function main(): Promise<void> {
   if (windows.some((w) => w.split === 'test')) console.error('TEST windows included: judge a candidate on them, do not tune on them.')
 
   const started = performance.now()
-  const queue: Job[] = windows.map((w) => ({ window: w.id, variants, deposits, offsetMinutes }))
+  const queue: Job[] = windows.map((w) => ({ window: w.id, variants, deposits, offsetMinutes, ...(vaultPrices === undefined ? {} : { vaultPrices }) }))
   const cells: Cell[] = []
   async function worker(): Promise<void> {
     for (let job = queue.shift(); job; job = queue.shift()) {
@@ -120,6 +131,7 @@ async function main(): Promise<void> {
     ...(offsetMinutes > 0 ? { startOffsetMinutes: offsetMinutes } : {}),
     deposits,
     variants: variants.map((v) => ({ ...v, policyId: policyOf(v).policyId, policyHash: policyHash(policyOf(v)) })),
+    ...(prices ? { vaultPricesHash: vaultPricesHash(prices) } : {}),
     windows: windows.map((w) => w.id),
     cells: sorted,
     aggregates: aggs,

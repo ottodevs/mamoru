@@ -3,7 +3,7 @@
 //   bun packages/backtest/cli/windows.ts backfill apr2025 may2025      (one after the other; resumes from the cache)
 //   bun packages/backtest/cli/windows.ts manifest                      (writes <datasets>/manifest.json and .md)
 // A long backfill runs as a user unit and is polled, not held in a terminal:
-//   systemd-run --user --unit=mamoru-lab-backfill --collect -p WorkingDirectory=$PWD bun packages/backtest/cli/windows.ts backfill apr2025
+//   systemd-run --user --unit=mamoru-lab-backfill --collect -E BACKFILL_RPC_URL -p WorkingDirectory=$PWD bun packages/backtest/cli/windows.ts backfill apr2025
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { decodeDataset, type DatasetJson } from '../src/dataset.ts'

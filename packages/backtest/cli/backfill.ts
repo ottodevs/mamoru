@@ -1,16 +1,17 @@
 // Builds a dataset file from an archive node: every registry pool at one block every `--step` blocks.
-//   bun packages/backtest/cli/backfill.ts --days 30 --step 150 --out .local/base-30d.json
+//   BACKFILL_RPC_URL=<archive node>[,<another>] bun packages/backtest/cli/backfill.ts --days 30 --step 150 --out .local/base-30d.json
 // The Lab windows (src/windows.ts) are built with `bun packages/backtest/cli/windows.ts backfill <id>`.
 // One Multicall3 eth_call and one eth_getBlockByNumber per sample. Samples already fetched are kept in a cache next
-// to the output, so an interrupted run resumes. Never uses the operator's RPC key: BACKFILL_RPC_URL takes one or
-// more archive endpoints separated by commas; requests rotate over them and a throttled one is skipped for a while.
+// to the output, so an interrupted run resumes. Requests rotate over the endpoints and one that fails is skipped for a
+// minute. Without BACKFILL_RPC_URL it stops (archive.ts).
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { createPublicClient, http, parseAbi, type Hex, type PublicClient } from 'viem'
 import { base } from 'viem/chains'
 import { BASE_CHAIN } from '@mamoru/domain'
 import { baseRegistry } from '@mamoru/registry'
-import { encodeDataset, makeDataset } from '../src/dataset.ts'
+import { countersBack, encodeDataset, makeDataset } from '../src/dataset.ts'
+import { archiveUrls, quietErrors, redact } from './archive.ts'
 import type { PoolSample, Sample } from '../src/types.ts'
 
 const poolAbi = parseAbi([
@@ -48,31 +49,14 @@ async function readSample(client: PublicClient, block: bigint): Promise<Sample> 
   return { block: Number(b.number), hash: b.hash as Hex, time: Number(b.timestamp), baseFeeWei: b.baseFeePerGas ?? 0n, pools }
 }
 
-/** First line of an error with every URL removed: an endpoint URL can carry a key. */
-function redact(err: unknown): string {
-  return String((err as Error)?.message ?? err).split('\n')[0]!.replace(/https?:\/\/\S+/g, '<url>')
-}
-process.on('uncaughtException', (err) => {
-  console.error(redact(err))
-  process.exit(1)
-})
-process.on('unhandledRejection', (err) => {
-  console.error(redact(err))
-  process.exit(1)
-})
+quietErrors()
 
 const big = (_k: string, v: unknown) => (typeof v === 'bigint' ? `${v}n` : v)
 const unbig = (_k: string, v: unknown) => (typeof v === 'string' && /^-?\d+n$/.test(v) ? BigInt(v.slice(0, -1)) : v)
 
 const out = arg('out')
 const step = BigInt(arg('step', '150'))
-// Public archive endpoints that answered historical eth_call on 2026-10-02 (base-public.nodies.app on 2026-10-16). All
-// of them throttle by source address. base.drpc.org and mainnet.base.org also serve archive state but are the live
-// operator's fallbacks: a backfill from the operator's host would starve it, so they are not defaults. Tried on
-// 2026-10-16 and left out: meowrpc (throttles after a few calls), pokt.nodies and zan (fail every historical
-// multicall), publicnode, 1rpc, blockpi and bloxroute (pruned or keyed archive).
-const DEFAULT_URLS = 'https://base-mainnet.public.blastapi.io,https://base.gateway.tenderly.co,https://gateway.tenderly.co/public/base,https://base-public.nodies.app'
-const urls = (process.env.BACKFILL_RPC_URL ?? DEFAULT_URLS).split(',').map((u) => u.trim()).filter(Boolean)
+const urls = archiveUrls()
 // Public endpoints throttle by source address: more than a few requests at once only gets the address rested.
 const concurrency = Math.max(1, Math.min(8, Number(arg('concurrency', '4')) || 4))
 const endpoints = urls.map((url) => ({ host: new URL(url).host, restUntil: 0, client: createPublicClient({ chain: base, transport: http(url, { retryCount: 0, timeout: 20_000 }) }) as PublicClient }))
@@ -105,8 +89,11 @@ const head = (await onAny((c) => c.getBlock({ blockTag: 'safe' }))).number
 const perDay = (86_400 * 1000) / BASE_CHAIN.blockTimeMs
 const to = process.argv.includes('--to-block') ? BigInt(arg('to-block')) : head - (head % step)
 const from = process.argv.includes('--from-block') ? BigInt(arg('from-block')) : to - BigInt(Math.round(Number(arg('days', '7')) * perDay))
-const blocks: bigint[] = []
-for (let b = from - (from % step); b <= to; b += step) blocks.push(b)
+const at = new Set<bigint>()
+for (let b = from - (from % step); b <= to; b += step) at.add(b)
+// otto/mamoru#623: single blocks to read as well, one a line (`lab:parity --blocks`); outside the range they are left out.
+if (process.argv.includes('--blocks')) for (const l of readFileSync(arg('blocks'), 'utf8').split('\n')) if (l && BigInt(l) >= from && BigInt(l) <= to) at.add(BigInt(l))
+const blocks = [...at].sort((a, b) => (a < b ? -1 : 1))
 
 mkdirSync(dirname(out), { recursive: true })
 const cache = `${out}.cache.jsonl`
@@ -162,9 +149,21 @@ async function worker(): Promise<void> {
     if (++done % 250 === 0) console.log(`${done} fetched, ${failed} failed, ${Math.round((Date.now() - started) / 1000)} s`)
   }
 }
+const collected = () => blocks.flatMap((b) => have.get(Number(b)) ?? [])
 await Promise.all(Array.from({ length: concurrency }, worker))
+// otto/mamoru#623: an archive node can answer a block with the state of a later one (QuickNode, 36 of 7,537 blocks on 29 Dec
+// 2026). A fee counter never goes back, so where one does, both blocks are read again: which of the two is wrong is not known.
+for (let round = 0; ; round++) {
+  const back = countersBack(collected())
+  if (!back.length) break
+  if (round === 10) throw new Error(`a fee counter still goes back at ${back.length} blocks after ${round} more reads, first at ${back[0]}: read from another archive node`)
+  console.log(`a fee counter goes back at ${back.length} blocks: read again`)
+  for (const b of back) have.delete(b)
+  todo.push(...back.map(BigInt))
+  await Promise.all(Array.from({ length: concurrency }, worker))
+}
 
-const samples = blocks.flatMap((b) => have.get(Number(b)) ?? [])
+const samples = collected()
 const ds = makeDataset(base.id, POOLS.map((e) => e.name), samples)
 writeFileSync(out, JSON.stringify(encodeDataset(ds)))
 console.log(`${out}: ${ds.samples.length} samples, ${failed} blocks failed, id ${ds.id}`)

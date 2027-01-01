@@ -2,6 +2,8 @@ import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { specKey, type RunResult } from '@mamoru/lab-bench'
 import { cmdSeed, publish, seedExitCode } from '../src/cli.ts'
+import { stamped } from '../src/commit.ts'
+import { atOperatorCommit, COMMIT } from './fixtures/commit.ts'
 
 /** A seed run over every TRAIN window of the fixture manifest, against a local mock. */
 const SLOW = 90_000
@@ -18,10 +20,13 @@ const FIXTURE_DIR = join(import.meta.dir, '../../../packages/lab-bench/src/__fix
 describe('publish / cmdSeed (review of #117 P2: publish must throw on non-2xx; seed counts failures and exits non-zero)', () => {
   let server: ReturnType<typeof Bun.serve>
   let publishedKeys: string[]
+  let commits: unknown[] = []
+  let away: () => void
   let failSpecKey: string | null
   const PREVIOUS_ENV = { url: process.env.LAB_RUNNER_URL, secret: process.env.LAB_RUNNER_SECRET, datasets: process.env.LAB_DATASETS }
 
   beforeAll(() => {
+    away = atOperatorCommit()
     publishedKeys = []
     failSpecKey = null
     server = Bun.serve({
@@ -31,6 +36,7 @@ describe('publish / cmdSeed (review of #117 P2: publish must throw on non-2xx; s
         const body = (await req.json()) as { run: RunResult }
         if (body.run.specKey === failSpecKey) return new Response('simulated failure', { status: 500 })
         publishedKeys.push(body.run.specKey)
+        commits.push((body.run as { commit?: string }).commit)
         return Response.json({ ok: true })
       },
     })
@@ -40,6 +46,7 @@ describe('publish / cmdSeed (review of #117 P2: publish must throw on non-2xx; s
   })
 
   afterAll(() => {
+    away()
     server.stop(true)
     if (PREVIOUS_ENV.url === undefined) delete process.env.LAB_RUNNER_URL
     else process.env.LAB_RUNNER_URL = PREVIOUS_ENV.url
@@ -52,15 +59,27 @@ describe('publish / cmdSeed (review of #117 P2: publish must throw on non-2xx; s
   test('publish resolves on 200 and the body actually lands on the mock', async () => {
     publishedKeys = []
     failSpecKey = null
-    const run = { specKey: 'ok|live|2000|1000' } as unknown as RunResult
-    await expect(publish(run)).resolves.toBeUndefined()
+    const run = { specKey: 'ok|live|2000|1000', spec: { base: 'live' } } as unknown as RunResult
+    await expect(publish(stamped(run, COMMIT))).resolves.toBeUndefined()
     expect(publishedKeys).toEqual(['ok|live|2000|1000'])
+    expect(commits).toEqual([COMMIT])
   })
 
+  test('otto/mamoru#623: from another commit than the operator, only the runs of no production policy are published', async () => {
+    publishedKeys = []
+    process.env.LAB_OPERATOR_COMMIT = 'b'.repeat(40)
+    try {
+      expect(await cmdSeed()).toEqual({ published: 1, skipped: 3, failed: 2 })
+      expect(publishedKeys).toEqual([specKey({ windowId: 'fix-full', base: 'guard', widthTicks: 2000, deposit: 1000 })])
+    } finally {
+      process.env.LAB_OPERATOR_COMMIT = COMMIT
+    }
+  }, SLOW)
+
   test('publish throws on a non-2xx status, with the status in the message — it no longer just logs and returns', async () => {
-    const run = { specKey: 'bad|live|2000|1000' } as unknown as RunResult
+    const run = { specKey: 'bad|live|2000|1000', spec: { base: 'live' } } as unknown as RunResult
     failSpecKey = 'bad|live|2000|1000'
-    await expect(publish(run)).rejects.toThrow(/status 500/)
+    await expect(publish(stamped(run, COMMIT))).rejects.toThrow(/status 500/)
     failSpecKey = null
   })
 
