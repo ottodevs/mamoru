@@ -99,8 +99,9 @@ export const endKnown = (e: Pick<WatchedRecovery, 'endedAt' | 'foundAt'>): numbe
 /** That a block is from after an entry's end was found, and not one that a provider that is behind still shows. `time`: unix seconds. */
 export const afterEnd = (e: Pick<WatchedRecovery, 'endedAt' | 'foundAt'>, time: number): boolean => time * 1000 > endKnown(e)
 
-/** That a read shows again a request whose end was told and is not for good: a reorganisation can have taken that end. */
-export const backAgain = (e: WatchedRecovery, r: Extract<GuardianRead, { kind: 'safe' }>, time: number): boolean => !e.final && waitsStill(e, r) && r.recoveryNonce <= BigInt(e.recoveryNonce) && afterEnd(e, time)
+/** That a read shows again, on its own module, a request whose end was told and is not for good: a reorganisation can have taken that end. The same request on another module is another one. */
+export const backAgain = (e: WatchedRecovery, r: Extract<GuardianRead, { kind: 'safe' }>, time: number): boolean =>
+  !e.final && isAddressEqual(watchedModule(e), r.module) && waitsStill(e, r) && r.recoveryNonce <= BigInt(e.recoveryNonce) && afterEnd(e, time)
 
 /** How many denied ends are kept of one request, so that a search goes on past them. */
 export const RECOVERY_DENIED_KEPT = 50

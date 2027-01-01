@@ -1933,6 +1933,27 @@ describe('Operator.tickRecoveryWatchEthereum (#652)', () => {
     expect(await on([later, later], { fork: 'a', head: block(90) }, 80n)).toEqual(stays)
   })
 
+  test('the same request as one that ended, and on another module, is a new one (#642): by one provider alone nothing of it is kept, and by two it is', async () => {
+    for (const [status, events] of [['cancelled', [event('RecoveryCanceled', 77, { wallet: SAFE2 })]], ['ended', []]] as const) {
+      const on = async (others: Said): Promise<unknown[]> => {
+        const w = among([real, real, real])
+        await w.pass()
+        for (const i of [0, 1, 2]) w.says(i, { request: undefined, final: 60n, events: [...events] })
+        await w.pass(at(5))
+        expect([w.entry().status, w.entry().final ?? false] as unknown[]).toEqual([status, false])
+        for (const i of [0, 1, 2]) {
+          w.says(i, i === 1 ? { ...real, on: FOURTEEN, events: [] } : others)
+          w.there[i]!.setBatch({ on: FOURTEEN })
+        }
+        const told = [await w.pass(at(10)), await w.pass(at(15)), await w.pass(at(20))].flat()
+        return [told.filter((l) => l.includes('new owners')).length, w.home.state.accounts['acct-0002-recovery']!.recoveryWatchElsewhere![1]!.recoveryWatch!.map((e) => [e.module, e.status])]
+      }
+      const was = [RECOVERY_MODULE, status]
+      expect(await on(silent)).toEqual([0, [was]])
+      expect(await on({ ...real, on: FOURTEEN })).toEqual([1, [was, [FOURTEEN, 'pending']]])
+    }
+  })
+
   test('what the others say of a known one (#642): with another nonce it waits, another request is not it, and no Safe there says nothing', async () => {
     const says: [Said, 'pending' | 'ended'][] = [
       [{ moduleNonce: 2n }, 'pending'],
