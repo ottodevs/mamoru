@@ -31,6 +31,7 @@ import { anvilBinary, assertNoKeyInArgv, sanitizedEnv } from '../../../packages/
 import { startForkProxy } from '../../../packages/scenarios/proxy/index.ts'
 import { Lab } from '../../../packages/scenarios/fixtures/lab.ts'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
+import { acrossQuotes } from './across-quotes.ts'
 import { ACROSS_SPOKE_POOL, BASE_USDC, BridgeOut, L1_BUNDLER_TIMEOUT_MS, L1_HANDLE_OPS_GAS, L1_USDC, type Fetch } from '../src/bridge-out.ts'
 import { startLiveBundler, type LiveBundler } from '../src/bundler.ts'
 import { burnMatches, FINALITY_STANDARD, MESSAGE_TRANSMITTER_V2, messageTransmitterV2Abi } from '../src/cctp.ts'
@@ -285,11 +286,11 @@ try {
 
   let statusAnswer = { status: 'pending' } as { status: string; fillTx?: string }
   let attestation: { message: Hex; attestation: Hex } | null = null
-  const fetcher: Fetch = (url, init) => {
+  const fetcher: Fetch = acrossQuotes((url, init) => {
     if (url.includes('/deposit/status')) return Promise.resolve(Response.json(statusAnswer))
     if (url.includes('/v2/messages/')) return Promise.resolve(attestation ? Response.json({ messages: [{ status: 'complete', ...attestation }] }) : Response.json({ error: 'Message not found' }, { status: 404 }))
     return fetch(url, init)
-  }
+  })
   /** otto/mamoru#613: the home's owners, which BridgeOut asks for while the Safe on Ethereum is not deployed: the creation ones here. */
   const withHome = (b: BridgeOut) => {
     b.homeOwnersNow = async (c) => c.owners as Address[]

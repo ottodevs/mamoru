@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
-import { TransactionNotFoundError, TransactionReceiptNotFoundError } from 'viem'
-import { ACROSS_SPOKE_POOL, BridgeOut, bridgeOutRelayerNeed, RELAYER_DEMAND_MS, checkQuote, DAILY_BUDGET_WEI, DEPLOY_GAS, EXEC_GAS, L1_HANDLE_OPS_GAS, MAX_FEE_BPS, MAX_GAS_PRICE_WEI, type AcrossQuote, type BaseMinter } from '../src/bridge-out.ts'
+import { decodeFunctionData, encodeAbiParameters, encodeEventTopics, TransactionNotFoundError, TransactionReceiptNotFoundError } from 'viem'
+import { ACROSS_SPOKE_POOL, dropsExclusivity, MAX_FILL_DEADLINE_SEC, BASE_USDC, bridgeCalls, BridgeOut, bridgeOutRelayerNeed, depositIdFrom, L1_USDC, MAX_EXCLUSIVITY_SEC, spokePoolAbi, RELAYER_DEMAND_MS, checkQuote, DAILY_BUDGET_WEI, DEPLOY_GAS, EXEC_GAS, L1_HANDLE_OPS_GAS, MAX_FEE_BPS, MAX_GAS_PRICE_WEI, type AcrossQuote, type BaseMinter } from '../src/bridge-out.ts'
 import { HttpError } from '../src/operator.ts'
 
 const NOW = 1_800_000_000
@@ -40,14 +40,99 @@ describe('bridge-out quote check (#133)', () => {
     expect(refused(good({ outputAmount: String(AMOUNT + 1n), totalRelayFee: { total: '-1' } }))).toContain('out of range')
   })
 
-  test('an exclusive relayer may hold the fill for minutes, not until the deadline', () => {
-    const relayer = '0xFD03AbCAdaF3F930fA4E37Eb2f6ea3A44a41b7F0'
-    expect(refused(good({ exclusiveRelayer: relayer, exclusivityDeadline: NOW + 208 }))).toBe('accepted')
-    expect(refused(good({ exclusiveRelayer: relayer, exclusivityDeadline: 120 }))).toBe('accepted')
-    expect(refused(good({ exclusiveRelayer: relayer, exclusivityDeadline: NOW + 4 * 3600 }))).toContain('exclusivity too long')
-    expect(refused(good({ exclusiveRelayer: relayer, exclusivityDeadline: 3600 }))).toContain('exclusivity too long')
-    expect(refused(good({ exclusivityDeadline: 60 }))).toContain('exclusivity without a relayer')
+  test('an exclusive relayer may hold the fill for minutes; anything else in the exclusivity is dropped, not refused (#684)', () => {
+    const relayer = '0xFD03AbCAdaF3F930fA4E37Eb2f6ea3A44a41b7F0' as const
+    const none = { exclusiveRelayer: '0x0000000000000000000000000000000000000000', exclusivityDeadline: 0 } as const
+    const built = (over: Partial<AcrossQuote>) => {
+      const d = checkQuote(good(over), AMOUNT, NOW)
+      return { exclusiveRelayer: d.exclusiveRelayer, exclusivityDeadline: d.exclusivityDeadline }
+    }
+    // kept: a timestamp a few minutes away, before the fill deadline
+    expect(built({ exclusiveRelayer: relayer, exclusivityDeadline: NOW + 208 })).toEqual({ exclusiveRelayer: relayer, exclusivityDeadline: NOW + 208 })
+    expect(built({ exclusiveRelayer: relayer, exclusivityDeadline: NOW + MAX_EXCLUSIVITY_SEC })).toEqual({ exclusiveRelayer: relayer, exclusivityDeadline: NOW + MAX_EXCLUSIVITY_SEC })
+    // dropped, the deposit goes out with no relayer and no exclusivity: a long timestamp, a long offset, an offset at all (the event would not match it),
+    // as long as the fill deadline, later than it, and a value with no relayer (depositV3 reverts on that)
+    expect(built({ exclusiveRelayer: relayer, exclusivityDeadline: NOW + 4 * 3600 })).toEqual(none)
+    expect(built({ exclusiveRelayer: relayer, exclusivityDeadline: NOW + MAX_EXCLUSIVITY_SEC + 1 })).toEqual(none)
+    expect(built({ exclusiveRelayer: relayer, exclusivityDeadline: 3600 })).toEqual(none)
+    expect(built({ exclusiveRelayer: relayer, exclusivityDeadline: 120 })).toEqual(none)
+    expect(built({ exclusiveRelayer: relayer, exclusivityDeadline: 31_536_000 })).toEqual(none)
+    expect(built({ exclusiveRelayer: relayer, exclusivityDeadline: NOW + 4 * 3600 - 1, fillDeadline: String(NOW + 4 * 3600) })).toEqual(none)
+    expect(built({ exclusiveRelayer: relayer, exclusivityDeadline: NOW + 4 * 3600 })).toEqual(none)
+    expect(built({ exclusiveRelayer: relayer, exclusivityDeadline: NOW + 1800 + 5, fillDeadline: String(NOW + 1800 + 5) })).toEqual(none) // as long as the fill deadline
+    expect(built({ exclusivityDeadline: 60 })).toEqual(none)
+    expect(built({ exclusivityDeadline: NOW + 100 })).toEqual(none)
+    expect(built({ exclusiveRelayer: relayer, exclusivityDeadline: 0 })).toEqual(none)
+    // a timestamp that is already past (what the contract reads as one: above a year of seconds) binds nobody: dropped
+    expect(built({ exclusiveRelayer: relayer, exclusivityDeadline: 500_000_000 })).toEqual(none)
     expect(refused(good({ fillDeadline: String(NOW + 3 * 86_400) }))).toContain('fill deadline too far')
+  })
+
+  test('a quote whose exclusivity is long still meets every other limit (#684)', () => {
+    const relayer = '0xFD03AbCAdaF3F930fA4E37Eb2f6ea3A44a41b7F0' as const
+    const long = { exclusiveRelayer: relayer, exclusivityDeadline: NOW + 4 * 3600 }
+    expect(refused(good({ ...long }))).toBe('accepted')
+    expect(refused(good({ ...long, totalRelayFee: { total: '1' } }))).toContain('fee does not match')
+    const over = (AMOUNT * (MAX_FEE_BPS + 1n)) / 10_000n
+    expect(refused(good({ ...long, outputAmount: String(AMOUNT - over), totalRelayFee: { total: String(over) } }))).toContain('fee too high')
+    expect(refused(good({ ...long, outputAmount: String(AMOUNT + 1n), totalRelayFee: { total: '-1' } }))).toContain('out of range')
+    expect(refused(good({ ...long, timestamp: String(NOW - 3600) }))).toContain('stale')
+    expect(refused(good({ ...long, fillDeadline: String(NOW + 60) }))).toContain('fill deadline too close')
+    expect(refused(good({ ...long, fillDeadline: String(NOW + 3 * 86_400) }))).toContain('fill deadline too far')
+    expect(refused(good({ ...long, spokePoolAddress: '0x000000000000000000000000000000000000dEaD' }))).toContain('unexpected contract')
+    expect(refused(good({ ...long, isAmountTooLow: true }))).toStartWith('BRIDGE_AMOUNT_TOO_LOW')
+    expect(refused(good({ ...long, exclusivityDeadline: Number.NaN }))).toContain('malformed')
+  })
+
+  test('the deposit with no relayer and no exclusivity is what the SpokePool gets, and its event comes back as signed (#684)', () => {
+    const relayer = '0xFD03AbCAdaF3F930fA4E37Eb2f6ea3A44a41b7F0' as const
+    const d = checkQuote(good({ exclusiveRelayer: relayer, exclusivityDeadline: NOW + 4 * 3600 }), AMOUNT, NOW)
+    const safe = '0x5a7e00000000000000000000000000000000003C' as const
+    const call = bridgeCalls(safe, d)[1]!
+    const { args } = decodeFunctionData({ abi: spokePoolAbi, data: call.data }) as unknown as { args: readonly unknown[] }
+    expect(args[7]).toBe('0x0000000000000000000000000000000000000000') // exclusiveRelayer
+    expect(args[10]).toBe(0) // exclusivityParameter
+    const word = (a: string) => `0x${a.slice(2).toLowerCase().padStart(64, '0')}` as const
+    const ev = spokePoolAbi.find((x) => x.type === 'event' && x.name === 'FundsDeposited') as unknown as { inputs: { name: string; type: string; indexed?: boolean }[] }
+    const event = (relayerWord: string) => {
+      const values: Record<string, unknown> = { inputToken: word(L1_USDC), outputToken: word(BASE_USDC), inputAmount: d.amount, outputAmount: d.outputAmount, quoteTimestamp: d.quoteTimestamp, fillDeadline: d.fillDeadline, exclusivityDeadline: 0, depositor: word(safe), recipient: word(safe), exclusiveRelayer: relayerWord, message: '0x' }
+      const plain = ev.inputs.filter((i) => !i.indexed)
+      return {
+        address: ACROSS_SPOKE_POOL,
+        topics: encodeEventTopics({ abi: spokePoolAbi, eventName: 'FundsDeposited', args: { destinationChainId: 8453n, depositId: 7n, depositor: word(safe) } }),
+        data: encodeAbiParameters(plain as never, plain.map((i) => values[i.name]) as never),
+      }
+    }
+    expect(depositIdFrom({ logs: [event(word('0x0000000000000000000000000000000000000000')) as never] }, safe, d)).toBe('7')
+    // the same event with the relayer the quote named is not the deposit that was signed
+    expect(depositIdFrom({ logs: [event(word(relayer)) as never] }, safe, d)).toBeNull()
+  })
+
+  test('a quote dated ahead of now is refused, even by a second; the age limit holds on the other side (#684)', () => {
+    // depositV3 reverts when the block's time is before the quote's timestamp
+    expect(refused(good({ timestamp: String(NOW) }))).toBe('accepted')
+    expect(refused(good({ timestamp: String(NOW + 1) }))).toContain('future')
+    expect(refused(good({ timestamp: String(NOW + 600) }))).toContain('future')
+    expect(refused(good({ timestamp: String(NOW - 600) }))).toBe('accepted')
+    expect(refused(good({ timestamp: String(NOW - 601) }))).toContain('stale')
+  })
+
+  test('the fill deadline is bounded by the SpokePool own limit, 21,600 s: one second more would revert on chain (#684)', () => {
+    expect(MAX_FILL_DEADLINE_SEC).toBe(21_600)
+    expect(refused(good({ fillDeadline: String(NOW + 21_600) }))).toBe('accepted')
+    expect(refused(good({ fillDeadline: String(NOW + 21_601) }))).toContain('fill deadline too far')
+  })
+
+  test('a dropped exclusivity leaves no estimate of the fill time, a kept one keeps it (#684)', () => {
+    const relayer = '0xFD03AbCAdaF3F930fA4E37Eb2f6ea3A44a41b7F0'
+    const keptQ = good({ exclusiveRelayer: relayer, exclusivityDeadline: NOW + 300, estimatedFillTimeSec: 9 })
+    const droppedQ = good({ exclusiveRelayer: relayer, exclusivityDeadline: NOW + 4 * 3600, estimatedFillTimeSec: 9 })
+    expect(dropsExclusivity(keptQ, NOW)).toBe(false)
+    expect(checkQuote(keptQ, AMOUNT, NOW).fillSec).toBe(9)
+    expect(dropsExclusivity(droppedQ, NOW)).toBe(true)
+    expect(checkQuote(droppedQ, AMOUNT, NOW).fillSec).toBe(0)
+    expect(dropsExclusivity(good({ estimatedFillTimeSec: 9 }), NOW)).toBe(false)
+    expect(checkQuote(good({ estimatedFillTimeSec: 9 }), AMOUNT, NOW).fillSec).toBe(9)
   })
 
   test('refuses a stale quote, a close fill deadline, malformed fields, and an amount Across calls too low', () => {
@@ -181,7 +266,7 @@ describe('the CCTP mint on Base (#180): replayed attestations and the admission-
   const attest = async (m: Hex) => ({ message: m, attestation: await attester.sign({ hash: keccak256(m) }) })
   const day = (d: string) => Date.parse(`${d}Z`)
 
-  const make = (o: { iris: Record<string, { message: Hex; attestation: Hex }[]>; used?: Set<string>; now: () => number; send?: (onSending: (w: bigint, p: bigint) => void) => Promise<void>; journal?: object; l1Fee?: unknown }) => {
+  const make = (o: { across?: (over: object) => object; acrossAt?: () => void; noCctp?: boolean; iris: Record<string, { message: Hex; attestation: Hex }[]>; used?: Set<string>; now: () => number; send?: (onSending: (w: bigint, p: bigint) => void) => Promise<void>; journal?: object; l1Fee?: unknown }) => {
     const dir = mkdtempSync(join(tmpdir(), 'mamoru-mint-'))
     if (o.journal) writeFileSync(join(dir, 'bridge-out.json'), JSON.stringify({ routes: {}, spent: { day: '', wei: '0' }, moves: {}, ...o.journal }))
     const used = o.used ?? new Set<string>()
@@ -213,12 +298,16 @@ describe('the CCTP mint on Base (#180): replayed attestations and the admission-
     const fetcher = async (url: string) => {
       const tx = new URL(url).searchParams.get('transactionHash')
       if (tx) return new Response(JSON.stringify({ messages: (o.iris[tx] ?? []).map((a) => ({ status: 'complete', ...a })) }))
-      if (url.includes('/v2/burn/USDC/fees/')) return new Response(JSON.stringify([{ finalityThreshold: 2000, minimumFee: 0 }]))
+      if (url.includes('/suggested-fees') && o.across) {
+        o.acrossAt?.()
+        return new Response(JSON.stringify(o.across({})))
+      }
+      if (url.includes('/v2/burn/USDC/fees/') && !o.noCctp) return new Response(JSON.stringify([{ finalityThreshold: 2000, minimumFee: 0 }]))
       return new Response('no', { status: 500 })
     }
     const bo = new BridgeOut({} as import('viem').PublicClient, { address: relayer.address, send: async () => Promise.reject(new Error('unused')) }, dir, fetcher as typeof fetch, o.now, undefined, () => true, null, { client, relayer: relayer as unknown as BaseMinter['relayer'] })
     const j = () => JSON.parse(readFileSync(join(dir, 'bridge-out.json'), 'utf8'))
-    const priv = bo as unknown as { cctpMint(k: string, r: object): Promise<void>; pickLeg(a: bigint, now: number, k: string): Promise<{ bridge: string; burn?: { maxFee: bigint } }> }
+    const priv = bo as unknown as { cctpMint(k: string, r: object): Promise<void>; pickLeg(a: bigint, k: string): Promise<{ bridge: string; drop?: string; burn?: { maxFee: bigint } }> }
     return { bo, priv, sent, j }
   }
   const route = (id: string, l1Tx: Hex, maxFee: bigint) => ({ id, safe: SAFE, safeNonce: '0', fromBlock: '0', state: 'deposited', bridge: 'cctp', amountUsdc: AMT.toString(), outputUsdc: AMT.toString(), l1Tx, cctp: { maxFee: maxFee.toString(), minFinality: 2000, message: cctpMessageKey(message(0n, maxFee)) }, at: new Date(0).toISOString() })
@@ -227,11 +316,59 @@ describe('the CCTP mint on Base (#180): replayed attestations and the admission-
     const all = Array.from({ length: 999 }, (_, i) => `${AMT}:${i + 1}`)
     // 998 tags used: the picker takes the one left; all 999 used: CCTP is not offered for that amount.
     const left = make({ iris: {}, now: () => day('2026-10-20T10:00:00'), journal: { cctpBurns: { a: all.filter((t) => t !== `${AMT}:417`) } } })
-    const leg = await left.priv.pickLeg(AMT, 0, 'a')
+    const leg = await left.priv.pickLeg(AMT, 'a')
     expect(leg.bridge).toBe('cctp')
     expect(leg.burn?.maxFee).toBe(417n)
     const none = make({ iris: {}, now: () => day('2026-10-20T10:00:00'), journal: { cctpBurns: { a: all } } })
-    await expect(none.priv.pickLeg(AMT, 0, 'a')).rejects.toThrow()
+    await expect(none.priv.pickLeg(AMT, 'a')).rejects.toThrow()
+  })
+
+  describe('the leg the operator picks when Across dropped the exclusivity (#684)', () => {
+    const T = 1_800_000_000
+    const RELAYER = '0xFD03AbCAdaF3F930fA4E37Eb2f6ea3A44a41b7F0'
+    // Across pays out the whole amount (no fee), better than CCTP's tagged output, so on price alone Across wins
+    const quote = (over: object, ts = T) => () => ({
+      outputAmount: AMT.toString(), totalRelayFee: { total: '0' }, timestamp: String(ts), fillDeadline: String(T + 4 * 3600),
+      exclusiveRelayer: '0x0000000000000000000000000000000000000000', exclusivityDeadline: 0, spokePoolAddress: ACROSS_SPOKE_POOL, estimatedFillTimeSec: 3, isAmountTooLow: false, ...over,
+    })
+    const pick = (over: object, o: { noCctp?: boolean; ts?: number; now?: () => number; acrossAt?: () => void } = {}) =>
+      make({ iris: {}, now: o.now ?? (() => T * 1000), noCctp: o.noCctp, acrossAt: o.acrossAt, across: quote(over, o.ts) }).priv.pickLeg(AMT, 'a')
+
+    test('no exclusivity, or one kept: Across wins on price', async () => {
+      expect((await pick({})).bridge).toBe('across')
+      const kept = await pick({ exclusiveRelayer: RELAYER, exclusivityDeadline: T + 300 })
+      expect(kept.bridge).toBe('across')
+      expect(kept.drop).toBeUndefined()
+    })
+
+    test('a dropped exclusivity does not beat CCTP; Across is for when CCTP cannot carry the move', async () => {
+      const far = { exclusiveRelayer: RELAYER, exclusivityDeadline: T + 4 * 3600 }
+      // picking a leg writes nothing to the log: the line belongs to the send, with the move's id, so a quote nobody signs leaves none
+      const logged: string[] = []
+      const was = console.log
+      console.log = (...a: unknown[]) => void logged.push(a.join(' '))
+      try {
+        expect((await pick(far)).bridge).toBe('cctp')
+      } finally {
+        console.log = was
+      }
+      expect(logged.filter((l) => l.includes('exclusivity dropped'))).toEqual([])
+      const only = await pick(far, { noCctp: true })
+      expect(only.bridge).toBe('across')
+      expect(only.drop).toContain('exclusivity dropped')
+      expect(only.drop).not.toMatch(/0x/i)
+      // a dropped offset, as Across sends some
+      expect((await pick({ exclusiveRelayer: RELAYER, exclusivityDeadline: 10 })).bridge).toBe('cctp')
+    })
+
+    test('the clock is read after the quote came: the same quote gives the same deposit here and in prepare', async () => {
+      let t = T * 1000
+      // dated 20 s after the clock at the start; the answer takes 20 s
+      const leg = await pick({}, { ts: T + 20, now: () => t, acrossAt: () => void (t += 20_000) })
+      expect(leg.bridge).toBe('across')
+      // not waited for: a quote dated 20 s ahead of the clock at the time it is read is refused (CCTP carries the move)
+      expect((await pick({}, { ts: T + 20 })).bridge).toBe('cctp')
+    })
   })
 
   test('astra P1 (b0cd2d9): an old authentic attestation, its nonce used on Base, never completes a new burn of the same account and amount', async () => {
@@ -440,6 +577,74 @@ describe('convert and move: started only once the owner transaction is signed (o
     expect(r.stored.state).toBe('unconfirmed')
     expect(r.stored.execStarted).toBe(true)
     expect(r.error).toBeUndefined()
+  })
+})
+
+describe('the line of a dropped exclusivity is written once the send was taken, with the move id (otto/mamoru#684)', () => {
+  const { mkdtempSync } = require('node:fs') as typeof import('node:fs')
+  const { tmpdir } = require('node:os') as typeof import('node:os')
+  const { join } = require('node:path') as typeof import('node:path')
+  type Hex = `0x${string}`
+  const SAFE = '0x0000000000000000000000000000000000000aaa' as const
+  const DROP = 'exclusivity dropped: the quote asked an exclusive window of 7119 s'
+  const lines = async (f: () => Promise<unknown>) => {
+    const logged: string[] = []
+    const was = console.log
+    console.log = (...a: unknown[]) => void logged.push(a.join(' '))
+    try {
+      await f().catch(() => undefined)
+    } finally {
+      console.log = was
+    }
+    return logged.filter((l) => l.includes('exclusivity dropped'))
+  }
+  const l1 = (gasPrice: bigint) =>
+    ({
+      getBalance: async () => 10n ** 18n,
+      getCode: async () => '0x60',
+      readContract: async () => 0n,
+      getBlockNumber: async () => 100n,
+      getGasPrice: async () => gasPrice,
+      call: async () => ({ data: `0x${'1'.padStart(64, '0')}` }),
+    }) as unknown as import('viem').PublicClient
+  const deposit = { amount: 0n, outputAmount: 0n, exclusiveRelayer: '0x0000000000000000000000000000000000000000' as const, quoteTimestamp: 0, fillDeadline: 0, exclusivityDeadline: 0, fillSec: 0 }
+  const prepared = (id: string) => ({ prepareId: id, accountKey: 'a', live: { safe: SAFE }, tx: { to: SAFE, value: 0n, data: '0x', operation: 0, nonce: 0n }, safeTxHash: `0x${'c1'.repeat(32)}`, deposit, deployed: true, expires: Date.now() + 60_000, drop: DROP })
+
+  describe('Mamoru pays the gas', () => {
+    const run = (id: string, gasPrice: bigint, send: (onSigned?: (h: Hex, n: number) => void) => Promise<never>) => {
+      const relayer = { address: '0x0000000000000000000000000000000000000001' as const, send: (_t: unknown, _s: unknown, _g: unknown, onSigned?: (h: Hex, n: number) => void) => send(onSigned) }
+      const bo = new BridgeOut(l1(gasPrice), relayer, mkdtempSync(join(tmpdir(), 'mamoru-drop-')), fetch, () => Date.parse('2026-10-20T10:00:00Z'), undefined, () => true)
+      return lines(() => (bo as unknown as { send(c: unknown, p: unknown, s: Hex, k: null): Promise<unknown> }).send({ accountKey: 'a' }, prepared(id), `0x${'11'.repeat(65)}`, null))
+    }
+    test('signed: one line with the move id', async () => {
+      const got = await run('m-relayer-1', 1n, (onSigned) => (onSigned?.(`0x${'ab'.repeat(32)}`, 0), Promise.reject(new Error('dropped'))))
+      expect(got).toEqual([`[bridge-out] move m-relayer-1: ${DROP}`])
+    })
+    test('refused before signing (gas too high, or the send): none', async () => {
+      expect(await run('m-relayer-2', 10n ** 12n, () => Promise.reject(new Error('unreachable')))).toEqual([])
+      expect(await run('m-relayer-3', 1n, () => Promise.reject(new Error('refused before signing')))).toEqual([])
+    })
+  })
+
+  describe('the account pays in USDC, by a userOp', () => {
+    const run = (id: string, handOver: () => Promise<Hex>) => {
+      const bo = new BridgeOut(l1(1n), { address: '0x0000000000000000000000000000000000000001', send: async () => Promise.reject(new Error('unused')) }, mkdtempSync(join(tmpdir(), 'mamoru-drop-')), fetch, () => Date.parse('2026-10-20T10:00:00Z'), undefined, () => true)
+      const priv = bo as unknown as Record<string, unknown>
+      const signer = { address: '0x0000000000000000000000000000000000000002' }
+      priv.approver = async () => ({ signer, create: null })
+      priv.assertHome = async () => undefined
+      priv.handOver = handOver
+      priv.resolveUserOp = async (r: { state: string }) => void (r.state = 'deposited')
+      const op = { sender: SAFE, nonce: 0n, callData: '0x', callGasLimit: 1n, verificationGasLimit: 1n, preVerificationGas: 1n, maxFeePerGas: 1n, maxPriorityFeePerGas: 1n, signature: '0x' }
+      const u = { op, validUntil: 0, balance: 0n, gasCap: 0n, leg: { bridge: 'across', deposit, output: 0n, fillSec: 0 }, aa: {}, quote: {} }
+      return lines(() => (bo as unknown as { sendUserOp(...a: unknown[]): Promise<unknown> }).sendUserOp({ accountKey: 'a' }, prepared(id), u, `0x${'11'.repeat(65)}`, {}, signer))
+    }
+    test('the bundler took it: one line with the move id', async () => {
+      expect(await run('m-userop-1', async () => `0x${'00'.repeat(32)}`)).toEqual([`[bridge-out] move m-userop-1: ${DROP}`])
+    })
+    test('the bundler refused it: none', async () => {
+      expect(await run('m-userop-2', () => Promise.reject(new Error('refused')))).toEqual([])
+    })
   })
 })
 

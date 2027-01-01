@@ -223,10 +223,14 @@ export function usdcInto(receipt: { logs: Log[] }, safe: Address): bigint {
 export const MIN_USDC = 1_000_000n
 /** Fees above this share of the amount are refused (0.5%). Across charged 1.3 bps for 150 USDC on 18 Oct. */
 export const MAX_FEE_BPS = 50n
-/** An exclusive relayer may hold the fill for at most this long (Across quoted ~3.5 min on 18 Oct). */
+/** An exclusive relayer may hold the fill for at most this long (Across quoted ~3.5 min on 18 Oct). A quote that asks for more is not refused:
+ *  the deposit is built with no exclusive relayer and no exclusivity (otto/mamoru#684, `checkQuote`). */
 export const MAX_EXCLUSIVITY_SEC = 600
-/** Fill deadlines further out than this are refused: a stuck deposit would wait that long for its refund. */
-export const MAX_FILL_DEADLINE_SEC = 24 * 3600
+/**
+ * Fill deadlines further out than this are refused: the SpokePool reverts a deposit whose fill deadline is past `block.timestamp + fillDeadlineBuffer`, and the
+ * Ethereum SpokePool's buffer is 21,600 s (`fillDeadlineBuffer()`, read on chain 1 Jan 2027). Real quotes bring about 2 h. `packages/routing` keeps its own copy (24 h).
+ */
+export const MAX_FILL_DEADLINE_SEC = 21_600
 /** The relayer does not send on Ethereum above this gas price (3 gwei; 18 Oct: 0.04). */
 export const MAX_GAS_PRICE_WEI = 3_000_000_000n
 /** otto/mamoru#532: an opened move, conversion or sibling, or a refused send, keeps the relayer's low-balance page armed this long. */
@@ -353,6 +357,7 @@ export type Deposit = {
   quoteTimestamp: number
   fillDeadline: number
   exclusivityDeadline: number
+  /** Across's estimate of the fill, in seconds; 0 when it is not known (an exclusivity was dropped). Nobody counts down from it: only the summary text (which says nothing of seconds then) and `route.fillSec` carry it. */
   fillSec: number
 }
 
@@ -372,7 +377,7 @@ export type Fetch = (input: string, init?: RequestInit) => Promise<Response>
 
 /** The userOp the owner signs and what it was built against. */
 /** The bridge leg the owner signs (#180): Across depositV3 or CCTP V2 depositForBurn, both to the same Safe on Base. */
-export type Leg = { bridge: 'across'; deposit: Deposit; output: bigint; fillSec: number } | { bridge: 'cctp'; burn: Burn; output: bigint; fillSec: number }
+export type Leg = { bridge: 'across'; deposit: Deposit; output: bigint; fillSec: number; /** The quote's exclusivity was dropped (otto/mamoru#684): the line to log when this leg is sent. */ drop?: string } | { bridge: 'cctp'; burn: Burn; output: bigint; fillSec: number }
 type PreparedOp = { op: UserOperation<'0.7'>; validUntil: number; balance: bigint; gasCap: bigint; leg: Leg; aa: AccountAbstraction; quote: GasPrice }
 
 /** Base side of CCTP: the operator's Base client and relayer submit receiveMessage once Circle attests. */
@@ -388,7 +393,7 @@ export const MINTS_PER_DAY = 100
 export const MINT_PENDING_MS = 10 * 60_000
 /** A reservation whose transaction can never land is released after it looked so for this long. */
 export const RESERVATION_GONE_MS = 30 * 60_000
-type Prepared = { prepareId: string; accountKey: string; live: LiveAccount; tx: SafeTx; safeTxHash: Hex; deposit: Deposit; deployed: boolean; expires: number; userOp?: PreparedOp }
+type Prepared = { prepareId: string; accountKey: string; live: LiveAccount; tx: SafeTx; safeTxHash: Hex; deposit: Deposit; deployed: boolean; expires: number; userOp?: PreparedOp; /** The quote's exclusivity was dropped (#684): logged with the move's id when it is sent. */ drop?: string }
 
 /** The bundler and paymaster of the userOp path. */
 export type AccountAbstraction = { bundler: L1Bundler; paymaster: Erc20Paymaster }
@@ -505,6 +510,34 @@ type Journal = { onEthereum?: Record<string, SentForAccount>; onEthereumVersion?
 
 const NON_TERMINAL = new Set<BridgeOutRoute['state']>(['sending', 'deposited', 'unconfirmed', 'expired'])
 
+const keepsExclusivity = (relayer: Address, exclusivityDeadline: number, nowSec: number): boolean => relayer !== zeroAddress && exclusivityDeadline > nowSec && exclusivityDeadline <= nowSec + MAX_EXCLUSIVITY_SEC
+
+/**
+ * True when `checkQuote` drops this quote's exclusivity (one that asked for any and was not kept), at this clock. For a quote that is not valid
+ * (an address or a number that does not parse) it says false, not an error: `checkQuote` refuses such a quote before anyone reads this, and both callers ask it only for a quote `checkQuote` accepted.
+ */
+export function dropsExclusivity(q: AcrossQuote, nowSec: number): boolean {
+  try {
+    const d = Number(q.exclusivityDeadline)
+    return Number.isSafeInteger(d) && d !== 0 && !keepsExclusivity(getAddress(q.exclusiveRelayer), d, nowSec)
+  } catch {
+    return false
+  }
+}
+
+/** The line for each drop, with no address: what the quote asked (seconds from now, or the offset it gave) and what Across estimated, so the real times can be seen. */
+const dropLine = (q: AcrossQuote, nowSec: number) => {
+  const d = Number(q.exclusivityDeadline)
+  return `exclusivity dropped: the quote asked an exclusive window of ${d > nowSec ? `${d - nowSec} s` : `(value ${d}, not a future time)`}, its fill deadline is ${Number(q.fillDeadline) - nowSec} s away and it estimated ${Number(q.estimatedFillTimeSec) || 0} s; the deposit has no exclusive relayer`
+}
+
+/**
+ * What the person signs for a dropped exclusivity: no seconds we do not know, and the words the app already uses when the bridge does not complete it.
+ * "A few hours": real quotes bring a fill deadline about 2 h away (7,023 s, 1 Jan 2027), and the SpokePool allows at most 6 h (MAX_FILL_DEADLINE_SEC).
+ * The refund of a deposit nobody filled comes after that deadline, in a later bundle of Across's own; the wording promises no hour.
+ */
+const SLOW_LINES = ['It can take longer than usual to arrive on Base', 'If the bridge does not deliver it in time, it goes back to your address on Ethereum; this can take a few hours']
+
 /** Checks a quote against what this module will sign. Throws HttpError with a fixed message; never echoes the quote. */
 export function checkQuote(q: AcrossQuote, amount: bigint, nowSec: number): Deposit {
   const bad = (why: string) => new HttpError(502, 'BRIDGE_QUOTE_REFUSED', `the bridge quote was refused: ${why}`)
@@ -533,18 +566,22 @@ export function checkQuote(q: AcrossQuote, amount: bigint, nowSec: number): Depo
   const fillDeadline = Number(q.fillDeadline)
   const exclusivityDeadline = Number(q.exclusivityDeadline)
   if (![quoteTimestamp, fillDeadline, exclusivityDeadline].every((n) => Number.isSafeInteger(n) && n >= 0 && n < 2 ** 32)) throw bad('malformed')
-  if (Math.abs(quoteTimestamp - nowSec) > 600) throw bad('stale')
+  // Never ahead of now, not by a second: `_depositV3` reverts when the block's time is before the quote's timestamp, and the block is after our clock. Real quotes came 85 to 121 s old (1 Jan 2027, six, Ethereum to Base).
+  if (quoteTimestamp > nowSec) throw bad('dated in the future')
+  if (nowSec - quoteTimestamp > 600) throw bad('stale')
   if (fillDeadline < nowSec + 1800) throw bad('fill deadline too close')
   if (fillDeadline > nowSec + MAX_FILL_DEADLINE_SEC) throw bad('fill deadline too far')
-  // Only the named relayer may fill during exclusivity: a relayer that does nothing would force expiry and a refund.
-  // The SpokePool reads a small value as an offset from the deposit's block and a large one as a timestamp.
-  if (relayer === zeroAddress) {
-    if (exclusivityDeadline !== 0) throw bad('exclusivity without a relayer')
-  } else {
-    const until = exclusivityDeadline > 1_000_000_000 ? exclusivityDeadline : nowSec + exclusivityDeadline
-    if (until > nowSec + MAX_EXCLUSIVITY_SEC || until >= fillDeadline) throw bad('exclusivity too long')
-  }
-  return { amount, outputAmount: out, exclusiveRelayer: relayer, quoteTimestamp, fillDeadline, exclusivityDeadline, fillSec: Number(q.estimatedFillTimeSec) || 0 }
+  // Exclusivity (otto/mamoru#684). Only the named relayer may fill during it: a relayer that does nothing would force expiry and a refund. A quote
+  // whose exclusivity is the only thing wrong does not stop the move: the deposit is built with no exclusive relayer and exclusivityParameter 0,
+  // which depositV3 takes (it emits 0 and anyone may fill at once; a non-zero parameter with no relayer is what it reverts on, InvalidExclusiveRelayer).
+  // What is kept is an exclusivity that is a timestamp ahead of now, inside MAX_EXCLUSIVITY_SEC of now (so always before the fill deadline, which is at
+  // least 30 minutes away). The SpokePool reads a parameter up to a year of seconds (MAX_EXCLUSIVITY_PERIOD_SECONDS, 31,536,000) as an offset from the
+  // deposit's block, so such a value is always behind `nowSec` here and is dropped: its event would carry the block's time plus the offset, not what
+  // was signed. A timestamp that is past binds nobody (`_fillIsExclusive` is `deadline >= now`). Everything else above is checked as before.
+  // A dropped exclusivity leaves a deposit whose price was quoted for a relayer that no longer has it: its time to fill is not the quote's estimate (0 here).
+  const keeps = keepsExclusivity(relayer, exclusivityDeadline, nowSec)
+  const dropped = exclusivityDeadline !== 0 && !keeps
+  return { amount, outputAmount: out, exclusiveRelayer: keeps ? relayer : zeroAddress, quoteTimestamp, fillDeadline, exclusivityDeadline: keeps ? exclusivityDeadline : 0, fillSec: dropped ? 0 : Number(q.estimatedFillTimeSec) || 0 }
 }
 
 /** approve exactly the amount, then depositV3. depositV3 pulls the whole allowance, so none is left behind. */
@@ -914,6 +951,17 @@ export class BridgeOut {
     return this.l1.readContract({ address: L1_USDC, abi: erc20Abi, functionName: 'balanceOf', args: [safe] })
   }
 
+  /**
+   * The quote, checked at the clock as it reads after the answer came (otto/mamoru#684): the one place both `prepare` and `pickLeg` ask, so
+   * one quote gives one deposit whichever path reads it. `drop`: the line to log when it is sent, if its exclusivity was not kept (no address in it).
+   */
+  private async checkedQuote(amount: bigint): Promise<{ deposit: Deposit; drop?: string }> {
+    const q = await this.quote(amount)
+    const nowSec = Math.floor(this.now() / 1000)
+    const deposit = checkQuote(q, amount, nowSec)
+    return dropsExclusivity(q, nowSec) ? { deposit, drop: dropLine(q, nowSec) } : { deposit }
+  }
+
   private async quote(amount: bigint): Promise<AcrossQuote> {
     const url = `${ACROSS_API}/suggested-fees?inputToken=${L1_USDC}&outputToken=${BASE_USDC}&originChainId=${ETHEREUM_CHAIN_ID}&destinationChainId=${BASE_CHAIN_ID}&amount=${amount}`
     let res: Response
@@ -1069,14 +1117,15 @@ export class BridgeOut {
     if (amount < MIN_USDC) throw new HttpError(409, 'BRIDGE_NOTHING', 'there is no USDC on Ethereum to move')
     const approver = await this.approver(ctx, live)
     if (this.aa) return this.prepareUserOp(ctx, live, amount, this.aa, approver)
-    const deposit = checkQuote(await this.quote(amount), amount, Math.floor(this.now() / 1000))
+    const { deposit, drop } = await this.checkedQuote(amount)
+    const dropped = drop !== undefined
     const { deployed, nonce } = await readSafeNonce(this.l1, live.safe)
     await this.assertHome(ctx, live, deployed)
     const tx = ownerSafeTx(bridgeCalls(live.safe, deposit), nonce)
     const safeTxHash = safeTxHashOf(live, tx)
     const prepareId = toHex(randomBytes(16)).slice(2)
     const expires = this.now() + PREPARE_TTL_MS
-    this.remember({ prepareId, accountKey: ctx.accountKey, live, tx, safeTxHash, deposit, deployed, expires })
+    this.remember({ prepareId, accountKey: ctx.accountKey, live, tx, safeTxHash, deposit, deployed, expires, ...(drop ? { drop } : {}) })
     const fee = deposit.amount - deposit.outputAmount
     return {
       safe: live.safe,
@@ -1084,8 +1133,9 @@ export class BridgeOut {
       safeTxHash,
       summary: [
         `Move ${usdc(deposit.amount)} USDC from Ethereum to this same account on Base`,
-        `You receive ${usdc(deposit.outputAmount)} USDC on Base, in about ${Math.max(deposit.fillSec, 1)} s`,
+        dropped ? `You receive ${usdc(deposit.outputAmount)} USDC on Base. ${SLOW_LINES[0]}` : `You receive ${usdc(deposit.outputAmount)} USDC on Base, in about ${Math.max(deposit.fillSec, 1)} s`,
         `Bridge: Across, fee ${usdc(fee)} USDC. Mamoru pays the Ethereum gas`,
+        ...(dropped ? [SLOW_LINES[1]!] : []),
       ],
       expiresAt: new Date(expires).toISOString(),
       prepareId,
@@ -1167,7 +1217,7 @@ export class BridgeOut {
     if (gasCap > MAX_GAS_USDC || gasCap * 10_000n > balance * MAX_GAS_BPS) throw new HttpError(409, 'BRIDGE_GAS_TOO_HIGH', 'Ethereum gas would take too much of this amount, try later or with more')
     const amount = balance - gasCap
     if (amount < MIN_USDC) throw new HttpError(409, 'BRIDGE_NOTHING', 'there is no USDC on Ethereum to move')
-    const leg = await this.pickLeg(amount, Math.floor(this.now() / 1000), ctx.accountKey)
+    const leg = await this.pickLeg(amount, ctx.accountKey)
     const legCalls = leg.bridge === 'across' ? bridgeCalls(live.safe, leg.deposit) : cctpCalls(L1_USDC, live.safe, leg.burn)
     const approvePm = { to: L1_USDC, value: 0n, data: encodeFunctionData({ abi: erc20Abi, functionName: 'approve', args: [q.paymaster, gasCap] }) }
     let op = ownerUserOp({ live, deployed, nonce, calls: [approvePm, ...legCalls], gas, paymaster: stub })
@@ -1188,8 +1238,9 @@ export class BridgeOut {
     // amount and output for the stored route whatever the bridge.
     const tx = ownerSafeTx(legCalls, 0n)
     const deposit: Deposit = leg.bridge === 'across' ? leg.deposit : { amount, outputAmount: leg.output, exclusiveRelayer: zeroAddress, quoteTimestamp: 0, fillDeadline: 0, exclusivityDeadline: 0, fillSec: leg.fillSec }
-    this.remember({ prepareId, accountKey: ctx.accountKey, live, tx, safeTxHash: challenge, deposit, deployed, expires, userOp: { op, validUntil, balance, gasCap, leg, aa, quote: q } })
+    this.remember({ prepareId, accountKey: ctx.accountKey, live, tx, safeTxHash: challenge, deposit, deployed, expires, ...(leg.bridge === 'across' && leg.drop ? { drop: leg.drop } : {}), userOp: { op, validUntil, balance, gasCap, leg, aa, quote: q } })
     const fee = amount - leg.output
+    const slow = leg.bridge === 'across' && leg.drop !== undefined
     const when = leg.fillSec >= 600 ? `in about ${Math.round(leg.fillSec / 60)} minutes` : `in about ${Math.max(leg.fillSec, 1)} s`
     const bridgeLine =
       leg.bridge === 'cctp'
@@ -1201,8 +1252,9 @@ export class BridgeOut {
       safeTxHash: challenge,
       summary: [
         `Move ${usdc(amount)} USDC from Ethereum to this same account on Base`,
-        `You receive ${leg.bridge === 'cctp' ? 'at least ' : ''}${usdc(leg.output)} USDC on Base, ${when}`,
+        slow ? `You receive ${usdc(leg.output)} USDC on Base. ${SLOW_LINES[0]}` : `You receive ${leg.bridge === 'cctp' ? 'at least ' : ''}${usdc(leg.output)} USDC on Base, ${when}`,
         `${bridgeLine}. Ethereum gas: at most ${usdc(gasCap)} USDC from this amount; what is not used stays at your address on Ethereum`,
+        ...(slow ? [SLOW_LINES[1]!] : []),
       ],
       expiresAt: new Date(expires).toISOString(),
       prepareId,
@@ -1211,16 +1263,17 @@ export class BridgeOut {
   }
 
   /**
-   * Quotes Across and CCTP V2 (Standard and Fast) for the amount and picks the largest output to the Safe on Base;
+   * Quotes Across and CCTP V2 (Standard and Fast) for the amount and picks the largest output to the Safe on Base,
+   * except that an Across deposit whose exclusivity was dropped goes behind every CCTP leg (otto/mamoru#684);
    * equal outputs go to CCTP (native USDC, no refund path), then to the faster. CCTP only with a Base minter.
    */
-  private async pickLeg(amount: bigint, nowSec: number, accountKey: string): Promise<Leg> {
+  private async pickLeg(amount: bigint, accountKey: string): Promise<Leg> {
     const [across, cctp] = await Promise.allSettled([
-      this.quote(amount).then((q) => checkQuote(q, amount, nowSec)),
+      this.checkedQuote(amount),
       this.base ? cctpFees(this.fetcher) : Promise.reject(new Error('no Base minter')),
     ])
     const legs: Leg[] = []
-    if (across.status === 'fulfilled') legs.push({ bridge: 'across', deposit: across.value, output: across.value.outputAmount, fillSec: across.value.fillSec })
+    if (across.status === 'fulfilled') legs.push({ bridge: 'across', deposit: across.value.deposit, output: across.value.deposit.outputAmount, fillSec: across.value.deposit.fillSec, ...(across.value.drop ? { drop: across.value.drop } : {}) })
     if (cctp.status === 'fulfilled') {
       for (const f of cctp.value) {
         if (f.finalityThreshold !== FINALITY_STANDARD && f.finalityThreshold !== FINALITY_FAST) continue
@@ -1247,7 +1300,10 @@ export class BridgeOut {
       if (across.status === 'rejected' && across.reason instanceof HttpError) throw across.reason
       throw new HttpError(502, 'BRIDGE_QUOTE_UNAVAILABLE', 'the bridge did not answer, try again')
     }
-    legs.sort((a, b) => (a.output !== b.output ? (b.output > a.output ? 1 : -1) : a.bridge !== b.bridge ? (a.bridge === 'cctp' ? -1 : 1) : a.fillSec - b.fillSec))
+    // An Across deposit whose exclusivity was dropped does not beat CCTP: its price was quoted for a relayer that no longer has the exclusivity, and if nobody
+    // fills it the money waits for the refund, where CCTP would have brought it. It is for when CCTP cannot carry the move.
+    const demoted = (l: Leg) => (l.bridge === 'across' && l.drop ? 1 : 0)
+    legs.sort((a, b) => demoted(a) - demoted(b) || (a.output !== b.output ? (b.output > a.output ? 1 : -1) : a.bridge !== b.bridge ? (a.bridge === 'cctp' ? -1 : 1) : a.fillSec - b.fillSec))
     return legs[0]!
   }
 
@@ -1402,6 +1458,8 @@ export class BridgeOut {
     this.sending = { accountKey: ctx.accountKey, route }
     try {
       const sent = await this.handOver(aa, op, !!now.create)
+      // The bundler took it: only now is there a deposit on its way, and the line has its real time to compare with.
+      if (p.drop) console.log(`[bridge-out] move ${p.prepareId}: ${p.drop}`)
       if (sent.toLowerCase() !== hash.toLowerCase()) logErr(`[bridge-out] ${ctx.accountKey.slice(0, 8)}: bundler answered another userOp hash`, sent)
       route.state = 'unconfirmed'
       const until = this.now() + USEROP_WAIT_MS
@@ -1699,6 +1757,8 @@ export class BridgeOut {
       // Started once SIGNED: the owner transaction may reach the provider even if the send then throws before returning a
       // hash. A refusal before signing (gas price, budget, relayer balance) sent nothing, so the route stays 'failed'.
       const started = () => {
+        // Logged once, when the owner transaction is signed: a refused deployment or a send refused before signing leaves no line.
+        if (!route.execStarted && p.drop) console.log(`[bridge-out] move ${p.prepareId}: ${p.drop}`)
         route.execStarted = true
         this.write(ctx.accountKey, route)
       }
